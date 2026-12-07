@@ -9,7 +9,15 @@ extends Node3D
 ## The geometry is Factorio's own (client/data/rail_extensions.json, read from the game's
 ## LuaRailEnd.get_rail_extensions), so every piece joins where the game says; the mod builds the
 ## pieces (`rails`) and makes ghosts of what the character can't pay for or reach.
+##
+## B5 / L1: with Ctrl held (Factorio's build-with-obstacle-avoidance, Ctrl + left mouse) the path goes
+## round what the client knows stands in the way on the ground (rail_obstacles.gd: entities, cliffs,
+## water) and is all ghosts, "the same as ghost build mode, but trees, rocks, and cliffs are avoided"
+## (core.cfg). Where no such way is found in the search's budget the plain path shows, red where
+## blocked. --rail-avoid=off: Ctrl does nothing to the path and a Ctrl+click is the fast transfer.
 
+const Switches := preload("res://scripts/switches.gd")
+const RailObstacles := preload("res://scripts/player/rail_obstacles.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
@@ -18,11 +26,17 @@ const GhostShader := preload("res://shaders/ghost.gdshader")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 
 const DATA_PATH := "res://data/rail_extensions.json"
 ## Rails each piece costs (items_to_place_this, checked in 2.1.23).
 const COST := {"straight-rail": 1, "half-diagonal-rail": 2, "curved-rail-a": 3, "curved-rail-b": 3}
 const MAX_EXPANSIONS := 6000
+## The obstacle-avoiding search's budget and its heuristic's weight (a weighted A*: it heads for the
+## cursor more eagerly, so a way round a few obstacles takes far fewer steps, and a search with no
+## way round gives up sooner; each step also asks rail_obstacles.gd of every piece it tries).
+const AVOID_EXPANSIONS := 2500
+const AVOID_WEIGHT := 1.5
 ## The planner plans this far from its rail end at most (the path to a cursor further off isn't drawn).
 const MAX_REACH := 120.0
 const MAX_PIECES := 120
@@ -43,8 +57,12 @@ const MAX_ARROWS := 24
 ## How high elevated rails' ends are drawn (rail-ramp's top).
 const ELEVATED_Y := 3.0
 const TINTS := {"ok": Color(0.85, 1.0, 0.85, 0.5), "ghost": Color(0.58, 0.68, 1.0, 0.42), "bad": Color(1.0, 0.3, 0.25, 0.5)}
+## How the path is built: a click's (MODE_NORMAL), or with obstacle avoidance (MODE_AVOID, Ctrl).
+const MODE_NORMAL := 0
+const MODE_AVOID := 1
 
 static var _data := {}
+static var avoid_on := Switches.on("--rail-avoid")
 
 ## player_input (world, hud, avatar); untyped to keep the scripts apart.
 var pi: Node
@@ -56,6 +74,10 @@ var target_layer := 0
 ## where it ends.
 var path: Array = []
 var path_end := {}
+## The mode the path was planned in (MODE_*): a path that avoided obstacles is built as ghosts.
+var path_mode := MODE_NORMAL
+## What blocks the ground for obstacle avoidance (made with the world on first use).
+var obstacles = null
 
 var _pool: Array[MeshInstance3D] = []
 var _arrows: Array[MeshInstance3D] = []
@@ -199,19 +221,31 @@ static func anchor_dir(a: Dictionary, goal: Vector2) -> int:
 
 ## The cheapest path of pieces from an end (position, direction it points along, layer) to within
 ## a tile of the goal, by A* over Factorio's extensions; [] if none within the search budget.
-static func find_path(start: Vector2i, dir: int, layer: int, goal: Vector2) -> Array:
+## With `avoid` (rail_obstacles.gd) a ground path takes no piece over a blocked tile (elevated rails
+## pass over the ground's entities, cliffs and water).
+static func find_path(start: Vector2i, dir: int, layer: int, goal: Vector2, avoid = null) -> Array:
 	var ext: Dictionary = data().get("ext", {})
 	if ext.is_empty():
 		return []
 	var prefix := "elevated-" if layer == 1 else ""
 	if Vector2(start).distance_to(goal) > MAX_REACH:
 		return []
+	if layer == 1:
+		avoid = null
+	var budget := MAX_EXPANSIONS
+	var weight := 1.0
+	if avoid != null:
+		# The cursor on an obstacle: no piece can end there clear of it.
+		if avoid.blocked(Vector2i(floori(goal.x), floori(goal.y))):
+			return []
+		budget = AVOID_EXPANSIONS
+		weight = AVOID_WEIGHT
 	var heap: Array = []  # binary heap of [f, g, pos, dir] by f
-	_push(heap, [Vector2(start).distance_to(goal), 0.0, start, dir])
+	_push(heap, [Vector2(start).distance_to(goal) * weight, 0.0, start, dir])
 	var came := {}  # state key -> [prev key, piece]
 	var best_g := {_key(start, dir): 0.0}
 	var expansions := 0
-	while not heap.is_empty() and expansions < MAX_EXPANSIONS:
+	while not heap.is_empty() and expansions < budget:
 		var cur: Array = _pop(heap)
 		var pos: Vector2i = cur[2]
 		var d: int = cur[3]
@@ -222,7 +256,11 @@ static func find_path(start: Vector2i, dir: int, layer: int, goal: Vector2) -> A
 		if Vector2(pos).distance_to(goal) <= 1.2 and pos != start:
 			return _unwind(came, k)
 		expansions += 1
-		for e in ext.get(str(d), []):
+		var options: Array = ext.get(str(d), [])
+		for i in options.size():
+			var e: Array = options[i]
+			if avoid != null and avoid.piece_blocked(pos, d, i, e):
+				continue
 			var name := str(e[0])
 			var npos := pos + Vector2i(int(e[5]), int(e[6]))
 			var nd := int(e[4])
@@ -234,8 +272,8 @@ static func find_path(start: Vector2i, dir: int, layer: int, goal: Vector2) -> A
 			if ng < float(best_g.get(nk, INF)):
 				best_g[nk] = ng
 				came[nk] = [k, {"name": prefix + name, "pos": pos + Vector2i(int(e[2]), int(e[3])), "dir": int(e[1]),
-					"end": [npos, nd]}]
-				_push(heap, [ng + Vector2(npos).distance_to(goal), ng, npos, nd])
+					"end": [npos, nd], "ext": [pos, d, i]}]
+				_push(heap, [ng + Vector2(npos).distance_to(goal) * weight, ng, npos, nd])
 	return []
 
 
@@ -307,8 +345,10 @@ static func supports_for(pieces: Array, support: String, from_ramp: bool) -> Arr
 
 
 ## Works out the path for this frame (only when the anchor, the cursor tile, Shift (or another
-## reason for ghosts) or the rails held changed).
-func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool) -> void:
+## reason for ghosts), the mode (MODE_*: Ctrl avoids obstacles) or the rails held changed).
+func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool, mode := MODE_NORMAL) -> void:
+	if not avoid_on:
+		mode = MODE_NORMAL
 	var use := use_of(item)
 	if use.is_empty() or not has_ground:
 		_show([])
@@ -326,12 +366,13 @@ func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool) -
 	_show_arrows([[anchor["pos"], anchor_dir(anchor, ground), anchor["layer"], "anchored"]])
 	var goal := Vector2i(roundi(ground.x), roundi(ground.y))
 	var have: int = pi.hud.count_of(item)
-	if goal == _last_goal and anchor == _last_anchor and _last_paying == [ghost_mode, have]:
+	if goal == _last_goal and anchor == _last_anchor and _last_paying == [ghost_mode, have, mode]:
 		_show(path)
 		return
 	_last_goal = goal
 	_last_anchor = anchor.duplicate()
-	_last_paying = [ghost_mode, have]
+	_last_paying = [ghost_mode, have, mode]
+	path_mode = mode
 	var pieces: Array = []
 	var start: Vector2i = anchor["pos"]
 	var dir: int = anchor_dir(anchor, ground)
@@ -346,7 +387,17 @@ func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool) -
 		start = start + ahead * 16
 		layer = target_layer
 		ramped = true
-	pieces.append_array(find_path(start, dir, layer, ground))
+	var found: Array = []
+	var avoided := false
+	if mode == MODE_AVOID:
+		if obstacles == null:
+			obstacles = RailObstacles.new(pi.world)
+		obstacles.begin()
+		found = find_path(start, dir, layer, ground, obstacles)
+		avoided = not found.is_empty()
+	if found.is_empty():
+		found = find_path(start, dir, layer, ground)
+	pieces.append_array(found)
 	if pieces.size() == int(ramped):
 		path = []
 		path_end = {}
@@ -356,23 +407,39 @@ func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool) -
 	var reach_from: Vector2 = pi.avatar.ground_position() if pi.avatar != null else ground
 	var spent := 0
 	path = []
+	# Obstacle avoidance builds ghosts, as Shift does.
+	var ghosts := ghost_mode or mode == MODE_AVOID
 	for s in supports:
-		s["state"] = "ghost" if ghost_mode or pi.hud.count_of(str(s["name"])) == 0 else "ok"
+		s["state"] = "ghost" if ghosts or pi.hud.count_of(str(s["name"])) == 0 else "ok"
 		path.append(s)
 	for p in pieces:
 		var cost := int(COST.get(base_name(str(p["name"])), 1))
 		var state := "ok"
-		if ghost_mode or spent + cost > have or Vector2(p["pos"]).distance_to(reach_from) > pi.build_reach() + REACH_SLACK:
+		if ghosts or spent + cost > have or Vector2(p["pos"]).distance_to(reach_from) > pi.build_reach() + REACH_SLACK:
 			state = "ghost"
 		else:
 			spent += cost
-		if _blocked(p):
+		# A path found round the obstacles is clear of them (a tree's selection box, which _blocked
+		# picks by, reaches past its trunk); with no way round, what is in the way shows red.
+		if not (avoided and p["name"] != "rail-ramp") and _blocked(p):
+			state = "bad"
+		elif mode == MODE_AVOID and not avoided and _avoid_blocked(p, layer):
 			state = "bad"
 		p["state"] = state
 		path.append(p)
 	var last: Array = pieces[-1]["end"]
 	path_end = {"pos": last[0], "dir": last[1], "layer": layer}
 	_show(path)
+
+
+## Whether a ground piece of the path runs over what obstacle avoidance goes round.
+func _avoid_blocked(p: Dictionary, layer: int) -> bool:
+	var at: Array = p.get("ext", [])
+	if at.is_empty() or layer != 0 or obstacles == null:
+		return false
+	var options: Array = data().get("ext", {}).get(str(at[1]), [])
+	var i := int(at[2])
+	return i < options.size() and obstacles.piece_blocked(at[0], int(at[1]), i, options[i])
 
 
 ## Something other than rails, ore or ghosts on the piece's spot.
@@ -388,6 +455,12 @@ func _blocked(p: Dictionary) -> bool:
 		"rail-support", "rail-signal", "rail-chain-signal", "tile-ghost"])
 
 
+## Whether a Ctrl+click is the planner's (build with obstacle avoidance) rather than a fast
+## transfer: rails held and anchored, or a rail end near to anchor at.
+func takes_ctrl_click(item: String, ground: Vector2) -> bool:
+	return avoid_on and not use_of(item).is_empty() and (not anchor.is_empty() or not nearest_end(ground).is_empty())
+
+
 ## Click: anchors at a free end near the cursor, or builds the path and moves the anchor to its
 ## end. Returns true when the click was the planner's.
 func click(item: String, ground: Vector2, ghost_mode: bool) -> bool:
@@ -401,6 +474,7 @@ func click(item: String, ground: Vector2, ghost_mode: bool) -> bool:
 		if is_joint(e):
 			anchor["fork"] = true
 		target_layer = anchor["layer"]
+		ActionSounds.play("rail_plan_start")  # v032-snd-w2: the planner takes a rail end
 		return true
 	return build(item, ghost_mode)
 
@@ -410,13 +484,13 @@ func build(item: String, ghost_mode: bool) -> bool:
 		return true
 	for p in path:
 		if p["state"] == "bad":
-			pi.hud.show_message("Can't build the rails there")
+			ActionSounds.refuse(pi.hud, "Can't build the rails there", false)
 			return true
 	var l: Array = []
 	for p in path:
 		l.append([str(p["name"]), int(p["pos"].x * 256), int(p["pos"].y * 256), int(p["dir"])])
 	var cmd := {"t": "rails", "item": item, "l": l}
-	if ghost_mode:
+	if ghost_mode or path_mode == MODE_AVOID:
 		cmd["ghost"] = 1
 	Bridge.send(cmd)
 	anchor = path_end.duplicate()

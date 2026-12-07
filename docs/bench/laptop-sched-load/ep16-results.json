@@ -1,0 +1,1650 @@
+{
+ "A": {
+  "knee": {
+   "players": 2,
+   "why": "sub p99 842.7 ms > 500; map p99 1548.7 ms > 500"
+  },
+  "rcon": [
+   [
+    "/f3d-bs sched off",
+    "[Zenith] belt simulation switches: feed_edges on, full_area on, inputs_first on, line_rereads on, bound 0.6, actor_backoff on, drift_far on, bre_cap 192, quiet_backoff on, pc_ids off, hold_inputs on, area square, trace_near 48, trace_hops 200, trace_down 8, checkpoints off, crossings hints, own_rate on, period_max 6, drift_watched off, walk_load 1200, walk_near 96, send_cap 30000, extra_spread on,"
+   ],
+   [
+    "/f3d-bs sched_mach off",
+    "[Zenith] belt simulation switches: feed_edges on, full_area on, inputs_first on, line_rereads on, bound 0.6, actor_backoff on, drift_far on, bre_cap 192, quiet_backoff on, pc_ids off, hold_inputs on, area square, trace_near 48, trace_hops 200, trace_down 8, checkpoints off, crossings hints, own_rate on, period_max 6, drift_watched off, walk_load 1200, walk_near 96, send_cap 30000, extra_spread on,"
+   ],
+   [
+    "/f3d-bs sched_send off",
+    "[Zenith] belt simulation switches: feed_edges on, full_area on, inputs_first on, line_rereads on, bound 0.6, actor_backoff on, drift_far on, bre_cap 192, quiet_backoff on, pc_ids off, hold_inputs on, area square, trace_near 48, trace_hops 200, trace_down 8, checkpoints off, crossings hints, own_rate on, period_max 6, drift_watched off, walk_load 1200, walk_near 96, send_cap 30000, extra_spread on,"
+   ]
+  ],
+  "steps": [
+   {
+    "players": 1,
+    "joined": 1,
+    "ups_median": 60.0,
+    "ups_mean": 59.9,
+    "ups_low5": 59.1,
+    "ups_min": 57.5,
+    "bridge_ms": 8.197,
+    "modules_ms": {
+     "poll": 0.046258,
+     "bridge": 5.468266,
+     "transport": 1.767948,
+     "gc": 0.914901,
+     "pkt:hello": 0.000781,
+     "handshake": 0.0,
+     "pkt:walk": 0.005136,
+     "pkt:sub": 0.000362,
+     "pkt:focus": 3.7e-05,
+     "pkt:map": 0.001572,
+     "pkt:craft": 0.000852,
+     "pkt:chat": 0.0,
+     "tracker": 0.030363,
+     "puppet": 0.122294,
+     "repair": 0.001778,
+     "combat": 0.01935,
+     "turrets": 0.028775,
+     "shots": 0.015827,
+     "driving": 0.006023,
+     "screens": 0.001641,
+     "inventory": 0.056223,
+     "crafting": 0.017343,
+     "research": 0.004308,
+     "world": 0.053154,
+     "movers": 0.331468,
+     "robots": 0.173057,
+     "rb.tick": 0.15332,
+     "belt_items": 0.88975,
+     "bsq.forget": 0.00152,
+     "bsq.edge": 0.000481,
+     "bsq.bre": 0.001289,
+     "bsq.actors": 0.015158,
+     "bsq.sort": 0.005291,
+     "bsq.ring": 0.012021,
+     "bsq.drift": 0.008816,
+     "bs.queue": 0.046602,
+     "bs.scan": 0.006119,
+     "bs.load": 0.00515,
+     "belt_lanes": 0.00533,
+     "ground_items": 0.011271,
+     "fluids_power": 0.111452,
+     "inserters": 0.211387,
+     "map": 0.098226,
+     "map.radars": 0.0,
+     "lod": 0.001527,
+     "trains": 0.008099,
+     "logistics": 0.010303,
+     "platforms": 0.007165,
+     "planets": 2.604846,
+     "space": 0.003259,
+     "collectors": 0.002417,
+     "sky": 0.002195,
+     "pollution": 0.12789,
+     "ui_actions": 0.001731,
+     "alt_mode": 0.005885,
+     "belt_switch": 0.001556,
+     "alerts": 0.240488,
+     "alerts.pass": 0.160476,
+     "equipment": 0.020955,
+     "players": 0.005327,
+     "enemies": 0.009724,
+     "enemy_sight": 0.003417,
+     "requests": 0.00598,
+     "gfx": 0.001188,
+     "mod_gui": 0.001896,
+     "mv.scan": 0.057304,
+     "mv.send": 0.023902,
+     "bsc.flat": 0.000742,
+     "bsc.cum": 4e-06,
+     "bsc.drop": 0.000453,
+     "bsc.rest": 0.000483,
+     "bs.feed": 0.072076,
+     "bs.edge": 0.030639,
+     "bse.build": 0.01211,
+     "bse.bin": 0.026641,
+     "bse.send": 0.001546,
+     "bs.emit": 0.054916,
+     "bs.actor": 0.247035,
+     "bs.watch": 0.295666,
+     "bs.drift": 0.029886,
+     "map.count": 0.010969,
+     "map.tiles": 0.002148,
+     "map.strip": 0.051342,
+     "alerts.pick": 0.013664,
+     "alerts.pipe": 0.000102,
+     "alerts.msg": 0.017298,
+     "pkt:hinfo": 0.000623,
+     "pkt:ups": 0.000356,
+     "bs.next": 0.0,
+     "pkt:research": 0.0
+    },
+    "governor": {},
+    "clients": {
+     "53028": {
+      "queued_max": 3,
+      "waiting_max": 2,
+      "rate_max": 0,
+      "seen_max": 60
+     }
+    },
+    "loss": {
+     "received": 3602,
+     "lost": 0
+    },
+    "reliable": {
+     "nacks": 0,
+     "recovered": 0,
+     "lost_reliable": 0
+    },
+    "refused": [],
+    "starved": [],
+    "traffic": {
+     "kb_in_s": 85.93,
+     "pkts_in_s": 60.0,
+     "b_out_s": 473.0,
+     "pkts_out_s": 7.8
+    },
+    "latency": {
+     "hinfo": {
+      "p50": 37.7,
+      "p99": 80.3
+     },
+     "sub": {
+      "p50": 182.3,
+      "p99": 494.3
+     },
+     "minimap": {
+      "p50": 53.3,
+      "p99": 63.9
+     }
+    },
+    "bytes_clients": [
+     {
+      "port": "53028",
+      "seconds": 60.0,
+      "parts_s": 10.0,
+      "kb_s": 20.62,
+      "blocks_kb_s": {
+       "sl": 14.93,
+       "pc": 2.53,
+       "pu": 1.04,
+       "lm": 0.92,
+       "ew": 0.46,
+       "head": 0.35,
+       "sx": 0.29,
+       "qu": 0.09,
+       "dl": 0.02
+      },
+      "reads_s": 655.0,
+      "reads_by_cause": {
+       "split": 255.6,
+       "rw_watched": 85.1,
+       "rw_tail": 76.9,
+       "pc_ids": 63.8,
+       "ru_tail": 60.0,
+       "rw_ins": 50.2,
+       "ru_watched": 29.5,
+       "rw_settle": 10.2,
+       "ru_load": 8.7,
+       "rw_load": 7.0,
+       "rw_settled": 3.3,
+       "ru_settled": 1.7,
+       "ru_settle": 0.8,
+       "ru_next": 0.7,
+       "rw_catch": 0.7,
+       "ru_catch": 0.4,
+       "rw_next": 0.3
+      }
+     }
+    ],
+    "bytes_all_s": {
+     "read": 335.6,
+     "pc": 106.3,
+     "pc_watched": 58.2,
+     "pc_quiet": 34.8,
+     "actors": 756.7,
+     "acted": 93.8,
+     "mach_checks": 446.1,
+     "r_tail": 136.9,
+     "r_settle": 11.0,
+     "r_edges": 46.2,
+     "sx_sides": 30.5,
+     "sx_hinted": 9.3,
+     "sx_packed": 1.3,
+     "ins_takes": 16.0,
+     "ins_puts": 2.7
+    },
+    "ticks": 3603,
+    "per_tick": {
+     "pc": 1.7719
+    },
+    "sources": [
+     {
+      "port": 53028,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 920
+     }
+    ],
+    "sched_report": "[Zenith] bs sched 5815519: sched=false send=false sources=0 running=0 blocked=0 off=0 hit=0 held=0 (0 ticks) miss=0 (late=0 early=0 slow=0 blocked=0 off=0 lost=0 unblocked=0) (0.0% hit, 0.0% with held) checks=0 ticks=0 max/tick=0 carry=0 units=0 jitter_mean=0.00 jitter_max=0 arms=0 ss=0 sv=0\n[Zenith] bs sched_mach 5815519: sched_mach=false puts=0 takes=0 scheduled=0 polled=0 hit=0 held=0 miss=0 (early=0 late=0 slow=0 low_power=0 starved=0 blocked=0 off=0 lost=0) (0.0% hit, 0.0% with held) replans=0 checks=0 seek_reads=0 hold_checks=0 polls_skipped=0 backoffs=0 (blocked=0 starved=0 off=0 misses=0 lost=0) jitter_mean=0.00 jitter_max=0"
+   },
+   {
+    "players": 2,
+    "joined": 2,
+    "ups_median": 60.0,
+    "ups_mean": 59.8,
+    "ups_low5": 58.6,
+    "ups_min": 57.0,
+    "bridge_ms": 9.875,
+    "modules_ms": {
+     "poll": 0.043538,
+     "bridge": 6.861393,
+     "transport": 1.761008,
+     "gc": 1.209432,
+     "pkt:hello": 0.000707,
+     "handshake": 0.0,
+     "pkt:walk": 0.0,
+     "pkt:sub": 0.009151,
+     "pkt:focus": 0.001533,
+     "pkt:map": 0.00127,
+     "pkt:craft": 0.00124,
+     "pkt:chat": 0.0,
+     "tracker": 0.03081,
+     "puppet": 0.159662,
+     "repair": 0.002763,
+     "combat": 0.034574,
+     "turrets": 0.029175,
+     "shots": 0.017801,
+     "driving": 0.010575,
+     "screens": 0.002358,
+     "inventory": 0.067238,
+     "crafting": 0.024897,
+     "research": 0.005802,
+     "world": 0.94159,
+     "movers": 0.269023,
+     "robots": 0.134427,
+     "rb.tick": 0.102465,
+     "belt_items": 0.739701,
+     "bsq.forget": 0.002453,
+     "bsq.edge": 0.000796,
+     "bsq.bre": 0.002228,
+     "bsq.actors": 0.014609,
+     "bsq.sort": 0.005641,
+     "bsq.ring": 0.006558,
+     "bsq.drift": 0.005647,
+     "bs.queue": 0.04165,
+     "bs.scan": 0.012663,
+     "bs.load": 0.008241,
+     "belt_lanes": 0.008595,
+     "ground_items": 0.020245,
+     "fluids_power": 0.081632,
+     "inserters": 0.207558,
+     "map": 0.185338,
+     "map.radars": 0.0,
+     "lod": 0.002696,
+     "trains": 0.013418,
+     "logistics": 0.014647,
+     "platforms": 0.01258,
+     "planets": 2.763068,
+     "space": 0.00469,
+     "collectors": 0.003861,
+     "sky": 0.003553,
+     "pollution": 0.22958,
+     "ui_actions": 0.002776,
+     "alt_mode": 0.015652,
+     "belt_switch": 0.002326,
+     "alerts": 0.432038,
+     "alerts.pass": 0.232315,
+     "equipment": 0.027126,
+     "players": 0.007876,
+     "enemies": 0.016183,
+     "enemy_sight": 0.005258,
+     "requests": 0.007381,
+     "gfx": 0.001979,
+     "mod_gui": 0.00305,
+     "mv.scan": 0.026369,
+     "mv.send": 0.017065,
+     "bsc.flat": 0.001827,
+     "bsc.cum": 6.3e-05,
+     "bsc.drop": 0.003907,
+     "bsc.rest": 0.003656,
+     "bs.feed": 0.046116,
+     "bs.edge": 0.020933,
+     "bse.build": 0.010311,
+     "bse.bin": 0.025609,
+     "bse.send": 0.002487,
+     "bs.emit": 0.067721,
+     "bs.actor": 0.209926,
+     "bs.watch": 0.14501,
+     "bs.drift": 0.012895,
+     "map.count": 0.010914,
+     "map.tiles": 0.015297,
+     "map.strip": 0.104163,
+     "alerts.pick": 0.081034,
+     "alerts.pipe": 0.000149,
+     "alerts.msg": 0.086035,
+     "pkt:hinfo": 0.000221,
+     "pkt:ups": 0.000399,
+     "bs.next": 0.003002,
+     "pkt:research": 0.0,
+     "pkt:open": 0.0,
+     "pkt:close": 0.0,
+     "pkt:pick": 0.0
+    },
+    "governor": {
+     "p_min": 0,
+     "p_median": 0,
+     "p_max": 0,
+     "p_last": 0,
+     "raised": 0,
+     "lowered": 0,
+     "lowest_min": 56.1
+    },
+    "clients": {
+     "53028": {
+      "queued_max": 0,
+      "waiting_max": 0,
+      "rate_max": 1,
+      "seen_max": 59
+     },
+     "50778": {
+      "queued_max": 0,
+      "waiting_max": 2,
+      "rate_max": 1,
+      "seen_max": 59
+     }
+    },
+    "loss": {
+     "received": 1806,
+     "lost": 0
+    },
+    "reliable": {
+     "nacks": 0,
+     "recovered": 0,
+     "lost_reliable": 0
+    },
+    "refused": [],
+    "starved": [],
+    "traffic": {
+     "kb_in_s": 75.08,
+     "pkts_in_s": 30.1,
+     "b_out_s": 773.1,
+     "pkts_out_s": 7.1
+    },
+    "latency": {
+     "hinfo": {
+      "p50": 50.2,
+      "p99": 109.3
+     },
+     "open": {
+      "p50": 47.5,
+      "p99": 68.2
+     },
+     "sub": {
+      "p50": 172.5,
+      "p99": 842.7
+     },
+     "map": {
+      "p50": 44.0,
+      "p99": 1548.7
+     },
+     "minimap": {
+      "p50": 54.7,
+      "p99": 76.6
+     },
+     "pick": {
+      "p50": 40.7,
+      "p99": 133.7
+     }
+    },
+    "bytes_clients": [
+     {
+      "port": "50778",
+      "seconds": 59.8,
+      "parts_s": 10.0,
+      "kb_s": 0.44,
+      "blocks_kb_s": {
+       "head": 0.35,
+       "qu": 0.09
+      },
+      "reads_s": 0.0,
+      "reads_by_cause": {}
+     },
+     {
+      "port": "53028",
+      "seconds": 59.8,
+      "parts_s": 10.5,
+      "kb_s": 30.3,
+      "blocks_kb_s": {
+       "sl": 18.93,
+       "lm": 4.76,
+       "pc": 2.5,
+       "dl": 1.86,
+       "pu": 1.18,
+       "head": 0.37,
+       "sx": 0.29,
+       "ew": 0.27,
+       "qu": 0.09,
+       "sh": 0.05
+      },
+      "reads_s": 774.0,
+      "reads_by_cause": {
+       "split": 311.7,
+       "rw_watched": 79.2,
+       "pc_ids": 72.6,
+       "rw_tail": 68.5,
+       "ru_load": 63.7,
+       "ru_tail": 58.1,
+       "rw_ins": 45.7,
+       "ru_watched": 29.2,
+       "rw_load": 14.4,
+       "rw_settle": 9.6,
+       "ru_next": 7.6,
+       "ru_catch": 5.2,
+       "rw_settled": 3.1,
+       "rw_catch": 1.5,
+       "ru_settled": 1.4,
+       "rw_next": 1.3,
+       "ru_settle": 1.0
+      }
+     }
+    ],
+    "bytes_all_s": {
+     "read": 389.7,
+     "pc": 104.5,
+     "pc_watched": 49.9,
+     "pc_quiet": 46.9,
+     "actors": 750.2,
+     "acted": 78.5,
+     "mach_checks": 516.7,
+     "r_tail": 126.6,
+     "r_settle": 10.6,
+     "r_edges": 42.8,
+     "sx_sides": 32.3,
+     "sx_hinted": 9.4,
+     "sx_packed": 1.4,
+     "ins_takes": 14.3,
+     "ins_puts": 2.5
+    },
+    "ticks": 3589,
+    "per_tick": {
+     "pc": 1.7414
+    },
+    "sources": [
+     {
+      "port": 53028,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 852
+     },
+     {
+      "port": 50778,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 0
+     }
+    ],
+    "sched_report": "[Zenith] bs sched 5820409: sched=false send=false sources=0 running=0 blocked=0 off=0 hit=0 held=0 (0 ticks) miss=0 (late=0 early=0 slow=0 blocked=0 off=0 lost=0 unblocked=0) (0.0% hit, 0.0% with held) checks=0 ticks=0 max/tick=0 carry=0 units=0 jitter_mean=0.00 jitter_max=0 arms=0 ss=0 sv=0\n[Zenith] bs sched_mach 5820409: sched_mach=false puts=0 takes=0 scheduled=0 polled=0 hit=0 held=0 miss=0 (early=0 late=0 slow=0 low_power=0 starved=0 blocked=0 off=0 lost=0) (0.0% hit, 0.0% with held) replans=0 checks=0 seek_reads=0 hold_checks=0 polls_skipped=0 backoffs=0 (blocked=0 starved=0 off=0 misses=0 lost=0) jitter_mean=0.00 jitter_max=0"
+   },
+   {
+    "players": 4,
+    "joined": 4,
+    "ups_median": 57.2,
+    "ups_mean": 54.8,
+    "ups_low5": 47.8,
+    "ups_min": 40.6,
+    "bridge_ms": 15.367,
+    "modules_ms": {
+     "poll": 0.056209,
+     "bridge": 10.522975,
+     "transport": 3.258102,
+     "gc": 1.529733,
+     "pkt:hello": 0.000408,
+     "handshake": 0.014344,
+     "pkt:walk": 0.004478,
+     "pkt:sub": 0.000495,
+     "pkt:focus": 0.0,
+     "pkt:map": 0.001256,
+     "pkt:craft": 0.0,
+     "pkt:chat": 0.0,
+     "tracker": 0.05038,
+     "puppet": 0.27554,
+     "repair": 0.004657,
+     "combat": 0.054863,
+     "turrets": 0.084553,
+     "shots": 0.103383,
+     "driving": 0.018639,
+     "screens": 0.015613,
+     "inventory": 0.080492,
+     "crafting": 0.088058,
+     "research": 0.072328,
+     "world": 0.882452,
+     "movers": 0.309372,
+     "robots": 0.187803,
+     "rb.tick": 0.124764,
+     "belt_items": 2.317675,
+     "bsq.forget": 0.00503,
+     "bsq.edge": 0.001686,
+     "bsq.bre": 0.004474,
+     "bsq.actors": 0.041623,
+     "bsq.sort": 0.010032,
+     "bsq.ring": 0.011363,
+     "bsq.drift": 0.018767,
+     "bs.queue": 0.099156,
+     "bs.scan": 0.019428,
+     "bs.load": 0.28901,
+     "belt_lanes": 0.015597,
+     "ground_items": 0.04031,
+     "fluids_power": 0.11865,
+     "inserters": 0.389588,
+     "map": 0.572047,
+     "map.radars": 0.0,
+     "lod": 0.00474,
+     "trains": 0.030814,
+     "logistics": 0.025184,
+     "platforms": 0.021859,
+     "planets": 2.790746,
+     "space": 0.007753,
+     "collectors": 0.006848,
+     "sky": 0.006767,
+     "pollution": 0.482796,
+     "ui_actions": 0.00499,
+     "alt_mode": 0.06144,
+     "belt_switch": 0.005362,
+     "alerts": 0.501064,
+     "alerts.pass": 0.440075,
+     "equipment": 0.045593,
+     "players": 0.013945,
+     "enemies": 0.027027,
+     "enemy_sight": 0.009332,
+     "requests": 0.018635,
+     "gfx": 0.003486,
+     "mod_gui": 0.005815,
+     "mv.scan": 0.017108,
+     "mv.send": 0.015684,
+     "bsc.flat": 0.004044,
+     "bsc.cum": 3.6e-05,
+     "bsc.drop": 0.002342,
+     "bsc.rest": 0.001887,
+     "bs.feed": 0.149339,
+     "bs.edge": 0.119983,
+     "bse.build": 0.044597,
+     "bse.bin": 0.087354,
+     "bse.send": 0.005548,
+     "bs.emit": 0.18647,
+     "bs.actor": 0.592842,
+     "bs.watch": 0.452689,
+     "bs.drift": 0.09669,
+     "map.count": 0.105018,
+     "map.tiles": 0.018672,
+     "map.strip": 0.333244,
+     "alerts.pick": 0.00766,
+     "alerts.pipe": 9.3e-05,
+     "alerts.msg": 0.011998,
+     "pkt:hinfo": 0.000512,
+     "pkt:ups": 0.000334,
+     "bs.next": 0.00068,
+     "pkt:research": 0.0,
+     "pkt:open": 0.0,
+     "pkt:close": 0.0,
+     "pkt:pick": 0.0
+    },
+    "governor": {
+     "p_min": 5,
+     "p_median": 10,
+     "p_max": 14,
+     "p_last": 14,
+     "raised": 14,
+     "lowered": 0,
+     "lowest_min": 44.9
+    },
+    "clients": {
+     "53028": {
+      "queued_max": 0,
+      "waiting_max": 0,
+      "rate_max": 3,
+      "seen_max": 53
+     },
+     "50778": {
+      "queued_max": 0,
+      "waiting_max": 0,
+      "rate_max": 3,
+      "seen_max": 53
+     },
+     "51772": {
+      "queued_max": 14,
+      "waiting_max": 2,
+      "rate_max": 3,
+      "seen_max": 54
+     },
+     "51773": {
+      "queued_max": 71,
+      "waiting_max": 2,
+      "rate_max": 3,
+      "seen_max": 52
+     }
+    },
+    "loss": {
+     "received": 1657,
+     "lost": 0
+    },
+    "reliable": {
+     "nacks": 0,
+     "recovered": 0,
+     "lost_reliable": 0
+    },
+    "refused": [],
+    "starved": [],
+    "traffic": {
+     "kb_in_s": 49.0,
+     "pkts_in_s": 27.32,
+     "b_out_s": 626.35,
+     "pkts_out_s": 7.62
+    },
+    "latency": {
+     "hinfo": {
+      "p50": 56.1,
+      "p99": 181.2
+     },
+     "open": {
+      "p50": 60.0,
+      "p99": 122.5
+     },
+     "sub": {
+      "p50": 2377.6,
+      "p99": 9762.6
+     },
+     "map": {
+      "p50": 54.0,
+      "p99": 93.1
+     },
+     "minimap": {
+      "p50": 79.8,
+      "p99": 4278.9
+     },
+     "pick": {
+      "p50": 55.0,
+      "p99": 222.1
+     }
+    },
+    "bytes_clients": [
+     {
+      "port": "50778",
+      "seconds": 55.0,
+      "parts_s": 10.0,
+      "kb_s": 0.44,
+      "blocks_kb_s": {
+       "head": 0.35,
+       "qu": 0.09
+      },
+      "reads_s": 0.0,
+      "reads_by_cause": {}
+     },
+     {
+      "port": "51772",
+      "seconds": 55.0,
+      "parts_s": 10.1,
+      "kb_s": 20.9,
+      "blocks_kb_s": {
+       "sl": 12.8,
+       "pc": 3.53,
+       "pu": 1.48,
+       "lm": 1.06,
+       "dl": 0.67,
+       "sh": 0.54,
+       "head": 0.35,
+       "ew": 0.2,
+       "sx": 0.18,
+       "qu": 0.09
+      },
+      "reads_s": 671.6,
+      "reads_by_cause": {
+       "split": 403.6,
+       "pc_ids": 91.7,
+       "ru_tail": 54.5,
+       "rw_watched": 45.2,
+       "ru_watched": 24.0,
+       "ru_settle": 14.0,
+       "ru_load": 12.3,
+       "rw_tail": 7.9,
+       "rw_load": 4.5,
+       "rw_settled": 4.4,
+       "rw_ins": 2.7,
+       "ru_settled": 2.0,
+       "ru_next": 1.6,
+       "rw_next": 1.1,
+       "ru_catch": 0.8,
+       "rw_settle": 0.7,
+       "rw_catch": 0.5
+      }
+     },
+     {
+      "port": "51773",
+      "seconds": 55.0,
+      "parts_s": 10.2,
+      "kb_s": 11.43,
+      "blocks_kb_s": {
+       "sl": 5.83,
+       "lm": 2.2,
+       "pc": 1.66,
+       "pu": 0.65,
+       "dl": 0.36,
+       "head": 0.36,
+       "sh": 0.2,
+       "qu": 0.09,
+       "sx": 0.04,
+       "ew": 0.03
+      },
+      "reads_s": 258.8,
+      "reads_by_cause": {
+       "split": 134.2,
+       "pc_ids": 40.8,
+       "ru_load": 26.8,
+       "ru_tail": 11.4,
+       "rw_load": 10.1,
+       "rw_watched": 8.4,
+       "ru_watched": 8.3,
+       "ru_catch": 4.2,
+       "ru_settle": 3.9,
+       "ru_next": 2.3,
+       "rw_catch": 2.2,
+       "rw_ins": 1.5,
+       "rw_tail": 1.5,
+       "rw_settled": 1.0,
+       "rw_next": 0.9,
+       "ru_settled": 0.8,
+       "rw_settle": 0.2
+      }
+     },
+     {
+      "port": "53028",
+      "seconds": 55.0,
+      "parts_s": 10.0,
+      "kb_s": 20.88,
+      "blocks_kb_s": {
+       "sl": 15.33,
+       "pc": 2.35,
+       "sx": 1.16,
+       "pu": 1.04,
+       "ew": 0.56,
+       "head": 0.35,
+       "qu": 0.09,
+       "sh": 0.0
+      },
+      "reads_s": 514.9,
+      "reads_by_cause": {
+       "split": 192.9,
+       "ru_tail": 137.9,
+       "rw_watched": 68.4,
+       "pc_ids": 63.7,
+       "ru_watched": 32.1,
+       "rw_tail": 9.5,
+       "rw_ins": 8.7,
+       "rw_settle": 1.0,
+       "rw_settled": 0.5,
+       "ru_settle": 0.3,
+       "ru_settled": 0.1
+      }
+     }
+    ],
+    "bytes_all_s": {
+     "read": 518.3,
+     "pc": 316.9,
+     "pc_watched": 109.4,
+     "pc_quiet": 96.3,
+     "actors": 1964.8,
+     "acted": 108.0,
+     "mach_checks": 1597.8,
+     "r_tail": 222.8,
+     "r_settle": 20.2,
+     "r_edges": 55.7,
+     "sx_sides": 179.5,
+     "sx_hinted": 30.2,
+     "sx_packed": 15.6,
+     "ins_takes": 2.3,
+     "ins_puts": 4.2
+    },
+    "ticks": 3297,
+    "per_tick": {
+     "pc": 5.276
+    },
+    "sources": [
+     {
+      "port": 53028,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 902
+     },
+     {
+      "port": 50778,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 0
+     },
+     {
+      "port": 51772,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 428
+     },
+     {
+      "port": 51773,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 1192
+     }
+    ],
+    "sched_report": "[Zenith] bs sched 5824912: sched=false send=false sources=0 running=0 blocked=0 off=0 hit=0 held=0 (0 ticks) miss=0 (late=0 early=0 slow=0 blocked=0 off=0 lost=0 unblocked=0) (0.0% hit, 0.0% with held) checks=0 ticks=0 max/tick=0 carry=0 units=0 jitter_mean=0.00 jitter_max=0 arms=0 ss=0 sv=0\n[Zenith] bs sched_mach 5824912: sched_mach=false puts=0 takes=0 scheduled=0 polled=0 hit=0 held=0 miss=0 (early=0 late=0 slow=0 low_power=0 starved=0 blocked=0 off=0 lost=0) (0.0% hit, 0.0% with held) replans=0 checks=0 seek_reads=0 hold_checks=0 polls_skipped=0 backoffs=0 (blocked=0 starved=0 off=0 misses=0 lost=0) jitter_mean=0.00 jitter_max=0"
+   }
+  ]
+ },
+ "C": {
+  "knee": {
+   "players": 2,
+   "why": "sub p99 739.3 ms > 500; map p99 1556.1 ms > 500"
+  },
+  "rcon": [
+   [
+    "/f3d-bs sched on",
+    "[Zenith] belt simulation switches: feed_edges on, full_area on, inputs_first on, line_rereads on, bound 0.6, actor_backoff on, drift_far on, bre_cap 192, quiet_backoff on, pc_ids off, hold_inputs on, area square, trace_near 48, trace_hops 200, trace_down 8, checkpoints off, crossings hints, own_rate on, period_max 6, drift_watched off, walk_load 1200, walk_near 96, send_cap 30000, extra_spread on,"
+   ],
+   [
+    "/f3d-bs sched_mach on",
+    "[Zenith] belt simulation switches: feed_edges on, full_area on, inputs_first on, line_rereads on, bound 0.6, actor_backoff on, drift_far on, bre_cap 192, quiet_backoff on, pc_ids off, hold_inputs on, area square, trace_near 48, trace_hops 200, trace_down 8, checkpoints off, crossings hints, own_rate on, period_max 6, drift_watched off, walk_load 1200, walk_near 96, send_cap 30000, extra_spread on,"
+   ],
+   [
+    "/f3d-bs sched_send off",
+    "[Zenith] belt simulation switches: feed_edges on, full_area on, inputs_first on, line_rereads on, bound 0.6, actor_backoff on, drift_far on, bre_cap 192, quiet_backoff on, pc_ids off, hold_inputs on, area square, trace_near 48, trace_hops 200, trace_down 8, checkpoints off, crossings hints, own_rate on, period_max 6, drift_watched off, walk_load 1200, walk_near 96, send_cap 30000, extra_spread on,"
+   ]
+  ],
+  "steps": [
+   {
+    "players": 1,
+    "joined": 1,
+    "ups_median": 60.0,
+    "ups_mean": 60.0,
+    "ups_low5": 59.8,
+    "ups_min": 59.3,
+    "bridge_ms": 7.707,
+    "modules_ms": {
+     "poll": 0.048697,
+     "bridge": 5.027495,
+     "transport": 1.795241,
+     "gc": 0.835493,
+     "pkt:hello": 0.000654,
+     "handshake": 0.0,
+     "pkt:walk": 0.004985,
+     "pkt:sub": 0.001636,
+     "pkt:focus": 0.000709,
+     "pkt:map": 0.001106,
+     "pkt:craft": 0.0,
+     "pkt:chat": 0.0,
+     "tracker": 0.017434,
+     "puppet": 0.121764,
+     "repair": 0.001852,
+     "combat": 0.019829,
+     "turrets": 0.010727,
+     "shots": 0.131117,
+     "driving": 0.006511,
+     "screens": 0.001673,
+     "inventory": 0.056577,
+     "crafting": 0.017982,
+     "research": 0.003559,
+     "world": 0.200545,
+     "movers": 0.205968,
+     "robots": 0.068402,
+     "rb.tick": 0.051191,
+     "belt_items": 0.197769,
+     "bsq.forget": 0.00092,
+     "bsq.edge": 0.000508,
+     "bsq.bre": 0.001265,
+     "bsq.actors": 0.001914,
+     "bsq.sort": 0.001376,
+     "bsq.ring": 0.000379,
+     "bsq.drift": 0.000961,
+     "bs.queue": 0.009699,
+     "bs.sched": 0.011413,
+     "bs.scan": 0.001273,
+     "bs.load": 0.005021,
+     "belt_lanes": 0.004954,
+     "ground_items": 0.009859,
+     "fluids_power": 0.016499,
+     "inserters": 0.031064,
+     "map": 0.05187,
+     "map.radars": 0.0,
+     "lod": 0.001475,
+     "trains": 0.007105,
+     "logistics": 0.009843,
+     "platforms": 0.007042,
+     "planets": 3.159313,
+     "space": 0.003243,
+     "collectors": 0.002364,
+     "sky": 0.00204,
+     "pollution": 0.128705,
+     "ui_actions": 0.001626,
+     "alt_mode": 0.006343,
+     "belt_switch": 0.001503,
+     "alerts": 0.262068,
+     "alerts.pass": 0.173179,
+     "equipment": 0.019848,
+     "players": 0.005785,
+     "enemies": 0.008017,
+     "enemy_sight": 0.003462,
+     "requests": 0.004183,
+     "gfx": 0.001283,
+     "mod_gui": 0.001859,
+     "mv.scan": 0.007959,
+     "mv.send": 0.097842,
+     "bsc.flat": 7.9e-05,
+     "bs.feed": 0.000318,
+     "bs.edge": 0.000186,
+     "bse.build": 0.003208,
+     "bse.bin": 0.005252,
+     "bse.send": 0.001248,
+     "bs.emit": 0.032666,
+     "bsc.cum": 1.6e-05,
+     "bsc.drop": 0.000585,
+     "bsc.rest": 0.000153,
+     "bs.actor": 0.0,
+     "bs.watch": 0.0,
+     "bs.drift": 0.0,
+     "map.count": 0.004751,
+     "map.tiles": 0.003308,
+     "map.strip": 0.014478,
+     "pkt:hinfo": 0.000335,
+     "alerts.pick": 0.023957,
+     "alerts.pipe": 7.5e-05,
+     "alerts.msg": 0.027157,
+     "pkt:ups": 0.000426,
+     "bs.next": 0.0,
+     "pkt:research": 0.0
+    },
+    "governor": {},
+    "clients": {
+     "51775": {
+      "queued_max": 0,
+      "waiting_max": 0,
+      "rate_max": 0,
+      "seen_max": 59
+     }
+    },
+    "loss": {
+     "received": 3603,
+     "lost": 0
+    },
+    "reliable": {
+     "nacks": 0,
+     "recovered": 0,
+     "lost_reliable": 0
+    },
+    "refused": [],
+    "starved": [],
+    "traffic": {
+     "kb_in_s": 71.0,
+     "pkts_in_s": 60.0,
+     "b_out_s": 462.9,
+     "pkts_out_s": 7.7
+    },
+    "latency": {
+     "hinfo": {
+      "p50": 35.4,
+      "p99": 59.5
+     },
+     "sub": {
+      "p50": 112.6,
+      "p99": 410.5
+     },
+     "minimap": {
+      "p50": 36.1,
+      "p99": 52.1
+     }
+    },
+    "bytes_clients": [
+     {
+      "port": "51775",
+      "seconds": 60.1,
+      "parts_s": 10.0,
+      "kb_s": 0.48,
+      "blocks_kb_s": {
+       "head": 0.35,
+       "qu": 0.09,
+       "dl": 0.04
+      },
+      "reads_s": 6.6,
+      "reads_by_cause": {
+       "split": 6.6
+      }
+     }
+    ],
+    "bytes_all_s": {
+     "pc_quiet": 0.0,
+     "actors": 226.7,
+     "acted": 0.7,
+     "mach_checks": 215.8
+    },
+    "ticks": 3604,
+    "per_tick": {
+     "sched_carry": 0.6651,
+     "sched_checks": 28.6274,
+     "sched_gone": 0.0461,
+     "sched_mach_polls_skipped": 0.018,
+     "sched_research": 0.0003,
+     "sched_ticks": 0.2331,
+     "sched_units": 57.3008,
+     "sm_checks": 28.6274,
+     "sm_miss": 0.0006,
+     "sm_miss_lost": 0.0003,
+     "sm_miss_starved": 0.0003,
+     "sm_polled": 0.0952,
+     "sm_polled_blocked": 0.0916,
+     "sm_polled_lost": 0.0014,
+     "sm_polled_starved": 0.0022,
+     "sm_seek_reads": 28.5491
+    },
+    "sources": [
+     {
+      "port": 51775,
+      "sources": 113,
+      "running": 0,
+      "machine": 113,
+      "lanes": 0
+     }
+    ],
+    "sched_report": "[Zenith] bs sched 5815505: sched=true send=false sources=113 running=0 blocked=113 off=0 hit=0 held=0 (0 ticks) miss=0 (late=0 early=0 slow=0 blocked=0 off=0 lost=0 unblocked=0) (0.0% hit, 0.0% with held) checks=252862 ticks=1931 max/tick=256 carry=5288 units=505831 jitter_mean=0.00 jitter_max=0 arms=279 ss=0 sv=0\n[Zenith] bs sched_mach 5815505: sched_mach=true puts=42 takes=71 scheduled=0 polled=113 hit=0 held=0 miss=2 (early=0 late=0 slow=0 low_power=0 starved=1 blocked=0 off=0 lost=1) (0.0% hit, 0.0% with held) replans=0 checks=252862 seek_reads=251725 hold_checks=59 polls_skipped=863 backoffs=622 (blocked=558 starved=49 off=0 misses=0 lost=15) jitter_mean=0.00 jitter_max=0"
+   },
+   {
+    "players": 2,
+    "joined": 2,
+    "ups_median": 60.0,
+    "ups_mean": 59.0,
+    "ups_low5": 51.4,
+    "ups_min": 49.4,
+    "bridge_ms": 9.498,
+    "modules_ms": {
+     "poll": 0.049431,
+     "bridge": 6.516277,
+     "transport": 1.830238,
+     "gc": 1.101595,
+     "pkt:hello": 0.001017,
+     "handshake": 0.0,
+     "pkt:walk": 0.0,
+     "pkt:sub": 0.007937,
+     "pkt:focus": 0.001434,
+     "pkt:map": 0.001508,
+     "pkt:craft": 0.0,
+     "pkt:chat": 0.0,
+     "tracker": 0.034261,
+     "puppet": 0.168094,
+     "repair": 0.002966,
+     "combat": 0.03637,
+     "turrets": 0.034683,
+     "shots": 0.062389,
+     "driving": 0.011171,
+     "screens": 0.002853,
+     "inventory": 0.066059,
+     "crafting": 0.026015,
+     "research": 0.006038,
+     "world": 0.929707,
+     "movers": 0.210524,
+     "robots": 0.116231,
+     "rb.tick": 0.082576,
+     "belt_items": 0.501709,
+     "bsq.forget": 0.001879,
+     "bsq.edge": 0.000854,
+     "bsq.bre": 0.002247,
+     "bsq.actors": 0.003744,
+     "bsq.sort": 0.002905,
+     "bsq.ring": 0.001031,
+     "bsq.drift": 0.00178,
+     "bs.queue": 0.018623,
+     "bs.sched": 0.188661,
+     "bs.scan": 0.008314,
+     "bs.load": 0.030955,
+     "belt_lanes": 0.008584,
+     "ground_items": 0.020074,
+     "fluids_power": 0.045532,
+     "inserters": 0.13645,
+     "map": 0.129875,
+     "map.radars": 0.0,
+     "lod": 0.002486,
+     "trains": 0.012762,
+     "logistics": 0.016032,
+     "platforms": 0.012901,
+     "planets": 2.797053,
+     "space": 0.004631,
+     "collectors": 0.003787,
+     "sky": 0.003617,
+     "pollution": 0.235547,
+     "ui_actions": 0.002594,
+     "alt_mode": 0.007561,
+     "belt_switch": 0.002476,
+     "alerts": 0.452825,
+     "alerts.pass": 0.217916,
+     "equipment": 0.029899,
+     "players": 0.008544,
+     "enemies": 0.017008,
+     "enemy_sight": 0.00513,
+     "requests": 0.006878,
+     "gfx": 0.002088,
+     "mod_gui": 0.003009,
+     "mv.scan": 0.013176,
+     "mv.send": 0.018308,
+     "bsc.flat": 0.000393,
+     "bs.feed": 0.004488,
+     "bs.edge": 0.003738,
+     "bse.build": 0.005958,
+     "bse.bin": 0.010416,
+     "bse.send": 0.002356,
+     "bs.emit": 0.054288,
+     "bsc.cum": 5.9e-05,
+     "bsc.drop": 0.001809,
+     "bsc.rest": 0.001001,
+     "bs.actor": 0.024053,
+     "bs.watch": 0.003129,
+     "bs.drift": 0.000284,
+     "map.count": 0.010183,
+     "map.tiles": 0.010834,
+     "map.strip": 0.054933,
+     "pkt:hinfo": 0.000174,
+     "alerts.pick": 0.102151,
+     "alerts.pipe": 0.000152,
+     "alerts.msg": 0.111799,
+     "pkt:ups": 0.000379,
+     "bs.next": 0.0,
+     "pkt:research": 0.0,
+     "pkt:pick": 0.0
+    },
+    "governor": {
+     "p_min": 0,
+     "p_median": 0,
+     "p_max": 1,
+     "p_last": 1,
+     "raised": 1,
+     "lowered": 0,
+     "lowest_min": 50.1
+    },
+    "clients": {
+     "51775": {
+      "queued_max": 0,
+      "waiting_max": 0,
+      "rate_max": 1,
+      "seen_max": 54
+     },
+     "55692": {
+      "queued_max": 7,
+      "waiting_max": 3,
+      "rate_max": 1,
+      "seen_max": 54
+     }
+    },
+    "loss": {
+     "received": 1774,
+     "lost": 0
+    },
+    "reliable": {
+     "nacks": 0,
+     "recovered": 0,
+     "lost_reliable": 0
+    },
+    "refused": [],
+    "starved": [],
+    "traffic": {
+     "kb_in_s": 53.45,
+     "pkts_in_s": 29.55,
+     "b_out_s": 715.25,
+     "pkts_out_s": 6.75
+    },
+    "latency": {
+     "hinfo": {
+      "p50": 45.4,
+      "p99": 134.6
+     },
+     "sub": {
+      "p50": 194.5,
+      "p99": 739.3
+     },
+     "map": {
+      "p50": 43.7,
+      "p99": 1556.1
+     },
+     "minimap": {
+      "p50": 45.2,
+      "p99": 99.4
+     },
+     "pick": {
+      "p50": 39.2,
+      "p99": 78.1
+     }
+    },
+    "bytes_clients": [
+     {
+      "port": "51775",
+      "seconds": 58.9,
+      "parts_s": 10.4,
+      "kb_s": 11.39,
+      "blocks_kb_s": {
+       "sl": 5.34,
+       "lm": 3.77,
+       "pc": 0.72,
+       "dl": 0.71,
+       "head": 0.37,
+       "pu": 0.36,
+       "qu": 0.09,
+       "sh": 0.02,
+       "ew": 0.0
+      },
+      "reads_s": 154.8,
+      "reads_by_cause": {
+       "ru_load": 54.9,
+       "split": 53.9,
+       "pc_ids": 22.9,
+       "rw_load": 9.8,
+       "ru_catch": 7.7,
+       "ru_next": 3.1,
+       "rw_catch": 1.2,
+       "rw_next": 1.1,
+       "ru_settled": 0.2,
+       "rw_tail": 0.0,
+       "rw_watched": 0.0
+      }
+     },
+     {
+      "port": "55692",
+      "seconds": 58.9,
+      "parts_s": 10.0,
+      "kb_s": 0.44,
+      "blocks_kb_s": {
+       "head": 0.35,
+       "qu": 0.09
+      },
+      "reads_s": 0.0,
+      "reads_by_cause": {}
+     }
+    ],
+    "bytes_all_s": {
+     "read": 78.0,
+     "pc": 30.7,
+     "pc_watched": 3.8,
+     "pc_quiet": 0.1,
+     "actors": 88.5,
+     "acted": 0.5,
+     "mach_checks": 84.8,
+     "r_tail": 0.0,
+     "r_edges": 0.0,
+     "sx_sides": 2.3
+    },
+    "ticks": 3537,
+    "per_tick": {
+     "pc": 0.523,
+     "sched_arms": 0.151,
+     "sched_carry": 2.0269,
+     "sched_checks": 34.2856,
+     "sched_gone": 0.0546,
+     "sched_mach_polls_skipped": 0.0085,
+     "sched_ticks": 0.1645,
+     "sched_units": 68.6262,
+     "sm_arms": 0.151,
+     "sm_checks": 34.2856,
+     "sm_seek_reads": 34.1346
+    },
+    "sources": [
+     {
+      "port": 51775,
+      "sources": 341,
+      "running": 20,
+      "machine": 341,
+      "lanes": 2102
+     },
+     {
+      "port": 55692,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 0
+     }
+    ],
+    "sched_report": "[Zenith] bs sched 5820354: sched=true send=false sources=341 running=18 blocked=0 off=323 hit=0 held=0 (0 ticks) miss=0 (late=0 early=0 slow=0 blocked=0 off=0 lost=0 unblocked=0) (0.0% hit, 0.0% with held) checks=375715 ticks=2528 max/tick=256 carry=12804 units=752091 jitter_mean=0.00 jitter_max=0 arms=1063 ss=0 sv=0\n[Zenith] bs sched_mach 5820354: sched_mach=true puts=145 takes=196 scheduled=18 polled=0 hit=0 held=0 miss=2 (early=0 late=0 slow=0 low_power=0 starved=1 blocked=0 off=0 lost=1) (0.0% hit, 0.0% with held) replans=0 checks=375715 seek_reads=373883 hold_checks=63 polls_skipped=909 backoffs=622 (blocked=558 starved=49 off=0 misses=0 lost=15) jitter_mean=0.00 jitter_max=0"
+   },
+   {
+    "players": 4,
+    "joined": 4,
+    "ups_median": 58.1,
+    "ups_mean": 56.9,
+    "ups_low5": 50.6,
+    "ups_min": 44.1,
+    "bridge_ms": 13.502,
+    "modules_ms": {
+     "poll": 0.057267,
+     "bridge": 10.285028,
+     "transport": 3.149516,
+     "gc": 0.009968,
+     "pkt:hello": 0.000622,
+     "handshake": 0.0,
+     "pkt:walk": 0.004458,
+     "pkt:sub": 0.00043,
+     "pkt:focus": 0.000109,
+     "pkt:map": 0.000704,
+     "pkt:craft": 0.0,
+     "pkt:chat": 0.0,
+     "tracker": 0.045897,
+     "puppet": 0.308086,
+     "repair": 0.0054,
+     "combat": 0.066444,
+     "turrets": 0.053938,
+     "shots": 0.025592,
+     "driving": 0.019422,
+     "screens": 0.010054,
+     "inventory": 0.102138,
+     "crafting": 0.044966,
+     "research": 0.01001,
+     "world": 0.426374,
+     "movers": 0.161489,
+     "robots": 0.157581,
+     "rb.tick": 0.095029,
+     "belt_items": 2.305445,
+     "bsq.forget": 0.004963,
+     "bsq.edge": 0.001757,
+     "bsq.bre": 0.004765,
+     "bsq.actors": 0.029677,
+     "bsq.sort": 0.003616,
+     "bsq.ring": 0.003619,
+     "bsq.drift": 0.00717,
+     "bs.queue": 0.062258,
+     "bs.sched": 1.164443,
+     "bs.scan": 0.009518,
+     "bs.load": 0.016317,
+     "belt_lanes": 0.016259,
+     "ground_items": 0.04184,
+     "fluids_power": 0.062432,
+     "inserters": 0.146493,
+     "map": 0.586526,
+     "map.radars": 0.0,
+     "lod": 0.005149,
+     "trains": 0.02771,
+     "logistics": 0.027013,
+     "platforms": 0.025599,
+     "planets": 3.88428,
+     "space": 0.008407,
+     "collectors": 0.007238,
+     "sky": 0.006913,
+     "pollution": 0.507111,
+     "ui_actions": 0.004986,
+     "alt_mode": 0.09582,
+     "belt_switch": 0.005697,
+     "alerts": 0.390639,
+     "alerts.pass": 0.258677,
+     "equipment": 0.046061,
+     "players": 0.016162,
+     "enemies": 0.021836,
+     "enemy_sight": 0.010122,
+     "requests": 0.012792,
+     "gfx": 0.004084,
+     "mod_gui": 0.005899,
+     "mv.scan": 0.001568,
+     "mv.send": 0.00903,
+     "bsc.flat": 0.000664,
+     "bs.feed": 0.078491,
+     "bs.edge": 0.058188,
+     "bse.build": 0.015818,
+     "bse.bin": 0.024958,
+     "bse.send": 0.005034,
+     "bs.emit": 0.121574,
+     "bsc.cum": 4.8e-05,
+     "bsc.drop": 0.001864,
+     "bsc.rest": 0.001608,
+     "bs.actor": 0.36578,
+     "bs.watch": 0.04244,
+     "bs.drift": 0.0157,
+     "map.count": 0.134711,
+     "map.tiles": 0.023933,
+     "map.strip": 0.299707,
+     "pkt:hinfo": 0.000352,
+     "alerts.pick": 0.051195,
+     "alerts.pipe": 6.7e-05,
+     "alerts.msg": 0.05459,
+     "pkt:ups": 0.00018,
+     "bs.next": 0.000682,
+     "pkt:research": 0.0,
+     "pkt:pick": 0.0
+    },
+    "governor": {
+     "p_min": 8,
+     "p_median": 12,
+     "p_max": 14,
+     "p_last": 14,
+     "raised": 14,
+     "lowered": 0,
+     "lowest_min": 47.5
+    },
+    "clients": {
+     "51775": {
+      "queued_max": 0,
+      "waiting_max": 0,
+      "rate_max": 3,
+      "seen_max": 62
+     },
+     "55692": {
+      "queued_max": 9,
+      "waiting_max": 0,
+      "rate_max": 3,
+      "seen_max": 62
+     },
+     "64594": {
+      "queued_max": 0,
+      "waiting_max": 1,
+      "rate_max": 3,
+      "seen_max": 62
+     },
+     "64595": {
+      "queued_max": 4,
+      "waiting_max": 0,
+      "rate_max": 3,
+      "seen_max": 53
+     }
+    },
+    "loss": {
+     "received": 1714,
+     "lost": 0
+    },
+    "reliable": {
+     "nacks": 0,
+     "recovered": 0,
+     "lost_reliable": 0
+    },
+    "refused": [],
+    "starved": [],
+    "traffic": {
+     "kb_in_s": 29.13,
+     "pkts_in_s": 28.6,
+     "b_out_s": 586.4,
+     "pkts_out_s": 7.5
+    },
+    "latency": {
+     "hinfo": {
+      "p50": 53.1,
+      "p99": 127.2
+     },
+     "open": {
+      "p50": 51.9,
+      "p99": 91.4
+     },
+     "sub": {
+      "p50": 412.2,
+      "p99": 7141.7
+     },
+     "map": {
+      "p50": 61.4,
+      "p99": 90.7
+     },
+     "minimap": {
+      "p50": 63.8,
+      "p99": 427.4
+     },
+     "pick": {
+      "p50": 51.1,
+      "p99": 121.1
+     }
+    },
+    "bytes_clients": [
+     {
+      "port": "51775",
+      "seconds": 57.0,
+      "parts_s": 10.0,
+      "kb_s": 0.44,
+      "blocks_kb_s": {
+       "head": 0.35,
+       "qu": 0.09
+      },
+      "reads_s": 0.0,
+      "reads_by_cause": {}
+     },
+     {
+      "port": "55692",
+      "seconds": 57.0,
+      "parts_s": 10.0,
+      "kb_s": 0.44,
+      "blocks_kb_s": {
+       "head": 0.35,
+       "qu": 0.09
+      },
+      "reads_s": 0.0,
+      "reads_by_cause": {}
+     },
+     {
+      "port": "64594",
+      "seconds": 57.0,
+      "parts_s": 10.1,
+      "kb_s": 11.47,
+      "blocks_kb_s": {
+       "sl": 4.3,
+       "pc": 3.21,
+       "pu": 1.32,
+       "lm": 0.98,
+       "dl": 0.63,
+       "sh": 0.49,
+       "head": 0.35,
+       "qu": 0.09,
+       "ew": 0.05,
+       "sx": 0.04
+      },
+      "reads_s": 571.3,
+      "reads_by_cause": {
+       "split": 428.2,
+       "pc_ids": 81.4,
+       "rw_watched": 11.3,
+       "ru_load": 10.5,
+       "ru_tail": 9.8,
+       "ru_watched": 9.6,
+       "rw_load": 4.5,
+       "ru_settle": 4.2,
+       "rw_tail": 3.4,
+       "ru_next": 2.0,
+       "rw_ins": 1.4,
+       "ru_catch": 1.2,
+       "rw_settled": 1.1,
+       "rw_next": 0.9,
+       "ru_settled": 0.8,
+       "rw_settle": 0.5,
+       "rw_catch": 0.4
+      }
+     },
+     {
+      "port": "64595",
+      "seconds": 57.0,
+      "parts_s": 10.0,
+      "kb_s": 0.44,
+      "blocks_kb_s": {
+       "head": 0.35,
+       "qu": 0.09
+      },
+      "reads_s": 0.0,
+      "reads_by_cause": {}
+     }
+    ],
+    "bytes_all_s": {
+     "read": 61.6,
+     "pc": 134.3,
+     "pc_watched": 38.5,
+     "pc_quiet": 40.6,
+     "actors": 795.1,
+     "acted": 6.9,
+     "mach_checks": 800.1,
+     "r_tail": 13.2,
+     "r_settle": 4.7,
+     "r_edges": 12.2,
+     "sx_sides": 63.6,
+     "sx_hinted": 0.8,
+     "sx_packed": 2.4,
+     "ins_takes": 0.7,
+     "ins_puts": 0.1
+    },
+    "ticks": 3418,
+    "per_tick": {
+     "pc": 2.2323,
+     "sched_arms": 0.0155,
+     "sched_carry": 1.1603,
+     "sched_checks": 77.5638,
+     "sched_mach_polls_skipped": 0.7013,
+     "sched_polls_skipped": 0.1831,
+     "sched_ticks": 0.9646,
+     "sched_units": 155.0595,
+     "sm_arms": 0.0143,
+     "sm_checks": 77.5474,
+     "sm_hit": 0.0006,
+     "sm_hold_checks": 0.2244,
+     "sm_holds": 0.0038,
+     "sm_jit_sum": 0.002,
+     "sm_miss": 0.0111,
+     "sm_miss_early": 0.0006,
+     "sm_miss_late": 0.0006,
+     "sm_miss_lost": 0.0099,
+     "sm_polled": 0.244,
+     "sm_polled_blocked": 0.2068,
+     "sm_polled_lost": 0.0132,
+     "sm_polled_misses": 0.0026,
+     "sm_polled_starved": 0.0214,
+     "sm_seek_reads": 76.9228
+    },
+    "sources": [
+     {
+      "port": 51775,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 0
+     },
+     {
+      "port": 55692,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 0
+     },
+     {
+      "port": 64594,
+      "sources": 303,
+      "running": 1,
+      "machine": 299,
+      "lanes": 392
+     },
+     {
+      "port": 64595,
+      "sources": 0,
+      "running": 0,
+      "machine": 0,
+      "lanes": 0
+     }
+    ],
+    "sched_report": "[Zenith] bs sched 5824837: sched=true send=false sources=0 running=0 blocked=0 off=0 hit=0 held=5 (0 ticks) miss=0 (late=0 early=0 slow=0 blocked=0 off=0 lost=0 unblocked=0) (0.0% hit, 100.0% with held) checks=734486 ticks=6262 max/tick=256 carry=20818 units=1471351 jitter_mean=0.00 jitter_max=0 arms=2003 ss=0 sv=0\n[Zenith] bs sched_mach 5824837: sched_mach=true puts=0 takes=0 scheduled=0 polled=0 hit=13 held=5 miss=63 (early=4 late=12 slow=0 low_power=0 starved=3 blocked=0 off=0 lost=44) (16.0% hit, 22.2% with held) replans=2 checks=734430 seek_reads=729129 hold_checks=1223 polls_skipped=3952 backoffs=1481 (blocked=1271 starved=126 off=0 misses=9 lost=75) jitter_mean=0.26 jitter_max=7"
+   }
+  ]
+ }
+}

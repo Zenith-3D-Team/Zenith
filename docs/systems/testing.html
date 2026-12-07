@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Testing and tools</title>
+<meta name="zenith-doc" content="group=Overview; order=6; summary=How Zenith is checked: tools/check.py and its suites, the mock server, the fake Factorio API, live_check, the benches, and what headless only and seen in a window mean.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:640px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.chips button{min-height:34px;min-width:44px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer;font:13px system-ui,sans-serif}
+.chips button[aria-pressed=true]{border-color:var(--accent);background:var(--code);font-weight:700}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0}
+.card dl{margin:0;display:grid;grid-template-columns:max-content 1fr;gap:4px 12px}.card dt{color:var(--muted)}.card dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.ladder{display:flex;flex-direction:column;gap:4px}.ladder button{text-align:left;min-height:36px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer;font:14px system-ui,sans-serif}
+.ladder button[aria-pressed=true]{border-color:var(--accent);background:var(--code)}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Testing and tools</h1>
+<p class="lead">Zenith is checked in layers, from fast scripts that need no game to long runs against a real Factorio. This page lists the layers, what each can prove, and what the status lines mean when they say "headless only" or "seen in a window".</p>
+
+<h2>What it does and why</h2>
+<p>Zenith has three moving parts: the Lua bridge mod, the Godot client and the protocol between them. A change can break any of them in ways the others do not show, and the real game is slow to start. So most checks run <em>without</em> Factorio: the mod's Lua is run against a fake copy of Factorio's API, the client is run against a mock server, and Godot tests run headless (no window, muted). Real Factorio and real windows are used for the final proof.</p>
+<p>The everyday entry point is one script, <code>tools/check.py</code>. It looks at which files changed against <code>main</code> and runs only the checks those files can break; heavy suites run once at the end.</p>
+
+<h2>Diagram: the layers</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 860 280" role="img" aria-label="Test layers from fake API to window play-test">
+<rect class="box" x="10" y="20" width="150" height="70" rx="8"/><text x="20" y="42" font-weight="700">Fake API</text><text class="m" x="20" y="60">tools/mod_tests/</text><text class="m" x="20" y="76">fake_factorio.lua</text>
+<rect class="box" x="180" y="20" width="150" height="70" rx="8"/><text x="190" y="42" font-weight="700">Mock server</text><text class="m" x="190" y="60">tools/mock_server.py</text><text class="m" x="190" y="76">speaks the protocol</text>
+<rect class="box a" x="350" y="20" width="150" height="70" rx="8"/><text x="360" y="42" font-weight="700">Headless Godot</text><text class="m" x="360" y="60">client/tests/*.gd</text><text class="m" x="360" y="76">via tools/check.py</text>
+<rect class="box b" x="520" y="20" width="150" height="70" rx="8"/><text x="530" y="42" font-weight="700">Live check</text><text class="m" x="530" y="60">tools/live_check.py</text><text class="m" x="530" y="76">real headless Factorio</text>
+<rect class="box b" x="690" y="20" width="160" height="70" rx="8"/><text x="700" y="42" font-weight="700">Benches</text><text class="m" x="700" y="60">tools/bench/*, soak</text><text class="m" x="700" y="76">window + real server</text>
+<path class="ar" d="M85 90 V130 M255 90 V130 M425 90 V130 M595 90 V130 M770 90 V130"/>
+<rect class="box" x="10" y="130" width="840" height="50" rx="8"/>
+<text x="24" y="152">tools/protocol.py validates every message from the real mod (mod tests) and from the mock (test_mock_server).</text>
+<text class="m" x="24" y="170">So the mod, the mock and the written protocol cannot drift apart without a test failing.</text>
+<rect class="box a" x="10" y="200" width="840" height="60" rx="8"/>
+<text x="24" y="224" font-weight="700">The owner's window play-test</text><text class="m" x="24" y="244">Only a real window and a real game show how it looks and feels; nothing above replaces it.</text>
+</svg>
+<figcaption>Left to right: faster and cheaper to cheaper-in-evidence; bottom: the final check.</figcaption>
+</figure>
+
+<h2>Interactive: which check covers which part</h2>
+<p>Pick a part of the loop. The card lists the checks that cover it, the command, and what that layer cannot show. Names come from the registry in <code>tools/check.py</code> (194 entries; by count 38 marked <code>fast</code> and 156 <code>godot</code>) and from the tools' own headers.</p>
+<div class="fig">
+<div class="chips" id="parts" role="group" aria-label="Parts of the loop"></div>
+<div class="card" id="card" aria-live="polite"></div>
+</div>
+
+<h2>Interactive: what "verified" means</h2>
+<p>Status lines carry words that say how far a change was checked. Tap a step to see what it proves and what it cannot.</p>
+<div class="fig">
+<div class="ladder" id="ladder" role="group" aria-label="Evidence levels"></div>
+<div class="card" id="lcard" aria-live="polite"></div>
+</div>
+
+<h2>The tools in turn</h2>
+<h3>tools/check.py</h3>
+<p>Run <code>python tools/check.py</code> while working. Modes (from its own header): no flags = checks for files changed since the branch left <code>main</code>; <code>--list</code> shows what would run; <code>--ui _sec1,_sec2</code> runs sections of the big UI test; <code>--done</code> adds the slower checks (whole UI test, model loading, model textures); <code>--all fast</code> = every fast suite (the Lua suites, the mock's, gdparse, the models check); <code>--all godot</code> = the headless Godot tests CI runs; <code>--all both</code>; <code>--no-factorio</code> runs the Godot tests as CI sees them. A failing check is run once more in the default mode and reported as flaky if it then passes; <code>--all</code> runs each once. Each run logs time and result to <code>art-src/check-log.jsonl</code> and its whole output to <code>art-src/check-logs/</code>. Godot runs have a time limit (360 s) and also fail on a script error, which an exit code alone would hide.</p>
+<h3>Mod tests and the fake API</h3>
+<p><code>tools/mod_tests/fake_factorio.lua</code> is a small stand-in for Factorio's runtime API. Like the real one, reading a key an object does not have is an error, so a typo or an API call that does not exist fails in tests instead of in the game. <code>test_bridge.py</code> runs the mod's <code>control.lua</code> against it (needs Python's <code>lupa</code>), <code>--binary</code> repeats every check with binary frames. A new API key used by the mod must be added to the fake and its test.</p>
+<h3>Mock server</h3>
+<p><code>tools/mock_server.py</code> stands in for Factorio plus the bridge: a generated world, a character that walks, builds and mines, machine screens, a train, robots, biters, a space platform. <code>--drop 0.05</code> loses 5% of packets to exercise resync; <code>--busy</code> builds a base of about 20,000 entities for benches. Client development and most client tests need no Factorio.</p>
+<h3>live_check.py</h3>
+<p><code>tools/live_check.py</code> plays the client over UDP against a real running headless server (handshake, chunks, walking, building, belts, fluids, circuits, trains, combat, UI data ...) and uses RCON for what the protocol cannot show. It checks every message with <code>protocol.py</code>. <code>--binary</code> asks for binary frames; <code>--only &lt;section&gt;</code> runs one area. Close the Godot client first: it binds the client's port 34201. Commands starting <code>/c</code> disable achievements on the save.</p>
+<h3>Benches</h3>
+<div class="tablewrap"><table>
+<tr><th>Tool</th><th>What it measures</th></tr>
+<tr><td><code>tools/bench/walk_bench.py</code></td><td>Smoothness while walking: a headless server on a copy of a bus save, the client in a window (muted) running the stutter probe's route; frame percentiles (p50, p99, worst).</td></tr>
+<tr><td><code>tools/bench/world_stream.py</code></td><td>Replay of the mock's busy base through the chunk builds, headless, once per switch setting: microseconds per entity, with hashes that must match between settings.</td></tr>
+<tr><td><code>tools/bench/bridge_load.py</code></td><td>Multiplayer load: N simulated players on one headless server (<code>--players 1,2,4,8,9</code>); UPS, the bridge's ms a tick by module, queues, losses, the knee.</td></tr>
+<tr><td><code>tools/bench/soak/soak.py</code></td><td>Hours-long windowed run against real headless Factorio with a driver add-on, recording frames, memory and the server's UPS (Windows).</td></tr>
+<tr><td><code>tools/bench/compare_builds.py</code></td><td>The same batch on two builds (tags, zips or checkouts), taking turns, for a before/after table.</td></tr>
+<tr><td><code>tools/busy_base.py</code></td><td>Builds a dense running base next to the bridge's character over RCON and measures what the bridge costs a tick.</td></tr>
+</table></div>
+<p>Words used there: <strong>probe</strong> = the client's <code>--stutter-probe=&lt;out.json&gt;[@route]</code>, which walks a fixed route and records each frame; <strong>p99</strong> = the frame time 99 % of frames beat (the slow tail that is felt as stutter); <strong>UPS</strong> = the game's updates per second, 60 when healthy.</p>
+
+<h2>How it stays in step with Factorio</h2>
+<p>Tests do not run Factorio themselves except <code>live_check</code>, the benches and a few tools. To keep the fake API honest, <code>live_check</code> and the live benches run the same mod against real Factorio 2.1 headless (the project's versions are named in <code>STATUS.md</code>). Anything the fake API accepts but real Factorio rejects shows up there first. Mod code that must be identical on every peer (determinism) has a two-peer test in <code>test_bridge</code> that fails on code reading divergent state (<code>STATUS.md</code>, rel-031-fix2).</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Name</th><th>What</th></tr>
+<tr><td><code>--ui &lt;sections&gt;</code> (check.py)</td><td>run named UI test sections.</td></tr>
+<tr><td><code>--all fast|godot|both</code></td><td>the CI suites.</td></tr>
+<tr><td><code>--no-factorio</code></td><td>Godot tests as CI sees them.</td></tr>
+<tr><td><code>--drop &lt;p&gt;</code>, <code>--busy</code>, <code>--day-length</code> (mock)</td><td>packet loss, busy base, day length.</td></tr>
+<tr><td><code>--profile shipped|bare</code> (measured client tools such as <code>mem_ab.py</code>; in <code>bridge_load.py</code> <code>--profile</code> names a simulated player instead)</td><td>client with the Zenith pack and the release's add-ons (default) or without (<code>tools/test_profile.py</code>).</td></tr>
+<tr><td><code>--spike-log[=ms]</code></td><td>one line per slow frame (default 33 ms) in <code>user://debug/spikes.log</code>.</td></tr>
+<tr><td><code>GODOT</code></td><td>environment variable naming the Godot console build for check.py.</td></tr>
+</table></div>
+<p>Always run Godot headless and muted with an absolute <code>--log-file</code> (<code>tools/check.py</code> does this) so the owner's own logs are the only ones in the user folder (<code>AGENTS.md</code>).</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Most new work in <code>STATUS.md</code> is "headless only": it passed the checks above, but no one has seen it drawn in a window or played it on real Factorio.</li>
+<li>Private-repository CI runs fail on billing and the GitHub test suites are known to differ from a local run in places (<code>STATUS.md</code>, rel-031-ci).</li>
+<li>One check, <code>inserter_events_test.gd</code>, is excluded from <code>--all godot</code> as blocked by a known client bug (comment in <code>tools/check.py</code>).</li>
+<li>Bench numbers depend on the PC; the second test PC is the reference for GPU and frame-time targets (the goal: 60 fps with a stable p99). <span class="tag">not re-measured here</span></li>
+<li><code>docs/COMMANDS-TESTS.md</code> still says "13 registered native classes"; the code registers 25.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>tools/check.py</code> - the registry of tests (<code>TESTS</code>), area rules and triggers.</li>
+<li><code>tools/mod_tests/</code> - <code>test_bridge.py</code>, <code>fake_factorio.lua</code>, <code>test_fuzz.py</code>, <code>test_binary.py</code>, <code>test_events.py</code>, <code>test_data_stage.py</code>.</li>
+<li><code>tools/mock_server.py</code>, <code>tools/test_mock_server.py</code>, <code>tools/test_mock_fuzz.py</code>, <code>tools/test_relay.py</code>.</li>
+<li><code>tools/live_check.py</code> and <code>tools/live/</code> - the live sections.</li>
+<li><code>tools/bench/</code> - benches and <code>README.md</code> (the cross-PC matrix).</li>
+<li><code>client/tests/</code> - headless Godot tests (<code>ui_test.gd</code>, <code>model_load_test.gd</code>, the <code>*_native_test.gd</code> parity tests).</li>
+<li>See the pages "Wire protocol", "Native C++ library" and "Rendering and frame time".</li>
+</ul>
+</main>
+<script>
+const P=[
+{n:"Bridge mod (Lua)",c:["test_bridge and test_bridge --binary","test_fuzz","test_binary","test_events","test_data_stage"],cmd:"python tools/check.py   (or python tools/mod_tests/test_bridge.py)",live:"tools/live_check.py against real headless Factorio",no:"Real engine timing and the cost per tick on a big base; use busy_base.py and bridge_load.py."},
+{n:"Protocol",c:["tools/protocol.py inside test_bridge and test_mock_server","protocol.doc_problems() (run by test_mock_server): every message has a row in docs/PROTOCOL.md","test_binary: binary frames decode as their JSON"],cmd:"python tools/check.py --all fast",live:"live_check checks every message it receives with protocol.py",no:"Nothing about speed or loss on a real network."},
+{n:"Mock server and relay",c:["test_mock_server","test_mock_fuzz","test_relay (the relay and the mock losing packets)"],cmd:"python tools/check.py --all fast",live:"tools/relay_check.py",no:"The relay on a real second PC over a real network."},
+{n:"Client scripts",c:["gdparse (every .gd parses)","ui_test.gd, run in sections with --ui","client/tests/*.gd by area rules","*_native_test.gd parity tests"],cmd:"python tools/check.py   /   --all godot",live:"a run against the mock or a real server, in a window",no:"How it looks and feels; shaders are often not compiled headless."},
+{n:"Native C++ library",c:["parity tests: both paths on the same input","test_native_portability_check (MSVC-only C++ for CI's GCC)"],cmd:"python tools/check.py --all godot",live:"benches with --belt-sim-native=off versus on",no:"Gains on the owner's GPU and CPU; the numbers quoted are headless."},
+{n:"Models and packs",c:["tools/models/check.py","test_fix_pack","model_load_test.gd and model_textures_test.gd (with --done)"],cmd:"python tools/check.py --done",live:"a window look",no:"Whether a model looks right next to Factorio's sprite."},
+{n:"Release packaging",c:["test_package","test_leak_scan (private paths, personal data)"],cmd:"python tools/check.py   (triggered by tools/release/*)",live:"tools/release/leak_scan.py before any push",no:"A real install on a clean PC."},
+{n:"Performance",c:["walk_bench.py (frame percentiles)","world_stream.py (replay, hashes must match)","bridge_load.py (N players)","soak.py (hours)","compare_builds.py (two builds)"],cmd:"python tools/bench/walk_bench.py --help",live:"all need a real server and, for frames, a window",no:"A bench headless gives no GPU time."}
+];
+const L=[
+{n:"Mock or fake API only",y:"The code runs and sends the right-shaped messages against a stand-in. Catches typos, wrong fields, protocol drift.",no:"Anything about the real game's rules and the real engine's limits."},
+{n:"Headless Godot test",y:"The client logic and its parity with a twin give the stated answers, with no window and muted.",no:"Drawing, shaders, GPU time, feel."},
+{n:"Live on headless Factorio",y:"The bridge and client logic work against the real game (tools/live_check.py, often in both JSON and binary).",no:"What the window shows."},
+{n:"Seen in a window",y:"Someone ran the windowed client and looked at it (screenshots or a play session).",no:"Long play on the owner's own saves and hardware."},
+{n:"Play-tested by the owner",y:"The owner played it on a real save; the status line moves it from 'pending' to done.",no:"-"}
+];
+const $=id=>document.getElementById(id);
+let ps=0,ls=0;
+function esc(t){return String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+function drawParts(){
+ $("parts").innerHTML=P.map((p,i)=>"<button data-i='"+i+"' aria-pressed='"+(i===ps)+"'>"+p.n+"</button>").join("");
+ const p=P[ps];
+ $("card").innerHTML="<dl><dt>Checks</dt><dd>"+p.c.map(x=>"<code>"+esc(x)+"</code>").join("<br>")+"</dd><dt>Command</dt><dd><code>"+esc(p.cmd)+"</code></dd><dt>Live</dt><dd>"+esc(p.live)+"</dd><dt>Cannot show</dt><dd>"+esc(p.no)+"</dd></dl>";
+}
+function drawLadder(){
+ $("ladder").innerHTML=L.map((l,i)=>"<button data-i='"+i+"' aria-pressed='"+(i===ls)+"'>"+(i+1)+". "+l.n+"</button>").join("");
+ const l=L[ls];
+ $("lcard").innerHTML="<dl><dt>Proves</dt><dd>"+esc(l.y)+"</dd><dt>Does not prove</dt><dd>"+esc(l.no)+"</dd></dl>";
+}
+$("parts").onclick=e=>{const b=e.target.closest("button");if(!b)return;ps=+b.dataset.i;drawParts();};
+$("ladder").onclick=e=>{const b=e.target.closest("button");if(!b)return;ls=+b.dataset.i;drawLadder();};
+drawParts();drawLadder();
+</script>
+</body></html>

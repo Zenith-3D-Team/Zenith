@@ -19,6 +19,7 @@ extends RefCounted
 ## (model_lods.gd) is hidden with it. They are made once per model on a worker thread; until then
 ## the full model is drawn.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const MaterialRows := preload("res://scripts/world/material_rows.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
@@ -353,7 +354,7 @@ static func _poll(world) -> void:
 		done = true
 	while _running.size() < JOBS and not _queue.is_empty():
 		var next: Array = _queue.pop_front()
-		_running.append([WorkerThreadPool.add_task((next[0] as Job).run, false, "belt stand-in"), next[0], next[1], next[2]])
+		_running.append([RtMarks.add_task((next[0] as Job).run, false, "belt stand-in"), next[0], next[1], next[2]])
 	if not done:
 		return
 	if world == null:
@@ -388,7 +389,7 @@ static func finish_all() -> void:
 		_running.clear()
 		while _running.size() < JOBS and not _queue.is_empty():
 			var next: Array = _queue.pop_front()
-			_running.append([WorkerThreadPool.add_task((next[0] as Job).run, false, "belt stand-in"), next[0], next[1], next[2]])
+			_running.append([RtMarks.add_task((next[0] as Job).run, false, "belt stand-in"), next[0], next[1], next[2]])
 
 
 static func _commit(job: Job, out: ArrayMesh, mesh: ArrayMesh) -> void:

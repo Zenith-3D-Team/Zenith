@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Drawing belt items</title>
+<meta name="zenith-doc" content="group=Belts; order=2; summary=Items on belts are drawn the cheapest way that still looks right from the camera: one by one, as packed lattices, or as far icons.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+select,label{font-size:14px}.sw{font-size:13px}.sw td:first-child{min-width:12em}
+.controls button,.controls select,.controls input{min-height:32px}
+.controls input[type=range]{width:min(320px,70vw)}
+.controls input[type=number]{width:70px}
+.fig canvas.w{min-width:640px}.fig svg.w{min-width:720px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Drawing belt items</h1>
+<p class="lead">The simulation knows where every item is. Drawing them all as full 3D models, everywhere, would be far too slow, so Zenith draws each item in the cheapest way that still looks right from where the camera is.</p>
+
+<h2>What it does and why</h2>
+<p>Three ways to draw an item share the work. Items near the camera come from the simulation, one by one: each item gets a small <em>record</em> (where it is at one tick, where it will be at another, its turn and path) and the graphics card moves it between the two by itself, so the CPU writes a record only when an item appears, leaves or changes its motion (<code>belt_records.gd</code>; the records are planned by C++ <code>BeltDrawNative</code>). Full, moving, packed lanes are drawn as a <em>lattice</em>: a regular row of slots that all move together, which is cheap and cannot drift apart. Belts past the simulated square show <em>far icons</em> of what each lane last carried. Whatever the source, the look is the same: items face one way, piles are stacked to the true height, and each item gets a detail band (full model, merged model, or a box) by its distance.</p>
+
+<h2>Diagram</h2>
+<figure class="fig">
+<svg class="w" viewBox="0 0 1040 270" role="img" aria-label="From simulation to drawn belt items">
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+<rect class="box a" x="10" y="20" width="190" height="100" rx="8"/><text x="105" y="44" text-anchor="middle">Simulation</text><text class="m" x="105" y="64" text-anchor="middle">BeltSimNative,</text><text class="m" x="105" y="80" text-anchor="middle">world/belt_sim.gd</text><text class="m" x="105" y="98" text-anchor="middle">(page "Belt simulation")</text>
+<rect class="box b" x="270" y="10" width="250" height="70" rx="8"/><text x="395" y="32" text-anchor="middle">Item records</text><text class="m" x="395" y="50" text-anchor="middle">belt_items.gd Job + BeltDrawNative</text><text class="m" x="395" y="66" text-anchor="middle">belt_records.gd, belt_paths.gd</text>
+<rect class="box b" x="270" y="95" width="250" height="70" rx="8"/><text x="395" y="117" text-anchor="middle">Packed-lane lattice</text><text class="m" x="395" y="135" text-anchor="middle">belt_lattice.gd / BeltLatticeNative</text><text class="m" x="395" y="151" text-anchor="middle">full lanes, slots move as one</text>
+<rect class="box b" x="270" y="180" width="250" height="70" rx="8"/><text x="395" y="202" text-anchor="middle">Far icons</text><text class="m" x="395" y="220" text-anchor="middle">belt_lanes.gd (bfar from the bridge)</text><text class="m" x="395" y="236" text-anchor="middle">what a lane last carried</text>
+<rect class="box" x="580" y="40" width="210" height="150" rx="8"/><text x="685" y="64" text-anchor="middle">Bands (per item)</text><text class="m" x="685" y="90" text-anchor="middle">0: full model + glass</text><text class="m" x="685" y="110" text-anchor="middle">1: merged LOD1</text><text class="m" x="685" y="130" text-anchor="middle">2: box proxy</text><text class="m" x="685" y="158" text-anchor="middle">item_cards.gd cutoffs,</text><text class="m" x="685" y="174" text-anchor="middle">belt_items.gd _sweep_bands</text>
+<rect class="box" x="840" y="40" width="190" height="150" rx="8"/><text x="935" y="64" text-anchor="middle">On screen</text><text class="m" x="935" y="92" text-anchor="middle">MultiMesh per item kind</text><text class="m" x="935" y="112" text-anchor="middle">placed by shaders from</text><text class="m" x="935" y="128" text-anchor="middle">the records and the clock</text><text class="m" x="935" y="156" text-anchor="middle">belt_mv.gd / BeltMvNative:</text><text class="m" x="935" y="172" text-anchor="middle">motion vectors (TAA/FSR)</text>
+<path class="ar" d="M200 70H235V45H270" marker-end="url(#h)"/><path class="ar" d="M200 70H235V130H270" marker-end="url(#h)"/><path class="ar" d="M200 70H235V215H270" marker-end="url(#h)"/>
+<path class="ar" d="M520 45H550V90H580" marker-end="url(#h)"/><path class="ar" d="M520 130H580" marker-end="url(#h)"/><path class="ar" d="M520 215H550V160H580" marker-end="url(#h)"/><path class="ar" d="M790 115H840" marker-end="url(#h)"/>
+</svg>
+<figcaption>Where a drawn item comes from, and where it goes. The belts' own surface effects (<code>belt_blur.gd</code>, <code>belt_caps.gd</code>) are about the belt model, not the items, and are not part of this path.</figcaption></figure>
+
+<h2>Distance bands</h2>
+<p>An item's band is picked from its distance to the camera (<code>--item-lod-split</code>): band 0 the full model with glass, band 1 a merged opaque model, band 2 a box. The cutoffs come from how big a tile looks on screen: <code>ItemCards.distance_thresholds</code> takes the window's height in lines (never more than 1080, so 4K counts as 1080), the camera's field of view and the model-quality setting, and puts the first cutoff where a tile is 36 px (divided by the quality scale) and the second where it is 18 px, kept between 8 and 144 tiles for the first, at least 10 further out for the second, and at most 260. A band also has a 1.5-tile hysteresis (<code>BAND_HYST</code>) so an item on a cutoff does not flicker, and a small per-item jitter when LOD blending is on.</p>
+<p>Previously an item's band was picked only when its lane was read or the camera moved 4 tiles, and an item on a straight run has one record for the whole run, so items that came from far away along a quiet bus kept their far look all the way up to the camera: boxes and glassless science packs beside proper flasks. <code>_sweep_bands</code> now re-bands a slice of the items every job where they are drawn now (every item within 12 jobs, at least 256 a job). The belt <em>itself</em> also has detail tiers by pixels a tile (<code>belt_lods.gd</code>: flat below 20 px, full again above 24 px; the 3D mid tier below 44 px, full above 52 px, the mid tier scaled by the quality setting; 4K counts as 1080 lines).</p>
+
+<h2>Interactive 1: distance and bands</h2>
+<div class="fig">
+<div class="controls">
+<label>Item distance from the camera <input type="range" id="d_dist" min="0" max="400" value="10"> <span id="d_v" class="stat"></span></label>
+<label>Quality <select id="d_q"><option value="0.42">Low (0.42)</option><option value="1" selected>Medium (1.0)</option><option value="1.3">High (1.30)</option><option value="1.6">Ultra (1.60)</option></select></label>
+<label>Window lines <input type="number" id="d_lines" value="1080" min="240" max="4320" step="60"></label>
+<label>Field of view <input type="number" id="d_fov" value="35" min="10" max="120"></label>
+<label>Belt item distance <input type="number" id="d_bid" value="150" min="20" max="640"></label>
+</div>
+<canvas class="w" id="bands" width="1000" height="190"></canvas>
+<figcaption>The cutoff formula is the real one (<code>distance_thresholds</code>, constants <code>LOD_DIST_PX_1</code> 36, <code>LOD_DIST_PX_2</code> 18, <code>LOD_D1_MIN</code> 8, <code>LOD_D1_MAX</code> 144, <code>LOD_D2_GAP</code> 10, <code>LOD_D2_MAX</code> 260, quality scales from <code>LOD_QUALITY_SCALE</code>) for a perspective camera; 35 is the field of view set in <code>camera_rig.gd</code>. An orthographic camera uses pixels a tile directly, and a character-anchored form (<code>zoom_character_thresholds</code>) exists. The Belt item distance (Settings &rarr; Graphics) is a setting; 150 is just a starting value here. Far icons reach out to the View distance (<code>--far-belt-items=view</code>).</figcaption>
+</div>
+
+<h2>Packed lanes: the lattice</h2>
+<p>Items on a belt sit 0.25 tile (64/256) apart. A lane full of one kind drawn as a row of that item every 0.25 tile, at <em>any</em> phase, has every one of the game's items within 0.125 tile of one drawn, so such a lane needs no item positions or ids, only "full, kind X". Measured on a recorded base: 97% of the game's items were on lanes full of one kind (<code>belt_lattice.gd</code>'s header). A lane counts as full when the bridge's last read found as many items as whole gaps fit, every gap at most 66, and its later drift checks (<code>pc</code>) still say so. The lattice slides at the speed of the simulation's front item on the lane (the record holds the lattice's period in ticks a gap, the shader takes the drawn clock modulo it), so a moving lattice costs nothing until its speed changes or its phase drifts.</p>
+<p>Two fixes keep lattices honest: <b>phase across curves</b> (<code>--belt-draw-lattice-phase</code>): the map's phase disagreed with the real one by 22 steps on an inner curve lane and 25 on an outer, so packed items jumped about 0.09 tile at each bend; now a lane fed by another moving at its speed takes that lane's phase carried over its own length. <b>Lone item</b> (<code>--belt-draw-lattice-lone</code>): a lane shorter than two gaps (a curve's inner lane, 106) no longer counts as full with one item, which made mixed runs cross it drawn as one kind. And <b>stacked piles</b> (<code>--belt-draw-lattice-stack</code>): piles are as high as the simulation's items on the lane now, not as the last read said (a moving packed lane is seldom read, so stacks that moved onto a lane read while it held single items were drawn flat); a lane holding stacks of different heights is drawn by the simulation.</p>
+
+<h2>Interactive 2: any lattice phase is within 0.125 tile</h2>
+<div class="fig">
+<div class="controls">
+<label>Lattice phase (1/256 tile) <input type="range" id="l_ph" min="0" max="63" value="20"> <span id="l_pv" class="stat"></span></label>
+<label><input type="checkbox" id="l_sq"> one game gap is 66 (the longest a "full" lane may have)</label>
+</div>
+<canvas class="w" id="lat" width="1000" height="180"></canvas>
+<figcaption>Top: the game's items on a full lane, 64/256 tile apart. Bottom: the lattice, slots every 64/256 from the phase you pick. Both move at the same speed, so the offset between them does not change; this picture is the offset. The rule drawn at 32/256 = 0.125 tile is the property from the header of <code>belt_lattice.gd</code>.</figcaption>
+<p class="stat" id="l_stat"></p>
+</div>
+
+<h2>Piles, facing, and hand-overs</h2>
+<ul>
+<li><b>Item facing.</b> Every item faces one way, as Factorio draws it (<code>--belt-item-yaw</code>). Before, a per-item turn of up to 20&deg; was worked out from different seeds by the simulation, packed lanes and far icons, so items twisted whenever they changed hands. A pile's copies still turn 0.45 rad each.</li>
+<li><b>Splitters.</b> Items glide into a splitter's output instead of standing at its middle for most of a tick and jumping about 5 steps ahead when the crossing record arrives (<code>--belt-draw-split-glide</code>, <code>BeltDrawNative::_split_glide</code>).</li>
+</ul>
+
+<h2>Far icons: static snapshots and the hand-over</h2>
+<p>Past the simulated square a belt cannot be drawn item by item, so each lane shows icons of what it last carried (<code>bfar</code> from the bridge). Two things keep that cheap and gap-free.</p>
+<ul>
+<li><b>Static snapshots</b> (<code>--far-static</code>, on). The client says <code>bfar</code> <code>st</code> 1; the bridge sends each far chunk once, then again only when a belt in it is built, removed, rotated or upgraded, when the client asks (<code>bfr</code>: a lane it could not hand over), or by a slow safety refresh (<code>/f3d-perf bfar_safety</code>, 300 s, 0 off). Chunks inside the simulated square are never read: a lane leaving the square keeps what the simulation last had on it as its icon (<code>lane_summary</code>, both twins). The icons are kept in the chunk disk cache (<code>far-icons.bin</code>) with the chunk's change count, and drawn from there on a later join until the bridge's snapshot comes. Off: the bridge reads every far chunk round and round (every 180 ticks) as before.</li>
+<li><b>Hand-over</b> (<code>--far-handover</code>, <code>hold</code>). An item whose lane leaves the simulated square stands where it is until a far icon is drawn on its belt's tile (<code>KEEP_HOLD_MSEC</code> = 60,000 ms at most), so no belt stands bare. <code>old</code>: it went after 40 jobs (<code>KEEP_UPDATES</code>), or at once where its chunk had any icons, and a belt could stand empty until the bridge's next far round.</li>
+<li><b>Reach</b> (<code>--far-belt-items=view</code>, <code>belt_lanes.gd</code> <code>far_distance</code>). Icons go out to the farthest chunk the view can subscribe (the square's corners and the camera's look-ahead cone), at most 1,024 tiles (<code>FAR_ITEMS_MAX</code>, also the bridge's cap), never less than the Belt item distance. Since the near and far belt distances became one, this switch is what stopped belts past the Belt item distance from drawing nothing. <code>=&lt;tiles&gt;</code> sets it by hand, <code>off</code> stops icons at the Belt item distance.</li>
+<li><b>Full-view simulation</b> (<code>--belt-fullsim</code>, off). The bridge simulates lanes out to the far icon distance but items are drawn only inside the draw window (at most 256 tiles, <code>FULLSIM_DRAW_MAX</code>); the lattice is given only the window's lanes and never more than 232 tiles from its centre (its mask wraps at 512), and past the window lanes show as far icons.</li>
+</ul>
+
+<h2>Curves: why lane speed is blended</h2>
+<p>The Zenith pack's lanes sit closer together (offset 0.16 tile, <code>belt_lane_offset</code> in the pack) than Factorio's own (0.234, <code>belt_lane_inset.gd</code> <code>DEFAULT</code>). On a curve that made the inner lane's drawn path longer (136 steps against the game's 106) and the outer one shorter (266 against 295; a step is 1/256 tile), while the simulation keeps the game's lengths and timing. Result: items ran about 28% faster round inner curves, about 10% slower round outer ones, with jumps at both ends. Now two things happen, in drawing only (<code>belt_curve_map.h</code> and its GDScript twin in <code>belt_lane_inset.gd</code>):</p>
+<ol>
+<li><b>Radius blend.</b> Through the curve the lane's radius changes from the pack's at both ends towards the radius its real length asks for in the middle, along sin&sup2; (no kink: the direction at the ends is the straight's), by <code>--belt-curve-blend</code> (default 0.75).</li>
+<li><b>Easing.</b> The length still left over is spread along the curve with a plateau that ramps up and down over 20% of the curve at each end (<code>EASE_Q</code> = 0.2), so at both ends each item is exactly where the game has it and at the straight belts' speed.</li>
+</ol>
+<h2>Interactive 3: curve lane speed</h2>
+<div class="fig">
+<div class="controls"><label>Blend <input type="range" id="c_blend" min="0" max="100" value="75"> <span id="c_v" class="stat"></span></label>
+<label><input type="checkbox" id="c_old"> show old behaviour (plain arcs)</label></div>
+<canvas class="w" id="curve" width="1000" height="270"></canvas>
+<figcaption>Drawn speed relative to the game's, along the curve (left entering, right leaving), for the inner (blue) and outer (orange) lane of a 90&deg; curve. The formulas are those of <code>belt_curve_map.h</code> (sin&sup2; radius blend, Simpson integration, the ease with <code>EASE_Q</code> 0.2). The lengths in the model are the entry's: plain arcs 135.9 and 266.2 steps, the game's 106 and 295; the page assumes a quarter circle, which gives 128.6 and 278.7 at blend 0.75 against the entry's 128.9 and 278.6 (within 0.3 steps). The 1.00 to 1.27x and 0.93 to 1.00x ranges quoted in <code>PROGRESS.md</code> come out of the same model.</figcaption>
+<p class="stat" id="c_stat"></p>
+</div>
+
+<h2>Side-loads, drops and motion vectors</h2>
+<ul>
+<li><b>Side-load slide.</b> A side-loaded item used to dart forward at up to 2.5x belt speed (a first smoothstep glide over the crossing's ticks) while the simulation already ran it on. Now it is one slide that continues from the item's motion on the side belt (at its speed, or from still if it waited at the end), curves into the lane and ends on the simulated motion, walked at an even pace (largest move a frame 1.31x belt speed in the test, the quick glide 0.078 tile a frame against the belt's 0.031). C++ draw only (<code>--belt-side-glide</code>; <code>--belt-side-glide-len</code> default 3: the slide lasts that many times the crossing's ticks, 24 on a yellow belt).</li>
+<li><b>Z drop (the drawing's side).</b> The item flies from the character to where it lands (at most 0.5 s). A stand-in goes into the belt simulation at once, unseen until the flight ends; if the game's item arrives in time the flight lands on it, if late, on the stand-in, and with no put within 1 s the stand-in is removed (<code>--belt-drop-sim</code>, <code>--zdrop-anim</code>, <code>--zdrop-wait</code>). The simulation's side (the hold behind the item ahead, stand-in ids, the put tick) is on the page "Belt simulation".</li>
+<li><b>Motion vectors.</b> Item movement is described to the upscaler/anti-aliasing in <code>belt_mv.gd</code> / <code>BeltMvNative</code>, so moving items are not smeared (buffers sized to the items; a change flag instead of hashing; kinds evaluated on the worker pool).</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table class="sw">
+<tr><th>Switch</th><th>Default</th><th>What it does / old behaviour</th></tr>
+<tr><td><code>--belt-band-sweep</code></td><td>on</td><td>Items re-banded where drawn. <code>off</code>: band picked at read or 4-tile anchor move only.</td></tr>
+<tr><td><code>--item-lod-split</code></td><td>on</td><td>Distance-banded items; <code>off</code>: the legacy single-MultiMesh collapse across all items.</td></tr>
+<tr><td><code>--belt-mid-lod</code></td><td>on</td><td>3D mid-detail belt tier; <code>off</code>: Full/Flat only.</td></tr>
+<tr><td><code>--belt-draw-lattice</code></td><td>on</td><td>Packed lanes as lattices; <code>off</code>: every lane from the simulation. Sub-switches: <code>-stack</code> (<code>read</code> = before), <code>-phase</code> (<code>map</code> = before), <code>-lone</code> (<code>full</code> = before), <code>-native</code> (<code>off</code>: GDScript lattice); many more in <code>docs/SWITCHES.md</code>.</td></tr>
+<tr><td><code>--belt-draw-native</code></td><td>on</td><td><code>off</code>: records planned and written in GDScript (frozen fallback).</td></tr>
+<tr><td><code>--belt-item-yaw</code></td><td>one facing</td><td><code>old</code>: per-item 20&deg; turn.</td></tr>
+<tr><td><code>--belt-curve-speed</code>, <code>--belt-curve-blend</code></td><td>on, 0.75</td><td><code>old</code>: plain arcs at the pack's lane offset; blend 0..1 (0: only the easing, 1: Factorio's lane spacing mid-curve).</td></tr>
+<tr><td><code>--belt-side-glide</code></td><td>on</td><td><code>quick</code>: the first smoothstep glide; <code>off</code>: jump.</td></tr>
+<tr><td><code>--belt-draw-split-glide</code></td><td>on</td><td>Glide into a splitter output; <code>off</code>: stand at its middle.</td></tr>
+<tr><td><code>--belt-drop-sim</code>, <code>--zdrop-anim</code>, <code>--zdrop-wait</code></td><td>on, on, <code>land</code></td><td>Z drop into the simulation, flight, wait rule (<code>put</code>: wait up to 2 s as before).</td></tr>
+<tr><td><code>--far-belt-items</code></td><td><code>view</code></td><td>Far icons out to the View distance; <code>&lt;tiles&gt;</code> or <code>off</code>.</td></tr>
+<tr><td><code>--far-static</code></td><td>on</td><td>Static far snapshots; <code>off</code>: every far chunk re-read round and round.</td></tr>
+<tr><td><code>--far-handover</code></td><td><code>hold</code></td><td><code>old</code>: item goes after 40 jobs.</td></tr>
+<tr><td><code>--belt-fullsim</code></td><td>off</td><td>Full-view simulation, see above (<code>-draw</code>, <code>-cap</code>, <code>-ms</code>, <code>-window</code>).</td></tr>
+</table></div>
+<div class="tablewrap"><table class="sw">
+<tr><th>Number</th><th>Value</th><th>Kind</th></tr>
+<tr><td>Gap between items; lattice slot spacing</td><td>64/256 tile</td><td>measured in Factorio (<code>docs/BELT-RULES.md</code>)</td></tr>
+<tr><td>Band cutoffs</td><td>36 px and 18 px a tile, clamps 8-144 and +10..260</td><td>constants in <code>item_cards.gd</code></td></tr>
+<tr><td>Band sweep</td><td>every item within 12 jobs, at least 256 a job</td><td>constants <code>BAND_SWEEP_JOBS</code>, <code>BAND_SWEEP_MIN</code></td></tr>
+<tr><td>Belt tiers</td><td>flat below 20 px, full above 24; mid below 44, full above 52; 1080 lines at most</td><td>constants in <code>belt_lods.gd</code></td></tr>
+<tr><td>Lattice mask; draw window; lattice reach</td><td>512 tiles wrap (<code>MASK_TILE</code>); 256; 232</td><td>constants / notes in <code>belt_lattice.gd</code>, <code>belt_lanes.gd</code></td></tr>
+<tr><td>Record size</td><td>4 texels</td><td>constant <code>TEXELS</code> in <code>belt_records.gd</code></td></tr>
+<tr><td>Curve lengths, 0.16 lane offset</td><td>inner 136 vs game 106, outer 266 vs 295; speed 1.28x / 0.90x before, 1.00-1.27x / 0.93-1.00x after</td><td>entry <code>#curve-speed</code>, checked by the model above</td></tr>
+<tr><td>Side-load slide</td><td>1.31x belt speed at most (quick glide 2.5x)</td><td>measured headless, <code>#side-slide2</code></td></tr>
+</table></div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Nearly all of this is verified headless (tests, replays, bench scripts) and has <b>not been seen in a game window</b> by the owner: curve speed, side-load slide, band sweep, lattice phase and stacks, far hand-over and static snapshots. The entries say "check in game".</li>
+<li>Curves: whether a mid-curve lane spacing of 0.42 tile looks right on Vasillo's narrower belt is open (<code>--belt-curve-blend=0.5</code> or <code>1</code> to compare); the inner lane cannot be drawn shorter than its chord (123 steps at 0.16), so geometry closes at most about 30% there. Ghost and preview belts draw no items.</li>
+<li>Side-load slide: the item's record stands about a frame at the side belt's end until the side-load's change arrives. Lattice-drawn side lanes keep their own hand-over; the GDScript draw (frozen) has none.</li>
+<li>The full-view simulation is in main but off by default; only mock and headless tested.</li>
+<li>Forests and long view distances cost the GPU most; the near belt strips and far screenshots are open items in <code>STATUS.md</code> (<code>#belt-strips</code>, <code>#far-shots</code>).</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/world/belt_items.gd</code>: jobs, records, band sweep, hand-over, Z drops.</li>
+<li><code>client/native/belt_sim/src/belt_draw_native.cpp</code>: planning and writing records, side slide (<code>_side_slide</code>), splitter glide; <code>belt_curve_map.h</code> the curve maths; <code>belt_lattice_native.cpp</code> the lattice.</li>
+<li><code>client/scripts/world/belt_records.gd</code>, <code>belt_paths.gd</code>: the GPU records and curve/underground paths.</li>
+<li><code>client/scripts/world/belt_lattice.gd</code>: packed lanes (GDScript twin, frozen); <code>belt_lane_inset.gd</code>: pack lane offset and the curve profile's twin.</li>
+<li><code>client/scripts/world/belt_lanes.gd</code>: far icons (<code>far_distance</code>, <code>take_snapshots</code>, <code>hand_over</code>), full-view window and governor.</li>
+<li><code>client/scripts/world/item_cards.gd</code>: the band cutoffs; <code>belt_lods.gd</code>: the belts' own detail tiers; <code>belt_mv.gd</code>: motion vectors.</li>
+<li>PROGRESS.md entries: <code>#flask-lod</code>, <code>#curve-speed</code>, <code>#side-slide2</code>, <code>#belt-stack-flat</code>, <code>#belt-bends</code>, <code>#far-static</code>, <code>#far-belt-handover</code>, <code>#zdrop-show</code>, <code>#belt-fullsim</code>.</li>
+</ul>
+
+<script>
+(function(){
+var css=getComputedStyle(document.documentElement);function col(n){return css.getPropertyValue(n).trim()}
+function $(i){return document.getElementById(i)}
+function clamp(v,a,b){return Math.min(Math.max(v,a),b)}
+// ---- bands (real formula of ItemCards.distance_thresholds, perspective camera)
+var bc=$('bands'),bx=bc.getContext('2d');
+function bands(){
+ var d=+$('d_dist').value,sc=+$('d_q').value,lines=Math.min(+$('d_lines').value||1080,1080),fov=clamp(+$('d_fov').value||35,5,170),bid=+$('d_bid').value||150;
+ $('d_v').textContent=d+' tiles';
+ var denom=2*Math.tan(fov*Math.PI/360),pxd=lines/Math.max(denom,0.01);
+ var d1=clamp(pxd/(36/sc),8,144),d2=clamp(pxd/(18/sc),d1+10,260);
+ var w=bc.width;bx.clearRect(0,0,w,bc.height);bx.font='13px system-ui';
+ var max=400;function X(v){return 20+v*(w-40)/max}
+ var zs=[[0,Math.min(d1,bid),'0 full',col('--ok')],[Math.min(d1,bid),Math.min(d2,bid),'1 merged',col('--accent')],[Math.min(d2,bid),bid,'2 box',col('--warn')],[bid,max,'far icons (no simulation)',col('--muted')]];
+ zs.forEach(function(z){if(z[1]>z[0]){bx.globalAlpha=0.25;bx.fillStyle=z[3];bx.fillRect(X(z[0]),30,X(z[1])-X(z[0]),70);bx.globalAlpha=1;bx.fillStyle=col('--fg');bx.fillText(z[2],X(z[0])+4,50)}});
+ bx.strokeStyle=col('--fg');bx.lineWidth=2;bx.beginPath();bx.moveTo(X(d),20);bx.lineTo(X(d),110);bx.stroke();
+ bx.fillStyle=col('--fg');bx.fillText('item at '+d+' tiles',Math.min(X(d)+6,w-150),125);
+ var what=d>=bid?'far icon of what the lane last carried':(d>=d2?'box proxy (band 2)':(d>=d1?'merged opaque model (band 1, no glass)':'full model with glass (band 0)'));
+ bx.fillText('Drawn as: '+what,20,150);
+ bx.fillStyle=col('--muted');bx.fillText('cutoffs from the formula: band 1 from '+d1.toFixed(1)+' tiles, band 2 from '+d2.toFixed(1)+' tiles (a tile is 36/'+sc+' = '+(36/sc).toFixed(1)+' px and 18/'+sc+' = '+(18/sc).toFixed(1)+' px there)',20,175);
+}
+['d_dist','d_q','d_lines','d_fov','d_bid'].forEach(function(i){$(i).oninput=bands;$(i).onchange=bands});bands();
+
+// ---- lattice phase
+var lc=$('lat'),lx=lc.getContext('2d');
+function lat(){
+ var ph=+$('l_ph').value,sq=$('l_sq').checked;$('l_pv').textContent=ph+'/256 tile';
+ var w=lc.width;lx.clearRect(0,0,w,lc.height);lx.font='13px system-ui';
+ var U=3,span=768,x0=30;function X(p){return x0+p*(w-60)/span}
+ lx.fillStyle=col('--muted');lx.fillText('Game: items 64/256 apart'+(sq?' (one gap is 66)':''),30,22);lx.fillText('Lattice: a slot every 64/256 from the phase',30,112);
+ [50,140].forEach(function(y){lx.strokeStyle=col('--line');lx.lineWidth=10;lx.beginPath();lx.moveTo(30,y);lx.lineTo(w-30,y);lx.stroke()});
+ var game=[],p=10,k;for(k=0;k<11;k++){game.push(p);p+=(sq&&k===4)?66:64}
+ var slots=[];for(k=-1;k<14;k++)slots.push(ph+64*k);
+ var worst=0;
+ game.forEach(function(g){lx.fillStyle=col('--ok');lx.beginPath();lx.arc(X(g),50,7,0,7);lx.fill();
+  var best=1e9,bs=0;slots.forEach(function(s){var dd=Math.abs(s-g);if(dd<best){best=dd;bs=s}});worst=Math.max(worst,best);
+  lx.strokeStyle=col('--warn');lx.lineWidth=1.5;lx.beginPath();lx.moveTo(X(g),58);lx.lineTo(X(bs),132);lx.stroke()});
+ slots.forEach(function(s){if(s>=0&&s<=span){lx.fillStyle=col('--accent2');lx.beginPath();lx.arc(X(s),140,7,0,7);lx.fill()}});
+ var lim=32;lx.strokeStyle=col('--muted');lx.setLineDash([3,3]);lx.lineWidth=1;lx.beginPath();lx.moveTo(30,170);lx.lineTo(30+lim*(w-60)/span,170);lx.stroke();lx.setLineDash([]);
+ lx.fillStyle=col('--muted');lx.fillText('32/256 = 0.125 tile',30+lim*(w-60)/span+8,174);
+ $('l_stat').textContent='worst distance from a game item to the nearest slot: '+worst+'/256 tile = '+(worst/256).toFixed(3)+' tile'+(worst<=lim?' (inside 0.125)':' (outside 0.125: with a 66 gap the rule is stretched by 2/256)');
+}
+$('l_ph').oninput=lat;$('l_sq').onchange=lat;lat();
+
+// ---- curve (belt_curve_map.h)
+var cc=$('curve'),cxx=cc.getContext('2d'),PI=Math.PI,NT=64,Q=0.2;
+function build(r0,sweep,len,blend){
+ var rt=len/Math.abs(sweep),dr=Math.min(blend,1)*(rt-r0);
+ if(blend<=0||Math.abs(rt-r0)<2/256)return r0*Math.abs(sweep);
+ function sp(u){var r=r0+dr*Math.pow(Math.sin(PI*u),2),rd=dr*PI*Math.sin(2*PI*u);return Math.sqrt(rd*rd+r*r*sweep*sweep)}
+ var t=0,h=1/NT,i;for(i=0;i<NT;i++)t+=h/6*(sp(i*h)+4*sp(i*h+0.5*h)+sp((i+1)*h));return t}
+function easeD(fr){ // derivative of ease(fr)
+ if(fr<=0||fr>=1)return 0;var t;
+ if(fr<Q){t=fr/Q;return (3*t*t-2*t*t*t)/(1-Q)}
+ if(fr<=1-Q)return 1/(1-Q);
+ t=(1-fr)/Q;return (3*t*t-2*t*t*t)/(1-Q)}
+var G={inner:{len:106,plain:135.9},outer:{len:295,plain:266.2}};
+function curve(){
+ var b=+$('c_blend').value/100;$('c_v').textContent=b.toFixed(2);var old=$('c_old').checked;
+ var w=cc.width,h=cc.height;cxx.clearRect(0,0,w,h);cxx.font='13px system-ui';
+ var ymin=0.7,ymax=1.5;function Y(v){return h-34-(v-ymin)/(ymax-ymin)*(h-64)}function X(s){return 50+s*(w-100)}
+ cxx.strokeStyle=col('--line');cxx.lineWidth=1;[0.8,1,1.2,1.4].forEach(function(v){cxx.beginPath();cxx.moveTo(50,Y(v));cxx.lineTo(w-50,Y(v));cxx.stroke();cxx.fillStyle=col('--muted');cxx.fillText(v.toFixed(1)+'x',8,Y(v)+4)});
+ cxx.fillStyle=col('--muted');cxx.fillText('game speed = 1.0x',60,Y(1)+16);
+ var out={},names=['inner','outer'],cols={inner:col('--accent2'),outer:col('--accent')};
+ names.forEach(function(n){
+  var g=G[n],r0=g.plain/256/(PI/2),D=build(r0,PI/2,g.len/256,b)*256,ratio=D/g.len,k,mn=9,mx=0;
+  cxx.strokeStyle=cols[n];cxx.lineWidth=2.5;cxx.beginPath();
+  for(k=0;k<=200;k++){var fr=k/200,sp=1+(ratio-1)*easeD(fr);mn=Math.min(mn,sp);mx=Math.max(mx,sp);cxx[k?'lineTo':'moveTo'](X(fr),Y(sp))}
+  cxx.stroke();
+  if(old){var pr=g.plain/g.len;cxx.setLineDash([6,4]);cxx.beginPath();cxx.moveTo(X(0),Y(pr));cxx.lineTo(X(1),Y(pr));cxx.stroke();cxx.setLineDash([])}
+  out[n]={D:D,mn:mn,mx:mx}});
+ cxx.fillStyle=cols.inner;cxx.fillText('inner lane: drawn '+out.inner.D.toFixed(1)+' vs game 106 steps',60,22);
+ cxx.fillStyle=cols.outer;cxx.fillText('outer lane: drawn '+out.outer.D.toFixed(1)+' vs game 295 steps',420,22);
+ cxx.fillStyle=col('--muted');cxx.fillText('entering',50,h-10);cxx.fillText('leaving',w-95,h-10);
+ $('c_stat').textContent='inner speed '+out.inner.mn.toFixed(3)+' to '+out.inner.mx.toFixed(3)+'x | outer '+out.outer.mn.toFixed(3)+' to '+out.outer.mx.toFixed(3)+'x'+(old?' | old: plain arcs, inner '+(135.9/106).toFixed(3)+'x flat, outer '+(266.2/295).toFixed(3)+'x flat':'');
+}
+$('c_blend').oninput=curve;$('c_old').onchange=curve;curve();
+})();
+</script>
+</main></body></html>

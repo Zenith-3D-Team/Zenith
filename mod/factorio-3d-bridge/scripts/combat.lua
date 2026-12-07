@@ -10,6 +10,8 @@ local puppet = require("scripts.puppet")
 local alerts = require("scripts.alerts")
 local turrets = require("scripts.turrets")
 local perf = require("scripts.perf")
+local ground_items = require("scripts.ground_items")
+local shots = require("scripts.shots")
 
 local M = {}
 
@@ -127,6 +129,7 @@ function M.shoot(cmd)
     s.shooting = nil
     return
   end
+  shots.wake()
   local sh = s.shooting or { fired_tick = -FIRING_TICKS }
   sh.selected = m == 1
   sh.x, sh.y = x / 256, y / 256
@@ -295,6 +298,9 @@ local function is_damage_fx_target(e)
   if not (ok_t and type(t) == "string") then
     return false
   end
+  if t == "character" and puppet.is_dummy(e) then
+    return false -- remote driving's seat holder (driving.lua): not a player
+  end
   if t == "unit" or t == "spider-unit" or t == "character" or t == "unit-spawner" then
     return true
   end
@@ -372,6 +378,9 @@ end
 function M.on_damaged(event)
   alerts.on_damaged(event)
   local e = event.entity
+  if e and e.valid and near_focus(e) then
+    shots.wake()
+  end
   turrets.on_hit(event)
   attack_cue(event)
   -- Damage cues are also used for creature blood, fire hits and ground scorch/fire marks.
@@ -434,8 +443,9 @@ end
 
 function M.on_died(event)
   alerts.on_died(event)
+  ground_items.mark_dirty()
   local e = event.entity
-  if e.type == "character" then
+  if e.type == "character" and not puppet.is_dummy(e) then
     puppet.on_died(e)
   end
   tracker.removed(e)
@@ -456,6 +466,7 @@ function M.on_died(event)
     turrets.on_removed(e.unit_number)
   end
   if near_focus(e) then
+    shots.wake()
     local p = e.position
     local msg = {
       t = "died",
@@ -593,7 +604,7 @@ local function tick_shooting(c, s)
   local left = ammo_left(c)
   if left == 0 and not sh.warned then
     sh.warned = true
-    puppet.message("Out of ammo")
+    puppet.refuse_any("Out of ammo")
   end
   if sh.ammo and left < sh.ammo then
     sh.fired_tick = game.tick

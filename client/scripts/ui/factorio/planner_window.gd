@@ -3,7 +3,9 @@ extends PanelContainer
 ## character's inventory on the left (character_window.gd show_side), titled with the planner's
 ## name, as tools/ui_reference's deconstruction_planner and upgrade_planner pictures show.
 ##   Deconstruction planner: the subheader (name, pencil, copy / export / delete), "Trees/rocks
-##     only", then Entities / Tiles tabs, each a Whitelist / Blacklist switch over 30 filter slots
+##     only", "Depleted mining drills only" (Factorio 2.1.25's filter, QOL U2: the mod does it,
+##     depleted_drills.lua; greyed while Trees/rocks only is ticked; --depleted-drill-filter=off:
+##     not there), then Entities / Tiles tabs, each a Whitelist / Blacklist switch over 30 filter slots
 ##     (the Tiles tab also has the tile selection mode: Normal, Always, Never, Only).
 ##   Upgrade planner: the subheader, then four "From / To" column pairs of mapping rules, filled
 ##     row by row (Factorio's mapper index 0 is the first pair's first row, 1 the second pair's).
@@ -17,6 +19,7 @@ const BpString := preload("res://scripts/ui/factorio/bp_string.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
 const Parts := preload("res://scripts/ui/factorio/planner_parts.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 signal close_requested
 ## The window closed (the coordinator takes it out of the character window).
@@ -35,6 +38,11 @@ const PAIRS := 4
 const MIN_ROWS := 4
 ## defines.deconstruction_item.tile_selection_mode, in order.
 const TILE_MODES := [["Normal", 0], ["Always", 1], ["Never", 2], ["Only", 3]]
+## The depleted-drill filter's key in the planner's settings. Factorio's own (2.1.25) isn't in its Lua
+## API, and a key it doesn't know is dropped on import, so this one is the bridge's (depleted_drills.lua).
+const DEPLETED_KEY := "zenith_depleted_drills"
+## --depleted-drill-filter=off: no such checkbox (and no highlight for it), as before U2.
+static var depleted_filter := not Switches.has("--depleted-drill-filter=off")
 
 var picker  # item_picker.gd
 var record := {}
@@ -178,7 +186,21 @@ func _show_deconstruction() -> void:
 		else:
 			st.erase("trees_and_rocks_only")
 		_changed())
-	_body.add_child(_padded(trees, 8, 8))
+	var checks := VBoxContainer.new()
+	checks.add_child(trees)
+	if depleted_filter:
+		var drills := MenuKit.checkbox("Depleted mining drills only", bool(st.get(DEPLETED_KEY, false)))
+		drills.name = "DepletedDrillsOnly"
+		drills.disabled = trees_only
+		drills.tooltip_text = "Only mining drills with no resources left to mine"
+		drills.toggled.connect(func(on: bool) -> void:
+			if on:
+				st[DEPLETED_KEY] = true
+			else:
+				st.erase(DEPLETED_KEY)
+			_changed())
+		checks.add_child(drills)
+	_body.add_child(_padded(checks, 8, 8))
 	var tabs := HBoxContainer.new()
 	tabs.add_theme_constant_override("separation", 0)
 	for t in [["entities", "Entities"], ["tiles", "Tiles"]]:

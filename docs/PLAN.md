@@ -94,7 +94,7 @@ Public `0.2.1` is out and `0.3.0` is the active dev-channel pre-release:
 | **World & simulation** | Headless + hybrid loops, C++ `BeltSimNative` / `WireDecodeNative` (`11`-module GDExtension), `rb` robot sim, `sx` splitter hints |
 | **Rendering & views** | MultiMesh chunks, GPU shaders, **Distant Horizon** (to `512` chunks), **AMD FSR 2.2**, per-pack PBR shading, fitted sun shadows |
 | **3D models & packs** | **`811` built-in `.glb` files** across `Placeholders` (`575`), `FUE5` (`142`), and `Wube3DP` (`94`), plus `198` 3D items, pack-supplied 3D/2D decoratives, and optional Vasillo PBR `Zenith.zip` |
-| **UI & modding** | Factorio 2.1 key parity, all core screens, `gfx` mod sprites/icons/tiles, **Add-on API `1.91`** (`4` in-repo add-ons in `addons-src/` + `Zenith-Cinematic-Camera` & `Terrain-Elevation`) |
+| **UI & modding** | Factorio 2.1 key parity, all core screens, `gfx` mod sprites/icons/tiles, **Add-on API `1.91`** (Zenith's add-ons each in their own Zenith-3D-Team repo, bundled from pinned releases) |
 
 Remaining polish sits in `STATUS.md` and `PROGRESS.md` (dense forest GPU cost, UI last-mile differences, FUE5 missing glow/moving parts, and overhaul mod testing).
 
@@ -155,7 +155,7 @@ zenith/
 ├── README.md, ARCHITECTURE.md, MODDING.md, STATUS.md, PROGRESS.md
 ├── mod/factorio-3d-bridge/   # Bridge mod (Lua + data-final-fixes mod graphics)
 ├── client/                   # Godot 4.7+ client, packs/, native C++ GDExtension (native/)
-├── addons-src/               # In-repo add-ons (shaders, weather, enemies, sprint)
+├── addons-src/               # (untracked) local add-on work; Zenith's own add-ons are their own repos
 ├── server/                   # Headless Factorio launchers (.ps1/.sh) + LAN relay (relay.py)
 ├── tools/                    # check.py, mock_server.py, live_check.py, models/, release/
 └── docs/                     # Guides, PROTOCOL.md, SWITCHES.md, ASSET-INVENTORY.md, plans

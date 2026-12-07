@@ -41,6 +41,8 @@ extends Node3D
 ## job touches while it runs. The main thread queues messages, starts a job, uploads the record
 ## pages it wrote and gives the kinds' sizes to the MultiMeshes; every frame it only sets the clock.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const BeltClockMargin := preload("res://scripts/world/belt_clock_margin.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
@@ -49,10 +51,13 @@ const GameClock := preload("res://scripts/world/game_clock.gd")
 const InserterArms := preload("res://scripts/world/inserter_arms.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const BeltMv := preload("res://scripts/world/belt_mv.gd")
+const BeltTruthLog := preload("res://scripts/world/belt_truth_log.gd")
+const BeltBlur := preload("res://scripts/world/belt_blur.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const BeltPaths := preload("res://scripts/world/belt_paths.gd")
 const BeltRecords := preload("res://scripts/world/belt_records.gd")
 const BeltSim := preload("res://scripts/world/belt_sim.gd")
+const Wire := preload("res://scripts/util/wire.gd")
 const WireDecode := preload("res://scripts/net/wire_decode.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
@@ -63,6 +68,11 @@ const Probing := preload("res://scripts/debug/probing.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const PickUp := preload("res://scripts/world/pick_up.gd")
 const Switches := preload("res://scripts/switches.gd")
+const BeltGroups := preload("res://scripts/world/belt_groups.gd")
+const BeltSched := preload("res://scripts/world/belt_sched.gd")
+const BeltVerifyStats := preload("res://scripts/world/belt_verify_stats.gd")
+const BeltVerifyHud := preload("res://scripts/debug/belt_verify_hud.gd")
+const BeltPredict := preload("res://scripts/world/belt_predict.gd")
 
 ## The C++ simulation's class (the same API as belt_sim.gd), used when its extension is loaded.
 const NATIVE_SIM := "BeltSimNative"
@@ -78,6 +88,12 @@ const NATIVE_DRAW := "BeltDrawNative"
 const LEAD_LONG := 32.0
 const LEAD_OLD := 8.0
 static var lead_max := LEAD_LONG
+## --belt-clock-smooth=off: restore unsmoothed _margin/_job_ticks/job.lead & GameClock rate/steer.
+static var clock_smooth := true
+## --belt-clock-margin=smooth|old: the drawn clock's margin behind the game (belt_clock_margin.gd). smooth: jobs timed
+## where they end, `want` from a slow 90th percentile, gentle rises (no half-speed frame on a job that spills into a
+## second frame); old: as before. Live in the debug menu's Belt verification (clock_margin).
+static var clock_margin_smooth := false
 ## (--belt-draw-lattice-native) The lattice (belt_lattice.gd) in C++, in the same library.
 const NATIVE_LATTICE := "BeltLatticeNative"
 ## Just above a placeholder belt (0.15 tall), when there is no belt model.
@@ -132,10 +148,15 @@ const SPACING := 0.15
 const MAX_POINTS := 64
 ## An item kept outside the square for its chunk's far icons goes after this many jobs anyway.
 const KEEP_UPDATES := 40
+## (--far-handover=hold) An item kept for its belt's far icon goes after this long anyway (a far round can take this).
+const KEEP_HOLD_MSEC := 60000
 ## (removed_now) A removed belt's lanes are passed over in the bridge's updates this long after (or until its `dl`).
 const REMOVED_KEEP_MSEC := 10000
 ## Items in 3D's cap is worked out again when the square moves, else every this many jobs (a job a frame).
 const CAP_EVERY := 30
+## (band_sweep) Every item's distance band is looked at again within this many jobs (at least BAND_SWEEP_MIN a job).
+const BAND_SWEEP_JOBS := 12
+const BAND_SWEEP_MIN := 256
 const MAX_STACK := 4
 ## A pile's copies turn this much more each (ItemCards.turn_for(unique id, copy): one rule for every
 ## item, lone or piled, near or far, so a pile never changes as it moves).
@@ -153,6 +174,8 @@ const MIN_PACE := 0.25
 const HOLD_USEC := 400000
 ## A lane whose drift check failed is asked for again (`bre`) at most this often (ms).
 const ASK_AGAIN_MSEC := 3000
+## (--belt-sim-side-ask) A lane a side item joined is asked for at most this often.
+const SIDE_ASK_MSEC := 250
 ## (--belt-sim-ask=view) A lane the lattice draws whose count is wrong, at most this often (front, back and
 ## ids drifting on a full lane are what the lattice ignores: never for those alone); one out of the planned
 ## view this often at first, doubling to ASK_OUT_MAX_MSEC while it keeps failing.
@@ -248,6 +271,7 @@ class Item:
 	var renew := -1.0  # the drawn tick at which its record is made again (-1: it lasts)
 	var target := Vector3.ZERO  # where its motion record starts (probes)
 	var kept := 0
+	var kept_at := 0  # (far_hold) now_msec when it was kept
 	## (view) Out of the camera's view: its motion is kept, but it has no slot and no record.
 	var parked := false
 	## (park_lat) Parked because its motion lies on lanes the lattice draws, all along.
@@ -263,6 +287,10 @@ class Item:
 	## (--inserter-handoff) The tick a hand put it on its belt: made at once (the job before), its record's
 	## texel 3 w (negative) keeps it hidden till then, so it shows as the hand lets go, not a job later.
 	var show_at := -1.0
+	## (--belt-verify-ease) The drawn tick its eased record has caught up with its motion (-1 none).
+	var ease_end := -1.0
+	## (--belt-verify-keep) Gone unconfirmed: drawn on till hide_at unless it comes back.
+	var vkeep := false
 
 
 ## A pile's copy: the k'th above its item, in a slot of its own; its record points at the item's.
@@ -305,12 +333,23 @@ class State:
 	var period := 0
 	var data_tick := -1  # the newest update's tick
 	var _square_tick: int = -1
+	var unapplied_lanes := {}  # (--belt-walk-handover) lane keys whose lm arrived before sl snapshot applied
+	var square_ticks: Array = []  # (--belt-walk-handover) [tick, Vector3(fx, fy, fr)] history
+	var _sl_tick: Dictionary = {}  # lane key -> newest sl at_tick (GDScript BeltSim fallback)
+	var loading_ld := false
+	var load_start_tick := -1
 	var _lane_tick: Dictionary = {}  # lane key -> newest bs tick applied
 	var _off_tick: Dictionary = {}  # unit id -> newest bs `of` tick applied
 	var off_units: Dictionary = {}  # unit id -> true when circuit-disabled (`of` 1)
 	var drop_pending: Array = []  # (--belt-drop-glide) [drop_id, item_id, t_start, msec] awaiting `ie` put
 	var drop_handoffs: Dictionary = {}  # (--belt-drop-glide) uid -> handoff tick (put + ceili(lag))
 	var drop_seq: int = 0
+	## (--belt-drop-sim) Z drops put in the simulation at once, not yet matched to the bridge's put: [their own uid
+	## (Job.DROP_SIM_UID0 on), item id, msec made].
+	var drop_prov: Array = []
+	## (--zdrop-anim) Z drops flying to a lane, not yet matched to the bridge's put: [flight id, item id, msec made].
+	## (--zdrop-wait=land) Their stand-ins are in drop_prov too: [uid, item id, msec made, put tick, wait msec].
+	var drop_fly_wait: Array = []
 	var last_fold := -1.0  # (ahead_auto) the last job's drawn tick: the gap to this one's is the lead's floor
 	## Lane key -> its meta [kind, length, step, x0, y0, xm, ym, x1, y1] and, for curves, its arc
 	## [centre x, centre y, radius, angle at 0, angle turned to its length].
@@ -359,8 +398,18 @@ class State:
 	var jobs_n := 0
 	var gauges := [0, 0, 0, 0]  # slots in use, of them on lattice lanes all along, parked out of view, for the lattice
 	var kept := {}  # Item -> chunk: kept standing for its chunk's far icons
+	var vkept := {}  # (--belt-verify-keep) Item -> true: gone unconfirmed, drawn on for Job.keep_ticks
+	## (--belt-verify-ease / -keep) counters, as BeltDrawNative::stats.
+	var eases := 0
+	var ease_snaps := 0
+	var ease_holds := 0
+	var keeps := 0
+	var keeps_back := 0
+	var keeps_expired := 0
+	var kept_chunks := {}  # (far_hold) chunks with kept items, whose tiles the next job is given
 	var held_chunks := {}
 	var asked := {}  # lane key -> msec it was last asked for
+	var side_asked := {}  # (--belt-sim-side-ask) lane key -> msec a side join last asked for it
 	var last_read := {}  # lane key -> its last read's items (`sl`; for `sh`)
 	## (replace_at) [tick, lane key]: lanes the bridge dropped (`dl`) in the update that brought a lane of the same
 	## place (`lm`, read on that tick): dropped when the simulation reaches that tick, as the new one takes over.
@@ -368,6 +417,12 @@ class State:
 	## (removed_now) Lanes of belts Zenith took away -> msec: the bridge's reads and checks of them still on their
 	## way are passed over (they would put the items back till its `dl`), until that `dl` or REMOVED_KEEP_MSEC.
 	var removed_keys := {}
+	## (lane-group verification T1) The bridge's lane groups (`bs` lg), membership only: belt_groups.gd.
+	var groups := BeltGroups.new()
+	## (belt-predict P2) The bridge's sources' schedule (`bs` ss / sv / sb), kept and logged only: belt_sched.gd.
+	var sched := BeltSched.new()
+	## (--belt-verify-predict, belt-predict P3) The client's own drills' puts from that schedule: belt_predict.gd.
+	var predict := BeltPredict.new()
 	## (--inserter-handoff) The `ie` records handled (each comes a few times): "kind:unit:tick:a" -> tick;
 	## and each hand's count as its last record said (a take's size: what a pick added).
 	var ie_seen := {}
@@ -387,6 +442,9 @@ class State:
 	var capped_d2 := INF
 	var capped_lod_anchor := Vector3.INF
 	var capped_sim_cap := -2
+	## (band_sweep) The items being swept for their distance band, and how far the sweep is.
+	var band_list: Array = []
+	var band_i := 0
 	var sim_cap_d2 := PackedFloat32Array()
 	var cap_exhausted := false
 	## (view) The ground rectangle (x, z tiles) the parked items were last judged against: the camera's
@@ -397,6 +455,29 @@ class State:
 	## --belt-sim-native=off (and tests): belt_sim.gd even when the C++ one is loaded. Where the C++
 	## crashes, belt_sim.gd's twin of the same line stops with a script error and its backtrace instead.
 	static var force_gd := false
+
+	## (--belt-sim-walk, --belt-sim-side-rule, --belt-sim-side-limit, --belt-sim-split-state, --belt-sim-walk-fix) Whether
+	## one of them is on and the C++ library loaded was built before it (it has no such switch and would run as before):
+	## belt_sim.gd is used then.
+	static func walk_needs_gd() -> bool:
+		if not (BeltSim.gap_walk or BeltSim.side_rule or BeltSim.side_limit or BeltSim.split_state or BeltSim.walk_fix \
+				or Job.split_pack_fix or Job.packed_stabilize) \
+				or not ClassDB.class_exists(NATIVE_SIM):
+			return false
+		var props := {}
+		for p: Dictionary in ClassDB.class_get_property_list(NATIVE_SIM):
+			props[str(p.get("name", ""))] = true
+		if (BeltSim.gap_walk or BeltSim.side_rule or BeltSim.side_limit) and not props.has("gap_walk"):
+			return true
+		if BeltSim.split_state and not props.has("split_state"):
+			return true
+		if BeltSim.walk_fix and not props.has("walk_fix"):
+			return true
+		if Job.split_pack_fix and not props.has("split_pack_fix"):
+			return true
+		if Job.packed_stabilize and not props.has("packed_stabilize"):
+			return true
+		return false
 	## --belt-draw-head-move=off: the simulation's records as they were (belt_sim.gd head_move).
 	static var head_move := true
 	## --belt-draw-native=off: the job's records made in GDScript (as before) even when BeltDrawNative is
@@ -413,14 +494,34 @@ class State:
 	## at -62,-26 (half a second on a replan), 1-3 ms in C++.
 	static var lattice_native := true
 
+	## (--belt-curve-speed) The C++ draw and lattice told the curves' blend (belt_lane_inset.gd curve_blend; their
+	## curves' profiles made again on a change). The GDScript job's own arcs take it in Job._arc.
+	func curve_blend() -> void:
+		var b := LaneInset.curve_blend()
+		if draw != null and draw.has_method("set_curve_blend"):
+			draw.set_curve_blend(b)
+		if not (lattice is BeltLattice) and lattice.has_method("set_curve_blend"):
+			lattice.set_curve_blend(b)
+
 	func _init() -> void:
 		NativeLibrary.ensure()  # a State can be made before Bridge's _ready (belt_items' own, a test's)
-		sim = ClassDB.instantiate(NATIVE_SIM) if ClassDB.class_exists(NATIVE_SIM) and not force_gd else BeltSim.new()
+		sim = ClassDB.instantiate(NATIVE_SIM) if ClassDB.class_exists(NATIVE_SIM) and not force_gd and not walk_needs_gd() else BeltSim.new()
 		if draw_native and not (sim is BeltSim) and ClassDB.class_exists(NATIVE_DRAW):
 			draw = ClassDB.instantiate(NATIVE_DRAW)
 			draw.set_sim(sim)
+			ItemCards.apply_max_yaw(draw)
 			if draw.has_method("set_small_pages"):
 				draw.set_small_pages(BeltRecords.small)
+			if draw.has_method("set_ask_starving_splitters"):
+				draw.set_ask_starving_splitters(Job.split_balance)
+			if draw.has_method("set_sim_no_bre"):
+				draw.set_sim_no_bre(Job.sim_no_bre)
+			if draw.has_method("set_cap_fast"):
+				draw.set_cap_fast(Job.cap_fast)
+			if draw.has_method("set_cut_guard"):
+				draw.set_cut_guard(Job.cut_guard)
+			if draw.has_method("set_walk_handover"):
+				draw.set_walk_handover(Job.walk_handover)
 		if lattice_native and not (sim is BeltSim) and ClassDB.class_exists(NATIVE_LATTICE):
 			lattice = ClassDB.instantiate(NATIVE_LATTICE)
 			lattice.set_sim(sim)
@@ -428,6 +529,12 @@ class State:
 				lattice.set_small_pages(BeltRecords.small)
 			if lattice.has_method("set_item_turns"):
 				lattice.set_item_turns(BeltLattice.item_turns)
+			ItemCards.apply_max_yaw(lattice)
+			if lattice.has_method("set_lone_full"):
+				lattice.set_lone_full(BeltLattice.lone_full)  # (before the first reads: note_read decides fullness)
+			if lattice.has_method("set_unfreeze"):
+				lattice.set_unfreeze(BeltLattice.unfreeze)
+		curve_blend()
 		# A lane leading nowhere loaded stops its items at its end: at the square's edge the game's are
 		# often backed up behind what is outside (a lane that doesn't change is never sent again, and
 		# running off would drain it and everything behind it); the bridge sends an edge lane again
@@ -446,15 +553,51 @@ class State:
 		sim.set("take_line", Job.take_line)
 		sim.set("take_edge", Job.take_edge)
 		sim.set("rescue_seen", Job.rescue_seen)
+		sim.set("read_age", Job.read_age)
+		sim.set("side_read", Job.side_read)
 		sim.set("ug_guard", Job.ug_guard)
+		sim.set("take_rule_old", Job.mach_rule_old)
 		if not (sim is BeltSim):
 			sim.set("take_sync", BeltSim.take_sync)
+			sim.set("splitter_fix", BeltSim.splitter_fix)
+			sim.set("same_line_swap", BeltSim.same_line_swap)
+			sim.set("pc_splitter_only", BeltSim.pc_splitter_only)
+			sim.set("split_wake_held", BeltSim.split_wake_held)
+			sim.set("drop_hold", BeltSim.drop_hold)
+			sim.set("pred_sv_place", BeltSim.pred_sv_place)
+			sim.set("side_cut", BeltSim.side_cut)
+			sim.set("gap_walk", BeltSim.gap_walk)
+			sim.set("side_rule", BeltSim.side_rule)
+			sim.set("side_limit", BeltSim.side_limit)
+			sim.set("split_state", BeltSim.split_state)
+			sim.set("walk_fix", BeltSim.walk_fix)
+			sim.set("side_cut_margin", BeltSim.side_cut_margin)
+			sim.set("side_ask", BeltSim.side_ask)
+			sim.set("read_age_safe", Job.read_age_safe)
+			sim.set("pull_fill", Job.pull_fill)
+			sim.set("split_balance", Job.split_balance)
+			sim.set("walk_handover", Job.walk_handover)
+			sim.set("hand_dedup", Job.hand_dedup)
+		sim.set("verify_hand", Job.verify_hand)
+		sim.set("load_hold", BeltSim.load_hold)
 		sim.hold_inputs = Job.hold
 		sim.split_wake = Job.split_wake
 		sim.set("split_wake_r4", Job.split_wake_r4)
 		sim.set("split_hints", Job.split_hints)
+		sim.set("split_quiet", Job.split_quiet)
+		sim.set("split_packed", Job.split_packed)
 		sim.set("split_reconcile", Job.split_reconcile)
 		sim.set("dead_walls", Job.dead_walls)
+		sim.set("split_pack_fix", Job.split_pack_fix)
+		sim.set("packed_stabilize", Job.packed_stabilize)
+		# (belt-predict P7, set(): a library without them runs as before) Verify before apply.
+		sim.set("verify_groups", BeltGroups.groups_on)
+		sim.set("verify_lane", BeltGroups.lane_on)
+		sim.set("verify_exact", BeltGroups.exact_on or Job.verify_cert)
+		sim.set("exact_gre", (BeltGroups.atomic_on or BeltGroups.exact_on or Job.verify_cert) and not groups.gre_unavailable)
+		sim.set("verify_summary", (BeltGroups.sum_on or Job.verify_cert) and BeltGroups.claims_on)
+		sim.set("verify_stats_on", BeltGroups.sum_log_on)
+		sim.set("rw_count_on", BeltVerifyStats.on)
 
 	## The waiting changes, each item's in its order (tests: the list, or later_tick's by item; an item's
 	## own order is all that counts).
@@ -476,13 +619,25 @@ class Job:
 	var has_brm := false  # (removed_now) job carries broken-belt removals; apply at once without fold_tick stall
 	var removed_now_on := true  # (removed_now) copied from BeltItems.removed_now in _start
 	var drop_glide_on := true  # (--belt-drop-glide) copied from BeltItems.drop_glide in _start
+	var side_glide_on := true  # (--belt-side-glide) copied from BeltItems.side_glide in _start
+	var side_glide_quick_on := false  # (--belt-side-glide=quick) copied from BeltItems.side_glide_quick in _start
+	var side_glide_len_v := 3.0  # (--belt-side-glide-len) copied from BeltItems.side_glide_len in _start
+	var drop_sim_on := true  # (--belt-drop-sim) copied from BeltItems.drop_sim in _start (and the sim has take_uid_at)
+	var zdrop_land_on := true  # (--zdrop-wait=land) copied from BeltItems.zdrop_land in _start (needs drop_sim_on)
 	## Ticks till the next job's result is drawn, about, and a tick: a record that ends sooner is made
 	## again now, and one made goes on at least twice that far (else it would end with nothing after
 	## it till the next job).
 	var lead := 2.0
 	var started_usec := 0
 	var done_usec := 0
+	var fin_usec := 0  # (--belt-clock-margin=smooth) when run() ended, on its thread
+	var start_line := -1  # (job lockstep) the bridge's frame line it started on
+	var lock_due := -1  # (job lockstep, a replay) the frame line its result is applied on
+	var lock_took := -1.0  # (job lockstep, a replay) the ticks it is taken to have taken
 	var full := false
+	## (--belt-draw-relook) Look keys whose look changed since the last job (a kind dressed, a kind first
+	## seen): those kinds' slots are written again, the other kinds' left as they are.
+	var relook := {}
 	var known := {}
 	var model_cap := -1
 	var lod_split := false
@@ -507,6 +662,14 @@ class Job:
 	var watch: Array = []
 	var watch_all := false
 	var far_built = null  # chunks whose far icons are made (belt_lanes.gd), or null: far icons off
+	## (far_hold) Chunk -> sorted tile keys (tile_key) of its belts with far icons, for the chunks items were
+	## kept in last job (belt_lanes.gd tiles_for); a chunk not in it isn't known yet: its items stay.
+	var far_tiles := {}
+	var kept_chunks := {}  # (far_hold) result: chunks with kept items
+	## (--far-static) Result: lanes that left the square, what each carried as it left (BeltSim.lane_summary), for
+	## their far icons (belt_lanes.gd take_snapshots): [key, kind, xm, ym (1/256 tile), item, icons, pile] a lane;
+	## a lane whose summary isn't known has item -1 (its chunk is asked for again).
+	var far_snap := PackedInt64Array()
 	var now_msec := 0
 	# Results
 	var began := false
@@ -536,6 +699,10 @@ class Job:
 	var renewed := 0
 	var skipped := false
 	var resend: Array = []
+	## (belt-predict P7) Lane groups to ask for whole (`gre`), sent by the main thread after the job.
+	var gre := PackedInt64Array()
+	## (belt-predict P7) Groups held unsettled, told to the bridge (`gre` u 1).
+	var gru := PackedInt64Array()
 	var unknown_asked := 0  # (ask_unknown) lanes asked for again this job for want of their meta
 	var held_chunks := {}
 	var dropped := {}  # lane keys dropped in this job (their items may wait for far icons)
@@ -574,6 +741,10 @@ class Job:
 	static var handoff_slack := 3
 	static var gone_order := true
 	static var lead_on := true
+	## --belt-draw-split-glide=off: as before. On: an item whose motion ends at a splitter input's exit glides on a tick's
+	## travel into the output ahead until its crossing's record comes (BeltDrawNative::_split_glide): it stood at the
+	## splitter's middle for most of a tick and then jumped.
+	static var split_glide := true
 	## Reads applied as of their tick (--belt-sim-read-apply=off: as before): a lane's meta takes effect
 	## at its first read's tick (BeltSim.set_lane_at), and a read never leaves an item past its line's
 	## back end (BeltSim.read_bound). (An update's parts already come to one job together: _flush_parts.)
@@ -587,6 +758,48 @@ class Job:
 	## (--belt-sim-shift-keep=off: as before) a read's packed-run shift stops at an item it would bring
 	## into the lane where the read hasn't it, which stays (BeltSim.shift_keep).
 	static var shift_keep := true
+	## (--belt-sim-hide-clear=off: a hidden item stays hidden when a later change places it, as before) A change placing an item after its hide tick shows it again (Job._apply_one)
+	static var hide_clear := true
+	## (--belt-verify-ease, belt-predict P9; off by default) A correction of a drawn item (a late read, an adopted
+	## prediction, a group replaced) eases from where it is drawn onto its new motion instead of jumping (Job._ease;
+	## BeltDrawNative::_ease). --belt-verify-ease-rate: belt steps a tick at most on top of its own motion (2);
+	## --belt-verify-ease-max: a correction over this (1/256 tile; 384 = 1.5 tiles) snaps.
+	static var verify_ease := false
+	static var ease_rate := 2.0
+	static var ease_max := 384.0
+	## (--belt-verify-keep; off by default) An item gone from the simulation unconfirmed by the game while drawn is
+	## drawn on with its lane for keep_ticks (--belt-verify-keep=<ticks>, 12) unless it comes back (eased from there);
+	## a take the game made, or its belt removed, goes at once.
+	static var verify_keep := false
+	static var keep_ticks := 12
+	static var walk_handover := false  # (--belt-walk-handover)
+	static var verify_cert := Switches.on("--belt-verify-cert", false)  # (--belt-verify-cert)
+	var loaded_lanes := PackedInt64Array()
+	var handover_sq := Vector3(0.0, 0.0, -1.0)
+	const EASE_MIN := 4.0  # (1/256 tile) smaller corrections are taken as they are
+	const EASE_CAP := 17.92  # (1/256 tile a tick) 0.07 tile a tick at most on top of its motion (0.14 a 30 fps frame)
+	const EASE_HOLD_BACK := 64.0  # a correction backwards past this, while it moves, holds still till its motion comes
+	## (--belt-sim-drop-square=off: a dropped lane's items stand for far icons even inside the square, as before) An item on a lane dropped inside the loaded square goes at once (Job._go)
+	static var drop_square := true
+	## (--far-handover=old: as before) An item whose lane left the square stands until a far icon is drawn on its
+	## belt's tile (stale or fresh, so never two), the square takes its lane back, or KEEP_HOLD_MSEC; before, it went
+	## after KEEP_UPDATES jobs (~0.7 s, shorter than a far round) or at once where its chunk had any icons: a bare belt.
+	static var far_hold := Switches.value("--far-handover", "hold") != "old"
+	## (--far-static=off: as before) A lane that leaves the square leaves what the simulation last had on it as its far
+	## icon (far_snap -> belt_lanes.gd take_snapshots), with no bridge read; the bridge sends each far chunk once and
+	## again only when a belt in it changes (belt_items.lua far_static).
+	static var far_static := Switches.value("--far-static", "on") != "off"
+	## (--belt-band-sweep=off: as before) Moving items' distance bands (full model, merged LOD1, box LOD2) are
+	## picked again as they travel, a slice of the items a job (Job._sweep_bands); before, only when their lane
+	## was read or the LOD anchor moved 4 tiles, so items on a straight run (one record for the whole run) that
+	## came from far kept the far band's box or glassless mesh beside proper models at the same distance.
+	static var band_sweep := Switches.value("--belt-band-sweep", "on") != "off"
+	## (--belt-sim-read-age=off: a late read is applied as listed, as before) A read after its tick moves flowing items on (BeltSim.read_age).
+	static var read_age := true
+	## (--belt-sim-side-read=off: a late read at a side-load is aged as any read, as before) A late read of a lane at a
+	## T junction puts its items where the game can have them since, keeps what the simulation already moved through
+	## the side-load or onto the lane from behind (BeltSim.side_read, belt-tjunction).
+	static var side_read := true
 	## --belt-sim-read-skip-same=off: a read that finds the lane exactly as the simulation has it is applied
 	## all the same, as before (the line rebuilt, every item's record written again). On (the default): it is
 	## skipped (BeltSim.read_skip_same); at -62,-26 half the bridge's reads were such, and applying reads was
@@ -634,6 +847,62 @@ class Job:
 	## followed (as before: the rules and split_wake only; BeltSim.split_hints). The old way whole pairs it with
 	## /f3d-bs crossings sim on the server.
 	static var split_hints := true
+	## --belt-verify-split-quiet (off by default; G4d): settled splitters predict turns without per-crossing bridge
+	## sx hints (hello.sq=1) and trigger direct split_ask -> bre asks on verification mismatches. Requires split_hints.
+	static var split_quiet := Switches.on("--belt-verify-split-quiet", false)
+	## --belt-sim-split-packed=off: the bridge's packed rows (`bs.sx` with out0 -1, /f3d-bs sx_packed) are left out
+	## (as before: a side packed with one kind, or over the bridge's hint budget, lets items cross whenever its outputs
+	## have room; BeltSim.split_packed). On: an item a row has at an input's front waits till a later row names
+	## another front. Live in the debug menu's Belt verification (split_packed).
+	static var split_packed := Switches.on("--belt-sim-split-packed")
+	## --belt-sim-read-age-safe (off by default): skip aging-and-clamping to 0 on flowing lines when aging would
+	## compress front items < GAP or downstream packed items were untouched by run_belts=6 (BeltSimNative.read_age_safe).
+	static var read_age_safe := false
+	## --belt-sim-split-pack-fix (off by default): preserve < GAP spacing and skip phantom aging/flow on packed
+	## splitter-fed lanes, sleep held SPLIT_IN inputs, and wait briefly on recent untracked sxp rows.
+	static var split_pack_fix := false
+	## --belt-sim-packed-stabilize (off by default): re-key matching full packed single-kind slices in place and
+	## reject whole-gap _shift_packed cascades beyond the lane.
+	static var packed_stabilize := false
+	## --belt-sim-pull-fill (off by default): close same-line upstream pull vacuums and guard speed-cut front edges
+	## in _shift_packed / _push_back / _apply_load (BeltSimNative.pull_fill).
+	static var pull_fill := false
+	## --belt-sim-split-balance (off by default): forbid carry_back across SPLIT_OUT -> SPLIT_IN, bias SXP splitters
+	## toward an empty output, expire stale input holds, and ask starving splitter outputs promptly
+	## (BeltSimNative.split_balance + BeltDrawNative.ask_starving_splitters).
+	static var split_balance := false
+	## --belt-draw-cut-guard (off by default): guard BeltDrawNative against premature _cut_at_stop truncation and
+	## spurious future-tick _hold / show_at / hide_at <= show_at hiding live items on active lanes.
+	static var cut_guard := false
+	## --belt-verify-predict (off by default; belt-predict P3): the drills' puts predicted from the bridge's schedule
+	## (`bs` ss / sv, `/f3d-bs sched on` + `sched_send on`) go into the simulation on their tick (belt_predict.gd,
+	## BeltSim.pred_put_at), the game's items taking their ids when a read or check names them. Off: the schedule is
+	## only kept and logged, as before. Live in the debug menu's Belt verification (predict).
+	static var predict := Switches.on("--belt-verify-predict", false)
+	## --belt-verify-mach (off by default; needs predict; belt-predict P5 client half): machine chains' puts and takes
+	## (`ss` kinds 4 and 5, the bridge's `/f3d-bs sched_mach`) predicted too (belt_predict.gd: puts as drills', takes by
+	## the game's rule with a ring to swap by the check, an inserter with its own `ie` events left to them). Off: as
+	## before P5. Live in the debug menu's Belt verification (mach); the hello says `spm` while both are on.
+	static var mach := Switches.on("--belt-verify-mach", false)
+	## --belt-verify-loader (off by default; needs predict; belt-predict P4 client half): loaders (`ss` kinds 2 and 3, the
+	## bridge's `/f3d-bs sched_loader`) run inside the simulation's step (a fill puts on both lanes by the game's rule, a
+	## drain takes what reaches its end; belt_predict.gd, BeltSim.loader_set), the game's ids taken from the unread
+	## checks, reads and drift checks. Off: loaders' items come with the reads only, as before. Live in the debug menu's
+	## Belt verification (loader); the hello says `spl` while both are on.
+	static var loader := Switches.on("--belt-verify-loader", false)
+	## --belt-sim-hand-dedup (off by default; G4a): 600-tick hand put UID and +/-1-tick spatial take deduplication.
+	static var hand_dedup := Switches.on("--belt-sim-hand-dedup", false)
+	## --belt-verify-hand (off by default; G4a): inserters by the hand (`hsw` forecasts instead of belt polls).
+	static var verify_hand := Switches.on("--belt-verify-hand", false)
+	## --belt-verify-drill-drift (off by default; G4b): compare drill sv[4..5] (count, front) against sim at sv[2] and ask bre on drift.
+	static var drill_drift := Switches.on("--belt-verify-drill-drift", false)
+	## --belt-verify-mach-rule=old: a take chain's first rule (the 4th from the front of a packed lane, else the front
+	## one); default: the game's (the hindmost the tick before, unsure ones left to the check). BeltSim.take_rule_old.
+	static var mach_rule_old := Switches.value("--belt-verify-mach-rule", "") == "old"
+	## --belt-sxp-log=<file> (measuring): every packed row as taken, one JSON line [update k, row tick, since, f0, f1,
+	## the simulation's tick then, the drawn tick then]. sxp_drawn: the drawn tick, set each frame on the main thread.
+	static var sxp_log: FileAccess = null
+	static var sxp_drawn := -1.0
 	## --belt-sim-split-reconcile=off: a read of a splitter's lane that differs from the simulation only by when
 	## items crossed is applied as any other (as before; BeltSim.split_reconcile).
 	static var split_reconcile := true
@@ -671,6 +940,11 @@ class Job:
 	## --belt-draw-pile=off: each copy of a pile gets a full record of its own, written again whenever its
 	## item moves (as before). On (the default): a copy's record only points at its item's (texel 3).
 	static var pile_one := true
+	## --belt-draw-relook=off: a kind dressed (its model or icon come) or first seen made the next job a full
+	## one, every slot of every kind written again (as before: the 60-95 ms frames the first kinds made,
+	## PROFILING-NOTES --item-dress-usec). On (the default): only that kind's slots are written again
+	## (Job.relook_on); the lattice replans as before.
+	static var relook_on := true
 	## --belt-draw-dump-parks=off: the draw dump (--belt-draw-dump) leaves a parked item's record out, as before, so
 	## its readers kept drawing the record the GPU had hidden, standing where its motion ended, and counted its next
 	## record a jump. On (the default): a park is dumped as the record's going (dump_gone).
@@ -699,10 +973,21 @@ class Job:
 	## own checks drop the lane from it when it really stops being full of its kind); it is asked the moment it
 	## leaves the lattice, as a count-only mismatch is.
 	static var lat_no_bre := true
+	## --belt-draw-sim-no-bre (default off): suppress bre asks on packed single-kind lanes when lattice is off.
+	static var sim_no_bre := false
+	## --belt-draw-cap-fast (default off): O(N) nth_element + skip sim_cap_d2 copy when lattice is off.
+	static var cap_fast := false
+	## --belt-mv-dirty-range (default off): BeltMvNative scans only touched page ranges in page-dirty mode.
+	static var mv_dirty_range := false
+	## --belt-draw-anti-blink=off: urgent count-collapse bre wake and skip_to priority off (as before).
+	static var anti_blink := Switches.on("--belt-draw-anti-blink")
 	## --belt-native-decode=off: decode bs message bodies (sl, sh, ew, pc, pu, of) in GDScript instead of C++.
 	static var native_decode := true
 	var view := Rect2()  # the camera's ground view (x, z tiles), from the main thread
 	var view_all := true  # no camera (tests, replays): everything is in view
+	## (--belt-fullsim) The draw window (centre x, z and half side, tiles; z < 0: off), from the main thread:
+	## the lattice takes only lanes inside it (and never wider than FS_LAT_HALF_MAX: the mask wraps at 512 tiles).
+	var fs_window := Vector3(0.0, 0.0, -1.0)
 	var tight_cull := true
 	var parked := 0  # items parked after this job
 	var unparked := 0  # items planned again as the view moved
@@ -744,6 +1029,10 @@ class Job:
 	var drops: Array = []
 	var drop_puts: Array = []
 	var drop_cancels := PackedInt64Array()
+	## (--zdrop-anim) Out: [flight id, where it lands on the lane (Vector3)] for each flying drop (`zp` with `f`) over
+	## a lane drawn, and [flight id, the bridge's put tick, where the game put it (Vector3)] for each put matched to one.
+	var drop_flights: Array = []
+	var drop_lands: Array = []
 	var holes: Array = []  # [lane, tick, line position] of the items taken: their lattice's hole (BeltLattice.hole)
 	var _puts := {}  # uid -> tick: the items hands put on belts in this job's changes (Item.show_at)
 	var _put_show := {}  # uid -> show_at tick (handoff for Z-drop glide, put tick for inserter)
@@ -824,11 +1113,28 @@ class Job:
 				rm_keys = []
 		if read_apply:
 			_read_ticks()
+		if drop_sim_on:
+			_drop_sim_expire()
 		for msg: Dictionary in msgs:
 			_handle(msg)
 		var ts := Time.get_ticks_usec()
 		handle_usec = ts - t0
 		var t_start := maxi(int(sim.tick), 0)
+		const LOAD_HOLD_MAX_TICKS := 180
+		var wave := state.loading_ld
+		var hold_near := false
+		if state.loading_ld:
+			var elapsed := maxi(0, state.data_tick - state.load_start_tick) if state.load_start_tick >= 0 else 0
+			var covered := false
+			if state.square.z > 0.0:
+				if view_all or not view.has_area():
+					covered = state.square.z >= 32.0
+				else:
+					var sq_rect := Rect2(state.square.x - state.square.z, state.square.y - state.square.z, state.square.z * 2.0, state.square.z * 2.0)
+					covered = sq_rect.encloses(view.grow(8.0))
+			hold_near = (not covered) and elapsed < LOAD_HOLD_MAX_TICKS
+		if sim.has_method("set_load_state"):
+			sim.set_load_state(hold_near, wave)
 		if state.data_tick >= 0:
 			if int(sim.tick) < 0:
 				# (From the first lanes' read tick: the first load is applied exactly.)
@@ -857,11 +1163,91 @@ class Job:
 				state.drop_at = []
 				sim.skip_to(to)
 				skipped = true
-				for key in state.lanes:
-					resend.append(key)
+				if anti_blink:
+					var c := Vector2(state.square.x, state.square.y) if view_all else view.get_center()
+					var vr: Rect2 = view.grow(VIEW_MARGIN) if (not view_all and view_cull) else Rect2()
+					var order: Array = []
+					for key in state.lanes:
+						var m: PackedInt32Array = state.lanes[key]
+						var d2 := 0.0
+						var in_v := view_all or not view_cull
+						if not m.is_empty():
+							var p := _point(key, m[1] * 0.5)
+							var dx := float(p.x) - float(c.x)
+							var dz := float(p.z) - float(c.y)
+							d2 = dx * dx + dz * dz
+							if not in_v:
+								in_v = vr.has_point(Vector2(p.x, p.z))
+						var is_split := not m.is_empty() and (m[0] == BeltSim.SPLIT_IN or m[0] == BeltSim.SPLIT_OUT)
+						var is_unmasked := not state.lat.has(key)
+						var prio := (0 if in_v else 3) + (0 if is_split else (1 if is_unmasked else 2))
+						order.append([prio, d2, int(key)])
+					var cmp := func(x: Array, y: Array) -> bool:
+						if x[0] != y[0]:
+							return x[0] < y[0]
+						if x[1] != y[1]:
+							return x[1] < y[1]
+						return x[2] < y[2]
+					order.sort_custom(cmp)
+					for e: Array in order:
+						resend.append(e[2])
+				else:
+					for key in state.lanes:
+						resend.append(key)
 			elif to > int(sim.tick):
+				var pred := Job.predict and sim.has_method("pred_put_at")
+				# (P5: a library without the takes predicts drills' puts only.)
+				BeltPredict.mach = pred and Job.mach and sim.has_method("pred_take_at")
+				BeltPredict.loader = pred and Job.loader and sim.has_method("loader_set")
+				BeltPredict.drill_drift = Job.drill_drift
+				if pred:
+					state.predict.plan(sim, state.sched, to)
 				_step_to(to)
+				if pred or (sim.has_method("pred_count") and sim.pred_count() > 0):
+					state.predict.collect(sim)
+				if pred:
+					# (P8) Puts nothing has named for a while: their lane asked for once (bre).
+					state.predict.unverified(int(sim.tick), resend)
+				if BeltPredict.drill_drift:
+					state.predict.flush_drift_asks(resend)
+				if BeltPredict.log_on:
+					if BeltPredict.loader:
+						state.predict.loader_report(sim)
+					state.predict.maybe_log(Time.get_ticks_msec())
+			elif BeltPredict.drill_drift:
+				state.predict.flush_drift_asks(resend)
 		ticks = int(sim.tick) - t_start
+		if sim.has_method("take_loaded_lanes"):
+			loaded_lanes = sim.take_loaded_lanes()
+		if not state.unapplied_lanes.is_empty():
+			for lk_v in state.unapplied_lanes.keys():
+				var lk := int(lk_v)
+				if not state.lanes.has(lk):
+					state.unapplied_lanes.erase(lk)
+				elif sim.has_method("has_snapshot"):
+					if sim.has_snapshot(lk):
+						state.unapplied_lanes.erase(lk)
+				else:
+					var st_t := int(state._sl_tick.get(lk, -1))
+					if st_t >= 0 and st_t <= int(sim.tick):
+						state.unapplied_lanes.erase(lk)
+		handover_sq = state.square
+		if walk_handover and state.square.z >= 0.0:
+			var applied_t := int(sim.tick)
+			var sq := state.square
+			if not state.square_ticks.is_empty():
+				var keep_idx := -1
+				for i in state.square_ticks.size():
+					var pair: Array = state.square_ticks[i]
+					if int(pair[0]) <= applied_t:
+						keep_idx = i
+				if keep_idx >= 0:
+					sq = state.square_ticks[keep_idx][1]
+					if keep_idx > 0:
+						state.square_ticks = state.square_ticks.slice(keep_idx)
+				else:
+					sq = state.square_ticks[0][1]
+			handover_sq = sq
 		var ch: Dictionary = sim.take_changes()
 		if not pre.is_empty():
 			ch = _merge_changes(pre, ch)
@@ -887,18 +1273,19 @@ class Job:
 			if not hw.is_empty():
 				var hu: PackedInt64Array = ch.get("hand_uid", PackedInt64Array())
 				for j in mini(hw.size(), hu.size()):
-					if hw[j] == BeltSim.HAND_HAD and state.drop_handoffs.has(hu[j]):
+					if hw[j] == BeltSim.HAND_HAD and hu[j] < DROP_SIM_UID0 and state.drop_handoffs.has(hu[j]):
 						cancel_set[hu[j]] = true
 			for g_uid in (ch.get("gone", PackedInt64Array()) as PackedInt64Array):
-				if state.drop_handoffs.has(g_uid):
+				# (--zdrop-wait=land: our own stand-in taken off before it showed stays unshown, not shown at once.)
+				if g_uid < DROP_SIM_UID0 and state.drop_handoffs.has(g_uid):
 					cancel_set[g_uid] = true
 			var ch_uids: PackedInt64Array = ch.get("uid", PackedInt64Array())
 			var ch_keys: PackedInt64Array = ch.get("key", PackedInt64Array())
 			var ch_speeds: PackedInt32Array = ch.get("speed", PackedInt32Array())
 			for i in mini(ch_uids.size(), mini(ch_keys.size(), ch_speeds.size())):
 				var cuid := ch_uids[i]
-				if not state.drop_handoffs.has(cuid):
-					continue
+				if cuid >= DROP_SIM_UID0 or not state.drop_handoffs.has(cuid):
+					continue  # (--belt-drop-sim: our own drop shows from the drawn tick whatever its lane does)
 				var ckey := ch_keys[i]
 				var cm: PackedInt32Array = state.lanes.get(ckey, PackedInt32Array())
 				if ch_speeds[i] <= 0 or state.lat.has(ckey) or (not cm.is_empty() and cm[0] == BeltSim.UG_HIDDEN):
@@ -917,8 +1304,18 @@ class Job:
 					for dp: Array in drop_puts:
 						if cancel_set.has(int(dp[4])):
 							dp[3] = floori(fold_tick)
+		var sq_asks: PackedInt64Array = ch.get("split_ask", PackedInt64Array())
+		if not sq_asks.is_empty():
+			var sq_seen := {}
+			for rk in resend:
+				sq_seen[int(rk)] = true
+			for sk in sq_asks:
+				if not sq_seen.has(sk):
+					sq_seen[sk] = true
+					resend.append(sk)
 		if state.draw != null:
 			_run_native(ch)
+			_ask_side_joins(ch)
 			_hands(ch, false)
 		else:
 			var ta := Time.get_ticks_usec()
@@ -937,6 +1334,7 @@ class Job:
 			_renew()
 			renew_usec = Time.get_ticks_usec() - tr
 			_keep_or_drop()
+			_vkeep_sweep()
 			var lod_moved := lod_split != state.capped_lod_split or not is_equal_approx(lod_d1, state.capped_d1) \
 				or not is_equal_approx(lod_d2, state.capped_d2) \
 				or (lod_split and (state.capped_lod_anchor == Vector3.INF or lod_anchor.distance_squared_to(state.capped_lod_anchor) > 16.0))
@@ -958,6 +1356,8 @@ class Job:
 				_cap_models()
 				cap_usec = Time.get_ticks_usec() - tc
 			state.cap_jobs += 1
+			if band_sweep and lod_split and model_cap != 0:
+				_sweep_bands()
 			var tw := Time.get_ticks_usec()
 			_write()
 			write_usec = Time.get_ticks_usec() - tw
@@ -969,6 +1369,7 @@ class Job:
 			gauges = state.gauges.duplicate()
 			count = state.items.size()
 			held_chunks = state.held_chunks.duplicate()
+			kept_chunks = state.kept_chunks.duplicate()
 			var now_t := floori(fold_tick)
 			for uid in (state.items.keys() if watch_all else watch):
 				var it: Item = state.items.get(uid)
@@ -997,6 +1398,15 @@ class Job:
 			lanes_n = state.lanes.size()
 			if dump != null and paths != null:
 				dump_paths = state.path_tex
+		if not sq_asks.is_empty() and resend.size() > 1:
+			var sq_uniq := []
+			var sq_u_seen := {}
+			for rk in resend:
+				var rki := int(rk)
+				if not sq_u_seen.has(rki):
+					sq_u_seen[rki] = true
+					sq_uniq.append(rki)
+			resend = sq_uniq
 		var eligible := lat_eligible_slots + sim_eligible
 		if model_cap < 0:
 			cap_exhausted = false
@@ -1033,6 +1443,7 @@ class Job:
 		usec = Time.get_ticks_usec() - t0
 		if dump != null:
 			_dump_write()
+		fin_usec = Time.get_ticks_usec()
 
 	## (--belt-draw-lattice) The packed lanes' lattice after the simulation (belt_lattice.gd): the same for
 	## both records paths, which it runs before (its lanes added and removed go to them: lat_add, lat_del).
@@ -1061,17 +1472,41 @@ class Job:
 			state.lattice.set_sim_full(BeltLattice.sim_full)
 			if state.lattice.has_method("set_tail"):
 				state.lattice.set_tail(BeltLattice.tail)
+			if BeltLattice.tail_stand and state.lattice.has_method("set_tail_stand"):
+				state.lattice.set_tail_stand(true)
+			if BeltLattice.tail_log and state.lattice.has_method("set_tail_log"):
+				state.lattice.set_tail_log(true)
 			if state.lattice.has_method("set_start"):
 				state.lattice.set_start(BeltLattice.start)
 				state.lattice.set_start_stops(BeltLattice.start_stops)
 			if state.lattice.has_method("set_take_sync"):
 				state.lattice.set_take_sync(BeltSim.take_sync)
+			if state.lattice.has_method("set_anti_blink"):
+				state.lattice.set_anti_blink(BeltLattice.anti_blink)
+			if state.lattice.has_method("set_run_unison"):
+				state.lattice.set_run_unison(BeltLattice.run_unison)
+			if state.lattice.has_method("set_stack_sim"):
+				state.lattice.set_stack_sim(BeltLattice.stack_sim)
+			if state.lattice.has_method("set_run_phase"):
+				state.lattice.set_run_phase(BeltLattice.run_phase)
+			if state.lattice.has_method("set_lone_full"):
+				state.lattice.set_lone_full(BeltLattice.lone_full)
 		for h: Array in holes:
 			var hr: Dictionary = state.lattice.hole(int(h[0]), int(h[1]), int(h[2]), dump != null)
 			if dump != null:
 				hole_ids.append_array(hr["dump_ids"])
 				hole_recs.append_array(hr["dump_recs"])
 		var lr: Dictionary
+		var lat_view := view
+		var lat_all := view_all
+		if fs_window.z >= 0.0:
+			# (--belt-fullsim) Only the draw window's lanes, so the mask never wraps over lanes 512 tiles apart.
+			var lh := minf(fs_window.z + FS_WINDOW_MARGIN, FS_LAT_HALF_MAX)
+			var wr := Rect2(fs_window.x - lh, fs_window.y - lh, 2.0 * lh, 2.0 * lh)
+			lat_view = wr if view_all else view.intersection(wr)
+			if not lat_view.has_area():
+				lat_view = Rect2(wr.get_center(), Vector2(0.01, 0.01))
+			lat_all = false
 		# (When these records are first drawn: a lane's items are matched to the old lattice's as drawn then.)
 		if state.lattice is BeltLattice:
 			state.lattice.shown = fold_tick
@@ -1082,7 +1517,7 @@ class Job:
 			state.lattice.drawn_tick = floori(fold_tick)
 			state.lattice.set_cap_anchor(Vector2(state.square.x, state.square.y), cam_led, cam_pos, cam_dir, cam_planes, state.sim_cap_d2)
 			state.lattice.set_lod_bands(lod_split, lod_anchor, lod_d1, lod_d2, lod_jit)
-			lr = state.lattice.update(state, state.sim, int(state.sim.tick), view, view_all, known, model_cap, full, dump != null)
+			lr = state.lattice.update(state, state.sim, int(state.sim.tick), lat_view, lat_all, known, model_cap, full or not relook.is_empty(), dump != null)
 			lat_3d_slots = state.lattice.cap_3d_slots
 			lat_eligible_slots = state.lattice.cap_eligible_slots
 			lat_limit_d2 = state.lattice.cap_limit_d2
@@ -1099,6 +1534,8 @@ class Job:
 				state.lattice.set_creep_flow(BeltLattice.creep_flow)
 			if state.lattice.has_method("set_creep_step"):
 				state.lattice.set_creep_step(BeltLattice.creep_step)
+			if state.lattice != null and state.lattice.has_method("set_unfreeze"):
+				state.lattice.set_unfreeze(BeltLattice.unfreeze)
 			if state.lattice.has_method("set_mask_tiled"):
 				state.lattice.set_mask_tiled(BeltLattice.mask_tiled)
 			if state.lattice.has_method("set_model_cap_near"):
@@ -1107,7 +1544,7 @@ class Job:
 				state.lattice.set_cap_anchor(Vector2(state.square.x, state.square.y), cam_led, cam_pos, cam_dir, cam_planes, state.sim_cap_d2)
 			if state.lattice.has_method("set_lod_bands"):
 				state.lattice.set_lod_bands(lod_split, lod_anchor, lod_d1, lod_d2, lod_jit)
-			lr = state.lattice.update(int(state.sim.tick), view, view_all, known, model_cap, full, dump != null, state.records.base,
+			lr = state.lattice.update(int(state.sim.tick), lat_view, lat_all, known, model_cap, full or not relook.is_empty(), dump != null, state.records.base,
 				state.height, BeltLattice.on, BeltLattice.world, BeltLattice.piles, BeltLattice.unison, BeltLattice.world_all,
 				BeltLattice.standing_obs)
 			if state.lattice.has_method("get_cap_3d_slots"):
@@ -1157,14 +1594,22 @@ class Job:
 			"sim_cap": sim_cap, "lat_cap_near": BeltLattice.on and BeltLattice.model_cap_near, "lat_limit_d2": lat_limit_d2,
 			"lod_split": lod_split, "lod_anchor": lod_anchor, "lod_d1": lod_d1, "lod_d2": lod_d2, "lod_jit": lod_jit,
 			"square": state.square, "base": state.records.base, "height": state.height, "dump": dump != null,
-			"coalesce": coalesce, "view_cull": view_cull, "tight_cull": tight_cull, "lead_on": lead_on, "gone_order": gone_order, "early": early, "early_stop": early_stop,
+			"coalesce": coalesce, "view_cull": view_cull, "tight_cull": tight_cull, "lead_on": lead_on, "split_glide": split_glide, "gone_order": gone_order, "early": early, "early_stop": early_stop, "drop_square": drop_square, "hide_clear": hide_clear, "far_hold": far_hold, "far_tiles": far_tiles, "band_sweep": band_sweep,
 			"view_all": view_all, "view": view, "watch": watch, "watch_all": watch_all,
 			"pile_one": pile_one, "dump_parks": dump_parks, "cam_led": cam_led, "cam_pos": cam_pos, "cam_dir": cam_dir, "cam_planes": cam_planes,
 			"later_tick": later_tick, "park_lat": park_lat, "ask": 1 if ask_view else 0, "ask_near": ask_near,
+			"lat_no_bre": lat_no_bre, "anti_blink": anti_blink,
 			"lat_add": lat_add, "lat_del": lat_del, "turn_id": BeltLattice.turn_id and BeltLattice.item_turns,
 			"removed_now": removed_now_on, "rm_keys": PackedInt64Array(rm_keys_job),
-			"drop_glide": drop_glide_on}
-		if drop_glide_on and not state.drop_handoffs.is_empty():
+			"drop_glide": drop_glide_on or drop_sim_on, "side_glide": side_glide_on,
+			"side_glide_quick": side_glide_quick_on, "side_glide_len": side_glide_len_v,
+			"verify_ease": verify_ease, "ease_rate": ease_rate, "ease_max": ease_max, "verify_keep": verify_keep, "keep_ticks": keep_ticks,
+			"ask_starving_splitters": split_balance, "cut_guard": cut_guard,
+			"sim_no_bre": sim_no_bre, "cap_fast": cap_fast,
+			"walk_handover": walk_handover}
+		if not loaded_lanes.is_empty():
+			params["loaded_lanes"] = loaded_lanes
+		if (drop_glide_on or drop_sim_on) and not state.drop_handoffs.is_empty():
 			var dhu := PackedInt64Array()
 			var dht := PackedInt64Array()
 			for duid in state.drop_handoffs:
@@ -1177,12 +1622,17 @@ class Job:
 		# (The looks and the far icons' chunks only when they changed: the native side keeps the last.)
 		if known_new:
 			params["known"] = known
+		if not relook.is_empty():
+			if state.draw.has_method("has_relook"):
+				params["relook"] = PackedInt64Array(relook.keys())
+			else:
+				params["full"] = true  # (a library built before --belt-draw-relook: a full job, as before)
 		if far_new:
 			params["far_built"] = far_built
 		var res: Dictionary = state.draw.run_job(ch, params)
 		sim_3d = int(res.get("sim_3d", 0))
 		sim_eligible = int(res.get("sim_eligible", 0))
-		if res.has("sim_d2"):
+		if res.has("sim_d2") and not (cap_fast and not BeltLattice.on):
 			state.sim_cap_d2 = res["sim_d2"]
 		if res.has("capped_lod_anchor"):
 			state.capped_lod_anchor = res["capped_lod_anchor"]
@@ -1204,6 +1654,7 @@ class Job:
 		resend.append_array(Array(res.get("resend", PackedInt64Array())))
 		positions = res.get("positions", {})
 		held_chunks = res.get("held_chunks", {})
+		kept_chunks = res.get("kept_chunks", {})
 		count = int(res.get("count", 0))
 		kept_n = int(res.get("kept", 0))
 		later_n = int(res.get("later", 0))
@@ -1364,6 +1815,18 @@ class Job:
 					state.asked[key] = now_msec
 					resend.append(key)
 					ask_lat_n += 1
+		# Standing items at pos < 4 on closed lattice lanes sit on the exit boundary outside _mark()'s
+		# lo = 4.0 mask: mark them dirty when their lane enters or leaves state.lat so their record toggles immediately.
+		var touched := {}
+		for key in lat_add:
+			touched[key] = true
+		for key in lat_del:
+			touched[key] = true
+		if not touched.is_empty():
+			for it_v in state.items.values():
+				var it_t := it_v as Item
+				if it_t != null and not it_t.parked and it_t.v == 0 and it_t.pos < 4 and touched.has(it_t.lane):
+					_mark(it_t)
 		if not park_lat:
 			return
 		_lat_ahead()
@@ -1732,6 +2195,23 @@ class Job:
 					best_d = d2
 					best_key = key
 					best_pos = half * (float(s) + f)
+		var fid := int(msg.get("f", -1))
+		if fid > 0:
+			# (--zdrop-anim) The pick-up flown backwards: nothing on the belt till the game's item comes on (its put,
+			# drawn when the drawn clock reaches it), the flight landing then (_drop_fly_put, BeltItems._drop_flights_heard).
+			if best_key != 0:
+				var fp := _point(best_key, best_pos)
+				drop_flights.append([fid, Vector3(fp.x, fp.y, fp.z)])
+				state.drop_fly_wait.append([fid, int(msg.get("i", 0)), now_msec])
+				if zdrop_land_on and drop_sim_on:
+					# (--zdrop-wait=land) A stand-in in the simulation now, unseen till the flight's end (`fe`, drawn
+					# ticks) and put on the game's tick at the drop (`pt`): if the bridge's put comes in time the flight
+					# lands on it and the stand-in never shows; if late or never, the flight lands on the stand-in.
+					_drop_sim_place(int(msg.get("i", 0)), best_key, best_pos, int(msg.get("pt", -1)), float(msg.get("fe", -1.0)))
+			return
+		if best_key != 0 and drop_sim_on:
+			_drop_sim_place(int(msg.get("i", 0)), best_key, best_pos)
+			return
 		if best_key != 0:
 			var p := _point(best_key, best_pos)
 			var pos3 := Vector3(p.x, p.y, p.z)
@@ -1741,6 +2221,84 @@ class Job:
 			var track := _drop_track(best_key, best_pos) if drop_glide_on else PackedFloat32Array([0.0, pos3.x, pos3.y, pos3.z])
 			state.drop_pending.append([did, item_id, fold_tick, now_msec])
 			drops.append([item_id, pos3, fold_tick, track, did])
+
+	## (--belt-drop-sim) A Z drop that lands on lane `key` at line position `pos`: the item goes into the simulation at
+	## once, there, under an id of its own (DROP_SIM_UID0 on: never a game's), as an inserter's put does (its HAND_PUT), on the
+	## simulation's tick, shown from the drawn tick (drop_handoffs: Item.show_at), so it is drawn now, standing where it
+	## landed till that tick and then going with its lane as any simulated item: stopped by the items ahead, drawn by
+	## the records, BeltDrawNative or the lattice alike. No stand-in card, no glide. The bridge's put of the game's item
+	## (`ie` kind 6 with no inserter, _drop_sim_put) takes it off on the put's tick, the game's item coming on then.
+	## (--belt-drop-sim) Our own drops' ids start past any game's (Factorio's unique ids are 32-bit): not negative, as
+	## the native item maps keep -1 for an empty slot.
+	const DROP_SIM_UID0 := 1 << 40
+	## (--zdrop-wait=land) `at_min`: the game's tick at the drop, the stand-in put no earlier (so it runs with the game's
+	## item, not ahead of it); `show`: the drawn tick it shows from (the flight's end), else at once; it waits
+	## DROP_LAND_WAIT_MSEC for the bridge's put, not DROP_SHOW_MSEC.
+	func _drop_sim_place(item_id: int, key: int, pos: float, at_min := -1, show := -1.0) -> void:
+		var sim := state.sim
+		if item_id <= 0 or int(sim.tick) < 0 or fold_tick < 0.0:
+			return
+		state.drop_seq += 1
+		var prov := DROP_SIM_UID0 + state.drop_seq
+		var at := maxi(maxi(int(sim.tick), floori(fold_tick)), at_min)
+		var m: PackedInt32Array = state.lanes.get(key, PackedInt32Array())
+		var p := clampi(roundi(pos), 0, maxi(m[1] - 1, 0) if not m.is_empty() else 0)
+		sim.put_at(at, key, prov, item_id, 1, p, 0)
+		state.drop_handoffs[prov] = floori(show) if show >= 0.0 else floori(fold_tick)
+		state.drop_prov.append([prov, item_id, now_msec, at, DROP_LAND_WAIT_MSEC if show >= 0.0 else DROP_SHOW_MSEC])
+
+	## (--belt-drop-sim) The bridge's put of a Z drop's item (`item`, on tick `t`): the oldest of our own drops of that
+	## item still waiting leaves the simulation on that tick, the game's item (put_at, by the caller) coming on then.
+	## Returns whether one matched.
+	func _drop_sim_put(t: int, item: int) -> bool:
+		for k in state.drop_prov.size():
+			var pe: Array = state.drop_prov[k]
+			if int(pe[1]) == item:
+				state.drop_prov.remove_at(k)
+				# (Never before its own put: a take ahead of the put would miss and leave it for good. A put heard late,
+				# its tick behind the simulation's, comes on at the simulation's tick: the stand-in leaves then too.)
+				var at := t
+				if pe.size() > 3 and zdrop_land_on:
+					at = maxi(maxi(t, int(pe[3])), int(state.sim.tick))
+				state.sim.take_uid_at(at, int(pe[0]))
+				return true
+		return false
+
+	## (--belt-drop-sim) Our own drops the bridge never told a put of (out of reach, the belt full there, an older
+	## bridge) leave the simulation after DROP_SHOW_MSEC.
+	## (--zdrop-anim) The bridge's put of a Z drop's `item` on tick `t` at lane `key` position `pos`: the oldest flying
+	## drop of that item still waiting lands on that tick, where the game put it. Ones never put go after DROP_SHOW_MSEC.
+	func _drop_fly_put(t: int, item: int, key: int, pos: float) -> void:
+		var kept: Array = []
+		var done := false
+		for pe: Array in state.drop_fly_wait:
+			if now_msec - int(pe[2]) > DROP_SHOW_MSEC:
+				continue
+			if not done and int(pe[1]) == item:
+				done = true
+				var q := _point(key, pos)
+				drop_lands.append([int(pe[0]), t, Vector3(q.x, q.y, q.z)])
+			else:
+				kept.append(pe)
+		state.drop_fly_wait = kept
+
+	func _drop_sim_expire() -> void:
+		if not state.drop_fly_wait.is_empty() and now_msec - int(state.drop_fly_wait[0][2]) > DROP_SHOW_MSEC:
+			var fw: Array = []
+			for fe: Array in state.drop_fly_wait:
+				if now_msec - int(fe[2]) <= DROP_SHOW_MSEC:
+					fw.append(fe)
+			state.drop_fly_wait = fw
+		if state.drop_prov.is_empty():
+			return
+		var kept: Array = []
+		for pe: Array in state.drop_prov:
+			if now_msec - int(pe[2]) > (int(pe[4]) if pe.size() > 4 else DROP_SHOW_MSEC):
+				# (Refused, or its put lost: gone where the simulation is now, never before its own put.)
+				state.sim.take_uid_at(maxi(maxi(int(state.sim.tick), 0), int(pe[3]) if pe.size() > 3 else 0), int(pe[0]))
+			else:
+				kept.append(pe)
+		state.drop_prov = kept
 
 	func _handle_ie(msg: Dictionary) -> void:
 		var list = msg.get("l")
@@ -1767,6 +2325,17 @@ class Job:
 			if state.ie_seen.has(seen):
 				continue
 			state.ie_seen[seen] = t
+			# (P5: the inserter's own events win over the chains' predictions: the predictor told first.)
+			if Job.predict and unit > 0:
+				var pk := kind == InserterArms.EV_PICKED
+				var pp := kind == InserterArms.EV_PLACED
+				state.predict.note_ie(sim, unit, t, pk, v[5] if pp else 0, v[4] if pp else -1, kind == InserterArms.EV_GONE)
+			if Job.verify_hand and unit > 0 and (kind == InserterArms.EV_GONE or kind == InserterArms.EV_PICKED or kind == InserterArms.EV_PLACED or kind == 2 or kind == 3 or kind == 4):
+				var is_gone := kind == InserterArms.EV_GONE
+				var is_placed := kind == InserterArms.EV_PLACED
+				sim.hsw_note_ie(unit, t, is_gone, v[3] if is_placed else 0, v[5] if is_placed else 0, v[6] if is_placed else 0)
+			if not InserterArms.handoff:
+				continue
 			if kind == InserterArms.EV_PICKED:
 				var last: int = state.hand_count.get(unit, -1)
 				state.hand_count[unit] = v[3]
@@ -1785,7 +2354,11 @@ class Job:
 				var handoff := t
 				var did := -1
 				var item_pos3 := Vector3.ZERO
-				if unit == 0:  # (drop_show_now: a Z drop the bridge put, found where it went)
+				if unit == 0 and not state.drop_fly_wait.is_empty():
+					_drop_fly_put(t, v[6], v[3], float(v[4]))
+				if unit == 0 and drop_sim_on:
+					_drop_sim_put(t, v[6])
+				elif unit == 0:  # (drop_show_now: a Z drop the bridge put, found where it went)
 					var lane_key := v[3]
 					var lane_pos := float(v[4])
 					var ditem := v[6]
@@ -1822,7 +2395,7 @@ class Job:
 						track = PackedFloat32Array([0.0, item_pos3.x, item_pos3.y, item_pos3.z])
 				sim.put_at(t, v[3], v[5], v[6], v[7], v[4], unit)
 				ie_n += 1
-				if unit == 0:
+				if unit == 0 and not drop_sim_on:
 					drop_puts.append([v[6], t, item_pos3, handoff, duid, track, did])
 			elif kind == InserterArms.EV_GONE:
 				state.hand_count.erase(unit)
@@ -1833,6 +2406,48 @@ class Job:
 			for key: String in state.ie_seen.keys():
 				if int(state.ie_seen[key]) < k - 600:
 					state.ie_seen.erase(key)
+
+	## (G4a, --belt-verify-hand) Hand-puts swing/take/blocked/landed/gone records (`hsw`, stride 11).
+	func _handle_hsw(msg: Dictionary) -> void:
+		if not Job.verify_hand:
+			return
+		var list = msg.get("l")
+		if not (list is Array or list is PackedInt64Array):
+			return
+		var a = list
+		var deltas := int(msg.get("z", 0)) == 1
+		var v := PackedInt64Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+		var sim := state.sim
+		var i := 0
+		while i + 10 < a.size():
+			for j in 11:
+				v[j] = v[j] + int(a[i + j]) if deltas else int(a[i + j])
+			i += 11
+			var kind := v[0]
+			var unit := v[1]
+			var t := v[2]
+			var item := v[3]
+			var count := v[4]
+			var quality := v[5]
+			var ticks := v[6]
+			var belt := v[7]
+			var line := v[8]
+			var place := v[9]
+			var since := v[10]
+			if kind == 1:
+				sim.hsw_swing(t, unit, item, count, quality, ticks, belt, line, place, since)
+				if Job.predict and BeltPredict.mach:
+					state.predict.note_hsw(unit, t)
+			elif kind == 2:
+				sim.hsw_take(t, unit, item, count, belt, line, place, ticks)
+				if Job.predict and BeltPredict.mach:
+					state.predict.note_hsw(unit, t)
+			elif kind == 3:
+				sim.hsw_blocked(t, unit)
+			elif kind == 4:
+				sim.hsw_landed(t, unit, item, count, belt)
+			elif kind == 5:
+				sim.hsw_gone(t, unit)
 
 	## (--inserter-handoff) The holes the simulation's takes leave in the lattice's lanes (`holes`), from the
 	## changes before the lattice's update, which runs ahead of the records' side.
@@ -1920,6 +2535,9 @@ class Job:
 				var it: Item = state.items.get(hu[j])
 				if it != null and it.hide_at < 0.0:
 					it.hide_at = float(ht[j])
+					_mark(it)
+				elif it != null and it.vkeep and float(ht[j]) < it.hide_at:
+					it.hide_at = float(ht[j])  # (--belt-verify-keep: a hand took it: gone as it closes)
 					_mark(it)
 		if hide and not state.peeks.is_empty():
 			# (A guess the take didn't make: shown again.)
@@ -2041,8 +2659,20 @@ class Job:
 		if msg.get("t") == "zp":
 			_drop_place(msg)
 			return
+		if msg.get("t") == "_hsw_ins":
+			if Job.verify_hand:
+				state.sim.set_inserter(int(msg["u"]), int(msg["px"]), int(msg["py"]), int(msg["dx"]), int(msg["dy"]), int(msg["bs"]))
+			return
+		if msg.get("t") == "_hsw_del":
+			if Job.verify_hand:
+				state.sim.drop_inserter(int(msg["u"]))
+			return
+		if msg.get("t") == "hsw":
+			if Job.verify_hand:
+				_handle_hsw(msg)
+			return
 		if msg.get("t") == "ie":
-			if InserterArms.handoff:
+			if InserterArms.handoff or Job.verify_hand:
 				_handle_ie(msg)
 			return
 		if msg.get("t") != "bs":
@@ -2062,6 +2692,17 @@ class Job:
 				state.period = int(msg["p"])
 			if msg.has("fr"):
 				state.square = Vector3(int(msg.get("fx", 0)) / 256.0, int(msg.get("fy", 0)) / 256.0, int(msg.get("fr", 0)))
+				if walk_handover:
+					if state.square_ticks.is_empty() and k > 0:
+						state.square_ticks.append([0, state.square])
+					state.square_ticks.append([k, state.square])
+			if int(msg.get("part", 1)) == 1 and (msg.has("ld") or msg.has("w") or msg.has("fr")):
+				var is_ld := int(msg.get("ld", 0)) == 1
+				if is_ld and not state.loading_ld:
+					state.load_start_tick = k
+				state.loading_ld = is_ld
+				if not is_ld:
+					state.load_start_tick = -1
 		# (A binary part's lists are PackedInt64Array in the same layout: wire_decode.gd.)
 		var lm = msg.get("lm")
 		if (lm is Array or lm is PackedInt64Array):
@@ -2077,6 +2718,8 @@ class Job:
 					int(a[i + 6]), int(a[i + 7]), int(a[i + 8]), int(a[i + 9])])
 				state.lanes_raw[key] = raw
 				var meta := LaneInset.shifted(raw, state.lane_inset)  # (drawn; the simulation below keeps raw)
+				if walk_handover and not state.lanes.has(key):
+					state.unapplied_lanes[key] = true
 				if not state.lanes.has(key) or (state.lanes[key] as PackedInt32Array) != meta:
 					state.lanes_moved = true
 				dropped_meta.erase(key)
@@ -2114,12 +2757,55 @@ class Job:
 				if not new_geo.is_empty() and _drop_later(ki):
 					continue
 				_drop_now(ki)
+		# lg: the bridge's lane groups (after dl: a dropped lane leaves its group first); --belt-verify-groups-log.
+		if msg.has("lg") or not state.groups.of_lane.is_empty():
+			state.groups.take(msg, k)
+			# (belt-predict P7) The lanes whose group changed told to the simulation (cuts its lines with
+			# --belt-verify-groups).
+			state.groups.push_groups(sim)
+		if BeltGroups.log_on:
+			state.groups.maybe_log(sim, state.lanes.size(), Time.get_ticks_msec())
+		# gs: the bridge's lane groups' summaries (`/f3d-bs grp_sum`); --belt-verify-summary-log compares them at their
+		# tick (_step_to) and changes nothing.
+		if msg.has("gs") or BeltGroups.sum_log_on:
+			state.groups.take_gs(msg, sim)
+		# gr: whole group reads asked for (`gre`, --belt-verify-atomic), into the simulation once every lane came.
+		if msg.has("gr"):
+			# (--belt-verify-exact) The bridge serves whole group reads: a partial line's read may now wait for one.
+			sim.set("exact_gr_served", true)
+			state.groups.take_gr(msg, sim)
+		if BeltGroups.sum_log_on:
+			state.groups.maybe_log_sums(Time.get_ticks_msec())
+		# ss / sv / sb: the bridge's sources' schedule (`/f3d-bs sched_send`); --belt-verify-sched-log.
+		if msg.has("ss") or msg.has("sv") or msg.has("sb"):
+			state.sched.take(msg)
+			BeltPredict.drill_drift = Job.drill_drift
+			if ((Job.predict and sim.has_method("pred_put_at")) or BeltPredict.drill_drift) and msg.has("sv"):
+				state.predict.take(msg, sim, state.sched)
+		if BeltSched.log_on:
+			state.sched.maybe_log(Time.get_ticks_msec())
+		if BeltVerifyStats.on:  # (--belt-verify-hud) the schedule's and the groups' figures, once a second each
+			state.sched.report(Time.get_ticks_msec())
+			state.groups.report(sim, Time.get_ticks_msec())
+			if Job.predict:
+				state.predict.report(state.sched)
+				state.predict.loader_report(sim)
 		# sx: splitter crossing hints, [unit, side, tick, out0, out1, in0, in1, ...] (split_hints; before the reads:
 		# both decoders' reads land in the queue, the hints beside it).
 		var sx = msg.get("sx")
 		if (sx is Array or sx is PackedInt64Array) and Job.split_hints and sim.has_method("add_split_hint"):
 			var a8 = sx
+			var packed_ok: bool = Job.split_packed and sim.has_method("add_split_packed")
 			for i in range(0, a8.size() - 6, 7):
+				if int(a8[i + 3]) == -1:
+					# (A packed row, [unit, side, tick, -1, since, f0, f1]: the fronts held; off, left out.)
+					if sxp_log != null:
+						sxp_log.store_line(JSON.stringify([k, int(a8[i + 2]), int(a8[i + 4]), int(a8[i + 5]), int(a8[i + 6]),
+							int(sim.tick), sxp_drawn, int(a8[i]), int(a8[i + 1])]))
+					if packed_ok:
+						sim.add_split_packed(int(a8[i]), int(a8[i + 1]), int(a8[i + 2]), int(a8[i + 4]), int(a8[i + 5]),
+							int(a8[i + 6]))
+					continue
 				sim.add_split_hint(int(a8[i]), int(a8[i + 1]), int(a8[i + 2]), int(a8[i + 3]), int(a8[i + 4]), int(a8[i + 5]),
 					int(a8[i + 6]))
 		var sl: Variant = _filter_sl(msg.get("sl"), k)
@@ -2152,6 +2838,8 @@ class Job:
 					i += 3 + n * 4  # (removed_now: a belt Zenith took away)
 					continue
 				first_tick = at if first_tick < 0 else mini(first_tick, at)
+				if walk_handover:
+					state._sl_tick[key] = at
 				var items := PackedInt64Array()
 				items.resize(n * 4)
 				var out := state.lanes.has(key) and (state.lanes[key] as PackedInt32Array)[0] == BeltSim.SPLIT_OUT
@@ -2233,6 +2921,8 @@ class Job:
 	func _drop_now(key: int, mark_dropped := true) -> void:
 		if mark_dropped:
 			dropped[key] = true
+			if far_static and far_built != null and state.lanes.has(key) and not _in_square(key):
+				_far_snap(key)
 		# (sim_full) A lane gone inside the square is a belt removed: the lane it led into is fed no more.
 		if BeltLattice.sim_full and _in_square(key):
 			_feed_gone(key)
@@ -2244,9 +2934,30 @@ class Job:
 			if mark_dropped:
 				dropped_meta[key] = [state.lanes[key], state.arcs.get(key, PackedFloat64Array())]
 		state.lanes.erase(key)
+		state.unapplied_lanes.erase(key)
+		state._sl_tick.erase(key)
 		state.last_read.erase(key)
 		state.arcs.erase(key)
 		state.lattice.drop(key)
+
+	## (far_static) What lane `key` carried as it left the square, from the simulation (far_snap).
+	func _far_snap(key: int) -> void:
+		var m: PackedInt32Array = state.lanes[key]
+		if m.size() < 7 or m[0] == BeltSim.UG_HIDDEN or m[0] == BeltSim.SPLIT_IN or m[0] == BeltSim.OTHER:
+			return
+		var sm: PackedInt32Array = state.sim.lane_summary(key) if state.sim.has_method("lane_summary") else PackedInt32Array()
+		far_snap.append(key)
+		far_snap.append(m[0])
+		far_snap.append(m[5])
+		far_snap.append(m[6])
+		if sm.size() >= 3:
+			far_snap.append(sm[0])
+			far_snap.append(sm[1])
+			far_snap.append(sm[2])
+		else:
+			far_snap.append(-1)
+			far_snap.append(0)
+			far_snap.append(1)
 
 	## (sim_full) The lattice told that the lanes lane `key` led into, on along their run (BeltSim.next_of, to a
 	## splitter or the run's end), are fed by it no more (BeltLattice.feed_gone).
@@ -2266,7 +2977,7 @@ class Job:
 	## (sim_full) Whether lane `key`'s exit lies inside the bridge's square (`fx`, `fy`, `fr`: every belt there
 	## is loaded), two tiles in from its edge: a lane dropped there is a belt gone, not one left behind.
 	func _in_square(key: int) -> bool:
-		var m: PackedInt32Array = state.lanes.get(key, PackedInt32Array())
+		var m := _meta_any(key)
 		if m.size() < 5 or state.square.z <= 2.0:
 			return false
 		return absf(m[3] / 256.0 - state.square.x) < state.square.z - 2.0 and absf(m[4] / 256.0 - state.square.y) < state.square.z - 2.0
@@ -2347,6 +3058,41 @@ class Job:
 
 	## The simulation stepped to `to`, the lanes waiting to be dropped (replace_at) dropped on their ticks on the way.
 	func _step_to(to: int) -> void:
+		# (--belt-verify-summary-log) Stopped at each waiting summary's tick on the way and compared there; stepping in
+		# pieces moves the lines as one step does (as the drops below do), so nothing drawn changes.
+		if (BeltGroups.sum_log_on and not state.groups.pending.is_empty()) or (BeltPredict.drill_drift and state.predict.has_drift_pending()):
+			var sim0 := state.sim
+			var sum_on := BeltGroups.sum_log_on and not state.groups.pending.is_empty()
+			var dd_on := BeltPredict.drill_drift and state.predict.has_drift_pending()
+			if sum_on:
+				state.groups.compare_due(sim0, int(sim0.tick), state.lanes)
+			if dd_on:
+				state.predict.check_drift_due(sim0, int(sim0.tick), resend)
+			var ticks_map := {}
+			if sum_on:
+				for t: int in state.groups.pending_ticks(int(sim0.tick), to):
+					ticks_map[t] = true
+			if dd_on:
+				for t: int in state.predict.drift_pending_ticks(int(sim0.tick), to):
+					ticks_map[t] = true
+			var stop_ticks: Array = ticks_map.keys()
+			stop_ticks.sort()
+			for t_v in stop_ticks:
+				var t := int(t_v)
+				_step_to_raw(t)
+				if sum_on:
+					state.groups.compare_due(sim0, int(sim0.tick), state.lanes)
+				if BeltPredict.drill_drift:
+					state.predict.check_drift_due(sim0, int(sim0.tick), resend)
+		_step_to_raw(to)
+		# (belt-predict P7) Groups the simulation found otherwise than their summary: asked for whole (`gre`).
+		if (BeltGroups.sum_on or Job.verify_cert) and BeltGroups.claims_on or BeltGroups.lane_on or BeltGroups.exact_on or Job.verify_cert or BeltGroups.sum_log_on:
+			gre.append_array(state.groups.after_step(state.sim))
+			gru.append_array(state.groups.unsettled_out)
+			state.groups.unsettled_out = PackedInt64Array()
+			state.groups.maybe_log_verify(state.sim, Time.get_ticks_msec(), state.lanes)
+
+	func _step_to_raw(to: int) -> void:
 		var sim := state.sim
 		if state.drop_at.is_empty():
 			sim.step_to(to)
@@ -2383,7 +3129,8 @@ class Job:
 		var uy := (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
 		var a0 := atan2(ay - uy, ax - ux)
 		var a1 := atan2(cy - uy, cx - ux)
-		return PackedFloat64Array([ux, uy, Vector2(ax - ux, ay - uy).length(), a0, wrapf(a1 - a0, -PI, PI)])
+		# (--belt-curve-speed: with the profile that eases the curve to its real length, belt_lane_inset.gd curve_arc.)
+		return LaneInset.curve_arc(PackedFloat64Array([ux, uy, Vector2(ax - ux, ay - uy).length(), a0, wrapf(a1 - a0, -PI, PI)]), m[1])
 
 	## Where line position `pos` of lane `key` is (tiles; y the items' height), and whether it shows.
 	func _point(key: int, pos: float) -> Vector4:
@@ -2398,9 +3145,9 @@ class Job:
 		var x: float
 		var y: float
 		if m[0] == BeltSim.CURVE and not arc.is_empty():
-			var a := arc[3] + arc[4] * f
-			x = arc[0] + cos(a) * arc[2]
-			y = arc[1] + sin(a) * arc[2]
+			var c := LaneInset.curve_xy(arc, f)
+			x = c.x
+			y = c.y
 		else:
 			x = lerpf(float(m[3]), float(m[7]), f)
 			y = lerpf(float(m[4]), float(m[8]), f)
@@ -2445,7 +3192,7 @@ class Job:
 					var puid: int = hu[j]
 					var pt: int = ht[j]
 					_puts[puid] = pt
-					if drop_glide_on and (j >= hi.size() or hi[j] == 0) and state.drop_handoffs.has(puid):
+					if (drop_glide_on or drop_sim_on) and (j >= hi.size() or hi[j] == 0) and state.drop_handoffs.has(puid):
 						_put_show[puid] = int(state.drop_handoffs[puid])
 					else:
 						_put_show[puid] = pt
@@ -2461,6 +3208,9 @@ class Job:
 		var gone: PackedInt64Array = ch["gone"]
 		var gone_ticks: PackedInt64Array = ch.get("gone_tick", PackedInt64Array())
 		var gone_at: PackedInt32Array = ch.get("gone_at", PackedInt32Array())
+		# (--belt-verify-keep) Why each went: 1 the game said so (a take), 0 the simulation's own.
+		var gone_why: PackedInt32Array = ch.get("gone_why", PackedInt32Array())
+		var has_why := gone_why.size() == gone.size()
 		gone_n = gone.size()
 		# In the simulation's order (an item can go and come back, or come and go, in one job's ticks);
 		# what happened after the drawn tick (the simulation runs AHEAD of it) waits for the next job,
@@ -2497,7 +3247,7 @@ class Job:
 				elif int(e[0]) == 0:
 					_apply_one(e[1], e[3], e[4], e[5], e[6], e[2], e[7], e[8], e[9])
 				else:
-					_go(e[1])
+					_go(e[1], int(e[3]) if e.size() > 3 else 0)
 		var gi := 0
 		var ng := gone.size()
 		var timed := gone_order and gone_ticks.size() == ng and gone_at.size() == ng
@@ -2505,7 +3255,7 @@ class Job:
 		for w in n_walk:
 			var i := idx[w] if coalesce else w
 			while timed and gi < ng and gone_at[gi] <= i:
-				_go_or_hold(gone[gi], gone_ticks[gi], now, held)
+				_go_or_hold(gone[gi], gone_ticks[gi], now, held, gone_why[gi] if has_why else 0)
 				gi += 1
 			var uid: int = uids[i]
 			var h := _held(uid, held)
@@ -2521,9 +3271,10 @@ class Job:
 				continue
 			_apply_one(uid, items[i], stacks[i], keys[i], poss[i], ticks[i], speeds[i], reaches[i], runs[i])
 		while gi < ng:
-			_go_or_hold(gone[gi], gone_ticks[gi] if timed else now, now, held)
+			_go_or_hold(gone[gi], gone_ticks[gi] if timed else now, now, held, gone_why[gi] if has_why else 0)
 			gi += 1
 		_ask_mismatches(ch)
+		_ask_side_joins(ch)
 
 	## Whether changes of the item wait (taken after them, in order).
 	func _held(uid: int, held: Dictionary) -> bool:
@@ -2625,7 +3376,7 @@ class Job:
 				if int(e[0]) == 0:
 					_apply_one(e[1], e[3], e[4], e[5], e[6], e[2], e[7], e[8], e[9])
 				else:
-					_go(e[1])
+					_go(e[1], int(e[3]) if e.size() > 3 else 0)
 				continue
 			if early and int(e[0]) == 0:
 				var it: Item = state.items.get(uid)
@@ -2670,25 +3421,33 @@ class Job:
 		var out: Array = []  # [distance squared, key]
 		for i in mism.size():
 			var key: int = mism[i]
-			var count := mn[i] != 0 if i < mn.size() else true
+			var mval: int = int(mn[i]) if i < mn.size() else 1
+			var count := mval != 0
+			var sim_empty := anti_blink and mval == 2
 			var m: PackedInt32Array = state.lanes.get(key, PackedInt32Array())
 			var cls := 0  # 0 in view, 1 the lattice's, 2 out of view
-			if state.lat.has(key):
+			var in_lat: bool = state.lat.has(key)
+			if in_lat:
+				cls = 1
+			elif sim_no_bre and state.sim != null and state.sim.has_method("is_lane_packed_one_kind") and bool(state.sim.call("is_lane_packed_one_kind", key)):
 				cls = 1
 			elif not m.is_empty() and not _in_view(key, m[1] / 2, 0):
 				cls = 2
 			var every := ASK_AGAIN_MSEC
-			if lat_no_bre and cls == 1:
-				state.lat_pend[key] = true
+			if lat_no_bre and cls == 1 and not sim_empty:
+				if in_lat:
+					state.lat_pend[key] = true
 				ask_held_n += 1
 				continue
 			if ask_view:
 				if cls == 1:
-					if not count:
-						state.lat_pend[key] = true
-						ask_held_n += 1
-						continue
-					every = ASK_LATTICE_MSEC
+					if not sim_empty:
+						if not count:
+							if in_lat:
+								state.lat_pend[key] = true
+							ask_held_n += 1
+							continue
+						every = ASK_LATTICE_MSEC
 				elif cls == 2:
 					every = int(state.out_every.get(key, ASK_OUT_MSEC))
 				else:
@@ -2721,6 +3480,25 @@ class Job:
 		for e: Array in out:
 			resend.append(e[1])
 
+	## (--belt-sim-side-ask) The lanes side items just joined in the simulation, and the lanes after them: asked for
+	## (`bre`) at most every SIDE_ASK_MSEC each, within the view. Which of a side-load's two lines Factorio updates first
+	## changes as its lines sleep and wake (a real server: the same join a step further one time in four), so a join can
+	## be a step off, and with the main lane's items cut in ahead of or held it stays off for the whole line: a straight
+	## run is checked one lane at a time and its items leave a lane before the read of it comes, so before this only
+	## the next splitter's read put it right (stuck there, or gone and back ahead).
+	func _ask_side_joins(ch: Dictionary) -> void:
+		var sj: PackedInt64Array = ch.get("side_ask", PackedInt64Array())
+		for key in sj:
+			var last: int = state.side_asked.get(key, -SIDE_ASK_MSEC)
+			if now_msec - last < SIDE_ASK_MSEC:
+				continue
+			var m: PackedInt32Array = state.lanes.get(key, PackedInt32Array())
+			if m.is_empty() or state.lat.has(key) or not _in_view(key, m[1] / 2, 0):
+				continue
+			state.side_asked[key] = now_msec
+			resend.append(key)
+			ask_view_n += 1
+
 	## A lane to ask the bridge for again (`bre`), at most every ASK_AGAIN_MSEC.
 	func _ask(key: int) -> void:
 		var last: int = state.asked.get(key, -ASK_AGAIN_MSEC)
@@ -2746,11 +3524,11 @@ class Job:
 
 	## An item gone on tick t: now, or in the next job if that is after the drawn tick (or something
 	## that happened to it before is waiting).
-	func _go_or_hold(uid: int, t: int, now: int, held: Dictionary) -> void:
+	func _go_or_hold(uid: int, t: int, now: int, held: Dictionary, why := 0) -> void:
 		var it_brm: Item = state.items.get(uid)
 		if removed_now_on and (brm_gone.has(uid) or (it_brm != null and rm_set.has(it_brm.lane))):
 			_purge_waiting(uid, held)
-			_go(uid)
+			_go(uid, 1)
 			return
 		# (A lane dropped in this job's messages: its items go now, whatever tick the simulation, stepped
 		# ahead of the drawn clock, was at; a run-off at a later tick waits.)
@@ -2758,15 +3536,22 @@ class Job:
 			if it_brm != null and dropped.has(it_brm.lane):
 				t = now
 		if t > now or _held(uid, held):
-			_hold([1, uid, t], held, false, NEVER)
+			_hold([1, uid, t, why], held, false, NEVER)
 			return
-		_go(uid)
+		_go(uid, why)
 
 	## An item gone: its lane left the square, it stands where it is until its chunk's far icons exist;
-	## else it goes.
-	func _go(uid: int) -> void:
+	## else it goes. `why` (--belt-verify-keep): 1 the game confirmed it (a take, its belt removed), 0 the
+	## simulation's own: then, drawn and inside the square, it is drawn on for keep_ticks (BeltDrawNative::_go).
+	func _go(uid: int, why := 0) -> void:
 		var it: Item = state.items.get(uid)
 		if it == null:
+			return
+		if it.vkeep:
+			# (Kept unconfirmed and gone again: now it goes.)
+			state.vkept.erase(it)
+			it.vkeep = false
+			_remove(uid)
 			return
 		if it.parked:
 			_remove(uid)  # (out of view: nothing to keep standing)
@@ -2774,10 +3559,24 @@ class Job:
 		var at := _at(it, fold_tick)
 		var sq := state.square
 		var outside := sq.z >= 0.0 and (absf(at.x - sq.x) > sq.z or absf(at.z - sq.y) > sq.z)
+		if verify_keep and why == 0 and keep_ticks > 0 and not outside and not it.hidden and it.hide_at < 0.0 \
+				and it.show_at <= fold_tick and not state.kept.has(it) and not dropped.has(it.lane) and not state.lat.has(it.lane) \
+				and not (removed_now_on and (brm_gone.has(uid) or rm_set.has(it.lane))):
+			it.vkeep = true
+			it.hide_at = fold_tick + float(keep_ticks)
+			state.vkept[it] = true
+			state.keeps += 1
+			_mark(it)
+			return
+		if drop_square and dropped.has(it.lane) and _in_square(it.lane):
+			# (drop_square) A lane gone inside the loaded square: no far icon covers the spot, the item goes.
+			_remove(uid)
+			return
 		var keep_far := outside if removed_now_on else (dropped.has(it.lane) or outside)
 		if keep_far and not (removed_now_on and (brm_gone.has(uid) or rm_set.has(it.lane))) and far_built != null:
 			var c := Vector2i(floori(at.x / 32.0), floori(at.z / 32.0))
-			if not (far_built as Dictionary).has(c):
+			if far_hold or not (far_built as Dictionary).has(c):
+				it.kept_at = now_msec
 				it.v = 0
 				it.from = at
 				it.step = Vector3.ZERO
@@ -2946,8 +3745,10 @@ class Job:
 				_mark(nit)
 			early_n += 1
 			return true
-		if it == null or it.parked or it.item_id != item or it.count != clampi(stack, 1, MAX_STACK) or state.kept.has(it):
+		if it == null or it.parked or it.item_id != item or it.count != clampi(stack, 1, MAX_STACK) or state.kept.has(it) or it.vkeep:
 			return false
+		if verify_ease and it.ease_end > fold_tick:
+			return false  # (--belt-verify-ease: easing; taken on its tick, eased again from where it is drawn)
 		if it.v <= 0:
 			if v > 0 and it.lane == key and it.pos == pos:
 				if it.t0 <= now:
@@ -3048,6 +3849,18 @@ class Job:
 			it.item_id = item
 			_rekey(it, item)
 		state.kept.erase(it)
+		if it.vkeep:
+			# (--belt-verify-keep) Back within its window: drawn on from where it is (eased below).
+			it.vkeep = false
+			state.vkept.erase(it)
+			it.hide_at = -1.0
+			state.keeps_back += 1
+			_mark(it)
+		if hide_clear and not fresh_item and it.hide_at >= 0.0 and float(t0) > it.hide_at:
+			# (A take that was a guess, or a hand that missed: the item was to be gone by now and a newer change still
+			# places it, so it shows again.)
+			it.hide_at = -1.0
+			_mark(it)
 		if BeltLattice.turn_id and BeltLattice.item_turns:
 			# (turn_id) Turned by its number along its run, as the lattice's slot that has it (belt_lattice.gd _seed).
 			var nm: int = state.nums.get(uid, -1)
@@ -3073,6 +3886,11 @@ class Job:
 				else:
 					_rekey(it, dk)
 		_set_count(it, stack)
+		# (--belt-verify-ease) Where it is drawn now, to ease from (not on the lattice's lanes: they draw no item of
+		# their own). (The C++ draw's side-load slides first: the GDScript draw has none.)
+		var ease_try := verify_ease and not fresh_item and not it.parked and not it.hidden and it.hide_at < 0.0 \
+			and it.show_at <= fold_tick and not state.lat.has(key) and not state.lat.has(it.lane)
+		var ease_was := _at(it, fold_tick) if ease_try else Vector3.ZERO
 		it.lane = key
 		it.pos = pos
 		it.t0 = t0
@@ -3082,7 +3900,7 @@ class Job:
 		_touch(it)
 		if fresh_item:
 			var st: float = float(_put_show.get(uid, -1))
-			if st < 0.0 and drop_glide_on and state.drop_handoffs.has(uid):
+			if st < 0.0 and (drop_glide_on or drop_sim_on) and state.drop_handoffs.has(uid):
 				st = float(state.drop_handoffs[uid])
 			if st > fold_tick:
 				it.show_at = st
@@ -3096,10 +3914,118 @@ class Job:
 		if it.parked:
 			_unpark(it)
 		_plan(it)
+		if ease_try:
+			_ease(it, ease_was)
+
+	## (side-slide2's _motion_at, BeltDrawNative::_motion_at) Where the item's motion has it at drawn tick t: from
+	## (lane, pos) at t0, at v, at most reach, along its lanes (not clamped to its record's end, as _at is).
+	func _motion_at(it: Item, t: float) -> Vector3:
+		var d := clampf(float(it.v) * (t - float(it.t0)), 0.0, float(maxi(it.reach, 0))) if it.v > 0 else 0.0
+		var di := floori(d)
+		var q := _advance(it.lane, it.pos, di)
+		var a := _point(q.x, float(q.y))
+		if d - float(di) > 1e-6 and q.y > 0:
+			var b := _point(q.x, float(q.y) - 1.0)
+			var u := d - float(di)
+			return Vector3(lerpf(a.x, b.x, u), lerpf(a.y, b.y, u), lerpf(a.z, b.z, u))
+		return Vector3(a.x, a.y, a.z)
+
+	## (--belt-verify-ease, belt-predict P9; BeltDrawNative::_ease) The item, just planned from a correction, starts
+	## from `was` (where it was drawn) and comes onto its new motion with the offset easing out (smoothstep), at
+	## most ease_rate belt steps a tick (EASE_CAP at most) on top of its own motion, in ticks, so any frame rate
+	## draws it alike. Backwards while it moves it eases no faster than it moves (never back over the ground); past
+	## EASE_HOLD_BACK it holds still where it is drawn till its motion comes up to it. Standing, either way. Under
+	## EASE_MIN as it is; over ease_max it snaps. The record runs a lead past the ease, so no renewal cuts it short;
+	## its motion vectors are its record's.
+	func _ease(it: Item, was: Vector3) -> bool:
+		if it.hidden:
+			return false
+		for j in range(3, it.path.size(), 4):
+			if it.path[j] < 0.5:
+				return false
+		var t_start := fold_tick
+		var base0 := _motion_at(it, t_start)
+		var off := was - base0
+		var d := off.length() * 256.0
+		if d < EASE_MIN:
+			return false
+		if d > ease_max:
+			state.ease_snaps += 1
+			return false
+		var m: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
+		var st := float(m[2]) if m.size() > 2 else 0.0
+		if st <= 0.0:
+			st = 8.0
+		var r := maxf(1.0, minf(ease_rate * st, EASE_CAP))
+		var m1 := _motion_at(it, t_start + 1.0) - base0
+		var mg := Vector2(m1.x, m1.z)
+		var vm := mg.length() * 256.0
+		var dir := mg.normalized() if vm > 1e-6 else _dir(it.lane)
+		var along := (off.x * dir.x + off.z * dir.y) * 256.0
+		var back := vm > 0.5 and along > 0.5 * d
+		var hold := -1.0
+		var T: float
+		if back and d > EASE_HOLD_BACK:
+			var t := 0.25
+			while t <= 120.0:
+				var q := _motion_at(it, t_start + t) - was
+				if q.x * dir.x + q.z * dir.y >= 0.0:
+					hold = t
+					break
+				t += 0.25
+		if hold > 0.0:
+			T = hold
+			state.ease_holds += 1
+		elif back:
+			T = 1.5 * d / minf(r, vm)
+		else:
+			T = 1.5 * d / r
+		T = maxf(T, 2.0)
+		var D := T + (lead if lead_on else 0.0) + 1.0
+		var n := int(minf(MAX_POINTS - 1, maxf(2.0, ceilf(D))))
+		var path := PackedFloat32Array()
+		path.resize((n + 1) * 4)
+		for j in n + 1:
+			var sj := D * j / n
+			var q: Vector3
+			if hold > 0.0:
+				q = was if sj < T else _motion_at(it, t_start + sj)
+			else:
+				var g := clampf(sj / T, 0.0, 1.0)
+				var f := 1.0 - g * g * (3.0 - 2.0 * g)
+				q = _motion_at(it, t_start + sj) + off * f
+			path[j * 4] = q.x - was.x
+			path[j * 4 + 1] = q.y - was.y
+			path[j * 4 + 2] = q.z - was.z
+			path[j * 4 + 3] = 1.0
+		it.from = was
+		it.step = Vector3.ZERO
+		it.path = path
+		it.t_from = t_start
+		it.t_to = t_start + D
+		it.renew = it.t_to
+		state.renewing[it] = true
+		it.ease_end = t_start + T
+		state.eases += 1
+		_mark(it)
+		return true
+
+	## (--belt-verify-keep) Items kept after an unconfirmed going go once their window is over (their record hid them
+	## on that tick) or once out of view.
+	func _vkeep_sweep() -> void:
+		if state.vkept.is_empty():
+			return
+		for it: Item in state.vkept.keys():
+			if it.parked or fold_tick >= it.hide_at:
+				state.vkept.erase(it)
+				it.vkeep = false
+				state.keeps_expired += 1
+				_remove(it.uid)
 
 	## An item's record from its motion: standing; in a straight line as far as its straight run
 	## goes; or along its lanes' points.
 	func _plan(it: Item) -> void:
+		it.ease_end = -1.0
 		var p0 := _point(it.lane, it.pos)
 		it.from = Vector3(p0.x, p0.y, p0.z)
 		it.target = it.from
@@ -3281,18 +4207,48 @@ class Job:
 			renewed += 1
 
 	## Items kept for their chunk's far icons go once the icons exist (or after KEEP_UPDATES).
+	## (far_hold) Once a far icon is drawn on their belt's tile, else as hold_drop says.
 	func _keep_or_drop() -> void:
 		state.held_chunks = {}
+		state.kept_chunks = {}
 		if state.kept.is_empty():
 			return
 		for it: Item in state.kept.keys():
 			var c: Vector2i = state.kept[it]
 			it.kept += 1
-			if it.kept > KEEP_UPDATES or far_built == null or (far_built as Dictionary).has(c):
+			var go: bool
+			if far_hold:
+				var built := far_built != null and (far_built as Dictionary).has(c)
+				var known := far_tiles.has(c)
+				var icon := built and known and has_tile(far_tiles[c], tile_key(floori(it.from.x), floori(it.from.z)))
+				var sq := state.square
+				var inside := sq.z >= 0.0 and absf(it.from.x - sq.x) <= sq.z and absf(it.from.z - sq.y) <= sq.z
+				go = hold_drop(far_built != null, icon, inside, now_msec - it.kept_at)
+				if not go:
+					state.kept_chunks[c] = true
+					if not built:
+						state.held_chunks[c] = true
+			else:
+				go = it.kept > KEEP_UPDATES or far_built == null or (far_built as Dictionary).has(c)
+				if not go:
+					state.held_chunks[c] = true
+			if go:
 				state.kept.erase(it)
 				_remove(it.uid)
-			else:
-				state.held_chunks[c] = true
+
+	## (far_hold) A kept item goes: far icons off, a far icon drawn on its belt's tile, its spot back in the square
+	## (the simulation draws its lane again) or kept KEEP_HOLD_MSEC. BeltDrawNative::_keep_or_drop does the same.
+	static func hold_drop(far_on: bool, icon_on_tile: bool, in_square: bool, kept_msec: int) -> bool:
+		return not far_on or icon_on_tile or in_square or kept_msec > KEEP_HOLD_MSEC
+
+	## `key` in the sorted `tiles`.
+	static func has_tile(tiles: PackedInt64Array, key: int) -> bool:
+		var i := tiles.bsearch(key)
+		return i < tiles.size() and tiles[i] == key
+
+	## A tile's key in far_tiles (as BeltDrawNative::_chunk_key packs a pair).
+	static func tile_key(x: int, y: int) -> int:
+		return ((x & 0xffffffff) << 32) ^ (y & 0xffffffff)
 
 	## Where an item's record has it at tick t (straight or along its path).
 	func _at(it: Item, t: float) -> Vector3:
@@ -3315,6 +4271,7 @@ class Job:
 		_free_path(it)
 		state.renewing.erase(it)
 		state.kept.erase(it)
+		state.vkept.erase(it)
 		state.lat_items.erase(it)
 
 	func _free_path(it: Item) -> void:
@@ -3410,7 +4367,7 @@ class Job:
 					if it.key < 0:
 						it.key = it.item_id
 					continue
-				var dk := _desired_3d_key(it, it.from, ItemCards.band_of(it.key) if it.key >= 0 else -1)
+				var dk := _desired_3d_key(it, _at(it, fold_tick) if band_sweep else it.from, ItemCards.band_of(it.key) if it.key >= 0 else -1)
 				if it.key != dk:
 					_rekey(it, dk)
 				if not state.lat.has(it.lane):
@@ -3434,15 +4391,16 @@ class Job:
 			if it.parked:
 				continue
 			var was_3d := it.key >= 0
+			var at := _at(it, fold_tick) if band_sweep else it.from  # (where it is now: a straight run's record starts far back)
 			var d2: float
 			if cam_led:
 				# A model already keeps its look a little further outside the view too.
-				d2 = ViewPriority.view_distance_sq(it.from, cam_pos, cam_planes, ViewPriority.MARGIN + (CAP_SLACK if was_3d else 0.0))
+				d2 = ViewPriority.view_distance_sq(at, cam_pos, cam_planes, ViewPriority.MARGIN + (CAP_SLACK if was_3d else 0.0))
 			else:
-				d2 = c.distance_squared_to(Vector2(it.from.x, it.from.z))
+				d2 = c.distance_squared_to(Vector2(at.x, at.z))
 			if lat_cap_coord and state.lat.has(it.lane):
 				var want_lat := d2 < INF and d2 <= (lat_keep if was_3d else lat_limit_d2)
-				var target_lat := _desired_3d_key(it, it.from, ItemCards.band_of(it.key) if was_3d else -1) if want_lat else ItemCards.icon_key(it.item_id)
+				var target_lat := _desired_3d_key(it, at, ItemCards.band_of(it.key) if was_3d else -1) if want_lat else ItemCards.icon_key(it.item_id)
 				if it.key != target_lat:
 					_rekey(it, target_lat)
 				continue
@@ -3467,7 +4425,7 @@ class Job:
 			var want := d2 < INF and d2 <= (keep if was_3d else limit)
 			if want:
 				sim_3d += 1
-			var target := _desired_3d_key(it, it.from, ItemCards.band_of(it.key) if was_3d else -1) if want else ItemCards.icon_key(it.item_id)
+			var target := _desired_3d_key(it, _at(it, fold_tick) if band_sweep else it.from, ItemCards.band_of(it.key) if was_3d else -1) if want else ItemCards.icon_key(it.item_id)
 			if it.key != target:
 				_rekey(it, target)
 
@@ -3481,6 +4439,27 @@ class Job:
 			return it.item_id
 		var v := ItemCards.lattice_variant(it.num, BeltLattice.TURN_RUN, n) if it.num >= 0 else ItemCards.lattice_variant(it.uid, 0, n)
 		return it.item_id + v * ItemCards.VARIANT_STEP
+
+	## (band_sweep) A slice of the items: a model whose distance band is no longer where it is now takes the
+	## band's kind (hysteresis in band_for_dist). Items past Items in 3D's cap (icons) and parked ones are left
+	## to _cap_models and their planning.
+	func _sweep_bands() -> void:
+		if state.band_i >= state.band_list.size():
+			state.band_list = state.items.values()
+			state.band_i = 0
+		var total := state.band_list.size()
+		var n := mini(total - state.band_i, maxi(BAND_SWEEP_MIN, ceili(float(total) / BAND_SWEEP_JOBS)))
+		for j in n:
+			var it: Item = state.band_list[state.band_i + j]
+			if it.parked or it.key < 0 or state.items.get(it.uid) != it:
+				continue
+			var dk := _desired_3d_key(it, _at(it, fold_tick), ItemCards.band_of(it.key))
+			if dk != it.key:
+				_rekey(it, dk)
+		state.band_i += n
+		if state.band_i >= total:
+			state.band_list = []
+			state.band_i = 0
 
 	func _rekey(it: Item, key: int) -> void:
 		if it.parked:
@@ -3560,7 +4539,8 @@ class Job:
 			var kind: Kind = state.kinds[item_id]
 			var lk := BeltLattice._look_key(int(item_id))
 			var look: Array = known.get(lk, [])
-			if full:
+			var relooked := relook.has(lk)
+			if full or relooked:
 				kind.known = false
 			if not kind.known and not look.is_empty():
 				kind.known = true
@@ -3594,7 +4574,7 @@ class Job:
 					batch.append(e)
 			kind.fresh.clear()
 			var told := Vector3i(kind.base, n, kind.cap)
-			if full or told != kind.told:
+			if full or relooked or told != kind.told:
 				kind.told = told
 				written.append([item_id, kind.base, n, kind.cap])
 		for it: Item in state.dirty:
@@ -3660,7 +4640,8 @@ class Job:
 				c = cos(a)
 				s = sin(a)
 			var code := 0.0
-			if it.hidden or (it.hide_at >= 0.0 and it.show_at >= 0.0 and it.hide_at <= it.show_at):
+			var lat_stand_edge: bool = it.v == 0 and it.pos < 4 and state.lat.has(it.lane)
+			if it.hidden or lat_stand_edge or (it.hide_at >= 0.0 and it.show_at >= 0.0 and it.hide_at <= it.show_at):
 				code = BeltRecords.HIDDEN
 			elif not it.path.is_empty():
 				code = it.code
@@ -3726,6 +4707,10 @@ var protos: ProtoDB:
 
 ## world.gd (main.gd sets it; lanes come from the bridge now, so nothing is read from it).
 var world = null
+## ui_model.eprops (main.gd sets it): inserter prototype pickup/drop offsets (ip, id) and belt stack size (mbs).
+var eprops := {}
+var _hsw_ins_sent := {}
+var _hsw_del := PackedInt64Array()
 
 ## (The debug menu's update overlays, update_overlay.gd) Called with each job once it is applied: no job runs
 ## then, the one moment the main thread may read the simulation's and the lattice's state. Reads only. Unset
@@ -3740,6 +4725,8 @@ var old_bridge_seen := false
 var _cards := ItemCards.new()
 var _lat_cards := ItemCards.new()  # (--belt-draw-lattice) the lattice's kinds, records from f3d_belt_lattice
 var _mv := BeltMv.new()
+## --belt-truth-log=<file> (tools/belt_truth.py): what is drawn each frame, from the uploads (belt_truth_log.gd).
+var _truth: BeltTruthLog = null
 var _last_aabb := AABB(Vector3(-1.0e5, -16.0, -1.0e5), Vector3(2.0e5, 96.0, 2.0e5))
 var _lat_records: Texture2DArray = null
 var _lat_mask: Texture2DArray = null
@@ -3797,9 +4784,34 @@ static var drop_show_now := true
 ## DROP_GLIDE_ALPHA * speed from the drawn tick, clamped to obstacles ahead, and hands off to the simulated item at
 ## put + ceili(lag) for zero backwards jump; off: stands where it landed until the drawn clock reaches put.
 static var drop_glide := true
+## --belt-side-glide=on (the default) | quick | off: an item side-loaded onto a belt slides from the side belt's end
+## onto its lane (C++ draw): on, one eased slide that goes on from its motion on the side belt, curves into the lane
+## and ends on its simulated motion at about belt speed (BeltDrawNative._side_slide, side-slide2); quick: the first
+## glide, a smoothstep over the crossing's ticks (up to 2.5x belt speed, belt-tjunction); off: it jumps there.
+static var side_glide := true
+static var side_glide_quick := false
+## --belt-side-glide-len=<x> (0.5-8, default 3): the smooth slide lasts x times the ticks its belt takes to cross
+## from the side belt's end to the lane (24 ticks on a yellow belt); shorter is quicker, longer gentler.
+static var side_glide_len := 3.0
+## --belt-drop-sim=on (the default) | off: an item Zenith's Z drops on a belt goes into Zenith's belt simulation at once
+## where it lands (Job._drop_sim_place: a simulated item under an id of its own, standing there from the drawn tick
+## till the simulation's and then going with its lane, stopped by the items ahead, drawn as every other), and leaves
+## it on the tick of the bridge's put of the game's item (`ie` kind 6 with no inserter, drop_put), which comes on then
+## where the game has it; the bridge reads the belt's lanes in its next update (`/f3d-perf drop_read_now`). No
+## stand-in card and no glide. Off: as before (drop_show_now's card, gliding with drop_glide). Needs drop_show_now.
+static var drop_sim := true
 const DROP_GLIDE_ALPHA := 0.25
 const DROP_MAX_CATCHUP := 8
 const DROP_SHOW_MSEC := 1500
+## --zdrop-wait=land (the default) | put: with --zdrop-anim a Z drop onto a belt flies for at most DROP_FLY_MAX_SEC and
+## puts a stand-in into the belt simulation at once (Job._drop_sim_place, unseen till the flight ends, put on the game's
+## tick at the drop): the bridge's put lands the flight on the game's item if it comes before the flight's end (the
+## stand-in never seen), else the flight lands on the stand-in and the game's item takes its place on the put's tick;
+## no put within DROP_LAND_WAIT_MSEC (refused, the belt full) takes the stand-in off. Put: as before, the flight waits
+## for the bridge's put (up to 2 s), nothing on the belt till the game's item is drawn, none if the put never comes.
+static var zdrop_land := true
+const DROP_FLY_MAX_SEC := 0.5
+const DROP_LAND_WAIT_MSEC := 1000
 ## Drops shown ahead of the game: [item id, where (Vector3), handoff tick or -1 till the bridge says, msec made,
 ## t_start (_drawn when shown), glide track PackedFloat32Array, uid or -1, drop_id].
 var _drops: Array = []
@@ -3824,6 +4836,7 @@ var _known_ver := 0
 var _known_copy = null
 var _known_sent := -1
 var _far_copy = null
+var _kept_chunks := {}  # (far_hold) the last job's chunks with kept items (Job.kept_chunks)
 var _far_ver := -3
 ## --belt-draw-skip-same=off: every job gets a fresh copy of the looks and of the far icons' chunks, the far
 ## icons are handed the square every result and the lattice's switch set every result, as before. On (the
@@ -3833,11 +4846,16 @@ var _ho_last: Array = []  # what lanes.hand_over was last given
 var _lat_on_set := -1.0
 var _sent_view_rect := Vector4(-1.0e6, -1.0e6, 1.0e6, 1.0e6)
 var _rewrite := false
+var _relook := {}  # (--belt-draw-relook) look keys whose look changed: their kinds written again by the next job
 ## Items are drawn on the game's clock (the messages' ticks, run on at its measured rate), one gap
 ## between updates and a margin for the jobs behind it.
 var _clock := GameClock.new()
 var _drawn := -1.0
 var _job_ticks := 1.0
+## (--belt-clock-margin=smooth) The jobs' slow estimate and the margin's gentle step.
+var _cm := BeltClockMargin.new()
+## This frame's game ticks (the estimate's allowance for a job seen done a frame after it ended).
+var _frame_ticks := 0.0
 var _margin := DRAW_MARGIN
 var _count := 0
 var _square := Vector3(0.0, 0.0, -1.0)
@@ -3867,6 +4885,20 @@ var _lat_slots := 0
 var _has_applied := false
 ## --belt-items-sync: jobs run on the main thread at once (tests).
 var _sync := false
+## Job lockstep (tools/belt_truth.py --record / --fixture): the draw job runs on a worker, so on which frame its
+## result is applied and the ticks it took (`_job_ticks`, how far ahead the next job folds) follow the PC's wall
+## clock, and two replays of one recording drew differently. Recording (--belt-record=<f>): every applied job's
+## frame line at its start and at its apply and the ticks it took, to `<f>.jobs` ("start apply took" a line).
+## Replay (--belt-replay=<f>, its `<f>.jobs` present; --belt-replay-lockstep=off = as live): a job started on line
+## L is applied on L + the lag of the recorded job that started last at or before L (waited for if not done yet,
+## held if done early), and takes that job's ticks; deterministic also when a client change starts its jobs on
+## other lines. Frame lines are the bridge's (Bridge.frame_line()).
+var _jobs_rec: FileAccess = null
+var _lock_starts := PackedInt32Array()
+var _lock_lags := PackedInt32Array()
+var _lock_tooks := PackedFloat64Array()
+var _lock_on := false
+var _frame_usec := 0.0  # (lockstep) the frames' summed deltas, the view lead's clock instead of the wall's
 var _held_job: Job = null
 ## --belt-capture=<file>: every `bs` message, a line each (tests/belt_bs_replay.gd replays them).
 var _capture: FileAccess = null
@@ -3953,6 +4985,43 @@ static func read_flags(args: PackedStringArray) -> void:
 			Job.read_forward = a.substr(24) != "off"
 		elif a.begins_with("--belt-sim-shift-keep="):
 			Job.shift_keep = a.substr(22) != "off"
+		elif a.begins_with("--belt-sim-hide-clear="):
+			Job.hide_clear = a.substr(22) != "off"
+		elif a.begins_with("--belt-sim-drop-square="):
+			Job.drop_square = a.substr(23) != "off"
+		elif a.begins_with("--belt-sim-read-age="):
+			Job.read_age = a.substr(20) != "off"
+		elif a.begins_with("--belt-sim-side-read="):
+			Job.side_read = a.substr(21) != "off"
+		elif a.begins_with("--belt-side-glide="):
+			side_glide = a.substr(18) != "off"
+			side_glide_quick = a.substr(18) == "quick"
+		elif a.begins_with("--belt-side-glide-len="):
+			side_glide_len = clampf(a.substr(22).to_float(), 0.5, 8.0)
+		elif a == "--belt-verify-ease":
+			Job.verify_ease = true
+		elif a.begins_with("--belt-verify-ease="):
+			var ve_v := a.substr(19).to_lower()
+			Job.verify_ease = ve_v != "off" and ve_v != "false" and ve_v != "0"
+		elif a.begins_with("--belt-verify-ease-rate="):
+			Job.ease_rate = clampf(a.substr(24).to_float(), 0.25, 8.0)
+		elif a.begins_with("--belt-verify-ease-max="):
+			# (tiles, as the brief and the docs give it; 1/256 inside)
+			Job.ease_max = clampf(a.substr(23).to_float(), 0.0, 16.0) * 256.0
+		elif a == "--belt-verify-keep":
+			Job.verify_keep = true
+		elif a.begins_with("--belt-verify-keep="):
+			var vk_v := a.substr(19).to_lower()
+			if vk_v.is_valid_int():
+				Job.keep_ticks = clampi(int(vk_v), 0, 600)
+				Job.verify_keep = Job.keep_ticks > 0
+			else:
+				Job.verify_keep = vk_v != "off" and vk_v != "false"
+		elif a == "--belt-walk-handover":
+			Job.walk_handover = true
+		elif a.begins_with("--belt-walk-handover="):
+			var wh_v := a.substr(21).to_lower()
+			Job.walk_handover = wh_v != "off" and wh_v != "false" and wh_v != "0"
 		elif a.begins_with("--belt-sim-read-skip-same="):
 			Job.read_skip_same = a.substr(26) != "off"
 		elif a.begins_with("--belt-sim-take-first="):
@@ -3974,6 +5043,39 @@ static func read_flags(args: PackedStringArray) -> void:
 			Job.split_wake_r4 = a.substr(22) != "off" and a.substr(22) != "old"
 		elif a.begins_with("--belt-sim-split-hints="):
 			Job.split_hints = a.substr(23) != "off"
+		elif a == "--belt-verify-split-quiet":
+			Job.split_quiet = true
+		elif a.begins_with("--belt-verify-split-quiet="):
+			var sq_v := a.substr(26).to_lower()
+			Job.split_quiet = sq_v != "off" and sq_v != "false" and sq_v != "0"
+		elif a.begins_with("--belt-sxp-log="):
+			Job.sxp_log = FileAccess.open(a.substr(15), FileAccess.WRITE)
+		elif a.begins_with("--belt-verify-predict="):
+			var bvp_v := a.substr(22).to_lower()
+			Job.predict = bvp_v != "off" and bvp_v != "false" and bvp_v != "0"
+		elif a == "--belt-verify-predict":
+			Job.predict = true
+		elif a == "--belt-verify-exact":
+			BeltGroups.exact_on = true
+		elif a.begins_with("--belt-verify-exact="):
+			var bve_v := a.substr(20).to_lower()
+			BeltGroups.exact_on = bve_v != "off" and bve_v != "false" and bve_v != "0"
+		elif a == "--belt-verify-cert":
+			Job.verify_cert = true
+			BeltGroups.cert_on = true
+		elif a.begins_with("--belt-verify-cert="):
+			var bvc_v := a.substr(19).to_lower()
+			var cert_flag := bvc_v != "off" and bvc_v != "false" and bvc_v != "0"
+			Job.verify_cert = cert_flag
+			BeltGroups.cert_on = cert_flag
+		elif a.begins_with("--belt-verify-mach="):
+			var bvm_v := a.substr(19).to_lower()
+			Job.mach = bvm_v != "off" and bvm_v != "false" and bvm_v != "0"
+		elif a == "--belt-verify-mach":
+			Job.mach = true
+		elif a.begins_with("--belt-sim-split-packed="):
+			var spk_v := a.substr(24).to_lower()
+			Job.split_packed = spk_v != "off" and spk_v != "false" and spk_v != "0"
 		elif a.begins_with("--belt-sim-split-reconcile="):
 			Job.split_reconcile = a.substr(27) != "off"
 		elif a.begins_with("--belt-sim-ask-unknown="):
@@ -3986,6 +5088,10 @@ static func read_flags(args: PackedStringArray) -> void:
 			drop_show_now = a.substr(21) != "off"
 		elif a.begins_with("--belt-drop-glide="):
 			drop_glide = a.substr(18) != "off"
+		elif a.begins_with("--belt-drop-sim="):
+			drop_sim = a.substr(16) != "off"
+		elif a.begins_with("--zdrop-wait="):
+			zdrop_land = a.substr(13) != "put"
 		elif a.begins_with("--belt-draw-coalesce="):
 			Job.coalesce = a.substr(21) != "off"
 		elif a.begins_with("--belt-draw-early="):
@@ -4027,12 +5133,30 @@ static func read_flags(args: PackedStringArray) -> void:
 			BeltLattice.world = a.substr(20) != "sim"
 		elif a.begins_with("--belt-draw-lattice-unison="):
 			BeltLattice.unison = a.substr(27) != "off"
+		elif a.begins_with("--belt-draw-lattice-run-unison="):
+			var ru_v := a.substr(31).to_lower()
+			BeltLattice.run_unison = ru_v != "off" and ru_v != "false" and ru_v != "0"
+		elif a.begins_with("--belt-draw-lattice-stack="):
+			BeltLattice.stack_sim = a.substr(26) != "read"
+		elif a.begins_with("--belt-draw-split-glide="):
+			Job.split_glide = a.substr(24) != "off"
+		elif a.begins_with("--belt-curve-speed=") or a.begins_with("--belt-curve-blend="):
+			LaneInset.read_flags(PackedStringArray([a]))
+		elif a.begins_with("--belt-draw-lattice-lone="):
+			BeltLattice.lone_full = a.substr(25) == "full"
+		elif a.begins_with("--belt-draw-lattice-phase="):
+			BeltLattice.run_phase = a.substr(26) != "map"
 		elif a.begins_with("--belt-draw-lattice-settle="):
 			BeltLattice.settle = a.substr(27) != "off"
 		elif a.begins_with("--belt-draw-lattice-creep="):
 			BeltLattice.creep = a.substr(26) == "on" or a.substr(26) == "flow"
 			BeltLattice.creep_flow = a.substr(26) != "on"
 			BeltLattice.creep_step = a.substr(26) == "step"
+		elif a == "--belt-draw-lattice-unfreeze":
+			BeltLattice.unfreeze = true
+		elif a.begins_with("--belt-draw-lattice-unfreeze="):
+			var lu_v := a.substr(29).to_lower()
+			BeltLattice.unfreeze = lu_v == "on" or lu_v == "true" or lu_v == "1"
 		elif a.begins_with("--belt-draw-lattice-world="):
 			BeltLattice.world_all = a.substr(26) != "straight"
 		elif a.begins_with("--belt-draw-lattice-standing="):
@@ -4056,6 +5180,9 @@ static func read_flags(args: PackedStringArray) -> void:
 			BeltLattice.sim_full = a.substr(29) != "off"
 		elif a.begins_with("--belt-draw-lattice-tail="):
 			BeltLattice.tail = a.substr(25) != "off"
+			BeltLattice.tail_stand = a.substr(25) == "stand"
+		elif a == "--belt-draw-lattice-tail-log" or a.begins_with("--belt-draw-lattice-tail-log="):
+			BeltLattice.tail_log = not a.ends_with("=off")
 		elif a.begins_with("--belt-draw-lattice-start="):
 			BeltLattice.start = a.substr(26) != "off"
 			BeltLattice.start_stops = a.substr(26) == "stops"
@@ -4073,19 +5200,153 @@ static func read_flags(args: PackedStringArray) -> void:
 			Job.ask_view = a.substr(15) != "all"
 		elif a.begins_with("--belt-sim-lattice-no-bre="):
 			Job.lat_no_bre = a.substr(26) != "off"
+		elif a.begins_with("--belt-draw-anti-blink="):
+			var ab_v := a.substr(23).to_lower()
+			var ab_on := ab_v != "off" and ab_v != "false" and ab_v != "0"
+			Job.anti_blink = ab_on
+			BeltLattice.anti_blink = ab_on
+		elif a.begins_with("--belt-sim-splitter-fix="):
+			var sf_v := a.substr(24).to_lower()
+			BeltSim.splitter_fix = sf_v != "off" and sf_v != "false" and sf_v != "0"
+		elif a.begins_with("--belt-sim-split-wake-held="):
+			var swh_v := a.substr(27).to_lower()
+			BeltSim.split_wake_held = swh_v != "off" and swh_v != "false" and swh_v != "0"
+		elif a.begins_with("--belt-verify-predict-sv-place="):
+			var psp_v := a.substr(31).to_lower()
+			BeltSim.pred_sv_place = psp_v != "off" and psp_v != "false" and psp_v != "0"
+		elif a.begins_with("--belt-sim-drop-hold="):
+			var dh_v := a.substr(21).to_lower()
+			BeltSim.drop_hold = dh_v != "off" and dh_v != "false" and dh_v != "0"
+		elif a.begins_with("--belt-sim-walk="):
+			var gw_v := a.substr(16).to_lower()
+			BeltSim.gap_walk = gw_v == "on" or gw_v == "true" or gw_v == "1"
+		elif a.begins_with("--belt-sim-walk-fix="):
+			var wf_v := a.substr(20).to_lower()
+			BeltSim.walk_fix = wf_v == "on" or wf_v == "true" or wf_v == "1"
+		elif a.begins_with("--belt-sim-side-rule="):
+			var sr_v := a.substr(21).to_lower()
+			BeltSim.side_rule = sr_v == "on" or sr_v == "true" or sr_v == "1"
+		elif a.begins_with("--belt-sim-side-limit="):
+			var sl_v := a.substr(22).to_lower()
+			BeltSim.side_limit = sl_v == "on" or sl_v == "true" or sl_v == "1"
+		elif a.begins_with("--belt-sim-split-state="):
+			var ss_v := a.substr(24).to_lower()
+			BeltSim.split_state = ss_v == "on" or ss_v == "true" or ss_v == "1"
+		elif a.begins_with("--belt-sim-side-cut="):
+			var sc_v := a.substr(20).to_lower()
+			BeltSim.side_cut = sc_v != "off" and sc_v != "false" and sc_v != "0"
+		elif a.begins_with("--belt-sim-side-ask="):
+			var sa_v := a.substr(20).to_lower()
+			BeltSim.side_ask = sa_v != "off" and sa_v != "false" and sa_v != "0"
+		elif a.begins_with("--belt-sim-side-cut-margin="):
+			BeltSim.side_cut_margin = clampi(int(a.substr(27)), 1, 64)
+		elif a.begins_with("--belt-sim-same-line-swap="):
+			var sls_v := a.substr(26).to_lower()
+			BeltSim.same_line_swap = sls_v != "off" and sls_v != "false" and sls_v != "0"
+		elif a.begins_with("--belt-sim-pc-splitter-only="):
+			var pso_v := a.substr(28).to_lower()
+			BeltSim.pc_splitter_only = pso_v != "off" and pso_v != "false" and pso_v != "0"
+		elif a.begins_with("--belt-sim-load-hold="):
+			var lh_v := a.substr(21).to_lower()
+			BeltSim.load_hold = lh_v != "off" and lh_v != "false" and lh_v != "0"
+		elif a == "--belt-sim-read-age-safe":
+			Job.read_age_safe = true
+		elif a.begins_with("--belt-sim-read-age-safe="):
+			var ras_v := a.substr(25).to_lower()
+			Job.read_age_safe = ras_v == "on" or ras_v == "true" or ras_v == "1"
+		elif a == "--belt-sim-split-pack-fix":
+			Job.split_pack_fix = true
+		elif a.begins_with("--belt-sim-split-pack-fix="):
+			var spf_v := a.substr(26).to_lower()
+			Job.split_pack_fix = spf_v == "on" or spf_v == "true" or spf_v == "1"
+		elif a == "--belt-sim-packed-stabilize":
+			Job.packed_stabilize = true
+		elif a.begins_with("--belt-sim-packed-stabilize="):
+			var ps_v := a.substr(28).to_lower()
+			Job.packed_stabilize = ps_v == "on" or ps_v == "true" or ps_v == "1"
+		elif a == "--belt-sim-pull-fill":
+			Job.pull_fill = true
+		elif a.begins_with("--belt-sim-pull-fill="):
+			var pf_v := a.substr(21).to_lower()
+			Job.pull_fill = pf_v == "on" or pf_v == "true" or pf_v == "1"
+		elif a == "--belt-sim-split-balance":
+			Job.split_balance = true
+		elif a.begins_with("--belt-sim-split-balance="):
+			var sb_v := a.substr(25).to_lower()
+			Job.split_balance = sb_v == "on" or sb_v == "true" or sb_v == "1"
+		elif a == "--belt-draw-cut-guard":
+			Job.cut_guard = true
+		elif a.begins_with("--belt-draw-cut-guard="):
+			var cg_v := a.substr(22).to_lower()
+			Job.cut_guard = cg_v == "on" or cg_v == "true" or cg_v == "1"
+		elif a == "--belt-draw-sim-no-bre":
+			Job.sim_no_bre = true
+		elif a.begins_with("--belt-draw-sim-no-bre="):
+			var snb_v := a.substr(23).to_lower()
+			Job.sim_no_bre = snb_v == "on" or snb_v == "true" or snb_v == "1"
+		elif a == "--belt-draw-cap-fast":
+			Job.cap_fast = true
+		elif a.begins_with("--belt-draw-cap-fast="):
+			var cf_v := a.substr(21).to_lower()
+			Job.cap_fast = cf_v == "on" or cf_v == "true" or cf_v == "1"
+		elif a == "--belt-mv-dirty-range":
+			Job.mv_dirty_range = true
+			BeltMv.dirty_range = true
+		elif a.begins_with("--belt-mv-dirty-range="):
+			var dr_v := a.substr(22).to_lower()
+			var dr_on := dr_v == "on" or dr_v == "true" or dr_v == "1"
+			Job.mv_dirty_range = dr_on
+			BeltMv.dirty_range = dr_on
+		elif a == "--belt-sim-hand-dedup":
+			Job.hand_dedup = true
+		elif a.begins_with("--belt-sim-hand-dedup="):
+			var hd_v := a.substr(22).to_lower()
+			Job.hand_dedup = hd_v == "on" or hd_v == "true" or hd_v == "1"
+		elif a == "--belt-verify-hand":
+			Job.verify_hand = true
+		elif a.begins_with("--belt-verify-hand="):
+			var vh_v := a.substr(19).to_lower()
+			Job.verify_hand = vh_v == "on" or vh_v == "true" or vh_v == "1"
+		elif a == "--belt-verify-drill-drift":
+			Job.drill_drift = true
+			BeltPredict.drill_drift = true
+		elif a.begins_with("--belt-verify-drill-drift="):
+			var dd_v := a.substr(26).to_lower()
+			var dd_on := dd_v == "on" or dd_v == "true" or dd_v == "1"
+			Job.drill_drift = dd_on
+			BeltPredict.drill_drift = dd_on
 		elif a.begins_with("--belt-sim-ask-near="):
 			Job.ask_near = a.substr(20) != "off"
 		elif a.begins_with("--belt-draw-skip-same="):
 			skip_same = a.substr(22) != "off"
+		elif a.begins_with("--belt-draw-relook="):
+			Job.relook_on = a.substr(19) != "off"
 		elif a.begins_with("--belt-draw-small-pages="):
 			BeltRecords.small = a.substr(24) != "off"
 		elif a.begins_with("--inserter-handoff-slack="):
 			Job.handoff_slack = maxi(0, int(a.substr(25)))
 		elif a.begins_with("--inserter-handoff-margin="):
 			handoff_margin = maxf(0.0, float(a.substr(26)))
+		elif a.begins_with("--belt-surface-clock="):
+			BeltBlur.surface_clock_wall = a.substr(21).to_lower() == "wall"
+		elif a.begins_with("--belt-clock-smooth="):
+			var cs_v := a.substr(20).to_lower()
+			var cs_on := cs_v != "off" and cs_v != "false" and cs_v != "0"
+			clock_smooth = cs_on
+			GameClock.smooth_rate = cs_on
+		elif a.begins_with("--belt-clock-margin="):
+			clock_margin_smooth = a.substr(20).to_lower() == "smooth"
 	InserterArms.read_flags(args)
+	if not Job.split_hints and Job.split_quiet:
+		print("[belt] --belt-verify-split-quiet requires --belt-sim-split-hints; forcing split_quiet=off")
+		Job.split_quiet = false
+	var sq_ml: MainLoop = Engine.get_main_loop()
+	var sq_br: Node = (sq_ml as SceneTree).root.get_node_or_null("Bridge") if sq_ml is SceneTree else null
+	if sq_br != null:
+		sq_br.set("belt_split_quiet", Job.split_quiet)
+	refuse_native_only()
 	_ahead_fixed = AHEAD if Job.ahead_auto else Job.ahead
-	for l: Array in LIVE:
+	for l: Array in LIVE + LIVE_VERIFY:
 		_live_start[l[0]] = live_in_use(l[0])
 
 
@@ -4107,8 +5368,57 @@ const LIVE := [
 	["lattice_tail", "Tails let go", "A packed lane whose line's tail has gone onto it, nothing close behind, is drawn from the simulation at once, not full till the bridge's next check (--belt-draw-lattice-tail)"],
 	["lead_long", "Long lead", "A busy client's records that end before its next job (at a curve, a run's end) are made again in time: its lead up to 32 ticks, not 8, so no items stand at curves (--belt-draw-lead-max)"],
 ]
+## (debug menu, Simulation tab, "Belt verification") How the bridge's reads, checks and hints correct the simulation, as LIVE.
+const LIVE_VERIFY := [
+	["lattice_step", "Packed lanes step", "A standing packed lane whose items move a gap and stand again (a backed-up line behind a balancer) is drawn sliding that gap at the tick they move, not standing till it flows two gaps' time (--belt-draw-lattice-creep=step, the default; =off: standing as before)"],
+	["lattice_unfreeze", "Unfreeze packed lattice", "Replace SETTLE_GAPS startup stall with UNFREEZE_CHECKS hysteresis and clear FLOW_GATE stall after persistent v > 0 updates while keeping _creep_step and speed-tier m[2] checks intact (--belt-draw-lattice-unfreeze, off by default)"],
+	["clock_margin", "Smooth belt clock", "The drawn belt clock's margin behind the game rises gently from a slow estimate of the jobs' time, measured where each ends; off: it rose at half the frame's step whenever a job took a second frame, a hesitate-and-surge of every item (--belt-clock-margin=smooth|old)"],
+	["verify_ease", "Corrections ease", "A drawn item the simulation corrects (a late read, an adopted prediction) slides to its new place over a few ticks, at most 2 belt steps a tick on top of its motion, never back over the ground while it moves; over 1.5 tiles it snaps (--belt-verify-ease; -rate, -max)"],
+	["verify_keep", "Keep until confirmed", "A drawn item the simulation drops without the game confirming it (no take, no belt removed) is drawn on with its lane for 12 ticks, and one that comes back within them goes on from where it is drawn (--belt-verify-keep[=ticks])"],
+	["summary", "Group summaries", "The hello asks the bridge for its lane groups' summaries (gs; the bridge needs /f3d-bs grp and grp_sum on: the box below) at the next hello (--belt-verify-summary)"],
+	["summary_log", "Compare summaries", "Each group summary compared with the simulation at its tick, agree / mismatch / late a second in the log; with Group summaries the simulation's own counts (claims, reads skipped as agreeing, group reads, untouched-lane rewrites) as [belt-verify] lines (--belt-verify-summary-log)"],
+	["groups", "Lines as groups", "The simulation's lines go no further than the bridge's lane groups (lg), so a group can be swapped whole; off: its own joins as before (--belt-verify-groups)"],
+	["lane", "Verify lane reads", "Every read of a lane in one of the bridge's groups is compared with the simulation's lane at its tick first: agreeing as drawn (count, kinds and stacks, places within a tick's travel), the lane isn't rewritten, only the game's ids are taken (--belt-verify-lane; needs the bridge's /f3d-bs grp)"],
+	["verify_exact", "Exact verify reads", "Every belt read (sl, sh, pc, gr) is checked against the simulation at its tick within 1/256 tile first: exact matches take the game's ids with 0 rewrites; partial-line mismatches rebuild atomically or ask for the whole group (gre) (--belt-verify-exact, off by default)"],
+	["verify_cert", "Certainty verify reads", "Requests bridge certainty reads (hello cr=1, lg=1, gs=1, gr=1 without vl), tightens exact gs claim checks (tol=1 and id hash), and reads wb.cr into BeltVerifyStats cert.* metrics; bridge side needs /f3d-bs cert_reads on (--belt-verify-cert, off by default)"],
+	["atomic", "Ask whole groups", "A group whose summary disagrees past its pending ticks is asked for whole (gre) and swapped on the tick it was read; nothing is taken off before that read comes; off: mismatches only counted (--belt-verify-atomic; the bridge's /f3d-bs grp_read)"],
+	["predict", "Predicted drill puts", "Drills' puts go into the simulation on the tick and at the place the bridge's schedule says (`/f3d-bs sched on` and `sched_send on`), the game's items taking their ids when a read names them; off: drills' items come with the reads only (--belt-verify-predict, off by default)"],
+	["mach", "Predicted machine chains", "With Predicted drill puts: inserters at machines put products on and take ingredients off belts on the bridge's schedule (`/f3d-bs sched_mach on`), a wrong take swapped when the check names the game's; an inserter with its own hand events is left to them (--belt-verify-mach, off by default)"],
+	["loader", "Predicted loaders", "With Predicted drill puts: loaders fill their belts from their chests and drain them into their chests in the simulation by the game's rules on the bridge's schedule (`/f3d-bs sched_loader on`), the game's ids taken from its checks; with `/f3d-bs sched_noread on` their reads are left out (--belt-verify-loader, off by default)"],
+	["split_packed", "Packed splitter rows", "A splitter side packed with one kind (or over the bridge's hint budget) lets an input's item cross only once the bridge's packed rows no longer have it at the front, as the game; off: whenever its outputs have room (--belt-sim-split-packed; the bridge's /f3d-bs sx_packed)"],
+	["gap_walk", "Belts move by the walk", "A line moves as the game's does: an item put in closer than a gap in front of another makes that one stand till they are a gap apart, a step of opening a line a tick, instead of the line moving as one block with the hold rules (--belt-sim-walk; with a C++ library built before it, only with --belt-sim-native=off)"],
+	["walk_fix", "Walk: late read & group fixes", "With the walk on: stopped non-side-load lanes don't age unknown puts or resurrect tail items, moving wide lanes don't resurrect tail items, late inserter puts stay behind slower items, and whole-group reads age by the walk (--belt-sim-walk-fix; off by default)"],
+	["side_rule", "Side-load: the game's place", "A side-loaded item goes a gap behind every main-lane item ahead of its point or in its way, and an item behind where it lands is no obstacle (--belt-sim-side-rule)"],
+	["side_limit", "Side-load: up to 63", "A side-loaded item joins up to 63 past its point, not 60 (--belt-sim-side-limit)"],
+	["split_state", "Splitters: the game's turns", "A splitter new to the simulation starts as one just built (right output, left input first), the wait rules of split-wake are not applied, a lone crossing in the bridge's hints sets both turns, and sides the rules don't settle are marked (--belt-sim-split-state; with a C++ library built before it, only with --belt-sim-native=off)"],
+	["read_age_safe", "Safe read aging", "Do not age-and-clamp late flowing reads to 0 when aging would compress front items < 64 or downstream packed items are untouched by run_belts=6 (--belt-sim-read-age-safe; BeltSimNative only)"],
+	["pull_fill", "Pull-fill continuity", "Guard speed-cut front edges in _shift_packed against pulling items across a speed-change boundary to pos < 0 (--belt-sim-pull-fill; BeltSimNative only)"],
+	["split_balance", "Splitter starving ask", "Ask starving splitter output (and 1-hop downstream) reads past ask backoff, at most every 250 ms (--belt-sim-split-balance; BeltDrawNative only)"],
+	["cut_guard", "Draw cut guard", "Guard BeltDrawNative against premature _cut_at_stop truncation and spurious future-tick _hold / show_at / hide_at <= show_at hiding live items on active lanes (--belt-draw-cut-guard; BeltDrawNative only)"],
+	["sim_no_bre", "Sim packed no-bre", "Suppress noisy bre re-asks on packed single-kind lanes when the lattice is off (--belt-draw-sim-no-bre, off by default)"],
+	["cap_fast", "Fast 3D cap partition", "Use O(N) nth_element and skip sim_cap_d2 copy in BeltDrawNative._cap_models when the lattice is off (--belt-draw-cap-fast, off by default)"],
+	["mv_dirty_range", "MV dirty-page range scan", "Evaluate only touched page slot ranges (plus pile copies and moving slots) in BeltMvNative page-dirty passes (--belt-mv-dirty-range, off by default)"],
+	["walk_handover", "Walk handover", "Newly-loaded walking lanes spawn initial items at the drawn tick and keep far icons / kept items until snapshots apply (--belt-walk-handover, off by default)"],
+	["hand_dedup", "Hand put/take dedup", "Deduplicate re-sent hand put UIDs and overlapping spatial takes within 1 tick across a 600-tick window (--belt-sim-hand-dedup, off by default)"],
+	["verify_hand", "Hand puts (hsw)", "Bypass bridge belt reads around inserters using hand swing forecasts (--belt-verify-hand, off by default)"],
+	["drill_drift", "Drill sv drift check", "Compare drill sv (count, front) against the simulation at the check tick and queue rate-limited bre asks on drift (--belt-verify-drill-drift, off by default)"],
+	["split_pack_fix", "Split & pack read fix", "Preserve < GAP spacing and skip phantom aging/flow on packed splitter-fed lanes, sleep held SPLIT_IN inputs, and wait briefly on recent untracked sxp rows (--belt-sim-split-pack-fix, off by default)"],
+	["packed_stabilize", "Stabilize packed reads", "Re-key matching full packed single-kind slices in place and reject whole-gap _shift_packed cascades beyond the lane (--belt-sim-packed-stabilize, off by default)"],
+	["split_quiet", "Quiet settled splitters", "After 2 teaching hints, settled splitters predict turns without per-crossing bridge hints (hello.sq=1) and ask bre only on verification mismatch (--belt-verify-split-quiet, off by default)"],
+]
 ## The switches the simulation itself holds (BeltSim and BeltSimNative alike), set on it between jobs.
-const LIVE_SIM := ["rescue_seen", "take_edge"]
+const LIVE_SIM := ["rescue_seen", "take_edge", "split_packed", "gap_walk", "side_rule", "side_limit", "split_state",
+	"walk_fix", "verify_exact", "read_age_safe", "pull_fill", "split_balance", "walk_handover", "hand_dedup",
+	"split_pack_fix", "packed_stabilize", "verify_hand", "split_quiet"]
+## The live switches only the C++ simulation and drawing have (refuse_native_only).
+const NATIVE_ONLY := ["verify_exact", "verify_cert", "read_age_safe", "pull_fill", "split_balance", "walk_handover", "cut_guard", "hand_dedup"]
+## True once a `wb` frame carrying `cr` has arrived; cleared when a `wb` frame arrives without `cr`.
+static var _wb_cr_active := false
+
+
+static func _bridge_node() -> Node:
+	var ml: MainLoop = Engine.get_main_loop()
+	return (ml as SceneTree).root.get_node_or_null("Bridge") if ml is SceneTree else null
 ## (ahead_auto off) The fixed lead: the command line's --belt-sim-ahead=N, else AHEAD.
 static var _ahead_fixed := AHEAD
 ## Changes from the menu waiting for the next job's start (_take_live): a running job (on a worker thread)
@@ -4142,6 +5452,41 @@ static func live_in_use(id: String) -> bool:
 		"edge_shut": return BeltLattice.edge_shut
 		"lattice_tail": return BeltLattice.tail
 		"lead_long": return lead_max > LEAD_OLD
+		"split_packed": return Job.split_packed
+		"gap_walk": return BeltSim.gap_walk
+		"walk_fix": return BeltSim.walk_fix
+		"side_rule": return BeltSim.side_rule
+		"side_limit": return BeltSim.side_limit
+		"split_state": return BeltSim.split_state
+		"verify_ease": return Job.verify_ease
+		"verify_keep": return Job.verify_keep
+		"predict": return Job.predict
+		"mach": return Job.mach
+		"loader": return Job.loader
+		"lattice_step": return BeltLattice.creep_step and not BeltLattice.creep
+		"lattice_unfreeze": return BeltLattice.unfreeze
+		"clock_margin": return clock_margin_smooth
+		"summary": return BeltGroups.sum_on
+		"summary_log": return BeltGroups.sum_log_on
+		"groups": return BeltGroups.groups_on
+		"atomic": return BeltGroups.atomic_on
+		"lane": return BeltGroups.lane_on
+		"verify_exact": return BeltGroups.exact_on
+		"verify_cert": return Job.verify_cert
+		"read_age_safe": return Job.read_age_safe
+		"pull_fill": return Job.pull_fill
+		"split_balance": return Job.split_balance
+		"cut_guard": return Job.cut_guard
+		"sim_no_bre": return Job.sim_no_bre
+		"cap_fast": return Job.cap_fast
+		"mv_dirty_range": return Job.mv_dirty_range
+		"walk_handover": return Job.walk_handover
+		"hand_dedup": return Job.hand_dedup
+		"verify_hand": return Job.verify_hand
+		"drill_drift": return Job.drill_drift
+		"split_pack_fix": return Job.split_pack_fix
+		"packed_stabilize": return Job.packed_stabilize
+		"split_quiet": return Job.split_quiet
 	return false
 
 
@@ -4157,6 +5502,9 @@ func _take_live() -> void:
 		return
 	for id: String in _live:
 		var on: bool = _live[id]
+		if on and id in NATIVE_ONLY and _state != null and _state.sim is BeltSim:
+			print("[belt] C++ simulation only, left off with belt_sim.gd: ", id)
+			on = false
 		match id:
 			"early_stop": Job.early_stop = on
 			"ahead_auto":
@@ -4171,31 +5519,200 @@ func _take_live() -> void:
 			"edge_shut": BeltLattice.edge_shut = on
 			"lattice_tail": BeltLattice.tail = on
 			"lead_long": lead_max = LEAD_LONG if on else LEAD_OLD
+			"split_packed": Job.split_packed = on
+			"clock_margin":
+				clock_margin_smooth = on
+				_cm.reset()
+			"gap_walk": BeltSim.gap_walk = on
+			"walk_fix": BeltSim.walk_fix = on
+			"side_rule": BeltSim.side_rule = on
+			"side_limit": BeltSim.side_limit = on
+			"split_state": BeltSim.split_state = on
+			"verify_ease": Job.verify_ease = on
+			"verify_keep": Job.verify_keep = on
+			"predict":
+				Job.predict = on
+				# (hello sp at the next hello: the bridge's sched_noread follows. The autoload looked up, not named: this
+				# script also runs where there is none, the headless tests.)
+				var ml := Engine.get_main_loop()
+				var br: Node = (ml as SceneTree).root.get_node_or_null("Bridge") if ml is SceneTree else null
+				if br != null:
+					br.set("belt_predict", on)
+			"loader":
+				Job.loader = on
+				var ml3 := Engine.get_main_loop()
+				var br3: Node = (ml3 as SceneTree).root.get_node_or_null("Bridge") if ml3 is SceneTree else null
+				if br3 != null:
+					br3.set("belt_predict_loader", on)
+			"mach":
+				Job.mach = on
+				var ml2 := Engine.get_main_loop()
+				var br2: Node = (ml2 as SceneTree).root.get_node_or_null("Bridge") if ml2 is SceneTree else null
+				if br2 != null:
+					br2.set("belt_predict_mach", on)
+			"lattice_step":
+				BeltLattice.creep_step = on
+				if on:
+					BeltLattice.creep = false
+			"lattice_unfreeze":
+				BeltLattice.unfreeze = on
+				if _state != null and _state.lattice != null and _state.lattice.has_method("set_unfreeze"):
+					_state.lattice.set_unfreeze(on)
+			"summary": BeltGroups.sum_on = on
+			"summary_log": BeltGroups.sum_log_on = on
+			"groups": BeltGroups.groups_on = on
+			"atomic": BeltGroups.atomic_on = on
+			"lane": BeltGroups.lane_on = on
+			"verify_exact": BeltGroups.exact_on = on
+			"verify_cert":
+				Job.verify_cert = on
+				BeltGroups.cert_on = on
+				var br_c := _bridge_node()
+				if br_c != null:
+					br_c.set("belt_verify_cert", on)
+			"read_age_safe": Job.read_age_safe = on
+			"pull_fill": Job.pull_fill = on
+			"split_balance":
+				Job.split_balance = on
+				if _state != null and _state.draw != null and _state.draw.has_method("set_ask_starving_splitters"):
+					_state.draw.set_ask_starving_splitters(on)
+			"cut_guard":
+				Job.cut_guard = on
+				if _state != null and _state.draw != null and _state.draw.has_method("set_cut_guard"):
+					_state.draw.set_cut_guard(on)
+			"sim_no_bre":
+				Job.sim_no_bre = on
+				if _state != null and _state.draw != null and _state.draw.has_method("set_sim_no_bre"):
+					_state.draw.set_sim_no_bre(on)
+			"cap_fast":
+				Job.cap_fast = on
+				if _state != null and _state.draw != null and _state.draw.has_method("set_cap_fast"):
+					_state.draw.set_cap_fast(on)
+			"mv_dirty_range":
+				Job.mv_dirty_range = on
+				BeltMv.dirty_range = on
+				if _mv != null and _mv._native != null and _mv._native.has_method(&"set_dirty_range"):
+					_mv._native.call("set_dirty_range", on)
+			"walk_handover":
+				Job.walk_handover = on
+				if _state != null and _state.draw != null and _state.draw.has_method("set_walk_handover"):
+					_state.draw.set_walk_handover(on)
+				var ml4: MainLoop = Engine.get_main_loop()
+				var br4: Node = (ml4 as SceneTree).root.get_node_or_null("Bridge") if ml4 is SceneTree else null
+				if br4 != null:
+					br4.set("belt_walk_prio", on)  # (hello wlp at the next hello)
+				if on and _state != null and _state.square.z >= 0.0 and _state.square_ticks.is_empty():
+					_state.square_ticks.append([0, _state.square])
+				if not on and _state != null:
+					# (Off: nothing kept for it.)
+					_state.square_ticks.clear()
+					_state.unapplied_lanes.clear()
+					_state._sl_tick.clear()
+			"hand_dedup":
+				Job.hand_dedup = on
+			"verify_hand":
+				Job.verify_hand = on
+				var ml5: MainLoop = Engine.get_main_loop()
+				var br5: Node = (ml5 as SceneTree).root.get_node_or_null("Bridge") if ml5 is SceneTree else null
+				if br5 != null:
+					br5.set("belt_verify_hand", on)
+				if not on:
+					_hsw_ins_sent.clear()
+					_hsw_del.clear()
+			"drill_drift":
+				Job.drill_drift = on
+				BeltPredict.drill_drift = on
+			"split_pack_fix":
+				Job.split_pack_fix = on
+			"packed_stabilize":
+				Job.packed_stabilize = on
+			"split_quiet":
+				if on and not Job.split_hints:
+					print("[belt] split_quiet requires split_hints; forcing split_quiet=off")
+					on = false
+				Job.split_quiet = on
+				var ml6: MainLoop = Engine.get_main_loop()
+				var br6: Node = (ml6 as SceneTree).root.get_node_or_null("Bridge") if ml6 is SceneTree else null
+				if br6 != null:
+					br6.set("belt_split_quiet", on)
+					if bool(br6.get("world_ready")):
+						br6.call("_send_hello")
+		if id in ["summary", "summary_log", "groups", "lane", "atomic", "verify_exact", "verify_cert"] and _state != null and _state.sim != null:
+			_state.sim.set("verify_groups", BeltGroups.groups_on)
+			_state.sim.set("verify_lane", BeltGroups.lane_on)
+			_state.sim.set("verify_exact", BeltGroups.exact_on or Job.verify_cert)
+			_state.sim.set("exact_gre", (BeltGroups.atomic_on or BeltGroups.exact_on or Job.verify_cert) and not _state.groups.gre_unavailable)
+			_state.sim.set("verify_summary", (BeltGroups.sum_on or Job.verify_cert) and BeltGroups.claims_on)
+			_state.sim.set("verify_stats_on", BeltGroups.sum_log_on)
 		if id in LIVE_SIM and _state != null and _state.sim != null:
 			# (set(): a library built before the switch has no such property and runs as before.)
-			_state.sim.set(id, on)
+			if not (id in NATIVE_ONLY and (_state.sim is BeltSim)):
+				_state.sim.set(id, on)
 	_live.clear()
 
 
+## The switches only the C++ simulation and drawing have (belt_sim.gd has stubs): with belt_sim.gd in use
+## (--belt-sim-native=off, or a library built before a walk switch) they are turned off with a line in the log, so
+## the hello asks for nothing they need (`gr`). Returns the ones turned off.
+static func refuse_native_only() -> PackedStringArray:
+	var off := PackedStringArray()
+	NativeLibrary.ensure()
+	if ClassDB.class_exists(NATIVE_SIM) and not State.force_gd and not State.walk_needs_gd():
+		return off
+	if BeltGroups.exact_on:
+		BeltGroups.exact_on = false
+		off.append("--belt-verify-exact")
+	if Job.verify_cert or BeltGroups.cert_on:
+		Job.verify_cert = false
+		BeltGroups.cert_on = false
+		off.append("--belt-verify-cert")
+	if Job.read_age_safe:
+		Job.read_age_safe = false
+		off.append("--belt-sim-read-age-safe")
+	if Job.pull_fill:
+		Job.pull_fill = false
+		off.append("--belt-sim-pull-fill")
+	if Job.split_balance:
+		Job.split_balance = false
+		off.append("--belt-sim-split-balance")
+	if Job.walk_handover:
+		Job.walk_handover = false
+		off.append("--belt-walk-handover")
+	if Job.cut_guard:
+		Job.cut_guard = false
+		off.append("--belt-draw-cut-guard")
+	if Job.hand_dedup:
+		Job.hand_dedup = false
+		off.append("--belt-sim-hand-dedup")
+	if not off.is_empty():
+		print("[belt] C++ simulation only, off with belt_sim.gd: ", ", ".join(off))
+		var br := _bridge_node()
+		if br != null:
+			br.set("belt_walk_prio", false)
+			br.set("belt_verify_cert", false)
+	return off
+
+
 static func flags_text() -> String:
-	return ("ahead auto (at least %d, lag +%.0f at most), " % [Job.ahead, lead_lag] if Job.ahead_auto else "ahead %d, " % Job.ahead) + "early stop %s, " % ("on" if Job.early_stop else "off") + "gone order %s, lead %s, head move %s, read apply %s, read conserve %s, read forward %s, shift keep %s, read skip same %s, take first %s, take line %s, take edge %s, rescue seen %s, ug guard %s, hold %s, dead walls %s, split wake %s, split hints %s, split reconcile %s, coalesce %s, view %s, margin %.0f, native draw %s, pile %s, lattice %s%s, lattice unison %s, lattice settle %s, early %s, job %s" % [
+	return ("ahead auto (at least %d, lag +%.0f at most), " % [Job.ahead, lead_lag] if Job.ahead_auto else "ahead %d, " % Job.ahead) + "early stop %s, " % ("on" if Job.early_stop else "off") + "gone order %s, lead %s, head move %s, read apply %s, read conserve %s, read forward %s, shift keep %s, read skip same %s, take first %s, take line %s, take edge %s, rescue seen %s, ug guard %s, hold %s, dead walls %s, split wake %s, split hints %s, split packed %s, split reconcile %s, coalesce %s, view %s, margin %.0f, native draw %s, pile %s, lattice %s%s, lattice unison %s, lattice settle %s, early %s, job %s" % [
 		"on" if Job.gone_order else "off", "on" if Job.lead_on else "off", "on" if State.head_move else "off",
 		"on" if Job.read_apply else "off", "on" if Job.read_conserve else "off", "on" if Job.read_forward else "off", "on" if Job.shift_keep else "off",
 		"on" if Job.read_skip_same else "off", "on" if Job.take_first else "off", "on" if Job.take_line else "off", "on" if Job.take_edge else "off", "on" if Job.rescue_seen else "off", "on" if Job.ug_guard else "off", "on" if Job.hold else "off",
 		"on" if Job.dead_walls else "off", "on" if Job.split_wake else "off", "on" if Job.split_hints else "off",
+		"on" if Job.split_packed else "off",
 		"on" if Job.split_reconcile else "off", "on" if Job.coalesce else "off", "on" if Job.view_cull else "off", margin_max,
 		"on" if State.draw_native and ClassDB.class_exists(NATIVE_DRAW) else "off", "one" if Job.pile_one else "each",
 		(("world " + ("all" if BeltLattice.world_all else "straight")) if BeltLattice.world else "sim") if BeltLattice.on else "off",
 		(", lattice standing " + ("obs" if BeltLattice.standing_obs else "world") + ", lattice piles " + ("on" if BeltLattice.piles else "off")
 			+ ", lattice turns " + ("item" if BeltLattice.item_turns else "slot")
 			+ ", lattice mask " + ("own" if BeltLattice.mask_own else "entry" if BeltLattice.mask_inner else "ends") + ", lattice open " + ("on" if BeltLattice.mask_open else "off") + ", handover " + ("new" if BeltLattice.handover else "old") + ", turn id " + ("new" if BeltLattice.turn_id else "old") + ", edge shut " + ("on" if BeltLattice.edge_shut else "off") + ", lattice close " + ("on" if BeltLattice.close else "off")
-			+ ", lattice sim full " + ("on" if BeltLattice.sim_full else "off") + ", lattice tail " + ("on" if BeltLattice.tail else "off") + ", lattice start " + (("stops" if BeltLattice.start_stops else "on") if BeltLattice.start else "off") + ", lattice creep " + (("flow" if BeltLattice.creep_flow else "on") if BeltLattice.creep else ("step" if BeltLattice.creep_step else "off"))
+			+ ", lattice sim full " + ("on" if BeltLattice.sim_full else "off") + ", lattice tail " + ("on" if BeltLattice.tail else "off") + ", lattice start " + (("stops" if BeltLattice.start_stops else "on") if BeltLattice.start else "off") + ", lattice creep " + (("flow" if BeltLattice.creep_flow else "on") if BeltLattice.creep else ("step" if BeltLattice.creep_step else "off")) + ", lattice unfreeze " + ("on" if BeltLattice.unfreeze else "off")
 			+ ", lattice native " + ("on" if State.lattice_native and ClassDB.class_exists(NATIVE_LATTICE) else "off")) if BeltLattice.on else "",
 		"on" if BeltLattice.unison else "off", "on" if BeltLattice.settle else "off", "on" if Job.early else "off",
 		"thread" if job_thread else ("pool/high" if job_high else "pool/low")] + ", later %s, park lattice %s, ask %s%s, skip same %s, pages %s, replace at %s, removed now %s" % [
 		"tick" if Job.later_tick else "list", "on" if Job.park_lat else "off", "view" if Job.ask_view else "all",
 		" near" if Job.ask_near else "", "on" if skip_same else "off", "64 KB" if BeltRecords.small else "256 KB",
-		"on" if Job.replace_at else "off", "on" if removed_now else "off"] 		+ ", " + InserterArms.flags_text() + (" (slack %d, margin %.1f jobs)" % [Job.handoff_slack,
+		"on" if Job.replace_at else "off", "on" if removed_now else "off"] 		+ ", clock margin " + ("smooth" if clock_margin_smooth else "old") + ", relook " + ("on" if Job.relook_on else "off") + ", " + InserterArms.flags_text() + (" (slack %d, margin %.1f jobs)" % [Job.handoff_slack,
 		handoff_margin] if InserterArms.wants_handoff() else "")
 
 
@@ -4226,24 +5743,210 @@ func _ready() -> void:
 	_bench = Switches.has("--item-bench")
 	# A movie's frame stands for 1/60 s while workers take real time: jobs would land late on its clock.
 	_sync = _sync or Switches.has("--belt-items-sync") or Engine.get_write_movie_path() != ""
+	_lockstep_setup(Switches.args())
 	Job.debug = Switches.has("--belt-sim-debug")
 	read_flags(Switches.args())
+	var br: Node = _bridge_node()
+	if br != null and br.has_signal("work_budget_updated"):
+		var cb := Callable(push_verify_wb_stats)
+		if not br.work_budget_updated.is_connected(cb):
+			br.work_budget_updated.connect(cb)
+		var wb_v: Variant = br.get("work_budget")
+		_wb_cr_active = wb_v is Dictionary and (wb_v as Dictionary).has("cr")
+	else:
+		_wb_cr_active = false
+	if Switches.on("--belt-verify-hud", false):
+		set_verify_hud(true)
 	if State.force_gd and not (_state.sim is BeltSim) or _state.records.rows != BeltRecords.new().rows:
 		_state = State.new()  # (--belt-sim-native=off, --belt-draw-small-pages: the first was made before the flags were read)
+	_state.curve_blend()  # (the first State was made before the flags were read)
 	for a in Switches.args():
 		if a.begins_with("--belt-capture="):
 			_capture = FileAccess.open(a.substr(15), FileAccess.WRITE)
 		elif a.begins_with("--belt-draw-dump="):
 			Job.dump = FileAccess.open(a.substr(17), FileAccess.WRITE)
 			Job.dump_apply = FileAccess.open(a.substr(17) + ".apply.jsonl", FileAccess.WRITE)
+	_truth = BeltTruthLog.from_args(Switches.args()) as BeltTruthLog
+	if _truth != null:
+		BeltTruthLog.switch_hook = _truth_switch
+		BeltTruthLog.ready_hook = _truth_ready
 	if _bench:
 		RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
+
+
+## (--belt-verify-hud, the debug menu's Belt verification) The counter readout on or off; dev tools only (false without
+## them, nothing started). Off frees the panel and stops the counting.
+func set_verify_hud(on: bool) -> bool:
+	var hud := get_node_or_null("BeltVerifyHud")
+	if on and not Settings.dev_tools():
+		return false
+	BeltVerifyStats.on = on
+	if _state != null and _state.sim != null:
+		_state.sim.set("rw_count_on", on)  # (rewrite counts for the readout only while it is on)
+	if on and hud == null:
+		hud = BeltVerifyHud.new()
+		hud.name = "BeltVerifyHud"
+		add_child(hud)
+	elif not on:
+		if hud != null:
+			hud.queue_free()
+		BeltVerifyStats.clear()
+	return true
+
+
+## Pushes aggregate rewrite, hand, and exact-verify totals from the simulation into BeltVerifyStats.
+## Reads bridge certainty stats (`wb.cr`: [uncertain_groups, uncertain_lanes, checks, ok, drift, stale_max, lat_max, min_score])
+## into BeltVerifyStats, tracking whether bridge certainty telemetry is currently active.
+static func push_verify_wb_stats(wb: Dictionary) -> void:
+	var cr_v: Variant = wb.get("cr")
+	if (cr_v is Array or cr_v is PackedInt64Array) and cr_v.size() >= 8:
+		_wb_cr_active = true
+		if not BeltVerifyStats.on:
+			return
+		BeltVerifyStats.set_value("cert.uncertain_groups", float(int(cr_v[0])))
+		BeltVerifyStats.set_value("cert.uncertain_lanes", float(int(cr_v[1])))
+		BeltVerifyStats.set_total("cert.checks", float(int(cr_v[2])))
+		BeltVerifyStats.set_total("cert.ok", float(int(cr_v[3])))
+		BeltVerifyStats.set_total("cert.drift", float(int(cr_v[4])))
+		BeltVerifyStats.set_value("cert.stale_max", float(int(cr_v[5])))
+		BeltVerifyStats.set_value("cert.lat_max", float(int(cr_v[6])))
+		BeltVerifyStats.set_value("cert.min_score", float(int(cr_v[7])))
+	else:
+		_wb_cr_active = false
+
+
+static func push_verify_sim_stats(sim: Object, groups: BeltGroups = null) -> void:
+	var br := _bridge_node()
+	if br != null:
+		var wb_v: Variant = br.get("work_budget")
+		if wb_v is Dictionary and not (wb_v as Dictionary).is_empty():
+			push_verify_wb_stats(wb_v as Dictionary)
+	if not BeltVerifyStats.on or sim == null:
+		return
+	var vs: Dictionary = sim.verify_stats(false) if sim.has_method("verify_stats") else {}
+	if not vs.is_empty():
+		BeltVerifyStats.set_total("read.applied", float(int(vs.get("n_reads_applied", 0))))
+		BeltVerifyStats.set_total("read.rewrites", float(int(vs.get("n_rewrites", 0))))
+		BeltVerifyStats.set_total("read.rewrites_same", float(int(vs.get("n_rewrites_same", 0))))
+		BeltVerifyStats.set_total("read.skipped_agreeing", float(int(vs.get("n_skipped_agreeing", 0))))
+		BeltVerifyStats.set_value("split.settled", float(int(vs.get("sq_settled_sides", 0))))
+		BeltVerifyStats.set_total("split.hints", float(int(vs.get("sq_hints", 0))))
+		BeltVerifyStats.set_total("split.verified_ok", float(int(vs.get("sq_verified_ok", 0))))
+		BeltVerifyStats.set_total("split.mismatch", float(int(vs.get("sq_mismatch", 0))))
+		BeltVerifyStats.set_total("split.bre", float(int(vs.get("sq_bre", 0))))
+	var nh_v: Variant = sim.get("n_hand")
+	if nh_v is PackedInt64Array:
+		var nh: PackedInt64Array = nh_v
+		if nh.size() >= 6:
+			BeltVerifyStats.set_total("hand.puts", float(nh[BeltSim.HAND_PUT]))
+			BeltVerifyStats.set_total("hand.takes", float(nh[BeltSim.HAND_TAKEN]))
+			BeltVerifyStats.set_total("hand.dedup_had", float(nh[BeltSim.HAND_HAD]))
+			BeltVerifyStats.set_total("hand.take_none", float(nh[BeltSim.HAND_NONE]))
+	if sim.has_method("hsw_stats"):
+		var hs: Variant = sim.call("hsw_stats")
+		if hs is Dictionary and not (hs as Dictionary).is_empty():
+			var hd: Dictionary = hs
+			BeltVerifyStats.set_total("hand.hsw_swings", float(int(hd.get("hsw_swings", 0))))
+			BeltVerifyStats.set_total("hand.hsw_held", float(int(hd.get("hsw_held", 0))))
+			BeltVerifyStats.set_total("hand.hsw_blocked", float(int(hd.get("hsw_blocked", 0))))
+			BeltVerifyStats.set_total("hand.hsw_landed", float(int(hd.get("hsw_landed", 0))))
+			BeltVerifyStats.set_total("hand.hsw_gone", float(int(hd.get("hsw_gone", 0))))
+			BeltVerifyStats.set_total("hand.hsw_swaps", float(int(hd.get("hsw_swaps", 0))))
+			BeltVerifyStats.set_total("hand.hsw_ie_dropped", float(int(hd.get("hsw_ie_dropped", 0))))
+	if BeltGroups.exact_on or Job.verify_cert:
+		var exact_ok := int(groups.exact_ok_total) if groups != null else int(vs.get("verify_exact_ok", 0))
+		var exact_mis := int(groups.exact_mis_total) if groups != null else int(vs.get("verify_exact_mismatch", 0))
+		if _wb_cr_active:
+			BeltVerifyStats.set_total("cert.local_ok", float(exact_ok))
+			BeltVerifyStats.set_total("cert.local_drift", float(exact_mis))
+		else:
+			BeltVerifyStats.set_total("cert.ok", float(exact_ok))
+			BeltVerifyStats.set_total("cert.drift", float(exact_mis))
+			BeltVerifyStats.set_total("cert.checks", float(exact_ok + exact_mis))
+
+
+## (--belt-truth-cmd, tools/belt_truth.py --toggle client:<id>=on|off) A belt switch live, as the debug menu's
+## Simulation tab sets it (set_live: taken at the next job); a name it doesn't know is said so, nothing changed.
+## (--belt-truth-cmd `ready`) Whether what the view needs has loaded: the bridge's belt load over (its `ld` flag
+## cleared since the last load), the world's chunks in view drawn (world.undrawn()), and the draw job applied.
+func _truth_ready() -> Dictionary:
+	var undrawn := -1
+	if world != null and world.has_method("undrawn"):
+		undrawn = int(world.call("undrawn"))
+	return {"belts": load_done_msec > 0, "undrawn": undrawn, "applied": _has_applied}
+
+
+func _truth_switch(id: String, value: String) -> String:
+	for l: Array in LIVE + LIVE_VERIFY:
+		if str(l[0]) == id:
+			var on := value in ["on", "1", "true", "yes"]
+			set_live(id, on)
+			return "%s %s (next job)" % [id, "on" if on else "off"]
+	return "unknown switch %s (belt_items.gd LIVE, LIVE_VERIFY)" % id
 
 
 func _exit_tree() -> void:
 	_wait(false)
 	_worker_close()
 	_capture_close()
+	if _truth != null:
+		_truth.close()
+
+
+## (job lockstep) The recording's `.jobs` written, or a replay's read.
+func _lockstep_setup(args: PackedStringArray) -> void:
+	if _sync:
+		return
+	var rec := ""
+	var rep := ""
+	var on := true
+	for arg in args:
+		if arg.begins_with("--belt-record="):
+			rec = arg.get_slice("=", 1)
+		elif arg.begins_with("--belt-replay="):
+			rep = arg.get_slice("=", 1)
+		elif arg.begins_with("--belt-replay-lockstep="):
+			on = arg.get_slice("=", 1) != "off"
+	if rec != "":
+		_jobs_rec = FileAccess.open(rec + ".jobs", FileAccess.WRITE)
+	if rep == "" or not on or not FileAccess.file_exists(rep + ".jobs"):
+		return
+	var text := FileAccess.get_file_as_string(rep + ".jobs")
+	for line in text.split("\n", false):
+		var w := line.split(" ", false)
+		if w.size() < 3:
+			continue
+		var s := int(w[0])
+		if not _lock_starts.is_empty() and s < _lock_starts[_lock_starts.size() - 1]:
+			continue  # (in order of start; a line out of order is dropped)
+		_lock_starts.append(s)
+		_lock_lags.append(maxi(0, int(w[1]) - s))
+		_lock_tooks.append(float(w[2]))
+	_lock_on = not _lock_starts.is_empty()
+	print("[belt-replay] job lockstep: %d recorded jobs%s" % [_lock_starts.size(), "" if _lock_on else " (none: as live)"])
+
+
+## (job lockstep) The recorded job that started last at or before line `start` (the first one before them all).
+func _lock_index(start: int) -> int:
+	var i := _lock_starts.bsearch(start, false) - 1
+	return clampi(i, 0, _lock_starts.size() - 1)
+
+
+func _frame_line() -> int:
+	# (The autoload looked up, not named: belt_items.gd also compiles where there is none, the headless -s tests.)
+	var ml := Engine.get_main_loop()
+	var br: Node = (ml as SceneTree).root.get_node_or_null("Bridge") if ml is SceneTree else null
+	return int(br.call("frame_line")) if br != null else -1
+
+
+## (job lockstep) Waits for the running job's result (a job recorded as applied by now must be applied now).
+func _lock_block() -> void:
+	var t0 := Time.get_ticks_usec()
+	while _job_active() and not _job_completed():
+		OS.delay_usec(100)
+		if Time.get_ticks_usec() - t0 > 10000000:
+			push_warning("belt items: job lockstep waited 10 s for a job")
+			break
 
 
 func _job_active() -> bool:
@@ -4345,12 +6048,16 @@ func reset() -> void:
 	_state.lane_inset = inset
 	old_bridge_seen = false
 	_inbox.clear()
+	_hsw_ins_sent.clear()
+	_hsw_del.clear()
 	_removed.clear()
 	_built_tiles.clear()
 	_cards.reset()
 	_lat_cards.reset()
 	_drop_cards.reset()
 	_mv.reset()
+	if _truth != null:
+		_truth.reset()
 	_last_aabb = AABB(Vector3(-1.0e5, -16.0, -1.0e5), Vector3(2.0e5, 96.0, 2.0e5))
 	_drops.clear()
 	_lat_records = null
@@ -4367,9 +6074,12 @@ func reset() -> void:
 	_far_ver = -3
 	_ho_last = []
 	_dressing.clear()
+	_relook.clear()
 	_positions.clear()
 	_count = 0
 	_square = Vector3(0.0, 0.0, -1.0)
+	_fs_prev.clear()
+	_fs_fig_msec = -1000000
 	_lod_timer = 0.0
 	_lod_cam_pos = Vector3.ZERO
 	_lod_square = Vector3(0.0, 0.0, -1.0)
@@ -4392,10 +6102,59 @@ func reset() -> void:
 ## (drop_show_now) Zenith's Z with `item_id` held, over (x, y) (tiles; player_input.gd): shown at once where it lands
 ## on a belt, ahead of the drawn clock, until the simulated item takes over (the bridge's put, drop_put). Only for a
 ## bridge that tells such puts (the hello's `ho`); nothing when no lane drawn is under it.
-func predict_drop(item_id: int, x: float, y: float) -> void:
+## (--zdrop-anim) `flight` > 0: the drop's flight (FlyingItems.fly_drop on `drop_flyer`): nothing is shown on the belt
+## ahead, the flight lands where the lane is and when the game's item is drawn (_drop_flights_heard).
+func predict_drop(item_id: int, x: float, y: float, flight := -1) -> void:
 	if not drop_show_now or item_id <= 0 or not InserterArms.wants_handoff() or _drawn < 0.0:
 		return
-	_inbox.append({"t": "zp", "i": item_id, "x": roundi(x * 256.0), "y": roundi(y * 256.0)})
+	var zp := {"t": "zp", "i": item_id, "x": roundi(x * 256.0), "y": roundi(y * 256.0)}
+	if flight > 0:
+		zp["f"] = flight
+		if zdrop_land and _clock.rate > 0.0:
+			# (--zdrop-wait=land) The flight's end in drawn ticks and the game's tick now, for its stand-in.
+			var left := SECONDS_FLY_DEFAULT
+			if drop_flyer != null and is_instance_valid(drop_flyer):
+				var f: Array = drop_flyer.flight(flight)
+				if not f.is_empty():
+					left = maxf(0.0, float(int(f[5]) - Time.get_ticks_msec()) / 1000.0)
+			zp["fe"] = _drawn + left * _clock.rate
+			# (2 ticks short: a stand-in put after the game's item would be taken off late, both drawn meanwhile.)
+			zp["pt"] = floori(_clock.tick) - 2 if _clock.tick >= 0.0 else -1
+	_inbox.append(zp)
+
+
+## (--zdrop-anim) The FlyingItems the Z drops' flights are on (player_input.gd sets it).
+var drop_flyer: Object = null
+
+## (--zdrop-anim) How long a Z drop made now should fly to land as the game's item is drawn: the drawn clock's
+## lag behind the game plus DROP_FLY_TICKS for the drop to reach the game; FlyingItems' own time before the first update.
+const DROP_FLY_TICKS := 3.0
+func drop_flight_seconds() -> float:
+	if _drawn < 0.0 or _clock.tick < 0.0 or _clock.rate <= 0.0:
+		return 0.0
+	return clampf((_clock.tick - _drawn + DROP_FLY_TICKS) / _clock.rate, 0.0, DROP_FLY_MAX_SEC if zdrop_land else 2.0)
+const SECONDS_FLY_DEFAULT := 0.42  # (FlyingItems.SECONDS)
+
+
+## (--zdrop-anim) A job's flying drops: each lands on its lane spot (`flights`), and, once the bridge's put is heard
+## (`lands`: tick, where), at the moment the drawn clock reaches that tick, where the game put it: the game's item
+## comes on there then, so the flight hands over with no step.
+func _drop_flights_heard(flights: Array, lands: Array) -> void:
+	if drop_flyer == null or not is_instance_valid(drop_flyer):
+		return
+	for f: Array in flights:
+		drop_flyer.land(int(f[0]), -1, f[1])
+	var now := Time.get_ticks_msec()
+	for l: Array in lands:
+		var ms := now
+		if _drawn >= 0.0 and _clock.rate > 0.0:
+			ms = now + int(maxf(0.0, float(l[1]) - _drawn) / _clock.rate * 1000.0)
+		if zdrop_land:
+			# (--zdrop-wait=land) A put after the flight's end: the flight lands on its stand-in, as planned.
+			var f: Array = drop_flyer.flight(int(l[0]))
+			if f.is_empty() or ms > int(f[5]):
+				continue
+		drop_flyer.land(int(l[0]), ms, l[2])
 
 
 ## The drops shown ahead (tests): [item id, where, handoff tick or -1, msec made, ...].
@@ -4501,7 +6260,101 @@ func covered() -> Vector3:
 	return _square
 
 
+var _fs_fig_msec := -1000000
+var _fs_prev := {}
+## (--belt-fullsim) The simulation is told the draw window (BeltSimNative.set_draw_window: lines outside it emit no
+## item changes) between jobs, when it changes, and r -1 once full-view goes off. --belt-fullsim-window=off: never
+## told (every line emits as before; the draw still cuts at the window).
+static var fullsim_window_call := Switches.value("--belt-fullsim-window", "on") != "off"
+## The window last told the simulation (x, y, half side; z -2: never told, so off stays byte-identical).
+var _fs_sim_win := Vector3(0.0, 0.0, -2.0)
+
+
+## (--belt-fullsim) Tells the simulation the draw window `fsw` (z < 0: off) if it changed since it was last told;
+## from the main thread between jobs. A simulation without set_draw_window (GDScript) is left as it is.
+func _fullsim_tell_window(fsw: Vector3) -> void:
+	if not fullsim_window_call or _state.sim == null or not _state.sim.has_method("set_draw_window"):
+		return
+	var want := fsw if fsw.z >= 0.0 else Vector3(0.0, 0.0, -1.0)
+	if want == _fs_sim_win or (want.z < 0.0 and _fs_sim_win.z < 0.0):
+		return
+	_fs_sim_win = want
+	_state.sim.set_draw_window(want.x, want.y, want.z)
+
+
+## (--belt-fullsim, W4) The job's simulation cost a tick and its lanes + items to the lanes' cap governor,
+## with the telemetry line's figures once a second (asks per second by kind, the simulation's lines asleep).
+func _fullsim_heard(job: Job) -> void:
+	if lanes == null or not is_instance_valid(lanes) or not lanes.has_method("fullsim_heard") or int(lanes.sim_radius()) <= 0:
+		return
+	var sim_ms := (job.sim_usec / 1000.0 / float(job.ticks)) if job.ticks > 0 else -1.0
+	var figs := {}
+	var now := Time.get_ticks_msec()
+	if now - _fs_fig_msec >= 1000:
+		var secs := clampf((now - _fs_fig_msec) / 1000.0, 0.001, 1.0e6) if _fs_fig_msec > -1000000 else 1.0
+		_fs_fig_msec = now
+		var st: Dictionary = _state.sim.stats() if _state.sim.has_method("stats") else {}
+		var lines_n := int(st.get("lines", 0))
+		figs = {"loaded": _square.z, "lanes": job.lanes_n, "items": job.count, "lines": lines_n,
+			"asleep": float(st.get("asleep", 0)) / float(maxi(lines_n, 1)), "sim_ms": maxf(sim_ms, 0.0),
+			"job_ms": job.usec / 1000.0}
+		# (us_relink counts on: relinking's ms a second.)
+		var rl := int(stats.get("sim_relink_usec", 0))
+		figs["relink_ms"] = float(rl - int(_fs_prev.get("relink", rl))) / 1000.0 / secs
+		_fs_prev["relink"] = rl
+		for k: String in ["asked", "ask_view", "ask_lat", "ask_out", "ask_unknown", "ask_held"]:
+			var v := int(stats.get(k, 0))
+			figs["asks" if k == "asked" else k] = roundi(float(v - int(_fs_prev.get(k, v))) / secs)
+			_fs_prev[k] = v
+		# (W5a) The simulation's corrections inside / outside the window and its gated changes, this second.
+		if _state.sim.has_method("correction_stats"):
+			var cs: Dictionary = _state.sim.correction_stats(true)
+			var ci: Dictionary = cs.get("in", {})
+			var co: Dictionary = cs.get("out", {})
+			figs["corr"] = {"in_moved": int(ci.get("moved", 0)), "in_mean": float(ci.get("mean_tiles", 0.0)),
+				"in_most": float(ci.get("most_tiles", 0.0)), "out_moved": int(co.get("moved", 0)),
+				"out_mean": float(co.get("mean_tiles", 0.0)), "out_most": float(co.get("most_tiles", 0.0)),
+				"gated": int(cs.get("gated", 0)), "reemitted": int(cs.get("reemitted", 0)),
+				"lines_out": int(cs.get("lines_out", 0)), "items_out": int(cs.get("items_out", 0))}
+	lanes.fullsim_heard(sim_ms, job.lanes_n + job.count, now, figs)
+
+
+## (--belt-fullsim) Records are planned this far past the draw window (the shader cuts items at its edge).
+const FS_WINDOW_MARGIN := 2.0
+## (--belt-fullsim) The lattice's lanes never further than this from the window's centre: its mask (MASK
+## cells at CELLS a tile, 512 tiles) wraps, and the planned ground is grown by up to VIEW_KEEP, lanes reach 2.
+const FS_LAT_HALF_MAX := BeltLattice.MASK_TILE / 2.0 - VIEW_KEEP - 6.0
+
+
+## (--belt-fullsim) The draw window: the bridge's square's centre (bs fx, fy; the lanes' focus before it says)
+## and the lanes' draw window as half side, tiles; z < 0 while full-view is off.
+func fullsim_window() -> Vector3:
+	if lanes == null or not is_instance_valid(lanes) or not lanes.has_method("sim_radius") or int(lanes.sim_radius()) <= 0:
+		return Vector3(0.0, 0.0, -1.0)
+	var w := float(lanes.draw_window())
+	if _square.z >= 0.0:
+		return Vector3(_square.x, _square.y, w)
+	var f: Vector2 = lanes.focus
+	return Vector3(f.x, f.y, w)
+
+
+## The square handed to the far icons for `square` (bs fx, fy, fr): with full-view, cut to the draw window
+## (lanes past it are simulated but drawn as icons); else as it is.
+func handover_square(square: Vector3) -> Vector3:
+	var fsw := fullsim_window()
+	if fsw.z < 0.0 or square.z < 0.0:
+		return square
+	return Vector3(square.x, square.y, minf(square.z, fsw.z))
+
+
 func handle(msg: Dictionary) -> void:
+	if msg.get("t") == "hsw":
+		if not Job.verify_hand:
+			return
+		if _capture != null:
+			_capture_line(msg)
+		_inbox.append(msg)
+		return
 	if msg.get("t") == "ie":
 		# (--inserter-handoff: the hands' picks and puts, for the simulation; captured with the updates.)
 		if _capture != null:
@@ -4549,6 +6402,65 @@ func handle(msg: Dictionary) -> void:
 func belt_removed(unit: int, x: int, y: int) -> void:
 	if removed_now and unit > 0:
 		_removed[unit] = Vector2i(floori(x / 256.0), floori(y / 256.0))
+
+
+## (G4a, --belt-verify-hand) An inserter removed (`del`): forget cached geometry and drop from sim in next job.
+func inserter_removed(unit: int) -> void:
+	if unit > 0 and _hsw_ins_sent.has(unit):
+		_hsw_ins_sent.erase(unit)
+		_hsw_del.append(unit)
+
+
+func _hsw_prepend(inbox_msgs: Array) -> Array:
+	var out: Array = []
+	if not _hsw_del.is_empty():
+		for u: int in _hsw_del:
+			out.append({"t": "_hsw_del", "u": u})
+		_hsw_del.clear()
+	if not Job.verify_hand or world == null:
+		return out
+	for msg: Dictionary in inbox_msgs:
+		if msg.get("t") != "hsw":
+			continue
+		var list: Variant = msg.get("l")
+		if not (list is Array or list is PackedInt64Array):
+			continue
+		var deltas := int(msg.get("z", 0)) == 1
+		var unit := 0
+		var idx := 0
+		var sz := int(list.size())
+		while idx + 10 < sz:
+			unit = (unit + int(list[idx + 1])) if deltas else int(list[idx + 1])
+			idx += 11
+			if unit <= 0:
+				continue
+			var rec: Variant = world.entities.get(unit)
+			if rec == null:
+				continue
+			var proto: Variant = world.protos.entity(int(rec.proto_id)) if world.protos != null else null
+			var pname := str(proto.name) if proto != null else ""
+			var ep_v: Variant = eprops.get(int(rec.proto_id))
+			var x: Dictionary = (ep_v as Dictionary).get("x", {}) if ep_v is Dictionary else {}
+			var ip_v: Variant = x.get("ip")
+			var id_v: Variant = x.get("id")
+			var ip_vec := Vector2(float(ip_v[0]), float(ip_v[1])) if (ip_v is Array and ip_v.size() >= 2) else (Vector2(0.0, -2.0) if pname == "long-handed-inserter" else Vector2(0.0, -1.0))
+			var id_vec := Vector2(float(id_v[0]), float(id_v[1])) if (id_v is Array and id_v.size() >= 2) else (Vector2(0.0, 2.2) if pname == "long-handed-inserter" else Vector2(0.0, 1.2))
+			var yaw := -Wire.direction_yaw(int(rec.dir))
+			var ip_r := ip_vec.rotated(yaw)
+			var id_r := id_vec.rotated(yaw)
+			var fx: int = int(rec.fixed.x)
+			var fy: int = int(rec.fixed.y)
+			var px := fx + roundi(ip_r.x * 256.0)
+			var py := fy + roundi(ip_r.y * 256.0)
+			var dx := fx + roundi(id_r.x * 256.0)
+			var dy := fy + roundi(id_r.y * 256.0)
+			var mbs_default := 4 if pname == "stack-inserter" else 1
+			var bs := maxi(1, int(x.get("mbs", mbs_default)))
+			var sig := PackedInt64Array([px, py, dx, dy, bs])
+			if not _hsw_ins_sent.has(unit) or _hsw_ins_sent[unit] != sig:
+				_hsw_ins_sent[unit] = sig
+				out.append({"t": "_hsw_ins", "u": unit, "px": px, "py": py, "dx": dx, "dy": dy, "bs": bs})
+	return out
 
 
 ## (removed_now) A belt built (`add`) at x, y (1/256 tile): a belt removed on its tiles before the next job was
@@ -4709,18 +6621,29 @@ func _update_item_lods() -> void:
 
 
 func _process(delta: float) -> void:
+	if _truth != null:
+		_truth.process_start_usec = Time.get_ticks_usec()
 	var start := Time.get_ticks_usec()
+	_frame_usec += delta * 1000000.0
 	_clock.advance(delta)
 	var step := 0.0 if MomentHold.on else delta * _clock.rate  # a screenshot's moment: items stand still
+	_frame_ticks = delta * _clock.rate
 	if not _sync:
-		var want := clampf(_job_ticks * (margin_jobs + (handoff_margin if InserterArms.wants_handoff() else 0.0)) + 1.0, DRAW_MARGIN, margin_max)
-		if Job.ahead_auto and lead_lag > 0.0:
+		# (--belt-clock-margin=smooth) `want` from the jobs' slow estimate, not each job's lerp.
+		var jt := _cm.estimate(_job_ticks) if clock_margin_smooth else _job_ticks
+		var want := clampf(jt * (margin_jobs + (handoff_margin if InserterArms.wants_handoff() else 0.0)) + 1.0, DRAW_MARGIN, margin_max)
+		var roomy := Job.ahead_auto and lead_lag > 0.0
+		if roomy:
 			# (ahead_auto) Room for the job's lead: the newest update at least a job gap and AHEAD_MARGIN past
 			# where the job's result is drawn (fold = drawn + a job's ticks), so the stops and starts before the
 			# next job's drawn tick are known; at most lead_lag ticks more behind the game than before.
-			var room := 2.0 * _job_ticks + AHEAD_MARGIN + 1.0
+			var room := 2.0 * jt + AHEAD_MARGIN + 1.0
 			want = clampf(maxf(want, minf(room, want + lead_lag)), DRAW_MARGIN, margin_max)
-		_margin = move_toward(_margin, want, step * (0.5 if want > _margin else 0.05))
+		if clock_margin_smooth:
+			_margin = _cm.margin_next(_margin, want, step, not roomy)
+		else:
+			_margin = BeltClockMargin.margin_next_old(_margin, want, step, clock_smooth)
+	var prev_drawn := _drawn
 	if _clock.tick >= 0.0:
 		var drawn := _clock.tick - _clock.gap - _margin
 		var least := _drawn + MIN_PACE * step
@@ -4728,6 +6651,9 @@ func _process(delta: float) -> void:
 			drawn = least
 			_margin = _clock.tick - _clock.gap - drawn
 		_drawn = drawn
+		Job.sxp_drawn = drawn
+		var dt_ticks := (_drawn - prev_drawn) if (prev_drawn >= 0.0 and _drawn >= prev_drawn and _drawn - prev_drawn <= 10.0) else 0.0
+		BeltBlur.set_belt_tick_step(dt_ticks)
 	var prof_on := _prof_detail
 	var apply_usec := 0
 	if not _drops.is_empty():
@@ -4750,7 +6676,15 @@ func _process(delta: float) -> void:
 		_lod_active_count = -1
 		_mv.invalidate_all()
 		_rewrite = true
-	if _job_active() and _job_completed():
+	# (job lockstep, a replay) A job is applied on its due frame line, waited for there if it isn't done.
+	var lock_force := false
+	var lock_ready := true
+	if _lock_on and _job_active() and _job.lock_due >= 0:
+		lock_ready = _frame_line() >= _job.lock_due
+		if lock_ready:
+			_lock_block()
+			lock_force = true
+	if _job_active() and lock_ready and _job_completed():
 		var now := Time.get_ticks_usec()
 		if _job.done_usec == 0:
 			_job.done_usec = now
@@ -4759,7 +6693,11 @@ func _process(delta: float) -> void:
 			_job.drops = []
 			_job.drop_puts = []
 			_job.drop_cancels = PackedInt64Array()
-		if _job.has_brm or (removed_now and not _removed.is_empty()) or _drawn >= _job.fold_tick - FOLD_SLACK or now - _job.done_usec >= HOLD_USEC or _clock.tick < 0.0:
+		if not (_job.drop_flights.is_empty() and _job.drop_lands.is_empty()):
+			_drop_flights_heard(_job.drop_flights, _job.drop_lands)
+			_job.drop_flights = []
+			_job.drop_lands = []
+		if lock_force or (_job.lock_due < 0 and (_job.has_brm or (removed_now and not _removed.is_empty()) or _drawn >= _job.fold_tick - FOLD_SLACK or now - _job.done_usec >= HOLD_USEC or _clock.tick < 0.0)):
 			_wait()
 	if _held_job != null and (_held_job.has_brm or (removed_now and not _removed.is_empty()) or _drawn >= _held_job.fold_tick - FOLD_SLACK or _clock.tick < 0.0):
 		var held := _held_job
@@ -4774,7 +6712,7 @@ func _process(delta: float) -> void:
 		_dressed()
 	# A job when messages wait, a look was made, or the clock moved on (the simulation steps along).
 	var t_start := Time.get_ticks_usec() if prof_on else 0
-	if not _job_active() and _held_job == null and (not _inbox.is_empty() or _rewrite or (_state.data_tick >= 0 and _drawn >= 0.0)):
+	if not _job_active() and _held_job == null and (not _inbox.is_empty() or _rewrite or not _relook.is_empty() or (_state.data_tick >= 0 and _drawn >= 0.0)):
 		_start(delta)
 	if prof_on:
 		_prof_ema_add("start", float(Time.get_ticks_usec() - t_start) / 1000.0)
@@ -4811,6 +6749,14 @@ func _process(delta: float) -> void:
 		var vr: Rect2 = ViewPriority.ground_view_rect(cam, far_v, 4.0, -4.0, 16.0)
 		if vr.size.x > 0.0:
 			vrect = Vector4(vr.position.x, vr.position.y, vr.end.x, vr.end.y)
+	var fsw := fullsim_window()
+	if fsw.z >= 0.0:
+		# (--belt-fullsim) Items and lattice slots past the draw window are left out exactly at its edge,
+		# where the far icons start (hand_over gets the same square).
+		vrect = Vector4(maxf(vrect.x, fsw.x - fsw.z), maxf(vrect.y, fsw.y - fsw.z),
+			minf(vrect.z, fsw.x + fsw.z), minf(vrect.w, fsw.y + fsw.z))
+		if vrect.z < vrect.x or vrect.w < vrect.y:
+			vrect = Vector4(fsw.x, fsw.y, fsw.x, fsw.y)
 	if not vrect.is_equal_approx(_sent_view_rect):
 		_sent_view_rect = vrect
 		RenderingServer.global_shader_parameter_set("f3d_item_view_rect", vrect)
@@ -4824,6 +6770,9 @@ func _process(delta: float) -> void:
 		var t_mvp := Time.get_ticks_usec()
 		_mv.step(_drawn - _clock_base, _sent_view_rect, _cards, _lat_cards, _last_aabb, mv_on)
 		_prof("mv", t_mvp)
+	if _truth != null and _clock_base >= 0.0:
+		_truth.frame_step = step
+		_truth.frame(_drawn, _drawn - _clock_base, _sent_view_rect, _last_aabb, _cards, _lat_cards)
 	if prof_on:
 		_prof_ema_add("mv", float(Time.get_ticks_usec() - t_mv) / 1000.0)
 	var spent := Time.get_ticks_usec() - start
@@ -4894,7 +6843,10 @@ func _dressed() -> void:
 			_dressing.erase(item_id)
 			_known[item_id] = _look(item_id)
 			_known_ver += 1
-			_rewrite = true
+			if Job.relook_on:
+				_relook[item_id] = true
+			else:
+				_rewrite = true
 
 
 func _can_tight_cull() -> bool:
@@ -4935,10 +6887,18 @@ func _start(delta: float) -> void:
 			if msg.get("t") == "brm":
 				has_brm = true
 				break
-	job.msgs = _inbox
+	var hsw_msgs := _hsw_prepend(_inbox) if Job.verify_hand or not _hsw_del.is_empty() else []
+	if not hsw_msgs.is_empty():
+		hsw_msgs.append_array(_inbox)
+		job.msgs = hsw_msgs
+	else:
+		job.msgs = _inbox
 	_inbox = []
 	job.full = _rewrite
 	_rewrite = false
+	if not _relook.is_empty():
+		job.relook = _relook
+		_relook = {}
 	# (A4, --belt-draw-skip-same) The looks copied, and the far icons' chunks listed, only when they changed:
 	# a job only reads them, so the last copy serves (and the native records keep theirs).
 	if not skip_same or _known_sent != _known_ver or _known_copy == null:
@@ -4968,6 +6928,8 @@ func _start(delta: float) -> void:
 		else:
 			job.far_new = false
 		job.far_built = _far_copy
+		if Job.far_hold and not _kept_chunks.is_empty() and lanes.has_method("tiles_for"):
+			job.far_tiles = lanes.tiles_for(_kept_chunks)
 	else:
 		job.far_new = not skip_same or _far_copy != null or _far_ver != -2
 		_far_copy = null
@@ -4975,6 +6937,14 @@ func _start(delta: float) -> void:
 	var vr := _view_rect()
 	if vr.size.x > 0.0:
 		job.view = vr
+		job.view_all = false
+	var fsw := fullsim_window()
+	job.fs_window = fsw
+	_fullsim_tell_window(fsw)
+	if fsw.z >= 0.0 and job.view_all:
+		# (--belt-fullsim, no camera: tests, replays) The draw window is the view.
+		var fh := fsw.z + FS_WINDOW_MARGIN
+		job.view = Rect2(fsw.x - fh, fsw.y - fh, 2.0 * fh, 2.0 * fh)
 		job.view_all = false
 	var want_split := ItemCards.use_models and ItemCards.ItemModels.item_geom_lod and ItemCards.lod_mode == "distance" \
 		and ItemCards.lod_split and _cards.split_bands and _lat_cards.split_bands
@@ -5010,12 +6980,23 @@ func _start(delta: float) -> void:
 	var normal_dt := 0.0 if _sync else maxf(delta * _clock.rate, _job_ticks)
 	job.removed_now_on = removed_now
 	job.drop_glide_on = drop_glide
+	job.side_glide_on = side_glide
+	job.side_glide_quick_on = side_glide_quick
+	job.side_glide_len_v = side_glide_len
+	job.drop_sim_on = drop_sim and drop_show_now and _state.sim != null and _state.sim.has_method("take_uid_at")
+	job.zdrop_land_on = zdrop_land
 	job.has_brm = has_brm and removed_now
 	job.fold_tick = _drawn if job.has_brm else (_drawn + normal_dt)
 	job.lead = clampf(normal_dt + 1.0, 2.0, lead_max)
 	if _drawn < 0.0:
 		job.fold_tick = -1.0
 	job.started_usec = Time.get_ticks_usec()
+	if _jobs_rec != null or _lock_on:
+		job.start_line = _frame_line()
+		if _lock_on and job.start_line >= 0:
+			var li := _lock_index(job.start_line)
+			job.lock_due = job.start_line + _lock_lags[li]
+			job.lock_took = _lock_tooks[li]
 	_job = job
 	if _sync:
 		job.run()
@@ -5033,7 +7014,7 @@ func _start(delta: float) -> void:
 		_worker_mutex.unlock()
 		_worker_sem.post()
 	else:
-		_task = WorkerThreadPool.add_task(job.run, job_high, "belt items")
+		_task = RtMarks.add_task(job.run, job_high, "belt items")
 
 
 ## (view) The ground rectangle (x, z tiles) the camera sees: its four corner rays meeting the items'
@@ -5066,7 +7047,7 @@ func _view_rect() -> Rect2:
 			r = r.expand(Vector2(hit.x, hit.z))
 	if view_lead:
 		# (view_lead) The camera's ground speed, smoothed over the jobs; the view joined with itself that far on.
-		var now := Time.get_ticks_usec()
+		var now := int(_frame_usec) if _lock_on else Time.get_ticks_usec()  # (job lockstep: the frames' clock)
 		var at := Vector2(o.x, o.z)
 		var gone_s := (now - _lead_usec) / 1.0e6
 		if _lead_usec > 0 and gone_s > 0.0 and gone_s < 2.0:
@@ -5079,6 +7060,12 @@ func _view_rect() -> Rect2:
 		var shift := (_lead_vel * ahead).limit_length(VIEW_LEAD_MAX)
 		if shift.length() > 0.5:
 			r = r.merge(Rect2(r.position + shift, r.size))
+	var fsw := fullsim_window()
+	if fsw.z >= 0.0:
+		# (--belt-fullsim) Cut to the draw window: the lanes past it are simulated, drawn as far icons.
+		var fh := fsw.z + FS_WINDOW_MARGIN
+		var fcut := r.intersection(Rect2(fsw.x - fh, fsw.y - fh, 2.0 * fh, 2.0 * fh))
+		return fcut if fcut.has_area() else Rect2(r.get_center(), Vector2(0.01, 0.01))
 	if view_ground and _square.z >= 0.0:
 		# (view_ground) Cut to the simulated square: the loaded edge, or the client's belt item distance
 		# while the square still loads out to it, with the records' margin.
@@ -5095,6 +7082,8 @@ func _view_rect() -> Rect2:
 
 func _apply(job: Job) -> void:
 	var t_apply := Time.get_ticks_usec()
+	if _truth != null:
+		_truth.applied(_state.sim, _drawn)
 	_upload(job.pages)
 	_clock_base = job.clock_base
 	if Job.dump_apply != null and job.dump_no >= 0:
@@ -5118,6 +7107,8 @@ func _apply(job: Job) -> void:
 	for w: Array in job.written:
 		_cards.put_records(int(w[0]), int(w[1]), int(w[2]), int(w[3]), aabb)
 		_mv.set_rec_kind(int(w[0]), int(w[1]), int(w[2]), int(w[3]))
+		if _truth != null:
+			_truth.rec_kind(int(w[0]), int(w[1]), int(w[2]), int(w[3]))
 	if sq != _square:
 		_cards.set_bounds(aabb)
 		_lat_cards.set_bounds(aabb)
@@ -5135,7 +7126,12 @@ func _apply(job: Job) -> void:
 			_dressing[item_id] = true
 	_prof("prepare", t1)
 	t1 = Time.get_ticks_usec()
-	_rewrite = _rewrite or not job.unknown.is_empty()
+	# (relook) A kind first seen is unknown to the job's kinds already: only it is written when its look comes.
+	if Job.relook_on:
+		for item_id in job.unknown:
+			_relook[item_id] = true
+	else:
+		_rewrite = _rewrite or not job.unknown.is_empty()
 	_count = job.count
 	_square = job.square
 	if lanes != null and is_instance_valid(lanes):
@@ -5144,16 +7140,28 @@ func _apply(job: Job) -> void:
 			unknown_items[ItemCards.item_of(int(key))] = true
 		# (skip_same: the same square, held chunks and kinds as last time set every icon material's
 		# parameters to what they are.)
-		var ho := [job.square, job.held_chunks, unknown_items.keys()]
+		_kept_chunks = job.kept_chunks
+		if not job.far_snap.is_empty() and lanes.has_method("take_snapshots"):
+			var ts := Time.get_ticks_usec()
+			lanes.take_snapshots(job.far_snap)
+			_prof("ho_snap", ts)
+		var base_sq := job.handover_sq if Job.walk_handover and job.handover_sq.z >= -0.5 else job.square
+		var ho := [handover_square(base_sq), job.held_chunks, unknown_items.keys()]
 		if not skip_same or ho != _ho_last:
 			_ho_last = ho
-			lanes.hand_over(job.square, job.held_chunks, ho[2])
+			var th := Time.get_ticks_usec()
+			lanes.hand_over(ho[0], job.held_chunks, ho[2])
+			_prof("ho_hand", th)
 		if lanes.has_method("set_near_3d_exhausted"):
 			lanes.set_near_3d_exhausted(job.cap_exhausted)
 	_prof("handover", t1)
 	_positions = job.positions
 	if not (job.drops.is_empty() and job.drop_puts.is_empty() and job.drop_cancels.is_empty()):
 		_drops_heard(job.drops, job.drop_puts, job.drop_cancels)
+	if not (job.drop_flights.is_empty() and job.drop_lands.is_empty()):
+		_drop_flights_heard(job.drop_flights, job.drop_lands)
+		job.drop_flights = []
+		job.drop_lands = []
 	if not job.hands.is_empty():
 		_hands.append_array(job.hands)
 		if _hands.size() > 4096:
@@ -5168,6 +7176,8 @@ func _apply(job: Job) -> void:
 		else:
 			_paths.update(job.paths)
 		_mv.update_paths(job.paths)
+		if _truth != null:
+			_truth.paths(job.paths)
 	_prof("paths", t1)
 	if not job.resend.is_empty():
 		stats["asked"] += job.resend.size()
@@ -5175,7 +7185,27 @@ func _apply(job: Job) -> void:
 		for i in range(0, job.resend.size(), 512):
 			if bridge != null:
 				bridge.send({"t": "bre", "l": job.resend.slice(i, i + 512)})
+	if not job.gre.is_empty():
+		var bridge2 := get_node_or_null("/root/Bridge")
+		for i in range(0, job.gre.size(), BeltGroups.GRE_MAX):
+			if bridge2 != null:
+				bridge2.send({"t": "gre", "l": Array(job.gre.slice(i, i + BeltGroups.GRE_MAX))})
+	if not job.gru.is_empty():
+		var bridge3 := get_node_or_null("/root/Bridge")
+		for i in range(0, job.gru.size(), BeltGroups.GRE_MAX):
+			if bridge3 != null:
+				bridge3.send({"t": "gre", "l": Array(job.gru.slice(i, i + BeltGroups.GRE_MAX)), "u": 1})
 	stats["jobs"] += 1
+	if BeltVerifyStats.on:  # (--belt-verify-hud) this job's figures; read.replaced and read.asked are corrections
+		BeltVerifyStats.add("read.changes", job.changes)
+		BeltVerifyStats.add("read.renewed", job.renewed)
+		BeltVerifyStats.add("read.coalesced", job.coalesced)
+		BeltVerifyStats.add("read.replaced", job.replaced_n)
+		BeltVerifyStats.add("read.removed_lanes", job.removed_lanes_n)
+		BeltVerifyStats.add("read.removed_items", job.removed_items_n)
+		BeltVerifyStats.add("read.asked", job.resend.size())
+		BeltVerifyStats.add("read.ie", job.ie_n)
+		push_verify_sim_stats(_state.sim, _state.groups)
 	stats["worker_usec"] += job.usec
 	stats["sim_usec"] += job.sim_usec
 	stats["handle_usec"] = int(stats.get("handle_usec", 0)) + job.handle_usec
@@ -5216,6 +7246,7 @@ func _apply(job: Job) -> void:
 	stats["lat_lanes"] = job.lat_lanes_n
 	stats["lat_slots"] = _state.lattice.slots_n
 	stats["items"] = job.count
+	_fullsim_heard(job)
 	_lat_slots = _state.lattice.slots_n
 	_has_applied = true
 	if _active_item_count() != _lod_active_count:
@@ -5224,7 +7255,25 @@ func _apply(job: Job) -> void:
 	_bench_jobs += 1
 	if not _sync:
 		var took := ((job.done_usec if job.done_usec > 0 else Time.get_ticks_usec()) - job.started_usec) / 1000000.0 * _clock.rate
-		_job_ticks = took if took > _job_ticks else lerpf(_job_ticks, took, 0.1)
+		if job.lock_took >= 0.0:
+			took = job.lock_took  # (job lockstep, a replay: the recorded job's)
+		if _jobs_rec != null and job.start_line >= 0:
+			_jobs_rec.store_line("%d %d %.6f" % [job.start_line, _frame_line(), took])
+			if Engine.get_process_frames() % 60 == 0:
+				_jobs_rec.flush()
+		if clock_smooth:
+			var capped := minf(took, maxf(_job_ticks * 2.0, 6.0))
+			_job_ticks = lerpf(_job_ticks, capped, 0.25 if capped > _job_ticks else 0.05)
+		else:
+			_job_ticks = took if took > _job_ticks else lerpf(_job_ticks, took, 0.1)
+		if clock_margin_smooth:
+			# (smooth) The estimate takes the job's own time, where run() ended on its thread, plus at most a frame
+			# till one sees it (so never under the time until applied, but not counted in whole frames);
+			# _job_ticks (the fold and lead) keeps the time until applied.
+			var took_fin := took
+			if job.lock_took < 0.0 and job.fin_usec > 0:
+				took_fin = minf(took, (job.fin_usec - job.started_usec) / 1000000.0 * _clock.rate + _frame_ticks)
+			_cm.add_took(took_fin, Time.get_ticks_usec())
 	if debug_tap.is_valid():
 		debug_tap.call(job)
 
@@ -5244,9 +7293,13 @@ func _apply_lattice(job: Job, aabb: AABB) -> void:
 			for e: Array in list:
 				_lat_records.update_layer(e[1], int(e[0]))
 		_mv.update_lat_pages(job.lat_pages)
+		if _truth != null:
+			_truth.lat_pages(job.lat_pages)
 	for w: Array in job.lat_written:
 		_lat_cards.put_records(int(w[0]), int(w[1]), int(w[2]), int(w[3]), aabb)
 		_mv.set_lat_kind(int(w[0]), int(w[1]), int(w[2]), int(w[3]))
+		if _truth != null:
+			_truth.lat_kind(int(w[0]), int(w[1]), int(w[2]), int(w[3]))
 	var mtiles: Array = job.lat_mask_tiles
 	if not mtiles.is_empty():
 		if _lat_mask_tiles.size() != BeltLattice.MASK_TILES:
@@ -5264,10 +7317,14 @@ func _apply_lattice(job: Job, aabb: AABB) -> void:
 	var on := 1.0 if job.lat_lanes > 0 and _lat_mask != null else 0.0
 	if not mtiles.is_empty():
 		_mv.update_mask(mtiles, on > 0.5)
+		if _truth != null:
+			_truth.mask(mtiles, on > 0.5)
 	if not skip_same or on != _lat_on_set:
 		_lat_on_set = on
 		RenderingServer.global_shader_parameter_set("f3d_belt_lattice_on", on)
 		_mv.set_mask_on(on > 0.5)
+		if _truth != null:
+			_truth.mask_on(on > 0.5)
 
 
 func _upload(p: Dictionary) -> void:
@@ -5275,6 +7332,8 @@ func _upload(p: Dictionary) -> void:
 	if list.is_empty():
 		return
 	_mv.update_rec_pages(p)
+	if _truth != null:
+		_truth.rec_pages(p)
 	var t0 := Time.get_ticks_usec()
 	if bool(p.get("all", false)) or _records == null:
 		var images: Array[Image] = []

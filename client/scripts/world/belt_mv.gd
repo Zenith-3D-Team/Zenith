@@ -33,6 +33,9 @@ const MIN_POOL_THREADS := 3
 ## (perf-w3-belts, native evaluator only) A page update re-evaluates only the slots reading a touched page,
 ## not the whole kind (`--belt-mv-page-dirty=off`: whole kinds, as before).
 static var page_dirty := Switches.on("--belt-mv-page-dirty")
+## (--belt-mv-dirty-range, default off) In page-dirty mode, scan only touched page ranges (plus pile copies
+## pointing to touched pages and moving slots) instead of scanning 0..nw-1 slots.
+static var dirty_range := Switches.on("--belt-mv-dirty-range", false)
 ## Motion-vector buffers sized to the kind's items, not its records' capacity: fewer bytes to the renderer
 ## a frame (`--belt-mv-tight-cap=off`: the capacity, as before).
 static var tight_cap := Switches.on("--belt-mv-tight-cap")
@@ -59,6 +62,19 @@ static func _max_band_arg() -> int:
 
 static func handles_kind(item_id: int) -> bool:
 	return ItemCards.band_of(item_id) <= max_band
+
+
+## (belt_truth_log.gd) This evaluator's own band cap: -1 the shared max_band (--temporal-mv-bands), 2 every band
+## (the truth log evaluates what every kind draws, not only the motion vectors' kinds).
+var band_cap := -1
+
+
+func _mb() -> int:
+	return band_cap if band_cap >= 0 else max_band
+
+
+func _handles(item_id: int) -> bool:
+	return ItemCards.band_of(item_id) <= _mb()
 
 
 class KindState:
@@ -129,6 +145,7 @@ var native_puts := 0
 func _init(allow_native := true) -> void:
 	if allow_native and use_native and NativeLibrary.ensure() and ClassDB.class_exists(&"BeltMvNative"):
 		_native = ClassDB.instantiate(&"BeltMvNative")
+		ItemCards.apply_max_yaw(_native)
 		if _native.has_method(&"set_threads"):
 			_native.call("set_threads", threads_for(pool_threads()))
 		if _native.has_method(&"set_page_dirty"):
@@ -136,6 +153,8 @@ func _init(allow_native := true) -> void:
 			_native.call("set_tight_cap", tight_cap)
 			_native.call("set_native_put", native_put)
 			_has_put = true
+		if _native.has_method(&"set_dirty_range"):
+			_native.call("set_dirty_range", dirty_range)
 
 
 ## The engine's worker pool threads this run: threading/worker_pool/max_threads as started (-1 = every core),
@@ -300,12 +319,12 @@ func _update_pages(p: Dictionary, pages: Array[PackedFloat32Array], kinds: Dicti
 	if all or per_page <= 0:
 		for ks_v in kinds.values():
 			var ks := ks_v as KindState
-			if handles_kind(ks.item_id):
+			if _handles(ks.item_id):
 				ks.dirty = true
 		return
 	for ks_v in kinds.values():
 		var ks := ks_v as KindState
-		if not handles_kind(ks.item_id):
+		if not _handles(ks.item_id):
 			continue
 		if ks.base < 0 or ks.n <= 0:
 			ks.dirty = true
@@ -404,7 +423,7 @@ func _set_kind(kinds: Dictionary, item_id: int, base: int, n: int, cap: int, is_
 		ks.n = n
 		ks.cap = cap
 		ks.dirty = true
-	if ks.inst_cap != inst_cap and handles_kind(item_id):
+	if ks.inst_cap != inst_cap and _handles(item_id):
 		var old_cap := ks.inst_cap
 		ks.inst_cap = inst_cap
 		ks.buf.resize(inst_cap * STRIDE)
@@ -439,11 +458,11 @@ func step(clock: float, vrect: Vector4, cards: Node, lat_cards: Node, bounds: AA
 	if not _was_active:
 		_was_active = true
 		invalidate_all()
-	if _last_max_band != max_band:
-		_last_max_band = max_band
+	if _last_max_band != _mb():
+		_last_max_band = _mb()
 		_clear_sync_cache()
 		if _native != null:
-			_native.call("set_max_band", max_band)
+			_native.call("set_max_band", _mb())
 	var cid := cards_ic.get_instance_id() if cards_ic != null else 0
 	var cep := cards_ic.epoch if cards_ic != null else -1
 	if cid != _last_cards_id or cep != _last_cards_epoch:
@@ -474,7 +493,7 @@ func step(clock: float, vrect: Vector4, cards: Node, lat_cards: Node, bounds: AA
 	if _native != null:
 		for kid_v in _lat_known_ids.keys():
 			var kid := int(kid_v)
-			if not handles_kind(kid):
+			if not _handles(kid):
 				continue
 			var want_vars := _lat_variants_for(lat_ic, kid)
 			if int(_lat_known_ids[kid_v]) != want_vars:
@@ -527,7 +546,7 @@ func step(clock: float, vrect: Vector4, cards: Node, lat_cards: Node, bounds: AA
 		var ks := ks_v as KindState
 		if ks.base < 0:
 			continue
-		if not handles_kind(ks.item_id):
+		if not _handles(ks.item_id):
 			if ks.has_written and not ks.on_records:
 				ks.on_records = true
 				ks.dirty = true
@@ -544,7 +563,7 @@ func step(clock: float, vrect: Vector4, cards: Node, lat_cards: Node, bounds: AA
 		var ks := ks_v as KindState
 		if ks.base < 0:
 			continue
-		if not handles_kind(ks.item_id):
+		if not _handles(ks.item_id):
 			if ks.has_written and not ks.on_records:
 				ks.on_records = true
 				ks.dirty = true
@@ -1014,7 +1033,7 @@ func _eval_lat_slot(ks: KindState, s: int, clock: float) -> int:
 			var who := roundi(base_cx)
 			var run := roundi(base_cy)
 			var lh := ItemCards._lattice_hash(who, run)
-			var turn := (float(lh % 2001) / 1000.0 - 1.0) * ItemCards.MAX_YAW + ItemCards.PILE_TURN * float(pile_k)
+			var turn := (float(lh % 2001) / 1000.0 - 1.0) * ItemCards.max_yaw + ItemCards.PILE_TURN * float(pile_k)
 			cx = cos(turn)
 			cy = sin(turn)
 			if variants > 1:
@@ -1059,7 +1078,7 @@ func _eval_lat_slot(ks: KindState, s: int, clock: float) -> int:
 		var who := roundi(base_cx) + slid
 		var run := roundi(base_cy)
 		var lh := ItemCards._lattice_hash(who, run)
-		var turn := (float(lh % 2001) / 1000.0 - 1.0) * ItemCards.MAX_YAW + ItemCards.PILE_TURN * float(pile_k)
+		var turn := (float(lh % 2001) / 1000.0 - 1.0) * ItemCards.max_yaw + ItemCards.PILE_TURN * float(pile_k)
 		cx = cos(turn)
 		cy = sin(turn)
 		if variants > 1:
@@ -1095,7 +1114,7 @@ func _eval_lat_slot(ks: KindState, s: int, clock: float) -> int:
 		var who_p := roundi(base_cx) + next_slid
 		var run_p := roundi(base_cy)
 		var lh_p := ItemCards._lattice_hash(who_p, run_p)
-		var turn_p := (float(lh_p % 2001) / 1000.0 - 1.0) * ItemCards.MAX_YAW + ItemCards.PILE_TURN * float(pile_k)
+		var turn_p := (float(lh_p % 2001) / 1000.0 - 1.0) * ItemCards.max_yaw + ItemCards.PILE_TURN * float(pile_k)
 		cx_p = cos(turn_p)
 		cy_p = sin(turn_p)
 		if variants > 1:

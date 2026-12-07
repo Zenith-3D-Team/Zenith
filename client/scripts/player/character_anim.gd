@@ -66,6 +66,8 @@ var footfalls := 0
 ## there the beat comes as that foot lifts, the stance played backwards (_leg), a moment after it
 ## came down, and still names the foot that last landed.
 var right_foot := true
+## Set true on the frame the pickaxe swing crosses MINE_STRIKE (end of downward strike).
+var mine_strike_hit := false
 var _mine_clock := 0.0
 var _combat := 0.0
 var _fall := 0.0
@@ -127,9 +129,14 @@ func step(pose: CharacterPose, delta: float, distance: float) -> void:
 	_blend("ready", 1.0 if _combat > 0.0 and not aiming and not mining and not dead else 0.0, k)
 	_twist = lerp_angle(_twist, clampf(aim_twist, -MAX_TWIST, MAX_TWIST) if aiming else 0.0, k)
 	if _w["mine"] > 0.01:
+		var prev_u := fposmod(_mine_clock / MINE_LOOP, 1.0)
 		_mine_clock += delta
+		var next_u := fposmod(_mine_clock / MINE_LOOP, 1.0)
+		if prev_u < MINE_STRIKE and (next_u >= MINE_STRIKE or next_u < prev_u):
+			mine_strike_hit = true
 	else:
 		_mine_clock = MINE_LOOP * 0.35  # start the next swing from the backswing
+		mine_strike_hit = false
 	_fall = move_toward(_fall, 1.0 if dead else 0.0, delta / FALL_SECONDS if dead else delta * 2.0)
 	_recoil = maxf(0.0, _recoil - delta * 12.0)
 	if firing and not _kicked and fmod(_t, 0.25) < delta:

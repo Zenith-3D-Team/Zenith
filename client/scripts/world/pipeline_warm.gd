@@ -22,6 +22,7 @@ extends RefCounted
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
 
 const HOLD_MSEC := 300
 const WARM_FRAMES := 3
@@ -229,7 +230,9 @@ static func poll() -> bool:
 	if enabled and (ModelLods.level_generation != _extras_gen) and Time.get_ticks_msec() - _extras_msec >= EXTRAS_MSEC:
 		_extras_gen = ModelLods.level_generation
 		_extras_msec = Time.get_ticks_msec()
+		var t_px := Time.get_ticks_usec()
 		_warm_extras()
+		Probing.add("pw_extras", t_px)
 	var asked := 0
 	while not _preload.is_empty() and asked < 32 and ModelLibrary.pending_count() < ModelLibrary.load_jobs + 2:
 		var pre_name: String = _preload.pop_back()
@@ -237,7 +240,9 @@ static func poll() -> bool:
 		_preload_warm.append(pre_name)
 		asked += 1
 	if enabled and _root != null and is_instance_valid(_root) and not _preload_warm.is_empty():
+		var t_pp := Time.get_ticks_usec()
 		_warm_preloaded()
+		Probing.add("pw_preloaded", t_pp)
 	if Time.get_ticks_msec() - _saved_msec > SAVE_EVERY_MSEC:
 		flush()
 	if changed:

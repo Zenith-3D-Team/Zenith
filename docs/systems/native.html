@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Native C++ library</title>
+<meta name="zenith-doc" content="group=Overview; order=5; summary=The C++ library in client/native/belt_sim: each class, the GDScript twin it mirrors, its switch-off flag, how parity is tested and how the DLL is built.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:640px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0}
+.card dl{margin:0;display:grid;grid-template-columns:max-content 1fr;gap:4px 12px}.card dt{color:var(--muted)}.card dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+select,input[type=text]{min-height:32px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:14px}
+label{font-size:14px}tbody tr{cursor:pointer}tbody tr.sel{background:var(--code)}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Native C++ library</h1>
+<p class="lead">The client is written in GDScript, which is easy to change but slow for work done thousands of times a frame. The hot parts are therefore written a second time in C++, in one library, and the GDScript original stays as a twin that can be switched back on.</p>
+
+<h2>What it does and why</h2>
+<p>The library lives in <code>client/native/belt_sim/</code> (the folder keeps the name of its first class). It is a Godot <em>GDExtension</em>: a DLL that adds classes to the engine. <code>register_types.cpp</code> registers 25 of them (counted from its <code>GDREGISTER_CLASS</code> lines). Where a class exists, the client uses it; where the library is missing or its switch is off, the GDScript twin does the same job, only slower. The owner's rule is that hot client and add-on code goes into the native library where it can, with GDScript kept as the switch-off fallback.</p>
+<p>Two things make this safe. Each class has a <strong>parity test</strong> that runs both versions on the same input and demands the same answer. And the build avoids fused multiply-add on non-MSVC compilers (<code>-ffp-contract=off</code> in <code>SConstruct</code>) so the floating point results match GDScript's.</p>
+
+<h2>Diagram: which path runs</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 860 250" role="img" aria-label="Start up loads the native library; each system picks native or GDScript">
+<rect class="box a" x="10" y="20" width="200" height="70" rx="8"/><text x="22" y="44" font-weight="700">native_library.gd</text><text class="m" x="22" y="62">ensure(): loads the .gdextension</text><text class="m" x="22" y="78">once, on the main thread</text>
+<rect class="box b" x="260" y="20" width="250" height="70" rx="8"/><text x="272" y="44" font-weight="700">native/belt_sim.gdextension</text><text class="m" x="272" y="62">windows + linux library entries</text><text class="m" x="272" y="78">native/bin/belt_sim.windows...dll</text>
+<rect class="box" x="560" y="20" width="290" height="70" rx="8"/><text x="572" y="44" font-weight="700">ClassDB (Godot)</text><text class="m" x="572" y="62">class_exists("BeltSimNative") ...</text><text class="m" x="572" y="78">the 25 registered classes</text>
+<path class="ar" d="M210 55 H260"/><path class="ar" d="M510 55 H560"/>
+<rect class="box" x="10" y="130" width="250" height="90" rx="8"/><text x="22" y="154" font-weight="700">GDScript caller</text><text class="m" x="22" y="172">e.g. belt_items.gd, inserter_arms.gd</text><text class="m" x="22" y="190">asks: class there AND switch on?</text>
+<rect class="box a" x="330" y="130" width="230" height="40" rx="8"/><text x="342" y="155">yes: C++ class (fast)</text>
+<rect class="box" x="330" y="180" width="230" height="40" rx="8"/><text x="342" y="205">no: GDScript twin (same answers)</text>
+<path class="ar" d="M260 160 H330"/><path class="ar" d="M260 190 H330"/>
+<rect class="box" x="610" y="130" width="240" height="90" rx="8"/><text x="622" y="154" font-weight="700">Parity tests</text><text class="m" x="622" y="172">client/tests/*_native_test.gd</text><text class="m" x="622" y="190">both paths, same input, compare</text>
+<path class="ar" stroke-dasharray="4 3" d="M560 150 H610"/><path class="ar" stroke-dasharray="4 3" d="M560 200 L610 190"/>
+</svg>
+<figcaption>The library is loaded by <code>native_library.gd</code>, not by Godot at start-up, so a platform without a library logs no errors.</figcaption>
+</figure>
+
+<h2>Interactive: classes by system</h2>
+<p>Filter by system or type a word; tap a row for its twin, switch, test and the gain recorded in <code>STATUS.md</code>. Gains are headless measurements quoted from there, for the case named; a dash means no figure was found.</p>
+<div class="fig">
+<div class="controls"><label>System <select id="sys"></select></label><label>Search <input type="text" id="q" placeholder="class, file or switch"></label><span class="stat" id="count"></span></div>
+<div class="tablewrap"><table id="tbl"><thead><tr><th>Class</th><th>System</th><th>GDScript twin</th><th>Switch off</th></tr></thead><tbody></tbody></table></div>
+<div class="card" id="det" aria-live="polite">Select a class.</div>
+</div>
+<h3>Try it: does this class run?</h3>
+<div class="fig">
+<div class="controls"><label><input type="checkbox" id="lib" checked> library present on this platform</label><label><input type="checkbox" id="sw" checked> switch on (default)</label></div>
+<div class="stat" id="res"></div>
+</div>
+
+<h2>Why it is built this way</h2>
+<ul>
+<li><b>Speed on the main thread.</b> GDScript runs a frame's work on one thread; the same loop in C++ is several times cheaper (see the gains) and some classes also run on worker threads (<code>JobPoolNative</code>, <code>FarGatherNative</code>, belt motion vectors).</li>
+<li><b>A fallback that stays honest.</b> A twin that is never run rots, so the parity tests run both. A switch such as <code>--belt-sim-native=off</code> returns to the old path in one start.</li>
+<li><b>Portability.</b> CI builds the C++ with GCC on Linux; <code>tools/native_portability_check.py</code> flags MSVC-only code by pattern, and <code>tools/native_strict_check.py</code> is run by hand on Windows (both listed in <code>docs/REPO-MAP.md</code>).</li>
+</ul>
+
+<h2>How the library is built</h2>
+<ol>
+<li><code>client\native\belt_sim\build.bat</code> finds Visual Studio with <code>vswhere</code>, runs <code>vcvars64.bat</code>, picks Python (the main checkout's <code>.venv</code> first) and calls SCons (<code>scons target=template_release</code>).</li>
+<li><code>SConstruct</code> compiles every <code>src/*.cpp</code> against godot-cpp (4.5 branch, in git-ignored <code>client/native/godot-cpp</code>, about 6.5 GB built, so worktrees share one copy through <code>godot_cpp=&lt;dir&gt;</code>).</li>
+<li>Windows flags: <code>/O2 /Oi /GL</code> with <code>/LTCG</code>; <code>/d1trimfile</code> cuts build folders out of <code>__FILE__</code> so the shipped DLL carries no machine path; <code>ws2_32</code> is linked for <code>UdpSocketNative</code>.</li>
+<li>Output: <code>client/native/bin/belt_sim.windows.template_release.x86_64.dll</code> (Linux: a <code>libbelt_sim.linux.template_release.x86_64.so</code>, named in the <code>.gdextension</code>). <code>tools/release/package.py</code> puts the library beside the game in a download. After C++ edits it must be rebuilt, and a running game holds the DLL locked.</li>
+</ol>
+
+<h2>Switches and key numbers</h2>
+<p>Each class's switch is in the table (the usual form is <code>--&lt;name&gt;=off</code> for the GDScript path). Others: <code>--terrain-threads=&lt;n&gt;</code> (threads of the native hills; default the cores less 2, at least 1, at most 8), <code>--udp-rcvbuf=&lt;bytes&gt;</code> (8 MB), <code>--udp-io-priority=high|normal</code>. Full list: <code>docs/SWITCHES.md</code>.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Nearly all gains are <strong>headless</strong> numbers from synthetic or replayed bases; <code>STATUS.md</code> marks many as not yet seen in a window.</li>
+<li><code>ChunkWalkNative</code> is used only by the off-thread first build, which is off by default in the code (<code>chunk_view.gd</code>: <code>Switches.on("--build-walk-worker", false)</code>), waiting for its review fixes; <code>--build-walk-worker=on</code> turns it on.</li>
+<li><code>addon_api.gd</code> names a <code>BiterAnimNative</code> that is not registered in <code>register_types.cpp</code>; enemy animation stays in GDScript.</li>
+<li>A separate extension, <code>client/native/upscalers</code>, holds the FSR/DLSS support; it is not part of this library.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/native/belt_sim/src/register_types.cpp</code> - the 25 classes; one <code>.cpp</code>/<code>.h</code> pair each (some share headers).</li>
+<li><code>client/native/belt_sim/SConstruct</code>, <code>build.bat</code> - the build.</li>
+<li><code>client/scripts/native_library.gd</code> - runtime loading.</li>
+<li><code>client/tests/*_native_test.gd</code> - the parity tests, run through <code>tools/check.py</code>.</li>
+<li>See the pages "Belt simulation", "Drawing belt items", "Inserters", "Levels of detail", "Add-ons" and "Testing and tools".</li>
+</ul>
+</main>
+<script>
+const R=[
+["BeltSimNative","Belts","world/belt_sim.gd","--belt-sim-native=off","belt_sim_native_test.gd: step for step on a recording and random worlds with edits","-","Factorio's belt rules, run by the client."],
+["BeltDrawNative","Belts","a GDScript job in world/belt_items.gd","--belt-draw-native=off","tools/belt_draw_diff.py (both paths agree)","-","Turns the simulation's changes into GPU records."],
+["BeltLatticeNative","Belts","world/belt_lattice.gd","--belt-draw-lattice-native=off","belt_lattice_unison_test.gd, belt_bends_test.gd","-","Packed-lane lattice drawing."],
+["BeltItemsNative","Belts","world/item_cards.gd (per-frame MultiMesh hand-over)","--native-belt-items=off","belt_items_native_test.gd","-","Hands item buffers to the renderer."],
+["BeltMvNative","Belts","world/belt_mv.gd","--belt-mv-native=off","belt-item tests with motion vectors","native evaluation 1.80 -> 0.53 ms with threads (headless bench)","Motion vectors for moving items under TAA / FSR 2.2."],
+["MoversNative","Movers","world/mover_records.gd, movers.gd","--native-movers=off","movers_native_test.gd, rail_height_native_test.gd","60 trains' rail heights 1.11 -> 0.42 ms (headless)","Mover transforms and rail heights."],
+["InserterArmsNative","Inserters","world/inserter_arms.gd","--native-inserters=off","inserter_arms_native_test.gd","a busy chunk's resting arms 2.8 -> 0.39 ms (headless)","Arm transforms and the resting-arm index."],
+["InserterSwingNative","Inserters","world/inserter_swing.gd","--native-inserter-swing=off","inserter_swing_native_test.gd","-","Swing plans between two hand samples."],
+["InserterPoseNative","Inserters","pose code in world/inserter_arms.gd","--native-inserter-pose=off, --native-inserter-loop=off","inserter_pose_native_test.gd, inserter_loop_native_test.gd","arms _process 8.2 -> 4.2 ms at 250 arms; loop 2.3 -> 1.2 ms at 300 (headless)","Per-arm samples, events and pose."],
+["InserterIngestNative","Inserters","ih/ie handling in inserter_arms.gd","--native-inserter-ingest=off (and -ingest2)","inserter_ingest_native_test.gd","an ih of 300 hands 0.72 -> 0.10 ms (headless)","Applies hands and events straight into the pose class."],
+["WireDecodeNative","Network","net/wire_decode.gd","--native-decode=off, --native-lod-decode=off","wire_decode_native_test.gd, lod_decode_native_test.gd","a res-2 lod message on the main thread 40.6 -> 4.8 us (headless)","Unpacks binary frames."],
+["UdpSocketNative","Network","Godot's PacketPeerUDP","--udp-socket=godot","udp_burst_test.gd (needs an external sender)","live: 128 of 3,897 datagrams lost -> 0 of 4,085 (one run each)","Socket with an 8 MB receive buffer."],
+["JobPoolNative","Streaming","Godot's WorkerThreadPool","--job-pool=off","-","-","Zenith's own job threads, a near lane before a far one."],
+["ChunkBuildNative","World","loops in world/chunk_view.gd (_walk_rec)","--native-chunk-build=off, --native-collect=off, --walk-shape=off","chunk_build_native_test.gd","6.4 -> 1.9 us a cached record (headless)","Collects a chunk's rows for the build."],
+["ChunkWalkNative","World","the main-thread walk in chunk_view.gd","--build-walk-worker","chunk_build_native_test.gd (_walk_job_parity)","-","Reads records once for a big first build on a job."],
+["FarGatherNative","Levels of detail","far_chunks.gd gather loops","--far-gather=main","far_gather_job_test.gd (byte for byte)","gather on the main thread 24.7 -> 5.5 ms a pass (busy base, headless)","Gathers far chunks' kept lists."],
+["LodMesherNative","Levels of detail","world/lod_mesher.gd","--native-lod-mesher=off","lod_mesher_native_test.gd","-","Distant Horizon sections and merged far meshes."],
+["DecorNative","Terrain","world/decoratives.gd","--native-decor=off","decor_native_test.gd","-","Per-chunk decoratives."],
+["TextureCompressNative","Terrain","none: textures stay uncompressed","--native-bc-compress=off|on|force","texture_compress_native_test.gd","-","BC1/BC3 compression of terrain and decoratives."],
+["GroundBlocksNative","Terrain","grid code in world/ground_height.gd","--ground-set=old","ground_set_test.gd","768x768 set_field 7.2 -> 1.75 ms (headless)","Block grid of the height field."],
+["TerrainFieldNative","Terrain","the Terrain Elevation add-on's heights.gd","--terrain-native=off","-","-","Height-field maths for the add-on."],
+["AltIconsNative","UI","ui/factorio/alt_overlay.gd","--alt-native=off","alt_icons_native_test.gd (byte for byte)","a turned view 13.8 -> 0.4 ms (72 chunks, headless)","Sorts and packs Alt-mode icons."],
+["BiterRagdollNative","Add-ons","Immersive Enemies add-on GDScript","--enemies-native=off","biter_ragdoll_native_test.gd","limbs 3.4x faster (headless)","Ragdoll limbs and separation."],
+["BiterGoreNative","Add-ons","Immersive Enemies add-on GDScript","--enemies-native=off","biter_gore_native_test.gd","7-8x (headless)","Gore."],
+["AcidGooNative","Add-ons","Immersive Enemies add-on GDScript","--enemies-native=off","acid_goo_native_test.gd","about 40x (headless)","Acid goo."]
+];
+const $=id=>document.getElementById(id);
+const systems=["All"].concat([...new Set(R.map(r=>r[1]))]);
+$("sys").innerHTML=systems.map(s=>"<option>"+s+"</option>").join("");
+let sel=0;
+function esc(t){return String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+function draw(){
+ const s=$("sys").value,q=$("q").value.toLowerCase();
+ const rows=R.map((r,i)=>[r,i]).filter(([r])=>(s==="All"||r[1]===s)&&(!q||r.join(" ").toLowerCase().indexOf(q)>=0));
+ $("tbl").tBodies[0].innerHTML=rows.map(([r,i])=>"<tr data-i='"+i+"'"+(i===sel?" class='sel'":"")+"><td><code>"+r[0]+"</code></td><td>"+r[1]+"</td><td>"+esc(r[2])+"</td><td><code>"+esc(r[3])+"</code></td></tr>").join("");
+ $("count").textContent=rows.length+" of "+R.length+" classes";
+ det();
+}
+function det(){
+ const r=R[sel];
+ $("det").innerHTML="<dl><dt>Class</dt><dd><code>"+r[0]+"</code> &mdash; "+esc(r[6])+"</dd><dt>Twin</dt><dd>"+esc(r[2])+"</dd><dt>Switch</dt><dd><code>"+esc(r[3])+"</code></dd><dt>Parity test</dt><dd>"+esc(r[4])+"</dd><dt>Gain</dt><dd>"+esc(r[5])+"</dd></dl>";
+ res();
+}
+function res(){
+ const r=R[sel],lib=$("lib").checked,sw=$("sw").checked;
+ $("res").textContent=r[0]+": "+(lib&&sw?"C++ runs.":(!lib?"no library on this platform: the GDScript twin runs.":"switch off: the GDScript twin runs."));
+}
+$("tbl").onclick=e=>{const t=e.target.closest("tr");if(!t||!t.dataset.i)return;sel=+t.dataset.i;draw();};
+$("sys").onchange=draw;$("q").oninput=draw;$("lib").onchange=res;$("sw").onchange=res;
+draw();
+</script>
+</body></html>

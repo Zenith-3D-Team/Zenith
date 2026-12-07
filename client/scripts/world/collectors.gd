@@ -19,6 +19,7 @@ extends Node3D
 
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Rockets := preload("res://scripts/world/rockets.gd")
+const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 
 const CATCH_RADIUS := 7.5
@@ -38,6 +39,12 @@ const LINK_PREFIX := "reach_collector_link_"
 const CLAW_OPEN := 0.75      # radians each finger turns out, fully open
 const RELEASE_AFTER := 0.5   # seconds a chunk may stay listed after its grab before it counts as missed
 
+## `--collector-cache=off`: every part's transform worked out from scratch each frame and every extra arm's
+## instance written each frame, as before. On (the default): an arm's curve is worked out once a frame and its
+## parts' transforms kept while its head, fingers and collector stand as they were (a resting or holding arm
+## costs a lookup), and extra arms' instances are written only where they changed. Same transforms either way.
+static var cache_on: bool = Switches.on("--collector-cache")
+
 enum { IDLE, REACH, BACK }
 
 
@@ -53,6 +60,16 @@ class Arm:
 	var carry_vel := Vector2.ZERO
 	var open := 0.0               # fingers, 0 closed to 1 open
 	var tangent := Vector3.FORWARD  # the head's heading, world
+	# --collector-cache: the curve in model space for `key_*` and the parts' transforms worked out from it
+	var key_base := Transform3D()
+	var key_head := Vector3.INF
+	var key_open := -1.0
+	var p_head := Vector3.ZERO
+	var p_len := 0.0
+	var p_c1 := Vector3.ZERO
+	var p_c2 := Vector3.ZERO
+	var p_tangent := Vector3.FORWARD
+	var parts := {}  # AnimPart -> Transform3D
 
 
 class Collector:
@@ -390,6 +407,82 @@ func _since_chunks() -> float:
 
 ## The part's transform for arm `a` (model space).
 func _arm_transform(c: Collector, a: Arm, part: ModelLibrary.AnimPart) -> Transform3D:
+	if not cache_on:
+		return _arm_transform_old(c, a, part)
+	if a.key_head != a.head or a.key_open != a.open or a.key_base != c.base:
+		a.key_head = a.head
+		a.key_open = a.open
+		a.key_base = c.base
+		a.parts.clear()
+		_arm_pose(c, a)
+	var got: Variant = a.parts.get(part)
+	if got != null:
+		return got
+	var xf := _part_from_pose(a, part)
+	a.parts[part] = xf
+	return xf
+
+
+## Arm `a`'s curve in model space (the same sums as _arm_transform_old), and its head's heading (world).
+func _arm_pose(c: Collector, a: Arm) -> void:
+	var inv := c.base.affine_inverse()
+	var head := inv * a.head
+	var span := head - HEAD_REST
+	var length := span.length()
+	var fwd := Vector3.FORWARD
+	var tangent := fwd
+	var c2 := head
+	if length > 0.05:
+		c2 = head - span.normalized() * length * 0.25
+		tangent = (head - c2).normalized()
+		if tangent.length() < 0.5:
+			tangent = span.normalized()
+	a.tangent = (c.base.basis * tangent).normalized()
+	a.p_head = head
+	a.p_len = length
+	a.p_c1 = HEAD_REST + fwd * length * 0.35
+	a.p_c2 = c2
+	a.p_tangent = tangent
+
+
+## A part's transform from the arm's pose (_arm_pose), as _arm_transform_old works it out.
+func _part_from_pose(a: Arm, part: ModelLibrary.AnimPart) -> Transform3D:
+	var head := a.p_head
+	var length := a.p_len
+	var tangent := a.p_tangent
+	var rest := HEAD_REST
+	var kind := part.kind
+	if kind == "reach_collector_head":
+		if length < 0.01:
+			return Transform3D.IDENTITY
+		return Transform3D(_facing(tangent), head) * part.pivot.affine_inverse()
+	if kind.begins_with("reach_collector_claw_"):
+		var side := 1.0 if kind.ends_with("_l") else -1.0
+		var offset := part.pivot.origin - HEAD_REST
+		var turn := Transform3D(Basis(Vector3.UP, side * a.open * CLAW_OPEN), offset)
+		var pivot_inv := part.pivot.affine_inverse()
+		if length < 0.01 and a.open == 0.0:
+			return Transform3D.IDENTITY
+		return Transform3D(_facing(tangent), head) * turn * pivot_inv
+	if kind.begins_with(LINK_PREFIX):
+		var index := kind.unicode_at(kind.length() - 1) - "a".unicode_at(0)
+		var pitch := LINK_PITCH
+		if length > LINKS * LINK_PITCH:
+			pitch = length / LINKS
+		var shown := mini(LINKS, int(ceil(length / pitch)))
+		if index >= shown or length < 0.3:
+			return Transform3D.IDENTITY
+		var t := clampf(1.0 - (index + 0.5) * pitch / length, 0.0, 1.0)
+		var at := _bezier(rest, a.p_c1, a.p_c2, head, t)
+		var dir := _bezier_tangent(rest, a.p_c1, a.p_c2, head, t)
+		var stretch := clampf(pitch / LINK_PITCH, 1.0, LINK_STRETCH)
+		var basis := _facing(dir) * Basis.from_scale(Vector3(1.0, 1.0, stretch))
+		return Transform3D(basis, at) * part.pivot.affine_inverse()
+	return Transform3D.IDENTITY
+
+
+## The part's transform for arm `a` (model space), worked out from scratch (`--collector-cache=off`).
+func _arm_transform_old(c: Collector, a: Arm, part: ModelLibrary.AnimPart) -> Transform3D:
 	var inv := c.base.affine_inverse()
 	var head := inv * a.head
 	var rest := HEAD_REST
@@ -480,7 +573,7 @@ func _queue_extra(part: ModelLibrary.AnimPart, xf: Transform3D, custom: Color) -
 		var mmi := MultiMeshInstance3D.new()
 		mmi.multimesh = mm
 		add_child(mmi)
-		e = {"mm": mm, "xf": [], "custom": []}
+		e = {"mm": mm, "xf": [], "custom": [], "last": [], "last_custom": []}
 		_extra[part.kind] = e
 	e["xf"].append(xf)
 	e["custom"].append(custom)
@@ -490,11 +583,30 @@ func _flush_extra() -> void:
 	for e in _extra.values():
 		var mm: MultiMesh = e["mm"]
 		var xf: Array = e["xf"]
+		var custom: Array = e["custom"]
+		var last: Array = e["last"]
+		var last_custom: Array = e["last_custom"]
 		if mm.instance_count < xf.size():
-			mm.instance_count = xf.size()
-		for i in xf.size():
-			mm.set_instance_transform(i, xf[i])
-			mm.set_instance_custom_data(i, e["custom"][i])
-		mm.visible_instance_count = xf.size()
-		xf.clear()
-		(e["custom"] as Array).clear()
+			mm.instance_count = xf.size()  # (a resize drops the instances' data: all written again)
+			last.clear()
+			last_custom.clear()
+		var n := xf.size()
+		if not cache_on:
+			for i in n:
+				mm.set_instance_transform(i, xf[i])
+				mm.set_instance_custom_data(i, custom[i])
+		else:
+			for i in n:
+				if i >= last.size() or last[i] != xf[i]:
+					mm.set_instance_transform(i, xf[i])
+				if i >= last_custom.size() or last_custom[i] != custom[i]:
+					mm.set_instance_custom_data(i, custom[i])
+		if mm.visible_instance_count != n:
+			mm.visible_instance_count = n
+		# This frame's lists become the last ones; the old last ones are emptied for the next frame.
+		e["last"] = xf
+		e["last_custom"] = custom
+		last.clear()
+		last_custom.clear()
+		e["xf"] = last
+		e["custom"] = last_custom

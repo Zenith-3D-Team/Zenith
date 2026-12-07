@@ -32,9 +32,17 @@ const BlueprintWindow := preload("res://scripts/ui/factorio/blueprint_window.gd"
 const PlannerWindow := preload("res://scripts/ui/factorio/planner_window.gd")
 const BookWindow := preload("res://scripts/ui/factorio/book_window.gd")
 const BlueprintPicture := preload("res://scripts/ui/factorio/blueprint_picture.gd")
+const UndoConfirm := preload("res://scripts/ui/factorio/undo_confirm.gd")
 const Switches := preload("res://scripts/switches.gd")
+const ItemSounds := preload("res://scripts/fx/item_sounds.gd")
+const Sfx := preload("res://scripts/fx/sfx.gd")
+const Wire := preload("res://scripts/util/wire.gd")
+const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 
 const PLANNER_ITEMS := ["blueprint", "blueprint-book", "deconstruction-planner", "upgrade-planner"]
+## A record's kind -> its item, whose open_sound / close_sound its window plays (W4).
+const KIND_ITEMS := {"blueprint": "blueprint", "blueprint_book": "blueprint-book",
+	"deconstruction_planner": "deconstruction-planner", "upgrade_planner": "upgrade-planner"}
 
 ## factorio_ui.gd (its model, player, picker, hand and messages). Untyped: no preload cycle.
 var ui
@@ -44,10 +52,15 @@ var library_window := LibraryWindow.new()
 var bp_window := BlueprintWindow.new()
 var planner_window := PlannerWindow.new()
 var book_window := BookWindow.new()
+## Factorio's undo confirmation for an action more than a minute old (player_input.gd asks it).
+var undo_confirm := UndoConfirm.new()
 ## The held planner's record (slot it came from: -1 the cursor's stack, else the main slot), {}
 ## until the mod has sent it.
 var held_record := {}
 var held_slot := 0
+## I3: the library record take() put in the cursor, as a quickbar pin (ui_model.gd quickbar_recs), {}
+## when the cursor's library stack came from elsewhere (a copy, a book's page).
+var _held_pin := {}
 
 var _preview_of := {}
 ## The prototypes _preview was made with: another game's (or a test's other world) makes it again.
@@ -55,6 +68,8 @@ var _preview_protos: Object = null
 var _preview: Array = []
 var _preview_tiles: Array = []
 var _preview_shift := Vector2.ZERO
+## The middle held_preview's offsets are from, in the blueprint's own positions (B4).
+var _preview_mid := Vector2.ZERO
 ## Goes up whenever held_preview's list is made again (blueprint_preview.gd lays it out again).
 var preview_version := 0
 ## Inventory blueprints' records for their tooltips' pictures (K11), asked of the bridge as a
@@ -70,6 +85,8 @@ var _string_mode := ""
 ## from, so its window opens again on what was selected.
 var _reselect_slot := 0
 var _reselect_source := {}
+## W4: each window's item while it is open (window -> item), so it closes with the sound it opened with.
+var _open_items := {}
 
 
 func _ready() -> void:
@@ -105,6 +122,8 @@ func _ready() -> void:
 		w.upgrade_requested.connect(func() -> void: _with_upgrade_planner(func(planner: Dictionary) -> void:
 			var n: int = w.apply_upgrade(planner)
 			ui.hud_message("Upgraded %d entities with %s" % [n, BpString.title(planner)])))
+	for w in [bp_window, planner_window, book_window]:
+		w.visibility_changed.connect(_window_sound.bind(w))
 	book_window.add_held_page.connect(_add_held_page)
 	book_window.page_taken.connect(func(page: Dictionary) -> void:
 		book_window.flush()  # the book loses the page at once, as the cursor gets it
@@ -112,6 +131,7 @@ func _ready() -> void:
 	book_window.page_open_requested.connect(func(page: Dictionary, i: int) -> void:
 		edit(page, {"kind": "page", "page": i, "book": book_window.source, "book_record": book_window.record.duplicate(true)}))
 	_build_string_box()
+	add_child(undo_confirm)
 	model.stack_written.connect(_on_stack_written)
 	model.history_added.connect(func(h: int, what: String) -> void:
 		if ui.player != null and ui.player.has_method("remember_mod"):
@@ -144,9 +164,27 @@ func _process(_delta: float) -> void:
 	model.poll()
 
 
+## W4: a blueprint's, book's or planner's window plays its item's open_sound as it opens and close_sound as
+## it closes (Factorio's item-open / item-close); only its own showing and hiding, not the UI's around it.
+## `--inv-move-sfx=off`: silent as before.
+func _window_sound(w: Control) -> void:
+	if w.visible == _open_items.has(w):
+		return
+	var item := str(KIND_ITEMS.get(BpString.kind(w.record), "")) if w.visible else str(_open_items[w])
+	if w.visible:
+		_open_items[w] = item
+	else:
+		_open_items.erase(w)
+	if not ItemSounds.sounds_on or item == "":
+		return
+	var sound := ItemSounds.open_sound(item) if w.visible else ItemSounds.close_sound(item)
+	if not sound.is_empty():
+		Sfx.play_ui(str(sound[0]), float(sound[1]))
+
+
 func is_open() -> bool:
 	return library_window.is_open() or bp_window.is_open() or planner_window.is_open() or book_window.is_open() \
-		or _string_box.visible
+		or _string_box.visible or undo_confirm.is_open()
 
 
 func close_all() -> void:
@@ -155,11 +193,14 @@ func close_all() -> void:
 	planner_window.close()
 	book_window.close()
 	_string_box.visible = false
+	undo_confirm.close()
 
 
 ## Esc: the topmost of these first.
 func escape() -> bool:
-	if _string_box.visible:
+	if undo_confirm.is_open():
+		undo_confirm.close()
+	elif _string_box.visible:
 		_string_box.visible = false
 	elif bp_window.is_open():
 		bp_window.close()
@@ -192,10 +233,13 @@ func open_library(on: bool) -> void:
 
 ## A library record (or a game / player library record) into the cursor.
 func take(source: Dictionary) -> void:
+	_held_pin = {}
+	var pin := pin_of(source)
 	var hold_it := func(_r: Dictionary, _t: String, info: Dictionary) -> void:
 		if str(info.get("item", "")) != "" and ui.player != null:
 			ui.hand = {}
 			ui.player.hold(str(info["item"]), -1)
+			_held_pin = pin
 	match str(source.get("kind", "")):
 		"library":
 			var r := library.record_at(source["path"])
@@ -207,13 +251,97 @@ func take(source: Dictionary) -> void:
 
 ## A new empty planner in the cursor (the upgrade planner shortcut without one in the inventory).
 func give_new(kind: String) -> void:
+	if ItemSounds.sounds_on:
+		Sfx.play_utility("item_spawned")  # W4: Factorio's spawn-item for a planner made from nothing
 	take_record_of(model.empty(kind))
 
 
 func take_record_of(r: Dictionary) -> void:
+	_held_pin = {}
 	model.write(-1, r, func(_r: Dictionary, _t: String, info: Dictionary) -> void:
 		if ui.player != null:
 			ui.player.hold(str(info.get("item", "")), -1))
+
+
+# --- I3: library records on the quickbar -------------------------------------------------------------
+
+## A library source ({"kind": "library", "path"} or {"kind": "game" / "player", "ix", "item"}) as a
+## quickbar pin: {"src", "path" | "ix", "item", "label", "ic"} ({} when it isn't there).
+func pin_of(source: Dictionary) -> Dictionary:
+	match str(source.get("kind", "")):
+		"library":
+			var path: Array = Wire.array(source.get("path")).map(func(v: Variant) -> int: return int(v))
+			var r := library.record_at(path)
+			if r.is_empty():
+				return {}
+			return {"src": "mine", "path": path, "item": BpString.item_of(r), "label": BpString.label(r), "ic": BpString.icons(r).slice(0, 4)}
+		"game", "player":
+			var kind := str(source["kind"])
+			var ix := int(source.get("ix", 0))
+			for e in (model.game_library if kind == "game" else model.player_library):
+				if e is Array and (e as Array).size() >= 4 and int(e[0]) == ix:
+					return {"src": kind, "ix": ix, "item": str(e[1]), "label": str(e[2]), "ic": Wire.array(e[3]).slice(0, 4)}
+			if str(source.get("item", "")) != "":
+				return {"src": kind, "ix": ix, "item": str(source["item"]), "label": "", "ic": []}
+	return {}
+
+
+## The pin of the library record the cursor holds, or {} (nothing from the library in the cursor).
+func held_pin() -> Dictionary:
+	if _held_pin.is_empty() or ui.player == null or ui.player.get("cursor_slot") == null:
+		return {}
+	if int(ui.player.get("cursor_slot")) != -1 or str(ui.player.get("cursor_item")) != str(_held_pin.get("item", "")):
+		return {}
+	return _held_pin
+
+
+## Where a pin's record is now: its source for take(), {} when it is gone. A record of the client's
+## library is looked for at its place, then by its kind and name anywhere in it (records moved since);
+## at its place, one of its kind renamed since is taken as it.
+func pin_source(rec: Dictionary) -> Dictionary:
+	var item := str(rec.get("item", ""))
+	var label := str(rec.get("label", ""))
+	match str(rec.get("src", "")):
+		"mine":
+			var path: Array = Wire.array(rec.get("path")).map(func(v: Variant) -> int: return int(v))
+			var r := library.record_at(path)
+			if not r.is_empty() and BpString.item_of(r) == item and BpString.label(r) == label:
+				return {"kind": "library", "path": path}
+			for found in library.search(""):
+				if BpString.item_of(found[1]) == item and BpString.label(found[1]) == label:
+					return {"kind": "library", "path": found[0]}
+			if not r.is_empty() and BpString.item_of(r) == item:
+				return {"kind": "library", "path": path}
+		"game", "player":
+			var kind := str(rec["src"])
+			var list: Array = model.game_library if kind == "game" else model.player_library
+			if list.is_empty():
+				return {"kind": kind, "ix": int(rec.get("ix", 0)), "item": item}  # not listed yet: as pinned
+			for e in list:
+				if e is Array and (e as Array).size() >= 3 and int(e[0]) == int(rec.get("ix", 0)) and str(e[1]) == item:
+					return {"kind": kind, "ix": int(e[0]), "item": item}
+			for e in list:
+				if e is Array and (e as Array).size() >= 3 and str(e[1]) == item and str(e[2]) == label:
+					return {"kind": kind, "ix": int(e[0]), "item": item}
+	return {}
+
+
+## What a pin's slot shows: the record as it is now ({"item", "label", "ic", "found"}).
+func pin_view(rec: Dictionary) -> Dictionary:
+	var source := pin_source(rec)
+	var now := pin_of(source) if not source.is_empty() else {}
+	if now.is_empty():
+		return {"item": str(rec.get("item", "")), "label": str(rec.get("label", "")), "ic": Wire.array(rec.get("ic")), "found": not source.is_empty()}
+	return {"item": str(now["item"]), "label": str(now["label"]), "ic": now["ic"], "found": true}
+
+
+## Whether the cursor holds a pin's record.
+func holds_pin(rec: Dictionary) -> bool:
+	var held := held_pin()
+	if held.is_empty():
+		return false
+	var source := pin_source(rec)
+	return not source.is_empty() and UiModel.same_record(pin_of(source), held)
 
 
 ## The player picked up or put down a planner: fetches its record (book pages, filters).
@@ -354,6 +482,7 @@ func held_preview(protos) -> Array:
 	if lo.x == INF:
 		return _preview
 	var mid := (lo + hi) * 0.5
+	_preview_mid = mid
 	if plo.x != INF:
 		_preview_shift = mid - ((plo + phi) * 0.5).round()
 	for f in found:
@@ -388,10 +517,25 @@ func held_shift() -> Vector2:
 	return _preview_shift
 
 
+## Where held_preview's offsets are from in the blueprint's own positions (B4: an absolutely snapped
+## blueprint is drawn with this middle at the grid cell's corner plus it, as 2.1.24 builds it).
+func held_mid() -> Vector2:
+	return _preview_mid
+
+
 ## A blueprint's or book's picture for an inventory or quickbar slot's tooltip (slot.gd
 ## picture_for, K11): the inventory stack's record (a quickbar pin's: the first stack of its item),
 ## drawn once the bridge has sent it; null for slots elsewhere (a chest's: no export for them).
 func tip_picture(s) -> Control:
+	if s.has_meta("pin_rec"):  # I3: a quickbar slot's library record (the client's own library's only)
+		var source := pin_source(s.get_meta("pin_rec"))
+		if str(source.get("kind", "")) != "library":
+			return null
+		var path: Array = source["path"]
+		var pin_picture := BlueprintPicture.new()
+		pin_picture.protos = ui._protos()
+		pin_picture.source = func() -> Dictionary: return library.record_at(path)
+		return pin_picture
 	var index := 0
 	if str(s.slot_role) == "main":
 		index = int(s.slot_index)
@@ -443,7 +587,7 @@ func _first_slot_of(item: String) -> int:
 func open_slot(slot: int) -> void:
 	model.export_stack(slot, func(r: Dictionary, _t: String, info: Dictionary) -> void:
 		if r.is_empty():
-			ui.hud_message(str(info.get("err", "Nothing to open")))
+			ui.hud_refuse(str(info.get("err", "Nothing to open")))
 		else:
 			edit(r, {"kind": "slot", "slot": slot}))
 
@@ -455,7 +599,7 @@ func open_source(source: Dictionary) -> void:
 		"game", "player":
 			model.export_record(str(source["kind"]), int(source["ix"]), func(r: Dictionary, _t: String, info: Dictionary) -> void:
 				if r.is_empty():
-					ui.hud_message(str(info.get("err", "That record can't be read")))
+					ui.hud_refuse(str(info.get("err", "That record can't be read")))
 				else:
 					edit(r, source))
 
@@ -523,6 +667,8 @@ func _on_deleted(source: Dictionary) -> void:
 		"slot":
 			# Factorio's red trash button destroys the item.
 			model.delete(int(source["slot"]))
+			if ItemSounds.sounds_on:
+				Sfx.play_utility("item_deleted")  # W4
 
 
 ## The mod wrote a stack. A fresh one (Alt+B's selection made a blueprint, or Select new contents
@@ -575,7 +721,7 @@ func _with_upgrade_planner(then: Callable) -> void:
 			slot = i + 1
 			break
 	if slot == 0:
-		ui.hud_message("No upgrade planner: hold one or keep one in the inventory")
+		ui.hud_refuse("No upgrade planner: hold one or keep one in the inventory")
 		return
 	model.export_stack(slot, func(r: Dictionary, _t: String, _info: Dictionary) -> void:
 		if BpString.kind(r) == "upgrade_planner":
@@ -614,7 +760,7 @@ func save_clipboard(to := 0) -> bool:
 	var on_saved := func(_r: Dictionary, _t: String, info: Dictionary) -> void:
 		var err := str(info.get("err", ""))
 		if err != "":
-			ui.hud_message(err)
+			ui.hud_refuse(err)
 	model.save_stack(-2, to, on_saved)
 	ui._play_move_sfx("blueprint")
 	ui._drop_hand()
@@ -705,7 +851,7 @@ func _on_string_ok() -> void:
 func import_to_cursor(text: String) -> bool:
 	var r := BpString.decode(text)
 	if r.is_empty():
-		ui.hud_message("That isn't a blueprint string")
+		ui.hud_refuse("That isn't a blueprint string")
 		return false
 	if BpString.version_of(r) != 0:
 		model.version = maxi(model.version, BpString.version_of(r))
@@ -717,7 +863,7 @@ func import_to_cursor(text: String) -> bool:
 func import_string(text: String) -> bool:
 	var r := BpString.decode(text)
 	if r.is_empty():
-		ui.hud_message("That isn't a blueprint string")
+		ui.hud_refuse("That isn't a blueprint string")
 		return false
 	if BpString.version_of(r) != 0:
 		model.version = maxi(model.version, BpString.version_of(r))

@@ -312,6 +312,9 @@ var _inc_gone := {}
 ## version its field was given for.
 var _gh_dirty := {}
 var _gh_seen := -1
+## Chunk -> GroundHeight.version_in() of its square when last marked: only chunks whose heights changed are
+## lifted again (--ground-version=field: every chunk on every field, as before).
+var _gh_region := {}
 var _lift_nat: Object = null
 var _lift_nat_tried := false
 var _lift_nat_ver := -1
@@ -586,6 +589,7 @@ func _clear_caches() -> void:
 	_inc_gone.clear()
 	_gh_dirty.clear()
 	_gh_seen = -1
+	_gh_region.clear()
 	_gpu_sweep_key = []
 	_icon_wait.clear()
 	_lift_off()
@@ -1227,6 +1231,10 @@ func _gh_note(world, gh_ver: int) -> void:
 		return
 	_gh_seen = gh_ver
 	for c in world.chunks:
+		var rv := GroundHeight.version_in(Rect2(c.x * 32.0, c.y * 32.0, 32.0, 32.0))
+		if int(_gh_region.get(c, -1)) == rv:
+			continue  # the heights under it the same: its anchors stand right
+		_gh_region[c] = rv
 		_gh_dirty[c] = true
 		_gpu_check[c] = true
 
@@ -1511,7 +1519,7 @@ func _build_chunk_alt_cache(world, c: Vector2i, cv, gh_ver: int, eprops_size: in
 		var spec := _spec_for(r)
 		var tiles: float = ICON_TILES * float(spec[1]) if not spec.is_empty() else _tiles_for(world, r)
 		var shift: Vector2 = spec[0] if not spec.is_empty() else Vector2.ZERO
-		var world_c := WorldMirror.selection_rect(proto, r.pos, r.dir).get_center()
+		var world_c := WorldMirror.splitter_icon_centre(proto.type, r, WorldMirror.selection_rect(proto, r.pos, r.dir).get_center())
 		var flat_y := Visuals.height_for(proto)
 		var anchor := Vector3(world_c.x, flat_y + GroundHeight.at(world_c.x, world_c.y), world_c.y)
 		var start := cc.cell_tex.size()
@@ -2355,7 +2363,7 @@ func _draw_cells(world, camera: Camera3D, r: WorldMirror.Rec, textures: Array[Te
 	var proto = world.protos.entity(_shown_proto_id(world, r))
 	if proto == null:
 		return
-	_draw_cells_at(world, camera, WorldMirror.selection_rect(proto, r.pos, r.dir).get_center(), Visuals.height_for(proto),
+	_draw_cells_at(world, camera, WorldMirror.splitter_icon_centre(proto.type, r, WorldMirror.selection_rect(proto, r.pos, r.dir).get_center()), Visuals.height_for(proto),
 		textures, cells, ref, qualities)
 
 

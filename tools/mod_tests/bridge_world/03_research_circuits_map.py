@@ -19,6 +19,9 @@ rs = of_type(msgs, "rs")
 check(rs and rs[-1]["cur"] == "automation" and rs[-1]["q"] == ["automation", "logistics"],
       f"research starts one and queues the next (the queue's first is the current research, as Factorio's): {rs[-1:]}")
 check(any(m["text"] == "Can't research secret" for m in of_type(msgs, "msg")), "hidden technologies can't be researched")
+# v032-snd-w2b: every refusal, not only building and reach, carries s = cannot_build and rf = 1 (puppet.refuse_any).
+w2b = [m for m in of_type(msgs, "msg") if m["text"] == "Can't research secret"]
+check(w2b and all(m.get("s") == "cannot_build" and m.get("rf") == 1 for m in w2b), f"W2b: a refused research carries s and rf = 1: {w2b}")
 g.game.forces.player.research_progress = 0.4
 send({"t": "research_cancel", "name": "logistics"})
 tick(2)
@@ -490,9 +493,13 @@ got = sorted((a[1], a[5].get("gh") if len(a) > 5 else None) for a in adds)
 check(got == sorted([(eid["straight-rail"], None), (eid["entity-ghost"], eid["curved-rail-a"]), (eid["entity-ghost"], eid["straight-rail"])])
       and inv.get_item_count("rail") == 2 and any("2 rail pieces placed as ghosts" in m["text"] for m in of_type(msgs, "msg")),
       f"rails: the planner's pieces in order, ghosts where rails run out (a curve costs 3) or out of reach: {got}")
+# v032-snd-w2: a plain message has no sound, a refused build carries `s` cannot_build (puppet.refuse).
+check(all("s" not in m for m in of_type(msgs, "msg") if "ghosts" in m["text"]), "W2: a plain msg (rails placed as ghosts) carries no s")
 send({"t": "rails", "item": "rail", "l": [["assembling-machine-1", fixed(rx), fixed(ry), 0]]})
 tick(2)
-check(any(m["text"] == "Can't build that with rail" for m in of_type(take(), "msg")), "and nothing the planner can't build")
+refused = [m for m in of_type(take(), "msg") if m["text"] == "Can't build that with rail"]
+check(refused, "and nothing the planner can't build")
+check(all(m.get("s") == "cannot_build" for m in refused), f"W2: the refused build's msg carries s = cannot_build: {refused}")
 for e in list(F.surface.entities.values()):
     if e.type in ("straight-rail", "curved-rail-a") or (e.type == "entity-ghost" and e.ghost_name in ("straight-rail", "curved-rail-a")):
         e.destroy()
@@ -855,7 +862,9 @@ gui = guis(take(), const)
 check(gui and len(gui[-1]["cb"]["sections"]) == 1 and gui[-1]["cb"]["enabled"] is False, f"remove_section drops the extra one: {gui[-1:]}")
 send({"t": "set_cb", "u": const.unit_number, "cb": "nonsense"})
 tick(2)
-check(any(m["text"] == "That isn't a combinator" for m in of_type(take(), "msg")), "bad settings are refused")
+w2b = [m for m in of_type(take(), "msg") if m["text"] == "That isn't a combinator"]
+check(w2b, "bad settings are refused")
+check(all(m.get("s") == "cannot_build" and m.get("rf") == 1 for m in w2b), f"W2b: a refused setting (wrong kind) carries s and rf = 1: {w2b}")
 send({"t": "close"})
 
 # Wire tools: red wire from the constant combinator to the arithmetic one's input, again to undo.
@@ -868,6 +877,7 @@ def wire_end(entity, dx=0.0, dy=0.0):
 send({"t": "wire", "k": "r", "a": wire_end(const), "b": wire_end(arith, 0, 0.4)})
 tick(2)
 msgs = take()
+check([m["s"] for m in of_type(msgs, "ui_sfx")] == ["wire_connect_pole"], f"W2: a wire connected plays wire_connect_pole: {of_type(msgs, 'ui_sfx')}")
 red = arith.get_wire_connector(ids.combinator_input_red, False)
 check(red.is_connected_to(const.get_wire_connector(ids.circuit_red, False)), "wire: a red wire connects two combinators (connect_to)")
 check({m["e"][0] for m in of_type(msgs, "upd")} >= {arith.unit_number, const.unit_number}
@@ -875,11 +885,15 @@ check({m["e"][0] for m in of_type(msgs, "upd")} >= {arith.unit_number, const.uni
       f"and both ends are sent again with their wires: {of_type(msgs, 'upd')}")
 send({"t": "wire", "k": "r", "a": wire_end(const), "b": wire_end(arith, 0, 0.4)})
 tick(2)
-take()
+msgs = take()
+check([m["s"] for m in of_type(msgs, "ui_sfx")] == ["wire_disconnect"], f"W2: a wire taken off plays wire_disconnect: {of_type(msgs, 'ui_sfx')}")
 check(not red.is_connected_to(const.get_wire_connector(ids.circuit_red, False)), "wire: the same pair again disconnects them")
 send({"t": "wire", "k": "w", "a": wire_end(const), "b": wire_end(arith)})
 tick(2)
-check(any("Copper wire" in m["text"] for m in of_type(take(), "msg")), "copper wire on combinators is refused")
+msgs = take()
+check(any("Copper wire" in m["text"] for m in of_type(msgs, "msg")), "copper wire on combinators is refused")
+check(not of_type(msgs, "ui_sfx") and all(m.get("s") == "cannot_build" and m.get("rf") == 1 for m in of_type(msgs, "msg")),
+      "W2: a refused wire sends no wire ui_sfx; W2b: its msg is a refusal (s = cannot_build, rf = 1)")
 pole_a = spawn("small-electric-pole", -2.5, 4.5, force="player")
 pole_b = spawn("small-electric-pole", 3.5, 4.5, force="player")
 pole_far = spawn("small-electric-pole", 6.5, -4.5, force="player")
@@ -898,6 +912,7 @@ msgs = take()
 check(len(copper.connections) == 0 and len(pole_b.get_wire_connector(ids.pole_copper, False).connections) == 0,
       "wire_clear removes a pole's copper cables (disconnect_all)")
 check(any(m["e"][0] == pole_b.unit_number for m in of_type(msgs, "upd")), "and the pole at the other end is sent again")
+check([m["s"] for m in of_type(msgs, "ui_sfx")] == ["wire_disconnect"], f"W2: wire_clear plays wire_disconnect: {of_type(msgs, 'ui_sfx')}")
 
 # Circuit settings (gui.cc / set_cc): an inserter's enable condition and read modes.
 ins_c = spawn("inserter", 2.5, 6.5, force="player")
@@ -923,6 +938,16 @@ send({"t": "set_cc", "u": ins_c.unit_number, "f": {"circuit_stack_control_signal
 tick(2)
 gui = guis(take(), ins_c)
 check(gui and gui[-1]["cc"]["f"].get("circuit_stack_control_signal") in ({}, []), "an empty signal clears it")
+# P2: the Input and Output sections' wires (2.1.7's input_networks / output_networks).
+check(gui and gui[-1]["cc"]["f"].get("input_networks") == {"red": 1, "green": 1}
+      and gui[-1]["cc"]["f"].get("output_networks") == {"red": 1, "green": 1}, f"an inserter reads both wires by default: {gui[-1:]}")
+send({"t": "set_cc", "u": ins_c.unit_number, "f": {"output_networks": {"red": 1, "green": 0}, "input_networks": "both"}})
+tick(2)
+gui = guis(take(), ins_c)
+out_nets = ins_c.get_control_behavior().output_networks
+check(out_nets.red is True and out_nets.green is False and gui and gui[-1]["cc"]["f"].get("output_networks") == {"red": 1, "green": 0}
+      and gui[-1]["cc"]["f"].get("input_networks") == {"red": 1, "green": 1},
+      f"set_cc sends the Output to the red wire only; a bad value leaves the Input alone: {gui[-1:]}")
 
 # A lamp's colour and its circuit colour settings.
 lamp_c = spawn("small-lamp", 4.5, 6.5, force="player")
@@ -931,6 +956,8 @@ tick(2)
 gui = guis(take(), lamp_c)
 check(gui and gui[-1].get("col") == [255, 255, 255] and gui[-1]["cc"]["o"] == "lamp" and gui[-1]["cc"]["w"] == 0,
       f"a lamp opens with its colour and circuit settings: {gui[-1:]}")
+check(gui and "input_networks" in gui[-1]["cc"]["f"] and "output_networks" not in gui[-1]["cc"]["f"],
+      f"a lamp chooses its input's wires only (output_networks reads nil): {gui[-1:]}")
 send({"t": "set_color", "u": lamp_c.unit_number, "c": [255, 64, 0]})
 send({"t": "set_cc", "u": lamp_c.unit_number, "f": {"use_colors": 1, "color_mode": "components", "red_signal": {"type": "virtual", "name": "signal-R"}}})
 tick(2)
@@ -1005,7 +1032,8 @@ send({"t": "close"})
 send({"t": "spider_go", "l": [spider.unit_number, 999999], "x": fixed(20), "y": fixed(-5)})
 tick(1)
 spd = of_type(take(), "spd")
-check(spd and spd[-1]["l"] == [[spider.unit_number, [[fixed(20), fixed(-5)]]]], f"spider_go sends it there (autopilot_destination): {spd[-1:]}")
+check(spd and spd[-1]["l"] == [[spider.unit_number, [[fixed(20), fixed(-5)]], 0, 0, 0, 0, [0, 0, 255]]],
+      f"spider_go sends it there (autopilot_destination); spd says no patrol, no follow, its colour: {spd[-1:]}")
 send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(25), "y": fixed(-5), "q": 1})
 send({"t": "spider_q", "l": [spider.unit_number]})
 tick(1)
@@ -1015,6 +1043,48 @@ send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(1), "y": fixed(1)}
 tick(1)
 spd = of_type(take(), "spd")
 check(spd and spd[-1]["l"][0][1] == [[fixed(1), fixed(1)]], f"a plain click replaces the queue: {spd[-1:]}")
+# T3, 2.1.7's patrol: Shift on the queue's own waypoint (pk) loops round it and the ones after it,
+# nothing added (autopilot_patrol_size, as 2.1.24); on the last one there is nothing to loop.
+for x in (10, 20, 30):
+    send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(x), "y": fixed(1), "q": 1})
+send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(10), "y": fixed(1), "q": 1, "pk": 2})
+tick(1)
+spd = of_type(take(), "spd")
+check(spd and spd[-1]["l"][0][1] == [[fixed(1), fixed(1)], [fixed(10), fixed(1)], [fixed(20), fixed(1)], [fixed(30), fixed(1)]]
+      and spd[-1]["l"][0][2] == 3 and spider.autopilot_patrol_size == 3,
+      f"Shift on its second waypoint patrols round the last three, the queue kept: {spd[-1:]}")
+send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(30), "y": fixed(1), "q": 1, "pk": 4})
+tick(1)
+spd = of_type(take(), "spd")
+check(spd and len(spd[-1]["l"][0][1]) == 5 and spd[-1]["l"][0][2] == 0,
+      f"pk on the last waypoint only queues the point, which ends the patrol: {spd[-1:]}")
+# T3: the remote on a vehicle (f) has it followed, until the next order; never itself.
+car = spawn("car", 12.0, 9.0, force="player")
+send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(12), "y": fixed(9), "f": car.unit_number})
+tick(1)
+spd = of_type(take(), "spd")
+check(spider.follow_target is not None and spider.follow_target.unit_number == car.unit_number and spd and spd[-1]["l"][0][3:6] == [car.unit_number, fixed(12), fixed(9)],
+      f"f follows that vehicle (follow_target); spd says what and where it is: {spd[-1:]}")
+send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(2), "y": fixed(2), "f": spider.unit_number})
+tick(1)
+spd = of_type(take(), "spd")
+check(spider.follow_target is None and spd and spd[-1]["l"][0][1] == [[fixed(2), fixed(2)]] and spd[-1]["l"][0][3] == 0,
+      f"told to follow itself it walks to the point instead, which ends the follow: {spd[-1:]}")
+send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(12), "y": fixed(9), "f": car.unit_number, "q": 1})
+tick(1)
+check(spider.follow_target is None and len(of_type(take(), "spd")[-1]["l"][0][1]) == 2, "Shift on a vehicle queues its place, not a follow")
+# QOL M3: where pinned vehicles are now (pin_q / pinp); one gone is said, another force's isn't.
+foe = spawn("car", 40.0, 40.0, force="enemy")
+gone = spawn("car", 50.0, 50.0, force="player")
+gone_unit = gone.unit_number
+gone.destroy()
+send({"t": "pin_q", "l": [car.unit_number, foe.unit_number, gone_unit, "x"]})
+tick(1)
+pinp = of_type(take(), "pinp")
+check(pinp and pinp[-1]["l"] == [[car.unit_number, fixed(12), fixed(9), car.surface.index]] and pinp[-1]["g"] == [gone_unit],
+      f"pin_q: where the car is now and on which surface, the destroyed one gone, the enemy's not said: {pinp[-1:]}")
+foe.destroy()
+car.destroy()
 spider.destroy()
 art = spawn("artillery-turret", -8.5, 4.5, force="player")
 send(open_cmd(art))
@@ -1301,7 +1371,8 @@ lua.execute('rawset(game.surfaces[1], "count_entities_filtered", F.real_count)')
 layer_ents = [spawn("small-electric-pole", 20.5, 20.5, force="player"), spawn("gun-turret", 22, 22, force="player"),
               spawn("roboport", 26, 26, force="player"), spawn("train-stop", 16, 16, force="player", backer_name="Iron"),
               spawn("rail-signal", 12.5, 12.5, force="player"), spawn("construction-robot", 10.5, 10.5, force="player"),
-              spawn("gun-turret", 6, 6, force="enemy"), spawn("small-electric-pole", 40.5, 20.5, force="player")]
+              spawn("gun-turret", 6, 6, force="enemy"), spawn("small-electric-pole", 40.5, 20.5, force="player"),
+              spawn("rail-chain-signal", 14.5, 12.5, force="player")]
 # (The overlay's robots are the movers' last search's (perfbridge2): search again now.)
 movers_mod.reset()
 tick(2)
@@ -1312,10 +1383,32 @@ ov = sorted(c00[0].get("ov", []), key=lambda r: r[0]) if c00 else []
 check(["e", fixed(20.5), fixed(20.5), 2.5] in ov, f"a pole comes with its supply radius: {ov}")
 check(["t", fixed(22), fixed(22), 18] in ov, "a turret with its range")
 check(["l", fixed(26), fixed(26), 25, 55] in ov, "a roboport with its logistic and construction radius")
-check(["s", fixed(16), fixed(16), "Iron"] in ov, "a train stop with its name")
+check(["s", fixed(16), fixed(16), "Iron", 0] in ov, "a train stop with its name, neither disabled nor full")
 check(["g", fixed(12.5), fixed(12.5), 1] in ov, "a rail signal with its state")
+# G1: a chain signal's map colour is its chain state (defines.chain_signal_state, none_open here).
+check(["g", fixed(14.5), fixed(12.5), 1, 3] in ov, f"a chain signal with its state and its chain state: {ov}")
 check(["b", fixed(10.5), fixed(10.5)] in ov, "a worker robot")
-check(len(ov) == 6, "nothing of other forces, nothing from the next chunk")
+check(len(ov) == 7, "nothing of other forces, nothing from the next chunk")
+# P3: the stop's name in Factorio's map colours: red while its circuit condition disables it, blue
+# while it is full (as many trains on the way as its limit). Read each time (no event), as signals.
+layer_stop = layer_ents[3]
+layer_stop.trains_limit = 1
+layer_stop.trains_count = 1
+send({"t": "map", "cx1": 0, "cy1": 0, "cx2": 0, "cy2": 0, "res": 4})
+tick(2)
+c00 = [m for m in of_type(take(), "chart") if (m["cx"], m["cy"]) == (0, 0)]
+stops_ov = [r for r in (c00[0].get("ov", []) if c00 else []) if r[0] == "s"]
+check(stops_ov == [["s", fixed(16), fixed(16), "Iron", 2]], f"a full stop (trains_count >= trains_limit) is sent as 2: {stops_ov}")
+layer_stop.get_or_create_control_behavior()
+F.stop_disabled[layer_stop] = True
+send({"t": "map", "cx1": 0, "cy1": 0, "cx2": 0, "cy2": 0, "res": 4})
+tick(2)
+c00 = [m for m in of_type(take(), "chart") if (m["cx"], m["cy"]) == (0, 0)]
+stops_ov = [r for r in (c00[0].get("ov", []) if c00 else []) if r[0] == "s"]
+check(stops_ov == [["s", fixed(16), fixed(16), "Iron", 1]], f"a stop its circuit condition disables is sent as 1: {stops_ov}")
+F.stop_disabled[layer_stop] = None
+layer_stop.trains_limit = None
+layer_stop.trains_count = 0
 # Owner's C10: the copper wires between poles, each once.
 wired = spawn("small-electric-pole", 25.5, 20.5, force="player")
 # (Built: its event forgets the chunk's chart and trusted count, as in the game; the fake's spawn is silent.)
@@ -1856,7 +1949,9 @@ check(pols_seen and pols_seen[-1].get("l") == [30, 0, 320],
       f"pols: background sweep reports distant polluted charted chunk outside live pol square: {pols_seen}")
 F.pollution["30,0"] = 0.0
 pols_clear = []
-for _ in range(70):
+for i_pol in range(250):
+    if i_pol in (90, 180):
+        send({"t": "hello", "v": 1, "sid": "s1", "w": 1})
     tick(1)
     pols_clear.extend(of_type(take(), "pols"))
 check(pols_clear and pols_clear[-1].get("l") == [30, 0, 0],
@@ -2227,6 +2322,58 @@ check(len(sched.get("records", [])) == 3 and sched["records"][sched["current"] -
       and sched["records"][sched["current"] - 1]["station"] == "Iron", f"train_temp: a temporary stop after the current one, and it goes there: {sched}")
 check(tri.get("stops") == ["Iron"] and tri.get("pos") == [fixed(loco2.position.x), fixed(loco2.position.y)] and tri.get("fuel") in ([], {}),
       f"a train's screen lists the force's stops, the front's position and the fuel: {tri}")
+# S2: interrupts are the force's, one per name. tr.ints lists them for "+ Add interrupt"; one added
+# by name comes as the force has it, a change made in one train is made in every train with it
+# (change_interrupt), and rename_interrupt renames it everywhere, as Factorio's windows do.
+check(tri.get("ints") == ["Refuel"], f"tr.ints: the force's interrupt names: {tri.get('ints')}")
+iloco = spawn("locomotive", px - 6, py + 1, force="player")
+send(open_cmd(iloco))
+tick(2)
+take()
+send({"t": "set_interrupts", "u": iloco.unit_number,
+      "interrupts": [{"name": "Refuel", "conditions": [], "targets": [], "inside_interrupt": False}]})
+tick(2)
+gui = guis(take(), iloco)
+isched = gui[-1]["tr"]["sched"] if gui else {}
+check(isched.get("interrupts") == interrupts, f"adding the force's interrupt by name brings its conditions and targets: {isched.get('interrupts')}")
+# S1: wildcard (parameter) signals in an interrupt's conditions, its target's waits and the target's name.
+wild = [{"name": "Refuel", "conditions": [{"type": "item_count", "compare_type": "and",
+         "condition": {"first_signal": {"type": "virtual", "name": "signal-item-parameter"}, "comparator": ">", "constant": 0}}],
+         "targets": [{"station": "[virtual-signal=signal-item-parameter] Unload", "wait_conditions": [
+             {"type": "item_count", "compare_type": "and",
+              "condition": {"first_signal": {"type": "virtual", "name": "signal-item-parameter"}, "comparator": "=", "constant": 0}}]}],
+         "inside_interrupt": True}]
+send({"t": "set_interrupts", "u": iloco.unit_number, "interrupts": wild})
+tick(2)
+gui = guis(take(), iloco)
+isched = gui[-1]["tr"]["sched"] if gui else {}
+loco2_ints = lua.eval("function(t) return t.get_schedule().get_interrupts() end")(train)
+check(isched.get("interrupts") == wild and loco2_ints[1].name == "Refuel" and loco2_ints[1].inside_interrupt is True
+      and loco2_ints[1].targets[1].station == "[virtual-signal=signal-item-parameter] Unload"
+      and loco2_ints[1].conditions[1].condition.first_signal.name == "signal-item-parameter",
+      f"a changed interrupt (wildcards in its condition, target name and waits) changes in every train that has it: {isched.get('interrupts')}")
+send({"t": "rename_interrupt", "u": iloco.unit_number, "old": "Refuel", "new": "Unload anything"})
+tick(2)
+gui = guis(take(), iloco)
+tri_i = gui[-1]["tr"] if gui else {}
+loco2_ints = lua.eval("function(t) return t.get_schedule().get_interrupts() end")(train)
+check([i["name"] for i in tri_i.get("sched", {}).get("interrupts", [])] == ["Unload anything"] and loco2_ints[1].name == "Unload anything"
+      and tri_i.get("ints") == ["Unload anything"], f"rename_interrupt renames it in every train, and tr.ints follows: {tri_i.get('ints')}")
+send({"t": "set_interrupts", "u": iloco.unit_number, "interrupts": [dict(wild[0], name="Unload anything"),
+      {"name": "Depot", "conditions": [], "targets": [], "inside_interrupt": False}]})
+tick(2)
+take()
+for new in ("Depot", "", "x" * 201):
+    send({"t": "rename_interrupt", "u": iloco.unit_number, "old": "Unload anything", "new": new})
+tick(2)
+isaid = texts(take())
+loco2_ints = lua.eval("function(t) return t.get_schedule().get_interrupts() end")(train)
+check(loco2_ints[1].name == "Unload anything" and "Interrupt names must be unique." in isaid and "Interrupt name cannot be empty." in isaid
+      and "Interrupt name is too long." in isaid, f"a rename to a used, empty or too long name is refused in Factorio's words: {isaid}")
+iloco.destroy()
+send(open_cmd(loco2))
+tick(2)
+take()
 send({"t": "trains_list"})
 tick(1)
 got = take()
@@ -2277,12 +2424,87 @@ check(gui and gui[-1]["kind"] == "train" and gui[-1]["inv"].get("cargo") == [["i
       f"a cargo wagon shows its cargo: {gui[-1:]}")
 check(gui and gui[-1]["tr"].get("cargo") == [["iron-plate", 80]], "and the whole train's cargo")
 
+# S5: the open train waiting at a stop says how far each wait condition of that record has come (wp,
+# thousandths, -1 where the bridge can't tell); S6: the tiles left on its path (dist), also in trl and trs.
+td.state = g.defines.train_state.wait_station
+td.station = stop
+td.locomotives = lua.table_from({"front_movers": lua.table_from([loco2]), "back_movers": lua.table()})
+F.signals[stop] = lua.table_from({ids.circuit_red: [{"signal": {"type": "virtual", "name": "signal-X"}, "count": 3}]}, recursive=True)
+waits = [{"type": "time", "compare_type": "or", "ticks": 600},
+         {"type": "inactivity", "compare_type": "or", "ticks": 300},
+         {"type": "item_count", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": "iron-plate"}, "comparator": ">", "constant": 50}},
+         {"type": "circuit", "compare_type": "and", "condition": {"first_signal": {"type": "virtual", "name": "signal-X"}, "comparator": ">", "constant": 0}},
+         {"type": "fuel_item_count_any", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": "coal"}, "comparator": "<", "constant": 5}},
+         {"type": "passenger_present", "compare_type": "or"},
+         {"type": "full", "compare_type": "or"},
+         {"type": "specific_destination_full", "compare_type": "or", "station": "Iron"},
+         {"type": "destination_full_or_no_path", "compare_type": "or"},
+         {"type": "circuit", "compare_type": "or", "condition": {"first_signal": {"type": "virtual", "name": "signal-anything"}, "comparator": ">", "constant": 0}}]
+send(open_cmd(loco2))
+tick(2)
+take()
+send({"t": "set_schedule", "u": loco2.unit_number, "records": [{"station": "Iron", "wait_conditions": waits}]})
+tick(1)
+ws = F.train_schedules[train]
+ws.ticks_in_station = 150
+ws.tick_of_last_activity = g.game.tick - 400
+tick(31)
+gui = guis(take(), loco2)
+tri = gui[-1]["tr"] if gui else {}
+check(tri.get("wp") == [250, 1000, 1000, 1000, 1000, 0, 0, 0, -1, -1] and "dist" not in tri,
+      f"wp: time and inactivity as shares of their ticks, cargo, the stop's circuit, fuel, passenger, full, station full; "
+      f"-1 for what can't be told; no dist while waiting: {tri.get('wp')} {tri.get('dist')}")
+td.state = g.defines.train_state.on_the_path
+td.has_path = True
+td.path = lua.table_from({"valid": True, "total_distance": 120.4, "travelled_distance": 20})
+F.stop_trains[stop] = lua.table_from([train])
+tick(31)
+gui = guis(take(), loco2)
+tri = gui[-1]["tr"] if gui else {}
+check(tri.get("dist") == 100 and "wp" not in tri, f"dist: the tiles left on its path; no wp on the way: {tri.get('dist')} {tri.get('wp')}")
+send({"t": "trains_list"})
+send(open_cmd(stop))
+tick(2)
+got = take()
+mine = [r for m in of_type(got, "trl") for r in m["l"] if r[0] == train.id]
+trs = (guis(got, stop) or [{}])[-1].get("stop", {}).get("trs", [])
+check(mine and len(mine[0]) == 16 and mine[0][13] == 100 and trs and trs[0][4:] == [100, "Iron"],
+      f"trl and the stop's trs carry the tiles left (and trs the stop it is heading for): {mine} {trs}")
+td.state = g.defines.train_state.wait_station
+td.has_path = False
+td.path = None
+td.locomotives = lua.table_from({"front_movers": lua.table(), "back_movers": lua.table()})
+F.stop_trains[stop] = None
+F.signals[stop] = None
+
 send(open_cmd(stop))
 tick(2)
 gui = guis(take(), stop)
 st = gui[-1]["stop"] if gui else {}
 check(gui and gui[-1]["kind"] == "stop" and st.get("name") == "Iron" and st.get("limit") == -1 and st.get("count") == 0
       and st.get("pri") == 50 and st.get("cb", {}).get("wired") == 0 and st.get("cb", {}).get("send") == 1, f"a train stop's screen (send to train is on by default): {gui[-1:]}")
+# X1: as in the game, a stop's screen has the generic gui.cc too (its behaviour is made when the
+# screen opens), beside stop.cb; the client must show the stop's own modes all the same.
+stop_cc = gui[-1].get("cc") if gui else None
+check(stop_cc and stop_cc["o"] == "train_stop" and stop_cc["f"].get("circuit_enable_disable") == 0
+      and "connect_to_logistic_network" in stop_cc["f"], f"a train stop's screen also has gui.cc (train_stop): {stop_cc}")
+# P2: 2.1.7's wire choice for the Input and Output sections, in cc.f, both wires by default.
+check(stop_cc and stop_cc["f"].get("input_networks") == {"red": 1, "green": 1}
+      and stop_cc["f"].get("output_networks") == {"red": 1, "green": 1}, f"and its input and output wires: {stop_cc}")
+send({"t": "set_cc", "u": stop.unit_number, "f": {"input_networks": {"red": 0, "green": 1}}})
+tick(2)
+gui = guis(take(), stop)
+check(stop.get_control_behavior().input_networks.red is False and stop.get_control_behavior().input_networks.green is True
+      and gui and gui[-1]["cc"]["f"].get("input_networks") == {"red": 0, "green": 1}
+      and gui[-1]["cc"]["f"].get("output_networks") == {"red": 1, "green": 1},
+      f"set_cc sets which wires the stop's Input reads, the Output left alone: {gui[-1:]}")
+# P4: "The number of stops with this name." (the force's, on this surface).
+check(st.get("named") == 1, f"one stop called Iron: {st}")
+twin = spawn("train-stop", px + 9, py + 3, force="player", backer_name="Iron")
+tick(31)
+gui = guis(take(), stop)
+check(gui and gui[-1]["stop"].get("named") == 2, f"a second stop called Iron makes it 2: {gui[-1:]}")
+twin.destroy()
 send({"t": "set_stop", "u": stop.unit_number, "pri": 80, "cb": {"en": 1, "cond": {"first_signal": {"type": "item", "name": "iron-plate"},
       "comparator": ">", "constant": 10}, "limit": 1, "limit_sig": {"type": "virtual", "name": "signal-L"}, "read": 1}})
 tick(2)
@@ -2309,6 +2531,63 @@ stop.trains_limit = None
 F["raise"]("on_entity_renamed", lua.table_from({"entity": stop}))
 tick(1)
 check([m for m in of_type(take(), "upd") if m["e"][0] == stop.unit_number], "a rename in the game updates the record")
+# O1: the overview's Trains tab lists routes: `trl` carries the schedule's stops (temporary ones left out).
+send(open_cmd(loco2))
+tick(2)
+send({"t": "set_schedule", "u": loco2.unit_number, "records": [{"station": "Copper", "wait_conditions": []},
+      {"station": "[item=iron-plate] Iron", "wait_conditions": []}, {"station": "Copper", "wait_conditions": [], "temporary": True}]})
+send({"t": "trains_list"})
+tick(2)
+mine = [r for m in of_type(take(), "trl") for r in m["l"] if r[0] == train.id]
+check(mine and mine[0][14] == ["Copper", "[item=iron-plate] Iron"] and mine[0][15] == 2,
+      f"O1: trl carries the train's route, its stops' names in order (no temporary stop) and how many: {mine}")
+send({"t": "set_schedule", "u": loco2.unit_number, "records": []})
+send({"t": "trains_list"})
+tick(2)
+mine = [r for m in of_type(take(), "trl") for r in m["l"] if r[0] == train.id]
+check(mine and mine[0][14] in ([], {}) and mine[0][15] == 0, f"O1: an empty schedule's route is empty (Factorio's [Empty]): {mine}")
+# O2: the Stations tab: the force's stops by name with their trains, limits and circuit flags.
+stop2 = spawn("train-stop", px + 3, py + 9, force="player", backer_name="Copper")
+stop3 = spawn("train-stop", px + 9, py + 9, force="player", backer_name="Lone")
+stop2.trains_limit = 2
+stop.trains_limit = 4294967295  # 2.1's "no limit"
+stop2.trains_count = 1
+F.stop_flags[stop2] = lua.table_from({"circuit_limit": True})
+F.stop_flags[stop3] = lua.table_from({"disabled": True})
+send({"t": "stations_list"})
+tick(2)
+tsl = [r for m in of_type(take(), "tsl") for r in m["l"]]
+si = puppet.surface.index
+check([si, "Copper", 2, 1, 2, 1, 1, 0] in tsl and [si, "Lone", 1, 0, -1, 1, 0, 1] in tsl,
+      f"O2: stations_list sends tsl: per name its stops, trains, summed limit, stops without one, circuit-set and disabled ones: {tsl}")
+stop.trains_limit = None
+for e in (stop2, stop3):
+    e.destroy()
+# O3: the path of the open locomotive's train: the rails ahead as their joints, straight runs merged.
+path_rails = [spawn("straight-rail", px + 30, py + y, force="player") for y in (1, 3, 5)]
+path_rails.append(spawn("straight-rail", px + 31, py + 6, force="player", direction=4))
+td.path = lua.table_from({"valid": True, "current": 1, "size": 4, "rails": lua.table_from(path_rails)})
+send({"t": "train_path", "id": train.id})
+tick(2)
+tp = of_type(take(), "tpath")
+pts = tp[-1]["l"][0] if tp and tp[-1]["l"] else []
+check(tp and tp[-1]["id"] == train.id and tp[-1]["si"] == si and pts[0] == train.id
+      and pts[1:] == [fixed(px + 30), fixed(py), fixed(px + 30), fixed(py + 6), fixed(px + 32), fixed(py + 6)],
+      f"O3: train_path sends the train's path from its current rail, a straight run as its two ends: {tp}")
+td.path_end_stop = stop
+F.stop_trains[stop] = lua.table_from([train])
+send({"t": "train_path", "u": stop.unit_number, "x": fixed(stop.position.x), "y": fixed(stop.position.y)})
+tick(2)
+tp = of_type(take(), "tpath")
+check(tp and tp[-1]["u"] == stop.unit_number and len(tp[-1]["l"]) == 1 and tp[-1]["l"][0][0] == train.id,
+      f"O3: a hovered stop gets the paths of the trains heading there: {tp}")
+send({"t": "train_path", "u": stop.unit_number, "x": fixed(px + 50), "y": fixed(py)})
+tick(2)
+check(not of_type(take(), "tpath"), "O3: no stop at that place: no paths")
+td.path = None
+F.stop_trains[stop] = None
+for e in path_rails:
+    e.destroy()
 send({"t": "close"})
 for e in (stop, loco2, wagon, rail):
     e.destroy()
@@ -2325,7 +2604,8 @@ F["raise"]("script_raised_built", lua.table_from({"entity": p2}))
 tick(1)
 msgs = take()
 p2_add = [m["e"] for m in of_type(msgs, "add") if m["e"][0] == p2.unit_number]
-p1_upd = [m["e"] for m in of_type(msgs, "upd") if m["e"][0] == p1.unit_number]
+# (send_once: both pipes exist when the drain reads p1, so its `add` already joins east; off: an `upd` after it.)
+p1_upd = [m["e"] for m in msgs if m["t"] in ("add", "upd") and m["e"][0] == p1.unit_number]
 check(p2_add and p2_add[0][5].get("pc") == 8, f"a pipe's record says which sides connect (8 = west): {p2_add}")
 check(p1_upd and p1_upd[-1][5].get("pc") == 2, f"building a pipe updates the pipe it joins (2 = east): {p1_upd}")
 F["raise"]("script_raised_destroy", lua.table_from({"entity": p2}))
@@ -2350,7 +2630,11 @@ for e in (pa, pb):
     F["raise"]("script_raised_built", lua.table_from({"entity": e}))
 tick(1)
 take()
-while g.game.tick % 60:
+# (Until fluids_power has run once, on its own phase, and the second is up: whatever tick the tests
+# above ended on.)
+fp_counts = g.package.loaded["scripts.fluids_power"].counts
+fp_runs = fp_counts.runs
+while fp_counts.runs == fp_runs or g.game.tick % 60:
     tick(1)
 msgs = take()
 pw = [v for m in of_type(msgs, "pw") for v in m["l"]]

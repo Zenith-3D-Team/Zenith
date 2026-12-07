@@ -13,6 +13,7 @@ const ModelLods := preload("res://scripts/world/model_lods.gd")
 const PipelineWarm := preload("res://scripts/world/pipeline_warm.gd")
 const ContactShade := preload("res://scripts/world/contact_shade.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 
 func _init() -> void:
@@ -79,6 +80,14 @@ func _collect_all(nat: Object, rng: RandomNumberGenerator, fails: int) -> void:
 			print("walk shapes: shape_key not in this DLL, skipped")
 		else:
 			fails += _shape_parity(nat, world_script)
+			if not nat.has_method(&"tree_xform"):
+				print("tree shapes: tree_xform not in this DLL, skipped")
+			else:
+				fails += _tree_parity(nat, world_script)
+			if not ClassDB.class_exists(&"ChunkWalkNative"):
+				print("walk job: ChunkWalkNative not in this DLL, skipped")
+			else:
+				fails += _walk_job_parity(world_script)
 	print("chunk_build_native_test: %d fails" % fails)
 	quit(1 if fails > 0 else 0)
 
@@ -485,7 +494,155 @@ func _shape_recs(world_script: GDScript, seed: int, n: int, unit0: int) -> Array
 	return out
 
 
+## --tree-shape (night-perf iteration 4): trees' first walk from tree templates against _walk_rec alone on the same
+## records: the same instance lists, record caches and far lists, transforms exact (NatureLooks' variations with
+## fallen trees, a tree without looks, model variants); then tree_xform against _model_transform on 20,000 spots.
+func _tree_parity(nat: Object, world_script: GDScript) -> int:
+	var protos := ProtoDB.new()
+	var kinds := [["tree-01", "tree"], ["tree-05", "tree"], ["zz-mod-tree", "tree"], ["inserter", "inserter"]]
+	var rows: Array = []
+	for i in kinds.size():
+		rows.append([i + 1, kinds[i][0], kinds[i][1], -0.5, -0.5, 0.5, 0.5, 200, 100, 50, 1, 1])
+	protos.add_entities(rows)
+	var meshes: Array = []
+	var box_arrays := BoxMesh.new().get_mesh_arrays()
+	for i in 12:
+		var am := ArrayMesh.new()
+		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, box_arrays)
+		if i % 2 == 0:
+			am.set_meta(ModelLods.ARRAYS_META, [])  # bakeable: merged far
+		meshes.append(am)
+	var seen := {}
+	for m in meshes:
+		seen[m] = true
+	if ModelLibrary._variants_version != ModelLibrary.ModelPacks.version:
+		ModelLibrary._variants.clear()
+		ModelLibrary._variants_version = ModelLibrary.ModelPacks.version
+	ModelLibrary._variants["tree-01"] = ["tree-01@p", "tree-01-1@p", "tree-01-2@p"]
+	var mk := func(seed: int, n: int, unit0: int) -> Array:
+		var rng := RandomNumberGenerator.new()
+		rng.seed = seed
+		var out: Array = []
+		for i in n:
+			var pid := rng.randi_range(1, 4)
+			var extra := {}
+			if rng.randf() < 0.5:
+				extra[ModelLibrary.VARIANT_KEY] = hash([i, seed, "tree"])
+			if rng.randf() < 0.1:
+				extra["d"] = 1  # marked for deconstruction: no model change
+			if rng.randf() < 0.02:
+				extra["zz"] = 1  # unknown: _walk_rec
+			var pos := Vector2(rng.randf_range(-60.0, 60.0), rng.randf_range(-60.0, 60.0))
+			var r = _shape_rec(world_script, unit0 + i + 1, pos, pid, 0, extra)
+			r.fixed = Vector2i(rng.randi_range(-15000, 15000), rng.randi_range(-15000, 15000))
+			r.pos = Vector2(r.fixed) / 256.0
+			out.append(r)
+		return out
+	var warm: Array = []
+	var cold: Array = []
+	for copy in 2:
+		warm.append(mk.call(3, 3000, 0))  # (a copy each run: a walk fills its records' caches)
+		cold.append(mk.call(5, 6000, 100000))
+	if ModelLibrary._resolved_gen != ModelLibrary.generation:
+		ModelLibrary._resolved.clear()
+		ModelLibrary._resolved_gen = ModelLibrary.generation
+	for list: Array in warm + cold:
+		for r in list:
+			var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+			var names := ModelLibrary.entity_models(proto.name, proto.type, r.extra, r.dir)
+			var mkey: String = names[0] if names.size() == 1 else "|".join(names)
+			if not ModelLibrary._resolved.has(mkey):
+				var mi: int = (int(r.proto_id) * 3 + absi(hash(mkey)) % 3) % meshes.size()
+				ModelLibrary._resolved[mkey] = [true, meshes[mi], [] if mi % 2 == 0 else [1]]
+	var probing_was: bool = Probing.on
+	Probing.on = true  # (the hits are counted with the probe on)
+	var native_was: bool = ChunkView.native_collect
+	var shape_was: bool = ChunkView.walk_shape
+	var tree_was: bool = ChunkView.tree_shape
+	var yaws: PackedFloat32Array = ChunkView.yaw_table(true)
+	if yaws.size() != 65536 * 4:
+		print("tree shapes: yaw table %d values" % yaws.size())
+		return 1
+	var made: Array = []
+	var times: Array = []
+	var hits := 0
+	var bad := 0
+	for k in 2:
+		ChunkView.native_collect = true
+		ChunkView.walk_shape = true
+		ChunkView.tree_shape = k == 1
+		ChunkView._shape_nat_tried = false
+		ChunkView._shape_nat = null
+		ChunkView._shapes.clear()
+		ChunkView._shape_counts.clear()
+		ChunkView._tree_shapes.clear()
+		PipelineWarm._seen_mesh = seen.duplicate()
+		var wv: ChunkView = ChunkView.new()
+		for r in warm[k]:
+			wv.entities[r.key] = r
+		wv._walk_records(ChunkView.DrawLists.new(), protos, {}, false, true, wv.build_serial)
+		wv.free()
+		if k == 1 and ChunkView._tree_shapes.is_empty():
+			print("tree shapes: no templates from the warm chunk")
+			bad += 1
+		var cv: ChunkView = ChunkView.new()
+		for r in cold[k]:
+			cv.entities[r.key] = r
+		var lists := ChunkView.DrawLists.new()
+		ChunkView.counters.erase("walk_shape_hits")
+		var t0 := Time.get_ticks_usec()
+		cv._walk_records(lists, protos, {}, false, true, cv.build_serial)
+		times.append(Time.get_ticks_usec() - t0)
+		if k == 1:
+			hits = int(ChunkView.counters.get("walk_shape_hits", 0))
+		made.append(lists)
+		cv.free()
+	bad += _shape_compare(made[0], made[1], cold[0], cold[1], "trees")
+	var n: int = cold[0].size()
+	print("tree shapes: first walk of %d records (3/4 trees): off %.2f us/rec, on %.2f us/rec, %d hits, %d templates, %d differ" % [
+		n, float(times[0]) / n, float(times[1]) / n, hits, ChunkView._tree_shapes.size(), bad])
+	if hits < n / 2:
+		print("tree shapes: too few hits (%d)" % hits)
+		bad += 1
+	# tree_xform against _model_transform, spot by spot (exact).
+	var tv: ChunkView = ChunkView.new()
+	var rng2 := RandomNumberGenerator.new()
+	rng2.seed = 17
+	var off := 0
+	var fallen := 0
+	for i in 20000:
+		var pid := rng2.randi_range(1, 3)
+		var proto2: ProtoDB.EntityProto = protos.entity(pid)
+		var r2 = _shape_rec(world_script, 500000 + i, Vector2.ZERO, pid, 0, {})
+		r2.fixed = Vector2i(rng2.randi_range(-2000000, 2000000), rng2.randi_range(-2000000, 2000000))
+		r2.pos = Vector2(r2.fixed) / 256.0
+		var g: Transform3D = tv._model_transform(proto2, r2)
+		var c: Transform3D = nat.tree_xform(r2.fixed, r2.pos, ChunkView.NatureLooks.ready_shapes(proto2.name), yaws)
+		if g.origin.y != 0.0 or g.basis.y.y < 0.99 * g.basis.get_scale().y:
+			fallen += 1
+		if g != c:
+			off += 1
+			if off < 6:
+				print("tree shapes: %s %s: gd %s, native %s" % [proto2.name, r2.fixed, var_to_str(g), var_to_str(c)])
+	tv.free()
+	print("tree shapes: tree_xform vs _model_transform: %d of 20000 differ (%d fallen or tipped)" % [off, fallen])
+	if off > 0 or fallen == 0:
+		bad += 1
+	ModelLibrary._resolved.clear()
+	ModelLibrary._variants.clear()
+	PipelineWarm._seen_mesh = {}
+	ChunkView._shapes.clear()
+	ChunkView._shape_counts.clear()
+	ChunkView._tree_shapes.clear()
+	ChunkView.native_collect = native_was
+	ChunkView.walk_shape = shape_was
+	ChunkView.tree_shape = tree_was
+	Probing.on = probing_was
+	return bad
+
+
 ## A record the shape table can take (no tree, paint, own pack, unknown key, cargo or covers).
+
 func _hittable(r) -> bool:
 	if int(r.proto_id) == 9 or r.covers != 0:
 		return false
@@ -642,3 +799,374 @@ func _ring_close(x: Array, y: Array) -> bool:
 		elif u != v:
 			return false
 	return true
+
+
+## --build-walk-worker (walk-t5): a chunk's records' pass with its rows made on a job thread against the main thread's
+## (the switch off) on copies of the same records: the lists exactly equal in order (every model's transforms
+## packed byte for byte, its records, rings, switchable, belt kinds and bounds, far lists, w_off) and every record's
+## cache; with no deadline (the job waited for), a deadline in the past (the build waits for the job, resumed as
+## world.gd does), a record edited while the job ran (that slice and the rest live) and one edited between slices;
+## on the job pool and with --job-pool=off. A chunk retired while its job runs lets the job go.
+func _walk_job_parity(world_script: GDScript) -> int:
+	var protos := ProtoDB.new()
+	var kinds := [["transport-belt", "transport-belt", 1], ["underground-belt", "underground-belt", 1], ["pipe", "pipe", 1],
+		["pipe-to-ground", "pipe-to-ground", 1], ["stone-wall", "wall", 1], ["rail-signal", "rail-signal", 1],
+		["assembling-machine-1", "assembling-machine", 3], ["inserter", "inserter", 1], ["tree-01", "tree", 1],
+		["train-stop", "train-stop", 2], ["electric-mining-drill", "mining-drill", 3], ["wooden-chest", "container", 1],
+		["gate", "gate", 1]]
+	var rows: Array = []
+	for i in kinds.size():
+		var h: float = float(kinds[i][2]) * 0.5
+		rows.append([i + 1, kinds[i][0], kinds[i][1], -h, -h, h, h, 200, 100, 50, kinds[i][2], kinds[i][2]])
+	protos.add_entities(rows)
+	var meshes: Array = []
+	var box_arrays := BoxMesh.new().get_mesh_arrays()
+	for i in (kinds.size() + 1) * 3:
+		var am := ArrayMesh.new()
+		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, box_arrays)
+		if i % 2 == 0:
+			am.set_meta(ModelLods.ARRAYS_META, [])
+		if i % 5 == 1 or i % 5 == 4:
+			am.set_meta(ContactShade.META, [[Rect2(-0.4, -0.45, 0.8, 0.9), 0.1], [Rect2(0.15, -0.5, 0.3, 0.2), 0.05]])
+		if i % 5 == 2:
+			am.set_meta(ContactShade.MASK_META, [Rect2(-1.2, -0.9, 2.4, 1.8), 3, -1])
+		meshes.append(am)
+	var part_lists: Array = [[], [], [1, 2]]
+	var seen := {}
+	for i in meshes.size():
+		if i % 7 != 5:
+			seen[meshes[i]] = true
+	if ModelLibrary._variants_version != ModelLibrary.ModelPacks.version:
+		ModelLibrary._variants.clear()
+		ModelLibrary._variants_version = ModelLibrary.ModelPacks.version
+	ModelLibrary._variants["assembling-machine-1"] = ["assembling-machine-1@p", "assembling-machine-1-1@p", "assembling-machine-1-2@p"]
+	ModelLibrary._variants["inserter"] = ["inserter@p", "inserter-1@p"]
+	if ModelLibrary._resolved_gen != ModelLibrary.generation:
+		ModelLibrary._resolved.clear()
+		ModelLibrary._resolved_gen = ModelLibrary.generation
+	var working := {}
+	for u in range(1, 6000, 3):
+		working[u] = 5 if u % 2 == 0 else 1  # some switched off, some working
+	var native_was: bool = ChunkView.native_collect
+	var shape_was: bool = ChunkView.walk_shape
+	var walk_was: bool = ChunkView.build_walk_worker
+	# (--tree-shape off here: the walk job, off by default, leaves trees to _walk_rec, so a mesh mixing tree hits and
+	# slow trees lists them in another order than collect_rows does: the same rows. _tree_parity covers trees.)
+	var tree_was: bool = ChunkView.tree_shape
+	ChunkView.tree_shape = false
+	var probing_was: bool = Probing.on
+	ChunkView.native_collect = true
+	ChunkView.walk_shape = true
+	ChunkView._shape_nat_tried = false
+	ChunkView._shape_nat = null
+	ChunkView._shapes.clear()
+	ChunkView._shape_counts.clear()
+	PipelineWarm._seen_mesh = seen.duplicate()
+	Probing.on = true
+	# Every model resolved, then a warm chunk of the same records: every shape the cold walks meet is known (a slow
+	# record adding one mid-walk would move later hits between the two paths' slices: same rows, other order).
+	_resolve_all(protos, _job_recs(world_script), meshes, part_lists)
+	ChunkView.build_walk_worker = false
+	var wv: ChunkView = ChunkView.new()
+	for r in _job_recs(world_script):
+		wv.entities[r.key] = r
+	wv._walk_records(ChunkView.DrawLists.new(), protos, working, false, true, wv.build_serial)
+	wv.free()
+	var bad := 0
+	# Cases: "sync" no deadline; "frames" a deadline in the past; "edit_wait" a record edited while the job runs;
+	# "edit_slice" one edited after the first slice was merged.
+	for pool in ["on", "off"]:
+		JobPool.set_mode(pool)
+		for how in ["sync", "frames", "edit_wait", "edit_slice"]:
+			var main_recs: Array = _job_recs(world_script)
+			var job_recs: Array = _job_recs(world_script)
+			var edit_at := -1
+			var mv: ChunkView = ChunkView.new()
+			for r in main_recs:
+				mv.entities[r.key] = r
+			var jv: ChunkView = ChunkView.new()
+			for r in job_recs:
+				jv.entities[r.key] = r
+			ChunkView.build_walk_worker = true
+			var jl := ChunkView.DrawLists.new()
+			var before: Dictionary = ChunkView.counters.duplicate()
+			var resumes := 0
+			if how == "sync":
+				jv._walk_records(jl, protos, working, false, true, jv.build_serial)
+			elif how == "frames" and pool == "on":
+				# Its snapshot read a slice a wait (walk-t5b): resumed between them as world.gd does.
+				jv._until = Time.get_ticks_usec() - 1
+				jv._walk_records(jl, protos, working, false, true, jv.build_serial)
+				var snaps := 0
+				while jv.building and jv._walk_id < 0 and snaps < 100:
+					snaps += 1
+					jv.resume_build(Time.get_ticks_usec() - 1)
+				if snaps < 3:
+					print("walk job: the snapshot waited %d times for %d records (3 slices a wait expected)" % [snaps, job_recs.size()])
+					bad += 1
+				while jv.building:
+					if jv.walk_waiting():
+						OS.delay_usec(200)
+						continue
+					resumes += 1
+					jv.resume_build(Time.get_ticks_usec() - 1)
+			else:
+				jv._until = Time.get_ticks_usec() - 1  # past: every wait taken
+				jv._walk_records(jl, protos, working, false, true, jv.build_serial)
+				if how == "edit_wait":
+					edit_at = _job_edit_target(job_recs, 0)
+					if edit_at >= 0:
+						_job_edit(job_recs[edit_at])
+				var guard := 0
+				while jv.building and guard < 1000000:
+					guard += 1
+					if jv.walk_waiting():
+						OS.delay_usec(200)
+						continue
+					resumes += 1
+					if how == "edit_slice" and edit_at < 0 and _job_merged_any(job_recs, ChunkView.COLLECT_SLICE):
+						edit_at = _job_edit_target(job_recs, ChunkView.COLLECT_SLICE * 2)
+						if edit_at >= 0:
+							_job_edit(job_recs[edit_at])
+					jv.resume_build(Time.get_ticks_usec() - 1)
+			var jobs := int(ChunkView.counters.get("walk_jobs", 0)) - int(before.get("walk_jobs", 0))
+			var stale := int(ChunkView.counters.get("walk_stale", 0)) - int(before.get("walk_stale", 0))
+			# The main thread's walk on the same records, the edit (if any) made before it.
+			if edit_at >= 0:
+				_job_edit(main_recs[edit_at])
+			ChunkView.build_walk_worker = false
+			var ml := ChunkView.DrawLists.new()
+			mv._walk_records(ml, protos, working, false, true, mv.build_serial)
+			var diff := _job_compare(ml, jl, main_recs, job_recs)
+			# (--job-pool=off: no walk job at all, walked as before: walk-t5b)
+			var want_jobs := 1 if pool == "on" else 0
+			var want_stale := 1 if how.begins_with("edit") and pool == "on" else 0
+			if jobs != want_jobs or stale != want_stale or (how.begins_with("edit") and edit_at < 0 and pool == "on"):
+				print("walk job (%s, pool %s): %d jobs, %d stale, edit at %d" % [how, pool, jobs, stale, edit_at])
+				diff += 1
+			print("walk job (%s, pool %s): %d records, %d resumes, edit at %d, %d stale, %d differ" % [how, pool, job_recs.size(), resumes, edit_at, stale, diff])
+			bad += diff
+			mv.free()
+			jv.free()
+	bad += _walk_job_stuck(world_script, protos, working)
+	bad += _walk_job_world_freed(world_script, protos, working)
+	# A chunk retired while its job runs: the job let go, none left counted.
+	JobPool.set_mode("on")
+	ChunkView.build_walk_worker = true
+	var live_before := ChunkView._walk_jobs_live
+	var rv: ChunkView = ChunkView.new()
+	for r in _job_recs(world_script):
+		rv.entities[r.key] = r
+	rv._until = Time.get_ticks_usec() - 1
+	rv._walk_records(ChunkView.DrawLists.new(), protos, working, false, true, rv.build_serial)
+	var rg := 0
+	while rv.building and rv._walk_id < 0 and rg < 100:  # (its snapshot read a slice a wait)
+		rg += 1
+		rv.resume_build(Time.get_ticks_usec() - 1)
+	var had := rv._walk_id >= 0
+	rv.retire()
+	if not had or rv._walk_id != -1 or ChunkView._walk_jobs_live != live_before:
+		print("walk job: retire while running: had %s, id %d, live %d (was %d)" % [had, rv._walk_id, ChunkView._walk_jobs_live, live_before])
+		bad += 1
+	rv.free()
+	JobPool.quit()
+	ModelLibrary._resolved.clear()
+	ModelLibrary._variants.clear()
+	PipelineWarm._seen_mesh = {}
+	ChunkView._shapes.clear()
+	ChunkView._shape_counts.clear()
+	ChunkView.native_collect = native_was
+	ChunkView.walk_shape = shape_was
+	ChunkView.build_walk_worker = walk_was
+	ChunkView.tree_shape = tree_was
+	Probing.on = probing_was
+	return bad
+
+
+## The walk job tests' records: three slices and a bit, every kind (_shape_recs), the same each call.
+func _job_recs(world_script: GDScript) -> Array:
+	return _shape_recs(world_script, 31, ChunkView.COLLECT_SLICE * 3 + 77, 0)
+
+
+func _resolve_all(protos: ProtoDB, recs: Array, meshes: Array, part_lists: Array) -> void:
+	for r in recs:
+		var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+		var names := ModelLibrary.entity_models(proto.name, proto.type, r.extra, r.dir)
+		var mkey: String = names[0] if names.size() == 1 else "|".join(names)
+		if not ModelLibrary._resolved.has(mkey):
+			var hh := absi(hash(mkey))
+			var mi: int = int(r.proto_id) * 3 + hh % 3
+			ModelLibrary._resolved[mkey] = [true, meshes[mi], part_lists[mi % part_lists.size()]]
+
+
+## The first record from `from` on that the snapshot took from a shape template (cache_gen SNAP_MARK, -2), a chest
+## first (its turned shape is known too).
+func _job_edit_target(recs: Array, from: int) -> int:
+	for i in range(from, recs.size()):
+		if int(recs[i].cache_gen) == -2 and int(recs[i].proto_id) == 12:
+			return i
+	for i in range(from, recs.size()):
+		if int(recs[i].cache_gen) == -2:
+			return i
+	return -1
+
+
+## An edit as world.gd makes one: the record turned, its cache dropped.
+func _job_edit(r) -> void:
+	r.dir = (int(r.dir) + 4) % 16
+	r.cache_gen = -1
+
+
+## Two walks' lists compared in order (each model's packed transforms byte for byte) and the records' caches.
+func _job_compare(a: ChunkView.DrawLists, b: ChunkView.DrawLists, ra: Array, rb: Array) -> int:
+	var bad := 0
+	var la := _job_rows(a)
+	var lb := _job_rows(b)
+	for k in la:
+		if la[k] != lb.get(k):
+			bad += 1
+			if bad <= 4:
+				print("walk job: %s differs\n  main %s\n  job  %s" % [k, str(la[k]).left(300), str(lb.get(k)).left(300)])
+	if la.size() != lb.size():
+		bad += 1
+		print("walk job: %d vs %d rows" % [la.size(), lb.size()])
+	for i in ra.size():
+		var x = ra[i]
+		var y = rb[i]
+		if int(x.cache_gen) != int(y.cache_gen) or x.cache_mesh != y.cache_mesh or x.cache_xform != y.cache_xform \
+				or x.cache_parts != y.cache_parts or x.cache_is_belt != y.cache_is_belt or x.cache_belt_kind != y.cache_belt_kind \
+				or str(x.cache_rings) != str(y.cache_rings) or str(x.cache_row) != str(y.cache_row):
+			bad += 1
+			if bad <= 6:
+				print("walk job: record %s's cache differs (gen %d vs %d)" % [x.key, x.cache_gen, y.cache_gen])
+	return bad
+
+
+## A DrawLists in order: per side and model its packed buffer (bytes), records and parts; rings, switchable, belt
+## kinds and bounds, far lists and w_off as they were appended.
+func _job_rows(l: ChunkView.DrawLists) -> Dictionary:
+	var out := {}
+	for side in [["keep", l.keep], ["merge", l.merge]]:
+		var p: ChunkView.DrawPart = side[1]
+		var tag: String = side[0]
+		var models: Array = []
+		for m in p.by_model:
+			var id := "%s %d" % [tag, (m as Object).get_instance_id()]
+			models.append(id)
+			out[id + " buf"] = ChunkView.ChunkPrepJob.pack_buffer(p.by_model[m], [], false, false).to_byte_array()
+			out[id + " recs"] = (p.recs_by_model[m] as Array).map(func(e: Array) -> String: return "%s %s" % [e[0].key, e[1]])
+			out[id + " parts"] = str(p.parts_by_model[m])
+		out[tag + " models"] = models
+		out[tag + " rings"] = str(p.rings)
+		out[tag + " switchable"] = str(p.switchable.keys())
+		var bk: Array = []
+		for m in p.belt_kinds:
+			bk.append("%d %s" % [(m as Object).get_instance_id(), p.belt_kinds[m]])
+		out[tag + " belt_kinds"] = bk
+		out[tag + " belt_box"] = str([p.belt_lo, p.belt_hi])
+		out[tag + " waiting"] = p.waiting
+	var far: Array = []
+	for m in l.far_xf:
+		var mid: int = (m as Object).get_instance_id()
+		far.append("%d %s %s %d" % [mid, l.far_type[m], l.far_parts[m], (l.far_xf[m] as Array).size()])
+		out["far buf %d" % mid] = ChunkView.ChunkPrepJob.pack_buffer(l.far_xf[m], [], false, false).to_byte_array()
+	out["far"] = far
+	out["far_slow"] = l.far_slow.map(func(r) -> String: return str(r.key))
+	out["w_off"] = str(l.w_off)
+	out["waiting"] = l.waiting
+	return out
+
+
+## walk-t5b: a walk job still queued WALK_STUCK_FRAMES frames on (a 1-thread pool busy with a long job) runs on the
+## main thread when the build is resumed, the same lists as the main path.
+func _walk_job_stuck(world_script: GDScript, protos: ProtoDB, working: Dictionary) -> int:
+	JobPool.set_mode("1")
+	ChunkView.build_walk_worker = true
+	JobPool.native()
+	var blocker: int = JobPool._pool.call("submit_test", 400000, 0, JobPool.NEAR)  # the only thread busy 0.4 s
+	var main_recs: Array = _job_recs(world_script)
+	var job_recs: Array = _job_recs(world_script)
+	var jv: ChunkView = ChunkView.new()
+	for r in job_recs:
+		jv.entities[r.key] = r
+	var jl := ChunkView.DrawLists.new()
+	var before: Dictionary = ChunkView.counters.duplicate()
+	jv._until = Time.get_ticks_usec() - 1
+	jv._walk_records(jl, protos, working, false, true, jv.build_serial)
+	var guard := 0
+	while jv.building and jv._walk_id < 0 and guard < 100:
+		guard += 1
+		jv.resume_build(Time.get_ticks_usec() - 1)
+	var waiting_first := jv.walk_waiting()
+	jv._walk_frame -= ChunkView.WALK_STUCK_FRAMES  # (as if two frames went by)
+	var waiting_later := jv.walk_waiting()
+	var t0 := Time.get_ticks_usec()
+	while jv.building and guard < 100000:
+		guard += 1
+		jv.resume_build(Time.get_ticks_usec() - 1)
+	var took := Time.get_ticks_usec() - t0
+	var inline := int(ChunkView.counters.get("walk_inline", 0)) - int(before.get("walk_inline", 0))
+	ChunkView.build_walk_worker = false
+	var mv: ChunkView = ChunkView.new()
+	for r in main_recs:
+		mv.entities[r.key] = r
+	var ml := ChunkView.DrawLists.new()
+	mv._walk_records(ml, protos, working, false, true, mv.build_serial)
+	var bad := _job_compare(ml, jl, main_recs, job_recs)
+	print("walk job (stuck on a 1-thread pool): waiting %s then %s, %d inline, done in %d us, %d differ" % [waiting_first, waiting_later, inline, took, bad])
+	if not waiting_first or waiting_later or inline != 1 or took > 300000:
+		bad += 1
+	JobPool.finish(blocker)
+	mv.free()
+	jv.free()
+	JobPool.set_mode("on")
+	return bad
+
+
+## walk-t5b: a world freed with a chunk still waiting for its walk job (world.gd _exit_tree, no reset()) lets the
+## job go: none left counted, the pool empty once drained.
+func _walk_job_world_freed(world_script: GDScript, protos: ProtoDB, working: Dictionary) -> int:
+	JobPool.set_mode("1")
+	ChunkView.build_walk_worker = true
+	JobPool.native()
+	var blocker: int = JobPool._pool.call("submit_test", 200000, 0, JobPool.NEAR)
+	var live_before := ChunkView._walk_jobs_live
+	var w: Node3D = world_script.new()
+	root.add_child(w)
+	var cv: ChunkView = ChunkView.new()
+	for r in _job_recs(world_script):
+		cv.entities[r.key] = r
+	w.chunks[Vector2i(5, 5)] = cv
+	cv._until = Time.get_ticks_usec() - 1
+	cv._walk_records(ChunkView.DrawLists.new(), protos, working, false, true, cv.build_serial)
+	var guard := 0
+	while cv.building and cv._walk_id < 0 and guard < 100:
+		guard += 1
+		cv.resume_build(Time.get_ticks_usec() - 1)
+	var had := cv._walk_id >= 0 and cv.walk_waiting()
+	root.remove_child(w)  # its _exit_tree, as end_game's queue_free
+	var live_after := ChunkView._walk_jobs_live
+	JobPool.finish(blocker)
+	var t_end := Time.get_ticks_msec() + 2000
+	while JobPool.pending() > 0 and Time.get_ticks_msec() < t_end:
+		JobPool.pump()
+		OS.delay_usec(500)
+	var left := JobPool.pending()
+	w.free()
+	var bad := 0
+	if not had or live_after != live_before or cv._walk_id != -1 or left != 0:
+		print("walk job: world freed: had %s, live %d (was %d), id %d, %d jobs left" % [had, live_after, live_before, cv._walk_id, left])
+		bad += 1
+	else:
+		print("walk job (world freed while waiting): job let go, 0 left")
+	cv.free()
+	JobPool.set_mode("on")
+	return bad
+
+
+## Whether a record of the first `n` has its cache written (the walk's first slice merged), for the edit between slices.
+func _job_merged_any(recs: Array, n: int) -> bool:
+	for i in mini(n, recs.size()):
+		if int(recs[i].cache_gen) == ModelLibrary.generation:
+			return true
+	return false

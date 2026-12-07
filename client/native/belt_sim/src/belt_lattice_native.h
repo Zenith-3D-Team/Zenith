@@ -8,6 +8,7 @@
 // records (tools/belt_draw_diff.py: 0 differences). Read belt_lattice.gd for the why.
 #pragma once
 
+#include "belt_curve_map.h"
 #include "belt_native_common.h"
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace godot {
@@ -51,6 +53,7 @@ public:
 	static constexpr i64 MASK_TILES = 16;
 	static constexpr i64 DRIFT = 24;
 	static constexpr i64 SPEED_CHECKS = 2;
+	static constexpr i64 UNFREEZE_CHECKS = 2;
 	static constexpr double LAYER_STEP = 0.006;
 	static constexpr i64 LAYERS = 4;
 	static constexpr i64 MAX_LENGTH = 1024;
@@ -69,6 +72,9 @@ public:
 	static constexpr double CAM_TURN = 0.996;
 	static constexpr double CAM_MARGIN = 3.0;
 	static constexpr double BAND_HYST = 1.5;
+	static constexpr int FULL_MISS_K = 2;
+	static constexpr int SPLIT_MISS_K = 3;
+	static constexpr i64 SPLIT_GAP_SLACK = 10;
 	// belt_sim.gd's lane kinds
 	enum Kinds { STRAIGHT = 1, CURVE = 2, UG_VISIBLE = 3, UG_HIDDEN = 4, SPLIT_IN = 5, SPLIT_OUT = 6, LOADER = 7, OTHER = 8 };
 
@@ -83,6 +89,9 @@ private:
 		i64 pend_v = -1;  // a new speed seen at pend_n checks in a row
 		i64 pend_n = 0;
 		i64 pend_t = 0;  // (settle) the tick pend_v was first seen at
+		i64 pend_f = -1;  // (unfreeze) sim front pos when pend_v was first seen
+		i64 pend_u = -1;  // (unfreeze) sim front uid when pend_v was first seen
+		i64 pend_seed_t = -1;  // (unfreeze) tick _process_unison_chain seeded pend_v to prevent same-tick double bump
 		i64 hole_at = -1;  // (settle) the tick of the newest hole cut in it while it stands (-1: none open)
 		i64 hole_v = 0;  // (settle) the speed the simulation has had the lane at since
 		std::vector<int> cells;
@@ -102,6 +111,7 @@ private:
 		i64 slide_more = 0;  // (close) slides queued after it (takes ahead while it slides)
 		i64 step_bal = 0;  // (creep_step) slides its fronts queued (+) less those close queued (-), not yet matched
 		i64 bal_t = -1;  // (creep_step) the tick step_bal last changed
+		bool stepped = false;  // (creep_step) moving since its steps handed it over: on its own phase, not its run's
 		i64 go_lo = -1;  // (start) the tick its motion started from, its record's clock held there before (-1: none)
 		i64 go_hi = -1;  // (start) the tick its motion stops, its record's clock held there after (-1: none)
 		i64 release_t = -1;  // (start) the tick its run in front was extended (-1: none): its next start is at once
@@ -109,6 +119,11 @@ private:
 		i64 open = 0;  // (mask_open) its end cells left unmarked: OPEN_EXIT, OPEN_ENTRY
 		i64 open_d = 0;  // (handover) how far its slots are off its items at its open end (0: none)
 		i64 go_next = -1;  // (start) stopping on go_hi: the tick it goes on again from there (-1: none)
+		bool look_set = false;
+		double look_lift_y = 0.0;
+		double look_pile = 0.07;
+		bool look_turns = false;
+		double look_height = 0.0;
 	};
 	struct LKind {
 		int base = -1;
@@ -129,6 +144,7 @@ private:
 	struct Arc {
 		bool ok = false;
 		double a[5] = { 0, 0, 0, 0, 0 };
+		beltcurve::Profile prof;  // (--belt-curve-speed) belt_curve_map.h
 	};
 	struct Look {
 		Vector3 lift;
@@ -151,6 +167,10 @@ private:
 
 	// --- belt_lattice.gd's state
 	beltn::Ordered<i64, Info> info;
+	std::unordered_map<i64, int> full_misses;
+	std::unordered_set<i64> split_outs;
+	std::unordered_set<i64> split_seam;
+	i64 seam_links_ver = -1;
 	beltn::Ordered<i64, Lane *> drawn;
 	beltn::Ordered<i64, LKind *> kinds;
 	beltn::Records records;
@@ -173,6 +193,7 @@ private:
 	i64 round_no = 0;
 	int planned_cap = -2;
 	std::unordered_map<i64, i64> feeds;  // lane key -> the drawn lane whose items go on into it
+	std::unordered_map<i64, i64> sim_feeds;  // downstream lane -> unique upstream lane across all lanes (via sim->next_of)
 	bool item_turns = true;  // belt_lattice.gd item_turns (set_item_turns)
 	bool turn_id = true;  // belt_lattice.gd turn_id (set_turn_id)
 	bool edge_shut = true;  // belt_lattice.gd edge_shut (set_edge_shut)
@@ -213,6 +234,11 @@ private:
 	bool standing_obs = true;  // belt_lattice.gd standing_obs
 	bool piles = true;
 	bool unison = true;  // belt_lattice.gd unison
+	bool run_unison = true;  // belt_lattice.gd run_unison
+	bool stack_sim = true;  // belt_lattice.gd stack_sim (--belt-draw-lattice-stack=read: off)
+	double curve_blend = 0.0;  // belt_lane_inset.gd curve_blend (belt_curve_map.h; 0: plain arcs as before)
+	bool lone_full = false;  // belt_lattice.gd lone_full (--belt-draw-lattice-lone=full: as before)
+	bool run_phase = true;  // belt_lattice.gd run_phase (--belt-draw-lattice-phase=run; map: as before)
 	bool settle = true;  // belt_lattice.gd settle (K19)
 	static constexpr i64 SETTLE_GAPS = 2;
 	static constexpr i64 HOLE_TICKS = 8;
@@ -267,9 +293,11 @@ private:
 	void _open_ends(const std::unordered_map<i64, i64> &front_at, i64 tick);
 	bool sim_full = true;
 	bool take_sync = true;
+	bool anti_blink = true;
 	static constexpr i64 CLOSE_MORE = 4;
 	void set_close(bool v) { close = v; }
 	void set_take_sync(bool v) { take_sync = v; }
+	void set_anti_blink(bool v) { anti_blink = v; }
 	void set_mask_inner(bool v) { mask_inner = v; }
 	void set_mask_own(bool v) { mask_own = v; }
 	void set_mask_open(bool v) { mask_open = v; }
@@ -281,6 +309,29 @@ private:
 	bool tail = true;  // (tail) belt_lattice.gd's
 	static constexpr i64 TAIL_NEED = 2 * GAP;
 	void set_tail(bool v) { tail = v; }
+	// (tail=stand) A lane flowing at about belt speed lets go of its tail at once, as before. A standing or slow lane keeps its
+	// full pattern until its own read, at or after the tail's tick, shows a gap, or the tail has held STAND_FALLBACK ticks.
+	// Off (the default): none of this runs and none of these maps is written (belt_lattice.gd: the GDScript lattice keeps the
+	// default rule).
+	bool tail_stand = false;
+	bool tail_log = false;  // (--belt-draw-lattice-tail-log) a counter line every 1800 ticks
+	struct ReadMark {
+		i64 tick = -1;
+		bool gap = false;  // that read showed the lane short of full (count, or a gap between items)
+	};
+	std::unordered_map<i64, ReadMark> read_mark;  // the last read applied to each lane
+	std::unordered_map<i64, ReadMark> read_pending;  // read since the last update; the update stamps it
+	std::unordered_map<i64, i64> tail_since;  // lane -> the update tick its tail condition began holding
+	std::unordered_map<i64, i64> tail_last;  // lane -> the last update tick it held
+	std::unordered_map<i64, double> flow_avg;  // lane -> the simulation's speed averaged over ~30 ticks
+	std::unordered_map<i64, i64> flow_at;
+	i64 tc_flow = 0, tc_read = 0, tc_fall = 0, tc_supp = 0, tc_print = 0;
+	static constexpr i64 STAND_FALLBACK = 120;
+	static constexpr i64 STAND_FLICKER = 6;
+	static constexpr i64 STAND_AVG_TICKS = 30;
+	static constexpr double STAND_FLOW = 0.98;  // of the belt's speed
+	void set_tail_stand(bool v) { tail_stand = v; }
+	void set_tail_log(bool v) { tail_log = v; }
 	std::unordered_map<i64, i64> fed_gone;  // (sim_full) belt_lattice.gd fed_gone
 	static constexpr i64 FED_GONE_TICKS = 1800;
 	void feed_gone(i64 key, i64 tick) { fed_gone[key] = tick; }
@@ -298,12 +349,22 @@ private:
 		ln->slide_more = 0;
 	}
 	void _close_behind(i64 key, i64 at);
+	void _process_unison_chain(i64 start_k, const int32_t *fr, const int32_t *lv, int n_lv, i64 tick,
+			const std::unordered_map<i64, int> &q_of, std::unordered_set<i64> &visited,
+			std::unordered_map<i64, i64> &chain_flow_q);
+	i64 _full_n(i64 length) const;
+	void _run_phases(const int64_t *keys_ptr, int nk, const int32_t *fr, i64 tick, std::unordered_map<i64, i64> &out);
+	void _run_unison_chains(const int64_t *keys_ptr, int nk, const int32_t *fr, const int32_t *lv, int n_lv, i64 tick,
+			std::unordered_map<i64, i64> &chain_flow_q);
 	void set_creep_flow(bool v) { creep_flow = v; }
-	bool creep_step = false;  // belt_lattice.gd creep_step
+	bool creep_step = true;  // belt_lattice.gd creep_step
 	static constexpr i64 STEP_BAL_TICKS = 90;
 	void set_creep_step(bool v) { creep_step = v; }
+	bool unfreeze = false;  // (--belt-draw-lattice-unfreeze) replace SETTLE_GAPS stall with hysteresis while keeping _creep_step and m[2] checks
+	void set_unfreeze(bool v) { unfreeze = v; }
+	bool get_unfreeze() const { return unfreeze; }
 	i64 _front_flow(Lane *ln, i64 u, i64 tick);
-	void _creep_step(Lane *ln, i64 u, i64 step, i64 f, i64 fv, bool has, i64 tick);
+	bool _creep_step(Lane *ln, i64 u, i64 step, i64 f, i64 fv, bool has, i64 tick);
 	bool _creep_flow(Lane *ln, i64 lv, i64 u, i64 step, i64 tick, i64 pred, i64 f);
 	void _creep_stop(Lane *ln, i64 r0, i64 tick);
 	void set_drawn_tick(i64 t) { drawn_tick = t; }
@@ -410,10 +471,22 @@ public:
 	void set_sim(Object *p_sim);
 	void set_small_pages(bool on) { records.set_small(on); }
 	void set_item_turns(bool on) { item_turns = on; }
+	// (--belt-item-yaw) the library-wide beltn::item_max_yaw: 0 every item faces one way, 0.35 = old.
+	void set_item_max_yaw(double y) { beltn::item_max_yaw = y; }
 	void set_turn_id(bool on) { turn_id = on; }
 	void set_edge_shut(bool on) { edge_shut = on; }
 	void set_mask_tiled(bool on) { mask_tiled = on; }
 	void set_tight_cull(bool on) { tight_cull = on; }
+	void set_run_unison(bool v) { run_unison = v; }
+	void set_stack_sim(bool v) { stack_sim = v; }
+	bool get_stack_sim() const { return stack_sim; }
+	bool get_run_unison() const { return run_unison; }
+	void set_lone_full(bool v) { lone_full = v; }
+	void set_curve_blend(double v);
+	double get_curve_blend() const { return curve_blend; }
+	Vector4 lane_point(i64 key, double pos) const { return _point(key, pos); }  // (tests) Job._point
+	void set_run_phase(bool v) { run_phase = v; }
+	bool get_run_phase() const { return run_phase; }
 	void set_shown(double t) { shown = t; }
 	void set_model_cap_near(bool on) { model_cap_near = on; }
 	void set_cap_anchor(const Vector2 &anchor, bool cam_led, const Vector3 &cam_pos, const Vector3 &cam_dir,

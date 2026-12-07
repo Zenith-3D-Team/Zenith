@@ -151,6 +151,26 @@ static func _first(name: String, sections: Array) -> String:
 	return _tidy(name)
 
 
+## M4 (the map search): the names in `sections` ("recipe-name", "item-name"...) whose text in the player's
+## language holds `needle` (lower case), each once, at most `limit`. None without an install's locale.
+static func names_containing(sections: Array, needle: String, limit := 400) -> Array:
+	_load()
+	var out: Array = []
+	if needle == "":
+		return out
+	var seen := {}
+	for section in sections:
+		var table: Dictionary = _sections.get(section, {})
+		for key in table:
+			if seen.has(key) or not _lookup(section, str(key)).to_lower().contains(needle):
+				continue
+			seen[key] = true
+			out.append(str(key))
+			if out.size() >= limit:
+				return out
+	return out
+
+
 ## References like __ITEM__iron-plate__ are replaced by that name.
 static func _lookup(section: String, key: String) -> String:
 	var table: Dictionary = _sections.get(section, {})

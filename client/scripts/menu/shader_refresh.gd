@@ -1,9 +1,20 @@
 @tool
 extends RefCounted
-## Rebuilds the GPU caches when shaders or the Godot version change: the first start of a new shader
-## stamp deletes Godot's shader cache (user://shader_cache) and pipeline cache (user://vulkan,
-## user://d3d12) and restarts cleanly, so every shader and pipeline is compiled fresh instead of read
-## from an older build.
+## Keeps Godot's GPU caches in step with the build. Godot's shader cache (user://shader_cache) is keyed by
+## each shader's content, so a file is only ever read for the exact same shader text: a new shader stamp
+## (a shader changed, an add-on's shaders switched on or updated) deletes nothing and restarts nothing; it
+## records the new stamp with warmed=0, so the staged warm-up runs in this start, unchanged shaders come from
+## the cache and only changed ones compile. A fresh profile (no stamp file yet; the engine has already made
+## user://shader_cache before any script) only writes the stamp. The caches are deleted and the game started
+## again only when the Godot engine changed (engine_id(): its version, commit hash and the engine binary's
+## size and time, so the official engine and our own template build differ), when the caches have grown past
+## CACHE_CAP_BYTES (old files are never read again but stay), or with --shader-refresh=force.
+## `--shader-refresh=clean` (and the legacy `=build` stamp) is the old way: any new stamp deletes the caches
+## and restarts.
+##
+## Pipeline caches: Vulkan keeps Godot's user://vulkan (deleted with the shader cache). Direct3D 12 has no
+## pipeline cache of Godot's own (user://d3d12 never exists; listed in case a later Godot adds one): Windows
+## keeps its own per exe path (%LOCALAPPDATA%\D3DSCache), outside the profile, which this never touches.
 ##
 ## Stamp composition (build_stamp()):
 ##   - Default (smart shader-hash): Godot version string + shader MD5 + "addons:" + addon_shader_hash().
@@ -17,14 +28,23 @@ extends RefCounted
 ##   stamp=<value>
 ##   warmed=<0|1>
 ##   driver=<rendering driver the warm-up ran on: d3d12, vulkan...>
-## Each driver keeps its own pipeline cache (user://d3d12, user://vulkan), so a warm-up on one doesn't
-## warm the other: switching Settings > Graphics > Renderer (or --rendering-driver) runs the staged
+##   engine=<engine_id() of the engine that wrote it>
+##   variants=<disabled scene-variant flags>,xr<0|1> (variants_id(): the shader versions the warm-up compiled)
+## A file with a stamp but no engine= line (every build before 0.3.2) counts as a changed engine when its
+## stamp differs (the old wipe and restart, once) and is just given the line when it matches.
+## The drivers' pipelines are kept apart (Vulkan's user://vulkan, D3D12's Windows cache), so a warm-up on
+## one doesn't warm the other: switching Settings > Graphics > Renderer (or --rendering-driver) runs the staged
 ## warm-up once on the new driver without deleting anything. A file with no driver= line was warmed on
 ## Vulkan (every build before 0.3.1).
+## The shader versions compiled (project.godot's `rendering/shader_compiler/disabled_scene_variants` and
+## `xr/shaders/enabled`, as Godot read them at start after engine.cfg's overrides, so `--shader-variants=all`
+## and `--xr-mode on` count): a start that compiles versions the warm-up left out (variants_need_warm())
+## runs the staged warm-up once, nothing deleted and no restart (Godot's cache keeps both sets). A file
+## with no variants= line (every build before this check) is taken as warmed with all versions.
 ## Backward compatibility: an older single-line stamp file ("<stamp>\n", with no "warmed=" line) is
 ## read as that stamp with warmed=0, so upgrading triggers one staged warm-up and records warmed=1.
 ##
-## The caches are read when the renderer starts, before any script, and the pipeline cache is written
+## When a wipe is due: the caches are read when the renderer starts, before any script, and the pipeline cache is written
 ## again when Godot shuts down normally, so deleting them in this run would do nothing: they are deleted,
 ## the same command line is started again, and this process waits for it hidden (wait_for_child): a
 ## launcher that waits on the process it started (launch.bat's start /wait, the editor's Run) would
@@ -42,10 +62,13 @@ extends RefCounted
 
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const Switches := preload("res://scripts/switches.gd")
+const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
 
 const BUILD_FILE := "user://build-stamp.txt"
 const BAKED_HASH_FILE := "res://data/shader_stamp.txt"
 const CACHE_DIRS := ["user://shader_cache", "user://vulkan", "user://d3d12"]
+## Past this the caches are deleted with the next new stamp (about 600 MB; a full warm-up writes ~150-250 MB).
+const CACHE_CAP_BYTES := 600 * 1024 * 1024
 
 ## Test overrides (leave at defaults in normal runs).
 static var build_file_override := ""
@@ -57,6 +80,9 @@ static var baked_hash_file_override := ""
 static var addon_roots_override: Variant = null
 static var restart_runner_override: Callable = Callable()
 static var driver_override := ""
+static var engine_override := ""
+static var cache_cap_override := -1
+static var variants_override := ""
 
 ## The restarted process this one waits for (0: none).
 static var child_pid := 0
@@ -70,25 +96,56 @@ static func restart_if_new_build() -> bool:
 	if arg == "off" or not _own_settings() or _is_headless() or OS.has_feature("web") or _has_user_arg("--shader-refresh-restarted"):
 		return false
 	var stamp := build_stamp()
+	var engine := engine_id()
 	var build_file := _build_file()
+	var had_file := FileAccess.file_exists(build_file)
 	var info: Dictionary = _read_build_file(build_file)
 	var had: String = str(info.get("stamp", ""))
-	if had == stamp and arg != "force":
-		return false
+	var had_engine: String = str(info.get("engine", ""))
+	var clean_way := arg == "clean" or arg == "build"
+	var why := ""
+	if arg == "force":
+		why = "forced"
+	elif clean_way:
+		if had == stamp:
+			return false
+		why = "new build"
+	else:
+		if not had_file or had == "":
+			# A fresh profile: the engine made user://shader_cache before this ran; nothing in it is stale.
+			print("[shader-refresh] first start: recording the build, nothing to delete")
+			_write_build_file(build_file, stamp, 0, "", engine)
+			return false
+		if had_engine == "":
+			if had == stamp:
+				_write_build_file(build_file, stamp, int(info.get("warmed", 0)), str(info.get("raw_driver", "")), engine, str(info.get("variants", "")))
+				return false
+			why = "new build from an engine before engine= was recorded"
+		elif had_engine != engine:
+			why = "new engine (%s, was %s)" % [engine, had_engine]
+		elif had == stamp:
+			return false
+		else:
+			var size := caches_size()
+			if size <= _cache_cap():
+				print("[shader-refresh] new shaders (%s, was %s): keeping the caches (%d MB), changed shaders compile in this start" % [stamp, had, size / (1024 * 1024)])
+				_write_build_file(build_file, stamp, 0, "", engine)
+				return false
+			why = "new shaders and the caches over the cap (%d MB > %d MB)" % [size / (1024 * 1024), _cache_cap() / (1024 * 1024)]
 	var caches: Array[String] = []
 	for d in _cache_dirs():
 		if DirAccess.dir_exists_absolute(d) or SafeDelete.is_link(_globalize(d)):
 			caches.append(d)
 	if caches.is_empty():
-		_write_build_file(build_file, stamp, 0)
+		_write_build_file(build_file, stamp, 0, "", engine)
 		return false
-	print("[shader-refresh] new build (%s, was %s): deleting %s and starting again" % [stamp, had if had != "" else "none", ", ".join(caches)])
+	print("[shader-refresh] %s (%s, was %s): deleting %s and starting again" % [why, stamp, had if had != "" else "none", ", ".join(caches)])
 	var failed: Array[String] = []
 	for d in caches:
 		if not SafeDelete.remove_tree_checked(_globalize(d)):
 			failed.append(d)
 	if failed.is_empty():
-		_write_build_file(build_file, stamp, 0)
+		_write_build_file(build_file, stamp, 0, "", engine)
 	else:
 		printerr("[shader-refresh] couldn't delete cache dir(s) (%s); keeping old stamp so next start retries" % ", ".join(failed))
 	var args := OS.get_cmdline_args()
@@ -160,8 +217,10 @@ static func wait_for_child(host: Node) -> void:
 			code = 0
 		print("[shader-refresh] the restarted process ended (exit code %d)" % code)
 		if code == 0:
+			QuitTrace.note("restarted process ended with exit code 0 (this one is killed)")
 			OS.kill(OS.get_process_id())
 		else:
+			QuitTrace.note("restarted process ended with exit code %d" % code)
 			host.get_tree().quit(code)
 	timer.timeout.connect(poll)
 	host.add_child(timer)
@@ -184,6 +243,8 @@ static func needs_compile() -> bool:
 		return true
 	if str(info.get("driver", "")) != current_driver():
 		return true
+	if variants_need_warm(str(info.get("variants", "")), variants_id()):
+		return true
 	return not DirAccess.dir_exists_absolute(_shader_cache_dir())
 
 
@@ -193,7 +254,39 @@ static func mark_warmed() -> void:
 		return
 	if _has_user_arg("--shader-refresh-clean-failed"):
 		return
-	_write_build_file(_build_file(), build_stamp(), 1, current_driver())
+	_write_build_file(_build_file(), build_stamp(), 1, current_driver(), engine_id(), variants_id())
+
+
+## The shader versions this start compiles: "<disabled scene-variant flags>,xr<0|1>" from ProjectSettings
+## (project.godot after engine.cfg's overrides, as the renderer read them at start). Zenith's: "15,xr0";
+## Godot's stock (`--shader-variants=all`): "0,xr1".
+static func variants_id() -> String:
+	if variants_override != "":
+		return variants_override
+	var off := int(ProjectSettings.get_setting("rendering/shader_compiler/disabled_scene_variants", 0))
+	var xr := bool(ProjectSettings.get_setting("xr/shaders/enabled", false))
+	return "%d,xr%d" % [off, 1 if xr else 0]
+
+
+## True when the versions `now` compiles include some the warm-up under `warmed` left out: a version kind
+## disabled then and enabled now, or the VR versions on now and off then. Fewer versions now (Godot's stock
+## back to Zenith's) need nothing: they were all warmed. An empty or unreadable `warmed` (a file from before
+## this check) counts as every version warmed.
+static func variants_need_warm(warmed: String, now: String) -> bool:
+	var w := _parse_variants(warmed)
+	var n := _parse_variants(now)
+	if w.is_empty() or n.is_empty():
+		return false
+	if (int(w["off"]) & ~int(n["off"])) != 0:
+		return true
+	return bool(n["xr"]) and not bool(w["xr"])
+
+
+static func _parse_variants(text: String) -> Dictionary:
+	var parts := text.strip_edges().split(",")
+	if parts.size() != 2 or not parts[0].is_valid_int() or not (parts[1] == "xr0" or parts[1] == "xr1"):
+		return {}
+	return {"off": int(parts[0]), "xr": parts[1] == "xr1"}
 
 
 ## The rendering driver this run draws with ("d3d12", "vulkan", ...).
@@ -201,6 +294,50 @@ static func current_driver() -> String:
 	if driver_override != "":
 		return driver_override
 	return RenderingServer.get_current_rendering_driver_name()
+
+
+## The Godot engine running this: version, commit hash and the engine binary's size and modified time
+## (the exe holds the engine, the game is in the .pck beside it), so the official engine and our own
+## template build of the same version differ, and so does every rebuild of our template.
+static func engine_id() -> String:
+	if engine_override != "":
+		return engine_override
+	var info := Engine.get_version_info()
+	var parts: Array[String] = [str(info.get("string", "")), str(info.get("hash", "")).left(12)]
+	var exe := OS.get_executable_path()
+	var f := FileAccess.open(exe, FileAccess.READ)
+	if f != null:
+		parts.append("exe:%d:%d" % [f.get_length(), FileAccess.get_modified_time(exe)])
+		f.close()
+	return " ".join(parts).replace(" ", "_")
+
+
+## Bytes in the cache folders (CACHE_DIRS), walked file by file; links aren't followed.
+static func caches_size() -> int:
+	var total := 0
+	for d in _cache_dirs():
+		var p := _globalize(d)
+		if DirAccess.dir_exists_absolute(p) and not SafeDelete.is_link(p):
+			total += _dir_size(p)
+	return total
+
+
+static func _dir_size(dir: String) -> int:
+	var total := 0
+	for sub in DirAccess.get_directories_at(dir):
+		var sp := dir.path_join(sub)
+		if not SafeDelete.is_link(sp):
+			total += _dir_size(sp)
+	for fname in DirAccess.get_files_at(dir):
+		var f := FileAccess.open(dir.path_join(fname), FileAccess.READ)
+		if f != null:
+			total += f.get_length()
+			f.close()
+	return total
+
+
+static func _cache_cap() -> int:
+	return cache_cap_override if cache_cap_override >= 0 else CACHE_CAP_BYTES
 
 
 ## Returns the build stamp string (see header).
@@ -384,7 +521,7 @@ static func _read_baked_hash() -> String:
 
 
 static func _read_build_file(path: String) -> Dictionary:
-	var out := {"stamp": "", "warmed": 0, "driver": "vulkan"}
+	var out := {"stamp": "", "warmed": 0, "driver": "vulkan", "raw_driver": "", "engine": "", "variants": ""}
 	if not FileAccess.file_exists(path):
 		return out
 	var text := FileAccess.get_file_as_string(path)
@@ -402,6 +539,11 @@ static func _read_build_file(path: String) -> Dictionary:
 			has_kv = true
 		elif line.begins_with("driver="):
 			out["driver"] = line.substr("driver=".length()).strip_edges()
+			out["raw_driver"] = out["driver"]
+		elif line.begins_with("engine="):
+			out["engine"] = line.substr("engine=".length()).strip_edges()
+		elif line.begins_with("variants="):
+			out["variants"] = line.substr("variants=".length()).strip_edges()
 		elif legacy_line == "":
 			legacy_line = line
 	if not has_kv and legacy_line != "":
@@ -410,7 +552,7 @@ static func _read_build_file(path: String) -> Dictionary:
 	return out
 
 
-static func _write_build_file(path: String, stamp: String, warmed: int, driver := "") -> void:
+static func _write_build_file(path: String, stamp: String, warmed: int, driver := "", engine := "", variants := "") -> void:
 	var parent := _globalize(path).get_base_dir()
 	if parent != "" and not parent.ends_with("://") and not DirAccess.dir_exists_absolute(parent):
 		DirAccess.make_dir_recursive_absolute(parent)
@@ -419,6 +561,10 @@ static func _write_build_file(path: String, stamp: String, warmed: int, driver :
 		var text := "stamp=%s\nwarmed=%d\n" % [stamp, 1 if warmed == 1 else 0]
 		if driver != "":
 			text += "driver=%s\n" % driver
+		if engine != "":
+			text += "engine=%s\n" % engine
+		if variants != "":
+			text += "variants=%s\n" % variants
 		f.store_string(text)
 		f.close()
 

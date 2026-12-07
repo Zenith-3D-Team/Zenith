@@ -256,6 +256,12 @@ class Group:
 	var _buf := PackedFloat32Array()
 	var _stride := 0
 	var _custom_off := 0
+	## --anim-write-hoist: _write's per-part answers (always moving, splitter roller, scattered start), worked
+	## out once for the group, not for each instance each write (part is fixed for a group's life).
+	var _part_known := false
+	var _p_always := false
+	var _p_roller := false
+	var _p_scatter := false
 
 	## The instances of an entity in this group (cargo bays' pieces put one entity in several).
 	func indices_of(key) -> Array:
@@ -357,6 +363,9 @@ var _sweep_wound_groups: Array = []
 var _sweep_stage := 0
 ## `--anim-sweep=old`: the whole cleanup in one frame every CLEANUP_INTERVAL.
 static var sweep_old := Switches.value("--anim-sweep") == "old"
+## _write's per-part answers kept on the group (Group._p_*), night-perf iteration 3: a new chunk's group
+## asked them for every instance (string searches on the model's name); `--anim-write-hoist=off` = before.
+static var write_hoist := Switches.on("--anim-write-hoist")
 var _time := 0.0
 var _epoch := 0
 var _migrate: Array = []  # chunk coords whose groups still need moving onto the current clock
@@ -842,14 +851,26 @@ func _write(group: Group, i: int, working: Dictionary) -> void:
 		working = heat_working  # (a heat pipe: its temperature says)
 	match group.kind:
 		KIND_GLOW, KIND_TIMED:
-			var always := part != null and (ALWAYS_ON.has(part.kind) or ALWAYS_MOVING.has(part.model) or _always_baked(part))
-			var st := _motion(key, unit, always, group.stateful[i] != 0, working, part != null and _splitter_roller(part))
+			var always: bool
+			var roller: bool
+			if write_hoist:
+				if not group._part_known:
+					group._part_known = true
+					group._p_always = part != null and (ALWAYS_ON.has(part.kind) or ALWAYS_MOVING.has(part.model) or _always_baked(part))
+					group._p_roller = part != null and _splitter_roller(part)
+					group._p_scatter = part != null and ModelLibrary.CYCLES.has(part.kind) and bool(ModelLibrary.CYCLES[part.kind].get("scatter", false))
+				always = group._p_always
+				roller = group._p_roller
+			else:
+				always = part != null and (ALWAYS_ON.has(part.kind) or ALWAYS_MOVING.has(part.model) or _always_baked(part))
+				roller = part != null and _splitter_roller(part)
+			var st := _motion(key, unit, always, group.stateful[i] != 0, working, roller)
 			if st.at < start:
 				st.change(start, st.on, st.glowing)  # the same motion, on the current clock
 			var loops := 0.0
 			if part != null and not st.at_rest():
 				var scatter := 0.0
-				if ModelLibrary.CYCLES.has(part.kind) and ModelLibrary.CYCLES[part.kind].get("scatter", false):
+				if group._p_scatter if write_hoist else (ModelLibrary.CYCLES.has(part.kind) and ModelLibrary.CYCLES[part.kind].get("scatter", false)):
 					scatter = float(hash(key) & 0xff) / 256.0  # starts out of step
 				loops = fposmod(part.rate * st.dist + part.phase + scatter, 1.0)
 			var flags := (1 if st.on else 0) + parity + (4 if st.glowing else 0) + (8 if int(working.get(unit, 0)) == SWITCHED_OFF else 0)
@@ -1195,6 +1216,26 @@ func sweep_some(usec: int) -> bool:
 ## How many entity states it holds (tests and probes).
 func state_count() -> int:
 	return _states.size()
+
+
+## 0..1 factor for whether a mining drill's animated drill bit is currently plunged down in the ore.
+## Returns 1.0 for drills without vertical plunge animation (e.g. spin-only drills).
+func drill_plunge_factor(unit: int, proto_name: String) -> float:
+	var parts: Array = ModelLibrary.parts_for(proto_name)
+	for p in parts:
+		if p is ModelLibrary.AnimPart:
+			var part := p as ModelLibrary.AnimPart
+			if part.kind == "baked" and not part.bake.is_empty():
+				var dd: Variant = part.bake.get("drill_down")
+				if dd is PackedFloat32Array and not (dd as PackedFloat32Array).is_empty():
+					var arr := dd as PackedFloat32Array
+					var st: State = _states.get(unit)
+					if st == null:
+						return 1.0
+					var loops := fposmod(part.rate * st.dist_at(_time) + part.phase, 1.0)
+					var idx := int(loops * float(arr.size())) % arr.size()
+					return float(arr[idx])
+	return 1.0
 
 ## Opens or shuts instance i of a linear group, writing it only when that changes.
 func _set_open(group: Group, i: int, st: State, open: bool) -> void:

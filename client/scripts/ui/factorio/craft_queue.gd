@@ -21,6 +21,11 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const CraftingPanel := preload("res://scripts/ui/factorio/crafting_panel.gd")
+const ItemSounds := preload("res://scripts/fx/item_sounds.gd")
+const Sfx := preload("res://scripts/fx/sfx.gd")
+
+## W4: no crafting_finished for an entry gone this soon after a cancel from the queue.
+const CANCEL_QUIET_MS := 2000
 
 ## Slots in the row until the HUD's layout says how many fit (this many fill a row at 1280x720
 ## beside the weapons).
@@ -59,6 +64,9 @@ var _more_slots: Array[Slot] = []
 var pinned := false
 ## The queue's entries now (count > 0), in order.
 var _entries: Array = []
+## W4: the game's first entry the last refresh ({} none) and when a craft was last cancelled here.
+var _crafting := {}
+var _cancel_at := -CANCEL_QUIET_MS
 
 
 func _ready() -> void:
@@ -115,6 +123,7 @@ func refresh() -> void:
 	for e in model.craft_queue:
 		if e is Dictionary and int(e.get("count", 0)) > 0:
 			_entries.append(e)
+	_finished_sound()
 	var shown := shown_in_row()
 	while _slots.size() < shown:
 		_slots.append(_new_slot(_slots.size()))
@@ -269,6 +278,27 @@ func _pie_rate() -> float:
 	return speed / energy * _ticks_per_s / 60.0
 
 
+## W4: Factorio's crafting_finished ("tsss") once a whole entry the player asked for is done: the game's first
+## entry gone from the queue, not one it queued as an intermediate ("pre") nor one cancelled just before.
+## `--inv-move-sfx=off`: silent as before.
+func _finished_sound() -> void:
+	var first := {}
+	for e: Dictionary in _entries:
+		if not e.get("predicted", false):
+			first = e
+			break
+	var was := _crafting
+	_crafting = first
+	if was.is_empty() or not ItemSounds.sounds_on or was.get("pre", false):
+		return
+	for e: Dictionary in _entries:
+		if str(e.get("recipe", "")) == str(was.get("recipe", "")) and not e.get("predicted", false):
+			return  # still crafting it, or moved back behind an intermediate queued in front of it
+	if Time.get_ticks_msec() - _cancel_at < CANCEL_QUIET_MS:
+		return
+	Sfx.play_utility("crafting_finished")
+
+
 func _new_slot(_i: int) -> Slot:
 	var s := Slot.new()
 	s.theme_type_variation = "FQueueSlot"
@@ -278,6 +308,7 @@ func _new_slot(_i: int) -> Slot:
 		var n := 5 if button_index == MOUSE_BUTTON_RIGHT else 1
 		if shift:
 			n = int(s.get_meta("count", 1))
+		_cancel_at = Time.get_ticks_msec()
 		model.cancel_craft(int(s.get_meta("index", 1)), n)
 	s.clicked.connect(on_click)
 	add_child(s)

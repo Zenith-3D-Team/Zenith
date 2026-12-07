@@ -46,6 +46,14 @@ over = {name: strip((ep.get(pid[name]) or [0] * 5)[4:]) for name in ("inserter",
 check(over["inserter"] == [{"ip": [0, -1], "id": [0, 1.2], "rs": 0.014, "es": 0.035}] and over["roboport"] == [{"lr": 25, "cr": 55}]
       and over["offshore-pump"] == [{"fb": [[0, -0.5, 0, "o"]]}],
       f"eprops' overlay: inserter pickup and drop and hand speeds, roboport areas, fluid connections: {over}")
+# B2: a turret's range for the build cursor (`tr`), its min range (`tmr`) and turn range (`ttr`) when it has them;
+# an artillery turret's from its gun.
+tur = {n: ((ep.get(pid[n]) or [0] * 5)[4:] or [{}])[0] for n in ("gun-turret", "flamethrower-turret", "artillery-turret")}
+check(tur["gun-turret"].get("tr") == 18 and "tmr" not in tur["gun-turret"] and "ttr" not in tur["gun-turret"]
+      and tur["flamethrower-turret"].get("tr") == 30 and tur["flamethrower-turret"].get("tmr") == 6
+      and tur["flamethrower-turret"].get("ttr") == 0.3333 and tur["flamethrower-turret"].get("tbd") == 1
+      and tur["artillery-turret"].get("tr") == 224 and tur["artillery-turret"].get("tmr") == 32,
+      f"B2: eprops gives turrets' range, min range and turn range: {tur}")
 # N9: a storage tank's pipeline joins (`fj`, its four connections from its fluid box prototype), never `fb` (no arrows on
 # tanks); a pipe and a pipe to ground carry `pc` on their records instead, and get neither.
 tank_ep = ((ep.get(pid["storage-tank"]) or [0] * 5)[4:] or [{}])[0]
@@ -56,6 +64,27 @@ check(tank_ep.get("fj") == [[-1, -1, 0, "b"], [1, 1, 4, "b"], [1, 1, 8, "b"], [-
 ore_ep = strip((ep.get(pid["iron-ore"]) or [0] * 5)[4:])
 check(ore_ep == [{"ms": "base/sound/axe-mining-test", "rk": "basic-solid"}] and "ms" not in ((ep.get(pid["tree-01"]) or [0] * 5)[4:] or [{}])[0],
       f"J11: eprops carries an entity's own mining sound (zenith-mining-sounds), none for those without: {ore_ep}")
+# v032-open-sounds: an entity's window sounds (`os`, `cs`: [prefix, volume x 100]) from zenith-mining-sounds, none
+# for one without; the UtilitySounds machine_gui_* (`ou`) and the entity-ghost's own (`og`) on the message itself.
+chest_ep = ((ep.get(pid["wooden-chest"]) or [0] * 5)[4:] or [{}])[0]
+ins_ep = ((ep.get(pid["inserter"]) or [0] * 5)[4:] or [{}])[0]
+check(chest_ep.get("os") == ["base/sound/wooden-chest-open", 60] and "cs" not in chest_ep and "os" not in ins_ep
+      and eprops[0].get("ou") == [["core/sound/machine-gui-open", 50], ["core/sound/machine-gui-close", 29]]
+      and eprops[0].get("og") == [["base/sound/open-close/ghost-entity-open", 70], ["base/sound/open-close/ghost-entity-close", 70]],
+      f"eprops: window sounds os/cs per entity, ou the default, og the ghost's: {chest_ep} {eprops[0].get('ou')} {eprops[0].get('og')}")
+# v032-snd-w3: an entity's own mined sound (`md`) and a vehicle's sounds (`vs`) per entity; on the message the
+# ghost's build sounds by size (`gb`), the thresholds (`ua`, `ba`), tiles' sounds by tile id (`tsd`, a tile the game
+# hasn't left out) and raw fish's eat sound (`cu`).
+tree_ep = ((ep.get(pid["tree-01"]) or [0] * 5)[4:] or [{}])[0]
+car_ep = ((ep.get(pid["car"]) or [0] * 5)[4:] or [{}])[0]
+e0 = eprops[0] if eprops else {}
+check(tree_ep.get("md") == ["base/sound/particles/tree-mined", 40]
+      and car_ep.get("vs") == [["base/sound/car-engine-start", 67], ["base/sound/car-engine-stop", 67], 0, ["base/sound/car-breaks", 20], 150],
+      f"v032-snd-w3: eprops md per entity, vs a car's: {tree_ep} {car_ep}")
+check(e0.get("ua") == [1.5, 6.5, 15, 26] and e0.get("ba") == [50, 200, 400] and len(e0.get("gb") or []) == 4
+      and e0.get("cu") == {"raw-fish": ["base/sound/eat", 60]}
+      and [r[1:] for r in e0.get("tsd") or []] == [[["core/sound/building-concrete-small", 100], 0, 0, ["base/sound/deconstruct-bricks", 80]]],
+      f"v032-snd-w3: eprops gb, ua, ba, tsd, cu: {[e0.get(k) for k in ('gb', 'ua', 'ba', 'tsd', 'cu')]}")
 # Step 5 task 3a: the steps' sounds (zenith-step-sounds) go after eprops, in parts each well under the
 # smallest byte budget a tick (4096), the sounds first; names become ids, and a name the game hasn't is left out.
 STEP_BUDGET = 4096
@@ -1136,7 +1165,7 @@ for t in ("bi", "mv"):
             late.append((t, a, firsts[a], b))
 check(not late, f"rate changes: each bi and mv comes no later than the last one said (late: {late[:5]})")
 # With near_rate on (default) and <=150 movers, mv caps at period 4 across levels 2 and 3 (off 30th/60th).
-g.storage.f3d_perf = None
+g.storage.f3d_perf = lua.table_from({"near_rate": True, "near_rate_yield": False})
 for level in (2, 3):
     send({"t": "hello", "v": 1, "sid": "s1", "w": 1, "z": 1})
     send({"t": "rate", "l": level})
@@ -1148,6 +1177,7 @@ for level in (2, 3):
     mv_ps = {m.get("p") for m in of_type(near_mv_msgs, "mv")}
     check(mv_gaps == {4} and mv_ps == {4} and all(k % 4 == 1 for k in mv_ks),
           f"near_rate rate {level}: small mover count (<=150) caps mv period at 4: gaps={mv_gaps}, p={mv_ps}")
+g.storage.f3d_perf = None
 send({"t": "rate", "l": 0})
 tick(120)
 take()
@@ -1158,8 +1188,8 @@ for level in range(4):
                       (("st", 30), ("wires", 30), ("en", 10), ("seg", 2), ("life", 60), ("fp", 60), ("tr", 30), ("ts", 6), ("gi", 30), ("rc", 10))}
 check(periods[0] == {"st": 30, "wires": 30, "en": 10, "seg": 2, "life": 60, "fp": 60, "tr": 30, "ts": 6, "gi": 30, "rc": 10}
       and periods[1] == periods[0]
-      and periods[2] == dict(periods[0], st=60, wires=60, en=20, seg=4, life=120)
-      and periods[3] == {"st": 120, "wires": 120, "en": 40, "seg": 8, "life": 240, "fp": 120, "tr": 60, "ts": 12, "gi": 60, "rc": 20},
+      and periods[2] == dict(periods[0], st=60, wires=60, en=20, seg=4, life=120, rc=20)
+      and periods[3] == {"st": 120, "wires": 120, "en": 40, "seg": 8, "life": 240, "fp": 120, "tr": 60, "ts": 12, "gi": 60, "rc": 40},
       f"rate: tier 2 jobs slow from level 2, tier 3 from level 3, each up to its longest: {periods}")
 g.storage.f3d.rate = None
 # The belt simulation's own job: its updates are reads of the input spots, so they slow last and little.

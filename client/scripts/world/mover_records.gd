@@ -44,6 +44,7 @@ const SIM_NEXT_CARGO := 256  # simulated Leg 2 cargo state
 const ROBOT_FULL_SPEED := 2.5
 const ROBOT_WORK_STILL := 0.3
 const ROBOT_ARMS_REACH := 0.6
+const ROBOT_GRIP_RATE := 4.5
 
 var data := PackedFloat32Array()
 ## Per slot: the clock ticks (absolute, float64) of A, B, C, D and of the write, and the epoch it
@@ -83,6 +84,12 @@ func alloc() -> int:
 	data[slot * FLOATS + 12] = float(HIDDEN)
 	_dirty = true
 	return slot
+
+
+## Room for `n` more records at once (one growth, one new texture) instead of a doubling at a time.
+func reserve(n: int) -> void:
+	while _used + n - _free.size() > _rows * PER_ROW:
+		_grow()
 
 
 func release(slot: int) -> void:
@@ -431,7 +438,7 @@ func state(slot: int) -> Dictionary:
 	var turn := wrapf(d[o + 16] - d[o + 17], -PI, PI)
 	var average := walked / maxf(drawn - d[o + 8], 0.5) * pace * r if drawn > d[o + 8] else 0.0
 	return {"pos": Vector3(at.x, d[o + 13], at.y), "yaw": d[o + 17] + turn * exp(-TURN_RATE * since),
-		"walked": d[o + 14] + walked, "speed": speed * pace * r, "average": average, "still": still / r, "since": since, "flags": flags,
+		"walked": d[o + 14] + walked, "speed": speed * pace * r, "average": average, "still": still / r, "since": since, "grip_since": since, "flags": flags,
 		"carried": Vector4(d[o + 16], d[o + 17], d[o + 18], d[o + 19]), "kind": Vector4(d[o + 20], d[o + 21], d[o + 22], d[o + 23])}
 
 
@@ -440,6 +447,8 @@ func _state_sim(o: int, d: PackedFloat32Array, flags: int) -> Dictionary:
 	var now := _f32(c.y if flags & ODD else c.x)
 	var r := maxf(rate, 1.0)
 	var since := maxf(now - d[o + 15], 0.0) / r
+	var grip_since := since
+	var carried_w: float = d[o + 19]
 	var at := Vector2(d[o], d[o + 1])
 	var speed_tpt := 0.0
 	var still_ticks := 0.0
@@ -463,7 +472,12 @@ func _state_sim(o: int, d: PackedFloat32Array, flags: int) -> Dictionary:
 		speed_tpt = d[o + 27]
 		var since2 := maxf(now - maxf(d[o + 15], d[o + 9]), 0.0) / r
 		yaw = d[o + 17] + wrapf(d[o + 14] - d[o + 17], -PI, PI) * exp(-TURN_RATE * since2)
-		if (flags & SIM_NEXT_CARGO) != 0:
+		var has_c := (out_flags & CARGO) != 0
+		var want_c := (flags & SIM_NEXT_CARGO) != 0
+		if has_c != want_c:
+			carried_w = 1.0 if has_c else 0.0
+			grip_since = since2
+		if want_c:
 			out_flags |= CARGO
 		else:
 			out_flags &= ~CARGO
@@ -473,19 +487,24 @@ func _state_sim(o: int, d: PackedFloat32Array, flags: int) -> Dictionary:
 		var end_t := maxf(d[o + 9], d[o + 10])
 		still_ticks = maxf(now - end_t, 0.0) + d[o + 25]
 		if had_leg2:
-			if (flags & SIM_NEXT_CARGO) != 0:
+			var since2 := maxf(now - maxf(d[o + 15], d[o + 9]), 0.0) / r
+			var has_c := (out_flags & CARGO) != 0
+			var want_c := (flags & SIM_NEXT_CARGO) != 0
+			if has_c != want_c:
+				carried_w = 1.0 if has_c else 0.0
+				grip_since = since2
+			if want_c:
 				out_flags |= CARGO
 			else:
 				out_flags &= ~CARGO
-			var since2 := maxf(now - maxf(d[o + 15], d[o + 9]), 0.0) / r
 			yaw = d[o + 17] + wrapf(d[o + 14] - d[o + 17], -PI, PI) * exp(-TURN_RATE * since2)
 		else:
 			yaw = d[o + 14] + wrapf(d[o + 16] - d[o + 14], -PI, PI) * exp(-TURN_RATE * since)
 	at += Vector2(d[o + 6], d[o + 7]) * exp(-d[o + 24] * since)
 	var spd := speed_tpt * r
 	return {"pos": Vector3(at.x, d[o + 13], at.y), "yaw": yaw,
-		"walked": 0.0, "speed": spd, "average": spd, "still": still_ticks / r, "since": since, "flags": out_flags,
-		"carried": Vector4(d[o + 16], d[o + 17], d[o + 18], d[o + 19]), "kind": Vector4(d[o + 20], d[o + 21], d[o + 22], d[o + 23])}
+		"walked": 0.0, "speed": spd, "average": spd, "still": still_ticks / r, "since": since, "grip_since": grip_since, "flags": out_flags,
+		"carried": Vector4(d[o + 16], d[o + 17], d[o + 18], carried_w), "kind": Vector4(d[o + 20], d[o + 21], d[o + 22], d[o + 23])}
 
 
 ## Only where a record's mover is drawn now (as state()["pos"], with less to do).
@@ -642,10 +661,14 @@ static func robot_anim(st: Dictionary) -> Vector4:
 		return Vector4.ZERO
 	var carried: Vector4 = st["carried"]
 	var since: float = st["since"]
+	var grip_since: float = float(st.get("grip_since", since))
 	var amount := move_toward(carried.z, clampf(float(st["speed"]) / ROBOT_FULL_SPEED, 0.0, 1.0), 3.0 * since)
 	var working: bool = flags & BUILDER and (not (flags & SIMULATED) or (flags & SIM_WORKING) != 0) and float(st["still"]) > ROBOT_WORK_STILL
 	var reach := 0.0
-	if working:
+	if (flags & BUILDER) == 0:
+		var want_grip := 1.0 if (flags & CARGO) != 0 else 0.0
+		reach = move_toward(carried.w, want_grip, ROBOT_GRIP_RATE * grip_since)
+	elif working:
 		var began := maxf(since - (float(st["still"]) - ROBOT_WORK_STILL), 0.0)
 		reach = move_toward(move_toward(carried.w, 0.0, 3.0 * began), ROBOT_ARMS_REACH, 3.0 * (since - began))
 	else:
@@ -666,6 +689,9 @@ func robot_carry(slot: int) -> Vector2:
 	var r := maxf(rate, 1.0)
 	if (flags & SIMULATED) != 0:
 		var since := maxf(now - d[o + 15], 0.0) / r
+		var grip_since := since
+		var carried_w: float = d[o + 19]
+		var out_flags := flags
 		var speed_tpt := 0.0
 		var still_ticks := 0.0
 		if (flags & SIM_ORBIT) != 0:
@@ -674,17 +700,40 @@ func robot_carry(slot: int) -> Vector2:
 			speed_tpt = d[o + 27]
 		elif d[o + 10] > d[o + 9] + 1e-4 and now < d[o + 10]:
 			speed_tpt = d[o + 27]
+			var has_c := (out_flags & CARGO) != 0
+			var want_c := (flags & SIM_NEXT_CARGO) != 0
+			if has_c != want_c:
+				carried_w = 1.0 if has_c else 0.0
+				grip_since = maxf(now - maxf(d[o + 15], d[o + 9]), 0.0) / r
+			if want_c:
+				out_flags |= CARGO
+			else:
+				out_flags &= ~CARGO
 		else:
+			var had_leg2 := d[o + 10] > d[o + 9] + 1e-4
 			still_ticks = maxf(now - maxf(d[o + 9], d[o + 10]), 0.0) + d[o + 25]
+			if had_leg2:
+				var has_c := (out_flags & CARGO) != 0
+				var want_c := (flags & SIM_NEXT_CARGO) != 0
+				if has_c != want_c:
+					carried_w = 1.0 if has_c else 0.0
+					grip_since = maxf(now - maxf(d[o + 15], d[o + 9]), 0.0) / r
+				if want_c:
+					out_flags |= CARGO
+				else:
+					out_flags &= ~CARGO
 		var amount := move_toward(d[o + 18], clampf(speed_tpt * r / ROBOT_FULL_SPEED, 0.0, 1.0), 3.0 * since)
 		var stl := still_ticks / r
-		var working := (flags & BUILDER) != 0 and (flags & SIM_WORKING) != 0 and stl > ROBOT_WORK_STILL
+		var working := (out_flags & BUILDER) != 0 and (out_flags & SIM_WORKING) != 0 and stl > ROBOT_WORK_STILL
 		var reach := 0.0
-		if working:
+		if (out_flags & BUILDER) == 0:
+			var want_grip := 1.0 if (out_flags & CARGO) != 0 else 0.0
+			reach = move_toward(carried_w, want_grip, ROBOT_GRIP_RATE * grip_since)
+		elif working:
 			var began := maxf(since - (stl - ROBOT_WORK_STILL), 0.0)
-			reach = move_toward(move_toward(d[o + 19], 0.0, 3.0 * began), ROBOT_ARMS_REACH, 3.0 * (since - began))
+			reach = move_toward(move_toward(carried_w, 0.0, 3.0 * began), ROBOT_ARMS_REACH, 3.0 * (since - began))
 		else:
-			reach = move_toward(d[o + 19], 0.0, 3.0 * since)
+			reach = move_toward(carried_w, 0.0, 3.0 * since)
 		return Vector2(amount, reach)
 	var after := maxf(now - d[o + 15], 0.0)
 	var lag := _lag_after(o, after)
@@ -721,7 +770,10 @@ func robot_carry(slot: int) -> Vector2:
 	var stl := still / r
 	var working := (flags & BUILDER) != 0 and stl > ROBOT_WORK_STILL
 	var reach := 0.0
-	if working:
+	if (flags & BUILDER) == 0:
+		var want_grip := 1.0 if (flags & CARGO) != 0 else 0.0
+		reach = move_toward(d[o + 19], want_grip, ROBOT_GRIP_RATE * since)
+	elif working:
 		var began := maxf(since - (stl - ROBOT_WORK_STILL), 0.0)
 		reach = move_toward(move_toward(d[o + 19], 0.0, 3.0 * began), ROBOT_ARMS_REACH, 3.0 * (since - began))
 	else:

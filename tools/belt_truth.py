@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Belt items' truth test: the client's own model of straight runs (belt_items.gd: Plain,
+"""Belt truth test.
+
+    python tools/belt_truth.py [--compare "<switches A>" "<switches B>"] [--save <copy> --at x,y] ...
+        THE IN-GAME TEST: real Factorio and the client in a window, what is drawn against the game, frame by
+        frame, with a PASS/FAIL (tools/belt_truth_run.py has the options; docs/leads/belts.md the process).
+
+The headless subcommands below are older: the client's own model of straight runs (belt_items.gd: Plain,
 _move_plains, _chains; belt_items.lua's `br`) measured tick by tick against the game.
 
     python tools/belt_truth.py survey [--at -272,-14] [--radius 24]
@@ -47,6 +53,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import rcon  # noqa: E402
 
 MOD = "__factorio-3d-bridge__"
+OLD_COMMANDS = ("survey", "record", "compare", "oracle")  # the headless replay tools; anything else: the window run
 LANE_KEYS = 8
 DIRS = {0: (0, -1), 4: (1, 0), 8: (0, 1), 12: (-1, 0)}
 
@@ -917,6 +924,9 @@ def oracle(args):
 
 
 def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in OLD_COMMANDS:
+        import belt_truth_run
+        sys.exit(belt_truth_run.main(sys.argv[1:]))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Levels of detail</title>
+<meta name="zenith-doc" content="group=World &amp; rendering; order=2; summary=How models, whole chunks and the far horizon get simpler with size on screen, and how each step hands over without a pop.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
+.controls button,.controls select{min-height:32px}.controls input[type=range]{min-height:32px}
+.fig .wide{min-width:760px}
+canvas{touch-action:none}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style>
+</head><body><main>
+<h1>Levels of detail</h1>
+<p class="lead">Drawing every bolt of every machine to the horizon would melt any GPU. Zenith draws less the smaller something is on screen, in four layers that hand over to each other.</p>
+
+<h2>What it does and why</h2>
+<p>Near the camera every entity is a full 3D model. A model has up to four simplified versions (<em>levels</em>) besides the full one, and a chunk's copies switch level when the error the simplification would cause is smaller than a pixel. Further out, a whole chunk's entities are <em>merged</em> into a few big meshes. Past the chunks the client has loaded, <em>Distant Horizon</em> draws the charted rest of the map as a coarse terrain-and-buildings surface in square sections that get larger with distance. In normal play each step is decided by <strong>how big a tile looks on screen</strong> (the size in pixels), not by distance alone, so a high-up camera simplifies sooner than a low one. Every step cross-fades, so you rarely see a pop.</p>
+
+<h2>Diagram</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 1040 210" role="img" aria-label="LOD layers by distance">
+<rect class="box" x="10" y="40" width="190" height="100" rx="6"/><text x="20" y="62">1. Model levels</text><text x="20" y="80" style="font-size:11px">model_lods.gd makes them,</text><text x="20" y="96" style="font-size:11px">chunk_view.gd update_lods</text><text x="20" y="112" style="font-size:11px">picks; 0.3 s screen-door fade</text>
+<rect class="box" x="220" y="40" width="200" height="100" rx="6"/><text x="230" y="62">2. Far merges</text><text x="230" y="80" style="font-size:11px">world/far_chunks.gd merges a</text><text x="230" y="96" style="font-size:11px">chunk's entities into a few</text><text x="230" y="112" style="font-size:11px">meshes; far_merge_cache.gd</text><text x="230" y="126" style="font-size:11px">keeps them</text>
+<rect class="box" x="440" y="40" width="200" height="100" rx="6"/><text x="450" y="62">3. Zoom rule</text><text x="450" y="80" style="font-size:11px">world/zoom_lod.gd: merge below</text><text x="450" y="96" style="font-size:11px">18 px a tile, whole above 22.5;</text><text x="450" y="112" style="font-size:11px">0.4 s cross-fade</text>
+<rect class="box" x="660" y="40" width="190" height="100" rx="6"/><text x="670" y="62">4. Distant Horizon</text><text x="670" y="80" style="font-size:11px">distant_horizon.gd: sections</text><text x="670" y="96" style="font-size:11px">of 4..64 chunks, lod_mesher.gd,</text><text x="670" y="112" style="font-size:11px">lod_cache.gd (ZLOD files)</text>
+<rect class="box" x="870" y="40" width="160" height="100" rx="6"/><text x="880" y="62">MultiMeshes</text><text x="880" y="80" style="font-size:11px">repeated geometry is drawn</text><text x="880" y="96" style="font-size:11px">instanced, one set per chunk,</text><text x="880" y="112" style="font-size:11px">never a node per entity</text>
+<path class="a" d="M200 90H220M420 90H440M640 90H660M850 90H870"/>
+<text x="10" y="180" style="font-size:12px">near the camera (big on screen) &#8594; far (small on screen)</text>
+</svg>
+<figcaption>Layers 1-3 act on chunks the client has built; layer 3 is the rule that decides layer 2 (and feeds layer 1) in normal play; layer 4 covers beyond them.</figcaption></figure>
+
+<h2>Try it: pixels a tile and the zoom rule</h2>
+<p>The formula is the real one from <code>zoom_lod.gd</code>: pixels a tile = <code>lines / (2 &middot; tan(fov/2)) / distance</code>, with the default camera's field of view of 35 degrees and the picture's lines counted only up to 1080 (so 1440p and 4K merge where 1080p does, and the render scale does not change it). A far chunk <em>merges</em> below 18 px a tile and is <em>whole again</em> above 22.5 (a 1.25 hysteresis band so it does not flicker). Sweep the distance to see the two thresholds and the 0.4 s cross-fade; the picture is one-dimensional (distance from the camera to the chunk's nearest point), the real test is the same number per chunk.</p>
+<figure class="fig">
+<div class="controls">
+<label>Window lines <select id="lines"><option>720</option><option selected>1080</option><option>1440</option><option>2160</option></select></label>
+<label>Chunk's distance from camera (tiles) <input id="dist" type="range" min="10" max="300" value="60"></label><span id="distv">60</span>
+<label>Camera to character (tiles) <input id="zoom" type="range" min="20" max="200" value="60"></label><span id="zoomv">60</span>
+<button id="sweep">Sweep distance</button>
+</div>
+<canvas id="cv" width="1000" height="150" aria-label="Zoom rule"></canvas>
+<div id="info" style="font-size:14px;margin-top:6px"></div>
+<figcaption>Green = whole, amber = the hysteresis band (keeps whatever it was), orange = merged. The bracket is the circle round the character that never merges; it shrinks from 40 to 16 tiles as the character's tiles get small on screen (between 18 and 27 px a tile, smooth-step), <code>--zoom-lod-near</code>.</figcaption></figure>
+
+<h2>The layers in detail</h2>
+<h3>1. Model levels</h3>
+<p><code>model_lods.gd</code> makes up to four simplified versions of each model (<code>MAX_LODS</code>) and decides each level's <em>error</em>: how far in tiles the simplified shape may differ from the full one. For each chunk, <code>chunk_view.gd</code> <code>update_lods</code> takes the distance from the camera to the chunk's nearest point times the error one pixel allows, and <code>ModelLods.level_for</code> picks the level whose error fits, with a 1.2 hysteresis. Within 40 tiles of the character (<code>NEAR_GUARD</code>) a chunk takes the finer of that and the older character-anchored measure, so close views keep their detail. Textured models (modellers' packs) switch only once they are also small on screen. A switch changes the MultiMesh's mesh only, so machine states and moving parts stay in step.</p>
+<p>To keep this cheap, <code>world.gd</code> looks at chunks in <em>bands of rings</em> round the camera's chunk (<code>LOD_BANDS</code>: rings 2, 3, 4, 6, 9, 13, 19, 28, 40, 58, 84). The two rings nearest are looked at every frame; a band further out only after the camera has moved 3% of the band's distance (<code>LOD_LOOK_AGAIN</code>), a slice a frame under the <code>lods</code> budget. These rings say <em>how often to look</em>, not which level is drawn. At most 16 switches a frame (<code>LOD_SWITCH_CAP</code>), at most 4 of them cross-fading (<code>LOD_FADE_CAP</code>); climbing and zooming fast switch without fades. Past 1,700 loaded chunks, those more than 12 rings out pick 1,500 a frame.</p>
+<h3>2. Far merges</h3>
+<p><code>far_chunks.gd</code> gathers a far chunk's entities (in C++, <code>FarGatherNative</code>, as a job on the job pool's far lane) and merges them into a few meshes; finished merges are put in under the <code>far_install</code> budget. A look at every chunk runs every 0.5 s a slice (<code>far_decide</code>). A chunk coming near keeps its merged mesh in a least-recently-used memory (192 MB or 1,024 chunks by default, <code>--far-merge-cache</code>, <code>far_merge_cache.gd</code>); going far again with nothing changed shows it with no gather, bake or merge. The disk form (<code>user://far-merge-cache</code>, 512 MB) is opt-in. <code>NEAR_FOCUS</code> is the circle round the character kept whole (40 tiles).</p>
+<h3>3. The zoom rule (<code>--zoom-lod</code>)</h3>
+<p>Before it, merging went by distance from the character in three zoom tiers, which kept everything within about 43-54 tiles in full detail however small it was (12 px a tile at the furthest default zoom). Now both the far merges and the model levels measure from the camera. At 1080 lines and 35 degrees a chunk merges beyond about 95 tiles from the camera and is whole again inside about 76 (<code>zoom_lod.gd</code> comments). A merge or unmerge cross-fades for 0.4 s through the same 4x4 screen-door dither the model levels use, timed by the shaders' clock so the main thread sets each MultiMesh twice (start, end); the merged mesh casts the shadow from the fade's start and the whole MultiMeshes until its end. Measured headless over a busy mock base at the furthest default zoom: chunk MultiMesh surfaces in view 581 to 359, triangles 13.0 M to 10.9 M (no GPU numbers).</p>
+<h3>4. Distant Horizon</h3>
+<p>A set of up to five rings of square sections of 4, 8, 16, 32 and 64 chunks across (<code>SECTION_CHUNKS</code>). Each ring reaches out to a distance <em>in chunks</em> that depends on the "Distant horizon LOD dropoff" setting and is cut at the Distant Horizon radius (default 96 chunks; the setting goes to 512). A section's grid has cells of 2 to 64 tiles depending on the quality preset. The innermost sections are hidden under chunks that are loaded in full. Sections are baked and meshed on Godot's worker pool; the main thread only gathers the section's chunk rows and the mesh job samples the grid on its worker (<code>--dh-sample-worker</code>), and finished meshes are put in within the <code>lod_install</code> budget. The data is the bridge's <code>lod</code> messages for charted, already-generated chunks only (<code>lod_sub</code> asks, <code>lodm</code>/<code>lodr</code> list what exists), decoded in C++ on the parse thread (<code>--native-lod-decode</code>) and cached in 16x16-chunk <code>ZLOD</code> region files (<code>lod_cache.gd</code>). A section's old mesh stays up as a <em>retiring</em> node until the sections over it are built; they are looked up by key and only after something could free them (<code>--dh-retire-index</code>).</p>
+<p>Try the rings: pick the setting and the radius. Rings that start beyond the radius do not exist; a ring cannot start inside the loaded square.</p>
+<figure class="fig">
+<div class="controls">
+<label>Quality <select id="dq"><option>minimal</option><option>low</option><option selected>medium</option><option>high</option><option>ultra</option></select></label>
+<label>Dropoff <select id="dd"><option>near</option><option selected>balanced</option><option>far</option></select></label>
+<label>Radius (chunks) <input id="dr" type="range" min="16" max="512" value="96"></label><span id="drv">96</span>
+<label>Loaded view (chunks) <input id="dv" type="range" min="2" max="50" value="8"></label><span id="dvv">8</span>
+</div>
+<canvas id="dh" width="520" height="420" aria-label="Distant Horizon rings"></canvas>
+<div id="dhinfo" class="tablewrap" style="font-size:13px;margin-top:6px"></div>
+<figcaption>Concentric squares are the rings (half-width in chunks, drawn on a square-root scale so the near rings stay visible); the amber square is the loaded view. The reaches and cell sizes are the tables in <code>distant_horizon.gd</code>; the sections' alignment to the next level's stride is not drawn.</figcaption></figure>
+<h3>Resting inserter arms in regions</h3>
+<p>The same idea used for draw calls: resting inserter arms are drawn by one MultiMesh per arm mesh per <code>n</code> x <code>n</code> chunks instead of one per chunk (<code>--rest-arms-region=&lt;n&gt;|off</code>, default <code>2</code> in the code; 4 culled coarsely and drew the most triangles in the second PC's bench). In the first test, with 4 x 4 regions, 2,000 arms in 40 chunks went from 520 to 52 MultiMeshInstance3Ds (headless; the default was set to 2 afterwards).</p>
+
+<h2>Why it is built this way</h2>
+<p>LODs are purely visual; Factorio never knows about them. The data they use (entities, tile colours, heights) comes from the same bridge messages as near chunks, so nothing is predicted: a far section is rebuilt when its grid changes and cached between sessions. Each layer is a trade between main-thread work and what the GPU draws: merging cost is paid once on a worker and kept; levels are picked in bands with a switch cap so a single frame never switches a whole ring at once; all four layers cross-fade because a visible pop is worse than a slightly late switch.</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table><tr><th>Switch</th><th>Default</th><th>Effect</th></tr>
+<tr><td><code>--zoom-lod</code></td><td>on</td><td><code>off</code>: far merges and model levels by the character-anchored tiers as before</td></tr>
+<tr><td><code>--zoom-lod-px=&lt;n&gt;</code></td><td>18</td><td>pixels a tile below which a far chunk merges (whole again at 1.25 times)</td></tr>
+<tr><td><code>--zoom-lod-near=&lt;tiles&gt;</code></td><td>16</td><td>circle round the character kept whole at the furthest zoom (40 when zoomed in)</td></tr>
+<tr><td><code>--zoom-lod-fade</code></td><td>on</td><td><code>off</code>: merges switch at once</td></tr>
+<tr><td><code>--lod-fade-free-later</code></td><td>on</td><td><code>off</code>: fade copies freed in the frame the fade ends</td></tr>
+<tr><td><code>--lod-slice</code>, <code>--lod-pass=every-frame</code></td><td>on, bands</td><td><code>off</code>: unbudgeted whole-ring switches; the pass over every chunk every frame</td></tr>
+<tr><td><code>--lod-snap-motion=flat</code>, <code>--cut-settle=whole</code>, <code>--cut-detect=old</code></td><td>new</td><td>flight fixes undone (see Rendering and frame time)</td></tr>
+<tr><td><code>--far-merge-cache</code></td><td><code>memory</code></td><td><code>off</code>: merged meshes let go on coming near; <code>disk</code> also keeps them on disk; <code>--far-merge-cache-mb</code> (192), <code>--far-merge-cache-count</code> (1024), <code>--far-merge-disk-mb</code> (512)</td></tr>
+<tr><td><code>--far-gather</code></td><td><code>job</code></td><td><code>native</code>: C++ on the main thread; <code>main</code>/<code>off</code>: GDScript</td></tr>
+<tr><td><code>--distant-horizon=off|&lt;chunks&gt;</code></td><td>96</td><td>radius 16..512 chunks, or off; also <code>--distant-horizon-quality=</code> (minimal to ultra), <code>--distant-horizon-dropoff=near|balanced|far</code></td></tr>
+<tr><td><code>--dh-sample-worker</code>, <code>--dh-retire-index</code>, <code>--dh-vis-incremental</code>, <code>--dh-sub-scan</code></td><td>on</td><td><code>off</code> (<code>old</code> for the scan): the older main-thread code</td></tr>
+<tr><td><code>--dh-async-io</code></td><td>on</td><td><code>off</code>: synchronous cache reads and main-thread encoding</td></tr>
+<tr><td><code>--native-lod-decode</code></td><td>on</td><td><code>off</code>: GDScript decode of <code>lod</code></td></tr>
+<tr><td><code>--rest-arms-region</code></td><td>2</td><td><code>off</code> (or 1): one set of arms per chunk</td></tr>
+<tr><td><code>--probe-lines=&lt;n&gt;</code></td><td>64 headless</td><td>headless tests count the window as n lines so size-based LOD is realistic</td></tr></table></div>
+<p>Numbers (<code>PROGRESS.md</code>, headless): Distant Horizon retiring nodes 26-34 ms to about 1 µs a frame idle on about 1,000 sections (<code>perf-w4-dh</code>); a heavy section's main-thread sampling about 94 to about 0.9 ms (<code>perf-w3-bridge</code>); <code>lod</code> decode 40.6 to 4.8 µs a message (<code>perf-world-3</code>). Constants: LOD_SWITCH_CAP 16, LOD_FADE_CAP 4, model fade 0.3 s, zoom fade 0.4 s, NEAR_FOCUS 40, merge 18 px, whole 22.5 px.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The zoom rule has only been counted headless (a census); no GPU numbers and the shaders were not compiled headless. The cross-fades are not yet seen in a window. <span class="tag">per STATUS.md</span></li>
+<li>The Distant Horizon work in <code>perf-w4-dh</code> and <code>perf-w3-bridge</code> was not measured again on a mega-base afterwards; the radius of the loaded view and Distant Horizon are separate settings.</li>
+<li>Far merges' disk form (<code>--far-merge-cache=disk</code>) is not shown to save main-thread time, so it is off.</li>
+<li>Parked, not on main: the frame-target branch <code>alt/walk-t3</code> of the walk-stutter work. <span class="tag">per STATUS.md</span></li>
+<li><span class="tag">not verified</span> the exact edge alignment of sections between rings (the code snaps each ring to the next level's stride; the picture above does not draw it).</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/world/zoom_lod.gd</code> - the pixel rule, thresholds, near circle, fade constants.</li>
+<li><code>client/scripts/world/model_lods.gd</code>, <code>chunk_view.gd</code> (<code>update_lods</code>) and <code>world.gd</code> (<code>LOD_BANDS</code>) - model levels and their looking schedule.</li>
+<li><code>client/scripts/world/far_chunks.gd</code>, <code>far_merge_cache.gd</code> - far merges and their cache.</li>
+<li><code>client/scripts/world/distant_horizon.gd</code> (<code>ring_sections</code>), <code>lod_mesher.gd</code>, <code>lod_cache.gd</code>, <code>lod_data.gd</code> - Distant Horizon.</li>
+<li><code>client/scripts/world/inserter_arms.gd</code> - resting arms in regions.</li>
+<li>PROGRESS.md: zoom-lod, perf-w4-dh, perf-w3-bridge, perf-world-3, fly-a, rel-031-restbatch.</li>
+</ul>
+
+<script>
+(function(){
+function $(i){return document.getElementById(i);}
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim();}
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+var FOV=35,MERGE=18,FULL=22.5;
+var cv=$('cv'),g=cv.getContext('2d'),merged=false,fade=0,sweeping=false,sdir=1;
+function focal(lines){return Math.min(lines,1080)/(2*Math.tan(FOV/2*Math.PI/180));}
+function ss(a,b,x){var t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t);}
+function draw(){
+ var lines=+$('lines').value,d=+$('dist').value,z=+$('zoom').value,f=focal(lines);
+ $('distv').textContent=d;$('zoomv').textContent=z;
+ var px=f/d,dm=f/MERGE,dw=f/FULL,fpx=f/z,R=16+(40-16)*ss(MERGE,MERGE*1.5,fpx);
+ var was=merged;
+ if(px<MERGE)merged=true;else if(px>FULL)merged=false;
+ if(was!==merged)fade=0.4;
+ g.clearRect(0,0,1000,150);
+ var X=function(t){return 20+t/300*960;};
+ g.fillStyle=css('--ok');g.fillRect(X(0),40,X(Math.min(dw,300))-X(0),26);
+ g.fillStyle=css('--accent');g.fillRect(X(dw),40,Math.max(0,X(Math.min(dm,300))-X(dw)),26);
+ g.fillStyle=css('--warn');if(dm<300)g.fillRect(X(dm),40,X(300)-X(dm),26);
+ g.fillStyle=css('--fg');g.font='12px system-ui';
+ g.fillText('whole',X(0)+4,57);if(dm<300)g.fillText('merged',X(Math.min(dm+4,280)),57);
+ g.fillText('0',X(0),34);g.fillText('300 tiles from the camera',X(300)-150,34);
+ g.fillText('whole until '+dw.toFixed(0)+' | merges beyond '+dm.toFixed(0),X(0),90);
+ g.strokeStyle=css('--fg');g.lineWidth=3;g.beginPath();g.moveTo(X(d),30);g.lineTo(X(d),74);g.stroke();g.lineWidth=1;
+ g.fillText('this chunk',Math.min(X(d)+6,900),34);
+ var a=z-R,b=z+R;g.strokeStyle=css('--accent2');g.lineWidth=2;g.beginPath();g.moveTo(X(a),112);g.lineTo(X(a),122);g.lineTo(X(Math.min(b,300)),122);g.lineTo(X(Math.min(b,300)),112);g.stroke();g.lineWidth=1;
+ g.fillStyle=css('--fg');g.fillText('circle kept whole round the character: '+R.toFixed(0)+' tiles',X(Math.max(a,0)),140);
+ var s='A tile is <b>'+px.toFixed(1)+' px</b> at this chunk ('+Math.min(lines,1080)+' lines counted). ';
+ s+=merged?'<b style="color:var(--warn)">Merged</b>. ':'<b style="color:var(--ok)">Whole</b>. ';
+ s+=(px>=MERGE&&px<=FULL)?'In the hysteresis band: it keeps its last state. ':'';
+ s+=fade>0?'<b>Cross-fading ('+fade.toFixed(2)+' s left of 0.4 s).</b>':'No fade running.';
+ s+=' The character\'s tiles are '+fpx.toFixed(1)+' px, so its circle is '+R.toFixed(0)+' tiles (16 at 18 px or less, 40 at 27 px or more).';
+ $('info').innerHTML=s;
+}
+$('lines').onchange=draw;$('dist').oninput=function(){sweeping=false;draw();};$('zoom').oninput=draw;
+$('sweep').onclick=function(){sweeping=!sweeping;$('sweep').textContent=sweeping?'Stop sweep':'Sweep distance';};
+setInterval(function(){if(sweeping){var v=+$('dist').value+sdir*2;if(v>=300){v=300;sdir=-1;}if(v<=10){v=10;sdir=1;}$('dist').value=v;}if(fade>0)fade=Math.max(0,fade-0.05);draw();},50);
+draw();
+
+// Distant Horizon rings: constants from distant_horizon.gd
+var SEC=[4,8,16,32,64];
+var PRE={near:[16,40,88,192,512],balanced:[24,56,120,248,512],far:[36,84,168,320,512]};
+var CELL={minimal:[8,16,32,64,64],low:[4,16,32,64,64],medium:[4,8,16,32,64],high:[2,4,8,16,32],ultra:[2,2,4,8,16]};
+var cols=['#3d8b4f','#2f6f9f','#8a6fb0','#c98a1b','#b8572b'];
+var dc=$('dh'),dg=dc.getContext('2d');
+function drawDH(){
+ var q=$('dq').value,dp=$('dd').value,R=+$('dr').value,inner=+$('dv').value;
+ $('drv').textContent=R;$('dvv').textContent=inner;
+ var rp=PRE[dp],r=[],k;
+ r[0]=Math.min(Math.max(rp[0],inner),R);
+ for(k=1;k<4;k++)r[k]=Math.min(Math.max(rp[k],r[k-1]),R);
+ r[4]=R;
+ var last=0;for(k=1;k<5;k++)if(r[k]>r[k-1])last=k;
+ dg.clearRect(0,0,520,420);
+ var cx=260,cy=210,sc=function(v){return Math.sqrt(v/512)*200;};
+ for(k=last;k>=0;k--){var h=sc(r[k]);dg.fillStyle=cols[k]+'44';dg.strokeStyle=cols[k];dg.fillRect(cx-h,cy-h,2*h,2*h);dg.strokeRect(cx-h,cy-h,2*h,2*h);}
+ var hv=sc(inner);dg.strokeStyle=css('--accent');dg.lineWidth=2;dg.strokeRect(cx-hv,cy-hv,2*hv,2*hv);dg.lineWidth=1;
+ dg.fillStyle=css('--fg');dg.font='12px system-ui';dg.fillText('loaded view '+inner+' chunks',cx-hv+4,cy-hv+14);
+ var t='<table><tr><th>Level</th><th>Reaches (chunks)</th><th>Section (chunks)</th><th>Cell (tiles)</th></tr>';
+ for(k=0;k<=last;k++)t+='<tr><td>'+k+'</td><td>'+(k===0?0:r[k-1])+' to '+r[k]+'</td><td>'+SEC[k]+' ('+SEC[k]*32+' tiles)</td><td>'+CELL[q][k]+'</td></tr>';
+ t+='</table>'+(last<4?'<div>Levels '+(last+1)+' to 4 do not exist at this radius.</div>':'');
+ $('dhinfo').innerHTML=t;
+}
+['dq','dd','dr','dv'].forEach(function(i){$(i).oninput=drawDH;$(i).onchange=drawDH;});
+drawDH();
+})();
+</script>
+</main></body></html>

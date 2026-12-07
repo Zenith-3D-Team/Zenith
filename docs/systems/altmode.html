@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Alt-mode overlays</title>
+<meta name="zenith-doc" content="group=World &amp; rendering; order=6; summary=What Alt-mode draws over a factory (recipes, filters, chest contents, modules, fluids, arrows, robot cargo), where each icon's data comes from and how it is kept cheap.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+.sw{font-size:13px}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+select,label{font-size:14px}
+
+.controls button,.controls select,.controls input[type=range]{min-height:32px}
+.controls input[type=range]{min-width:120px;flex:1 1 140px;max-width:260px}
+.fig canvas{touch-action:pan-y;width:100%}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--muted);margin:6px 0}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.stat b{color:var(--fg)}
+.fig svg[width="1040"]{min-width:760px}.fig svg[width="700"]{min-width:520px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Alt-mode overlays</h1>
+<p class="lead">Hold Alt in Factorio and every machine shows what it is set to make, every chest what it holds, every pipe the fluid in it. Zenith draws the same overlay flat over the 3D world. The interesting part is where each kind of icon gets its data, because Factorio sends no event when most of them change.</p>
+
+<h2>What it does and why</h2>
+<p>Alt-mode is not one thing but several layers, each fed by a different message from the bridge mod, and each rebuilt only for the map chunk (32x32 tiles) that changed. Icons are drawn with Factorio's own sprites read from the install, have no disc behind them, only a soft dark shadow, and are projected through the camera and sized with the zoom (clamped between 4 and 40 pixels, hidden below 3). Where icons overlap on screen the one nearest the camera is in front.</p>
+<ul>
+<li><strong>Recipes and filters</strong> (assembler, furnace, inserter, loader, splitter, drill, storage chest, the first four requests of a requester or buffer chest): the entity's record carries them as <code>extra.ai</code>, so every loaded building has its icon the moment it arrives. Changes come as <code>aiu</code>.</li>
+<li><strong>Chest contents:</strong> what a container holds (up to four kinds, most first, no counts): <code>ac</code>, sent only while Alt-mode is on.</li>
+<li><strong>Machine rows:</strong> modules in machines, science packs in labs, ammo in turrets, a cargo wagon's four most-stacked kinds: <code>am</code>. A locomotive's fuel is off unless asked (<code>--loco-fuel-icons=on</code>).</li>
+<li><strong>Fluids:</strong> the fluid in each pipe, underground pipe, pump and tank, from the <code>fl</code> message (see the page Fluids and power). Plain pipes carry the icon one tile in five, as Factorio's Alt-mode does.</li>
+<li><strong>Arrows:</strong> inserters' pickup and drop, pump output, machine fluid connections, splitter priorities, drawn with Factorio's arrow sprites from <code>eprops</code> data.</li>
+<li><strong>Robots' cargo:</strong> the item (and quality mark) a flying robot carries: <code>rc</code>.</li>
+</ul>
+
+<h2>Diagram: sources to screen</h2>
+<figure class="fig">
+<svg viewBox="0 0 1040 320" width="1040" height="320" role="img" aria-label="Alt-mode data sources, per-chunk caches, native sort, GPU draw">
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+<rect class="box a" x="10" y="15" width="260" height="290" rx="8"/><text x="140" y="38" text-anchor="middle">Bridge mod (Lua)</text>
+<text class="m" x="140" y="64" text-anchor="middle">alt_mode.lua: extra.ai, aiu</text><text class="m" x="140" y="84" text-anchor="middle">altc on: rounds over containers</text><text class="m" x="140" y="102" text-anchor="middle">and machines in the focus square</text><text class="m" x="140" y="126" text-anchor="middle">ac: chest contents</text><text class="m" x="140" y="144" text-anchor="middle">am: modules, packs, ammo, cargo</text><text class="m" x="140" y="168" text-anchor="middle">fluids_power.lua: fl (1 / second)</text><text class="m" x="140" y="192" text-anchor="middle">logistics.lua, robots.lua: rc (carried items)</text><text class="m" x="140" y="216" text-anchor="middle">eprops (data stage): icon spots,</text><text class="m" x="140" y="234" text-anchor="middle">arrows, rows; spr: splitters</text><text class="m" x="140" y="264" text-anchor="middle">client's altc says when to read</text>
+<rect class="box b" x="330" y="15" width="330" height="290" rx="8"/><text x="495" y="38" text-anchor="middle">Client: ui/factorio/alt_overlay.gd</text>
+<text class="m" x="495" y="64" text-anchor="middle">per-chunk caches, one dirty set per kind</text><text class="m" x="495" y="82" text-anchor="middle">(contents, machines, fluids)</text><text class="m" x="495" y="106" text-anchor="middle">--alt-incremental: only a changed</text><text class="m" x="495" y="124" text-anchor="middle">chunk rebuilds; fl diffed per unit</text><text class="m" x="495" y="148" text-anchor="middle">--alt-relift: new hill heights lift</text><text class="m" x="495" y="166" text-anchor="middle">the anchors, nothing rebuilt</text><text class="m" x="495" y="190" text-anchor="middle">--alt-quiet-builds: a signal with no</text><text class="m" x="495" y="208" text-anchor="middle">record changed does nothing</text><text class="m" x="495" y="232" text-anchor="middle">--alt-icons-later: cold icons read</text><text class="m" x="495" y="250" text-anchor="middle">on a worker thread</text><text class="m" x="495" y="276" text-anchor="middle">alt_arrows.gd: arrows, one MultiMesh</text><text class="m" x="495" y="292" text-anchor="middle">per sprite</text>
+<rect class="box b" x="720" y="15" width="150" height="140" rx="8"/><text x="795" y="38" text-anchor="middle">AltIconsNative</text><text class="m" x="795" y="62" text-anchor="middle">C++: sort, pack,</text><text class="m" x="795" y="80" text-anchor="middle">join chunks,</text><text class="m" x="795" y="98" text-anchor="middle">lift anchors</text><text class="m" x="795" y="122" text-anchor="middle">(--alt-native)</text>
+<rect class="box b" x="720" y="175" width="150" height="130" rx="8"/><text x="795" y="198" text-anchor="middle">GPU path</text><text class="m" x="795" y="222" text-anchor="middle">2D MultiMesh +</text><text class="m" x="795" y="240" text-anchor="middle">alt_icons.gdshader</text><text class="m" x="795" y="264" text-anchor="middle">(--alt-icons=cpu</text><text class="m" x="795" y="280" text-anchor="middle">for the old path)</text>
+<rect class="box" x="910" y="85" width="120" height="100" rx="8"/><text x="970" y="112" text-anchor="middle">Screen</text><text class="m" x="970" y="134" text-anchor="middle">icons flat over</text><text class="m" x="970" y="152" text-anchor="middle">the 3D world</text>
+<path class="ar" d="M270 160H330" marker-end="url(#h)"/><path class="ar" d="M660 85H720" marker-end="url(#h)"/><path class="ar" d="M795 155V175" marker-end="url(#h)"/><path class="ar" d="M870 240H890V150H910" marker-end="url(#h)"/>
+<path class="ar" d="M330 300H300V290H270" stroke-dasharray="4 4" marker-end="url(#h)"/>
+</svg>
+<figcaption>Solid: data going to the screen. Dashed: the client turns the contents rounds on and off with <code>altc</code>.</figcaption></figure>
+
+<h2>Interactive 1: a small factory, layer by layer</h2>
+<p>Toggle a layer to see its icons appear; tap an icon (or a machine) for where its data comes from. Icons are lettered placeholders, not Factorio's sprites.</p>
+<div class="fig">
+<div class="controls" id="a_ctl"></div>
+<svg id="a_svg" viewBox="0 0 700 300" width="700" height="300" role="img" aria-label="A small factory with Alt-mode icons"></svg>
+<div class="stat" id="a_info">Tap an icon.</div>
+<figcaption>An illustration of which layer each kind of icon belongs to. Positions are made up; the sources and the "one tile in five" pipe rule are the code's.</figcaption>
+</div>
+
+<h2>Interactive 2: what rebuilds when something changes</h2>
+<p>Nine chunks, three kinds of cache each (chest contents, machine rows, fluid icons). Press an event. "New" is what the client does now; "old" is the same event with the switch off (<code>--alt-incremental=off</code>, <code>--alt-relift=off</code>, <code>--alt-quiet-builds=off</code>), which rebuilt the whole map's three kinds. A chunk flashes when it is built.</p>
+<div class="fig">
+<div class="controls" id="r_ctl">
+<button data-ev="ac">Chest changes in chunk 5 (<code>ac</code> row)</button>
+<button data-ev="am">Lab's packs change in chunk 2 (<code>am</code> row)</button>
+<button data-ev="fl0"><code>fl</code> arrives, no shown fluid changed</button>
+<button data-ev="fl1"><code>fl</code>: a pipe in chunk 8 now shows another fluid</button>
+<button data-ev="hill">New hill field (add-on)</button>
+<button data-ev="quiet">Rebuild signal, no record changed</button>
+<button data-ev="reset">Reset counters</button>
+</div>
+<svg id="r_svg" viewBox="0 0 700 230" width="700" height="230" role="img" aria-label="Nine chunks and build counters"></svg>
+<div class="stat" id="r_stat"></div>
+<figcaption>The counting rule is the code's (see <code>PROGRESS.md</code> entries alt-incremental and perf-w4-hud); the grid size and the old column's "27" (3 kinds x 9 chunks) are an illustration. Headless, on a 144-chunk base, one chunk event measured 92 ms before and 1.85 ms after.</figcaption>
+</div>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>Records:</strong> <code>extra.ai</code> rides on every entity record, so there is no scanning and no limit. What changes it: an event (building, Shift+paste, a player closing the entity's window, the screen the client has open checked twice a second) or, with no event, a watch: furnaces (their recipe follows what is put in) and machines with a red or green wire (a circuit can set a recipe or filter) are read a few a tick under the bridge's work budget, a round at most every 2 seconds, and sent as <code>aiu</code>.</li>
+<li><strong>Contents and rows:</strong> nothing tells a mod when a chest's contents change, so the bridge reads them in rounds, only while the client says Alt-mode is on (<code>altc</code> with <code>g</code>, the count of turnings on; answers to an earlier turning are dropped).</li>
+<li><strong>Splitters:</strong> priorities come as <code>extra.spr</code> or <code>aiu</code> <code>spr</code>.</li>
+<li><strong>Robots:</strong> <code>rc</code> every 10 ticks when <code>altc</code> is on, within the detail radius.</li>
+<li><strong>eprops:</strong> with Space Age this per-prototype table (icon spots, rows, arrow positions, reaches) comes to about 84 KB, over UDP's 65,507-byte datagram limit, so it is sent in parts of about 30 KB and joined by the client (<code>parts_join.gd</code>); before that fix it never arrived and Alt-mode lost its arrows and underground lengths.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>What "off" / "old" gives</th></tr>
+<tr><td><code>--alt-incremental</code></td><td>on</td><td><code>=off</code>: any chunk event rebuilds the whole map's contents, rows and fluid icons</td></tr>
+<tr><td><code>--alt-relift</code></td><td>on</td><td><code>=off</code>: a new ground height field rebuilds every chunk's icons</td></tr>
+<tr><td><code>--alt-quiet-builds</code></td><td>on</td><td><code>=off</code>: a rebuild signal with no record changed still builds</td></tr>
+<tr><td><code>--alt-icons-later</code></td><td>on</td><td><code>=off</code>: a cold icon is read and composed on the main thread</td></tr>
+<tr><td><code>--alt-native</code></td><td>on</td><td><code>=off</code>: the sort, pack and join in GDScript</td></tr>
+<tr><td><code>--alt-icons</code></td><td><code>auto</code></td><td><code>=cpu</code>: draw by the CPU path instead of the graphics-card path</td></tr>
+<tr><td><code>--alt-robot-items</code></td><td>on</td><td><code>=off</code>: no carried-item icons on robots</td></tr>
+<tr><td><code>--alt-splitter</code></td><td>on</td><td><code>=old</code>: no splitter arrows / filter icon on the priority side</td></tr>
+<tr><td><code>--alt-icon-spec</code></td><td>on</td><td><code>=off</code>: every machine's icon centred at 1.2 tiles</td></tr>
+<tr><td><code>--fluid-icons</code></td><td>on</td><td><code>=off</code>: the earlier machine fluid arrows without the fluid's icon</td></tr>
+<tr><td><code>--loco-fuel-icons</code></td><td>off</td><td><code>=on</code>: locomotives' fuel (also tells the bridge, <code>altc</code> <code>lf</code>)</td></tr>
+</table></div>
+<p>Key numbers (constants): icon 1.2 tiles across (<code>ICON_TILES</code>), chest icons 0.7 of that, fluid icon 0.55 tiles, one pipe in five carries an icon, in-view build budget 3 ms a frame (<code>ALT_VIEW_BUDGET_USEC</code>), icon size clamp 4-40 px, hidden under 3 px. <em>Measured headless, <code>alt_perf_test</code> and friends:</em> one chunk event on a 144-chunk base 92 to 1.85 ms; a turned view in the native sort 13.8 to 0.42 ms (72 chunks); a new height field settled in 8.4 ms native against 226.6 ms with <code>--alt-relift=off</code>.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Every performance number above is <strong>headless</strong> (no graphics card; the card upload was not timed). The window's <code>--spike-log</code> on a big base is still to do for the first waves; the entries say "not seen in a window".</li>
+<li>Inserter and machine arrows need <code>eprops</code>, which only arrives since the parts fix.</li>
+<li>Beacons draw their modules only while hovered (Factorio 2.1.8). A locomotive's fuel icon is off by default.</li>
+<li>The per-chunk caches (<code>--alt-incremental</code>), the native sort (<code>--alt-native</code>) and the height relift (<code>--alt-relift</code>) are all in the code on main; <code>STATUS.md</code> still words the first two as "not merged", which the code contradicts (the branch for the native sort is an ancestor of main).</li>
+</ul>
+
+<h2>Where to look</h2>
+<table>
+<tr><td><code>client/scripts/ui/factorio/alt_overlay.gd</code></td><td>the overlay: caches, dirty sets, GPU and CPU paths</td></tr>
+<tr><td><code>client/scripts/world/alt_arrows.gd</code></td><td>inserter, pump and machine arrows</td></tr>
+<tr><td><code>client/native/belt_sim/src/alt_icons_native.cpp</code></td><td><code>AltIconsNative</code>: sort, pack, join, lift</td></tr>
+<tr><td><code>client/shaders/alt_icons.gdshader</code></td><td>the icon quad's projection and clamp</td></tr>
+<tr><td><code>mod/factorio-3d-bridge/scripts/alt_mode.lua</code></td><td><code>ai</code>, <code>aiu</code>, the contents rounds</td></tr>
+<tr><td><code>docs/PROTOCOL.md</code></td><td><code>ac</code>, <code>am</code>, <code>aiu</code>, <code>altc</code>, <code>rc</code>, <code>eprops</code></td></tr>
+<tr><td><code>PROGRESS.md</code> anchors</td><td><code>#alt-gpu</code>, <code>#alt-incremental</code>, <code>#perf-hud-3</code>, <code>#perf-w4-hud</code></td></tr>
+</table>
+<p>Neighbouring pages: Fluids and power (the <code>fl</code> message), Terrain and ground (the height field the icons ride on), Inserters.</p>
+
+<script>
+(function(){
+function $(i){return document.getElementById(i)}
+var NS='ht'+'tp://www.w3.org/2000/svg';
+function el(n,a,p,t){var e=document.createElementNS(NS,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;if(p)p.appendChild(e);return e}
+var LAY={
+ ai:{n:'Recipes and filters',c:'--accent',src:'The entity record\'s extra.ai (changes arrive as aiu). Furnaces and wired machines are watched by the bridge a few a tick, a round at most every 2 s.'},
+ ac:{n:'Chest contents',c:'--accent2',src:'ac rows: the kinds a container holds most of, up to four, read in rounds by the bridge only while the client has Alt-mode on (altc).'},
+ am:{n:'Modules, packs, cargo',c:'--ok',src:'am rows: modules in machines, science packs in labs, ammo in turrets, a cargo wagon\'s four most-stacked kinds. Read in the same rounds as ac.'},
+ fl:{n:'Fluids',c:'--warn',src:'fl, once a second: the fluid in each pipe, underground pipe, pump and tank. A plain pipe shows it one tile in five (PIPE_ICON_EVERY).'},
+ ar:{n:'Arrows',c:'--muted',src:'eprops data: inserter pickup/drop vectors (ip, id), machine fluid connections (fb), splitter priorities (spr). Drawn by alt_arrows.gd with Factorio\'s arrow sprites.'},
+ rc:{n:'Robot cargo',c:'--fg',src:'rc: [unit, item, count] for robots near the focus that carry something, every 10 ticks when altc is on.'}};
+var on={ai:true,ac:true,am:true,fl:true,ar:true,rc:true};
+var ctl=$('a_ctl');
+Object.keys(LAY).forEach(function(k){var l=document.createElement('label');var c=document.createElement('input');c.type='checkbox';c.checked=true;c.addEventListener('change',function(){on[k]=c.checked;draw()});l.appendChild(c);l.appendChild(document.createTextNode(' '+LAY[k].n));l.style.marginRight='8px';ctl.appendChild(l)});
+// scene: machines (grey boxes) and icons
+var M=[{x:40,y:40,w:70,h:70,t:'Assembler'},{x:150,y:40,w:70,h:70,t:'Furnace'},{x:270,y:60,w:30,h:30,t:'Inserter'},{x:340,y:40,w:60,h:60,t:'Lab'},{x:450,y:50,w:46,h:46,t:'Chest'},{x:540,y:35,w:30,h:90,t:'Splitter'},{x:40,y:170,w:380,h:26,t:'Pipes'},{x:450,y:150,w:60,h:60,t:'Tank'},{x:550,y:170,w:120,h:40,t:'Cargo wagon'}];
+var I=[
+ {l:'ai',x:75,y:75,s:30,t:'AM',d:'Assembler: recipe icon (extra.ai).'},
+ {l:'am',x:55,y:56,s:14,t:'m',d:'Assembler: a module row (am).'},{l:'am',x:95,y:56,s:14,t:'m',d:'Assembler: a module row (am).'},
+ {l:'ai',x:185,y:75,s:30,t:'FU',d:'Furnace: the recipe it picked from what was put in (extra.ai, watched, aiu).'},
+ {l:'ai',x:285,y:75,s:20,t:'F',d:'Inserter: its filter (extra.ai).'},
+ {l:'ar',x:262,y:75,s:12,t:'>',d:'Inserter pickup arrow (eprops ip).'},{l:'ar',x:308,y:75,s:12,t:'>',d:'Inserter drop arrow (eprops id).'},
+ {l:'am',x:355,y:52,s:14,t:'sp',d:'Lab: science pack row (am).'},{l:'am',x:373,y:52,s:14,t:'sp',d:'Lab: science pack row (am).'},{l:'am',x:391,y:52,s:14,t:'sp',d:'Lab: science pack row (am).'},{l:'am',x:364,y:84,s:14,t:'m',d:'Lab: a module row (am).'},
+ {l:'ac',x:473,y:73,s:20,t:'Fe',d:'Chest: its most plentiful kind (ac).'},{l:'ac',x:496,y:73,s:12,t:'Cu',d:'Chest: second kind (ac).'},
+ {l:'ai',x:555,y:62,s:14,t:'P',d:'Splitter: an output priority / filter (extra.spr, aiu spr).'},{l:'ar',x:555,y:100,s:12,t:'^',d:'Splitter priority arrow (spr).'},
+ {l:'fl',x:70,y:183,s:16,t:'W',d:'Pipe: shown one tile in five.'},{l:'fl',x:230,y:183,s:16,t:'W',d:'Pipe: shown one tile in five.'},{l:'fl',x:380,y:183,s:16,t:'W',d:'Pipe: shown one tile in five.'},
+ {l:'fl',x:480,y:180,s:22,t:'W',d:'Storage tank: the fluid inside (fl).'},
+ {l:'am',x:575,y:190,s:14,t:'C1',d:'Cargo wagon: most-stacked kind 1 (am).'},{l:'am',x:595,y:190,s:14,t:'C2',d:'Cargo wagon: kind 2 (am).'},{l:'am',x:615,y:190,s:14,t:'C3',d:'Cargo wagon: kind 3 (am).'},{l:'am',x:635,y:190,s:14,t:'C4',d:'Cargo wagon: kind 4 (am).'},
+ {l:'rc',x:620,y:250,s:18,t:'Cu',d:'A flying robot carries copper plates (rc).'}];
+var svg=$('a_svg');
+function draw(){svg.innerHTML='';
+ M.forEach(function(m){el('rect',{x:m.x,y:m.y,width:m.w,height:m.h,rx:5,fill:'var(--code)',stroke:'var(--line)'},svg);el('text',{x:m.x+3,y:m.y+m.h+13,class:'m',style:'font-size:10px'},svg,m.t)});
+ for(var i=0;i<10;i++){el('line',{x1:40+i*38,x2:40+i*38,y1:170,y2:196,stroke:'var(--line)'},svg)}
+ el('circle',{cx:620,cy:250,r:12,fill:'var(--code)',stroke:'var(--line)'},svg);el('text',{x:640,y:254,class:'m',style:'font-size:10px'},svg,'robot');
+ I.forEach(function(ic){if(!on[ic.l])return;var g=el('g',{style:'cursor:pointer'},svg);var s=ic.s;
+  el('rect',{x:ic.x-s/2,y:ic.y-s/2,width:s,height:s,rx:3,fill:'var(--panel)',stroke:'var('+LAY[ic.l].c+')','stroke-width':2},g);
+  el('text',{x:ic.x,y:ic.y+3.5,'text-anchor':'middle',style:'font-size:'+Math.max(8,Math.round(s*0.42))+'px;font-weight:600'},g,ic.t);
+  var hit=el('rect',{x:ic.x-Math.max(s,32)/2,y:ic.y-Math.max(s,32)/2,width:Math.max(s,32),height:Math.max(s,32),fill:'transparent'},g);
+  g.addEventListener('pointerdown',function(){$('a_info').innerHTML='<b>'+LAY[ic.l].n+'</b>: '+ic.d+'<br>Source: '+LAY[ic.l].src})})}
+draw();
+// interactive 2
+var grid=[];for(var i=0;i<9;i++)grid.push({n:0,o:0,flash:0});
+var tot={n:0,o:0};
+var rs=$('r_svg');
+function rdraw(){rs.innerHTML='';
+ for(var i=0;i<9;i++){var cx=20+(i%3)*150,cy=15+Math.floor(i/3)*70;var g=grid[i];
+  el('rect',{x:cx,y:cy,width:140,height:60,rx:6,fill:g.flash>0?'var(--ok)':'var(--panel)','fill-opacity':g.flash>0?0.35:1,stroke:'var(--line)'},rs);
+  el('text',{x:cx+8,y:cy+18},rs,'chunk '+i);el('text',{x:cx+8,y:cy+36,class:'m',style:'font-size:11px'},rs,'new builds: '+g.n);el('text',{x:cx+8,y:cy+51,class:'m',style:'font-size:11px'},rs,'old builds: '+g.o)}
+ el('text',{x:490,y:40,style:'font-size:14px'},rs,'New (default): '+tot.n);el('text',{x:490,y:70,style:'font-size:14px'},rs,'Old (switch off): '+tot.o);
+ el('text',{x:490,y:100,class:'m',style:'font-size:11px'},rs,'chunk-kind builds so far');
+ el('text',{x:490,y:130,class:'m',style:'font-size:11px'},rs,'one build = one chunk\'s one kind');
+ $('r_stat').textContent='Press an event. Each event shows how many chunk caches are built the new way and the old way.'}
+function flash(i){grid[i].flash=1;setTimeout(function(){grid[i].flash=0;rdraw()},500)}
+function evt(k){
+ if(k==='reset'){grid.forEach(function(g){g.n=0;g.o=0});tot.n=0;tot.o=0;rdraw();return}
+ var msg='';
+ function newB(i,c){grid[i].n+=c;tot.n+=c;if(c)flash(i)}
+ function oldAll(c){for(var i=0;i<9;i++){grid[i].o+=c;tot.o+=c}}
+ if(k==='ac'){newB(5,1);oldAll(3);msg='ac row: only chunk 5 rebuilds its contents.'}
+ if(k==='am'){newB(2,1);oldAll(3);msg='am row: only chunk 2 rebuilds its machine rows.'}
+ if(k==='fl0'){msg='fl with no shown fluid changed: diffed per unit, nothing is built (old: whole map).';oldAll(3)}
+ if(k==='fl1'){newB(8,1);oldAll(3);msg='fl diffed per unit: chunk 8 rebuilds its fluid icons.'}
+ if(k==='hill'){msg='New field: anchors lifted (relift), 0 builds; old rebuilds every chunk.';oldAll(3);for(var i=0;i<9;i++)flash(i)}
+ if(k==='quiet'){msg='Rebuild signal with no record changed: returns at once; old builds again (3 kinds, here one chunk).';grid[4].o+=3;tot.o+=3}
+ rdraw();$('r_stat').textContent=msg}
+Array.prototype.forEach.call(document.querySelectorAll('#r_ctl button'),function(b){b.addEventListener('click',function(){evt(b.getAttribute('data-ev'))})});
+rdraw();
+})();
+</script>
+
+</main></body></html>

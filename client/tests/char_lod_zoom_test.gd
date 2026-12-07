@@ -6,6 +6,7 @@ const BeltLods := preload("res://scripts/world/belt_lods.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
 const AoZoom := preload("res://scripts/world/ao_zoom.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
+const ZoomLod := preload("res://scripts/world/zoom_lod.gd")
 
 var World: Script
 var fails := 0
@@ -44,6 +45,9 @@ func _run() -> void:
 	print("--- Running char_lod_zoom_test ---")
 	World = load("res://scripts/world/world.gd")
 	var orig_char_lod_zoom: bool = ViewPriority.char_lod_zoom
+	# The character-anchored tiers (--zoom-lod=off); zoom_lod_test covers --zoom-lod.
+	var orig_zoom_lod: bool = ZoomLod.on
+	ZoomLod.on = false
 
 	# 1. ViewPriority camera_zoom_distance helper
 	print("\nTesting ViewPriority.camera_zoom_distance:")
@@ -288,4 +292,5 @@ func _run() -> void:
 	print("\nSummary: %d fails" % fails)
 	if fails == 0:
 		print("PASS")
+	ZoomLod.on = orig_zoom_lod
 	quit(0 if fails == 0 else 1)

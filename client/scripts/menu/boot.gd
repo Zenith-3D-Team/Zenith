@@ -53,6 +53,7 @@ enum State { LOAD_MAIN, APPLY_WINDOW, WARM_SHADERS, WARM_RENDER, PRE_HANDOFF, HA
 var _state := State.LOAD_MAIN
 var _start_msec := 0
 var _warm_start_msec := 0
+var _auto_skip_ms := -2  # --boot-auto-skip=<ms>: -2 not read yet, -1 off
 var _handed_off := false
 var _cold_compile := false
 var _will_cold_compile := false
@@ -97,6 +98,8 @@ var _skip_wait_btn: Button = null
 var _skip_confirm_btn: Button = null
 var _skip_allowed := true
 var _skipped := false
+var _warm_all := false
+var _addon_dirs: Array[String] = []
 var _shader_done_seen := 0
 var _shader_total_seen := 0
 
@@ -163,6 +166,7 @@ static func format_total_duration(seconds: float) -> String:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST and not _handed_off and ShaderRefresh.child_pid == 0:
+		ShaderRefresh.QuitTrace.note("window close request on the boot screen")
 		_quit_requested()
 	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT and not _handed_off:
 		_window_focused = false
@@ -637,6 +641,8 @@ func _step_warm_shaders() -> void:
 			return
 		var addon_dirs: Array[String] = ShaderRefresh.addon_shader_dirs()
 		var warm_all: bool = _cold_compile or warmup_mode == "all"
+		_warm_all = warm_all
+		_addon_dirs = addon_dirs
 		if warm_all and _safe_compile and not _priority_requested and (DisplayServer.get_name() != "headless" or priority_runner_override.is_valid()):
 			_begin_lower_priority()
 		_apply_boot_fps_cap()
@@ -660,6 +666,8 @@ func _step_warm_shaders() -> void:
 	if _shader_warm == null or not is_instance_valid(_shader_warm):
 		_state = State.WARM_RENDER
 		return
+	if _auto_skip_check():
+		return
 
 	var done_c: int = int(_shader_warm.get(&"done_count"))
 	var raw_total: int = int(_shader_warm.get(&"total_count"))
@@ -675,14 +683,38 @@ func _step_warm_shaders() -> void:
 	var frac: float = 0.30 + 0.50 * clampf(warm_frac, 0.0, 1.0)
 	var verb: String = "Compiling shaders…" if _cold_compile else "Warming shader cache…"
 	var status_txt := "%s (%d / %d)" % [verb, done_c, raw_total]
+	# --warm-ahead: every shader asked for at once; counted as they arrive, then as their items are shown.
+	var ahead_phase: String = str(_shader_warm.get(&"warm_phase")) if _shader_warm.get(&"warm_phase") != null else ""
+	if ahead_phase == "arrive":
+		status_txt = "%s (%d / %d)" % [verb, int(_shader_warm.get(&"arrived_count")), raw_total]
+	elif ahead_phase == "show":
+		status_txt = "Building pipelines… (%d / %d)" % [int(_shader_warm.get(&"shown_count")), raw_total]
 	var label_shown := cur_label if cur_label != "" else "Preparing…"
 	var sub_txt := "%s  •  %d pipelines" % [label_shown, pipes]
-	var eta := _update_shader_eta(Time.get_ticks_msec(), done_c, completed_w, total_w)
+	var eta_done := done_c if ahead_phase == "" else maxi(done_c, int(_shader_warm.get(&"arrived_count")))
+	var eta := _update_shader_eta(Time.get_ticks_msec(), eta_done, completed_w, total_w)
 	var time_txt := "Time: %s  •  ETA: %s" % [format_duration(_elapsed_sec()), format_duration(eta, true)]
 	_set_progress(frac, status_txt, sub_txt, time_txt)
 	StallWatchdog.mark("boot: shader " + (cur_label if cur_label != "" else "init"))
 	if bool(_shader_warm.call(&"is_done")):
 		_state = State.WARM_RENDER
+
+
+## --boot-auto-skip=<ms> (testing): presses Skip for the player that long into the shader warm-up, and
+## prints how long the Skip itself took (a frozen boot screen shows there), for timed window runs.
+func _auto_skip_check() -> bool:
+	if _auto_skip_ms == -2:
+		_auto_skip_ms = -1
+		for a in OS.get_cmdline_user_args():
+			if a.begins_with("--boot-auto-skip="):
+				_auto_skip_ms = maxi(0, a.substr(17).to_int())
+	if _auto_skip_ms < 0 or _skipped or Time.get_ticks_msec() - _warm_start_msec < _auto_skip_ms:
+		return false
+	var t0 := Time.get_ticks_usec()
+	print("[boot] auto-skip (--boot-auto-skip) at %d ms into the shader warm-up" % (Time.get_ticks_msec() - _warm_start_msec))
+	_skip_warmup()
+	print("[boot] auto-skip: the Skip took %.1f ms" % ((Time.get_ticks_usec() - t0) / 1000.0))
+	return true
 
 
 func _step_warm_render() -> void:
@@ -807,6 +839,7 @@ func _quit_requested() -> void:
 	set_process(false)
 	_cancel_priority_job()
 	StallWatchdog.stop()
+	ShaderRefresh.QuitTrace.note("boot screen Cancel")
 	get_tree().quit(0)
 
 
@@ -885,6 +918,12 @@ func _skip_warmup() -> void:
 		_shader_done_seen, _shader_total_seen,
 		("%.0fs" % _eta_sec) if _eta_sec >= 0.0 else "unknown", stage])
 	StallWatchdog.mark("boot: warm-up skipped (%s)" % stage)
+	# What the menu's background warm-up (menu_warmup.gd, --skip-menu=dark) has left to do.
+	if _shader_warmup_script != null:
+		var shaders_left := _state == State.WARM_SHADERS and _shader_warm != null
+		_shader_warmup_script.set(&"boot_skip", {
+			"shaders_left": shaders_left, "render_left": true, "include_all": _warm_all,
+			"dirs": _addon_dirs.duplicate(), "warmup_ran": _warmup_ran})
 	if _shader_warm != null and is_instance_valid(_shader_warm) and _shader_warm.has_method(&"stop_staged"):
 		_shader_warm.call(&"stop_staged")
 	_drop_node(_shader_warm)

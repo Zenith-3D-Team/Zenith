@@ -60,6 +60,16 @@ uniform vec4 planet_cloud_cover = vec4(0.45, 1.0, 0.9, 0.5);
 uniform vec4 planet_cloud_tint = vec4(1.0, 1.0, 1.0, 1.0);
 // x: shadow on the ground, y: flow distance (map widths a cycle), z: relief strength, w: limb thinning.
 uniform vec4 planet_cloud_style = vec4(0.35, 0.006, 0.8, 0.5);
+// The lighting environment (looks.gd put_light_env), all linear: env_on 1 draws it into the cubemap
+// so space platforms get ambient light and reflections (and respond to ambient_light_energy) while
+// the visible space skybox stays near-black.
+uniform float env_on = 0.0;
+uniform vec3 env_sky = vec3(0.1);
+uniform vec3 env_ground = vec3(0.05);
+uniform vec3 env_glow = vec3(0.0);
+uniform vec3 env_sun_dir = vec3(0.0, 1.0, 0.0);
+uniform float env_gain = 1.0;
+uniform float env_horizon = 0.08;
 
 float hash13(vec3 p) {
 	p = fract(p * 0.1031);
@@ -97,6 +107,10 @@ vec3 stars(vec3 d, float scale, float threshold, float size, float salt) {
 
 void sky() {
 	vec3 d = sky_view_dir(EYEDIR, SCREEN_UV, AT_CUBEMAP_PASS);
+	if (AT_CUBEMAP_PASS && env_on > 0.5) {
+		vec3 upper = env_sky + env_glow * pow(max(dot(d, normalize(env_sun_dir)), 0.0), 4.0);
+		COLOR = mix(env_ground, upper, smoothstep(-env_horizon, env_horizon, d.y)) * env_gain;
+	} else {
 	vec3 col = vec3(0.0009, 0.0009, 0.0021);
 	float band = exp(-pow(dot(d, normalize(vec3(0.4, 0.7, -0.6))), 2.0) * 6.0);
 	col += vec3(0.0035, 0.0024, 0.006) * band * (0.4 + 0.6 * fbm(d * 6.0));
@@ -253,4 +267,5 @@ void sky() {
 		col = mix(space, col, planet_alpha);
 	}
 	COLOR = col;
+	}
 }

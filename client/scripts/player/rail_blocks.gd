@@ -65,6 +65,11 @@ const BLOCK_COLORS := [
 
 ## Incremented whenever a bridge `rblk` reply arrives, invalidating highlight cache.
 var version := 0
+## G2: Interface → "Show rail block visualization" (Factorio's show-rail-block-visualization, on by
+## default; player_input.gd sets it from `interface/rail_block_vis`): off, a held signal or stop shows
+## no block colours (its spots still do) and no `rblk` is asked. Factorio's always-on block view is
+## a script's (LuaPlayer.game_view_settings.show_rail_block_visualisation), not this setting.
+var show_blocks := true
 var _bridge_cache := {}  # unit -> [block_id, rev_sig]
 var _pending_rev := {}  # unit -> rev_sig sent with the query
 var _last_query_units: Array = []
@@ -144,7 +149,8 @@ func _compute(world: WorldMirror, placed: ProtoDB.EntityProto, at: Vector2, buil
 	if world == null or placed == null or not is_rail_attachment(placed.type):
 		return {"snapped": false, "pos": at, "dir": build_dir, "el": 0, "valid": false, "refusal": "", "marks": []}
 	var is_stop := placed.type == "train-stop"
-	var scan_radius := maxf(OUTLINE_RADIUS, BLOCK_RADIUS if with_marks and enabled else OUTLINE_RADIUS) + 8.0
+	var blocks := with_marks and enabled and show_blocks
+	var scan_radius := maxf(OUTLINE_RADIUS, BLOCK_RADIUS if blocks else OUTLINE_RADIUS) + 8.0
 	var gathered := _gather_rails_and_signals(world, at, scan_radius, ghost_mode)
 	var all_rails: Array = gathered[0]
 	var real_rails: Array = gathered[1]
@@ -198,7 +204,7 @@ func _compute(world: WorldMirror, placed: ProtoDB.EntityProto, at: Vector2, buil
 
 	var marks: Array = []
 	if with_marks:
-		if enabled:
+		if blocks:
 			marks.append_array(_block_marks(world, real_rails, real_signals, at))
 		marks.append_array(_outline_marks(spots, at, is_stop, snapped and valid, out_pos, out_el))
 

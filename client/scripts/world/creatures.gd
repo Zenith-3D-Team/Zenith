@@ -37,6 +37,7 @@ extends Node3D
 ## only when one comes, goes or sinks, so cells out of view (or out of a shadow split) cost nothing.
 ## Creature models get view LODs (model_lods.gd): the same vertices, so the shader's limbs still bend.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const CreatureModels := preload("res://scripts/world/creature_models.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
@@ -1220,7 +1221,7 @@ func _poll_puddles() -> bool:
 	if _puddle_task == -2:
 		return false
 	if _puddle_task == -1:
-		_puddle_task = WorkerThreadPool.add_task(_load_puddles.bind(ItemIcons.factorio_data_dir(), _puddle_images), false, "blood puddles")
+		_puddle_task = RtMarks.add_task(_load_puddles.bind(ItemIcons.factorio_data_dir(), _puddle_images), false, "blood puddles")
 		return true
 	if not WorkerThreadPool.is_task_completed(_puddle_task):
 		return true

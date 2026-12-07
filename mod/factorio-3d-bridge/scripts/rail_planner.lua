@@ -74,7 +74,7 @@ function M.build(cmd)
     local proto = prototypes.entity[name]
     local x, y = tonumber(rec[2]), tonumber(rec[3])
     if not proto or not ok_names[name] or not x or not y then
-      return puppet.message("Can't build that with " .. item_name)
+      return puppet.refuse("Can't build that with " .. item_name)
     end
     local position = { x = x / 256, y = y / 256 }
     local direction = math.floor(tonumber(rec[4]) or 0) % 16
@@ -97,7 +97,7 @@ function M.build(cmd)
     local check = (all_ghosts or elevated) and defines.build_check_type.manual_ghost or defines.build_check_type.manual
     if not surface.can_place_entity({ name = p.proto.name, position = p.position, direction = p.direction,
         force = c.force, build_check_type = check }) then
-      return puppet.message("Can't place that there")
+      return puppet.refuse("Can't place that there")
     end
   end
   local inventory = c.get_main_inventory()

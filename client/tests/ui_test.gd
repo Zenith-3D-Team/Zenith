@@ -49,8 +49,12 @@ const SECTION_ORDER: PackedStringArray = [
 	"_map",
 	"_map_layers_cache",
 	"_minimap_alerts",
+	"_map_pings_players",
+	"_map_search_browse",
+	"_pins_spiders",
 	"_play",
 	"_parity",
+	"_smooth_bars",
 	"_hud",
 	"_info",
 	"_gear",
@@ -80,6 +84,7 @@ const SECTION_ORDER: PackedStringArray = [
 	"_total_raw",
 	"_mod_windows",
 	"_window_bounds",
+	"_ui_clicks",
 	"_wires",
 	"_logistics_parity",
 	"_build_tools",
@@ -178,6 +183,8 @@ const SECTION_ORDER: PackedStringArray = [
 	"_surface_change",
 	"_gpu_anim",
 	"_gate_open",
+	"_timed_ahead",
+	"_anim_write_hoist",
 	"_creature_motion",
 	"_space_creatures",
 	"_tree_crowns",
@@ -196,6 +203,10 @@ const SECTION_ORDER: PackedStringArray = [
 	"_pick_up",
 	"_belt_take",
 	"_belt_drop_show",
+	"_belt_drop_sim",
+	"_belt_zdrop_anim",
+	"_belt_zdrop_show",
+	"_belt_drop_hold",
 	"_belt_line_end",
 	"_belt_early_stop",
 	"_belt_step_creep",
@@ -210,11 +221,24 @@ const SECTION_ORDER: PackedStringArray = [
 	"_belt_turn_id",
 	"_belt_item_variants",
 	"_belt_lane_inset_far",
+	"_far_belt_items_distance",
+	"_far_handover",
+	"_belt_fullsim",
+	"_belt_fullsim_governor",
+	"_far_static",
+	"_far_snap_fast",
 	"_quickbar_hand",
+	"_quick_pipette_world",
+	"_type_search",
+	"_inv_filter_copy",
+	"_hover_highlight",
+	"_quickbar_records",
 	"_cursor_count",
 	"_hand_stack",
 	"_hand_stack_more",
 	"_belt_removed",
+	"_belt_drop_square",
+	"_belt_hide_clear",
 	"_twelfth_list",
 	"_model_packs_window",
 	"_vehicle_guns",
@@ -224,6 +248,7 @@ const SECTION_ORDER: PackedStringArray = [
 	"_entity_info_pack_edges",
 	"_hover_run_rate",
 	"_esc_tooltip",
+	"_qol2_build_cursor",
 	"_picture",
 ]
 
@@ -523,6 +548,9 @@ func _ready() -> void:
 	await area_map_menus._map(ui)
 	await area_map_menus._map_layers_cache(ui)
 	await area_map_menus._minimap_alerts(ui)
+	await area_map_menus._map_pings_players(ui, hud)
+	await area_map_menus._map_search_browse(ui)
+	await area_map_menus._pins_spiders(ui, hud)
 	m.handle({"t": "tr", "l": [[4, "wait_station", 0, -150, 900, "Iron", [700, 701]]]})
 	check(m.trains.has(4) and m.trains[4]["speed"] == -0.15 and m.trains[4]["dest"] == "Iron" and m.train_of_unit.get(701) == 4, "tr message")
 	m.handle({"t": "clog", "on": 0, "trash": 1, "l": [["iron-plate", 100, -1], ["wood", 5, 20, "rare"]]})
@@ -555,6 +583,8 @@ func _ready() -> void:
 	check(m.server_quickbar and m.quickbar[2] == "iron-chest", "qb message shows its page")
 	await area_play._play(hud, player)
 	await area_parity._parity(hud, player)
+	await area_parity._open_sounds(hud)
+	await area_parity._smooth_bars(hud)
 	await area_hud._hud(hud, player)
 	await area_hud._info(hud, player)
 	await area_parity._gear(hud, player)
@@ -584,6 +614,7 @@ func _ready() -> void:
 	area_pipes_ores._total_raw()
 	await area_hud._mod_windows(hud)
 	await area_hud._window_bounds(hud)
+	await area_hud._ui_clicks(hud)
 	await area_parity._wires(hud)
 	await area_parity._logistics_parity(hud, player)
 	await area_build._build_tools(hud)
@@ -682,6 +713,8 @@ func _ready() -> void:
 	area_world_anim._surface_change()
 	area_world_anim._gpu_anim()
 	area_world_anim._gate_open()
+	await area_world_anim._timed_ahead()
+	area_world_anim._anim_write_hoist()
 	await area_world_anim._creature_motion()
 	await area_world_anim._space_creatures()
 	area_world_anim._tree_crowns()
@@ -700,6 +733,10 @@ func _ready() -> void:
 	area_play._pick_up(hud)
 	area_belts._belt_take()
 	area_belts._belt_drop_show()
+	area_belts._belt_drop_sim()
+	area_belts._belt_zdrop_anim()
+	area_belts._belt_zdrop_show()
+	area_belts._belt_drop_hold()
 	area_belts._belt_line_end()
 	area_belts._belt_early_stop()
 	area_belts._belt_step_creep()
@@ -714,11 +751,24 @@ func _ready() -> void:
 	area_belts._belt_turn_id()
 	area_belts._belt_item_variants()
 	area_belts._belt_lane_inset_far()
+	area_belts._far_belt_items_distance()
+	area_belts._far_handover()
+	area_belts._belt_fullsim()
+	area_belts._belt_fullsim_governor()
+	area_belts._far_static()
+	area_belts._far_snap_fast()
 	await area_play._quickbar_hand(hud, player)
+	await area_play._quick_pipette_world(hud)
+	await area_play._type_search(hud)
+	area_play._inv_filter_copy(hud)
+	await area_play._hover_highlight(hud)
+	await area_play._quickbar_records(hud, player)
 	await area_play._cursor_count()
 	await area_play._hand_stack(hud)
 	await area_play._hand_stack_more(hud)
 	area_belts._belt_removed()
+	area_belts._belt_drop_square()
+	area_belts._belt_hide_clear()
 	await area_packs._twelfth_list(hud)
 	await area_packs._model_packs_window()
 	await area_play._vehicle_guns(hud)
@@ -728,6 +778,7 @@ func _ready() -> void:
 	await area_packs._entity_info_pack_edges(hud)
 	await area_packs._hover_run_rate(hud)
 	await area_hud._esc_tooltip()
+	await area_build._qol2_build_cursor(hud)
 	if DisplayServer.get_name() != "headless" and OS.get_cmdline_user_args().size() > 0 and OS.get_cmdline_user_args()[-1].ends_with(".png"):
 		await area_hud._picture(hud, player)
 	_nothing_left_behind()

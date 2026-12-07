@@ -192,6 +192,31 @@ func _check_compile_mode_and_worker_cap() -> void:
 	_check(SettingsScript.worker_threads_cap(8) == 6, "worker_threads_cap(8) == 6 (leaves 2 cores)")
 	_check(SettingsScript.worker_threads_cap(16) == 11, "worker_threads_cap(16) == 11")
 	_check(SettingsScript.worker_threads_cap(32) == 16, "worker_threads_cap(32) == 16 (capped at 16)")
+	_check_shader_variants(SettingsScript)
+
+
+## v032-shader-variants: project.godot compiles no VR versions and leaves the unused scene versions out (patch
+## 0004); --shader-variants=all writes Godot's stock values to engine.cfg for the next start.
+func _check_shader_variants(settings: GDScript) -> void:
+	var project := ConfigFile.new()
+	_check(project.load("res://project.godot") == OK, "project.godot reads as a ConfigFile")
+	_check(not bool(project.get_value("xr", "shaders/enabled", false)),
+		"project.godot: xr/shaders/enabled off (--xr-mode on turns the VR versions on for a VR run)")
+	_check(int(project.get_value("rendering", "shader_compiler/disabled_scene_variants", 0)) == 15,
+		"project.godot: disabled_scene_variants = 15 (lightmap, VoxelGI, material pass, SDF pass)")
+	_check(settings.shader_variants_stock_for("all") and settings.shader_variants_stock_for(" ALL "),
+		"--shader-variants=all asks for stock versions")
+	_check(not settings.shader_variants_stock_for("") and not settings.shader_variants_stock_for("zenith"),
+		"no --shader-variants (or another value) keeps Zenith's")
+	var stock: ConfigFile = settings.engine_overrides(true)
+	_check(bool(stock.get_value("xr", "shaders/enabled", false))
+		and int(stock.get_value("rendering", "shader_compiler/disabled_scene_variants", -1)) == 0,
+		"engine.cfg for --shader-variants=all: VR versions on, disabled_scene_variants 0")
+	var own: ConfigFile = settings.engine_overrides(false)
+	_check(not own.has_section_key("xr", "shaders/enabled")
+		and not own.has_section_key("rendering", "shader_compiler/disabled_scene_variants")
+		and own.has_section_key("threading", "worker_pool/max_threads"),
+		"engine.cfg without it leaves the shader versions to project.godot")
 
 
 func _check_duration_and_eta() -> void:
@@ -632,7 +657,7 @@ func _ready() -> void:
 	_check(int(probe.get(&"_state")) == Boot.State.FINISH, "_handoff() transitions to State.FINISH")
 	_check(bool(sw_script.get(&"handled_by_boot")), "_handoff() sets ShaderWarmup.handled_by_boot = true")
 	_check(bool(rw_script.get(&"done")), "_handoff() sets RenderWarm.done = true")
-	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=1\ndriver=vulkan\n" % stamp,
+	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=1\ndriver=vulkan\nengine=%s\nvariants=%s\n" % [stamp, ShaderRefresh.engine_id(), ShaderRefresh.variants_id()],
 		"_handoff() calls ShaderRefresh.mark_warmed() when _warmup_ran is true")
 	var bar_fill: StyleBoxFlat = probe.get(&"_bar_fill_style") as StyleBoxFlat
 	var cancel_btn: Button = probe.get(&"_cancel_btn") as Button

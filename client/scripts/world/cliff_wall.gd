@@ -27,6 +27,8 @@ const ModelLods := preload("res://scripts/world/model_lods.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 const Switches := preload("res://scripts/switches.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
 const ViewAhead := preload("res://scripts/world/view_ahead.gd")
 
 ## The wall instead of the pieces: on by default (the setting, set_on()); `--cliff-wall=off` gives the
@@ -236,14 +238,14 @@ static func _current(job: Job) -> bool:
 static func poll(camera: Camera3D) -> void:
 	for i in range(_running.size() - 1, -1, -1):
 		var entry: Array = _running[i]
-		if WorkerThreadPool.is_task_completed(entry[0]):
-			WorkerThreadPool.wait_for_task_completion(entry[0])
+		if JobPool.task_done(entry[0], "cliff"):
+			JobPool.task_finish(entry[0], "cliff")
 			_done.append(entry[1])
 			_running.remove_at(i)
 	while _running.size() < JOBS and not _queue.is_empty():
 		var job: Job = _queue.pop_front()
 		if _current(job):
-			_running.append([WorkerThreadPool.add_task(run_job.bind(job), false, "cliff wall"), job])
+			_running.append([JobPool.task(run_job.bind(job), JobPool.NEAR, "cliff wall", job, "cliff"), job])
 	if not _done.is_empty():
 		var started := Time.get_ticks_usec()
 		var allow := FrameBudget.grant(&"cliff_wall")
@@ -259,7 +261,7 @@ static func poll(camera: Camera3D) -> void:
 ## stops its renderer can wait for it for ever); they join the finished ones, put in as usual if still wanted.
 static func wait_running() -> void:
 	for entry: Array in _running:
-		WorkerThreadPool.wait_for_task_completion(entry[0])
+		JobPool.task_finish(entry[0], "cliff")
 		_done.append(entry[1])
 	_running.clear()
 
@@ -268,7 +270,7 @@ static func wait_running() -> void:
 static func finish_all() -> void:
 	while not _queue.is_empty() or not _running.is_empty() or not _done.is_empty():
 		for entry: Array in _running:
-			WorkerThreadPool.wait_for_task_completion(entry[0])
+			JobPool.task_finish(entry[0], "cliff")
 			_done.append(entry[1])
 		_running.clear()
 		while not _queue.is_empty():
@@ -300,7 +302,8 @@ static func material() -> Material:
 		_material_src = src
 		_material = null
 		if src is ShaderMaterial:
-			_material = (src as ShaderMaterial).duplicate() as ShaderMaterial
+			# Without duplicate()'s 87 renderer reads (--render-reads=old: duplicate()).
+			_material = RenderReads.copy_material(src as ShaderMaterial)
 			_material.set_shader_parameter("cliff_wall", true)
 	return _material if _material != null else src
 

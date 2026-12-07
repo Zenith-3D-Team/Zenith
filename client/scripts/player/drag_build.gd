@@ -41,6 +41,7 @@ const Predicted := preload("res://scripts/world/predicted.gd")
 const UndergroundPairs := preload("res://scripts/world/underground_pairs.gd")
 const RailBlocks := preload("res://scripts/player/rail_blocks.gd")
 const Switches := preload("res://scripts/switches.gd")
+const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 
 const DIRS := {Vector2i(0, -1): 0, Vector2i(1, 0): 4, Vector2i(0, 1): 8, Vector2i(-1, 0): 12}
 const UNDERGROUND_TYPES := ["underground-belt", "pipe-to-ground"]
@@ -827,7 +828,7 @@ func _send_at(item: String, at: Vector2, dir: int) -> void:
 		# underground pair's other item, `item` != `_item`, was checked by _under_item.)
 		if not _ran_out and item == _item:
 			_ran_out = true
-			pi.hud.show_message("You have no %s" % item)
+			ActionSounds.refuse(pi.hud, "You have no %s" % item)
 		return
 	if pi._lmb_super:
 		cmd["sf"] = 1  # Ctrl+Shift: super-forced, what's in the way is marked for deconstruction

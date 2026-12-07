@@ -340,8 +340,11 @@ func _fit(force: bool) -> void:
 
 func _fit_view(cam: Camera3D, force: bool) -> void:
 	if cam.projection == Camera3D.PROJECTION_ORTHOGONAL:
-		view_depths = ground_depths(cam)
-		_fit_ortho(force)
+		if old_ortho:
+			view_depths = ground_depths(cam)
+			_fit_ortho_old(force)
+		else:
+			_fit_ortho(cam, force)
 		return
 	if old_fit:
 		view_depths = ground_depths(cam)
@@ -374,14 +377,78 @@ func _fit_view(cam: Camera3D, force: bool) -> void:
 		sun.directional_shadow_split_3 = splits.z
 
 
-## Under an orthographic camera (Factorio's view, F6; the map's remote view) Godot's one fitted map
-## and fitted splits drew no shadows of buildings at all (only of robots, whose MultiMeshes have a
-## huge box): its directional shadow fitting assumes a perspective view. The fixed cascades from
-## before the fitting draw them (seen against the mock and real 2.1.24), so they are used there.
-func _fit_ortho(force: bool) -> void:
+## Under an orthographic camera (Factorio's view, F6; F7's; the map's remote view) Godot ignores the
+## light's directional_shadow_max_distance ("impractical" there, renderer_scene_cull.cpp, 4.7.2): its
+## splits run from the camera's near plane to its FAR plane, the split fractions taken of that range.
+## The camera's far is 2000 tiles, and 4,710 with Distant Horizon's 96 chunks (desired_camera_far), so
+## the fixed fractions below put the nearest split over 200-470 tiles of depth for a view whose ground
+## ends some 20-60 tiles from the camera: a few texels a tile, and a depth bias scaled to that range,
+## which left nothing but trees' shadows (and no building's, inserter's or the character's).
+## So the ground in view is measured as in perspective (the furthest, on the ladder, at most the cap past
+## the nearest ground) and the split fractions are set as fractions of the camera's own range: the first
+## three splits (the only one on Low) share out the ground in view, the last one is the throwaway rest out
+## to the far plane.
+## The light's max distance is set to the shadows' reach all the same (world.gd's shadow casters region
+## reads it). An orthographic view has one scale over the whole screen, so the splits only narrow the
+## depth each covers. `--ortho-shadows=old`: the fixed cascades as before (_fit_ortho_old).
+static var old_ortho := Switches.has("--ortho-shadows=old")
+## The split ends set under an orthographic camera (tiles of depth from the camera) and the camera's
+## near and far they were set for: set again only when one of them changes.
+var _ortho_set: Array = []
+
+
+func _fit_ortho(cam: Camera3D, force: bool) -> void:
+	view_depths = ground_depths(cam, centre_ground(cam), VALLEY if GroundHeight.is_on() else 0.0)
+	# The cap counts from the nearest ground in view: the camera stands back along its axis by any amount
+	# (camera_rig.gd), and the air in front of the ground costs the map nothing.
+	var cap := minf(cap_for(spec, distance_cap) + (maxf(view_depths.x, 0.0) if is_finite(view_depths.x) else 0.0), cam.far)
+	var want := distance_for(view_depths.y, cap, -1.0 if force else sun.directional_shadow_max_distance, float(spec["fade"]))
+	far_view = false
+	var low := quality == "low"
+	var mode := DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if low else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+	var ends := ortho_split_ends(view_depths, want, cam.near, 2 if low else 4)
+	var key: Array = [mode, want, cam.near, cam.far, ends]
+	if not force and key == _ortho_set:
+		return
+	_ortho_set = key
+	sun.directional_shadow_max_distance = want
+	sun.directional_shadow_mode = mode
+	var f := ortho_fractions(ends, cam.near, cam.far)
+	sun.directional_shadow_split_1 = f.x
+	sun.directional_shadow_split_2 = f.y
+	sun.directional_shadow_split_3 = f.z
+
+
+## The depths (tiles from the camera) where the useful splits end under an orthographic camera: two
+## splits (Low) one useful, ending at `reach`; four, three sharing out the ground in view from its nearest
+## (`depths`.x, snapped to an eighth of the reach so zooming doesn't move them every frame) to `reach`.
+## Unused ends are `reach`.
+static func ortho_split_ends(depths: Vector2, reach: float, near: float, splits: int) -> Vector3:
+	if splits <= 2:
+		return Vector3(reach, reach, reach)
+	var start := near
+	if is_finite(depths.x) and reach > 0.0:
+		start = clampf(floorf(depths.x / reach * 8.0) / 8.0 * reach, near, reach)
+	return Vector3(lerpf(start, reach, 1.0 / 3.0), lerpf(start, reach, 2.0 / 3.0), reach)
+
+
+## Godot's split fractions under an orthographic camera for split ends at `ends` (tiles of depth): each
+## a fraction of the camera's range from `near` to `far` (Godot: distance = near + fraction * (far - near)).
+static func ortho_fractions(ends: Vector3, near: float, far: float) -> Vector3:
+	var span := maxf(far - near, 0.001)
+	var a := clampf((ends.x - near) / span, 0.0, 1.0)
+	var b := clampf((ends.y - near) / span, a, 1.0)
+	var c := clampf((ends.z - near) / span, b, 1.0)
+	return Vector3(a, b, c)
+
+
+## --ortho-shadows=old: the fixed cascades from before the fitting (fractions 0.1 / 0.2 / 0.5 of the camera's
+## far plane, which Godot uses under an orthographic camera in place of the 150 tiles set here).
+func _fit_ortho_old(force: bool) -> void:
 	var want := minf(cap_for(spec, distance_cap), 150.0)
 	var mode := DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if quality == "low" else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	far_view = false
+	_ortho_set = []
 	if force or sun.directional_shadow_max_distance != want or sun.directional_shadow_mode != mode:
 		sun.directional_shadow_max_distance = want
 		sun.directional_shadow_mode = mode
@@ -401,6 +468,13 @@ static func texels_per_tile(cam: Camera3D, light: DirectionalLight3D, atlas_size
 	if last and not one:
 		start = d * (light.directional_shadow_split_1 if light.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS else light.directional_shadow_split_3)
 		end = d
+	if cam.projection == Camera3D.PROJECTION_ORTHOGONAL:
+		# Godot's own under an orthographic camera: fractions of the camera's near-to-far range (_fit_ortho).
+		var span := cam.far - cam.near
+		end = cam.far if one else cam.near + span * light.directional_shadow_split_1
+		if last and not one:
+			start = cam.near + span * (light.directional_shadow_split_1 if light.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS else light.directional_shadow_split_3)
+			end = cam.far
 	var size := cam.get_viewport().get_visible_rect().size
 	var aspect := size.x / maxf(size.y, 1.0)
 	var basis := cam.global_basis

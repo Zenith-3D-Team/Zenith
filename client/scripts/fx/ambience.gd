@@ -8,9 +8,22 @@ extends Node
 ## volume is above 0. Not positional: they play on the Ambient and Music buses.
 ##
 ## sfx.gd owns it; fx.gd tells it the planet (set_planet) and how dark it is; sfx.gd the zoom.
+##
+## H4: Factorio's music controls, "Play the next music track", "Play the previous music track" and
+## "Pause/Resume music" (core.cfg's play-next-track, play-previous-track, pause-resume-music; 2.0's
+## changelog: "Added controls to skip current music track, go back to previous one and to pause/resume
+## music"). Factorio binds no key to them; Settings → Controls lists them unbound, under Miscellaneous.
+## Up to 5 tracks before are remembered, as in Factorio. `--music-keys=off`: the keys do nothing.
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
+const Controls := preload("res://scripts/player/controls.gd")
+const Switches := preload("res://scripts/switches.gd")
+
+static var music_keys := Switches.on("--music-keys")
+## How many tracks back "Play the previous music track" goes (Factorio's keyboard bindings page: "Up to 5
+## previous tracks are remembered").
+const MUSIC_HISTORY := 5
 
 const FADE := 2.0  # seconds to fade the ambience in or out when the planet changes
 const MUSIC_GAP := Vector2(40.0, 120.0)
@@ -32,6 +45,15 @@ var _music := AudioStreamPlayer.new()
 var _music_wait := 8.0
 var _last_track := ""
 var _oneshot := AudioStreamPlayer.new()
+## The tracks ([file, volume, ...]) played before the one playing, oldest first (MUSIC_HISTORY at most),
+## and the one playing (or last played).
+var _played: Array = []
+var _last_entry: Array = []
+## Paused with "Pause/Resume music": the track holds where it is and no new one starts.
+var music_paused := false
+## The planet's tracks ([file, volume, ..., weight]) and a track's stream (tests put their own).
+var tracks_for := func(planet: String) -> Array: return SoundBank.music_for(planet)
+var stream_for := func(path: String) -> AudioStream: return SoundBank.stream(path)
 
 
 func _ready() -> void:
@@ -177,13 +199,18 @@ func _zoom_gain(fade) -> float:
 
 ## The planet's music, one track at a time with a pause between, when the music volume is above 0.
 func _update_music(delta: float) -> void:
-	if FxSettings.volumes["music"] <= 0.0 or _music.playing or _pending or (_planet == "" and not _space):
+	if FxSettings.volumes["music"] <= 0.0 or _music.playing or _pending or (_planet == "" and not _space) or music_paused:
 		return
 	_music_wait -= delta
 	if _music_wait > 0.0:
 		return
 	_music_wait = randf_range(MUSIC_GAP.x, MUSIC_GAP.y)
-	var tracks := SoundBank.music_for("" if _space else _planet)
+	_play_track(_pick_track())
+
+
+## A track of the planet's other than the last one, by the tracks' weights; [] when there is none.
+func _pick_track() -> Array:
+	var tracks: Array = tracks_for.call("" if _space else _planet)
 	var total := 0.0
 	for t: Array in tracks:
 		if t[0] != _last_track:
@@ -194,11 +221,68 @@ func _update_music(delta: float) -> void:
 			continue
 		r -= float(t[3])
 		if r <= 0.0:
-			_music.stream = SoundBank.stream(t[0])
-			if _music.stream != null:
-				_last_track = t[0]
-				_music.volume_db = linear_to_db(maxf(float(t[1]), 0.0001))
-				_music.play()
-				if FxSettings.log_sounds:
-					print("sfx: music %s" % t[0])
-			return
+			return t
+	return []
+
+
+## Plays a track ([file, volume, ...]) now; the one before is remembered for "previous" unless `back`.
+func _play_track(t: Array, back := false) -> bool:
+	if t.is_empty():
+		return false
+	var stream: AudioStream = stream_for.call(str(t[0]))
+	if stream == null:
+		return false
+	if not back and not _last_entry.is_empty() and _last_track != str(t[0]):
+		_played.append(_last_entry)
+		while _played.size() > MUSIC_HISTORY:
+			_played.pop_front()
+	_music.stream = stream
+	_last_track = str(t[0])
+	_last_entry = t
+	_music.volume_db = linear_to_db(maxf(float(t[1]), 0.0001))
+	_music.stream_paused = false
+	music_paused = false
+	_music.play()
+	if FxSettings.log_sounds:
+		print("sfx: music %s" % t[0])
+	return true
+
+
+## Whether the music can play at all here: its volume above 0 and a planet (or a platform) to play for.
+func _music_on() -> bool:
+	return FxSettings.volumes["music"] > 0.0 and not (_planet == "" and not _space)
+
+
+## "Play the next music track": another of the planet's tracks now, the pause between left out.
+func next_track() -> bool:
+	if not _music_on():
+		return false
+	return _play_track(_pick_track())
+
+
+## "Play the previous music track": the one before, up to MUSIC_HISTORY back.
+func previous_track() -> bool:
+	if not _music_on() or _played.is_empty():
+		return false
+	return _play_track(_played.pop_back(), true)
+
+
+## "Pause/Resume music": the track holds where it is (and none starts) until pressed again.
+func pause_resume_music() -> void:
+	music_paused = not music_paused
+	_music.stream_paused = music_paused
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	var key := event as InputEventKey
+	if not music_keys or key == null or not key.pressed or key.echo:
+		return
+	if Controls.pressed(event, "play_next_track"):
+		next_track()
+	elif Controls.pressed(event, "play_previous_track"):
+		previous_track()
+	elif Controls.pressed(event, "pause_resume_music"):
+		pause_resume_music()
+	else:
+		return
+	get_viewport().set_input_as_handled()

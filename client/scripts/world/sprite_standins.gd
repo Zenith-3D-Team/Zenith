@@ -27,6 +27,7 @@ extends RefCounted
 ## shader steps through it at Factorio's speed while the machine works (chunk_view.gd passes that in
 ## each instance's colour). The still picture is kept once.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
@@ -101,7 +102,7 @@ static func card(name: String, direction: int, size := Vector2.ONE, type := "", 
 		ModFiles.prepare()
 		# Trees and rocks stay still (their frames are variations, not motion).
 		var moves := animate and not STILL_TYPES.has(type)
-		_jobs[key] = [WorkerThreadPool.add_task(_compose.bind(key, layers, work if work is Array else [], moves)), _list_generation]
+		_jobs[key] = [RtMarks.add_task(_compose.bind(key, layers, work if work is Array else [], moves)), _list_generation]
 	return null
 
 

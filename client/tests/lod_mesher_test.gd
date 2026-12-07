@@ -7,6 +7,7 @@ extends SceneTree
 const TestEnv := preload("res://tests/test_env.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const LodData := preload("res://scripts/world/lod_data.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const LodCache := preload("res://scripts/world/lod_cache.gd")
 const LodMesher := preload("res://scripts/world/lod_mesher.gd")
 const DistantHorizon := preload("res://scripts/world/distant_horizon.gd")
@@ -1156,7 +1157,7 @@ func _test_hysteresis_retiring_and_interim(pal: TestPalette) -> void:
 	for _w in 40:
 		if not dh._mesh_jobs.is_empty():
 			var job_entry: Array = dh._mesh_jobs[-1]
-			if WorkerThreadPool.is_task_completed(int(job_entry[0])):
+			if JobPool.task_done(int(job_entry[0]), "dh"):
 				break
 		await process_frame
 	dh.set_chunk(_make_land_chunk(5, 0))

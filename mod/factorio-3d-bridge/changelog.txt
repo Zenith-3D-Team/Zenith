@@ -1,4 +1,19 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.3.2
+  Features:
+    - Sounds: entity windows' open and close sounds (eprops os, cs, og, ou), the refusal sound on refused actions (msg rf), other players' mining and robots' deconstruction (del by), vehicles' engine, brake and no-fuel sounds (vsnd).
+    - Trains as Factorio 2.1: the train stop's circuit window, interrupts with wildcards and shared interrupts, temporary stops, no-path and destination-full states, train paths for the map, remote driving from the remote view (rd, rv; never a locomotive someone else drives), heading mode for cars and tanks.
+    - Quality of life: special pastes, couple and uncouple, map pings and other players on the map (plp), clipboard history, rolling stock fast replace, inventory filter copy and paste, spidertron follow and patrol, map tags, undo of wires and tiles.
+    - Splitters: Factorio 2.1's three-way priorities, and their alt-mode arrows and filter icon (extra.spr).
+    - Recipe tooltips: the products' item pages can be asked ahead; building health and resistances only where the prototype shows them (hres).
+    - Multiplayer: the bridge governor shares the bridge's work between clients from their UPS reports (2+ clients); inserter hands and belt updates kept per client; the relay can send one datagram a tick for all its players.
+    - Belts: Z drops are put on a tick the client is told; packed splitter sides in the crossing hints (sx_packed); far belt icons sent once as static snapshots; new belt switches under /f3d-bs (schedules for drills, machine chains and loaders, hand puts, quiet splitters, lane groups), all off by default.
+  Bugfixes:
+    - Entity properties (eprops) are sent in parts: with Space Age they were over UDP's datagram limit and never arrived (no inserter or splitter arrows in alt-mode); any datagram over the limit is now logged instead of lost silently.
+    - A short low-power dip no longer stops every machine's animation, lamp and working sound at once: low_power counts as working in st, as Factorio keeps them running, slowed (/f3d-perf st_low_power; off: only working, as before).
+  Changes:
+    - /f3d-status gives each other client on a server its last seen, chunks subscribed, queued, messages waiting and rate level, as the first client's line (for the multiplayer bridge load test).
+---------------------------------------------------------------------------------------------------
 Version: 0.3.1
 Date: 2026-11-27
   Features:

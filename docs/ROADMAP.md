@@ -35,7 +35,7 @@ Versions use `state.release.hotfix` (`0` while pre-1.0, second digit for feature
 
 ### 3. Interface
 
-- Closing remaining UI parity gaps ([UI-DIFFERENCES.md](UI-DIFFERENCES.md)), train/platform schedules, and chest hover contents.
+- Closing remaining UI parity gaps ([UI-DIFFERENCES.md](UI-DIFFERENCES.md)) and the QOL behaviours still missing ([QOL-GAPS.md](QOL-GAPS.md)), train/platform schedules, and chest hover contents.
 - Tips & tricks imagery/workarounds and finishing camera polish across angled, F6, first-person, and map remote views.
 
 ### 4. Models and animation

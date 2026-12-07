@@ -1,0 +1,179 @@
+﻿<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inserters</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=1; summary=How Zenith poses inserter arms between the game's samples in C++, with a live radius from the camera view and batched resting arms.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}svg .mut{fill:var(--muted)}
+.fig svg.wide{min-width:700px}.fig canvas{width:100%}
+.controls button,.controls select,.controls input[type=search]{min-height:34px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
+.controls input[type=range]{min-width:160px;min-height:34px}.controls label{display:flex;gap:6px;align-items:center;min-height:34px}.controls input[type=checkbox]{width:20px;height:20px}
+.bar{height:16px;border-radius:3px;background:var(--accent2)}.bar.new{background:var(--ok)}.bar.old{background:var(--warn)}
+
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Inserters</h1>
+<p class="lead">How Zenith poses thousands of inserter arms in 3D while Factorio only reports where each hand is every few ticks.</p>
+
+<h2>What it does and why</h2>
+<p>An inserter's arm swings in a few dozen ticks, but the bridge mod cannot send every tick of every arm. By default it sends a <strong>sample</strong> of each live inserter's hand (message <code>ih</code>: where the hand is and what it holds) every <code>f3d-detail-interval</code> ticks (6 by default), and a client that asks also gets <strong>events</strong> (message <code>ie</code>: "picked up", "dropped", "placed on belt", "status changed") stamped with their game tick. The client fills in the motion between samples with the rules Factorio itself uses: the hand turns about its base and changes its reach at constant speeds, both at once, and it only ever stops at its two ends (pickup point and drop point). The result looks like the game's own swing without streaming every tick.</p>
+<p>Only inserters near the camera are <em>live</em> (their hands are streamed and posed every frame). Farther ones rest: they are posed once and drawn in cheap batches (a <em>MultiMesh</em> is one draw call that stamps the same mesh many times).</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg class="wide" viewBox="0 0 920 250" role="img" aria-label="Inserter data flow">
+<rect class="box" x="10" y="20" width="150" height="70" rx="6"/><text x="20" y="42">Factorio 2.1</text><text x="20" y="60">hands, picks, drops</text>
+<rect class="box" x="195" y="20" width="200" height="70" rx="6"/><text x="205" y="42">bridge mod</text><text x="205" y="60">scripts/inserters.lua</text><text x="205" y="76">sends ih (samples), ie</text>
+<rect class="box" x="430" y="20" width="220" height="70" rx="6"/><text x="440" y="42">InserterIngestNative</text><text x="440" y="60">applies hands and events of</text><text x="440" y="76">known, bound arms (C++)</text>
+<rect class="box" x="685" y="20" width="225" height="70" rx="6"/><text x="695" y="42">InserterPoseNative</text><text x="695" y="60">samples, events, plans, pose:</text><text x="695" y="76">one call a frame (C++)</text>
+<path class="a" d="M160 55H195M395 55H430M650 55H685"/>
+<rect class="box" x="685" y="150" width="225" height="70" rx="6"/><text x="695" y="172">inserter_arms.gd</text><text x="695" y="190">binds arms, picks a draw mode,</text><text x="695" y="206">fills the MultiMeshes</text>
+<path class="a" d="M797 90V150"/>
+<rect class="box" x="430" y="150" width="220" height="70" rx="6"/><text x="440" y="172">inserter_swing.gd</text><text x="440" y="190">the same rules in GDScript;</text><text x="440" y="206">InserterSwingNative (C++ twin)</text>
+<path class="a" d="M685 185H650" stroke-dasharray="4 4"/>
+<rect class="box" x="195" y="150" width="200" height="70" rx="6"/><text x="205" y="172">Resting arms</text><text x="205" y="190">one MultiMesh per mesh per</text><text x="205" y="206">2x2 chunks (default)</text>
+<path class="a" d="M430 185H395"/>
+<text x="10" y="135" class="mut">Top row: live arms. Dashed: the GDScript/C++ twin used when the pose is not native.</text>
+</svg><figcaption>The bridge's samples flow right; the client poses each live arm every frame. <code>InserterArmsNative</code> (C++) works out the arms' transforms for the batches.</figcaption></figure>
+
+<h2>Try it: an arm swing against the game's ticks</h2>
+<p>A basic inserter turns 0.014 turns a tick and extends 0.035 tiles a tick (the <code>SPEEDS</code> table in <code>inserter_swing.gd</code>, used when the prototype's own values are not sent). A half turn takes <code>ceil(0.5 / speed - 1)</code> ticks: 35 for a basic inserter, 12 for a fast one (the counts the game shows). Quality multiplies both speeds (uncommon 1.3, rare 1.6, epic 1.9, legendary 2.5). The page draws the turn only; in the game the slower of turning and reach decides. The waits at each end are an illustration (in play they depend on items arriving).</p>
+<figure class="fig">
+<canvas id="cv" width="760" height="190" aria-label="Arm swing"></canvas>
+<div class="controls">
+<button id="play">Pause</button><button id="step">Step 1 tick</button><button id="reset">Reset</button>
+<label>Inserter <select id="kind"><option value="0.014,0.035">basic (inserter)</option><option value="0.02,0.05">long-handed</option><option value="0.04,0.1">fast / bulk / stack</option></select></label>
+<label>Quality <select id="q"><option value="1">normal</option><option value="1.3">uncommon</option><option value="1.6">rare</option><option value="1.9">epic</option><option value="2.5">legendary</option></select></label>
+<label><input type="checkbox" id="game" checked> show bridge samples</label>
+</div>
+<div id="info"></div>
+<figcaption>Blue dots: samples the bridge sends, one every 6 ticks (<code>f3d-detail-interval</code>). Orange: the hand Zenith draws by the game's rules. Grey line: what a plain straight blend between the two surrounding samples would show; it cuts the corner at the ends, which is why the rules are used. Pickup on the left, drop on the right.</figcaption></figure>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>Clock:</strong> by default (<code>--inserter-arms-clock=belt</code>) arms are drawn at the game tick the belt items are drawn at, a little behind the newest update, so there are samples on both sides of the drawn moment. Each arm keeps its last seconds of samples by tick.</li>
+<li><strong>Speeds:</strong> hand speeds come from the prototype (<code>eprops</code> <code>rs</code>/<code>es</code>) or the table of the base game's inserters, times the quality multiplier.</li>
+<li><strong>Events:</strong> by default the pose comes from the samples, and the events give the exact tick of each pick and drop (<code>--inserter-events=items</code> behaviour, because belt hand-over is on). <code>--inserter-events=on</code> draws the swing from events alone.</li>
+<li><strong>Belt hand-over</strong> (<code>--inserter-handoff</code>, on): the item an inserter takes leaves the drawn belt as its hand closes on it, and the item it puts down appears where and when it lets go. The hand is steered onto the item's drawn place over the last 4 ticks before the grab (<code>STEER_IN</code>) and eased back over 3 ticks after (<code>STEER_OUT</code>).</li>
+<li><strong>Chasing a belt:</strong> near a belt the hand chases the item and may take it short of the nominal point; if the samples say it could not have reached the end and returned in time, the plan turns around early.</li>
+<li><strong>Cleanup:</strong> an arm not heard from for 1200 ticks is swept away (<code>STALE_TICKS</code>).</li>
+</ul>
+
+<h2>The live radius</h2>
+<p>The radius within which the bridge sends live hands is set by the client's <code>focus</code> message. <strong>By default it is the map setting <code>f3d-detail-radius</code> alone (24 tiles, range 0-64)</strong>, which is what 0.3.0 did (<code>--live-inserter-radius=detail</code>). With <code>=view</code> the client sends <code>ir</code>: the farthest visible-ground corner's square distance from the focus, plus 8, rounded up to a step of 8, kept within 16 to 64 tiles (about 48 at the default zoom, 64 zoomed far out or in first person); a smaller value is sent only after it has stayed smaller for 1 second. With <code>=64</code> it is a fixed 64-tile square. The bridge raises the detail radius to <code>ir</code>, never past the focus radius. A client that sends no <code>ir</code> gets 64.</p>
+<figure class="fig"><canvas id="cv2" width="760" height="130" aria-label="Live radius"></canvas>
+<div class="controls"><label>Mode <select id="mode"><option value="detail">detail (default)</option><option value="view">view</option><option value="64">64</option></select></label>
+<label>Visible ground, farthest corner (tiles) <input type="range" id="zoom" min="8" max="90" value="40"></label> <span id="zinfo"></span></div>
+<figcaption>Slider: how far the camera sees. The blue band is the live radius for the chosen mode; the orange bar is the visible ground. Constants from <code>view_priority.gd</code>: margin 8, step 8, minimum 16, maximum 64.</figcaption></figure>
+
+<h2>The C++ classes</h2>
+<div class="tablewrap"><table>
+<tr><th>Class (<code>client/native/belt_sim/src/</code>)</th><th>What it does</th><th>Switch (off = GDScript)</th></tr>
+<tr><td><code>InserterIngestNative</code></td><td>Applies the <code>ih</code> hands and <code>ie</code> events of arms already known and bound straight into the pose class, plus the end-of-frame "missing" count and the stale sweep's last-heard time. Unknown or unbound arms, new records and "gone" events still go through GDScript.</td><td><code>--native-inserter-ingest</code>, <code>--native-inserter-ingest2</code></td></tr>
+<tr><td><code>InserterPoseNative</code></td><td>Keeps every live arm's samples, events and plans and works out their poses; <code>frame_check</code> / <code>frame_draw</code> also do presence, pincer easing, moving state, grabs and every batch's geometry in one call a frame.</td><td><code>--native-inserter-pose</code>, <code>--native-inserter-loop</code></td></tr>
+<tr><td><code>InserterSwingNative</code></td><td>C++ twin of <code>inserter_swing.gd</code> (<code>inserter_swing_core.h</code>). Used only when the native pose is off or unavailable.</td><td><code>--native-inserter-swing</code></td></tr>
+<tr><td><code>InserterArmsNative</code></td><td>Arm transforms written straight into the MultiMesh buffers a model at a time; also the resting arms' index (<code>rest_index</code>) and batches (<code>rest_batches</code>).</td><td><code>--native-inserters</code>, <code>--rest-arms-job</code></td></tr>
+</table></div>
+<p>The native pose is used on the belt clock with the pose from samples (the default and <code>--inserter-events=off|items</code>); <code>--inserter-events=on</code> and <code>--inserter-arms-clock=wall</code> stay in GDScript.</p>
+
+<h2>Resting arms</h2>
+<p>An inserter the bridge sends no hand for is drawn at rest. A resting arm is posed once, then drawn in batches: one MultiMesh per arm mesh per region of chunks (default 2x2 chunks, 64x64 tiles), with a per-chunk index of the chunk's inserters and belts so a rebuild only walks what changed (<code>--rest-arms-index</code>), and the shadow settings of 32 chunks checked a frame. Resting arms use the same meshes and, since 0.3.1, the same shadows as live ones; an inserter with no arm model rests as its live placeholder arm.</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>What it does</th></tr>
+<tr><td><code>--native-inserter-pose=off</code></td><td>on</td><td>Samples, events and pose in GDScript instead of <code>InserterPoseNative</code>.</td></tr>
+<tr><td><code>--native-inserter-swing=off</code></td><td>on</td><td>Swing plans from <code>inserter_swing.gd</code> instead of <code>InserterSwingNative</code> (only matters when the native pose is off).</td></tr>
+<tr><td><code>--native-inserter-loop=off</code></td><td>on</td><td>Per-arm loop (binds, pincers, batches) in GDScript.</td></tr>
+<tr><td><code>--native-inserter-ingest=off</code>, <code>--native-inserter-ingest2=off</code></td><td>on</td><td>Take <code>ih</code>/<code>ie</code> in GDScript; or ingest checks each arm in the arms' map and the end-of-frame walks every arm.</td></tr>
+<tr><td><code>--native-inserters=off</code></td><td>on</td><td>GDScript arm transforms instead of <code>InserterArmsNative</code>.</td></tr>
+<tr><td><code>--live-inserter-radius=detail|view|64</code></td><td>detail</td><td>Live radius: the map setting alone; from the camera view; or a fixed 64-tile square.</td></tr>
+<tr><td><code>--inserter-events=off|items|on</code></td><td>off (with hand-over: events for the items)</td><td>Where the swing comes from: samples, samples plus events for the held item, or events.</td></tr>
+<tr><td><code>--rest-arms-region=&lt;n&gt;|off</code></td><td>2</td><td>Region size in chunks for resting arms; off = one MultiMesh per chunk.</td></tr>
+<tr><td><code>--rest-arms-index=off</code>, <code>--rest-arms-job=off</code></td><td>on</td><td>Resting arms walk every entity of the chunk in GDScript; or the index/batches are made by a GDScript loop, one native call a model.</td></tr>
+<tr><td><code>--rest-arm-shadows=tier</code>, <code>--rest-arm-basic=stick</code></td><td>live</td><td>Pre-0.3.1 looks for far resting arms (no shadow on Low/Medium far chunks; thin stick for model-less inserters).</td></tr>
+<tr><td><code>--inserter-rest-arms=box|off</code></td><td>3D arms</td><td>Three-box stick arms, or hidden resting arms.</td></tr>
+<tr><td><code>--arm-bind-layout=off</code>, <code>--arm-model-watch=off</code></td><td>on</td><td>Rebind/redecide arms whenever any model finishes loading.</td></tr>
+</table></div>
+<p>Key numbers (from <code>PROGRESS.md</code> entries, all <em>measured headless</em>, not in a window): the per-arm loop in C++ took a 300-arm frame from 2.3 to 1.2 ms; applying 1,500 <code>ih</code> hands 3.6 to 0.53 ms; 2,000 resting arms in 40 chunks went from 520 to 52 MultiMeshInstance3Ds. Constants in the code: <code>STALE_TICKS</code> 1200, <code>MISSING_FRAMES</code> 2, <code>REST_REGION_DEFAULT</code> 2.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Every figure above is headless; none has been seen in a window or measured on a second PC. The owner's choice for 0.3.1 was to keep the 24-tile "detail" live radius as the default, so the view-based radius is opt-in.</li>
+<li>The region size for resting arms: 4x4 drew the most triangles in the second PC's bench, so the default stayed 2; a bench of 2, 4 and off was still planned.</li>
+<li>Events-only drawing (<code>--inserter-events=on</code>) and the wall clock have no native path.</li>
+<li><span class="tag">not verified</span> The extension (reach) part of the swing is not drawn on this page, only the turn.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/world/inserter_arms.gd</code>: arms, binding, draw modes, resting arms, batches.</li>
+<li><code>client/scripts/world/inserter_swing.gd</code>: swing rules, pure functions (tests in <code>client/tests/inserter_swing_test.gd</code>).</li>
+<li><code>client/scripts/world/view_priority.gd</code>: the <code>ir</code> maths (<code>live_ir_for_rect</code>, <code>live_ir_settle</code>); <code>world.gd</code> sends it with the focus.</li>
+<li><code>client/native/belt_sim/src/inserter_pose_native.cpp</code>, <code>inserter_swing_native.cpp</code>, <code>inserter_ingest_native.cpp</code>, <code>inserter_arms_native.cpp</code>: the C++ side.</li>
+<li><code>mod/factorio-3d-bridge/scripts/inserters.lua</code>: what the game sends.</li>
+<li>PROGRESS.md anchors: perf-w3-arms, perf-w3-armsmsg, perf-arms-a23, perf-arms-a1, rel-031-arms, rel-031-restbatch.</li>
+</ul>
+</main>
+<script>
+(function(){
+function $(i){return document.getElementById(i)}
+function col(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function fit(cv,h){var w=Math.max(300,Math.floor(cv.parentNode.clientWidth-24));if(cv.width!==w)cv.width=w;cv.height=h;return w}
+var cv=$('cv'),c=cv.getContext('2d'),playing=true,tick=0,SAMPLE=6;
+function plan(){var v=$('kind').value.split(',').map(Number),q=+$('q').value,om=v[0]*q;return {leg:Math.max(1,Math.ceil(0.5/om-1))}}
+function pose(t,P){var L=P.leg,wait=Math.max(6,Math.round(L*0.25)),cyc=2*(L+wait),k=((t%cyc)+cyc)%cyc,a,s;
+ if(k<wait){a=Math.PI;s='waiting at pickup (item grabbed)'}
+ else if(k<wait+L){a=Math.PI-(k-wait)/L*Math.PI;s='swinging to the drop point'}
+ else if(k<2*wait+L){a=0;s='waiting at drop (item released)'}
+ else{a=(k-2*wait-L)/L*Math.PI;s='returning to pickup'}
+ return {a:a,s:s,cyc:cyc}}
+function draw(){var W=fit(cv,190),H=190,P=plan(),p=pose(tick,P),cx=W/2,cy=H-50,R=Math.min(120,W/2-70);
+ var ACC=col('--accent'),B=col('--accent2'),FG=col('--fg'),LN=col('--line'),MU=col('--muted');
+ c.clearRect(0,0,W,H);c.strokeStyle=LN;c.lineWidth=2;
+ c.strokeRect(cx-R-44,cy-14,44,28);c.strokeRect(cx+R,cy-14,44,28);
+ c.fillStyle=FG;c.font='12px sans-serif';c.fillText('pickup',cx-R-44,cy+30);c.fillText('drop',cx+R+8,cy+30);
+ c.beginPath();c.arc(cx,cy,R,Math.PI,2*Math.PI);c.setLineDash([4,4]);c.stroke();c.setLineDash([]);
+ var ts=Math.floor(tick/SAMPLE)*SAMPLE,te=ts+SAMPLE,a0=pose(ts,P).a,a1=pose(te,P).a,an=a0+(a1-a0)*(tick-ts)/SAMPLE;
+ if($('game').checked){c.fillStyle=B;
+  for(var t=Math.max(0,ts-p.cyc);t<=te;t+=SAMPLE){var q=pose(t,P);c.beginPath();c.arc(cx+R*Math.cos(q.a),cy-R*Math.sin(q.a),t===ts||t===te?5:3.5,0,6.3);c.fill();}
+  c.strokeStyle=MU;c.lineWidth=2;c.beginPath();c.moveTo(cx,cy);c.lineTo(cx+R*Math.cos(an),cy-R*Math.sin(an));c.stroke();}
+ var x=cx+R*Math.cos(p.a),y=cy-R*Math.sin(p.a);
+ c.strokeStyle=ACC;c.lineWidth=5;c.beginPath();c.moveTo(cx,cy);c.lineTo(x,y);c.stroke();
+ c.fillStyle=ACC;c.beginPath();c.arc(x,y,8,0,6.3);c.fill();
+ c.fillStyle=FG;c.beginPath();c.arc(cx,cy,10,0,6.3);c.fill();
+ var err=Math.abs(an-p.a)*180/Math.PI;
+ $('info').textContent='tick '+tick+'  |  '+p.s+'  |  half turn = '+P.leg+' ticks ('+(P.leg/60).toFixed(2)+' s at 60 UPS), cycle '+p.cyc+' ticks  |  straight blend off by '+err.toFixed(0)+' degrees (samples at ticks '+ts+' and '+te+')';}
+function loop(){if(playing)tick++;draw();setTimeout(loop,1000/60)}
+$('play').onclick=function(){playing=!playing;this.textContent=playing?'Pause':'Play'};
+$('step').onclick=function(){playing=false;$('play').textContent='Play';tick++;draw()};
+$('reset').onclick=function(){tick=0;draw()};
+['kind','q','game'].forEach(function(i){$(i).onchange=function(){tick=0}});
+loop();
+var cv2=$('cv2'),c2=cv2.getContext('2d'),z=$('zoom'),md=$('mode');
+function d2(){var W=fit(cv2,130),half=+z.value,m=md.value,ir,txt;
+ if(m==='view'){ir=Math.min(64,Math.max(16,Math.ceil((half+8)/8)*8));txt='view: ir = '+ir+' tiles (farthest corner '+half+' + 8, step 8, 16..64)'}
+ else if(m==='64'){ir=64;txt='fixed 64-tile square'}
+ else{ir=24;txt='detail: f3d-detail-radius alone, 24 tiles by default (map setting 0..64)'}
+ var sc=W/2/100,mid=W/2;
+ c2.clearRect(0,0,W,130);c2.fillStyle=col('--panel');c2.fillRect(0,20,W,70);c2.strokeStyle=col('--line');c2.strokeRect(0,20,W,70);
+ c2.globalAlpha=.2;c2.fillStyle=col('--accent2');c2.fillRect(mid-ir*sc,20,2*ir*sc,70);c2.globalAlpha=1;
+ c2.strokeStyle=col('--accent2');c2.strokeRect(mid-ir*sc,20,2*ir*sc,70);
+ c2.fillStyle=col('--accent');c2.fillRect(mid-half*sc,50,2*half*sc,10);
+ c2.fillStyle=col('--fg');c2.font='12px sans-serif';c2.fillText('live arms: '+ir+' tiles round the focus',Math.max(4,mid-ir*sc+6),38);c2.fillText('beyond the band: resting arms (region batches)',6,112);
+ $('zinfo').textContent=txt}
+z.oninput=d2;md.onchange=d2;window.addEventListener('resize',function(){d2()});d2();
+})();
+</script>
+</body></html>
+

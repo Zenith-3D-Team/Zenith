@@ -25,6 +25,7 @@ const RocketVfx := preload("res://scripts/world/rocket_vfx.gd")
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## A rocket silo's `st`, past 0 (idle) and 1 (building a rocket): movers.lua's silo_phase.
 const SILO_OPENING := 2
@@ -65,6 +66,9 @@ const SMOKE_COLUMNS := [Vector3(-2.1, 3.6, -1.3), Vector3(0.5, 3.6, -2.0), Vecto
 const RED_LIGHTS := [Vector2(1.5, -3.0), Vector2(2.7, -2.0), Vector2(3.3, 0.0), Vector2(-3.3, 0.0), Vector2(-2.7, -2.0), Vector2(-1.5, -3.0),
 	Vector2(2.7, 2.0), Vector2(1.5, 3.0), Vector2(0.0, 3.4), Vector2(-1.5, 3.0), Vector2(-2.7, 2.0)]
 const RED_LIGHT_HEIGHT := 1.0
+## The red blinking beacons round the launch pad in the 3D launch VFX: off (owner); `--silo-red-lights=on` shows
+## them again (the pit's own glow and the legacy `--rocket-vfx=old` cards are unchanged).
+static var red_lights := Switches.has("--silo-red-lights=on")
 ## The shaft's picture lies this high, under the doors, and this wide.
 const SHAFT_HEIGHT := 0.06
 const SHAFT_WIDTH := 6.4
@@ -238,8 +242,9 @@ func _start_launch(at: Vector2, launch_surface: String) -> Dictionary:
 		# Its plain material isn't lifted onto an add-on's hills, as the model's is: lifted here.
 		body.position.y = 6.0 + GroundHeight.at(hole.x, hole.y)
 	root.add_child(body)
+	var side_nozzles := ModelLibrary.rocket_side_nozzles("rocket-silo-rocket") if body.mesh != null and ModelLibrary.ready("rocket-silo-rocket") else []
 	var vfx := _ensure_vfx()
-	var plume: RocketVfx.PlumeRig = vfx.attach_plume(root) if vfx != null else null
+	var plume: RocketVfx.PlumeRig = vfx.attach_plume(root, side_nozzles) if vfx != null else null
 	var light := OmniLight3D.new()
 	light.light_color = Color(1.0, 0.68, 0.32)
 	light.omni_range = 46.0 if vfx != null else 30.0
@@ -248,7 +253,7 @@ func _start_launch(at: Vector2, launch_surface: String) -> Dictionary:
 	add_child(light)
 	var l := {"node": root, "light": light, "plume": plume, "at": at, "t": 0.0, "cards": {},
 		"steam": 0.0, "billow": 0.0, "trail": 0.0, "sparks": 0.0, "clamps": false, "lifted": false,
-		"ground": 0.0, "hills": -1}
+		"ground": 0.0, "hills": -1, "side_nozzles": side_nozzles, "side_fumes": 0.0, "side_idx": 0}
 	_launches.append(l)
 	_sound("base/sound/silo-clamps-off", at, 0.8)
 	return l
@@ -446,6 +451,33 @@ func _exhaust_vfx(vfx: RocketVfx, l: Dictionary, delta: float, hole: Vector2, y:
 				Vector3(jitter.x * 2.2, randf_range(-6.5, -2.5), jitter.y * 2.2) + WIND * 2.5,
 				randf_range(2.0, 3.2), randf_range(7.5, 12.0), randf_range(5.5, 9.5),
 				Color(0.82, 0.80, 0.78, 0.68), heat, 0.75, 0.35, 0.35)
+	# Act 4c: Angled fumes & diagonal sparks jetting out of the side engine nozzles.
+	var side_nozzles: Array = l.get("side_nozzles", [])
+	if not side_nozzles.is_empty() and y > 0.2 and climbed < 170.0:
+		var fade_alt := 1.0 - clampf((climbed - 105.0) / 65.0, 0.0, 1.0)
+		var fume_rate := float(side_nozzles.size()) * 24.0 * ignition * fade_alt
+		l["side_fumes"] = float(l.get("side_fumes", 0.0)) + delta * fume_rate
+		var idx := int(l.get("side_idx", 0))
+		while float(l["side_fumes"]) >= 1.0:
+			l["side_fumes"] = float(l["side_fumes"]) - 1.0
+			var n: Dictionary = side_nozzles[idx % side_nozzles.size()]
+			idx += 1
+			var npos: Vector3 = n["pos"]
+			var ndir: Vector3 = n["dir"]
+			var spawn := Vector3(hole.x + npos.x, maxf(y + npos.y, 0.35), hole.y + npos.z) + ndir * randf_range(0.35, 1.1)
+			var jet_spd := randf_range(9.0, 15.0) * (0.65 + 0.35 * ignition)
+			var jvel := ndir * jet_spd + Vector3(randf_range(-1.4, 1.4), randf_range(-1.2, 0.8), randf_range(-1.4, 1.4)) + WIND * 2.0
+			var heat := clampf((0.92 - climbed / 150.0) * ignition, 0.20, 0.95)
+			vfx.emit_smoke(
+				spawn, jvel,
+				randf_range(0.55, 0.95), randf_range(2.6, 4.4), randf_range(1.0, 1.9),
+				Color(0.88, 0.86, 0.84, 0.62), heat, 1.15, 0.25, 0.5)
+			if idx % 4 == 0 and y < 85.0:
+				vfx.emit_spark(
+					spawn, ndir * randf_range(18.0, 30.0) + Vector3(randf_range(-2.2, 2.2), randf_range(-1.5, 1.5), randf_range(-2.2, 2.2)),
+					randf_range(0.35, 0.75), Color(1.0, randf_range(0.62, 0.94), randf_range(0.18, 0.45), 1.0),
+					randf_range(0.10, 0.16), 0.75)
+		l["side_idx"] = idx
 
 
 func _liftoff_surge(vfx: RocketVfx, hole: Vector2, y: float) -> void:
@@ -679,7 +711,7 @@ func _update_silos(delta: float) -> void:
 				pit_col = Color(1.0, 0.76, 0.42)
 			vfx.update_shaft(shaft, glow, ember, blink, shock, pit_energy, pit_col, glow * 0.95, lift, clamps, work_glow)
 			if FxSettings.effects_enabled:
-				for i in RED_LIGHTS.size():
+				for i in (RED_LIGHTS.size() if red_lights else 0):
 					var spot: Vector2 = RED_LIGHTS[i]
 					vfx.queue_beacon(Vector3(hole.x + spot.x, RED_LIGHT_HEIGHT, hole.y + spot.y), blink)
 				_silo_ambient_steam(vfx, s, delta, hole, phase, glow, ember)

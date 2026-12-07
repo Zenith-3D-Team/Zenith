@@ -13,6 +13,21 @@ local perf = require("scripts.perf")
 
 local M = {}
 
+M.dirty_listeners = {}
+M.ground_dirty_listeners = {}
+
+local function mark_inv_dirty(filter_dirty)
+  for _, fn in ipairs(M.dirty_listeners) do
+    fn(filter_dirty)
+  end
+end
+
+local function mark_gi_dirty()
+  for _, fn in ipairs(M.ground_dirty_listeners) do
+    fn()
+  end
+end
+
 -- What a freeplay player gets when respawning (freeplay.lua's respawn_items).
 local RESPAWN_KIT = {
   { name = "pistol", count = 1 },
@@ -45,6 +60,33 @@ local function message(text)
   transport.send_now({ t = "msg", text = text })
 end
 M.message = message
+
+-- v032-snd-w2: a refused build or an action out of reach. The same `msg`, with `s` the utility sound the
+-- client plays with it (Factorio's cannot_build). UDP only, nothing kept in storage. M.message stays for
+-- plain information (confirmations, status, errors of the bridge itself): silent.
+local REFUSE_SOUND = "cannot_build"
+local function refuse(text)
+  transport.send_now({ t = "msg", text = text, s = REFUSE_SOUND })
+end
+M.refuse = refuse
+
+-- v032-snd-w2b: every other refused action (not enough items, inventory full, can't insert, wrong item,
+-- not researched, ...): `rf` = 1 tells the client it is one of these, silent with --action-sounds=build.
+-- The install's utility sounds have no other refusal sound, so cannot_build for all. UDP only.
+local function refuse_any(text)
+  transport.send_now({ t = "msg", text = text, s = REFUSE_SOUND, rf = 1 })
+end
+M.refuse_any = refuse_any
+
+-- A reason from a check that may or may not be about reach (can_hand_mine): "Out of reach" refuses with
+-- W2's sound, anything else ("Can't mine that", "This needs a mining drill") as a wider refusal (W2b).
+local function say_why(text)
+  if text == "Out of reach" then
+    return refuse(text)
+  end
+  return refuse_any(text)
+end
+M.say_why = say_why
 
 -- A stack's quality's name ("normal" when it can't say).
 local function stack_quality(st)
@@ -105,6 +147,7 @@ function M.take_held(inventory, hs, item, count, quality)
     end
     inventory.remove(stack)
   end
+  mark_inv_dirty()
 end
 
 -- The player playing this character in single-player (hybrid mode), or nil for the bridge's own
@@ -274,6 +317,7 @@ function M.get()
       end
       if handed then
         c = old
+        mark_inv_dirty(true)
       end
     end
     s.claimed = nil
@@ -291,6 +335,9 @@ function M.get()
       s.played_for = owner.index
     end
     s.puppet = c -- nil while dead: wait for the respawn
+    if c and c ~= old then
+      mark_inv_dirty(true)
+    end
     return s.puppet
   end
 
@@ -328,6 +375,7 @@ function M.get()
     end
     s.held_for = owner.index
     s.puppet = c
+    mark_inv_dirty(true)
     return c
   end
 
@@ -369,6 +417,7 @@ function M.get()
   end
   s.own_character = character
   s.puppet = character
+  mark_inv_dirty(true)
   return character
 end
 
@@ -405,6 +454,32 @@ local function respawn_ticks(c)
 end
 
 -- on_entity_died (combat.lua): the character the client plays died.
+-- Remote driving's internal driver (driving.lua): a character with no player behind it, only there to hold
+-- a locomotive's seat. Registered by unit number so combat, enemy sight and the death handling skip it.
+function M.mark_dummy(e)
+  local s = storage.f3d
+  s.dummy_drivers = s.dummy_drivers or {}
+  if e and e.valid and e.unit_number then
+    s.dummy_drivers[e.unit_number] = true
+  end
+end
+
+function M.unmark_dummy(e)
+  local d = storage.f3d.dummy_drivers
+  if d and e and e.valid and e.unit_number then
+    d[e.unit_number] = nil
+  end
+end
+
+function M.is_dummy(e)
+  local d = storage.f3d.dummy_drivers
+  if not d then
+    return false
+  end
+  local ok, u = pcall(function() return e.unit_number end)
+  return ok and u ~= nil and d[u] == true
+end
+
 function M.on_died(e)
   local s = storage.f3d
   if not (s.puppet and s.puppet.valid and s.puppet == e) then
@@ -785,14 +860,14 @@ function M.mine(cmd)
   local ok, why = can_hand_mine(c, e)
   if not ok then
     s.mining = nil
-    message(why)
+    say_why(why)
     return
   end
   if INSTANT_TYPES[e.type] then
     s.mining = nil
     local done, reason = finish_mining(c, e)
     if not done then
-      message(reason)
+      say_why(reason)
     end
     return
   end
@@ -953,6 +1028,8 @@ local function finish_mining_now(c, e, force)
   if perf.on("mined_neighbours") then
     tracker.neighbours_change(e)
   end
+  -- Read before mining: a mined entity is invalid afterwards, and any read of it throws.
+  local was_ground_item = e.type == "item-entity"
   local done
   if force then
     done = c.mine_entity(e, true)
@@ -961,6 +1038,9 @@ local function finish_mining_now(c, e, force)
   end
   if not done then
     return false, "Inventory full"
+  end
+  if was_ground_item or force then
+    mark_gi_dirty()
   end
   if removal and not e.valid then
     transport.send_reliable_priority(removal, math.floor(removal.x / 8192), math.floor(removal.y / 8192))
@@ -1022,7 +1102,7 @@ function M.rotate(cmd)
   if e and e.rotatable and e.force == c.force then
     -- R needs the entity in reach (a ghost, or anything from another surface's remote view).
     if e.type ~= "entity-ghost" and not M.remote_view(c) and not M.can_reach(c, e) then
-      return M.message("Out of reach")
+      return M.refuse("Out of reach")
     end
     -- by_player raises on_player_rotated_entity for other mods (as_player.lua).
     e.rotate({ reverse = cmd.rev == 1 or cmd.rev == true, by_player = as_player.by(c) })
@@ -1061,18 +1141,20 @@ function M.craft(cmd)
   local name = tostring(cmd.recipe or "")
   local recipe = c.force.recipes[name]
   if not (recipe and recipe.enabled) then
-    return message("Recipe not available: " .. name)
+    return refuse_any("Recipe not available: " .. name)
   end
   -- (core's recipe-not-craftable-in-hand: a chemistry or smelting recipe is no "missing ingredients")
   if not can_hand_craft(c, recipe) then
-    return message("This recipe cannot be crafted by hand.")
+    return refuse_any("This recipe cannot be crafted by hand.")
   end
   -- Shift+click crafts all the inventory allows (hundreds of gears), so no small cap: only a sanity one.
   local count = math.max(1, math.min(100000, math.floor(tonumber(cmd.n) or 1)))
   -- The queue grows here, not by crafting: crafting.lua looks at it afresh (see count_crafts).
   storage.f3d.craft_seen = nil
   if c.begin_crafting({ recipe = name, count = count, silent = true }) == 0 then
-    message("Missing ingredients for " .. name)
+    refuse_any("Missing ingredients for " .. name)
+  else
+    mark_inv_dirty()
   end
 end
 
@@ -1432,7 +1514,7 @@ local function tick_mining(c, s)
   local ok, why = can_hand_mine(c, m.entity)
   if not ok then
     s.mining = nil
-    message(why)
+    say_why(why)
     return
   end
   local speed = (c.prototype.mining_speed or 0.5)
@@ -1442,7 +1524,7 @@ local function tick_mining(c, s)
     local done, reason = finish_mining(c, m.entity)
     if not done then
       s.mining = nil
-      message(reason)
+      say_why(reason)
     elseif m.entity.valid then
       m.progress = 0 -- ore patch: keep mining while the client holds the button
     else
@@ -1659,6 +1741,8 @@ local function tick_pick_items(c, p)
         if count - left > 0 then
           picked[#picked + 1] = { name = name, count = count - left, x = cand.x, y = cand.y, key = 0, uid = 0, left = left }
           taken = taken + 1
+          mark_inv_dirty()
+          mark_gi_dirty()
         end
         if not ok then
           p.full = true
@@ -1679,6 +1763,7 @@ local function tick_pick_items(c, p)
       end
       if #got > 0 then
         taken = taken + 1
+        mark_inv_dirty()
         local belt = cand.ln.belt
         if not seen[belt.unit_number] then
           seen[belt.unit_number] = true
@@ -1691,7 +1776,7 @@ local function tick_pick_items(c, p)
     say_picked(c, p, picked, belts)
   end
   if p.full then
-    message("Inventory full")
+    refuse_any("Inventory full")
   end
 end
 
@@ -1728,9 +1813,11 @@ local function tick_pickup(c, s)
     if distance(pos, e.position) <= r then
       if not c.mine_entity(e) then
         p.full = true
-        message("Inventory full")
+        refuse_any("Inventory full")
         return
       end
+      mark_inv_dirty()
+      mark_gi_dirty()
       picked = picked + 1
     end
   end
@@ -1752,7 +1839,12 @@ function M.tick()
   tick_walk(c, s)
   tick_mining(c, s)
   tick_pickup(c, s)
-  if game.tick % STATE_INTERVAL == 0 or (s.me_now and perf.on("prio_queue")) then
+  -- (mp_phase) With several clients `me` is read on the client's own send tick (dg_stride: odd tick + slot).
+  local me_tick = game.tick
+  if s.mp_slot and perf.on("mp_phase") then
+    me_tick = me_tick + s.mp_slot + 1
+  end
+  if me_tick % STATE_INTERVAL == 0 or (s.me_now and perf.on("prio_queue")) then
     s.me_now = nil
     send_state(c, s)
   end
@@ -1796,6 +1888,7 @@ function M.invalidate()
   local s = storage.f3d
   s.inv_sig = nil
   s.recipes_sig = nil
+  mark_inv_dirty(true)
 end
 
 -- A player joining or leaving may hand the character over (see M.get).

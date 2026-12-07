@@ -1,0 +1,9 @@
+{
+  "name": "belt-g6-census",
+  "version": "0.0.1",
+  "title": "Zenith Belt v2 G6 Census",
+  "author": "Zenith",
+  "description": "Measurement-only mod for G6 base census and output-priority splitter monitoring. Never part of a release.",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1.0", "? space-age"]
+}

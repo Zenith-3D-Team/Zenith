@@ -18,7 +18,8 @@ extends Node
 ## or on the ground); R / Shift+R rotate; H / V flip what is being built (or the entity under the
 ## mouse); Alt Alt-mode; Ctrl+C / Ctrl+X copy or cut an area (drag), Ctrl+V paste it; Ctrl+Z /
 ## Ctrl+Y undo and redo (this client's own building and mining, and what the mod remembers:
-## blueprints placed, planner marks, pasted settings, rotations); Alt+B / Alt+D / Alt+U blueprint,
+## blueprints placed, planner marks, pasted settings, rotations, wires, tiles; one more than a minute
+## old asks first, as Factorio 2.0 does, undo_confirm.gd); Alt+B / Alt+D / Alt+U blueprint,
 ## deconstruction and upgrade tools; Alt+L personal logistic requests on or off. With a planner
 ## held, dragging draws Factorio's selection box in its colour and marks what it will take
 ## (Shift: cancel; an upgrade planner's right-drag downgrades). A held blueprint (a book: its active
@@ -50,15 +51,19 @@ const CombatLayer := preload("res://scripts/world/combat.gd")
 const Hud := preload("res://scripts/ui/hud.gd")
 const Avatar := preload("res://scripts/player/avatar.gd")
 const Controls := preload("res://scripts/player/controls.gd")
+const PlayerGps := preload("res://scripts/ui/factorio/player_gps.gd")
 const MoverLayer := preload("res://scripts/world/movers.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const SpriteStandins := preload("res://scripts/world/sprite_standins.gd")
 const CursorOverlay := preload("res://scripts/player/cursor_overlay.gd")
 const GroundItems := preload("res://scripts/world/ground_items.gd")
 const PoleCoverage := preload("res://scripts/player/pole_coverage.gd")
+const TurretRanges := preload("res://scripts/player/turret_ranges.gd")
 const PipelineMarks := preload("res://scripts/player/pipeline_marks.gd")
 const UndergroundPairs := preload("res://scripts/world/underground_pairs.gd")
 const BlueprintPreview := preload("res://scripts/player/blueprint_preview.gd")
+const BlueprintNudge := preload("res://scripts/player/blueprint_nudge.gd")
+const DropLane := preload("res://scripts/player/drop_lane.gd")
 ## The previews' plain marks (an item's box without a model, the drag box, pole lines) ride the hills.
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const RoboportLinks := preload("res://scripts/world/roboport_links.gd")
@@ -67,16 +72,23 @@ const GhostShader := preload("res://shaders/ghost.gdshader")
 const BpString := preload("res://scripts/ui/factorio/bp_string.gd")
 const TileBrush := preload("res://scripts/player/tile_brush.gd")
 const RailPlanner := preload("res://scripts/player/rail_planner.gd")
+const BeltTruthLog := preload("res://scripts/world/belt_truth_log.gd")
 const RailBlocks := preload("res://scripts/player/rail_blocks.gd")
+const TrainVis := preload("res://scripts/player/train_vis.gd")
 const CapsuleAim := preload("res://scripts/player/capsule_aim.gd")
 const DragBuild := preload("res://scripts/player/drag_build.gd")
 const SpiderRemote := preload("res://scripts/player/spider_remote.gd")
+const Pins := preload("res://scripts/ui/factorio/pins.gd")
 const VisualTurns := preload("res://scripts/world/visual_turns.gd")
 const Ghosts := preload("res://scripts/world/ghosts.gd")
 const AimPick := preload("res://scripts/world/aim_pick.gd")
 const ResourceHints := preload("res://scripts/player/resource_hints.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
+const UndoConfirm := preload("res://scripts/ui/factorio/undo_confirm.gd")
+const PlannerWindow := preload("res://scripts/ui/factorio/planner_window.gd")
+const ActionSounds := preload("res://scripts/player/action_sounds.gd")
+const TrainWindow := preload("res://scripts/ui/factorio/train_window.gd")
 
 const REPEAT := 0.15
 ## First person (K7): how far the crosshair's ray looks for an entity before the ground's point
@@ -133,6 +145,9 @@ const OPENABLE_MOVERS := ["car", "spider-vehicle", "locomotive", "cargo-wagon", 
 ## Movers hovered and picked in 3D (includes fluid wagons so rolling stock wins over rails/pipes behind it).
 const HOVER_MOVERS := ["car", "spider-vehicle", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon",
 	"infinity-cargo-wagon"]
+## What the spidertron remote can be told to follow (T3): those, and characters.
+const FOLLOW_TYPES := ["car", "spider-vehicle", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon",
+	"infinity-cargo-wagon", "character"]
 ## Movers the right button mines (Factorio mines every vehicle and wagon, with what is inside).
 const MINEABLE_MOVERS := ["car", "spider-vehicle", "locomotive", "cargo-wagon", "fluid-wagon",
 	"artillery-wagon", "infinity-cargo-wagon"]
@@ -156,6 +171,25 @@ static var cursor_icon_world := not (Switches.has("--cursor-icon-world=old"))
 static var mover_pick_3d := not (Switches.has("--mover-pick-3d=off"))
 ## --click-open-held=off: plain LMB with a placeable entity over an openable building/mover builds instead of opening.
 static var click_open_held := Switches.on("--click-open-held")
+## R1, R2: R turns the hovered locomotive or wagon round, and J / K couple and uncouple the hovered one
+## (on foot, or riding something else), as Factorio's keys do with selected rolling stock.
+## --stock-keys=off: R over rolling stock does nothing, and J / K work only on the train ridden (T1).
+static var stock_keys := not Switches.has("--stock-keys=off")
+## B7 (2.1.7: rolling stock fast replace and upgrades): a locomotive or wagon held over one of its kind
+## is built in its place (the mod fast-replaces it when it is of another quality or prototype of its
+## group), and the upgrade planner's box takes in the rolling stock its mappings cover.
+## --stock-replace=off: held rolling stock goes to the nearest rail and the box shows world entities only.
+static var stock_replace := Switches.on("--stock-replace")
+## Tests: what the mouse's ray hits among the movers, for _stock_to_replace (pick_ray's form), or null.
+var stock_pick_for_test = null
+## B3: while pasting, Shift+mouse wheel (Factorio's cycle-clipboard-forwards / backwards) steps through
+## the bridge's last 20 copies (`clip_cycle`). --clipboard-history=off: it zooms, as before.
+static var clipboard_history := Switches.on("--clipboard-history")
+## B4: a held blueprint's keys (blueprint_nudge.gd: Shift+arrows its entities, Ctrl+arrows its absolute
+## grid, the snap to grid toggle), and an absolutely snapped blueprint drawn where 2.1.24 builds it (each
+## entity at its blueprint position from the grid cell's corner). --blueprint-nudge=off: no keys, and the
+## preview round the cell's middle as before.
+static var blueprint_nudge := Switches.on("--blueprint-nudge")
 ## --clean-shot (model screenshots): no hover highlight, whatever the mouse is over.
 var _clean_shot := Switches.has("--clean-shot")
 ## `--hover-highlight-cache=off`: rebuild hover/build highlight geometry and chunk scans every frame.
@@ -181,6 +215,13 @@ var movers: MoverLayer = null
 var ground_items = null
 ## Electric poles' supply areas while a pole is held or hovered (J4).
 var pole_cover := PoleCoverage.new()
+## B2: turret ranges on the ground while a turret or a blueprint with turrets is held, and in Alt-mode.
+var turret_ranges := TurretRanges.new()
+## The turret held where the build cursor puts it: proto id (-1 none), position, direction (_update_highlights).
+var _tr_held := -1
+var _tr_pos := Vector2.ZERO
+var _tr_dir := 0
+var _no_turret_spots: Array = []
 ## Factorio 2.1's fluid pipeline visualization, hovered or held in Alt-mode (N9).
 var pipeline_vis := PipelineMarks.new()
 var wires = null  # wires.gd, for where a dragged wire hangs from
@@ -191,6 +232,8 @@ var wire_tool := WireTool.new()
 var spider_remote := SpiderRemote.new()
 ## Rail signal & stop attachment snapping and signal-block overlays (C1).
 var rail_blocks := RailBlocks.new()
+## P1: the boxes where a train's stocks stand, behind a held train stop.
+var train_vis := TrainVis.new()
 
 ## Item held for building ("" for none). Its entity is assumed to share the item's name.
 var cursor_item := ""
@@ -249,6 +292,7 @@ var _sticks_centred := {}
 ## Tests set it: the joypads _stick reads, as stick_of takes them, instead of Input's.
 var joypads_for_test = null
 var _drive_code := 0  # the last drive command sent, as accelerate * 3 + steer; 0 is none
+var _drive_hd := -1  # the last heading drive angle sent (0..999), or -1
 var _mine_timer := 0.0
 var _mining := false
 var _mine_target: WorldMirror.Rec = null
@@ -295,6 +339,11 @@ var pickup_stop := Switches.on("--pickup-stop")
 ## roboport) held don't pick up, as in Factorio. `--pickup-exact=off`: any modifier held too, as before.
 var pickup_exact := Switches.on("--pickup-exact")
 var _drop_timer := 0.0
+## --zdrop-anim=on (the default) | off: a Z drop plays the pick-up's flight backwards, the item's icon flying from the
+## character to where it lands (factorio_ui.gd drop_flight); on a belt it lands as the game's item is drawn there
+## (belt_items.gd predict_drop's flight), nothing shown on the belt before. Off: as before (on a belt shown at once
+## where it lands, belt_items.gd --belt-drop-sim).
+var zdrop_anim := Switches.on("--zdrop-anim")
 var _shoot_mode := -1
 var _shoot_timer := 0.0
 ## K13: the entity a held repair pack is repairing (its unit; 0 none) and when to say so again.
@@ -363,7 +412,8 @@ var _open_on_start := 0
 var _rail_from := Vector2.INF
 var _open_name_on_start := ""
 ## Undo and redo: what this client built and mined, newest last ({"do": "build"|"mine", "item",
-## "x", "y" (tiles), "d"}).
+## "x", "y" (tiles), "d"}), and the mod's entries ({"do": "mod", "h", "what"}); each with "at", when
+## it was done (or undone, on the redo list), in Time.get_ticks_msec().
 var _undo: Array = []
 var _redo: Array = []
 ## Tiles in the cursor (tile_brush.gd), the rail planner (rail_planner.gd), capsules
@@ -381,6 +431,7 @@ static func define_actions() -> void:
 
 
 func _ready() -> void:
+	BeltTruthLog.drop_hook = _truth_drop
 	for box in [_ghost, _drag_box]:
 		box.mesh = Visuals.box_mesh()
 		box.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -400,6 +451,8 @@ func _ready() -> void:
 	_ghost_model.visible = false
 	world.add_child(_ghost_model)
 	world.add_child(_overlay)
+	turret_ranges.world = world
+	world.add_child(turret_ranges)
 	pipeline_vis.world = world
 	world.add_child(pipeline_vis)
 	bp_preview.world = world
@@ -452,12 +505,15 @@ func _unhandled_input(event: InputEvent) -> void:
 		_flip(false)
 	elif Controls.pressed(event, "flip_vertical"):
 		_flip(true)
+	elif Controls.pressed(event, "toggle_entity"):
+		_toggle_entity()
 	elif Controls.pressed(event, "alt_mode"):
 		# Alt-mode toggles when Alt is let go, unless it was held for an Alt+click (Factoriopedia).
 		_alt_clicked = false
 	elif event is InputEventKey and event.is_action_released("alt_mode"):
 		if not _alt_clicked:
 			hud.ui.set_alt_mode(not hud.ui.alt_mode)
+			ActionSounds.play("toggle_show_entity_info")
 		_alt_clicked = false
 	elif Controls.pressed(event, "copy"):
 		hold_tool("copy")
@@ -465,9 +521,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		hold_tool("cut")
 	elif Controls.pressed(event, "paste"):
 		if hud.ui.model.clipboard.is_empty():
-			hud.show_message("The clipboard is empty")
+			ActionSounds.refuse(hud, "The clipboard is empty")
 		else:
 			hold_tool("paste")
+			ActionSounds.play("paste_activated")
 	elif Controls.pressed(event, "undo"):
 		undo()
 	elif Controls.pressed(event, "redo"):
@@ -491,6 +548,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			hold("upgrade-planner")
 		else:
 			hud.ui.planners.give_new("upgrade_planner")
+	elif Controls.pressed(event, "place_ping"):
+		_gps_key(false)
+	elif Controls.pressed(event, "place_in_chat"):
+		_gps_key(true)
+	elif Controls.pressed(event, "pin"):
+		pin_here()
 	elif Controls.pressed(event, "cycle_quality_up"):
 		cycle_quality(1)
 	elif Controls.pressed(event, "cycle_quality_down"):
@@ -499,6 +562,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		_cycle_book(1)
 	elif Controls.pressed(event, "cycle_blueprint_backwards"):
 		_cycle_book(-1)
+	elif Controls.pressed(event, "cycle_clipboard_forwards") and cursor_tool == "paste" and clipboard_history:
+		cycle_clipboard(1)
+	elif Controls.pressed(event, "cycle_clipboard_backwards") and cursor_tool == "paste" and clipboard_history:
+		cycle_clipboard(-1)
+	elif blueprint_nudge and _blueprint_key(event):
+		pass
 	elif Controls.pressed(event, "toggle_personal_logistics"):
 		hud.ui.toggle_personal_logistics()
 	elif Controls.pressed(event, "larger_tile_area"):
@@ -528,16 +597,76 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif Controls.pressed(event, "next_gun"):
 		_next_gun()
 	elif Controls.pressed(event, "enter_vehicle"):
+		if hud != null and hud.ui != null and hud.ui.remote and TrainWindow.remote_drive_on:
+			if hud.ui.remote_drive_unit != 0:
+				hud.ui.stop_remote_drive()
+				return
+			elif not hovered_mover.is_empty() and _mover_type(hovered_mover) == "locomotive":
+				hud.ui.start_remote_drive(int(hovered_mover[0]), Vector2(hovered_mover[2]) / 256.0)
+				return
 		# Beside a rocket silo, Enter is for getting into its rocket: its screen has the Ride buttons.
 		var silo := _silo_near() if avatar.vehicle == 0 else null
 		if silo != null:
 			_open(silo)
 		else:
 			Bridge.send({"t": "enter"})
+	elif Controls.pressed(event, "connect_train"):
+		_couple(1)
+	elif Controls.pressed(event, "disconnect_train") and k_uncouples():
+		# K: neither in nor over rolling stock it is kill statistics' (Controls.SHARED, factorio_ui.gd).
+		_couple(0)
 	if Bridge.priority_queue and Bridge.connected and rig != null and hud != null and hud.ui != null and not hud.ui.remote:
 		if (event is InputEventKey or event is InputEventJoypadButton or event is InputEventJoypadMotion) and not event.is_echo():
 			if event.is_action("move_up") or event.is_action("move_down") or event.is_action("move_left") or event.is_action("move_right"):
 				_update_walk(0.0)
+
+
+## The character sits in rolling stock (a locomotive or wagon) or is remote driving a locomotive (R4):
+## J and K couple and uncouple it (T1).
+func drives_train() -> bool:
+	if hud != null and hud.ui != null and hud.ui.remote_drive_unit != 0:
+		return true
+	if avatar == null or avatar.vehicle == 0 or movers == null or world == null:
+		return false
+	var proto: ProtoDB.EntityProto = world.protos.entity(movers.proto_id_of(avatar.vehicle))
+	return proto != null and ROLLING_STOCK.has(proto.type)
+
+
+## R2: the locomotive or wagon under the mouse (hovered_mover), or [] (none, or --stock-keys=off).
+func hovered_stock() -> Array:
+	if not stock_keys or hovered_mover.is_empty() or not ROLLING_STOCK.has(_mover_type(hovered_mover)):
+		return []
+	return hovered_mover
+
+
+## K uncouples (Factorio's disconnect-train): riding rolling stock, or over one; otherwise it is kill
+## statistics' (Controls.SHARED; factorio_ui.gd asks this too).
+func k_uncouples() -> bool:
+	return drives_train() or not hovered_stock().is_empty()
+
+
+## J (c 1) / K (c 0): the stock ridden or remotely driven (T1/R4), or else the hovered one by its unit (R2).
+func _couple(c: int) -> void:
+	var stock: Array = hovered_stock() if not drives_train() else []
+	if stock.is_empty():
+		var rd_unit: int = hud.ui.remote_drive_unit if (hud != null and hud.ui != null) else 0
+		if rd_unit != 0:
+			var rd_cmd := {"t": "couple", "c": c, "u": rd_unit}
+			var rpos = movers.position_of(rd_unit) if movers != null else null
+			if rpos is Vector3:
+				rd_cmd["x"] = roundi((rpos as Vector3).x * 256.0)
+				rd_cmd["y"] = roundi((rpos as Vector3).z * 256.0)
+			if hud.ui.remote_drive_si > 0:
+				rd_cmd["si"] = hud.ui.remote_drive_si
+			Bridge.send(rd_cmd)
+			return
+		Bridge.send({"t": "couple", "c": c})
+		return
+	var at: Vector2i = stock[2]
+	var cmd := {"t": "couple", "c": c, "u": int(stock[0]), "p": int(stock[1]), "x": at.x, "y": at.y}
+	if hud != null and hud.ui != null and hud.ui.remote and hud.ui.viewing_si > 0:
+		cmd["si"] = hud.ui.viewing_si
+	Bridge.send(cmd)
 
 
 ## A rocket silo the character stands beside (within 6 tiles of its edge), or null.
@@ -558,6 +687,8 @@ func _mouse_button(mb: InputEventMouseButton) -> void:
 			if not mb.pressed:
 				return
 			var up := mb.button_index == MOUSE_BUTTON_WHEEL_UP
+			if mb.shift_pressed and not mb.ctrl_pressed and hud.ui.shift_wheel_leaks(up):
+				return
 			if not mb.ctrl_pressed and not mb.shift_pressed and hud.ui.scroll_help(-1 if up else 1):
 				return  # the wheel over the help (F1) scrolls it when it doesn't fit
 			# Factorio: Ctrl+wheel the held item's quality, Shift+wheel a held book's pages.
@@ -565,11 +696,17 @@ func _mouse_button(mb: InputEventMouseButton) -> void:
 				cycle_quality(1 if up else -1)
 			elif mb.shift_pressed and cursor_item == "blueprint-book":
 				_cycle_book(-1 if up else 1)
+			elif mb.shift_pressed and not mb.ctrl_pressed and cursor_tool == "paste" and clipboard_history:
+				cycle_clipboard(1 if up else -1)  # Factorio: Next clipboard Shift+wheel up, Previous down
+			elif mb.shift_pressed and hud.ui.entity_info != null and hud.ui.entity_info.scroll(-1 if up else 1):
+				pass  # Factorio's scroll-tooltip-up/-down: the entity tooltip that doesn't fit (QOL E3)
 			else:
-				rig.zoom(0.9 if up else 1.1)
+				rig.zoom(0.9 if up else 1.1, mb.position)  # about the mouse with M8's setting on (camera_rig.gd)
 		MOUSE_BUTTON_RIGHT:
 			if not mb.pressed:
 				return
+			if mb.alt_pressed and not mb.ctrl_pressed and not mb.shift_pressed and pin_here():
+				return  # Factorio's pin (QOL M3)
 			if mb.ctrl_pressed and not mb.shift_pressed:
 				_fast_button = MOUSE_BUTTON_RIGHT
 				_fast_target = null
@@ -584,6 +721,7 @@ func _mouse_button(mb: InputEventMouseButton) -> void:
 				hold("")  # Factorio: right click puts a tool away
 			elif cursor_item == "upgrade-planner" and has_ground:
 				_reverse_from = ground  # Factorio's reverse select: downgrade
+				ActionSounds.selection("upgrade", "reverse", true)
 			elif not rail_planner.anchor.is_empty():
 				rail_planner.clear()  # the rail planner lets go of its rail end
 			else:
@@ -592,18 +730,27 @@ func _mouse_button(mb: InputEventMouseButton) -> void:
 		MOUSE_BUTTON_LEFT:
 			if not mb.pressed:
 				return
+			if _gps_click(mb):
+				return
 			if mb.alt_pressed and _open_pedia():
 				return
 			_drag_from = ground
 			_lmb_shift = mb.shift_pressed
 			_lmb_super = mb.shift_pressed and mb.ctrl_pressed
-			if mb.ctrl_pressed and not mb.shift_pressed:
+			# B5: with rails held Ctrl+click is the planner's build with obstacle avoidance, not a fast transfer:
+			# anchored, or by a rail end with no machine under the mouse (one there takes the transfer).
+			var rail_ctrl := mb.ctrl_pressed and not mb.shift_pressed and cursor_tool == "" and has_ground \
+				and rail_planner.takes_ctrl_click(cursor_item, ground) \
+				and (not rail_planner.anchor.is_empty() or hovered == null or _is_rail_or_ground(hovered))
+			if mb.ctrl_pressed and not mb.shift_pressed and not rail_ctrl:
 				_fast_button = MOUSE_BUTTON_LEFT
 				_fast_target = null
 				_fast_transfer(false)
 				return
 			_lmb_down = true
 			tile_brush.reset_drag()
+			if has_ground:
+				ActionSounds.selection(selection_kind(), "alt" if mb.shift_pressed else "select", true)
 			var ghost_click := mb.shift_pressed or hud.count_of(cursor_item) == 0 or hud.ui.remote
 			if WireTool.is_wire(cursor_tool) or (mb.shift_pressed and cursor_item == "" and hovered != null and _is_pole(hovered)):
 				_wire_click(mb.shift_pressed)
@@ -638,6 +785,99 @@ func _mouse_button(mb: InputEventMouseButton) -> void:
 				_lmb_down = false
 			elif _try_click_open_held(mb):
 				_lmb_down = false
+
+
+## Factorio's pin (Alt+right click or the `pin` key, QOL M3, pins.gd): a pin's marker or arrow under
+## the mouse is taken away; else the vehicle, wagon or building under it is pinned (or unpinned), else
+## the place. The map view pins its own clicks (pins_hud.gd map_pin); the key there pins the map's
+## place under the mouse. True when it did something.
+func pin_here() -> bool:
+	var hp = hud.ui.get("pins_hud") if hud != null and hud.ui != null else null
+	if hp == null or not Pins.on:
+		return false
+	alt_clicked()  # letting go of Alt then doesn't toggle Alt-mode
+	var map_view = hud.ui.map_view
+	if map_view != null and map_view.is_open():
+		return hp.map_pin(map_view.screen_to_tiles(map_view.get_local_mouse_position()))
+	var on: Dictionary = _pin_under_mouse()
+	if not on.is_empty():
+		hp.pins.remove(int(on["i"]))
+		return true
+	if not has_ground:
+		return false
+	var si: int = hp.shown_surface()
+	if not hovered_mover.is_empty():
+		var unit := int(hovered_mover[0])
+		var proto: ProtoDB.EntityProto = world.protos.entity(int(hovered_mover[1]))
+		var top := movers.top_of(unit) if movers != null else -1.0
+		hp.pins.toggle(hovered_mover[3], si, unit, proto.name if proto != null else "", true, maxf(top, 0.0))
+	elif hovered != null and hovered.unit > 0:
+		var proto: ProtoDB.EntityProto = world.protos.entity(hovered.proto_id)
+		hp.pins.toggle(hovered.pos, si, hovered.unit, proto.name if proto != null else "", false,
+			Visuals.height_for(proto) if proto != null else 0.0)
+	else:
+		hp.pins.toggle(ground, si)
+	return true
+
+
+## The pin whose marker or arrow is under the mouse, or {}.
+func _pin_under_mouse() -> Dictionary:
+	var hp = hud.ui.get("pins_hud") if hud != null and hud.ui != null else null
+	if hp == null or not Pins.on:
+		return {}
+	return hp.pin_at(hp.get_local_mouse_position())
+
+
+## Where a pin (from _pin_under_mouse) is now, or Vector2.INF for none.
+func pins_hud_where(pin: Dictionary) -> Vector2:
+	if pin.is_empty():
+		return Vector2.INF
+	return hud.ui.pins_hud.pins.where(pin, movers)
+
+
+## What the spidertron remote is used on (T3): the vehicle, wagon or character under the mouse,
+## your own character when the click is on it; its unit number, or 0.
+func _spider_target() -> int:
+	if not SpiderRemote.orders or movers == null or rig == null or over_gui:
+		return 0
+	var r := rig.ray(_aim_screen())
+	var hit := movers.pick_ray(r[0], r[1], FOLLOW_TYPES)
+	if not hit.is_empty():
+		return int(hit[0])
+	if avatar != null and avatar.unit > 0 and has_ground and avatar.ground_position().distance_to(ground) < 1.0:
+		return avatar.unit
+	return 0
+
+
+## Factorio's place-ping (Ctrl+Alt+click) and place-in-chat (Shift+click with the chat open) on the
+## ground under the mouse (player_gps.gd); true when the click was one of them.
+func _gps_click(mb: InputEventMouseButton) -> bool:
+	var kind := PlayerGps.click_kind(mb, hud.ui.chat != null and hud.ui.chat.is_open())
+	if kind == "" or not has_ground:
+		return false
+	if kind == "chat":
+		hud.ui.place_in_chat(ground)
+	else:
+		alt_clicked()  # letting go of Alt then doesn't toggle Alt-mode
+		hud.ui.place_ping(ground)
+	return true
+
+
+## A key bound to place_ping or place_in_chat: the place under the mouse, on the map while it is
+## open, else on the ground.
+func _gps_key(in_chat: bool) -> void:
+	var at := Vector2.INF
+	var map_view = hud.ui.map_view
+	if map_view != null and map_view.is_open():
+		at = map_view.screen_to_tiles(map_view.get_local_mouse_position())
+	elif has_ground:
+		at = ground
+	if at == Vector2.INF:
+		return
+	if in_chat:
+		hud.ui.place_in_chat(at)
+	else:
+		hud.ui.place_ping(at)
 
 
 ## A module clicked on a building or ghost (F6), as in Factorio 2.x: the mod puts it in from the
@@ -677,9 +917,15 @@ func _input(event: InputEvent) -> void:
 	if mb.button_index == MOUSE_BUTTON_RIGHT:
 		_rmb_down = false
 		if _reverse_from != Vector2.INF and has_ground and cursor_item == "upgrade-planner":
+			ActionSounds.selection("upgrade", "reverse", false)
 			_use_planner(false, true)
 		elif _reverse_from != Vector2.INF and has_ground and cursor_tool == "spidertron":
-			spider_remote.right(movers, _reverse_from, ground)
+			# T3: a right click (not a drag) is the remote's use: on a pin its place, on a vehicle a follow.
+			var pin := _pin_under_mouse()
+			var said := spider_remote.right(movers, _reverse_from, ground, Input.is_key_pressed(KEY_SHIFT), _spider_target(),
+				pins_hud_where(pin))
+			if said != "":
+				hud.show_message(said)
 		_reverse_from = Vector2.INF
 	elif mb.button_index == MOUSE_BUTTON_LEFT:
 		drag.end()
@@ -689,12 +935,13 @@ func _input(event: InputEvent) -> void:
 			rail_planner.build(cursor_item, _lmb_shift or hud.count_of(cursor_item) == 0 or hud.ui.remote)
 		_rail_click = false
 		if _lmb_down and has_ground:
+			ActionSounds.selection(selection_kind(), "alt" if Input.is_key_pressed(KEY_SHIFT) else "select", false)
 			if cursor_tool in ["copy", "cut", "blueprint", "decon"]:
 				_use_tool(Input.is_key_pressed(KEY_SHIFT))
 			elif cursor_tool == "spidertron":
-				var said := spider_remote.left(movers, _drag_from, ground, Input.is_key_pressed(KEY_SHIFT))
+				var said := spider_remote.left(movers, _drag_from, ground, Input.is_key_pressed(KEY_SHIFT), _spider_target())
 				if said != "":
-					hud.show_message(said)
+					ActionSounds.refuse(hud, said)  # "No spidertron selected: ..."
 			elif cursor_tool in ["artillery", "discharge"]:
 				# The remote's capsule action (mod capsules.lua): a flare at the click, or the equipment's discharge.
 				Bridge.send({"t": "throw", "item": str(TOOLS[cursor_tool]), "x": int(ground.x * 256.0), "y": int(ground.y * 256.0)})
@@ -725,6 +972,7 @@ func _process(delta: float) -> void:
 	_update_drag_clicks()
 	var t0 := Time.get_ticks_usec()
 	_update_highlights()
+	_update_turret_ranges()
 	world._prof("in_highlights", t0)  # (--stutter-probe: Input's 12-53 ms frames, client-cpu.md 8)
 	wire_tool.update(cursor_tool, hovered, ground, has_ground)
 	hud.ui.cursor.over_world_too = true if cursor_icon_world else not (_ghost.visible or _ghost_model.visible)
@@ -742,7 +990,13 @@ func _process(delta: float) -> void:
 		var at: Vector3 = movers.position_of(_open_on_start)
 		_request_open(_open_on_start, {"t": "open", "u": _open_on_start, "p": 0, "x": int(at.x * 256.0), "y": int(at.z * 256.0)})
 		_open_on_start = 0
-	if avatar != null and avatar.vehicle != 0:
+	if hud != null and hud.ui != null and hud.ui.remote_drive_unit != 0:
+		var kmh := 0
+		var tid := int(hud.ui.model.train_of_unit.get(hud.ui.remote_drive_unit, 0))
+		if tid > 0 and hud.ui.model.trains.has(tid):
+			kmh = roundi(absf(float(hud.ui.model.trains[tid].get("speed", 0.0))) * 216.0)
+		hud.cursor_label.text = "%d km/h · Remote driving · WASD drive · Enter / Esc: stop driving" % kmh
+	elif avatar != null and avatar.vehicle != 0:
 		var kmh := roundi(absf(avatar.vehicle_speed))
 		hud.cursor_label.text = "%d km/h · WASD drive · Enter: get out" % kmh
 	elif cursor_tool == "" and not tile_brush.use_of(cursor_item).is_empty():
@@ -751,8 +1005,8 @@ func _process(delta: float) -> void:
 		if rail_planner.anchor.is_empty():
 			hud.cursor_label.text = "Click a rail end to plan from it · %s: rail layer" % Controls.keys_text("toggle_rail_layer")
 		else:
-			hud.cursor_label.text = "%d rails · Click: build · Right click: let go%s" % [rail_planner.rails_needed(),
-				" · elevated" if rail_planner.target_layer == 1 else ""]
+			hud.cursor_label.text = "%d rails · Click: build%s · Right click: let go%s" % [rail_planner.rails_needed(),
+				" · Ctrl+click: avoid obstacles" if RailPlanner.avoid_on else "", " · elevated" if rail_planner.target_layer == 1 else ""]
 	elif cursor_tool != "":
 		hud.cursor_label.text = TOOL_HINTS.get(cursor_tool, "")
 	elif cursor_quality != "normal" and cursor_item != "":
@@ -865,6 +1119,9 @@ func _cursor_pick() -> WorldMirror.Rec:
 ## so it goes beside what is looked at (as games place against a face). On a top (a belt, the
 ## ground) it stays where the ray met it: fast-replace there, or red over what is in the way.
 func build_point() -> Vector2:
+	var stock := _stock_to_replace()
+	if not stock.is_empty():
+		return Vector2(stock[2]) / 256.0  # B7: on the stock it replaces (the mod finds it under its position)
 	if _aim.is_empty() or ground != _aim_ground:
 		return ground
 	var n: Vector3 = _aim[3]
@@ -877,6 +1134,24 @@ func build_point() -> Vector2:
 	var at: Vector3 = _aim[2]
 	var half := (size.x if absf(n.x) > 0.5 else size.y) * 0.5
 	return Vector2(at.x, at.z) + Vector2(n.x, n.z) * half
+
+
+## B7: the locomotive or wagon under the mouse that the held one, of the same type, would stand in
+## for (pick_ray's [unit, proto, fixed position, centre, half size, yaw, ...]), or []. The mod decides
+## whether it is a fast replace (another quality, or another prototype of its fast-replace group).
+func _stock_to_replace() -> Array:
+	if not stock_replace or cursor_tool != "" or cursor_item == "":
+		return []
+	var held: ProtoDB.EntityProto = world.protos.placed_entity(cursor_item) if world != null and world.protos != null else null
+	if held == null or not ROLLING_STOCK.has(held.type):
+		return []
+	if stock_pick_for_test != null:
+		var hit: Array = stock_pick_for_test
+		return hit if not hit.is_empty() and _mover_type(hit) == held.type else []
+	if movers == null or rig == null or over_gui or _clean_shot:
+		return []
+	var r := rig.ray(_aim_screen())
+	return _nearer_than_aim(movers.pick_ray(r[0], r[1], [held.type]))
 
 
 ## A mover the mouse's ray hit (MoverLayer.pick_ray), or [] when a foreground 3D world entity
@@ -904,10 +1179,12 @@ func _nearer_than_aim(m: Array) -> Array:
 
 
 func _update_walk(delta: float) -> void:
-	if avatar != null and avatar.vehicle != 0:
+	var remote_driving: bool = hud != null and hud.ui != null and int(hud.ui.remote_drive_unit) != 0
+	if (avatar != null and avatar.vehicle != 0) or remote_driving:
 		_update_drive(delta)
 		return
 	_drive_code = 0
+	_drive_hd = -1
 	# WASD moves the map while it is open, not the character; the console takes the keys too.
 	var input := Vector2.ZERO if hud.ui.map_open() or hud.ui.typing() else Input.get_vector("move_left", "move_right", "move_down", "move_up")
 	if hud.ui.remote:  # remote view: WASD moves the view
@@ -968,31 +1245,68 @@ static func stick_of(pads: Array, centred: Dictionary) -> Vector2:
 	return out
 
 
-## In a vehicle W and S accelerate and reverse, A and D steer, relative to the vehicle as in
-## Factorio, not the camera.
+## In a vehicle (or remotely driving a locomotive, R4): Steering mode uses W/S accelerate/reverse
+## and A/D steer relative to the vehicle; Heading mode (R5) turns and accelerates toward the pressed
+## screen/camera direction (`hd`, thousandths of a turn clockwise from north).
 func _update_drive(delta: float) -> void:
 	_walk_dir = -2  # walking resumes with a fresh command after getting out
+	var rd_unit: int = hud.ui.remote_drive_unit if (hud != null and hud.ui != null) else 0
 	var a := 0
-	var forward := 0.0 if hud.ui.typing() else Input.get_axis("move_down", "move_up")
-	if forward > 0.2:
-		a = 1
-	elif forward < -0.2:
-		a = 3
 	var s := 0
-	var steer := 0.0 if hud.ui.typing() else Input.get_axis("move_left", "move_right")
-	if steer > 0.2:
-		s = 1
-	elif steer < -0.2:
-		s = -1
+	var hd := -1
+	if Settings.vehicle_driving_mode() == "heading" and _heading_vehicle(rd_unit):
+		var input := Vector2.ZERO if hud.ui.typing() else Input.get_vector("move_left", "move_right", "move_down", "move_up")
+		if input.length() <= 0.2 and not hud.ui.typing():
+			input = _stick()
+		if input.length() > 0.2 and rig != null:
+			var world_dir: Vector3 = rig.ground_right() * input.x + rig.ground_forward() * input.y
+			var angle := atan2(world_dir.x, -world_dir.z)  # clockwise from north
+			hd = posmod(int(round(angle / TAU * 1000.0)), 1000)
+			a = 1
+	else:
+		var forward := 0.0 if hud.ui.typing() else Input.get_axis("move_down", "move_up")
+		if forward > 0.2:
+			a = 1
+		elif forward < -0.2:
+			a = 3
+		var steer := 0.0 if hud.ui.typing() else Input.get_axis("move_left", "move_right")
+		if steer > 0.2:
+			s = 1
+		elif steer < -0.2:
+			s = -1
 	var code := a * 3 + s
 	_walk_timer -= delta
-	if code != _drive_code or (code != 0 and _walk_timer <= 0.0):
+	var turned := hd >= 0 and _drive_hd >= 0 and absi(posmod(hd - _drive_hd + 500, 1000) - 500) >= TURN_STEP
+	var active := code != 0 or hd >= 0
+	if code != _drive_code or turned or (hd >= 0) != (_drive_hd >= 0) or (active and _walk_timer <= 0.0):
 		var msg := {"t": "drive", "a": a, "s": s}
+		if hd >= 0:
+			msg["hd"] = hd
 		if Settings.vehicle_brake_hold():
 			msg["h"] = 1  # the mod brakes to a stop against the motion and holds there (driving.lua)
+		if rd_unit != 0:
+			msg["rd"] = 1
+			msg["rv"] = 1  # in the remote view (the bridge refuses a remote drive from anywhere else)
+			msg["u"] = rd_unit
+			var rpos = movers.position_of(rd_unit) if movers != null else null
+			if rpos is Vector3:
+				msg["x"] = roundi((rpos as Vector3).x * 256.0)
+				msg["y"] = roundi((rpos as Vector3).z * 256.0)
+			if hud.ui.remote_drive_si > 0:
+				msg["si"] = hud.ui.remote_drive_si
 		Bridge.send(msg)
 		_drive_code = code
+		_drive_hd = hd
 		_walk_timer = REPEAT
+
+
+## Heading mode (R5) is for cars and tanks only: locomotives (remote driving included) and the spidertron
+## keep plain steering input, as Factorio shows no heading mode for them.
+func _heading_vehicle(rd_unit: int) -> bool:
+	if rd_unit != 0 or avatar == null or avatar.vehicle == 0 or movers == null or world == null:
+		return false
+	var proto: ProtoDB.EntityProto = world.protos.entity(movers.proto_id_of(avatar.vehicle))
+	return proto != null and proto.type == "car"
 
 
 func _update_mining(delta: float) -> void:
@@ -1231,16 +1545,42 @@ func _update_drop(delta: float) -> void:
 	if cursor_item == "" or cursor_tool != "" or not has_ground:
 		return
 	if hud.ui.remote and not _in_reach(ground, Vector2i.ONE):
-		hud.show_message("Out of reach")  # the mod refuses; no predicted item on a belt far away
+		ActionSounds.refuse(hud, "Out of reach", false)  # the mod refuses; no predicted item on a belt far away
 		return
-	var cmd := {"t": "drop", "item": cursor_item, "x": int(ground.x * 256.0), "y": int(ground.y * 256.0)}
+	_drop_at(cursor_item, ground, true)
+
+
+## One Z drop of `item` at `at` (Factorio tiles): the bridge's `drop`, the sound, the flight and the belt's prediction.
+## `held`: from the cursor's own stack (L7's `hs`); the belt truth test's scripted drops (`_truth_drop`) are not.
+func _drop_at(item: String, at: Vector2, held: bool) -> void:
+	var cmd := {"t": "drop", "item": item, "x": int(at.x * 256.0), "y": int(at.y * 256.0)}
 	# L7: out of the held stack's own slot, as Factorio drops from the cursor (not another stack of it).
-	var hs: int = hud.ui.build_slot()
+	var hs: int = hud.ui.build_slot() if held else 0
 	if hs > 0:
 		cmd["hs"] = hs
 	Bridge.send(cmd)
+	hud.ui.item_dropped(item, at)  # W4: Factorio's drop_item sound
+	var flight := -1
+	if zdrop_anim:
+		var secs := 0.0
+		if belt_items != null:
+			secs = belt_items.drop_flight_seconds()
+			if belt_items.drop_flyer == null:
+				belt_items.drop_flyer = hud.ui.flying
+		flight = hud.ui.drop_flight(item, at, secs)
 	if belt_items != null and world != null:
-		belt_items.predict_drop(world.protos.item_id(cursor_item), ground.x, ground.y)
+		belt_items.predict_drop(world.protos.item_id(item), at.x, at.y, flight)
+
+
+## (tools/belt_truth.py, testing only: --belt-truth-cmd's `zdrop <item> <x> <y>`, belt_truth_log.gd's drop_hook) A Z
+## drop the test asks for, through the same code as the key's (_drop_at: the bridge's `drop`, the flight, the belt
+## simulation's stand-in), at a place in Factorio tiles; the character must hold the item in its main inventory (the
+## test inserts it). The key's own checks (cursor, reach, typing) are left out.
+func _truth_drop(item: String, x: float, y: float) -> String:
+	if world == null or hud == null:
+		return "no world"
+	_drop_at(item, Vector2(x, y), false)
+	return "dropped"
 
 
 ## Like Factorio: Space shoots at enemies near the character (the game picks the target), Shift+Space
@@ -1315,6 +1655,7 @@ func _next_gun() -> void:
 		if slot is Array and slot.size() >= 3 and str(slot[0]) != "" and int(slot[2]) > 0:
 			if i + 1 != hud.selected_gun:
 				Bridge.send({"t": "gun", "i": i + 1})
+				ActionSounds.play("switch_gun")
 			return
 
 
@@ -1323,7 +1664,7 @@ func _next_gun() -> void:
 func _use_planner(cancel: bool, reverse := false) -> void:
 	var slot := planner_slot()
 	if slot == 0:
-		hud.show_message("You have no %s" % cursor_item)
+		ActionSounds.refuse(hud, "You have no %s" % cursor_item)
 		return
 	var at := ground * 256.0
 	var from := (_reverse_from if reverse else _drag_from) * 256.0
@@ -1339,7 +1680,7 @@ func _use_planner(cancel: bool, reverse := false) -> void:
 func place_blueprint(at: Vector2, mode: int) -> void:
 	var slot := planner_slot()
 	if slot == 0:
-		hud.show_message("You have no %s" % cursor_item)
+		ActionSounds.refuse(hud, "You have no %s" % cursor_item)
 		return
 	var cmd := {"t": "blueprint", "i": slot, "x": roundi(at.x * 256.0), "y": roundi(at.y * 256.0), "d": build_dir, "bm": mode}
 	if mode == 2:
@@ -1380,6 +1721,11 @@ func blueprint_anchor(at: Vector2) -> Vector2:
 func blueprint_preview_centre(at: Vector2) -> Vector2:
 	var snap: Dictionary = hud.ui.planners.held_snap()
 	if not snap.is_empty() and bool(snap.get("absolute", false)):
+		if blueprint_nudge:
+			# B4: what 2.1.24 builds (a headless check): each entity at its blueprint position from the
+			# grid cell's corner, so a move of its entities or grid shows.
+			var grid: Vector2 = snap["grid"]
+			return blueprint_anchor(at) - (grid * 0.5).round() + hud.ui.planners.held_mid()
 		return blueprint_anchor(at) + hud.ui.planners.held_shift()
 	return blueprint_anchor(at)
 
@@ -1508,6 +1854,13 @@ func _rotate(reverse: bool) -> void:
 		# Rails also go diagonally.
 		var step := 2 if proto != null and proto.type == "straight-rail" else 4
 		build_dir = posmod(build_dir + (-step if reverse else step), 16)
+	elif not hovered_stock().is_empty():
+		# R1: rolling stock turns round (LuaEntity.rotate): Factorio turns a locomotive or wagon standing
+		# alone, not one coupled to others or in a moving automatic train (checked in 2.1.24); the
+		# movers' stream then shows it facing the other way.
+		var stock := hovered_stock()
+		var at: Vector2i = stock[2]
+		Bridge.send({"t": "rotate", "u": int(stock[0]), "p": int(stock[1]), "x": at.x, "y": at.y, "rev": 1 if reverse else 0})
 	elif hovered != null:
 		# Nothing that builds in the cursor (or an item that doesn't, like a plate): R turns the
 		# entity under the mouse, as in Factorio. Shown turned at once (predicted.gd) where the game
@@ -1537,6 +1890,24 @@ func _rotate(reverse: bool) -> void:
 		Bridge.send({"t": "rotate", "u": hovered.unit, "p": hovered.proto_id, "x": hovered.fixed.x, "y": hovered.fixed.y, "rev": 1 if reverse else 0})
 
 
+## QOL E2: Factorio's "Toggle entity" (`toggle-entity`, unbound by default: Settings → Controls) over the
+## entity under the mouse: the bridge switches a constant combinator or power switch on or off, or a
+## locomotive's train between automatic and manual (ui_actions.lua M.toggle_entity); anything else stays.
+## `--toggle-entity=off`: the key does nothing, as before.
+static var toggle_entity_on := not Switches.has("--toggle-entity=off")
+
+
+func _toggle_entity() -> void:
+	if not toggle_entity_on:
+		return
+	var stock := hovered_stock()
+	if not stock.is_empty():
+		var at: Vector2i = stock[2]
+		Bridge.send({"t": "toggle_entity", "u": int(stock[0]), "p": int(stock[1]), "x": at.x, "y": at.y})
+	elif hovered != null and hovered.unit > 0:
+		Bridge.send({"t": "toggle_entity", "u": hovered.unit, "p": hovered.proto_id, "x": hovered.fixed.x, "y": hovered.fixed.y})
+
+
 ## H / V: flips what is being built, or the entity under the mouse (Factorio 2.0 mirrors it; a
 ## vertical flip is a horizontal one turned half way round).
 func _flip(vertical: bool) -> void:
@@ -1556,29 +1927,71 @@ func _pipette_or_clear() -> void:
 		return  # over a window: the item of the slot under the mouse (factorio_ui.gd)
 	# Over an entity Q is the pipette, also with something else held (that goes back first, as in
 	# 2.1.23); over nothing, or over what is already held, it clears the cursor.
-	var item := item_for(hovered) if hovered != null and not over_gui and cursor_tool == "" else ""
-	# Issue #13: a train, wagon or vehicle under the mouse is picked too, turned its way.
-	var vehicle: Array = []
-	if hovered == null and not over_gui and cursor_tool == "":
-		vehicle = _mineable_mover_under_mouse()
-		if not vehicle.is_empty():
-			item = item_for_proto(world.protos.entity(int(vehicle[1])))
+	var pick := _world_pipette()
+	var item := str(pick.get("item", ""))
 	if item != "" and item != cursor_item:
 		hud.ui.clear_cursor()
 		hold("")
 	if cursor_item == "" and item != "":
-		var quality := str(hovered.extra.get("q", "normal")) if hovered != null else "normal"
-		hud.ui.pick_from_inventory(item, quality if quality != "" else "normal")
-		if cursor_item != item:
-			hold(item)
-		# Factorio's smart pipette picks the entity's own quality (a ghost's too).
-		cursor_quality = quality if quality != "" else "normal"
-		build_dir = hovered.dir if hovered != null else yaw_direction(float(vehicle[5]))
-		if hud.count_of(item) == 0:
-			hud.show_message("None in the inventory: builds ghosts")
+		_pipette_take(pick)
+		ActionSounds.play("smart_pipette")
 		return
+	var held := cursor_item != "" or cursor_tool != ""
 	hud.ui.clear_cursor()
 	hold("")
+	if held:
+		ActionSounds.play("clear_cursor", ActionSounds.CLEAR_CURSOR_GAIN)
+
+
+## B1: Factorio 2.1.21's quick pipette, a quickbar key on an empty slot (factorio_ui.gd): the
+## pipette on the world under the mouse, as Q's, its item into the hand (kept when held already).
+## The item, to pin on the slot; "" over nothing that has one (the hand untouched).
+func quick_pipette() -> String:
+	var pick := _world_pipette()
+	var item := str(pick.get("item", ""))
+	if item != "" and item != cursor_item:
+		hud.ui.clear_cursor()
+		hold("")
+		_pipette_take(pick)
+	return item
+
+
+## What the pipette picks in the world under the mouse: {item, q (quality), dir}, or {} (over a
+## window, a tool held, nothing there, or an entity no item builds, ore for one).
+func _world_pipette() -> Dictionary:
+	if over_gui or cursor_tool != "":
+		return {}
+	if hovered != null:
+		var item := item_for(hovered)
+		if item == "":
+			return {}
+		# Factorio's smart pipette picks the entity's own quality (a ghost's too).
+		var quality := str(hovered.extra.get("q", "normal"))
+		return {"item": item, "q": quality if quality != "" else "normal", "dir": hovered.dir}
+	# Issue #13: a train, wagon or vehicle under the mouse is picked too, turned its way.
+	var vehicle := _mineable_mover_under_mouse()
+	if vehicle.is_empty():
+		return {}
+	var mover_item := item_for_proto(world.protos.entity(int(vehicle[1])))
+	return {"item": mover_item, "q": "normal", "dir": yaw_direction(float(vehicle[5]))} if mover_item != "" else {}
+
+
+## The pipette's pick into the empty hand: a stack of it from the inventory (of its quality), else
+## the item alone (a ghost cursor), turned as the entity is.
+func _pipette_take(pick: Dictionary) -> void:
+	var item := str(pick["item"])
+	var quality := str(pick["q"])
+	if hud.count_of(item) == 0 and not bool(Settings.get_value("interface", "pick_ghost_cursor")):
+		# Factorio's "Pick ghost item if no items are available" off: no ghost cursor.
+		hud.show_message("You have no %s" % item)
+		return
+	hud.ui.pick_from_inventory(item, quality)
+	if cursor_item != item:
+		hold(item)
+	cursor_quality = quality
+	build_dir = int(pick["dir"])
+	if hud.count_of(item) == 0:
+		hud.show_message("None in the inventory: builds ghosts")
 
 
 ## The item that builds an entity (its ghost's entity for a ghost), or "".
@@ -1648,7 +2061,7 @@ func _fast_transfer(half: bool) -> void:
 	if hud.ui.remote and not _in_reach(target["at"], Vector2i.ONE):
 		# Remote view: the character's hands don't reach (the mod refuses too); no flying items or sound.
 		if _fast_target != target["key"]:
-			hud.show_message("Out of reach")
+			ActionSounds.refuse(hud, "Out of reach", false)
 		_fast_target = target["key"]
 		return
 	var putting := cursor_item != "" and cursor_tool == ""
@@ -1723,7 +2136,7 @@ func _copy_settings() -> void:
 		"q": VisualTurns.quarters(Bridge.save_id, target.unit),
 		"vt": VisualTurns.eligible(proto, x),
 	}
-	Sfx.play_ui("entity-settings-copied")
+	Sfx.play_utility("entity_settings_copied")
 	hud.show_message("Settings copied from %s" % (hud.ui.entity_name(proto.name) if proto != null else "entity"))
 
 
@@ -1754,7 +2167,7 @@ func _paste_settings(target: WorldMirror.Rec, is_drag := false) -> void:
 			world.record_edited(target)
 	if target_vt and target_proto != null and NON_PASTABLE_VT_TYPES.has(target_proto.type):
 		if vt_changed:
-			Sfx.play_ui("entity-settings-pasted")
+			Sfx.play_utility("entity_settings_pasted")
 		return
 	var cmd := {"t": "paste_settings", "f": [copied_settings["u"], copied_settings["p"], copied_settings["x"], copied_settings["y"]],
 		"u": target.unit, "p": target.proto_id, "x": target.fixed.x, "y": target.fixed.y}
@@ -1766,21 +2179,56 @@ func _paste_settings(target: WorldMirror.Rec, is_drag := false) -> void:
 ## Ctrl+Z: takes back the newest of this client's own building (marks it for deconstruction) or
 ## mining (puts a ghost back), as Factorio's undo does for a player. Ctrl+Y does it again.
 func undo() -> void:
-	if _undo.is_empty():
-		hud.show_message("Nothing to undo")
-		return
-	var a: Dictionary = _undo.pop_back()
-	_redo.append(a)
-	_reverse(a, true)
+	_step_history(true)
 
 
 func redo() -> void:
-	if _redo.is_empty():
-		hud.show_message("Nothing to redo")
+	_step_history(false)
+
+
+## Undo (back) or redo the newest action. One more than a minute old asks first (Settings → Interface
+## → Show undo/redo confirmation dialogs, Factorio 2.0's), unless `confirmed`.
+func _step_history(back: bool, confirmed := false) -> void:
+	var from: Array = _undo if back else _redo
+	if from.is_empty():
+		hud.show_message("Nothing to undo" if back else "Nothing to redo")
 		return
-	var a: Dictionary = _redo.pop_back()
-	_undo.append(a)
-	_reverse(a, false)
+	var a: Dictionary = from.back()
+	if not confirmed and _ask_first(a, back):
+		return
+	from.pop_back()
+	a["at"] = Time.get_ticks_msec()
+	(_redo if back else _undo).append(a)
+	_reverse(a, back)
+	ActionSounds.play("undo")  # v032-snd-w2: Factorio's table has no redo sound: the undo one (inferred)
+
+
+## Whether undoing or redoing `a` waits for the undo confirmation (asked now, or already open).
+func _ask_first(a: Dictionary, back: bool) -> bool:
+	if hud == null or hud.ui == null or hud.ui.planners == null or not bool(Settings.get_value("interface", "undo_confirm")):
+		return false
+	var dialog = hud.ui.planners.get("undo_confirm")
+	if dialog == null:
+		return false
+	if dialog.is_open():
+		return true
+	var age := Time.get_ticks_msec() - int(a.get("at", Time.get_ticks_msec()))
+	if age <= UndoConfirm.OLDER_THAN_MS:
+		return false
+	var then := func() -> void:
+		var from: Array = _undo if back else _redo
+		if not from.is_empty() and is_same(from.back(), a):
+			_step_history(back, true)
+	dialog.ask(back, age, history_text(a, back), then)
+	return true
+
+
+## What an undo entry was, in Factorio's undo (back) or redo tooltip words (undo_confirm.gd).
+func history_text(a: Dictionary, back: bool) -> String:
+	if str(a.get("do", "")) == "mod":
+		var info: Dictionary = hud.ui.model.planners.history_info.get(int(a["h"]), {})
+		return UndoConfirm.describe(back, str(a.get("what", "")), int(info.get("n", 0)), str(info.get("nm", "")))
+	return UndoConfirm.describe(back, str(a.get("do", "")), 1, str(a.get("item", "")))
 
 
 ## Undo (back = true) or redo an action: a build is undone by a deconstruction mark and redone by
@@ -1819,15 +2267,40 @@ func cycle_quality(step: int) -> void:
 		cursor_quality = next
 		hud.ui.hand_quality_changed(next)  # a held stack gives way to one of that quality (L7)
 		hud.show_message("Quality: %s" % next.capitalize())
+		ActionSounds.play("change_quality")
 
 
 ## Shift+mouse wheel with a book held: its next or previous page.
 func _cycle_book(step: int) -> void:
 	if cursor_item == "blueprint-book":
-		hud.ui.planners.cycle_book(planner_slot(), step)
+		var slot := planner_slot()
+		hud.ui.planners.cycle_book(slot, step)
+		if slot != 0:
+			ActionSounds.play("cycle_blueprint_book")
+
+
+## B4: a key for the held blueprint (blueprint_nudge.gd): its entities or absolute grid a tile over, or
+## its snapping toggled with Factorio's message; true when the key was one of them and it acted.
+func _blueprint_key(event: InputEvent) -> bool:
+	if cursor_tool != "" or not (cursor_item in ["blueprint", "blueprint-book"]):
+		return false
+	for action in BlueprintNudge.MOVES.keys() + [BlueprintNudge.TOGGLE]:
+		if Controls.pressed(event, str(action)):
+			var said := BlueprintNudge.key(hud.ui.planners, str(action))
+			if said != "" and said != "moved":
+				hud.show_message(said)
+			return said != ""
+	return false
+
+
+## B3: while pasting, the next (1: the copy made after this one) or previous (-1: the one before) of the
+## bridge's last copies comes into the clipboard; its `clip` redraws what is pasted.
+func cycle_clipboard(step: int) -> void:
+	Bridge.send({"t": "clip_cycle", "s": 1 if step > 0 else -1})
 
 
 func _remember(a: Dictionary) -> void:
+	a["at"] = Time.get_ticks_msec()
 	_undo.append(a)
 	_redo.clear()
 	while _undo.size() > HISTORY:
@@ -2063,9 +2536,12 @@ func _wire_click(shift: bool) -> void:
 	if shift and target != null and _is_pole(target) and cursor_tool in ["", "copper-wire"]:
 		wire_tool.clear_cables(target)
 		return
+	var hanging := not wire_tool.from.is_empty()
 	var text := wire_tool.click(cursor_tool, target, ground)
 	if text != "":
-		hud.show_message(text)
+		ActionSounds.refuse(hud, text)  # wire_tool.click's texts are all refusals
+	elif not hanging and not wire_tool.from.is_empty():
+		ActionSounds.play("wire_pickup")  # the wire's first end taken; connect/disconnect come from the bridge
 
 
 ## The vehicle or wagon the mouse ray hits (its oriented box and model), or [].
@@ -2173,6 +2649,8 @@ func _highlight_cache_key(placed: ProtoDB.EntityProto, ghost_mode: bool, ground_
 				hover_chunk_sig = world.entity_count()
 			elif h_proto.type == "electric-pole":
 				hover_chunk_sig = hud.ui.model.eprops.size()
+			elif DropLane.enabled and (h_proto.type == "inserter" or h_proto.type == "mining-drill" or h_proto.type == "entity-ghost"):
+				hover_chunk_sig = _highlight_chunk_sig(hovered.pos, 1)  # B6: the belt its drop arrow's lane is on
 		hover_sig = [hovered.key, hovered.unit, hovered.proto_id, hovered.pos, hovered.dir, hovered.extra.hash(), rn_sig, hover_chunk_sig]
 	var mover_sig: Variant = null
 	if not hovered_mover.is_empty():
@@ -2200,6 +2678,8 @@ func _highlight_cache_key(placed: ProtoDB.EntityProto, ghost_mode: bool, ground_
 			hud.ui.model.mines_with_fluid(), hud.ui.model.cant_build_reason(placed.id),
 			_highlight_chunk_sig(pos, rad), _sent_unders().size(),
 			rail_blocks.version if is_rail_att else 0,
+			[Settings.get_value("interface", "rail_block_vis"), Settings.get_value("interface", "train_vis_length"),
+				train_vis.chunk_revs(world)] if is_rail_att else 0,
 		]
 	return [
 		hover_sig, mover_sig, gi_sig, placed_sig, has_ground,
@@ -2249,6 +2729,10 @@ func _update_highlights() -> void:
 			var ghost_proto: ProtoDB.EntityProto = world.protos.entity(int(hovered.extra["gh"])) \
 				if proto.type == "entity-ghost" and hovered.extra.has("gh") else null
 			marks = hover_marks(proto, hovered.pos, hovered.dir, fc if fc is Array else [], ghost_proto)
+			# B6: the drop arrow on the lane a tie goes to (drop_lane.gd), the record's `mi` when flipped.
+			var shown_proto: ProtoDB.EntityProto = ghost_proto if ghost_proto != null else proto
+			DropLane.apply(marks, world, shown_proto.type, hud.ui.model.eprops.get(shown_proto.id, {}).get("x", {}),
+				hovered.pos, hovered.dir, hovered.extra.has("mi"))
 			# J4: a pole hovered shows the area it supplies (one held shows every pole's, below).
 			pole_cover.world = world
 			var supplied := pole_cover.area_of(hovered, hud.ui.model.eprops)
@@ -2272,8 +2756,10 @@ func _update_highlights() -> void:
 	_update_paste_preview()
 	tile_brush.update_preview(held, has_ground, ground, ghost_mode, _rmb_down)
 	capsule_aim.update_preview(held, has_ground, ground)
-	rail_planner.update(held, has_ground, ground, ghost_mode)
+	var rail_mode := RailPlanner.MODE_AVOID if Input.is_key_pressed(KEY_CTRL) and not Input.is_key_pressed(KEY_SHIFT) else RailPlanner.MODE_NORMAL
+	rail_planner.update(held, has_ground, ground, ghost_mode, rail_mode)
 	_build_refusal = ""
+	_tr_held = -1
 	if placed != null and has_ground:
 		var proto := placed
 		var at := build_point()  # first person: beside the face looked at (K7)
@@ -2290,7 +2776,12 @@ func _update_highlights() -> void:
 		var is_rail_att := RailBlocks.is_rail_attachment(proto.type)
 		var snap_el := 0
 		var rail_snap_bad := false
-		if on_rails:
+		var over_stock := _stock_to_replace() if on_rails else []
+		if not over_stock.is_empty():
+			# B7: drawn where the stock it replaces stands, turned its way.
+			pos = Vector2(over_stock[2]) / 256.0
+			dir = posmod(roundi(-float(over_stock[5]) / TAU * 16.0), 16)
+		elif on_rails:
 			var spot := rolling_stock_spot(at, dir)
 			if spot.is_empty():
 				_build_refusal = "Rolling stock goes on rails"
@@ -2299,6 +2790,7 @@ func _update_highlights() -> void:
 				pos = spot[0]
 				dir = spot[1]
 		elif is_rail_att:
+			rail_blocks.show_blocks = bool(Settings.get_value("interface", "rail_block_vis"))
 			var rb := rail_blocks.snap_and_marks(world, proto, at, dir, ghost_mode, hud.ui.model.eprops)
 			marks.append_array(rb["marks"])
 			pos = rb["pos"]
@@ -2311,6 +2803,11 @@ func _update_highlights() -> void:
 				rail_snap_bad = true
 				if _build_refusal == "":
 					_build_refusal = str(rb["refusal"])
+			elif proto.type == "train-stop":
+				# P1: where the stocks of a train stopping there would stand.
+				marks.append_array(train_vis.marks(world, pos, dir, int(Settings.get_value("interface", "train_vis_length"))))
+			if proto.type != "train-stop" or not bool(rb["valid"]):
+				train_vis.shown = []
 		# Space Age: the planet's pressure, gravity or magnetic field may forbid it (planet.nb).
 		if _build_refusal == "":
 			_build_refusal = hud.ui.model.cant_build_reason(proto.id)
@@ -2334,6 +2831,7 @@ func _update_highlights() -> void:
 		show_build_ghost(proto, pos, ok, ghost_mode, dir, snap_el)
 		var x: Dictionary = hud.ui.model.eprops.get(proto.id, {}).get("x", {})
 		marks.append_array(CursorOverlay.marks_for(proto.type, x, pos, dir, true))
+		DropLane.apply(marks, world, proto.type, x, pos, dir, build_mirror)  # B6: flipped with H / V
 		if UndergroundPairs.is_underground(proto.type):
 			# J24: the connection to the piece it would join and the furthest it may go; red past that.
 			# M2: a real build over a plain run of belts marks those it mines.
@@ -2341,6 +2839,10 @@ func _update_highlights() -> void:
 		if proto.type == "roboport" and roboport_links != null:
 			for l in roboport_links.held_lines(pos, _logistic_radius(proto.id)):
 				marks.append(CursorOverlay.line(l[0], l[1]))
+		if TurretRanges.is_turret(proto.type):
+			_tr_held = proto.id
+			_tr_pos = pos
+			_tr_dir = dir
 		if proto.type == "electric-pole":
 			# J4: Factorio's electricity coverage, every pole's round the cursor and the held one's.
 			pole_cover.world = world
@@ -2352,6 +2854,28 @@ func _update_highlights() -> void:
 	# N9: the hovered pipeline, and with a fluid entity held in Alt-mode every one round the cursor.
 	pipeline_vis.update(hovered, placed, hud.ui.alt_mode, ground if has_ground else null, hud.ui.model.eprops,
 		hud.ui.model.hover_info, hud.ui.model.alerts)
+
+
+## B2: the turret ranges for this frame (turret_ranges.gd lays them again only when they change): the
+## held turret's and its fellows', a held blueprint's turrets' when "Show turret radius when blueprinting"
+## is on, and the hovered turret's own; Alt-mode alone shows none (`--turret-ranges-alt=on`: with the setting
+## on, every turret's round the cursor in Alt-mode, as before).
+func _update_turret_ranges() -> void:
+	var held := _tr_held if has_ground and cursor_item != "" and cursor_tool == "" else -1
+	var setting := bool(Settings.get_value("interface", "turret_radius"))
+	var bp: Array = bp_preview.turret_spots if setting and bp_preview.visible else _no_turret_spots
+	var bp_at := Vector2(bp_preview.position.x, bp_preview.position.z)
+	var hov_id := -1
+	var hov_pos := Vector2.ZERO
+	var hov_dir := 0
+	if hovered != null and held < 0:
+		var hp = world.protos.entity(hovered.proto_id)
+		if hp != null and TurretRanges.is_turret(str(hp.type)):
+			hov_id = int(hovered.proto_id)
+			hov_pos = hovered.pos
+			hov_dir = int(hovered.dir)
+	turret_ranges.update(held, _tr_pos, _tr_dir, bp, bp_at, bp_preview.turret_version * 4096 + bp.size(),
+		setting and hud.ui.alt_mode, ground, has_ground, hud.ui.model.eprops, hov_id, hov_pos, hov_dir)
 
 
 ## A roboport prototype's logistic radius (tiles) from its `eprops` overlay.
@@ -2513,6 +3037,16 @@ func _update_reach(proto: ProtoDB.EntityProto, pos: Vector2) -> void:
 		_reach_lines.visible = true
 
 
+## The selection tool held, for its sounds (action_sounds.gd): "blueprint", "copy", "cut", "decon" (the
+## tool or the planner item), "upgrade", or "".
+func selection_kind() -> String:
+	if cursor_tool in ["copy", "cut", "blueprint", "decon"]:
+		return cursor_tool
+	if cursor_tool == "":
+		return {"deconstruction-planner": "decon", "upgrade-planner": "upgrade"}.get(cursor_item, "")
+	return ""
+
+
 ## The box being dragged with a planner or tool, in its colour, and Factorio's highlight round
 ## each entity it will take (marks for the overlay).
 func _update_drag_box() -> Array:
@@ -2555,7 +3089,40 @@ func _update_drag_box() -> Array:
 		marks.append(CursorOverlay.brackets(box.get_center(), box.size * 0.5, 0.0, color))
 		if marks.size() >= 400:
 			break
+	if kind == "upgrade" and not cancel and not reverse:
+		for b in stock_upgraded_by(r):
+			marks.append(CursorOverlay.brackets(b[0], b[1], float(b[2]), color))
 	return marks
+
+
+## B7 (2.1.7): the locomotives and wagons an upgrade planner's box takes (its mappings name them; the
+## base game's are quality upgrades), as [centre, half size, yaw] for their brackets. They are movers,
+## not the world's records (selected_by).
+func stock_upgraded_by(r: Rect2) -> Array:
+	var out: Array = []
+	if not stock_replace or movers == null or cursor_tool != "":
+		return out
+	var settings = BpString.body(hud.ui.planners.held_record).get("settings", {}) if not hud.ui.planners.held_record.is_empty() else {}
+	var names := {}
+	if settings is Dictionary:
+		for m in BpString._list(settings.get("mappers")):
+			if m.get("from") is Dictionary and m.get("to") is Dictionary:
+				names[str(m["from"].get("name", ""))] = true
+	if names.is_empty():
+		return out
+	for unit in movers._movers:
+		var m = movers._movers[unit]
+		var proto: ProtoDB.EntityProto = world.protos.entity(m.proto_id)
+		if proto == null or not ROLLING_STOCK.has(proto.type) or not names.has(proto.name) or m.fogged:
+			continue
+		var yaw: float = m.node.rotation.y
+		var half: Vector2 = proto.size() * 0.5
+		var c := proto.center()
+		var at: Vector3 = m.node.global_transform * Vector3(c.x, 0.0, c.y) if m.node.is_inside_tree() else m.node.position
+		var reach := Vector2(absf(cos(yaw)) * half.x + absf(sin(yaw)) * half.y, absf(sin(yaw)) * half.x + absf(cos(yaw)) * half.y)
+		if selection_touches(Rect2(Vector2(at.x, at.z) - reach, reach * 2.0), r):
+			out.append([Vector2(at.x, at.z), half, yaw])
+	return out
 
 
 ## The selection box: four thin edges under one node (the node itself draws nothing).
@@ -2619,6 +3186,16 @@ func selected_by(kind: String, r: Rect2, cancel: bool) -> Array:
 		filters[str(f.get("name", ""))] = true
 	var blacklist := int(settings.get("entity_filter_mode", 0)) == 1
 	var nature_only := bool(settings.get("trees_and_rocks_only", false))
+	# U2: the depleted-drill filter takes only mining drills with nothing left to mine: the ones the
+	# alerts name (its nearest), as the mod decides by their mining areas.
+	var depleted_only := kind == "decon" and not nature_only and PlannerWindow.depleted_filter \
+		and bool(settings.get(PlannerWindow.DEPLETED_KEY, false))
+	var depleted := {}
+	if depleted_only and hud.ui.model != null:
+		for al in hud.ui.model.alerts:
+			if str(al.get("kind", "")) == "depleted":
+				for d in al.get("entities", []):
+					depleted[int(d.get("unit", 0))] = true
 	var upgrades := {}
 	for m in BpString._list(settings.get("mappers")):
 		if m.get("from") is Dictionary:
@@ -2652,6 +3229,8 @@ func selected_by(kind: String, r: Rect2, cancel: bool) -> Array:
 							ok = true
 						else:
 							ok = filters.has(proto.name) != blacklist
+						if ok and depleted_only:
+							ok = proto.type == "mining-drill" and (cancel or depleted.has(e.unit))
 					"upgrade":
 						ok = e.extra.has("up") if cancel else (upgrades.is_empty() or upgrades.has(proto.name)) and not nature and proto.type != "entity-ghost"
 					_:

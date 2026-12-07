@@ -16,6 +16,13 @@ local M = {}
 local INDEX_PER_MESSAGE = 120
 local LIST_MAX = 150
 
+-- Entity types whose tooltips show health and resistances when the prototype's hide_resistances
+-- can't be read (client/scripts/ui/factorio/info_text.gd MILITARY_TYPES, the same list).
+local MILITARY_TYPES = {
+  wall = true, gate = true, ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true,
+  ["artillery-turret"] = true, turret = true, car = true, ["spider-vehicle"] = true, character = true,
+}
+
 local function get(obj, key)
   local ok, v = pcall(function() return obj[key] end)
   if ok then
@@ -268,6 +275,72 @@ function M.index()
   end
 end
 
+-- QOL E5: Factorio 2.1.7's "Show unresearched" button (hide unresearched content), kept per save
+-- as 2.1.9 does (there in LuaPlayer::hide_locked_prototypes_in_factoriopedia; the bridge's character
+-- has no player, so in storage). Which index entries are still locked for the character's force,
+-- as near as the runtime tells: a recipe not enabled, a technology not researched, a planet or
+-- quality not unlocked, an item or fluid that recipes make (not recycling) and none of them enabled;
+-- raw things no recipe makes, entities and tiles are always shown. Factorio's own rule is wider
+-- (2.1's changelog counts things that research unlocks otherwise); not compared in a game.
+local function locked_entries(force)
+  index_cache = index_cache or { index_records() }
+  local made = lookup().made
+  local recipes = force.recipes
+  local function enabled(name)
+    local ok, on = pcall(function() return recipes[name].enabled end)
+    return ok and on == true
+  end
+  local out = {}
+  for _, e in ipairs(index_cache[1]) do
+    local kind, name, locked = e[1], e[2], false
+    if kind == "recipe" then
+      locked = not enabled(name)
+    elseif kind == "technology" then
+      local ok, done = pcall(function() return force.technologies[name].researched end)
+      locked = ok and done == false
+    elseif kind == "planet" or kind == "space-location" then
+      locked = call(force, "is_space_location_unlocked", name) == false
+    elseif kind == "quality" then
+      locked = call(force, "is_quality_unlocked", name) == false
+    elseif kind == "item" or kind == "fluid" then
+      local by = made[kind .. "/" .. name]
+      if by and #by > 0 then
+        locked = true
+        for _, r in ipairs(by) do
+          if enabled(r) then
+            locked = false
+            break
+          end
+        end
+      end
+    end
+    if locked then
+      out[#out + 1] = { kind, name }
+    end
+  end
+  return out
+end
+
+-- {hide?: 0/1}: sets the save's choice when given; answers `plock` {hide, l} (in parts), `l` the
+-- locked entries while hiding (none otherwise).
+function M.locked(cmd)
+  local s = storage.f3d
+  if cmd.hide == 0 or cmd.hide == 1 then
+    s.pedia_hide = cmd.hide == 1 or nil
+  end
+  local hide = s.pedia_hide == true
+  local c = puppet.get()
+  local list = (hide and c) and locked_entries(c.force) or {}
+  local parts = math.max(1, math.ceil(#list / INDEX_PER_MESSAGE))
+  for part = 1, parts do
+    local slice = {}
+    for i = (part - 1) * INDEX_PER_MESSAGE + 1, math.min(part * INDEX_PER_MESSAGE, #list) do
+      slice[#slice + 1] = list[i]
+    end
+    transport.send_reliable({ t = "plock", part = part, parts = parts, hide = hide and 1 or 0, l = slice })
+  end
+end
+
 ---------------------------------------------------------------------------------------------
 -- Pages
 
@@ -472,6 +545,14 @@ function M.entity_page(name, e, d)
   local hp = call(e, "get_max_health") or get(e, "max_health")
   d.hp = hp and hp > 0 and round(hp, 1) or nil
   d.res = resistances(e)
+  -- Whether Factorio's tooltips list the health and resistances (hres = 1): the prototype's
+  -- hide_resistances (EntityWithHealthPrototype, true unless the data turns it off, as the base
+  -- game's walls, gates and turrets do); by type where the runtime doesn't give it.
+  local hide = get(e, "hide_resistances")
+  if hide == nil then
+    hide = not MILITARY_TYPES[d.type or ""]
+  end
+  d.hres = (d.hp and not hide) and 1 or nil
   d.size = { get(e, "tile_width"), get(e, "tile_height") }
   local energy, drain = energy_source(e)
   d.etype = energy

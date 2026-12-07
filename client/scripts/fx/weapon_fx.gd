@@ -230,6 +230,7 @@ var on_ground_hook: Callable = Callable()
 ## whether it is firing a stream gun (the flamethrower); set by fx.gd.
 var aim = null
 var hand_stream := false
+var plumes: Node = null
 ## On a space platform: no scorch marks or burnt patches (Factorio only makes them where they can
 ## be placed, and the owner saw them drawn on empty space, #16).
 var in_space := false
@@ -612,6 +613,22 @@ func _on_shot(msg: Dictionary) -> void:
 		var light_offset := 0.3 if from_avatar else 0.75
 		_muzzle_light(unit, muzzle + dir * light_offset, ammo)
 	var ammo_kind := str(ammo.get("k", ""))
+	if FxSettings.effects_enabled and plumes != null and ammo_kind != "stream":
+		var owned := unit != 0 and turrets != null and turrets.has_method("lights_shots") and bool(turrets.call("lights_shots", unit))
+		if not owned:
+			var m_str := 0.50
+			var m_cnt := 1
+			if ammo_kind == "projectile":
+				if int(ammo.get("n", 0)) > 1:
+					m_str = 0.78
+					m_cnt = 2
+				else:
+					m_str = 0.95
+					m_cnt = 2
+			elif ammo_kind == "line":
+				m_str = 0.85
+				m_cnt = 2
+			plumes.call("emit_muzzle_smoke", muzzle + dir * 0.16, dir, m_str, m_cnt)
 	if ammo_kind == "instant":
 		var hit := target + Vector3(randf_range(-0.5, 0.5), 0.0, randf_range(-0.5, 0.5))
 		for pair in ammo.get("tgt", []):

@@ -1,5 +1,8 @@
 -- Undo and redo for what Factorio keeps in a player's undo queue: blueprints (and pastes) placed,
--- deconstruction and upgrade marks (and their cancelling), entity settings pasted, rotations.
+-- deconstruction and upgrade marks (and their cancelling), entity settings pasted, rotations, and
+-- (QOL U1, wiring.lua and tiles.lua through M.kinds) wires added and removed and tiles placed and
+-- removed. LuaUndoRedoStack (2.1) can only read, tag and remove a player's items, not add or apply
+-- them, so even a real player's undo queue is no way in.
 -- LuaPlayer::undo_redo_stack belongs to a player and the bridge's character has none, so the mod
 -- keeps its own entries here and tells the client each one's id (`hist`); the client keeps one
 -- undo order for these and its own building and mining, and sends `undo` / `redo` with the id.
@@ -15,6 +18,12 @@ local puppet = require("scripts.puppet")
 local M = {}
 
 local KEEP = 100 -- entries kept; older ones can no longer be undone
+-- A drag's entry takes at most this many parts (tiles) before the drag starts another.
+local STROKE_MAX = 10000
+
+-- Kinds of entry other modules undo (wiring.lua's wires, tiles.lua's tiles): what -> function(entry,
+-- back); their entries keep `list`, each part with `nm`, its name for the count `hist` sends.
+M.kinds = {}
 
 local function state()
   local s = storage.f3d
@@ -32,6 +41,42 @@ local function scratch()
 end
 M.scratch = scratch
 
+-- How many things an entry touched and, when they are all the same, its name (the client's undo
+-- confirmation words it as Factorio's undo tooltip does: "Undo placement of Concrete (× 40)").
+local function summary(entry)
+  local names = {}
+  if entry.what == "blueprint" then
+    for _, rec in pairs(entry.placed) do
+      names[#names + 1] = rec.name
+    end
+  elseif entry.what == "settings" then
+    names[1] = entry.name
+  elseif entry.what == "rotation" then
+    names[1] = entry.e.valid and entry.e.name or "?"
+  elseif M.kinds[entry.what] then
+    for _, rec in ipairs(entry.list) do
+      names[#names + 1] = rec.nm
+    end
+  else
+    for _, rec in pairs(entry.list or {}) do
+      names[#names + 1] = rec.e.valid and rec.e.name or "?"
+    end
+  end
+  local nm = names[1]
+  for _, name in ipairs(names) do
+    if name ~= nm then
+      nm = nil
+      break
+    end
+  end
+  return #names, nm
+end
+
+local function tell(id, entry)
+  local n, nm = summary(entry)
+  transport.send_reliable_priority({ t = "hist", h = id, what = entry.what, n = n, nm = nm })
+end
+
 -- Stores an entry and tells the client its id. `what` names it for the client's messages.
 function M.record(entry)
   local h = state()
@@ -39,7 +84,27 @@ function M.record(entry)
   h.next = id + 1
   h.entries[id] = entry
   h.entries[id - KEEP] = nil
-  transport.send_reliable_priority({ t = "hist", h = id, what = entry.what })
+  tell(id, entry)
+  return id
+end
+
+-- An entry made by one drag of the client's (`stroke`, its number for the drag): the drag's later
+-- parts join it while it is the newest entry, as Factorio 2.0 merges a whole drag into one undo
+-- action; `hist` is sent again with the same id and the new count. Without a stroke, an entry of its own.
+function M.record_stroke(entry, stroke)
+  local h = state()
+  local s = h.stroke
+  local last = s and h.entries[s.id]
+  if stroke and last and s.st == stroke and s.what == entry.what and s.id == h.next - 1
+      and #last.list + #entry.list <= STROKE_MAX then
+    for _, rec in ipairs(entry.list) do
+      last.list[#last.list + 1] = rec
+    end
+    tell(s.id, last)
+    return s.id
+  end
+  local id = M.record(entry)
+  h.stroke = stroke and { st = stroke, what = entry.what, id = id } or nil
   return id
 end
 
@@ -248,6 +313,10 @@ local function rebuild_blueprint(c, entry)
 end
 
 local function reverse(entry, back)
+  local kind = M.kinds[entry.what]
+  if kind then
+    return kind(entry, back)
+  end
   local c = puppet.get()
   local force = entry.force
   if entry.what == "blueprint" then
@@ -302,19 +371,23 @@ end
 
 -- {h}: undoes that entry.
 function M.undo(cmd)
-  local entry = state().entries[math.floor(tonumber(cmd.h) or 0)]
+  local h = state()
+  local entry = h.entries[math.floor(tonumber(cmd.h) or 0)]
   if not entry then
-    return puppet.message("That can no longer be undone")
+    return puppet.refuse_any("That can no longer be undone")
   end
+  h.stroke = nil -- a drag still going on starts an entry of its own
   reverse(entry, true)
 end
 
 -- {h}: does it again.
 function M.redo(cmd)
-  local entry = state().entries[math.floor(tonumber(cmd.h) or 0)]
+  local h = state()
+  local entry = h.entries[math.floor(tonumber(cmd.h) or 0)]
   if not entry then
-    return puppet.message("That can no longer be redone")
+    return puppet.refuse_any("That can no longer be redone")
   end
+  h.stroke = nil
   reverse(entry, false)
 end
 

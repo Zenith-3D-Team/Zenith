@@ -154,8 +154,9 @@ func _initialize() -> void:
 	var old := _arms(nat)
 	var idx_gd := _arms(null)
 	var idx_nat := _arms(nat)
+	var idx_job := _arms(nat)  # (--rest-arms-job) the index and the rebuilds in one native call each
 	# One live arm in the first chunk: left out of the resting arms.
-	for a: Arms in [old, idx_gd, idx_nat]:
+	for a: Arms in [old, idx_gd, idx_nat, idx_job]:
 		for r: Rec in (world.chunks[CHUNKS[0]] as Chunk).entities.values():
 			if r.proto_id == 2:
 				a._rest_live[r.unit] = CHUNKS[0]
@@ -169,19 +170,29 @@ func _initialize() -> void:
 		_inject(idx_gd)
 		check(idx_gd._rest_chunk(c), "indexed (GDScript) _rest_chunk %s done" % c)
 		if nat != null:
+			Arms.rest_job = false
 			_inject(idx_nat)
 			check(idx_nat._rest_chunk(c), "indexed (native) _rest_chunk %s done" % c)
+			Arms.rest_job = true
+			_inject(idx_job)
+			check(idx_job._rest_chunk(c), "indexed (native, one call) _rest_chunk %s done" % c)
+			check(idx_job._rest_chunk(c), "indexed (native, one call) _rest_chunk %s done again" % c)
 	_compare("indexed, GDScript", old, idx_gd, all_chunks)
 	if nat != null:
 		_compare("indexed, native", old, idx_nat, all_chunks)
+		_compare("indexed, native, one call", old, idx_job, all_chunks)
+		_compare_exact("one call vs a call a model", idx_nat, idx_job, all_chunks)
+		_test_job_index(idx_gd, idx_job, all_chunks)
+		_test_job_walk(idx_nat, idx_job, all_chunks)
 	check(old.rest_index_builds == 0, "the old path builds no index (%d)" % old.rest_index_builds)
 	check(idx_gd.rest_index_builds == all_chunks.size(), "one index a chunk (%d)" % idx_gd.rest_index_builds)
 
 	_test_belt_at(old, idx_gd, rng)
 	_test_drop(idx_gd)
 	_test_shadows()
-	_bench(old, idx_gd, idx_nat if nat != null else null)
+	_bench(old, idx_gd, idx_nat if nat != null else null, idx_job if nat != null else null)
 	Arms.rest_index = true
+	Arms.rest_job = true
 	print("inserter_rest_index_test: %d passed, %d failed" % [passes, fails])
 	quit(0 if fails == 0 else 1)
 
@@ -367,17 +378,20 @@ func _test_shadows() -> void:
 	Arms.rest_index = true
 
 
-func _bench(old: Arms, idx_gd: Arms, idx_nat: Arms) -> void:
+func _bench(old: Arms, idx_gd: Arms, idx_nat: Arms, idx_job: Arms) -> void:
 	for c: Vector2i in [CHUNKS[1], RIG_CHUNK]:
-		_bench_chunk(c, "all four ways" if c != RIG_CHUNK else "rigs only", old, idx_gd, idx_nat)
+		_bench_chunk(c, "all four ways" if c != RIG_CHUNK else "rigs only", old, idx_gd, idx_nat, idx_job)
 
 
-func _bench_chunk(c: Vector2i, what: String, old: Arms, idx_gd: Arms, idx_nat: Arms) -> void:
-	var runs := [["old (every entity, GDScript)", old, false], ["indexed, GDScript", idx_gd, true]]
+func _bench_chunk(c: Vector2i, what: String, old: Arms, idx_gd: Arms, idx_nat: Arms, idx_job: Arms) -> void:
+	var runs := [["old (every entity, GDScript)", old, false, false], ["indexed, GDScript", idx_gd, true, false]]
 	if idx_nat != null:
-		runs.append(["indexed, native", idx_nat, true])
+		runs.append(["indexed, native", idx_nat, true, false])
+	if idx_job != null:
+		runs.append(["indexed, native, one call (--rest-arms-job)", idx_job, true, true])
 	for run: Array in runs:
 		Arms.rest_index = run[2]
+		Arms.rest_job = run[3]
 		var a: Arms = run[1]
 		_inject(a)
 		a._rest_chunk(c)
@@ -394,3 +408,111 @@ func _bench_chunk(c: Vector2i, what: String, old: Arms, idx_gd: Arms, idx_nat: A
 				a._rest_chunk(c)
 			cold = ", %.3f ms with its index made again" % ((Time.get_ticks_usec() - t0) / 100000.0)
 		print("_rest_chunk on a chunk of %d entities (80 inserters, %s): %s %.3f ms a call%s" % [(world.chunks[c] as Chunk).entities.size(), what, run[0], us / 100000.0, cold])
+
+
+## (--rest-arms-job) Two arms' resting buffers the same to the bit, chunk by chunk; false on the first that differs.
+func _same_bits(a: Arms, b: Arms, c: Vector2i) -> bool:
+	if a._rest.get(c, PackedFloat32Array()) != b._rest.get(c, PackedFloat32Array()):
+		return false
+	var pa: Dictionary = a._rest_3d_pending.get(c, {})
+	var pb: Dictionary = b._rest_3d_pending.get(c, {})
+	if pa.size() != pb.size() or str(a._rest_3d_counts.get(c)) != str(b._rest_3d_counts.get(c)):
+		return false
+	for m: Variant in pa:
+		if not pb.has(m) or (pa[m] as PackedFloat32Array) != (pb[m] as PackedFloat32Array):
+			return false
+	var sa: Dictionary = a._rest_sprites.get(c, {})
+	var sb: Dictionary = b._rest_sprites.get(c, {})
+	if sa.size() != sb.size():
+		return false
+	for model: String in sa:
+		if not sb.has(model):
+			return false
+		for p in 3:
+			if (sa[model][p] as PackedFloat32Array) != (sb[model][p] as PackedFloat32Array):
+				return false
+	return true
+
+
+func _compare_exact(label: String, a: Arms, b: Arms, chunks: Array) -> void:
+	var same := 0
+	for c: Vector2i in chunks:
+		var ok := _same_bits(a, b, c)
+		check(ok, "%s: chunk %s's resting arms not the same to the bit" % [label, c])
+		if ok:
+			same += 1
+	print("%s: %d of %d chunks the same to the bit" % [label, same, chunks.size()])
+
+
+## (--rest-arms-job) The index made by InserterArmsNative.rest_index equals the GDScript walk's.
+func _test_job_index(gd: Arms, job: Arms, chunks: Array) -> void:
+	check(job.rest_native_index_builds == chunks.size(), "every index made natively (%d of %d)" % [job.rest_native_index_builds, chunks.size()])
+	check(gd.rest_native_index_builds == 0, "no native index without the native (%d)" % gd.rest_native_index_builds)
+	for c: Vector2i in chunks:
+		var ig: Arms.RestIndex = gd._rest_index.get(c)
+		var ij: Arms.RestIndex = job._rest_index.get(c)
+		if ig == null or ij == null:
+			check(false, "chunk %s has its index both ways" % c)
+			continue
+		var ok: bool = ig.inserters.size() == ij.inserters.size()
+		for i in mini(ig.inserters.size(), ij.inserters.size()):
+			ok = ok and ig.inserters[i] == ij.inserters[i]
+		ok = ok and ig.belts.size() == ij.belts.size()
+		for cell: Vector2i in ig.belts:
+			ok = ok and ij.belts.has(cell) and (ig.belts[cell] as PackedFloat32Array) == (ij.belts[cell] as PackedFloat32Array)
+		check(ok, "chunk %s's native index (%d inserters, %d belt cells) equals the GDScript one (%d, %d)" % [c, ij.inserters.size(), ij.belts.size(), ig.inserters.size(), ig.belts.size()])
+
+
+## (--rest-arms-job) A walk: a point crosses the chunks and the inserters within LIVE_R of it are drawn live (as
+## the live radius round the character), the chunks whose live arms came or went worked out again each step both
+## ways (a native call a model, and one call); every chunk's resting arms the same to the bit after every step.
+const LIVE_R := 14.0
+func _test_job_walk(off: Arms, on: Arms, chunks: Array) -> void:
+	var chunk_of := {}
+	for c: Vector2i in chunks:
+		for r: Rec in (world.chunks[c] as Chunk).entities.values():
+			if r.proto_id >= 1 and r.proto_id <= 4:
+				chunk_of[r.unit] = c
+	var steps := 0
+	var bad := 0
+	var fast_before := on.rest_job_calls
+	var t_off := 0
+	var t_on := 0
+	var from := Vector2(-40.0, 20.0)
+	var to := Vector2(230.0, 180.0)
+	for s in 90:
+		var at := from.lerp(to, s / 89.0)
+		var live := {}
+		for u: int in chunk_of:
+			var r: Rec = world.entities[u]
+			if r.pos.distance_to(at) <= LIVE_R:
+				live[u] = chunk_of[u]
+		for a: Arms in [off, on]:
+			Arms.rest_index = true
+			Arms.rest_job = a == on
+			var now := {}
+			for u: int in live:
+				if not a._rest_live.has(u):
+					now[live[u]] = true
+			for u: int in a._rest_live:
+				if not live.has(u):
+					now[a._rest_live[u]] = true
+			a._rest_live = live.duplicate()
+			var t0 := Time.get_ticks_usec()
+			for c: Vector2i in now:
+				a._rest_chunk(c)
+			if a == on:
+				t_on += Time.get_ticks_usec() - t0
+			else:
+				t_off += Time.get_ticks_usec() - t0
+		steps += 1
+		for c: Vector2i in chunks:
+			if not _same_bits(off, on, c):
+				bad += 1
+				if bad <= 3:
+					print("walk step %d: chunk %s differs" % [s, c])
+				break
+	check(bad == 0, "the walk: resting arms the same to the bit after every step (%d of %d steps differ)" % [bad, steps])
+	check(on.rest_job_calls > fast_before + 20, "the walk's rebuilds went to the one native call (%d)" % (on.rest_job_calls - fast_before))
+	print("walk of %d steps: rebuilds a call a model %.2f ms, one call %.2f ms (%d one-call rebuilds)" % [steps, t_off / 1000.0, t_on / 1000.0, on.rest_job_calls - fast_before])
+	Arms.rest_job = true

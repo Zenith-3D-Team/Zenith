@@ -6,6 +6,7 @@ extends SceneTree
 
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const ShaderRefresh := preload("res://scripts/menu/shader_refresh.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 const ShaderHashExport := preload("res://addons/zenith_export/shader_hash_export.gd")
 
 var _fails := 0
@@ -38,6 +39,9 @@ func _reset_overrides() -> void:
 	ShaderRefresh.addon_roots_override = null
 	ShaderRefresh.restart_runner_override = Callable()
 	ShaderRefresh.driver_override = ""
+	ShaderRefresh.engine_override = "eng-A"
+	ShaderRefresh.cache_cap_override = -1
+	ShaderRefresh.variants_override = "15,xr0"
 
 
 func _make_link(at: String, to: String) -> bool:
@@ -69,6 +73,9 @@ func _initialize() -> void:
 	_test_safe_delete_checked(base)
 	_test_stamp_and_compile_state(base)
 	_test_restart_and_locking(base)
+	_test_smart_refresh(base)
+	_test_smart_edges(base)
+	_test_shader_variants(base)
 	_test_addon_shader_hash_and_dirs(base)
 	_test_export_hash_parity(base)
 
@@ -169,7 +176,7 @@ func _test_stamp_and_compile_state(base: String) -> void:
 	# mark_warmed writes two-line key=value format and satisfies needs_compile when cache exists.
 	ShaderRefresh.mark_warmed()
 	var written := FileAccess.get_file_as_string(build_file)
-	_check(written == "stamp=%s\nwarmed=1\ndriver=d3d12\n" % stamp, "mark_warmed writes stamp=, warmed=1 and driver= lines")
+	_check(written == "stamp=%s\nwarmed=1\ndriver=d3d12\nengine=eng-A\nvariants=15,xr0\n" % stamp, "mark_warmed writes stamp=, warmed=1, driver=, engine= and variants= lines")
 	_check(not ShaderRefresh.needs_compile(), "needs_compile is false when stamp matches, warmed=1, and shader_cache exists")
 
 	# Each driver has its own pipeline cache: warmed on one, the other warms once (nothing deleted, no restart).
@@ -264,8 +271,8 @@ func _test_restart_and_locking(base: String) -> void:
 	_check(ShaderRefresh.child_pid == 0, "child_pid remains 0 when empty caches skips restart")
 	_check(int(captured["calls"]) == 0, "empty caches does not spawn child")
 	var stamp := ShaderRefresh.build_stamp()
-	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=0\n" % stamp,
-		"empty caches records stamp= and warmed=0")
+	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=0\nengine=eng-A\n" % stamp,
+		"empty caches records stamp=, warmed=0 and engine=")
 
 	# 2. Force flag with caches present: deletes caches, updates stamp to warmed=0, strips --shader-refresh=force, keeps --shader-refresh=build if present.
 	_write_text(cache_shader.path_join("a.bin"), "1")
@@ -277,7 +284,7 @@ func _test_restart_and_locking(base: String) -> void:
 	_check(int(captured["calls"]) == 1, "spawned once")
 	_check(not DirAccess.dir_exists_absolute(cache_shader) and not DirAccess.dir_exists_absolute(cache_vk),
 		"restart_if_new_build removed cache directories")
-	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=0\n" % stamp,
+	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=0\nengine=eng-A\n" % stamp,
 		"successful cache deletion updates build-stamp to warmed=0")
 	var child_args: PackedStringArray = captured["args"]
 	_check(not child_args.has("--shader-refresh=force") and child_args.has("--shader-refresh-restarted") and child_args.has("--foo=bar"),
@@ -332,6 +339,298 @@ func _test_restart_and_locking(base: String) -> void:
 		_check(FileAccess.get_file_as_string(build_file) == "stamp=old-stamp\nwarmed=1\n",
 			"mark_warmed keeps old stamp when --shader-refresh-clean-failed is set")
 		handle = null
+
+
+## v032-shader-refresh: new shaders keep the caches (warm-up in this start), only a new engine or caches over
+## the cap delete them and start again; --shader-refresh=clean is the old way.
+func _test_smart_refresh(base: String) -> void:
+	_reset_overrides()
+	var build_file := base.path_join("smart/build-stamp.txt")
+	var cache_shader := base.path_join("smart/caches/shader_cache")
+	var cache_vk := base.path_join("smart/caches/vulkan")
+	var addon_root := base.path_join("smart/addons")
+	ShaderRefresh.build_file_override = build_file
+	ShaderRefresh.cache_dirs_override = [cache_shader, cache_vk]
+	ShaderRefresh.addon_roots_override = []
+	ShaderRefresh.headless_override = 0
+	ShaderRefresh.driver_override = "d3d12"
+	ShaderRefresh.user_args_override = PackedStringArray()
+	var calls := {"n": 0, "args": PackedStringArray()}
+	var runner := func(_exe: String, args: PackedStringArray) -> bool:
+		calls["n"] = int(calls["n"]) + 1
+		calls["args"] = args
+		return true
+	ShaderRefresh.restart_runner_override = runner
+	var cache_file := cache_shader.path_join("terrain/abc/def.d3d12.cache")
+	var fill := func() -> void:
+		_write_text(cache_file, "0123456789".repeat(10))
+		_write_text(cache_vk.path_join("pipelines.cache"), "pipelines")
+
+	# 1. Fresh profile: Godot already made user://shader_cache; no stamp file -> record it, no delete, no restart.
+	fill.call()
+	var stamp := ShaderRefresh.build_stamp()
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 0, "fresh profile: no restart")
+	_check(FileAccess.file_exists(cache_file), "fresh profile: caches kept")
+	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=0\nengine=eng-A\n" % stamp,
+		"fresh profile: stamp, warmed=0 and engine recorded")
+	_check(ShaderRefresh.needs_compile(), "fresh profile: the warm-up runs in this start")
+	ShaderRefresh.mark_warmed()
+	_check(not ShaderRefresh.needs_compile() and not ShaderRefresh.restart_if_new_build(), "after the warm-up: warm, no restart")
+
+	# 2. Shader-only change (a new stamp, same engine) -> no delete, no restart, warmed=0.
+	_write_text(build_file, "stamp=older-shaders\nwarmed=1\ndriver=d3d12\nengine=eng-A\n")
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 0, "shader-only change: no restart")
+	_check(FileAccess.file_exists(cache_file) and FileAccess.file_exists(cache_vk.path_join("pipelines.cache")),
+		"shader-only change: caches kept")
+	var info: Dictionary = ShaderRefresh._read_build_file(build_file)
+	_check(str(info["stamp"]) == stamp and int(info["warmed"]) == 0 and str(info["engine"]) == "eng-A",
+		"shader-only change: new stamp with warmed=0")
+	_check(ShaderRefresh.needs_compile(), "shader-only change: staged warm-up runs in this start")
+	ShaderRefresh.mark_warmed()
+
+	# 3. An add-on's shaders switched on, then updated -> new stamps, still no delete or restart.
+	_write_text(addon_root.path_join("weather/addon.json"), "{}")
+	_write_text(addon_root.path_join("weather/rain.gdshader"), "shader_type spatial;\n")
+	ShaderRefresh.addon_roots_override = [addon_root.path_join("weather")]
+	var with_addon := ShaderRefresh.build_stamp()
+	_check(with_addon != stamp and not with_addon.ends_with("addons:none"), "add-on shaders change the stamp")
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 0 and FileAccess.file_exists(cache_file),
+		"add-on shaders switched on: no restart, caches kept")
+	_check(ShaderRefresh.needs_compile(), "add-on shaders switched on: warm-up runs")
+	ShaderRefresh.mark_warmed()
+	_write_text(addon_root.path_join("weather/rain.gdshader"), "shader_type spatial;\n// v2\n")
+	_check(ShaderRefresh.build_stamp() != with_addon, "an updated add-on shader changes the stamp")
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 0 and FileAccess.file_exists(cache_file),
+		"add-on shader updated: no restart, caches kept")
+	ShaderRefresh.addon_roots_override = []
+	stamp = ShaderRefresh.build_stamp()
+	ShaderRefresh.mark_warmed()
+
+	# 4. Engine changed (official -> our template, or a template rebuild), same shaders -> delete and restart.
+	ShaderRefresh.engine_override = "eng-B"
+	_check(ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 1, "new engine, same stamp: restart")
+	_check(not DirAccess.dir_exists_absolute(cache_shader) and not DirAccess.dir_exists_absolute(cache_vk),
+		"new engine: caches deleted")
+	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=0\nengine=eng-B\n" % stamp,
+		"new engine: the new engine recorded with warmed=0")
+	var child_args: PackedStringArray = calls["args"]
+	_check(child_args.has("--shader-refresh-restarted"), "new engine: the restart is told it is one")
+	# ...and with a new stamp too.
+	fill.call()
+	_write_text(build_file, "stamp=older\nwarmed=1\nengine=eng-A\n")
+	_check(ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 2, "new engine and new shaders: restart")
+	# The real engine id names the version, commit and exe.
+	ShaderRefresh.engine_override = ""
+	var real_id := ShaderRefresh.engine_id()
+	_check(real_id.begins_with(str(Engine.get_version_info().get("string", "")).replace(" ", "_")) and real_id.contains("exe:")
+		and not real_id.contains(" "), "engine_id has version, exe size/time and no spaces (%s)" % real_id)
+	ShaderRefresh.engine_override = "eng-B"
+
+	# 5. Cache over the cap: a new stamp deletes and restarts; under it keeps them.
+	fill.call()
+	var size := ShaderRefresh.caches_size()
+	_check(size == 100 + "pipelines".length(), "caches_size sums the cache files (%d)" % size)
+	ShaderRefresh.cache_cap_override = size
+	_write_text(build_file, "stamp=older\nwarmed=1\nengine=eng-B\n")
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 2, "at the cap: no restart")
+	ShaderRefresh.cache_cap_override = size - 1
+	_check(not ShaderRefresh.restart_if_new_build(), "over the cap, same stamp: nothing (checked on new stamps only)")
+	_write_text(build_file, "stamp=older\nwarmed=1\nengine=eng-B\n")
+	_check(ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 3 and not DirAccess.dir_exists_absolute(cache_shader),
+		"over the cap with a new stamp: caches deleted, restart")
+	ShaderRefresh.cache_cap_override = -1
+
+	# 6. A file from before engine= (0.3.1): matching stamp just gains the line, a new one wipes once.
+	fill.call()
+	_write_text(build_file, "stamp=%s\nwarmed=1\ndriver=d3d12\n" % stamp)
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 3, "old file, same stamp: no restart")
+	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=1\ndriver=d3d12\nengine=eng-B\n" % stamp,
+		"old file, same stamp: engine= added, warmed and driver kept")
+	_write_text(build_file, "stamp=older\nwarmed=1\n")
+	_check(ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 4, "old file, new stamp: deleted and restarted once")
+
+	# 7. --shader-refresh=clean: the old way (fresh profile and any new stamp delete and restart).
+	fill.call()
+	DirAccess.remove_absolute(build_file)
+	ShaderRefresh.user_args_override = PackedStringArray(["--shader-refresh=clean"])
+	_check(ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 5, "clean: fresh profile with caches restarts")
+	var clean_args: PackedStringArray = calls["args"]
+	_check(clean_args.has("--shader-refresh=clean"), "clean: kept on the restart")
+	fill.call()
+	_write_text(build_file, "stamp=older\nwarmed=1\nengine=eng-B\n")
+	_check(ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 6, "clean: shader-only change restarts")
+	_check(not DirAccess.dir_exists_absolute(cache_shader), "clean: caches deleted")
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 6, "clean: same stamp, no restart")
+
+
+func _test_smart_edges(base: String) -> void:
+	_reset_overrides()
+	var build_file := base.path_join("edges/build-stamp.txt")
+	var cache_shader := base.path_join("edges/caches/shader_cache")
+	var cache_vk := base.path_join("edges/caches/vulkan")
+	ShaderRefresh.build_file_override = build_file
+	ShaderRefresh.cache_dirs_override = [cache_shader, cache_vk]
+	ShaderRefresh.addon_roots_override = []
+	ShaderRefresh.headless_override = 0
+	ShaderRefresh.driver_override = "d3d12"
+	ShaderRefresh.user_args_override = PackedStringArray()
+	var calls := {"n": 0, "args": PackedStringArray()}
+	var runner := func(_exe: String, args: PackedStringArray) -> bool:
+		calls["n"] = int(calls["n"]) + 1
+		calls["args"] = args
+		return true
+	ShaderRefresh.restart_runner_override = runner
+	var cache_file := cache_shader.path_join("a/b.cache")
+	var fill := func() -> void:
+		_write_text(cache_file, "0123456789")
+		_write_text(cache_vk.path_join("p.cache"), "pp")
+	var stamp := ShaderRefresh.build_stamp()
+
+	# Boot flow on a fresh profile (boot.gd: restart_if_new_build, then needs_compile): no restart, cold compile.
+	fill.call()
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 0 and ShaderRefresh.needs_compile(),
+		"boot flow, fresh profile: no restart, needs_compile true")
+	_check(FileAccess.file_exists(cache_file), "boot flow, fresh profile: engine's cache kept")
+
+	# force wipes even with the same engine and stamp, and is not passed on to the restart.
+	_write_text(build_file, "stamp=%s\nwarmed=1\ndriver=d3d12\nengine=eng-A\n" % stamp)
+	ShaderRefresh.user_args_override = PackedStringArray(["--shader-refresh=force"])
+	_check(ShaderRefresh.restart_if_new_build() and int(calls["n"]) == 1 and not DirAccess.dir_exists_absolute(cache_shader),
+		"force: same engine and stamp still deletes and restarts")
+	var fargs: PackedStringArray = calls["args"]
+	_check(fargs.has("--shader-refresh-restarted") and not fargs.has("--shader-refresh=force"), "force: restarted flag, force dropped")
+	_check(ShaderRefresh.needs_compile(), "force: needs_compile true")
+
+	# The restarted process never restarts again.
+	fill.call()
+	ShaderRefresh.user_args_override = PackedStringArray(["--shader-refresh-restarted"])
+	_write_text(build_file, "stamp=older\nwarmed=1\nengine=eng-Z\n")
+	_check(not ShaderRefresh.restart_if_new_build() and FileAccess.file_exists(cache_file), "restarted flag: no second restart, nothing deleted")
+
+	# --shader-refresh=off does nothing even with a new engine.
+	ShaderRefresh.user_args_override = PackedStringArray(["--shader-refresh=off"])
+	_check(not ShaderRefresh.restart_if_new_build() and FileAccess.file_exists(cache_file) and not ShaderRefresh.needs_compile(),
+		"off: nothing deleted, no compile")
+	ShaderRefresh.user_args_override = PackedStringArray()
+
+	# Driver switch with the same stamp and engine: warms once, deletes nothing.
+	_write_text(build_file, "stamp=%s\nwarmed=1\ndriver=vulkan\nengine=eng-A\n" % stamp)
+	_check(not ShaderRefresh.restart_if_new_build() and FileAccess.file_exists(cache_file), "driver switch: no wipe, no restart")
+	_check(ShaderRefresh.needs_compile(), "driver switch: warm-up runs once")
+	ShaderRefresh.mark_warmed()
+	_check(not ShaderRefresh.needs_compile(), "driver switch: warm after mark_warmed")
+
+	# A locked cache on a new engine: old stamp kept (retry next start), clean-failed passed on.
+	var n0 := int(calls["n"])
+	_write_text(build_file, "stamp=%s\nwarmed=1\ndriver=d3d12\nengine=eng-OLD\n" % stamp)
+	ShaderRefresh.engine_override = "eng-A"
+	var f := FileAccess.open(cache_file, FileAccess.READ)  # open handle: Windows can't delete it
+	var locked := OS.get_name() == "Windows" and f != null
+	var restarted := ShaderRefresh.restart_if_new_build()
+	if locked:
+		var cargs: PackedStringArray = calls["args"]
+		_check(restarted and int(calls["n"]) == n0 + 1 and cargs.has("--shader-refresh-clean-failed"),
+			"locked cache: restart carries --shader-refresh-clean-failed")
+		_check(str(ShaderRefresh._read_build_file(build_file).get("engine", "")) == "eng-OLD", "locked cache: old stamp file kept for a retry")
+	if f != null:
+		f.close()
+
+	# Cap boundary: exactly at the cap keeps, a byte over wipes.
+	ShaderRefresh.user_args_override = PackedStringArray()
+	fill.call()
+	var size := ShaderRefresh.caches_size()
+	var m := int(calls["n"])
+	ShaderRefresh.cache_cap_override = size
+	_write_text(build_file, "stamp=older\nwarmed=1\nengine=eng-A\n")
+	_check(not ShaderRefresh.restart_if_new_build() and int(calls["n"]) == m, "cap boundary: size == cap keeps")
+	ShaderRefresh.cache_cap_override = size - 1
+	_write_text(build_file, "stamp=older\nwarmed=1\nengine=eng-A\n")
+	_check(ShaderRefresh.restart_if_new_build() and int(calls["n"]) == m + 1, "cap boundary: size == cap + 1 wipes")
+	ShaderRefresh.cache_cap_override = -1
+
+	# A cache dir that is a junction/link: caches_size doesn't follow it; a wipe removes the link, not the target.
+	var target := base.path_join("edges/target")
+	_write_text(target.path_join("big.cache"), "x".repeat(5000))
+	var link_dir := base.path_join("edges/linked/shader_cache")
+	if _make_link(link_dir, target):
+		ShaderRefresh.cache_dirs_override = [link_dir]
+		_check(ShaderRefresh.caches_size() == 0, "link cache dir: not followed by caches_size")
+		_write_text(build_file, "stamp=%s\nwarmed=1\nengine=eng-OLD\n" % stamp)
+		_check(ShaderRefresh.restart_if_new_build(), "link cache dir: new engine restarts")
+		_check(not SafeDelete.is_link(link_dir) and FileAccess.file_exists(target.path_join("big.cache")),
+			"link cache dir: link removed, target kept")
+	else:
+		print("skip link tests: couldn't make a link")
+	ShaderRefresh.cache_dirs_override = [cache_shader, cache_vk]
+
+	# engine_id is stable across calls and holds no path.
+	ShaderRefresh.engine_override = ""
+	var a := ShaderRefresh.engine_id()
+	_check(a == ShaderRefresh.engine_id() and not a.contains("/") and not a.contains("\\") and not a.contains(":\\"),
+		"engine_id stable and path-free (%s)" % a)
+
+
+## The shader versions compiled are part of what makes the warm-up count (review item: --shader-variants=all).
+func _test_shader_variants(base: String) -> void:
+	_reset_overrides()
+	var build_file := base.path_join("variants/build-stamp.txt")
+	var cache_shader := base.path_join("variants/caches/shader_cache")
+	ShaderRefresh.build_file_override = build_file
+	ShaderRefresh.cache_dirs_override = [cache_shader]
+	ShaderRefresh.addon_roots_override = []
+	ShaderRefresh.headless_override = 0
+	ShaderRefresh.user_args_override = PackedStringArray()
+	ShaderRefresh.driver_override = "d3d12"
+	DirAccess.make_dir_recursive_absolute(cache_shader)
+
+	# variants_id() reads project.godot (after engine.cfg) when not overridden: Zenith's own set.
+	ShaderRefresh.variants_override = ""
+	var real_id := ShaderRefresh.variants_id()
+	var want_off := int(ProjectSettings.get_setting("rendering/shader_compiler/disabled_scene_variants", 0))
+	var want_xr := 1 if bool(ProjectSettings.get_setting("xr/shaders/enabled", false)) else 0
+	_check(real_id == "%d,xr%d" % [want_off, want_xr], "variants_id reads ProjectSettings (%s)" % real_id)
+
+	# Pure comparison.
+	_check(not ShaderRefresh.variants_need_warm("15,xr0", "15,xr0"), "same versions need no warm-up")
+	_check(ShaderRefresh.variants_need_warm("15,xr0", "0,xr1"), "Zenith's -> stock (--shader-variants=all) needs a warm-up")
+	_check(ShaderRefresh.variants_need_warm("15,xr0", "0,xr0"), "lightmap/GI versions back on needs a warm-up")
+	_check(ShaderRefresh.variants_need_warm("15,xr0", "15,xr1"), "VR versions on (--xr-mode on) needs a warm-up")
+	_check(ShaderRefresh.variants_need_warm("15,xr0", "7,xr0"), "one more kind of version on needs a warm-up")
+	_check(not ShaderRefresh.variants_need_warm("0,xr1", "15,xr0"), "stock -> Zenith's (fewer versions, all warmed) needs nothing")
+	_check(not ShaderRefresh.variants_need_warm("7,xr0", "15,xr0"), "fewer versions than warmed needs nothing")
+	_check(not ShaderRefresh.variants_need_warm("", "0,xr1"), "a file from before variants= counts as all versions warmed")
+	_check(not ShaderRefresh.variants_need_warm("garbage", "0,xr1"), "an unreadable variants= counts as all versions warmed")
+
+	# Through the stamp file: warmed on Zenith's set, then a start with stock versions.
+	ShaderRefresh.variants_override = "15,xr0"
+	var stamp := ShaderRefresh.build_stamp()
+	_write_text(build_file, "stamp=%s\nwarmed=1\ndriver=d3d12\nengine=eng-A\n" % stamp)
+	_check(not ShaderRefresh.needs_compile(), "an old file without variants= stays warm")
+	ShaderRefresh.mark_warmed()
+	_check(FileAccess.get_file_as_string(build_file).contains("\nvariants=15,xr0\n"), "mark_warmed records variants=15,xr0")
+	_check(not ShaderRefresh.needs_compile(), "warm on Zenith's set")
+	ShaderRefresh.variants_override = "0,xr1"
+	_check(ShaderRefresh.needs_compile(), "a start with stock versions after a Zenith warm-up shows the loading screen")
+	var before := FileAccess.get_file_as_string(build_file)
+	_check(not ShaderRefresh.restart_if_new_build(), "a versions change doesn't restart")
+	_check(DirAccess.dir_exists_absolute(cache_shader), "a versions change deletes no cache")
+	_check(FileAccess.get_file_as_string(build_file) == before, "a versions change leaves the stamp file to mark_warmed")
+	ShaderRefresh.mark_warmed()
+	_check(FileAccess.get_file_as_string(build_file).contains("\nvariants=0,xr1\n"), "mark_warmed records the stock set")
+	_check(not ShaderRefresh.needs_compile(), "after the warm-up on the stock set it is warm")
+	ShaderRefresh.variants_override = "15,xr0"
+	_check(not ShaderRefresh.needs_compile(), "back to Zenith's set after a stock warm-up: no warm-up")
+	ShaderRefresh.mark_warmed()
+	ShaderRefresh.variants_override = "0,xr1"
+	_check(ShaderRefresh.needs_compile(), "and stock again after that Zenith warm-up warms again")
+
+	# The engine= backfill on an old file keeps its variants= line.
+	ShaderRefresh.variants_override = "15,xr0"
+	_write_text(build_file, "stamp=%s\nwarmed=1\ndriver=d3d12\nvariants=0,xr1\n" % stamp)
+	_check(not ShaderRefresh.restart_if_new_build(), "engine= backfill doesn't restart")
+	_check(FileAccess.get_file_as_string(build_file) == "stamp=%s\nwarmed=1\ndriver=d3d12\nengine=eng-A\nvariants=0,xr1\n" % stamp,
+		"engine= backfill keeps the variants= line")
+	_reset_overrides()
 
 
 func _test_addon_shader_hash_and_dirs(base: String) -> void:
@@ -403,12 +702,23 @@ func _test_addon_shader_hash_and_dirs(base: String) -> void:
 	_check(overlap_hash == wt_hash_a,
 		"overlapping single add-on dir and container dir produce same addon_shader_hash")
 
-	# Real repo roots (addons-src).
+	# Real add-ons (their clones, once addons-src/): a valid hash, their shader folders found.
+	var real_roots: Array = []
+	for add_id: String in ["cinematic-shaders", "immersive-weather", "immersive-enemies"]:
+		var d: String = AddonSources.find(add_id)
+		if d != "":
+			real_roots.append(d)
+		else:
+			print(AddonSources.skip_note(add_id))
+	if real_roots.size() < 2:
+		_check(not AddonSources.required(), "real add-ons' shaders hashed (fewer than 2 add-ons found)")
+	else:
+		ShaderRefresh.addon_roots_override = real_roots
+		var repo_hash := ShaderRefresh.addon_shader_hash()
+		var repo_dirs := ShaderRefresh.addon_shader_dirs()
+		_check(repo_hash != "none" and repo_hash.length() == 32, "the add-ons' clones produce a valid addon_shader_hash")
+		_check(repo_dirs.size() >= 2, "addon_shader_dirs discovers the add-ons' shader directories")
 	ShaderRefresh.addon_roots_override = null
-	var repo_hash := ShaderRefresh.addon_shader_hash()
-	var repo_dirs := ShaderRefresh.addon_shader_dirs()
-	_check(repo_hash != "none" and repo_hash.length() == 32, "repo addons-src produces valid addon_shader_hash")
-	_check(repo_dirs.size() >= 2, "repo addon_shader_dirs discovers bundled shader directories")
 
 
 func _test_export_hash_parity(base: String) -> void:

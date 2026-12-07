@@ -2,7 +2,8 @@ extends VBoxContainer
 ## Factorio 2.1's "Circuit connection" and "Logistic connection" windows: frames docked to the
 ## right of an entity window, opened by the circuit network and logistic network buttons in its
 ## title bar (lit orange while open). The circuit one has a dark strip per side, "Input" or
-## "Output" with the wires that side is connected to (R / G), and under it the settings of
+## "Output" with the wires that side reads or sends to (R / G, 2.1.7's choice where the behaviour
+## has one, otherwise the wires it is on), and under it the settings of
 ## circuit_panel.gd's SPECS (or a train stop's own), then the network's signals. Which windows are
 ## open is remembered per entity type; a wired entity opens with its circuit window.
 ##
@@ -13,9 +14,13 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
 const CircuitPanel := preload("res://scripts/ui/factorio/circuit_panel.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## entity type -> {"circuit": bool, "logistic": bool}, as the player last left them.
 static var remembered := {}
+## 2.1.7: each section's R / G choose the wires it reads or sends to (gui.cc.f.input_networks /
+## output_networks). --circuit-wire-select=off: they only show the wires the entity is on, as before.
+static var wire_select := not Switches.has("--circuit-wire-select=off")
 
 var screen = null
 var circuit_button: Button = null
@@ -90,10 +95,12 @@ func refresh(msg: Dictionary, entity_type: String) -> void:
 	if sig != _sig and not _editing():
 		_sig = sig
 		var sections: Array = []
-		if cc is Dictionary:
-			sections = CircuitPanel.sections(screen, cc)
-		elif stop_cb is Dictionary:
+		# A stop has the generic gui.cc too (the bridge makes every entity's behaviour): its own
+		# modes come first, the logistic row and the wires from cc as for the rest.
+		if stop_cb is Dictionary:
 			sections = CircuitPanel.stop_sections(screen, stop_cb)
+		elif cc is Dictionary:
+			sections = CircuitPanel.sections(screen, cc)
 		var logistic: Control = CircuitPanel.logistic_row(screen, cc) if cc is Dictionary else null
 		_has["circuit"] = not sections.is_empty()
 		_has["logistic"] = logistic != null
@@ -136,6 +143,7 @@ func _fill(frame: PanelContainer, title: String, sections: Array, cc: Dictionary
 	var nets: Dictionary = cc.get("nets") if cc.get("nets") is Dictionary else {}
 	if sig is Dictionary:
 		nets = {"r": int(sig.get("ri", nets.get("r", 0))), "g": int(sig.get("gi", nets.get("g", 0)))}
+	var f: Dictionary = cc.get("f") if cc.get("f") is Dictionary else {}
 	for s in sections:
 		var shallow := Kit.panel("FShallowFrame")
 		var col := VBoxContainer.new()
@@ -144,9 +152,13 @@ func _fill(frame: PanelContainer, title: String, sections: Array, cc: Dictionary
 		var sh := LogicKit.subheader()
 		var head: HBoxContainer = sh[1]
 		head.add_child(Kit.label(str(s[0]), "FHeading"))
-		# Which wires this side is on: Factorio's ticked R / G.
-		var on := {"red": int(nets.get("r", 0)) > 0, "green": int(nets.get("g", 0)) > 0}
-		LogicKit.push_right(head, LogicKit.wire_checks(on, Callable(), false))
+		var key := "input_networks" if str(s[0]) == "Input" else "output_networks"
+		if wire_select and f.get(key) is Dictionary:
+			LogicKit.push_right(head, network_selector(screen, key, f[key], nets))
+		else:
+			# Which wires this side is on: Factorio's ticked R / G.
+			var on := {"red": int(nets.get("r", 0)) > 0, "green": int(nets.get("g", 0)) > 0}
+			LogicKit.push_right(head, LogicKit.wire_checks(on, Callable(), false))
 		col.add_child(sh[0])
 		var rows := VBoxContainer.new()
 		rows.add_theme_constant_override("separation", Kit.px(6))
@@ -164,6 +176,25 @@ func _fill(frame: PanelContainer, title: String, sections: Array, cc: Dictionary
 		else:
 			col.add_child(CircuitPanel.network_line(nets))
 		box.add_child(shallow)
+
+
+## One section's wire choice ({red, green} as 0/1): Factorio's R / G, sent at once as set_cc with
+## that section's field. A wire the entity isn't on says so in its tooltip (core.cfg
+## [gui-network-selector]).
+static func network_selector(screen, key: String, sel: Dictionary, nets: Dictionary) -> BoxContainer:
+	var on := {"red": int(sel.get("red", 1)) == 1, "green": int(sel.get("green", 1)) == 1}
+	var send := func(n: Dictionary) -> void:
+		on["red"] = bool(n["red"])  # (a second click before the next gui message builds on this one)
+		on["green"] = bool(n["green"])
+		screen.model.set_circuit(screen.unit, {key: {"red": 1 if on["red"] else 0, "green": 1 if on["green"] else 0}})
+	var box := LogicKit.wire_checks(on, send, false)
+	box.name = "Wires" + key.get_slice("_", 0).capitalize()
+	for wire in [["red", "r", "NetR"], ["green", "g", "NetG"]]:
+		var c := box.find_child(str(wire[2]), false, false) as CheckBox
+		if c != null:
+			var connected := int(nets.get(wire[1], 0)) > 0
+			c.tooltip_text = ("Toggle %s network filter" % wire[0]) if connected else ("%s network not connected" % str(wire[0]).capitalize())
+	return box
 
 
 func _fill_logistic(row: Control, _cc: Dictionary) -> void:

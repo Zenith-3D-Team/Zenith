@@ -1,6 +1,17 @@
 extends "res://tests/ui_test_base.gd"
 ## UI test sections: map_menus.
 
+class _SettingsShotHolder:
+	var _vals := {}
+	func _init(v: Dictionary) -> void: _vals = v
+	func value(id: String): return _vals.get(id, 1.0)
+	func is_default(_id: String) -> bool: return true
+	func set_value(id: String, v, _d := false) -> void: _vals[id] = v
+	func reset(_id: String) -> void: pass
+
+class _SettingsShotApi:
+	var settings: _SettingsShotHolder
+
 func _map_layers_cache(ui) -> void:
 	var lm := UiModel.new()
 	var settings = UiSettings.shared()
@@ -121,6 +132,330 @@ func _map_layers_cache(ui) -> void:
 ## at their spots, the shown surface's only, the bar's kinds only, the important ones drawn last, none
 ## outside the square, none with --minimap-alerts=off, drawn again only when the blink flips.
 
+
+## QOL M1 and M2: Factorio's place-ping (Ctrl+Alt+click) and place-in-chat (Shift+click with the
+## chat open) in the world and on the map, through the chat; the other players on the minimap and map.
+func _map_pings_players(ui, hud) -> void:
+	var m = ui.model
+	var mini = ui.minimap
+	var view = ui.map_view
+	const PlayerGps := preload("res://scripts/ui/factorio/player_gps.gd")
+	const FactorioKeys := preload("res://scripts/player/factorio_keys.gd")
+	ui.close_all()
+	m.map_si = 0
+	m.set_character_surface(1)
+	var had_surfaces: Array = m.map_surfaces
+	m.map_surfaces = [{"si": 1, "name": "nauvis", "planet": "nauvis", "platform": "", "pf": 0}]
+	var click := func(ctrl: bool, alt: bool, shift: bool, at := Vector2.ZERO) -> InputEventMouseButton:
+		var mb := InputEventMouseButton.new()
+		mb.button_index = MOUSE_BUTTON_LEFT
+		mb.pressed = true
+		mb.ctrl_pressed = ctrl
+		mb.alt_pressed = alt
+		mb.shift_pressed = shift
+		mb.position = at
+		return mb
+	check(PlayerGps.click_kind(click.call(true, true, false), false) == "ping" and PlayerGps.click_kind(click.call(false, false, true), true) == "chat"
+		and PlayerGps.click_kind(click.call(false, false, true), false) == "" and PlayerGps.click_kind(click.call(true, false, false), true) == ""
+		and PlayerGps.click_kind(click.call(false, true, false), true) == "",
+		"Ctrl+Alt+click pings; Shift+click places in the chat only while it is open; Ctrl+click and Alt+click stay theirs")
+	check(PlayerGps.tag(Vector2(12.7, -29.2), "nauvis") == "[gps=12,-30,nauvis]" and PlayerGps.tag(Vector2(3, 4), "") == "[gps=3,4]",
+		"Factorio's gps tag: the tile's whole coordinates and the surface")
+	check(InputMap.has_action("place_ping") and InputMap.has_action("place_in_chat") and FactorioKeys.ACTIONS.get("place-ping") == "place_ping"
+		and FactorioKeys.ACTIONS.get("place-in-chat") == "place_in_chat" and ControlsInfo.name_of("place_ping") == "Ping a map location",
+		"place-ping and place-in-chat are actions (Factorio's controls by those names), for a key to be bound")
+	# In the world: Ctrl+Alt+click on the ground says the place's gps tag in the chat.
+	var player := PlayerInput.new()  # not in the tree: only its clicks
+	player.hud = hud
+	player.has_ground = true
+	player.ground = Vector2(5.5, -6.5)
+	sent()
+	player._mouse_button(click.call(true, true, false))
+	check(sent_one("chat").get("text") == "[gps=5,-7,nauvis]" and sent_one("fast").is_empty(),
+		"Ctrl+Alt+click in the world pings there for everyone (the gps tag in the chat), not a fast transfer: %s" % [sent_one("chat")])
+	var pings: int = m.live_pings().size()
+	m.handle({"t": "chat", "from": "Zenith", "text": "[gps=5,-7,nauvis]"})
+	await get_tree().process_frame
+	check(m.live_pings().size() == pings + 1, "the line coming back pings the map and minimap (as every player's)")
+	# Shift+click with the chat open: the tag goes into the line, nothing is sent.
+	ui.chat.open()
+	await get_tree().process_frame
+	sent()
+	player._mouse_button(click.call(false, false, true))
+	check(ui.chat._input.text == "[gps=5,-7,nauvis]" and sent().is_empty(), "Shift+click with the chat open puts the place in the chat's line: %s" % ui.chat._input.text)
+	ui.chat.close()
+	player.free()
+	# On the map: the place under the mouse.
+	ui.open_map(true)
+	view.centre = Vector2(100, 200)
+	view.following = false
+	await get_tree().process_frame
+	var spot: Vector2 = view.tiles_to_screen(Vector2(110.5, 190.5))
+	sent()
+	check(view.gps_click(click.call(true, true, false, spot)) and sent_one("chat").get("text") == "[gps=110,190,nauvis]",
+		"Ctrl+Alt+click on the map pings the place under the mouse: %s" % [sent_one("chat")])
+	check(not view.gps_click(click.call(false, false, true, spot)), "Shift+click on the map with the chat closed is the map's own")
+	ui.chat.open()
+	check(view.gps_click(click.call(false, false, true, spot)) and ui.chat._input.text == "[gps=110,190,nauvis]",
+		"Shift+click on the map with the chat open puts the place in the chat: %s" % ui.chat._input.text)
+	ui.chat.close()
+	view.following = true
+	ui.open_map(false)
+	await get_tree().process_frame
+	sent()
+	# M2: the other players, in their colours, on the minimap and the map.
+	m.handle({"t": "pl", "me": 1, "u": 77, "l": [[1, "engineer", 1, 0, 55, 255, 77, "nauvis", 1, 0, ""],
+		[2, "friend", 1, 255, 120, 0, 900, "nauvis", 0, 0, ""]]})
+	await get_tree().process_frame
+	var c: Vector2 = mini._drawn_at
+	m.handle({"t": "plp", "si": 1, "l": [[2, roundi((c.x + 3) * 256.0), roundi(c.y * 256.0), 4], [1, 0, 0, 0]]})
+	var others: Array = m.others_on(1)
+	check(others.size() == 1 and others[0][3] == "friend" and others[0][2] == Color8(255, 120, 0) and is_equal_approx(float(others[0][1]), TAU / 4.0)
+		and (others[0][0] as Vector2).distance_to(c + Vector2(3, 0)) < 0.01 and m.others_on(2).is_empty(),
+		"plp: the other players where they are, with the players list's name and colour, not your own; only on their surface: %s" % [others])
+	for i in 3:
+		await get_tree().process_frame
+	check(mini.others_drawn == 1, "the minimap draws the other player: %d" % mini.others_drawn)
+	ui.open_map(true)
+	view.centre = c
+	view.following = false
+	view._redraw = true
+	for i in 3:
+		await get_tree().process_frame
+	check(view.others_drawn == 1, "the map view draws them too, with their name: %d" % view.others_drawn)
+	UiModel.map_players = false
+	check(m.others_on(1).is_empty(), "--map-players=off: only your own character, as before")
+	UiModel.map_players = true
+	m.handle({"t": "plp", "si": 1, "l": []})
+	check(m.others_on(1).is_empty(), "an empty plp: nobody else to draw")
+	view.following = true
+	ui.open_map(false)
+	m.handle({"t": "pl", "me": 0, "u": 0, "l": []})
+	m.map_surfaces = had_surfaces
+	await get_tree().process_frame
+
+
+## QOL M3 and T3: Factorio's pins (pins.gd, pins_hud.gd: Alt+right click in the world and on the map,
+## kept per save, pinned movers asked after, the markers and the arrows at the screen's edge, the list
+## under the minimap and Pin settings) and the spidertron remote's right click, follow, patrol, lines
+## and pins (spider_remote.gd).
+func _pins_spiders(ui, hud) -> void:
+	const Pins := preload("res://scripts/ui/factorio/pins.gd")
+	const PinsHud := preload("res://scripts/ui/factorio/pins_hud.gd")
+	const SpiderRemote := preload("res://scripts/player/spider_remote.gd")
+	const FactorioKeys := preload("res://scripts/player/factorio_keys.gd")
+	var m = ui.model
+	var hp = ui.pins_hud
+	var view = ui.map_view
+	ui.close_all()
+	m.map_si = 0
+	m.set_character_surface(1)
+	var had_path: String = Pins.save_path
+	Pins.save_path = "user://pins-test.cfg"
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(Pins.save_path))
+	var pins = hp.pins
+	# The HUD loads the save the bridge's welcome named (Bridge.save_id) every frame.
+	var had_sid: String = Bridge.save_id
+	Bridge.save_id = "pins-test-a"
+	pins.use_save()
+	sent()
+	check(InputMap.has_action("pin") and FactorioKeys.ACTIONS.get("pin") == "pin" and ControlsInfo.name_of("pin") == "Pin",
+		"pin is an action (Factorio's control by that name), for a key to be bound beside Alt+right click")
+	# The pins: a place and a vehicle (asked after at once); pinning either again takes its pin away.
+	var place: Dictionary = pins.add(Vector2(10.5, -3.5), 1)
+	var car: Dictionary = pins.add(Vector2(40, 2), 1, 777, "car", true, 1.2)
+	var q := sent_one("pin_q")
+	check(pins.list.size() == 2 and bool(place["av"]) and int(place["pd"]) == 16 and str(place["lbl"]) == ""
+		and q.get("l", []).map(func(v): return int(v)) == [777],
+		"a new pin is always visible with Factorio's preview distance 16; a pinned vehicle is asked after at once: %s" % [q])
+	check(pins.toggle(Vector2(10.9, -3.2), 1) == "removed" and pins.list.size() == 1 and pins.toggle(Vector2(10.5, -3.5), 1) == "added"
+		and pins.toggle(Vector2(10.5, -3.5), 2) == "added",
+		"pinning a place again (within a tile) takes its pin away, then pins it again; another surface's place is another pin")
+	pins.remove(int(pins.place_near(Vector2(10.5, -3.5), 2)["i"]))
+	check(pins.toggle(Vector2.ZERO, 1, 777, "car", true) == "removed" and pins.of_unit(777).is_empty(), "the same for a pinned vehicle")
+	car = pins.add(Vector2(40, 2), 1, 777, "car", true, 1.2)
+	pins._on_message({"t": "pinp", "l": [[777, 50 * 256, 6 * 256, 1]], "g": []})
+	check(pins.where(car) == Vector2(50, 6), "pinp: the pinned vehicle's pin is where the bridge says it is now: %s" % [pins.where(car)])
+	pins.edit(int(car["i"]), "  My car ", false, 40)
+	var again := Pins.new()
+	again.use_save("pins-test-a")
+	var kept: Dictionary = again.of_unit(777)
+	check(again.list.size() == 2 and str(kept.get("lbl")) == "My car" and not bool(kept.get("av")) and int(kept.get("pd")) == 40
+		and kept.get("at") == Vector2(50, 6) and bool(kept.get("m")),
+		"pins are kept per save, with their settings: %s" % [kept])
+	again.use_save("pins-test-b")
+	check(again.list.is_empty(), "another save has pins of its own")
+	pins._on_message({"t": "pinp", "l": [], "g": [777]})
+	check(pins.of_unit(777).is_empty() and pins.list.size() == 1, "the bridge says the vehicle is gone: its pin goes")
+	# The list under the minimap: a row per pin, the entity info under it.
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var row: Control = hp._rows.get_child(0) if hp._rows.get_child_count() > 0 else null
+	check(hp.list.visible and hp._rows.get_child_count() == 1 and row != null and (row.get_node("Name") as Label).text == "10, -4",
+		"the list shows the pins, a place by its tile")
+	check(hp.list.get_global_rect().position.y >= ui.side_menu.get_global_rect().end.y - 1.0
+		and ui.entity_info.global_position.y >= hp.list.get_global_rect().end.y - 1.0
+		and hp.list.get_global_rect().end.x >= ui.size.x - 1.0,
+		"the list is right under the minimap (flush right), the entity info under it: %s" % [hp.list.get_global_rect()])
+	# Pin settings: the pencil opens it, Confirm keeps the label, Always visible and the preview distance.
+	(row.get_node("Edit") as Button).pressed.emit()
+	check(hp.dialog.visible and hp._always.button_pressed and int(hp._preview.value) == 16, "the pencil opens Pin settings with the pin's own")
+	hp._label_field.text = "Iron"
+	hp._always.button_pressed = false
+	hp._preview.value = 30
+	(hp.dialog.find_child("Confirm", true, false) as Button).pressed.emit()
+	place = pins.list[0]
+	check(not hp.dialog.visible and str(place["lbl"]) == "Iron" and not bool(place["av"]) and int(place["pd"]) == 30,
+		"Confirm keeps the label, Always visible and the preview distance: %s" % [place])
+	await get_tree().process_frame
+	row = hp._rows.get_child(0)
+	check((row.get_node("Name") as Label).text == "Iron", "the row says the label")
+	pins.edit(int(place["i"]), "Iron", true, 30)
+	# On the map: Alt+right click pins the place under the mouse; its marker is drawn there, an
+	# off-screen one gets an arrow at the edge unless it isn't always visible.
+	ui.open_map(true)
+	view.centre = Vector2(100, 200)
+	view.following = false
+	var had_zoom: float = view.zoom
+	view.zoom = 2.0  # the pin's spot well inside the view whatever an earlier section left
+	await get_tree().process_frame
+	var spot: Vector2 = view.tiles_to_screen(Vector2(101.5, 198.5))
+	var alt_right := InputEventMouseButton.new()
+	alt_right.button_index = MOUSE_BUTTON_RIGHT
+	alt_right.pressed = true
+	alt_right.alt_pressed = true
+	alt_right.position = spot
+	view._gui_input(alt_right)
+	var on_map: Dictionary = pins.place_near(Vector2(101.5, 198.5), 1)
+	check(not on_map.is_empty() and not view.dialog.is_open(), "Alt+right click on the map pins the place (no tag dialog)")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var expect: Vector2 = hp.get_global_transform_with_canvas().affine_inverse() * (view.get_global_transform_with_canvas() * spot)
+	var s: Array = hp.screen_of(Vector2(101.5, 198.5))
+	var hit_of := func(i: int) -> Rect2:
+		for h in hp.hits:
+			if int(h[0]) == i:
+				return h[1]
+		return Rect2()
+	check(not s.is_empty() and (s[0] as Vector2).distance_to(expect) < 0.5 and hp.pin_at(expect + Vector2(0, -Kit.px(20))).get("i") == on_map["i"],
+		"the marker stands on the pin's place on the map, its body above the point: %s vs %s" % [s, expect])
+	var far: Dictionary = pins.add(view.centre + Vector2(100000, 0), 1)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var arrow: Rect2 = hit_of.call(int(far["i"]))
+	check(arrow.has_area() and arrow.get_center().x > hp.size.x * 0.5 + 1.0 and absf(arrow.get_center().y - hp.size.y * 0.5) < 1.0
+		and Rect2(Vector2.ZERO, hp.size).encloses(arrow),
+		"a pin far off to the east gets an arrow at the screen's right edge: %s in %s" % [arrow, hp.size])
+	pins.edit(int(far["i"]), "", false, 16)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(not hit_of.call(int(far["i"])).has_area(), "not always visible: no arrow")
+	check(PinsHud.edge_point(Rect2(0, 0, 1000, 500), Vector2(5000, 250), 50) == Vector2(950, 250)
+		and PinsHud.edge_point(Rect2(0, 0, 1000, 500), Vector2(500, -9000), 50) == Vector2(500, 50),
+		"the arrow stands inside the screen's edge on the line from the middle")
+	view._gui_input(alt_right)
+	check(pins.place_near(Vector2(101.5, 198.5), 1).is_empty(), "Alt+right click there again takes the pin away")
+	pins.remove(int(far["i"]))
+	view.zoom = had_zoom
+	view.following = true
+	ui.open_map(false)
+	await get_tree().process_frame
+	# Over the 3D world: through the camera; a place behind it is only a direction (south: down).
+	var cam := Camera3D.new()
+	add_child(cam)
+	cam.position = Vector3(0, 20, 10)
+	cam.look_at(Vector3.ZERO)
+	cam.make_current()
+	var middle: Array = hp.screen_of(Vector2.ZERO)
+	var behind: Array = hp.screen_of(Vector2(0, 200))
+	check(not middle.is_empty() and bool(middle[1]) and (middle[0] as Vector2).distance_to(hp.size * 0.5) < 2.0
+		and not behind.is_empty() and not bool(behind[1]) and (behind[0] as Vector2).y > hp.size.y,
+		"in the world a pin is where the camera shows it; one behind the camera points the way it is: %s %s" % [middle, behind])
+	cam.queue_free()
+	await get_tree().process_frame
+	# In the world: Alt+right click pins the place under the mouse instead of mining; --pins=off mines.
+	var player := PlayerInput.new()  # not in the tree: only its clicks
+	player.hud = hud
+	player.has_ground = true
+	player.ground = Vector2(3.5, 4.5)
+	var press := alt_right.duplicate() as InputEventMouseButton
+	press.position = Vector2(-1000, -1000)
+	player._mouse_button(press)
+	check(not pins.place_near(Vector2(3.5, 4.5), 1).is_empty() and not player._rmb_down,
+		"Alt+right click in the world pins the place under the mouse, and doesn't mine")
+	player._mouse_button(press)
+	check(pins.place_near(Vector2(3.5, 4.5), 1).is_empty(), "again there takes it away")
+	Pins.on = false
+	player._mouse_button(press)
+	check(pins.place_near(Vector2(3.5, 4.5), 1).is_empty() and player._rmb_down, "--pins=off: Alt+right click mines, as before")
+	Pins.on = true
+	player._rmb_down = false
+	# T3: spd's patrol, follow and colour; the lines in the spidertron's colour.
+	var remote := SpiderRemote.new()
+	remote.selected = [610, 611]
+	remote._on_message({"t": "spd", "l": [[610, [[256, 256], [2560, 256], [2560, 2560]], 2, 0, 0, 0, [255, 0, 0]],
+		[611, {}, 0, 900, 20 * 256, 30 * 256, [0, 0, 255]]]})
+	check(int(remote.patrols.get(610)) == 2 and remote.colors.get(610) == Color8(255, 0, 0) and remote.follows.get(611) == [900, Vector2(20, 30)]
+		and remote.waypoints.get(611) == [], "spd: a patrol's size, what one follows and their colours")
+	var lines: Array = remote.lines(610, Vector2.ZERO)
+	check(lines.size() == 4 and lines[0]["a"] == Vector2.ZERO and lines[0]["b"] == Vector2(1, 1) and lines[2]["b"] == Vector2(10, 10)
+		and lines[3]["a"] == Vector2(10, 10) and lines[3]["b"] == Vector2(10, 1) and (lines[0]["c"] as Color).r > 0.99 and (lines[0]["c"] as Color).b < 0.01,
+		"lines from the spidertron along its waypoints in its colour, the patrol's last back to where its loop starts: %s" % [lines])
+	var follow_lines: Array = remote.lines(611, Vector2(5, 5))
+	check(follow_lines.size() == 1 and follow_lines[0]["b"] == Vector2(20, 30), "a follower's line goes to what it follows")
+	remote._on_message({"t": "spd", "l": [[612, [[256, 256]]]]})
+	check(int(remote.patrols.get(612)) == 0 and not remote.follows.has(612), "an older bridge's spd (two fields) still reads")
+	sent()
+	remote.right(null, Vector2(5, 5), Vector2(5.1, 5))
+	var go := sent_one("spider_go")
+	check(go.get("l", []).map(func(v): return int(v)) == [610, 611] and int(go.get("q", -1)) == 0 and not go.has("f") and not go.has("pk"),
+		"a right click (not a drag) sends the selection there, Factorio's use of the remote: %s" % [go])
+	remote.right(null, Vector2(10, 1.3), Vector2(10, 1.3), true)
+	go = sent_one("spider_go")
+	check(int(go.get("q", 0)) == 1 and int(go.get("pk", 0)) == 2, "Shift+right click on its second waypoint starts a patrol from there: %s" % [go])
+	remote.right(null, Vector2(10, 10), Vector2(10, 10), true)
+	go = sent_one("spider_go")
+	check(int(go.get("q", 0)) == 1 and not go.has("pk"), "on the last waypoint there is nothing to loop: a queued point")
+	remote.right(null, Vector2(3, 3), Vector2(3, 3), false, 900)
+	check(int(sent_one("spider_go").get("f", 0)) == 900, "on a vehicle: they follow it")
+	remote.right(null, Vector2(3, 3), Vector2(3, 3), true, 900)
+	check(not sent_one("spider_go").has("f"), "Shift on a vehicle queues its place instead")
+	remote.right(null, Vector2(3, 3), Vector2(3, 3), false, 610)
+	check(not sent_one("spider_go").has("f"), "one of the selection isn't followed by them")
+	remote.right(null, Vector2(3, 3), Vector2(3, 3), false, 900, Vector2(70, 80))
+	go = sent_one("spider_go")
+	check(int(go.get("x", 0)) == 70 * 256 and int(go.get("y", 0)) == 80 * 256 and not go.has("f"), "on a pin: to the pin's place (2.1.7)")
+	remote.left(null, Vector2(5, 5), Vector2(5, 5), false, 900)
+	check(int(sent_one("spider_go").get("f", 0)) == 900, "a left click on a vehicle has them follow it too")
+	SpiderRemote.orders = false
+	remote.right(null, Vector2(5, 5), Vector2(5, 5))
+	check(sent_one("spider_go").is_empty(), "--spider-orders=off: a right click only takes spidertrons out of the selection")
+	SpiderRemote.orders = true
+	# A right click on a pin's row with the remote held sends the selection there.
+	var stub := PlayerInput.new()
+	stub.cursor_tool = "spidertron"
+	stub.spider_remote.selected = [610]
+	var real_player = ui.player
+	ui.player = stub
+	var target: Dictionary = pins.add(Vector2(-20, 15), 1)
+	sent()
+	var sent_to: bool = hp.send_spiders(int(target["i"]))
+	go = sent_one("spider_go")
+	stub.cursor_tool = ""
+	var without: bool = hp.send_spiders(int(target["i"]))
+	ui.player = real_player
+	check(sent_to and int(go.get("x", 0)) == -20 * 256 and int(go.get("y", 0)) == 15 * 256 and not without,
+		"with the remote held a right click on a pin's row sends the spidertrons to it; without, it doesn't: %s" % [go])
+	stub.free()
+	player.free()
+	for pin in pins.list.duplicate():
+		pins.remove(int(pin["i"]))
+	Bridge.save_id = had_sid
+	pins.use_save()
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(Pins.save_path))
+	Pins.save_path = had_path
+	await get_tree().process_frame
+	sent()
 
 func _minimap_alerts(ui) -> void:
 	var m = ui.model
@@ -439,9 +774,11 @@ func _map(ui) -> void:
 	view.search_field.text = "base"
 	view.refresh_search()
 	check(view.search_panel.visible and view.search_matches().size() == 1 and view.search_matches()[0]["id"] == 3, "Search finds the tag named base")
+	view._ask_search()  # M4: at once (typing waits a moment)
 	view.centre = Vector2(900, 900)
 	(view._search_list.get_child(0) as Button).pressed.emit()
-	check(view.centre == Vector2(5, -2) and not view.search_panel.visible, "a search result centres the map on the tag")
+	check(view.centre == Vector2(5, -2) and view.search_panel.visible, "a search result centres the map on the tag (M4: the list stays)")
+	view.close_search()
 	view.centre = Vector2.ZERO
 	# On the existing tag (id 3 at 5, -2): edit, then delete.
 	view.edit_tag_at(view.tiles_to_screen(Vector2(5, -2)))
@@ -517,6 +854,19 @@ func _map(ui) -> void:
 		["g", 1536, 1536, 1], ["c", 3584, 2048, "iron-gear-wheel"], ["b", 1024, 1024]]})
 	var ov: Array = m.map_overlays.get(Vector2i(0, 0), [])
 	check(ov.size() == 7 and ov[0][0] == "e" and ov[0][1] == 10.0 and ov[3][3] == "Iron", "chart overlays reach the model in tiles")
+	# P3: stop names in Factorio's map colours (utility constants): white, red disabled, blue full.
+	check(MapLayersScript.stop_text_color(["s", 0, 0, "Iron"]) == Color(1, 1, 1) and MapLayersScript.stop_text_color(["s", 0, 0, "Iron", 0]) == Color(1, 1, 1)
+		and MapLayersScript.stop_text_color(["s", 0, 0, "Iron", 1]) == Color(0.9, 0.2, 0.2)
+		and MapLayersScript.stop_text_color(["s", 0, 0, "Iron", 2]) == Color(0.5, 0.5, 0.9),
+		"a stop's name on the map: white, red while disabled, blue while full")
+	# G1: rail signals in the chart's signal colours; a chain signal by its chain state (red when closed by circuit).
+	var sig_cols := []
+	for r in [["g", 0, 0, 0], ["g", 0, 0, 1], ["g", 0, 0, 2], ["g", 0, 0, 3], ["g", 0, 0, 0, 2], ["g", 0, 0, 1, 2], ["g", 0, 0, 0, 3],
+			["g", 0, 0, 1, 1], ["g", 0, 0, 2, 2], ["g", 0, 0, 3, 1]]:
+		sig_cols.append(MapLayersScript.signal_color(r))
+	check(sig_cols == [Color(0, 1, 0), Color(1, 0, 0), Color(1, 1, 0), Color(1, 0, 0), Color(0, 0, 1), Color(0, 0, 1), Color(1, 0, 0),
+		Color(0, 1, 0), Color(1, 1, 0), Color(1, 0, 0)],
+		"signals: open green, closed red, reserved yellow, closed by the circuit red; a chain signal partially open blue, none open red, all open green, circuit-closed red: %s" % [sig_cols])
 	key(KEY_M)
 	await get_tree().process_frame
 	view.centre = Vector2(10, 10)
@@ -675,6 +1025,7 @@ func _map(ui) -> void:
 			check(int(opened.get("u", 0)) == 42 and int(opened.get("rv", 0)) == 1 and int(opened.get("x", 0)) == 5 * 256 + 100,
 				"the picked building is opened from afar (rv), for the radar and roboport coverage rule: %s" % [opened])
 	view.dialog.close()
+	await _map_train_paths(ui, view, m)
 	key(KEY_ESCAPE)
 	await get_tree().process_frame
 	check(m.map_si == 0 and cache.is_charted(Vector2i(1, -2)) and cache._stash.has(3),
@@ -944,20 +1295,20 @@ func _menus() -> void:
 	await get_tree().process_frame
 	check(not (find.call("graphics-ssao") as CheckBox).disabled and Settings.look_overrides("ssao") == "", "and back under Zenith's own look")
 	check(Settings.resolution_choices(Vector2i(2560, 1440), false)[0][0] == "%d × %d (default)" % [Settings.default_window_size().x, Settings.default_window_size().y]
-		and Settings.resolution_choices(Vector2i(2560, 1440), true)[0][0] == "2560 × 1440 (default)"
-		and Settings.default_window_size() == Vector2i(1600, 900), "Resolution's default names the window's own size windowed (project.godot's 1600 × 900), the monitor's in full screen")
+		and Settings.resolution_choices(Vector2i(2560, 1440), true) == [["2560 × 1440", "2560x1440"]]
+		and Settings.default_window_size() == Vector2i(1600, 900), "Resolution's default names the window's own size windowed (project.godot's 1600 × 900); full screen is the monitor's own")
 	# The Resolution row's list and note follow the window mode.
 	var res_box := find.call("graphics-resolution") as OptionButton
-	check(Settings.get_value("graphics", "window_mode") == "borderless" and res_box.get_item_text(0).ends_with("(default)")
-		and _tip_has(res_box, "scaled"),
-		"in full screen it scales to the monitor, and the row's tooltip says so")
+	check(Settings.get_value("graphics", "window_mode") == "borderless" and res_box.item_count == 1 and res_box.disabled
+		and _tip_has(res_box, "monitor's resolution"),
+		"in full screen it is the monitor's own, greyed, and the row's tooltip says so")
 	var mode_box := find.call("graphics-window_mode") as OptionButton
 	mode_box.select(0)
 	mode_box.item_selected.emit(0)
 	await get_tree().process_frame
 	res_box = find.call("graphics-resolution") as OptionButton
-	check(res_box.get_item_text(0).begins_with("1600") and res_box.get_item_text(0).ends_with("(default)") and _tip_has(res_box, "Window size"),
-		"windowed, Resolution is the window's size")
+	check(res_box.get_item_text(0).begins_with("1600") and res_box.get_item_text(0).ends_with("(default)") and _tip_has(res_box, "Window size")
+		and not res_box.disabled, "windowed, Resolution is the window's size")
 	mode_box = find.call("graphics-window_mode") as OptionButton
 	mode_box.select(1)
 	mode_box.item_selected.emit(1)
@@ -1336,7 +1687,7 @@ func _menus() -> void:
 	DirAccess.make_dir_recursive_absolute(ini_file.get_base_dir())
 	var ini_out := FileAccess.open(ini_file, FileAccess.WRITE)
 	ini_out.store_string(char(10).join(["; version=13", "[controls]", "; toggle-driving=RETURN", "toggle-driving=TAB",
-		"pipette=mouse-button-3", "connect-train=J", "[sound]"]))
+		"pipette=mouse-button-3", "zoom-out=J", "[sound]"]))
 	ini_out.close()
 	fk.test_config = ini_file
 	Settings.bind_slot("enter_vehicle", 0, KEY_G)
@@ -1348,7 +1699,7 @@ func _menus() -> void:
 		if str(t).contains("Read from:"):
 			said = str(t)
 	check(Settings.keys_for("enter_vehicle")[0] == KEY_TAB and said.contains("Enter/leave vehicle: Tab") and said.contains("Pipette tool: Middle-click (a mouse button")
-		and said.contains("connect-train: J (Zenith has no key") and said.contains(ini_file) and w.find_child("Message", true, false) != null,
+		and said.contains("zoom-out: J (Zenith has no key") and said.contains(ini_file) and w.find_child("Message", true, false) != null,
 		"#26: the copy takes Factorio's TAB over Zenith's saved G and says what it copied, skipped and read: %s" % said)
 	# A config.ini with nothing changed in Factorio: its "; " default lines are the keys, and the copy says so.
 	(w.find_child("Message", true, false) as Node).free()
@@ -1486,6 +1837,7 @@ func _menus() -> void:
 	_user_data_layout()
 	await _addons_and_packs_out_of_settings()
 	await _graphics_settings_layout()
+	await _settings_tabs_layout()
 	await _view_distance_limits()
 
 
@@ -1496,6 +1848,9 @@ func _tip_has(c: Control, word: String) -> bool:
 func _graphics_settings_layout() -> void:
 	var prev_override: int = SettingsWindow.old_graphics_layout_override
 	SettingsWindow.old_graphics_layout_override = 0
+	# Sound on its old single-column page: the narrow pane the Graphics pane is measured against.
+	var prev_settings_layout: int = SettingsWindow.old_settings_layout_override
+	SettingsWindow.old_settings_layout_override = 1
 	var w: Node = SettingsWindow.new()
 	add_child(w)
 	await get_tree().process_frame
@@ -1652,6 +2007,117 @@ func _graphics_settings_layout() -> void:
 	check(opened_ok and persisted_ok and closed_ok and cache_changed,
 		"graphics layout: More buttons toggle and persist across rebuilds, chunk_disk_cache updates Setting (%s %s %s %s, buttons %s/%s)" % [
 			opened_ok, persisted_ok, closed_ok, cache_changed, dist_btn.text, perf_btn.text])
+
+	var PlumeStyleScript: GDScript = load("res://scripts/fx/plume_style.gd")
+	var base_smoke_keys := ["smoke_plumes", "smoke_amount", "smoke_rise_speed", "smoke_distance"]
+	var extra_fx_keys := ["vehicle_exhaust", "smog_particles"]
+	var row_vis := func(k: String) -> bool:
+		var ctrl := w.find_child("graphics-" + k, true, false) as Control
+		return ctrl != null and ctrl.is_visible_in_tree()
+	PlumeStyleScript.clear("grim-industrial")
+	w._refresh_look_overrides()
+	await get_tree().process_frame
+	var base_shown := true
+	for k in base_smoke_keys:
+		base_shown = base_shown and bool(row_vis.call(k))
+	for k in extra_fx_keys:
+		base_shown = base_shown and bool(row_vis.call(k))
+	check(base_shown, "graphics layout: World & Atmosphere shows base smoke, vehicle exhaust, and smog particle controls")
+
+	var shot_dir := OS.get_environment("ZENITH_SETTINGS_SHOT_DIR")
+	if shot_dir != "" and DisplayServer.get_name() != "headless":
+		DisplayServer.window_set_size(Vector2i(1920, 1080))
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await RenderingServer.frame_post_draw
+		get_viewport().get_texture().get_image().save_png(shot_dir.path_join("verify_settings_base.png"))
+
+	PlumeStyleScript.set_plumes("grim-industrial", {"enabled": true})
+	w._refresh_look_overrides()
+	await get_tree().process_frame
+	var addon_hides := true
+	for k in base_smoke_keys:
+		addon_hides = addon_hides and not bool(row_vis.call(k))
+	for k in extra_fx_keys:
+		addon_hides = addon_hides and bool(row_vis.call(k))
+	check(addon_hides, "graphics layout: fx add-on hides base smoke rows while keeping vehicle exhaust & smog particles")
+
+	if shot_dir != "" and DisplayServer.get_name() != "headless":
+		if w.find_child("GraphicsShadersSectionBreak", true, false) == null and w._pane != null:
+			var pane := w._pane as VBoxContainer
+			var hb := HBoxContainer.new()
+			hb.name = "GraphicsShadersSectionBreak"
+			hb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			var s1 := HSeparator.new()
+			s1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			s1.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			var bl := Label.new()
+			bl.text = "Shaders settings"
+			bl.add_theme_font_size_override("font_size", Kit.px(14))
+			bl.add_theme_color_override("font_color", Color(0.95, 0.80, 0.42))
+			var s2 := HSeparator.new()
+			s2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			s2.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+			hb.add_child(s1)
+			hb.add_child(bl)
+			hb.add_child(s2)
+			pane.add_child(hb)
+			var sc := HBoxContainer.new()
+			sc.name = "GraphicsShaderColumns"
+			sc.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			sc.add_theme_constant_override("separation", Kit.px(10))
+			pane.add_child(sc)
+			var rcols: Array[VBoxContainer] = []
+			var ch := [0, 0, 0]
+			for ci in 3:
+				var col := VBoxContainer.new()
+				col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				col.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+				col.add_theme_constant_override("separation", Kit.px(10))
+				sc.add_child(col)
+				rcols.append(col)
+			var sample_vals := {"clouds": 0.6, "haze": 0.4, "sa": true, "sb": true, "sc": true, "sd": 1.05, "se": 1.1, "sf": 1.0, "sg": 220, "ssao": true, "ember": 0.75, "grime": 1.1}
+			var sample_groups := [
+				{"name": "Building Smoke", "defs": [
+					{"id": "sa", "type": "bool", "label": "Smoke: Furnaces & boilers"},
+					{"id": "sb", "type": "bool", "label": "Smoke: Steam engines"},
+					{"id": "sc", "type": "bool", "label": "Smoke: Mining drills"},
+					{"id": "sd", "type": "number", "label": "Plume height", "min": 0.5, "max": 2.0, "step": 0.05},
+					{"id": "se", "type": "number", "label": "Plume width", "min": 0.5, "max": 2.0, "step": 0.05},
+					{"id": "sf", "type": "number", "label": "Smoke rise speed", "min": 0.3, "max": 2.0, "step": 0.05},
+					{"id": "sg", "type": "number", "label": "Smoke draw distance", "min": 40, "max": 320, "step": 10},
+				]},
+				{"name": "Atmosphere", "defs": [
+					{"id": "clouds", "type": "number", "label": "Clouds", "min": 0.0, "max": 1.0, "step": 0.05},
+					{"id": "haze", "type": "number", "label": "Haze", "min": 0.0, "max": 1.0, "step": 0.05},
+				]},
+				{"name": "Lighting", "defs": [
+					{"id": "ssao", "type": "bool", "label": "Ambient occlusion"},
+					{"id": "ember", "type": "number", "label": "Ember glow", "min": 0.0, "max": 1.0, "step": 0.05},
+				]},
+				{"name": "Grade", "defs": [
+					{"id": "grime", "type": "number", "label": "Grime & contrast", "min": 0.5, "max": 1.5, "step": 0.05},
+				]},
+			]
+			var api_obj := _SettingsShotApi.new()
+			api_obj.settings = _SettingsShotHolder.new(sample_vals)
+			for g: Dictionary in sample_groups:
+				var best := 0
+				for ci in range(1, 3):
+					if ch[ci] < ch[best]:
+						best = ci
+				w._build_shader_card(rcols[best], "grim-industrial", "Grim Industrial", api_obj, g)
+				ch[best] += 3 + (g["defs"] as Array).size()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		w._scroll.scroll_vertical = 260
+		await get_tree().process_frame
+		await RenderingServer.frame_post_draw
+		get_viewport().get_texture().get_image().save_png(shot_dir.path_join("verify_settings_grim.png"))
+
+	PlumeStyleScript.clear("grim-industrial")
+	w._refresh_look_overrides()
+	await get_tree().process_frame
 	w.queue_free()
 	await get_tree().process_frame
 
@@ -1666,7 +2132,102 @@ func _graphics_settings_layout() -> void:
 		"graphics layout: old layout fallback restores single-column General/Advanced view")
 	legacy_w.queue_free()
 	SettingsWindow.old_graphics_layout_override = prev_override
+	SettingsWindow.old_settings_layout_override = prev_settings_layout
 	await get_tree().process_frame
+
+
+## The owner: the other tabs "restructured the same way we did the graphics menu". Every tab but
+## Graphics builds in both layouts (--settings-layout=old the single column), the card layout in
+## columns of category cards on the wide pane, and every control the old page had (by its
+## section-key name) is on the new one, More drawers included.
+func _settings_tabs_layout() -> void:
+	var prev_layout: int = SettingsWindow.old_settings_layout_override
+	SettingsWindow.old_settings_layout_override = -1
+	check(not SettingsWindow.use_old_settings_layout(), "settings layout: the card layout by default (no --settings-layout=old)")
+	var fake := GDScript.new()
+	fake.source_code = "extends RefCounted\nfunc is_open() -> bool:\n\treturn true\nfunc run(_t, cmd: String) -> String:\n\tif cmd.contains(\"table_to_json\"):\n\t\treturn \"{}\"\n\treturn \"\"\n"
+	fake.reload()
+	var tabs: Array = SettingsWindow.TABS.filter(func(t: String) -> bool: return t != "Graphics")
+	var names: Array = [{}, {}]  # [old, new]: tab -> {control name: true}
+	for layout in 2:
+		SettingsWindow.old_settings_layout_override = 1 if layout == 0 else 0
+		var w: Node = SettingsWindow.new()
+		w.rcon = fake.new()
+		add_child(w)
+		await get_tree().process_frame
+		for tab: String in tabs:
+			w.open_tab(tab)
+			for _i in 3:
+				await get_tree().process_frame
+			var pane: Control = w._pane
+			(names[layout] as Dictionary)[tab] = _setting_control_names(pane)
+			var cols := pane.find_child(tab.capitalize().replace(" ", "") + "Columns", true, false)
+			var cards := pane.find_children("graphics-cat-*", "", true, false).size()
+			var width: float = w._pane_frame.custom_minimum_size.x
+			if layout == 0:
+				check(w.current_tab() == tab and cols == null and cards == 0 and width <= Kit.px(SettingsWindow.DEFAULT_PANE_SIZE.x) + 1.0,
+					"settings layout: %s builds its old single-column page with --settings-layout=old (%d cards, pane %.0f)" % [tab, cards, width])
+			else:
+				check(w.current_tab() == tab and cols is HBoxContainer and (cols as HBoxContainer).get_child_count() >= 2 and cards >= 2
+					and width > Kit.px(SettingsWindow.DEFAULT_PANE_SIZE.x) + 1.0,
+					"settings layout: %s builds in columns of category cards on the wide pane (%d columns, %d cards, pane %.0f)" % [
+						tab, (cols as HBoxContainer).get_child_count() if cols is HBoxContainer else 0, cards, width])
+		if layout == 1:
+			# A card's More drawer opens, keeps open across a rebuild, and closes.
+			w.open_tab("Interface")
+			await get_tree().process_frame
+			var more := w.find_child("graphics-more-interface-interaction", true, false) as Button
+			var wrap := w.find_child("graphics-advanced-interface-interaction", true, false) as Control
+			var shut := more != null and wrap != null and not wrap.visible and more.text.begins_with("More (")
+			if more != null:
+				more.button_pressed = true
+			var opened := wrap != null and wrap.visible and more.text == "Less"
+			w.open_tab("Interface")
+			await get_tree().process_frame
+			more = w.find_child("graphics-more-interface-interaction", true, false) as Button
+			wrap = w.find_child("graphics-advanced-interface-interaction", true, false) as Control
+			var kept := more != null and wrap != null and wrap.visible
+			if more != null:
+				more.button_pressed = false
+			var closed := wrap != null and not wrap.visible
+			# A setting in a More drawer still sets its key.
+			var pipette := w.find_child("interface-quick_pipette", true, false) as CheckBox
+			var was: Variant = Settings.get_value("interface", "quick_pipette")
+			var had: bool = Settings.has_value("interface", "quick_pipette")
+			var sets := false
+			if pipette != null:
+				pipette.button_pressed = not bool(was)
+				sets = bool(Settings.get_value("interface", "quick_pipette")) != bool(was)
+				pipette.set_pressed_no_signal(bool(was))
+				Settings.set_value("interface", "quick_pipette", was, false)
+				if not had:
+					Settings.reset_value("interface", "quick_pipette")
+			check(shut and opened and kept and closed and sets,
+				"settings layout: Interaction's More opens, stays open across a rebuild, closes, and its setting saves (%s %s %s %s %s)" % [shut, opened, kept, closed, sets])
+		w.queue_free()
+		await get_tree().process_frame
+	for tab: String in tabs:
+		var old_names: Dictionary = (names[0] as Dictionary)[tab]
+		var new_names: Dictionary = (names[1] as Dictionary)[tab]
+		var missing: Array = old_names.keys().filter(func(n: String) -> bool: return not new_names.has(n))
+		check(not old_names.is_empty() and missing.is_empty(),
+			"settings layout: every control of the old %s page is on the new one (%d old, %d new; missing %s)" % [tab, old_names.size(), new_names.size(), missing])
+	check(((names[1] as Dictionary)["Mod settings"] as Dictionary).keys().filter(func(n: String) -> bool: return n.begins_with("mod-")).size() == SettingsWindow.MOD_SETTINGS.size(),
+		"settings layout: every runtime-global setting of the bridge is in a Mod settings card")
+	SettingsWindow.old_settings_layout_override = prev_layout
+	await get_tree().process_frame
+
+
+## The named setting controls under a settings pane (buttons, sliders, spin boxes, text boxes; a
+## setting's control is named <section>-<key>), engine-named parts left out.
+func _setting_control_names(root: Node) -> Dictionary:
+	var out := {}
+	for n: Node in root.find_children("*", "Control", true, false):
+		var nm := str(n.name)
+		if nm.begins_with("@") or not (n is BaseButton or n is Range or n is LineEdit):
+			continue
+		out[nm] = true
+	return out
 
 
 func _view_distance_limits() -> void:
@@ -2245,3 +2806,251 @@ func _perf_test() -> void:
 
 
 ## Plays the windows the way a player would.
+
+
+## O3: the map view draws the open locomotive's train path and, hovering a train stop, the paths of
+## the trains heading there (FFF-403); the minimap the open train's too; `--train-paths=off` none.
+func _map_train_paths(ui, view, m) -> void:
+	const MapViewScript := preload("res://scripts/ui/factorio/map_view.gd")
+	var old_train: Callable = view.open_train
+	var old_name: Callable = view.proto_name
+	var train_seven := func() -> int: return 7
+	var was_ready: bool = Bridge.world_ready
+	Bridge.world_ready = true  # the asks wait for the world, as the map's others do
+	view.open_train = train_seven
+	ui.minimap.open_train = train_seven
+	m._train_path_asked = -1000000
+	sent()
+	view._ask_train_paths()
+	var ask := sent_one("train_path")
+	check(int(ask.get("id", 0)) == 7 and not ask.has("u"), "O3: a map open with a locomotive's window asks for its train's path: %s" % [ask])
+	var si: int = m.shown_surface()
+	m.handle({"t": "tpath", "id": 7, "u": 0, "si": si, "l": [[7, 0, 0, 10 * 256, 0, 10 * 256, 10 * 256]]})
+	var shown: Array = m.shown_train_paths(7, 0)
+	var first_path: PackedVector2Array = shown[0] if shown.size() == 1 else PackedVector2Array()
+	check(first_path == PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(10, 10)]),
+		"O3: tpath's points arrive in tiles")
+	check(m.shown_train_paths(8, 0).is_empty(), "O3: another train's window: not that path")
+	view.centre = Vector2(5, 5)
+	view.following = false
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(view.paths_drawn == 1 and ui.minimap.paths_drawn == 1, "O3: the map view and the minimap draw the path: %d %d" % [view.paths_drawn, ui.minimap.paths_drawn])
+	# A hovered train stop: the paths of the trains heading there.
+	view.proto_name = func(_id: int) -> String: return "train-stop"
+	view._hover_q = 991
+	view._on_picked(991, 55, 3, Vector2i(5 * 256, 6 * 256))
+	check(view.hover_stop == 55, "O3: the hovered building is a train stop")
+	m._stop_paths_asked = -1000000
+	sent()
+	view._ask_train_paths()
+	var stop_ask := sent_one("train_path")
+	check(int(stop_ask.get("u", 0)) == 55 and stop_ask.get("x") == 5 * 256 and stop_ask.get("y") == 6 * 256,
+		"O3: and asks for the paths of the trains heading there, where it stands: %s" % [stop_ask])
+	m.handle({"t": "tpath", "id": 0, "u": 55, "si": si, "l": [[3, 0, 256, 2560, 256], [4, 0, 512, 2560, 512]]})
+	check(m.shown_train_paths(7, 55).size() == 3 and m.shown_train_paths(0, 55).size() == 2, "O3: the stop's incoming trains' paths with the open train's")
+	view.proto_name = old_name
+	view.hover_stop = 0
+	MapViewScript.train_paths_on = false
+	sent()
+	view._ask_train_paths()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(sent_one("train_path").is_empty() and view.paths_drawn == 0, "--train-paths=off: no path asked for or drawn on the map")
+	MapViewScript.train_paths_on = true
+	Bridge.world_ready = was_ready
+	view.open_train = old_train
+	ui.minimap.open_train = old_train
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(ui.minimap.paths_drawn == 0, "O3: no locomotive window: no path on the minimap")
+
+
+## QOL-GAPS M4, M5, M6: the map search (`msearch`: recipe production, resources, tags and train stops, each
+## highlighted; a tag on the found machines merged into their row; the list stays open, a result picked turns
+## teal), a tag dragged (`tag_move`, the map staying put), the next / previous surface keys (Down / Up) and the
+## title bar's back / forward (Alt+Left / Alt+Right, mouse buttons 4 / 5) through the places the map jumped to.
+func _map_search_browse(ui) -> void:
+	const MapSearchScript := preload("res://scripts/ui/factorio/map_search.gd")
+	const MapViewScript := preload("res://scripts/ui/factorio/map_view.gd")
+	var m = ui.model
+	var view = ui.map_view
+	var frame = ui.remote_frame
+	ui.close_all()
+	m.map_si = 0
+	m.set_character_surface(1)
+	if not ui.map_open():
+		ui.open_map(true)
+	await get_tree().process_frame
+	var had_surfaces: Array = m.map_surfaces
+	var had_tags: Array = m.map_tags
+	m.map_surfaces = [{"si": 1, "name": "nauvis", "planet": "nauvis", "platform": "", "pf": 0},
+		{"si": 3, "name": "vulcanus", "planet": "vulcanus", "platform": "", "pf": 0},
+		{"si": 5, "name": "platform-1", "planet": "", "platform": "Alpha", "pf": 1}]
+	m.map_surfaces_changed.emit()
+	m.map_tags = [{"id": 11, "position": Vector2(10.5, 10.5), "text": "Gears", "icon_type": "item", "icon_name": "iron-gear-wheel"},
+		{"id": 12, "position": Vector2(-40, 30), "text": "iron mine", "icon_type": "", "icon_name": ""}]
+	view.following = false
+	view.centre = Vector2.ZERO
+	view.zoom = 2.0
+	view.settings.set_value("map/show_tags", true)
+	sent()
+	check(MapSearchScript.on and MapViewScript.move_tag_on and MapViewScript.browse_on, "M4, M5, M6 are on by default")
+
+	# M4: the text goes to the bridge with the names it holds in the player's language; the tags are matched at once.
+	view.toggle_search()
+	view.search_field.text = "Iron"
+	view._ask_search()
+	var ask := sent_one("msearch")
+	check(ask.get("s") == "iron" and ask.get("n") is Array and not ask.has("si") and view.search.searching,
+		"M4: the search sends its text (lower case) and the prototype names holding it, on the shown surface: %s" % [ask])
+	check(view.search.results.size() == 2 and view.search.results.all(func(r: Dictionary) -> bool: return r["kind"] == "tag"),
+		"M4: the tags matching are listed before the bridge answers: %s" % [view.search.results.map(func(r: Dictionary) -> String: return r["label"])])
+	m.handle({"t": "msearch", "q": int(ask.get("q", 0)) - 1, "si": 1, "p": [], "res": [], "st": []})
+	check(view.search.searching, "M4: an earlier search's answer is ignored")
+	m.handle({"t": "msearch", "q": int(ask.get("q", 0)), "si": 1,
+		"p": [["iron-gear-wheel", 3712, 2688, 3, [21, 21, 3, 29, 21, 3, 37, 21, 3]], ["iron-plate", 7680, 7680, 1, [60, 60, 2]]],
+		"res": [["iron-ore", 13312, 13312, 9, [6, 6, 1, 7, 6, 2]]],
+		"st": [["Iron drop", 10240, -5120]]})
+	var kinds: Array = view.search.results.map(func(r: Dictionary) -> String: return r["kind"])
+	var labels: Array = view.search.results.map(func(r: Dictionary) -> String: return r["label"])
+	check(kinds == ["p", "p", "res", "tag", "st"] and labels[0] == "Gears" and labels[3] == "iron mine" and labels[4] == "Iron drop",
+		"M4: production, resources, tags, then train stops last; the Gears tag on the gear machines is their row: %s %s" % [kinds, labels])
+	check(view.search.results[0]["n"] == 3 and (view.search.results[0]["boxes"] as PackedVector3Array)[1] == Vector3(14.5, 10.5, 3)
+		and view.search.results[0]["at"] == Vector2(14.5, 10.5) and MapSearchScript.row_text(view.search.results[0]).contains("3"),
+		"M4: a production row: its machines (middles, widths) and how many: %s" % [view.search.results[0]])
+	check((view.search.results[2]["cells"] as Array).size() == 2 and (view.search.results[2]["edges"] as PackedVector2Array).size() == 2 * 8,
+		"M4: a patch's cells (8 tiles) and its outline round them: %s" % [view.search.results[2]["edges"]])
+	check(view._search_list.get_child_count() == 5 and view._search_list.get_child(0) is Button, "M4: a row per result")
+	view.zoom = MapViewScript.MIN_ZOOM  # all of them in the test's small window
+	view.queue_redraw()
+	await get_tree().process_frame
+	check(view.search_drawn == 8, "M4: each machine, each cell run, the stop and the tag highlighted on the map: %d" % view.search_drawn)
+	view.zoom = 2.0
+	view.pick_result(2)
+	check(view.centre == Vector2(52, 52) and view.search.selected == 2 and view.search_panel.visible
+		and (view._search_list.get_child(2) as Button).theme_type_variation == "FListItemSelected",
+		"M4: a result clicked: the map looks at it, it is the teal one, the list stays")
+	view.centre = Vector2.ZERO
+	m.map_tags.append({"id": 13, "position": Vector2(1, 1), "text": "iron belt", "icon_type": "", "icon_name": ""})
+	m.tags_changed.emit()
+	check(view.search.results.size() == 6 and view.search.results[3]["label"] == "iron belt",
+		"M4: the tags changing list the search again, the bridge's answer kept: %s" % [view.search.results.map(func(r: Dictionary) -> String: return r["label"])])
+	m.map_tags.pop_back()
+	check(view.escape() and not view.search_panel.visible and view.search.results.is_empty(), "M4: Esc closes the search and its highlights")
+	view.queue_redraw()
+	await get_tree().process_frame
+	check(view.search_drawn == 0, "M4: nothing highlighted once closed")
+	key(KEY_F, false, true)
+	await get_tree().process_frame
+	check(view.search_panel.visible and view.search_field.has_focus(), "M4: Ctrl+F in the remote view opens the map's search")
+	view.close_search()
+
+	# M5: a left drag that starts on a tag moves the tag (tag_move), not the map; a click still opens it.
+	sent()
+	var from: Vector2 = view.tiles_to_screen(Vector2(-40, 30))
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_LEFT
+	press.pressed = true
+	press.position = from
+	view._gui_input(press)
+	for step in 3:
+		var motion := InputEventMouseMotion.new()
+		motion.button_mask = MOUSE_BUTTON_MASK_LEFT
+		motion.position = from + Vector2(20, 10) * (step + 1)
+		motion.relative = Vector2(20, 10)
+		view._gui_input(motion)
+	var release := press.duplicate() as InputEventMouseButton
+	release.pressed = false
+	release.position = from + Vector2(60, 30)
+	view._gui_input(release)
+	var moved := sent_one("tag_move")
+	var to: Vector2 = view.screen_to_tiles(from + Vector2(60, 30))
+	check(int(moved.get("id", 0)) == 12 and absf(float(moved.get("x", 0)) / 256.0 - to.x) < 0.1 and absf(float(moved.get("y", 0)) / 256.0 - to.y) < 0.1
+		and view.centre == Vector2.ZERO and not view.dialog.is_open(),
+		"M5: a tag dragged goes where it was let go (tag_move), the map stays, no dialog: %s" % [moved])
+	check((m.map_tags[1]["position"] as Vector2).distance_to(to) < 0.1, "M5: it is drawn there until the bridge's tags come")
+	MapViewScript.move_tag_on = false
+	sent()
+	var press_again := press.duplicate() as InputEventMouseButton
+	press_again.position = view.tiles_to_screen(m.map_tags[1]["position"])
+	view._gui_input(press_again)
+	var pan := InputEventMouseMotion.new()
+	pan.button_mask = MOUSE_BUTTON_MASK_LEFT
+	pan.position = press_again.position + Vector2(40, 0)
+	pan.relative = Vector2(40, 0)
+	view._gui_input(pan)
+	var release_again := press_again.duplicate() as InputEventMouseButton
+	release_again.pressed = false
+	release_again.position = pan.position
+	view._gui_input(release_again)
+	check(sent_one("tag_move").is_empty() and view.centre != Vector2.ZERO, "--move-tag=off: a drag from a tag moves the map, as before")
+	MapViewScript.move_tag_on = true
+	view.centre = Vector2.ZERO
+
+	# M6: Down / Up pick the next / previous surface of the Surfaces panel (round at the ends).
+	check(view.surface_order() == [1, 3, 5] and view._browse_key(KEY_DOWN) and view._browse_key(KEY_UP) and not view._browse_key(KEY_S),
+		"M6: the surfaces in the panel's order; Down and Up are the surface keys, so they don't move the map")
+	view.history.entries.clear()
+	view.history.at = -1
+	view.history.push(view.place())
+	view.centre = Vector2(100, 50)
+	key(KEY_DOWN)
+	await get_tree().process_frame
+	check(m.map_si == 3, "M6: Down shows the next surface (Vulcanus)")
+	view._pad_q = -1
+	view.centre = Vector2(7, 8)
+	view.zoom = 4.0
+	key(KEY_UP)
+	await get_tree().process_frame
+	key(KEY_UP)
+	await get_tree().process_frame
+	check(m.map_si == 5, "M6: Up the previous, round from the first to the last (the platform)")
+	key(KEY_DOWN)
+	await get_tree().process_frame
+	check(m.map_si == 0 and view.history.entries.size() == 5, "M6: and Down round to the first (the character's): %d places" % view.history.entries.size())
+	# Back and forward: the title bar's arrows, Alt+Left / Alt+Right, the mouse's buttons 4 and 5.
+	frame._process(0.0)
+	var back := frame.title_bar.find_child("Back", true, false) as Button
+	var forward := frame.title_bar.find_child("Forward", true, false) as Button
+	check(not back.disabled and forward.disabled, "M6: back is on after a jump, forward greyed")
+	back.pressed.emit()
+	check(m.map_si == 5, "M6: back goes to the surface shown before")
+	back.pressed.emit()
+	back.pressed.emit()
+	check(m.map_si == 3 and view.centre == Vector2(7, 8) and view.zoom == 4.0, "M6: back again to Vulcanus, where the view was left there and its zoom")
+	back.pressed.emit()
+	check(m.map_si == 0 and view.centre == Vector2(100, 50) and view.zoom == 2.0, "M6: and to the start, where the map had been moved")
+	frame._process(0.0)
+	check(back.disabled and not forward.disabled, "M6: nothing further back: back greyed, forward on")
+	var alt_right := InputEventKey.new()
+	alt_right.physical_keycode = KEY_RIGHT
+	alt_right.keycode = KEY_RIGHT
+	alt_right.alt_pressed = true
+	alt_right.pressed = true
+	get_viewport().push_input(alt_right)
+	await get_tree().process_frame
+	check(m.map_si == 3 and view.centre == Vector2(7, 8), "M6: Alt+Right goes forward")
+	var x1 := InputEventMouseButton.new()
+	x1.button_index = MOUSE_BUTTON_XBUTTON1
+	x1.pressed = true
+	view._gui_input(x1)
+	check(m.map_si == 0, "M6: the mouse's back button goes back")
+	view.show_surface(5)
+	check(not view.can_browse(1) and view.can_browse(-1), "M6: a new jump drops what was ahead")
+	MapViewScript.browse_on = false
+	frame._process(0.0)
+	sent()
+	key(KEY_DOWN)
+	await get_tree().process_frame
+	check(m.map_si == 5 and not view.browse(-1), "--remote-browse=off: no surface keys, no back")
+	MapViewScript.browse_on = true
+
+	view.show_surface(0)
+	m.map_surfaces = had_surfaces
+	m.map_surfaces_changed.emit()
+	m.map_tags = had_tags
+	m.tags_changed.emit()
+	ui.open_map(false)
+	await get_tree().process_frame
+	sent()

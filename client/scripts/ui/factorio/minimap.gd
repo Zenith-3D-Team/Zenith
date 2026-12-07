@@ -18,6 +18,7 @@ const MapCache := preload("res://scripts/ui/factorio/map_cache.gd")
 const UiSettings := preload("res://scripts/ui/ui_settings.gd")
 const MapLayers := preload("res://scripts/ui/factorio/map_layers.gd")
 const Controls := preload("res://scripts/player/controls.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## Seconds between asking again for the same area (charts are snapshots).
 const REFRESH := 4.0
@@ -59,6 +60,15 @@ var alerts = null:
 			a.shown_changed.connect(_queue)
 ## The alerts drawn last, [[kind, screen point], ...] (tests).
 var alerts_placed: Array = []
+## How many other players the last draw showed (tests).
+var others_drawn := 0
+## O3: the open locomotive's train path, as on the map view (`--train-paths=map`: the map view
+## only, `off`: neither). `open_train` (factorio_ui.gd) returns the open window's train id, 0 none.
+static var train_paths_on := Switches.value("--train-paths", "on") == "on"
+var open_train: Callable = Callable()
+var _path_train := 0
+## How many train paths the last draw showed (tests).
+var paths_drawn := 0
 var _blink_was := false
 
 
@@ -86,7 +96,9 @@ func _ready() -> void:
 	cache.updated.connect(_queue)
 	model.tags_changed.connect(_queue)
 	model.pinged.connect(_queue)
+	model.others_moved.connect(_queue)
 	model.map_trains_changed.connect(_queue)
+	model.train_paths_changed.connect(_queue)
 	model.territories_changed.connect(_queue)
 	model.roboports_changed.connect(_queue)
 	settings.changed.connect(_on_setting)
@@ -165,6 +177,12 @@ func _process(_delta: float) -> void:
 			_ask(MapCache.chunks_of(tiles), MapCache.resolution_for(scale), at)
 		model.ask_map_trains()
 		model.ask_roboports(model.shown_surface())
+	var train := int(open_train.call()) if train_paths_on and open_train.is_valid() else 0
+	if train != _path_train:
+		_path_train = train
+		_redraw = true
+	if train > 0 and not map_asks:
+		model.ask_train_path(train)  # (the map view asks while it is open)
 	cache.flush()
 	_area.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if scale >= 0.5 else CanvasItem.TEXTURE_FILTER_LINEAR
 	if not model.live_pings().is_empty():
@@ -230,6 +248,10 @@ func _draw_area() -> void:
 	_area.draw_rect(area, Color.BLACK)
 	cache.draw(_area, area, _drawn_at, scale)
 	var middle := area.size / 2.0
+	paths_drawn = 0
+	if _path_train > 0:
+		var path_screen := func(t: Vector2) -> Vector2: return middle + (t - _drawn_at) * scale
+		paths_drawn = MapCache.draw_train_paths(_area, model.shown_train_paths(_path_train, 0), path_screen, scale, area)
 	var icon := float(Kit.px(16))
 	if bool(settings.get_value("map/minimap_tags")):
 		for tag in model.map_tags:
@@ -239,6 +261,8 @@ func _draw_area() -> void:
 	var to_screen := func(t: Vector2) -> Vector2: return middle + (t - _drawn_at) * scale
 	alerts_placed = MapCache.draw_alerts(_area, alerts.map_marks(), to_screen, icon, area, model.shown_surface()) if alerts != null else []
 	MapCache.draw_pings(_area, model.live_pings(), to_screen, float(Kit.px(14)))
+	# The other players' arrows in their colours, on the shown surface (Factorio's minimap: no names).
+	others_drawn = MapCache.draw_others(_area, model.others_on(model.shown_surface()), to_screen, float(Kit.px(12)), area)
 	# The character's arrow where it is (the middle unless the minimap follows a view), on its surface.
 	if model.map_si == 0:
 		var me := middle + (_drawn_player - _drawn_at) * scale

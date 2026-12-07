@@ -1,6 +1,6 @@
 extends SceneTree
 ## Parity and speed of BiterGoreNative (native/belt_sim/src/biter_gore_native.cpp) against the GDScript loops in
-## addons-src/immersive-enemies/scripts/biter_gore.gd: two gore objects, same seed, same spawns, same flat or
+## Immersive Enemies' scripts/biter_gore.gd (its clone, AddonSources): two gore objects, same seed, same spawns, same flat or
 ## hilly ground; stepped side by side, the droplet, gib and decal MultiMesh buffers compared (max difference),
 ## the time of each printed. A droplet's decal on landing rolls the native's own random numbers, so the droplet
 ## and gib buffers are compared in a run where decals are off the table (the decals are compared in their own
@@ -9,6 +9,7 @@ extends SceneTree
 ## Needs the built native library (client/native/bin); skipped, with a note, without it.
 
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 
 const TOL := 2e-4
 
@@ -47,6 +48,10 @@ func _initialize() -> void:
 		print("biter_gore_native_test: BiterGoreNative not built, skipped")
 		quit(0)
 		return
+	if AddonSources.find("immersive-enemies") == "":
+		print("biter_gore_native_test: " + AddonSources.skip_note("immersive-enemies"))
+		quit(1 if AddonSources.required() else 0)
+		return
 	for hilly in [false, true]:
 		_test_flight(hilly)
 	_test_decals()
@@ -60,7 +65,7 @@ func _pair(hilly: bool) -> Array:
 	var root := Node3D.new()
 	root.name = "R"
 	get_root().add_child(root)
-	var gore_script: GDScript = load(ProjectSettings.globalize_path("res://").path_join("../addons-src/immersive-enemies/scripts/biter_gore.gd").simplify_path())
+	var gore_script: GDScript = load(AddonSources.file("immersive-enemies", "scripts/biter_gore.gd"))
 	var a = gore_script.new(api, root)
 	var b = gore_script.new(api, root)
 	a.use_native = false

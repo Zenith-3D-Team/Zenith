@@ -34,6 +34,11 @@ var player_library: Array = []
 var player_name := ""
 ## Factorio's version number from the latest string seen (new records are stamped with it).
 var version := 0
+## What the mod's undo entries touched, by id: {"what", "n", "nm"} (`hist` n and nm; an older mod sends
+## neither), for the undo confirmation's words (undo_confirm.gd). A drag's entry comes again as it grows.
+var history_info := {}
+var _last_hist := 0
+var _last_what := ""
 
 var _next_q := 0
 var _callbacks := {}  # q -> Callable(record: Dictionary, text: String, info: Dictionary)
@@ -66,7 +71,15 @@ func handle(msg: Dictionary) -> bool:
 				game_library = list
 			library_listed.emit(str(msg.get("src", "")))
 		"hist":
-			history_added.emit(int(msg.get("h", 0)), str(msg.get("what", "")))
+			var h := int(msg.get("h", 0))
+			history_info[h] = {"what": str(msg.get("what", "")), "n": int(msg.get("n", 0)), "nm": str(msg.get("nm", ""))}
+			history_info.erase(h - 200)
+			# The same entry again (a drag of the tile brush adding to it): only its count changed.
+			var what := str(msg.get("what", ""))
+			if h != _last_hist or what != _last_what:
+				_last_hist = h
+				_last_what = what
+				history_added.emit(h, what)
 		"quals":
 			qualities = []
 			for r in Wire.array(msg.get("l")):

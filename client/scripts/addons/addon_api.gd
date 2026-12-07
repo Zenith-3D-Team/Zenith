@@ -23,6 +23,8 @@ extends RefCounted
 ##   game      (1.7) messages to and from a Factorio mod of the add-on's own (addon_game.gd)
 ##   weather   (1.8) atmosphere, sky, cloud, wind, and wet/puddle surface overrides (addon_weather.gd)
 ##   creatures (1.9) enemy damage/death hooks, ragdoll node/limb helpers, blood puddles, live overrides (addon_creatures.gd)
+##   jobs      (1.96) background work on Zenith's own job threads, off Godot's pool (addon_jobs.gd)
+##   fx        (1.97) machine smoke/steam plumes & drill ground-dust overrides (addon_fx.gd)
 
 const AddonLoader := preload("res://scripts/addons/addon_loader.gd")
 const AddonCamera := preload("res://scripts/addons/addon_camera.gd")
@@ -40,6 +42,8 @@ const AddonSound := preload("res://scripts/addons/addon_sound.gd")
 const AddonGame := preload("res://scripts/addons/addon_game.gd")
 const AddonWeather := preload("res://scripts/addons/addon_weather.gd")
 const AddonCreatures := preload("res://scripts/addons/addon_creatures.gd")
+const AddonJobs := preload("res://scripts/addons/addon_jobs.gd")
+const AddonFx := preload("res://scripts/addons/addon_fx.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const NATIVE_CLASSES := ["BiterRagdollNative", "BiterGoreNative", "AcidGooNative", "BiterAnimNative"]
 
@@ -54,7 +58,7 @@ signal cue_changed(tick: int)
 var version := AddonLoader.API_VERSION
 ## The add-on API with its additions within the version (1.1: settings, view.keep_drawing; 1.2:
 ## terrain; 1.3: shaders; 1.6: world.hold_chunks, view.full_detail, view.screenshot; 1.7: character,
-## camera.mode, game, addons, sound; 1.8: weather; 1.9: creatures; 1.91: world.tick, smooth_tick, cue_tick; 1.92: cue_changed, a cue set by the game; 1.93: native_class; 1.94: world.prepare_view, release_view, mark_cut; 1.95: creatures.make_ragdoll_part_nodes). Check it before using a newer call to keep working on a Zenith with 1.0:
+## camera.mode, game, addons, sound; 1.8: weather; 1.9: creatures; 1.91: world.tick, smooth_tick, cue_tick; 1.92: cue_changed, a cue set by the game; 1.93: native_class; 1.94: world.prepare_view, release_view, mark_cut; 1.95: creatures.make_ragdoll_part_nodes; 1.96: jobs; 1.97: fx). Check it before using a newer call to keep working on a Zenith with 1.0:
 ## `if api.get("level") != null and api.level >= 1.1`.
 var level := AddonLoader.API_LEVEL
 ## Zenith's own version, for messages.
@@ -92,6 +96,10 @@ var addons = preload("res://scripts/addons/addon_addons.gd").new(self)  # (1.7) 
 var game: AddonGame
 var weather: AddonWeather
 var creatures: AddonCreatures
+## (1.96) Background jobs on Zenith's job threads (addon_jobs.gd); check with `api.get("jobs") != null`.
+var jobs: AddonJobs
+## (1.97) Machine smoke/steam plumes & drill ground dust overrides (addon_fx.gd); check with `api.get("fx") != null`.
+var fx: AddonFx
 
 var _host  # addon_host.gd
 
@@ -117,6 +125,8 @@ func _setup(host, manifest: Dictionary) -> void:
 	game = AddonGame.new(host, self)
 	weather = AddonWeather.new(host, self)
 	creatures = AddonCreatures.new(host, self)
+	jobs = AddonJobs.new(self)
+	fx = AddonFx.new(host, self)
 
 
 ## Everything the add-on set up through the API, taken away again (it was switched off).
@@ -136,6 +146,8 @@ func _teardown() -> void:
 	game._close_all()
 	weather.clear()
 	creatures.clear()
+	fx.clear()
+	jobs._release_all()  # queued jobs dropped, running ones (the add-on's code) waited for
 	camera._clear_mode()
 	if _character != null:
 		_character._clear()
@@ -165,6 +177,8 @@ func _let_go() -> void:
 	sound = null
 	weather = null
 	creatures = null
+	jobs = null
+	fx = null
 	_host = null
 
 

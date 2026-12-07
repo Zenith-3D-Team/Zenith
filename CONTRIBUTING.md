@@ -14,7 +14,7 @@ Factorio 2.1 stays the simulation; `mod/factorio-3d-bridge/` streams state over 
 
 Client add-ons are GDScript modules (`addon.json` + entry script) using versioned **API `1.91`**: camera, custom keys (`Settings → Controls`), settings UI, read-only world queries, events, shaders, weather, terrain, sound, creatures, screenshots/video helpers, per-save storage, and companion Factorio mod messaging (`api.game`).
 
-- **Docs & examples:** Read [docs/ADDONS.md](docs/ADDONS.md). Inspect in-repo examples under `addons-src/` (`cinematic-shaders`, `immersive-weather`, `immersive-enemies`, `sprint`) or [Zenith-Cinematic-Camera](https://github.com/unjustodin/Zenith-Cinematic-Camera).
+- **Docs & examples:** Read [docs/ADDONS.md](docs/ADDONS.md). Inspect Zenith's own add-ons, each its own repo in [Zenith-3D-Team](https://github.com/Zenith-3D-Team) (Cinematic shaders, Immersive Weather, Immersive Enemies, Sprint, Cinematic camera, Terrain Elevation; [list](docs/ADDONS.md#zeniths-own-add-ons)).
 - **Develop & share:** Launch with `--addons=<folder>`, or zip the folder into `%APPDATA%\Godot\app_userdata\Zenith\addons\` (no unpacking needed). Add-ons stay in their own repositories under any licence you choose. Missing API hooks can be requested via bug reports or added in a fork.
 
 ## Other Factorio mods

@@ -40,7 +40,8 @@ ENTITY_STATS = {
     "lab": {"hp": 150, "energy": 60000, "etype": "electric", "research": 1, "modules": 2, "packs": ["automation-science-pack"], "size": [3, 3]},
     "boiler": {"hp": 200, "energy": 1800000, "etype": "burner", "poll": {"pollution": 30}, "size": [3, 2]},
     "steam-engine": {"hp": 400, "power": 900000, "size": [3, 5]},
-    "gun-turret": {"hp": 400, "range": 18, "size": [2, 2]}, "stone-wall": {"hp": 350, "res": [["physical", 3, 20], ["impact", 45, 60]], "size": [1, 1]},
+    "gun-turret": {"hp": 400, "hres": 1, "range": 18, "size": [2, 2]},
+    "stone-wall": {"hp": 350, "hres": 1, "res": [["physical", 3, 20], ["impact", 45, 60]], "size": [1, 1]},
     "small-electric-pole": {"hp": 100, "wire": 7.5, "supply": 5, "size": [1, 1]},
     "small-biter": {"hp": 15, "speed": 12.96, "res": []}, "tree-01": {"hp": 50, "mine": [["item", "wood", 4]], "mtime": 0.55},
     "big-rock": {"mine": [["item", "stone", 20]], "mtime": 2}, "iron-ore": {"mine": [["item", "iron-ore", 1]], "mtime": 1},
@@ -226,6 +227,13 @@ class InfoMixin:
         cut = getattr(self, "overextended_cut", None)
         if cut is not None and cut.unit in self.entities:
             l.append(["pipeline", 1, [rec(cut)]])
+        # QOL: a logistic chest outside every roboport's logistic area (alerts.lua's no_network, status
+        # out_of_logistic_network): Factorio's "no network" icon over it.
+        ports = self.roboports()
+        lonely = [e for e in self.entities.values() if e.type == "logistic-container"
+                  and not any(abs(e.x - rx) <= lr and abs(e.y - ry) <= lr for rx, ry, lr, _ in ports)]
+        if lonely:
+            l.append(["no_network", len(lonely), [rec(e, "out_of_logistic_network") for e in lonely[:40]]])
         return {"t": "al", "l": l}
 
     def ore_under(self, drill):

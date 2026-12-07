@@ -11,6 +11,8 @@
 
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 
@@ -49,6 +51,18 @@ public:
 	// Pieces: turntable, lower, upper, pincer A, pincer B.
 	Array rig_arms(const PackedFloat32Array &inp, const PackedInt32Array &caps, const PackedFloat32Array &params) const;
 	static Array rig_arms_impl(const PackedFloat32Array &inp, const PackedInt32Array &caps, const PackedFloat32Array &params);
+
+	// (walk-t6b, --rest-arms-job) A chunk's resting-arm index made in one walk: `recs` its records (world.gd's
+	// Entity objects, the chunk's order; `proto_id` and `pos` read), `kinds` by prototype id (0 nothing, 1 an
+	// inserter, 2 a belt counting 0.6 near, 3 a splitter counting 1). Returns [inserters: Array of the records in
+	// order, belts: Dictionary Vector2i tile cell -> PackedFloat32Array x, y, near per belt], as _index_for's walk.
+	Array rest_index(const Array &recs, const PackedByteArray &kinds) const;
+	// (walk-t6b, --rest-arms-job) A chunk's resting arms of every batch in one call: `batches` each [mode (0
+	// pictures, 1 rig, 2 Wube's pieces), units: PackedInt64Array, inputs: PackedFloat32Array (6, 17 or 5 floats a
+	// unit, as sprite_arms / rig_arms / model_arms take), params: PackedFloat32Array]; the units in `live` (drawn
+	// live: unit -> anything) left out. Returns per batch [result as that method's (null when every unit is
+	// live), arms posed, the batch's first unit posed (its index in units)].
+	Array rest_batches(const Array &batches, const Dictionary &live) const;
 };
 
 } // namespace godot

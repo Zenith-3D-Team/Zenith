@@ -25,6 +25,12 @@ const LIST := [
 	["open_screen", [KEY_E]],
 	["open_technology", [KEY_T]],
 	["toggle_map", [KEY_TAB, KEY_M]],
+	# M6: Factorio's next-surface / previous-surface (in the remote view) and back / forward (its mouse
+	# buttons 4 and 5 are the map's own, map_view.gd).
+	["next_surface", [KEY_DOWN]],
+	["previous_surface", [KEY_UP]],
+	["browse_back", [KEY_LEFT | KEY_MASK_ALT]],
+	["browse_forward", [KEY_RIGHT | KEY_MASK_ALT]],
 	["production_statistics", [KEY_P]],
 	["kill_statistics", [KEY_K]],
 	["logistic_networks", [KEY_L]],
@@ -34,11 +40,14 @@ const LIST := [
 	["shoot_cursor", [KEY_SPACE | KEY_MASK_SHIFT]],
 	["next_gun", [KEY_C]],
 	["enter_vehicle", [KEY_ENTER, KEY_KP_ENTER]],
+	["connect_train", [KEY_J]],
+	["disconnect_train", [KEY_K]],
 	["pick_up", [KEY_F]],
 	["rotate", [KEY_R]],
 	["reverse_rotate", [KEY_R | KEY_MASK_SHIFT]],
 	["flip_horizontal", [KEY_H]],
 	["flip_vertical", [KEY_V]],
+	["toggle_entity", []],  # Factorio's "Toggle entity", unbound there too
 	["clear_cursor", [KEY_Q]],
 	["pipette", [KEY_Q]],
 	["drop_item", [KEY_Z]],
@@ -64,6 +73,11 @@ const LIST := [
 	["toggle_personal_roboport", [KEY_F | KEY_MASK_ALT]],
 	["toggle_equipment_movement_bonus", [KEY_E | KEY_MASK_ALT]],
 	["toggle_players", []],
+	# Factorio's are mouse clicks (Ctrl+Alt+click, Shift+click with the chat open: player_gps.gd).
+	["place_ping", []],
+	["place_in_chat", []],
+	# Factorio's is Alt+right click (pins.gd); a key can be bound too.
+	["pin", []],
 	["quickbar_1", [KEY_1]],
 	["quickbar_2", [KEY_2]],
 	["quickbar_3", [KEY_3]],
@@ -91,6 +105,10 @@ const LIST := [
 	["increase_ui_scale", [KEY_EQUAL | KEY_MASK_CTRL]],
 	["decrease_ui_scale", [KEY_MINUS | KEY_MASK_CTRL]],
 	["reset_ui_scale", [KEY_0 | KEY_MASK_CTRL]],
+	# H4: Factorio's music controls, unbound by default as in Factorio (fx/ambience.gd).
+	["play_next_track", []],
+	["play_previous_track", []],
+	["pause_resume_music", []],
 	["toggle_help", [KEY_F1]],
 	["debug_line", [KEY_F4]],
 	["camera_left", [KEY_COMMA]],
@@ -103,6 +121,23 @@ const LIST := [
 	["show_factorio", [KEY_F9 | KEY_MASK_CTRL]],
 	["debug_menu", [KEY_F12 | KEY_MASK_CTRL]],
 	["addons_reload", [KEY_F5 | KEY_MASK_CTRL | KEY_MASK_SHIFT]],
+	# B3: Factorio's Next / Previous clipboard are Shift+mouse wheel up / down while pasting (player_input.gd);
+	# no key by default, as the book's.
+	["cycle_clipboard_forwards", []],
+	["cycle_clipboard_backwards", []],
+	# B4: a held blueprint's entities and absolute grid a tile over (Factorio's Shift+arrows and Ctrl+arrows),
+	# and 2.1.7's snap to grid toggle, unbound by default (blueprint_nudge.gd).
+	["move_blueprint_entities_up", [KEY_UP | KEY_MASK_SHIFT]],
+	["move_blueprint_entities_down", [KEY_DOWN | KEY_MASK_SHIFT]],
+	["move_blueprint_entities_left", [KEY_LEFT | KEY_MASK_SHIFT]],
+	["move_blueprint_entities_right", [KEY_RIGHT | KEY_MASK_SHIFT]],
+	["move_blueprint_absolute_grid_up", [KEY_UP | KEY_MASK_CTRL]],
+	["move_blueprint_absolute_grid_down", [KEY_DOWN | KEY_MASK_CTRL]],
+	["move_blueprint_absolute_grid_left", [KEY_LEFT | KEY_MASK_CTRL]],
+	["move_blueprint_absolute_grid_right", [KEY_RIGHT | KEY_MASK_CTRL]],
+	["toggle_blueprint_snap_to_grid", []],
+	# Factorio's activate-tooltip (Shift): the tooltip under the mouse at once (tooltip_keys.gd, QOL E3).
+	["activate_tooltip", [KEY_SHIFT]],
 ]
 
 ## Factorio 1.1's defaults where 2.0 changed them (Wube's data/changelog.txt, 2.0.7: "Default control key
@@ -185,8 +220,13 @@ static func addon_author() -> bool:
 ## (player_input.gd). Q clears the cursor, or pipettes with nothing in it; the rail layer's key
 ## changes the layer with rails in hand, otherwise it does the other's: Factorio 2.1 binds G to both
 ## the rail layer and getting in a vehicle (its alternative), and Zenith's old Alt+R gave a red wire.
-## Settings doesn't call them a clash.
-const SHARED := [["clear_cursor", "pipette"], ["give_red_wire", "toggle_rail_layer"], ["enter_vehicle", "toggle_rail_layer"]]
+## K disconnects the rolling stock the character rides or points at, otherwise toggles kill statistics (Zenith's K;
+## Factorio 2.1 gives disconnect-train K). Settings doesn't call them a clash.
+const SHARED := [["clear_cursor", "pipette"], ["give_red_wire", "toggle_rail_layer"], ["enter_vehicle", "toggle_rail_layer"],
+	["kill_statistics", "disconnect_train"],
+	# M6: Down and Up walk, and in the remote view pick the next / previous surface (Factorio's, whose arrows
+	# don't walk); the map doesn't move with them there (map_view.gd).
+	["move_down", "next_surface"], ["move_up", "previous_surface"]]
 
 
 ## Adds the actions that aren't defined yet, with their default keys. Call once before the scene

@@ -11,7 +11,10 @@ extends RefCounted
 ##
 ## Static: one field for the whole client, set on the main thread.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 const GLOBAL_TEX := &"f3d_ground"
 const GLOBAL_RECT := &"f3d_ground_rect"
@@ -19,6 +22,7 @@ const GLOBAL_ON := &"f3d_ground_on"
 const GLOBAL_PREV := &"f3d_ground_prev"
 const GLOBAL_PREV_RECT := &"f3d_ground_prev_rect"
 const GLOBAL_MIX := &"f3d_ground_mix"
+const GLOBAL_FLIP := &"f3d_ground_flip"  # 1: the field shown is in f3d_ground_prev (--ground-set)
 const GLOBAL_CLIFF_FIT := &"f3d_cliff_fit"
 const GLOBAL_CLIFF_TINT := &"f3d_cliff_tint"
 const GLOBAL_CLIFF_NORMAL := &"f3d_cliff_normal"
@@ -127,6 +131,60 @@ static var cliff_normal := not (Switches.has("--cliff-ground-normal=old"))
 ## the render thread, and a fade swapped both, every time Terrain Elevation sent a field (each
 ## building or cliff it read). --ground-swap=old: the textures swapped as before.
 static var swap_old := Switches.has("--ground-swap=old")
+## Plan F7, a new field's main-thread cost (Terrain Elevation's 9-13 ms set_heights frames): "new" one texture
+## upload a fade (the field goes into the texture not shown; the shaders' f3d_ground_flip says which is) and the
+## block grid built on a worker while the textures are sent; "old" (--ground-set=old): as before.
+static var set_mode := Switches.value("--ground-set", "new")
+## Texture uploads made (update or create) for fields (tests).
+static var uploads := 0
+
+# --- blocks: heights by region ---------------------------------------------------------------------
+## The world cut into BLOCK-tile squares lined up on 0 (one chunk each). For each block a field touches, its
+## lowest and highest lift and a hash of the texels its reads can touch (GroundBlocksNative, made as a field is
+## set). A node's box grows by its own blocks' range (the ground under one chunk spans ~1.7 tiles where the
+## field's span is ~9), and a height read under something that stays put is read again only when its
+## blocks' heights changed (version_in), not on every field.
+const BLOCK := 32.0
+## A node spanning more blocks than this (the Distant Horizon's sections) is grown by the field's range.
+const BLOCK_NODE_MAX := 64
+const META_BLOCKS := &"f3d_hill_blocks"  # the blocks a node was last held over (Rect2i)
+const META_LOW := &"f3d_hill_low"  # the node sits on the low ground (a cliff's rock: ground_low), set by cull_box
+## --hill-bounds-cliffs=own: cliff nodes boxed by their own blocks alone, as the first block boxes (=seat: room
+## for the seat's stretch, read up to CLIFF_TAP_REACH tiles away, over their blocks and the ring round them).
+static var hill_cliff_room := Switches.value("--hill-bounds-cliffs", "seat") != "own"
+## --hill-bounds=field: every node grown by the whole field's range, as before (=chunk: by its own blocks').
+static var hill_blocks := Switches.value("--hill-bounds", "chunk") != "field"
+## --ground-version=field: version_in()/version_at() step with every field, as version() (=region: only where
+## the heights changed).
+static var version_blocks := Switches.value("--ground-version", "region") != "field"
+static var _blocks_lib: Object = null
+static var _blocks_looked := false
+## The field shown's grid and, while fading, the one faded from (unpacked; empty: flat).
+static var _g_b0 := Vector2i.ZERO
+static var _g_n := Vector2i.ZERO
+static var _g_range := PackedFloat32Array()
+static var _g_grid := {}  # the grid as GroundBlocksNative.build gave it (for the next diff)
+static var _p_b0 := Vector2i.ZERO
+static var _p_n := Vector2i.ZERO
+static var _p_range := PackedFloat32Array()
+static var _p_on := false  # the fade is from a field (else from flat ground)
+## Block Vector2i -> the version its heights last changed at (absent: never, 0).
+static var _block_ver := {}
+static var _ver_count := 0
+## What a block missing from _block_ver reads: 0, or the last pruned version (so none goes back).
+static var _ver_floor := 0
+## Past this many blocks, those off both grids (and their 2-block ring) are dropped from _block_ver.
+const BLOCK_VER_MAX := 4096
+## Blocks whose heights differ between the fields a fade runs between: stepped with the fade.
+static var _fade_blocks := {}
+## Block Vector2i -> nodes held over it (freed and moved ones dropped as they are met).
+static var _block_nodes := {}
+## Nodes to hold again over their blocks, a slice a frame from _re_at (new ones, those over changed blocks).
+static var _re: Array = []
+static var _re_at := 0
+static var _re_grow := false
+## How many held nodes were given a new box over their blocks (tests).
+static var block_reholds := 0
 
 
 ## Sets the field: `heights` an Image of FORMAT_RF (heights in tiles), FORMAT_RGF (red the
@@ -148,27 +206,64 @@ static func set_field(heights: Image, origin: Vector2, tiles_per_texel: float) -
 		heights.convert(Image.FORMAT_RF)
 	var low_ground := _has_low(heights)
 	var size := Vector2i(heights.get_width(), heights.get_height())
+	var new_way := set_mode != "old"
+	if not new_way and _flip:
+		_unflip()  # (tests switch ways: the old way knows the field in f3d_ground only)
+	var tp := Time.get_ticks_usec()
+	var grid := {}
+	var job := -1
+	var job_out := [null]
+	if new_way:
+		job = _start_grid(heights, origin, maxf(tiles_per_texel, 0.001), size, job_out)
+	else:
+		grid = _build_grid(heights, origin, maxf(tiles_per_texel, 0.001), size)
+	Probing.add("gh_grid", tp)
+	tp = Time.get_ticks_usec()
+	# The new way: a fade puts the new field into the texture not shown and flips which one the shaders read
+	# as the field shown (one upload); without a fade the field shown's texture is updated in place.
+	var into_other := new_way and fade > 0.0 and _on and _image != null and _texture != null
 	if fade > 0.0:
 		_begin_fade(fade)
 	elif _fading:
 		_end_fade()
-	var reused := (_texture != null and _texture.get_width() == size.x and _texture.get_height() == size.y
-		and _texture.get_format() == heights.get_format())
-	if reused:
-		_texture.update(heights)
+	Probing.add("gh_fade", tp)
+	tp = Time.get_ticks_usec()
+	var reused := false
+	if new_way:
+		_upload(heights, _flip != into_other)
 	else:
-		_texture = ImageTexture.create_from_image(heights)
+		reused = (_texture != null and _texture.get_width() == size.x and _texture.get_height() == size.y
+			and _texture.get_format() == heights.get_format())
+		if reused:
+			_texture.update(heights)
+			uploads += 1
+		else:
+			_texture = ImageTexture.create_from_image(heights)
+			uploads += 1
+	Probing.add("gh_tex", tp)
+	tp = Time.get_ticks_usec()
 	_image = heights
 	_size = size
 	_origin = origin
 	_step = maxf(tiles_per_texel, 0.001)
 	_on = true
-	if not reused or (fade > 0.0 and swap_old):  # (swap_old: a fade swaps the textures)
+	if not new_way and (not reused or (fade > 0.0 and swap_old)):  # (swap_old: a fade swaps the textures)
 		RenderingServer.global_shader_parameter_set(GLOBAL_TEX, _texture)
 	RenderingServer.global_shader_parameter_set(GLOBAL_RECT, Vector4(_origin.x, _origin.y, _step, 1.0 if low_ground else 0.0))
 	RenderingServer.global_shader_parameter_set(GLOBAL_ON, 1.0)
 	apply_cliff_switches()
+	Probing.add("gh_glob", tp)
+	if job >= 0:
+		tp = Time.get_ticks_usec()
+		JobPool.finish(job)
+		grid = job_out[0] if job_out[0] is Dictionary else {}
+		Probing.add("gh_wait", tp)
+	tp = Time.get_ticks_usec()
+	_set_grid(grid, fade > 0.0)  # (before the range's walk, which holds nodes over the new grid)
+	Probing.add("gh_blocks", tp)
+	tp = Time.get_ticks_usec()
 	_measure(heights, given)
+	Probing.add("gh_range", tp)
 
 
 ## The cliff switches into the shaders' globals (set_field does it; tests after changing them).
@@ -176,6 +271,63 @@ static func apply_cliff_switches() -> void:
 	RenderingServer.global_shader_parameter_set(GLOBAL_CLIFF_FIT, 1.0 if cliff_fit else 0.0)
 	RenderingServer.global_shader_parameter_set(GLOBAL_CLIFF_TINT, (CLIFF_TINT if cliff_scree_ragged else -CLIFF_TINT) if cliff_tint else 0.0)
 	RenderingServer.global_shader_parameter_set(GLOBAL_CLIFF_NORMAL, 1.0 if cliff_normal else 0.0)
+
+
+## The new way's two textures, each bound to its own global once (made again only when a field's size or format
+## changes): slot a in f3d_ground, slot b in f3d_ground_prev. `_flip`: the field shown is in slot b (the shaders'
+## f3d_ground_flip 1), the field faded from in slot a.
+static var _slot_a: ImageTexture
+static var _slot_b: ImageTexture
+static var _flip := false
+
+
+## `image` into slot b (`into_b`) or a, which then holds the field shown (_texture); the other slot's texture is
+## the faded-from one (_prev_texture). One upload.
+static func _upload(image: Image, into_b: bool) -> void:
+	var tex := _slot_b if into_b else _slot_a
+	if (tex != null and tex.get_width() == image.get_width() and tex.get_height() == image.get_height()
+			and tex.get_format() == image.get_format()):
+		tex.update(image)
+	else:
+		tex = ImageTexture.create_from_image(image)
+		if into_b:
+			_slot_b = tex
+		else:
+			_slot_a = tex
+		RenderingServer.global_shader_parameter_set(GLOBAL_PREV if into_b else GLOBAL_TEX, tex)
+	uploads += 1
+	_texture = tex
+	_prev_texture = _slot_a if into_b else _slot_b
+	if into_b != _flip:
+		_flip = into_b
+		RenderingServer.global_shader_parameter_set(GLOBAL_FLIP, 1.0 if _flip else 0.0)
+
+
+## Back to the field shown in f3d_ground (the old way's textures made again at the next field).
+static func _unflip() -> void:
+	_flip = false
+	_texture = null
+	_prev_texture = null
+	_slot_a = null
+	_slot_b = null
+	RenderingServer.global_shader_parameter_set(GLOBAL_FLIP, 0.0)
+
+
+## The new way's block grid built on a job thread (GroundBlocksNative.build_par, its rows over --terrain-threads
+## threads) while the texture is sent; the job's id (-1: no grid wanted, or no library) and its grid in out[0].
+static func _start_grid(heights: Image, origin: Vector2, step: float, size: Vector2i, out: Array) -> int:
+	var lib := _blocks()
+	if lib == null or not (hill_blocks or version_blocks):
+		return -1
+	var format := heights.get_format()
+	var channels := 3 if format == Image.FORMAT_RGBF else (2 if format == Image.FORMAT_RGF else 1)
+	var data := heights.get_data()  # the job's own copy (copy on write)
+	if not lib.has_method(&"build_par"):  # an older library: built here, as before
+		out[0] = lib.call(&"build", data, channels, size, origin, step, BLOCK)
+		return -1
+	var job := func() -> void:
+		out[0] = lib.call(&"build_par", data, channels, size, origin, step, BLOCK, 0)
+	return JobPool.submit(job, JobPool.NEAR, "Ground height grid")
 
 
 ## Whether a field's green channel holds the low ground (two or three channels).
@@ -192,6 +344,7 @@ static func clear() -> void:
 	_field += 1  # a measuring still running is for a field gone
 	RenderingServer.global_shader_parameter_set(GLOBAL_ON, 0.0)
 	_set_range(0.0, 0.0)
+	_set_grid({}, false)  # (after: nodes are given their own bounds back by the range's walk)
 
 
 # --- fading a new field in --------------------------------------------------------------------
@@ -200,14 +353,25 @@ static func clear() -> void:
 ## in is kept for the fade; the new field goes into the spare texture (set_field). A fade begun
 ## while another runs starts from the field coming in (its last few frames skipped).
 static func _begin_fade(seconds: float) -> void:
-	if _on and _image != null and _texture != null and not swap_old:
+	if _on and _image != null and _texture != null and set_mode != "old":
+		# --ground-set (new): the field shown stays where it is and is faded from; set_field puts the new one
+		# into the other texture and flips f3d_ground_flip. No copy, no global texture set again.
+		_prev_image = _image
+		_prev_origin = _origin
+		_prev_step = _step
+		_prev_size = _size
+		RenderingServer.global_shader_parameter_set(GLOBAL_PREV_RECT, Vector4(_prev_origin.x, _prev_origin.y,
+			_prev_step, 1.0 if _has_low(_prev_image) else 0.0))
+	elif _on and _image != null and _texture != null and not swap_old:
 		# The field shown now is faded from: copied into the faded-from texture (bound once), the new
 		# one updated into the texture shown (set_field), neither global set again.
 		if (_prev_texture != null and _prev_texture.get_width() == _image.get_width()
 				and _prev_texture.get_height() == _image.get_height() and _prev_texture.get_format() == _image.get_format()):
 			_prev_texture.update(_image)
+			uploads += 1
 		else:
 			_prev_texture = ImageTexture.create_from_image(_image)
+			uploads += 1
 			RenderingServer.global_shader_parameter_set(GLOBAL_PREV, _prev_texture)
 		_prev_image = _image
 		_prev_origin = _origin
@@ -232,6 +396,14 @@ static func _begin_fade(seconds: float) -> void:
 		_prev_image = null
 		_prev_step = 0.0
 		RenderingServer.global_shader_parameter_set(GLOBAL_PREV_RECT, Vector4(0.0, 0.0, 0.0, 0.0))
+	# A fade begun while one runs jumps from its mix to the field coming in: the blocks it changed step now
+	# (and stay in _fade_blocks till this fade ends).
+	if _fading and not _fade_blocks.is_empty():
+		_bump_blocks(_fade_blocks.keys())
+	_p_on = _prev_image != null
+	_p_b0 = _g_b0
+	_p_n = _g_n if _p_on else Vector2i.ZERO
+	_p_range = _g_range if _p_on else PackedFloat32Array()
 	_keep_range = Vector2(_lo, _hi)
 	_mix = 0.0
 	_fade_ver_mix = 0.0
@@ -259,6 +431,7 @@ static func _fade_on() -> void:
 	if _mix - _fade_ver_mix >= FADE_VERSION_STEP:
 		_fade_ver_mix = _mix
 		_field += 1
+		_bump_blocks(_fade_blocks.keys())
 
 
 ## The fade done (or cut short): the new field alone, room for its range alone.
@@ -270,6 +443,14 @@ static func _end_fade() -> void:
 	RenderingServer.global_shader_parameter_set(GLOBAL_MIX, 1.0)
 	RenderingServer.global_shader_parameter_set(GLOBAL_PREV_RECT, Vector4(0.0, 0.0, 0.0, 0.0))
 	_field += 1
+	_p_on = false
+	_p_n = Vector2i.ZERO
+	_p_range = PackedFloat32Array()
+	if not _fade_blocks.is_empty():
+		var faded: Array = _fade_blocks.keys()
+		_fade_blocks = {}
+		_bump_blocks(faded)
+		_requeue_blocks(faded, false)  # the old field's room given back
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree != null and tree.process_frame.is_connected(_fade_on):
 		tree.process_frame.disconnect(_fade_on)
@@ -333,8 +514,9 @@ static func cull_box(node: GeometryInstance3D, flat: AABB) -> void:
 			_set_margin(node, cull_margin())
 		return
 	node.set_meta(META_FLAT, flat)
+	node.set_meta(META_LOW, _sits_low(node))
 	_set_margin(node, 0.0)
-	node.custom_aabb = grow(flat)
+	node.custom_aabb = _hill_box(node, flat)
 
 
 ## Whether the nodes have room for hills now: callers with bounds of their own give them through
@@ -431,7 +613,11 @@ static func _walk_on() -> void:
 ## A node added while there are hills: given room, and known for the next walk.
 static func _hold_new(node: Node) -> void:
 	if node is GeometryInstance3D:
-		_hold(node)
+		_hold(node, true)
+		if node.has_meta(META_FLAT) and _blocks_hold():
+			# Its own blocks' room next frame, once whoever added it has placed it (the field's room until then).
+			_re.append(node)
+			_re_start()
 		if not walk_old:
 			_known.append(node)
 			if _known.size() > _known_prune_at:
@@ -461,12 +647,15 @@ static func walking() -> bool:
 	return _walk_at < _walk.size()
 
 
-static func _hold(node: Node) -> void:
+## `just_added`: the field's room (a node may be placed after it joins the tree; its own blocks' next frame).
+static func _hold(node: Node, just_added := false) -> void:
 	var g := node as GeometryInstance3D
 	if g == null:
 		return
 	if g.has_meta(META_FLAT):
-		g.custom_aabb = grow(g.get_meta(META_FLAT))
+		var box := grow(g.get_meta(META_FLAT)) if just_added else _hill_box(g, g.get_meta(META_FLAT))
+		if g.custom_aabb != box:
+			g.custom_aabb = box
 	else:
 		_set_margin(g, cull_margin())
 
@@ -514,7 +703,7 @@ static func _measure(heights: Image, given: Variant = null) -> void:
 	# High priority: a few milliseconds of work, not queued behind the long low-priority jobs (models,
 	# terrain, clutter, the add-on's own heights) that share the pool's few low-priority threads.
 	_measured_field = _field
-	_tasks.append([WorkerThreadPool.add_task(job, true, "Ground height range"), out, _field])
+	_tasks.append([RtMarks.add_task(job, true, "Ground height range"), out, _field])
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree != null and not _polling:
 		_polling = true
@@ -570,6 +759,390 @@ static func is_on() -> bool:
 ## furnace's fire, a turret) is still right while this hasn't changed, so it needn't be read again.
 static func version() -> int:
 	return _field
+
+
+## Like version(), for the heights over `rect` (world x, z in tiles) alone: it moves only when a field changed
+## the heights there (a field moved with the character, its overlap the same, moves it nowhere in the
+## overlap), and never back to a value it had. --ground-version=field (or no native library): version().
+static func version_in(rect: Rect2) -> int:
+	if not version_blocks or _blocks() == null:
+		return _field
+	var x0 := floori(rect.position.x / BLOCK)
+	var z0 := floori(rect.position.y / BLOCK)
+	var x1 := maxi(floori((rect.end.x - 0.001) / BLOCK), x0)
+	var z1 := maxi(floori((rect.end.y - 0.001) / BLOCK), z0)
+	var v := 0
+	for bz in range(z0, z1 + 1):
+		for bx in range(x0, x1 + 1):
+			v = maxi(v, int(_block_ver.get(Vector2i(bx, bz), _ver_floor)))
+	return v
+
+
+## version_in() at one point.
+static func version_at(x: float, z: float) -> int:
+	if not version_blocks or _blocks() == null:
+		return _field
+	return int(_block_ver.get(Vector2i(floori(x / BLOCK), floori(z / BLOCK)), _ver_floor))
+
+
+## The lift anything over `rect` (world x, z in tiles) can get, lowest and highest (tiles, rounded out to
+## RANGE_STEP; 0 only where a point there may be off the field): its blocks' range, both fields' while one
+## fades in. (0, 0) while flat. --hill-bounds=field (or no native library): lift_range().
+static func lift_range_in(rect: Rect2) -> Vector2:
+	if not hill_blocks or _blocks() == null:
+		return lift_range()
+	if not _on:
+		return Vector2.ZERO
+	var x0 := floori(rect.position.x / BLOCK)
+	var z0 := floori(rect.position.y / BLOCK)
+	return _blocks_range(x0, z0, maxi(floori((rect.end.x - 0.001) / BLOCK), x0),
+		maxi(floori((rect.end.y - 0.001) / BLOCK), z0))
+
+
+## A world-space `box` grown in height by what the hills lift over it (lift_range_in).
+static func grow_world(box: AABB) -> AABB:
+	var r := lift_range_in(Rect2(box.position.x, box.position.z, box.size.x, box.size.z))
+	if r.x == 0.0 and r.y == 0.0:
+		return box
+	return AABB(box.position + Vector3(0.0, r.x, 0.0), box.size + Vector3(0.0, r.y - r.x, 0.0))
+
+
+static func _blocks_range(x0: int, z0: int, x1: int, z1: int) -> Vector2:
+	var lo := INF
+	var hi := -INF
+	for bz in range(z0, z1 + 1):
+		for bx in range(x0, x1 + 1):
+			var lx := bx - _g_b0.x
+			var lz := bz - _g_b0.y
+			if lx < 0 or lz < 0 or lx >= _g_n.x or lz >= _g_n.y:
+				lo = minf(lo, 0.0)
+				hi = maxf(hi, 0.0)
+			else:
+				var k := (lz * _g_n.x + lx) * 2
+				lo = minf(lo, _g_range[k])
+				hi = maxf(hi, _g_range[k + 1])
+			if _fading:
+				lx = bx - _p_b0.x
+				lz = bz - _p_b0.y
+				if not _p_on or lx < 0 or lz < 0 or lx >= _p_n.x or lz >= _p_n.y:
+					lo = minf(lo, 0.0)
+					hi = maxf(hi, 0.0)
+				else:
+					var kp := (lz * _p_n.x + lx) * 2
+					lo = minf(lo, _p_range[kp])
+					hi = maxf(hi, _p_range[kp + 1])
+	return Vector2(floorf(lo / RANGE_STEP) * RANGE_STEP, ceilf(hi / RANGE_STEP) * RANGE_STEP)
+
+
+## GroundBlocksNative, or null (no native library: every node by the field's range, every version the field's).
+static func _blocks() -> Object:
+	if not _blocks_looked:
+		_blocks_looked = true
+		if ClassDB.class_exists(&"GroundBlocksNative"):
+			_blocks_lib = ClassDB.instantiate(&"GroundBlocksNative")
+	return _blocks_lib
+
+
+## Whether nodes are held over their own blocks now.
+static func _blocks_hold() -> bool:
+	return hill_blocks and _watching and _blocks() != null
+
+
+## A field's block grid (empty when neither switch wants it or there is no library).
+static func _build_grid(heights: Image, origin: Vector2, step: float, size: Vector2i) -> Dictionary:
+	var lib := _blocks()
+	if lib == null or not (hill_blocks or version_blocks):
+		return {}
+	var format := heights.get_format()
+	var channels := 3 if format == Image.FORMAT_RGBF else (2 if format == Image.FORMAT_RGF else 1)
+	return lib.call(&"build", heights.get_data(), channels, size, origin, step, BLOCK)
+
+
+## The field shown's grid becomes `grid` (empty: flat): blocks whose heights changed step their version and
+## (a field fading in) step again with the fade; nodes over them are held again.
+static func _set_grid(grid: Dictionary, fading_in: bool) -> void:
+	var lib := _blocks()
+	if lib == null or not (hill_blocks or version_blocks):
+		return
+	var tq := Time.get_ticks_usec()
+	var changed: PackedInt32Array = lib.call(&"diff", _g_grid, grid)
+	Probing.add("gh_b_diff", tq)
+	_g_grid = grid
+	if grid.is_empty():
+		_g_b0 = Vector2i.ZERO
+		_g_n = Vector2i.ZERO
+		_g_range = PackedFloat32Array()
+	else:
+		_g_b0 = grid["b0"]
+		_g_n = grid["n"]
+		_g_range = grid["range"]
+	if changed.is_empty():
+		return
+	tq = Time.get_ticks_usec()
+	var keys: Array = []
+	keys.resize(changed.size() / 2)
+	for i in keys.size():
+		keys[i] = Vector2i(changed[i * 2], changed[i * 2 + 1])
+	_bump_blocks(keys)
+	if fading_in and _fading:
+		for k in keys:
+			_fade_blocks[k] = true
+	Probing.add("gh_b_bump", tq)
+	Probing.count("gh_b_keys", keys.size())
+	_requeue_blocks(keys, true)
+
+
+static func _bump_blocks(keys: Array) -> void:
+	if keys.is_empty():
+		return
+	_ver_count += 1
+	for k in keys:
+		_block_ver[k] = _ver_count
+	if _block_ver.size() > BLOCK_VER_MAX:
+		_prune_versions()
+
+
+## Drops the versions of blocks off both grids and their 2-block ring (they grow as the player explores):
+## those read _ver_floor from then on, the highest dropped, so no block's version goes back.
+static func _prune_versions() -> void:
+	var near := Rect2i(_g_b0 - Vector2i(2, 2), _g_n + Vector2i(4, 4))
+	var near_p := Rect2i(_p_b0 - Vector2i(2, 2), _p_n + Vector2i(4, 4))
+	for k: Vector2i in _block_ver.keys():
+		if not near.has_point(k) and not (_fading and near_p.has_point(k)):
+			_ver_floor = maxi(_ver_floor, int(_block_ver[k]))
+			_block_ver.erase(k)
+
+
+## A node's culling box: `flat` grown by its own blocks' range (cull_box); by the field's when it spans too
+## many blocks, isn't in the tree, or --hill-bounds=field.
+static func _hill_box(g: GeometryInstance3D, flat: AABB) -> AABB:
+	if not hill_blocks or _blocks() == null or not g.is_inside_tree() or (_lo == 0.0 and _hi == 0.0):
+		return grow(flat)
+	var wb: AABB = g.global_transform * flat
+	var x0 := floori(wb.position.x / BLOCK)
+	var z0 := floori(wb.position.z / BLOCK)
+	var x1 := maxi(floori((wb.end.x - 0.001) / BLOCK), x0)
+	var z1 := maxi(floori((wb.end.z - 0.001) / BLOCK), z0)
+	if (x1 - x0 + 1) * (z1 - z0 + 1) > BLOCK_NODE_MAX:
+		return grow(flat)
+	# A cliff's rock is seated by the terrace read CLIFF_TAP_REACH tiles out (cliff_seat), in the next
+	# block maybe: its blocks and the ring round them, and room for the stretch.
+	var low := cliff_fit and hill_cliff_room and bool(g.get_meta(META_LOW, false))
+	if low:
+		x0 -= 1
+		z0 -= 1
+		x1 += 1
+		z1 += 1
+	var rect := Rect2i(x0, z0, x1 - x0 + 1, z1 - z0 + 1)
+	if not g.has_meta(META_BLOCKS) or g.get_meta(META_BLOCKS) != rect:
+		g.set_meta(META_BLOCKS, rect)
+		for bz in range(z0, z1 + 1):
+			for bx in range(x0, x1 + 1):
+				var k := Vector2i(bx, bz)
+				var list: Variant = _block_nodes.get(k)
+				if list == null:
+					_block_nodes[k] = [g]
+				else:
+					(list as Array).append(g)
+				_block_adds += 1
+		if _block_adds > _block_prune_at:
+			_prune_blocks()
+	var r := _blocks_range(x0, z0, x1, z1)
+	if r.x == 0.0 and r.y == 0.0:
+		return flat
+	var box := AABB(flat.position + Vector3(0.0, r.x, 0.0), flat.size + Vector3(0.0, r.y - r.x, 0.0))
+	if low:
+		# cliff_seat: low + y * max(1, terrace / 2), the terrace at most the range's height.
+		var f := maxf(0.0, (r.y - r.x) * 0.5 - 1.0)
+		var up := maxf(flat.end.y, 0.0) * f
+		var down := maxf(-flat.position.y, 0.0) * f
+		box.position.y -= down
+		box.size.y += up + down
+	return box
+
+
+## Whether a node sits on the low ground (one of its materials, or a merged one's rows, has ground_low:
+## a cliff's rock), as ModelLods.sits_low.
+static func _sits_low(g: GeometryInstance3D) -> bool:
+	if _low_material(g.material_override):
+		return true
+	var mesh: Mesh = null
+	if g is MeshInstance3D:
+		mesh = (g as MeshInstance3D).mesh
+	elif g is MultiMeshInstance3D and (g as MultiMeshInstance3D).multimesh != null:
+		mesh = (g as MultiMeshInstance3D).multimesh.mesh
+	if mesh == null:
+		return false
+	for i in mesh.get_surface_count():
+		if _low_material(mesh.surface_get_material(i)):
+			return true
+	return false
+
+
+static func _low_material(m: Material) -> bool:
+	if m == null:
+		return false
+	var all: Array = [m]
+	if m.has_meta(&"f3d_rows"):
+		all.append_array(m.get_meta(&"f3d_rows"))
+	for row: Variant in all:
+		if row is ShaderMaterial and (row as ShaderMaterial).get_shader_parameter("ground_low") == true:
+			return true
+	return false
+
+
+## Chunks stream in and out over blocks whose heights stay: past twice what the last prune kept, the lists
+## drop freed nodes, moved ones and repeats.
+static var _block_adds := 0
+static var _block_prune_at := 8192
+
+
+static func _prune_blocks() -> void:
+	var total := 0
+	for k: Vector2i in _block_nodes.keys():
+		var kept: Array = []
+		var here := {}
+		for node: Variant in _block_nodes[k]:
+			if not is_instance_valid(node):
+				continue
+			var r: Variant = (node as Node).get_meta(META_BLOCKS, null)
+			var id := (node as Object).get_instance_id()
+			if r is Rect2i and (r as Rect2i).has_point(k) and not here.has(id):
+				here[id] = true
+				kept.append(node)
+		if kept.is_empty():
+			_block_nodes.erase(k)
+		else:
+			_block_nodes[k] = kept
+			total += kept.size()
+	_block_adds = total
+	_block_prune_at = maxi(8192, total * 2)
+
+
+## Nodes over blocks `keys` held again, a slice a frame (`grows`: the bigger slice, their room may have grown).
+static func _requeue_blocks(keys: Array, grows: bool) -> void:
+	if not _blocks_hold():
+		return
+	if blocks_slice:
+		# Sliced: the blocks' node lists are walked by _re_step, BLOCKS_SLICE_USEC a frame from the next frame on.
+		_rk.append_array(keys)
+		if grows:
+			_re_grow = true
+		_re_start()
+		return
+	var tw := Time.get_ticks_usec()
+	var seen := {}
+	for k in keys:
+		_walk_block(k, seen, false)
+	Probing.add("gh_b_walk", tw)
+	Probing.count("gh_b_nodes", _re.size() - _re_at)
+	if grows:
+		_re_grow = true
+	if _re_at < _re.size():
+		tw = Time.get_ticks_usec()
+		_re_step(GROW_USEC if _re_grow else walk_usec)
+		Probing.add("gh_b_step", tw)
+		_re_start()
+
+
+## Block `k`'s node list tidied (freed, moved and repeated nodes dropped) and its nodes queued in _re. `seen`:
+## instance id -> true (one call's nodes, not sliced) or -> the node's index in _re (`sliced`: queued again only
+## when its last queueing was reheld already, since its block may have changed again after that).
+static func _walk_block(k: Vector2i, seen: Dictionary, sliced: bool) -> void:
+	var list: Variant = _block_nodes.get(k)
+	if list == null:
+		return
+	var kept: Array = []
+	var here := {}
+	for node: Variant in list:
+		if not is_instance_valid(node):
+			continue
+		var r: Variant = (node as Node).get_meta(META_BLOCKS, null)
+		if not (r is Rect2i and (r as Rect2i).has_point(k)):
+			continue  # held over other blocks since
+		var id := (node as Object).get_instance_id()
+		if here.has(id):
+			continue
+		here[id] = true
+		kept.append(node)
+		if sliced:
+			if int(seen.get(id, -1)) < _re_at:
+				seen[id] = _re.size()
+				_re.append(node)
+		elif not seen.has(id):
+			seen[id] = true
+			_re.append(node)
+	if kept.is_empty():
+		_block_nodes.erase(k)
+	else:
+		_block_nodes[k] = kept
+
+
+## --gh-blocks-slice=on: a new field's changed blocks are not walked in set_field's frame (a 4K fly: 24-28 frames
+## of 3-16 ms in `gh_blocks`, the blocks' node lists walked and the first 3 ms of reholds in the frame that also
+## uploads the field); their lists are walked and their nodes held again from the next frame on,
+## BLOCKS_SLICE_USEC a frame, keys first. The same boxes in the end (heights untouched: only when a node's
+## culling box follows them). Off by default (night-perf iteration 7: the spikes went, worst 2.8 ms, but the
+## slices' 1.5 ms frames added frames over 16.7 ms on the fly). Off: walked and the first GROW_USEC slice held in
+## set_field's frame, as before.
+static var blocks_slice := Switches.value("--gh-blocks-slice", "off") == "on"
+const BLOCKS_SLICE_USEC := 1500
+## Changed blocks still to walk (sliced), from _rk_at on, and the ids queued from them (-> index in _re).
+static var _rk: Array = []
+static var _rk_at := 0
+static var _rk_seen := {}
+
+
+static func _re_start() -> void:
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree != null and (_re_at < _re.size() or _rk_at < _rk.size()) and not tree.process_frame.is_connected(_re_on):
+		tree.process_frame.connect(_re_on)
+
+
+static func _re_on() -> void:
+	if blocks_slice and (_rk_at < _rk.size() or _re_grow):
+		var tq := Time.get_ticks_usec()
+		_re_step(BLOCKS_SLICE_USEC)
+		Probing.add("gh_b_slice", tq)
+		return
+	_re_step(GROW_USEC if _re_grow else walk_usec)
+
+
+static func _re_step(budget: int) -> void:
+	var t0 := Time.get_ticks_usec()
+	if _rk_at < _rk.size():
+		while _rk_at < _rk.size():
+			_walk_block(_rk[_rk_at], _rk_seen, true)
+			_rk_at += 1
+			if Time.get_ticks_usec() - t0 > budget:
+				return
+		_rk = []
+		_rk_at = 0
+	var n := _re.size()
+	while _re_at < n:
+		var node: Variant = _re[_re_at]
+		_re_at += 1
+		if is_instance_valid(node) and _watching:
+			var g := node as GeometryInstance3D
+			if g != null and g.has_meta(META_FLAT):
+				var box := _hill_box(g, g.get_meta(META_FLAT))
+				if g.custom_aabb != box:
+					g.custom_aabb = box
+					block_reholds += 1
+		if (_re_at & 63) == 0 and Time.get_ticks_usec() - t0 > budget:
+			return
+	_re = []
+	_re_at = 0
+	_re_grow = false
+	_rk_seen = {}
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree != null and tree.process_frame.is_connected(_re_on):
+		tree.process_frame.disconnect(_re_on)
+
+
+## Whether nodes are still being held over their blocks a slice a frame (tests).
+static func reholding() -> bool:
+	return _re_at < _re.size() or _rk_at < _rk.size()
 
 
 ## The square the field covers: Rect2(origin, size in tiles), or an empty Rect2 when off.

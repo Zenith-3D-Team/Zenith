@@ -315,6 +315,12 @@ func _test_spike_render() -> void:
 	check(line.begins_with("t 2.0s frame 40.0 ms: scripts 20.0, deferred+frees 2.0, wait for renderer 9.0, rest 8.0"),
 		"spike line, render thread: the wait named, no draw bucket: %s" % line)
 	check(line.ends_with(" | render draws 10/2"), "spike line: the render part last")
+	# cam-spike F0: the camera part after it (--spike-cam=off: none).
+	var cam_part := DebugOverlay.spike_cam_text("taken", 131.6, true, 3, 2.0, 113.0)
+	check(cam_part == "cam taken 132 cut, pipelines 3, cpu 2.0 of 113.0 ms", "camera part: mode, speed, cut, pipelines, cpu of wall: %s" % cam_part)
+	check(DebugOverlay.spike_cam_text("view", -1.0, false, 0, -1.0, 40.0) == "cam view -, pipelines 0", "camera part: speed unknown, no native clock")
+	var with_cam := DebugOverlay.spike_line(40000, 20000, two, {"World": 20000}, {}, 0, 2.0, true, "render draws 10/2", cam_part)
+	check(with_cam.ends_with(" | render draws 10/2 | " + cam_part), "spike line: the camera part after the render part: %s" % with_cam)
 	check(not DebugOverlay.spike_line(40000, 20000, one, {"World": 20000}, {}, 0, 2.0).contains("render"),
 		"spike line without a render part (--spike-render=off) as before")
 	var gpu := {"Render Directional/SpotLight Shadows": 2.0, "Render GI + Render Directional/SpotLight Shadows (Parallel)": 0.5,

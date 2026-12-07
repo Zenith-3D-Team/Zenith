@@ -29,6 +29,7 @@ extends Node3D
 ## Settings (user://settings.cfg) and the menu's own options: scripts/menu/settings.gd, front_end.gd.
 
 const ModelLods := preload("res://scripts/world/model_lods.gd")
+const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
@@ -61,6 +62,7 @@ const GhostLayer := preload("res://scripts/world/ghosts.gd")
 const Predicted := preload("res://scripts/world/predicted.gd")
 const CombatLayer := preload("res://scripts/world/combat.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 const SpriteStandins := preload("res://scripts/world/sprite_standins.gd")
@@ -82,6 +84,7 @@ const ShaderRefresh := preload("res://scripts/menu/shader_refresh.gd")
 const ContactShade := preload("res://scripts/world/contact_shade.gd")
 const AoZoom := preload("res://scripts/world/ao_zoom.gd")
 const FrontEnd := preload("res://scripts/menu/front_end.gd")
+const AutosaveIndicator := preload("res://scripts/ui/factorio/autosave_indicator.gd")
 const BackdropRecorder := preload("res://scripts/menu/backdrop_recorder.gd")
 const RocketLayer := preload("res://scripts/world/rockets.gd")
 const CollectorLayer := preload("res://scripts/world/collectors.gd")
@@ -96,12 +99,15 @@ const AltArrows := preload("res://scripts/world/alt_arrows.gd")
 const StopLabels := preload("res://scripts/world/stop_labels.gd")
 const SunShadows := preload("res://scripts/world/sun_shadows.gd")
 const AddonHost := preload("res://scripts/addons/addon_host.gd")
+const RunProfile := preload("res://scripts/debug/run_profile.gd")
 const InterfaceState := preload("res://scripts/ui/interface_state.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const WeatherState := preload("res://scripts/world/weather_state.gd")
 const VehicleLights := preload("res://scripts/world/vehicle_lights.gd")
 const EscTooltip := preload("res://scripts/ui/esc_tooltip.gd")
+const TooltipKeys := preload("res://scripts/ui/tooltip_keys.gd")
 const Switches := preload("res://scripts/switches.gd")
+const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 
 ## Options that start a game at once, without the menu.
 const DIRECT_OPTIONS := ["--factorio-port=", "--factorio-host=", "--port=", "--open=", "--ui=", "--ui-sample", "--ui-hold=",
@@ -111,6 +117,8 @@ const PlayerTags := preload("res://scripts/world/player_tags.gd")
 const PlanetSky := preload("res://scripts/world/sky.gd")
 const PlanetSpin := preload("res://scripts/world/planet_spin.gd")
 const Looks := preload("res://scripts/world/looks.gd")
+const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const UiSkins := preload("res://scripts/ui/factorio/ui_skins.gd")
 const BeltBlur := preload("res://scripts/world/belt_blur.gd")
 const PickUp := preload("res://scripts/world/pick_up.gd")
 const VrSession := preload("res://scripts/vr/vr_session.gd")
@@ -119,6 +127,7 @@ const StallCrumb := preload("res://scripts/debug/stall_crumb.gd")
 const ItemModels := preload("res://scripts/world/item_models.gd")
 const SPACE_SKY := preload("res://shaders/space_sky.gdshader")
 const Wire := preload("res://scripts/util/wire.gd")
+const BridgeBsLaunch := preload("res://scripts/net/bridge_bs_launch.gd")
 ## Roughly each planet's colour from orbit, for the space backdrop.
 const PLANET_COLORS := {
 	"nauvis": Color(0.26, 0.42, 0.52), "vulcanus": Color(0.62, 0.32, 0.16), "gleba": Color(0.42, 0.5, 0.28),
@@ -167,6 +176,7 @@ var combat: CombatLayer
 var avatar: Avatar
 var rig: CameraRig
 var hud: Hud
+var _bridge_bs := BridgeBsLaunch.new()  # --bridge-bs=<key>=<value>,... sent at every join
 var input: PlayerInput
 var fx: Fx
 var turrets: TurretLayer
@@ -245,6 +255,8 @@ var _asked_space_map := false
 ## Back from another window (Factorio's own, say): keys changed in Factorio's controls meanwhile
 ## are followed now (issue #26), not only at the next start. --factorio-keys-refresh=off: start only.
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		QuitTrace.note("window close request in the game scene")
 	if what == NOTIFICATION_WM_CLOSE_REQUEST and hud != null and is_instance_valid(hud):
 		hud.ui.model.flush_pedia_cache(true)
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN and ShaderRefresh.child_pid == 0 and Settings.arg_value("--factorio-keys-refresh=") != "off":
@@ -262,6 +274,7 @@ func _exit_tree() -> void:
 	ModelLibrary.ModelPacks.wait()
 	ItemModels.wait_all()
 	ModelLibrary.wait_prune()
+	JobPool.quit()  # Zenith's job threads: queued jobs dropped, running ones finished, joined
 	# Their workers too: a task still running when Godot stops the renderer (on its own thread) can hang the quit.
 	BeltLods.wait_running()
 	CliffWall.wait_running()
@@ -308,6 +321,8 @@ func _ready() -> void:
 	ModelLibrary.ModelPacks.set_tiles_on(ModelLibrary.ModelPacks.arg_on("--pack-tiles") and bool(Settings.get_value("graphics", "pack_tiles")))
 	ModelLibrary.ModelPacks.set_decor_on(ModelLibrary.ModelPacks.arg_on("--pack-decoratives") and bool(Settings.get_value("graphics", "pack_decoratives")))
 	ModelLibrary.ModelPacks.set_decor_models_on(ModelLibrary.ModelPacks.arg_on("--decor-models") and bool(Settings.get_value("graphics", "decor_models")))
+	ModelLibrary.ModelPacks.set_icons_on(ModelLibrary.ModelPacks.icons_wanted(bool(Settings.get_value("interface", "pack_icons"))))
+	_apply_ui_skin(_boot_look_id())
 	StallWatchdog.mark("main _ready: model packs")
 	ModelLibrary.configure_from_command_line()
 	ModFiles.configure_from_command_line()
@@ -361,12 +376,20 @@ func _ready() -> void:
 	esc_tooltip.name = "EscTooltip"
 	add_child(esc_tooltip)
 	move_child(esc_tooltip, 0)
+	# Factorio's "Activate tooltip" (Shift): the tooltip under the mouse at once (tooltip_keys.gd, QOL E3).
+	var tooltip_keys := TooltipKeys.new()
+	tooltip_keys.name = "TooltipKeys"
+	add_child(tooltip_keys)
 	# Add-ons (scripts/addons/, docs/ADDONS.md), after the menu: they get input before it does.
 	StallWatchdog.mark("main _ready: add-ons")
 	addons = AddonHost.new()
 	addons.main = self
 	add_child(addons)
+	_sync_look_packs(_boot_look_id())
+	_apply_ui_skin(_boot_look_id())
 	StallWatchdog.mark("main _ready: after add-ons")
+	# What this run draws with, once: packs, add-ons, look (the stutter probe's `setup` too).
+	print(RunProfile.line(RunProfile.describe(addons)))
 	# Their looks are registered now: a saved MSAA under a look with passes becomes SMAA, before anything
 	# is drawn (Settings.MSAA_UNDER_LOOK).
 	Settings.settle_antialiasing(get_tree().root)
@@ -397,6 +420,12 @@ func _ready() -> void:
 				delay = float(spec.get_slice("@", 1))
 				spec = spec.get_slice("@", 0)
 			_save_screenshot_later(spec, delay)
+		elif arg.begins_with("--depth-cost="):  # brick-depth experiment: <start s>,<half s>,<cycles> GPU A/B
+			var dc := arg.get_slice("=", 1).split(",")
+			_depth_cost(float(dc[0]), float(dc[1]), int(dc[2]))
+		elif arg.begins_with("--depth-ab="):  # brick-depth experiment: depth off till then, then on
+			Visuals.set_terrain_param(&"brick_depth", false)
+			_depth_on_later(float(arg.get_slice("=", 1)))
 		elif arg.begins_with("--full-shot="):
 			_full_shot_later(arg.get_slice("=", 1))
 		elif arg.begins_with("--plat-board="):
@@ -464,6 +493,23 @@ func _rcon():
 	if remote != null and remote.is_open():
 		return remote
 	return null
+
+
+## The log of the server this client plays on, when it can be read (H1's autosave indicator): the
+## menu's own server's, or a local server's whose log names this client's bridge port; "" otherwise.
+## The local one is looked for again every few seconds, not every poll.
+var _local_log := ""
+var _local_log_at := -100000
+
+
+func _server_log() -> String:
+	if front_end != null and front_end.launcher != null and front_end.launcher.is_running():
+		return front_end.launcher.log_path()
+	var now := Time.get_ticks_msec()
+	if now - _local_log_at > 5000:
+		_local_log_at = now
+		_local_log = AutosaveIndicator.local_log_for(Bridge.factorio_host, Bridge.factorio_port)
+	return _local_log
 
 
 func in_game() -> bool:
@@ -597,8 +643,9 @@ func start_game() -> void:
 	belt_lanes.name = "BeltLanes"
 	belt_lanes.protos = world.protos
 	belt_lanes.world = world
-	belt_lanes.distance = clampi(int(Settings.get_value("graphics", "belt_distance")), 0, Settings.VIEW_RADIUS_MAX * 32)
-	belt_lanes.near = mini(belt_lanes.distance, BeltLaneLayer.MOVING_MAX)
+	var belt_d := clampi(int(Settings.get_value("graphics", "belt_distance")), 0, Settings.VIEW_RADIUS_MAX * 32)
+	belt_lanes.near = mini(belt_d, BeltLaneLayer.MOVING_MAX)
+	belt_lanes.distance = BeltLaneLayer.far_distance(belt_d, world.view_radius)
 	belt_lanes.cap = BeltLaneLayer.cap_of(float(Settings.get_value("graphics", "belt_updates")))
 	_game.add_child(belt_lanes)
 	belt_items.lanes = belt_lanes
@@ -703,13 +750,18 @@ func start_game() -> void:
 	hud.screen.protos = world.protos
 	hud.ui.run_command = _run_command
 	hud.ui.has_rcon = _has_rcon
+	var autosave := AutosaveIndicator.new()  # H1: while the server autosaves (its log)
+	autosave.log_path = _server_log
+	hud.add_child(autosave)
 	hud.ui.debug_menu.main = self  # its benchmarks and tests drive the world, camera and probes
 	if DebugOverlay.spike_arg_ms() > 0.0:
 		hud.ui.debug_menu.start_spike_log.call_deferred()  # after the game's nodes are in, so its marks name them
 	remote_fog.model = hud.ui.model  # roboports reveal under the remote view's fog too (H13)
 	hud.ui.model.map_changed.connect(_on_map_pollution_changed)
 	arms.eprops = hud.ui.model.eprops  # inserters' pickup/drop vectors and hand speeds, for the swing model
+	belt_items.eprops = hud.ui.model.eprops  # (G4a) inserter pickup/drop geometry and stack capacity for hsw
 	movers.eprops = hud.ui.model.eprops  # worker robot speeds and low-energy multipliers, for `rb`
+	movers.robot_items.ui_model = hud.ui.model
 
 	rockets = RocketLayer.new()
 	rockets.name = "Rockets"
@@ -763,6 +815,10 @@ func start_game() -> void:
 	var armor_changed := func() -> void:
 		avatar.set_armor(str(hud.ui.model.stack_at("armor", 1).get("item", "")))
 	hud.ui.model.inventory_changed.connect(armor_changed)
+	var color_changed := func() -> void:
+		avatar.set_char_color(hud.ui.model.char_color)
+	hud.ui.model.logistics_changed.connect(color_changed)
+	avatar.set_char_color(hud.ui.model.char_color)
 	# Other players' characters wear their armour's look too (`pl` says what each wears).
 	var looks_changed := func() -> void:
 		var looks := {}
@@ -800,7 +856,12 @@ func start_game() -> void:
 	input.belt_items = belt_items
 	input.wires = wires
 	input.predicted = predicted
-	hud.ui.model.inventory_changed.connect(predicted.inventory_heard)  # L2: builds sent, paid for
+	# L2: builds sent, paid for. By the order of `add` and the inventory heard, so in the message itself, not
+	# inventory_changed's flush at the frame's end (fix/slots-lag; `--slots-coalesce=off` as before).
+	if hud.ui.model.get_script().slots_coalesce:
+		hud.ui.model.inventory_arrived.connect(predicted.inventory_heard)
+	else:
+		hud.ui.model.inventory_changed.connect(predicted.inventory_heard)
 	_game.add_child(input)
 	fluids_power.input = input
 	input.pipeline_vis.fluids_power = fluids_power
@@ -954,17 +1015,119 @@ func _unhandled_key_input(event: InputEvent) -> void:
 ## every chunk, the look and the models' quality included, while the join still streamed).
 const MENU_ONLY_SETTINGS := ["backdrop"]
 
+var _syncing_look_packs := false
+var defer_look_pack_sync := false
+
+
+func _boot_look_id() -> String:
+	for a: String in Switches.args():
+		if a.begins_with("--look="):
+			var v := a.get_slice("=", 1)
+			if v != "":
+				return v
+	return str(Settings.get_value("graphics", "look"))
+
+
+func _sync_look_packs(look_id := "") -> void:
+	if _syncing_look_packs or defer_look_pack_sync:
+		return
+	_syncing_look_packs = true
+	var id := look_id if look_id != "" else (looks.current if looks != null and looks.current != "" else _boot_look_id())
+	if ModelLibrary.sync_look_packs(id, Looks.look_pack_map(), Looks.known_look_packs()):
+		if world != null:
+			world.models_changed([])
+		if movers != null:
+			movers.models_changed()
+	_syncing_look_packs = false
+
+
+## Applies look-paired model packs for `look_id` and invalidates world/mover models if packs changed.
+func apply_look_packs_for(look_id: String) -> bool:
+	_syncing_look_packs = true
+	var changed := ModelLibrary.sync_look_packs(look_id, Looks.look_pack_map(), Looks.known_look_packs())
+	if changed:
+		if world != null:
+			world.models_changed([])
+		if movers != null:
+			movers.models_changed()
+	_syncing_look_packs = false
+	return changed
+
+
+## Restores saved [model_packs] order/off and active look pack ids (used when cancelling a look swap).
+func restore_look_packs(order: Array, off: Array, look_pack_ids: Array[String]) -> void:
+	_syncing_look_packs = true
+	Settings.set_value("model_packs", "order", order.duplicate())
+	Settings.set_value("model_packs", "off", off.duplicate())
+	ModelLibrary.ModelPacks.set_look_pack_ids(look_pack_ids)
+	ModelLibrary.apply_packs()
+	if world != null:
+		world.models_changed([])
+	if movers != null:
+		movers.models_changed()
+	_syncing_look_packs = false
+
+
+## Live breakdown of remaining work while swapping looks in-game or in the main menu.
+func look_swap_status() -> Dictionary:
+	var packs_ready := ModelLibrary.ModelPacks.is_ready()
+	if world == null:
+		var m := ModelLibrary.pending_count()
+		return {
+			"packs_ready": packs_ready,
+			"models": m,
+			"chunks": 0,
+			"terrain": 0,
+			"decoratives": 0,
+			"pipelines": 0,
+			"total": m + (0 if packs_ready else 1),
+		}
+	var ws := world.look_swap_status()
+	var center: Vector2i = ws["center"]
+	var models := int(ws.get("models", 0))
+	var chunks_left := int(ws.get("chunks", 0))
+	var terrain := int(ws.get("terrain", 0))
+	var pipelines := int(ws.get("pipelines", 0))
+	var decor := decoratives.pending_near(center, WorldMirror.JOIN_RINGS) if decoratives != null else 0
+	var total := models + chunks_left + terrain + decor + pipelines + (0 if packs_ready else 1)
+	return {
+		"packs_ready": packs_ready,
+		"models": models,
+		"chunks": chunks_left,
+		"terrain": terrain,
+		"decoratives": decor,
+		"pipelines": pipelines,
+		"total": total,
+	}
+
+
+func _apply_ui_skin(look_id := "") -> void:
+	var lid := look_id if look_id != "" else str(Settings.get_value("graphics", "look"))
+	var setting := str(Settings.get_value("interface", "ui_skin"))
+	var resolved := UiSkins.resolve(setting, lid, Looks.ui_skin_for(lid))
+	Kit.set_skin(resolved)
+
 
 func _on_setting_changed(section: String, key: String) -> void:
 	# Game or not: the menu's model preview follows Packs' own shading too (a game's Looks settles it again).
 	if section == "graphics" and key == "pack_shading":
 		Looks.apply_pack_shading()
+	if section == "graphics" and key == "look":
+		if _game == null:
+			_sync_look_packs(str(Settings.get_value("graphics", "look")))
+		_apply_ui_skin(str(Settings.get_value("graphics", "look")))
+	if section == "graphics" and key == "look_packs" and bool(Settings.get_value("graphics", "look_packs")):
+		_sync_look_packs()
 	if section == "graphics" and key == "pack_tiles":
 		ModelLibrary.ModelPacks.set_tiles_on(ModelLibrary.ModelPacks.arg_on("--pack-tiles") and bool(Settings.get_value("graphics", "pack_tiles")))
 	if section == "graphics" and key == "pack_decoratives":
 		ModelLibrary.ModelPacks.set_decor_on(ModelLibrary.ModelPacks.arg_on("--pack-decoratives") and bool(Settings.get_value("graphics", "pack_decoratives")))
 	if section == "graphics" and key == "decor_models":
 		ModelLibrary.ModelPacks.set_decor_models_on(ModelLibrary.ModelPacks.arg_on("--decor-models") and bool(Settings.get_value("graphics", "decor_models")))
+	if section == "interface" and key == "pack_icons":
+		ModelLibrary.ModelPacks.set_icons_on(ModelLibrary.ModelPacks.icons_wanted(bool(Settings.get_value("interface", "pack_icons"))))
+	if section == "interface" and key == "ui_skin":
+		_apply_ui_skin()
 	if section == "interface" and key in MENU_ONLY_SETTINGS:
 		return
 	if section in ["graphics", "interface", "camera"]:
@@ -1066,6 +1229,12 @@ func _apply_game_settings() -> void:
 	InserterArmLayer.read_flags(Switches.args())
 	Bridge.inserter_events = InserterArmLayer.hello_ie()
 	Bridge.inserter_handoff = InserterArmLayer.wants_handoff()
+	var show_robot_items := bool(Settings.get_value("graphics", "robot_items_3d")) and Switches.on("--robot-items")
+	Bridge.robot_cargo_items = show_robot_items
+	if movers != null and movers.robot_items != null:
+		movers.robot_items.enabled = show_robot_items
+	if movers != null and movers.robots != null:
+		movers.robots.cargo_grip_enabled = show_robot_items
 	Probing.add("gs_decoratives", tp)
 	_apply_held()
 	tp = Time.get_ticks_usec()
@@ -1115,12 +1284,16 @@ func _apply_held() -> void:
 	var tp := Time.get_ticks_usec()
 	var held := ups_governor
 	_apply_render_distance()
-	belt_lanes.distance = clampi(int(held.limit("far", float(Settings.get_value("graphics", "belt_distance")))), 0, Settings.VIEW_RADIUS_MAX * 32)
+	var belt_d := clampi(int(held.limit("far", float(Settings.get_value("graphics", "belt_distance")))), 0, Settings.VIEW_RADIUS_MAX * 32)
 	# Items move as far out as the cap allows, within the distance (an add-on may ask for less: near).
-	belt_lanes.near = clampi(int(held.limit("near", float(belt_lanes.distance))), 0, BeltLaneLayer.MOVING_MAX)
+	belt_lanes.near = clampi(int(held.limit("near", float(belt_d))), 0, BeltLaneLayer.MOVING_MAX)
+	# Past it, out to the real chunks drawn, lanes show what they last carried (--far-belt-items=off: none).
+	belt_lanes.distance = BeltLaneLayer.far_distance(belt_d, world.view_radius)
 	belt_lanes.cap = BeltLaneLayer.cap_of(held.limit("updates", BeltLaneLayer.cap_wanted(float(Settings.get_value("graphics", "belt_updates")))))
 	belt_lanes.updates_hold = held.limit("updates", BeltLaneLayer.UNLIMITED)
 	belt_lanes.smooth = bool(Settings.get_value("graphics", "belt_smooth")) and held.limit("smooth", 1.0) >= 1.0
+	# (--belt-fullsim) The governor's first steps: the simulated radius past the draw window (1: all of it).
+	belt_lanes.fs_ups_hold = held.limit("fullsim", 1.0)
 	Probing.add("gs_held_belts", tp)
 	tp = Time.get_ticks_usec()
 	world.set_focus_radius(clampi(int(held.limit("entity", float(Settings.get_value("graphics", "entity_radius")))), 16, Settings.VIEW_RADIUS_MAX * 32))
@@ -1144,6 +1317,40 @@ func _on_governor_changed() -> void:
 ## Screenshots saved so far (--screenshot): reading the frame back and encoding the PNG stalls that
 ## frame half a second, which --stutter-probe marks (`shot`) so tools leave those frames out.
 static var screenshots := 0
+
+
+## --depth-cost: from <start> s, depth off and on in turns of <half> s, <cycles> times each; the
+## renderer's measured GPU time averaged over each turn (its first 0.5 s left out), one line a turn
+## and a summary: `[depth-cost] off|on gpu <ms> frames <n>`.
+func _depth_cost(start: float, half: float, cycles: int) -> void:
+	var vp := get_viewport().get_viewport_rid()
+	RenderingServer.viewport_set_measure_render_time(vp, true)
+	await get_tree().create_timer(start).timeout
+	var sums := {false: [], true: []}
+	for c in cycles * 2:
+		var on := c % 2 == 1
+		Visuals.set_terrain_param(&"brick_depth", on)
+		var t0 := Time.get_ticks_msec()
+		var total := 0.0
+		var n := 0
+		while Time.get_ticks_msec() - t0 < int(half * 1000.0):
+			await get_tree().process_frame
+			if Time.get_ticks_msec() - t0 >= 500:
+				total += RenderingServer.viewport_get_measured_render_time_gpu(vp)
+				n += 1
+		var avg := total / maxi(n, 1)
+		sums[on].append(avg)
+		print("[depth-cost] %s gpu %.3f frames %d" % ["on" if on else "off", avg, n])
+	var off_a: Array = sums[false]
+	var on_a: Array = sums[true]
+	off_a.sort()
+	on_a.sort()
+	print("[depth-cost] median off %.3f on %.3f diff %.3f ms" % [off_a[off_a.size() / 2], on_a[on_a.size() / 2], on_a[on_a.size() / 2] - off_a[off_a.size() / 2]])
+
+
+func _depth_on_later(delay: float) -> void:
+	await get_tree().create_timer(delay).timeout
+	Visuals.set_terrain_param(&"brick_depth", true)
 
 
 func _save_screenshot_later(path: String, delay: float) -> void:
@@ -1327,6 +1534,7 @@ func _set_priority_windows() -> void:
 
 
 func _on_welcome(msg: Dictionary) -> void:
+	_bridge_bs.on_welcome()
 	if _game == null:
 		return
 	_apply_priority()
@@ -1507,6 +1715,16 @@ func _on_message(msg: Dictionary) -> void:
 				belt_items.handle(msg)
 			elif _early_bs.size() < EARLY_BS_MAX and Settings.arg_value("--belt-early-bs=") != "off":
 				_early_bs.append(msg)
+		"hsw":
+			if Bridge.world_ready:
+				if not _early_bs.is_empty():
+					var early_hsw := _early_bs
+					_early_bs = []
+					for m: Dictionary in early_hsw:
+						belt_items.handle(m)
+				belt_items.handle(msg)
+			elif BeltItemLayer.Job.verify_hand and _early_bs.size() < EARLY_BS_MAX and Settings.arg_value("--belt-early-bs=") != "off":
+				_early_bs.append(msg)
 		# (A bridge mod from before `bs` (0.1.4) answers our hello with `bi`, which nothing draws now:
 		# belt_items.gd says so once, old_bridge, and the player is told.)
 		"bi":
@@ -1521,7 +1739,7 @@ func _on_message(msg: Dictionary) -> void:
 		"ie":
 			if Bridge.world_ready:
 				arms.handle_events(msg)
-				if InserterArmLayer.wants_handoff():
+				if InserterArmLayer.wants_handoff() or BeltItemLayer.Job.verify_hand:
 					belt_items.handle(msg)
 		"gi":
 			if Bridge.world_ready:
@@ -1622,6 +1840,10 @@ func _on_message(msg: Dictionary) -> void:
 				hud.ui.model.handle({"t": "rdone", "l": [[str(msg["tech"]), 0]], "k": msg.get("k", 0)})
 			else:
 				hud.show_message(str(msg.get("text", "")))
+				# v032-snd-w2: a refusal's sound (`s`, a utility sound's name: cannot_build); --action-sounds=off silent.
+				# W2b: `rf` = 1 the wider refusals (silent with --action-sounds=build); one in REFUSE_GAP_MS.
+				if str(msg.get("s", "")) != "":
+					ActionSounds.refuse_sound(str(msg["s"]), int(msg.get("rf", 0)) != 0, str(msg.get("text", "")))
 				if input != null:
 					input.heard_message(str(msg.get("text", "")))  # issue #24: "Out of reach" stops the swing
 		_:
@@ -1645,6 +1867,8 @@ func _belt_change(msg: Dictionary, t: String) -> void:
 		var p = world.protos.entity(int(msg.get("p", 0)))
 		if p != null and InserterArmLayer.BELT_TYPES.has(p.type):
 			belt_items.belt_removed(int(msg.get("u", 0)), int(msg.get("x", 0)), int(msg.get("y", 0)))
+		elif p != null and p.type == "inserter":
+			belt_items.inserter_removed(int(msg.get("u", 0)))
 		return
 	var e = msg.get("e")
 	if not (e is Array and e.size() >= 5):
@@ -1668,8 +1892,11 @@ func _process(delta: float) -> void:
 		return
 	if hud != null:
 		hud.ui.model.flush_pedia_cache(false)
+		_bridge_bs.update(hud.ui.model, Bridge.world_ready)
 	var char_focus := rig.focus_point()
 	var cam_lod := ViewPriority.lod_by_camera(rig)
+	var vr_rect: Rect2 = belt_items._view_rect()
+	world.set_view_half_radius(clampi(ceili(maxf(vr_rect.size.x, vr_rect.size.y) * 0.5) + 4, 16, 96) if vr_rect.size.x > 0.0 else 0)
 	world.set_focus(char_focus)
 	movers.avatar_pos = avatar.position
 	# Gates open for the character, not for the focus an add-on's camera moves (anim.gd, --gate-open=old).
@@ -1681,6 +1908,9 @@ func _process(delta: float) -> void:
 	belt_lanes.covered = belt_items.covered()
 	# An add-on's camera, first person, the remote view: the models go to what that camera sees.
 	belt_items.view_led = ViewPriority.camera_led(rig)
+	if movers != null and movers.robot_items != null:
+		movers.robot_items.view_led = belt_items.view_led
+		movers.robot_items.char_focus = char_focus
 	# Factorio's remote view: dark fog where no radar sees, and nothing drawn there.
 	world.set_remote_view(hud.ui.remote)
 	remote_fog.update(hud.ui.remote, char_focus)
@@ -1898,6 +2128,7 @@ func _build_environment() -> void:
 	_game.add_child(looks)
 	looks.look_changed.connect(_apply_clouds)
 	looks.look_changed.connect(_note_look_antialiasing)
+	looks.look_changed.connect(_sync_look_packs)
 	looks.attach(env, sun)
 
 
@@ -1932,6 +2163,7 @@ func _set_space(on: bool) -> void:
 			_space_material.shader = SPACE_SKY
 			_space_sky = Sky.new()
 			_space_sky.sky_material = _space_material
+			_space_sky.radiance_size = Looks.LIGHT_ENV_RADIANCE
 			# The turning planet changes it every frame: its reflections are made over several.
 			_space_sky.process_mode = Sky.PROCESS_MODE_INCREMENTAL
 		_env.sky = _space_sky

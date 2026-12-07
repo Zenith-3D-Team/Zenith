@@ -687,15 +687,16 @@ func _sun_shadow_fit() -> void:
 		low_ok = low_ok and sun.directional_shadow_mode == SunShadows.MODES[int(SunShadows.QUALITY["high"]["horizon_splits"])]
 		low_said.append("zoom %d: %s %.1f, ground %.1f-%.1f" % [int(z), modes[sun.directional_shadow_mode], sun.directional_shadow_max_distance, fitter.view_depths.x, fitter.view_depths.y])
 	check(low_ok, "at the lowest tilt the view reaches far and gets cascades: %s" % ", ".join(low_said))
-	# Factorio's orthographic view: fitted as before, either fit.
+	# Factorio's orthographic view: either fit the same, cascades fitted to the ground in view.
 	var ortho := []
 	for old: bool in [false, true]:
 		SunShadows.old_fit = old
 		settle.call(0.0, 50.0, 30.0, true)
 		ortho.append([sun.directional_shadow_mode, sun.directional_shadow_max_distance, sun.directional_shadow_split_1, sun.directional_shadow_split_2, sun.directional_shadow_split_3])
 	SunShadows.old_fit = old_was
-	check(ortho[0] == ortho[1] and ortho[0][0] == DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS and is_equal_approx(float(ortho[0][1]), 150.0),
-		"the orthographic view's shadows are fitted as before (fixed cascades, 150 tiles): %s" % [ortho])
+	check(ortho[0][0] == ortho[1][0] and ortho[0][0] == DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS and absf(float(ortho[0][1]) - float(ortho[1][1])) < 1.0,
+		"the orthographic view's shadows are fitted alike by either fit (4 splits, the ladders' reach within a tile): %s" % [ortho])
+	_sun_shadow_ortho(settle, fitter, sun, cam)
 	_sun_shadow_soft(settle, fitter, sun, cam)
 	_sun_shadow_soft_edges(settle, fitter, sun, cam, rig)
 	vp.queue_free()
@@ -807,6 +808,49 @@ func _sun_shadow_soft(settle: Callable, fitter: SunShadows, sun: DirectionalLigh
 		"--sun-step=1 holds the light within a degree and moves it past one; 0 (the default) follows the sun")
 
 
+## The owner: "orthographic view doesn't show contact shadows or shadows at all". Under an orthographic
+## camera Godot ignores the sun's max distance and runs its splits from the camera's near plane to its far
+## plane (2000 tiles, 4,710 with Distant Horizon's 96 chunks): the fixed 0.1 / 0.2 / 0.5 fractions put the
+## nearest split over 200-470 tiles of depth, and only trees kept a shadow. The fitted splits, as Godot
+## reads them, end just past the ground in view at every zoom, on Low and the others and with either far
+## plane, over 5 texels a tile (Low's 2048 map zoomed out); `--ortho-shadows=old` (the fixed fractions) fails.
+
+
+func _sun_shadow_ortho(settle: Callable, fitter: SunShadows, sun: DirectionalLight3D, cam: Camera3D) -> void:
+	var far_was := cam.far
+	var old_was: bool = SunShadows.old_ortho
+	var godot_end := func(fraction: float) -> float:
+		return cam.near + fraction * (cam.far - cam.near)  # Godot's split end under an orthographic camera
+	for old: bool in [false, true]:
+		SunShadows.old_ortho = old
+		var ok := true
+		var said := []
+		for q in ["low", "high", "ultra"]:
+			fitter.apply_quality(q)
+			for far: float in [2000.0, 4710.0]:
+				cam.far = far
+				for z: float in [6.0, 30.0, 80.0]:
+					settle.call(0.0, 50.0, z, true)
+					var furthest := fitter.view_depths.y
+					var low := sun.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+					# The useful splits' end: the first of two (Low), the third of four.
+					var end: float = godot_end.call(sun.directional_shadow_split_1 if low else sun.directional_shadow_split_3)
+					var first: float = godot_end.call(sun.directional_shadow_split_1)
+					var good := is_finite(furthest) and end >= furthest and end <= furthest / 0.8 * SunShadows.STEP + 1.0 and first > cam.near
+					var tx := SunShadows.texels_per_tile(cam, sun, fitter.atlas)
+					good = good and tx > 5.0
+					ok = ok and good
+					if not good or z == 30.0:
+						said.append("%s far %d zoom %d: ground to %.1f, useful splits to %.1f, first %.1f, %.1f texels" % [q, int(far), int(z), furthest, end, first, tx])
+		if old:
+			check(not ok, "--ortho-shadows=old: the fixed fractions spread the splits far past the ground in view: %s" % "; ".join(said.slice(0, 3)))
+		else:
+			check(ok, "orthographic views: the splits end just past the ground in view with any far plane, over 5 texels a tile: %s" % "; ".join(said))
+	SunShadows.old_ortho = old_was
+	cam.far = far_was
+	fitter.apply_quality("high")
+
+
 ## Steps 2-3, the tester's edge cases: each preset's blur at the furthest zoom and in Factorio's view
 ## (F6, orthographic: its own texels), the sun size put on and taken off mid-game while zooming,
 ## --shadow-pancake, a look's own sun size, and --sun-step with the Cinematic look's moving sun.
@@ -841,8 +885,8 @@ func _sun_shadow_soft_edges(settle: Callable, fitter: SunShadows, sun: Direction
 	# The orthographic camera's texels: its box (no widening with depth) round the nearest split.
 	fitter.apply_quality("high")
 	settle.call(0.0, 50.0, 30.0, true)
-	var d := sun.directional_shadow_max_distance
-	var depth := d * sun.directional_shadow_split_1 - cam.near
+	# (Godot's own under an orthographic camera: the split a fraction of the camera's near-to-far range.)
+	var depth := (cam.far - cam.near) * sun.directional_shadow_split_1
 	var vs := cam.get_viewport().get_visible_rect().size
 	var half := Vector2(cam.size * 0.5 * vs.x / vs.y, cam.size * 0.5)
 	var want := float(fitter.atlas) * 0.5 / (2.0 * sqrt(half.x * half.x + half.y * half.y + depth * depth * 0.25))

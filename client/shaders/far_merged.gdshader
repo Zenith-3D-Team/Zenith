@@ -23,6 +23,9 @@ uniform bool nature = false;
 uniform bool ground_low = false;
 
 varying vec3 world_pos;
+global uniform float f3d_time;
+instance uniform float f3d_lod_fade = 1.0;
+#define F3D_ZFADE_SECONDS 0.4
 
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -35,6 +38,24 @@ global uniform vec4 f3d_weather_wet;
 global uniform vec4 f3d_weather_puddle;
 
 void fragment() {
+	// A far chunk's merge or unmerge cross-fading (zoom_lod.gd): the same 4x4 screen door and timed
+	// f3d_lod_fade values as factorio_material.gdshaderinc. Shadows stay whole.
+	if (f3d_lod_fade != 1.0 && !IN_SHADOW_PASS) {
+		float lod_fade = f3d_lod_fade;
+		if (lod_fade >= 10.0) {
+			lod_fade = clamp(mod(f3d_time - (lod_fade - 10.0) + 3600.0, 3600.0) / F3D_ZFADE_SECONDS, 0.0, 1.0);
+		} else if (lod_fade <= -10.0) {
+			lod_fade = 2.0 + clamp(mod(f3d_time - (-lod_fade - 10.0) + 3600.0, 3600.0) / F3D_ZFADE_SECONDS, 0.0, 1.0);
+		}
+		int bx = int(FRAGCOORD.x) & 3;
+		int by = int(FRAGCOORD.y) & 3;
+		int ba = bx ^ by;
+		int bayer = ((ba & 1) << 3) | ((by & 1) << 2) | (ba & 2) | ((by & 2) >> 1);
+		float d = (float(bayer) + 0.5) / 16.0;
+		if (lod_fade < 1.5 ? d >= lod_fade : d < lod_fade - 2.0) {
+			discard;
+		}
+	}
 	vec3 col = clamp(COLOR.rgb, 0.0, 1.0);
 	col *= col;
 	float packed = floor(clamp(COLOR.a, 0.0, 1.0) * 255.0 + 0.5);

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Space Age</title>
+<meta name="zenith-doc" content="group=Start-up &amp; content; order=6; summary=How Zenith shows Factorio's planets and space platforms: each planet's sky, ground and special data, and what happens when you change surface.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}svg .m{fill:var(--muted)}svg .hl{stroke:var(--accent);stroke-width:2}
+.fig svg.wide{min-width:640px}
+.controls button,.controls select,.controls input{min-height:34px;font:inherit}.controls button.on{border-color:var(--accent);background:var(--code)}
+.controls input[type=search],.controls input[type=text]{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;flex:1 1 200px;min-width:0}
+.controls input[type=range]{flex:1 1 180px;min-width:0}
+.panel{background:var(--code);border-radius:6px;padding:8px 12px;margin:8px 0;font-size:14px}
+.bar{height:14px;background:var(--code);border:1px solid var(--line);border-radius:7px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent2);width:0}
+.steps{list-style:none;margin:8px 0;padding:0}.steps li{max-width:none}.steps button{display:block;width:100%;text-align:left;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;margin:3px 0;min-height:34px;font:inherit;cursor:pointer}.steps button.cur{border-color:var(--accent);background:var(--code)}.steps button.skip{opacity:.45}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:700px){.grid2{grid-template-columns:1fr}}
+.sw{display:inline-block;width:14px;height:14px;border-radius:3px;border:1px solid var(--line);vertical-align:-2px;margin-right:4px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Space Age</h1>
+<p class="lead">Every planet and every space platform is a "surface" in Factorio. Zenith shows one surface at a time, gives each planet its own sky, and draws the few things that only exist on one planet: Vulcanus' demolishers, Fulgora's lightning, Gleba's plants and legged enemies, Aquilo's frozen machines.</p>
+
+<h2>What it does and why</h2>
+<p>Factorio simulates everything; the bridge mod only reports what the client needs to draw. The surface you stand on decides what the mod sends. When it changes (a rocket, a cargo pod, the remote view's Surfaces panel) the mod sends <code>surface</code>, forgets the client's subscriptions, and the client throws away its chunks, entities and live layers and subscribes again round the new position. The map and the sky are per surface too.</p>
+<p>Each planet's look is a table in <code>client/scripts/world/sky.gd</code> (<code>PLANETS</code>), taken from the planet's <code>surface_render_parameters</code> in Factorio. A space platform has no air, so it uses a separate sky (<code>space_sky.gdshader</code>) with the planets turning in it.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg class="wide" viewBox="0 0 960 330" role="img" aria-label="Planet data flow">
+<rect class="box" x="10" y="20" width="270" height="130" rx="6"/><text x="20" y="42">Bridge mod (Factorio side)</text>
+<text x="20" y="62" class="m">planets.lua: planet, seg, terr, lt, pg, sp,</text><text x="20" y="78" class="m">legs, fz, rk, cp, pst</text>
+<text x="20" y="98" class="m">platforms.lua: plat (every 60 ticks)</text><text x="20" y="114" class="m">space.lua: hub, silo, pad, collector screens</text><text x="20" y="130" class="m">pollution.lua</text>
+<rect class="box" x="340" y="20" width="270" height="130" rx="6"/><text x="350" y="42">Messages (UDP, docs/PROTOCOL.md)</text>
+<text x="350" y="62" class="m">planet: properties, day length, light</text><text x="350" y="78" class="m">surface: you changed surface</text><text x="350" y="94" class="m">seg, terr, lt, pg, sp, legs, fz, cp</text><text x="350" y="110" class="m">plat: platforms, days of each planet</text>
+<path class="a" d="M280 85H340"/>
+<rect class="box" x="670" y="20" width="280" height="130" rx="6"/><text x="680" y="42">Client</text>
+<text x="680" y="62" class="m">main.gd _on_surface (reset layers)</text><text x="680" y="78" class="m">world/sky.gd, planet_spin.gd</text><text x="680" y="94" class="m">demolishers.gd, territories.gd</text><text x="680" y="110" class="m">fx/lightning.gd, vehicle_anim.gd</text><text x="680" y="126" class="m">ui/factorio/space_map.gd, platform_*.gd</text>
+<path class="a" d="M610 85H670"/>
+<rect class="box" x="10" y="190" width="940" height="120" rx="6"/><text x="20" y="212">On a surface change the client resets (main.gd _on_surface):</text>
+<text x="20" y="234" class="m">world, Distant Horizon, movers, belt items and lanes, ground items, decoratives, inserter arms, signal lights,</text>
+<text x="20" y="250" class="m">working glow, fluids and power, wires, ghosts, remote fog, pollution, predicted builds, combat, fx, turrets,</text>
+<text x="20" y="266" class="m">rockets, collectors, quality marks. Then the avatar snaps to the new position (or the remote view looks there).</text>
+<text x="20" y="290" class="m">Platforms: chunks of space-platform-foundation tiles over empty-space; asteroids move as movers.</text>
+</svg><figcaption>What the bridge sends and what the client rebuilds. Names are those found in the code in this run.</figcaption></figure>
+
+<h2>Try it: pick a planet</h2>
+<p>The colours and numbers are the real <code>PLANETS</code> table of <code>sky.gd</code>. The day length is <code>planet_spin.gd</code>'s fallback table in game ticks (the live bridge sends each planet's own). The slider is an <strong>illustration</strong>: a plain blend between the table's day and night colours by Factorio's darkness curve (0 until daytime 0.25, 0.85 from 0.45 to 0.55, 0 again at 0.75). The real client adds golden and blue hours (<code>twilight</code>) on top.</p>
+<div class="fig">
+<div class="controls" id="planets" role="group" aria-label="Planet"></div>
+<div class="grid2">
+<div>
+<div id="sky" style="height:150px;border-radius:8px;border:1px solid var(--line)"></div>
+<div class="controls"><label for="tod">Daytime</label><input type="range" id="tod" min="0" max="1" step="0.005" value="0" aria-label="Time of day"><span class="tag" id="todt"></span></div>
+<div class="panel" id="nums"></div>
+</div>
+<div>
+<h3 id="ptitle"></h3>
+<ul id="pfacts"></ul>
+</div>
+</div>
+</div>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>Light comes from the game.</strong> <code>planet</code> gives the surface properties, <code>ticks_per_day</code>, <code>always_day</code>, <code>min_brightness</code>, <code>solar_power_multiplier</code> and the dusk / evening / morning / dawn fractions. <code>sky</code> carries the time of day and darkness.</li>
+<li><strong>Vulcanus.</strong> A demolisher is one segmented unit that Factorio keeps out of the entity list. While demolishers are about, the mod sends each segment's place every 2 ticks (<code>SEG_INTERVAL</code>; with none found it only looks every 120 ticks); the client glides each part between messages and drops them after 2 s without one (<code>STALE</code>). Territories (<code>terr</code>) are sent on arrival, every 3,600 ticks and when a demolisher dies; the client draws their borders as thin red strips (0.18 tiles wide).</li>
+<li><strong>Fulgora.</strong> Factorio 2.1 has no event or field for where a bolt lands, so the mod searches for <code>lightning</code> entities near the focus and sends each strike once (<code>lt</code>): every 3 ticks while a storm is on (<code>LIGHTNING_INTERVAL</code>), every 12 ticks when idle on a planet that has lightning, and only every 300 ticks elsewhere; a strike a lightning rod caught is placed on the rod. The client draws the bolt for 0.6 s (36 ticks, the prototype's <code>effect_duration</code>) with a flash.</li>
+<li><strong>Gleba and Aquilo.</strong> Plant growth (<code>pg</code>), spawners' units out (<code>sp</code>) and frozen machines (<code>fz</code>) are re-sent about once a second (<code>LIFE_INTERVAL</code> 60 ticks); the legs of spider-like units (<code>legs</code>) every 4 ticks while any are near (every 30 ticks when none were found). A pentapod's legs are real <code>spider-leg</code> entities.</li>
+<li><strong>Space platforms.</strong> <code>plat</code> lists the force's platforms (at most 32) every 60 ticks, with the day length and time of day of each planet, so the planets in the platform's sky turn as the game says and stop when it pauses.</li>
+<li><strong>Travel.</strong> <code>rk</code> when a launch is ordered, <code>cp</code> for cargo pods near the focus, <code>pst</code> when a platform changes state. The bridge's character has no player to ride, so <code>land</code> and <code>plat_board</code> move it along the same routes.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Item</th><th>What</th></tr>
+<tr><td><code>--sky=&lt;planet&gt;[@&lt;daytime 0..1&gt;]</code></td><td>Show another planet's sky and hold the time of day (screenshots against the mock).</td></tr>
+<tr><td><code>--space-ambient=&lt;0-4&gt;</code></td><td>Ambient light on platforms as a share of the planet's by day. Default 0.65 (<code>SPACE_AMBIENT</code>); also a lighting debug menu slider.</td></tr>
+<tr><td><code>--map-territory=old</code></td><td>Vulcanus' territory stripes as before they had a layer of their own.</td></tr>
+<tr><td><code>--addon-weather=off</code></td><td>Turns the Immersive Weather add-on off.</td></tr>
+<tr><td>Settings &gt; Graphics &gt; clouds</td><td>Clouds and their ground shadows on or off (<code>sky.gd</code>).</td></tr>
+<tr><td><code>/f3d-platform</code></td><td>Admin command to list platforms, <code>new [planet]</code>, <code>board &lt;index or name&gt;</code>, <code>leave [planet]</code>.</td></tr>
+<tr><td>Intervals (constants)</td><td><code>planets.lua</code>, while busy: SEG 2, LIGHTNING 3, LEGS 4, POD 10 ticks; idle looks: seg 120, lt 12, legs 30, cp 30; LIFE 60; TERRITORY 3,600. <code>platforms.lua</code>: INTERVAL 60, MAX_PLATFORMS 32.</td></tr>
+<tr><td>Surface switch cost</td><td>100-175 ms in <code>_on_surface</code>, measured in the long windowed soak run on Direct3D 12 (<code>PROGRESS.md</code>, perf-soak).</td></tr>
+</table></div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li><strong>Aquilo's frozen machines and heat radii</strong> (<code>fz</code>, and <code>heat</code> in the <code>planet</code> message) reach the client and are kept in <code>ui_model.gd</code> as <code>frozen</code> and <code>heating_radius</code>. A search of <code>client/scripts</code>, the tests and the add-on sources in this run found nothing that reads them: no frozen look and no heat-radius drawing exists yet.</li>
+<li><strong>Gleba's plant growth and spawners' units out</strong> (<code>pg</code>, <code>sp</code>, kept as <code>plant_growth</code> and <code>spawner_units</code>, and belt spoilage freshness <code>bf</code> as <code>belt_freshness</code>) are likewise stored and read by nothing else in the client code searched. The spider legs (<code>legs</code>) are the part of Gleba's data that is drawn (<code>vehicle_anim.gd</code>).</li>
+<li>The sky file's own comment says Aquilo has neither clouds nor fog, while its table has a faint haze (0.02). The table is shown above.</li>
+<li>Surface switching is a rebuild: a switch is a visible hitch (100-175 ms), and a ride in a cargo pod fades the camera over the change (ride.gd).</li>
+<li>Immersive Enemies' Gleba support (add-on 0.1.3) and the add-on API steps were headless and offline-render tested; a live Factorio play-test is pending (<code>STATUS.md</code>).</li>
+<li>The slider above is an illustration; the day-length values are the client's fallback table, not read from your game.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/world/sky.gd</code> (<code>PLANETS</code>, <code>SPACE_AMBIENT</code>), <code>planet_spin.gd</code>, <code>weather_state.gd</code>, <code>territories.gd</code>, <code>demolishers.gd</code>, <code>client/shaders/space_sky.gdshader</code>.</li>
+<li><code>client/scripts/fx/lightning.gd</code>, <code>world/vehicle_anim.gd</code> (spider legs), <code>main.gd</code> (<code>_on_surface</code>).</li>
+<li><code>client/scripts/ui/factorio/space_map.gd</code>, <code>space_panels.gd</code>, <code>platform_info.gd</code>, <code>planet_info.gd</code>.</li>
+<li><code>mod/factorio-3d-bridge/scripts/planets.lua</code>, <code>platforms.lua</code>, <code>space.lua</code>; <code>docs/PROTOCOL.md</code> ("Planets", "Space platforms", "Space Age's screens").</li>
+<li><code>PROGRESS.md</code> anchors: <code>#enemies-gleba</code>, <code>#v032-first-open</code>, <code>#perf-soak</code>.</li>
+</ul>
+</main>
+<script>
+const C=(r,g,b)=>[Math.round(r*255),Math.round(g*255),Math.round(b*255)];
+const P={
+ nauvis:{n:"Nauvis",day:25200,zen:[C(.27,.47,.76),C(.012,.02,.05)],hor:[C(.7,.8,.88),C(.05,.07,.12)],sun:[1.1,.12],amb:[.6,.12],shadow:.25,cover:.46,haze:0,stars:1.0,lt:false,
+  f:["Clouds with soft ground shadows (opacity 0.25, cover 0.46).","Weather by the Immersive Weather add-on (rain and storms; --addon-weather=off).","Pollution drawn per surface (pollution.lua; the client switches it in _on_surface).","Enemy nests, biters, spitters and worms; the Immersive Enemies add-on gives them ragdolls and corpses."]},
+ vulcanus:{n:"Vulcanus",day:5400,zen:[C(.36,.2,.12),C(.05,.025,.02)],hor:[C(.86,.56,.3),C(.2,.08,.04)],sun:[1.15,.14],amb:[.62,.15],shadow:0,cover:1,haze:.045,stars:.25,lt:false,
+  f:["No cloud shadows (cover 1.0); a yellow haze (strength 0.045).","Demolishers: about forty segments each, sent every 2 ticks and glided between messages (demolishers.gd).","Territory borders as thin red strips on the ground and a layer on the map (territories.gd, map_territory.gdshader); resent every 3,600 ticks.","Lava is ordinary tiles (lava, lava-hot); nothing models lava damage."]},
+ fulgora:{n:"Fulgora",day:10800,zen:[C(.3,.26,.4),C(.015,.01,.035)],hor:[C(.68,.58,.7),C(.07,.04,.1)],sun:[.95,.08],amb:[.56,.1],shadow:.25,cover:.4,haze:0,stars:.5,lt:true,
+  f:["Stormier clouds (cover 0.4, the most cloud of the five).","Lightning: the mod scans every 3 ticks in a storm (12 idle); the client draws a jagged blue-white bolt from 32 tiles up for 0.6 s with a flash on the ground and sky.","The sky's own night storm flashes come 3 to 12 s apart (LIGHTNING_GAP in sky.gd).","A strike a lightning rod caught is placed on the rod; the rod's window shows its charge (pw)."]},
+ gleba:{n:"Gleba",day:36000,zen:[C(.42,.55,.42),C(.02,.04,.03)],hor:[C(.78,.82,.62),C(.07,.1,.07)],sun:[1.0,.12],amb:[.62,.13],shadow:.25,cover:.46,haze:.025,stars:.6,lt:false,
+  f:["Clouds (0.25, 0.46) and a haze that is yellow by day and green at night (strength 0.025).","Plants' growth (pg), spawners' units out (sp) and spoilage freshness on belts are sent and stored, but nothing else in the client reads them yet; spider legs (legs) every 4 ticks are drawn.","Immersive Enemies 0.1.3: wrigglers, strafers, stompers and egg rafts with ragdolls, acid goo and olive blood.","Day length 36,000 ticks in the fallback table (10 minutes)."]},
+ aquilo:{n:"Aquilo",day:72000,zen:[C(.42,.52,.66),C(.01,.015,.035)],hor:[C(.75,.82,.9),C(.05,.07,.11)],sun:[.75,.08],amb:[.52,.1],shadow:0,cover:1,haze:.02,stars:1.0,lt:false,
+  f:["The dimmest sun (0.75 by day) under a cold sky; no cloud shadows.","Frozen machines (fz) and heat sources' radii (heat) are sent and stored, but nothing in the client reads them yet, so no frozen look is drawn.","The longest day: 72,000 ticks in the fallback table (20 minutes)."]},
+ space:{n:"Space platform",day:0,zen:[C(.03,.03,.05),C(.0,.0,.01)],hor:[C(.04,.04,.07),C(.0,.0,.01)],sun:[1,1],amb:[.6,.6],shadow:0,cover:1,haze:0,stars:1.0,lt:false,space:true,
+  f:["No air: space_sky.gdshader, near black, with each planet turning in the sky by its own day length (planet_spin.gd).","Ambient light is 0.65 of the planet's by day (SPACE_AMBIENT); the sun keeps its strength.","Foundation tiles over empty-space; asteroids move as movers; plat every 60 ticks.","Ride a rocket up, drop in a cargo pod down: rk, cp, pst."]}};
+const ORDER=["nauvis","vulcanus","fulgora","gleba","aquilo","space"];
+let cur="nauvis";
+const $=id=>document.getElementById(id);
+const css=a=>"rgb("+a[0]+","+a[1]+","+a[2]+")";
+const mix=(a,b,t)=>[0,1,2].map(i=>Math.round(a[i]+(b[i]-a[i])*t));
+function dark(t){ // Factorio's darkness over daytime 0 (noon) .. 1
+ if(t<.25)return 0; if(t<.45)return .85*(t-.25)/.2; if(t<=.55)return .85; if(t<.75)return .85*(.75-t)/.2; return 0}
+function render(){
+ const p=P[cur];
+ $("planets").innerHTML="";
+ ORDER.forEach(k=>{const b=document.createElement("button");b.textContent=P[k].n;if(k===cur)b.className="on";b.onclick=()=>{cur=k;render()};$("planets").appendChild(b)});
+ const t=parseFloat($("tod").value),d=Math.min(1,dark(t)/.85);
+ const z=mix(p.zen[0],p.zen[1],d),h=mix(p.hor[0],p.hor[1],d);
+ $("sky").style.background="linear-gradient(to bottom,"+css(z)+","+css(h)+")";
+ const secs=p.day?Math.round(t*p.day/60):0;
+ $("todt").textContent=(t===0?"noon":t<.5?"day "+t.toFixed(2):"night "+t.toFixed(2))+(p.day?", "+secs+" s into a "+Math.round(p.day/60)+" s day":"");
+ $("ptitle").textContent=p.n;
+ const n=$("nums");n.innerHTML="";
+ const rows=p.space?[["Sky","space_sky.gdshader, near black (the swatch is an illustration)"],["Ambient","0.65 of the planet's by day"]]:
+  [["Day length (fallback)",p.day+" ticks"],["Sun energy day / night",p.sun[0]+" / "+p.sun[1]],["Ambient energy day / night",p.amb[0]+" / "+p.amb[1]],["Cloud shadow / cover",p.shadow+" / "+p.cover+(p.cover>=1?" (none)":"")],["Haze strength",String(p.haze)],["Stars",String(p.stars)],["Lightning",p.lt?"yes":"no"]];
+ rows.forEach(r=>{const l=document.createElement("div");const s=document.createElement("strong");s.textContent=r[0]+": ";l.appendChild(s);l.appendChild(document.createTextNode(r[1]));n.appendChild(l)});
+ const ul=$("pfacts");ul.innerHTML="";
+ p.f.forEach(x=>{const li=document.createElement("li");li.textContent=x;ul.appendChild(li)});
+}
+$("tod").addEventListener("input",render);
+render();
+</script>
+</body></html>

@@ -217,7 +217,8 @@ static func network_line(nets) -> Control:
 
 ## Fields the mod sent that no row of the spec shows (a newer game's settings).
 static func _unlisted(spec: Array, f: Dictionary) -> Array:
-	var named := {"connect_to_logistic_network": true, "logistic_condition": true}
+	# (The sections' wire choices show in their headers, circuit_window.gd.)
+	var named := {"connect_to_logistic_network": true, "logistic_condition": true, "input_networks": true, "output_networks": true}
 	var stack: Array = spec.duplicate()
 	while not stack.is_empty():
 		var s = stack.pop_back()

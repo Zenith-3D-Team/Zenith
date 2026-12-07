@@ -2,6 +2,9 @@
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/basis.hpp>
+#include <godot_cpp/variant/packed_int64_array.hpp>
+#include <godot_cpp/variant/vector2.hpp>
+#include <godot_cpp/variant/vector2i.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 
 #include <algorithm>
@@ -411,7 +414,130 @@ Array InserterArmsNative::rig_arms_impl(const PackedFloat32Array &inp, const Pac
 	return result(outs, 5, wr, gr, held_grip, max_stretch);
 }
 
+Array InserterArmsNative::rest_index(const Array &recs, const PackedByteArray &kinds) const {
+	static const StringName s_proto_id("proto_id"), s_pos("pos");
+	Array inserters;
+	Dictionary belts;
+	const int64_t nk = kinds.size();
+	const uint8_t *k = kinds.ptr();
+	const int64_t n = recs.size();
+	for (int64_t i = 0; i < n; i++) {
+		Object *rec = recs[i];
+		if (rec == nullptr) {
+			continue;
+		}
+		const int64_t pid = rec->get(s_proto_id);
+		if (pid < 0 || pid >= nk) {
+			continue;
+		}
+		const uint8_t kind = k[pid];
+		if (kind == 1) {
+			inserters.push_back(rec);
+		} else if (kind == 2 || kind == 3) {
+			const Vector2 pos = rec->get(s_pos);
+			const Vector2i cell((int32_t)std::floor((double)pos.x), (int32_t)std::floor((double)pos.y));
+			PackedFloat32Array pts = belts.get(cell, PackedFloat32Array());
+			belts.erase(cell);  // (pts the only owner: the appends below copy nothing)
+			pts.push_back(pos.x);
+			pts.push_back(pos.y);
+			pts.push_back(kind == 3 ? 1.0f : 0.6f);
+			belts[cell] = pts;
+		}
+	}
+	Array r;
+	r.push_back(inserters);
+	r.push_back(belts);
+	return r;
+}
+
+Array InserterArmsNative::rest_batches(const Array &batches, const Dictionary &live) const {
+	Array out;
+	const int64_t nb = batches.size();
+	for (int64_t b = 0; b < nb; b++) {
+		const Array batch = batches[b];
+		const int mode = (int)(int64_t)batch[0];
+		const PackedInt64Array units = batch[1];
+		const PackedFloat32Array rows = batch[2];
+		const PackedFloat32Array params = batch[3];
+		const int stride = mode == 0 ? 6 : (mode == 1 ? 17 : 5);
+		const int64_t n = units.size();
+		Array entry;
+		if ((int64_t)rows.size() < n * stride) {
+			entry.push_back(Variant());
+			entry.push_back(0);
+			entry.push_back(0);
+			out.push_back(entry);
+			continue;
+		}
+		PackedFloat32Array inp;
+		bool all = true;
+		if (!live.is_empty()) {
+			for (int64_t i = 0; i < n; i++) {
+				if (live.has(units[i])) {
+					all = false;
+					break;
+				}
+			}
+		}
+		int64_t kept = n;
+		int64_t first = 0;
+		if (all) {
+			inp = rows;
+			if ((int64_t)inp.size() > n * stride) {
+				inp.resize(n * stride);
+			}
+		} else {
+			inp.resize(n * stride);
+			float *w = inp.ptrw();
+			const float *r = rows.ptr();
+			kept = 0;
+			for (int64_t i = 0; i < n; i++) {
+				if (live.has(units[i])) {
+					continue;
+				}
+				if (kept == 0) {
+					first = i;
+				}
+				std::copy(r + i * stride, r + (i + 1) * stride, w + kept * stride);
+				kept++;
+			}
+			inp.resize(kept * stride);
+		}
+		if (kept == 0) {
+			entry.push_back(Variant());
+			entry.push_back(0);
+			entry.push_back(0);
+			out.push_back(entry);
+			continue;
+		}
+		Array res;
+		if (mode == 0) {
+			PackedInt32Array caps;
+			caps.resize(3);
+			caps.fill(0);
+			res = sprite_arms_impl(inp, caps, params);
+		} else if (mode == 1) {
+			PackedInt32Array caps;
+			caps.resize(5);
+			caps.fill(0);
+			res = rig_arms_impl(inp, caps, params);
+		} else {
+			PackedInt32Array caps;
+			caps.resize(3);
+			caps.fill(0);
+			res = model_arms_impl(inp, caps, params);
+		}
+		entry.push_back(res);
+		entry.push_back(kept);
+		entry.push_back(first);
+		out.push_back(entry);
+	}
+	return out;
+}
+
 void InserterArmsNative::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("rest_index", "recs", "kinds"), &InserterArmsNative::rest_index);
+	ClassDB::bind_method(D_METHOD("rest_batches", "batches", "live"), &InserterArmsNative::rest_batches);
 	ClassDB::bind_method(D_METHOD("sprite_arms", "inp", "caps", "params"), &InserterArmsNative::sprite_arms);
 	ClassDB::bind_method(D_METHOD("model_arms", "inp", "caps", "params"), &InserterArmsNative::model_arms);
 	ClassDB::bind_method(D_METHOD("basic_arms", "inp", "caps", "params"), &InserterArmsNative::basic_arms);

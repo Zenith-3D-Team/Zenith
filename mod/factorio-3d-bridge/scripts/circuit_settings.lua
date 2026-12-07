@@ -11,7 +11,7 @@ local M = {}
 
 -- b: boolean (0/1 on the wire); s: SignalID ({type, name} or {}); c: circuit condition
 -- ({first_signal?, comparator, constant? | second_signal?, ful: 0/1}); e:<define>: an enum from
--- defines.control_behavior.<define>, by name.
+-- defines.control_behavior.<define>, by name; n: CircuitNetworkSelection ({red, green} as 0/1).
 local G = {
   { "circuit_enable_disable", "b" }, { "circuit_condition", "c" },
   { "connect_to_logistic_network", "b" }, { "logistic_condition", "c" },
@@ -114,6 +114,11 @@ M.FIELDS = {
     { "damage_taken_signal", "s" }, { "read_empty_slots", "b" }, { "empty_slots_signal", "s" },
   },
 }
+-- 2.1.7: which wires (red, green or both) the Input and the Output section use. Every
+-- LuaControlBehavior has the two fields; they read nil where the behaviour can't choose, and then
+-- aren't sent.
+local NETWORKS = { { "input_networks", "n" }, { "output_networks", "n" } }
+
 -- Behaviour types that have their own windows (combinators in circuits.lua, display panels in
 -- entity_ui.lua).
 local OWN = { arithmetic_combinator = true, decider_combinator = true, selector_combinator = true,
@@ -217,6 +222,11 @@ local function value_out(kind, v)
     return M.signal_out(v)
   elseif kind == "c" then
     return M.condition_out(v)
+  elseif kind == "n" then
+    if type(v) ~= "table" then
+      return nil
+    end
+    return { red = v.red == false and 0 or 1, green = v.green == false and 0 or 1 }
   end
   return enum(kind:sub(3)).values[v]
 end
@@ -234,6 +244,14 @@ local function value_in(kind, v)
     return M.signal_in(v) or false -- false: clear it
   elseif kind == "c" then
     return M.condition_in(v)
+  elseif kind == "n" then
+    if type(v) ~= "table" then
+      return nil
+    end
+    local function wire(w)
+      return not (w == 0 or w == false)
+    end
+    return { red = wire(v.red), green = wire(v.green) }
   end
   return type(v) == "string" and enum(kind:sub(3)).names[v] or nil
 end
@@ -257,7 +275,8 @@ local function in_logistic_network(e)
 end
 
 -- `gui.cc`: {o (behaviour type), w (0/1: on a circuit network), ln (0/1: inside a logistic
--- network), nets = {r, g} (network ids, 0 none), f = {field = value}}, or nil when the entity
+-- network), nets = {r, g} (network ids, 0 none), f = {field = value}, input_networks and
+-- output_networks among them where the behaviour has them}, or nil when the entity
 -- has no circuit connection of this kind. Factorio makes the behaviour when its window opens;
 -- this does the same (from on_tick, so every peer does it).
 function M.info(e)
@@ -272,12 +291,14 @@ function M.info(e)
   end
   local r, g = M.networks(e)
   local out = { o = name, w = (r ~= 0 or g ~= 0) and 1 or 0, nets = { r = r, g = g }, f = {} }
-  for _, f in ipairs(fields) do
-    local okv, v = pcall(function() return b[f[1]] end)
-    if okv then
-      local okc, wire = pcall(value_out, f[2], v)
-      if okc and wire ~= nil then
-        out.f[f[1]] = wire
+  for _, list in ipairs({ fields, NETWORKS }) do
+    for _, f in ipairs(list) do
+      local okv, v = pcall(function() return b[f[1]] end)
+      if okv then
+        local okc, wire = pcall(value_out, f[2], v)
+        if okc and wire ~= nil then
+          out.f[f[1]] = wire
+        end
       end
     end
   end
@@ -297,16 +318,18 @@ function M.apply(e, f)
     return "No circuit settings here"
   end
   local first_err
-  for _, spec in ipairs(fields) do
-    if f[spec[1]] ~= nil then
-      local v = value_in(spec[2], f[spec[1]])
-      if v ~= nil then
-        if v == false and spec[2] == "s" then
-          v = nil
-        end
-        local ok, err = pcall(function() b[spec[1]] = v end)
-        if not ok and not first_err then
-          first_err = err
+  for _, list in ipairs({ fields, NETWORKS }) do
+    for _, spec in ipairs(list) do
+      if f[spec[1]] ~= nil then
+        local v = value_in(spec[2], f[spec[1]])
+        if v ~= nil then
+          if v == false and spec[2] == "s" then
+            v = nil
+          end
+          local ok, err = pcall(function() b[spec[1]] = v end)
+          if not ok and not first_err then
+            first_err = err
+          end
         end
       end
     end

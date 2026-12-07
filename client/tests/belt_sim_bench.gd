@@ -3,10 +3,12 @@ extends SceneTree
 ## some sparse) and straight runs that end nowhere (backing up and standing), at every belt speed.
 ##
 ##   godot --headless --path client -s res://tests/belt_sim_bench.gd -- [--items=80000] [--ticks=600]
-##       [--packed=0.5] [--deadend=0.5] [--rec=<record.py json> --tile=N] [--gd | --native]
+##       [--packed=0.5] [--deadend=0.5] [--rec=<record.py json> --tile=N] [--gd | --native] [--valid]
 ##
 ## --rec tiles a recording's lanes and first tick N times instead (its lanes leading nowhere stop).
 ## The C++ twin (BeltSimNative) when its extension is loaded; --gd times belt_sim.gd.
+## --valid: no two items closer than 64 anywhere (as it is, a packed loop's items are 42 apart across each corner and
+## its seam: fine for the block move, a state the game can't be in, and one the walk (--belt-sim-walk) works at for ever).
 
 const BeltSim := preload("res://scripts/world/belt_sim.gd")
 const SPEEDS := [8, 16, 24, 32]
@@ -14,6 +16,7 @@ const SPEEDS := [8, 16, 24, 32]
 var sim: RefCounted
 var next_unit := 1
 var next_uid := 1
+var valid_gaps := false
 
 
 func _initialize() -> void:
@@ -41,12 +44,21 @@ func _initialize() -> void:
 				tile = int(kv[1])
 			"--gd", "--native":
 				which = kv[0].substr(2)
+			"--valid":
+				valid_gaps = true
 	const ReplayS := preload("res://tests/belt_sim_replay.gd")
 	sim = ReplayS.make_sim(which)
 	if sim == null:
 		quit(2)
 		return
 	sim.edge_mode = BeltSim.EDGE_STOP
+	if not (sim is BeltSim):
+		# (--native) The walk's switches are belt_sim.gd statics; the C++ twin takes them as properties.
+		sim.set("gap_walk", BeltSim.gap_walk)
+		sim.set("side_rule", BeltSim.side_rule)
+		sim.set("side_limit", BeltSim.side_limit)
+		sim.set("split_state", BeltSim.split_state)
+	print("walk: ", sim.get("gap_walk") if not (sim is BeltSim) else BeltSim.gap_walk)
 	var t0 := Time.get_ticks_msec()
 	sim.step_to(0)
 	if rec != "":
@@ -119,15 +131,33 @@ func _fill(keys: Array, lens: Array, density: float, packed: bool) -> int:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = next_unit
 	var gap := 64
+	var d := 1 << 20  # (--valid) from the last item placed (on the lanes behind) to this lane's entry
+	var first_back := -1  # (--valid) from the first item placed to its lane's entry, for the loop's seam
+	var before := 0
 	for i in keys.size():
 		var len: int = lens[i]
 		var pos := len - 1
+		if valid_gaps:
+			pos = len - maxi(1, gap - d)
 		var lane_items := PackedInt64Array()
 		var plist := []
 		while pos >= 0:
 			if packed or rng.randf() < density:
 				plist.push_front(pos)
 			pos -= gap if packed else rng.randi_range(64, 140)
+		if valid_gaps:
+			if i == keys.size() - 1 and first_back >= 0:
+				# (the seam: the last lane's front items against the first one placed)
+				while not plist.is_empty() and int(plist[0]) + first_back < gap:
+					plist.pop_front()
+			if plist.is_empty():
+				d += len
+			else:
+				d = int(plist[0])
+				if first_back < 0:
+					first_back = before + len - int(plist[plist.size() - 1])
+			if first_back < 0:
+				before += len
 		for q in plist:
 			lane_items.append_array([next_uid, 1 + (next_uid % 7), q, 1])
 			next_uid += 1

@@ -26,6 +26,7 @@ const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 const BeltBlur := preload("res://scripts/world/belt_blur.gd")
 const WeatherState := preload("res://scripts/world/weather_state.gd")
+const PlumeStyle := preload("res://scripts/fx/plume_style.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Switches := preload("res://scripts/switches.gd")
 
@@ -50,6 +51,8 @@ var watch := AddonWatch.new(self)
 var _terrain_owner := ""
 ## The add-on whose weather overrides (api.weather) are active now, "" for none.
 var _weather_owner := ""
+## The add-on whose machine plume overrides (api.fx) are active now, "" for none.
+var _fx_owner := ""
 ## Add-ons' windows: over the HUD, under Zenith's menus.
 var layer := CanvasLayer.new()
 var ui_root := Control.new()
@@ -61,6 +64,8 @@ var _tell_pending := false  # game_started until _tell_started: an add-on starti
 var _holder = null  # the AddonApi that has the camera
 var _holder_input := true
 var _input_locked := false
+var _alt_mode_held := false
+var _alt_mode_chord := false
 var _mouse_managed := false
 var _hidden_by := {}  # add-on id -> true while it wants the interface hidden
 var _hidden_nodes: Array = []  # [CanvasLayer, visible before]
@@ -283,6 +288,8 @@ func game_ended() -> void:
 	_drop_lifts()
 	_drop_camera_mods()
 	_set_link(false)
+	_alt_mode_held = false
+	_alt_mode_chord = false
 	_game_on = false
 	_tell_pending = false
 	# The next game starts flat until an add-on gives it hills again.
@@ -292,6 +299,9 @@ func game_ended() -> void:
 	if _weather_owner != "":
 		WeatherState.clear()
 		_weather_owner = ""
+	if _fx_owner != "":
+		PlumeStyle.clear()
+		_fx_owner = ""
 	_start_held()  # add-ons stopped for this game's Factorio mods start again
 
 
@@ -580,6 +590,8 @@ func release_camera(api) -> void:
 	if _holder != api or api == null:
 		return
 	_holder = null
+	_alt_mode_held = false
+	_alt_mode_chord = false
 	_unlock_input()
 	var r = rig()
 	if r != null:
@@ -646,7 +658,9 @@ func _push_view_cone() -> void:
 	if w == null or not w.has_method("set_view_cone"):
 		return
 	var r = rig()
-	w.set_view_cone(r != null and _holder != null and bool(r.use_view_cone()))
+	# (The rig's taken_cone is set only here while an add-on holds the camera, and cleared by its hand_back; the
+	# stutter probe's "fly" route sets it too, flying the camera as an add-on would.)
+	w.set_view_cone(r != null and bool(r.use_view_cone()))
 
 
 ## While an add-on has the camera and the player's controls, the events of its camera keys are
@@ -668,8 +682,29 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	for action in _holder.keys._camera_actions():
 		if event.is_action(action):
+			if _alt_mode_held and key.pressed and not key.echo:
+				_alt_mode_chord = true
 			get_viewport().set_input_as_handled()
 			return
+	if keys_blocked() or debug_menu_open() or not InputMap.has_action("alt_mode"):
+		_alt_mode_held = false
+		_alt_mode_chord = false
+		return
+	if Controls.pressed(event, "alt_mode"):
+		_alt_mode_held = true
+		_alt_mode_chord = false
+		get_viewport().set_input_as_handled()
+	elif key.pressed and not key.echo and _alt_mode_held and not event.is_action("alt_mode"):
+		_alt_mode_chord = true
+	elif event.is_action_released("alt_mode"):
+		if _alt_mode_held and not _alt_mode_chord:
+			var hud = game_node("hud")
+			var ui = hud.get("ui") if hud != null else null
+			if ui != null and ui.has_method("set_alt_mode"):
+				ui.set_alt_mode(not bool(ui.alt_mode))
+			get_viewport().set_input_as_handled()
+		_alt_mode_held = false
+		_alt_mode_chord = false
 
 
 ## Add-ons' keys are off while the player types or Zenith's menus are over the game.

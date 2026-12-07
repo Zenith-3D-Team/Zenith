@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trains, vehicles and robots</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=2; summary=How things that move (trains, cars, spidertrons, robots, creatures) are drawn smoothly from sparse position updates.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}svg .mut{fill:var(--muted)}
+.fig svg.wide{min-width:700px}.fig canvas{width:100%}
+.controls button,.controls select,.controls input[type=search]{min-height:34px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
+.controls input[type=range]{min-width:160px;min-height:34px}.controls label{display:flex;gap:6px;align-items:center;min-height:34px}.controls input[type=checkbox]{width:20px;height:20px}
+.bar{height:16px;border-radius:3px;background:var(--accent2)}.bar.new{background:var(--ok)}.bar.old{background:var(--warn)}
+
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Trains, vehicles and robots</h1>
+<p class="lead">How things that move (trains, cars, spidertrons, robots, creatures) are drawn smoothly from sparse position updates.</p>
+
+<h2>What it does and why</h2>
+<p>The bridge mod sends the positions of movers (message <code>mv</code>) every <code>f3d-mover-interval</code> ticks (2 by default, longer when the server is under load), only inside the focus radius. That radius is the player's <strong>Entity distance</strong> setting (128 tiles on the Medium and High presets, 96 on Low), which the bridge caps at the map setting <code>f3d-max-focus-radius</code> (192 by default); the map view and minimap show trains further out. The client draws each mover on the game's own clock, a little behind it, between its last two positions, so motion is steady instead of lurching.</p>
+<p>Two paths exist. Flying robots and walking creatures, which come in hundreds, are drawn <strong>on the GPU</strong> from per-mover records (a record holds the last few positions and the ticks they are drawn at; the shaders work out where the mover is each frame). Trains, cars, spidertrons, pods and characters are few, so they are ordinary nodes moved every frame. Worker robots have a third helper: with <code>rb</code> the bridge sends each robot's <em>leg</em> (start, target, start tick) only when it changes, and the client flies it, instead of polling every robot's position.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg class="wide" viewBox="0 0 920 270" role="img" aria-label="Mover data flow">
+<rect class="box" x="10" y="20" width="200" height="86" rx="6"/><text x="20" y="42">bridge mod</text><text x="20" y="60">scripts/movers.lua: mv</text><text x="20" y="76">scripts/robots.lua: rb legs</text><text x="20" y="92">inside the focus radius</text>
+<rect class="box" x="260" y="20" width="200" height="86" rx="6"/><text x="270" y="42">movers.gd</text><text x="270" y="60">client/scripts/world</text><text x="270" y="76">position history, game clock,</text><text x="270" y="92">sweep of simulated robots</text>
+<path class="a" d="M210 63H260"/>
+<rect class="box" x="510" y="0" width="200" height="60" rx="6"/><text x="520" y="22">mover_records.gd</text><text x="520" y="40">robots, creatures: on the GPU</text>
+<rect class="box" x="510" y="80" width="200" height="60" rx="6"/><text x="520" y="102">node movers</text><text x="520" y="120">trains, cars, spidertrons, pods</text>
+<path class="a" d="M460 45L510 30M460 80L510 110"/>
+<rect class="box" x="760" y="0" width="150" height="60" rx="6"/><text x="770" y="22">robot_swarm.gd</text><text x="770" y="40">one MultiMesh a part</text>
+<rect class="box" x="760" y="80" width="150" height="60" rx="6"/><text x="770" y="102">MoversNative</text><text x="770" y="120">rail_heights (C++)</text>
+<path class="a" d="M710 30H760M710 110H760"/>
+<rect class="box" x="510" y="170" width="400" height="60" rx="6"/><text x="520" y="192">MoversNative (C++, client/native/belt_sim/src/movers_native.cpp)</text><text x="520" y="210">positions: the robots' grid sweep, 128 a slice; motion-vector transforms</text>
+<path class="a" d="M610 140V170" stroke-dasharray="4 4"/>
+<text x="10" y="260" class="mut">A parked node mover skips position, rails, wheels, shadow and lift work until something changes.</text>
+</svg><figcaption>Robots and creatures take the top path; wheeled and tracked movers the middle one.</figcaption></figure>
+
+<h2>Try it: a node mover's states</h2>
+<p>Click a state to see what Zenith does there. This is for a node mover (a train or car). "Move rails" simulates a rail change under a parked train: it stays awake for 121 frames (<code>RAILS_WAKE_FRAMES</code>, the rail grid's rebuild interval plus 1). The frame counter runs at 60 a second.</p>
+<figure class="fig"><svg id="sm" class="wide" viewBox="0 0 700 180" role="img" aria-label="State diagram">
+<g id="st">
+<g data-s="moving" transform="translate(40,50)"><rect class="box" width="150" height="60" rx="8"/><text x="14" y="26">Moving</text><text x="14" y="44" class="mut">every frame worked out</text></g>
+<g data-s="still" transform="translate(275,50)"><rect class="box" width="150" height="60" rx="8"/><text x="14" y="26">Settled (parked)</text><text x="14" y="44" class="mut">skipped</text></g>
+<g data-s="awake" transform="translate(510,50)"><rect class="box" width="150" height="60" rx="8"/><text x="14" y="26">Awake 121 frames</text><text x="14" y="44" class="mut">after a rail change</text></g>
+</g>
+<path class="a" d="M190 70H275M275 95H190M425 70H510M510 95H425"/>
+<text x="198" y="62" font-size="11">stops</text><text x="196" y="112" font-size="11">moves</text>
+<text x="430" y="62" font-size="11">rails change</text><text x="430" y="112" font-size="11">121 frames</text>
+</svg>
+<div class="controls"><button id="pl">Play</button><button id="rl">Move rails</button><button id="mv">New position</button><button id="stp">Stop</button></div>
+<div style="height:10px;background:var(--code);border-radius:5px;overflow:hidden"><div id="awb" style="height:10px;width:0;background:var(--warn)"></div></div>
+<div id="desc" class="callout">Click a state.</div>
+<figcaption>States of one node mover (<code>--mover-skip-still</code>). Frame counter: <span id="fr">0</span>. The orange bar is the awake countdown.</figcaption></figure>
+
+<h2>Rails and bogie heights</h2>
+<p>A wagon's two bogies (the wheel trucks) sit 2 tiles each side of its centre (<code>BOGIE</code> in <code>movers.gd</code>), so on a ramp it climbs and pitches with the slope, as Factorio's wagons do. For every moving train the bogie points go to <code>MoversNative.rail_heights</code> in one call a frame, over C++'s copy of each chunk's rail index (chunks no train has needed are dropped from that copy every 600 frames). Measured headless: 60 trains went from 1.11 to 0.42 ms. Elevated rails use the GDScript path (<code>--elevated-trains=old</code> forces it too).</p>
+
+<h2>Robots</h2>
+<ul>
+<li>A simulated robot is a record with flags: state in bits 0-2 (0 flying to target, 1 flying in a direction, 2 hovering, 3 orbiting, 4 following), then cargo (8), low energy (16), has next leg (32), next cargo (64), working (128), charging (256), snap (512), returning to a personal roboport (1024): the <code>RB_*</code> constants in <code>movers.gd</code>, the same bits as the <code>rb</code> wire message.</li>
+<li>Robots near the camera are found by a sweep in slices of 128 (<code>SIM_GRID_SLICE</code>); each slice's positions come from one <code>MoversNative.positions</code> call (243 to 109 microseconds, measured headless). A robot not heard from for 360 ticks (<code>SIM_EXPIRE_TICKS</code>) is dropped.</li>
+<li><strong>Personal roboport robots that return</strong> hover above the owner and shrink into the character's back (<code>--robot-dock-anim=off</code> makes them vanish instantly again). Below, the real timing.</li>
+<li>Charging robots draw Factorio's electric arc and cyan sparks (<code>--robot-charge-sparks=off</code>); Alt-mode shows the carried item (<code>--alt-robot-items=off</code>).</li>
+</ul>
+<h3>Try it: a docking robot</h3>
+<p>The robot first eases to a point 2.35 tiles above the owner for 0.22 s (<code>DOCK_HOVER_H</code>, <code>DOCK_HOVER_S</code>), then dives to the character's back for 0.28 s (<code>DOCK_DIVE_S</code>) along a curve that rises 0.55 tiles (<code>DOCK_ARC_LIFT</code>) while shrinking to 0.14 of its size (<code>DOCK_END_SCALE</code>); at most 48 dock animations run at once (<code>MAX_DOCK_ANIMS</code>) and a robot further than 16 tiles away does not animate (<code>DOCK_MAX_DIST</code>). The start distance and the back's height below are an illustration; the curve is the code's.</p>
+<figure class="fig"><canvas id="dk" width="760" height="230" aria-label="Docking path"></canvas>
+<div class="controls"><button id="dkp">Replay</button><label>Time <input type="range" id="dkt" min="0" max="500" value="0"></label><span id="dki"></span></div>
+<figcaption>Side view. Left: the robot's start; the character stands on the right. Grey: the path. The dot's size is the robot's scale.</figcaption></figure>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li>Positions arrive every 2 ticks by default; each is stamped with the game tick and drawn a little behind the game's clock between the last two. The message says how far apart updates are (<code>p</code>), so the client draws movers far enough behind to glide over the whole gap.</li>
+<li>A jump bigger than <code>TELEPORT</code> (12 tiles, or more when a long time passed: the gap in ticks times 1.6 tiles a tick, <code>TRAIN_SPEED</code>) snaps instead of gliding; a mover missing from 3 consecutive frames (<code>MISSING_FRAMES</code>) is removed. A gap over 40 ticks between positions means "standing still" (<code>STILL_TICKS</code>), as Factorio moves a flying robot's reported position only about every 20 ticks.</li>
+<li>The bridge does not search the whole focus area every time: it searches again every 8 ticks (<code>SCAN_TICKS</code>), keeps the movers found and only reads their positions in between, and, with keeps a 48-tile box round the focus fresh (<code>NEAR_MOVER_RADIUS</code>; the <code>/f3d-perf near_rate</code> option, on by default). A robot that appears between searches shows up to 8 ticks late.</li>
+<li>With <code>rb</code> on (a client whose hello says <code>rb: 1</code>), <code>mv</code> leaves out logistic and construction robots; <code>/f3d-perf robot_sim off</code> in the game goes back to <code>mv</code> plus <code>rc</code> (carried items).</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>What off / old gives</th></tr>
+<tr><td><code>--mover-skip-still=off</code></td><td>on</td><td>Work out every node mover every frame; by default a settled one skips its work and stays awake 121 frames after rails change.</td></tr>
+<tr><td><code>--native-rail-height=off</code></td><td>on</td><td>Bogie heights in GDScript (<code>world.rail_height</code> twice a mover), not <code>MoversNative.rail_heights</code>.</td></tr>
+<tr><td><code>--native-mover-sweep=off</code></td><td>on</td><td>Robot sweep: one <code>MoverRecords.position</code> per robot in GDScript.</td></tr>
+<tr><td><code>--native-movers=off</code></td><td>on</td><td>GDScript motion-vector transforms for robots and walking creatures instead of <code>MoversNative</code>.</td></tr>
+<tr><td><code>--mover-pick-3d=off</code></td><td>on</td><td>Floor entities beat 3D vehicle/train boxes when picking (third person).</td></tr>
+<tr><td><code>--movers-dress-new=all</code>, <code>--movers-build-new=all</code></td><td>budgeted</td><td>Every new mover dressed and made as its record is read, however many come in one frame.</td></tr>
+<tr><td><code>--robot-dock-anim=off</code>, <code>--robot-charge-sparks=off</code>, <code>--alt-robot-items=off</code></td><td>on</td><td>Docking animation, charging sparks, carried-item icons.</td></tr>
+<tr><td><code>--elevated-trains=old</code></td><td>new</td><td>Elevated rails as before: 3 tiles, rails found by selection boxes, no pitch, signals on the ground.</td></tr>
+</table></div>
+<p>Key numbers (<code>PROGRESS.md</code>; all <em>measured headless</em>): 40 parked trains 3.67 to 0.13 ms a frame; 60 trains' bogie heights 1.11 to 0.42 ms; robot sweep 243 to 109 us; a 1,520-mover burst frame 132-220 to about 6 ms (with <code>--movers-build-new</code>).</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>None of the figures above has been seen in a window; the personal-robot docking, charging sparks and carried-item icons have been checked headless only (live Factorio play-test pending).</li>
+<li>Movers beyond the Entity distance are not sent (the map shows trains further); unmodelled mod movers appear as sprite or icon cards.</li>
+<li>Rail grids are rebuilt at most every 120 frames (<code>RAIL_REBUILD_FRAMES</code> in <code>world.gd</code>), so a rail change under a train can answer from the old grid for up to 121 frames.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/world/movers.gd</code>: node movers, history, rails, robot sweep, docking.</li>
+<li><code>client/scripts/world/mover_records.gd</code>, <code>robot_swarm.gd</code>, <code>robot_items.gd</code>: GPU-drawn robots and creatures.</li>
+<li><code>client/native/belt_sim/src/movers_native.cpp</code>: sweep positions, rail heights, motion vectors.</li>
+<li><code>mod/factorio-3d-bridge/scripts/movers.lua</code>, <code>robots.lua</code>: what the game sends.</li>
+<li>PROGRESS.md anchors: perf-movers-m1, perf-w3-movers, perf-fix-r1, elevated-trains, roboport-robot-docking-alt, stream-stutters.</li>
+</ul>
+</main>
+<script>
+(function(){
+function $(i){return document.getElementById(i)}
+function col(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+var D={moving:'Moving: position, rails, wheels, shadow and lift are worked out every frame, drawn between the last two samples on the game clock.',
+still:'Settled: a node mover that a whole frame left where it was (same place, facing, rail height and pitch, wheels unsteered) skips all of that. Measured headless: 40 parked trains 3.67 to 0.13 ms a frame.',
+awake:'Awake: rails changed near it, so for 121 frames (until world.gd has rebuilt its rail grid) it is worked out again before it may settle.'};
+var cur='moving',fr=0,awakeLeft=0,play=false;
+function sel(s){cur=s;$('desc').textContent=D[s];var g=$('st').children;
+ for(var i=0;i<g.length;i++){g[i].firstChild.style.stroke=g[i].dataset.s===s?col('--accent'):'';g[i].firstChild.style.strokeWidth=g[i].dataset.s===s?3:1}}
+var g=$('st').children;for(var i=0;i<g.length;i++)(function(e){e.style.cursor='pointer';e.onclick=function(){sel(e.dataset.s)}})(g[i]);
+$('stp').onclick=function(){awakeLeft=0;sel('still')};
+$('mv').onclick=function(){awakeLeft=0;sel('moving')};
+$('rl').onclick=function(){awakeLeft=121;sel('awake')};
+$('pl').onclick=function(){play=!play;this.textContent=play?'Pause':'Play'};
+setInterval(function(){fr++;$('fr').textContent=fr;
+ if(awakeLeft>0){awakeLeft--;if(awakeLeft===0)sel('still')}
+ $('awb').style.width=(awakeLeft/121*100)+'%';
+ if(play&&fr%180===0){var o=['moving','still','awake'];var n=o[(o.indexOf(cur)+1)%3];if(n==='awake')awakeLeft=121;sel(n)}},1000/60);
+sel('moving');
+/* docking: DockAnim in movers.gd _step_docking */
+var cv=$('dk'),c=cv.getContext('2d'),HOV=0.22,DIVE=0.28,HH=2.35,ARC=0.55,ENDS=0.14,t0=0,run=false,start=0;
+function sm(x){return x*x*(3-2*x)}
+function pt(e){ /* tiles: x right, y up; start (-6,1.2) hover (0,HH) end (0.5,1.0) = back of the character (illustration) */
+ var S={x:-6,y:1.2},H={x:0,y:HH},E={x:0.5,y:1.0},p,sc=1;
+ if(e<HOV){var u=sm(e/HOV);p={x:S.x+(H.x-S.x)*u,y:S.y+(H.y-S.y)*u}}
+ else{var t=Math.min(1,(e-HOV)/DIVE),u2=sm(t),mid={x:(H.x+E.x)/2,y:(H.y+E.y)/2+ARC};
+  var a={x:H.x+(mid.x-H.x)*u2,y:H.y+(mid.y-H.y)*u2},b={x:mid.x+(E.x-mid.x)*u2,y:mid.y+(E.y-mid.y)*u2};
+  p={x:a.x+(b.x-a.x)*u2,y:a.y+(b.y-a.y)*u2};sc=1+(ENDS-1)*Math.pow(u2,1.4)}
+ return {x:p.x,y:p.y,s:sc}}
+function dd(){var W=cv.width=Math.max(300,Math.floor(cv.parentNode.clientWidth-24)),H=230,e=+$('dkt').value/1000,k=Math.min(W/9,70),ox=W*0.62,gy=H-30;
+ c.clearRect(0,0,W,H);c.strokeStyle=col('--line');c.lineWidth=2;c.beginPath();c.moveTo(0,gy);c.lineTo(W,gy);c.stroke();
+ c.fillStyle=col('--muted');c.fillRect(ox-6,gy-1.0*k-10,12,1.0*k+10);c.font='12px sans-serif';c.fillText('character',ox-26,gy+16);
+ c.strokeStyle=col('--muted');c.lineWidth=1;c.beginPath();for(var i=0;i<=100;i++){var q=pt(i/200),X=ox+q.x*k,Y=gy-q.y*k;if(i)c.lineTo(X,Y);else c.moveTo(X,Y)}c.stroke();
+ var q=pt(e),X=ox+q.x*k,Y=gy-q.y*k;c.fillStyle=col('--accent');c.beginPath();c.arc(X,Y,3+9*q.s,0,6.3);c.fill();
+ $('dki').textContent='t = '+e.toFixed(2)+' s ('+(e<HOV?'hover leg':'dive leg')+'), scale '+q.s.toFixed(2)+', height '+q.y.toFixed(2)+' tiles'}
+$('dkt').oninput=function(){run=false;dd()};
+$('dkp').onclick=function(){run=true;start=performance.now();$('dkt').value=0};
+function anim(){if(run){var e=(performance.now()-start)/1000;if(e>=HOV+DIVE){e=HOV+DIVE;run=false}$('dkt').value=Math.round(e*1000);dd()}requestAnimationFrame(anim)}
+window.addEventListener('resize',dd);dd();anim();
+})();
+</script>
+</body></html>

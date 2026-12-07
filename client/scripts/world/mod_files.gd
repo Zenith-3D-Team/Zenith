@@ -18,6 +18,7 @@ extends RefCounted
 ## once either has finished: each thread opens its own
 ## file handle per zip (one isn't safe to share). Zips are read through their own index (_zip_index).
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const Switches := preload("res://scripts/switches.gd")
 
 const BUILT_IN := ["core", "base", "space-age", "quality", "elevated-rails", "recycler"]
@@ -60,7 +61,7 @@ static func set_mods(mods: Dictionary) -> void:
 		_found = _built_in()
 	_mutex.unlock()
 	if changed:
-		_task = WorkerThreadPool.add_task(_scan_locked)
+		_task = RtMarks.add_task(_scan_locked)
 
 
 ## Whether every mod has been found (no scan running).

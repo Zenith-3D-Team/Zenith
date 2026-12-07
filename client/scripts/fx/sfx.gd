@@ -22,7 +22,8 @@ extends Node3D
 ##
 ## The UI calls the static helper: `Sfx.play_ui("gui-click")` (core/sound/<name>.ogg), with
 ## `const Sfx := preload("res://scripts/fx/sfx.gd")`. Without an instance or an install it does
-## nothing.
+## nothing. Factorio's utility sounds go by their name instead: `Sfx.play_utility("entity_settings_copied")`
+## (utility_sounds.gd: the install's table, its volume, aggregation and sound category).
 ##
 ## `--sfx-log` prints every sound started and, every 5 s, how many voices are busy, the loudest
 ## peaks, and sounds started over the same file.
@@ -36,6 +37,8 @@ const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const Ambience := preload("res://scripts/fx/ambience.gd")
 const Switches := preload("res://scripts/switches.gd")
+const UtilitySounds := preload("res://scripts/fx/utility_sounds.gd")
+const UiSounds := preload("res://scripts/ui/factorio/ui_sounds.gd")
 
 const ONE_SHOT_VOICES := 24
 const UI_VOICES := 4
@@ -96,6 +99,43 @@ const REPEAT_MSEC := 40
 ## between machines of about the same loudness.
 const KEEP_BONUS := 1.4
 
+## Spatial 3D sound (Settings > Sound "Spatial 3D sound", [sound] spatial_audio, on by default;
+## `--spatial-audio=on|off` for one run; FxSettings.spatial). Off: Factorio's sound as above (heard
+## from the middle of the screen, turned only with the camera's yaw, Factorio's fade curves). On, with
+## Godot's own 3D mixing (no extra library):
+## - the listener is the camera's ears: turned with its full orientation (pitch too), at the point
+##   it looks at (ear height), pulled back towards the camera as it zooms out; in first person, the
+##   camera itself;
+## - loudness falls as 1/distance past SPATIAL_REF tiles (physical inverse distance), faded to nothing
+##   at SPATIAL_RANGE times Factorio's audible distance so voices still free up;
+## - air absorption: high frequencies (above SHELF_HZ) drop with distance, AIR_DB_PER_TILE up to
+##   AIR_MAX_DB, by the players' high-shelf filter; sounds behind the listener lose up to REAR_DB more
+##   (the head's shadow), so front and back differ on stereo too;
+## - stronger panning (SPATIAL_PANNING), and surround speakers pan front/back by Godot's speaker mode;
+## - Doppler: working loops of moving sources (trains, cars, tanks, spidertrons) rise in pitch as they
+##   come near and fall as they go, from their speed between scans, which also glides their position
+##   between scans. One-shots stay put.
+const SPATIAL_REF := 5.0
+const SPATIAL_RANGE := 1.25
+const SPATIAL_PANNING := 1.6
+const EAR_HEIGHT := 1.6
+## The camera within this many tiles of the point it looks at: first person, it is the listener.
+const FIRST_PERSON_NEAR := 4.0
+const SHELF_HZ := 3000.0
+const AIR_DB_PER_TILE := 0.3
+const AIR_MAX_DB := 18.0
+const REAR_DB := 5.0
+## Tiles a second (1 tile = 1 m).
+const SPEED_OF_SOUND := 343.0
+const DOPPLER_MIN := 0.75
+const DOPPLER_MAX := 1.35
+## A source or the listener moving faster than this between two looks has jumped, not moved.
+const MAX_SOUND_SPEED := 150.0
+## Godot's AudioStreamPlayer3D defaults, put back when spatial sound is turned off.
+const GODOT_PANNING := 1.0
+const GODOT_FILTER_DB := -24.0
+const GODOT_FILTER_HZ := 5000.0
+
 static var instance = null  # the Sfx node, untyped so its own methods can be called
 
 ## The kinds an add-on can replace or mute (each also with a detail: "step/grass").
@@ -136,7 +176,12 @@ class LoopVoice:
 	var curve := ""
 	var fade_in := 0.13
 	var fade_out := 0.33
+	var pitch := 1.0  # the source's "pitch" (a vehicle layer following its activity), 1 for the rest
 	var wanted := false
+	# Spatial sound: where the scan last put its source, when, and its speed since (tiles a second).
+	var src := Vector3.ZERO
+	var seen_msec := 0
+	var vel := Vector3.ZERO
 
 
 class Shot:
@@ -179,9 +224,19 @@ var _loops: Array = []  # LoopVoice
 var _shots: Array = []  # Shot
 var _ui: Array = []  # AudioStreamPlayer
 var _ui_next := 0
+var _ui_key: Array = []  # per UI voice: the definition it plays ("" none), for aggregation
+var _ui_started := PackedInt64Array()  # per UI voice: msec it started
+var _ui_length := PackedFloat32Array()  # per UI voice: seconds it lasts
+var _utility_unknown := {}  # names asked for that the table hasn't: said once
 var _addon_loops: Dictionary = {}  # id -> AddonLoop
 var _next_addon_loop := 1
 var _zoom_height := 0.0
+## Spatial sound as applied to the players now (FxSettings.spatial is what was asked for).
+var _spatial_on := false
+var _hear_focus := Vector3.ZERO  # spatial: the point looked at, which the scans go round
+var _listener_vel := Vector3.ZERO
+var _listener_last := Vector3.ZERO
+var _listener_moved := false
 var _last_played := {}  # path -> msec
 var _last_spot := {}  # path -> where it last played (the pool's repeat check)
 var _agg_victim: Shot = null  # _aggregate's: the voice a nearer sound of the same kind takes
@@ -203,11 +258,29 @@ var _stat_dropped := 0
 
 ## A click or other window sound: "gui-click", "gui-tab", "inventory-move"... (Factorio's
 ## core/sound names), or a full path relative to Factorio's data folder. Its kind is "ui/<name>"
-## unless given.
+## unless given. A click name ("gui-click", "gui-back"...) goes through ui_sounds.gd's style table
+## while a UI is hooked (--ui-clicks=on): played once with the clicked control's own at the frame's end.
 static func play_ui(sound: String, volume := 1.0, kind := "", bus := "UI") -> void:
+	if UiSounds.takes(sound):
+		return
 	if instance != null and is_instance_valid(instance):
 		var path := sound if sound.ends_with(".ogg") else "core/sound/%s.ogg" % sound
 		instance.play_flat(path, volume, kind if kind != "" else "ui/" + path.get_file().get_basename(), bus)
+
+
+## One of Factorio's utility sounds by its name ("entity_settings_pasted" or "entity-settings-pasted";
+## utility_sounds.gd): GUI and alert ones not positional on the UI / Alerts bus, the others on their
+## category's bus (Effects, Walking, Enemies) at `pos` (Vector3, or Vector2 in tiles), not positional
+## without one. The table's volume and aggregation, a random variation; the settings' volumes are the
+## buses'. GUI ones have the kind "ui/<file>" as play_ui's, the others `kind`. An unknown name (or one
+## whose files aren't there) plays nothing and is said once in the log. True when it started. `gain`
+## multiplies the table's volume (a utility constant's modifier, as clear_cursor_volume_modifier).
+static func play_utility(name: String, pos: Variant = null, kind := "", gain := 1.0) -> bool:
+	if instance == null or not is_instance_valid(instance):
+		return false
+	if gain != 1.0:
+		return instance.utility(name, pos, kind, gain)
+	return instance.utility(name, pos, kind)
 
 
 ## An add-on's replace (`files` non-empty) or mute (`files` empty) of `kind`, on top of its stack.
@@ -285,8 +358,12 @@ func _ready() -> void:
 		p.bus = "UI"
 		add_child(p)
 		_ui.append(p)
+		_ui_key.append("")
+		_ui_started.append(0)
+		_ui_length.append(0.0)
 	ambience.name = "Ambience"
 	add_child(ambience)
+	_sync_spatial()
 	if FxSettings.log_sounds:
 		print("sfx: Factorio sounds %s, %d loop voices, volumes %s" % [
 			"from " + SoundBank.data_dir() if SoundBank.available() else "not found (silent)", _loops.size(), FxSettings.volumes])
@@ -319,6 +396,12 @@ func _player_3d() -> AudioStreamPlayer3D:
 ## Hears from above the point the camera looks at, turned like the camera, so sounds pan with
 ## the view. Factorio hears from the middle of the screen. `camera_distance` (camera_rig.gd's) zooms.
 func set_listener(focus: Vector2, camera: Camera3D, camera_distance := DEFAULT_CAMERA_DISTANCE) -> void:
+	_sync_spatial()
+	if _spatial_on and camera != null:
+		_zoom_height = maxf(0.0, camera_distance - DEFAULT_CAMERA_DISTANCE) * 0.5
+		ambience.zoom = 54.0 / maxf(camera_distance, 1.0)
+		_spatial_listener(focus, camera)
+		return
 	var basis := Basis.IDENTITY
 	if camera != null:
 		var forward := -camera.global_transform.basis.z
@@ -330,13 +413,34 @@ func set_listener(focus: Vector2, camera: Camera3D, camera_distance := DEFAULT_C
 	ambience.zoom = 54.0 / maxf(camera_distance, 1.0)
 
 
+## Spatial sound's listener: the camera's full turn, at the point looked at pulled back towards the
+## camera by the zoom (or the camera itself in first person).
+func _spatial_listener(focus: Vector2, camera: Camera3D) -> void:
+	var cam := camera.global_transform.orthonormalized()
+	var ground := Vector3(focus.x, EAR_HEIGHT, focus.y)
+	_hear_focus = Vector3(focus.x, LISTENER_HEIGHT, focus.y)
+	var ear := cam.origin if cam.origin.distance_to(ground) <= FIRST_PERSON_NEAR else ground + cam.basis.z * _zoom_height
+	listener.global_transform = Transform3D(cam.basis, ear)
+
+
+## The point the sound scans go round (fx.gd): the listener, or with spatial sound the point looked at.
 func listener_position() -> Vector3:
-	# Out of the tree (a test's effects, or while the scene closes) a global position is an error.
-	return listener.global_position if listener.is_inside_tree() else listener.position
+	if _spatial_on:
+		return _hear_focus
+	return _ear().origin
 
 
-## How loud a sound at `pos` is heard, 0 to 1: Factorio's fade over the audible distance.
+## Where the listener is and how it is turned. Out of the tree (a test's effects, or while the scene
+## closes) a global transform is an error.
+func _ear() -> Transform3D:
+	return listener.global_transform if listener.is_inside_tree() else listener.transform
+
+
+## How loud a sound at `pos` is heard, 0 to 1: Factorio's fade over the audible distance, or with
+## spatial sound spatial_gain.
 func distance_gain(pos: Vector3, reach := 1.0, curve := "") -> float:
+	if _spatial_on:
+		return spatial_gain(pos, reach, curve)
 	var here := listener_position()
 	var flat := Vector2(pos.x - here.x, pos.z - here.z).length()
 	var d := sqrt(flat * flat + _zoom_height * _zoom_height)
@@ -355,6 +459,73 @@ func distance_gain(pos: Vector3, reach := 1.0, curve := "") -> float:
 		"S-curve":
 			return 1.0 - smoothstep(0.0, 1.0, x)
 	return pow(1.0 - x, 1.5)
+
+
+## Spatial sound's loudness at `pos`, 0 to 1: full within SPATIAL_REF tiles (more for a sound that
+## carries further), then 1/distance from the listener's ears, faded to nothing at SPATIAL_RANGE
+## times the audible distance. A sound with no fade ("none") stays whole within that range.
+func spatial_gain(pos: Vector3, reach := 1.0, curve := "") -> float:
+	var r := maxf(reach, 0.05)
+	var d := _ear().origin.distance_to(pos)
+	var x := d / (AUDIBLE_DISTANCE * SPATIAL_RANGE * r)
+	if x >= 1.0:
+		return 0.0
+	if curve == "none":
+		return 1.0
+	return minf(1.0, SPATIAL_REF * sqrt(r) / maxf(d, 0.001)) * (1.0 - smoothstep(0.6, 1.0, x))
+
+
+## Spatial sound's high-frequency loss for a player heard at `heard` (its volume_db, linear): air
+## absorption by distance, and more from behind. Godot's high shelf takes
+## (1 - min(1, heard)) * attenuation_filter_db with attenuation off, so the filter's dB is set to give
+## the wanted loss at this loudness.
+func _shape(p: AudioStreamPlayer3D, heard: float) -> void:
+	var ear := _ear()
+	var to := p.global_position - ear.origin
+	var d := to.length()
+	var loss := minf(AIR_MAX_DB, d * AIR_DB_PER_TILE)
+	if d > 0.5:
+		loss += REAR_DB * maxf(0.0, (ear.basis.inverse() * (to / d)).z)
+	p.attenuation_filter_db = clampf(-loss / maxf(1.0 - minf(heard, 1.0), 0.05), -80.0, 0.0)
+
+
+## Doppler pitch for a source moving at `vel` (tiles a second) heard by the moving listener.
+func doppler(pos: Vector3, vel: Vector3) -> float:
+	var to := pos - _ear().origin
+	if to.length() < 0.5:
+		return 1.0
+	var apart := (vel - _listener_vel).dot(to.normalized())  # > 0: moving apart
+	return clampf(SPEED_OF_SOUND / maxf(SPEED_OF_SOUND + apart, 1.0), DOPPLER_MIN, DOPPLER_MAX)
+
+
+## Applies the asked-for spatial setting to every 3D player when it changed.
+func _sync_spatial() -> void:
+	if FxSettings.spatial != _spatial_on:
+		_apply_spatial(FxSettings.spatial)
+
+
+func _apply_spatial(on: bool) -> void:
+	_spatial_on = on
+	_listener_moved = false
+	_listener_vel = Vector3.ZERO
+	for v: LoopVoice in _loops:
+		_dress(v.player)
+		v.vel = Vector3.ZERO
+		v.seen_msec = 0
+		if not on:
+			v.player.pitch_scale = 1.0
+	for s: Shot in _shots:
+		_dress(s.player)
+	for l: AddonLoop in _addon_loops.values():
+		if l.player is AudioStreamPlayer3D:
+			_dress(l.player)
+
+
+## A 3D player's panning and filter for spatial sound, or Godot's defaults without it.
+func _dress(p: AudioStreamPlayer3D) -> void:
+	p.panning_strength = SPATIAL_PANNING if _spatial_on else GODOT_PANNING
+	p.attenuation_filter_cutoff_hz = SHELF_HZ if _spatial_on else GODOT_FILTER_HZ
+	p.attenuation_filter_db = GODOT_FILTER_DB
 
 
 ## A positional one-shot of a file. The file's definition in Factorio's prototypes, when found,
@@ -477,6 +648,7 @@ func start_addon_loop(owner: String, sound: Variant, pos: Variant, volume: float
 		p3.pitch_scale = l.pitch
 		p3.volume_db = -80.0
 		p3.global_position = pos
+		_dress(p3)
 		l.positional = true
 		l.pos = pos
 		l.player = p3
@@ -649,9 +821,12 @@ func _play(path: String, def: SoundBank.SoundDef, pos: Vector3, volume: float, s
 	s.length = maxf(stream.get_length(), 0.05) / maxf(speed, 0.05)
 	s.player.global_position = pos
 	s.player.volume_db = linear_to_db(maxf(volume * gain, 0.0001))
+	if _spatial_on:
+		_shape(s.player, volume * gain)
 	s.player.pitch_scale = speed
 	s.player.bus = bus
 	s.player.play()
+	_played += 1
 	_note(path, pos)
 	return true
 
@@ -854,6 +1029,67 @@ func _heard(s: Shot) -> float:
 	return s.volume * distance_gain(s.player.global_position, s.reach, s.curve)
 
 
+## play_utility's, on this instance.
+func utility(name: String, pos: Variant = null, kind := "", gain := 1.0) -> bool:
+	var def := UtilitySounds.def(name)
+	if def == null:
+		var k := UtilitySounds.key(name)
+		if not _utility_unknown.has(k):
+			_utility_unknown[k] = true
+			print("sfx: no utility sound \"%s\" (not in the install's %s, or its files missing): not played" % [k, UtilitySounds.FILE])
+		return false
+	var bus := UtilitySounds.bus(name)
+	var flat := UtilitySounds.flat(name)
+	if not flat and (pos is Vector3 or pos is Vector2):
+		var at: Vector3 = pos if pos is Vector3 else Vector3((pos as Vector2).x, 0.5, (pos as Vector2).y)
+		var before := _played
+		play_def(def, at, bus, gain, kind)
+		return _played != before
+	var now := Time.get_ticks_msec()
+	var factor := _aggregate_flat(def, now)
+	if factor <= 0.0:
+		_count(bus, "agg", true)
+		return false
+	var i := def.pick()
+	var path := def.files[i]
+	var volume := def.volume_of(i) * factor * gain
+	if kind == "" and UtilitySounds.category(name) == "gui-effect":
+		kind = "ui/" + path.get_file().get_basename()
+	_utility_key = def.key
+	var ok := false
+	if kind != "" and _kinds_on:
+		_play_kind(kind, path, null, null, volume, bus)  # muted or replaced by an add-on
+		ok = _utility_key == ""  # _flat started a voice (and took the key)
+	else:
+		ok = _flat(path, volume, bus)
+	_utility_key = ""
+	return ok
+
+
+var _utility_key := ""  # the definition _flat's next voice plays (utility()), for aggregation
+var _played := 0  # positional one-shots started, so utility() can tell whether play_def's started
+
+
+## Factorio's aggregation for sounds not positional (the UI voices): the volume factor for one more of
+## `def` now, 0 when it is dropped.
+func _aggregate_flat(def: SoundBank.SoundDef, now: int) -> float:
+	if def.max_count <= 0:
+		return 1.0
+	var n := 0
+	for j in _ui.size():
+		var p: AudioStreamPlayer = _ui[j]
+		if _ui_key[j] != def.key or not p.playing:
+			continue
+		var age := now - _ui_started[j]
+		if age <= 17 or (def.count_already_playing and age / 1000.0 / maxf(_ui_length[j], 0.05) < def.progress_threshold):
+			n += 1
+	if n < def.max_count:
+		return 1.0
+	if def.remove:
+		return 0.0
+	return pow(n - def.max_count + 2.0, -def.volume_reduction_rate)
+
+
 ## Not positional: the windows' sounds. `kind` ("ui/gui-click") lets add-ons replace or mute it.
 func play_flat(path: String, volume := 1.0, kind := "", bus := "UI") -> void:
 	if kind != "" and _kinds_on:
@@ -866,12 +1102,17 @@ func _flat(path: String, volume: float, bus := "UI", given: AudioStream = null) 
 	var stream := given if given != null else SoundBank.stream(path)
 	if stream == null:
 		return false
-	var p: AudioStreamPlayer = _ui[_ui_next]
+	var at := _ui_next
+	var p: AudioStreamPlayer = _ui[at]
 	_ui_next = (_ui_next + 1) % _ui.size()
 	p.stream = stream
 	p.bus = bus
 	p.volume_db = linear_to_db(volume)
 	p.play()
+	_ui_key[at] = _utility_key
+	_ui_started[at] = Time.get_ticks_msec()
+	_ui_length[at] = stream.get_length()
+	_utility_key = ""
 	_note(path, null)
 	return true
 
@@ -918,8 +1159,13 @@ func set_loops(sources: Array) -> void:
 		v.wanted = v.key != null and chosen.has(v.key) and chosen[v.key]["path"] == v.path
 		if v.wanted:
 			var s: Dictionary = chosen[v.key]
-			v.player.global_position = s["pos"]
+			if _spatial_on:
+				_seen(v, s["pos"])
+			else:
+				v.player.global_position = s["pos"]
 			v.volume = float(s["volume"])
+			v.pitch = float(s.get("pitch", 1.0))
+			v.player.pitch_scale = v.pitch
 			chosen.erase(v.key)
 	for key in chosen:
 		var s: Dictionary = chosen[key]
@@ -943,8 +1189,13 @@ func set_loops(sources: Array) -> void:
 		voice.fade_out = maxf(float(s.get("fade_out", 0.33)), 0.02)
 		voice.wanted = true
 		voice.gain = 0.0
+		voice.pitch = float(s.get("pitch", 1.0))
+		voice.player.pitch_scale = voice.pitch
 		voice.player.stream = stream
 		voice.player.global_position = s["pos"]
+		voice.src = s["pos"]
+		voice.seen_msec = Time.get_ticks_msec()
+		voice.vel = Vector3.ZERO
 		voice.player.volume_db = -80.0
 		# Start somewhere in the loop, so a row of machines doesn't play in unison.
 		voice.player.play(randf() * maxf(0.0, stream.get_length() - 0.1))
@@ -954,6 +1205,19 @@ func set_loops(sources: Array) -> void:
 		if v.wanted:
 			held += 1
 	_count("Loops", "played", false, held)
+
+
+## Spatial sound: a kept loop's source seen again by a scan; its speed since the last look (a jump
+## counts as standing), from which _process glides it until the next.
+func _seen(v: LoopVoice, pos: Vector3) -> void:
+	var now := Time.get_ticks_msec()
+	var dt := (now - v.seen_msec) / 1000.0
+	if v.seen_msec > 0 and dt > 0.02:
+		var vel := (pos - v.src) / dt
+		v.vel = vel if vel.length() <= MAX_SOUND_SPEED else Vector3.ZERO
+	v.src = pos
+	v.seen_msec = now
+	v.player.global_position = pos
 
 
 func _free_voice() -> LoopVoice:
@@ -985,6 +1249,18 @@ func busy_shots() -> int:
 	return n
 
 
+## Moves every wanted loop voice that `where` places (called with the voice's key; a Vector3 moves it,
+## anything else leaves it), between set_loops: fx.gd keeps a vehicle's layers on the vehicle as drawn each
+## frame instead of where the last scan saw it (`--vehicle-sound-follow`).
+func place_loops(where: Callable) -> void:
+	for v: LoopVoice in _loops:
+		if v.key == null or not v.wanted:
+			continue
+		var p: Variant = where.call(v.key)
+		if p is Vector3:
+			v.player.global_position = p
+
+
 func stop_all() -> void:
 	for v: LoopVoice in _loops:
 		v.player.stop()
@@ -1003,6 +1279,10 @@ func _process(delta: float) -> void:
 	if not listeners.is_empty():
 		refresh_hearing()
 	_retry_pending()
+	_sync_spatial()
+	if _spatial_on:
+		_track_listener(delta)
+	var now := Time.get_ticks_msec()
 	for v: LoopVoice in _loops:
 		if v.key == null:
 			continue
@@ -1014,12 +1294,19 @@ func _process(delta: float) -> void:
 				v.player.stop()
 				v.key = null
 				continue
+		if _spatial_on and v.vel != Vector3.ZERO:
+			v.player.global_position = v.src + v.vel * minf((now - v.seen_msec) / 1000.0, 0.5)
 		var heard := v.gain * v.volume * distance_gain(v.player.global_position, v.reach, v.curve)
 		v.player.volume_db = linear_to_db(maxf(heard, 0.0001))
+		if _spatial_on:
+			_shape(v.player, heard)
+			v.player.pitch_scale = doppler(v.player.global_position, v.vel)
 	# One-shots follow the listener too (the view moves while an explosion rings out).
 	for s: Shot in _shots:
 		if s.player.playing:
 			s.player.volume_db = linear_to_db(maxf(_heard(s), 0.0001))
+			if _spatial_on:
+				_shape(s.player, _heard(s))
 	for id in _addon_loops.keys():
 		var l: AddonLoop = _addon_loops[id]
 		if l.player == null or not is_instance_valid(l.player):
@@ -1042,6 +1329,8 @@ func _process(delta: float) -> void:
 		l.volume = move_toward(l.volume, l.target_volume, delta * 3.0)
 		var heard_loop := l.gain * l.volume * (distance_gain(l.pos, l.reach) if l.positional else 1.0)
 		l.player.set("volume_db", linear_to_db(maxf(heard_loop, 0.0001)))
+		if _spatial_on and l.positional:
+			_shape(l.player, heard_loop)
 		l.player.set("pitch_scale", l.pitch)
 	if FxSettings.log_sounds:
 		_measure()
@@ -1060,6 +1349,18 @@ func _process(delta: float) -> void:
 			_stat_dups = 0
 			_stat_same = 0
 			_stat_dropped = 0
+
+
+## Spatial sound: the listener's own speed, smoothed, for Doppler (a jump counts as standing).
+func _track_listener(delta: float) -> void:
+	var here := _ear().origin
+	if _listener_moved and delta > 0.0:
+		var raw := (here - _listener_last) / delta
+		if raw.length() > MAX_SOUND_SPEED:
+			raw = Vector3.ZERO
+		_listener_vel = _listener_vel.lerp(raw, minf(1.0, delta * 8.0))
+	_listener_last = here
+	_listener_moved = true
 
 
 ## Paths of the voices playing now, with how many play each.

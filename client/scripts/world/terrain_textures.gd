@@ -16,7 +16,9 @@ extends RefCounted
 ## tile's UVs. Without an install, or for a tile whose graphics can't be read, layer() is -1 and
 ## the shaders keep the map colour with procedural detail.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
@@ -68,6 +70,34 @@ const SURFACES := [
 	["space-platform-foundation", 0.85, 0.15], ["foundation", 0.9, 0.08], ["ice-platform", 0.85, 0.12],
 	["ice-smooth", 0.8, 0.15], ["ice", 0.88, 0.1], ["artificial", 0.93, 0.06],
 ]
+## EXPERIMENT (exp/brick-depth): each tile family's depth from its own picture, [name part, depth (tiles,
+## highest to lowest point), brightness / neighbourhood at or under which lowest, at or over which highest];
+## the first part found in the name wins; 0 depth = flat as before.
+const DEPTH := [
+	["refined-hazard-concrete", 0.0, 0.8, 1.0], ["hazard-concrete", 0.0, 0.8, 1.0],
+	["refined-concrete", 0.008, 0.58, 0.66], ["concrete", 0.012, 0.52, 0.60],
+	["stone-path", 0.045, 0.72, 1.02], ["landfill", 0.012, 0.8, 1.06],
+	["nuclear-ground", 0.0, 0.78, 1.05],
+	["grass", 0.012, 0.8, 1.08], ["dry-dirt", 0.012, 0.76, 1.06], ["dirt", 0.02, 0.76, 1.06],
+	["sand", 0.01, 0.84, 1.08], ["red-desert", 0.018, 0.8, 1.1],
+]
+
+
+## --tile-depth=<name>:<depth>,<lo>,<hi>;... overrides DEPTH for those exact tile names (for tuning).
+static func depth_of(tile_name: String) -> Vector3:
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--tile-depth="):
+			for part in arg.get_slice("=", 1).split(";", false):
+				if part.get_slice(":", 0) == tile_name:
+					var v := part.get_slice(":", 1).split(",")
+					if v.size() == 3:
+						return Vector3(float(v[0]), float(v[1]), float(v[2]))
+	for row in DEPTH:
+		if tile_name.contains(row[0]):
+			return Vector3(row[1], row[2], row[3])
+	return Vector3.ZERO
+
+
 const NATURAL_SURFACE := Vector2(0.95, 0.05)  # grass, dirt, sand, desert, volcanic rock...
 const NATURAL_CODE := 95.05  # surface_code(NATURAL_SURFACE)
 
@@ -332,7 +362,10 @@ static func _reload_all() -> void:
 ## and compressing one takes 50-350 ms, which on the main thread was a hitch for every new kind
 ## of ground). Draw it in its map colour meanwhile and ask again after `generation` changes.
 static func lookup(tile_name: String) -> TileGfx:
+	var ts := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: tl_sync, the first one ModelPacks.active())
 	_sync_packs()
+	if Probing.on:
+		Probing.add("tl_sync", ts)
 	var g: TileGfx = _gfx.get(tile_name)
 	if g != null or _pending.has(tile_name) or _staged.has(tile_name):
 		return g
@@ -342,19 +375,29 @@ static func lookup(tile_name: String) -> TileGfx:
 	g.water = is_water_tile(tile_name)
 	g.surface = surface_code(surface_of(tile_name))
 	var block := ""
+	var tl := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: tl_defs, tl_record, tl_pack, tl_rest)
 	if not disabled and ItemIcons.factorio_data_dir() != "":
 		_read_defs()
 		block = _defs.get(tile_name, "")
+	if Probing.on:
+		Probing.add("tl_defs", tl)
+		tl = Time.get_ticks_usec()
 	var fp := ModGraphics.fingerprint
 	if _compress != 0 and _use_native_bc():
 		_native_compressor_instance()
 	var comp_req := _compress
 	var rec := _record(tile_name)
+	if Probing.on:
+		Probing.add("tl_record", tl)
+		tl = Time.get_ticks_usec()
 	var pack_src := {}
 	if not disabled:
 		pack_src = ModelPacks.tile_source(tile_name, false)
 		if pack_src.is_empty() and rec.is_empty() and block == "":
 			pack_src = ModelPacks.tile_source(tile_name, true)
+	if Probing.on:
+		Probing.add("tl_pack", tl)
+		Probing.count("tl_lookups")
 	var pack_files: Array = pack_src.get("files", [])
 	var pack_maps: Dictionary = pack_src.get("maps", {})
 	var spec: Dictionary = pack_src.get("spec", {})
@@ -389,7 +432,7 @@ static func lookup(tile_name: String) -> TileGfx:
 			_changed = true
 			return g
 		var holder: Array = [null, null, 0, 1.0, 1.0]
-		_pending[tile_name] = [WorkerThreadPool.add_task(_load_pack.bind(g, pack_files, block, spec, comp_req, holder, pack_maps)), g, holder]
+		_pending[tile_name] = [RtMarks.add_task(_load_pack.bind(g, pack_files, block, spec, comp_req, holder, pack_maps)), g, holder]
 		return null
 	if not rec.is_empty():
 		# The bridge's list (mod_graphics.gd): a mod's tile, read from the mod's own files.
@@ -399,7 +442,7 @@ static func lookup(tile_name: String) -> TileGfx:
 			_changed = true
 			return g
 		var holder: Array = [null, null, 0, 1.0, 1.0]
-		_pending[tile_name] = [WorkerThreadPool.add_task(_load_record.bind(g, rec, fp, comp_req, holder, pack_maps, spec)), g, holder]
+		_pending[tile_name] = [RtMarks.add_task(_load_record.bind(g, rec, fp, comp_req, holder, pack_maps, spec)), g, holder]
 		return null
 	if block != "":
 		g.tint = _tint_of.get(tile_name, Color.WHITE)
@@ -410,7 +453,7 @@ static func lookup(tile_name: String) -> TileGfx:
 		_changed = true
 		return g
 	var holder: Array = [null, null, 0, 1.0, 1.0]
-	_pending[tile_name] = [WorkerThreadPool.add_task(_load.bind(g, block, comp_req, holder, pack_maps, spec)), g, holder]
+	_pending[tile_name] = [RtMarks.add_task(_load.bind(g, block, comp_req, holder, pack_maps, spec)), g, holder]
 	return null
 
 
@@ -628,13 +671,35 @@ static func _write_tile_cache(g: TileGfx, key: String, img: Image) -> void:
 	_cache_mutex.unlock()
 
 
+## --terrain-prune-thread=off: the picture cache's pruning (every file's modified time read, the oldest removed) on
+## the main thread in poll(), as before. On (the default): on a worker thread, one prune at a time (a new ground's
+## picture written to the cache made the next poll() scan the folder: 2-14 ms on the main thread in
+## tests/chunk_in_bench.gd, more on a slow disk; the pictures' reads already run on workers and already tolerate a
+## pruned file, so nothing new races).
+static var prune_thread := Switches.on("--terrain-prune-thread")
+static var _prune_task := -1
+
+
 static func _prune_tile_cache() -> void:
+	if _prune_task >= 0:
+		if not WorkerThreadPool.is_task_completed(_prune_task):
+			return  # still pruning: this poll's writes are counted next time
+		WorkerThreadPool.wait_for_task_completion(_prune_task)
+		_prune_task = -1
 	_cache_mutex.lock()
 	var writes := _cache_writes
 	_cache_writes = 0
 	_cache_mutex.unlock()
 	if writes <= 0 or not DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(CACHE_DIR)):
 		return
+	if prune_thread:
+		_prune_task = RtMarks.add_task(_prune_now, false, "terrain cache prune")
+		return
+	_prune_now()
+
+
+## The prune itself (a worker's, or the main thread's with --terrain-prune-thread=off).
+static func _prune_now() -> void:
 	var files: Array = []
 	for fname in DirAccess.get_files_at(CACHE_DIR):
 		if fname.begins_with("terrain-") and fname.ends_with(".bin"):
@@ -1163,11 +1228,15 @@ static func _load(g: TileGfx, block: String, comp_req := _compress, holder := []
 ## Hands out the pictures read since the last call and puts them on the GPU. Main thread, once a
 ## frame. True when lookup() can answer more tiles than before.
 static func poll() -> bool:
+	var tp := Time.get_ticks_usec() if Probing.on else 0
 	_sync_packs()
 	for i in range(_abandoned_tasks.size() - 1, -1, -1):
 		if WorkerThreadPool.is_task_completed(_abandoned_tasks[i]):
 			WorkerThreadPool.wait_for_task_completion(_abandoned_tasks[i])
 			_abandoned_tasks.remove_at(i)
+	if Probing.on:
+		Probing.add("tt_sync", tp)
+		tp = Time.get_ticks_usec()
 	if _list_generation != ModGraphics.generation:
 		# A graphics list arrived: tiles drawn in their map colour so far may have pictures now.
 		_list_generation = ModGraphics.generation
@@ -1183,8 +1252,17 @@ static func poll() -> bool:
 		if not WorkerThreadPool.is_task_completed(task):
 			continue
 		_publish(tile_name, task, entry[2] as Array)
+		Probing.count("tt_published")
+	if Probing.on:
+		Probing.add("tt_publish", tp)
+		tp = Time.get_ticks_usec()
 	commit()
+	if Probing.on:
+		Probing.add("tt_commit", tp)
+		tp = Time.get_ticks_usec()
 	_prune_tile_cache()
+	if Probing.on:
+		Probing.add("tt_prune", tp)
 	var changed := _changed
 	_changed = false
 	if changed:
@@ -1197,6 +1275,9 @@ static func finish_all() -> void:
 	for task in _abandoned_tasks:
 		WorkerThreadPool.wait_for_task_completion(task)
 	_abandoned_tasks.clear()
+	if _prune_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_prune_task)
+		_prune_task = -1
 	for tile_name in _pending.keys():
 		var entry: Array = _pending[tile_name]
 		_publish(tile_name, int(entry[0]), entry[2] as Array)
@@ -1244,26 +1325,42 @@ static func commit(wait := false) -> void:
 		if not _upload.is_empty():
 			if not (wait or WorkerThreadPool.is_task_completed(int(_upload[0]))):
 				return
+			var tw := Time.get_ticks_usec() if Probing.on else 0
 			WorkerThreadPool.wait_for_task_completion(int(_upload[0]))
+			if Probing.on:
+				Probing.add("tt_c_wait", tw)
+				tw = Time.get_ticks_usec()
 			var holder: Array = _upload[1]
 			if holder[0] != null:
 				_take_array(holder[0], int(_upload[5]), int(_upload[4]))
 				if holder.size() >= 2 and holder[1] != null:
 					_take_pbr_array(holder[1], int(_upload[8]), int(_upload[7]))
+				if Probing.on:
+					Probing.add("tt_c_take", tw)
+					tw = Time.get_ticks_usec()
 				_apply(_upload[2], _upload[3], _upload[6])
+				if Probing.on:
+					Probing.add("tt_c_apply_new", tw)
+					tw = Time.get_ticks_usec()
 			_release(int(_upload[4]))
+			if Probing.on:
+				Probing.add("tt_c_release", tw)
 			_upload = []
 		if not _dirty or _images.is_empty():
 			return
 		_dirty = false
 		# (Only while no array is being made: the worker reads the pictures it was given.)
+		var tf := Time.get_ticks_usec() if Probing.on else 0
 		for i in range(_uploaded, _images.size()):
 			if not _fit(i):
 				_plain_all()  # (a picture that wouldn't compress after others did: rare)
 				break
+		if Probing.on:
+			Probing.add("tt_c_fit", tf)
 		var need_albedo := rebuild_layers or _room < _images.size() or _uploaded > _images.size()
 		var need_pbr := not _pbr_images.is_empty() and (_pbr_array == null or rebuild_layers or _pbr_room < _pbr_images.size() or _pbr_uploaded > _pbr_images.size())
 		if not need_albedo and not need_pbr:
+			var tu := Time.get_ticks_usec() if Probing.on else 0
 			for i in range(_uploaded, _images.size()):
 				_array.update_layer(_images[i], i)
 				layers_written += 1
@@ -1271,7 +1368,12 @@ static func commit(wait := false) -> void:
 			for i in range(_pbr_uploaded, _pbr_images.size()):
 				_pbr_array.update_layer(_pbr_images[i], i)
 			_pbr_uploaded = _pbr_images.size()
+			if Probing.on:
+				Probing.add("tt_c_update_layer", tu)
+				tu = Time.get_ticks_usec()
 			_apply(_infos, _reflects, _pbr_metas)
+			if Probing.on:
+				Probing.add("tt_c_apply", tu)
 			_release(_uploaded)
 			return
 		if not need_albedo and need_pbr:
@@ -1288,17 +1390,23 @@ static func commit(wait := false) -> void:
 				_release(_uploaded)
 				return
 			var holder: Array = [_array, Texture2DArray.new()]
-			_upload = [WorkerThreadPool.add_task(_upload_task.bind(holder, [], pbr_layers), false, "terrain pbr layers"),
+			_upload = [RtMarks.add_task(_upload_task.bind(holder, [], pbr_layers), false, "terrain pbr layers"),
 				holder, _infos.duplicate(), _reflects.duplicate(), _images.size(), _room,
 				_pbr_metas.duplicate(), _pbr_images.size(), pbr_layers.size()]
 			if not wait:
 				return
 			continue
+		var tl := Time.get_ticks_usec() if Probing.on else 0
 		var layers := _layers_with_room()
 		var pbr_layers: Array[Image] = []
 		if need_pbr:
 			pbr_layers = _pbr_layers_with_room()
+		if Probing.on:
+			Probing.add("tt_c_layers", tl)
+			Probing.count("tt_c_layers_n", layers.size())
+			tl = Time.get_ticks_usec()
 		if not upload_thread:
+			Probing.count("tt_c_main_array")
 			var arr := Texture2DArray.new()
 			if _make_array(arr, layers):
 				_take_array(arr, layers.size(), _images.size())
@@ -1317,9 +1425,14 @@ static func commit(wait := false) -> void:
 			for i in range(_pbr_uploaded, _pbr_images.size()):
 				_pbr_array.update_layer(_pbr_images[i], i)
 			_pbr_uploaded = _pbr_images.size()
-		_upload = [WorkerThreadPool.add_task(_upload_task.bind(holder, layers, pbr_layers), false, "terrain layers"),
+		if Probing.on:
+			Probing.add("tt_c_holder", tl)
+			tl = Time.get_ticks_usec()
+		_upload = [RtMarks.add_task(_upload_task.bind(holder, layers, pbr_layers), false, "terrain layers"),
 			holder, _infos.duplicate(), _reflects.duplicate(), _images.size(), layers.size(),
 			_pbr_metas.duplicate(), _pbr_images.size(), pbr_layers.size() if need_pbr else _pbr_room]
+		if Probing.on:
+			Probing.add("tt_c_add_task", tl)
 		if not wait:
 			return
 
@@ -1370,6 +1483,13 @@ static func _apply(layer_infos: PackedColorArray, layer_reflects: PackedFloat32A
 	Visuals.set_terrain_param(&"tile_info", infos)
 	Visuals.set_terrain_param(&"textured", true)
 	Visuals.set_terrain_param(&"tile_pbr", pbrs)
+	var depths := PackedVector4Array()
+	depths.resize(MAX_LAYERS)
+	for g in _gfx.values():
+		if g != null and g.layer >= 0 and g.layer < MAX_LAYERS:
+			var d := depth_of(g.name)
+			depths[g.layer] = Vector4(d.x, d.y, d.z, float(g.material.x) if g.material_count > 0 else 0.0)
+	Visuals.set_terrain_param(&"tile_depth", depths)
 	var has_pbr := _pbr_array != null and not _pbr_images.is_empty()
 	Visuals.set_terrain_param(&"has_tile_pbr", has_pbr)
 	if has_pbr:

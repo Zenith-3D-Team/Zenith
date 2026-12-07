@@ -15,6 +15,7 @@ extends SceneTree
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/mv_shader_perf_test.gd
 
 const TestEnv := preload("res://tests/test_env.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 const Switches := preload("res://scripts/switches.gd")
 const BeltMv := preload("res://scripts/world/belt_mv.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
@@ -148,8 +149,10 @@ func _test_shaders_compile_and_no_inverse() -> void:
 			valid = mat.shader == sh
 		check(valid, "shader loads & parses cleanly: %s" % sp)
 
-	var cine_path := ProjectSettings.globalize_path("res://../addons-src/cinematic-shaders/shaders/cinematic_grade.gdshader")
-	var cine_sh := load(cine_path) as Shader
+	var cine_path: String = AddonSources.file("cinematic-shaders", "shaders/cinematic_grade.gdshader")
+	if cine_path == "":
+		print(AddonSources.skip_note("cinematic-shaders"))
+	var cine_sh: Shader = (load(cine_path) as Shader) if cine_path != "" else null
 	var cine_ok := cine_sh != null and not cine_sh.code.is_empty()
 	var cine_unis: Array[String] = []
 	if cine_ok:
@@ -160,8 +163,9 @@ func _test_shaders_compile_and_no_inverse() -> void:
 		var cine_mat := ShaderMaterial.new()
 		cine_mat.shader = cine_sh
 		cine_ok = cine_mat.shader == cine_sh
-	check(cine_ok and cine_unis.has("cloud_ray_opt"),
-		"cinematic_grade.gdshader compiles cleanly and declares cloud_ray_opt uniform")
+	if cine_path != "" or AddonSources.required():
+		check(cine_ok and cine_unis.has("cloud_ray_opt"),
+			"cinematic_grade.gdshader compiles cleanly and declares cloud_ray_opt uniform")
 	if cine_sh != null:
 		check(cine_sh.code.contains("cloud_ray_opt > 0.5") and cine_sh.code.contains("base_dt * 2.0")
 			and cine_sh.code.contains("bool use_detail"),
@@ -335,9 +339,9 @@ func _test_belt_mv_partial_sync() -> void:
 
 
 func _test_cinematic_shaders_main() -> void:
-	var src := ProjectSettings.globalize_path("res://").path_join("../addons-src/cinematic-shaders").simplify_path()
-	if not DirAccess.dir_exists_absolute(src):
-		check(false, "cinematic-shaders directory exists at %s" % src)
+	var src: String = AddonSources.find("cinematic-shaders")
+	if src == "":
+		check(not AddonSources.required(), AddonSources.skip_note("cinematic-shaders"))
 		return
 	var cli_ray_off := "--cloud-ray-opt=off" in OS.get_cmdline_user_args()
 	Switches.set_test_args(PackedStringArray([]))

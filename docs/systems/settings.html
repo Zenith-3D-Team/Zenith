@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Settings and switches</title>
+<meta name="zenith-doc" content="group=Start-up &amp; content; order=5; summary=Where Zenith's settings live, how presets and command-line switches override them, and why every change keeps its old behaviour behind a switch.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}svg .m{fill:var(--muted)}svg .hl{stroke:var(--accent);stroke-width:2}
+.fig svg.wide{min-width:640px}
+.controls button,.controls select,.controls input{min-height:34px;font:inherit}.controls button.on{border-color:var(--accent);background:var(--code)}
+.controls input[type=search],.controls input[type=text]{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;flex:1 1 200px;min-width:0}
+.controls input[type=range]{flex:1 1 180px;min-width:0}
+.panel{background:var(--code);border-radius:6px;padding:8px 12px;margin:8px 0;font-size:14px}
+.bar{height:14px;background:var(--code);border:1px solid var(--line);border-radius:7px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent2);width:0}
+.steps{list-style:none;margin:8px 0;padding:0}.steps li{max-width:none}.steps button{display:block;width:100%;text-align:left;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;margin:3px 0;min-height:34px;font:inherit;cursor:pointer}.steps button.cur{border-color:var(--accent);background:var(--code)}.steps button.skip{opacity:.45}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:700px){.grid2{grid-template-columns:1fr}}
+.sw{display:inline-block;width:14px;height:14px;border-radius:3px;border:1px solid var(--line);vertical-align:-2px;margin-right:4px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Settings and switches</h1>
+<p class="lead">Zenith has three layers of control: the Settings window, command-line switches for one run, and commands that change the bridge on the server. Almost every change since a release can be undone with a switch.</p>
+
+<h2>What it does and why</h2>
+<p>All client settings are kept in one file, <code>user://settings.cfg</code> (on Windows under Godot's <code>app_userdata/Zenith</code>), changed in the Settings window (<code>settings_window.gd</code>; code in <code>client/scripts/menu/settings.gd</code>). Its sections follow Factorio's settings tabs: <code>[graphics]</code>, <code>[sound]</code>, <code>[interface]</code>, <code>[controls]</code> (only rebound keys), <code>[camera]</code>, <code>[factorio]</code> (paths, ports, the server's autosave), <code>[new_game]</code> (the map generator's last choices), <code>[alerts]</code> and <code>[model_packs]</code>, plus a few smaller ones. A change is saved at once and every part that shows it is told, so most settings apply without a restart.</p>
+<p><strong>The project rule:</strong> when a change alters how something behaved, the old behaviour stays reachable behind a switch or setting (usually <code>--name=off</code> or <code>--name=old</code>). That is why the list below is long: each entry is an undo button, and a way to compare before and after. Nothing is locked: the testing tools are a build channel, not a paywall.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg class="wide" viewBox="0 0 960 300" role="img" aria-label="Order of precedence">
+<rect class="box" x="10" y="20" width="210" height="80" rx="6"/><text x="20" y="42">Command line (after --)</text><text x="20" y="60" class="m">one run, never saved</text><text x="20" y="76" class="m">switches.gd: on / value / has</text>
+<rect class="box" x="270" y="20" width="210" height="80" rx="6"/><text x="280" y="42">settings.cfg</text><text x="280" y="60" class="m">Settings window writes it</text><text x="280" y="76" class="m">--settings-file= uses another</text>
+<rect class="box" x="530" y="20" width="210" height="80" rx="6"/><text x="540" y="42">Factorio's config.ini</text><text x="540" y="60" class="m">defaults copied in at start</text><text x="540" y="76" class="m">unless turned off</text>
+<rect class="box" x="790" y="20" width="160" height="80" rx="6"/><text x="800" y="42">Built-in defaults</text><text x="800" y="60" class="m">DEFAULTS in settings.gd</text>
+<path class="a" d="M220 60H270"/><path class="a" d="M480 60H530"/><path class="a" d="M740 60H790"/>
+<text x="20" y="124" class="m">Wins first  ----------------------------------------------------------------------------&gt;  Wins last</text>
+<rect class="box" x="10" y="160" width="300" height="110" rx="6"/><text x="20" y="182">On the server (bridge mod)</text><text x="20" y="200" class="m">/f3d-perf &lt;name&gt; on|off|default</text><text x="20" y="216" class="m">/f3d-bs &lt;name&gt; on|off|default</text><text x="20" y="232" class="m">kept in the save, same for every client</text><text x="20" y="248" class="m">admin only (control.lua)</text>
+<rect class="box" x="360" y="160" width="270" height="110" rx="6"/><text x="370" y="182">Mod settings tab</text><text x="370" y="200" class="m">map settings named f3d-*</text><text x="370" y="216" class="m">(settings.lua), changed over RCON</text>
+<rect class="box" x="680" y="160" width="270" height="110" rx="6"/><text x="690" y="182">Graphics presets</text><text x="690" y="200" class="m">Low / Medium / High / Ultra</text><text x="690" y="216" class="m">set many graphics keys at once;</text><text x="690" y="232" class="m">"Custom" once any differs</text>
+</svg><figcaption>Command-line switches win for that run and are not saved. Bridge switches live on the server, not in the client's file.</figcaption></figure>
+
+<h2>Try it: find a switch</h2>
+<p>Search by word, or pick a system. Every name below is in <code>client/scripts/switches.gd</code>'s registry and its default comes from <code>docs/SWITCHES.md</code> or the code comment named in <code>docs/SWITCHES.md</code>. It is a hand-picked list of the most useful ones, not all of them (<span id="regcount">the registry has several hundred</span>); "off/old gives" says what turning it off or to <code>old</code> restores.</p>
+<div class="fig">
+<div class="controls"><input type="search" id="q" placeholder="search, e.g. belt, shader, sound" aria-label="Search switches"><span class="tag" id="n"></span></div>
+<div class="controls" id="chips" role="group" aria-label="System"></div>
+<div class="tablewrap"><table><thead><tr><th>Switch</th><th>Default</th><th>System</th><th>Off / old gives</th></tr></thead><tbody id="rows"></tbody></table></div>
+</div>
+
+<h2>How the layers combine</h2>
+<ul>
+<li><strong>Reading a switch.</strong> <code>Switches.on("--x")</code>: a bare <code>--x</code> or <code>--x=on</code> is on, <code>--x=off</code> / <code>false</code> / <code>0</code> is off, otherwise the default stays. <code>Switches.value("--x")</code> returns the text after <code>=</code>.</li>
+<li><strong>Typos are noticed.</strong> At start the client prints <code>switches: unknown CLI flag: ...</code> for any <code>--flag</code> not in the registry, not an add-on's own registered switch, and not passed on to Godot or Factorio (<code>--factorio-*</code>, <code>--map-*</code>, <code>--rcon-*</code>, <code>--ui-*</code> and a fixed list such as <code>--headless</code>, <code>--path</code>, <code>--audio-driver</code>). It does not stop.</li>
+<li><strong>Presets.</strong> Settings &gt; Graphics &gt; Preset sets the keys in the table below together. "Recommended" picks a preset from the hardware and, if a game was measured, goes one lower for every way it misses a steady 60 UPS and 60 FPS (or one higher when frames are well above 90 and UPS is steady). High is the default.</li>
+<li><strong>On the server.</strong> <code>/f3d-perf</code> and <code>/f3d-bs</code> (no restart) list their switches; <code>name on|off|default</code> sets one for every client and it is stored in the save. Their "off" is the old bridge behaviour. They run only for admins.</li>
+</ul>
+<h3>Graphics presets (constants in <code>settings.gd</code>)</h3>
+<div class="tablewrap"><table>
+<tr><th>Key</th><th>Low</th><th>Medium</th><th>High</th><th>Ultra</th></tr>
+<tr><td>shadows</td><td>low</td><td>medium</td><td>high</td><td>ultra</td></tr>
+<tr><td>ssao</td><td>off</td><td>off</td><td>on</td><td>on</td></tr>
+<tr><td>lod_quality</td><td>low</td><td>medium</td><td>medium</td><td>ultra</td></tr>
+<tr><td>view_radius (chunks of 32 tiles)</td><td>5</td><td>7</td><td>4</td><td>14</td></tr>
+<tr><td>entity_radius (tiles)</td><td>96</td><td>128</td><td>128</td><td>256</td></tr>
+<tr><td>belt_updates (most items and lanes read per update; automatic = follows the room there is)</td><td>2000</td><td>4000</td><td>automatic</td><td>automatic</td></tr>
+<tr><td>belt_distance (tiles)</td><td>64</td><td>96</td><td>128</td><td>320</td></tr>
+<tr><td>decorative_distance (tiles) / density</td><td>96 / 0.5</td><td>128 / 0.75</td><td>192 / 1.0</td><td>256 / 1.0</td></tr>
+<tr><td>grass_3d</td><td>off</td><td>short</td><td>normal</td><td>far</td></tr>
+<tr><td>clouds / god_rays</td><td>off / 0</td><td>on / 0.25</td><td>on / 0.5</td><td>on / 0.5</td></tr>
+</table></div>
+
+<h2>Build channels and the testing tools</h2>
+<p><code>tools/release/package.py --channel public|dev</code>: the public channel (default) ships without the testing tools; the dev channel includes them. A public download can still be started with <code>--dev-tools</code> to get the same tools (performance test, debug overlay on Ctrl+F12); <code>--public-build</code> on a source run shows what players get. <code>Settings.dev_tools()</code> is the one test: true in a dev build, with <code>--dev-tools</code>, and when running from source unless <code>--public-build</code>. The tools are not a lock; they are extra diagnostics.</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Item</th><th>What</th></tr>
+<tr><td><code>--settings-file=&lt;path&gt;</code></td><td>Use another settings file, so tests and screenshots leave the player's own alone.</td></tr>
+<tr><td>Bridge switch commands</td><td><code>/f3d-perf</code>, <code>/f3d-bs</code>; other admin commands: <code>/f3d-status</code>, <code>/f3d-profile</code>, <code>/f3d-rate</code>, <code>/f3d-ih</code>, <code>/f3d-selftest</code>, <code>/f3d-platform</code>, <code>/f3d-player</code>.</td></tr>
+<tr><td><code>/f3d-perf shots_radius</code></td><td>A number switch (default 48, range 8 to 256): how far from the focus weapons' shots are looked for. <code>bfar_safety</code>: seconds (default 300, 0 off, max 3600).</td></tr>
+<tr><td>Registry size</td><td>about 913 lines of the form <code>"--name": true</code> in <code>switches.gd</code> (counted in this run).</td></tr>
+</table></div>
+<p><code>docs/SWITCHES.md</code> is the full reference and is long (over 2,600 lines); read it by heading.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The switch list above is a hand-picked subset; the full set and the exact wording of each are in <code>docs/SWITCHES.md</code>, which is the better authority when a row here is out of date.</li>
+<li>A switch's "old" behaviour is only guaranteed as long as its code path exists; a switch that no longer does anything should be removed from the registry and the doc.</li>
+<li>Many 0.3.2 changes list "headless only, not seen in a window" in <code>STATUS.md</code>; their switches are the way to compare once seen.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/switches.gd</code>: the registry, <code>on</code>, <code>value</code>, <code>has</code>, unknown-flag warning.</li>
+<li><code>client/scripts/menu/settings.gd</code>: defaults, <code>PRESETS</code>, <code>apply_preset</code>, <code>recommended_preset</code>, <code>dev_tools</code>, <code>load_settings</code>; <code>settings_window.gd</code>: the window.</li>
+<li><code>mod/factorio-3d-bridge/scripts/perf.lua</code> (<code>OPTIONS</code>, <code>NUMBERS</code>, <code>command</code>), <code>belt_sim.lua</code> (<code>/f3d-bs</code>), <code>control.lua</code> (command registration), <code>settings.lua</code> (<code>f3d-*</code> map settings).</li>
+<li><code>docs/SWITCHES.md</code>, <code>docs/RUNNING.md</code> (Settings, persistence), <code>tools/release/package.py</code>.</li>
+</ul>
+</main>
+<script>
+const S=[
+["--rendering-driver d3d12|vulkan","d3d12 on Windows","Looks","Godot's own flag, before --. Picks the renderer for this start; Vulkan is the old one."],
+["--upscaler=bilinear|fsr1|fsr2|fsr3|fsr4|dlss|auto","the setting (fsr2)","Looks","Picks the 3D upscaler for one run, over Settings > Graphics > Upscaling."],
+["--temporal-motion-vectors=off","on","Looks","No native motion vectors for moving belt items, robots and creatures under TAA / FSR 2.2."],
+["--tree-impostor=off","on","Looks","Back to alpha-tested tree leaf shadow cards and 3 far tree LODs."],
+["--item-models=off","on","Looks","Belt, ground and hand items drawn as 2D icons instead of 3D meshes."],
+["--merged-materials","off (auto-on in Recommended)","Looks","Draws each model as one material: fewer draw calls, slightly more GPU cost."],
+["--msaa-with-smaa=on","off","Looks","Stacks SMAA on top of active MSAA again."],
+["--signal-omni-lights=on","off","Looks","Pooled lights on rail and chain signals again."],
+["--wet-metal=old / --wet-rock=old / --organic-surface=old","new look","Looks","Older rain wetness on metal, cliffs and rocks, and creatures."],
+["--ortho-shadows=old","new","Looks","Sun shadows in orthographic views as before (they lost most shadows)."],
+["--decor-models=off","on","Looks","No procedural 3D decoratives."],
+["--assembler-models=old","new order","Looks","Pure model-pack order for assembling machines."],
+["--belt-fullsim","off","Belts","Bridge simulates every lane out to the far icon distance (up to 640 tiles); items drawn only in the draw window."],
+["--belt-mid-lod=off","on","Belts","Drops the 3D mid-detail belt tier."],
+["--belt-mv-native=off","native","Belts","GDScript BeltMv instead of the native motion-vector code."],
+["--native-belt-items=off","native","Belts","Item hand-over to the GPU in GDScript, not BeltItemsNative."],
+["--belt-take-sync=old","synced","Belts","Older inserter-take versus belt-read timing."],
+["--far-belt-items=off","on","Belts","Far belts past the Belt item distance draw nothing again."],
+["--no-belt-smear","smear on","Belts","No one-frame fast-belt smear."],
+["--native-inserters=off","native","Inserters","Arm transforms in GDScript, not InserterArmsNative."],
+["--native-inserter-pose=off","native","Inserters","Pose, samples and events in GDScript, not InserterPoseNative."],
+["--native-inserter-loop=off","native","Inserters","Per-arm loop in GDScript, not InserterPoseNative.frame_draw."],
+["--rest-arms-index=off","indexed + native","Inserters","Resting arms walk every entity of the chunk and are posed in GDScript."],
+["--inserter-rest-arms=box|off","3D resting arms","Inserters","Resting arms drawn as boxes, or not at all."],
+["--inserter-hand-stack=off","stacked held items","Inserters","One item per hand, not up to 4 stacked."],
+["--native-movers=off","native","Movers","Robots and creatures' motion vectors in GDScript, not MoversNative."],
+["--mover-skip-still=off","on","Movers","Every node mover worked out every frame, even parked ones."],
+["--mover-pick-3d=off","3D mover pick","Movers","Old floor-entity priority over 3D vehicle picking."],
+["--native-rail-height=off","native","Movers","Rolling stock finds rail height in GDScript."],
+["--robot-dock-anim=off","hover + shrink dock","Movers","No personal-roboport docking animation."],
+["--robot-charge-sparks=off","charging sparks","Movers","No arcs or sparks on charging robots."],
+["--boot-screen=off","boot screen on","Start-up","Skips the staged shader warm-up screen."],
+["--boot-skip=off","Skip button on","Start-up","Hides the boot screen's Skip button."],
+["--skip-menu=dark|live","dark","Start-up","After Skip, the menu opens on a dark fill (dark) or the live backdrop (live)."],
+["--shader-compile=safe|fast|old","safe","Start-up","safe: capped boot frame rate, VSync kept, below-normal process priority on a cold compile; fast / old (the same): VSync off while warming up, normal priority."],
+["--warm-ahead=off","on","Start-up","Paced shader warm-up (1-2 at a time) as before 0.3.2."],
+["--shader-variants=all","Zenith's set","Start-up","Stock shader versions (VR on); a bigger warm-up."],
+["--native-bc-compress=off|on|force","on","Start-up","Native texture compression on or off."],
+["--no-menu","menu enabled","Menu","Skip the menu and connect straight to a bridge."],
+["--port-base=<port>","34500","Menu","First port for menu-launched servers."],
+["--zoom-lod=off","on","Looks","Far chunks merge by their size on screen (under 18 px a tile; --zoom-lod-px) instead of by distance from the character; off = the character-anchored distances as before."],
+["--belt-drop-sim=off","on","Belts","Z-dropped items go into the belt simulation at once; off = a stand-in card and a slow glide as before."],
+["--update-check=off|test","button shown","Menu","off: no button and no request; test: made-up newer version."],
+["--load-mods=save","merge Mods list","Menu","Load saves with only the save's own mods."],
+["--dlc-detect=off","on","Menu","Wube's DLC mods count as on unless turned off."],
+["--combat-lights=old","strength 1 slider","Combat","Older combat lights; the slider is then ignored."],
+["--combat-shadows=off","budgeted shadows (6)","Combat","No shadows on combat and turret lights."],
+["--combat-sounds-extra=off","on","Combat","None of the added fight sounds (capsules, nuke, robots' guns, roars, heartbeat)."],
+["--flame-sound=old","new","Combat","One-shot flame sounds instead of begin / loop / end."],
+["--flame-streams=old","one stream per shooter","Combat","Every stream entity drawn as its own arc."],
+["--turret-ranges=off","on","Combat","No turret range tint while holding a turret."],
+["--turret-ammo-guard=off","guarded firing","Combat","Client no longer ignores ammo drops that are not shots."],
+["--health-bars=auto|always|off","auto","Combat","always: drawn even with the interface hidden; off: never."],
+["--enemies-native=off","native","Combat","Immersive Enemies' ragdolls, gore and acid in GDScript."],
+["--enemies-burst=old","spread","Combat","Every death of a frame drawn at once."],
+["--rocket-vfx=old","new","Combat","Older rocket launch sequence and silo effects."],
+["--fx-opt=off","on","Combat","Older effect cleanup and trail updates."],
+["--addon-weather=off","on","Weather","Immersive Weather add-on off."],
+["--weather-rain-zoom=old","grows","Weather","Rain keeps its 48-tile box when zoomed out."],
+["--weather-timeline=<file>","off","Weather","Replays scripted weather cues from a JSON file (add-on tests)."],
+["--sky=<planet>[@<daytime 0..1>]","off","Weather","Shows another planet's sky for screenshots."],
+["--space-ambient=<0-4>","0.65","Weather","Sky ambient level on space platforms."],
+["--map-territory=old","new","Weather","Vulcanus territory stripes as before the layer of their own."],
+["--splitter-ui=old","new","UI","Splitter window with checkboxes."],
+["--alt-splitter=old","new","UI","Alt-mode splitters as before (filter icon in the middle)."],
+["--pipe-drag=line","follows cursor","UI","Dragged pipes held to a straight line."],
+["--auto-sort-open=old","sorts while open","UI","Sort only after the window closes."],
+["--item-picker-tabs=off","tabbed picker","UI","Flat item picker grid."],
+["--recipe-made-in=off","machine icons","UI","Text 'Made in:' instead of machine icons."],
+["--fast-edit-coalesce=off","35 ms coalescing","UI","No coalescing of repeated edits to one chunk."],
+["--ui-clicks=old|off","Factorio's styles","Sound","Menus only click (old) or silent (off)."],
+["--action-sounds=off|build","on","Sound","Refusal and action sounds off, or building and reach only."],
+["--build-sounds=old","new","Sound","Older build and deconstruct sounds."],
+["--open-sounds=on|own|off","on","Sound","own: only an entity's own open/close sound, none for one without; off: no open or close sounds for windows."],
+["--inv-move-sfx=off","UI item sounds","Sound","No inventory move and pickup sounds."],
+["--binary-messages=off","on","Bridge","Hello leaves out bin; everything arrives as JSON text."],
+["--server-first=off","on","Bridge","Does not lower the client's priority below a local Factorio."],
+["--dev-tools","off","Dev","A public download with the testing tools."],
+["--public-build","channel dependent","Dev","A source run shows what players get."],
+["--perf-test","off","Dev","Starts straight into the menu's performance test (dev builds and source)."],
+["--settings-file=<path>","user://settings.cfg","Dev","Another settings file."]];
+const SYS=["All"].concat(Array.from(new Set(S.map(r=>r[2]))));
+let sys="All";
+const $=id=>document.getElementById(id);
+function render(){
+ const q=$("q").value.trim().toLowerCase();
+ $("chips").innerHTML="";
+ SYS.forEach(s=>{const b=document.createElement("button");b.textContent=s;if(s===sys)b.className="on";b.onclick=()=>{sys=s;render()};$("chips").appendChild(b)});
+ const tb=$("rows");tb.innerHTML="";let n=0;
+ S.forEach(r=>{
+  if(sys!=="All"&&r[2]!==sys)return;
+  if(q&&(r[0]+" "+r[1]+" "+r[2]+" "+r[3]).toLowerCase().indexOf(q)<0)return;
+  n++;const tr=document.createElement("tr");
+  const a=document.createElement("td");const c=document.createElement("code");c.textContent=r[0];a.appendChild(c);tr.appendChild(a);
+  [r[1],r[2],r[3]].forEach(t=>{const td=document.createElement("td");td.textContent=t;tr.appendChild(td)});
+  tb.appendChild(tr)});
+ $("n").textContent=n+" of "+S.length;
+ if(!n){const tr=document.createElement("tr");const td=document.createElement("td");td.colSpan=4;td.textContent="No match. Try another word or All.";tr.appendChild(td);tb.appendChild(tr)}
+}
+$("q").addEventListener("input",render);
+$("regcount").textContent="the registry has about 913 entries";
+render();
+</script>
+</body></html>

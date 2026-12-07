@@ -354,7 +354,7 @@ func draw(canvas: CanvasItem, area: Rect2, centre: Vector2, scale: float) -> voi
 
 ## The character on the map: an arrow in Factorio's default player colour, pointing `heading`
 ## (radians clockwise from north), `size` screen pixels long.
-static func draw_player(canvas: CanvasItem, at: Vector2, heading: float, size: float) -> void:
+static func draw_player(canvas: CanvasItem, at: Vector2, heading: float, size: float, color := PLAYER_COLOR) -> void:
 	var fwd := Vector2(sin(heading), -cos(heading))
 	var side := Vector2(-fwd.y, fwd.x)
 	var tip := at + fwd * size * 0.55
@@ -363,8 +363,57 @@ static func draw_player(canvas: CanvasItem, at: Vector2, heading: float, size: f
 	var points := PackedVector2Array([tip, back + side * size * 0.4, notch, back - side * size * 0.4])
 	var outline := PackedVector2Array(points)
 	outline.append(tip)
-	canvas.draw_colored_polygon(points, PLAYER_COLOR)
+	canvas.draw_colored_polygon(points, color)
 	canvas.draw_polyline(outline, Color(0, 0, 0, 0.9), maxf(1.0, size / 10.0), true)
+
+
+## Factorio's train path colours (utility-constants.lua `chart`): the path white, the current
+## path's outline red (the preview's, Ctrl over the rails, green: not drawn here).
+const TRAIN_PATH := Color(1, 1, 1)
+const TRAIN_PATH_OUTLINE := Color(1, 0, 0)
+
+
+## Train paths (ui_model.shown_train_paths: PackedVector2Arrays of tiles) as Factorio's map draws
+## the open train's: a white line along the rails in a red outline, about a rail's width (at
+## least a few pixels). Only paths that reach into `area`. Returns how many it drew (tests).
+static func draw_train_paths(canvas: CanvasItem, paths: Array, to_screen: Callable, scale: float, area: Rect2) -> int:
+	var drawn := 0
+	var inner := clampf(0.5 * scale, 2.0, 10.0)
+	var outline := clampf(0.2 * scale, 1.0, 3.0)
+	for line: PackedVector2Array in paths:
+		var pts := PackedVector2Array()
+		pts.resize(line.size())
+		var box := Rect2()
+		for i in line.size():
+			pts[i] = to_screen.call(line[i])
+			box = Rect2(pts[i], Vector2.ZERO) if i == 0 else box.expand(pts[i])
+		if pts.size() < 2 or not box.grow(inner + outline).intersects(area):
+			continue
+		canvas.draw_polyline(pts, TRAIN_PATH_OUTLINE, inner + outline * 2.0, true)
+		canvas.draw_polyline(pts, TRAIN_PATH, inner, true)
+		drawn += 1
+	return drawn
+
+
+## The other players (ui_model.others_on: [[position (tiles), heading, colour, name], ...]): each
+## one's arrow in their player colour at to_screen(position), inside `area` grown by `size`, and with
+## a font their name above it in that colour, as Factorio's map shows them (the minimap without
+## names). Returns how many it drew (tests).
+static func draw_others(canvas: CanvasItem, others: Array, to_screen: Callable, size: float, area: Rect2, font: Font = null, font_size := 0) -> int:
+	var drawn := 0
+	for o in others:
+		var at: Vector2 = to_screen.call(o[0])
+		if not area.grow(size).has_point(at):
+			continue
+		draw_player(canvas, at, float(o[1]), size, o[2])
+		drawn += 1
+		var name := str(o[3])
+		if font != null and name != "":
+			var w := font.get_string_size(name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+			var pos := at + Vector2(-w / 2.0, -size * 0.7)
+			canvas.draw_string_outline(font, pos, name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, maxi(2, font_size / 5), Color(0, 0, 0, 0.9))
+			canvas.draw_string(font, pos, name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, o[2])
+	return drawn
 
 
 ## A map tag: its icon (or Factorio's green pin when it has none) and, if `show_text`, its text to

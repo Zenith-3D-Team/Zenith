@@ -17,6 +17,7 @@ extends Node
 ##   godot --headless --path client res://tests/addon_test.tscn
 
 const AddonHost := preload("res://scripts/addons/addon_host.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const AddonLoader := preload("res://scripts/addons/addon_loader.gd")
 const AddonWorld := preload("res://scripts/addons/addon_world.gd")
@@ -103,6 +104,10 @@ class FakeDebugMenu extends RefCounted:
 
 class FakeUi extends RefCounted:
 	var debug_menu := FakeDebugMenu.new()
+	var alt_mode := false
+
+	func set_alt_mode(on: bool) -> void:
+		alt_mode = on
 
 	func is_open() -> bool:
 		return false

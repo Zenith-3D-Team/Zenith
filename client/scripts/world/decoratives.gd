@@ -35,6 +35,8 @@ extends Node3D
 ## or next to it. Building, mining or laying tiles (world.gd's entities_changed, tiles_changed) builds
 ## the chunk again; its nodes are only replaced when its mask or its flat tufts changed.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const FreeLater := preload("res://scripts/world/free_later.gd")
 const RenderReads := preload("res://scripts/world/render_reads.gd")
@@ -408,6 +410,20 @@ var distance := DRAW_DISTANCE
 const CULL_STEP := 0.5
 var _culled_at := Vector2.INF
 var _culled_distance := -1.0
+## --decor-cull=changed (the default) | old: each CULL_STEP moved, only the chunks whose distance band (shown,
+## full, half, a quarter; and a sheet's size) the focus may have taken over a threshold are culled again. A chunk
+## culled at distance d is safe until the focus has gone min |d - threshold| further (it moves a chunk's nearest-edge
+## distance no faster than itself), so it waits in a bucket of that odometer reading (_cull_odo, the cull steps'
+## lengths added up). A new distance, a first cull or the behind-view cull turning on/off culls every chunk; every
+## other _cull_one (a new chunk, its sheet, a behind-view change) puts the chunk in again. Old: every chunk again.
+static var cull_changed := not Switches.has("--decor-cull=old")
+const CULL_MARGIN := 0.01  # (tiles) looked at again a little early: float rounding in the distances
+var _cull_odo := 0.0
+var _cull_due := {}  # chunk -> the odometer reading it is looked at again from
+var _cull_buckets := {}  # int floor(due / CULL_STEP) -> Array of chunks (stale entries skipped)
+var _cull_next := 0  # the lowest bucket that may hold a chunk
+var _cull_behind := -1  # (the behind-view cull's state at the last cull: -1 none yet, 0 off, 1 on)
+var cull_looked := 0  # (tests, probes) chunks culled by the last _cull's pass
 ## Chunks still loaded (world.gd's): others are dropped now and then.
 var world: Node
 ## The camera rig (main.gd): clutter is drawn around what it follows, the character (or the remote
@@ -972,6 +988,18 @@ func pending_in(in_view: Callable) -> int:
 	return n
 
 
+## Pending decorative rebuild jobs near `center` (including a pack-version change waiting to index).
+func pending_near(center: Vector2i, rings: int) -> int:
+	if not enabled:
+		return 0
+	var in_ring := func(c: Vector2i) -> bool:
+		return absi(c.x - center.x) <= rings and absi(c.y - center.y) <= rings
+	var n := pending_in(in_ring)
+	if _packs_version != ModelPacks.decor_version or _built_packs_version != _packs_version:
+		n += 1
+	return n
+
+
 func freeing_count() -> int:
 	return _freeing.size()
 
@@ -979,6 +1007,7 @@ func freeing_count() -> int:
 ## Shows the chunks near the focus only: one distance per chunk, again whenever the focus has moved
 ## a little or the distance changed; a chunk whose MultiMeshes were just made is culled alone (_replace).
 func _cull() -> void:
+	cull_looked = 0
 	_watch_behind()
 	var at := _focus_xz()
 	if not at.is_finite():
@@ -987,10 +1016,106 @@ func _cull() -> void:
 	_grass_follow(_grass_centre(at))
 	if at.distance_squared_to(_culled_at) < CULL_STEP * CULL_STEP and distance == _culled_distance:
 		return
+	if not cull_changed:
+		_culled_at = at
+		_culled_distance = distance
+		cull_looked = _chunks.size()
+		for c: Vector2i in _chunks:
+			_cull_one(c, _chunks[c], at)
+		return
+	# (--decor-cull=changed) Only the chunks due by the odometer, unless everything must be looked at again.
+	var behind := 1 if _behind_active() else 0
+	var full := not _culled_at.is_finite() or distance != _culled_distance or behind != _cull_behind
+	if _culled_at.is_finite():
+		_cull_odo += at.distance_to(_culled_at)
 	_culled_at = at
 	_culled_distance = distance
-	for c: Vector2i in _chunks:
-		_cull_one(c, _chunks[c], at)
+	_cull_behind = behind
+	var last := floori(_cull_odo / CULL_STEP)
+	if full:
+		_cull_due.clear()
+		_cull_buckets.clear()
+		_cull_next = last
+		cull_looked = _chunks.size()
+		for c: Vector2i in _chunks:
+			_cull_one(c, _chunks[c], at)
+		return
+	cull_looked = 0
+	var due_buckets: Array = []
+	if last - _cull_next + 1 > _cull_buckets.size():
+		for b: int in _cull_buckets:
+			if b <= last:
+				due_buckets.append(b)
+		due_buckets.sort()
+	else:
+		due_buckets = range(_cull_next, last + 1)
+	for b: int in due_buckets:
+		var list: Variant = _cull_buckets.get(b)
+		if list == null:
+			continue
+		_cull_buckets.erase(b)
+		var keep: Array = []
+		for c: Vector2i in (list as Array):
+			var due: Variant = _cull_due.get(c)
+			if due == null or floori(float(due) / CULL_STEP) != b:
+				continue  # (gone, or put in again under another bucket)
+			var node: Node3D = _chunks.get(c)
+			if node == null:
+				_cull_due.erase(c)
+				continue
+			if float(due) <= _cull_odo:
+				cull_looked += 1
+				_cull_one(c, node, at)
+			else:
+				keep.append(c)
+		if not keep.is_empty():
+			var into: Array = _cull_buckets.get(b, [])
+			into.append_array(keep)
+			_cull_buckets[b] = into
+	_cull_next = last
+
+
+## (--decor-cull=changed) Whether chunk c is hidden by the behind-view cull only because it is queued to hide.
+func _behind_pending(c: Vector2i) -> bool:
+	var bc: Variant = world.get("behind_cull") if world != null and is_instance_valid(world) else null
+	return bc != null and is_instance_valid(bc) and bc.has_method("pending_hide") and bc.pending_hide(c)
+
+
+## (--decor-cull=changed) Whether the behind-view cull hides chunks now (a change culls every chunk again).
+func _behind_active() -> bool:
+	if not ViewPriority.tight_cull or world == null or not is_instance_valid(world):
+		return false
+	var bc: Variant = world.get("behind_cull")
+	return bc != null and is_instance_valid(bc) and bc.is_active()
+
+
+## (--decor-cull=changed) Chunk c, culled at _culled_at with its nearest edge `d` tiles away, looked at again once
+## the focus may have taken it over the nearest threshold its band or its sheet's size reads.
+func _cull_schedule(c: Vector2i, d: float) -> void:
+	var slack := absf(d - distance)
+	if not full_detail:
+		slack = minf(slack, minf(absf(d - FULL_DISTANCE), absf(d - HALF_DISTANCE)))
+	if sheet_enabled and _sheet_size.has(c):
+		slack = minf(slack, minf(minf(absf(d - SHEET_NEAR_DIST), absf(d - SHEET_NEAR_DIST - SHEET_HYSTERESIS)),
+			minf(absf(d - SHEET_MID_DIST), absf(d - SHEET_MID_DIST - SHEET_HYSTERESIS))))
+	_cull_due_at(c, _cull_odo + maxf(slack - CULL_MARGIN, 0.0))
+
+
+func _cull_due_at(c: Vector2i, due: float) -> void:
+	_cull_due[c] = due
+	var b := floori(due / CULL_STEP)
+	var list: Variant = _cull_buckets.get(b)
+	if list == null:
+		_cull_buckets[b] = [c]
+	else:
+		(list as Array).append(c)
+
+
+## (--decor-cull=changed) Chunk c looked at again on the next cull step (its sheet's bake was dropped or started:
+## the old way's next step would set _bake_dirty again if its size still differs).
+func _cull_soon(c: Vector2i) -> void:
+	if cull_changed and _culled_at.is_finite():
+		_cull_due_at(c, _cull_odo)
 
 
 ## One chunk's clutter shown, and how much of it, from its distance to `at`.
@@ -998,8 +1123,16 @@ func _cull_one(c: Vector2i, node: Node3D, at: Vector2) -> void:
 	var area := Rect2(Vector2(c) * CHUNK, Vector2(CHUNK, CHUNK))
 	var near := area.get_center() + (at - area.get_center()).clamp(-area.size * 0.5, area.size * 0.5)
 	var d := near.distance_to(at)
+	if cull_changed:
+		if at == _culled_at:
+			_cull_schedule(c, d)
+		else:
+			_cull_soon(c)
 	var share := 0.0 if d > distance else (1.0 if d <= FULL_DISTANCE or full_detail else (0.5 if d <= HALF_DISTANCE else 0.25))
-	node.visible = share > 0.0 and not _behind_hidden(c)
+	var behind := _behind_hidden(c)
+	node.visible = share > 0.0 and not behind
+	if behind and cull_changed and _behind_pending(c):
+		_cull_soon(c)  # (only queued to hide: a cancelled hide sends no signal, so looked at again next step)
 	_composite_visible(c, node.visible)
 	if share > 0.0 and _shares.get(c, -1.0) != share:
 		_shares[c] = share
@@ -1053,7 +1186,8 @@ func _grass_chunk_visible(c: Vector2i, at: Vector2, planes: Array[Plane] = []) -
 		return false
 	if planes.is_empty():
 		return true
-	var area := GroundHeight.grow(AABB(Vector3(c.x * CHUNK - 2.0, -2.0, c.y * CHUNK - 2.0), Vector3(CHUNK + 4.0, 6.0, CHUNK + 4.0)))
+	# (Grown by the hills under this chunk alone: GroundHeight.grow_world; --hill-bounds=field: the field's range.)
+	var area := GroundHeight.grow_world(AABB(Vector3(c.x * CHUNK - 2.0, -2.0, c.y * CHUNK - 2.0), Vector3(CHUNK + 4.0, 6.0, CHUNK + 4.0)))
 	for p: Plane in planes:
 		if p.is_point_over(area.get_support(-p.normal)):
 			return false
@@ -1188,7 +1322,7 @@ func grass_stats() -> Dictionary:
 		if not _grass[c].visible:
 			continue
 		var flat_area := AABB(Vector3(c.x * CHUNK - 2.0, -2.0, c.y * CHUNK - 2.0), Vector3(CHUNK + 4.0, 6.0, CHUNK + 4.0))
-		var area := GroundHeight.grow(flat_area) if ViewPriority.tight_cull else flat_area
+		var area := GroundHeight.grow_world(flat_area) if ViewPriority.tight_cull else flat_area
 		var seen := camera != null
 		for p: Plane in planes:
 			seen = seen and not p.is_point_over(area.get_support(-p.normal))
@@ -1292,7 +1426,7 @@ func _build(c: Vector2i, mask_only := false) -> void:
 	job.names = _names.duplicate()
 	job.mask_only = mask_only
 	_mask_inputs(c, job)
-	_jobs.append([WorkerThreadPool.add_task(_run_job.bind(job), false, "decoratives"), job])
+	_jobs.append([JobPool.task(_run_job.bind(job), JobPool.FAR, "decoratives", job, "decor"), job])
 
 
 static func _ensure_native() -> void:
@@ -1338,13 +1472,13 @@ func _finish_jobs(usec: int, node_cap := -1) -> void:
 	while not _jobs.is_empty():
 		var entry: Array = _jobs[0]
 		var waited := int(entry[0]) < 0
-		if not (waited or WorkerThreadPool.is_task_completed(entry[0])) or (made > 0 and Time.get_ticks_usec() - start > usec):
+		if not (waited or JobPool.task_done(entry[0], "decor")) or (made > 0 and Time.get_ticks_usec() - start > usec):
 			return
 		if made > 0 and cap > 0 and nodes >= cap:
 			return  # the rest next frame: each new MultiMesh is work for the render thread
 		_jobs.pop_front()
 		if not waited:
-			WorkerThreadPool.wait_for_task_completion(entry[0])
+			JobPool.task_finish(entry[0], "decor")
 		var job: BuildJob = entry[1]
 		if int(_versions.get(job.chunk, -1)) != job.version:
 			continue  # built again since, or dropped
@@ -1433,7 +1567,7 @@ func _exit_tree() -> void:
 func _wait_all() -> void:
 	for entry in _jobs:
 		if int(entry[0]) >= 0:
-			WorkerThreadPool.wait_for_task_completion(entry[0])
+			JobPool.task_finish(entry[0], "decor")
 			entry[0] = -1
 
 
@@ -2845,6 +2979,7 @@ func _step_sheets(delta: float) -> void:
 		return
 	_bake_dirty.erase(best_c)
 	_sheet_content_dirty.erase(best_c)
+	_cull_soon(best_c)
 	var gen := int(_sheet_gen.get(best_c, 0))
 	var sources := _collect_sheet_sources(best_c)
 	if sources.is_empty():

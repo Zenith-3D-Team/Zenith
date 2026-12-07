@@ -8,6 +8,7 @@ extends RefCounted
 ## still light the ground): each LUT is brought back to its own white's brightness, keeping only its
 ## colour, and eased out as the night comes (weight 1 - night). Nauvis by day is Factorio's identity.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 
 ## [daytime, file under the data folder, "" for identity]; a planet not listed uses Nauvis'.
@@ -111,7 +112,7 @@ func update(env: Environment, planet: String, daytime: float, night: float) -> v
 		_result = imgs
 		_result_key = want
 		_lock.unlock()
-	_task = WorkerThreadPool.add_task(job, false, "Factorio colour lookup")
+	_task = RtMarks.add_task(job, false, "Factorio colour lookup")
 
 
 ## [file a, file b, how far from a to b] for a daytime between a planet's keys (they wrap round).

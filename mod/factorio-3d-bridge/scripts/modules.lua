@@ -18,6 +18,7 @@ local transport = require("scripts.transport")
 local world = require("scripts.world")
 local alt_mode = require("scripts.alt_mode")
 local pipelines = require("scripts.pipelines")
+local perf = require("scripts.perf")
 
 local M = {}
 
@@ -277,7 +278,8 @@ end
 -- M.hover_inventories), pr? ps? (a crafter's progress and its rate), bn? (the burning fuel left,
 -- thousandths), io? (a crafter's ingredients and products a second, M.rates), pl? ([extent, limit] of a
 -- pipe's, pipe to ground's or storage tank's pipeline, tiles: Factorio's "Pipeline extent: 333/320", L11),
--- ox? (1: that pipeline is overextended), ra? (a resource's amount now, L6)}.
+-- ox? (1: that pipeline is overextended), ra? (a resource's amount now, L6), rq? pu? ow? (a ghost's or an item
+-- request proxy's pending deliveries and pickups, and what robots are bringing it: request_info, QOL E4)}.
 -- Reads only.
 local function proto_name(v)
   if type(v) == "table" or type(v) == "userdata" then
@@ -379,6 +381,112 @@ local function logistic_hover_info(e)
   return ln
 end
 
+-- QOL E4 (perf ghost_info): what a ghost, or a building's item request proxy, is waiting for, as Factorio's
+-- tooltips list it. rq: the pending deliveries ([name, count, quality?] rows: a ghost's item_requests, the
+-- modules asked for with it; a proxy's item_requests); pu: a proxy's pending pickups (its removal_plan);
+-- ow: what construction robots of the networks round it are bringing now (their robot_order_queue: a
+-- construct order for the ghost, the item that builds it; a deliver_items order for its proxy, that item and
+-- count). The robots are read only while some are busy and at most ROBOTS_READ of them (the hovered entity's
+-- answer comes once a second); more than that and `ow` is left out.
+local ROBOTS_READ = 600
+local OT = defines.robot_order_type or {}
+
+local function quality_name(v)
+  local q = proto_name(v)
+  return (q and q ~= "" and q ~= "normal") and q or nil
+end
+
+local function add_count(rows, by, name, count, quality)
+  if not name or name == "" or not count or count <= 0 then
+    return
+  end
+  local key = name .. "/" .. (quality or "")
+  local row = by[key]
+  if row then
+    row[2] = row[2] + count
+    return
+  end
+  row = { name, count, quality }
+  by[key] = row
+  rows[#rows + 1] = row
+end
+
+-- ItemWithQualityCounts ({name, count, quality}) as rows.
+local function count_rows(list)
+  local rows, by = {}, {}
+  for _, it in pairs(list or {}) do
+    add_count(rows, by, proto_name(it.name), math.floor(tonumber(it.count) or 0), quality_name(it.quality))
+  end
+  return #rows > 0 and rows or nil
+end
+
+-- BlueprintInsertPlans as rows, a stack position's count each.
+local function plan_rows(plans)
+  local rows, by = {}, {}
+  for _, plan in pairs(plans or {}) do
+    local id = plan.id or {}
+    local n = 0
+    local items = plan.items or {}
+    for _, at in pairs(items.in_inventory or {}) do
+      n = n + (at.count or 1)
+    end
+    n = n + (items.grid_count or 0)
+    add_count(rows, by, proto_name(id.name), n, quality_name(id.quality))
+  end
+  return #rows > 0 and rows or nil
+end
+
+local function on_the_way(e, proxy)
+  local nets = try(function() return e.surface.find_logistic_networks_by_construction_area(e.position, e.force) end) or {}
+  local built_by
+  if e.type == "entity-ghost" then
+    local items = try(function() return e.ghost_prototype.items_to_place_this end) or {}
+    built_by = items[1] and proto_name(items[1].name or items[1])
+  end
+  local rows, by, read = {}, {}, 0
+  for _, net in pairs(nets) do
+    local busy = (try(function() return net.all_construction_robots end) or 0)
+      - (try(function() return net.available_construction_robots end) or 0)
+    if busy > 0 then
+      local robots = try(function() return net.construction_robots end) or {}
+      if read + #robots > ROBOTS_READ then
+        return nil
+      end
+      read = read + #robots
+      for _, robot in pairs(robots) do
+        for _, order in pairs(try(function() return robot.robot_order_queue end) or {}) do
+          local target = order.target
+          local valid = target and target.valid
+          if valid and order.type == OT.construct and built_by and target == e then
+            add_count(rows, by, built_by, 1, quality_name(try(function() return e.quality end)))
+          elseif valid and proxy and order.type == OT.deliver_items and target == proxy then
+            local it = order.target_item or {}
+            add_count(rows, by, proto_name(it.name), math.floor(tonumber(order.target_count) or 1), quality_name(it.quality))
+          end
+        end
+      end
+    end
+  end
+  return #rows > 0 and rows or nil
+end
+
+local function request_info(msg, e)
+  if not perf.on("ghost_info") then
+    return
+  end
+  local proxy = e.type ~= "entity-ghost" and try(function() return e.item_request_proxy end) or nil
+  proxy = proxy and proxy.valid and proxy or nil
+  if e.type == "entity-ghost" then
+    msg.rq = count_rows(try(function() return e.item_requests end))
+  elseif proxy then
+    msg.rq = count_rows(try(function() return proxy.item_requests end))
+    msg.pu = plan_rows(try(function() return proxy.removal_plan end))
+  else
+    return
+  end
+  msg.ow = on_the_way(e, proxy)
+end
+
 function M.hover(cmd)
   local q = math.floor(tonumber(cmd.q) or 0)
   local e = puppet.find_target(world.surface(), cmd)
@@ -393,6 +501,7 @@ function M.hover(cmd)
     msg.ox = pipelines.overextended(e) and 1 or nil
   elseif e and e.valid and e.type == "entity-ghost" then
     msg.ln = logistic_hover_info(e)
+    request_info(msg, e)
   elseif e and e.valid and e.type ~= "entity-ghost" then
     msg.el = M.electricity(e)
     msg.eff = M.effects_of(e)
@@ -450,6 +559,7 @@ function M.hover(cmd)
         msg.b = #beacons
       end
     end
+    request_info(msg, e)
   end
   transport.send_now(msg)
 end
@@ -606,17 +716,17 @@ function M.request(cmd)
   end
   local e = target(c, cmd)
   if not (e and e.valid) then
-    return puppet.message("Nothing there to put modules in")
+    return puppet.refuse_any("Nothing there to put modules in")
   end
   if e.force ~= c.force then
-    return puppet.message("That belongs to another force")
+    return puppet.refuse_any("That belongs to another force")
   end
   local ghost = e.type == "entity-ghost"
   local proto = ghost and e.ghost_prototype or e.prototype
   local index = inventory_index(e, proto)
   local n = slot_count(proto)
   if not index or n == 0 then
-    return puppet.message("That has no module slots")
+    return puppet.refuse_any("That has no module slots")
   end
   local slot = tonumber(cmd.s) and math.floor(tonumber(cmd.s)) - 1 or nil
   if slot and (slot < 0 or slot >= n) then
@@ -638,7 +748,7 @@ function M.request(cmd)
   end
   local why = refusal(item, proto, e)
   if why then
-    return puppet.message(why)
+    return puppet.refuse_any(why)
   end
   local quality = type(cmd.q) == "string" and prototypes.quality[cmd.q] and cmd.q or "normal"
   local stack = { name = item.name, count = 1, quality = quality }
@@ -649,7 +759,7 @@ function M.request(cmd)
     local main = c.get_main_inventory()
     if main and main.get_item_count({ name = item.name, quality = quality }) > 0 then
       if inv.insert(stack) == 0 then
-        return puppet.message("The module slots are full")
+        return puppet.refuse_any("The module slots are full")
       end
       main.remove(stack)
       puppet.send_inventory_now()
@@ -675,7 +785,7 @@ function M.request(cmd)
   end
   if slot then
     if taken[slot] == "module" then
-      return puppet.message("That slot has a module in it")
+      return puppet.refuse_any("That slot has a module in it")
     end
     -- A request already in that slot is replaced.
     local kept = {}
@@ -693,7 +803,7 @@ function M.request(cmd)
       end
     end
     if not slot then
-      return puppet.message("The module slots are full")
+      return puppet.refuse_any("The module slots are full")
     end
   end
   rows[#rows + 1] = { item.name, quality, index, slot }

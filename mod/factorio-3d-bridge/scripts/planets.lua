@@ -28,6 +28,7 @@ local space = require("scripts.space")
 local rate = require("scripts.rate")
 local perf = require("scripts.perf")
 local movers = require("scripts.movers")
+local budget = require("scripts.budget")
 
 local M = {}
 
@@ -39,18 +40,21 @@ local POD_INTERVAL = 10
 -- look is an area search around the focus. A stream that found nothing looks again only every
 -- IDLE ticks; once it finds something it runs at its own rate for BUSY_FOR ticks. Lightning
 -- idles shortest so the first strike of a storm is still seen while it lasts.
-local IDLE = { lt = 12, legs = 30, cp = 30 }
+local IDLE = { seg = 120, lt = 12, legs = 30, cp = 30 }
 -- With f3d-spread-jobs each idle look runs on its own tick of its period, off the 30th ticks
 -- where the hand-craftable counts and the machine states landed with them (two area searches of
 -- the focus radius, 10-19 ms together on the owner's save).
-local IDLE_PHASE = { lt = 5, legs = 11, cp = 21 }
+local IDLE_PHASE = { seg = 17, lt = 5, legs = 11, cp = 21 }
 local BUSY_FOR = 1800
 local LIFE_INTERVAL = 60
 local STRIKE_MEMORY = 120     -- ticks a strike is remembered so it is sent once
 local MAX_LIST = 2000
 local TERRITORY_INTERVAL = 3600
 local TERRITORY_PART = 1500  -- chunks a message carries at most
+local TERRITORY_SHARE = 0.25
+local TERRITORY_CHUNK_SLICE = 32
 local territories_due = false  -- only decides when they are sent, so module-local is fine
+local terr_jobs = setmetatable({}, { __mode = "k" })
 -- How many segmented units the surface had at the last `seg` look: one fewer (a demolisher killed)
 -- sends the territories again at once, so its cleared territory's border goes (I16). Only decides
 -- when they are sent.
@@ -298,10 +302,47 @@ local function lightning(surface, f)
   return out, #bolts
 end
 
+local EMPTY_TTL = 300
+local EMPTY_MOVE = 16
+
+local function empty_cached(key, f, radius)
+  if not perf.on("event_gate") then
+    return false
+  end
+  local empty = storage.f3d.planets_empty
+  local entry = empty and empty[key]
+  if not entry then
+    return false
+  end
+  return math.abs(f.x - entry.fx) <= EMPTY_MOVE
+    and math.abs(f.y - entry.fy) <= EMPTY_MOVE
+    and radius <= entry.r
+    and game.tick - entry.tick < EMPTY_TTL
+end
+
+local function set_empty(key, f, radius, count)
+  if not perf.on("event_gate") then
+    return
+  end
+  local empty = storage.f3d.planets_empty
+  if count == 0 then
+    if not empty then
+      empty = {}
+      storage.f3d.planets_empty = empty
+    end
+    empty[key] = { tick = game.tick, fx = f.x, fy = f.y, r = radius }
+  elseif empty then
+    empty[key] = nil
+  end
+end
+
 -- [unit or 0, x, y, growth (thousandths), ...] for plants near the focus.
 local function plants(surface, f, r)
   local flat = {}
   if not registry.has_type("plant") then
+    return flat
+  end
+  if empty_cached("pg", f, r) then
     return flat
   end
   local now = game.tick
@@ -315,6 +356,7 @@ local function plants(surface, f, r)
       flat[#flat + 1] = math.max(0, math.min(1000, thousandths(1 - (grown - now) / ticks)))
     end
   end
+  set_empty("pg", f, r, #flat)
   return flat
 end
 
@@ -324,6 +366,9 @@ local function spawners(surface, f)
   if not registry.has_type("unit-spawner") then
     return flat
   end
+  if empty_cached("sp", f, f.r) then
+    return flat
+  end
   for _, e in pairs(surface.find_entities_filtered({ area = area(f, f.r), type = "unit-spawner", limit = MAX_LIST })) do
     local ok, units = pcall(function() return e.units end)
     if e.unit_number then
@@ -331,6 +376,7 @@ local function spawners(surface, f)
       flat[#flat + 1] = ok and #units or 0
     end
   end
+  set_empty("sp", f, f.r, #flat)
   return flat
 end
 
@@ -418,6 +464,12 @@ end
 -- Units of machines near the focus that are frozen (Aquilo).
 local function frozen(surface, f)
   local out = {}
+  if perf.on("event_gate") then
+    local ok, req = pcall(function() return surface.planet and surface.planet.prototype.entities_require_heating end)
+    if ok and req == false then
+      return out
+    end
+  end
   local names = freezing_names()
   if #names == 0 then
     return out
@@ -526,7 +578,12 @@ function M.register()
   end
   script.on_event(defines.events.on_space_platform_changed_state, M.on_platform_state)
   -- An agricultural tower's plants appear and go without the usual build and mine events.
-  script.on_event(defines.events.on_tower_planted_seed, function(event) tracker.added(event.plant) end)
+  script.on_event(defines.events.on_tower_planted_seed, function(event)
+    tracker.added(event.plant)
+    if storage.f3d and storage.f3d.planets_empty then
+      storage.f3d.planets_empty.pg = nil
+    end
+  end)
   script.on_event(defines.events.on_tower_pre_mined_plant, function(event) tracker.removed(event.plant) end)
 end
 
@@ -558,12 +615,12 @@ function M.land()
     return
   end
   if puppet.pod(c) then
-    return puppet.message("You're already on your way")
+    return puppet.refuse_any("You're already on your way")
   end
   local p = platforms.of_surface(c.surface)
   local loc = p and p.space_location
   if not (p and loc and game.planets[loc.name]) then
-    return puppet.message("Land from a platform that is stopped at a planet")
+    return puppet.refuse_any("Land from a platform that is stopped at a planet")
   end
   local planet = game.planets[loc.name]
   local surface = planet.surface or planet.create_surface()
@@ -590,18 +647,34 @@ function M.land()
     return
   end
   local moved, why = platforms.descend(c, loc.name)
-  puppet.message(moved and ("Landed on " .. loc.name .. " directly (a cargo pod ride failed: " .. tostring(err) .. ")") or why)
+  if moved then
+    puppet.message("Landed on " .. loc.name .. " directly (a cargo pod ride failed: " .. tostring(err) .. ")")
+  else
+    puppet.refuse_any(why)
+  end
 end
 
 ---------------------------------------------------------------------------------------------
+
+local step_territories
 
 function M.tick()
   local s = storage.f3d
   local f = s.focus
   local t = game.tick
   local surface = world.surface()
-  if rate.due("seg", SEG_INTERVAL) then
+  local gate = perf.on("event_gate")
+  local seg_due
+  if gate then
+    seg_due = due("seg", SEG_INTERVAL)
+  else
+    seg_due = rate.due("seg", SEG_INTERVAL)
+  end
+  if seg_due then
     send_list("seg", segments(surface, f))
+    if gate then
+      found("seg", seg_count or 0)
+    end
   end
   local lt_idle = perf.on("lightning_planets") and not lightning_on(surface) and LIGHTNING_QUIET or nil
   if due("lt", LIGHTNING_INTERVAL, lt_idle) then
@@ -621,22 +694,60 @@ function M.tick()
     found("cp", n)
     send_list("cp", list)
   end
-  if territories_due or t % TERRITORY_INTERVAL == 0 then
+  local spread = perf.on("spread_bursts")
+  if not spread and terr_jobs[s] then
+    terr_jobs[s] = nil
+    territories_due = true
+  end
+  if territories_due or (t % TERRITORY_INTERVAL == 0 and not terr_jobs[s]) then
     territories_due = false
     M.send_territories()
+  elseif spread and terr_jobs[s] then
+    step_territories(s, surface)
   end
-  if rate.due("life", LIFE_INTERVAL) then
-    local r = detail_radius()
-    local n = 0
-    if r > 0 then
-      local pg = plants(surface, f, r)
-      n = n + #pg
-      send_list("pg", pg)
+  if not spread then
+    s.planets_life = nil
+    if rate.due("life", LIFE_INTERVAL) then
+      local r = detail_radius()
+      local n = 0
+      if r > 0 then
+        local pg = plants(surface, f, r)
+        n = n + #pg
+        send_list("pg", pg)
+      end
+      local sp, fz = spawners(surface, f), frozen(surface, f)
+      send_list("sp", sp)
+      send_list("fz", fz)
+      rate.read("life", n + #sp + #fz)
     end
-    local sp, fz = spawners(surface, f), frozen(surface, f)
-    send_list("sp", sp)
-    send_list("fz", fz)
-    rate.read("life", n + #sp + #fz)
+  else
+    local job = s.planets_life
+    if not job and rate.due("life", LIFE_INTERVAL) then
+      job = { step = 1, n = 0 }
+      s.planets_life = job
+    end
+    if job then
+      if job.step == 1 then
+        local r = detail_radius()
+        if r > 0 then
+          local pg = plants(surface, f, r)
+          job.n = job.n + #pg
+          send_list("pg", pg)
+        end
+        job.step = 2
+      elseif job.step == 2 then
+        local sp = spawners(surface, f)
+        job.n = job.n + #sp
+        send_list("sp", sp)
+        job.step = 3
+      else
+        local fz = frozen(surface, f)
+        local total = job.n + #fz
+        send_list("fz", fz)
+        rate.read("life", total)
+        s.planets_life = nil
+      end
+    end
   end
 end
 
@@ -647,47 +758,152 @@ local function held(territory)
   return not ok or units == nil or #units > 0
 end
 
+local function finish_territories(job)
+  job.parts[#job.parts + 1] = job.current
+  for i, l in ipairs(job.parts) do
+    transport.send_now({ t = "terr", part = i, parts = #job.parts, si = job.si, l = l, c = job.cleared })
+  end
+end
+
+step_territories = function(s, surface)
+  local job = terr_jobs[s]
+  if not job then
+    return
+  end
+  if not (surface and surface.valid and job.si == surface.index) then
+    terr_jobs[s] = nil
+    return
+  end
+  -- Read-only against budget.left() (terr_jobs is module-local, so never mutate storage.f3d.bud).
+  local room = math.floor(math.max(0, budget.left("terr", TERRITORY_SHARE)))
+  if room <= 0 then
+    job.wait = (job.wait or 0) + 1
+    if job.wait < 4 then
+      return
+    end
+    room = 1
+  end
+  job.wait = 0
+  local done = 0
+  while job.ti <= #job.list and done < room do
+    done = done + 1
+    if not job.chunks then
+      local territory = job.list[job.ti]
+      local okc, chunks = pcall(function() return territory.get_chunks() end)
+      if okc and chunks and #chunks > 0 and not held(territory) then
+        job.cleared = job.cleared + 1
+        job.ti = job.ti + 1
+      elseif okc and chunks and #chunks > 0 then
+        job.chunks = chunks
+        job.ci = 1
+        job.flat = {}
+      else
+        job.ti = job.ti + 1
+      end
+    else
+      local chunks = job.chunks
+      local last = math.min(#chunks, job.ci + TERRITORY_CHUNK_SLICE - 1)
+      local flat = job.flat
+      for ci = job.ci, last do
+        local c = chunks[ci]
+        flat[#flat + 1] = c.x
+        flat[#flat + 1] = c.y
+      end
+      job.ci = last + 1
+      if job.ci > #chunks then
+        if job.count > 0 and job.count + #chunks > TERRITORY_PART then
+          job.parts[#job.parts + 1] = job.current
+          job.current, job.count = {}, 0
+        end
+        job.current[#job.current + 1] = flat
+        job.count = job.count + #chunks
+        job.chunks, job.ci, job.flat = nil, 1, nil
+        job.ti = job.ti + 1
+      end
+    end
+  end
+  if job.ti <= #job.list then
+    return
+  end
+  terr_jobs[s] = nil
+  finish_territories(job)
+end
+
 -- `terr` {part, parts, si, l: [[x1, y1, x2, y2, ...], ...]}: every demolisher territory on the
 -- world's surface (`si`) that a demolisher still holds, as its chunks (LuaSurface.get_territories,
 -- 2.1); `c`: how many cleared ones were left out. Immediate and sent again each minute, so a lost
 -- part is made good, and at once when a demolisher dies; an empty `l` clears them.
 function M.send_territories()
   local surface = world.surface()
+  if not (surface and surface.valid) then
+    return
+  end
+  local s = storage.f3d
   local ok, territories = pcall(function() return surface.get_territories() end)
-  local parts, current, count, cleared = {}, {}, 0, 0
-  for _, territory in pairs(ok and territories or {}) do
-    local okc, chunks = pcall(function() return territory.get_chunks() end)
-    if okc and #chunks > 0 and not held(territory) then
-      cleared = cleared + 1
-    elseif okc and #chunks > 0 then
-      local flat = {}
-      for _, c in pairs(chunks) do
-        flat[#flat + 1] = c.x
-        flat[#flat + 1] = c.y
-      end
-      if count > 0 and count + #chunks > TERRITORY_PART then
-        parts[#parts + 1] = current
-        current, count = {}, 0
-      end
-      current[#current + 1] = flat
-      count = count + #chunks
+  local list = ok and type(territories) == "table" and territories or {}
+  if not (s and perf.on("spread_bursts")) then
+    if s then
+      terr_jobs[s] = nil
     end
+    local parts, current, count, cleared = {}, {}, 0, 0
+    for _, territory in pairs(list) do
+      local okc, chunks = pcall(function() return territory.get_chunks() end)
+      if okc and chunks and #chunks > 0 and not held(territory) then
+        cleared = cleared + 1
+      elseif okc and chunks and #chunks > 0 then
+        local flat = {}
+        for _, c in pairs(chunks) do
+          flat[#flat + 1] = c.x
+          flat[#flat + 1] = c.y
+        end
+        if count > 0 and count + #chunks > TERRITORY_PART then
+          parts[#parts + 1] = current
+          current, count = {}, 0
+        end
+        current[#current + 1] = flat
+        count = count + #chunks
+      end
+    end
+    parts[#parts + 1] = current
+    for i, l in ipairs(parts) do
+      transport.send_now({ t = "terr", part = i, parts = #parts, si = surface.index, l = l, c = cleared })
+    end
+    return
   end
-  parts[#parts + 1] = current
-  for i, l in ipairs(parts) do
-    transport.send_now({ t = "terr", part = i, parts = #parts, si = surface.index, l = l, c = cleared })
-  end
+  terr_jobs[s] = {
+    si = surface.index,
+    list = list,
+    ti = 1,
+    chunks = nil,
+    ci = 1,
+    flat = nil,
+    parts = {},
+    current = {},
+    count = 0,
+    cleared = 0,
+  }
+  step_territories(s, surface)
 end
 
 -- On a surface change: the new surface's territories with the next tick.
 function M.territories_soon()
   territories_due = true
   seg_count = nil
+  if storage.f3d then
+    terr_jobs[storage.f3d] = nil
+    storage.f3d.planets_empty = nil
+    if storage.f3d.planets_busy then
+      storage.f3d.planets_busy.seg = nil
+    end
+  end
 end
 
 -- After a handshake: the planet again, and every stream sends once even if empty.
 function M.send_initial()
   storage.f3d.planets_sent = { seg = true, legs = true, cp = true, pg = true, sp = true, fz = true }
+  storage.f3d.planets_life = nil
+  storage.f3d.planets_empty = nil
+  terr_jobs[storage.f3d] = nil
   M.send_planet()
   territories_due = true  -- next tick: after the handshake's welcome
 end

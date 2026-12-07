@@ -1,12 +1,13 @@
 extends SceneTree
 ## Parity and speed of BiterRagdollNative (native/belt_sim/src/biter_ragdoll_native.cpp) against the
-## Immersive Enemies add-on's GDScript (addons-src/immersive-enemies/scripts/biter_ragdoll.gd): the limb
+## Immersive Enemies add-on's GDScript (scripts/biter_ragdoll.gd in its clone, AddonSources): the limb
 ## springs (_step_limbs) and the pairwise separation, stepped from the same seed, compared (max difference),
 ## the time of each printed.
 ## Run: godot --headless --audio-driver Dummy --path client --log-file <abs> --script res://tests/biter_ragdoll_native_test.gd
 ## Needs the built native library (client/native/bin); skipped, with a note, without it.
 
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 var Ragdoll: GDScript
 
 const BODIES := 32
@@ -31,7 +32,12 @@ func _initialize() -> void:
 		print("biter_ragdoll_native_test: BiterRagdollNative not built, skipped")
 		quit(0)
 		return
-	var src := FileAccess.get_file_as_string(ProjectSettings.globalize_path("res://") + "../addons-src/immersive-enemies/scripts/biter_ragdoll.gd")
+	var ragdoll_path: String = AddonSources.file("immersive-enemies", "scripts/biter_ragdoll.gd")
+	if ragdoll_path == "":
+		print("biter_ragdoll_native_test: " + AddonSources.skip_note("immersive-enemies"))
+		quit(1 if AddonSources.required() else 0)
+		return
+	var src := FileAccess.get_file_as_string(ragdoll_path)
 	Ragdoll = GDScript.new()
 	Ragdoll.source_code = src
 	check(Ragdoll.reload() == OK, "add-on script compiles")

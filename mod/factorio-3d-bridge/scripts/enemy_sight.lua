@@ -157,7 +157,7 @@ end
 -- What enemies would see of a real player's character here: the character on foot, the car, tank or spidertron it
 -- drives or rides (a military target); nil when they would see nothing (or the engine already does).
 local function sight_target(c)
-  if not (c and c.valid) or puppet.player_of(c) or not hittable(c) or puppet.hub(c) then
+  if not (c and c.valid) or puppet.is_dummy(c) or puppet.player_of(c) or not hittable(c) or puppet.hub(c) then
     return nil
   end
   local surface = c.surface

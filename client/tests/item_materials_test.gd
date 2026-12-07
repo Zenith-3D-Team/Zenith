@@ -13,6 +13,8 @@ const ItemModels := preload("res://scripts/world/item_models.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const LaneModelShader := preload("res://shaders/belt_lane_model.gdshader")
 const TestEnv := preload("res://tests/test_env.gd")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
+const ModelLods := preload("res://scripts/world/model_lods.gd")
 
 const GLOW := Color(1.0, 0.5, 0.0)
 const GLOW_ENERGY := 2.0
@@ -35,6 +37,8 @@ func _init() -> void:
 	check(_write_fixture(path), "wrote the fixture .glb")
 	check(not FileAccess.file_exists(dir.get_base_dir().path_join(ModelPacks.INFO_FILE)), "no pack.json")
 
+	check(not ItemModels.glass_blend, "--item-glass: default is alpha hash (glass_blend off); =old blends in the transparent pass")
+	ItemModels.glass_blend = true  # the checks up to the dither block are the --item-glass=old (blended) path
 	var mesh := ItemModels.read(path)
 	check(mesh != null and mesh.get_surface_count() == 3, "the item model read, three surfaces")
 	if mesh != null:
@@ -95,6 +99,42 @@ func _init() -> void:
 				and is_equal_approx(float(m3.get_shader_parameter("lod_min_sq")), 36.0 * 36.0)
 				and is_equal_approx(float(m3.get_shader_parameter("exposure")), 1.0),
 				"dressed_lod sets lod_max_sq on detailed surfaces and opaque lod_min_sq + exposure 1.0 on simple surface")
+		# walk-t7: the detailed surfaces' copies by RenderReads.copy_material render the same as duplicate()'s
+		# (--render-reads=old), and ask the renderer nothing after each shader's first copy.
+		# The detailed surfaces' shaders forgotten first, so their first copy must ask for the names (once each).
+		var detailed := ItemModels.dressed(mesh, ItemModels.ItemOwnShader)
+		var shaders := {}
+		for si in detailed.get_surface_count():
+			var dm := detailed.surface_get_material(si) as ShaderMaterial
+			if dm != null and dm.shader != null:
+				shaders[dm.shader] = true
+				ModelLods._uniforms.erase(dm.shader)
+		mesh.remove_meta(ItemModels.DRESSED_LOD_META)
+		var u_first := int(RenderReads.fallbacks["uniforms"])
+		var lod_new := ItemModels.dressed_lod(mesh, ItemModels.ItemOwnShader, 30.0)
+		var u0 := int(RenderReads.fallbacks["uniforms"])
+		check(not shaders.is_empty() and u0 - u_first == shaders.size(),
+			"dressed_lod: copy_material asks each new shader's names once (%d for %d shaders)" % [u0 - u_first, shaders.size()])
+		mesh.remove_meta(ItemModels.DRESSED_LOD_META)
+		ItemModels.dressed_lod(mesh, ItemModels.ItemOwnShader, 30.0)
+		check(int(RenderReads.fallbacks["uniforms"]) == u0, "dressed_lod: no renderer read for a known shader's copies")
+		mesh.remove_meta(ItemModels.DRESSED_LOD_META)
+		RenderReads.old = true
+		var lod_old := ItemModels.dressed_lod(mesh, ItemModels.ItemOwnShader, 30.0)
+		RenderReads.old = false
+		mesh.remove_meta(ItemModels.DRESSED_LOD_META)
+		var same := lod_new.get_surface_count() == lod_old.get_surface_count() and lod_new.get_surface_count() == 4
+		for si in mini(lod_new.get_surface_count(), lod_old.get_surface_count()) - 1:
+			var a := lod_new.surface_get_material(si) as ShaderMaterial
+			var b := lod_old.surface_get_material(si) as ShaderMaterial
+			if a == null or b == null or a == b or a.shader != b.shader or a.render_priority != b.render_priority \
+					or a.next_pass != b.next_pass:
+				same = false
+				continue
+			for u: Dictionary in b.shader.get_shader_uniform_list():
+				if a.get_shader_parameter(str(u["name"])) != b.get_shader_parameter(str(u["name"])):
+					same = false
+		check(same, "dressed_lod: copy_material's detailed surfaces the same as duplicate()'s, each its own")
 		ItemModels.item_lod = false
 		check(ItemModels.dressed_lod(mesh, ItemModels.ItemOwnShader, 36.0) == ItemModels.dressed(mesh, ItemModels.ItemOwnShader),
 			"--item-lod=off falls back to plain dressed()")
@@ -135,7 +175,7 @@ func _init() -> void:
 			and l_glass.get_shader_parameter("alpha_mode") == 2
 			and l_liquid != null and l_liquid.shader == ItemModels.LaneModelCutShader and l_liquid.render_priority == 0,
 			"--item-glass=dither: far belt model body uses LaneModelShader, glass/liquid use LaneModelCutShader")
-	ItemModels.glass_blend = true
+	ItemModels.glass_blend = true  # (the rest of the checks as --item-glass=old)
 
 	# The old way: no picture shared by both surfaces, so plain colours and one shared material.
 	ItemModels.own_materials = false

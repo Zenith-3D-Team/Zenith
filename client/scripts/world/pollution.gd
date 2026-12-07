@@ -10,6 +10,7 @@ extends Node3D
 ## Levels ease towards each update over EASE seconds, so a tree doesn't drop its leaves in one
 ## frame when the numbers come in, and the smog thickens and thins gently.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const PlanetSky := preload("res://scripts/world/sky.gd")
 const SMOG_SHADER := preload("res://shaders/smog.gdshader")
@@ -461,7 +462,7 @@ func flush_cache_async() -> void:
 	if job == null:
 		return
 	_write_job = job
-	_write_task = WorkerThreadPool.add_task(Callable(job, "run"), false, "pollution_cache_write")
+	_write_task = RtMarks.add_task(Callable(job, "run"), false, "pollution_cache_write")
 
 
 func flush_cache() -> void:
@@ -830,6 +831,62 @@ func _write() -> void:
 ## The Smog setting as drawn now, 0 to 1 (settings_probe.gd reads it).
 func strength() -> float:
 	return _strength
+
+
+## Bilinear pollution at a world point `(x, z)` in tiles (matches pollution.gdshaderinc).
+## Returns `{raw, dying, smog, aloft}` with normalized 0..1 levels (all 0 on platforms).
+func sample_at(point: Vector2) -> Dictionary:
+	if _shown.is_empty():
+		return {"raw": 0.0, "dying": 0.0, "smog": 0.0, "aloft": 0.0}
+	var gx := point.x / 32.0 - 0.5
+	var gy := point.y / 32.0 - 0.5
+	var ix := floori(gx)
+	var iy := floori(gy)
+	var fx := gx - float(ix)
+	var fy := gy - float(iy)
+
+	var c00 := Vector2i(ix, iy)
+	var c10 := Vector2i(ix + 1, iy)
+	var c01 := Vector2i(ix, iy + 1)
+	var c11 := Vector2i(ix + 1, iy + 1)
+
+	var v00_v: Variant = _shown.get(c00, Vector2.ZERO)
+	var v10_v: Variant = _shown.get(c10, Vector2.ZERO)
+	var v01_v: Variant = _shown.get(c01, Vector2.ZERO)
+	var v11_v: Variant = _shown.get(c11, Vector2.ZERO)
+	var v00: Vector2 = v00_v if v00_v is Vector2 else Vector2.ZERO
+	var v10: Vector2 = v10_v if v10_v is Vector2 else Vector2.ZERO
+	var v01: Vector2 = v01_v if v01_v is Vector2 else Vector2.ZERO
+	var v11: Vector2 = v11_v if v11_v is Vector2 else Vector2.ZERO
+
+	var va := v00.lerp(v10, fx)
+	var vb := v01.lerp(v11, fx)
+	var dying_smog := va.lerp(vb, fy)
+
+	var r00 := float(_raw.get(c00, 0.0))
+	var r10 := float(_raw.get(c10, 0.0))
+	var r01 := float(_raw.get(c01, 0.0))
+	var r11 := float(_raw.get(c11, 0.0))
+	var raw_val := lerpf(lerpf(r00, r10, fx), lerpf(r01, r11, fx), fy)
+
+	var cx := roundi(gx)
+	var cy := roundi(gy)
+	var wsum := 0.0
+	for dy in range(-1, 2):
+		for dx in range(-1, 2):
+			var w := 0.24 if (dx == 0 and dy == 0) else (0.12 if (dx == 0 or dy == 0) else 0.07)
+			var nv: Variant = _shown.get(Vector2i(cx + dx, cy + dy), Vector2.ZERO)
+			var nvec: Vector2 = nv if nv is Vector2 else Vector2.ZERO
+			wsum += nvec.y * w
+	var smog := clampf(dying_smog.y, 0.0, 1.0)
+	var aloft := clampf(maxf(smog * 0.85, wsum * 1.12), 0.0, 1.0)
+
+	return {
+		"raw": raw_val,
+		"dying": clampf(dying_smog.x, 0.0, 1.0),
+		"smog": smog,
+		"aloft": aloft,
+	}
 
 
 func _on_setting(section: String, key: String) -> void:

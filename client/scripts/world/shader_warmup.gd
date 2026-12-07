@@ -33,6 +33,20 @@ const HEAVY_WEIGHT_THRESHOLD := 25.0
 const SAFE_STALL_SHORT_MS := 50
 const SAFE_STALL_LONG_MS := 120
 const MAX_CONSECUTIVE_BREATHERS := 2
+## --warm-ahead=on (default): a cold/`all` warm-up asks for every shader's threaded load at the start, so
+## all their versions compile on the pool side by side; each item's nodes are made hidden as its shader
+## arrives (up to AHEAD_PER_FRAME a frame, within the budget), so their pipelines are built in the background,
+## then shown AHEAD_REVEAL_PER_FRAME a frame for STAGED_WARM_FRAMES frames and freed. `off` = the paced
+## look-ahead above (1-2 shaders ahead in safe mode). R&D benchmark, cold driver: 106.7 -> 62.4 s.
+const AHEAD_PER_FRAME := 4
+const AHEAD_REVEAL_PER_FRAME := 4
+## Items whose shader failed or needs no nodes (null batches) let go per frame; shaders still loading are
+## stepped over without counting (the list is short).
+const AHEAD_SKIPS_PER_FRAME := 16
+## Threaded loads a Skip left in flight (`stop_staged`) collected per frame once they have finished.
+const LEFT_COLLECT_PER_FRAME := 4
+## Share of an item's weight counted when its shader arrives (the rest when it has been shown and freed).
+const AHEAD_ARRIVE_SHARE := 0.85
 
 ## Screen-space, post-effect, or overlay shaders that never draw with MultiMeshInstance3D.
 const PLAIN_ONLY_SHADERS := {
@@ -93,9 +107,18 @@ class _ActiveBatch:
 
 static var mode := _mode()
 static var compile_mode := _compile_mode()
+static var warm_ahead := _warm_ahead_mode()  # "on" | "off" (--warm-ahead=)
 static var shaders: Array[Shader] = []  # kept: a shader freed would compile again on its next use
 static var warmed_msec := -1  # how long the set-up took (--stutter-probe prints it)
 static var handled_by_boot := false  # true when boot screen ran begin_staged() before main._ready()
+## Set by the boot screen's Skip: what the menu's background warm-up (menu_warmup.gd) has left to do
+## ("shaders_left", "render_left", "include_all", "dirs", "warmup_ran"); emptied when it finishes.
+static var boot_skip := {}
+## Shader loads a Skip left in flight (path -> true): never waited on. A later staged warm-up adopts them
+## (`_adopt_left`), else `_collect_left` takes them a few a frame from the tree once they have finished.
+static var left_loading := {}
+static var _left_tree: SceneTree = null
+static var _left_cb := Callable()
 
 var done_count := 0
 var total_count := 0
@@ -104,6 +127,10 @@ var total_weight := 0.0
 var current_label := ""
 var max_active_batches := MAX_ACTIVE_BATCHES
 var background_throttle := false
+## --warm-ahead: "" when paced, else "arrive" (shaders arriving, items made hidden) then "show".
+var warm_phase := ""
+var arrived_count := 0
+var shown_count := 0
 
 var _frames := 0
 var _staged := false
@@ -123,6 +150,20 @@ var _preload_idx := 0
 var _threaded_paths := {}
 var _active_batches: Array[_ActiveBatch] = []
 var _shared_box: BoxMesh
+var _ahead := false
+var _pending: Array[_WorkItem] = []
+var _hidden: Array[_ActiveBatch] = []
+var _pending_shaders := 0  # SHADER items still in _pending (STANDARD/SPECIAL wait for 0)
+## --warm-ahead request counts (the "(ahead)" log lines): threaded loads asked for, shaders already in the
+## resource cache (loaded with the main scene's scripts), loads adopted from a Skip, requests refused.
+var ahead_requested := 0
+var ahead_cached := 0
+var ahead_adopted := 0
+var ahead_refused := 0
+## Frame gaps seen by the staged warm-up (its finish line prints them): worst, frames over 250 ms.
+var worst_frame_ms := 0
+var frames_over_250 := 0
+var _gap_last_msec := 0
 
 
 static func _mode() -> String:
@@ -139,6 +180,18 @@ static func _compile_mode() -> String:
 			if v == "fast" or v == "old":
 				return v
 	return "safe"
+
+
+static func _warm_ahead_mode() -> String:
+	for a in Switches.args():
+		if a.begins_with("--warm-ahead="):
+			return "off" if a.substr(13).to_lower() == "off" else "on"
+	return "on"
+
+
+## True when a staged warm-up with these settings asks for every shader at once (--warm-ahead).
+static func uses_ahead(include_all: bool, budget_ms: int) -> bool:
+	return include_all and budget_ms > 0 and warm_ahead != "off" and compile_mode != "old"
 
 
 static func is_safe_compile() -> bool:
@@ -253,7 +306,18 @@ static func begin_staged(parent: Node, include_all: bool, extra_dirs: Array = []
 	for item in node._queue:
 		tw += item.weight
 	node.total_weight = tw
-	node._request_lookahead()
+	node._ahead = uses_ahead(include_all, budget_ms)
+	if node._ahead:
+		node.warm_phase = "arrive"
+		node._pending = node._queue.duplicate()
+		for item in node._pending:
+			if item.kind == _ItemKind.SHADER:
+				node._pending_shaders += 1
+		node._request_all()
+		print("Shader warm-up (ahead): %d shaders, %d threaded loads requested, %d already in the cache, %d adopted from a Skip, %d refused" % [
+			node._pending_shaders, node.ahead_requested, node.ahead_cached, node.ahead_adopted, node.ahead_refused])
+	else:
+		node._request_lookahead()
 	parent.add_child(node)
 	return node
 
@@ -274,24 +338,98 @@ func pipelines_compiled() -> int:
 	return maxi(0, _pipeline_total() - _baseline_pipelines)
 
 
-## Ends a staged warm-up early (the boot screen's Skip): no more items start, and the look-ahead
-## shader loads still queued on worker threads are collected so none is left loading after the
-## node is freed (they land in the resource cache, where the game reuses them). Returns how many
-## were collected. Pipelines already handed to the driver finish there on their own.
+## Ends a staged warm-up early (the boot screen's Skip): no more items start. Shader loads that have
+## finished are collected; those still loading on worker threads are not waited on (with --warm-ahead
+## that can be every shader, seconds of a frozen screen): they go to `left_loading`, land in the
+## resource cache on their own, and are adopted by the next staged warm-up or collected a few a frame
+## once finished. Returns how many were collected. Pipelines already handed to the driver finish there.
 func stop_staged() -> int:
 	var collected := 0
+	var left := 0
+	var t0 := Time.get_ticks_msec()
+	var hidden_n := _hidden.size()
 	for path in _threaded_paths.keys():
 		var p := str(path)
 		var status := ResourceLoader.load_threaded_get_status(p)
-		if status == ResourceLoader.THREAD_LOAD_LOADED or status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+		if status == ResourceLoader.THREAD_LOAD_LOADED:
 			ResourceLoader.load_threaded_get(p)
 			collected += 1
+		elif status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			left_loading[p] = true
+			left += 1
 	_threaded_paths.clear()
+	if not left_loading.is_empty() and is_inside_tree():
+		_watch_left(get_tree())
+	# --warm-ahead: the hidden items and those still showing go now, nothing waits for a shader any more.
+	for b in _hidden + _active_batches:
+		if is_instance_valid(b.node):
+			if b.node.get_parent() == self:
+				remove_child(b.node)
+			b.node.queue_free()
+	_hidden.clear()
+	_active_batches.clear()
+	_pending.clear()
 	_queue_idx = _queue.size()
 	_preload_idx = _queue.size()
 	_staged_done = true
 	set_process(false)
+	if _ahead:
+		print("Shader warm-up stopped (ahead, %s): %d loads collected, %d left loading, %d hidden items freed in %d ms" % [
+			warm_phase, collected, left, hidden_n, Time.get_ticks_msec() - t0])
 	return collected
+
+
+## Collects (never waits on) the loads a Skip left in flight: those finished or failed, up to `max_n`.
+## Returns how many are still loading.
+static func collect_left(max_n: int = LEFT_COLLECT_PER_FRAME) -> int:
+	var n := 0
+	for path in left_loading.keys():
+		if n >= max_n:
+			break
+		var p := str(path)
+		var status := ResourceLoader.load_threaded_get_status(p)
+		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			continue
+		if status == ResourceLoader.THREAD_LOAD_LOADED:
+			var s := ResourceLoader.load_threaded_get(p) as Shader
+			if s != null and not shaders.has(s):
+				shaders.append(s)  # kept, as the warm-up keeps the shaders it used
+		left_loading.erase(p)
+		n += 1
+	if left_loading.is_empty():
+		_unwatch_left()
+	return left_loading.size()
+
+
+static func _watch_left(tree: SceneTree) -> void:
+	if tree == null or _left_tree != null:
+		return
+	_left_tree = tree
+	_left_cb = func() -> void:
+		collect_left()
+	tree.process_frame.connect(_left_cb)
+
+
+static func _unwatch_left() -> void:
+	if _left_tree != null and is_instance_valid(_left_tree) and _left_cb.is_valid() \
+			and _left_tree.process_frame.is_connected(_left_cb):
+		_left_tree.process_frame.disconnect(_left_cb)
+	_left_tree = null
+	_left_cb = Callable()
+
+
+## A load a Skip left in flight becomes this warm-up's own (same path, same token), not asked for twice.
+func _adopt_left(path: String) -> bool:
+	if not left_loading.has(path):
+		return false
+	left_loading.erase(path)
+	if left_loading.is_empty():
+		_unwatch_left()
+	var status := ResourceLoader.load_threaded_get_status(path)
+	if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS or status == ResourceLoader.THREAD_LOAD_LOADED:
+		_threaded_paths[path] = true
+		return true
+	return false
 
 
 static func _estimate_shader_info(path: String, inc_cache: Dictionary) -> Dictionary:
@@ -494,10 +632,32 @@ func _request_lookahead() -> void:
 		_preload_idx += 1
 		if item.kind != _ItemKind.SHADER:
 			continue
+		if _adopt_left(item.path):
+			continue
 		if not item.path.begins_with("res://") or ResourceLoader.has_cached(item.path):
 			continue
 		if ResourceLoader.load_threaded_request(item.path, "Shader") == OK:
 			_threaded_paths[item.path] = true
+
+
+## --warm-ahead: every shader's threaded load asked for at once, add-ons' (user:// or a folder beside the
+## exe) too, so their versions compile with the rest (a refused request loads on the main thread later).
+func _request_all() -> void:
+	for item in _queue:
+		if item.kind != _ItemKind.SHADER:
+			continue
+		if _adopt_left(item.path):
+			ahead_adopted += 1
+			continue
+		if ResourceLoader.has_cached(item.path):
+			ahead_cached += 1
+			continue
+		if ResourceLoader.load_threaded_request(item.path, "Shader") == OK:
+			_threaded_paths[item.path] = true
+			ahead_requested += 1
+		else:
+			ahead_refused += 1
+	_preload_idx = _queue.size()
 
 
 func _process_item(item: _WorkItem) -> Node3D:
@@ -603,6 +763,16 @@ func _process(_delta: float) -> void:
 		return
 	if _staged_done:
 		return
+	var gap_now := Time.get_ticks_msec()
+	if _gap_last_msec > 0:
+		var gap := gap_now - _gap_last_msec
+		worst_frame_ms = maxi(worst_frame_ms, gap)
+		if gap > 250:
+			frames_over_250 += 1
+	_gap_last_msec = gap_now
+	if _ahead:
+		_process_ahead()
+		return
 	var now_msec := Time.get_ticks_msec()
 	var frame_gap_ms := (now_msec - _last_process_msec) if _last_process_msec > 0 else 0
 	_last_process_msec = now_msec
@@ -683,12 +853,86 @@ func _process(_delta: float) -> void:
 	_check_staged_complete()
 
 
+## --warm-ahead's frame: free the shown items whose frames are up, then make arrived shaders' items
+## hidden ("arrive") or, once all have arrived, show the hidden ones a few a frame ("show").
+func _process_ahead() -> void:
+	var share_rest := 1.0 - AHEAD_ARRIVE_SHARE
+	var still_active: Array[_ActiveBatch] = []
+	for b in _active_batches:
+		b.frames += 1
+		if b.frames >= b.hold_frames:
+			if is_instance_valid(b.node):
+				if b.node.get_parent() == self:
+					remove_child(b.node)
+				b.node.queue_free()
+			done_count += 1
+			completed_weight += b.weight * share_rest
+		else:
+			still_active.append(b)
+	_active_batches = still_active
+	var frame_start := Time.get_ticks_msec()
+	if warm_phase == "arrive":
+		var per_frame := 1 if background_throttle else AHEAD_PER_FRAME
+		var made := 0
+		var skipped := 0
+		var i := 0
+		while i < _pending.size() and made < per_frame and skipped < AHEAD_SKIPS_PER_FRAME:
+			if made > 0 and int(Time.get_ticks_msec() - frame_start) >= _budget_ms:
+				break
+			var item: _WorkItem = _pending[i]
+			if item.kind == _ItemKind.SHADER and _threaded_paths.has(item.path) \
+					and ResourceLoader.load_threaded_get_status(item.path) == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+				i += 1
+				continue
+			# "Standard materials" and "Terrain & far chunks" load terrain/water/far shaders on this thread:
+			# made only once every shader has arrived, so none waits on a threaded load still in flight.
+			if item.kind != _ItemKind.SHADER and _pending_shaders > 0:
+				i += 1
+				continue
+			_pending.remove_at(i)
+			if item.kind == _ItemKind.SHADER:
+				_pending_shaders -= 1
+			current_label = item.label
+			arrived_count += 1
+			completed_weight += item.weight * AHEAD_ARRIVE_SHARE
+			var batch := _process_item(item)
+			if batch != null:
+				batch.visible = false
+				_hidden.append(_ActiveBatch.new(batch, item.label, item.weight, item.is_heavy, STAGED_WARM_FRAMES))
+				made += 1
+			else:
+				done_count += 1
+				completed_weight += item.weight * share_rest
+				skipped += 1
+		if _pending.is_empty():
+			warm_phase = "show"
+			_queue_idx = _queue.size()
+			print("Shader warm-up (ahead): %d items arrived, hidden, at %d ms (%d pipelines)" % [
+				_hidden.size(), Time.get_ticks_msec() - _staged_t0, pipelines_compiled()])
+	elif warm_phase == "show":
+		var per_frame := 1 if background_throttle else AHEAD_REVEAL_PER_FRAME
+		var n := 0
+		while not _hidden.is_empty() and n < per_frame:
+			if n > 0 and int(Time.get_ticks_msec() - frame_start) >= _budget_ms:
+				break
+			var b: _ActiveBatch = _hidden.pop_front()
+			if is_instance_valid(b.node):
+				b.node.visible = true
+			current_label = b.label
+			_active_batches.append(b)
+			shown_count += 1
+			n += 1
+	if warm_phase == "show" and _hidden.is_empty():
+		_check_staged_complete()
+
+
 func _check_staged_complete() -> void:
-	if _queue_idx >= _queue.size() and _active_batches.is_empty():
+	if _queue_idx >= _queue.size() and _active_batches.is_empty() and _hidden.is_empty() and _pending.is_empty():
 		done_count = total_count
 		completed_weight = total_weight
 		_staged_done = true
 		warmed_msec = int(Time.get_ticks_msec() - _staged_t0)
-		print("Shader warm-up (staged, %s): %d shaders, %d items set up in %d ms (%d pipelines)" % [
-			"all" if _include_all else "loaded", shaders.size(), total_count, warmed_msec, pipelines_compiled()])
+		print("Shader warm-up (staged, %s%s): %d shaders, %d items set up in %d ms (%d pipelines; worst frame %d ms, %d over 250 ms)" % [
+			"all" if _include_all else "loaded", ", ahead" if _ahead else "", shaders.size(), total_count, warmed_msec,
+			pipelines_compiled(), worst_frame_ms, frames_over_250])
 		set_process(false)

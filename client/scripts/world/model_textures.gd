@@ -103,8 +103,11 @@ const SLOTS := [
 	[["emissiveTexture"], [BaseMaterial3D.TEXTURE_EMISSION]],
 ]
 ## Extensions that make Godot's reader build textures from the pictures themselves: such a file is
-## read the old way.
-const PICTURE_EXTENSIONS := ["KHR_materials_pbrSpecularGlossiness", "KHR_texture_basisu", "EXT_texture_webp", "MSFT_texture_dds"]
+## read the old way. EXT_texture_webp (a pack shrunk by tools/models/compress_pack.py) is wired as PNG
+## and JPEG are, unless --webp-wire=off (then read the old way, by Godot's reader, as before).
+const PICTURE_EXTENSIONS := ["KHR_materials_pbrSpecularGlossiness", "KHR_texture_basisu", "MSFT_texture_dds"]
+const WEBP_EXT := "EXT_texture_webp"
+static var webp_wire := Switches.on("--webp-wire")
 ## Shared pictures: "<md5 of the file's bytes> <crisp>" or "px <hash of the pixels> <size> <crisp>" ->
 ## the mipmapped texture. Read and written by the workers that load models, under _lock.
 static var _shared := {}
@@ -232,6 +235,30 @@ static func strip_pictures(glb: Dictionary) -> PackedByteArray:
 			keep["name"] = pic["name"]
 		stripped.append(keep)
 	doc["images"] = stripped
+	# The stand-ins are PNGs: a texture showing a WebP picture through EXT_texture_webp shows its stand-in plainly.
+	if WEBP_EXT in doc.get("extensionsUsed", []):
+		var textures: Array = []
+		for t in doc.get("textures", []):
+			var plain: Dictionary = (t as Dictionary).duplicate(true) if t is Dictionary else {}
+			var src := tex_source(t)
+			if plain.get("extensions") is Dictionary:
+				(plain["extensions"] as Dictionary).erase(WEBP_EXT)
+				if (plain["extensions"] as Dictionary).is_empty():
+					plain.erase("extensions")
+			if src >= 0:
+				plain["source"] = src
+			textures.append(plain)
+		doc["textures"] = textures
+		for key: String in ["extensionsUsed", "extensionsRequired"]:
+			if doc.has(key):
+				var kept: Array = []
+				for e in doc[key]:
+					if str(e) != WEBP_EXT:
+						kept.append(e)
+				if kept.is_empty():
+					doc.erase(key)
+				else:
+					doc[key] = kept
 	var json := JSON.stringify(doc, "", false, true).to_utf8_buffer()
 	while json.size() % 4 != 0:
 		json.append(0x20)
@@ -258,17 +285,31 @@ static func can_wire(glb: Dictionary) -> bool:
 		return false
 	var doc: Dictionary = glb["doc"]
 	for e in doc.get("extensionsUsed", []):
-		if str(e) in PICTURE_EXTENSIONS:
+		if str(e) in PICTURE_EXTENSIONS or (str(e) == WEBP_EXT and not webp_wire):
 			return false
 	var pictures: Array = doc.get("images", [])
+	var mimes := ["image/png", "image/jpeg", "image/webp"] if webp_wire else ["image/png", "image/jpeg"]
 	for pic in pictures:
 		if not pic is Dictionary or not (pic as Dictionary).has("bufferView") \
-				or not str((pic as Dictionary).get("mimeType", "")) in ["image/png", "image/jpeg"]:
+				or not str((pic as Dictionary).get("mimeType", "")) in mimes:
 			return false
 	for t in doc.get("textures", []):
-		if not t is Dictionary or not (t as Dictionary).has("source") or int(t["source"]) < 0 or int(t["source"]) >= pictures.size():
+		var src := tex_source(t)
+		if src < 0 or src >= pictures.size():
 			return false
 	return true
+
+
+## The picture a glTF texture shows: EXT_texture_webp's source first, else its plain source; -1 none.
+static func tex_source(t: Variant) -> int:
+	if not t is Dictionary:
+		return -1
+	var exts: Variant = (t as Dictionary).get("extensions")
+	if exts is Dictionary and (exts as Dictionary).get(WEBP_EXT) is Dictionary:
+		var webp: Dictionary = (exts as Dictionary)[WEBP_EXT]
+		if webp.has("source"):
+			return int(webp["source"])
+	return int((t as Dictionary).get("source", -1))
 
 
 ## Puts on each material of a state read without its pictures the textures its JSON names, made as
@@ -295,7 +336,7 @@ static func _wire(state: GLTFState, glb: Dictionary) -> bool:
 			var ti := int(info["index"])
 			if ti < 0 or ti >= textures.size():
 				continue
-			var src := int(textures[ti]["source"])
+			var src := tex_source(textures[ti])
 			if not made.has(src):
 				if not images.has(src):
 					return false
@@ -404,13 +445,13 @@ static func _images(path: String, nearest: Dictionary, factors: Array, with_pict
 			bin = f.get_buffer(bin_len)
 	var samplers: Array = doc.get("samplers", [])
 	for t in doc.get("textures", []):
-		if not t is Dictionary or not t.has("source") or not t.has("sampler"):
+		if tex_source(t) < 0 or not (t as Dictionary).has("sampler"):
 			continue
 		var si := int(t["sampler"])
 		if si >= 0 and si < samplers.size() and samplers[si] is Dictionary:
 			var mag := int((samplers[si] as Dictionary).get("magFilter", 0))
 			if mag == GL_NEAREST or mag == GL_NEAREST_MIPMAP_NEAREST or mag == GL_NEAREST_MIPMAP_LINEAR:
-				nearest[int(t["source"])] = true
+				nearest[tex_source(t)] = true
 	var views: Array = doc.get("bufferViews", [])
 	var pictures: Array = doc.get("images", [])
 	for src in pictures.size():
@@ -426,7 +467,14 @@ static func _images(path: String, nearest: Dictionary, factors: Array, with_pict
 static func _decode(pic: Array) -> Image:
 	var img := Image.new()
 	var bytes: PackedByteArray = pic[0]
-	var err := img.load_jpg_from_buffer(bytes) if str(pic[1]) == "image/jpeg" else img.load_png_from_buffer(bytes)
+	var err := FAILED
+	match str(pic[1]):
+		"image/jpeg":
+			err = img.load_jpg_from_buffer(bytes)
+		"image/webp":
+			err = img.load_webp_from_buffer(bytes)
+		_:
+			err = img.load_png_from_buffer(bytes)
 	return img if err == OK else null
 
 

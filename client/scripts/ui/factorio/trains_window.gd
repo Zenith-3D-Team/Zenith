@@ -6,6 +6,13 @@ extends PanelContainer
 ## (train_view.gd) and its state, with its carriages, cargo and fluids in the tooltip; clicking it
 ## looks at the train in remote view. The search button filters by station, group and state. From the mod's `trl`
 ## (every train of the force, on every surface), asked for again every few seconds while open.
+##
+## As Factorio's (O1, O2): the Trains tab lists the trains' routes ("Coal Base → Coal Mine #1 [2]":
+## the schedule's stops joined by arrows and how many trains share it, "[Empty]", "Manual mode"),
+## with no "All trains" row: none chosen shows every train, the chosen one clicked again too. The
+## Stations tab lists the force's stops by name from the mod's `tsl` ("[n]" stops), each card with
+## "Trains: n / limit", the circuit network's limit and disabled icons and "(Note: Some stops do
+## not have a train limit set)". `--trains-overview=old`: All and the stations with their trains, as before.
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
@@ -15,6 +22,14 @@ const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const TrainView := preload("res://scripts/ui/factorio/train_view.gd")
 const LoadingSpinner := preload("res://scripts/ui/factorio/loading_spinner.gd")
+const Switches := preload("res://scripts/switches.gd")
+
+## S6: "Heading to X [N m]", the tiles left on the train's path (`dist`), in the cards, the train's window
+## and the stop's cards; a train at a signal is heading to its stop too (gui-train-state has no signal
+## state). `--train-distance=off`: "Heading to X" and "Waiting at a signal", as before.
+static var train_distance_on := Switches.on("--train-distance")
+## utility-constants.lua's gui_remark_color: core.cfg's __REMARK_COLOR_BEGIN__, the "[N m]".
+const REMARK := "34,181,255"
 
 signal close_requested
 ## Look at a train: its position (tiles) on the character's surface.
@@ -33,6 +48,16 @@ const CARD := Vector2(290, 290)
 const VIEW := 258
 const COLUMNS := 4
 const TABS := ["Trains", "Stations", "Groups"]
+## Factorio's "[2]" after a name in a list (list-count-remark), in its remark blue.
+const REMARK_COLOR := Color8(34, 181, 255)
+## Between a route's stops, as Factorio's Trains tab writes them.
+const ARROW := " → "
+const EMPTY_ROUTE := "[Empty]"
+const MANUAL_ROUTE := "Manual mode"
+## Factorio's circuit icons on a station card ([gui-trains] circuit-limit-tooltip / circuit-disabled-tooltip).
+const CIRCUIT_LIMIT_TIP := "Train limit set by circuit network."
+const CIRCUIT_DISABLED_TIP := "Train stop disabled by circuit network."
+const LIMIT_NOTE := "(Note: Some stops do not have a train limit set)"
 
 var model
 ## "Trains", "Stations" or "Groups".
@@ -56,6 +81,8 @@ var _timer := 0.0
 var _waiting := false
 var _wait_left := 0.0
 var _loading := CenterContainer.new()
+## The Stations tab's stations on the shown surface from `tsl`: name -> its entry (ui_model.stations_overview).
+var _station_info := {}
 
 
 func _ready() -> void:
@@ -179,6 +206,7 @@ func _ready() -> void:
 		_waiting = false
 		_rebuild())
 	model.trains_overview_requested.connect(func() -> void: open(true))
+	model.stations_overview_changed.connect(_rebuild)
 	show_tab("Trains")
 
 
@@ -190,7 +218,7 @@ func open(on: bool) -> void:
 	visible = on
 	if on:
 		# Asked for at once: the list would otherwise be empty (or the last one) for REFRESH seconds.
-		model.request_trains_overview()
+		_request()
 		_timer = REFRESH
 		_waiting = model.trains_overview.is_empty()
 		_wait_left = WAIT_AT_MOST
@@ -237,7 +265,52 @@ func _process(delta: float) -> void:
 	_timer -= delta
 	if _timer <= 0.0:
 		_timer = REFRESH
-		model.request_trains_overview()
+		_request()
+
+
+func _request() -> void:
+	model.request_trains_overview()
+	if factorio_lists():
+		model.request_stations_overview()
+
+
+## O1, O2: the lists as Factorio's (routes, stations from `tsl`); `--trains-overview=old`: as before.
+static func factorio_lists() -> bool:
+	return Switches.value("--trains-overview", "") != "old"
+
+
+## A train's route as Factorio's Trains tab writes it (O1): its schedule's stops joined by arrows
+## ("…" where the mod cut it short), "[Empty]" for an empty schedule, "Manual mode" for a train in
+## manual mode; "" when the bridge sent no route.
+static func route_text(t: Dictionary) -> String:
+	if bool(t.get("manual", false)):
+		return MANUAL_ROUTE
+	var n := int(t.get("route_n", -1))
+	if n < 0:
+		return ""
+	if n == 0:
+		return EMPTY_ROUTE
+	var names := PackedStringArray()
+	for name in t.get("route", []):
+		names.append(str(name))
+	if n > names.size():
+		names.append("…")
+	return ARROW.join(names)
+
+
+## The Trains tab lists routes (O1): Factorio's, when the bridge sends them (one bridge sends every
+## train's or none's: the first says).
+func _by_route() -> bool:
+	return tab == "Trains" and factorio_lists() and not model.trains_overview.is_empty() and int((model.trains_overview[0] as Dictionary).get("route_n", -1)) >= 0
+
+
+## What the list on the left groups a train by in this tab: its route, station or group.
+func _key_of(t: Dictionary) -> String:
+	if tab == "Groups":
+		return str(t["group"])
+	if _by_route():
+		return route_text(t)
+	return str(t["stop"])
 
 
 func _layout() -> void:
@@ -285,20 +358,30 @@ func _trains() -> Array:
 		if si != 0 and int(t["si"]) != si and int(t["si"]) != 0:
 			continue
 		if search != "" and not (str(t["stop"]).to_lower().contains(search) or str(t["group"]).to_lower().contains(search)
-				or state_text(t).to_lower().contains(search)):
+				or state_text(t).to_lower().contains(search) or (factorio_lists() and route_text(t).to_lower().contains(search))):
 			continue
 		out.append(t)
 	return out
 
 
-## [name, trains] of each station (where trains are or are heading) or group.
+## [name, trains] of each station (where trains are or are heading) or group; Factorio's lists
+## (O1, O2): [route, trains] of each route, [name, stops] of each station.
 func _entries(trains: Array) -> Array:
-	var key := "group" if tab == "Groups" else "stop"
+	if tab == "Stations" and factorio_lists() and model.stations_known:
+		return _station_entries(trains)
 	var counts := {}
 	for t in trains:
-		var n := str(t[key])
+		var n := _key_of(t)
 		if n != "":
 			counts[n] = int(counts.get(n, 0)) + 1
+	if _by_route():
+		# Routes by name; an empty schedule and manual mode after them.
+		var routes := counts.keys().filter(func(n: String) -> bool: return n != EMPTY_ROUTE and n != MANUAL_ROUTE)
+		routes.sort_custom(func(a: String, b: String) -> bool: return RichText.plain(a).naturalnocasecmp_to(RichText.plain(b)) < 0)
+		for last in [EMPTY_ROUTE, MANUAL_ROUTE]:
+			if counts.has(last):
+				routes.append(last)
+		return routes.map(func(n: String) -> Array: return [n, counts[n]])
 	if tab == "Stations":
 		for n in _stop_names():
 			# A station with no train in view is listed only when it matches the search too.
@@ -307,6 +390,23 @@ func _entries(trains: Array) -> Array:
 	var names := counts.keys()
 	names.sort()
 	return names.map(func(n: String) -> Array: return [n, counts[n]])
+
+
+## The Stations tab from the mod's `tsl` (O2): the stations on the shown surface whose name, or a
+## shown train's stop, matches the search, as [name, stops].
+func _station_entries(trains: Array) -> Array:
+	_station_info.clear()
+	var si := _shown_si()
+	var heading := {}
+	for t in trains:
+		heading[str(t["stop"])] = true
+	for st in model.stations_overview:
+		var name := str(st["name"])
+		if (si == 0 or int(st["si"]) == si) and (search == "" or name.to_lower().contains(search) or heading.has(name)):
+			_station_info[name] = st
+	var names := _station_info.keys()
+	names.sort_custom(func(a: String, b: String) -> bool: return RichText.plain(a).naturalnocasecmp_to(RichText.plain(b)) < 0)
+	return names.map(func(n: String) -> Array: return [n, int(_station_info[n]["stops"])])
 
 
 func _stop_names() -> Array:
@@ -334,19 +434,30 @@ func _rebuild() -> void:
 		_grid.remove_child(c)
 		c.queue_free()
 	var entries := _entries(trains)
-	_list.add_child(_list_row("All", trains.size(), filter == "", 0, true))
+	# Factorio's Trains and Stations tabs have no "All" row (O1, O2): none chosen shows them all.
+	var factorio_list: bool = _by_route() or (tab == "Stations" and factorio_lists() and bool(model.stations_known))
+	var first := 0
+	if not factorio_list:
+		_list.add_child(_list_row("All", trains.size(), filter == "", 0, true))
+		first = 1
 	for i in entries.size():
-		_list.add_child(_list_row(str(entries[i][0]), int(entries[i][1]), filter == str(entries[i][0]), i + 1))
-	for i in maxi(0, 30 - entries.size() - 1):
-		_list.add_child(_list_row("", -1, false, entries.size() + 1 + i))
+		if factorio_list:
+			var name := str(entries[i][0])
+			_list.add_child(_remark_row(name, int(entries[i][1]), filter == name, ("Route_" if tab == "Trains" else "List_") + name))
+		else:
+			_list.add_child(_list_row(str(entries[i][0]), int(entries[i][1]), filter == str(entries[i][0]), i + 1))
+	for i in maxi(0, 30 - entries.size() - first):
+		_list.add_child(_list_row("", -1, false, entries.size() + first + i))
 	var shown: Array = []
 	if tab == "Stations" and filter == "":
 		for e in entries:
-			_grid.add_child(_station_card(str(e[0]), int(e[1])))
+			if factorio_list and _station_info.has(str(e[0])):
+				_grid.add_child(_station_card_info(str(e[0]), _station_info[str(e[0])]))
+			else:
+				_grid.add_child(_station_card(str(e[0]), int(e[1])))
 	else:
-		var key := "group" if tab == "Groups" else "stop"
 		for t in trains:
-			if filter == "" or str(t[key]) == filter:
+			if filter == "" or _key_of(t) == filter:
 				shown.append(t)
 		for t in shown:
 			_grid.add_child(_card(t))
@@ -396,6 +507,48 @@ func _list_row(text: String, n: int, selected: bool, index: int, all := false) -
 	b.pressed.connect(func() -> void:
 		filter = name
 		_rebuild())
+	return b
+
+
+## A row of Factorio's list (O1, O2): the name with its icons and the count in the remark blue
+## ("Coal Base → Coal Mine #1 [2]"); clicking it filters the grid, clicking it again shows them all.
+func _remark_row(text: String, n: int, selected: bool, node_name: String) -> Control:
+	var b := Button.new()
+	b.name = node_name
+	b.focus_mode = Control.FOCUS_NONE
+	b.custom_minimum_size.y = Kit.px(28)
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	b.clip_contents = true
+	b.theme_type_variation = "FListItemSelected" if selected else "FListItem"
+	b.tooltip_text = RichText.plain(text)
+	var row := HBoxContainer.new()
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	row.offset_left = Kit.px(8)
+	row.add_theme_constant_override("separation", Kit.px(4))
+	b.add_child(row)
+	var label := RichText.label(text, Kit.BLACK if selected else Kit.WHITE)
+	label.name = "Name"
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(label)
+	var count := Kit.label("[%d]" % n)
+	count.name = "Count"
+	count.add_theme_color_override("font_color", REMARK_COLOR)
+	count.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	count.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(count)
+	if not selected:
+		# Factorio's hovered row: black text on its orange.
+		var recolour := func(c: Color) -> void:
+			label.clear()
+			RichText.fill(label, text, c)
+		b.mouse_entered.connect(recolour.bind(Kit.BLACK))
+		b.mouse_exited.connect(recolour.bind(Kit.WHITE))
+	var choose := func() -> void:
+		filter = "" if filter == text else text
+		_rebuild()
+	b.pressed.connect(choose)
 	return b
 
 
@@ -465,7 +618,7 @@ func _card(t: Dictionary) -> Control:
 	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	box.custom_minimum_size.x = Kit.px(VIEW)
 	box.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	var state := RichText.text_label(state_text(t))
+	var state := RichText.text_label(state_text(t, true))
 	state.name = "State"
 	state.set("clip_text", true)
 	state.set("horizontal_alignment", HORIZONTAL_ALIGNMENT_CENTER)
@@ -509,16 +662,108 @@ func _station_card(name: String, n: int) -> Control:
 	return b
 
 
-## Factorio's state names in its own words.
-static func state_text(t: Dictionary) -> String:
+## Factorio's station card (O2): the stop's icon, its name with how many stops have it ("[2]"),
+## "Trains: 2 / 3" (their trains and limits added up; no limit anywhere: the trains alone), the
+## circuit network's limit and disabled icons with Factorio's tooltips, and "(Note: Some stops do
+## not have a train limit set)" when only some have one. Click: its trains.
+func _station_card_info(name: String, info: Dictionary) -> Control:
+	var b := Button.new()
+	b.name = "Station_" + name
+	b.focus_mode = Control.FOCUS_NONE
+	b.custom_minimum_size = Kit.pxv(CARD.x, CARD.y)
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	b.add_theme_stylebox_override("normal", _card_style(Color8(36, 36, 36)))
+	b.add_theme_stylebox_override("hover", _card_style(Color8(52, 52, 52)))
+	b.add_theme_stylebox_override("pressed", _card_style(Color8(52, 52, 52)))
+	var v := VBoxContainer.new()
+	v.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	v.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	v.offset_left = Kit.px(8)
+	v.offset_top = Kit.px(8)
+	v.offset_right = -Kit.px(8)
+	v.offset_bottom = -Kit.px(8)
+	v.alignment = BoxContainer.ALIGNMENT_CENTER
+	v.add_theme_constant_override("separation", Kit.px(6))
+	b.add_child(v)
+	var named := RichText.icon_and_text(name)
+	var icon := TextureRect.new()
+	icon.texture = named[0] if named[0] != null else Kit.item_icon("train-stop")
+	icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	icon.custom_minimum_size = Kit.pxv(64, 64)
+	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	v.add_child(icon)
+	var title := HBoxContainer.new()
+	title.alignment = BoxContainer.ALIGNMENT_CENTER
+	title.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var label := RichText.text_label(name, "", Kit.WHITE)
+	label.name = "Name"
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	title.add_child(label)
+	var count := Kit.label("[%d]" % int(info["stops"]))
+	count.name = "Count"
+	count.add_theme_color_override("font_color", REMARK_COLOR)
+	count.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	title.add_child(count)
+	v.add_child(title)
+	var limit := int(info["limit"])
+	var trains_text := "Trains: %d / %d" % [int(info["trains"]), limit] if limit >= 0 else "Trains: %d" % int(info["trains"])
+	var trains := Kit.label(trains_text)
+	trains.name = "Trains"
+	trains.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	trains.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	v.add_child(trains)
+	var icons := HBoxContainer.new()
+	icons.alignment = BoxContainer.ALIGNMENT_CENTER
+	icons.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	if int(info["circuit_limit"]) > 0:
+		icons.add_child(_circuit_icon("CircuitLimit", CIRCUIT_LIMIT_TIP, Color.WHITE))
+	if int(info["disabled"]) > 0:
+		icons.add_child(_circuit_icon("CircuitDisabled", CIRCUIT_DISABLED_TIP, Color(0.9, 0.2, 0.2)))
+	v.add_child(icons)
+	if limit >= 0 and int(info["unlimited"]) > 0:
+		var note := Kit.label(LIMIT_NOTE, "FSmallLabel")
+		note.name = "LimitNote"
+		note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		note.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		v.add_child(note)
+	var choose := func() -> void:
+		filter = name
+		_rebuild()
+	b.pressed.connect(choose)
+	return b
+
+
+## A circuit network icon on a station card with Factorio's tooltip (circuit_network_panel's
+## picture; the disabled one tinted as Factorio's disabled stop on the map: not checked against
+## Factorio's own card).
+func _circuit_icon(node_name: String, tip: String, tint: Color) -> Control:
+	var icon := TextureRect.new()
+	icon.name = node_name
+	icon.texture = GuiAssets.core_sprite("icons/mip/circuit-connection.png")
+	icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	icon.custom_minimum_size = Kit.pxv(24, 24)
+	icon.self_modulate = tint
+	icon.tooltip_text = tip
+	icon.mouse_filter = Control.MOUSE_FILTER_PASS
+	return icon
+
+
+## Factorio's state names in its own words (core.cfg [gui-train-state]); `rich`: the distance in
+## Factorio's remark colour, as rich text.
+static func state_text(t: Dictionary, rich := false) -> String:
 	var state := str(t["state"])
 	var stop := str(t["stop"])
 	match state:
 		"wait_station":
 			return "Waiting at %s" % stop if stop != "" else "Waiting at a station"
 		"on_the_path", "arrive_station":
-			return "Heading to %s" % stop if stop != "" else "On the way"
+			return "Heading to %s%s" % [stop, _distance(t, rich)] if stop != "" else "On the way"
 		"wait_signal", "arrive_signal":
+			if train_distance_on and stop != "":
+				return "Heading to %s%s" % [stop, _distance(t, rich)]
 			return "Waiting at a signal"
 		"no_schedule":
 			return "No schedule"
@@ -531,3 +776,11 @@ static func state_text(t: Dictionary) -> String:
 		"manual_control_stop":
 			return "Manually stopped"
 	return state.replace("_", " ").capitalize()
+
+
+## heading-to's " [N m]": the tiles left on its path (`dist`, -1 or absent: none).
+static func _distance(t: Dictionary, rich: bool) -> String:
+	var d := int(t.get("dist", -1))
+	if not train_distance_on or d < 0:
+		return ""
+	return " [color=%s][%dm][/color]" % [REMARK, d] if rich else " [%dm]" % d

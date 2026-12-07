@@ -1,0 +1,1240 @@
+extends Node3D
+## Base-game GPU-simulated machine smoke plumes, white steam, and ground-level mining drill dust.
+## Uses a single MultiMeshInstance3D ring buffer so all upward climb, buoyancy, wind shear,
+## swirling, ground-dust radial burst & settling, and fading run in the vertex/fragment shader.
+## CPU work is proportional only to active + winding-down emitters (zero per-puff loop per frame).
+##
+## Features:
+## - True upward particle motion from verified per-machine vents / stacks / cylinder caps / turbine fan.
+## - Smooth ramp-up when machines start, and fizzle-out wind-down when smoke machines turn off
+##   (existing puffs finish climbing and fade out cleanly rather than vanishing abruptly).
+## - Drill ground dust emits where drills contact the ground (tinted by terrain tile) and stops
+##   emitting promptly when drills stop.
+## - Heat exchangers, steam turbines, and steam engines always emit clean white steam.
+## - Boilers, burner inserters (across all packs), and burner mining drills emit dark coal smoke
+##   (plus ground dust on burner drills).
+## - Live customization via `api.fx.set_plumes(spec)` (`plume_style.gd`).
+## - `--machine-plumes=old` restores the legacy `SpriteFx` machine smoke & `BurnerFx` wisps.
+
+const PlumeStyle := preload("res://scripts/fx/plume_style.gd")
+const WeatherState := preload("res://scripts/world/weather_state.gd")
+const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const Visuals := preload("res://scripts/world/visuals.gd")
+const ProtoDB := preload("res://scripts/world/protos.gd")
+const MomentHold := preload("res://scripts/world/moment_hold.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
+const Switches := preload("res://scripts/switches.gd")
+
+const PLUME_SHADER := preload("res://shaders/machine_plumes.gdshader")
+
+const STYLE_DARK_COAL := 0.0
+const STYLE_INDUSTRIAL_SMOKE := 0.33
+const STYLE_WHITE_STEAM := 0.66
+const STYLE_DRILL_DUST := 1.0
+
+const INITIAL_CAP := 4096
+const MAX_CAP := 16384
+const SCAN_INTERVAL := 0.35
+const CHUNK_SIZE := 32
+const DEFAULT_WIND := Vector2(0.35, 0.12)
+const DEFAULT_SUN := Vector3(-0.42, 0.48, -0.77)
+
+## Exact per-prototype smoke/steam profiles.
+## offsets: Array of Vector2(east_x, south_z) in north-facing model space (tiles).
+## y_frac: height as fraction of model top, OR y_fixed (> 0) for exact height regardless of pack.
+const SMOKE_PROFILES: Dictionary = {
+	"boiler": {
+		"cat": "realistic", "base": true, "prio": 2, "style": STYLE_DARK_COAL,
+		"offsets": [Vector2(-1.09, -0.63)], "y_frac": 0.99, "y_fixed": -1.0,
+		"r0": 0.32, "r1": 2.15, "life": 8.2, "vy": 0.52, "accel": 0.02, "wind": 0.95,
+		"swirl": 0.48, "rate": 4.2, "ember": 0.55, "tint": Color(0.08, 0.075, 0.072, 0.94),
+	},
+	"burner-inserter": {
+		"cat": "realistic", "base": true, "prio": 0, "style": STYLE_DARK_COAL, "arm": true,
+		"offsets": [Vector2(0.0, 0.0)], "y_frac": 0.90, "y_fixed": 0.34,
+		"r0": 0.12, "r1": 0.65, "life": 4.2, "vy": 0.26, "accel": 0.01, "wind": 0.65,
+		"swirl": 0.24, "rate": 1.6, "ember": 0.25, "tint": Color(0.10, 0.095, 0.09, 0.72),
+	},
+	"burner-mining-drill": {
+		"cat": "realistic", "base": true, "prio": 2, "style": STYLE_DARK_COAL,
+		"offsets": [Vector2(0.45, 0.15)], "y_frac": 0.96, "y_fixed": -1.0,
+		"r0": 0.26, "r1": 1.68, "life": 6.8, "vy": 0.44, "accel": 0.015, "wind": 0.85,
+		"swirl": 0.40, "rate": 3.0, "ember": 0.40, "tint": Color(0.09, 0.085, 0.082, 0.90),
+	},
+	"heat-exchanger": {
+		"cat": "steam", "base": true, "prio": 2, "style": STYLE_WHITE_STEAM,
+		"offsets": [Vector2(0.0, -0.28)], "y_frac": 0.99, "y_fixed": -1.0,
+		"r0": 0.28, "r1": 2.00, "life": 7.4, "vy": 0.48, "accel": 0.02, "wind": 0.95,
+		"swirl": 0.45, "rate": 3.4, "ember": 0.0, "tint": Color(0.96, 0.97, 0.99, 0.74),
+	},
+	"steam-turbine": {
+		"cat": "steam", "base": true, "prio": 2, "style": STYLE_WHITE_STEAM, "turbine_part": true,
+		"offsets": [Vector2(0.0, 0.45)], "y_frac": 0.95, "y_fixed": -1.0,
+		"r0": 0.32, "r1": 2.25, "life": 7.2, "vy": 0.46, "accel": 0.015, "wind": 0.95,
+		"swirl": 0.50, "rate": 3.8, "ember": 0.0, "tint": Color(0.96, 0.97, 0.99, 0.74),
+	},
+	"steam-engine": {
+		"cat": "steam", "base": true, "prio": 2, "style": STYLE_WHITE_STEAM,
+		"offsets": [Vector2(0.12, -1.65), Vector2(0.12, 0.0), Vector2(0.12, 1.55)], "y_frac": 0.96, "y_fixed": -1.0,
+		"r0": 0.24, "r1": 1.75, "life": 6.6, "vy": 0.44, "accel": 0.015, "wind": 0.90,
+		"swirl": 0.40, "rate": 4.0, "ember": 0.0, "tint": Color(0.95, 0.97, 0.99, 0.70),
+	},
+	"stone-furnace": {
+		"cat": "realistic", "base": true, "prio": 1, "style": STYLE_DARK_COAL,
+		"offsets": [Vector2(0.0, -0.25)], "y_frac": 0.96, "y_fixed": -1.0,
+		"r0": 0.22, "r1": 1.50, "life": 6.8, "vy": 0.42, "accel": 0.015, "wind": 0.85,
+		"swirl": 0.38, "rate": 2.6, "ember": 0.55, "tint": Color(0.14, 0.135, 0.13, 0.78),
+	},
+	"steel-furnace": {
+		"cat": "realistic", "base": true, "prio": 2, "style": STYLE_DARK_COAL, "auto_tip": true,
+		"offsets": [Vector2(0.55, 0.50)], "y_frac": 0.99, "y_fixed": -1.0,
+		"r0": 0.24, "r1": 1.65, "life": 7.0, "vy": 0.46, "accel": 0.015, "wind": 0.90,
+		"swirl": 0.40, "rate": 2.8, "ember": 0.65, "tint": Color(0.13, 0.125, 0.12, 0.82),
+	},
+	"burner-generator": {
+		"cat": "realistic", "base": true, "prio": 2, "style": STYLE_DARK_COAL,
+		"offsets": [Vector2(0.0, -0.3)], "y_frac": 0.96, "y_fixed": -1.0,
+		"r0": 0.26, "r1": 1.85, "life": 7.4, "vy": 0.46, "accel": 0.02, "wind": 0.90,
+		"swirl": 0.42, "rate": 3.0, "ember": 0.50, "tint": Color(0.12, 0.115, 0.11, 0.84),
+	},
+	"heating-tower": {
+		"cat": "realistic", "base": true, "prio": 3, "style": STYLE_DARK_COAL,
+		"offsets": [Vector2(0.0, -0.4)], "y_frac": 0.96, "y_fixed": -1.0,
+		"r0": 0.32, "r1": 2.30, "life": 8.4, "vy": 0.52, "accel": 0.02, "wind": 1.0,
+		"swirl": 0.52, "rate": 3.4, "ember": 0.65, "tint": Color(0.13, 0.125, 0.12, 0.84),
+	},
+	"foundry": {
+		"cat": "realistic", "base": true, "prio": 3, "style": STYLE_DARK_COAL,
+		"offsets": [Vector2(0.0, -0.6)], "y_frac": 0.96, "y_fixed": -1.0,
+		"r0": 0.36, "r1": 2.60, "life": 9.0, "vy": 0.56, "accel": 0.02, "wind": 1.05,
+		"swirl": 0.58, "rate": 3.6, "ember": 0.75, "tint": Color(0.12, 0.115, 0.11, 0.86),
+	},
+	"oil-refinery": {
+		"cat": "realistic", "base": true, "prio": 3, "style": STYLE_INDUSTRIAL_SMOKE, "auto_tip": true,
+		"offsets": [Vector2(1.46, 1.48)], "y_frac": 0.99, "y_fixed": -1.0,
+		"r0": 0.34, "r1": 2.70, "life": 9.4, "vy": 0.56, "accel": 0.02, "wind": 1.1,
+		"swirl": 0.62, "rate": 4.0, "ember": 0.45, "tint": Color(0.24, 0.23, 0.22, 0.82),
+	},
+	"chemical-plant": {
+		"cat": "realistic", "base": true, "prio": 2, "style": STYLE_INDUSTRIAL_SMOKE, "auto_tip": true,
+		"offsets": [Vector2(0.06, 0.46)], "y_frac": 0.99, "y_fixed": -1.0,
+		"r0": 0.24, "r1": 1.85, "life": 7.2, "vy": 0.44, "accel": 0.015, "wind": 0.9,
+		"swirl": 0.42, "rate": 2.6, "ember": 0.20, "tint": Color(0.32, 0.31, 0.29, 0.72),
+	},
+	"nuclear-reactor": {
+		"cat": "steam", "base": false, "prio": 3, "style": STYLE_WHITE_STEAM,
+		"offsets": [Vector2(0.0, 0.0)], "y_frac": 0.96, "y_fixed": -1.0,
+		"r0": 0.40, "r1": 2.60, "life": 8.6, "vy": 0.54, "accel": 0.02, "wind": 1.0,
+		"swirl": 0.56, "rate": 3.4, "ember": 0.0, "tint": Color(0.92, 0.95, 0.98, 0.68),
+	},
+	"rocket-silo": {
+		"cat": "realistic", "base": false, "prio": 3, "style": STYLE_INDUSTRIAL_SMOKE,
+		"offsets": [Vector2(0.0, 0.0)], "y_frac": 0.95, "y_fixed": -1.0,
+		"r0": 0.42, "r1": 2.75, "life": 8.8, "vy": 0.56, "accel": 0.02, "wind": 1.05,
+		"swirl": 0.56, "rate": 3.2, "ember": 0.40, "tint": Color(0.28, 0.27, 0.25, 0.78),
+	},
+	"electric-furnace": {
+		"cat": "electric_furnaces", "base": false, "prio": 2, "style": STYLE_INDUSTRIAL_SMOKE,
+		"offsets": [Vector2(0.0, -0.3)], "y_frac": 0.95, "y_fixed": -1.0,
+		"r0": 0.26, "r1": 1.85, "life": 7.2, "vy": 0.44, "accel": 0.015, "wind": 0.9,
+		"swirl": 0.40, "rate": 2.4, "ember": 0.35, "tint": Color(0.26, 0.25, 0.24, 0.74),
+	},
+	"pumpjack": {
+		"cat": "drills", "base": false, "prio": 1, "style": STYLE_INDUSTRIAL_SMOKE,
+		"offsets": [Vector2(0.0, -0.2)], "y_frac": 0.92, "y_fixed": -1.0,
+		"r0": 0.22, "r1": 1.50, "life": 6.4, "vy": 0.40, "accel": 0.015, "wind": 0.85,
+		"swirl": 0.34, "rate": 2.0, "ember": 0.15, "tint": Color(0.24, 0.23, 0.22, 0.72),
+	},
+	"centrifuge": {
+		"cat": "assemblers", "base": false, "prio": 1, "style": STYLE_INDUSTRIAL_SMOKE,
+		"offsets": [Vector2(0.0, 0.0)], "y_frac": 0.95, "y_fixed": -1.0,
+		"r0": 0.24, "r1": 1.60, "life": 6.6, "vy": 0.40, "accel": 0.015, "wind": 0.85,
+		"swirl": 0.36, "rate": 2.0, "ember": 0.10, "tint": Color(0.32, 0.31, 0.29, 0.65),
+	},
+	"crusher": {
+		"cat": "assemblers", "base": false, "prio": 1, "style": STYLE_INDUSTRIAL_SMOKE,
+		"offsets": [Vector2(0.0, 0.0)], "y_frac": 0.95, "y_fixed": -1.0,
+		"r0": 0.22, "r1": 1.50, "life": 6.0, "vy": 0.38, "accel": 0.015, "wind": 0.8,
+		"swirl": 0.34, "rate": 2.0, "ember": 0.10, "tint": Color(0.34, 0.32, 0.29, 0.68),
+	},
+}
+
+const DEFAULT_ASSEMBLER_SMOKE := {
+	"cat": "assemblers", "base": false, "prio": 0, "style": STYLE_INDUSTRIAL_SMOKE,
+	"offsets": [Vector2(0.0, -0.2)], "y_frac": 0.95, "y_fixed": -1.0,
+	"r0": 0.22, "r1": 1.45, "life": 6.0, "vy": 0.36, "accel": 0.015, "wind": 0.8,
+	"swirl": 0.32, "rate": 1.6, "ember": 0.12, "tint": Color(0.30, 0.29, 0.27, 0.62),
+}
+
+## Ground-level mining drill dust profiles (always active in base game whenever drills run).
+const DRILL_DUST_PROFILES: Dictionary = {
+	"burner-mining-drill": {
+		"prio": 2, "spread": 0.68, "y": 0.08, "r0": 0.30, "r1": 1.35,
+		"life": 1.65, "vy": 0.46, "radial": 0.78, "rate": 5.2, "alpha": 0.80,
+	},
+	"electric-mining-drill": {
+		"prio": 2, "spread": 0.62, "y": 0.08, "r0": 0.30, "r1": 1.32,
+		"life": 1.75, "vy": 0.50, "radial": 0.72, "rate": 5.4, "alpha": 0.76,
+	},
+	"big-mining-drill": {
+		"prio": 3, "spread": 1.48, "y": 0.08, "r0": 0.52, "r1": 2.35,
+		"life": 2.25, "vy": 0.74, "radial": 1.12, "rate": 8.5, "alpha": 0.84,
+	},
+}
+
+## Whether the GPU plumes draw machine smoke, drill dust, muzzle smoke and exhaust (else the
+## SpriteFx smoke and BurnerFx wisps as before). Off by default: Settings > Graphics "Machine smoke &
+## drill dust" (`[graphics] smoke_plumes`) or an add-on's api.fx style turns it on;
+## `--machine-plumes=gpu` forces it on, `--machine-plumes=old` (or `=off`) off. refresh_enabled() keeps it.
+static var enabled: bool = _forced() == 1
+static var _setting_on := false
+static var _setting_read := false
+
+
+## 1: `--machine-plumes=gpu|on`, 0: `=old|off`, -1: none (the setting decides).
+static func _forced() -> int:
+	var v := Switches.value("--machine-plumes", "").to_lower()
+	if v in ["gpu", "on", "true", "1"]:
+		return 1
+	if v in ["old", "off", "false", "0"]:
+		return 0
+	return -1
+
+
+## Sets `enabled` from the switch, the setting and an add-on's plume style; true when it changed.
+static func refresh_enabled() -> bool:
+	if not _setting_read:
+		_setting_read = true
+		_setting_on = bool(Settings.get_value("graphics", "smoke_plumes"))
+	var f := _forced()
+	var want := f == 1 or (f == -1 and (_setting_on or PlumeStyle.active))
+	if want == enabled:
+		return false
+	enabled = want
+	return true
+
+
+## The instance view of `enabled` (Object.get() does not read static vars).
+func is_on() -> bool:
+	return enabled
+
+class EmitterState:
+	var key := ""
+	var unit := 0
+	var proto_name := ""
+	var kind := "smoke"  # "smoke" or "dust"
+	var style_kind := STYLE_DARK_COAL
+	var vents: Array[Vector3] = []
+	var spread := 0.0
+	var r0 := 0.25
+	var r1 := 1.6
+	var life := 4.5
+	var vy := 1.4
+	var radial_kick := 0.0
+	var wind_scale := 0.9
+	var rise_accel := 0.10
+	var swirl_amp := 0.35
+	var rate := 3.0
+	var ember := 0.4
+	var tint := Color(0.2, 0.2, 0.2, 0.8)
+	var activity := 0.15
+	var working := true
+	var idle_target := 0.0
+	var due := 0.0
+	var vent_idx := 0
+	var seen_gen := 0
+	var ramp_up := 1.4
+	var wind_down := 2.0
+
+var in_space := false
+var night := 0.0
+
+var _mm: MultiMesh
+var _mm_inst: MultiMeshInstance3D
+var _mat: ShaderMaterial
+var _cap: int = INITIAL_CAP
+var _write_cursor := 0
+var _sim_time := 0.0
+var _puffs_emitted := 0
+var _slot_xf: Array[Transform3D] = []
+var _slot_col: Array[Color] = []
+var _slot_cus: Array[Color] = []
+var _slot_expire := PackedFloat32Array()
+var _sort_timer := 0.0
+var _sort_dirty := false
+var _has_sorted := false
+var _last_cam_pos := Vector3(1e9, 1e9, 1e9)
+var _last_cam_fwd := Vector3.FORWARD
+var _emitters := {}  # String key -> EmitterState
+var _scan_timer := SCAN_INTERVAL  # first step scans immediately
+var _scan_gen := 0
+var _style_rev := -1
+var _base_rev := 0
+var _settings_listening := false
+var _animator: Variant = null
+var _smog_due := 0.0
+var _cfg_smog_particles := true
+var _cfg_smog_level := 0.0
+var _cfg_vehicle_exhaust := true
+var _tops := {}  # proto_name -> float height top
+var _tops_gen := -1
+var _proto_cache := {}  # proto_id -> Dictionary profile info (cached per revision/pack)
+var _proto_cache_rev := -1
+var _turbine_mesh: Mesh = null
+var _turbine_vent := Vector2(0.0, 0.45)
+
+var _cfg_enabled := true
+var _cfg_height_scale := 1.0
+var _cfg_width_scale := 1.0
+var _cfg_opacity_scale := 1.0
+var _cfg_rate_scale := 1.0
+var _cfg_rise_speed := 1.0
+var _cfg_wind_bend := 1.0
+var _cfg_has_wind_dir := false
+var _cfg_wind_dir := DEFAULT_WIND
+var _cfg_range := 90.0
+var _cfg_max_buildings := 80
+var _cfg_only_working := true
+var _cfg_categories := {}
+var _cfg_drill_dust_scale := 1.0
+var _cfg_ramp_up := 1.4
+var _cfg_wind_down := 2.0
+var _cfg_ember_strength := 0.35
+var _cfg_coal_dark := Color(0.08, 0.078, 0.075)
+var _cfg_coal_lit := Color(0.28, 0.27, 0.25)
+var _cfg_ind_dark := Color(0.22, 0.21, 0.20)
+var _cfg_ind_lit := Color(0.50, 0.48, 0.45)
+var _cfg_steam_tint := Color(0.95, 0.97, 0.99)
+var _cfg_ember_color := Color(0.65, 0.20, 0.04)
+var _cfg_pol_dynamic := false
+var _cfg_pol_sens := 1.15
+var _cfg_pol_floor := 0.0
+var _cfg_pol_boost := 0.0
+
+
+func _ready() -> void:
+	_ensure_mesh()
+	if not _settings_listening:
+		_settings_listening = true
+		Settings.listen(_on_setting)
+
+
+func _on_setting(section: String, key: String) -> void:
+	if section == "graphics":
+		_base_rev += 1
+		if key == "smoke_plumes":
+			_setting_on = bool(Settings.get_value("graphics", "smoke_plumes"))
+			_setting_read = true
+
+
+func _ensure_mesh() -> void:
+	if _mm_inst != null and is_instance_valid(_mm_inst):
+		return
+	var quad := QuadMesh.new()
+	quad.size = Vector2(2.0, 2.0)
+
+	_mat = ShaderMaterial.new()
+	_mat.shader = PLUME_SHADER
+
+	_mm = MultiMesh.new()
+	_mm.transform_format = MultiMesh.TRANSFORM_3D
+	_mm.use_colors = true
+	_mm.use_custom_data = true
+	_mm.mesh = quad
+	_mm.instance_count = _cap
+	_mm.visible_instance_count = _cap
+	_zero_slots(0, _cap)
+
+	_mm_inst = MultiMeshInstance3D.new()
+	_mm_inst.name = "PlumesRing"
+	_mm_inst.top_level = true
+	_mm_inst.transform = Transform3D.IDENTITY
+	_mm_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_mm_inst.extra_cull_margin = 16384.0
+	_mm_inst.material_override = _mat
+	_mm_inst.multimesh = _mm
+	add_child(_mm_inst)
+
+
+func _zero_slots(from_idx: int, to_idx: int) -> void:
+	if _slot_xf.size() != _cap:
+		_slot_xf.resize(_cap)
+		_slot_col.resize(_cap)
+		_slot_cus.resize(_cap)
+	if _slot_expire.size() != _cap:
+		_slot_expire.resize(_cap)
+	var dead_xform := Transform3D(Basis(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO), Vector3.ZERO)
+	var dead_col := Color(0.0, 0.0, 0.0, 0.0)
+	var dead_custom := Color(-1000.0, 0.0, 0.0, 0.0)
+	for i in range(from_idx, to_idx):
+		_slot_xf[i] = dead_xform
+		_slot_col[i] = dead_col
+		_slot_cus[i] = dead_custom
+		_slot_expire[i] = -1.0
+		if _mm != null:
+			_mm.set_instance_transform(i, dead_xform)
+			_mm.set_instance_color(i, dead_col)
+			_mm.set_instance_custom_data(i, dead_custom)
+
+
+func _grow_capacity() -> void:
+	if _mm == null or _cap >= MAX_CAP:
+		return
+	var old_cap := _cap
+	var new_cap := mini(MAX_CAP, _cap * 2)
+	_cap = new_cap
+	_slot_xf.resize(_cap)
+	_slot_col.resize(_cap)
+	_slot_cus.resize(_cap)
+	_slot_expire.resize(_cap)
+	_mm.instance_count = _cap
+	_mm.visible_instance_count = _cap
+	for i in old_cap:
+		_mm.set_instance_transform(i, _slot_xf[i])
+		_mm.set_instance_color(i, _slot_col[i])
+		_mm.set_instance_custom_data(i, _slot_cus[i])
+	_zero_slots(old_cap, _cap)
+	_sort_dirty = true
+
+
+func _write_slot(xf: Transform3D, col: Color, cus: Color, life: float) -> void:
+	var idx := _write_cursor
+	_write_cursor = (_write_cursor + 1) % _cap
+	_puffs_emitted += 1
+	_slot_xf[idx] = xf
+	_slot_col[idx] = col
+	_slot_cus[idx] = cus
+	_slot_expire[idx] = _sim_time + life * 2.65
+	_sort_dirty = true
+	if _mm != null and not _has_sorted:
+		_mm.set_instance_transform(idx, xf)
+		_mm.set_instance_color(idx, col)
+		_mm.set_instance_custom_data(idx, cus)
+
+
+func clear() -> void:
+	_emitters.clear()
+	_tops.clear()
+	_proto_cache.clear()
+	_turbine_mesh = null
+	_scan_timer = SCAN_INTERVAL
+	_write_cursor = 0
+	_sort_dirty = false
+	_has_sorted = false
+	if _mm != null:
+		_zero_slots(0, _cap)
+		_mm.visible_instance_count = _cap
+
+
+func status_counts() -> Dictionary:
+	var active := 0
+	var winding := 0
+	for k in _emitters:
+		var e: EmitterState = _emitters[k]
+		if e.working:
+			active += 1
+		else:
+			winding += 1
+	return {
+		"emitters": _emitters.size(),
+		"active": active,
+		"winding_down": winding,
+		"puffs_emitted": _puffs_emitted,
+		"cap": _cap,
+	}
+
+
+## Pure profile lookup for a prototype given add-on category overrides.
+## Returns {"smoke": Dictionary or {}, "dust": Dictionary or {}}.
+static func profile_for(proto_name: String, proto_type: String, categories: Dictionary = {}) -> Dictionary:
+	var smoke := {}
+	if SMOKE_PROFILES.has(proto_name):
+		var sp: Dictionary = SMOKE_PROFILES[proto_name]
+		var cat: String = str(sp.get("cat", "realistic"))
+		var base_on: bool = bool(sp.get("base", false))
+		var allowed: bool = bool(categories[cat]) if categories.has(cat) else base_on
+		if allowed:
+			smoke = sp
+	elif bool(categories.get("assemblers", false)) and proto_type == "assembling-machine":
+		smoke = DEFAULT_ASSEMBLER_SMOKE
+
+	var dust := {}
+	if DRILL_DUST_PROFILES.has(proto_name):
+		dust = DRILL_DUST_PROFILES[proto_name]
+	return {"smoke": smoke, "dust": dust}
+
+
+func _sync_style_if_needed() -> bool:
+	var rev: int = PlumeStyle.revision
+	var want_rev := rev if PlumeStyle.active and not in_space else -1000 - _base_rev
+	if _style_rev == want_rev:
+		return false
+	_style_rev = want_rev
+	_proto_cache.clear()
+	_proto_cache_rev = want_rev
+
+	if PlumeStyle.active and not in_space:
+		var st: Dictionary = PlumeStyle.state
+		_cfg_enabled = bool(st.get("enabled", true))
+		_cfg_height_scale = float(st.get("height_scale", 1.0))
+		_cfg_width_scale = float(st.get("width_scale", 1.0))
+		_cfg_opacity_scale = float(st.get("opacity_scale", 1.0))
+		_cfg_rate_scale = float(st.get("rate_scale", 1.0))
+		_cfg_rise_speed = float(st.get("rise_speed_scale", 1.0))
+		_cfg_wind_bend = float(st.get("wind_bend", 1.0))
+		_cfg_has_wind_dir = bool(st.get("has_wind_dir", false))
+		_cfg_wind_dir = st.get("wind_dir", DEFAULT_WIND) as Vector2
+		_cfg_range = float(st.get("range", 90.0))
+		_cfg_max_buildings = int(st.get("max_buildings", 80))
+		_cfg_only_working = bool(st.get("only_working", true))
+		var cats: Variant = st.get("categories", {})
+		_cfg_categories = cats as Dictionary if cats is Dictionary else {}
+		_cfg_drill_dust_scale = float(st.get("drill_dust_scale", 1.0))
+		_cfg_ramp_up = float(st.get("ramp_up_sec", 1.4))
+		_cfg_wind_down = float(st.get("wind_down_sec", 2.0))
+		_cfg_ember_strength = float(st.get("ember_strength", 0.35))
+		_cfg_coal_dark = st.get("coal_dark", Color(0.08, 0.078, 0.075)) as Color
+		_cfg_coal_lit = st.get("coal_lit", Color(0.28, 0.27, 0.25)) as Color
+		_cfg_ind_dark = st.get("industrial_dark", Color(0.22, 0.21, 0.20)) as Color
+		_cfg_ind_lit = st.get("industrial_lit", Color(0.50, 0.48, 0.45)) as Color
+		_cfg_steam_tint = st.get("steam_tint", Color(0.95, 0.97, 0.99)) as Color
+		_cfg_ember_color = st.get("ember_color", Color(0.65, 0.20, 0.04)) as Color
+		_cfg_pol_dynamic = bool(st.get("pollution_dynamic", false))
+		_cfg_pol_sens = float(st.get("pollution_sensitivity", 1.15))
+		_cfg_pol_floor = float(st.get("pollution_floor", 0.0))
+		_cfg_pol_boost = float(st.get("pollution_boost", 0.0))
+	else:
+		var plumes_on := enabled
+		var amt := float(Settings.get_value("graphics", "smoke_amount")) if Settings.has_value("graphics", "smoke_amount") else 1.0
+		var rise := float(Settings.get_value("graphics", "smoke_rise_speed")) if Settings.has_value("graphics", "smoke_rise_speed") else 1.0
+		var dist := float(Settings.get_value("graphics", "smoke_distance")) if Settings.has_value("graphics", "smoke_distance") else 180.0
+		_cfg_smog_particles = bool(Settings.get_value("graphics", "smog_particles")) if Settings.has_value("graphics", "smog_particles") else true
+		_cfg_smog_level = float(Settings.get_value("graphics", "smog")) if Settings.has_value("graphics", "smog") else 0.0
+		_cfg_vehicle_exhaust = bool(Settings.get_value("graphics", "vehicle_exhaust")) if Settings.has_value("graphics", "vehicle_exhaust") else true
+		_cfg_enabled = plumes_on
+		_cfg_height_scale = 1.0
+		_cfg_width_scale = 1.0
+		_cfg_opacity_scale = clampf(amt, 0.0, 2.0)
+		_cfg_rate_scale = clampf(amt, 0.0, 2.0)
+		_cfg_rise_speed = clampf(rise, 0.3, 2.0)
+		_cfg_wind_bend = 1.0
+		_cfg_has_wind_dir = false
+		_cfg_wind_dir = DEFAULT_WIND
+		_cfg_range = clampf(dist, 40.0, 320.0)
+		_cfg_max_buildings = 120
+		_cfg_only_working = true
+		_cfg_categories = {}
+		_cfg_drill_dust_scale = clampf(amt, 0.0, 2.0)
+		_cfg_ramp_up = 1.4
+		_cfg_wind_down = 2.0
+		_cfg_ember_strength = 0.35
+		_cfg_coal_dark = Color(0.08, 0.078, 0.075)
+		_cfg_coal_lit = Color(0.28, 0.27, 0.25)
+		_cfg_ind_dark = Color(0.22, 0.21, 0.20)
+		_cfg_ind_lit = Color(0.50, 0.48, 0.45)
+		_cfg_steam_tint = Color(0.95, 0.97, 0.99)
+		_cfg_ember_color = Color(0.65, 0.20, 0.04)
+		_cfg_pol_dynamic = false
+		_cfg_pol_sens = 1.15
+		_cfg_pol_floor = 0.0
+		_cfg_pol_boost = 0.0
+	if PlumeStyle.active and not in_space:
+		_cfg_smog_particles = bool(Settings.get_value("graphics", "smog_particles")) if Settings.has_value("graphics", "smog_particles") else true
+		_cfg_smog_level = float(Settings.get_value("graphics", "smog")) if Settings.has_value("graphics", "smog") else 0.0
+		_cfg_vehicle_exhaust = bool(Settings.get_value("graphics", "vehicle_exhaust")) if Settings.has_value("graphics", "vehicle_exhaust") else true
+	return true
+
+
+func _active_wind() -> Vector2:
+	var wind := _cfg_wind_dir
+	if not _cfg_has_wind_dir and WeatherState.active and not in_space:
+		var ww: Variant = WeatherState.state.get("wind", DEFAULT_WIND)
+		if ww is Vector2:
+			wind = ww as Vector2
+	return wind
+
+
+func _sync_shader() -> void:
+	if _mat == null:
+		return
+	var wind := _active_wind()
+	var fade_d := _cfg_range if _cfg_range < 320.0 else 420.0
+	_mat.set_shader_parameter("sim_time", _sim_time)
+	_mat.set_shader_parameter("height_scale", _cfg_height_scale)
+	_mat.set_shader_parameter("width_scale", _cfg_width_scale)
+	_mat.set_shader_parameter("opacity_scale", _cfg_opacity_scale if _cfg_enabled else 0.0)
+	_mat.set_shader_parameter("rise_speed_scale", _cfg_rise_speed)
+	_mat.set_shader_parameter("wind_bend", _cfg_wind_bend)
+	_mat.set_shader_parameter("fade_dist", fade_d)
+	_mat.set_shader_parameter("wind_dir", Vector3(wind.x, 0.0, wind.y))
+	_mat.set_shader_parameter("sun_dir", DEFAULT_SUN)
+	_mat.set_shader_parameter("night_factor", night)
+	_mat.set_shader_parameter("coal_dark", _cfg_coal_dark)
+	_mat.set_shader_parameter("coal_lit", _cfg_coal_lit)
+	_mat.set_shader_parameter("industrial_dark", _cfg_ind_dark)
+	_mat.set_shader_parameter("industrial_lit", _cfg_ind_lit)
+	_mat.set_shader_parameter("steam_tint", _cfg_steam_tint)
+	_mat.set_shader_parameter("ember_color", _cfg_ember_color)
+	_mat.set_shader_parameter("ember_strength", _cfg_ember_strength)
+	_mat.set_shader_parameter("pollution_dynamic", 1.0 if _cfg_pol_dynamic else 0.0)
+	_mat.set_shader_parameter("pollution_sensitivity", _cfg_pol_sens)
+	_mat.set_shader_parameter("pollution_floor", _cfg_pol_floor)
+	_mat.set_shader_parameter("pollution_boost", _cfg_pol_boost)
+
+
+func step(world: Object, focus: Vector2, delta: float) -> void:
+	_ensure_mesh()
+	if world == null or in_space:
+		_sync_shader()
+		return
+	_animator = world.get("animator")
+	var style_changed := _sync_style_if_needed()
+	if MomentHold.on:
+		_sync_shader()
+		return
+
+	_sim_time += maxf(delta, 0.0)
+	_sync_shader()
+	_step_ambient_smog(world, focus, delta)
+
+	_scan_timer += delta
+	if style_changed or _scan_timer >= SCAN_INTERVAL:
+		_scan_timer = 0.0
+		_scan(world, focus)
+
+	if not _emitters.is_empty():
+		var cap_need := 0
+		var to_erase: Array[String] = []
+		for key in _emitters:
+			var e: EmitterState = _emitters[key]
+			var target := 1.0 if e.working else e.idle_target
+			if e.activity < target:
+				e.activity = minf(target, e.activity + delta / maxf(e.ramp_up, 0.05))
+			elif e.activity > target:
+				e.activity = maxf(target, e.activity - delta / maxf(e.wind_down, 0.05))
+
+			if not e.working and e.activity <= 0.002:
+				to_erase.append(str(key))
+				continue
+
+			if e.kind == "dust" and (not _cfg_enabled or _cfg_drill_dust_scale <= 0.01):
+				to_erase.append(str(key))
+				continue
+			if e.kind == "smoke" and (not _cfg_enabled or _cfg_opacity_scale <= 0.01):
+				continue
+
+			var rate_mult := _cfg_drill_dust_scale if e.kind == "dust" else _cfg_rate_scale
+			var plunge := 1.0
+			if e.kind == "dust" and _animator != null and _animator.has_method("drill_plunge_factor"):
+				plunge = float(_animator.drill_plunge_factor(e.unit, e.proto_name))
+			var act_rate := ((0.30 + 0.70 * e.activity) if e.kind == "smoke" else e.activity) * plunge
+			var eff_rate := e.rate * rate_mult * act_rate
+			if eff_rate <= 0.01:
+				continue
+
+			cap_need += int(ceil(eff_rate * e.life))
+			e.due -= delta * eff_rate
+			while e.due <= 0.0:
+				e.due += randf_range(0.82, 1.18)
+				_emit_puff(e)
+
+		for k in to_erase:
+			_emitters.erase(k)
+
+		if cap_need > int(_cap * 0.85) and _cap < MAX_CAP:
+			_grow_capacity()
+
+	_depth_sort_puffs(delta)
+
+
+func _depth_sort_puffs(delta: float) -> void:
+	if _mm == null:
+		return
+	var vp := get_viewport()
+	var cam := vp.get_camera_3d() if vp != null else null
+	if cam == null:
+		return
+	var cam_pos := cam.global_position
+	var cam_fwd := -cam.global_transform.basis.z
+	_sort_timer += maxf(delta, 0.0)
+	var moved := cam_pos.distance_squared_to(_last_cam_pos) > 0.25
+	var turned := cam_fwd.dot(_last_cam_fwd) < 0.9995
+	if not _sort_dirty and not moved and not turned and _sort_timer < 0.03:
+		return
+	_sort_timer = 0.0
+	_sort_dirty = false
+	_last_cam_pos = cam_pos
+	_last_cam_fwd = cam_fwd
+	_depth_sort_with_camera(cam_pos, cam_fwd)
+
+
+func _puff_world_pos(xf: Transform3D, cus: Color, wxz: Vector2, h_s: float, spd_s: float, wind_b: float) -> Vector3:
+	var life := xf.basis.x.z
+	var age := maxf(_sim_time - cus.r, 0.0)
+	var style_kind := cus.g
+	var is_dust := style_kind >= 0.85
+	var eff_life := life if is_dust else ((life * clampf(h_s, 0.40, 2.50)) / spd_s)
+	var t := clampf(age / maxf(eff_life, 0.001), 0.0, 1.0)
+	var vel := xf.basis.y
+	var wind_s := xf.basis.z.x
+	var accel_y := xf.basis.z.y
+	if is_dust:
+		var drag_t := (1.0 - exp(-age * 1.8)) / 1.8
+		var y_off := maxf(0.0, vel.y * drag_t - 0.14 * age * age)
+		var wind_d := wind_s * 0.35 * age * maxf(_cfg_wind_bend, 0.25)
+		return xf.origin + Vector3(vel.x * drag_t + wxz.x * wind_d, y_off, vel.z * drag_t + wxz.y * wind_d)
+	var y_off := vel.y * spd_s * age + 0.5 * accel_y * spd_s * age * age
+	var w_fac := wind_s * wind_b * pow(t, 1.45) * (1.8 + y_off * 0.42)
+	return xf.origin + Vector3(wxz.x * w_fac + vel.x * age, y_off, wxz.y * w_fac + vel.z * age)
+
+
+## O(N) 512-bucket back-to-front sort of live puffs by actual drifted world depth along cam_fwd,
+## so adjacent dark smoke and light steam composite cleanly without popping through each other.
+func _depth_sort_with_camera(cam_pos: Vector3, cam_fwd: Vector3) -> PackedInt32Array:
+	if _mm == null:
+		return PackedInt32Array()
+	_has_sorted = true
+	var wvec := _active_wind()
+	var wxz := wvec.normalized() if wvec.length_squared() > 1e-6 else Vector2(0.92, 0.39)
+	var h_s := maxf(_cfg_height_scale, 0.25)
+	var spd_s := maxf(_cfg_rise_speed, 0.30)
+	var wind_b := maxf(_cfg_wind_bend, 0.0)
+	var pol_life_mult := 1.45 if _cfg_pol_boost > 0.01 else 1.0
+	var live_idx := PackedInt32Array()
+	var live_depth := PackedFloat32Array()
+	var min_d := INF
+	var max_d := -INF
+	for i in _cap:
+		var col := _slot_col[i]
+		if col.a <= 0.001:
+			continue
+		var xf := _slot_xf[i]
+		var life := xf.basis.x.z
+		if life <= 0.001:
+			continue
+		var cus := _slot_cus[i]
+		var age := _sim_time - cus.r
+		var is_dust := cus.g >= 0.85
+		var eff_life := life if is_dust else ((life * clampf(h_s * pol_life_mult, 0.40, 2.50)) / spd_s)
+		if age < -0.05 or age >= eff_life:
+			continue
+		var pos := _puff_world_pos(xf, cus, wxz, h_s, spd_s, wind_b)
+		var d := (pos - cam_pos).dot(cam_fwd)
+		if d < -3.0:
+			continue
+		live_idx.append(i)
+		live_depth.append(d)
+		if d < min_d:
+			min_d = d
+		if d > max_d:
+			max_d = d
+	var live_n := live_idx.size()
+	if live_n == 0:
+		_mm.visible_instance_count = 0
+		return PackedInt32Array()
+	const BUCKETS := 512
+	var span := maxf(max_d - min_d, 0.001)
+	var inv_span := float(BUCKETS - 1) / span
+	var counts := PackedInt32Array()
+	counts.resize(BUCKETS)
+	for j in live_n:
+		# Bucket 0 = farthest (largest depth), bucket BUCKETS - 1 = nearest (smallest depth)
+		var b := clampi(int((max_d - live_depth[j]) * inv_span), 0, BUCKETS - 1)
+		counts[b] += 1
+	var offsets := PackedInt32Array()
+	offsets.resize(BUCKETS)
+	var acc := 0
+	for b in BUCKETS:
+		offsets[b] = acc
+		acc += counts[b]
+	var sorted_idx := PackedInt32Array()
+	sorted_idx.resize(live_n)
+	for j in live_n:
+		var b := clampi(int((max_d - live_depth[j]) * inv_span), 0, BUCKETS - 1)
+		var out_pos := offsets[b]
+		offsets[b] = out_pos + 1
+		sorted_idx[out_pos] = live_idx[j]
+	for k in live_n:
+		var src := sorted_idx[k]
+		_mm.set_instance_transform(k, _slot_xf[src])
+		_mm.set_instance_color(k, _slot_col[src])
+		_mm.set_instance_custom_data(k, _slot_cus[src])
+	_mm.visible_instance_count = live_n
+	return sorted_idx
+
+
+func _proto_profile(proto: ProtoDB.EntityProto) -> Dictionary:
+	if _proto_cache.has(proto.id):
+		return _proto_cache[proto.id]
+	var prof := profile_for(proto.name, proto.type, _cfg_categories)
+	_proto_cache[proto.id] = prof
+	return prof
+
+
+func _scan(world: Object, focus: Vector2) -> void:
+	_scan_gen += 1
+	var protos: ProtoDB = world.protos
+	if protos == null or not _cfg_enabled:
+		_mark_unseen_off({})
+		return
+
+	var scan_range := _cfg_range
+	var unlimited_range := scan_range >= 320.0
+	var unlimited_count := _cfg_max_buildings >= 200
+	var max_b := 5000 if unlimited_count else _cfg_max_buildings
+	var candidates: Array = []
+	var working_dict: Dictionary = world.working
+	var animator: Variant = world.get("animator")
+	var arm_working: Dictionary = animator.arm_working if animator != null and animator.get("arm_working") is Dictionary else {}
+
+	if _cfg_only_working and not unlimited_range and scan_range <= 120.0:
+		# Fast path: only inspect working machines + moving inserters in range.
+		var near_units: Array = world.working_near(focus, scan_range)
+		var r_sq := scan_range * scan_range
+		for unit in near_units:
+			var r: Variant = world.entities.get(unit)
+			if r == null:
+				continue
+			var d_sq: float = r.pos.distance_squared_to(focus)
+			if d_sq > r_sq:
+				continue
+			var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+			if proto == null:
+				continue
+			var prof := _proto_profile(proto)
+			var sp: Dictionary = prof["smoke"]
+			var dp: Dictionary = prof["dust"]
+			if sp.is_empty() and dp.is_empty():
+				continue
+			var w_on := int(working_dict.get(unit, 0)) == 1
+			if not w_on:
+				continue
+			var prio := maxi(int(sp.get("prio", 0)), int(dp.get("prio", 0)))
+			candidates.append([prio, d_sq, unit, r, proto, prof, true])
+		# Moving burner inserters come from arm_working (checked by distance in near chunks).
+		if _cfg_categories.get("realistic", true):
+			for unit in arm_working:
+				var r: Variant = world.entities.get(unit)
+				if r == null:
+					continue
+				var d_sq: float = r.pos.distance_squared_to(focus)
+				if d_sq > r_sq:
+					continue
+				var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+				if proto == null or proto.name != "burner-inserter":
+					continue
+				var prof := _proto_profile(proto)
+				if not (prof["smoke"] as Dictionary).is_empty():
+					candidates.append([0, d_sq, unit, r, proto, prof, true])
+	else:
+		# Chunk walk (all loaded chunks up to scan_range, or all loaded when >= 320).
+		var r_sq := scan_range * scan_range
+		var min_cx := -1000000
+		var max_cx := 1000000
+		var min_cy := -1000000
+		var max_cy := 1000000
+		if not unlimited_range:
+			var lo := _chunk_of(focus - Vector2(scan_range, scan_range))
+			var hi := _chunk_of(focus + Vector2(scan_range, scan_range))
+			min_cx = lo.x
+			max_cx = hi.x
+			min_cy = lo.y
+			max_cy = hi.y
+		for chunk_coord: Vector2i in world.chunks:
+			if chunk_coord.x < min_cx or chunk_coord.x > max_cx or chunk_coord.y < min_cy or chunk_coord.y > max_cy:
+				continue
+			var cv: Variant = world.chunks[chunk_coord]
+			if cv == null:
+				continue
+			var ents: Dictionary = cv.entities
+			for rec_v in ents.values():
+				var r: Variant = rec_v
+				var d_sq: float = r.pos.distance_squared_to(focus)
+				if not unlimited_range and d_sq > r_sq:
+					continue
+				var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+				if proto == null:
+					continue
+				var prof := _proto_profile(proto)
+				var sp: Dictionary = prof["smoke"]
+				var dp: Dictionary = prof["dust"]
+				if sp.is_empty() and dp.is_empty():
+					continue
+				var u: int = r.unit
+				var w_on := false
+				if bool(sp.get("arm", false)):
+					w_on = arm_working.has(u)
+				else:
+					w_on = int(working_dict.get(u, 0)) == 1
+				if _cfg_only_working and not w_on:
+					continue
+				var prio := maxi(int(sp.get("prio", 0)), int(dp.get("prio", 0)))
+				candidates.append([prio, d_sq, u, r, proto, prof, w_on])
+
+	if max_b > 0 and candidates.size() > max_b:
+		candidates.sort_custom(func(a: Array, b: Array) -> bool:
+			if int(a[0]) != int(b[0]):
+				return int(a[0]) > int(b[0])
+			return float(a[1]) < float(b[1])
+		)
+		candidates.resize(max_b)
+
+	var seen_entities := {}
+	for c: Array in candidates:
+		var u: int = int(c[2])
+		var r: Variant = c[3]
+		var proto: ProtoDB.EntityProto = c[4]
+		var prof: Dictionary = c[5]
+		var w_on: bool = bool(c[6])
+		var sp: Dictionary = prof["smoke"]
+		var dp: Dictionary = prof["dust"]
+
+		if not sp.is_empty():
+			var sk := "s:%d" % u
+			if bool(sp.get("arm", false)) and not w_on:
+				pass  # idle burner inserters do not smolder
+			else:
+				seen_entities[sk] = true
+				_upsert_smoke_emitter(sk, u, r, proto, sp, w_on)
+
+		if not dp.is_empty() and w_on and _cfg_drill_dust_scale > 0.01:
+			var dk := "d:%d" % u
+			seen_entities[dk] = true
+			_upsert_dust_emitter(dk, u, r, proto, dp, world)
+
+	_mark_unseen_off(seen_entities)
+
+
+func _mark_unseen_off(active_keys: Dictionary) -> void:
+	for k in _emitters.keys():
+		if active_keys.has(k):
+			continue
+		var e: EmitterState = _emitters[k]
+		e.working = false
+		e.idle_target = 0.0
+		if e.kind == "dust":
+			# Drill dust stops emitting immediately when drill stops or leaves active list.
+			_emitters.erase(k)
+
+
+func _upsert_smoke_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.EntityProto, sp: Dictionary, working: bool) -> void:
+	var e: EmitterState = _emitters.get(key)
+	if e == null:
+		e = EmitterState.new()
+		e.key = key
+		e.unit = unit
+		e.proto_name = proto.name
+		e.kind = "smoke"
+		e.due = randf() * 0.5
+		e.activity = 0.15 if working else 0.20
+		_emitters[key] = e
+
+	e.style_kind = float(sp.get("style", STYLE_DARK_COAL))
+	e.r0 = float(sp.get("r0", 0.25))
+	e.r1 = float(sp.get("r1", 1.6))
+	e.life = float(sp.get("life", 4.5))
+	e.vy = float(sp.get("vy", 1.4))
+	e.wind_scale = float(sp.get("wind", 0.9))
+	e.rise_accel = float(sp.get("accel", 0.10))
+	e.swirl_amp = float(sp.get("swirl", 0.35))
+	e.rate = float(sp.get("rate", 3.0))
+	e.ember = float(sp.get("ember", 0.4))
+	e.tint = sp.get("tint", Color(0.2, 0.2, 0.2, 0.8)) as Color
+	e.ramp_up = _cfg_ramp_up
+	e.wind_down = _cfg_wind_down
+	e.working = working
+	e.idle_target = 0.0 if (_cfg_only_working or bool(sp.get("arm", false))) else 0.22
+	e.seen_gen = _scan_gen
+
+	var gy := GroundHeight.at(r.pos.x, r.pos.y)
+	var base_xf := ModelLibrary.placed(proto.name, proto.type, r.dir, r.extra, Vector3(r.pos.x, gy, r.pos.y))
+	var y_fixed := float(sp.get("y_fixed", -1.0))
+	var local_y := y_fixed if y_fixed > 0.0 else _top(proto, r) * float(sp.get("y_frac", 0.96))
+
+	var raw_offsets: Array = sp.get("offsets", [Vector2.ZERO])
+	if bool(sp.get("turbine_part", false)):
+		raw_offsets = [_steam_turbine_vent()]
+	elif bool(sp.get("auto_tip", false)):
+		var tip := ModelLibrary.stack_tip_for_entity(proto.name, proto.type, r.extra, r.dir)
+		if tip.y > 0.0:
+			local_y = tip.y
+			raw_offsets = [Vector2(tip.x, tip.z)]
+
+	var vents: Array[Vector3] = []
+	for off_v in raw_offsets:
+		var off: Vector2 = off_v as Vector2
+		vents.append(base_xf * Vector3(off.x, local_y, off.y))
+	e.vents = vents
+
+
+func _upsert_dust_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.EntityProto, dp: Dictionary, world: Object) -> void:
+	var e: EmitterState = _emitters.get(key)
+	var is_new := e == null
+	if is_new:
+		e = EmitterState.new()
+		e.key = key
+		e.unit = unit
+		e.proto_name = proto.name
+		e.kind = "dust"
+		e.style_kind = STYLE_DRILL_DUST
+		e.due = randf() * 0.25
+		e.activity = 0.35
+		e.tint = _ground_dust_color(world, r.pos, float(dp.get("alpha", 0.68)))
+		_emitters[key] = e
+
+	e.spread = float(dp.get("spread", 0.55))
+	e.r0 = float(dp.get("r0", 0.28))
+	e.r1 = float(dp.get("r1", 1.2))
+	e.life = float(dp.get("life", 1.75))
+	e.vy = float(dp.get("vy", 0.48))
+	e.radial_kick = float(dp.get("radial", 0.65))
+	e.wind_scale = 0.45
+	e.rise_accel = -0.14
+	e.swirl_amp = 0.0
+	e.rate = float(dp.get("rate", 5.0))
+	e.ember = 0.0
+	e.ramp_up = 0.35
+	e.wind_down = 0.0
+	e.working = true
+	e.idle_target = 0.0
+	e.seen_gen = _scan_gen
+
+	var gy := GroundHeight.at(r.pos.x, r.pos.y)
+	var vents: Array[Vector3] = []
+	vents.append(Vector3(r.pos.x, gy + float(dp.get("y", 0.08)), r.pos.y))
+	e.vents = vents
+
+
+func _emit_puff(e: EmitterState) -> void:
+	if _mm == null or e.vents.is_empty():
+		return
+	var act := clampf(e.activity, 0.0, 1.0)
+	var vent := e.vents[e.vent_idx % e.vents.size()]
+	e.vent_idx += 1
+
+	var birth := vent
+	var vel := Vector3.ZERO
+	var scale_act := lerpf(0.45, 1.0, act)
+	var speed_act := lerpf(0.45, 1.0, act)
+	var alpha_act := pow(act, 0.80)
+
+	if e.kind == "dust":
+		var ang := randf() * TAU
+		var dist := randf_range(e.spread * 0.25, e.spread)
+		var bx := vent.x + cos(ang) * dist
+		var bz := vent.z + sin(ang) * dist
+		birth = Vector3(bx, GroundHeight.at(bx, bz) + 0.08, bz)
+		var kick := e.radial_kick * randf_range(0.75, 1.25) * speed_act
+		vel = Vector3(cos(ang) * kick, e.vy * randf_range(0.80, 1.20) * speed_act, sin(ang) * kick)
+	else:
+		var jx := randf_range(-0.04, 0.04)
+		var jz := randf_range(-0.04, 0.04)
+		birth = Vector3(vent.x + jx, vent.y, vent.z + jz)
+		vel = Vector3(
+			randf_range(-0.08, 0.08),
+			e.vy * randf_range(0.86, 1.16) * speed_act,
+			randf_range(-0.08, 0.08)
+		)
+
+	var r0 := e.r0 * scale_act * randf_range(0.90, 1.12)
+	var r1 := e.r1 * scale_act * randf_range(0.88, 1.15)
+	var life := e.life * randf_range(0.90, 1.12)
+	var bx_vec := Vector3(r0, r1, life)
+	var bz_vec := Vector3(e.wind_scale, e.rise_accel, e.swirl_amp)
+	var xf := Transform3D(bx_vec, vel, bz_vec, birth)
+	var col := Color(e.tint.r, e.tint.g, e.tint.b, clampf(e.tint.a * alpha_act, 0.0, 1.0))
+	var cus := Color(_sim_time, e.style_kind, e.ember * act, randf())
+	_write_slot(xf, col, cus, life)
+
+
+## Subtle, quick-dissipating muzzle smoke puff for firearms, cannons, rockets, and turrets.
+func emit_muzzle_smoke(pos: Vector3, dir: Vector3, strength: float = 1.0, count: int = 1) -> void:
+	if not enabled or in_space or not visible or MomentHold.on:
+		return
+	_ensure_mesh()
+	if _mm == null:
+		return
+	var s := clampf(strength, 0.35, 2.0)
+	var fwd := Vector3(dir.x, 0.0, dir.z)
+	fwd = fwd.normalized() if fwd.length_squared() > 0.0001 else Vector3.FORWARD
+	var n := clampi(count, 1, 6)
+	for _i in n:
+		var r0 := randf_range(0.08, 0.13) * s
+		var r1 := randf_range(0.32, 0.56) * s
+		var life := randf_range(0.45, 0.80) * lerpf(0.85, 1.15, clampf(s * 0.5, 0.0, 1.0))
+		var bx_vec := Vector3(r0, r1, life)
+		var speed := randf_range(0.9, 1.6) * s
+		var vel := fwd * speed + Vector3(
+			randf_range(-0.18, 0.18) * s,
+			randf_range(0.22, 0.48),
+			randf_range(-0.18, 0.18) * s
+		)
+		var bz_vec := Vector3(0.45, 0.0, 0.0)
+		var birth := pos + fwd * randf_range(0.05, 0.16) + Vector3(randf_range(-0.04, 0.04), randf_range(-0.02, 0.04), randf_range(-0.04, 0.04))
+		var xf := Transform3D(bx_vec, vel, bz_vec, birth)
+		var alpha := clampf(0.34 * lerpf(0.75, 1.25, s * 0.5), 0.18, 0.55)
+		var col := Color(0.72, 0.71, 0.69, alpha)
+		var cus := Color(_sim_time, STYLE_DRILL_DUST, 0.0, randf())
+		_write_slot(xf, col, cus, life)
+
+
+## Small, quick-settling dust burst emitted when the player's mining swing strikes.
+func emit_mine_dust(pos: Vector3, tint: Color = Color(0.55, 0.50, 0.44, 0.46), count: int = 2) -> void:
+	if not enabled or in_space or not visible or MomentHold.on:
+		return
+	_ensure_mesh()
+	if _mm == null:
+		return
+	var n := clampi(count, 1, 4)
+	for _i in n:
+		var r0 := randf_range(0.12, 0.18)
+		var r1 := randf_range(0.42, 0.62)
+		var life := randf_range(0.55, 0.90)
+		var ang := randf() * TAU
+		var kick := randf_range(0.22, 0.52)
+		var vel := Vector3(cos(ang) * kick, randf_range(0.25, 0.48), sin(ang) * kick)
+		var birth := pos + Vector3(randf_range(-0.10, 0.10), randf_range(0.0, 0.08), randf_range(-0.10, 0.10))
+		var xf := Transform3D(Vector3(r0, r1, life), vel, Vector3(0.35, -0.14, 0.0), birth)
+		var col := Color(tint.r, tint.g, tint.b, clampf(tint.a, 0.20, 0.65))
+		var cus := Color(_sim_time, STYLE_DRILL_DUST, 0.0, randf())
+		_write_slot(xf, col, cus, life)
+
+
+## Fuel-based vehicle & locomotive exhaust specification.
+## Returns {"rate": float, "alpha": float, "style": float, "tint": Color}.
+static func fuel_exhaust_spec(fuel_name: String) -> Dictionary:
+	match fuel_name:
+		"coal":
+			return {"rate": 1.25, "alpha": 0.88, "style": STYLE_DARK_COAL, "tint": Color(0.08, 0.075, 0.072)}
+		"wood":
+			return {"rate": 1.00, "alpha": 0.72, "style": STYLE_DARK_COAL, "tint": Color(0.15, 0.135, 0.12)}
+		"solid-fuel":
+			return {"rate": 0.68, "alpha": 0.56, "style": STYLE_INDUSTRIAL_SMOKE, "tint": Color(0.24, 0.23, 0.22)}
+		"rocket-fuel":
+			return {"rate": 0.45, "alpha": 0.40, "style": STYLE_INDUSTRIAL_SMOKE, "tint": Color(0.38, 0.37, 0.36)}
+		"nuclear-fuel":
+			return {"rate": 0.18, "alpha": 0.22, "style": STYLE_WHITE_STEAM, "tint": Color(0.75, 0.84, 0.90)}
+		_:
+			return {"rate": 0.55, "alpha": 0.48, "style": STYLE_INDUSTRIAL_SMOKE, "tint": Color(0.26, 0.25, 0.24)}
+
+
+## Emits one GPU exhaust puff for a car, tank, or locomotive based on its burned fuel & speed.
+func emit_vehicle_exhaust(proto_name: String, base_pos: Vector3, yaw: float, speed: float, fuel_name: String) -> void:
+	if not enabled or in_space or not visible or MomentHold.on or not _cfg_vehicle_exhaust or not _cfg_enabled:
+		return
+	_ensure_mesh()
+	if _mm == null:
+		return
+	var spec := fuel_exhaust_spec(fuel_name)
+	var rot := Basis(Vector3.UP, yaw)
+	var local_ex := Vector3(0.28, 0.62, 1.05)
+	var r0 := 0.20
+	var r1 := 0.85
+	var life := 2.4
+	if proto_name == "locomotive":
+		var tip := ModelLibrary.stack_tip_for("locomotive")
+		local_ex = tip if tip.y > 0.0 else Vector3(0.0, 2.50, 1.80)
+		r0 = 0.28
+		r1 = 1.35
+		life = 3.2
+	elif proto_name == "tank":
+		local_ex = Vector3(-0.22, 0.92, 1.38)
+		r0 = 0.24
+		r1 = 1.05
+		life = 2.8
+	var birth := base_pos + rot * local_ex + Vector3(randf_range(-0.04, 0.04), 0.02, randf_range(-0.04, 0.04))
+	var spd_w := clampf(speed / 12.0, 0.0, 1.0)
+	var vel := rot * Vector3(0.0, 0.0, 0.22 + 0.24 * spd_w) + Vector3(randf_range(-0.06, 0.06), randf_range(0.24, 0.42), randf_range(-0.06, 0.06))
+	var xf := Transform3D(Vector3(r0, r1, life), vel, Vector3(0.85, 0.015, 0.25), birth)
+	var col_rgb: Color = spec["tint"] as Color
+	var alpha := clampf(float(spec["alpha"]) * lerpf(0.65, 1.0, spd_w) * _cfg_opacity_scale, 0.04, 0.92)
+	var col := Color(col_rgb.r, col_rgb.g, col_rgb.b, alpha)
+	var cus := Color(_sim_time, float(spec["style"]), 0.0, randf())
+	_write_slot(xf, col, cus, life)
+
+
+## Subtle slow-drifting ambient smog motes floating in polluted air around the focus.
+func _step_ambient_smog(world: Object, focus: Vector2, delta: float) -> void:
+	if not _cfg_smog_particles or _cfg_smog_level <= 0.02 or _mm == null:
+		return
+	var pol: Variant = world.get("pollution")
+	if pol == null or not pol.has_method("at"):
+		return
+	_smog_due -= delta * (4.0 + 6.0 * _cfg_smog_level)
+	while _smog_due <= 0.0:
+		_smog_due += randf_range(0.6, 1.4)
+		var ang := randf() * TAU
+		var dist := randf_range(10.0, 44.0)
+		var sx := focus.x + cos(ang) * dist
+		var sz := focus.y + sin(ang) * dist
+		var p_val := float(pol.at(sx, sz))
+		if p_val < 70.0:
+			continue
+		var p_norm := clampf((p_val - 70.0) / 1400.0, 0.0, 1.0)
+		var gy := GroundHeight.at(sx, sz)
+		var birth := Vector3(sx, gy + randf_range(1.2, 5.5), sz)
+		var r0 := randf_range(1.4, 2.2)
+		var r1 := randf_range(3.2, 4.8)
+		var life := randf_range(5.5, 8.5)
+		var xf := Transform3D(Vector3(r0, r1, life), Vector3(randf_range(-0.12, 0.12), randf_range(0.03, 0.10), randf_range(-0.12, 0.12)), Vector3(0.55, 0.0, 0.20), birth)
+		var alpha := clampf((0.04 + 0.09 * p_norm) * _cfg_smog_level, 0.02, 0.14)
+		var col := Color(0.42, 0.39, 0.32, alpha)
+		var cus := Color(_sim_time, STYLE_DRILL_DUST, 0.0, randf())
+		_write_slot(xf, col, cus, life)
+
+
+static func _chunk_of(pos: Vector2) -> Vector2i:
+	return Vector2i(floori(pos.x / float(CHUNK_SIZE)), floori(pos.y / float(CHUNK_SIZE)))
+
+
+func _top(proto: ProtoDB.EntityProto, r: Variant) -> float:
+	if _tops_gen != ModelLibrary.generation:
+		_tops_gen = ModelLibrary.generation
+		_tops.clear()
+		_turbine_mesh = null
+	if _tops.has(proto.name):
+		return float(_tops[proto.name])
+	var top := ModelLibrary.top_for_entity(proto.name, proto.type, r.extra, r.dir)
+	if top > 0.0:
+		_tops[proto.name] = top
+		return top
+	if not ModelLibrary.ready(proto.name):
+		return Visuals.height_for(proto)
+	var mesh := ModelLibrary.mesh_for(proto.name)
+	top = mesh.get_aabb().end.y if mesh != null else Visuals.height_for(proto)
+	_tops[proto.name] = top
+	return top
+
+
+func _steam_turbine_vent() -> Vector2:
+	if not ModelLibrary.ready("steam-turbine"):
+		return Vector2(0.0, 0.45)
+	var mesh := ModelLibrary.mesh_for_entity("steam-turbine", "generator", {}, 0)
+	if mesh == _turbine_mesh and mesh != null:
+		return _turbine_vent
+	_turbine_mesh = mesh
+	_turbine_vent = Vector2(0.0, 0.45)
+	for part in ModelLibrary.parts_for_entity("steam-turbine", "generator", {}, 0):
+		if part != null and str(part.kind) == "spin_turbine_fan":
+			if part.pivot != Transform3D.IDENTITY:
+				var o: Vector3 = part.pivot.origin
+				_turbine_vent = Vector2(o.x, o.z)
+				break
+			elif part.mesh != null:
+				var c: Vector3 = part.mesh.get_aabb().get_center()
+				_turbine_vent = Vector2(c.x, c.z)
+				break
+	return _turbine_vent
+
+
+func _ground_dust_color(world: Object, pos: Vector2, alpha: float) -> Color:
+	var base := Color(0.56, 0.50, 0.41)
+	if world != null and world.has_method("tile_at") and world.get("protos") != null:
+		var tid: int = int(world.tile_at(floori(pos.x), floori(pos.y)))
+		var protos: ProtoDB = world.protos
+		if tid >= 0 and tid < protos.tile_names.size():
+			var tc: Color = protos.tile_color(tid)
+			if tc != Color.MAGENTA:
+				base = tc.lerp(Color(0.58, 0.52, 0.43), 0.42)
+	return Color(clampf(base.r, 0.18, 0.90), clampf(base.g, 0.16, 0.85), clampf(base.b, 0.14, 0.80), alpha)

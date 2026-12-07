@@ -1,0 +1,20 @@
+{
+  "name": "idle",
+  "about": "A player connected and standing still with Zenith open and nothing touched: only the keepalive hello, the subscription's refresh and the minimap. The floor every connected client costs.",
+  "sources": {
+    "hello_every_s": "client/scripts/net/bridge.gd: a hello every second",
+    "sub_refresh_s": "client/scripts/world/world.gd SUBSCRIBE_REFRESH 5.0",
+    "minimap": "client/scripts/ui/factorio/minimap.gd REFRESH 4.0 s at 2 tiles a pixel"
+  },
+  "hello_every_s": 1.0,
+  "hello": {"z": 1, "b": 1, "bs": 1, "dq": 1, "lv": 1, "dc": 1, "mg": 0, "rb": 1, "rci": 1},
+  "view_radius": 4,
+  "sub_refresh_s": 5.0,
+  "focus": {"every_s": 0.25, "r": 96, "ir": 48, "vr": 40},
+  "minimap": {"every_s": 4.0, "chunks": 5, "res": 2},
+  "roam_tiles": 0,
+  "activities": {
+    "stand": {"weight": 1, "seconds": [30, 60]}
+  },
+  "actions": {}
+}

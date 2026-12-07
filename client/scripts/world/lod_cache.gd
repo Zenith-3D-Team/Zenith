@@ -3,6 +3,7 @@ extends RefCounted
 ## Keyed by sanitized save_id, surface_index, and palette proto_hash so stale/mod-mismatched
 ## caches invalidate cleanly without losing newer or finer-resolution chunks.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const LodData := preload("res://scripts/world/lod_data.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const Switches := preload("res://scripts/switches.gd")
@@ -34,6 +35,12 @@ var _loaded := {}  # Vector2i(rx, ry) -> true
 var _read_jobs := {}  # Vector2i(rx, ry) -> [task_id, ReadJob]
 var _write_task := -1
 var _write_pending: WriteJob = null
+## --dh-invalidate-wait=on: invalidate_region first waits for the write job running on the worker pool, as
+## before (the main thread blocked for the whole write: a `lodr` message's handler took 3.0 s on a first
+## join, where the job was encoding and writing the regions just received). Default: the region's books are
+## cleared at once and its file removed when the job is done (_write_done), the job's stale copy with it.
+static var invalidate_waits := Switches.has("--dh-invalidate-wait=on")
+var _invalidated_pending := {}  # Vector2i region -> true: its file to remove once the running write is done
 
 
 class ReadJob:
@@ -293,7 +300,7 @@ func request_region(rx: int, ry: int) -> void:
 	job.ry = ry
 	job.proto_hash = _proto_hash
 	job.abs_path = abs_path
-	var tid := WorkerThreadPool.add_task(Callable(job, "run"), false, "lod_cache_read")
+	var tid := RtMarks.add_task(Callable(job, "run"), false, "lod_cache_read")
 	_read_jobs[r] = [tid, job]
 
 
@@ -424,7 +431,10 @@ func region_revs() -> Dictionary:
 
 
 func invalidate_region(rx: int, ry: int, new_rev: int) -> void:
-	wait_write()
+	if invalidate_waits:
+		wait_write()
+	else:
+		poll_write()  # over already: nothing to defer
 	var r := Vector2i(rx, ry)
 	if _read_jobs.has(r):
 		var r_entry: Array = _read_jobs[r]
@@ -437,9 +447,12 @@ func invalidate_region(rx: int, ry: int, new_rev: int) -> void:
 	_min_region_rev[r] = new_rev
 	if _surface_dir == "":
 		return
-	var abs_path := ProjectSettings.globalize_path(_region_path(rx, ry))
-	if FileAccess.file_exists(abs_path) and not SafeDelete.is_link(abs_path):
-		DirAccess.remove_absolute(abs_path)
+	if _write_task >= 0:
+		# (default) The job may be writing this region now: its file goes once the job is done (_write_done).
+		# The region's books are cleared above, so nothing loads the file meanwhile (`_loaded` says so).
+		_invalidated_pending[r] = true
+		return
+	_remove_region_file(rx, ry)
 
 
 func load_region_sync(rx: int, ry: int) -> Dictionary:
@@ -477,15 +490,32 @@ func load_region_sync(rx: int, ry: int) -> Dictionary:
 func poll_write() -> void:
 	if _write_task >= 0 and WorkerThreadPool.is_task_completed(_write_task):
 		WorkerThreadPool.wait_for_task_completion(_write_task)
-		_write_task = -1
-		_write_pending = null
+		_write_done()
 
 
 func wait_write() -> void:
 	if _write_task >= 0:
 		WorkerThreadPool.wait_for_task_completion(_write_task)
-		_write_task = -1
-		_write_pending = null
+		_write_done()
+
+
+## The write job is over: the files of the regions invalidated while it ran go (it may have written them).
+func _write_done() -> void:
+	_write_task = -1
+	_write_pending = null
+	if _invalidated_pending.is_empty():
+		return
+	for r: Vector2i in _invalidated_pending.keys():
+		_remove_region_file(r.x, r.y)
+	_invalidated_pending.clear()
+
+
+func _remove_region_file(rx: int, ry: int) -> void:
+	if _surface_dir == "":
+		return
+	var abs_path := ProjectSettings.globalize_path(_region_path(rx, ry))
+	if FileAccess.file_exists(abs_path) and not SafeDelete.is_link(abs_path):
+		DirAccess.remove_absolute(abs_path)
 
 
 func flush_dirty_async() -> void:
@@ -532,7 +562,7 @@ func flush_dirty_async() -> void:
 	job.items = items
 	job.snapshots = snapshots
 	_write_pending = job
-	_write_task = WorkerThreadPool.add_task(Callable(job, "run"), false, "lod_cache_write")
+	_write_task = RtMarks.add_task(Callable(job, "run"), false, "lod_cache_write")
 
 
 func flush_dirty() -> int:

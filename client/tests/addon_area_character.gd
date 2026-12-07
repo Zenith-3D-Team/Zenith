@@ -119,6 +119,7 @@ func _character_api(api, node: Node, host, fake, rig) -> void:
 		and w["slots"][0] == {"gun": "pistol", "ammo": "firearm-magazine", "magazines": 10, "rounds": 7, "magazine_size": 10}
 		and int(w["slots"][2]["rounds"]) == -1, "1.7: weapons(): the slots as the tool bar shows them: %s" % [w])
 	model.handle({"t": "slots", "l": {"armor": [["heavy-armor", 1]]}})
+	model.flush_inventory()  # (fix/slots-lag) the frame's end
 	hand.cursor_item = "iron-plate"
 	hand.cursor_quality = "rare"
 	check(api.character.armor() == "heavy-armor" and api.character.held() == {"item": "iron-plate", "quality": "rare"},
@@ -128,6 +129,7 @@ func _character_api(api, node: Node, host, fake, rig) -> void:
 		"1.7: an empty hand {}; the first armour and guns fire nothing")
 	model.handle({"t": "slots", "l": {"armor": [["modular-armor", 1]]}})
 	model.handle({"t": "slots", "l": {"armor": [["modular-armor", 1]]}})
+	model.flush_inventory()  # (fix/slots-lag) inventory_changed waits for the frame's end; this is it
 	check(heard.named("armor_changed") == [["armor_changed", "modular-armor"]], "1.7: armor_changed once for new armour, not for the same again: %s" % [heard.named("armor_changed")])
 	model.set_guns(1, [["pistol", "firearm-magazine", 10, 6, 10], ["submachine-gun", "", 0, 0, 0], ["", "", 0]])
 	model.set_guns(2, [["pistol", "firearm-magazine", 10, 6, 10], ["submachine-gun", "", 0, 0, 0], ["", "", 0]])

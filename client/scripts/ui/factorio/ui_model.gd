@@ -9,6 +9,10 @@ extends RefCounted
 ## client (user://quickbar.cfg).
 
 signal inventory_changed
+## (fix/slots-lag) A `slots` message (or the old bridge's totals) changed the slots, said at once in the message,
+## while inventory_changed waits for the frame's end with slots_coalesce: predicted.gd's L2 spends, which go by
+## the order of `add` and the inventory heard.
+signal inventory_arrived
 signal recipes_changed
 signal quickbar_changed
 signal queue_changed
@@ -23,9 +27,17 @@ signal tags_changed
 ## The surfaces the map can show (`surfs`) or the one it shows changed.
 signal map_surfaces_changed
 signal trains_changed
+## R4: remote driving unit changed (`rd` message from the bridge, 0 when stopped).
+signal remote_drive_changed(unit: int)
 ## Factorio's trains overview: the list arrived (`trl`), or a window asked to see it.
 signal trains_overview_changed
 signal trains_overview_requested
+## "Add station"'s answer arrived (`tra`): train_access[unit] changed.
+signal train_access_changed(unit: int)
+## The overview's Stations tab: the force's stops by name arrived (`tsl`).
+signal stations_overview_changed
+## A train path for the map arrived (`tpath`): train_path or stop_paths changed.
+signal train_paths_changed
 ## Vulcanus' demolisher territories arrived or went (`terr`): territory_edges changed.
 signal territories_changed
 ## The trains on the map's surface arrived (`mtr`): map_trains changed.
@@ -42,6 +54,8 @@ signal landing_pad_found(si: int, q: int, at: Vector2, found: bool)
 signal hover_info_changed
 ## The map view's resource patch under the mouse changed (L6: map_patch).
 signal map_patch_changed
+## M4: the bridge's answer to a map search (`msearch`, map_search.gd reads it).
+signal map_search_answered(msg: Dictionary)
 ## The mod's answer to command(): its lines; `known` false when the bridge doesn't run that command.
 signal command_answered(id: int, lines: Array, known: bool)
 ## The same answer whole (`cmdr`), for what reads more than its lines: `na` (not allowed to run
@@ -77,22 +91,35 @@ signal asteroid_chunks_changed
 signal alerts_changed
 signal pedia_index_changed
 signal pedia_page_received(kind: String, name: String)
+## QOL E5: `plock`, the answer to `pedia_locked` (Factoriopedia's "Show unresearched", factoriopedia.gd).
+signal pedia_locked_received(msg: Dictionary)
 signal lnets_changed
 signal lnet_received(id: int)
 signal lnet_locs_received(id: int, si: int, locs: Array)
 ## A map ping (a gps link clicked or posted in the chat): the map and minimap draw it a while.
 signal pinged
+## Where the other players are changed (`plp`).
+signal others_moved
 
 const MessageDecode := preload("res://scripts/net/message_decode.gd")
 const PediaCache := preload("res://scripts/ui/factorio/pedia_cache.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
+const Slot := preload("res://scripts/ui/factorio/slot.gd")
 
 const QUICKBAR_SLOTS := 10
 ## The character's main inventory in 2.x, used until the mod sends the real size.
 const DEFAULT_MAIN_SIZE := 80
 ## Where the client-side quickbar is kept (tests point it elsewhere).
 static var save_path := "user://quickbar.cfg"
+## (fix/slots-lag) A `slots` message updates the model's slots and counts at once but leaves the craftable
+## counts and inventory_changed (the windows, quickbar, weapons, auto-sort, ...) to one flush at the frame's
+## end, however many arrived (F held on a belt sends one every 6 ticks; behind, a frame handled many);
+## `--slots-coalesce=off` = all of it inside every message, inventory_changed twice, as before.
+static var slots_coalesce := not Switches.has("--slots-coalesce=off")
+## A flush_inventory() is queued for the frame's end.
+var _inventory_flush_queued := false
 const NO_LIMIT := 1 << 30
 
 ## Main inventory, slot by slot: {"item": String, "count": int}, or {} for an empty slot.
@@ -162,10 +189,19 @@ var quickbar_page := 1
 ## when the page chooser set it (0: the page after quickbar_page).
 var quickbar_upper := 0
 var _server_quickbar: Array = []
+## I3: blueprint-library records pinned to the quickbar, as Factorio's quickbar holds them: slot (1-100
+## on the mod's pages, 1-10 on the client's own quickbar) -> {"src": "mine" (the client's library,
+## "path" its place there) or "game" / "player" ("ix", the mod's lists), "item" (its kind's item),
+## "label", "ic" ([[type, name], ...])}, from `qb`'s `rec`. Such a slot's name in `quickbar` is "".
+## `--quickbar-records=off`: none shown or pinned (a record held pins its item's name), as before.
+static var quickbar_records := Switches.on("--quickbar-records")
+var quickbar_recs := {}
 
 ## Technology name -> {order, prerequisites, ingredients [[pack, amount]], count, seconds,
 ## state (0 locked, 1 available, 2 researched), trigger}; and the research in progress.
 var techs := {}
+## Bumped by every `techs` message: the technology screen keys its list on it (not on the whole dictionary).
+var techs_rev := 0
 var research := ""
 var research_progress := 0.0
 ## The technology that finished last, while nothing is being researched since (`rdone`), and the level
@@ -173,6 +209,9 @@ var research_progress := 0.0
 ## Factorio's does (production_panels.gd lab). "" once a research is in progress.
 var research_finished := ""
 var research_finished_level := 0
+## H2's recipe notifications: recipe name -> true for a recipe a research unlocked, until the mouse goes
+## over it in the crafting panel or a recipe chooser (crafting_panel.gd).
+var recipe_notes := {}
 var research_queue: Array = []
 
 ## The map, chunk by chunk as requested with request_map(): Vector2i -> Image (n x n pixels, one per
@@ -218,8 +257,27 @@ var map_tags: Array = []
 var map_surfaces: Array = []
 ## Factorio's trains overview (`trl`): [{"id", "state", "manual", "stop", "group", "carriages",
 ## "unit" (front carriage), "position" (tiles), "si", "speed" (tiles a tick), "cargo" [[item, count]],
-## "fluid" [[fluid, amount]]}].
+## "fluid" [[fluid, amount]], "route" (its schedule's station names, temporary ones left out: O1),
+## "route_n" (how many stops the route has; more than "route" when the mod cut it short)}].
 var trains_overview: Array = []
+## Which stops the open train can get to (`tra`, after train_access): unit -> {name: [accessible, stops]}
+## for the names not every stop of which it can reach.
+var train_access := {}
+## The overview's Stations tab (`tsl`, O2): [{"si", "name", "stops", "trains", "limit" (the stops'
+## limits added up, -1 none), "unlimited" (stops without a limit), "circuit_limit" (stops whose limit
+## the circuit network sets), "disabled" (stops the circuit network disables)}]; `stations_known`
+## once one came.
+var stations_overview: Array = []
+var stations_known := false
+## Train paths for the map (`tpath`, O3), as Factorio draws them: the open locomotive's train
+## ({"id", "si", "paths": [PackedVector2Array (tiles)]}) and the hovered train stop's incoming
+## trains' ({"u", "si", "paths"}), {} when none. Each kept TRAIN_PATH_KEEP_MSEC after it came.
+var train_path := {}
+var stop_paths := {}
+const TRAIN_PATH_KEEP_MSEC := 3000
+var _train_path_asked := -1000000
+var _stop_paths_asked := -1000000
+var _stop_paths_unit := 0
 ## The surface the character is on (from `welcome` / `surface`), and the one the map shows (the
 ## map view's surface switcher; 0 or the same: the character's).
 var character_si := 0
@@ -366,6 +424,12 @@ var character_info := {}
 var players: Array = []
 var me_player := 0
 var me_unit := 0
+## Where the other connected players are (`plp`), on surface `other_players_si`: player index ->
+## [position (tiles), heading (radians)]. The map and minimap draw them (others_on).
+var other_players := {}
+var other_players_si := 0
+## --map-players=off: the map and minimap show only your own character, as before M2.
+static var map_players := not Switches.has("--map-players=off")
 
 ## The force's alerts, in the mod's order: [{"kind", "count", "entities": [{"position" (tiles), "si",
 ## "name", "unit", "subject"}]}]. alerts_known is false until the mod sends any (an old mod).
@@ -450,6 +514,8 @@ func handle(msg: Dictionary) -> bool:
 		"recipes":
 			set_recipe_list(Wire.array(msg.get("l")))
 		"slots":
+			var t_sl := Time.get_ticks_usec() if Probing.on else 0
+			var later := slots_coalesce
 			var lists = msg.get("l")
 			main_filters.clear()
 			for f in Wire.array(msg.get("fl")):
@@ -460,7 +526,7 @@ func handle(msg: Dictionary) -> bool:
 				for role in lists:
 					var list := Wire.array(lists[role])
 					if role == "main":
-						set_inventory_slots(list, list.size())
+						set_inventory_slots(list, list.size(), later)
 					else:
 						other_slots[role] = _slot_dicts(list)
 				# The icons of blueprints, books and planners, drawn over the item (slot.gd).
@@ -468,10 +534,17 @@ func handle(msg: Dictionary) -> bool:
 					var at := int(e[0]) - 1 if e is Array and e.size() >= 2 else -1
 					if at >= 0 and at < main_slots.size() and not (main_slots[at] as Dictionary).is_empty():
 						main_slots[at]["icons"] = Wire.array(e[1])
-				inventory_changed.emit()
+				inventory_arrived.emit()
+				if later:
+					_inventory_later()
+				else:
+					inventory_changed.emit()
+			if Probing.on:
+				Probing.add("sl_msg", t_sl)  # (--stutter-probe) the message itself; its flush is sl_craft + sl_<listener>
 		"qb":
 			quickbar_page = maxi(1, int(msg.get("p", 1)))
 			_server_quickbar = Wire.array(msg.get("l"))
+			quickbar_recs = _recs_of(msg.get("rec"))
 			var first := (quickbar_page - 1) * QUICKBAR_SLOTS
 			set_quickbar(_server_quickbar.slice(first, first + QUICKBAR_SLOTS))
 		"rdet":
@@ -504,7 +577,7 @@ func handle(msg: Dictionary) -> bool:
 			for entry in Wire.array(msg.get("l")):
 				if entry is Array and entry.size() >= 4:
 					entries.append({"index": int(entry[0]), "recipe": str(entry[1]), "count": int(entry[2]),
-						"progress": progress if entries.is_empty() else 0.0})
+						"progress": progress if entries.is_empty() else 0.0, "pre": int(entry[3]) == 1})
 			set_craft_queue(entries)
 		"techs":
 			var list = _gather(msg)
@@ -529,6 +602,7 @@ func handle(msg: Dictionary) -> bool:
 						# Effects the bridge left out to keep a giant record sendable (a recycling
 						# technology with thousands of modded recipes).
 						techs[str(r[0])]["effects_more"] = int(r[15]) if r.size() >= 16 else 0
+				techs_rev += 1
 				research_changed.emit()
 		"chart":
 			if not _shown_surface(msg):
@@ -703,6 +777,8 @@ func handle(msg: Dictionary) -> bool:
 					belt_quality[int(r[0])] = str(r[1])
 		"rk":
 			rocket_launched.emit(int(msg.get("u", 0)), Vector2(int(msg.get("x", 0)), int(msg.get("y", 0))) / 256.0, str(msg.get("s", "")))
+		"rd":
+			remote_drive_changed.emit(int(msg.get("u", 0)))
 		"pst":
 			platform_state_changed.emit(int(msg.get("i", 0)), str(msg.get("st", "")), str(msg.get("old", "")), str(msg.get("loc", "")))
 		"rc":
@@ -743,8 +819,44 @@ func handle(msg: Dictionary) -> bool:
 						trains_overview.append({"id": int(r[0]), "state": str(r[1]), "manual": int(r[2]) == 1, "stop": str(r[3]),
 							"group": str(r[4]), "carriages": int(r[5]), "unit": int(r[6]),
 							"position": Vector2(int(r[7]), int(r[8])) / 256.0, "si": int(r[9]), "speed": int(r[10]) / 1000.0,
-							"cargo": Wire.array(r[11]), "fluid": Wire.array(r[12])})
+							"cargo": Wire.array(r[11]), "fluid": Wire.array(r[12]), "dist": int(r[13]) if r.size() >= 14 else -1,
+							"route": Wire.array(r[14]).map(func(n) -> String: return str(n)) if r.size() >= 16 else [],
+							"route_n": int(r[15]) if r.size() >= 16 else -1})
 				trains_overview_changed.emit()
+		"tra":
+			var by_name := {}
+			for r in Wire.array(msg.get("l")):
+				if r is Array and r.size() >= 3:
+					by_name[str(r[0])] = [int(r[1]), int(r[2])]
+			train_access[int(msg.get("u", 0))] = by_name
+			train_access_changed.emit(int(msg.get("u", 0)))
+		"tsl":
+			var stations = _gather(msg)
+			if stations != null:
+				stations_overview.clear()
+				for r in stations:
+					if r is Array and r.size() >= 8:
+						stations_overview.append({"si": int(r[0]), "name": str(r[1]), "stops": int(r[2]), "trains": int(r[3]),
+							"limit": int(r[4]), "unlimited": int(r[5]), "circuit_limit": int(r[6]), "disabled": int(r[7])})
+				stations_known = true
+				stations_overview_changed.emit()
+		"tpath":
+			var paths: Array = []
+			for r in Wire.array(msg.get("l")):
+				var flat := Wire.array(r)
+				var line := PackedVector2Array()
+				for i in range(1, flat.size() - 1, 2):
+					line.append(Vector2(int(flat[i]), int(flat[i + 1])) / 256.0)
+				if line.size() >= 2:
+					paths.append(line)
+			var got := {"si": int(msg.get("si", 0)), "paths": paths, "at": Time.get_ticks_msec()}
+			if int(msg.get("id", 0)) > 0:
+				got["id"] = int(msg["id"])
+				train_path = got
+			elif int(msg.get("u", 0)) > 0:
+				got["u"] = int(msg["u"])
+				stop_paths = got
+			train_paths_changed.emit()
 		"surfs":
 			map_surfaces.clear()
 			for r in Wire.array(msg.get("l")):
@@ -783,6 +895,8 @@ func handle(msg: Dictionary) -> bool:
 						patch["more"] = 1
 				map_patch = patch
 				map_patch_changed.emit()
+		"msearch":
+			map_search_answered.emit(msg)
 		"hinfo":
 			if int(msg.get("q", 0)) == _hinfo_q:
 				_hinfo_pending = false
@@ -1005,6 +1119,14 @@ func handle(msg: Dictionary) -> bool:
 						"admin": int(r[8]) == 1, "afk": int(r[9]), "tag": str(r[10]),
 						"armor": str(r[11]) if r.size() >= 12 else ""})
 			players_changed.emit()
+		"plp":
+			other_players.clear()
+			other_players_si = int(msg.get("si", 0))
+			for r in Wire.array(msg.get("l")):
+				if r is Array and r.size() >= 3 and int(r[0]) != me_player:
+					other_players[int(r[0])] = [Vector2(float(r[1]), float(r[2])) / 256.0,
+						(float(r[3]) if r.size() > 3 else 0.0) / 16.0 * TAU]
+			others_moved.emit()
 		"al":
 			alerts.clear()
 			alerts_known = true
@@ -1040,6 +1162,10 @@ func handle(msg: Dictionary) -> bool:
 				_pedia_dirty = true
 				_pedia_dirty_msec = Time.get_ticks_msec()
 			pedia_page_received.emit(str(msg.get("kind", "")), str(msg.get("name", "")))
+		"phist":  # QOL E5: where prototypes come from, for tooltips' mod owners line
+			preload("res://scripts/ui/factorio/mod_owners.gd").handle(msg)
+		"plock":
+			pedia_locked_received.emit(msg)
 		"lnets":
 			lnets.clear()
 			for r in Wire.array(msg.get("l")):
@@ -1138,13 +1264,41 @@ func set_inventory_totals(list: Array) -> void:
 
 ## The main inventory by slot. `slots` is [[item, count(, quality)] or empty ([] / {} / 0), ...]
 ## in slot order; `size` the inventory size (slots beyond the list are empty).
-func set_inventory_slots(slots: Array, size: int) -> void:
+func set_inventory_slots(slots: Array, size: int, later := false) -> void:
 	var had_slots := has_slots
 	has_slots = true
 	var out := _slot_dicts(slots)
 	while out.size() < size:
 		out.append({})
-	_set_slots(out, had_slots)
+	_set_slots(out, had_slots, later)
+
+
+## (slots_coalesce) The craftable counts and inventory_changed at the frame's end, once.
+func _inventory_later() -> void:
+	if _inventory_flush_queued:
+		return
+	_inventory_flush_queued = true
+	flush_inventory.call_deferred()
+
+
+## The work slots_coalesce left for the frame's end, now (nothing if none waits): the craftable counts, then
+## inventory_changed once. With the stutter probe on, each listener is timed as a part (`sl_<method>`).
+func flush_inventory() -> void:
+	if not _inventory_flush_queued:
+		return
+	_inventory_flush_queued = false
+	if not Probing.on:
+		_update_craftable()
+		inventory_changed.emit()
+		return
+	var t0 := Time.get_ticks_usec()
+	_update_craftable()
+	Probing.add("sl_craft", t0)
+	for c: Dictionary in inventory_changed.get_connections():
+		var cb: Callable = c["callable"]
+		var t1 := Time.get_ticks_usec()
+		cb.call()
+		Probing.add("sl_" + str(cb.get_method()), t1)
 
 
 ## [{"item", "count", "quality"?} or {}, ...] from the protocol's slot list.
@@ -1194,11 +1348,72 @@ func set_slot_filter(index: int, item: String, unit := 0) -> void:
 	Bridge.send(cmd)
 
 
+## I1: Factorio's copy-inventory-filter / paste-inventory-filter on slot `index` of `role` ("main", or
+## "cargo" with the open wagon's unit): the mod keeps the copied filter (quality and all) and pastes it.
+func copy_slot_filter(role: String, index: int, unit := 0) -> void:
+	_filter_clip_cmd("filter_copy", role, index, unit)
+
+
+func paste_slot_filter(role: String, index: int, unit := 0) -> void:
+	_filter_clip_cmd("filter_paste", role, index, unit)
+
+
+func _filter_clip_cmd(t: String, role: String, index: int, unit: int) -> void:
+	var cmd := {"t": t, "inv": role, "i": index}
+	if unit != 0:
+		cmd["u"] = unit
+	Bridge.send(cmd)
+
+
 func sort_inventory(role := "main", unit := 0) -> void:
 	var cmd := {"t": "sort", "inv": role}
 	if unit != 0:
 		cmd["u"] = unit
 	Bridge.send(cmd)
+
+
+## I2 (Factorio 2.1.8): the items the hovered fixed slot (an assembler's ingredient or product, a lab's
+## pack) or hand-crafting recipe stands for, item -> true; the inventory lights their stacks up while
+## the mouse stays there (character_window.gd). `hover_owner` is the Control hovered, `hover_key` what
+## it is, so the same slot made again (a machine screen is rebuilt whenever its contents change) keeps it.
+signal hover_items_changed
+var hover_items := {}
+var hover_key := ""
+var hover_owner: Control = null
+
+
+func set_hover_items(owner: Control, key: String, items: Array) -> void:
+	var d := {}
+	for it in items:
+		if str(it) != "":
+			d[str(it)] = true
+	hover_owner = owner
+	hover_key = key
+	if d != hover_items:
+		hover_items = d
+		hover_items_changed.emit()
+
+
+## Ends the hover (only `owner`'s, when given).
+func clear_hover_items(owner: Control = null) -> void:
+	if owner != null and owner != hover_owner:
+		return
+	hover_owner = null
+	hover_key = ""
+	if not hover_items.is_empty():
+		hover_items = {}
+		hover_items_changed.emit()
+
+
+## Wires slot `s`'s hover to the highlight of `items` in the inventory. A slot made again in the place
+## of the hovered one (same `key`, the old one out of the tree) takes the hover over.
+func hover_lights(s: Control, key: String, items: Array) -> void:
+	if not Slot.hover_highlight or items.is_empty():
+		return
+	s.mouse_entered.connect(func() -> void: set_hover_items(s, key, items))
+	s.mouse_exited.connect(func() -> void: clear_hover_items(s))
+	if key == hover_key and (hover_owner == null or not is_instance_valid(hover_owner) or not hover_owner.is_inside_tree()):
+		hover_owner = s
 
 
 func main_highlight_until(index: int) -> int:
@@ -1215,7 +1430,7 @@ static func _slot_item_key(s: Dictionary) -> String:
 	return "%s\t%s" % [str(s.get("item", "")), q]
 
 
-func _set_slots(slots: Array, track_highlights := false) -> void:
+func _set_slots(slots: Array, track_highlights := false, later := false) -> void:
 	if track_highlights:
 		var now := Time.get_ticks_msec()
 		var before_totals := {}
@@ -1269,7 +1484,10 @@ func _set_slots(slots: Array, track_highlights := false) -> void:
 	for s in slots:
 		if not s.is_empty():
 			counts[s["item"]] = int(counts.get(s["item"], 0)) + int(s["count"])
+	if later:
+		return  # the caller says inventory_arrived and queues the rest (slots_coalesce)
 	_update_craftable()
+	inventory_arrived.emit()
 	inventory_changed.emit()
 
 
@@ -1846,6 +2064,7 @@ func pin(index: int, item: String) -> void:
 		if quickbar[i] == item:
 			quickbar[i] = ""
 	quickbar[index] = item
+	quickbar_recs.erase(index + 1)
 	_save_quickbar()
 	quickbar_changed.emit()
 
@@ -1885,8 +2104,70 @@ func unpin(index: int) -> void:
 		Bridge.send({"t": "qb_set", "i": (quickbar_page - 1) * QUICKBAR_SLOTS + index + 1, "item": ""})
 		return
 	quickbar[index] = ""
+	quickbar_recs.erase(index + 1)
 	_save_quickbar()
 	quickbar_changed.emit()
+
+
+## I3: the library record pinned to slot index (0-9) of quickbar page p, {} for none (the client's own
+## quickbar has one page).
+func quickbar_record(p: int, index: int) -> Dictionary:
+	if not quickbar_records or index < 0 or index >= QUICKBAR_SLOTS or (not server_quickbar and p != quickbar_page):
+		return {}
+	var slot := (p - 1) * QUICKBAR_SLOTS + index + 1 if server_quickbar else index + 1
+	return quickbar_recs.get(slot, {})
+
+
+## The top row's (the page in use).
+func quickbar_record_at(index: int) -> Dictionary:
+	return quickbar_record(quickbar_page, index)
+
+
+## Pins a library record (see quickbar_recs) to slot index (0-9) of page p. A record lives in one
+## slot, as an item does: its other slot is cleared.
+func pin_record(p: int, index: int, rec: Dictionary) -> void:
+	if index < 0 or index >= QUICKBAR_SLOTS or rec.is_empty():
+		return
+	if server_quickbar:  # the mod keeps it: ask, and redraw when its `qb` comes back
+		for slot: int in quickbar_recs:
+			if same_record(quickbar_recs[slot], rec):
+				Bridge.send({"t": "qb_set", "i": slot, "item": ""})
+		Bridge.send({"t": "qb_set", "i": (p - 1) * QUICKBAR_SLOTS + index + 1, "item": "", "rec": rec})
+		return
+	if p != quickbar_page:
+		return
+	for slot: int in quickbar_recs.keys():
+		if same_record(quickbar_recs[slot], rec):
+			quickbar_recs.erase(slot)
+	quickbar[index] = ""
+	quickbar_recs[index + 1] = rec.duplicate(true)
+	_save_quickbar()
+	quickbar_changed.emit()
+
+
+## Whether two record pins name the same record (where it is: its library and place).
+static func same_record(a: Dictionary, b: Dictionary) -> bool:
+	if str(a.get("src", "")) != str(b.get("src", "")) or a.is_empty():
+		return false
+	if str(a.get("src", "")) == "mine":
+		return Wire.array(a.get("path")).map(func(v: Variant) -> int: return int(v)) == Wire.array(b.get("path")).map(func(v: Variant) -> int: return int(v))
+	return int(a.get("ix", 0)) == int(b.get("ix", 0))
+
+
+## `qb`'s `rec` list as quickbar_recs.
+static func _recs_of(list: Variant) -> Dictionary:
+	var out := {}
+	for r in Wire.array(list):
+		if not (r is Dictionary) or int((r as Dictionary).get("i", 0)) < 1:
+			continue
+		var d := {"src": str(r.get("src", "")), "item": str(r.get("item", "")), "label": str(r.get("label", "")),
+			"ic": Wire.array(r.get("ic"))}
+		if d["src"] == "mine":
+			d["path"] = Wire.array(r.get("path")).map(func(v: Variant) -> int: return int(v))
+		else:
+			d["ix"] = int(r.get("ix", 0))
+		out[int(r["i"])] = d
+	return out
 
 
 ## Shows quickbar page p (1-10; Shift+1-0, page chooser) in the top row, the page in use. Only the mod keeps
@@ -1929,6 +2210,11 @@ func _load_quickbar() -> void:
 	if saved is Array:
 		for i in mini(saved.size(), QUICKBAR_SLOTS):
 			quickbar[i] = str(saved[i])
+	var recs = cfg.get_value("quickbar", "records", {})
+	if recs is Dictionary:
+		for slot in recs:
+			if int(slot) >= 1 and int(slot) <= QUICKBAR_SLOTS and recs[slot] is Dictionary:
+				quickbar_recs[int(slot)] = recs[slot]
 
 
 func _save_quickbar() -> void:
@@ -1936,6 +2222,8 @@ func _save_quickbar() -> void:
 		return
 	var cfg := ConfigFile.new()
 	cfg.set_value("quickbar", "slots", quickbar)
+	if not quickbar_recs.is_empty():
+		cfg.set_value("quickbar", "records", quickbar_recs)
 	cfg.save(save_path)
 
 
@@ -1995,6 +2283,26 @@ func respawn() -> void:
 	Bridge.send({"t": "respawn"})
 
 
+## The other players to draw on the map of surface `si`: [[position (tiles), heading, colour,
+## name], ...], in the colour and with the name the players list (`pl`) gives them.
+func others_on(si: int) -> Array:
+	var out: Array = []
+	if not map_players or si == 0 or si != other_players_si:
+		return out
+	for index in other_players:
+		if int(index) == me_player:
+			continue
+		var at: Array = other_players[index]
+		var color := Color(0.869, 0.5, 0.130)
+		var name := ""
+		for p in players:
+			if int(p["index"]) == int(index):
+				color = p["color"]
+				name = str(p["name"])
+		out.append([at[0], at[1], color, name])
+	return out
+
+
 ## A player by their character's unit, or {}.
 func player_of_unit(unit: int) -> Dictionary:
 	if unit == 0:
@@ -2007,7 +2315,8 @@ func player_of_unit(unit: int) -> Dictionary:
 
 # --- crafting queue --------------------------------------------------------------------------
 
-## The queue's entries, [{"recipe", "count", "progress", "index"?}] (index: for cancel_craft).
+## The queue's entries, [{"recipe", "count", "progress", "index"?, "pre"?}] (index: for cancel_craft; pre: an
+## intermediate the game queued for another entry).
 func set_craft_queue(entries: Array) -> void:
 	_server_queue = entries
 	_last_cq_tick = Bridge.server_tick
@@ -2075,6 +2384,17 @@ func pedia_page(kind: String, name: String) -> Dictionary:
 		_pedia_asked[key] = now
 		Bridge.send({"t": "pedia", "kind": kind, "name": name})
 	return {}
+
+
+## How many pages were asked for in the last `within` ms and not answered yet (recipe_ahead.gd keeps
+## its asks under the bridge's request queue with it).
+func pedia_waiting(within: int) -> int:
+	var now := Time.get_ticks_msec()
+	var n := 0
+	for k in _pedia_asked:
+		if now - int(_pedia_asked[k]) < within:
+			n += 1
+	return n
 
 
 ## Forgets a page so the next pedia_page() asks for it again at once (a technology's page changes
@@ -2384,9 +2704,48 @@ func set_interrupts(unit: int, interrupts: Array) -> void:
 	Bridge.send({"t": "set_interrupts", "u": unit, "interrupts": interrupts})
 
 
+## Factorio's "Edit interrupt name": renamed for every train (or platform) of the force that has it.
+func rename_interrupt(unit: int, old_name: String, new_name: String) -> void:
+	Bridge.send({"t": "rename_interrupt", "u": unit, "old": old_name, "new": new_name})
+
+
 ## Factorio's "go to": the open train goes to that stop now, as a temporary record.
 func train_go_to_station(unit: int, station: String) -> void:
 	Bridge.send({"t": "train_temp", "u": unit, "station": station})
+
+
+## "Add station": a stop added at the end of the open train's schedule, with a new record's waits.
+func train_add_stop(unit: int, station: String, waits: Array) -> void:
+	Bridge.send({"t": "train_add_stop", "u": unit, "station": station, "waits": waits})
+
+
+## Factorio's add-station (Shift+click on the map or the train's camera): the force's stop within
+## `radius` tiles of `at` (tiles) goes at the end of the open train's schedule. `si`: the map's surface.
+func train_add_stop_at(unit: int, at: Vector2, radius: float, waits: Array, si := 0) -> void:
+	var cmd := {"t": "train_add_stop", "u": unit, "x": roundi(at.x * 256), "y": roundi(at.y * 256),
+		"r": maxi(1, roundi(radius * 256)), "waits": waits}
+	if si > 0:
+		cmd["si"] = si
+	Bridge.send(cmd)
+
+
+## Factorio's add-temporary-station (Ctrl+click on the map or the train's camera): the open train
+## goes to the stop, else the rail, near `at` now ("No rail nearby", "No path to destination").
+func train_temp_at(unit: int, at: Vector2, radius: float, si := 0) -> void:
+	var cmd := {"t": "train_temp", "u": unit, "rail": [roundi(at.x * 256), roundi(at.y * 256)], "r": maxi(1, roundi(radius * 256))}
+	if si > 0:
+		cmd["si"] = si
+	Bridge.send(cmd)
+
+
+## Factorio's "Change station": record i (1-based) of the open train's schedule goes to `station`.
+func set_record_station(unit: int, i: int, station: String) -> void:
+	Bridge.send({"t": "train_station", "u": unit, "i": i, "station": station})
+
+
+## "Add station" opened: asks which stops the open train can get to (`tra`).
+func request_train_access(unit: int) -> void:
+	Bridge.send({"t": "train_access", "u": unit})
 
 
 ## Asks for the trains overview (`trl`); with `show`, the overview window opens too.
@@ -2394,6 +2753,49 @@ func request_trains_overview(show := false) -> void:
 	Bridge.send({"t": "trains_list"})
 	if show:
 		trains_overview_requested.emit()
+
+
+## Asks for the overview's Stations tab (`tsl`, O2).
+func request_stations_overview() -> void:
+	Bridge.send({"t": "stations_list"})
+
+
+## A map shows the open locomotive's train path (O3): asks for it at most once a second.
+func ask_train_path(id: int) -> void:
+	var now := Time.get_ticks_msec()
+	if id <= 0 or now - _train_path_asked < 1000 or not Bridge.world_ready:
+		return
+	_train_path_asked = now
+	Bridge.send({"t": "train_path", "id": id})
+
+
+## The map's hovered train stop (`unit` at `fixed`, 1/256 tile, on the map's surface): the paths of
+## the trains heading there (FFF-403), at most once a second; a new stop at once.
+func ask_stop_paths(unit: int, fixed: Vector2i) -> void:
+	var now := Time.get_ticks_msec()
+	if unit <= 0 or not Bridge.world_ready or (now - _stop_paths_asked < 1000 and unit == _stop_paths_unit):
+		return
+	_stop_paths_asked = now
+	_stop_paths_unit = unit
+	if int(stop_paths.get("u", 0)) != unit:
+		stop_paths = {}
+	var cmd := {"t": "train_path", "u": unit, "x": fixed.x, "y": fixed.y}
+	if map_si > 0:
+		cmd["si"] = map_si
+	Bridge.send(cmd)
+
+
+## The paths to draw on the map's surface now (O3): the open train's (`train_id`, 0 none) and the
+## hovered stop's (`stop_unit`, 0 none), those that came lately.
+func shown_train_paths(train_id: int, stop_unit: int) -> Array:
+	var out: Array = []
+	var now := Time.get_ticks_msec()
+	var si := shown_surface()
+	for got in [train_path if train_id > 0 and int(train_path.get("id", 0)) == train_id else {},
+			stop_paths if stop_unit > 0 and int(stop_paths.get("u", 0)) == stop_unit else {}]:
+		if not got.is_empty() and now - int(got["at"]) <= TRAIN_PATH_KEEP_MSEC and (int(got["si"]) == si or int(got["si"]) == 0 or si == 0):
+			out.append_array(got["paths"])
+	return out
 
 
 ## Renames a train stop ("" keeps the name; `all`: every stop of that name, Ctrl while submitting) and
@@ -2742,6 +3144,14 @@ func add_map_tag(position: Vector2, text: String, icon_type := "", icon_name := 
 
 func remove_map_tag(id: int) -> void:
 	var cmd := {"t": "tag_del", "id": id}
+	if map_si > 0:
+		cmd["si"] = map_si
+	Bridge.send(cmd)
+
+
+## M5: a tag dragged on the map to `position` (tiles), Factorio's move-tag: the same tag there (`tag_move`).
+func move_map_tag(id: int, position: Vector2) -> void:
+	var cmd := {"t": "tag_move", "id": id, "x": roundi(position.x * 256), "y": roundi(position.y * 256)}
 	if map_si > 0:
 		cmd["si"] = map_si
 	Bridge.send(cmd)

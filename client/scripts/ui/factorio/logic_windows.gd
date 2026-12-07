@@ -22,6 +22,7 @@ const TrainWindow := preload("res://scripts/ui/factorio/train_window.gd")
 const ProductionPanels := preload("res://scripts/ui/factorio/production_panels.gd")
 const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## The red bar beside a burner's fuel slot.
 const BURNER_COLOR := Color8(230, 60, 40)
@@ -189,6 +190,7 @@ static func refresh(screen, msg: Dictionary) -> void:
 		for bar in screen.get_meta("burner_bars"):
 			if is_instance_valid(bar):
 				bar.value = int(msg["bu"])
+	TrainWindow.refresh(screen, msg)
 
 
 # --- shared pieces -------------------------------------------------------------------------------
@@ -343,9 +345,52 @@ static func spoil_priority(screen, sp: String) -> Control:
 	return r
 
 
-## Factorio's splitter: "Input priority" and "Output priority", each a checkbox and a Left/Right
-## switch, the filter at the end of the output row.
+## Factorio 2.1's splitter: "Input priority" and "Output priority", each a label and a three-way
+## Left/Right switch whose middle is "none" (LuaEntity splitter_*_priority), the filter at the end
+## of the output row. --splitter-ui=old: a checkbox and a two-way switch each, as before.
 static func splitter(screen, spl: Dictionary) -> Control:
+	if Switches.value("--splitter-ui").to_lower() == "old":
+		return _splitter_old(screen, spl)
+	var box := EntityPanels.column(6)
+	box.name = "SplitterSettings"
+	for side in [["i", "Input priority"], ["o", "Output priority"]]:
+		var key: String = side[0]
+		var current := str(spl.get(key, "none"))
+		if not (current in ["left", "none", "right"]):
+			current = "none"
+		var r := EntityPanels.row(12)
+		var l := Kit.label(str(side[1]))
+		l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		l.custom_minimum_size.x = Kit.px(150)
+		r.add_child(l)
+		var sw := LogicKit.switch("Left", "Right", current)
+		sw.allow_none = true
+		sw.name = "Priority_" + key
+		var send := func(v: String) -> void:
+			if key == "i":
+				screen.model.set_splitter(screen.unit, v)
+			else:
+				screen.model.set_splitter(screen.unit, "", v)
+		sw.switched.connect(send)
+		r.add_child(sw)
+		if key == "o":
+			var f := EntityPanels.row(8)
+			var fl := Kit.label("Filter")
+			fl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+			f.add_child(fl)
+			var set_filter := func(_type: String, item: String) -> void:
+				# A filter needs an output side to send it to: Factorio sets left when none is set.
+				var out := "" if sw.state != "none" or item == "" else "left"
+				screen.model.set_splitter(screen.unit, "", out, item)
+			f.add_child(EntityPanels.choose_slot(screen, str(spl.get("f", "")), ["item"], set_filter, "Filter"))
+			_right(r, f)
+		box.add_child(r)
+		if key == "i":
+			box.add_child(LogicKit.line())
+	return box
+
+
+static func _splitter_old(screen, spl: Dictionary) -> Control:
 	var box := EntityPanels.column(6)
 	box.name = "SplitterSettings"
 	for side in [["i", "Input priority"], ["o", "Output priority"]]:

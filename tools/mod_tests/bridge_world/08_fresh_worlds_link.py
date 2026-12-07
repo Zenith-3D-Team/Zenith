@@ -74,6 +74,19 @@ g.storage.f3d.pl_sig = None
 tick(60)
 pl = of_type(take(), "pl")
 check(pl and pl[-1]["me"] == 3 and pl[-1]["u"] == own_unit, f"L13: the players list says the client plays that player: {pl[-1:]}")
+# M2: the map and minimap draw the other connected players where they are (plp), not the client's own.
+g.storage.f3d.plp_sig = None
+stranger_char.teleport(lua.table_from({"x": 30.25, "y": -8.5}))
+tick(60)
+plp = of_type(take(), "plp")
+check(plp and plp[-1]["si"] == 1 and [r[:3] for r in plp[-1]["l"]] == [[2, 30 * 256 + 64, -8 * 256 - 128]],
+      f"plp: the stranger's position on the shown surface, without the client's own player: {plp[-1:]}")
+tick(60)
+check(not of_type(take(), "plp"), "plp: nobody moved, nothing is sent again")
+stranger_char.teleport(lua.table_from({"x": 40.25, "y": -8.5}))
+tick(60)
+plp = of_type(take(), "plp")
+check(plp and plp[-1]["l"][0][1] == 40 * 256 + 64, f"plp: sent again once they move: {plp[-1:]}")
 send(zen_hello)
 tick(1)
 take()

@@ -27,12 +27,15 @@ const float RAY_SOUTH = 0.9;
 varying float level;  // as decorative_flat.gdshader: fades out on steep ground
 varying float rise;  // 0 at the ground, 1 at the top
 varying float grow;
+varying float v_wilt;
 varying vec2 ground_at;
 
 void vertex() {
 	vec2 at = MODEL_MATRIX[3].xz;
 	ground_at = at;
 	grow = grass_grow(at);
+	v_wilt = foliage_wilt_at(at);
+	float w = clamp(v_wilt, 0.0, 1.0);
 	level = 1.0;
 	rise = 0.0;
 	if (grow <= 0.0) {
@@ -48,7 +51,8 @@ void vertex() {
 			mesh_uv = mix(root * (1.0 - ring), root + (1.0 - root) * ring, side);
 			VERTEX.xz = mesh_uv - 0.5;
 			float r = max(ring.x, ring.y);
-			rise = smoothstep(0.0, 0.5, r) * (1.0 - 0.3 * smoothstep(0.5, 1.0, r));
+			float droop = mix(0.3, 0.90, w);
+			rise = smoothstep(0.0, 0.5, r) * (1.0 - droop * smoothstep(mix(0.5, 0.35, w), 1.0, r));
 		}
 		UV = vec2(INSTANCE_CUSTOM.x + mesh_uv.x * INSTANCE_CUSTOM.y, mesh_uv.y * INSTANCE_CUSTOM.z);
 		if (!tuft) {
@@ -59,17 +63,17 @@ void vertex() {
 		// Grid points aren't all the same height, so no two clumps are the same shape.
 		float lump = fract(sin(dot(mesh_uv * 13.0 + at, vec2(12.9898, 78.233))) * 43758.5453);
 		rise *= 0.75 + 0.5 * lump;
-		float h = height * rise * grow;
+		float h = height * rise * grow * mix(1.0, 0.34, w);
 		vec2 size = vec2(MODEL_MATRIX[0].x, MODEL_MATRIX[2].z);
 		vec2 sway = vec2(0.0);
 		if (f3d_grass_wind > 0.01) {
-			float w = clamp(f3d_grass_wind, 0.0, 3.0);
+			float ww = clamp(f3d_grass_wind, 0.0, 3.0);
 			float t = TIME * 1.6 + at.x * 0.35 + at.y * 0.21 + mesh_uv.x * 1.3;
-			float gust = max(w - 1.0, 0.0) * 0.28 * sin(t * 2.1 + at.x * 0.12 - at.y * 0.09);
-			sway = (vec2(sin(t), sin(t * 0.73 + 1.7)) * w + vec2(gust, gust * 0.6)) * (0.07 * h * rise);
+			float gust = max(ww - 1.0, 0.0) * 0.28 * sin(t * 2.1 + at.x * 0.12 - at.y * 0.09);
+			sway = (vec2(sin(t), sin(t * 0.73 + 1.7)) * ww + vec2(gust, gust * 0.6)) * (0.07 * h * rise) * mix(1.0, 0.22, w);
 		}
-		VERTEX.x += sway.x / size.x;
-		VERTEX.z += (h * RAY_SOUTH + sway.y) / size.y;
+		VERTEX.x += (sway.x + (lump - 0.5) * 0.24 * w * rise) / size.x;
+		VERTEX.z += (h * RAY_SOUTH + sway.y + (fract(lump * 7.3) - 0.5) * 0.24 * w * rise) / size.y;
 		VERTEX.y += h + 0.004;
 		level = ground_n((MODEL_MATRIX * vec4(VERTEX, 1.0)).xz).y;
 		ground_at = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xz;
@@ -81,9 +85,9 @@ void fragment() {
 	vec4 c = texture(atlas, UV);
 	// The pictures' baked shadows are pure black and part see-through; they stay on the ground with
 	// the flat picture. The plant itself is never that dark.
-	float blade = c.a * smoothstep(0.002, 0.016, max(c.r, max(c.g, c.b)));
+	float blade = c.a * smoothstep(0.002, 0.016, max(c.r, max(c.g, c.b))) * mix(1.0, 0.78, clamp(v_wilt, 0.0, 1.0));
 	// Darker at the root, a little lighter at the tips: the height reads from any angle.
-	ALBEDO = c.rgb * mix(1.0, mix(0.7, 1.12, clamp(rise, 0.0, 1.0)), grow);
+	ALBEDO = wilt_plant_albedo(c.rgb * mix(1.0, mix(0.7, 1.12, clamp(rise, 0.0, 1.0)), grow), v_wilt, ground_at);
 	EMISSION = lamp_light_emission(ALBEDO, ground_at, rise * height, 0.85);
 	// Lit as the flat picture, from straight up, on whichever side the view sees.
 	NORMAL = normalize((VIEW_MATRIX * vec4(0.0, 1.0, 0.0, 0.0)).xyz);

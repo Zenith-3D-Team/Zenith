@@ -19,6 +19,7 @@ extends RefCounted
 
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const LayeredStyle := preload("res://scripts/ui/factorio/layered_style.gd")
+const UiSkins := preload("res://scripts/ui/factorio/ui_skins.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const Switches := preload("res://scripts/switches.gd")
@@ -68,6 +69,10 @@ const FLAT := {
 	"quickbar_inner": [Color8(31, 30, 31), Color8(15, 14, 15), 1, 0],
 	"draggable": [Color8(55, 53, 52), Color8(30, 28, 27), 1, 0],
 	"temporary_station": [Color8(60, 90, 130), Color8(25, 24, 25), 1, 0],
+	"fulfilled_condition": [Color8(0, 199, 88), Color8(10, 70, 30), 1, 0],
+	"partially_fulfilled_condition": [Color8(220, 146, 32), Color8(90, 55, 10), 1, 0],
+	"fulfilled_draggable": [Color8(40, 170, 80), Color8(10, 70, 30), 1, 0],
+	"fulfilled_delete": [Color8(0, 199, 88), Color8(10, 70, 30), 1, 2],
 	"dark_button": [Color8(45, 44, 45), Color8(20, 20, 20), 1, 2],
 	"dark_button_hover": [Color8(255, 175, 0), Color8(20, 20, 20), 1, 2],
 	"dark_button_pressed": [Color8(230, 140, 0), Color8(20, 20, 20), 1, 2],
@@ -202,7 +207,10 @@ const BORDER := {
 
 static var scale := 1.0
 static var _scale_set := false
-static var _styles := {}  # name -> StyleBox
+static var _skin := "factorio"
+static var _styles := {}  # key -> LayeredStyle
+static var _style_sources := {}  # key -> ["style", name] or ["bar", color]
+static var _skin_listeners: Array[Callable] = []
 static var _theme: Theme = null
 static var _fallback_fonts := {}
 static var _swatches := {}  # item -> ImageTexture, for items without an icon
@@ -213,6 +221,9 @@ static var _icon_waiting: Array = []
 ## `--icons-later=off`: icon_into() reads an icon that isn't cached yet at once, on the main thread, as
 ## the hover panel always did (13-15 ms frames as the camera swept new kinds under a still cursor).
 static var icons_later := Switches.on("--icons-later")
+## `--shift-wheel-hscroll=off`: the leak fix for Shift+wheel is off (before: at the end of a sideways-scrolling
+## pane the event fell through to the world, zooming the camera, and a ModelPreview ate it).
+static var shift_wheel_hscroll := Switches.on("--shift-wheel-hscroll")
 const ICON_META := &"kit_icon"
 
 
@@ -242,7 +253,52 @@ static func pxv(x: float, y: float) -> Vector2:
 
 
 static func uses_atlas() -> bool:
-	return GuiAssets.available()
+	return not UiSkins.is_custom(_skin) and GuiAssets.available()
+
+
+static func skin() -> String:
+	return _skin
+
+
+static func uses_custom_skin() -> bool:
+	return UiSkins.is_custom(_skin)
+
+
+static func listen_skin(cb: Callable) -> void:
+	if cb.is_valid() and not _skin_listeners.has(cb):
+		_skin_listeners.append(cb)
+
+
+static func unlisten_skin(cb: Callable) -> void:
+	_skin_listeners.erase(cb)
+
+
+## Switches the UI skin in place: rebuilds all cached LayeredStyle wrappers, updates `_theme`,
+## and notifies listeners (MenuKit, FactorioUI, Settings).
+static func set_skin(skin_id: String) -> void:
+	var target := skin_id.strip_edges().to_lower()
+	if target == "" or not UiSkins.is_custom(target):
+		target = "factorio"
+	if target == _skin:
+		return
+	_skin = target
+	for key: String in _style_sources:
+		var src: Array = _style_sources[key]
+		var box := _styles.get(key) as LayeredStyle
+		if box == null:
+			continue
+		if str(src[0]) == "bar":
+			box.layers = _bar_layers(src[1] as Color)
+		else:
+			box.layers = _style_layers(str(src[1]))
+		box.emit_changed()
+	if _theme != null:
+		_populate_theme(_theme)
+	for cb: Callable in _skin_listeners.duplicate():
+		if cb.is_valid():
+			cb.call(_skin)
+		else:
+			_skin_listeners.erase(cb)
 
 
 ## "regular", "semibold" or "bold": Titillium from the install, or Godot's font made bolder.
@@ -378,6 +434,14 @@ static func _layers(name: String) -> Array:
 			return [_glow(DIRT_FILLER_COLOR), {"parts": {"t": [192, 8, 8, 7], "c": [200, 8, 8, 8], "b": [208, 8, 8, 8]}, "tile": true}]
 		"temporary_station":  # train_schedule_temporary_station_frame
 			return [_glow(SHADOW_COLOR), _base(446, 86)]
+		"fulfilled_condition":  # train_schedule_fullfilled_condition_frame
+			return [_glow(SHADOW_COLOR), _base(412, 86)]
+		"partially_fulfilled_condition":  # train_schedule_partially_fullfilled_condition_frame (partially_fulfilled_gui(0, 8))
+			return [_glow(SHADOW_COLOR), _base(561, 844)]
+		"fulfilled_draggable":  # fulfilled_draggable_space_in_train_schedule
+			return [_glow(DIRT_FILLER_COLOR), {"parts": {"t": [412, 78, 8, 7], "c": [420, 78, 8, 8], "b": [428, 78, 8, 8]}, "tile": true}]
+		"fulfilled_delete":  # train_schedule_fulfilled_delete_button
+			return [{"at": [429, 86], "corner": 8, "outer": true}, _base(412, 86)]
 		"dark_button":  # dark_button, train_schedule_delete_button
 			return [{"at": [395, 86], "corner": 8, "outer": true}, _base(68, 0)]
 		"dark_button_hover":
@@ -529,52 +593,73 @@ static func _layers(name: String) -> Array:
 
 # --- style boxes -----------------------------------------------------------------------------
 
+static func _style_layers(name: String) -> Array[StyleBox]:
+	if UiSkins.is_custom(_skin):
+		return UiSkins.style_layers(_skin, name, scale)
+	var out: Array[StyleBox] = []
+	if GuiAssets.available():
+		for spec in _layers(name):
+			var layer := _bake(spec)
+			if layer != null:
+				out.append(layer)
+	else:
+		out.append(_flat(name))
+	return out
+
+
+static func _bar_layers(color: Color) -> Array[StyleBox]:
+	if UiSkins.is_custom(_skin):
+		return UiSkins.bar_layers(_skin, color, scale)
+	var out: Array[StyleBox] = []
+	if GuiAssets.available():
+		var spec := _base(313, 48)
+		spec["tint"] = color
+		var layer := _bake(spec)
+		if layer != null:
+			out.append(layer)
+	else:
+		var flat: StyleBoxFlat = _flat("progress_bar")
+		flat.bg_color = color
+		out.append(flat)
+	return out
+
+
+static func _apply_margins(box: StyleBox, l: float, t: float, r: float, b: float) -> void:
+	box.content_margin_left = px(l)
+	box.content_margin_top = px(t)
+	box.content_margin_right = px(r)
+	box.content_margin_bottom = px(b)
+
+
 ## The named style as a StyleBox (cached). Its content margins are Factorio's padding.
 static func style(name: String) -> StyleBox:
 	if _styles.has(name):
 		return _styles[name]
-	var box: StyleBox
-	if uses_atlas():
-		var layered := LayeredStyle.new()
-		for spec in _layers(name):
-			var layer := _bake(spec)
-			if layer != null:
-				layered.layers.append(layer)
-		box = layered
-	else:
-		box = _flat(name)
+	var layered := LayeredStyle.new()
+	layered.layers = _style_layers(name)
 	var base_name := name
 	for suffix in ["_hover", "_pressed", "_disabled", "_selected"]:
 		base_name = base_name.trim_suffix(suffix)
 	var pad: Array = PADDING.get(base_name, [0, 0, 0, 0])
 	var edge: Array = BORDER.get(base_name, [0, 0, 0, 0])
-	box.content_margin_left = px(pad[0] + edge[0])
-	box.content_margin_top = px(pad[1] + edge[1])
-	box.content_margin_right = px(pad[2] + edge[2])
-	box.content_margin_bottom = px(pad[3] + edge[3])
-	_styles[name] = box
-	return box
+	_apply_margins(layered, float(pad[0] + edge[0]), float(pad[1] + edge[1]), float(pad[2] + edge[2]), float(pad[3] + edge[3]))
+	_styles[name] = layered
+	_style_sources[name] = ["style", name]
+	return layered
 
 
-## The named style with other content margins (GUI pixels: left, top, right, bottom). A copy that
-## shares the layers: duplicate() doesn't copy LayeredStyle's layers.
+## The named style with other content margins (GUI pixels: left, top, right, bottom). Wrapped in its
+## own LayeredStyle registered in `_style_sources` so live skin switches refresh it too.
 static func style_with_margins(name: String, l: float, t: float, r: float, b: float) -> StyleBox:
 	var key := "%s@%s,%s,%s,%s" % [name, l, t, r, b]
 	if _styles.has(key):
 		return _styles[key]
-	var source := style(name)
-	var box: StyleBox
-	if source.get_script() == LayeredStyle:
-		box = LayeredStyle.new()
-		box.layers = source.layers
-	else:
-		box = source.duplicate()
-	box.content_margin_left = px(l)
-	box.content_margin_top = px(t)
-	box.content_margin_right = px(r)
-	box.content_margin_bottom = px(b)
-	_styles[key] = box
-	return box
+	var layered := LayeredStyle.new()
+	layered.layers = (style(name) as LayeredStyle).layers
+	_apply_margins(layered, l, t, r, b)
+	_styles[key] = layered
+	_style_sources[key] = ["style", name]
+	return layered
 
 
 ## The progress bar's fill, tinted.
@@ -582,19 +667,11 @@ static func bar_style(color: Color) -> StyleBox:
 	var key := "progress_bar:" + color.to_html()
 	if _styles.has(key):
 		return _styles[key]
-	var box: StyleBox
-	if uses_atlas():
-		var spec := _base(313, 48)
-		spec["tint"] = color
-		var layered := LayeredStyle.new()
-		layered.layers.append(_bake(spec))
-		box = layered
-	else:
-		var flat: StyleBoxFlat = _flat("progress_bar")
-		flat.bg_color = color
-		box = flat
-	_styles[key] = box
-	return box
+	var layered := LayeredStyle.new()
+	layered.layers = _bar_layers(color)
+	_styles[key] = layered
+	_style_sources[key] = ["bar", color]
+	return layered
 
 
 static func _flat(name: String) -> StyleBoxFlat:
@@ -726,23 +803,37 @@ static func _scaled_middle(v: int, f: float) -> int:
 ##            FPageButton (slot_sized_button) and its FBlue/FRed/FGreenPageButton, FToolSlot (weapons)
 ##   labels: FCaption (frame title), FHeading (bold), FTooltipTitleLabel, FGameLabel (outlined)
 static func theme() -> Theme:
-	if _theme != null:
-		return _theme
-	var t := Theme.new()
+	if _theme == null:
+		_theme = Theme.new()
+		_populate_theme(_theme)
+	return _theme
+
+
+static func _populate_theme(t: Theme) -> void:
+	t.clear()
+	var custom := UiSkins.is_custom(_skin)
+	var sc: Dictionary = UiSkins.colors(_skin) if custom else {}
+	var text_col: Color = sc["text"] if custom else WHITE
+	var caption_col: Color = sc["caption"] if custom else CAPTION
+	var btn_text_col: Color = sc["button_text"] if custom else BLACK
+	var btn_bold_col: Color = sc["button_text"] if custom else BUTTON_BOLD_TEXT
+	var tip_title_col: Color = sc["tooltip_title_text"] if custom else BLACK
+	var disabled_col: Color = sc["disabled_text"] if custom else DISABLED_TEXT
+
 	t.default_font = font("regular")
 	t.default_font_size = px(14)
 
-	t.set_color("font_color", "Label", WHITE)
+	t.set_color("font_color", "Label", text_col)
 	_variation(t, "FCaption", "Label")
 	t.set_font("font", "FCaption", font("bold"))
 	t.set_font_size("font_size", "FCaption", px(18))
-	t.set_color("font_color", "FCaption", CAPTION)
+	t.set_color("font_color", "FCaption", caption_col)
 	_variation(t, "FHeading", "Label")
 	t.set_font("font", "FHeading", font("bold"))
-	t.set_color("font_color", "FHeading", CAPTION)
+	t.set_color("font_color", "FHeading", caption_col)
 	_variation(t, "FTooltipTitleLabel", "Label")
 	t.set_font("font", "FTooltipTitleLabel", font("bold"))
-	t.set_color("font_color", "FTooltipTitleLabel", BLACK)
+	t.set_color("font_color", "FTooltipTitleLabel", tip_title_col)
 	_variation(t, "FGameLabel", "Label")  # default-game: 18 with a border
 	t.set_font_size("font_size", "FGameLabel", px(18))
 	t.set_color("font_outline_color", "FGameLabel", BLACK)
@@ -755,8 +846,8 @@ static func theme() -> Theme:
 	_buttons(t, "Button", "button")
 	t.set_font("font", "Button", font("semibold"))
 	for c in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color"]:
-		t.set_color(c, "Button", BLACK)
-	t.set_color("font_disabled_color", "Button", DISABLED_TEXT)
+		t.set_color(c, "Button", btn_text_col)
+	t.set_color("font_disabled_color", "Button", disabled_col)
 	t.set_constant("h_separation", "Button", px(4))
 	for v in ["FGreenButton:green_button", "FRedButton:red_button", "FFrameAction:frame_action", "FDarkButton:dark_button",
 			"FSlot:slot", "FSlotButton:slot_button", "FRedSlotButton:red_slot_button", "FTab:tab",
@@ -765,6 +856,16 @@ static func theme() -> Theme:
 		var type_name: String = v.get_slice(":", 0)
 		_variation(t, type_name, "Button")
 		_buttons(t, type_name, v.get_slice(":", 1))
+	# Dark-surface buttons keep light label contrast until hovered/pressed in custom skins
+	if custom:
+		for dark_t in ["FDarkButton", "FFrameAction", "FSideButton"]:
+			t.set_color("font_color", dark_t, text_col)
+			t.set_color("font_focus_color", dark_t, text_col)
+		t.set_color("font_color", "FTab", text_col)
+		t.set_color("font_focus_color", "FTab", text_col)
+		t.set_color("font_pressed_color", "FTab", text_col)
+		t.set_color("font_hover_pressed_color", "FTab", text_col)
+		t.set_color("font_hover_color", "FTab", btn_text_col)
 	# quick_bar_page_button: default-bold in button_hovered_font_color; toggled is the clicked look
 	# (a shortcut that is on, like Alt-mode).
 	for v in ["FPageButton:page_button", "FBluePageButton:blue_page_button", "FRedPageButton:red_page_button",
@@ -780,7 +881,7 @@ static func theme() -> Theme:
 		t.set_font("font", type_name, font("bold"))
 		t.set_font_size("font_size", type_name, px(18))
 		for c in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color"]:
-			t.set_color(c, type_name, BUTTON_BOLD_TEXT)
+			t.set_color(c, type_name, btn_bold_col)
 	_variation(t, "FQueueSlot", "Button")
 	t.set_stylebox("normal", "FQueueSlot", style("queue_slot"))
 	t.set_stylebox("hover", "FQueueSlot", style("queue_slot_hover"))
@@ -817,7 +918,7 @@ static func theme() -> Theme:
 	for v in ["FFrame:frame", "FFrameLeft:frame_left", "FFrameRight:frame_right", "FFrameMiddle:frame_middle", "FSlotWindow:slot_window",
 			"FDeepFrame:deep", "FShallowFrame:shallow", "FTabPane:tab_pane", "FSubheader:subheader",
 			"FTooltip:tooltip", "FTooltipTitle:tooltip_title", "FQuickbarInner:quickbar_inner", "FDraggable:draggable",
-			"FTemporaryStation:temporary_station",
+			"FTemporaryStation:temporary_station", "FFulfilledCondition:fulfilled_condition", "FFulfilledDraggable:fulfilled_draggable",
 			"FResearchInactive:research_inactive", "FResearchActive:research_active"]:
 		var type_name: String = v.get_slice(":", 0)
 		_variation(t, type_name, "PanelContainer")
@@ -828,13 +929,13 @@ static func theme() -> Theme:
 
 	# Every tooltip popup gets Factorio's tooltip frame: plain ones (tooltip_text) and tooltip()'s.
 	t.set_stylebox("panel", "TooltipPanel", style("tooltip"))
-	t.set_color("font_color", "TooltipLabel", WHITE)
+	t.set_color("font_color", "TooltipLabel", text_col)
 	t.set_font("font", "TooltipLabel", font("regular"))
 	t.set_font_size("font_size", "TooltipLabel", px(14))
 
 	t.set_stylebox("background", "ProgressBar", style("progress_bg"))
 	t.set_stylebox("fill", "ProgressBar", bar_style(BAR_GREEN))
-	t.set_color("font_color", "ProgressBar", WHITE)
+	t.set_color("font_color", "ProgressBar", text_col)
 
 	var scroll := style("scroll_bg").duplicate() as StyleBox
 	scroll.content_margin_left = px(6)
@@ -846,8 +947,6 @@ static func theme() -> Theme:
 	t.set_stylebox("grabber_pressed", "VScrollBar", style("thumb_pressed"))
 	t.set_stylebox("panel", "ScrollContainer", StyleBoxEmpty.new())
 	t.set_stylebox("focus", "ScrollContainer", StyleBoxEmpty.new())
-	_theme = t
-	return t
 
 
 static func _variation(t: Theme, type_name: String, base: String) -> void:
@@ -984,6 +1083,37 @@ static func deep_scroll(min_size: Vector2) -> Array:
 	scroll.custom_minimum_size = min_size
 	frame.add_child(scroll)
 	return [frame, scroll]
+
+
+## Nearest visible ancestor (or self) ScrollContainer that can scroll horizontally.
+static func hscroll_for(control: Node) -> ScrollContainer:
+	var cur: Node = control
+	while cur != null:
+		if cur is ScrollContainer:
+			var sc := cur as ScrollContainer
+			if sc.is_visible_in_tree() and sc.horizontal_scroll_mode != ScrollContainer.SCROLL_MODE_DISABLED:
+				var hbar: HScrollBar = sc.get_h_scroll_bar()
+				if hbar != null and hbar.max_value > hbar.page + 0.5:
+					return sc
+		cur = cur.get_parent()
+	return null
+
+
+## Whether a Shift+wheel notch over `control` is only a leak to swallow: it lies in a pane that scrolls sideways,
+## and no vertical-only pane between them still has room to scroll the way the notch goes (that one takes it).
+static func shift_wheel_leaks(control: Node, up: bool) -> bool:
+	var target := hscroll_for(control)
+	if target == null:
+		return false
+	var cur: Node = control
+	while cur != null and cur != target:
+		var sc := cur as ScrollContainer
+		if sc != null and sc.horizontal_scroll_mode == ScrollContainer.SCROLL_MODE_DISABLED 				and sc.vertical_scroll_mode != ScrollContainer.SCROLL_MODE_DISABLED:
+			var v: VScrollBar = sc.get_v_scroll_bar()
+			if v != null and ((up and v.value > 0.5) or (not up and v.value < v.max_value - v.page - 0.5)):
+				return false
+		cur = cur.get_parent()
+	return true
 
 
 ## An empty cell of a slot grid: the recess of deep_slot_background_tiling (a 32x32 tile in the

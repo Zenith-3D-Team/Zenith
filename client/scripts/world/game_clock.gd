@@ -11,8 +11,11 @@ const MomentHold := preload("res://scripts/world/moment_hold.gd")
 ## How many sends behind the newest message things are drawn, so there are positions either side.
 const DELAY_SENDS := 2.0
 const RATE_WINDOW := 0.5  # seconds of arrivals per rate measurement
+const RATE_WINDOW_SMOOTH := 1.0
 const RATE_MIN := 6.0
 const RATE_MAX := 600.0
+## --belt-clock-smooth=off: disable smoothed rate measurement & gentle steering.
+static var smooth_rate := true
 ## The longest gap a message's `p` may set (the mod's slowest movers are 16 ticks apart).
 const GAP_MAX := 120.0
 
@@ -61,14 +64,27 @@ func heard(k: float, period := 0.0) -> void:
 		_anchor_k = k
 		_anchor_t = now
 		return
+	_measure_rate(k, now)
+
+
+func _measure_rate(k: float, now: float) -> void:
 	var span := now - _anchor_t
 	if span > 2.0:
 		_anchor_k = k  # paused or stalled: don't count the wait as a slow game
 		_anchor_t = now
-	elif span >= RATE_WINDOW:
+		return
+	var win := RATE_WINDOW_SMOOTH if smooth_rate else RATE_WINDOW
+	if span >= win:
 		var measured := (k - _anchor_k) / span
-		# The first measurement is taken as it is; after that they're smoothed.
-		rate = clampf(measured if not _measured else lerpf(rate, measured, 0.3), RATE_MIN, RATE_MAX)
+		if smooth_rate and _measured:
+			measured = clampf(measured, rate * 0.75, rate * 1.33)
+			rate = clampf(lerpf(rate, measured, 0.15), RATE_MIN, RATE_MAX)
+		elif smooth_rate:
+			# Guard against startup packet bursts latching rate above 60 UPS on tick 1.
+			rate = clampf(measured, 15.0, 66.0)
+		else:
+			# The first measurement is taken as it is; after that they're smoothed.
+			rate = clampf(measured if not _measured else lerpf(rate, measured, 0.3), RATE_MIN, RATE_MAX)
 		_measured = true
 		_anchor_k = k
 		_anchor_t = now
@@ -94,16 +110,7 @@ func tick_heard(k: float) -> void:
 		_anchor_k = k
 		_anchor_t = now
 		return
-	var span := now - _anchor_t
-	if span > 2.0:
-		_anchor_k = k
-		_anchor_t = now
-	elif span >= RATE_WINDOW:
-		var measured := (k - _anchor_k) / span
-		rate = clampf(measured if not _measured else lerpf(rate, measured, 0.3), RATE_MIN, RATE_MAX)
-		_measured = true
-		_anchor_k = k
-		_anchor_t = now
+	_measure_rate(k, now)
 
 
 ## The gap the clock's `gap` eases to (advance): what the messages' `p` asks for, else the gap itself.
@@ -127,7 +134,8 @@ func advance(delta: float) -> float:
 	# Steered gently towards where the game is now (the newest message, run on at the measured
 	# rate), so a rate a little off doesn't pile the clock up against its limit and step it.
 	var expected := newest + (_now - _newest_t) * rate
-	tick += delta * rate + (expected - tick) * minf(1.0, delta * 2.0)
+	var steer := 0.75 if smooth_rate else 2.0
+	tick += delta * rate + (expected - tick) * minf(1.0, delta * steer)
 	# Never far past the newest message (a paused or stalled game).
 	tick = minf(tick, newest + gap * DELAY_SENDS)
 	return tick - gap * DELAY_SENDS

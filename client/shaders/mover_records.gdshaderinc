@@ -54,6 +54,7 @@ struct MoverState {
 	float average; // tiles a second from A to where it is drawn (a few ticks: its speed, smoothed)
 	float still;   // seconds since it stopped at its last position (0 while it moves)
 	float since;   // seconds since the record was written
+	float grip_since;  // seconds since cargo/grip state changed
 	float flags;
 	vec4 carried;  // texel 4
 	vec4 kind;     // texel 5
@@ -100,6 +101,7 @@ MoverState mover_state(int slot) {
 		vec4 r5 = s.kind;
 		float drawn = now;
 		float since = max(now - r3.w, 0.0) / rate;
+		s.grip_since = since;
 		vec2 at = r0.xy;
 		float speed_tpt = 0.0;
 		float still_ticks = 0.0;
@@ -130,6 +132,8 @@ MoverState mover_state(int slot) {
 			bool has_c = mover_flag(s.flags, 8.0);
 			bool want_c = mover_flag(s.flags, 256.0);
 			if (has_c != want_c) {
+				s.carried.w = has_c ? 1.0 : 0.0;
+				s.grip_since = since2;
 				s.flags += want_c ? 8.0 : -8.0;
 			}
 		} else {
@@ -138,12 +142,14 @@ MoverState mover_state(int slot) {
 			float end_t = max(r2.y, r2.z);
 			still_ticks = max(drawn - end_t, 0.0) + r6.y;
 			if (had_leg2) {
+				float since2 = max(now - max(r3.w, r2.y), 0.0) / rate;
 				bool has_c = mover_flag(s.flags, 8.0);
 				bool want_c = mover_flag(s.flags, 256.0);
 				if (has_c != want_c) {
+					s.carried.w = has_c ? 1.0 : 0.0;
+					s.grip_since = since2;
 					s.flags += want_c ? 8.0 : -8.0;
 				}
-				float since2 = max(now - max(r3.w, r2.y), 0.0) / rate;
 				float d2 = mod(r3.z - r4.y + 3.14159265, 6.2831853) - 3.14159265;
 				yaw = r4.y + d2 * exp(-MOVER_TURN_RATE * since2);
 			} else {
@@ -214,6 +220,7 @@ MoverState mover_state(int slot) {
 	s.average = drawn > t[0] ? walked / max(drawn - t[0], 0.5) * pace * rate : 0.0;
 	s.still = still / rate;
 	s.since = max(now - r3.w, 0.0) / rate;
+	s.grip_since = s.since;
 	float d = s.carried.x - s.carried.y;
 	d = mod(d + 3.14159265, 6.2831853) - 3.14159265;
 	s.yaw = s.carried.y + d * exp(-MOVER_TURN_RATE * s.since);
@@ -231,4 +238,62 @@ void mover_place(inout vec3 v, inout vec3 n, MoverState s, vec3 origin) {
 		v = vec3(c * v.x + si * v.z, v.y, -si * v.x + c * v.z) + s.pos - origin;
 	}
 	n = vec3(c * n.x + si * n.z, n.y, -si * n.x + c * n.z);
+}
+
+// Local placement + robot motion for items held by worker robots (`belt_base == -3` in item shaders).
+// INSTANCE_CUSTOM.x = mover record slot; INSTANCE_CUSTOM.zw pack grip_y, grip_z, pivot_y, scale, kind.
+void robot_item_place(inout vec3 v, inout vec3 n, inout vec3 t, inout vec3 b, vec4 custom, out bool hide) {
+	int slot = int(floor(custom.x + 0.5));
+	if (slot == -2) {
+		hide = false;
+		return;
+	}
+	if (slot < 0) {
+		hide = true;
+		return;
+	}
+	MoverState ms = mover_state(slot);
+	// Hide immediately when record is hidden, or when a simulated robot drops its cargo before `rc` arrives.
+	if (mover_flag(ms.flags, 2.0) || (mover_flag(ms.flags, 32.0) && !mover_flag(ms.flags, 8.0))) {
+		hide = true;
+		return;
+	}
+	hide = false;
+	float p_yz = floor(custom.z + 0.5);
+	float qi_y = floor(p_yz / 2048.0);
+	float qi_z = p_yz - qi_y * 2048.0;
+	float grip_y = qi_y / 256.0 - 2.0;
+	float grip_z = qi_z / 256.0 - 2.0;
+
+	float p_kp = floor(custom.w + 0.5);
+	float is_con = floor(p_kp / 2097152.0);
+	float rem = p_kp - is_con * 2097152.0;
+	float qi_piv = floor(rem / 2048.0);
+	float qi_scale = rem - qi_piv * 2048.0;
+	float pivot_y = qi_piv / 256.0 - 1.0;
+	float item_scale = max(qi_scale / 512.0, 0.01);
+
+	float amount = mover_toward(ms.carried.z, clamp(ms.speed / 2.5, 0.0, 1.0), 3.0 * ms.since);
+	bool working = mover_flag(ms.flags, 4.0) && (!mover_flag(ms.flags, 32.0) || mover_flag(ms.flags, 64.0)) && ms.still > 0.3;
+	float reach;
+	if (working) {
+		float began = max(ms.since - (ms.still - 0.3), 0.0);
+		reach = mover_toward(mover_toward(ms.carried.w, 0.0, 3.0 * began), 0.6, 3.0 * (ms.since - began));
+	} else {
+		reach = mover_toward(ms.carried.w, 0.0, 3.0 * ms.since);
+	}
+	float bob = 0.035 * sin(f3d_mover_clock.w * 0.7 * 6.2831853 + ms.kind.x);
+	float angle = is_con > 0.5 ? reach : (-0.5 * amount);
+
+	v *= item_scale;
+	vec3 rel = vec3(v.x, v.y + grip_y - pivot_y, v.z + grip_z);
+	if (abs(angle) > 1e-4) {
+		float ca = cos(angle);
+		float sa = sin(angle);
+		rel = vec3(rel.x, rel.y * ca - rel.z * sa, rel.y * sa + rel.z * ca);
+		n = vec3(n.x, n.y * ca - n.z * sa, n.y * sa + n.z * ca);
+		t = vec3(t.x, t.y * ca - t.z * sa, t.y * sa + t.z * ca);
+		b = vec3(b.x, b.y * ca - b.z * sa, b.y * sa + b.z * ca);
+	}
+	v = vec3(rel.x, rel.y + pivot_y + bob, rel.z);
 }

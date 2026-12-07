@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The bridge and its messages</title>
+<meta name="zenith-doc" content="group=Overview; order=2; summary=Every message the bridge sends by purpose, JSON vs binary, rate levels and what is polled or evented, with a tick timeline.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+.controls button{min-height:36px;min-width:44px}
+.controls button.sel{border-color:var(--accent);border-width:3px;background:var(--code)}
+.fig svg.wide{min-width:780px;max-width:none}
+.b rect{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.b text{fill:var(--fg);font-size:12px;text-anchor:middle}.b text.h{font-weight:700;font-size:14px}
+.ln{stroke:var(--muted);stroke-width:2;fill:none}.ln.dash{stroke-dasharray:5 4}text.s{fill:var(--muted);font-size:12px;text-anchor:middle}
+#cv{width:100%;height:auto}
+td.cur,th.cur{background:var(--code);font-weight:700}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:baseline}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style>
+</head>
+<body>
+<main>
+<h1>The bridge and its messages</h1>
+<p class="lead">The bridge is the Lua mod that turns Factorio's state into messages for the client, and the client's requests into game actions.</p>
+
+<h2>What it does and why</h2>
+<p>Every tick the bridge serves each connected client a list of <strong>41 steps</strong> (<code>STEPS</code> in <code>control.lua</code>) inside a small work budget. Some steps <em>poll</em> the game every N ticks (machines working or not, fluids, movers); others fire only on a game <em>event</em> (a building placed, a chest changed); the rest <em>answer</em> a request. The bridge sends <strong>141 message types</strong> (46 reliable, 95 immediate) and understands <strong>160 command types</strong>: counted from the <code>RELIABLE</code>, <code>IMMEDIATE</code> and <code>CLIENT</code> sets in <code>tools/protocol.py</code>, which a test checks against the tables in <code>docs/PROTOCOL.md</code>.</p>
+<p>Nearly everything periodic is measured from the client's <strong>focus</strong> (the camera centre; the client sends it at most 4 times a second, and only when it moved a tile or the view changed), so cost follows what you can see, not the size of the base. The focus radius is capped by the map setting <code>f3d-max-focus-radius</code> (192 tiles); only a few things cover the whole base: alerts, the map, research, the train list, logistics networks, platforms.</p>
+
+<h2>The parts of the send path</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 980 230" role="img" aria-label="Bridge send path">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--muted)"/></marker></defs>
+<g class="b"><rect x="10" y="20" width="170" height="70" rx="8"/><text x="95" y="48" class="h">Game events</text><text x="95" y="68">scripts/tracker.lua</text></g>
+<g class="b"><rect x="10" y="130" width="170" height="70" rx="8"/><text x="95" y="158" class="h">Polling steps</text><text x="95" y="178">belt_sim, movers, world...</text></g>
+<g class="b"><rect x="230" y="75" width="170" height="80" rx="8"/><text x="315" y="103" class="h">Gates and pacing</text><text x="315" y="123">rate.lua, budget.lua,</text><text x="315" y="141">event_gate, near_rate</text></g>
+<g class="b"><rect x="450" y="75" width="170" height="80" rx="8"/><text x="535" y="103" class="h">Outbox</text><text x="535" y="123">reliable: number r,</text><text x="535" y="141">256-frame ring</text></g>
+<g class="b"><rect x="670" y="75" width="150" height="80" rx="8"/><text x="745" y="103" class="h">transport.lua</text><text x="745" y="123">batch, parts,</text><text x="745" y="141">JSON or binary</text></g>
+<g class="b"><rect x="860" y="75" width="110" height="80" rx="8"/><text x="915" y="105" class="h">UDP</text><text x="915" y="125">to client</text></g>
+<path class="ln" d="M180 55L230 100M180 165L230 130M400 115H450M620 115H670M820 115H860" marker-end="url(#ar)"/>
+<path class="ln dash" d="M915 155V215H535V155" marker-end="url(#ar)"/><text x="720" y="208" class="s">client's nack: resend from the ring</text>
+</svg>
+<figcaption>Dashed: the client's <code>nack</code> asks for missing reliable frames, which the bridge re-sends from its ring. On a phone the picture scrolls sideways inside its frame.</figcaption>
+</figure>
+
+<h2>Message types by purpose</h2>
+<p>Names are from <code>tools/protocol.py</code> (R = reliable, numbered and resendable; I = immediate, replaced by the next update). Periods are the constants in the Lua file named in the last column, before any rate-level slowing.</p>
+<div class="tablewrap"><table>
+<tr><th>Purpose</th><th>Main types</th><th>How they are sent</th><th>Period (ticks) and file</th></tr>
+<tr><td>Session and join</td><td><code>welcome</code>, <code>protos</code>, <code>tprotos</code>, <code>iprotos</code>, <code>fprotos</code>, <code>dprotos</code>, <code>eprops</code>, <code>steps</code>, <code>ready</code>, <code>surface</code> (all R)</td><td>Once a join, a stage a tick under the work budget; big lists in parts of about 30 KB</td><td>on hello (<code>session.lua</code>)</td></tr>
+<tr><td>World</td><td><code>chunk</code>, <code>ents</code>, <code>add</code>, <code>upd</code>, <code>del</code>, <code>tiles</code>, <code>dec</code> (all R)</td><td>On subscribe, then game events</td><td>events (<code>world.lua</code>, <code>tracker.lua</code>)</td></tr>
+<tr><td>Belts</td><td><code>bs</code> (I, simulation inputs), <code>bi</code> (I, glided items), <code>bfar</code> (I, far icons)</td><td>Polled round the focus; far chunks as snapshots</td><td><code>bs</code> and <code>bi</code>: 6 (<code>f3d-detail-interval</code>); <code>bfar</code> rounds: 180 (<code>FAR_ROUND_TICKS</code>), or once and on change for a client asking for static snapshots</td></tr>
+<tr><td>Inserters</td><td><code>ie</code> events, <code>ih</code> hands (I)</td><td>Each event is sent 3 times (<code>repeat</code>) so a lost datagram does not lose it</td><td><code>ie</code>: every 2; <code>ih</code>: 6 (<code>inserters.lua</code>)</td></tr>
+<tr><td>Movers, robots, trains</td><td><code>mv</code>, <code>rb</code>, <code>rc</code>, <code>tr</code> (I)</td><td>Polled near the focus</td><td><code>mv</code>: 2 (<code>f3d-mover-interval</code>); <code>rb</code> heartbeat: 20 (<code>robots.lua</code>) plus events; <code>rc</code>: 10; <code>tr</code>: 30 (<code>trains.lua</code>)</td></tr>
+<tr><td>Machines, fluids, power</td><td><code>st</code> (R), <code>fl</code>, <code>pw</code>, <code>ht</code> (I)</td><td>Polled; <code>st</code> is numbered because a lost state would stay wrong</td><td><code>st</code>: 30 (<code>movers.lua</code>); <code>fl</code>, <code>pw</code>, <code>ht</code>: 60 (<code>fluids_power.lua</code>)</td></tr>
+<tr><td>Character and inventory</td><td><code>me</code>, <code>cq</code>, <code>rs</code> (I); <code>inv</code>, <code>slots</code>, <code>qb</code>, <code>techs</code> (R)</td><td><code>me</code> never slowed; inventory sent on change</td><td><code>me</code>: 2 (<code>puppet.lua</code>)</td></tr>
+<tr><td>Windows and lookups</td><td><code>gui</code>, <code>pedia</code>, <code>stats</code>, <code>lnets</code>, <code>hinfo</code> (I)</td><td>A machine screen's state while it is open; lookups on request, queued under the budget</td><td>screens: 30 (<code>screens.lua</code>)</td></tr>
+<tr><td>Map and overlays</td><td><code>chart</code>, <code>tags</code>, <code>al</code>, <code>pol</code>, <code>lod</code>, <code>sky</code> (I)</td><td>Map on request in strips; the rest on a clock</td><td><code>pol</code>: 300 (<code>pollution.lua</code>); <code>sky</code>: 60 (<code>sky.lua</code>)</td></tr>
+<tr><td>Combat and effects</td><td><code>ts</code>, <code>shot</code>, <code>pj</code>, <code>en</code>, <code>gf</code>, <code>gi</code> (I)</td><td>Events, and a periodic look while something is near</td><td><code>ts</code>: 6, all turrets every 120 (<code>turrets.lua</code>); <code>en</code>: 10 (<code>enemies.lua</code>); <code>gi</code>: 30 (<code>ground_items.lua</code>)</td></tr>
+<tr><td>Space Age</td><td><code>plat</code>, <code>ach</code>, <code>sp</code>, <code>fz</code> (I)</td><td>Near or on a platform / planet</td><td><code>plat</code>: 60 (<code>platforms.lua</code>); <code>ach</code>: 10 (<code>collectors.lua</code>); planets' plants, spawners, frozen machines: 60 (<code>planets.lua</code>)</td></tr>
+</table></div>
+<p>The full per-type table with triggers is <code>docs/PROTOCOL.md</code>, "Mod → client". The periods above are the base intervals; the next sections show how they stretch.</p>
+
+<h2>JSON, binary, parts</h2>
+<ul>
+<li><strong>JSON:</strong> one message per line, several lines per datagram (the client's <code>hello</code> says <code>b: 1</code>). A batch is filled to 60,000 bytes (<code>BATCH_BYTES</code>); Factorio allows 65,507 and each send costs about a millisecond whatever its size (<code>PROTOCOL.md</code>), so fewer, bigger datagrams are cheaper.</li>
+<li><strong>Binary:</strong> frames starting <code>0xF3</code>, wire version 1 to 5 (<code>WIRE_VERSION = 5</code>). Kinds 16-23 carry <code>mv</code>, <code>bs</code>, <code>bfar</code>, <code>chunk</code>, <code>ents</code>, <code>st</code>, <code>ih</code>, <code>rb</code>. Packing a number costs about 40 ns against 290-670 ns as JSON text (<code>PROTOCOL.md</code>). The client's hello says the highest version it reads (<code>bin</code>); the bridge answers with the lower of that and its own, and a client without binary support still gets JSON (<code>--binary-messages=off</code>, or the map setting <code>f3d-binary-messages</code> off). A kind a lower version cannot read is sent as JSON inside a kind 0 frame.</li>
+<li><strong>Parts:</strong> a message too big for one datagram is split into <code>part</code>/<code>parts</code> and joined on arrival by <code>client/scripts/net/parts_join.gd</code>. The reason it exists: with Space Age the per-prototype <code>eprops</code> list (tunnel reaches, pole reaches, entity sounds) came to 84 KB, over the limit, so it never arrived; it is now sent in slices of at most 30,000 bytes (<code>EPROPS_PART_BYTES</code>). A single message still over the limit is not sent; the bridge logs its type once.</li>
+<li><strong>Reliable and priority:</strong> reliable messages carry a counter <code>r</code> and are kept in a 256-frame ring per client (<code>NACK_RING_SIZE</code>); on a gap the client sends <code>nack</code> (up to 64 numbers) and the bridge re-sends exactly those frames. If a nack gets no answer in about 250 ms, or the gap hit the dictionaries, the client sends <code>resync</code>. Reliable output a tick is capped by the map setting <code>f3d-bytes-per-tick</code> (default 131,072 = 128 KB, range 4 KB to 1 MB); <code>docs/PROTOCOL.md</code> still says 32 KB, which is out of date. On the client, commands such as <code>walk</code>, <code>build</code>, <code>open</code> and <code>mine</code> (<code>PRIORITY_COMMANDS</code> in <code>bridge.gd</code>) leave through a priority outbox, and the bridge sends replies to player actions through its own priority flush at the end of the step list (<code>/f3d-perf prio_queue</code>, <code>flush_end</code>).</li>
+</ul>
+
+<h2>Rate levels, the work budget, and what is polled or evented</h2>
+<p><strong>Work budget.</strong> Anything that can be big (chunk snapshots, map charts, the handshake, lookups) works through a queue in slices, paid from <strong>300 work units a tick</strong> (<code>budget.lua</code> <code>DEFAULT</code>; the client may set 50 to 20,000). A unit is about one entity read, 15-30 microseconds; a mod cannot read a clock, so work is counted, not timed. Once a second (<code>REPORT_TICKS = 60</code>) the client gets <code>wb</code>: the budget, units used, ticks over budget, queue lengths.</p>
+<p><strong>Rate levels.</strong> If the server slows down, the client's UPS governor (<code>client/scripts/world/ups_governor.gd</code>) sends a <code>rate</code> command, level 0-3. In <code>rate.lua</code> each job has a <em>tier</em> (the level it first slows at) and a longest period; each level past its tier doubles its period (2, 4, 8 times), up to that longest. Your own character (<code>me</code>) is not in the table and never slows. The belt jobs slow last: the belt simulation's <code>bs</code> is tier 3 and capped at 6 ticks by default (<code>/f3d-bs period_max</code>, 6), and far belt lanes slow only at level 3 (<code>belts_last</code>). A job that slows keeps its old ticks too for 120 ticks after a slow-down (<code>EASE_TICKS</code>) so the client's gliding never runs dry, and each stretched job runs on a tick of its own (<code>phase</code>) so they do not all land together.</p>
+<p><strong>Polled or evented.</strong> <code>/f3d-perf event_gate</code> (on) lets trains, inventory, logistics, ground items, shots, pollution and planets wake on a game event or a slow safety scan instead of scanning on a fixed clock; off is the original polling. <code>/f3d-perf near_rate</code> (on) keeps jobs near the character at level 0 while far ones slow, until level 3 (<code>near_rate_yield</code>).</p>
+
+<h2>Interactive: which jobs run on which tick</h2>
+<p>Pick a rate level and press Play, or tap a column of the strip. Each row is one job from <code>rate.lua</code>'s table with its real tier, longest period and phase; a mark means it is due on that tick (<code>game.tick % period == phase</code>, as in <code>rate.lua</code>). Base intervals are the constants in the table above.</p>
+<figure class="fig">
+<div class="controls" id="lvls"><span>Rate level</span><button data-l="0" class="sel">0</button><button data-l="1">1</button><button data-l="2">2</button><button data-l="3">3</button>
+<button id="tplay">Play</button><button id="tstep">Step</button><button id="treset">Reset</button>
+<span class="tag" id="tick">tick 0</span><span class="tag" id="cnt">0 jobs due</span></div>
+<canvas id="cv" height="360"></canvas>
+<div class="legend"><span><i class="sw" style="background:var(--muted)"></i>never slowed</span> <span><i class="sw" style="background:var(--accent)"></i>tier 1</span> <span><i class="sw" style="background:var(--accent2)"></i>tier 2</span> <span><i class="sw" style="background:var(--ok)"></i>tier 3</span></div>
+<figcaption>Window: 120 ticks (2 seconds). A model of the schedule from the constants in <code>rate.lua</code>, not a capture: real jobs with a <code>slack</code> (<code>st</code>, <code>en</code>, <code>tr</code>, <code>gi</code>, <code>fp</code>, <code>life</code>, <code>rc</code>, <code>pol</code>) may also wait for a lighter tick, run in slices, and skip when nothing changed. <code>ih</code> and <code>ie</code> are one job (<code>ih</code>) with intervals 6 and 2; with <code>near_rate</code> on, the near ones keep level 0.</figcaption>
+</figure>
+<div id="lt" class="callout"></div>
+<div class="tablewrap"><table id="ptab"></table></div>
+
+<h2>The console commands</h2>
+<div class="tablewrap"><table>
+<tr><th>Command</th><th>What it does</th></tr>
+<tr><td><code>/f3d-status</code></td><td>Prints the clients (port, last seen, chunks subscribed, queued, messages waiting; the other clients' rate level), the character and which player it plays, the work budget report (<code>wb</code> figures) and, when profiling is on, each module's average script time a tick. Also lists any step that failed (the barrier's report).</td></tr>
+<tr><td><code>/f3d-profile</code></td><td>Turns per-module timing on or off; after about 10 seconds <code>/f3d-status</code> lists it. <code>/f3d-profile trace</code> logs every tick's times.</td></tr>
+<tr><td><code>/f3d-rate &lt;0-3&gt;</code>, <code>/f3d-rate &lt;0-3&gt; hold</code>, <code>/f3d-rate free</code></td><td>Sets the rate level by hand; <code>hold</code> keeps it against the client's own requests until <code>free</code> (for measuring one level).</td></tr>
+<tr><td><code>/f3d-perf</code>, <code>/f3d-perf &lt;name&gt; on|off|default</code></td><td>Lists the bridge's performance switches and sets one, kept in the save, the same on every PC (examples: <code>event_gate</code>, <code>near_rate</code>, <code>nack_ring</code>, <code>prio_queue</code>, <code>flush_end</code>, <code>belts_last</code>, <code>robot_sim</code>). <code>docs/SWITCHES.md</code> explains each.</td></tr>
+<tr><td><code>/f3d-bs</code>, <code>/f3d-bs &lt;name&gt; on|off|default</code>, <code>/f3d-bs bound &lt;share&gt;</code></td><td>The belt simulation's switches (<code>period_max</code>, <code>own_rate</code>, <code>near_spool</code> ...), and the share of the work budget the belts may use (0 = never cut).</td></tr>
+<tr><td><code>/f3d-selftest</code>, <code>/f3d-player</code>, <code>/f3d-platform</code>, <code>/f3d-ih</code></td><td>Check the character API, choose which player's character Zenith plays on a server, list or board space platforms, trace inserter hands (debug).</td></tr>
+</table></div>
+<p>In a multiplayer game all of these are for admins only (<code>admins_only</code> in <code>control.lua</code>). From outside the game, <code>tools/rcon.py</code> sends them over RCON (for example <code>python3 tools/rcon.py /f3d-status</code>).</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default and what it does</th></tr>
+<tr><td><code>/f3d-perf event_gate</code></td><td>on. Several polls become "after an event, else a slow safety scan"; off = the original polling.</td></tr>
+<tr><td><code>/f3d-perf near_rate</code></td><td>on. Near jobs stay at level 0 when far ones slow.</td></tr>
+<tr><td><code>/f3d-perf nack_ring</code></td><td>on. The 256-frame retransmit ring for <code>nack</code>.</td></tr>
+<tr><td><code>/f3d-perf belts_last</code></td><td>on. Far belt lanes slow only at level 3; off = their tier 1.</td></tr>
+<tr><td><code>/f3d-bs period_max</code></td><td>6. Longest period of the belt-simulation updates; 0 = up to 12 at level 3 as before.</td></tr>
+<tr><td><code>--binary-messages=off</code></td><td>Client asks for JSON only.</td></tr>
+<tr><td><code>--nack=off</code></td><td>Client sends no <code>nack</code>; it uses <code>resync</code> only.</td></tr>
+<tr><td><code>--update-rate=0..3</code></td><td>Client: ask the bridge for that rate level (0 to 3).</td></tr>
+<tr><td><code>--live-inserter-radius=view|64|detail</code></td><td>How far round the focus live inserter hands are sent.</td></tr>
+<tr><td>Map settings (bridge mod): <code>f3d-mover-interval</code> 2, <code>f3d-detail-interval</code> 6, <code>f3d-detail-radius</code> 24, <code>f3d-max-focus-radius</code> 192, <code>f3d-chunks-per-tick</code> 1, <code>f3d-bytes-per-tick</code> 131072, <code>f3d-binary-messages</code> on</td><td>Base rates and ranges of the polling jobs, defaults from <code>settings.lua</code>.</td></tr>
+</table></div>
+<ul>
+<li>Work budget: 300 units a tick by default, floor 50, ceiling 20,000 (constants in <code>budget.lua</code>).</li>
+<li>Limits: a datagram 65,507 bytes; batch 60,000; nack 1 to 64 numbers; retransmit ring 256 frames; the client is dropped after 600 ticks without a hello.</li>
+<li>Measured costs depend on the save and PC: <code>docs/SWITCHES.md</code> ("What the bridge costs") reports the <code>belt_items</code> step going from 12-15 to about 5 ms a tick on the owner's save at its busiest belts, and the multiplayer page has the per-client cost from a laptop test.</li>
+</ul>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The bridge's cost grows with every connected client (see the multiplayer page); one bridge budget is not yet split between clients.</li>
+<li><code>docs/PROTOCOL.md</code> still gives the reliable cap as 32 KB a tick, while the setting's default is 128 KB.</li>
+<li>Most speed-ups listed in <code>STATUS.md</code> (belt reads, jobs in slices, the event gate on more jobs) were measured headless or on a fake Factorio API; <code>STATUS.md</code> marks which still wait for a run on real Factorio or a window.</li>
+<li>Far belt lanes as static snapshots, and the belt full-view simulation (<code>--belt-fullsim</code>, bridge reads <code>bfar</code> <code>fs</code>), are recent; the full-view mode is off by default.</li>
+<li>The interactive above does not model <code>slack</code> (a job waiting for a lighter tick), so real jobs may land a few ticks later than drawn.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>mod/factorio-3d-bridge/control.lua</code> - the per-client step list in <code>on_tick</code> and the console commands.</li>
+<li><code>scripts/rate.lua</code>, <code>scripts/budget.lua</code>, <code>scripts/perf.lua</code> - rate levels, the work budget, the <code>/f3d-perf</code> switches.</li>
+<li><code>scripts/transport.lua</code>, <code>scripts/session.lua</code> - batching, binary, outbox, ring, hello, <code>on_packet</code>, the status command.</li>
+<li><code>scripts/tracker.lua</code> - game events into <code>add</code>/<code>upd</code>/<code>del</code>.</li>
+<li><code>client/scripts/net/bridge.gd</code>, <code>wire_decode.gd</code>, <code>parts_join.gd</code>; <code>tools/protocol.py</code> (validator); <code>tools/mock_server.py</code>.</li>
+<li><code>docs/PROTOCOL.md</code>, <code>docs/SWITCHES.md</code>; PROGRESS.md entries <code>binary-step3</code>, <code>ups-p1-belts</code>, <code>eprops-split</code>.</li>
+</ul>
+</main>
+<script>
+// name, base interval, tier (0 never slowed, 1..3), longest period, phase, cap (0 none), note. From rate.lua's JOBS table and each job's interval.
+var JOBS=[
+["me",2,0,2,0,0,"your character (puppet.lua)"],
+["mv",2,1,16,1,0,"movers"],
+["bi",6,1,48,1,0,"belt items, glided"],
+["bs",6,3,12,1,6,"belt simulation inputs, capped at 6 by default"],
+["ie",2,3,24,3,0,"inserter events (job ih)"],
+["ih",6,3,24,3,0,"inserter hands"],
+["ts",6,3,24,5,0,"turrets' aim"],
+["en",10,2,40,7,0,"attacking enemies"],
+["rc",10,2,40,13,0,"robots' cargo"],
+["rb",20,3,16,9,0,"robot heartbeat"],
+["st",30,2,120,17,0,"machines working or not"],
+["tr",30,3,120,37,0,"trains"],
+["gi",30,3,120,29,0,"items on the ground"],
+["fp",60,3,240,41,0,"fluids, heat, power"],
+["life",60,2,240,43,0,"plants, spawners, frozen machines"],
+["pol",300,3,1200,53,0,"pollution"]
+];
+var COL={0:'--muted',1:'--accent',2:'--accent2',3:'--ok'};
+// rate.lua: factor = 2^(level-tier+1) when level>=tier; p = max(interval, min(interval*factor, max)); then cap.
+function period(j,l){var t=j[2],p=j[1];if(t>0&&l>=t){var f=Math.pow(2,l-t+1);p=Math.max(j[1],Math.min(j[1]*f,j[3]))}if(j[5]>0)p=Math.max(j[1],Math.min(p,j[5]));return p}
+function isDue(j,l,t){var p=period(j,l);return t%p===(j[4]%p)}
+var W=120,lvl=0,tick=0,timer=null,cv=document.getElementById('cv'),cx=cv.getContext('2d'),RH=22,TOP=22,LAB=128,dpr=1,cw=0;
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function size(){dpr=window.devicePixelRatio||1;var w=Math.max(280,cv.parentNode.clientWidth-24);cv.style.width=w+'px';cv.style.height=(TOP+JOBS.length*RH+6)+'px';cv.width=Math.round(w*dpr);cv.height=Math.round((TOP+JOBS.length*RH+6)*dpr);cx.setTransform(dpr,0,0,dpr,0,0);cw=(w-LAB-6)/W}
+function draw(){
+  var w=cv.width/dpr,h=cv.height/dpr,fg=css('--fg'),mu=css('--muted'),ln=css('--line'),n=0,out=[];
+  cx.clearRect(0,0,w,h);cx.font='12px ui-monospace,Consolas,monospace';cx.textBaseline='middle';
+  for(var t=0;t<=W;t+=20){cx.fillStyle=mu;cx.textAlign='center';cx.fillText(t,LAB+t*cw,9);cx.strokeStyle=ln;cx.beginPath();cx.moveTo(LAB+t*cw,TOP-4);cx.lineTo(LAB+t*cw,h-4);cx.stroke()}
+  JOBS.forEach(function(j,i){
+    var y=TOP+i*RH+RH/2,p=period(j,lvl);
+    cx.fillStyle=fg;cx.textAlign='left';cx.fillText(j[0]+' /'+p,4,y);
+    cx.fillStyle=css(COL[j[2]]);
+    for(var t=0;t<W;t++){if(isDue(j,lvl,t)){cx.fillRect(LAB+t*cw,y-RH/2+4,Math.max(2,cw-0.5),RH-8);if(t===tick){n++;out.push(j[0])}}}
+  });
+  cx.strokeStyle=fg;cx.lineWidth=2;cx.beginPath();cx.moveTo(LAB+tick*cw+cw/2,TOP-4);cx.lineTo(LAB+tick*cw+cw/2,h-4);cx.stroke();cx.lineWidth=1;
+  document.getElementById('tick').textContent='tick '+tick;
+  document.getElementById('cnt').textContent=n+' jobs due';
+  var tot=0,tot0=0;JOBS.forEach(function(j){for(var t=0;t<W;t++){if(isDue(j,lvl,t))tot++;if(isDue(j,0,t))tot0++}});
+  document.getElementById('lt').innerHTML='<strong>Tick '+tick+':</strong> '+(out.length?out.join(', '):'nothing due')+'. At level '+lvl+' these jobs run '+tot+' times in '+W+' ticks (level 0: '+tot0+').';
+  var rows='<tr><th>Job</th><th>What</th><th>Tier</th><th>Longest</th>';for(var l=0;l<4;l++)rows+='<th class="'+(l===lvl?'cur':'')+'">level '+l+'</th>';rows+='</tr>';
+  JOBS.forEach(function(j){rows+='<tr><td><code>'+j[0]+'</code></td><td>'+j[6]+'</td><td>'+(j[2]||'never')+'</td><td>'+(j[2]?j[3]:'-')+'</td>';for(var l=0;l<4;l++)rows+='<td class="'+(l===lvl?'cur':'')+'">'+period(j,l)+'</td>';rows+='</tr>'});
+  document.getElementById('ptab').innerHTML=rows;
+}
+function step(){tick=(tick+1)%W;draw()}
+document.getElementById('tstep').onclick=step;
+document.getElementById('treset').onclick=function(){tick=0;draw()};
+var bs=document.querySelectorAll('#lvls button[data-l]');
+bs.forEach(function(b){b.addEventListener('click',function(){lvl=+b.getAttribute('data-l');bs.forEach(function(x){x.classList.toggle('sel',x===b)});draw()})});
+document.getElementById('tplay').onclick=function(){var b=document.getElementById('tplay');if(timer){clearInterval(timer);timer=null;b.textContent='Play'}else{b.textContent='Pause';timer=setInterval(step,100)}};
+cv.addEventListener('pointerdown',function(e){var r=cv.getBoundingClientRect(),x=e.clientX-r.left,t=Math.floor((x-LAB)/cw);if(t>=0&&t<W){tick=t;draw()}});
+window.addEventListener('resize',function(){size();draw()});
+size();draw();
+</script>
+</body>
+</html>

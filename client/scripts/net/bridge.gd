@@ -15,6 +15,9 @@ extends Node
 ## --factorio-host=<host> (a server on another PC, through its relay) --relay (the relay even on this PC)
 
 const Switches := preload("res://scripts/switches.gd")
+const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
+## (--belt-verify-summary) Whether the hello asks for the lane groups' summaries (belt_groups.gd's sum_on, live).
+const BeltGroupsSum := preload("res://scripts/world/belt_groups.gd")
 
 signal welcomed(msg: Dictionary)
 signal message_received(msg: Dictionary)
@@ -30,6 +33,9 @@ signal ext_received(msg: Dictionary)
 ## A filmed scene's cue tick set from the game (remote.call("zenith", "set_cue", tick), the welcome's
 ## `cue` or a `cue` message), -1 when cleared: api.world.cue_tick() reads cue_tick.
 signal cue_changed(tick: int)
+## Every command the client sends, as it goes (fx.gd's world sounds: a blueprint stamped, tiles laid, a fish eaten).
+signal command_sent(cmd: Dictionary)
+signal work_budget_updated(wb: Dictionary)
 
 const PROTOCOL := 1
 const HELLO_INTERVAL := 1.0
@@ -69,6 +75,42 @@ var factorio_player := ""
 ## instead of the samples, 2 as well as them.
 var inserter_events := 0
 var inserter_handoff := false  # (hello ho: the items inserters put on belts, inserter_arms.gd handoff)
+## (hello sp, belt-predict P8) The client predicts the drills' puts itself (belt_items.gd Job.predict,
+## --belt-verify-predict; set live by the debug menu's "Predicted drill puts"): with the bridge's `/f3d-bs sched_noread`
+## on, their drop lanes are no longer read at each put, the bridge's check (`sv`) naming the game's item instead.
+var belt_predict := Switches.on("--belt-verify-predict", false)
+## (hello spm, belt-predict P5) With belt_predict: it predicts the machine chains' puts and takes too (belt_items.gd
+## Job.mach, --belt-verify-mach; the debug menu's "Predicted machine chains"): with `sched_noread` the bridge then leaves
+## the chains' belt reads out too, each put and take told by its check (`sv`).
+var belt_predict_mach := Switches.on("--belt-verify-mach", false)
+## (hello spl, belt-predict P4 client half) With belt_predict: it runs the loaders itself (belt_items.gd Job.loader,
+## --belt-verify-loader; the debug menu's "Predicted loaders"): with `sched_noread` the bridge then leaves the scheduled
+## loaders' lane reads out, each check told by a compact `sv`.
+var belt_predict_loader := Switches.on("--belt-verify-loader", false)
+## (hello hp, G4a) With --belt-verify-hand (belt_items.gd Job.verify_hand, live in the debug menu): receive inserter
+## hand swing forecasts (`hsw`) instead of polling their pickup/drop lanes on every swing.
+var belt_verify_hand := Switches.on("--belt-verify-hand", false):
+	set(v):
+		if belt_verify_hand == v:
+			return
+		belt_verify_hand = v
+		if connected or world_ready:
+			_send_hello()
+## (hello wlp) With --belt-walk-handover (belt_items.gd Job.walk_handover, live in the debug menu): while this
+## client's square is still loading as it walks, the bridge's `/f3d-bs walk_load_prio` loads its new lanes first.
+var belt_walk_prio := Switches.on("--belt-walk-handover", false)
+## (hello sq, belt/split-quiet) With --belt-verify-split-quiet (belt_items.gd Job.split_quiet, live in the debug menu):
+## settled splitter sides without output priority are carried by rule between the bridge's verification windows.
+var belt_split_quiet := Switches.on("--belt-verify-split-quiet", false)
+## (hello cr) With --belt-verify-cert (belt_items.gd Job.verify_cert, live): asks the bridge for certainty-scored
+## exact verification reads (`/f3d-bs cert_reads`, `wb.cr`) along with `lg`, `gs`, `gr` without forcing `vl`.
+var belt_verify_cert := Switches.on("--belt-verify-cert", false):
+	set(v):
+		if belt_verify_cert == v:
+			return
+		belt_verify_cert = v
+		if capture != null or (bind_error == OK and _sock_bound()):
+			_send_hello()
 ## Binary frames (hello `bin`, wire_decode.gd): the busiest updates as numbers instead of JSON text, which
 ## the mod writes far faster. `--binary-messages=off`: the hello leaves `bin` out and everything comes as JSON.
 var binary_messages := true
@@ -121,6 +163,43 @@ var _dg_expected := -1
 ## (Time.get_ticks_usec), "n": its number (-1 unnumbered), "b": bytes, "k": its tick, "m": {type:
 ## count}} (tools/udp_loss_check.py reads it beside the bridge's log).
 var _udp_trace: FileAccess = null
+## --belt-record=<file> (testing; tools/belt_truth.py --replay): every datagram the bridge sends this client, as it
+## arrived: per datagram 4 bytes its length, 8 its arrival (Time.get_ticks_usec), 4 the frame (Engine's process
+## frames), then its bytes (little-endian). Only what the wire carried; written on the I/O thread.
+var _record: FileAccess = null
+var _record_flush_usec := 0
+## Beside it (tools/belt_truth.py --record, a fixture): `<file>.frames`, the main thread's frames: "F3DF", version
+## (u32), then per frame its number (u32), its delta (f64) and how many of the recording's datagrams were routed in
+## it (u32; datagrams are routed in the order they were recorded), so a replay hands the client every datagram on
+## the same frame with the same delta; `<file>.sends.jsonl`, the types of what the client sent each frame
+## ({"f": frame line, "s": {type: n}}), so a replay can tell which requests are new (a replay answers none).
+var _record_frames: FileAccess = null
+var _sends_log: FileAccess = null
+var _sends_mutex := Mutex.new()
+var _sends_count := {}
+## Sends kept whole in that log ("c": [...]): what the client asks the bridge to send it (hello's capabilities,
+## bfar's far belt square), so a replay can tell when a client change asks for a different stream than the fixture's.
+const SENDS_KEPT_WHOLE := ["hello", "bfar"]
+var _sends_whole: Array = []
+var _frame_line := 0
+## --belt-replay=<file> (testing; tools/belt_truth.py --fixture): a --belt-record recording handed to this client
+## in-process, frame for frame as its `.frames` says, from the first frame its socket is open (no server answers:
+## the socket's sends go to the tool, which counts them). With Godot's --fixed-fps <n> each frame's delta is the
+## recorded one (Engine.time_scale; --belt-replay-fps=<n> tells it n), and frames are held to the recorded pace in wall time. --belt-replay-log=<file>:
+## what this client sent each frame, as `.sends.jsonl`, and {"done": frame} when the recording has run out.
+var replay_on := false
+var _replay_data := PackedByteArray()
+var _replay_offs := PackedInt64Array()  # (each datagram's [offset, size] in _replay_data)
+var _replay_routes := PackedInt32Array()
+var _replay_deltas := PackedFloat64Array()
+var _replay_line := -1  # the recording's frame line handed over next; -1 before the first
+var _replay_dg := 0
+var _replay_fps := 0
+var _replay_virtual_usec := 0.0
+var _replay_wall0 := 0
+var _replay_done := false
+var _replay_json := JSON.new()
+var _replay_not_finite: RegEx = null
 ## The bridge's last `wb`: its work budget per tick (`b`, in work units), the units it used per tick
 ## over the last second (`avg`, `max`), ticks over budget (`over`) and its queues' lengths (`q`).
 var work_budget := {}
@@ -140,6 +219,15 @@ var _rate_sent := -1
 ## `ac` carries back (world.gd keeps only the current turning's), or 0 while off. Set with
 ## set_alt_contents; said again after every handshake, which turns it off in the bridge.
 var alt_contents := 0
+## --robot-items=off disables robot carried-item streaming (`rci` in hello) and 3D robot cargo rendering.
+var robot_cargo_items := true:
+	set(v):
+		if robot_cargo_items == v:
+			return
+		robot_cargo_items = v
+		if world_ready and _rci_sent != (1 if v else 0):
+			_send_hello()
+var _rci_sent := -1
 ## --loco-fuel-icons=on: Alt-mode shows locomotives' fuel again (off by default; the cargo wagons' items show instead).
 ## Sent with `altc` as `lf`, so the bridge reads locomotives only then.
 var loco_fuel_icons := Switches.has("--loco-fuel-icons=on")
@@ -220,7 +308,7 @@ var resync_guard := true
 ## built during a backlog they made an arm with no entity (drawn at the map's origin for half a second, then its
 ## first swings a tile or two off: a fresh map, 4,000 walls built at once, 650 ms hitches).
 var belt_messages_first := true
-const BELT_MESSAGES := {"bs": true}
+const BELT_MESSAGES := {"bs": true, "hsw": true}
 ## Messages waiting in _waiting that start the belts over, and belt messages waiting there behind one.
 const BELT_BARRIERS := {"welcome": true, "surface": true}
 var _belt_barriers := 0
@@ -231,6 +319,20 @@ var _belt_waiting: Array = []
 var priority_queue := true
 ## --coalesce-updates=off: disables live fast-lane routing and snapshot coalescing.
 var coalesce_updates := true
+## --coalesce-scan=kinds|full (kinds): the coalescing pass over the bulk queue (_coalesce_skips, every frame
+## of _drain) reads a byte per message (`_waiting_kind`: plain, snapshot, barrier, set as each is queued)
+## and touches only the snapshot messages' Dictionaries; it is skipped altogether while no snapshot waits
+## (`_waiting_snaps` 0: the usual backlog of reliable chunk/ents). `full`: every waiting message's
+## Dictionary read twice a frame, as before (4,000 waiting: ~6 ms a frame for nothing).
+var coalesce_scan_kinds := true
+## --route-budget-msec=N (3): the main thread routes the parsing thread's datagrams into the queues for at
+## most N ms a frame (_route_parsed; at least one datagram), the rest kept whole, in order, for the next
+## frame. 0: all of them each frame, as before (a long frame's backlog of datagrams was a 10-30 ms spike).
+var route_budget_usec := 3000
+var _route_pending: Array = []
+const WK_PLAIN := 0
+const WK_SNAPSHOT := 1
+const WK_BARRIER := 2
 ## --nack=off: disables selective NACK recovery on reliable packet gaps.
 var nack_enabled := true
 ## --reliable-reorder=off: reliable messages after a NACKed gap are handled at once (before the
@@ -256,8 +358,8 @@ const PRIORITY_COMMANDS := {
 	"set_artillery": true, "set_requests": true, "set_storage_filter": true, "set_chest_logistics": true,
 	"set_char_requests": true, "set_section": true, "set_schedule": true, "set_char_color": true,
 	"set_lnet_name": true, "lnet_find": true,
-	"train_go": true, "train_mode": true, "train_mode_id": true, "train_temp": true,
-	"set_stop": true, "set_interrupts": true, "set_train_group": true,
+	"train_go": true, "train_mode": true, "train_mode_id": true, "train_temp": true, "train_add_stop": true, "train_station": true,
+	"set_stop": true, "set_interrupts": true, "rename_interrupt": true, "set_train_group": true,
 	"eq_put": true, "eq_take": true, "eq_move": true, "eq_toggle": true,
 	"repair": true, "pause": true, "focus": true, "sub": true, "bre": true, "nack": true,
 	"modreq": true, "unghost": true, "respawn": true, "flush": true, "spider_go": true,
@@ -265,6 +367,8 @@ const PRIORITY_COMMANDS := {
 	"ride": true, "land": true, "plat_board": true, "plat_pause": true, "plat_go": true, "plat_sched": true,
 	"view": true, "research": true, "research_cancel": true, "bp_page": true, "bp_del": true, "bp_set": true,
 	"tag_add": true, "tag_del": true, "mpress": true, "mset": true,
+	"filter_copy": true, "filter_paste": true,
+	"toggle_entity": true,
 }
 const ME_MESSAGES := {"me": true}
 const PRIO_MESSAGES := {
@@ -410,6 +514,20 @@ func _ready() -> void:
 			listen_port = int(arg.get_slice("=", 1))
 		elif arg.begins_with("--update-rate="):
 			set_update_rate(int(arg.get_slice("=", 1)))
+		elif arg.begins_with("--belt-record="):
+			_record = FileAccess.open(arg.get_slice("=", 1), FileAccess.WRITE)
+			if _record == null:
+				push_warning("bridge: can't write the recording %s" % arg.get_slice("=", 1))
+			else:
+				_record_frames = FileAccess.open(arg.get_slice("=", 1) + ".frames", FileAccess.WRITE)
+				if _record_frames != null:
+					_record_frames.store_buffer("F3DF".to_ascii_buffer())
+					_record_frames.store_32(1)
+				_sends_log = FileAccess.open(arg.get_slice("=", 1) + ".sends.jsonl", FileAccess.WRITE)
+		elif arg.begins_with("--belt-replay="):
+			_replay_load(arg.get_slice("=", 1))
+		elif arg.begins_with("--belt-replay-log="):
+			_sends_log = FileAccess.open(arg.get_slice("=", 1), FileAccess.WRITE)
 		elif arg.begins_with("--udp-trace="):
 			_udp_trace = FileAccess.open(arg.get_slice("=", 1), FileAccess.WRITE)
 			if _udp_trace == null:
@@ -436,6 +554,10 @@ func _ready() -> void:
 			priority_queue = arg.get_slice("=", 1) != "off"
 		elif arg.begins_with("--coalesce-updates="):
 			coalesce_updates = arg.get_slice("=", 1) != "off"
+		elif arg.begins_with("--coalesce-scan="):
+			coalesce_scan_kinds = arg.get_slice("=", 1) != "full"
+		elif arg.begins_with("--route-budget-msec="):
+			route_budget_usec = maxi(0, int(arg.get_slice("=", 1))) * 1000
 		elif arg.begins_with("--nack="):
 			nack_enabled = arg.get_slice("=", 1) != "off"
 		elif arg.begins_with("--reliable-reorder="):
@@ -627,7 +749,10 @@ func disconnect_from() -> void:
 	_waiting_len.clear()
 	_waiting_usec.clear()
 	_waiting_checked.clear()
+	_waiting_kind.clear()
+	_waiting_snaps = 0
 	_waiting_at = 0
+	_route_pending.clear()
 	_belt_waiting.clear()
 	_belt_barriers = 0
 	_belts_behind = 0
@@ -694,6 +819,16 @@ func _io_loop() -> void:
 			while _udp.get_available_packet_count() > 0:
 				got.append(_udp.get_packet())
 				when.append(Time.get_ticks_usec())
+		if _record != null and not got.is_empty():
+			var frame := Engine.get_process_frames()
+			for gi in got.size():
+				_record.store_32(got[gi].size())
+				_record.store_64(when[gi] if gi < when.size() else Time.get_ticks_usec())
+				_record.store_32(frame)
+				_record.store_buffer(got[gi])
+			if Time.get_ticks_usec() - _record_flush_usec > 500000:
+				_record.flush()
+				_record_flush_usec = Time.get_ticks_usec()
 		if not got.is_empty():
 			_io_mutex.lock()
 			_inbox.append_array(got)
@@ -858,26 +993,32 @@ func _parse_loop() -> void:
 			return
 		if raw.is_empty():
 			continue
-		var tracing := _udp_trace != null
+		if _replay_routes.size() > 0:
+			continue  # (a replay: the recording's datagrams only, handed over on the main thread)
 		for i in raw.size():
-			var packet: PackedByteArray = raw[i]
-			var newest := -1
-			var answers: Array = []
-			var read := _read_datagram(json, not_finite, packet)
-			var msgs: Array = read[0]
-			var types := {}
-			for msg: Dictionary in msgs:
-				var t: Variant = msg.get("t")
-				MessageDecode.prepare(msg, t)  # its pure decoding here, off the main thread
-				newest = maxi(newest, _int_or(msg.get("k"), -1))
-				if t == "cmdr":
-					answers.append(msg)
-				if tracing:
-					types[t] = int(types.get(t, 0)) + 1
-			var entry := [packet.size(), msgs, read[1], read[2], newest, answers, read[3], when[i] if i < when.size() else 0, types, read[4]]
+			var entry := _parse_entry(json, not_finite, raw[i], when[i] if i < when.size() else 0)
 			_io_mutex.lock()
 			_parsed.append(entry)
 			_io_mutex.unlock()
+
+
+## One datagram read into the entry the main thread routes (_parsed's format).
+func _parse_entry(json: JSON, not_finite: RegEx, packet: PackedByteArray, usec: int) -> Array:
+	var newest := -1
+	var answers: Array = []
+	var read := _read_datagram(json, not_finite, packet)
+	var msgs: Array = read[0]
+	var types := {}
+	var tracing := _udp_trace != null
+	for msg: Dictionary in msgs:
+		var t: Variant = msg.get("t")
+		MessageDecode.prepare(msg, t)  # its pure decoding here, off the main thread
+		newest = maxi(newest, _int_or(msg.get("k"), -1))
+		if t == "cmdr":
+			answers.append(msg)
+		if tracing:
+			types[t] = int(types.get(t, 0)) + 1
+	return [packet.size(), msgs, read[1], read[2], newest, answers, read[3], usec, types, read[4]]
 
 
 func _stop_io() -> void:
@@ -896,6 +1037,7 @@ func _stop_io() -> void:
 	_inbox.clear()
 	_inbox_usec.clear()
 	_parsed.clear()
+	_route_pending.clear()
 
 
 func _process(delta: float) -> void:
@@ -921,32 +1063,17 @@ func _process(delta: float) -> void:
 		_io_mutex.unlock()
 		if not parsed.is_empty():
 			_last_read_msec = Time.get_ticks_msec()
-		var t_route := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: br_route, the parsed datagrams queued)
-		for entry: Array in parsed:
-			stats["packets"] += 1
-			stats["bytes"] += int(entry[0])
-			var read_at := int(entry[7]) if int(entry[7]) > 0 else Time.get_ticks_usec()
-			if belt_messages_first or priority_queue:
-				_route(entry[1], entry[2], read_at)
-			else:
-				_waiting.append_array(entry[1])
-				_waiting_len.append_array(entry[2])
-				for _m in (entry[1] as Array).size():
-					_waiting_usec.append(read_at)
-					_waiting_checked.append(0)
-			if int(entry[3]) > 0:
-				stats["bad_json"] = int(stats.get("bad_json", 0)) + int(entry[3])
-			if int(entry[9]) > 0:
-				stats["bad_frames"] = int(stats.get("bad_frames", 0)) + int(entry[9])
-			var k := int(entry[4])
-			# A tick far behind the newest is a save loaded (or a new session): start from it.
-			if k > newest_tick or (k >= 0 and k < newest_tick - 3600):
-				newest_tick = k
-			for answer: Dictionary in entry[5]:
-				answer_read.emit(answer)
-			_count_datagram(int(entry[6]), int(entry[0]), k, int(entry[7]), entry[8])
-		if Probing.on:
-			Probing.add("br_route", t_route)
+		var to_route := _route_pending.size() + parsed.size()
+		_route_parsed(parsed)
+		if _record_frames != null:
+			_record_frames.store_32(Engine.get_process_frames())
+			_record_frames.store_double(delta)
+			_record_frames.store_32(to_route - _route_pending.size())
+			_frame_line += 1
+	if replay_on:
+		_replay_step()
+	if _sends_log != null:
+		_sends_flush(_replay_line - 1 if replay_on else _frame_line - 1)
 	if not _holding and not _hold_kinds.is_empty():
 		_release_held()  # before newer messages, which wait behind these meanwhile
 	_drain()
@@ -970,6 +1097,58 @@ func _process(delta: float) -> void:
 	if _pending_resync > 0 and connected:
 		_send_resync()
 	_check_timeout()
+
+
+## The parsing thread's datagrams (entries: [bytes, messages, lengths, bad json, newest tick, cmdr answers,
+## datagram number, read usec, types, bad frames]) routed into the queues, in order, after those a
+## previous frame left (`_route_pending`). (--route-budget-msec) Routing costs the main thread about 6 us
+## a message (the reorder gate, the sequence check, the lanes' books), so a long frame's backlog of
+## datagrams routed in one go was a spike of its own on the next (4,400 messages: 27 ms); past the budget
+## the rest of the datagrams wait, whole, for the next frame (their read times stay, so the catch-up sees
+## them as old as they are). At least one datagram is routed a frame. 0: everything at once, as before.
+func _route_parsed(parsed: Array) -> void:
+	if not _route_pending.is_empty():
+		parsed = _route_pending + parsed if not parsed.is_empty() else _route_pending
+		_route_pending = []
+	if parsed.is_empty():
+		return
+	var t_route := Time.get_ticks_usec()  # (--stutter-probe: br_route, the parsed datagrams queued)
+	var budget := route_budget_usec
+	for i in parsed.size():
+		if budget > 0 and i > 0 and Time.get_ticks_usec() - t_route > budget:
+			_route_pending = parsed.slice(i)
+			stats["route_deferred"] = int(stats.get("route_deferred", 0)) + _route_pending.size()
+			break
+		var entry: Array = parsed[i]
+		_route_entry(entry)
+	if Probing.on:
+		Probing.add("br_route", t_route)
+
+
+func _route_entry(entry: Array) -> void:
+	stats["packets"] += 1
+	stats["bytes"] += int(entry[0])
+	var read_at := int(entry[7]) if int(entry[7]) > 0 else Time.get_ticks_usec()
+	if belt_messages_first or priority_queue:
+		_route(entry[1], entry[2], read_at)
+	else:
+		_waiting.append_array(entry[1])
+		_waiting_len.append_array(entry[2])
+		for m: Variant in (entry[1] as Array):
+			_waiting_usec.append(read_at)
+			_waiting_checked.append(0)
+			_waiting_kind_append(m, "")
+	if int(entry[3]) > 0:
+		stats["bad_json"] = int(stats.get("bad_json", 0)) + int(entry[3])
+	if int(entry[9]) > 0:
+		stats["bad_frames"] = int(stats.get("bad_frames", 0)) + int(entry[9])
+	var k := int(entry[4])
+	# A tick far behind the newest is a save loaded (or a new session): start from it.
+	if k > newest_tick or (k >= 0 and k < newest_tick - 3600):
+		newest_tick = k
+	for answer: Dictionary in entry[5]:
+		answer_read.emit(answer)
+	_count_datagram(int(entry[6]), int(entry[0]), k, int(entry[7]), entry[8])
 
 
 ## Nothing handled for TIMEOUT_MSEC (and no pause on purpose): the connection is lost.
@@ -1049,6 +1228,10 @@ var _waiting_len := PackedInt32Array()
 var _waiting_usec := PackedInt64Array()
 ## Whether reliable sequence number `r` was already verified on arrival in _route().
 var _waiting_checked := PackedByteArray()
+## (--coalesce-scan=kinds) Beside each message: WK_PLAIN, WK_SNAPSHOT (no `r`, a SINGLE_/MULTI_SNAPSHOT
+## type: what _coalesce_skips can skip) or WK_BARRIER; `_waiting_snaps` counts the snapshots from _waiting_at on.
+var _waiting_kind := PackedByteArray()
+var _waiting_snaps := 0
 var _waiting_at := 0
 ## Main-thread time a frame spends handling messages is its slice in frame_budget.gd (`messages`): a
 ## big base sends 6,000 belt items several times a second, which took 20-40 ms to handle in one frame
@@ -1084,6 +1267,7 @@ func _queue(packet: PackedByteArray) -> void:
 		_waiting_len.append(lengths[i])
 		_waiting_usec.append(Time.get_ticks_usec())
 		_waiting_checked.append(0)
+		_waiting_kind_append(read[0][i], "")
 
 
 ## A datagram's messages, with the JSON and RegEx of the thread it runs on: [messages (Dictionaries), their
@@ -1323,6 +1507,29 @@ func _route_one(msg: Variant, length: int, read_at: int) -> void:
 	_waiting_len.append(length)
 	_waiting_usec.append(read_at)
 	_waiting_checked.append(1 if priority_queue else 0)
+	_waiting_kind_append(msg, "")
+
+
+## (--coalesce-scan=kinds) The byte beside a message appended to _waiting: what the coalescing pass needs
+## to know of it, so it reads only the snapshot messages' Dictionaries (and counts them, `_waiting_snaps`).
+func _waiting_kind_append(msg: Variant, t: String) -> void:
+	var kind := WK_PLAIN
+	if msg is Dictionary:
+		var d: Dictionary = msg
+		if t == "":
+			t = str(d.get("t", ""))
+		if PRIO_BARRIERS.has(t):
+			kind = WK_BARRIER
+		elif not d.has("r") and (SINGLE_SNAPSHOT_MESSAGES.has(t) or MULTI_SNAPSHOT_MESSAGES.has(t)):
+			kind = WK_SNAPSHOT
+			_waiting_snaps += 1
+	_waiting_kind.append(kind)
+
+
+## The message at `idx` of _waiting leaves the queue (handled, coalesced or dropped): its kind's count.
+func _waiting_kind_out(idx: int) -> void:
+	if idx < _waiting_kind.size() and _waiting_kind[idx] == WK_SNAPSHOT:
+		_waiting_snaps = maxi(0, _waiting_snaps - 1)
 
 
 ## The cue from the game (welcome `cue`, message `cue`): kept, and told when it changed.
@@ -1482,9 +1689,24 @@ func _coalesce_skips_do(queue: Array, from_idx: int, stop_at_barrier: bool) -> D
 	var skips := {}
 	if not coalesce_updates or not world_ready or queue.size() - from_idx <= 1:
 		return skips
+	# (--coalesce-scan=kinds) The bulk queue: nothing to coalesce while no snapshot waits; otherwise the
+	# bytes say which messages to read at all.
+	var by_kind := coalesce_scan_kinds and is_same(queue, _waiting) and _waiting_kind.size() == queue.size()
+	if by_kind and _waiting_snaps <= 0:
+		stats["coalesce_skipped"] = int(stats.get("coalesce_skipped", 0)) + 1
+		return skips
+	stats["coalesce_scans"] = int(stats.get("coalesce_scans", 0)) + 1
 	var single_last := {}  # String type -> int last index
 	var multi_ticks := {}  # String type -> Dictionary(int k -> {"parts": int, "seen": Dictionary})
 	for i in range(from_idx, queue.size()):
+		if by_kind:
+			var kd := _waiting_kind[i]
+			if kd == WK_PLAIN:
+				continue
+			if kd == WK_BARRIER:
+				if stop_at_barrier:
+					break
+				continue
 		var item: Variant = queue[i]
 		if not (item is Dictionary):
 			continue
@@ -1529,6 +1751,14 @@ func _coalesce_skips_do(queue: Array, from_idx: int, stop_at_barrier: bool) -> D
 	if single_last.is_empty() and multi_best.is_empty():
 		return skips
 	for i in range(from_idx, queue.size()):
+		if by_kind:
+			var kd := _waiting_kind[i]
+			if kd == WK_PLAIN:
+				continue
+			if kd == WK_BARRIER:
+				if stop_at_barrier:
+					break
+				continue
 		var item: Variant = queue[i]
 		if not (item is Dictionary):
 			continue
@@ -1689,6 +1919,7 @@ func _drain() -> void:
 			var length := _waiting_len[idx] if idx < _waiting_len.size() else 0
 			var seq_checked := idx < _waiting_checked.size() and _waiting_checked[idx] != 0
 			_waiting_at += 1
+			_waiting_kind_out(idx)
 			if msg is Dictionary:
 				if _belt_barriers > 0 or _belts_behind > 0 or _prio_barriers > 0 or not _chunk_waiting.is_empty():
 					_routed_out(msg)
@@ -1729,6 +1960,8 @@ func _drain() -> void:
 		_waiting_len.clear()
 		_waiting_usec.clear()
 		_waiting_checked.clear()
+		_waiting_kind.clear()
+		_waiting_snaps = 0
 		_waiting_at = 0
 		_stale_until = 0
 	elif _waiting_at > 4096:
@@ -1736,6 +1969,7 @@ func _drain() -> void:
 		_waiting_len = _waiting_len.slice(_waiting_at)
 		_waiting_usec = _waiting_usec.slice(_waiting_at)
 		_waiting_checked = _waiting_checked.slice(_waiting_at)
+		_waiting_kind = _waiting_kind.slice(_waiting_at)
 		_stale_until = maxi(0, _stale_until - _waiting_at)
 		_waiting_at = 0
 
@@ -1750,6 +1984,7 @@ func _drop_stale() -> void:
 		var msg: Variant = _waiting[idx]
 		if books and msg is Dictionary:
 			_routed_out(msg as Dictionary)
+		_waiting_kind_out(idx)
 		_waiting[idx] = null
 	stale_dropped += maxi(0, until - _waiting_at)
 	_waiting_at = maxi(_waiting_at, until)
@@ -1843,7 +2078,116 @@ static func _int_or(v: Variant, default: int) -> int:
 	return default
 
 
+## The frame line this frame is on: a recording's (--belt-record, its `.frames` line) or a replay's (--belt-replay,
+## the recorded line handed over this frame); -1 with neither. Read after this node's _process (belt_items.gd's job
+## lockstep keys its jobs by it).
+func frame_line() -> int:
+	if replay_on:
+		return _replay_line - 1
+	if _record_frames != null:
+		return _frame_line - 1
+	return -1
+
+
+## (--belt-record, --belt-replay-log) What was sent since the last frame, as one line; files flushed every 30 frames
+## (the tool ends the client with taskkill).
+func _sends_flush(line: int) -> void:
+	_sends_mutex.lock()
+	var counts := _sends_count
+	var whole := _sends_whole
+	_sends_count = {}
+	_sends_whole = []
+	_sends_mutex.unlock()
+	if not counts.is_empty():
+		var rec := {"f": line, "s": counts}
+		if not whole.is_empty():
+			rec["c"] = whole
+		_sends_log.store_line(JSON.stringify(rec))
+	if Engine.get_process_frames() % 30 == 0:
+		_sends_log.flush()
+		if _record_frames != null:
+			_record_frames.flush()
+
+
+## (--belt-replay) Reads a --belt-record file and its `.frames`; the replay starts on the first frame the socket is open.
+func _replay_load(path: String) -> void:
+	_replay_data = FileAccess.get_file_as_bytes(path)
+	var fr := FileAccess.get_file_as_bytes(path + ".frames")
+	if _replay_data.is_empty() or fr.size() < 8 or fr.slice(0, 4).get_string_from_ascii() != "F3DF":
+		push_error("belt-replay: no recording (or no .frames) at %s" % path)
+		return
+	var o := 0
+	while o + 16 <= _replay_data.size():
+		var n := _replay_data.decode_u32(o)
+		if o + 16 + n > _replay_data.size():
+			break
+		_replay_offs.append(o + 16)
+		_replay_offs.append(n)
+		o += 16 + n
+	o = 8
+	var first := -1
+	while o + 16 <= fr.size():
+		var routed := fr.decode_u32(o + 12)
+		if first < 0 and routed > 0:
+			first = _replay_routes.size()
+		_replay_deltas.append(fr.decode_double(o + 4))
+		_replay_routes.append(routed)
+		o += 16
+	if first < 0:
+		push_error("belt-replay: %s routed nothing" % path)
+		_replay_routes = PackedInt32Array()
+		return
+	_replay_line = first
+	# (Godot keeps its own --fixed-fps out of the script's arguments: the tool says it again)
+	for arg in Switches.args():
+		if arg.begins_with("--belt-replay-fps="):
+			_replay_fps = int(arg.get_slice("=", 1))
+	_replay_not_finite = RegEx.create_from_string(NOT_FINITE)
+	route_budget_usec = 0  # (the recorded routing is handed over as it was: nothing deferred by this frame's time)
+	replay_on = true
+	print("[belt-replay] %d datagrams, %d frames from frame line %d, fixed fps %d%s" % [_replay_offs.size() / 2,
+		_replay_routes.size(), first, _replay_fps, "" if _replay_fps > 0 else " (none: deltas are this PC's, not the recording's)"])
+
+
+## (--belt-replay) This frame's datagrams, as the recording routed them; the next frame's delta; the recorded pace.
+func _replay_step() -> void:
+	if _replay_done:
+		return
+	if _replay_line >= _replay_routes.size() or _replay_dg * 2 >= _replay_offs.size():
+		_replay_done = true
+		Engine.time_scale = 1.0
+		if _sends_log != null:
+			_sends_log.store_line(JSON.stringify({"done": _replay_line, "datagrams": _replay_dg}))
+			_sends_log.flush()
+		print("[belt-replay] done: %d datagrams, frame line %d" % [_replay_dg, _replay_line])
+		return
+	if _replay_wall0 == 0:
+		_replay_wall0 = Time.get_ticks_usec()
+	var n := _replay_routes[_replay_line]
+	var parsed: Array = []
+	var now := Time.get_ticks_usec()
+	for i in n:
+		if _replay_dg * 2 >= _replay_offs.size():
+			break
+		var off := _replay_offs[_replay_dg * 2]
+		var packet := _replay_data.slice(off, off + _replay_offs[_replay_dg * 2 + 1])
+		_replay_dg += 1
+		parsed.append(_parse_entry(_replay_json, _replay_not_finite, packet, now))
+	if not parsed.is_empty():
+		_last_read_msec = Time.get_ticks_msec()
+		_route_parsed(parsed)
+	_replay_virtual_usec += _replay_deltas[_replay_line] * 1000000.0
+	_replay_line += 1
+	if _replay_fps > 0 and _replay_line < _replay_deltas.size():
+		Engine.time_scale = maxf(0.01, _replay_deltas[_replay_line] * float(_replay_fps))
+	# Held to the recorded pace: the jobs, budgets and timers that read the wall clock see it run as it did.
+	var ahead := _replay_virtual_usec - float(Time.get_ticks_usec() - _replay_wall0)
+	if ahead > 1000.0:
+		OS.delay_usec(int(minf(ahead, 100000.0)))
+
+
 func _exit_tree() -> void:
+	QuitTrace.note_unrecorded()
 	_stop_io()
 	send({"t": "bye"})
 
@@ -1867,11 +2211,20 @@ func send_priority(cmd: Dictionary) -> void:
 
 
 func send(cmd: Dictionary) -> void:
+	if OS.get_thread_caller_id() == OS.get_main_thread_id():
+		command_sent.emit(cmd)  # the parse thread's nacks go unseen (handlers touch nodes)
 	if capture != null:
 		capture.append(JSON.stringify(cmd))
 		return
 	if bind_error != OK or not _sock_bound():
 		return
+	if _sends_log != null:
+		var st := str(cmd.get("t", ""))
+		_sends_mutex.lock()
+		_sends_count[st] = int(_sends_count.get(st, 0)) + 1
+		if SENDS_KEPT_WHOLE.has(st):
+			_sends_whole.append(cmd.duplicate(true))
+		_sends_mutex.unlock()
 	var data := JSON.stringify(cmd).to_utf8_buffer()
 	var is_prio := priority_queue and PRIORITY_COMMANDS.has(str(cmd.get("t", "")))
 	if _io_thread != null:
@@ -1953,11 +2306,12 @@ func _send_hello() -> void:
 	# mg: mods' windows (mgui), as Settings → Interface says; 0 and the bridge doesn't read them.
 	# dq: every datagram numbered (its last line, `dg`), so lost ones are counted (`loss`).
 	# lv: told the counts of chunks kept after they leave the square (`kept`, world.gd's area cache).
+	# sxp: reads packed splitter rows in `bs.sx` (out0 -1, belt_items.gd's split_packed; it leaves them out when off).
 	# ie: inserter hands as events (inserter_arms.gd, --inserter-events): 1 instead of the samples
 	# (`ih`), 2 as well as them.
 	var welcomed_now := connected or (resync_guard and _welcome_read)
 	var hello := {"t": "hello", "v": PROTOCOL, "sid": _session, "w": 1 if welcomed_now else 0, "z": 1, "b": 1, "bs": 1,
-		"mg": 1 if mod_windows else 0, "dq": 1, "lv": 1}
+		"mg": 1 if mod_windows else 0, "dq": 1, "lv": 1, "sxp": 1}
 	if decoratives:
 		hello["dc"] = 1
 		# dd: how far they are drawn; a bridge before it sends every chunk's, as it always did.
@@ -1967,6 +2321,48 @@ func _send_hello() -> void:
 		hello["ie"] = inserter_events
 	if inserter_handoff:
 		hello["ho"] = 1
+	# lg: the bridge's lane groups (`bs` lg, only with its `/f3d-bs grp` on) read and kept (belt_groups.gd).
+	hello["lg"] = 1
+	# ss: the bridge's sources' schedule (`bs` ss / sv / sb, only with its `/f3d-bs sched_send` on) read and kept
+	# (belt_sched.gd).
+	hello["ss"] = 1
+	# gs: the lane groups' summaries (`bs` gs, the bridge's `/f3d-bs grp_sum`), only with --belt-verify-summary (live in
+	# the debug menu's Belt verification); kept and compared by belt_groups.gd.
+	if BeltGroupsSum.sum_on:
+		hello["gs"] = 1
+		# gr: whole group reads (`gre` asked, `bs` gr; the bridge's `/f3d-bs grp_read`), with --belt-verify-atomic.
+		if BeltGroupsSum.atomic_on:
+			hello["gr"] = 1
+	if BeltGroupsSum.exact_on:
+		hello["lg"] = 1
+		hello["gr"] = 1
+	if belt_verify_cert:
+		hello["cr"] = 1
+		hello["lg"] = 1
+		hello["gs"] = 1
+		hello["gr"] = 1
+	# vl: (belt-predict P7) this client verifies its grouped lanes' reads (--belt-verify-lane): the bridge may leave
+	# out the reads that makes pointless (`/f3d-bs grp_nopc`, `grp_norun`).
+	if BeltGroupsSum.lane_on:
+		hello["vl"] = 1
+	# sp: it predicts the drills' puts itself (--belt-verify-predict; the bridge's sched_noread leaves their reads out).
+	if belt_predict:
+		hello["sp"] = 1
+		# spm: the machine chains too (--belt-verify-mach).
+		if belt_predict_mach:
+			hello["spm"] = 1
+		# spl: the loaders too (--belt-verify-loader).
+		if belt_predict_loader:
+			hello["spl"] = 1
+	# hp: inserters by the hand (--belt-verify-hand, G4a).
+	if belt_verify_hand:
+		hello["hp"] = 1
+	# wlp: its square's new lanes loaded first while it walks (the bridge's `/f3d-bs walk_load_prio`).
+	if belt_walk_prio:
+		hello["wlp"] = 1
+	# sq: carries settled splitter sides on by the rule (--belt-verify-split-quiet; the bridge's `/f3d-bs split_quiet`).
+	if belt_split_quiet:
+		hello["sq"] = 1
 	# pn: the player this PC's Factorio joins as (Ctrl+F9's), who plays this client's character there.
 	if factorio_player != "":
 		hello["pn"] = factorio_player
@@ -1975,6 +2371,9 @@ func _send_hello() -> void:
 		hello["bin"] = WireDecode.WIRE_VERSION
 	if robot_sim:
 		hello["rb"] = 1
+	_rci_sent = 1 if robot_cargo_items else 0
+	if robot_cargo_items:
+		hello["rci"] = 1
 	if distant_horizon_enabled:
 		hello["lod"] = 1
 	send(hello)
@@ -2104,7 +2503,12 @@ func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> voi
 		# The bridge's work per tick (once a second): kept here for whatever reads it.
 		work_budget = msg
 		work_budget_msec = Time.get_ticks_msec()
+		work_budget_updated.emit(msg)
 		return
+	if t == "eprops":
+		msg = _eprops_join.add(msg)
+		if msg.is_empty():
+			return  # more parts to come
 	if _hold_kinds.has(t):
 		_held.append(msg)
 		if _holding and _held.size() - _held_at >= HELD_MAX:
@@ -2128,6 +2532,9 @@ var _hold_kinds := {}
 var _holding := false
 var _held: Array = []
 var _held_at := 0
+## `eprops` in parts (eprops-split), joined into one message before it is handled.
+const PartsJoin := preload("res://scripts/net/parts_join.gd")
+var _eprops_join := PartsJoin.new()
 ## The most that wait (a few minutes of a busy base's updates); past it they are let go.
 const HELD_MAX := 200000
 ## Main-thread time a frame gives to handling what waited (as the messages' own slice).

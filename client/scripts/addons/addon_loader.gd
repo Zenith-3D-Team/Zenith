@@ -33,8 +33,8 @@ const API_VERSION := 1
 ## api.sound.loop / update_loop / stop_loop; 1.9: api.creatures; 1.91: api.world.tick, smooth_tick and cue_tick,
 ## the game's tick for timed scenes; levels are numbers, so the one after 1.9 is 1.91, not 1.10; 1.92: api.cue_changed
 ## and a cue the game sets while running; 1.93: api.native_class; 1.94: api.world.prepare_view, release_view and mark_cut;
-## 1.95: api.creatures.make_ragdoll_part_nodes). An addon.json may ask for 1.1 to 1.95; 1 means any 1.x.
-const API_LEVEL := 1.95
+## 1.95: api.creatures.make_ragdoll_part_nodes; 1.96: api.jobs, Zenith's job threads; 1.97: api.fx, machine smoke/steam plumes and drill ground dust). An addon.json may ask for 1.1 to 1.97; 1 means any 1.x.
+const API_LEVEL := 1.97
 const MANIFEST := "addon.json"
 ## Ids are folder-like names: lower case letters, digits, - and _.
 const ID_CHARS := "abcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -48,9 +48,12 @@ static var cache_root := "user://addons-cache"
 
 
 ## [[folder, source], ...] in the order they are searched. Source: "command line", "user", "Zenith".
+## --no-addons: none at all (the settings file's and user folder's too), for bare test runs.
 static func folders() -> Array:
 	if not test_folders.is_empty():
 		return test_folders.map(func(f: String) -> Array: return [f, "test"])
+	if Switches.has("--no-addons"):
+		return []
 	var out: Array = []
 	var given := Settings.arg_value("--addons=")
 	if given != "":

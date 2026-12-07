@@ -34,6 +34,8 @@ const Probing := preload("res://scripts/debug/probing.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const Switches := preload("res://scripts/switches.gd")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 ## Placeholders' item models (the old res://assets/models/items/ moved there).
 const DIR := "res://assets/models/packs/placeholders/items/"
 ## Item colours are picked from icons that are drawn lit already; under the sun they'd read
@@ -62,9 +64,11 @@ const PBR_META := &"item_pbr"
 ## `--item-materials=old`: a modeller's item model drawn by its colours and one shared picture alone, as
 ## before 0.2.2 (own_look off).
 static var own_materials := not Switches.has("--item-materials=old")
-## `--item-glass=dither`: an own-look item's see-through surfaces dithered in the opaque pass (stippled, more
-## see-through than the file says), as the first 0.2.2 drawing did, not blended (dressed).
-static var glass_blend := not Switches.has("--item-glass=dither")
+## An own-look item's see-through surfaces (a flask's glass and liquid) are alpha-hashed: dithered in the opaque
+## pass, so overlapping flasks on a belt never blend in an unstable order (Godot sorts transparent draws per
+## MultiMesh, not per instance; the temporal AA / FSR / DLSS smooth the stipple). `--item-glass=old`: blended in
+## the transparent pass, as before (dressed).
+static var glass_blend := Switches.has("--item-glass=old")
 ## `--item-lod=off`: keep multi-surface own-material items (transparent glass, multi-pass) at all distances
 ## instead of switching to a merged single-surface opaque mesh at mid/far range.
 static var item_lod := Switches.on("--item-lod")
@@ -224,14 +228,13 @@ static func mesh_for(item: String, variant := 0) -> Mesh:
 	if _cache.has(key):
 		return _cache[key]
 	if _jobs.has(key):
-		if WorkerThreadPool.is_task_completed(int((_jobs[key] as Array)[0])):
+		if JobPool.is_done(int((_jobs[key] as Array)[0])):
 			_finish_job(key)
 			if _cache.has(key):
 				return _cache[key]
 		else:
-			# A read still running on a worker is not waited for: read here as before, its result dropped
-			# (ready() waits for the finished task later; its holder kept till then, _hold_off).
-			_orphans.append(_hold_off(_jobs[key]))
+			# A read still running on a worker is not waited for: read here as before, its result dropped.
+			_drop_job(_jobs[key])
 			_jobs.erase(key)
 	var path := ModelPacks.item_model_path(item, maxi(variant, 0)) if item != "" else ""
 	var mesh: Mesh = null
@@ -298,9 +301,48 @@ static func read(path: String) -> Mesh:
 	return _read_gltf(path, is_pbr, ModelPacks.owns(path))
 
 
-## Whether read() takes `path` through ResourceLoader (an imported scene): the main thread's only.
+## Whether read() takes `path` through ResourceLoader (an imported scene). A PBR one is finished from its renderer
+## copy (_finish_mesh reads its arrays back), so on the main thread; a plain one is read on a job thread
+## (_read_scene) when scenes_later. `--item-scenes-later=old`: every res:// item through its imported scene, its
+## .glb not looked at (0.3.1's exported game, which had no item .glb files).
 static func _main_only(path: String, is_pbr: bool) -> bool:
-	return path.begins_with("res://") and not (is_pbr and FileAccess.file_exists(path))
+	return path.begins_with("res://") and not (is_pbr and not scenes_old and FileAccess.file_exists(path))
+
+
+## --item-scenes-later: Zenith's own imported item scenes without PBR (res://, read through ResourceLoader) are read
+## on a job thread too, the item drawn without its model till then (ready()), as a .glb is; the 4K walk's frames over
+## 33 ms were nearly all these reads on the main thread (12-25 ms each, walk-4k). `=off`: on the main thread as
+## before; `=old`: also as before (=off) and every res:// item through its scene even with its .glb there.
+static var scenes_later := Switches.value("--item-scenes-later", "on") == "on"
+static var scenes_old := Switches.value("--item-scenes-later", "on") == "old"
+
+
+## An imported item scene read on a job thread (_ready_key): a plain (non-PBR) one only, which needs nothing back
+## from the renderer. Its own copy (CACHE_MODE_IGNORE_DEEP): never put in ResourceLoader's cache, but Godot 4.7.2
+## still lists it as in progress when nothing else loads that path (resource_loader.cpp ~819-828), so a load of
+## the same path on the main thread (mesh_for overtaking it, ItemModels.read) can join it and wait for the rest of
+## this read (at most what the main-thread read cost before). The mesh is the first MeshInstance3D's
+## in the scene's own state (_scene_mesh, as _mesh_of finds it), no node made.
+static func _read_scene(path: String) -> Mesh:
+	if not ResourceLoader.exists(path):
+		return null
+	return _scene_mesh(ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP) as PackedScene)
+
+
+## The mesh of the first MeshInstance3D (tree order) in `packed`'s state, as _mesh_of finds it by instancing it.
+static func _scene_mesh(packed: PackedScene) -> Mesh:
+	if packed == null:
+		return null
+	var state := packed.get_state()
+	for i in state.get_node_count():
+		var type := state.get_node_type(i)
+		if type != &"MeshInstance3D" and not (type != &"" and ClassDB.is_parent_class(type, &"MeshInstance3D")):
+			continue
+		for p in state.get_node_property_count(i):
+			if state.get_node_property_name(i, p) == &"mesh":
+				return state.get_node_property_value(i, p) as Mesh
+		return null  # (the first one, with no mesh: as _mesh_of)
+	return null
 
 
 ## A .glb or .gltf read as it is (read()); touches nothing shared, so it also runs on a worker thread (ready()).
@@ -956,7 +998,8 @@ static func dressed_lod(mesh: Mesh, shader: Shader, lod_dist: float) -> Mesh:
 		_add(out, _peek(detailed, i))
 		var m := detailed.surface_get_material(i) as ShaderMaterial
 		if m != null:
-			var dup := m.duplicate() as ShaderMaterial
+			# (copy_material: duplicate() would ask the renderer for every uniform; --render-reads=old: duplicate())
+			var dup := RenderReads.copy_material(m)
 			dup.set_shader_parameter("lod_max_sq", dist_sq)
 			out.surface_set_material(i, dup)
 	_add(out, _peek(simple, 0))
@@ -991,6 +1034,11 @@ static func _mesh_tri_count(mesh: Mesh) -> int:
 		return 0
 	var total := 0
 	for i in mesh.get_surface_count():
+		if cpu_arrays and mesh is ArrayMesh:
+			# An ArrayMesh's count from its own index and vertex counts: no arrays (a renderer read without a
+			# CPU copy) needed (--render-reads=old: from the arrays).
+			total += RenderReads.triangles(mesh, i)
+			continue
 		var arrays := _peek(mesh, i)
 		var idx: Variant = arrays[Mesh.ARRAY_INDEX]
 		if idx is PackedInt32Array and not (idx as PackedInt32Array).is_empty():
@@ -1785,7 +1833,7 @@ static func _coloured(mesh: Mesh) -> Mesh:
 ## or .gltf not read yet is read on a worker thread (GLTFDocument, as model_library.gd's Load reads buildings, not
 ## ResourceLoader's threaded loads, which deadlocked at start: see mesh_for) and this says no until it is in;
 ## the callers (item_cards.gd, belt_lanes.gd) draw the item meanwhile without its model and look again each frame.
-## Zenith's own imported scenes (res://, ResourceLoader) are still read here. 4-14 ms on the main thread each time a
+## Zenith's own imported scenes (res://) are read on the job pool too (--item-scenes-later, off = here). 4-14 ms on the main thread each time a
 ## new item kind came into view on Zenith Test, 24-35 ms on a megabase (R&D run-spikes).
 ## `--item-models-later=off`: read here at once, as before.
 static func ready(item: String) -> bool:
@@ -1797,8 +1845,8 @@ static func ready(item: String) -> bool:
 	if not _orphans.is_empty():
 		for i in range(_orphans.size() - 1, -1, -1):
 			var orphan: Array = _orphans[i]
-			if WorkerThreadPool.is_task_completed(int(orphan[0])):
-				WorkerThreadPool.wait_for_task_completion(int(orphan[0]))
+			if JobPool.is_done(int(orphan[0])):
+				JobPool.finish(int(orphan[0]))
 				_orphans.remove_at(i)  # (its mesh freed with `orphan` here, outside the pool's lock)
 	if _all_ready.has(item):
 		return true
@@ -1813,14 +1861,17 @@ static func ready(item: String) -> bool:
 
 ## --item-models-later=off: item models read on the main thread when first asked for (ready, mesh_for).
 static var later := Switches.on("--item-models-later")
-## Reads on worker threads: key -> [task id, [mesh], path, is_pbr].
+## Reads on Zenith's job threads (job_pool.gd, NEAR lane: the view waits for them), not WorkerThreadPool, whose
+## tasks Godot's render thread picks up while it waits for commands (a read there held every draw till it
+## returned); --job-pool=off: on WorkerThreadPool as before. key -> [job id, [mesh], path, is_pbr, on the native pool].
 static var _jobs := {}
 ## Models read on a worker so far (for tests and probes).
 static var reads_later := 0
 ## Items whose model and variants are all in (ready()'s answer without asking the packs again); emptied with the cache.
 static var _all_ready := {}
-## Worker reads overtaken by a read on the main thread (mesh_for): [task id, its result's holder], waited for once
-## finished (_hold_off: the holder kept here so the mesh isn't freed inside the wait).
+## Worker reads overtaken by a read on the main thread (mesh_for), on WorkerThreadPool (--job-pool=off): [task id,
+## its result's holder], waited for once finished (_hold_off: the holder kept here so the mesh isn't freed inside the
+## wait). The native pool's are cancelled instead (_drop_job).
 static var _orphans: Array = []
 
 
@@ -1833,13 +1884,25 @@ static func _hold_off(job: Array) -> Array:
 	return [int(job[0]), job[1]]
 
 
+## An overtaken read let go (mesh_for). On the native pool it is cancelled: a queued one never runs, a running one
+## is dropped by the pool's next drain once done (JobPool.pump, main thread; its lambda holds the holder, so the mesh
+## goes there, never on a job thread or inside a wait). Till that drain the cancelled read keeps its mesh: the pump
+## comes only from ModelLibrary.poll() (each game frame), else from JobPool.quit(). On WorkerThreadPool it waits in _orphans as before.
+static func _drop_job(job: Array) -> void:
+	if job.size() > 4 and bool(job[4]) and JobPool.native():
+		JobPool.cancel(int(job[0]))
+	else:
+		_orphans.append(_hold_off(job))
+
+
 static func _ready_key(item: String, v: int) -> bool:
 	var key := item if v <= 0 else "%s#%d" % [item, v]
 	if _cache.has(key):
 		return true
 	var path := ModelPacks.item_model_path(item, v) if item != "" else ""
 	var is_pbr := ModelPacks.pbr(path) if path != "" else false
-	if path == "" or _main_only(path, is_pbr):
+	var scene := path != "" and _main_only(path, is_pbr)
+	if path == "" or (scene and (is_pbr or not scenes_later)):
 		mesh_for(item, v)
 		return true
 	var job: Array = _jobs.get(key, [])
@@ -1847,9 +1910,12 @@ static func _ready_key(item: String, v: int) -> bool:
 		var holder := [null]
 		var owns := ModelPacks.owns(path)
 		var fn := func() -> void: holder[0] = _read_gltf(path, is_pbr, owns)
-		_jobs[key] = [WorkerThreadPool.add_task(fn, false, "item model " + key), holder, path, is_pbr]
+		if scene:
+			fn = func() -> void: holder[0] = _read_scene(path)
+		var id := JobPool.submit(fn, JobPool.NEAR, "item model " + key)
+		_jobs[key] = [id, holder, path, is_pbr, JobPool.native()]
 		return false
-	if not WorkerThreadPool.is_task_completed(int(job[0])):
+	if not JobPool.is_done(int(job[0])):
 		return false
 	_finish_job(key)
 	return _cache.has(key)
@@ -1868,13 +1934,32 @@ static func wait_all() -> void:
 	_jobs.clear()
 	_orphans.clear()
 	var t0 := Time.get_ticks_msec()
+	var native := JobPool.native()
 	for w: Array in waits:
 		var task := int(w[0])
-		while not WorkerThreadPool.is_task_completed(task) and Time.get_ticks_msec() - t0 < 10000:
+		if native:
+			# A finished read let go here (the usual case: never claimed). A queued one cancelled: it never runs
+			# (JobPool.wait would run it here, on this thread). A running one (cancel marks it) waited for while it
+			# runs, then let go. A serial the pool no longer knows (finished and freed between the two asks) is
+			# not running: nothing to wait for. The holder in `w` keeps the mesh till waits.clear().
+			if JobPool.is_done(task):
+				JobPool.finish(task)
+				continue
+			if JobPool.cancel(task):
+				continue
+			while JobPool.running(task) and Time.get_ticks_msec() - t0 < 10000:
+				RenderingServer.force_sync()
+				OS.delay_msec(1)
+			if JobPool.running(task):
+				push_warning("[items] an item model's read still running at quit: not waited for")
+			else:
+				JobPool.release(task)
+			continue
+		while not JobPool.is_done(task) and Time.get_ticks_msec() - t0 < 10000:
 			RenderingServer.force_sync()
 			OS.delay_msec(1)
-		if WorkerThreadPool.is_task_completed(task):
-			WorkerThreadPool.wait_for_task_completion(task)
+		if JobPool.is_done(task):
+			JobPool.finish(task)
 		else:
 			push_warning("[items] an item model's read still running at quit: not waited for")
 	waits.clear()
@@ -1885,7 +1970,7 @@ static func wait_all() -> void:
 static func _finish_job(key: String) -> void:
 	var job: Array = _jobs[key]
 	_jobs.erase(key)
-	WorkerThreadPool.wait_for_task_completion(int(job[0]))
+	JobPool.finish(int(job[0]))
 	if _cache.has(key):
 		return
 	var at := key.rfind("#")

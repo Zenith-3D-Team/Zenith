@@ -20,6 +20,12 @@ hands at once) or more than --most-off unseen + phantoms.
 
 --sim: the replay's --sim-dump (the simulation's own items at each of its steps): each item's move
 beside the game's own over the same ticks; says how many moved otherwise.
+
+Motion by drawn uid (belt_view_check.MotionScorer, BELT-SIM-FIXES section 0; measurement only): per tick, jumps
+(moved more than a belt's travel + --allow, or against the lane), frozen (drawn standing while the game's same uid
+moves), ghost_moving (the inverse), same_kind_phantom (a drawn uid the game has nowhere within 0.15 tile, though a
+game item of its kind is: what the by-name match hides), early_stop (stood 20+ ticks before the game's did; needs
+--every-tick). Exit 1 when one tick has more than --most-jumps or --most-frozen.
 """
 
 import argparse
@@ -97,6 +103,8 @@ def drawn_jumps(truth, path, allow, show, trace, from_tick, tol=0.15):
     # The bridge's item ids against the recording's names: by the lane each drawn thing is on.
     kinds = {}
     prev = {}
+    dirs = bvc.lane_dirs(truth)
+    motion = bvc.MotionScorer(step=max(steps.values() or [8]) / 256.0, allow=allow, tol=tol)
     prev_t = None
     per_tick = []  # (tick, jumps, the largest, unseen, phantoms, drawn, game)
     examples = []
@@ -118,6 +126,8 @@ def drawn_jumps(truth, path, allow, show, trace, from_tick, tol=0.15):
                 if iid not in kinds and its and len(set(its)) == 1 and 1 <= its[0] <= len(names):
                     kinds[iid] = names[its[0] - 1]
         c, _ = bvc.score_live_tick(game, (uids, idr, x, z, shown), placer, names, kinds, bounds, tol)
+        motion.step_tick(t, bvc.drawn_motion_view((uids, idr, x, z, shown), kinds, dirs, bounds),
+                         bvc.game_motion_view(game, placer, names, dirs))
         cur = []
         for i in range(len(uids)):
             if shown[i]:
@@ -164,7 +174,7 @@ def drawn_jumps(truth, path, allow, show, trace, from_tick, tol=0.15):
         prev, prev_t = cur, t
     if not per_tick:
         print("drawn: no recorded tick was drawn")
-        return 0, 0
+        return 0, 0, motion
     n = len(per_tick)
     tj = sum(p[1] for p in per_tick)
     game_n = sum(p[4] for p in per_tick)
@@ -182,7 +192,11 @@ def drawn_jumps(truth, path, allow, show, trace, from_tick, tol=0.15):
             print("  tick %d: %d appeared or vanished (an appeared one's nearest vanished one up to %.2f tile off), %d of the game's %d items unseen, %d phantoms of %d drawn" % p)
     for e in sorted(examples, key=lambda e: -e[2])[:min(show, 6)]:
         print("  thing %d at tick %d: appeared at (%.2f, %.2f) on lane %d, the nearest that vanished %.2f tile off" % (e[1], e[0], e[3], e[4], e[5], e[2]))
-    return max(p[1] for p in per_tick), max(p[3] + p[5] for p in per_tick)
+    print("drawn: " + bvc.format_motion(motion.summary()))
+    for e in sorted(motion.events, key=lambda e: -e[3])[:min(show, 6)]:
+        if e[1] not in ("same_kind_phantom",):
+            print("  tick %d: thing %d %s (%.3f)" % (e[0], e[2], e[1], e[3]))
+    return max(p[1] for p in per_tick), max(p[3] + p[5] for p in per_tick), motion
 
 
 def main(argv=None):
@@ -194,6 +208,8 @@ def main(argv=None):
     ap.add_argument("--allow", type=float, default=0.07, help="tiles a drawn thing may be off its motion")
     ap.add_argument("--most", type=int, default=4, help="things appearing or vanishing in one tick that still pass")
     ap.add_argument("--most-off", type=int, default=6, help="unseen + phantoms in one tick that still pass")
+    ap.add_argument("--most-jumps", type=int, default=4, help="drawn uids that jump in one tick (by uid) that still pass")
+    ap.add_argument("--most-frozen", type=int, default=4, help="drawn uids frozen while the game's moves, in one tick, that still pass")
     ap.add_argument("--from-tick", type=int, default=0)
     ap.add_argument("--trace", type=int, default=0, help="print this drawn thing's place every tick")
     ap.add_argument("--list", type=int, default=12)
@@ -203,8 +219,9 @@ def main(argv=None):
     if a.sim:
         bad = sim_jumps(truth, a.sim, a.step, a.allow, a.list) > 0 or bad
     if a.draw:
-        j, off = drawn_jumps(truth, a.draw, a.allow, a.list, a.trace, a.from_tick)
-        bad = bad or j > a.most or off > a.most_off
+        j, off, motion = drawn_jumps(truth, a.draw, a.allow, a.list, a.trace, a.from_tick)
+        ms = motion.summary()
+        bad = bad or j > a.most or off > a.most_off or ms["max_jumps"] > a.most_jumps or ms["max_frozen"] > a.most_frozen
     print("jumps: %s" % ("FAIL" if bad else "PASS"))
     return 1 if bad else 0
 

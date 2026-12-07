@@ -318,14 +318,14 @@ func _shot_settle(w) -> void:
 	cam.free()
 
 
-## The Cinematic shaders add-on (addons-src/): the add-on is the look, on while it is on, with TAA
+## The Cinematic shaders add-on (its clone, AddonSources): the add-on is the look, on while it is on, with TAA
 ## while its look is in use; switched off, the Factorio look and the player's own TAA come back.
 
 
 func _cinematic_shaders(fake) -> void:
-	var src := ProjectSettings.globalize_path("res://").path_join("../addons-src/cinematic-shaders").simplify_path()
-	if not DirAccess.dir_exists_absolute(src):
-		check(false, "cinematic shaders: the add-on's folder is at " + src)
+	var src: String = AddonSources.find("cinematic-shaders")
+	if src == "":
+		check(not AddonSources.required(), AddonSources.skip_note("cinematic-shaders"))
 		return
 	var look_before = Settings.get_value("graphics", "look")
 	var vp := get_viewport()
@@ -347,7 +347,7 @@ func _cinematic_shaders(fake) -> void:
 	host.autoload = false
 	host.main = fake
 	add_child(host)
-	host.load_all([[src.get_base_dir(), "test"]])
+	host.load_all([[src, "test"]])
 	await get_tree().process_frame
 	var m := host.find("cinematic-shaders")
 	var node: Node = m.get("node")
@@ -998,6 +998,66 @@ func _light_env(look_id: String) -> void:
 	lk.put_light_env(true)
 	check(((lk.env_put["ground"] as Vector3) - (lk.env_put["sky"] as Vector3) * 0.5).length() < 1e-4,
 		"light env: in space no ground, the lower half half the ambient")
+	var space_mat := ShaderMaterial.new()
+	space_mat.shader = preload("res://shaders/space_sky.gdshader")
+	var space_sky_res := Sky.new()
+	space_sky_res.sky_material = space_mat
+	e.sky = space_sky_res
+	e.ambient_light_energy = 0.6
+	e.ambient_light_color = Color(0.75, 0.78, 0.82)
+	s.light_energy = 1.1
+	lk.apply(0.0, 0.0, "", true)
+	var sp_put_sky: Vector3 = lk.env_put["sky"]
+	var sp_mat_sky: Vector3 = space_mat.get_shader_parameter("env_sky")
+	var sp_mat_ground: Vector3 = space_mat.get_shader_parameter("env_ground")
+	check(space_sky_res.radiance_size == Looks.LIGHT_ENV_RADIANCE and float(space_mat.get_shader_parameter("env_on")) > 0.5
+		and sp_mat_sky.is_equal_approx(sp_put_sky) and sp_mat_ground.is_equal_approx(sp_put_sky * 0.5),
+		"light env: space_sky receives lighting environment (env_on, env_sky, env_ground = 0.5 * env_sky)")
+	Looks.light_tune = {"ambient_energy": 1.8}
+	e.ambient_light_energy = 0.6
+	lk.apply(0.0, 0.0, "", true)
+	var sp_hi_sky: Vector3 = space_mat.get_shader_parameter("env_sky")
+	var sp_hi_ground: Vector3 = space_mat.get_shader_parameter("env_ground")
+	Looks.light_tune = {"ambient_energy": 0.0}
+	e.ambient_light_energy = 0.6
+	lk.apply(0.0, 0.0, "", true)
+	var sp_zero_sky: Vector3 = space_mat.get_shader_parameter("env_sky")
+	var sp_zero_ground: Vector3 = space_mat.get_shader_parameter("env_ground")
+	check(sp_hi_sky.x > sp_mat_sky.x * 1.5 and sp_hi_ground.is_equal_approx(sp_hi_sky * 0.5)
+		and sp_zero_sky.is_zero_approx() and sp_zero_ground.is_zero_approx(),
+		"light env: ambient_energy in space scales space_sky env_sky/env_ground and reaches zero at 0")
+	Looks.light_tune = {}
+	e.sky = sky
+	var space_sky_text := FileAccess.get_file_as_string("res://shaders/space_sky.gdshader")
+	check(space_sky_text.contains("AT_CUBEMAP_PASS && env_on > 0.5")
+		and space_sky_text.contains("uniform float env_on")
+		and space_sky_text.contains("uniform vec3 env_sky")
+		and space_sky_text.contains("uniform vec3 env_ground"),
+		"light env: space_sky.gdshader declares env uniforms and draws lighting environment in AT_CUBEMAP_PASS")
+	check(is_equal_approx(PlanetSky.space_ambient_arg(PackedStringArray()), PlanetSky.SPACE_AMBIENT)
+		and is_equal_approx(PlanetSky.space_ambient_arg(PackedStringArray(["--space-ambient=old"])), PlanetSky.SPACE_AMBIENT_OLD)
+		and is_equal_approx(PlanetSky.space_ambient_arg(PackedStringArray(["--space-ambient=1.6"])), 1.6),
+		"space ambient: default %.2f, --space-ambient=old %.2f, custom number parsed" % [PlanetSky.SPACE_AMBIENT, PlanetSky.SPACE_AMBIENT_OLD])
+	var was_sa := PlanetSky.space_ambient
+	PlanetSky.space_ambient = PlanetSky.SPACE_AMBIENT
+	sky_node.apply(e, s, 0.0, 0.0, 0.0, true)
+	var space_applied_amb := e.ambient_light_energy
+	PlanetSky.space_ambient = was_sa
+	check(space_applied_amb > 0.6 * PlanetSky.SPACE_AMBIENT_OLD,
+		"space ambient: PlanetSky.apply in space lifts ambient above old 0.65 level (%.3f)" % space_applied_amb)
+	check(is_equal_approx(PlanetSky.SPACE_AMBIENT, 0.65), "space ambient: default is 0.65")
+	var dbg_sa = load("res://scripts/ui/factorio/debug_menu.gd").new()
+	PlanetSky.space_ambient = 0.65
+	dbg_sa._live_put("space_ambient", 1.25)
+	check(is_equal_approx(dbg_sa.live_value("space_ambient"), 1.25), "space ambient: debug slider sets the level")
+	sky_node.apply(e, s, 0.0, 0.0, 0.0, true)
+	var amb_125 := e.ambient_light_energy
+	dbg_sa._live_put("space_ambient", 0.65)
+	sky_node.apply(e, s, 0.0, 0.0, 0.0, true)
+	check(amb_125 > 1.5 * e.ambient_light_energy and e.ambient_light_energy > 0.0,
+		"space ambient: platform ambient follows the slider (1.25 -> %.3f, 0.65 -> %.3f)" % [amb_125, e.ambient_light_energy])
+	PlanetSky.space_ambient = was_sa
+	dbg_sa.free()
 	lk._light_env_sky = false
 	lk._env_release()
 	e.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR

@@ -127,13 +127,13 @@ func _weather_api(api, host, fake) -> void:
 	sky.queue_free()
 
 
-## Immersive Weather add-on (addons-src/immersive-weather/): Phase 1 Nauvis states, gating, audio, panel.
+## Immersive Weather add-on (its clone, AddonSources): Phase 1 Nauvis states, gating, audio, panel.
 
 
 func _immersive_weather(fake) -> void:
-	var src := ProjectSettings.globalize_path("res://").path_join("../addons-src/immersive-weather").simplify_path()
-	if not DirAccess.dir_exists_absolute(src):
-		check(false, "immersive weather: the add-on's folder is at " + src)
+	var src: String = AddonSources.find("immersive-weather")
+	if src == "":
+		check(not AddonSources.required(), AddonSources.skip_note("immersive-weather"))
 		return
 	var was_planet: String = str(fake._planet_sky.planet)
 	var was_space: bool = bool(fake._space)
@@ -146,7 +146,7 @@ func _immersive_weather(fake) -> void:
 	host.autoload = false
 	host.main = fake
 	add_child(host)
-	host.load_all([[src.get_base_dir(), "test"]])
+	host.load_all([[src, "test"]])
 	await get_tree().process_frame
 	var m := host.find("immersive-weather")
 	var node: Node = m.get("node")
@@ -220,7 +220,7 @@ func _immersive_weather(fake) -> void:
 			"wet_darken", "ground_puddles_enabled", "puddle_amount", "puddle_scale", "puddle_reflect",
 			"model_puddles_enabled", "model_puddles_strength", "rain_ripples_enabled",
 			"rain_ripples_strength", "vehicle_puddle_splashes_enabled", "vehicle_puddle_splash_strength",
-			"vehicle_puddle_rumble_enabled", "vehicle_puddle_audio_enabled",
+			"vehicle_puddle_rumble_enabled", "vehicle_puddle_audio_enabled", "vehicle_puddle_impacts",
 			"lightning_enabled", "lightning_bolts_enabled", "lightning_frequency",
 			"flash_brightness", "camera_rumble_enabled", "camera_rumble_strength", "audio_enabled", "audio_volume", "wind_volume", "rain_volume", "thunder_volume",
 			"use_factorio_audio", "strike_list", "storm_wind"]:
@@ -957,6 +957,81 @@ class FakeDriverAvatar extends Node3D:
 	var vehicle := 42
 
 
+## The owner's "footstep sound while driving the tank": a tank (and a car) driven straight at 12 tiles/s over
+## a field of small puddles. Each wheel's or track's entry used to play a puddle impact (thump + splash), so a
+## run of puddles thumped every 0.35-0.6 s, a walking rhythm; "entries" (the default) plays one only for the
+## vehicle driving in from dry ground, at most one in IMPACT_GAP_*. "every" keeps the old rhythm.
+## The impacts the puddle code asks for are counted (the sound's own 220 ms real-time cooldown is reset
+## before each step, as the test runs faster than real time).
+func _iw_impact_rhythm(node: Node, movers: Node, focus: Vector2) -> void:
+	var st = node.api.settings
+	var pfx = node.puddle_fx
+	var pa = node.puddle_audio
+	pa.make_now()
+	var d = node.director
+	d.jump_to("heavy_downpour")
+	d.ground_wetness = 0.9
+	d.puddle_level = 0.9
+	movers.unit_yaw = 0.0
+	# The lane (x) whose wheels and tracks cross the most puddle edges over the 80 tiles driven.
+	var lane_x := focus.x
+	var most := -1
+	for dx in range(-24, 25):
+		var x := focus.x + float(dx)
+		var edges := 0
+		for em: Vector2 in pfx.TANK_EMITTERS:
+			var wet := false
+			var zz := focus.y + 40.0
+			while zz > focus.y - 40.0:
+				var depth := float(pfx.puddle_depth_at(x + em.x, zz + em.y, 0.9, 0.12, 1.0))
+				if not wet and depth >= 0.20:
+					edges += 1
+				wet = depth >= 0.15 if wet else depth >= 0.20
+				zz -= 0.5
+		if edges > most:
+			most = edges
+			lane_x = x
+	for kind in ["tank", "car"]:
+		movers.proto_name = kind
+		var gaps: Dictionary = (pfx.get_script() as Script).get_script_constant_map()
+		var gap: float = float(gaps.get("IMPACT_GAP_TANK", 1.6)) if kind == "tank" else float(gaps.get("IMPACT_GAP_CAR", 1.1))
+		for mode in ["every", "entries"]:
+			st.set_value("vehicle_puddle_impacts", mode, false)
+			pfx.clear()
+			movers.unit_id += 1  # a new track each run
+			var times: Array = []
+			var dt := 0.05
+			var t := 0.0
+			var z := focus.y + 40.0
+			movers.unit_pos = Vector3(lane_x, 0.0, z)
+			node._process(dt)
+			while z > focus.y - 40.0:
+				z -= 12.0 * dt
+				t += dt
+				movers.unit_pos = Vector3(lane_x, 0.0, z)
+				pa._last_impact_ms = -1000000
+				node._process(dt)
+				if pa._last_impact_ms != -1000000:
+					times.append(t)
+			var short := 0
+			var min_gap := INF
+			for i in range(1, times.size()):
+				var g: float = times[i] - times[i - 1]
+				min_gap = minf(min_gap, g)
+				if g < 0.6:
+					short += 1
+			if mode == "every":
+				check(short >= 3, "puddle impacts (%s, every): a run of puddles thumps at a walking rhythm, as 0.3.5 (%d of %d gaps under 0.6 s: %s)" % [
+					kind, short, maxi(times.size() - 1, 0), times])
+			else:
+				check(times.size() >= 1 and min_gap >= gap - 0.001,
+					"puddle impacts (%s, entries): only entries from dry ground, at most one in %.1f s (%d impacts, shortest gap %.2f s: %s)" % [
+						kind, gap, times.size(), min_gap, times])
+	st.set_value("vehicle_puddle_impacts", "entries", false)
+	movers.proto_name = "tank"
+	pfx.clear()
+
+
 ## Vehicle puddle splashes, directional terrain wake impulses, procedural puddle audio, and
 ## combined lightning + vehicle camera rumble.
 
@@ -1230,6 +1305,8 @@ func _iw_vehicle_puddles(node: Node, sfx: Node, fake) -> void:
 			and splashes_node.multimesh.visible_instance_count == 0 and WeatherState.active_impulse_count() == 0,
 			"vehicle puddles (2): puddle_fx.clear() hides VehicleSplashes and clears impulses")
 
+	_iw_impact_rhythm(node, fake_movers, focus)
+
 	fake.avatar = prev_avatar
 	fake.movers = prev_movers
 	driver.queue_free()
@@ -1331,7 +1408,7 @@ class FakeEnemiesWorld extends FakeWorld:
 	var animator = null
 
 
-## Immersive Enemies add-on (addons-src/immersive-enemies/): API 1.9 manifest, settings,
+## Immersive Enemies add-on (its clone, AddonSources): API 1.9 manifest, settings,
 ## biter-only damage/death interception, pooled ragdolls + 6-leg springs, gore droplets/decals/gibs,
 ## slimy swamp-green acid goo streams/splashes/pools, live animation overrides, and clean teardown.
 
@@ -1343,9 +1420,9 @@ func _immersive_enemies(fake) -> void:
 	const WeaponFxScript := preload("res://scripts/fx/weapon_fx.gd")
 	const ModelLib := preload("res://scripts/world/model_library.gd")
 	const ModelPacks := preload("res://scripts/world/model_packs.gd")
-	var src := ProjectSettings.globalize_path("res://").path_join("../addons-src/immersive-enemies").simplify_path()
-	if not DirAccess.dir_exists_absolute(src):
-		check(false, "immersive enemies: the add-on's folder is at " + src)
+	var src: String = AddonSources.find("immersive-enemies")
+	if src == "":
+		check(not AddonSources.required(), AddonSources.skip_note("immersive-enemies"))
 		return
 
 	var prev_movers = fake.movers
@@ -1381,7 +1458,7 @@ func _immersive_enemies(fake) -> void:
 	host.autoload = false
 	host.main = fake
 	add_child(host)
-	host.load_all([[src.get_base_dir(), "test"]])
+	host.load_all([[src, "test"]])
 	await get_tree().process_frame
 
 	var m := host.find("immersive-enemies")

@@ -34,9 +34,11 @@ local transport = require("scripts.transport")
 local world = require("scripts.world")
 local map = require("scripts.map")
 local rate = require("scripts.rate")
+local mp = require("scripts.mp")
 local tracker = require("scripts.tracker")
 local budget = require("scripts.budget")
 local profile = require("scripts.profile")
+local perf = require("scripts.perf")
 local write = require("scripts.belt_sim_write")
 local options = require("scripts.belt_sim_options")
 local sim_read = require("scripts.belt_sim_read")
@@ -174,6 +176,18 @@ M.counts = { checked = 0, changed = 0, quiet = 0, flow = 0, scan_moved = 0, scan
 -- that reads them (JSON, or binary wire version 5 or later): the client holds an item a hint still has at an
 -- input's front and sends one into the output a hint has it on (docs/BELT-RULES.md section 6: the game's hidden
 -- update order). The old way: `/f3d-bs crossings sim` with the client's --belt-sim-split-hints=off.
+-- sx_packed (the T6 round, on; off: as before): a side that goes without hints (packed with one kind, or over
+-- hint_units) sends packed rows in sx to a client whose hello says `sxp`, [unit, side, tick, -1, since, f0, f1]: the
+-- items at its inputs' fronts on this tick (from the watch's own reads and id checks, else their ids read for it out
+-- of sx_units, 3000 an update: sides whose outputs changed first), each held only once it has stood (read unchanged
+-- at 2 checks running; a flowing input sends 0, nothing held), sent when that changes and every sx_beat ticks (300).
+-- The client holds those items until a row names another front, the old one free from since + 1 (the last tick it was
+-- read there): a backed-up balancer's input that the game holds for hundreds of ticks is held there too, instead of
+-- crossing whenever the client's outputs have room. Such a side's inputs get no `sh` (the rows hold them; an `sh`
+-- after a flow seen by ids alone put the lane back as its last read had it), and a splitter whose rows hold a front is
+-- never passed over as quiet, so its crossing is seen within an update. A standing packed side sends no byte between
+-- beats (its two front ids read an update). b.sxp (storage, per client). A side hinted again, far, or with the switch
+-- off ends with a row of no fronts.
 -- own_rate: the updates follow their own rate.lua job (`bs`: tier 3, at most 12 ticks), so the client's
 -- `rate` levels 1-2 (Hold 60 UPS's first steps) leave them at every f3d-detail-interval ticks and level 3
 -- doubles them once; off, they follow the glided belt items' job (`bi`: tier 1, 12, 24, 48 ticks), as
@@ -392,7 +406,7 @@ end
 -- (target_spots) The belt on the tile of an inserter's pickup spot (drop false) or an inserter's or drill's
 -- drop spot, or nil.
 local function spot_belt(surface, e, drop)
-  local ok, q = pcall(function() return drop and e.drop_position or e.pickup_position end)
+  local ok, q = pcall(drop and H.get_drop_pos or H.get_pickup_pos, e)
   if not (ok and q) then
     return nil
   end
@@ -463,7 +477,7 @@ local function targets_of(b, surface, x, y)
     return t, 0
   end
   -- (t.d: the belts here a drill drops on; t.dv: the list says so, a chunk read before it doesn't. ins_driven.)
-  t = { dv = true }
+  t = { dv = true, iv = true }
   local x0, y0 = floor(x / 32) * 32, floor(y / 32) * 32
   local found = surface.find_entities_filtered({ area = { { x0 - H.REACH, y0 - H.REACH }, { x0 + 32 + H.REACH, y0 + 32 + H.REACH } },
     type = { "inserter", "mining-drill" } })
@@ -495,6 +509,16 @@ local function targets_of(b, surface, x, y)
       t.d = t.d or {}
       t.d[drop] = true
     end
+    -- (t.ins: the belts here an inserter uses (sched: a drop belt only drills put on isn't watched every update).)
+    if not drill then
+      t.ins = t.ins or {}
+      if here1 then
+        t.ins[pick] = true
+      end
+      if here2 then
+        t.ins[drop] = true
+      end
+    end
     -- (Units only for the spots looked at: an actor whose targets are set costs what it did.)
     if looked_p then
       units = units + TARGET_UNITS
@@ -513,8 +537,23 @@ local function targets_of(b, surface, x, y)
     if u and (here1 or here2) then
       local a = { e, pick, drop, drill }
       a[5] = actor_value(a)
+      if not drill then
+        local other = (pick and not drop) and dt or (drop and not pick) and pt or nil
+        H.set_machine_end(a, other)
+      end
       b.actors[u] = a
       enlist(b.alist, b.aseen, u)
+      b.aver = (b.aver or 0) + 1
+      if H.cert and H.cert.on(b) then
+        H.cert.on_actor_change(b, a[2], a[3])
+      end
+      -- (sched: a drill (re)armed on the schedule, its rate measured again.)
+      if drill then
+        H.sched.arm(b, u, a)
+      else
+        -- (sched_mach: an inserter between a machine and a belt (re)armed as a machine chain, belt_sim_sched.lua.)
+        H.sched.arm_mach(b, u, a)
+      end
       -- (t.a: the actors this chunk listed, forgotten with it: take_scan.)
       t.a = t.a or {}
       t.a[#t.a + 1] = u
@@ -625,14 +664,23 @@ local function queue_bre(b, q)
   local queue = b.breq or {}
   local head = b.breh or 1
   local cap_n = tonumber(O.bre_cap) or 0
+  if O.bre_bump and cap_n > 0 then
+    -- (bre_bump) A long queue is served faster: an eighth of it an update, at least bre_cap.
+    cap_n = math.max(cap_n, floor((#queue - head + 1) / 8))
+  end
   local last = #queue
   if cap_n > 0 and last - head + 1 > cap_n then
     last = head + cap_n - 1
   end
-  for k = head, last do
-    local key = queue[k]
-    asked[#asked + 1] = key
-    b.bre[key] = nil
+  if H.fsr and cap_n > 0 then
+    -- (Full-view: lanes past the draw window at most a quarter of bre_cap an update; those over it keep their turn.)
+    queue, head, last = H.fs_bre_take(b, queue, head, cap_n, asked)
+  else
+    for k = head, last do
+      local key = queue[k]
+      asked[#asked + 1] = key
+      b.bre[key] = nil
+    end
   end
   head = last + 1
   if head > #queue then
@@ -696,13 +744,21 @@ local function queue_bre(b, q)
   M.counts.bre_lanes = (M.counts.bre_lanes or 0) + #asked
 end
 
+-- (drift_quiet) A watched belt whose lanes all stood for 4 * quiet_after checks is looked at by the drift check on
+-- every DRIFT_QUIET_EVERY-th of its turns: its own checks are as rare then, and they send only what moved.
+local DRIFT_QUIET_EVERY = 8
+
 local function queue_drift(b, sc, q)
   if not sc then
     return
   end
+  if H.cert and H.cert.on(b) then
+    H.cert.count(b, "cert_pc_skip")
+    return
+  end
   local list = {}
-  -- (By bands of rings, each its own stride: drift_far.)
-  local bands = O.drift_far and H.DRIFT_BANDS or H.DRIFT_ONE
+  -- (By bands of rings, each its own stride: drift_far; fs_bands: full-view's bands.)
+  local bands = H.fs and H.fs_drift_bands(H.fs_period or 6) or O.drift_far and H.DRIFT_BANDS or H.DRIFT_ONE
   -- (ins_driven: a belt watched for its inserters alone gets drift checks, as unwatched ones: the safety net.)
   local driven = ins_driven()
   -- (quiet_pc: an unwatched belt whose checks keep agreeing waits out its rec.qw; due on the last turn before
@@ -717,8 +773,14 @@ local function queue_drift(b, sc, q)
       for j = j0 + (turn - (j0 - 1)) % stride, j1, stride do
         local unit = sc.units[j]
         local r = b.belts[unit]
-        if r and (O.drift_watched or not b.wset[unit] or (driven and r[16]) or (O.wake_strict and r[11] == 2)) and not b.oset[unit] and not b.iset[unit] then
-          if not (quiet and not b.wset[unit] and not H.quiet_due(r, now)) then
+        local sch = r and H.sched.unwatched(b, r)
+        if r and (O.drift_watched or not b.wset[unit] or (driven and r[16]) or sch or (O.wake_strict and r[11] == 2)
+            or (O.drift_quiet and (floor(b.count / stride) + unit) % DRIFT_QUIET_EVERY == 0 and H.standing_long(b, unit))) and not b.oset[unit] and not b.iset[unit] then
+          local is_unwatched = O.drift_ins_quiet and (not b.wset[unit] or (driven and r[16]) or sch) or not b.wset[unit]
+          if O.drift_ins_quiet and is_unwatched and (b.wake[unit] or (O.wake_strict and r[11] == 2)) then
+            r.qw = nil
+            list[#list + 1] = unit
+          elseif not (quiet and is_unwatched and not H.quiet_due(r, now)) then
             list[#list + 1] = unit
           end
         end
@@ -735,8 +797,11 @@ local function make_queue(b, fr)
   local q = {}
   -- Belts touched by events: loaded again whole (lm and sl).
   if #b.reload > 0 then
-    q[#q + 1] = { 1, b.reload }
-    b.reload = {}
+    -- (Full-view: nearest first, from fs_tails_band at most fs_reload_far an update, the rest kept for the next.)
+    q[#q + 1] = { 1, H.fsr and H.fs_reloads(b) or b.reload }
+    if not H.fsr then
+      b.reload = {}
+    end
   end
   -- Lanes the client asked for again, in groups read each on one tick: the lanes of belts next to
   -- each other (the client moves a read's packed run with it, but for items another read set on the
@@ -762,9 +827,22 @@ local function make_queue(b, fr)
     end
     b.alist, b.aseen = list, seen
   end
-  -- (far_tier: the near ones every update, the far ones in turn: segment 9, worked in M.tick.)
-  local ftier = O.far_tier and b.scan and H.far_split(b, H.watch_order(b))
-  if ftier then
+  -- (far_tier: the near ones every update, the far ones in turn: segment 9, worked in M.tick. fs_bands: band 0
+  -- every update, each far band's share in turn: segments 10, worked in M.tick; it replaces far_tier.)
+  local fsb = H.fs and H.fs_split(b, H.watch_order(b))
+  local ft_on = not fsb and options.effective_far_tier()
+  local ftier = fsb or (ft_on and b.scan and H.far_split(b, H.watch_order(b)))
+  if fsb then
+    if O.inputs_first and #fsb.near_a > 0 then
+      q[#q + 1] = { 7, fsb.near_a }
+    end
+    if #fsb.near_w > 0 then
+      q[#q + 1] = { 3, fsb.near_w }
+    end
+    for _, kq in ipairs(H.fs_quotas(fsb, H.fs_period or 6)) do
+      q[#q + 1] = { 10, kq[1], kq[2] }
+    end
+  elseif ftier then
     if O.inputs_first and #ftier.near_a > 0 then
       q[#q + 1] = { 7, ftier.near_a }
     end
@@ -798,10 +876,12 @@ local function make_queue(b, fr)
   -- (ins_driven: the belts a hand took from or put on lately, watched as before for their window, by unit number.)
   if b.iwin and ins_driven() then
     local list = {}
+    -- (fs_bands: none from the band without settle reads on: their band's checks see them.)
+    local tb0 = H.fs and options.fs_tails_band()
     for u, last in pairs(b.iwin) do
       if b.count > last or not b.belts[u] then
         b.iwin[u] = nil
-      else
+      elseif not (tb0 and H.fs_band_of_unit(b, u) >= tb0) then
         list[#list + 1] = u
       end
     end
@@ -821,10 +901,13 @@ local function make_queue(b, fr)
     local wset, iset, fe = b.wset, b.iset, O.feed_edges
     -- (ins_driven: a belt watched for its inserters alone is checked on the ring as unwatched ones are.)
     local driven = ins_driven()
+    -- (fs_bands: a ring belt in band k on every period-th update, by its unit number.)
+    local fsq = H.fs and options.fs_squeeze()
     for j = sc.first[fr - 1], (sc.first[fr] or sc.n + 1) - 1 do
       local unit = sc.units[j]
       local r = b.belts[unit]
-      if r and not (wset[unit] and not (driven and r[16])) and not iset[unit] then
+      if r and not (wset[unit] and not (driven and r[16]) and not H.sched.unwatched(b, r)) and not iset[unit]
+          and not (fsq and (unit + b.count) % options.fs_mult(H.fs_band_of_unit(b, unit), H.fs_period or 6, fsq) ~= 0) then
         ring[#ring + 1] = unit
       end
     end
@@ -875,14 +958,153 @@ local function put_told(a)
   return math.abs(a[10] - f.x) <= r and math.abs(a[11] - f.y) <= r
 end
 
+-- (machine_sleep) Cached entity status constants and per-round shared machine state checks.
+H.MACHINE_SAFETY_TICKS = 180
+H.BELT_WAIT_SKIP = 2
+H.ST = nil
+local function status_table()
+  local st = H.ST
+  if st then
+    return st
+  end
+  st = {}
+  local es = defines and defines.entity_status
+  if es then
+    local function g(k)
+      local ok, v = pcall(function() return es[k] end)
+      if ok then st[k] = v end
+    end
+    g("working")
+    g("waiting_for_space_in_destination")
+    g("waiting_for_source_items")
+  end
+  H.ST = st
+  return st
+end
+
+function H.set_machine_end(a, other)
+  if other and other.valid and not BELTISH[other.type] then
+    local ot = other.type
+    a[13] = other
+    a[14] = other.unit_number
+    a[15] = (ot == "assembling-machine" or ot == "furnace") and 1
+        or (ot == "container" or ot == "logistic-container") and 2 or 3
+  else
+    a[13], a[14], a[15] = false, nil, 0
+  end
+end
+
+function H.resolve_machine_end(a)
+  local pu, du = a[2], a[3]
+  local other = nil
+  if pu and not du then
+    local ok, tg = pcall(H.get_drop_target, a[1])
+    if ok then other = tg end
+  elseif du and not pu then
+    local ok, tg = pcall(H.get_pickup_target, a[1])
+    if ok then other = tg end
+  end
+  H.set_machine_end(a, other)
+end
+
+function H.machine_changed(b, a)
+  local kind, ou, m = a[15], a[14], a[13]
+  if not (ou and (kind == 1 or kind == 2)) then
+    return true
+  end
+  b.machines = b.machines or {}
+  local mr = b.machines[ou]
+  if mr and mr[1] >= b.count then
+    return mr[4] == b.count
+  end
+  if not (m and m.valid) then
+    b.machines[ou] = nil
+    a[13], a[14], a[15], a[17] = false, nil, nil, 0
+    return true
+  end
+  if not mr then
+    mr = {}
+    b.machines[ou] = mr
+  end
+  if kind == 1 then
+    local ok_s, ms = pcall(H.get_status, m)
+    local st_tab = status_table()
+    local chk_p = (ok_s and ms == st_tab.working) or mr[3] == nil
+    local ok_p, pf = true, mr[3]
+    if chk_p then
+      ok_p, pf = pcall(H.get_products, m)
+    end
+    if not (ok_s and ok_p) or ms ~= mr[2] or (chk_p and pf ~= mr[3]) then
+      mr[1], mr[2], mr[3], mr[4] = b.count, ok_s and ms or nil, ok_p and pf or nil, b.count
+      M.counts.mach_wakes = (M.counts.mach_wakes or 0) + 1
+      return true
+    end
+    mr[1] = (ms == st_tab.working) and b.count or (b.count + 1)
+    M.counts.mach_checks = (M.counts.mach_checks or 0) + 1
+    return false
+  end
+  local inv = H.inv_cache and H.inv_cache[ou]
+  if not (inv and inv.valid) then
+    local ok_i, iv = pcall(H.get_chest_inv, m)
+    inv = ok_i and iv or nil
+    if H.inv_cache then
+      H.inv_cache[ou] = inv
+    end
+  end
+  if not (inv and inv.valid) then
+    b.machines[ou] = nil
+    a[13], a[14], a[15], a[17] = false, nil, nil, 0
+    return true
+  end
+  local ok_c, cnt = pcall(H.get_inv_count, inv)
+  if not ok_c or cnt ~= mr[2] then
+    mr[1], mr[2], mr[4] = b.count, ok_c and cnt or nil, b.count
+    M.counts.mach_wakes = (M.counts.mach_wakes or 0) + 1
+    return true
+  end
+  mr[1] = b.count + 1
+  M.counts.mach_checks = (M.counts.mach_checks or 0) + 1
+  return false
+end
+
 local function actor_check(b, unit, period, p)
   local a = b.actors[unit]
   if not a then
     return 0
   end
-  local backoff = O.actor_backoff
+  -- (sched: a drill on the schedule is checked at its puts' ticks, belt_sim_sched.lua, not polled here.)
+  if a[4] and H.sched.on() and H.sched.has(b, unit) then
+    M.counts.sched_polls_skipped = (M.counts.sched_polls_skipped or 0) + 1
+    return 0.1
+  end
+  -- (sched_mach: an inserter of a machine chain running on the schedule is checked at its puts' or takes' ticks.)
+  if not a[4] and H.sched.mach_has(b, unit) then
+    M.counts.sched_mach_polls_skipped = (M.counts.sched_mach_polls_skipped or 0) + 1
+    return 0.1
+  end
   local now = game.tick
-  if O.wake_strict and not a[4] then
+  local msleep = O.machine_sleep and not a[4]
+  if msleep then
+    if a[15] == nil then
+      H.resolve_machine_end(a)
+    end
+    local smode = a[17]
+    if smode == 1 or smode == 2 then
+      if (a[15] == 1 or a[15] == 2) and a[14] and now - (a[18] or 0) < H.MACHINE_SAFETY_TICKS
+          and not H.machine_changed(b, a) then
+        M.counts.actors_mach_sleep = (M.counts.actors_mach_sleep or 0) + 1
+        M.counts.actors_skipped = (M.counts.actors_skipped or 0) + 1
+        return 0.15
+      end
+    elseif (smode == 3 or smode == 4) and a[7] and b.count < a[7] then
+      M.counts.actors_belt_sleep = (M.counts.actors_belt_sleep or 0) + 1
+      M.counts.actors_skipped = (M.counts.actors_skipped or 0) + 1
+      return 0.2
+    end
+  end
+  local backoff = O.actor_backoff
+  local got_st, ok_st_c, st_c = false, false, nil
+  if O.wake_strict and not a[4] and not (msleep and a[17] == 1) then
     local pu = a[2]
     local pickup_active = false
     if pu then
@@ -902,8 +1124,10 @@ local function actor_check(b, unit, period, p)
       end
     end
     if not pickup_active then
-      local ok_st, st = pcall(function() return a[1].status end)
-      if ok_st and st == defines.entity_status.working then
+      local st_tab = status_table()
+      local ok_st, st = pcall(H.get_status, a[1])
+      got_st, ok_st_c, st_c = true, ok_st, st
+      if ok_st and st == st_tab.working then
         pickup_active = true
       end
     end
@@ -915,7 +1139,7 @@ local function actor_check(b, unit, period, p)
   -- (ins_driven: an inserter at a belt watched for inserters alone is checked every update: its checks are all that
   -- reads that belt. M.ins_eager false: backed off as the rest, for measuring.)
   local driven = not a[4] and ins_driven()
-  if driven and backoff and M.ins_eager then
+  if driven and backoff and M.ins_eager and not (msleep and a[17] and a[17] > 0) then
     local r2, r3 = a[2] and b.belts[a[2]], a[3] and b.belts[a[3]]
     if (r2 and r2[16]) or (r3 and r3[16]) then
       backoff = false
@@ -928,14 +1152,69 @@ local function actor_check(b, unit, period, p)
   a[7] = nil
   local v, mp = actor_value(a)
   if v == nil then
+    if a.hs then
+      H.hand.gone(b, a, unit)
+    end
     b.actors[unit] = nil
+    b.aver = (b.aver or 0) + 1
+    if H.cert and H.cert.on(b) then
+      H.cert.on_actor_change(b, a[2], a[3])
+    end
     return 1
   end
   local was, was_mp = a[5], a[9]
   a[5], a[9] = v, mp
   M.counts.actors = (M.counts.actors or 0) + 1
+  -- (hand_puts: a hand still holding at its landing tick is said, belt_sim_hand.lua.)
+  if a.hs and v == was then
+    H.hand.idle(b, a, v, now)
+  end
   if was == nil or v == was or (a[4] and v > was) then
-    if backoff then
+    if msleep then
+      a[18] = now
+      local smode_next = 0
+      if was ~= nil and v == was then
+        local st_tab = status_table()
+        if not got_st then
+          ok_st_c, st_c = pcall(H.get_status, a[1])
+        end
+        if ok_st_c and st_c == st_tab.waiting_for_space_in_destination then
+          if a[2] and not a[3] then
+            if a[15] == nil then
+              H.resolve_machine_end(a)
+            elseif a[15] == 0 and now - (a[19] or -1e9) >= H.MACHINE_SAFETY_TICKS then
+              a[19] = now
+              H.resolve_machine_end(a)
+            end
+            if (a[15] == 1 or a[15] == 2) and a[14] then
+              H.machine_changed(b, a)
+              smode_next = 1
+            end
+          elseif a[3] and not a[2] then
+            smode_next = 3
+            a[7] = b.count + H.BELT_WAIT_SKIP
+          end
+        elseif v == 0 and ok_st_c and st_c == st_tab.waiting_for_source_items then
+          if a[3] and not a[2] then
+            if a[15] == nil then
+              H.resolve_machine_end(a)
+            elseif a[15] == 0 and now - (a[19] or -1e9) >= H.MACHINE_SAFETY_TICKS then
+              a[19] = now
+              H.resolve_machine_end(a)
+            end
+            if (a[15] == 1 or a[15] == 2) and a[14] then
+              H.machine_changed(b, a)
+              smode_next = 2
+            end
+          elseif a[2] and not a[3] then
+            smode_next = 4
+            a[7] = b.count + H.BELT_WAIT_SKIP
+          end
+        end
+      end
+      a[17] = smode_next
+    end
+    if backoff and (not msleep or a[17] == 0) then
       if a[4] then
         -- (A drill: ticks until its progress comes round, at the rate it went since its last check.)
         local last = a[8]
@@ -962,16 +1241,41 @@ local function actor_check(b, unit, period, p)
   end
   local prev = a[8] or now
   a[6], a[7], a[8] = 0, nil, now
+  if msleep then
+    a[17], a[18] = 0, now
+  end
   M.counts.acted = (M.counts.acted or 0) + 1
   -- (ins_driven: the hand's count up is a take off its pickup belt, down a put on its drop belt. A belt watched for
   -- inserters alone is read now for the end that acted; any other is woken for both, as before.)
-  local took, put = v > was, v < was
+  return H.acted(b, a, v > was, v < was, now - prev, p)
+end
+
+-- What an actor's take (took) or put did, dt ticks since its last check (actor_check; sched_mach's checks): its belts
+-- woken, or under ins_driven a belt watched for inserters alone read now for the end that acted. Returns the units
+-- and the extra units.
+function H.acted(b, a, took, put, dt, p)
+  local driven = not a[4] and ins_driven()
   local units, extra = ACTOR_UNITS, 0
-  local dt = now - prev
+  -- (hand_puts: the client is sent the hand's swing instead; the belt's read is left out unless one is due,
+  -- belt_sim_hand.lua. Not where the client is told each put already (ins_ho), not a drill.)
+  local by_hand, skip_take, skip_put = false, false, false
+  if not a[4] and H.hand.on() and not put_told(a) then
+    by_hand = true
+    skip_take, skip_put = H.hand.acted(b, a, took, put, dt)
+  end
   for k = 2, 3 do
     local u = a[k]
     local r = u and b.belts[u]
-    if r then
+    if r and by_hand and ((k == 2 and (skip_take or not took)) or (k == 3 and (skip_put or not put))) then
+      M.counts.hand_reads_left_out = (M.counts.hand_reads_left_out or 0) + ((k == 2 and took or k == 3 and put) and 1 or 0)
+    elseif r then
+      if H.cert and H.cert.on(b) and ((k == 2 and took) or (k == 3 and put)) then
+        local uid = a[1] and a[1].unit_number
+        local cov = (a[4] and H.sched.has(b, uid)) or (not a[4] and (H.sched.mach_has(b, uid) or put_told(a)))
+        if not cov then
+          H.cert.on_uncovered_actor(b, u)
+        end
+      end
       if driven and r[16] then
         if k == 2 and took then
           M.counts.ins_takes = (M.counts.ins_takes or 0) + 1
@@ -992,6 +1296,7 @@ local function actor_check(b, unit, period, p)
       -- (drill_tails: what the drill put out may have run on past its drop belt since its check before.)
       if k == 3 and a[4] and O.drill_tails then
         b.dwake = b.dwake or {}
+        local prev = game.tick - dt
         b.dwake[u] = math.min(b.dwake[u] or prev, prev)
       end
       -- (A pickup belt's feeder too: a hand chases an item across the belt's back edge. ins_driven: one watched for
@@ -1002,7 +1307,7 @@ local function actor_check(b, unit, period, p)
           if rw and rw[12] then
             if driven and rw[16] then
               if took then
-                local x1, x2 = H.event_belt(b, w, p, dt)
+                local x1, x2 = H.event_belt(b, w, p, dt, true)
                 units, extra = units + x1, extra + x2
               end
             else
@@ -1016,7 +1321,8 @@ local function actor_check(b, unit, period, p)
   return units, extra
 end
 
-H.STEP_NAMES = { "bs.reload", "bs.bre", "bs.watch", "bs.drift", nil, nil, "bs.actor", nil, "bs.far" }
+H.ACC_NAMES = { "reload", "bre", "watch", "drift" }
+H.STEP_NAMES = { "bs.reload", "bs.bre", "bs.watch", "bs.drift", nil, nil, "bs.actor", nil, "bs.far", "bs.fs" }
 local function step_asked(b, v, p)
   local units, extra, units_of = 0, 0, {}
   for x = 2, #v do
@@ -1036,31 +1342,68 @@ local function step_asked(b, v, p)
       units = units + 1
     end
   end
-  local far_edge = O.far_tier and b.scan and (tonumber(O.far_ring) or 96) or nil
+  local ft_on, ft_ring = options.effective_far_tier()
+  local far_edge = not H.fs and ft_on and b.scan and ft_ring or nil
   local sc_idx = far_edge and b.scan.idx
   local sc_rings = far_edge and b.scan.rings
+  -- (fs_bands: no packed-run reads from fs_tails_band out.)
+  local tb0 = H.fs and options.fs_tails_band()
   for _, unit in ipairs(units_of) do
     local j = sc_idx and sc_idx[unit]
-    if O.line_rereads and H.extra_left(b) and not (j and sc_rings[j] >= far_edge) then
-      local x = H.read_runs(b, unit, true, true, p)
-      H.extra_spend(b, x)
-      extra = extra + x
+    if O.line_rereads and H.extra_left(b) and (perf.on("splitter_fix") or not (j and sc_rings[j] >= far_edge))
+        and not (tb0 and H.fs_band_of_unit(b, unit) >= tb0)
+        and not (b.thin and H.walk_prio()) then
+      if H.cert and H.cert.on(b) then
+        H.cert.count(b, "cert_run_skip")
+      else
+        local x = H.read_runs(b, unit, true, true, p)
+        H.extra_spend(b, x)
+        extra = extra + x
+      end
     end
   end
   return units, extra
 end
 
+local function splitter_is_far(b, rec, st)
+  -- (fs_bands: a far splitter is checked at its band's rate, its holds and hints off from fs_tails_band: do_step's far.)
+  if H.fs or not O.splitter_tier or (st ~= "splitter" and st ~= "lane-splitter") then
+    return false
+  end
+  local f = storage.f3d and storage.f3d.focus
+  if not (f and type(rec[2]) == "number" and type(rec[3]) == "number") then
+    return false
+  end
+  return math.max(math.abs(rec[2] - f.x), math.abs(rec[3] - f.y)) > (tonumber(O.splitter_near) or 56)
+end
+
+local function splitter_held(b, unit, t, far)
+  if far or not O.hold_inputs then
+    return false
+  end
+  local is_lane = t == "lane-splitter"
+  local lim = t == "splitter" and 4 or is_lane and 2 or 0
+  for i = 1, lim do
+    local lr = b.lanes[unit * LANE_KEYS + i]
+    if lr and (lr[1] or 0) > 0 and lr[14] and H.splitter_side_active(b, unit, is_lane, i) then
+      return true
+    end
+  end
+  return false
+end
+
 local function step_watch(b, belt, v, rec, p, far)
   local now = game.tick
+  local fix = perf.on("splitter_fix")
+  local t = rec[14] or belt.type
   -- Every lane quiet until rec[13] (worked out at its last check; a read or check of one of its
   -- lanes since clears it): passed over as a whole, as each lane would be.
   local due = rec[13]
   -- (crossings game: a splitter is never passed over whole, whatever its lanes' last check said.)
-  if due and O.crossings == "game" then
-    local t = rec[14] or belt.type
-    if t == "splitter" or t == "lane-splitter" then
-      due = nil
-    end
+  if due and ((O.crossings == "game" and (t == "splitter" or t == "lane-splitter"))
+      or (fix and (rec[19] or splitter_held(b, v, t, far))) or H.sxp_holding(b, v)) then
+    -- (sx_packed: a splitter whose rows hold a front is checked every update: its crossing seen at once.)
+    due = nil
   end
   if due and now < due and not b.wake[v] then
     M.counts.quiet_belts = (M.counts.quiet_belts or 0) + 1
@@ -1068,40 +1411,142 @@ local function step_watch(b, belt, v, rec, p, far)
     return 0.5
   end
   local lines = H.lines_of(belt, v)
+  -- (split_quiet: a splitter whose every side is settled and not being verified has nothing read, belt_sim_splitq.lua.)
+  if lines.input > 0 and (rec.sq or O.split_quiet) and H.splitq.step(b, v, rec, lines, now) then
+    rec[9] = now
+    b.wake[v] = nil
+    return 0.3
+  end
+  -- (step_dc: a splitter step reads each lane's get_detailed_contents once; off = every read asks the game.)
+  local dc_active = lines.input > 0 and O.step_dc
+  if dc_active then
+    H.begin_step_dc(v)
+  end
   -- (lane_next: each lane's next as the client was told, looked at too.)
   local units = H.next_check(b, v, p, "next_fix")
   local changed, settled = false, false
   -- (crossings hints: a splitter's outputs as they were, to tell whether they changed.)
-  local hint = lines.input > 0 and p and H.hints_active()
+  local hint = lines.input > 0 and p and H.hints_active() and not ((fix or O.splitter_tier) and far)
+  -- (sx_packed: packed rows for the sides without hints, to a client that reads them.)
+  local sxp = hint and H.sxp_client()
   if hint then
     for i = lines.input + 1, #lines do
       H.note_sig(b.lanes[v * LANE_KEYS + i], i)
     end
   end
-  for i = 1, #lines do
-    local u, ev = H.watch_lane(b, belt, v, i, lines, p)
-    units = units + u
-    changed = changed or ev == 1 or ev == 3
-    settled = settled or ev == 2
+  local meta_changed = false
+  if fix and (rec[18] or rec[19]) then
+    rec[19] = nil
+    local ex = H.splitter_extra(belt)
+    units = units + 1
+    if ex ~= rec[20] then
+      rec[20] = ex
+      meta_changed = true
+      changed = true
+      for i = 1, #lines do
+        if b.lanes[v * LANE_KEYS + i] then
+          units = units + H.read_lane(b, belt, v, i, lines, true, p, nil, nil, nil, nil, "meta")
+        end
+      end
+    end
+  end
+  if not meta_changed then
+    if O.splitter_sleep and lines.input > 0 then
+      for i = lines.input + 1, #lines do
+        local u, ev = H.watch_lane(b, belt, v, i, lines, p, far)
+        units = units + u
+        changed = changed or ev == 1 or ev == 3
+        settled = settled or ev == 2
+      end
+      local per = rec[15]
+      for i = 1, lines.input do
+        local side = H.line_side(lines, i)
+        local _, _, o0, o1 = H.side_lines(lines, side)
+        local lr0 = b.lanes[v * LANE_KEYS + o0]
+        local lr1 = b.lanes[v * LANE_KEYS + o1]
+        local need0 = (per and per[o0] == 0) and 1 or 2
+        local need1 = (per and per[o1] == 0) and 1 or 2
+        local side_still = lr0 ~= nil and (lr0[7] or 0) >= 1 and (lr0[1] or 0) >= need0
+            and lr1 ~= nil and (lr1[7] or 0) >= 1 and (lr1[1] or 0) >= need1
+        local u, ev = H.watch_lane(b, belt, v, i, lines, p, far, side_still)
+        units = units + u
+        changed = changed or ev == 1 or ev == 3
+        settled = settled or ev == 2
+      end
+    else
+      for i = 1, #lines do
+        local u, ev = H.watch_lane(b, belt, v, i, lines, p, far)
+        units = units + u
+        changed = changed or ev == 1 or ev == 3
+        settled = settled or ev == 2
+      end
+    end
   end
   if hint then
     -- (A side whose outputs changed, unless packed with one kind: its hints.)
     local sides = lines.input == 2 and 1 or 2
     for side = 0, sides - 1 do
       local _, _, o0, o1 = H.side_lines(lines, side)
-      local moved = H.sig_changed(b.lanes[v * LANE_KEYS + o0], o0) or H.sig_changed(b.lanes[v * LANE_KEYS + o1], o1)
-      if moved and not H.split_packed(b, v, lines, side) then
+      -- (split_quiet: a settled side gets no hints and no rows.)
+      local moved = not H.splitq.quiet_side(b, v, rec, side)
+        and (H.sig_changed(b.lanes[v * LANE_KEYS + o0], o0) or H.sig_changed(b.lanes[v * LANE_KEYS + o1], o1))
+      -- (sx_*: sides, sides whose outputs changed, those exempt as packed, those hinted: measured only, B3.)
+      M.counts.sx_sides = (M.counts.sx_sides or 0) + 1
+      local packed = false
+      if moved then
+        M.counts.sides_crossed = (M.counts.sides_crossed or 0) + 1
+        packed = H.split_packed(b, v, lines, side)
+        -- (split_quiet: a side packed with one kind is hinted too until it has been taught, belt_sim_splitq.lua.)
+        if packed and O.split_quiet and H.splitq.teaching(rec, side, now) then
+          packed = false
+          M.counts.sq_packed_hinted = (M.counts.sq_packed_hinted or 0) + 1
+        end
+        if packed then
+          M.counts.sx_packed = (M.counts.sx_packed or 0) + 1
+        end
+      elseif sxp and not H.splitq.quiet_side(b, v, rec, side) then
+        -- (sx_packed: a standing packed side gets its rows too, so the client holds what the game holds.)
+        packed = H.split_packed(b, v, lines, side)
+      end
+      -- (sx_packed: a side with no hints this update, packed with one kind or over hint_units, goes by packed rows;
+      -- one hinted again leaves them. Off, or a client without `sxp`: as before.)
+      local rows = sxp and packed
+      if moved and not packed then
+        M.counts.sx_hinted = (M.counts.sx_hinted or 0) + 1
+        if H.cert and H.cert.on(b) then
+          H.cert.on_sig_changed(b, v)
+        end
         -- (Under hint_units, their own share: hints never take the round over its bound, cut the square
         -- (bs.cut) or bring belt_lanes and bfar back. None left: the side goes without, as sim.)
         if H.hint_left(b) then
           local u = H.emit_hints(v, side, lines, p)
           H.hint_spend(b, u)
           units = units + u
+          if sxp then
+            H.sxp_leave(b, v, side, p)
+          end
+          -- (split_quiet: the client was told a crossing of this side.)
+          if O.split_quiet then
+            H.splitq.taught(b, v, rec, belt, side, now, p)
+          end
         else
           M.counts.sx_skipped = (M.counts.sx_skipped or 0) + 1
+          rows = sxp
         end
+      elseif sxp and not packed and b.sxp and b.sxp[v * 2 + side] and not H.splitq.quiet_side(b, v, rec, side) then
+        -- (A side that went by rows, standing now with mixed items: kept on rows until hinted.)
+        rows = true
+      end
+      if rows then
+        units = units + H.sxp_side(b, v, side, lines, p, moved)
       end
     end
+  end
+  if not sxp and b.sxp and lines.input > 0 and (b.sxp[v * 2] or b.sxp[v * 2 + 1]) then
+    -- (No rows for it now: far, /f3d-bs sx_packed off, the client's hello without sxp. Its rows end, so the
+    -- client's holds don't outlive them.)
+    H.sxp_leave(b, v, 0, p)
+    H.sxp_leave(b, v, 1, p)
   end
   -- (Only belts whose every lane can be quiet: not leading out, not fed from outside, no circuit.)
   if not (b.oset[v] or (O.feed_edges and b.iset[v]) or rec[5]) then
@@ -1155,20 +1600,28 @@ local function step_watch(b, belt, v, rec, p, far)
     H.wake_after(b, v, H.TAIL_DEPTH)
   end
   if not far and (changed or dsince or pickup_woke) and M.tails and (rec[11] or t == "splitter" or t == "lane-splitter") and H.extra_left(b) then
-    local r0, c0 = M.counts.read, H.set_cause("tail")
-    for _, u in ipairs(rec[7] or {}) do
-      extra = extra + H.catch_up(b, u, math.max(1, now - since), p, H.CATCH_DEPTH - H.TAIL_DEPTH + 1)
-    end
-    H.set_cause(c0)
-    M.counts.r_tail = (M.counts.r_tail or 0) + M.counts.read - r0
-    if dsince and not changed then
-      M.counts.r_drill = (M.counts.r_drill or 0) + M.counts.read - r0
+    if H.cert and H.cert.on(b) then
+      H.cert.count(b, "cert_tail_skip")
+    else
+      local r0, c0 = M.counts.read, H.set_cause("tail")
+      for _, u in ipairs(rec[7] or {}) do
+        extra = extra + H.catch_up(b, u, math.max(1, now - since), p, H.CATCH_DEPTH - H.TAIL_DEPTH + 1)
+      end
+      H.set_cause(c0)
+      M.counts.r_tail = (M.counts.r_tail or 0) + M.counts.read - r0
+      if dsince and not changed then
+        M.counts.r_drill = (M.counts.r_drill or 0) + M.counts.read - r0
+      end
     end
   end
   if not far and settled and M.settle_around and (rec[11] or t == "splitter" or t == "lane-splitter") and H.extra_left(b) then
-    local r0 = M.counts.read
-    extra = extra + H.settle_around(b, v, p)
-    M.counts.r_settle = (M.counts.r_settle or 0) + M.counts.read - r0
+    if H.cert and H.cert.on(b) then
+      H.cert.count(b, "cert_settle_skip")
+    else
+      local r0 = M.counts.read
+      extra = extra + H.settle_around(b, v, p)
+      M.counts.r_settle = (M.counts.r_settle or 0) + M.counts.read - r0
+    end
   end
   H.extra_spend(b, extra)
   if rec[5] then
@@ -1182,8 +1635,14 @@ local function step_watch(b, belt, v, rec, p, far)
         p.of[#p.of + 1] = S(v)
         p.of[#p.of + 1] = S(off and 1 or 0)
       end
+      if H.cert and H.cert.on(b) then
+        H.cert.on_circuit_toggle(b, v)
+      end
     end
     rec[6] = off
+  end
+  if dc_active then
+    H.clear_step_dc()
   end
   if not O.inputs_first then
     return units + extra
@@ -1211,10 +1670,37 @@ local function do_step(b, kind, v, p, period, far)
   -- id checks keep it unquiet, watch_lane). A record without its type (rec[14]) counts as a splitter: never
   -- passed over under game.)
   local st = rec[14]
-  if kind == 3 and O.quiet_first and (O.crossings ~= "game" or (st ~= nil and st ~= "splitter" and st ~= "lane-splitter")) then
+  -- (sched: a drop belt only drills put on isn't watched every update: their puts are read at their ticks, belt_sim_sched.lua;
+  -- it is while woken, in a put's window (ins_window) or at the square's edge.)
+  if kind == 3 and H.sched.unwatched(b, rec) and not b.wake[v] and not (b.iwin and b.iwin[v] and b.count <= b.iwin[v])
+      and not b.oset[v] and not (O.feed_edges and b.iset[v]) then
+    M.counts.sched_watch_skipped = (M.counts.sched_watch_skipped or 0) + 1
+    return 0.2
+  end
+  -- (sched_loader: a scheduled loader and the belt next to it are read at the loader's checks, belt_sim_sched.lua, not
+  -- watched every update; at the square's edge they are.)
+  if kind == 3 and H.sched.loader_skip(b, v, rec) and not b.oset[v] and not (O.feed_edges and b.iset[v]) then
+    b.wake[v] = nil
+    M.counts.sched_loader_watch_skipped = (M.counts.sched_loader_watch_skipped or 0) + 1
+    return 0.2
+  end
+  local is_sp = st == "splitter" or st == "lane-splitter"
+  local sp_far = kind == 3 and (far or splitter_is_far(b, rec, st)) or far
+  if kind == 3 and O.quiet_first and (O.crossings ~= "game" or (st ~= nil and not is_sp))
+      and not (perf.on("splitter_fix") and is_sp and (rec[19] or splitter_held(b, v, st, sp_far)))
+      and not (is_sp and H.sxp_holding(b, v)) then
     local due = rec[13]
     if due and game.tick < due and not b.wake[v] then
       M.counts.quiet_belts = (M.counts.quiet_belts or 0) + 1
+      rec[9] = game.tick
+      return 0.5
+    end
+  end
+  if kind == 3 and O.splitter_tier and not H.fs and is_sp and sp_far and not b.wake[v] and not b.oset[v]
+      and not (O.feed_edges and b.iset[v]) and not rec[19] and O.crossings ~= "game" then
+    local skip = floor(tonumber(O.splitter_far_skip) or 0)
+    if skip > 1 and ((b.count or 0) + v) % skip ~= 0 then
+      M.counts.splitter_tier_skips = (M.counts.splitter_tier_skips or 0) + 1
       rec[9] = game.tick
       return 0.5
     end
@@ -1226,7 +1712,7 @@ local function do_step(b, kind, v, p, period, far)
   if kind == 1 then
     return H.load_belt(b, belt, v, rec[2], rec[3], p)
   elseif kind == 3 then
-    return step_watch(b, belt, v, rec, p, far)
+    return step_watch(b, belt, v, rec, p, sp_far)
   end
   return H.drift_check(b, belt, v, p)
 end
@@ -1236,15 +1722,25 @@ end
 -- are at the update's tick); every lane of the belts fed from outside it, the same (what came in
 -- is then the game's at the update's tick). Returns the units.
 do
+  -- (fs_bands: an edge belt in band k on every period-th update, by its unit number.)
+  local function edge_turn(b, unit, sq)
+    return not sq or (unit + b.count) % options.fs_mult(H.fs_band_of_unit(b, unit), H.fs_period or 6, sq) == 0
+  end
+
   local function start_edge_queue(b)
+    local sq = H.fs and options.fs_squeeze()
     local fed = {}
     for unit in pairs(O.feed_edges and b.iset or {}) do
-      fed[#fed + 1] = unit
+      if edge_turn(b, unit, sq) then
+        fed[#fed + 1] = unit
+      end
     end
     table.sort(fed)
     local list = {}
     for unit in pairs(b.oset) do
-      list[#list + 1] = unit
+      if edge_turn(b, unit, sq) then
+        list[#list + 1] = unit
+      end
     end
     table.sort(list)
     return { fed = fed, fi = 1, list = list, li = 1, count = b.count }
@@ -1338,12 +1834,39 @@ end
 -- The spool (send_cap): parts waiting to be sent, oldest first, each {head, part number, the part's
 -- ranges, the update's tick, the head's numbers for part_bin}. Module-local: only what is sent depends on it, never storage, and a
 -- peer that loaded the save mid-update sends less.
+-- spool_clients (on; off: one spool for every client, as before): a spool per client, by its state table (weak,
+-- as `pays`). One spool for all sent a client's waiting parts while another was served, to that other client.
 local spool = {}
+local spools = setmetatable({}, { __mode = "k" })
+
+-- The served client's spool.
+local function cur_spool()
+  if not O.spool_clients then
+    return spool
+  end
+  local key = storage.f3d
+  local sp = spools[key]
+  if not sp then
+    sp = {}
+    spools[key] = sp
+  end
+  return sp
+end
+
+-- The served client's spool emptied.
+local function clear_spool()
+  if O.spool_clients then
+    spools[storage.f3d] = nil
+  else
+    spool = {}
+  end
+end
 H.SPOOL_LONG = 12
 
 -- Sends the spool's next parts: at least one, then more while the tick's bytes stay under `cap`; with
 -- more than SPOOL_LONG parts waiting (updates coming faster than the cap sends them), two at least.
 local function spool_step(cap)
+  local spool = cur_spool()
   if #spool == 0 then
     return 0
   end
@@ -1395,14 +1918,77 @@ end
 
 -- How many parts wait in the spool (tests).
 function M.spooled()
-  return #spool
+  return #cur_spool()
+end
+
+-- The served client's spool itself (tests).
+function M.spool_list()
+  return cur_spool()
+end
+
+-- (dl_repeat) `bs` is unreliable: each lane dropped (dl) and each belt switched off or on (of) goes again in the
+-- next `dl_repeat` updates' parts. A repeat is idempotent on the client (a dl of a lane it no longer has, an of of the
+-- state it has); it is left out when the lane came back since or the belt's state changed again.
+function H.repeat_drops(b, p)
+  local n = tonumber(O.dl_repeat) or 0
+  if n <= 0 then
+    b.again = nil
+    return
+  end
+  local again = b.again
+  if not again then
+    again = { dl = {}, of = {} }
+    b.again = again
+  end
+  -- (What this update sent itself: to go again, its repeats left out.)
+  local have_dl, have_of = {}, {}
+  for _, v in ipairs(p.dl) do
+    local key = tonumber(v)
+    have_dl[key] = true
+    again.dl[key] = { id = p.id, n = n }
+  end
+  for x = 1, #p.of - 1, 2 do
+    local unit = tonumber(p.of[x])
+    have_of[unit] = true
+    again.of[unit] = { id = p.id, n = n, v = tonumber(p.of[x + 1]) == 1 }
+  end
+  for key, e in pairs(again.dl) do
+    if e.id ~= p.id then
+      e.id, e.n = p.id, e.n - 1
+      if not have_dl[key] and not b.lanes[key] then
+        p.dl[#p.dl + 1] = S(key)
+        M.counts.dl_rep = (M.counts.dl_rep or 0) + 1
+      end
+      if e.n <= 0 then
+        again.dl[key] = nil
+      end
+    end
+  end
+  for unit, e in pairs(again.of) do
+    if e.id ~= p.id then
+      e.id, e.n = p.id, e.n - 1
+      local r = b.belts[unit]
+      if r and not have_of[unit] and (r[6] or false) == e.v then
+        p.of[#p.of + 1] = S(unit)
+        p.of[#p.of + 1] = S(e.v and 1 or 0)
+        M.counts.of_rep = (M.counts.of_rep or 0) + 1
+      end
+      if e.n <= 0 or not r then
+        again.of[unit] = nil
+      end
+    end
+  end
 end
 
 -- Writes the update as `bs` parts. Each part's fields are kept as ranges of the update's lists
 -- (nothing copied), written straight into the part's text.
 local function emit(b, p, period, fr, work, loading, front, cap)
+  H.repeat_drops(b, p)
+  -- (grp: the groups of the lanes whose meta goes, lg.)
+  H.group.collect(b, p, S)
   local parts, head, scalars = write.build_parts(b, p, period, fr, work, loading, options.part_numbers(), O.near_spool, O.walk_near)
   -- (send_cap: the parts join the spool, sent over the ticks from this one; off, all now.)
+  local spool = cur_spool()
   if front then
     local ins = 1
     if spool[1] and spool[1][2] > 1 then
@@ -1506,6 +2092,9 @@ local function built_now(b, p, cap)
             b.direct = b.direct or {}
             b.direct[u] = now
             M.counts.built_loaded = (M.counts.built_loaded or 0) + 1
+            if H.cert and H.cert.on(b) then
+              H.cert.on_built(b, u)
+            end
             -- Its feeders and what it feeds: their records (what they lead into, what feeds them) and shapes.
             local rec = b.belts[u]
             for _, v in ipairs(rec[7]) do
@@ -1566,7 +2155,16 @@ end
 
 -- Steady units a tick: spread over the update's ticks from what the last one took.
 local function steady_units(b, period)
-  return math.max(M.units_per_tick, ceil((b.work or 0) * 1.5 / math.max(1, period - 1)))
+  local u = math.max(M.units_per_tick, ceil((b.work or 0) * 1.5 / math.max(1, period - 1)))
+  -- (M.steady_cap: tests only, a starved tick.)
+  if M.steady_cap then
+    u = math.min(u, M.steady_cap)
+  end
+  if perf.on("bs_budget_yield") and mp.belt_level() >= 3 then
+    local cap = math.max(400, floor(budget.limit() * UNITS_PER_BUDGET_UNIT * 0.75))
+    u = math.min(u, cap)
+  end
+  return u
 end
 
 function M.planned_units()
@@ -1579,10 +2177,48 @@ function M.planned_units()
   return floor(steady_units(b, period) / UNITS_PER_BUDGET_UNIT)
 end
 
+-- (walk_load_prio) Only for the client whose hello says `wlp` (storage.f3d.client, set from hello: identical on
+-- every peer), and only while its own square is still loading (b.thin): any other client, and this one standing,
+-- is served as with the option off.
+function H.walk_prio()
+  if not O.walk_load_prio then
+    return false
+  end
+  local c = storage.f3d and storage.f3d.client
+  return c ~= nil and c.wlp == true
+end
+-- First loads ahead of the steady queue take at most this share of the budget left (at least LOAD_MIN units); the
+-- queue keeps at least WLP_QUEUE_FLOOR of its limit, so watched belts' and actors' checks (kinds 3, 7) always run;
+-- drift checks (kind 4) take WLP_DRIFT_SHARE of the queue's limit a tick while thin, in full again once they went
+-- WLP_DRIFT_MAX ticks without finishing a round's list (b.wlp_dd: the tick they last did, or thinning began).
+H.WLP_LOAD_SHARE = 0.5
+H.WLP_QUEUE_FLOOR = 0.5
+H.WLP_DRIFT_SHARE = 0.25
+H.WLP_DRIFT_MAX = 120
+
+function H.refresh_thin(b, clip_fs)
+  local fr = H.loaded_edge(b)
+  local sc = b.scan
+  local edge = sc and math.min(sc.r, b.edge or sc.r)
+  if edge and H.fsr and clip_fs then
+    edge = math.min(edge, options.draw_radius())
+  end
+  local unloaded = sc == nil or fr < edge
+  local walk_near = tonumber(O.walk_near) or 0
+  if H.walk_prio() then
+    walk_near = math.max(walk_near, math.max(H.VIEW_NEAR or 56, options.draw_radius()))
+  end
+  b.thin = unloaded and fr < walk_near or nil
+  b.thin_fr = b.thin and fr or nil
+  return fr, unloaded, edge
+end
+
 local function start_round(b, s, r)
   local round = { v = 2, start = game.tick, units = 0, loaded = 0, fast = 0 }
   b.round = round
-  pays[s] = H.new_payload(round.start)
+  if not (pays[s] and pays[s].id == round.start) then
+    pays[s] = H.new_payload(round.start)
+  end
   local t0 = profile.start()
   if not O.built_now then
     b.fresh = nil
@@ -1595,7 +2231,13 @@ local function start_round(b, s, r)
   local sc = b.scan
   -- (scan_step: once it moved max(scan_step_min, r / 12) tiles with scan_step_wide, else max(1, r / 32).)
   local step = 1
-  if O.scan_step then
+  if H.fsr and O.scan_step then
+    -- (Full-view: a new scan once the focus moved a quarter of the radius, but never so far that the draw window
+    -- leaves the square (half what lies between them), nor less than the draw window's own step.)
+    local d = options.draw_radius()
+    local smin = math.max(1, floor(tonumber(O.scan_step_min) or 12))
+    step = math.max(math.min(math.max(1, floor(d / 2)), math.max(smin, floor(d / 12))), math.min(floor(r / 4), floor((r - d) / 2)))
+  elseif O.scan_step then
     if O.scan_step_wide then
       local smin = math.max(1, floor(tonumber(O.scan_step_min) or 12))
       local bound_r = sc and sc.near and math.min(r, sc.near) or r
@@ -1608,7 +2250,8 @@ local function start_round(b, s, r)
   -- (area trace: a scan again when the switch, the near square or the trace's bounds changed.)
   local tr = options.trace_on()
   local retrace = sc and ((tr and (sc.near ~= options.near_now() or sc.tkey ~= options.trace_key())) or (not tr and sc.near ~= nil))
-  if not b.scanning and (b.rescan or not sc or moved or retrace or sc.r ~= r or b.count - (b.scan_count or -H.SCAN_EVERY) >= H.SCAN_EVERY or b.cap_was ~= options.cap(M.max_items)) then
+  local every = H.fsr and H.SCAN_EVERY * 4 or H.SCAN_EVERY
+  if not b.scanning and (b.rescan or not sc or moved or retrace or sc.r ~= r or b.count - (b.scan_count or -every) >= every or b.cap_was ~= options.cap(M.max_items)) then
     if moved then
       M.counts.scan_moved = M.counts.scan_moved + 1
     elseif b.rescan then
@@ -1618,7 +2261,7 @@ local function start_round(b, s, r)
     b.rescan, b.scan_count, b.cap_was = nil, b.count, options.cap(M.max_items)
   end
   local te = profile.start()
-  local fr0 = H.loaded_edge(b)
+  local fr0 = H.refresh_thin(b, H.walk_prio())
   profile.stop("bsq.edge", te)
   round.q, round.i, round.j = make_queue(b, fr0), 1, nil
   profile.stop("bs.queue", t0)
@@ -1629,16 +2272,14 @@ local function finish_round(b, round, q, p, period)
   local r0 = M.counts.read
   round.units = round.units + H.check_edges(b, p)
   M.counts.r_edges = (M.counts.r_edges or 0) + M.counts.read - r0
-  local fr = H.loaded_edge(b)
   -- (w: the work but first loads, spread under the work budget's share. ld: lanes inside the square
   -- still to load, or no scan yet.)
-  local sc = b.scan
-  local edge = sc and math.min(sc.r, b.edge or sc.r)
-  local unloaded = sc == nil or fr < edge
-  local loading = unloaded or b.scanning ~= nil
+  -- (Full-view: `ld`, the bound's loading and b.whole by the draw window alone; the far part loads behind.)
   -- (walk_load: the square loaded whole reaches less than walk_near tiles; the trace's own cap on fr
   -- below doesn't count, its traced belts beyond the near square still loading do.)
-  b.thin = unloaded and fr < (tonumber(O.walk_near) or 0) or nil
+  local fr, unloaded = H.refresh_thin(b, true)
+  local sc = b.scan
+  local loading = unloaded or b.scanning ~= nil
   -- (far_load_cap from here on: this client's square has been loaded whole once. b goes with a handshake,
   -- a resync or a new surface, so each starts uncapped.)
   if not unloaded then
@@ -1654,6 +2295,7 @@ local function finish_round(b, round, q, p, period)
     emit(b, p, period, fr, round.units - round.loaded, unloaded)
     profile.stop("bs.emit", t)
   end
+  H.group.mark_sent(b)
   options.bound(b, round.units - round.loaded, period, loading, M)
   -- (lane_next: reloads the round didn't get to (its first segment) wait for the next round's; they were dropped,
   -- the lanes keeping their old meta.)
@@ -1664,6 +2306,40 @@ local function finish_round(b, round, q, p, period)
     end
     M.counts.reload_kept = (M.counts.reload_kept or 0) + #list - (round.j or 1) + 1
   end
+  -- (acc: the accuracy budgets, measured only (BELT-SIM-FIXES E3-4): per queue kind, the lanes the round was
+  -- to do and those it left for the next round (reload, bre, watch, drift); the tail/hint shares are counted
+  -- where they are asked, belt_sim_watch.lua extra_left/hint_left. Nothing here changes what is sent.)
+  local acc = M.counts
+  acc.acc_rounds = (acc.acc_rounds or 0) + 1
+  -- (fs_bands, measured only: band 0's checks done, each far band's share left undone: /f3d-bs bands.)
+  local fsb = H.fs and b.fsb
+  if fsb then
+    for i = 1, #q do
+      local seg = q[i]
+      local kind = seg[1]
+      if kind == 10 then
+        local done = i < round.i and seg[3] or (i == round.i and (round.j or 0) or 0)
+        if done < seg[3] then
+          local mk = "fs_miss" .. seg[2]
+          acc[mk] = (acc[mk] or 0) + seg[3] - done
+        end
+      elseif (kind == 3 and seg[2] == fsb.near_w) or (kind == 7 and seg[2] == fsb.near_a) then
+        local done = i < round.i and #seg[2] or (i == round.i and (round.j or 1) - 1 or 0)
+        acc.fs_c0 = (acc.fs_c0 or 0) + done
+      end
+    end
+  end
+  for i = 1, #q do
+    local seg = q[i]
+    local kind, list = seg[1], seg[2]
+    if kind ~= 9 and H.ACC_NAMES[kind] then
+      local last = seg[3] or #list
+      local from = i > round.i and 1 or (i == round.i and (round.j or 1) or last + 1)
+      local name = H.ACC_NAMES[kind]
+      acc["acc_" .. name .. "_wanted"] = (acc["acc_" .. name .. "_wanted"] or 0) + last
+      acc["acc_" .. name .. "_left"] = (acc["acc_" .. name .. "_left"] or 0) + math.max(0, last - from + 1)
+    end
+  end
   b.sq = b.scan and { b.scan.fx, b.scan.fy, fr } or nil
   b.work = round.units - round.loaded - round.fast
 end
@@ -1671,12 +2347,21 @@ end
 function M.tick()
   H.pays = pays
   options.read_options()
+  -- (split_quiet off: no splitter last-set ticks kept in storage, belt_sim_splitq.lua.)
+  H.splitq.prune()
+  -- (fs_bands: full-view's check schedule by distance this tick; fsr: full-view on, bands or not.)
+  H.fs = options.fs_bands_on()
+  H.fsr = options.fs_on()
   write.set_raw(transport.binary(2))
   local s = storage.f3d
   local r = options.radius()
   if r <= 0 then
+    H.sched.drop_client(s)
+    if H.cert then
+      H.cert.clear(s.bs)
+    end
     s.bs, pays[s] = nil, nil
-    spool = {}
+    clear_spool()
     return
   end
   -- (send_cap: the last update's parts still waiting go first, under the cap.)
@@ -1687,12 +2372,15 @@ function M.tick()
   local pmax = options.rate_cap()
   local period = rate.period(job, interval, nil, pmax)
   local due = rate.due(job, interval, nil, pmax)
+  H.fs_period = period
   local surface = world.surface()
   if b.si ~= surface.index then
     M.reset()
     b = state()
     b.si = surface.index
   end
+  H.group.begin(b)
+  H.cert.begin(b)
   -- A new round: the steady work's queue; a new scan when one is wanted and none is being made.
   local round = b.round
   if round and round.v ~= 2 then
@@ -1704,27 +2392,73 @@ function M.tick()
   end
   local p = H.payload(b)
   local fast = 0
+  -- (hand_puts: records that have waited HOLD ticks for an update, belt_sim_hand.lua.)
+  if b.hq then
+    H.hand.flush(b)
+  end
+  -- (split_quiet: the verifications under way, read every tick, belt_sim_splitq.lua.)
+  if b.sqw then
+    local tsq = profile.start()
+    H.splitq.tick(b, p)
+    profile.stop("bs.splitq", tsq)
+  end
+  -- (sched: the drills' checks due this tick, belt_sim_sched.lua; sched_world: once per surface per tick.)
+  if O.sched_world then
+    H.sched.clear_client(b)
+    local ck = s.client and s.client.port
+    if b.sched_ck and b.sched_ck ~= ck then
+      H.sched.drop_client(s)
+    end
+    b.sched_ck = ck
+    if O.sched or storage.f3d_sched then
+      local tsc = profile.start()
+      fast = fast + H.sched.tick_world(surface, period)
+      profile.stop("bs.sched", tsc)
+    end
+  else
+    H.sched.clear_world()
+    if O.sched or b.src then
+      local tsc = profile.start()
+      fast = fast + H.sched.tick(b, p, period)
+      profile.stop("bs.sched", tsc)
+    end
+  end
+  -- (put_log, measuring only: the sources' puts and when this client was first sent them, belt_sim_putlog.lua.)
+  if O.put_log then
+    H.putlog.sample(b, game.tick)
+  elseif H.putlog.on then
+    H.putlog.stop()
+  end
   -- (built_now: belts built, turned, replaced or removed since the last tick, on this tick. Counted as first
   -- loads are, outside the steady work the bound and the next round's share go by.)
   if O.built_now and (b.fresh or b.dirty) then
     local tb = profile.start()
     local built = built_now(b, p, M.built_units)
+    H.group.step(b, p)
     profile.stop("bs.built", tb)
     round.units = round.units + built
     round.loaded = round.loaded + built
     if O.near_spool and not due and built > 0 and p and (#p.lm > 0 or #p.sl > 0 or #p.dl > 0 or #p.of > 0) then
-      local live = { id = p.id, lm = p.lm, sl = p.sl, qu = p.qu, pc = {}, dl = p.dl, of = p.of, ew = {}, sh = {}, sx = {} }
-      p.lm, p.sl, p.qu, p.dl, p.of = {}, {}, {}, {}, {}
+      local live = { id = p.id, lm = p.lm, sl = p.sl, qu = p.qu, pc = {}, dl = p.dl, of = p.of, ew = {}, sh = {}, sx = {},
+        lgk = p.lgk }
+      p.lm, p.sl, p.qu, p.dl, p.of, p.lgk = {}, {}, {}, {}, {}, nil
       local fr_now = H.loaded_edge(b)
       local sc_now = b.scan
       local edge_now = sc_now and math.min(sc_now.r, b.edge or sc_now.r) or 0
+      if H.fsr then
+        edge_now = math.min(edge_now, options.draw_radius())
+      end
       local unloaded_now = sc_now == nil or fr_now < edge_now
       local cap_left = math.max(1, options.send_cap() - bytes_top)
       emit(b, live, period, fr_now, 0, unloaded_now, true, cap_left)
     end
   end
   local steady = steady_units(b, period)
-  local limit = due and steady * H.DUE_BURST or steady
+  local burst = H.DUE_BURST
+  if perf.on("bs_budget_yield") and mp.belt_level() >= 3 then
+    burst = 1.5
+  end
+  local limit = due and steady * burst or steady
   local spent = 0
   -- The scan (over as many ticks as it takes), then the steady queue.
   if b.scanning then
@@ -1748,6 +2482,56 @@ function M.tick()
       H.prune_step(b, p)
     end
   end
+  local loaded = 0
+  -- (Full-view: the far loads' numbers not yet sent, about, in storage (the spool is module-local): bs.fsn this
+  -- round's, put in bs.fsp on its due tick, which drains a part's worth a tick from then; load_step and
+  -- load_limit_now hold far loads while fs_parts parts' worth wait.)
+  if H.fsr and b.fsp then
+    b.fsp = b.fsp - options.part_numbers()
+    if b.fsp <= 0 then
+      b.fsp = nil
+    end
+  elseif not H.fsr then
+    b.fsp, b.fsn = nil, nil
+  end
+  local function step_load(cap)
+    local load_limit = H.load_limit_now(b)
+    if cap then
+      load_limit = math.min(load_limit, cap)
+    end
+    local tl = profile.start()
+    local u = H.load_step(b, load_limit, p)
+    profile.stop("bs.load", tl)
+    budget.spend(u / UNITS_PER_BUDGET_UNIT, "bsload")
+    loaded = loaded + u
+  end
+  local wprio = H.walk_prio()
+  if wprio then
+    H.refresh_thin(b, true)
+  end
+  -- (Thinned drift checks: b.wlp_dd the tick they last finished or thinning began; storage, from on_tick alone.)
+  local drift_thin = false
+  if wprio and b.thin then
+    b.wlp_dd = b.wlp_dd or game.tick
+    drift_thin = game.tick - b.wlp_dd < H.WLP_DRIFT_MAX
+  else
+    b.wlp_dd = nil
+  end
+  local load_first = O.load_budget and b.thin and (tonumber(b.thin_fr) or 0) < (wprio and math.max(H.VIEW_NEAR or 56, options.draw_radius()) or (H.VIEW_NEAR or 56))
+  if load_first then
+    -- Viewport belts are unloaded while walking: discover them before far-ring drift checks consume the tick budget.
+    if wprio then
+      -- (At most half of the budget left for first loads; the steady queue keeps at least half its limit.)
+      local left_u = math.max(0, floor(budget.left() * UNITS_PER_BUDGET_UNIT))
+      step_load(math.max(H.LOAD_MIN, floor(left_u * H.WLP_LOAD_SHARE)))
+      left_u = math.max(0, floor(budget.left() * UNITS_PER_BUDGET_UNIT))
+      limit = math.max(floor(limit * H.WLP_QUEUE_FLOOR), math.min(limit, left_u))
+    else
+      step_load()
+    end
+  end
+  local drift_cap = drift_thin and math.max(1, floor(limit * H.WLP_DRIFT_SHARE)) or nil
+  local drift_spent = 0
   local q = round.q
   -- (extra_spread: the reads for accuracy alone (runs round asked lanes, tails, reads round a settled
   -- belt) stop for the tick once they took their share of extra_units, the rest of the queue waiting a
@@ -1760,8 +2544,10 @@ function M.tick()
     xcap = ceil(2 * M.extra_units / math.max(1, period - 1))
   end
   local xtick = 0
+  local fix = perf.on("splitter_fix")
+  H.x_ok = true
   -- (Timed by segment: /f3d-profile's bs.* lines.)
-  while round.i <= #q and spent < limit and xtick < xcap do
+  while round.i <= #q and spent < limit and (fix or xtick < xcap) do
     local seg = q[round.i]
     local kind, list = seg[1], seg[2]
     if kind == 9 then
@@ -1769,9 +2555,10 @@ function M.tick()
       -- once at most an update.
       local ft = b.ft
       local n = ft and ft.units == list and #list or 0
-      local cap = tonumber(O.far_units) or 1200
+      local _, _, cap = options.effective_far_tier()
       local tk = profile.start()
-      while n > 0 and (round.fdone or 0) < n and (round.fspent or 0) < cap and spent < limit and xtick < xcap do
+      while n > 0 and (round.fdone or 0) < n and (round.fspent or 0) < cap and spent < limit and (fix or xtick < xcap) do
+        H.x_ok = not fix or xtick < xcap
         local k = ft.i
         if k > n then
           k = 1
@@ -1789,13 +2576,53 @@ function M.tick()
       if n == 0 or (round.fdone or 0) >= n or (round.fspent or 0) >= cap then
         round.i, round.j = round.i + 1, nil
       end
+    elseif kind == 10 then
+      -- fs_bands: band `list`'s share (seg[3]) from its cursor on, each once at most an update; from fs_tails_band
+      -- without their extras (do_step's far, no reads for accuracy alone: H.x_ok).
+      local fb = b.fsb
+      local band = fb and fb.bands[list]
+      local n = band and #band.units or 0
+      local quota = math.min(seg[3], n)
+      local far = list >= options.fs_tails_band()
+      local done = round.j or 0
+      local tk = profile.start()
+      local ck, rk = "fs_c" .. list, "fs_r" .. list
+      local c = M.counts
+      while done < quota and spent < limit and (fix or xtick < xcap) do
+        H.x_ok = not far and (not fix or xtick < xcap)
+        local k = band.i
+        if k > n then
+          k = 1
+        end
+        band.i = k + 1
+        local r0 = c.read
+        local u, x = do_step(b, band.kinds[k], band.units[k], p, period, far)
+        spent = spent + u
+        round.extra = (round.extra or 0) + (x or 0)
+        xtick = xtick + (x or 0)
+        done = done + 1
+        c[ck] = (c[ck] or 0) + 1
+        c[rk] = (c[rk] or 0) + c.read - r0
+      end
+      profile.stop("bs.fs", tk)
+      if done >= quota then
+        round.i, round.j = round.i + 1, nil
+      else
+        round.j = done
+      end
     else
       local last = seg[3] or #list
       local j = round.j or 1
       local tk = profile.start()
-      while j <= last and spent < limit and xtick < xcap do
+      -- (walk_load_prio: drift checks thinned, not stopped, while this client's square loads: drift_cap.)
+      local thin4 = kind == 4 and drift_cap ~= nil
+      while j <= last and spent < limit and (fix or xtick < xcap) and not (thin4 and drift_spent >= drift_cap) do
+        H.x_ok = not fix or xtick < xcap
         local u, x = do_step(b, kind, list[j], p, period)
         spent = spent + u
+        if thin4 then
+          drift_spent = drift_spent + u
+        end
         round.extra = (round.extra or 0) + (x or 0)
         xtick = xtick + (x or 0)
         j = j + 1
@@ -1803,17 +2630,25 @@ function M.tick()
       profile.stop(H.STEP_NAMES[kind], tk)
       if j > last then
         round.i, round.j = round.i + 1, nil
+        if kind == 4 and wprio and b.thin then
+          b.wlp_dd = game.tick
+        end
       else
         round.j = j
+        if thin4 and drift_spent >= drift_cap then
+          break  -- (the rest of the list next tick)
+        end
       end
     end
   end
+  H.x_ok = true
+  if perf.on("budget_account") and spent > 0 then
+    budget.spend(ceil(spent / UNITS_PER_BUDGET_UNIT), "bs")
+  end
   -- First loads beside it, under their share of the work budget (load_limit_now).
-  local load_limit = H.load_limit_now(b)
-  local tl = profile.start()
-  local loaded = H.load_step(b, load_limit, p)
-  profile.stop("bs.load", tl)
-  budget.spend(loaded / UNITS_PER_BUDGET_UNIT, "bsload")
+  if not load_first then
+    step_load()
+  end
   round.units = round.units + fast + spent + loaded + (round.extra or 0)
   round.extra = 0
   round.loaded = round.loaded + loaded
@@ -1823,6 +2658,12 @@ function M.tick()
     round.units = round.units + H.next_refresh(b, p)
     profile.stop("bs.next", tn)
   end
+  -- (grp: the groups round this tick's reads with meta and drops formed again.)
+  if b.grp then
+    local tg = profile.start()
+    H.group.step(b, p)
+    profile.stop("bs.grp", tg)
+  end
   if not due then
     if O.edge_budget and b.edge_q then
       local r0 = M.counts.read
@@ -1831,9 +2672,26 @@ function M.tick()
     end
     return
   end
+  if b.hq then
+    H.hand.flush(b, true)
+  end
+  -- (grp_sum: the lane groups' summaries, gs: the beat's share and the boundaries' checks, belt_sim_group_sum.lua.)
+  if b.grp and O.grp_sum then
+    local tgs = profile.start()
+    round.units = round.units + H.group_sum.step(b, p, period)
+    profile.stop("bs.gsum", tgs)
+  end
+  -- (sched: ss / sv repeats / the beat for this update's parts.)
+  if b.src or (O.sched_world and H.sched.on()) then
+    H.sched.collect(b, p, period)
+  end
+  round.units = round.units + H.cert.step(b, p, round, period)
   -- (What the steady queue didn't get to waits for the next update: the watched belts are listed
   -- again then, the rest of the drift checks come round again.)
   finish_round(b, round, q, p, period)
+  if b.fsn then
+    b.fsp, b.fsn = (b.fsp or 0) + b.fsn, nil
+  end
   b.round, pays[s] = nil, nil
   b.count = b.count + 1
 end
@@ -1846,20 +2704,93 @@ function M.resend(cmd)
   if not (b and b.bre and type(cmd.l) == "table") then
     return
   end
+  local bre_seen
   for j, key in ipairs(cmd.l) do
     if j > H.BRE_MAX then
       break
     end
-    if type(key) == "number" and key > 0 and key == floor(key) and not b.bre[key] then
+    if type(key) == "number" and key > 0 and key == floor(key) then
+      -- (split_quiet: a settled splitter side the client has otherwise goes back on hints.)
+      if O.split_quiet then
+        H.splitq.asked(b, key)
+      end
+      if H.cert and H.cert.on(b) then
+        bre_seen = bre_seen or {}
+        local u_bre = floor((key - 1) / LANE_KEYS)
+        if not bre_seen[u_bre] then
+          bre_seen[u_bre] = true
+          H.cert.on_bre(b, u_bre)
+        end
+      end
+    end
+    if type(key) == "number" and key > 0 and key == floor(key) and (O.bre_bump or not b.bre[key]) then
       -- (Waiting lanes beyond BRE_KEEP are dropped: the client asks again when it still differs.)
       local queue = b.breq or {}
       b.breq = queue
-      if #queue - (b.breh or 1) + 1 < H.BRE_KEEP then
+      local head = b.breh or 1
+      if O.bre_bump and b.bre[key] then
+        -- (bre_bump) Asked again while it waits: the client still differs, so it is served next.
+        for k = head + 1, #queue do
+          if queue[k] == key then
+            table.remove(queue, k)
+            table.insert(queue, head, key)
+            break
+          end
+        end
+      elseif #queue - head + 1 < H.BRE_KEEP then
+        b.bre[key] = true
+        queue[#queue + 1] = key
+      elseif O.bre_bump then
+        -- (bre_bump) A full queue drops its oldest, not the newest: the newest is what the client has now.
+        local old = queue[head]
+        if old ~= nil then
+          b.bre[old] = nil
+        end
+        b.breh = head + 1
         b.bre[key] = true
         queue[#queue + 1] = key
       end
     end
   end
+end
+
+-- `gre` {l = [group id, ...]}: lane groups the client found otherwise than their summary says: read whole on one tick
+-- at the next summaries' step (belt_sim_group_read.lua).
+function M.group_read(cmd)
+  H.group_read.ask(cmd)
+end
+
+-- (`/f3d-perf drop_read_now`, ui_actions.lua) Lanes an item was just put on by Zenith's Z: read in the next belt
+-- update, ahead of every lane already waiting (put at the queue's head, or moved there when already asked), so the
+-- client's simulation has the game's lane within an update of the drop, not after the lanes asked before it.
+function M.resend_now(keys)
+  local b = storage.f3d.bs
+  if not (b and b.bre and type(keys) == "table") then
+    return
+  end
+  if not b.breq and next(b.bre) then
+    -- (A save from before the queue: resend makes it.)
+    return M.resend({ l = keys })
+  end
+  local queue = b.breq or {}
+  b.breq = queue
+  local head = b.breh or 1
+  for j = math.min(#keys, H.BRE_MAX), 1, -1 do
+    local key = keys[j]
+    if type(key) == "number" and key > 0 and key == floor(key) then
+      if b.bre[key] then
+        for k = head, #queue do
+          if queue[k] == key then
+            table.remove(queue, k)
+            break
+          end
+        end
+      end
+      b.bre[key] = true
+      table.insert(queue, head, key)
+    end
+  end
+  M.counts.bre_now = (M.counts.bre_now or 0) + 1
 end
 
 -- The square the last update covered {fx, fy, fr} (far lanes aren't read inside it), or nil.
@@ -1912,12 +2843,65 @@ function M.actor_belts(unit)
 end
 
 -- A new world (handshake, surface change, resync): everything is sent again.
+-- A client gone (`bye`, session.lua drop_client): its loaded belts and lanes freed, so the save doesn't carry them
+-- (a 440-tile full-view client's 40,000 lanes were 12 MB of script.dat with nobody connected). A new handshake
+-- starts them again anyway.
+function M.drop()
+  H.sched.drop_client(storage.f3d)
+  if H.cert then
+    H.cert.clear(storage.f3d.bs)
+  end
+  storage.f3d.bs = nil
+  pays[storage.f3d] = nil
+end
+
 function M.reset()
+  H.sched.drop_client(storage.f3d)
+  if H.cert then
+    H.cert.clear(storage.f3d.bs)
+    H.cert.reset()
+  end
   storage.f3d.bs = nil
   pays[storage.f3d] = nil
   sim_read.reset()
   sim_watch.reset()
-  spool = {}
+  clear_spool()
+end
+
+function M.cert_wb()
+  local b = storage.f3d and storage.f3d.bs
+  return H.cert and H.cert.wb_summary(b) or nil
+end
+
+H.set_raw = write.set_raw
+H.first_state = function() return storage.f3d end
+H.serve_client = function(st, fn, ...) return fn(...) end
+H.rate_period = function()
+  return rate.period(options.rate_job(), settings.global["f3d-detail-interval"].value, nil, options.rate_cap())
+end
+function M.set_session(first_fn, serve_fn)
+  H.first_state = first_fn
+  H.serve_client = serve_fn
+end
+
+function H.ensure_payload(s, b)
+  local round = b and b.round
+  local pay = pays[s]
+  if round then
+    if pay and pay.id == round.start then
+      return pay
+    end
+    pay = H.new_payload(round.start)
+    pays[s] = pay
+    return pay
+  end
+  local now = game.tick
+  if pay and pay.id == now then
+    return pay
+  end
+  pay = H.new_payload(now)
+  pays[s] = pay
+  return pay
 end
 
 H.CHECK_UNITS = CHECK_UNITS
@@ -1942,6 +2926,39 @@ H.retry_at = retry_at
 H.targets_of = targets_of
 H.retry_targets = retry_targets
 H.steady_units = steady_units
+
+-- (grp) Lane groups: belt_sim_group.lua, kept in H (the tick's upvalues are near Lua 5.2's limit).
+H.group = require("scripts.belt_sim_group")
+H.group.init(H)
+M.group = H.group  -- (tests)
+-- (sched) The sources' schedule: belt_sim_sched.lua.
+H.sched = require("scripts.belt_sim_sched")
+H.sched.init(H, M, S)
+M.sched = H.sched  -- (tests)
+-- (grp_sum) The lane groups' summaries: belt_sim_group_sum.lua.
+H.group_sum = require("scripts.belt_sim_group_sum")
+H.group_sum.init(H, M, S)
+M.group_sum = H.group_sum  -- (tests)
+-- (grp_read) Whole groups read on one tick when the client asks (`gre`): belt_sim_group_read.lua.
+H.group_read = require("scripts.belt_sim_group_read")
+H.group_read.init(H, M, S)
+M.group_read_mod = H.group_read  -- (tests)
+-- (put_log) The put log: belt_sim_putlog.lua.
+H.putlog = require("scripts.belt_sim_putlog")
+H.putlog.init(H)
+M.putlog = H.putlog
+-- (hand_puts) Inserters by the hand: belt_sim_hand.lua.
+H.hand = require("scripts.belt_sim_hand")
+H.hand.init(H, M)
+M.hand = H.hand  -- (tests)
+-- (split_quiet) Splitters without reads: belt_sim_splitq.lua.
+H.put_told = put_told
+H.splitq = require("scripts.belt_sim_splitq")
+H.splitq.init(H, M)
+M.splitq = H.splitq  -- (tests)
+H.cert = require("scripts.belt_sim_cert")
+H.cert.init(H, M, S)
+M.cert = H.cert
 
 sim_read.init(M, H)
 sim_watch.init(M, H)

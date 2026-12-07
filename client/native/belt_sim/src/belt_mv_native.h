@@ -63,10 +63,15 @@ public:
 	};
 
 	// A record page held as the Image's own bytes (copy-on-write, no copy made): read-only.
+	struct CopyRef {
+		int k = 0;
+		int dx = 0;
+	};
 	struct Page {
 		PackedByteArray bytes;
 		const float *f = nullptr;
 		size_t n = 0;
+		std::vector<CopyRef> copies;
 		size_t size() const { return n; }
 		const float *data() const { return f; }
 	};
@@ -121,6 +126,7 @@ private:
 	std::vector<int> step_due;
 	// (--belt-mv-page-dirty) Pages touched since the last step, per records texture.
 	bool page_dirty_on = true;
+	bool dirty_range_on = false;
 	std::vector<uint8_t> rec_touched;
 	std::vector<uint8_t> lat_touched;
 	int page_steps = 0;
@@ -140,6 +146,7 @@ private:
 	int put_skips = 0;
 	uint64_t put_usec = 0;
 
+	static void _page_copies(Page &pg);
 	void _update_pages(const Dictionary &p, std::vector<Page> &pages,
 			std::unordered_map<int64_t, KindState> &kinds, int &per_page, std::vector<uint8_t> &touched_acc);
 	int _tight_size(const KindState &ks, int need) const;
@@ -162,6 +169,8 @@ public:
 	~BeltMvNative() = default;
 
 	void reset();
+	// (--belt-item-yaw) the library-wide beltn::item_max_yaw: 0 every item faces one way, 0.35 = old.
+	void set_item_max_yaw(double y);
 	void invalidate_all();
 	void invalidate_kind(bool is_lattice, int64_t item_id);
 	void set_max_band(int p_max_band);
@@ -174,6 +183,9 @@ public:
 	void set_rec_kind(int64_t item_id, int base, int n, int cap);
 	void set_lat_kind(int64_t item_id, int base, int n, int cap);
 	PackedFloat32Array get_buf(bool is_lattice, int64_t item_id) const;
+	// (belt_truth_log.gd, testing) The first n instances' shown places (not hidden, not a pile's copy) inside any of the
+	// rectangles [x0, z0, x1, z1, ...], as x, z in 1/256 tile.
+	PackedInt32Array drawn_points(bool is_lattice, int64_t item_id, int n, const PackedFloat32Array &rects) const;
 	int get_moving_count(bool is_lattice, int64_t item_id) const;
 	Array step(float clock, const Vector4 &vrect);
 	void set_threads(bool on);
@@ -181,6 +193,8 @@ public:
 	int get_threaded_steps() const;
 	void set_page_dirty(bool on);
 	bool get_page_dirty() const;
+	void set_dirty_range(bool on);
+	bool get_dirty_range() const;
 	// [steps that re-evaluated only touched pages' slots, slots evaluated by them]
 	Array get_page_stats() const;
 	void set_tight_cap(bool on);

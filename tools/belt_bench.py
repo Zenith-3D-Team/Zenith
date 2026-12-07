@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--log", default="", help="the server's factorio-current.log (for --trace)")
     parser.add_argument("--capture", default="", help="write every bi message received (from the start) to this .jsonl, "
                         "for client/tests/belt_stream_replay.tscn")
+    parser.add_argument("--hello-extra", default="", help='JSON merged into the hello, e.g. {"ss": 1} for the drill schedule (belt_sim_sched.lua)')
     parser.add_argument("--json", default="")
     parser.add_argument("--label", default="")
     args = parser.parse_args()
@@ -81,6 +82,8 @@ def main():
     hello = {"t": "hello", "v": 1, "sid": "belt-bench", "w": 1, "z": 1, "b": 1, "bl": 1}
     if args.bs:
         hello["bs"] = 1
+    if args.hello_extra:
+        hello.update(json.loads(args.hello_extra))
     counts_cmd = COUNTS_BS if args.bs else COUNTS
     state = {"pos": None, "stop": False, "count": False}
     reach = []
@@ -243,6 +246,13 @@ def main():
             "scan_belts": after.get("scan"),
         }
     ups = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]) if len(samples) > 1 else 0
+    # (The lowest UPS over any 5 s of the window: a run under 59 doesn't count.)
+    ups_min = ups
+    for i, (ta, ka) in enumerate(samples):
+        for tb, kb in samples[i + 1:]:
+            if tb - ta >= 5.0:
+                ups_min = min(ups_min, (kb - ka) / (tb - ta))
+                break
     modules = {}
     for line in status.splitlines():
         m = re.match(r"\[Zenith\]\s*([\w\-./:]+):\s*Duration:\s*([\d.]+)\s*ms", line)
@@ -252,6 +262,7 @@ def main():
         "label": args.label,
         "seconds": round(elapsed, 1),
         "ups": round(ups, 2),
+        "ups_min": round(ups_min, 2),
         "updates": updates,
         "ticks_between_updates": round((after["tick"] - before["tick"]) / updates, 1),
         "per_update": counts,

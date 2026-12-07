@@ -147,6 +147,37 @@ static func complete(text: String) -> Array:
 	return ["/" + shared, found]
 
 
+## H5: Tab on a player's name, as Factorio's console completes them (its 0.14.12 changelog: "Player names
+## in the console can be tab-completed"): the line's last word, a command's name aside, against `players`
+## (their names), case aside. One match: the name and a space; several: the longest start they share,
+## with the choices. Returns [new text, choices]; the text unchanged when nothing matches.
+static func complete_name(text: String, players: Array) -> Array:
+	var sp := text.rfind(" ")
+	if sp < 0 and text.begins_with("/"):
+		return [text, []]  # the command's own name (complete())
+	var word := text.substr(sp + 1)
+	if word == "":
+		return [text, []]
+	var low := word.to_lower()
+	var found: Array = []
+	for p in players:
+		var name := str(p)
+		if name != "" and name.to_lower().begins_with(low) and not found.has(name):
+			found.append(name)
+	if found.is_empty():
+		return [text, []]
+	var head := text.substr(0, sp + 1)
+	if found.size() == 1:
+		return [head + str(found[0]) + " ", []]
+	found.sort_custom(func(a, b) -> bool: return str(a).to_lower() < str(b).to_lower())
+	var shared := str(found[0])
+	for n in found:
+		while not str(n).to_lower().begins_with(shared.to_lower()):
+			shared = shared.substr(0, shared.length() - 1)
+	# What was typed stays as typed when the names differ from it only in case.
+	return [head + (shared if shared.length() > word.length() else word), found]
+
+
 ## A Lua command made ready for RCON: `game.player` becomes the player the bridge plays (or a
 ## stand-in for its character), game.print and game.player.print also answer the console, and
 ## an error comes back as the answer instead of vanishing. "/c __mod__ code" keeps the mod.

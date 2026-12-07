@@ -20,6 +20,8 @@ const Switches := preload("res://scripts/switches.gd")
 const WARM_FRAMES := 4
 
 static var done := false
+## True once a staged warm-up really finished (`done` is also set by the boot screen's hand-off).
+static var finished := false
 
 var done_count := 0
 var total_count := 3
@@ -45,8 +47,9 @@ static func start(parent: Node) -> Node:
 
 
 ## Starts 3-phase staged pipeline warm-up under `parent`; returns null when off, headless or done already.
-static func begin_staged(parent: Node) -> Node:
-	if done or DisplayServer.get_name() == "headless" or "--pipe-warm-extra=off" in OS.get_cmdline_user_args():
+## `again`: the menu's resume after the boot screen's Skip (menu_warmup.gd), which set `done` unfinished.
+static func begin_staged(parent: Node, again := false) -> Node:
+	if (done and not again) or finished or DisplayServer.get_name() == "headless" or "--pipe-warm-extra=off" in OS.get_cmdline_user_args():
 		return null
 	var node := new()
 	node.name = "RenderWarm"
@@ -198,6 +201,7 @@ func _process(_delta: float) -> void:
 			_hold_frames += 1
 			if _hold_frames >= WARM_FRAMES:
 				done = true
+				finished = true
 				_staged_done = true
 				if _vp != null and is_instance_valid(_vp):
 					if _vp.get_parent() == self:

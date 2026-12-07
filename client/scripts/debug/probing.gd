@@ -35,3 +35,11 @@ static var slowest_message: Array = ["", 0]
 static func note_message(t: String, usec: int) -> void:
 	if on and usec > int(slowest_message[1]):
 		slowest_message = [t, usec]
+
+
+## The calling thread's CPU time in µs (user + kernel; JobPoolNative.thread_cpu_usec), or -1 without the native
+## library (cam-spike F0: the stutter probe's and the spike log's `cpu`; Windows counts it in ~15.6 ms ticks).
+static func thread_cpu_usec() -> int:
+	if ClassDB.class_has_method(&"JobPoolNative", &"thread_cpu_usec"):
+		return int(ClassDB.class_call_static(&"JobPoolNative", &"thread_cpu_usec"))
+	return -1

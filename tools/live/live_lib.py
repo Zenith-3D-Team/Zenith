@@ -107,6 +107,8 @@ class Client:
         self.items = {}
         self.tiles = {}
         self.eprops = None
+        self.eprops_parts = set()  # the `part` numbers received (1 for a whole message)
+        self.eprops_count = 0  # `parts` of the last one received
         self.quals = []
         self.iuse = {}  # (item, kind) -> `iuse` record
         self.invalid = []
@@ -159,7 +161,13 @@ class Client:
                 elif t == "quals":
                     self.quals = msg["l"]
                 elif t == "eprops":
-                    self.eprops = {rec[0]: rec[1:] for rec in msg["l"]}
+                    # eprops-split: parts 1..`parts` each carry a slice of the list; joined here as the client
+                    # does (alt-broken: this kept only the last part, 206 of Space Age's 558 records).
+                    if self.eprops is None:
+                        self.eprops = {}
+                    self.eprops.update({rec[0]: rec[1:] for rec in msg["l"]})
+                    self.eprops_parts.add(int(msg.get("part", 1)))
+                    self.eprops_count = int(msg.get("parts", 1))
                 elif t == "iuse":
                     for rec in msg["l"]:
                         self.iuse[(rec[0], rec[1])] = rec

@@ -29,6 +29,8 @@ local DG_BYTES = 64  -- room kept in a batch for the `dg` line
 local MAX_DATAGRAM = 65507
 -- This tick's message types per datagram being built (tracing only): port -> {type -> count}.
 local batch_types = {}
+-- Message types already logged as too big for one datagram (log only).
+local too_big_warned = {}
 
 local function numbering()
   local client = storage.f3d and storage.f3d.client
@@ -45,7 +47,21 @@ local function count_type(types, data, t)
   types[t] = (types[t] or 0) + 1
 end
 
+local types_buf = {}
 local function types_text(types)
+  if perf.on("gc_lean") then
+    local out = types_buf
+    local n = 0
+    for t, c in pairs(types) do
+      n = n + 1
+      out[n] = t .. ":" .. c
+    end
+    for i = n + 1, #out do
+      out[i] = nil
+    end
+    table.sort(out)
+    return table.concat(out, ",")
+  end
   local out = {}
   for t, n in pairs(types) do
     out[#out + 1] = t .. ":" .. n
@@ -72,8 +88,14 @@ end
 -- The version is what the client's hello and this bridge both read (session.lua): 1 has `mv`, 2 adds
 -- `bs` and `bfar` (kinds 17, 18), 3 `chunk`, `ents`, `st` and `ih` (19-22; the first three reliable: kept in
 -- the outbox as their bytes, send_reliable_frame), 4 `rb` (23), 5 `bs`'s crossing hints (`sx`, a block after qu's
--- text, only in a part that has some). A datagram's second byte is the version the client was answered.
-M.WIRE_VERSION = 5
+-- text, only in a part that has some), 6 `bs`'s lane groups (`lg`, after sx's block, written then even when
+-- empty; only in a part that has some, for a client whose hello says `lg`), 7 `bs`'s sources' schedule (`ss`, `sv`,
+-- `sb`: three blocks after lg's, sx's and lg's written then even when empty; only in a part that has some, for a
+-- client whose hello says `ss`), 8 `bs`'s lane groups' summaries (`gs`: a block after sb's, sx's to sb's written then
+-- even when empty; only in a part that has some, for a client whose hello says `gs`; and whole group reads, `gr`, a
+-- block after gs's, sx's to gs's written then even when empty, for a client whose hello says `gr`). A datagram's second byte is the
+-- version the client was answered.
+M.WIRE_VERSION = 8
 M.KIND_JSON, M.KIND_DG, M.KIND_MV, M.KIND_BS, M.KIND_BFAR = 0, 1, 16, 17, 18
 M.KIND_CHUNK, M.KIND_ENTS, M.KIND_ST, M.KIND_IH, M.KIND_RB = 19, 20, 21, 22, 23
 M.FLAG_RELIABLE = 1
@@ -105,21 +127,52 @@ local function encode(msg)
   return helpers.table_to_json(msg)
 end
 
--- Optional arguments are left out rather than passed as nil. `types` (tracing only): the datagram's
--- message types and counts, for its log line.
-local function send_datagram(port, data, types, bin)
-  local client = storage.f3d and storage.f3d.client
-  if client and client.dq and client.port == port and #data + DG_BYTES <= MAX_DATAGRAM then
-    dg_n = dg_n + 1
-    if bin then
-      data = data .. string.pack("<BBI4I4I4I4", M.KIND_DG, 0, 12, dg_n, game.tick, #data)
-    else
-      data = data .. '\n{"t":"dg","n":' .. dg_n .. ',"k":' .. game.tick .. ',"b":' .. #data .. "}"
-    end
-    if profile.tracing() then
-      log("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
-    end
+local dg_buf = {}
+
+-- (relay_mux) Clients that come through server/relay.py tell the bridge by `mux` the relay's one extra UDP port
+-- (docs/PROTOCOL.md, "The relay's mux socket"). Their datagrams of a tick then leave as frames
+-- [client port u16][length u32][bytes] in one buffer per mux port, sent together by end_tick: one send_udp (about
+-- 1.5 ms whatever its size) for all of them. Module-local output state only: it decides which socket the bytes leave
+-- by, as the batches do, and nothing in storage reads or writes it (a peer that loaded the save knows no mux until the
+-- relay says it again, and sends the old way meanwhile).
+local MUX_TTL = 300  -- ticks a `mux` is believed without being said again (the relay says it every second)
+local MUX_BYTES = 60000
+local mux = {}  -- client port -> { port (the mux socket's), tick (when last said) }
+local mux_bufs = {}  -- mux port -> { parts, n (parts used), bytes }
+
+-- The mux port this client's datagrams go by, or nil (never said, not said for MUX_TTL ticks, or switched off).
+local function mux_for(port)
+  local e = mux[port]
+  if not e then
+    return nil
   end
+  if game.tick - e.tick > MUX_TTL then
+    mux[port] = nil
+    return nil
+  end
+  if not perf.on("relay_mux") then
+    return nil
+  end
+  return e.port
+end
+
+function M.set_mux(port, mux_port)
+  local e = mux[port]
+  if e then
+    e.port, e.tick = mux_port, game.tick
+  else
+    mux[port] = { port = mux_port, tick = game.tick }
+  end
+end
+
+function M.forget_mux(port)
+  if port then
+    mux[port] = nil
+  end
+end
+
+-- helpers.send_udp as every datagram uses it.
+local function raw_send(port, data)
   local who = instance()
   local ok, err
   if who then
@@ -134,31 +187,214 @@ local function send_datagram(port, data, types, bin)
   sent_n, sent_bytes = sent_n + 1, sent_bytes + #data
 end
 
+local function mux_flush(mux_port, buf)
+  if buf.n == 0 then
+    return
+  end
+  local parts, n = buf.parts, buf.n
+  local data = table.concat(parts, "", 1, n)
+  for i = 1, n do
+    parts[i] = nil
+  end
+  buf.n, buf.bytes = 0, 0
+  raw_send(mux_port, data)
+end
+
+-- One datagram of `port`'s as a frame on its mux port; false when it cannot (a frame over MUX_BYTES with its header).
+local function mux_append(mux_port, port, data)
+  if #data + 6 > MUX_BYTES then
+    return false
+  end
+  local buf = mux_bufs[mux_port]
+  if not buf then
+    buf = { parts = {}, n = 0, bytes = 0 }
+    mux_bufs[mux_port] = buf
+  end
+  if buf.bytes + #data + 6 > MUX_BYTES then
+    mux_flush(mux_port, buf)
+  end
+  local n = buf.n
+  buf.parts[n + 1] = string.pack("<BBI4", port % 256, math.floor(port / 256), #data)
+  buf.parts[n + 2] = data
+  buf.n = n + 2
+  buf.bytes = buf.bytes + #data + 6
+  return true
+end
+
+-- The one place every datagram leaves by (send_datagram and send_batch's gc_lean path). `types` (log only):
+-- the datagram's message types and counts.
+local function finish_datagram(port, data, types)
+  if #data > MAX_DATAGRAM then
+    -- Over UDP's limit the OS refuses it (Windows error 10040) and it is lost: say which message, once a type
+    -- a load, rather than lose it silently. Its module has to send it in parts (eprops-split).
+    local what = types and types_text(types) or type_of(data)
+    if not too_big_warned[what] then
+      too_big_warned[what] = true
+      log("[factorio-3d-bridge] datagram of " .. #data .. " bytes is over UDP's " .. MAX_DATAGRAM
+        .. "-byte limit, not sent: " .. what)
+    end
+    M.too_big = (M.too_big or 0) + 1
+    return
+  end
+  local mux_port = next(mux) ~= nil and mux_for(port)
+  if mux_port and mux_append(mux_port, port, data) then
+    return
+  end
+  raw_send(port, data)
+end
+
+-- Optional arguments are left out rather than passed as nil. `types` (tracing only): the datagram's
+-- message types and counts, for its log line.
+local function send_datagram(port, data, types, bin)
+  local client = storage.f3d and storage.f3d.client
+  if client and client.dq and client.port == port and #data + DG_BYTES <= MAX_DATAGRAM then
+    dg_n = dg_n + 1
+    if bin then
+      data = data .. string.pack("<BBI4I4I4I4", M.KIND_DG, 0, 12, dg_n, game.tick, #data)
+    elseif perf.on("gc_lean") then
+      local buf = dg_buf
+      buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8] =
+        data, '\n{"t":"dg","n":', dg_n, ',"k":', game.tick, ',"b":', #data, "}"
+      data = table.concat(buf, "", 1, 8)
+      buf[1] = nil
+    else
+      data = data .. '\n{"t":"dg","n":' .. dg_n .. ',"k":' .. game.tick .. ',"b":' .. #data .. "}"
+    end
+    if profile.tracing() then
+      log("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
+    end
+  end
+  finish_datagram(port, data, types)
+end
+
 -- Sending a datagram costs the game about a millisecond whatever its size (helpers.send_udp in
 -- 2.1.23 on a laptop: 0.6 to 2.7 ms for 100 bytes to 60 KB), and the bridge sent one per message:
 -- on a big base belt items alone took 20 a tick, 50 ms. A client that says `b` in its hello gets
 -- the messages joined by newlines into datagrams of up to BATCH_BYTES, sent when one fills and at
 -- the end of each tick (end_tick). Only what is sent depends on this buffer, never storage.
 local BATCH_BYTES = 60000
+-- (Tests only: M.test_batch_bytes raises the cap so a batch can pass UDP's limit and meet finish_datagram's guard.)
 local PRIO_BYTES = 32768
 local NACK_RING_SIZE = 256
 local NACK_MAX_SCAN = 64
 local batches = {}  -- port -> {parts, bytes, binary}: a binary batch's parts are frames (binary: its version)
+local batch_pool = {}
+-- (dg_stride) With two or more clients each client's batch leaves every second tick, the clients alternating (its
+-- slot, given in the order they are first seen): a datagram costs the game about 1.6 ms a client a tick whatever
+-- its size (docs/multiplayer/mp-gc-transport.md). Messages keep their own `k`, so some arrive a tick later. A batch
+-- with a priority-lane message in it (replies, unblocked deltas: b[4]) or over STRIDE_HOLD_BYTES goes at once.
+-- Module-local, deciding only when a datagram leaves: never storage.
+local STRIDE_HOLD_BYTES = 16384
+local stride_slots, stride_next = {}, 0  -- (only before mp.lua has counted: the slot is s.mp_slot, b[5])
+local marking_prio = false  -- the priority lane is being flushed: its batch goes this tick
+local types_pool = {}
+local single_types = {}
 -- Reliable retransmit ring per client port (UDP output cache only, never in storage): port -> { [r % 256] = entry }.
 local nack_rings = {}
 local nack_ports = setmetatable({}, { __mode = "k" })
 
+local function pop_batch(bin)
+  local pn = #batch_pool
+  if pn > 0 then
+    local b = batch_pool[pn]
+    batch_pool[pn] = nil
+    b[2] = bin and 2 or 0
+    b[3] = bin
+    return b
+  end
+  return { {}, bin and 2 or 0, bin }
+end
+
+local function pop_types()
+  local pn = #types_pool
+  if pn > 0 then
+    local t = types_pool[pn]
+    types_pool[pn] = nil
+    return t
+  end
+  return {}
+end
+
 local function send_batch(port)
   local b = batches[port]
-  if b then
-    batches[port] = nil
-    local types = batch_types[port]
-    batch_types[port] = nil
-    if b[3] then
-      send_datagram(port, wire_head(b[3]) .. table.concat(b[1]), types, true)
+  if not b then
+    return
+  end
+  batches[port] = nil
+  local types = batch_types[port]
+  batch_types[port] = nil
+  if perf.on("gc_lean") then
+    local parts, bytes, bin = b[1], b[2], b[3]
+    local pn = #parts
+    local client = storage.f3d and storage.f3d.client
+    local raw_len = bin and bytes or (bytes - 1)
+    local add_dg = client and client.dq and client.port == port and raw_len + DG_BYTES <= MAX_DATAGRAM
+    if bin then
+      local buf, bn = dg_buf, 1
+      buf[1] = wire_head(bin)
+      for i = 1, pn do
+        bn = bn + 1
+        buf[bn] = parts[i]
+      end
+      if add_dg then
+        dg_n = dg_n + 1
+        bn = bn + 1
+        buf[bn] = string.pack("<BBI4I4I4I4", M.KIND_DG, 0, 12, dg_n, game.tick, raw_len)
+      end
+      local data = table.concat(buf, "", 1, bn)
+      for i = 1, bn do
+        buf[i] = nil
+      end
+      if add_dg and profile.tracing() then
+        log("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
+      end
+      finish_datagram(port, data, types)
+    elseif add_dg then
+      dg_n = dg_n + 1
+      local buf, bn = dg_buf, 0
+      for i = 1, pn do
+        if i > 1 then
+          bn = bn + 1
+          buf[bn] = "\n"
+        end
+        bn = bn + 1
+        buf[bn] = parts[i]
+      end
+      buf[bn + 1] = '\n{"t":"dg","n":'
+      buf[bn + 2] = dg_n
+      buf[bn + 3] = ',"k":'
+      buf[bn + 4] = game.tick
+      buf[bn + 5] = ',"b":'
+      buf[bn + 6] = raw_len
+      buf[bn + 7] = "}"
+      local data = table.concat(buf, "", 1, bn + 7)
+      for i = 1, bn + 7 do
+        buf[i] = nil
+      end
+      if profile.tracing() then
+        log("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
+      end
+      finish_datagram(port, data, types)
     else
-      send_datagram(port, table.concat(b[1], "\n"), types)
+      finish_datagram(port, table.concat(parts, "\n"), types)
     end
+    for i = 1, pn do
+      parts[i] = nil
+    end
+    b[2], b[3], b[4], b[5] = 0, nil, nil, nil
+    batch_pool[#batch_pool + 1] = b
+    if types then
+      for k in pairs(types) do
+        types[k] = nil
+      end
+      types_pool[#types_pool + 1] = types
+    end
+    return
+  end
+  if b[3] then
+    send_datagram(port, wire_head(b[3]) .. table.concat(b[1]), types, true)
+  else
+    send_datagram(port, table.concat(b[1], "\n"), types)
   end
 end
 
@@ -168,29 +404,47 @@ local function send_raw(port, data, kind, t, flags)
   local client = storage.f3d and storage.f3d.client
   local tracing = profile.tracing()
   local bin = binary_to(port)
-  local types
+  local lean = perf.on("gc_lean")
+  local cap = M.test_batch_bytes or BATCH_BYTES
+  local types, t_name
   if tracing then
-    types = {}
-    count_type(types, data, t)
+    if lean then
+      t_name = t or type_of(data)
+    else
+      types = {}
+      count_type(types, data, t)
+    end
   end
   if bin then
     data = string.pack("<BBI4", kind or M.KIND_JSON, flags or 0, #data) .. data
   end
-  if not (client and client.b and client.port == port) or #data >= BATCH_BYTES then
+  if not (client and client.b and client.port == port) or #data >= cap then
     send_batch(port)  -- what was queued goes first
-    send_datagram(port, bin and wire_head(bin) .. data or data, types, bin)
+    if lean and tracing then
+      single_types[t_name] = 1
+      send_datagram(port, bin and wire_head(bin) .. data or data, single_types, bin)
+      single_types[t_name] = nil
+    else
+      send_datagram(port, bin and wire_head(bin) .. data or data, types, bin)
+    end
     return
   end
   local b = batches[port]
   -- (A `dq` client's datagram ends with its `dg` line: room is kept for it. A batch is all text or
   -- all frames: a hello that changes `bin` starts a new one.)
-  if b and (b[3] ~= bin or b[2] + #data + 1 > BATCH_BYTES - (numbering() and DG_BYTES or 0)) then
+  if b and (b[3] ~= bin or b[2] + #data + 1 > cap - (numbering() and DG_BYTES or 0)) then
     send_batch(port)
     b = nil
   end
   if tracing then
     local all = batch_types[port]
-    if not all then
+    if lean then
+      if not all then
+        all = pop_types()
+        batch_types[port] = all
+      end
+      all[t_name] = (all[t_name] or 0) + 1
+    elseif not all then
       batch_types[port] = types
     else
       for k, v in pairs(types) do
@@ -199,11 +453,16 @@ local function send_raw(port, data, kind, t, flags)
     end
   end
   if not b then
-    b = { {}, bin and 2 or 0, bin }
+    b = lean and pop_batch(bin) or { {}, bin and 2 or 0, bin }
     batches[port] = b
   end
+  -- (dg_stride) The client's slot (mp.lua, in storage: the same on every peer and kept for the client's life).
+  b[5] = storage.f3d and storage.f3d.mp_slot
   b[1][#b[1] + 1] = data
   b[2] = b[2] + #data + (bin and 0 or 1)
+  if marking_prio then
+    b[4] = true
+  end
 end
 
 -- A message written in binary by its module (only for a client that gets them: M.binary()): `kind`
@@ -261,17 +520,91 @@ function M.pack_block(out, flat, first, last)
   end
 end
 
+local pack_out = {}
+local head_formats = {}
+local function head_format(count)
+  local f = head_formats[count]
+  if not f then
+    f = "<" .. string.rep("I4", count)
+    head_formats[count] = f
+  end
+  return f
+end
+
 function M.pack_message(scalars, flat, first, last, width)
   local count = math.max(0, last - first + 1)
+  if perf.on("gc_lean") then
+    local out = pack_out
+    out[1] = string.pack(head_format(#scalars), table.unpack(scalars))
+    out[2] = string.pack("<BI4", width, count)
+    for i = 3, #out do
+      out[i] = nil
+    end
+    M.pack_runs(out, flat, first, last, width)
+    local res = table.concat(out)
+    for i = 1, #out do
+      out[i] = nil
+    end
+    return res
+  end
   local out = { string.pack("<" .. string.rep("I4", #scalars), table.unpack(scalars)), string.pack("<BI4", width, count) }
   M.pack_runs(out, flat, first, last, width)
   return table.concat(out)
 end
 
+-- (dg_stride) How many clients are connected: the first and storage.f3d_extra's.
+local function client_count()
+  local mp = storage.f3d_mp
+  if mp and mp.n then
+    return mp.n  -- (mp.lua: live clients only; the first client gone no longer counts)
+  end
+  local n = 1
+  for _ in pairs(storage.f3d_extra or {}) do
+    n = n + 1
+  end
+  return n
+end
+
 -- Sends what is waiting for every client; once a tick, after the modules ran.
+local stride_ports = {}
 function M.end_tick()
-  for port in pairs(batches) do
-    send_batch(port)
+  local stride = perf.on("dg_stride") and client_count() >= 2
+  if not stride then
+    for port in pairs(batches) do
+      send_batch(port)
+    end
+  else
+    -- (The ports first: send_batch takes a port out of `batches` while it is walked.)
+    local n = 0
+    for port in pairs(batches) do
+      n = n + 1
+      stride_ports[n] = port
+    end
+    local tick = game.tick
+    for i = 1, n do
+      local port = stride_ports[i]
+      stride_ports[i] = nil
+      local b = batches[port]
+      local slot = b[5]
+      if not slot then
+        slot = stride_slots[port]
+        if not slot then
+          slot = stride_next
+          stride_slots[port] = slot
+          stride_next = 1 - stride_next
+        end
+      end
+      -- (Odd (tick + slot): rate.lua's jobs have odd phases on the same (tick + slot), so they leave as read.)
+      -- (relay_mux: a muxed client's batch goes every tick: one send_udp carries all the relay's clients.)
+      if (tick + slot) % 2 == 1 or b[4] or b[2] >= STRIDE_HOLD_BYTES or (next(mux) ~= nil and mux_for(port)) then
+        send_batch(port)
+      else
+        M.counts_stride = (M.counts_stride or 0) + 1
+      end
+    end
+  end
+  for mux_port, buf in pairs(mux_bufs) do
+    mux_flush(mux_port, buf)
   end
   if profile.tracing() then
     -- The tick's datagrams and bytes: tools/trace_sends.py reads them beside f3dtrace's times.
@@ -297,10 +630,28 @@ end
 
 -- A message written as JSON text by its module: `fields`, the fields after t and k, starting
 -- with a comma (big lists cost far less as table.concat than through helpers.table_to_json).
+local text_buf = {}
+local function make_text(t, k, fields)
+  local buf = text_buf
+  buf[1] = '{"t":"'
+  buf[2] = t
+  buf[3] = '","k":'
+  buf[4] = k
+  buf[5] = fields
+  buf[6] = "}"
+  local s = table.concat(buf, "", 1, 6)
+  buf[5] = nil
+  return s
+end
+
 function M.send_text(t, fields)
   local client = storage.f3d.client
   if client then
-    send_raw(client.port, '{"t":"' .. t .. '","k":' .. game.tick .. fields .. "}")
+    if perf.on("gc_lean") then
+      send_raw(client.port, make_text(t, game.tick, fields))
+    else
+      send_raw(client.port, '{"t":"' .. t .. '","k":' .. game.tick .. fields .. "}")
+    end
   end
 end
 
@@ -308,7 +659,11 @@ end
 function M.send_text_at(t, k, fields)
   local client = storage.f3d.client
   if client then
-    send_raw(client.port, '{"t":"' .. t .. '","k":' .. k .. fields .. "}")
+    if perf.on("gc_lean") then
+      send_raw(client.port, make_text(t, k, fields))
+    else
+      send_raw(client.port, '{"t":"' .. t .. '","k":' .. k .. fields .. "}")
+    end
   end
 end
 
@@ -435,7 +790,22 @@ function M.send_reliable_frame(kind, t, body, version, ckey)
   s.outbox[s.outbox_tail] = entry
 end
 
+local EMPTY_LIST = {}
 local function states_body(l, lc, ao)
+  if perf.on("gc_lean") then
+    local out = pack_out
+    for i = 1, #out do
+      out[i] = nil
+    end
+    M.pack_block(out, l)
+    M.pack_block(out, lc or EMPTY_LIST)
+    M.pack_block(out, ao or EMPTY_LIST)
+    local res = table.concat(out)
+    for i = 1, #out do
+      out[i] = nil
+    end
+    return res
+  end
   local out = {}
   M.pack_block(out, l)
   M.pack_block(out, lc or {})
@@ -562,7 +932,32 @@ end
 
 -- An object of string keys (a record's extras) as JSON text, in pairs' order (Factorio's is the same
 -- on every peer).
+local json_buf = {}
 function M.json_object(t)
+  if perf.on("gc_lean") then
+    local parts, pn = json_buf, 1
+    parts[1] = "{"
+    local first = true
+    for k, v in pairs(t) do
+      if not first then
+        pn = pn + 1
+        parts[pn] = ","
+      end
+      first = false
+      parts[pn + 1] = '"'
+      parts[pn + 2] = k
+      parts[pn + 3] = '":'
+      parts[pn + 4] = json_value(v)
+      pn = pn + 4
+    end
+    pn = pn + 1
+    parts[pn] = "}"
+    local res = table.concat(parts, "", 1, pn)
+    for i = 1, pn do
+      parts[i] = nil
+    end
+    return res
+  end
   local parts = {}
   for k, v in pairs(t) do
     parts[#parts + 1] = '"' .. k .. '":' .. json_value(v)
@@ -592,11 +987,17 @@ M.small = small
 
 -- The text of one part: numbers first..last of `flat` (groups of `width`), delta-coded for a `z`
 -- client.
+local slice_buf = {}
 function M.encode_groups(flat, width, first, last)
   if not compact() then
     return table.concat(flat, ",", first, last)
   end
-  local slice = {}
+  local n = last - first + 1
+  if n <= 0 then
+    return ""
+  end
+  local lean = perf.on("gc_lean")
+  local slice = lean and slice_buf or {}
   for i = first, math.min(first + width - 1, last) do
     slice[i - first + 1] = flat[i]
   end
@@ -606,20 +1007,48 @@ function M.encode_groups(flat, width, first, last)
     local v = flat[i] - flat[i - width]
     slice[i - first + 1] = small[v] or v
   end
-  return table.concat(slice, ",")
+  return lean and table.concat(slice, ",", 1, n) or table.concat(slice, ",")
 end
 
 -- Sends parts made by encode_groups as `t` messages stamped with tick `k` (at least one, empty).
 -- `extra`, optional: more fields for every part, as JSON text starting with a comma; `tails`,
 -- optional: more for single parts, by part, written after the list. Returns the bytes sent.
+local part_buf = {}
 function M.send_parts(t, k, bodies, extra, tails)
   local client = storage.f3d.client
   if not client then
     return
   end
   local parts = math.max(1, #bodies)
-  local head = '{"t":"' .. t .. '","k":' .. k .. ',"parts":' .. parts .. (client.z and ',"z":1' or "") .. (extra or "") .. ',"part":'
   local bytes = 0
+  if perf.on("gc_lean") then
+    local buf = part_buf
+    buf[1] = '{"t":"'
+    buf[2] = t
+    buf[3] = '","k":'
+    buf[4] = k
+    buf[5] = ',"parts":'
+    buf[6] = parts
+    buf[7] = client.z and ',"z":1' or ""
+    buf[8] = extra or ""
+    buf[9] = ',"part":'
+    local head = table.concat(buf, "", 1, 9)
+    buf[1] = head
+    buf[3] = ',"l":['
+    buf[5] = "]"
+    buf[7] = "}"
+    for part = 1, parts do
+      buf[2] = part
+      buf[4] = bodies[part] or ""
+      buf[6] = tails and tails[part] or ""
+      local text = table.concat(buf, "", 1, 7)
+      bytes = bytes + #text
+      send_raw(client.port, text)
+    end
+    buf[1], buf[4], buf[6], buf[8] = nil, nil, nil, nil
+    return bytes
+  end
+  local head = '{"t":"' .. t .. '","k":' .. k .. ',"parts":' .. parts .. (client.z and ',"z":1' or "") .. (extra or "") .. ',"part":'
   for part = 1, parts do
     local text = head .. part .. ',"l":[' .. (bodies[part] or "") .. "]" .. (tails and tails[part] or "") .. "}"
     bytes = bytes + #text
@@ -636,16 +1065,30 @@ end
 -- written here: the numbers are integers, which table.concat writes as JSON does.
 -- `extra`, optional: more fields for every part, as JSON text starting with a comma. Returns the
 -- bytes sent (nil without a client).
+local bodies_buf = {}
 function M.send_groups(t, flat, width, per, extra)
   if not storage.f3d.client then
     return
   end
   local n = per * width
-  local bodies = {}
-  for part = 1, math.max(1, math.ceil(#flat / n)) do
+  local lean = perf.on("gc_lean")
+  local bodies = lean and bodies_buf or {}
+  local count = math.max(1, math.ceil(#flat / n))
+  for part = 1, count do
     bodies[part] = M.encode_groups(flat, width, (part - 1) * n + 1, math.min(part * n, #flat))
   end
-  return M.send_parts(t, game.tick, bodies, extra)
+  if lean then
+    for i = count + 1, #bodies do
+      bodies[i] = nil
+    end
+  end
+  local bytes = M.send_parts(t, game.tick, bodies, extra)
+  if lean then
+    for i = 1, count do
+      bodies[i] = nil
+    end
+  end
+  return bytes
 end
 
 -- `list` is records (arrays) whose first four numbers are delta-coded for a `z` client; anything
@@ -785,7 +1228,21 @@ local function flush_message(s, client, ring, msg)
     end
   else
     if msg.__text then
-      data = '{"t":"' .. msg.t .. '","k":' .. game.tick .. ',"r":' .. msg.r .. msg.__text .. "}"
+      if perf.on("gc_lean") then
+        local buf = text_buf
+        buf[1] = '{"t":"'
+        buf[2] = msg.t
+        buf[3] = '","k":'
+        buf[4] = game.tick
+        buf[5] = ',"r":'
+        buf[6] = msg.r
+        buf[7] = msg.__text
+        buf[8] = "}"
+        data = table.concat(buf, "", 1, 8)
+        buf[7] = nil
+      else
+        data = '{"t":"' .. msg.t .. '","k":' .. game.tick .. ',"r":' .. msg.r .. msg.__text .. "}"
+      end
     else
       data = encode(msg)
     end
@@ -800,15 +1257,27 @@ local function flush_message(s, client, ring, msg)
       ring = {}
       nack_rings[client.port] = ring
     end
-    ring[msg.r % NACK_RING_SIZE] = {
-      r = msg.r,
-      data = data,
-      kind = msg.__bin and msg.__kind or nil,
-      t = msg.t,
-      flags = msg.__bin and M.FLAG_RELIABLE or nil,
-      bin = msg.__bin ~= nil,
-      v = msg.__v or 0,
-    }
+    local slot = msg.r % NACK_RING_SIZE
+    local entry = perf.on("gc_lean") and ring[slot]
+    if entry then
+      entry.r = msg.r
+      entry.data = data
+      entry.kind = msg.__bin and msg.__kind or nil
+      entry.t = msg.t
+      entry.flags = msg.__bin and M.FLAG_RELIABLE or nil
+      entry.bin = msg.__bin ~= nil
+      entry.v = msg.__v or 0
+    else
+      ring[slot] = {
+        r = msg.r,
+        data = data,
+        kind = msg.__bin and msg.__kind or nil,
+        t = msg.t,
+        flags = msg.__bin and M.FLAG_RELIABLE or nil,
+        bin = msg.__bin ~= nil,
+        v = msg.__v or 0,
+      }
+    end
   end
   return sent_bytes, ring
 end
@@ -838,7 +1307,9 @@ function M.flush_priority()
     s.outbox_prio[s.outbox_prio_head] = nil
     s.outbox_prio_head = s.outbox_prio_head + 1
     local bytes
+    marking_prio = true
     bytes, ring = flush_message(s, client, ring, msg)
+    marking_prio = false
     sent = sent + bytes
   end
   if s.outbox_prio_head > s.outbox_prio_tail then
@@ -856,7 +1327,9 @@ function M.flush()
   local sent = 0
   while true do
     local msg
+    local prio = false
     if s.ready_sent ~= false and s.outbox_prio_head <= s.outbox_prio_tail and sent < prio_budget then
+      prio = true
       msg = s.outbox_prio[s.outbox_prio_head]
       s.outbox_prio[s.outbox_prio_head] = nil
       s.outbox_prio_head = s.outbox_prio_head + 1
@@ -886,7 +1359,9 @@ function M.flush()
       break
     end
     local bytes
+    marking_prio = prio
     bytes, ring = flush_message(s, client, ring, msg)
+    marking_prio = false
     sent = sent + bytes
   end
   s.flush_sent_tick = game.tick

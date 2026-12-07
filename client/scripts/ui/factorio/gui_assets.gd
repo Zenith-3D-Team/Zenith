@@ -14,6 +14,7 @@ extends RefCounted
 
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
+const IconsAhead := preload("res://scripts/ui/factorio/icons_ahead.gd")
 
 const FONT_FILES := {
 	"regular": "TitilliumWeb-Regular.ttf",
@@ -32,6 +33,7 @@ static var _tech_icon_paths := {}  # technology -> "<mod>/graphics/technology/x.
 static var _tech_paths_loaded := false
 static var _others := {}  # name -> other_icon's texture or null
 static var _others_generation := -1  # ModGraphics.generation _others was filled with
+static var _others_packs_version := -1  # ModelPacks.icons_version _others was filled with
 ## status.png's dots, left to right (utility-sprites.lua: status_working, _not_working, _yellow,
 ## _blue, _inactive).
 const STATUS_DOTS := ["green", "red", "yellow", "blue", "grey"]
@@ -78,8 +80,9 @@ static func shortcut_icon(name: String) -> Texture2D:
 ## Icons that aren't items: fluids ("water", and recipes named after their fluid like
 ## "basic-oil-processing") and virtual signals ("signal-A" is signal/signal_A.png), or null.
 static func other_icon(name: String) -> Texture2D:
-	if _others_generation != ModGraphics.generation:
+	if _others_generation != ModGraphics.generation or _others_packs_version != ItemIcons.ModelPacks.icons_version:
 		_others_generation = ModGraphics.generation
+		_others_packs_version = ItemIcons.ModelPacks.icons_version
 		_others.clear()
 	if _others.has(name):
 		return _others[name]
@@ -176,7 +179,9 @@ static func side_menu_icon(row: int) -> Texture2D:
 ## their own entry use their base's.
 static func tech_icon(tech: String) -> Texture2D:
 	# A model pack's icon, else the prototypes' own (icons.json), with the bonus badges; the guesses
-	# below are for technologies the index doesn't know (a mod's).
+	# below are for technologies the index doesn't know (a mod's). A read ahead still running on a worker
+	# (icons_ahead.gd) is waited for rather than read a second time.
+	IconsAhead.finish("technology", tech)
 	var indexed := ItemIcons.texture_for_kind("technology", tech)
 	if indexed != null:
 		return indexed

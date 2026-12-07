@@ -121,7 +121,19 @@ local function signal_colour(entity)
   return 1
 end
 
+-- B6: whether a drop arrow's entity is flipped (2.1's `mirroring`): which lane its drop goes to where
+-- it lands right between a belt's two (LuaEntity.get_item_insert_specification's `mirrored`), and a
+-- burner drill's drop the other side. Only inserters and drills carry it (`mi`).
+local function mirrored(entity)
+  return entity.mirroring
+end
+local DROP_MIRROR = { inserter = true, ["mining-drill"] = true }
+
 local function extra_of_type(entity, t)
+  if DROP_MIRROR[t] then
+    local ok, m = pcall(mirrored, entity)
+    return (ok and m) and { mi = 1 } or nil
+  end
   if registry.is_pipe(t) then
     local ok, mask = pcall(pipe_mask, entity)
     return ok and { pc = mask } or nil
@@ -152,6 +164,11 @@ local function extra_of_type(entity, t)
       local ok, mask = pcall(pipe_mask, entity)
       if ok and mask then
         out.pc = mask
+      end
+    elseif DROP_MIRROR[gt] then
+      local ok, m = pcall(mirrored, entity)
+      if ok and m then
+        out.mi = 1
       end
     end
     return out
@@ -371,10 +388,14 @@ record_of = function(entity, t, id)
   -- and its machine or pump arrows (part 2, extra.fa). Ghost drills over fluid-requiring ore also get fa/fc.
   local alt_t = t == "entity-ghost" and entity.ghost_type or t
   if (rec[1] ~= 0 or t == "entity-ghost") and alt_mode.TYPES[alt_t] then
-    local icon, arrows = alt_mode.state(entity)
+    local icon, arrows, _, spr = alt_mode.state(entity)
     if icon then
       x = x or {}
       x.ai = icon
+    end
+    if spr then
+      x = x or {}
+      x.spr = spr  -- a splitter's priorities, for Alt-mode's arrows
     end
     if arrows then
       x = x or {}

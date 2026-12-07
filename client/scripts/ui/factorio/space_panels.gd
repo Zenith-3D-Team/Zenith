@@ -213,7 +213,7 @@ static func _schedule(screen, h: Dictionary) -> Control:
 	frame.add_child(LogicKit.padded(list, 4, 4))
 	ScheduleEditor.records(screen, list, records, int(sched.get("current", 0)), kind, true, send, "stations")
 	list.add_child(ScheduleEditor.add_station(screen, records, kind, send, true))
-	ScheduleEditor.interrupts(screen, list, Wire.array(sched.get("interrupts")).duplicate(true), kind)
+	ScheduleEditor.interrupts(screen, list, Wire.array(sched.get("interrupts")).duplicate(true), kind, Wire.array(h.get("ints")))
 	box.add_child(frame)
 	return box
 
@@ -346,8 +346,15 @@ static func build_status_context(slots: Array, del_list: Array, pick_list: Array
 	return {"have": have, "del": del, "pick": pick}
 
 
+## The item's stack size from the Factoriopedia pages the model holds (50 without them). `screen` may be
+## null or freed (a picker answered after the window it was opened from was redrawn).
 static func _default_stack_size(screen, item: String) -> int:
-	var m = screen.get("model")
+	if screen == null or not is_instance_valid(screen):
+		return 50
+	return _stack_size_of(screen.get("model"), item)
+
+
+static func _stack_size_of(m, item: String) -> int:
 	if m != null:
 		var pages = m.get("pedia_pages")
 		if pages is Dictionary:
@@ -472,10 +479,13 @@ static func _request_slots(screen, filters: Array, dest: Array, qualities: Array
 					elif button_index == MOUSE_BUTTON_LEFT:
 						_edit_request(screen, editor, filters, index, dest, qualities, hub_like, on_change)
 				elif button_index == MOUSE_BUTTON_LEFT:
+					# The model read now, not when the picker answers: by then the window (the character
+					# Logistics tab's sections holder) may have been redrawn and freed.
+					var model_ref = screen.get("model")
 					var add := func(_type: String, item: String) -> void:
 						if item != "":
 							var l := filters.duplicate(true)
-							var def_count := _default_stack_size(screen, item)
+							var def_count := _stack_size_of(model_ref, item)
 							l.append([item, "normal", def_count, -1, "", -1])
 							on_change.call(l)
 					var held: String = screen.held_item.call() if screen.get("held_item") is Callable and screen.held_item.is_valid() else ""

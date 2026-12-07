@@ -3,11 +3,14 @@ extends HBoxContainer
 ## the right label. The side that is on has its label in default-bold orange (241, 190, 100), the
 ## other in default white. Clicking the pill flips it; clicking a label picks that side. Used for
 ## Whitelist/Blacklist, Left/Right, Off/On, Automatic/Manual and Sort descending/ascending.
+## With `allow_none` (LuaGuiElement allow_none_state, the splitter's priorities) it has a third,
+## middle position "none": the knob in the middle, neither label orange; clicking a side's label or
+## that half of the pill picks it, clicking the side it is on goes back to the middle.
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 
-## The player picked a side: "left" or "right".
+## The player picked a side: "left" or "right" (or "none", with allow_none).
 signal switched(state: String)
 
 const ACTIVE := Color8(241, 190, 100)
@@ -18,6 +21,7 @@ var state := "left"
 var left_label := Label.new()
 var right_label := Label.new()
 var enabled := true
+var allow_none := false
 var _pill := Control.new()
 var _hover := false
 
@@ -26,6 +30,8 @@ static var _atlas_tried := false
 
 
 func _init() -> void:
+	set_meta("ui_click", "switch")  # ui_sounds.gd: style.lua's switch, on a pick
+	set_meta("ui_click_on", "switched")
 	add_theme_constant_override("separation", Kit.px(6))
 	for l in [left_label, right_label]:
 		l.mouse_filter = Control.MOUSE_FILTER_STOP
@@ -74,14 +80,24 @@ func pick(s: String) -> void:
 
 func _label_input(e: InputEvent, side: String) -> void:
 	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
-		pick(side)
+		pick(click_target(side))
 		accept_event()
 
 
 func _pill_input(e: InputEvent) -> void:
 	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
-		pick("left" if state == "right" else "right")
+		if allow_none:
+			pick(click_target("left" if (e as InputEventMouseButton).position.x < _pill.size.x * 0.5 else "right"))
+		else:
+			pick("left" if state == "right" else "right")
 		accept_event()
+
+
+## The state a click on `side` (a label or, with allow_none, that half of the pill) leads to.
+func click_target(side: String) -> String:
+	if allow_none and side == state:
+		return "none"
+	return side
 
 
 func _style_labels() -> void:

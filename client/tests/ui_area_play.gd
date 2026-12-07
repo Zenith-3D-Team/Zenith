@@ -72,7 +72,8 @@ func _hand_stack(hud: Hud) -> void:
 	input.hud = hud
 	input.predicted = pred
 	input.drag.pi = input
-	m.inventory_changed.connect(pred.inventory_heard)
+	var heard_sig: Signal = m.inventory_arrived if m.get_script().slots_coalesce else m.inventory_changed  # as main.gd (fix/slots-lag)
+	heard_sig.connect(pred.inventory_heard)
 	var stub := GDScript.new()
 	stub.source_code = "extends Node\nvar cursor_item := \"\"\nvar cursor_slot := 0\nvar cursor_tool := \"\"\nvar cursor_quality := \"normal\"\nvar reselect_slot := 0\nvar predicted\nfunc hold(i: String, slot := 0) -> void:\n\tif i != cursor_item:\n\t\tcursor_quality = \"normal\"\n\tcursor_item = i\n\tcursor_slot = slot\n"
 	stub.reload()
@@ -207,7 +208,7 @@ func _hand_stack(hud: Hud) -> void:
 	FactorioUi.stack_hand = true
 	check(all_held, "L7: --hand-stack=all: the quickbar's item with no stack in the hand, all 10 counted, as before")
 	ui.clear_cursor()
-	m.inventory_changed.disconnect(pred.inventory_heard)
+	heard_sig.disconnect(pred.inventory_heard)
 	Bridge.server_tick = tick0
 	ui.close_all()
 	ui.player = player_was
@@ -521,6 +522,185 @@ func _quickbar_hand(hud: Hud, player: Node) -> void:
 	ui.hand = {}
 	player.cursor_item = ""
 	ui.auto_sort = sorting
+	await get_tree().process_frame
+	sent()
+
+
+## B1, Factorio 2.1.21's quick pipette over the world: a quickbar key on an empty slot runs the
+## pipette on the entity under the mouse (a ghost's entity too) and pins its item to the slot; ore,
+## a window under the mouse, the setting off or --quick-pipette=window pin nothing. Before B1 only an
+## item hovered in a window was pinned.
+
+
+func _quick_pipette_world(hud: Hud) -> void:
+	var ui = hud.ui
+	var m: UiModel = ui.model
+	var world := WorldMirror.new()
+	world.protos.add_entities([[1, "wooden-chest", "container", -0.35, -0.35, 0.35, 0.35, 120, 90, 60, 1, 1],
+		[2, "iron-ore", "resource", -0.35, -0.35, 0.35, 0.35, 120, 90, 60, 1, 1],
+		[3, "entity-ghost", "entity-ghost", -0.35, -0.35, 0.35, 0.35, 120, 90, 60, 1, 1]])
+	world.protos.item_places = {"wooden-chest": "wooden-chest"}
+	world.chunks[Vector2i.ZERO] = ChunkView.new()
+	world._add([91, 1, 2 * 256 + 128, 2 * 256 + 128, 4, {"q": "rare"}])
+	world._add([92, 2, 4 * 256 + 128, 2 * 256 + 128, 0])
+	world._add([93, 3, 6 * 256 + 128, 2 * 256 + 128, 8, {"gh": 1}])
+	var input := PlayerInput.new()
+	input.world = world
+	input.hud = hud
+	input.drag.pi = input
+	input.tile_brush.pi = input
+	var player_was = ui.player
+	var hand_was: Dictionary = ui.hand
+	var had_qb: Array = m.quickbar.duplicate()
+	var sorting: bool = ui.auto_sort
+	hud.screen.close()
+	ui.close_all()
+	ui.auto_sort = false
+	ui.player = input
+	ui.hand = {}
+	ui.window.hovered_item = ""
+	m.quickbar_upper = 0
+	var qb: Array = []
+	qb.resize(100)
+	qb.fill("")
+	qb[0] = "transport-belt"
+	m.handle({"t": "qb", "p": 1, "sel": 0, "held": "", "l": qb})
+	m.handle({"t": "slots", "l": {"main": [["transport-belt", 10], ["wooden-chest", 5], 0, 0]}})
+	sent()
+	var pinned := func() -> Array:
+		var pins: Array = []
+		for c: Dictionary in sent():
+			if c.get("t") == "qb_set" and str(c.get("item", "")) != "":
+				pins.append([int(c.get("i", 0)), str(c.get("item"))])
+		return pins
+	input.over_gui = false
+	input.hovered = world.entities[91]
+	ui._quickbar_key(3)
+	var got: Array = pinned.call()
+	check(got == [[4, "wooden-chest"]] and input.cursor_item == "wooden-chest" and input.build_dir == 4 and input.cursor_quality == "rare",
+		"B1: an empty slot's key over a chest pipettes it (held, turned its way, its quality) and pins it to the slot: %s %s" % [got, input.cursor_item])
+	m.handle({"t": "qb", "p": 1, "sel": 0, "held": "", "l": qb})
+	ui.clear_cursor()
+	input.hovered = world.entities[93]
+	ui._quickbar_key(5)
+	got = pinned.call()
+	check(got == [[6, "wooden-chest"]] and input.cursor_item == "wooden-chest", "B1: over a ghost, its entity's item: %s" % [got])
+	m.handle({"t": "qb", "p": 1, "sel": 0, "held": "", "l": qb})
+	ui.clear_cursor()
+	input.hovered = world.entities[92]
+	ui._quickbar_key(3)
+	check(pinned.call().is_empty() and input.cursor_item == "", "B1: over ore (no item builds it) nothing is pinned or held")
+	input.hovered = world.entities[91]
+	input.over_gui = true
+	ui._quickbar_key(3)
+	check(pinned.call().is_empty() and input.cursor_item == "", "B1: over a window with no item hovered nothing is pinned")
+	input.over_gui = false
+	FactorioUi.quick_pipette_world = false
+	ui._quickbar_key(3)
+	FactorioUi.quick_pipette_world = true
+	check(pinned.call().is_empty() and input.cursor_item == "", "B1: --quick-pipette=window: the world isn't pipetted, as before")
+	Settings.set_value("interface", "quick_pipette", false)
+	ui._quickbar_key(3)
+	ui.window.hovered_item = "iron-plate"
+	ui._quickbar_key(3)
+	ui.window.hovered_item = ""
+	Settings.set_value("interface", "quick_pipette", true)
+	check(pinned.call().is_empty() and input.cursor_item == "", "B1: Quick pipette off (Settings, Interface): an empty slot's key does nothing")
+	ui._quickbar_key(0)
+	check(input.cursor_item == "transport-belt" and pinned.call().is_empty(), "B1: a pinned slot's key still takes its own item over a chest")
+	ui.clear_cursor()
+	input.hovered = null
+	ui.player = player_was
+	ui.hand = hand_was
+	ui.auto_sort = sorting
+	m.quickbar = had_qb
+	m.quickbar_changed.emit()
+	input.free()
+	await get_tree().process_frame
+	sent()
+
+
+## I4, type to search: a letter typed over the crafting tab (and the recipe chooser) starts its search
+## with that letter, no Ctrl+F first; Enter leaves the field, its text kept (2.1.7). Not over the world,
+## not E / W (the game's), not while another text field has the keys, not with --type-search=off.
+
+
+func _type_search(hud: Hud) -> void:
+	var ui = hud.ui
+	var crafting = ui.window._crafting
+	var hover_was: Vector2 = ui._hover_at
+	var hovering_was: bool = ui._hovering
+	hud.screen.close()
+	ui.close_all()
+	crafting.search.text = ""
+	crafting.search.visible = false
+	ui.window.open_crafting(true)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var letter := func(code: Key, ch: String) -> void:
+		var ev := InputEventKey.new()
+		ev.physical_keycode = code
+		ev.keycode = code
+		ev.unicode = ch.unicode_at(0)
+		ev.pressed = true
+		get_viewport().push_input(ev)
+		await get_tree().process_frame
+	var over: Rect2 = ui.window._crafting_frame.get_global_rect()
+	ui._hovering = true
+	ui._hover_at = Vector2(1, 1) if not over.has_point(Vector2(1, 1)) else get_viewport().get_visible_rect().size - Vector2(1, 1)
+	await letter.call(KEY_I, "i")
+	check(crafting.search.text == "" and not crafting.search.has_focus(), "I4: a letter with the mouse over the world isn't a search")
+	ui._hover_at = over.get_center()
+	await letter.call(KEY_E, "e")
+	await letter.call(KEY_W, "w")
+	check(crafting.search.text == "" and not crafting.search.has_focus(), "I4: E and W over the crafting tab stay the game's: '%s'" % crafting.search.text)
+	CraftingPanel.type_search = false
+	await letter.call(KEY_I, "i")
+	CraftingPanel.type_search = true
+	check(crafting.search.text == "" and not crafting.search.has_focus(), "I4: --type-search=off: no search on typing, as before")
+	await letter.call(KEY_I, "i")
+	var started: bool = crafting.search.visible and crafting.search.has_focus() and crafting.search.text == "i"
+	await letter.call(KEY_R, "r")
+	check(started and crafting.search.text == "ir" and crafting.search.has_focus(),
+		"I4: a letter over the crafting tab starts its search with it, the next keys go on in it: '%s'" % crafting.search.text)
+	key(KEY_ENTER)
+	await get_tree().process_frame
+	check(not crafting.search.has_focus() and crafting.search.text == "ir" and crafting.search.visible, "I4: Enter leaves the search field, its text kept (2.1.7)")
+	# Another text field (the chat's) has the keys: the letter is its.
+	var other := LineEdit.new()
+	ui.add_child(other)
+	other.grab_focus()
+	await letter.call(KEY_G, "g")
+	check(other.text == "g" and crafting.search.text == "ir" and not crafting.search.has_focus(), "I4: typing in another text field doesn't start the search")
+	other.queue_free()
+	await get_tree().process_frame
+	crafting.search.text = ""
+	crafting.search.visible = false
+	crafting._fill_grid()
+	ui.close_all()
+	await get_tree().process_frame
+	# The recipe chooser (an assembler with no recipe): its own search.
+	var screen: MachineScreen = hud.screen
+	screen.request(607, {"t": "open", "u": 607, "p": 0, "x": 0, "y": 0})
+	screen.handle({"t": "gui", "u": 607, "p": 0, "kind": "crafter", "inv": {}, "recipe": "", "rl": ["iron-gear-wheel", "inserter"]})
+	screen._picking = true
+	screen._rebuild_now()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	sent()
+	var box: LineEdit = screen.find_child("ChooserSearch", true, false)
+	ui._hover_at = screen.get_global_rect().get_center()
+	await letter.call(KEY_G, "g")
+	var chose: bool = box != null and box.visible and box.has_focus() and box.text == "g" and str(screen.get_meta("chooser_search", "")) == "g"
+	key(KEY_ENTER)
+	await get_tree().process_frame
+	check(chose and box != null and not box.has_focus() and box.text == "g", "I4: a letter over the recipe chooser starts its search; Enter leaves it (%s)" % [chose])
+	if box != null:
+		box.text = ""
+		box.text_changed.emit("")
+	screen.close()
+	ui._hover_at = hover_was
+	ui._hovering = hovering_was
 	await get_tree().process_frame
 	sent()
 
@@ -1241,6 +1421,7 @@ func _research_open_queue(hud: Hud) -> void:
 	sent()
 	ui.close_all()
 	m.techs = saved_techs
+	m.techs_rev += 1
 	m.handle({"t": "rs", "cur": "", "pr": 0, "q": []})
 	await get_tree().process_frame
 
@@ -1732,6 +1913,7 @@ func _play(hud: Hud, player: Node) -> void:
 	tip.free()
 	check(Kit.scale_for(720) == 1.0 and Kit.scale_for(1080) == 1.0 and Kit.scale_for(1440) == 1.25 and Kit.scale_for(1659) == 1.5
 		and Kit.scale_for(2160) == 2.0, "UI scale like Factorio's: 1280x720 and 1080p 100%, 2880x1659 150%")
+	await _item_sounds_w4(hud, player)
 
 
 
@@ -1974,6 +2156,7 @@ func _research_done(hud: Hud) -> void:
 	infinite["level"] = 7
 	infinite["max_level"] = -1
 	m.techs["mining-productivity-3"] = infinite
+	m.techs_rev += 1
 	m.handle({"t": "rs", "cur": "automation", "pr": 990, "q": []})
 	await get_tree().process_frame
 	check(r._name.text == Kit.tech_name("automation") and r._percent.text == "99%", "K23: researching automation, 99%%: %s" % r._name.text)
@@ -2042,6 +2225,7 @@ func _research_done(hud: Hud) -> void:
 	m.handle({"t": "rs", "cur": "", "pr": 0, "q": []})
 	m.techs.clear()
 	m.techs.merge(saved_techs)
+	m.techs_rev += 1
 	r.finished = ""
 	r.finished_level = 0
 	await get_tree().process_frame
@@ -2713,3 +2897,449 @@ func _pick_up_stop_edges(hud: Hud, msg: Dictionary) -> void:
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.State.draw_native = was_dn
 	BeltItemsScript.Job.view_cull = was_cull
+
+
+## v032-snd-w4: the items' own sounds and Factorio's item utility sounds, through a stand-in Sfx that records
+## them ("flat": play_ui's path, volume and bus; "util": play_utility's name and position). The items' sounds
+## are set here (ItemSounds.set_sound), never read from an install: a put-down stack plays its drop_sound, the
+## armour slot armor_insert / armor_remove, the armour grid and a blueprint's / planner's window their item's
+## open and close, a finished craft crafting_finished once (not for an intermediate or a cancel), F on the
+## Effects bus, Z drop_item where it dropped, a new / deleted planner item_spawned / item_deleted, the copy
+## tool its own pick sound; `--inv-move-sfx=off` as before.
+func _item_sounds_w4(hud: Hud, player: Node) -> void:
+	const Sfx := preload("res://scripts/fx/sfx.gd")
+	const ItemSounds := preload("res://scripts/fx/item_sounds.gd")
+	const ShortcutBar := preload("res://scripts/ui/factorio/shortcut_bar.gd")
+	var ui = hud.ui
+	var m = ui.model
+	var pl = ui.planners
+	var stub_script := GDScript.new()
+	stub_script.source_code = "extends Node\nvar played := []\nfunc play_flat(path: String, volume: float, kind := \"\", bus := \"UI\") -> void:\n\tplayed.append([\"flat\", path, roundi(volume * 100.0), bus])\nfunc utility(name: String, pos: Variant = null, kind := \"\") -> bool:\n\tplayed.append([\"util\", name, pos])\n\treturn true\n"
+	stub_script.reload()
+	var stub: Node = stub_script.new()
+	var was_sfx = Sfx.instance
+	var was_move: bool = ui.inv_move_sfx
+	var was_on := ItemSounds.sounds_on
+	Sfx.instance = stub
+	ui.inv_move_sfx = true
+	ItemSounds.sounds_on = true
+	var given := [["drop", "iron-plate", ["base/sound/w4-drop.ogg", 0.5]], ["move", "iron-plate", ["base/sound/w4-move.ogg", 0.6]],
+		["pick", "iron-plate", ["base/sound/w4-pick.ogg", 0.7]], ["open", "blueprint", ["base/sound/w4-item-open.ogg", 1.0]],
+		["close", "blueprint", ["base/sound/w4-item-close.ogg", 1.0]], ["open", "deconstruction-planner", ["base/sound/w4-item-open.ogg", 1.0]],
+		["close", "deconstruction-planner", ["base/sound/w4-item-close.ogg", 1.0]], ["open", "power-armor-mk2", ["base/sound/w4-armor-open.ogg", 0.8]],
+		["close", "power-armor-mk2", ["base/sound/w4-armor-close.ogg", 0.8]], ["pick", "copy-paste-tool", ["base/sound/w4-copy-cursor.ogg", 1.0]]]
+	for g: Array in given:
+		ItemSounds.set_sound(str(g[0]), str(g[1]), g[2])
+	ui.close_all()
+	ui.hand = {}
+	player.cursor_item = ""
+
+	# A stack put down plays its drop_sound; the pick its pick_sound.
+	m.handle({"t": "slots", "l": {"main": [["iron-plate", 10], 0, ["power-armor-mk2", 1], 0], "armor": [0]}})
+	ui.toggle_inventory()
+	await get_tree().process_frame
+	stub.played.clear()
+	click_main(ui, 1)
+	click_main(ui, 2)
+	check(stub.played == [["flat", "base/sound/w4-pick.ogg", 70, "UI"], ["flat", "base/sound/w4-drop.ogg", 50, "UI"]],
+		"W4: a stack picked up plays its pick_sound, put down its drop_sound: %s" % [stub.played])
+	m.handle({"t": "slots", "l": {"main": [0, ["iron-plate", 10], ["power-armor-mk2", 1], 0], "armor": [0]}})
+	ui.hand = {}
+	player.cursor_item = ""
+	stub.played.clear()
+	click_main(ui, 2, MOUSE_BUTTON_LEFT, true)
+	ui._end_shift_drag()
+	check(stub.played.size() == 1 and stub.played[0][1] == "base/sound/w4-move.ogg",
+		"W4: a Shift+click transfer keeps the move sound: %s" % [stub.played])
+
+	# The armour slot: armor_insert in, armor_remove out.
+	ui.hand = {}
+	player.cursor_item = ""
+	stub.played.clear()
+	click_main(ui, 3)
+	ui._on_character_slot("armor", 1, MOUSE_BUTTON_LEFT, false, false)
+	check(stub.played.size() == 2 and stub.played[1] == ["util", "armor_insert", null],
+		"W4: armour put into its slot plays armor_insert: %s" % [stub.played])
+	m.handle({"t": "slots", "l": {"main": [0, ["iron-plate", 10], 0, 0], "armor": [["power-armor-mk2", 1]]}})
+	ui.hand = {}
+	player.cursor_item = ""
+	stub.played.clear()
+	ui._on_character_slot("armor", 1, MOUSE_BUTTON_LEFT, false, false)
+	check(stub.played == [["util", "armor_remove", null]], "W4: armour taken out of its slot plays armor_remove: %s" % [stub.played])
+	ui.hand = {}
+	player.cursor_item = ""
+	stub.played.clear()
+	ui._on_character_slot("armor", 1, MOUSE_BUTTON_LEFT, true, false)
+	check(stub.played == [["util", "armor_remove", null]], "W4: Shift+click on the armour plays armor_remove: %s" % [stub.played])
+
+	# The armour's grid: its armour's open and close.
+	m.handle({"t": "eq", "kind": "char", "u": 77, "w": 10, "h": 10, "l": []})
+	stub.played.clear()
+	ui._on_character_slot("armor", 1, MOUSE_BUTTON_RIGHT, false, false)
+	await get_tree().process_frame
+	var grid_open: Array = stub.played.duplicate()
+	stub.played.clear()
+	ui.window.open_armor(false)
+	await get_tree().process_frame
+	check(grid_open == [["flat", "base/sound/w4-armor-open.ogg", 80, "UI"]] and stub.played == [["flat", "base/sound/w4-armor-close.ogg", 80, "UI"]],
+		"W4: the armour's grid plays the armour's open_sound and close_sound: %s, %s" % [grid_open, stub.played])
+	ui.close_all()
+
+	# A blueprint's and a planner's windows: their item's open and close, once each.
+	stub.played.clear()
+	pl.edit(BpString.empty("blueprint"), {"kind": "library", "path": [0]})
+	var bp_open: Array = stub.played.duplicate()
+	stub.played.clear()
+	pl.bp_window.close()
+	var bp_close: Array = stub.played.duplicate()
+	stub.played.clear()
+	ui.window.open_crafting(true)
+	pl.edit(BpString.empty("deconstruction_planner"), {"kind": "slot", "slot": 2})
+	await get_tree().process_frame
+	var dp_open: Array = stub.played.duplicate()
+	stub.played.clear()
+	pl.escape()
+	check(bp_open == [["flat", "base/sound/w4-item-open.ogg", 100, "UI"]] and bp_close == [["flat", "base/sound/w4-item-close.ogg", 100, "UI"]]
+		and dp_open == [["flat", "base/sound/w4-item-open.ogg", 100, "UI"]] and stub.played == [["flat", "base/sound/w4-item-close.ogg", 100, "UI"]],
+		"W4: a blueprint's and a planner's windows play item-open / item-close: %s %s %s %s" % [bp_open, bp_close, dp_open, stub.played])
+	ui.close_all()
+
+	# A finished craft: crafting_finished once; not an intermediate's, not a cancelled one.
+	ui.craft_queue._cancel_at = -10000  # the earlier sections' cancels
+	stub.played.clear()
+	m.handle({"t": "cq", "pr": 500, "l": [[1, "iron-gear-wheel", 2, 0]]})
+	m.handle({"t": "cq", "pr": 500, "l": [[1, "iron-gear-wheel", 1, 0]]})
+	var mid: Array = stub.played.duplicate()
+	m.handle({"t": "cq", "pr": 0, "l": []})
+	m.handle({"t": "cq", "pr": 0, "l": []})
+	var done: Array = stub.played.duplicate()
+	stub.played.clear()
+	m.handle({"t": "cq", "pr": 500, "l": [[1, "iron-gear-wheel", 1, 1], [2, "inserter", 1, 0]]})
+	m.handle({"t": "cq", "pr": 0, "l": [[1, "inserter", 1, 0]]})
+	var inter: Array = stub.played.duplicate()
+	ui.craft_queue._cancel_at = Time.get_ticks_msec()
+	m.handle({"t": "cq", "pr": 0, "l": []})
+	check(mid.is_empty() and done == [["util", "crafting_finished", null]] and inter.is_empty() and stub.played.is_empty(),
+		"W4: crafting_finished once as an entry finishes, not for an intermediate nor a cancel: %s %s %s %s" % [mid, done, inter, stub.played])
+	ui.craft_queue._cancel_at = -10000
+
+	# F pickup on the Effects bus; Z drop_item where it dropped.
+	stub.played.clear()
+	ui._pick_sound_msec = -100000
+	ui.picked({"t": "pku", "l": [["iron-plate", 3, 256, 512]]})
+	ui.item_dropped("iron-plate", Vector2(3, 4))
+	check(stub.played == [["flat", "base/sound/w4-pick.ogg", 70, "Effects"], ["util", "drop_item", Vector2(3, 4)]],
+		"W4: F's pick sound on the Effects bus, Z's drop_item at the drop: %s" % [stub.played])
+
+	# New and deleted planners, the copy tool's pick sound.
+	stub.played.clear()
+	ShortcutBar._item_sound("blueprint")
+	ShortcutBar._item_sound("copy")
+	ShortcutBar._item_sound("undo")
+	pl._on_deleted({"kind": "slot", "slot": 1})
+	check(stub.played == [["util", "item_spawned", null], ["flat", "base/sound/w4-copy-cursor.ogg", 100, "UI"], ["util", "item_deleted", null]],
+		"W4: a new planner item_spawned, the copy tool its pick_sound, a deleted planner item_deleted: %s" % [stub.played])
+
+	# --inv-move-sfx=off: the move sound on a put-down, nothing else of W4's.
+	ui.inv_move_sfx = false
+	ItemSounds.sounds_on = false
+	m.handle({"t": "slots", "l": {"main": [["iron-plate", 10], 0, 0, 0], "armor": [0]}})
+	ui.hand = {}
+	player.cursor_item = ""
+	stub.played.clear()
+	click_main(ui, 1)
+	click_main(ui, 2)
+	var off_put: Array = stub.played.duplicate()
+	stub.played.clear()
+	m.handle({"t": "cq", "pr": 500, "l": [[1, "iron-gear-wheel", 1, 0]]})
+	m.handle({"t": "cq", "pr": 0, "l": []})
+	ShortcutBar._item_sound("blueprint")
+	pl.edit(BpString.empty("blueprint"), {"kind": "library", "path": [0]})
+	pl.bp_window.close()
+	ui.item_dropped("iron-plate", Vector2(3, 4))
+	check(off_put.is_empty() and stub.played.is_empty(), "W4: --inv-move-sfx=off: none of W4's sounds (%s, %s)" % [off_put, stub.played])
+
+	for g: Array in given:
+		ItemSounds.set_sound(str(g[0]), str(g[1]), [])
+	ui.inv_move_sfx = was_move
+	ItemSounds.sounds_on = was_on
+	Sfx.instance = was_sfx
+	stub.free()
+	ui.hand = {}
+	player.cursor_item = ""
+	ui.close_all()
+
+## I1, copy and paste inventory filters: Shift+right click on an empty slot of the inventory (or an open
+## cargo wagon) copies its filter, Shift+left click on an empty slot pastes it (filter_copy / filter_paste,
+## the mod keeps the filter); on a stack Shift+click is still its transfer; not with a stack picked up;
+## --inv-filter-copy=off: neither.
+func _inv_filter_copy(hud: Hud) -> void:
+	var ui = hud.ui
+	var m: UiModel = ui.model
+	var hand_was: Dictionary = ui.hand
+	var sorting: bool = ui.auto_sort
+	ui.auto_sort = false
+	ui.hand = {}
+	m.handle({"t": "slots", "l": {"main": [["iron-plate", 10], 0, 0, 0]}, "fl": [[2, "copper-plate"]]})
+	sent()
+	click_main(ui, 2, MOUSE_BUTTON_RIGHT, true)
+	click_main(ui, 3, MOUSE_BUTTON_LEFT, true)
+	var cmds := sent().filter(func(c: Dictionary) -> bool: return str(c.get("t", "")).begins_with("filter_"))
+	check(cmds.size() == 2 and cmds[0].get("t") == "filter_copy" and cmds[0].get("inv") == "main" and int(cmds[0].get("i", 0)) == 2
+		and cmds[1].get("t") == "filter_paste" and int(cmds[1].get("i", 0)) == 3 and not cmds[1].has("u"),
+		"I1: Shift+right click on an empty slot copies its filter, Shift+left click on another pastes it: %s" % [cmds])
+	click_main(ui, 1, MOUSE_BUTTON_LEFT, true)
+	var on_stack: Array = sent()
+	check(on_stack.any(func(c: Dictionary) -> bool: return c.get("t") == "xfer") and not on_stack.any(func(c: Dictionary) -> bool: return str(c.get("t", "")).begins_with("filter_")),
+		"I1: on a stack Shift+click is still its transfer: %s" % [on_stack])
+	ui._end_shift_drag()
+	ui.hand = {"role": "main", "index": 1, "n": 0}
+	click_main(ui, 3, MOUSE_BUTTON_LEFT, true)
+	check(not sent().any(func(c: Dictionary) -> bool: return str(c.get("t", "")).begins_with("filter_")), "I1: not with a stack picked up")
+	ui.hand = {}
+	ui._end_shift_drag()
+	# An open cargo wagon's empty slot, both ways.
+	var unit_was: int = hud.screen.unit
+	hud.screen.unit = 4321
+	ui._on_machine_slot("cargo", 2, "", 0, MOUSE_BUTTON_RIGHT, true, false)
+	ui._end_shift_drag()
+	ui._on_machine_slot("cargo", 3, "", 0, MOUSE_BUTTON_LEFT, true, false)
+	ui._end_shift_drag()
+	ui._on_machine_slot("cargo", 4, "iron-plate", 5, MOUSE_BUTTON_LEFT, true, false)
+	ui._end_shift_drag()
+	hud.screen.unit = unit_was
+	var on_wagon := sent().filter(func(c: Dictionary) -> bool: return str(c.get("t", "")).begins_with("filter_"))
+	check(on_wagon.size() == 2 and on_wagon[0].get("t") == "filter_copy" and on_wagon[0].get("inv") == "cargo" and int(on_wagon[0].get("i", 0)) == 2
+		and int(on_wagon[0].get("u", 0)) == 4321 and on_wagon[1].get("t") == "filter_paste" and int(on_wagon[1].get("i", 0)) == 3,
+		"I1: and on an open cargo wagon's empty slots (with its unit), not on its stacks: %s" % [on_wagon])
+	FactorioUi.inv_filter_copy = false
+	click_main(ui, 2, MOUSE_BUTTON_RIGHT, true)
+	ui._end_shift_drag()
+	FactorioUi.inv_filter_copy = true
+	check(not sent().any(func(c: Dictionary) -> bool: return str(c.get("t", "")).begins_with("filter_")), "I1: --inv-filter-copy=off: no copy or paste")
+	ui.hand = hand_was
+	ui.auto_sort = sorting
+	m.handle({"t": "slots", "l": {"main": [0, 0, 0, 0]}})
+	sent()
+
+
+## I2, hover highlight (Factorio 2.1.8: "Hovering fixed item slot highlights items in inventory"):
+## while the mouse is on an assembler's ingredient (or product) slot, or a hand-crafting recipe, the
+## stacks of that item in the inventory beside it are lit, steadily; a slot rebuilt under the mouse
+## keeps it, one the mouse isn't on (gone, or left unseen) ends it; --inv-hover-highlight=off: nothing.
+func _hover_highlight(hud: Hud) -> void:
+	var ui = hud.ui
+	var m: UiModel = ui.model
+	var screen: MachineScreen = hud.screen
+	var old_protos = screen.protos
+	var pp := ProtoDB.new()
+	pp.add_entities([[1, "assembling-machine-2", "assembling-machine", -1.5, -1.5, 1.5, 1.5, 1, 1, 1, 3, 3]])
+	screen.protos = pp
+	screen.close()
+	ui.close_all()
+	m.handle({"t": "slots", "l": {"main": [["iron-plate", 50], ["copper-cable", 20], ["iron-plate", 7], 0, ["electronic-circuit", 3], 0]}})
+	screen.request(79, {"t": "open", "u": 79, "p": 1, "x": 0, "y": 0})
+	sent()
+	var msg := {"t": "gui", "u": 79, "p": 1, "kind": "crafter", "recipe": "electronic-circuit", "pr": 100,
+		"inv": {"input": [["iron-plate", 5]], "output": []}, "slots": {"input": [["iron-plate", 5], 0], "output": [0]},
+		"rd": {"i": [["item", "iron-plate", 1], ["item", "copper-cable", 3]], "o": [["item", "electronic-circuit", 1]], "e": 0.5}}
+	screen.handle(msg)
+	await get_tree().process_frame
+	var lit := func() -> Array:
+		var out: Array = []
+		for i in ui.window._grid.get_child_count():
+			if (ui.window._grid.get_child(i) as Slot).hover_lit:
+				out.append(i + 1)
+		return out
+	var plate: Slot = _find_slot_tip(screen, Kit.pretty("iron-plate"))
+	var cable: Slot = _find_slot_tip(screen, Kit.pretty("copper-cable"))
+	var circuit: Slot = _find_slot_tip(screen, Kit.pretty("electronic-circuit"))
+	check(plate != null and cable != null and circuit != null and lit.call().is_empty(), "I2: an assembler's ingredient and product slots; nothing lit yet")
+	if plate == null or cable == null or circuit == null:
+		screen.close()
+		screen.protos = old_protos
+		return
+	plate.mouse_entered.emit()
+	check(lit.call() == [1, 3], "I2: hovering an assembler's ingredient slot lights its item's stacks in the inventory: %s" % [lit.call()])
+	cable.mouse_entered.emit()
+	check(lit.call() == [2], "I2: and an empty one (its ghost) its own: %s" % [lit.call()])
+	cable.mouse_exited.emit()
+	check(lit.call().is_empty() and m.hover_items.is_empty(), "I2: leaving the slot ends it")
+	circuit.mouse_entered.emit()
+	check(lit.call() == [5], "I2: the product slot too: %s" % [lit.call()])
+	circuit.mouse_exited.emit()
+	plate.mouse_entered.emit()
+	m.handle({"t": "slots", "l": {"main": [["iron-plate", 49], ["copper-cable", 20], ["iron-plate", 7], 0, ["electronic-circuit", 3], 0]}})
+	check(lit.call() == [1, 3], "I2: the inventory changing keeps the lit stacks: %s" % [lit.call()])
+	msg["slots"] = {"input": [["iron-plate", 4], 0], "output": [0]}
+	msg["inv"] = {"input": [["iron-plate", 4]], "output": []}
+	screen.handle(msg)
+	var plate2: Slot = _find_slot_tip(screen, Kit.pretty("iron-plate"))
+	check(plate2 != null and plate2 != plate and m.hover_owner == plate2 and lit.call() == [1, 3],
+		"I2: the screen rebuilt under the mouse (its contents changed): the new slot keeps the highlight")
+	# Headless, the mouse is on none of them: the frame's check ends it, as a slot left unseen would.
+	for f in 3:
+		await get_tree().process_frame
+	check(lit.call().is_empty() and m.hover_items.is_empty(), "I2: a hover the mouse isn't on any more ends by itself")
+	screen.close()
+	ui.close_all()
+	screen.protos = old_protos
+	# A hand-crafting recipe: its ingredients.
+	m.handle({"t": "rdet", "part": 1, "parts": 1, "l": [["iron-gear-wheel", 0.5, ["crafting"], "intermediate-products", "c",
+		"intermediate-product", "a", "a", [["item", "iron-plate", 2]], [["item", "iron-gear-wheel", 1]]]]})
+	ui.window.open_crafting(true)
+	var crafting = ui.window._crafting
+	crafting.search.text = "iron-gear"
+	crafting._fill_grid()
+	await get_tree().process_frame
+	var gear: Node = _find_recipe_slot(ui, "iron-gear-wheel")
+	if gear != null:
+		gear.mouse_entered.emit()
+	check(gear != null and lit.call() == [1, 3], "I2: hovering a hand-crafting recipe lights its ingredients in the inventory: %s" % [lit.call()])
+	if gear != null:
+		gear.mouse_exited.emit()
+	check(lit.call().is_empty(), "I2: and leaving it ends it")
+	Slot.hover_highlight = false
+	crafting._fill_grid()
+	gear = _find_recipe_slot(ui, "iron-gear-wheel")
+	if gear != null:
+		gear.mouse_entered.emit()
+	Slot.hover_highlight = true
+	check(lit.call().is_empty() and m.hover_items.is_empty(), "I2: --inv-hover-highlight=off: nothing is lit")
+	m.clear_hover_items()
+	crafting.search.text = ""
+	crafting._fill_grid()
+	ui.close_all()
+	m.handle({"t": "slots", "l": {"main": [0, 0, 0, 0]}})
+	sent()
+
+
+## I3, blueprint-library records on the quickbar: a record taken from the blueprint library and clicked
+## onto an empty quickbar slot is pinned there (qb_set's rec; the mod sends it back in qb's rec); its slot
+## shows the record (its icons, no count) and pressing it puts that record in the cursor (pressing again
+## puts it back); a record moved in the library is still found, one gone shows faded; right click clears
+## it; a blueprint from the inventory still pins its item; --quickbar-records=off: the item, as before.
+func _quickbar_records(hud: Hud, player: Node) -> void:
+	var ui = hud.ui
+	var m = ui.model
+	var pl = ui.planners
+	hud.screen.close()
+	ui.close_all()
+	ui.hand = {}
+	player.cursor_item = ""
+	var sorting: bool = ui.auto_sort
+	ui.auto_sort = false
+	var lib_path_was: String = BpLibrary.save_path
+	BpLibrary.save_path = "user://test-quickbar-records-library.json"
+	DirAccess.remove_absolute(BpLibrary.save_path)
+	pl.library.load_file()
+	var smelter := BpString.empty("blueprint")
+	BpString.body(smelter)["label"] = "Smelter"
+	BpString.set_icons(smelter, [["item", "stone-furnace"]])
+	pl.library.add([], BpString.empty("deconstruction_planner"))
+	pl.library.add([], smelter)
+	var qb: Array = []
+	qb.resize(100)
+	qb.fill("")
+	m.handle({"t": "qb", "p": 1, "sel": 0, "held": "", "l": qb})
+	m.handle({"t": "slots", "l": {"main": [["blueprint", 1], 0, 0, 0]}})
+	sent()
+	# Taken from the library (Factorio's click on a record): the mod's cursor stack, held from there.
+	var take_mine := func(path: Array) -> void:
+		pl.take({"kind": "library", "path": path})
+		var w := sent_one("bp_set")
+		m.handle({"t": "bp_ok", "q": int(w.get("q", 0)), "i": -1, "item": "blueprint"})
+	take_mine.call([1])
+	check(player.cursor_item == "blueprint" and player.cursor_slot == -1 and pl.held_pin().get("label") == "Smelter",
+		"I3: a record taken from the library is held as one: %s" % [pl.held_pin()])
+	ui._on_quickbar_clicked(2, MOUSE_BUTTON_LEFT)
+	var pin := sent_one("qb_set")
+	var rec: Dictionary = pin.get("rec", {}) if pin.get("rec") is Dictionary else {}
+	check(int(pin.get("i", 0)) == 3 and pin.get("item") == "" and rec.get("src") == "mine" and (rec.get("path", []) as Array).map(func(v: Variant) -> int: return int(v)) == [1]
+		and rec.get("item") == "blueprint" and rec.get("label") == "Smelter" and rec.get("ic") == [["item", "stone-furnace"]],
+		"I3: clicking an empty quickbar slot with it pins the record (qb_set rec): %s" % [pin])
+	m.handle({"t": "qb", "p": 1, "sel": 0, "held": "", "l": qb, "rec": [{"i": 3, "src": "mine", "path": [1], "item": "blueprint",
+		"label": "Smelter", "ic": [["item", "stone-furnace"]]}]})
+	await get_tree().process_frame
+	var s: Slot = ui.quickbar._slots[2]
+	check(s.item == "blueprint" and s.count == -1 and s.tip_title == "Smelter" and s.record_icons == [["item", "stone-furnace"]]
+		and not s.ghost and s.button_pressed,
+		"I3: the slot shows the record (its name, icons, no count), pressed while held: %s %d %s %s" % [s.item, s.count, s.tip_title, s.button_pressed])
+	ui._quickbar_key(2)
+	check(player.cursor_item == "", "I3: its key while it is held puts it back")
+	ui._quickbar_key(2)
+	var again := sent_one("bp_set")
+	check(int(again.get("i", 0)) == -1 and BpString.label(BpString.decode(str(again.get("s", "")))) == "Smelter",
+		"I3: pressing the slot takes the record into the cursor (bp_set -1): %s" % [again.get("i")])
+	m.handle({"t": "bp_ok", "q": int(again.get("q", 0)), "i": -1, "item": "blueprint"})
+	check(player.cursor_item == "blueprint" and pl.holds_pin(m.quickbar_record_at(2)), "I3: and holds it")
+	ui.clear_cursor()
+	pl.library.move([], 1, 0)
+	await get_tree().process_frame
+	ui._quickbar_key(2)
+	again = sent_one("bp_set")
+	check(BpString.label(BpString.decode(str(again.get("s", "")))) == "Smelter" and not ui.quickbar._slots[2].ghost,
+		"I3: a record moved in the library is still found")
+	m.handle({"t": "bp_ok", "q": int(again.get("q", 0)), "i": -1, "item": "blueprint"})
+	ui.clear_cursor()
+	pl.library.remove([], 0)
+	await get_tree().process_frame
+	ui._quickbar_key(2)
+	check(ui.quickbar._slots[2].ghost and sent_one("bp_set").is_empty() and player.cursor_item == "",
+		"I3: one gone from the library shows faded and takes nothing")
+	ui._on_quickbar_clicked(2, MOUSE_BUTTON_RIGHT)
+	var cleared := sent_one("qb_set")
+	check(int(cleared.get("i", 0)) == 3 and cleared.get("item") == "" and not cleared.has("rec"), "I3: right click clears the slot: %s" % [cleared])
+	# A game library record, by its index.
+	m.handle({"t": "bpl", "src": "game", "who": "", "l": [[1, "blueprint-book", "Rails", [["item", "rail"]]]]})
+	pl.take({"kind": "game", "ix": 1, "item": "blueprint-book"})
+	var brec := sent_one("bp_rec")
+	m.handle({"t": "bp_ok", "q": int(brec.get("q", 0)), "i": -1, "item": "blueprint-book"})
+	ui._on_quickbar_clicked(4, MOUSE_BUTTON_MIDDLE)
+	pin = sent_one("qb_set")
+	rec = pin.get("rec", {}) if pin.get("rec") is Dictionary else {}
+	check(int(pin.get("i", 0)) == 5 and rec.get("src") == "game" and int(rec.get("ix", 0)) == 1 and rec.get("label") == "Rails",
+		"I3: a game library record pins by its index (middle click on an empty slot too): %s" % [pin])
+	m.handle({"t": "qb", "p": 1, "sel": 0, "held": "", "l": qb, "rec": [{"i": 5, "src": "game", "ix": 1, "item": "blueprint-book",
+		"label": "Rails", "ic": [["item", "rail"]]}]})
+	ui.clear_cursor()
+	ui._quickbar_key(4)
+	brec = sent_one("bp_rec")
+	check(brec.get("src") == "game" and int(brec.get("ix", 0)) == 1 and int(brec.get("to", 0)) == -1, "I3: and its key takes it (bp_rec to -1): %s" % [brec])
+	m.handle({"t": "bp_ok", "q": int(brec.get("q", 0)), "i": -1, "item": "blueprint-book"})
+	ui.clear_cursor()
+	# A blueprint from the inventory pins its item, as before.
+	ui._on_character_slot("main", 1, MOUSE_BUTTON_LEFT, false, false)
+	ui._on_quickbar_clicked(6, MOUSE_BUTTON_LEFT)
+	pin = sent_one("qb_set")
+	check(int(pin.get("i", 0)) == 7 and pin.get("item") == "blueprint" and not pin.has("rec"), "I3: a blueprint from the inventory pins its item: %s" % [pin])
+	ui.clear_cursor()
+	# --quickbar-records=off: a record held pins its item; record slots aren't shown.
+	UiModel.quickbar_records = false
+	take_mine.call([0])
+	ui._on_quickbar_clicked(7, MOUSE_BUTTON_LEFT)
+	pin = sent_one("qb_set")
+	ui.quickbar.refresh()
+	var off_slot: Slot = ui.quickbar._slots[4]
+	UiModel.quickbar_records = true
+	check(pin.get("item") == "blueprint" and not pin.has("rec") and off_slot.item == "", "I3: --quickbar-records=off: the item is pinned, records not shown: %s" % [pin])
+	ui.clear_cursor()
+	m.handle({"t": "qb", "p": 1, "sel": 0, "held": "", "l": qb})
+	# The client's own quickbar (a mod without one) keeps a record too, in its file.
+	m.server_quickbar = false
+	var saved_was: String = UiModel.save_path
+	UiModel.save_path = "user://test-quickbar-records.cfg"
+	m.pin_record(1, 8, {"src": "mine", "path": [0], "item": "blueprint", "label": "Smelter", "ic": []})
+	var other := UiModel.new()
+	var kept: Dictionary = other.quickbar_record(1, 8)
+	m.unpin(8)
+	check(kept.get("label") == "Smelter" and m.quickbar_record(1, 8).is_empty(), "I3: the client's own quickbar keeps a record in its file, and unpins it: %s" % [kept])
+	DirAccess.remove_absolute(UiModel.save_path)
+	UiModel.save_path = saved_was
+	m.handle({"t": "qb", "p": 1, "sel": 0, "held": "", "l": qb})
+	DirAccess.remove_absolute(BpLibrary.save_path)
+	BpLibrary.save_path = lib_path_was
+	pl.library.load_file()
+	ui.auto_sort = sorting
+	m.handle({"t": "slots", "l": {"main": [0, 0, 0, 0]}})
+	sent()

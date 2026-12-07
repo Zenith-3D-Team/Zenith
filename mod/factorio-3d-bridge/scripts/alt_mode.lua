@@ -60,6 +60,7 @@ local function get_recipe(e) return e.get_recipe() end
 local function get_previous_recipe(e) return e.previous_recipe end
 local function get_force_recipe(e, name) return e.force.recipes[name] end
 local function get_splitter_filter(e) return e.splitter_filter end
+local function get_splitter_prio(e) return e.splitter_input_priority, e.splitter_output_priority end
 local function get_first_filter(e) return e.filter_slot_count > 0 and e.get_filter(1) end
 local function get_fluids_count(e) return e.fluids_count end
 local function get_fluid_filter(e, i) return e.get_fluid_filter(i) end
@@ -550,12 +551,36 @@ function M.signature(icon, arrows)
   return s
 end
 
--- What Alt-mode shows over the entity: its icon and its arrows (either may be nil), and their signature.
+local PRIO_CODE = { left = "l", none = "n", right = "r" }
+
+-- A splitter's priorities for Alt-mode's priority arrows (`extra.spr`): its input's then its
+-- output's side, each "l", "n" or "r" (LuaEntity splitter_input_priority / splitter_output_priority,
+-- "left" / "none" / "right"); nil when neither is set (or it isn't a splitter).
+function M.splitter_prio(e)
+  local t = entity_type(e)
+  if t ~= "splitter" and t ~= "lane-splitter" then
+    return nil
+  end
+  local ok, i, o = pcall(get_splitter_prio, e)
+  if not ok then
+    return nil
+  end
+  local code = (PRIO_CODE[i] or "n") .. (PRIO_CODE[o] or "n")
+  return code ~= "nn" and code or nil
+end
+
+-- What Alt-mode shows over the entity: its icon and its arrows (either may be nil), their signature,
+-- and a splitter's priorities (M.splitter_prio, nil if none).
 function M.state(e)
   local t = entity_type(e)
   local icon = TYPES[t] and M.icon(e) or nil
   local arrows = (CRAFTERS[t] or t == "mining-drill") and M.arrows(e) or nil
-  return icon, arrows, M.signature(icon, arrows)
+  local spr = (t == "splitter" or t == "lane-splitter") and M.splitter_prio(e) or nil
+  local v = M.signature(icon, arrows)
+  if spr then
+    v = v .. "#" .. spr
+  end
+  return icon, arrows, v, spr
 end
 
 local function chunk_key(p)
@@ -581,7 +606,11 @@ function M.recorded(e, icon, extra, arrows)
   end
   if e.type == "furnace" or (CIRCUIT_SET[e.type] and extra and (extra.r or extra.g)) then
     s.altw = s.altw or {}
-    s.altw[unit] = { e = e, v = M.signature(icon, arrows), k = chunk_key(e.position) }
+    local v = M.signature(icon, arrows)
+    if extra and extra.spr then
+      v = v .. "#" .. extra.spr  -- as M.state's
+    end
+    s.altw[unit] = { e = e, v = v, k = chunk_key(e.position) }
   elseif s.altw and s.altw[unit] then
     s.altw[unit] = nil -- its wires went: an event or the chunk's next sending tells the rest
   end
@@ -618,15 +647,19 @@ function M.check(e, known)
   if e.surface.index ~= s.surface_index or not s.subs[chunk_key(e.position)] then
     return known
   end
-  local icon, arrows, v = M.state(e)
+  local icon, arrows, v, spr = M.state(e)
   local w = s.altw and s.altw[e.unit_number]
   if w then
     w.v = v
   end
   if v ~= known then
     local p = e.position
-    transport.send_reliable_priority({ t = "aiu", l = { row(e.unit_number, icon) }, fa = { M.fa_row(e, arrows) } },
-      math.floor(p.x / CHUNK), math.floor(p.y / CHUNK))
+    local msg = { t = "aiu", l = { row(e.unit_number, icon) }, fa = { M.fa_row(e, arrows) } }
+    local t = entity_type(e)
+    if t == "splitter" or t == "lane-splitter" then
+      msg.spr = { { e.unit_number, spr or "" } }  -- its priority arrows ("" none)
+    end
+    transport.send_reliable_priority(msg, math.floor(p.x / CHUNK), math.floor(p.y / CHUNK))
   end
   return v
 end
@@ -1415,7 +1448,7 @@ function M.tick()
   if s.altw_cursor ~= nil and not w[s.altw_cursor] then
     s.altw_cursor = nil -- its entry went (M.recorded): start the round again
   end
-  local out, fa
+  local out, fa, sp
   for _ = 1, WATCH_PER_TICK do
     if not budget.can(WATCH_PRICE, "alt", 0.1) then
       break
@@ -1437,18 +1470,23 @@ function M.tick()
       s.altw_dead = s.altw_dead or {}
       s.altw_dead[#s.altw_dead + 1] = unit
     else
-      local icon, arrows, v = M.state(e)
+      local icon, arrows, v, spr = M.state(e)
       if v ~= entry.v then
         entry.v = v
         out = out or {}
         out[#out + 1] = row(unit, icon)
         fa = fa or {}
         fa[#fa + 1] = M.fa_row(e, arrows)
+        local et = entity_type(e)
+        if et == "splitter" or et == "lane-splitter" then
+          sp = sp or {}
+          sp[#sp + 1] = { unit, spr or "" }
+        end
       end
     end
   end
   if out then
-    transport.send_reliable({ t = "aiu", l = out, fa = fa })
+    transport.send_reliable({ t = "aiu", l = out, fa = fa, spr = sp })
   end
 end
 

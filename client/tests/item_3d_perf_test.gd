@@ -43,6 +43,7 @@ func _run() -> void:
 	var was_lod2_mode := ItemModels.lod2_mode
 	var was_tangents := ItemModels.item_tangents
 	var was_glass := ItemModels.glass_blend
+	ItemModels.glass_blend = true  # these steps check the blended twins (--item-glass=old)
 	var was_variants_on := ItemModels.variants_on
 	# Kinds are dressed and checked in the same frame here: models read at once (--item-models-later is spikes_b_test's).
 	var was_later := ItemModels.later

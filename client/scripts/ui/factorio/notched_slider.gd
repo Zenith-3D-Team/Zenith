@@ -26,6 +26,8 @@ func _init() -> void:
 	bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	bar.mouse_filter = Control.MOUSE_FILTER_STOP
+	bar.set_meta("ui_click", "notched_slider")  # ui_sounds.gd: a press on the bar
+	bar.set_meta("ui_click_on", "gui_input")
 	bar.draw.connect(_draw_bar)
 	bar.gui_input.connect(_bar_input)
 	add_child(bar)

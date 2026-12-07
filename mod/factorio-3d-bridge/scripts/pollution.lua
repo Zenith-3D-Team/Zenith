@@ -13,6 +13,7 @@ local world = require("scripts.world")
 local rate = require("scripts.rate")
 local map = require("scripts.map")
 local puppet = require("scripts.puppet")
+local perf = require("scripts.perf")
 
 local M = {}
 
@@ -23,10 +24,13 @@ local MOVE_CHUNKS = 4
 -- keeping live pollution synchronized beyond full-detail chunk loading.
 local MOST_CHUNKS = 24
 local SWEEP_INTERVAL = 60
+local EVENT_SWEEP_INTERVAL = 240
+local SWEEP_LIST_TTL = 1800
 local SWEEP_BATCH = 96
 local MAX_SPARSE = 80
 -- Factorio's default for map_settings.pollution.min_pollution_to_damage_trees.
 local DEFAULT_DAMAGE = 60
+local pol_pos = { 0, 0 }
 
 local function settings()
   local ok, p = pcall(function() return game.map_settings.pollution end)
@@ -58,27 +62,47 @@ local function sweep_charted(surface, damage, last_sq)
   local si = surface.index
   local sw = s.pol_sweep
   if not sw or sw.si ~= si then
-    sw = { si = si, next_tick = 0, list = nil, idx = 1, sent = {} }
+    sw = { si = si, next_tick = 0, list = nil, idx = 1, sent = {}, list_tick = 0 }
     s.pol_sweep = sw
+  end
+  if sw.list and type(sw.list[1]) == "table" then
+    sw.list = nil
+    sw.idx = 1
+    sw.list_tick = 0
+  end
+  if sw.sent and type(next(sw.sent)) == "string" then
+    sw.sent = {}
   end
   if game.tick < (sw.next_tick or 0) then
     return
   end
-  sw.next_tick = game.tick + SWEEP_INTERVAL * math.max(1, rate.factor("pol"))
+  local gate = perf.on("event_gate")
+  local interval = gate and EVENT_SWEEP_INTERVAL or SWEEP_INTERVAL
+  sw.next_tick = game.tick + interval * math.max(1, rate.factor("pol"))
   local c = puppet.get()
   local force = (c and c.force) or (game.forces and game.forces.player)
-  if not sw.list or sw.idx > #sw.list then
+  local need_rebuild = not sw.list
+  if not need_rebuild and sw.idx > #sw.list then
+    if gate and #sw.list > 0 and game.tick - (sw.list_tick or 0) < SWEEP_LIST_TTL then
+      sw.idx = 1
+    else
+      need_rebuild = true
+    end
+  end
+  if need_rebuild then
     local list = {}
     local okc, iter = pcall(surface.get_chunks)
     if okc and iter then
       for ch in iter do
         if not force or map.chunk_charted(surface, force, ch.x, ch.y) then
-          list[#list + 1] = { ch.x, ch.y }
+          list[#list + 1] = ch.x
+          list[#list + 1] = ch.y
         end
       end
     end
     sw.list = list
     sw.idx = 1
+    sw.list_tick = game.tick
   end
   local list = sw.list
   local total = #list
@@ -87,16 +111,17 @@ local function sweep_charted(surface, damage, last_sq)
   end
   local sparse = {}
   local sent = sw.sent
-  local limit = math.min(total, sw.idx + SWEEP_BATCH - 1)
+  local limit = math.min(total, sw.idx + SWEEP_BATCH * 2 - 1)
   local idx = sw.idx
-  while idx <= limit do
-    local ch = list[idx]
-    local x, y = ch[1], ch[2]
-    idx = idx + 1
+  while idx <= limit and idx + 1 <= total do
+    local x, y = list[idx], list[idx + 1]
+    idx = idx + 2
     if not in_square(x, y, last_sq) then
-      local okv, raw = pcall(surface.get_pollution, { x * 32 + 16, y * 32 + 16 })
+      pol_pos[1], pol_pos[2] = x * 32 + 16, y * 32 + 16
+      local okv, raw = pcall(surface.get_pollution, pol_pos)
       local v = (okv and raw) and math.floor(raw + 0.5) or 0
-      local key = x .. "," .. y
+      -- Bijective exact IEEE-754 integer key across Factorio's +-31,250 chunk range (zero string GC).
+      local key = (x + 131072) * 262144 + (y + 131072)
       local prev = sent[key] or 0
       if v >= 1 then
         sparse[#sparse + 1] = x
@@ -168,8 +193,10 @@ function M.tick()
     local l, any = {}, false
     for j = 0, w - 1 do
       local y = (cy + j) * 32 + 16
+      pol_pos[2] = y
       for i = 0, w - 1 do
-        local v = math.floor(surface.get_pollution({ (cx + i) * 32 + 16, y }) + 0.5)
+        pol_pos[1] = (cx + i) * 32 + 16
+        local v = math.floor(surface.get_pollution(pol_pos) + 0.5)
         if v > 0 then
           any = true
         end

@@ -8,9 +8,11 @@ const MIN_DISTANCE := 6.0
 ## The furthest zoom by default; Settings > Camera > Furthest zoom changes it (owner's H19).
 const MAX_DISTANCE := 140.0
 const MAX_ZOOM_RANGE := Vector2(60.0, 400.0)
-# Below 20° the far edge of the loaded chunks comes into view; above 85° yaw stops making sense.
-const MIN_PITCH := 20.0
+# Down to 2° lets the camera sit nearly at ground level; above 85° yaw stops making sense.
+const MIN_PITCH := 2.0
+const OLD_MIN_PITCH := 20.0
 const MAX_PITCH := 85.0
+static var min_pitch := OLD_MIN_PITCH if Switches.has("--camera-min-pitch=old") else MIN_PITCH
 ## Factorio's own view: orthographic, north up, looking down at the angle its sprites were
 ## rendered at (fitted in tools/models/compare.py), at its default zoom of 32 px per tile.
 const FACTORIO_PITCH := 48.0
@@ -164,6 +166,29 @@ var _base_world := Basis.IDENTITY
 ## screen, as in first person (aims_center).
 var _taken_aim_center := false
 
+## M8: Factorio 2.1.13's "Zoom towards the cursor where possible" (Settings → Interface, on by default):
+## the wheel zooms about the point under the mouse, which stays under it as the zoom eases in. In the
+## remote view the view's point itself moves there (the anchor factorio_ui.gd keeps, as WASD's pan
+## does). Round the character the view leaves it by as much, at most ZOOM_SHIFT_MAX of the distance so
+## the character stays in view, and glides back onto it once the character moves (Factorio's view
+## follows the character). Not in first person, a ride, VR or an add-on's take-over.
+## Default `remote` (owner: zooming must stay on the character): only in the remote view, the view round the
+## character stays on it; `--zoom-to-cursor=on`: round the character too (QOL batch 2's M8 as merged);
+## `--zoom-to-cursor=off`: the wheel zooms about the middle everywhere, as before M8.
+static var zoom_cursor_mode := "off" if Switches.has("--zoom-to-cursor=off") else ("on" if Switches.has("--zoom-to-cursor=on") else "remote")
+const ZOOM_SHIFT_MAX := 0.3
+## How far from the view's centre (a multiple of the distance) the point under the mouse may be
+## taken: near the horizon a perspective view's ray meets the ground far away.
+const ZOOM_REACH_MAX := 2.0
+## The character moved further than this (tiles) since the zoom: the view goes back onto it.
+const ZOOM_SHIFT_KEEP := 0.05
+## The view's shift (ground, tiles) as drawn and as it eases to, the target it was made for and
+## where that target stood.
+var _zoom_shift := Vector3.ZERO
+var _zoom_shift_goal := Vector3.ZERO
+var _zoom_shift_target: Node3D = null
+var _zoom_shift_from := Vector3.INF
+
 
 func _ready() -> void:
 	camera.fov = 35.0
@@ -232,12 +257,13 @@ func _process(delta: float) -> void:
 			_set_projection(Camera3D.PROJECTION_PERSPECTIVE)
 		_modify()
 		return
+	_ease_zoom_shift(delta)
 	if target != null:
 		# A ride's camera goes up with the rocket; only the view on foot stays level.
 		if focus_fix and not in_cinematic():
 			_follow_body(delta)
 		else:
-			var to := target.global_position if in_cinematic() else _follow(target.global_position)
+			var to := target.global_position if in_cinematic() else _follow(target.global_position) + _zoom_shift
 			global_position = global_position.lerp(to, 1.0 - exp(-delta * FOLLOW_RATE))
 			_last_goal = Vector3.INF  # back on the character after a ride, glided over from here
 	yaw_degrees = lerpf(yaw_degrees, _yaw_goal, 1.0 - exp(-delta * 10.0))
@@ -417,7 +443,7 @@ func configure_from(args: PackedStringArray) -> void:
 		if parts.size() >= 3:
 			_yaw_goal = float(parts[0])
 			yaw_degrees = _yaw_goal
-			pitch_degrees = clampf(float(parts[1]), MIN_PITCH, MAX_PITCH)
+			pitch_degrees = clampf(float(parts[1]), min_pitch, MAX_PITCH)
 			_distance_goal = clampf(float(parts[2]), MIN_DISTANCE, MAX_ZOOM_RANGE.y)
 			distance = _distance_goal
 			_arg_distance = _distance_goal
@@ -646,16 +672,76 @@ func rotate_free(degrees: float) -> void:
 
 func tilt(degrees: float) -> void:
 	_settle_pitch = NAN
-	pitch_degrees = clampf(pitch_degrees + degrees, MIN_PITCH, MAX_PITCH)
+	pitch_degrees = clampf(pitch_degrees + degrees, min_pitch, MAX_PITCH)
 
 
-func zoom(factor: float) -> void:
+## `at`: the mouse (screen), for M8's zoom towards the cursor; INF zooms about the middle.
+func zoom(factor: float, at := Vector2.INF) -> void:
 	# The map's remote view zooms out to its own distance (Settings > Camera), past Furthest zoom.
 	var far := map_handoff_distance if map_handoff_distance != INF else max_distance
 	if factor > 1.0 and map_handoff_distance != INF and _distance_goal >= far - 0.01:
 		zoomed_out_to_map.emit()
 		return
+	var before := _distance_goal
 	_distance_goal = clampf(_distance_goal * factor, MIN_DISTANCE, far)
+	if at != Vector2.INF and zooms_to_cursor():
+		_zoom_toward(at, before, _distance_goal / maxf(before, 0.001))
+
+
+## M8: whether the wheel zooms about the mouse in the view as it is now.
+func zooms_to_cursor() -> bool:
+	if zoom_cursor_mode == "off" or target == null or first_person or in_cinematic() or taken() or vr_view != null or not vr_pointer.is_empty():
+		return false
+	if zoom_cursor_mode == "remote" and not in_remote:
+		return false
+	return bool(Settings.get_value("interface", "zoom_to_cursor"))
+
+
+## Moves the view so the point under `at` (on the level of the view's centre) stays under it when the
+## distance goes from `before` by `ratio`; what is already easing in is counted as done.
+func _zoom_toward(at: Vector2, before: float, ratio: float) -> void:
+	if is_equal_approx(ratio, 1.0) or not is_inside_tree():
+		return
+	var hit = Plane(Vector3.UP, global_position.y).intersects_ray(camera.project_ray_origin(at), camera.project_ray_normal(at))
+	if hit == null:
+		return  # the sky: about the middle
+	# The point's offset from the centre in the view the earlier zoom is easing to: it grows with the distance.
+	var off: Vector3 = ((hit as Vector3) - global_position) * (before / maxf(distance, 0.001))
+	off.y = 0.0
+	off = off.limit_length(ZOOM_REACH_MAX * before)
+	var move := off * (1.0 - ratio)
+	_zoom_shift_target = target
+	if in_remote:
+		# The remote view's point moves (factorio_ui.gd's anchor); drawn from where it was, easing over.
+		target.global_position += move
+		_zoom_shift -= move
+		if _last_goal != Vector3.INF:
+			_last_goal += move
+		return
+	_zoom_shift_from = target.global_position
+	_zoom_shift_goal = (_zoom_shift_goal + move).limit_length(ZOOM_SHIFT_MAX * _distance_goal)
+
+
+## The shift eases as the distance does (so the point stays under the mouse); it goes back onto the
+## character once that moves, and at once for another target (the jump's own glide takes over).
+func _ease_zoom_shift(delta: float) -> void:
+	if _zoom_shift == Vector3.ZERO and _zoom_shift_goal == Vector3.ZERO:
+		return
+	if target != _zoom_shift_target:
+		_zoom_shift = Vector3.ZERO
+		_zoom_shift_goal = Vector3.ZERO
+		_zoom_shift_target = null
+		return
+	if in_remote:
+		_zoom_shift_goal = Vector3.ZERO
+	elif target != null and _zoom_shift_from != Vector3.INF:
+		var p := target.global_position
+		if Vector2(p.x - _zoom_shift_from.x, p.z - _zoom_shift_from.z).length() > ZOOM_SHIFT_KEEP:
+			_zoom_shift_goal = Vector3.ZERO
+			_zoom_shift_from = Vector3.INF
+	_zoom_shift = _zoom_shift.lerp(_zoom_shift_goal, 1.0 - exp(-delta * 10.0))
+	if _zoom_shift.distance_to(_zoom_shift_goal) < 0.001:
+		_zoom_shift = _zoom_shift_goal
 
 
 ## Where the camera's focus sat over a point before issue #17, and still does with --camera-focus=off
@@ -722,7 +808,7 @@ func _follow_body(delta: float) -> void:
 	_glide *= exp(-delta * FOLLOW_RATE)
 	if _glide.length() < 0.001:
 		_glide = Vector3.ZERO
-	global_position = Vector3(goal.x, _goal_y, goal.z) + _glide
+	global_position = Vector3(goal.x, _goal_y, goal.z) + _glide + _zoom_shift
 
 
 ## The pitch the view is drawn at: the player's, or higher where the ground would come between.

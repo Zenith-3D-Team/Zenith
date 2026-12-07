@@ -94,6 +94,7 @@ extends RefCounted
 ## every item Zenith made one for (tools/models/items.py), so every such item keeps one. A pack of
 ## item models alone is a pack too.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const PackCheck := preload("res://scripts/world/pack_check.gd")
@@ -217,8 +218,10 @@ const NOTHING_IN_IT := "it has no models, icons, sounds, tiles or decoratives in
 ## How deep under sounds/ a file may be (<mod>/sound/<folders>/<name>.ogg).
 const SOUND_DEPTH := 8
 
-## Where zips are unpacked (follows user://; tests move user:// itself).
-static var cache_root := "user://model-packs"
+## Where zips are unpacked (follows user://; tests move user:// itself). --pack-cache=<dir> puts it
+## elsewhere for this run, so test runs with fresh user folders share one unpacked copy
+## (tools/test_profile.py); a copy is keyed by the zip's name, size and modified time either way.
+static var cache_root := _cache_root_arg()
 ## The models folder (Settings lists its packs), and the one the packs in use were found in: the
 ## same, or "" with --no-custom-models.
 static var folder := ""
@@ -236,6 +239,8 @@ static var version := 0
 ## Goes up whenever the icons in use may have changed (the order, a switch, an "icon:" choice):
 ## item_icons.gd drops its cache on it.
 static var icons_version := 0
+## Whether packs' UI icons are used at all (--pack-icons=off; Settings > Interface sets it).
+static var icons_on := arg_on("--pack-icons")
 ## The same for the sounds in use (the order, a switch, a "sound:" choice, sounds_on): sound_bank.gd
 ## drops its decoded sounds on it.
 static var sounds_version := 0
@@ -271,6 +276,11 @@ static var prefer_builtin_assemblers := not Switches.has("--assembler-models=old
 ## The packs chosen for model families whatever the order (the Model packs window): family -> pack
 ## id. Replaced, never changed in place (read on workers); set_choices().
 static var choices := {}
+## Per-pack disabled entries: canonical pack id -> Dictionary {choice_key: true}. Replaced wholesale.
+static var disabled := {}
+## Active look-paired pack ids (synced by model_library.gd sync_look_packs): let active look packs
+## override built-in DEFAULT_MODEL_CHOICES unless the player picked a non-builtin pack.
+static var look_pack_ids: Array[String] = []
 ## Per-pack and per-model PBR shading overrides set in the Model packs window
 ## (settings.cfg [model_packs] pbr_packs / pbr_models). Replaced wholesale, never changed in place.
 static var pbr_packs := {}  # canonical pack id -> bool (true: "pbr", false: "factorio")
@@ -368,7 +378,7 @@ static func configure(dir: String, order: Array, off: Array, extra := "", extra_
 	_busy = true
 	_finished = false
 	_results = []
-	_task = WorkerThreadPool.add_task(_unpack_all.bind(jobs, stale), false, "model packs")
+	_task = RtMarks.add_task(_unpack_all.bind(jobs, stale), false, "model packs")
 
 
 ## Whether a pack can be used as far as the copies check goes, its kept answer taken (refused: its
@@ -560,9 +570,11 @@ static func sprite_wins(file: String, pack_id := "", base := "", tier := "") -> 
 		return canonical_id(pack_id) == FACTORIO_ID
 	var c := choice(key)
 	if c != "":
-		return c == FACTORIO_ID
+		return c == FACTORIO_ID and not is_item_disabled(FACTORIO_ID, fam)
 	for p: Dictionary in active():
 		if not bool(p["replaces"]):
+			continue
+		if is_item_disabled(str(p["id"]), fam):
 			continue
 		if p["id"] == FACTORIO_ID:
 			return true
@@ -899,8 +911,10 @@ static func preferred_placeholder_pack(file: String) -> Dictionary:
 	var key := file.to_lower()
 	if not prefer_builtin_assemblers or not PREFERRED_PLACEHOLDERS.has(key):
 		return {}
+	var fam := family(key)
 	for p: Dictionary in active():
-		if str(p["id"]) == LAST_ID and bool(p["replaces"]) and (p["models"] as Dictionary).has(key):
+		if str(p["id"]) == LAST_ID and bool(p["replaces"]) and (p["models"] as Dictionary).has(key) \
+				and not is_item_disabled(str(p["id"]), fam):
 			return p
 	return {}
 
@@ -910,16 +924,18 @@ static func preferred_placeholder_pack(file: String) -> Dictionary:
 ## only fill in; "" if none has it.
 static func find(file: String, replacing: bool) -> String:
 	var key := file.to_lower()
+	var fam := family(key)
 	var pref := preferred_placeholder_pack(key) if replacing else {}
 	if not pref.is_empty():
 		for p: Dictionary in active():
-			if bool(p["replaces"]) and not is_builtin(p):
+			if bool(p["replaces"]) and not is_builtin(p) and not is_item_disabled(str(p["id"]), fam):
 				var custom: String = (p["models"] as Dictionary).get(key, "")
 				if custom != "":
 					return custom
-		return str((pref["models"] as Dictionary).get(key, ""))
+		if not is_item_disabled(str(pref["id"]), fam):
+			return str((pref["models"] as Dictionary).get(key, ""))
 	for p: Dictionary in active():
-		if bool(p["replaces"]) == replacing:
+		if bool(p["replaces"]) == replacing and not is_item_disabled(str(p["id"]), fam):
 			var path: String = (p["models"] as Dictionary).get(key, "")
 			if path != "":
 				return path
@@ -1089,14 +1105,35 @@ static func pack(id: String) -> Dictionary:
 	return {}
 
 
+## Sets active look-paired pack ids (returns true if changed and bumps `version`).
+static func set_look_pack_ids(ids: Array[String]) -> bool:
+	var out: Array[String] = []
+	for id_s: String in ids:
+		var cid := canonical_id(id_s)
+		if cid != "" and not out.has(cid):
+			out.append(cid)
+	if out == look_pack_ids:
+		return false
+	look_pack_ids = out
+	version += 1
+	return true
+
+
 ## The pack chosen for model `file`'s family (the Model packs window), "" for the order's; only a
-## pack in use counts.
+## pack in use counts. Active look-paired packs take precedence over built-in defaults.
 static func choice(file: String) -> String:
 	var c := choices
 	if c.is_empty():
 		return ""
-	var id := str(c.get(family(file), ""))
-	return id if id != "" and not pack(id).is_empty() else ""
+	var fam := family(file)
+	var id := str(c.get(fam, ""))
+	if id == "" or pack(id).is_empty() or is_item_disabled(id, fam):
+		return ""
+	if id.begins_with("builtin:") and not look_pack_ids.is_empty():
+		for lp: String in look_pack_ids:
+			if not is_item_disabled(lp, fam) and (find_in(lp, file) != "" or find_in(lp, fam) != ""):
+				return ""
+	return id
 
 
 ## The packs chosen for families (family -> pack id; an empty id or a pack of the order's own
@@ -1117,6 +1154,76 @@ static func set_choices(map: Dictionary) -> void:
 		decor_version += 1
 	choices = out
 	version += 1
+
+
+## True if `choice_key` has been explicitly disabled inside `pack_id`. Safe on workers.
+static func is_item_disabled(pack_id: String, choice_key: String) -> bool:
+	var dis := disabled
+	if dis.is_empty() or pack_id == "" or choice_key == "":
+		return false
+	var pid := canonical_id(pack_id)
+	var bucket: Variant = dis.get(pid)
+	return bucket is Dictionary and (bucket as Dictionary).has(choice_key)
+
+
+## Total count of individually disabled entries across all packs.
+static func disabled_count() -> int:
+	var n := 0
+	for pid in disabled:
+		var bucket: Variant = disabled[pid]
+		if bucket is Dictionary:
+			n += (bucket as Dictionary).size()
+	return n
+
+
+static func _disabled_by_prefix(map: Dictionary, prefix: String) -> Dictionary:
+	var out := {}
+	for pid in map:
+		var bucket: Variant = map[pid]
+		if not (bucket is Dictionary):
+			continue
+		var sub := {}
+		for k in (bucket as Dictionary):
+			if str(k).begins_with(prefix):
+				sub[str(k)] = true
+		if not sub.is_empty():
+			out[str(pid)] = sub
+	return out
+
+
+## Replaces the per-pack disabled table wholesale (canonical pack id -> Set of choice keys).
+static func set_disabled(map: Dictionary) -> void:
+	var out := {}
+	for raw_pid in map:
+		var pid := canonical_id(str(raw_pid))
+		if pid == "":
+			continue
+		var raw_keys: Variant = map[raw_pid]
+		var bucket := {}
+		if raw_keys is Array:
+			for k in (raw_keys as Array):
+				var ks := str(k).strip_edges()
+				if ks != "":
+					bucket[ks] = true
+		elif raw_keys is Dictionary:
+			for k in (raw_keys as Dictionary):
+				if bool((raw_keys as Dictionary)[k]):
+					var ks := str(k).strip_edges()
+					if ks != "":
+						bucket[ks] = true
+		if not bucket.is_empty():
+			out[pid] = bucket
+	if _disabled_by_prefix(out, ICON_PREFIX) != _disabled_by_prefix(disabled, ICON_PREFIX):
+		icons_version += 1
+	if _disabled_by_prefix(out, SOUND_PREFIX) != _disabled_by_prefix(disabled, SOUND_PREFIX):
+		sounds_version += 1
+	if _disabled_by_prefix(out, TILE_PREFIX) != _disabled_by_prefix(disabled, TILE_PREFIX):
+		tiles_version += 1
+	if _disabled_by_prefix(out, DECOR_PREFIX) != _disabled_by_prefix(disabled, DECOR_PREFIX):
+		decor_version += 1
+	if out != disabled:
+		version += 1
+	disabled = out
 
 
 ## Key in `pbr_models` for one entity family or item inside `pack_id`.
@@ -1448,11 +1555,14 @@ static func model_count() -> int:
 ## first pack in use with one (those that go by the order, then those that fill in); "" for none,
 ## Factorio's own then. Safe on a worker (active() and choices are replaced, never changed).
 static func icon_file(kind: String, name: String) -> String:
+	if not icons_on:
+		return ""
 	var key := name.to_lower()
+	var dkey := ICON_PREFIX + key
 	var c := choices
 	if not c.is_empty():
-		var id := str(c.get(ICON_PREFIX + key, ""))
-		if id != "":
+		var id := str(c.get(dkey, ""))
+		if id != "" and not is_item_disabled(id, dkey):
 			if canonical_id(id) == FACTORIO_ID and factorio_on():
 				return ""  # Factorio's own, chosen
 			var chosen := icon_in(pack(id), kind, key)
@@ -1462,6 +1572,8 @@ static func icon_file(kind: String, name: String) -> String:
 	for replacing in [true, false]:
 		for p: Dictionary in act:
 			if bool(p["replaces"]) == replacing:
+				if is_item_disabled(str(p["id"]), dkey):
+					continue
 				if p["id"] == FACTORIO_ID:
 					if factorio_usable():
 						return ""  # Factorio above the rest: the install's own icon
@@ -1514,8 +1626,9 @@ static func icon_names(p: Dictionary) -> Array:
 
 ## The pack chosen for icon `name`, "" for the order's; only a pack in use counts.
 static func icon_choice(name: String) -> String:
-	var id := str(choices.get(ICON_PREFIX + name.to_lower(), ""))
-	return id if id != "" and not pack(id).is_empty() else ""
+	var dkey := ICON_PREFIX + name.to_lower()
+	var id := str(choices.get(dkey, ""))
+	return id if id != "" and not pack(id).is_empty() and not is_item_disabled(id, dkey) else ""
 
 
 ## An icon file as a square picture (the middle square of one that isn't), or null.
@@ -1710,10 +1823,11 @@ static func tile_source(tile_name: String, past_factorio := false) -> Dictionary
 	if not tiles_on:
 		return {}
 	var key := tile_name.to_lower()
+	var dkey := TILE_PREFIX + key
 	var c := choices
 	if not c.is_empty():
-		var id := str(c.get(TILE_PREFIX + key, ""))
-		if id != "":
+		var id := str(c.get(dkey, ""))
+		if id != "" and not is_item_disabled(id, dkey):
 			if canonical_id(id) == FACTORIO_ID and not pack(id).is_empty():
 				return {}
 			var chosen_p := pack(id)
@@ -1725,6 +1839,8 @@ static func tile_source(tile_name: String, past_factorio := false) -> Dictionary
 	for replacing in [true, false]:
 		for p: Dictionary in act:
 			if bool(p["replaces"]) == replacing:
+				if is_item_disabled(str(p["id"]), dkey):
+					continue
 				if p["id"] == FACTORIO_ID:
 					if not past_factorio and factorio_usable():
 						return {}
@@ -1774,8 +1890,9 @@ static func tile_names(p: Dictionary) -> Array:
 
 ## The pack chosen for tile `tile_name`, "" for the order's; only a pack in use counts.
 static func tile_choice(tile_name: String) -> String:
-	var id := str(choices.get(TILE_PREFIX + tile_name.to_lower(), ""))
-	return id if id != "" and not pack(id).is_empty() else ""
+	var dkey := TILE_PREFIX + tile_name.to_lower()
+	var id := str(choices.get(dkey, ""))
+	return id if id != "" and not pack(id).is_empty() and not is_item_disabled(id, dkey) else ""
 
 
 ## Packs' decoratives and 3D grass on or off (Settings > Graphics' "Decoratives from model packs";
@@ -1792,6 +1909,14 @@ static func set_decor_models_on(on: bool) -> void:
 	if on != decor_models_on:
 		decor_models_on = on
 		decor_version += 1
+
+
+## Packs' UI icons on or off (Settings > Interface's "Custom item icons from model packs";
+## --pack-icons=off wins for the run). item_icons.gd and factorio_ui.gd reload when it changes.
+static func set_icons_on(on: bool) -> void:
+	if on != icons_on:
+		icons_on = on
+		icons_version += 1
 
 
 static func is_decor_model(path: String) -> bool:
@@ -1860,10 +1985,11 @@ static func decor_source(decor_name: String, past_factorio := false) -> Dictiona
 	if not decor_on:
 		return {}
 	var key := decor_name.to_lower()
+	var dkey := DECOR_PREFIX + key
 	var c := choices
 	if not c.is_empty():
-		var id := str(c.get(DECOR_PREFIX + key, ""))
-		if id != "":
+		var id := str(c.get(dkey, ""))
+		if id != "" and not is_item_disabled(id, dkey):
 			if canonical_id(id) == FACTORIO_ID and not pack(id).is_empty():
 				return {}
 			var chosen_p := pack(id)
@@ -1874,6 +2000,8 @@ static func decor_source(decor_name: String, past_factorio := false) -> Dictiona
 	for replacing in [true, false]:
 		for p: Dictionary in act:
 			if bool(p["replaces"]) == replacing:
+				if is_item_disabled(str(p["id"]), dkey):
+					continue
 				if p["id"] == FACTORIO_ID:
 					if not past_factorio and factorio_usable():
 						return {}
@@ -1914,8 +2042,9 @@ static func decor_names(p: Dictionary) -> Array:
 
 ## The pack chosen for decorative `decor_name`, "" for the order's; only a pack in use counts.
 static func decor_choice(decor_name: String) -> String:
-	var id := str(choices.get(DECOR_PREFIX + decor_name.to_lower(), ""))
-	return id if id != "" and not pack(id).is_empty() else ""
+	var dkey := DECOR_PREFIX + decor_name.to_lower()
+	var id := str(choices.get(dkey, ""))
+	return id if id != "" and not pack(id).is_empty() and not is_item_disabled(id, dkey) else ""
 
 
 ## Whether any active pack provides usable decoratives or decorative hide overrides when decor_on is true.
@@ -1967,6 +2096,15 @@ static func arg_on(flag: String) -> bool:
 	return not Switches.has(flag + "=off")
 
 
+## Effective `--pack-icons` check combined with Settings > Interface > Custom item icons.
+static func icons_wanted(setting_on: bool) -> bool:
+	if Switches.has("--pack-icons=off"):
+		return false
+	if Switches.has("--pack-icons=on"):
+		return true
+	return setting_on
+
+
 ## The file of item `name`'s model (items on belts, the ground, inserter hands): the pack chosen for
 ## it (item_choice) if it has one, else the highest pack in use that goes by the order, else the
 ## first that fills in; "" when no pack has one or the Factorio pack comes first (its icon card).
@@ -1987,8 +2125,9 @@ static func item_variant_count(name: String) -> int:
 ## first `path`)}, {} for none; path "" (and no variants) with the Factorio pack when its icon card wins.
 static func item_source(name: String) -> Dictionary:
 	var key := name.to_lower()
+	var dkey := ITEM_PREFIX + key
 	var chosen := item_choice(key)
-	if chosen != "":
+	if chosen != "" and not is_item_disabled(chosen, dkey):
 		var p := pack(chosen)
 		if p["id"] == FACTORIO_ID and factorio_usable():
 			return {"path": "", "pack": p}
@@ -1998,6 +2137,8 @@ static func item_source(name: String) -> Dictionary:
 	for replacing in [true, false]:
 		for p: Dictionary in active():
 			if bool(p["replaces"]) == replacing:
+				if is_item_disabled(str(p["id"]), dkey):
+					continue
 				if p["id"] == FACTORIO_ID:
 					if factorio_usable():
 						return {"path": "", "pack": p}  # Factorio above the rest: the item's icon card
@@ -2023,8 +2164,9 @@ static func item_choice(name: String) -> String:
 	var c := choices
 	if c.is_empty():
 		return ""
-	var id := str(c.get(ITEM_PREFIX + name.to_lower(), ""))
-	return id if id != "" and not pack(id).is_empty() else ""
+	var dkey := ITEM_PREFIX + name.to_lower()
+	var id := str(c.get(dkey, ""))
+	return id if id != "" and not pack(id).is_empty() and not is_item_disabled(id, dkey) else ""
 
 
 ## A pack's item models, sorted by name, an item's variants (variants_in: `sulfur-1`, `sulfur-2`) one
@@ -2466,6 +2608,13 @@ static func _touch_used(name: String) -> void:
 	if f != null:
 		f.store_string(str(int(Time.get_unix_time_from_system())))
 		f.close()
+
+
+static func _cache_root_arg() -> String:
+	for a: String in Switches.args():
+		if a.begins_with("--pack-cache=") and a.length() > "--pack-cache=".length():
+			return a.trim_prefix("--pack-cache=").replace("\\", "/")
+	return "user://model-packs"
 
 
 static func _keep_days() -> int:
@@ -2993,7 +3142,7 @@ static func _parse_info(text: String) -> Dictionary:
 	# "icon": the model shown for the pack in the Model packs window (else pack.png, else its first);
 	# "credit": the one line over the Model packs window's preview ("© Vasillo · used with permission"), as it is;
 	# "icon_image": a picture shown instead, a file in the pack or "factorio:<path in the install>".
-	for key in ["name", "short_name", "version", "author", "description", "icon", "icon_image", "credit"]:
+	for key in ["name", "short_name", "version", "author", "description", "icon", "icon_image", "credit", "look"]:
 		if data.has(key) and data[key] != null:
 			out[key] = str(data[key])
 	# "ore_scatter": false, a pack's numbered ore models left alone (model_library.gd ore_rocks).

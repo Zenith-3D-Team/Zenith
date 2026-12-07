@@ -17,6 +17,8 @@ const TerrainTextures := preload("res://scripts/world/terrain_textures.gd")
 const Decoratives := preload("res://scripts/world/decoratives.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 const Tones := preload("res://tests/sound_fixtures.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
+const UiSkins := preload("res://scripts/ui/factorio/ui_skins.gd")
 
 var fails := 0
 
@@ -33,6 +35,7 @@ func _initialize() -> void:
 	_builtin()
 	_packs()
 	_cache_keep()
+	_models_dir()
 	_choices()
 	_default_choices()
 	_bundled()
@@ -51,7 +54,9 @@ func _initialize() -> void:
 	_factorio()
 	_copies()
 	_builtin_copies()
+	_interface_defaults_and_disabled()
 	ModelPacks.set_choices({})
+	ModelPacks.set_disabled({})
 	ModelPacks.configure("", [], [])
 	print("MODEL PACKS FAILS: %d" % fails)
 	TestEnv.clean()
@@ -278,6 +283,48 @@ func _cache_keep() -> void:
 ## M7: Zenith's own models are three built-in packs (res://assets/models/packs/), and the Factorio
 ## pack (the install's pictures): under the models folder's in their default order, Factorio last;
 ## Placeholders moves and switches off as any pack.
+## --models-dir=<dir> is the models folder for the run (a worktree's tests use the main checkout's, tools/
+## test_profile.py); --pack-cache=<dir> moves the unpacked copies, so a second run with a fresh user folder
+## finds the first one's copy and unpacks nothing.
+func _models_dir() -> void:
+	var switches := preload("res://scripts/switches.gd")
+	var kept := switches.args()
+	var dir := ProjectSettings.globalize_path("user://models-dir-test/models")
+	var shared := ProjectSettings.globalize_path("user://models-dir-test/shared-cache")
+	switches.set_test_args(PackedStringArray([]))
+	check(ModelLibrary.custom_models_dir() == load("res://scripts/menu/paths.gd").repo_dir().path_join("models"),
+		"without --models-dir: the checkout's models folder (%s)" % ModelLibrary.custom_models_dir())
+	check(ModelPacks._cache_root_arg() == "user://model-packs", "without --pack-cache: user://model-packs")
+	switches.set_test_args(PackedStringArray(["--models-dir=" + dir.replace("/", "\\") + "\\", "--pack-cache=" + shared]))
+	check(ModelLibrary.custom_models_dir() == dir, "--models-dir=<dir> is the models folder, backslashes and a trailing slash taken: %s" % ModelLibrary.custom_models_dir())
+	check(ModelPacks._cache_root_arg() == shared, "--pack-cache=<dir> is where zips unpack: %s" % ModelPacks._cache_root_arg())
+	switches.set_test_args(kept)
+	var chest := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path("res://assets/models/packs/wube3dp/wooden-chest.glb"))
+	DirAccess.make_dir_recursive_absolute(dir)
+	_zip(dir.path_join("Zenith.zip"), {"Zenith/wooden-chest.glb": chest})
+	var saved_root := ModelPacks.cache_root
+	ModelPacks.cache_root = shared
+	ModelPacks.configure(dir, [], [])
+	ModelPacks.wait()
+	var p := _pack(ModelPacks.packs, "zip:Zenith.zip")
+	var cache := str(p.get("cache", ""))
+	check(cache.begins_with(shared) and FileAccess.file_exists(cache.path_join("Zenith/wooden-chest.glb")),
+		"the first run unpacks into the shared cache: %s" % cache)
+	_write(cache.path_join("first-run.txt"), "1".to_utf8_buffer())
+	# A second run: a fresh user folder, the same models folder and shared cache.
+	ModelPacks.configure("", [], [])
+	ModelPacks.configure(dir, [], [])
+	var again := _pack(ModelPacks.packs, "zip:Zenith.zip")
+	check(not bool(again.get("unpacking", true)) and ModelPacks.is_ready(),
+		"a second run with the same --pack-cache unpacks nothing (ready at once)")
+	ModelPacks.wait()
+	check(FileAccess.file_exists(cache.path_join("first-run.txt")) and str(again.get("cache", "")) == cache,
+		"and uses the first run's copy as it is")
+	ModelPacks.cache_root = saved_root
+	ModelPacks.configure("", [], [])
+	_remove_tree(ProjectSettings.globalize_path("user://models-dir-test"))
+
+
 func _builtin() -> void:
 	var found := ModelPacks.builtin_packs()
 	var by_id := {}
@@ -2186,3 +2233,79 @@ func _test_shading_models(dir: String) -> void:
 		and not mix2_off["stone-furnace"] and mix2_off["stone-wall"] and mix2_off["coal"] and not mix2_off["steel-furnace"]
 		and mix_model_wins,
 		"pack toggle: pack.json's shading_models entries win over the pack-level PBR toggle (it only moves the pack default), a per-model override over both: %s %s %s %s" % [mix_off, mix2_on, mix_on, mix2_off])
+
+
+func _interface_defaults_and_disabled() -> void:
+	check(str(Settings.DEFAULTS["interface"]["ui_skin"]) == "factorio"
+		and Settings.DEFAULTS["interface"]["pack_icons"] == true
+		and not ModelPacks.icons_wanted(false)
+		and ModelPacks.icons_wanted(true)
+		and UiSkins.resolve(str(Settings.DEFAULTS["interface"]["ui_skin"]), "cozy/cozy", "cozy") == "factorio",
+		"interface UI skin defaults to factorio and pack_icons to on (pack icons as before 0.3.2's switch)")
+
+	var dir := ProjectSettings.globalize_path("user://models-disabled-test")
+	_remove_tree(dir)
+	var cube := _pictured_glb()
+	var coal := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path("res://assets/models/items/coal.glb"))
+	var red_png := _png(8, 8, Color.RED)
+	var blue_png := _png(8, 8, Color.BLUE)
+	_write(dir.path_join("PackA/pack.json"), JSON.stringify({"name": "Pack A"}).to_utf8_buffer())
+	_write(dir.path_join("PackA/stone-furnace.glb"), cube)
+	_write(dir.path_join("PackA/steel-furnace.glb"), cube)
+	_write(dir.path_join("PackA/items/iron-plate.glb"), coal)
+	_write(dir.path_join("PackA/icons/iron-plate.png"), red_png)
+	_write(dir.path_join("PackA/tiles/grass-1.png"), red_png)
+	_write(dir.path_join("PackA/decoratives/green-hairy-grass.png"), red_png)
+	_write(dir.path_join("PackB/pack.json"), JSON.stringify({"name": "Pack B"}).to_utf8_buffer())
+	_write(dir.path_join("PackB/stone-furnace.glb"), cube)
+	_write(dir.path_join("PackB/steel-furnace.glb"), cube)
+	_write(dir.path_join("PackB/items/iron-plate.glb"), coal)
+	_write(dir.path_join("PackB/icons/iron-plate.png"), blue_png)
+	_write(dir.path_join("PackB/tiles/grass-1.png"), blue_png)
+	_write(dir.path_join("PackB/decoratives/green-hairy-grass.png"), blue_png)
+
+	var was_icons := ModelPacks.icons_on
+	ModelPacks.set_icons_on(true)
+	ModelPacks.set_choices({})
+	ModelPacks.set_disabled({})
+	ModelPacks.configure(dir, ["dir:PackA", "dir:PackB"], [])
+	ModelPacks.wait()
+
+	check(ModelPacks.find("stone-furnace", true).contains("PackA/")
+		and ModelPacks.item_model_path("iron-plate").contains("PackA/")
+		and ModelPacks.icon_file("item", "iron-plate").contains("PackA/")
+		and ModelPacks.tile_file("grass-1").contains("PackA/")
+		and ModelPacks.decor_files("green-hairy-grass")[0].contains("PackA/"),
+		"before disabling, PackA wins across models, items, icons, tiles, and decoratives")
+
+	Settings.set_value("model_packs", "disabled", {
+		"dir:PackA": [
+			"stone-furnace",
+			ModelPacks.ITEM_PREFIX + "iron-plate",
+			ModelPacks.ICON_PREFIX + "iron-plate",
+			ModelPacks.TILE_PREFIX + "grass-1",
+			ModelPacks.DECOR_PREFIX + "green-hairy-grass",
+		],
+	})
+	ModelLibrary.apply_choices([])
+	check(ModelPacks.find("stone-furnace", true).contains("PackB/")
+		and ModelPacks.find("steel-furnace", true).contains("PackA/")
+		and ModelPacks.item_model_path("iron-plate").contains("PackB/")
+		and ModelPacks.icon_file("item", "iron-plate").contains("PackB/")
+		and ModelPacks.tile_file("grass-1").contains("PackB/")
+		and ModelPacks.decor_files("green-hairy-grass")[0].contains("PackB/")
+		and ModelPacks.disabled_count() == 5,
+		"disabling individual entries via Settings + ModelLibrary falls through cleanly to PackB while leaving untouched items active")
+
+	Settings.set_value("model_packs", "disabled", {})
+	ModelLibrary.apply_choices([])
+	check(ModelPacks.find("stone-furnace", true).contains("PackA/")
+		and ModelPacks.disabled_count() == 0,
+		"clearing Settings disabled restores PackA cleanly")
+
+	Settings.set_value("model_packs", "choices", {})
+	ModelPacks.set_disabled({})
+	ModelPacks.set_choices({})
+	ModelPacks.set_icons_on(was_icons)
+	ModelPacks.configure("", [], [])
+	_remove_tree(dir)

@@ -362,10 +362,12 @@ func _setting_row(grid: GridContainer, api, def: Dictionary) -> void:
 				reset.disabled = api.settings.is_default(sid)
 			var on_num_drag := func(_changed: bool) -> void: on_num_commit.call(s.value)
 			s.drag_ended.connect(on_num_drag)
+			var max_lbl := str(def.get("max_label", ""))
 			var val_ed := SettingsWindow.make_slider_value_editor(s, num_fmt, on_num_commit, {
 				"name": "value",
 				"display_scale": d_scale,
-				"min_width": Kit.px(90),
+				"allow_all": max_lbl.to_lower() in ["all", "unlimited", "render distance"],
+				"min_width": Kit.px(118 if max_lbl.length() > 6 else 90),
 			})
 			row.add_child(s)
 			row.add_child(val_ed["box"])

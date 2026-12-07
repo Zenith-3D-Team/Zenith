@@ -14,7 +14,7 @@ extends RefCounted
 ## contrast and saturation, the tooltip delay).
 
 ## Factorio's "section/key" -> [Zenith's section, key, kind]. Kinds: "volume" (0 to 1), "bool",
-## "minutes" (an int, 0: never).
+## "minutes" (an int, 0: never), "wagons" (an int, 0 to train_vis.gd MAX_LENGTH).
 const MAP := {
 	"sound/master-volume": ["sound", "master", "volume"],
 	"sound/game-effects-volume": ["sound", "effects", "volume"],
@@ -40,9 +40,20 @@ const MAP := {
 	"interface/show-minimap": ["map", "minimap", "bool"],
 	"interface/show-fluid-segment-visualization": ["interface", "fluid_vis", "bool"],
 	"interface/show-fluid-segment-visualization-when-selected": ["interface", "fluid_vis_selected", "bool"],
+	"interface/show-turret-radius-when-blueprinting": ["interface", "turret_radius", "bool"],
+	"interface/show-rail-block-visualization": ["interface", "rail_block_vis", "bool"],
+	"interface/train-visualization-length": ["interface", "train_vis_length", "wagons"],
+	"interface/zoom-towards-cursor": ["interface", "zoom_to_cursor", "bool"],
+	"interface/enable-recipe-notifications": ["interface", "recipe_notifications", "bool"],
+	"interface/show-mod-owners-in-tooltips": ["interface", "mod_owners", "bool"],
+	"interface/pick-ghost-cursor": ["interface", "pick_ghost_cursor", "bool"],
+	"interface/show-total-raw-in-recipe-tooltips": ["interface", "show_total_raw", "bool"],
+	"interface/show-missing-logistic-network-icon": ["interface", "missing_network_icon", "bool"],
 	"other/autosave-interval": ["factorio", "autosave_interval", "minutes"],
 }
 
+## The most stocks "Train visualization length" draws (train_vis.gd MAX_LENGTH).
+const WAGONS_MAX := 12
 ## Zenith's UI scale choices (settings_window.gd); Factorio's custom scale goes to the nearest.
 const UI_SCALES := ["0.75", "1.0", "1.25", "1.5", "1.75", "2.0"]
 ## Factorio's colour filters, by the names Zenith's color_filter.gd uses too.
@@ -82,6 +93,10 @@ static func values_from(text: String) -> Dictionary:
 				if not raw.is_valid_int():
 					continue
 				value = maxi(0, raw.to_int())
+			"wagons":
+				if not raw.is_valid_int():
+					continue
+				value = clampi(raw.to_int(), 0, WAGONS_MAX)
 		_put(out, to[0], to[1], value)
 	# Factorio's "Show all smoke" and "Show particles" are Zenith's one effects switch.
 	if lines.get("graphics/show-smoke", "") == "false" or lines.get("graphics/show-particles", "") == "false":
@@ -99,6 +114,11 @@ static func values_from(text: String) -> Dictionary:
 	var locale: String = lines.get("general/locale", "")
 	if locale != "" and locale != "auto":
 		_put(out, "general", "locale", locale)
+	for mode_key in ["input/vehicle-driving-mode", "input/vehicle-driving-mode-keyboard", "interface/vehicle-driving-mode"]:
+		var mode: String = str(lines.get(mode_key, "")).to_lower()
+		if mode == "heading" or mode == "steering":
+			_put(out, "interface", "vehicle_driving_mode", mode)
+			break
 	return out
 
 

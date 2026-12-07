@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Menu, servers and saves</title>
+<meta name="zenith-doc" content="group=Start-up &amp; content; order=4; summary=How the main menu makes a map, starts a headless Factorio with the bridge mod, joins it, or joins your own game, another PC or a relay.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}svg .m{fill:var(--muted)}svg .hl{stroke:var(--accent);stroke-width:2}
+.fig svg.wide{min-width:640px}
+.controls button,.controls select,.controls input{min-height:34px;font:inherit}.controls button.on{border-color:var(--accent);background:var(--code)}
+.controls input[type=search],.controls input[type=text]{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;flex:1 1 200px;min-width:0}
+.controls input[type=range]{flex:1 1 180px;min-width:0}
+.panel{background:var(--code);border-radius:6px;padding:8px 12px;margin:8px 0;font-size:14px}
+.bar{height:14px;background:var(--code);border:1px solid var(--line);border-radius:7px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent2);width:0}
+.steps{list-style:none;margin:8px 0;padding:0}.steps li{max-width:none}.steps button{display:block;width:100%;text-align:left;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;margin:3px 0;min-height:34px;font:inherit;cursor:pointer}.steps button.cur{border-color:var(--accent);background:var(--code)}.steps button.skip{opacity:.45}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:700px){.grid2{grid-template-columns:1fr}}
+.sw{display:inline-block;width:14px;height:14px;border-radius:3px;border:1px solid var(--line);vertical-align:-2px;margin-right:4px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Menu, servers and saves</h1>
+<p class="lead">The main menu is the front door: it makes or loads a map, starts a hidden Factorio server with Zenith's bridge mod, and joins it. It can also join a Factorio you started yourself, here or on another PC.</p>
+
+<h2>What it does and why</h2>
+<p>Zenith does not simulate the factory; Factorio does. So "starting a game" means starting Factorio 2.1 as a <em>headless server</em> (no window) with the bridge mod linked in, then pointing the 3D client at it. <code>client/scripts/menu/front_end.gd</code> is the menu. <code>map_generator_window.gd</code> and <code>map_gen.gd</code> hold Factorio's map generator screen (presets, resources, enemies, planets). <code>server_launcher.gd</code> makes the map (<code>factorio --create</code>), starts the server, watches its log and stops it. <code>saves.gd</code> lists the saves.</p>
+<p>The menu runs over a live 3D scene recorded from a Space Age factory (<code>client/data/menu_world.json</code>). Nothing is sent anywhere by the menu except the optional update check described below.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg class="wide" viewBox="0 0 960 330" role="img" aria-label="Menu, server, relay and bridge">
+<rect class="box" x="10" y="20" width="200" height="86" rx="6"/><text x="20" y="42">front_end.gd (menu)</text><text x="20" y="60" class="m">New / Load / Continue / Host</text><text x="20" y="76" class="m">Hybrid / Connect to address</text><text x="20" y="92" class="m">map_gen.gd, saves.gd</text>
+<rect class="box" x="270" y="20" width="200" height="86" rx="6"/><text x="280" y="42">server_launcher.gd</text><text x="280" y="60" class="m">factorio --create, --start-server</text><text x="280" y="76" class="m">ports, mod link, watchdog</text><text x="280" y="92" class="m">RCON: /server-save, /quit</text>
+<rect class="box" x="530" y="20" width="200" height="86" rx="6"/><text x="540" y="42">Headless Factorio 2.1</text><text x="540" y="60" class="m">server/data (own folder)</text><text x="540" y="76" class="m">mods/factorio-3d-bridge</text><text x="540" y="92" class="m">(a link to mod/...)</text>
+<rect class="box" x="750" y="20" width="200" height="86" rx="6"/><text x="760" y="42">Your own Factorio</text><text x="760" y="60" class="m">window, single-player</text><text x="760" y="76" class="m">--enable-lua-udp 34200</text><text x="760" y="92" class="m">(hybrid mode)</text>
+<path class="a" d="M210 63H270"/><path class="a" d="M470 63H530"/>
+<rect class="box" x="10" y="190" width="200" height="86" rx="6"/><text x="20" y="212">Bridge (autoload)</text><text x="20" y="230" class="m">client/scripts/net/bridge.gd</text><text x="20" y="246" class="m">hello every 1 s</text><text x="20" y="262" class="m">welcome, then the world</text>
+<rect class="box" x="400" y="190" width="200" height="86" rx="6"/><text x="410" y="212">server/relay.py</text><text x="410" y="230" class="m">TCP 34200 on the LAN</text><text x="410" y="246" class="m">to local UDP, one socket</text><text x="410" y="262" class="m">per client</text>
+<path class="a" d="M110 106V190"/><text x="116" y="150" class="m">Bridge.connect_to</text>
+<path class="a" d="M630 106V150H210V220" /><text x="330" y="144" class="m">localhost UDP (menu server: 34500 and up)</text>
+<path class="a" d="M850 106V240H600"/><text x="650" y="234" class="m">UDP 34200</text>
+<text x="620" y="300" class="m">Another PC: the client's TCP goes to this relay,</text><text x="620" y="316" class="m">which talks UDP to Factorio beside it.</text>
+</svg><figcaption>The client talks to the bridge mod over UDP on the server's own PC. A server on another PC is reached through the relay (TCP).</figcaption></figure>
+
+<h2>Try it: from the button to the first frame</h2>
+<p>Pick a way to start. Each step is a real stage in <code>front_end.gd</code> / <code>server_launcher.gd</code>; steps that mode skips are dimmed. The bar shows the progress value the code sets at that step.</p>
+<div class="fig">
+<div class="controls" id="modes" role="group" aria-label="Start mode"></div>
+<ol class="steps" id="steps"></ol>
+<div class="controls"><button id="prev">Back</button><button id="next">Next</button><button id="play">Play</button><span id="count" class="tag"></span></div>
+<div class="bar"><i id="barfill"></i></div>
+<div class="panel" id="detail"></div>
+</div>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>One server per menu game.</strong> The menu gives the server its own data folder (<code>server/data</code>: <code>config.ini</code>, logs, <code>mods</code>, the RCON password file) and links <code>mod/factorio-3d-bridge</code> into its <code>mods</code> on every start, so edits to the mod apply on the next start.</li>
+<li><strong>A stray copy is moved aside, not deleted.</strong> If a plain folder (a copy) sits where the link should be, it goes to <code>server/data/mods-replaced/factorio-3d-bridge-&lt;n&gt;</code> and the link is made (<code>--server-mod-copy=keep</code> keeps and runs the copy). The reason: an old copy once ran an old bridge on the owner's server (see <code>docs/RUNNING.md</code>).</li>
+<li><strong>Four free ports are picked</strong> from 34500 up (Settings &gt; Factorio tab, <code>--port-base=</code>): the bridge's UDP port, the game port, the RCON port (TCP) and the client's own UDP port. Servers started by hand keep 34197 / 34198 / 34200.</li>
+<li><strong>Progress comes from the server's log:</strong> "Loading map", then the state change to InGame. Saving and stopping go through RCON (<code>/server-save</code>, <code>/quit</code>). A small hidden watchdog process stops the server if the client dies.</li>
+<li><strong>The client keeps asking.</strong> After the server is up, the client sends <code>hello</code> every second until the bridge answers <code>welcome</code> (prototypes first, then chunks). A server that is paused never runs the bridge, so it never answers; the error says to set <code>auto_pause</code> false.</li>
+<li><strong>Hosting for friends:</strong> Multiplayer &gt; Host binds the game port (default 34197) on all addresses so ordinary Factorio clients can join; RCON and the bridge's UDP stay on 127.0.0.1.</li>
+<li><strong>Swapping windows:</strong> <code>game_swap.gd</code> (Ctrl+F9) brings Factorio's own window up on the same running world and back; nothing reloads.</li>
+</ul>
+
+<h3>Update check</h3>
+<p><code>update_check.gd</code>: one request to the public "latest release" page of Zenith's own repository, and only when you press "Check for updates" or have switched "Auto check on open" on (at most once every 6 hours). It sends no id and no query; it downloads and installs nothing, the popup only opens the releases page in your browser. The auto check is off by default (<code>update_check</code> setting false). A development build and a headless run have no button.</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>What it does</th></tr>
+<tr><td><code>--port-base=&lt;port&gt;</code></td><td>34500</td><td>First port tried for menu-launched servers.</td></tr>
+<tr><td><code>--server-mod-copy=keep</code></td><td>move aside</td><td>Keep and run a plain copy of the bridge in the server's mods folder.</td></tr>
+<tr><td><code>--load-mods=save</code></td><td>merge the Mods window</td><td>Load a save with only the save's own mods.</td></tr>
+<tr><td><code>--saves-dir=</code> / <code>--server-data=</code></td><td>default folders</td><td>Keep saves and the server's data folder apart (tests).</td></tr>
+<tr><td><code>--create-console=off</code></td><td>on</td><td>A failed map creation is not run a second time to read its error.</td></tr>
+<tr><td><code>--update-check=off|test</code></td><td>button shown</td><td><code>off</code>: no button, no request. <code>test</code>: made-up newer version, no request.</td></tr>
+<tr><td><code>--no-menu</code>, <code>--factorio-port=</code>, <code>--factorio-host=</code></td><td>menu on</td><td>Skip the menu and connect straight to a bridge.</td></tr>
+<tr><td><code>--menu-launch=&lt;save&gt;</code>, <code>--menu-new=</code>, <code>--menu-host=</code>, <code>--menu-connect=</code></td><td>-</td><td>Run the menu's own flow for tests and screenshots.</td></tr>
+<tr><td><code>--boot-screen=off</code></td><td>on</td><td>Skip the start-up shader screen (see the page Start-up).</td></tr>
+</table></div>
+<h3>Key numbers (constants in the code)</h3>
+<div class="tablewrap"><table>
+<tr><th>What</th><th>Value</th><th>Where</th></tr>
+<tr><td>Port base for menu servers</td><td>34500</td><td><code>PORT_BASE</code>, <code>server_launcher.gd</code></td></tr>
+<tr><td>Map creation / server start / quit time limits</td><td>300 s / 180 s / 30 s</td><td><code>CREATE_TIMEOUT_MSEC</code>, <code>START_TIMEOUT_MSEC</code>, <code>QUIT_TIMEOUT_MSEC</code></td></tr>
+<tr><td>Wait for the bridge to answer</td><td>30 s</td><td><code>CONNECT_TIMEOUT_MSEC</code>, <code>front_end.gd</code></td></tr>
+<tr><td>Chunks wanted before play / grace / warm-up grace</td><td>9 / 6 s / 25 s</td><td><code>READY_CHUNKS</code>, <code>READY_GRACE_MSEC</code>, <code>WARM_GRACE_MSEC</code></td></tr>
+<tr><td>Hello interval</td><td>1.0 s</td><td><code>HELLO_INTERVAL</code>, <code>bridge.gd</code></td></tr>
+<tr><td>Other Zenith clients on one server</td><td>up to 8, UDP 34202-34208</td><td><code>docs/RUNNING.md</code></td></tr>
+<tr><td>Relay</td><td>TCP 34200, LAN addresses only by default, 8 clients</td><td><code>server/relay.py</code> (<code>--allow</code>, <code>--max-clients</code>)</td></tr>
+<tr><td>Update check interval / timeout</td><td>6 h / 8 s</td><td><code>INTERVAL_SEC</code>, <code>TIMEOUT_SEC</code></td></tr>
+</table></div>
+<div class="callout">The relay has no password. Never forward its TCP port to the public internet. It speaks TCP because the bridge's UDP datagrams (up to about 60 KB) fragment badly on a network.</div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Hybrid single-player (your own Factorio window) has had little play; it is the less battle-tested mode (<code>STATUS.md</code>).</li>
+<li>The dark menu after the boot screen's Skip (<code>--skip-menu=</code>) was headless-tested and not seen in a window.</li>
+<li>Menu-started servers: this page's step list was read from the code; this run did not start a server or the menu.</li>
+<li>A Zenith on another PC still needs its own Factorio install (for pictures and sounds) and copies of any mods in use.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/menu/front_end.gd</code>: menu pages, <code>_create_and_launch</code>, <code>_launch</code>, <code>_connect_address</code>, <code>_enter_game</code>, <code>_update_connecting</code>.</li>
+<li><code>client/scripts/menu/server_launcher.gd</code>: <code>create_map</code>, <code>start</code>, <code>pick_ports</code>, <code>link_bridge</code>, <code>_watch</code>.</li>
+<li><code>client/scripts/menu/map_gen.gd</code>, <code>map_generator_window.gd</code>: the map generator; <code>saves.gd</code>: save lists.</li>
+<li><code>client/scripts/menu/update_check.gd</code>, <code>game_swap.gd</code>, <code>rcon.gd</code>.</li>
+<li><code>server/run-server.ps1</code>, <code>server/run-headless.sh</code>, <code>server/relay.py</code>; <code>docs/RUNNING.md</code> (Start here, Headless Factorio, Server on another PC, Single-player), <code>docs/PROTOCOL.md</code>.</li>
+</ul>
+</main>
+<script>
+const MODES=[
+ {id:"new",name:"New game",note:"Single player > New game"},
+ {id:"load",name:"Load / Continue",note:"Load game or Continue"},
+ {id:"host",name:"Host",note:"Multiplayer > Host"},
+ {id:"hybrid",name:"Hybrid",note:"Single-player (hybrid)"},
+ {id:"connect",name:"Connect to address",note:"Multiplayer > Connect to address"}];
+const ALL=["new","load","host","hybrid","connect"],SRV=["new","load","host"];
+const STEPS=[
+ {t:"Create the map",m:["new"],f:0.02,w:"front_end.gd _create_and_launch, server_launcher.gd create_map",d:"The progress window opens at 2%. The menu runs factorio --create <save>.zip with the generator's settings (up to 300 s). If it fails, the window shows the error and the menu returns."},
+ {t:"Prepare the server's folder",m:SRV,f:0.05,w:"server_launcher.gd _prepare, link_bridge, _sync_mods",d:"Config in server/data, RCON password file, the bridge mod linked into server/data/mods (a stray plain copy is moved to mods-replaced). If the save uses mods, they are matched first (Sync mods with save keeps only the save's). Loading a save starts the bar at 5%; after a new map it carries on from where creating left it (30%)."},
+ {t:"Pick four free ports",m:SRV,f:0.3,w:"server_launcher.gd pick_ports",d:"From 34500 up: bridge UDP, game, RCON (TCP), client UDP. Hosting uses the chosen game port (default 34197) bound to all addresses; otherwise the game port is on 127.0.0.1."},
+ {t:"Start headless Factorio",m:SRV,f:0.3,w:"server_launcher.gd start, _watch",d:"--start-server <save> --enable-lua-udp <udp> --port <game> --bind --rcon-bind 127.0.0.1:<rcon> --rcon-password. A hidden watchdog stops the server if the client dies. The bar reads 'Starting server...'."},
+ {t:"Wait for the map to load",m:SRV,f:0.7,w:"server_launcher.gd start (log loop)",d:"Every 0.25 s the log is read. Before 'Loading map' the bar creeps from 30% to 40%; after it, 40% to 70%. The wait ends at 'changing state from(CreatingGame) to(InGame)' (limit 180 s). Then the RCON connection is opened (75%)."},
+ {t:"Point the client at the bridge",m:ALL,f:0.8,w:"front_end.gd _enter_game, _connect_address, Bridge.connect_to",d:"The 3D world is built (main.start_game) and Bridge.connect_to(host, port, listen) is called. Menu servers: 127.0.0.1 and the bridge UDP port. Hybrid: 127.0.0.1:34200 (you started Factorio with --enable-lua-udp 34200 and the mod). Connect: any host:port; a host that is not this PC goes through the relay (TCP)."},
+ {t:"Say hello until it answers",m:ALL,f:0.8,w:"front_end.gd _update_connecting, bridge.gd",d:"hello goes out every 1.0 s. After 30 s without an answer the menu shows why (no relay, no bridge behind the relay, or a paused server). A server on another PC needs its relay running and the firewall open on the local network."},
+ {t:"Receive the prototypes",m:ALL,f:0.85,w:"front_end.gd _update_connecting",d:"The welcome carries the game's prototypes. The bar reads 'Receiving prototypes...' until the client says the world is ready."},
+ {t:"Load the first chunks",m:ALL,f:0.92,w:"front_end.gd READY_CHUNKS, READY_GRACE_MSEC",d:"From 88% to 96% as chunks arrive. It moves on at 9 chunks, or after a 6 s grace."},
+ {t:"Prepare models and shaders",m:ALL,f:0.98,w:"front_end.gd WARM_GRACE_MSEC, main.join_left",d:"'Preparing models and shaders... (n left)': 96% to 100%, at most 25 s of grace (--join-warm=off skips this wait)."},
+ {t:"First frame of play",m:ALL,f:1,w:"front_end.gd (state PLAYING)",d:"The progress window is hidden, the state becomes PLAYING and game input is switched on. For a launched game a HUD message lists any Mods-window mods added or left out."}];
+let mode="new",cur=0,timer=null;
+const $=id=>document.getElementById(id);
+function applies(s){return s.m.indexOf(mode)>=0}
+function list(){return STEPS.filter(applies)}
+function render(){
+ const L=list();if(cur>=L.length)cur=L.length-1;
+ $("modes").innerHTML="";
+ MODES.forEach(m=>{const b=document.createElement("button");b.textContent=m.name;b.title=m.note;if(m.id===mode)b.className="on";b.onclick=()=>{mode=m.id;cur=0;stop();render()};$("modes").appendChild(b)});
+ $("steps").innerHTML="";
+ STEPS.forEach(s=>{const li=document.createElement("li");const b=document.createElement("button");const k=L.indexOf(s);
+  b.textContent=(k>=0?(k+1)+". ":"- ")+s.t+(k<0?" (skipped in this mode)":"");
+  if(k<0)b.className="skip";else if(k===cur)b.className="cur";
+  b.onclick=()=>{if(k>=0){cur=k;stop();render()}};li.appendChild(b);$("steps").appendChild(li)});
+ const s=L[cur];
+ $("barfill").style.width=(s.f*100)+"%";
+ $("count").textContent="step "+(cur+1)+" of "+L.length+", bar "+Math.round(s.f*100)+"%";
+ $("detail").innerHTML="";
+ const h=document.createElement("strong");h.textContent=s.t;$("detail").appendChild(h);
+ const p=document.createElement("div");p.textContent=s.d;$("detail").appendChild(p);
+ const w=document.createElement("div");w.className="tag";w.textContent=s.w;w.style.marginTop="6px";$("detail").appendChild(w);
+}
+function stop(){if(timer){clearInterval(timer);timer=null;$("play").textContent="Play"}}
+$("prev").onclick=()=>{stop();cur=Math.max(0,cur-1);render()};
+$("next").onclick=()=>{stop();cur=Math.min(list().length-1,cur+1);render()};
+$("play").onclick=()=>{if(timer){stop();return}$("play").textContent="Pause";if(cur>=list().length-1)cur=0;render();
+ timer=setInterval(()=>{if(cur>=list().length-1){stop();return}cur++;render();if(timer)$("play").textContent="Pause"},1600)};
+render();
+</script>
+</body></html>

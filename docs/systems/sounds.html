@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sounds</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=4; summary=Zenith plays Factorio's own sounds by Factorio's own rules, read from the player's install at run time.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}svg .mut{fill:var(--muted)}
+.fig svg.wide{min-width:700px}.fig canvas{width:100%}
+.controls button,.controls select,.controls input[type=search]{min-height:34px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
+.controls input[type=range]{min-width:160px;min-height:34px}.controls label{display:flex;gap:6px;align-items:center;min-height:34px}.controls input[type=checkbox]{width:20px;height:20px}
+.bar{height:16px;border-radius:3px;background:var(--accent2)}.bar.new{background:var(--ok)}.bar.old{background:var(--warn)}
+
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Sounds</h1>
+<p class="lead">Zenith plays Factorio's own sounds by Factorio's own rules, read from the player's install at run time.</p>
+
+<h2>What it does and why</h2>
+<p>No sound file of Factorio's is stored in the repo. At run time the client reads the install's prototype files (<code>core/prototypes/utility-sounds.lua</code>, <code>core/prototypes/style.lua</code>, the item and entity sound tables) with a light text scan (no Lua is run) and plays the right file at the right volume with Factorio's randomness, aggregation limits (at most so many of one sound start at once) and distance fade. A sound name the install does not have stays silent, and is said once in the log, rather than guessed.</p>
+<p>The sound work came in <strong>waves</strong>, each filling one area: W0 the table of Factorio's "utility sounds" by name; W1 GUI clicks by style; W2 the cursor, tools, wires and planners, and W2b refusals on every refused action; W3 world sounds (build, mine, rotate) by size class; W4 items and inventory; plus windows' open and close sounds.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg class="wide" viewBox="0 0 920 250" role="img" aria-label="Sound flow">
+<rect class="box" x="10" y="20" width="190" height="86" rx="6"/><text x="20" y="42">Factorio install</text><text x="20" y="60">prototype .lua files,</text><text x="20" y="76">read at run time;</text><text x="20" y="92">bridge sends eprops lists</text>
+<rect class="box" x="245" y="20" width="215" height="86" rx="6"/><text x="255" y="42">sound_bank.gd</text><text x="255" y="60">utility_sounds.gd, item_sounds.gd</text><text x="255" y="76">ui_sounds.gd (styles)</text><text x="255" y="92">world_sounds.gd, open_sounds.gd</text>
+<path class="a" d="M200 63H245"/>
+<rect class="box" x="505" y="0" width="205" height="60" rx="6"/><text x="515" y="22">Event sources</text><text x="515" y="40">action_sounds, UI windows,</text><text x="515" y="54">bridge msg rf, vsnd, del by</text>
+<rect class="box" x="505" y="80" width="205" height="60" rx="6"/><text x="515" y="102">sfx.gd (autoload)</text><text x="515" y="120">play_utility, play_ui, voice pool</text>
+<path class="a" d="M460 45L505 30M607 60V80"/>
+<rect class="box" x="755" y="0" width="155" height="60" rx="6"/><text x="765" y="22">Bus UI / Alerts</text><text x="765" y="40">flat sounds</text>
+<rect class="box" x="755" y="80" width="155" height="60" rx="6"/><text x="765" y="102">Effects, Walking,</text><text x="765" y="120">Weapons, Enemies...</text>
+<path class="a" d="M710 110L755 30M710 110H755"/>
+<text x="10" y="190" class="mut">Event sources ask by name; the table gives the file, volume and bus.</text>
+</svg><figcaption>Flat sounds (GUI, alerts) go to UI or Alerts; game effects are positional on their category's bus.</figcaption></figure>
+
+<h2>Try it: event to sound</h2>
+<p>Pick an event (or search) to see which Factorio sound name plays, on which bus, and by what rule. The rows are a hand-written summary of the code's comments (not a dump of the real table); every sound name in them was found in the code.</p>
+<figure class="fig">
+<div class="controls"><label>Search <input id="q" type="search" placeholder="e.g. build, click, refuse"></label>
+<label>Group <select id="g"><option value="">all</option><option>GUI</option><option>Action</option><option>World</option><option>Item</option></select></label></div>
+<div class="tablewrap"><table id="tb"><thead><tr><th>Event</th><th>Sound (utility name or source)</th><th>Bus</th><th>Rule</th></tr></thead><tbody></tbody></table></div>
+<figcaption id="cnt"></figcaption></figure>
+
+<h2>Try it: the size class of a building</h2>
+<p>World sounds follow Factorio's rule: the entity's area (tiles wide times tall) against four thresholds from the install's constants (the bridge's data stage sends them; the defaults below are the code's): under 1.5 small, under 6.5 medium, under 15 large, under 26 huge, else behemoth. So a 3x3 machine (area 9) plays <code>build_large</code>. A rotation uses at most the huge class. A blueprint stamp plays one sound by the bounding area of all its ghosts: under 50 small, under 200 medium, under 400 large, else huge.</p>
+<figure class="fig">
+<div class="controls"><label>Area (tiles) <input type="range" id="ar" min="1" max="100" value="9"></label>
+<label>Preset <select id="pr"><option value="">choose</option><option value="1">1x1 (belt, inserter)</option><option value="4">2x2 (furnace)</option><option value="9">3x3 (assembler)</option><option value="25">5x5 (lab-like)</option><option value="36">6x6</option><option value="81">9x9</option></select></label></div>
+<canvas id="cvs" width="760" height="110" aria-label="Size class"></canvas>
+<div id="ainfo"></div>
+<figcaption>Constants: <code>AREA_DEFAULT</code> [1.5, 6.5, 15, 26] and <code>BLUEPRINT_DEFAULT</code> [50, 200, 400] in <code>world_sounds.gd</code>. A prototype's own build, mined or rotated sound wins over the class.</figcaption></figure>
+
+<h2>How the pieces decide</h2>
+<ul>
+<li><strong>Utility table (W0):</strong> <code>utility_sounds.gd</code> reads both forms of the install's file: table keys (<code>name = ...</code>) and <code>add_utility_sound(...)</code> calls (89 names on 2.1.25, per <code>PROGRESS.md</code>). <code>Sfx.play_utility(name, pos)</code> plays GUI and alert sounds flat, game effects positional. A name may use <code>-</code> or <code>_</code>. Unknown names are silent.</li>
+<li><strong>Buses:</strong> the table's sound categories map to buses: gui-effect to UI, alert to Alerts, walking to Walking, enemy to Enemies, game-effect to Effects. Other buses: Weapons, Explosions, Environment, Ambient, Wind, Music.</li>
+<li><strong>GUI clicks (W1):</strong> <code>ui_sounds.gd</code> matches each control to a Factorio style (its <code>left_click_sound</code> in <code>style.lua</code>, through parent styles, else its type's default) and plays one sound per click, at the frame's end. An empty <code>{}</code> in the style means "no sound" (inventory and weapon slots). Right and middle clicks stay silent. Chat lines and players joining or leaving have console sounds.</li>
+<li><strong>Cursor, tools, wires (W2):</strong> <code>action_sounds.gd</code>: pipette, clear cursor, gun switch, undo/redo, quality and book cycling, Alt-mode, the selection tools' start and end sounds, wires.</li>
+<li><strong>Refusals (W2b):</strong> <code>cannot_build</code> plays for refused builds, out-of-reach actions and every other refused action (the bridge's <code>msg</code> with <code>rf</code> = 1, and the client's own refusals), at most once every 100 ms (<code>REFUSE_GAP_MS</code>), so a drag over many refused tiles gives one sound.</li>
+<li><strong>Building (W3):</strong> <code>world_sounds.gd</code> picks the size class (above) unless the prototype has its own build, mined or rotated sound (trees' <code>tree-mined</code>, plants, fish, ghosts). A destroyed building's remnants and the ghost its death leaves are silent; robots' <code>deconstruct_robot</code>; other players' mining plays their entity's sound; tiles laid or mined, raw fish, and vehicles' engine start/stop, brakes and no fuel (<code>vsnd</code>).</li>
+<li><strong>Items (W4):</strong> <code>item_sounds.gd</code> reads each item's inventory move, pick, drop, open and close sounds in all three prototype forms; armour slots, crafting finished (once, not intermediates or cancels), planner items spawned/deleted, F pickup, Z drop.</li>
+<li><strong>Windows:</strong> an entity's window plays its prototype's open and close sound (<code>open_sounds.gd</code>; the data stage lists them as <code>eprops</code> <code>os</code>/<code>cs</code>); a ghost plays the entity-ghost's own (<code>og</code>); an entity without one plays UtilitySounds <code>machine_gui_open</code>/<code>machine_gui_close</code> (<code>ou</code>). A refused open plays nothing.</li>
+<li><strong>Voices and limits:</strong> by default <code>sfx.gd</code> has a pool of 96 one-shot voices (<code>POOL_VOICES</code>), each category guaranteed a share (Walking 8, Effects 20, Weapons 28, Explosions 14, Enemies 14, Environment 12) and free to use idle voices beyond it; when full, the player's own sounds win, then Factorio's <code>priority</code>, then loudness. Machine and vehicle loops have their own count (Settings, "Machine sounds at once", 4 to 64; 32 in <code>fx_settings.gd</code>). <code>--sound-pool=old</code> goes back to 24 voices with per-category caps (Effects 10, Walking 3, Weapons 12 with the default combat limits, 6 without). A distance fade uses 40 tiles times each sound's own <code>audible_distance_modifier</code>.</li>
+</ul>
+
+<h2>Switches</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>What it does</th></tr>
+<tr><td><code>--ui-clicks=old|off</code></td><td>old: menus' own calls only, in-game windows and chat silent, Back is gui-back; off: no clicks.</td></tr>
+<tr><td><code>--action-sounds=off|build</code></td><td>off: cursor, tool and refusal sounds silent; build: the cursor and tool sounds stay, but only building and reach refusals sound.</td></tr>
+<tr><td><code>--build-sounds=old</code></td><td>World sounds as before the size-class work (three classes by the longest side, fixed volumes, no robot, tile, fish or vehicle sounds).</td></tr>
+<tr><td><code>--open-sounds=own|off</code></td><td>own: entities' own sounds only, none for one without; off: silent as before.</td></tr>
+<tr><td><code>--inv-move-sfx=off</code></td><td>Inventory move, pick up, drop and the W4 item sounds off; F pickup goes back to the UI bus.</td></tr>
+<tr><td><code>--sound-pool=old</code>, <code>--combat-sound-limit=old</code></td><td>The old 24-voice limits; the old combat limits.</td></tr>
+</table></div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>These sound waves are verified with headless and mod/mock tests only; per <code>STATUS.md</code> none has been heard in a window. One live check on Factorio 2.1: 129 of 129 entity open-sound paths match the game's.</li>
+<li>Refusals: the install has only one refusal sound (<code>cannot_build</code>), so every refused action sounds the same; confirmations, status and the bridge's own errors stay silent.</li>
+<li>Tile sounds: the size rule for tiles laid at once is inferred (the docs do not give it).</li>
+<li>Add-ons and model packs can replace or mute a sound kind (<code>Sfx.push_kind</code>); that is outside this page.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/fx/sfx.gd</code>, <code>sound_bank.gd</code>, <code>utility_sounds.gd</code>, <code>item_sounds.gd</code>, <code>world_sounds.gd</code>, <code>open_sounds.gd</code>.</li>
+<li><code>client/scripts/ui/factorio/ui_sounds.gd</code>: GUI clicks by style.</li>
+<li><code>client/scripts/player/action_sounds.gd</code>: cursor, tools, refusals.</li>
+<li>PROGRESS.md anchors: v032-sounds, v032-open-sounds.</li>
+</ul>
+</main>
+<script>
+(function(){
+function $(i){return document.getElementById(i)}
+function col(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+var R=[
+['Button, tab, slot clicked in a window','style left_click_sound (gui_click, gui_tab, inventory_click...)','UI','one sound a click, left click only; inventory slots silent','GUI'],
+['Menu Back button','gui_click (back_button style)','UI','as the style data has it','GUI'],
+['Chat line','console_message','UI','not the game\'s own lines','GUI'],
+['Player joins / leaves','console_player_joined / _left','UI','','GUI'],
+['Entity window opens / closes','prototype open_sound / close_sound, else machine_gui_open / _close','UI','a refused open plays nothing','GUI'],
+['Copy / paste settings','entity_settings_copied / _pasted','UI','','Action'],
+['Pipette, clear cursor, gun switch','smart_pipette, clear_cursor (0.6), switch_gun','UI','','Action'],
+['Undo / redo','undo','UI','','Action'],
+['Selection tools start / end','tool-specific started/ended sounds','UI','','Action'],
+['Refused action (no item, out of reach, wire...)','cannot_build','UI','at most once per 100 ms','Action'],
+['Build a 3x3 machine','build_large (size class by area)','Effects','prototype build_sound wins','World'],
+['Deconstruct / mine','deconstruct_<size>','Effects','prototype mined_sound wins (trees: tree-mined)','World'],
+['Rotate','rotated_<size>','Effects','at most the huge class; prototype rotated_sound wins','World'],
+['Blueprint stamped','build_blueprint_<size>','Effects','one per stamp, by the ghosts\' bounding area','World'],
+['Ghost placed','entity-ghost build sound by size','UI','ghosts by their entity\'s size','World'],
+['Robot deconstructs','deconstruct_robot','Effects','','World'],
+['Vehicle engine, brakes, no fuel','vsnd events from the bridge','Effects','','World'],
+['Item moved between slots','item\'s inventory_move_sound','UI','generic move sound without an install','Item'],
+['Stack put down','item\'s drop_sound, else move sound','UI','','Item'],
+['Armour inserted / removed','armor_insert / armor_remove','UI','','Item'],
+['Crafting finished','crafting_finished','UI','once, not for intermediates or cancels','Item'],
+['Planner item spawned / deleted','item_spawned / item_deleted','UI','','Item'],
+['Z drops an item','drop_item','Effects','','Item'],
+['F picks up','item\'s pick_sound, else picked_up_item','Effects','UI bus with --inv-move-sfx=off','Item']];
+var tb=document.querySelector('#tb tbody');
+function render(){var q=$('q').value.toLowerCase(),g=$('g').value,n=0;tb.textContent='';
+ R.forEach(function(r){var hay=r.join(' ').toLowerCase();if((g&&r[4]!==g)||(q&&hay.indexOf(q)<0))return;n++;
+  var tr=document.createElement('tr');[0,1,2,3].forEach(function(i){var td=document.createElement('td');td.textContent=r[i];tr.appendChild(td)});tb.appendChild(tr)});
+ $('cnt').textContent=n+' of '+R.length+' events shown'}
+$('q').oninput=render;$('g').onchange=render;render();
+var A=[1.5,6.5,15,26],N=['small','medium','large','huge','behemoth'],BA=[50,200,400],cv=$('cvs'),c=cv.getContext('2d');
+function cls(a){for(var i=0;i<4;i++)if(a<A[i])return i;return 4}
+function ar(){var a=+$('ar').value,k=cls(a),W=cv.width=Math.max(300,Math.floor(cv.parentNode.clientWidth-24)),H=110,mx=100,x=function(v){return 10+(W-20)*v/mx};
+ c.clearRect(0,0,W,H);c.font='12px sans-serif';
+ var lo=0;for(var i=0;i<5;i++){var hi=i<4?A[i]:mx;c.fillStyle=i===k?col('--accent'):col('--code');c.globalAlpha=i===k?0.9:1;c.fillRect(x(lo),30,x(hi)-x(lo),30);c.globalAlpha=1;
+  c.fillStyle=col('--fg');c.save();c.beginPath();c.rect(x(lo),30,x(hi)-x(lo),30);c.clip();c.fillText(N[i],x(lo)+3,50);c.restore();lo=hi}
+ c.strokeStyle=col('--fg');c.lineWidth=2;c.beginPath();c.moveTo(x(a),20);c.lineTo(x(a),70);c.stroke();
+ c.fillStyle=col('--muted');[1.5,6.5,15,26].forEach(function(v,i){c.fillText(v,x(v)-8,84)});c.fillText('area in tiles (0 to 100)',10,104);
+ var b=a<BA[0]?'small':a<BA[1]?'medium':a<BA[2]?'large':'huge';
+ $('ainfo').textContent='Area '+a+': class '+N[k]+'. Build: build_'+N[k]+'. Deconstruct: deconstruct_'+N[k]+'. Rotate: rotated_'+N[Math.min(k,3)]+'. A blueprint stamp of this bounding area: build_blueprint_'+b+'.'}
+$('ar').oninput=ar;$('pr').onchange=function(){if(this.value){$('ar').value=this.value;ar()}};window.addEventListener('resize',ar);ar();
+})();
+</script>
+</body></html>

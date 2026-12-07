@@ -32,16 +32,64 @@ func _resolution_scaling() -> void:
 	check(is_equal_approx(Settings.ui_scale_for("1.5", 2160, 0.5), 3.0), "a chosen UI scale means what it would at that resolution")
 	check(is_equal_approx(Settings.ui_scale_for("auto", 1440, 1.0), 1.25) and is_equal_approx(Settings.ui_scale_for("1.5", 1440, 1.0), 1.5), "at the monitor's own, as before")
 	check(is_equal_approx(2160.0 / Settings.ui_scale_for("1.0", 2160, 0.5), 1080.0), "so the interface has the room of 1080 lines")
-	# The list: full screen offers what it can scale up from.
+	# The list: windowed, the sizes that fit on the monitor and the window's real size when it is none of them.
 	var window_list: Array = Settings.resolution_choices(fhd, false).map(func(c: Array) -> Variant: return c[1])
 	check(window_list == ["", "1280x720", "1600x900", "1920x1080"], "windowed: the sizes that fit on the monitor")
+	check(Settings.resolution_choices(fhd, false, "1700x950").map(func(c: Array) -> Variant: return c[1]) == ["", "1280x720", "1600x900", "1920x1080", "1700x950"]
+		and Settings.resolution_choices(fhd, false, "1600x900").size() == 4 and Settings.resolution_choices(fhd, false, "").size() == 4,
+		"a window resized by hand lists its real size once (a listed one isn't added again)")
+	# Full screen (alt/resolution-fix): Resolution is the monitor's own and doesn't scale the picture.
 	var full: Array = Settings.resolution_choices(uhd, true)
-	check(str(full[0][0]) == "3840 × 2160 (default)" and full[0][1] == "", "full screen starts with the monitor's own")
-	check(full.map(func(c: Array) -> Variant: return c[1]) == ["", "1280x720", "1600x900", "1920x1080", "2560x1440"], "then the common sizes below it")
+	check(full.size() == 1 and str(full[0][0]) == "3840 × 2160" and full[0][1] == "3840x2160", "full screen: only the monitor's own resolution")
+	check(not Settings.old_resolution() and Settings.full_screen_ratio() == 1.0, "full screen draws at the monitor's resolution: no ratio on the 3D scale")
+	for q: Array in Settings.Upscalers.QUALITY:
+		if float(q[2]) > 0.0:
+			check(Settings.Upscalers.quality_for_scale(Settings.render_scale_for(float(q[2]), Settings.full_screen_ratio())) == str(q[1]),
+				"Upscaling quality %s stays %s (no Resolution ratio folded in)" % [q[0], q[1]])
+	# What the owner saw: 1080p on a 4K monitor made the scale half, so DLSS Quality became Ultra Performance.
+	check(Settings.Upscalers.quality_for_scale(Settings.render_scale_for(0.67, Settings.resolution_ratio("1920x1080", uhd))) != "quality",
+		"(the old sums: 1080p's ratio turned Quality into something else)")
+	# The drawn size beside Game render scaling: pixels and share, DLSS's own size per mode.
+	var ultra := Settings.DlssHost.fit(0.33, 1.0 / 3.0, uhd, Vector2i(1280, 720), Vector2i(1280, 720))
+	var ultra_note := Settings.render_size_note(uhd, ultra, "NVIDIA DLSS")
+	check(ultra_note == "NVIDIA DLSS draws 1280 × 720 (33%)", "DLSS Ultra Performance on 4K draws 1280 × 720, 33 percent (" + ultra_note + ")")
+	check(Settings.render_size_note(uhd, 0.33) == "Draws 1267 × 712 (33%)", "Ultra Performance's 33% without DLSS's own size")
+	var quality := Settings.DlssHost.fit(0.67, 2.0 / 3.0, uhd, Vector2i(2560, 1440), Vector2i())
+	check(Settings.render_size_note(uhd, quality, "NVIDIA DLSS") == "NVIDIA DLSS draws 2560 × 1440 (67%)", "DLSS Quality on 4K draws 2560 × 1440, 67%")
+	check(Settings.render_size_note(fhd, 1.0) == "Draws 1920 × 1080 (100%)" and Settings.render_size_note(uhd, 0.5) == "Draws 1920 × 1080 (50%)"
+		and Settings.render_size_note(Vector2i.ZERO, 0.5) == "", "without DLSS: Game render scaling's size")
+	check(Settings.real_resolution() == Vector2i.ZERO, "headless has no real size to follow (nothing written)")
+	# Following the window and coming back from full screen (resolution-fix-r2: the default window used to come
+	# back maximised on the monitor's size, and the kept size went stale or took another monitor's).
+	var dflt := Vector2i(1600, 900)
+	check(not bool(Settings.followed("", dflt, true, dflt, false)["change"]), "a window at its default size stays \"\" (Default)")
+	var back_step: Dictionary = Settings.followed("1280x720", dflt, true, dflt, false)
+	check(bool(back_step["change"]) and back_step["value"] == "" and not bool(back_step["stash"]), "a window brought back to the default size is Default again")
+	var res := {"value": "", "has": false, "stash": ""}
+	_follow_res(res, uhd, false)
+	check(res["value"] == "3840x2160" and bool(res["has"]) and res["stash"] == "", "default window -> full screen: \"\" kept for coming back")
+	check(Settings.back_from_full(bool(res["has"]), str(res["stash"])) == "", "and back: the default window (Godot restores it), not the monitor's size maximised")
+	res = {"value": "1280x720", "has": false, "stash": ""}
+	_follow_res(res, uhd, false)
+	_follow_res(res, Vector2i(2560, 1440), false)
+	check(res["value"] == "2560x1440" and res["stash"] == "1280x720", "another monitor in full screen doesn't replace the window's size kept")
+	check(_back_res(res) == "1280x720" and not bool(res["has"]), "back from full screen: 1280 x 720, and the kept size is used once")
+	_follow_res(res, dflt, true)
+	check(res["value"] == "", "the window set back to Default")
+	_follow_res(res, uhd, false)
+	check(_back_res(res) == "", "full screen again and back: Default, not the 1280 x 720 kept before")
+	check(Settings.back_from_full(false, "") == "", "a file that started in full screen (nothing kept) comes back to Default, not maximised")
+	# --fullscreen-resolution=old: the scaled full screen as before.
+	Settings.Switches.set_test_args(PackedStringArray(["--fullscreen-resolution=old"]))
+	check(Settings.old_resolution() and Settings.Switches.is_known("--fullscreen-resolution=old"), "the old behaviour's switch")
+	full = Settings.resolution_choices(uhd, true)
+	check(str(full[0][0]) == "3840 × 2160 (default)" and full[0][1] == "", "old: full screen starts with the monitor's own")
+	check(full.map(func(c: Array) -> Variant: return c[1]) == ["", "1280x720", "1600x900", "1920x1080", "2560x1440"], "old: then the common sizes below it")
 	check(Settings.resolution_choices(Vector2i(1920, 1200), true).map(func(c: Array) -> Variant: return c[1]) == ["", "1280x720", "1600x900"],
-		"a size that would draw at the monitor's own isn't offered twice")
+		"old: a size that would draw at the monitor's own isn't offered twice")
 	# Windowed nothing changes (headless is never full screen).
 	check(Settings.full_screen_ratio() == 1.0, "a window isn't scaled")
+	Settings.Switches.reset_cache()
 	# A size left over from a window doesn't turn a full-screen game blurry when this arrives.
 	var keep_path := Settings.path
 	var old_file := "user://ui-test-full-res.cfg"
@@ -59,8 +107,47 @@ func _resolution_scaling() -> void:
 	cfg.save(old_file)
 	Settings.use_file(old_file)
 	check(Settings.get_value("graphics", "resolution") == "1280x720", "a windowed file keeps its size")
+	# alt/resolution-fix: a full-screen file that already went through that once (its 1080p picked again, scaling
+	# a 4K monitor's picture down) drops it once more; Game render scaling stays the player's.
+	cfg = ConfigFile.new()
+	cfg.set_value("meta", "full_screen_resolution", true)
+	cfg.set_value("graphics", "window_mode", "fullscreen")
+	cfg.set_value("graphics", "resolution", "1920x1080")
+	cfg.set_value("graphics", "render_scale", 0.67)
+	cfg.save(old_file)
+	Settings.Switches.set_test_args(PackedStringArray(["--fullscreen-resolution=old"]))
+	Settings.use_file(old_file)
+	var kept_old: bool = Settings.get_value("graphics", "resolution") == "1920x1080"
+	Settings.Switches.reset_cache()
+	Settings.use_file(old_file)
+	check(kept_old, "--fullscreen-resolution=old leaves the file's full-screen Resolution as it is")
+	check(Settings.get_value("graphics", "resolution") == "" and is_equal_approx(float(Settings.get_value("graphics", "render_scale")), 0.67),
+		"a full-screen Resolution saved before is dropped once (the monitor's from now on), render scale kept")
+	Settings.set_value("graphics", "resolution", "3840x2160")
+	Settings.use_file(old_file)
+	check(Settings.get_value("graphics", "resolution") == "3840x2160", "and only once: the monitor's size written after stays")
 	Settings.use_file(keep_path)
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(old_file))
+
+
+## Settings.followed() applied to a test's Resolution state {"value", "has", "stash"} as follow_window_size() does.
+func _follow_res(res: Dictionary, size: Vector2i, windowed: bool) -> void:
+	var step: Dictionary = Settings.followed(str(res["value"]), size, windowed, Vector2i(1600, 900), bool(res["has"]))
+	if not bool(step["change"]):
+		return
+	if bool(step["stash"]):
+		res["has"] = true
+		res["stash"] = res["value"]
+	res["value"] = step["value"]
+
+
+## Back from full screen on a test's Resolution state, as _apply_window_mode() does: the kept value, used once.
+func _back_res(res: Dictionary) -> String:
+	var back := Settings.back_from_full(bool(res["has"]), str(res["stash"]))
+	res["has"] = false
+	res["stash"] = ""
+	res["value"] = back
+	return back
 
 
 ## Walking on a big base (stutters as chunks stream in): a chunk built again fills its MultiMeshes
@@ -1985,8 +2072,9 @@ func _ups_governor() -> void:
 	_govern(g, tick, 3.0, helped)
 	check(g.level == first, "the next step waits PAUSE_DOWN after the last")
 	_govern(g, tick, 150.0, helped)
-	check(g.level == UpsGovernor.STEPS.size() and g.limit("entity", 192.0) == 64.0 and g.limit("updates", 6000.0) == 6000.0
-		and g.limit("far", 160.0) == 32.0 and g.limit("view", 10.0) == 5.0 and g.limit("fps", 0.0) == 45.0 and g.limit("map", 1.0) == 4.0
+	check(g.level == g.steps.size() and g.limit("entity", 192.0) == 64.0 and g.limit("updates", 6000.0) == 6000.0
+		and g.limit("near", 160.0) == 48.0 and g.limit("far", 160.0) == 32.0 and g.limit("view", 10.0) == 5.0
+		and g.limit("fps", 0.0) == 45.0 and g.limit("map", 1.0) == 4.0
 		and g.limit("rate", 0.0) == 3.0 and not g.status().contains("moving belt items"),
 		"still slow: every step taken, each knob at its floor and no lower; the Moving belt items steps skipped (the belts are simulated here, the bridge's square ignores the cap): level %d, %s" % [g.level, g.status()])
 	check(g.limit("updates", 1000.0) == 1000.0 and g.limit("fps", 30.0) == 30.0, "a player's setting under the floor stays theirs")
@@ -1998,32 +2086,37 @@ func _ups_governor() -> void:
 	var tick2 := [1000.0]
 	_govern(g2, tick2, 40.0, 60.0)
 	_govern(g2, tick2, 150.0, helped)
-	check(g2.level == UpsGovernor.STEPS.size() and g2.limit("updates", 6000.0) == 1500.0 and g2.status().contains("moving belt items 1500"),
+	check(g2.level == g2.steps.size() and g2.limit("updates", 6000.0) == 1500.0 and g2.status().contains("moving belt items 1500"),
 		"--ups-updates-steps=on: the Moving belt items steps are taken, to their floor: level %d, %s" % [g2.level, g2.status()])
 	g2.queue_free()
-	# --governor-belts-last (on): the belt item distance is cut only once every other step is taken, the view
-	# distance and the FPS cap too; off, STEPS' order as before (96 at the seventh step).
+	# --governor-belts-last (on): the outer belt item distance (`far`) is cut only once every other step is taken,
+	# including `near` (48), view distance, and the FPS cap; off, STEPS_V2 order (and v1 STEPS when governor_v2=off).
+	var prev_vr: Variant = Settings.get_value("graphics", "view_radius")
+	var prev_er: Variant = Settings.get_value("graphics", "entity_radius")
+	Settings.set_value("graphics", "view_radius", 10, false)
+	Settings.set_value("graphics", "entity_radius", 192, false)
 	var g3 = UpsGovernor.new()
 	add_child(g3)
 	g3.set_process(false)
-	var others := 0
-	for st: Array in g3.steps:
-		if st[0] != "far" and st[0] != "updates":
-			others += 1
-	# Every other step that changes something for these settings (a step the player's own values already meet is
-	# passed over, so `others` single steps would run on into the belts' steps).
-	while g3._next_down() >= 0 and g3._next_down() < others:
+	# Every step up to the outer belt item distance (`far`), by name: a step the player's own values already meet is
+	# passed over by _next_down, so counting steps would run on into the belts' steps.
+	while g3._next_down() >= 0 and g3.steps[g3._next_down()][0] != "far":
 		g3._step(1)
 	var far_kept: float = g3.limit("far", 160.0)
+	var near_then: float = g3.limit("near", 160.0)
 	var view_then: float = g3.limit("view", 10.0)
 	var fps_then: float = g3.limit("fps", 0.0)
 	g3._step(1)
 	var far_first: float = g3.limit("far", 160.0)
 	g3.belts_last = false
+	var v2_order: bool = g3.steps == UpsGovernor.STEPS_V2
+	g3.governor_v2 = false
 	var old_order: bool = g3.steps == UpsGovernor.STEPS
 	g3.queue_free()
-	check(far_kept == 160.0 and view_then == 5.0 and fps_then == 45.0 and far_first == 96.0 and old_order,
-		"--governor-belts-last: the belt item distance holds (%s) until view distance (%s) and the FPS cap (%s) are at their floors, then 96 (%s); off, STEPS' order" % [far_kept, view_then, fps_then, far_first])
+	Settings.set_value("graphics", "view_radius", prev_vr, false)
+	Settings.set_value("graphics", "entity_radius", prev_er, false)
+	check(far_kept == 160.0 and near_then == 48.0 and view_then == 5.0 and fps_then == 45.0 and far_first == 96.0 and v2_order and old_order,
+		"--governor-belts-last: far holds (%s) until near (%s), view (%s) and fps (%s) are at floors, then 96 (%s); off: v2/v1 order" % [far_kept, near_then, view_then, fps_then, far_first])
 	# The load goes away: one step back up per HOLD_UP at 60, back to the player's settings.
 	var top: int = g.level
 	_govern(g, tick, 45.0, 60.0)
@@ -2047,15 +2140,32 @@ func _ups_governor() -> void:
 	# A save or a pause (the ticks stop) isn't slowness.
 	_govern(g, tick, 20.0, 0.0)
 	check(g.level == 0, "stalled ticks take no step")
-	# Slow for its own reasons: the steps buy nothing, so it goes back up and holds nothing back.
+	# Slow for its own reasons: v2 unwinds distance/view/fps/map steps while keeping rate held; v1 gives all back.
 	var reached := 0
 	for i in 12:
 		_govern(g, tick, 10.0, 45.0)
 		reached = maxi(reached, g.level)
 	_govern(g, tick, 90.0, 45.0)
-	check(reached == UpsGovernor.STEPS.size() and g.level == 0,
-		"steps that buy no UPS are given back and not tried again for a while: level %d, then %d" % [reached, g.level])
+	check(reached == g.steps.size() and g.level > 0 and g.limit("rate", 0.0) == 3.0
+		and g.limit("entity", 192.0) == 192.0 and g.limit("near", 160.0) == 160.0
+		and g.limit("far", 160.0) == 160.0 and g.limit("view", 10.0) == 10.0
+		and g.limit("fps", 0.0) == 0.0 and g.limit("map", 1.0) == 1.0,
+		"v2 NO_GAIN: unwinds distance/view/fps/map while keeping rate held: reached %d, level %d" % [reached, g.level])
 	g.queue_free()
+	var g_v1 = UpsGovernor.new()
+	add_child(g_v1)
+	g_v1.set_process(false)
+	g_v1.governor_v2 = false
+	var tick_v1 := [1000.0]
+	_govern(g_v1, tick_v1, 40.0, 60.0)
+	var reached_v1 := 0
+	for i in 12:
+		_govern(g_v1, tick_v1, 10.0, 45.0)
+		reached_v1 = maxi(reached_v1, g_v1.level)
+	_govern(g_v1, tick_v1, 90.0, 45.0)
+	check(reached_v1 == UpsGovernor.STEPS.size() and g_v1.level == 0,
+		"v1 (--governor-v2=off): steps that buy no UPS are given back to level 0: %d, then %d" % [reached_v1, g_v1.level])
+	g_v1.queue_free()
 	# A setting the player already has low is skipped; switched off, nothing is held back.
 	Settings.set_value("graphics", "entity_radius", 64)
 	g = UpsGovernor.new()
@@ -2086,7 +2196,16 @@ func _ups_governor() -> void:
 	check(cut < UpsGovernor.BUDGET_DEFAULT and cut >= UpsGovernor.BUDGET_FLOOR and sent[-1] == cut,
 		"under 58.5 UPS the budget shrinks within seconds, before any step: %d (sent %s)" % [cut, sent])
 	_govern(g, tick, 30.0, 40.0)
-	check(g.budget == UpsGovernor.BUDGET_FLOOR, "and no lower than its floor: %d" % g.budget)
+	check(g.budget == UpsGovernor.BUDGET_FLOOR_V2, "and under FAR_BELOW down to v2 floor: %d" % g.budget)
+	var g_b1 = UpsGovernor.new()
+	add_child(g_b1)
+	g_b1.set_process(false)
+	g_b1.governor_v2 = false
+	var tick_b1 := [1000.0]
+	_govern(g_b1, tick_b1, 20.0, 60.0)
+	_govern(g_b1, tick_b1, 30.0, 40.0)
+	check(g_b1.budget == UpsGovernor.BUDGET_FLOOR, "v1 (--governor-v2=off): stops at legacy BUDGET_FLOOR: %d" % g_b1.budget)
+	g_b1.queue_free()
 	g.queued = 500
 	_govern(g, tick, 60.0, 60.0)
 	check(g.budget == UpsGovernor.BUDGET_MAX, "at 60 UPS with work waiting it grows back, to its ceiling: %d" % g.budget)
@@ -2119,10 +2238,26 @@ func _ups_governor() -> void:
 		"and paces the load with the budget, no lower than its load floor: %d" % g.budget)
 	loading_now[0] = false
 	_govern(g, tick, 1.0, 45.0)
-	check(g.budget >= UpsGovernor.BUDGET_DEFAULT and g.level == 0,
-		"the load done, the budget is back at its default at once: %d" % g.budget)
+	check(g.budget == UpsGovernor.BUDGET_LOAD_FLOOR and g.budget < UpsGovernor.BUDGET_DEFAULT and g.level == 0,
+		"v2: load done under BUDGET_TIGHT keeps budget cut (%d)" % g.budget)
 	_govern(g, tick, 60.0, 59.2)
-	check(g.level == 0 and g.limit("rate", 0.0) == 0.0, "steady at 59.2 UPS after the load nothing is held back: level %d" % g.level)
+	check(g.budget == UpsGovernor.BUDGET_DEFAULT and g.level == 0 and g.limit("rate", 0.0) == 0.0,
+		"steady at 59.2 UPS after the load budget recovers to default and nothing is held back: budget %d, level %d" % [g.budget, g.level])
+	var g_l1 = UpsGovernor.new()
+	add_child(g_l1)
+	g_l1.set_process(false)
+	g_l1.governor_v2 = false
+	var l1_now := [false]
+	g_l1.loading_probe = func() -> bool: return l1_now[0]
+	var tick_l1 := [1000.0]
+	_govern(g_l1, tick_l1, 20.0, 60.0)
+	l1_now[0] = true
+	_govern(g_l1, tick_l1, 25.0, 45.0)
+	l1_now[0] = false
+	_govern(g_l1, tick_l1, 1.0, 45.0)
+	check(g_l1.budget >= UpsGovernor.BUDGET_DEFAULT and g_l1.level == 0,
+		"v1 (--governor-v2=off): the load done, the budget is back at its default at once: %d" % g_l1.budget)
+	g_l1.queue_free()
 	# Held back for a real slowness, 59.2 UPS on a 10 s reading is enough to come back.
 	_govern(g, tick, 10.0, 50.0)
 	var held: int = g.level

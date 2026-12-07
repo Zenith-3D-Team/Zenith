@@ -57,6 +57,7 @@ func _run() -> void:
 	AltOverlay.icons_later = prev_later
 	await _test_alt_overlay_incremental()
 	_test_alt_arrows_opt()
+	_test_alt_arrows_splitters()
 	_test_quality_marks_opt()
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -1626,3 +1627,54 @@ func _test_quality_marks_opt() -> void:
 	QualityMarks.opt_enabled = prev_opt
 	remove_child(holder)
 	holder.free()
+
+
+## Alt-mode's arrows for a whole chunk with inserters and splitters (with and without priorities or a
+## filter) together: the owner saw no arrows at all after splitter-ui.
+func _test_alt_arrows_splitters() -> void:
+	var prev_ins = SettingsFile.get_value("interface", "alt_inserter_arrows")
+	SettingsFile.set_value("interface", "alt_inserter_arrows", true, false)
+	var holder := Node3D.new()
+	add_child(holder)
+	var w := WorldMirror.new()
+	holder.add_child(w)
+	w.protos.add_entities([
+		[90, "inserter", "inserter", -0.15, -0.15, 0.15, 0.15, 0, 0, 0, 1, 1],
+		[94, "splitter", "splitter", -0.9, -0.4, 0.9, 0.4, 0, 0, 0, 2, 1],
+		[95, "transport-belt", "transport-belt", -0.4, -0.4, 0.4, 0.4, 0, 0, 0, 1, 1],
+	])
+	w.chunks[Vector2i(0, 0)] = ChunkView.new()
+	w._add([601, 90, 5 * 256 + 128, 5 * 256 + 128, 0])
+	w._add([602, 95, 6 * 256 + 128, 5 * 256 + 128, 0])
+	w._add([603, 94, 10 * 256, 8 * 256 + 128, 0, {"spr": "lr", "ai": ["item", "iron-plate"]}])
+	w._add([604, 94, 14 * 256, 8 * 256 + 128, 4])
+	w._add([605, 94, 18 * 256, 8 * 256 + 128, 8, {"ai": ["item", "copper-plate"]}])
+	var stub_gs := GDScript.new()
+	stub_gs.source_code = "extends Node\nvar eprops := {}\n"
+	stub_gs.reload()
+	var fake_model: Node = stub_gs.new()
+	fake_model.eprops = {90: {"x": {"ip": [0, 1], "id": [0, -1]}}}
+	holder.add_child(fake_model)
+	var cam := Camera3D.new()
+	holder.add_child(cam)
+	cam.position = Vector3(10, 35, 25)
+	cam.look_at(Vector3(10, 0, 8))
+	var layer := AltArrows.new()
+	layer.world = w
+	layer.model = fake_model
+	layer.alt_mode = true
+	holder.add_child(layer)
+	layer.refresh(cam)
+	check(layer.drawn == 4, "alt arrows: an inserter's 2 arrows + a splitter's 2 priority arrows in one chunk (drawn %d)" % layer.drawn)
+	var vis := false
+	for l in layer._layers:
+		vis = vis or ((l as MultiMeshInstance3D).visible and (l as MultiMeshInstance3D).multimesh.visible_instance_count > 0)
+	check(vis, "alt arrows: their layer is visible")
+	w._on_splitter_prio([[603, "nl"], [604, "rr"]])
+	layer.refresh(cam)
+	check(layer.drawn == 5, "alt arrows: after aiu spr, inserter 2 + splitters 1 + 2 (drawn %d)" % layer.drawn)
+	w._on_splitter_prio([[603, ""], [604, ""]])
+	layer.refresh(cam)
+	check(layer.drawn == 2, "alt arrows: splitters back to none, the inserter's 2 stay (drawn %d)" % layer.drawn)
+	SettingsFile.set_value("interface", "alt_inserter_arrows", prev_ins, false)
+	holder.queue_free()

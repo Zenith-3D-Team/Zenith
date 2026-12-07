@@ -20,6 +20,13 @@ const HIGHLIGHT_MS := 1000.0
 
 static var slot_flash := not Switches.has("--inv-slot-flash=off")
 var highlight_until := 0
+## I2 (Factorio 2.1.8, "Hovering fixed item slot highlights items in inventory"): lit, steadily (not
+## the new-item flash), while the mouse is over a slot the machine fixes to this item (an assembler's
+## ingredient or product, a lab's pack) or a hand-crafting recipe that takes it (ui_model.gd
+## hover_lights); `--inv-hover-highlight=off`: never, as before.
+static var hover_highlight := Switches.on("--inv-hover-highlight")
+const HOVER_LIT_ALPHA := 0.45
+var hover_lit := false
 
 ## Mouse button pressed on the slot (MOUSE_BUTTON_LEFT/RIGHT/MIDDLE), with Shift held or not.
 signal clicked(button_index: int, shift: bool)
@@ -111,6 +118,12 @@ func set_highlight(until_ms: int) -> void:
 	highlight_until = target
 	set_process(highlight_until > 0)
 	queue_redraw()
+
+
+func set_hover_lit(on: bool) -> void:
+	if on != hover_lit:
+		hover_lit = on
+		queue_redraw()
 
 
 func _process(_delta: float) -> void:
@@ -226,6 +239,8 @@ func _draw() -> void:
 		if highlight_until > now:
 			var a := 0.55 * clampf(float(highlight_until - now) / HIGHLIGHT_MS, 0.0, 1.0)
 			draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), Color(Kit.ORANGE, a))
+	if hover_lit:
+		draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), Color(Kit.ORANGE, HOVER_LIT_ALPHA))
 	if item == "":
 		if filter_item != "":
 			draw_texture_rect(Kit.item_icon(filter_item), rect, false, Color(1, 1, 1, 0.4))
@@ -330,7 +345,7 @@ static func pie_points(rect: Rect2, done: float) -> PackedVector2Array:
 func _make_custom_tooltip(_for_text: String) -> Object:
 	if tip_title == "":
 		return null
-	var lines: Array = tip_fn.call() if tip_fn.is_valid() else tip_lines
+	var lines: Array = tip_fn.call() if tip_fn.is_valid() else preload("res://scripts/ui/factorio/mod_owners.gd").lead("item", item, tip_lines)
 	if info.is_valid() and item != "":
 		var more: Array = info.call(item)
 		if not more.is_empty():

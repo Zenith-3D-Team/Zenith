@@ -568,7 +568,8 @@ func _build_spend(hud: Hud) -> void:
 	input.hud = hud
 	input.predicted = pred
 	input.drag.pi = input
-	m.inventory_changed.connect(pred.inventory_heard)
+	var heard_sig: Signal = m.inventory_arrived if m.get_script().slots_coalesce else m.inventory_changed  # as main.gd (fix/slots-lag)
+	heard_sig.connect(pred.inventory_heard)
 	var had: Array = m.main_slots
 	var had_slots := m.has_slots
 	var had_counts: Dictionary = m.counts.duplicate()
@@ -698,7 +699,7 @@ func _build_spend(hud: Hud) -> void:
 		"L2: a drag begun at the edge of reach, where the bridge still builds, stops at the 6 held (sent %d; --build-spend-reach=cursor: %d)" % [edge_sent, edge_old])
 	input.avatar = null
 	body.free()
-	m.inventory_changed.disconnect(pred.inventory_heard)
+	heard_sig.disconnect(pred.inventory_heard)
 	Bridge.server_tick = tick0
 	sent()
 	m.main_slots = had
@@ -1936,7 +1937,7 @@ func _blueprint_preview(hud: Hud) -> void:
 	# Batch 3 C9: copy/paste skips NON_CONFIGURABLE_PASTE_TYPES and doesn't spam SFX on identical VT paste.
 	const Sfx := preload("res://scripts/fx/sfx.gd")
 	var sfx_c9 := GDScript.new()
-	sfx_c9.source_code = "extends Node\nvar played := []\nfunc play_flat(path: String, volume: float, kind := \"\", bus := \"UI\") -> void:\n\tplayed.append(path)\n"
+	sfx_c9.source_code = "extends Node\nvar played := []\nfunc play_flat(path: String, volume: float, kind := \"\", bus := \"UI\") -> void:\n\tplayed.append(path)\nfunc utility(name: String, pos: Variant = null, kind := \"\") -> bool:\n\tplayed.append(name)\n\treturn true\n"
 	sfx_c9.reload()
 	var sfx_c9_node: Node = sfx_c9.new()
 	var was_sfx_c9 = Sfx.instance
@@ -1947,6 +1948,8 @@ func _blueprint_preview(hud: Hud) -> void:
 	input.hovered = sp1
 	input._copy_settings()
 	sent()
+	# v032-snd-w0: copy settings plays Factorio's utility sound by name (it asked for a file the install hasn't).
+	check(sfx_c9_node.played == ["entity_settings_copied"], "W0: copy settings plays the utility sound entity_settings_copied: %s" % [sfx_c9_node.played])
 	sfx_c9_node.played.clear()
 	input._paste_settings(tree_rec)
 	check(sent().is_empty() and sfx_c9_node.played.is_empty(),
@@ -1956,6 +1959,7 @@ func _blueprint_preview(hud: Hud) -> void:
 	sfx_c9_node.played.clear()
 	input._paste_settings(sp2, false)
 	var first_paste_sfx: int = sfx_c9_node.played.size()
+	check(sfx_c9_node.played == ["entity_settings_pasted"], "W0: a visual-turn paste plays the utility sound entity_settings_pasted: %s" % [sfx_c9_node.played])
 	sfx_c9_node.played.clear()
 	input._paste_settings(sp2, true)
 	var repeat_paste_sfx: int = sfx_c9_node.played.size()
@@ -2166,11 +2170,127 @@ func _build_tools(hud: Hud) -> void:
 	world.protos.item_places.erase("test-locomotive-item")
 	check(piped_item == "test-locomotive-item" and piped_dir == 4,
 		"#13: Q over a locomotive picks its item, facing its way (east): %s %d" % [piped_item, piped_dir])
+	# R1, R2 (TRAIN-GAPS): R over a locomotive or wagon turns it round (`rotate` with its unit); J / K couple and
+	# uncouple the hovered one on foot; K is kill statistics' only away from rolling stock; --stock-keys=off as before.
+	input.hovered = null
+	input.hovered_mover = [900, 9901, Vector2i(60 * 256, 60 * 256), Vector2(60, 60), Vector2(1, 3), 0.0]
+	sent()
+	input._rotate(false)
+	var stock_turn := sent_one("rotate")
+	var k_over: bool = input.k_uncouples()
+	input._couple(0)
+	var stock_off := sent_one("couple")
+	input._couple(1)
+	var stock_on := sent_one("couple")
+	PlayerInput.stock_keys = false
+	input._rotate(true)
+	var turn_old := sent_one("rotate")
+	var k_old: bool = input.k_uncouples()
+	input._couple(1)
+	var couple_old := sent_one("couple")
+	PlayerInput.stock_keys = true
+	input.hovered_mover = []
+	var k_away: bool = input.k_uncouples()
+	check(int(stock_turn.get("u", 0)) == 900 and int(stock_turn.get("x", 0)) == 60 * 256 and int(stock_turn.get("rev", -1)) == 0
+		and k_over and int(stock_off.get("u", 0)) == 900 and int(stock_off.get("c", -1)) == 0
+		and int(stock_on.get("u", 0)) == 900 and int(stock_on.get("c", -1)) == 1 and int(stock_on.get("p", 0)) == 9901,
+		"R1/R2: R, J and K over a locomotive send rotate / couple with its unit: %s %s %s (K uncouples: %s)" % [stock_turn, stock_off, stock_on, k_over])
+	check(turn_old.is_empty() and not k_old and couple_old.get("c") == 1.0 and not couple_old.has("u") and not k_away,
+		"R1/R2: --stock-keys=off: no rotate (%s), K is kill statistics' (%s), J only for the train ridden (%s); away from stock K is kill statistics' (%s)" % [turn_old, k_old, couple_old, k_away])
 	check(PlayerInput.yaw_direction(Visuals.orientation_yaw(0.5)) == 8 and PlayerInput.yaw_direction(Visuals.orientation_yaw(0.875)) == 14
 		and PLANNER_UI.entity_direction({"name": "cargo-wagon", "orientation": 0.25}) == 4
 		and PLANNER_UI.entity_direction({"name": "cargo-wagon", "orientation": 0.5}) == 8
 		and PLANNER_UI.entity_direction({"name": "inserter", "direction": 12}) == 12,
 		"#13: movers' yaw and blueprint rolling stock's orientation give 16-way directions")
+	# R4: Enter on a hovered locomotive in remote view starts remote driving, J/K couple it,
+	# _update_drive sends rd=1, and Enter again stops remote driving; R5: Heading vs Steering drive commands.
+	var rd_rig := CameraRig.new()
+	add_child(rd_rig)
+	var rd_rp_script := GDScript.new()
+	rd_rp_script.source_code = "extends Node\nvar rig: Node3D = null\nvar avatar: Node3D = null\n"
+	rd_rp_script.reload()
+	var rd_player: Node = rd_rp_script.new()
+	rd_player.rig = rd_rig
+	rd_player.avatar = Node3D.new()
+	rd_rig.add_child(rd_player.avatar)
+	add_child(rd_player)
+	var old_ui_player = hud.ui.player
+	var old_rd_rig = input.rig
+	hud.ui.player = rd_player
+	input.rig = rd_rig
+	hud.ui.remote_view(Vector2(60, 60))
+	input.hovered_mover = [900, 9901, Vector2i(60 * 256, 60 * 256), Vector2(60, 60), Vector2(1, 3), 0.0]
+	sent()
+	var enter_ev := InputEventKey.new()
+	enter_ev.physical_keycode = KEY_ENTER
+	enter_ev.pressed = true
+	input._unhandled_input(enter_ev)
+	var rd_start := sent_one("drive")
+	check(hud.ui.remote_drive_unit == 900 and int(rd_start.get("rd", 0)) == 1 and int(rd_start.get("u", 0)) == 900
+		and input.drives_train() and input.k_uncouples(),
+		"R4: Enter over a hovered locomotive in remote view starts remote driving: %s" % [rd_start])
+	input.hovered_mover = []
+	sent()
+	input._couple(1)
+	var rd_coup := sent_one("couple")
+	check(int(rd_coup.get("u", 0)) == 900 and int(rd_coup.get("c", -1)) == 1,
+		"R4: J while remote driving couples the driven locomotive: %s" % [rd_coup])
+	var was_dm: Variant = Settings.get_value("interface", "vehicle_driving_mode")
+	var was_pads = input.joypads_for_test
+	# R5: remote driving a locomotive never uses Heading mode (cars and tanks only): even with the
+	# setting on, forward input sends plain steering (a=1, rd=1, rv=1, no hd).
+	Settings.set_value("interface", "vehicle_driving_mode", "heading", false)
+	input.joypads_for_test = [{"id": 0, "known": true, "v": Vector2.ZERO}]
+	Input.action_press("move_up")
+	sent()
+	input._update_drive(0.2)
+	var hd_drive := sent_one("drive")
+	check(int(hd_drive.get("rd", 0)) == 1 and int(hd_drive.get("rv", 0)) == 1 and int(hd_drive.get("u", 0)) == 900
+			and not hd_drive.has("hd") and int(hd_drive.get("a", 0)) == 1,
+		"R5+R4: Heading mode setting while remote driving a locomotive sends rd=1 rv=1, steering, no hd: %s" % [hd_drive])
+	Settings.set_value("interface", "vehicle_driving_mode", "steering", false)
+	input._drive_code = -1  # force the next command out
+	sent()
+	input._update_drive(0.2)
+	var st_drive := sent_one("drive")
+	check(int(st_drive.get("rd", 0)) == 1 and not st_drive.has("hd") and int(st_drive.get("a", 0)) == 1,
+		"R5: Steering mode sends drive without hd: %s" % [st_drive])
+	Input.action_release("move_up")
+	input.joypads_for_test = was_pads
+	Settings.set_value("interface", "vehicle_driving_mode", was_dm, false)
+	sent()
+	input._unhandled_input(enter_ev)
+	var rd_stop := sent_one("drive")
+	check(hud.ui.remote_drive_unit == 0 and int(rd_stop.get("rd", -1)) == 0 and hud.ui.remote,
+		"R4: Enter while remote driving stops driving and stays in remote view: %s" % [rd_stop])
+	# R5: Heading mode on a car (not remote driving) sends hd for the pressed direction.
+	world.protos.add_entities([[9903, "rd-test-car", "car", -1, -1.5, 1, 1.5, 0, 0, 0, 2, 3]])
+	mine_movers.handle({"t": "mv", "k": 1, "l": [[905, 9903, 90 * 256, 60 * 256, 0]]})
+	mine_movers._process(10.0)
+	var hd_avatar_was: Avatar = input.avatar
+	var hd_body := Avatar.new()
+	hd_body.vehicle = 905
+	input.avatar = hd_body
+	Settings.set_value("interface", "vehicle_driving_mode", "heading", false)
+	input.joypads_for_test = [{"id": 0, "known": true, "v": Vector2.ZERO}]
+	input._update_drive(0.016)  # the stick is seen centred first
+	input.joypads_for_test = [{"id": 0, "known": true, "v": Vector2(1.0, 0.0)}]
+	input._drive_code = -1
+	input._drive_hd = -1
+	sent()
+	input._update_drive(0.2)
+	var car_hd := sent_one("drive")
+	check(not car_hd.has("rd") and car_hd.has("hd") and int(car_hd.get("a", 0)) == 1,
+		"R5: Heading mode in a car sends hd: %s" % [car_hd])
+	input.avatar = hd_avatar_was
+	hd_body.free()
+	input.joypads_for_test = was_pads
+	Settings.set_value("interface", "vehicle_driving_mode", was_dm, false)
+	hud.ui.end_remote_view()
+	hud.ui.player = old_ui_player
+	input.rig = old_rd_rig
+	rd_player.queue_free()
+	rd_rig.queue_free()
 	# N2: Ctrl+click on a vehicle puts the held stack into it (or takes with an empty hand): the
 	# vehicle goes by its unit number, where the world's pick found the ground under it and sent nothing.
 	world.protos.add_entities([[9902, "test-car", "car", -1, -1.5, 1, 1.5, 0, 0, 0, 2, 3]])
@@ -2192,6 +2312,46 @@ func _build_tools(hud: Hud) -> void:
 		and int(car_put.get("x", 0)) == 62 * 256 and int(loco_take.get("u", 0)) == 900 and not loco_take.has("item")
 		and int(loco_take.get("half", 0)) == 1,
 		"N2: Ctrl+click on a car sends the car with the held stack, Ctrl+right click on a locomotive takes half: %s %s" % [car_put, loco_take])
+	# B7 (2.1.7): a locomotive held over a locomotive is built where that one stands (the mod fast-replaces it,
+	# another quality); over a wagon, or with --stock-replace=off, it goes by the cursor as before. The upgrade
+	# planner's box takes in the locomotives its mappings name.
+	input.hovered_mover = []
+	world.protos.item_places["test-locomotive-item"] = "test-locomotive"
+	input.hold("test-locomotive-item")
+	input._aim = []
+	input.ground = Vector2(66.4, 58.3)
+	input.stock_pick_for_test = [902, 9901, Vector2i(70 * 256 + 64, 60 * 256), Vector2(70.25, 60), Vector2(1, 3), Visuals.orientation_yaw(0.25)]
+	var on_stock := input.build_point()
+	input.stock_pick_for_test = [901, 9902, Vector2i(62 * 256, 60 * 256), Vector2(62, 60), Vector2(1, 1.5), 0.0]
+	var on_car := input.build_point()
+	input.stock_pick_for_test = [902, 9901, Vector2i(70 * 256 + 64, 60 * 256), Vector2(70.25, 60), Vector2(1, 3), Visuals.orientation_yaw(0.25)]
+	PlayerInput.stock_replace = false
+	var replace_off := input.build_point()
+	PlayerInput.stock_replace = true
+	input.stock_pick_for_test = null
+	input.hold("")
+	world.protos.item_places.erase("test-locomotive-item")
+	check(on_stock == Vector2(70.25, 60) and on_car == Vector2(66.4, 58.3) and replace_off == Vector2(66.4, 58.3),
+		"B7: held rolling stock over one of its type is built where that one stands (the mod fast-replaces it); not over a car, nor with --stock-replace=off: %s %s %s"
+		% [on_stock, on_car, replace_off])
+	mine_movers.handle({"t": "mv", "k": 1, "l": [[903, 9901, 80 * 256, 60 * 256, 250]]})  # a locomotive facing east
+	mine_movers._process(10.0)
+	var up_was: Dictionary = hud.ui.planners.held_record
+	hud.ui.planners.held_record = {"upgrade_planner": {"item": "upgrade-planner", "settings": {"mappers": [{"index": 0,
+		"from": {"type": "entity", "name": "test-locomotive", "comparator": "="},
+		"to": {"type": "entity", "name": "test-locomotive", "quality": "uncommon"}}]}}}
+	var up_box: Array = input.stock_upgraded_by(Rect2(Vector2(82.5, 59.5), Vector2(1, 1)))
+	var up_miss: Array = input.stock_upgraded_by(Rect2(Vector2(84.5, 59.5), Vector2(1, 1)))
+	PlayerInput.stock_replace = false
+	var up_off: Array = input.stock_upgraded_by(Rect2(Vector2(82.5, 59.5), Vector2(1, 1)))
+	PlayerInput.stock_replace = true
+	hud.ui.planners.held_record = {"upgrade_planner": {"item": "upgrade-planner", "settings": {}}}
+	var up_none: Array = input.stock_upgraded_by(Rect2(Vector2(82.5, 59.5), Vector2(1, 1)))
+	hud.ui.planners.held_record = up_was
+	check(up_box.size() == 1 and (up_box[0][0] as Vector2).distance_to(Vector2(80, 60)) < 0.01 and up_miss.is_empty()
+		and up_off.is_empty() and up_none.is_empty(),
+		"B7: the upgrade planner's box over an east-facing locomotive's end takes it in (not past its end, nor with no mapping for it, nor off): %s %s %s %s"
+		% [up_box, up_miss, up_off, up_none])
 	input.hovered_mover = []
 	input.movers = null
 	mine_movers.queue_free()
@@ -2466,9 +2626,27 @@ func _build_tools(hud: Hud) -> void:
 	await get_tree().process_frame
 	var t := sent_one("tile")
 	check(t.get("item") == "concrete" and int(t.get("n", 0)) == 2 and not t.has("ghost"), "holding the button paints: `tile` with the brush size")
+	# U1: a drag's tiles carry one number (st), so the mod remembers the drag as one undo entry.
+	var st0 := int(t.get("st", -1))
+	input.tile_brush.paint("concrete", Vector2(6.6, 3.6), false, 1.0)
+	await get_tree().process_frame
+	check(st0 >= 0 and int(sent_one("tile").get("st", -2)) == st0, "U1: the same drag's tiles carry one number (st)")
+	input.tile_brush.reset_drag()  # the button pressed again
+	input.tile_brush.paint("concrete", Vector2(4.6, 3.6), false, 1.0)
+	await get_tree().process_frame
+	check(int(sent_one("tile").get("st", st0)) != st0, "U1: another drag, another number")
 	input.tile_brush.mine(Vector2(4.6, 3.6), 1.0)
 	await get_tree().process_frame
-	check(int(sent_one("tile_mine").get("n", 0)) == 2, "the right button mines the tiles under the brush")
+	var mined := sent_one("tile_mine")
+	check(int(mined.get("n", 0)) == 2, "the right button mines the tiles under the brush")
+	input.tile_brush.mine(Vector2(6.6, 3.6), 1.0)
+	var mined_again := sent_one("tile_mine")
+	for i in 3:
+		await get_tree().process_frame
+	input.tile_brush.mine(Vector2(6.6, 3.6), 1.0)
+	var mined_later := sent_one("tile_mine")
+	check(mined.has("st") and int(mined_again.get("st", -1)) == int(mined["st"]) and int(mined_later.get("st", -1)) != int(mined["st"]),
+		"U1: mining while the button stays down is one drag; held again after a pause, another: %s %s %s" % [mined, mined_again, mined_later])
 	input.cursor_item = "hazard-concrete"
 	input._rotate(false)
 	input.tile_brush.paint("hazard-concrete", Vector2(8.5, 3.5), true, 1.0)
@@ -2568,8 +2746,11 @@ func _build_tools(hud: Hud) -> void:
 	check(not free_arrows.is_empty() and free_arrows.all(func(e): return e[3] == "free")
 		and free_arrows.any(func(e): return e[0] == Vector2i(1, 0)) and input.rail_planner._arrows[0].visible,
 		"holding rails shows Factorio's arrows at the free rail ends near the cursor (D2): %s" % [free_arrows])
+	var rail_sfx := _fake_sfx()
 	check(input.rail_planner.click("rail", Vector2(1.2, -0.4), false) and input.rail_planner.anchor["pos"] == Vector2i(1, 0),
 		"a click by a free rail end anchors the planner there")
+	check(rail_sfx.played == ["rail_plan_start"], "W2: the rail planner taking a rail end plays rail_plan_start once: %s" % [rail_sfx.played])
+	_drop_fake_sfx(rail_sfx)
 	input.rail_planner.update("rail", true, Vector2(1, -10), false)
 	check(input.rail_planner.arrows.size() == 1 and input.rail_planner.arrows[0][3] == "anchored",
 		"once anchored only the anchored end's arrow is drawn")
@@ -2648,6 +2829,32 @@ func _build_tools(hud: Hud) -> void:
 	input.rail_planner.clear()
 	world._remove(61)
 	world._remove(62)
+	# B5: with rails held a Ctrl+click is the planner's build with obstacle avoidance, not a fast transfer:
+	# from the rail's south end round a furnace on the line, sent as ghosts.
+	world._add([63, 8, 1 * 256, 13 * 256, 0])
+	check(input.rail_planner.click("rail", Vector2(1.2, 2.4), false) and input.rail_planner.anchor.get("pos") == Vector2i(1, 2),
+		"B5: anchored at the rail's south end")
+	input.has_ground = true
+	input.ground = Vector2(1, 26)
+	input.rail_planner.update("rail", true, Vector2(1, 26), false, RailPlanner.MODE_AVOID)
+	var round_furnace: Array = input.rail_planner.path.duplicate()
+	sent()
+	var ctrl_click := InputEventMouseButton.new()
+	ctrl_click.button_index = MOUSE_BUTTON_LEFT
+	ctrl_click.pressed = true
+	ctrl_click.ctrl_pressed = true
+	input._mouse_button(ctrl_click)
+	var ctrl_up := ctrl_click.duplicate() as InputEventMouseButton
+	ctrl_up.pressed = false
+	input._input(ctrl_up)
+	await get_tree().process_frame
+	var avoid_cmd := sent_one("rails")
+	check(not round_furnace.is_empty() and round_furnace.all(func(p): return str(p["state"]) == "ghost")
+		and int(avoid_cmd.get("ghost", 0)) == 1 and (avoid_cmd.get("l", []) as Array).size() == round_furnace.size()
+		and round_furnace.any(func(p): return str(p["name"]).begins_with("curved")),
+		"B5: Ctrl+click builds the path round the furnace as ghosts (`rails` ghost 1): %s" % [avoid_cmd])
+	input.rail_planner.clear()
+	world._remove(63)
 
 	# --- drag building ------------------------------------------------------------------------------
 	var belt: ProtoDB.EntityProto = world.protos.entity(1)
@@ -2884,6 +3091,43 @@ func _build_tools(hud: Hud) -> void:
 	check(hover_cover == Rect2(2, 28, 5, 5), "J4: a pole hovered shows its own area: %s" % [hover_cover])
 	world._remove(66)
 	world._remove(67)
+	# B2: a turret held shows its range and those of the turrets of its kind round it (a ghost of one too),
+	# not another kind's; the mesh is laid again only when that changes; Alt-mode shows every kind's.
+	world.protos.add_entities([[9940, "t-gun-turret", "ammo-turret", -1, -1, 1, 1, 0, 0, 0, 2, 2],
+		[9941, "t-laser-turret", "electric-turret", -1, -1, 1, 1, 0, 0, 0, 2, 2], [9942, "entity-ghost", "entity-ghost", -0.5, -0.5, 0.5, 0.5, 0, 0, 0, 1, 1]])
+	m.eprops[9940] = {"under": 0.0, "wire": 0.0, "supply": 0.0, "x": {"tr": 18}}
+	m.eprops[9941] = {"under": 0.0, "wire": 0.0, "supply": 0.0, "x": {"tr": 24}}
+	world._add([75, 9940, 10 * 256, 20 * 256, 0])
+	world._add([76, 9941, 14 * 256, 20 * 256, 0])
+	world._add([77, 9942, 18 * 256, 20 * 256, 0, {"gh": 9940}])
+	var tr := TurretRangesScript.new()
+	tr.world = world
+	tr.update(9940, Vector2(6, 24), 0, [], Vector2.ZERO, 0, false, Vector2(6, 24), true, m.eprops)
+	var tr_at: Array = tr.rings.map(func(r: Array) -> Vector2: return r[0])
+	check(tr_at == [Vector2(6, 24), Vector2(10, 20), Vector2(18, 20)] and tr.visible and tr.builds == 1,
+		"B2: the held turret's range, then its kind's round it (the ghost's too), not the laser turret's: %s" % [tr_at])
+	tr.update(9940, Vector2(6, 24), 0, [], Vector2.ZERO, 0, false, Vector2(6, 24), true, m.eprops)
+	check(tr.builds == 1, "B2: a still cursor doesn't lay the rings again: %d" % tr.builds)
+	tr.update(9940, Vector2(7, 24), 0, [], Vector2.ZERO, 0, false, Vector2(7, 24), true, m.eprops)
+	check(tr.builds == 2 and tr.rings[0][0] == Vector2(7, 24), "B2: the cursor moved, the rings follow")
+	tr.update(-1, Vector2.ZERO, 0, [], Vector2.ZERO, 0, true, Vector2(14, 20), true, m.eprops)
+	check(not tr.visible and tr.rings.is_empty(), "B2: Alt-mode with nothing held draws no rings by default")
+	tr.update(-1, Vector2.ZERO, 0, [], Vector2.ZERO, 0, false, Vector2(14, 20), true, m.eprops, 9941, Vector2(14, 20), 0)
+	check(tr.visible and tr.rings.size() == 1 and float(tr.rings[0][1]) == 24.0, "B2: a hovered turret shows its own range alone: %s" % [tr.rings])
+	tr.update(-1, Vector2.ZERO, 0, [], Vector2.ZERO, 0, false, Vector2(14, 20), true, m.eprops)
+	check(not tr.visible, "B2: hover gone, no rings")
+	TurretRangesScript.alt_all = true
+	tr.update(-1, Vector2.ZERO, 0, [], Vector2.ZERO, 0, true, Vector2(14, 20), true, m.eprops)
+	TurretRangesScript.alt_all = false
+	check(tr.rings.size() == 3 and tr.rings[0][0] == Vector2(14, 20), "B2: Alt-mode, every turret's round the cursor, nearest first: %s" % [tr.rings.map(func(r: Array) -> Vector2: return r[0])])
+	tr.update(-1, Vector2.ZERO, 0, [[9941, Vector2(1, 0), 0]], Vector2(30, 5), 3, false, Vector2(30, 5), true, m.eprops)
+	check(tr.rings.size() == 2 and tr.rings[0][0] == Vector2(31, 5) and float(tr.rings[1][1]) == 24.0,
+		"B2: a blueprint's turrets and the built ones of their kinds: %s" % [tr.rings])
+	tr.update(-1, Vector2.ZERO, 0, [], Vector2.ZERO, 0, false, Vector2.ZERO, true, m.eprops)
+	check(not tr.visible and tr.rings.is_empty(), "B2: nothing held, no rings")
+	tr.free()
+	for u in [75, 76, 77]:
+		world._remove(u)
 	# J9: the build cursor shows a splitter over belts as buildable (it replaces them), not red; the
 	# drag's own checks still see the belts.
 	world.protos.add_entities([[9913, "test-splitter", "splitter", -1, -0.5, 1, 0.5, 0, 0, 0, 2, 1]])
@@ -3172,6 +3416,45 @@ func _build_tools(hud: Hud) -> void:
 	var res_stop: Dictionary = rb.snap_and_marks(world, world.protos.entity(9931), Vector2(16.8, 11.2), 0, false)
 	check(bool(res_stop["snapped"]) and bool(res_stop["valid"]) and (res_stop["pos"] as Vector2) == Vector2(17.0, 11.0),
 		"C1: train-stop snaps 2 tiles off straight rail: %s" % [res_stop.get("pos")])
+	# P1 (TRAIN-GAPS): holding that stop, the boxes where a stopping train's stocks stand, along the rails behind
+	# it (train_vis.gd), as many as Interface → "Train visualization length"; G2: with "Show rail block
+	# visualization" off, a held signal shows no block colours (its spots stay).
+	for k_p1 in 9:  # rails on to y 31, the chunk's edge: 22 tiles behind the stop rail's end at y 10
+		world._add([9600 + k_p1, 7, 15 * 256, (15 + 2 * k_p1) * 256, 0])
+	var was_len: Variant = Settings.get_value("interface", "train_vis_length")
+	var was_blk: Variant = Settings.get_value("interface", "rail_block_vis")
+	var prev_rb_p1 = input.rail_blocks
+	input.rail_blocks = rb
+	input.hold("train-stop")
+	input.hovered = null
+	input.hovered_mover = []
+	input.has_ground = true
+	input.ground = Vector2(16.8, 11.2)
+	Settings.set_value("interface", "train_vis_length", 2, false)
+	input._update_highlights()
+	var two: Array = input.train_vis.shown.duplicate()
+	Settings.set_value("interface", "train_vis_length", 5, false)
+	input._update_highlights()
+	var fit: Array = input.train_vis.shown.duplicate()
+	check(two.size() == 2 and bool(two[1]["last"]) and (two[0]["c"] as Vector2) == Vector2(15, 14)
+		and fit.size() == 3 and not fit.any(func(bx: Dictionary) -> bool: return bool(bx["last"])),
+		"P1: a held stop shows its train's boxes from 4 tiles behind the rail end, 2 for a length of 2 (the last yellow), the 3 that fit for 5: %s %s" % [two, fit])
+	Settings.set_value("interface", "rail_block_vis", false, false)
+	rb.show_blocks = false
+	var no_blk: Dictionary = rb.snap_and_marks(world, world.protos.entity(9930), Vector2(13.6, 12.3), 8, false)
+	rb.show_blocks = true
+	var with_blk: Dictionary = rb.snap_and_marks(world, world.protos.entity(9930), Vector2(13.6, 12.3), 8, false)
+	var lines_of := func(res: Dictionary) -> int: return (res["marks"] as Array).filter(func(mk: Dictionary) -> bool: return str(mk.get("k", "")) == "line").size()
+	check(int(lines_of.call(no_blk)) == 0 and int(lines_of.call(with_blk)) > 0 and bool(no_blk["valid"]),
+		"G2: Show rail block visualization off: no block lines (%d, on %d), the spot still snaps" % [lines_of.call(no_blk), lines_of.call(with_blk)])
+	Settings.set_value("interface", "train_vis_length", was_len, false)
+	Settings.set_value("interface", "rail_block_vis", was_blk, false)
+	input.hold("")
+	input.has_ground = false
+	input.rail_blocks = prev_rb_p1
+	for k_p1 in 9:
+		world._remove(9600 + k_p1)
+	sent()
 	# Elevated straight rail snap sets el=1.
 	world._add([9943, 9932, 23 * 256, 11 * 256, 0])
 	var res_el: Dictionary = rb.snap_and_marks(world, world.protos.entity(9930), Vector2(24.4, 12.3), 0, false)
@@ -3612,6 +3895,7 @@ func _build_tools(hud: Hud) -> void:
 	for u_6 in [9994, 9995, 9996]:
 		world._remove(u_6)
 	sent()
+	_action_sounds(hud, input, world)
 	m.has_slots = had_slots
 	for tool in [input.tile_brush, input.rail_planner, input.capsule_aim]:
 		tool.queue_free()
@@ -3625,6 +3909,544 @@ func _build_tools(hud: Hud) -> void:
 	world.free()
 
 
+## v032-snd-w2: a recording stand-in for Sfx's instance (utility sounds by name, play_ui's files by path), put in
+## place; _drop_fake_sfx puts the real one back.
+var _sfx_was = null
+
+
+func _fake_sfx() -> Node:
+	const Sfx := preload("res://scripts/fx/sfx.gd")
+	var script := GDScript.new()
+	script.source_code = "extends Node\nvar played := []\nvar gains := []\nfunc play_flat(path: String, volume: float, kind := \"\", bus := \"UI\") -> void:\n\tplayed.append(path.get_file().get_basename())\nfunc utility(name: String, pos: Variant = null, kind := \"\", gain := 1.0) -> bool:\n\tplayed.append(name)\n\tgains.append(gain)\n\treturn true\n"
+	script.reload()
+	var node: Node = script.new()
+	_sfx_was = Sfx.instance
+	Sfx.instance = node
+	return node
+
+
+func _drop_fake_sfx(node: Node) -> void:
+	const Sfx := preload("res://scripts/fx/sfx.gd")
+	Sfx.instance = _sfx_was
+	node.free()
+
+
+## v032-snd-w2 (sound wave W2): each of the player's actions plays its Factorio sound once, the selection tools
+## their started/ended sounds, client refusals cannot_build; --action-sounds=off silent.
+func _action_sounds(hud: Hud, input: PlayerInput, world: WorldMirror) -> void:
+	const ActionSounds := preload("res://scripts/player/action_sounds.gd")
+	var m: UiModel = hud.ui.model
+	var fake := _fake_sfx()
+	var heard := func() -> Array:
+		var out: Array = fake.played.duplicate()
+		fake.played.clear()
+		return out
+	input.hovered = null
+	input.hovered_mover = []
+	input.has_ground = true
+	input.ground = Vector2(3.5, 3.5)
+	# Q: with something held and nothing under the mouse it clears the cursor (at 0.6); with nothing held, nothing.
+	input.hold("transport-belt")
+	fake.gains.clear()
+	input._pipette_or_clear()
+	check(heard.call() == ["clear_cursor"] and fake.gains == [ActionSounds.CLEAR_CURSOR_GAIN] and input.cursor_item == "",
+		"W2: Q with an item held plays clear_cursor once at 0.6: %s" % [fake.gains])
+	input._pipette_or_clear()
+	check(heard.call().is_empty(), "W2: Q with nothing held over nothing plays nothing")
+	# Q over a building: the pipette.
+	world._add([99950, 1, 8 * 256 + 128, 8 * 256 + 128, 0])
+	input.hovered = world.entities[99950]
+	input.ground = Vector2(8.5, 8.5)
+	input._pipette_or_clear()
+	var piped: Array = heard.call()
+	check(piped == ["smart_pipette"] and input.cursor_item == "transport-belt", "W2: Q over a belt is the pipette, smart_pipette once: %s, %s" % [piped, input.cursor_item])
+	input.hovered = null
+	world._remove(99950)
+	# The next weapon.
+	var guns_were: Array = hud.guns
+	var gun_was := hud.selected_gun
+	hud.guns = [["pistol", "firearm-magazine", 10], ["submachine-gun", "firearm-magazine", 5]]
+	hud.selected_gun = 1
+	input._next_gun()
+	check(heard.call() == ["switch_gun"] and sent_one("gun").get("i") == 2, "W2: the next weapon plays switch_gun once")
+	hud.guns = guns_were
+	hud.selected_gun = gun_was
+	# Undo and redo (the table has no redo sound: undo's), nothing to undo: silent.
+	input._undo.clear()
+	input._redo.clear()
+	input.undo()
+	check(heard.call().is_empty(), "W2: nothing to undo plays nothing")
+	input._undo.append({"do": "build", "item": "transport-belt", "x": 3.5, "y": 3.5, "d": 0})
+	input.undo()
+	var undone: Array = heard.call()
+	input.redo()
+	var redone: Array = heard.call()
+	check(undone == ["undo"] and redone == ["undo"], "W2: Ctrl+Z and Ctrl+Y play undo once each: %s, %s" % [undone, redone])
+	input._undo.clear()
+	input._redo.clear()
+	sent()
+	# The held item's quality, through the unlocked ones; at the end of the list nothing changes and nothing plays.
+	var q_were: Array = m.planners.qualities
+	m.planners.qualities = [["normal", 0, true], ["uncommon", 1, true]]
+	input.hold("transport-belt")
+	input.cycle_quality(1)
+	var q_up: Array = heard.call()
+	input.cycle_quality(1)
+	check(q_up == ["change_quality"] and heard.call().is_empty() and input.cursor_quality == "uncommon",
+		"W2: the held item's quality plays change_quality once, not past the last: %s" % [q_up])
+	m.planners.qualities = q_were
+	input.hold("")
+	# A book's pages: only with a book in hand from a slot.
+	input.hold("blueprint-book")
+	input.cursor_slot = 0
+	input._cycle_book(1)
+	var no_book: Array = heard.call()
+	input.cursor_slot = 7
+	input._cycle_book(1)
+	check(no_book.is_empty() and heard.call() == ["cycle_blueprint_book"], "W2: a held book's next page plays cycle_blueprint_book once: %s" % [no_book])
+	input.cursor_slot = 0
+	input.hold("")
+	# Alt-mode on and off as Alt is let go.
+	var alt_was: bool = hud.ui.alt_mode
+	var alt_up := InputEventKey.new()
+	alt_up.keycode = KEY_ALT
+	alt_up.physical_keycode = KEY_ALT
+	alt_up.pressed = false
+	input._alt_clicked = false
+	input._unhandled_input(alt_up)
+	var alt_on: Array = heard.call()
+	input._unhandled_input(alt_up)
+	check(alt_on == ["toggle_show_entity_info"] and heard.call() == ["toggle_show_entity_info"] and hud.ui.alt_mode == alt_was,
+		"W2: Alt-mode on and off plays toggle_show_entity_info once each: %s" % [alt_on])
+	hud.ui.set_alt_mode(alt_was)
+	# Ctrl+V with something in the clipboard: paste_activated; an empty one is refused (W2b: cannot_build).
+	var clip_was: Array = m.clipboard
+	var ctrl_v := Controls.key_event(KEY_V | KEY_MASK_CTRL)
+	ctrl_v.pressed = true
+	m.clipboard = []
+	ActionSounds.reset_refuse_gap()
+	input._unhandled_input(ctrl_v)
+	var empty_paste: Array = heard.call()
+	m.clipboard = [[1, 0, 0, 0]]
+	input._unhandled_input(ctrl_v)
+	var full_paste: Array = heard.call()
+	check(empty_paste == ["cannot_build"] and full_paste == ["paste_activated"] and input.cursor_tool == "paste",
+		"W2: Ctrl+V takes the clipboard with paste_activated once (W2b: an empty one refused with cannot_build): %s %s" % [empty_paste, full_paste])
+	m.clipboard = clip_was
+	input.hold("")
+	# Selection tools: the started sound as the drag starts, the ended one as it is let go; Shift the cancel ones.
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_LEFT
+	press.pressed = true
+	press.position = Vector2(10, 10)
+	var release: InputEventMouseButton = press.duplicate()
+	release.pressed = false
+	input.ground = Vector2(3.5, 3.5)
+	var tool_sounds := {}
+	for tool in ["copy", "cut", "blueprint", "decon"]:
+		input.hold_tool(tool)
+		input._mouse_button(press)
+		var started: Array = heard.call()
+		input.ground = Vector2(6.5, 6.5)
+		input._input(release)
+		tool_sounds[tool] = [started, heard.call()]
+		input.ground = Vector2(3.5, 3.5)
+		input.hold("")
+	sent()
+	check(tool_sounds["copy"] == [["blueprint-select"], ["blueprint-create"]] and tool_sounds["cut"] == tool_sounds["copy"]
+		and tool_sounds["blueprint"] == tool_sounds["copy"]
+		and tool_sounds["decon"] == [["deconstruct-select-start"], ["deconstruct-select-end"]],
+		"W2: the copy, cut, blueprint and deconstruction tools' selection sounds, once at the start and the end: %s" % [tool_sounds])
+	input.hold("upgrade-planner")
+	var shift_press: InputEventMouseButton = press.duplicate()
+	shift_press.shift_pressed = true
+	input._mouse_button(shift_press)
+	var cancel_start: Array = heard.call()
+	var rpress: InputEventMouseButton = press.duplicate()
+	rpress.button_index = MOUSE_BUTTON_RIGHT
+	input._lmb_down = false
+	input._mouse_button(rpress)
+	var reverse_start: Array = heard.call()
+	var rrelease: InputEventMouseButton = rpress.duplicate()
+	rrelease.pressed = false
+	input._input(rrelease)
+	var reverse_end: Array = heard.call()
+	check(cancel_start == ["upgrade-cancel-start"] and reverse_start == ["upgrade-select-start"] and reverse_end == ["upgrade-select-end"],
+		"W2: the upgrade planner's Shift drag starts with upgrade-cancel-start, its right drag upgrade-select-start/-end: %s %s %s" % [
+			cancel_start, reverse_start, reverse_end])
+	input._lmb_down = false
+	input.hold("")
+	sent()
+	# The wire tool: its first end taken plays wire_pickup; letting go of it (the same end again) nothing.
+	input.wire_tool.world = world
+	input.wire_tool.model = m
+	world._add([99951, 5, 2 * 256 + 128, 2 * 256 + 128, 0])
+	input.hold_tool("copper-wire")
+	input.hovered = world.entities[99951]
+	input.ground = Vector2(2.5, 2.5)
+	input._wire_click(false)
+	var picked: Array = heard.call()
+	input._wire_click(false)
+	check(picked == ["wire_pickup"] and heard.call().is_empty() and input.wire_tool.from.is_empty(),
+		"W2: the wire tool's first end plays wire_pickup once, letting it go nothing: %s" % [picked])
+	input.hovered = null
+	input.hold("")
+	world._remove(99951)
+	sent()
+	# The client's own refusals: the message and cannot_build (the rail planner's bad path, out of reach remotely).
+	ActionSounds.reset_refuse_gap()  # W2b: refusals' sound at most once in REFUSE_GAP_MS
+	input.rail_planner.path = [{"state": "bad", "name": "straight-rail", "pos": Vector2(1, 1), "dir": 0}]
+	input.rail_planner.build("rail", false)
+	check(heard.call() == ["cannot_build"] and sent().is_empty(), "W2: the rail planner refusing a bad path plays cannot_build once")
+	input.rail_planner.path = []
+	ActionSounds.reset_refuse_gap()
+	ActionSounds.refuse(hud, "Out of reach")
+	check(heard.call() == ["cannot_build"], "W2: ActionSounds.refuse plays cannot_build once")
+	# v032-snd-w2b: every refusal, the client's own too: a blueprint placed with none in the inventory says so
+	# with cannot_build and sends nothing; the Factorio UI's refusals (hud_refuse) the same.
+	sent()
+	var item_was := input.cursor_item
+	var slot_was := input.cursor_slot
+	input.cursor_item = "zz-w2b-blueprint"
+	input.cursor_slot = 0
+	ActionSounds.reset_refuse_gap()
+	input.place_blueprint(Vector2(3, 3), 0)
+	check(heard.call() == ["cannot_build"] and sent().is_empty(), "W2b: a client-side refusal (no blueprint to place) plays cannot_build once")
+	input.cursor_item = item_was
+	input.cursor_slot = slot_was
+	ActionSounds.reset_refuse_gap()
+	hud.ui.hud_refuse("Put it in the inventory first")
+	check(heard.call() == ["cannot_build"], "W2b: a Factorio UI refusal (hud_refuse) plays cannot_build")
+	# A drag over many refused tiles (or the bridge's refusal a tile): one sound in REFUSE_GAP_MS, not one each.
+	ActionSounds.reset_refuse_gap()
+	for i in 6:
+		ActionSounds.refuse(hud, "You have no stone-furnace")
+		ActionSounds.refuse_sound(ActionSounds.REFUSE, true)  # main.gd's `msg` with `s`, `rf` = 1
+	var drag_heard: Array = heard.call()
+	check(drag_heard == ["cannot_build"], "W2b: 12 refusals in a row play cannot_build once: %s" % [drag_heard])
+	ActionSounds.reset_refuse_gap()
+	check(ActionSounds.refuse_sound(ActionSounds.REFUSE, true) and heard.call() == ["cannot_build"],
+		"W2b: after the gap the next refusal plays again")
+	# A held command refused again at each resend (0.15 s): the same text sounds once in REPEAT_GAP_MS, a
+	# different text after the short gap, the same text again after the repeat gap.
+	ActionSounds.reset_refuse_gap()
+	check(ActionSounds.refuse_sound(ActionSounds.REFUSE, true, "Can't mine that") and heard.call() == ["cannot_build"],
+		"W2b fix: the first refusal of a text plays")
+	ActionSounds._refused_at -= 150  # a resend later: past the 100 ms gap, inside the repeat gap
+	ActionSounds._refused_text_at -= 150
+	check(not ActionSounds.refuse_sound(ActionSounds.REFUSE, true, "Can't mine that") and heard.call().is_empty(),
+		"W2b fix: the same text 150 ms later (a held resend) is silent")
+	ActionSounds._refused_at -= 150
+	ActionSounds._refused_text_at -= 150
+	check(ActionSounds.refuse_sound(ActionSounds.REFUSE, true, "Out of reach") and heard.call() == ["cannot_build"],
+		"W2b fix: a different text past the 100 ms gap plays")
+	ActionSounds._refused_at -= 150
+	check(ActionSounds.refuse_sound(ActionSounds.REFUSE, true, "Out of reach") == false,
+		"W2b fix: the different text again inside the repeat gap is silent")
+	ActionSounds._refused_at -= ActionSounds.REPEAT_GAP_MS
+	ActionSounds._refused_text_at -= ActionSounds.REPEAT_GAP_MS
+	heard.call()
+	check(ActionSounds.refuse_sound(ActionSounds.REFUSE, true, "Out of reach") and heard.call() == ["cannot_build"],
+		"W2b fix: the same text after the repeat gap plays again")
+	# --action-sounds=build: W2's building and reach refusals only.
+	var args_build := Switches.args()
+	Switches.set_test_args(PackedStringArray(["--action-sounds=build"]))
+	ActionSounds.reset_refuse_gap()
+	ActionSounds.refuse(hud, "You have no stone-furnace")
+	ActionSounds.refuse_sound(ActionSounds.REFUSE, true)
+	var build_wide: Array = heard.call()
+	ActionSounds.refuse(hud, "Out of reach", false)
+	var build_narrow: Array = heard.call()
+	check(build_wide.is_empty() and build_narrow == ["cannot_build"] and not ActionSounds.every_refusal() and ActionSounds.on(),
+		"W2b: --action-sounds=build plays only building and reach refusals: %s %s" % [build_wide, build_narrow])
+	Switches.set_test_args(args_build)
+	ActionSounds.reset_refuse_gap()
+	# The bridge's `ui_sfx` wire values follow the switch; the paste refusals' cannot-build as before W2.
+	check(ActionSounds.allows("wire_connect_pole") and ActionSounds.allows("cannot-build"), "W2: with the switch on every ui_sfx plays")
+	# --action-sounds=off: all silent, as before W2.
+	var args_were := Switches.args()
+	Switches.set_test_args(PackedStringArray(["--action-sounds=off"]))
+	input.hold("transport-belt")
+	input._pipette_or_clear()
+	input.hold_tool("decon")
+	input._mouse_button(press)
+	input._input(release)
+	input.hold("")
+	ActionSounds.refuse(hud, "Out of reach")
+	var off_heard: Array = heard.call()
+	check(off_heard.is_empty() and not ActionSounds.allows("wire_disconnect") and ActionSounds.allows("cannot-build"),
+		"W2: --action-sounds=off plays none of them (a paste refusal's cannot-build still): %s" % [off_heard])
+	Switches.set_test_args(args_were)
+	sent()
+	input.has_ground = false
+	_drop_fake_sfx(fake)
+
 ## The map's layers (map_layers.gd) draw again only the layer whose data changed, into a SubViewport
 ## that renders once each time (the minimap had drawn every layer four times a second: 15-20 ms
 ## each on a big base, the stutter standing still); the map view still draws them.
+
+
+## QOL batch 2 at the cursor: B3 (Shift+wheel while pasting steps through the bridge's last copies,
+## `clip_cycle`), B4 (a held blueprint's Shift / Ctrl+arrows and the snap toggle, blueprint_nudge.gd, and an
+## absolutely snapped one drawn where 2.1.24 builds it), B6 (the drop arrow on the lane a tie goes to,
+## drop_lane.gd) and Factorio's "Pick ghost item if no items are available".
+func _qol2_build_cursor(hud: Hud) -> void:
+	PlayerInput.define_actions()
+	var ui = hud.ui
+	var m: UiModel = ui.model
+	var pl = ui.planners
+	var FactorioKeys = load("res://scripts/player/factorio_keys.gd")
+	var FactorioSettings = load("res://scripts/menu/factorio_settings.gd")
+	var Nudge = load("res://scripts/player/blueprint_nudge.gd")
+	var Lane = load("res://scripts/player/drop_lane.gd")
+	var world := WorldMirror.new()
+	world.protos.add_entities([
+		[1, "transport-belt", "transport-belt", -0.4, -0.4, 0.4, 0.4, 200, 180, 0, 1, 1],
+		[2, "inserter", "inserter", -0.15, -0.15, 0.15, 0.15, 200, 180, 0, 1, 1],
+		[3, "wooden-chest", "container", -0.35, -0.35, 0.35, 0.35, 150, 110, 60, 1, 1],
+		[4, "burner-mining-drill", "mining-drill", -0.7, -0.7, 0.7, 0.7, 120, 120, 120, 2, 2],
+	])
+	world.protos.item_places = {"wooden-chest": "wooden-chest"}
+	var cv := ChunkView.new()
+	world.chunks[Vector2i.ZERO] = cv
+	var input := PlayerInput.new()
+	input.world = world
+	input.hud = hud
+	input.tile_brush.pi = input
+	input.drag.pi = input
+	var player_was = ui.player
+	var hand_was: Dictionary = ui.hand
+	var had_slots: Array = m.main_slots
+	var had_has := m.has_slots
+	var had_counts: Dictionary = m.counts.duplicate()
+	ui.player = input
+	ui.hand = {}
+	sent()
+
+	# --- B3: the clipboard history while pasting ---------------------------------------------------
+	check(InputMap.has_action("cycle_clipboard_forwards") and InputMap.has_action("cycle_clipboard_backwards")
+		and InputMap.action_get_events("cycle_clipboard_forwards").is_empty()
+		and FactorioKeys.ACTIONS.get("cycle-clipboard-forwards") == "cycle_clipboard_forwards"
+		and FactorioKeys.ACTIONS.get("cycle-clipboard-backwards") == "cycle_clipboard_backwards"
+		and ControlsInfo.ACTIONS["cycle_clipboard_forwards"] == ["Tools", "Next clipboard"]
+		and ControlsInfo.ACTIONS["cycle_clipboard_backwards"] == ["Tools", "Previous clipboard"],
+		"B3: Next / Previous clipboard are controls (no key by default: Shift+wheel), under Factorio's names, read from its config.ini")
+	var wheel := func(up: bool) -> void:
+		var mb := InputEventMouseButton.new()
+		mb.button_index = MOUSE_BUTTON_WHEEL_UP if up else MOUSE_BUTTON_WHEEL_DOWN
+		mb.pressed = true
+		mb.shift_pressed = true
+		input._mouse_button(mb)
+	input.cursor_tool = "paste"
+	wheel.call(true)
+	var up_sent := sent()
+	wheel.call(false)
+	var down_sent := sent()
+	check(up_sent == [{"t": "clip_cycle", "s": 1.0}] and down_sent == [{"t": "clip_cycle", "s": -1.0}],
+		"B3: while pasting, Shift+wheel up asks for the next clipboard, down the previous (clip_cycle): %s %s" % [up_sent, down_sent])
+	var f11 := Controls.key_event(KEY_F11)
+	InputMap.action_add_event("cycle_clipboard_backwards", f11)
+	var f11_press := Controls.key_event(KEY_F11)
+	f11_press.pressed = true
+	input._unhandled_input(f11_press)
+	var key_sent := sent()
+	PlayerInput.clipboard_history = false
+	input._unhandled_input(f11_press)
+	var off_sent := sent()
+	PlayerInput.clipboard_history = true
+	input.cursor_tool = ""
+	input._unhandled_input(f11_press)
+	var not_pasting := sent()
+	InputMap.action_erase_event("cycle_clipboard_backwards", f11)
+	check(key_sent == [{"t": "clip_cycle", "s": -1.0}] and off_sent.is_empty() and not_pasting.is_empty(),
+		"B3: a key bound to it does the same; not with --clipboard-history=off, nor without the paste tool: %s %s %s" % [key_sent, off_sent, not_pasting])
+
+	# --- B4: a held blueprint's keys -------------------------------------------------------------------
+	var chest_bp := func(snap: Variant, absolute: bool, at := Vector2(0.5, 0.5)) -> Dictionary:
+		var body := {"item": "blueprint", "version": 562954249961473,
+			"entities": [{"entity_number": 1, "name": "wooden-chest", "position": {"x": at.x, "y": at.y}}]}
+		if snap is Dictionary:
+			body["snap-to-grid"] = snap
+			if absolute:
+				body["absolute-snapping"] = true
+		return {"blueprint": body}
+	var arrow_key := func(code: Key, shift: bool, ctrl: bool) -> void:
+		var ev := Controls.key_event(code | (KEY_MASK_SHIFT if shift else 0) | (KEY_MASK_CTRL if ctrl else 0))
+		ev.pressed = true
+		input._unhandled_input(ev)
+	var written := func() -> Dictionary:
+		var w := sent_one("bp_set")
+		return BpString.decode(str(w.get("s", ""))) if w.get("i") == 1.0 else {}
+	var first_at := func(r: Dictionary) -> Vector2:
+		var b := BpString.body(r)
+		if BpString.kind(r) == "blueprint_book":
+			b = BpString.body(BpString.pages(r)[0][1])
+		var p: Dictionary = (b["entities"] as Array)[0]["position"]
+		return Vector2(float(p["x"]), float(p["y"]))
+	var drawn_at := func(where: Vector2) -> Vector2:
+		var entries: Array = pl.held_preview(world.protos)
+		return input.blueprint_preview_centre(where) + (entries[0]["at"] as Vector2)
+	check(Controls.default_pair("move_blueprint_entities_up") == [KEY_UP | KEY_MASK_SHIFT, 0]
+		and Controls.default_pair("move_blueprint_absolute_grid_right") == [KEY_RIGHT | KEY_MASK_CTRL, 0]
+		and Controls.default_pair("toggle_blueprint_snap_to_grid") == [0, 0]
+		and FactorioKeys.ACTIONS.get("move-blueprint-entities-left") == "move_blueprint_entities_left"
+		and FactorioKeys.ACTIONS.get("toggle-blueprint-snap-to-grid") == "toggle_blueprint_snap_to_grid"
+		and ControlsInfo.ACTIONS["move_blueprint_absolute_grid_down"] == ["Miscellaneous", "Move blueprint absolute grid down"],
+		"B4: Factorio's move-blueprint keys (Shift+arrows the entities, Ctrl+arrows the absolute grid) and the unbound snap toggle")
+	m.set_inventory_slots([["blueprint", 1]], 80)
+	input.hold("blueprint", 1)
+	pl.held_slot = 1
+	pl.held_record = chest_bp.call({"x": 4, "y": 4}, true)
+	sent()
+	var at := Vector2(10.3, 10.7)
+	# 2.1.24 (a headless check): a chest at blueprint (0.5, 0.5) in a 4-grid with the cursor at
+	# (10.3, 10.7) is built at (8.5, 8.5); moved to (0.5, -0.5), at (8.5, 7.5); the grid's offset at
+	# (1, 0), at (9.5, 8.5); (3, 0) (Ctrl+left from 0), at (7.5, 8.5).
+	var before: Vector2 = drawn_at.call(at)
+	PlayerInput.blueprint_nudge = false
+	var old_drawn: Vector2 = drawn_at.call(at)
+	arrow_key.call(KEY_UP, true, false)
+	var off_wrote: Dictionary = written.call()
+	PlayerInput.blueprint_nudge = true
+	check(before.is_equal_approx(Vector2(8.5, 8.5)) and old_drawn.is_equal_approx(Vector2(9.5, 9.5)) and off_wrote.is_empty(),
+		"B4: an absolutely snapped blueprint is drawn where 2.1.24 builds it (8.5, 8.5; round the cell's middle with --blueprint-nudge=off, %s), and the keys do nothing then: %s" % [old_drawn, before])
+	arrow_key.call(KEY_UP, true, false)
+	var moved: Dictionary = written.call()
+	var after_up: Vector2 = drawn_at.call(at)
+	check(not moved.is_empty() and (first_at.call(moved) as Vector2).is_equal_approx(Vector2(0.5, -0.5))
+		and (first_at.call(pl.held_record) as Vector2).is_equal_approx(Vector2(0.5, -0.5)) and after_up.is_equal_approx(Vector2(8.5, 7.5)),
+		"B4: Shift+Up moves its entities a tile up, written back to its slot (bp_set) and drawn there (8.5, 7.5): %s %s" % [first_at.call(moved) if not moved.is_empty() else moved, after_up])
+	arrow_key.call(KEY_DOWN, true, false)
+	sent()
+	arrow_key.call(KEY_RIGHT, false, true)
+	var grid_moved: Dictionary = written.call()
+	var after_right: Vector2 = drawn_at.call(at)
+	arrow_key.call(KEY_LEFT, false, true)
+	arrow_key.call(KEY_LEFT, false, true)
+	var wrapped: Dictionary = written.call()
+	var after_wrap: Vector2 = drawn_at.call(at)
+	var rel_of := func(r: Dictionary) -> Vector2:
+		var v = BpString.body(r).get("position-relative-to-grid")
+		return Vector2(float(v["x"]), float(v["y"])) if v is Dictionary else Vector2.INF
+	check((rel_of.call(grid_moved) as Vector2).is_equal_approx(Vector2(1, 0)) and after_right.is_equal_approx(Vector2(9.5, 8.5))
+		and BpString.body(pl.held_record).get("position-relative-to-grid") == {"x": 3, "y": 0} and after_wrap.is_equal_approx(Vector2(7.5, 8.5))
+		and not wrapped.is_empty(),
+		"B4: Ctrl+Right moves its absolute grid a tile (offset 1: 9.5), and twice left from there wraps to 3 (7.5): %s %s %s" % [BpString.body(grid_moved).get("position-relative-to-grid"), after_right, after_wrap])
+	pl.held_record = chest_bp.call({"x": 4, "y": 4}, false)
+	arrow_key.call(KEY_UP, true, false)
+	arrow_key.call(KEY_RIGHT, false, true)
+	check(sent().is_empty() and (first_at.call(pl.held_record) as Vector2).is_equal_approx(Vector2(0.5, 0.5)),
+		"B4: with relative snapping (or none) the moves do nothing, as Factorio's act only with absolute snapping")
+	pl.held_record = chest_bp.call({"x": 4, "y": 4}, true)
+	pl.held_record["blueprint"]["position-relative-to-grid"] = {"x": 2, "y": 1}
+	var said_off: String = Nudge.key(pl, "toggle_blueprint_snap_to_grid")
+	var off_body: Dictionary = BpString.body(pl.held_record).duplicate()
+	var said_on: String = Nudge.key(pl, "toggle_blueprint_snap_to_grid")
+	var on_body: Dictionary = BpString.body(pl.held_record)
+	pl.held_record = chest_bp.call(null, false)
+	var said_new: String = Nudge.key(pl, "toggle_blueprint_snap_to_grid")
+	var new_body: Dictionary = BpString.body(pl.held_record)
+	var toggles := sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "bp_set")
+	check(said_off == "Disabled snap to grid." and not off_body.has("snap-to-grid") and not off_body.has("absolute-snapping")
+		and said_on == "Enabled absolute snap to grid." and on_body.get("snap-to-grid") == {"x": 4, "y": 4}
+		and on_body.get("absolute-snapping") == true and on_body.get("position-relative-to-grid") == {"x": 2, "y": 1}
+		and said_new == "Enabled relative snap to grid." and new_body.get("snap-to-grid") == {"x": 1, "y": 1}
+		and toggles.size() == 3,
+		"B4: the snap toggle turns it off and back on as it was, with Factorio's messages; a blueprint without snapping gets a grid its size, relative: %s / %s / %s %s" % [said_off, said_on, said_new, new_body.get("snap-to-grid")])
+	# A book: its active page moves, and the whole book is written back.
+	var page: Dictionary = chest_bp.call({"x": 4, "y": 4}, true)
+	page["index"] = 0
+	pl.held_record = {"blueprint_book": {"item": "blueprint-book", "active_index": 0, "version": 562954249961473, "blueprints": [page]}}
+	input.cursor_item = "blueprint-book"
+	arrow_key.call(KEY_LEFT, true, false)
+	var book: Dictionary = written.call()
+	input.cursor_item = "blueprint"
+	check(BpString.kind(book) == "blueprint_book" and (first_at.call(book) as Vector2).is_equal_approx(Vector2(-0.5, 0.5)),
+		"B4: a held book's active page moves, the book written back: %s" % [first_at.call(book) if not book.is_empty() else book])
+	input.hold("")
+	pl.held_record = {}
+	pl.held_slot = 0
+	sent()
+
+	# --- B6: the drop arrow on the lane ----------------------------------------------------------------
+	var fx := func(v: float) -> int: return roundi(v * 256.0)
+	world._add([71, 1, fx.call(0.5), fx.call(1.5), 0])  # a belt going north under a north-facing inserter's drop
+	world._add([72, 1, fx.call(2.5), fx.call(1.5), 4])  # one going east: the drop is on its far lane anyway
+	world._add([73, 1, fx.call(4.5), fx.call(1.5), 0, {"s": "l"}])  # a curve: no tie
+	var ix := {"ip": [0, -1], "id": [0, 1.2]}
+	var drop := Vector2(0.5, 1.7)
+	var tie: Vector2 = Lane.shift(world, drop, false)
+	var tie_flipped: Vector2 = Lane.shift(world, drop, true)
+	var across: Vector2 = Lane.shift(world, Vector2(2.5, 1.7), false)
+	var curve: Vector2 = Lane.shift(world, Vector2(4.5, 1.7), false)
+	var nothing: Vector2 = Lane.shift(world, Vector2(6.5, 1.7), false)
+	check(tie.is_equal_approx(Vector2(0.25, 0)) and tie_flipped.is_equal_approx(Vector2(-0.25, 0))
+		and across == Vector2.ZERO and curve == Vector2.ZERO and nothing == Vector2.ZERO,
+		"B6: a drop on a belt's middle line (a tie) goes to its right lane, flipped to its left (2.1.24); across a belt, on a curve or off one, no shift: %s %s %s" % [tie, tie_flipped, across])
+	var marks: Array = CursorOverlay.marks_for("inserter", ix, Vector2(0.5, 0.5), 0, false)
+	Lane.apply(marks, world, "inserter", ix, Vector2(0.5, 0.5), 0, true)
+	var arrows := marks.filter(func(mk: Dictionary) -> bool: return mk.get("k") == "arrow").map(func(mk: Dictionary) -> Vector2: return mk["at"])
+	var held_marks: Array = CursorOverlay.marks_for("inserter", ix, Vector2(0.5, 0.5), 0, true)
+	Lane.enabled = false
+	Lane.apply(held_marks, world, "inserter", ix, Vector2(0.5, 0.5), 0, false)
+	Lane.enabled = true
+	var held_arrows := held_marks.filter(func(mk: Dictionary) -> bool: return mk.get("k") == "arrow").map(func(mk: Dictionary) -> Vector2: return mk["at"])
+	check(arrows.size() == 2 and (arrows[0] as Vector2).is_equal_approx(Vector2(0.5, -0.5)) and (arrows[1] as Vector2).is_equal_approx(Vector2(0.25, 1.7))
+		and held_arrows.size() == 2 and (held_arrows[1] as Vector2).is_equal_approx(drop),
+		"B6: a flipped inserter's drop arrow moves to the belt's left lane (the pickup arrow stays); --drop-lane-arrow=off leaves it: %s %s" % [arrows, held_arrows])
+	var alt: Array = AltArrowsScript.arrows_for("inserter", ix, Vector2(0.5, 0.5), 0, 0)
+	Lane.apply_alt(alt, world, ix, Vector2(0.5, 0.5), 0, false)
+	check(alt.size() == 2 and (alt[1][1] as Vector2).is_equal_approx(Vector2(0.75, 1.7)), "B6: Alt-mode's inserter arrows too: %s" % [alt])
+	var dx := {"mr": 1.0, "vp": [-0.35, -1.3]}
+	var drill_marks: Array = CursorOverlay.marks_for("mining-drill", dx, Vector2(10, 10), 0, false)
+	Lane.apply(drill_marks, world, "mining-drill", dx, Vector2(10, 10), 0, true)
+	var drill_arrows := drill_marks.filter(func(mk: Dictionary) -> bool: return mk.get("k") == "arrow").map(func(mk: Dictionary) -> Vector2: return mk["at"])
+	check(drill_arrows.size() == 1 and (drill_arrows[0] as Vector2).is_equal_approx(Vector2(10.35, 8.7)),
+		"B6: a flipped burner drill's drop arrow on its mirrored drop (2.1.24: x mirrored across its facing): %s" % [drill_arrows])
+
+	# --- Pick ghost item if no items are available ------------------------------------------------------
+	world._add([81, 3, fx.call(8.5), fx.call(0.5), 0])
+	m.set_inventory_slots([["transport-belt", 5]], 80)
+	input.over_gui = false
+	input.hovered = world.entities[81]
+	var parsed: Dictionary = FactorioSettings.values_from("[interface]\npick-ghost-cursor=false\n")
+	check(Settings.DEFAULTS["interface"]["pick_ghost_cursor"] == true and parsed.get("interface", {}).get("pick_ghost_cursor") == false,
+		"Pick ghost item: on by default (Factorio's), read from Factorio's config.ini: %s" % [parsed])
+	input._pipette_or_clear()
+	var ghost_on: String = input.cursor_item
+	ui.clear_cursor()
+	input.hold("")
+	Settings.set_value("interface", "pick_ghost_cursor", false)
+	input._pipette_or_clear()
+	var ghost_off: String = input.cursor_item
+	ui._select_item("wooden-chest")
+	var quickbar_off: String = input.cursor_item
+	ui._select_item("transport-belt")
+	var have_off: String = input.cursor_item
+	ui.clear_cursor()
+	input.hold("")
+	Settings.set_value("interface", "pick_ghost_cursor", true)
+	ui._select_item("wooden-chest")
+	var quickbar_on: String = input.cursor_item
+	ui.clear_cursor()
+	input.hold("")
+	check(ghost_on == "wooden-chest" and ghost_off == "" and quickbar_off == "" and have_off == "transport-belt" and quickbar_on == "wooden-chest",
+		"Pick ghost item: Q over a chest with none gives its ghost cursor, and the quickbar too; off, neither (an item you have still comes): %s" % [[ghost_on, ghost_off, quickbar_off, have_off, quickbar_on]])
+
+	input.hovered = null
+	ui.player = player_was
+	ui.hand = hand_was
+	m.main_slots = had_slots
+	m.has_slots = had_has
+	m.counts = had_counts
+	for tool in [input.tile_brush, input.rail_planner, input.capsule_aim]:
+		tool.queue_free()
+	for n in [input._ghost, input._drag_box, input._reach_lines, input._ghost_model, input._overlay, input.bp_preview]:
+		n.free()
+	if input.rail_blocks != null and Bridge.message_received.is_connected(input.rail_blocks._on_message):
+		Bridge.message_received.disconnect(input.rail_blocks._on_message)
+	input.free()
+	cv.free()
+	world.free()
+	await get_tree().process_frame
+	sent()

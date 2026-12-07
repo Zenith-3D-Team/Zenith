@@ -42,6 +42,8 @@ check(placed == [("energy-shield-equipment", 2, 0), ("exoskeleton-equipment", 0,
 check(main.get_item_count("energy-shield-equipment") == 1 and main.get_item_count("exoskeleton-equipment") == 0
       and main.get_item_count("battery-equipment") == 1, "eq_put takes one from the inventory slot only when it was placed")
 check(texts(msgs).count("No room for that in the grid") == 2, f"refusals say so: {texts(msgs)}")
+w2b = [m for m in of_type(msgs, "msg") if m["text"] == "No room for that in the grid"]
+check(all(m.get("s") == "cannot_build" and m.get("rf") == 1 for m in w2b), f"W2b: no room in the grid carries s and rf = 1: {w2b}")
 eqs = [m for m in of_type(msgs, "eq") if m["kind"] == "char"]
 rec = {r[0]: r for r in (eqs[-1]["l"] if eqs else [])}
 check(eqs and rec.get("energy-shield-equipment", [])[:6] == ["energy-shield-equipment", 2, 0, 2, 2, "normal"]

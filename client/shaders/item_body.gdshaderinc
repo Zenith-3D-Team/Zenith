@@ -4,6 +4,7 @@
 #include "res://shaders/belt_path.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
 #include "res://shaders/item_pbr.gdshaderinc"
+#include "res://shaders/mover_records.gdshaderinc"
 
 uniform vec4 color : source_color = vec4(1.0);
 uniform float roughness = 0.8;
@@ -48,6 +49,37 @@ void vertex() {
 		if (!hide && (lod_min_sq > 0.0 || lod_max_sq > 0.0 || lod_fade_end > lod_fade_start)) {
 			vec3 active_lod_cam = lod_cam.x < 1.0e8 ? lod_cam : f3d_item_lod_cam;
 			float jitter = INSTANCE_CUSTOM.y;
+			float dist = length(o - active_lod_cam);
+			float d_min = max(dist + jitter * lod_jitter.x, 0.0);
+			float d_max = max(dist + jitter * lod_jitter.y, 0.0);
+			if ((lod_min_sq > 0.0 && d_min * d_min < lod_min_sq)
+					|| (lod_max_sq > 0.0 && d_max * d_max >= lod_max_sq)) {
+				hide = true;
+			} else if (lod_fade_end > lod_fade_start) {
+				v_lod_detail = 1.0 - smoothstep(lod_fade_start, lod_fade_end, d_max);
+			}
+		}
+		if (hide) {
+			VERTEX = vec3(0.0);
+		} else {
+			VERTEX = ground_lift_origin(VERTEX, MODEL_MATRIX);
+		}
+	} else if (belt_base == -3) {
+		vec3 o = MODEL_MATRIX[3].xyz;
+		bool hide = false;
+#ifndef BELT_NO_VIEW_CULL
+		if (o.x < f3d_item_view_rect.x || o.x > f3d_item_view_rect.z
+				|| o.z < f3d_item_view_rect.y || o.z > f3d_item_view_rect.w) {
+			hide = true;
+		}
+#endif
+		if (!hide) {
+			robot_item_place(VERTEX, NORMAL, TANGENT, BINORMAL, INSTANCE_CUSTOM, hide);
+		}
+		if (!hide && (lod_min_sq > 0.0 || lod_max_sq > 0.0 || lod_fade_end > lod_fade_start)) {
+			vec3 active_lod_cam = lod_cam.x < 1.0e8 ? lod_cam : f3d_item_lod_cam;
+			uint lh = belt_lattice_hash(int(floor(INSTANCE_CUSTOM.x + 0.5)), 17.0);
+			float jitter = float((lh >> 16u) & 65535u) / 32767.5 - 1.0;
 			float dist = length(o - active_lod_cam);
 			float d_min = max(dist + jitter * lod_jitter.x, 0.0);
 			float d_max = max(dist + jitter * lod_jitter.y, 0.0);

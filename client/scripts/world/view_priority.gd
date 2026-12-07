@@ -180,6 +180,13 @@ static func cone_chunk_range() -> Vector2:
 	return Vector2(CONE_CHUNK_BOTTOM + minf(lift.x, 0.0), CONE_CHUNK_TOP + maxf(lift.y, 0.0))
 
 
+## cone_chunk_range() for chunk `c` alone: grown by the hills under it (GroundHeight.lift_range_in; the field's
+## range with --hill-bounds=field).
+static func cone_chunk_range_at(c: Vector2i) -> Vector2:
+	var lift := GroundHeight.lift_range_in(Rect2(c.x * 32.0, c.y * 32.0, 32.0, 32.0))
+	return Vector2(CONE_CHUNK_BOTTOM + lift.x, CONE_CHUNK_TOP + lift.y)
+
+
 ## Chunks in `ring_offsets` (sorted nearest first) within `cone_r` that overlap the padded camera cone
 ## or its `±CONE_COLLAR_CHUNKS` lens collar.
 static func cone_chunks(cam: Camera3D, vp_size: Vector2, ring_offsets: Array, cone_r: int, max_subs: int) -> Array:
@@ -192,6 +199,7 @@ static func cone_chunks(cam: Camera3D, vp_size: Vector2, ring_offsets: Array, co
 	var planes := cone_planes(cam, vp_size, far_tiles)
 	var collar := mini(CONE_COLLAR_CHUNKS, cone_r)
 	var y_range := cone_chunk_range()
+	var per_chunk := GroundHeight.is_on() and GroundHeight.hill_blocks
 	var max_d2 := floori((float(cone_r) + 0.5) * (float(cone_r) + 0.5))
 	for raw_off in ring_offsets:
 		var off: Vector2i = raw_off
@@ -200,8 +208,10 @@ static func cone_chunks(cam: Camera3D, vp_size: Vector2, ring_offsets: Array, co
 		var c := cam_chunk + off
 		if maxi(absi(off.x), absi(off.y)) <= collar:
 			out.append(c)
-		elif cone_box_in_view(planes, Vector3(float(c.x) * 32.0, y_range.x, float(c.y) * 32.0), Vector3(float(c.x + 1) * 32.0, y_range.y, float(c.y + 1) * 32.0)):
-			out.append(c)
+		else:
+			var yr := cone_chunk_range_at(c) if per_chunk else y_range
+			if cone_box_in_view(planes, Vector3(float(c.x) * 32.0, yr.x, float(c.y) * 32.0), Vector3(float(c.x + 1) * 32.0, yr.y, float(c.y + 1) * 32.0)):
+				out.append(c)
 		if out.size() >= max_subs:
 			break
 	return out

@@ -519,7 +519,9 @@ func _fire(st: TurretState, gcfg: Dictionary) -> void:
 	var target := st.target if _clock - st.target_seen < 1.5 else st.muzzle + st.forward * 10.0
 	var dir := (target - st.muzzle).normalized() if target.distance_to(st.muzzle) > 0.05 else st.forward
 	var sprites: Node = fx.get("sprites") if fx != null else null
+	var plumes: Node = fx.get("plumes") if fx != null else null
 	var effects := FxSettings.effects_enabled and sprites != null
+	var gpu_muzzle: bool = FxSettings.effects_enabled and plumes != null and plumes.has_method("is_on") and bool(plumes.call("is_on"))
 	if effects and gcfg.has("casing") and fx != null:
 		var weapons: Node = fx.get("weapons")
 		if weapons != null:
@@ -533,6 +535,8 @@ func _fire(st: TurretState, gcfg: Dictionary) -> void:
 	match kind:
 		"bullet":
 			_flash(st, Color(1.0, 0.75, 0.35), 1.6)
+			if gpu_muzzle:
+				plumes.call("emit_muzzle_smoke", st.muzzle + dir * 0.16, dir, 0.55, 1)
 			if effects:
 				var flash = sprites.call("emit", "muzzle", st.muzzle + dir * 0.12, 0.45, 0.07)
 				if flash != null:
@@ -548,24 +552,34 @@ func _fire(st: TurretState, gcfg: Dictionary) -> void:
 				weapons.call("tracer", st.muzzle + dir * 0.15, target, "", st.unit)
 		"cannon":
 			_flash(st, Color(1.0, 0.7, 0.3), 3.0)
+			if gpu_muzzle:
+				plumes.call("emit_muzzle_smoke", st.muzzle + dir * 0.28, dir, 1.15, 2)
 			if effects:
 				sprites.call("emit", "muzzle", st.muzzle + dir * 0.2, 1.1, 0.1)
-				_smoke(sprites, st.muzzle + dir * 0.3, 3, 0.7)
+				if not gpu_muzzle:
+					_smoke(sprites, st.muzzle + dir * 0.3, 3, 0.7)
 		"rocket":
 			st.launcher += 1
 			_flash(st, Color(1.0, 0.6, 0.25), 2.0)
+			if gpu_muzzle:
+				var m_at := _launcher_point(st)
+				plumes.call("emit_muzzle_smoke", m_at - dir * 0.2, dir, 0.90, 2)
 			if effects:
 				var at := _launcher_point(st)
 				sprites.call("emit", "muzzle", at, 0.7, 0.1)
-				_smoke(sprites, at - dir * 0.3, 2, 0.6)
+				if not gpu_muzzle:
+					_smoke(sprites, at - dir * 0.3, 2, 0.6)
 		"artillery":
 			_flash(st, Color(1.0, 0.65, 0.3), 5.0)
+			if gpu_muzzle:
+				plumes.call("emit_muzzle_smoke", st.muzzle + dir * 0.45, dir, 1.60, 3)
 			if effects:
 				# Factorio's flash (276x382 px at scale 0.5): 4.3 tiles wide, its base at the muzzle.
 				var flash = sprites.call("emit", "artillery-flash", st.muzzle + Vector3(0.0, 2.6, 0.0) + dir * 0.4, 4.3, 28.0 / 60.0)
 				if flash != null:
 					flash.spin = atan2(-dir.x, 1.0) * 0.3
-				_smoke(sprites, st.muzzle + dir * 0.5, 4, 1.2)
+				if not gpu_muzzle:
+					_smoke(sprites, st.muzzle + dir * 0.5, 4, 1.2)
 		"railgun":
 			_flash(st, Color(0.55, 0.9, 0.9), 6.0)
 			_beam_start(st, "railgun")
@@ -773,8 +787,8 @@ func beam_ends(st: TurretState) -> Array:
 
 ## The hills' height under the muzzle (see HILL_REREAD).
 func _muzzle_ground(st: TurretState) -> float:
-	var v := GroundHeight.version()
 	var p := Vector2(st.muzzle.x, st.muzzle.z)
+	var v := GroundHeight.version_at(p.x, p.y)  # (only where the heights changed; --ground-version=field: every field)
 	if st.ground_v != v or p.distance_squared_to(st.ground_at) > HILL_REREAD * HILL_REREAD:
 		st.ground_v = v
 		st.ground_at = p
@@ -784,8 +798,8 @@ func _muzzle_ground(st: TurretState) -> float:
 
 ## The hills' height under the target or where the flame lands, `at` (see HILL_REREAD).
 func _ground_under(st: TurretState, at: Vector3) -> float:
-	var v := GroundHeight.version()
 	var p := Vector2(at.x, at.z)
+	var v := GroundHeight.version_at(p.x, p.y)
 	if st.target_v != v or p.distance_squared_to(st.target_at) > HILL_REREAD * HILL_REREAD:
 		st.target_v = v
 		st.target_at = p

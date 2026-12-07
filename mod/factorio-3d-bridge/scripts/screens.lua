@@ -373,7 +373,7 @@ function M.set_wagon_filter(cmd)
   local item = tostring(cmd.item or "")
   local ok, set = pcall(function() return inventory.set_filter(i, item ~= "" and item or nil) end)
   if not (ok and set ~= false) then
-    puppet.message("Can't filter that slot")
+    puppet.refuse_any("Can't filter that slot")
   end
 end
 
@@ -509,16 +509,17 @@ local function open_entity(cmd, items)
   end
   if sc.entity.type == "entity-ghost" then
     if items then
-      puppet.message("Can't move items into a ghost")
+      puppet.refuse_any("Can't move items into a ghost")
       return nil
     end
   elseif not puppet.can_reach(c, sc.entity) then
     if not remote_ok(c, sc) then
-      close(s, "Out of reach")
+      close(s)
+      puppet.refuse("Out of reach")  -- W2b: a move into a window out of reach is a refused action (W2's reach sound)
       return nil
     end
     if items then
-      puppet.message("Out of reach")
+      puppet.refuse("Out of reach")
       return nil
     end
   end
@@ -608,7 +609,7 @@ function M.open(cmd)
   end
   local e = puppet.find_target(surface, cmd)
   if not (e and e.valid and e.unit_number) then
-    return puppet.message("Nothing to open there")
+    return puppet.refuse_any("Nothing to open there")
   end
   -- A cargo bay opens its hub's or landing pad's window, as Factorio does (seen in 2.1.23); one on
   -- its own opens nothing.
@@ -620,7 +621,7 @@ function M.open(cmd)
     return -- 2.1.23 opens no window for these
   end
   if e.force ~= c.force then
-    return puppet.message("That belongs to another force")
+    return puppet.refuse_any("That belongs to another force")
   end
   local remote = false
   if ghost then
@@ -630,7 +631,7 @@ function M.open(cmd)
       map.watch_radars(e.surface)  -- from the command, so the same on every peer
     end
     if not (cmd.rv and map.covered(e.surface, c.force, e.position)) then
-      return puppet.message(cmd.rv and "Not in radar or roboport coverage" or "Out of reach")
+      return puppet.refuse(cmd.rv and "Not in radar or roboport coverage" or "Out of reach")
     end
     remote = true
   end
@@ -644,7 +645,7 @@ function M.open(cmd)
   local ghost_openable = ghost and GHOST_STATUS_OPENABLE[t] == true
   if kind == "other" and #inventories(e, kind) == 0 and not fluid and not has_mods and not circuits.signals(e)
       and not (not ghost and entity_ui.openable(e)) and not ghost_openable then
-    return puppet.message("Nothing to open there")
+    return puppet.refuse_any("Nothing to open there")
   end
   s.screen = { entity = e, unit = e.unit_number, sent = 0, due = game.tick, remote = remote or nil,
     ai = alt_mode.TYPES[t] and select(3, alt_mode.state(e)) or nil }
@@ -672,11 +673,11 @@ function M.set_combinator(cmd)
     return
   end
   if kind ~= "combinator" or type(cmd.cb) ~= "table" then
-    return puppet.message("That isn't a combinator")
+    return puppet.refuse_any("That isn't a combinator")
   end
   local ok, err = pcall(circuits.apply, e, cmd.cb)
   if not ok then
-    puppet.message("Can't set that: " .. tostring(err))
+    puppet.refuse_any("Can't set that: " .. tostring(err))
   end
 end
 
@@ -691,12 +692,12 @@ local function train_command(kind_needed, fn, hub_fn)
     if kind == "hub" and hub_fn then
       local ok, err = pcall(hub_fn, e, cmd)
       if not ok then
-        puppet.message("Can't change the schedule: " .. tostring(err))
+        puppet.refuse_any("Can't change the schedule: " .. tostring(err))
       end
       return
     end
     if kind ~= kind_needed then
-      return puppet.message(kind_needed == "stop" and "That isn't a train stop" or "That isn't a train")
+      return puppet.refuse_any(kind_needed == "stop" and "That isn't a train stop" or "That isn't a train")
     end
     fn(e, cmd)
   end
@@ -707,8 +708,12 @@ M.train_go = train_command("train", trains.go_to, space.go_to)
 M.train_mode = train_command("train", trains.set_mode)
 M.set_stop = train_command("stop", trains.set_stop)
 M.set_interrupts = train_command("train", trains.set_interrupts, space.set_interrupts)
+M.rename_interrupt = train_command("train", trains.rename_interrupt, space.rename_interrupt)
 M.set_train_group = train_command("train", trains.set_group)
 M.train_temp = train_command("train", trains.temp_stop)
+M.train_add_stop = train_command("train", trains.add_stop)
+M.train_station = train_command("train", trains.set_station)
+M.train_access = train_command("train", trains.access)
 
 -- Commands for space.lua's screens: kinds is a set of the kinds that take it.
 function M.space_command(kinds, fn, refusal)
@@ -718,11 +723,11 @@ function M.space_command(kinds, fn, refusal)
       return
     end
     if not kinds[kind] then
-      return puppet.message(refusal)
+      return puppet.refuse_any(refusal)
     end
     local ok, err = pcall(fn, e, cmd)
     if not ok then
-      puppet.message("Can't set that: " .. tostring(err))
+      puppet.refuse_any("Can't set that: " .. tostring(err))
     end
   end
 end
@@ -735,11 +740,11 @@ local function kind_command(kind_needed, fn, refusal)
       return
     end
     if kind ~= kind_needed then
-      return puppet.message(refusal)
+      return puppet.refuse_any(refusal)
     end
     local ok, err = pcall(fn, e, cmd)
     if not ok then
-      puppet.message("Can't set that: " .. tostring(err))
+      puppet.refuse_any("Can't set that: " .. tostring(err))
     end
   end
 end
@@ -770,11 +775,11 @@ local function type_command(types, fn, refusal)
       return
     end
     if not types[inner_type(e)] then
-      return puppet.message(refusal)
+      return puppet.refuse_any(refusal)
     end
     local ok, err = pcall(fn, e, cmd)
     if not ok then
-      puppet.message("Can't set that: " .. tostring(err))
+      puppet.refuse_any("Can't set that: " .. tostring(err))
     end
   end
 end
@@ -797,11 +802,11 @@ function M.set_circuit(cmd)
     return
   end
   if kind == "combinator" then
-    return puppet.message("Combinators are set with set_cb")
+    return puppet.refuse_any("Combinators are set with set_cb")
   end
   local ok, err = pcall(circuit_settings.apply, e, cmd.f)
   if not ok or err then
-    puppet.message("Can't set that: " .. tostring(err))
+    puppet.refuse_any("Can't set that: " .. tostring(err))
   end
   belt_switch.configured(e)
 end
@@ -814,7 +819,7 @@ function M.set_bar(cmd)
   end
   local ok = pcall(entity_ui.set_bar, inventory, cmd)
   if not ok then
-    puppet.message("This chest has no limit")
+    puppet.refuse_any("This chest has no limit")
   end
   M.refresh()
 end
@@ -823,7 +828,7 @@ M.set_requests = chest_command(logistics.set_requests)
 M.set_chest_logistics = chest_command(function(e, cmd)
   local ok = pcall(machine_info.set_chest_logistics, e, cmd)
   if not ok then
-    puppet.message("That chest has no requests")
+    puppet.refuse_any("That chest has no requests")
   end
 end)
 M.set_storage_filter = chest_command(logistics.set_storage_filter)
@@ -835,16 +840,16 @@ function M.set_recipe(cmd)
     return
   end
   if kind ~= "crafter" then
-    return puppet.message("This machine's recipe can't be changed")
+    return puppet.refuse_any("This machine's recipe can't be changed")
   end
   local name = tostring(cmd.recipe or "")
   if name ~= "" and not can_make(e, c.force.recipes[name]) then
-    return puppet.message("Can't make " .. name .. " here")
+    return puppet.refuse_any("Can't make " .. name .. " here")
   end
   -- {u, recipe, q?}: the recipe's quality (Space Age), from the qualities the force has.
   local quality = type(cmd.q) == "string" and cmd.q ~= "" and cmd.q ~= "normal" and cmd.q or nil
   if quality and not c.force.is_quality_unlocked(quality) then
-    return puppet.message("That quality isn't researched")
+    return puppet.refuse_any("That quality isn't researched")
   end
   local ok, returned = pcall(function()
     if name == "" then
@@ -855,7 +860,7 @@ function M.set_recipe(cmd)
     return e.set_recipe(name)
   end)
   if not ok then
-    return puppet.message("Can't set the recipe: " .. tostring(returned))
+    return puppet.refuse_any("Can't set the recipe: " .. tostring(returned))
   end
   -- 2.x returns {{name, count, quality}, ...}; 1.1 returned {name = count}.
   for k, v in pairs(returned or {}) do
@@ -951,7 +956,7 @@ function M.take(cmd)
     end
   end
   if full and moved == 0 then
-    puppet.message("Inventory full")
+    puppet.refuse_any("Inventory full")
   end
   puppet.send_inventory_now()
   for _, fn in ipairs(M.take_listeners) do
@@ -985,7 +990,7 @@ function M.put(cmd)
     end
   end
   if moved == 0 then
-    puppet.message("Can't put " .. item .. " in there")
+    puppet.refuse_any("Can't put " .. item .. " in there")
   end
   puppet.send_inventory_now()
 end

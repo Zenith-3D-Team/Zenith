@@ -310,6 +310,13 @@ bs.resend = function(cmd)
   end
   return F_resend_real(cmd)
 end
+F_resend_now_real = bs.resend_now
+bs.resend_now = function(keys)
+  for _, k in ipairs(keys) do
+    F_resent[#F_resent + 1] = k
+  end
+  return F_resend_now_real(keys)
+end
 """)
 j9_put = spawn("transport-belt", 42.5, 41.5, force="player", direction=4)
 j9_pup.insert(lua.table_from({"name": "iron-plate", "count": 10}))
@@ -384,6 +391,30 @@ check(len(zp) >= 1 and zp[0][3] // 8 == dz_unit and zp[0][3] % 8 == 1 and zp[0][
       and zp[0][6] == iid["iron-plate"] and zp[0][7] == 1 and zp[0][8] == dz_unit,
       f"drop_put: Z onto a belt is told at once as a put with no inserter (lane, place, id): {zp[:1]} (unit {dz_unit})")
 check(qd == (None, None), f"drop_put: and its quiet belt's drift checks come every turn again: {qd}")
+
+
+# drop_read_now: the Z drop's belt lanes go to the front of the asked-lanes queue (read in the next update), ahead of
+# lanes already waiting; off: at the back, as before.
+def queued_after_drop():
+    bs = g.storage.f3d.bs
+    bs.breq, bs.breh = lua.table_from([7001, 7002, 7003]), 1
+    bs.bre = lua.table_from({7001: True, 7002: True, 7003: True})
+    send({"t": "drop", "item": "iron-plate", "x": fixed(43.5), "y": fixed(41.5)})
+    q = [int(bs.breq[i]) for i in range(int(bs.breh), len(bs.breq) + 1)]
+    bs.breq, bs.breh, bs.bre = None, None, lua.table_from({})
+    return q
+
+
+dq = queued_after_drop()
+dz_keys = [dz_unit * 8 + 1, dz_unit * 8 + 2]
+check(dq[:2] == dz_keys and dq[2:] == [7001, 7002, 7003],
+      f"drop_read_now: the Z drop's lanes are read first, ahead of the lanes already asked for: {dq}")
+set_perf(drop_read_now=False)
+dq = queued_after_drop()
+check(dq == [7001, 7002, 7003] + dz_keys, f"drop_read_now off: at the queue's back, as before: {dq}")
+set_perf()
+alive(3)
+take()
 alive(10)
 take()  # (each record goes again in the next messages)
 set_perf(drop_put=False)
@@ -682,6 +713,7 @@ for e in (pk_belt, pk_far, pk_under):
     e.destroy()
 j9_pup.position = lua.table_from({"x": pk_was["x"], "y": pk_was["y"]})
 lua.execute('package.loaded["scripts.belt_sim"].resend = F_resend_real')
+lua.execute('package.loaded["scripts.belt_sim"].resend_now = F_resend_now_real')
 j9_put.destroy()
 j9_pup.position = lua.table_from({"x": j9_was["x"], "y": j9_was["y"]})
 send({"t": "focus", "x": fixed(j9_focus["x"]), "y": fixed(j9_focus["y"]), "r": int(j9_focus["r"])})
@@ -812,7 +844,7 @@ for k in range(12):
 say(z=1, bl=1, bs=1)
 send({"t": "focus", "x": fixed(fx0), "y": fixed(fy0), "r": 64})
 send({"t": "bfar", "r": 0, "n": 16, "m": 0})
-g.storage.f3d_bs = lua.table_from({"far_tier": True, "far_ring": 4, "far_units": 8})
+g.storage.f3d_bs = lua.table_from({"far_tier": True, "far_ring": 4, "far_units": 8, "ins_driven": False})
 alive(60)
 take()
 far_before = int(bs_mod.counts.far_checks or 0)
@@ -845,7 +877,7 @@ for b_i, base_id in [(0, 9600), (1, 9610), (2, 9620), (9, 9630), (10, 9640), (11
     F.move_on_belt(ft_belts[b_i], 1, 9500 + b_i, None)
     for s_idx, pos in enumerate((0.1, 0.35, 0.6, 0.85)):
         F.put_on_belt(ft_belts[b_i], 1, "iron-plate", pos, base_id + s_idx)
-g.storage.f3d_bs = lua.table_from({"far_tier": True, "far_ring": 4, "far_units": 200})
+g.storage.f3d_bs = lua.table_from({"far_tier": True, "far_ring": 4, "far_units": 200, "ins_driven": False})
 bs_mod.reset()
 alive(60)
 take()
@@ -870,11 +902,44 @@ tail_near = int(bs_mod.counts.r_tail or 0)
 check(tail_far == tail_0 and tail_near > tail_0,
       f"far_tier skips far tail catch-up ({tail_0} -> {tail_far}) while near belts still catch up (-> {tail_near})")
 key1 = int(ft_belts[1].unit_number) * 8 + 1
+# C5 (bre_bump): the queue of lanes asked for again. Without it a re-ask of a waiting lane does nothing and a full
+# queue drops the newest asks; with it a re-ask is served next and a full queue drops its oldest.
+c5 = lua.eval("""function(on)
+  local bs = package.loaded["scripts.belt_sim"]
+  local b = storage.f3d.bs
+  local old_q, old_h, old_bre = b.breq, b.breh, b.bre
+  local O = package.loaded["scripts.belt_sim_options"].O
+  local was = O.bre_bump
+  O.bre_bump = on
+  b.breq, b.breh, b.bre = {}, 1, {}
+  local total = 3000
+  for base = 1, total, 100 do
+    local l = {}
+    for k = base, math.min(base + 99, total) do l[#l + 1] = 100000 + k end
+    bs.resend({ l = l })
+  end
+  local out = { size = #b.breq - b.breh + 1, head = b.breq[b.breh], tail = b.breq[#b.breq] }
+  bs.resend({ l = { 100000 + total } })
+  out.again_head = b.breq[b.breh]
+  out.again_size = #b.breq - b.breh + 1
+  O.bre_bump = was
+  b.breq, b.breh, b.bre = old_q, old_h, old_bre
+  return out
+end""")
+c5_on, c5_off = to_py(c5(True)), to_py(c5(False))
+check(c5_on["size"] == 2048 and c5_on["head"] == 100000 + 3000 - 2048 + 1 and c5_on["tail"] == 103000,
+      f"bre_bump on: a full queue drops its oldest asks, keeps the newest 2048: {c5_on}")
+check(c5_on["again_head"] == 103000 and c5_on["again_size"] == 2048,
+      f"bre_bump on: a lane asked again goes to the queue's head: {c5_on}")
+check(c5_off["size"] == 2048 and c5_off["head"] == 100001 and c5_off["tail"] == 102048 and c5_off["again_head"] == 100001,
+      f"bre_bump off: the first 2048 asks kept, a re-ask changes nothing: {c5_off}")
 r_run0 = int(bs_mod.counts.r_run or 0)
+g.storage.f3d_perf = lua.table_from({"splitter_fix": False})
 send({"t": "bre", "l": [key10]})
 alive(6)
 take()
 r_run_far = int(bs_mod.counts.r_run or 0)
+g.storage.f3d_perf = None
 send({"t": "bre", "l": [key1]})
 alive(6)
 take()
@@ -1837,12 +1902,12 @@ for e_ in ln_belts:
     if e_.valid:
         e_.destroy()
 bs_n.option_command("lane_next default")
-# --- ins_driven (/f3d-bs, off): an inserter's belts read when its hand takes or puts, not looked at every update -------
+# --- ins_driven (/f3d-bs, on): an inserter's belts read when its hand takes or puts, not looked at every update --------
 # The owner's idea: a belt watched for its inserters alone (a pickup belt, the belt behind it, a drop belt) needs a read
-# only when a hand took or put there, which the inserter's own check (every update, its hand's count) shows. A drill's
-# drop belt stays watched (drills tell nothing), and off is as before.
+# only when a hand took or put there, which the inserter's own check shows. A drill's drop belt stays watched.
 bs_i = lua.eval('package.loaded["scripts.belt_sim"]')
-check("ins_driven off" in str(bs_i.option_command("")[1]), "/f3d-bs lists ins_driven (off)")
+check("ins_driven on" in str(bs_i.option_command("")[1]), "/f3d-bs lists ins_driven (on)")
+bs_i.option_command("ins_driven off")
 ix, iy = 2700.5, 330.5
 i_line = [spawn("transport-belt", ix + i, iy, force="player", direction=4) for i in range(4)]
 for a_, b_ in zip(i_line, i_line[1:]):
@@ -1970,18 +2035,139 @@ F.put_on_belt(i_drill_belt, 1, "iron-ore", 0.5, 8905)
 drill_seen = i_sent_after([u_drill * 8 + 1], I_LOOK)
 check(drill_seen[0] is not None,
       f"ins_driven on: a drill's belt is still watched (a change read at its next look): {drill_seen}")
-# Off again: the pickup belt is back in the watch list, its change read in the next update.
+# Back on default (on): pickup belt stays off the watch list.
 bs_i.option_command("ins_driven default")
-i_keep(7)
+i_keep(13)
 drain()
 F.put_on_belt(i_line[2], 1, "iron-plate", 0.25, 8906)
 back_seen = i_sent_after([u_pick * 8 + 1], I_LOOK)
-check(u_pick in [int(u_) for u_ in to_py(bs_i.watch_list()) or []] and back_seen[0] is not None,
-      f"ins_driven default: back as before, the pickup belt watched again: {back_seen}")
+check(u_pick not in [int(u_) for u_ in to_py(bs_i.watch_list()) or []] and back_seen[0] is None,
+      f"ins_driven default: on by default, pickup belt stays out of watch list: {back_seen}")
 for e_ in i_line + [i_take, i_put_belt, i_put, i_drill_belt, i_drill]:
+    if e_.valid:
+        e_.destroy()
+
+# --- machine_sleep, splitter_sleep, and inserters.sleep_space -----------------------------------------------------------
+mx, my = 2740.5, 330.5
+m_belt_in = spawn("transport-belt", mx - 1, my, force="player", direction=4)
+m_belt_out = spawn("transport-belt", mx + 3, my, force="player", direction=4)
+m_asm = spawn("assembling-machine-1", mx + 1, my, force="player")
+m_ins_in = spawn("inserter", mx, my, force="player")
+m_ins_in.pickup_target = m_belt_in
+m_ins_in.drop_target = m_asm
+m_ins_out = spawn("inserter", mx + 2, my, force="player")
+m_ins_out.pickup_target = m_asm
+m_ins_out.drop_target = m_belt_out
+m_sp = spawn("splitter", mx + 6, my, force="player", direction=4, lines=8)
+m_sp_out = spawn("transport-belt", mx + 7, my - 0.5, force="player", direction=4)
+F.link_belts(m_sp, m_sp_out)
+for i_ln in range(1, 9):
+    for j_it in range(3):
+        F.put_on_belt(m_sp, i_ln, "iron-plate", (0.1 + 0.2 * j_it), 9100 + i_ln * 10 + j_it)
+for e_ in (m_belt_in, m_belt_out, m_asm, m_ins_in, m_ins_out, m_sp, m_sp_out):
+    F["raise"]("script_raised_built", lua.table_from({"entity": e_}))
+send(hello_now)
+send({"t": "focus", "x": fixed(mx + 2), "y": fixed(my), "r": 48})
+send({"t": "bfar", "r": 0, "n": 24, "m": 0})
+i_keep(120)
+drain()
+
+# Block input inserter on full machine & output inserter on empty machine -> both enter machine_sleep.
+m_ins_in.status = g.defines.entity_status.waiting_for_space_in_destination
+m_ins_out.status = g.defines.entity_status.waiting_for_source_items
+m_asm.status = g.defines.entity_status.full_output
+i_keep(24)
+ms_sleep0 = int(bs_i.counts.actors_mach_sleep or 0)
+mc_0 = int(bs_i.counts.mach_checks or 0)
+i_keep(30)
+ms_sleep1 = int(bs_i.counts.actors_mach_sleep or 0)
+mc_1 = int(bs_i.counts.mach_checks or 0)
+check(ms_sleep1 > ms_sleep0 and mc_1 > mc_0,
+      f"machine_sleep: blocked inserters sleep on machine state (sleep {ms_sleep0}->{ms_sleep1}, mach_checks {mc_0}->{mc_1})")
+
+# Status change (full_output -> working) AND products_finished while working wake sleeping inserters immediately.
+mw_0 = int(bs_i.counts.mach_wakes or 0)
+m_asm.status = g.defines.entity_status.working
+i_keep(12)
+mw_1 = int(bs_i.counts.mach_wakes or 0)
+check(mw_1 > mw_0, f"machine_sleep: status change wakes sleeping inserters immediately ({mw_0} -> {mw_1})")
+m_ins_in.status = g.defines.entity_status.waiting_for_space_in_destination
+i_keep(18)
+mw_2 = int(bs_i.counts.mach_wakes or 0)
+m_asm.products_finished = 1
+i_keep(12)
+mw_3 = int(bs_i.counts.mach_wakes or 0)
+check(mw_3 > mw_2, f"machine_sleep: products_finished change while working wakes sleeping inserters ({mw_2} -> {mw_3})")
+m_ins_in.status = g.defines.entity_status.working
+m_ins_out.status = g.defines.entity_status.working
+m_asm.products_finished = 2
+i_keep(12)
+
+# Output inserter HOLDING an item blocked on a packed belt enters belt_sleep (smode == 3).
+F.set_hand(m_ins_out, mx + 2, my, "iron-plate")
+m_ins_out.status = g.defines.entity_status.waiting_for_space_in_destination
+i_keep(18)
+bs_sleep0 = int(bs_i.counts.actors_belt_sleep or 0)
+i_keep(30)
+bs_sleep1 = int(bs_i.counts.actors_belt_sleep or 0)
+check(bs_sleep1 > bs_sleep0,
+      f"machine_sleep: holding output inserter blocked on destination belt enters belt_sleep ({bs_sleep0} -> {bs_sleep1})")
+F.set_hand(m_ins_out, mx + 2, my, None)
+m_ins_out.status = g.defines.entity_status.working
+
+# splitter_sleep: dead-end quiet output allows side to sleep / skip redundant ID checks on still outputs.
+bs_i.option_command("splitter_sleep on")
+i_keep(48)
+qb_on = int(bs_i.counts.quiet_belts or 0)
+check(qb_on > 0, f"splitter_sleep: quiet dead-end/packed splitters sleep cleanly (quiet_belts={qb_on})")
+
+# splitter_sleep: packed single-kind splitter input flowing by 1 gap increments split_pack_flow instead of re-reading sl.
+m_sp_flow = spawn("splitter", mx + 10, my, force="player", direction=4, lines=8)
+for i_ln in (1, 2, 3, 4):
+    for j_it, pos in enumerate((0.125, 0.375, 0.625)):
+        F.put_on_belt(m_sp_flow, i_ln, "iron-plate", pos, 9200 + i_ln * 10 + j_it)
+for i_ln in (5, 6, 7, 8):
+    for j_it, pos in enumerate((0.125, 0.375)):
+        F.put_on_belt(m_sp_flow, i_ln, "iron-plate", pos, 9300 + i_ln * 10 + j_it)
+F["raise"]("script_raised_built", lua.table_from({"entity": m_sp_flow}))
+i_keep(12)
+drain()
+spf0 = int(bs_i.counts.split_pack_flow or 0)
+F.move_on_belt(m_sp_flow, 5, 9350, None)
+F.move_on_belt(m_sp_flow, 5, 9351, 0.125)
+F.put_on_belt(m_sp_flow, 5, "iron-plate", 0.375, 9398)
+F.move_on_belt(m_sp_flow, 1, 9210, None)
+F.move_on_belt(m_sp_flow, 1, 9211, 0.125)
+F.move_on_belt(m_sp_flow, 1, 9212, 0.375)
+F.put_on_belt(m_sp_flow, 1, "iron-plate", 0.625, 9299)
+i_keep(18)
+drain()
+spf1 = int(bs_i.counts.split_pack_flow or 0)
+check(spf1 > spf0, f"splitter_sleep: packed single-item flowing splitter input skips reread via split_pack_flow ({spf0} -> {spf1})")
+m_sp_flow.destroy()
+
+# inserters.sleep_space: blocked pickup inserter backs off beyond 3 ticks.
+ih_mod = lua.eval('package.loaded["scripts.inserters"]')
+send(dict(ts_hello, ie=1, ho=1))
+i_keep(4)
+ih_state = lua.eval("function(u) return package.loaded['scripts.inserters'].options end")
+check(str(ih_state(0).sleep_space) == "on", "inserters.sleep_space defaults to on")
+bs_opts_line = str(bs_i.option_command("")[1])
+check("machine_sleep on" in bs_opts_line and "splitter_sleep on" in bs_opts_line
+      and "drift_ins_quiet on" in bs_opts_line and "splitter_tier on" in bs_opts_line
+      and "splitter_near 56" in bs_opts_line and "splitter_far_skip 3" in bs_opts_line
+      and "actor_sleep_ext" not in bs_opts_line and "splitter_upstream_sleep" not in bs_opts_line,
+      f"/f3d-bs lists machine_sleep, splitter_sleep, drift_ins_quiet, splitter_tier/near/far_skip and omits removed switches: {bs_opts_line}")
+check(bs_i.OPTIONS["splitter_tier"] is True and int(bs_i.OPTIONS["splitter_near"]) == 56
+      and int(bs_i.OPTIONS["splitter_far_skip"]) == 3 and bs_i.OPTIONS["drift_ins_quiet"] is True
+      and bs_i.OPTIONS["actor_sleep_ext"] is None and bs_i.OPTIONS["splitter_upstream_sleep"] is None,
+      "M.OPTIONS defaults match splitter_tier=true, splitter_near=56, splitter_far_skip=3, drift_ins_quiet=true")
+
+for e_ in (m_belt_in, m_belt_out, m_asm, m_ins_in, m_ins_out, m_sp, m_sp_out):
     if e_.valid:
         e_.destroy()
 send(hello_now)
 tick(1)
 drain()
+
 

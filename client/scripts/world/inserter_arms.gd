@@ -221,6 +221,12 @@ static var native_inserters := Switches.on("--native-inserters")
 ## GDScript); the resting arms' shadow settings looked at 32 chunks a frame in turn. Off: every one as before
 ## (the chunk's every entity walked, each resting arm posed in GDScript, every chunk's shadow every frame).
 static var rest_index := not Switches.has("--rest-arms-index=off")
+## (walk-t6b) --rest-arms-job=on (the default) | off: with the index and the native library, a chunk's index made in one
+## InserterArmsNative.rest_index call (the walk of its records in C++), and once every inserter in it has its native
+## row, a rebuild of its resting arms is one InserterArmsNative.rest_batches call over the rows kept grouped per
+## model (live arms left out there): no GDScript loop over its inserters. Off: the index walked and the rows put
+## in batches in GDScript, a native call a model, as before. The same buffers either way.
+static var rest_job := not Switches.has("--rest-arms-job=off")
 ## --native-inserter-swing=on (the default) | off: the plans between two samples (_plan_pair) made by InserterSwingNative
 ## (native/belt_sim/src/inserter_swing_core.h, a line-for-line twin of inserter_swing.gd) when the native library has it.
 ## Off, or without it: Swing.plan as before. (Only the GDScript pose below uses it: see --native-inserter-pose.)
@@ -593,6 +599,8 @@ static func read_flags(args: PackedStringArray) -> void:
 			native_inserters = a.substr(19) != "off"
 		elif a.begins_with("--rest-arms-index="):
 			rest_index = a.substr(18) != "off"
+		elif a.begins_with("--rest-arms-job="):
+			rest_job = a.substr(16) != "off"
 		elif a.begins_with("--native-inserter-swing="):
 			native_swing = a.substr(24) != "off"
 		elif a.begins_with("--native-inserter-pose="):
@@ -718,6 +726,11 @@ func reset() -> void:
 	_rest_pack_rigs.clear()
 	_rest_pack_meshes.clear()
 	_rest_index.clear()
+	_rest_pick_memo.clear()  # (--rest-arms-job) a rejoin's prototypes may reuse ids
+	_rest_placed_memo.clear()
+	_rest_memo_stamp = []
+	_rest_kinds = PackedByteArray()
+	_rest_kinds_key = []
 	_shadow_keys.clear()
 	_shadow_at = 0
 	if _rest_mmi != null and _rest_mmi.multimesh != null:
@@ -2482,7 +2495,18 @@ class RestIndex:
 	## worked out once under `stamp` (what they depend on: _rest_stamp), not for every rebuild of the chunk.
 	var stamp: Array = []
 	var rows := {}
+	## (--rest-arms-job) The rows above grouped by batch in the chunk's order, made when every inserter's row is
+	## known as it can be: [batch key, mode, proto name, rig/pictures/meshes, units PackedInt64Array, inputs
+	## PackedFloat32Array] each; `others` the inserters with no row (posed in GDScript, waiting for a model, or
+	## live when the rows were grouped). Empty `grouped_ok` when rows changed (the stamp, a new row).
+	var grouped: Array = []
+	var others: Array = []
+	var grouped_ok := false
 var _rest_index := {}  # Vector2i chunk -> RestIndex
+var rest_job_calls := 0  # (tests) _rest_chunk calls whose native rows went to InserterArmsNative.rest_batches at once
+var rest_native_index_builds := 0  # (tests) indexes made by InserterArmsNative.rest_index
+var _rest_kinds := PackedByteArray()  # (--rest-arms-job) per prototype id: 0 nothing, 1 inserter, 2 belt, 3 splitter
+var _rest_kinds_key: Array = []
 var _index_world: Object = null  # the world whose entities_changed drops them
 var rest_index_builds := 0  # (tests) indexes made
 var _shadow_keys: Array = []  # (--rest-arms-index) the chunks whose shadows are looked at, a slice a frame
@@ -3105,7 +3129,12 @@ func _index_for(c: Vector2i, cv) -> RestIndex:
 	idx.rev = rev
 	idx.pver = pver
 	rest_index_builds += 1
-	if protos != null:
+	if protos != null and rest_job and _native != null and _rest_kinds_ready():
+		var r: Array = _native.rest_index(cv.entities.values(), _rest_kinds)
+		idx.inserters = r[0]
+		idx.belts = r[1]
+		rest_native_index_builds += 1
+	elif protos != null:
 		for rec in cv.entities.values():
 			var proto: ProtoDB.EntityProto = protos.entity(rec.proto_id)
 			if proto == null:
@@ -3131,33 +3160,82 @@ func _on_index_changed(c: Vector2i) -> void:
 	_rest_index.erase(c)
 
 
+## (--rest-arms-job) _rest_kinds made again when the prototypes moved on; false when there is none to give (ids too
+## big for a table, or none: the GDScript walk).
+func _rest_kinds_ready() -> bool:
+	var key := [protos, protos.version, protos.entities.size()]
+	if key == _rest_kinds_key:
+		return not _rest_kinds.is_empty()
+	_rest_kinds_key = key
+	_rest_kinds = PackedByteArray()
+	var top := -1
+	for id: Variant in protos.entities:
+		if not (id is int) or int(id) < 0 or int(id) > REST_KINDS_MAX:
+			return false
+		top = maxi(top, int(id))
+	if top < 0:
+		return false
+	_rest_kinds.resize(top + 1)
+	_rest_kinds.fill(0)
+	for id: int in protos.entities:
+		var proto: ProtoDB.EntityProto = protos.entities[id]
+		if proto == null:
+			continue
+		if proto.type == "inserter":
+			_rest_kinds[id] = 1
+		elif BELT_TYPES.has(proto.type):
+			_rest_kinds[id] = 3 if proto.type == "splitter" or proto.type == "lane-splitter" else 2
+	return true
+
+
+const REST_KINDS_MAX := 1 << 20
+
+
 ## (--rest-arms-index) One model's resting arms worked out by InserterArmsNative: mode 0 pictures, 1 rig, 2 Wube
 ## pieces; `b` is [mode, proto name, the rig or the pictures or the meshes, inputs as _nb_add's]. Returns
 ## the native result's pieces, each cut to its count.
 func _rest_native(b: Array, gh: float) -> Array:
 	var mode: int = b[0]
-	var proto_name: String = b[1]
 	var inp: PackedFloat32Array = b[3]
-	var lengths: Array = ARM_LENGTHS[ARM_FAMILIES.get(proto_name, "basic")]
+	var params := _rest_params(b, gh)
 	var r: Array
 	match mode:
 		0:
-			var w: Array = (b[2] as Dictionary)["widths"]
-			r = _native.sprite_arms(inp, PackedInt32Array([0, 0, 0]), PackedFloat32Array([gh, MODEL_SHOULDER,
-				lengths[0], lengths[1], lengths[2], CLAW_DEFAULT, SpriteStandins.FACTORIO_PITCH, HAND_TIP, SPRITE_DEPTH,
-				SPRITE_HAND_DEPTH, w[0], w[1], w[2], ITEM_DROP]))
+			r = _native.sprite_arms(inp, PackedInt32Array([0, 0, 0]), params)
 		1:
-			r = _native.rig_arms(inp, PackedInt32Array([0, 0, 0, 0, 0]), _rig_params(b[2] as Dictionary, gh))
-			if float(r[5]) > 1.0 and not _stretched.has(proto_name):
-				_stretched[proto_name] = true
-				var rl: Array = (b[2] as Dictionary)["lengths"]
-				print("[inserters] %s: the model's arm (%.3f) is shorter than the hand's reach: stretched to reach (x%.3f)" % [
-					proto_name, float(rl[0]) + float(rl[1]), float(r[5])])
+			r = _native.rig_arms(inp, PackedInt32Array([0, 0, 0, 0, 0]), params)
 		_:
-			var stretch: float = lengths[2]
-			r = _native.model_arms(inp, PackedInt32Array([0, 0, 0]), PackedFloat32Array([MODEL_SHOULDER, HAND_HEIGHT,
-				float(lengths[0]) * stretch, float(lengths[1]) * stretch, lengths[0], lengths[1], 1.0 if held_grip else 0.0,
-				gh, _claw.get(proto_name, 1.0), ITEM_DROP]))
+			r = _native.model_arms(inp, PackedInt32Array([0, 0, 0]), params)
+	return _rest_pieces(b, r)
+
+
+## (--rest-arms-index) The native's params for a batch `b` of one model's resting arms ([mode, proto name, the rig or
+## the pictures or the meshes, ...]).
+func _rest_params(b: Array, gh: float) -> PackedFloat32Array:
+	var proto_name: String = b[1]
+	var lengths: Array = ARM_LENGTHS[ARM_FAMILIES.get(proto_name, "basic")]
+	match int(b[0]):
+		0:
+			var w: Array = (b[2] as Dictionary)["widths"]
+			return PackedFloat32Array([gh, MODEL_SHOULDER, lengths[0], lengths[1], lengths[2], CLAW_DEFAULT,
+				SpriteStandins.FACTORIO_PITCH, HAND_TIP, SPRITE_DEPTH, SPRITE_HAND_DEPTH, w[0], w[1], w[2], ITEM_DROP])
+		1:
+			return _rig_params(b[2] as Dictionary, gh)
+	var stretch: float = lengths[2]
+	return PackedFloat32Array([MODEL_SHOULDER, HAND_HEIGHT, float(lengths[0]) * stretch, float(lengths[1]) * stretch,
+		lengths[0], lengths[1], 1.0 if held_grip else 0.0, gh, _claw.get(proto_name, 1.0), ITEM_DROP])
+
+
+## (--rest-arms-index) The native result `r` of batch `b`'s arms: its pieces, each cut to its count (a rig's stretch
+## told once).
+func _rest_pieces(b: Array, r: Array) -> Array:
+	if int(b[0]) == 1:
+		var proto_name: String = b[1]
+		if float(r[5]) > 1.0 and not _stretched.has(proto_name):
+			_stretched[proto_name] = true
+			var rl: Array = (b[2] as Dictionary)["lengths"]
+			print("[inserters] %s: the model's arm (%.3f) is shorter than the hand's reach: stretched to reach (x%.3f)" % [
+				proto_name, float(rl[0]) + float(rl[1]), float(r[5])])
 	var bufs: Array = r[0]
 	var counts: PackedInt32Array = r[1]
 	var out: Array = []
@@ -3196,12 +3274,24 @@ func _rest_chunk(c: Vector2i) -> bool:
 	var index: RestIndex = _index_for(c, cv) if indexed else null
 	var recs: Array = index.inserters if indexed else cv.entities.values()
 	var nat := indexed and _native != null
+	var job := nat and rest_job  # (--rest-arms-job)
 	var batches := {}  # (nat) "mode:model" -> [mode, proto name, rig/pictures/meshes, inputs]
 	if nat:
 		var stamp := _rest_stamp()
 		if index.stamp != stamp:
 			index.stamp = stamp
 			index.rows.clear()
+			index.grouped_ok = false
+		var memo_stamp := stamp + [protos.version if protos != null else -1]
+		if job and _rest_memo_stamp != memo_stamp:
+			_rest_memo_stamp = memo_stamp
+			_rest_pick_memo.clear()
+			_rest_placed_memo.clear()
+	# (--rest-arms-job) Rows grouped: only the inserters with none go through the loop below.
+	var fast := job and index.grouped_ok
+	if fast:
+		recs = index.others
+	var rows_before := index.rows.size() if job else 0
 	for rec in recs:
 		var proto: ProtoDB.EntityProto = protos.entity(rec.proto_id) if protos != null else null
 		if not indexed:
@@ -3232,7 +3322,7 @@ func _rest_chunk(c: Vector2i) -> bool:
 		var model := proto.name + ("@" + pack if pack != "" else "")
 		var pictures := _sprite_set_for(model)
 		if not pictures.is_empty():
-			var pick := _rest_pick_vec(rec, proto)
+			var pick := _rest_pick_job(rec, proto, job)
 			var lift := _platform_lift(proto.name, rec.dir)
 			if nat:
 				_rest_row(index, batches, rec.unit, 0, model, proto.name, pictures, PackedFloat32Array([rec.pos.x, rec.pos.y,
@@ -3258,9 +3348,9 @@ func _rest_chunk(c: Vector2i) -> bool:
 			continue
 		if rig is Dictionary and _rig_has_meshes(rig as Dictionary):
 			var rig_dict := rig as Dictionary
-			var pick := _rest_pick_vec(rec, proto)
+			var pick := _rest_pick_job(rec, proto, job)
 			if nat:
-				var placed := ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, Vector3(rec.pos.x, 0.0, rec.pos.y))
+				var placed := _rest_placed_job(rec, proto, job)
 				var pb := placed.basis
 				_rest_row(index, batches, rec.unit, 1, model, proto.name, rig_dict, PackedFloat32Array([rec.pos.x, rec.pos.y,
 					pick.angle(), pick.length(), 0.0, pb.x.x, pb.x.y, pb.x.z, pb.y.x, pb.y.y, pb.y.z, pb.z.x, pb.z.y, pb.z.z,
@@ -3294,7 +3384,7 @@ func _rest_chunk(c: Vector2i) -> bool:
 			continue
 		var model_meshes := _rest_model_meshes_for(proto.name, pack)
 		if model_meshes.size() >= 2 and model_meshes[ArmPiece.UPPER] is Mesh and model_meshes[ArmPiece.OPEN] is Mesh:
-			var pick := _rest_pick_vec(rec, proto)
+			var pick := _rest_pick_job(rec, proto, job)
 			if nat:
 				_rest_row(index, batches, rec.unit, 2, model, proto.name, model_meshes, PackedFloat32Array([rec.pos.x, rec.pos.y,
 					pick.angle(), pick.length(), 0.0]))
@@ -3327,7 +3417,18 @@ func _rest_chunk(c: Vector2i) -> bool:
 		_rest_arm(buf, rec, proto, rig if rig is Dictionary else {})
 	_gripped = saved_gripped
 	_grip_at = saved_grip_at
+	if fast and index.rows.size() != rows_before:
+		# (--rest-arms-job) An inserter got its row (its model came): grouped again by the full walk.
+		index.grouped_ok = false
+		return _rest_chunk(c)
 	var native_bufs := {}  # (nat) Mesh -> [PackedFloat32Array, ...] the native's transforms for it
+	if fast:
+		rest_job_calls += 1
+		var counts := _rest_job_native(index, sprites, native_bufs)
+		rig_arms += counts.x
+		model_arms += counts.y
+	elif job:
+		_rest_group(index)
 	if not batches.is_empty():
 		var gh := _grip_height()
 		for key: String in batches:
@@ -3404,10 +3505,124 @@ static func _rest_batch(batches: Dictionary, mode: int, model: String, proto_nam
 	return nb
 
 
+## (--rest-arms-job) The index's rows grouped per batch in the chunk's order (index.grouped), the inserters with no
+## row kept aside (index.others).
+static func _rest_group(index: RestIndex) -> void:
+	var groups := {}  # batch key -> [key, mode, proto name, what, units Array, rows Array, positions Array]
+	var order: Array = []
+	var others: Array = []
+	var at := 0
+	for rec in index.inserters:
+		var row: Variant = index.rows.get(rec.unit)
+		if row == null:
+			others.append(rec)
+		else:
+			var g: Variant = groups.get(row[5])
+			if g == null:
+				g = [row[5], row[0], row[2], row[3], [], [], []]
+				groups[row[5]] = g
+				order.append(g)
+			(g[4] as Array).append(rec.unit)
+			(g[5] as Array).append(row[4])
+			(g[6] as Array).append(at)
+		at += 1
+	index.grouped = []
+	for g: Array in order:
+		var rows := PackedFloat32Array()
+		for r: PackedFloat32Array in (g[5] as Array):
+			rows.append_array(r)
+		index.grouped.append([g[0], g[1], g[2], g[3], PackedInt64Array(g[4]), rows, PackedInt32Array(g[6])])
+	index.others = others
+	index.grouped_ok = true
+
+
+## (--rest-arms-job) Every grouped batch's resting arms in one InserterArmsNative.rest_batches call (live arms left
+## out there), their pieces put in `sprites` and `native_bufs` as the batch loop of _rest_chunk does, in the order
+## that loop meets them (a batch's first arm not drawn live). Returns (rig arms, model arms) posed.
+func _rest_job_native(index: RestIndex, sprites: Dictionary, native_bufs: Dictionary) -> Vector2i:
+	var counts := Vector2i.ZERO
+	if index.grouped.is_empty():
+		return counts
+	var gh := _grip_height()
+	var list: Array = []
+	for g: Array in index.grouped:
+		list.append([g[1], g[4], g[5], _rest_params([g[1], g[2], g[3]], gh)])
+	var res: Array = _native.rest_batches(list, _rest_live)
+	var met: Array = []  # [first arm's place in the chunk, batch]
+	for i in res.size():
+		var entry: Array = res[i]
+		if entry[0] == null:
+			continue
+		var g: Array = index.grouped[i]
+		met.append([(g[6] as PackedInt32Array)[int(entry[2])], i])
+	if met.size() > 1:
+		met.sort_custom(func(a: Array, b: Array) -> bool: return int(a[0]) < int(b[0]))
+	for m: Array in met:
+		var i: int = m[1]
+		var g: Array = index.grouped[i]
+		var entry: Array = res[i]
+		var mode: int = g[1]
+		var b := [mode, g[2], g[3]]
+		var pieces := _rest_pieces(b, entry[0])
+		match mode:
+			0:
+				sprites[(g[0] as String).substr(2)] = [pieces[SpritePiece.BASE], pieces[SpritePiece.OPEN], PackedFloat32Array()]
+			1:
+				counts.x += int(entry[1])
+				var meshes: Array = (g[3] as Dictionary)["meshes"]
+				for p in mini(mini(meshes.size(), ModelRig.Part.size()), pieces.size()):
+					if meshes[p] is Mesh and not (pieces[p] as PackedFloat32Array).is_empty():
+						_rest_mesh_buf(native_bufs, meshes[p], pieces[p])
+			_:
+				counts.y += int(entry[1])
+				var model_meshes: Array = g[3]
+				for p in [ArmPiece.UPPER, ArmPiece.OPEN]:
+					if not (pieces[p] as PackedFloat32Array).is_empty():
+						_rest_mesh_buf(native_bufs, model_meshes[p], pieces[p])
+	return counts
+
+
 static func _rest_mesh_buf(bufs: Dictionary, mesh: Mesh, part: PackedFloat32Array) -> void:
 	if not bufs.has(mesh):
 		bufs[mesh] = []
 	(bufs[mesh] as Array).append(part)
+
+
+## (--rest-arms-job) _rest_pick_vec kept per prototype and direction under the rows' stamp (memo), as it is.
+func _rest_pick_job(rec, proto: ProtoDB.EntityProto, memo: bool) -> Vector2:
+	if not memo or rec.dir < 0 or rec.dir > 15:
+		return _rest_pick_vec(rec, proto)
+	var key: int = rec.proto_id * 16 + rec.dir
+	var got: Variant = _rest_pick_memo.get(key)
+	if got == null:
+		got = _rest_pick_vec(rec, proto)
+		_rest_pick_memo[key] = got
+	return got
+
+
+## (--rest-arms-job) ModelLibrary.placed for a resting arm's base: the turn and offset kept per pack, prototype and
+## direction under the rows' stamp (memo) and moved to the record (the same sums as placed's); elevated ones asked.
+func _rest_placed_job(rec, proto: ProtoDB.EntityProto, memo: bool) -> Transform3D:
+	var at := Vector3(rec.pos.x, 0.0, rec.pos.y)
+	if not memo or rec.dir < 0 or rec.dir > 15 or (rec.extra as Dictionary).has("el"):
+		return ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, at)
+	var pack := ModelLibrary.entity_pack(rec.extra)
+	var per: Variant = _rest_placed_memo.get(pack)
+	if per == null:
+		per = {}
+		_rest_placed_memo[pack] = per
+	var key: int = rec.proto_id * 16 + rec.dir
+	var got: Variant = (per as Dictionary).get(key)
+	if got == null:
+		got = ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, Vector3.ZERO)
+		(per as Dictionary)[key] = got
+	var t0: Transform3D = got
+	return Transform3D(t0.basis, at + t0.origin)
+
+
+var _rest_memo_stamp: Array = []
+var _rest_pick_memo := {}  # (--rest-arms-job) proto id * 16 + dir -> Vector2
+var _rest_placed_memo := {}  # (--rest-arms-job) pack -> {proto id * 16 + dir -> Transform3D at the origin}
 
 
 func _rest_pick_vec(rec, proto: ProtoDB.EntityProto) -> Vector2:

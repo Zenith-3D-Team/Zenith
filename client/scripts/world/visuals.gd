@@ -7,6 +7,7 @@ const ProtoDB := preload("res://scripts/world/protos.gd")
 const TerrainShader := preload("res://shaders/terrain.gdshader")
 const TerrainShoreShader := preload("res://shaders/terrain_shore.gdshader")
 const Switches := preload("res://scripts/switches.gd")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
 ## --terrain-opt=old: the original ground, one surface and shader (terrain_old.gdshader) with the coast's
 ## quads in it; loaded only then.
 const TERRAIN_OLD_SHADER := "res://shaders/terrain_old.gdshader"
@@ -135,6 +136,16 @@ static func terrain_material() -> ShaderMaterial:
 			# step by set_terrain_param().
 			_terrain_shore_material = ShaderMaterial.new()
 			_terrain_shore_material.shader = TerrainShoreShader
+		if "--brick-depth=off" in OS.get_cmdline_user_args():  # brick-depth experiment
+			set_terrain_param(&"brick_depth", false)
+		for a in OS.get_cmdline_user_args():  # brick-depth experiment: --depth-ref=<m>, --brick-shade=<shadow>,<ao>
+			if a.begins_with("--depth-ref="):
+				set_terrain_param(&"depth_ref", float(a.get_slice("=", 1)))
+			elif a.begins_with("--brick-shade="):
+				var v := a.get_slice("=", 1).split(",")
+				set_terrain_param(&"brick_shadow", float(v[0]))
+				if v.size() > 1:
+					set_terrain_param(&"brick_ao", float(v[1]))
 		if not Switches.on("--relief-fade"):
 			set_terrain_param(&"relief_fades", false)
 		# --ground-rough=off: 0.2.2's one roughness and specular for natural ground and one for floors,
@@ -170,9 +181,10 @@ static func set_terrain_param(param: StringName, value: Variant) -> void:
 
 ## A copy of the ground's material (`base`: terrain_material() or terrain_shore_material()) for one chunk, which
 ## carries that chunk's decorative sheet (chunk_view.gd set_decor_sheet). set_terrain_param() keeps it in
-## step with the rest while it lives.
+## step with the rest while it lives. Copied without asking the renderer (RenderReads.copy_material;
+## duplicate() with --render-reads=old).
 static func make_chunk_terrain_material(base: ShaderMaterial) -> ShaderMaterial:
-	var m := base.duplicate() as ShaderMaterial
+	var m := RenderReads.copy_material(base)
 	_terrain_chunk_mats.append(weakref(m))
 	return m
 

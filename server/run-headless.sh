@@ -13,6 +13,7 @@
 #   F3D_RCON_PORT   RCON port for tools/rcon.py and tools/live_check.py (default 34198)
 #   MAP_GEN         map-gen-settings.json to use when creating a new map
 #   MAP_SEED        the map seed when creating a new map (CI pins one, so every run tests the same land)
+#   F3D_KEEP_MOD_COPY=1  keep a copy of the bridge found in data/mods instead of moving it to data/mods-replaced
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,8 +43,24 @@ read-data=$read_data
 write-data=$data
 EOF
 
-# Link the mod from the repo, so edits apply on the next restart.
-ln -sfn "$repo/mod/factorio-3d-bridge" "$mods/factorio-3d-bridge"
+# Link the mod from the repo, so edits apply on the next restart. A real folder there (a copy, as test
+# tools made before) would stay the bridge this server runs whatever the repo has (and ln -sfn would put
+# the link inside it): it is moved to data/mods-replaced (nothing deleted) unless F3D_KEEP_MOD_COPY=1.
+bridge="$mods/factorio-3d-bridge"
+if [[ -d "$bridge" && ! -L "$bridge" ]]; then
+  if [[ "${F3D_KEEP_MOD_COPY:-0}" == "1" ]]; then
+    echo "Keeping the bridge copy in $bridge (F3D_KEEP_MOD_COPY=1): this server runs it, not $repo/mod"
+  else
+    n=1
+    while [[ -e "$data/mods-replaced/factorio-3d-bridge-$n" ]]; do n=$((n + 1)); done
+    mkdir -p "$data/mods-replaced"
+    mv "$bridge" "$data/mods-replaced/factorio-3d-bridge-$n"
+    echo "The server's mods folder had a copy of the bridge, not a link to $repo/mod: moved it to $data/mods-replaced/factorio-3d-bridge-$n"
+  fi
+fi
+if [[ ! -d "$bridge" || -L "$bridge" ]]; then
+  ln -sfn "$repo/mod/factorio-3d-bridge" "$bridge"
+fi
 
 # RCON lets tools/rcon.py send console commands; the password stays in the untracked data folder.
 if [[ ! -f "$data/rcon-password.txt" ]]; then

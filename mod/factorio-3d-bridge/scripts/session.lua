@@ -22,6 +22,7 @@ local inventory = require("scripts.inventory")
 local crafting = require("scripts.crafting")
 local research = require("scripts.research")
 local map = require("scripts.map")
+local map_search = require("scripts.map_search")
 local lod = require("scripts.lod")
 local pollution = require("scripts.pollution")
 local trains = require("scripts.trains")
@@ -44,6 +45,7 @@ local pedia = require("scripts.pedia")
 local force_info = require("scripts.force_info")
 local resource_patch = require("scripts.resource_patch")
 local spiders = require("scripts.spiders")
+local pins = require("scripts.pins")
 local belt_items = require("scripts.belt_items")
 local movers = require("scripts.movers")
 local robots = require("scripts.robots")
@@ -53,6 +55,8 @@ local modules = require("scripts.modules")
 local rate = require("scripts.rate")
 local photo = require("scripts.photo")
 local budget = require("scripts.budget")
+local mp = require("scripts.mp")
+local gov = require("scripts.gov")
 local requests = require("scripts.requests")
 local gfx = require("scripts.gfx")
 local mod_gui = require("scripts.mod_gui")
@@ -62,6 +66,7 @@ local gc_pace = require("scripts.gc_pace")
 local barrier = require("scripts.barrier")
 local alt_mode = require("scripts.alt_mode")
 local link = require("scripts.link")
+local mod_owners = require("scripts.mod_owners")
 
 local M = {}
 
@@ -146,6 +151,8 @@ function M.handshake(keep_view)
   s.pipe_refresh = {}
   s.evq = nil
   s.wire_sigs, s.wire_at, s.wire_in = {}, nil, nil
+  s.gi_scan_tick = nil
+  s.tr_idle, s.tr_active_tick = nil, nil
   s.handshake_tick = game.tick
   local c = puppet.get()
   local surface = world.surface()
@@ -208,6 +215,8 @@ local HANDSHAKE_STAGES = {
     end
   end },
   { 100, function() tiles.item_uses() end },
+  -- Where each prototype comes from (`phist`, mod_owners.lua), for tooltips' mod owners.
+  { 100, function() mod_owners.send() end },
   { 400, function(s)
     puppet.send_initial()
     inventory.send_initial()
@@ -294,6 +303,8 @@ function M.change_surface(c)
   s.pipe_refresh = {}
   s.evq = nil
   s.wire_sigs, s.wire_at, s.wire_in = {}, nil, nil
+  s.gi_scan_tick = nil
+  s.tr_idle, s.tr_active_tick = nil, nil
   s.surface_index = surface.index
   s.focus = { x = p.x, y = p.y, r = 32 }
   local msg = M.surface_fields(surface, { t = "surface", x = world.fixed(p.x), y = world.fixed(p.y) })
@@ -327,20 +338,23 @@ function M.serve(state, fn, ...)
     first = primary
   end
   storage.f3d = state
-  local ok, err = pcall(fn, ...)
+  local ok, r1, r2, r3 = pcall(fn, ...)
   storage.f3d = primary
   if outer then
     first = nil
   end
   if not ok then
-    error(err, 0)
+    error(r1, 0)
   end
+  return r1, r2, r3
 end
 
 -- The first client's state, whichever is served now (link.lua finds clients from it).
 function M.first_state()
   return first or storage.f3d
 end
+
+belt_sim.set_session(M.first_state, M.serve)
 
 -- Runs fn(...) for the first client's state (connected or not, as before), then for each other
 -- client's.
@@ -529,6 +543,7 @@ end
 local function drop_client()
   local s = storage.f3d
   local port = s.client and s.client.port
+  transport.forget_mux(port)
   link.client_changed(port, false)
   if s.extra and port then
     -- Its character waits for the same client (session id) to come back.
@@ -557,6 +572,8 @@ local function drop_client()
   pollution.reset()
   world.clear()
   transport.reset()
+  -- (The belt simulation's loaded belts and lanes: not kept in the save for a client that left.)
+  belt_sim.drop()
   s.belt_refresh = {}
   s.pipe_refresh = {}
   s.evq = nil
@@ -575,6 +592,10 @@ local KEPT_ACROSS_VERSIONS = {
   zenith_owner = true, played_for = true,
   quickbar = true, hist = true, explored = true, hist_scratch = true, clipboard = true, lib_cursor = true,
 }
+-- The clipboard history (ui_actions.lua, B3): its script inventory and where in it the clipboard is.
+for _, key in ipairs({ "clip_history", "clip_head", "clip_count", "clip_at" }) do
+  KEPT_ACROSS_VERSIONS[key] = true
+end
 
 local function start_clean()
   -- (The resets stop the character walking, shooting and riding. An old state may not have what
@@ -648,9 +669,11 @@ function handlers.hello(msg, port)
     end
     s.client = { sid = sid, port = port, last_seen = game.tick, z = msg.z == 1, dc = msg.dc == 1, b = msg.b == 1,
       bl = msg.bl == 1, bs = msg.bs == 1, bg = msg.bl == 1 and msg.bg == 1, br = msg.bl == 1 and msg.br == 1,
-      ie = msg.ie == 1 or msg.ie == 2, ih_too = msg.ie == 2, ho = msg.ho == 1, rb = msg.rb == 1, v = tonumber(msg.v) or 0, mg = msg.mg ~= 0,
+      ie = msg.ie == 1 or msg.ie == 2, ih_too = msg.ie == 2, ho = msg.ho == 1, rb = msg.rb == 1, rci = msg.rci == 1, v = tonumber(msg.v) or 0, mg = msg.mg ~= 0,
       dq = msg.dq == 1, lv = msg.lv == 1, dd = decorative_distance(msg.dd), pn = player_name(msg.pn),
-      bin = binary_version(msg.bin), lod = msg.lod == 1 or msg.lod == true }
+      bin = binary_version(msg.bin), lod = msg.lod == 1 or msg.lod == true, lg = msg.lg == 1, sxp = msg.sxp == 1, ss = msg.ss == 1,
+      gs = msg.gs == 1, gr = msg.gr == 1, vl = msg.vl == 1, sp = msg.sp == 1, spm = msg.spm == 1, spl = msg.spl == 1,
+      wlp = msg.wlp == 1, hp = msg.hp == 1, sq = msg.sq == 1, cr = msg.cr == 1 }
     if not rate.held() then
       s.rate = nil -- a new client starts at full rate; it sends `rate` if it wants another
     end
@@ -676,8 +699,38 @@ function handlers.hello(msg, port)
   -- And with `ho` 1 (inserters.lua placed records) the items a hand put on a belt, by id, for the
   -- client's belt simulation to put on as the hand lets go.
   s.client.ho = msg.ho == 1
-  -- Worker robot flight simulation (robots.lua `rb`).
+  -- And with `lg` 1 the lane groups with the lanes' meta (belt_sim_group.lua, `/f3d-bs grp`).
+  s.client.lg = msg.lg == 1
+  -- And with `ss` 1 the sources' schedule and its checks (belt_sim_sched.lua, `/f3d-bs sched` + `sched_send`).
+  s.client.ss = msg.ss == 1
+  -- And with `gs` 1 the lane groups' summaries (belt_sim_group_sum.lua, `/f3d-bs grp_sum`; needs `lg` and `grp`).
+  s.client.gs = msg.gs == 1
+  -- And with `gr` 1 whole groups read on one tick when it asks (`gre`; belt_sim_group_read.lua, `/f3d-bs grp_read`).
+  s.client.gr = msg.gr == 1
+  -- And with `vl` 1 it verifies its grouped lanes' reads (--belt-verify-lane): `/f3d-bs grp_nopc`, `grp_norun` may
+  -- leave reads out inside its settled groups (belt_sim_group_read.lua quiet_unit).
+  s.client.vl = msg.vl == 1
+  -- (sched_noread) With them and `/f3d-bs sched_noread` the drop lanes / chains' belts / loaders' lanes on schedule
+  -- go unread at their puts (belt_sim_sched.lua).
+  -- And with `sp` / `spm` / `spl` 1 it predicts the drills' (and productivity bars') puts / the machine chains' puts and
+  -- takes / the loaders' puts and takes itself, from ss / sv: only for such a client may the schedule take those
+  -- sources off the polls and the belt watch (belt_sim_sched.lua retires, `/f3d-bs sched_plain_reads`); for any other
+  -- it only looks on, its reads as with the schedule off.
+  s.client.sp = msg.sp == 1
+  s.client.spm = msg.spm == 1
+  s.client.spl = msg.spl == 1
+  -- And with `wlp` 1 its square's new lanes loaded first while it walks (belt_sim.lua, `/f3d-bs walk_load_prio`; a
+  -- client without it is served as with the option off).
+  s.client.wlp = msg.wlp == 1
+  -- And with `hp` 1 it goes by inserters' hands (`hsw`; belt_sim_hand.lua, `/f3d-bs hand_puts`).
+  s.client.hp = msg.hp == 1
+  -- And with `sq` 1 it carries settled splitter sides on by the rule (`belt_sim_splitq.lua`, `/f3d-bs split_quiet`).
+  s.client.sq = msg.sq == 1
+  -- And with `cr` 1 it uses certainty-scored exact verification reads (`belt_sim_cert.lua`, `/f3d-bs cert_reads`).
+  s.client.cr = msg.cr == 1
+  -- Worker robot flight simulation (robots.lua `rb`) and carried-item streaming (`rci`).
   s.client.rb = msg.rb == 1
+  s.client.rci = msg.rci == 1
   -- Belt groups (belt_items.lua) build on kept lanes: a client says both.
   s.client.bg = msg.bl == 1 and msg.bg == 1
   -- Straight runs (belt_items.lua): plain lanes moved by the client, also on kept lanes.
@@ -689,6 +742,8 @@ function handlers.hello(msg, port)
   -- Chunks it keeps after they leave its square (world.lua `kept`): told the counts its copy matches.
   s.client.lv = msg.lv == 1
   s.client.lod = msg.lod == 1 or msg.lod == true
+  -- (sx_packed, belt_sim.lua) A client that reads packed splitter rows in `bs.sx` (out0 -1) says `sxp`.
+  s.client.sxp = msg.sxp == 1
   -- Binary frames (transport.lua): every hello says it again, so the map setting turned off takes
   -- effect at the next one (the client reads both kinds of datagram whatever the welcome said).
   local bin = binary_version(msg.bin)
@@ -728,6 +783,16 @@ function handlers.bye()
   drop_client()
 end
 
+-- (relay_mux) The relay says the one UDP port it reads every client's datagrams from (server/relay.py, once a second
+-- per client): `p`, 1-65535. Only a connected client's port gets here (dispatch). Not stored: transport.lua keeps it
+-- module-local, deciding only which socket the bytes leave by.
+function handlers.mux(msg, port)
+  local p = msg.p
+  if type(p) == "number" and p >= 1 and p <= 65535 and p % 1 == 0 then
+    transport.set_mux(port, p)
+  end
+end
+
 -- A square (`o`, `r`, `w`, what the client sends) or a list (`c`, small ones: tests, older clients).
 function handlers.sub(msg)
   if msg.w ~= nil then
@@ -741,6 +806,7 @@ function handlers.focus(msg)
   local s = storage.f3d
   -- On the map and finite: every tick's searches round the focus use them (world.fixed_in).
   local x, y, r = world.fixed_in(msg.x), world.fixed_in(msg.y), tonumber(msg.r)
+  local vr = tonumber(msg.vr)
   if x and y then
     local max_r = settings.global["f3d-max-focus-radius"].value
     -- ir, optional: the live inserter radius the client's view wants (whole tiles, 0..128; 0 = the
@@ -749,7 +815,13 @@ function handlers.focus(msg)
     if not (type(ir) == "number" and ir == math.floor(ir) and ir >= 0 and ir <= 128) then
       ir = nil
     end
-    s.focus = { x = x / 256, y = y / 256, r = math.max(8, math.min(r or 32, max_r)), ir = ir }
+    s.focus = {
+      x = x / 256,
+      y = y / 256,
+      r = math.max(8, math.min(r or 32, max_r)),
+      vr = vr and math.max(12, math.min(math.floor(vr + 0.5), 96)) or nil,
+      ir = ir,
+    }
   end
   -- rv = 1: the 3D remote view, which shows moving things only where radars see (map.view_filter).
   s.remote_view = tonumber(msg.rv) == 1 or nil
@@ -825,6 +897,7 @@ handlers.shoot = combat.shoot
 handlers.gun = combat.gun
 handlers.enter = driving.enter
 handlers.drive = driving.drive
+handlers.couple = driving.couple
 handlers.open = screens.open
 handlers.close = screens.close
 handlers.set_recipe = screens.set_recipe
@@ -836,10 +909,20 @@ handlers.train_go = screens.train_go
 handlers.train_mode = screens.train_mode
 handlers.set_stop = screens.set_stop
 handlers.set_interrupts = screens.set_interrupts
+handlers.rename_interrupt = screens.rename_interrupt
 handlers.train_temp = screens.train_temp
+handlers.train_add_stop = screens.train_add_stop
+handlers.train_station = screens.train_station
+-- (a pathfinder search for every stop: queued, once when "Add station" opens)
+requests.add("train_access", screens.train_access, 200)
+handlers.train_access = requests.handler("train_access")
 requests.add("trains_list", trains.list, 100)
 handlers.trains_list = requests.handler("trains_list")
 handlers.train_mode_id = trains.set_mode_by_id
+requests.add("stations_list", trains.stations, 100)
+handlers.stations_list = requests.handler("stations_list")
+requests.add("train_path", trains.path, 100)
+handlers.train_path = requests.handler("train_path")
 handlers.set_requests = screens.set_requests
 handlers.set_storage_filter = screens.set_storage_filter
 handlers.set_chest_logistics = screens.set_chest_logistics
@@ -854,6 +937,8 @@ handlers.inv_filter = function(cmd)
   end
   return inventory.set_filter(cmd)
 end
+handlers.filter_copy = inventory.copy_filter
+handlers.filter_paste = inventory.paste_filter
 handlers.qb_set = inventory.qb_set
 handlers.qb_sel = inventory.qb_sel
 handlers.qb_page = inventory.qb_page
@@ -863,6 +948,8 @@ handlers.research_cancel = research.research_cancel
 handlers.map = map.request
 handlers.tag_add = map.add_tag
 handlers.tag_del = map.remove_tag
+handlers.tag_move = map.move_tag
+handlers.msearch = map_search.ask
 handlers.unghost = map.unghost
 handlers.pick = map.pick
 handlers.mtr = map.trains
@@ -870,9 +957,17 @@ handlers.mrp = map.roboports
 handlers.lpad = map.landing_pad
 handlers.lod_sub = lod.handle
 handlers.bfar = belt_items.set_far
+handlers.bfr = belt_items.far_request
 handlers.bre = belt_items.resend
+handlers.gre = belt_items.group_read
 handlers.rate = rate.set
 handlers.budget = budget.set
+handlers.ups = gov.report  -- the client's UPS report (gov.lua); it is not input (mp.lua NOT_INPUT)
+
+-- The bridge governor's `gv` rides in the budget report (`wb`); budget.lua cannot require gov.lua (a cycle).
+budget.wb_extra = function()
+  return { gv = gov.gv(), cr = belt_items.cert_wb() }
+end
 handlers.photo = photo.set
 
 -- {si, x, y}: the remote view looks at another surface (a planet or one of the force's
@@ -938,14 +1033,17 @@ handlers.flush = screens.flush
 handlers.set_train_group = screens.set_train_group
 handlers.spider_go = spiders.go
 handlers.spider_q = spiders.query
+handlers.pin_q = pins.query
 handlers.wire = wiring.wire
 handlers.wire_clear = wiring.clear
 handlers.drop = ui_actions.drop
 handlers.fast = ui_actions.fast
 handlers.paste_settings = planners.paste_settings
 handlers.flip = ui_actions.flip
+handlers.toggle_entity = ui_actions.toggle_entity
 handlers.copy = ui_actions.copy
 handlers.paste = ui_actions.paste
+handlers.clip_cycle = ui_actions.clip_cycle
 handlers.alt = ui_actions.alt
 handlers.altc = alt_mode.contents_cmd
 handlers.chat = ui_actions.chat
@@ -979,6 +1077,8 @@ requests.add("pedia_index", pedia.index, 300)
 handlers.pedia_index = requests.handler("pedia_index")
 requests.add("pedia", pedia.page, 150)
 handlers.pedia = requests.handler("pedia")
+requests.add("pedia_locked", pedia.locked, 200)
+handlers.pedia_locked = requests.handler("pedia_locked")
 requests.add("lnets", logistics.networks, 300)
 handlers.lnets = requests.handler("lnets")
 requests.add("lnet", logistics.network, 150)
@@ -1016,8 +1116,11 @@ local function dispatch(handler, msg, port)
   if msg.t ~= "hello" and not (s.client and s.client.port == port) then
     return
   end
+  if msg.t ~= "mux" then
+    mp.input(msg)  -- (mp_idle) a player's input brings an idle client back to its speed (the relay's `mux` is not)
+  end
   if s.view_si and VIEW_BLOCKED[msg.t] then
-    transport.send_now({ t = "msg", text = "Not from another surface: that works where the character is" })
+    transport.send_now({ t = "msg", text = "Not from another surface: that works where the character is", s = "cannot_build", rf = 1 })
     return
   end
   if s.view_si and REMOTE_OK[msg.t] then
@@ -1033,7 +1136,7 @@ local function dispatch(handler, msg, port)
     local pod, hub = puppet.pod(c), puppet.hub(c)
     if pod or (hub and (RIDE_BLOCKED[msg.t] or VIEW_BLOCKED[msg.t])) then
       if msg.t ~= "walk" then
-        transport.send_now({ t = "msg", text = pod and "Not while flying" or "Not from inside the hub" })
+        transport.send_now({ t = "msg", text = pod and "Not while flying" or "Not from inside the hub", s = "cannot_build", rf = 1 })
       end
       return
     end
@@ -1225,8 +1328,21 @@ function M.status_command(cmd)
   local lines = barrier.report()  -- first: a step failing is the news
   for port, state in pairs(extras()) do
     local c = state.puppet
-    lines[#lines + 1] = string.format("[Zenith] another client on port %d, its character at %s", port,
-      c and c.valid and string.format("%.1f, %.1f on %s", c.position.x, c.position.y, c.surface.name) or "none yet")
+    -- Its own load as the first client's line has it (tools/bench/bridge_load.py reads them back):
+    -- read with its state served, nothing changed; a state the read fails on shows only its place.
+    local load = ""
+    if state.client then
+      pcall(M.serve, state, function()
+        local subs = 0
+        for _ in pairs(storage.f3d.subs or {}) do
+          subs = subs + 1
+        end
+        load = string.format("; last seen %d ticks ago; %d chunks subscribed, %d queued, %d messages waiting, rate level %d",
+          game.tick - (storage.f3d.client.last_seen or 0), subs, world.queued_count(), transport.backlog(), rate.level())
+      end)
+    end
+    lines[#lines + 1] = string.format("[Zenith] another client on port %d, its character at %s%s", port,
+      c and c.valid and string.format("%.1f, %.1f on %s", c.position.x, c.position.y, c.surface.name) or "none yet", load)
   end
   if s.client then
     local subs = 0
@@ -1257,6 +1373,12 @@ function M.status_command(cmd)
       held and " (standing in while they're not connected)" or "") or "[Zenith] playing the bridge's own character"
   end
   for _, line in ipairs(budget.report()) do
+    lines[#lines + 1] = line
+  end
+  for _, line in ipairs(mp.report()) do
+    lines[#lines + 1] = line
+  end
+  for _, line in ipairs(gov.report_line()) do
     lines[#lines + 1] = line
   end
   for _, line in ipairs(profile.report()) do

@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Robots and logistics</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=7; summary=How worker robots fly legs the bridge describes, how they dock and charge, and how the logistic network windows work.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
+.controls button,.controls select{min-height:34px}.controls input[type=range]{min-width:150px;min-height:28px}.controls label{display:inline-flex;gap:6px;align-items:center}svg .t2{fill:var(--muted)}svg .ok{fill:var(--ok)}svg .warn{fill:var(--warn)}svg .ac{fill:var(--accent)}svg .a2{fill:var(--accent2)}.log{font:12px ui-monospace,Consolas,monospace;background:var(--code);padding:6px 8px;border-radius:6px;min-height:3.2em;white-space:pre-wrap;overflow-wrap:anywhere}.legend span{display:inline-block;margin-right:10px;font-size:13px}.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
+.fig svg{min-width:640px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Robots and logistics</h1>
+<p class="lead">How thousands of worker robots are flown on the client from a few short messages, how they dock and charge, and how Factorio's logistic network windows are mirrored.</p>
+
+<h2>What it does and why</h2>
+<p>Factorio decides what every robot does: which chest it visits, what it carries, when it recharges. Telling the client the position of every robot every few ticks would flood the connection, and Factorio itself lets idle robots sleep for 20 ticks at a time. So the bridge describes each robot's current <em>leg</em> (a start, a target, optionally a second target and a few flags) only when it changes, with a slow heartbeat, and the client flies the robot along that leg on the GPU (<code>client/shaders/mover_records.gdshaderinc</code>). The message is called <code>rb</code> (wire version 4 and later); a client that does not ask for it gets the older per-robot <code>mv</code> positions.</p>
+<p>Robots are drawn together: one MultiMesh per robot kind and part (<code>robot_swarm.gd</code>), not one node per robot, which in earlier builds cost about 9 ms of script per frame for 1,000 robots (the file's own note).</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg viewBox="0 0 920 270" role="img" aria-label="Robot data flow">
+<rect class="box" x="10" y="20" width="190" height="90" rx="6"/><text x="20" y="42">Factorio 2.1</text><text x="20" y="60">robot_order_queue,</text><text x="20" y="76">orientation, cargo,</text><text x="20" y="92">roboport charging</text>
+<rect class="box" x="250" y="20" width="220" height="90" rx="6"/><text x="260" y="42">robots.lua</text><text x="260" y="60">tracks robots near the focus,</text><text x="260" y="76">sends rb on change, on wakeup,</text><text x="260" y="92">and every 20 ticks (heartbeat)</text>
+<rect class="box" x="520" y="20" width="190" height="90" rx="6"/><text x="530" y="42">movers.gd</text><text x="530" y="60">stores the leg per robot,</text><text x="530" y="76">blends to the new leg</text><text x="530" y="92">(mover_records.gd)</text>
+<rect class="box" x="750" y="20" width="160" height="90" rx="6"/><text x="760" y="42">robot_swarm.gd</text><text x="760" y="60">MultiMesh per part,</text><text x="760" y="76">shader flies + bobs</text>
+<path class="a" d="M200 65H250M470 65H520M710 65H750"/>
+<rect class="box" x="10" y="160" width="270" height="90" rx="6"/><text x="20" y="182">logistics windows</text><text x="20" y="200">space_panels.gd, networks_window.gd,</text><text x="20" y="216">character_window.gd, slot.gd</text><text x="20" y="232">requests, sections, L network window</text>
+<rect class="box" x="330" y="160" width="240" height="90" rx="6"/><text x="340" y="182">logistics.lua, requests.lua</text><text x="340" y="200">set_requests, set_section,</text><text x="340" y="216">set_char_requests, lnet_find</text>
+<rect class="box" x="620" y="160" width="290" height="90" rx="6"/><text x="630" y="182">roboport extras</text><text x="630" y="200">roboport_links.gd: link lines</text><text x="630" y="216">robot_items.gd: carried items</text><text x="630" y="232">movers.gd: personal docking</text>
+<path class="a" d="M280 205H330M570 205H620"/>
+</svg><figcaption>Top: flight. Bottom: the windows that read and write the logistic network.</figcaption></figure>
+
+<h2>Try it: robots flying jobs between a roboport, a chest and a ghost</h2>
+<p>Each robot below follows what an <code>rb</code> record says: a start, a first target, and optionally a second target (flag <code>HAS_NEXT</code> = 32). The client moves it in a straight line at the robot's speed, first to the first target and then to the second, and holds at the end (this is <code>_eval_sim_pos_at</code> in <code>movers.gd</code>). Speed per tick is 0.05 tiles for a logistic robot and 0.06 for a construction robot (the mod's fallback values, used when the prototype gives none) times <code>sm</code>, the thousandths of <code>1 + worker_robots_speed_modifier</code>. The flags shown are the real bits; the chests, the ghost and the job order are an illustration.</p>
+<figure class="fig">
+<canvas id="cv" width="760" height="250"></canvas>
+<div class="controls">
+<button id="play">Pause</button><button id="step">Step 30 ticks</button><button id="reset">Reset</button>
+<label>Sim speed <input type="range" id="rate" min="1" max="8" value="4"><b id="rv">4x</b></label>
+<label>Robot speed bonus <input type="range" id="bonus" min="0" max="300" value="0"><b id="bv">+0%</b></label>
+</div>
+<div class="log" id="log"></div>
+<figcaption>Orange: logistic robot (roboport &rarr; provider chest &rarr; requester chest). Blue: construction robot (roboport &rarr; provider chest &rarr; ghost, then working). Both return to the roboport and charge.</figcaption></figure>
+
+<h2>Parts</h2>
+<ul>
+<li><b>The leg record.</b> One <code>rb</code> row is 11 integers (<code>RB_STRIDE = 11</code>): unit, prototype, start tick <code>t0</code>, start and target positions in 1/256 tile, an optional second target or a unit to follow, orientation, flags. State in the low three bits: 0 fly to target, 1 fly in a direction, 2 hover, 3 orbit, 4 follow. Higher bits: 8 cargo, 16 low energy, 32 has next, 64 next leg has cargo, 128 working, 256 charging, 512 snap, 1024 returning to the personal roboport. Gone robots arrive in a list <code>g</code>. (<code>docs/PROTOCOL.md</code>, <code>rb</code>)</li>
+<li><b>Blending.</b> A new record is evaluated at the same moment as the old position; the difference (up to 16 tiles, <code>SIM_BLEND_MAX</code>) is blended out so a correction never jumps.</li>
+<li><b>Charging.</b> A charging robot shows Factorio's electric arc (<code>roboport/roboport-recharging.png</code>, from the install) and cyan sparks every 0.22 s (<code>CHARGE_SPARK_EVERY</code>). Alt-mode also draws carried item icons, and <code>--robot-items</code> draws 3D carried items.</li>
+<li><b>Personal roboport docking.</b> A personal construction robot that is returning (flag 1024) first hovers over the character, then dives and shrinks into the character's back (end scale 0.14 of full size; at most 48 at once; not started if the robot is more than 16 tiles from the hover spot). The times are in <em>seconds of real frame time</em> (<code>_step_docking</code> adds the frame's delta): the dive takes 0.28 s (<code>DOCK_DIVE_S</code>), the hover 0.22 s by default (<code>DOCK_HOVER_S</code>) but set per robot from its distance to the hover spot, between 0.14 and 0.32 s. The hover height <code>DOCK_HOVER_H</code> = 2.35 tiles is a minimum height: the robot hovers at the character's body height plus 0.75 or 2.35, whichever is higher (<code>movers.gd</code>).</li>
+<li><b>Logistic requests.</b> Request slots live in sections with multipliers; quality comparators (<code>=</code>, <code>&ne;</code>, <code>&lt;</code>, <code>&le;</code>, <code>&gt;</code>, <code>&ge;</code>); automatic sections are read-only. Slot tints show live fulfilment of the scheduled deliveries and pickups.</li>
+<li><b>Networks window (L).</b> Rename a network, search with Ctrl+F, tabs Contents / Requests / In transit; clicking an item asks the bridge where it is (<code>lnet_find</code> &rarr; <code>lnet_locs</code>). A hover shows a short network summary (<code>hinfo.ln</code>). New alerts: <code>no_storage</code> and <code>no_roboport_storage</code>.</li>
+</ul>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li>The bridge reads each robot's <code>robot_order_queue</code>, orientation, cargo and charging state, but not every tick: a record goes out when the robot's leg changes, when it wakes, or at the heartbeat period <code>p</code> (default <code>HEARTBEAT_TICKS = 20</code>, scaled by the rate controller). Nothing from this module is stored in the save: all tracking tables are per client and weak-keyed, so the mod stays deterministic for multiplayer.</li>
+<li>Cargo is read every 10 ticks (<code>CARGO_INTERVAL</code>) and carried separately in <code>rc</code> (<code>MAX_RC_ROBOTS = 1500</code>).</li>
+<li>The client trusts the leg but not for ever: each new record is a correction. Flags with <code>snap</code> (512) set the robot straight on the new leg.</li>
+<li>The character's own request list is checked twice a second and sent as <code>clog</code>; edits go back as <code>set_char_requests</code> and <code>set_requests</code>.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>What it does</th></tr>
+<tr><td><code>--robot-sim=on|off</code> (on)</td><td>Client-side flight from <code>rb</code>; off asks for the older <code>mv</code> + <code>rc</code>. <code>/f3d-perf robot_sim off</code> does it on the bridge side.</td></tr>
+<tr><td><code>/f3d-perf robot_opt</code></td><td>On: cache force robot modifiers (60 ticks), throttle static roboport scans (120 ticks / 16-tile move); off: original cadences.</td></tr>
+<tr><td><code>--robot-nodes</code></td><td>Draw each robot as a node, for comparing.</td></tr>
+<tr><td><code>--robot-items=off</code></td><td>No 3D carried items on flying robots.</td></tr>
+<tr><td><code>--alt-robot-items=off</code></td><td>No carried item icons on robots in Alt-mode.</td></tr>
+<tr><td><code>--robot-dock-anim=off</code></td><td>No hover-and-shrink docking for personal robots.</td></tr>
+<tr><td><code>--robot-charge-sparks=off</code></td><td>No arcs or sparks on charging robots.</td></tr>
+<tr><td><code>--logistic-status=off</code></td><td>Plain request slots, no live fulfilment tint.</td></tr>
+</table></div>
+<p>Constants: stride 11, heartbeat 20 ticks, blend cap 16 tiles, cargo slice 64 robots a frame (<code>CARGO_SLICE</code>), at most 1,500 robots with cargo records. The robot-bridge cost cuts (<code>robot_opt</code>, <code>gc_lean</code>) were measured headless and are listed in <code>PROGRESS.md#perf-deep-dive-waves</code>.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Worker-robot simulation, docking, Alt-mode carried items and charging sparks are headless-verified; window and live Factorio checks are still pending (<code>STATUS.md</code>, "Personal roboport robot return docking ..." and "Logistics network &amp; requests parity ...").</li>
+<li>Combat and capture robots stay nodes or plain movers: the swarm draws only logistic and construction robots (<code>KINDS</code> in <code>robot_swarm.gd</code>).</li>
+<li>The 0.3.0 benchmark noted <code>robots</code> at about 2.7 ms a tick in the game thread (<code>STATUS.md</code>, 0.3.0 vs 0.2.2).</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>mod/factorio-3d-bridge/scripts/robots.lua</code>: tracking, <code>rb</code> sending, charging polls.</li>
+<li><code>client/scripts/world/movers.gd</code> (<code>RB_*</code> flags, <code>_eval_sim_pos_at</code>, docking), <code>mover_records.gd</code>, <code>robot_swarm.gd</code>, <code>robot_items.gd</code>, <code>roboport_links.gd</code>.</li>
+<li><code>mod/factorio-3d-bridge/scripts/logistics.lua</code>, <code>requests.lua</code>; <code>client/scripts/ui/factorio/networks_window.gd</code>, <code>space_panels.gd</code>, <code>slot.gd</code>.</li>
+<li><code>docs/PROTOCOL.md</code>: "Logistics" and the <code>rb</code> row. <code>PROGRESS.md</code> anchors: logistics-network-requests, perf-deep-dive-waves.</li>
+</ul>
+<script>
+(function(){
+var css=getComputedStyle(document.documentElement);function col(n){return css.getPropertyValue(n).trim()}
+function $(i){return document.getElementById(i)}
+var cv=$('cv'),c=cv.getContext('2d'),PX=14,OX=14,OY=8;
+var RP=[4,9],PROV=[26,3],REQ=[42,13],GH=[30,15];
+function d(a,b){return Math.hypot(a[0]-b[0],a[1]-b[1])}
+var G={tick:0,log:[],rob:[]};
+function speed(kind){return (kind==='L'?0.05:0.06)*(1+(+$('bonus').value)/100)}
+function mk(kind,pts,flagsTxt){ // legs: pts p0..p2
+  var v=speed(kind),d1=d(pts[0],pts[1]),d2=pts[2]?d(pts[1],pts[2]):0;
+  return {pts:pts,t1:d1/v,t2:d1/v+d2/v,dur:(d1+d2)/v}}
+function phases(kind){
+ var L=kind==='L';
+ var out=[];
+ out.push({k:'fly',pts:L?[RP,PROV,REQ]:[RP,PROV,GH],flags:'FLY_TARGET|HAS_NEXT|NEXT_CARGO (32|64)',cargo2:true});
+ out.push({k:'hold',ticks:L?60:100,flags:L?'HOVER (2), cargo handed over':'HOVER|WORKING (2|128), ghost revived',at:L?REQ:GH,work:!L});
+ out.push({k:'fly',pts:[L?REQ:GH,RP],flags:'FLY_TARGET (0), back to roboport',cargo2:false});
+ out.push({k:'hold',ticks:150,flags:'HOVER|CHARGING (2|256), arcs + sparks',at:RP,charge:true});
+ return out}
+function init(){
+ G.tick=0;G.log=[];G.rob=[{kind:'L',ph:0,t:0,start:true},{kind:'C',ph:0,t:0,start:true}];
+ G.rob.forEach(function(r){r.P=phases(r.kind);enter(r)});draw()}
+function enter(r){
+ var p=r.P[r.ph];r.t=0;
+ if(p.k==='fly'){var m=mk(r.kind,p.pts);r.m=m;
+   G.log.push('tick '+G.tick+'  rb '+(r.kind==='L'?'logistic-robot':'construction-robot')+'  start('+p.pts[0]+') target('+p.pts[1]+')'+(p.pts[2]?' next('+p.pts[2]+')':'')+'  flags '+p.flags)}
+ else{G.log.push('tick '+G.tick+'  rb '+(r.kind==='L'?'logistic-robot':'construction-robot')+'  flags '+p.flags)}
+ if(G.log.length>7)G.log=G.log.slice(-7)}
+function pos(r){var p=r.P[r.ph];if(p.k==='hold')return p.at;
+ var m=r.m,t=r.t;
+ if(t<m.t1){var f=m.t1>0?t/m.t1:1;return [p.pts[0][0]+(p.pts[1][0]-p.pts[0][0])*f,p.pts[0][1]+(p.pts[1][1]-p.pts[0][1])*f]}
+ if(p.pts[2]&&t<m.t2){var f=(t-m.t1)/(m.t2-m.t1);return [p.pts[1][0]+(p.pts[2][0]-p.pts[1][0])*f,p.pts[1][1]+(p.pts[2][1]-p.pts[1][1])*f]}
+ return p.pts[p.pts.length-1]}
+function adv(n){for(var k=0;k<n;k++){G.tick++;G.rob.forEach(function(r){r.t++;var p=r.P[r.ph];
+  var end=p.k==='fly'?r.m.dur:p.ticks;
+  if(r.t>=end){r.ph=(r.ph+1)%r.P.length;enter(r)}})}}
+function draw(){
+ var FG=col('--fg'),LN=col('--line'),AC=col('--accent'),B=col('--accent2'),OK=col('--ok'),M=col('--muted');
+ c.clearRect(0,0,cv.width,cv.height);c.font='12px sans-serif';
+ function T(p){return [OX+p[0]*PX,OY+p[1]*PX]}
+ var a=T(RP);c.strokeStyle=M;c.strokeRect(a[0]-20,a[1]-20,40,40);c.strokeRect(a[0]-10,a[1]-10,20,20);c.fillStyle=FG;c.fillText('roboport',a[0]-26,a[1]+36);
+ a=T(PROV);c.fillStyle=M;c.fillRect(a[0]-8,a[1]-8,16,16);c.fillStyle=FG;c.fillText('provider chest',a[0]-34,a[1]-14);
+ a=T(REQ);c.fillStyle=M;c.fillRect(a[0]-8,a[1]-8,16,16);c.fillStyle=FG;c.fillText('requester chest',a[0]-36,a[1]+26);
+ a=T(GH);var built=G.rob[1].ph>2||(G.rob[1].ph===1&&G.rob[1].t>60);c.strokeStyle=built?OK:B;c.setLineDash(built?[]:[4,3]);c.strokeRect(a[0]-12,a[1]-12,24,24);c.setLineDash([]);c.fillStyle=FG;c.fillText(built?'built entity':'ghost',a[0]-18,a[1]+28);
+ G.rob.forEach(function(r){var p=pos(r),q=T(p),ph=r.P[r.ph],cargo=false;
+  if(ph.k==='fly'&&ph.cargo2&&ph.pts[2]&&r.t>=r.m.t1)cargo=true;
+  if(ph.k==='hold'&&ph.at===REQ&&r.kind==='L'&&r.t<30)cargo=true;
+  c.fillStyle=r.kind==='L'?AC:B;c.beginPath();c.arc(q[0],q[1]-6,7,0,6.3);c.fill();
+  c.fillStyle=cargo?OK:LN;c.fillRect(q[0]-3,q[1]-9,6,6);
+  if(ph.k==='hold'&&ph.charge&&Math.floor(r.t/8)%2===0){c.strokeStyle=B;c.beginPath();c.moveTo(q[0]-9,q[1]-12);c.lineTo(q[0]-3,q[1]-4);c.lineTo(q[0]+4,q[1]-10);c.lineTo(q[0]+9,q[1]-2);c.stroke()}
+  if(ph.k==='hold'&&ph.work){c.strokeStyle=B;c.beginPath();c.moveTo(q[0]-12,q[1]-14);c.lineTo(q[0]-6,q[1]-8);c.moveTo(q[0]+12,q[1]-14);c.lineTo(q[0]+6,q[1]-8);c.stroke()}});
+ $('log').textContent=G.log.join('\n');$('rv').textContent=$('rate').value+'x';$('bv').textContent='+'+$('bonus').value+'%'}
+var play=true;
+setInterval(function(){if(play){adv(+$('rate').value);draw()}},1000/15);
+$('play').onclick=function(){play=!play;this.textContent=play?'Pause':'Play'};
+$('step').onclick=function(){play=false;$('play').textContent='Play';adv(30);draw()};
+$('reset').onclick=init;$('bonus').oninput=function(){draw()};$('rate').oninput=draw;
+init();
+})();
+</script>
+
+</main>
+</body></html>

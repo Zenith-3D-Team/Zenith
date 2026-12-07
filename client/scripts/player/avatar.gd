@@ -6,6 +6,8 @@ const Visuals := preload("res://scripts/world/visuals.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const CharacterPose := preload("res://scripts/player/character_pose.gd")
 const CharacterAnim := preload("res://scripts/player/character_anim.gd")
+const CharacterGltf := preload("res://scripts/player/character_gltf.gd")
+const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const GameClock := preload("res://scripts/world/game_clock.gd")
 const Rockets := preload("res://scripts/world/rockets.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
@@ -48,6 +50,8 @@ var max_shield := 0
 var heard_me := false
 
 var _target := Vector3.ZERO
+var _gltf_mine_clock := CharacterAnim.MINE_LOOP * 0.35
+var _gltf_mine_strike := false
 ## The last few positions the mod sent and their ticks (`me`'s k): the avatar is drawn between them
 ## GameClock.DELAY_SENDS behind the game's clock, so it moves at an even speed and the run cycle
 ## steps evenly (owner's #19: chasing each position made it surge and sag, worst at exoskeleton
@@ -168,6 +172,16 @@ var _body_at: Array = []  # their own positions, for the capsule stand-in's lift
 var _first_person := false
 ## The character model (Wube's, skinned: character_pose.gd), drawn as a one-instance MultiMesh
 ## with its own copy of the materials, which carry the pose.
+static var gltf_rig_enabled := not Switches.has("--character-rig=old")
+## rig-weapons: the rigged engineer holds Factorio's one gun (_make_gun(), as the old engineer) for every
+## hand weapon, as the game's idle_gun / running_gun sheets show; `--rig-gun=pistol` = the pack's pistol
+## for all, holstered on the back between shots, as before.
+static var rig_gun_pistol := Switches.has("--rig-gun=pistol")
+static var rig_muzzle_old := Switches.has("--rig-muzzle=old")
+var _gltf: CharacterGltf = null
+var _char_color := Color(0.869, 0.5, 0.13, 1.0)
+var _packs_version := -1
+var _body_source := ""
 var _rig: MultiMeshInstance3D
 var _pose: CharacterPose
 var _anim := CharacterAnim.new()
@@ -267,36 +281,109 @@ func _ready() -> void:
 			_demo = arg.get_slice("=", 1)
 		elif arg.begins_with("--anim-rate="):
 			_demo_rate = clampf(float(arg.get_slice("=", 1)), 0.01, 10.0)
-	var body: GeometryInstance3D = MeshInstance3D.new()
-	var rigged := _make_rig(BODY_MODEL)
-	if rigged != null:
-		body = rigged
-		_pickaxe = _make_pickaxe()
-		_gun = _make_gun()
-		for tool in [_pickaxe, _gun]:
-			tool.visible = false
-			add_child(tool)
+	_rebuild_body()
+
+
+static func _source_path(model_name: String) -> String:
+	var src := ModelLibrary.source_of(model_name)
+	if src.begins_with(ModelLibrary.GLTF_SOURCE):
+		return src.substr(ModelLibrary.GLTF_SOURCE.length())
+	return ""
+
+
+func _make_gltf() -> CharacterGltf:
+	if not gltf_rig_enabled or armor == MECH_ARMOR:
+		return null
+	var char_path := _source_path(BODY_MODEL)
+	if not CharacterGltf.is_gltf_character(char_path):
+		return null
+	var pick_path := _source_path("character-pickaxe")
+	var pistol_path := _source_path("character-pistol") if rig_gun_pistol else ""
+	var node := CharacterGltf.new()
+	node.name = "CharacterGltf"
+	if not node.load_character(char_path, pick_path, pistol_path):
+		node.queue_free()
+		return null
+	if not rig_gun_pistol:
+		node.set_gun(_make_gun(), MUZZLE)
+	_body_source = char_path
+	node.set_char_color(_char_color)
+	node.set_armor_visible(armor != "")
+	node.set_night(0.0 if lights_out() else _night)
+	return node
+
+
+func _rebuild_body() -> void:
+	for n in _body:
+		if n != null and is_instance_valid(n):
+			(n as Node).queue_free()
+	if _pickaxe != null and is_instance_valid(_pickaxe):
+		_pickaxe.queue_free()
+	if _gun != null and is_instance_valid(_gun):
+		_gun.queue_free()
+	_body.clear()
+	_body_at.clear()
+	_materials.clear()
+	_gltf = null
+	_rig = null
+	_pose = null
+	_pickaxe = null
+	_gun = null
+	_mech = false
+	_anim.mech = false
+	look = BODY_MODEL
+	_body_source = ""
+	_packs_version = ModelPacks.version if ModelPacks.is_ready() else -1
+
+	var gltf_node := _make_gltf()
+	if gltf_node != null:
+		_gltf = gltf_node
+		look = look_for(armor)
+		add_child(_gltf)
+		_body.append(_gltf)
 	else:
-		var capsule := CapsuleMesh.new()
-		capsule.radius = 0.3
-		capsule.height = 1.7
-		(body as MeshInstance3D).mesh = capsule
-		body.position.y = 0.85
-		body.material_override = Visuals.solid_material(Color(0.95, 0.6, 0.15))
-		# A nose, so you can see which way the character faces.
-		var nose := MeshInstance3D.new()
-		var box := BoxMesh.new()
-		box.size = Vector3(0.15, 0.15, 0.3)
-		nose.mesh = box
-		nose.position = Vector3(0, 1.35, -0.3)
-		nose.material_override = Visuals.solid_material(Color(0.2, 0.2, 0.2))
-		add_child(nose)
-		_body.append(nose)
-	add_child(body)
-	_body.append(body)
+		var want := look_for(armor)
+		var rigged := _make_rig(want)
+		if rigged == null and want != BODY_MODEL:
+			want = BODY_MODEL
+			rigged = _make_rig(want)
+		if rigged != null:
+			look = want
+			_mech = want == MECH_MODEL
+			_anim.mech = _mech
+			_pickaxe = _make_pickaxe()
+			_gun = _make_gun()
+			for tool in [_pickaxe, _gun]:
+				tool.visible = false
+				add_child(tool)
+			add_child(rigged)
+			_body.append(rigged)
+		else:
+			var body := MeshInstance3D.new()
+			var capsule := CapsuleMesh.new()
+			capsule.radius = 0.3
+			capsule.height = 1.7
+			body.mesh = capsule
+			body.position.y = 0.85
+			body.material_override = Visuals.solid_material(Color(0.95, 0.6, 0.15))
+			# A nose, so you can see which way the character faces.
+			var nose := MeshInstance3D.new()
+			var box := BoxMesh.new()
+			box.size = Vector3(0.15, 0.15, 0.3)
+			nose.mesh = box
+			nose.position = Vector3(0, 1.35, -0.3)
+			nose.material_override = Visuals.solid_material(Color(0.2, 0.2, 0.2))
+			add_child(nose)
+			_body.append(nose)
+			add_child(body)
+			_body.append(body)
 	for node in _body:
 		_body_at.append((node as Node3D).position)
 	_own_layer(self)
+	_update_body()
+	if not _attached.is_empty() or not _layer_src.is_empty():
+		_refit_attached()
+		set_pose_layer(_layer_src)
 
 
 ## Puts the character's meshes (body, tools) on SELF_LAYER, so its own lights don't shadow them.
@@ -311,7 +398,10 @@ static func _own_layer(node: Node) -> void:
 ## MultiMesh with its own materials; sets _rig, _pose and _materials. Null (and nothing
 ## changed) without the model or its rig.
 func _make_rig(model_name: String) -> MultiMeshInstance3D:
-	var model := ModelLibrary.mesh_for(model_name)
+	var lookup := model_name
+	if not model_name.contains("@") and CharacterGltf.is_gltf_character(_source_path(model_name)):
+		lookup = model_name + "@" + ModelPacks.WUBE3DP_ID
+	var model := ModelLibrary.mesh_for(lookup)
 	var pose := CharacterPose.new()
 	if not (model is ArrayMesh and pose.load_rig(model_name)):
 		return null
@@ -338,6 +428,16 @@ func _make_rig(model_name: String) -> MultiMeshInstance3D:
 func set_armor(item: String) -> void:
 	armor = item
 	var want := look_for(item)
+	if item == MECH_ARMOR and _gltf != null:
+		_rebuild_body()
+		return
+	if _mech and item != MECH_ARMOR and gltf_rig_enabled and CharacterGltf.is_gltf_character(_source_path(BODY_MODEL)):
+		_rebuild_body()
+		return
+	if _gltf != null:
+		look = want
+		_gltf.set_armor_visible(item != "")
+		return
 	if want == look or _rig == null:
 		return
 	var old := _rig
@@ -356,6 +456,12 @@ func set_armor(item: String) -> void:
 	if not _attached.is_empty() or not _layer_src.is_empty():
 		_refit_attached()  # (1.7) the new look's rest places
 		set_pose_layer(_layer_src)
+
+
+func set_char_color(col: Color) -> void:
+	_char_color = col
+	if _gltf != null:
+		_gltf.set_char_color(col)
 
 
 ## The model Factorio's look for armour `item` is drawn with.
@@ -518,7 +624,18 @@ func mining_for_sound(window_msec := 800) -> Vector2:
 
 ## Footfalls of the run cycle so far (character_anim.gd), for the steps' sounds.
 func footfalls() -> int:
-	return _anim.footfalls
+	return _gltf.footfalls if _gltf != null else _anim.footfalls
+
+
+## Consumes and returns true once when the mining swing reaches its strike (end of swing).
+func poll_mine_strike() -> bool:
+	if _gltf != null:
+		var hit := _gltf_mine_strike
+		_gltf_mine_strike = false
+		return hit
+	var hit := _anim.mine_strike_hit
+	_anim.mine_strike_hit = false
+	return hit
 
 
 # Read-only views of the drawn character for add-ons (api.character): nothing here changes what is
@@ -526,11 +643,13 @@ func footfalls() -> int:
 
 ## The foot of the last footfall was the right one.
 func foot_right() -> bool:
-	return _anim.right_foot
+	return _gltf.right_foot if _gltf != null else _anim.right_foot
 
 
 ## Where the run loop is, 0 to 1: 0 as the right foot comes down, 0.5 the left (0 without the rig).
 func stride() -> float:
+	if _gltf != null:
+		return _gltf.stride
 	return _anim._run_phase / TAU if _rig != null else 0.0
 
 
@@ -603,6 +722,8 @@ func _update_body() -> void:
 ## vehicle, its lights neither; the vehicle's own lights shine instead (vehicle_lights.gd).
 ## --vehicle-lights=off keeps them on, as before.
 static var vehicle_lights := Switches.on("--vehicle-lights")
+## rig-weapons: `--vehicle-run=on` lets the body's run cycle (and its footfall count) go on in a vehicle, as before.
+static var vehicle_run_old := Switches.has("--vehicle-run=on")
 var _night := 0.0
 
 
@@ -624,6 +745,8 @@ func _apply_night() -> void:
 	var cone := beam(night)
 	_flashlight.light_energy = (6.0 if flashlight_mode == "old" else BEAM_PEAK * _beam_gain) * cone
 	_flashlight.visible = cone > 0.01
+	if _gltf != null:
+		_gltf.set_night(night)
 
 
 ## How much of a cone light (the flashlight, locomotives' headlights) shows: Factorio switches them
@@ -1010,6 +1133,12 @@ func _along_line(goal: Vector3, delta: float) -> Vector3:
 
 
 func _process(delta: float) -> void:
+	if ModelPacks.is_ready() and _packs_version != ModelPacks.version:
+		_packs_version = ModelPacks.version
+		var want_src := _source_path(BODY_MODEL) if (gltf_rig_enabled and armor != MECH_ARMOR) else ""
+		var want_gltf := CharacterGltf.is_gltf_character(want_src)
+		if want_gltf != (_gltf != null) or (want_gltf and want_src != _body_source):
+			_rebuild_body()
 	var t := 1.0 - exp(-delta * FOLLOW_RATE)
 	var goal := _along_line(_drawn_target(delta), delta)
 	position = goal if _ticks.size() >= 2 and position.distance_to(goal) < 2.0 else position.lerp(goal, t)
@@ -1017,7 +1146,7 @@ func _process(delta: float) -> void:
 	_aim_flashlight()
 	_step_onto(delta)
 	_lift_lights()
-	if _rig != null:
+	if _rig != null or _gltf != null:
 		_animate(delta)
 	if not _attached.is_empty():
 		_place_attached()
@@ -1048,7 +1177,9 @@ func _lift_lights() -> void:
 	_lantern.position = Vector3(across.x, LANTERN_HEIGHT + lift + up.y, across.z)
 	var beam_up := up.y if flashlight_mode == "old" else 0.0
 	_flashlight.position = Vector3(across.x, flashlight_height() + lift + beam_up, across.z)
-	if _rig == null:
+	if _gltf != null:
+		_gltf.position = _own_frame(up) + Vector3(0.0, lift, 0.0)
+	elif _rig == null:
 		var own := _own_frame(up)
 		for i in _body.size():
 			(_body[i] as Node3D).position = _body_at[i] + own
@@ -1076,7 +1207,9 @@ func _animate(delta: float) -> void:
 		moved = Vector3.ZERO  # a teleport (snap_to, a new surface)
 	var facing := -global_transform.basis.z
 	var distance := moved.dot(facing.normalized())
-	_anim.running = walking
+	# Never running in a vehicle (`me` w stays 1 a few ticks after getting in): no footfalls counted there
+	# for the steps or the add-ons' footfall (`--vehicle-run=on` = as before).
+	_anim.running = walking and (vehicle == 0 or vehicle_run_old)
 	_anim.mining = mining >= 0 or repairing
 	_anim.firing = firing
 	_anim.aiming = firing and aim_target != null
@@ -1088,6 +1221,25 @@ func _animate(delta: float) -> void:
 	if _demo != "":
 		delta *= _demo_rate
 		distance = _demo_state(delta)
+	if _gltf != null:
+		_gltf.running = _anim.running
+		_gltf.mining = _anim.mining
+		_gltf.aiming = _anim.aiming
+		_gltf.firing = _anim.firing
+		_gltf.dead = _anim.dead
+		_gltf.aim_twist = _anim.aim_twist
+		_gltf.tools_hidden = tools_hidden
+		_gltf.step(delta, distance)
+		if _gltf.mining and not _gltf.running and not _gltf.aiming and not _gltf.dead:
+			var prev_u := fposmod(_gltf_mine_clock / CharacterAnim.MINE_LOOP, 1.0)
+			_gltf_mine_clock += delta
+			var next_u := fposmod(_gltf_mine_clock / CharacterAnim.MINE_LOOP, 1.0)
+			if prev_u < CharacterAnim.MINE_STRIKE and (next_u >= CharacterAnim.MINE_STRIKE or next_u < prev_u):
+				_gltf_mine_strike = true
+		else:
+			_gltf_mine_clock = CharacterAnim.MINE_LOOP * 0.35
+			_gltf_mine_strike = false
+		return
 	_fly_h += (_fly_goal - _fly_h) * (1.0 - exp(-delta * FLY_RATE))
 	if _fly_goal <= 0.0 and _fly_h < 0.002:
 		_fly_h = 0.0
@@ -1115,7 +1267,10 @@ func _animate(delta: float) -> void:
 
 ## A shot going off (weapon_fx.gd, on each `shot`): the gun kicks back.
 func kick(strength := 1.0) -> void:
-	_anim.kick(strength)
+	if _gltf != null:
+		_gltf.kick(strength)
+	else:
+		_anim.kick(strength)
 
 
 ## Where shots leave the gun (world): muzzle flashes, beams, projectiles' first height.
@@ -1129,6 +1284,16 @@ func muzzle_position() -> Vector3:
 
 ## Zenith's own muzzle, without an add-on's (set_addon_muzzle).
 func _own_muzzle() -> Vector3:
+	if _gltf != null:
+		# rig-weapons: the rig is lifted onto the hills by its node (its shader doesn't), but shots are drawn
+		# from a flat muzzle that their own shaders and weapon_fx.gd lift by the hills: take the hills off
+		# here, as the old engineer's muzzle never had them (`--rig-muzzle=old` = before: shots from the
+		# hills' height above the gun).
+		var hills := Vector3(0, lift, 0) if not rig_muzzle_old else Vector3.ZERO
+		var mp: Variant = _gltf.muzzle_world_position()
+		if mp is Vector3:
+			return (mp as Vector3) - hills
+		return position + Vector3(0, 1.1, 0) + lifted() + Vector3(0, lift, 0) - hills
 	if _mech and _pose != null:
 		# The mech's right forearm is its gun: its bone ends at the muzzle.
 		return global_transform * _pose.point("forearm_r", _pose.tail_of("forearm_r"))
@@ -1208,6 +1373,10 @@ func _rest_pose() -> CharacterPose:
 ## A name's frame in the avatar's own frame as drawn now: the pose (the lift is in its root), and
 ## the hills under the character, which the body gets in its shader and an add-on's node doesn't.
 func _local_frame(name: String, rig_bone: String, rest: Transform3D) -> Transform3D:
+	if _gltf != null:
+		var pf: Variant = _gltf.point_frame(name)
+		var xform: Transform3D = (pf as Transform3D) if pf is Transform3D else Transform3D.IDENTITY
+		return Transform3D(Basis.IDENTITY, _gltf.position) * xform
 	var hill := Transform3D(Basis.IDENTITY, Vector3(0.0, lift, 0.0))
 	if name == "muzzle":
 		return hill * Transform3D(Basis.IDENTITY, global_transform.affine_inverse() * _own_muzzle())
@@ -1230,6 +1399,10 @@ func _place_attached() -> void:
 func frame_of(name: String):
 	if not CharacterPoints.is_name(name) or name == "view":
 		return null
+	if _gltf != null:
+		var pf: Variant = _gltf.point_frame(name)
+		var xform: Transform3D = (pf as Transform3D) if pf is Transform3D else Transform3D.IDENTITY
+		return global_transform * Transform3D(Basis.IDENTITY, _gltf.position) * xform
 	var pose := _rest_pose()
 	var r := CharacterPoints.rest(pose, look, name) if pose != null else []
 	var bone := str(r[0]) if r.size() == 2 else ""
@@ -1239,6 +1412,9 @@ func frame_of(name: String):
 
 ## What the rig is: mech or not, head_top's height at rest (for scaling), the names.
 func rig_info() -> Dictionary:
+	if _gltf != null:
+		return {"mech": false, "height": _gltf.height(),
+			"bones": CharacterPoints.BONES.keys(), "points": CharacterPoints.POINTS.duplicate()}
 	var pose := _rest_pose()
 	var r := CharacterPoints.rest(pose, look, "head_top") if pose != null else []
 	return {"mech": _mech, "height": (r[1] as Transform3D).origin.y if r.size() == 2 else 0.0,

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Combat and effects</title>
+<meta name="zenith-doc" content="group=Start-up &amp; content; order=7; summary=How a shot in Factorio becomes a muzzle flash, a beam, a flame stream or an explosion in the 3D client, and how enemies, corpses, lights and sounds follow.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}svg .m{fill:var(--muted)}svg .hl{stroke:var(--accent);stroke-width:2}
+.fig svg.wide{min-width:640px}
+.controls button,.controls select,.controls input{min-height:34px;font:inherit}.controls button.on{border-color:var(--accent);background:var(--code)}
+.controls input[type=search],.controls input[type=text]{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;flex:1 1 200px;min-width:0}
+.controls input[type=range]{flex:1 1 180px;min-width:0}
+.panel{background:var(--code);border-radius:6px;padding:8px 12px;margin:8px 0;font-size:14px}
+.bar{height:14px;background:var(--code);border:1px solid var(--line);border-radius:7px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent2);width:0}
+.steps{list-style:none;margin:8px 0;padding:0}.steps li{max-width:none}.steps button{display:block;width:100%;text-align:left;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;margin:3px 0;min-height:34px;font:inherit;cursor:pointer}.steps button.cur{border-color:var(--accent);background:var(--code)}.steps button.skip{opacity:.45}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:700px){.grid2{grid-template-columns:1fr}}
+.sw{display:inline-block;width:14px;height:14px;border-radius:3px;border:1px solid var(--line);vertical-align:-2px;margin-right:4px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Combat and effects</h1>
+<p class="lead">Factorio decides every hit. The bridge tells the client where weapons fire, what flies and who died; the client draws the flashes, beams, streams, explosions, lights and sounds, and (with the Immersive Enemies add-on) lets dead enemies fall apart.</p>
+
+<h2>What it does and why</h2>
+<p>A headless Factorio server draws nothing, and it does not even create explosions marked "only when visible" (muzzle flashes, bullet hits, a rocket's blast; checked on 2.1.23). So the client plays those itself from Factorio's own prototype data (<code>client/data/weapon_fx.json</code>, written by <code>tools/weapon_fx_index.py</code>) and sprite sheets read from the player's install. Nothing of Factorio's is stored in the repo; without an install nothing is drawn.</p>
+<p>Three modules do the work on the server side (<code>mod/factorio-3d-bridge/scripts/</code>): <code>turrets.lua</code> (where each gun points and how many shots it fired), <code>shots.lua</code> (what is flying: projectiles, streams, beams, explosions, fires) and <code>combat.lua</code> (the character's shooting, health bars, deaths). On the client, <code>turrets.gd</code> animates turrets, <code>fx/weapon_fx.gd</code> draws what weapons fire, <code>world/combat.gd</code> draws health bars, <code>fx/combat_lights.gd</code> and <code>fx/combat_sounds.gd</code> add light and sound.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg class="wide" viewBox="0 0 960 330" role="img" aria-label="Combat message flow">
+<rect class="box" x="10" y="20" width="250" height="150" rx="6"/><text x="20" y="42">Bridge mod</text>
+<text x="20" y="64" class="m">turrets.lua: ts every 6 ticks,</text><text x="20" y="80" class="m">tf on damage (2 / 4 / 6 ticks)</text>
+<text x="20" y="100" class="m">shots.lua: pj every other tick,</text><text x="20" y="116" class="m">gf fires and clouds 4 times a second</text>
+<text x="20" y="136" class="m">combat.lua: shot, hp, died, afx, atk</text>
+<rect class="box" x="320" y="20" width="300" height="150" rx="6"/><text x="330" y="42">main.gd and fx.gd (dispatch)</text>
+<text x="330" y="64" class="m">ts, tf, pj  to turrets.gd</text><text x="330" y="80" class="m">shot, pj, gf  to fx.gd, weapon_fx.gd</text>
+<text x="330" y="96" class="m">hp, died  to world/combat.gd</text><text x="330" y="112" class="m">afx, atk  to fx.gd, combat_sounds.gd</text>
+<path class="a" d="M260 95H320"/>
+<rect class="box" x="680" y="20" width="270" height="150" rx="6"/><text x="690" y="42">What you see and hear</text>
+<text x="690" y="64" class="m">muzzle flash, hit, casing, trail</text><text x="690" y="80" class="m">beam (fx_beam.gdshader), stream</text>
+<text x="690" y="96" class="m">explosion, scorch, fire, smoke</text><text x="690" y="112" class="m">lights (pool of 32), sounds</text><text x="690" y="128" class="m">health bars, deaths, corpses</text>
+<path class="a" d="M620 95H680"/>
+<rect class="box" x="10" y="210" width="450" height="100" rx="6"/><text x="20" y="232">Immersive Enemies add-on (Zenith-Immersive-Enemies repo)</text>
+<text x="20" y="252" class="m">ragdoll limbs, gore, acid goo, death bursts spread over frames</text><text x="20" y="268" class="m">C++ twins: BiterRagdollNative, BiterGoreNative,</text><text x="20" y="284" class="m">AcidGooNative (BiterAnimNative allowed too)</text>
+<rect class="box" x="510" y="210" width="440" height="100" rx="6"/><text x="520" y="232">Corpses</text>
+<text x="520" y="252" class="m">character-corpse: corpses.lua, map skull marker</text><text x="520" y="268" class="m">enemy corpses: the add-on (ragdoll, burning</text><text x="520" y="284" class="m">to ash)</text>
+<path class="a" d="M780 170V210"/><path class="a" d="M235 170V210"/>
+</svg><figcaption>Messages follow Factorio's own events; the client never decides whether something was hit.</figcaption></figure>
+
+<h2>Try it: one shot, from fire to screen</h2>
+<p>Pick a weapon and step through. Each step names the file and the real constant; the "up to" times are the bridge's reporting intervals, not measured delays.</p>
+<div class="fig">
+<div class="controls" id="weapons" role="group" aria-label="Weapon"></div>
+<ol class="steps" id="steps"></ol>
+<div class="controls"><button id="prev">Back</button><button id="next">Next</button><button id="play">Play</button><span id="count" class="tag"></span></div>
+<div class="panel" id="detail"></div>
+</div>
+
+<h2>Turrets, ranges, lights and sounds</h2>
+<ul>
+<li><strong>Turrets</strong> (<code>turrets.gd</code>): heads turn to the game's orientation at the prototype's rotation speed; they raise while they have a target and fold when they lose it (the gun turret lifts its barrels, laser and tesla heads rise from the base, the flamethrower's nozzle slides out, rocket pods open, the railgun lowers its barrel); each shot kicks the barrel back. Vehicles (car, tank, artillery wagon) turn their turret part relative to the body; the spidertron fires from its four launchers in turn.</li>
+<li><strong>Ranges</strong> (<code>player/turret_ranges.gd</code>): holding a turret or its ghost tints its range at the cursor, with the minimum-range hole left out and the flamethrower drawn as its sector.</li>
+<li><strong>Lights</strong> (<code>fx/combat_lights.gd</code>): a look of ours, brighter than Factorio's at night. A shared pool of 32 lights goes to those lighting the most of the screen; shadows on them are budgeted (6). Settings &gt; Graphics "Combat light strength" scales them (0 none, 1 default, up to 2).</li>
+<li><strong>Sounds</strong>: flamethrowers use Factorio's <code>cyclic_sound</code> (begin once, middle looped, end on stop; at most a few of the loudest guns heard, <code>flame_sound.gd</code>); <code>combat_sounds.gd</code> adds capsule throws, combat robots' guns, the nuke, bullet impacts, biter roars (<code>atk</code>), spitter and worm sounds, and the character's heartbeat under a health threshold.</li>
+<li><strong>Health bars</strong> (<code>world/combat.gd</code>): <code>hp</code> lists damaged entities near the focus every 10 ticks; the bar is 0.9 by 0.12 tiles above the entity and is hidden with the interface.</li>
+</ul>
+
+<h2>Enemies and the Immersive Enemies add-on</h2>
+<p>The add-on (<code>Zenith-Immersive-Enemies</code> repo, version 0.1.3, API 1.9) gives Nauvis and Gleba enemies physics ragdolls: spring legs, bodies that split when blown up, burning to ash, progressive wounds, pooled splatter and gibs, and acid goo. Since 0.1.1 the heaviest loops can run in the native library (setting "Fast native simulation", <code>--enemies-native=off</code> back to GDScript); since 0.1.2 a horde's deaths are spread over several frames (setting "Spread death effects over frames", <code>--enemies-burst=old</code> back to all at once).</p>
+<div class="tablewrap"><table>
+<tr><th>Part</th><th>Native class</th><th>Headless result (measured, <code>PROGRESS.md</code>)</th></tr>
+<tr><td>Ragdoll limbs / separation</td><td><code>BiterRagdollNative</code></td><td>limbs 42 to 12 ms (32 bodies x 240 steps), separation 8 to 1.3 ms</td></tr>
+<tr><td>Gore</td><td><code>BiterGoreNative</code></td><td>about 7-8 times faster (STATUS)</td></tr>
+<tr><td>Acid goo</td><td><code>AcidGooNative</code></td><td>about 40 times faster (STATUS)</td></tr>
+<tr><td>Death burst, 80 deaths in one frame</td><td>(spread over frames)</td><td>25-34 ms to about 4.4 ms of add-on work in the death frame</td></tr>
+</table></div>
+<p>Enemies' attacks: the mod reports a melee attack landing (<code>atk</code>, at most once per 20 ticks per attacker) so the client plays the roar; spitters' and worms' acid arrives as streams in <code>pj</code>. A nest's own idle biters ignore the bridge's player-less character until it shoots, so the mod (<code>enemy_sight.lua</code>) wakes them as the engine does for a real player (measured on 2.1.24).</p>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>Nothing is predicted.</strong> Effects start from messages: <code>ts</code> and <code>tf</code> for turrets, <code>pj</code> for what flies, <code>shot</code> for the character's rounds, <code>afx</code> and <code>died</code> for hits and deaths, <code>gf</code> for fires and clouds.</li>
+<li><strong>Flying things have no unit number</strong>, so each is known by its <code>register_on_object_destroyed</code> number, which tells the mod when it is gone (<code>pj.e</code>). That is when the client plays the explosion at the spot where the projectile was last seen.</li>
+<li><strong>Quiet is cheap.</strong> With nothing in flight for 60 ticks, <code>shots.lua</code> looks only every 6 ticks instead of 2, so the first shot of a fight is seen a few ticks late at most.</li>
+<li><strong>Multiplayer safe.</strong> What the mod keeps in <code>storage</code> changes only in events and <code>on_tick</code>, from what the game has.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>Off / old gives</th></tr>
+<tr><td><code>--combat-lights=old</code></td><td>strength 1</td><td>Older lights (explosions with a light only, 16 nearest, older turret flashes); the slider is ignored.</td></tr>
+<tr><td><code>--combat-shadows=off</code></td><td>budgeted (6)</td><td>No shadows on combat and turret lights.</td></tr>
+<tr><td><code>--combat-sounds-extra=off</code></td><td>on</td><td>None of the added fight sounds.</td></tr>
+<tr><td><code>--flame-sound=old</code></td><td>begin / loop / end</td><td>One-shots replayed every 0.9 s (turret) or 0.5 s (character).</td></tr>
+<tr><td><code>--flame-streams=old</code></td><td>one stream per shooter</td><td>Every live stream entity as its own arc.</td></tr>
+<tr><td><code>--turret-ranges=off</code></td><td>on</td><td>No range tint.</td></tr>
+<tr><td><code>--turret-ammo-guard=off</code></td><td>guarded</td><td>Ammo drops without a corroborating shot wake folded turrets again.</td></tr>
+<tr><td><code>--health-bars=auto|always|off</code></td><td>auto</td><td><code>always</code>: even with the interface hidden; <code>off</code>: never.</td></tr>
+<tr><td><code>--fx-opt=off</code></td><td>on</td><td>Older effect cleanup and trail updates.</td></tr>
+<tr><td><code>--enemies-native=off</code> / <code>--enemies-burst=old</code></td><td>native / spread</td><td>GDScript ragdoll, gore and acid / every death at once.</td></tr>
+<tr><td><code>/f3d-perf shots_radius</code></td><td>48</td><td>Number switch, 8 to 256: how far from the focus shots are looked for.</td></tr>
+</table></div>
+<h3>Key numbers (constants in the code)</h3>
+<div class="tablewrap"><table>
+<tr><th>What</th><th>Value</th><th>Where</th></tr>
+<tr><td>Turret report / refresh / full report</td><td>6 / 60 / 120 ticks</td><td><code>SWEEP</code>, <code>REFRESH</code>, <code>FULL</code> in <code>turrets.lua</code></td></tr>
+<tr><td><code>tf</code> spacing per turret</td><td>bullet 2, laser 4, flame 6 ticks</td><td><code>FIRE_INTERVAL</code></td></tr>
+<tr><td>Projectile scan: busy / quiet / quiet after</td><td>2 / 6 / 60 ticks</td><td><code>SCAN_INTERVAL</code>, <code>QUIET_INTERVAL</code>, <code>QUIET_TICKS</code> in <code>shots.lua</code></td></tr>
+<tr><td>Fire and cloud list</td><td>every 15 ticks (4 a second)</td><td><code>GROUND_INTERVAL</code></td></tr>
+<tr><td>Health list</td><td>every 10 ticks</td><td><code>HEALTH_INTERVAL</code> in <code>combat.lua</code></td></tr>
+<tr><td>Attack cue per attacker</td><td>20 ticks</td><td><code>ATTACK_TICKS</code></td></tr>
+<tr><td>Character's shoot command lasts</td><td>30 ticks unless repeated</td><td><code>HOLD_TICKS</code></td></tr>
+</table></div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Most fight, light and sound work is <strong>headless-tested only</strong>; the sounds in particular were not heard in a window (<code>STATUS.md</code>, the v032 sound waves, combat lights, flame streams).</li>
+<li>Immersive Enemies' C++ speed-ups were measured headless; animation stays in GDScript because it calls the add-on API. Gleba enemies await a live Factorio play-test.</li>
+<li>Combat lights are deliberately brighter than Factorio's; they are a look of ours, behind the slider and <code>--combat-lights=old</code>.</li>
+<li>Still open for the add-on: pooling ragdoll nodes and material copies (a spawn costs about 0.3-0.5 ms a body, now spread over frames) and doing the cutting loops in C++.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>mod/factorio-3d-bridge/scripts/turrets.lua</code>, <code>shots.lua</code>, <code>combat.lua</code>, <code>enemies.lua</code>, <code>enemy_sight.lua</code>, <code>corpses.lua</code>; <code>docs/PROTOCOL.md</code> ("Combat", "What weapons fire").</li>
+<li><code>client/scripts/world/turrets.gd</code>, <code>combat.gd</code>, <code>creatures.gd</code>; <code>fx/weapon_fx.gd</code>, <code>fx.gd</code>, <code>combat_lights.gd</code>, <code>combat_sounds.gd</code>, <code>flame_sound.gd</code>; <code>player/turret_ranges.gd</code>.</li>
+<li><code>Zenith-Immersive-Enemies</code> (its own repo), <code>client/scripts/addons/addon_creatures.gd</code>; <code>PROGRESS.md</code> anchors <code>#enemies-native</code>, <code>#enemies-burst</code>, <code>#enemies-gleba</code>, <code>#combat-fx</code>, <code>#combat-lights</code>, <code>#flame-streams</code>.</li>
+</ul>
+</main>
+<script>
+const W={
+ gun:{n:"Gun turret (bullets)",tf:"2",flow:"ts + tf"},
+ laser:{n:"Laser turret (beam)",tf:"4",flow:"ts + tf + pj.b"},
+ flame:{n:"Flamethrower turret (stream)",tf:"6",flow:"ts + tf + pj.p + gf"},
+ rocket:{n:"Rocket (projectile)",tf:"-",flow:"pj.p, then pj.e"}};
+const ORDER=["gun","laser","flame","rocket"];
+const STEPS=[
+ {t:"Factorio fires",w:"the game",d:{
+  gun:"A gun turret with a target fires about every 6 ticks. The game uses ammo and deals the damage; nothing is drawn on a headless server.",
+  laser:"An electric turret hits its target. The game spends power and deals the damage.",
+  flame:"A fluid turret sprays a stream of fire entities at the target; the game sets fires on the ground.",
+  rocket:"A rocket launcher, tank or spidertron launches a projectile entity that the game flies to its target."}},
+ {t:"The bridge notices",w:"turrets.lua, shots.lua",d:{
+  gun:"turrets.lua sees the turret's ammo inventory go down: shots since the last report. Reports go out every 6 ticks (SWEEP) for turrets that have a target, fired or turned, and for every turret every 120 ticks. On damage a tf cue is added, at most every 2 ticks per turret (FIRE_INTERVAL bullet).",
+  laser:"For electric and fluid turrets a shot counts as 1 when they hit something. tf for lasers is at most every 4 ticks. shots.lua lists the beam (source, target) in pj.b on its scan, every 2 ticks while anything flies (6 ticks after 60 quiet ticks).",
+  flame:"shots.lua lists the flame streams in pj.p each scan; the fires they leave (and any poison or slowdown clouds) are in gf (every 15 ticks). tf for flames is at most every 6 ticks.",
+  rocket:"shots.lua finds the projectile (pj.p: id, name, x, y) on its scan, every 2 ticks while anything flies within 48 tiles of the focus. The projectile has no unit number, so it is known by its register_on_object_destroyed number."}},
+ {t:"Sent over UDP",w:"transport, docs/PROTOCOL.md",d:{
+  gun:"ts rows: [unit, orientation (thousandths of a turn), shots, gun, target x, y]. tf: the turret and where the hit landed (1/256 tile).",
+  laser:"pj.b rows: [id, name, sx, sy, tx, ty]; ts and tf as for a gun turret.",
+  flame:"pj.p rows: [id, name, x, y]; gf rows: [id, name, x, y, ticks to live].",
+  rocket:"pj every other tick while anything flies. When the projectile ends, its id and last position come back in pj.e."}},
+ {t:"The client sorts it",w:"main.gd, fx.gd",d:{
+  gun:"main.gd sends ts to turrets.handle_states and tf to turrets.handle_fire. (A ts also pre-warms the effects of turrets in view so the first shot has them ready.)",
+  laser:"pj goes to turrets.handle_projectiles and to fx.gd, whose weapon_fx.gd draws it.",
+  flame:"pj and gf go to fx.gd and weapon_fx.gd. Once the mod sends the game's own streams, turrets.gd leaves the stream drawing to them.",
+  rocket:"pj goes to fx.gd and weapon_fx.gd. An explosion the game did make (pj.x) is skipped if the client just played the same one nearby."}},
+ {t:"The weapon moves",w:"turrets.gd",d:{
+  gun:"The head turns to the orientation at the prototype's rotation speed, raises from folded to prepared, and each shot kicks the barrel back (at most as often as the weapon's cooldown).",
+  laser:"The laser head rises out of its base while it has a target and folds after it loses it.",
+  flame:"The flamethrower's nozzle slides out; its begin sound plays once when it starts firing.",
+  rocket:"A vehicle's turret part turns relative to its body; the spidertron fires its four launchers in turn."}},
+ {t:"The effect is drawn",w:"weapon_fx.gd, sprite_fx.gd, turrets.gd",d:{
+  gun:"Muzzle flash, hit and shell casing come from Factorio's prototype data (client/data/weapon_fx.json) with sprites from the player's install, drawn as pooled cards.",
+  laser:"The red beam is a camera-facing ribbon (shaders/fx_beam.gdshader) from source to target, from the game's own beam when pj.b is sent.",
+  flame:"A stream arcs from the nozzle to its target, in a higher arc than Factorio's flat picture (flight x 1.35); a fire left on the ground is redrawn from gf.",
+  rocket:"The projectile flies about a tile up with a smoke trail and light. On pj.e the explosion and scorch mark are played at its last position."}},
+ {t:"Light and sound",w:"combat_lights.gd, flame_sound.gd, combat_sounds.gd",d:{
+  gun:"A light at the muzzle (one per shooter, refreshed by each shot) and the weapon's own sound from the install; bullet hits play Factorio's impact sounds.",
+  laser:"The muzzle light as for any gun (one per shooter); sprites and sounds come from the player's install.",
+  flame:"The stream lights its arc and where it lands; fires light 13-16 tiles round. The middle sound loops while it fires; only the loudest guns are heard.",
+  rocket:"The explosion lights the area by its size (a nuke very wide) and plays its sound (a nuke is heard out to Factorio's max distance of 1000)."}},
+ {t:"The target takes it",w:"combat.lua, world/combat.gd, add-on",d:{
+  gun:"hp (every 10 ticks) lists damaged entities: a health bar over each. afx adds blood or burn on a creature. A death comes as died.",
+  laser:"Same: hp, afx, died. A killed biter's death goes to the Immersive Enemies add-on if it is on.",
+  flame:"Burn effects (afx fx burn) on creatures; the add-on can burn bodies to ash.",
+  rocket:"pj.e plays the explosion; when an enemy dies, died hands it to the add-on as a ragdoll that splits; a big horde's deaths are spread over several frames."}}];
+let w="gun",cur=0,timer=null;
+const $=id=>document.getElementById(id);
+function render(){
+ $("weapons").innerHTML="";
+ ORDER.forEach(k=>{const b=document.createElement("button");b.textContent=W[k].n;if(k===w)b.className="on";b.onclick=()=>{w=k;stop();render()};$("weapons").appendChild(b)});
+ $("steps").innerHTML="";
+ STEPS.forEach((s,i)=>{const li=document.createElement("li");const b=document.createElement("button");b.textContent=(i+1)+". "+s.t;if(i===cur)b.className="cur";b.onclick=()=>{cur=i;stop();render()};li.appendChild(b);$("steps").appendChild(li)});
+ const s=STEPS[cur];
+ $("count").textContent="step "+(cur+1)+" of "+STEPS.length+"; messages: "+W[w].flow;
+ const d=$("detail");d.innerHTML="";
+ const h=document.createElement("strong");h.textContent=s.t;d.appendChild(h);
+ const p=document.createElement("div");p.textContent=s.d[w];d.appendChild(p);
+ const g=document.createElement("div");g.className="tag";g.style.marginTop="6px";g.textContent=s.w;d.appendChild(g);
+}
+function stop(){if(timer){clearInterval(timer);timer=null;$("play").textContent="Play"}}
+$("prev").onclick=()=>{stop();cur=Math.max(0,cur-1);render()};
+$("next").onclick=()=>{stop();cur=Math.min(STEPS.length-1,cur+1);render()};
+$("play").onclick=()=>{if(timer){stop();return}$("play").textContent="Pause";if(cur>=STEPS.length-1)cur=0;render();
+ timer=setInterval(()=>{if(cur>=STEPS.length-1){stop();return}cur++;render();if(timer)$("play").textContent="Pause"},1800)};
+render();
+</script>
+</body></html>

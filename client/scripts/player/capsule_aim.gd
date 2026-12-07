@@ -5,6 +5,7 @@ extends Node3D
 ## throwing at the capsule's pace. Fish and other use-on-self capsules are eaten on a click.
 
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 
 ## Seconds between throws when the capsule names no cooldown (a grenade's is 30 ticks); the capsule's own
 ## (`iuse` "c" 6th value, ticks) otherwise: a defender capsule's is 15.
@@ -81,7 +82,7 @@ func hold(item: String, ground: Vector2, _delta: float) -> void:
 	var ticks := float(use[3]) if use.size() > 3 and float(use[3]) > 0.0 else REPEAT * 60.0
 	_next_msec = now + int(ticks / 60.0 * 1000.0)
 	if not in_range(item, ground):
-		pi.hud.show_message("Out of range")
+		ActionSounds.refuse(pi.hud, "Out of range")
 		return
 	var cmd := {"t": "throw", "item": item, "x": int(ground.x * 256.0), "y": int(ground.y * 256.0)}
 	var hs: int = pi.hud.ui.build_slot() if item == str(pi.cursor_item) else 0

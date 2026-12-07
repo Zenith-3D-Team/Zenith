@@ -23,6 +23,14 @@ const Controls := preload("res://scripts/player/controls.gd")
 const TipButton := preload("res://scripts/ui/factorio/tip_button.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
+const ItemSounds := preload("res://scripts/fx/item_sounds.gd")
+const Sfx := preload("res://scripts/fx/sfx.gd")
+
+## W4: shortcuts that make a new item in the cursor (Factorio's item_spawned), and the tools taken
+## whose item has a pick_sound of its own (the copy and cut tools: copy-cursor, cut-cursor). The book
+## and a new upgrade planner play theirs in planner_ui.gd give_new.
+const SPAWNS := ["blueprint", "decon"]
+const TOOL_ITEMS := {"copy": "copy-paste-tool", "cut": "cut-paste-tool"}
 
 signal pressed(name: String)
 
@@ -128,7 +136,10 @@ func _ready() -> void:
 		var keys := Controls.keys_text(str(s[3])) if str(s[3]) != "" else ""
 		b.tooltip_text = str(s[2]) + (" (%s)" % keys if keys != "" else "")
 		var name := str(s[0])
-		b.pressed.connect(func() -> void: pressed.emit(name))
+		var on_press := func() -> void:
+			_item_sound(name)
+			pressed.emit(name)
+		b.pressed.connect(on_press)
 		_grid.add_child(b)
 		_buttons[name] = b
 		_order.append(b)
@@ -139,6 +150,18 @@ func _ready() -> void:
 
 
 ## Shows a toggle shortcut on or off (Alt-mode).
+## W4's sound for shortcut `name` (`--inv-move-sfx=off`: none, as before).
+static func _item_sound(name: String) -> void:
+	if not ItemSounds.sounds_on:
+		return
+	if SPAWNS.has(name):
+		Sfx.play_utility("item_spawned")
+	elif TOOL_ITEMS.has(name):
+		var sound := ItemSounds.pick_sound(str(TOOL_ITEMS[name]))
+		if str(sound[0]) != ItemSounds.GENERIC:
+			Sfx.play_ui(str(sound[0]), float(sound[1]))
+
+
 func set_on(name: String, on: bool) -> void:
 	var b: Button = _buttons.get(name)
 	if b != null:

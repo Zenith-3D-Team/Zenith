@@ -240,12 +240,12 @@ function M.research(cmd)
   local name = type(cmd.name) == "string" and cmd.name or ""
   local tech = f.technologies[name]
   if not (tech and shown(tech) and tech.enabled and not tech.researched) then
-    return puppet.message("Can't research " .. name)
+    return puppet.refuse_any("Can't research " .. name)
   end
   local need = perf.on("research_chain") and missing_prerequisites(f, tech) or {}
   for _, pre in ipairs(need) do
     if trigger(pre) ~= "" or not pre.enabled then
-      puppet.message("Can't research " .. name .. " yet: " .. pre.name
+      puppet.refuse_any("Can't research " .. name .. " yet: " .. pre.name
         .. (pre.enabled and " is unlocked by doing its task" or " isn't available"))
       return send_status()
     end
@@ -260,10 +260,10 @@ function M.research(cmd)
         f.research_queue = before
       end
       if full then
-        puppet.message(#need > 1 and ("Research queue full: " .. name .. " needs " .. (#need - 1) .. " more queued first")
+        puppet.refuse_any(#need > 1 and ("Research queue full: " .. name .. " needs " .. (#need - 1) .. " more queued first")
           or "Research queue full")
       else
-        puppet.message("Can't research " .. name .. " yet")
+        puppet.refuse_any("Can't research " .. name .. " yet")
       end
       break
     end
@@ -336,6 +336,8 @@ end
 -- Research finished or was undone: the tree, and what can be hand-crafted, need sending again.
 function M.on_research_changed(event)
   storage.f3d.techs_dirty = true
+  -- (belt_sim_sched.lua: every drill's rate and productivity measured again at the next tick.)
+  storage.f3d_research_n = (storage.f3d_research_n or 0) + 1
   crafting.invalidate()
   local tech = event.research
   if event.name == defines.events.on_research_finished and tech and storage.f3d.client

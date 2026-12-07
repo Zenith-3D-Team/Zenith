@@ -1,5 +1,34 @@
 # 3D models
 
+## Quick start: add your own model
+
+This works for any entity, mods' too. The details are still changing as we refine the standard with
+Vasillo; everything below this section is the full reference.
+
+1. **Make it** in Blender (or anything that exports glTF 2.0), exported as `.glb` with +Y up:
+   - 1 unit = 1 tile;
+   - the origin at the centre of the entity's footprint, on the ground;
+   - the model facing **north** (Blender +Y);
+   - the footprint the size of the entity's selection box.
+2. **Name it** after the entity's prototype name, for example `assembling-machine-1.glb` or
+   `my-mod-furnace.glb`. The wiki shows it as "Internal name"; for a mod's entity it is the `name` in the
+   mod's prototype data.
+3. **Put it** in a folder inside the `models` folder beside Zenith (beside `Zenith.exe`), for example
+   `models/My Pack/my-mod-furnace.glb`. The folder is your model pack. You can also zip the folder.
+   - An optional `pack.json` in it gives the pack's `name`, `author`, `licence` and `description`.
+4. **Turn it on:** main menu or Esc menu, then Model packs. Move your pack to Selected, at the top.
+   Changes apply at once.
+5. **Moving parts:** glTF skeletons and animations are not used.
+   - Give each part that moves its own node named `anim_<kind>`, with the node's origin on the axis
+     it turns about. For example, `anim_spin_fan` turns while the machine works.
+   - The kinds are listed in "Moving parts" below.
+6. **Share it:** send the folder or zip. Others drop it into their own `models` folder.
+
+Anything with no model in any pack is drawn as its Factorio picture on a card, so a mod is always
+visible; your model replaces the card.
+
+## The built-in packs
+
 The models that come with Zenith are three built-in model packs in `packs/`, each with its
 `pack.json`:
 

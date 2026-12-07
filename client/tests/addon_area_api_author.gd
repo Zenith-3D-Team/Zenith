@@ -1145,17 +1145,30 @@ func _game_link(api, host) -> void:
 	Bridge.capture = null
 	Bridge.connected = was_connected
 	Bridge.link_version = was_link
-	# The sprint pair's add-on (addons-src/sprint): its addon.json is good, its script loads.
-	var sprint: Array = AddonLoader.scan([[ProjectSettings.globalize_path("res://").path_join("../addons-src"), "test"]]).filter(
-		func(s: Dictionary) -> bool: return s["id"] == "sprint")
-	var sprint_script = load(str(sprint[0]["dir"]).path_join("main.gd")) if not sprint.is_empty() and sprint[0]["ok"] else null
-	check(sprint_script is Script and (sprint_script as Script).can_instantiate(),
-		"api.game: the sprint add-on (addons-src/sprint) is found, asks for 1.7 and its script loads: %s" % [sprint[0].get("problem", "") if not sprint.is_empty() else "not found"])
-	# The sprint add-on's key (addons-src/sprint): a bare Shift can be a global control's default.
+	# The sprint pair's add-on (Zenith-Sprint's clone, AddonSources): its addon.json is good, its script loads.
+	var sprint_dir: String = AddonSources.find("sprint")
+	if sprint_dir == "":
+		check(not AddonSources.required(), AddonSources.skip_note("sprint"))
+	else:
+		var sprint: Array = AddonLoader.scan([[sprint_dir, "test"]]).filter(
+			func(s: Dictionary) -> bool: return s["id"] == "sprint")
+		var sprint_script = load(str(sprint[0]["dir"]).path_join("main.gd")) if not sprint.is_empty() and sprint[0]["ok"] else null
+		check(sprint_script is Script and (sprint_script as Script).can_instantiate(),
+			"api.game: the sprint add-on (Zenith-Sprint) is found, asks for 1.7 and its script loads: %s" % [sprint[0].get("problem", "") if not sprint.is_empty() else "not found"])
+	# The sprint add-on's key: a bare Shift can be a control's default. Since QOL E3 Zenith's
+	# own "Activate tooltip" is a bare Shift (Factorio's default), so a global one clashes with it and is left
+	# unbound with a note; where the two never both work (an add-on's camera control) Shift is its default.
 	var probe: String = api.keys.add("shift_probe", "Shift alone", ["Shift"])
-	check(api.keys.text("shift_probe") == "Shift", "api.keys: a bare Shift can be a default (the sprint add-on's): %s" % api.keys.text("shift_probe"))
+	var tooltip_shift := Settings.keys_for("activate_tooltip").has(KEY_SHIFT)
+	check(api.keys.text("shift_probe") == ("(none)" if tooltip_shift else "Shift"),
+		"api.keys: a global bare Shift is left unbound only while Activate tooltip has it: %s" % api.keys.text("shift_probe"))
 	Settings.remove_action(probe)
 	ControlsInfo.extra.erase(probe)
+	probe = api.keys.add("shift_probe", "Shift alone", ["Shift"], "camera")
+	check(api.keys.text("shift_probe") == "Shift", "api.keys: a bare Shift can be a default (a camera control's): %s" % api.keys.text("shift_probe"))
+	Settings.remove_action(probe)
+	ControlsInfo.extra.erase(probe)
+	Settings.contexts.erase(probe)
 
 
 func _author_checks(fake) -> void:
@@ -1498,3 +1511,96 @@ func _author_dependencies(fake) -> void:
 
 
 ## API 1.8: looping sounds (`api.sound.loop`, `update_loop`, `stop_loop`) and teardown on stop.
+
+
+## (1.96) api.jobs: add-on work on Zenith's job threads (JobPool's FAR lane), polled, waited, released;
+## --job-pool=off on WorkerThreadPool with the same calls; the add-on switched off lets every job go.
+func _jobs(api) -> void:
+	var JobPool := preload("res://scripts/world/job_pool.gd")
+	var AddonJobs := preload("res://scripts/addons/addon_jobs.gd")
+	var jobs = api.jobs
+	check(jobs != null and jobs.has_method("run") and jobs.has_method("is_done") and jobs.has_method("result")
+		and jobs.has_method("wait") and jobs.has_method("release") and jobs.has_method("pending") and jobs.has_method("threaded"),
+		"1.96: api.jobs has run, is_done, result, wait, release, pending, threaded")
+	if jobs == null:
+		return
+	var main_id := OS.get_main_thread_id()
+	check(jobs.run(Callable()) == -1 and jobs.pending() == 0, "jobs: an invalid Callable gives -1 and starts nothing")
+	check(jobs.threaded() == JobPool.native(), "jobs: threaded() says whether Zenith's own job threads run them (%s)" % JobPool.native())
+	# Polled: is_done each frame, the result, then released.
+	var where_job := func() -> int: return OS.get_thread_caller_id()
+	var sum_job := func(n: int) -> int:
+		var t := 0
+		for i in n:
+			t += i
+		return t
+	var a: int = jobs.run(sum_job.bind(1000), "test sum")
+	var b: int = jobs.run(where_job)
+	check(a >= 1 and b == a + 1 and jobs.pending() == 2, "jobs: ids are the add-on's own, counting up (%d, %d)" % [a, b])
+	var frames := 0
+	while not (jobs.is_done(a) and jobs.is_done(b)) and frames < 300:
+		await get_tree().process_frame
+		frames += 1
+	check(jobs.is_done(a) and int(jobs.result(a)) == 499500, "jobs: a polled job finishes with its result (%s after %d frames)" % [jobs.result(a), frames])
+	var ran_on := int(jobs.result(b))
+	check(ran_on != main_id, "jobs: a job runs off the main thread")
+	if JobPool.native():
+		check(JobPool.threads() >= 1, "jobs: on Zenith's job threads (%d)" % JobPool.threads())
+	jobs.release(a)
+	jobs.release(b)
+	check(jobs.pending() == 0 and not jobs.is_done(a) and jobs.result(a) == null and jobs.wait(a) == null,
+		"jobs: a released id is unknown (not done, null result, wait gives null)")
+	jobs.release(a)  # twice: nothing
+	# wait() blocks and gives the result.
+	var c: int = jobs.run(sum_job.bind(10))
+	check(int(jobs.wait(c)) == 45 and jobs.is_done(c), "jobs: wait() gives the result once done")
+	jobs.release(c)
+	# A job released while still queued never runs (native: every job thread held busy first).
+	if JobPool.native():
+		var gate := Semaphore.new()
+		var holders: Array[int] = []
+		var block_job := func() -> int:
+			gate.wait()
+			return 1
+		for i in JobPool.threads():
+			holders.append(jobs.run(block_job))
+		var ran := [false]
+		var mark_job := func() -> int:
+			ran[0] = true
+			return 2
+		var queued: int = jobs.run(mark_job)
+		jobs.release(queued)
+		for i in holders.size():
+			gate.post()
+		for h in holders:
+			jobs.wait(h)
+			jobs.release(h)
+		check(not ran[0] and jobs.pending() == 0, "jobs: one released while queued never runs")
+	# Switched off: running jobs waited for (they run the add-on's code), queued dropped, all let go.
+	var own = AddonJobs.new(api)
+	var slow_done := [false]
+	var slow_job := func() -> int:
+		OS.delay_msec(60)
+		slow_done[0] = true
+		return 3
+	own.run(slow_job)
+	own.run(slow_job)
+	OS.delay_msec(5)
+	own._release_all()
+	check(own.pending() == 0 and slow_done[0], "jobs: the add-on switched off waits for its running jobs and lets all go")
+	# --job-pool=off: WorkerThreadPool, the same calls.
+	var kept_mode: String = JobPool.mode
+	JobPool.set_mode("off")
+	var w: int = jobs.run(where_job)
+	var on_pool := int(jobs.wait(w))
+	check(not jobs.threaded() and on_pool != main_id and jobs.is_done(w), "jobs: --job-pool=off runs them on WorkerThreadPool, the same calls")
+	jobs.release(w)
+	var w2: int = jobs.run(sum_job.bind(4))
+	frames = 0
+	while not jobs.is_done(w2) and frames < 300:
+		await get_tree().process_frame
+		frames += 1
+	check(int(jobs.result(w2)) == 6, "jobs: and polled there too")
+	jobs.release(w2)
+	JobPool.set_mode(kept_mode)
+	check(jobs.pending() == 0, "jobs: none left")

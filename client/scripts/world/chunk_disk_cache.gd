@@ -4,6 +4,7 @@ extends RefCounted
 ## surface_index, and prototype-table hash so revisiting areas or restarting loads instantly
 ## before the server reconciles (`same` or double-buffered refresh).
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const WireDecode := preload("res://scripts/net/wire_decode.gd")
@@ -14,7 +15,11 @@ const REGION := 16
 const MAGIC := "ZCHK"
 ## 2: copies from v1 dropped once, as the bridge's chunk counts now go by tick (world.lua next_rev): a v1 copy
 ## may hold another play of the save that matched by count (a mined pole drawn as a stick, inserter-stick).
-const VERSION := 2
+## 3: copies from v2 dropped once: they were made before the bridge sent splitters' priorities (`extra.spr`,
+## splitter-ui), so an unchanged chunk drawn from one showed no splitter priority arrows (the bridge answers `same`).
+## 4: copies from v3 dropped once: the owner's server kept running an old bridge copy without `extra.spr`
+## (alt-broken: a test tool's copy in server/data/mods), so v3 copies made since hold splitters without priorities.
+const VERSION := 4
 const HEADER_BYTES := 26
 const MAX_REGION_UNCOMPRESSED := 32 * 1024 * 1024
 const TILES_COUNT := 1024
@@ -139,8 +144,113 @@ static func compute_proto_hash(protos: ProtoDB) -> int:
 	return h
 
 
+## (far-static, belt_lanes.gd) Far belt icons per chunk, with the chunk's change count when they were made (`rv`,
+## world.chunk_rev): Vector2i -> [rv, l, c, h] (PackedInt32Arrays as `bfar` has them). A copy whose chunk now has
+## another count is not used (its entities changed since). One file a surface (FAR_FILE: FAR_MAGIC, FAR_VERSION,
+## then var_to_bytes, Zstd as the regions), read when first asked for, written with flush_sync (quit, surface or
+## save change) and on a worker every FAR_FLUSH_SEC while it changed.
+const FAR_FILE := "far-icons.bin"
+const FAR_MAGIC := "ZFAR"
+const FAR_VERSION := 1
+const FAR_FLUSH_SEC := 30.0
+const FAR_MAX_CHUNKS := 20000
+var _far := {}
+var _far_loaded := false
+var _far_dirty := false
+var _far_timer := 0.0
+var _far_task := -1
+
+
+func far_get(c: Vector2i) -> Array:
+	if not is_configured():
+		return []
+	_far_load()
+	return _far.get(c, [])
+
+
+func far_put(c: Vector2i, entry: Array) -> void:
+	if not is_configured():
+		return
+	_far_load()
+	if entry.is_empty():
+		if _far.erase(c):
+			_far_dirty = true
+		return
+	if _far.size() >= FAR_MAX_CHUNKS and not _far.has(c):
+		return
+	_far[c] = entry
+	_far_dirty = true
+
+
+func _far_path() -> String:
+	return ProjectSettings.globalize_path(_surface_dir.path_join(FAR_FILE))
+
+
+func _far_load() -> void:
+	if _far_loaded:
+		return
+	_far_loaded = true
+	_far = {}
+	var path := _far_path()
+	if not FileAccess.file_exists(path):
+		return
+	var f := FileAccess.open_compressed(path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
+	if f == null:
+		return
+	var bytes := f.get_buffer(f.get_length())
+	f.close()
+	_far = far_decode(bytes)
+
+
+static func far_encode(d: Dictionary) -> PackedByteArray:
+	var out := FAR_MAGIC.to_ascii_buffer()
+	var v := PackedByteArray()
+	v.resize(4)
+	v.encode_u32(0, FAR_VERSION)
+	out.append_array(v)
+	out.append_array(var_to_bytes(d))
+	return out
+
+
+## {} for anything but this version's file (an older format is dropped).
+static func far_decode(bytes: PackedByteArray) -> Dictionary:
+	if bytes.size() < 8 or bytes.slice(0, 4).get_string_from_ascii() != FAR_MAGIC or bytes.decode_u32(4) != FAR_VERSION:
+		return {}
+	var v: Variant = bytes_to_var(bytes.slice(8))
+	return v if v is Dictionary else {}
+
+
+func _far_wait() -> void:
+	if _far_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_far_task)
+		_far_task = -1
+
+
+## Writes the far icons if they changed: now (sync) or on a worker.
+func _far_write(sync: bool) -> void:
+	_far_wait()
+	if not _far_dirty or not is_configured():
+		return
+	_far_dirty = false
+	_far_timer = 0.0
+	var dir := ProjectSettings.globalize_path(_surface_dir)
+	var path := _far_path()
+	var copy := _far.duplicate()  # (entries are replaced, never changed: a shallow copy is safe on a worker)
+	var write := func() -> void:
+		DirAccess.make_dir_recursive_absolute(dir)
+		_write_region_file(path, far_encode(copy))
+	if sync:
+		write.call()
+	else:
+		_far_task = RtMarks.add_task(write, false, "far icons cache")
+
+
 func configure(save_id: String, surface_index: int, proto_hash: int, base_dir := "user://chunk-cache") -> void:
 	wait_all()
+	_far_wait()
+	_far = {}
+	_far_loaded = false
+	_far_dirty = false
 	_base_dir = base_dir
 	_save_id = _sanitize_save_id(save_id)
 	_surface_index = surface_index
@@ -209,7 +319,7 @@ func request_chunk(cx: int, cy: int) -> void:
 	var task_fn := func() -> void:
 		res.chunks = _read_region_file(res.abs_path, res.rx, res.ry, res.proto_hash)
 		res.ok = true
-	var tid := WorkerThreadPool.add_task(task_fn, false, "chunk_disk_read")
+	var tid := RtMarks.add_task(task_fn, false, "chunk_disk_read")
 	_read_jobs[r] = [tid, res]
 
 
@@ -217,6 +327,10 @@ func request_chunk(cx: int, cy: int) -> void:
 ## Returns array of Vector2i region coords newly loaded into memory this frame.
 func poll(delta: float) -> Array[Vector2i]:
 	var ready: Array[Vector2i] = []
+	if _far_dirty:
+		_far_timer += delta
+		if _far_timer >= FAR_FLUSH_SEC and (_far_task < 0 or WorkerThreadPool.is_task_completed(_far_task)):
+			_far_write(false)
 	for r: Vector2i in _read_jobs.keys():
 		var entry: Array = _read_jobs[r]
 		var tid := int(entry[0])
@@ -540,7 +654,7 @@ func flush_async() -> void:
 	st.free_here = flush_fine
 	snapshots = []
 	items = []
-	_write_task = WorkerThreadPool.add_task(task_fn, false, "chunk_disk_write")
+	_write_task = RtMarks.add_task(task_fn, false, "chunk_disk_write")
 
 
 func flush_sync() -> int:
@@ -548,6 +662,7 @@ func flush_sync() -> int:
 	_snap_abort()
 	if not is_configured():
 		return 0
+	_far_write(true)
 	var items := _prepare_write_items(true)
 	var written := 0
 	for item: Array in items:
@@ -577,10 +692,13 @@ func wait_writes() -> void:
 func wait_all() -> void:
 	wait_reads()
 	wait_writes()
+	_far_wait()
 
 
 func clear_disk() -> void:
 	wait_all()
+	_far = {}
+	_far_dirty = false
 	_snap_reset()
 	_regions.clear()
 	_loaded.clear()

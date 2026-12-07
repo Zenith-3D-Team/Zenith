@@ -76,6 +76,8 @@ static func muted() -> Array:
 func apply() -> void:
 	if alerts == null:
 		return
+	alerts.mute_store = _on_alert_mute_toggled
+	alerts.muteable_kinds = muteable_kinds()
 	var hidden: Array = Alerts.HIDDEN_BY_DEFAULT.duplicate()
 	var silent: Array = []
 	for t in TYPES:
@@ -85,6 +87,27 @@ func apply() -> void:
 			silent.append(str(t[2]))
 	alerts.hidden_kinds = hidden
 	alerts.muted_kinds = silent
+	if alerts.has_method("refresh_muted"):
+		alerts.refresh_muted()
+
+
+## The alerts.gd kinds that have a row here (what the bar's right-click may mute).
+static func muteable_kinds() -> Array:
+	var out: Array = []
+	for t in TYPES:
+		if str(t[2]) != "":
+			out.append(str(t[2]))
+	return out
+
+
+## Saves a right-click mute from the bar; set_flag's apply() then sets the bar's `muted_kinds`.
+func _on_alert_mute_toggled(kind: String, on: bool) -> void:
+	for t in TYPES:
+		if str(t[2]) == kind:
+			var name := str(t[0])
+			if muted().has(name) != on:
+				set_flag(name, "muted", on)
+			return
 
 
 ## `/alerts <enable | disable | mute | unmute> <alert>` (core locale: alert-muted, alert-already-muted ...,

@@ -819,7 +819,7 @@ index f80a9cc6caf8..2a9204c67345 100644
 +
 +uint32_t RendererViewport::viewport_upscaler_get_jitter_phase_count(RID p_viewport_upscaler) const {
 +	ViewportUpscaler *viewport_upscaler = viewport_upscaler_owner.get_or_null(p_viewport_upscaler);
-+	ERR_FAIL_NULL_V(viewport_upscaler, 0);
++	if (!viewport_upscaler) { return 0; } // Zenith: the mode is set before the upscaler, so the first configure asks with none (not an error)
 +
 +	return viewport_upscaler->jitter_phase_count;
 +}

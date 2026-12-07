@@ -118,6 +118,24 @@ static var effect_recipe_tips := not Switches.has("--research-effect-tips=old")
 ## tech -> whether a prerequisite still to be researched, all the way down, is a trigger technology
 ## (_chain_blocked); emptied on each refresh, as the technologies or the queue may have changed.
 var _blocked := {}
+## v032-fo-t: the list's slots are kept by technology and updated in place (a changed one set up again, the
+## order fixed with move_child, one sort per revision), keyed on UiModel.techs_rev instead of the whole
+## technology dictionary as JSON (143,000 characters on every refresh), their tooltips worked out on hover,
+## and the list is built while the window is hidden after the technologies arrive, PREBUILD_STEP slots a
+## frame, so the first open adds no list nodes. While open, an `rs` with nothing else changed updates only
+## the research's progress. --research-list=old: the JSON key and the list freed and made again, as before.
+var list_old := Switches.has("--research-list=old")
+const PREBUILD_STEP := 12
+var _sorted_cache: Array = []
+var _sorted_key := ""
+## tech -> the key (_slot_key) its list slot was set up with.
+var _slot_keys := {}
+## The hidden build: the list's order still to place from _pre_at, for the list key _pre_key.
+var _pre_order: Array = []
+var _pre_at := 0
+var _pre_key := ""
+## What the slots' pressed/progress/search look was last applied for (_refresh_tree).
+var _loop_key := ""
 
 
 func _ready() -> void:
@@ -337,13 +355,15 @@ func _center_on(tech: String) -> void:
 
 
 func _process(_delta: float) -> void:
-	if _center_frames <= 0 or not visible:
+	var building := _prebuild_step()
+	if _center_frames > 0 and visible:
+		_center_frames -= 1
+		if _apply_center():
+			_center_frames = 0
+	else:
 		_center_frames = 0
+	if not building and _center_frames <= 0:
 		set_process(false)
-		return
-	_center_frames -= 1
-	if _apply_center():
-		_center_frames = 0
 
 
 ## The view on _center_target now; true once the tree's scroll holds it.
@@ -370,6 +390,7 @@ func refresh() -> void:
 	# Closed, it waits for open(), which refreshes: research progress (`rs`) comes about once a second
 	# and rebuilding the tree each time cost ~9 ms on the main thread (D6).
 	if not is_inside_tree() or not visible:
+		_prebuild()
 		return
 	if selected == "" or not model.techs.has(selected):
 		selected = _default_selection()
@@ -393,12 +414,18 @@ func _default_selection() -> String:
 
 
 func _sorted_techs() -> Array:
+	var rev := "%d:%d" % [model.techs_rev, model.techs.size()]
+	if not list_old and rev == _sorted_key:
+		return _sorted_cache
 	var names: Array = model.techs.keys()
 	var before := func(a, b) -> bool:
 		var oa := str(model.techs[a]["order"])
 		var ob := str(model.techs[b]["order"])
 		return oa < ob if oa != ob else str(a) < str(b)
 	names.sort_custom(before)
+	if not list_old:
+		_sorted_cache = names
+		_sorted_key = rev
 	return names
 
 
@@ -515,12 +542,9 @@ func _chain_blocked(tech: String) -> bool:
 
 
 func _refresh_tree() -> void:
-	# Under "essential only" the selected technology is listed too (_shown): it is part of the key.
-	# The orange slots follow the switches, and Factorio's own orange (--research-orange=factorio) the
-	# queue: then it is part of the key too.
-	var sig := JSON.stringify(model.techs) + str(essential_only) + (selected if essential_only else "") \
-		+ str(research_chain) + str(orange_factorio) + (JSON.stringify(_queued()) if orange_factorio else "")
-	if sig != _list_sig:
+	var sig := _list_key()
+	# A hidden build still running (its order dropped slots, the key may be back to the shown one): finish it now.
+	if sig != _list_sig or not _pre_order.is_empty():
 		_list_sig = sig
 		_build_list()
 	var key := sig + selected
@@ -528,6 +552,20 @@ func _refresh_tree() -> void:
 		_tree_key = key
 		_build_tree()
 	var query := _search.text.strip_edges().to_lower()
+	if not list_old:
+		# Only the research's progress moved (`rs` about once a second): that slot alone.
+		var loop_key := "%s|%s|%s|%s" % [selected, query, model.research, model.research_queue]
+		if loop_key == _loop_key:
+			for slots in [_slots, _tree_slots]:
+				var r = slots.get(model.research)
+				if r != null and is_instance_valid(r):
+					(r as TechSlot).set_progress(model.research_progress, _place(model.research))
+				# A click on the selected slot toggles it off; it stays pressed, as the full pass has it.
+				var sel = slots.get(selected)
+				if sel != null and is_instance_valid(sel):
+					(sel as TechSlot).set_pressed_no_signal(true)
+			return
+		_loop_key = loop_key
 	for slots in [_slots, _tree_slots]:
 		for t in slots:
 			var s: TechSlot = slots[t]
@@ -538,24 +576,131 @@ func _refresh_tree() -> void:
 		(_slots[t] as Control).visible = query == "" or _matches(t, query)
 
 
+## What the list is built for: the technologies (their revision, or with --research-list=old all of them
+## as JSON) and what decides which are shown and how.
+## Under "essential only" the selected technology is listed too (_shown): it is part of the key.
+## The orange slots follow the switches, and Factorio's own orange (--research-orange=factorio) the
+## queue: then it is part of the key too.
+func _list_key() -> String:
+	var techs_part := JSON.stringify(model.techs) if list_old else "%d:%d" % [model.techs_rev, model.techs.size()]
+	return techs_part + str(essential_only) + (selected if essential_only else "") \
+		+ str(research_chain) + str(orange_factorio) + (JSON.stringify(_queued()) if orange_factorio else "")
+
+
 ## Factorio's list: available first, then not available yet, then researched, each by order.
-func _build_list() -> void:
-	for child in _list.get_children():
-		_list.remove_child(child)
-		child.queue_free()
-	_slots.clear()
+func _list_order() -> Array:
+	var out: Array = []
+	var sorted := _sorted_techs()
 	for state in [1, 0, 2]:
-		for t in _sorted_techs():
+		for t in sorted:
 			if int(model.techs[t]["state"]) == state and _shown(t):
-				var s := _tech_slot(t)
-				_list.add_child(s)
-				_slots[t] = s
+				out.append(t)
+	return out
+
+
+func _build_list() -> void:
+	_pre_order.clear()
+	_loop_key = ""
+	if list_old:
+		for child in _list.get_children():
+			_list.remove_child(child)
+			child.queue_free()
+		_slots.clear()
+		for state in [1, 0, 2]:
+			for t in _sorted_techs():
+				if int(model.techs[t]["state"]) == state and _shown(t):
+					var s := _tech_slot(t)
+					_list.add_child(s)
+					_slots[t] = s
+		return
+	var order := _list_order()
+	_drop_unlisted(order)
+	for i in order.size():
+		_place_slot(str(order[i]), i)
+
+
+## Frees the list slots of technologies `order` doesn't list.
+func _drop_unlisted(order: Array) -> void:
+	var keep := {}
+	for t in order:
+		keep[t] = true
+	for t in _slots.keys():
+		if not keep.has(t):
+			var s = _slots[t]
+			if is_instance_valid(s):
+				_list.remove_child(s)
+				(s as Node).queue_free()
+			_slots.erase(t)
+			_slot_keys.erase(t)
+
+
+## The list slot of `t` made, or set up again if what it shows changed, and moved to `at`.
+func _place_slot(t: String, at: int) -> void:
+	if not model.techs.has(t):
+		return
+	var key := _slot_key(t)
+	var s = _slots.get(t)
+	if s == null or not is_instance_valid(s):
+		s = _tech_slot(t)
+		_list.add_child(s)
+		_slots[t] = s
+		_loop_key = ""
+	elif key != str(_slot_keys.get(t, "")):
+		_fill_slot(s, t)
+		_loop_key = ""
+	_slot_keys[t] = key
+	var to := mini(at, _list.get_child_count() - 1)
+	if (s as Node).get_index() != to:
+		_list.move_child(s, to)
+
+
+## Everything _fill_slot draws a slot from (the tooltip is worked out on hover).
+func _slot_key(t: String) -> String:
+	var info: Dictionary = model.techs[t]
+	var unlocks := false
+	for e in info.get("effects", []):
+		if e is Array and e.size() >= 1 and str(e[0]) == "unlock-recipe":
+			unlocks = true
+			break
+	return "%d|%s|%s|%s|%s" % [slot_state(t), info.get("ingredients", []), info.get("level", 1), info.get("max_level", 1), unlocks]
+
+
+## Starts the hidden build of the list for the technologies as they are now (closed window, refresh()).
+func _prebuild() -> void:
+	if list_old or model == null or model.techs.is_empty() or not is_inside_tree():
+		return
+	var key := _list_key()
+	if key == _list_sig or (key == _pre_key and not _pre_order.is_empty()):
+		return
+	_pre_key = key
+	_pre_order = _list_order()
+	_pre_at = 0
+	_loop_key = ""
+	_drop_unlisted(_pre_order)
+	set_process(true)
+
+
+## PREBUILD_STEP slots of the hidden build; true while some are left.
+func _prebuild_step() -> bool:
+	if _pre_order.is_empty():
+		return false
+	var end := mini(_pre_at + PREBUILD_STEP, _pre_order.size())
+	while _pre_at < end:
+		_place_slot(str(_pre_order[_pre_at]), _pre_at)
+		_pre_at += 1
+	if _pre_at < _pre_order.size():
+		return true
+	_pre_order.clear()
+	if _list_key() == _pre_key:
+		_list_sig = _pre_key
+	return false
 
 
 ## The tree around the selected technology: every prerequisite (all the way down) above it, the
 ## technologies that need it below it. Rows are by the longest way down to the selected one; each
 ## row is ordered by where what it leads to sits, so lines cross little.
 func _build_tree() -> void:
+	_loop_key = ""
 	for child in _tree.get_children():
 		_tree.remove_child(child)
 		child.queue_free()
@@ -772,6 +917,12 @@ func required_by(t: String) -> Array:
 
 func _tech_slot(t: String) -> TechSlot:
 	var s := TechSlot.new()
+	_fill_slot(s, t)
+	s.pressed.connect(select.bind(t))
+	return s
+
+
+func _fill_slot(s: TechSlot, t: String) -> void:
 	var info: Dictionary = model.techs[t]
 	var packs: Array = []
 	for ing in info["ingredients"]:
@@ -781,6 +932,8 @@ func _tech_slot(t: String) -> TechSlot:
 	s.title = title_of(t)
 	var max_level := int(info.get("max_level", 1))
 	s.level_text = "∞" if max_level == -1 else ""
+	s.level = 0
+	s.level_range = ""
 	# Upgrades (a "-N" series of bonuses, not of recipes, or several levels) carry Factorio's level
 	# badge; "Automation 2" doesn't.
 	var dash := t.rfind("-")
@@ -792,10 +945,20 @@ func _tech_slot(t: String) -> TechSlot:
 		s.level = maxi(1, int(info.get("level", t.substr(dash + 1).to_int() if series else 1)))
 	if max_level == -1:
 		s.level_range = "%d - ∞" % s.level
-	s.tip_lines = _cost_lines(info)
-	s.tip_lines.append(["Click: select", "", Kit.DISABLED_TEXT])
-	s.pressed.connect(select.bind(t))
-	return s
+	if list_old:
+		s.tip_lines = _cost_lines(info)
+		s.tip_lines.append(["Click: select", "", Kit.DISABLED_TEXT])
+	else:
+		s.tip_lines = []
+		s.tip_fn = _slot_tip.bind(t)
+
+
+## A technology slot's tooltip lines under its name, worked out as the mouse comes on it.
+func _slot_tip(t: String) -> Array:
+	var info: Dictionary = model.techs.get(t, {})
+	var lines: Array = _cost_lines(info) if info.has("ingredients") else []
+	lines.append(["Click: select", "", Kit.DISABLED_TEXT])
+	return lines
 
 
 func _cost_lines(info: Dictionary) -> Array:

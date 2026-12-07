@@ -14,6 +14,8 @@ extends Node3D
 ## item's icon not loaded yet is loaded on a worker too (IconJob), and its chunks wait for it: a
 ## tinted icon is composed pixel by pixel, which is what made one message take 30 ms (D6's probe).
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const FreeLater := preload("res://scripts/world/free_later.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
@@ -88,6 +90,28 @@ var protos: ProtoDB
 var world: WorldMirror
 ## Tiles from the focus; 0 draws nothing. Sent to the mod when it changes or after a (re)connect.
 var distance := 160
+## --far-belt-items=view (default): belts past the Belt item distance, out to the farthest real chunk the
+## view can subscribe (its square's corners and the camera's look-ahead cone, world.gd), show icons of what each lane last carried (`bfar` r = far_distance()), as before the near and far
+## distances became one; the simulated square (`bfar` n, `near`) stays the Belt item distance, so the
+## near simulation costs nothing more (the bridge reads far lanes on its own budget, belts_last).
+## =<tiles>: that far instead. =off: `distance` is the Belt item distance, no icons past it (as before).
+static var far_items_mode := Switches.value("--far-belt-items", "view")
+## The bridge's cap on `bfar` r (belt_items.lua set_far).
+const FAR_ITEMS_MAX := 1024
+
+
+## How far far lane icons go (`distance`) for the Belt item distance `belt_d` (tiles) and the real
+## chunks drawn round the focus (`view_chunks`, world.view_radius), by --far-belt-items `mode`. The
+## chunks drawn are a square (corners sqrt 2 out) or the camera's cone (ViewPriority.cone_radius, up to
+## 1.6 times out, round the camera's chunk, not the character): a circle of view_chunks * 32 ended the
+## icons well inside the belts drawn. The bridge reads only subscribed chunks, so a reach past them costs nothing.
+static func far_distance(belt_d: int, view_chunks: int, mode: String = far_items_mode) -> int:
+	if belt_d <= 0 or mode == "off":
+		return belt_d
+	var want := ceili(float(ViewPriority.cone_radius(view_chunks, 0) + 1) * 32.0 * sqrt(2.0)) + 32
+	if mode.is_valid_int():
+		want = int(mode)
+	return maxi(belt_d, mini(want, FAR_ITEMS_MAX))
 ## Tiles from the focus within which the mod may send items on belts moving (belt_items.gd draws
 ## them), sent with the `bfar` command (n): the Belt item distance, up to MOVING_MAX. How far they
 ## really move is as far as `cap` allows: the most items and lanes an update reads (Moving belt items,
@@ -95,6 +119,152 @@ var distance := 160
 ## start there.
 var near := 24
 const MOVING_MAX := 640
+
+## --belt-fullsim (off by default; art-src plan belt-fullsim W1/W4): the bridge simulates every lane out to
+## the far icon distance (`bfar` fs, the simulated radius, clamped to MOVING_MAX), while moving items are
+## drawn only within the draw window (`bfar` n): the Belt item distance, or --belt-fullsim-draw=<tiles>, at
+## most FULLSIM_DRAW_MAX (the lattice's mask covers 512 tiles and wraps). Past the window lanes are
+## simulated but drawn as far icons, so the frame costs what it did. Off: `bfar` has no `fs` and `n` is
+## `near`, byte for byte as before. Set live by the debug menu's Simulation tab (taken at the next send).
+static var fullsim := Switches.on("--belt-fullsim", false)
+static var fullsim_draw := _int_arg("--belt-fullsim-draw", 0)
+const FULLSIM_DRAW_MAX := 256
+## (W4) The client's cap governor: the simulation's ms a tick over fullsim_ms, or its lanes + items over
+## fullsim_cap (0: no count cap), for FS_GOV_JOBS jobs running shrinks the simulated radius FS_GOV_STEP of
+## the way toward the draw window (never below it); under FS_GOV_LOW of the target (and the count under
+## FS_GOV_LOW of the cap) for FS_GOV_GROW_JOBS jobs grows it back a step, at most every FS_GOV_MSEC.
+## --belt-fullsim-cap=<n> (lanes + items, default FULLSIM_CAP), --belt-fullsim-ms=<ms> (default 1.5).
+static var fullsim_cap := _int_arg("--belt-fullsim-cap", FULLSIM_CAP)
+## (W0 measured; the bridge's fs_cap is the same.)
+const FULLSIM_CAP := 200000
+static var fullsim_ms := _float_arg("--belt-fullsim-ms", 1.5)
+const FS_GOV_JOBS := 3
+const FS_GOV_GROW_JOBS := 10
+const FS_GOV_STEP := 0.15
+const FS_GOV_LOW := 0.6
+const FS_GOV_MSEC := 2000
+const FS_GOV_QUANTUM := 8
+## The governor's radius now (tiles), -1: the target (fullsim_target()).
+var fs_gov := -1
+## (ups_governor.gd FULLSIM_STEPS, set by main.gd) The share of the way from the draw window out to the
+## target the UPS governor leaves the simulated radius (1: all of it).
+var fs_ups_hold := 1.0
+var _fs_over := 0
+var _fs_under := 0
+var _fs_changed_msec := -1000000
+var _sent_fs := -1
+## (telemetry) The last job's figures (belt_items.gd fullsim_heard) and when the line was printed.
+var fs_last := {}
+var _fs_line_msec := 0
+var fs_line := ""
+
+
+static func _int_arg(flag: String, default_val: int) -> int:
+	var v := Switches.value(flag, "")
+	return maxi(0, int(v)) if v.is_valid_int() else default_val
+
+
+static func _float_arg(flag: String, default_val: float) -> float:
+	var v := Switches.value(flag, "")
+	return maxf(0.01, v.to_float()) if v.is_valid_float() else default_val
+
+
+## The square (half side, tiles) moving items are drawn in: `near` while full-view is off, else the
+## Belt item distance or --belt-fullsim-draw, at most FULLSIM_DRAW_MAX.
+func draw_window() -> int:
+	if not fullsim:
+		return near
+	return clampi(fullsim_draw if fullsim_draw > 0 else near, 0, FULLSIM_DRAW_MAX)
+
+
+## The simulated radius full-view asks for before the governor: the far icon distance, at least the draw
+## window, at most MOVING_MAX; 0 while off (or nothing drawn).
+func fullsim_target() -> int:
+	var w := draw_window()
+	if not fullsim or w <= 0:
+		return 0
+	return clampi(maxi(distance, w), w, MOVING_MAX)
+
+
+## The simulated radius sent (`bfar` fs): the target as the governor has it, never below the draw window.
+func sim_radius() -> int:
+	var t := fullsim_target()
+	if t <= 0:
+		return 0
+	var w := draw_window()
+	var held := w + floori(float(t - w) * clampf(fs_ups_hold, 0.0, 1.0))
+	return clampi(mini(fs_gov if fs_gov >= 0 else t, held), w, t)
+
+
+## (W4) A belt job's figures (belt_items.gd): `sim_ms` the simulation's ms a tick (<0: no ticks stepped),
+## `count` its lanes + items. Moves the governor's radius (sent by _process). Returns whether it moved.
+func fullsim_heard(sim_ms: float, count: int, now_msec: int = -1, figures: Dictionary = {}) -> bool:
+	if not figures.is_empty():
+		fs_last = figures
+	var t := fullsim_target()
+	if t <= 0:
+		fs_gov = -1
+		_fs_over = 0
+		_fs_under = 0
+		return false
+	if now_msec < 0:
+		now_msec = Time.get_ticks_msec()
+	var w := draw_window()
+	var r := sim_radius()
+	var over := sim_ms > fullsim_ms or (fullsim_cap > 0 and count > fullsim_cap)
+	var under := sim_ms >= 0.0 and sim_ms < fullsim_ms * FS_GOV_LOW \
+		and (fullsim_cap <= 0 or float(count) < float(fullsim_cap) * FS_GOV_LOW)
+	if sim_ms < 0.0 and not over:
+		return false
+	_fs_over = _fs_over + 1 if over else 0
+	_fs_under = _fs_under + 1 if under else 0
+	if now_msec - _fs_changed_msec < FS_GOV_MSEC:
+		return false
+	var to := r
+	if _fs_over >= FS_GOV_JOBS and r > w:
+		to = w + floori(float(r - w) * (1.0 - FS_GOV_STEP) / FS_GOV_QUANTUM) * FS_GOV_QUANTUM
+	elif _fs_under >= FS_GOV_GROW_JOBS and r < t and not bridge_loading:
+		to = mini(t, w + ceili(float(r - w) / (1.0 - FS_GOV_STEP) / FS_GOV_QUANTUM) * FS_GOV_QUANTUM + FS_GOV_QUANTUM)
+	to = clampi(to, w, t)
+	if to == r:
+		return false
+	fs_gov = -1 if to >= t else to
+	_fs_over = 0
+	_fs_under = 0
+	_fs_changed_msec = now_msec
+	return true
+
+
+## (W4) The once-a-second `belt-fullsim:` line from the last job's figures (empty with none).
+func fullsim_line() -> String:
+	var f := fs_last
+	if f.is_empty():
+		return ""
+	var corr := ""
+	if f.has("corr"):
+		# (W5a, the simulation's correction_stats this second) corrections inside / outside the draw window:
+		# items moved, mean and most tiles; changes gated and lines re-emitted; lines and items outside it.
+		var c: Dictionary = f["corr"]
+		corr = " corr in %d %.2f/%.2f out %d %.2f/%.2f gated %d reemit %d outside %d lines %d items" % [
+			int(c.get("in_moved", 0)), float(c.get("in_mean", 0.0)), float(c.get("in_most", 0.0)),
+			int(c.get("out_moved", 0)), float(c.get("out_mean", 0.0)), float(c.get("out_most", 0.0)),
+			int(c.get("gated", 0)), int(c.get("reemitted", 0)), int(c.get("lines_out", 0)), int(c.get("items_out", 0))]
+	return "belt-fullsim: radius %d (target %d, gov %s) loaded %.0f draw %d lanes %d items %d lines %d asleep %.0f%% sim %.3f ms/t relink %.2f ms/s job %.1f ms asks %d (view %d, lat %d, out %d, unknown %d) held %d" % [
+		sim_radius(), fullsim_target(), "free" if fs_gov < 0 else str(fs_gov), float(f.get("loaded", -1.0)), draw_window(),
+		int(f.get("lanes", 0)), int(f.get("items", 0)), int(f.get("lines", 0)), 100.0 * float(f.get("asleep", 0.0)),
+		float(f.get("sim_ms", 0.0)), float(f.get("relink_ms", 0.0)), float(f.get("job_ms", 0.0)), int(f.get("asks", 0)),
+		int(f.get("ask_view", 0)), int(f.get("ask_lat", 0)), int(f.get("ask_out", 0)), int(f.get("ask_unknown", 0)), int(f.get("ask_held", 0))] + corr
+
+
+## The `bfar` command as sent now: full-view adds `fs` (0 once it was on and is off again) and sends the
+## draw window as `n`; off, the same fields as before.
+func bfar_command() -> Dictionary:
+	var msg := {"t": "bfar", "r": distance, "n": draw_window(), "m": cap, "u": SMOOTH_UNITS if smooth else 0,
+		"st": 1 if far_static else 0}
+	var fs := sim_radius()
+	if fs > 0 or _sent_fs > 0:
+		msg["fs"] = fs
+	return msg
 ## 0: Unlimited (every item within `near` moves).
 var cap := 6000
 var _sent_cap := -1
@@ -220,7 +390,24 @@ var _pending := {}  # Vector2i -> [l, c]: the latest message per chunk not yet g
 ## only when they change, and a message that arrives before the chunk itself is loaded can't be
 ## drawn yet, so it is drawn from here when the chunk arrives (else a steady belt stayed bare).
 var _latest := {}  # Vector2i -> [l, c]
+## --far-static (default; =off as before): far icons are static pictures. The bridge sends a chunk once and again
+## only when a belt in it is built, removed, rotated or upgraded, `bfr` asks or its slow safety refresh comes (`bfar`
+## st 1, belt_items.lua far_static); a lane leaving the square keeps what the simulation last had on it
+## (take_snapshots, from belt_items.gd's Job far_snap), no bridge read; each chunk's icons are kept in the chunk disk
+## cache by its change count and drawn from there on a later join until the bridge's snapshot comes.
+static var far_static := Switches.value("--far-static", "on") != "off"
+var _raw := {}  # (far_static) Vector2i -> [l, c, h] as the bridge (or the disk cache) last gave them
+## (far_static) Vector2i -> {Vector2i belt centre (1/256 tile) -> [x, y, direction, a, b, na, nb, ha, hb, unit]}: lanes
+## handed over by the simulation, over the bridge's entry for the same belt until a newer `bfar` names it.
+var _local := {}
+var _ask := {}  # (far_static) chunks to ask the bridge for again (`bfr`)
+var _ask_msec := 0
+const ASK_MSEC := 1000
+const ASK_MAX := 256
 var _done: Array = []  # [chunk, buffers by item] from finished jobs, still to be made into nodes
+## The tiles of each made chunk's belts that have an icon (Job.belt_tiles), what belt_items.gd's
+## hand-over waits for (--far-handover=hold). A list is replaced, never changed, so jobs may share it.
+var _drawn_belts := {}  # Vector2i -> PackedInt64Array
 var _job: Job = null
 var _task := -1
 var _icons_wanted := {}  # item id -> name: icons for the next IconJob
@@ -255,7 +442,19 @@ class Job:
 			var use_steps := use_3d or proxy_lod2
 			var built := build(m[1], m[2], height, m[3], steps if use_steps else null, curves,
 				variants if (use_3d and far_variants) else {}, lane)
-			results.append([m[0], built, steps if use_steps else null, use_3d])
+			results.append([m[0], built, steps if use_steps else null, use_3d, belt_tiles(m[1])])
+
+	## The tiles of `l`'s belts with an item on either lane (what the far icons cover), sorted keys as
+	## belt_items.gd Job.tile_key packs them (BeltDrawNative's _chunk_key).
+	static func belt_tiles(l) -> PackedInt64Array:
+		var out := PackedInt64Array()
+		for i in range(0, l.size() - 4, 5):
+			if int(l[i + 3]) != 0 or int(l[i + 4]) != 0:
+				var x := floori(int(l[i]) / 256.0)
+				var y := floori(int(l[i + 1]) / 256.0)
+				out.append(((x & 0xffffffff) << 32) ^ (y & 0xffffffff))
+		out.sort()
+		return out
 
 	## The seed of a far icon's turn (ItemCards.turn_for): its belt's centre (1/256 tile, as `l`), its
 	## lane and its place on it, so it stays put while the lane's icons do.
@@ -338,7 +537,15 @@ class Job:
 		var corner: Vector2 = at - AHEADS[t] * 0.5 + AHEADS[d] * 0.5
 		var v: Vector2 = at - AHEADS[t] * 0.5 + RIGHTS[t] * (lane_off if lane == 1 else -lane_off) - corner
 		var a := v.angle() + way * f * PI * 0.5
-		return corner + Vector2(cos(a), sin(a)) * v.length()
+		var r := v.length()
+		var blend := LaneInset.curve_blend()
+		if blend > 0.0 and lane_off != LANE:
+			# (--belt-curve-speed: on the near items' path, its radius blended towards Factorio's lane mid-curve,
+			# belt_lane_inset.gd; the icons are spread evenly, so no easing along it.)
+			var rt: float = (at - AHEADS[t] * 0.5 + RIGHTS[t] * (LANE if lane == 1 else -LANE) - corner).length()
+			if absf(rt - r) * LaneInset.TILE >= LaneInset.CURVE_SAME:
+				r += minf(blend, 1.0) * (rt - r) * LaneInset._curve_bump(f)
+		return corner + Vector2(cos(a), sin(a)) * r
 
 	## How many icons a chunk's buffers hold.
 	static func icon_count(by_item: Dictionary) -> int:
@@ -438,8 +645,13 @@ func _ready() -> void:
 			if not world.chunks.has(c):
 				_pending.erase(c)
 				_latest.erase(c)
+				_raw.erase(c)
+				_local.erase(c)
 				_drop(c)
-			elif not _chunks.has(c) and not _pending.has(c) and _latest.has(c):
+				return
+			if far_static:
+				_entities_changed(c)
+			if not _chunks.has(c) and not _pending.has(c) and _latest.has(c):
 				_pending[c] = _latest[c])
 
 
@@ -454,6 +666,9 @@ func reset() -> void:
 	_icons_wanted.clear()
 	_pending.clear()
 	_latest.clear()
+	_raw.clear()
+	_local.clear()
+	_ask.clear()
 	_done.clear()
 	for c in _chunks.keys():
 		_drop(c)
@@ -467,6 +682,11 @@ func reset() -> void:
 	_sent_near = -1
 	_sent_smooth = -1
 	_sent_cap = -1
+	_sent_fs = -1
+	fs_gov = -1
+	_fs_over = 0
+	_fs_under = 0
+	fs_last = {}
 
 
 func _process(_delta: float) -> void:
@@ -475,14 +695,31 @@ func _process(_delta: float) -> void:
 		_auto(_delta)
 	if not Bridge.world_ready:
 		_sent = -1
-	elif _sent != distance or _sent_near != near or _sent_smooth != int(smooth) or _sent_cap != cap:
+	elif _sent != distance or _sent_near != draw_window() or _sent_smooth != int(smooth) or _sent_cap != cap 			or (_sent_fs != sim_radius() and (_sent_fs > 0 or sim_radius() > 0)):
 		_sent = distance
-		_sent_near = near
+		_sent_near = draw_window()
 		_sent_smooth = int(smooth)
 		_sent_cap = cap
-		Bridge.send({"t": "bfar", "r": distance, "n": near, "m": cap, "u": SMOOTH_UNITS if smooth else 0})
+		var cmd := bfar_command()
+		_sent_fs = int(cmd.get("fs", -1))
+		Bridge.send(cmd)
+	if fullsim and Time.get_ticks_msec() - _fs_line_msec >= 1000:
+		_fs_line_msec = Time.get_ticks_msec()
+		fs_line = fullsim_line()
+		if fs_line != "":
+			print(fs_line)
+	if far_static and not _ask.is_empty() and Bridge.world_ready and Time.get_ticks_msec() - _ask_msec >= ASK_MSEC:
+		_ask_msec = Time.get_ticks_msec()
+		var cs: Array = []
+		for c: Vector2i in _ask.keys():
+			cs.append(c.x)
+			cs.append(c.y)
+			_ask.erase(c)
+			if cs.size() >= ASK_MAX * 2:
+				break
+		Bridge.send({"t": "bfr", "c": cs})
 	var tp := Time.get_ticks_usec()
-	if _task >= 0 and WorkerThreadPool.is_task_completed(_task):
+	if _task >= 0 and JobPool.task_done(_task, "lanes"):
 		_finish()
 	Probing.add("bl_finish", tp)
 	tp = Time.get_ticks_usec()
@@ -836,12 +1073,21 @@ func built_chunks() -> Dictionary:
 	return out
 
 
+## (belt_items.gd --far-handover=hold) The made chunks among `chunks` -> their belts' tiles with icons.
+func tiles_for(chunks: Dictionary) -> Dictionary:
+	var out := {}
+	for c in chunks:
+		if _chunks.has(c):
+			out[c] = _drawn_belts.get(c, PackedInt64Array())
+	return out
+
+
 ## Where lane icons start: belts whose centre is this far or further from hand_over_centre() in x or
 ## y (the square's half side, as the mod picks the belts it reads: belt_items.lua find_band).
 func near_edge() -> float:
 	if covered.z >= 0.0:
 		return covered.z
-	return maxf(0.0, float(near) - NEAR_OVERLAP)
+	return maxf(0.0, float(draw_window()) - NEAR_OVERLAP)
 
 
 ## The centre of that square.
@@ -866,13 +1112,222 @@ func handle(msg: Dictionary) -> void:
 	var l = _list(msg.get("l"))
 	var counts = _list(msg.get("c"))
 	var piles = _list(msg.get("h"))
+	if not far_static:
+		_set_chunk(c, l, counts, piles)
+		return
+	if l.is_empty():
+		_raw.erase(c)
+	else:
+		_raw[c] = [l, counts, piles]
+	# (The bridge's read is newer than the lanes the simulation handed over on the belts it names.)
+	var loc: Dictionary = _local.get(c, {})
+	if not loc.is_empty():
+		for i in range(0, l.size() - 4, 5):
+			loc.erase(Vector2i(int(l[i]), int(l[i + 1])))
+		if loc.is_empty():
+			_local.erase(c)
+	_compose(c)
+
+
+## (far_static) A loaded chunk changed: handed-over lanes of belts no longer there go; a chunk the bridge hasn't
+## sent yet is drawn from the disk cache if its copy has the chunk's change count.
+func _entities_changed(c: Vector2i) -> void:
+	var ents: Dictionary = world.chunks[c].entities
+	var loc: Dictionary = _local.get(c, {})
+	if not loc.is_empty():
+		var gone := false
+		for pos: Vector2i in loc.keys():
+			if not ents.has(int((loc[pos] as Array)[9])):
+				loc.erase(pos)
+				gone = true
+		if loc.is_empty():
+			_local.erase(c)
+		if gone:
+			_compose(c)
+	if not _raw.has(c) and not _local.has(c) and not _latest.has(c):
+		var rv := world.chunk_rev(c)
+		var kept: Array = world.far_cache_get(c)
+		if rv != 0 and kept.size() >= 4 and int(kept[0]) == rv:
+			_raw[c] = [kept[1], kept[2], kept[3]]
+			_compose(c, false)
+
+
+## (--far-snap-fast, on; =off as before) take_snapshots looks a lane's record up among its chunk's loaded neighbours
+## found once a call per chunk, and an unknown summary asks without the lookup: the same entries and asks. A fly's
+## hand-over of thousands of lanes in unloaded chunks cost 9-18 ms in one frame on 9 chunk lookups a lane.
+static var snap_fast := Switches.value("--far-snap-fast", "on") != "off"
+
+
+## (far_static) Lanes that left the square, as the simulation last had them (belt_items.gd Job far_snap: [key, kind,
+## xm, ym, item, icons, pile] a lane): each belt's entry in its chunk's far icons; a lane not known asks the bridge.
+func take_snapshots(snap: PackedInt64Array) -> void:
+	if not far_static or world == null:
+		return
+	var touched := {}
+	var set_now := {}  # (a splitter's two lines feed one slot: an empty one doesn't clear the other's item)
+	var tp := Time.get_ticks_usec()
+	var t_raw := 0
+	var near_of := {}  # (snap_fast) chunk -> its and its neighbours' entities, in _rec_near's order
+	for i in range(0, snap.size() - 6, 7):
+		var key := int(snap[i])
+		var kind := int(snap[i + 1])
+		var c := Vector2i(floori(snap[i + 2] / 8192.0), floori(snap[i + 3] / 8192.0))
+		var item := int(snap[i + 4])
+		var line := key & 7
+		var unit := key >> 3
+		var slot := -1
+		if kind == 6:
+			slot = 0 if line == 5 or line == 7 or line == 3 else (1 if line == 6 or line == 8 or line == 4 else -1)
+		elif line == 1 or line == 2:
+			slot = line - 1
+		if slot < 0:
+			continue
+		var rec: WorldMirror.Rec = null
+		if snap_fast:
+			if item < 0:
+				_ask[c] = true
+				continue
+			var near: Variant = near_of.get(c)
+			if near == null:
+				near = _near_entities(c)
+				near_of[c] = near
+			for ents: Dictionary in near:
+				var r = ents.get(unit)
+				if r != null:
+					rec = r
+					break
+		else:
+			rec = _rec_near(c, unit)
+		if item < 0 or rec == null:
+			_ask[c] = true
+			continue
+		var cc := rec.chunk
+		var loc: Dictionary = _local.get(cc, {})
+		_local[cc] = loc
+		var e: Array = loc.get(rec.fixed, [])
+		if e.is_empty():
+			var tr := Time.get_ticks_usec() if Probing.on else 0
+			e = _raw_entry(cc, rec.fixed)
+			if Probing.on:
+				t_raw += Time.get_ticks_usec() - tr
+			if e.is_empty():
+				e = [rec.fixed.x, rec.fixed.y, rec.dir, 0, 0, 0, 0, 1, 1, unit]
+			e[9] = unit
+			loc[rec.fixed] = e
+		var sk := Vector3i(rec.fixed.x, rec.fixed.y, slot)
+		if item == 0 and set_now.has(sk):
+			continue
+		if item != 0:
+			set_now[sk] = true
+		e[2] = rec.dir
+		e[3 + slot] = item
+		e[5 + slot] = int(snap[i + 5]) if item != 0 else 0
+		e[7 + slot] = int(snap[i + 6]) if item != 0 else 1
+		touched[cc] = true
+	Probing.add("bl_snap_loop", tp)
+	if Probing.on:
+		Probing.prof["bl_snap_raw"] = int(Probing.prof.get("bl_snap_raw", 0)) + t_raw
+	tp = Time.get_ticks_usec()
+	for cc: Vector2i in touched:
+		_compose(cc)
+	Probing.add("bl_snap_compose", tp)
+
+
+## (snap_fast) The entities of chunk `c` and the loaded chunks beside it, in _rec_near's order.
+func _near_entities(c: Vector2i) -> Array:
+	var out: Array = []
+	for dy: int in [0, -1, 1]:
+		for dx: int in [0, -1, 1]:
+			var cv = world.chunks.get(c + Vector2i(dx, dy))
+			if cv != null:
+				out.append(cv.entities)
+	return out
+
+
+## The record of belt `unit` in chunk `c` or one beside it (a splitter's lane can lie over a chunk's edge).
+func _rec_near(c: Vector2i, unit: int) -> WorldMirror.Rec:
+	for dy: int in [0, -1, 1]:
+		for dx: int in [0, -1, 1]:
+			var cv = world.chunks.get(c + Vector2i(dx, dy))
+			if cv != null:
+				var r = cv.entities.get(unit)
+				if r != null:
+					return r
+	return null
+
+
+## The bridge's entry for the belt at `pos` in chunk `c` ([x, y, dir, a, b, na, nb, ha, hb, unit 0]), [] none.
+func _raw_entry(c: Vector2i, pos: Vector2i) -> Array:
+	var raw: Array = _raw.get(c, [])
+	if raw.is_empty():
+		return []
+	var l = raw[0]
+	var cs = raw[1]
+	var hs = raw[2]
+	var has_h: bool = hs.size() == cs.size() and not hs.is_empty()
+	for i in range(0, l.size() - 4, 5):
+		if int(l[i]) == pos.x and int(l[i + 1]) == pos.y:
+			var j := (i / 5) * 2
+			return [pos.x, pos.y, int(l[i + 2]), int(l[i + 3]), int(l[i + 4]),
+				int(cs[j]) if j < cs.size() else 1, int(cs[j + 1]) if j + 1 < cs.size() else 1,
+				int(hs[j]) if has_h else 1, int(hs[j + 1]) if has_h else 1, 0]
+	return []
+
+
+## (far_static) A chunk's icons: the bridge's lanes but where the simulation handed lanes over since, those; kept
+## on disk with the chunk's change count (`store`).
+func _compose(c: Vector2i, store := true) -> void:
+	var raw: Array = _raw.get(c, [])
+	var loc: Dictionary = _local.get(c, {})
+	var l = raw[0] if not raw.is_empty() else PackedInt32Array()
+	var counts = raw[1] if not raw.is_empty() else PackedInt32Array()
+	var piles = raw[2] if not raw.is_empty() else PackedInt32Array()
+	if not loc.is_empty():
+		var nl := PackedInt32Array()
+		var nc := PackedInt32Array()
+		var nh := PackedInt32Array()
+		var stacked := false
+		var has_h: bool = piles.size() == counts.size() and not piles.is_empty()
+		for i in range(0, l.size() - 4, 5):
+			if loc.has(Vector2i(int(l[i]), int(l[i + 1]))):
+				continue
+			var j := (i / 5) * 2
+			for k in 5:
+				nl.append(int(l[i + k]))
+			nc.append(int(counts[j]) if j < counts.size() else 1)
+			nc.append(int(counts[j + 1]) if j + 1 < counts.size() else 1)
+			nh.append(int(piles[j]) if has_h else 1)
+			nh.append(int(piles[j + 1]) if has_h else 1)
+			stacked = stacked or (has_h and (int(piles[j]) > 1 or int(piles[j + 1]) > 1))
+		for e: Array in loc.values():
+			if int(e[3]) == 0 and int(e[4]) == 0:
+				continue
+			for k in 5:
+				nl.append(int(e[k]))
+			nc.append(int(e[5]))
+			nc.append(int(e[6]))
+			nh.append(int(e[7]))
+			nh.append(int(e[8]))
+			stacked = stacked or int(e[7]) > 1 or int(e[8]) > 1
+		l = nl
+		counts = nc
+		piles = nh if stacked else PackedInt32Array()
+	_set_chunk(c, l, counts, piles)
+	if store and world != null:
+		var rv := world.chunk_rev(c)
+		if rv != 0:
+			world.far_cache_put(c, [] if l.is_empty() else [rv, PackedInt32Array(l), PackedInt32Array(counts), PackedInt32Array(piles)])
+
+
+## A chunk's lanes to draw (`bfar`'s l, c, h).
+func _set_chunk(c: Vector2i, l, counts, piles) -> void:
 	if l.is_empty():
 		_latest.erase(c)
 	else:
 		_latest[c] = [l, counts, piles]
 	if sync:
 		var use_3d := _want_chunk_3d(c)
-		_make(c, Job.build(l, counts, _belt_height(), piles, null, {}, {}, _lane), use_3d)
+		_make(c, Job.build(l, counts, _belt_height(), piles, null, {}, {}, _lane), use_3d, Job.belt_tiles(l))
 		return
 	_pending[c] = [l, counts, piles]
 
@@ -919,7 +1374,7 @@ func _start() -> void:
 		for c in took:
 			_pending.erase(c)
 	_job = job
-	_task = WorkerThreadPool.add_task(job.run, false, "belt lanes")
+	_task = JobPool.task(job.run, JobPool.NEAR, "belt lanes", job, "lanes")
 
 
 ## A chunk's curved belts into `out` (Job.curves).
@@ -936,7 +1391,7 @@ func _curves_of(c: Vector2i, out: Dictionary) -> void:
 func _finish() -> void:
 	if _task < 0:
 		return
-	WorkerThreadPool.wait_for_task_completion(_task)
+	JobPool.task_finish(_task, "lanes")
 	_task = -1
 	_done.append_array(_job.results)
 	_job = null
@@ -947,7 +1402,7 @@ func _start_icons() -> void:
 	_icon_job = IconJob.new()
 	_icon_job.names = _icons_wanted
 	_icons_wanted = {}
-	_icon_task = WorkerThreadPool.add_task(_icon_job.run, false, "belt lane icons")
+	_icon_task = RtMarks.add_task(_icon_job.run, false, "belt lane icons")
 
 
 func _finish_icons() -> void:
@@ -1008,7 +1463,7 @@ func _apply_some(usec: int) -> void:
 				_pending[r[0]] = _latest[r[0]]
 			continue
 		var tm := Time.get_ticks_usec()
-		_make(r[0], by_item, use_3d)
+		_make(r[0], by_item, use_3d, r[4] if r.size() > 4 else PackedInt64Array())
 		FrameBudget.note_item(&"lanes", Time.get_ticks_usec() - tm)
 		made += 1
 		var spent := Time.get_ticks_usec() - start
@@ -1017,13 +1472,14 @@ func _apply_some(usec: int) -> void:
 			return
 
 
-func _make(c: Vector2i, by_item: Dictionary, use_3d := true) -> void:
+func _make(c: Vector2i, by_item: Dictionary, use_3d := true, belts := PackedInt64Array()) -> void:
 	var had := _chunks.has(c)
 	_drop(c, false)
 	if by_item.is_empty() or (world != null and not world.chunks.has(c)):
 		if had:
 			chunks_ver += 1
 		return
+	_drawn_belts[c] = belts
 	_chunk_3d[c] = use_3d and _models
 	var use_proxy := (not use_3d) and _models and ItemModels.item_geom_lod and ItemModels.lod2_mode == "proxy"
 	var node := Node3D.new()
@@ -1088,6 +1544,7 @@ func icons_in(c: Vector2i) -> int:
 
 func _drop(c: Vector2i, count := true) -> void:
 	_chunk_3d.erase(c)
+	_drawn_belts.erase(c)
 	var node: Node3D = _chunks.get(c)
 	if node != null:
 		FreeLater.node(node)

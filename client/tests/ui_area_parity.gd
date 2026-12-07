@@ -258,6 +258,26 @@ func _planners(hud: Hud, player: Node) -> void:
 		and st.get("entity_filter_mode") == 1 and st.get("tile_selection_mode") == 3,
 		"closing it writes the filters (0-based, as 2.x writes them), blacklist and tile mode: %s" % [st])
 	check(ui.window.side == null, "and takes it out of the window")
+	# U2: Factorio 2.1.25's depleted-drill filter (the mod does it, depleted_drills.lua), greyed under Trees/rocks only.
+	pl.edit(BpString.empty("deconstruction_planner"), {"kind": "slot", "slot": 2})
+	await get_tree().process_frame
+	var dd_box := pw.find_child("DepletedDrillsOnly", true, false) as CheckBox
+	check(dd_box != null and not dd_box.disabled and dd_box.text == "Depleted mining drills only",
+		"U2: the deconstruction planner has Depleted mining drills only")
+	if dd_box != null:
+		dd_box.toggled.emit(true)
+	await get_tree().process_frame
+	pw.close()
+	var dd_st: Dictionary = BpString._plain(BpString.body(BpString.decode(str(sent_one("bp_set").get("s", ""))))["settings"])
+	check(dd_st.get("zenith_depleted_drills") == true, "U2: ticked, the planner's settings carry it (the mod keeps it): %s" % [dd_st])
+	var dd_trees := BpString.empty("deconstruction_planner")
+	BpString.body(dd_trees)["settings"] = {"trees_and_rocks_only": true}
+	pl.edit(dd_trees, {"kind": "slot", "slot": 2})
+	await get_tree().process_frame
+	dd_box = pw.find_child("DepletedDrillsOnly", true, false) as CheckBox
+	check(dd_box != null and dd_box.disabled, "U2: greyed while Trees/rocks only is ticked")
+	pw.close()
+	sent()
 	pl.edit(BpString.empty("upgrade_planner"), {"kind": "slot", "slot": 3})
 	await get_tree().process_frame
 	check(pw._title.text == "Upgrade planner" and _texts(pw).count("From") == 4 and pw.find_child("Mapper15_from", true, false) != null
@@ -317,6 +337,23 @@ func _planners(hud: Hud, player: Node) -> void:
 	pl.held_record = {"deconstruction_planner": {"settings": {"entity_filters": [{"name": "wooden-chest", "index": 0}]}}}
 	check(input.selected_by("decon", area, false).map(func(e): return e.proto_id) == [1], "a whitelist: the chest")
 	check(input.selected_by("decon", area, true).map(func(e): return e.proto_id) == [3], "Shift (cancel): what is marked")
+	# U2: with the depleted-drill filter, only the mining drills the alerts say have nothing left to mine.
+	world.protos.add_entities([[7, "burner-mining-drill", "mining-drill", -1.0, -1.0, 1.0, 1.0, 120, 100, 80, 2, 2]])
+	world._add([75, 7, 15 * 256, 15 * 256, 0])
+	world._add([76, 7, 19 * 256, 15 * 256, 0])
+	world._add([77, 1, 22 * 256 + 128, 15 * 256 + 128, 0])
+	var alerts_was: Array = hud.ui.model.alerts.duplicate(true)
+	hud.ui.model.alerts = [{"kind": "depleted", "count": 1, "entities": [{"position": Vector2(15, 15), "si": 1,
+		"name": "burner-mining-drill", "unit": 75, "subject": ""}]}]
+	var dd_area := Rect2(13, 13, 11, 4)
+	pl.held_record = {"deconstruction_planner": {"settings": {}}}
+	check(input.selected_by("decon", dd_area, false).size() == 3, "without the filter the planner takes both drills and the chest")
+	pl.held_record = {"deconstruction_planner": {"settings": {"zenith_depleted_drills": true}}}
+	check(input.selected_by("decon", dd_area, false).map(func(e): return e.unit) == [75], "U2: the depleted-drill filter: only the drill with nothing to mine")
+	PlannerWindow.depleted_filter = false
+	check(input.selected_by("decon", dd_area, false).size() == 3, "--depleted-drill-filter=off: as before")
+	PlannerWindow.depleted_filter = true
+	hud.ui.model.alerts = alerts_was
 	pl.held_record = {"upgrade_planner": {"settings": {"mappers": [{"from": {"type": "entity", "name": "transport-belt"}, "index": 0}]}}}
 	check(input.selected_by("upgrade", area, false).map(func(e): return e.proto_id) == [3], "an upgrade planner: what it maps")
 	check(input.selected_by("blueprint", area, false).map(func(e): return e.proto_id).has(1)
@@ -356,6 +393,48 @@ func _planners(hud: Hud, player: Node) -> void:
 	input._remember({"do": "build", "item": "wooden-chest", "x": 2.5, "y": 2.5, "d": 0})
 	input.undo()
 	check(sent_one("decon").get("nh") == 1, "undoing a build marks it with nh, so the mod doesn't remember the undo itself")
+	# Factorio 2.0: undoing (or redoing) an action more than a minute old asks first (Settings → Interface →
+	# Show undo/redo confirmation dialogs, on), in Factorio's words with what it was (`hist` n, nm).
+	pl.model.handle({"t": "hist", "h": 41, "what": "tiles", "n": 40, "nm": "concrete"})
+	pl.model.handle({"t": "hist", "h": 41, "what": "tiles", "n": 41, "nm": "concrete"})
+	check(pl.model.history_info.get(41, {}).get("n") == 41, "a drag's entry sent again updates its count")
+	input.remember_mod(41, "tiles")
+	(input._undo.back() as Dictionary)["at"] = Time.get_ticks_msec() - 3 * 60000 - 500
+	sent()
+	input.undo()
+	var uc = pl.undo_confirm
+	check(uc.is_open() and sent_one("undo").is_empty()
+		and uc.question_text() == "Are you sure you want to undo an action from 3 minutes ago?\n\nUndo placement of Concrete (× 41)",
+		"undo of an action 3 minutes old asks first, in Factorio's words: %s" % uc.question_text())
+	input.undo()
+	check(uc.is_open() and sent_one("undo").is_empty(), "Ctrl+Z again while it asks does nothing more")
+	uc.confirm()
+	check(not uc.is_open() and sent_one("undo").get("h") == 41, "Undo undoes it")
+	input.redo()
+	check(sent_one("redo").get("h") == 41 and not uc.is_open(), "redo right after doesn't ask (it was undone just now)")
+	(input._undo.back() as Dictionary)["at"] = Time.get_ticks_msec() - 2 * 60000
+	input.undo()
+	check(uc.is_open(), "an old one asks again")
+	check(pl.escape() and not uc.is_open() and sent_one("undo").is_empty() and int((input._undo.back() as Dictionary).get("h", 0)) == 41,
+		"Esc (as Cancel) closes it, nothing undone")
+	(input._undo.back() as Dictionary)["at"] = Time.get_ticks_msec() - 30000
+	input.undo()
+	check(not uc.is_open() and sent_one("undo").get("h") == 41, "half a minute old: no question")
+	(input._redo.back() as Dictionary)["at"] = Time.get_ticks_msec() - 61000
+	input.redo()
+	check(uc.is_open() and uc.question_text().begins_with("Are you sure you want to redo an action from 1 minute ago?")
+		and uc.question_text().ends_with("Redo placement of Concrete (× 41)"), "redo asks too: %s" % uc.question_text())
+	uc.close()
+	Settings.set_value("interface", "undo_confirm", false)
+	input.redo()
+	check(not uc.is_open() and sent_one("redo").get("h") == 41, "with Show undo/redo confirmation dialogs off, at once")
+	Settings.set_value("interface", "undo_confirm", true)
+	check(UndoConfirm.describe(true, "wire", 1, "red") == "Undo addition of red wire"
+		and UndoConfirm.describe(false, "wire removal", 3, "copper") == "Redo removal of copper wires (× 3)"
+		and UndoConfirm.describe(true, "blueprint", 12, "") == "Undo construction of 12 entities"
+		and UndoConfirm.describe(true, "mine", 1, "wooden-chest") == "Undo deconstruction of Wooden chest"
+		and UndoConfirm.describe(true, "tile removal", 5, "") == "Undo removal of 5 tiles"
+		and UndoConfirm.age_text(3 * 3600 * 1000) == "3 hours", "the undo tooltip's words for wires, entities and tiles")
 	input.hold("blueprint-book", -1)
 	pl.held_record = book
 	BpString.body(pl.held_record)["active_index"] = 0
@@ -732,12 +811,58 @@ func _parity(hud: Hud, player: Node) -> void:
 	check(sent_one("set_inserter").get("f", [])[0] == "copper-plate", "and the chosen item becomes the filter")
 	screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "splitter", "inv": {}, "spl": {"i": "none", "o": "none", "f": ""}})
 	await get_tree().process_frame
-	var input_pri := _find_checkbox(screen, "Input priority")
-	if input_pri != null:
-		input_pri.button_pressed = true
-	check(sent_one("set_splitter").get("i") == "left", "a splitter's input priority: ticking it sends the switch's side")
+	# Factorio 2.1's splitter window: no checkboxes, three-way switches in the middle for "none".
+	check(_find_checkbox(screen, "Input priority") == null, "a splitter's priorities have no checkboxes (Factorio 2.1)")
+	var in_sw = screen.find_child("Priority_i", true, false)
 	var out_sw = screen.find_child("Priority_o", true, false)
-	check(out_sw != null and not out_sw.enabled, "the output side's switch is greyed until Output priority is ticked")
+	check(in_sw != null and out_sw != null and in_sw.state == "none" and out_sw.state == "none" and in_sw.enabled,
+		"both priority switches start in the middle for \"none\" and can be clicked")
+	if in_sw != null and out_sw != null:
+		in_sw.pick(in_sw.click_target("left"))
+		check(sent_one("set_splitter").get("i") == "left", "clicking Left on the input switch sends left")
+		in_sw.pick(in_sw.click_target("right"))
+		check(sent_one("set_splitter").get("i") == "right", "then Right sends right")
+		in_sw.pick(in_sw.click_target("right"))
+		check(sent_one("set_splitter").get("i") == "none" and in_sw.state == "none", "clicking the side it is on goes back to the middle, none")
+		out_sw.pick(out_sw.click_target("right"))
+		check(sent_one("set_splitter").get("o") == "right", "the output switch sends right")
+	screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "splitter", "inv": {}, "spl": {"i": "left", "o": "right", "f": ""}})
+	await get_tree().process_frame
+	in_sw = screen.find_child("Priority_i", true, false)
+	out_sw = screen.find_child("Priority_o", true, false)
+	check(in_sw != null and in_sw.state == "left" and out_sw.state == "right", "the switches show the splitter's sides")
+	# Alt-mode: arrows on the picked halves, the filter icon on the output priority's half.
+	var turns := [[0, Vector2(0, -1), Vector2(-1, 0)], [4, Vector2(1, 0), Vector2(0, -1)],
+		[8, Vector2(0, 1), Vector2(1, 0)], [12, Vector2(-1, 0), Vector2(0, 1)]]
+	var sides := {"left": 1.0, "none": 0.0, "right": -1.0}
+	var spl_ok := true
+	for tn in turns:
+		var dir: int = tn[0]
+		var fwd: Vector2 = tn[1]
+		var lft: Vector2 = tn[2]
+		for inp in sides:
+			for outp in sides:
+				var arrows: Array = AltArrowsScript.splitter_arrows("splitter", Vector2(10, 10), dir, inp, outp)
+				var want: Array = []
+				if inp != "none":
+					want.append(Vector2(10, 10) + lft * 0.5 * float(sides[inp]) - fwd * 0.25)
+				if outp != "none":
+					want.append(Vector2(10, 10) + lft * 0.5 * float(sides[outp]) + fwd * 0.25)
+				if arrows.size() != want.size():
+					spl_ok = false
+					continue
+				for k in arrows.size():
+					if (arrows[k][1] as Vector2).distance_to(want[k]) > 0.001 or (arrows[k][2] as Vector2).distance_to(fwd) > 0.001:
+						spl_ok = false
+				var rec := WorldMirror.Rec.new()
+				rec.dir = dir
+				var code: String = (inp as String).substr(0, 1) + (outp as String).substr(0, 1)
+				if code != "nn":
+					rec.extra["spr"] = code
+				var at := WorldMirror.splitter_icon_centre("splitter", rec, Vector2(10, 10))
+				if at.distance_to(Vector2(10, 10) + lft * 0.5 * float(sides[outp])) > 0.001:
+					spl_ok = false
+	check(spl_ok, "Alt-mode: splitter priority arrows on the picked half (input back, output front) and the filter on the output side, all four turns")
 	screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "container", "inv": {"chest": [["iron-plate", 5]]},
 		"slots": {"chest": [["iron-plate", 5], 0, 0, 0, 0, 0, 0, 0]}, "bar": 8})
 	await get_tree().process_frame
@@ -767,9 +892,16 @@ func _parity(hud: Hud, player: Node) -> void:
 	if lim != null:
 		lim.button_pressed = true
 	check(sent_one("set_stop").get("limit") == 1, "a train stop's limit")
+	# (X1: as the bridge sends it, with the generic cc beside stop.cb: every entity's behaviour is made
+	# when its screen opens. The stop's own modes must show all the same.)
 	screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "stop", "inv": {}, "stop": {"name": "Iron", "limit": -1, "count": 1, "pri": 50,
-		"train": 0, "cb": {"wired": 1, "en": 0, "send": 1, "read": 0, "stopped": 1, "limit": 0, "count": 0, "pri": 0,
-		"stopped_sig": {"type": "virtual", "name": "signal-T"}}}})
+		"train": 0, "named": 1, "cb": {"wired": 1, "en": 0, "send": 1, "read": 0, "stopped": 1, "limit": 0, "count": 0, "pri": 0,
+		"stopped_sig": {"type": "virtual", "name": "signal-T"}}},
+		"cc": {"o": "train_stop", "w": 1, "nets": {"r": 5, "g": 0}, "ln": 0, "f": {"circuit_enable_disable": 0,
+		"circuit_condition": {"comparator": "<", "constant": 0, "ful": 0}, "connect_to_logistic_network": 0,
+		"logistic_condition": {"comparator": "<", "constant": 0, "ful": 0}, "input_networks": {"red": 1, "green": 1},
+		"output_networks": {"red": 1, "green": 0}}},
+		"sig": {"r": [["item", "iron-plate", 4]], "g": [], "ri": 5}})
 	await get_tree().process_frame
 	var dock = screen.circuit_dock
 	var read := _find_checkbox(dock, "Read train contents")
@@ -779,6 +911,29 @@ func _parity(hud: Hud, player: Node) -> void:
 	check(read != null and _find_checkbox(dock, "Send to train").button_pressed and stop_cmd.get("cb", {}).get("read") == 1,
 		"a train stop's circuit settings: in the docked circuit window, they show and send cb")
 	check(_find_slot_tip(dock, "Signal-T") != null or _find_slot_tip(dock, Kit.pretty("signal-T")) != null, "and the stopped train's signal")
+	check(dock.logistic_button.visible, "the stop's logistic connection still comes from its cc")
+	# P2: each section's R / G choose its wires (2.1.7's input_networks / output_networks).
+	var stop_in := dock.find_child("WiresInput", true, false) as BoxContainer
+	var stop_out := dock.find_child("WiresOutput", true, false) as BoxContainer
+	var in_r: CheckBox = stop_in.find_child("NetR", false, false) as CheckBox if stop_in != null else null
+	var in_g: CheckBox = stop_in.find_child("NetG", false, false) as CheckBox if stop_in != null else null
+	var out_g: CheckBox = stop_out.find_child("NetG", false, false) as CheckBox if stop_out != null else null
+	check(in_r != null and in_r.button_pressed and not in_r.disabled and in_g != null and in_g.button_pressed and out_g != null
+		and not out_g.button_pressed and not _texts(dock).has("Input Networks"),
+		"a stop's Input reads both wires and its Output sends to the red one only, as cc says (no plain rows for them)")
+	check(in_r != null and in_r.tooltip_text == "Toggle red network filter" and in_g.tooltip_text == "Green network not connected",
+		"Factorio's tooltips: the red wire toggles, the green one isn't connected: %s / %s" % [in_r.tooltip_text if in_r else "", in_g.tooltip_text if in_g else ""])
+	if in_g != null:
+		in_g.button_pressed = false
+	var wires_of := func(f: Dictionary) -> Array:
+		var w: Dictionary = f.get("input_networks") if f.size() == 1 and f.get("input_networks") is Dictionary else {}
+		return [int(w.get("red", -1)), int(w.get("green", -1))]
+	var nets_f: Dictionary = sent_one("set_cc").get("f", {})
+	check(wires_of.call(nets_f) == [1, 0], "unticking G sends the Input's wires as set_cc: %s" % [nets_f])
+	if in_r != null:
+		in_r.button_pressed = false
+	nets_f = sent_one("set_cc").get("f", {})
+	check(wires_of.call(nets_f) == [0, 0], "a second click before the bridge answers keeps the first: %s" % [nets_f])
 	check(dock.is_open("circuit") and dock.circuit_button.visible and dock.circuit_button.button_pressed,
 		"a wired stop opens its circuit window, its title bar button lit")
 	dock.circuit_button.button_pressed = false
@@ -787,7 +942,9 @@ func _parity(hud: Hud, player: Node) -> void:
 	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "tr": {"id": 1, "state": "wait_station", "manual": false,
 		"station": "", "dest": "", "sched": {"current": 1, "records": [{"station": "Iron", "wait_conditions": [{"type": "time", "compare_type": "or", "ticks": 600}]}]}}})
 	await get_tree().process_frame
-	check(_texts(screen).has("Iron") and _texts(screen).has("seconds passed"), "a train's schedule shows its stops and waits, in Factorio's words")
+	# (S8: Factorio's "10 s" button opening the slider, then "passed"; typed seconds with --wait-slider=off.)
+	var waits_shown: bool = (_find_button(screen, "10 s") != null and _texts(screen).has("passed")) if ScheduleDialogs.slider else _texts(screen).has("seconds passed")
+	check(_texts(screen).has("Iron") and waits_shown, "a train's schedule shows its stops and waits, in Factorio's words")
 	var go := screen.find_child("Go1", true, false) as Button
 	if go != null:
 		go.pressed.emit()
@@ -801,7 +958,8 @@ func _parity(hud: Hud, player: Node) -> void:
 			"interrupts": [{"name": "Refuel", "conditions": [{"type": "fuel_item_count_any", "compare_type": "and"}],
 				"targets": [{"station": "Copper", "wait_conditions": []}], "inside_interrupt": false}]}}})
 	await get_tree().process_frame
-	check(_texts(screen).has("Cargo") and _texts(screen).has("seconds of inactivity") and _find_button(screen, "OR") != null,
+	var inactivity_shown: bool = (_find_button(screen, "5 s") != null and _texts(screen).has("of inactivity")) if ScheduleDialogs.slider else _texts(screen).has("seconds of inactivity")
+	check(_texts(screen).has("Cargo") and inactivity_shown and _find_button(screen, "OR") != null,
 		"wait conditions show their words and the AND/OR button")
 	check(_texts(screen).has("Refuel") and not _texts(screen).has("Fuel (any)"), "interrupts start folded to their name")
 	var fold := screen.find_child("Fold1", true, false) as Button
@@ -827,20 +985,14 @@ func _parity(hud: Hud, player: Node) -> void:
 	check(sent_one("train_temp").get("station") == "Copper", "Ctrl+click on a station in + Add station sends a temporary stop")
 	if add_station != null:
 		add_station.get_meta("pick").call(1, false)
-	var added: Array = sent_one("set_schedule").get("records", [])
-	check(added.size() == 2 and added[1].get("station") == "Iron", "a plain click adds the station to the schedule")
-	var interrupt_field: LineEdit = null
-	for e in screen.find_children("*", "LineEdit", true, false):
-		if (e as LineEdit).placeholder_text == "Name":
-			interrupt_field = e
-	if interrupt_field != null:
-		interrupt_field.text_submitted.emit("Depot")
-	var ints: Array = sent_one("set_interrupts").get("interrupts", [])
-	check(ints.size() == 2 and ints[1]["name"] == "Depot", "a new interrupt is added by name")
-	sent()
-	if interrupt_field != null and ints.size() == 2:
-		interrupt_field.text_submitted.emit(str(ints[0]["name"]))
-	check(sent_one("set_interrupts").is_empty(), "an interrupt name already in use is refused (Factorio: Interrupt names must be unique)")
+	if ScheduleDialogs.picker:
+		# (S3: the train's own schedule adds through the bridge, with the new record's 30 s wait.)
+		var add_cmd := sent_one("train_add_stop")
+		check(add_cmd.get("station") == "Iron" and add_cmd.get("waits", [{}])[0].get("ticks") == 1800, "a plain click adds the station to the schedule: %s" % [add_cmd])
+	else:
+		var added: Array = sent_one("set_schedule").get("records", [])
+		check(added.size() == 2 and added[1].get("station") == "Iron", "a plain click adds the station to the schedule")
+	await _interrupts(screen, ui, player)
 	# Removing a station before the one the train is heading for keeps it heading for that stop.
 	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "tr": {"id": 1, "state": "on_the_path", "manual": 0,
 		"station": "", "dest": "Iron", "speed": 0, "stops": ["Copper", "Iron"], "sched": {"current": 2, "group": "", "records": [
@@ -854,6 +1006,11 @@ func _parity(hud: Hud, player: Node) -> void:
 	check(removed.size() == 2 and removed[0].get("t") == "set_schedule" and removed[0].get("records", [1, 2]).size() == 1
 		and removed[1].get("t") == "train_go" and removed[1].get("i") == 1,
 		"removing a station before the current one sends the train to the same stop at its new place: %s" % [removed])
+	check(ui.open_locomotive_train() == 1, "O3: the open locomotive's train is the one whose path the map draws: %d" % ui.open_locomotive_train())
+	await _train_dialogs(screen, ui)
+	await _wait_progress(screen)
+	# The overview's lists as before (`--trains-overview=old`: All and the stations); Factorio's lists below.
+	Switches.set_test_args(PackedStringArray(["--trains-overview=old"]))
 	ui.trains_window.open(true)  # the side menu's Trains button
 	check(sent_one("trains_list").get("t") == "trains_list" and ui.trains_window.is_open(),
 		"the train overview opens and asks for the trains at once (it showed none for 3 s)")
@@ -867,6 +1024,13 @@ func _parity(hud: Hud, player: Node) -> void:
 		ui.trains_window.state_text({"state": "no_path", "stop": "Iron"}), ui.trains_window.state_text({"state": "destination_full", "stop": "Iron"})]
 	check(texts == ["Manually driving", "Manually stopped", "No path to Iron", "Destination full Iron"],
 		"the card's state in Factorio's words (gui-train-state): %s" % [texts])
+	var heading_texts := [ui.trains_window.state_text({"state": "on_the_path", "stop": "Iron", "dist": 123}),
+		ui.trains_window.state_text({"state": "wait_signal", "stop": "Iron", "dist": 40}),
+		ui.trains_window.state_text({"state": "on_the_path", "stop": "Iron", "dist": 123}, true),
+		ui.trains_window.state_text({"state": "arrive_station", "stop": "Iron", "dist": -1})]
+	check(heading_texts[0] == "Heading to Iron [123m]" and heading_texts[1] == "Heading to Iron [40m]"
+		and heading_texts[2] == "Heading to Iron [color=34,181,255][123m][/color]" and heading_texts[3] == "Heading to Iron",
+		"S6: Heading to X [N m] (core.cfg's heading-to, N in the remark colour), a train at a signal heading there too: %s" % [heading_texts])
 	var view: Node = row2.find_child("View", true, false) if row2 != null else null
 	check(view != null and view.unit == 710 and _find_button(row2, "Manual") == null and _find_button(row2, "Automatic") == null,
 		"a card shows a live view of the train from above (its locomotive), and no automatic / manual switch (Factorio's has none)")
@@ -949,6 +1113,17 @@ func _parity(hud: Hud, player: Node) -> void:
 	tw._unhandled_key_input(ctrl_f)
 	check(tw._search_box.visible, "Ctrl+F opens the overview's search, as its button says")
 	tw.toggle_search()
+	# S6: trl's 14th field, the tiles left, on the card.
+	tw.filter = ""
+	m.handle({"t": "trl", "part": 1, "parts": 1, "l": [[3, "on_the_path", 0, "Iron", "", 2, 720, 0, 0, 1, 50, [], [], 120]]})
+	await get_tree().process_frame
+	var heading_card: Node = tw.find_child("Train3", true, false)
+	var heading_state = heading_card.find_child("State", true, false) if heading_card != null else null
+	check(int(m.trains_overview[0].get("dist", -2)) == 120 and heading_state is RichTextLabel
+		and (heading_state as RichTextLabel).get_parsed_text() == "Heading to Iron [120m]",
+		"S6: the overview's card says how far the train still has to go: %s" % [(heading_state as RichTextLabel).get_parsed_text() if heading_state is RichTextLabel else heading_state])
+	Switches.reset_cache()
+	await _trains_overview_lists(ui, m)
 	ui.trains_window.open(false)
 	await _logic_windows(screen, ui)
 	await _logic2_windows(screen, ui)
@@ -971,6 +1146,185 @@ func _parity(hud: Hud, player: Node) -> void:
 	await _input_rules(hud, player, screen)
 	screen.close()
 	ui.close_all()
+
+
+## TRAIN-GAPS S3, S4, S7, S8 (schedule_dialogs.gd): Factorio's station picker ("Add station", "Change
+## station", "Add temporary station") with its order, search, typed name and the stops' accessibility;
+## red stations; the time slider; Shift / Ctrl clicks on the map and on the locomotive's camera.
+func _train_dialogs(screen: MachineScreen, ui) -> void:
+	var m = ui.model
+	var tr := {"id": 1, "state": "on_the_path", "manual": 0, "station": "", "dest": "iron 9", "speed": 0, "pos": [2560, 2560],
+		"stops": ["iron 10", "Copper", "[item=coal] Coal", "iron 9"], "sx": ["Nowhere"], "sd": {"Copper": [2, 2]},
+		"sched": {"current": 1, "group": "", "records": [
+			{"station": "iron 9", "wait_conditions": [{"type": "time", "compare_type": "or", "ticks": 600}]},
+			{"station": "Nowhere", "wait_conditions": [{"type": "inactivity", "compare_type": "or", "ticks": 300}]},
+			{"station": "Copper", "wait_conditions": []}], "interrupts": []}}
+	var show := func() -> void:
+		screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "tr": tr.duplicate(true)})
+	show.call()
+	await get_tree().process_frame
+	sent()
+	if not ScheduleDialogs.picker:
+		return
+	# S7: the bridge's sx / sd make a record's name red, with Factorio's words.
+	var missing := screen.find_child("Station2", true, false) as Control
+	var all_off := screen.find_child("Station3", true, false) as Control
+	var fine := screen.find_child("Station1", true, false) as Control
+	check(missing != null and missing.get_meta("ink", Color.BLACK) == ScheduleDialogs.STOP_RED and missing.tooltip_text == "No stops with this name exist."
+		and all_off != null and all_off.get_meta("ink", Color.BLACK) == ScheduleDialogs.STOP_RED and all_off.tooltip_text == "Both stops are disabled."
+		and fine != null and not fine.has_meta("ink") and fine.tooltip_text == "Change station",
+		"S7: a station no stop has is red ('No stops with this name exist.'), one whose stops are all disabled too ('Both stops are disabled.')")
+	# S3: "+ Add station" opens Factorio's window, which asks which stops the train can get to.
+	var add := screen.find_child("AddStation", true, false) as Button
+	if add != null:
+		add.pressed.emit()
+	var pop := screen.get_node_or_null("StationPicker") as Control
+	check(pop != null and pop.get_meta("title") == "Add station" and int(sent_one("train_access").get("u", 0)) == 900,
+		"S3: + Add station opens the Add station window, and asks the bridge for the stops' accessibility (train_access)")
+	var list: Node = pop.find_child("StationList", true, false) if pop != null else null
+	var rows := func() -> Array:
+		return list.get_children().filter(func(b): return not b.is_queued_for_deletion()).map(func(b): return b.get_meta("stop")) if list != null else []
+	check(rows.call() == ["[item=coal] Coal", "Copper", "iron 9", "iron 10"], "S3: the stops in Factorio's natural, case-insensitive order: %s" % [rows.call()])
+	m.handle({"t": "tra", "u": 900, "l": [["Copper", 0, 2], ["iron 10", 1, 3]]})
+	var row_of := func(n: String) -> Button:
+		for b in (list.get_children() if list != null else []):
+			if str(b.get_meta("stop", "")) == n and not b.is_queued_for_deletion():
+				return b
+		return null
+	var copper: Button = row_of.call("Copper")
+	var iron10: Button = row_of.call("iron 10")
+	var iron9: Button = row_of.call("iron 9")
+	check(copper != null and copper.get_theme_color("font_color") == ScheduleDialogs.INACCESSIBLE
+		and copper.tooltip_text == "Both stops are inaccessible from current position.\nBoth stops are disabled."
+		and iron10 != null and iron10.get_theme_color("font_color") == ScheduleDialogs.PARTLY and iron10.tooltip_text == "Only 1 out of 3 stops is accessible."
+		and iron9 != null and iron9.tooltip_text == "",
+		"S3: the answer (tra) turns a stop the train can't get to red, one only partly blue, in Factorio's words")
+	var field := pop.find_child("StationField", true, false) as LineEdit if pop != null else null
+	if field != null:
+		field.text = "IRON"
+		field.text_changed.emit("IRON")
+	check(rows.call() == ["iron 9", "iron 10"], "S3: typing filters the list: %s" % [rows.call()])
+	if field != null:
+		field.text = "Gold"
+		field.text_changed.emit("Gold")
+	check(field != null and field.tooltip_text == "No stops with this name exist." and rows.call().is_empty(),
+		"S3: a typed name no stop has says 'No stops with this name exist.'")
+	if field != null:
+		field.text_submitted.emit("Gold")
+	var typed := sent_one("train_add_stop")
+	check(typed.get("station") == "Gold" and typed.get("waits", [{}])[0].get("ticks") == 1800 and (pop == null or pop.is_queued_for_deletion()),
+		"S3: Enter adds the typed name (with the new record's wait) and closes the window: %s" % [typed])
+	await get_tree().process_frame
+	if add != null:
+		add.pressed.emit()
+	pop = screen.get_node_or_null("StationPicker") as Control
+	if pop != null:
+		pop.get_meta("pick").call("Copper", true)
+	check(sent_one("train_temp").get("station") == "Copper", "S3: Ctrl+click on a stop in Add station inserts it as a temporary stop")
+	await get_tree().process_frame
+	# Ctrl held on "+ Add station" opens "Add temporary station".
+	var ctrl_down := InputEventKey.new()
+	ctrl_down.keycode = KEY_CTRL
+	ctrl_down.pressed = true
+	Input.parse_input_event(ctrl_down)
+	Input.flush_buffered_events()
+	if add != null:
+		add.pressed.emit()
+	var ctrl_up := ctrl_down.duplicate() as InputEventKey
+	ctrl_up.pressed = false
+	Input.parse_input_event(ctrl_up)
+	Input.flush_buffered_events()
+	pop = screen.get_node_or_null("StationPicker") as Control
+	var temp_title := str(pop.get_meta("title", "")) if pop != null else ""
+	if pop != null:
+		pop.get_meta("pick").call("iron 9", false)
+	check(temp_title == "Add temporary station" and sent_one("train_temp").get("station") == "iron 9",
+		"S3: Ctrl+click on + Add station opens Add temporary station, whose pick is a temporary stop: %s" % temp_title)
+	await get_tree().process_frame
+	# S3: a record's station opens "Change station"; the bridge changes it, keeping its waits.
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	if fine != null:
+		fine.gui_input.emit(click)
+	pop = screen.get_node_or_null("StationPicker") as Control
+	var change_field := pop.find_child("StationField", true, false) as LineEdit if pop != null else null
+	check(pop != null and pop.get_meta("title") == "Change station" and change_field != null and change_field.text == "iron 9",
+		"S3: clicking a record's station opens Change station with its name")
+	screen._rebuild_now()
+	await get_tree().process_frame
+	check(pop != null and screen.get_node_or_null("StationPicker") == pop and not pop.is_queued_for_deletion(), "the window stays open as the train's window refreshes")
+	if pop != null:
+		pop.get_meta("pick").call("Copper", false)
+	var change := sent_one("train_station")
+	check(change.get("i") == 1 and change.get("station") == "Copper" and int(change.get("u", 0)) == 900, "S3: picking sends train_station for that record: %s" % [change])
+	await get_tree().process_frame
+	# S8: the time button opens the slider; a drag sets it on release, a typed number past its end is kept.
+	var wait_button := _find_button(screen, "10 s")
+	if wait_button != null:
+		wait_button.pressed.emit()
+	var tp := screen.get_node_or_null("WaitTimePopup") as Control
+	var slider := tp.find_child("WaitSlider", true, false) as HSlider if tp != null else null
+	var secs := tp.find_child("WaitSeconds", true, false) as LineEdit if tp != null else null
+	check(slider != null and secs != null and slider.value == 10 and slider.max_value == ScheduleDialogs.SLIDER_MAX and secs.text == "10",
+		"S8: the time wait's button opens a slider and the seconds")
+	if slider != null:
+		slider.value = 45
+		slider.drag_ended.emit(true)
+	var dragged := sent_one("set_schedule")
+	check(secs != null and secs.text == "45" and dragged.get("records", [{}])[0].get("wait_conditions", [{}])[0].get("ticks") == 2700,
+		"S8: dragging the slider shows and sets the seconds: %s" % [dragged.get("records", [{}])[0]])
+	if secs != null:
+		secs.text = "900"
+		secs.text_submitted.emit("900")
+	var typed_wait := sent_one("set_schedule")
+	check(typed_wait.get("records", [{}])[0].get("wait_conditions", [{}])[0].get("ticks") == 54000 and slider != null and slider.value == ScheduleDialogs.SLIDER_MAX
+		and tp.is_queued_for_deletion(), "S8: a typed 900 s is kept past the slider's end, and Enter closes it")
+	await get_tree().process_frame
+	# S4: Shift / Ctrl+left click on the map with the locomotive's window open.
+	var shift_click := click.duplicate() as InputEventMouseButton
+	shift_click.shift_pressed = true
+	var ctrl_click := click.duplicate() as InputEventMouseButton
+	ctrl_click.ctrl_pressed = true
+	var ping_click := ctrl_click.duplicate() as InputEventMouseButton
+	ping_click.alt_pressed = true
+	var on_map: Callable = ui.map_view.schedule_click
+	check(on_map.is_valid() and bool(on_map.call(shift_click, Vector2(12.5, -3.25), 2.0)), "S4: Shift+click on the map with a locomotive open is taken")
+	var add_at := sent_one("train_add_stop")
+	check(add_at.get("x") == 3200 and add_at.get("y") == -832 and add_at.get("r") == 512 and add_at.get("waits", [{}])[0].get("ticks") == 1800,
+		"S4: ... and asks the bridge to add the stop there: %s" % [add_at])
+	var temp_rail: Array = sent_one("train_temp").get("rail", []) if bool(on_map.call(ctrl_click, Vector2(12.5, -3.25), 2.0)) else []
+	check(temp_rail.map(func(v): return int(v)) == [3200, -832],
+		"S4: Ctrl+click asks for a temporary stop there (train_temp with r)")
+	check(not bool(on_map.call(click, Vector2(1, 1), 2.0)) and not bool(on_map.call(ping_click, Vector2(1, 1), 2.0)) and sent().is_empty(),
+		"S4: a plain click and Ctrl+Alt (Factorio's ping) are left to the map")
+	# The locomotive's camera: the ground under the click.
+	var holder := screen.find_child("TrainCamera", true, false) as SubViewportContainer
+	var cam = screen.get_meta("train_camera") if screen.has_meta("train_camera") else null
+	var ground = ScheduleDialogs.camera_ground(holder, cam as Camera3D, holder.size / 2.0) if holder != null else null
+	check(ground is Vector2 and (ground as Vector2).distance_to(Vector2(10, 10)) < 0.5,
+		"S4: the middle of the train's camera is the ground under the train: %s" % [ground])
+	if holder != null:
+		var cam_click := shift_click.duplicate() as InputEventMouseButton
+		cam_click.position = holder.size / 2.0
+		holder.gui_input.emit(cam_click)
+	var cam_add := sent_one("train_add_stop")
+	check(absi(int(cam_add.get("x", 0)) - 2560) < 128 and absi(int(cam_add.get("y", 0)) - 2560) < 128, "S4: Shift+click on the camera adds the stop there: %s" % [cam_add])
+	# The switches: the drop-down again, typed seconds.
+	ScheduleDialogs.picker = false
+	ScheduleDialogs.slider = false
+	screen._rebuild_now()
+	await get_tree().process_frame
+	var off_station := screen.find_child("Station2", true, false) as Control
+	check(screen.find_child("AddStation", true, false) is MenuButton and _texts(screen).has("seconds passed")
+		and off_station != null and not off_station.has_meta("ink"),
+		"--station-picker=off / --wait-slider=off: the drop-down and typed seconds, no red")
+	ScheduleDialogs.picker = true
+	ScheduleDialogs.slider = true
+	screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "stop", "inv": {}, "stop": {"name": "Iron", "limit": -1, "count": 1}})
+	await get_tree().process_frame
+	check(not bool(on_map.call(shift_click, Vector2(1, 1), 2.0)), "S4: with a train stop's window open, Shift+click is the map's again")
+	sent()
 
 
 ## Slot rules recorded from Factorio 2.1.23 itself (tools/ui_reference/f3d-ui-capture/rules.lua:
@@ -2011,11 +2365,172 @@ func _decider_live_cases() -> void:
 
 
 const ItemPicker := preload("res://scripts/ui/factorio/item_picker.gd")
+const UndoConfirm := preload("res://scripts/ui/factorio/undo_confirm.gd")
+const PlannerWindow := preload("res://scripts/ui/factorio/planner_window.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
 
 
 ## The signal chooser lists the game's whole virtual-signal set in its order (base game: 149 in the Signals tab; tools/live circdiff
 ## compares the list with `prototypes.virtual_signal`), each subgroup starting a row, and leaves the hidden items out.
+## S1 and S2: the force's interrupts in Factorio's "Add interrupt" dialog, renaming one, and the
+## wildcard signals in an interrupt's choosers and its typed target stop (and nowhere else).
+func _interrupts(screen: MachineScreen, ui, player: Node) -> void:
+	player.cursor_item = ""
+	get_viewport().gui_release_focus()
+	var refuel := {"name": "Refuel", "conditions": [{"type": "item_count", "compare_type": "and",
+		"condition": {"first_signal": {"type": "item", "name": "copper-plate"}, "comparator": ">", "constant": 0}}],
+		"targets": [{"station": "Copper", "wait_conditions": []}], "inside_interrupt": false}
+	var train_msg := func(ints: Array, names: Array) -> Dictionary:
+		return {"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "tr": {"id": 1, "state": "on_the_path", "manual": 0,
+			"station": "", "dest": "Iron", "speed": 0, "stops": ["Copper", "Iron"], "ints": names, "sched": {"current": 1, "group": "",
+			"records": [{"station": "Iron", "wait_conditions": [{"type": "item_count", "compare_type": "and",
+				"condition": {"first_signal": {"type": "item", "name": "iron-plate"}, "comparator": ">", "constant": 100}}]}],
+			"interrupts": ints}}}
+	ScheduleEditor.open_interrupts.clear()
+	screen.handle(train_msg.call([refuel], ["Depot", "Refuel"]))
+	await get_tree().process_frame
+	sent()
+	(screen.find_child("AddInterrupt", true, false) as Button).pressed.emit()
+	var dialog := screen.get_node_or_null("InterruptDialog")
+	var rows: Node = dialog.find_child("Interrupts", true, false) if dialog != null else null
+	var picks: Array = rows.get_children() if rows != null else []
+	var listed := picks.map(func(b: Node) -> String: return str(b.get_meta("interrupt", "")))
+	var greyed := picks.filter(func(b: Node) -> bool: return b is Button and (b as Button).disabled)
+	check(listed == ["Depot", "Refuel"] and greyed.size() == 1 and str(greyed[0].get_meta("interrupt")) == "Refuel"
+		and (greyed[0] as Button).tooltip_text == "This interrupt is already present in the schedule.",
+		"S2: + Add interrupt lists the force's interrupts, the schedule's own greyed: %s" % [listed])
+	var field := dialog.find_child("InterruptNameField", true, false) as LineEdit if dialog != null else null
+	var problem := dialog.find_child("InterruptProblem", true, false) as Label if dialog != null else null
+	var words: Array = []
+	if field != null:
+		for typed in ["Refuel", "", "x".repeat(201)]:
+			field.text_submitted.emit(typed)
+			words.append(problem.text if problem.visible else "")
+	check(sent().is_empty() and words == ["This interrupt is already present in the schedule.", "Interrupt name cannot be empty.",
+		"Interrupt name is too long."], "one already in the schedule, an empty and a too long name are refused in Factorio's words: %s" % [words])
+	if field != null:
+		field.text = "dep"
+		field.text_changed.emit("dep")
+	picks = rows.get_children().filter(func(b: Node) -> bool: return not b.is_queued_for_deletion()) if rows != null else []
+	check(picks.size() == 1 and str(picks[0].get_meta("interrupt", "")) == "Depot", "typing filters the list")
+	if picks.size() == 1:
+		(picks[0] as Button).pressed.emit()
+	var ints: Array = sent_one("set_interrupts").get("interrupts", [])
+	check(ints.size() == 2 and ints[1] == {"name": "Depot", "conditions": [], "targets": [], "inside_interrupt": false}
+		and screen.get_node_or_null("InterruptDialog") == null,
+		"a click adds the force's interrupt by its name (the bridge brings its conditions and targets) and closes the dialog: %s" % [ints])
+	screen.handle(train_msg.call([], []))
+	await get_tree().process_frame
+	(screen.find_child("AddInterrupt", true, false) as Button).pressed.emit()
+	dialog = screen.get_node_or_null("InterruptDialog")
+	check(dialog != null and _texts(dialog).has("No interrupts found."), "with none it says No interrupts found.")
+	field = dialog.find_child("InterruptNameField", true, false) as LineEdit if dialog != null else null
+	if field != null:
+		field.text_submitted.emit("Mine")
+	check(sent_one("set_interrupts").get("interrupts", []) == [{"name": "Mine", "conditions": [], "targets": [], "inside_interrupt": false}],
+		"a new name makes a new interrupt")
+	# Renaming: the pencil after the name, refused for a name the force uses.
+	screen.handle(train_msg.call([refuel], ["Depot", "Refuel"]))
+	await get_tree().process_frame
+	sent()
+	var pencil := screen.find_child("RenameInterrupt1", true, false) as Button
+	if pencil != null:
+		pencil.pressed.emit()
+	var rename := screen.find_child("InterruptRename1", true, false) as LineEdit
+	check(rename != null and rename.visible and rename.text == "Refuel", "the pencil opens the interrupt's name to edit")
+	if rename != null:
+		rename.text_submitted.emit("Depot")
+	check(sent().is_empty() and rename != null and rename.tooltip_text == "Interrupt names must be unique.",
+		"a rename to a name the force uses is refused: Interrupt names must be unique.")
+	if rename != null:
+		rename.text_submitted.emit("Refuel 2")
+	var rn := sent_one("rename_interrupt")
+	check(rn.get("u") == 900 and rn.get("old") == "Refuel" and rn.get("new") == "Refuel 2", "rename_interrupt renames it for every train: %s" % [rn])
+	# S1: the wildcards in an interrupt's choosers, not in the schedule's own.
+	ScheduleEditor.open_interrupts.clear()
+	ScheduleEditor.open_interrupts["Refuel"] = true
+	get_viewport().gui_release_focus()
+	screen.handle(train_msg.call([refuel], ["Refuel"]))
+	await get_tree().process_frame
+	sent()
+	var kinds_of := func(item: String) -> Array:
+		var slot := _slot_with(screen, item)
+		if slot == null:
+			return []
+		slot.clicked.emit(MOUSE_BUTTON_LEFT, false)
+		return ui.picker._kinds.duplicate() if ui.picker.is_open() else []
+	var record_kinds: Array = kinds_of.call("iron-plate")
+	ui.picker.close()
+	var interrupt_kinds: Array = kinds_of.call("copper-plate")
+	check(record_kinds == ["item"] and interrupt_kinds == ["item", "parameter:item"] and ui.picker._title.text == "Select an item",
+		"S1: an interrupt's cargo condition offers the Item parameter, the schedule's own doesn't: %s %s" % [record_kinds, interrupt_kinds])
+	ui.picker._search.text = "parameter"
+	ui.picker._search.text_changed.emit("parameter")
+	var wild := _slot_with(ui.picker, "signal-item-parameter")
+	check(wild != null and _slot_with(ui.picker, "signal-fuel-parameter") == null and wild.tip_title == "Item parameter",
+		"the chooser shows it as Factorio names it")
+	if wild != null:
+		wild.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	ints = sent_one("set_interrupts").get("interrupts", [])
+	var first: Variant = ints[0]["conditions"][0]["condition"].get("first_signal") if ints.size() == 1 else null
+	check(first == {"type": "virtual", "name": "signal-item-parameter"}, "picking it sends the wildcard as the game stores it: %s" % [first])
+	check(ScheduleEditor.signal_kinds("fluid_count", {"wildcards": true}) == ["fluid", "parameter:fluid"]
+		and ScheduleEditor.signal_kinds("fuel_item_count_any", {"wildcards": true}) == ["item", "parameter:fuel"]
+		and ScheduleEditor.signal_kinds("circuit", {"wildcards": true}) == ["item", "fluid", "virtual", "parameters"]
+		and ScheduleEditor.signal_kinds("circuit", {}) == ["item", "fluid", "virtual"], "fluid, fuel and circuit conditions take theirs")
+	# A target stop typed with a wildcard's icon, as Factorio's station dialog takes a name.
+	var tfield := screen.find_child("InterruptStationName", true, false) as LineEdit
+	var icon := screen.find_child("InterruptStationIcon", true, false) as Button
+	if icon != null:
+		icon.pressed.emit()
+	check(ui.picker.is_open() and ui.picker._kinds.has("parameters") and ui.picker._kinds.has("item"), "the icon button opens the chooser with the wildcards")
+	ui.picker.close()
+	if tfield != null and icon != null:
+		icon.get_meta("put").call("virtual", "signal-item-parameter")
+		tfield.insert_text_at_caret(" Unload")
+		tfield.text_submitted.emit(tfield.text)
+	ints = sent_one("set_interrupts").get("interrupts", [])
+	var targets: Array = ints[0].get("targets", []) if ints.size() == 1 else []
+	check(targets.size() == 2 and targets[1].get("station") == "[virtual-signal=signal-item-parameter] Unload"
+		and targets[1].get("wait_conditions", [{}])[0].get("type") == "time", "a typed target stop with the wildcard's icon: %s" % [targets])
+	var ikind := ScheduleEditor.interrupt_kind(ScheduleEditor.train_kind(["Iron"]), {"targets": [{"station": "[virtual-signal=signal-item-parameter] Unload"}]})
+	var platform := ScheduleEditor.interrupt_kind({"unload": true, "stops": ["nauvis"]}, {})
+	check(ikind.get("wildcards") == true and ikind["stops"] == ["Iron", "[virtual-signal=signal-item-parameter] Unload"]
+		and not platform.has("wildcards"), "its station conditions can name the wildcard stops; a platform's interrupts take no wildcards")
+	# The switches: --interrupt-params=off and --interrupt-list=off.
+	ScheduleEditor.wildcards = false
+	var off_kinds := ScheduleEditor.signal_kinds("item_count", ScheduleEditor.interrupt_kind(ScheduleEditor.train_kind([]), {}))
+	ScheduleEditor.wildcards = true
+	ScheduleEditor.shared_list = false
+	screen._rebuild_now()
+	await get_tree().process_frame
+	var old_ok := screen.find_child("RenameInterrupt1", true, false) == null
+	(screen.find_child("AddInterrupt", true, false) as Button).pressed.emit()
+	ScheduleEditor.shared_list = true
+	var inline: LineEdit = null
+	for e in screen.find_children("*", "LineEdit", true, false):
+		if (e as LineEdit).placeholder_text == "Name" and (e as LineEdit).visible:
+			inline = e
+	get_viewport().gui_release_focus()
+	check(off_kinds == ["item"] and old_ok and inline != null and screen.get_node_or_null("InterruptDialog") == null,
+		"--interrupt-params=off offers no wildcards; --interrupt-list=off asks for a new name in the list, no dialog, no rename")
+	ScheduleEditor.open_interrupts.clear()
+	screen._rebuild_now()
+	await get_tree().process_frame
+	sent()
+
+
+## The first Slot showing `item` under a node.
+func _slot_with(node: Node, item: String) -> Slot:
+	for child in node.get_children():
+		if child is Slot and (child as Slot).item == item and not child.is_queued_for_deletion():
+			return child
+		var found := _slot_with(child, item)
+		if found != null:
+			return found
+	return null
+
+
 func _picker_signals() -> void:
 	var names: Array = []
 	for group in ItemPicker.VIRTUAL_GROUPS:
@@ -2050,6 +2565,21 @@ func _picker_signals() -> void:
 				n += 1
 		counts.append(n)
 	check(counts == [146, 147, 148], "constant combinators take no Each / Anything / Everything, arithmetic operands Each only: %s" % [counts])
+	# S1: the wildcards only where a kind asks for them (an interrupt's conditions), in a row of their own.
+	picker.choose(["item", "parameter:item"], func(_t: String, _n: String) -> void: pass)
+	var with_wild: Array = []
+	for slot in picker._grid.get_children():
+		if slot is Slot:
+			with_wild.append(slot.item)
+	var title_wild: String = picker._title.text
+	var own_row: bool = picker._grid.get_child(Kit.COLUMNS) is Slot and (picker._grid.get_child(Kit.COLUMNS) as Slot).item == "signal-item-parameter"
+	picker.choose(["item", "fluid", "virtual", "parameters"], func(_t: String, _n: String) -> void: pass)
+	var all_wild := 0
+	for slot in picker._grid.get_children():
+		if slot is Slot and ItemPicker.PARAMETERS.has(slot.item):
+			all_wild += 1
+	check(with_wild == ["copper-plate", "iron-plate", "signal-item-parameter"] and title_wild == "Select an item" and all_wild == 4 and own_row,
+		"S1: a cargo condition's chooser adds the Item parameter in a row of its own, a circuit's all four: %s %d" % [with_wild, all_wild])
 	var got := []
 	var box := EntityPanels.number_box(0, func(v: int) -> void: got.append(v))
 	add_child(box)
@@ -2089,6 +2619,14 @@ func _picker_signals() -> void:
 		and search_hides_tabs and flat_no_tabs,
 		"B2#10: tabbed ItemPicker groups by tab, searches across tabs, and --item-picker-tabs=off flattens (tabs=%s log=%s prod=%s search=%s flat=%s)"
 		% [tabs_shown, log_items, prod_items, search_hides_tabs, flat_no_tabs])
+	ItemPicker.use_tabs = true
+	picker.choose(["item", "parameter:item"], func(_t: String, _n: String) -> void: pass)
+	var tab_count := picker._tabs.get_child_count()
+	if tab_count == 3:
+		(picker._tabs.get_child(2) as Button).pressed.emit()
+	var other_tab: Array = tab_items.call()
+	check(tab_count == 3 and other_tab == ["signal-item-parameter"] and (picker._tabs.get_child(2) as Button).tooltip_text == Kit.group_name("other"),
+		"S1: in tabs, the wildcards are in the last tab, Unsorted, as in Factorio: %d %s" % [tab_count, other_tab])
 	ItemPicker.use_tabs = was_tabs
 	picker.queue_free()
 
@@ -2223,6 +2761,18 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 		cam.gui_input.emit(click)
 	check(followed.size() == 1 and followed[0][0] == 900 and followed[0][1] == Vector2(10, 2), "clicking the camera follows the train in remote view: %s" % [followed])
 	screen.remote_follow = old_follow
+	# R4: Drive remotely button is enabled, starts remote driving, toggles to "Stop driving", and Esc/Enter stop it.
+	var drive_btn := screen.find_child("DriveRemotely", true, false) as Button
+	check(drive_btn != null and not drive_btn.disabled and drive_btn.text == "Drive remotely",
+		"R4: Drive remotely button is enabled in the locomotive window")
+	var driven: Array = []
+	var old_rd: Callable = screen.remote_drive
+	screen.remote_drive = func(unit: int, at: Vector2) -> void: driven.append([unit, at])
+	if drive_btn != null:
+		drive_btn.pressed.emit()
+	check(driven.size() == 1 and driven[0][0] == 900 and driven[0][1] == Vector2(10, 2),
+		"R4: clicking Drive remotely starts remote driving on unit 900 at (10, 2): %s" % [driven])
+	screen.remote_drive = old_rd
 	await get_tree().process_frame  # the popup Enter closed is gone
 	if change != null:
 		change.pressed.emit()
@@ -2230,6 +2780,35 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 	screen.close_local()
 	check(popup_open and screen.get_node_or_null("TrainGroupDialog") == null,
 		"closing the window takes Change train group with it (it showed over the next screen and moved that one's train)")
+	var rd_rig_script := GDScript.new()
+	rd_rig_script.source_code = "extends Node3D\nvar target: Node3D = null\n"
+	rd_rig_script.reload()
+	var rd_rp_script := GDScript.new()
+	rd_rp_script.source_code = "extends Node\nvar rig: Node3D = null\nvar avatar: Node3D = null\nvar cursor_item := \"\"\nvar cursor_tool := \"\"\n"
+	rd_rp_script.reload()
+	var rd_real_player = ui.player
+	var rd_player: Node = rd_rp_script.new()
+	var rd_holder := Node3D.new()
+	add_child(rd_holder)
+	rd_player.rig = rd_rig_script.new()
+	rd_player.avatar = Node3D.new()
+	rd_holder.add_child(rd_player.rig)
+	rd_holder.add_child(rd_player.avatar)
+	add_child(rd_player)
+	ui.player = rd_player
+	sent()
+	ui.start_remote_drive(900, Vector2(10, 2))
+	var rd_sent := sent_one("drive")
+	check(ui.remote_drive_unit == 900 and ui.remote and ui._remote_follow == 900 and not screen.is_open()
+		and int(rd_sent.get("rd", 0)) == 1 and int(rd_sent.get("u", 0)) == 900,
+		"R4: start_remote_drive follows unit 900 in remote view, closes window, and sends rd=1: %s" % [rd_sent])
+	sent()
+	check(ui.escape() and ui.remote_drive_unit == 0 and int(sent_one("drive").get("rd", -1)) == 0 and ui.remote,
+		"R4: Esc stops remote driving while staying in remote view")
+	ui.end_remote_view()
+	ui.player = rd_real_player
+	rd_player.queue_free()
+	rd_holder.queue_free()
 	# The spidertron remote: a click sends the selection, Shift queues; spd draws the waypoints.
 	var remote := SpiderRemote.new()
 	check(remote.left(null, Vector2(5, 5), Vector2(5, 5), false) != "" and sent_one("spider_go").is_empty(), "with nothing selected a click only says so")
@@ -2352,11 +2931,14 @@ func _logic_windows(screen: MachineScreen, ui) -> void:
 	var dc: Dictionary = sent_one("set_cb").get("cb", {})
 	check(dc.get("else_outputs", [{}])[0].get("signal", {}).get("name") == "signal-A", "+ Add else adds an else output")
 	# Train stop: rename, train limit slider, priority, the train cards.
-	gui.call("stop", {"p": 17, "col": [242, 0, 0], "stop": {"name": "Iron", "limit": 2, "count": 1, "pri": 50, "train": 0,
+	gui.call("stop", {"p": 17, "col": [242, 0, 0], "stop": {"name": "Iron", "limit": 2, "count": 1, "pri": 50, "train": 0, "named": 3,
 		"trs": [[4, "on_the_path", 1, 700], [5, "wait_station", 0, 710]]}})
 	await get_tree().process_frame
 	check(not screen.shows_inventory() and screen.find_child("Train4", true, false) != null and screen.find_child("Train5", true, false) == null,
 		"a train stop opens alone; Trains on the way shows the train heading there")
+	var stop_count := screen.find_child("StopCount", true, false) as Label
+	check(stop_count != null and stop_count.text == "[3]" and stop_count.tooltip_text == "The number of stops with this name.",
+		"P4: \"[3]\" after the stop's name, Factorio's number of stops with this name")
 	var with_tab := screen.find_child("TabTrainswiththisstop(2)", true, false) as Button
 	if with_tab != null:
 		with_tab.pressed.emit()
@@ -2443,11 +3025,24 @@ func _logic_windows(screen: MachineScreen, ui) -> void:
 	await get_tree().process_frame
 	var g8_station = screen.find_child("Station1", true, false)
 	var g8_group = screen.find_child("TrainName", true, false)
-	var g8_add := screen.find_child("AddStation", true, false) as MenuButton
+	var g8_add := screen.find_child("AddStation", true, false) as Button
+	# (S3: the list is the Add station window's, its rows the stops; the drop-down's with --station-picker=off.)
+	var g8_rows: Array = []
+	if g8_add is MenuButton:
+		var g8_popup := (g8_add as MenuButton).get_popup()
+		for i in g8_popup.get_item_count():
+			g8_rows.append([g8_popup.get_item_text(i), g8_popup.get_item_icon(i)])
+	elif g8_add != null:
+		g8_add.pressed.emit()
+		var g8_list: Node = screen.find_child("StationList", true, false)
+		for b in (g8_list.get_children() if g8_list != null else []):
+			g8_rows.append([(b as Button).text, (b as Button).icon])
+		var g8_pop: Node = screen.get_node_or_null("StationPicker")
+		if g8_pop != null:
+			g8_pop.free()
 	check(g8_station is RichTextLabel and (g8_station as RichTextLabel).get_parsed_text().strip_edges() == "Copper" and g8_group is RichTextLabel
-		and g8_add != null and g8_add.get_popup().get_item_text(0) == "Copper" and g8_add.get_popup().get_item_icon(0) != null
-		and g8_add.get_popup().get_item_text(1) == "Iron",
-		"a schedule's station, the train group and + Add station's list draw their icons (G8)")
+		and g8_rows.size() == 2 and g8_rows[0][0] == "Copper" and g8_rows[0][1] != null and g8_rows[1][0] == "Iron",
+		"a schedule's station, the train group and + Add station's list draw their icons (G8): %s" % [g8_rows])
 	var g8_card: Button = ui.trains_window._station_card("[item=iron-plate] Iron", 2)
 	check(g8_card.text == "Iron\n2 trains" and g8_card.icon == RichText.icon("item", "iron-plate"),
 		"the train overview's station card shows the name's icon (G8): %s" % g8_card.text)
@@ -2712,6 +3307,34 @@ func _logistics_parity(hud: Hud, player: Node) -> void:
 	var edit_f: Array = edit_cmd.get("f", [])
 	check(edit_f.size() >= 1 and int(edit_f[0][2]) == 0 and int(edit_f[0][3]) == 0 and str(edit_f[0][6]) == "≠",
 		"Auto-trash (0-0) with comparator sends min=0, max=0, cmp=≠: %s" % [edit_cmd])
+
+	# Delete section while a request editor is still open: sends the delete, and the answer (a clog
+	# without the section) is drawn instead of being held back by the open editor.
+	sent()
+	if iron_sat != null and not iron_sat.is_queued_for_deletion():
+		iron_sat.clicked.emit(MOUSE_BUTTON_LEFT, false)
+		await get_tree().process_frame
+	check(w._logistics.find_child("RequestEditor", true, false) != null and w._logistics_editing(),
+		"request editor open before the section delete")
+	var del_btn: Button = null
+	for db in w._logistics.find_children("*", "Button", true, false):
+		if (db as Button).tooltip_text == "Delete section":
+			del_btn = db as Button
+	check(del_btn != null, "character section has a Delete section button")
+	if del_btn != null:
+		del_btn.pressed.emit()
+	var del_cmd := sent_one("set_section")
+	check(int(del_cmd.get("u", -1)) == 0 and int(del_cmd.get("i", 0)) == 1 and int(del_cmd.get("del", 0)) == 1,
+		"Delete section sends set_section u=0 i=1 del=1: %s" % [del_cmd])
+	check(not w._logistics_editing(), "Delete section closes the open request editor")
+	m.handle({"t": "clog", "on": 1, "trash": 0, "lgs": ["Personal", "Mall"], "l": [], "del": [], "pick": [], "sec": []})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var left_del := 0
+	for db2 in w._logistics.find_children("*", "Button", true, false):
+		if (db2 as Button).tooltip_text == "Delete section" and not db2.is_queued_for_deletion():
+			left_del += 1
+	check(left_del == 0, "after the delete's clog the section is gone from the Logistics tab")
 
 	# Shift+click on main inventory while Logistics tab is open sends xfer trash=1.
 	sent()
@@ -3044,3 +3667,372 @@ func _logistics_parity(hud: Hud, player: Node) -> void:
 	m.handle({"t": "clog", "on": 1, "trash": 0, "l": []})
 	sent()
 
+
+
+## S5 / S6 (TRAIN-GAPS): a train waiting at its stop. The current record's wait conditions go green as
+## the bridge says they are fulfilled (`tr.wp`), the partly fulfilled colour filling them on the way,
+## the station bar's strip by Factorio's AND / OR, updated in place; the status line says what the
+## train does in Factorio's words with the distance left; the stop's cards too.
+func _wait_progress(screen: MachineScreen) -> void:
+	const TrainWindowScript := preload("res://scripts/ui/factorio/train_window.gd")
+	var t_or := {"type": "time", "compare_type": "or", "ticks": 600}
+	var t_and := {"type": "time", "compare_type": "and", "ticks": 600}
+	var dnf := [ScheduleEditor.overall([t_or, t_and], [1000, -1]), ScheduleEditor.overall([t_or, t_or], [1000, -1]),
+		ScheduleEditor.overall([t_or, t_and, t_or], [300, 800, 600]), ScheduleEditor.overall([t_and, t_or], [200, 400]),
+		ScheduleEditor.overall([t_or, t_or], [200, -1]), ScheduleEditor.overall([], [])]
+	check(dnf == [-1.0, 1.0, 0.6, 0.4, -1.0, -1.0],
+		"the wait's progress by AND / OR: AND binds tighter, a group goes as its least, the wait as its best group; unknown stays unknown: %s" % [dnf])
+	var waits := [{"type": "time", "compare_type": "or", "ticks": 600},
+		{"type": "item_count", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": "iron-plate"}, "comparator": ">", "constant": 10}},
+		{"type": "inactivity", "compare_type": "or", "ticks": 300}, {"type": "passenger_present", "compare_type": "or"}]
+	var sched := {"current": 2, "group": "", "records": [{"station": "Copper", "wait_conditions": [{"type": "time", "compare_type": "or", "ticks": 60}]},
+		{"station": "Iron", "wait_conditions": waits}], "interrupts": []}
+	var tr := {"id": 1, "state": "wait_station", "manual": 0, "station": "Iron", "dest": "", "speed": 0, "stops": ["Copper", "Iron"],
+		"sched": sched, "wp": [500, 1000, 1000, 0]}
+	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "status": "waiting_at_stop", "tr": tr})
+	await get_tree().process_frame
+	var frames: Array = []
+	for i in 4:
+		frames.append(screen.find_child("Wait%d" % (i + 1), true, false))
+	var bar := screen.find_child("StopRow2", true, false) as Control
+	var looks: Array = frames.map(func(f) -> String: return (f as PanelContainer).theme_type_variation if f is PanelContainer else "")
+	check(looks == ["FShallowFrame", "FFulfilledCondition", "FFulfilledCondition", "FShallowFrame"]
+		and frames[1].has_meta("grip") and frames[1].has_meta("delete")
+		and is_equal_approx(float(frames[0].get_meta("progress", -1.0)), 0.5)
+		and (frames[1].get_meta("grip") as PanelContainer).theme_type_variation == "FFulfilledDraggable"
+		and (frames[1].get_meta("delete") as Button).has_theme_stylebox_override("normal")
+		and bar != null and is_equal_approx(float(bar.get_meta("progress", -1.0)), 1.0),
+		"S5: the current stop's fulfilled conditions are green (with their drag space and ×), a half-passed time half filled, the bar's strip full by AND / OR: %s" % [looks])
+	var state := screen.find_child("TrainState", true, false) as RichTextLabel
+	check(state != null and state.get_parsed_text() == "Waiting at Iron" and screen.find_child("Wait1", true, false) != null
+		and screen.find_children("Wait*", "PanelContainer", true, false).size() == 4,
+		"S6: the status line says what the train does (Waiting at Iron); only the current stop's conditions are coloured: %s"
+		% [state.get_parsed_text() if state != null else null])
+	var later := tr.duplicate(true)
+	later["wp"] = [500, 1000, 200, 0]
+	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "status": "waiting_at_stop", "tr": later})
+	await get_tree().process_frame
+	check(frames[2] is PanelContainer and screen.find_child("Wait3", true, false) == frames[2]
+		and (frames[2] as PanelContainer).theme_type_variation == "FShallowFrame"
+		and is_equal_approx(float(frames[2].get_meta("progress", -1.0)), 0.2) and bar != null and is_equal_approx(float(bar.get_meta("progress", -1.0)), 0.5),
+		"and follows the bridge's progress in place, without rebuilding the window")
+	var heading := {"id": 1, "state": "on_the_path", "manual": 0, "station": "", "dest": "Copper", "speed": 200, "stops": ["Copper", "Iron"],
+		"sched": {"current": 1, "group": "", "records": sched["records"], "interrupts": []}, "dist": 321}
+	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "status": "working", "tr": heading})
+	await get_tree().process_frame
+	state = screen.find_child("TrainState", true, false) as RichTextLabel
+	var first_text := state.get_parsed_text() if state != null else ""
+	var nearer := heading.duplicate(true)
+	nearer["dist"] = 300
+	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "status": "working", "tr": nearer})
+	await get_tree().process_frame
+	check(first_text == "Heading to Copper [321m]" and screen.find_child("TrainState", true, false) == state
+		and state.get_parsed_text() == "Heading to Copper [300m]"
+		and (screen.find_child("Wait1", true, false) as PanelContainer).theme_type_variation == "FShallowFrame",
+		"S6: heading somewhere, Factorio's \"Heading to X [N m]\", the distance kept up in place; no progress on the way: %s / %s"
+		% [first_text, state.get_parsed_text() if state != null else null])
+	TrainWindowScript.stop_tab = "on_the_way"
+	screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "stop", "inv": {}, "stop": {"name": "Iron", "limit": -1, "count": 1, "pri": 50,
+		"train": 0, "trs": [[4, "on_the_path", 1, 700, 57, "Iron"]]}})
+	await get_tree().process_frame
+	var card := screen.find_child("Train4", true, false)
+	var card_state = card.find_child("State", true, false) if card != null else null
+	check(card_state is RichTextLabel and (card_state as RichTextLabel).get_parsed_text() == "Heading to Iron [57m]",
+		"S6: a stop's train cards say Heading to X [N m] too: %s" % [(card_state as RichTextLabel).get_parsed_text() if card_state is RichTextLabel else card_state])
+
+## O1, O2: the train overview's lists as Factorio's: the Trains tab by route ("Coal Base → Coal Mine
+## [2]", "[Empty]", "Manual mode", no "All trains" row) and the Stations tab from the mod's `tsl`.
+func _trains_overview_lists(ui, m) -> void:
+	var tw = ui.trains_window
+	sent()
+	tw.open(true)
+	var asked := sent()
+	check(asked.any(func(c: Dictionary) -> bool: return c.get("t") == "trains_list") and asked.any(func(c: Dictionary) -> bool: return c.get("t") == "stations_list"),
+		"O2: the overview asks for the trains and the stations (stations_list): %s" % [asked])
+	tw.show_tab("Trains")
+	m.handle({"t": "trl", "part": 1, "parts": 1, "l": [
+		[1, "on_the_path", 0, "Coal Mine", "", 3, 700, 0, 0, 1, 0, [], [], -1, ["Coal Base", "Coal Mine"], 2],
+		[2, "wait_station", 0, "Coal Base", "", 3, 710, 0, 0, 1, 0, [], [], -1, ["Coal Base", "Coal Mine"], 2],
+		[3, "no_schedule", 0, "", "", 1, 720, 0, 0, 1, 0, [], [], -1, {}, 0],
+		[4, "manual_control", 1, "", "", 1, 730, 0, 0, 1, 0, [], [], -1, ["Coal Base"], 1],
+		[5, "on_the_path", 0, "A", "", 1, 740, 0, 0, 1, 0, [], [], -1, ["A", "B"], 5]]})
+	await get_tree().process_frame
+	var rows: Array = tw._list.get_children().filter(func(r: Node) -> bool: return str(r.name).begins_with("Route_"))
+	var names: Array = rows.map(func(r: Node) -> String: return str(r.name))
+	check(names == ["Route_A → B → …", "Route_Coal Base → Coal Mine", "Route_[Empty]", "Route_Manual mode"],
+		"O1: the Trains tab lists the routes (stops joined by arrows, … where cut short), then [Empty] and Manual mode: %s" % [names])
+	var coal: Node = tw.find_child("Route_Coal Base → Coal Mine", true, false)
+	var count: Label = coal.find_child("Count", true, false) if coal != null else null
+	check(count != null and count.text == "[2]" and count.get_theme_color("font_color") == Color8(34, 181, 255)
+		and not _texts(tw._list).any(func(t: String) -> bool: return t.begins_with("All trains")),
+		"O1: a route's row has how many trains share it, \"[2]\" in Factorio's remark blue; no All trains row")
+	check(tw._grid.find_child("Train3", false, false) != null and tw._grid.find_child("Train4", false, false) != null,
+		"O1: no route chosen: every train's card")
+	if coal != null:
+		(coal as Button).pressed.emit()
+	await get_tree().process_frame
+	check(tw.filter == "Coal Base → Coal Mine" and tw._grid.find_child("Train1", false, false) != null and tw._grid.find_child("Train2", false, false) != null
+		and tw._grid.find_child("Train3", false, false) == null and tw._grid.find_child("Train4", false, false) == null,
+		"O1: choosing a route shows its trains")
+	coal = tw.find_child("Route_Coal Base → Coal Mine", true, false)
+	if coal != null:
+		(coal as Button).pressed.emit()
+	await get_tree().process_frame
+	check(tw.filter == "" and tw._grid.find_child("Train3", false, false) != null, "O1: clicking the chosen route again shows every train")
+	check(tw.route_text({"manual": false, "route": ["[item=coal] Coal"], "route_n": 1}) == "[item=coal] Coal"
+		and tw.route_text({"manual": false, "route": [], "route_n": 0}) == "[Empty]" and tw.route_text({"manual": true, "route": [], "route_n": 0}) == "Manual mode",
+		"O1: route_text in Factorio's words")
+	tw.search = "coal mine"
+	tw._rebuild()
+	names = tw._list.get_children().filter(func(r: Node) -> bool: return str(r.name).begins_with("Route_")).map(func(r: Node) -> String: return str(r.name))
+	check(names == ["Route_Coal Base → Coal Mine"], "O1: the search finds a route by its stops: %s" % [names])
+	tw.search = ""
+	# O2: the Stations tab from `tsl`: per name its stops, trains, limits and circuit flags, on the shown surface.
+	tw.surface = 1
+	m.handle({"t": "tsl", "part": 1, "parts": 1, "l": [[1, "Coal Base", 2, 1, 3, 1, 1, 0], [1, "Coal Mine", 1, 1, -1, 1, 0, 1],
+		[2, "Elsewhere", 1, 0, -1, 1, 0, 0]]})
+	tw.show_tab("Stations")
+	await get_tree().process_frame
+	var base: Node = tw._grid.find_child("Station_Coal Base", false, false)
+	var mine: Node = tw._grid.find_child("Station_Coal Mine", false, false)
+	var base_row: Node = tw._list.find_child("List_Coal Base", false, false)
+	check(base != null and mine != null and tw._grid.find_child("Station_Elsewhere", false, false) == null
+		and (tw._tab_buttons["Stations"] as Button).text == "Stations  2"
+		and base_row != null and (base_row.find_child("Count", true, false) as Label).text == "[2]",
+		"O2: the Stations tab lists the shown surface's stations by name, \"[2]\" stops, from tsl")
+	var base_trains: Label = base.find_child("Trains", true, false) if base != null else null
+	var mine_trains: Label = mine.find_child("Trains", true, false) if mine != null else null
+	var limit_icon: Control = base.find_child("CircuitLimit", true, false) if base != null else null
+	var off_icon: Control = mine.find_child("CircuitDisabled", true, false) if mine != null else null
+	check(base_trains != null and base_trains.text == "Trains: 1 / 3" and mine_trains != null and mine_trains.text == "Trains: 1",
+		"O2: a station card says \"Trains: n / limit\" (no limit anywhere: the trains alone)")
+	check(limit_icon != null and limit_icon.tooltip_text == "Train limit set by circuit network." and off_icon != null
+		and off_icon.tooltip_text == "Train stop disabled by circuit network."
+		and base.find_child("CircuitDisabled", true, false) == null and mine.find_child("CircuitLimit", true, false) == null,
+		"O2: the circuit network's limit and disabled icons with Factorio's tooltips")
+	var note: Label = base.find_child("LimitNote", true, false) if base != null else null
+	check(note != null and note.text == "(Note: Some stops do not have a train limit set)" and mine.find_child("LimitNote", true, false) == null,
+		"O2: Factorio's limit note where only some of the stops have a limit")
+	if base != null:
+		(base as Button).pressed.emit()
+	await get_tree().process_frame
+	check(tw.filter == "Coal Base" and tw._grid.find_child("Train2", false, false) != null and tw._grid.find_child("Train1", false, false) == null,
+		"O2: a station's card shows its trains")
+	# --trains-overview=old: All and the stations, as before.
+	Switches.set_test_args(PackedStringArray(["--trains-overview=old"]))
+	tw.show_tab("Trains")
+	await get_tree().process_frame
+	check(_texts(tw._list).has("All trains (5)") and tw._list.find_child("Route_Coal Base → Coal Mine", false, false) == null,
+		"--trains-overview=old lists All and the stations, as before")
+	Switches.reset_cache()
+	tw.surface = -1
+	tw.show_tab("Trains")
+	m.stations_overview.clear()
+	m.stations_known = false
+
+
+## v032-open-sounds: a machine window plays its entity's open sound when the bridge's answer opens it, not on the
+## request (a refused open, "Out of reach", never opens: nothing plays), not again on its updates; opening another
+## from an open window plays only the new one's open; closing plays the open one's close; a ghost's window the
+## entity-ghost's own. The files are the test's tones as add-on files (open_sounds_test.gd plays them on the UI bus).
+func _open_sounds(hud: Hud) -> void:
+	var screen: MachineScreen = hud.screen
+	var dir := ProjectSettings.globalize_path("user://open-sounds-ui")
+	DirAccess.make_dir_recursive_absolute(dir)
+	var paths := ["base/sound/wooden-chest-open.ogg", "base/sound/wooden-chest-close.ogg", "core/sound/machine-gui-open.ogg",
+		"core/sound/machine-gui-close.ogg", "base/sound/open-close/ghost-entity-open.ogg", "base/sound/open-close/ghost-entity-close.ogg"]
+	for p: String in paths:
+		var file := dir.path_join(p.replace("/", "_"))
+		var f := FileAccess.open(file, FileAccess.WRITE)
+		f.store_buffer(OpenSoundTones.bytes(OpenSoundTones.SHORT))
+		f.close()
+		SoundBank.register_file(p, file)
+	OpenSounds.take_eprops({"t": "eprops", "l": [[1, 0, 0, 0, {"os": ["base/sound/wooden-chest-open", 60], "cs": ["base/sound/wooden-chest-close", 60]}]],
+		"ou": [["core/sound/machine-gui-open", 50], ["core/sound/machine-gui-close", 29]],
+		"og": [["base/sound/open-close/ghost-entity-open", 70], ["base/sound/open-close/ghost-entity-close", 70]]})
+	screen.close_local()
+	OpenSounds.last = []
+	screen.request(910, {"t": "open", "u": 910, "p": 1, "x": 0, "y": 0})
+	sent()
+	await get_tree().process_frame
+	check(OpenSounds.last.is_empty() and not screen.visible, "open sounds: nothing on the request, nor while the bridge refuses it")
+	var gui := {"t": "gui", "u": 910, "p": 1, "kind": "container", "inv": {"chest": []}}
+	screen.handle(gui)
+	check(OpenSounds.last == ["base/sound/wooden-chest-open.ogg", 0.6, "UI"], "open sounds: the chest's own as its window opens: %s" % [OpenSounds.last])
+	OpenSounds.last = []
+	screen.handle(gui)
+	check(OpenSounds.last.is_empty(), "open sounds: not again on the window's updates")
+	screen.request(911, {"t": "open", "u": 911, "p": 2, "x": 0, "y": 0})
+	sent()
+	check(OpenSounds.last.is_empty(), "open sounds: opening another from an open window plays no close")
+	screen.handle({"t": "gui", "u": 911, "p": 2, "kind": "container", "inv": {"chest": []}})
+	check(OpenSounds.last == ["core/sound/machine-gui-open.ogg", 0.5, "UI"], "open sounds: one without its own plays machine_gui_open: %s" % [OpenSounds.last])
+	screen.close()
+	sent()
+	check(OpenSounds.last == ["core/sound/machine-gui-close.ogg", 0.29, "UI"] and not screen.visible, "open sounds: closing plays the open one's close: %s" % [OpenSounds.last])
+	OpenSounds.last = []
+	screen.close()
+	sent()
+	check(OpenSounds.last.is_empty(), "open sounds: closing a closed window plays nothing")
+	screen.request(912, {"t": "open", "u": 912, "p": 1, "x": 0, "y": 0})
+	sent()
+	screen.handle({"t": "gui", "u": 912, "p": 1, "gh": 1, "kind": "container", "inv": {"chest": []}})
+	check(OpenSounds.last == ["base/sound/open-close/ghost-entity-open.ogg", 0.7, "UI"], "open sounds: a ghost's window plays the entity-ghost's open: %s" % [OpenSounds.last])
+	screen.handle({"t": "gui", "u": 912, "closed": true})
+	check(OpenSounds.last == ["base/sound/open-close/ghost-entity-close.ogg", 0.7, "UI"], "open sounds: the bridge closing it plays its close: %s" % [OpenSounds.last])
+	for p: String in paths:
+		SoundBank.register_file(p, "")
+	OpenSounds.take_eprops({"t": "eprops", "l": []})
+	OpenSounds.last = []
+
+
+
+## smooth-progress: every bar of a machine window runs on between the bridge's states through one
+## SmoothBar (smooth_bar.gd): each kind's update pattern on its own, then the windows (an assembler's
+## craft and bonus bars, a lab's research and pack pies) moved in place, and `--smooth-bars=old`.
+func _smooth_bars(hud: Hud) -> void:
+	var screen: MachineScreen = hud.screen
+	var near := func(a: float, b: float, tol: float) -> bool: return absf(a - b) <= tol
+	SmoothBar.clock_ms = 100000
+	SmoothBar.tick_now = 6000
+	var step := func(bar, seconds: float) -> float:
+		var v := -1.0
+		for i in roundi(seconds * 60.0):
+			v = bar.advance(1.0 / 60.0)
+		return v
+	var later := func(ms: int) -> void:
+		SmoothBar.clock_ms += ms
+		SmoothBar.tick_now += roundi(ms * 0.06)
+	# 1. A crafter at its given speed (`ps`: half a craft a second) runs on every frame.
+	var craft = SmoothBar.new(true, 1000)
+	craft.report(0.2, 0.5, true)
+	var a: float = craft.advance(1.0 / 60.0)
+	var b: float = craft.advance(1.0 / 60.0)
+	check(b > a and a > 0.2, "smooth bars: a crafter's bar moves every frame (%.4f -> %.4f)" % [a, b])
+	check(near.call(step.call(craft, 0.5), 0.2 + 2.0 / 60.0 * 0.5 + 0.25, 0.005), "smooth bars: at its given rate (%.3f)" % craft.value)
+	# 2. A craft ending between two states comes round to the next and agrees with the next state.
+	craft = SmoothBar.new(true, 1000)
+	craft.report(0.9, 0.5, true)
+	var wrapped: float = step.call(craft, 0.4)
+	check(near.call(wrapped, 0.1, 0.005), "smooth bars: a craft ending between states starts the next (%.3f)" % wrapped)
+	later.call(400)
+	craft.report(0.1, 0.5, true)
+	check(near.call(step.call(craft, 0.1), 0.15, 0.005), "smooth bars: and the next state agrees, no jump (%.3f)" % craft.value)
+	# 3. A power dip (low power: no given rate) runs at the rate learnt from the states.
+	var dip = SmoothBar.new(true, 1000)
+	dip.report(0.0, -1.0, true)
+	later.call(500)
+	dip.report(0.1, -1.0, true)
+	check(near.call(step.call(dip, 0.5), 0.2, 0.01), "smooth bars: low power runs at the learnt rate (%.3f)" % dip.value)
+	# 4. A stopped machine (no power, no ingredients, output full) holds what the bridge says.
+	var stopped = SmoothBar.new(true, 1000)
+	later.call(500)
+	stopped.report(0.4, 0.5, false)
+	check(near.call(step.call(stopped, 1.0), 0.4, 0.0001), "smooth bars: a stopped machine's bar holds (%.3f)" % stopped.value)
+	# 5. A speed module put in: the next state's rate is taken at once.
+	var sped = SmoothBar.new(true, 1000)
+	sped.report(0.1, 0.5, true)
+	step.call(sped, 0.2)
+	later.call(200)
+	sped.report(0.2, 1.0, true)
+	check(near.call(step.call(sped, 0.3), 0.5, 0.02), "smooth bars: a module's new speed is taken at once (%.3f)" % sped.value)
+	# 6. No state for longer than its wait (the game paused): the bar waits.
+	var paused = SmoothBar.new(true, 1000)
+	paused.report(0.3, 0.5, true)
+	later.call(1500)
+	check(near.call(step.call(paused, 0.5), 0.3, 0.0001), "smooth bars: with no states (paused) it waits (%.3f)" % paused.value)
+	# 7. Fuel burns down at its learnt rate; research only fills, learnt from rising states, and stops at 1.
+	var fuel = SmoothBar.new(false, 1000)
+	fuel.report(0.8, -1.0, true)
+	later.call(500)
+	fuel.report(0.7, -1.0, true)
+	check(near.call(step.call(fuel, 0.5), 0.6, 0.01), "smooth bars: fuel burns down at its learnt rate (%.3f)" % fuel.value)
+	var research = SmoothBar.new(false, 2500, true)
+	research.report(0.30, -1.0, true)
+	later.call(1000)
+	research.report(0.31, -1.0, true)
+	check(near.call(step.call(research, 0.5), 0.315, 0.002), "smooth bars: research fills at its learnt rate (%.4f)" % research.value)
+	research.report(0.995, -1.0, true)
+	check(step.call(research, 1.0) <= 1.0, "smooth bars: and stops at full (%.4f)" % research.value)
+
+	# The windows: an assembler's craft and purple bonus bars move in place between states.
+	var old_protos = screen.protos
+	var pp := ProtoDB.new()
+	pp.add_entities([[1, "assembling-machine-2", "assembling-machine", -1.5, -1.5, 1.5, 1.5, 1, 1, 1, 3, 3],
+		[5, "lab", "lab", -1.5, -1.5, 1.5, 1.5, 1, 1, 1, 3, 3]])
+	screen.protos = pp
+	var asm := func(pr: int, bp: int) -> Dictionary:
+		return {"t": "gui", "u": 950, "p": 1, "kind": "crafter", "recipe": "iron-gear-wheel", "pr": pr, "ps": 1000,
+			"inv": {"input": [["iron-plate", 10]], "output": [], "modules": []},
+			"slots": {"input": [["iron-plate", 10]], "output": [0], "modules": [0, 0]},
+			"rd": {"i": [["item", "iron-plate", 2]], "o": [["item", "iron-gear-wheel", 1]], "e": 0.5},
+			"pb": 500, "bp": bp, "status": "working"}
+	screen.close_local()
+	screen.request(950, {"t": "open", "u": 950, "p": 1, "x": 0, "y": 0})
+	sent()
+	screen.handle(asm.call(200, 100))
+	var bonus: ProgressBar = screen.find_child("BonusBar", true, false)
+	var progress: ProgressBar = screen._progress
+	check(bonus != null and progress != null, "smooth bars: the assembler window has its progress and bonus bars")
+	if bonus == null or progress == null:
+		screen.protos = old_protos
+		SmoothBar.clock_ms = -1
+		SmoothBar.tick_now = -1
+		return
+	screen._draw_bars(0.25)
+	check(near.call(progress.value, 450.0, 10.0), "smooth bars: the craft bar ran on a quarter second at 1 craft/s (%.0f)" % progress.value)
+	check(near.call(bonus.value, 225.0, 10.0), "smooth bars: the bonus bar at the craft rate x the 50%% bonus (%.0f)" % bonus.value)
+	later.call(500)
+	screen.handle(asm.call(700, 350))
+	check(screen.find_child("BonusBar", true, false) == bonus, "smooth bars: a bonus 5% step no longer rebuilds the window")
+	# `--smooth-bars=old`: the bonus bar as the state says, rebuilt at each 5%.
+	MachineScreen.smooth_more = false
+	screen.request(950, {"t": "open", "u": 950, "p": 1, "x": 0, "y": 0})
+	sent()
+	screen.handle(asm.call(200, 100))
+	var old_bonus: ProgressBar = screen.find_child("BonusBar", true, false)
+	screen._draw_bars(0.25)
+	check(old_bonus != null and near.call(old_bonus.value, 100.0, 0.5), "smooth bars old: the bonus bar holds the state's value (%.0f)" % (old_bonus.value if old_bonus else -1.0))
+	later.call(500)
+	screen.handle(asm.call(700, 350))
+	check(screen.find_child("BonusBar", true, false) != old_bonus, "smooth bars old: and a 5% step rebuilds the window, as before")
+	MachineScreen.smooth_more = true
+
+	# A lab: the research bar and its % run on from `rs`, the packs' pies burn down, all in place.
+	var m = screen.model
+	var was_research = m.research
+	var was_progress: float = m.research_progress
+	m.research = "automation"
+	m.research_progress = 0.30
+	var lab := func(ld: Array) -> Dictionary:
+		return {"t": "gui", "u": 951, "p": 5, "kind": "lab", "status": "working",
+			"inv": {"input": [["automation-science-pack", 3]], "modules": []},
+			"slots": {"input": [["automation-science-pack", 3], 0], "modules": [0, 0]}, "ld": ld}
+	screen.request(951, {"t": "open", "u": 951, "p": 5, "x": 0, "y": 0})
+	sent()
+	screen.handle(lab.call([[1, 800]]))
+	var rbar: ProgressBar = screen.find_child("ResearchBar", true, false)
+	later.call(500)
+	screen.handle(lab.call([[1, 780]]))  # `rs` not yet again: the research isn't reported, the pie is
+	later.call(500)
+	m.research_progress = 0.31
+	screen.handle(lab.call([[1, 760]]))
+	check(rbar != null and screen.find_child("ResearchBar", true, false) == rbar, "smooth bars: research and `ld` changes no longer rebuild a lab's window")
+	screen._draw_bars(0.5)
+	check(rbar != null and near.call(rbar.value, 315.0, 3.0), "smooth bars: the research bar runs on at its learnt rate (%.1f)" % (rbar.value if rbar else -1.0))
+	var packs: Control = screen.get_meta("lab_packs") if screen.has_meta("lab_packs") else null
+	var pie: float = (packs.get_child(0) as Slot).progress if packs != null else -1.0
+	check(near.call(pie, 0.74, 0.01), "smooth bars: the pack's pie burns down between states (%.3f)" % pie)
+	later.call(500)
+	screen.handle(lab.call([]))  # the pack used up, the next one full: no pie
+	check(packs != null and (packs.get_child(0) as Slot).progress < 0.0, "smooth bars: a full pack's pie goes")
+	m.research = was_research
+	m.research_progress = was_progress
+	screen.close_local()
+	screen.protos = old_protos
+	SmoothBar.clock_ms = -1
+	SmoothBar.tick_now = -1
+
+const OpenSounds := preload("res://scripts/fx/open_sounds.gd")
+const SmoothBar := preload("res://scripts/ui/factorio/smooth_bar.gd")
+const OpenSoundTones := preload("res://tests/sound_fixtures.gd")

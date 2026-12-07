@@ -6,11 +6,13 @@ extends SceneTree
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/terrain_decor_opt_test.gd
 
 const TerrainMesher := preload("res://scripts/world/terrain_mesher.gd")
+const TerrainTextures := preload("res://scripts/world/terrain_textures.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const ChunkView := preload("res://scripts/world/chunk_view.gd")
 const DecorativeLayer := preload("res://scripts/world/decoratives.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const TestEnv := preload("res://tests/test_env.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 
 const SIZE := 32
 const WATER_FROM := 16  # columns from here are water; the 8 surrounding chunks repeat this one, so there are two coasts (columns 15|16 and 31|0)
@@ -31,6 +33,7 @@ func _initialize() -> void:
 	_test_chunk_sheet()
 	_test_flags_and_shaders()
 	_test_fsr2_settings()
+	_test_prune_thread()
 	print("TERRAIN DECOR OPT FAILS: %d" % fails)
 	TestEnv.clean()
 	quit(1 if fails > 0 else 0)
@@ -333,8 +336,10 @@ func _test_fsr2_settings() -> void:
 		"god_rays.gdshader uses blend_premul_alpha with ALPHA = 0.0")
 	var look_inc := FileAccess.get_file_as_string("res://shaders/look_pass.gdshaderinc")
 	check(look_inc.contains("uniform float look_fsr2"), "look_pass.gdshaderinc declares uniform float look_fsr2")
-	var cine_path := ProjectSettings.globalize_path("res://../addons-src/cinematic-shaders/shaders/cinematic_grade.gdshader")
-	if FileAccess.file_exists(cine_path):
+	var cine_path: String = AddonSources.file("cinematic-shaders", "shaders/cinematic_grade.gdshader")
+	if cine_path == "":
+		print(AddonSources.skip_note("cinematic-shaders"))
+	elif FileAccess.file_exists(cine_path):
 		var cine_code := FileAccess.get_file_as_string(cine_path)
 		check(cine_code.contains("(1.0 - look_fsr2)") and cine_code.contains("look_fsr2 < 0.5"),
 			"cinematic_grade.gdshader gates sharpen/aberration/grain with look_fsr2")
@@ -413,3 +418,53 @@ func _test_fsr2_settings() -> void:
 	Looks.remove_owner("test_fsr2_pass")
 	root.remove_child(vp2)
 	vp2.free()
+
+
+## The ground pictures' disk cache is pruned on a worker thread (--terrain-prune-thread, perf/stream-a): a
+## poll() after a picture was written starts the prune and returns; finish_all() waits for it; the oldest
+## files past CACHE_KEEP are gone. Off: pruned in poll() itself, as before.
+func _test_prune_thread() -> void:
+	var dir := TerrainTextures.CACHE_DIR
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var extra := 3
+	for i in TerrainTextures.CACHE_KEEP + extra:
+		var f := FileAccess.open(dir.path_join("terrain-test-%03d.bin" % i), FileAccess.WRITE)
+		f.store_8(0)
+		f.close()
+	var count := func() -> int:
+		var n := 0
+		for fname in DirAccess.get_files_at(dir):
+			if fname.begins_with("terrain-") and fname.ends_with(".bin"):
+				n += 1
+		return n
+	var was := TerrainTextures.prune_thread
+	TerrainTextures.prune_thread = true
+	TerrainTextures._cache_mutex.lock()
+	TerrainTextures._cache_writes = 1
+	TerrainTextures._cache_mutex.unlock()
+	var t0 := Time.get_ticks_usec()
+	TerrainTextures._prune_tile_cache()
+	var main_usec := Time.get_ticks_usec() - t0
+	check(TerrainTextures._prune_task >= 0, "a prune task started on a worker")
+	TerrainTextures.finish_all()
+	check(TerrainTextures._prune_task < 0 and count.call() == TerrainTextures.CACHE_KEEP,
+		"the worker's prune left CACHE_KEEP files (%d; the main thread spent %d us)" % [count.call(), main_usec])
+	check(not FileAccess.file_exists(dir.path_join("terrain-test-000.bin")) and FileAccess.file_exists(dir.path_join("terrain-test-%03d.bin" % (TerrainTextures.CACHE_KEEP + extra - 1))),
+		"the oldest went, the newest stayed")
+	# Off: in poll() itself.
+	TerrainTextures.prune_thread = false
+	for i in extra:
+		var f := FileAccess.open(dir.path_join("terrain-test-more-%d.bin" % i), FileAccess.WRITE)
+		f.store_8(0)
+		f.close()
+	TerrainTextures._cache_mutex.lock()
+	TerrainTextures._cache_writes = 1
+	TerrainTextures._cache_mutex.unlock()
+	TerrainTextures._prune_tile_cache()
+	check(TerrainTextures._prune_task < 0 and count.call() == TerrainTextures.CACHE_KEEP,
+		"--terrain-prune-thread=off: pruned at once on the main thread (%d)" % count.call())
+	# Nothing written: no prune (and no task).
+	TerrainTextures.prune_thread = true
+	TerrainTextures._prune_tile_cache()
+	check(TerrainTextures._prune_task < 0, "no writes: no prune task")
+	TerrainTextures.prune_thread = was

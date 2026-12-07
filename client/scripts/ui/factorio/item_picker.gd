@@ -13,6 +13,7 @@ const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const Switches := preload("res://scripts/switches.gd")
+const CraftingPanel := preload("res://scripts/ui/factorio/crafting_panel.gd")
 
 static var use_tabs := not (Switches.has("--item-picker-tabs=off"))
 
@@ -43,6 +44,14 @@ const HIDDEN_ITEMS := ["artillery-wagon-cannon", "bottomless-chest", "burner-gen
 	"spidertron-rocket-launcher-1", "spidertron-rocket-launcher-2", "spidertron-rocket-launcher-3", "spidertron-rocket-launcher-4",
 	"tank-cannon", "tank-flamethrower", "tank-machine-gun", "top-up-valve", "turbo-loader", "vehicle-machine-gun"]
 const SPECIAL := ["signal-everything", "signal-each", "signal-anything"]
+## Factorio's wildcard signals (base signal.lua, the "parameters" subgroup of the Unsorted tab):
+## only an interrupt's conditions, targets and target names take them (S1). The kinds that ask for
+## them: "parameters" all four, "parameter:item" / ":fuel" / ":fluid" / ":signal" one.
+const PARAMETERS := ["signal-item-parameter", "signal-fuel-parameter", "signal-fluid-parameter", "signal-signal-parameter"]
+## base.cfg's virtual-signal-name and virtual-signal-description for them.
+const PARAMETER_NAMES := {"signal-item-parameter": "Item parameter", "signal-fuel-parameter": "Fuel parameter",
+	"signal-fluid-parameter": "Fluid parameter", "signal-signal-parameter": "Signal parameter"}
+const PARAMETER_TIP := "Special Wildcard signal\nWhen used in schedule interrupt, it will match the first %s that passes all wait conditions and replace the signal with that %s.\nThis also replaces the rich text tag in the target stop name."
 const ROWS := 8
 const ROWS_WITH_TABS := 6
 const TABS_PER_ROW := 5
@@ -102,6 +111,8 @@ func _ready() -> void:
 		_fill()
 		reset_size()
 	_search.text_changed.connect(on_search)
+	# Enter leaves the search, the text kept (Factorio 2.1.7, I4; it opens with the keys in it).
+	_search.gui_input.connect(func(ev: InputEvent) -> void: CraftingPanel.search_enter(_search, ev))
 	box.add_child(_search)
 	var content := VBoxContainer.new()
 	content.add_theme_constant_override("separation", 0)
@@ -121,8 +132,8 @@ func _ready() -> void:
 	_build_value_area(box)
 
 
-## Opens the dialog for these kinds ("item", "fluid", "virtual"); `callback(type, name)` gets the
-## choice.
+## Opens the dialog for these kinds ("item", "fluid", "virtual", and in an interrupt the wildcards:
+## "parameters", "parameter:item"...); `callback(type, name)` gets the choice (a wildcard is "virtual").
 func choose(kinds: Array, callback: Callable, title := "") -> void:
 	if on_open.is_valid():
 		on_open.call()
@@ -130,8 +141,9 @@ func choose(kinds: Array, callback: Callable, title := "") -> void:
 	_on_constant = Callable()
 	_kinds = kinds
 	_callback = callback
-	_title.text = title if title != "" else ("Select a signal" if kinds.size() > 1 else
-		{"fluid": "Select a fluid", "entity": "Select an entity"}.get(str(kinds[0]) if not kinds.is_empty() else "", "Select an item"))
+	var plain: Array = kinds.filter(func(k) -> bool: return parameters_of(str(k)).is_empty())
+	_title.text = title if title != "" else ("Select a signal" if plain.size() > 1 else
+		{"fluid": "Select a fluid", "entity": "Select an entity"}.get(str(plain[0]) if not plain.is_empty() else "", "Select an item"))
 	_search.text = ""
 	if _scroll != null:
 		_scroll.scroll_vertical = 0
@@ -271,11 +283,30 @@ func _clear_grid() -> void:
 		c.queue_free()
 
 
+## The wildcard signals a kind asks for ("parameters", "parameter:item"...), else [].
+static func parameters_of(kind: String) -> Array:
+	if kind == "parameters":
+		return PARAMETERS
+	if kind.begins_with("parameter:"):
+		var one := "signal-%s-parameter" % kind.substr(10)
+		return [one] if PARAMETERS.has(one) else []
+	return []
+
+
+## A signal's name in the chooser's tooltip: the wildcards' as Factorio's locale has them.
+static func signal_name(name: String) -> String:
+	return str(PARAMETER_NAMES.get(name, Kit.pretty(name)))
+
+
 func _make_slot(type_name: String, name: String) -> Slot:
 	var s := Slot.new()
 	s.theme_type_variation = "FSlotButton"
 	s.set_stack(name, -1)
-	s.set_tip(Kit.pretty(name))
+	if PARAMETER_NAMES.has(name):
+		var what := name.trim_prefix("signal-").trim_suffix("-parameter")
+		s.set_tip(signal_name(name), [[PARAMETER_TIP % [what, what], "", Kit.WHITE]])
+	else:
+		s.set_tip(Kit.pretty(name))
 	var on_click := func(button_index: int, _shift: bool) -> void:
 		if button_index == MOUSE_BUTTON_LEFT and _callback.is_valid():
 			var f := _callback
@@ -294,6 +325,7 @@ func _matches_query(name: String, q: String) -> bool:
 func _tab_button(group: String) -> Button:
 	var b := Button.new()
 	b.theme_type_variation = "FTab"
+	b.set_meta("ui_click", "filter_group_tab")  # Factorio's item-group tab: gui-square-button-large
 	b.toggle_mode = true
 	b.button_pressed = group == _group
 	b.focus_mode = Control.FOCUS_NONE
@@ -352,6 +384,14 @@ func _fill() -> void:
 	var has_group := {}
 	for kind_v in _kinds:
 		var kind := str(kind_v)
+		var wild := parameters_of(kind)
+		if not wild.is_empty():
+			# In the Unsorted tab ("other"), its "parameters" subgroup first (item-groups.lua order "a").
+			for pi in wild.size():
+				has_group["other"] = true
+				_entries.append({"kind": "virtual", "name": str(wild[pi]), "group": "other", "sub": "parameters",
+					"order": "z[interrupt-parameters]-%d" % PARAMETERS.find(wild[pi]), "rank": -100 + PARAMETERS.find(wild[pi])})
+			continue
 		if kind == "virtual" or kind.begins_with("virtual:"):
 			var skip := _virtual_skip(kind)
 			for gi in VIRTUAL_GROUPS.size():
@@ -479,6 +519,9 @@ func _fill_flat(q: String) -> void:
 	var blocks: Array = []  # [kind, names, sort them?]: each starts a row
 	for kind in _kinds:
 		var names: Array = []
+		if not parameters_of(str(kind)).is_empty():
+			blocks.append(["virtual", parameters_of(str(kind)), false])
+			continue
 		if kind == "item" and items.is_valid():
 			names = items.call()
 		elif kind == "fluid" and fluids.is_valid():

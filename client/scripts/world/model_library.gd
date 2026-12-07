@@ -34,6 +34,7 @@ extends RefCounted
 ## Belt surfaces (`belt_surface`) scroll at their tier's speed in the shader (_setup_belt).
 
 const Switches := preload("res://scripts/switches.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 const RenderReads := preload("res://scripts/world/render_reads.gd")
 ## `--rocket-vfx=old`: restores legacy sprite-card rocket launch VFX, legacy diagonal door slide,
@@ -475,7 +476,9 @@ static var _parts := {}  # name -> Array of AnimPart (empty for models without m
 static var _glowing := {}  # Mesh -> true when it has surfaces that glow while working
 static var _rigs := {}  # name -> an inserter rig's parts and numbers (rig_for)
 static var _tops := {}  # name -> highest drawn Y (tiles) over body, moving parts and arm rig
+static var _stack_tips := {}  # name -> Vector3 tip of highest static chimney/exhaust in model space
 static var _silo_holes := {}  # rocket-silo model name -> Vector3(cx, cz, radius) in model space
+static var _rocket_side_nozzles := {}  # rocket model name -> Array of {"pos": Vector3, "dir": Vector3, "radius": float}
 static var _factorio_cache := {}  # [imported material, has COLOR, UV2, CUSTOM0] -> ShaderMaterial
 
 
@@ -483,7 +486,8 @@ static var _factorio_cache := {}  # [imported material, has COLOR, UV2, CUSTOM0]
 ## root otherwise). Its loose models, folders and zips are model packs (model_packs.gd), new ones on
 ## top of Zenith's own built-in packs, so a modeller tries one by dropping it in; Zenith's own are
 ## used for everything else. --models=<dir> adds another folder as a pack on top, --no-custom-models
-## leaves the folder's packs out.
+## leaves the folder's packs out. --models-dir=<dir> is the models folder itself for this run (tests
+## from a worktree use the main checkout's, tools/test_profile.py); without it, the one above.
 const CUSTOM_MODELS_DIR := "models"
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 static var _packs_version := -1  # ModelPacks.version when generation last followed it
@@ -494,6 +498,9 @@ static var addon_pack_overrides := {}
 
 
 static func custom_models_dir() -> String:
+	for arg: String in Switches.args():
+		if arg.begins_with("--models-dir=") and arg.length() > "--models-dir=".length():
+			return arg.trim_prefix("--models-dir=").replace("\\", "/").trim_suffix("/")
 	# Loaded here, not preloaded: paths.gd preloads settings.gd, which preloads this script.
 	return load("res://scripts/menu/paths.gd").repo_dir().path_join(CUSTOM_MODELS_DIR)
 
@@ -537,6 +544,8 @@ static func _configure_packs() -> void:
 	var off := _pack_ids(settings, "off")
 	var chosen: Variant = settings.get_value("model_packs", "choices")
 	ModelPacks.set_choices(chosen if chosen is Dictionary else {})
+	var dis: Variant = settings.get_value("model_packs", "disabled")
+	ModelPacks.set_disabled(dis if dis is Dictionary else {})
 	_load_pbr_overrides(settings)
 	# Again: the folder found at start-up (tests give another), its packs used as they were.
 	var again := ModelPacks.folder != ""
@@ -564,6 +573,8 @@ static func apply_choices(families: Array) -> bool:
 	var settings = load("res://scripts/menu/settings.gd")
 	var chosen: Variant = settings.get_value("model_packs", "choices")
 	ModelPacks.set_choices(chosen if chosen is Dictionary else {})
+	var dis: Variant = settings.get_value("model_packs", "disabled")
+	ModelPacks.set_disabled(dis if dis is Dictionary else {})
 	return choices_changed(families)
 
 
@@ -580,6 +591,141 @@ static func apply_pbr_overrides(families: Array = [], pack_id := "*") -> bool:
 	var settings = load("res://scripts/menu/settings.gd")
 	_load_pbr_overrides(settings)
 	return choices_changed(families, pack_id)
+
+
+static func _match_look_pack(packs: Array, target: String) -> String:
+	var needle := target.strip_edges().to_lower()
+	if needle == "":
+		return ""
+	var explicit := needle.begins_with("dir:") or needle.begins_with("zip:") or needle.begins_with("builtin:")
+	var best_zip := ""
+	for raw_p in packs:
+		var p: Dictionary = raw_p
+		if ModelPacks.fixed(p) or str(p.get("kind", "")) == "arg":
+			continue
+		var pid := str(p.get("id", ""))
+		var pid_l := pid.to_lower()
+		if explicit:
+			if pid_l == needle:
+				return pid
+			continue
+		if ModelPacks.is_builtin(p):
+			continue
+		var title_l := str(p.get("title", "")).strip_edges().to_lower()
+		var short_l := str(p.get("short", "")).strip_edges().to_lower()
+		var dir_l := pid_l.trim_prefix("dir:") if pid_l.begins_with("dir:") else ""
+		var zip_base := pid_l.trim_prefix("zip:").get_basename() if pid_l.begins_with("zip:") else ""
+		if needle == title_l or needle == short_l or (dir_l != "" and needle == dir_l) or (zip_base != "" and needle == zip_base):
+			if str(p.get("kind", "")) == "folder":
+				return pid
+			if best_zip == "":
+				best_zip = pid
+	return best_zip
+
+
+## Enables and prioritizes model packs paired with `look_id`, disables other look-paired packs,
+## and leaves all non-look packs (such as Zenith.zip and built-in packs) untouched.
+static func sync_look_packs(look_id: String, pack_map: Dictionary, extra_known: Array = []) -> bool:
+	if not Switches.on("--look-packs"):
+		if ModelPacks.set_look_pack_ids([]):
+			_sources.clear()
+			return true
+		return false
+	var settings = load("res://scripts/menu/settings.gd")
+	if not bool(settings.get_value("graphics", "look_packs")):
+		if ModelPacks.set_look_pack_ids([]):
+			_sources.clear()
+			return true
+		return false
+	if ModelPacks.models_dir == "":
+		return false
+
+	var packs := ModelPacks.packs
+	var managed := {}  # pid -> true
+	var info_wanted := {}  # pid -> true if pack.json declares look == look_id
+	var look_l := look_id.strip_edges().to_lower()
+
+	for raw_p in packs:
+		var p: Dictionary = raw_p
+		if ModelPacks.fixed(p) or str(p.get("kind", "")) == "arg":
+			continue
+		var info_v: Variant = p.get("info", {})
+		var info: Dictionary = info_v if info_v is Dictionary else {}
+		var decl_look := str(info.get("look", "")).strip_edges().to_lower()
+		if decl_look != "":
+			var pid := str(p.get("id", ""))
+			managed[pid] = true
+			if look_l != "" and decl_look == look_l:
+				info_wanted[pid] = true
+
+	for target_v in pack_map.values():
+		var pid := _match_look_pack(packs, str(target_v))
+		if pid != "":
+			managed[pid] = true
+	for target_v in extra_known:
+		var pid := _match_look_pack(packs, str(target_v))
+		if pid != "":
+			managed[pid] = true
+
+	if managed.is_empty():
+		return false
+
+	var wanted := info_wanted.duplicate()
+	var mapped_target := str(pack_map.get(look_id, "")).strip_edges()
+	if mapped_target == "":
+		for k in pack_map:
+			if str(k).strip_edges().to_lower() == look_l:
+				mapped_target = str(pack_map[k]).strip_edges()
+				break
+	if mapped_target != "":
+		var pid := _match_look_pack(packs, mapped_target)
+		if pid != "":
+			wanted[pid] = true
+
+	var cur_order := ModelPacks.saved_order()
+	var cur_off := ModelPacks.saved_off()
+	var new_order: Array = cur_order.duplicate()
+	var off_set := {}
+	for pid_v in cur_off:
+		off_set[str(pid_v)] = true
+
+	# Disable unselected look packs first, then insert wanted look packs at the top in order.
+	var wanted_list: Array = []
+	for pid_v in managed.keys():
+		var pid := str(pid_v)
+		if wanted.has(pid):
+			off_set.erase(pid)
+			wanted_list.append(pid)
+		else:
+			off_set[pid] = true
+	for i in range(wanted_list.size() - 1, -1, -1):
+		var pid := str(wanted_list[i])
+		new_order.erase(pid)
+		new_order.insert(0, pid)
+
+	var new_off: Array = []
+	for pid_v in new_order:
+		var pid := str(pid_v)
+		if off_set.has(pid):
+			new_off.append(pid)
+			off_set.erase(pid)
+	for pid_v in off_set.keys():
+		new_off.append(str(pid_v))
+
+	var active_look_ids: Array[String] = []
+	for pid_v in wanted_list:
+		active_look_ids.append(str(pid_v))
+	var look_ids_changed := ModelPacks.set_look_pack_ids(active_look_ids)
+
+	if new_order == cur_order and new_off == cur_off:
+		if look_ids_changed:
+			_sources.clear()
+			return true
+		return false
+	settings.set_value("model_packs", "order", new_order)
+	settings.set_value("model_packs", "off", new_off)
+	apply_packs()
+	return true
 
 
 ## settings.cfg's [model_packs] `order` or `off`: pack ids.
@@ -1103,18 +1249,22 @@ static func ore_scatter_names(proto_name: String) -> Array:
 ## the first in the order that provides it (ModelPacks.provides: it or its numbered variants), {} for
 ## none. An ore's (ore_scatter_names) and every placed entity's (pick_variant).
 static func variant_pack(name: String) -> Dictionary:
+	var fam := ModelPacks.family(name)
 	var chosen := ModelPacks.choice(name)
 	if chosen != "":
 		return ModelPacks.pack(chosen)
 	var pref := ModelPacks.preferred_placeholder_pack(name)
 	if not pref.is_empty():
 		for p: Dictionary in ModelPacks.active():
-			if bool(p["replaces"]) and not ModelPacks.is_builtin(p) and ModelPacks.provides(p, name):
+			if bool(p["replaces"]) and not ModelPacks.is_builtin(p) \
+					and not ModelPacks.is_item_disabled(str(p["id"]), fam) and ModelPacks.provides(p, name):
 				return p
-		return pref
+		if not ModelPacks.is_item_disabled(str(pref["id"]), fam):
+			return pref
 	for replacing in [true, false]:
 		for p: Dictionary in ModelPacks.active():
-			if bool(p["replaces"]) == replacing and ModelPacks.provides(p, name):
+			if bool(p["replaces"]) == replacing and not ModelPacks.is_item_disabled(str(p["id"]), fam) \
+					and ModelPacks.provides(p, name):
 				return p
 	return {}
 
@@ -1482,6 +1632,55 @@ static func top_for(name: String) -> float:
 	return float(_tops.get(name, -1.0))
 
 
+## Tip (x, y, z) of the highest static chimney/exhaust cluster on `name`'s body mesh in north-facing
+## model space; Vector3(0, -1, 0) if no static mesh is loaded yet.
+static func stack_tip_for(name: String) -> Vector3:
+	if _stack_tips.has(name):
+		return _stack_tips[name] as Vector3
+	var mesh: Mesh = _cache.get(name)
+	if mesh == null:
+		return Vector3(0.0, -1.0, 0.0)
+	var max_y := -INF
+	for s in mesh.get_surface_count():
+		var arrays := RenderReads.arrays(mesh, s)  # the CPU copy: no renderer read
+		if arrays.size() <= Mesh.ARRAY_VERTEX:
+			continue
+		var verts: Variant = arrays[Mesh.ARRAY_VERTEX]
+		if not (verts is PackedVector3Array):
+			continue
+		for v: Vector3 in (verts as PackedVector3Array):
+			max_y = maxf(max_y, v.y)
+	if max_y <= -1e8:
+		_stack_tips[name] = Vector3(0.0, -1.0, 0.0)
+		return Vector3(0.0, -1.0, 0.0)
+	var thresh := max_y - 0.14
+	var sum := Vector3.ZERO
+	var count := 0
+	var seed_xz := Vector2.ZERO
+	var has_seed := false
+	for s in mesh.get_surface_count():
+		var arrays := RenderReads.arrays(mesh, s)  # the CPU copy: no renderer read
+		if arrays.size() <= Mesh.ARRAY_VERTEX:
+			continue
+		var verts: Variant = arrays[Mesh.ARRAY_VERTEX]
+		if not (verts is PackedVector3Array):
+			continue
+		for v: Vector3 in (verts as PackedVector3Array):
+			if v.y < thresh:
+				continue
+			var xz := Vector2(v.x, v.z)
+			if not has_seed:
+				seed_xz = xz
+				has_seed = true
+			# Keep vertices belonging to the highest stack cluster so twin stacks don't average into air.
+			if xz.distance_to(seed_xz) <= 0.65:
+				sum += v
+				count += 1
+	var tip := Vector3(sum.x / float(count), max_y, sum.z / float(count)) if count > 0 else Vector3(0.0, max_y, 0.0)
+	_stack_tips[name] = tip
+	return tip
+
+
 ## Highest drawn Y of an entity record's loaded model (tiles), or -1 when no model is loaded.
 static func top_for_entity(proto_name: String, proto_type: String, extra: Dictionary, dir := 0) -> float:
 	for name: String in entity_models(proto_name, proto_type, extra, dir):
@@ -1489,6 +1688,16 @@ static func top_for_entity(proto_name: String, proto_type: String, extra: Dictio
 		if h > 0.0:
 			return h
 	return -1.0
+
+
+## Stack/chimney tip (x, y, z) for an entity record's active loaded variant model in its local frame;
+## Vector3(0, -1, 0) when no static mesh is loaded.
+static func stack_tip_for_entity(proto_name: String, proto_type: String, extra: Dictionary, dir := 0) -> Vector3:
+	for name: String in entity_models(proto_name, proto_type, extra, dir):
+		var tip := stack_tip_for(name)
+		if tip.y > 0.0:
+			return tip
+	return Vector3(0.0, -1.0, 0.0)
 
 
 static func _model_top(mesh: Mesh, parts: Array, rig: Dictionary) -> float:
@@ -1582,33 +1791,27 @@ static func _make(name: String) -> Mesh:
 		if _tops.has(other):
 			_tops[name] = _tops[other]
 		return mesh
-	if root != null or built != null:
-		if built != null:
-			mesh = _commit_load(built, parts)
-			if not built.rig.is_empty():
-				_rigs[name] = _commit_rig(built.rig, name)
-		else:
-			var scene_path := source.substr(SCENE_SOURCE.length())
-			mesh = _flatten(root, parts, ModelPacks.pbr(scene_path))
-			root.free()
-		# Creatures: a tier is its family's model scaled and tinted; limbs move in the shader.
-		mesh = CreatureModels.prepare(mesh as ArrayMesh, file)
-		if mesh != null:
-			for part: AnimPart in parts:
-				part.model = file
-				part.source = source.substr(source.find(":") + 1)
-				part.slide = MODEL_SLIDES.get(file, {}).get(part.kind, part.slide)
-				_mark_animated(part.mesh as ArrayMesh)
+	var silo_done := false  # (its pit and masks done by _tail's steps)
+	if built != null:
+		_tail(name, built, 0)  # what steps haven't done yet, here (all of it with --model-make=whole)
+		mesh = built.tail["mesh"]
+		parts = built.tail["parts"]
+		silo_done = int(built.tail["at"]) == TAIL_DONE and built.tail.has("hole")
+	elif root != null:
+		var scene_path := source.substr(SCENE_SOURCE.length())
+		mesh = _flatten(root, parts, ModelPacks.pbr(scene_path))
+		root.free()
+		mesh = _prepared(mesh, parts, file, source, null)
 	if mesh == null:
 		mesh = _tier_variant(name)
 		parts = _parts.get(_tier_base(name), [])
 	if mesh != null:
 		if file == "rocket-silo":
-			var hole_spec := _compute_silo_hole_spec(parts)
+			var hole_spec: Vector3 = built.tail["hole"] if silo_done else _compute_silo_hole_spec(parts)
 			_silo_holes[name] = hole_spec
 			if name != file and not _silo_holes.has(file):
 				_silo_holes[file] = hole_spec
-			if rocket_vfx_enhanced and mesh is ArrayMesh:
+			if rocket_vfx_enhanced and mesh is ArrayMesh and not silo_done:
 				mesh = _strip_silo_pit_cap(mesh as ArrayMesh, hole_spec)
 				var s_mask := ContactShade.silo_mask_of(mesh as ArrayMesh, hole_spec)
 				if not s_mask.is_empty():
@@ -1636,6 +1839,101 @@ static func _make(name: String) -> Mesh:
 	else:
 		_tops.erase(name)
 	return mesh
+
+
+## Creatures' tiers made (CreatureModels.prepare: scaled and tinted, limbs moving in the shader) and the
+## moving parts told whose they are, their materials given animated copies (_mark_animated) unless the
+## steps did that already (`built`'s pre_marked).
+static func _prepared(mesh: Mesh, parts: Array, file: String, source: String, built: Load) -> Mesh:
+	mesh = CreatureModels.prepare(mesh as ArrayMesh, file)
+	if mesh != null:
+		for part: AnimPart in parts:
+			part.model = file
+			part.source = source.substr(source.find(":") + 1)
+			part.slide = MODEL_SLIDES.get(file, {}).get(part.kind, part.slide)
+			if built == null or not built.pre_marked.has(part.mesh):
+				_mark_animated(part.mesh as ArrayMesh)
+	return mesh
+
+
+## The steps of a read model's make after its surfaces and parts (Load.staged()), each its own step:
+## TAIL_ASSEMBLE its mesh, parts and arm rig put together and prepared (_prepared); then, for the rocket
+## silo with --rocket-vfx: TAIL_SILO its pit's cap cut (and the hole's size), TAIL_MASK its contact map
+## worked out on the job pool (13-17 ms of arrays), TAIL_FEET the map and its feet put on the mesh.
+## _make's own last part (belts, looks, the cache) is the last step (mesh_for). `deadline` as _stage's;
+## 0 (from _make): everything left, but the silo's steps only if they had begun (else _make does them, as
+## before). True when it is through.
+const TAIL_ASSEMBLE := 0
+const TAIL_SILO := 1
+const TAIL_MASK := 2
+const TAIL_FEET := 3
+const TAIL_DONE := 9
+
+
+static func _tail(name: String, load: Load, deadline: int, at_least_one := false) -> bool:
+	if load.tail.is_empty():
+		load.tail = {"at": TAIL_ASSEMBLE}
+	var steps := 0
+	while int(load.tail["at"]) != TAIL_DONE:
+		var at := int(load.tail["at"])
+		if deadline > 0 and (steps > 0 or not at_least_one) and Time.get_ticks_usec() >= deadline:
+			return false
+		if deadline == 0 and at == TAIL_SILO:
+			return true  # (not begun: _make cuts the pit as before)
+		var t0 := Time.get_ticks_usec()
+		var file := file_of(name)
+		if at == TAIL_ASSEMBLE:
+			var parts: Array = []
+			var mesh := _commit_load(load, parts)
+			_note_step(name, "assemble commit", t0)
+			var t_r := Time.get_ticks_usec()
+			if not load.rig.is_empty():
+				_rigs[name] = _commit_rig(load.rig, name)
+			_note_step(name, "assemble rig", t_r)
+			t_r = Time.get_ticks_usec()
+			var prepared := _prepared(mesh, parts, file, _source(name), load)
+			_note_step(name, "assemble prepared", t_r)
+			load.tail["mesh"] = prepared
+			load.tail["parts"] = parts
+			var silo := prepared is ArrayMesh and file == "rocket-silo" and rocket_vfx_enhanced and deadline > 0
+			load.tail["at"] = TAIL_SILO if silo else TAIL_DONE
+		elif at == TAIL_SILO:
+			var hole := _compute_silo_hole_spec(load.tail["parts"])
+			load.tail["hole"] = hole
+			load.tail["mesh"] = _strip_silo_pit_cap(load.tail["mesh"] as ArrayMesh, hole)
+			load.tail["at"] = TAIL_MASK
+		elif at == TAIL_MASK:
+			# Pure arrays work on a job thread: the stripped mesh is this make's own (nobody else has it
+			# until the cache does), only read by the job; the job is released here once done.
+			var cell: Array = []
+			load.tail["mask"] = cell
+			load.tail["mask_job"] = JobPool.submit(_silo_mask_job.bind(cell, load.tail["mesh"], load.tail["hole"]),
+				JobPool.NEAR, "silo mask " + name)
+			load.tail["at"] = TAIL_FEET
+		elif at == TAIL_FEET:
+			var job := int(load.tail["mask_job"])
+			if deadline > 0 and not JobPool.is_done(job):
+				return false  # (its job still runs: a later frame looks again)
+			JobPool.finish(job)
+			load.tail.erase("mask_job")
+			var mesh: ArrayMesh = load.tail["mesh"]
+			var cell: Array = load.tail["mask"]
+			var s_mask: Array = cell[0] if not cell.is_empty() else []
+			if not s_mask.is_empty():
+				mesh.set_meta(ContactShade.MASK_META, ContactShade.commit_mask(s_mask))
+			var hole: Vector3 = load.tail["hole"]
+			var s_feet := ContactShade.silo_feet_of(mesh, hole)
+			if not s_feet.is_empty():
+				mesh.set_meta(ContactShade.META, s_feet)
+			load.tail["at"] = TAIL_DONE
+		steps += 1
+		make_step_count += 1
+		make_step_max_usec = maxi(make_step_max_usec, Time.get_ticks_usec() - t0)
+	return true
+
+
+static func _silo_mask_job(out: Array, mesh: ArrayMesh, hole: Vector3) -> void:
+	out.append(ContactShade.silo_mask_of(mesh, hole))
 
 
 ## The base tier's model name for a higher tier without its own model, or "".
@@ -1839,9 +2137,10 @@ static var _prune_task := -1  # the disk cache's trim on a worker (waited for on
 ## main thread).
 static func wait_prune() -> void:
 	if _prune_task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_prune_task)
+		JobPool.finish(_prune_task)
 		_prune_task = -1
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 static var _sources := {}  # name -> GLTF_SOURCE + path, SCENE_SOURCE + path, or ""
 static var _jobs := {}  # name -> [task id (-1 while queued), Load]
 static var _job_order: Array[String] = []
@@ -1914,6 +2213,21 @@ class Load:
 	## A windowed pipe model: hollow single-sided walls get inward faces (PipeInsides).
 	var pipe_insides := false
 	var insides := 0
+	## Its make on the main thread in steps (--model-make, _stage()): the next of its groups and parts'
+	## to commit, the mesh committed so far with its kept arrays, each part's mesh (null: none), and the
+	## part meshes whose materials _mark_animated already copied.
+	var staged_groups := 0
+	var staged_parts := 0
+	var pre_mesh: ArrayMesh = null
+	var pre_kept: Array = []
+	var pre_parts: Array = []
+	var pre_marked := {}
+	## Then the steps after them (_tail): {"at": the next, "mesh", "parts", the silo's "hole", "mask", "mask_job"}.
+	var tail := {}
+
+	## True once every group and part is committed (_stage()).
+	func staged() -> bool:
+		return staged_groups >= groups.size() and staged_parts >= parts.size()
 
 	func run() -> void:
 		var got := read_model(path, modeller)
@@ -1954,6 +2268,8 @@ class Load:
 						var py := ModelSkin.peak_y(bake, p[2])
 						if py > -1e8:
 							baked_tops[i] = py
+						if path.contains("mining-drill") or path.contains("drill"):
+							bake["drill_down"] = ModelSkin.drill_down_frames(bake, p[2])
 			if pipe_insides:
 				insides = PipeInsides.add_to_groups(groups)
 			returns = BeltReturn.for_groups(groups, belt_shape)
@@ -2412,7 +2728,8 @@ static func _source(name: String) -> String:
 	else:
 		var fam := ModelPacks.family(file)
 		var override_pack := str(addon_pack_overrides.get(fam, ""))
-		if override_pack != "" and ModelPacks.choice(fam) == "" and ModelPacks.choice(file_of(name)) == "":
+		if override_pack != "" and ModelPacks.choice(fam) == "" and ModelPacks.choice(file_of(name)) == "" \
+				and not ModelPacks.is_item_disabled(override_pack, fam):
 			path = ModelPacks.find_in(override_pack, file)
 		if path == "":
 			path = ModelPacks.find(file, true)
@@ -2602,7 +2919,10 @@ static func choices_changed(families: Array, pack_id := "") -> bool:
 		if _jobs.has(name):
 			var entry: Array = _jobs[name]
 			if int(entry[0]) >= 0:
-				WorkerThreadPool.wait_for_task_completion(entry[0])
+				JobPool.finish(entry[0])
+			var tail: Dictionary = (entry[1] as Load).tail
+			if tail.has("mask_job"):
+				JobPool.finish(int(tail["mask_job"]))
 			_jobs.erase(name)
 			_job_order.erase(name)
 		if _cache.has(name):
@@ -2613,6 +2933,7 @@ static func choices_changed(families: Array, pack_id := "") -> bool:
 		_rigs.erase(name)
 		_tops.erase(name)
 		_silo_holes.erase(name)
+		_rocket_side_nozzles.erase(name)
 		if not _remnant_jobs.has(name):
 			_remnant_cache.erase(name)  # its wreck, broken from the model it was (one being broken finishes as it is)
 	if hit:
@@ -2697,7 +3018,12 @@ static func busy() -> bool:
 ## some became ready (`generation` went up).
 static func poll() -> bool:
 	polled_frame = Engine.get_process_frames()
+	var t_ml := Time.get_ticks_usec()
+	JobPool.pump()  # (the job pool's done-queue: cancelled jobs freed here, on the main thread)
+	Probing.add("ml_pump", t_ml)
+	t_ml = Time.get_ticks_usec()
 	NatureLooks.poll()
+	Probing.add("ml_nature", t_ml)
 	# Model packs' zips unpacked: what ready() turned down is asked for again.
 	var packs_in := false
 	if ModelPacks.is_ready() and _packs_version != ModelPacks.version:
@@ -2714,7 +3040,7 @@ static func poll() -> bool:
 	if load_bytes > 0:
 		for name in _job_order:
 			var entry: Array = _jobs[name]
-			if int(entry[0]) >= 0 and not WorkerThreadPool.is_task_completed(entry[0]):
+			if int(entry[0]) >= 0 and not JobPool.is_done(entry[0]):
 				held += (entry[1] as Load).file_bytes()
 	for name in _job_order:
 		if running >= load_jobs:
@@ -2724,7 +3050,7 @@ static func poll() -> bool:
 			var size := (entry[1] as Load).file_bytes() if load_bytes > 0 else 0
 			if held > 0 and held + size > load_bytes:
 				break  # in order: a big model isn't passed by small ones for ever
-			entry[0] = WorkerThreadPool.add_task((entry[1] as Load).run, false, "model " + name)
+			entry[0] = JobPool.submit((entry[1] as Load).run, JobPool.NEAR, "model " + name, entry[1])
 			running += 1
 			held += size
 	var start := Time.get_ticks_usec()
@@ -2732,32 +3058,53 @@ static func poll() -> bool:
 	var done := 0  # jobs finished on their worker, waiting to be made here
 	for name in _job_order:
 		var entry: Array = _jobs[name]
-		if int(entry[0]) >= 0 and WorkerThreadPool.is_task_completed(entry[0]):
+		if int(entry[0]) >= 0 and JobPool.is_done(entry[0]):
 			done += 1
 	if done == 0 and _remnant_jobs.is_empty():
-		if _prune_task >= 0 and WorkerThreadPool.is_task_completed(_prune_task):
-			WorkerThreadPool.wait_for_task_completion(_prune_task)
+		if _prune_task >= 0 and JobPool.is_done(_prune_task):
+			JobPool.finish(_prune_task)
 			_prune_task = -1
 		if _job_order.is_empty() and ModelTextures.cache_writes != _pruned_at and _prune_task < 0:
 			# Pictures were added to the disk cache: its oldest go past its size, off this thread.
 			_pruned_at = ModelTextures.cache_writes
-			_prune_task = WorkerThreadPool.add_task(ModelTextures.prune_cache.bind(ModelTextures.CACHE_BYTES), false, "model picture cache")
+			_prune_task = JobPool.submit(ModelTextures.prune_cache.bind(ModelTextures.CACHE_BYTES), JobPool.FAR, "model picture cache")
 		FrameBudget.waiting(&"models", 0)
 		return packs_in
 	var allow := FrameBudget.grant(&"models")
+	var steps := 0
 	for name in _job_order.duplicate():
-		if allow <= 0 or (made > 0 and Time.get_ticks_usec() - start > allow):
+		if allow <= 0 or ((made > 0 or steps > 0) and Time.get_ticks_usec() - start > allow):
 			break
 		var entry: Array = _jobs.get(name, [])
-		if entry.is_empty() or int(entry[0]) < 0 or not WorkerThreadPool.is_task_completed(entry[0]):
+		if entry.is_empty() or int(entry[0]) < 0 or not JobPool.is_done(entry[0]):
 			continue
+		if make_steps:
+			# Its surfaces and parts a step at a time; the rest of its make (_make) is a step of its own.
+			var load: Load = entry[1]
+			if not load.staged():
+				steps += _stage(load, start + allow, true, made == 0 and steps == 0)
+				if not load.staged() or Time.get_ticks_usec() - start > allow:
+					break  # (in order: the next frame goes on with it)
+			if load.ok and (load.tail.is_empty() or int(load.tail["at"]) != TAIL_DONE):
+				var before := make_step_count
+				var through := _tail(name, load, start + allow, made == 0 and steps == 0)
+				steps += make_step_count - before
+				if not through:
+					if load.tail.has("mask_job") and not JobPool.is_done(int(load.tail["mask_job"])):
+						continue  # its job still runs: the models after it may go on meanwhile
+					break
+				if Time.get_ticks_usec() - start > allow:
+					break
 		_polling = true
 		mesh_for(name)
 		_polling = false
 		made += 1
 		done -= 1
+	Probing.add("ml_make", start)
 	if allow > 0:
+		t_ml = Time.get_ticks_usec()
 		made += _finish_remnants()
+		Probing.add("ml_remnants", t_ml)
 	FrameBudget.spent(&"models", Time.get_ticks_usec() - start, maxi(done, 0))
 	if made > 0:
 		generation += 1
@@ -2775,7 +3122,7 @@ static func _built(name: String) -> Load:
 		_job_order.erase(name)
 		load = entry[1]
 		if int(entry[0]) >= 0:
-			WorkerThreadPool.wait_for_task_completion(entry[0])
+			JobPool.finish(entry[0])
 		else:
 			_parsed_here = true
 			load.run()
@@ -2798,7 +3145,8 @@ static func _built(name: String) -> Load:
 
 ## The model's mesh and moving parts (into `parts`) from its Load, on the main thread.
 static func _commit_load(load: Load, parts: Array) -> Mesh:
-	var mesh := _commit_groups(load.groups, load.returns)
+	_stage(load, 0, false)  # what steps haven't committed yet, here (all of it with --model-make=whole)
+	var mesh := load.pre_mesh
 	if mesh != null:
 		mesh.set_meta(ContactShade.META, load.contact)
 		if not load.contact_mask.is_empty():
@@ -2810,7 +3158,7 @@ static func _commit_load(load: Load, parts: Array) -> Mesh:
 	for i in load.parts.size():
 		var p: Array = load.parts[i]
 		var part := _new_part(str(p[0]), p[1])
-		part.mesh = _commit_groups(p[2])
+		part.mesh = load.pre_parts[i]
 		if part.mesh != null:
 			part.top = part.mesh.get_aabb().end.y
 		if part.kind == "baked":
@@ -2836,18 +3184,75 @@ static func _commit_groups(groups: Array, returns: Array = []) -> ArrayMesh:
 	var out := ArrayMesh.new()
 	var kept: Array = []
 	for i in groups.size():
-		var g: Array = groups[i]
-		var rows: Array = []
-		for key: Array in g[0]:
-			rows.append(_factorio(key[0], key[1], key[2], key[3], key[4], key[5]))
-		var ret: Variant = returns[i] if i < returns.size() else null
-		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, BeltReturn.joined(g[1], ret) if ret != null else g[1], [], {}, int(g[2]))
-		out.surface_set_material(out.get_surface_count() - 1, rows[0] if rows.size() == 1 else MaterialRows.make(rows))
-		kept.append(g[1])
+		_commit_group(out, kept, groups, returns, i)
+	_end_groups(out, kept, returns)
+	return out
+
+
+## Group `i` of `groups` added to `out` as a surface with its material (rows), its arrays to `kept`.
+static func _commit_group(out: ArrayMesh, kept: Array, groups: Array, returns: Array, i: int) -> void:
+	var g: Array = groups[i]
+	var rows: Array = []
+	for key: Array in g[0]:
+		rows.append(_factorio(key[0], key[1], key[2], key[3], key[4], key[5]))
+	var ret: Variant = returns[i] if i < returns.size() else null
+	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, BeltReturn.joined(g[1], ret) if ret != null else g[1], [], {}, int(g[2]))
+	out.surface_set_material(out.get_surface_count() - 1, rows[0] if rows.size() == 1 else MaterialRows.make(rows))
+	kept.append(g[1])
+
+
+static func _end_groups(out: ArrayMesh, kept: Array, returns: Array) -> void:
 	out.set_meta(ModelLods.ARRAYS_META, kept)
 	if not returns.is_empty():
 		out.set_meta(BeltReturn.META, returns)
-	return out
+
+
+## --model-make=whole: a model whose read is done is made in one go in the frame poll() reaches it, as
+## before. Steps (default): its make is spread over frames within the `models` share of the frame budget:
+## one step a surface of its mesh (its materials made, the arrays sent), one a moving part (its mesh and
+## the animated copies of its materials), then the rest (_make: creatures, belts, rigs, ...) as the last.
+static var make_steps := Switches.value("--model-make", "steps") != "whole"
+## Steps taken (tests, the probe) and the slowest single step's microseconds.
+static var make_step_count := 0
+static var make_step_max_usec := 0
+
+
+## Commits `load`'s groups and parts' meshes until `deadline` (a Time.get_ticks_usec(); 0: all), at
+## least one step when `at_least_one`. `mark`: part meshes get their animated copies of materials here
+## (only when the model has a mesh of its own, as _make does). How many steps it took.
+static func _stage(load: Load, deadline: int, mark: bool, at_least_one := false) -> int:
+	var steps := 0
+	while not load.staged():
+		if deadline > 0 and (steps > 0 or not at_least_one) and Time.get_ticks_usec() >= deadline:
+			break
+		var t0 := Time.get_ticks_usec()
+		if load.staged_groups < load.groups.size():
+			if load.pre_mesh == null:
+				load.pre_mesh = ArrayMesh.new()
+			_commit_group(load.pre_mesh, load.pre_kept, load.groups, load.returns, load.staged_groups)
+			load.staged_groups += 1
+			if load.staged_groups == load.groups.size():
+				_end_groups(load.pre_mesh, load.pre_kept, load.returns)
+		else:
+			var p: Array = load.parts[load.staged_parts]
+			var part_mesh := _commit_groups(p[2])
+			load.pre_parts.append(part_mesh)
+			if mark and part_mesh != null and not load.groups.is_empty():
+				_mark_animated(part_mesh)
+				load.pre_marked[part_mesh] = true
+			load.staged_parts += 1
+		steps += 1
+		make_step_count += 1
+		make_step_max_usec = maxi(make_step_max_usec, Time.get_ticks_usec() - t0)
+		_note_step(load.path, "stage g%d p%d" % [load.staged_groups, load.staged_parts], t0)
+	return steps
+
+
+## A make step over 12 ms, printed while Probing.on (--stutter-probe names the model and step).
+static func _note_step(what: String, kind: String, t0: int) -> void:
+	var us := Time.get_ticks_usec() - t0
+	if Probing.on and us > 12000:
+		print("[models] slow make step %.1f ms: %s %s" % [us / 1000.0, what, kind])
 
 
 ## Every surface's material changed by MaterialRows.edit (the rows `pick` chooses, or the surface's
@@ -2930,7 +3335,7 @@ static func _collect(node: Node, parent: Transform3D, tools: Dictionary, order: 
 				if pbr and base_mat is BaseMaterial3D and not Load.is_leaf_name(base_mat.resource_name) \
 						and ((base_mat as BaseMaterial3D).albedo_texture != null or (Load.pbr_all and Looks.packs_shade and not has_part_colors)):
 					if not base_mat.has_meta(PACK_PBR_META):
-						base_mat = base_mat.duplicate()
+						base_mat = (base_mat as BaseMaterial3D).duplicate()  # (scene-side: no renderer read)
 						base_mat.set_meta(OWN_LOOK_META, true)
 						base_mat.set_meta(PACK_PBR_META, true)
 				var material := _factorio(base_mat, (format & Mesh.ARRAY_FORMAT_COLOR) != 0,
@@ -3041,6 +3446,67 @@ static func _compute_silo_hole_spec(parts: Array) -> Vector3:
 	var cz := (lo.z + hi.z) * 0.5
 	var radius := clampf(maxf(hi.x - lo.x, hi.z - lo.z) * 0.5, 2.0, 3.2)
 	return Vector3(cx, cz, radius)
+
+
+## Returns Array of {"pos": Vector3, "dir": Vector3, "radius": float} in model space for a rocket's
+## auxiliary/side engine bells (auto-detected from lower engine-skirt geometry once the mesh is ready).
+static func rocket_side_nozzles(name := "rocket-silo-rocket") -> Array:
+	if _rocket_side_nozzles.has(name):
+		return _rocket_side_nozzles[name]
+	var mesh := mesh_for(name)
+	if mesh == null:
+		return []
+	var nozzles := _compute_rocket_side_nozzles(mesh)
+	_rocket_side_nozzles[name] = nozzles
+	return nozzles
+
+
+static func _compute_rocket_side_nozzles(mesh: Mesh) -> Array:
+	var am := mesh as ArrayMesh
+	if am == null:
+		return []
+	var buckets: Array = [[], [], [], []]  # +X, -X, +Z, -Z
+	for si in am.get_surface_count():
+		var arrays: Array = ModelLods.arrays_of(am, si)
+		if arrays.is_empty() or not (arrays[Mesh.ARRAY_VERTEX] is PackedVector3Array):
+			continue
+		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		for v in verts:
+			if v.y < 0.65 or v.y > 2.85:
+				continue
+			if Vector2(v.x, v.z).length() <= 1.02:
+				continue
+			var q := (0 if v.x >= 0.0 else 1) if absf(v.x) >= absf(v.z) else (2 if v.z >= 0.0 else 3)
+			buckets[q].append(v)
+	var out: Array = []
+	for q in 4:
+		var pts: Array = buckets[q]
+		if pts.size() < 100:
+			continue
+		var min_y := INF
+		for pv: Variant in pts:
+			var v: Vector3 = pv
+			min_y = minf(min_y, v.y)
+		var lip_sum := Vector3.ZERO
+		var lip_pts: Array[Vector3] = []
+		for pv: Variant in pts:
+			var v: Vector3 = pv
+			if v.y <= min_y + 0.42:
+				lip_sum += v
+				lip_pts.append(v)
+		if lip_pts.is_empty():
+			continue
+		var lip_center := lip_sum / float(lip_pts.size())
+		var lip_horiz := Vector2(lip_center.x, lip_center.z)
+		var max_r := 0.0
+		for lv in lip_pts:
+			max_r = maxf(max_r, Vector2(lv.x, lv.z).distance_to(lip_horiz))
+		var nrad := clampf(max_r * 0.85, 0.24, 0.46)
+		var rad := lip_horiz.normalized()
+		var tilt := 0.28 if lip_center.y > 1.45 else 0.20
+		var ndir := Vector3(rad.x * tilt, -sqrt(1.0 - tilt * tilt), rad.y * tilt).normalized()
+		out.append({"pos": lip_center, "dir": ndir, "radius": nrad})
+	return out
 
 
 ## Strips the flat blocking floor disc inside the silo's launch shaft so the deep 3D shaft and
@@ -3336,7 +3802,7 @@ static func remnant_mesh(name: String) -> Mesh:
 		if job.is_empty():
 			_broken_arrays(_surfaces_of(src), maxf(src.get_aabb().end.y, 0.1), hash(name), result)
 		else:
-			WorkerThreadPool.wait_for_task_completion(job[0])
+			JobPool.finish(job[0])
 			result = job[1]
 		out = _broken_mesh(src, result)
 	load_usec += Time.get_ticks_usec() - t0
@@ -3357,7 +3823,7 @@ static func remnant_ready(name: String) -> bool:
 		return true
 	if not _remnant_jobs.has(name):
 		var result := {}
-		var task := WorkerThreadPool.add_task(_broken_arrays.bind(_surfaces_of(src), maxf(src.get_aabb().end.y, 0.1), hash(name), result), false, "remnant " + name)
+		var task := JobPool.submit(_broken_arrays.bind(_surfaces_of(src), maxf(src.get_aabb().end.y, 0.1), hash(name), result), JobPool.FAR, "remnant " + name)
 		_remnant_jobs[name] = [task, result]
 	return false
 
@@ -3366,7 +3832,7 @@ static func remnant_ready(name: String) -> bool:
 static func _finish_remnants() -> int:
 	var made := 0
 	for name in _remnant_jobs.keys():
-		if WorkerThreadPool.is_task_completed(_remnant_jobs[name][0]):
+		if JobPool.is_done(_remnant_jobs[name][0]):
 			remnant_mesh(name)
 			made += 1
 	return made

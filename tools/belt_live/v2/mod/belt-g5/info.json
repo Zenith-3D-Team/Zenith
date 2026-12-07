@@ -1,0 +1,9 @@
+{
+  "name": "belt-g5",
+  "version": "0.0.1",
+  "title": "Zenith belt v2 Space Age probe",
+  "author": "Zenith",
+  "description": "Scratch measurement mod for spoilage on belts and Aquilo freezing/thawing in Factorio 2.1 Space Age.",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1.0", "space-age"]
+}

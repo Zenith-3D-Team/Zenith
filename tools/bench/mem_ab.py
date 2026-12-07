@@ -7,6 +7,11 @@ Godot process's working set and private bytes are sampled every 10 s from outsid
 <out>/<n>-<variant>/{rss.tsv,godot.log} and <out>/table.md (RSS at 30 s, 60 s and the end, Godot's
 static memory, the renderer's video memory and the pipelines compiled, from the last MEM line).
 
+Each variant's client runs "as shipped" by default (tools/test_profile.py: the Zenith pack and the release's
+add-ons, the in-repo ones from that variant's checkout) on a fresh settings file; --profile bare (or --bare):
+built-in packs, no add-ons; --profile old: the three in-repo add-ons and no pack, as before. Each variant's
+profile line is printed and heads table.md.
+
 Headless by default (the dummy renderer: no GPU or driver memory). The renderer's share only shows
 with --window, which opens a game window: run that only when nobody is using the PC.
 
@@ -30,6 +35,7 @@ import time
 TOOLS = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import scratch_server  # noqa: E402
+import test_profile  # noqa: E402
 
 GODOT = os.environ.get("GODOT", "godot")
 ADDONS = ("immersive-enemies", "immersive-weather", "cinematic-shaders")
@@ -66,8 +72,35 @@ def godot_memory(pid: int) -> tuple[int, int, int]:
     return (int(out[0]), int(out[1]), int(out[2])) if len(out) == 3 else (0, 0, 0)
 
 
+def variant_profile(tree: pathlib.Path, args) -> dict:
+    """The variant's profile (tools/test_profile.py, its own checkout's add-ons); --profile old: the three
+    add-ons once in addons-src/ (an older checkout's own, else their clones: test_profile.addon_folder) and no
+    pack, as this tool ran before."""
+    if getattr(args, "profile", None) == "old":
+        addons = []
+        for a in ADDONS:
+            folder = tree / "addons-src" / a
+            if not (folder / "addon.json").is_file():
+                folder, _how = test_profile.addon_folder(a, tree)
+            if folder is not None:
+                addons.append(pathlib.Path(folder).as_posix())
+        return {"profile": "old", "args": ["--addons=" + ",".join(addons)],
+                "line": "profile: old (no Zenith pack; add-ons: %s)" % ", ".join(pathlib.Path(a).name for a in addons)}
+    return test_profile.for_tool(test_profile.chosen(args), tree)
+
+
+def client_cmd(tree, switches, out_dir, args, port, profile) -> list:
+    settings = test_profile.fresh_settings((out_dir / "settings.cfg").resolve())
+    return [GODOT, "--audio-driver", "Dummy"] + ([] if args.window else ["--headless"]) + [
+        "--path", str(tree / "client"), "--log-file", str((out_dir / "godot.log").resolve()), "--",
+        f"--factorio-port={port}", f"--port={port + 1}", f"--settings-file={settings.as_posix()}"] + list(profile["args"]) + [
+        "--mem-log", f"--quit-probe={args.minutes * 60:.0f}"] + switches
+
+
 def run_variant(label, tree, switches, out_dir, args, port) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
+    profile = variant_profile(tree, args)
+    print(f"  {label}: {profile['line']}", flush=True)
     if free_mb() < args.min_free_mb:
         raise SystemExit(f"free RAM under {args.min_free_mb} MB: not starting {label}")
     save = pathlib.Path(tempfile.mkdtemp(prefix="mem-ab-")) / "save.zip"
@@ -78,11 +111,7 @@ def run_variant(label, tree, switches, out_dir, args, port) -> dict:
     proc = None
     try:
         srv.start(wait_timeout=120)
-        addons = ",".join(str(tree / "addons-src" / a) for a in ADDONS if (tree / "addons-src" / a).is_dir())
-        cmd = [GODOT, "--audio-driver", "Dummy"] + ([] if args.window else ["--headless"]) + [
-            "--path", str(tree / "client"), "--log-file", str((out_dir / "godot.log").resolve()), "--",
-            f"--factorio-port={port}", f"--port={port + 1}", f"--settings-file={(out_dir / 'settings.cfg').resolve()}",
-            f"--addons={addons}", "--mem-log", f"--quit-probe={args.minutes * 60:.0f}"] + switches
+        cmd = client_cmd(tree, switches, out_dir, args, port, profile)
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
         t0 = time.time()
@@ -119,7 +148,7 @@ def run_variant(label, tree, switches, out_dir, args, port) -> dict:
 
     return {"label": label, "ws30": at(30), "ws60": at(60), "ws_end": rows[-1][1] if rows else 0, "peak": peak,
             "static": mem[1] if mem else None, "video": mem[2] if mem else None,
-            "pipes": sum(mem[5:]) if mem else None, "switches": " ".join(switches)}
+            "pipes": sum(mem[5:]) if mem else None, "switches": " ".join(switches), "profile": profile["line"]}
 
 
 def main():
@@ -132,6 +161,10 @@ def main():
     ap.add_argument("--port", type=int, default=36900)
     ap.add_argument("--min-free-mb", type=int, default=8192)
     ap.add_argument("--stop-free-mb", type=int, default=3072)
+    ap.add_argument("--profile", choices=test_profile.PROFILES + ("old",), default=None,
+                    help="each variant's client as shipped (the Zenith pack, the release's add-ons from that checkout; the "
+                         "default), bare (built-in packs, no add-ons), or old (three in-repo add-ons, no pack: as before)")
+    ap.add_argument("--bare", action="store_true", help="the same as --profile bare")
     args = ap.parse_args()
     out = pathlib.Path(args.out)
     results = []
@@ -141,7 +174,8 @@ def main():
         r = run_variant(label, tree, switches, out / f"{i + 1}-{slug(label)}", args, args.port + 10 * i)
         print("  ", r, flush=True)
         results.append(r)
-    lines = [f"Client memory ({'window' if args.window else 'headless'}, {args.minutes:g} min, MB)", "",
+    lines = [f"Client memory ({'window' if args.window else 'headless'}, {args.minutes:g} min, MB)", ""] + [
+             f"- {r['label']}: {r['profile']}" for r in results] + ["",
              "| variant | RSS 30 s | RSS 60 s | RSS end | peak | static | video | pipelines | switches |",
              "|---|---|---|---|---|---|---|---|---|"]
     for r in results:

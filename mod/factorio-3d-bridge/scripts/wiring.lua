@@ -4,15 +4,24 @@
 -- (electronics for copper, circuit network for red and green), as in Factorio.
 --
 -- Commands run from on_packet, which every peer replays in the same order.
+--
+-- QOL U1: as Factorio 2.0's undo has wire-added and wire-removed actions, each wire made or taken
+-- away (and a pole's cables removed, as one action) is an undo entry (history.lua, `wire` /
+-- `wire removal`): undo takes the wire away again or puts it back, redo the other way.
+-- `/f3d-perf undo_wires_tiles off`: not remembered, as before.
 
 local puppet = require("scripts.puppet")
 local world = require("scripts.world")
 local transport = require("scripts.transport")
+local history = require("scripts.history")
+local perf = require("scripts.perf")
 
 local M = {}
 
 local COMBINATORS = { ["arithmetic-combinator"] = true, ["decider-combinator"] = true, ["selector-combinator"] = true }
 local RESEARCH = { w = "electronics", r = "circuit-network", g = "circuit-network" }
+-- Factorio's words for the wires in its undo tooltips ([gui-undo-redo-wire-type]).
+local WIRE_NAMES = { w = "copper", r = "red", g = "green" }
 
 -- Which of the entity's connectors a click at (mx, my) means: a combinator's output is on the side
 -- it faces, its input the other; a power switch has a copper connector on each side.
@@ -48,11 +57,11 @@ local function end_entity(c, ref)
   end
   local e = puppet.find_target(c.surface, ref)
   if not (e and e.valid) then
-    puppet.message("Nothing to wire there")
+    puppet.refuse_any("Nothing to wire there")
     return nil
   end
   if not puppet.can_reach(c, e) then
-    puppet.message("Out of reach")
+    puppet.refuse("Out of reach")
     return nil
   end
   return e
@@ -60,8 +69,10 @@ end
 
 local function resend(...)
   local s = storage.f3d
+  local seen = {}
   for _, e in ipairs({ ... }) do
-    if e.valid and e.unit_number and world.is_subscribed(e.surface, e.position) then
+    if e.valid and e.unit_number and not seen[e.unit_number] and world.is_subscribed(e.surface, e.position) then
+      seen[e.unit_number] = true
       local p = e.position
       transport.send_reliable_priority({ t = "upd", e = world.record(e) }, math.floor(p.x / 32), math.floor(p.y / 32))
       if s.wire_sigs then
@@ -70,6 +81,53 @@ local function resend(...)
     end
   end
 end
+
+-- One end of a wire for its undo entry: the entity (and where it stood, should it be rebuilt) and
+-- which of its connectors.
+local function end_of(e, id)
+  return { e = e, name = e.name, position = e.position, surface = e.surface.index, id = id }
+end
+
+local function remember(added, list)
+  if #list > 0 and perf.on("undo_wires_tiles") then
+    history.record({ what = added and "wire" or "wire removal", force = list[1].a.e.force.name, list = list })
+  end
+end
+
+-- The connector an end names now: its entity, or one of the same name built where it stood.
+local function connector_of(rec)
+  local e = rec.e
+  if not (e and e.valid) then
+    local surface = game.get_surface(rec.surface)
+    e = surface and surface.find_entity(rec.name, rec.position) or nil
+  end
+  if not (e and e.valid) then
+    return nil
+  end
+  local ok, conn = pcall(function() return e.get_wire_connector(rec.id, true) end)
+  return ok and conn or nil
+end
+
+-- Undo of an addition and redo of a removal take the wires away; the other two put them back.
+local function reverse(entry, back)
+  local connect = (entry.what == "wire") ~= back
+  local touched = {}
+  for _, w in ipairs(entry.list) do
+    local ca, cb = connector_of(w.a), connector_of(w.b)
+    if ca and cb then
+      if not connect then
+        ca.disconnect_from(cb)
+      elseif not ca.is_connected_to(cb) then
+        ca.connect_to(cb, false)
+      end
+      touched[#touched + 1] = ca.owner
+      touched[#touched + 1] = cb.owner
+    end
+  end
+  resend(table.unpack(touched))
+end
+history.kinds["wire"] = reverse
+history.kinds["wire removal"] = reverse
 
 -- {k = "r" | "g" | "w", a = {u, p, x, y, mx?, my?}, b = {...}}: connects the two ends, or
 -- disconnects them if that wire is already there.
@@ -80,29 +138,37 @@ function M.wire(cmd)
     return
   end
   if not researched(c, kind) then
-    return puppet.message("Requires research: " .. (kind == "w" and "Electronics" or "Circuit network"))
+    return puppet.refuse_any("Requires research: " .. (kind == "w" and "Electronics" or "Circuit network"))
   end
   local a = end_entity(c, cmd.a)
   local b = a and end_entity(c, cmd.b)
   if not b then
     return
   end
-  local ca = a.get_wire_connector(M.connector_id(a, kind, (tonumber(cmd.a.mx) or 0) / 256, (tonumber(cmd.a.my) or 0) / 256), true)
-  local cb = b.get_wire_connector(M.connector_id(b, kind, (tonumber(cmd.b.mx) or 0) / 256, (tonumber(cmd.b.my) or 0) / 256), true)
+  local ida = M.connector_id(a, kind, (tonumber(cmd.a.mx) or 0) / 256, (tonumber(cmd.a.my) or 0) / 256)
+  local idb = M.connector_id(b, kind, (tonumber(cmd.b.mx) or 0) / 256, (tonumber(cmd.b.my) or 0) / 256)
+  local ca = a.get_wire_connector(ida, true)
+  local cb = b.get_wire_connector(idb, true)
   if not (ca and cb) or ca == cb then
-    return puppet.message(kind == "w" and "Copper wire connects electric poles and power switches" or "That can't take a circuit wire")
+    return puppet.refuse_any(kind == "w" and "Copper wire connects electric poles and power switches" or "That can't take a circuit wire")
   end
-  if ca.is_connected_to(cb) then
+  local added = not ca.is_connected_to(cb)
+  local sound = "wire_disconnect"
+  if not added then
     ca.disconnect_from(cb)
   else
     if not ca.can_wire_reach(cb) then
-      return puppet.message("Wire can't reach that far")
+      return puppet.refuse_any("Wire can't reach that far")
     end
     if not ca.connect_to(cb, false) then
-      return puppet.message("Can't connect these")
+      return puppet.refuse_any("Can't connect these")
     end
+    sound = "wire_connect_pole"
   end
+  remember(added, { { a = end_of(a, ida), b = end_of(b, idb), nm = WIRE_NAMES[kind] } })
   resend(a, b)
+  -- v032-snd-w2: Factorio's wire sound for what happened (UDP only).
+  transport.send_now({ t = "ui_sfx", s = sound })
 end
 
 -- {u, p, x, y}: removes every copper cable of a pole (Factorio's "remove pole cables").
@@ -116,18 +182,25 @@ function M.clear(cmd)
     return
   end
   if e.type ~= "electric-pole" then
-    return puppet.message("Only electric poles have cables to remove")
+    return puppet.refuse_any("Only electric poles have cables to remove")
   end
   local conn = e.get_wire_connector(defines.wire_connector_id.pole_copper, false)
   if not conn then
     return
   end
-  local others = {}
+  local others, list = {}, {}
   for _, connection in pairs(conn.connections) do
-    others[#others + 1] = connection.target.owner
+    local target = connection.target
+    others[#others + 1] = target.owner
+    list[#list + 1] = { a = end_of(e, defines.wire_connector_id.pole_copper), b = end_of(target.owner, target.wire_connector_id),
+      nm = "copper" }
   end
   conn.disconnect_all()
+  remember(false, list)
   resend(e, table.unpack(others))
+  if #others > 0 then
+    transport.send_now({ t = "ui_sfx", s = "wire_disconnect" })
+  end
 end
 
 return M

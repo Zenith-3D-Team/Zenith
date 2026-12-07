@@ -18,12 +18,15 @@ uniform float wind_amount = 0.08;
 
 varying float v_height;
 varying vec2 world_xz;
+varying float v_wilt;
 
 void vertex() {
 	vec2 at = MODEL_MATRIX[3].xz;
 	float sx = max(length(MODEL_MATRIX[0].xyz), 0.001);
 	float local_y = max(VERTEX.y, 0.0);
 	v_height = local_y;
+	v_wilt = foliage_wilt_at(at);
+	float w = clamp(v_wilt, 0.0, 1.0);
 
 	if (grass_mode) {
 		float grow = grass_grow(at);
@@ -35,6 +38,13 @@ void vertex() {
 			local_y *= grow;
 			v_height = local_y;
 		}
+	}
+
+	if (w > 0.001) {
+		VERTEX.y *= mix(1.0, 0.44, w);
+		VERTEX.x += local_y * 0.42 * w;
+		local_y *= mix(1.0, 0.44, w);
+		v_height = local_y;
 	}
 
 	if (sway_enabled && f3d_grass_wind > 0.01 && local_y > 0.001) {
@@ -60,7 +70,7 @@ void fragment() {
 		ALPHA_SCISSOR_THRESHOLD = 0.4;
 	}
 	float ao = mix(0.84, 1.05, clamp(v_height * 2.2, 0.0, 1.0));
-	ALBEDO = base * ao * exposure;
+	ALBEDO = wilt_plant_albedo(base * ao * exposure, v_wilt, world_xz);
 	ROUGHNESS = plant_roughness(0.92);
 	SPECULAR = plant_specular();
 	METALLIC = 0.0;

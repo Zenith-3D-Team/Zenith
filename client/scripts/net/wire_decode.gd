@@ -29,9 +29,12 @@ static var _native: RefCounted = null
 
 const WIRE_MAGIC := 0xF3
 ## The highest wire version read (the hello's `bin`): 1 mv; 2 bs and bfar too; 3 chunk, ents, st and ih too;
-## 4 rb too; 5 bs's crossing hints (`sx`: a block after qu's text, only in a part that has some). A datagram's
-## second byte is the version the bridge answered.
-const WIRE_VERSION := 5
+## 4 rb too; 5 bs's crossing hints (`sx`: a block after qu's text, only in a part that has some); 6 bs's lane
+## groups (`lg`: a block after sx's, which a part with groups always has, maybe empty); 7 bs's sources' schedule
+## (`ss`, `sv`, `sb`: three blocks after lg's, which a part with them always has, maybe empty; belt_sched.gd). A
+## 8 bs's lane groups' summaries (`gs`: a block after sb's, which a part with them always has, sx's to sb's maybe
+## empty; belt_groups.gd). A datagram's second byte is the version the bridge answered.
+const WIRE_VERSION := 8
 const KIND_JSON := 0
 const KIND_DG := 1
 const KIND_MV := 16
@@ -56,6 +59,11 @@ const BS_FIELDS := ["lm", "sl", "ew", "sh", "pc", "pu", "dl", "of"]
 const BS_STRIDE := {"lm": 12, "ew": 4, "sh": 2, "pc": 5, "pu": 3, "dl": 1, "of": 2}
 ## A `bs` crossing hint (wire version 5): unit, side, tick, out0, out1, in0, in1 (unique ids, 0: none).
 const SX_STRIDE := 7
+## The sources' schedule (wire version 7, belt_sim_sched.lua): numbers a record of ss, sv and sb.
+const SCHED_FIELDS := ["ss", "sv", "sb"]
+const SCHED_STRIDE := {"ss": 11, "sv": 12, "sb": 2}
+## A lane group's summary (wire version 8, belt_sim_group_sum.lua): gid, tick, count (< 0 light), front uid, front pos, hash.
+const GS_STRIDE := 6
 const LANE_KEYS := 8
 const FLAG_RELIABLE := 1
 ## An `mv` record: unit, prototype id, x, y (1/256 tile), orientation x 1000 (NO_ORIENTATION: none).
@@ -228,10 +236,44 @@ static func _bs(flags: int, packet: PackedByteArray, start: int, end: int, versi
 		return {}
 	if text_end != end:
 		var sx := _block(packet, text_end, end)
-		if sx.is_empty() or int(sx[1]) != end or (sx[0].size() % SX_STRIDE) != 0:
+		# (Wire version 6: a part with lane groups has sx's block (maybe empty), then lg's, [gid, flags, n, key x n].)
+		if sx.is_empty() or (int(sx[1]) != end and version < 6) or (sx[0].size() % SX_STRIDE) != 0:
 			return {}
 		if sx[0].size() > 0:
 			msg["sx"] = _wide(sx[0])
+		if int(sx[1]) != end:
+			var lg := _block(packet, int(sx[1]), end)
+			# (Wire version 7: a part with the schedule has lg's block (maybe empty), then ss's, sv's and sb's.)
+			if lg.is_empty() or (int(lg[1]) != end and version < 7) or not lg_ok(lg[0]):
+				return {}
+			if lg[0].size() > 0:
+				msg["lg"] = _wide(lg[0])
+			if int(lg[1]) != end:
+				var at := int(lg[1])
+				for field: String in SCHED_FIELDS:
+					var blk := _block(packet, at, end)
+					if blk.is_empty() or (blk[0].size() % int(SCHED_STRIDE[field])) != 0:
+						return {}
+					at = int(blk[1])
+					if blk[0].size() > 0:
+						msg[field] = _wide(blk[0])
+				if at != end and version >= 8:
+					var gblk := _block(packet, at, end)
+					if gblk.is_empty() or (gblk[0].size() % GS_STRIDE) != 0:
+						return {}
+					at = int(gblk[1])
+					if gblk[0].size() > 0:
+						msg["gs"] = _wide(gblk[0])
+				# (Wire version 8: a part with whole group reads has gs's block (maybe empty), then gr's.)
+				if at != end and version >= 8:
+					var rblk := _block(packet, at, end)
+					if rblk.is_empty() or not gr_ok(rblk[0]):
+						return {}
+					at = int(rblk[1])
+					if rblk[0].size() > 0:
+						msg["gr"] = _wide(rblk[0])
+				if at != end:
+					return {}
 	var ids: Variant = uids[0]
 	if n > 0 or ids.size() > 0:
 		var names := packet.slice(p, text_end).get_string_from_utf8().split(",")
@@ -243,6 +285,37 @@ static func _bs(flags: int, packet: PackedByteArray, start: int, end: int, versi
 			qu.append(names[j])
 		msg["qu"] = qu
 	return msg
+
+
+## Whether `lg` numbers are whole records [gid, flags, n >= 1, key x n].
+static func lg_ok(numbers: Variant) -> bool:
+	var size: int = numbers.size()
+	var i := 0
+	while i < size:
+		if i + 3 > size:
+			return false
+		var n := int(numbers[i + 2])
+		if n < 1 or i + 3 + n > size:
+			return false
+		i += 3 + n
+	return true
+
+
+## Whether `gr` numbers are whole records [gid, tick, lanes, seq, key, n, (uid, item, pos, stack) x n] (belt-predict
+## P7, belt_sim_group_read.lua); empty is whole.
+static func gr_ok(numbers: Variant) -> bool:
+	var size: int = numbers.size()
+	var i := 0
+	while i < size:
+		if i + 6 > size:
+			return false
+		var lanes := int(numbers[i + 2])
+		var seq := int(numbers[i + 3])
+		var n := int(numbers[i + 5])
+		if lanes < 1 or seq < 0 or seq >= lanes or n < 0 or i + 6 + n * 4 > size:
+			return false
+		i += 6 + n * 4
+	return true
 
 
 static func _wide(numbers: Variant) -> PackedInt64Array:

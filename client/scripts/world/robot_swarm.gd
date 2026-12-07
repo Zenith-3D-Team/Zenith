@@ -38,6 +38,15 @@ const BOUNDS := AABB(Vector3(-100000.0, -100.0, -100000.0), Vector3(200000.0, 40
 const CARGO_SLICE := 64
 const WORK_LOOK := 0.1
 const CHARGE_SPARK_EVERY := 0.22
+## Inward claw grip angle (radians) on logistic-robot thrusters while carrying cargo.
+const CARGO_GRIP_ANGLE := 0.52
+
+var cargo_grip_enabled := true:
+	set(value):
+		if cargo_grip_enabled == value:
+			return
+		cargo_grip_enabled = value
+		_apply_cargo_grip()
 
 
 class Bot:
@@ -120,6 +129,16 @@ func add(unit: int, proto_name: String) -> Bot:
 	batch.bots.append(bot)
 	batch.slots.push_back(bot.record)
 	return bot
+
+
+## Room in a kind's batch for `n` more robots at once (one instance_count change) instead of a doubling at a time.
+func reserve(proto_name: String, n: int) -> void:
+	var batch: Batch = _batches.get(proto_name)
+	if batch == null:
+		batch = _make_batch(proto_name)
+		_batches[proto_name] = batch
+	if batch.source != null:
+		_grow(batch, batch.bots.size() + n)
 
 
 ## Its record's flags for a new robot: animated (not a combat robot), a builder, carrying cargo.
@@ -542,14 +561,53 @@ func _make_batch(proto_name: String) -> Batch:
 		var mesh: Mesh = entry[0]
 		if mesh == null:
 			continue
+		var code := int(entry[1])
+		var pivot: Transform3D = entry[2]
+		var grip_a := CARGO_GRIP_ANGLE if (cargo_grip_enabled and batch.kind == "logistic" and code == 1) else 0.0
+		var grip_h := _hinge_radius(mesh, pivot.origin) if (batch.kind == "logistic" and code == 1) else 0.28
 		var t0 := Time.get_ticks_usec()
-		var robot_mesh := _robot_mesh(mesh, int(entry[1]), entry[2], batch.kind != "")
+		var robot_mesh := _robot_mesh(mesh, code, pivot, batch.kind != "", grip_a, grip_h)
 		Probing.add("rb_mesh", t0)
 		t0 = Time.get_ticks_usec()
 		batch.parts.append(_instance(robot_mesh, null))
 		batch.shadows.append(_instance(mesh, _shadow()))
 		Probing.add("rb_instances", t0)
 	return batch
+
+
+func _apply_cargo_grip() -> void:
+	var grip_val := CARGO_GRIP_ANGLE if cargo_grip_enabled else 0.0
+	for batch: Batch in _batches.values():
+		if batch.kind != "logistic":
+			continue
+		for mmi in batch.parts:
+			var mm := mmi.multimesh
+			if mm == null or mm.mesh == null:
+				continue
+			for s in mm.mesh.get_surface_count():
+				var mat := mm.mesh.surface_get_material(s) as ShaderMaterial
+				if mat != null and int(mat.get_shader_parameter("robot_part")) == 1:
+					mat.set_shader_parameter("robot_grip", grip_val)
+
+
+static func _hinge_radius(mesh: Mesh, pivot: Vector3) -> float:
+	if mesh == null:
+		return 0.28
+	var sum_r := 0.0
+	var n := 0
+	var y_min := pivot.y - 0.06
+	for s in mesh.get_surface_count():
+		var arrays := ModelLods.arrays_of(mesh, s)
+		if arrays.is_empty() or not (arrays[Mesh.ARRAY_VERTEX] is PackedVector3Array):
+			continue
+		var verts := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
+		for v in verts:
+			if v.y >= y_min:
+				sum_r += Vector2(v.x - pivot.x, v.z - pivot.z).length()
+				n += 1
+	if n <= 0:
+		return 0.28
+	return clampf(sum_r / float(n), 0.12, 0.40)
 
 
 func _instance(mesh: Mesh, material: Material) -> MultiMeshInstance3D:
@@ -572,7 +630,7 @@ func _instance(mesh: Mesh, material: Material) -> MultiMeshInstance3D:
 ## A copy of a part's mesh whose model materials use the robot shader, told which part it is.
 ## Built from the CPU arrays and copied materials: duplicate() reads both back from the
 ## RenderingServer, which waits for the render thread when it runs on its own.
-static func _robot_mesh(mesh: Mesh, code: int, pivot: Transform3D, bobs: bool) -> Mesh:
+static func _robot_mesh(mesh: Mesh, code: int, pivot: Transform3D, bobs: bool, grip_angle := 0.0, grip_hinge := 0.28) -> Mesh:
 	var out := ArrayMesh.new()
 	var source := mesh as ArrayMesh
 	for i in mesh.get_surface_count():
@@ -607,6 +665,8 @@ static func _robot_mesh(mesh: Mesh, code: int, pivot: Transform3D, bobs: bool) -
 		copy.set_shader_parameter("robot_axis", pivot.basis.x.normalized())
 		copy.set_shader_parameter("robot_bob", VehicleAnim.ROBOT_BOB if bobs else 0.0)
 		copy.set_shader_parameter("robot_bob_rate", VehicleAnim.ROBOT_BOB_RATE)
+		copy.set_shader_parameter("robot_grip", grip_angle)
+		copy.set_shader_parameter("robot_grip_hinge", grip_hinge)
 		out.surface_set_material(i, copy)
 	Probing.add("rb_materials", tm)
 	return out

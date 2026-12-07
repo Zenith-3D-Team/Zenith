@@ -25,6 +25,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 import pathlib
 import re
 import statistics
@@ -1063,15 +1064,23 @@ def _score_release_pillar(root: pathlib.Path, git_repo: pathlib.Path | None, rev
     win_user_re = re.compile(r"[A-Za-z]:[\\/]Users[\\/](?!\.\.\.)[A-Za-z0-9_.-]+")
     leak_hits: list[str] = []
     scan_exts = {".py", ".gd", ".lua", ".md", ".json", ".ps1", ".sh", ".cfg", ".yml", ".yaml", ".txt"}
-    for p in _rglob_sorted(root, "*"):
-        rel = p.relative_to(root).as_posix()
-        if rel.startswith(("art-src/", ".git/", "client/assets/")):
-            continue
-        if p.suffix.lower() not in scan_exts or _is_private(rel):
-            continue
-        txt = _read_text(p)
-        if win_user_re.search(txt) or any(s in txt for s in forbidden_extras):
-            leak_hits.append(rel)
+    prune_names = {".git", ".godot", ".venv", ".claude", ".agents", ".codex", "art-src", "dist", "__pycache__", "node_modules"}
+    prune_rel = ("client/assets/", "server/factorio/", "server/data/", "server/saves/")
+    for dirpath, dirnames, filenames in os.walk(root):
+        dir_rel = pathlib.Path(dirpath).relative_to(root).as_posix()
+        dir_prefix = "" if dir_rel == "." else dir_rel + "/"
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in prune_names and not (dir_prefix + d + "/").startswith(prune_rel) and not _is_private(dir_prefix + d + "/")
+        )
+        for fname in sorted(filenames):
+            p = pathlib.Path(dirpath) / fname
+            rel = dir_prefix + fname
+            if p.suffix.lower() not in scan_exts or _is_private(rel):
+                continue
+            txt = _read_text(p)
+            if win_user_re.search(txt) or any(s in txt for s in forbidden_extras):
+                leak_hits.append(rel)
 
     leak_pts = (1.0 if has_leak_scan else 0.0) + (1.0 if len(leak_hits) == 0 else 0.0)
     m_leak = _make_metric(

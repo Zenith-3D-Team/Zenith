@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Factorio's interface in Zenith</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=3; summary=Factorio's windows, hotkeys and Alt-mode redrawn in Godot from data the bridge mod sends.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}svg .mut{fill:var(--muted)}
+.fig svg.wide{min-width:700px}.fig canvas{width:100%}
+.controls button,.controls select,.controls input[type=search]{min-height:34px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
+.controls input[type=range]{min-width:160px;min-height:34px}.controls label{display:flex;gap:6px;align-items:center;min-height:34px}.controls input[type=checkbox]{width:20px;height:20px}
+.bar{height:16px;border-radius:3px;background:var(--accent2)}.bar.new{background:var(--ok)}.bar.old{background:var(--warn)}
+
+.grid{display:grid;grid-template-columns:repeat(12,32px);gap:2px;width:max-content}
+.grid button{width:32px;height:32px;padding:0;border:1px solid var(--line);background:var(--code);border-radius:3px;cursor:pointer;color:var(--fg);font-size:11px}
+.grid button.hit{background:var(--warn);border-color:var(--warn)}.grid button.new{background:var(--ok);border-color:var(--ok)}
+.rows{display:grid;grid-template-columns:minmax(110px,160px) 1fr;gap:6px 10px;align-items:center;font-size:13px}
+.rows .bar{min-width:2px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Factorio's interface in Zenith</h1>
+<p class="lead">Factorio's windows, hotkeys and Alt-mode redrawn in Godot from data the bridge mod sends.</p>
+
+<h2>What it does and why</h2>
+<p>Zenith aims at Factorio's interface 1:1: the same windows, slots, tooltips and keys. Factorio stays the simulation, so the windows hold no game logic: the bridge mod sends what a window shows (inventories, recipes, machine settings, research) and the client sends back clicks and edits as commands; Factorio decides the result. <code>client/scripts/ui/factorio/ui_model.gd</code> is the one place where bridge messages become UI state and UI actions become commands; the windows only read from it and redraw on its signals. The folder holds about 100 scripts (<code>factorio_ui.gd</code> is the root).</p>
+<p><strong>Alt-mode</strong> is the icon overlay over machines, chests and pipes (the Alt key). It is its own system, built per chunk (a 32x32-tile block of map) and sorted in C++.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg class="wide" viewBox="0 0 920 240" role="img" aria-label="UI data flow">
+<rect class="box" x="10" y="20" width="190" height="86" rx="6"/><text x="20" y="42">bridge mod</text><text x="20" y="60">window data, prototypes (pedia),</text><text x="20" y="76">alt-mode rows: ac / am / aiu / fl</text><text x="20" y="92">recipes, techs, inventory</text>
+<rect class="box" x="245" y="20" width="210" height="86" rx="6"/><text x="255" y="42">Bridge (autoload)</text><text x="255" y="60">client/scripts/net/bridge.gd</text><text x="255" y="76">messages in, commands out</text>
+<path class="a" d="M200 63H245"/>
+<rect class="box" x="500" y="0" width="200" height="60" rx="6"/><text x="510" y="22">ui_model.gd, factorio_ui.gd</text><text x="510" y="40">state, windows, hotkeys, tips</text>
+<rect class="box" x="500" y="80" width="200" height="60" rx="6"/><text x="510" y="102">world.gd, chunk_view.gd</text><text x="510" y="120">per-chunk Alt-mode records</text>
+<path class="a" d="M455 45L500 30M455 80L500 110"/>
+<rect class="box" x="745" y="0" width="165" height="60" rx="6"/><text x="755" y="22">kit.gd, slot.gd</text><text x="755" y="40">widgets, styles</text>
+<rect class="box" x="745" y="80" width="165" height="60" rx="6"/><text x="755" y="102">alt_overlay.gd</text><text x="755" y="120">+ AltIconsNative (C++)</text>
+<path class="a" d="M700 30H745M700 110H745"/>
+<rect class="box" x="500" y="165" width="410" height="50" rx="6"/><text x="510" y="186">icons_ahead.gd, recipe_ahead.gd: icon and tooltip data</text><text x="510" y="203">fetched in the background after joining</text>
+<path class="a" d="M600 140V165" stroke-dasharray="4 4"/>
+<text x="10" y="150" class="mut">Clicks and edits go back through the Bridge; Factorio decides the result.</text>
+</svg><figcaption>Windows take the top path; Alt-mode icons the middle one; read-ahead work the bottom.</figcaption></figure>
+
+<h2>Try it: what rebuilds when one chunk changes</h2>
+<p>This is the real idea behind <code>--alt-incremental</code>, drawn as a 12x12 map of 144 chunks (the size of the base the figures were measured on). Click a chunk to say "a chest changed here". With the switch <strong>on</strong> (the default) only that chunk's chest contents, machine rows and fluid icons are built again; <strong>off</strong> rebuilds the whole map. The milliseconds are the measured headless figures (92 ms whole map, about 2 ms one chunk), not computed here.</p>
+<figure class="fig">
+<div class="controls"><label><input type="checkbox" id="inc" checked> <code>--alt-incremental</code> on</label><span id="gi" aria-live="polite">Click a chunk.</span></div>
+<div class="grid" id="gr"></div>
+<figcaption>Orange: chunks built again by the last change. Green: the changed chunk.</figcaption></figure>
+
+<h2>Try it: Alt-mode layers on a mock factory</h2>
+<p>Alt-mode draws icons over each machine in view: the recipe of an assembler, the filter of an inserter, what a chest holds, modules, fluids in pipes. Toggle layers on this mock factory. (An illustration, not real data.)</p>
+<figure class="fig">
+<svg id="fac" class="wide" viewBox="0 0 700 260" role="img" aria-label="Mock factory">
+<rect class="box" x="0" y="0" width="700" height="260"/>
+<g id="belts"><rect x="20" y="125" width="660" height="10" fill="var(--code)"/></g>
+<g><rect class="box" x="60" y="40" width="84" height="84" rx="6"/><text x="70" y="36">assembler</text></g>
+<g><rect class="box" x="260" y="40" width="84" height="84" rx="6"/><text x="270" y="36">assembler</text></g>
+<g><rect class="box" x="460" y="150" width="60" height="60" rx="6"/><text x="462" y="226">chest</text></g>
+<g><rect class="box" x="170" y="145" width="20" height="20" rx="3"/><text x="150" y="182">inserter</text></g>
+<g><rect x="560" y="60" width="100" height="10" rx="5" fill="var(--accent2)" opacity=".5"/><text x="560" y="54">pipe</text></g>
+<g id="L-recipe"><circle cx="102" cy="82" r="14" fill="var(--accent)"/><text x="94" y="86">Cu</text><circle cx="302" cy="82" r="14" fill="var(--accent)"/><text x="294" y="86">Gr</text></g>
+<g id="L-filter"><circle cx="180" cy="155" r="8" fill="var(--ok)"/><text x="176" y="159" style="font-size:9px">Fe</text></g>
+<g id="L-chest"><g fill="var(--warn)"><circle cx="478" cy="170" r="7"/><circle cx="496" cy="170" r="7"/><circle cx="478" cy="190" r="7"/></g></g>
+<g id="L-mods"><rect x="68" y="108" width="12" height="12" fill="var(--ok)"/><rect x="84" y="108" width="12" height="12" fill="var(--ok)"/><rect x="268" y="108" width="12" height="12" fill="var(--warn)"/></g>
+<g id="L-fluid"><circle cx="610" cy="65" r="9" fill="var(--accent2)"/></g>
+<g id="L-arrows"><path d="M170 175l20 0M190 175l-6-4M190 175l-6 4" stroke="var(--fg)" fill="none"/></g>
+</svg>
+<div class="controls" id="lay">
+<label><input type="checkbox" data-l="recipe" checked> recipe icons</label>
+<label><input type="checkbox" data-l="filter" checked> inserter filter</label>
+<label><input type="checkbox" data-l="chest" checked> chest contents</label>
+<label><input type="checkbox" data-l="mods"> module rows</label>
+<label><input type="checkbox" data-l="fluid" checked> fluid icons</label>
+<label><input type="checkbox" data-l="arrows"> inserter arrows</label>
+</div>
+<figcaption>Where the data comes from in the client: a machine's icon is in its record (<code>extra.ai</code>, kept per chunk in <code>ChunkView.alt</code> and changed by <code>aiu</code>); chest contents from <code>ac</code> (<code>world.gd</code> <code>alt_contents</code>); modules, packs, ammo and fuel rows from <code>am</code>; fluids from <code>fl</code>.</figcaption></figure>
+
+<h2>Alt-mode's caches</h2>
+<ul>
+<li>Only chunks in the camera's view are looked at; where icons overlap, the one nearest the camera is drawn in front: each icon goes into the first layer after every farther icon it overlaps, so the canvas still batches them. An assembler's icon is 1.2 tiles across (<code>ICON_TILES</code>), a chest's 0.7 of that, a fluid icon on a pipe 0.55 tiles.</li>
+<li><strong>Per-chunk caches</strong> (<code>--alt-incremental</code>): a changed chunk rebuilds only its own contents, machines and fluids (one chunk event 92 to about 2 ms on a 144-chunk base, measured headless; at most 3 ms of chunks a frame in view, the rest within a 1.5 ms budget).</li>
+<li><strong>Native sort</strong> (<code>--alt-native</code>): <code>AltIconsNative</code> sorts, packs and joins the icon instances in C++ (a turned view 13.8 to 0.4 ms, 72 chunks, measured headless).</li>
+<li><strong>Wave 4</strong>: new ground heights lift icons rather than rebuild every chunk (<code>--alt-relift</code>; 144 chunks 227 to 8.4 ms headless), rebuild signals with nothing changed do nothing (<code>--alt-quiet-builds</code>), cold icons are read on a worker (<code>--alt-icons-later</code>).</li>
+</ul>
+
+<h2>Tooltips and the recipe cache</h2>
+<p>A recipe's tooltip shows its own lines (ingredients, time, products, total raw) from the recipe list the client already has, then its product's stats (stack size, weight, the building's lines), which come from the product's Factoriopedia item page. Before, that page was asked for on the first hover, so the first tooltip came without its stats. Now <code>recipe_ahead.gd</code> asks for every recipe's products' pages after joining, <strong>two at a time</strong>, hand-craftable recipes first, and keeps them for the session and on disk (<code>PediaCache</code>, under the mod-graphics fingerprint, so a changed mod set asks again). <code>--recipe-cache=off</code> asks on the first hover as before.</p>
+<p>Building health and resistances show in item and recipe tooltips only where Factorio shows them (the prototype's <code>hide_resistances</code> is false: walls, gates and turrets in the base game; <code>--recipe-tooltip=full</code> lists every building). The recipe tooltip lists "Made in:" machines as icons (<code>--recipe-made-in=off</code> for the category text).</p>
+
+<h2>First opens</h2>
+<p>The tech tree (T), inventory (E) and map were slow the first time they opened. The fixes: icons are read on worker threads right after joining (<code>icons_ahead.gd</code>: up to 3 technology and 4 item reads at once; only the pictures are made on workers, textures on the main thread; <code>--icons-ahead=off</code>), the inventory's 110 slots and recipe grid are made in slices while the window is shut (<code>--inventory-prebuild=off</code>, <code>--crafting-rebuild=old</code>), the tech list is built hidden 12 slots a frame (<code>PREBUILD_STEP</code>, <code>--research-list=old</code>), and Vulcanus' territory stripes are one shader-drawn mesh (<code>--map-territory=old</code>). Pick a window to compare (numbers from <code>PROGRESS.md</code>/<code>STATUS.md</code>, ms of one first open):</p>
+<figure class="fig">
+<div class="controls"><label>Window <select id="fo"><option value="t">Tech tree (T)</option><option value="e">Inventory (E)</option><option value="m">Map open (Vulcanus)</option></select></label></div>
+<div class="rows" id="forows"></div>
+<figcaption id="focap"></figcaption></figure>
+
+<h2>Hotkeys</h2>
+<p>Zenith reads the keys the player has in Factorio's own controls from Factorio's <code>config.ini</code> (<code>client/scripts/player/factorio_keys.gd</code>): a binding Factorio's player changed, and the defaults Factorio writes as comments, become Zenith's defaults; a binding changed in Zenith's Settings, Controls still wins, and the "Use the keys set in Factorio" option turns this off. Mouse buttons cannot be used. A few Zenith options: <code>--type-search=off</code> (type to search a window), <code>--click-open-held=off</code>, <code>--power-bar=middle</code> (old armour-power bar position), <code>--splitter-ui=old</code>. Full list in <code>docs/SWITCHES.md</code>.</p>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li>The open machine screen arrives in <code>gui</code> messages every 30 ticks and right after a command; inventories, recipes, techs and the crafting queue come as their own messages; <code>ui_model.gd</code> turns them into signals the windows redraw on.</li>
+<li>A mod with the UI data sends slots, quickbar, crafting details and techs; an older mod sends only item totals, and then the inventory shows stacks in order followed by empty slots.</li>
+<li>Item and recipe stats are prototype data, so they are fetched once and cached; Alt-mode records change with the chunk (<code>aiu</code>), chests are read by the bridge about once a second while Alt-mode is on.</li>
+</ul>
+
+<h2>Switches</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>What off / old gives</th></tr>
+<tr><td><code>--alt-incremental=off</code></td><td>Rebuild Alt-mode's whole map for any chunk change, as before.</td></tr>
+<tr><td><code>--alt-native=off</code></td><td>Icon sort in GDScript, not <code>AltIconsNative</code>.</td></tr>
+<tr><td><code>--alt-relift=off</code>, <code>--alt-quiet-builds=off</code>, <code>--alt-icons-later=off</code></td><td>Wave 4's behaviours off.</td></tr>
+<tr><td><code>--alt-robot-items=off</code>, <code>--alt-splitter=old</code>, <code>--alt-pipe-range=old</code></td><td>Alt-mode extras off.</td></tr>
+<tr><td><code>--recipe-cache=off</code>, <code>--recipe-tooltip=full</code>, <code>--recipe-made-in=off</code></td><td>Tooltip data asked on first hover; every building's health shown; category text for "Made in".</td></tr>
+<tr><td><code>--icons-ahead=off</code>, <code>--inventory-prebuild=off</code>, <code>--crafting-rebuild=old</code>, <code>--research-list=old</code>, <code>--map-territory=old</code></td><td>First-open work back to first draw.</td></tr>
+<tr><td><code>--splitter-ui=old</code>, <code>--power-bar=middle</code>, <code>--type-search=off</code>, <code>--click-open-held=off</code></td><td>Window layouts and keys as before.</td></tr>
+</table></div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The Alt-mode, first-open and tooltip figures are headless measurements, except the ones tagged window (D3D12). The recipe-cache and Alt-mode changes were not checked in live Factorio.</li>
+<li>Mods' own windows are off by default; the UI's last differences from Factorio are an open item (P28 in <code>PROGRESS.md</code>).</li>
+<li>The tech tree's first open is still dominated by its icons (about 277 of them); icons are held from join (about 92 MB of technology textures), a smaller list texture is a later step.</li>
+<li>Inserter and machine arrows need <code>eprops</code>, which with Space Age came to 84 KB, over UDP's datagram limit; it is now sent in parts of about 30 KB (joined by <code>parts_join.gd</code>). An older bridge copy on a server can still lack them: see the entry <code>alt-broken</code> in <code>PROGRESS.md</code>.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/ui/factorio/factorio_ui.gd</code>: the root; <code>ui_model.gd</code>: messages to state; <code>kit.gd</code>, <code>slot.gd</code>: widgets.</li>
+<li><code>client/scripts/ui/factorio/alt_overlay.gd</code>, <code>client/scripts/world/alt_arrows.gd</code>: Alt-mode.</li>
+<li><code>client/native/belt_sim/src/alt_icons_native.cpp</code>: native icon sort and lift.</li>
+<li><code>client/scripts/ui/factorio/recipe_ahead.gd</code>, <code>icons_ahead.gd</code>, <code>pedia_cache.gd</code>: read-ahead.</li>
+<li><code>client/scripts/ui/factorio/research_window.gd</code>, <code>crafting_panel.gd</code>, <code>character_window.gd</code>: the first-open work.</li>
+<li><code>client/scripts/player/factorio_keys.gd</code>: keys from Factorio's config.</li>
+<li>PROGRESS.md anchors: alt-incremental, perf-hud-3, perf-w4-hud, recipe-tooltip, v032-first-open, splitter-ui.</li>
+</ul>
+</main>
+<script>
+(function(){
+function $(i){return document.getElementById(i)}
+var inputs=document.querySelectorAll('#lay input');
+function apply(){for(var i=0;i<inputs.length;i++){var g=$('L-'+inputs[i].dataset.l);if(g)g.style.display=inputs[i].checked?'':'none'}}
+for(var i=0;i<inputs.length;i++)inputs[i].onchange=apply;apply();
+/* per-chunk rebuild */
+var gr=$('gr'),cells=[],N=12;
+for(var k=0;k<N*N;k++){var b=document.createElement('button');b.type='button';b.setAttribute('aria-label','chunk '+(k%N)+','+Math.floor(k/N));(function(k){b.onclick=function(){hit(k)}})(k);gr.appendChild(b);cells.push(b)}
+function hit(k){var on=$('inc').checked;cells.forEach(function(c){c.className=''});
+ if(on){cells[k].className='new';$('gi').textContent='1 of 144 chunks built again (about 2 ms, measured headless).'}
+ else{cells.forEach(function(c){c.className='hit'});cells[k].className='new';$('gi').textContent='144 of 144 chunks built again (about 92 ms, measured headless).'}}
+$('inc').onchange=function(){cells.forEach(function(c){c.className=''});$('gi').textContent='Click a chunk.'};
+/* first opens: figures from STATUS.md / PROGRESS.md v032-first-open */
+var FO={t:{rows:[['Headless, before',913,'old','913'],['Headless, after',152,'new','107-152'],['Window D3D12, before',806,'old','806'],['Window D3D12, after',95,'new','95']],cap:'Tech tree first open: icons read ahead, list built hidden. After-bars drawn to the upper end of the range.'},
+ e:{rows:[['Headless, before',93,'old','93'],['Headless, after',79,'new','53-79'],['Window D3D12, before',69,'old','69'],['Window D3D12, after',58,'new','58']],cap:'Inventory first open: icons read ahead and slots made while shut (the crafting-grid part went from 8.7-10.3 to 0.65-0.95 ms headless).'},
+ m:{rows:[['Window D3D12 4K, before',160,'old','138-160'],['Window D3D12 4K, after',33,'new','11-33'],['Zoom step, before',420,'old','256-420'],['Zoom step, after',24,'new','11-24']],cap:'Map open on an Ep16 copy: territory stripes as one shader-drawn mesh. Bars drawn to the upper end of each range.'}};
+function fo(){var d=FO[$('fo').value],h='';d.rows.forEach(function(r){h+='<div>'+r[0]+'</div><div style="display:flex;align-items:center;gap:8px"><div class="bar '+r[2]+'" style="width:'+Math.max(2,r[1]/9.2)+'%"></div><span>'+r[3]+' ms</span></div>'});
+ $('forows').innerHTML=h;$('focap').textContent=d.cap}
+$('fo').onchange=fo;fo();
+})();
+</script>
+</body></html>

@@ -21,12 +21,14 @@ extends Node3D
 const WorldMirror := preload("res://scripts/world/world.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const AltOverlay := preload("res://scripts/ui/factorio/alt_overlay.gd")
+const InterfaceState := preload("res://scripts/ui/interface_state.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const CursorOverlay := preload("res://scripts/player/cursor_overlay.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const DropLane := preload("res://scripts/player/drop_lane.gd")
 
 ## [sprite under core/graphics, size in tiles] for the three kinds: Factorio's utility sprites
 ## indication_arrow (64 px at scale 0.5) and fluid_indication_arrow(_both_ways) (48 px at 0.5).
@@ -43,6 +45,15 @@ const CRAFTERS := ["assembling-machine", "furnace"]
 ## What else "machine arrows" covers, every connection of theirs (as in 2.1.23 with a fresh config).
 const MACHINES := ["boiler", "generator", "fusion-reactor", "fusion-generator"]
 const PUMPS := ["pump", "offshore-pump"]
+
+## Splitters' priority arrows: Factorio's Alt-mode draws its indication arrow on the half a splitter's
+## input or output priority picks, pointing along the belt (input at the back, output at the front),
+## and the filter icon on the output priority's half (alt_overlay.gd). --alt-splitter=old: no arrows,
+## the filter icon in the middle, as before.
+static var splitter_arrows_on := Switches.value("--alt-splitter").to_lower() != "old"
+const SPLITTERS := ["splitter", "lane-splitter"]
+## The arrow's size on a splitter's half (indication_arrow is a tile at scale 0.5).
+const SPLITTER_ARROW := 0.5
 
 ## --alt-arrows-opt=off: rebuild all MultiMeshes with fresh buffers and string key on every view shift.
 static var opt_enabled := Switches.on("--alt-arrows-opt")
@@ -155,7 +166,7 @@ func _process(delta: float) -> void:
 			_settings_key = key
 			_all_dirty = true
 	var camera := get_viewport().get_camera_3d() if is_inside_tree() else null
-	if not alt_mode or world == null or model == null or camera == null:
+	if not alt_mode or InterfaceState.hidden() or world == null or model == null or camera == null:
 		for l in _layers:
 			l.visible = false
 		for l in _icon_layers.values():
@@ -474,13 +485,23 @@ func chunk_arrows(cv) -> Array:
 			if proto == null:
 				continue
 		var t: String = proto.type
+		if splitter_arrows_on and SPLITTERS.has(t):
+			if r.extra.has("spr"):
+				var prio := WorldMirror.splitter_prio(r)
+				for a in splitter_arrows(t, r.pos, r.dir, prio[0], prio[1]):
+					out[INDICATION].append(transform(a[1], a[2], SPLITTER_ARROW if t == "splitter" else SPLITTER_ARROW * 0.6))
+					any = true
+			continue
 		var wanted := (inserters and t == "inserter") or (pumps and PUMPS.has(t)) \
 			or (machines and (CRAFTERS.has(t) or MACHINES.has(t)))
 		if not wanted:
 			continue
 		var x: Dictionary = (model.eprops.get(pid, {}) as Dictionary).get("x", {})
 		var fc = r.extra.get("fc")
-		for a in arrows_for(t, x, r.pos, r.dir, int(r.extra.get("fa", 0)), fc if fc is Array else []):
+		var arrows := arrows_for(t, x, r.pos, r.dir, int(r.extra.get("fa", 0)), fc if fc is Array else [])
+		if t == "inserter":
+			DropLane.apply_alt(arrows, world, x, r.pos, r.dir, r.extra.has("mi"))  # B6: on the lane a tie goes to
+		for a in arrows:
 			if int(a[0]) == ICON:
 				var fluid := str(a[3])
 				if not (out[ICON] as Dictionary).has(fluid):
@@ -551,10 +572,27 @@ static func arrows_for(type: String, x: Dictionary, pos: Vector2, dir: int, fa: 
 	return out
 
 
-## Lying flat at `at`, the sprite's top (north) turned to point along `way`.
-static func transform(at: Vector2, way: Vector2) -> Transform3D:
+## [[INDICATION, at, way], ...]: a splitter's priority arrows (`inp` / `outp` "left", "none" or
+## "right", the sides as seen looking along the belt), the input's on its back half and the output's
+## on its front half of the picked side, both pointing along the belt.
+static func splitter_arrows(type: String, pos: Vector2, dir: int, inp: String, outp: String) -> Array:
+	var out: Array = []
+	var fwd := _turn(Vector2(0, -1), dir)
+	var left := _turn(Vector2(-1, 0), dir)
+	var half := 0.5 if type == "splitter" else 0.25
+	for pair in [[inp, -0.25], [outp, 0.25]]:
+		var side := str(pair[0])
+		if side != "left" and side != "right":
+			continue
+		var at := pos + left * (half if side == "left" else -half) + fwd * float(pair[1])
+		out.append([INDICATION, at, fwd])
+	return out
+
+
+## Lying flat at `at`, the sprite's top (north) turned to point along `way` (`scale` times its size).
+static func transform(at: Vector2, way: Vector2, scale := 1.0) -> Transform3D:
 	var yaw := atan2(-way.x, -way.y)  # north (0, -1) -> 0, east (1, 0) -> -PI/2, as Godot turns about +Y
-	return Transform3D(Basis(Vector3.UP, yaw), Vector3(at.x, LIFT, at.y))
+	return Transform3D(Basis(Vector3.UP, yaw).scaled(Vector3.ONE * scale), Vector3(at.x, LIFT, at.y))
 
 
 static func _turn(v: Vector2, dir: int) -> Vector2:

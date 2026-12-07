@@ -61,6 +61,53 @@ def check_build_marks(c, hello, x, y):
             f"area = {{ {{ {bx - 8}, {by - 10} }}, {{ {bx + 8}, {by - 5} }} }} }})) do e.destroy({{ raise_destroy = true }}) end")
 
 
+def check_eprops(c, hello):
+    """alt-broken: what Alt-mode and hover draw for inserters, splitters, underground belts and pipes-to-ground, as the
+    client gets it on a join: `eprops` in parts each under UDP's 65,507 bytes, every part in (the owner's server ran an
+    old bridge copy that sent it whole, 84 KB, refused by Windows: no arrows, no underground reaches), the joined list
+    with the inserters' pickup/drop vectors (ip/id), the reaches (underground belt 5, pipe-to-ground 10), and a
+    splitter with priorities carrying them on its record (extra.spr) for the priority arrows."""
+    c.pump(3.0, every=hello)  # the handshake's later stages (eprops comes after ready)
+    n = c.eprops_count
+    live_lib.report(n >= 1 and c.eprops_parts == set(range(1, n + 1)),
+                    "eprops: every part received", f"parts {sorted(c.eprops_parts)} of {n}")
+    live_lib.report(0 < c.max_size.get("eprops", 0) <= 65507, "eprops: each datagram under UDP's 65,507 bytes",
+                    f"largest {c.max_size.get('eprops')} bytes")
+    ep = c.eprops or {}
+    x_of = lambda name: (((ep.get(c.proto_id(name)) or [None] * 4)[3:] or [{}])[0] or {})
+    for name in ("inserter", "fast-inserter", "long-handed-inserter"):
+        x = x_of(name)
+        live_lib.report("ip" in x and "id" in x, f"eprops: {name}'s pickup and drop vectors (ip, id) for its arrows",
+                        f"{len(ep)} records, {json.dumps(x)[:120]}")
+    for name, reach in (("underground-belt", 5), ("pipe-to-ground", 10)):
+        rec = ep.get(c.proto_id(name)) or [None]
+        live_lib.report(rec[0] == reach, f"eprops: {name}'s reach {reach} for the length markers", str(rec)[:120])
+    if not live_lib.clean_spot(c, hello):
+        live_lib.report(False, "eprops: no clean spot for the splitter")
+        return
+    x0, y0 = int(c.me["x"] / 256), int(c.me["y"] / 256)
+    out = live_lib.mod_lua(f"""
+local c = storage.f3d.puppet local s = c.surface
+local e = s.create_entity({{ name = "splitter", position = {{ {x0} + 4, {y0} + 4.5 }}, direction = defines.direction.north, force = c.force, raise_built = true }})
+if not e then rcon.print("none") return end
+e.splitter_input_priority = "left" e.splitter_output_priority = "right"
+rcon.print(e.unit_number)""".replace("\n", " "))
+    live_lib.report(out.isdigit(), "eprops: a splitter built with input left, output right", out)
+    if not out.isdigit():
+        return
+    cx, cy = (x0 + 4) // 32, (y0 + 4) // 32
+    c.send({"t": "sub", "c": [[cx, cy]]})
+    c.send({"t": "resync", "full": 0, "c": [[cx, cy]]})
+    spr = None
+    for m in c.pump(10.0, every=hello):
+        if m.get("t") in ("ents", "add", "upd"):
+            for e in (m["e"] if m["t"] == "ents" else [m["e"]]):
+                if e and e[0] == int(out) and len(e) > 5 and isinstance(e[5], dict):
+                    spr = e[5].get("spr", spr)
+    live_lib.report(spr == "lr", "eprops: the splitter's record carries its priorities (extra.spr) for the arrows", str(spr))
+    live_lib.mod_lua(f"local e = game.get_entity_by_unit_number({int(out)}) if e then e.destroy() end")
+
+
 def check_ui_parity(c, hello):
     """Factorio's world controls and entity windows (ui_actions.lua, entity_ui.lua)."""
     ug = c.proto_id("underground-belt")

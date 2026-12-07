@@ -58,7 +58,8 @@ const CONTENT_TYPES := ["container", "logistic-container", "linked-container", "
 ## The contents' headings by role, in Factorio's words.
 const ROLE_NAMES := {"chest": "Contents", "trash": "Trash", "cargo": "Cargo", "trunk": "Trunk", "ammo": "Ammo",
 	"input": "Input", "output": "Output", "robots": "Robots", "repair": "Repair packs", "fuel": "Fuel",
-	"burnt": "Burnt result"}
+	"burnt": "Burnt result",
+	"rq": "Pending deliveries", "pu": "Pending pickups", "ow": "On the way"}
 ## Slots a row in the contents' grids, and their size (the panel is 256 wide).
 const CONTENT_COLUMNS := 6
 const CONTENT_SLOT := 36
@@ -128,6 +129,47 @@ var _pack_models_version := -1
 var _last_mouse := Vector2.INF
 var _left_msec := -1
 var _heading := false
+## QOL E4: a ghost is asked about too (`hinfo`), and a ghost's or a building's item request proxy's pending
+## deliveries and pickups and what robots are bringing it are listed (_request_lines). `--ghost-tooltip=off`:
+## "Needs" alone, as before.
+static var ghost_requests := Switches.on("--ghost-tooltip")
+## QOL E3: Factorio's scroll-tooltip-up/-down (Shift + wheel, player_input.gd): the panel is as tall as the
+## room under it (max_height, factorio_ui.gd) and its lines scroll in it (scroll). `--tooltip-keys=off`: as
+## tall as its lines, running off the screen, as before.
+static var scrolls := Switches.on("--tooltip-keys")
+## The least of the lines kept showing when the room is short, and a wheel step (px at 100%).
+const SCROLL_LEAST := 60
+const SCROLL_STEP := 40
+## The most the panel may be tall (factorio_ui.gd: from under the minimap to the screen's foot); 0: no limit.
+var max_height := 0.0:
+	set(v):
+		if v != max_height:
+			max_height = v
+			_fit_height()
+## The lines' scroll (QOL E3): the lines' box in it, and the entity it was last scrolled back to the top for.
+var _scroll: ScrollContainer = null
+var _body: Control = null
+var _scroll_for: Object = null
+## walk-t10: the first hover's build cost 16-19 ms (4K walk), each later one a few: what a build does the first time
+## (status dots, the fonts' glyphs, the packs' pictures read, the line styles, names and Factoriopedia text) is done
+## while the panel is hidden after join, one step a frame (_prebuild_step), ending in a build of the lines for a
+## common machine that nobody sees (no hover-info request; at most one read-only Factoriopedia page asked for, which
+## it warms). `--hover-prebuild=off`: all of it at the first
+## hover, as before.
+static var prebuild := Switches.on("--hover-prebuild")
+## The steps left ([kind, arg]), null before they are planned (the welcome's prototypes known), and whether all ran.
+var _pre_plan = null
+var _pre_done := false
+## ModelPacks.version the packs' pictures were read for (read again for a new one).
+var _pre_packs := -1
+## The hidden build (_dry_build) is running: show_entity sends no hover-info request.
+var _dry := false
+## Steps run so far (tests, probes).
+var prebuild_steps := 0
+## The characters whose glyphs are drawn ahead in the title's and the lines' fonts.
+const GLYPHS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:;/%()+-×'\"!?<>=[]›"
+## The machines tried in turn for the hidden build (the first the prototypes have), then any of EFFECT_TYPES.
+const SAMPLES := ["assembling-machine-2", "assembling-machine-1", "electric-mining-drill", "stone-furnace"]
 
 
 func _ready() -> void:
@@ -197,7 +239,16 @@ func _ready() -> void:
 	for side in ["left", "right"]:
 		body.add_theme_constant_override("margin_" + side, Kit.px(6))
 	body.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	box.add_child(body)
+	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_body = body
+	_scroll = ScrollContainer.new()
+	_scroll.name = "LinesScroll"
+	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_NEVER
+	_scroll.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_scroll.follow_focus = false
+	box.add_child(_scroll)
+	_scroll.add_child(body)
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", Kit.px(2))
 	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -232,6 +283,8 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 		visible = false
 		_key = ""
 		_seen_rec = null
+		if prebuild and player != null and not _dry:
+			_prebuild_step()
 		return
 	if fast and not is_same(r, _seen_rec):
 		return
@@ -262,15 +315,16 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	var effects: Dictionary = _no_info
 	var burner: bool = str(stats.get("etype", "")) == "burner" and proto.type != "entity-ghost"
 	if model != null and r.unit > 0 and (proto.type in EFFECT_TYPES or electric or burner or proto.type in CONTENT_TYPES
-			or proto.type in PIPE_TYPES or inner_type in ["roboport", "logistic-container"]):
-		if not fast:
+			or proto.type in PIPE_TYPES or inner_type in ["roboport", "logistic-container"]
+			or (ghost_requests and proto.type == "entity-ghost")):
+		if not fast and not _dry:
 			model.ask_hover_info(r.unit, r.proto_id, r.fixed)
-		if int(model.hover_info.get("u", 0)) == r.unit:
+		if int(model.hover_info.get("u", 0)) == r.unit and not _dry:
 			effects = model.hover_info
 	elif model != null and proto.type == "resource":
 		# A resource has no unit number: asked for by a key of its place, so another tile's answer isn't taken.
 		var place := resource_key(r.fixed)
-		if not fast:
+		if not fast and not _dry:
 			model.ask_hover_info(place, r.proto_id, r.fixed)
 		if int(model.hover_info.get("u", 0)) == place:
 			effects = model.hover_info
@@ -309,6 +363,9 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	_key = key
 	_rebuilt_msec = Time.get_ticks_msec()
 	rebuilds += 1
+	if not is_same(r, _scroll_for):
+		_scroll_for = r
+		_scroll.scroll_vertical = 0
 	_craft_bar = null
 	_fuel_bar = null
 	for c in _lines.get_children():
@@ -324,8 +381,13 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 		if item != "":
 			var have: int = model.count_of(item) if model != null else 0
 			_line("Needs: %s (you have %d)" % [Kit.pretty(item), have], Kit.GREEN_TEXT if have > 0 else Kit.RED_TEXT, item)
+		_request_lines(effects)
 	_title.text = Kit.entity_name(shown_name)
 	Kit.icon_into(_icon, shown_name)
+	var owners: String = preload("res://scripts/ui/factorio/mod_owners.gd").text("entity", shown_name)
+	if owners != "":  # QOL E5: "Base mod › Space Age", first under the title as Factorio's
+		_line(owners, preload("res://scripts/ui/factorio/mod_owners.gd").COLOR)
+		_lines.move_child(_lines.get_child(_lines.get_child_count() - 1), 0)
 	if r.extra.has("q"):
 		_line("Quality: %s" % str(r.extra["q"]).capitalize(), Kit.YELLOW_TEXT)
 	# Factorio's status: a coloured dot and the word; short of power says so, as Factorio's does
@@ -382,8 +444,157 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	if effects.get("ln") is Dictionary:
 		_logistic_lines(effects["ln"] as Dictionary, icon)
 	_contents(effects.get("inv", []))
+	if proto.type != "entity-ghost":
+		_request_lines(effects)
 	_draw_bars()
+	_fit_height()
 	reset_size()
+
+
+## The lines' scroll as tall as all of them, or (scrolls, a max_height) as tall as the room leaves, at least
+## SCROLL_LEAST.
+func _fit_height() -> void:
+	if _scroll == null:
+		return
+	var want := _body.get_combined_minimum_size().y
+	var tall := want
+	if scrolls and max_height > 0.0:
+		var others := get_combined_minimum_size().y - _scroll.get_combined_minimum_size().y
+		tall = clampf(max_height - others, minf(want, Kit.px(SCROLL_LEAST)), want)
+	if not is_equal_approx(_scroll.custom_minimum_size.y, tall):
+		_scroll.custom_minimum_size.y = tall
+		reset_size()
+
+
+## True when the lines don't all fit (Shift + wheel scrolls them).
+func overflows() -> bool:
+	return scrolls and _scroll != null and visible and _body.get_combined_minimum_size().y > _scroll.custom_minimum_size.y + 0.5
+
+
+## Factorio's scroll-tooltip-up/-down: `steps` wheel steps down (negative: up). False when the lines all fit
+## (the wheel then zooms, as before).
+func scroll(steps: int) -> bool:
+	if not overflows():
+		return false
+	var last := int(_body.get_combined_minimum_size().y - _scroll.custom_minimum_size.y)
+	_scroll.scroll_vertical = clampi(_scroll.scroll_vertical + steps * Kit.px(SCROLL_STEP), 0, last)
+	return true
+
+
+## Whether the hidden first build has steps left (`--hover-prebuild`).
+func prebuilding() -> bool:
+	return prebuild and not _pre_done
+
+
+## One step of the hidden first build (show_entity, a frame with nothing hovered): planned once the welcome's
+## prototypes are known; the packs' pictures read again when the packs change (ModelPacks.version).
+func _prebuild_step() -> void:
+	if _pre_done:
+		if _pre_packs == ModelPacks.version:
+			return
+		_pre_done = false
+		_pre_plan = _pack_steps()
+	var world = player.get("world")
+	if world == null or world.protos == null or (world.protos.entities as Dictionary).is_empty():
+		return  # before the welcome
+	if _pre_plan == null:
+		_pre_plan = [["dots", null], ["glyphs", _title], ["glyphs", _status]]
+		_pre_plan.append_array(_pack_steps())
+		_pre_plan.append(["dry", null])
+	var plan: Array = _pre_plan
+	if plan.is_empty():
+		_pre_done = true
+		return
+	var step: Array = plan[0]
+	if str(step[0]) == "dry" and not ModelPacks.is_ready():
+		return  # the packs still being read: the build would find no pack for its machine
+	plan.pop_front()
+	prebuild_steps += 1
+	match str(step[0]):
+		"dots":
+			for c: String in GuiAssets.STATUS_DOTS:
+				GuiAssets.status_dot(c)
+		"glyphs":
+			_warm_glyphs(step[1] as Control)
+		"pack":
+			_warm_pack(step[1] as Dictionary)
+		"dry":
+			_dry_build(world)
+	if plan.is_empty():
+		_pre_done = true
+
+
+## A step for each pack that may draw an entity (the Factorio pack's cards too), for its picture.
+func _pack_steps() -> Array:
+	_pre_packs = ModelPacks.version
+	var out: Array = []
+	if not show_pack:
+		return out
+	var list: Array = ModelPacks.active().duplicate()
+	if ModelPacks.factorio_usable():
+		var f := ModelPacks.pack(ModelPacks.FACTORIO_ID)
+		if not f.is_empty() and not list.any(func(p) -> bool: return str(p.get("id", "")) == ModelPacks.FACTORIO_ID):
+			list.append(f)
+	for p in list:
+		if p is Dictionary and (p as Dictionary).has("root") and (p as Dictionary).has("info"):
+			out.append(["pack", p])
+	return out
+
+
+## The glyphs of GLYPHS in `label`'s font at its size made now (a glyph is drawn into the font's cache the first
+## time it is measured or drawn).
+func _warm_glyphs(label: Control) -> void:
+	if label == null:
+		return
+	var font := label.get_theme_font("font")
+	var font_size := label.get_theme_font_size("font_size")
+	if font == null:
+		return
+	for i in GLYPHS.length():
+		font.get_char_size(GLYPHS.unicode_at(i), font_size)
+
+
+## A pack's picture read into the panel's cache as _update_pack would read it (or its model's name when it has none).
+func _warm_pack(p: Dictionary) -> void:
+	if _pack_models_version != ModelPacks.version:
+		_pack_models.clear()
+		_pack_models_version = ModelPacks.version
+	if ModelPacksWindow.pack_texture(p, _pack_pictures) == null and not ModelPacks.refused(p) and p.get("models") is Dictionary:
+		ModelPacksWindow.pack_icon_model(p, _pack_models)
+
+
+## The lines built once, hidden, for a common machine (SAMPLES), asking the mod nothing; the panel then as before
+## (hidden, nothing shown, no rebuild counted), the pack symbol worked out for that machine kept.
+func _dry_build(world) -> void:
+	var proto = null
+	for n: String in SAMPLES:
+		if world.protos.entities_by_name.has(n):
+			proto = world.protos.entities_by_name[n]
+			break
+	if proto == null:
+		for id in world.protos.entities:
+			if str(world.protos.entities[id].type) in EFFECT_TYPES:
+				proto = world.protos.entities[id]
+				break
+	if proto == null:
+		return
+	var r := WorldMirror.Rec.new()
+	r.key = "prebuild:%s" % proto.name
+	r.proto_id = int(proto.id)
+	r.extra = {}
+	var was := rebuilds
+	_dry = true
+	show_entity(r)
+	_dry = false
+	visible = false
+	_key = ""
+	_seen_rec = null
+	_scroll_for = null
+	_rebuilt_msec = -1000000
+	_bars_unit = 0
+	_last_mouse = Vector2.INF
+	_left_msec = -1
+	rebuilds = was
 
 
 func _ensure_pack_preview() -> ModelPreview:
@@ -611,6 +822,7 @@ func _show_patch(patch: Dictionary) -> void:
 		_line("%s combined yield %d%%" % [Kit.entity_name(name), int(patch["y"])])
 	else:
 		_line("Amount: %s%s" % ["at least " if patch.has("more") else "", thousands(int(patch.get("a", 0)))])
+	_fit_height()
 	reset_size()
 
 
@@ -770,6 +982,22 @@ func _logistic_lines(ln: Dictionary, icon: Array) -> void:
 			grid.add_child(s)
 			shown_count += 1
 		_lines.add_child(grid)
+
+
+## QOL E4: what a ghost or a building's item request proxy waits for (`hinfo` rq, pu, ow: [[item, count,
+## quality?], ...]), each under its heading in Factorio's words (ROLE_NAMES: core.cfg's item-request-proxy-deliver
+## and -pickup, logistic-request-tooltip-on-the-way) as a grid of slots, as the contents are.
+func _request_lines(info: Dictionary) -> void:
+	if not ghost_requests:
+		return
+	for role in ["rq", "pu", "ow"]:
+		var rows: Array = info[role] if info.get(role) is Array else []
+		var items: Array = []
+		for it in rows:
+			if it is Array and (it as Array).size() >= 2 and int(it[1]) > 0:
+				items.append(it)
+		if not items.is_empty():
+			_contents([[role, items]])
 
 
 ## What is inside (I2): each inventory under its heading as a grid of Factorio's slots, the item's

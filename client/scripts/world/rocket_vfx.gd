@@ -28,6 +28,8 @@ static var _clamp_arm_mesh: ArrayMesh
 static var _clamp_mat: StandardMaterial3D
 static var _plume_core_mesh: ArrayMesh
 static var _plume_mantle_mesh: ArrayMesh
+static var _side_core_mesh: ArrayMesh
+static var _side_mantle_mesh: ArrayMesh
 static var _throat_mesh: SphereMesh
 static var _ring_mesh: ArrayMesh
 static var _quad_mesh: QuadMesh
@@ -66,7 +68,8 @@ class PlumeRig:
 	var mantle := MeshInstance3D.new()
 	var mantle_mat := ShaderMaterial.new()
 	var throat := MeshInstance3D.new()
-	var throat_mat := StandardMaterial3D.new()
+	var throat_mat := ShaderMaterial.new()
+	var side_plumes: Array = []  # Array of {"root": Node3D, "core_mat": ShaderMaterial, "mantle_mat": ShaderMaterial, "throat_mat": ShaderMaterial}
 
 
 class SmokePuff:
@@ -281,8 +284,8 @@ func update_shaft(s: SiloShaft, fire_glow: float, ember_glow: float, alarm_glow:
 	s.pit_light.visible = pit_energy > 0.02
 
 
-## Builds and attaches the 3D volumetric exhaust plume rig to a rocket root node.
-func attach_plume(rocket_root: Node3D) -> PlumeRig:
+## Builds and attaches the 3D volumetric exhaust plume rig (main bell + detected side engines) to a rocket root node.
+func attach_plume(rocket_root: Node3D, side_nozzles: Array = []) -> PlumeRig:
 	var rig := PlumeRig.new()
 	rig.root.position = Vector3(0.0, 0.15, 0.0)
 	rig.root.visible = false
@@ -305,17 +308,69 @@ func attach_plume(rocket_root: Node3D) -> PlumeRig:
 	rig.mantle.custom_aabb = AABB(Vector3(-5.0, -28.0, -5.0), Vector3(10.0, 30.0, 10.0))
 	rig.root.add_child(rig.mantle)
 
-	rig.throat_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	rig.throat_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	rig.throat_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	rig.throat_mat.albedo_color = Color(3.2, 2.7, 1.8, 1.0)
-	rig.throat_mat.disable_receive_shadows = true
-	rig.throat_mat.disable_fog = true
+	rig.throat_mat.shader = PlumeShader
+	rig.throat_mat.set_shader_parameter("is_core", 2.0)
+	rig.throat_mat.set_shader_parameter("plume_length", 1.0)
 	rig.throat.mesh = _throat_mesh
 	rig.throat.material_override = rig.throat_mat
 	rig.throat.scale = Vector3(1.15, 0.85, 1.15)
 	rig.throat.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	rig.throat.custom_aabb = AABB(Vector3(-2.5, -2.5, -2.5), Vector3(5.0, 5.0, 5.0))
 	rig.root.add_child(rig.throat)
+
+	for n_var: Variant in side_nozzles:
+		var n: Dictionary = n_var
+		var npos: Vector3 = n.get("pos", Vector3.ZERO)
+		var ndir: Vector3 = (n.get("dir", Vector3.DOWN) as Vector3).normalized()
+		var nrad := float(n.get("radius", 0.36))
+		var rad_s := clampf(nrad / 0.36, 0.65, 1.45)
+
+		var sroot := Node3D.new()
+		sroot.position = npos - rig.root.position
+		var y_ax := -ndir
+		var ref := Vector3.BACK if absf(y_ax.dot(Vector3.BACK)) < 0.95 else Vector3.RIGHT
+		var x_ax := y_ax.cross(ref).normalized()
+		var z_ax := x_ax.cross(y_ax).normalized()
+		sroot.basis = Basis(x_ax, y_ax, z_ax)
+
+		var sc_mat := ShaderMaterial.new()
+		sc_mat.shader = PlumeShader
+		sc_mat.set_shader_parameter("is_core", 1.0)
+		sc_mat.set_shader_parameter("time_offset", randf() * 10.0)
+		var sc_mesh := MeshInstance3D.new()
+		sc_mesh.mesh = _side_core_mesh
+		sc_mesh.material_override = sc_mat
+		sc_mesh.scale = Vector3(rad_s, 1.0, rad_s)
+		sc_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		sc_mesh.custom_aabb = AABB(Vector3(-4.0, -14.0, -4.0), Vector3(8.0, 16.0, 8.0))
+		sroot.add_child(sc_mesh)
+
+		var sm_mat := ShaderMaterial.new()
+		sm_mat.shader = PlumeShader
+		sm_mat.set_shader_parameter("is_core", 0.0)
+		sm_mat.set_shader_parameter("time_offset", randf() * 10.0)
+		var sm_mesh := MeshInstance3D.new()
+		sm_mesh.mesh = _side_mantle_mesh
+		sm_mesh.material_override = sm_mat
+		sm_mesh.scale = Vector3(rad_s, 1.0, rad_s)
+		sm_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		sm_mesh.custom_aabb = AABB(Vector3(-4.5, -14.0, -4.5), Vector3(9.0, 16.0, 9.0))
+		sroot.add_child(sm_mesh)
+
+		var st_mat := ShaderMaterial.new()
+		st_mat.shader = PlumeShader
+		st_mat.set_shader_parameter("is_core", 2.0)
+		st_mat.set_shader_parameter("plume_length", 1.0)
+		var st_mesh := MeshInstance3D.new()
+		st_mesh.mesh = _throat_mesh
+		st_mesh.material_override = st_mat
+		st_mesh.scale = Vector3(0.42 * rad_s, 0.34 * rad_s, 0.42 * rad_s)
+		st_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		st_mesh.custom_aabb = AABB(Vector3(-1.5, -1.5, -1.5), Vector3(3.0, 3.0, 3.0))
+		sroot.add_child(st_mesh)
+
+		rig.root.add_child(sroot)
+		rig.side_plumes.append({"root": sroot, "core_mat": sc_mat, "mantle_mat": sm_mat, "throat_mat": st_mat})
 
 	rocket_root.add_child(rig.root)
 	return rig
@@ -334,10 +389,18 @@ func update_plume(rig: PlumeRig, throttle: float, climbed: float, flicker: float
 	rig.core_mat.set_shader_parameter("plume_length", length * 0.9)
 	rig.mantle_mat.set_shader_parameter("throttle", eff)
 	rig.mantle_mat.set_shader_parameter("plume_length", length)
-	var tc := Color(3.0, 2.4, 1.5, clampf(eff * 1.15, 0.0, 1.0))
-	rig.throat_mat.albedo_color = tc
+	rig.throat_mat.set_shader_parameter("throttle", eff * 1.15)
 	var ts := lerpf(0.75, 1.35, clampf(eff, 0.0, 1.0))
 	rig.throat.scale = Vector3(ts, ts * 0.7, ts)
+	var side_len := lerpf(1.6, 5.2, clampf(climbed / 18.0, 0.0, 1.0)) * lerpf(0.65, 1.0, throttle)
+	var s_eff := eff * 0.92
+	for sp_var: Variant in rig.side_plumes:
+		var sp: Dictionary = sp_var
+		(sp["core_mat"] as ShaderMaterial).set_shader_parameter("throttle", s_eff)
+		(sp["core_mat"] as ShaderMaterial).set_shader_parameter("plume_length", side_len * 0.9)
+		(sp["mantle_mat"] as ShaderMaterial).set_shader_parameter("throttle", s_eff)
+		(sp["mantle_mat"] as ShaderMaterial).set_shader_parameter("plume_length", side_len)
+		(sp["throat_mat"] as ShaderMaterial).set_shader_parameter("throttle", s_eff * 1.05)
 
 
 func queue_beacon(pos: Vector3, intensity: float) -> void:
@@ -606,6 +669,8 @@ static func _init_shared_meshes() -> void:
 	_clamp_mat.roughness = 0.45
 	_plume_core_mesh = _build_plume_mesh(0.95, 0.32)
 	_plume_mantle_mesh = _build_plume_mesh(1.42, 2.55)
+	_side_core_mesh = _build_plume_mesh(0.28, 0.14)
+	_side_mantle_mesh = _build_plume_mesh(0.42, 0.92)
 	_throat_mesh = SphereMesh.new()
 	_throat_mesh.radius = 1.0
 	_throat_mesh.height = 1.6

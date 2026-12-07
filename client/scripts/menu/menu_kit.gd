@@ -12,6 +12,7 @@ extends RefCounted
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const LayeredStyle := preload("res://scripts/ui/factorio/layered_style.gd")
+const UiSkins := preload("res://scripts/ui/factorio/ui_skins.gd")
 
 const TEXTBOX_SELECTION := Color8(241, 190, 100)
 const LIST_FLAT := {
@@ -24,11 +25,33 @@ static var _theme: Theme = null
 
 
 static func theme() -> Theme:
+	if _theme == null:
+		_theme = Theme.new()
+		_populate_theme(_theme)
+		# A named static function, not a lambda: a static lambda kept in Kit's static list crashed Godot on quit.
+		Kit.listen_skin(_on_skin)
+	return _theme
+
+
+static func _on_skin(_skin_id: String) -> void:
+	refresh_theme()
+
+
+static func refresh_theme() -> void:
 	if _theme != null:
-		return _theme
-	var t := Theme.new()
+		_populate_theme(_theme)
+
+
+static func _populate_theme(t: Theme) -> void:
+	t.clear()
 	t.merge_with(Kit.theme())
 	var bold := Kit.font("bold")
+	var custom := Kit.uses_custom_skin()
+	var skin_id := Kit.skin()
+	var sc: Dictionary = UiSkins.colors(skin_id) if custom else {}
+	var text_col: Color = sc["text"] if custom else Kit.WHITE
+	var btn_bold_col: Color = sc["button_text"] if custom else Kit.BUTTON_BOLD_TEXT
+	var disabled_col: Color = sc["disabled_text"] if custom else Kit.DISABLED_TEXT
 
 	# menu_button: dialog font (bold 18), dark text, 320 x 50.
 	for v in ["FMenuButton:button", "FMenuButtonGreen:green_button"]:
@@ -44,66 +67,89 @@ static func theme() -> Theme:
 		t.set_font("font", type_name, bold)
 		t.set_font_size("font_size", type_name, Kit.px(18))
 		for c in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color"]:
-			t.set_color(c, type_name, Kit.BUTTON_BOLD_TEXT)
-		t.set_color("font_disabled_color", type_name, Kit.DISABLED_TEXT)
+			t.set_color(c, type_name, btn_bold_col)
+		t.set_color("font_disabled_color", type_name, disabled_col)
 
-	# list_box_item: dark rows, orange when hovered; the selected row stays orange.
+	# list_box_item: dark rows, accent when hovered; the selected row stays pressed.
+	var list_norm: StyleBox = UiSkins.menu_box(skin_id, "list_normal", Kit.scale, 8, 4) if custom else _list_style("normal", [208, 17])
+	var list_hov: StyleBox = UiSkins.menu_box(skin_id, "list_hover", Kit.scale, 8, 4) if custom else _list_style("hover", [34, 17])
+	var list_pres: StyleBox = UiSkins.menu_box(skin_id, "list_pressed", Kit.scale, 8, 4) if custom else _list_style("pressed", [51, 17])
+	var list_txt: Color = sc["list_text"] if custom else Kit.WHITE
+	var list_hov_txt: Color = sc["list_hover_text"] if custom else Kit.BLACK
 	t.set_type_variation("FListItem", "Button")
-	t.set_stylebox("normal", "FListItem", _list_style("normal", [208, 17]))
-	t.set_stylebox("hover", "FListItem", _list_style("hover", [34, 17]))
-	t.set_stylebox("pressed", "FListItem", _list_style("pressed", [51, 17]))
-	t.set_stylebox("hover_pressed", "FListItem", _list_style("pressed", [51, 17]))
+	t.set_stylebox("normal", "FListItem", list_norm)
+	t.set_stylebox("hover", "FListItem", list_hov)
+	t.set_stylebox("pressed", "FListItem", list_pres)
+	t.set_stylebox("hover_pressed", "FListItem", list_pres)
 	t.set_stylebox("focus", "FListItem", StyleBoxEmpty.new())
 	t.set_font("font", "FListItem", Kit.font("regular"))
-	t.set_color("font_color", "FListItem", Kit.WHITE)
-	t.set_color("font_focus_color", "FListItem", Kit.WHITE)
+	t.set_color("font_color", "FListItem", list_txt)
+	t.set_color("font_focus_color", "FListItem", list_txt)
 	for c in ["font_hover_color", "font_pressed_color", "font_hover_pressed_color"]:
-		t.set_color(c, "FListItem", Kit.BLACK)
+		t.set_color(c, "FListItem", list_hov_txt)
 	t.set_type_variation("FListItemSelected", "FListItem")
-	t.set_stylebox("normal", "FListItemSelected", _list_style("pressed", [51, 17]))
-	t.set_stylebox("hover", "FListItemSelected", _list_style("pressed", [51, 17]))
-	t.set_color("font_color", "FListItemSelected", Kit.BLACK)
-	t.set_color("font_focus_color", "FListItemSelected", Kit.BLACK)
+	t.set_stylebox("normal", "FListItemSelected", list_pres)
+	t.set_stylebox("hover", "FListItemSelected", list_pres)
+	t.set_color("font_color", "FListItemSelected", list_hov_txt)
+	t.set_color("font_focus_color", "FListItemSelected", list_hov_txt)
 
 	# main_menu_version_label: default-game (18, outlined).
 	t.set_type_variation("FVersionLabel", "Label")
 	t.set_font("font", "FVersionLabel", Kit.font("regular"))
 	t.set_font_size("font_size", "FVersionLabel", Kit.px(16))
-	t.set_color("font_color", "FVersionLabel", Kit.WHITE)
+	t.set_color("font_color", "FVersionLabel", text_col)
 	t.set_color("font_outline_color", "FVersionLabel", Color(0, 0, 0, 0.9))
 	t.set_constant("outline_size", "FVersionLabel", Kit.px(4))
 
-	# textbox: light field, black text.
-	t.set_stylebox("normal", "LineEdit", _box([[248, 0]], Color8(220, 220, 220), 3, 2))
-	t.set_stylebox("focus", "LineEdit", _box([[265, 0]], Color8(240, 240, 240), 3, 2))
-	t.set_stylebox("read_only", "LineEdit", _box([[282, 0]], Color8(150, 150, 150), 3, 2))
+	# textbox: light field, dark text.
+	var le_norm: StyleBox = UiSkins.menu_box(skin_id, "line_edit", Kit.scale, 3, 2) if custom else _box([[248, 0]], Color8(220, 220, 220), 3, 2)
+	var le_foc: StyleBox = UiSkins.menu_box(skin_id, "line_edit_focus", Kit.scale, 3, 2) if custom else _box([[265, 0]], Color8(240, 240, 240), 3, 2)
+	var le_ro: StyleBox = UiSkins.menu_box(skin_id, "line_edit_readonly", Kit.scale, 3, 2) if custom else _box([[282, 0]], Color8(150, 150, 150), 3, 2)
+	var le_txt: Color = sc["line_edit_text"] if custom else Kit.BLACK
+	t.set_stylebox("normal", "LineEdit", le_norm)
+	t.set_stylebox("focus", "LineEdit", le_foc)
+	t.set_stylebox("read_only", "LineEdit", le_ro)
 	t.set_font("font", "LineEdit", Kit.font("regular"))
 	t.set_font_size("font_size", "LineEdit", Kit.px(14))
-	t.set_color("font_color", "LineEdit", Kit.BLACK)
+	t.set_color("font_color", "LineEdit", le_txt)
 	t.set_color("font_uneditable_color", "LineEdit", Color(0.2, 0.2, 0.2))
 	t.set_color("font_placeholder_color", "LineEdit", Color(0.35, 0.35, 0.35))
-	t.set_color("caret_color", "LineEdit", Kit.BLACK)
-	t.set_color("selection_color", "LineEdit", TEXTBOX_SELECTION)
+	t.set_color("caret_color", "LineEdit", le_txt)
+	t.set_color("selection_color", "LineEdit", sc["selection"] if custom else TEXTBOX_SELECTION)
 
-	# checkbox: 14 px box (28 in the atlas), the checkmark over it.
-	t.set_icon("unchecked", "CheckBox", _atlas_icon([[0, 132, 28, 28]], Color8(200, 200, 200)))
-	t.set_icon("checked", "CheckBox", _atlas_icon([[0, 132, 28, 28], [112, 132, 28, 28]], Color8(255, 175, 0)))
-	t.set_icon("unchecked_disabled", "CheckBox", _atlas_icon([[28, 132, 28, 28]], Color8(120, 120, 120)))
-	t.set_icon("checked_disabled", "CheckBox", _atlas_icon([[28, 132, 28, 28], [456, 188, 28, 28]], Color8(120, 120, 120)))
+	# checkbox: custom skin crisp icons or 14 px atlas box.
+	if custom:
+		t.set_icon("unchecked", "CheckBox", UiSkins.checkbox_icon(skin_id, false, false, Kit.scale))
+		t.set_icon("checked", "CheckBox", UiSkins.checkbox_icon(skin_id, true, false, Kit.scale))
+		t.set_icon("unchecked_disabled", "CheckBox", UiSkins.checkbox_icon(skin_id, false, true, Kit.scale))
+		t.set_icon("checked_disabled", "CheckBox", UiSkins.checkbox_icon(skin_id, true, true, Kit.scale))
+	else:
+		t.set_icon("unchecked", "CheckBox", _atlas_icon([[0, 132, 28, 28]], Color8(200, 200, 200)))
+		t.set_icon("checked", "CheckBox", _atlas_icon([[0, 132, 28, 28], [112, 132, 28, 28]], Color8(255, 175, 0)))
+		t.set_icon("unchecked_disabled", "CheckBox", _atlas_icon([[28, 132, 28, 28]], Color8(120, 120, 120)))
+		t.set_icon("checked_disabled", "CheckBox", _atlas_icon([[28, 132, 28, 28], [456, 188, 28, 28]], Color8(120, 120, 120)))
 	for s in ["normal", "hover", "pressed", "hover_pressed", "focus", "disabled"]:
 		t.set_stylebox(s, "CheckBox", StyleBoxEmpty.new())
 	t.set_font("font", "CheckBox", Kit.font("regular"))
 	for c in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color"]:
-		t.set_color(c, "CheckBox", Kit.WHITE)
+		t.set_color(c, "CheckBox", text_col)
 	t.set_constant("h_separation", "CheckBox", Kit.px(8))
 
-	# slider: the empty bar, the full (orange) part, the grey handle.
-	t.set_stylebox("slider", "HSlider", _parts_box({"l": [56, 72, 8, 8], "c": [64, 72, 1, 8], "r": [65, 72, 8, 8]}, Color8(40, 40, 40), Kit.px(6)))
-	t.set_stylebox("grabber_area", "HSlider", _box([[73, 72]], Color8(255, 175, 0), 0, 0, Kit.px(6)))
-	t.set_stylebox("grabber_area_highlight", "HSlider", _box([[73, 72]], Color8(255, 175, 0), 0, 0, Kit.px(6)))
-	t.set_icon("grabber", "HSlider", _atlas_icon([[64, 48, 40, 24]], Color8(180, 180, 180)))
-	t.set_icon("grabber_highlight", "HSlider", _atlas_icon([[144, 48, 40, 24]], Color8(255, 175, 0)))
-	t.set_icon("grabber_disabled", "HSlider", _atlas_icon([[104, 48, 40, 24]], Color8(110, 110, 110)))
+	# slider: empty bar, fill accent, handle.
+	if custom:
+		t.set_stylebox("slider", "HSlider", UiSkins.menu_box(skin_id, "slider_track", Kit.scale, 0, 0, Kit.px(6)))
+		t.set_stylebox("grabber_area", "HSlider", UiSkins.menu_box(skin_id, "slider_fill", Kit.scale, 0, 0, Kit.px(6)))
+		t.set_stylebox("grabber_area_highlight", "HSlider", UiSkins.menu_box(skin_id, "slider_fill", Kit.scale, 0, 0, Kit.px(6)))
+		t.set_icon("grabber", "HSlider", UiSkins.slider_grabber_icon(skin_id, "normal", Kit.scale))
+		t.set_icon("grabber_highlight", "HSlider", UiSkins.slider_grabber_icon(skin_id, "hover", Kit.scale))
+		t.set_icon("grabber_disabled", "HSlider", UiSkins.slider_grabber_icon(skin_id, "disabled", Kit.scale))
+	else:
+		t.set_stylebox("slider", "HSlider", _parts_box({"l": [56, 72, 8, 8], "c": [64, 72, 1, 8], "r": [65, 72, 8, 8]}, Color8(40, 40, 40), Kit.px(6)))
+		t.set_stylebox("grabber_area", "HSlider", _box([[73, 72]], Color8(255, 175, 0), 0, 0, Kit.px(6)))
+		t.set_stylebox("grabber_area_highlight", "HSlider", _box([[73, 72]], Color8(255, 175, 0), 0, 0, Kit.px(6)))
+		t.set_icon("grabber", "HSlider", _atlas_icon([[64, 48, 40, 24]], Color8(180, 180, 180)))
+		t.set_icon("grabber_highlight", "HSlider", _atlas_icon([[144, 48, 40, 24]], Color8(255, 175, 0)))
+		t.set_icon("grabber_disabled", "HSlider", _atlas_icon([[104, 48, 40, 24]], Color8(110, 110, 110)))
 
 	# dropdown: a button with Factorio's arrow; its list is a dark panel of list items.
 	t.set_font("font", "OptionButton", Kit.font("regular"))
@@ -111,13 +157,13 @@ static func theme() -> Theme:
 	if arrow != null:
 		t.set_icon("arrow", "OptionButton", _scaled_icon(arrow, Kit.px(16)))
 	t.set_constant("arrow_margin", "OptionButton", Kit.px(6))
-	t.set_stylebox("panel", "PopupMenu", Kit.style("deep_slot_bg") if Kit.uses_atlas() else Kit.style("deep"))
-	t.set_stylebox("hover", "PopupMenu", _list_style("hover", [34, 17]))
+	t.set_stylebox("panel", "PopupMenu", Kit.style("deep") if custom else (Kit.style("deep_slot_bg") if Kit.uses_atlas() else Kit.style("deep")))
+	t.set_stylebox("hover", "PopupMenu", list_hov)
 	t.set_font("font", "PopupMenu", Kit.font("regular"))
 	t.set_font_size("font_size", "PopupMenu", Kit.px(14))
-	t.set_color("font_color", "PopupMenu", Kit.WHITE)
-	t.set_color("font_hover_color", "PopupMenu", Kit.BLACK)
-	t.set_color("font_disabled_color", "PopupMenu", Kit.DISABLED_TEXT)
+	t.set_color("font_color", "PopupMenu", list_txt)
+	t.set_color("font_hover_color", "PopupMenu", list_hov_txt)
+	t.set_color("font_disabled_color", "PopupMenu", disabled_col)
 	t.set_constant("v_separation", "PopupMenu", Kit.px(8))
 	t.set_constant("item_start_padding", "PopupMenu", Kit.px(8))
 	t.set_constant("item_end_padding", "PopupMenu", Kit.px(8))
@@ -127,11 +173,9 @@ static func theme() -> Theme:
 	t.set_font("bold_font", "RichTextLabel", Kit.font("bold"))
 	t.set_font_size("normal_font_size", "RichTextLabel", Kit.px(14))
 	t.set_font_size("bold_font_size", "RichTextLabel", Kit.px(14))
-	t.set_color("default_color", "RichTextLabel", Kit.WHITE)
+	t.set_color("default_color", "RichTextLabel", text_col)
 	t.set_stylebox("normal", "RichTextLabel", StyleBoxEmpty.new())
 	t.set_stylebox("focus", "RichTextLabel", StyleBoxEmpty.new())
-	_theme = t
-	return t
 
 
 static func _list_style(state: String, at: Array) -> StyleBox:

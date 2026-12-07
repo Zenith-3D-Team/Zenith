@@ -12,6 +12,7 @@ extends RefCounted
 ## "Enable train limit" and "Priority (i)" with their notched sliders) and the tabs "Trains on the
 ## way (n)" / "Trains with this stop (n)" on the right, a card per train or Factorio's red banner.
 
+const Switches := preload("res://scripts/switches.gd")
 const TrainView := preload("res://scripts/ui/factorio/train_view.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
@@ -20,10 +21,14 @@ const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
 const ScheduleEditor := preload("res://scripts/ui/factorio/schedule_editor.gd")
+const ScheduleDialogs := preload("res://scripts/ui/factorio/schedule_dialogs.gd")
+const TrainsWindow := preload("res://scripts/ui/factorio/trains_window.gd")
 
 ## The tab last shown in a locomotive's and a train stop's window.
 static var loco_tab := "schedule"
 static var stop_tab := "on_the_way"
+## R4: remote driving from the locomotive window and remote view (`--remote-drive=off` restores the disabled button).
+static var remote_drive_on := not Switches.has("--remote-drive=off")
 
 ## The "[2]" after a train group's name.
 const GROUP_COUNT := Color8(128, 206, 240)
@@ -43,6 +48,10 @@ static func state_text(s: String) -> String:
 
 static func locomotive(screen, last: Dictionary, body: VBoxContainer) -> void:
 	var tr: Dictionary = last.get("tr") if last.get("tr") is Dictionary else {}
+	# What refresh() updates in place: the schedule's wait (S5) and the status line (S6).
+	screen.set_meta("wait_view", {})
+	screen.set_meta("train_state", null)
+	_state_line(screen, body, tr)
 	var sched: Dictionary = tr.get("sched") if tr.get("sched") is Dictionary else {}
 	var group := str(sched.get("group", ""))
 	var sh := LogicKit.subheader()
@@ -77,10 +86,22 @@ static func locomotive(screen, last: Dictionary, body: VBoxContainer) -> void:
 		copy.name = "UseStopColor"
 		copy.tooltip_text = "The train will copy its color from the destination train stop, updated each time the train leaves a station."
 		body.add_child(copy)
-	var drive := MenuKit.button("Drive remotely", "FGreenButton")
+	var driving_this: bool = remote_drive_on and int(screen.remote_drive_unit) == screen.unit and screen.unit != 0
+	var drive := MenuKit.button("Stop driving" if driving_this else "Drive remotely", "FGreenButton")
+	drive.name = "DriveRemotely"
 	drive.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	drive.disabled = true
-	drive.tooltip_text = "Not in the 3D client: get in the locomotive to drive it"
+	if not remote_drive_on:
+		drive.disabled = true
+		drive.tooltip_text = "Not in the 3D client: get in the locomotive to drive it"
+	elif driving_this:
+		drive.tooltip_text = "Stop driving this train remotely"
+		drive.pressed.connect(func() -> void:
+			if screen.stop_remote_drive.is_valid():
+				screen.stop_remote_drive.call())
+	else:
+		drive.tooltip_text = "Drive this train remotely from remote view"
+		drive.pressed.connect(func() -> void:
+			drive_remotely(screen, screen._last.get("tr") if screen._last.get("tr") is Dictionary else tr))
 	body.add_child(drive)
 	var manual := bool(tr.get("manual", false))
 	var sw := LogicKit.switch("Automatic", "Manual", "right" if manual else "left",
@@ -128,9 +149,19 @@ static func camera(screen, tr: Dictionary, w: int, h: int) -> Control:
 	holder.name = "TrainCamera"
 	holder.mouse_filter = Control.MOUSE_FILTER_STOP
 	holder.tooltip_text = "Click: follow the train in remote view"
+	if ScheduleDialogs.clicks:
+		# core.cfg [gui-train] interaction-1 / -2: the locomotive window's minimap takes Factorio's
+		# add-temporary-station (Control) and add-station (Shift) clicks (S4).
+		holder.tooltip_text += "\nControl + Left-click: Insert a temporary stop.\nShift + Left-click: Add the selected stop to the schedule."
 	holder.gui_input.connect(func(e: InputEvent) -> void:
 		var mb := e as InputEventMouseButton
 		if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+			if ScheduleDialogs.click_kind(mb) != "":
+				var cam = screen.get_meta("train_camera") if screen.has_meta("train_camera") else null
+				var at = ScheduleDialogs.camera_ground(holder, cam as Camera3D, mb.position)
+				if at is Vector2 and ScheduleDialogs.schedule_click(screen, mb, at, 1.5):
+					holder.accept_event()
+				return
 			follow_train(screen, screen._last.get("tr") if screen._last.get("tr") is Dictionary else tr))
 	frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	return frame
@@ -142,6 +173,19 @@ static func follow_train(screen, tr: Dictionary) -> void:
 	if not screen.remote_follow.is_valid() or not (pos is Array and (pos as Array).size() >= 2):
 		return
 	screen.remote_follow.call(screen.unit, Vector2(int(pos[0]), int(pos[1])) / 256.0)
+
+
+## R4: starts remote driving the opened locomotive (factorio_ui.gd's start_remote_drive).
+static func drive_remotely(screen, tr: Dictionary) -> void:
+	if not remote_drive_on or not screen.remote_drive.is_valid():
+		return
+	var at := Vector2.ZERO
+	var pos = tr.get("pos")
+	if pos is Array and (pos as Array).size() >= 2:
+		at = Vector2(int(pos[0]), int(pos[1])) / 256.0
+	elif screen.target.has("x") and screen.target.has("y"):
+		at = Vector2(int(screen.target["x"]), int(screen.target["y"])) / 256.0
+	screen.remote_drive.call(screen.unit, at)
 
 
 ## Factorio's "Change train group" popup under the name strip: the group's name in a text box,
@@ -254,6 +298,62 @@ static func group_dialog(screen, tr: Dictionary) -> void:
 	field.select_all()
 
 
+## S6: the status line in Factorio's words for what the train is doing (gui-train-state: "Heading to X
+## [N m]", "Waiting at X", "No path to X"...), where the entity status ("Working") was; its dot stays.
+## refresh() keeps the distance going. `--train-distance=off`: the entity status, as before.
+static func _state_line(screen, body: VBoxContainer, tr: Dictionary) -> void:
+	if not TrainsWindow.train_distance_on or body.get_child_count() == 0 or str(tr.get("state", "")) == "":
+		return
+	for row in body.get_child(0).get_children():
+		if not (row is HBoxContainer):
+			continue
+		for c in row.get_children():
+			if c is Label:
+				var text := state_line(tr)
+				var l := RichText.label(text)
+				l.name = "TrainState"
+				l.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+				l.set_meta("text", text)
+				row.add_child(l)
+				row.move_child(l, c.get_index())
+				row.remove_child(c)
+				c.queue_free()
+				screen.set_meta("train_state", l)
+				return
+
+
+## The train's state as Factorio words it (trains_window.gd's state_text), from its window's `tr`: the
+## stop it is at, else the one it is heading for, else (no path, destination full) the current record's.
+static func state_line(tr: Dictionary, rich := true) -> String:
+	var stop := str(tr.get("station", ""))
+	if stop == "":
+		stop = str(tr.get("dest", ""))
+	var sched: Dictionary = tr.get("sched") if tr.get("sched") is Dictionary else {}
+	var recs: Array = sched.get("records") if sched.get("records") is Array else []
+	var cur := int(sched.get("current", 0))
+	if stop == "" and cur >= 1 and cur <= recs.size() and recs[cur - 1] is Dictionary:
+		stop = str((recs[cur - 1] as Dictionary).get("station", ""))
+	return TrainsWindow.state_text({"state": str(tr.get("state", "")), "stop": stop, "dist": int(tr.get("dist", -1))}, rich)
+
+
+## What changes all the time, without a rebuild (logic_windows.gd's refresh): the wait's progress on
+## the schedule (S5) and the status line with its distance (S6).
+static func refresh(screen, msg: Dictionary) -> void:
+	var tr = msg.get("tr")
+	if not (tr is Dictionary):
+		return
+	var view = screen.get_meta("wait_view") if screen.has_meta("wait_view") else null
+	if view is Dictionary and not (view as Dictionary).is_empty():
+		ScheduleEditor.show_wait(view, (tr as Dictionary).get("wp"))
+	var line = screen.get_meta("train_state") if screen.has_meta("train_state") else null
+	if is_instance_valid(line) and line is RichTextLabel:
+		var text := state_line(tr)
+		if str((line as RichTextLabel).get_meta("text", "")) != text:
+			(line as RichTextLabel).set_meta("text", text)
+			(line as RichTextLabel).clear()
+			RichText.fill(line, text)
+
+
 ## The Schedule tab: whether the train is in a group, then Factorio's list (schedule_editor.gd).
 static func schedule(screen, tr: Dictionary) -> Control:
 	var box := EntityPanels.column(6)
@@ -268,18 +368,32 @@ static func schedule(screen, tr: Dictionary) -> Control:
 	var records: Array = (sched.get("records") as Array).duplicate(true) if sched.get("records") is Array else []
 	var send := func(l: Array) -> void: screen.model.set_schedule(screen.unit, l)
 	var kind := ScheduleEditor.train_kind(stops)
+	# S7: the bridge's schedule stations no stop has (sx) and the names with disabled stops (sd).
+	kind["missing"] = tr.get("sx") if tr.get("sx") is Array else []
+	kind["disabled"] = tr.get("sd") if tr.get("sd") is Dictionary else {}
+	# S5: the current record's conditions go green as they are fulfilled (refresh() follows `tr.wp`).
+	var wait := {"frames": [], "bar": null, "conditions": []}
+	if ScheduleEditor.wait_progress_on:
+		kind["wait"] = wait
+		screen.set_meta("wait_view", wait)
 	var frame := Kit.panel("FDeepFrame")
 	var list := EntityPanels.column(4)
 	frame.add_child(LogicKit.padded(list, 4, 4))
 	ScheduleEditor.records(screen, list, records, int(sched.get("current", 0)), kind, true, send, "stations")
+	if ScheduleEditor.wait_progress_on:
+		ScheduleEditor.show_wait(wait, tr.get("wp"))
 	list.add_child(ScheduleEditor.add_station(screen, records, kind, send, true))
 	var interrupts: Array = sched.get("interrupts", []) if sched.get("interrupts") is Array else []
-	ScheduleEditor.interrupts(screen, list, interrupts, kind)
+	ScheduleEditor.interrupts(screen, list, interrupts, kind, tr.get("ints") if tr.get("ints") is Array else [])
 	box.add_child(frame)
 	return box
 
 
 # --- train stop ----------------------------------------------------------------------------------
+
+## --stop-name-count=off: no "[n]" (stops with this name) after the stop's name, as before.
+static var stop_name_count := not preload("res://scripts/switches.gd").has("--stop-name-count=off")
+
 
 static func stop(screen, st: Dictionary, body: VBoxContainer) -> void:
 	var cols := HBoxContainer.new()
@@ -302,6 +416,14 @@ static func stop(screen, st: Dictionary, body: VBoxContainer) -> void:
 		if t.strip_edges() != "":
 			screen.model.set_stop(screen.unit, t.strip_edges(), -2, Input.is_key_pressed(KEY_CTRL)))
 	head.add_child(field)
+	if stop_name_count and st.has("named"):
+		# "[3]": the stops with this name (the bridge's `named`), as the train group's count.
+		var count := Kit.label("[%d]" % int(st["named"]), "FHeading")
+		count.name = "StopCount"
+		count.add_theme_color_override("font_color", GROUP_COUNT)
+		count.tooltip_text = "The number of stops with this name."
+		count.mouse_filter = Control.MOUSE_FILTER_STOP
+		head.add_child(count)
 	var rename := LogicKit.rename_button("Rename", func() -> void:
 		title.visible = false
 		field.visible = true
@@ -433,7 +555,13 @@ static func _train_card(screen, t: Array) -> Control:
 	view.visible = known or unit != 0
 	col.add_child(view)
 	col.add_child(Kit.label("Train %d" % int(t[0]), "FHeading"))
-	col.add_child(Kit.label(state_text(str(t[1]))))
+	if TrainsWindow.train_distance_on and t.size() >= 6:
+		# S6: Factorio's words with the stop and the distance left ("Heading to X [N m]").
+		var state := RichText.text_label(TrainsWindow.state_text({"state": str(t[1]), "stop": str(t[5]), "dist": int(t[4])}, true))
+		state.name = "State"
+		col.add_child(state)
+	else:
+		col.add_child(Kit.label(state_text(str(t[1]))))
 	if int(t[2]) == 1:
 		col.add_child(LogicKit.grey("Heading here"))
 	card.name = "Train%d" % int(t[0])

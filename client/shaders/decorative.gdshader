@@ -6,19 +6,25 @@ shader_type spatial;
 render_mode cull_disabled, shadows_disabled;
 
 #include "res://shaders/ground_height.gdshaderinc"
+#include "res://shaders/decorative_grass.gdshaderinc"
 #include "res://shaders/lamp_light.gdshaderinc"
 
 uniform sampler2D atlas : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
 uniform bool upright = false;
 
 varying vec2 world_xz;
+varying float v_wilt;
 
 void vertex() {
 	UV = vec2(INSTANCE_CUSTOM.x + UV.x * INSTANCE_CUSTOM.y, UV.y * INSTANCE_CUSTOM.z);
 	world_xz = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xz;
+	v_wilt = foliage_wilt_at(MODEL_MATRIX[3].xz);
 	if (!upright) {
 		VERTEX = ground_lift(VERTEX, MODEL_MATRIX);
 	} else {
+		float w = clamp(v_wilt, 0.0, 1.0);
+		VERTEX.y *= mix(1.0, 0.50, w);
+		VERTEX.x += max(VERTEX.y, 0.0) * 0.34 * w;
 		mat4 m = MODEL_MATRIX;
 		m[3].y += ground_h(m[3].xz);
 		MODELVIEW_MATRIX = VIEW_MATRIX * mat4(
@@ -36,7 +42,7 @@ global uniform float f3d_look_ground_specular;  // looks.gd "ground_specular"
 
 void fragment() {
 	vec4 c = texture(atlas, UV);
-	ALBEDO = c.rgb;
+	ALBEDO = wilt_plant_albedo(c.rgb, v_wilt, world_xz);
 	EMISSION = lamp_light_emission(ALBEDO, world_xz, 0.0, 0.8);
 	SPECULAR = 0.5 * f3d_look_ground_specular;
 	ALPHA = c.a;

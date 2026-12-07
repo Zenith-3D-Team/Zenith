@@ -9,6 +9,10 @@ counted as hung and killed. `--safe` runs Godot's renderer on the main thread (`
 safe`) to compare with the separate render thread. Also counts script errors and the engine's
 errors while playing (not the leak reports Godot prints at exit). Prints a summary and writes every
 run to --out (JSON).
+
+The client (`client` under the current folder, as --path client) runs "as shipped" by default
+(tools/test_profile.py: the Zenith pack, the release's add-ons; --profile bare or --bare: built-in packs, no
+add-ons); the profile's line is printed and kept in --out ("profile").
 """
 
 import argparse
@@ -22,17 +26,25 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_profile  # noqa: E402
+
 EXIT_NOISE = re.compile(r"Unreferenced static string|were leaked|leaked at exit|still in use at exit|Pages in use exist|"
                         r"ObjectDB instances|RID allocations|^\s+at: ")
 
 
-def run_once(args, seconds):
+def build_cmd(args, seconds, profile):
     cmd = [args.godot]
     if args.safe:
         cmd += ["--render-thread", "safe"]
     # its own log (the temp folder), not the player's user://logs/, which these quick runs would rotate away
     cmd += ["--path", "client", "--log-file", os.path.join(tempfile.gettempdir(), "zenith-quit-soak", "godot.log"), "--", f"--factorio-port={args.factorio_port}", f"--port={args.port}",
-            f"--settings-file={args.settings_file}", f"--quit-probe={seconds:.1f}"]
+            f"--settings-file={args.settings_file}"] + list(profile["args"]) + [f"--quit-probe={seconds:.1f}"]
+    return cmd
+
+
+def run_once(args, seconds, profile):
+    cmd = build_cmd(args, seconds, profile)
     start = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     lines = []
@@ -95,11 +107,14 @@ def main():
     p.add_argument("--safe", action="store_true", help="the renderer on the main thread (--render-thread safe)")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--out")
+    test_profile.add_arguments(p)
     args = p.parse_args()
+    profile = test_profile.for_tool(test_profile.chosen(args), os.getcwd())
+    print(profile["line"], flush=True)
     rnd = random.Random(args.seed)
     runs = []
     for i in range(args.runs):
-        r = run_once(args, rnd.uniform(args.min, args.max))
+        r = run_once(args, rnd.uniform(args.min, args.max), profile)
         runs.append(r)
         print(f"run {i + 1}/{args.runs}: play {r['seconds']:.1f} s, exit {r['exit_s']} s, hung {r['hung']}, "
               f"code {r['code']}, errors {len(r['errors'])} | {r['quit_line']}", flush=True)
@@ -114,6 +129,7 @@ def main():
         "with_errors": sum(bool(r["errors"]) for r in runs),
         "exit_s_median": exits[len(exits) // 2] if exits else None,
         "exit_s_max": exits[-1] if exits else None,
+        "profile": profile["line"],
     }
     print("QUIT SOAK", json.dumps(summary), flush=True)
     if args.out:

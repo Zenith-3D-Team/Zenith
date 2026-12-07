@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rendering and frame time</title>
+<meta name="zenith-doc" content="group=World &amp; rendering; order=3; summary=What a frame is made of, how the spike log and benches measure it, and the graphics pieces (render thread, upscalers, shadows) that decide how heavy it is.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
+.controls button,.controls select{min-height:32px}.controls input[type=range]{min-height:32px}
+.fig .wide{min-width:760px}
+.fig pre{background:var(--code);padding:8px;overflow-x:auto;font-size:12px;margin:8px 0}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style>
+</head><body><main>
+<h1>Rendering and frame time</h1>
+<p class="lead">A smooth game is a frame that always finishes on time. This page shows what a frame is made of, how the spike log and the benches read it, and the graphics pieces (render thread, upscalers, shadows) that decide how heavy it is.</p>
+
+<h2>What it does and why</h2>
+<p>Godot's main thread runs the game's scripts, then deferred calls and frees, then hands the frame to the <strong>render thread</strong>, which talks to the graphics driver. The Settings option "Render on a separate thread" is on by default, so drawing overlaps the next frame's scripts. The danger is the main thread <em>waiting</em> for the renderer (for example by reading something back from it), which turns a small cost into a visible stutter. Much of Zenith's performance work is keeping those waits out, and having tools that prove it. The owner's goal is <strong>60 frames a second with a stable 99th-percentile frame time</strong> (the slowest 1 frame in 100), judged on walking at 4K with DLSS and checked on the second test PC, not a particular millisecond figure.</p>
+
+<h2>Diagram</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 1040 230" role="img" aria-label="Frame pipeline">
+<text x="10" y="30">Main thread</text><text x="10" y="120">Render thread</text><text x="10" y="180">Job pool</text>
+<rect class="box" x="110" y="12" width="230" height="30" rx="4"/><text x="120" y="32">scripts (_process, FrameBudget slices)</text>
+<rect class="box" x="350" y="12" width="120" height="30" rx="4"/><text x="360" y="32">deferred + frees</text>
+<rect class="box" x="480" y="12" width="150" height="30" rx="4"/><text x="490" y="32">wait for renderer?</text>
+<rect class="box" x="640" y="12" width="100" height="30" rx="4"/><text x="650" y="32">rest: present</text>
+<rect class="box" x="360" y="102" width="330" height="30" rx="4"/><text x="370" y="122">previous frame: shadows, scene, post, upscaler</text>
+<rect class="box" x="110" y="162" width="640" height="30" rx="4"/><text x="120" y="182">model and item reads, far gather, far merges (job_pool.gd / JobPoolNative)</text>
+<path class="a" d="M470 42V102M630 42V60"/>
+<text x="760" y="40" style="font-size:11px">debug/debug_overlay.gd: spike log buckets</text>
+<text x="760" y="120" style="font-size:11px">world/render_reads.gd: copies, no readbacks</text>
+<text x="110" y="215" style="font-size:11px">Distant Horizon baking and the disk cache run on Godot's own worker pool, not this one.</text>
+</svg>
+<figcaption>The "wait for renderer" box is the thing to keep near zero. With the render thread off, the draw happens on the main thread and appears as a "draw" bucket instead.</figcaption></figure>
+
+<h2>Try it: a frame timeline with spikes</h2>
+<p>Pick a scenario. The bar is one frame against the 16.7 ms line (60 fps). The line beneath is in the real spike log's format (<code>debug_overlay.gd</code> <code>spike_line</code>), but <strong>the numbers are an illustration</strong>, not a recording. Switch the render thread off to see the draw bucket that replaces "wait for renderer".</p>
+<figure class="fig">
+<div class="controls">
+<button data-s="0">Smooth walk</button><button data-s="1">Build burst</button><button data-s="2">Renderer wait</button><button data-s="3">Unload of a big chunk</button><button data-s="4">Camera cut</button>
+<button id="rt">Render thread: on</button><button id="rnd">Random frames: off</button>
+</div>
+<canvas id="tl" width="1000" height="140" aria-label="Frame timeline"></canvas>
+<pre id="line"></pre>
+<div id="expl" style="font-size:14px"></div>
+<figcaption>Buckets: <b>scripts</b> (every <code>_process</code>), <b>deferred+frees</b>, <b>wait for renderer</b> (render thread on) or <b>draw</b> (off), <b>rest</b> (present, input, physics).</figcaption></figure>
+
+<h2>The pieces</h2>
+<h3>Render thread and reads</h3>
+<p>With the render thread on, any call that returns something from the renderer (a mesh's arrays, a texture's image, a MultiMesh buffer or a shader parameter) makes the main thread wait for the render thread's whole frame, 10-15 ms. The walk-stutter work removed per-frame and occasional readbacks: copies are kept on the script side (<code>render_reads.gd</code>, <code>--render-reads=old</code> restores the reads); chunk MultiMeshes that change how they are filled or swap mesh are re-allocated or re-sent instead of read back (<code>--mm-writes=instance</code> restores the old way); robots, creatures and glow MultiMeshes get their own bounding box (<code>--mm-bounds=engine</code> restores the engine's per-upload work); the stutter probe reads the renderer's copy on the render thread (<code>--probe-render-reads=old</code>). <code>tools/render_sync_check.py</code> proves it: <code>--static</code> (in the fast checks) fails on a new direct read, <code>--run</code> starts the client headless with the render thread, Alt-mode, a belt in hand and a machine window open, and fails on any "causing RenderingServer synchronizations" line. It catches repeated reads, not one now and then.</p>
+<p>The job pool exists for the same reason: Godot 4.7.2's render thread, while waiting for commands, takes the next ordinary task from Godot's worker pool, so a 50-300 ms model read picked up that way held every draw. Zenith's own job threads (<code>job_pool.gd</code>) can never be picked up by it.</p>
+<h3>Upscalers</h3>
+<p>The 3D view renders at a lower scale and an upscaler restores it (Settings, Graphics, Upscaling, or <code>--upscaler=bilinear|fsr1|fsr2|fsr3|fsr4|dlss|auto</code> for one run). FSR 2.2 (the default) is built into Godot and is every other choice's fallback. <strong>AMD FSR 3.1 and 4.1</strong> are dispatched by <code>ZenithFsrUpscaler</code> through an engine hook in our own patched Godot template, with AMD's signed DLLs loaded at run time from <code>vendor/amd</code>; FSR 4.1 needs a Radeon RX 6000 or newer, FSR 3.1 any GPU, both need Direct3D 12, the Windows default renderer (Vulkan is one setting away). <strong>NVIDIA DLSS</strong> uses our own Streamline build and <strong>waits for the player's explicit yes</strong> before anything of NVIDIA's is loaded (prompt in Upscaling, saved as <code>[graphics] dlss_consent</code>, <code>--dlss-consent=yes|no</code>) because NVIDIA's driver starts an updater once DLSS asks it anything; Automatic skips DLSS until the yes. Motion vectors Godot leaves unwritten are derived from depth before AMD or NVIDIA see them (<code>--upscaler-mv=raw</code> disables); DLSS's render size is fitted to its mode's size (<code>--dlss-fit=off</code> disables). If anything fails at run time the run goes back to FSR 2.2 and the log says why. The public build is on stock Godot, so the vendor entries are greyed there with a reason; see the limits below. Try the decision rules:</p>
+<figure class="fig">
+<div class="controls">
+<label>Chosen <select id="uc"><option>fsr2</option><option>fsr3</option><option>fsr4</option><option>dlss</option><option>auto</option></select></label>
+<label>Graphics card <select id="ug"><option>NVIDIA RTX</option><option>AMD RX 6000 or newer</option><option>AMD older / Intel / other</option></select></label>
+<label>Renderer <select id="ur"><option>Direct3D 12</option><option>Vulkan</option></select></label>
+<label><input id="ub" type="checkbox" checked> build with engine hook and vendor files</label>
+<label><input id="uk" type="checkbox"> player said yes to NVIDIA's updater</label>
+</div>
+<div id="uout" style="font-size:14px"></div>
+<figcaption>The rules as written in <code>docs/RUNNING.md</code> (Upscaling); an illustration of them, not the code. "Greyed" entries stay in the list with their reason.</figcaption></figure>
+<h3>Shadows</h3>
+<p>Sun shadows use cascaded splits. Under an orthographic camera (Factorio's view F6, F7 and the map) Godot sizes the splits from the camera's far plane (2,000 tiles, 4,710 with Distant Horizon's 96 chunks), not the shadow distance, so every shadow but the trees' vanished. The fix (<code>sun_shadows.gd</code> <code>_fit_ortho</code>) sets the split fractions so the first three splits end just past the ground in view; <code>--ortho-shadows=old</code> restores the fixed 0.1 / 0.2 / 0.5. Other shadow work: models under a set height cast nothing, and nothing in far chunks if small (<code>--shadow-small=old</code> back), inserter shadows culled beyond near rings only on lower presets (<code>--inserter-shadows=old</code> culls on High and Ultra too), trees get crown stand-ins and shadow hulls (<code>--near-tree-real-shadows=off</code>, <code>--tree-impostor=off</code>); chunks beyond where shadows could fall on covered ground cast none (the shadow tiers).</p>
+<h3>Spike log and stutter probe</h3>
+<p><code>-- --spike-log[=ms]</code> (or the debug menu, Tests, Spike log; off by default) appends one line per frame slower than the threshold (33 ms unless given) to <code>user://debug/spikes.log</code> on this PC, stopping at 8 MB. A line starts <code>t &lt;seconds&gt;s frame &lt;ms&gt; ms: scripts, deferred+frees, wait for renderer (or draw), rest</code>, then <code>top</code> (the 5 slowest scripts), <code>addons</code>, <code>parts</code> (world and bridge parts over 1 ms, six at most), <code>counts</code>, the slowest message, a <code>render</code> part (draw calls, viewport CPU and GPU ms; stages need Godot's <code>--gpu-profile</code>) and a <code>cam</code> part (view, speed, cut, pipelines compiled, main-thread CPU of the wall time). Nothing leaves the PC. <code>--stutter-probe=&lt;out.json&gt;@&lt;route&gt;</code> measures the same headless against the mock's busy base (routes in <code>stutter_probe.gd</code>: <code>busy</code>, <code>short</code>, <code>fast</code>, <code>stand</code>, <code>join</code>, <code>fly</code>...). Details: <code>docs/PROFILING-NOTES.md</code>.</p>
+<h3>Walk and fly benches</h3>
+<p><code>tools/bench/walk_bench.py</code> runs the client over a route and reports frame percentiles: against a real Factorio server (the bus save) in a window, or with <code>--mock --headless</code> against the mock's busy base (main-thread numbers only, no GPU). <code>--route fly</code> flies the camera as the Cinematic camera's free camera does. <code>--render-thread separate|safe</code> and <code>--driver d3d12|vulkan</code> pin what is measured. Reference numbers (4K DLSS, before wave 2 of the walk-stutter work): frame p99 15.5-16.7 ms, about 100 frames a walk over 16.7 ms. The new main has not been measured at 4K yet.</p>
+<h3>Flight fixes</h3>
+<p>Flying fast used to cut and re-settle the whole world. Now a <strong>cut</strong> is detected only where the camera leaves the line its velocity predicts (<code>--cut-detect=old</code>: any move over 32 tiles in a frame; blend-and-glide cuts 18-21 to 0, headless); a cut settles only the chunks in view and round the camera first (<code>--cut-settle=whole</code>; a cut frame's level switches 74-82 to 5-6); and no LOD cross-fades run in climbs and zooms, at most 4 a frame otherwise (<code>--lod-snap-motion=flat</code>; climb 15-18 fades a second to 0). The code is in <code>view_ahead.gd</code> (cut detection, announced viewpoints) and <code>world.gd</code>.</p>
+
+<h2>How it stays in step with Factorio</h2>
+<p>Rendering never feeds back into the game: Factorio keeps simulating whatever frame rate the client gets. The bridge keeps sending state; if a frame is late, the client's budgets (see World streaming) let the queues drain over the following frames rather than dropping data. Belt work is the last thing to be cut for performance: the frame budget ranks the far belt icons' slice with the messages (<code>--frame-budget-belts=first</code>).</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table><tr><th>Switch</th><th>Default</th><th>Effect</th></tr>
+<tr><td>Settings, Graphics, "Render on a separate thread"</td><td>on</td><td>off: the main thread draws (restart needed)</td></tr>
+<tr><td><code>--upscaler=...</code></td><td>the setting (<code>fsr2</code>)</td><td>upscaler for one run</td></tr>
+<tr><td><code>--dlss-consent=yes|no</code></td><td>the saved answer (no)</td><td>DLSS permission for this run only</td></tr>
+<tr><td><code>--upscaler-mv=raw</code>, <code>--dlss-fit=off</code></td><td>derived / fitted</td><td>undo the motion-vector derivation / the DLSS size fit</td></tr>
+<tr><td><code>--ortho-shadows=old</code></td><td>fitted</td><td>old fixed cascades under orthographic cameras</td></tr>
+<tr><td><code>--render-reads=old</code>, <code>--probe-render-reads=old</code></td><td>no readbacks</td><td>old renderer reads</td></tr>
+<tr><td><code>--mm-writes=instance</code>, <code>--mm-bounds=engine</code></td><td>new</td><td>old MultiMesh handling</td></tr>
+<tr><td><code>--spike-log[=ms]</code>, <code>--spike-render=off</code>, <code>--spike-cam=off</code></td><td>log off; parts on</td><td>the log, and without its render / camera parts</td></tr>
+<tr><td><code>--stutter-probe=&lt;file&gt;@&lt;route&gt;</code>, <code>--probe-lines=&lt;n&gt;</code></td><td>off</td><td>headless frame probe; counts the window as n lines</td></tr>
+<tr><td><code>--cut-detect=old</code>, <code>--cut-settle=whole</code>, <code>--lod-snap-motion=flat</code></td><td>new</td><td>flight fixes undone</td></tr>
+<tr><td><code>--rendering-driver vulkan</code></td><td>Direct3D 12 on Windows</td><td>Vulkan for one start (Settings, Graphics, Renderer saves it)</td></tr></table></div>
+<p>Numbers: frame target 16,667 µs; spike threshold 33 ms; spike log capped at 8 MB (constants in <code>debug_overlay.gd</code>). Flight constants in the code: a cut is a jump over 32 tiles, a re-cut is ignored for 0.5 s, 4 cross-fades start a frame at most. Windowed soak (4.25 h, D3D12, 12 sessions): 170-240 fps in play with p99 up to 7.5 ms, UPS 60, no client leak (<code>perf-soak</code>, a harness run).</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Most render-thread work (<code>perf-w3-render</code>) is headless: <code>render_sync_check.py --run</code> was not yet run <span class="tag">per STATUS.md</span>, and the dummy renderer cannot show GPU or driver waits.</li>
+<li>The vendor upscalers' window tests have not been run (FSR 3.1 / 4.1 hook, DLSS); DLSS drawing black in a window may or may not be cured by the size fit. The public build is on stock Godot, where FSR 3.1 / 4.1 and DLSS are greyed out and FSR 2.2 draws. <span class="tag">per STATUS.md</span></li>
+<li>Direct3D 12 as the default renderer: its look, memory and warm-up were seen headless first; on a tiny world Vulkan uses about twice the RAM (8.2 GB) in the soak.</li>
+<li>Walk numbers at 4K after wave 2 and on the second PC are still to be measured; forests and long view distances cost the GPU most.</li>
+<li>The ortho-shadows fix has mock window shots only, not real Factorio.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/debug/debug_overlay.gd</code> - the spike log (<code>spike_line</code>). <code>client/scripts/world/render_reads.gd</code> - readback-free copies.</li>
+<li><code>client/scripts/debug/stutter_probe.gd</code> - the probe and its routes.</li>
+<li><code>client/scripts/world/view_ahead.gd</code> - cut detection and settle. <code>sun_shadows.gd</code> - cascades.</li>
+<li><code>client/scripts/menu/fsr_host.gd</code>, <code>dlss_host.gd</code>, <code>client/native/upscalers/</code> - the upscalers.</li>
+<li><code>tools/bench/walk_bench.py</code>, <code>tools/render_sync_check.py</code> - benches and the sync check.</li>
+<li><code>docs/PROFILING-NOTES.md</code> - the spike log in full. <code>docs/RUNNING.md</code> - Upscaling.</li>
+<li>PROGRESS.md: walk-stutter, perf-w3-render, fly-a, fly-b, v032-ortho-shadows, upscaler-fix, fsr4, perf-soak.</li>
+</ul>
+
+<script>
+(function(){
+function $(i){return document.getElementById(i);}
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim();}
+var S=[
+ {b:{scripts:6.1,deferred:0.6,wait:0.2,rest:1.4},p:'',e:'Everything fits well inside 16.7 ms. The render thread draws the previous frame in parallel, so there is almost no wait. (With the log threshold at 33 ms this frame would not be logged at all.)'},
+ {b:{scripts:30,deferred:2.4,wait:0.4,rest:1.5},p:'build 18.0, models 6.2',e:'Too much work ran in one frame. The frame budget normally caps this; a burst like this is what its slices and floors are meant to prevent.'},
+ {b:{scripts:7,deferred:0.8,wait:41,rest:1.4},p:'',e:'The scripts are cheap; the main thread waited for the render thread (a blocking readback or a very heavy GPU frame). This is what render_reads.gd removed.'},
+ {b:{scripts:9,deferred:36,wait:0.3,rest:1.2},p:'unload 34.0',e:'A whole chunk freed in one go lands in the deferred+frees bucket; --unload-shed and free_later.gd spread it over frames.'},
+ {b:{scripts:44,deferred:3,wait:0.3,rest:1.4},p:'lods 31.0, far_decide 8.0',cam:'cam view 60.0 tiles/s cut',e:'A cut re-picked every chunk\'s model level and merge; cut settle limits this to chunks in view.'}
+];
+var cv=$('tl'),g=cv.getContext('2d'),cur=0,rnd=false,thr=true;
+function show(i){
+ cur=i;var s=S[i],b=s.b,tot=b.scripts+b.deferred+b.wait+b.rest;
+ g.clearRect(0,0,1000,140);var scale=900/Math.max(50,tot+5),x=10;
+ var w2=thr?'wait':'wait',cols=[['scripts','--accent2','scripts'],['deferred','--ok','deferred+frees'],['wait','--warn',thr?'wait for renderer':'draw'],['rest','--muted','rest']];
+ cols.forEach(function(c){var w=b[c[0]]*scale;g.fillStyle=css(c[1]);g.fillRect(x,30,w,40);g.fillStyle=css('--bg');g.font='11px system-ui';if(w>34)g.fillText(c[2].split(' ')[0]+' '+b[c[0]].toFixed(1),x+3,54);x+=w;});
+ g.strokeStyle=css('--warn');g.beginPath();g.moveTo(10+16.7*scale,20);g.lineTo(10+16.7*scale,85);g.stroke();
+ g.fillStyle=css('--fg');g.font='12px system-ui';g.fillText('16.7 ms (60 fps)',Math.max(4,16.7*scale-30),98);g.fillText('Frame total '+tot.toFixed(1)+' ms',10,16);
+ g.fillText(tot>16.7?'over the line: a visible stutter':'on time',10,122);
+ var l='t 312.4s frame '+tot.toFixed(1)+' ms: scripts '+b.scripts.toFixed(1)+', deferred+frees '+b.deferred.toFixed(1)+', '+(thr?'wait for renderer ':'draw ')+b.wait.toFixed(1)+', rest '+b.rest.toFixed(1);
+ l+=' | top '+(i===1?'world 21.0, bridge 6.5':i===3?'world 8.5':i===4?'world 38.0':'world 4.0');
+ if(s.p)l+=' | parts '+s.p;
+ l+=' | counts nodes +0';
+ if(s.cam)l+=' | '+s.cam;
+ $('line').textContent=l+'   [illustration]';
+ $('expl').textContent=s.e+(thr?'':' (Render thread off: the wait bucket is the main thread drawing.)');
+}
+Array.prototype.forEach.call(document.querySelectorAll('button[data-s]'),function(el){el.onclick=function(){show(+el.getAttribute('data-s'));};});
+$('rt').onclick=function(){thr=!thr;$('rt').textContent='Render thread: '+(thr?'on':'off');show(cur);};
+$('rnd').onclick=function(){rnd=!rnd;$('rnd').textContent='Random frames: '+(rnd?'on':'off');};
+setInterval(function(){if(rnd)show(Math.random()<0.6?0:1+Math.floor(Math.random()*4));},1200);
+show(0);
+
+// the upscaler decision rules, as documented in docs/RUNNING.md
+function upscale(){
+ var c=$('uc').value,gpu=$('ug').selectedIndex,d3=$('ur').selectedIndex===0,build=$('ub').checked,ok=$('uk').checked;
+ var rtx=gpu===0,rx6=gpu===1,out=[],res='FSR 2.2 (Godot, fallback)';
+ var can3=build&&d3,can4=build&&d3&&rx6,canD=build&&d3&&rtx&&ok;
+ function why(){var r=[];if(!build)r.push('Not in this build');if(!d3)r.push('Needs Direct3D 12');return r;}
+ if(c==='fsr2'){res='FSR 2.2 (the default, built into Godot)';}
+ else if(c==='fsr3'){if(can3)res='AMD FSR 3.1 (any GPU)';else out=why();}
+ else if(c==='fsr4'){if(can4)res='AMD FSR 4.1';else{out=why();if(build&&d3&&!rx6)out.push('Needs an AMD Radeon RX 6000 or newer');if(can3)res='AMD FSR 3.1 (a saved fsr4 draws FSR 3.1 when that can run)';}}
+ else if(c==='dlss'){if(canD)res='NVIDIA DLSS';else{out=why();if(!rtx)out.push('Needs an NVIDIA RTX graphics card');if(build&&d3&&rtx&&!ok)out.push('Needs your OK for NVIDIA\'s updater');if(can3)res='AMD FSR 3.1 (nothing of NVIDIA\'s loaded)';}}
+ else if(c==='auto'){if(canD)res='NVIDIA DLSS';else if(can4)res='AMD FSR 4.1';else if(can3)res='AMD FSR 3.1';else res='FSR 2.2';
+  if(rtx&&build&&d3&&!ok)out.push('DLSS skipped until the player says yes');}
+ $('uout').innerHTML='<b>Draws with: '+res+'</b>'+(out.length?'<br>Greyed or skipped because: '+out.join('; '):'');
+}
+['uc','ug','ur','ub','uk'].forEach(function(i){$(i).onchange=upscale;});
+upscale();
+})();
+</script>
+</main></body></html>

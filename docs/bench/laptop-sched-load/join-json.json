@@ -1,0 +1,605 @@
+[
+ {
+  "drills": 0,
+  "case": "A",
+  "wire": "json",
+  "counts": {
+   "actors": 8384,
+   "loaded": 1524,
+   "pc": 4958,
+   "read": 38685
+  },
+  "sources": [
+   {
+    "port": 64213,
+    "sources": 0,
+    "running": 0,
+    "machine": 0,
+    "lanes": 1906
+   }
+  ],
+  "traffic": {
+   "kb_in_s": 159.12,
+   "pkts_in_s": 60.1,
+   "b_out_s": 222.1,
+   "pkts_out_s": 1.5
+  },
+  "sched_report": "[Zenith] bs sched 3861: sched=false send=false sources=0 running=0 blocked=0 off=0 hit=0 held=0 (0 ticks) miss=0 (late=0 early=0 slow=0 blocked=0 off=0 lost=0 unblocked=0) (0.0% hit, 0.0% with held) checks=0 ticks=0 max/tick=0 carry=0 units=0 jitter_mean=0.00 jitter_max=0 arms=0 ss=0 sv=0\n[Zenith] bs sched_mach 3861: sched_mach=false puts=0 takes=0 scheduled=0 polled=0 hit=0 held=0 miss=0 (early=0 late=0 slow=0 low_power=0 starved=0 blocked=0 off=0 lost=0) (0.0% hit, 0.0% with held) replans=0 checks=0 seek_reads=0 hold_checks=0 polls_skipped=0 backoffs=0 (blocked=0 starved=0 off=0 misses=0 lost=0) jitter_mean=0.00 jitter_max=0",
+  "bs_seconds": 16.9,
+  "bs_kb": 2217.8,
+  "bs_parts": 183,
+  "bs_kb_by_block": {
+   "sl": 1842.94,
+   "lm": 160.38,
+   "pc": 95.32,
+   "pu": 65.23,
+   "dl": 16.73,
+   "sx": 14.36,
+   "ew": 11.66,
+   "head": 11.15
+  },
+  "reads": 56378,
+  "reads_by_cause": {
+   "rw_watched": 18211,
+   "ru_tail": 12136,
+   "bfar": 11044,
+   "pc_ids": 3743,
+   "split": 2799,
+   "ru_load": 2670,
+   "rw_ins": 1710,
+   "rw_tail": 1653,
+   "ru_watched": 1555,
+   "rw_load": 397,
+   "ru_catch": 292,
+   "ru_next": 79,
+   "rw_catch": 47,
+   "rw_next": 30,
+   "rw_settled": 8
+  },
+  "trace": {
+   "ticks": 1028,
+   "mean_ms": 11.668,
+   "p99_ms": 49.718,
+   "worst": [
+    {
+     "tick": 2906,
+     "after_first": 56,
+     "total_ms": 163.489,
+     "top": {
+      "bridge": 80.9,
+      "transport": 1.877,
+      "handshake": 0.143,
+      "poll": 0.043,
+      "gc": 0.012
+     }
+    },
+    {
+     "tick": 2905,
+     "after_first": 55,
+     "total_ms": 138.975,
+     "top": {
+      "bridge": 49.174,
+      "handshake": 48.669,
+      "transport": 39.983,
+      "pkt:hello": 0.904,
+      "poll": 0.044,
+      "gc": 0.015
+     }
+    },
+    {
+     "tick": 2907,
+     "after_first": 57,
+     "total_ms": 98.211,
+     "top": {
+      "bridge": 48.299,
+      "handshake": 6.821,
+      "transport": 1.55,
+      "poll": 0.305,
+      "gc": 0.007
+     }
+    },
+    {
+     "tick": 2936,
+     "after_first": 86,
+     "total_ms": 56.54,
+     "top": {
+      "bridge": 27.346,
+      "belt_items": 18.098,
+      "bs.load": 12.381,
+      "world": 6.109,
+      "transport": 2.245,
+      "bs.actor": 1.044
+     }
+    },
+    {
+     "tick": 2947,
+     "after_first": 97,
+     "total_ms": 56.119,
+     "top": {
+      "bridge": 27.285,
+      "belt_items": 18.125,
+      "bs.emit": 9.204,
+      "bs.load": 8.377,
+      "world": 7.031,
+      "bse.build": 6.215
+     }
+    }
+   ]
+  }
+ },
+ {
+  "drills": 0,
+  "case": "D",
+  "wire": "json",
+  "counts": {
+   "actors": 1528,
+   "loaded": 808,
+   "pc": 5164,
+   "read": 29131,
+   "sched_arms": 180,
+   "sched_blocked_checks": 2088,
+   "sched_checks": 18753,
+   "sched_held": 61,
+   "sched_held_ticks": 611,
+   "sched_hit": 455,
+   "sched_hold_checks": 1224,
+   "sched_holds": 54,
+   "sched_jit_max": 47,
+   "sched_jit_sum": 127,
+   "sched_mach_polls_skipped": 6372,
+   "sched_max_tick": 180,
+   "sched_miss": 62,
+   "sched_miss_blocked": 7,
+   "sched_miss_early": 10,
+   "sched_miss_late": 1,
+   "sched_miss_lost": 13,
+   "sched_miss_slow": 30,
+   "sched_miss_unblocked": 1,
+   "sched_polls_skipped": 8532,
+   "sched_ss": 433,
+   "sched_sv": 771,
+   "sched_ticks": 938,
+   "sched_units": 102088,
+   "sched_watch_skipped": 3877,
+   "sm_arms": 72,
+   "sm_checks": 14262,
+   "sm_held": 19,
+   "sm_held_ticks": 433,
+   "sm_hit": 506,
+   "sm_hold_checks": 405,
+   "sm_holds": 19,
+   "sm_jit_max": 2,
+   "sm_jit_sum": 22,
+   "sm_miss": 51,
+   "sm_miss_early": 11,
+   "sm_miss_late": 24,
+   "sm_miss_lost": 15,
+   "sm_miss_slow": 1,
+   "sm_polled": 32,
+   "sm_polled_blocked": 24,
+   "sm_polled_misses": 7,
+   "sm_polled_starved": 1,
+   "sm_replans": 4,
+   "sm_seek_reads": 12887
+  },
+  "sources": [
+   {
+    "port": 64214,
+    "sources": 180,
+    "running": 88,
+    "machine": 72,
+    "lanes": 1626
+   }
+  ],
+  "traffic": {
+   "kb_in_s": 133.26,
+   "pkts_in_s": 60.0,
+   "b_out_s": 255.3,
+   "pkts_out_s": 1.5
+  },
+  "sched_report": "[Zenith] bs sched 5271: sched=true send=true sources=180 running=88 blocked=37 off=55 hit=456 held=61 (611 ticks) miss=62 (late=1 early=10 slow=30 blocked=7 off=0 lost=13 unblocked=1) (78.8% hit, 89.3% with held) checks=18763 ticks=940 max/tick=180 carry=0 units=102312 jitter_mean=0.25 jitter_max=47 arms=180 ss=433 sv=772\n[Zenith] bs sched_mach 5271: sched_mach=true puts=36 takes=36 scheduled=40 polled=29 hit=508 held=19 miss=51 (early=11 late=24 slow=1 low_power=0 starved=0 blocked=0 off=0 lost=15) (87.9% hit, 91.2% with held) replans=4 checks=14271 seek_reads=12893 hold_checks=405 polls_skipped=6412 backoffs=32 (blocked=24 starved=1 off=0 misses=7 lost=0) jitter_mean=0.04 jitter_max=2",
+  "bs_seconds": 16.9,
+  "bs_kb": 1635.2,
+  "bs_parts": 169,
+  "bs_kb_by_block": {
+   "sl": 1302.48,
+   "pc": 98.36,
+   "lm": 85.51,
+   "pu": 64.9,
+   "sv": 38.19,
+   "ss": 15.04,
+   "sx": 14.2,
+   "head": 10.31,
+   "sb": 6.08
+  },
+  "reads": 46580,
+  "reads_by_cause": {
+   "rw_watched": 13601,
+   "bfar": 11418,
+   "ru_tail": 9530,
+   "pc_ids": 3711,
+   "rw_ins": 2641,
+   "split": 2358,
+   "rw_tail": 1494,
+   "ru_load": 1229,
+   "rw_load": 395,
+   "ru_catch": 68,
+   "rw_catch": 56,
+   "rw_next": 30,
+   "ru_next": 29,
+   "rw_settled": 17,
+   "ru_watched": 2
+  },
+  "trace": {
+   "ticks": 1033,
+   "mean_ms": 10.794,
+   "p99_ms": 35.878,
+   "worst": [
+    {
+     "tick": 4311,
+     "after_first": 56,
+     "total_ms": 145.879,
+     "top": {
+      "bridge": 72.291,
+      "transport": 1.507,
+      "handshake": 0.112,
+      "poll": 0.045,
+      "gc": 0.01
+     }
+    },
+    {
+     "tick": 4312,
+     "after_first": 57,
+     "total_ms": 99.32,
+     "top": {
+      "bridge": 48.915,
+      "handshake": 4.12,
+      "transport": 1.66,
+      "poll": 0.139,
+      "gc": 0.008
+     }
+    },
+    {
+     "tick": 4328,
+     "after_first": 73,
+     "total_ms": 71.582,
+     "top": {
+      "bridge": 35.12,
+      "belt_items": 23.754,
+      "bs.load": 14.12,
+      "world": 9.007,
+      "bse.text": 2.46,
+      "transport": 1.759
+     }
+    },
+    {
+     "tick": 4321,
+     "after_first": 66,
+     "total_ms": 67.716,
+     "top": {
+      "bridge": 32.689,
+      "belt_items": 29.613,
+      "bs.load": 22.581,
+      "bs.emit": 4.84,
+      "bse.build": 3.108,
+      "transport": 2.714
+     }
+    },
+    {
+     "tick": 4327,
+     "after_first": 72,
+     "total_ms": 48.087,
+     "top": {
+      "bridge": 23.38,
+      "belt_items": 18.906,
+      "bs.load": 11.323,
+      "bs.emit": 5.154,
+      "bse.build": 3.835,
+      "world": 3.44
+     }
+    }
+   ]
+  }
+ },
+ {
+  "drills": 410,
+  "case": "A",
+  "wire": "json",
+  "counts": {
+   "actors": 33452,
+   "loaded": 1453,
+   "pc": 7718,
+   "read": 101756
+  },
+  "sources": [
+   {
+    "port": 51393,
+    "sources": 0,
+    "running": 0,
+    "machine": 0,
+    "lanes": 2916
+   }
+  ],
+  "traffic": {
+   "kb_in_s": 354.18,
+   "pkts_in_s": 60.1,
+   "b_out_s": 248.2,
+   "pkts_out_s": 1.5
+  },
+  "sched_report": "[Zenith] bs sched 9388: sched=false send=false sources=0 running=0 blocked=0 off=0 hit=458 held=61 (611 ticks) miss=62 (late=1 early=10 slow=30 blocked=7 off=0 lost=13 unblocked=1) (78.8% hit, 89.3% with held) checks=18838 ticks=944 max/tick=180 carry=0 units=102665 jitter_mean=0.24 jitter_max=47 arms=180 ss=433 sv=773\n[Zenith] bs sched_mach 9388: sched_mach=false puts=0 takes=0 scheduled=0 polled=0 hit=509 held=19 miss=51 (early=11 late=24 slow=1 low_power=0 starved=0 blocked=0 off=0 lost=15) (87.9% hit, 91.2% with held) replans=4 checks=14286 seek_reads=12905 hold_checks=405 polls_skipped=6412 backoffs=32 (blocked=24 starved=1 off=0 misses=7 lost=0) jitter_mean=0.04 jitter_max=2",
+  "bs_seconds": 16.6,
+  "bs_kb": 4835.9,
+  "bs_parts": 372,
+  "bs_kb_by_block": {
+   "sl": 4490.3,
+   "lm": 156.87,
+   "pc": 149.73,
+   "head": 22.08,
+   "sx": 13.61,
+   "pu": 3.15,
+   "ew": 0.5
+  },
+  "reads": 114567,
+  "reads_by_cause": {
+   "rw_watched": 68701,
+   "ru_tail": 27113,
+   "bfar": 11388,
+   "ru_load": 2087,
+   "split": 1683,
+   "rw_ins": 1658,
+   "rw_load": 825,
+   "rw_tail": 556,
+   "pc_ids": 171,
+   "ru_catch": 154,
+   "ru_next": 58,
+   "ru_watched": 58,
+   "rw_catch": 56,
+   "rw_next": 43,
+   "rw_settled": 17
+  },
+  "trace": {
+   "ticks": 1016,
+   "mean_ms": 18.658,
+   "p99_ms": 55.068,
+   "worst": [
+    {
+     "tick": 8445,
+     "after_first": 56,
+     "total_ms": 129.37,
+     "top": {
+      "bridge": 63.829,
+      "transport": 1.94,
+      "handshake": 0.101,
+      "poll": 0.056,
+      "gc": 0.007
+     }
+    },
+    {
+     "tick": 8446,
+     "after_first": 57,
+     "total_ms": 96.832,
+     "top": {
+      "bridge": 47.686,
+      "handshake": 3.974,
+      "transport": 1.54,
+      "poll": 0.11,
+      "gc": 0.007
+     }
+    },
+    {
+     "tick": 9284,
+     "after_first": 895,
+     "total_ms": 67.05,
+     "top": {
+      "transport": 33.241,
+      "bridge": 17.133,
+      "belt_items": 13.657,
+      "bs.watch": 9.245,
+      "bs.actor": 3.013,
+      "fluids_power": 1.961
+     }
+    },
+    {
+     "tick": 8476,
+     "after_first": 87,
+     "total_ms": 62.635,
+     "top": {
+      "bridge": 23.564,
+      "belt_items": 18.958,
+      "gc": 13.75,
+      "bs.load": 11.043,
+      "bs.watch": 2.88,
+      "transport": 2.235
+     }
+    },
+    {
+     "tick": 8469,
+     "after_first": 80,
+     "total_ms": 62.254,
+     "top": {
+      "bridge": 23.534,
+      "belt_items": 19.912,
+      "gc": 13.533,
+      "bs.load": 12.588,
+      "bs.watch": 4.902,
+      "transport": 2.036
+     }
+    }
+   ]
+  }
+ },
+ {
+  "drills": 410,
+  "case": "D",
+  "wire": "json",
+  "counts": {
+   "actors": 1517,
+   "loaded": 1453,
+   "pc": 9342,
+   "read": 51735,
+   "sched_arms": 1000,
+   "sched_blocked_checks": 1951,
+   "sched_carry": 741,
+   "sched_checks": 24902,
+   "sched_held": 59,
+   "sched_held_ticks": 376,
+   "sched_hit": 3608,
+   "sched_hold_checks": 911,
+   "sched_holds": 53,
+   "sched_jit_sum": 47,
+   "sched_mach_polls_skipped": 6121,
+   "sched_max_tick": 76,
+   "sched_miss": 57,
+   "sched_miss_blocked": 6,
+   "sched_miss_early": 10,
+   "sched_miss_late": 2,
+   "sched_miss_lost": 12,
+   "sched_miss_slow": 26,
+   "sched_miss_unblocked": 1,
+   "sched_polls_skipped": 70012,
+   "sched_ss": 2289,
+   "sched_sv": 2280,
+   "sched_ticks": 906,
+   "sched_units": 172857,
+   "sched_watch_skipped": 27824,
+   "sm_arms": 72,
+   "sm_checks": 14027,
+   "sm_held": 19,
+   "sm_held_ticks": 433,
+   "sm_hit": 479,
+   "sm_hold_checks": 403,
+   "sm_holds": 19,
+   "sm_jit_sum": 23,
+   "sm_miss": 56,
+   "sm_miss_early": 15,
+   "sm_miss_late": 25,
+   "sm_miss_lost": 15,
+   "sm_miss_slow": 1,
+   "sm_polled": 32,
+   "sm_polled_blocked": 24,
+   "sm_polled_misses": 7,
+   "sm_polled_starved": 1,
+   "sm_replans": 4,
+   "sm_seek_reads": 12686
+  },
+  "sources": [
+   {
+    "port": 64441,
+    "sources": 1000,
+    "running": 498,
+    "machine": 72,
+    "lanes": 2916
+   }
+  ],
+  "traffic": {
+   "kb_in_s": 235.29,
+   "pkts_in_s": 60.3,
+   "b_out_s": 255.2,
+   "pkts_out_s": 1.5
+  },
+  "sched_report": "[Zenith] bs sched 10764: sched=true send=true sources=1000 running=498 blocked=37 off=465 hit=4066 held=120 (987 ticks) miss=119 (late=3 early=20 slow=56 blocked=13 off=0 lost=25 unblocked=2) (94.4% hit, 97.2% with held) checks=43747 ticks=1851 max/tick=256 carry=741 units=275585 jitter_mean=0.04 jitter_max=47 arms=1180 ss=2722 sv=3053\n[Zenith] bs sched_mach 10764: sched_mach=true puts=36 takes=36 scheduled=39 polled=30 hit=989 held=38 miss=107 (early=26 late=49 slow=2 low_power=0 starved=0 blocked=0 off=0 lost=30) (87.2% hit, 90.6% with held) replans=8 checks=28317 seek_reads=25594 hold_checks=808 polls_skipped=12533 backoffs=64 (blocked=48 starved=2 off=0 misses=14 lost=0) jitter_mean=0.04 jitter_max=2",
+  "bs_seconds": 16.3,
+  "bs_kb": 3074.0,
+  "bs_parts": 254,
+  "bs_kb_by_block": {
+   "sl": 2393.49,
+   "pc": 187.29,
+   "lm": 156.81,
+   "sv": 118.01,
+   "pu": 85.09,
+   "ss": 77.42,
+   "sb": 24.61,
+   "head": 15.65,
+   "sx": 15.16,
+   "ew": 0.16
+  },
+  "reads": 69948,
+  "reads_by_cause": {
+   "rw_watched": 28346,
+   "ru_tail": 13081,
+   "bfar": 11436,
+   "rw_ins": 5782,
+   "pc_ids": 4734,
+   "split": 2212,
+   "ru_load": 2086,
+   "rw_tail": 1086,
+   "rw_load": 825,
+   "ru_catch": 117,
+   "rw_catch": 82,
+   "ru_next": 59,
+   "ru_watched": 46,
+   "rw_next": 44,
+   "rw_settled": 16
+  },
+  "trace": {
+   "ticks": 997,
+   "mean_ms": 16.234,
+   "p99_ms": 60.146,
+   "worst": [
+    {
+     "tick": 9838,
+     "after_first": 54,
+     "total_ms": 151.869,
+     "top": {
+      "bridge": 75.21,
+      "transport": 1.653,
+      "handshake": 0.109,
+      "poll": 0.055,
+      "gc": 0.011
+     }
+    },
+    {
+     "tick": 9839,
+     "after_first": 55,
+     "total_ms": 112.484,
+     "top": {
+      "bridge": 55.314,
+      "handshake": 5.123,
+      "transport": 1.982,
+      "poll": 0.104,
+      "gc": 0.012
+     }
+    },
+    {
+     "tick": 9865,
+     "after_first": 81,
+     "total_ms": 83.913,
+     "top": {
+      "bridge": 41.217,
+      "belt_items": 23.842,
+      "bs.emit": 8.726,
+      "bs.load": 7.375,
+      "bse.build": 6.997,
+      "world": 6.343
+     }
+    },
+    {
+     "tick": 9878,
+     "after_first": 94,
+     "total_ms": 75.102,
+     "top": {
+      "bridge": 35.491,
+      "belt_items": 26.236,
+      "bs.sched": 11.033,
+      "bs.watch": 11.009,
+      "world": 6.468,
+      "gc": 2.794
+     }
+    },
+    {
+     "tick": 9872,
+     "after_first": 88,
+     "total_ms": 72.093,
+     "top": {
+      "bridge": 23.482,
+      "gc": 23.327,
+      "belt_items": 15.494,
+      "world": 5.191,
+      "bs.watch": 4.762,
+      "bs.load": 3.003
+     }
+    }
+   ]
+  }
+ }
+]

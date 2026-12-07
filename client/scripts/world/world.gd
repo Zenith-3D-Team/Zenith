@@ -9,6 +9,7 @@ const Anim := preload("res://scripts/world/anim.gd")
 const WireDecode := preload("res://scripts/net/wire_decode.gd")
 const MessageDecode := preload("res://scripts/net/message_decode.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const VisualTurns := preload("res://scripts/world/visual_turns.gd")
 const BuildingModels := preload("res://scripts/world/building_models.gd")
@@ -27,9 +28,11 @@ const PipeCovers := preload("res://scripts/world/pipe_covers.gd")
 const ChunkDiskCache := preload("res://scripts/world/chunk_disk_cache.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
+const ZoomLod := preload("res://scripts/world/zoom_lod.gd")
 const ViewAhead := preload("res://scripts/world/view_ahead.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 const CHUNK := 32
 const SUBSCRIBE_REFRESH := 5.0  # resend the subscription now and then in case it was lost
@@ -222,6 +225,8 @@ var protos := ProtoDB.new()
 var view_radius := 5
 ## Live updates (movers, machine states) are requested within this many tiles of the focus.
 var focus_radius := 96
+## On-screen belt/splitter half-radius sent in `focus.vr` (0 = unset).
+var view_half_radius := 0
 ## The 3D remote view is on (set_remote_view).
 var remote_view := false
 ## --live-inserter-radius=detail|view|64 (detail, the owner's choice for 0.3.1: 0.3.0's speed): how far round the focus the bridge sends live inserter hands
@@ -286,6 +291,9 @@ var lamp_colors := {}
 ## K20: lit lamps set to Always on (`st` `ao`): unit -> true. They shine by day as well (lamp_lights.gd
 ## lights the others only when it is dark). Forgotten with each state, as the colours are.
 var lamp_always := {}
+## Currently burning fuel item ID per vehicle/locomotive unit (`st` `vf`): unit -> item_id (0 = none).
+## The bridge does not send `vf` yet (not in PROTOCOL.md): empty, so the GPU exhaust goes by driving only.
+var vehicle_fuel := {}
 ## Alt-mode's chest contents (`ac`, J6): unit -> [item, more items...], the kinds it holds most of,
 ## most first. Only the answers to the current turning on of Alt-mode (Bridge.alt_contents) are
 ## kept; alt_overlay.gd draws them over chests that have no icon of their own.
@@ -355,6 +363,7 @@ const STOOD := -1000000000000
 var _moved_msec := STOOD
 var _focus_timer := 0.0
 var _last_focus_sent := Vector2(INF, INF)
+var _last_vr_sent := 0
 var _dirty := {}  # Vector2i -> true (a change in what it holds), false (its view alone: redraw_view)
 var _dirty_live := {}  # Vector2i -> true: chunks dirtied by live add/upd/del/mined edits
 var _live_prep := {}  # Vector2i -> true: live chunks mid-partial/worker/pending rebuild
@@ -427,6 +436,8 @@ func _prof(key: String, t0: int) -> void:
 	StallWatchdog.crumb = "world: after " + key
 	if Probing.on:
 		prof[key] = int(prof.get(key, 0)) + Time.get_ticks_usec() - t0
+		if RtMarks.on:
+			RtMarks.mark(StringName("x:" + key))  # the render thread's work on this step's commands
 
 
 ## Processes after every other script of the frame (the highest process_priority): the frame
@@ -529,6 +540,7 @@ func reset(keep_protos := false, next_surface := -1, keep_cache := false) -> voi
 		band.ring = -1
 	_lod_far = []
 	_lod_prev_at = Vector3(INF, INF, INF)
+	_lod_prev_p = -1.0
 	_char_zoom_y = 0.0
 	_lod_cam_speed = 0.0
 	_lod_fast_moving = false
@@ -565,6 +577,7 @@ func reset(keep_protos := false, next_surface := -1, keep_cache := false) -> voi
 	_st_prio_center = Vector2i(0x7fffffff, 0)
 	lamp_colors.clear()
 	lamp_always.clear()
+	vehicle_fuel.clear()
 	alt_contents.clear()  # the bridge sends every chest again with the new world
 	alt_machines.clear()
 	_stated.clear()
@@ -674,8 +687,14 @@ func handle(msg: Dictionary) -> void:
 			if msg.has("same"):
 				_on_same(msg)
 				return
+			var tk := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: ch_keep, ch_apply)
 			_keep_chunk(msg)
+			if Probing.on:
+				Probing.add("ch_keep", tk)
+				tk = Time.get_ticks_usec()
 			_on_chunk(msg)
+			if Probing.on:
+				Probing.add("ch_apply", tk)
 		"ents":
 			_keep_part(msg, "msgs")
 			var ec := Vector2i(int(msg.get("cx", 0)), int(msg.get("cy", 0)))
@@ -745,10 +764,11 @@ func handle(msg: Dictionary) -> void:
 		"kept":
 			_on_kept(msg)
 		"st":
-			_on_states(_list(msg.get("l")), _list(msg.get("lc")), _list(msg.get("ao")))
+			_on_states(_list(msg.get("l")), _list(msg.get("lc")), _list(msg.get("ao")), _list(msg.get("vf")))
 		"aiu":
 			_on_alt_icons(Wire.array(msg.get("l")))
 			_on_alt_fluids(Wire.array(msg.get("fa")))
+			_on_splitter_prio(Wire.array(msg.get("spr")))
 		"ac":
 			_on_alt_contents(msg)
 		"am":
@@ -1150,6 +1170,7 @@ func _apply_chunk_immediate(msg: Dictionary) -> void:
 	var cv: ChunkView = chunks.get(c)
 	if cv == null:
 		return  # no longer wanted
+	var ta0 := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: ch_a_forget, ch_a_tiles, ch_a_lookup, ch_a_dirty)
 	if not _replaying:
 		cv.optimistic = false
 		_optimistic_rv.erase(c)
@@ -1166,6 +1187,9 @@ func _apply_chunk_immediate(msg: Dictionary) -> void:
 	var was_loaded := cv.loaded
 	if not was_loaded:
 		last_arrival_msec = Time.get_ticks_msec()
+	if Probing.on:
+		Probing.add("ch_a_forget", ta0)
+	var ta := Time.get_ticks_usec() if Probing.on else 0
 	if msg.get("none", false):
 		_live.erase(c)
 		cv.mark_missing()
@@ -1185,6 +1209,9 @@ func _apply_chunk_immediate(msg: Dictionary) -> void:
 		if cv.tiles_msec == 0:
 			cv.tiles_msec = Time.get_ticks_msec()
 		cv.start_snapshot(int(msg.get("parts", 1)))
+		if Probing.on:
+			Probing.add("ch_a_tiles", ta)
+			ta = Time.get_ticks_usec()
 		# Start reading the pictures of new kinds of ground now, before the chunk is meshed.
 		if rle.size() >= 2:
 			for i in range(0, rle.size(), 2):
@@ -1200,6 +1227,9 @@ func _apply_chunk_immediate(msg: Dictionary) -> void:
 					if tid < protos.tile_names.size() and not protos.is_void(tid):
 						TerrainTextures.lookup(protos.tile_names[tid])
 						TerrainTextures.note(surface_index, protos.tile_names[tid])
+	if Probing.on:
+		Probing.add("ch_a_lookup", ta)
+		ta = Time.get_ticks_usec()
 	_dirty[c] = true
 	if track_latency and _wanted_at.has(c):
 		_lat_arrived[c] = true  # (--stutter-probe) it can be drawn from now on
@@ -1210,6 +1240,8 @@ func _apply_chunk_immediate(msg: Dictionary) -> void:
 		return
 	_dirty_terrain[c] = true
 	_dirty_terrain_around(c)
+	if Probing.on:
+		Probing.add("ch_a_dirty", ta)
 
 
 ## K21: a new building (or Shift-placed ghost) the player sent turned in the build cursor, one
@@ -1628,6 +1660,47 @@ func _on_alt_fluids(list: Array) -> void:
 			r.extra.erase("fc")
 		r.cache_gen = -1
 		alt_changed.emit(r.chunk)
+
+
+## Splitters whose priorities changed (`aiu` spr: [unit, "lr"-like or ""]): Alt-mode's priority
+## arrows (alt_arrows.gd) and the filter icon's side (alt_overlay.gd) follow.
+func _on_splitter_prio(list: Array) -> void:
+	for row in list:
+		if not (row is Array) or row.size() < 2:
+			continue
+		var r: Rec = entities.get(int(row[0]))
+		if r == null:
+			continue
+		var code := str(row[1])
+		if code.length() == 2:
+			r.extra["spr"] = code
+		else:
+			r.extra.erase("spr")
+		alt_changed.emit(r.chunk)
+
+
+## A splitter record's priorities as [input, output], each "left", "none" or "right" (extra.spr).
+static func splitter_prio(r: Rec) -> Array[String]:
+	var code := str(r.extra.get("spr", "nn"))
+	var out: Array[String] = []
+	for i in 2:
+		var ch := code.substr(i, 1)
+		out.append("left" if ch == "l" else ("right" if ch == "r" else "none"))
+	return out
+
+
+## Where Alt-mode draws a splitter's filter icon: the middle of its output priority's half (the side
+## its filter sends the item to), as Factorio does; else `centre`. --alt-splitter=old: `centre`.
+static func splitter_icon_centre(proto_type: String, r: Rec, centre: Vector2) -> Vector2:
+	if (proto_type != "splitter" and proto_type != "lane-splitter") or not r.extra.has("spr") \
+			or Switches.value("--alt-splitter").to_lower() == "old":
+		return centre
+	var outp := splitter_prio(r)[1]
+	if outp == "none":
+		return centre
+	var half := 0.5 if proto_type == "splitter" else 0.25
+	var left := Vector2(-1, 0).rotated(-Wire.direction_yaw(r.dir))
+	return centre + left * (half if outp == "left" else -half)
 
 
 ## Alt-mode's icon of a record as [kind, name, more names...], or [] for none.
@@ -2440,7 +2513,7 @@ func _dirty_terrain_around(c: Vector2i) -> void:
 ## Flat [unit, 0/1, ...], lit lamps' colours `lc` [unit, 0xRRGGBB or -1, ...] (K10) and which of them
 ## are set to Always on, `ao` [unit, 0/1, ...] (K20).
 ## (Each list an Array, or packed from a binary frame: wire_decode.gd.)
-func _on_states(list: Variant, lc: Variant = [], ao: Variant = []) -> void:
+func _on_states(list: Variant, lc: Variant = [], ao: Variant = [], vf: Variant = []) -> void:
 	var colored := not lamp_colors.is_empty()
 	var always := not lamp_always.is_empty()
 	var i := 0
@@ -2477,6 +2550,15 @@ func _on_states(list: Variant, lc: Variant = [], ao: Variant = []) -> void:
 			lamp_always[int(ao[i])] = true
 		else:
 			lamp_always.erase(int(ao[i]))
+		i += 2
+	i = 0
+	while i + 1 < vf.size():
+		var vunit := int(vf[i])
+		var fid := int(vf[i + 1])
+		if fid > 0:
+			vehicle_fuel[vunit] = fid
+		else:
+			vehicle_fuel.erase(vunit)
 		i += 2
 
 
@@ -2662,10 +2744,14 @@ func _process(delta: float) -> void:
 	var tw := Time.get_ticks_usec()
 	BeltBlur.frame(delta)
 	_prof("x_belt_blur", tw)
+	if RtMarks.on:
+		RtMarks.mark(&"w_start")  # (probe only) the render thread's work on what ran before world.gd this frame
 	tw = Time.get_ticks_usec()
 	# Nodes and meshes let go (free_later.gd), a slice a frame.
 	FreeLater.step()
 	_prof("x_free_later", tw)
+	if RtMarks.on:
+		RtMarks.mark(&"w_free_later")
 	# A pick index nobody asked for since last frame (the mouse moved off a chunk part-built, or the
 	# chunk went) has nothing waiting, or the frame budget would keep time for it for good.
 	if Engine.get_process_frames() - _pick_frame > 1:
@@ -2701,8 +2787,15 @@ func _process(delta: float) -> void:
 	t0 = Time.get_ticks_usec()
 	if ModelLibrary.ModelPacks.follow_sprites():
 		models_changed([])  # a graphics list came, the Factorio pack over another: its pictures may be new ones
+	ModelLibrary.Looks.timed_ahead()  # (timed shader variants made on a worker: looks.gd)
+	Probing.add("mp_follow", t0)
+	var t_mp := Time.get_ticks_usec()
 	var models_made := ModelLibrary.poll()
+	Probing.add("mp_library", t_mp)
+	t_mp = Time.get_ticks_usec()
 	var cards_made := SpriteStandins.poll()
+	Probing.add("mp_standins", t_mp)
+	t_mp = Time.get_ticks_usec()
 	if models_made or cards_made:
 		# Models (or sprite stand-ins) made on worker threads are ready: draw the chunks that left
 		# them out, and with new cards those drawn with placeholder boxes.
@@ -2715,6 +2808,7 @@ func _process(delta: float) -> void:
 		for c in chunks:
 			if (chunks[c] as ChunkView).waiting_models:
 				_dirty[c] = true
+	Probing.add("mp_rest", t_mp)
 	_prof("models_poll", t0)
 	t0 = Time.get_ticks_usec()
 	_rebuild_dirty()
@@ -2726,7 +2820,7 @@ func _process(delta: float) -> void:
 	# A cut (view_ahead.gd): the camera jumped this frame (add-ons have moved it by now), so this frame's
 	# far merges and levels are picked whole, without budgets or fades.
 	var cut_cam := get_viewport().get_camera_3d()
-	cut_frame = ViewAhead.cut_now(cut_cam.global_position if cut_cam != null else Vector3.INF)
+	cut_frame = ViewAhead.cut_now(cut_cam.global_position if cut_cam != null else Vector3.INF, delta)
 	if cut_frame:
 		var tf := Time.get_ticks_usec()
 		far_chunks.settle_now()
@@ -4079,7 +4173,7 @@ func _maybe_warm_prio(radius: int) -> void:
 	var work := func() -> void:
 		for s: int in missing:
 			out[radius * SECTORS + s] = _compute_prio_order(radius, s)
-	_prio_warm_task = WorkerThreadPool.add_task(work, false, "prio_order")
+	_prio_warm_task = RtMarks.add_task(work, false, "prio_order")
 
 
 ## The subscription as `sub` carries it (docs/PROTOCOL.md, world.lua subscribe_square): per row of
@@ -4710,6 +4804,15 @@ func _drawn(c: Vector2i) -> bool:
 	return true
 
 
+## (far-static, belt_lanes.gd) A chunk's far belt icons kept on disk ([rv, l, c, h]; [] none or no disk cache).
+func far_cache_get(c: Vector2i) -> Array:
+	return _disk_cache.far_get(c)
+
+
+func far_cache_put(c: Vector2i, entry: Array) -> void:
+	_disk_cache.far_put(c, entry)
+
+
 ## Last reported chunk revision (`_live[c][1]`), or 0 if not tracked.
 func chunk_rev(c: Vector2i) -> int:
 	var info: Variant = _live.get(c)
@@ -4779,6 +4882,17 @@ var _unload_keys := {}
 ## frame as the unload slice holds (a hidden chunk costs the renderer nothing), and its records and
 ## nodes go after, as before. `--unload-hide=off`: drawn until its records have gone, as before.
 static var unload_hide := Switches.on("--unload-hide")
+## An unloaded chunk taken apart in smaller steps: its records leave its own `entities` within the
+## records slice (the ChunkView's free() dropped them all at once: 0.9 ms per 400 records, 5-9 ms for a
+## 2,500-record chunk, in one step the slice's clock could not cut), and its nodes go leaf by leaf, each
+## mesh instance's mesh or MultiMesh handed to free_later.gd before the node (as free_later.gd's leaves
+## do). The slice checks the clock between steps, so its length is its longest step
+## (unload_burst_perf_test: 7.7 ms -> 0.06 ms, the slice's worst frame 8.4 -> 3.1 ms, headless).
+## `--unload-shed=off`: a child freed whole, its meshes with it, the records at the chunk's free, as before.
+static var unload_shed := Switches.on("--unload-shed")
+## (debug, unload_burst_perf_test) The longest single step of _free_unloaded so far, µs.
+var unload_worst_step_usec := 0
+var unload_worst_step_what := ""
 var _hide_queue: Array = []  # unloaded ChunkViews still drawn, hidden from _hide_at on
 const UNLOAD_HIDE_USEC := 3000
 var _hide_at := 0
@@ -4817,6 +4931,30 @@ func _hide_unloaded(t0: int, allow: int) -> int:
 		_hide_queue = []
 		_hide_at = 0
 	return hidden
+
+
+## One step of taking an unloaded chunk apart (unload_shed): its deepest last leaf's mesh or MultiMesh
+## goes to free_later.gd (freed in a later frame's slice) and the leaf itself the step after. Returns
+## what the step did (debug).
+func _free_leaf(cv: ChunkView) -> String:
+	var target: Node = cv
+	while target.get_child_count() > 0:
+		target = target.get_child(target.get_child_count() - 1)
+	var what := target.get_class()
+	if target is MultiMeshInstance3D:
+		var mmi := target as MultiMeshInstance3D
+		if mmi.multimesh != null:
+			FreeLater.resource(mmi.multimesh)
+			mmi.multimesh = null
+			return what + " shed"
+	elif target is MeshInstance3D:
+		var mi := target as MeshInstance3D
+		if mi.mesh != null:
+			FreeLater.resource(mi.mesh)
+			mi.mesh = null
+			return what + " shed"
+	target.free()
+	return what
 
 
 ## Unloaded chunks still drawn (for --stutter-probe and the UI test).
@@ -4904,6 +5042,7 @@ func _free_unloaded() -> void:
 	if hide_allow > 0 and _hide_at < _hide_queue.size():
 		# Hidden first, all of them before any record goes (unload_hide).
 		steps += _hide_unloaded(t0, hide_allow)
+		_prof("unload_hide", t0)
 	while allow > 0 and not _unloaded.is_empty():
 		if steps > 0 and Time.get_ticks_usec() - t0 > allow:
 			break
@@ -4916,31 +5055,54 @@ func _free_unloaded() -> void:
 		if not job.is_empty():
 			var keys: Array = job[0]
 			var i := int(job[1])
+			var tr := Time.get_ticks_usec()
 			while i < keys.size():
 				var key = keys[i]
 				var gone: Rec = cv.entities.get(key)
 				if gone != null and entities.get(key) == gone:
 					entities.erase(key)
 					_left_with_chunk(key, gone)
+				if unload_shed:
+					# Its record let go here, within the slice: the chunk's `entities` emptied at its
+					# free() dropped thousands of records in one step (0.9 ms per 400 records).
+					cv.entities.erase(key)
 				i += 1
 				steps += 1
 				if (i & 63) == 0 and Time.get_ticks_usec() - t0 > allow:
 					break
+			_prof("unload_records", tr)
 			if i < keys.size():
 				job[1] = i
 				break
 			_unload_keys.erase(cv)
+			var te := Time.get_ticks_usec()
 			entities_changed.emit(cv.coord)
+			_prof("unload_emit", te)
 			steps += 1
 			continue
 		if cv.visible:
 			cv.visible = false
 		var n := cv.get_child_count()
+		var ts := Time.get_ticks_usec()
+		var what := "ChunkView"
 		if n > 0:
-			cv.get_child(n - 1).free()
+			if unload_shed:
+				what = _free_leaf(cv)
+			else:
+				var child := cv.get_child(n - 1)
+				what = child.get_class()
+				if child is MultiMeshInstance3D and (child as MultiMeshInstance3D).multimesh != null:
+					what += " mm%d" % (child as MultiMeshInstance3D).multimesh.instance_count
+				child.free()
 		else:
 			_unloaded.pop_front()
 			cv.free()
+		if Probing.on:
+			_prof("unload_nodes", ts)  # (the parts of a slice, unload_burst_perf_test)
+		var dstep := Time.get_ticks_usec() - ts
+		if dstep > unload_worst_step_usec:
+			unload_worst_step_usec = dstep
+			unload_worst_step_what = what
 		steps += 1
 	_prof("unload_free", t0)
 	FrameBudget.spent(&"unload", Time.get_ticks_usec() - t0, _unloaded.size())
@@ -4971,6 +5133,10 @@ func set_focus_radius(r: int) -> void:
 		_last_focus_sent = Vector2(INF, INF)
 
 
+func set_view_half_radius(vr: int) -> void:
+	view_half_radius = 0 if vr <= 0 else clampi(vr, 16, 96)
+
+
 ## The 3D remote view is on: the mod then sends moving things only where radars see (focus `rv`).
 func set_remote_view(on: bool) -> void:
 	if on != remote_view:
@@ -4986,15 +5152,19 @@ func _update_focus(delta: float) -> void:
 	var waited := _focus_timer
 	_focus_timer = 0.0
 	# (The live inserter radius goes with the focus, which is otherwise sent only when it moves a tile:
-	# a zoom changing its step sends it too, at most every FOCUS_INTERVAL; a smaller one after 1 s.)
+	# a zoom changing its step sends it too, at most every FOCUS_INTERVAL; a smaller one after 1 s.
+	# A view half-radius `vr` 4 tiles or more from the last one sent resends it as well.)
 	var settled := ViewPriority.live_ir_settle(live_ir_sent, live_ir_now(), _live_ir_low_for, waited)
 	var ir := int(settled[0])
 	_live_ir_low_for = float(settled[1])
-	if _focus.distance_to(_last_focus_sent) < 1.0 and ir == live_ir_sent:
+	if _focus.distance_to(_last_focus_sent) < 1.0 and ir == live_ir_sent and absi(view_half_radius - _last_vr_sent) < 4:
 		return
 	_last_focus_sent = _focus
+	_last_vr_sent = view_half_radius
 	live_ir_sent = ir
 	var msg := {"t": "focus", "x": int(_focus.x * 256.0), "y": int(_focus.y * 256.0), "r": focus_radius}
+	if view_half_radius > 0:
+		msg["vr"] = view_half_radius
 	if remote_view:
 		msg["rv"] = 1
 	if ir >= 0:
@@ -5167,7 +5337,7 @@ func _rebuild_dirty() -> void:
 	if polled or layout_changed:
 		if layout_changed:
 			for entry: Array in _terrain_jobs.values():
-				WorkerThreadPool.wait_for_task_completion(int(entry[0]))
+				JobPool.task_finish(int(entry[0]), "terrain")
 			_terrain_jobs.clear()
 			TerrainTextures.relook = false
 			_terrain_layout = TerrainTextures.layout
@@ -5288,6 +5458,8 @@ func _rebuild_dirty() -> void:
 				_partial.erase(c)
 				_live_prep.erase(c)
 				continue
+			if bcv.walk_waiting():
+				continue  # its walk job still running (--build-walk-worker): resumed once done, no budget spent
 			var phase := str(_partial[c])
 			var tb := Time.get_ticks_usec()
 			bcv.resume_build(until)
@@ -5324,6 +5496,7 @@ func _rebuild_dirty() -> void:
 				_live_prep[c] = true
 				var t0 := Time.get_ticks_usec()
 				var chunk_until := until if Time.get_ticks_usec() <= until else t0 + 2000
+				cv.walk_inline = true  # a live edit's build walks here, no frame waiting for a job
 				cv.collect_entities(protos, working, chunk_until, _build_for_view(c, cv))
 				ChunkView.count("rebuilds")
 				budget -= 1
@@ -5356,11 +5529,23 @@ func _rebuild_dirty() -> void:
 				continue  # more of its snapshot to come: built once, with the last part (it stays dirty)
 			if ents_slice and not _hyd.is_empty() and _hyd["c"] == c and is_same(_hyd["cv"], cv):
 				continue  # replayed from the cache a slice at a time: built once its replay is done (it stays dirty)
+			# (And not one more than fits: a first build's typical cost counted before it, --build-slice-tight.)
+			if ChunkView.slice_tight and budget < most and not FrameBudget.fits(started, allowed, most - budget, FrameBudget.item_est(&"build", "first")):
+				break
+			# (--stream-joint: the bridge's messages used the frame's shared allowance: a first build that won't fit
+			# waits a frame, at most FrameBudget.STARVE_FRAMES in a row.)
+			if budget == most and FrameBudget.joint_defer(&"build", started, allowed, FrameBudget.item_est(&"build", "first")):
+				break
 			var t0 := Time.get_ticks_usec()
+			if FrameBudget.stream_joint:
+				FrameBudget.joint_went(&"build")
+			cv.walk_inline = fast_edit_rebuild and _dirty_live.has(c)
 			# Stops part-way at the frame's deadline and carries on next frame (_partial).
 			cv.collect_entities(protos, working, until, _build_for_view(c, cv))
 			ChunkView.count("rebuilds")
 			budget -= 1
+			if ChunkView.slice_tight or FrameBudget.stream_joint:
+				FrameBudget.note_item(&"build", Time.get_ticks_usec() - t0, "first")
 			if cv.building:
 				_partial[c] = "collect"
 				_pending.erase(c)
@@ -5368,7 +5553,27 @@ func _rebuild_dirty() -> void:
 			else:
 				_dispatch_or_finish_prep(c, cv, surfaces, until, t0)
 		_dirty.erase(c)
+	if ChunkView.build_walk_worker and not _partial.is_empty() and Time.get_ticks_usec() < until:
+		_resume_walked(until)
 	FrameBudget.spent(&"build", Time.get_ticks_usec() - build_t0, _dirty.size() + _partial.size() + _pending.size() + _prep_jobs.size())
+
+
+## --build-walk-worker: builds whose walk job finished since the frame's resumes carry on now, while the frame's
+## build time lasts (a job takes a millisecond or two: without this each first build waited a frame more).
+func _resume_walked(until: int) -> void:
+	for c: Vector2i in _partial.keys():
+		if Time.get_ticks_usec() > until:
+			break
+		var bcv: ChunkView = chunks.get(c)
+		if bcv == null or not bcv.building or bcv._walk_id < 0 or bcv.walk_waiting() or str(_partial[c]) != "collect":
+			continue
+		var tb := Time.get_ticks_usec()
+		bcv.resume_build(until)
+		if bcv.building:
+			_prof("build", tb)
+		else:
+			_partial.erase(c)
+			_dispatch_or_finish_prep(c, bcv, _surfaces, until, tb)
 
 
 var _surfaces := ChunkView.Budget.new(NEW_SURFACES)
@@ -5382,7 +5587,10 @@ func _abandon_prep(c: Vector2i) -> void:
 	if job == null:
 		return
 	if job.task_id >= 0:
-		_abandoned_prep_tasks.append(job.task_id)
+		if job.pooled and JobPool.native():
+			JobPool.release(job.task_id)  # (a running one dropped once done, on the main thread)
+		else:
+			_abandoned_prep_tasks.append(job.task_id)
 	_prep_jobs.erase(c)
 
 
@@ -5416,9 +5624,17 @@ func flush_prep_jobs() -> void:
 	for c in _prep_jobs.keys():
 		var job: ChunkView.ChunkPrepJob = _prep_jobs[c]
 		if job != null and job.task_id >= 0:
-			WorkerThreadPool.wait_for_task_completion(job.task_id)
-			job.task_id = -1
+			_prep_finish(job)
 	_prep_jobs.clear()
+
+
+## Waits for a prep job's task and lets it go (JobPool's or WorkerThreadPool's).
+static func _prep_finish(job: ChunkView.ChunkPrepJob) -> void:
+	if job.pooled:
+		JobPool.finish(job.task_id)
+	else:
+		WorkerThreadPool.wait_for_task_completion(job.task_id)
+	job.task_id = -1
 
 
 func _dispatch_or_finish_prep(c: Vector2i, cv: ChunkView, surfaces: ChunkView.Budget, until: int, t0: int) -> void:
@@ -5432,7 +5648,12 @@ func _dispatch_or_finish_prep(c: Vector2i, cv: ChunkView, surfaces: ChunkView.Bu
 	if not skip_worker and ChunkView.chunk_mm_worker and job.total_instances >= ChunkView.WORKER_MIN_INSTANCES and _prep_jobs.size() < ChunkView.prep_job_limit():
 		var run_job := func() -> void:
 			job.run()
-		job.task_id = WorkerThreadPool.add_task(run_job, false, "chunk_prep")
+		if ChunkView.build_walk_worker or JobPool.safe("prep"):  # (--render-safe-jobs: off Godot's pool, night-perf it10)
+			job.pooled = true
+			job.frame = Engine.get_process_frames()
+			job.task_id = JobPool.submit(run_job, JobPool.NEAR, "chunk_prep", job)  # off Godot's pool (walk-t5)
+		else:
+			job.task_id = RtMarks.add_task(run_job, false, "chunk_prep")
 		_prep_jobs[c] = job
 		_pending.erase(c)
 		_prof("build", t0)
@@ -5451,8 +5672,10 @@ func _finish_prep_jobs(surfaces: ChunkView.Budget, until: int, nearer: Callable,
 	var finished: Array = []
 	for c in _prep_jobs:
 		var job: ChunkView.ChunkPrepJob = _prep_jobs[c]
-		if job == null or job.task_id < 0 or WorkerThreadPool.is_task_completed(job.task_id):
+		if job == null or job.task_id < 0 or (JobPool.is_done(job.task_id) if job.pooled else WorkerThreadPool.is_task_completed(job.task_id)):
 			finished.append(c)
+		elif job.pooled and ChunkView.build_walk_worker and Engine.get_process_frames() - job.frame >= ChunkView.WALK_STUCK_FRAMES and not JobPool.started(job.task_id):
+			finished.append(c)  # still queued behind longer jobs: _prep_finish runs it here (JobPool.finish)
 	if finished.is_empty():
 		return
 	if finished.size() > 1:
@@ -5463,8 +5686,7 @@ func _finish_prep_jobs(surfaces: ChunkView.Budget, until: int, nearer: Callable,
 			break
 		var job: ChunkView.ChunkPrepJob = _prep_jobs.get(c)
 		if job != null and job.task_id >= 0:
-			WorkerThreadPool.wait_for_task_completion(job.task_id)
-			job.task_id = -1
+			_prep_finish(job)
 		_prep_jobs.erase(c)
 		var cv: ChunkView = chunks.get(c)
 		if job == null or cv == null or cv.retired or job.serial != cv.build_serial:
@@ -5533,6 +5755,7 @@ func _update_lods(delta: float) -> void:
 	var per_tile := -1.0
 	var flat := -1.0
 	var at := Vector3(_focus.x, 0.0, _focus.y)
+	ChunkView.zoom_guard_on = false
 	if ModelLods.full_detail:
 		flat = 0.0  # every model at its own full level, wherever it is (full_detail.gd)
 		if cam != null:
@@ -5557,19 +5780,42 @@ func _update_lods(delta: float) -> void:
 		else:
 			_char_zoom_y = 0.0
 			per_tile = ModelLods.lod_threshold * 2.0 * tan(deg_to_rad(CHAR_LOD_FOV * 0.5)) / height
+		# --zoom-lod: by the size on screen from the camera, the character-anchored measure above kept
+		# as the least detail within ZoomLod.NEAR_GUARD of the character (chunk_view.gd update_lods).
+		ChunkView.zoom_guard_on = ZoomLod.on and cam != null
+		if ChunkView.zoom_guard_on:
+			ChunkView.zoom_guard_focus = _focus
+			ChunkView.zoom_guard_at = at
+			ChunkView.zoom_guard_per_tile = per_tile
+			ChunkView.zoom_guard_flat = flat
+			at = cam.global_position
+			if cam.projection == Camera3D.PROJECTION_ORTHOGONAL:
+				flat = ModelLods.lod_threshold * cam.size / height
+				per_tile = -1.0
+			else:
+				per_tile = ModelLods.lod_threshold * 2.0 * tan(deg_to_rad(cam.fov) * 0.5) / height
+				flat = -1.0
 	elif cam.projection == Camera3D.PROJECTION_ORTHOGONAL:
 		flat = ModelLods.lod_threshold * cam.size / height
 		at = cam.global_position
 	else:
 		per_tile = ModelLods.lod_threshold * 2.0 * tan(deg_to_rad(cam.fov) * 0.5) / height
 		at = cam.global_position
+	var p_now := flat if flat >= 0.0 else per_tile
 	if delta > 0.0 and _lod_prev_at.x != INF:
 		var cam_v := Vector2(at.x - _lod_prev_at.x, at.z - _lod_prev_at.z).length() / delta
+		if lod_snap_motion_3d:
+			cam_v = lod_motion_speed(at, _lod_prev_at, p_now, _lod_prev_p, delta)
 		if cam_v < 500.0:
 			_lod_cam_speed = lerpf(_lod_cam_speed, cam_v, clampf(delta * 4.0, 0.0, 1.0))
 	else:
 		_lod_cam_speed = 0.0
 	_lod_prev_at = at
+	_lod_prev_p = p_now
+	ChunkView.fade_budget = LOD_FADE_CAP if lod_snap_motion_3d and not ModelLods.full_detail else -1
+	lod_at = at
+	lod_per_tile = per_tile
+	lod_flat = flat
 	_lod_fast_moving = ChunkView.should_snap_for_speed(maxf(_focus_vel.length(), _lod_cam_speed))
 	if cut_frame:
 		_lod_settle(at, per_tile, flat)
@@ -5678,8 +5924,32 @@ var _lod_fades := {}  # ChunkView -> true: cross-fading
 var _lod_now := {}  # Vector2i -> whether without a fade (shown again): looked at this frame
 var _lod_far: Array = []  # the far band's chunks (past the last band's rings), when it runs
 var _lod_prev_at := Vector3(INF, INF, INF)
+var _lod_prev_p := -1.0
 var _lod_cam_speed := 0.0
+## cam-spike F3: "moving fast, switch without a fade" counts the camera's speed in 3D (climbs and dives) and how
+## fast the error allowed a tile changes (zooming the field of view or an orthographic view's size), as a speed
+## at the camera's height; and at most LOD_FADE_CAP cross-fades start a frame, the rest of LOD_SWITCH_CAP plain.
+## `--lod-snap-motion=flat`: sideways speed only, every switch may fade, as before.
+static var lod_snap_motion_3d := not Switches.has("--lod-snap-motion=flat")
+const LOD_FADE_CAP := 4
+## The height (tiles) a zoom's rate of change is counted at, at least.
+const LOD_ZOOM_REF := 32.0
+
+
+## The camera's speed for the snap (tiles a second): its 3D motion from `prev` to `at` over `delta` s, plus the
+## relative change of the error allowed a tile (`p` from `prev_p`) a second, at the camera's height.
+static func lod_motion_speed(at: Vector3, prev: Vector3, p: float, prev_p: float, delta: float) -> float:
+	if delta <= 0.0:
+		return 0.0
+	var v := at.distance_to(prev) / delta
+	if p > 0.0 and prev_p > 0.0:
+		v += absf(p / prev_p - 1.0) / delta * maxf(absf(at.y), LOD_ZOOM_REF)
+	return v
 var _lod_fast_moving := false
+## The point, tiles of error a tile and flat tiles of error the last LOD pass measured with (tests, probes).
+var lod_at := Vector3.ZERO
+var lod_per_tile := -1.0
+var lod_flat := -1.0
 ## Chunks looked at, level switches made, and microseconds spent this frame (for the UI test and probes).
 var lod_looked := 0
 var lod_switches := 0
@@ -5763,6 +6033,8 @@ func _update_lod_bands(at: Vector3, per_tile: float, flat: float, delta: float) 
 		else:
 			FrameBudget.waiting(&"lods", 0)
 		return
+	if RtMarks.on:
+		RtMarks.mark(&"lod_pre")  # (probe only) the render thread's work before the level switches below
 	if not near_stop:
 		for c: Vector2i in _lod_now.keys():
 			if not _lod_budget_left(t1, allow, cap_switches):
@@ -5893,6 +6165,12 @@ func _lod_far_step(band: LodBand, at: Vector3, per_tile: float, flat: float, t1:
 
 func _lod_cell(c: Vector2i, at: Vector3, per_tile: float, flat: float, snap: bool, cap_switches := true) -> void:
 	var cv: ChunkView = chunks.get(c)
+	if _cut_rest_until > 0:
+		if Time.get_ticks_msec() > _cut_rest_until:
+			_cut_rest_until = 0
+			_cut_view = {}
+		elif not _cut_view.has(c):
+			snap = true  # outside the cut's view, left for after it: no cross-fade (F2)
 	# Hidden behind the camera (I18): kept at their levels until shown (chunk_shown), unless a viewpoint
 	# announced ahead (view_ahead.gd) is nearer: then at its levels before the camera gets there, snapped.
 	if cv == null:
@@ -5922,6 +6200,8 @@ func _lod_cell(c: Vector2i, at: Vector3, per_tile: float, flat: float, snap: boo
 	else:
 		cv.update_lods(at, per_tile, flat, 0.0, budget)
 	lod_switches += cv.lod_last_switches
+	if RtMarks.on and cv.lod_last_switches > 0:
+		RtMarks.mark(&"lod_sw")  # (probe only) the render thread's work on this chunk's level switches
 	if cv.lod_partial:
 		_lod_now[c] = snap or bool(_lod_now.get(c, false))
 	if cv.lod_fading():
@@ -5961,6 +6241,9 @@ var _lod_ahead_gen := -1
 const LOD_AHEAD_RINGS := 6
 ## This frame is a cut (view_ahead.gd): far merges and levels picked whole.
 var cut_frame := false
+## The chunks a cut settled at once (ViewAhead.settle_view), and until when the rest switch without fades.
+var _cut_view := {}
+var _cut_rest_until := 0
 ## `--cut-shots=<folder>`: the first frame drawn after each cut (cut-NN-first-new|old.png) and the one
 ## CUT_SHOT_LATER frames on, for comparing `--cut-lods=old` with the change (a check, off by default).
 static var cut_shots := Switches.value("--cut-shots")
@@ -6073,13 +6356,19 @@ func _lod_ahead(at: Vector3, per_tile: float, flat: float, t1: int, allow: int, 
 
 ## A cut: every chunk's levels picked now for where the camera is (and the viewpoints announced ahead),
 ## without the frame budget, the switch cap or cross-fades, hidden chunks too; the bands start from here.
+## cam-spike F2 (ViewAhead.settle_view, `--cut-settle=whole` = all): only the chunks in the camera's view and
+## round it now; the bands start again from the camera and take the rest under the cap, nearest first, those
+## outside the cut's view without cross-fades (_cut_rest_until).
 func _lod_settle(at: Vector3, per_tile: float, flat: float) -> void:
 	var t0 := Time.get_ticks_usec()
 	_lod_ahead_gen = ViewAhead.generation
 	_lod_ahead_points = ViewAhead.points()
 	lod_looked = 0
 	lod_switches = 0
-	for c: Vector2i in chunks:
+	var view_only := ViewAhead.settle_view and not ModelLods.full_detail and _lod_ahead_points.is_empty() and is_inside_tree()
+	_cut_view = ViewAhead.view_chunks(get_viewport().get_camera_3d(), chunks.keys(), CHUNK) if view_only else {}
+	_cut_rest_until = Time.get_ticks_msec() + ViewAhead.SETTLE_REST_MSEC if view_only else 0
+	for c: Vector2i in (_cut_view.keys() if view_only else chunks.keys()):
 		var cv := chunks[c] as ChunkView
 		if cv._lods.is_empty():
 			continue
@@ -6096,8 +6385,10 @@ func _lod_settle(at: Vector3, per_tile: float, flat: float) -> void:
 	var cam_chunk := chunk_of(Vector2(at.x, at.z))
 	for band: LodBand in _lod_bands:
 		_lod_start(band, at, flat if ortho else per_tile, ortho, ModelLods.level_generation, Time.get_ticks_msec(), cam_chunk)
-		band.ring = -1
-	_lod_far = []
+		if not view_only:
+			band.ring = -1
+	if not view_only:
+		_lod_far = []
 	cut_looked = lod_looked
 	cut_usec = Time.get_ticks_usec() - t0
 	lod_usec = cut_usec
@@ -6645,7 +6936,7 @@ func _start_terrain_jobs() -> void:
 			_waiting_gfx.erase(c)
 			_on_terrain_applied(c, cv)
 			continue
-		_terrain_jobs[c] = [WorkerThreadPool.add_task(job.run, false, "terrain"), job, cv, sig, own]
+		_terrain_jobs[c] = [JobPool.task(job.run, JobPool.NEAR, "terrain", job, "terrain"), job, cv, sig, own]
 
 
 ## A chunk's finished terrain mesh into the cache (the newest last, the oldest dropped).
@@ -6673,6 +6964,13 @@ func terrain_cache_size() -> int:
 	return _terrain_cache.size()
 
 
+## --terrain-finish-predict=on: the finished terrain meshes' slice counts the next mesh's typical cost before starting
+## it (FrameBudget.fits / item_est, as lod_install does), at least one a frame. Off (the default: the A/B in
+## tests/chunk_in_bench.gd was a wash, the slice's worst frames being single meshes of 10-15 ms under load, which no
+## prediction shortens): the clock alone between them, as before.
+static var terrain_finish_predict := Switches.on("--terrain-finish-predict", false)
+
+
 ## Shows the terrain jobs that are done, within a time budget.
 func _finish_terrain_jobs() -> void:
 	if _terrain_jobs.is_empty():
@@ -6680,13 +6978,18 @@ func _finish_terrain_jobs() -> void:
 		return
 	var t0 := Time.get_ticks_usec()
 	var allow := FrameBudget.grant(&"terrain")
+	var put_in := 0
 	for c: Vector2i in _terrain_jobs.keys():
 		if allow <= 0 or Time.get_ticks_usec() - t0 > allow:
 			break
 		var entry: Array = _terrain_jobs[c]
-		if not WorkerThreadPool.is_task_completed(entry[0]):
+		if not JobPool.task_done(entry[0], "terrain"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(entry[0])
+		# (And not one more than fits: a mesh's typical cost counted before it, as lod_install does; the slice
+		# used to start another chunk's mesh with 100 µs left and run 4-23 ms past its 3 ms.)
+		if terrain_finish_predict and not FrameBudget.fits(t0, allow, put_in, FrameBudget.item_est(&"terrain")):
+			break
+		JobPool.task_finish(entry[0], "terrain")
 		_terrain_jobs.erase(c)
 		var job: TerrainMesher = entry[1]
 		var cv = entry[2]
@@ -6694,7 +6997,9 @@ func _finish_terrain_jobs() -> void:
 			continue  # unloaded meanwhile
 		var t1 := Time.get_ticks_usec()
 		cv.apply_terrain(job)
+		put_in += 1
 		terrain_build_usec += Time.get_ticks_usec() - t1
+		FrameBudget.note_item(&"terrain", Time.get_ticks_usec() - t1)
 		_prof("terrain_apply", t1)
 		terrain_worker_usec += job.usec
 		terrain_builds += 1
@@ -6712,7 +7017,7 @@ func _finish_terrain_jobs() -> void:
 				break
 	var done := 0
 	for entry: Array in _terrain_jobs.values():
-		if WorkerThreadPool.is_task_completed(entry[0]):
+		if JobPool.task_done(entry[0], "terrain"):
 			done += 1
 	FrameBudget.spent(&"terrain", Time.get_ticks_usec() - t0, done)
 
@@ -6722,12 +7027,14 @@ func _exit_tree() -> void:
 	_disk_cache.flush_sync()
 	_disk_cache.wait_all()
 	flush_prep_jobs()
+	for cv: ChunkView in chunks.values():
+		cv._walk_end(cv._walk_id)  # (a world freed without reset(): its chunks' walk jobs let go here)
 	if _prio_warm_task >= 0:
 		WorkerThreadPool.wait_for_task_completion(_prio_warm_task)
 		_prio_warm_task = -1
 		_prio_warm_out = {}
 	for entry in _terrain_jobs.values():
-		WorkerThreadPool.wait_for_task_completion(entry[0])
+		JobPool.task_finish(entry[0], "terrain")
 	_terrain_jobs.clear()
 	TerrainTextures.finish_all()
 	ModelLods.finish_all()
@@ -6774,6 +7081,35 @@ func join_left() -> int:
 	if n > 0:
 		n += ModelLibrary.pending_count()
 	return n + PipelineWarm.pending_count()
+
+
+## What the look-swap loading screen waits for near the focus: loaded chunks within JOIN_RINGS
+## redrawing with the new models/terrain, plus pending models and pipelines.
+func look_swap_status() -> Dictionary:
+	var center := chunk_of(_focus)
+	var chunks_left := 0
+	for dy in range(-JOIN_RINGS, JOIN_RINGS + 1):
+		for dx in range(-JOIN_RINGS, JOIN_RINGS + 1):
+			var c := center + Vector2i(dx, dy)
+			var cv: ChunkView = chunks.get(c)
+			if cv != null and cv.loaded and (not _drawn(c) or cv.waiting_models):
+				chunks_left += 1
+	var terrain_left := 0
+	for c: Vector2i in _dirty_terrain:
+		if absi(c.x - center.x) <= JOIN_RINGS and absi(c.y - center.y) <= JOIN_RINGS:
+			terrain_left += 1
+	for c: Vector2i in _terrain_jobs:
+		if absi(c.x - center.x) <= JOIN_RINGS and absi(c.y - center.y) <= JOIN_RINGS:
+			terrain_left += 1
+	var models_left := ModelLibrary.pending_count()
+	var pipes_left := PipelineWarm.pending_count()
+	return {
+		"chunks": chunks_left,
+		"terrain": terrain_left,
+		"models": models_left,
+		"pipelines": pipes_left,
+		"center": center,
+	}
 
 
 ## The join's loading screen is up: models are read on more threads meanwhile (nothing is drawn).

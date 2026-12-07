@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "terrain_field_native.h"
+#include "ground_blocks_native.h"
 
 #include <godot_cpp/classes/fast_noise_lite.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -185,7 +186,8 @@ PackedFloat32Array TerrainFieldNative::hills(const PackedFloat32Array &h, int si
 	};
 	const int rows = j1 - j0;
 	const int64_t texels = (int64_t)rows * (i1 - i0);
-	int threads = (int)std::min<unsigned>(std::max(std::thread::hardware_concurrency(), 1u), 8u);
+	// --terrain-threads: the cores less 2 by default (the main and render threads keep theirs); `all` as before.
+	int threads = GroundBlocksNative::hill_threads();
 	threads = (int)std::min<int64_t>(threads, std::max<int64_t>(texels / 16384, 1));
 	threads = std::min(threads, rows);
 	if (threads <= 1) {

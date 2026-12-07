@@ -1,0 +1,34 @@
+{
+  "name": "heavy",
+  "about": "A busy player: a far view (Ultra's 14 chunks), always moving or driving, hovering fast, building, opening windows, the map open often and zoomed out, blueprints pasted often. An upper bound for one client, not a typical one.",
+  "sources": {
+    "view_radius": "client/scripts/menu/settings.gd: the Ultra preset's view_radius 14 chunks",
+    "focus": "world.gd FOCUS_INTERVAL 0.25 s; the Ultra preset's entity_radius 256 (the bridge clamps to f3d-max-focus-radius); ir 64 zoomed out",
+    "rest": "as average.json, every rate two to four times as often"
+  },
+  "hello_every_s": 1.0,
+  "hello": {"z": 1, "b": 1, "bs": 1, "dq": 1, "lv": 1, "dc": 1, "mg": 0, "rb": 1, "rci": 1},
+  "view_radius": 14,
+  "sub_refresh_s": 5.0,
+  "focus": {"every_s": 0.25, "r": 192, "ir": 64, "vr": 96},
+  "minimap": {"every_s": 4.0, "chunks": 7, "res": 2},
+  "roam_tiles": 400,
+  "activities": {
+    "walk": {"weight": 35, "seconds": [3, 12], "speed": 8.9, "repeat_s": 0.15, "turn_every_s": [1, 4]},
+    "drive": {"weight": 20, "seconds": [10, 40], "speed": 40.0},
+    "build": {"weight": 15, "seconds": [6, 20]},
+    "window": {"weight": 10, "seconds": [4, 16], "hold_s": [1, 5], "reach": 8},
+    "map": {"weight": 15, "seconds": [8, 30], "chunks": 128, "res": 16, "refresh_s": 6.0, "block": 32, "quiet_s": 1.5, "pan_tiles_s": 120},
+    "research": {"weight": 5, "seconds": [4, 10], "start_chance": 0.5}
+  },
+  "actions": {
+    "hinfo": {"every_s": 0.3, "same_every_s": 1.0, "during": ["walk", "build", "window", "drive"]},
+    "build": {"every_s": 0.6, "during": ["build"], "reach": 6, "rotate_chance": 0.5, "mine_after_s": [1, 4], "mine_repeat_s": 0.15,
+              "items": ["transport-belt", "inserter", "small-electric-pole", "stone-furnace", "wooden-chest", "iron-chest", "burner-mining-drill", "pipe"]},
+    "craft": {"every_s": 15, "during": "any", "n": [1, 10],
+              "recipes": ["iron-gear-wheel", "copper-cable", "transport-belt", "inserter", "electronic-circuit", "pipe", "wooden-chest"]},
+    "copy_paste": {"every_s": 30, "during": ["build"], "size": 12},
+    "pick": {"every_s": 0.2, "during": ["map"]},
+    "chat": {"every_s": 60, "during": "any", "texts": ["on my way", "need more iron", "brb", "where is the copper?"]}
+  }
+}

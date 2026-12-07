@@ -90,7 +90,8 @@ local SLOW = { [CODE_LOW] = true, [CODE_NO_POWER] = true, [CODE_FROZEN] = true, 
 -- ticks between checks of a hand waiting at a chest or machine; budget: checks a tick at most;
 -- resync: ticks between a hand's positions; every: ticks between `ie` messages; repeat: how many
 -- messages each event goes in (lost datagrams).
-local O = { events = "auto", samples = "auto", chase = 2, idle = 30, budget = 48, resync = 300, every = 2, ["repeat"] = 3 }
+local O = { events = "auto", samples = "auto", chase = 2, idle = 30, budget = 48, resync = 300, every = 2, ["repeat"] = 3,
+  place_new = "on", sleep_space = "on" }
 local DEFAULTS = {}
 for k, v in pairs(O) do
   DEFAULTS[k] = v
@@ -121,6 +122,10 @@ local belt_lines = {}   -- belt unit -> { e = belt, lines = { line1, ... } }
 local ih_flat = {}
 local placed_found = {}
 
+-- (place_new) uids a PLACED record was already told as -> the tick; cleared by reset().
+local CLAIM_TICKS = 120
+local claimed, claimed_prune = {}, 0
+
 local function clear_trailing(t, from)
   for i = #t, from, -1 do
     t[i] = nil
@@ -137,11 +142,81 @@ local function code_of(status)
   return status_codes[status] or CODE_WORKING
 end
 
-local function reset()
-  S, chunks, dirty, due, events, inside, order, square, look_job = {}, {}, {}, {}, {}, {}, {}, nil, nil
-  belt_lines = {}
+-- (ins_per_client) Each client's own hands, schedule, events and square, kept by its state table
+-- (storage.f3d while it is served; weak keys, as robots.lua's `clients` and movers.lua's `scans`) and
+-- swapped into the module's locals above when another client is served. Without it one set of locals
+-- was made for one client and forgotten whenever another was served: with two clients every tick, so
+-- the square's search never finished and no client got a hand. The chunk cache (`chunks`, `dirty`)
+-- and the belt line handles (`belt_lines`) stay shared: they are per surface and chunk or per belt.
+-- Module-local only (nothing here decides anything in storage), so a peer without it is no different.
+local per_client = setmetatable({}, { __mode = "k" })
+local loaded_for        -- the state table whose hands are in the locals now
+
+local function save_state()
+  local key = loaded_for
+  if not key then
+    return
+  end
+  local b = per_client[key]
+  if not b then
+    b = {}
+    per_client[key] = b
+  end
+  b.S, b.due, b.events, b.inside, b.order, b.square, b.look_job = S, due, events, inside, order, square, look_job
+  b.client_seen, b.events_were, b.last_heartbeat, b.claimed, b.claimed_prune =
+    client_seen, events_were, last_heartbeat, claimed, claimed_prune
 end
-M.reset = reset
+
+local function load_state(key)
+  local b = per_client[key]
+  if b then
+    S, due, events, inside, order, square, look_job = b.S, b.due, b.events, b.inside, b.order, b.square, b.look_job
+    client_seen, events_were, last_heartbeat, claimed, claimed_prune =
+      b.client_seen, b.events_were, b.last_heartbeat, b.claimed, b.claimed_prune
+  else
+    S, due, events, inside, order, square, look_job = {}, {}, {}, {}, {}, nil, nil
+    client_seen, events_were, last_heartbeat, claimed, claimed_prune = nil, false, 0, {}, 0
+  end
+  loaded_for = key
+end
+
+-- The served client's hands into the locals (nothing without ins_per_client: one set, as before).
+local function use_client()
+  local key = storage.f3d
+  if loaded_for == key or not key or not perf.on("ins_per_client") then
+    return
+  end
+  save_state()
+  load_state(key)
+end
+
+local function reset()
+  S, due, events, inside, order, square, look_job = {}, {}, {}, {}, {}, nil, nil
+  claimed, claimed_prune = {}, 0
+  -- (The shared cache is kept per client: it holds no client's state, and clearing it made every
+  -- other client search again.)
+  if not perf.on("ins_per_client") then
+    chunks, dirty, belt_lines = {}, {}, {}
+  end
+end
+-- (Tests, and any caller outside: the served client's hands and the cache, as before.)
+function M.reset()
+  reset()
+  chunks, dirty, belt_lines = {}, {}, {}
+end
+
+-- Everything forgotten, every client's hands and the cache (/f3d-ih reset and its options).
+local function reset_all()
+  for key in pairs(per_client) do
+    per_client[key] = nil
+  end
+  loaded_for = nil
+  chunks, dirty, belt_lines = {}, {}, {}
+  reset()
+  client_seen, events_were, last_heartbeat = nil, false, 0
+  use_client()
+end
+M.reset_all = reset_all
 
 local BELTISH = { ["transport-belt"] = true, ["underground-belt"] = true, ["splitter"] = true, ["lane-splitter"] = true,
   ["loader"] = true, ["loader-1x1"] = true, ["linked-belt"] = true }
@@ -210,10 +285,7 @@ local schedule
 
 -- tracker.listeners: an inserter or belt built or removed (the listener runs while it is still valid):
 -- its chunk is searched again, and nearby inserters recheck targets immediately when a belt changes.
-local function touched(entity)
-  if not (entity and entity.valid) then
-    return
-  end
+local function touched_one(entity)
   if entity.type == "inserter" then
     local p = entity.position
     dirty[entity.surface.index .. ":" .. chunk_key(p.x, p.y)] = true
@@ -246,6 +318,24 @@ local function touched(entity)
       end
     end
   end
+end
+local function touched(entity)
+  if not (entity and entity.valid) then
+    return
+  end
+  -- (ins_per_client) Every client's hands near it, not only the client in the locals.
+  if not (loaded_for and perf.on("ins_per_client")) then
+    touched_one(entity)
+    return
+  end
+  local was = loaded_for
+  save_state()
+  for key in pairs(per_client) do
+    load_state(key)
+    touched_one(entity)
+    save_state()
+  end
+  load_state(was)
 end
 tracker.listeners[#tracker.listeners + 1] = touched
 
@@ -297,6 +387,19 @@ local function read_speeds(e, st)
   st.rs = proto.get_inserter_rotation_speed(q)
   st.es = proto.get_inserter_extension_speed(q)
 end
+
+-- (belt_sim_sched.lua, sched_mach) The ticks of inserter e's leg from its pickup to its drop (the same either way):
+-- the measured 12 for a fast inserter's half turn, 35 for a basic one's (tools/belt_live/mach.py). Errors if e
+-- isn't an inserter.
+function M.leg_ticks(e)
+  local st = { legs = 0 }
+  local p = e.position
+  st.x, st.y = p.x, p.y
+  read_positions(e, st)
+  read_speeds(e, st)
+  return travel(wrap_turns(st.da - st.pa), st.dr - st.pr, st.rs, st.es)
+end
+belt_sim.sched.leg_ticks = M.leg_ticks
 
 local function read_targets(e, st)
   local pu, du
@@ -434,9 +537,12 @@ local function look_over(surface, f, r, now)
     square = { fx = fx, fy = fy, r = r, si = surface.index, tick = now }
     local seen = map.view_filter()
     local now_inside, new_order = {}, {}
+    local s0 = M.counts.searches
+    local entries = 0
     for cy = math.floor((fy - r) / 32), math.floor((fy + r) / 32) do
       for cx = math.floor((fx - r) / 32), math.floor((fx + r) / 32) do
         for _, entry in ipairs(chunk_list(surface, cx, cy, now)) do
+          entries = entries + 1
           local x, y = entry[3], entry[4]
           if math.abs(x - fx) <= r and math.abs(y - fy) <= r and (not seen or seen(x, y)) and entry[1].valid then
             local u = entry[2]
@@ -449,8 +555,9 @@ local function look_over(surface, f, r, now)
         end
       end
     end
+    local cost = (M.counts.searches - s0) * LOOK_CHUNK_COST + entries * LOOK_CACHED_COST
     finish_look(now_inside, new_order, nil, now)
-    return
+    return math.ceil(cost)
   end
 
   if look_job then
@@ -537,11 +644,12 @@ local function look_over(surface, f, r, now)
   end
   if job.ci <= #job.list then
     M.counts.look_slices = M.counts.look_slices + 1
-    return
+    return math.ceil(spent)
   end
   square = { fx = job.fx, fy = job.fy, r = job.r, si = job.si, tick = now }
   finish_look(job.now_inside, job.new_order, job.visited, now)
   look_job = nil
+  return math.ceil(spent)
 end
 
 -- --- the checks ----------------------------------------------------------------------------------
@@ -595,6 +703,10 @@ local function belt_line_handles(belt, unit)
   return lines
 end
 
+-- (place_new, A3) Which uid a put is given: not one another hand's put was already told as (CLAIM_TICKS), and one
+-- not on the belt at this hand's last put there (st.drop_seen: a dropped item is new by definition), nearest the
+-- hand's drop point first, newest id first among equals; with none of those, as before (the newest near it).
+-- (CLAIM_TICKS and `claimed` are declared above reset(), which clears them.)
 local function placed_on(belt, st, now, px, py, n)
   if not (belt and belt.valid and BELTISH[belt.type]) then
     return 0
@@ -603,25 +715,63 @@ local function placed_on(belt, st, now, px, py, n)
   if not unit then
     return 0
   end
-  local lean = perf.on("gc_lean")
-  local found = lean and placed_found or {}
+  local new_only = O.place_new ~= "off"
+  if new_only and now >= claimed_prune then
+    claimed_prune = now + CLAIM_TICKS
+    for uid, t in pairs(claimed) do
+      if now - t > CLAIM_TICKS then
+        claimed[uid] = nil
+      end
+    end
+  end
+  local seen = new_only and st.u ~= 0 and st.drop_unit == unit and st.drop_seen or nil
+  local now_seen = new_only and st.u ~= 0 and {} or nil
+  -- (gc_lean: the found list reused when place_new is off; place_new keeps its own lists.)
+  local found = (perf.on("gc_lean") and not new_only) and placed_found or {}
+  local fresh = new_only and {} or nil
   local fn = 0
   local lines = belt_line_handles(belt, unit)
   for i, line in ipairs(lines) do
     if line and line.valid then
       for _, it in pairs(line.get_detailed_contents()) do
         local g = line.get_line_item_position(it.position)
+        if now_seen then
+          now_seen[it.unique_id] = true
+        end
         if g and math.abs(g.x - px) <= PLACE_NEAR and math.abs(g.y - py) <= PLACE_NEAR then
-          fn = fn + 1
-          found[fn] = { it.unique_id, i, it.position, it.stack }
+          if not (new_only and claimed[it.unique_id]) then
+            local f = { it.unique_id, i, it.position, it.stack, math.abs(g.x - px) + math.abs(g.y - py) }
+            fn = fn + 1
+            found[fn] = f
+            if new_only and not (seen and seen[it.unique_id]) then
+              fresh[#fresh + 1] = f
+            end
+          end
         end
       end
     end
   end
-  if lean then
+  if found == placed_found then
     clear_trailing(found, fn + 1)
   end
-  table.sort(found, cmp_placed_desc)
+  if now_seen then
+    st.drop_unit, st.drop_seen = unit, now_seen
+  end
+  if fresh and #fresh > 0 and seen then
+    table.sort(fresh, function(a, b)
+      if a[5] ~= b[5] then
+        return a[5] < b[5]
+      end
+      return a[1] > b[1]
+    end)
+    found = fresh
+    M.counts.place_new = (M.counts.place_new or 0) + 1
+  else
+    if fresh and #fresh > 0 then
+      found = fresh
+    end
+    table.sort(found, cmp_placed_desc)
+  end
   local got = 0
   for _, f in ipairs(found) do
     if got >= n then
@@ -633,6 +783,9 @@ local function placed_on(belt, st, now, px, py, n)
     -- (The record's hand x, y carry the item and its stack.)
     emit(st, PLACED, now, unit * 8 + f[2], world.fixed(f[3]), f[1], valid_stack and registry.item_id(stack.name) or 0,
       cnt, unit)
+    if new_only then
+      claimed[f[1]] = now
+    end
     got = got + math.max(cnt, 1)
   end
   return got
@@ -682,7 +835,8 @@ local BELT_LONG = 120
 local function wait(st, now, at_pick)
   st.mode = at_pick and "pick_wait" or "drop_wait"
   st.pred = nil
-  local belt = at_pick and st.pu ~= 0 or not at_pick and st.du ~= 0
+  local machine_blocked = O.sleep_space == "on" and ((at_pick and st.st == CODE_SPACE) or (not at_pick and st.st == CODE_SOURCE))
+  local belt = not machine_blocked and (at_pick and st.pu ~= 0 or not at_pick and st.du ~= 0)
   st.since = st.since or now
   if belt then
     local waited = now - st.since
@@ -1017,6 +1171,7 @@ M.wants = wants
 -- that gets the events. Returns how many were told (0 or 1).
 local DROP_HAND = { u = 0 }
 function M.put_by_hand(belt, x, y)
+  use_client()
   local s = storage.f3d
   local client = s and s.client
   if not (client and client.ho and wants()) then
@@ -1180,7 +1335,7 @@ local function status_text()
   table.sort(parts)
   local c = M.counts
   local opts = {}
-  for _, k in ipairs({ "events", "samples", "chase", "idle", "budget", "resync", "every", "repeat" }) do
+  for _, k in ipairs({ "events", "samples", "chase", "idle", "budget", "resync", "every", "repeat", "place_new" }) do
     opts[#opts + 1] = k .. " " .. tostring(O[k]) .. (O[k] == DEFAULTS[k] and "" or " (set)")
   end
   return string.format("[Zenith] inserters: %d in the square (%s); sending %s%s; %.2f checks a tick, %d events, %d syncs, %d probes, %d searches; %s",
@@ -1190,6 +1345,7 @@ end
 
 -- /f3d-ih [trace [ticks] [radius] | off | <option> <value|default> | reset]
 function M.command(param)
+  use_client()
   local s = storage.f3d
   local words = {}
   for w in tostring(param or ""):gmatch("%S+") do
@@ -1213,7 +1369,7 @@ function M.command(param)
     s.ih_trace = nil
     return { "[Zenith] inserter hand trace off" }
   elseif words[1] == "reset" then
-    reset()
+    reset_all()
     return { "[Zenith] inserters: the cache and every hand's state forgotten (found again next tick)" }
   elseif words[1] and DEFAULTS[words[1]] ~= nil then
     local k, v = words[1], words[2]
@@ -1232,7 +1388,7 @@ function M.command(param)
     else
       return { "[Zenith] /f3d-ih " .. k .. " takes on, off, auto or default" }
     end
-    reset()
+    reset_all()
     return { "[Zenith] /f3d-ih " .. k .. " " .. tostring(O[k]) }
   end
   local tr = s.ih_trace
@@ -1257,6 +1413,7 @@ function M.live_radius()
 end
 
 function M.tick()
+  use_client()
   local s = storage.f3d
   local tr = s.ih_trace
   if tr then
@@ -1283,15 +1440,23 @@ function M.tick()
     reset()
   end
   events_were = ev
-  look_over(surface, s.focus, r, now)
+  local look_spent = look_over(surface, s.focus, r, now) or 0
   -- The hands due this tick (and those carried over from a full tick), up to the budget; none
   -- without events (the samples need no checks).
   local list = ev and due[now] or nil
   due[now] = nil
   local checks = 0
+  local bud_acct = perf.on("budget_account")
   if list then
-    local budget = O.budget
-    if perf.on("near_first") and #list > budget then
+    local check_cap = O.budget
+    if bud_acct then
+      local rate_cap = math.max(1, math.floor(O.budget / rate.factor("ih")))
+      local min_cap = math.min(rate_cap, rate.level() >= 3 and 8 or 16)
+      local bud_left = math.max(0, budget.left() - look_spent)
+      local bud_cap = math.max(min_cap, math.floor(bud_left))
+      check_cap = math.min(rate_cap, bud_cap)
+    end
+    if perf.on("near_first") and #list > check_cap then
       local f = s.focus
       local near_list, outer_list = {}, {}
       for _, u in ipairs(list) do
@@ -1310,7 +1475,7 @@ function M.tick()
     for i, u in ipairs(list) do
       local st = S[u]
       if st and st.next == now then
-        if checks < budget then
+        if checks < check_cap then
           checks = checks + 1
           -- (One hand's failing read mustn't stop the others: it is forgotten, found again by the
           -- next look over the square, and said once a minute.)

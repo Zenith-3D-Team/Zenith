@@ -32,6 +32,11 @@ const MIN_WIDTH := 468
 var model: UiModel
 ## The item held for building, to highlight its slot.
 var held_item := ""
+## I3: the library record the cursor holds as a pin ({} none), to highlight its slot, and
+## Callable(pin) -> {"item", "label", "ic", "found"}: what a record slot shows (planner_ui.gd pin_view;
+## unset: the pin as it was pinned).
+var held_record := {}
+var record_view := Callable()
 
 ## The slot window itself (factorio_ui.gd puts the weapon slots and shortcut bar beside it).
 var frame := Kit.panel("FSlotWindow")  # quick_bar_slot_window_frame
@@ -216,6 +221,11 @@ func _refresh_chooser() -> void:
 		for i in slots.size():
 			var item := str(names[i]) if i < names.size() else ""
 			var s: Slot = slots[i]
+			var rec := model.quickbar_record(page, i)
+			s.remove_meta("pin_rec")
+			if not rec.is_empty():
+				_show_record(s, rec)
+				continue
 			if item == "":
 				s.set_stack("", -1)
 			else:
@@ -250,6 +260,12 @@ func set_held(item: String) -> void:
 		refresh()
 
 
+func set_held_record(rec: Dictionary) -> void:
+	if rec != held_record:
+		held_record = rec
+		refresh()
+
+
 func refresh() -> void:
 	if chooser.visible:
 		_refresh_chooser()
@@ -259,13 +275,17 @@ func refresh() -> void:
 	_pages[1].text = str(model.quickbar_page % 10)
 	_pages[1].tooltip_text = "Quickbar page %d (click: choose another page; Shift+1-0 or X)" % model.quickbar_page
 	for i in _slots.size():
-		_show(_slots[i], str(model.quickbar[i]), str((i + 1) % 10))
+		_show(_slots[i], str(model.quickbar[i]), str((i + 1) % 10), model.quickbar_record_at(i))
 	var names := model.quickbar_page_items(upper_page)
 	for i in _second.size():
-		_show(_second[i], str(names[i]), "")
+		_show(_second[i], str(names[i]), "", model.quickbar_record(upper_page, i))
 
 
-func _show(s: Slot, item: String, key: String) -> void:
+func _show(s: Slot, item: String, key: String, rec := {}) -> void:
+	s.remove_meta("pin_rec")
+	if not rec.is_empty():
+		_show_record(s, rec)
+		return
 	# Factorio: an empty slot has no tooltip; a pinned one has the item's, with the way to clear it
 	# first ("Middle-click to clear shortcut.") and none of the other clicks.
 	if item == "":
@@ -276,4 +296,23 @@ func _show(s: Slot, item: String, key: String) -> void:
 		s.set_stack(item, n, n == 0)
 		s.set_extra({"icons": model.icons_of(item)})
 		s.set_tip(Kit.pretty(item), [["Middle-click| to clear shortcut.", "", null, "keys"]])
-	s.set_pressed_no_signal(item != "" and item == held_item)
+	s.set_pressed_no_signal(item != "" and item == held_item and held_record.is_empty())
+
+
+## I3: a slot holding a blueprint-library record: the record's item with its icons and no count (it
+## isn't in the inventory), faded when it is gone from its library; pressed while the cursor holds it.
+func _show_record(s: Slot, rec: Dictionary) -> void:
+	var view: Dictionary = {"item": str(rec.get("item", "")), "label": str(rec.get("label", "")), "ic": rec.get("ic", []), "found": true}
+	if record_view.is_valid():
+		view = record_view.call(rec)
+	var found := bool(view.get("found", true))
+	s.set_meta("pin_rec", rec)  # its tooltip's picture (planner_ui.gd tip_picture)
+	s.set_stack(str(view["item"]), -1, not found)
+	s.set_extra({"icons": view["ic"] if view["ic"] is Array else []})
+	var title := str(view["label"]) if str(view["label"]) != "" else Kit.pretty(str(view["item"]))
+	var lines: Array = []
+	if not found:
+		lines.append(["Not in the blueprint library any more", "", Kit.RED_TEXT])
+	lines.append(["Middle-click| to clear shortcut.", "", null, "keys"])
+	s.set_tip(title, lines)
+	s.set_pressed_no_signal(not held_record.is_empty() and UiModel.same_record(held_record, rec))

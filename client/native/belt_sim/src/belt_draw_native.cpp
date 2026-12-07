@@ -17,6 +17,11 @@
 #include <cmath>
 #include <cstring>
 
+// godot-cpp's master names this Math::PI; its 4.5 branch has the macro.
+#ifndef Math_PI
+#define Math_PI 3.14159265358979323846
+#endif
+
 using namespace godot;
 
 namespace {
@@ -134,19 +139,48 @@ void BeltDrawNative::set_lane(i64 key, const PackedInt32Array &meta) {
 		mt.m[i] = meta[i];
 	}
 	auto was = lanes.find(key);
-	if (was == lanes.end() || memcmp(was->second.m, mt.m, sizeof(mt.m)) != 0) {
+	if (was == lanes.end()) {
+		lanes_moved = true;
+		if (walk_handover) {
+			fresh_lanes.insert(key);
+			snapped_lanes.erase(key);
+		}
+	} else if (memcmp(was->second.m, mt.m, sizeof(mt.m)) != 0) {
 		lanes_moved = true;
 	}
 	lanes[key] = mt;
 	if (mt.m[0] == CURVE) {
-		arcs[key] = _arc(mt.m);
+		Arc a = _arc(mt.m);
+		if (a.ok) {
+			a.prof = beltcurve::build(a.a[2], a.a[4], (double)mt.m[1], curve_blend);
+		}
+		arcs[key] = a;
 	}
 	dropped_meta.erase(key);
 	dropped_arcs.erase(key);
 }
 
+// (--belt-curve-speed) Every curve's profile again for a new blend (belt_curve_map.h).
+void BeltDrawNative::set_curve_blend(double v) {
+	if (v == curve_blend) {
+		return;
+	}
+	curve_blend = v;
+	for (auto &e : arcs) {
+		auto f = lanes.find(e.first);
+		if (f != lanes.end() && e.second.ok) {
+			e.second.prof = beltcurve::build(e.second.a[2], e.second.a[4], (double)f->second.m[1], curve_blend);
+		}
+	}
+	lanes_moved = true;
+}
+
 void BeltDrawNative::drop_lane(i64 key) {
 	dropped.insert(key);
+	if (walk_handover) {
+		fresh_lanes.erase(key);
+		snapped_lanes.erase(key);
+	}
 	auto f = lanes.find(key);
 	if (f != lanes.end()) {
 		lanes_moved = true;
@@ -180,9 +214,14 @@ Vector4 BeltDrawNative::_point_m(const int32_t *m, const Arc *arc, double pos, d
 	double x, y;
 	if (m[0] == CURVE && arc != nullptr && arc->ok) {
 		const double *a = arc->a;
-		double ang = a[3] + a[4] * fr;
-		x = a[0] + std::cos(ang) * a[2];
-		y = a[1] + std::sin(ang) * a[2];
+		double u = fr;
+		double r = a[2];
+		if (arc->prof.on) {
+			beltcurve::at(arc->prof, fr, u, r);
+		}
+		double ang = a[3] + a[4] * u;
+		x = a[0] + std::cos(ang) * r;
+		y = a[1] + std::sin(ang) * r;
 	} else {
 		x = lerpd((double)m[3], (double)m[7], fr);
 		y = lerpd((double)m[4], (double)m[8], fr);
@@ -242,7 +281,7 @@ Vector3 BeltDrawNative::_at(const Item *it, double t) const {
 
 // item_cards.gd yaw_for (turn_for(seed) for a lone item or a pile's bottom)
 double BeltDrawNative::_yaw_for(i64 seed) {
-	return ((double)posmod((i64)hash_int(seed), 2001) / 1000.0 - 1.0) * MAX_YAW;
+	return ((double)posmod((i64)hash_int(seed), 2001) / 1000.0 - 1.0) * beltn::item_max_yaw;
 }
 
 // ---------------------------------------------------------------- view
@@ -409,6 +448,23 @@ void BeltDrawNative::_relattice(const PackedInt64Array &add, const PackedInt64Ar
 			asked[k] = now_msec;
 			resend.push_back(k);
 			ask_lat++;
+		}
+	}
+	// Standing items at pos < 4 on closed lattice lanes sit on the exit boundary outside _mark()'s
+	// lo = 4.0 mask: mark them dirty when their lane enters or leaves lat so their record toggles immediately.
+	if (add.size() > 0 || del.size() > 0) {
+		std::unordered_set<i64> touched;
+		touched.reserve((size_t)(add.size() + del.size()));
+		for (int64_t q = 0; q < add.size(); q++) {
+			touched.insert(add[q]);
+		}
+		for (int64_t q = 0; q < del.size(); q++) {
+			touched.insert(del[q]);
+		}
+		for (Item *it_t : items.val_list()) {
+			if (!it_t->parked && it_t->v == 0 && it_t->pos < 4 && touched.count(it_t->lane) > 0) {
+				_mark(it_t);
+			}
 		}
 	}
 	if (!park_lat) {
@@ -594,6 +650,9 @@ bool BeltDrawNative::_stand_dropped(Item *it, i64 now) {
 // ---------------------------------------------------------------- changes
 
 void BeltDrawNative::_apply_changes(const Dictionary &ch) {
+	if (!ch_applied_lanes.empty()) {
+		ch_applied_lanes.clear();
+	}
 	PackedInt64Array uids = ch["uid"];
 	puts.clear();
 	put_show.clear();
@@ -630,6 +689,8 @@ void BeltDrawNative::_apply_changes(const Dictionary &ch) {
 	PackedInt64Array gone = ch["gone"];
 	PackedInt64Array gone_ticks = ch.has("gone_tick") ? (PackedInt64Array)ch["gone_tick"] : PackedInt64Array();
 	PackedInt32Array gone_at = ch.has("gone_at") ? (PackedInt32Array)ch["gone_at"] : PackedInt32Array();
+	// (--belt-verify-keep) Why each went: 1 the game said so (a take), 0 the simulation's own (a read, a run-off).
+	PackedInt32Array gone_why = ch.has("gone_why") ? (PackedInt32Array)ch["gone_why"] : PackedInt32Array();
 	gone_n = gone.size();
 	if (turn_id && ch.has("num")) {
 		// (turn_id) The simulation's number for each item changed (belt_items.gd).
@@ -658,6 +719,19 @@ void BeltDrawNative::_apply_changes(const Dictionary &ch) {
 	const int32_t *R = reaches.ptr();
 	const int32_t *RN = runs.ptr();
 	i64 now = (i64)std::floor(fold_tick);
+	if (!_cut_resume_tick.empty()) {
+		_cut_resume_tick.clear();
+	}
+	if (cut_guard && early && early_stop) {
+		for (i64 i = 0; i < n_ch; i++) {
+			if (V[i] > 0 && T[i] > now) {
+				auto cr = _cut_resume_tick.find(U[i]);
+				if (cr == _cut_resume_tick.end() || T[i] > cr->second) {
+					_cut_resume_tick[U[i]] = T[i];
+				}
+			}
+		}
+	}
 	std::unordered_set<i64> held;
 	std::vector<i64> idx;
 	if (coalesce) {
@@ -669,6 +743,18 @@ void BeltDrawNative::_apply_changes(const Dictionary &ch) {
 			} else {
 				last_i[U[i]] = i;
 			}
+		}
+		if (cut_guard && !idx.empty() && !last_i.empty()) {
+			size_t w_idx = 0;
+			for (size_t r_idx = 0; r_idx < idx.size(); r_idx++) {
+				i64 ii = idx[r_idx];
+				auto li = last_i.find(U[ii]);
+				if (li != last_i.end() && ii < li->second) {
+					continue;
+				}
+				idx[w_idx++] = ii;
+			}
+			idx.resize(w_idx);
 		}
 		coalesced = n_ch - (i64)idx.size() - (i64)last_i.size();
 		for (auto &kv : last_i) {
@@ -694,7 +780,7 @@ void BeltDrawNative::_apply_changes(const Dictionary &ch) {
 			} else if (e.what == 0) {
 				_apply_one(e.uid, e.item, e.stack, e.key, e.pos, e.tick, e.speed, e.reach, e.run);
 			} else {
-				_go(e.uid);
+				_go(e.uid, (int)e.item);
 			}
 		}
 	}
@@ -704,15 +790,20 @@ void BeltDrawNative::_apply_changes(const Dictionary &ch) {
 	const i64 *G = gone.ptr();
 	const i64 *GT = gone_ticks.ptr();
 	const int32_t *GA = gone_at.ptr();
+	bool has_why = gone_why.size() == ng;
 	i64 n_walk = coalesce ? (i64)idx.size() : n_ch;
 	for (i64 w = 0; w < n_walk; w++) {
 		i64 i = coalesce ? idx[(size_t)w] : w;
 		while (timed && gi < ng && GA[gi] <= i) {
-			_go_or_hold(G[gi], GT[gi], now, held);
+			_go_or_hold(G[gi], GT[gi], now, held, has_why ? gone_why[gi] : 0);
 			gi++;
 		}
 		i64 uid = U[i];
 		bool h = _held(uid, held);
+		if (cut_guard && h && T[i] <= now) {
+			_purge_waiting(uid, &held);
+			h = false;
+		}
 		if (T[i] > now || h) {
 			bool tried = false;
 			i64 rt = INT64_MAX;
@@ -729,7 +820,7 @@ void BeltDrawNative::_apply_changes(const Dictionary &ch) {
 		_apply_one(uid, I[i], S[i], K[i], P[i], T[i], V[i], R[i], RN[i]);
 	}
 	while (gi < ng) {
-		_go_or_hold(G[gi], timed ? GT[gi] : now, now, held);
+		_go_or_hold(G[gi], timed ? GT[gi] : now, now, held, has_why ? gone_why[gi] : 0);
 		gi++;
 	}
 	if (!later_tick) {
@@ -853,7 +944,7 @@ void BeltDrawNative::_drain(i64 uid, i64 now, bool all) {
 			if (e.what == 0) {
 				_apply_one(e.uid, e.item, e.stack, e.key, e.pos, e.tick, e.speed, e.reach, e.run);
 			} else {
-				_go(e.uid);
+				_go(e.uid, (int)e.item);
 			}
 			continue;
 		}
@@ -909,25 +1000,46 @@ void BeltDrawNative::_ask_mismatches(const Dictionary &ch) {
 	}
 	Vector2 c = view_all ? Vector2(square.x, square.y) : view.get_center();
 	std::vector<std::pair<double, i64>> out;
+	bool far_on = sim != nullptr && sim->window_on();
 	for (i64 i = 0; i < mism.size(); i++) {
 		i64 key = mism[i];
-		bool count = i < mn.size() ? mn[i] != 0 : true;
+		int mval = i < mn.size() ? mn[i] : 1;
+		bool count = mval != 0;
+		bool sim_empty = anti_blink && mval == 2;
 		auto lf = lanes.find(key);
-		int cls = 0;  // 0 in view, 1 the lattice's, 2 out of view
-		if (lat.count(key)) {
+		int cls = 0;  // 0 in view, 1 the lattice's, 2 out of view, 3 (far_on) outside the draw window
+		bool in_lat = lat.count(key) > 0;
+		if (far_on && sim->lane_window(key) == 0) {
+			cls = 3;
+		} else if (in_lat) {
+			cls = 1;
+		} else if (sim_no_bre && ((sim != nullptr && sim->is_lane_packed_one_kind(key)) || sim_packed_param.count(key) > 0)) {
 			cls = 1;
 		} else if (lf != lanes.end() && !_in_view(key, lf->second.m[1] / 2, 0)) {
 			cls = 2;
 		}
-		i64 every = ASK_AGAIN_MSEC;
+		i64 every = cls == 3 ? ASK_FAR_MSEC : ASK_AGAIN_MSEC;
+		bool starving_split = ask_starving_splitters && sim != nullptr && cls != 3
+				&& sim->is_split_out_or_next(key) && (mval == 2 || sim->is_lane_empty(key));
+		if (!starving_split && lat_no_bre && cls == 1 && !sim_empty) {
+			if (in_lat) {
+				lat_pend.insert(key);
+			}
+			ask_held++;
+			continue;
+		}
 		if (ask_mode == 1) {
 			if (cls == 1) {
-				if (!count) {
-					lat_pend.insert(key);
-					ask_held++;
-					continue;
+				if (!sim_empty && !starving_split) {
+					if (!count) {
+						if (in_lat) {
+							lat_pend.insert(key);
+						}
+						ask_held++;
+						continue;
+					}
+					every = ASK_LATTICE_MSEC;
 				}
-				every = ASK_LATTICE_MSEC;
 			} else if (cls == 2) {
 				auto of = out_every.find(key);
 				every = of == out_every.end() ? ASK_OUT_MSEC : of->second;
@@ -937,11 +1049,20 @@ void BeltDrawNative::_ask_mismatches(const Dictionary &ch) {
 		}
 		auto f = asked.find(key);
 		i64 last = f == asked.end() ? -LAT_FAR : f->second;
-		if (now_msec - last < every) {
+		if (far_on && cls != 3 && !far_asked.empty() && far_asked.erase(key) > 0) {
+			last = -LAT_FAR;  // (W5b: asked while far, now in the window: at once)
+		}
+		if (now_msec - last < (starving_split ? ASK_STARVE_MSEC : every)) {
 			ask_held++;
+			if (cls == 3) {
+				ask_far_held++;
+			}
 			continue;
 		}
 		asked[key] = now_msec;
+		if (cls == 3) {
+			far_asked.insert(key);
+		}
 		if (ask_mode == 1 && cls == 2) {
 			// (Failing again after a quiet spell: from 12 s again.)
 			auto of = out_every.find(key);
@@ -953,6 +1074,8 @@ void BeltDrawNative::_ask_mismatches(const Dictionary &ch) {
 			ask_lat++;
 		} else if (cls == 2) {
 			ask_out++;
+		} else if (cls == 3) {
+			ask_far++;
 		} else {
 			ask_view++;
 		}
@@ -996,11 +1119,11 @@ void BeltDrawNative::_purge_waiting(i64 uid, std::unordered_set<i64> *held) {
 	}
 }
 
-void BeltDrawNative::_go_or_hold(i64 uid, i64 t, i64 now, std::unordered_set<i64> &held) {
+void BeltDrawNative::_go_or_hold(i64 uid, i64 t, i64 now, std::unordered_set<i64> &held, int why) {
 	Item **pit = items.get(uid);
 	if (removed_now && (brm_gone.count(uid) || (pit != nullptr && rm_set.count((*pit)->lane)))) {
 		_purge_waiting(uid, &held);
-		_go(uid);
+		_go(uid, 1);
 		return;
 	}
 	if (t > now && !dropped.empty()) {
@@ -1009,18 +1132,26 @@ void BeltDrawNative::_go_or_hold(i64 uid, i64 t, i64 now, std::unordered_set<i64
 		}
 	}
 	if (t > now || _held(uid, held)) {
-		_hold(Later{ 1, uid, t, 0, 0, 0, 0, 0, 0, 0 }, held, false, INT64_MAX);
+		_hold(Later{ 1, uid, t, (i64)why, 0, 0, 0, 0, 0, 0 }, held, false, INT64_MAX);
 		return;
 	}
-	_go(uid);
+	_go(uid, why);
 }
 
-void BeltDrawNative::_go(i64 uid) {
+// `why` (--belt-verify-keep): 1 the game confirmed it went (a take, its belt removed), 0 the simulation's own.
+void BeltDrawNative::_go(i64 uid, int why) {
 	Item **pit = items.get(uid);
 	if (pit == nullptr) {
 		return;
 	}
 	Item *it = *pit;
+	if (it->vkeep) {
+		// (Kept unconfirmed and gone again: now it goes.)
+		vkept.erase(it);
+		it->vkeep = false;
+		_remove(uid);
+		return;
+	}
 	if (it->parked) {
 		_remove(uid);
 		return;
@@ -1028,11 +1159,41 @@ void BeltDrawNative::_go(i64 uid) {
 	Vector3 at = _at(it, fold_tick);
 	Vector3 sq = square;
 	bool outside = sq.z >= 0.0f && (std::fabs((double)at.x - (double)sq.x) > (double)sq.z || std::fabs((double)at.z - (double)sq.y) > (double)sq.z);
+	if (keep_on && why == 0 && keep_ticks > 0 && !outside && !it->hidden && it->hide_at < 0.0 && it->show_at <= fold_tick
+			&& !kept.has(it) && !dropped.count(it->lane) && !lat.count(it->lane)
+			&& !(removed_now && (brm_gone.count(uid) || rm_set.count(it->lane)))) {
+		// (--belt-verify-keep) Gone unconfirmed while drawn: drawn on along its record (moving with its lane) and
+		// hidden keep_ticks on by its record's hide tick, unless it comes back (_apply_one) or the game confirms.
+		it->vkeep = true;
+		it->hide_at = fold_tick + (double)keep_ticks;
+		vkept.set(it, true);
+		keeps++;
+		_mark(it);
+		return;
+	}
+	if (drop_square && dropped.count(it->lane) && sq.z > 2.0f) {
+		// (drop_square) A lane gone inside the loaded square: no far icon covers the spot, the item goes.
+		const Meta *dm = nullptr;
+		auto fl = lanes.find(it->lane);
+		if (fl != lanes.end()) {
+			dm = &fl->second;
+		} else {
+			auto fd = dropped_meta.find(it->lane);
+			if (fd != dropped_meta.end()) {
+				dm = &fd->second;
+			}
+		}
+		if (dm != nullptr && std::fabs((double)dm->m[3] / 256.0 - (double)sq.x) < (double)sq.z - 2.0 && std::fabs((double)dm->m[4] / 256.0 - (double)sq.y) < (double)sq.z - 2.0) {
+			_remove(uid);
+			return;
+		}
+	}
 	bool keep_far = removed_now ? outside : (dropped.count(it->lane) || outside);
 	if (keep_far && !(removed_now && (brm_gone.count(uid) || rm_set.count(it->lane))) && far_given) {
 		int cx = (int)std::floor((double)at.x / 32.0);
 		int cz = (int)std::floor((double)at.z / 32.0);
-		if (!far_built.count(_chunk_key(cx, cz))) {
+		if (far_hold || !far_built.count(_chunk_key(cx, cz))) {
+			it->kept_at = now_msec;
 			it->v = 0;
 			it->from = at;
 			it->step = Vector3();
@@ -1233,17 +1394,30 @@ bool BeltDrawNative::_apply_early(i64 uid, i64 item, i64 stack, i64 key, i64 pos
 		i64 *retry_at) {
 	Item **pit = items.get(uid);
 	if (pit == nullptr) {
-		// (--inserter-handoff / --belt-drop-glide) An item a hand or Z-drop puts on its belt:
-		// made now, hidden till the put's (or Z-drop glide handoff's) tick.
+		// (--inserter-handoff / --belt-drop-glide / --belt-walk-handover) An item a hand or Z-drop puts on its belt,
+		// or an item on a newly-loaded lane while walk_handover is on: made now, hidden till put tick or shown at now.
 		auto pf = puts.find(uid);
-		if (pf == puts.end() || pf->second != t0) {
+		bool is_put = pf != puts.end() && pf->second == t0;
+		bool is_walk_new = walk_handover && fresh_lanes.count(key) > 0;
+		if (!is_put && !is_walk_new) {
 			return false;
 		}
 		_apply_one(uid, item, stack, key, pos, t0, v, reach, run);
 		Item **nit = items.get(uid);
 		if (nit != nullptr) {
-			auto sf = put_show.find(uid);
-			(*nit)->show_at = sf != put_show.end() ? (double)sf->second : (double)t0;
+			double st = (double)now;
+			if (is_put) {
+				auto sf = put_show.find(uid);
+				st = sf != put_show.end() ? (double)sf->second : (double)t0;
+			}
+			if (cut_guard) {
+				(*nit)->show_at = st > fold_tick ? st : -1.0;
+				if ((*nit)->hide_at >= 0.0 && (*nit)->show_at >= 0.0 && (*nit)->hide_at <= (*nit)->show_at) {
+					(*nit)->hide_at = -1.0;
+				}
+			} else {
+				(*nit)->show_at = st;
+			}
 			_mark(*nit);
 		}
 		early_n++;
@@ -1251,8 +1425,22 @@ bool BeltDrawNative::_apply_early(i64 uid, i64 item, i64 stack, i64 key, i64 pos
 	}
 	Item *it = *pit;
 	i64 n = std::max<i64>(1, std::min<i64>(stack, MAX_STACK));
-	if (it->parked || it->item_id != item || (i64)it->count != n || kept.has(it)) {
+	if (walk_handover && kept.has(it) && fresh_lanes.count(key) > 0 && !it->vkeep) {
+		kept.erase(it);
+		_apply_one(uid, item, stack, key, pos, t0, v, reach, run);
+		Item **nit = items.get(uid);
+		if (nit != nullptr) {
+			(*nit)->show_at = (double)now;
+			_mark(*nit);
+		}
+		early_n++;
+		return true;
+	}
+	if (it->parked || it->item_id != item || (i64)it->count != n || kept.has(it) || it->vkeep) {
 		return false;
+	}
+	if (ease_on && it->ease_end > fold_tick) {
+		return false;  // (--belt-verify-ease: easing; taken on its tick, eased again from where it is drawn)
 	}
 	if (it->v <= 0) {
 		if (v > 0 && it->lane == key && it->pos == pos) {
@@ -1304,6 +1492,15 @@ bool BeltDrawNative::_apply_early(i64 uid, i64 item, i64 stack, i64 key, i64 pos
 // belt_items.gd's _cut_at_stop: a stop after the drawn tick that a moving item's record runs into; the record
 // made again from where the item is now, ending at the stop (the stop stays waiting). Made once.
 void BeltDrawNative::_cut_at_stop(Item *it, i64 key, i64 pos, i64 t0, i64 now) {
+	if (cut_guard) {
+		if (it->t0 > now) {
+			return;
+		}
+		auto cr = _cut_resume_tick.find(it->uid);
+		if (cr != _cut_resume_tick.end() && cr->second >= t0) {
+			return;
+		}
+	}
 	i64 ds = it->v * (t0 - it->t0);
 	if (ds <= 0) {
 		return;
@@ -1329,7 +1526,14 @@ void BeltDrawNative::_cut_at_stop(Item *it, i64 key, i64 pos, i64 t0, i64 now) {
 		return;
 	}
 	i64 d0 = std::max<i64>(0, std::min<i64>(it->v * (now - it->t0), ds));
+	if (cut_guard && ds - d0 <= 0) {
+		return;
+	}
 	Vector2i from = _advance(it->lane, it->pos, d0);
+	int why = _hide_why(from.x, from.y, ds - d0, it->v);
+	if (cut_guard && why != 0) {
+		return;
+	}
 	it->lane = from.x;
 	it->pos = from.y;
 	it->t0 = d0 > 0 ? std::max<i64>(it->t0, now) : it->t0;
@@ -1337,7 +1541,6 @@ void BeltDrawNative::_cut_at_stop(Item *it, i64 key, i64 pos, i64 t0, i64 now) {
 	auto f = lanes.find(it->lane);
 	it->run = (f != lanes.end() && f->second.m[0] == STRAIGHT) ? it->pos + sim->run_of(it->lane) : 0;
 	early_stop_n++;
-	int why = _hide_why(it->lane, it->pos, it->reach, it->v);
 	if (why != 0) {
 		_park(it);
 		_set_lat(it, why == 2);
@@ -1348,6 +1551,9 @@ void BeltDrawNative::_cut_at_stop(Item *it, i64 key, i64 pos, i64 t0, i64 now) {
 }
 
 void BeltDrawNative::_apply_one(i64 uid, i64 item, i64 stack, i64 key, i64 pos, i64 t0, i64 v, i64 reach, i64 run) {
+	if (walk_handover) {
+		ch_applied_lanes.insert(key);
+	}
 	Item **pit = items.get(uid);
 	Item *it;
 	bool fresh_item = pit == nullptr;
@@ -1370,6 +1576,21 @@ void BeltDrawNative::_apply_one(i64 uid, i64 item, i64 stack, i64 key, i64 pos, 
 		}
 	}
 	kept.erase(it);
+	if (it->vkeep) {
+		// (--belt-verify-keep) Back within its window: drawn on from where it is (eased below).
+		it->vkeep = false;
+		vkept.erase(it);
+		it->hide_at = -1.0;
+		keeps_back++;
+		_mark(it);
+	}
+	if (hide_clear && !fresh_item && it->hide_at >= 0.0
+			&& (cut_guard ? (double)t0 >= it->hide_at : (double)t0 > it->hide_at)) {
+		// (A take that was a guess, or a hand that missed: the item was to be gone by now and a newer change still
+		// places it, so it shows again.)
+		it->hide_at = -1.0;
+		_mark(it);
+	}
 	if (turn_id) {
 		// (turn_id) Turned by its number along its run, as the lattice's slot that has it (belt_items.gd).
 		auto nm = nums_of.find(uid);
@@ -1403,6 +1624,65 @@ void BeltDrawNative::_apply_one(i64 uid, i64 item, i64 stack, i64 key, i64 pos, 
 		}
 	}
 	_set_count(it, stack);
+	// (side_glide) Through a side-load: where it is drawn now, to glide from.
+	// (Its record's lane may be one behind: followed on to the lane it stood at the end of.)
+	bool glide = false;
+	i64 side_lane = 0;
+	if (side_glide && !fresh_item && !it->parked && !it->hidden && it->lane != key && it->lane != 0 && sim != nullptr) {
+		i64 l = it->lane;
+		for (int hop = 0; hop < 16 && l != 0 && l != key; hop++) {
+			if (sim->side_of(l) == key) {
+				glide = true;
+				side_lane = l;
+				break;
+			}
+			l = sim->next_of(l);
+		}
+	}
+	// (A change while it glides: the glide goes on from where it is drawn over what is left of it.)
+	bool reglide = side_glide && !glide && !fresh_item && !it->parked && it->glide_end > fold_tick;
+	Vector3 was = (glide || reglide) ? _at(it, fold_tick) : Vector3();
+	// (--belt-verify-ease) Where it is drawn now, to ease from (not through a side-load: that slides; not on the
+	// lattice's lanes: those draw no item of their own).
+	bool ease_try = ease_on && !glide && !reglide && !fresh_item && !it->parked && !it->hidden && it->hide_at < 0.0
+			&& it->show_at <= fold_tick && !lat.count(key) && !lat.count(it->lane);
+	Vector3 ease_was = ease_try ? _at(it, fold_tick) : Vector3();
+	// (side-slide2) Its drawn motion a tick now, to go on with (standing at the side belt's end: none).
+	Vector3 vel0 = (glide || reglide) ? was - _at(it, fold_tick - 1.0) : Vector3();
+	if (glide && !side_glide_quick && it->v > 0) {
+		// (The game moves an item at the side belt's end onto the lane with its whole step on the next tick: drawn,
+		// its record stands there until that change comes. Arrived within the last two ticks, it goes on at its
+		// speed out of the side belt's end; waiting there longer, it starts from still.)
+		double arrive = (double)it->t0 + (double)std::max<i64>(it->reach, 0) / (double)it->v;
+		if ((double)Vector2(vel0.x, vel0.z).length() * 256.0 < 0.5 * (double)it->v && arrive >= fold_tick - 2.0) {
+			Vector4 pa = _point(side_lane, 0.0);
+			Vector4 pb = _point(side_lane, 16.0);
+			Vector2 dir = Vector2(pa.x - pb.x, pa.z - pb.z).normalized();
+			vel0 = Vector3(dir.x, 0.0f, dir.y) * (float)((double)it->v / 256.0);
+		}
+	}
+	double glide_ticks = 0.0;
+	if (glide && !side_glide_quick) {
+		// (side-slide2) Over side_glide_len times the ticks its lane's speed takes to cross from where it is drawn
+		// to the point it joins (a quarter tile across: 8 ticks on a yellow belt, so 24), and at least a tick
+		// past where its old motion would have crossed. The slide's own course works out its pace.
+		auto tf = lanes.find(key);
+		auto sf = lanes.find(side_lane);
+		i64 st = std::max<i64>(tf == lanes.end() ? 0 : (i64)tf->second.m[2], sf == lanes.end() ? 0 : (i64)sf->second.m[2]);
+		double gv = (double)std::max<i64>(st, std::max<i64>(v, (i64)1));
+		Vector4 dst = _point(key, (double)pos);
+		double dist = std::max(32.0, (double)Vector2(was.x - dst.x, was.z - dst.z).length() * 256.0);
+		glide_ticks = clampd(std::ceil(side_glide_len * dist / gv), 4.0, (double)(MAX_POINTS - 1));
+	} else if (glide) {
+		auto wf = lanes.find(it->lane);
+		i64 st = wf == lanes.end() ? 0 : (i64)wf->second.m[2];
+		double gv = (double)std::max<i64>(st, std::max<i64>(v, (i64)1));
+		Vector4 dst = _point(key, (double)pos);
+		double dist = (double)Vector2(was.x - dst.x, was.z - dst.z).length() * 256.0;
+		glide_ticks = clampd(std::ceil(dist / gv), 2.0, 16.0);
+	} else if (reglide) {
+		glide_ticks = it->glide_end - fold_tick;
+	}
 	it->lane = key;
 	it->pos = pos;
 	it->t0 = t0;
@@ -1424,6 +1704,16 @@ void BeltDrawNative::_apply_one(i64 uid, i64 item, i64 stack, i64 key, i64 pos, 
 		if (st > fold_tick) {
 			it->show_at = st;
 		}
+	} else if (cut_guard && it->show_at >= 0.0) {
+		if (it->show_at <= fold_tick || ((double)t0 <= fold_tick && !puts.count(uid) && !drop_handoffs.count(uid))) {
+			it->show_at = -1.0;
+			_mark(it);
+		}
+	}
+	if (cut_guard && it->hide_at >= 0.0 && it->show_at >= 0.0 && it->hide_at <= it->show_at
+			&& lanes.count(key) > 0 && ((double)t0 >= it->hide_at || it->hide_at <= fold_tick)) {
+		it->hide_at = -1.0;
+		_mark(it);
 	}
 	int why = _hide_why(key, pos, reach, v);
 	if (why != 0) {
@@ -1438,11 +1728,260 @@ void BeltDrawNative::_apply_one(i64 uid, i64 item, i64 stack, i64 key, i64 pos, 
 		_unpark(it);
 	}
 	_plan(it);
+	if ((glide || reglide) && glide_ticks > 0.0) {
+		if (side_glide_quick) {
+			_side_glide(it, was, glide_ticks);
+		} else {
+			_side_slide(it, was, vel0, glide_ticks);
+		}
+	} else if (ease_try) {
+		_ease(it, ease_was);
+	}
+}
+
+// (--belt-verify-ease, belt-predict P9; belt_items.gd Job._ease) The item, just planned from a correction, starts from
+// `was` (where it was drawn) and comes onto its new motion with the offset easing out (smoothstep), at most ease_rate
+// belt steps a tick (EASE_CAP at most) on top of its own motion, measured in ticks so any frame rate draws it alike. A
+// correction backwards while it moves eases no faster than it moves (it never goes back over the ground); one backwards
+// by more than EASE_HOLD_BACK holds still where it is drawn till its motion comes up to it. Standing, it eases either
+// way. Smaller than EASE_MIN it is taken as it is; larger than ease_max it snaps (easing that far reads as a fast item).
+// The record runs on a lead past the ease, so no renewal cuts the ease short. Its motion vectors are its record's.
+bool BeltDrawNative::_ease(Item *it, const Vector3 &was) {
+	if (it->hidden) {
+		return false;
+	}
+	for (size_t j = 3; j < it->path.size(); j += 4) {
+		if (it->path[j] < 0.5f) {
+			return false;  // (under the ground somewhere along: as planned)
+		}
+	}
+	double t_start = fold_tick;
+	Vector3 base0 = _motion_at(it, t_start);
+	Vector3 off = was - base0;
+	double d = (double)off.length() * 256.0;
+	if (d < EASE_MIN) {
+		return false;
+	}
+	if (d > ease_max) {
+		ease_snaps++;
+		return false;
+	}
+	auto lf = lanes.find(it->lane);
+	double st = lf == lanes.end() ? 0.0 : (double)lf->second.m[2];
+	if (st <= 0.0) {
+		st = 8.0;
+	}
+	double r = std::max(1.0, std::min(ease_rate * st, EASE_CAP));
+	Vector3 m1 = _motion_at(it, t_start + 1.0) - base0;
+	Vector2 mg(m1.x, m1.z);
+	double vm = (double)mg.length() * 256.0;
+	Vector2 dir = vm > 1e-6 ? mg.normalized() : _dir(it->lane);
+	double along = ((double)off.x * (double)dir.x + (double)off.z * (double)dir.y) * 256.0;
+	bool back = vm > 0.5 && along > 0.5 * d;
+	double hold = -1.0;
+	double T;
+	if (back && d > EASE_HOLD_BACK) {
+		for (double t = 0.25; t <= 120.0; t += 0.25) {
+			Vector3 q = _motion_at(it, t_start + t) - was;
+			if ((double)q.x * (double)dir.x + (double)q.z * (double)dir.y >= 0.0) {
+				hold = t;
+				break;
+			}
+		}
+	}
+	if (hold > 0.0) {
+		T = hold;
+		ease_holds++;
+	} else if (back) {
+		T = 1.5 * d / std::min(r, vm);
+	} else {
+		T = 1.5 * d / r;
+	}
+	T = std::max(T, 2.0);
+	double D = T + (lead_on ? lead : 0.0) + 1.0;
+	int n = (int)std::min<double>(MAX_POINTS - 1, std::max(2.0, std::ceil(D)));
+	std::vector<float> path((size_t)(n + 1) * 4, 0.0f);
+	for (int j = 0; j <= n; j++) {
+		double s = D * j / n;
+		Vector3 q;
+		if (hold > 0.0) {
+			q = s < T ? was : _motion_at(it, t_start + s);
+		} else {
+			double g = clampd(s / T, 0.0, 1.0);
+			double f = 1.0 - g * g * (3.0 - 2.0 * g);
+			q = _motion_at(it, t_start + s) + off * (float)f;
+		}
+		path[j * 4] = (float)((double)q.x - (double)was.x);
+		path[j * 4 + 1] = (float)((double)q.y - (double)was.y);
+		path[j * 4 + 2] = (float)((double)q.z - (double)was.z);
+		path[j * 4 + 3] = 1.0f;
+	}
+	it->from = was;
+	it->step = Vector3();
+	it->path.swap(path);
+	it->t_from = t_start;
+	it->t_to = t_start + D;
+	it->renew = it->t_to;
+	renewing.set(it, true);
+	it->ease_end = t_start + T;
+	eases++;
+	_mark(it);
+	return true;
+}
+
+// (--belt-verify-keep) Items kept after an unconfirmed going go once their window is over (their record hid them on
+// that tick) or once out of view.
+void BeltDrawNative::_vkeep_sweep() {
+	if (vkept.size() == 0) {
+		return;
+	}
+	for (Item *it : vkept.key_list()) {
+		if (it->parked || fold_tick >= it->hide_at) {
+			vkept.erase(it);
+			it->vkeep = false;
+			keeps_expired++;
+			_remove(it->uid);
+		}
+	}
+}
+
+// (side-slide2) Where the item's record has it at drawn tick t: its motion from (lane, pos) at t0, at v, at most
+// reach, along its lanes (not clamped to the end of the plan drawn now, as _at is).
+Vector3 BeltDrawNative::_motion_at(const Item *it, double t) {
+	double d = it->v > 0 ? clampd((double)it->v * (t - (double)it->t0), 0.0, (double)std::max<i64>(it->reach, 0)) : 0.0;
+	i64 di = (i64)std::floor(d);
+	Vector2i q = _advance(it->lane, it->pos, di);
+	Vector4 a = _point(q.x, (double)q.y);
+	if (d - (double)di > 1e-6 && q.y > 0) {
+		Vector4 b = _point(q.x, (double)q.y - 1.0);
+		double u = d - (double)di;
+		return Vector3((float)lerpd(a.x, b.x, u), (float)lerpd(a.y, b.y, u), (float)lerpd(a.z, b.z, u));
+	}
+	return Vector3(a.x, a.y, a.z);
+}
+
+// (side-slide2, the default hand-over) The item, just planned on the lane it was side-loaded onto (or changed while
+// it slides), goes from `was` (where it is drawn now, moving vel0 a tick) to its simulated motion over `ticks`: the
+// offset from its motion follows a cubic Hermite curve, from (was - motion, vel0 - motion's velocity) to nothing,
+// so the course starts the way the item was going (on along the side belt, or still if it waited at its end) and
+// ends on its lane's motion with the same velocity (no step, no kink). That course is then walked at an even
+// pace that eases from the speed it had to the lane's speed, so no part of it darts (smoothstep over a few ticks
+// did: up to 2.5x belt speed). The sim moves the item onto the lane in one tick, a quarter tile and its share of
+// the lane ahead: walked over 3 crossings (side_glide_len) the slide is about 1.1-1.3x the belt's speed.
+void BeltDrawNative::_side_slide(Item *it, const Vector3 &was, const Vector3 &vel0, double ticks) {
+	it->glide_end = -1.0;
+	if (it->hidden) {
+		return;
+	}
+	double t_start = fold_tick;
+	double T = std::max(2.0, ticks);
+	Vector3 base0 = _motion_at(it, t_start);
+	Vector3 off0 = was - base0;
+	if ((double)Vector2(off0.x, off0.z).length() * 256.0 < 2.0) {
+		return;
+	}
+	Vector3 vb = _motion_at(it, t_start + 1.0) - base0;
+	Vector3 m0 = (vel0 - vb) * (float)T;
+	const int K = 96;
+	std::vector<Vector3> pts((size_t)K + 1);
+	std::vector<double> arc((size_t)K + 1, 0.0);
+	for (int j = 0; j <= K; j++) {
+		double s = (double)j / K;
+		double h00 = 2.0 * s * s * s - 3.0 * s * s + 1.0;
+		double h10 = s * s * s - 2.0 * s * s + s;
+		pts[j] = _motion_at(it, t_start + T * s) + off0 * (float)h00 + m0 * (float)h10;
+		if (j > 0) {
+			arc[j] = arc[j - 1] + (double)Vector2(pts[j].x - pts[j - 1].x, pts[j].z - pts[j - 1].z).length();
+		}
+	}
+	double L = arc[K];
+	int n = (int)std::min<double>(MAX_POINTS - 1, std::max(2.0, std::ceil(T)));
+	std::vector<float> path((size_t)(n + 1) * 4, 0.0f);
+	// The pace along the course: a cubic from 0 to 1 whose ends' slopes are the speeds it starts and ends with
+	// (as fractions of the course a glide's length), kept to 3 so it never runs back.
+	double a = L > 1e-6 ? clampd((double)Vector2(vel0.x, vel0.z).length() * T / L, 0.0, 3.0) : 1.0;
+	double b = L > 1e-6 ? clampd((double)Vector2(vb.x, vb.z).length() * T / L, 0.0, 3.0) : 1.0;
+	int k = 0;
+	for (int j = 0; j <= n; j++) {
+		double g = (double)j / n;
+		double p = (-2.0 * g * g * g + 3.0 * g * g) + a * (g * g * g - 2.0 * g * g + g) + b * (g * g * g - g * g);
+		p = clampd(p, 0.0, 1.0);
+		Vector3 q;
+		if (L <= 1e-6 || j == n) {
+			q = j == n ? pts[K] : pts[(size_t)std::lround(g * K)];
+		} else {
+			double want = p * L;
+			while (k < K - 1 && arc[k + 1] < want) {
+				k++;
+			}
+			while (k > 0 && arc[k] > want) {
+				k--;
+			}
+			double seg = arc[k + 1] - arc[k];
+			double u = seg > 1e-9 ? clampd((want - arc[k]) / seg, 0.0, 1.0) : 0.0;
+			q = pts[k] + (pts[k + 1] - pts[k]) * (float)u;
+		}
+		path[j * 4] = (float)((double)q.x - (double)was.x);
+		path[j * 4 + 1] = (float)((double)q.y - (double)was.y);
+		path[j * 4 + 2] = (float)((double)q.z - (double)was.z);
+		path[j * 4 + 3] = 1.0f;
+	}
+	it->from = was;
+	it->step = Vector3();
+	it->path.swap(path);
+	it->t_from = t_start;
+	it->t_to = t_start + T;
+	it->renew = it->t_to;
+	renewing.set(it, true);
+	it->glide_end = it->t_to;
+	side_glides++;
+	_mark(it);
+}
+
+// (side_glide) The item, just planned on the lane it was side-loaded onto, starts from `was` (where it was drawn on
+// the side lane) and comes onto its planned motion over the ticks the side lane's step takes to cover the distance
+// (at least 2, at most 16), the offset easing out; then its plan is renewed as usual. Factorio draws the item
+// moving off the side belt's end onto the lane; the simulation moves it there in one tick.
+void BeltDrawNative::_side_glide(Item *it, const Vector3 &was, double ticks) {
+	it->glide_end = -1.0;
+	if (it->hidden) {
+		return;
+	}
+	double t_start = fold_tick;
+	Vector3 now = _at(it, t_start);
+	Vector3 off = was - now;
+	off.y = 0.0f;
+	double dist = (double)off.length() * 256.0;
+	if (dist < 4.0) {
+		return;
+	}
+	int n = (int)std::min<double>(MAX_POINTS - 1, std::max(2.0, std::ceil(ticks)));
+	std::vector<float> path((size_t)(n + 1) * 4, 0.0f);
+	for (int j = 0; j <= n; j++) {
+		double g = (double)j / n;
+		double ease = 1.0 - g * g * (3.0 - 2.0 * g);
+		Vector3 q = _at(it, t_start + ticks * g) + off * (float)ease;
+		path[j * 4] = (float)((double)q.x - (double)was.x);
+		path[j * 4 + 1] = (float)((double)q.y - (double)was.y);
+		path[j * 4 + 2] = (float)((double)q.z - (double)was.z);
+		path[j * 4 + 3] = 1.0f;
+	}
+	it->from = was;
+	it->step = Vector3();
+	it->path.swap(path);
+	it->t_from = t_start;
+	it->t_to = t_start + ticks;
+	it->renew = it->t_to;
+	renewing.set(it, true);
+	it->glide_end = it->t_to;
+	side_glides++;
+	_mark(it);
 }
 
 // ---------------------------------------------------------------- records of motion
 
 void BeltDrawNative::_plan(Item *it) {
+	it->ease_end = -1.0;
 	Vector4 p0 = _point(it->lane, (double)it->pos);
 	it->from = Vector3(p0.x, p0.y, p0.z);
 	it->t_from = (double)it->t0;
@@ -1477,9 +2016,10 @@ void BeltDrawNative::_plan(Item *it) {
 	}
 	if (!it->hidden && it->run >= it->reach && _straight_kind(it->lane)) {
 		Vector2 dir = _dir(it->lane);
-		double d = (double)it->reach / 256.0;
+		i64 glide = _split_glide(it, it->reach);
+		double d = (double)(it->reach + glide) / 256.0;
 		it->step = Vector3((float)((double)dir.x * d), 0.0f, (float)((double)dir.y * d));
-		it->t_to = it->t_from + (double)it->reach / (double)it->v;
+		it->t_to = it->t_from + (double)(it->reach + glide) / (double)it->v;
 		return;
 	}
 	int kind = lf != lanes.end() ? lf->second.m[0] : OTHER;
@@ -1510,7 +2050,9 @@ void BeltDrawNative::_plan(Item *it) {
 	}
 	it->t_to = it->t_from + (double)d / (double)it->v;
 	if (kind == CURVE && !it->hidden) {
-		int n = (int)std::ceil((double)d / (SPACING * 256.0));
+		auto ca = arcs.find(it->lane);
+		double spacing = (ca != arcs.end() && ca->second.prof.on) ? CURVE_SPACING : SPACING;
+		int n = (int)std::ceil((double)d / (spacing * 256.0));
 		n = std::max(1, std::min(n, MAX_POINTS - 1));
 		it->path.assign((size_t)(n + 1) * 4, 0.0f);
 		for (int j = 0; j <= n; j++) {
@@ -1523,13 +2065,34 @@ void BeltDrawNative::_plan(Item *it) {
 		it->step = Vector3();
 	} else {
 		Vector2 dir = _dir(it->lane);
-		double dd = (double)d / 256.0;
+		i64 glide = d >= it->reach ? _split_glide(it, d) : 0;
+		double dd = (double)(d + glide) / 256.0;
 		it->step = Vector3((float)((double)dir.x * dd), 0.0f, (float)((double)dir.y * dd));
+		it->t_to += (double)glide / (double)it->v;
 	}
 	if (d < it->reach) {
 		it->renew = it->t_to;
 		renewing.set(it, true);
 	}
+}
+
+// (split_glide) How far past a splitter input's exit an item whose motion ends there goes on: a tick's travel. The
+// simulation sends its crossing into an output on the tick it happens, at 77 less what was left of its step (an item 3
+// short moving 8 lands at 72: docs/BELT-RULES.md section 6), so the input's record ended at the exit up to a tick before
+// that change began: each item stood at the splitter's middle for most of a tick and then jumped ahead (in the owner's
+// test setup, every item through a splitter). Its half's output goes on straight ahead from there (input position 0 is
+// output position 77), so the item glides on into it until the change's record takes over; one crossing to the other
+// half jumps across from there, as before. 0: not a splitter input, not ending at its exit, or off
+// (--belt-draw-split-glide=off).
+i64 BeltDrawNative::_split_glide(const Item *it, i64 d) const {
+	if (!split_glide || it->v <= 0 || d != it->pos) {
+		return 0;
+	}
+	auto lf = lanes.find(it->lane);
+	if (lf == lanes.end() || lf->second.m[0] != SPLIT_IN) {
+		return 0;
+	}
+	return it->v;
 }
 
 void BeltDrawNative::_plan_path(Item *it, i64 dist) {
@@ -1623,17 +2186,50 @@ void BeltDrawNative::_renew() {
 
 void BeltDrawNative::_keep_or_drop() {
 	held_chunks.clear();
+	kept_chunks.clear();
 	if (kept.size() == 0) {
 		return;
 	}
+	std::unordered_set<i64> live_lanes;
+	if (walk_handover && far_hold && !fresh_lanes.empty()) {
+		for (Item *other : items.val_list()) {
+			if (!kept.has(other) && !other->vkeep && (!other->parked || other->lat) && other->lane != 0) {
+				live_lanes.insert(other->lane);
+			}
+		}
+	}
 	for (Item *it : kept.key_list()) {
 		Vector2i c = *kept.get(it);
+		i64 ck = _chunk_key(c.x, c.y);
 		it->kept++;
-		if (it->kept > KEEP_UPDATES || !far_given || far_built.count(_chunk_key(c.x, c.y))) {
+		bool go;
+		if (far_hold) {
+			// (belt_items.gd Job._keep_or_drop / hold_drop) a far icon on its belt's tile, its spot back in the
+			// square, far icons off, or kept KEEP_HOLD_MSEC.
+			bool built = far_built.count(ck) > 0;
+			bool icon = built && far_tiles_known.count(ck) && far_tiles.count(_chunk_key((int)std::floor((double)it->from.x), (int)std::floor((double)it->from.z)));
+			Vector3 sq = square;
+			bool inside = sq.z >= 0.0f && std::fabs((double)it->from.x - (double)sq.x) <= (double)sq.z && std::fabs((double)it->from.z - (double)sq.y) <= (double)sq.z;
+			if (walk_handover && inside && snapped_lanes.count(it->lane) == 0
+					&& fresh_lanes.count(it->lane) > 0 && live_lanes.count(it->lane) == 0) {
+				inside = false;
+			}
+			go = !far_given || icon || inside || now_msec - it->kept_at > KEEP_HOLD_MSEC;
+			if (!go) {
+				kept_chunks.insert(ck);
+				if (!built) {
+					held_chunks.insert(ck);
+				}
+			}
+		} else {
+			go = it->kept > KEEP_UPDATES || !far_given || far_built.count(ck);
+			if (!go) {
+				held_chunks.insert(ck);
+			}
+		}
+		if (go) {
 			kept.erase(it);
 			_remove(it->uid);
-		} else {
-			held_chunks.insert(_chunk_key(c.x, c.y));
 		}
 	}
 }
@@ -1654,6 +2250,7 @@ void BeltDrawNative::_remove(i64 uid) {
 	_free_path(it);
 	renewing.erase(it);
 	kept.erase(it);
+	vkept.erase(it);
 	lat_items.erase(it);
 	// (GDScript's Item lives on while anything refers to it; here only `dirty` can, and _write lets it go.)
 	if (it->dirty) {
@@ -1725,6 +2322,36 @@ void BeltDrawNative::_set_unpark_key(Item *it, const Vector3 &pos) {
 	}
 }
 
+// (band_sweep, belt_items.gd Job._sweep_bands) A slice of the items: a model whose distance band is no longer
+// where it is drawn now takes the band's kind; icons (past Items in 3D's cap) and parked items are left as they are.
+void BeltDrawNative::_sweep_bands() {
+	if (band_i >= band_list.size()) {
+		band_list = items.key_list();
+		band_i = 0;
+	}
+	size_t total = band_list.size();
+	size_t n = std::min(total - band_i, std::max(BAND_SWEEP_MIN, (total + BAND_SWEEP_JOBS - 1) / BAND_SWEEP_JOBS));
+	for (size_t j = 0; j < n; j++) {
+		Item **pp = items.get(band_list[band_i + j]);
+		if (pp == nullptr || *pp == nullptr) {
+			continue;
+		}
+		Item *it = *pp;
+		if (it->parked || it->key < 0) {
+			continue;
+		}
+		i64 dk = _desired_3d_key(it, _at(it, fold_tick), BeltLatticeNative::band_of(it->key));
+		if (dk != it->key) {
+			_rekey(it, dk);
+		}
+	}
+	band_i += n;
+	if (band_i >= total) {
+		band_list.clear();
+		band_i = 0;
+	}
+}
+
 i64 BeltDrawNative::_desired_3d_key(const Item *it, const Vector3 &pos, int cur_band) const {
 	i64 mk = _model_key(it);
 	if (!lod_split) {
@@ -1780,7 +2407,7 @@ void BeltDrawNative::_cap_models() {
 				}
 				continue;
 			}
-			i64 dk = _desired_3d_key(it, it->from, it->key >= 0 ? BeltLatticeNative::band_of(it->key) : -1);
+			i64 dk = _desired_3d_key(it, band_sweep ? _at(it, fold_tick) : it->from, it->key >= 0 ? BeltLatticeNative::band_of(it->key) : -1);
 			if (it->key != dk) {
 				_rekey(it, dk);
 			}
@@ -1810,22 +2437,23 @@ void BeltDrawNative::_cap_models() {
 			continue;
 		}
 		bool was_3d = it->key >= 0;
+		Vector3 at = band_sweep ? _at(it, fold_tick) : it->from;  // (where it is now: a straight run's record starts far back)
 		float d;
 		if (cam_led) {
 			double margin = CAM_MARGIN + (was_3d ? CAP_SLACK : 0.0);
-			d = cam_pos.distance_squared_to(it->from);
+			d = cam_pos.distance_squared_to(at);
 			for (const Plane &pl : cam_planes) {
-				if ((double)pl.distance_to(it->from) > margin) {
+				if ((double)pl.distance_to(at) > margin) {
 					d = INFINITY;
 					break;
 				}
 			}
 		} else {
-			d = c.distance_squared_to(Vector2(it->from.x, it->from.z));
+			d = c.distance_squared_to(Vector2(at.x, at.z));
 		}
 		if (lat_cap_near && lat.count(it->lane)) {
 			bool want_lat = std::isfinite(d) && (double)d <= (was_3d ? lat_keep : lat_limit_d2);
-			i64 target_lat = want_lat ? _desired_3d_key(it, it->from, was_3d ? BeltLatticeNative::band_of(it->key) : -1) : (-it->item_id - 1);
+			i64 target_lat = want_lat ? _desired_3d_key(it, at, was_3d ? BeltLatticeNative::band_of(it->key) : -1) : (-it->item_id - 1);
 			if (it->key != target_lat) {
 				_rekey(it, target_lat);
 			}
@@ -1839,10 +2467,20 @@ void BeltDrawNative::_cap_models() {
 			order.push_back(d);
 		}
 	}
-	std::sort(order.begin(), order.end());
-	if (order != sim_cap_d2) {
-		sim_cap_d2 = order;
-		sim_d2_dirty = true;
+	if (cap_fast && lat.empty()) {
+		if (sim_cap > 0 && (int)order.size() > sim_cap) {
+			std::nth_element(order.begin(), order.begin() + (sim_cap - 1), order.end());
+		}
+		if (!sim_cap_d2.empty()) {
+			sim_cap_d2.clear();
+			sim_d2_dirty = true;
+		}
+	} else {
+		std::sort(order.begin(), order.end());
+		if (order != sim_cap_d2) {
+			sim_cap_d2 = order;
+			sim_d2_dirty = true;
+		}
 	}
 	if (sel.empty()) {
 		return;
@@ -1860,7 +2498,7 @@ void BeltDrawNative::_cap_models() {
 		if (want) {
 			sim_3d++;
 		}
-		i64 target = want ? _desired_3d_key(it, it->from, was_3d ? BeltLatticeNative::band_of(it->key) : -1) : (-it->item_id - 1);
+		i64 target = want ? _desired_3d_key(it, band_sweep ? _at(it, fold_tick) : it->from, was_3d ? BeltLatticeNative::band_of(it->key) : -1) : (-it->item_id - 1);
 		if (it->key != target) {
 			_rekey(it, target);
 		}
@@ -1990,7 +2628,8 @@ void BeltDrawNative::_write() {
 		Kind *kind = *kinds.get(item_id);
 		i64 lk_id = BeltLatticeNative::look_key(item_id);
 		auto lk = known.find(lk_id);
-		if (full) {
+		bool relooked = relook.count(lk_id) > 0;
+		if (full || relooked) {
 			kind->known = false;
 		}
 		if (!kind->known && lk != known.end()) {
@@ -2043,7 +2682,7 @@ void BeltDrawNative::_write() {
 		}
 		kind->fresh.clear();
 		Vector3i told(kind->base, n, kind->cap);
-		if (full || told != kind->told) {
+		if (full || relooked || told != kind->told) {
 			kind->told = told;
 			Array w;
 			w.push_back(item_id);
@@ -2139,7 +2778,11 @@ void BeltDrawNative::_records(const std::vector<SlotRef> &batch, int writing) {
 			s = std::sin(a);
 		}
 		double code = 0.0;
-		if (it->hidden || (it->hide_at >= 0.0 && it->show_at >= 0.0 && it->hide_at <= it->show_at)) {
+		bool lat_stand_edge = (it->v == 0 && it->pos < 4 && lat.count(it->lane) > 0);
+		bool hide_before_show = (it->hide_at >= 0.0 && it->show_at >= 0.0 && it->hide_at <= it->show_at);
+		bool live_active = cut_guard && hide_before_show
+				&& (it->show_at <= fold_tick || (!it->vkeep && lanes.count(it->lane) > 0 && sim != nullptr && sim->has_uid(it->uid)));
+		if (it->hidden || lat_stand_edge || (hide_before_show && !live_active)) {
 			code = (double)HIDDEN;
 		} else if (!it->path.empty()) {
 			code = it->code;
@@ -2159,7 +2802,17 @@ void BeltDrawNative::_records(const std::vector<SlotRef> &batch, int writing) {
 		d[o + 12] = 0.0f;
 		d[o + 13] = 0.0f;
 		d[o + 14] = 0.0f;
-		d[o + 15] = it->hide_at >= 0.0 ? (float)(it->hide_at - base) : (it->show_at >= 0.0 ? (float)(base - it->show_at) : 0.0f);
+		double eff_hide = it->hide_at;
+		double eff_show = it->show_at;
+		if (cut_guard && !it->vkeep && lanes.count(it->lane) > 0 && sim != nullptr && sim->has_uid(it->uid)) {
+			if (eff_show >= 0.0 && eff_show <= fold_tick) {
+				eff_show = -1.0;
+			}
+			if (eff_hide >= 0.0 && (eff_hide <= fold_tick || (eff_show >= 0.0 && eff_hide <= eff_show))) {
+				eff_hide = -1.0;
+			}
+		}
+		d[o + 15] = eff_hide >= 0.0 ? (float)(eff_hide - base) : (eff_show >= 0.0 ? (float)(base - eff_show) : 0.0f);
 		records.mark(r / records.per_page);
 		if (dumping && e.k == 0) {
 			i64 ids[8] = { it->uid, it->item_id, it->count, it->lane, it->pos, it->t0, it->v, it->reach };
@@ -2223,6 +2876,13 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 	lead = (double)params.get("lead", 2.0);
 	now_msec = (i64)params.get("now_msec", 0);
 	full = (bool)params.get("full", false);
+	relook.clear();
+	if (params.has("relook")) {
+		PackedInt64Array rl = params["relook"];
+		for (i64 i = 0; i < rl.size(); i++) {
+			relook.insert(rl[i]);
+		}
+	}
 	model_cap = (int)params.get("model_cap", -1);
 	sim_cap = (int)params.get("sim_cap", model_cap);
 	lat_cap_near = (bool)params.get("lat_cap_near", false);
@@ -2239,9 +2899,12 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 	coalesce = (bool)params.get("coalesce", true);
 	early = (bool)params.get("early", true);
 	early_stop = (bool)params.get("early_stop", true);
+	drop_square = (bool)params.get("drop_square", true);
+	hide_clear = (bool)params.get("hide_clear", true);
 	view_cull = (bool)params.get("view_cull", true);
 	tight_cull = (bool)params.get("tight_cull", true);
 	lead_on = (bool)params.get("lead_on", true);
+	split_glide = (bool)params.get("split_glide", true);
 	gone_order = (bool)params.get("gone_order", true);
 	pile_one = (bool)params.get("pile_one", true);
 	dump_parks = (bool)params.get("dump_parks", true);
@@ -2260,8 +2923,55 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 	turn_id = (bool)params.get("turn_id", false);
 	ask_mode = (int)params.get("ask", 0);
 	ask_near = (bool)params.get("ask_near", true);
+	lat_no_bre = (bool)params.get("lat_no_bre", true);
+	anti_blink = (bool)params.get("anti_blink", true);
+	if (params.has("ask_starving_splitters")) {
+		ask_starving_splitters = (bool)params["ask_starving_splitters"];
+	}
+	if (params.has("sim_no_bre")) {
+		sim_no_bre = (bool)params["sim_no_bre"];
+	}
+	if (params.has("cap_fast")) {
+		cap_fast = (bool)params["cap_fast"];
+	}
+	sim_packed_param.clear();
+	if (sim_no_bre && params.has("sim_packed_lanes")) {
+		PackedInt64Array sp = params["sim_packed_lanes"];
+		for (int64_t j = 0; j < sp.size(); j++) {
+			sim_packed_param.insert(sp[j]);
+		}
+	}
+	if (params.has("cut_guard")) {
+		cut_guard = (bool)params["cut_guard"];
+	}
 	removed_now = (bool)params.get("removed_now", true);
+	set_walk_handover((bool)params.get("walk_handover", walk_handover));
+	std::vector<i64> loaded_param;
+	if (walk_handover && params.has("loaded_lanes")) {
+		PackedInt64Array ll = params["loaded_lanes"];
+		loaded_param.reserve((size_t)ll.size());
+		for (int64_t j = 0; j < ll.size(); j++) {
+			i64 lk = ll[j];
+			fresh_lanes.insert(lk);
+			loaded_param.push_back(lk);
+		}
+	}
 	drop_glide = (bool)params.get("drop_glide", true);
+	side_glide = (bool)params.get("side_glide", true);
+	side_glide_quick = (bool)params.get("side_glide_quick", false);
+	side_glide_len = clampd((double)params.get("side_glide_len", 3.0), 0.5, 8.0);
+	ease_on = (bool)params.get("verify_ease", false);
+	ease_rate = clampd((double)params.get("ease_rate", 2.0), 0.25, 8.0);
+	ease_max = clampd((double)params.get("ease_max", 384.0), 0.0, 4096.0);
+	keep_on = (bool)params.get("verify_keep", false);
+	keep_ticks = (int)clampd((double)params.get("keep_ticks", 12), 0.0, 600.0);
+	if (!keep_on && vkept.size() > 0) {
+		for (Item *it : vkept.key_list()) {
+			vkept.erase(it);
+			it->vkeep = false;
+			_remove(it->uid);
+		}
+	}
 	drop_handoffs.clear();
 	if (drop_glide && params.has("drop_handoff_uid") && params.has("drop_handoff_tick")) {
 		PackedInt64Array dhu = params["drop_handoff_uid"];
@@ -2316,6 +3026,22 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 			}
 		}
 	}
+	far_hold = (bool)params.get("far_hold", false);
+	band_sweep = (bool)params.get("band_sweep", false);
+	far_tiles.clear();
+	far_tiles_known.clear();
+	if (far_hold) {
+		Dictionary ft = params.get("far_tiles", Dictionary());
+		Array fk = ft.keys();
+		for (int i = 0; i < fk.size(); i++) {
+			Vector2i c = fk[i];
+			far_tiles_known.insert(_chunk_key(c.x, c.y));
+			PackedInt64Array tl = ft[fk[i]];
+			for (int j = 0; j < tl.size(); j++) {
+				far_tiles.insert(tl[j]);
+			}
+		}
+	}
 	if (params.has("far_built")) {
 		far_built.clear();
 		Variant fb = params["far_built"];
@@ -2333,6 +3059,7 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 	unknown = Array();
 	records_written = changes = coalesced = early_n = early_stop_n = renewed = gone_n = parked = unparked = 0;
 	early_tries = ask_view = ask_lat = ask_out = ask_held = lat_parks = lat_unparks = drained = 0;
+	ask_far = ask_far_held = 0;
 	resend.clear();
 	paths = Ref<Image>();
 	dump_ids.clear();
@@ -2349,6 +3076,26 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 	PackedInt64Array lat_del = params.get("lat_del", PackedInt64Array());
 	_relattice(lat_add, lat_del, graph_now);
 	_apply_changes(ch);
+	for (i64 lk : loaded_param) {
+		snapped_lanes.insert(lk);
+		fresh_lanes.erase(lk);
+	}
+	for (i64 lk : ch_applied_lanes) {
+		snapped_lanes.insert(lk);
+		fresh_lanes.erase(lk);
+	}
+	if (walk_handover && sim != nullptr && !fresh_lanes.empty()) {
+		std::vector<i64> done_sim;
+		for (i64 lk : fresh_lanes) {
+			if (sim->has_snapshot(lk)) {
+				done_sim.push_back(lk);
+			}
+		}
+		for (i64 lk : done_sim) {
+			snapped_lanes.insert(lk);
+			fresh_lanes.erase(lk);
+		}
+	}
 	_brm_cleanup();
 	// (--inserter-handoff) belt_items.gd Job._hands: an item a take still to come was guessed to take (peek)
 	// and a taken item's record hide on the take's tick; a guess the take didn't make is shown again.
@@ -2391,6 +3138,9 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 			Item **pit = items.get(hu[j]);
 			if (pit != nullptr && (*pit)->hide_at < 0.0) {
 				(*pit)->hide_at = (double)ht[j];
+				_mark(*pit);
+			} else if (pit != nullptr && (*pit)->vkeep && (double)ht[j] < (*pit)->hide_at) {
+				(*pit)->hide_at = (double)ht[j];  // (--belt-verify-keep: a hand took it: gone as it closes)
 				_mark(*pit);
 			}
 		}
@@ -2442,6 +3192,7 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 	_renew();
 	i64 tk = now_us();
 	_keep_or_drop();
+	_vkeep_sweep();
 	i64 cap_us = 0;
 	bool d1_changed = !(lod_d1 == capped_d1 || (!std::isfinite(lod_d1) && !std::isfinite(capped_d1)));
 	bool d2_changed = !(lod_d2 == capped_d2 || (!std::isfinite(lod_d2) && !std::isfinite(capped_d2)));
@@ -2467,6 +3218,9 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 		cap_us = now_us() - tc;
 	}
 	cap_jobs++;
+	if (band_sweep && lod_split && model_cap != 0) {
+		_sweep_bands();
+	}
 	i64 tw = now_us();
 	_write();
 	i64 te = now_us();
@@ -2550,6 +3304,11 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 	res["resend"] = to_packed<PackedInt64Array>(resend);
 	res["positions"] = positions;
 	res["held_chunks"] = hc;
+	Dictionary kc;
+	for (i64 k : kept_chunks) {
+		kc[Vector2i((int32_t)(k >> 32), (int32_t)(k & 0xffffffff))] = true;
+	}
+	res["kept_chunks"] = kc;
 	res["count"] = (i64)items.size();
 	res["kept"] = (i64)kept.size();
 	res["later"] = later_n;
@@ -2562,6 +3321,10 @@ Dictionary BeltDrawNative::run_job(const Dictionary &ch, const Dictionary &param
 	res["ask_lat"] = ask_lat;
 	res["ask_out"] = ask_out;
 	res["ask_held"] = ask_held;
+	if (sim != nullptr && sim->window_on()) {
+		res["ask_far"] = ask_far;  // (W5b; only while the draw window is on: the result as before otherwise)
+		res["ask_far_held"] = ask_far_held;
+	}
 	res["lat_parks"] = lat_parks;
 	res["lat_unparks"] = lat_unparks;
 	res["lat_lanes"] = (i64)lat.size();
@@ -2659,6 +3422,13 @@ Dictionary BeltDrawNative::stats() const {
 	d["later"] = later_n;
 	d["kept"] = (i64)kept.size();
 	d["lat_items"] = (i64)lat_items.size();
+	d["eases"] = eases;
+	d["ease_snaps"] = ease_snaps;
+	d["ease_holds"] = ease_holds;
+	d["keeps"] = keeps;
+	d["keeps_back"] = keeps_back;
+	d["keeps_expired"] = keeps_expired;
+	d["vkept"] = (i64)vkept.size();
 	return d;
 }
 
@@ -2697,12 +3467,32 @@ void BeltDrawNative::_gauges() {
 
 void BeltDrawNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_sim", "sim"), &BeltDrawNative::set_sim);
+	ClassDB::bind_method(D_METHOD("set_item_max_yaw", "yaw"), &BeltDrawNative::set_item_max_yaw);
 	ClassDB::bind_method(D_METHOD("set_small_pages", "on"), &BeltDrawNative::set_small_pages);
+	ClassDB::bind_method(D_METHOD("set_curve_blend", "blend"), &BeltDrawNative::set_curve_blend);
+	ClassDB::bind_method(D_METHOD("get_curve_blend"), &BeltDrawNative::get_curve_blend);
+	ClassDB::bind_method(D_METHOD("set_ask_starving_splitters", "on"), &BeltDrawNative::set_ask_starving_splitters);
+	ClassDB::bind_method(D_METHOD("get_ask_starving_splitters"), &BeltDrawNative::get_ask_starving_splitters);
+	ClassDB::bind_method(D_METHOD("set_sim_no_bre", "on"), &BeltDrawNative::set_sim_no_bre);
+	ClassDB::bind_method(D_METHOD("get_sim_no_bre"), &BeltDrawNative::get_sim_no_bre);
+	ClassDB::bind_method(D_METHOD("set_cap_fast", "on"), &BeltDrawNative::set_cap_fast);
+	ClassDB::bind_method(D_METHOD("get_cap_fast"), &BeltDrawNative::get_cap_fast);
+	ClassDB::bind_method(D_METHOD("set_cut_guard", "on"), &BeltDrawNative::set_cut_guard);
+	ClassDB::bind_method(D_METHOD("get_cut_guard"), &BeltDrawNative::get_cut_guard);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ask_starving_splitters"), "set_ask_starving_splitters", "get_ask_starving_splitters");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "sim_no_bre"), "set_sim_no_bre", "get_sim_no_bre");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "cap_fast"), "set_cap_fast", "get_cap_fast");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "cut_guard"), "set_cut_guard", "get_cut_guard");
+	ClassDB::bind_method(D_METHOD("set_walk_handover", "v"), &BeltDrawNative::set_walk_handover);
+	ClassDB::bind_method(D_METHOD("get_walk_handover"), &BeltDrawNative::get_walk_handover);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "walk_handover"), "set_walk_handover", "get_walk_handover");
+	ClassDB::bind_method(D_METHOD("lane_point", "key", "pos"), &BeltDrawNative::lane_point);
 	ClassDB::bind_method(D_METHOD("set_lane", "key", "meta"), &BeltDrawNative::set_lane);
 	ClassDB::bind_method(D_METHOD("drop_lane", "key"), &BeltDrawNative::drop_lane);
 	ClassDB::bind_method(D_METHOD("run_job", "changes", "params"), &BeltDrawNative::run_job);
 	ClassDB::bind_method(D_METHOD("drawn", "key", "t"), &BeltDrawNative::drawn);
 	ClassDB::bind_method(D_METHOD("has_item", "uid"), &BeltDrawNative::has_item);
+	ClassDB::bind_method(D_METHOD("has_relook"), &BeltDrawNative::has_relook);
 	ClassDB::bind_method(D_METHOD("key_of", "uid"), &BeltDrawNative::key_of);
 	ClassDB::bind_method(D_METHOD("hide_of", "uid"), &BeltDrawNative::hide_of);
 	ClassDB::bind_method(D_METHOD("show_of", "uid"), &BeltDrawNative::show_of);

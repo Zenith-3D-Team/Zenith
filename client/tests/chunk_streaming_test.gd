@@ -6,6 +6,7 @@ extends Node
 
 const TestEnv := preload("res://tests/test_env.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
 const ChunkView := preload("res://scripts/world/chunk_view.gd")
@@ -59,6 +60,7 @@ func _run() -> void:
 	await _test_dh_handoff()
 	await _test_moving_stutter_fixes()
 	await _test_unload_fast()
+	await _test_terrain_finish_predict()
 
 	Bridge.capture = cap_was
 	TestEnv.clean()
@@ -1179,7 +1181,7 @@ func _test_far_chunks_freed_queue_safety() -> void:
 	var merges_ok: bool = fc._waiting.is_empty() and live_fresh.far.phase == FarChunks.MERGING and live_wait.far.phase == FarChunks.MERGING
 
 	for m_entry: Array in fc._merging:
-		WorkerThreadPool.wait_for_task_completion(int(m_entry[0]))
+		FarChunks._task_finish(int(m_entry[0]))  # (the job pool's or WorkerThreadPool's, --far-gather)
 	fc._merging.clear()
 
 	check(collected_ok and merges_ok,
@@ -1988,4 +1990,52 @@ func _test_unload_fast() -> void:
 	BehindCull.unload_fast = fast_was
 	BehindCull.slice_hide = slice_was
 	Bridge.square_subs = subs_was
+	await get_tree().process_frame
+
+
+## Finished terrain meshes are put in only while the next one's typical cost fits the slice (--terrain-finish-predict,
+## perf/stream-a; FrameBudget.item_est as lod_install): with a mesh "costing" 10 s, one a frame; off, as many as the
+## clock allows (both here, the slice being far from over).
+func _test_terrain_finish_predict() -> void:
+	var w := _make_world(1)
+	var cs: Array = [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1)]
+	for c: Vector2i in cs:
+		w._spawn_chunk(c, [])
+		w.handle({"t": "chunk", "cx": c.x, "cy": c.y, "rs": 1, "rv": 1, "n": 0, "parts": 1, "tiles": [0, 1024]})
+	w._start_terrain_jobs()
+	# (Not waited for here: a task waited for is gone from the pool, and _finish_terrain_jobs asks JobPool.task_done.)
+	var deadline := Time.get_ticks_msec() + 10000
+	var all_done := false
+	while not all_done and Time.get_ticks_msec() < deadline:
+		all_done = true
+		for e: Array in w._terrain_jobs.values():
+			if not JobPool.task_done(int(e[0]), "terrain"):
+				all_done = false
+		if not all_done:
+			OS.delay_msec(5)
+	var started := w._terrain_jobs.size()
+	check(all_done, "the terrain jobs finished on their workers")
+	check(started == cs.size(), "every chunk's terrain job started and finished (%d of %d)" % [started, cs.size()])
+	var predict_was := FrameBudget.predict
+	var switch_was := WorldMirror.terrain_finish_predict
+	var no_dead_was := FrameBudget.test_no_deadline
+	FrameBudget.predict = true
+	WorldMirror.terrain_finish_predict = true
+	FrameBudget.reset()
+	FrameBudget.test_no_deadline = true
+	FrameBudget.test_other_usec = 3000
+	FrameBudget._item_ema["terrain"] = 10000000.0
+	w._finish_terrain_jobs()
+	check(w._terrain_jobs.size() == started - 1, "predicting: one mesh put in a frame while a mesh is dear (%d left of %d)" % [w._terrain_jobs.size(), started])
+	WorldMirror.terrain_finish_predict = false
+	FrameBudget.reset()
+	FrameBudget.test_other_usec = 3000
+	w._finish_terrain_jobs()
+	check(w._terrain_jobs.is_empty(), "--terrain-finish-predict=off: the rest put in within the clock's slice (%d left)" % w._terrain_jobs.size())
+	FrameBudget._item_ema.erase("terrain")
+	FrameBudget.test_other_usec = -1
+	FrameBudget.test_no_deadline = no_dead_was
+	FrameBudget.predict = predict_was
+	WorldMirror.terrain_finish_predict = switch_was
+	w.queue_free()
 	await get_tree().process_frame

@@ -1,6 +1,6 @@
 # Writing add-ons for Zenith
 
-An add-on is a GDScript program running inside Zenith that extends the camera, visuals, UI, weather, terrain, or sound via the versioned add-on API (**API `1.95`**).
+An add-on is a GDScript program running inside Zenith that extends the camera, visuals, UI, weather, terrain, or sound via the versioned add-on API (**API `1.96`**).
 
 > **Contents:** [Architecture](#architecture) · [Installing](#installing-an-add-on) · [Folder & dependencies](#the-folder) · [Entry script](#the-entry-script) · [The API](#the-api) · [Factorio mod link (`api.game`)](#messages-to-your-factorio-mod) · [Testing & errors](#testing)
 
@@ -10,13 +10,13 @@ An add-on is a GDScript program running inside Zenith that extends the camera, v
 flowchart LR
     PKG["Add-on folder or .zip<br/>addon.json + main.gd + scripts/"] --> LOADER["AddonLoader<br/>version/dependency order"]
     LOADER --> HOST["AddonHost<br/>permission toggle & lifecycle"]
-    HOST --> API["API 1.95 Modules<br/>camera, keys, world, character,<br/>view, ui, settings, terrain, shaders,<br/>sound, weather, creatures, updates, storage"]
+    HOST --> API["API 1.96 Modules<br/>camera, keys, world, character,<br/>view, ui, settings, terrain, shaders,<br/>sound, weather, creatures, jobs, updates, storage"]
     HOST <-- "api.game (best-effort 4 KB ext)" --> MOD["Optional Companion Factorio Mod<br/>remote.call('zenith', ...)"]
 ```
 
 - **Security model:** Add-ons execute normal GDScript with your OS user permissions (files, processes, network). New third-party add-ons always start **off** until explicitly enabled in the **Add-ons** menu. Model/icon/tile packs are pure asset data and cannot execute code.
-- **Simulation separation:** Add-ons cannot mutate Factorio's world directly. Gameplay changes must pair your add-on with a Factorio mod and exchange messages through `api.game` (see [`addons-src/sprint/`](../addons-src/sprint) and the `4` in-repo examples under `addons-src/`: `cinematic-shaders`, `immersive-weather`, `immersive-enemies`, `sprint`).
-- **Worked camera/recording reference:** [Zenith-Cinematic-Camera](https://github.com/unjustodin/Zenith-Cinematic-Camera) demonstrates free camera, paths, and async `SubViewport` recording (`UPDATE_ONCE` + `RenderingDevice.texture_get_data_async` + worker AVI encoding).
+- **Simulation separation:** Add-ons cannot mutate Factorio's world directly. Gameplay changes must pair your add-on with a Factorio mod and exchange messages through `api.game` (see [Zenith-Sprint](https://github.com/Zenith-3D-Team/Zenith-Sprint), a worked add-on and mod pair, and the other add-ons in [Zenith's own add-ons](#zeniths-own-add-ons)).
+- **Worked camera/recording reference:** [Zenith-Cinematic-Camera](https://github.com/Zenith-3D-Team/Zenith-Cinematic-Camera) demonstrates free camera, paths, and async `SubViewport` recording (`UPDATE_ONCE` + `RenderingDevice.texture_get_data_async` + worker AVI encoding).
 
 ## Installing an add-on
 
@@ -30,6 +30,45 @@ Place an add-on folder (containing `addon.json`) or an uncompressed/compressed `
 
 - **Precedence & state:** Duplicate `id`s resolve to highest semantic version (`--addons` always wins, then folders beat zips on ties). New add-ons start off (`--addons-default=on` starts them enabled); bundled defaults are seeded once by `addons/bundled.json` (releases ship **Cinematic camera**, **Cinematic shaders**, **Immersive Weather**, **Immersive Enemies** and **Terrain Elevation**, all on).
 - **In-game UI:** Manage switches, per-add-on settings (`api.settings`), custom controls (`api.ui.set_options`), and rebindable keys under **Add-ons** (main menu / Esc menu) and **Settings → Controls**.
+
+## Zenith's own add-ons
+
+Each of Zenith's add-ons is its own public GPL-3.0 repo in the
+[Zenith-3D-Team](https://github.com/Zenith-3D-Team) organization; none is kept in this repo any more.
+A download carries the ones in `tools/release/package.py`'s `BUNDLED`, each fetched from its pinned
+release tag (the release's zip asset) and switched on as listed there; `OTHER_ADDONS` names the rest.
+
+| Repo | Add-on id | Pinned | In downloads |
+|---|---|---|---|
+| [Zenith-Cinematic-Shaders](https://github.com/Zenith-3D-Team/Zenith-Cinematic-Shaders) | `cinematic-shaders` | `v0.6.3` | on |
+| [Zenith-Immersive-Enemies](https://github.com/Zenith-3D-Team/Zenith-Immersive-Enemies) | `immersive-enemies` | `v0.1.3` | on |
+| [Zenith-Immersive-Weather](https://github.com/Zenith-3D-Team/Zenith-Immersive-Weather) | `immersive-weather` | `v0.3.5` | on (its sounds CC BY 4.0, credited in its repo) |
+| [Zenith-Cinematic-Camera](https://github.com/Zenith-3D-Team/Zenith-Cinematic-Camera) | `cinematic-camera` | `v0.3.3` | on |
+| [Terrain-Elevation](https://github.com/Zenith-3D-Team/Terrain-Elevation) | `terrain-elevation` | `v0.1.13` | on |
+| [Zenith-Sprint](https://github.com/Zenith-3D-Team/Zenith-Sprint) | `sprint` (+ Factorio mod `zenith-sprint`) | `v0.1.0` | no |
+| [Zenith-Cozy-Shaders](https://github.com/Zenith-3D-Team/Zenith-Cozy-Shaders), [Zenith-Cell-Shaded-Shaders](https://github.com/Zenith-3D-Team/Zenith-Cell-Shaded-Shaders), [Zenith-Grim-Industrial](https://github.com/Zenith-3D-Team/Zenith-Grim-Industrial) | `cozy-shaders`, `cell-shaded-shaders`, `grim-industrial` | `v0.7.0`, `v0.1.0`, `v0.1.0` | not yet |
+
+The id is the repo's name in lower case without `Zenith-`.
+
+- **Working on one:** clone its repo beside this checkout (`<parent>/Zenith-Cinematic-Shaders`, next to
+  `<parent>/<this repo>`) and edit it there; run Zenith with it by `--addons=<the clone>`. Release it from
+  its own repo (bump `addon.json`'s version, tag `v<version>`, the release's asset `<id>_<version>.zip`),
+  then bump its tag in `BUNDLED`. `python tools/release/package.py --addons-dry-run` lists what a download
+  would carry (ids and versions read from the clones at the pinned tags; nothing downloaded).
+- **The old way, a local folder:** `package.py --addon <folder>[:off]` bundles a folder (a clone with
+  changes not released yet, a work in progress) instead of the pinned release; a work in progress kept in
+  a checkout's `addons-src/<id>/` runs with `--addons=` and is the tests' last place to look.
+- **Tests and measured runs** find each add-on (first hit wins): `ZENITH_ADDON_DIRS` (folders, `;` apart on
+  Windows: an add-on folder, or a folder of `<id>/` folders), `art-src/test-profile.json`'s `"addons"`
+  `{id: folder}` in the main checkout (git-ignored), the clone beside the main checkout, then
+  `addons-src/<id>` (`tools/test_profile.py`, `client/tests/addon_sources.gd`;
+  `python tools/test_profile.py --addon-dir <id>` prints the one found). A test whose add-on is missing
+  prints `SKIP: add-on <id> not found ...` and skips that part.
+- **CI** has no clones: `python tools/fetch_addons.py <dir> [--also sprint]` fetches the pinned release zips
+  into `<dir>/<id>/` and prints `ZENITH_ADDON_DIRS=<dir>` (`.github/workflows/tests.yml` does so before the
+  Godot tests); with `ZENITH_REQUIRE_ADDONS=1` a missing add-on fails
+  its test instead of skipping, and `ZENITH_ADDON_ONLY_ENV=1` looks in `ZENITH_ADDON_DIRS` alone (a run as
+  CI sees it).
 
 ## The folder
 
@@ -51,7 +90,7 @@ Zip `my-addon/` (`my-addon_<version>.zip`) containing `addon.json`, `main.gd`, a
 |---|---|
 | `id` | Lowercase `a-z`, `0-9`, `-`, `_` (`:` forbidden). Keys actions, `api.storage` folder, and node names. |
 | `name`, `version`, `description`, `author` | Displayed in the Add-ons menu, Mods window, and Settings → Controls. |
-| `api` | Minimum required API level (`1`, `1.1`..`1.9`, or `1.91`..`1.95`; note numeric levels: `1.91` follows `1.9`). Zenith refuses add-ons requiring a newer level. |
+| `api` | Minimum required API level (`1`, `1.1`..`1.9`, or `1.91`..`1.97`; note numeric levels: `1.91` follows `1.9`). Zenith refuses add-ons requiring a newer level. |
 | `entry` | Path to the entry `.gd` script inside the add-on folder. |
 | `dependencies` | *(1.7)* Optional array of required/optional/incompatible add-ons and `mod:<name>` Factorio mods. |
 
@@ -249,6 +288,7 @@ returns copies.
 | `holding_chunks()`, `held_chunks()` *(1.6)* | Chunks are held now (by any add-on); how many are held past the view |
 | `daytime()`, `darkness()` | The time of day as drawn (0 noon, 0.5 midnight) and how dark it is (0 to 0.85) |
 | `planet()`, `on_platform()` | The planet shown, and whether it's a space platform |
+| `pollution_at(point)` | Bilinear chunk pollution at a `Vector2` point in tiles: `{raw, dying, smog, aloft}` (normalized 0–1 levels; all 0 on platforms) |
 
 A chunk can hold thousands of entities: spread big searches over several frames.
 
@@ -499,7 +539,7 @@ api.settings.changed.connect(func(id, v): if id == "distance": distance = v)
 Heights under the flat Factorio world, drawn only. Factorio stays flat; Zenith lifts everything it
 draws by the height under it (the ground, every model, belts and their items, ghosts, wires,
 icons, effects), and the mouse's ground point and the camera follow. The
-[Terrain Elevation](https://github.com/unjustodin/Terrain-Elevation) add-on is the example.
+[Terrain Elevation](https://github.com/Zenith-3D-Team/Terrain-Elevation) add-on is the example.
 
 | | |
 |---|---|
@@ -522,7 +562,7 @@ colour lookup for each planet and time of day) and *Classic Zenith*. An add-on a
 the player picks it in Settings → Graphics → Look. A **pass** is a full-screen spatial shader that
 reads the solid scene and draws over it; a look can carry its own, and `add_pass` shows one over
 whichever look is on. Drawn only: nothing here changes the game. The
-[Cinematic shaders](../addons-src/cinematic-shaders) add-on is the example.
+[Cinematic shaders](https://github.com/Zenith-3D-Team/Zenith-Cinematic-Shaders) add-on is the example.
 
 | | |
 |---|---|
@@ -562,6 +602,7 @@ Everything goes when the add-on is switched off. A look is a Dictionary; every k
 | `environment` | `{Environment property: value}` while the look is on: `glow_*`, `ssao_*`, `ssil_*`, `fog_*`, `adjustment_*`, `reflected_light_source`... Put back when the look goes |
 | `sun` | Sun properties: `light_angular_distance` (soft shadows), `shadow_opacity`, `light_specular`, `light_indirect_energy`, `shadow_bias`, `shadow_normal_bias`. Zenith's shadows (`sun_shadows.gd`) own the sun's angular size, blur and pancake: a look's `light_angular_distance` is handed to them, which give the sun that size and Godot's contact-hardening soft shadows (PCSS) with a shorter pancake and a blur of 1; 0 or absent, the fitted even edge of `shadow_edge`. It can't be moved by `at_twilight` or `at_dawn` |
 | `shadow_edge` *(1.7)* | Tiles: the radius of the shadows' edge on the ground when the look has no sun size; Zenith fits the blur to the shadow map so the edge keeps this width at every zoom (at least a texel, at most the filter's reach). Absent: 0.02, the edge of Factorio's own shadow sprites. The Cinematic look's Soft shadows: 0.04. An older Zenith ignores it |
+| `model_pack` | Name or id of a model pack (e.g. `"Cozy"`) to enable and prioritize automatically while this look is active when *Model packs follow look* (`graphics.look_packs`) is on |
 | `passes` | `[{shader, params, order}]`, drawn in order. While a look with passes is on (or any `add_pass` pass), the player's MSAA runs as SMAA and Settings greys MSAA out: Godot resolves the depth a pass reads by averaging each pixel's samples, so with MSAA every silhouette reads a depth between the two sides. Decided when Zenith starts; a look switched on in a running game changes it at the next start |
 
 A pass includes `res://shaders/look_pass.gdshaderinc` and writes only `fragment()`:
@@ -708,6 +749,60 @@ Client-only enemy damage and death hooks, per-limb ragdoll shader helpers (`rig_
 | `solid_at(x, z)` | *(1.9)* `true` when a solid static entity (wall, turret, building, rock, cliff, tree, spawner) occupies tile `(floor(x), floor(z))` |
 | `clear()` | *(1.9)* Clears this add-on's creature animation overrides, live unit wounds, and transient pack overrides |
 
+### Background jobs: `api.jobs` *(1.96)*
+
+Work too long for one frame (building a height field, reading or writing a big file) goes to a job:
+Zenith runs it on its own job threads, behind its own view work (the FAR lane of
+`client/scripts/world/job_pool.gd`). Use this instead of Godot's `WorkerThreadPool`: with the render thread
+on its own, Godot's render thread is a task of that pool and may pick your job up while it waits for
+commands, holding every draw until the job returns. With `--job-pool=off`, or where the native library is
+missing (Linux, macOS, ARM64), jobs run on `WorkerThreadPool` as before; the calls are the same.
+
+| | |
+|---|---|
+| `run(fn, label = "")` | Starts `fn` (a `Callable` with no arguments: `bind()` what it needs) on a job thread; its id (this add-on's own: 1, 2, 3...), `-1` for a `Callable` that isn't valid. What `fn` returns is the result. `label` names it in profiles |
+| `is_done(id)` | The job ran (`false` for an id released or never given) |
+| `result(id)` | The result once done, else `null` |
+| `wait(id)` | Blocks until done and returns the result (a job still queued runs right there, on the main thread): keep it for jobs nearly done, the frame waits too |
+| `release(id)` | Lets the job go: one still queued never runs, a running one is dropped once done, the result freed on the main thread. Call it for every job, done or not; the id is unknown after |
+| `pending()` | Jobs asked for and not released yet |
+| `threaded()` | `true` when jobs run on Zenith's job threads, `false` on `WorkerThreadPool` |
+
+A job runs off the main thread: plain computation, files, `Image`, its own data. No scene tree, no
+`RenderingServer` reads, no waiting on the main thread, and no Dictionary, Array, Resource or node the
+main thread still changes (hand it copies or packed arrays). Calls are main thread only. When the add-on
+is switched off, its queued jobs are dropped and running ones waited for. Check
+`api.get("jobs") != null` (or `api.level >= 1.96`) to keep working on an older Zenith:
+
+```gdscript
+var _job := -1
+
+func _build_field(origin: Vector2i) -> void:
+	_job = api.jobs.run(_make_field.bind(origin))  # _make_field(origin) returns the field
+
+func _process(_delta: float) -> void:
+	if _job >= 0 and api.jobs.is_done(_job):
+		var field: PackedFloat32Array = api.jobs.result(_job)
+		api.jobs.release(_job)
+		_job = -1
+```
+
+### Machine plumes & drill dust: `api.fx` *(1.97)*
+
+Client-only overrides for Zenith's GPU-simulated rising machine smoke, white steam, and ground-level drill mining dust (`client/scripts/fx/machine_plumes.gd`, `client/scripts/fx/plume_style.gd`). Single-owner (the last add-on to call `set_plumes` wins), ignored on space platforms, and cleared automatically when your add-on stops or the game ends. Heat exchangers, steam turbines, and steam engines keep clean white steam (`steam_tint`), while boilers, burner inserters, burner mining drills, and heavy combustion stacks use `coal_*` / `industrial_*` tints, and drills emit ground dust while active.
+
+| | |
+|---|---|
+| `set_plumes(spec)` | Applies a Dictionary of plume overrides (returns `false` outside a game or under `--addon-fx=off`). Every key is optional; omitted keys stay at Zenith's base defaults |
+| `clear()` | Restores Zenith's defaults (only if this add-on is the owner) |
+| `is_on()`, `disabled()` | Plume overrides are active; `--addon-fx=off` was passed |
+| `plumes()` | Copy of the current sanitized plume spec (`{}` when off) |
+
+Supported keys in `spec`:
+
+- **Geometry, timing & filters:** `enabled` (`bool`), `height_scale` (0.25–3), `width_scale` (0.3–3), `opacity_scale` (0–2), `rate_scale` (0.1–3), `rise_speed_scale` (0.3–3), `wind_bend` (0–3), `wind_dir` (`Vector2` XZ wind override), `range` (30–500 tiles; `>= 320` scans all loaded chunks), `max_buildings` (0–5000), `only_working` (`bool`), `categories` (`Dictionary` of optional bools: `realistic`, `steam`, `drills`, `electric_furnaces`, `assemblers`), `drill_dust_scale` (0–2.5), `ramp_up_sec` (0.1–6 s), `wind_down_sec` (0.1–8 s).
+- **Colors & pollution scaling:** `ember_strength` (0–2.5), `coal_dark`, `coal_lit`, `industrial_dark`, `industrial_lit`, `steam_tint`, `ember_color` (`Color`), `pollution_dynamic` (`bool`), `pollution_sensitivity` (0.2–3), `pollution_floor` (0–1), `pollution_boost` (0–2).
+
 ### Lighter updates: `api.updates`
 
 While something long runs (a timelapse left for hours), an add-on can ask the bridge to send less,
@@ -740,7 +835,7 @@ dictionaries. Store a `Vector3` as `[x, y, z]`.
 The one way an add-on changes the game: pair it with a small Factorio mod and talk to it through
 `api.game`. The mod, which Factorio gives to every player in the game, makes the change, so everyone
 has the same rule and the game stays in step. Zenith only carries the messages and never looks inside
-them. [`addons-src/sprint/`](../addons-src/sprint) is a worked pair: hold Shift and the mod
+them. [Zenith-Sprint](https://github.com/Zenith-3D-Team/Zenith-Sprint) is a worked pair: hold Shift and the mod
 `zenith-sprint` makes the character run faster.
 
 A **channel** is your Factorio mod's name, optionally followed by `/` and a topic: `zenith-sprint`,

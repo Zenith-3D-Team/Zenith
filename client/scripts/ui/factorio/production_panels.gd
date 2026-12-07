@@ -138,15 +138,21 @@ static func _bar_text_color(bar: ProgressBar) -> void:
 	var l: Label = bar.get_meta("text_label") if bar.has_meta("text_label") else null
 	if l != null:
 		var filled_under_text := bar.value / maxf(1.0, bar.max_value) > 0.88
-		l.add_theme_color_override("font_color", Color.BLACK if filled_under_text else Color.WHITE)
+		# Only when it flips: a smooth bar moves every frame, and an override is a theme change.
+		if not l.has_meta("dark") or bool(l.get_meta("dark")) != filled_under_text:
+			l.set_meta("dark", filled_under_text)
+			l.add_theme_color_override("font_color", Color.BLACK if filled_under_text else Color.WHITE)
 
 
-## Sets a text_bar's value (0..1) and its "N%" text.
+## Sets a text_bar's value (0..1) and its "N%" text (made again only when the whole % changes).
 static func set_percent(bar: ProgressBar, value: float) -> void:
 	bar.value = clampf(value, 0.0, 1.0) * 1000.0
 	var l: Label = bar.get_meta("text_label") if bar.has_meta("text_label") else null
 	if l != null:
-		l.text = "%d%%" % floori(clampf(value, 0.0, 1.0) * 100.0)
+		var shown := floori(clampf(value, 0.0, 1.0) * 100.0)
+		if int(l.get_meta("pct", -1)) != shown:
+			l.set_meta("pct", shown)
+			l.text = "%d%%" % shown
 
 
 ## The thin bars (8 px): the burner's fuel left, the productivity bonus.
@@ -175,6 +181,8 @@ static func bare_row(screen, role: String, columns := Kit.COLUMNS, ghosts: Array
 	var requested: Array = screen.module_requests() if role == "modules" and ghosts.is_empty() else []
 	for i in stacks.size():
 		var s: Slot = screen._stack_slot(role, i + 1 if exact else 0, stacks[i])
+		if i < ghosts.size() and str(ghosts[i]) != "":
+			_hover_lights(screen, s, "%s:%d" % [role, i], [str(ghosts[i])])  # a lab's pack slot
 		if (stacks[i] as Dictionary).is_empty() and i < ghosts.size():
 			s.filter_item = str(ghosts[i])
 		elif (stacks[i] as Dictionary).is_empty() and i < requested.size() and str(requested[i]) != "":
@@ -554,7 +562,15 @@ static func recipe_slot(screen, role: String, entry: Array, product: bool) -> Sl
 		s.theme_type_variation = "FRedSlot"
 	elif product and have > 0:
 		s.theme_type_variation = "FYellowSlot"
+	if type != "fluid":
+		_hover_lights(screen, s, "%s:%s" % [role, name], [name])
 	return s
+
+
+## I2: the slot's fixed item lights up in the inventory while hovered (ui_model.gd hover_lights).
+static func _hover_lights(screen, s: Slot, key: String, items: Array) -> void:
+	if screen.model != null and screen.model.has_method("hover_lights"):
+		screen.model.hover_lights(s, key, items)
 
 
 static func _num(v: float) -> String:
@@ -576,6 +592,9 @@ static func progress_column(screen, value: float) -> Array:
 		var bonus := thin_bar(BONUS_PURPLE, int(screen._last.get("bp", 0)) / 1000.0)
 		bonus.tooltip_text = "Productivity bonus: +%d%%" % roundi(int(screen._last["pb"]) / 10.0)
 		bonus.mouse_filter = Control.MOUSE_FILTER_PASS
+		bonus.name = "BonusBar"
+		if screen is Control:
+			(screen as Control).set_meta("bonus_bar", bonus)  # machine_screen.gd moves it on (smooth-progress)
 		col.add_child(bonus)
 	return [col, bar]
 
@@ -811,8 +830,18 @@ static func lab(screen, body: Control) -> void:
 	col.add_child(bold(title))
 	var bar_row := _row(8)
 	var bar := thin_bar(Kit.BAR_GREEN, progress)
+	bar.name = "ResearchBar"
 	bar_row.add_child(bar)
-	bar_row.add_child(Kit.label("%d%%" % floori(progress * 100.0)))
+	var pct := Kit.label("%d%%" % floori(progress * 100.0))
+	bar_row.add_child(pct)
+	# machine_screen.gd moves the research bar and its % on between `rs` (smooth-progress); a
+	# finished research's full bar stays as drawn.
+	if done == "" and tech != "":
+		screen.set_meta("lab_bar", bar)
+		screen.set_meta("lab_pct", pct)
+	elif screen.has_meta("lab_bar"):
+		screen.remove_meta("lab_bar")
+		screen.remove_meta("lab_pct")
 	col.add_child(bar_row)
 	r.add_child(col)
 	body.add_child(box)
@@ -821,6 +850,7 @@ static func lab(screen, body: Control) -> void:
 		screen.set_meta("lab_inputs", li)
 	var packs: Array = screen.get_meta("lab_inputs") if screen.has_meta("lab_inputs") else []
 	var pack_row := bare_row(screen, "input", Kit.COLUMNS, packs)
+	screen.set_meta("lab_packs", pack_row)  # machine_screen.gd moves the pies on (smooth-progress)
 	# What's left of each slot's top pack: Factorio's orange pie over the slot (`gui.ld`).
 	var ld = screen._last.get("ld")
 	if ld is Array:
@@ -1145,7 +1175,17 @@ static func sections(screen, secs: Array, slots: Callable) -> Control:
 				del.expand_icon = true
 			else:
 				del.text = "✕"
-			del.pressed.connect(func() -> void: Bridge.send({"t": "set_section", "u": unit, "i": i, "del": 1}))
+			# An open request editor or a focused box in the character's Logistics tab holds its refresh
+			# (`_logistics_editing`), so the answer to this delete would be ignored: close them first.
+			var on_delete := func() -> void:
+				if editor != null:
+					editor.visible = false
+				for re in box.find_children("RequestEditor", "Control", true, false):
+					(re as Control).visible = false
+				if del.is_inside_tree():
+					del.get_viewport().gui_release_focus()
+				Bridge.send({"t": "set_section", "u": unit, "i": i, "del": 1})
+			del.pressed.connect(on_delete)
 			hr.add_child(del)
 		box.add_child(head)
 		if editor != null:
@@ -1206,12 +1246,24 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 	var inner := VBoxContainer.new()
 	inner.add_theme_constant_override("separation", 0)
 	deep.add_child(inner)
+	# H2: the groups with a recipe a research marked (crafting_panel.gd), for the tabs' marks.
+	var chooser_model = screen.get("model")
+	var notes = chooser_model.get("recipe_notes") if chooser_model != null else null
+	var noted_groups := func() -> Dictionary:
+		var out := {}
+		if notes is Dictionary and CraftingPanel.notes_shown():
+			for r in rows:
+				if (notes as Dictionary).has(r[0]):
+					out[r[1]] = true
+		return out
+	var tabs: HBoxContainer = null
 	if group_names.size() > 1:
-		var tabs := HBoxContainer.new()
+		tabs = HBoxContainer.new()
 		tabs.add_theme_constant_override("separation", 0)
 		for g in group_names:
 			var b := Button.new()
 			b.theme_type_variation = "FTab"
+			b.set_meta("ui_click", "filter_group_tab")  # Factorio's item-group tab: gui-square-button-large
 			b.toggle_mode = true
 			b.button_pressed = g == group
 			b.focus_mode = Control.FOCUS_NONE
@@ -1229,7 +1281,9 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 				b.clip_text = true
 			var name := str(g)
 			b.pressed.connect(func() -> void: on_group.call(name))
+			b.set_meta("group", name)
 			tabs.add_child(b)
+		CraftingPanel.mark_group_tabs(tabs, noted_groups.call())
 		inner.add_child(tabs)
 	var scroll := ScrollContainer.new()
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -1270,6 +1324,15 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 			if m != null:
 				s.tip_fn = func() -> Array: return CraftingPanel.recipe_tip_lines(m, m.recipe_info(name), false)
 				s.mouse_entered.connect(func() -> void: m.recipe_info(name))
+				# H2: a research's new recipe is marked here too until hovered (crafting_panel.gd).
+				if notes is Dictionary and CraftingPanel.notes_shown() and (notes as Dictionary).has(name):
+					CraftingPanel.add_note(s)
+					var seen := func() -> void:
+						(notes as Dictionary).erase(name)
+						CraftingPanel.remove_note(s)
+						if tabs != null:
+							CraftingPanel.mark_group_tabs(tabs, noted_groups.call())
+					s.mouse_entered.connect(seen)
 			var on_pick := func(button_index: int, _shift: bool) -> void:
 				if button_index == MOUSE_BUTTON_LEFT:
 					pick.call(name)
@@ -1289,6 +1352,8 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 		fill.call(t)
 	search.text_changed.connect(on_text)
 	var on_key := func(ev: InputEvent) -> void:
+		if CraftingPanel.search_enter(search, ev):
+			return
 		var k := ev as InputEventKey
 		if k != null and k.pressed and k.physical_keycode == KEY_ESCAPE:
 			if search.text != "":

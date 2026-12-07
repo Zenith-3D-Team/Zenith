@@ -37,6 +37,13 @@ const FactorioLeafShader := preload("res://shaders/factorio_material_leaf.gdshad
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const ViewAhead := preload("res://scripts/world/view_ahead.gd")
 const Switches := preload("res://scripts/switches.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
+const FarMergeCache := preload("res://scripts/world/far_merge_cache.gd")
+const ModelPacks := preload("res://scripts/world/model_packs.gd")
+const ChunkDiskCache := preload("res://scripts/world/chunk_disk_cache.gd")
+const ZoomLod := preload("res://scripts/world/zoom_lod.gd")
+const BeltBlur := preload("res://scripts/world/belt_blur.gd")
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const LEAF_MEAN := 0.85
 
 const CHUNK := 32
@@ -107,6 +114,21 @@ static var far_coarse := Switches.on("--far-coarse")
 ## as before. On: chunk_view.gd keeps a build's lists (DrawLists) for a build of the view alone and for
 ## this gather (fill_from_lists), which also takes a record's model from the near build's cache.
 static var collect_cache := Switches.on("--collect-cache")
+## --far-gather (walk-stutter task 6a): `job` (default) a far chunk's kept lists (fill_from_lists, the
+## per-instance loop: every model's transforms and its resting parts at each) expanded in C++
+## (FarGatherNative) as a job on the job pool's FAR lane while its slow records are read here, the
+## groups put in under `far_collect`; bakes and merges on the job pool too, where Godot's render thread
+## (whose wait takes WorkerThreadPool's next task) can't pick them up. `native`: the same C++ here on the
+## main thread, in turn (bakes and merges on the job pool). `main`: as before (the GDScript loop here,
+## bakes and merges on WorkerThreadPool). Without FarGatherNative: the GDScript loop. `off` and `old` mean `main`.
+## With fewer than two job threads (a 4-core PC, a small --worker-threads) bakes and merges stay on
+## WorkerThreadPool in every mode, so a model read the view waits for never sits behind a long Bake.run.
+static var gather_mode := _gather_arg()
+
+
+static func _gather_arg() -> String:
+	var v := Switches.value("--far-gather", "job")
+	return "main" if v == "off" or v == "old" else v
 const CELL_COARSE := 0.8
 const COARSE_BELOW_PX := 3.5
 const COARSE_ABOVE_PX := 4.8
@@ -203,6 +225,9 @@ var _prev_runs_coarse_full := {}
 ## [ChunkView, serial] being gathered, gathered and waiting for their models' bakes; merges running
 ## [task id, Merge, ChunkView]; bakes running [task id, Bake] and waiting.
 var _collecting: Array = []
+## (--far-gather=job) Chunks read whose kept lists' job still runs: [ChunkView, serial, job id,
+## FarGatherNative, the models by id].
+var _gathers: Array = []
 var _waiting: Array = []
 var _merging: Array = []
 var _baking: Array = []
@@ -217,6 +242,16 @@ var _waiting_sort_focus := Vector2(INF, INF)
 ## Main-thread and worker time spent (for the probe).
 var main_usec := 0
 var worker_usec := 0
+## --far-merge-cache (walk-stutter task 8, far_merge_cache.gd): merged meshes kept in memory and on disk.
+var cache := FarMergeCache.new()
+## Kept meshes ready to put in (no job): [Merge (its mesh the kept one), ChunkView].
+var _kept_ready: Array = []
+## Merges made, and kept meshes put in instead: unchanged chunks (no gather), the same merge in memory, from disk.
+var merges_done := 0
+var fast_hits := 0
+var mem_hits := 0
+var disk_hits := 0
+var _disk_conf: Array = []
 
 
 ## What a chunk's merged drawing stands at (ChunkView.far).
@@ -253,6 +288,13 @@ class State:
 	## Looked at while waiting and found models not baked yet.
 	var checked := false
 	var cast := GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	## --far-merge-cache: the key of the merged mesh it last put in (FarMergeCache), what the chunk was then
+	## (_fast_key) and what it is at the gather under way; whether that gather met a model not ready yet
+	## (its merge not kept: the model's arrival changes it).
+	var kept_key := ""
+	var kept_fast: Array = []
+	var gather_fast: Array = []
+	var incomplete := false
 
 
 ## A model baked for merging, once per model on a worker thread: all its surfaces as one, with the
@@ -286,6 +328,8 @@ class Bake:
 	var usec := 0
 	## Packs' own shading as it was when this was baked (Looks.packs_shade): a "pbr" pack's colours differ.
 	var shading := true
+	## What it came out as (far_chunks.gd _bake_key, --far-merge-cache), made once it is done.
+	var key := ""
 
 	func run() -> void:
 		var t0 := Time.get_ticks_usec()
@@ -739,6 +783,27 @@ class Merge:
 	static var native_on := Switches.on("--native-lod-mesher")
 	## 1 when run() made its arrays in C++ (LodMesherNative.merge), else 0.
 	var used_native := 0
+	## On the job pool: run() keeps `groups` and `tinted` (their models), let go on the main thread after
+	## (_install), so no model's last reference goes on a job thread.
+	var keep_refs := false
+	## --far-merge-cache: its key; a kept mesh (no job); read from this file instead of merged (run_disk), and
+	## whether the file was sound; vertices made (the cache's size).
+	var cache_key := ""
+	var from_cache := false
+	var disk_path := ""
+	var disk_ok := false
+	var vertices := 0
+	## Probe only (night-perf it8): seen finished by _install once, for the meshes-made counts.
+	var probe_seen := false
+
+	## The merge's arrays from its file on disk (FarMergeCache), the mesh made from them as run() makes it.
+	func run_disk() -> void:
+		var t0 := Time.get_ticks_usec()
+		var a := FarMergeCache.Codec.read_arrays(disk_path, cache_key)
+		if a.size() == FarMergeCache.TYPES.size():
+			disk_ok = true
+			_finish(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12])
+		usec = Time.get_ticks_usec() - t0
 
 	## LodMesherNative.merge()'s groups: [verts, colors, indices, crown verts, crown colors, crown indices,
 	## leaf tints, kind (0 solid, 1 trees' and plants', 2 low ground), transforms, tint or null].
@@ -785,8 +850,9 @@ class Merge:
 			used_native = 1
 			_finish(r["v"], r["c"], r["i"], r["nv"], r["nc"], r["ni"], r["lv"], r["lc"], r["li"],
 				r["cv"], r["cc"], r["cu"], r["ci"])
-			groups = []
-			tinted = []
+			if not keep_refs:
+				groups = []
+				tinted = []
 			usec = Time.get_ticks_usec() - t0
 			return
 		var all: Array = []
@@ -907,8 +973,9 @@ class Merge:
 					c_wf += 1
 		_finish(verts, colors, indices, n_verts, n_colors, n_indices, l_verts, l_colors, l_indices,
 			c_verts, c_colors, c_uvs, c_indices)
-		groups = []
-		tinted = []
+		if not keep_refs:
+			groups = []
+			tinted = []
 		usec = Time.get_ticks_usec() - t0
 
 
@@ -923,6 +990,7 @@ class Merge:
 		var l_nf := l_indices.size()
 		var c_nf := c_indices.size()
 		triangles = (nf + n_nf + l_nf + c_nf) / 3
+		vertices = verts.size() + n_verts.size() + l_verts.size() + c_verts.size()
 		if keep_arrays:
 			arrays = [verts, colors, indices, n_verts, n_colors, n_indices, l_verts, l_colors, l_indices,
 				c_verts, c_colors, c_uvs, c_indices]
@@ -962,6 +1030,7 @@ class Merge:
 				# Uncompressed: UVs hold full float world (x, z) coordinates for far pollution sampling.
 				mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, c_arrays, [], {}, 0)
 				mesh.surface_set_material(mesh.get_surface_count() - 1, crown_material)
+			RtMarks.mark(&"fm_made")  # (probe only) the render thread's work on this mesh's surfaces, queued from the job
 
 
 static func material() -> ShaderMaterial:
@@ -1018,10 +1087,53 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
+	cache.finish_all()
 	for entry in _baking + _merging:
-		WorkerThreadPool.wait_for_task_completion(entry[0])
+		if _pool_jobs():
+			JobPool.release(entry[0])  # a queued one never runs; a running one is let go when done
+		else:
+			_task_finish(entry[0])
+	for entry in _gathers + _collecting:
+		if entry.size() > 2:
+			JobPool.release(entry[2])
 	_baking.clear()
 	_merging.clear()
+	_gathers.clear()
+
+
+## Bakes and merges on the job pool (FAR lane) unless --far-gather=main (WorkerThreadPool, as before) or the
+## pool has fewer than two threads (its size is fixed once started, so a task's id stays with the one it went to).
+static var _pool_wide := -1
+
+
+static func _pool_jobs() -> bool:
+	if gather_mode == "main":
+		return false
+	if _pool_wide < 0:
+		_pool_wide = 1 if JobPool.threads() >= 2 else 0
+	return _pool_wide == 1
+
+
+static func _task(fn: Callable, label: String, hold: Variant) -> int:
+	if _pool_jobs():
+		return JobPool.submit(fn, JobPool.FAR, label, hold)
+	return RtMarks.add_task(fn, false, label)
+
+
+static func _task_done(id: int) -> bool:
+	return JobPool.is_done(id) if _pool_jobs() else WorkerThreadPool.is_task_completed(id)
+
+
+static func _task_finish(id: int) -> void:
+	if _pool_jobs():
+		JobPool.finish(id)
+	else:
+		WorkerThreadPool.wait_for_task_completion(id)
+
+
+## Whether a far chunk's kept lists are expanded in C++ (--far-gather job or native, the class loaded).
+static func gather_native() -> bool:
+	return gather_mode != "main" and ClassDB.class_exists("FarGatherNative")
 
 
 # --- Hooks from chunk_view.gd ----------------------------------------------------------------
@@ -1060,28 +1172,219 @@ static func built(cv, skipped) -> void:
 		if skipped:
 			s.hidden = []  # the build let them go
 	if s.node != null:
+		var fc = _owner(cv)
 		if not s.far and cv.pending.is_empty():
-			_drop_merged(s)  # near again, every MultiMesh in
-		elif s.far and s.covers and s.full:
-			_hide_full(cv)  # MultiMeshes added while the merged mesh stands for them
+			# Near again, every MultiMesh in: the merged mesh goes (with --zoom-lod the MultiMeshes held
+			# hidden while it stood in fade in as it fades out).
+			if fc != null and fc._fade_ok(cv) and s.node.visible:
+				fc._fade_out_merged(cv)
+			elif fc == null or not fc.zfading(cv):
+				_show_held(cv)
+				_drop_merged(s)
+		elif s.far and s.covers and s.full and (fc == null or not fc.zfading(cv)):
+			_hide_full(cv)  # MultiMeshes added while the merged mesh stands for them (during a fade: at its end)
 	if skipped != null and s.far:
 		ask(cv)  # what it holds may have changed
+
+
+## The FarChunks node a chunk's world keeps (null in a bare test chunk).
+static func _owner(cv) -> Variant:
+	var p: Node = cv.get_parent()
+	if p == null:
+		return null
+	var fc = p.get("far_chunks")
+	return fc if fc != null and fc.has_method("_join_fade") else null
+
+
+## Whether the merged mesh draws what the MultiMesh under `key` draws (a mesh, [mesh, i], or a placeholder's String).
+static func _draws(s: State, key) -> bool:
+	var mesh = key[0] if key is Array else key
+	return (mesh is Mesh and s.counts.has(mesh)) or (key is String and s.placeholders)
+
+
+## A MultiMesh a build just made (chunk_view.gd _apply): with --zoom-lod it never pops in over the merged mesh.
+## During a fade it joins it; near again under a merged mesh still standing in (a rebuild over frames) it is
+## held hidden until every MultiMesh is in, then they all fade in together (built()).
+static func added(cv, key, mmi: MultiMeshInstance3D) -> void:
+	var s: State = cv.far
+	if s == null or s.node == null or not is_instance_valid(s.node) or not _draws(s, key):
+		return
+	var fc = _owner(cv)
+	if fc == null or fc._join_fade(cv, [mmi]):
+		return
+	if not s.far and s.node.visible and fc._fade_ok(cv):
+		mmi.visible = false
+		s.hidden.append(mmi)
+
+
+## Shows the MultiMeshes held hidden behind the merged mesh; returns them.
+static func _show_held(cv) -> Array:
+	var s: State = cv.far
+	var again: Array = []
+	for hm in s.hidden:  # untyped: a typed loop variable errors on a freed element
+		if is_instance_valid(hm):
+			(hm as MultiMeshInstance3D).visible = true
+			again.append(hm)
+	if not s.hidden.is_empty():
+		s.hidden = []
+		cv._apply_shadows()
+	return again
 
 
 ## Hides the chunk's MultiMeshes of what its merged mesh draws, and their shadow stand-ins.
 static func _hide_full(cv) -> void:
 	var s: State = cv.far
 	var hid := false
-	for key in cv._nodes:
-		var mesh = key[0] if key is Array else key
-		if (mesh is Mesh and s.counts.has(mesh)) or (key is String and s.placeholders):
-			var mmi: MultiMeshInstance3D = cv._nodes[key]
-			if mmi.visible:
-				mmi.visible = false
-				s.hidden.append(mmi)
-				hid = true
+	for mmi: MultiMeshInstance3D in _full_shown(cv):
+		mmi.visible = false
+		s.hidden.append(mmi)
+		hid = true
 	if hid:
 		cv._apply_shadows()
+
+
+## The chunk's MultiMeshes shown now of what its merged mesh draws.
+static func _full_shown(cv) -> Array:
+	var s: State = cv.far
+	var out: Array = []
+	for key in cv._nodes:
+		if _draws(s, key):
+			var mmi: MultiMeshInstance3D = cv._nodes[key]
+			if mmi.visible:
+				out.append(mmi)
+	return out
+
+
+# --- Merge and unmerge cross-fades (--zoom-lod, zoom_lod.gd) -----------------------------------
+
+const FADE_MERGE := 0
+const FADE_UNMERGE := 1
+## Fades under way: ChunkView -> [start on the shaders' clock (BeltBlur.shader_time), FADE_MERGE or FADE_UNMERGE,
+## the MultiMeshInstance3Ds fading]. Ended by that same clock, so --fixed-fps (shader time by frames) can't cut one short.
+var _zfades := {}
+## Set while a cut settles (settle_now): the old picture is gone, nothing to fade from.
+var _no_fade := false
+## Merges and unmerges cross-faded so far (tests, probes).
+var zfades_started := 0
+
+
+func _fade_ok(cv) -> bool:
+	return ZoomLod.on and ZoomLod.fade_on and not _no_fade and not ModelLods.full_detail and cv.is_inside_tree() and cv.visible
+
+
+## A merged mesh put in over MultiMeshes still shown: it fades in as they fade out (both timed in the
+## shaders), and they are hidden at the end (_zfade_end). `node_fresh`: the merged mesh wasn't shown before.
+func _fade_to_merged(cv, node_fresh: bool) -> bool:
+	_zfade_end(cv)
+	var mmis := _full_shown(cv)
+	if mmis.is_empty():
+		return false
+	if cv.has_method("end_lod_fades"):
+		cv.end_lod_fades()  # the models' level cross-fades use the same f3d_lod_fade
+	var now := BeltBlur.shader_time
+	var gone := ZoomLod.fade_out_value(now)
+	for mmi: MultiMeshInstance3D in mmis:
+		mmi.set_instance_shader_parameter(&"f3d_lod_fade", gone)
+	var s: State = cv.far
+	if node_fresh:
+		s.node.set_instance_shader_parameter(&"f3d_lod_fade", ZoomLod.fade_in_value(now))
+	_zfades[cv] = [now, FADE_MERGE, mmis]
+	cv.set("merge_fading", true)
+	zfades_started += 1
+	return true
+
+
+## MultiMeshes shown again under the merged mesh: they fade in as it fades out, and it goes at the end.
+func _fade_from_merged(cv, mmis: Array) -> void:
+	if cv.has_method("end_lod_fades"):
+		cv.end_lod_fades()
+	var now := BeltBlur.shader_time
+	var shown := ZoomLod.fade_in_value(now)
+	for mmi: MultiMeshInstance3D in mmis:
+		mmi.set_instance_shader_parameter(&"f3d_lod_fade", shown)
+	var s: State = cv.far
+	s.node.set_instance_shader_parameter(&"f3d_lod_fade", ZoomLod.fade_out_value(now))
+	_zfades[cv] = [now, FADE_UNMERGE, mmis]
+	cv.set("merge_fading", true)
+	zfades_started += 1
+
+
+## A chunk built whole again under its merged mesh (first seen far, or changed while far): every MultiMesh is in.
+## Those held hidden while the merged mesh stood in (added()) are shown and fade in as it fades out, and it goes
+## at the end (built()). None held (they were shown already): only the merged mesh fades out.
+func _fade_out_merged(cv) -> void:
+	var again := _show_held(cv)
+	if _zfades.has(cv):
+		_join_fade(cv, again)  # fading already
+		return
+	if not again.is_empty():
+		_fade_from_merged(cv, again)
+		return
+	var s: State = cv.far
+	var now := BeltBlur.shader_time
+	s.node.set_instance_shader_parameter(&"f3d_lod_fade", ZoomLod.fade_out_value(now))
+	_zfades[cv] = [now, FADE_UNMERGE, []]
+	cv.set("merge_fading", true)
+	zfades_started += 1
+
+
+## MultiMeshes shown while the chunk fades join its fade, at the point it has reached (in on an unmerge, out on a
+## merge; ended with it). False when no fade runs.
+func _join_fade(cv, mmis: Array) -> bool:
+	var e: Variant = _zfades.get(cv)
+	if e == null:
+		return false
+	var start := float((e as Array)[0])
+	var value := ZoomLod.fade_in_value(start) if int((e as Array)[1]) == FADE_UNMERGE else ZoomLod.fade_out_value(start)
+	for m: MultiMeshInstance3D in mmis:
+		m.set_instance_shader_parameter(&"f3d_lod_fade", value)
+		((e as Array)[2] as Array).append(m)
+	return true
+
+
+## Ends the chunk's fade (done, or the chunk turning again first): every part whole, then the merge's
+## MultiMeshes hidden or the unmerge's merged mesh dropped, as without the fade.
+func _zfade_end(cv) -> void:
+	var e: Variant = _zfades.get(cv)
+	if e == null:
+		return
+	_zfades.erase(cv)
+	if not is_instance_valid(cv):
+		return
+	cv.set("merge_fading", false)
+	for m in (e as Array)[2]:  # untyped: an element may be freed
+		if is_instance_valid(m):
+			(m as MultiMeshInstance3D).set_instance_shader_parameter(&"f3d_lod_fade", 1.0)
+	var s: State = cv.far
+	if s.node != null and is_instance_valid(s.node):
+		s.node.set_instance_shader_parameter(&"f3d_lod_fade", 1.0)
+	if int((e as Array)[1]) == FADE_MERGE:
+		if s.far and s.covers and s.full:
+			_hide_full(cv)
+	elif not s.far and s.node != null:
+		_drop_merged(s)
+
+
+func _zfades_tick() -> void:
+	var now := BeltBlur.shader_time
+	for cv in _zfades.keys():
+		if not is_instance_valid(cv) or world.chunks.get(cv.coord) != cv:
+			_zfades.erase(cv)
+		elif fposmod(now - float((_zfades[cv] as Array)[0]), ZoomLod.ROLLOVER) >= ZoomLod.FADE_SECONDS:
+			_zfade_end(cv)
+
+
+## The last look's --zoom-lod state (stutter probe's census): whether it ran, the merge and whole-again distances,
+## the circle kept whole round the character, the character's pixels a tile, fades started.
+func zoom_state() -> Dictionary:
+	return {"z_mode": 1 if _zoom_last else 0, "z_from": snappedf(_pass_from, 0.1), "z_full": snappedf(_pass_full, 0.1),
+		"z_near": snappedf(_pass_near_focus, 0.1), "z_slack": snappedf(_pass_near_slack, 0.1), "z_focus_px": snappedf(_zoom_focus_px, 0.01) if _zoom_focus_px != INF else -1.0,
+		"z_fades": zfades_started}
+
+
+## Whether a chunk is cross-fading between its merged mesh and its MultiMeshes (tests).
+func zfading(cv) -> bool:
+	return _zfades.has(cv)
 
 
 ## Whether this MultiMesh is hidden behind the merged mesh (chunk_view.gd keeps its stand-in's
@@ -1244,10 +1547,14 @@ func _process(delta: float) -> void:
 	# Belts small on screen drawn with their stand-ins: the same kind of choice per chunk.
 	BeltLods.update(world, get_viewport().get_camera_3d() if is_inside_tree() else null, delta)
 	_decide(delta, true)
+	if FarMergeCache.disk_on():
+		_ensure_disk()
 	_collect()
 	_poll_bakes()
 	_start_merges()
 	_install()
+	if not _zfades.is_empty():
+		_zfades_tick()
 	var spent := Time.get_ticks_usec() - t0
 	main_usec += spent
 	if Probing.on:
@@ -1290,9 +1597,33 @@ func settle_now() -> void:
 	_pass_next = _pass_todo.size()
 	_check_timer = CHECK_INTERVAL
 	_decide_prev_valid = false
+	_no_fade = true
+	for fcv in _zfades.keys():
+		_zfade_end(fcv)
+	# cam-spike F2 (ViewAhead.settle_view; `--cut-settle=whole` = every chunk now): the look's chunks in the
+	# camera's view (and round it) first and only those now; the rest of the look goes on a slice a frame
+	# under the usual budget (_decide's pass under way), in the order chunks are kept.
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	_settle_view_first = ViewAhead.settle_view and cam != null and not ModelLods.full_detail and not ViewAhead.active()
+	_settle_cam = cam
+	_settle_stop = -1
 	_decide(0.0, false)
-	while _pass_next < _pass_todo.size():
+	var stop := _settle_stop if _settle_view_first and _settle_stop >= 0 else _pass_todo.size()
+	_settle_view_first = false
+	_settle_cam = null
+	_slice_limit = stop
+	while _pass_next < stop:
 		_decide_slice(0, false)
+	_slice_limit = -1
+	_no_fade = false
+
+
+var _settle_view_first := false
+var _settle_cam: Camera3D = null
+## The look's chunks in the cut's view come first in _pass_todo, this many (-1: no view-first look started).
+var _settle_stop := -1
+## settle_now's slices stop here (-1: a slice's DECIDE_SLICE only).
+var _slice_limit := -1
 
 
 func detail_distance() -> float:
@@ -1439,8 +1770,12 @@ func _decide(delta: float, use_budget := false) -> void:
 		return
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	var by_cam: bool = true if world == null or world.get("lod_by_camera") == null else bool(world.get("lod_by_camera"))
+	# --zoom-lod in normal play: merged by the size on screen from the camera (zoom_lod.gd), the
+	# character's surroundings (NEAR_FOCUS) whole as before.
+	var zoom_mode: bool = not by_cam and ZoomLod.on and cam != null and merge_from <= 0.0
+	_zoom_last = zoom_mode
 	var focus_pt: Vector2 = world.focus()
-	var at := (cam.global_position if cam != null else Vector3(focus_pt.x, 30.0, focus_pt.y)) if by_cam else Vector3(focus_pt.x, 0.0, focus_pt.y)
+	var at := (cam.global_position if cam != null else Vector3(focus_pt.x, 30.0, focus_pt.y)) if by_cam or zoom_mode else Vector3(focus_pt.x, 0.0, focus_pt.y)
 	var ahead_gen := ViewAhead.generation
 	if ViewAhead.active() == _pass_points.is_empty():
 		ahead_gen = -2  # ran out since the last look
@@ -1477,6 +1812,21 @@ func _decide(delta: float, use_budget := false) -> void:
 		_pass_full = merge_from - SLACK
 		_pass_coarse_from = _pass_from * 2.8
 		_pass_coarse_full = _pass_from * 2.2
+	elif zoom_mode:
+		var zscale := lod_scale  # (not --far-merge-sooner: that tuned the character tiers; --zoom-lod-px is this one's knob)
+		var lines := ZoomLod.picture_lines(cam.get_viewport())
+		if cam.projection == Camera3D.PROJECTION_ORTHOGONAL:
+			_pass_ortho = true
+			_zoom_focus_px = ZoomLod.px_ortho(cam.size, lines)
+			_zoom_ortho_far = ZoomLod.merged_at(_zoom_focus_px, _zoom_ortho_far, zscale)
+			_pass_ortho_far = _zoom_ortho_far
+		else:
+			_zoom_focus_px = ZoomLod.px_at(ViewPriority.camera_zoom_distance(cam, focus_pt), cam.fov, lines)
+			var zd := ZoomLod.distances(cam.fov, lines, zscale)
+			_pass_from = zd.x
+			_pass_full = zd.y
+			_pass_coarse_from = _pass_from * (MERGE_BELOW_PX / COARSE_BELOW_PX)
+			_pass_coarse_full = _pass_full * (FULL_ABOVE_PX / COARSE_ABOVE_PX)
 	elif not by_cam:
 		if ViewPriority.char_lod_zoom and cam != null:
 			_char_zoom_tier = char_zoom_tier_for(_char_zoom_tier, ViewPriority.camera_zoom_distance(cam, focus_pt))
@@ -1516,10 +1866,17 @@ func _decide(delta: float, use_budget := false) -> void:
 		_pass_coarse_from = _pass_from * 2.8
 		_pass_coarse_full = _pass_from * 2.2
 	_pass_near_focus = minf(NEAR_FOCUS, maxf(16.0, _pass_full * 0.65))
+	if zoom_mode:
+		# Zoomed out, the whole circle round the character shrinks with its tiles' size on screen.
+		_pass_near_focus = minf(_pass_near_focus, ZoomLod.near_radius(_zoom_focus_px, NEAR_FOCUS, lod_scale))
 	_pass_near_slack = minf(SLACK * 0.5, maxf(4.0, (_pass_from - _pass_full) * 0.5))
+	if zoom_mode:
+		# The band at the circle's edge a quarter of it (4 tiles at 16): 12 tiles brought a 16-tile circle back
+		# to the 28 the character tiers keep at the furthest zoom.
+		_pass_near_slack = minf(_pass_near_slack, maxf(ZoomLod.NEAR_SLACK_MIN, _pass_near_focus * ZoomLod.NEAR_SLACK_SHARE))
 	var close_merge := merge_from > 0.0 and merge_from < NEAR_FOCUS
 	var use_rows: bool = decide_row_runs and enabled and not _pass_ortho and _decide_prev_valid \
-		and close_merge == _decide_prev_close and far_coarse == _decide_prev_coarse and by_cam == _decide_prev_by_cam \
+		and close_merge == _decide_prev_close and far_coarse == _decide_prev_coarse and (by_cam or zoom_mode) == _decide_prev_by_cam \
 		and is_equal_approx(_pass_from, _decide_prev_from) and is_equal_approx(_pass_full, _decide_prev_full) \
 		and is_equal_approx(_pass_near_focus, _decide_prev_near_focus) and world.chunks.size() == _decide_count \
 		and _pass_points.is_empty()
@@ -1557,7 +1914,7 @@ func _decide(delta: float, use_budget := false) -> void:
 		_decide_prev_valid = decide_row_runs and enabled and not _pass_ortho and _pass_points.is_empty()
 		_decide_prev_close = close_merge
 		_decide_prev_coarse = far_coarse
-		_decide_prev_by_cam = by_cam
+		_decide_prev_by_cam = by_cam or zoom_mode
 		_decide_prev_near_focus = _pass_near_focus
 		_decide_prev_from = _pass_from
 		_decide_prev_full = _pass_full
@@ -1586,6 +1943,15 @@ func _decide(delta: float, use_budget := false) -> void:
 			_prev_runs_far_focus.clear()
 		_pass_todo = world.chunks.keys()
 		_pass_next = 0
+		if _settle_view_first:
+			var in_view := ViewAhead.view_chunks(_settle_cam, _pass_todo, CHUNK)
+			var rest: Array = []
+			var first: Array = []
+			for c: Vector2i in _pass_todo:
+				(first if in_view.has(c) else rest).append(c)
+			_settle_stop = first.size()
+			_pass_todo = first + rest
+			return  # settle_now runs the view's slice itself
 	_decide_slice(until, use_budget, t_start)
 
 
@@ -1608,6 +1974,11 @@ var _ahead_gen := -1
 var _pass_near_slack := SLACK * 0.5
 var _pass_ortho := false
 var _pass_ortho_far := false
+## --zoom-lod in an orthographic view: whether its tiles were small enough to merge at the last look (the band).
+var _zoom_ortho_far := false
+## --zoom-lod: pixels a tile at the character (the camera's distance to it) at the last look.
+var _zoom_focus_px := INF
+var _zoom_last := false
 
 
 func _decide_slice(until_usec := 0, use_budget := false, t0 := 0) -> void:
@@ -1617,6 +1988,8 @@ func _decide_slice(until_usec := 0, use_budget := false, t0 := 0) -> void:
 	var from := _pass_from
 	var full := _pass_full
 	var stop := mini(_pass_next + DECIDE_SLICE, _pass_todo.size())
+	if _slice_limit >= 0:
+		stop = mini(stop, _slice_limit)
 	var processed := 0
 	while _pass_next < stop:
 		if until_usec > 0 and processed > 0 and (processed & 63) == 0 and Time.get_ticks_usec() >= until_usec:
@@ -1667,6 +2040,8 @@ func _decide_slice(until_usec := 0, use_budget := false, t0 := 0) -> void:
 			continue
 		if _decide_incremental:
 			_far_count = maxi(_far_count + (1 if far else -1), 0)
+		if not _zfades.is_empty():
+			_zfade_end(cv)  # turning again before its fade ended: finished first
 		s.far = far
 		s.coarse = want_coarse if far else false
 		cv.thin_ore()  # scattered ore: one rock a tile far away, all of them near (no build)
@@ -1682,13 +2057,18 @@ func _decide_slice(until_usec := 0, use_budget := false, t0 := 0) -> void:
 				world.redraw_view(c)
 			if not s.hidden.is_empty():
 				# Its MultiMeshes are still there: shown again, no build.
+				var again: Array = []
 				for hm in s.hidden:  # untyped: a typed loop variable errors on a freed element
 					if is_instance_valid(hm):
 						(hm as MultiMeshInstance3D).visible = true
+						again.append(hm)
 				s.hidden = []
 				cv._apply_shadows()
 				if s.node != null:
-					_drop_merged(s)
+					if _fade_ok(cv) and not again.is_empty() and s.node.visible:
+						_fade_from_merged(cv, again)  # the merged mesh goes at the fade's end
+					else:
+						_drop_merged(s)
 			elif not s.full:
 				world.redraw_view(c)  # its MultiMeshes are made again; the merged mesh goes once they are in
 			elif ViewAhead.on and s.node != null and cv.pending.is_empty() and not cv.building:
@@ -1712,6 +2092,10 @@ func _has_uncovered_work() -> bool:
 		var cv = entry[0]
 		if is_instance_valid(cv) and world.chunks.get(cv.coord) == cv and not cv.far.covers and not cv.far.full and not cv.entities.is_empty():
 			return true
+	for entry: Array in _gathers:
+		var cv = entry[0]
+		if is_instance_valid(cv) and world.chunks.get(cv.coord) == cv and not cv.far.covers and not cv.far.full and not cv.entities.is_empty():
+			return true
 	for entry: Array in _merging:
 		var cv = entry[2]
 		if is_instance_valid(cv) and world.chunks.get(cv.coord) == cv and not cv.far.covers and not cv.far.full:
@@ -1727,6 +2111,9 @@ const COLLECT_BACKLOG_SCALE := 3
 ## already-drawn ones, a slice at a time (at least sixteen; on the main thread).
 func _collect() -> void:
 	FrameBudget.far_urgent = _has_uncovered_work()
+	var keep := FarMergeCache.on()
+	if keep:
+		cache.check_global(_cache_global())
 	if not _asked.is_empty():
 		var focus: Vector2 = world.focus()
 		var fresh: Array = []
@@ -1734,6 +2121,10 @@ func _collect() -> void:
 			# A snapshot still arriving in parts is built again (and asks again) as each comes.
 			if is_instance_valid(cv) and world.chunks.get(cv.coord) == cv and cv.far.phase == ASKED and not cv.is_incomplete():
 				var s: State = cv.far
+				if keep and _from_kept(cv, s):
+					continue  # unchanged since its last merge: that mesh again, nothing gathered
+				s.gather_fast = _fast_key(cv) if keep else []
+				s.incomplete = false
 				s.phase = GATHERING
 				if collect_cache:
 					s.recs = []
@@ -1765,14 +2156,21 @@ func _collect() -> void:
 			for e: Array in _collecting:
 				if _current(e, GATHERING):
 					live.append(e)
+				else:
+					_drop_job(e)
 			_collecting = fresh + live
 			_collecting.sort_custom(nearer)
 		else:
 			_collecting.append_array(fresh)
-	if _collecting.is_empty():
-		FrameBudget.waiting(&"far_collect", 0)
-		return
 	var started := Time.get_ticks_usec()
+	if not _gathers.is_empty():
+		_poll_gathers()
+	if _collecting.is_empty():
+		if _gathers.is_empty():
+			FrameBudget.waiting(&"far_collect", 0)
+		else:
+			FrameBudget.spent(&"far_collect", Time.get_ticks_usec() - started, _gathers.size())
+		return
 	var looked := 0
 	# (FrameBudget.reduce_floors, P4) A backlog (a run leaves a couple of hundred chunks to gather, each drawn in full
 	# until merged) takes up to COLLECT_BACKLOG_SCALE times the slice.
@@ -1781,6 +2179,7 @@ func _collect() -> void:
 	while allow > 0 and not _collecting.is_empty():
 		var entry: Array = _collecting[0]
 		if not _current(entry, GATHERING):
+			_drop_job(entry)
 			_collecting.pop_front()
 			continue
 		var cv = entry[0]
@@ -1788,8 +2187,24 @@ func _collect() -> void:
 		if s.next < 0:
 			s.next = 0
 			var tf := Time.get_ticks_usec()
-			if fill_from_lists(cv, s):
+			var native := gather_native()
+			var job: Array = _lists_job(cv, s) if native else []
+			if not job.is_empty():
+				# The kept lists in C++ (on the job pool, or here with --far-gather=native); the slow records
+				# here meanwhile, into groups of their own put after the lists' (_put_lists).
 				s.recs = cv.draw_lists.far_slow
+				s.incomplete = s.incomplete or not cv.draw_lists.complete()
+				cv.count("far_from_lists")
+				if gather_mode == "native":
+					var nat: RefCounted = job[0]
+					nat.call("run")
+					_put_lists(s, nat, job[1])
+				else:
+					entry = [cv, entry[1], JobPool.submit(Callable(job[0], &"run"), JobPool.FAR, "far gather", job[0]), job[0], job[1]]
+					_collecting[0] = entry
+			elif not native and fill_from_lists(cv, s):
+				s.recs = cv.draw_lists.far_slow
+				s.incomplete = s.incomplete or not cv.draw_lists.complete()
 				cv.count("far_from_lists")
 			else:
 				s.recs = cv.entities.values()
@@ -1797,20 +2212,139 @@ func _collect() -> void:
 			looked += 16
 		while s.next < s.recs.size():
 			if looked >= 16 and (looked & 15) == 0 and Time.get_ticks_usec() - started > allow:
-				FrameBudget.spent(&"far_collect", Time.get_ticks_usec() - started, _collecting.size())
+				FrameBudget.spent(&"far_collect", Time.get_ticks_usec() - started, _collecting.size() + _gathers.size())
 				return
 			_gather(cv, s, s.recs[s.next])
 			s.next += 1
 			looked += 1
 		_collecting.pop_front()
 		s.recs = []
-		s.shared = {}
-		s.phase = WAITING
-		s.checked = false
-		_waiting.append(entry)
-		_waiting_dirty = true
-		_progress += 1
-	FrameBudget.spent(&"far_collect", Time.get_ticks_usec() - started, _collecting.size())
+		if entry.size() > 2:
+			# Its lists' job: put in now if done; still queued (behind longer far jobs) it runs here now
+			# (JobPool.finish takes a queued job off its lane), a few µs in C++; running, put in when done
+			# (_poll_gathers).
+			if JobPool.is_done(entry[2]) or not JobPool.started(entry[2]):
+				_gathered_job(entry)
+			else:
+				_gathers.append(entry)
+			continue
+		_gathered(entry)
+	FrameBudget.spent(&"far_collect", Time.get_ticks_usec() - started, _collecting.size() + _gathers.size())
+
+
+## A chunk's gather done: it waits for its models' bakes (_start_merges).
+func _gathered(entry: Array) -> void:
+	var s: State = entry[0].far
+	s.shared = {}
+	s.phase = WAITING
+	s.checked = false
+	_waiting.append([entry[0], entry[1]])
+	_waiting_dirty = true
+	_progress += 1
+
+
+## (--far-gather=job) Finished lists' jobs put in, in the order their chunks were read; stale ones let go.
+func _poll_gathers() -> void:
+	var i := 0
+	while i < _gathers.size():
+		var entry: Array = _gathers[i]
+		if not _current(entry, GATHERING):
+			_drop_job(entry)
+			_gathers.remove_at(i)
+			continue
+		if not JobPool.is_done(entry[2]):
+			i += 1
+			continue
+		_gathers.remove_at(i)
+		_gathered_job(entry)
+
+
+## A dropped entry's lists' job let go: a queued one never runs, a running one is dropped when done (its
+## FarGatherNative is the job's hold, freed on the main thread by the pool).
+static func _drop_job(entry: Array) -> void:
+	if entry.size() > 2:
+		JobPool.release(entry[2])
+
+
+## A chunk's lists' job done and its slow records read: the groups put together and the chunk on its way.
+func _gathered_job(entry: Array) -> void:
+	JobPool.finish(entry[2])
+	if not _current(entry, GATHERING):
+		(entry[3] as RefCounted).call("clear")
+		return
+	_put_lists(entry[0].far, entry[3], entry[4])
+	_gathered(entry)
+
+
+## The kept lists' job for a chunk gathered into `s` (fill_from_lists' work, its per-instance loop left to FarGatherNative):
+## [FarGatherNative with its input set, the models by id], or [] when its lists can't be used.
+func _lists_job(cv, s: State) -> Array:
+	var lists = cv.get("draw_lists")
+	if lists == null or cv.building or world == null:
+		return []
+	var dirty = world.get("_dirty")
+	if dirty is Dictionary and (dirty as Dictionary).get(cv.coord, false) == true:
+		return []
+	if not cv.lists_valid(world.protos, null):
+		return []
+	var ids := {}
+	var meshes: Array = []
+	var base_ids := PackedInt32Array()
+	var base_xf: Array = []
+	var part_start := PackedInt32Array()
+	var part_ids := PackedInt32Array()
+	var part_up := PackedByteArray()
+	for mesh: Mesh in lists.far_xf:
+		var ptype: String = lists.far_type[mesh]
+		if _kept_type(ptype) or not bakeable(mesh):
+			continue
+		if not ids.has(mesh):
+			ids[mesh] = meshes.size()
+			meshes.append(mesh)
+		part_start.append(part_ids.size())
+		base_ids.append(int(ids[mesh]))
+		base_xf.append(lists.far_xf[mesh])
+		if ptype == "tree" or ptype == "plant":
+			s.nature[mesh] = true
+		for part: ModelLibrary.AnimPart in lists.far_parts[mesh]:
+			if part.lit or part.mesh == null or not bakeable(part.mesh):
+				continue
+			if not ids.has(part.mesh):
+				ids[part.mesh] = meshes.size()
+				meshes.append(part.mesh)
+			part_ids.append(int(ids[part.mesh]))
+			part_up.append(1 if part.upright else 0)
+	part_start.append(part_ids.size())
+	var nat: RefCounted = ClassDB.instantiate("FarGatherNative")
+	nat.call("set_input", meshes.size(), base_ids, base_xf, part_start, part_ids, part_up)
+	return [nat, meshes]
+
+
+## FarGatherNative's groups as s.groups, with what the chunk's slow records added meanwhile (s.groups so
+## far) after them: the same groups, in the same order, as fill_from_lists then _gather would make.
+static func _put_lists(s: State, nat: RefCounted, meshes: Array) -> void:
+	var order: PackedInt32Array = nat.call("order")
+	var out: Array = nat.call("groups")
+	var sh: PackedByteArray = nat.call("shared")
+	var slow: Dictionary = s.groups
+	var groups := {}
+	var shared := {}
+	for i in order.size():
+		var mesh: Mesh = meshes[order[i]]
+		groups[mesh] = out[i]
+		if sh[i] != 0:
+			shared[mesh] = true
+	for mesh: Mesh in slow:
+		if not groups.has(mesh):
+			groups[mesh] = slow[mesh]
+			continue
+		if shared.has(mesh):
+			groups[mesh] = (groups[mesh] as Array).duplicate()
+			shared.erase(mesh)
+		(groups[mesh] as Array).append_array(slow[mesh])
+	s.groups = groups
+	s.shared = shared
+	nat.call("clear")
 
 
 ## Whether a queued [ChunkView, serial] is still the chunk's latest, in `phase`.
@@ -1887,6 +2421,7 @@ func _gather(cv, s: State, rec) -> void:
 		return
 	var resolved := ModelLibrary.resolve_entity(proto.name, proto.type, rec.extra, rec.dir)
 	if not resolved[0]:
+		s.incomplete = true  # (its model on its way: this merge isn't kept)
 		return
 	var mesh: Mesh = resolved[1]
 	if mesh == null:
@@ -1910,7 +2445,9 @@ func _gather(cv, s: State, rec) -> void:
 		_add(s, part.mesh, Transform3D(Basis.IDENTITY, xform.origin) if part.upright else xform)
 	if rec.extra.has("cb"):
 		for place: Array in ModelLibrary.cargo_places(int(rec.extra["cb"]), xform.origin):
-			if ModelLibrary.ready(place[0]):
+			if not ModelLibrary.ready(place[0]):
+				s.incomplete = true
+			else:
 				var piece := ModelLibrary.mesh_for(place[0])
 				if piece != null and bakeable(piece):
 					_add(s, piece, Transform3D(Basis(), place[1]))
@@ -1920,6 +2457,7 @@ func _gather(cv, s: State, rec) -> void:
 		var inverse := xform.affine_inverse()
 		for place: Array in ModelLibrary.belt_end_places(proto.name, proto.type, rec.dir, rec.pos, rec.belt_ends, xform.origin.y):
 			if not ModelLibrary.ready(place[0]):
+				s.incomplete = true
 				continue
 			var end := ModelLibrary.mesh_for(place[0])
 			if end == null or not bakeable(end):
@@ -1944,9 +2482,9 @@ static func _add(s: State, mesh: Mesh, xform: Transform3D) -> void:
 func _poll_bakes() -> void:
 	for i in range(_baking.size() - 1, -1, -1):
 		var entry: Array = _baking[i]
-		if not WorkerThreadPool.is_task_completed(entry[0]):
+		if not _task_done(entry[0]):
 			continue
-		WorkerThreadPool.wait_for_task_completion(entry[0])
+		_task_finish(entry[0])
 		var bake: Bake = entry[1]
 		bake.done = true
 		worker_usec += bake.usec
@@ -1954,7 +2492,7 @@ func _poll_bakes() -> void:
 		_progress += 1
 	while _baking.size() < BAKE_JOBS and not _bake_queue.is_empty():
 		var bake: Bake = _bake_queue.pop_front()
-		_baking.append([WorkerThreadPool.add_task(bake.run, false, "far bake"), bake])
+		_baking.append([_task(bake.run, "far bake", bake), bake])
 
 
 ## Merges gathered chunks whose models are all baked, in the order gathered (nearest first). Looked
@@ -2022,73 +2560,277 @@ func _start_merges() -> void:
 			continue
 		_waiting.remove_at(i)
 		s.phase = MERGING
+		var counts := {}
+		for g: Array in groups:
+			counts[g[2]] = (g[1] as Array).size()
+		var key := _content_key(groups, tinted, s.coarse) if FarMergeCache.on() and not s.incomplete else ""
+		var kept := cache.take(key)
+		if kept != null:
+			# The same merge (the same baked models at the same places) kept in memory: put in as it is.
+			s.groups = {}
+			s.tinted = []
+			mem_hits += 1
+			_ready_from(entry[0], s, kept, counts, not tinted.is_empty())
+			continue
 		var merge := Merge.new()
 		merge.serial = s.serial
 		merge.coarse = s.coarse
-		merge.groups = groups
-		merge.tinted = tinted
+		merge.cache_key = key
 		merge.material = material()
 		merge.nature_material = nature_material()
 		merge.low_material = low_material()
 		merge.crown_material = crown_material()
-		s.counts = {}
-		for g: Array in groups:
-			s.counts[g[2]] = (g[1] as Array).size()
+		s.counts = counts
 		s.placeholders = not tinted.is_empty()
 		s.groups = {}
 		s.tinted = []
-		_merging.append([WorkerThreadPool.add_task(merge.run, false, "far merge"), merge, entry[0]])
+		if key != "" and FarMergeCache.disk_on() and cache.disk_has(entry[0].coord, key):
+			# On disk from an earlier merge: its arrays read (and the mesh made) on the job pool.
+			merge.disk_path = cache.path_for(entry[0].coord, key)
+			_merging.append([_task(merge.run_disk, "far merge read", merge), merge, entry[0]])
+			continue
+		merge.groups = groups
+		merge.tinted = tinted
+		merge.keep_arrays = key != "" and FarMergeCache.disk_on() and cache.disk_ready()
+		merge.keep_refs = _pool_jobs()
+		_merging.append([_task(merge.run, "far merge", merge), merge, entry[0]])
 	_waiting_more = i < _waiting.size()
 	_waiting_last_len = _waiting.size()
 
 
-## Puts finished merges in, within its slice (at least one).
+## Puts finished merges in, within its slice (at least one); kept meshes (no job) first.
 func _install() -> void:
 	FrameBudget.far_urgent = _has_uncovered_work()
-	if _merging.is_empty():
+	if FarMergeCache.disk_on():
+		cache.poll()
+	if _merging.is_empty() and _kept_ready.is_empty():
 		FrameBudget.waiting(&"far_install", 0)
 		return
 	var started := Time.get_ticks_usec()
-	var i := 0
+	if Probing.on:
+		_probe_made()
 	var allow := FrameBudget.grant(&"far_install")
 	var installed := 0
+	while not _kept_ready.is_empty():
+		# (A kept mesh is drawn already, or was: no first upload, so not under --far-installs' cap.)
+		if allow <= 0 or (installed > 0 and Time.get_ticks_usec() - started > allow):
+			FrameBudget.spent(&"far_install", Time.get_ticks_usec() - started, _merging.size() + _kept_ready.size())
+			return
+		var r: Array = _kept_ready.pop_front()
+		var kmerge: Merge = r[0]
+		if not _current([r[1], kmerge.serial], MERGING):
+			continue
+		if RtMarks.on:
+			RtMarks.mark(&"fi_pre")
+		_put_in(r[1], kmerge)
+		installed += 1
+	installed = 0
+	var i := 0
 	while i < _merging.size():
 		var entry: Array = _merging[i]
-		if not WorkerThreadPool.is_task_completed(entry[0]):
+		if not _task_done(entry[0]):
 			i += 1
 			continue
 		if allow <= 0 or Time.get_ticks_usec() - started > allow or (installs_per_frame > 0 and installed >= installs_per_frame):
 			FrameBudget.spent(&"far_install", Time.get_ticks_usec() - started, _merging.size())
 			return
-		WorkerThreadPool.wait_for_task_completion(entry[0])
+		_task_finish(entry[0])
 		_merging.remove_at(i)
 		_progress += 1  # a merge slot came free: chunks passed over for want of one are looked at again
 		var merge: Merge = entry[1]
 		worker_usec += merge.usec
+		if merge.keep_refs:
+			merge.groups = []  # (its models let go here, not on the job thread)
+			merge.tinted = []
 		if not _current([entry[2], merge.serial], MERGING):
 			continue  # gathered again since, near again, or gone
 		var cv = entry[2]
-		var s: State = cv.far
-		s.phase = IDLE
-		if s.node == null:
-			s.node = MeshInstance3D.new()
-			s.node.name = "Merged"
-			s.node.cast_shadow = s.cast
-			cv.add_child(s.node)
-		if s.node.mesh != null:
-			FreeLater.resource(s.node.mesh)  # the old merged mesh's buffers go in a later frame's slice
-		s.node.mesh = merge.mesh
+		if merge.disk_path != "" and not merge.disk_ok:
+			# Its file failed its checks: removed, and the chunk gathered and merged afresh.
+			cache.drop_file(cv.coord, merge.cache_key)
+			cache.disk_bad += 1
+			ask(cv)
+			continue
+		if RtMarks.on:
+			RtMarks.mark(&"fi_pre")
+		_put_in(cv, merge)
 		installed += 1
-		GroundHeight.hold_mesh(s.node)  # on hills, room for their lift
-		s.triangles = merge.triangles
-		s.covers = true
-		cv.count("far_merges")
-		s.node.visible = true
-		if world != null and world.has_method("on_far_covered"):
-			world.on_far_covered(cv.coord)
-		if s.full:
-			_hide_full(cv)  # kept hidden: coming near again before anything changes shows them
 	FrameBudget.spent(&"far_install", Time.get_ticks_usec() - started, _merging.size())
+
+
+## Probe only: merges whose job finished since the last look (each made its mesh on the job thread, so its
+## buffers reach the render thread's queue then, before any install): `c_far_made` meshes and `c_far_made_kb`
+## (FarMergeCache.mesh_bytes) a frame, to tell the render thread's upload bursts.
+func _probe_made() -> void:
+	for entry: Array in _merging:
+		var m: Merge = entry[1]
+		if m.probe_seen or not _task_done(entry[0]) or not is_instance_valid(entry[2]):
+			continue
+		m.probe_seen = true
+		if m.mesh != null:
+			entry[2].count("far_made")
+			entry[2].count("far_made_kb", int(FarMergeCache.mesh_bytes(m.vertices, m.triangles) / 1024))
+
+
+## A merge (made, read from disk or kept) as the chunk's merged mesh; a made or read one kept (FarMergeCache).
+func _put_in(cv, merge: Merge) -> void:
+	var s: State = cv.far
+	s.phase = IDLE
+	var t := Time.get_ticks_usec()
+	if s.node == null:
+		s.node = MeshInstance3D.new()
+		s.node.name = "Merged"
+		s.node.cast_shadow = s.cast
+		cv.add_child(s.node)
+		t = _fi(&"fi_node", t)
+	var node_fresh := not (s.node.visible and s.node.mesh != null)
+	if s.node.mesh != null and s.node.mesh != merge.mesh:
+		FreeLater.resource(s.node.mesh)  # the old merged mesh's buffers go in a later frame's slice (a kept one stays)
+	s.node.mesh = merge.mesh
+	t = _fi(&"fi_mesh", t)
+	GroundHeight.hold_mesh(s.node)  # on hills, room for their lift
+	t = _fi(&"fi_hold", t)
+	s.triangles = merge.triangles
+	s.covers = true
+	if merge.from_cache:
+		cv.count("far_kept")
+	elif merge.disk_path != "":
+		disk_hits += 1
+		cv.count("far_disk")
+	else:
+		merges_done += 1
+		cv.count("far_merges")
+	s.node.visible = true
+	t = _fi(&"fi_show", t)
+	if world != null and world.has_method("on_far_covered"):
+		world.on_far_covered(cv.coord)
+	t = _fi(&"fi_covered", t)
+	if s.full:
+		if not (_fade_ok(cv) and _fade_to_merged(cv, node_fresh)):
+			_zfade_end(cv)
+			_hide_full(cv)  # kept hidden: coming near again before anything changes shows them
+			t = _fi(&"fi_hide", t)
+		else:
+			t = _fi(&"fi_fade", t)
+	if merge.cache_key == "" or not FarMergeCache.on():
+		s.kept_key = ""
+		merge.arrays = []
+		return
+	if not merge.from_cache:
+		var e := FarMergeCache.Entry.new()
+		e.key = merge.cache_key
+		e.mesh = merge.mesh
+		e.triangles = merge.triangles
+		e.counts = s.counts
+		e.placeholders = s.placeholders
+		e.bytes = FarMergeCache.mesh_bytes(merge.vertices, merge.triangles)
+		cache.put(e)
+		if merge.disk_path == "" and merge.arrays.size() == FarMergeCache.TYPES.size():
+			cache.write(cv.coord, merge.cache_key, merge.arrays)
+	merge.arrays = []
+	s.kept_key = merge.cache_key
+	s.kept_fast = s.gather_fast
+	_fi(&"fi_cache", t)
+
+
+## Probe only (--stutter-probe, render thread on its own): an install step's main-thread time (`w_fi_*`) and a
+## render-thread mark after it (rt_marks.gd: that thread's work on the step's commands). Returns now.
+static func _fi(step: StringName, t0: int) -> int:
+	if not RtMarks.on:
+		return t0
+	var now := Time.get_ticks_usec()
+	Probing.add(String(step), t0)
+	RtMarks.mark(step, now - t0)
+	return now
+
+
+# --- Kept merges (--far-merge-cache) -----------------------------------------------------------
+
+## What the chunk is now, for its kept merge: the same ChunkView, nothing in it changed (content_rev: records
+## and tiles; draw_rev: builds for a change, models it waited for), the same tier.
+static func _fast_key(cv) -> Array:
+	return [cv.get_instance_id(), cv.content_rev, cv.draw_rev, (cv.far as State).coarse]
+
+
+## What every merge's look depends on: model pack choices and layout, quality (bakes' simplification), packs'
+## shading, which types merge, the prototypes, the far settings. A change lets every kept mesh go.
+func _cache_global() -> Array:
+	var protos = world.protos if world != null else null
+	return [ModelLibrary.layout_generation, ModelPacks.version, ModelLods.quality_name, ModelLods.lod_threshold,
+		Looks.packs_shade, far_trees, keep_inserters, far_coarse, SpriteStandins.in_use(),
+		protos.get_instance_id() if protos != null else 0, merge_from, merge_cap, merge_sooner]
+
+
+## The chunk unchanged since its last merge, that merge still kept: put in again with no gather, bake or merge.
+func _from_kept(cv, s: State) -> bool:
+	if s.kept_key == "" or not cache.has(s.kept_key) or s.kept_fast != _fast_key(cv):
+		return false
+	var e := cache.take(s.kept_key)
+	s.gather_fast = s.kept_fast
+	s.groups = {}
+	s.tinted = []
+	fast_hits += 1
+	_ready_from(cv, s, e, e.counts, e.placeholders)
+	return true
+
+
+func _ready_from(cv, s: State, e: FarMergeCache.Entry, counts: Dictionary, placeholders: bool) -> void:
+	s.phase = MERGING
+	s.counts = counts
+	s.placeholders = placeholders
+	var merge := Merge.new()
+	merge.serial = s.serial
+	merge.mesh = e.mesh
+	merge.triangles = e.triangles
+	merge.cache_key = e.key
+	merge.from_cache = true
+	_kept_ready.append([merge, cv])
+
+
+## A bake's result as a key (MD5 of its arrays), made once.
+static func _bake_key(bake: Bake) -> String:
+	if bake.key == "":
+		var ctx := HashingContext.new()
+		ctx.start(HashingContext.HASH_MD5)
+		ctx.update(var_to_bytes([bake.verts, bake.colors, bake.indices, bake.coarse_verts, bake.coarse_colors,
+			bake.coarse_indices, bake.crown_verts, bake.crown_colors, bake.crown_indices, bake.leaf_tints]))
+		bake.key = ctx.finish().hex_encode()
+	return bake.key
+
+
+## A merge's key: everything Merge.run reads (its baked models in order, their places, kinds, the tier).
+static func _content_key(groups: Array, tinted: Array, coarse: bool) -> String:
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_MD5)
+	ctx.update(var_to_bytes([FarMergeCache.VERSION, coarse, groups.size(), tinted.size()]))
+	for g: Array in groups:
+		ctx.update(_bake_key(g[0]).to_ascii_buffer())
+		ctx.update(var_to_bytes([g[1], g[3], g[4]]))
+	for tt: Array in tinted:
+		ctx.update(_bake_key(tt[0]).to_ascii_buffer())
+		ctx.update(var_to_bytes([tt[1], tt[2]]))
+	return ctx.finish().hex_encode()
+
+
+## The disk cache's folder follows the save, the surface and the prototypes.
+func _ensure_disk() -> void:
+	if world == null or world.protos == null:
+		return
+	var bridge := get_node_or_null("/root/Bridge")  # (the autoload; none in scripts run with -s)
+	var sid: String = str(bridge.get("save_id")) if bridge != null else ""
+	var si: int = int(world.surface_index)
+	var protos = world.protos
+	var conf := [sid, si, protos.get_instance_id(), protos.version]
+	if conf == _disk_conf:
+		return
+	_disk_conf = conf
+	cache.configure(sid, si, ChunkDiskCache.compute_proto_hash(protos) if sid != "" and si >= 0 else 0)
+
+
+## For the probe and the bench: merges made and kept ones put in instead.
+func cache_status() -> Dictionary:
+	return {"merges": merges_done, "fast": fast_hits, "mem": mem_hits, "disk": disk_hits, "kept": cache.size(),
+		"kept_mb": cache.bytes / 1048576.0, "evicted": cache.evicted, "disk_bad": cache.disk_bad, "writes": cache.disk_writes}
 
 
 ## [merged chunks drawn, their triangles, chunks far] now (for the probe and tests).

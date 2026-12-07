@@ -12,7 +12,7 @@ flowchart LR
 ```
 
 - **Code changes to Zenith itself** require a fork under GPL-3.0 ([CONTRIBUTING.md](CONTRIBUTING.md); the main repo does not accept pull requests).
-- **Client add-ons** use versioned **API `1.91`** ([docs/ADDONS.md](docs/ADDONS.md)); companion Factorio mods can exchange messages with an add-on via `api.game` (worked example: `addons-src/sprint/`).
+- **Client add-ons** use versioned **API `1.91`** ([docs/ADDONS.md](docs/ADDONS.md)); companion Factorio mods can exchange messages with an add-on via `api.game` (worked example: [Zenith-Sprint](https://github.com/Zenith-3D-Team/Zenith-Sprint)).
 
 ## What works today
 

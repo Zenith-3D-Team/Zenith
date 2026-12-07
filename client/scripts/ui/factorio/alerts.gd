@@ -23,6 +23,7 @@ signal say(text: String)
 signal show_on_surface(at: Vector2, si: int)
 ## What the bar shows changed (the minimap and the map view draw its alerts again).
 signal shown_changed
+## An alert kind was muted or unmuted directly on the bar (kind, muted).
 
 const REFRESH := 0.5
 ## Kinds the bar leaves out unless `hidden_kinds` is changed. Factorio has no "output full" alert,
@@ -30,7 +31,7 @@ const REFRESH := 0.5
 const HIDDEN_BY_DEFAULT := ["output_full"]
 ## Entity statuses Factorio draws only as an icon over the entity, never in its alert list (H5: the bar
 ## listed them, so the client showed alerts the game didn't): icons yes, bar no.
-const STATUS_ONLY := ["no_power", "unplugged", "low_power", "no_fuel", "depleted"]
+const STATUS_ONLY := ["no_power", "unplugged", "low_power", "no_fuel", "depleted", "no_network"]
 ## Types whose damage isn't the player's alert: enemies and nature.
 const NOT_OURS := ["unit-spawner", "turret", "tree", "simple-entity", "resource", "cliff", "fish", "plant"]
 ## kind -> [picture, title, what Factorio's tooltip says (%d: how many; one or several)].
@@ -82,6 +83,7 @@ class AlertButton extends Button:
 
 	var picture: Texture2D = null
 	var count := 0
+	var muted := false
 
 	func _make_custom_tooltip(_for_text: String) -> Object:
 		var tip = get_meta("tip", null)
@@ -91,8 +93,15 @@ class AlertButton extends Button:
 
 	func _draw() -> void:
 		var side := float(K.px(ICON))
+		var rect := Rect2(((size - Vector2(side, side)) * 0.5).round(), Vector2(side, side))
 		if picture != null:
-			draw_texture_rect(picture, Rect2(((size - Vector2(side, side)) * 0.5).round(), Vector2(side, side)), false)
+			draw_texture_rect(picture, rect, false, Color(1, 1, 1, 0.48) if muted else Color.WHITE)
+		if muted:
+			var pad := float(K.px(6))
+			var a := Vector2(rect.position.x + pad, rect.position.y + rect.size.y - pad)
+			var b := Vector2(rect.position.x + rect.size.x - pad, rect.position.y + pad)
+			draw_line(a, b, Color(0, 0, 0, 0.9), float(K.px(4)), true)
+			draw_line(a, b, K.ORANGE, float(K.px(2)), true)
 		if count > 1:
 			var f := K.font("bold")
 			var fs := K.px(13)
@@ -122,6 +131,9 @@ const SOUND_KINDS := ["destroyed"]
 const SOUND_KINDS_AMMO := ["destroyed", "no_ammo"]
 const SOUND_GAP_MSEC := 1000
 static var sounds_on := Switches.on("--alert-sounds")
+## Right-click on an alert button toggles muting its kind (QOL-GAPS M7). Not in Factorio 2.1, so a Zenith
+## extra that is OFF by default: `--alert-rmb-mute=on` turns it on.
+static var rmb_mute_on := Switches.on("--alert-rmb-mute", false)
 ## The bar's alerts on the minimap and the map view (Factorio's changelog 0.7.1: "Alert notifications
 ## are visible on the minimap as well"). `--minimap-alerts=off`: neither draws them, as before.
 static var map_marks_on := Switches.on("--minimap-alerts")
@@ -129,6 +141,12 @@ static var map_marks_on := Switches.on("--minimap-alerts")
 static var sound_kinds: Array = SOUND_KINDS_AMMO if Switches.has("--alert-sounds=ammo") else SOUND_KINDS
 ## Kinds muted in the Alerts configuration (alerts_config.gd apply).
 var muted_kinds: Array = []
+## Kinds with a row in Alerts configuration (alerts_config.gd TYPES), the only ones right-click can mute: the
+## mute is saved by that window, so a kind it has no row for is refused (set by AlertsConfig.apply).
+var muteable_kinds: Array = []
+## Saves one kind's mute (kind, muted) and re-applies it to `muted_kinds` (AlertsConfig._on_alert_mute_toggled);
+## the only writer when set. Unset (no configuration window): `muted_kinds` is changed here, not saved.
+var mute_store := Callable()
 ## Plays it (the UI test counts it instead).
 var alert_beep := func() -> void: Sfx.play_ui("alert-destroyed", 0.5, "", "Alerts")
 var _sounded := {}  # kind -> {entry key: true}: the entries the last update had
@@ -167,9 +185,54 @@ func _button(kind: String) -> AlertButton:
 	b.texture_filter = Kit.ICON_FILTER
 	b.tooltip_text = kind
 	b.pressed.connect(look.bind(kind))
+	b.gui_input.connect(_on_button_input.bind(kind, b))
 	add_child(b)
 	_buttons[kind] = b
 	return b
+
+
+func _on_button_input(event: InputEvent, kind: String, b: AlertButton) -> void:
+	if not rmb_mute_on:
+		return
+	var mb := event as InputEventMouseButton
+	if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT and toggle_mute(kind):
+		b.accept_event()
+
+
+## Whether right-click can mute this kind (the switch is on and Alerts configuration has a row for it).
+func can_mute(kind: String) -> bool:
+	return rmb_mute_on and muteable_kinds.has(kind)
+
+
+## Toggles muting an alert kind directly from the bar (M7). One path: the configuration saves it and sets
+## `muted_kinds` through apply(). Returns false for a kind that cannot be muted.
+func toggle_mute(kind: String) -> bool:
+	if not can_mute(kind):
+		return false
+	var now_muted := not muted_kinds.has(kind)
+	if mute_store.is_valid():
+		mute_store.call(kind, now_muted)
+	elif now_muted:
+		muted_kinds.append(kind)
+	else:
+		muted_kinds.erase(kind)
+	refresh_muted()
+	var k: Array = KINDS.get(kind, ["", kind, []])
+	say.emit("%s: %s" % ["Muted" if now_muted else "Unmuted", str(k[1])])
+	return true
+
+
+## Syncs alert buttons' muted look and tooltip hints with `muted_kinds`.
+func refresh_muted() -> void:
+	for kind in _buttons:
+		var k := str(kind)
+		var b: AlertButton = _buttons[kind]
+		var is_muted := can_mute(k) and muted_kinds.has(k)
+		if b.muted != is_muted:
+			b.muted = is_muted
+			b.queue_redraw()
+		if KINDS.has(k):
+			b.set_meta("tip", [str(KINDS[k][1]), tooltip_lines(k)])
 
 
 ## Looks at the kind's next entity, as a click on its button does.
@@ -229,7 +292,11 @@ func tooltip_lines(kind: String) -> Array:
 		lines.append([text, name])
 	if n > list.size():
 		lines.append(["and %d more" % (n - list.size()), "", Kit.DISABLED_TEXT])
+	if can_mute(kind) and muted_kinds.has(kind):
+		lines.append(["Muted (alert sound off)", "", Kit.ORANGE])
 	lines.append(["Click: look at it" + (" (again: the next one)" if list.size() > 1 else ""), "", Kit.DISABLED_TEXT])
+	if can_mute(kind):
+		lines.append(["Right-click: unmute" if muted_kinds.has(kind) else "Right-click: mute", "", Kit.DISABLED_TEXT])
 	return lines
 
 
@@ -240,6 +307,20 @@ func _process(delta: float) -> void:
 		_icons.world = player.get("world")
 		_icons.movers = player.get("movers")
 		player.get_parent().add_child(_icons)
+		# O4: the trains' state icons follow `tr` and, for the Alt-mode ones, factorio_ui.gd's Alt-mode.
+		if model != null:
+			var trains_changed := func() -> void:
+				if is_instance_valid(_icons):
+					_icons.show_trains(model.trains)
+			model.trains_changed.connect(trains_changed)
+			trains_changed.call()
+		var ui := get_parent()
+		if ui != null and ui.has_signal("alt_mode_changed"):
+			_icons.alt_mode = bool(ui.get("alt_mode"))
+			var alt_changed := func(on: bool) -> void:
+				if is_instance_valid(_icons):
+					_icons.alt_mode = on
+			ui.alt_mode_changed.connect(alt_changed)
 		_refresh()
 	if model != null and model.alerts_known:
 		return
@@ -349,8 +430,10 @@ func _show(lists: Dictionary, counts: Dictionary) -> void:
 		b.visible = true
 		move_child(b, order)
 		order += 1
-		if b.count != n:
+		var is_muted := can_mute(str(kind)) and muted_kinds.has(str(kind))
+		if b.count != n or b.muted != is_muted:
 			b.count = n
+			b.muted = is_muted
 			b.queue_redraw()
 		b.set_meta("tip", [str(KINDS[kind][1]), tooltip_lines(str(kind))])
 		b.tooltip_text = str(KINDS[kind][1])

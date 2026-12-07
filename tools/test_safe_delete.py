@@ -90,8 +90,21 @@ def main():
         belt_view_check.sync_mod(wt)
         check("sync_mod: the other checkout's mod keeps its files", intact(other)
               and (other / "control.lua").read_text(encoding="utf-8") == "-- control\n")
-        check("sync_mod: the server mod is now a real copy of the worktree's",
-              not safe_delete.is_link(dst) and (dst / "control.lua").read_text(encoding="utf-8") == "-- the worktree's own\n")
+        check("sync_mod: the server mod is now a link to the worktree's own mod (not a copy)",
+              safe_delete.links_to(dst, src) and (dst / "control.lua").read_text(encoding="utf-8") == "-- the worktree's own\n")
+
+        # 4b. alt-broken: a plain copy an older sync_mod left (walk_bench in the main checkout) is replaced by a link,
+        #     so the server runs the checkout's mod as it changes (the launchers keep a copy: they rmdir links only).
+        safe_delete.remove_tree(dst)
+        dst.mkdir(parents=True)
+        (dst / "control.lua").write_text("-- a stale copy\n", encoding="utf-8")
+        belt_view_check.sync_mod(wt)
+        check("sync_mod: a stale copy becomes a link to the worktree's mod", safe_delete.links_to(dst, src))
+        (src / "control.lua").write_text("-- edited after\n", encoding="utf-8")
+        check("sync_mod: an edit to the worktree's mod is what the server reads",
+              (dst / "control.lua").read_text(encoding="utf-8") == "-- edited after\n")
+        belt_view_check.sync_mod(wt)
+        check("sync_mod: a second run keeps the link", safe_delete.links_to(dst, src) and intact(other))
 
         if WINDOWS:
             # 5. server/run-server.ps1's and the menu's (server_launcher.gd _unlink) way: rmdir without /s.
@@ -115,6 +128,38 @@ def main():
                 # The junction stays behind in the source: remove it as a link before deleting that folder.
                 safe_delete.remove_tree(srcdir)
                 check("then remove_tree on what is left keeps the target", intact(t) and not srcdir.exists())
+
+            # 7. alt-broken: server/run-server.ps1 (-LinkOnly, no Factorio needed) in a made-up checkout whose server
+            #    mods folder holds a plain copy of the bridge (what walk_bench left in the main checkout): the copy is
+            #    moved to data/mods-replaced, kept whole, and the mod linked; -KeepModCopy keeps a copy where it is.
+            repo = pathlib.Path(__file__).resolve().parent.parent
+            co = base / "checkout7"
+            (co / "server").mkdir(parents=True)
+            shutil.copy2(repo / "server" / "run-server.ps1", co / "server" / "run-server.ps1")
+            mod = make_target(co / "mod", "factorio-3d-bridge")
+            stale = co / "server" / "data" / "mods" / "factorio-3d-bridge"
+            stale.mkdir(parents=True)
+            (stale / "control.lua").write_text("-- a stale copy\n", encoding="utf-8")
+
+            def run_server(*extra):
+                return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                       str(co / "server" / "run-server.ps1"), "-LinkOnly", *extra],
+                                      capture_output=True, text=True, timeout=60)
+
+            r = run_server("-KeepModCopy")
+            check("run-server.ps1 -KeepModCopy: the copy stays (the old behaviour)",
+                  r.returncode == 0 and not safe_delete.is_link(stale)
+                  and (stale / "control.lua").read_text(encoding="utf-8") == "-- a stale copy\n", r.stdout + r.stderr)
+            r = run_server()
+            aside = co / "server" / "data" / "mods-replaced" / "factorio-3d-bridge-1"
+            check("run-server.ps1: a copy of the bridge in data/mods becomes a link to the checkout's mod",
+                  r.returncode == 0 and safe_delete.links_to(stale, mod), r.stdout + r.stderr)
+            check("run-server.ps1: the copy moved whole to data/mods-replaced",
+                  (aside / "control.lua").read_text(encoding="utf-8") == "-- a stale copy\n" if aside.is_dir() else False)
+            r = run_server()
+            check("run-server.ps1: a second start keeps the link and moves nothing",
+                  r.returncode == 0 and safe_delete.links_to(stale, mod) and intact(mod)
+                  and not (aside.parent / "factorio-3d-bridge-2").exists(), r.stdout + r.stderr)
 
     print(f"{'FAILED: ' + ', '.join(failures) if failures else 'all passed'}")
     return 1 if failures else 0

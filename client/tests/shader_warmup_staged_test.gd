@@ -36,6 +36,7 @@ func _run() -> void:
 	var shaders_was: Array[Shader] = ShaderWarmup.shaders.duplicate()
 	var mode_was := ShaderWarmup.mode
 	var compile_mode_was := ShaderWarmup.compile_mode
+	var ahead_was := ShaderWarmup.warm_ahead
 	var msec_was := ShaderWarmup.warmed_msec
 	var boot_was := ShaderWarmup.handled_by_boot
 	var render_done_was := RenderWarm.done
@@ -43,12 +44,16 @@ func _run() -> void:
 	_test_collect_paths()
 	_test_weights_and_interleave()
 	await _test_shader_warmup_staged(holder)
+	await _test_warm_ahead(holder)
+	await _test_warm_ahead_stop(holder)
+	await _test_warm_ahead_throttle(holder)
 	await _test_shader_warmup_legacy(holder)
 	await _test_render_warm(holder)
 
 	ShaderWarmup.shaders = shaders_was
 	ShaderWarmup.mode = mode_was
 	ShaderWarmup.compile_mode = compile_mode_was
+	ShaderWarmup.warm_ahead = ahead_was
 	ShaderWarmup.warmed_msec = msec_was
 	ShaderWarmup.handled_by_boot = boot_was
 	RenderWarm.done = render_done_was
@@ -162,6 +167,7 @@ func _test_weights_and_interleave() -> void:
 
 func _test_shader_warmup_staged(holder: Node3D) -> void:
 	ShaderWarmup.compile_mode = "safe"
+	ShaderWarmup.warm_ahead = "off"  # the paced warm-up (--warm-ahead=off); the ahead one below
 	ShaderWarmup.shaders.clear()
 	ShaderWarmup.warmed_msec = -1
 	ShaderWarmup.handled_by_boot = false
@@ -302,6 +308,240 @@ func _test_shader_warmup_staged(holder: Node3D) -> void:
 	fast_cold.queue_free()
 	fast_warm.queue_free()
 	ShaderWarmup.compile_mode = "safe"
+	await process_frame
+	ShaderWarmup.warm_ahead = "on"
+
+
+## --warm-ahead=on: every shader's threaded load asked for in begin_staged, items made hidden as they
+## arrive and none shown before all have arrived, then shown a few a frame and freed.
+func _test_warm_ahead(holder: Node3D) -> void:
+	ShaderWarmup.compile_mode = "safe"
+	ShaderWarmup.warm_ahead = "on"
+	ShaderWarmup.shaders.clear()
+	ShaderWarmup.warmed_msec = -1
+	_check(ShaderWarmup.uses_ahead(true, 16) and not ShaderWarmup.uses_ahead(false, 16) and not ShaderWarmup.uses_ahead(true, 0),
+		"uses_ahead: only an `all`/cold warm-up with a budget")
+	ShaderWarmup.compile_mode = "old"
+	_check(not ShaderWarmup.uses_ahead(true, 16), "--shader-compile=old keeps the old pacing")
+	ShaderWarmup.compile_mode = "safe"
+	ShaderWarmup.warm_ahead = "off"
+	_check(not ShaderWarmup.uses_ahead(true, 16), "--warm-ahead=off keeps the paced warm-up")
+	var paced: ShaderWarmup = ShaderWarmup.begin_staged(holder, true, [], 16) as ShaderWarmup
+	_check(paced.warm_phase == "" and paced._threaded_paths.size() <= 2,
+		"--warm-ahead=off asks for 1-2 shaders ahead (%d)" % paced._threaded_paths.size())
+	paced.stop_staged()
+	paced.queue_free()
+	await process_frame
+	var settle := 0
+	while not ShaderWarmup.left_loading.is_empty() and settle < 600:  # its look-ahead load, left in flight
+		await process_frame
+		settle += 1
+	ShaderWarmup.warm_ahead = "on"
+	ShaderWarmup.shaders.clear()
+	# Shaders of the test's own, so some are surely not in the resource cache yet.
+	var dir := "user://warm_ahead_main"
+	for i in 8:
+		_write_text(dir.path_join("m%02d.gdshader" % i), "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(0.1, %f, 0.2); }\n" % (float(i) / 8.0))
+	var uncached := 0
+	for p in ShaderWarmup.collect_paths(true, [dir]):
+		if not ResourceLoader.has_cached(p):
+			uncached += 1
+	var w: ShaderWarmup = ShaderWarmup.begin_staged(holder, true, [dir], 16) as ShaderWarmup
+	_check(w.warm_phase == "arrive", "warm-ahead starts in the arrive phase")
+	_check(w._threaded_paths.size() == uncached and uncached > 2,
+		"warm-ahead asks for every uncached shader at once (%d of %d)" % [w._threaded_paths.size(), uncached])
+	var frames := 0
+	var shown_before_all := false
+	var max_hidden := 0
+	var max_made_frame := 0
+	var max_shown_frame := 0
+	var prev_arrived := 0
+	var prev_shown := 0
+	var prev_frac := 0.0
+	var frac_monotonic := true
+	var saw_show := false
+	var early_special := false
+	_check(w.ahead_requested == w._threaded_paths.size() and w.ahead_requested + w.ahead_cached + w.ahead_adopted + w.ahead_refused == w._pending_shaders,
+		"warm-ahead counts requested/cached loads (%d + %d of %d)" % [w.ahead_requested, w.ahead_cached, w._pending_shaders])
+	while not w.is_done() and frames < 2000:
+		await process_frame
+		frames += 1
+		if w.warm_phase == "arrive":
+			if w._pending_shaders > 0:
+				for b in w._hidden:
+					if b.label == "Standard materials" or b.label == "Terrain & far chunks":
+						early_special = true
+			for b in w._hidden:
+				if is_instance_valid(b.node) and b.node.visible:
+					shown_before_all = true
+			if not w._active_batches.is_empty():
+				shown_before_all = true
+		if w.warm_phase == "show":
+			saw_show = true
+		max_hidden = maxi(max_hidden, w._hidden.size())
+		max_made_frame = maxi(max_made_frame, w.arrived_count - prev_arrived)
+		max_shown_frame = maxi(max_shown_frame, w.shown_count - prev_shown)
+		prev_arrived = w.arrived_count
+		prev_shown = w.shown_count
+		var pf := w.progress_fraction()
+		if pf + 0.0001 < prev_frac:
+			frac_monotonic = false
+		prev_frac = pf
+	_check(w.is_done(), "warm-ahead finishes (%d frames)" % frames)
+	_check(saw_show and not shown_before_all, "warm-ahead shows nothing before every item has arrived")
+	_check(max_hidden > 1, "warm-ahead keeps several items hidden at once (%d)" % max_hidden)
+	_check(not early_special, "warm-ahead makes Standard materials / Terrain & far chunks only after every shader arrived")
+	_check(max_shown_frame <= ShaderWarmup.AHEAD_REVEAL_PER_FRAME,
+		"warm-ahead shows at most %d items a frame (%d)" % [ShaderWarmup.AHEAD_REVEAL_PER_FRAME, max_shown_frame])
+	_check(max_made_frame <= ShaderWarmup.AHEAD_PER_FRAME + ShaderWarmup.AHEAD_SKIPS_PER_FRAME,
+		"warm-ahead makes a few items a frame (%d)" % max_made_frame)
+	_check(w.arrived_count == w.total_count and w.done_count == w.total_count,
+		"warm-ahead counts every item arrived and done (%d, %d of %d)" % [w.arrived_count, w.done_count, w.total_count])
+	_check(frac_monotonic and is_equal_approx(w.progress_fraction(), 1.0), "warm-ahead progress rises to 1.0")
+	_check(w.get_child_count() == 0 and w._hidden.is_empty() and w._threaded_paths.is_empty(),
+		"warm-ahead frees every item and collects every load (%d children, %d loads)" % [w.get_child_count(), w._threaded_paths.size()])
+	_check(ShaderWarmup.warmed_msec >= 0, "warm-ahead records warmed_msec")
+	w.queue_free()
+	await process_frame
+
+
+## background_throttle in the ahead path: one item made and one shown a frame, and it still finishes.
+func _test_warm_ahead_throttle(holder: Node3D) -> void:
+	ShaderWarmup.compile_mode = "safe"
+	ShaderWarmup.warm_ahead = "on"
+	ShaderWarmup.shaders.clear()
+	var dir := "user://warm_ahead_throttle"
+	for i in 6:
+		_write_text(dir.path_join("t%02d.gdshader" % i), "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(%f, 0.3, 0.1); }\n" % (float(i) / 6.0))
+	var w: ShaderWarmup = ShaderWarmup.begin_staged(holder, true, [dir], 16) as ShaderWarmup
+	w.background_throttle = true
+	var frames := 0
+	var max_made := 0
+	var max_shown := 0
+	var prev_a := 0
+	var prev_s := 0
+	while not w.is_done() and frames < 3000:
+		await process_frame
+		frames += 1
+		max_made = maxi(max_made, w.arrived_count - prev_a)
+		max_shown = maxi(max_shown, w.shown_count - prev_s)
+		prev_a = w.arrived_count
+		prev_s = w.shown_count
+	_check(w.is_done(), "throttled warm-ahead finishes (%d frames)" % frames)
+	_check(max_shown <= 1, "throttled warm-ahead shows one item a frame (%d)" % max_shown)
+	_check(max_made <= 1 + ShaderWarmup.AHEAD_SKIPS_PER_FRAME, "throttled warm-ahead makes one item a frame (%d)" % max_made)
+	_check(w.get_child_count() == 0 and w._hidden.is_empty(), "throttled warm-ahead frees every item")
+	w.queue_free()
+	await process_frame
+
+
+## Skip in the middle of warm-ahead: finished loads collected, those in flight left (never waited on)
+## and collected later or adopted by the next warm-up, the hidden items freed.
+func _test_warm_ahead_stop(holder: Node3D) -> void:
+	ShaderWarmup.warm_ahead = "on"
+	ShaderWarmup.shaders.clear()
+	ShaderWarmup.warmed_msec = -1
+	# Fresh loads: these shaders are cached by the test above, so use files of the test's own.
+	var dir := "user://warm_ahead_stop"
+	for i in 12:
+		_write_text(dir.path_join("s%02d.gdshader" % i), "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(%f); }\n" % (float(i) / 12.0))
+	var w: ShaderWarmup = ShaderWarmup.begin_staged(holder, true, [dir], 16) as ShaderWarmup
+	var asked := w._threaded_paths.size()
+	await process_frame
+	await process_frame
+	var hidden_nodes: Array = []
+	for b in w._hidden:
+		hidden_nodes.append(b.node)
+	var in_flight := 0
+	for p in w._threaded_paths.keys():
+		if ResourceLoader.load_threaded_get_status(str(p)) == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			in_flight += 1
+	var collected := w.stop_staged()
+	_check(asked >= 12, "warm-ahead asked for the extra dir's shaders too (%d)" % asked)
+	_check(w.is_done() and w._threaded_paths.is_empty() and w._hidden.is_empty() and w._pending.is_empty(),
+		"stop_staged leaves no pending load, hidden item or pending item (%d collected)" % collected)
+	_check(ShaderWarmup.left_loading.size() <= in_flight,
+		"stop_staged leaves only loads in flight to finish on their own (%d left, %d were in flight)" % [ShaderWarmup.left_loading.size(), in_flight])
+	var left_frames := 0
+	while not ShaderWarmup.left_loading.is_empty() and left_frames < 600:
+		await process_frame
+		left_frames += 1
+	_check(ShaderWarmup.left_loading.is_empty() and ShaderWarmup._left_tree == null,
+		"loads a Skip left in flight are collected once finished (%d left after %d frames)" % [ShaderWarmup.left_loading.size(), left_frames])
+	var pending_any := false
+	for i in 12:
+		var p := dir.path_join("s%02d.gdshader" % i)
+		if ResourceLoader.load_threaded_get_status(p) == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			pending_any = true
+	_check(not pending_any, "after the Skip: no threaded load still in progress")
+	await process_frame
+	var alive := 0
+	for n in hidden_nodes:
+		if is_instance_valid(n):
+			alive += 1
+	_check(alive == 0 and w.get_child_count() == 0, "stop_staged frees the hidden items (%d alive, %d children)" % [alive, w.get_child_count()])
+	var frames_after := 0
+	while frames_after < 5:
+		await process_frame
+		frames_after += 1
+	_check(w.get_child_count() == 0, "nothing is made after stop_staged")
+	w.queue_free()
+	await process_frame
+	await _test_warm_ahead_stop_blocking(holder)
+	await _test_warm_ahead_adopt(holder)
+
+
+## A Skip never waits on a load in flight: a big shader's threaded load still running is left, not got.
+func _test_warm_ahead_stop_blocking(holder: Node3D) -> void:
+	ShaderWarmup.warm_ahead = "on"
+	ShaderWarmup.shaders.clear()
+	var dir := "user://warm_ahead_stop_big"
+	# Large shader texts so their loads (parse + the renderer's compile) are still running at the Skip.
+	var body := ""
+	for k in 1500:
+		var fn_line: String = "float f%d(float x) { return sin(x * %d.0) + cos(x * %d.5); }\n" % [k, k + 1, k]
+		body += fn_line
+	for i in 10:
+		_write_text(dir.path_join("b%02d.gdshader" % i), "shader_type spatial;\n" + body + "void fragment() { ALBEDO = vec3(f%d(UV.x) * %f); }\n" % [i, float(i) / 10.0])
+	var w: ShaderWarmup = ShaderWarmup.begin_staged(holder, true, [dir], 16) as ShaderWarmup
+	var in_flight := 0
+	for p in w._threaded_paths.keys():
+		if ResourceLoader.load_threaded_get_status(str(p)) == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			in_flight += 1
+	var t0 := Time.get_ticks_usec()
+	w.stop_staged()
+	var stop_us := Time.get_ticks_usec() - t0
+	_check(ShaderWarmup.left_loading.size() <= in_flight and (in_flight == 0 or not ShaderWarmup.left_loading.is_empty()),
+		"an early Skip gets none of the loads in flight (%d left of %d)" % [ShaderWarmup.left_loading.size(), in_flight])
+	print("warm-ahead early stop: %d loads in flight, stop_staged %d us" % [in_flight, stop_us])
+	var frames := 0
+	while not ShaderWarmup.left_loading.is_empty() and frames < 1200:
+		await process_frame
+		frames += 1
+	_check(ShaderWarmup.left_loading.is_empty(), "the early Skip's loads are collected later (%d frames)" % frames)
+	w.queue_free()
+	await process_frame
+
+
+## The next staged warm-up (the menu's) adopts a load a Skip left in flight instead of asking twice.
+func _test_warm_ahead_adopt(holder: Node3D) -> void:
+	ShaderWarmup.warm_ahead = "on"
+	ShaderWarmup.shaders.clear()
+	var dir := "user://warm_ahead_adopt"
+	var p := dir.path_join("a00.gdshader")
+	_write_text(p, "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(0.7, 0.2, 0.4); }\n")
+	_check(ResourceLoader.load_threaded_request(p, "Shader") == OK, "adopt: threaded request made")
+	ShaderWarmup.left_loading[p] = true
+	var w: ShaderWarmup = ShaderWarmup.begin_staged(holder, true, [dir], 16) as ShaderWarmup
+	_check(w.ahead_adopted == 1 and w._threaded_paths.has(p) and not ShaderWarmup.left_loading.has(p),
+		"the next warm-up adopts the Skip's load (%d adopted)" % w.ahead_adopted)
+	var frames := 0
+	while not w.is_done() and frames < 2000:
+		await process_frame
+		frames += 1
+	_check(w.is_done() and ResourceLoader.load_threaded_get_status(p) == ResourceLoader.THREAD_LOAD_INVALID_RESOURCE,
+		"the adopted load is collected by its warm-up (status %d)" % ResourceLoader.load_threaded_get_status(p))
+	w.queue_free()
 	await process_frame
 
 

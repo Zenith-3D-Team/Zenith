@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Models and packs</title>
+<meta name="zenith-doc" content="group=Start-up &amp; content; order=2; summary=How a prototype finds its 3D model across ordered packs, LOD levels, animation, stand-in cards and item models.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}svg .box{fill:var(--panel);stroke:var(--line)}svg .hl{stroke:var(--accent);stroke-width:2.5}
+.sel button.on{border-color:var(--accent);background:var(--code)}#info{min-height:3em;background:var(--code);border-radius:6px;padding:8px 12px}
+.controls button,.controls select,.controls input[type=range]{min-height:36px}.controls select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
+.controls label{display:flex;gap:6px;align-items:center;min-height:36px}.controls input[type=checkbox]{width:20px;height:20px}
+.fig svg.wide{min-width:760px}
+.pk{display:flex;flex-wrap:wrap;gap:6px;align-items:center;border:1px solid var(--line);border-radius:6px;padding:4px 8px;margin:4px 0;background:var(--panel)}
+.pk .nm{flex:1 1 150px;min-width:130px}.pk .st{font-size:13px;color:var(--muted);flex:1 1 150px}
+.pk.found{border-color:var(--ok);border-width:2px}.pk.miss{background:var(--code);color:var(--muted)}.pk.asked{border-color:var(--warn);border-width:2px}
+.pk.off{opacity:.55}
+.pk button{min-width:36px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body><main>
+
+<h1>Models and packs</h1>
+<p class="lead">Every 3D thing Zenith draws comes from a model pack: a folder or zip of <code>.glb</code> files named after Factorio prototypes. Packs are ordered; the first one holding a model wins.</p>
+
+<h2>What it does and why</h2>
+<p>Factorio only has 2D sprites. Zenith needs a 3D model per entity and per item, from several sources with different licences and looks, and it must never go blank when one is missing. So models are found by file name (<code>&lt;prototype-name&gt;.glb</code>, or <code>.gltf</code>) through an ordered list of <b>packs</b>. An entity no pack covers is drawn as Factorio's own picture on a card (when the Factorio pack is on and the install is found), and finally as a coloured box in its map colour. Nothing goes invisible. The list is yours to reorder, switch off, or override model by model.</p>
+
+<h2>Parts and flow</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 960 310" role="img" aria-label="Model lookup flow">
+<rect class="box" x="10" y="20" width="140" height="62" rx="6"/><text x="20" y="42">Prototype name</text><text class="m" x="20" y="60">e.g. assembling-</text><text class="m" x="20" y="74">machine-2</text>
+<rect class="box" x="175" y="20" width="190" height="62" rx="6"/><text x="185" y="42">model_packs.gd</text><text class="m" x="185" y="60">order, choices, family(),</text><text class="m" x="185" y="74">find(), shading()</text>
+<rect class="box" x="390" y="20" width="170" height="62" rx="6"/><text x="400" y="42">model_library.gd</text><text class="m" x="400" y="60">reads the .glb on a</text><text class="m" x="400" y="74">worker thread, CYCLES</text>
+<rect class="box" x="585" y="20" width="170" height="62" rx="6"/><text x="595" y="42">model_lods.gd</text><text class="m" x="595" y="60">levels + shadow stand-in</text><text class="m" x="595" y="74">(worker threads)</text>
+<rect class="box" x="780" y="20" width="170" height="62" rx="6"/><text x="790" y="42">chunk_view.gd + anim.gd</text><text class="m" x="790" y="60">one MultiMesh a model,</text><text class="m" x="790" y="74">moving parts</text>
+<path d="M150 51H175M365 51H390M560 51H585M755 51H780" stroke="var(--accent)" stroke-width="2" fill="none"/>
+<rect class="box" x="175" y="140" width="190" height="62" rx="6"/><text x="185" y="162">packs: fue5, wube3dp,</text><text class="m" x="185" y="180">placeholders + models folder</text><text class="m" x="185" y="194">(Zenith.zip, folders, loose)</text>
+<rect class="box" x="390" y="140" width="170" height="62" rx="6"/><text x="400" y="162">model_textures.gd</text><text class="m" x="400" y="180">mipmapped textures;</text><text class="m" x="400" y="194">model_skin.gd baked bones</text>
+<rect class="box" x="585" y="140" width="170" height="62" rx="6"/><text x="595" y="162">looks.gd + shaders</text><text class="m" x="595" y="180">pack shading: PBR or</text><text class="m" x="595" y="194">Factorio-style</text>
+<rect class="box" x="175" y="235" width="190" height="62" rx="6"/><text x="185" y="257">sprite_standins.gd</text><text class="m" x="185" y="275">Factorio's picture on a card</text><text class="m" x="185" y="289">(the Factorio pack)</text>
+<rect class="box" x="390" y="235" width="170" height="62" rx="6"/><text x="400" y="257">item_models.gd</text><text class="m" x="400" y="275">items/&lt;item&gt;.glb, bands</text><text class="m" x="400" y="289">near / mid / far</text>
+<rect class="box" x="585" y="235" width="170" height="62" rx="6"/><text x="595" y="257">item_cards.gd</text><text class="m" x="595" y="275">one MultiMesh per item</text><text class="m" x="595" y="289">type</text>
+<path d="M270 82V140M475 82V140M670 82V140M270 202V235M475 202V235M560 266H585" stroke="var(--muted)" stroke-dasharray="4 3" fill="none"/>
+</svg>
+<figcaption>Solid: a model's life from lookup to moving parts. Dashed: where each stage reads from or what it uses.</figcaption></figure>
+
+<h2>Interactive: walk the lookup order</h2>
+<p>Pick a prototype, reorder or switch off the packs, then press Step. Whether FUE5, Wube3DP and Placeholders hold a model for each prototype is real: I looked for the file <code>&lt;name&gt;.glb</code> in each built-in pack folder in this checkout. The Zenith pack's contents are not in the repository, so you tick whether it has the model (illustration). The rules are from <code>ModelPacks</code>: a family choice wins if that pack is in use and has the model; assembling machines 1-3 prefer Placeholders over FUE5/Wube3DP (<code>--assembler-models=old</code> turns this off), though a pack of your own still beats it; otherwise the first pack in use holding the model wins; the Factorio pack, where it stands, answers with its picture.</p>
+<div class="controls sel" id="protos"></div>
+<div class="controls">
+<label><input type="checkbox" id="zhas"> Zenith pack holds this model (illustration)</label>
+<label><input type="checkbox" id="dch" checked> Owner's default choices (0.3.1)</label>
+<label><input type="checkbox" id="asm" checked> Assemblers prefer Placeholders</label>
+</div>
+<div id="packs"></div>
+<div class="controls"><button id="step">Step</button><button id="all">Show result</button><button id="rst">Reset</button></div>
+<div id="info">Pick a prototype, then press Step.</div>
+
+<h2>The packs</h2>
+<ul>
+<li><b>Placeholders</b> (<code>client/assets/models/packs/placeholders/</code>): Zenith's own models, built from Factorio's sprites, covering Nauvis and Space Age entities, with item meshes in <code>items/</code> (198 <code>.glb</code> files counted there). Last of the built-ins by default.</li>
+<li><b>Wube3DP</b> (<code>.../wube3dp/</code>, 94 <code>.glb</code> files counted): Wube's published 3D-printable models, converted (CC BY-NC).</li>
+<li><b>FUE5</b> (<code>.../fue5/</code>, 142 <code>.glb</code> files counted): FUE5's textured models, adapted (CC BY-NC-SA 3.0). Top of the built-ins by default.</li>
+<li><b>Zenith pack</b>: Vasillo's textured models, shipped as <code>models/Zenith.zip</code> beside the program (<code>package.py --models</code>); unpacked once into <code>user://model-packs/</code> on a worker thread, again only when the zip changes. An old <code>Default.zip</code> is read as Zenith. It sits above the built-ins like any pack from the models folder.</li>
+<li><b>Factorio</b> (<code>FACTORIO_ID</code>): not files in the repo. The player's install supplies each entity's own picture on a camera-facing card (<code>sprite_standins.gd</code>) and each item's icon card. It is a pack in the list like the others: it can be moved or switched off (off: such entities are Zenith's coloured box).</li>
+<li><b>Your own</b>: the models folder beside Zenith: loose <code>.glb</code> files (the pack "Loose models"), folders, or zips, read without unpacking by hand. A new pack goes on top, on. The Model packs window orders and switches them (<code>settings.cfg</code> <code>[model_packs]</code> <code>order</code>, <code>off</code>, <code>choices</code>).</li>
+</ul>
+<p>Rules: the higher pack wins when two have a model of one name; within a pack the model nearest its top wins, then <code>.glb</code> over <code>.gltf</code>. A model's <em>family</em> (a prototype with its direction, curve, piece and pose variants) can be taken from a pack of the player's choice whatever the order (<code>family()</code>, <code>choice()</code>). <code>--models=&lt;dir&gt;</code> is one more pack for that run, filling only gaps unless <code>--models-first</code>. Models: 1 unit = 1 tile, origin at the footprint centre, facing north baked in. A pack that holds a copy of any of the install's own files is refused whole (<code>pack_check.gd</code>).</p>
+<p>A new settings file gets the owner's choices (<code>DEFAULT_MODEL_CHOICES</code> in <code>settings.gd</code>): <code>big-biter</code>, <code>big-spitter</code> and <code>biter-spawner</code> from Placeholders (its rigged ones, which would otherwise lose to Wube3DP by the order), <code>lab</code> and <code>pumpjack</code> from FUE5. <code>--default-model-choices=off</code> gives the pack order alone. Saved choices, even an empty set, stay the player's.</p>
+<p>A pack may carry more than models, with the same order and switches: an <code>items/</code> folder (item models), <code>icons/</code> (replace Factorio's icons in Zenith's UI), <code>sounds/</code> (Ogg Vorbis, file for file in place of Factorio's), <code>tiles/</code> (ground textures) and <code>decoratives/</code>. Each has its own off switch (<code>--pack-sounds=off</code>, <code>--pack-tiles=off</code>, <code>--pack-decoratives=off</code>). A building can also use another pack's model just for itself: the Model button in its window (<code>building_models.gd</code>, <code>model_chooser.gd</code>) keeps the choice per save and building; nothing goes to the game.</p>
+
+<h2>Per-model shading</h2>
+<p>How a pack's textured materials are drawn is decided per model, in this order (<code>ModelPacks.model_shading()</code>): your override for that model (Model packs window, <code>pbr_models</code>), then the pack's own <code>pack.json</code> <code>"shading_models"</code>, then your pack-level toggle (<code>pbr_packs</code>), then <code>pack.json</code>'s <code>"shading"</code>. <code>"pbr"</code> draws as the file says (glTF PBR), <code>"factorio"</code> uses Zenith's Factorio-style balance. FUE5, Wube3DP and Placeholders default to PBR; the Factorio pack is always Factorio-style, and <code>--fue5-pbr=off</code>, <code>--wube3dp-pbr=off</code>, <code>--placeholder-pbr=off</code> force a pack to Factorio-style. <code>--pack-shading=factorio</code> (or Settings &rarr; Graphics &rarr; Advanced) does it for every pack.</p>
+
+<h2>Levels of detail, animation, items</h2>
+<h3>Levels of detail of a model</h3>
+<p><code>model_lods.gd</code> builds on worker threads: a <b>shadow stand-in</b> per model (bare positions with Godot's automatic LODs, drawn only into the sun's shadow map: the shadow pass drew every caster about four times, once per shadow split, so on a 20,000-entity base about 20 million triangles a frame against 0.5 million in view, as the code's comment says) and up to <code>MAX_LEVELS</code> = 3 simplified levels of the model, kept only if the silhouette and visible parts survive and each saves at least 20% of the triangles (<code>LEVEL_SAVING</code>). Surfaces under <code>MIN_TRIANGLES</code> = 200 get none. Each chunk picks a level by the size of a screen pixel at its nearest point against Settings &rarr; Graphics &rarr; Level of detail, with hysteresis (<code>HYSTERESIS</code> = 1.2) so levels do not flicker, and a dithered cross-fade over <code>FADE_SECONDS</code> = 0.3. Machine states and moving parts stay in step whatever level the body is at. Until a model's job is done its chunks draw it whole.</p>
+<h3>Animation</h3>
+<p><code>anim.gd</code> moves named parts in a model, mostly in the model shader from each instance's state, written only when that state changes, never per frame: spinning parts turn while the machine works, glowing surfaces (<code>anim_glow_*</code>) fade with the working state, and <code>ModelLibrary.CYCLES</code> lists cycling parts, e.g. the burner drill's gears (<code>gear_bmd_ns</code>: swing a quarter turn, period 2.133 s) and pistons or crusher jaws that slide or swing once per loop. A modeller's own skeleton animation is baked into a texture by <code>model_skin.gd</code> and blended by the shader. Vehicles and robots are animated by <code>vehicle_anim.gd</code> on the movers' nodes (spidertron legs, wheels, and so on). Parts are instance data, so a whole chunk of machines animates in one draw.</p>
+<h3>Stand-in cards</h3>
+<p>An entity without a model is drawn as its Factorio picture on a card standing on its footprint (<code>sprite_standins.gd</code>), facing Factorio's camera, composed from the picture's layers read from the install or the mod's files on a worker thread; the card casts the shadow. An unmodelled mod entity is drawn the same way; with the Factorio pack off or no install found it is a coloured box.</p>
+<h3>Items and their distance bands</h3>
+<p><code>item_models.gd</code> finds <code>items/&lt;item&gt;.glb</code> through the same pack order. Placeholders' item models are a few dozen triangles with their colours in the vertices (made by <code>tools/models/items.py</code>), so every item type shares one plain material and draws as one MultiMesh (<code>item_cards.gd</code>). A modeller's item with pictures or see-through glass keeps its own materials. Items without a model are icon cards lying face up, or small blocks. Built-in item scenes are read on the job pool so a walk does not stall.</p>
+<p>Items on belts are drawn in three <b>bands</b> by distance, each its own MultiMesh: band 0 the full model (with a flask's glass), band 1 a merged, opaque, glassless LOD1, band 2 a 10-triangle proxy box shaped like the model (or the icon card with <code>--item-lod2=icon</code>). Bands are per item by distance from the character (and bounded by the zoom: an item under 36 px a tile on screen goes to band 1, under 18 px to band 2, <code>--item-lod-bands=all</code> keeps the flat distances). Constants in <code>item_cards.gd</code>: <code>CHAR_LOD_D1</code> 28 and <code>CHAR_LOD_D2</code> 56 tiles at Medium (the code's comment: Low about 12 / 24, High 36 / 73, Ultra 49 / 90).</p>
+<div class="controls"><label>Distance from the character: <span id="bd_v">20</span> tiles <input type="range" id="bd" min="0" max="100" value="20"></label>
+<label>Level of detail <select id="bq"><option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High</option><option value="ultra">Ultra</option></select></label></div>
+<div id="bdinfo"></div>
+
+<h2>Why it is built this way</h2>
+<p>Models are found by file name through packs so that sources with different licences stay separate files (nothing of Wube's is ever copied into the repo; the Factorio pack is only the player's own install), and so that the player, not the code, decides who wins. Everything repeated is drawn with <code>MultiMeshInstance3D</code> (one per chunk per mesh), so state and animation live in per-instance data rather than in nodes. Level-of-detail meshes are made on worker threads and kept only when they look right, because a pop at one distance is worse than a few extra triangles.</p>
+
+<h2>Switches</h2>
+<div class="tablewrap"><table><tr><th>Switch</th><th>What it does</th></tr>
+<tr><td><code>--models=&lt;dir&gt;</code> / <code>--models-first</code></td><td>One more pack for this run (gaps only unless first).</td></tr>
+<tr><td><code>--no-custom-models</code></td><td>Leave the models folder's packs out; built-ins stay.</td></tr>
+<tr><td><code>--fue5-pbr=off</code>, <code>--wube3dp-pbr=off</code>, <code>--placeholder-pbr=off</code></td><td>Draw that pack with Zenith's Factorio-style shading instead of PBR.</td></tr>
+<tr><td><code>--pack-shading=factorio</code></td><td>Factorio-style shading for every pack (also Settings &rarr; Graphics &rarr; Advanced).</td></tr>
+<tr><td><code>--assembler-models=old</code></td><td>Pure pack order for assembling machines (rebuilt Placeholders otherwise take precedence).</td></tr>
+<tr><td><code>--default-model-choices=off</code></td><td>A new settings file gets no default choices (the pack order alone).</td></tr>
+<tr><td><code>--vehicle-anim=old</code></td><td>Previous car/tank look and animation.</td></tr>
+<tr><td><code>--item-pictures=off</code>, <code>--item-materials=old</code></td><td>Item models by plain colours; or the old one-picture-only drawing of multi-material items.</td></tr>
+<tr><td><code>--item-lod=off</code></td><td>Keep multi-surface items (glass, several passes) whole at all distances instead of the merged opaque mesh.</td></tr>
+<tr><td><code>--item-lod-split=off</code>, <code>--item-lod-bands=all</code>, <code>--item-lod-blend=off</code>, <code>--item-lod-mode=global</code>, <code>--item-lod2=icon</code></td><td>Legacy single-MultiMesh items; flat character-anchored bands; no gradual blend between bands; the older zoom-wide tiers; icon cards instead of proxy boxes in the far band.</td></tr>
+</table></div>
+<p>More are in <code>docs/SWITCHES.md</code> and <code>client/scripts/switches.gd</code>.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>FUE5's first 39 models lost their moving parts and glow in the conversion (open item in STATUS.md).</li>
+<li>The rebuilt assembling machines 1-3 (<code>assembly_machine_animations_factorio</code>) and the cars and tanks are headless-verified; the window check is pending.</li>
+<li>Zoom-based entity LOD (<code>alt/zoom-lod</code>) and the science-pack band fix (<code>fix/flask-lod</code>) are not merged: measured headless only, no GPU numbers.</li>
+<li>Unmodelled mod entities are picture cards, not 3D; there is no 3D foliage yet (open item C14).</li>
+<li>FUE5 (CC BY-NC-SA 3.0) and Wube3DP (CC BY-NC) are credited in <code>CREDITS.md</code>; models for entities Zenith does not yet cover come from the order's next pack, then the picture card.</li>
+<li>The page's pack file counts are of the files in the checkout on main when this page was verified; they change as packs grow.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/world/model_packs.gd</code>: pack discovery, order, choices, families, shading (its header comment is the best reference).</li>
+<li><code>client/scripts/world/model_library.gd</code>: models folder, loading, <code>CYCLES</code>.</li>
+<li><code>client/scripts/world/building_models.gd</code>, <code>client/scripts/menu/model_packs_window.gd</code>: per-building choice and the Model packs window.</li>
+<li><code>client/scripts/world/model_textures.gd</code>, <code>model_skin.gd</code>: textures and baked skeletal animation.</li>
+<li><code>client/scripts/world/model_lods.gd</code>, <code>anim.gd</code>, <code>vehicle_anim.gd</code>: levels and motion.</li>
+<li><code>client/scripts/world/sprite_standins.gd</code>, <code>item_models.gd</code>, <code>item_cards.gd</code>: stand-ins and items.</li>
+<li>PROGRESS.md anchors: #assembling-machine-anims, #walk-stutter, #vasillo-pack, #belt-bands, #zoom-lod.</li>
+</ul>
+
+</main><script>
+(function(){
+var $=function(i){return document.getElementById(i);};
+/* real coverage of the built-in packs: file <name>.glb exists in the pack folder (checked in this checkout) */
+var P={
+ "transport-belt":{fue5:1,wube3dp:1,placeholders:1},
+ "lab":{fue5:1,wube3dp:0,placeholders:1},
+ "big-biter":{fue5:0,wube3dp:1,placeholders:1},
+ "assembling-machine-1":{fue5:0,wube3dp:1,placeholders:1},
+ "assembling-machine-2":{fue5:0,wube3dp:0,placeholders:1},
+ "some-mod-machine":{fue5:0,wube3dp:0,placeholders:0}
+};
+var DEFAULT_CHOICE={"big-biter":"placeholders","lab":"fue5"};
+var ASSEMBLERS={"assembling-machine-1":1,"assembling-machine-2":1,"assembling-machine-3":1};
+var packs=[{id:"zen",name:"Zenith pack (zip)",on:true,custom:true},{id:"fue5",name:"FUE5",on:true},{id:"wube3dp",name:"Wube3DP",on:true},{id:"placeholders",name:"Placeholders",on:true},{id:"factorio",name:"Factorio (install)",on:true}];
+var cur=null,shown=0,trace=[],result="";
+var holder=$("protos"),pk=$("packs"),info=$("info");
+Object.keys(P).forEach(function(k){var b=document.createElement("button");b.textContent=k;b.dataset.k=k;b.onclick=function(){cur=k;reset();};holder.appendChild(b);});
+function has(p){if(p.id==="zen")return $("zhas").checked;if(p.id==="factorio")return false;return P[cur][p.id]===1;}
+function compute(){
+ trace=[];result="";
+ var dc=$("dch").checked,asm=$("asm").checked;
+ var byId={};packs.forEach(function(p){byId[p.id]=p;});
+ var ch=DEFAULT_CHOICE[cur];
+ if(dc&&ch){
+  var cp=byId[ch];
+  if(cp.on&&has(cp)){trace.push({id:ch,t:"The saved choice for this model is "+cp.name+"; it is in use and has the model, so it wins whatever the order."});result="found:"+ch;return;}
+  trace.push({id:ch,t:"Choice names "+cp.name+" but it is off or has no model: the order decides."});
+ }
+ if(asm&&ASSEMBLERS[cur]&&byId.placeholders.on&&has(byId.placeholders)){
+  for(var i=0;i<packs.length;i++){var p=packs[i];if(p.custom&&p.on&&has(p)){trace.push({id:p.id,t:p.name+" is a pack of your own and has it: it still beats the assembler rule."});result="found:"+p.id;return;}}
+  trace.push({id:"placeholders",t:"Assembling machines 1-3 prefer the rebuilt Placeholders over FUE5 and Wube3DP."});result="found:placeholders";return;
+ }
+ for(var j=0;j<packs.length;j++){
+  var q=packs[j];
+  if(!q.on){trace.push({id:q.id,t:q.name+" is switched off: skipped."});continue;}
+  if(q.id==="factorio"){trace.push({id:q.id,t:"The Factorio pack answers with the entity's own picture on a card facing Factorio's camera."});result="card";return;}
+  if(has(q)){trace.push({id:q.id,t:q.name+" has a model of this name: the higher pack wins, lower ones are never asked."});result="found:"+q.id;return;}
+  trace.push({id:q.id,t:q.name+" has no model of this name: ask the next pack down."});
+ }
+ trace.push({id:"box",t:"No pack in use has it and the Factorio pack is off: a box in the entity's map colour, so it never goes invisible."});result="box";
+}
+function render(){
+ var h="";
+ packs.forEach(function(p,i){
+  var cls="pk",st="";
+  var tr=null;for(var k=0;k<Math.min(shown,trace.length);k++){if(trace[k].id===p.id)tr=trace[k];}
+  if(!p.on)cls+=" off";
+  if(cur&&tr){var isRes=(result==="found:"+p.id||(result==="card"&&p.id==="factorio"));cls+=isRes&&shown>=trace.length?" found":(isRes?" asked":" miss");st=tr.t;}
+  else if(cur&&p.id!=="factorio")st=has(p)?"holds a model":"no model";
+  h+='<div class="'+cls+'"><span class="nm">'+(i+1)+'. '+p.name+'</span><span class="st">'+st+'</span><button data-up="'+i+'" aria-label="Move up">&uarr;</button><button data-dn="'+i+'" aria-label="Move down">&darr;</button><button data-on="'+i+'">'+(p.on?"On":"Off")+'</button></div>';
+ });
+ pk.innerHTML=h;
+ Array.prototype.forEach.call(pk.querySelectorAll("button"),function(b){b.onclick=function(){
+  var a=b.dataset;
+  if(a.up!==undefined){var i=+a.up;if(i>0){var t=packs[i];packs[i]=packs[i-1];packs[i-1]=t;}}
+  if(a.dn!==undefined){var j=+a.dn;if(j<packs.length-1){var u=packs[j];packs[j]=packs[j+1];packs[j+1]=u;}}
+  if(a.on!==undefined){packs[+a.on].on=!packs[+a.on].on;}
+  reset();};});
+}
+function msg(){
+ if(!cur){info.textContent="Pick a prototype, then press Step.";return;}
+ if(shown===0){info.textContent="Press Step to ask the first pack.";return;}
+ var last=trace[Math.min(shown,trace.length)-1];
+ var done=shown>=trace.length;
+ info.textContent=(done?"Result: "+(result==="card"?"Factorio's picture on a card.":result==="box"?"a coloured box.":"model from "+result.split(":")[1]+".")+" ":"")+last.t;
+}
+function reset(){
+ Array.prototype.forEach.call(holder.children,function(b){b.className=b.dataset.k===cur?"on":"";});
+ shown=0;if(cur)compute();render();msg();
+}
+$("step").onclick=function(){if(!cur){msg();return;}if(shown<trace.length)shown++;render();msg();};
+$("all").onclick=function(){if(!cur){msg();return;}shown=trace.length;render();msg();};
+$("rst").onclick=reset;
+["zhas","dch","asm"].forEach(function(i){$(i).onchange=reset;});
+render();
+
+/* item bands: constants from item_cards.gd comment (distance from character) */
+var BANDS={low:[12,24],medium:[28,56],high:[36,73],ultra:[49,90]};
+function bands(){
+ var d=+$("bd").value,b=BANDS[$("bq").value];
+ $("bd_v").textContent=d;
+ var band=d<b[0]?0:(d<b[1]?1:2);
+ var names=["band 0: the full model (a flask keeps its glass)","band 1: merged, opaque, glassless LOD1","band 2: a 10-triangle proxy box (or the icon card with --item-lod2=icon)"];
+ $("bdinfo").innerHTML="<div class='callout'>At "+d+" tiles, "+$("bq").value+" quality (edges "+b[0]+" and "+b[1]+" tiles): <b>"+names[band]+"</b>. This is the flat, character-anchored rule; zoomed out, an item under 36 / 18 px a tile also moves to band 1 / 2 whatever its distance.</div>";
+}
+$("bd").oninput=bands;$("bq").onchange=bands;bands();
+window.__compute=function(proto,opts){cur=proto;compute();return {result:result,trace:trace.length};};
+})();
+</script></body></html>

@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Belt simulation</title>
+<meta name="zenith-doc" content="group=Belts; order=1; summary=Zenith runs Factorio's belt rules itself and corrects the run with the game's reads, drops and splitter hints.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+.sw{font-size:13px}.sw td:first-child{min-width:12em}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+select,label{font-size:14px}
+.controls button,.controls select,.controls input{min-height:32px}
+.controls input[type=range]{width:min(320px,70vw)}
+.fig canvas.w{min-width:640px}.fig svg.w{min-width:720px}
+.cap{min-height:3.4em}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Belt simulation</h1>
+<p class="lead">Factorio keeps the real belts on its server. Zenith keeps its own copy of the belt rules in the client, so items glide smoothly on every frame, and uses the game's messages only to <em>correct</em> that copy.</p>
+
+<h2>What it does and why</h2>
+<p>The game sends belt news over a UDP link with a small, uneven delay, far less often than a screen draws. Drawing straight from those messages would make items jump. So the client runs Factorio's belt rules itself (lane speeds, gaps of a quarter tile, side-loads, splitters) in C++ (<code>BeltSimNative</code>, <code>client/native/belt_sim/src/belt_sim_native.cpp</code>), with a GDScript twin (<code>client/scripts/world/belt_sim.gd</code>) that has to give the same answers. The bridge sends the starting state once, then only changes and reads. Anything the game says wins; the simulation fills the gaps between messages.</p>
+<p>Two words used below. A <b>lane</b> is one side of a belt (two lanes a belt); a <b>read</b> is the bridge looking at a lane in the game and sending every item on it with the game tick it looked on. A straight run of belts is one <b>line</b> in Factorio's own rules, so the simulation steps it as one (<code>docs/BELT-RULES.md</code> section 4).</p>
+
+<h2>Diagram: where the data goes</h2>
+<figure class="fig">
+<svg class="w" viewBox="0 0 1040 278" role="img" aria-label="Data flow from Factorio through the bridge mod to the client simulation and drawing">
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+<rect class="box a" x="10" y="20" width="170" height="100" rx="8"/><text x="95" y="45" text-anchor="middle">Factorio 2.1</text><text class="m" x="95" y="64" text-anchor="middle">real belts, splitters,</text><text class="m" x="95" y="80" text-anchor="middle">inserters (the truth)</text>
+<rect class="box a" x="220" y="20" width="290" height="225" rx="8"/><text x="365" y="42" text-anchor="middle">Bridge mod (Lua)</text>
+<text class="m" x="365" y="64" text-anchor="middle">scripts/belt_sim.lua: the "bs" update</text>
+<text class="m" x="365" y="84" text-anchor="middle">belt_sim_scan.lua: the square, chunk caches</text>
+<text class="m" x="365" y="104" text-anchor="middle">belt_sim_watch.lua: watched lanes, drift checks</text>
+<text class="m" x="365" y="124" text-anchor="middle">belt_sim_read.lua: lane reads (sl), loading</text>
+<text class="m" x="365" y="144" text-anchor="middle">belt_sim_write.lua: JSON / binary writers</text>
+<text class="m" x="365" y="164" text-anchor="middle">belt_sim_options.lua: /f3d-bs switches</text>
+<text class="m" x="365" y="184" text-anchor="middle">belt_items.lua: hand drops (ie kind 6), far icons</text>
+<text class="m" x="365" y="204" text-anchor="middle">splitter crossing hints (sx in bs)</text>
+<text class="m" x="365" y="230" text-anchor="middle">budget: work units per update</text>
+<rect class="box b" x="560" y="20" width="240" height="225" rx="8"/><text x="680" y="42" text-anchor="middle">Client: the simulation</text>
+<text class="m" x="680" y="66" text-anchor="middle">net/bridge.gd, net/wire_decode.gd</text>
+<text class="m" x="680" y="92" text-anchor="middle">world/belt_items.gd (the job)</text>
+<text class="m" x="680" y="112" text-anchor="middle">BeltSimNative (C++, canonical)</text>
+<text class="m" x="680" y="132" text-anchor="middle">world/belt_sim.gd (twin)</text>
+<text class="m" x="680" y="158" text-anchor="middle">applies a read as of ITS tick,</text>
+<text class="m" x="680" y="178" text-anchor="middle">holds drops, follows hints,</text>
+<text class="m" x="680" y="198" text-anchor="middle">asks again with bre</text>
+<rect class="box b" x="850" y="20" width="180" height="100" rx="8"/><text x="940" y="45" text-anchor="middle">Drawing</text><text class="m" x="940" y="64" text-anchor="middle">BeltDrawNative,</text><text class="m" x="940" y="80" text-anchor="middle">belt_lattice.gd ...</text><text class="m" x="940" y="96" text-anchor="middle">(page "Drawing belt items")</text>
+<path class="ar" d="M180 70H220" marker-end="url(#h)"/><path class="ar" d="M510 70H560" marker-end="url(#h)"/><path class="ar" d="M800 70H850" marker-end="url(#h)"/>
+<text class="m" x="535" y="62" text-anchor="middle">UDP</text>
+<path class="ar" d="M680 245V258H95V122" marker-end="url(#h)" stroke-dasharray="4 4"/><text class="m" x="400" y="274" text-anchor="middle" style="font-size:11px">client's requests (bfar: how far, bre: read these lanes) go back</text>
+</svg>
+<figcaption>Solid: the game's news going to the client. Dashed: the client's requests going back, which decide what the bridge reads next. File names are from <code>mod/factorio-3d-bridge/scripts/</code> and <code>client/scripts/</code>.</figcaption></figure>
+
+<h3>The messages, in plain words</h3>
+<div class="tablewrap"><table class="sw">
+<tr><th>Message</th><th>Direction</th><th>What it carries (from <code>docs/PROTOCOL.md</code>)</th></tr>
+<tr><td><code>bs</code></td><td>bridge &rarr; client</td><td>One belt update, in parts: <code>p</code> ticks between updates, <code>w</code> work units it took, the loaded square <code>fx</code>, <code>fy</code>, <code>fr</code>, <code>ld</code> while lanes are still loading.</td></tr>
+<tr><td><code>lm</code> (in <code>bs</code>)</td><td>bridge &rarr; client</td><td>A lane's meta: key, kind (straight, curve, underground, splitter input/output, loader...), length and step in 1/256 tile, where it runs, what it feeds.</td></tr>
+<tr><td><code>sl</code> (in <code>bs</code>)</td><td>bridge &rarr; client</td><td>A read: the tick it was taken on, then every item front first (unique id, item, position in 1/256 tile, stack).</td></tr>
+<tr><td><code>pc</code>, <code>pu</code></td><td>bridge &rarr; client</td><td>A drift check: only count, front and back position (and for packed lanes the front and back ids). The client compares with its own state at that tick.</td></tr>
+<tr><td><code>bre</code></td><td>client &rarr; bridge</td><td>"Read these lanes in full" (at most 512 keys) when a check disagrees or a lane's meta never came.</td></tr>
+<tr><td><code>sx</code> (in <code>bs</code>)</td><td>bridge &rarr; client</td><td>Splitter crossing hints, 7 integers a record: splitter, side, tick, the items on its two outputs and at its two inputs' fronts. Binary wire version 5 or later, or JSON.</td></tr>
+<tr><td><code>sh</code>, <code>ew</code>, <code>dl</code>, <code>of</code></td><td>bridge &rarr; client</td><td>Splitter inputs found as the last read left them; a wall for a lane that leads out of the square; lanes no longer sent; belts switched off by a circuit.</td></tr>
+<tr><td><code>ie</code> kind 6</td><td>bridge &rarr; client</td><td>An item put on a belt with no inserter (the Z key's drop), told on the tick it was put.</td></tr>
+<tr><td><code>bfar</code></td><td>both ways</td><td>Client: how far to simulate (<code>n</code>), far icons out to <code>r</code>, <code>st</code> 1 for static snapshots, <code>fs</code> for full view. Bridge: far lane icons per chunk.</td></tr>
+</table></div>
+
+<h2>Interactive 1: a late read, old rule against new rule</h2>
+<p>A read is a photograph of a lane taken by the game at tick <em>T</em>. By the time it reaches the client the lane has moved on. The two rows are the game's lane (truth) and Zenith's simulated lane. Zenith's copy starts slightly off. Press <b>Inject read</b>: it is photographed now and arrives 0.6 s later. With the <b>old</b> rule the photo is used as if it were fresh and the items jump <em>back</em>; with the <b>new</b> rule (<code>--belt-sim-read-age</code>) it is aged forward by the delay and the items land where the game has them.</p>
+<div class="fig">
+<div class="controls">
+<button id="l_play">Pause</button><button id="l_step">Step 0.1 s</button><button id="l_inj">Inject read</button>
+<label>Rule: <select id="l_rule"><option value="new">new: read is aged</option><option value="old">old: read taken as fresh</option></select></label>
+<button id="l_drift">Add drift to sim</button><span class="stat" id="l_stat"></span>
+</div>
+<canvas class="w" id="lane" width="1000" height="190"></canvas>
+<figcaption>An illustration, not a recording: one lane of 10 tiles looping at yellow-belt speed (1.875 tiles/s, 8/256 tile a tick, <code>docs/BELT-RULES.md</code> section 1). The 0.6 s delay is made up. The dashed ghost shows the photo while it is in flight.</figcaption>
+</div>
+
+<h2>Interactive 2: step through a junction</h2>
+<p>Pick a scene and press Next. Each has the old behaviour and the current one side by side through the Rule box. The tick numbers and distances are drawn to show the idea; the rules themselves (a quarter tile gap, 64/256, the order Factorio steps lines in) are the measured ones.</p>
+<div class="fig">
+<div class="controls">
+<label>Scene: <select id="s_scene"><option value="t">T-junction: late read</option><option value="cut">T-junction: who goes first</option><option value="sp">Splitter input: held item</option></select></label>
+<label>Rule: <select id="s_rule"><option value="new">new</option><option value="old">old (before the fix)</option></select></label>
+<button id="s_prev">&larr; Back</button><button id="s_next">Next &rarr;</button><span class="stat" id="s_n"></span>
+</div>
+<svg class="w" id="s_svg" viewBox="0 0 700 190" width="700" height="190" role="img" aria-label="Junction step-through"></svg>
+<p id="s_cap" class="cap"></p>
+</div>
+
+<h2>Interactive 3: a Z drop, and the game's hold</h2>
+<p>When the player drops an item on a belt with Z, Factorio puts it where it lands, however close to its neighbours, then <em>holds</em> every item that is closer than 64/256 tile behind the one ahead until the gap is 64. Zenith used to move the pair as one block, keeping the short gap, so the item ran ahead of the game's until the next read. The numbers below are the real ones: the belt step is 8/256 tile a tick (yellow belt) and the hold gap is 64/256. A drop 9/256 behind its neighbour stands about 7 ticks in the game, one landing 3/256 in front of an item makes that item stand about 8 (measured on a scratch Factorio 2.1 server, entry <code>#zdrop-sync</code>).</p>
+<div class="fig">
+<div class="controls">
+<label>Gap at the drop (1/256 tile) <input type="range" id="z_gap" min="1" max="63" value="9"> <span id="z_gv" class="stat"></span></label>
+<label>Rule: <select id="z_rule"><option value="new">new: hold like the game</option><option value="old">old: move as one block</option></select></label>
+<button id="z_play">Pause</button><button id="z_step">Step 1 tick</button><button id="z_reset">Drop again</button>
+</div>
+<canvas class="w" id="zd" width="1000" height="200"></canvas>
+<figcaption>Top row the game, bottom row Zenith's simulation. The front item (blue) moves 8/256 a tick; the dropped item (orange) is the one that is held. The scale is 1 tile = 200 pixels. The read that eventually corrects the old rule is not drawn.</figcaption>
+<p class="stat" id="z_stat"></p>
+</div>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><b>Initial state and changes.</b> Lanes are sent in full once (<code>lm</code> + <code>sl</code>); after that only what the belts cannot explain by themselves: lanes something besides belts touches (inserters' pickup and drop belts, drills' drop belts, loaders, splitters, circuit-connected belts, the square's outermost ring), anything built, mined, rotated or destroyed nearby, belts switched off, and lanes leaving the square. Lanes fed from outside what is sent (<code>feed_edges</code>) are checked on every update.</li>
+<li><b>Drift checks.</b> Every other lane gets a cheap <code>pc</code> check about every 32 updates (<code>M.pc_every = 32</code>; a lane whose checks keep agreeing is checked half as often each time, at most every 3,600 ticks, <code>quiet_pc_max</code>). The client compares it with its own state at that tick and asks again with <code>bre</code> if they differ. A side join asks for its lane with <code>bre</code> at most every 250 ms a lane in view (<code>--belt-sim-side-ask</code>).</li>
+<li><b>Reads and their age.</b> A read that reaches the client after its tick is applied "as of the simulation's tick": each item is moved on by what the simulation has done since. A read older than the lane's newest is dropped (<code>--belt-sim-read-age</code>, on). Every read and check names its own tick; the bridge carries nothing forward.</li>
+<li><b>Side-loads / T-junctions.</b> Factorio's rules were already followed. The bug was in late reads: a read from before an item went through the side-load pulled it back to the side belt's end and left a hole that the other side lane filled; a waiting side lane was aged as if it flowed; the main line, stepped every tick, was not aged at all, so items went back and on again. Now reads at a side-load are placed where the game can have them (<code>--belt-sim-side-read</code>; replay of a real run 1,799 item-ticks off before, 0 after). Then two more fixes from a second video: <code>--belt-sim-side-cut</code> (below) and <code>--belt-sim-side-ask</code>.</li>
+<li><b>Who goes first at a side-load.</b> Which of a side-load's two lines Factorio updates first depends on their sleeping and waking, which the client cannot see. When the side line goes first, its item cuts in ahead of the main-lane items behind the join point, however close (measured 37 of 37 joins), and they stand until 64/256 behind it; an item ahead within 64 still puts it 64 behind that item. The simulation used to make the side item wait behind. Now it cuts in when the simulation steps the side line first, and each join asks for its lane (<code>bre</code>) so a join that came out a step off is put right early instead of at the next splitter.</li>
+<li><b>Splitters.</b> The game chooses which output an item takes; Zenith cannot guess that, so the bridge sends <em>crossing hints</em> (<code>sx</code>). The client holds an item that a hint still has at an input's front and sends a crossing item into the output the hint puts it on (<code>--belt-sim-split-hints</code>). Hints are not sent for sides whose lanes are all packed with one kind of item, and have their own 400 work units an update (<code>hint_units</code>, constant in <code>belt_sim.lua</code>) apart from the 2,000 <code>extra_units</code> for accuracy-only reads.</li>
+<li><b>The splitter wake fix.</b> A hint that held the input's front item, with both outputs standing still (a quiet base), put the input line to sleep and nothing woke it when the hold ended, so the item waited for the next read of the splitter (the owner's "stuck for a second"). Now it is tried again on the tick the hold ends (<code>--belt-sim-split-wake-held</code>), in both twins.</li>
+</ul>
+
+<h2>The Z-drop path, step by step</h2>
+<ol>
+<li><b>Flight.</b> Z starts the item's icon flying from the character to the spot (<code>--zdrop-anim</code>), at most 0.5 s (<code>DROP_FLY_MAX_SEC</code>).</li>
+<li><b>Stand-in.</b> At once, <code>Job._drop_sim_place</code> in <code>belt_items.gd</code> puts a stand-in item into the simulation on the lane under the cursor, with an id of its own (<code>DROP_SIM_UID0 = 1 &lt;&lt; 40</code>, never a game id), on the game's tick at the drop. It is shown only from the flight's end (<code>--zdrop-wait=land</code>).</li>
+<li><b>The game's put.</b> The bridge tells the real put on the tick it happens (<code>ie</code> kind 6) and reads the drop's lanes first in its next update (<code>/f3d-perf drop_read_now</code>). The simulation puts the game's item in at the put's tick and removes the stand-in on that same tick (queue kind 7, <code>take_uid_at</code>, in both twins).</li>
+<li><b>Put in time or late.</b> In time: the flight lands on the game's item and the stand-in is never seen. Late: it lands on the stand-in and the game's item takes its place. No put within 1 s (<code>DROP_LAND_WAIT_MSEC</code>): the stand-in leaves.</li>
+<li><b>The hold.</b> The game's item, and the one it landed in front of, stand until 64/256 behind the item ahead (<code>--belt-sim-drop-hold</code>; Interactive 3). The line is stepped every tick while one is closer; a hold is let go after 600 ticks (<code>DROP_HOLD_MAX</code>). Stand-ins never hold or are held.</li>
+</ol>
+<p>Replay of real captures, both twins equal: with the hold, item-ticks off near drops fell from 5.98% to 0.58% (36 drops 0.25 s apart).</p>
+
+<h2>Full-view simulation (off by default)</h2>
+<p>Normally the client simulates a square of belts around the camera (the Belt item distance) and draws far belts as icons of what each lane last carried. With <code>--belt-fullsim</code> (or the debug menu's Simulation tab) the client tells the bridge, in <code>bfar</code> <code>fs</code>, to simulate every lane out to the far icon distance (at most 640 tiles), while moving items are still <em>drawn</em> only in a smaller draw window (<code>n</code>: the Belt item distance, at most 256). Past the window lanes stay simulated but show as far icons, so the frame costs what it did. A governor in the client (<code>belt_lanes.gd</code> <code>fullsim_heard</code>) shrinks the simulated radius when the simulation costs more than <code>--belt-fullsim-ms</code> (1.5 ms a tick) or holds more than <code>--belt-fullsim-cap</code> lanes + items (default 200,000, <code>FULLSIM_CAP</code>); on the bridge, far bands are checked less often the further out they are, and <code>fs_cap</code> is shared between full-view players.</p>
+
+<h2>Two twins and how they are held together</h2>
+<p><code>BeltSimNative</code> (C++) is the canonical simulation and does the work whenever its library is loaded; <code>belt_sim.gd</code> is the GDScript twin, kept as the fallback and frozen (<code>AGENTS.md</code>). <code>--belt-sim-native=off</code> forces the GDScript one, so a crash in C++ can be compared with the script's backtrace. Every fix has to be in both, and the tests check that:</p>
+<ul>
+<li><code>client/tests/belt_sim_native_test.gd</code>: both are given the same calls and must answer the same <em>every tick</em> (items, every change in order, stats). It runs a recorded fixture and a synthetic world with loops, side-loads, a splitter, random puts and takes. Exits 1 at the first difference.</li>
+<li><code>client/tests/belt_sim_replay.gd</code>: replays a recording of the game's belts (<code>tools/belt_sim/record.py</code>) through the simulation, with only what the game put on and took off given to it, and compares every item with the game's place; <code>--gd</code> / <code>--native</code> choose the twin. <code>tools/check.py</code> runs it with and without splitter hints.</li>
+<li>Per-fix tests: <code>belt_tjunction_test.gd</code>, <code>belt_side_join_test.gd</code>, <code>belt_split_stall_test.gd</code>, <code>belt_bends_test.gd</code> and others in <code>client/tests/</code>, each failing on the old code.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table class="sw">
+<tr><th>Switch</th><th>Default</th><th>What <code>off</code>/old does</th></tr>
+<tr><td><code>--belt-sim-read-age</code></td><td>on</td><td>A late read is applied as of the read's own tick, and an older read than the newest is not dropped.</td></tr>
+<tr><td><code>--belt-sim-side-read</code></td><td>on</td><td>A late read at a T-junction is aged like any read (holes, bounce).</td></tr>
+<tr><td><code>--belt-sim-side-cut</code></td><td>on</td><td>A side-loaded item waits behind a main-lane item up to 61/256 behind the point (as before).</td></tr>
+<tr><td><code>--belt-sim-side-ask</code></td><td>on</td><td>A side join that came out a step off stays off until the next splitter's read.</td></tr>
+<tr><td><code>--belt-sim-drop-hold</code></td><td>on</td><td>A dropped item and its neighbour move as one block with the short gap.</td></tr>
+<tr><td><code>--belt-sim-split-hints</code></td><td>on</td><td>Without hints the simulation picks splitter outputs itself (the old <code>/f3d-bs crossings sim</code>).</td></tr>
+<tr><td><code>--belt-sim-split-wake-held</code></td><td>on</td><td>A held splitter input sleeps until the next read.</td></tr>
+<tr><td><code>--belt-drop-sim</code>, <code>--zdrop-anim</code></td><td>on</td><td><code>--belt-drop-sim=off</code>: the Z drop is a card with a slow glide, as before. <code>--zdrop-anim=off</code>: no flight, the item appears at once (the drop-sim's instant item).</td></tr>
+<tr><td><code>--zdrop-wait</code></td><td><code>land</code></td><td><code>put</code>: the flight waits for the bridge's put, up to 2 s, and shows nothing if it never comes.</td></tr>
+<tr><td><code>--belt-sim-native</code></td><td>on</td><td><code>off</code>: use the GDScript twin even when the C++ library is loaded.</td></tr>
+<tr><td><code>--belt-fullsim</code> (+ <code>-draw</code>, <code>-cap</code>, <code>-ms</code>, <code>-window</code>)</td><td>off</td><td>Off: <code>bfar</code> has no <code>fs</code>; <code>n</code> is the Belt item distance. Cap 200,000 and 1.5 ms are the governor's defaults; <code>-window=off</code> never tells the simulation the draw window.</td></tr>
+<tr><td><code>/f3d-bs</code></td><td>per name</td><td>Lists the bridge's belt switches (<code>feed_edges</code>, <code>full_area</code>, <code>inputs_first</code>, <code>crossings</code>, ...); <code>/f3d-bs &lt;name&gt; on|off|default</code> sets one, kept in the save. <code>/f3d-perf drop_read_now</code> is the drop's front-of-queue read.</td></tr>
+</table></div>
+<div class="tablewrap"><table class="sw">
+<tr><th>Number</th><th>Value</th><th>Kind</th></tr>
+<tr><td>Belt step, yellow / fast / express / turbo</td><td>8 / 16 / 24 / 32 per tick, in 1/256 tile</td><td>measured in Factorio, <code>docs/BELT-RULES.md</code></td></tr>
+<tr><td>Gap between items (<code>GAP</code>)</td><td>64/256 tile</td><td>constant in <code>belt_sim.gd</code></td></tr>
+<tr><td>Drift check period (<code>pc_every</code>)</td><td>about 32 updates</td><td>constant in <code>belt_sim.lua</code></td></tr>
+<tr><td>Work units: hints / accuracy reads an update</td><td>400 / 2,000</td><td>constants in <code>belt_sim.lua</code></td></tr>
+<tr><td>Packed run reread (<code>run_belts</code>)</td><td>6 belts each way</td><td>constant in <code>belt_sim.lua</code></td></tr>
+<tr><td>Z-drop flight, put wait, stand-in lifetime if never matched</td><td>0.5 s, 1 s, 1.5 s</td><td>constants <code>DROP_FLY_MAX_SEC</code>, <code>DROP_LAND_WAIT_MSEC</code>, <code>DROP_SHOW_MSEC</code></td></tr>
+<tr><td>Z-drop hold, longest</td><td>600 ticks</td><td>constant <code>DROP_HOLD_MAX</code> in <code>belt_sim.gd</code></td></tr>
+<tr><td>Item-ticks off: T-junction replay; Z-drop replay</td><td>1,799 &rarr; 0; 5.98% &rarr; 0.58%</td><td>replays of recorded runs, headless</td></tr>
+<tr><td>Split-desync live loop: longest off episode</td><td>298 &rarr; 16 ticks</td><td>measured headless against a scratch Factorio 2.1 server</td></tr>
+</table></div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Everything on this page was tested headless (replays, unit tests, mod tests). The T-junction, split-desync, Z-drop and splitter-wake fixes have <b>not been seen in a game window</b> by the owner, and the Z-drop fixes not against real Factorio in play either.</li>
+<li>Each join's first ~16 ticks after a side-load still correct a step later (a small jump at the junction), and the splitter's crossing to its other half can still hop about a tile (<code>#split-desync</code>).</li>
+<li>With a splitter in a late-read replay without crossing hints, items after its outputs differ (1,762 item-ticks at 4 ticks late); the replay harness sends no hints but the bridge does, so this may not happen live (<code>#side-slide2</code>, "not settled").</li>
+<li>Each busy side-load in view adds up to 8 lane reads a second of bridge traffic (<code>--belt-sim-side-ask</code>).</li>
+<li>The full-view simulation is code that is in main but off by default; it has run only on mock and headless tests, not in a window or on real Factorio.</li>
+<li>A balancer look-ahead idea was shelved (+45% traffic, not worth it).</li>
+<li>The page's first two interactives are illustrations with made-up delays; the third uses the measured constants.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/native/belt_sim/src/belt_sim_native.cpp</code>: the canonical simulation (lines, lanes, splitters, side-loads).</li>
+<li><code>client/scripts/world/belt_sim.gd</code>: GDScript twin; <code>belt_items.gd</code> is the job that feeds it the net messages and draws from it.</li>
+<li><code>mod/factorio-3d-bridge/scripts/belt_sim.lua</code> (+ <code>_scan</code>, <code>_watch</code>, <code>_read</code>, <code>_write</code>, <code>_options</code>): what the bridge reads, checks and sends.</li>
+<li><code>mod/factorio-3d-bridge/scripts/belt_items.lua</code>: hand drops (<code>ie</code>) and far lane icons.</li>
+<li><code>client/scripts/net/wire_decode.gd</code>: decodes <code>bs</code>, <code>sx</code> and friends.</li>
+<li><code>docs/BELT-RULES.md</code> (Factorio's belt rules as measured), <code>docs/BELT-SIM-PLAN.md</code>, <code>docs/PROTOCOL.md</code> (the <code>bs</code> row).</li>
+<li>PROGRESS.md entries: <code>#belt-tjunction</code>, <code>#split-desync</code>, <code>#split-stall</code>, <code>#belt-zdrop</code>, <code>#zdrop-sync</code>, <code>#zdrop-show</code>, <code>#zdrop-anim</code>, <code>#side-slide2</code>, <code>#belt-bends</code>, <code>#belt-fullsim</code>.</li>
+</ul>
+
+<script>
+(function(){
+var css=getComputedStyle(document.documentElement);
+function col(n){return css.getPropertyValue(n).trim()}
+function $(i){return document.getElementById(i)}
+// ---- lane animation
+var cv=$('lane'),cx=cv.getContext('2d');
+var L=10,V=1.875,N=6,LAG=0.6,t=0,play=true,rule='new';
+var P0=[],i;for(i=0;i<N;i++)P0.push(i*1.6+0.4);
+var drift=0.35,pend=null,corr=0;
+function g(k,tt){return ((P0[k]+V*tt)%L+L)%L}
+function sim(k){return (((P0[k]+V*t+drift)%L)+L)%L}
+function X(p){return 30+p*(cv.width-60)/L}
+function dist(a,b){var d=Math.abs(a-b)%L;return Math.min(d,L-d)}
+function dot(x,y,c){cx.fillStyle=c;cx.beginPath();cx.arc(x,y,7,0,7);cx.fill()}
+function draw(){
+ var w=cv.width;cx.clearRect(0,0,w,cv.height);cx.font='13px system-ui';cx.fillStyle=col('--muted');
+ cx.fillText('Game (truth)',30,20);cx.fillText('Zenith simulation',30,110);
+ [45,135].forEach(function(y){cx.strokeStyle=col('--line');cx.lineWidth=10;cx.beginPath();cx.moveTo(30,y);cx.lineTo(w-30,y);cx.stroke()});
+ var k,err=0;
+ for(k=0;k<N;k++){dot(X(g(k,t)),45,col('--ok'));var s=sim(k);dot(X(s),135,col('--accent2'));err=Math.max(err,dist(s,g(k,t)))}
+ if(pend){cx.setLineDash([3,3]);for(k=0;k<N;k++){cx.strokeStyle=col('--warn');cx.beginPath();cx.arc(X(g(k,pend.t0)),90,6,0,7);cx.stroke()}cx.setLineDash([]);cx.fillStyle=col('--warn');cx.fillText('read in flight (taken at T)',30,92)}
+ $('l_stat').textContent='worst error '+err.toFixed(2)+' tiles'+(corr?' | last read moved items by '+corr.toFixed(2)+' tiles':'');
+}
+function apply(){var k,age=t-pend.t0;corr=0;
+ for(k=0;k<N;k++){var before=sim(k);var target=rule==='new'?pend.pos[k]+V*age:pend.pos[k];
+  drift=(target-(P0[k]+V*t))%L;if(k===0)corr=dist(before,((target%L)+L)%L)}
+ pend=null}
+function advance(dt){t+=dt;if(pend&&t>=pend.t0+LAG)apply()}
+var last=0;function loop(ts){if(play){if(last)advance(Math.min(0.1,(ts-last)/1000))}last=ts;draw();requestAnimationFrame(loop)}
+$('l_play').onclick=function(){play=!play;this.textContent=play?'Pause':'Play'};
+$('l_step').onclick=function(){advance(0.1);draw()};
+$('l_inj').onclick=function(){var pos=[],k;for(k=0;k<N;k++)pos.push(g(k,t));pend={t0:t,pos:pos}};
+$('l_drift').onclick=function(){drift+=0.3};
+$('l_rule').onchange=function(){rule=this.value};
+requestAnimationFrame(loop);
+
+// ---- step-through
+var svg=$('s_svg'),NS='http:'+'//www.w3.org/2000/svg',step=0;
+function el(n,a,txt){var e=document.createElementNS(NS,n);for(var k in a)e.setAttribute(k,a[k]);if(txt)e.textContent=txt;svg.appendChild(e);return e}
+function belt(x1,y1,x2,y2){el('line',{x1:x1,y1:y1,x2:x2,y2:y2,stroke:col('--line'),'stroke-width':14,'stroke-linecap':'butt'})}
+function item(x,y,c,lab,ghost){el('circle',{cx:x,cy:y,r:7,fill:ghost?'none':col(c),stroke:col(c),'stroke-width':2,'stroke-dasharray':ghost?'3 3':'0'});if(lab)el('text',{x:x+10,y:y-8,fill:col('--fg')},lab)}
+var SC={
+ t:{n:5,draw:function(s,r){
+  belt(40,120,660,120);belt(330,20,330,113);el('text',{x:340,y:30,fill:col('--muted')},'side belt');el('text',{x:50,y:150,fill:col('--muted')},'main belt (target lane)');
+  if(s===0){item(330,80,'--accent','A');item(250,115,'--accent2','B')}
+  if(s===1){item(330,106,'--accent','A (waits)');item(318,115,'--accent2','B');item(400,115,'--accent2','C')}
+  if(s===2){item(330,118,'--accent','A enters lane');item(400,115,'--accent2','B');item(470,115,'--accent2','C')}
+  if(s===3){item(330,118,'--accent','A (game, now)',false);item(420,115,'--accent2','B');item(490,115,'--accent2','C');item(330,106,'--warn','read from before',true)}
+  if(s===4){if(r==='new'){item(400,118,'--accent','A: aged forward, on the lane');item(490,115,'--accent2','B');item(560,115,'--accent2','C')}else{item(330,104,'--warn','A pulled back to side belt');item(490,115,'--accent2','B');item(560,115,'--accent2','C');el('rect',{x:380,y:108,width:40,height:14,fill:'none',stroke:col('--warn'),'stroke-dasharray':'3 3'});el('text',{x:372,y:100,fill:col('--warn')},'hole')}}
+ },cap:function(r){return ['A reaches the end of the side belt. B travels on the main belt.',
+  'The target lane has no gap yet. Factorio\'s rule: A waits at the end until a gap opens. Zenith\'s simulation applies the same rule.',
+  'A gap opens and A enters the lane. The game now has A on the main belt.',
+  'A read taken just before step 3 reaches the client. It shows A still on the side belt.',
+  r==='new'?'New rule: the read is placed where the game can have it, so A stays on the lane (read-age and side-read).':'Old rule: the read is aged like any other. A is pulled back and a hole is left that the other side lane fills; items then go back and on again.'][step]}},
+ cut:{n:4,draw:function(s,r){
+  belt(40,120,660,120);belt(330,20,330,113);el('text',{x:340,y:30,fill:col('--muted')},'side belt');el('text',{x:50,y:150,fill:col('--muted')},'main belt, items move right');
+  el('line',{x1:330,y1:104,x2:330,y2:136,stroke:col('--muted'),'stroke-dasharray':'2 3'});el('text',{x:336,y:172,fill:col('--muted')},'join point');
+  if(s===0){item(330,95,'--accent','S waits at the side belt\'s end');item(270,115,'--accent2','M')}
+  if(s===1){item(330,100,'--accent','S');item(300,115,'--accent2','M (30/256 behind the point)');el('text',{x:60,y:60,fill:col('--accent2')},'the game steps the side line first')}
+  if(s===2){if(r==='new'){item(340,118,'--accent','S cuts in ahead');item(314,115,'--accent2','M stands: 64/256 behind S')}else{item(345,115,'--accent2','M passes');item(320,118,'--warn','S waits behind M (64 behind)')}}
+  if(s===3){if(r==='new'){item(400,118,'--accent','S');item(374,115,'--accent2','M, 64/256 behind: as the game')}else{item(420,118,'--warn','S up to 10 ticks late');item(500,115,'--accent2','M');el('text',{x:60,y:60,fill:col('--warn')},'a later read has to put it right')}}
+ },cap:function(r){return ['A main-lane item M approaches the join point while a side item S waits to go onto the lane.',
+  'Which line Factorio updates first at a join follows the lines\' sleeping and waking. When the side line goes first and M is behind the point (the measured cases were 11 to 60/256 behind), S gets onto the lane ahead of M. Distances here are illustration.',
+  r==='new'?'New (--belt-sim-side-cut): when the simulation steps the side line first, S cuts in ahead of M however close, and M stands until it is 64/256 behind S. Measured in the game: 37 of 37 such joins.':'Old: S was made to wait behind M, or to go 64 behind it.',
+  r==='new'?'The simulation now has S and M where the game has them. An item ahead of S within 64 would still put S 64 behind that item.':'The simulation is up to 10 ticks off the game\'s until a read puts it right (next splitter). The ask on each join (--belt-sim-side-ask) brings that read early.'][step]}},
+ sp:{n:4,draw:function(s,r){
+  belt(40,60,300,60);belt(300,60,660,40);belt(300,60,660,90);el('rect',{x:290,y:35,width:24,height:50,fill:col('--panel'),stroke:col('--accent')});el('text',{x:270,y:104,fill:col('--muted')},'splitter');
+  if(s===0)item(292,60,'--accent','#17 at input front');
+  if(s===1){item(292,60,'--accent','#17');el('text',{x:330,y:20,fill:col('--accent2')},'hint sx: #17 crosses to the lower output at tick T+2')}
+  if(s===2){item(292,60,'--accent','#17 held until T+2');el('text',{x:330,y:20,fill:col('--accent2')},'both outputs still: quiet base')}
+  if(s===3){if(r==='new'){item(420,80,'--accent','#17 crosses on the tick the hold ends')}else{item(292,60,'--warn','#17 still stands: input line asleep');el('text',{x:330,y:140,fill:col('--warn')},'waits for the next read of this splitter')}}
+ },cap:function(r){return ['An item reaches the front of a splitter input. Which output it takes is the game\'s decision.',
+  'The bridge sends a crossing hint (sx): item id, side and the tick it was read on. The simulation does not guess. (The id and tick here are illustration.)',
+  'The simulation holds the item until that tick. With both outputs standing still, nothing else is moving, so the input line goes to sleep.',
+  r==='new'?'New (split-wake-held): the line is tried again on the tick the hold ends, the tick the game moves it across.':'Old: nothing wakes the line when the hold ends. The item stands until the next read of the splitter wakes it (the owner saw about a second).'][step]}}
+};
+function render(){var sc=SC[$('s_scene').value],r=$('s_rule').value;
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ if(step>=sc.n)step=sc.n-1;sc.draw(step,r);
+ $('s_cap').textContent=sc.cap(r);$('s_n').textContent='step '+(step+1)+' / '+sc.n}
+$('s_next').onclick=function(){var sc=SC[$('s_scene').value];if(step<sc.n-1)step++;render()};
+$('s_prev').onclick=function(){if(step>0)step--;render()};
+$('s_scene').onchange=function(){step=0;render()};
+$('s_rule').onchange=render;
+render();
+
+// ---- Z drop hold (real constants: step 8/256 a tick, hold gap 64/256, 200 px a tile)
+var zc=$('zd'),zx=zc.getContext('2d');
+var STEP=8,GAPH=64,PXT=200,zA,zDg,zDs,zT,zplay=true,zacc=0;
+function zreset(){var gp=+$('z_gap').value;$('z_gv').textContent=gp+'/256 tile';zA=900;zDg=zA-gp;zDs=zA-gp;zT=0;zacc=0;zdraw()}
+function zstep(){
+ zT++;zA+=STEP;
+ zDg=Math.max(zDg,Math.min(zDg+STEP,zA-GAPH));
+ if($('z_rule').value==='new')zDs=Math.max(zDs,Math.min(zDs+STEP,zA-GAPH));else zDs+=STEP;
+ if(zA>2600)zreset();
+}
+function zdraw(){
+ var w=zc.width;zx.clearRect(0,0,w,zc.height);zx.font='13px system-ui';
+ var x0=zA-480;function ZX(p){return 30+(p-x0)*PXT/256}
+ function row(y,label,d,front){
+  zx.fillStyle=col('--muted');zx.fillText(label,30,y-22);
+  zx.strokeStyle=col('--line');zx.lineWidth=10;zx.beginPath();zx.moveTo(30,y);zx.lineTo(w-30,y);zx.stroke();
+  zx.fillStyle=col('--accent2');zx.beginPath();zx.arc(ZX(front),y,8,0,7);zx.fill();
+  zx.fillStyle=col('--accent');zx.beginPath();zx.arc(ZX(d),y,8,0,7);zx.fill();
+  zx.strokeStyle=col('--fg');zx.lineWidth=1;zx.setLineDash([2,3]);var gx=ZX(front-GAPH);zx.beginPath();zx.moveTo(gx,y-16);zx.lineTo(gx,y+16);zx.stroke();zx.setLineDash([])}
+ row(55,'Game: holds the dropped item until it is 64/256 behind',zDg,zA);
+ row(150,'Zenith simulation, '+($('z_rule').value==='new'?'new rule (same hold)':'old rule (moves as a block)'),zDs,zA);
+ zx.fillStyle=col('--muted');zx.fillText('dotted mark = 64/256 behind the blue item',w-330,190);
+ var ahead=(zDs-zDg)/256;
+ $('z_stat').textContent='tick '+zT+' | gap in the game '+(zA-zDg)+'/256 | simulation ahead of the game by '+ahead.toFixed(3)+' tile'+(zA-zDg<GAPH?' | the game is holding it':'');
+}
+$('z_gap').oninput=zreset;$('z_rule').onchange=zreset;
+$('z_play').onclick=function(){zplay=!zplay;this.textContent=zplay?'Pause':'Play'};
+$('z_step').onclick=function(){zstep();zdraw()};
+$('z_reset').onclick=zreset;
+setInterval(function(){if(zplay){zstep();zdraw()}},120);
+zreset();
+})();
+</script>
+</main></body></html>

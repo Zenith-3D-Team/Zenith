@@ -43,8 +43,34 @@ const BORDER_MAX_PX := 10.0
 const TERRITORY_DARK := Color(0.12, 0.02, 0.01, 0.8)
 ## Past this many border segments in view the border is a plain line.
 const STRIPED_EDGES := 1500
-## defines.signal_state: open, closed, reserved, reserved by circuit network.
+## The territories in a layer of their own (`territory`), drawn as one mesh of quads in tile
+## coordinates whose stripes map_territory.gdshader works out (one draw call; panning only moves the
+## mesh, a zoom step builds the border's quads again). They were part of `shade`: thousands of
+## stripes clipped one by one in GDScript and drawn one by one, on every open, pan and zoom step and
+## every time the shade was drawn again (90-116 ms a map open on Vulcanus). The unseen chunks are
+## walked from the charted ones when those are fewer, one rectangle a run. --map-territory=old: as
+## before.
+static var territory_shader := not preload("res://scripts/switches.gd").has("--map-territory=old")
+const TERRITORY_SHADER := preload("res://shaders/map_territory.gdshader")
+## defines.signal_state: open, closed, reserved, reserved by circuit network (as before G1, with
+## --map-signal-colors=off).
 const SIGNAL_COLORS := [Color(0.2, 0.9, 0.2), Color(0.95, 0.15, 0.1), Color(1.0, 0.85, 0.1), Color(0.2, 0.5, 1.0)]
+## G1: Factorio's map signal colours (utility-constants chart: red_signal_color, green_, blue_,
+## yellow_). A rail signal by defines.signal_state (open, closed, reserved, closed by the circuit
+## network: red), a chain signal by its defines.chain_signal_state (all open green, partially open
+## blue, none open red), yellow while reserved as the 3D signal (movers.lua).
+const MAP_SIGNAL_GREEN := Color(0, 1, 0)
+const MAP_SIGNAL_RED := Color(1, 0, 0)
+const MAP_SIGNAL_YELLOW := Color(1, 1, 0)
+const MAP_SIGNAL_BLUE := Color(0, 0, 1)
+static var signal_colors := not preload("res://scripts/switches.gd").has("--map-signal-colors=off")
+## P3: a train stop's name as Factorio's map writes it (utility-constants chart_train_stop_text_color,
+## _disabled_, _full_): the bridge's state after the name, 1 disabled by its circuit condition, 2
+## full. --map-stop-colors=off: always white, as before.
+const STOP_TEXT := Color(1, 1, 1)
+const STOP_TEXT_DISABLED := Color(0.9, 0.2, 0.2)
+const STOP_TEXT_FULL := Color(0.5, 0.5, 0.9)
+static var stop_colors := not preload("res://scripts/switches.gd").has("--map-stop-colors=off")
 
 var model
 var settings = UiSettings.shared()
@@ -69,10 +95,25 @@ const UNSEEN := Color(0, 0, 0, 0.4)
 ## standing still), in drawing order: the four coverage areas (each in its CanvasGroup), then
 ## `shade` (unseen chunks dimmed, pollution, territories), `wires`, `trains` and `marks` (robots,
 ## signals, stops and recipe icons, last: over the coverage areas, C11).
-const LAYERS := ["construction", "logistic", "electric", "turret", "shade", "wires", "trains", "marks"]
+## `territory` (demolisher territories, over the shade) draws nothing with --map-territory=old.
+const LAYERS := ["construction", "logistic", "electric", "turret", "shade", "territory", "wires", "trains", "marks"]
 var _groups := {}  # kind -> [CanvasGroup, Control]
 var _canvas := {}  # layer -> its Control
 var shade := Control.new()
+var territory := Control.new()
+## The territories' mesh (tile coordinates): the ground's quads kept until the territories change,
+## the border's built again when the zoom or the plain/striped choice changes. The last drawing's
+## quads (tests).
+var _terr_mesh := ArrayMesh.new()
+var _terr_ground: Array = []  # [vertices, uvs] of the ground's quads, empty: build them
+var _terr_key := []
+var territory_quads := Vector2i.ZERO
+var territory_quads_built := Vector2i.ZERO
+## [ground striped, border striped] at the last drawing (tests).
+var territory_striped := [false, false]
+var mesh_builds := 0
+## The unseen chunks' rectangles at the last drawing (tests).
+var unseen_runs := 0
 var wires := Control.new()
 var trains := Control.new()
 ## Robots, signals, stops and recipe icons, over the coverage areas.
@@ -133,7 +174,7 @@ func _ready() -> void:
 		group.add_child(canvas)
 		_groups[kind] = [group, canvas]
 		_canvas[kind] = canvas
-	for spec in [["shade", shade, _draw_shade], ["wires", wires, _draw_wires], ["trains", trains, _draw_trains], ["marks", marks, _draw_marks]]:
+	for spec in [["shade", shade, _draw_shade], ["territory", territory, _draw_territory], ["wires", wires, _draw_wires], ["trains", trains, _draw_trains], ["marks", marks, _draw_marks]]:
 		var canvas: Control = spec[1]
 		canvas.name = str(spec[0]).capitalize()
 		canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -150,6 +191,14 @@ func _ready() -> void:
 	cached.stretch_mode = TextureRect.STRETCH_SCALE
 	cached.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	cached.texture = _vp.get_texture()
+	var terr_material := ShaderMaterial.new()
+	terr_material.shader = TERRITORY_SHADER
+	terr_material.set_shader_parameter("wash", TERRITORY_WASH)
+	terr_material.set_shader_parameter("ground_stripe", over(TERRITORY_STRIPE, TERRITORY_WASH))
+	terr_material.set_shader_parameter("border_dark", TERRITORY_DARK)
+	terr_material.set_shader_parameter("border_stripe", over(TERRITORY, TERRITORY_DARK))
+	terr_material.set_shader_parameter("border_line", TERRITORY)
+	territory.material = terr_material
 	add_child(cached)
 	settings.changed.connect(_on_setting)
 	if model != null:
@@ -157,7 +206,7 @@ func _ready() -> void:
 		model.map_surfaces_changed.connect(_on_surface)
 		model.tags_changed.connect(_check_reset)
 		model.map_trains_changed.connect(_on_trains)
-		model.territories_changed.connect(func() -> void: _dirty["shade"] = true)
+		model.territories_changed.connect(_on_territories)
 		model.roboports_changed.connect(_on_roboports)
 
 
@@ -189,6 +238,15 @@ func _on_chart(chunk: Vector2i) -> void:
 		if sig[i] != old[i]:
 			for layer in _SIG_LAYERS[i]:
 				_dirty[layer] = true
+
+
+## The territories came or went: only their layer (the shade with --map-territory=old).
+func _on_territories() -> void:
+	_terr_ground = []
+	_terr_key = []
+	_dirty["territory"] = true  # (draws nothing with --map-territory=old)
+	if not territory_shader:
+		_dirty["shade"] = true
 
 
 ## Another surface: everything from scratch.
@@ -482,11 +540,167 @@ func _draw_unseen(c: Control) -> void:
 	var last := Vector2i((centre + half) / 32.0) + Vector2i.ONE
 	if (last - first).x * (last - first).y > 40000:
 		return  # zoomed out over a huge area: not worth the draw calls
+	if territory_shader:
+		_draw_unseen_runs(c, first, last)
+		return
 	for cy in range(first.y, last.y + 1):
 		for cx in range(first.x, last.x + 1):
 			var chunk := Vector2i(cx, cy)
 			if model.map_charts.get(chunk) != null and not model.chunk_covered(chunk, character_at):
 				c.draw_rect(Rect2(to_screen(Vector2(chunk) * 32.0), Vector2(32, 32) * scale_px), UNSEEN)
+
+
+## The unseen chunks from first to last (chunks) as one rectangle a run of them along a row: from the
+## charted chunks when they are fewer than the view's (zoomed out over a small map), else the view's.
+func _draw_unseen_runs(c: Control, first: Vector2i, last: Vector2i) -> void:
+	var charts: Dictionary = model.map_charts
+	var unseen := {}
+	if charts.size() < (last.x - first.x + 1) * (last.y - first.y + 1):
+		for chunk: Vector2i in charts:
+			if chunk.x >= first.x and chunk.x <= last.x and chunk.y >= first.y and chunk.y <= last.y \
+					and charts[chunk] != null and not model.chunk_covered(chunk, character_at):
+				unseen[chunk] = true
+	else:
+		for cy in range(first.y, last.y + 1):
+			for cx in range(first.x, last.x + 1):
+				var chunk := Vector2i(cx, cy)
+				if charts.get(chunk) != null and not model.chunk_covered(chunk, character_at):
+					unseen[chunk] = true
+	unseen_runs = 0
+	for chunk: Vector2i in unseen:
+		if unseen.has(chunk - Vector2i(1, 0)):
+			continue  # inside a run started further left
+		var n := 1
+		while unseen.has(chunk + Vector2i(n, 0)):
+			n += 1
+		c.draw_rect(Rect2(to_screen(Vector2(chunk) * 32.0), Vector2(32 * n, 32) * scale_px), UNSEEN)
+		unseen_runs += 1
+
+
+## Composites `top` over `bottom` (straight alpha), as drawing one and then the other blends.
+static func over(top: Color, bottom: Color) -> Color:
+	var a := top.a + bottom.a * (1.0 - top.a)
+	if a <= 0.0:
+		return Color(0, 0, 0, 0)
+	var rgb := (Vector3(top.r, top.g, top.b) * top.a + Vector3(bottom.r, bottom.g, bottom.b) * bottom.a * (1.0 - top.a)) / a
+	return Color(rgb.x, rgb.y, rgb.z, a)
+
+
+## The territories' layer (--map-territory=new): their ground and borders as one mesh in tile
+## coordinates under the view's transform, striped by map_territory.gdshader with the old path's
+## colours, periods, widths and limits (past STRIPED_CHUNKS chunks in view the wash only, past
+## STRIPED_EDGES edges or zoomed far out the border a plain line).
+func _draw_territory() -> void:
+	_counted("territory")
+	territory_quads = Vector2i.ZERO
+	if not territory_shader or model == null or model.territory_edges.is_empty() or not model.territories_shown():
+		return
+	var half := size / 2.0 / scale_px + _slack()
+	var view := Rect2(centre - half, half * 2.0)
+	var chunks: Dictionary = model.territory_chunks
+	var striped_ground := chunks.size() <= STRIPED_CHUNKS
+	if not striped_ground:
+		# The view's chunks bound those in it; count them only when that doesn't settle it.
+		var lo := Vector2i((view.position / 32.0).floor())
+		var hi := Vector2i((view.end / 32.0).floor())
+		striped_ground = (hi.x - lo.x + 1) * (hi.y - lo.y + 1) <= STRIPED_CHUNKS
+		if not striped_ground:
+			var shown := 0
+			for chunk: Vector2i in chunks:
+				if view.intersects(Rect2(Vector2(chunk) * 32.0, Vector2(32, 32))):
+					shown += 1
+			striped_ground = shown <= STRIPED_CHUNKS
+	var width := clampf(BORDER_PX * scale_px, BORDER_MIN_PX, BORDER_MAX_PX)
+	var edges: PackedVector2Array = model.territory_edges
+	var striped_border := 32.0 * scale_px >= width * 4.0
+	if striped_border and edges.size() / 2 > STRIPED_EDGES:
+		var half2 := size / 2.0 / scale_px + Vector2(32, 32) + _slack()
+		var view2 := Rect2(centre - half2, half2 * 2.0)
+		var shown := 0
+		for i in range(0, edges.size() - 1, 2):
+			if view2.has_point(edges[i]) or view2.has_point(edges[i + 1]):
+				shown += 1
+		striped_border = shown <= STRIPED_EDGES
+	# The border's band (striped: half its width each side, half past each end to close corners) or
+	# line (half the line's width each side), in tiles.
+	var band := width / 2.0 / scale_px if striped_border else maxf(1.5, 0.15 * scale_px) / 2.0 / scale_px
+	_territory_mesh(band, striped_border)
+	territory_striped = [striped_ground, striped_border]
+	var mat := territory.material as ShaderMaterial
+	mat.set_shader_parameter("ground_period", stripe_period(scale_px))
+	mat.set_shader_parameter("border_period", width * 2.0 / scale_px)
+	mat.set_shader_parameter("ground_striped", striped_ground)
+	territory.draw_mesh(_terr_mesh, null, Transform2D(Vector2(scale_px, 0), Vector2(0, scale_px), size / 2.0 - centre * scale_px))
+	territory_quads = territory_quads_built
+
+
+## The territories' mesh for a border band `band` tiles wide each side (striped: also past each
+## end), built again only when that or the territories changed. One quad a chunk, then one an edge
+## in the edges' order (overlapping bands blend in the old order). UV: x + y, kind.
+func _territory_mesh(band: float, striped: bool) -> void:
+	var key := [band, striped, model.territory_chunks.size(), model.territory_edges.size()]
+	if key == _terr_key:
+		return
+	_terr_key = key
+	var chunks: Dictionary = model.territory_chunks
+	if _terr_ground.is_empty():
+		var gv := PackedVector2Array()
+		var gu := PackedVector2Array()
+		gv.resize(chunks.size() * 4)
+		gu.resize(chunks.size() * 4)
+		var i := 0
+		for chunk: Vector2i in chunks:
+			var p := Vector2(chunk) * 32.0
+			var corners := [p, p + Vector2(32, 0), p + Vector2(32, 32), p + Vector2(0, 32)]
+			for q: Vector2 in corners:
+				gv[i] = q
+				gu[i] = Vector2(q.x + q.y, 0.0)
+				i += 1
+		_terr_ground = [gv, gu]
+	var verts: PackedVector2Array = (_terr_ground[0] as PackedVector2Array).duplicate()
+	var uvs: PackedVector2Array = (_terr_ground[1] as PackedVector2Array).duplicate()
+	var ground := verts.size() / 4
+	var edges: PackedVector2Array = model.territory_edges
+	var kind := 1.0 if striped else 2.0
+	var h := Vector2(band, band)
+	for e in range(0, edges.size() - 1, 2):
+		var a := edges[e]
+		var b := edges[e + 1]
+		var r: Rect2
+		if striped:
+			r = Rect2(a.min(b) - h, (b - a).abs() + h * 2.0)
+		elif is_equal_approx(a.x, b.x):  # upright: the line's width across x
+			r = Rect2(Vector2(a.x - band, minf(a.y, b.y)), Vector2(band * 2.0, absf(b.y - a.y)))
+		else:
+			r = Rect2(Vector2(minf(a.x, b.x), a.y - band), Vector2(absf(b.x - a.x), band * 2.0))
+		for q: Vector2 in [r.position, Vector2(r.end.x, r.position.y), r.end, Vector2(r.position.x, r.end.y)]:
+			verts.append(q)
+			uvs.append(Vector2(q.x + q.y, kind))
+	var quads := verts.size() / 4
+	var index := PackedInt32Array()
+	index.resize(quads * 6)
+	for q in quads:
+		var v := q * 4
+		index[q * 6] = v
+		index[q * 6 + 1] = v + 1
+		index[q * 6 + 2] = v + 2
+		index[q * 6 + 3] = v
+		index[q * 6 + 4] = v + 2
+		index[q * 6 + 5] = v + 3
+	var colors := PackedColorArray()
+	colors.resize(verts.size())
+	colors.fill(Color(1, 1, 1, 1))
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_INDEX] = index
+	_terr_mesh.clear_surfaces()
+	if quads > 0:
+		_terr_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mesh_builds += 1
+	territory_quads_built = Vector2i(ground, quads - ground)
 
 
 ## The stripes' period in tiles at this zoom: whole tiles, doubling as the map zooms out, so they
@@ -621,7 +835,7 @@ func _draw_shade() -> void:
 			if view.intersects(area):
 				var a := pollution_alpha(float(model.map_pollution[chunk]))
 				shade.draw_rect(Rect2(to_screen(area.position), area.size * scale_px), Color(POLLUTION, a))
-	if model != null and not model.territory_edges.is_empty() and model.territories_shown():
+	if not territory_shader and model != null and not model.territory_edges.is_empty() and model.territories_shown():
 		_draw_territories(shade)
 		var half := size / 2.0 / scale_px + Vector2(32, 32) + _slack()
 		var view := Rect2(centre - half, half * 2.0)
@@ -635,6 +849,35 @@ func _draw_wires() -> void:
 		# A wire's start can be far outside the view while it crosses it: a wide margin.
 		for r in _entries_of("w", 64.0):
 			wires.draw_line(to_screen(Vector2(r[1], r[2])), to_screen(Vector2(r[3], r[4])), WIRE, maxf(1.0, 0.12 * scale_px), true)
+
+
+## A "g" entry's colour: ["g", x, y, signal_state, chain_signal_state?].
+static func signal_color(r: Array) -> Color:
+	var state := int(r[3]) if r.size() > 3 else 0
+	if not signal_colors:
+		return SIGNAL_COLORS[clampi(state, 0, 3)]
+	if state == 2:
+		return MAP_SIGNAL_YELLOW
+	if state == 3:
+		return MAP_SIGNAL_RED
+	var chain := int(r[4]) if r.size() > 4 else 0
+	if chain == 2:
+		return MAP_SIGNAL_BLUE
+	if chain == 3:
+		return MAP_SIGNAL_RED
+	if chain == 1:
+		return MAP_SIGNAL_GREEN
+	return MAP_SIGNAL_GREEN if state == 0 else MAP_SIGNAL_RED
+
+
+## An "s" entry's name colour: ["s", x, y, name, state?].
+static func stop_text_color(r: Array) -> Color:
+	var state := int(r[4]) if stop_colors and r.size() > 4 else 0
+	if state == 1:
+		return STOP_TEXT_DISABLED
+	if state == 2:
+		return STOP_TEXT_FULL
+	return STOP_TEXT
 
 
 ## Robots, signals, stops and recipe icons.
@@ -656,7 +899,7 @@ func _draw_marks() -> void:
 					marks.draw_circle(p, maxf(1.5, 0.35 * scale_px), ROBOT)
 			"g":
 				if signals:
-					marks.draw_circle(p, maxf(2.0, 0.45 * scale_px), SIGNAL_COLORS[clampi(int(r[3]), 0, 3)])
+					marks.draw_circle(p, maxf(2.0, 0.45 * scale_px), signal_color(r))
 			"c":
 				if recipes and scale_px >= 1.0:
 					var side := clampf(2.2 * scale_px, 10.0, 48.0)
@@ -667,4 +910,4 @@ func _draw_marks() -> void:
 					if show_text and font != null and str(r[3]) != "":
 						var at := p + Vector2(6, font_size * 0.35)
 						# Names with icons ([item=...]) draw them, as Factorio's map does (G8).
-						RichText.draw(marks, font, at, str(r[3]), font_size, Color.WHITE, maxi(2, font_size / 5))
+						RichText.draw(marks, font, at, str(r[3]), font_size, stop_text_color(r), maxi(2, font_size / 5))

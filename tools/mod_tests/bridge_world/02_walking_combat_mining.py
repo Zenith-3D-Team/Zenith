@@ -88,6 +88,7 @@ check(len(of_type(msgs, "gi")) >= 4, f"ground items are sent every detail interv
 check(ground_items(of_type(msgs, "gi")[-1:]) == [[iid["wood"], fixed(6.5), fixed(0.5)]], "picked-up items drop out of the list")
 tick(40)
 check(g.storage.f3d.pickup is None, "pickup stops when the client stops repeating it")
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate off"}))
 take()
 tick(120)
 # By the gaps between sends, not a count in a window: where the window falls against the 30-tick beat
@@ -95,6 +96,7 @@ tick(120)
 _ks = [m.get("k") for m in of_type(take(), "gi")]
 _gaps = [b - a for a, b in zip(_ks, _ks[1:])]
 check(len(_ks) >= 4 and all(25 <= d <= 35 for d in _gaps), f"and ground items go back to twice a second: {_gaps}")
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate default"}))
 
 F.inventory_space = 0
 full_e = spawn("item-on-ground", 0.2, -0.5, stack={"name": "iron-plate", "count": 1})
@@ -739,6 +741,8 @@ tick(5)
 msgs = take()
 check(far_chest.health == 50 and any(m.get("text") == "Out of reach" for m in of_type(msgs, "msg")),
       f"K13: out of reach it says so and mends nothing: {far_chest.health}")
+check(all(m.get("s") == "cannot_build" for m in of_type(msgs, "msg") if m.get("text") == "Out of reach"),
+      "W2: an action out of reach (repair) carries s = cannot_build (puppet.refuse)")
 send(repair_cmd(enemy_r))
 tick(5)
 check(enemy_r.health == 50, f"K13: another force's building isn't mended: {enemy_r.health}")
@@ -1054,6 +1058,147 @@ send({"t": "drive", "a": 1, "s": 0})
 tick(2)
 check(same(loco.get_driver(), puppet) and loco.train.manual_mode is True and wagon.get_driver() is None,
       "driving a locomotive switches its train to manual mode (Enter skips a nearer wagon: no seat)")
+# QOL-GAPS T1: connect-train (J) / disconnect-train (K) for the rolling stock the character drives.
+send({"t": "couple", "c": 1})
+tick(2)
+check(len(loco.train.carriages) == 2 and same(wagon.train, loco.train), "T1: couple c=1 connects the driven locomotive to the wagon beside it")
+send({"t": "couple", "c": 1})
+tick(2)
+check(any(m["text"] == "Nothing to connect to" for m in of_type(take(), "msg")), "T1: connecting again: nothing left to connect to")
+send({"t": "couple", "c": 0})
+tick(2)
+check(len(loco.train.carriages) == 1 and not same(wagon.train, loco.train), "T1: couple c=0 disconnects the driven locomotive")
+send({"t": "couple", "c": 0})
+tick(2)
+check(any(m["text"] == "Nothing to disconnect" for m in of_type(take(), "msg")), "T1: disconnecting a lone locomotive says so")
+send({"t": "enter"})
+tick(2)
+send({"t": "couple", "c": 1})
+tick(2)
+check(any(m["text"] == "Not in a train" for m in of_type(take(), "msg")) and len(loco.train.carriages) == 1,
+      "T1: couple on foot does nothing (Not in a train)")
+# R2 (TRAIN-GAPS): on foot, J / K act on the rolling stock the client points at (`u`, found as R finds a mover).
+def stock_at(e, c):
+    return {"t": "couple", "c": c, "u": e.unit_number, "p": eid[e.name], "x": fixed(e.position.x), "y": fixed(e.position.y)}
+
+
+send(stock_at(wagon, 1))
+tick(2)
+check(len(wagon.train.carriages) == 2 and same(wagon.train, loco.train), "R2: couple c=1 with u connects the hovered wagon on foot")
+send(stock_at(wagon, 0))
+tick(2)
+check(len(wagon.train.carriages) == 1 and not same(wagon.train, loco.train), "R2: couple c=0 with u disconnects the hovered wagon")
+take()
+send({"t": "couple", "c": 0, "u": 987654, "p": eid["cargo-wagon"], "x": fixed(-0.5), "y": 0})
+tick(2)
+check(not of_type(take(), "msg"), "R2: a hovered stock gone by the time the command came: nothing said")
+theirs = spawn("cargo-wagon", 1.0, 0.0, force="enemy")
+send(stock_at(theirs, 1))
+tick(2)
+check(any(m["text"] == "That vehicle belongs to someone else" for m in of_type(take(), "msg")) and len(theirs.train.carriages) == 1,
+      "R2: another force's wagon is left alone")
+theirs.destroy()
+far = spawn("cargo-wagon", 60.0, 0.0, force="player")
+send(stock_at(far, 1))
+tick(2)
+check(any(m["text"] == "Out of reach" for m in of_type(take(), "msg")) and len(far.train.carriages) == 1,
+      "R2: a wagon out of reach is left alone")
+far.destroy()
+# R4 (TRAIN-GAPS): remote driving a locomotive from afar, J/K, Automatic/Manual, and rd=0 stop.
+puppet.position = lua.table_from({"x": 50, "y": 0})
+loco.train.manual_mode = False
+loco.orientation = 0.25
+take()
+# Not in the remote view (no `rv`, not a hub or another surface's view, far from the loco): refused, no driver made.
+send({"t": "drive", "rd": 1, "u": loco.unit_number, "x": fixed(loco.position.x), "y": fixed(loco.position.y), "a": 1, "s": 0})
+tick(2)
+check(loco.get_driver() is None and g.storage.f3d.remote_drive is None and loco.train.manual_mode is False
+      and any(m["text"] == "Out of reach" for m in of_type(take(), "msg")),
+      "R4: rd=1 from outside the remote view is refused")
+send({"t": "drive", "rd": 1, "rv": 1, "u": loco.unit_number, "x": fixed(loco.position.x), "y": fixed(loco.position.y), "a": 1, "s": 0})
+tick(2)
+rd_driver = loco.get_driver()
+rd_msgs = of_type(take(), "rd")
+check(puppet.vehicle is None and puppet.position.x == 50 and loco.train.manual_mode is True
+      and rd_driver is not None and not same(rd_driver, puppet)
+      and rd_driver.riding_state.acceleration == 1
+      and any(m.get("u") == loco.unit_number for m in rd_msgs),
+      f"R4: remote driving switches to manual and drives via internal driver without moving character: {rd_msgs}")
+rd_driver_unit = rd_driver.unit_number
+# The internal driver is registered: combat's damage effects and the death handling skip it, and enemies' sight too.
+pup_mod = g.package.loaded["scripts.puppet"]
+check(pup_mod.is_dummy(rd_driver) and not pup_mod.is_dummy(puppet) and es_mod.sight_target(rd_driver) is None
+      and rd_driver.destructible is False,
+      "R4: the internal driver is a registered dummy, not destructible, with no enemy sight")
+take()
+rd_driver.health = 50
+F["raise"]("on_entity_damaged", lua.table_from({"entity": rd_driver}))
+tick(2)
+check(not of_type(take(), "afx"), "R4: damage on the internal driver draws no damage effects")
+puppet_before = g.storage.f3d.puppet
+F["raise"]("on_entity_died", lua.table_from({"entity": rd_driver}))
+check(g.storage.f3d.death is None or g.storage.f3d.puppet == puppet_before,
+      "R4: the internal driver dying is not the player's death")
+rd_driver.health = 100
+# Repeated packets (and one naming the unit only by where it stands, as the existing driver is compared with the
+# locomotive found, not the packet's unit) keep the same internal driver instead of making a new one.
+send({"t": "drive", "rd": 1, "rv": 1, "u": loco.unit_number, "x": fixed(loco.position.x), "y": fixed(loco.position.y), "a": 1, "s": 0})
+tick(1)
+send({"t": "drive", "rd": 1, "rv": 1, "u": loco.unit_number, "a": 1, "s": 0})
+tick(1)
+check(same(loco.get_driver(), rd_driver) and rd_driver.valid, "R4: repeated rd=1 packets keep the same internal driver")
+tick(6)
+mv_units = [r[0] for m in of_type(take(), "mv") for r in m["l"]]
+check(rd_driver_unit not in mv_units, "R4: internal remote-drive character is not sent in mv")
+send({"t": "couple", "c": 1})
+tick(2)
+check(len(loco.train.carriages) == 2 and same(wagon.train, loco.train), "R4: couple c=1 works while remote driving")
+send({"t": "couple", "c": 0})
+tick(2)
+check(len(loco.train.carriages) == 1 and not same(wagon.train, loco.train), "R4: couple c=0 works while remote driving")
+send({"t": "drive", "a": 0, "s": 0})
+loco.train.manual_mode = False
+tick(2)
+check(loco.get_driver() is None and g.storage.f3d.remote_drive is not None,
+      "R4: switching to Automatic detaches internal driver so passenger_present stays clean")
+send({"t": "drive", "rd": 1, "rv": 1, "u": loco.unit_number, "x": fixed(loco.position.x), "y": fixed(loco.position.y), "a": 1, "s": 0})
+tick(2)
+check(loco.train.manual_mode is True and loco.get_driver() is not None,
+      "R4: pressing drive while remote-following Automatic train returns to Manual")
+# R5 (TRAIN-GAPS): Heading driving mode on locomotive (cos projection along facing).
+send({"t": "drive", "rd": 1, "rv": 1, "u": loco.unit_number, "a": 1, "s": 0, "hd": 250})
+tick(1)
+check(loco.get_driver().riding_state.acceleration == 1, "R5: a locomotive keeps plain steering: a=1 accelerates")
+send({"t": "drive", "rd": 1, "rv": 1, "u": loco.unit_number, "a": 1, "s": 0, "hd": 750})
+tick(1)
+check(loco.get_driver().riding_state.acceleration == 1 and g.storage.f3d.drive.hd is None,
+      "R5: a locomotive ignores hd (no heading mode): heading west still accelerates as sent")
+take()
+send({"t": "drive", "rd": 0, "a": 0, "s": 0})
+tick(2)
+rd_off = of_type(take(), "rd")
+check(loco.get_driver() is None and g.storage.f3d.remote_drive is None and any(m.get("u") == 0 for m in rd_off),
+      f"R4: rd=0 stops remote driving and destroys internal driver: {rd_off}")
+# R5: Heading driving mode on a car (turns toward target heading, including exact 180 deg behind).
+car.position = lua.table_from({"x": 3, "y": 3})
+car.orientation = 0.0
+car.speed = 0.0
+puppet.position = lua.table_from({"x": 3, "y": 3})
+send({"t": "enter"})
+tick(2)
+send({"t": "drive", "a": 1, "s": 0, "hd": 250})
+tick(1)
+check(puppet.riding_state.acceleration == 1 and puppet.riding_state.direction == 2,
+      "R5: car facing north heading east accelerates and steers right")
+send({"t": "drive", "a": 1, "s": 0, "hd": 750})
+tick(1)
+check(puppet.riding_state.acceleration == 1 and puppet.riding_state.direction == 0,
+      "R5: car facing north heading west accelerates and steers left")
+send({"t": "drive", "a": 1, "s": 0, "hd": 500})
+tick(1)
+check(puppet.riding_state.acceleration == 1 and puppet.riding_state.direction != 1,
+      "R5: car facing north heading south (180 deg) turns instead of going straight")
+send({"t": "drive", "a": 0, "s": 0})
 send({"t": "enter"})
 tick(2)
 loco.destroy()

@@ -25,6 +25,7 @@ extends Node3D
 ##                              aren't black, as Factorio's sprites are rendered with a fill (lighting-fixes step 3);
 ##                              faded out by night; absent or 0: none. --fill-light=off or a number wins
 ##   ground_specular            0-1: how much the ground, decals and grass reflect (1: as Zenith draws them)
+##   foliage_wilt               Vector4(amount, dynamic_mode, sensitivity, floor): wilts grass & plants (absent: off)
 ##   ao_direct                  0-1: how much of their occlusion (their own and SSAO's) darkens models' and the ground's
 ##                              direct (sun and lamp) light (absent: 1, as Zenith draws them; 0: occlusion on indirect light only, with the
 ##                              environment's ssao_light_affect then the only SSAO on direct light)
@@ -70,6 +71,7 @@ extends Node3D
 ##                              shadows) goes to sun_shadows.gd, which owns the sun's size and blur
 ##   shadow_edge                tiles: the radius of the shadows' edge on the ground (absent: 0.02,
 ##                              Factorio's own), the blur fitted to it (sun_shadows.gd)
+##   model_pack                 name or id of a model pack to enable and prioritize while this look is active
 ##   passes                     [{shader: Shader or "res://..."/add-on path, params: {}}] full-screen passes
 ##
 ## The look in use is applied every frame after sky.gd has set the planet's light (main.gd), so its
@@ -85,6 +87,7 @@ const Visuals := preload("res://scripts/world/visuals.gd")
 const WeatherState := preload("res://scripts/world/weather_state.gd")
 const REACTIVE_CLEAR_SHADER := preload("res://shaders/look_reactive_clear.gdshader")
 const Switches := preload("res://scripts/switches.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 signal look_changed(id: String)
 
@@ -141,6 +144,8 @@ const CLASSIC := {
 ## carry "owner", their add-on id), in the order they were added.
 static var looks := {}
 static var order: Array[String] = []
+## Pack names/ids ever claimed by a registered look (`model_pack`), remembered even after its add-on stops.
+static var known_packs: Dictionary = {}
 ## The node drawing the game's look, while a game is on.
 static var active: Node = null
 ## --grade-focus-uniform=off: read centre-screen depth in the grade pass on every pixel instead of passing focus distance.
@@ -360,6 +365,7 @@ func _exit_tree() -> void:
 		_restore()
 		_luts.clear(env)
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ground_specular", 1.0)
+	RenderingServer.global_shader_parameter_set(&"f3d_look_foliage_wilt", Vector4.ZERO)
 	put_tree_matte()
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ao_direct", 1.0)
 	RenderingServer.global_shader_parameter_set(&"f3d_look_model_fill", 0.0)
@@ -399,12 +405,42 @@ static func register(id: String, spec: Dictionary, owner := "") -> bool:
 		return false
 	var s := spec.duplicate(true)
 	s["owner"] = owner
+	var pack_target := str(s.get("model_pack", "")).strip_edges()
+	if pack_target != "":
+		known_packs[pack_target.to_lower()] = true
 	looks[id] = s
 	if not order.has(id):
 		order.append(id)
 	if active != null and id == active.current and active.env != null:
 		active.use(id, true)
 	return true
+
+
+## Map of {look_id: model_pack_name} for every currently registered look that names a paired pack.
+static func look_pack_map() -> Dictionary:
+	var out := {}
+	for id: String in looks:
+		var spec: Dictionary = looks[id]
+		var pack_target := str(spec.get("model_pack", "")).strip_edges()
+		if pack_target != "":
+			out[id] = pack_target
+	return out
+
+
+## Every pack name/id ever claimed by any registered look (including add-ons later stopped).
+static var known_look_packs_list: Dictionary:  # unused alias safety
+	get: return known_packs
+
+
+## The optional custom UI skin named by a registered look (`"ui_skin"`), or `""`.
+static func ui_skin_for(id: String) -> String:
+	var spec: Dictionary = looks.get(id, {})
+	return str(spec.get("ui_skin", "")).strip_edges().to_lower()
+
+
+## Every pack name/id ever claimed by any registered look (including add-ons later stopped).
+static func known_look_packs() -> Array:
+	return known_packs.keys()
 
 
 ## Takes away an add-on's looks and passes (it was switched off); the look in use goes back to
@@ -460,6 +496,14 @@ static func choices() -> Array:
 	return out
 
 
+## Human-readable display name for a look id.
+static func display_name(id: String) -> String:
+	_builtins()
+	if looks.has(id):
+		return str(looks[id].get("name", id))
+	return id
+
+
 ## The player's choice in Settings (a `--look=` on the command line wins over it).
 func use_setting(id: String) -> void:
 	if _forced == "":
@@ -499,6 +543,9 @@ func _put_on(L: Dictionary) -> void:
 	env.tonemap_exposure = float(L.get("exposure", 1.0))
 	env.tonemap_white = float(L.get("white", 1.0))
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ground_specular", float(L.get("ground_specular", 1.0)))
+	var fw_v: Variant = L.get("foliage_wilt", Vector4.ZERO)
+	var fw: Vector4 = fw_v if fw_v is Vector4 else Vector4.ZERO
+	RenderingServer.global_shader_parameter_set(&"f3d_look_foliage_wilt", fw)
 	put_tree_matte()
 	ao_direct_put = clampf(float(L.get("ao_direct", 1.0)), 0.0, 1.0)
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ao_direct", ao_direct_put)
@@ -1103,11 +1150,71 @@ static func timed_shader(base: Shader) -> Shader:
 		return base
 	if _timed_shaders.has(base):
 		return _timed_shaders[base]
+	if _ahead_job >= 0:
+		# The variants made ahead on a worker (timed_ahead): waited for (the native pool runs a still
+		# queued job here: no more than making the variant here, as before).
+		_adopt_ahead()
+		if _timed_shaders.has(base):
+			return _timed_shaders[base]
 	var s := Shader.new()
 	var idx := base.code.find("#include ")
 	s.code = (base.code.substr(0, idx) + TIMED_DEFINE + base.code.substr(idx)) if idx >= 0 else (TIMED_DEFINE + base.code)
 	_timed_shaders[base] = s
 	return s
+
+
+## The timed variants of the model shaders (STATIC_MV_SHADERS), made on a worker after the join
+## (--timed-shaders-ahead, on by default): a new Shader's code and its uniform list (a wait on the
+## render thread's compile) cost the main thread 30-140 ms inside the first idle creature's (biter
+## spawner's) or worm's make, mid-flight. `=off`: made where first asked for, as before.
+static var _ahead_job := -1
+static var _ahead_made := {}  # base Shader -> its timed variant (the worker's, until timed_shader takes them)
+static var _ahead_asked := false
+
+
+## Once a frame (world.gd, before the models' poll): starts the job the first time, takes its variants
+## once it is done.
+static func timed_ahead() -> void:
+	if _ahead_asked:
+		if _ahead_job >= 0 and JobPool.is_done(_ahead_job):
+			_adopt_ahead()
+		return
+	_ahead_asked = true
+	if Switches.value("--timed-shaders-ahead", "on") == "off" or static_mv_old():
+		return
+	var bases: Array[Shader] = []
+	for path in STATIC_MV_SHADERS:
+		var sh := load(path) as Shader
+		if sh != null and not sh.code.contains(TIMED_DEFINE) and not _timed_shaders.has(sh):
+			bases.append(sh)
+	if bases.is_empty():
+		return
+	var codes := PackedStringArray()
+	for base in bases:
+		var idx := base.code.find("#include ")
+		codes.append((base.code.substr(0, idx) + TIMED_DEFINE + base.code.substr(idx)) if idx >= 0 else (TIMED_DEFINE + base.code))
+	var out := {}
+	_ahead_made = out
+	_ahead_job = JobPool.submit(_make_timed.bind(bases, codes, out), JobPool.FAR, "timed shaders")
+
+
+static func _adopt_ahead() -> void:
+	JobPool.finish(_ahead_job)
+	_ahead_job = -1
+	for b: Shader in _ahead_made:
+		if not _timed_shaders.has(b):
+			_timed_shaders[b] = _ahead_made[b]
+	_ahead_made = {}
+
+
+## On a worker: each variant's Shader with its code, and its uniform list asked for (so the render
+## thread has compiled it before a material on the main thread asks).
+static func _make_timed(bases: Array[Shader], codes: PackedStringArray, out: Dictionary) -> void:
+	for i in bases.size():
+		var s := Shader.new()
+		s.code = codes[i]
+		s.get_shader_uniform_list()
+		out[bases[i]] = s
 
 
 ## --static-mv=old: the factorio_material shaders themselves given F3D_SHADER_TIME, in place, before
@@ -1143,11 +1250,12 @@ func _set_env_param(mat: ShaderMaterial, key: String, val: Variant) -> void:
 
 
 ## The lighting environment drawn into the sky's cubemap from the light of this moment (after sky.gd, the look, the
-## debug menu's sliders; main.gd calls it again after night vision lifts the ambient): its upper half the ambient
-## (colour times energy, linear), plus the look's share of the drawn sky where the look asked for sky ambient
-## (Cinematic's twilight); its lower half the ground's albedo times the sun on flat ground plus that ambient; Godot's
-## ambient light and reflections then taken from it alone (source SKY, contribution 1). In space no ground: the lower
-## half is the ambient's half. --light-env=shader leaves all as the look set it.
+## debug menu's sliders; main.gd calls it again after night vision lifts the ambient): both planet_sky.gdshader and
+## space_sky.gdshader draw it in AT_CUBEMAP_PASS. Its upper half is the ambient (colour times energy, linear), plus
+## the look's share of the drawn sky where the look asked for sky ambient (Cinematic's twilight); its lower half the
+## ground's albedo times the sun on flat ground plus that ambient; Godot's ambient light and reflections then taken
+## from it alone (source SKY, contribution 1). In space no ground: the lower half is half the ambient's half.
+## --light-env=shader leaves all as the look set it.
 func put_light_env(space := false) -> void:
 	if env == null:
 		return
@@ -1158,6 +1266,8 @@ func put_light_env(space := false) -> void:
 			_set_env_param(sky_mat, "env_on", 0.0)
 		env_put = {}
 		return
+	if env.sky.radiance_size != LIGHT_ENV_RADIANCE:
+		env.sky.radiance_size = LIGHT_ENV_RADIANCE
 	var L: Dictionary = looks.get(current, {})
 	# What the look asked for, before it is held on the sky: its share of the drawn sky.
 	# (From the held values when there are some: a second put in a frame, night vision's, sees the forced ones.)
@@ -1295,6 +1405,7 @@ static func put_idle_globals(rig: Dictionary) -> void:
 	RenderingServer.global_shader_parameter_set(&"f3d_light_env", 0.0 if rig.is_empty() else 1.0)
 	put_tree_matte()
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ground_specular", float(rig.get("ground_specular", 1.0)))
+	RenderingServer.global_shader_parameter_set(&"f3d_look_foliage_wilt", Vector4.ZERO)
 
 
 ## `--preview-light=studio` (or old): the Model packs preview and the menu's backdrop keep their own lights from before

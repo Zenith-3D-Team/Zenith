@@ -1,7 +1,7 @@
 extends Control
 ## Factorio 2.1's Factoriopedia, laid out as the game draws it at 1920x1080 (896 x 940, centred):
 ##
-## - The title bar: "Factoriopedia", then search, the Space Age toggle, pin, back / forward, close.
+## - The title bar: "Factoriopedia", then search, the "Show unresearched" toggle, pin, back / forward, close.
 ## - Left (424 wide): the item groups as two rows of six big tabs (the chosen one orange), under
 ##   them a deep frame of slots ten wide: the group's things in rows by subgroup, empty slots filling
 ##   each row and the frame.
@@ -98,7 +98,7 @@ class LinkSlot extends Button:
 
 	func _make_custom_tooltip(_for_text: String) -> Object:
 		if not tip_fn.is_valid():
-			return K.tooltip(I.display_name(kind, thing), tip_lines)
+			return K.tooltip(I.display_name(kind, thing), preload("res://scripts/ui/factorio/mod_owners.gd").lead(kind, thing, tip_lines))
 		var lines: Array = tip_fn.call()
 		if S.info.is_valid():
 			lines.append_array(S.info.call(thing))
@@ -126,6 +126,14 @@ var _history: Array = []  # [[kind, name], ...]
 var _at := -1
 var _dirty := false
 var _waiting := {}  # "kind/name" of pages the shown page needs
+## QOL E5: Factorio 2.1.7's "Show unresearched" button. Released, the grid leaves out what the
+## character's force hasn't unlocked yet (`plock`, pedia.lua M.locked: the bridge's reading of it);
+## the save keeps the choice, as 2.1.9 does. `--pedia-unresearched=off`: the button greyed and
+## pressed, everything listed, as before.
+static var unresearched_toggle := not preload("res://scripts/switches.gd").has("--pedia-unresearched=off")
+var hide_locked := false
+var _locked := {}  # "kind/name" -> true while hide_locked
+var _unresearched: Button
 
 
 func _ready() -> void:
@@ -147,10 +155,11 @@ func _ready() -> void:
 	_search.text_changed.connect(func(_t: String) -> void: _fill_grid())
 	var glass := _title_button("Search", "icons/search.png", "Search (Ctrl+F)")
 	glass.pressed.connect(toggle_search)
-	var space_age := _title_button("SpaceAge", "icons/space-age.png", "Show Space Age content")
-	space_age.toggle_mode = true
-	space_age.button_pressed = true
-	space_age.disabled = true  # the index already lists what the game has
+	_unresearched = _title_button("ShowUnresearched", "icons/space-age.png", "Show unresearched")
+	_unresearched.toggle_mode = true
+	_unresearched.button_pressed = true
+	_unresearched.disabled = not unresearched_toggle
+	_unresearched.toggled.connect(func(on: bool) -> void: set_hide_locked(not on))
 	var pin := _title_button("Pin", "icons/mip/pin.png", "Pin")
 	pin.pressed.connect(func() -> void:
 		if kind != "":
@@ -159,7 +168,7 @@ func _ready() -> void:
 	_forward = _title_button("Forward", "icons/mip/forward-arrow.png", "Forward")
 	_back.pressed.connect(func() -> void: _go(_at - 1))
 	_forward.pressed.connect(func() -> void: _go(_at + 1))
-	for c in [_search, glass, space_age, pin, _back, _forward]:
+	for c in [_search, glass, _unresearched, pin, _back, _forward]:
 		bar.add_child(c)
 		bar.move_child(c, bar.get_child_count() - 2)
 	box.add_child(bar)
@@ -222,6 +231,7 @@ func _ready() -> void:
 
 	model.pedia_index_changed.connect(_on_index)
 	model.pedia_page_received.connect(_on_page)
+	model.pedia_locked_received.connect(_on_locked)
 	_update_nav()
 
 
@@ -232,7 +242,7 @@ func _title_button(name: String, sprite: String, tip: String) -> Button:
 	var icon := GuiAssets.core_sprite(sprite)
 	b.icon = icon
 	if icon == null:
-		b.text = {"Back": "<", "Forward": ">", "Search": "?", "Pin": "", "SpaceAge": ""}.get(name, "")
+		b.text = {"Back": "<", "Forward": ">", "Search": "?", "Pin": "", "ShowUnresearched": ""}.get(name, "")
 	return b
 
 
@@ -271,6 +281,8 @@ func open(on: bool) -> void:
 	visible = on
 	if on:
 		model.request_pedia_index()
+		if unresearched_toggle:
+			Bridge.send({"t": "pedia_locked"})  # the save's choice, and what is locked now (research moves on)
 		if _tabs.get_child_count() == 0:
 			_on_index()
 		if kind == "" and not model.pedia_index.is_empty():
@@ -386,6 +398,42 @@ func _on_page(k: String, name: String) -> void:
 		_dirty = true
 
 
+## "Show unresearched" pressed (false) or released (true): the save's choice, told to the bridge,
+## which answers with what is locked.
+func set_hide_locked(hide: bool) -> void:
+	if not unresearched_toggle:
+		return
+	hide_locked = hide
+	if _unresearched != null:
+		_unresearched.set_pressed_no_signal(not hide)
+	Bridge.send({"t": "pedia_locked", "hide": 1 if hide else 0})
+	_fill_grid()
+
+
+## `plock` (in parts): the save's choice and, while it hides, the locked index entries.
+var _locked_parts: Array = []
+
+
+func _on_locked(msg: Dictionary) -> void:
+	var part := int(msg.get("part", 1))
+	if part == 1:
+		_locked_parts = []
+	var l: Variant = msg.get("l")
+	if l is Array:
+		_locked_parts.append_array(l)
+	if part < int(msg.get("parts", 1)):
+		return
+	hide_locked = int(msg.get("hide", 0)) == 1 and unresearched_toggle
+	_locked = {}
+	for e in _locked_parts:
+		if e is Array and (e as Array).size() >= 2:
+			_locked[str(e[0]) + "/" + str(e[1])] = true
+	_locked_parts = []
+	if _unresearched != null:
+		_unresearched.set_pressed_no_signal(not hide_locked)
+	_fill_grid()
+
+
 # --- the left side ------------------------------------------------------------------------------
 
 ## The groups Factoriopedia has tabs for (technologies have pages but no tab, as in Factorio).
@@ -405,6 +453,7 @@ func _fill_tabs() -> void:
 	for group in groups:
 		var b := Button.new()
 		b.theme_type_variation = "FTab"
+		b.set_meta("ui_click", "filter_group_tab")  # Factorio's item-group tab: gui-square-button-large
 		b.toggle_mode = true
 		b.button_pressed = group == _group
 		b.focus_mode = Control.FOCUS_NONE
@@ -457,6 +506,8 @@ func _fill_grid() -> void:
 			if not (shown.contains(query) or str(e["name"]).contains(query)):
 				continue
 		elif str(e["group"]) != _group:
+			continue
+		if hide_locked and _locked.has(str(e["kind"]) + "/" + str(e["name"])):
 			continue
 		if row == null or (query == "" and str(e["sub"]) != sub):
 			if row != null:
@@ -572,6 +623,11 @@ func _build_page() -> void:
 	if not page.get("found", false):
 		_section("").add_child(_muted("The game has no such thing."))
 		return
+	var owners: String = preload("res://scripts/ui/factorio/mod_owners.gd").text(kind, thing)
+	if owners != "":  # QOL E5: "Base mod › Space Age"
+		var ol := Kit.label(owners)
+		ol.add_theme_color_override("font_color", preload("res://scripts/ui/factorio/mod_owners.gd").COLOR)
+		_section("").add_child(ol)
 	match kind:
 		"item":
 			_item_page(d)

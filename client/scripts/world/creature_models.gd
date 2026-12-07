@@ -193,11 +193,16 @@ static func prepare(mesh: ArrayMesh, name: String) -> ArrayMesh:
 			continue
 		var copy := ModelLods.copy_material(MaterialRows.edit(material, carapace, recolour) as ShaderMaterial)
 		if not limbs.is_empty():
+			var pose_mode := str(limbs.get("mode", "")) == "pose"
+			# A pack's textured glTF character (Vasillo's engineer, drawn by character_gltf.gd) keeps its own
+			# skeleton: the Wube rig's bones don't fit it. Wube3DP's untextured character is rigged as before.
+			var textured_gltf: bool = copy.get_shader_parameter("use_albedo_tex") == true
 			if str(limbs.get("mode", "")) == "worm":
 				# Bent and raised in the shader from the instance's state (anim.gd sets it,
 				# through the same custom data a machine's glow uses).
 				copy = MaterialRows.edit_all(copy, glowing) as ShaderMaterial
-			_set_rig(copy, limbs, scale, model)
+			if not (pose_mode and textured_gltf):
+				_set_rig(copy, limbs, scale, model)
 			if str(limbs.get("mode", "")) == "worm":
 				copy.set_shader_parameter("rig_mode", 4)
 				copy.shader = Looks.timed_shader(copy.shader)  # swaying by TIME: kept in the motion-vector pass (--static-mv)

@@ -13,6 +13,7 @@ extends RefCounted
 ## Readers (icons, tiles, decoratives on worker threads) only ever see a whole table: apply()
 ## swaps the new ones in on the main thread.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 
 const CACHE_DIR := "user://mod-graphics"
@@ -80,7 +81,7 @@ static func on_welcome(msg: Dictionary, send: Callable) -> void:
 	var path := _cache_path(fp)
 	if FileAccess.file_exists(path):
 		# Read and parsed on a worker thread (a big modpack's list is megabytes).
-		_load_task = WorkerThreadPool.add_task(_read_cache.bind(path, fp))
+		_load_task = RtMarks.add_task(_read_cache.bind(path, fp))
 	else:
 		_ask(true)
 
@@ -96,7 +97,7 @@ static func on_part(msg: Dictionary) -> void:
 	_parts[part] = d
 	if _parts.size() == _total and _merge_task < 0:
 		print("Mod graphics: graphics list from the bridge: %d parts in %d ms" % [_total, Time.get_ticks_msec() - _started_msec])
-		_merge_task = WorkerThreadPool.add_task(_merge_and_save.bind(_want, _parts.values(), ModFiles.active_mods().duplicate()))
+		_merge_task = RtMarks.add_task(_merge_and_save.bind(_want, _parts.values(), ModFiles.active_mods().duplicate()))
 
 
 ## On a worker thread: the parts as one list, kept in the cache, handed to poll().
@@ -127,7 +128,7 @@ static func poll() -> void:
 			_apply_soon(merged[0], merged[1])
 		elif _want != "" and _want != fingerprint and _total > 0 and _parts.size() == _total:
 			# Another list's merge ran meanwhile: this one's parts are all in, merged now.
-			_merge_task = WorkerThreadPool.add_task(_merge_and_save.bind(_want, _parts.values(), ModFiles.active_mods().duplicate()))
+			_merge_task = RtMarks.add_task(_merge_and_save.bind(_want, _parts.values(), ModFiles.active_mods().duplicate()))
 	if _load_task >= 0 and WorkerThreadPool.is_task_completed(_load_task):
 		WorkerThreadPool.wait_for_task_completion(_load_task)
 		_load_task = -1

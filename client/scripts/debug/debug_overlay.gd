@@ -22,6 +22,11 @@ extends CanvasLayer
 ## model 2) the draw runs on the render thread: the line has no draw bucket, and "wait for renderer" is the main
 ## thread waiting (RenderingServer.sync) for the render thread's last frame before it queues the next.
 ## `--spike-render=off`: neither, the line as before.
+## Each slow line also says what the camera did (`cam <mode> <tiles/s> [cut]`, cam-spike F0: the player's
+## view, first person, or taken by an add-on; its speed over the frame; a cut seen by view_ahead.gd), the
+## pipelines compiled in the frame (`pipelines`), and the main thread's CPU ms beside its wall ms (`cpu`: a long
+## frame with little CPU was the thread stood still, blocked or not scheduled, not working). The log's header
+## names the client's process priority and whether the server runs on this PC. `--spike-cam=off`: none of it.
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
@@ -40,6 +45,8 @@ const SPIKE_DEFAULT_MS := 33.0
 const SPIKE_MAX_BYTES := 8 * 1024 * 1024  # the log stops (one last line says so) past this
 ## `--spike-render=off`: no render stages or draw calls on a spike line, the draw bucket as before.
 static var spike_render := Switches.on("--spike-render")
+## `--spike-cam=off`: no camera, pipelines or CPU part on a spike line, no priority header (cam-spike F0).
+static var spike_cam := Switches.on("--spike-cam")
 const MARK_RESCAN := 5.0  # seconds between looks for new children of main and the game to mark
 ## A mark's label for one add-on's own time ("addon " + its id); the spike line sums them back into Addons.
 const ADDON_MARK := "addon "
@@ -544,6 +551,13 @@ func _spike_open() -> void:
 		int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1))])
 	if spike_render:
 		_spike_write(spike_header(RenderStats.threaded(), RenderingServer.get_rendering_device() != null))
+	_spike_cam_prev = Vector3.INF
+	_spike_cpu_prev = Probing.thread_cpu_usec()
+	_spike_pipes_prev = _pipelines_now()
+	_spike_cuts_prev = ViewAhead.cuts
+	_spike_priority = ""
+	if spike_cam:
+		_spike_priority_line()
 
 
 ## The spike log's second line: what the render part and the buckets mean on this thread model.
@@ -607,6 +621,7 @@ func _spike_frame_start(now: int) -> void:
 	if threaded:  # asked every frame: the render thread answers a frame later
 		rs = RenderStats.read(get_viewport().get_viewport_rid() if get_viewport() != null else RID())
 		steps = RenderStats.steps()
+	var cam_part := _spike_cam_part(now - prev) if spike_cam and prev > 0 else ""
 	if prev > 0 and _spike_end > prev and float(now - prev) >= spike_ms * 1000.0:
 		spike_lines += 1
 		var render := ""
@@ -617,7 +632,7 @@ func _spike_frame_start(now: int) -> void:
 			render = spike_render_part(rs, RenderStats.stages(steps[0], steps[1]) if steps.size() >= 2 else [])
 		_spike_write(spike_line(now - prev, _spike_end - prev,
 			spike_split(_spike_end, _spike_deferred, _spike_pre, _spike_post, now, threaded), _spike_scripts,
-			_spike_deltas(_spike_before, after), nodes - _spike_nodes, (now - _spike_started) / 1000000.0, threaded, render))
+			_spike_deltas(_spike_before, after), nodes - _spike_nodes, (now - _spike_started) / 1000000.0, threaded, render, cam_part))
 	_spike_before = after
 	_spike_nodes = nodes
 	Probing.slowest_message = ["", 0]
@@ -638,6 +653,73 @@ static func spike_split(end: int, deferred: int, pre: int, post: int, now: int, 
 	if pre > end and post > pre and post <= now:
 		return [pre - end, post - pre, now - post]
 	return [deferred_end - end, -1, now - deferred_end]
+
+
+const ViewAhead := preload("res://scripts/world/view_ahead.gd")
+var _spike_cam_prev := Vector3.INF
+var _spike_cpu_prev := -1
+var _spike_pipes_prev := 0
+var _spike_cuts_prev := 0
+var _spike_priority := ""
+
+
+static func _pipelines_now() -> int:
+	var n := 0
+	for m in [Performance.PIPELINE_COMPILATIONS_CANVAS, Performance.PIPELINE_COMPILATIONS_MESH, Performance.PIPELINE_COMPILATIONS_SURFACE,
+			Performance.PIPELINE_COMPILATIONS_DRAW, Performance.PIPELINE_COMPILATIONS_SPECIALIZATION]:
+		n += int(Performance.get_monitor(m))
+	return n
+
+
+## The header line naming the process priority (main.gd's last answer from Windows) and where the server runs;
+## written again when the priority changes.
+func _spike_priority_line() -> void:
+	var pc := ""
+	if main != null and is_instance_valid(main) and main.get("priority_class") != null:
+		pc = str(main.get("priority_class"))
+	if pc == _spike_priority and _spike_priority != "":
+		return
+	_spike_priority = pc if pc != "" else "?"
+	var bridge := _bridge_node()
+	var local := bridge != null and bridge.has_method("server_on_this_pc") and bool(bridge.call("server_on_this_pc"))
+	_spike_write("# client priority %s; server %s" % [pc if pc != "" else "not asked (normal)",
+		"on this PC" if local else "elsewhere or not joined"])
+
+
+## The last frame's camera part (`frame_us` its length): every frame, so the speed and counts are the frame's.
+func _spike_cam_part(frame_us: int) -> String:
+	var cam := get_viewport().get_camera_3d() if get_viewport() != null else null
+	var pos := cam.global_position if cam != null else Vector3.INF
+	var speed := -1.0
+	if pos != Vector3.INF and _spike_cam_prev != Vector3.INF and frame_us > 0:
+		speed = pos.distance_to(_spike_cam_prev) / (frame_us / 1000000.0)
+	_spike_cam_prev = pos
+	var mode := "none"
+	var rig = main.get("rig") if main != null and is_instance_valid(main) else null
+	if rig != null and is_instance_valid(rig):
+		mode = "taken" if rig.taken() else ("first" if bool(rig.get("first_person")) else "view")
+	var cuts := ViewAhead.cuts - _spike_cuts_prev
+	_spike_cuts_prev = ViewAhead.cuts
+	var pipes := _pipelines_now()
+	var pipes_d := pipes - _spike_pipes_prev
+	_spike_pipes_prev = pipes
+	var cpu := Probing.thread_cpu_usec()
+	var cpu_ms := (cpu - _spike_cpu_prev) / 1000.0 if cpu >= 0 and _spike_cpu_prev >= 0 else -1.0
+	_spike_cpu_prev = cpu
+	if Engine.get_process_frames() % 60 == 0:
+		_spike_priority_line()
+	return spike_cam_text(mode, speed, cuts > 0, pipes_d, cpu_ms, frame_us / 1000.0)
+
+
+## A spike line's camera part (static for the tests): `speed` tiles a second (-1 unknown), `cpu_ms` the main
+## thread's CPU time over the frame (-1 without the native library; Windows counts it in scheduler ticks, about
+## 15.6 ms, so a single frame's is coarse: 0 of a 113 ms frame is the thread stood still, 16 of 20 is working).
+static func spike_cam_text(mode: String, speed: float, cut: bool, pipelines: int, cpu_ms: float, wall_ms: float) -> String:
+	var out := "cam %s %s%s" % [mode, "-" if speed < 0.0 else "%.0f" % speed, " cut" if cut else ""]
+	out += ", pipelines %d" % pipelines
+	if cpu_ms >= 0.0:
+		out += ", cpu %.1f of %.1f ms" % [cpu_ms, wall_ms]
+	return out
 
 
 ## A spike line's render part: `rs` RenderStats.read()'s numbers, `stages` RenderStats.stages() (empty
@@ -671,7 +753,7 @@ func _spike_deltas(a: Dictionary, b: Dictionary) -> Dictionary:
 ## `threaded`: split's middle is the wait for the renderer (spike_split); `render` the render part, after the
 ## counts ("" for none).
 static func spike_line(frame_us: int, scripts_us: int, split: Array, scripts: Dictionary, deltas: Dictionary,
-		nodes: int, at_s: float, threaded := false, render := "") -> String:
+		nodes: int, at_s: float, threaded := false, render := "", cam := "") -> String:
 	var parts := PackedStringArray()
 	parts.append("t %.1fs frame %.1f ms: scripts %.1f, deferred+frees %.1f, %s %s, rest %.1f" % [at_s,
 		frame_us / 1000.0, scripts_us / 1000.0, int(split[0]) / 1000.0, "wait for renderer" if threaded else "draw",
@@ -726,6 +808,8 @@ static func spike_line(frame_us: int, scripts_us: int, split: Array, scripts: Di
 		parts.append("slowest message %s %.1f" % [msg[0], int(msg[1]) / 1000.0])
 	if render != "":
 		parts.append(render)
+	if cam != "":
+		parts.append(cam)
 	return " | ".join(parts)
 
 

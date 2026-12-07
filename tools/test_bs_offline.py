@@ -60,6 +60,8 @@ def main():
                                         "--focus", "1.5,0.5", "--radius", "16", "--cap", "6000", "--quiet"])
         msgs = [json.loads(l) for l in out.read_text().splitlines() if l.strip()]
     check(msgs and all(m["t"] == "bs" for m in msgs), "the stream holds bs messages only")
+    check(msgs[0].get("offline") == 1 and not any("offline" in m for m in msgs[1:]),
+          "the first message carries the offline marker (the replay turns --replay-bre on)")
     lm, sl = {}, {}
     for m in msgs:
         a = m.get("lm", [])
@@ -82,6 +84,10 @@ def main():
     stood = sl.get(1002 * 8 + 2, [(None, [])])[0][1]
     check(stood and stood[0][0] == 9 and stood[0][2] == 64 and stood[0][3] == 2, "stack sizes come through: %s" % stood)
     check(summary["updates"] > 0 and summary["ticks"] == 60, "the summary counts the ticks and updates: %s" % summary)
+    counts = summary.get("counts", {})
+    check(counts.get("acc_rounds", 0) > 0 and counts.get("acc_drift_wanted", 0) > 0,
+          "the accuracy counters run (acc_rounds, acc_drift_wanted): %s" % {k: v for k, v in counts.items() if k.startswith("acc_")})
+    check(counts.get("acc_drift_left", 0) <= counts.get("acc_drift_wanted", 0), "acc_*_left never exceeds acc_*_wanted")
     if failures:
         print("%d check(s) failed" % len(failures))
         sys.exit(1)

@@ -24,8 +24,10 @@ local SCAN_INTERVAL = 2
 -- busy base it costs ~1 ms a time (0.5 ms a tick), mostly for nothing. Explosions last longer than
 -- that, so the first shot of a fight is seen a few ticks late at most, and then every 2 ticks.
 local QUIET_INTERVAL = 6
+local EVENT_QUIET_INTERVAL = 60
 local QUIET_TICKS = 60
 local GROUND_INTERVAL = 15
+local EVENT_GROUND_INTERVAL = 60
 local MAX_RADIUS = 48
 local MAX_FLYING = 400
 local MAX_GROUND = 300
@@ -34,8 +36,16 @@ local GROUND_TYPES = { "fire", "smoke-with-trigger" }
 
 local function state()
   local s = storage.f3d
-  s.shots = s.shots or { live = {}, seen = {}, ended = {} }
+  if not s.shots then
+    s.shots = { live = {}, seen = {}, ended = {}, busy_tick = game.tick }
+  end
   return s.shots
+end
+
+function M.wake()
+  if storage.f3d then
+    state().busy_tick = game.tick
+  end
 end
 
 local function area(r)
@@ -165,6 +175,9 @@ local function scan_ground(sh, r)
     transport.send_now({ t = "gf", l = seen and only_seen(seen, l, 5, 3) or l })
   end
   sh.grounded = #l > 0 or nil
+  if #found > 0 then
+    sh.busy_tick = game.tick
+  end
 end
 
 function M.tick()
@@ -173,11 +186,20 @@ function M.tick()
     return
   end
   local sh = state()
+  local gate = perf.on("event_gate")
   local quiet = game.tick - (sh.busy_tick or 0) > QUIET_TICKS
-  if game.tick % (quiet and QUIET_INTERVAL or SCAN_INTERVAL) == 0 then
+  local scan_every = SCAN_INTERVAL
+  if quiet then
+    scan_every = (gate and not sh.flying) and EVENT_QUIET_INTERVAL or QUIET_INTERVAL
+  end
+  if game.tick % scan_every == 0 then
     scan(sh, r)
   end
-  if game.tick % GROUND_INTERVAL == 0 then
+  local ground_every = GROUND_INTERVAL
+  if gate and quiet and not sh.flying and not sh.grounded then
+    ground_every = EVENT_GROUND_INTERVAL
+  end
+  if game.tick % ground_every == 0 then
     scan_ground(sh, r)
   end
 end

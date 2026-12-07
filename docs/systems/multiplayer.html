@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Multiplayer and the relay</title>
+<meta name="zenith-doc" content="group=Overview; order=3; summary=How up to eight Zenith clients share one Factorio server, how the TCP relay reaches a server on another PC, and what each extra player costs.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+.controls button{min-height:36px;min-width:44px}
+.controls button.sel{border-color:var(--accent);border-width:3px;background:var(--code)}
+.fig svg.wide{min-width:780px;max-width:none}
+.b rect{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.b text{fill:var(--fg);font-size:12px;text-anchor:middle}.b text.h{font-weight:700;font-size:14px}
+.ln{stroke:var(--muted);stroke-width:2;fill:none}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.chip{flex:0 0 44px;min-height:40px;background:var(--panel);color:var(--fg);border:1.5px solid var(--line);border-radius:8px;font:inherit;cursor:pointer}
+.chip.on{border-color:var(--accent);border-width:3px;background:var(--code)}.chip.done{border-color:var(--ok)}
+#mc{width:100%}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--muted)}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Multiplayer and the relay</h1>
+<p class="lead">Up to eight Zenith clients can watch and play one Factorio server. Each gets its own character and its own stream; the server pays for each of them.</p>
+
+<h2>What it does and why</h2>
+<p>On a Factorio server (<code>game.is_multiplayer()</code>) the first Zenith to say hello becomes the first client. Any further hello from a different port gets a state and a character of its own (<code>add_client</code> in <code>scripts/session.lua</code>), up to <strong>7 extra, 8 in all</strong> (<code>MAX_EXTRA = 7</code>); a ninth's hellos are ignored. Everything the bridge does per client (what to send, how fast, what the client already has) is kept per client: the first in <code>storage.f3d</code>, the others in <code>storage.f3d_extra</code> by port. Factorio's Lua UDP only reaches <code>127.0.0.1</code>, so a Zenith on <em>another</em> PC connects to <code>server/relay.py</code> over TCP, and the relay speaks UDP to the bridge as if it were a local client.</p>
+<p>In single-player (the hybrid mode, Zenith beside Factorio's own window) the game plays one character, so a hello from a new port simply takes over the session instead of adding a client.</p>
+
+<h2>The parts</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 980 330" role="img" aria-label="Multiplayer topology">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--muted)"/></marker></defs>
+<g class="b"><rect x="10" y="110" width="150" height="90" rx="8"/><text x="85" y="145" class="h">Factorio</text><text x="85" y="165">headless server</text></g>
+<g class="b"><rect x="210" y="110" width="170" height="90" rx="8"/><text x="295" y="140" class="h">Bridge mod</text><text x="295" y="160">one state per client</text><text x="295" y="178">storage.f3d, f3d_extra</text></g>
+<g class="b"><rect x="430" y="20" width="150" height="70" rx="8"/><text x="505" y="50" class="h">Zenith 1</text><text x="505" y="70">same PC, UDP 34201</text></g>
+<g class="b"><rect x="430" y="115" width="150" height="80" rx="8"/><text x="505" y="145" class="h">relay.py</text><text x="505" y="165">one local UDP port</text><text x="505" y="181">per remote Zenith</text></g>
+<g class="b"><rect x="430" y="230" width="150" height="70" rx="8"/><text x="505" y="260" class="h">Zenith 2 ... 8</text><text x="505" y="280">ports 34202-34208</text></g>
+<g class="b"><rect x="680" y="115" width="150" height="80" rx="8"/><text x="755" y="145" class="h">Remote Zenith</text><text x="755" y="165">TCP 34200 to relay</text></g>
+<path class="ln" d="M160 155H210M380 130L430 65M380 155H430M380 180L430 265M580 155H680" marker-end="url(#ar)" marker-start="url(#ar)"/>
+</svg>
+<figcaption>Local clients talk straight to the bridge over UDP. A remote client reaches it through the relay. On a phone the picture scrolls sideways inside its frame.</figcaption>
+</figure>
+
+<h2>The relay, step by step</h2>
+<p>What happens when a remote Zenith connects. Tap a number, or use the buttons.</p>
+<figure class="fig">
+<div class="chips" id="rchips"></div>
+<div class="controls"><button id="rb">Back</button><button id="rp">Play</button><button id="rn">Step</button><span class="tag" id="rc">step 1</span></div>
+<div id="rt" class="callout"></div>
+</figure>
+<ul>
+<li>Frames are a 4-byte big-endian length then the datagram untouched (a bridge datagram can be 65,507 bytes, dozens of IP fragments on a network). That is why the relay uses TCP: losing one fragment of a UDP datagram loses the whole datagram, while TCP resends only the lost segment. A frame over 1 MB (<code>MAX_FRAME</code>) ends the connection.</li>
+<li>Access: the default is private LAN addresses only (<code>--allow lan</code>); <code>--allow</code> takes IPs, subnets, <code>lan</code> or <code>any</code>. A connection from elsewhere, or one that says anything but <code>ZRL1</code> / <code>ZRC1</code>, is closed without an answer.</li>
+<li>A Zenith that reconnects with the same session id gets its old port back for <code>--keep</code> seconds, so the bridge sees nothing change. A connection silent for <code>--timeout</code> (30 s) is closed; Zenith says hello every second.</li>
+<li>A Zenith that falls more than <code>--max-buffer</code> (8 MB) behind has whole datagrams dropped; the protocol treats that as loss (a gap, then <code>nack</code> or <code>resync</code>).</li>
+<li><code>ZRC1</code> pipes the server's RCON through the relay too, when the relay is started with <code>--rcon-port</code>; Zenith uses it to pause or run commands on the far server.</li>
+</ul>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>Each client has its own state and character.</strong> A hello from a new port runs <code>add_client</code>: a state of its own (chunk subscriptions, focus, reliable numbering <code>r</code>, screens, quickbar) and a character. Packets from that port are handled while that state is "served"; every step of <code>on_tick</code> runs once for each client in turn, and every game event reaches each client's state in turn.</li>
+<li><strong>Others are movers.</strong> Each client sees the other players' characters as movers (<code>mv</code>); the map shows other players too.</li>
+<li><strong>Leaving and returning.</strong> A client that says <code>bye</code> or is silent for 600 ticks (10 s) is dropped; its character waits, keyed by the client's session id, for the same session to come back. At most 16 characters wait (<code>MAX_PARKED</code>); past that a new client takes over the one that has waited longest.</li>
+<li><strong>Commands are admin-only.</strong> The <code>/f3d-*</code> console commands may be used only by admins in a multiplayer game; the server console and RCON always may.</li>
+<li><strong>Determinism.</strong> All of this state lives in <code>storage</code> and changes only from events and ticks, so every PC in a multiplayer game computes the same values. A test with two simulated PCs (<code>tools/mod_tests/bridge_world/16_two_peer_determinism.py</code>) checks that a joiner's storage stays identical to the host's over 600 ticks.</li>
+</ul>
+
+<h2>What one more player costs</h2>
+<p>The multiplayer load test (<code>tools/bench/bridge_load.py</code>) starts a headless server on a copy of a save and joins simulated players one by one (a profile of what a player does: <code>average</code>, <code>idle</code> or <code>heavy</code>, in <code>tools/bench/player_profiles/</code>). The results below are from the first real runs on a laptop (Factorio 2.1.24, Space Age, <code>docs/bench/laptop-bridge-load.md</code>); the laptop's quiet power plan holds clocks down, so absolute UPS is low. Pick a profile and a player count.</p>
+<figure class="fig">
+<div class="controls" id="profs"><span>Profile</span><button data-p="0" class="sel">average, JSON</button><button data-p="1">average, binary</button><button data-p="2">idle, JSON</button><button data-p="3">heavy, binary</button></div>
+<div class="controls" id="plys"><span>Players</span><button data-n="0" class="sel">1</button><button data-n="1">2</button><button data-n="2">4</button><button data-n="3">8</button></div>
+<canvas id="mc" height="300"></canvas>
+<div class="legend"><span><i class="sw" style="background:var(--accent)"></i>game UPS (60 = full speed)</span><span><i class="sw" style="background:var(--accent2)"></i>bridge ms per tick (100 ms = top of the chart)</span></div>
+<div id="mt" class="callout"></div>
+<figcaption>Values at 1 / 2 / 4 / 8 players, as measured in <code>laptop-bridge-load.md</code> (median UPS; the corrected bridge milliseconds: the tool's raw output counted some modules twice). A tick is 16.7 ms at 60 UPS.</figcaption>
+</figure>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>What it does</th></tr>
+<tr><td><code>python3 server/relay.py</code></td><td>TCP 34200 on all interfaces (<code>--host</code> 0.0.0.0), LAN only by default. Check it from the playing PC with <code>python3 tools/relay_check.py --relay &lt;server-ip&gt;:34200 --reconnect</code>.</td></tr>
+<tr><td><code>--allow &lt;ip|subnet|lan|any&gt;</code></td><td>Who may connect (default <code>lan</code>; <code>any</code> is not for the internet).</td></tr>
+<tr><td><code>--port</code>, <code>--bridge-port</code>, <code>--rcon-port</code></td><td>TCP port for Zenith (34200), the bridge's UDP port (34200), the server's RCON port (default 0 = RCON not forwarded; <code>34198</code> is the usual one) if Zenith may pause or run commands through the relay.</td></tr>
+<tr><td><code>--max-clients</code> (8), <code>--timeout</code> (30 s), <code>--keep</code> (30 s), <code>--max-buffer</code> (8 MB), <code>--log</code>, <code>-v</code></td><td>Limits and logging.</td></tr>
+<tr><td>Zenith: <code>--factorio-host=&lt;ip&gt;</code>, <code>--relay</code></td><td>Connect to a remote host through the relay (a host that is not this PC uses it automatically); <code>--relay</code> forces it for a local address, for tests.</td></tr>
+<tr><td><code>tools/bench/bridge_load.py --players 1,2,4,8,9 --profile average|idle|heavy [--binary] [--mock]</code></td><td>Load test. Defaults: 60 s a step, 15 s warm-up, a join every 2 s, others start 96 tiles out (<code>--spread</code>), knee when UPS median is under 59 or a request's p99 is over 500 ms. Its own server uses scratch ports 36500-36502; <code>--port</code> / <code>--rcon-port</code> attach to a running server instead; <code>--mock</code> uses the mock server.</td></tr>
+<tr><td><code>/f3d-status</code></td><td>Lists the other clients: port, character position, last seen, chunks subscribed, queued, messages waiting, rate level.</td></tr>
+</table></div>
+<ul>
+<li>Ports: client 34201 and then 34202-34208 (a client tries the next port when its own is taken); bridge UDP 34200; relay TCP 34200.</li>
+<li>Limits: 8 clients (<code>MAX_EXTRA</code> 7 plus the first), 16 waiting characters, 10 s without hello drops a client, relay frame at most 1 MB.</li>
+</ul>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li><strong>The knee is one player.</strong> In the laptop test UPS held at 60 with one simulated player but fell from two (idle: 39.4 UPS at two). No datagrams were lost and no NACKs were needed; the bridge's rate level stayed 0. The cost is the bridge's own per-client serving, about 7-8 ms a tick for every client, even idle ones.</li>
+<li><strong>A known bug in the checkout:</strong> <code>scripts/inserters.lua</code> keeps one client's state in module-local tables and resets it whenever the served client changes (<code>client_seen</code>, line 1331). With two or more clients that is every tick, so the inserter search restarts. The R&amp;D reports in <code>docs/multiplayer/</code> name it as step 0 of the fix plan; I saw the code still present but did not re-run the test.</li>
+<li>A newly subscribed chunk's 99th-percentile wait was 1.0 s (average player, 1 player) up to 31 s (heavy player, 1 player) in the test, from the bridge's own queues, not the network.</li>
+<li>The ninth player is refused as designed (never welcomed in 20 s).</li>
+<li>The laptop test ran on a performance-limited power plan with one save (Zenith Test); a bigger base and the performance plan are not covered. Real Factorio joining a Zenith world as a second human (L13 in <code>STATUS.md</code>) is waiting for the owner's test.</li>
+<li>Plans from the R&amp;D reports, not shipped: one bridge work budget split across clients (<code>mp-budget-rates.md</code>), serving each area once for everyone watching it (<code>mp-share-area.md</code>), and garbage and send cost per client (<code>mp-gc-transport.md</code>).</li>
+<li>Other limits: movers within 192 tiles; the relay is for trusted LANs, not the open internet.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>server/relay.py</code> - the relay (standard library only).</li>
+<li><code>mod/factorio-3d-bridge/scripts/session.lua</code> - hello, <code>add_client</code>, <code>MAX_EXTRA</code>, <code>MAX_PARKED</code>, the status command.</li>
+<li><code>client/scripts/net/bridge.gd</code> - the client's ports, hello, relay framing.</li>
+<li><code>tools/bench/bridge_load.py</code>, <code>tools/bench/player_profiles/</code>, <code>tools/test_bridge_load.py</code>.</li>
+<li><code>docs/bench/laptop-bridge-load.md</code>; <code>docs/multiplayer/*.md</code>; <code>docs/RUNNING.md</code> ("Server on another PC", "Single-player (hybrid mode)"); <code>docs/PROTOCOL.md</code> ("Over the network", "Several clients").</li>
+<li>PROGRESS.md entry <code>mp-bridge-load</code>.</li>
+</ul>
+</main>
+<script>
+var RS=[
+"Zenith opens a TCP connection to the relay (port 34200) and sends 4 bytes: ZRL1 (game stream; ZRC1 would be RCON). The relay checks the address against --allow; outside it, the connection is closed with no answer.",
+"The relay answers ZRL1 once it has taken the connection. If it already has --max-clients Zeniths, it answers ZRL! plus a framed reason instead, and closes.",
+"Zenith sends its last hello first (it says hello every second). The relay holds frames up to 3 s (64 frames) until the hello's session id tells it which port to use.",
+"The relay opens a UDP socket of its own on 127.0.0.1 for this session (or gives back the port of an earlier connection with the same session id). To the bridge it is an ordinary local client.",
+"Both ways each datagram is a frame: 4-byte length, then the bytes untouched. The bridge sees a client on that port; it does not know a network is involved.",
+"If the network drops, the relay keeps the port for --keep seconds (30). A reconnect with the same session continues with no new welcome. If Zenith falls 8 MB behind, whole datagrams are dropped and the protocol's nack/resync heals it."
+];
+var rc=0,rtm=null,rch=document.getElementById('rchips');
+RS.forEach(function(s,i){var b=document.createElement('button');b.type='button';b.className='chip';b.textContent=i+1;b.addEventListener('click',function(){rc=i;rshow()});rch.appendChild(b)});
+function rshow(){var e=rch.children;for(var i=0;i<e.length;i++)e[i].className='chip'+(i===rc?' on':i<rc?' done':'');document.getElementById('rc').textContent='step '+(rc+1)+' / '+RS.length;document.getElementById('rt').textContent=RS[rc]}
+document.getElementById('rn').onclick=function(){rc=(rc+1)%RS.length;rshow()};
+document.getElementById('rb').onclick=function(){rc=(rc+RS.length-1)%RS.length;rshow()};
+document.getElementById('rp').onclick=function(){var b=document.getElementById('rp');if(rtm){clearInterval(rtm);rtm=null;b.textContent='Play'}else{b.textContent='Pause';rtm=setInterval(function(){rc=(rc+1)%RS.length;rshow()},2400)}};
+rshow();
+// measured on the laptop (docs/bench/laptop-bridge-load.md): players 1,2,4,8. null = the run printed none.
+var D=[
+{ups:[60.0,40.1,22.4,9.5],ms:[7,15,36,63],p99:[1003,1362,4125,31029],kb:[116,43,46,33]},
+{ups:[60.0,37.6,24.6,9.7],ms:[8,18,32,78],p99:[1209,1507,5883,26975],kb:[128,57,51,33]},
+{ups:[60.0,39.4,24.6,13.2],ms:[7,17,32,63],p99:[null,null,null,27204],kb:[186,55,38,22]},
+{ups:[59.7,29.1,17.3,8.0],ms:[8,24,43,90],p99:[31482,62471,68464,113920],kb:[167,107,64,36]}];
+var PL=[1,2,4,8],prof=0,sel=0,mc=document.getElementById('mc'),mx=mc.getContext('2d'),dpr=1;
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function size(){dpr=window.devicePixelRatio||1;var w=Math.max(280,mc.parentNode.clientWidth-24),h=300;mc.style.width=w+'px';mc.style.height=h+'px';mc.width=Math.round(w*dpr);mc.height=Math.round(h*dpr);mx.setTransform(dpr,0,0,dpr,0,0)}
+function mdraw(){
+  var d=D[prof],w=mc.width/dpr,base=250,h=210,gw=(w-30)/4,bw=Math.max(14,Math.min(70,gw/2-8));
+  mx.clearRect(0,0,w,300);mx.font='12px system-ui,sans-serif';
+  var fg=css('--fg'),mu=css('--muted'),ln=css('--line'),ac=css('--accent'),a2=css('--accent2');
+  for(var i=0;i<4;i++){
+    var x0=20+i*gw+(gw-2*bw-6)/2,hu=d.ups[i]/60*h,hm=Math.min(d.ms[i]/100*h,h);
+    mx.globalAlpha=(i===sel)?1:0.35;
+    mx.fillStyle=ac;mx.fillRect(x0,base-hu,bw,hu);
+    mx.fillStyle=a2;mx.fillRect(x0+bw+6,base-hm,bw,hm);
+    mx.globalAlpha=1;mx.fillStyle=fg;mx.textAlign='center';
+    mx.fillText(d.ups[i].toFixed(1),x0+bw/2,base-hu-5);mx.fillText(d.ms[i]+' ms',x0+bw+6+bw/2,base-hm-5);
+    mx.fillStyle=mu;mx.fillText(PL[i]+(i?' players':' player'),x0+bw+3,base+18);
+  }
+  mx.strokeStyle=ln;mx.beginPath();mx.moveTo(10,base);mx.lineTo(w-6,base);mx.stroke();
+  var u=d.ups[sel],m=d.ms[sel],p=d.p99[sel];
+  document.getElementById('mt').innerHTML='<strong>'+PL[sel]+(PL[sel]===1?' player':' players')+':</strong> the game ran at '+u.toFixed(1)+' UPS and the bridge used about '+m+' ms a tick'+(m>16.7?' (more than a whole 60 UPS tick of 16.7 ms)':'')+'. A newly subscribed chunk\'s 99th-percentile wait: '+(p===null?'not listed for this run':(p/1000).toFixed(1)+' s')+'. Traffic into one player: '+d.kb[sel]+' KB/s.';
+}
+document.querySelectorAll('#profs button').forEach(function(b){b.addEventListener('click',function(){prof=+b.getAttribute('data-p');document.querySelectorAll('#profs button').forEach(function(x){x.classList.toggle('sel',x===b)});mdraw()})});
+document.querySelectorAll('#plys button').forEach(function(b){b.addEventListener('click',function(){sel=+b.getAttribute('data-n');document.querySelectorAll('#plys button').forEach(function(x){x.classList.toggle('sel',x===b)});mdraw()})});
+window.addEventListener('resize',function(){size();mdraw()});
+size();mdraw();
+</script>
+</body>
+</html>

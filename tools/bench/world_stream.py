@@ -124,6 +124,11 @@ def main():
     print(f"{'ms per pass':<16}" + "".join(f"{k:>10}" for k in res))
     for k in keys:
         print(f"{k:<16}" + "".join(f"{float(r['ms'].get(k, 0)):>10.2f}" for r in res.values()))
+    pk = sorted({k for r in res.values() for k in r.get("probe", {})})
+    if pk:
+        print(f"{'first, probe':<22}" + "".join(f"{k:>10}" for k in res))
+        for k in pk:
+            print(f"{k:<22}" + "".join(f"{float(r.get('probe', {}).get(k, 0)):>10.0f}" for r in res.values()))
     if len(res) == 2:
         x, y = list(res.values())
         bad = [k for k in x["hashes"] if x["hashes"][k] != y["hashes"].get(k)]

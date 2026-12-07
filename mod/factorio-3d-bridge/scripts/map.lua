@@ -16,6 +16,7 @@ local tracker = require("scripts.tracker")
 local budget = require("scripts.budget")
 local profile = require("scripts.profile")
 local perf = require("scripts.perf")
+local map_search = require("scripts.map_search")
 
 local M = {}
 
@@ -147,6 +148,7 @@ local function charted(surface, force, cx, cy)
 end
 
 M.chunk_charted = charted
+map_search.charted = charted
 
 -- Whether the force has charted the chunk at a map position (remote building needs it, as in the
 -- game).
@@ -162,7 +164,7 @@ function M.check_charted(c, position)
   if M.is_charted(puppet.surface(c), c.force, position) then
     return true
   end
-  puppet.message("You can't build in an uncharted area")
+  puppet.refuse_any("You can't build in an uncharted area")
   return false
 end
 
@@ -422,6 +424,7 @@ function M.reset()
   storage.f3d.map_rp = nil
   storage.f3d.map_rp_next = nil
   storage.f3d.lpad_wait = nil
+  storage.f3d.msearch = nil
 end
 
 ---------------------------------------------------------------------------------------------
@@ -492,10 +495,11 @@ end
 
 -- [[kind, x, y (fixed), ...], ...] for the chunk at x0, y0: "e" pole and supply radius, "w" a copper
 -- wire from a pole to x2, y2, "t" turret
--- and range, "l" roboport and logistic and construction radius, "s" train stop and name, "g" rail
--- signal and state (defines.signal_state), "c" machine and recipe, "b" worker robot.
--- Adds what stays put to `out`, and the signals ({entity, x, y}) whose state is read when it is
--- sent to `signals`, for entities whose centre lies in the chunk's rows ya..yb (a chart is read in
+-- and range, "l" roboport and logistic and construction radius, "s" train stop, name and state (0,
+-- 1 disabled, 2 full), "g" rail signal and state (defines.signal_state; a chain signal's
+-- defines.chain_signal_state after it), "c" machine and recipe, "b" worker robot.
+-- Adds what stays put to `out`, and the signals and stops ({entity, x, y}) whose state is read when
+-- it is sent to `signals`, for entities whose centre lies in the chunk's rows ya..yb (a chart is read in
 -- strips, and an entity across two strips is found in both).
 local function overlay(found, own, x0, y0, ya, yb, out, signals)
   local function inside(p)
@@ -528,9 +532,8 @@ local function overlay(found, own, x0, y0, ya, yb, out, signals)
         if r then
           out[#out + 1] = { "l", x, y, rounded(r[1]), rounded(r[2]) }
         end
-      elseif t == "train-stop" then
-        out[#out + 1] = { "s", x, y, e.backer_name or "" }
-      elseif SIGNAL_TYPES[t] then
+      elseif t == "train-stop" or SIGNAL_TYPES[t] then
+        -- (A stop's name and whether it is disabled or full change without an event, as a signal's state.)
         signals[#signals + 1] = { e, x, y }
       elseif t == "assembling-machine" or t == "furnace" then
         local ok, recipe = pcall(e.get_recipe)
@@ -542,7 +545,25 @@ local function overlay(found, own, x0, y0, ya, yb, out, signals)
   end
 end
 
--- The overlay as sent: what stays put, the signals' states now, and the robots there now.
+-- A train stop's map label (Factorio's chart_train_stop_*_text_color): 1 disabled by its circuit
+-- condition (red), 2 full, as many trains on the way as its limit (blue), 0 neither (white).
+local NO_STOP_LIMIT = 4294967295 -- how 2.1 reads a stop without a limit
+local function stop_state(e)
+  local okd, disabled = pcall(function()
+    local cb = e.get_control_behavior()
+    return cb ~= nil and cb.disabled
+  end)
+  if okd and disabled then
+    return 1
+  end
+  local okf, full = pcall(function()
+    local limit = e.trains_limit
+    return limit ~= nil and limit < NO_STOP_LIMIT and e.trains_count >= limit
+  end)
+  return (okf and full) and 2 or 0
+end
+
+-- The overlay as sent: what stays put, the signals' states and stops now, and the robots there now.
 local function live_overlay(surface, own, x0, y0, fixed_part, signals)
   local out = {}
   for i, row in ipairs(fixed_part) do
@@ -553,9 +574,17 @@ local function live_overlay(surface, own, x0, y0, fixed_part, signals)
       break
     end
     local e = sig[1]
-    if e.valid then
+    if e.valid and e.type == "train-stop" then
+      out[#out + 1] = { "s", sig[2], sig[3], e.backer_name or "", stop_state(e) }
+    elseif e.valid then
       local ok, state = pcall(function() return e.signal_state end)
-      out[#out + 1] = { "g", sig[2], sig[3], ok and state or 0 }
+      local row = { "g", sig[2], sig[3], ok and state or 0 }
+      if e.type == "rail-chain-signal" then
+        -- A chain signal's colour is its chain state (blue while some exits are free).
+        local okc, chain = pcall(function() return e.chain_signal_state end)
+        row[5] = okc and chain or 0
+      end
+      out[#out + 1] = row
     end
   end
   if #out < MAX_OVERLAY then
@@ -1043,7 +1072,7 @@ function M.add_tag(cmd)
   local surface = surface_of(cmd, c)
   local tag = c.force.add_chart_tag(surface, spec)
   if not tag then
-    puppet.message("Can't put a tag there (not charted yet?)")
+    puppet.refuse_any("Can't put a tag there (not charted yet?)")
   end
   state().tags_dirty = true
 end
@@ -1696,6 +1725,44 @@ function M.remove_tag(cmd)
   state().tags_dirty = true
 end
 
+-- {id, x, y (fixed), si?}: M5, Factorio's move-tag (a tag dragged on the map) puts that tag at (x, y), its
+-- text, icon and last user kept. 2.0.68 made LuaCustomChartTag.position writable (2.1.24 has it); where
+-- writing it fails, the tag is made again there with the same text, icon and last user and the old one
+-- destroyed. Only onto charted ground, as a new tag.
+function M.move_tag(cmd)
+  local c = puppet.get()
+  local id, x, y = tonumber(cmd.id), tonumber(cmd.x), tonumber(cmd.y)
+  if not (c and id and x and y and x == x and y == y) then
+    return
+  end
+  local surface = surface_of(cmd, c)
+  local at = { x = x / 256, y = y / 256 }
+  for _, tag in pairs(c.force.find_chart_tags(surface)) do
+    if tag.valid and tag.tag_number == id then
+      if not charted(surface, c.force, math.floor(at.x / CHUNK), math.floor(at.y / CHUNK)) then
+        puppet.message("Can't put a tag there (not charted yet?)")
+      elseif not pcall(function() tag.position = at end) then
+        local spec = { position = at, text = tag.text }
+        if tag.icon then
+          spec.icon = tag.icon
+        end
+        local okl, user = pcall(function() return tag.last_user end)
+        if okl and user then
+          spec.last_user = user
+        end
+        local made = c.force.add_chart_tag(surface, spec)
+        if made then
+          tag.destroy()
+        else
+          puppet.message("Can't put a tag there (not charted yet?)")
+        end
+      end
+      break
+    end
+  end
+  state().tags_dirty = true
+end
+
 ---------------------------------------------------------------------------------------------
 
 function M.tick()
@@ -1724,6 +1791,14 @@ function M.tick()
     local ok, err = pcall(step, c.force)
     if not ok then
       storage.f3d.map_rp, storage.f3d.map_rp_next, storage.f3d.lpad_wait = nil, nil, nil
+      transport.send_now({ t = "msg", text = "Map error: " .. tostring(err) })
+    end
+  end
+  do
+    -- M4: the map search's squares (map_search.lua).
+    local ok, err = pcall(map_search.tick, c.force)
+    if not ok then
+      storage.f3d.msearch = nil
       transport.send_now({ t = "msg", text = "Map error: " .. tostring(err) })
     end
   end

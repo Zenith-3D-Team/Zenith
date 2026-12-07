@@ -17,7 +17,8 @@ const MAX_FLIGHTS := 24
 ## player_input.gd (avatar), for "character".
 var player: Node = null
 
-var _flights: Array = []  # [item, count text, from, to, start msec]
+var _flights: Array = []  # [item, count text, from, to, start msec, end msec, reverse, id]
+var _next_id := 0
 
 
 func _ready() -> void:
@@ -32,9 +33,56 @@ func fly(item: String, count: int, from, to, order := 0) -> void:
 	if item == "":
 		return
 	var text: String = (("+%s" if count > 0 else "-%s") % Kit.count_text(absi(count))) if count != 0 else ""
-	_flights.append([item, text, from, to, Time.get_ticks_msec() + int(order * STAGGER * 1000.0)])
+	var start := Time.get_ticks_msec() + int(order * STAGGER * 1000.0)
+	_flights.append([item, text, from, to, start, start + int(SECONDS * 1000.0), false, -1])
 	while _flights.size() > MAX_FLIGHTS:
 		_flights.pop_front()
+
+
+## (--zdrop-anim) A Z drop: the pick-up's flight played backwards, from `from` (the character) to `to` (where it
+## lands), lasting `seconds` (at least SECONDS) unless land() retimes it. Returns its id for land().
+func fly_drop(item: String, count: int, from, to, seconds := SECONDS) -> int:
+	if item == "":
+		return -1
+	_next_id += 1
+	var text: String = ("-%s" % Kit.count_text(absi(count))) if count != 0 else ""
+	var start := Time.get_ticks_msec()
+	_flights.append([item, text, from, to, start, start + int(maxf(seconds, SECONDS) * 1000.0), true, _next_id])
+	while _flights.size() > MAX_FLIGHTS:
+		_flights.pop_front()
+	return _next_id
+
+
+## (--zdrop-anim) Flight `id` lands at `at_msec` (Time.get_ticks_msec), at `to` when given: the rest of it is
+## stretched or shortened from where it is now (no jump), at least LAND_MIN_MSEC from now; `at_msec` < 0 only
+## moves where it lands. False when it's gone.
+const LAND_MIN_MSEC := 40
+func land(id: int, at_msec: int, to = null) -> bool:
+	var now := Time.get_ticks_msec()
+	for f: Array in _flights:
+		if int(f[7]) != id:
+			continue
+		if to != null:
+			f[3] = to
+		if at_msec < 0:
+			return true
+		var start := int(f[4])
+		var end := int(f[5])
+		var t := clampf(float(now - start) / float(maxi(end - start, 1)), 0.0, 0.99)
+		var new_end := maxi(at_msec, now + LAND_MIN_MSEC)
+		if now > start:
+			f[4] = now - int(t * float(new_end - now) / (1.0 - t))
+		f[5] = new_end
+		return true
+	return false
+
+
+## (tests) The flight with id `id`: [item, text, from, to, start msec, end msec, reverse, id], or [].
+func flight(id: int) -> Array:
+	for f: Array in _flights:
+		if int(f[7]) == id:
+			return f
+	return []
 
 
 func flying() -> int:
@@ -56,7 +104,7 @@ func _draw() -> void:
 	var i := 0
 	while i < _flights.size():
 		var f: Array = _flights[i]
-		var t := float(now - int(f[4])) / (SECONDS * 1000.0)
+		var t := float(now - int(f[4])) / float(maxi(int(f[5]) - int(f[4]), 1))
 		if t >= 1.0:
 			_flights.remove_at(i)
 			continue
@@ -67,6 +115,12 @@ func _draw() -> void:
 		var b = _screen(f[3])
 		if a == null or b == null:
 			continue
+		if bool(f[6]):
+			# A Z drop: the pick-up from where it lands to the character, played backwards.
+			var swap = a
+			a = b
+			b = swap
+			t = 1.0 - t
 		var e := ease(t, -1.8)  # quick out, slowing in
 		var at: Vector2 = (a as Vector2).lerp(b, e)
 		at.y -= sin(t * PI) * float(Kit.px(56))  # a little arc, as a thrown thing

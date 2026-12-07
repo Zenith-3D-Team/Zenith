@@ -23,6 +23,7 @@ const GameClock := preload("res://scripts/world/game_clock.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const VehicleAnim := preload("res://scripts/world/vehicle_anim.gd")
 const RobotSwarm := preload("res://scripts/world/robot_swarm.gd")
+const RobotItems := preload("res://scripts/world/robot_items.gd")
 const MoverRecords := preload("res://scripts/world/mover_records.gd")
 const SpriteStandins := preload("res://scripts/world/sprite_standins.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
@@ -189,7 +190,11 @@ class Mover:
 ## --mover-pick-all: scan GPU-drawn movers too in pick/pick_ray/units_of_type/set_night instead of _node_movers alone.
 static var pick_node_movers := not (Switches.has("--mover-pick-all"))
 
-var protos: ProtoDB
+var protos: ProtoDB:
+	set(value):
+		protos = value
+		if robot_items != null:
+			robot_items.protos = value
 ## Types that ride rails, drawn at the rails' height (elevated rails, ramps).
 const ROLLING_STOCK := {"locomotive": true, "cargo-wagon": true, "fluid-wagon": true, "artillery-wagon": true,
 	"infinity-cargo-wagon": true}
@@ -275,6 +280,8 @@ var creatures := Creatures.new()
 var vehicles := VehicleAnim.new()
 ## Flying robots, drawn together.
 var robots := RobotSwarm.new()
+## Carried items held by flying worker robots (ItemCards with belt_base = -3).
+var robot_items := RobotItems.new()
 ## Non-enemy movers moved here by GRID cell, built at most once a frame when asked (robot_near, friendly_near).
 var _grid := {}
 var _grid_frame := -1
@@ -315,6 +322,37 @@ var _rail_used := {}  # chunk -> the frame a train last needed it
 var _rail_pruned := 0
 static var _dress_arg_read := false
 var _to_dress := {}  # unit -> true: waiting movers whose model is ready, dressed within dress_usec a frame
+## --movers-dress-new=all: a new mover whose model is ready is dressed as its `mv` record is read, however
+## many come in one frame (as before). On (default): the new ones of a frame are dressed as they come
+## while the frame's dressing (theirs and _dress_some's together) is under dress_usec; the rest wait in
+## _to_dress and are dressed over the frames after, at least one a frame, so a burst (a join's first `mv`
+## with every robot of the base, a big base coming into view) costs dress_usec a frame instead of one frame
+## of all of them. Per layer (tests).
+static var dress_new_budget_default := not Switches.has("--movers-dress-new=all")
+var dress_new_budget := dress_new_budget_default
+var _dressed_usec := 0  # this process frame's dressing so far (inline and _dress_some)
+## How many new movers the last `mv` frames put off to _to_dress (tests, probes).
+var dress_deferred := 0
+## --movers-build-new=all: a mover first seen is made (its Mover, its node) as its `mv` record is read, however
+## many come in one frame (as before). On (default): once the frame's budget (dress_usec, shared with the
+## dressing) is spent, the rest of the frame's new movers are kept as their records (_pending: unit ->
+## [proto, x, y, orientation, tick, frames missing]) and made from them over the frames after
+## (_build_pending), each dressed as a new one is. A pending unit counts as seen (nothing is deleted or
+## blinks); its record is replaced by a later one, and dropped as a mover is when its frames stop coming.
+static var build_new_budget_default := not Switches.has("--movers-build-new=all")
+var build_new_budget := build_new_budget_default
+var _pending := {}  # unit -> [proto_id, x, y, orient, tick, missing]
+var _building := false  # _build_pending running: _update makes the mover, whatever the budget
+## How many new movers the last `mv` frames kept as records (tests, probes).
+var build_deferred := 0
+## --movers-presize=on: when a `mv` message leaves movers pending, the records store and the robot batches
+## are given room for all of them at once (records.reserve, robots.reserve), one growth instead of a
+## doubling at a time as they are made (a new records texture, every part's MultiMesh instance_count).
+## Off (default): measured, the one growth lands in the `mv` frame (9.4 ms against 5.6) and the doublings
+## stayed under that frame unloaded (10-37 ms only under load), so the longest frame was not better.
+static var presize_default := Switches.has("--movers-presize=on")
+var presize := presize_default
+var _presized := 0  # how many pending the stores were given room for
 var _refresh_due := false  # robots' batches still to be made again on a new mesh (robots.refresh)
 var _frame_f := -1.0
 var _stale_gap := 60.0
@@ -329,6 +367,10 @@ func _ready() -> void:
 	robots.vehicles = vehicles
 	robots.records = records
 	add_child(robots)
+	robot_items.name = "RobotItems"
+	robot_items.records = records
+	robot_items.protos = protos
+	add_child(robot_items)
 	creatures.pose_source = records.state
 	creatures.records = records
 
@@ -351,6 +393,8 @@ func reset() -> void:
 	_waiting.clear()
 	_lit.clear()
 	_to_dress.clear()
+	_pending.clear()
+	_presized = 0
 	_refresh_due = false
 	_frame_tick = -1
 	_frame_f = -1.0
@@ -359,6 +403,7 @@ func reset() -> void:
 	creatures.clear()
 	vehicles.reset()
 	robots.clear()
+	robot_items.reset()
 	_grid.clear()
 	_rail_known.clear()
 	_rail_used.clear()
@@ -381,7 +426,7 @@ func _notification(what: int) -> void:
 
 ## Movers still waiting for their model (--robot-probe waits for none).
 func waiting() -> int:
-	return _waiting.size()
+	return _waiting.size() + _pending.size()
 
 
 ## One part of a frame: {t: "mv", k: tick, part, parts, l: [[unit, proto, x, y, orientation?], ...]}, or
@@ -421,6 +466,7 @@ func handle(msg: Dictionary) -> void:
 				x = int(r[2])
 				y = int(r[3])
 			_update(unit, proto, x, y, int(r[4]) if r.size() >= 5 else WireDecode.NO_ORIENTATION)
+	_presize_pending()
 
 
 ## A binary frame's movers: whole records of WireDecode.MV_STRIDE numbers, read straight from the packed list.
@@ -431,6 +477,25 @@ func _handle_packed(list: Variant) -> void:
 	while i < n:
 		_update(list[i], list[i + 1], list[i + 2], list[i + 3], list[i + 4])
 		i += stride
+	_presize_pending()
+
+
+## (presize) Room in the records store and the robot batches for every pending mover, once per burst.
+func _presize_pending() -> void:
+	if not presize or _pending.size() <= _presized:
+		return
+	var by_name := {}  # proto name -> count (the robots a swarm batch draws)
+	for unit in _pending:
+		var rec: Array = _pending[unit]
+		var proto: ProtoDB.EntityProto = protos.entity(int(rec[0]))
+		if proto != null and ROBOT_TYPES.has(proto.type) and RobotSwarm.handles(proto.name, proto.type):
+			by_name[proto.name] = int(by_name.get(proto.name, 0)) + 1
+	var t0 := Time.get_ticks_usec()
+	records.reserve(_pending.size())
+	for name in by_name:
+		robots.reserve(str(name), int(by_name[name]))
+	_presized = _pending.size()
+	Probing.add("mv_presize", t0)
 
 
 func _end_frame() -> void:
@@ -453,6 +518,16 @@ func _end_frame() -> void:
 				_lit.erase(unit)
 				_waiting.erase(unit)
 				vehicles.detach(unit)
+				if m.robot and RobotItems.WORKER_TYPES.has(m.type):
+					robot_items.mark_dirty()
+	if not _pending.is_empty():
+		for unit in _pending.keys():
+			if _seen.has(unit):
+				continue
+			var rec: Array = _pending[unit]
+			rec[5] = int(rec[5]) + 1
+			if int(rec[5]) >= MISSING_FRAMES:
+				_pending.erase(unit)
 	_seen.clear()
 
 
@@ -474,6 +549,20 @@ func _update(unit: int, proto_id: int, x: int, y: int, orient: int) -> void:
 		return
 	if m != null:
 		m.settled = false
+	elif build_new_budget and not _building and dress_usec > 0 and _dressed_usec > dress_usec:
+		# Kept as its record, made by _build_pending over the frames after (the frame's budget is spent).
+		var pend: Array = _pending.get(unit, [])
+		if pend.is_empty():
+			_pending[unit] = [proto_id, x, y, orient, tick, 0]
+			build_deferred += 1
+		else:
+			pend[0] = proto_id
+			pend[1] = x
+			pend[2] = y
+			pend[3] = orient
+			pend[4] = tick
+			pend[5] = 0
+		return
 	if m == null or m.proto_id != proto_id:
 		var proto: ProtoDB.EntityProto = protos.entity(proto_id)
 		if proto == null:
@@ -493,14 +582,23 @@ func _update(unit: int, proto_id: int, x: int, y: int, orient: int) -> void:
 					_lit[unit] = m
 			m.enemy = ENEMY_TYPES.has(proto.type)
 			m.robot = ROBOT_TYPES.has(proto.type)
-			add_child(m.node)
 			_movers[unit] = m
 			_node_movers[unit] = m
 			m.proto_id = proto_id
-			if _model_ready(proto):
-				_dress(unit, m, proto)
-			else:
+			if not _model_ready(proto):
+				add_child(m.node)
 				_waiting[unit] = true
+			elif dress_new_budget and dress_usec > 0 and _dressed_usec > dress_usec:
+				# Put off to _dress_some; its node joins the tree when it is dressed (an empty node drew nothing,
+				# and a robot's or walking creature's leaves the tree again at once).
+				_waiting[unit] = true
+				_to_dress[unit] = true
+				dress_deferred += 1
+			else:
+				var td := Time.get_ticks_usec()
+				add_child(m.node)
+				_dress(unit, m, proto)
+				_dressed_usec += Time.get_ticks_usec() - td
 		if m.type != proto.type:
 			_count_type(m.type, -1)
 			_count_type(proto.type, 1)
@@ -788,6 +886,9 @@ func remove(unit: int) -> void:
 		_waiting.erase(unit)
 		_lit.erase(unit)
 		vehicles.detach(unit)
+		if m.robot and RobotItems.WORKER_TYPES.has(m.type):
+			robot_items.mark_dirty()
+	_pending.erase(unit)
 
 
 ## Where a mover is drawn, or null.
@@ -996,6 +1097,8 @@ func pick_ray(from: Vector3, dir: Vector3, types: Array) -> Array:
 		var proto: ProtoDB.EntityProto = protos.entity(m.proto_id)
 		if proto == null:
 			continue
+		if not is_instance_valid(m.node) or not m.node.is_inside_tree():
+			continue  # dressing put off (--movers-dress-new): global_transform would be identity
 		var box := pick_box(m.node, proto)
 		# All mover shaders lift by GroundHeight while m.node.position.y holds rail_h / flight height
 		# (rolling stock and spidertrons have empty lift_meshes because they lift per-vertex, not rigid).
@@ -1124,6 +1227,7 @@ func _process(delta: float) -> void:
 
 func _process_movers(delta: float) -> void:
 	_frame += 1
+	_dressed_usec = 0
 	if not _dress_arg_read:
 		_dress_arg_read = true
 		for a in Switches.args():
@@ -1147,6 +1251,8 @@ func _process_movers(delta: float) -> void:
 		var t0 := Time.get_ticks_usec()
 		_refresh_due = not robots.refresh(dress_usec)
 		Probing.add("mv_refresh", t0)
+	if not _pending.is_empty():
+		_build_pending()
 	if not _to_dress.is_empty():
 		_dress_some()
 	var t0_move := Time.get_ticks_usec()
@@ -1258,6 +1364,9 @@ func _process_movers(delta: float) -> void:
 	var t0_draw := Time.get_ticks_usec()
 	robots.draw(delta)
 	Probing.add("mv_robots", t0_draw)
+	var t0_ri := Time.get_ticks_usec()
+	robot_items.draw(delta, _movers)
+	Probing.add("mv_robot_items", t0_ri)
 
 
 ## How far from a wagon's centre its bogies are (tiles; Factorio's wagons are 6 long, joined 4 apart).
@@ -1407,6 +1516,42 @@ func _unsettle_all() -> void:
 		m.settled = false
 
 
+## Re-dresses node movers (vehicles, rolling stock) when active model packs change live in-game.
+func models_changed() -> void:
+	_refresh_due = true
+	_unsettle_all()
+	for unit: Variant in _movers.keys():
+		var m: Mover = _movers.get(unit)
+		if m == null or m.robot or m.creature or m.node == null:
+			continue
+		var proto: ProtoDB.EntityProto = protos.entity(m.proto_id) if protos != null else null
+		if proto == null:
+			continue
+		var keep := {}
+		if m.lights != null:
+			keep[m.lights] = true
+		for hl: SpotLight3D in m.headlights:
+			if hl != null:
+				keep[hl] = true
+		for child: Node in m.node.get_children():
+			if not keep.has(child):
+				m.node.remove_child(child)
+				child.queue_free()
+		m.card = null
+		m.card_quarter = -1
+		m.card_generation = -1
+		m.card_run = -1
+		m.wheels = []
+		m.steers = []
+		m.headlight_meshes = []
+		m.lift_meshes = []
+		m.lift_at = Vector2.INF
+		m.settled = false
+		_waiting[unit] = true
+		if _model_ready(proto):
+			_to_dress[unit] = true
+
+
 ## M1: rails changed in `chunk` (world.gd entities_changed): the rolling stock over it and its neighbours
 ## (rail_height reads 9 chunks) find their height again.
 ## It stays awake for RAILS_WAKE_FRAMES: world.gd's _rail_grid may answer from the old grid until then.
@@ -1420,12 +1565,36 @@ func _on_entities_changed(chunk: Vector2i) -> void:
 			m.rails_until = Engine.get_process_frames() + RAILS_WAKE_FRAMES
 
 
+## (build_new_budget) Makes the movers kept as records (_pending), oldest first, within dress_usec (at least
+## one a frame; the dressing shares the budget): each as _update makes a new one, at its record's tick.
+func _build_pending() -> void:
+	var t0 := Time.get_ticks_usec()
+	var before := _dressed_usec  # _update adds its inline dressing as it goes: this frame's whole is counted once
+	var done := 0
+	var frame_f := _frame_f
+	_building = true
+	for unit in _pending.keys():
+		if dress_usec > 0 and done > 0 and before + (Time.get_ticks_usec() - t0) > dress_usec:
+			break
+		var rec: Array = _pending[unit]
+		_pending.erase(unit)
+		_frame_f = float(rec[4])
+		_update(unit, int(rec[0]), int(rec[1]), int(rec[2]), int(rec[3]))
+		done += 1
+	_building = false
+	_frame_f = frame_f
+	if _pending.is_empty():
+		_presized = 0
+	_dressed_usec = before + (Time.get_ticks_usec() - t0)
+	Probing.add("mv_build", t0)
+
+
 ## Dresses the waiting movers whose model is ready (_to_dress), within dress_usec (at least one).
 func _dress_some() -> void:
 	var t0 := Time.get_ticks_usec()
 	var done := 0
 	for unit in _to_dress.keys():
-		if dress_usec > 0 and done > 0 and Time.get_ticks_usec() - t0 > dress_usec:
+		if dress_usec > 0 and done > 0 and Time.get_ticks_usec() - t0 + (_dressed_usec if dress_new_budget else 0) > dress_usec:
 			break
 		_to_dress.erase(unit)
 		if not _waiting.has(unit):
@@ -1443,6 +1612,7 @@ func _dress_some() -> void:
 		if Probing.on and Time.get_ticks_usec() - td > 5000:
 			print("MOVERS slow dress %s (%s): %d ms" % [proto.name, proto.type, (Time.get_ticks_usec() - td) / 1000])
 		done += 1
+	_dressed_usec += Time.get_ticks_usec() - t0
 	Probing.add("mv_dress", t0)
 
 
@@ -1459,6 +1629,8 @@ func _to_record(m: Mover, kind: Vector4, flags: int) -> void:
 			_write_sim(m, true)
 	else:
 		_write(m, false)
+	if m.robot and RobotItems.WORKER_TYPES.has(m.type):
+		robot_items.mark_dirty()
 
 
 ## Rolling stock wears the colour its player gave it (H21), from its record's extra.col.
@@ -1481,14 +1653,18 @@ func _dress(unit: int, m: Mover, proto: ProtoDB.EntityProto) -> void:
 	if m.robot and RobotSwarm.handles(proto.name, proto.type):
 		var tr := Time.get_ticks_usec()
 		m.bot = robots.add(unit, proto.name)
-		remove_child(m.node)  # nothing under it to draw or move
+		if m.node.get_parent() == self:
+			remove_child(m.node)  # nothing under it to draw or move
 		_to_record(m, Vector4(m.bot.phase, 0.0, 0.0, 0.0), robots.flags_for(m.bot))
 		robots.place(m.bot, m.slot)
 		_sync_sim_charging(m)
+		robot_items.mark_dirty()
 		Probing.add("mv_d_robot", tr)
 		return
 	var creature := CreatureModels.walks(proto.name) and ModelLibrary.mesh_for(proto.name) != null
 	if not creature:
+		if m.node.get_parent() == null:
+			add_child(m.node)  # put off by _update (dress_new_budget): drawn from now on
 		var tn := Time.get_ticks_usec()
 		var made := _make_node(proto)
 		Probing.add("mv_d_node", tn)
@@ -1521,7 +1697,8 @@ func _dress(unit: int, m: Mover, proto: ProtoDB.EntityProto) -> void:
 		# creatures.gd draws it from the node's local transform, moved here every frame. In the tree
 		# every move made Godot work out the empty node's global transform: ~4 ms a frame with 500
 		# biters attacking on the owner's save. Kept out of the tree, as robots' nodes are.
-		remove_child(m.node)
+		if m.node.get_parent() == self:
+			remove_child(m.node)
 		var gait := creatures.gait(proto.name)
 		if gait != Vector2.ZERO:
 			var slot := records.alloc()
@@ -2057,7 +2234,7 @@ func _write_sim(m: Mover, snap_yaw: bool) -> void:
 	var now := clock.tick if clock.tick >= 0.0 else m.sim_t0
 	var yaw0 := m.node.rotation.y
 	var c0 := 0.0
-	var c1 := 0.0
+	var c1 := 1.0 if (not m.recorded and m.bot != null and m.type == "logistic-robot" and (m.sim_flags & RB_CARGO) != 0) else 0.0
 	if m.recorded:
 		yaw0 = records.yaw_at(m.slot, now)
 		if m.bot != null:

@@ -14,7 +14,7 @@ Get a release from the [Releases page](../../releases/latest):
 
 - **`Zenith-<version>-windows.zip`** or **`Zenith-<version>-linux.zip`**: The full client, bundled with the bridge mod and server scripts (`START HERE.txt` inside covers first launch). *(Pre-release `Zenith-0.3.0-dev` builds also include the debug menu and performance benchmark.)*
 - **`factorio-3d-bridge_<version>.zip`**: Standalone bridge mod for dedicated servers or single-player hybrid mode.
-- **Bundled add-ons & packs:** Releases ship with **Cinematic shaders**, **Cinematic camera** ([repo](https://github.com/unjustodin/Zenith-Cinematic-Camera)), **Immersive Weather** (dynamic sky, rain, puddles, lightning), **Immersive Enemies** (ragdolls, gore, acid), and **Terrain Elevation** ([repo](https://github.com/unjustodin/Terrain-Elevation)), all on by default. Builds can also bundle Vasillo's textured PBR **Zenith** model pack (`models/Zenith.zip`).
+- **Bundled add-ons & packs:** Releases ship with **Cinematic shaders**, **Cinematic camera**, **Immersive Weather** (dynamic sky, rain, puddles, lightning), **Immersive Enemies** (ragdolls, gore, acid), and **Terrain Elevation**, all on by default; each is its own open-source repo in the [Zenith-3D-Team](https://github.com/Zenith-3D-Team) organization ([docs/ADDONS.md](docs/ADDONS.md#zeniths-own-add-ons)), bundled from a pinned release. Builds can also bundle Vasillo's textured PBR **Zenith** model pack (`models/Zenith.zip`).
 - **Vendor upscalers (Windows, `vendor/` beside `Zenith.exe`):** AMD FSR 4.1 / 3.1's libraries come in downloads that include them. **NVIDIA DLSS** files are never shipped: you download `nvngx_dlss.dll` yourself from NVIDIA's [DLSS repository](https://github.com/NVIDIA/DLSS) and put it in `vendor/nvidia/`. DLSS stays off until you say yes in Settings > Graphics > Upscaling, because NVIDIA's graphics driver runs its own updater when DLSS starts ([USER-GUIDE](docs/USER-GUIDE.md)).
 
 ## What works today
@@ -85,7 +85,7 @@ Hurricane and Nuke, converted to Zenith's scale and kept under their licence.
 
 - **Open source, single maintainer:** Code is GPL-3.0. Forks are welcome ([CONTRIBUTING.md](CONTRIBUTING.md)), though Zenith does not accept pull requests or feature requests; bug reports are welcome.
 - **Custom models & packs:** Built-in packs (**FUE5**, **Wube3DP**, **Placeholders**, **Factorio**) layer cleanly with custom `.zip`/folder packs (`models/` or `--models=<dir>`). Per-pack PBR shading, custom ground tiles, 3D decoratives, and sound overrides are supported.
-- **Add-ons (API 1.91):** GDScript add-ons hook the camera, keys, shaders, weather, terrain, sound, creatures, read-only world state, custom UI, per-save storage, and optional companion Factorio mods (`api.game`). See [docs/ADDONS.md](docs/ADDONS.md) and `addons-src/`.
+- **Add-ons (API 1.91):** GDScript add-ons hook the camera, keys, shaders, weather, terrain, sound, creatures, read-only world state, custom UI, per-save storage, and optional companion Factorio mods (`api.game`). See [docs/ADDONS.md](docs/ADDONS.md) and Zenith's own add-ons' repos in [Zenith-3D-Team](https://github.com/Zenith-3D-Team).
 - **Other Factorio mods:** Mods enabled in the Mods window run in real Factorio. Zenith reads mod graphics, icons, terrain tiles, and step sounds via `gfx` so modded items/buildings appear automatically even before custom 3D models exist. See [MODDING.md](MODDING.md).
 - **Roadmap:** Six parallel priority tracks toward `1.0`: Stability, Performance, Interface, Models & Animation, Space Age, and Mods & Add-ons ([docs/ROADMAP.md](docs/ROADMAP.md)).
 
@@ -99,7 +99,6 @@ Hurricane and Nuke, converted to Zenith's scale and kept under their licence.
 ```text
 mod/factorio-3d-bridge/   Factorio 2.1 mod: state streaming, mod graphics (gfx), character control
 client/                   Godot 4.7+ client (GDScript + native C++ GDExtension in client/native/)
-addons-src/               Bundled client add-ons (cinematic shaders, weather, enemies, sprint)
 server/                   Headless Factorio launchers (.ps1 / .sh) and LAN TCP relay (relay.py)
 tools/                    Unified test runner (check.py), mock server, live checks, model & release tools
 docs/                     Player guides, protocol spec, switches, asset inventory, plans & trackers

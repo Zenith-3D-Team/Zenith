@@ -19,6 +19,7 @@ const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const BackdropRecorder := preload("res://scripts/menu/backdrop_recorder.gd")
 const BackdropList := preload("res://scripts/menu/backdrop_list.gd")
 const Looks := preload("res://scripts/world/looks.gd")
+const PlanetSky := preload("res://scripts/world/sky.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const StallWatchdog := preload("res://scripts/debug/stall_watchdog.gd")
 const Switches := preload("res://scripts/switches.gd")
@@ -311,6 +312,18 @@ func _show_space(planet: String) -> void:
 		mat.set_shader_parameter("planet_radius", 0.9)
 	var sky := Sky.new()
 	sky.sky_material = mat
+	sky.radiance_size = Looks.LIGHT_ENV_RADIANCE
+	if _env.ambient_light_source == Environment.AMBIENT_SOURCE_SKY:
+		_env.ambient_light_energy *= PlanetSky.space_ambient
+		_env.ambient_light_color = _env.ambient_light_color.lerp(PlanetSky.SPACE_AMBIENT_COLOR, 0.6)
+		var amb := _env.ambient_light_color.srgb_to_linear() * _env.ambient_light_energy
+		var env_sky := Vector3(amb.r, amb.g, amb.b)
+		var gain := maxf(_env.background_energy_multiplier, 1e-3)
+		mat.set_shader_parameter("env_on", 1.0)
+		mat.set_shader_parameter("env_sky", env_sky / gain)
+		mat.set_shader_parameter("env_ground", (env_sky * 0.5) / gain)
+		mat.set_shader_parameter("env_glow", Vector3.ZERO)
+		mat.set_shader_parameter("env_gain", gain)
 	_env.background_mode = Environment.BG_SKY
 	_env.sky = sky
 

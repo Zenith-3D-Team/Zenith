@@ -4,6 +4,7 @@ extends SceneTree
 ##   godot --headless --audio-driver Dummy --path client --log-file <abs> -s res://tests/update_check_test.gd
 
 const UpdateCheck := preload("res://scripts/menu/update_check.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
 
 var fails := 0
 
@@ -43,6 +44,11 @@ func _initialize() -> void:
 	# The popup's auto-check path: a skipped version stays quiet, a newer one doesn't
 	_ok(not UpdateCheck.should_offer("0.3.1", "0.3.0", "0.3.1"), "auto stays quiet for the skipped version")
 	_ok(UpdateCheck.should_offer("0.3.1", "0.3.0", "0.3.0"), "an older skip doesn't hide it")
+	# A new settings file's default, not the machine's own settings.cfg (where the player may have turned it on).
+	var fresh := ProjectSettings.globalize_path("user://update-check-test-settings.cfg")
+	DirAccess.remove_absolute(fresh)
+	Settings.use_file(fresh)
 	_ok(not UpdateCheck.auto_on(), "auto check is off by default")
+	DirAccess.remove_absolute(fresh)
 	print("update_check_test: %s" % ("PASS" if fails == 0 else "FAIL (%d)" % fails))
 	quit(0 if fails == 0 else 1)

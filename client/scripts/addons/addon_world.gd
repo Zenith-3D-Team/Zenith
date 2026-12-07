@@ -295,6 +295,18 @@ func on_platform() -> bool:
 	return m != null and m.get("_space") == true
 
 
+## Live pollution at a world point `(x, z)` in tiles (`{raw, dying, smog, aloft}`; all 0 on platforms).
+func pollution_at(point: Vector2) -> Dictionary:
+	if on_platform():
+		return {"raw": 0.0, "dying": 0.0, "smog": 0.0, "aloft": 0.0}
+	var pol = _host.game_node("pollution")
+	if pol != null and pol.has_method("sample_at"):
+		var res: Variant = pol.sample_at(point)
+		if res is Dictionary:
+			return res
+	return {"raw": 0.0, "dying": 0.0, "smog": 0.0, "aloft": 0.0}
+
+
 static func _forward(n: Node3D) -> Vector3:
 	var f := -n.basis.z
 	f.y = 0.0

@@ -43,6 +43,8 @@
 -- drop_put: an item Zenith's Z puts on a belt is told at once (`ie` kind 6 with no inserter: its lane, place and
 -- id) and wakes the belt's drift checks (quiet_pc); Factorio's own Z onto a belt (hybrid) wakes it and reads its
 -- lanes. Off: the lanes' read alone (put_lanes), as before.
+-- drop_read_now: the lanes of a belt Zenith's Z put an item on go to the front of the asked-lanes queue, read in
+-- the next belt update whatever waits before them (belt_sim.lua resend_now); off: at its back, as before.
 -- belt_pickup (issue #18, not performance either): F (`pickup`) takes the items on belts within the character's
 -- item pickup distance too, as Factorio's "Pick up items" does, and says at once what it took (`pku`, puppet.lua);
 -- off: the items on the ground only, as before.
@@ -175,6 +177,39 @@
 -- (artillery and vehicle guns, which name no target firing by themselves: while one of their force's
 -- projectiles flies near them).
 -- paste_reach_limit: enforce character reach on copy/paste entity settings (off by default = unlimited reach).
+-- budget_account: charge storage-backed loops (belt_sim steady, belt_items far_tick, movers) into
+-- budget.spend(), and cap module-local loops (robots, inserters, alerts) read-only against budget.left() / rate.
+-- spread_bursts: split planets.lua life across 3 ticks, slice send_territories() via read-only budget.left(),
+-- cap belt_sim_scan forget_touched(), and scale movers.send_gates() cadence by rate.
+-- near_rate_yield: at rate >= 3 (or budget <= 100), yield NEAR_CHUNK_FLOOR and due_near/period_near/near-mv overrides
+-- so dense megabase inner bubbles can throttle down under severe UPS loss (keeping rate 0-2 crisp).
+-- bs_budget_yield: under UPS pressure (rate >= 1), auto-engage belt_sim far_tier to prioritize near working belts
+-- while throttling outer belts; at rate >= 3 let bound_units() follow budget.limit() and cap runaway steady units.
+-- robot_sched: persistent O(1) near/outer ready queues + bucket cursor in robots.lua, cached roboport coords and
+-- 32-tile spatial grid, sliced charging polls (>48 roboports) + rate-scaled stationary roboport rescans, and
+-- distance-tiered outer robot cadences (>48t and >96t) at rate >= 1. Off: legacy per-tick rebuild & cadences.
+-- splitter_fix: keeps viewport splitters in near_w (far_ring floor 64, b.cut floor 48) with scaled hint_units under
+-- b.cut, keeps steady watches/drift running when xtick >= xcap (suppressing only extra reads), keeps read_runs on
+-- bre across far_edge, disables two_call on held splitter inputs and checks front IDs near exit without quiet_first
+-- skipping held inputs, syncs splitter filter/priority changes via lm instead of polling disabled_by_control_behavior,
+-- and samples splitter output lines in bfar. Off: legacy splitter/belt_sim thresholds and checks.
+-- paste_any_type: Shift+click pastes between different types go to LuaEntity.copy_settings and the engine
+-- decides (Factorio's special pastes: assembler -> inserter, constant combinator, requester chest...). Off: only
+-- the same type, assembler -> logistic chest and chest <-> chest, as before.
+-- st_low_power: a machine or lamp whose status is low_power (a brownout: Factorio keeps it running, slowed) counts
+-- as working in `st` (1), so a short dip no longer stops every animation, lamp and working sound at once. Off: only
+-- the exact status working is 1, as before.
+-- undo_wires_tiles: wires made and removed (wiring.lua) and tiles placed and removed (tiles.lua) are undo
+-- entries (history.lua), as in Factorio 2.0 (QOL U1). Off: not remembered, as before.
+-- stock_replace (B7, 2.1.7): a locomotive or wagon built over one of its fast-replace group (another quality, or
+-- another of the group) replaces it where it stands, its train and contents kept and the old one handed to the
+-- character (building.lua). Off: rolling stock goes onto the nearest rail as before.
+-- net_icons (QOL E: Factorio's "Show missing logistic network icon"): the alerts' pass reads logistic and infinity
+-- chests too, and lists those (and rocket silos) whose status is out_of_logistic_network as `no_network`, for
+-- the client's icon over them (alerts.lua). Off: none read or listed, as before.
+-- ghost_info (QOL E4): the hover panel's answer (`hinfo`) for a ghost, or a building with an item request proxy,
+-- has its pending deliveries and pickups (the module requests) and what construction robots are bringing it
+-- now (modules.lua). Off: neither in the answer, as before.
 
 local M = {}
 
@@ -188,22 +223,62 @@ M.OPTIONS = { chunk_text = true, far_lanes = true, wire_strips = true, lightning
   near_rate = true, nack_ring = true, mover_move_scan = true, st_working_slice = true, splitter_throttle = true,
   inserter_look_budget = true, fluids_budget = true, alt_cadence = true, prio_cap = true,
   map_trains_slice = true, alerts_topk = true, events_enqueue = true, gc_pace = true, enemy_sight_vehicle = true,
-  gate_state = true, alt_fluid_range = true, turret_ammo_check = true, paste_reach_limit = false }
+  gate_state = true, alt_fluid_range = true, turret_ammo_check = true, paste_reach_limit = false,
+  budget_account = true, spread_bursts = true, near_rate_yield = true, bs_budget_yield = true, robot_sched = true,
+  splitter_fix = true, paste_any_type = true, st_low_power = true,
+  stock_replace = true,
+  undo_wires_tiles = true, net_icons = true, ghost_info = true,
+  refresh_dedupe = true, send_once = true, drop_read_now = true }
 M.ORDER = { "chunk_text", "far_lanes", "wire_strips", "lightning_planets", "states_near", "requeue_slices",
   "records_by_prototype", "alerts_quiet", "one_search", "dec_distance", "chart_same", "status_near", "mined_now",
   "put_lanes", "belts_last", "belt_pickup", "alt_machines", "mined_tell", "research_chain", "zenith_join",
   "no_crash_site", "fluid_icons", "pipe_alerts", "under_clear", "alt_ammo_fuel", "pickup_stop", "fast_take",
-  "vehicle_ammo", "mined_neighbours", "enemy_sight", "drop_put", "robot_sim", "robot_opt", "gc_lean", "prio_queue",
+  "vehicle_ammo", "mined_neighbours", "enemy_sight", "drop_put", "drop_read_now", "robot_sim", "robot_opt", "gc_lean", "prio_queue",
   "flush_end", "near_first", "near_rate", "nack_ring", "mover_move_scan", "st_working_slice", "splitter_throttle",
   "inserter_look_budget", "fluids_budget", "alt_cadence", "prio_cap", "map_trains_slice",
   "alerts_topk", "events_enqueue", "gc_pace", "enemy_sight_vehicle", "gate_state",
-  "alt_fluid_range", "turret_ammo_check", "paste_reach_limit" }
+  "alt_fluid_range", "turret_ammo_check", "paste_reach_limit",
+  "budget_account", "spread_bursts", "near_rate_yield", "bs_budget_yield", "robot_sched", "splitter_fix", "paste_any_type",
+  "st_low_power",
+  "stock_replace", "undo_wires_tiles", "net_icons", "ghost_info",
+  "refresh_dedupe", "send_once" }
+
+-- clip_history (QOL-GAPS B3): Ctrl+C / Ctrl+X keep the last 20 copies, and `clip_cycle` (Shift+mouse wheel while
+-- pasting) steps through them; Alt+B leaves the clipboard alone, and a copy of nothing keeps the last copy. Off: one
+-- clipboard, as before.
+M.OPTIONS.clip_history = true
+M.ORDER[#M.ORDER + 1] = "clip_history"
+-- engine_flip (QOL-GAPS B6): H / V flip with 2.1.7's LuaEntity.flip, Factorio's own (an east-facing entity's H turns
+-- it west; undergrounds swap ends). Off: the mirroring toggled (V also turns it half way), as before.
+M.OPTIONS.engine_flip = true
+M.ORDER[#M.ORDER + 1] = "engine_flip"
+-- bfar_rounds (far-static): far belt icons (`bfar`) read in rounds every 180 ticks for every client and a chunk
+-- sent whenever its counts or piles changed, as before. Off (the default): for a client that says `bfar` st 1,
+-- a chunk is read once, then only after a belt in it is built, removed, rotated or upgraded, a `bfr`, or the
+-- safety refresh (bfar_safety).
+M.OPTIONS.bfar_rounds = false
+M.ORDER[#M.ORDER + 1] = "bfar_rounds"
+
+
+-- refresh_dedupe (the streaming round): the belts and pipes beside what was built or removed are read and sent once
+-- at the end of tracker's on_tick step, with their final shape, not once per neighbour that changed, and none that
+-- is still queued as `add`; the removals' refresh lists drain under the events' share of the work budget (at least
+-- 16 a tick). A 300-belt blueprint landing sent 296 `upd` beside 300 `add`; 300 belts deconstructed in one tick
+-- made 150 searches on the next. Off: as before.
+-- send_once (with refresh_dedupe): an entity whose record went out during this on_tick step is not sent again as a
+-- neighbour's refresh in the same step (nothing changes the world inside the step, so the record is current): a
+-- row of belts placed at once goes as one `add` each, not `add` then `upd`; nor as the refresh of a queued neighbour
+-- whose `add` the drain sent at a later tick than it was queued at (it was in the world when read; evq.sa, 120 ticks).
+-- Off: the refresh as well, as before.
 
 -- Numeric settings (`/f3d-perf <name> <number>|default`), kept in storage.f3d_perf_num: name -> { default, min, max }.
 -- shots_radius: how far from the focus shots.lua sends projectiles, streams (flamethrowers), beams, explosions and
 -- ground fires (pj, gf), for wide shots from high above a base. 48 (default) keeps min(focus radius, 48) as before;
 -- a set value is used as it is (8-256), independent of the focus radius, and the flying/ground caps grow with it.
 M.NUMBERS = { shots_radius = { 48, 8, 256 } }
+-- bfar_safety (far-static): seconds between a far chunk's safety re-reads for a client drawing far belt icons as
+-- static snapshots (belt_items.lua far_static); 0 never (only builds, removals, rotations, upgrades and `bfr`).
+M.NUMBERS.bfar_safety = { 300, 0, 3600 }
 
 -- The value of numeric setting `name` (its default when unset).
 function M.number(name)
@@ -228,7 +303,7 @@ end
 
 -- `/f3d-perf [name on|off|default]`: sets a switch and says them all. Returns the lines to print.
 function M.command(param)
-  local name, value = tostring(param or ""):match("^%s*([%w_]+)%s+(%S+)")
+  local name, value = tostring(param or ""):match("^%s*([%w_]+)[%s=]+(%S+)")  -- (`name value` or `name=value`)
   local out = {}
   if name then
     local num = M.NUMBERS[name]
@@ -268,5 +343,61 @@ function M.command(param)
   out[#out + 1] = "[Zenith] performance switches: " .. table.concat(parts, ", ")
   return out
 end
+
+-- event_gate: event-gated zero-poll / idle backoff for trains, inventory, logistics, and ground_items
+-- (events + headless dirty hooks wake them instead of unconditional fixed-cadence scans). Off: original polling.
+M.OPTIONS.event_gate = true
+M.ORDER[#M.ORDER + 1] = "event_gate"
+
+-- ins_per_client (multiplayer): inserters.lua keeps each client's hands, schedule, events and square by the client
+-- (docs/multiplayer/mp-share-area.md, phase 1). Off: one set, made again whenever another client is served, as
+-- before (with two or more clients the square's search started again every tick and no client got a hand).
+M.OPTIONS.ins_per_client = true
+M.ORDER[#M.ORDER + 1] = "ins_per_client"
+
+-- dg_stride (multiplayer): with two or more clients each client's datagram leaves every second tick, the clients
+-- alternating (transport.lua end_tick; a datagram costs ~1.6 ms a client a tick whatever its size); a batch with a
+-- priority-lane message or over 16 KB goes at once. Off: one a client every tick, as before. One client: unchanged.
+M.OPTIONS.dg_stride = true
+M.ORDER[#M.ORDER + 1] = "dg_stride"
+
+-- relay_mux (multiplayer): clients that come through server/relay.py and have told the bridge its mux port (`mux`) get
+-- their datagrams of a tick in one send_udp for all of them, as frames [client port u16][length u32][bytes]
+-- (transport.lua; docs/PROTOCOL.md), each every tick (not held by dg_stride). Off: each client's own datagram on its own
+-- port, as before. No `mux` ever said: unchanged.
+M.OPTIONS.relay_mux = true
+M.ORDER[#M.ORDER + 1] = "relay_mux"
+
+-- The shared budget and rates (multiplayer, mp.lua; docs/multiplayer/plan-4-players.md). One client: none of it.
+-- mp_rate_floor: with 2 clients each is served at level 1 at least, with 3 at 2, with 4 or more at 3 (capped by
+-- mp_rate_max) (rate.lua).
+-- mp_phase: each client's rate jobs and `me` run on (tick + its slot), its datagrams leave on odd (tick + slot).
+-- mp_budget_split (off by default): one work budget (mp_budget_total units a tick) for all, shared to who runs out.
+-- Measured on the laptop at 4 walking players: new chunks' p99 2.4-3.5 s -> 17-20 s and hover replies' p99 ~300 ->
+-- 650-800 ms, for no clear UPS gain (docs/multiplayer/mp-fixes-results.md); on to try it.
+-- mp_idle: a client with no input for mp_idle_ticks is served at level 3 until its next input.
+-- Off: each client's own level, phase and 300-unit budget, as before.
+for _, k in ipairs({ "mp_rate_floor", "mp_phase", "mp_budget_split", "mp_idle" }) do
+  M.OPTIONS[k] = k ~= "mp_budget_split"
+  M.ORDER[#M.ORDER + 1] = k
+end
+M.NUMBERS.mp_rate_max = { 3, 0, 3 }
+M.NUMBERS.mp_budget_total = { 300, 50, 20000 }
+M.NUMBERS.mp_idle_ticks = { 1800, 60, 36000 }
+-- mp_item_max: with 2+ clients each player's belt item distance (moving items, `bfar` n) and far lane icons (`bfar` r)
+-- are capped at this many tiles (0: as the client asks). The floor reaches level 3 at 4+ clients (mp_rate_max 3).
+M.NUMBERS.mp_item_max = { 32, 0, 1024 }
+
+-- gov (gov.lua, docs/multiplayer/bridge-governor.md): the bridge holds 60 UPS for every client by one pressure (0-13)
+-- from the clients' UPS reports, served as a rate level, then an entity radius, then belt item caps. gov_max: the last
+-- step allowed; gov_keep: the step it falls back to when the steps past it gained nothing. Off: pressure 0.
+M.OPTIONS.gov = true
+M.ORDER[#M.ORDER + 1] = "gov"
+-- gov_solo (off): the bridge governor also with ONE client. Off, a lone client's own Hold 60 UPS governs as before
+-- (the laptop's single-player runs: the bridge's governor no better there); with two or more clients `gov` governs.
+M.OPTIONS.gov_solo = false
+M.ORDER[#M.ORDER + 1] = "gov_solo"
+M.NUMBERS.gov_max = { 16, 0, 16 }
+M.NUMBERS.gov_keep = { 3, 0, 9 }
 
 return M

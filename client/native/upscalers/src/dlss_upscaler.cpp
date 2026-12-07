@@ -105,6 +105,9 @@ enum {
 	RES_COUNT
 };
 
+// Outside ZENITH_DLSS: attach() numbers viewports in builds without Streamline's headers too.
+static std::atomic<uint32_t> g_next_viewport{ 1 };
+
 #ifdef ZENITH_DLSS
 using PFun_HookPresent = HRESULT(IDXGISwapChain *swap_chain, UINT sync_interval, UINT flags, bool &skip);
 using PFun_HookAfterPresent = HRESULT(UINT flags);
@@ -137,7 +140,6 @@ struct SlRuntime {
 };
 static SlRuntime g_sl;
 static std::mutex g_sl_lock;
-static std::atomic<uint32_t> g_next_viewport{ 1 };
 
 static std::wstring wide(const String &s) {
 	std::wstring w;

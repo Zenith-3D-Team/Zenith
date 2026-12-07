@@ -425,8 +425,8 @@ func _test_upscale_inputs() -> void:
 	check(preset == Vector2i(1280, 720), "DLSS fit: a preset stays at DLSS's optimal (%s)" % preset)
 	var no_max := DlssHost.drawn_size(Vector2i(1920, 1080), DlssHost.fit(0.8, 2.0 / 3.0, Vector2i(1920, 1080), Vector2i(1280, 720), Vector2i(960, 540), Vector2i(1280, 720), true))
 	check(no_max == Vector2i(1280, 720), "DLSS fit: Custom at DLSS's optimal when its maximum is no larger (%s)" % no_max)
-	check(DlssHost.scale_note(0.8, 0.6666667) == "NVIDIA DLSS draws 67%" and DlssHost.scale_note(0.67, 0.6666667) == "" and DlssHost.scale_note(0.8, 0.8) == "",
-		"Settings' note: the scale DLSS draws at when it isn't the asked one")
+	check(Settings.render_size_note(Vector2i(1920, 1080), DlssHost.fit(0.8, 2.0 / 3.0, Vector2i(1920, 1080), Vector2i(1280, 720), Vector2i()), "NVIDIA DLSS")
+		== "NVIDIA DLSS draws 1280 × 720 (67%)", "Settings' note: the size and share DLSS really draws at")
 	check(DlssHost.fit(1.0, 1.0, Vector2i(2560, 1440), Vector2i(), Vector2i()) == 1.0, "DLSS fit: DLAA draws at the output size")
 	check(DlssHost.fit(0.5, 2.0 / 3.0, Vector2i(2560, 1440), Vector2i(1707, 960), Vector2i()) == 0.5, "DLSS fit: a scale already within is kept")
 	check(Switches.is_known("--dlss-fit=off") and Switches.is_known("--upscaler-mv=raw"), "the fix's switches are registered")

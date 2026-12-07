@@ -49,6 +49,7 @@ varying float level;  // as decorative_flat.gdshader: fades out on steep ground
 varying vec4 region;  // the clump's piece of the atlas, so mipmaps don't pull in its neighbours
 varying vec3 face;  // the card's normal, world space
 varying vec2 ground_at;
+varying float v_wilt;
 
 float carpet_hash(vec2 p) {
 	return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
@@ -61,6 +62,7 @@ void vertex() {
 	rise = 0.0;
 	fade = 0.0;
 	level = 1.0;
+	v_wilt = 0.0;
 	region = vec4(0.0);
 	face = vec3(0.0, 0.0, 1.0);
 	int variant = clamp(int(INSTANCE_CUSTOM.x * variants + 0.5), 0, int(variants) - 1);
@@ -68,9 +70,11 @@ void vertex() {
 	vec2 size = vec2(MODEL_MATRIX[0].x, MODEL_MATRIX[2].z);  // the picture in tiles
 	vec2 root = vec2(cell.x + 0.5 * cell.z, cell.y + cell.w) - 0.5;  // in the picture, -0.5 to 0.5
 	vec2 seed = at + root * size;
+	v_wilt = foliage_wilt_at(seed);
+	float w = clamp(v_wilt, 0.0, 1.0);
 	// Distance-based density: further out fewer clumps stand, each dropping out at its own distance.
 	float reach = distance(seed, f3d_grass.xy) / max(f3d_grass.z, 1.0);
-	float keep = mix(1.0, sparse_frac, smoothstep(dense_frac, 1.0, reach));
+	float keep = mix(1.0, sparse_frac, smoothstep(dense_frac, 1.0, reach)) * mix(1.0, 0.52, w);
 	float r0 = carpet_hash(seed + 1.93);
 	// The clump's root tile (one mask read; the four corners' reads it replaces only caught a clump
 	// leaning a tile over concrete or a building, and cost five reads a vertex).
@@ -88,10 +92,14 @@ void vertex() {
 		float r3 = carpet_hash(seed + 3.17);
 		// A clump about to drop out lies down first, so none pops.
 		float g = grow * smoothstep(0.0, 0.08, keep - r0);
-		float h = d / RAY_SOUTH * stretch * (0.75 + 0.5 * r1) * g;
+		float h = d / RAY_SOUTH * stretch * (0.75 + 0.5 * r1) * g * mix(1.0, 0.32, w);
 		vec2 off = crossed ? vec2(0.0, across) : vec2(across, 0.0);
 		off.y -= d * (1.0 - g);  // lying back onto its place in the picture
-		off += (vec2(r2, r3) - 0.5) * 0.5 * h;  // each clump leans its own way a little
+		if (w > 0.001) {
+			off += (vec2(r2, r3) - 0.5) * mix(0.5, 1.60, w) * max(h, 0.05 * w) * (1.0 - t);  // wilted: lying over
+		} else {
+			off += (vec2(r2, r3) - 0.5) * 0.5 * h;  // each clump leans its own way a little
+		}
 		if (f3d_grass_wind > 0.5) {
 			// Gusts from the noise drifting over the meadow, mostly with the wind's way, a flutter on top.
 			vec2 p = seed * WIND_SCALE + TIME * WIND_DRIFT;
@@ -100,7 +108,7 @@ void vertex() {
 			vec2 way = normalize(WIND_DRIFT);
 			vec2 push = way * gust + vec2(-way.y, way.x) * 0.8 * cross_gust;
 			push += 0.15 * vec2(sin(TIME * 4.1 + r1 * 6.28), cos(TIME * 3.3 + r2 * 6.28));
-			off += push * WIND_BEND * h * (1.0 - t);
+			off += push * WIND_BEND * mix(1.0, 0.22, w) * h * (1.0 - t);
 		}
 		VERTEX = vec3(root.x + off.x / size.x, h + 0.004, root.y + off.y / size.y);
 		rise = 1.0 - t;
@@ -122,9 +130,9 @@ void fragment() {
 	vec4 c = texture(atlas, clamp(UV, region.xy + half_texel, region.zw - half_texel));
 	// The pictures' baked shadows are pure black; they stay on the ground with the flat picture. The
 	// plant itself is never that dark.
-	float blade = c.a * smoothstep(0.002, 0.016, max(c.r, max(c.g, c.b)));
+	float blade = c.a * smoothstep(0.002, 0.016, max(c.r, max(c.g, c.b))) * mix(1.0, 0.80, clamp(v_wilt, 0.0, 1.0));
 	// Darker at the root, a little lighter at the tips: the height reads from any angle.
-	ALBEDO = c.rgb * mix(0.65, 1.12, clamp(rise, 0.0, 1.0));
+	ALBEDO = wilt_plant_albedo(c.rgb * mix(0.65, 1.12, clamp(rise, 0.0, 1.0)), v_wilt, ground_at);
 	EMISSION = lamp_light_emission(ALBEDO, ground_at, rise * 0.35, 0.9);
 	// Bent up: lit nearly as the ground is, with a little of the card's own facing, on either side.
 	vec3 n = face * (FRONT_FACING ? 1.0 : -1.0);

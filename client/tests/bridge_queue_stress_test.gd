@@ -559,7 +559,7 @@ func _test_world_dirty_live_and_states_slicing() -> void:
 	for k in w._prep_jobs.keys():
 		var job: ChunkView.ChunkPrepJob = w._prep_jobs[k]
 		if job.task_id >= 0:
-			WorkerThreadPool.wait_for_task_completion(job.task_id)
+			WorldMirror._prep_finish(job)
 	w._prep_jobs.clear()
 
 	# >128 near-first state slicing (_apply_states_waiting):

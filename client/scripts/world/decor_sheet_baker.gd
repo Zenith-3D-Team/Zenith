@@ -4,8 +4,11 @@ extends Node
 ## straightens premultiplied alpha + dilates 1 texel on the GPU, reads back asynchronously without
 ## stalling the frame, and builds mipmaps / optional S3TC compression on a WorkerThreadPool task.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const SHADER_BAKE := preload("res://shaders/decorative_bake.gdshader")
 const SHADER_UNPREMUL := preload("res://shaders/decorative_sheet_unpremul.gdshader")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
 
 const CHUNK := 32
 const IDLE_SHRINK_SEC := 10.0
@@ -72,6 +75,15 @@ var _probe_result := PROBE_NONE
 var _inbox := ReadbackInbox.new()
 var _post_jobs: Array = []  # [task_id, PostJob]
 var _warned_timeout := false
+
+
+## The two SubViewports are made as the baker joins the tree (decoratives.gd makes it on the world's first
+## frame), not at the first bake: a new SubViewport asks the renderer for its texture (viewport_get_texture, a
+## wait for the render thread when it runs on its own), and the first bake comes while chunks stream in. At the
+## smallest size; start_bake resizes them. `--render-reads=old`: made at the first bake, as before.
+func _ready() -> void:
+	if not RenderReads.old and gpu_available():
+		_ensure_viewports(4)
 
 
 static func gpu_available() -> bool:
@@ -198,7 +210,7 @@ func step(delta: float, on_finished: Callable) -> void:
 					job.compress = _active_compress
 					job.native_compressor = _active_native_compressor
 					job.upload_on_worker = _active_upload
-					var tid := WorkerThreadPool.add_task(post_process.bind(job), false, "decor_sheet")
+					var tid := JobPool.task(post_process.bind(job), JobPool.FAR, "decor_sheet", job, "decor")
 					_post_jobs.append([tid, job])
 				_state = STATE_IDLE
 			else:
@@ -234,7 +246,7 @@ func shutdown() -> void:
 	for entry: Array in _post_jobs:
 		var tid := int(entry[0])
 		if tid >= 0:
-			WorkerThreadPool.wait_for_task_completion(tid)
+			JobPool.task_finish(tid, "decor")
 	_post_jobs.clear()
 
 
@@ -289,8 +301,8 @@ func _poll_post_jobs(on_finished: Callable) -> void:
 	for entry: Array in _post_jobs:
 		var tid := int(entry[0])
 		var job: PostJob = entry[1]
-		if WorkerThreadPool.is_task_completed(tid):
-			WorkerThreadPool.wait_for_task_completion(tid)
+		if JobPool.task_done(tid, "decor"):
+			JobPool.task_finish(tid, "decor")
 			if not job.empty and job.texture == null and job.image != null:
 				job.texture = ImageTexture.create_from_image(job.image)
 				job.image = null

@@ -132,6 +132,22 @@ void BeltMvNative::update_lat_pages(const Dictionary &p) {
 	_update_pages(p, lat_pages, lat_kinds, lat_per_page, lat_touched);
 }
 
+// (--belt-mv-dirty-range) The page's records that copy another slot (f[13] > 0.5: offset f[12]).
+void BeltMvNative::_page_copies(Page &pg) {
+	pg.copies.clear();
+	if (pg.f == nullptr) {
+		return;
+	}
+	int n_recs = (int)(pg.n / 16);
+	for (int k = 0; k < n_recs; k++) {
+		int ro = k * 16;
+		if (pg.f[ro + 13] > 0.5f) {
+			int dx = (int)beltn::roundi((double)pg.f[ro + 12]);
+			pg.copies.push_back(CopyRef{ k, dx });
+		}
+	}
+}
+
 void BeltMvNative::_update_pages(const Dictionary &p, std::vector<Page> &pages,
 		std::unordered_map<int64_t, KindState> &kinds, int &per_page, std::vector<uint8_t> &touched_acc) {
 	Variant list_v = p.get("pages", Array());
@@ -175,6 +191,11 @@ void BeltMvNative::_update_pages(const Dictionary &p, std::vector<Page> &pages,
 		pg.bytes = img->get_data();
 		pg.n = (size_t)pg.bytes.size() / sizeof(float);
 		pg.f = pg.n > 0 ? reinterpret_cast<const float *>(pg.bytes.ptr()) : nullptr;
+		// (--belt-mv-dirty-range only) the page's copy records; off: nothing scanned (as before).
+		pg.copies.clear();
+		if (dirty_range_on) {
+			_page_copies(pg);
+		}
 		if ((size_t)idx >= touched.size()) {
 			touched.resize((size_t)idx + 1, false);
 		}
@@ -420,6 +441,39 @@ PackedFloat32Array BeltMvNative::get_buf(bool is_lattice, int64_t item_id) const
 		return PackedFloat32Array();
 	}
 	return it->second.buf;
+}
+
+PackedInt32Array BeltMvNative::drawn_points(bool is_lattice, int64_t item_id, int n, const PackedFloat32Array &rects) const {
+	PackedInt32Array out;
+	const auto &kinds = is_lattice ? lat_kinds : rec_kinds;
+	auto it = kinds.find(item_id);
+	if (it == kinds.end()) {
+		return out;
+	}
+	const PackedFloat32Array &buf = it->second.buf;
+	const float *b = buf.ptr();
+	int count = (int)std::min<int64_t>((int64_t)n, buf.size() / STRIDE);
+	const float *r = rects.ptr();
+	int nr = (int)(rects.size() / 4);
+	for (int i = 0; i < count; i++) {
+		const float *o = b + (int64_t)i * STRIDE;
+		if (o[15] > 0.0f || o[12] >= 127.5f) {
+			continue;  // (hidden or a pre-roll copy; a pile's copy)
+		}
+		float x = o[3], z = o[11];
+		if (x == 0.0f && z == 0.0f && o[7] == 0.0f) {
+			continue;
+		}
+		bool in = nr == 0;
+		for (int k = 0; k < nr && !in; k++) {
+			in = x >= r[k * 4] && x <= r[k * 4 + 2] && z >= r[k * 4 + 1] && z <= r[k * 4 + 3];
+		}
+		if (in) {
+			out.push_back((int32_t)std::lround(x * 256.0f));
+			out.push_back((int32_t)std::lround(z * 256.0f));
+		}
+	}
+	return out;
 }
 
 int BeltMvNative::get_moving_count(bool is_lattice, int64_t item_id) const {
@@ -715,7 +769,7 @@ int BeltMvNative::_eval_lat_slot(const KindState &ks, float *buf, int s, float c
 			beltn::i64 who = beltn::roundi((double)base_cx);
 			beltn::i64 run = beltn::roundi((double)base_cy);
 			uint32_t lh = beltn::lattice_hash(who, run);
-			float turn = ((float)(lh % 2001u) / 1000.0f - 1.0f) * MAX_YAW + PILE_TURN * (float)pile_k;
+			float turn = ((float)(lh % 2001u) / 1000.0f - 1.0f) * (float)beltn::item_max_yaw + PILE_TURN * (float)pile_k;
 			cx = std::cos(turn);
 			cy = std::sin(turn);
 			if (variants > 1) {
@@ -765,7 +819,7 @@ int BeltMvNative::_eval_lat_slot(const KindState &ks, float *buf, int s, float c
 		beltn::i64 who = beltn::roundi((double)base_cx) + slid;
 		beltn::i64 run = beltn::roundi((double)base_cy);
 		uint32_t lh = beltn::lattice_hash(who, run);
-		float turn = ((float)(lh % 2001u) / 1000.0f - 1.0f) * MAX_YAW + PILE_TURN * (float)pile_k;
+		float turn = ((float)(lh % 2001u) / 1000.0f - 1.0f) * (float)beltn::item_max_yaw + PILE_TURN * (float)pile_k;
 		cx = std::cos(turn);
 		cy = std::sin(turn);
 		if (variants > 1) {
@@ -806,7 +860,7 @@ int BeltMvNative::_eval_lat_slot(const KindState &ks, float *buf, int s, float c
 		beltn::i64 who_p = beltn::roundi((double)base_cx) + next_slid;
 		beltn::i64 run_p = beltn::roundi((double)base_cy);
 		uint32_t lh_p = beltn::lattice_hash(who_p, run_p);
-		float turn_p = ((float)(lh_p % 2001u) / 1000.0f - 1.0f) * MAX_YAW + PILE_TURN * (float)pile_k;
+		float turn_p = ((float)(lh_p % 2001u) / 1000.0f - 1.0f) * (float)beltn::item_max_yaw + PILE_TURN * (float)pile_k;
 		cx_p = std::cos(turn_p);
 		cy_p = std::sin(turn_p);
 		if (variants > 1) {
@@ -871,29 +925,146 @@ void BeltMvNative::_eval_job(StepJob &j, float clock, float min_x, float max_x, 
 		std::vector<int> keep;
 		keep.reserve(ks.moving.size() + 64);
 		const std::vector<int> &mv = ks.moving;
-		size_t mi = 0;
 		int evaluated = 0;
-		for (int s = 0; s < nw; s++) {
-			while (mi < mv.size() && mv[mi] < s) {
-				mi++;
+		if (dirty_range_on) {
+			const std::vector<Page> &pages = ks.is_lattice ? lat_pages : rec_pages;
+			const std::vector<uint8_t> &touched = ks.is_lattice ? lat_touched : rec_touched;
+			const int per = ks.is_lattice ? lat_per_page : rec_per_page;
+			std::vector<std::pair<int, int>> ranges;
+			std::vector<int> copy_slots;
+			if (per <= 0) {
+				if (nw > 0) {
+					ranges.push_back({ 0, nw });
+				}
+			} else if (nw > 0) {
+				auto add_range = [&](int a, int b) {
+					a = std::max(a, 0);
+					b = std::min(b, nw);
+					if (a >= b) {
+						return;
+					}
+					if (!ranges.empty() && ranges.back().second >= a) {
+						ranges.back().second = std::max(ranges.back().second, b);
+					} else {
+						ranges.push_back({ a, b });
+					}
+				};
+				if (ks.base < 0) {
+					add_range(0, -ks.base);
+				}
+				int r_lo = std::max(0, ks.base);
+				int r_hi = ks.base + nw;
+				if (r_lo < r_hi) {
+					int p_lo = r_lo / per;
+					int p_hi = (r_hi - 1) / per;
+					for (int p = p_lo; p <= p_hi; p++) {
+						int s_lo = std::max(0, p * per - ks.base);
+						int s_hi = std::min(nw, (p + 1) * per - ks.base);
+						bool page_missing = (size_t)p >= pages.size();
+						bool page_touched = (size_t)p < touched.size() && touched[(size_t)p] != 0;
+						if (page_missing || page_touched) {
+							add_range(s_lo, s_hi);
+							continue;
+						}
+						const Page &pg = pages[(size_t)p];
+						int n_recs = (int)(pg.size() / 16);
+						if (n_recs < per) {
+							int valid_hi = std::min(s_hi, p * per + n_recs - ks.base);
+							add_range(valid_hi, s_hi);
+						}
+						for (const CopyRef &cr : pg.copies) {
+							if (cr.k >= per) {
+								break;
+							}
+							int r = p * per + cr.k;
+							int s_c = r - ks.base;
+							if (s_c < s_lo || s_c >= s_hi) {
+								continue;
+							}
+							int r_src = r + cr.dx;
+							int ps = r_src < 0 ? -1 : (r_src / per);
+							if (r_src < 0 || ((size_t)ps < touched.size() && touched[(size_t)ps] != 0)) {
+								copy_slots.push_back(s_c);
+							}
+						}
+					}
+				}
 			}
-			bool was_moving = mi < mv.size() && mv[mi] == s;
-			bool touched = _touched_slot(ks, s);
-			if (!touched && !was_moving) {
-				continue;
+			size_t ri = 0;
+			int rs = ranges.empty() ? nw : ranges[0].first;
+			size_t ci = 0;
+			size_t mi = 0;
+			while (ri < ranges.size() || ci < copy_slots.size() || (mi < mv.size() && mv[mi] < nw)) {
+				int s = nw;
+				if (ri < ranges.size() && rs < s) {
+					s = rs;
+				}
+				if (ci < copy_slots.size() && copy_slots[ci] < s) {
+					s = copy_slots[ci];
+				}
+				if (mi < mv.size() && mv[mi] < s) {
+					s = mv[mi];
+				}
+				if (s >= nw) {
+					break;
+				}
+				bool in_range = (ri < ranges.size() && rs == s);
+				bool in_copy = (ci < copy_slots.size() && copy_slots[ci] == s);
+				bool touched_s = in_range || in_copy;
+				bool was_moving = (mi < mv.size() && mv[mi] == s);
+				if (in_range) {
+					rs++;
+					if (rs >= ranges[ri].second) {
+						ri++;
+						if (ri < ranges.size()) {
+							rs = ranges[ri].first;
+						}
+					}
+				}
+				while (ci < copy_slots.size() && copy_slots[ci] <= s) {
+					ci++;
+				}
+				while (mi < mv.size() && mv[mi] <= s) {
+					mi++;
+				}
+				if (!touched_s && (ks.is_lattice ? _lat_slot_outside(ks, s, min_x, max_x, min_z, max_z)
+												 : _sim_slot_outside(ks, s, min_x, max_x, min_z, max_z))) {
+					keep.push_back(s);
+					continue;
+				}
+				evaluated++;
+				int ev = ks.is_lattice ? _eval_lat_slot(ks, dst, s, clock) : _eval_sim_slot(ks, dst, s, clock);
+				if (ev & 2) {
+					ks.changed = true;
+				}
+				if (ev & 1) {
+					keep.push_back(s);
+				}
 			}
-			if (!touched && (ks.is_lattice ? _lat_slot_outside(ks, s, min_x, max_x, min_z, max_z)
-										   : _sim_slot_outside(ks, s, min_x, max_x, min_z, max_z))) {
-				keep.push_back(s);
-				continue;
-			}
-			evaluated++;
-			int ev = ks.is_lattice ? _eval_lat_slot(ks, dst, s, clock) : _eval_sim_slot(ks, dst, s, clock);
-			if (ev & 2) {
-				ks.changed = true;
-			}
-			if (ev & 1) {
-				keep.push_back(s);
+		} else {
+			size_t mi = 0;
+			for (int s = 0; s < nw; s++) {
+				while (mi < mv.size() && mv[mi] < s) {
+					mi++;
+				}
+				bool was_moving = mi < mv.size() && mv[mi] == s;
+				bool touched = _touched_slot(ks, s);
+				if (!touched && !was_moving) {
+					continue;
+				}
+				if (!touched && (ks.is_lattice ? _lat_slot_outside(ks, s, min_x, max_x, min_z, max_z)
+											   : _sim_slot_outside(ks, s, min_x, max_x, min_z, max_z))) {
+					keep.push_back(s);
+					continue;
+				}
+				evaluated++;
+				int ev = ks.is_lattice ? _eval_lat_slot(ks, dst, s, clock) : _eval_sim_slot(ks, dst, s, clock);
+				if (ev & 2) {
+					ks.changed = true;
+				}
+				if (ev & 1) {
+					keep.push_back(s);
+				}
 			}
 		}
 		ks.moving.swap(keep);
@@ -1190,6 +1361,27 @@ bool BeltMvNative::get_page_dirty() const {
 	return page_dirty_on;
 }
 
+void BeltMvNative::set_dirty_range(bool on) {
+	// Pages uploaded while it was off have no copy records: made now (and dropped when it goes off).
+	if (on != dirty_range_on) {
+		for (std::vector<Page> *pages : { &rec_pages, &lat_pages }) {
+			for (Page &pg : *pages) {
+				if (on) {
+					_page_copies(pg);
+				} else {
+					pg.copies.clear();
+					pg.copies.shrink_to_fit();
+				}
+			}
+		}
+	}
+	dirty_range_on = on;
+}
+
+bool BeltMvNative::get_dirty_range() const {
+	return dirty_range_on;
+}
+
 Array BeltMvNative::get_page_stats() const {
 	Array a;
 	a.append(page_steps);
@@ -1289,8 +1481,13 @@ Array BeltMvNative::take_put_counts() {
 	return a;
 }
 
+void BeltMvNative::set_item_max_yaw(double y) {
+	beltn::item_max_yaw = y;
+}
+
 void BeltMvNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("reset"), &BeltMvNative::reset);
+	ClassDB::bind_method(D_METHOD("set_item_max_yaw", "yaw"), &BeltMvNative::set_item_max_yaw);
 	ClassDB::bind_method(D_METHOD("invalidate_all"), &BeltMvNative::invalidate_all);
 	ClassDB::bind_method(D_METHOD("invalidate_kind", "is_lattice", "item_id"), &BeltMvNative::invalidate_kind);
 	ClassDB::bind_method(D_METHOD("set_max_band", "max_band"), &BeltMvNative::set_max_band);
@@ -1303,6 +1500,7 @@ void BeltMvNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_rec_kind", "item_id", "base", "n", "cap"), &BeltMvNative::set_rec_kind);
 	ClassDB::bind_method(D_METHOD("set_lat_kind", "item_id", "base", "n", "cap"), &BeltMvNative::set_lat_kind);
 	ClassDB::bind_method(D_METHOD("get_buf", "is_lattice", "item_id"), &BeltMvNative::get_buf);
+	ClassDB::bind_method(D_METHOD("drawn_points", "is_lattice", "item_id", "n", "rects"), &BeltMvNative::drawn_points);
 	ClassDB::bind_method(D_METHOD("get_moving_count", "is_lattice", "item_id"), &BeltMvNative::get_moving_count);
 	ClassDB::bind_method(D_METHOD("step", "clock", "vrect"), &BeltMvNative::step);
 	ClassDB::bind_method(D_METHOD("set_threads", "on"), &BeltMvNative::set_threads);
@@ -1310,6 +1508,9 @@ void BeltMvNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_threaded_steps"), &BeltMvNative::get_threaded_steps);
 	ClassDB::bind_method(D_METHOD("set_page_dirty", "on"), &BeltMvNative::set_page_dirty);
 	ClassDB::bind_method(D_METHOD("get_page_dirty"), &BeltMvNative::get_page_dirty);
+	ClassDB::bind_method(D_METHOD("set_dirty_range", "on"), &BeltMvNative::set_dirty_range);
+	ClassDB::bind_method(D_METHOD("get_dirty_range"), &BeltMvNative::get_dirty_range);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "dirty_range"), "set_dirty_range", "get_dirty_range");
 	ClassDB::bind_method(D_METHOD("get_page_stats"), &BeltMvNative::get_page_stats);
 	ClassDB::bind_method(D_METHOD("set_tight_cap", "on"), &BeltMvNative::set_tight_cap);
 	ClassDB::bind_method(D_METHOD("get_tight_cap"), &BeltMvNative::get_tight_cap);

@@ -34,9 +34,31 @@ const BeltSim := preload("res://scripts/world/belt_sim.gd")
 const WireEncode := preload("res://tests/wire_encode.gd")
 
 
+## (--every-tick) The job, with the simulation's items at each recorded tick it steps through or to
+## (snaps: [tick, items_state()]): the client's job steps the simulation to the newest update's tick
+## less the hands' slack (Job.handoff_slack, 3), and a recording sampled at the updates' ticks never has
+## that tick, so the simulation is compared where it passed the recorded ticks, not where it stopped.
+class SnapJob extends BeltItems.Job:
+	var snap_game: Dictionary  # the recorded ticks (tick -> anything)
+	var snaps: Array = []
+	const SNAP_SPAN := 600  # a step longer than this (the first load, a jump) isn't walked
+
+	func _step_to(to: int) -> void:
+		var t0 := int(state.sim.tick)
+		if snap_game.is_empty() or t0 < 0 or to - t0 > SNAP_SPAN:
+			super(to)
+			return
+		for r in range(t0 + 1, to + 1):
+			if snap_game.has(r):
+				super(r)
+				snaps.append([r, state.sim.items_state()])
+		if to > int(state.sim.tick):
+			super(to)
+
+
 ## (--drawn-check) The job, keeping each item's last change as the simulation gave it (uid -> [lane,
 ## pos, tick, speed, reach, run]): what the records should say.
-class DiagJob extends BeltItems.Job:
+class DiagJob extends SnapJob:
 	var last: Dictionary
 	static var trace := 0  # --trace=UID: its changes, and each tick where it is and is drawn
 
@@ -151,6 +173,14 @@ func _initialize() -> void:
 	# Off by default: a live capture already holds the bridge's answers to the live client's asks, so
 	# answering again from the recording read lanes the live client never got.
 	var replay_bre := false
+	# --drop-field=dl,of,lm[:N]: those fields are removed from every Nth (default every) message that carries them: a lost
+	# `dl`/`of`/`lm` (BELT-SIM-FIXES F; the C3 recovery cases). --reorder-parts[=SEED]: the messages of one update reach
+	# the job reversed (no seed) or shuffled by the seed, so a late part and an early near_spool edit come in an order
+	# the bridge did not send them (B5, D1). Test options: they change what the replay is fed, never the drawing.
+	var drop_fields := PackedStringArray()
+	var drop_nth := 1
+	var reorder_parts := false
+	var reorder_seed := 0
 	# --ie-late=N: the inserters' events (`ie`) reach the job with the update N after the one they followed
 	# in the capture (0: with that one, as captured): events late on the wire, the reads they explain first.
 	var ie_late := 0
@@ -158,6 +188,7 @@ func _initialize() -> void:
 	# update of its own tick or the next one, which is when a client that works an update out as it comes has
 	# it; the capture's own order hands an event to the update before it, up to a period early).
 	var ie_wire := -1
+	var ie_bundled := false  # --ie-bundled (--every-tick): the `ie` events with the update before them, as before
 	# --sim-dump=<file> (scratchpad attribution): a line per compared tick, "tick uid,key,pos ..." of every
 	# simulated item. --drop-dump=<file>: belt_sim.gd's drop_log ("tick uid key why" a line: each item a read
 	# took off), forcing belt_sim.gd and --read-probe.
@@ -228,10 +259,23 @@ func _initialize() -> void:
 			hold_emu = true
 		elif a == "--replay-bre":
 			replay_bre = true
+		elif a.begins_with("--drop-field="):
+			var spec := a.substr(13)
+			if ":" in spec:
+				drop_nth = maxi(1, int(spec.get_slice(":", 1)))
+				spec = spec.get_slice(":", 0)
+			drop_fields = spec.split(",", false)
+		elif a == "--reorder-parts":
+			reorder_parts = true
+		elif a.begins_with("--reorder-parts="):
+			reorder_parts = true
+			reorder_seed = int(a.substr(16))
 		elif a.begins_with("--ie-late="):
 			ie_late = int(a.substr(10))
 		elif a.begins_with("--ie-wire="):
 			ie_wire = int(a.substr(10))
+		elif a == "--ie-bundled":
+			ie_bundled = true
 		elif a.begins_with("--confirm-emu="):
 			confirm_emu = a.substr(14)
 		elif a.begins_with("--cap="):
@@ -306,30 +350,54 @@ func _initialize() -> void:
 	var late: Array = []  # (--ie-late) [update index, `ie` message]
 	var wire: Array = []  # (--ie-wire) [the tick it reaches the client, `ie` message]
 	var cur_k := -1
+	var drop_seen := {}  # (--drop-field) field -> messages that carried it
+	var dropped := 0
+	# (--every-tick) The hands' events (`ie`, every 2 ticks) at their own tick, [the step's tick, message]:
+	# live they reach the client between two updates, and their tick moves the simulation's newest tick
+	# (data_tick), so bundled with the update before them the simulation would stand at an `ie` tick
+	# the recording (sampled at the updates' ticks) never has, and nothing is compared. --ie-bundled keeps
+	# the old way (with the update before them).
+	var own: Array = []
+	var unreadable := 0  # lines the capture cut (its tail, the client stopped mid-write)
+	var jp := JSON.new()
 	var f := FileAccess.open(stream, FileAccess.READ)
 	while not f.eof_reached():
 		var line := f.get_line()
 		if line.is_empty():
 			continue
-		var msg = JSON.parse_string(line)
-		if msg is Dictionary and msg.get("t") == "ie" and not cur.is_empty():
+		if jp.parse(line) != OK:
+			unreadable += 1
+			continue
+		var msg = jp.data
+		if msg is Dictionary and (msg.get("t") == "ie" or msg.get("t") == "zp") and not cur.is_empty():
 			# (--inserter-handoff: the hands' events with the update before them; --ie-late=N: with the
 			# update N after it, as events that reach the client after the reads they explain.)
 			if ie_wire >= 0:
 				wire.append([int(msg.get("k", 0)) + ie_wire, msg])
 			elif ie_late > 0:
 				late.append([updates.size() + ie_late, msg])
+			elif every_tick and not ie_bundled:
+				own.append([int(msg.get("k", 0)) - (lag if lag >= 0 else int(cur[0].get("p", 1)) + 3), msg])
 			else:
 				cur.append(msg)
 			continue
 		if not (msg is Dictionary) or msg.get("t") != "bs":
 			continue
+		if msg.get("offline") != null and not replay_bre:
+			replay_bre = true  # (bs_offline.py's stand-in capture: it holds no `bre` answers)
+			print("stream: offline capture, --replay-bre on")
 		if binary:
 			var got := WireEncode.round_trip(msg)
 			if got.is_empty():
 				binary_bad += 1
 				continue
 			msg = got
+		for df in drop_fields:
+			if msg.has(df):
+				drop_seen[df] = int(drop_seen.get(df, 0)) + 1
+				if int(drop_seen[df]) % drop_nth == 0:
+					msg.erase(df)
+					dropped += 1
 		var k := int(msg.get("k", 0))
 		if k != cur_k and not cur.is_empty():
 			updates.append(cur)
@@ -338,6 +406,22 @@ func _initialize() -> void:
 		cur.append(msg)
 	if not cur.is_empty():
 		updates.append(cur)
+	if reorder_parts:
+		var rng := RandomNumberGenerator.new()
+		rng.seed = reorder_seed
+		for u: Array in updates:
+			if u.size() < 2:
+				continue
+			if reorder_seed == 0:
+				u.reverse()
+			else:
+				for i in range(u.size() - 1, 0, -1):
+					var j := rng.randi_range(0, i)
+					var tmp = u[i]
+					u[i] = u[j]
+					u[j] = tmp
+	if dropped > 0:
+		print("stream: --drop-field removed %s %d times" % [drop_fields, dropped])
 	for e: Array in late:
 		if int(e[0]) < updates.size():
 			(updates[int(e[0])] as Array).append(e[1])
@@ -348,7 +432,9 @@ func _initialize() -> void:
 			wi += 1
 		if wi < updates.size():
 			(updates[wi] as Array).append(e[1])
-	print("stream: %d updates" % updates.size() + (" (through binary frames, %d unreadable)" % binary_bad if binary else ""))
+	print("stream: %d updates" % updates.size() + (" (through binary frames, %d unreadable)" % binary_bad if binary else "")
+		+ (", %d lines cut (the capture's tail)" % unreadable if unreadable > 0 else "")
+		+ (", %d hands' events at their own ticks" % own.size() if not own.is_empty() else ""))
 	var vf: FileAccess = null
 	var view_last := ""  # the last compared update's line, written at the end unless written already
 	var view_written := false
@@ -387,15 +473,21 @@ func _initialize() -> void:
 			at.append(uk - (lag if lag >= 0 else int(u2[0].get("p", 1)) + 3))
 		var last_t: int = maxi(int(ks.back()), int(game.keys().max()))
 		var ni := 0
+		var oi := 0
 		var us: Array = []
+		var es: Array = []  # the hands' events due by t (own)
 		for t in range(int(at[0]), last_t + 1):
 			while ni < ks.size() and int(at[ni]) <= t:
 				us.append(ni)
 				ni += 1
+			while oi < own.size() and int(own[oi][0]) <= t:
+				es.append(own[oi][1])
+				oi += 1
 			# (--job-every=N: a job every N ticks, as a busy client's, with the updates since the last.)
 			if job_every <= 1 or (t - int(at[0])) % job_every == 0 or t == last_t:
-				steps.append([t, us])
+				steps.append([t, us, es])
 				us = []
+				es = []
 		cmp_until = int(at.back()) + int(updates.back()[0].get("p", 1))
 		if cmp_until < int(game.keys().max()):
 			print("every tick: the capture ends before the recording: compared up to tick %d" % cmp_until)
@@ -421,9 +513,11 @@ func _initialize() -> void:
 	var ps := [0, 0, 0, 0, 0]  # (--persist) all compared updates: items, exact, within 0.15 on their lane, other lane, missing
 	for step_e: Array in steps:
 		var k: int = step_e[0]
-		var job: BeltItems.Job = DiagJob.new() if drawn_check else BeltItems.Job.new()
+		var job: BeltItems.Job = DiagJob.new() if drawn_check else (SnapJob.new() if every_tick else BeltItems.Job.new())
 		if drawn_check:
 			(job as DiagJob).last = _dx_last
+		if every_tick and job is SnapJob:
+			(job as SnapJob).snap_game = game
 		job.state = state
 		job.known = known.duplicate()
 		job.full = full
@@ -534,6 +628,9 @@ func _initialize() -> void:
 					job.msgs.append({"t": "bs", "k": uk, "sl": sl})
 					if vf != null:
 						_note_items(sl, item_of, -1)
+		if step_e.size() > 2:
+			for m_ie: Dictionary in step_e[2]:
+				job.msgs.append(m_ie)
 		if oracle_at >= 0 and oracle_tick < 0 and k >= oracle_at and game.has(k):
 			oracle_tick = k
 			g0 = game[k]
@@ -611,142 +708,153 @@ func _initialize() -> void:
 				ct = now_t
 			else:
 				st = []
-		last_ct = ct
 		if drawn_check and now_t > k and now_t <= k + job.ahead_used and game.has(k) and k <= cmp_until:
 			_drawn_precise(job as DiagJob, state, now_st[0], now_st[1], now_st[2], now_t, "(end) ")
 		prev_st = now_st
 		prev_t = now_t
-		if st.is_empty() or ct > cmp_until:
-			continue
-		var g: Dictionary = game.get(ct, {})
-		if g.is_empty():
-			continue
-		compared += 1
-		var r0 := right
-		var dc0 := dc.duplicate()
-		var w0 := wrong
-		var m0 := missing
-		var e0 := extra
-		var su: PackedInt64Array = st[0]
-		var sk: PackedInt64Array = st[1]
-		var sp: PackedInt32Array = st[2]
-		var where := {}
-		for i in su.size():
-			where[su[i]] = i
-		for uid in g:
-			var e: Array = g[uid]
-			if not state.lanes.has(int(e[0])):
+		# What is compared: (--every-tick) the simulation at each recorded tick this job stepped it through
+		# (SnapJob), else where it stands now (st at ct).
+		var pairs: Array = []
+		if job is SnapJob and not (job as SnapJob).snaps.is_empty():
+			for sn: Array in (job as SnapJob).snaps:
+				if int(sn[0]) <= cmp_until and int(sn[0]) != last_ct:
+					pairs.append(sn)
+					last_ct = int(sn[0])
+		elif not st.is_empty() and ct <= cmp_until:
+			pairs.append([ct, st])
+			last_ct = ct
+		for cmp_e: Array in pairs:
+			ct = int(cmp_e[0])
+			st = cmp_e[1]
+			var g: Dictionary = game.get(ct, {})
+			if g.is_empty():
 				continue
-			if not where.has(uid):
-				missing += 1
-				if shown < explain and ct >= explain_from:
-					shown += 1
-					print("  tick %d: game item %d on lane %d at %d, none simulated" % [ct, uid, e[0], e[1]])
-				continue
-			var i: int = where[uid]
-			if sk[i] == int(e[0]) and sp[i] == int(e[1]):
-				right += 1
-			else:
-				wrong += 1
-				if sk[i] != int(e[0]):
-					other_lane += 1
-				if sk[i] == int(e[0]):
-					off_sum += absf(sp[i] - int(e[1]))
-					if absi(sp[i] - int(e[1])) <= 38:
-						near += 1
-				if shown < explain and ct >= explain_from:
-					shown += 1
-					print("  tick %d: game item %d on lane %d at %d, simulated on lane %d at %d" % [ct, uid, e[0], e[1], sk[i], sp[i]])
-		for i in su.size():
-			if not g.has(su[i]) and state.lanes.has(sk[i]):
-				extra += 1
-		if persist and oracle_tick >= 0:
-			var pc := [0, 0, 0, 0, 0]
+			compared += 1
+			var r0 := right
+			var dc0 := dc.duplicate()
+			var w0 := wrong
+			var m0 := missing
+			var e0 := extra
+			var su: PackedInt64Array = st[0]
+			var sk: PackedInt64Array = st[1]
+			var sp: PackedInt32Array = st[2]
+			var where := {}
+			for i in su.size():
+				where[su[i]] = i
 			for uid in g:
-				if not g0.has(uid):
+				var e: Array = g[uid]
+				if not state.lanes.has(int(e[0])):
 					continue
-				var e3: Array = g[uid]
-				if not state.lanes.has(int(e3[0])):
-					continue
-				if not closed.is_empty() and not closed.has(int(e3[0])):
-					continue
-				pc[0] += 1
 				if not where.has(uid):
-					pc[4] += 1
+					missing += 1
+					if shown < explain and ct >= explain_from:
+						shown += 1
+						print("  tick %d: game item %d on lane %d at %d, none simulated" % [ct, uid, e[0], e[1]])
 					continue
-				var i3: int = where[uid]
-				if sk[i3] != int(e3[0]):
-					pc[3] += 1
-				elif sp[i3] == int(e3[1]):
-					pc[1] += 1
-					pc[2] += 1
-				elif absi(sp[i3] - int(e3[1])) <= 38:
-					pc[2] += 1
-			for x in 5:
-				ps[x] += pc[x]
-			print("  persist %d (+%d): items %d, exact %.1f%%, within 0.15 %.1f%%, other lane %.1f%%, missing %.1f%%" % [ct, ct - oracle_tick,
-				pc[0], 100.0 * pc[1] / maxi(1, pc[0]), 100.0 * pc[2] / maxi(1, pc[0]), 100.0 * pc[3] / maxi(1, pc[0]), 100.0 * pc[4] / maxi(1, pc[0])])
-		if follow_key != 0 and ct >= follow_at:
-			var bykey := {}
-			for uid in g:
-				var e2: Array = g[uid]
-				if not bykey.has(e2[0]):
-					bykey[e2[0]] = [[], []]
-				(bykey[e2[0]][0] as Array).append(int(e2[1]))
+				var i: int = where[uid]
+				if sk[i] == int(e[0]) and sp[i] == int(e[1]):
+					right += 1
+				else:
+					wrong += 1
+					if sk[i] != int(e[0]):
+						other_lane += 1
+					if sk[i] == int(e[0]):
+						off_sum += absf(sp[i] - int(e[1]))
+						if absi(sp[i] - int(e[1])) <= 38:
+							near += 1
+					if shown < explain and ct >= explain_from:
+						shown += 1
+						print("  tick %d: game item %d on lane %d at %d, simulated on lane %d at %d" % [ct, uid, e[0], e[1], sk[i], sp[i]])
 			for i in su.size():
-				if not bykey.has(sk[i]):
-					bykey[sk[i]] = [[], []]
-				(bykey[sk[i]][1] as Array).append(sp[i])
-			var fk := follow_key
-			print("follow at %d:" % ct)
-			for step in 400:
-				if fk == 0:
-					break
-				var pr: Array = bykey.get(fk, [[], []])
-				var gp: Array = pr[0]
-				var spp: Array = pr[1]
-				gp.sort()
-				spp.sort()
-				print("  %d (lane %d) out_edge %s: game %s sim %s" % [fk, ((fk - 1) & 7) + 1, state.sim.is_out_edge(fk) if state.sim.has_method("is_out_edge") else "?", gp, spp])
-				fk = state.sim.next_of(fk)
-			follow_key = 0
-		if drawn_check:
-			_drawn_check(job, state, g, su, sk, sp, ct, dc, dk)
-			_drawn_precise(job as DiagJob, state, su, sk, sp, ct, "")
-		if sim_dump != null:
-			var parts := PackedStringArray()
-			parts.append(str(ct))
-			for i in su.size():
-				parts.append("%d,%d,%d" % [su[i], sk[i], sp[i]])
-			sim_dump.store_line(" ".join(parts))
-		if vf != null:
-			var vg := {}
-			for uid in g:
-				vg[str(uid)] = [g[uid][0], g[uid][1], game_item.get(uid, 0)]
-			var vs := {}
-			for i in su.size():
-				vs[str(su[i])] = [sk[i], sp[i], item_of.get(su[i], 0)]
-			view_last = JSON.stringify({"tick": ct, "lanes": state.lanes.keys(), "game": vg, "sim": vs})
-			view_written = compared == 1 or (compared - 1) % view_every == 0
-			if view_written:
-				vf.store_line(view_last)
-		if not dump.is_empty() and ct >= dump_at:
-			var dg := {}
-			for uid in g:
-				if state.lanes.has(int(g[uid][0])):
-					dg[str(uid)] = g[uid]
-			var ds := {}
-			for i in su.size():
-				ds[str(su[i])] = [sk[i], sp[i]]
-			var df := FileAccess.open(dump + ("." + str(ct) if dump_all else ""), FileAccess.WRITE)
-			df.store_string(JSON.stringify({"tick": ct, "game": dg, "sim": ds}))
-			df.close()
-			if not dump_all:
-				dump = ""
-		if compared <= 40 or compared % 20 == 0:
-			print("  update %d (sim tick %d, %d items, %d lanes): right %d, elsewhere %d, missing %d, extra %d%s" % [ct, int(state.sim.tick),
-				state.sim.stats()["items"], state.lanes.size(), right - r0, wrong - w0, missing - m0, extra - e0,
-				"; drawn by id within 0.15 %d, elsewhere %d, not drawn %d" % [dc[6] - dc0[6], dc[7] - dc0[7], dc[8] - dc0[8]] if drawn_check else ""])
+				if not g.has(su[i]) and state.lanes.has(sk[i]):
+					extra += 1
+			if persist and oracle_tick >= 0:
+				var pc := [0, 0, 0, 0, 0]
+				for uid in g:
+					if not g0.has(uid):
+						continue
+					var e3: Array = g[uid]
+					if not state.lanes.has(int(e3[0])):
+						continue
+					if not closed.is_empty() and not closed.has(int(e3[0])):
+						continue
+					pc[0] += 1
+					if not where.has(uid):
+						pc[4] += 1
+						continue
+					var i3: int = where[uid]
+					if sk[i3] != int(e3[0]):
+						pc[3] += 1
+					elif sp[i3] == int(e3[1]):
+						pc[1] += 1
+						pc[2] += 1
+					elif absi(sp[i3] - int(e3[1])) <= 38:
+						pc[2] += 1
+				for x in 5:
+					ps[x] += pc[x]
+				print("  persist %d (+%d): items %d, exact %.1f%%, within 0.15 %.1f%%, other lane %.1f%%, missing %.1f%%" % [ct, ct - oracle_tick,
+					pc[0], 100.0 * pc[1] / maxi(1, pc[0]), 100.0 * pc[2] / maxi(1, pc[0]), 100.0 * pc[3] / maxi(1, pc[0]), 100.0 * pc[4] / maxi(1, pc[0])])
+			if follow_key != 0 and ct >= follow_at:
+				var bykey := {}
+				for uid in g:
+					var e2: Array = g[uid]
+					if not bykey.has(e2[0]):
+						bykey[e2[0]] = [[], []]
+					(bykey[e2[0]][0] as Array).append(int(e2[1]))
+				for i in su.size():
+					if not bykey.has(sk[i]):
+						bykey[sk[i]] = [[], []]
+					(bykey[sk[i]][1] as Array).append(sp[i])
+				var fk := follow_key
+				print("follow at %d:" % ct)
+				for step in 400:
+					if fk == 0:
+						break
+					var pr: Array = bykey.get(fk, [[], []])
+					var gp: Array = pr[0]
+					var spp: Array = pr[1]
+					gp.sort()
+					spp.sort()
+					print("  %d (lane %d) out_edge %s: game %s sim %s" % [fk, ((fk - 1) & 7) + 1, state.sim.is_out_edge(fk) if state.sim.has_method("is_out_edge") else "?", gp, spp])
+					fk = state.sim.next_of(fk)
+				follow_key = 0
+			if drawn_check:
+				_drawn_check(job, state, g, su, sk, sp, ct, dc, dk)
+				_drawn_precise(job as DiagJob, state, su, sk, sp, ct, "")
+			if sim_dump != null:
+				var parts := PackedStringArray()
+				parts.append(str(ct))
+				for i in su.size():
+					parts.append("%d,%d,%d" % [su[i], sk[i], sp[i]])
+				sim_dump.store_line(" ".join(parts))
+			if vf != null:
+				var vg := {}
+				for uid in g:
+					vg[str(uid)] = [g[uid][0], g[uid][1], game_item.get(uid, 0)]
+				var vs := {}
+				for i in su.size():
+					vs[str(su[i])] = [sk[i], sp[i], item_of.get(su[i], 0)]
+				view_last = JSON.stringify({"tick": ct, "lanes": state.lanes.keys(), "game": vg, "sim": vs})
+				view_written = compared == 1 or (compared - 1) % view_every == 0
+				if view_written:
+					vf.store_line(view_last)
+			if not dump.is_empty() and ct >= dump_at:
+				var dg := {}
+				for uid in g:
+					if state.lanes.has(int(g[uid][0])):
+						dg[str(uid)] = g[uid]
+				var ds := {}
+				for i in su.size():
+					ds[str(su[i])] = [sk[i], sp[i]]
+				var df := FileAccess.open(dump + ("." + str(ct) if dump_all else ""), FileAccess.WRITE)
+				df.store_string(JSON.stringify({"tick": ct, "game": dg, "sim": ds}))
+				df.close()
+				if not dump_all:
+					dump = ""
+			if compared <= 40 or compared % 20 == 0:
+				print("  update %d (sim tick %d, %d items, %d lanes): right %d, elsewhere %d, missing %d, extra %d%s" % [ct, int(state.sim.tick),
+					state.sim.stats()["items"], state.lanes.size(), right - r0, wrong - w0, missing - m0, extra - e0,
+					"; drawn by id within 0.15 %d, elsewhere %d, not drawn %d" % [dc[6] - dc0[6], dc[7] - dc0[7], dc[8] - dc0[8]] if drawn_check else ""])
 	if drawn_check:
 		print("by place, the game's items on lanes that show: %d; none simulated within 0.15 tile %.2f%%, none drawn within 0.15 tile %.2f%%" % [
 			dc[0], 100.0 * dc[1] / maxi(1, dc[0]), 100.0 * dc[2] / maxi(1, dc[0])])

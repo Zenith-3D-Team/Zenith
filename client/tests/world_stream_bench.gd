@@ -10,12 +10,17 @@ extends SceneTree
 const ChunkView := preload("res://scripts/world/chunk_view.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
+## The first build's main-thread split read from --stutter-probe's counters (walk-t5): µs per pass.
+const PROBE_KEYS := ["us_build_recs", "us_build_wants", "us_walk_snap", "us_walk_merge", "us_walk_wait", "native_collect_recs",
+	"walk_shape_hits", "walk_jobs", "walk_job_recs", "us_walk_native", "walk_slow_recs"]
 
 var _input := ""
 var _json_out := ""
 var _loops := 3
 var _ms := {}
 var _hashes := {}
+var _probe := {}
 var _entities := 0
 var _dump := ""  # --dump=<abs dir>: every hash's rows written there (a parity failure's diff)
 var _dump_rows := {}
@@ -110,6 +115,7 @@ func _run() -> void:
 	_ms["apply"] = 0.0
 	for cv: ChunkView in cvs:
 		cv.draw_rev += 1
+		cv._walked = false  # (a first build: --build-walk-worker's job takes a chunk's first walk)
 		t0 = Time.get_ticks_usec()
 		await cv.collect_entities(w.protos, w.working, 0, false)
 		_ms["collect_first"] += (Time.get_ticks_usec() - t0) / 1000.0
@@ -125,6 +131,14 @@ func _run() -> void:
 	_ms["collect_first"] /= _loops
 	_dump_phase = "first"
 	_hashes["first"] = await _wants_hash(w, cvs, false, false)
+	# One more first build with the probe's counters on (not in the timings above): the records' pass, the wants and,
+	# with --build-walk-worker, the snapshot, merge and the wait for the walk job, each on the main thread.
+	Probing.on = true
+	var before: Dictionary = ChunkView.counters.duplicate()
+	_probe["first_ms"] = await _first_builds(w, cvs)
+	Probing.on = false
+	for k: String in PROBE_KEYS:
+		_probe[k] = int(ChunkView.counters.get(k, 0)) - int(before.get(k, 0))
 
 	# A build for the view alone (far <-> near swap, stand-ins ready), then one for a change.
 	_ms["collect_view"] = await _timed_builds(w, cvs, true)
@@ -235,12 +249,13 @@ func _run() -> void:
 	print("ms: ", JSON.stringify(_ms))
 	print("us_per_entity: ", JSON.stringify(per))
 	print("hashes: ", JSON.stringify(_hashes))
+	print("probe: ", JSON.stringify(_probe))
 	print("counters: lists_kept=%d lists_walked=%d far_from_lists=%d" % [int(ChunkView.counters.get("lists_kept", 0)),
 		int(ChunkView.counters.get("lists_walked", 0)), int(ChunkView.counters.get("far_from_lists", 0))])
 	if not _json_out.is_empty():
 		var o := FileAccess.open(_json_out, FileAccess.WRITE)
 		o.store_string(JSON.stringify({"collect_cache": FarChunks.collect_cache, "entities": _entities, "chunks": cvs.size(),
-			"ms": _ms, "us_per_entity": per, "hashes": _hashes}, "\t"))
+			"ms": _ms, "us_per_entity": per, "hashes": _hashes, "probe": _probe}, "\t"))
 		o.close()
 	if not _dump.is_empty():
 		DirAccess.make_dir_recursive_absolute(_dump)
@@ -262,6 +277,7 @@ func _first_builds(w, cvs: Array) -> float:
 		for rec in cv.entities.values():
 			rec.cache_gen = -1
 		cv.draw_rev += 1
+		cv._walked = false
 		var t0 := Time.get_ticks_usec()
 		await cv.collect_entities(w.protos, w.working, 0, false)
 		t += Time.get_ticks_usec() - t0

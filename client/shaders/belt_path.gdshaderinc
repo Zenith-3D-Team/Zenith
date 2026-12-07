@@ -36,8 +36,8 @@ vec4 belt_path_at(int code, float g) {
 	return mix(p0, p1, f - float(i));
 }
 
-// item_cards.gd MAX_YAW and PILE_TURN.
-const float BELT_MAX_YAW = 0.35;
+// item_cards.gd max_yaw (--belt-item-yaw: 0, every item faces one way; =old 0.35) and PILE_TURN.
+global uniform float f3d_belt_item_yaw;
 const float BELT_PILE_TURN = 0.45;
 
 // A packed lane's item's turn (belt_lattice.gd, K14): `who` it is along its run and the run's seed, hashed
@@ -53,7 +53,7 @@ uint belt_lattice_hash(int who, float run) {
 }
 
 float belt_lattice_turn(int who, float run) {
-	return (float(belt_lattice_hash(who, run) % 2001u) / 1000.0 - 1.0) * BELT_MAX_YAW;
+	return (float(belt_lattice_hash(who, run) % 2001u) / 1000.0 - 1.0) * f3d_belt_item_yaw;
 }
 
 // Which of `count` model variants that item is (item_cards.gd lattice_variant, the same steps).

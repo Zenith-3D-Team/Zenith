@@ -274,7 +274,7 @@ SPRINT_CH = "zenith-sprint"
 
 
 def check_sprint(c, hello):
-    """The sprint pair's Factorio side (addons-src/sprint/mod/zenith-sprint, which must be in the server's mods),
+    """The sprint pair's Factorio side (mod/zenith-sprint in the Zenith-Sprint clone, which must be in the server's mods),
     played as its add-on would: {on: true} on "zenith-sprint" adds the map setting's bonus (0.5) to this client's
     character's running speed once, however often it is said; {on: false} takes it off; 90 ticks without a word
     take it off too (a client dropping mid-sprint); what another mod adds to the modifier meanwhile survives;

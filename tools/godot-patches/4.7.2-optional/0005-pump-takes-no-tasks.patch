@@ -1,0 +1,47 @@
+Zenith patch 0005 (optional): a pump task that yields takes no low-priority task.
+
+In Godot 4.7.2 the separate render thread is a WorkerThreadPool pump task
+(RenderingServerDefault::_thread_loop: yield(), then flush_all()). WorkerThreadPool::yield() waits
+collaboratively: with no commands to flush, the yielding thread takes the next ordinary pool task (only
+other pump tasks are skipped), so a 50-300 ms task picked up this way (a model read, a far merge) holds
+every draw until it returns. With this patch a pump task that yields takes no low-priority task and passes
+the wake-up on to another thread, as it already does for pump tasks; Godot keeps a thread with no pump task
+free (_add_task), so those still run. High-priority tasks (shader and urgent pipeline compiles, a waiter's
+group tasks) it still helps with, as stock. Only while the pool runs normally: from the quit's first
+runlevel on it takes tasks as stock, so it can empty the queue and report idle. _notify_threads' second
+round no longer wakes such a thread only to pass on a task it would refuse (no two pumps handing one task
+back and forth). Every other wait (wait_for_task_completion, wait_for_group_task_completion, ordinary
+tasks' yields) is unchanged. The check reads the running task's is_pump_task, not
+ThreadData::has_pump_task, which a nested task leaves false. Optional (not applied by default;
+build_template.ps1 -Optional 0005) until measured. Zenith's own work, MIT like Godot.
+
+diff --git a/core/object/worker_thread_pool.cpp b/core/object/worker_thread_pool.cpp
+index f5574c4..25039bf 100644
+--- a/core/object/worker_thread_pool.cpp
++++ b/core/object/worker_thread_pool.cpp
+@@ -319,6 +319,11 @@ void WorkerThreadPool::_notify_threads(const ThreadData *p_current_thread_data,
+ 			continue;
+ 		}
+ 		if (th.awaited_task) {
++			// Zenith patch 0005: a yielding pump task that would refuse the queue's first task (see
++			// _wait_collaboratively) isn't woken only to pass it on, so two pumps can't hand it back and forth.
++			if (th.awaited_task == ThreadData::YIELDING && th.current_task && th.current_task->is_pump_task && runlevel == RUNLEVEL_NORMAL && (!task_queue.first() || task_queue.first()->self()->low_priority)) {
++				continue;
++			}
+ 			if (likely(&th != p_current_thread_data)) {
+ 				th.cond_var.notify_one();
+ 			}
+@@ -538,7 +543,12 @@ void WorkerThreadPool::_wait_collaboratively(ThreadData *p_caller_pool_thread, T
+ 
+ 			if (p_caller_pool_thread->pool->task_queue.first()) {
+ 				task_to_process = task_queue.first()->self();
+-				if ((p_task == ThreadData::YIELDING || p_caller_pool_thread->has_pump_task == true) && task_to_process->is_pump_task) {
++				// Zenith patch 0005: a pump task that yields (the render thread between flushes) takes no low-priority
++				// task (a long model read or far merge would hold its next flush) and passes it on like a pump task.
++				// High-priority tasks it still helps with, as stock; and only while running normally: at quit it
++				// helps empty the queue so it can report idle.
++				bool pump_yields = runlevel == RUNLEVEL_NORMAL && p_task == ThreadData::YIELDING && p_caller_pool_thread->current_task && p_caller_pool_thread->current_task->is_pump_task && task_to_process->low_priority;
++				if (pump_yields || ((p_task == ThreadData::YIELDING || p_caller_pool_thread->has_pump_task == true) && task_to_process->is_pump_task)) {
+ 					task_to_process = nullptr;
+ 					_notify_threads(p_caller_pool_thread, 1, 0);
+ 				} else {

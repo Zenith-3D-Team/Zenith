@@ -46,6 +46,8 @@ extends RefCounted
 const BeltRecords := preload("res://scripts/world/belt_records.gd")
 const BeltSim := preload("res://scripts/world/belt_sim.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
+const LaneInset := preload("res://scripts/world/belt_lane_inset.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 const GAP := 64
 const CELLS := 4
@@ -54,11 +56,18 @@ const MASK_TILE := 512
 const MASK_GRID := 4
 const MASK_TILES := 16
 static var mask_tiled := true
+## (--belt-draw-anti-blink=off): pc miss hysteresis (K=2) and held-mask hysteresis while BeltSim starved
+## without a confirming empty pc/sl. Off: old behavior.
+static var anti_blink := Switches.on("--belt-draw-anti-blink")
+const FULL_MISS_K := 2
+const SPLIT_MISS_K := 3
+const SPLIT_GAP_SLACK := 10
 ## A drawn lattice whose phase is this far (1/256) off the simulation's front item, or whose speed
 ## differs, is made again.
 const DRIFT := 24
 ## Checks in a row a new speed must be seen at before the lattice takes it.
 const SPEED_CHECKS := 2
+const UNFREEZE_CHECKS := 2
 ## Records hold this much below their item's lift, as the items' do (belt_items.gd LAYER_STEP).
 const LAYER_STEP := 0.006
 const LAYERS := 4
@@ -115,6 +124,26 @@ static var piles := true
 ## owner's "shimmer of small gaps" as a backed-up line starts moving), and at the run's ends the
 ## simulation's items moved away from the standing lattice for two jobs.
 static var unison := true
+## (run_unison) On (the default; --belt-draw-lattice-run-unison=off: as before): contiguous same-item,
+## same-speed drawn chains start/stop/flow-gate together in unison, and _close_behind bridges across short
+## non-drawn gaps via sim_feeds.
+static var run_unison := true
+## (stack_sim) On (the default; --belt-draw-lattice-stack=read: as before): a drawn lane's piles are as high as the
+## simulation's items on it now (BeltSim.lane_fronts speed_of 4), so they travel with the items as a packed row moves
+## on. Before, they were the lane's last read's (a moving packed lane is read seldom: a lane read when its items were
+## single stayed flat while stacks moved onto it, until a read came). A lane whose items' stacks differ (stacks going
+## onto or off it) is left to the simulation, which draws each item's own pile.
+static var stack_sim := true
+## (run_phase, BeltLatticeNative only: this GDScript twin is frozen) On (the default; --belt-draw-lattice-phase=map:
+## as before): a moving full lane fed by another moving at its speed takes that lane's phase carried over its length,
+## a run's first lane fed by a lane drawn from the simulation the simulation's front item's, so a run's slots go on
+## through curves without a seam (the map's phase changed by 22 or 25 steps at each curve) and a lattice meets the
+## simulation's items where they are (belt_lattice_native.cpp _run_phases).
+static var run_phase := true
+## (lone_full, BeltLatticeNative only) Off (the default; --belt-draw-lattice-lone=full: on, as before): a lane shorter
+## than two gaps (a curve's inner lane, 106) is full only with two items, not one: a lone item read there made it a
+## lattice that a mixed run's items then crossed drawn as that one kind at the lattice's phase.
+static var lone_full := false
 ## (settle) On (the default; --belt-draw-lattice-settle=off: as before): a standing lattice stays where it
 ## is while its lane closes a hole. An inserter's take from a backed-up line moves every item behind it one
 ## gap on and they stand again: a row of one kind a whole gap on is the same picture, but each lane's lattice
@@ -181,7 +210,7 @@ const CREEP_FLOW_OFF := 100
 const NONE_TICKS := 30
 const FLOW_GATE := 1000
 const FLOW_GATE_TICKS := 120
-## (creep_step) --belt-draw-lattice-creep=step (off by default; creep stays off with it): a standing lane steps instead
+## (creep_step) --belt-draw-lattice-creep=step (on by default; =off: standing as before; creep stays off with it): a standing lane steps instead
 ## of creeping. It stays at the game's rest phase (settle, standing_obs) and stays a standing lane for the mask; each
 ## new front item on it (BeltSim.lane_fronts speed_of 2, its history as creep_flow's) is a gap its items went on past
 ## its exit, and queues a one-gap slide at the belt's speed (close's slide: slide_at, slide_v, slide_more), timed to
@@ -190,8 +219,19 @@ const FLOW_GATE_TICKS := 120
 ## rules (they take the simulation's speed). A take close already slid the lane for (an `ie` hand ahead) isn't slid
 ## again when its front changes, nor the other way round (step_bal, within STEP_BAL_TICKS). A curve whose length
 ## isn't a whole number of gaps stands, as close has it.
-static var creep_step := false
+static var creep_step := true
 const STEP_BAL_TICKS := 90
+## (--belt-draw-lattice-unfreeze, off by default) Replaces SETTLE_GAPS startup stall with UNFREEZE_CHECKS hysteresis
+## and clears FLOW_GATE stall while keeping _creep_step and m[2] speed-tier checks intact.
+static var unfreeze := Switches.on("--belt-draw-lattice-unfreeze", false)
+
+
+func set_unfreeze(v: bool) -> void:
+	unfreeze = v
+
+
+func get_unfreeze() -> bool:
+	return unfreeze
 ## --belt-draw-lattice-turns=slot: each slot keeps a turn of its own (as before K14), so an item seen
 ## sliding along takes the next slot's turn every quarter tile. On (the default): a turn per item.
 static var item_turns := true
@@ -312,6 +352,12 @@ const FED_GONE_TICKS := 1800
 ## entry for TAIL_NEED on lanes it knows all that feeds (BeltSim.lane_tails: not a lane fed from outside what is sent,
 ## which empties in the simulation between reads, sim_full's reason to wait), is given up as sim_full's are.
 static var tail := true
+## (tail=stand) --belt-draw-lattice-tail=stand: native lattice only (this GDScript lattice keeps the rule above). A lane flowing at
+## about belt speed (0.98 or more, averaged over ~30 ticks) lets go at once, as above; a standing or slow one keeps its full pattern
+## until its own read, at or after the tail's tick, shows it short of full, or the tail has held 120 ticks, so items the
+## simulation's corrections dropped are not drawn as a gap the bridge's next read fills again. --belt-draw-lattice-tail-log prints counts.
+static var tail_stand := false
+static var tail_log := false
 const TAIL_NEED := 2 * GAP
 ## (start) --belt-draw-lattice-start=off (as before): with settle, a standing lane took a new speed only once the
 ## simulation had had it moving for two gaps' time, from the map's phase, and a moving one stood on the
@@ -357,6 +403,9 @@ class Lane:
 	var pend_v := -1  # a new speed seen at pend_n checks in a row
 	var pend_n := 0
 	var pend_t := 0  # (settle) the tick pend_v was first seen at
+	var pend_f := -1  # (unfreeze) sim front pos when pend_v was first seen
+	var pend_u := -1  # (unfreeze) sim front uid when pend_v was first seen
+	var pend_seed_t := -1  # (unfreeze/unison) tick when _process_unison_chain seeded pend_v
 	var hole_at := -1  # (settle) the tick of the newest hole cut in it while it stands (-1: none open)
 	var hole_v := 0  # (settle) the speed the simulation has had the lane at since
 	var cells := PackedInt32Array()
@@ -383,6 +432,11 @@ class Lane:
 	var open := 0  # (mask_open) its end cells left unmarked: OPEN_EXIT, OPEN_ENTRY
 	var open_d := 0  # (handover) how far (1/256) its slots are off its items at its open end (0: none, or handover old)
 	var go_next := -1  # (start) stopping on go_hi: the tick it goes on again from there (-1: none)
+	var look_set := false
+	var look_lift_y := 0.0
+	var look_pile := 0.07
+	var look_turns := false
+	var look_height := 0.0
 
 
 class LKind:
@@ -394,6 +448,10 @@ class LKind:
 
 
 var info := {}  # lane key -> [full (bool), item id (-1: none or mixed), stack (the read's most common), the front item's position at the last read or check (-1: none)]
+var full_misses := {}  # lane key -> consecutive short/gapped misses while drawn
+var split_outs := {}  # SPLIT_OUT lane keys seen in update()
+var split_seam := {}  # SPLIT_OUT + direct next_of(SPLIT_OUT) lane keys seen in update()
+var _seam_links_ver := -1
 var drawn := {}  # lane key -> Lane
 var kinds := {}  # kind key -> LKind
 var records := BeltRecords.new()
@@ -416,6 +474,7 @@ var planned_cap := -2
 var drawn_tick := -1
 var moving_since := {}  # (settle) lane key -> the tick it was first wanted while moving, not drawn yet
 var feeds := {}  # lane key -> the drawn lane whose items go on into it (its `next` when drawn)
+var sim_feeds := {}  # downstream lane -> unique upstream lane across all lanes (via sim.next_of)
 var fed_gone := {}  # (sim_full) lane key -> the tick a belt behind it was removed (feed_gone)
 var links_seen := -1  # (start) the simulation's links_ver at the last update
 ## The drawn clock when this update's records are first drawn (belt_items.gd Job.fold_tick; -1: the update's
@@ -481,14 +540,20 @@ func set_lod_bands(split: bool, anchor: Vector3, d1: float, d2: float, jit: Vect
 
 ## A lane read in full (`sl`): items as [uid, item id, pos, stack] four a lane item, front first.
 func note_read(key: int, length: int, items: PackedInt64Array) -> void:
+	var have: Array = info.get(key, [])
+	var prev_full := not have.is_empty() and bool(have[0])
+	var prev_item := int(have[1]) if have.size() > 1 else -1
 	var n := items.size() / 4
 	if n == 0:
+		full_misses.erase(key)
 		info[key] = [false, -1, 1, -1]
 		dirty[key] = true
 		return
 	dirty[key] = true
 	var item := int(items[1])
 	var front := int(items[2])
+	var seam := anti_blink and split_seam.has(key)
+	var gap_tol := GAP + SPLIT_GAP_SLACK if seam else GAP + 2
 	var full := n >= maxi(1, length / GAP)
 	var counts := PackedInt32Array()
 	counts.resize(MAX_STACK + 1)
@@ -497,21 +562,60 @@ func note_read(key: int, length: int, items: PackedInt64Array) -> void:
 		if j == 0:
 			continue
 		if int(items[j * 4 + 1]) != item:
+			full_misses.erase(key)
 			info[key] = [false, -1, 1, front]
 			return
-		if int(items[j * 4 + 2]) - int(items[j * 4 - 2]) > GAP + 2:
+		if int(items[j * 4 + 2]) - int(items[j * 4 - 2]) > gap_tol:
 			full = false
 	var stack := 1
 	for c in range(2, MAX_STACK + 1):
 		if counts[c] > counts[stack]:
 			stack = c
+	if full:
+		full_misses.erase(key)
+	elif anti_blink and prev_full and drawn.has(key) and item == prev_item:
+		var is_sp_out := split_outs.has(key)
+		if is_sp_out and length == 128 and n == 1 and front <= 78:
+			full = true
+			full_misses.erase(key)
+		else:
+			var miss_k := SPLIT_MISS_K if seam else FULL_MISS_K
+			var misses := int(full_misses.get(key, 0)) + 1
+			if misses >= miss_k:
+				full_misses.erase(key)
+			else:
+				full_misses[key] = misses
+				full = true
+	else:
+		full_misses.erase(key)
 	info[key] = [full, item, stack, front]
 
 
 ## A lane's drift check (`pc`): count, smallest and largest position.
 func note_check(key: int, length: int, count: int, front: int, back: int) -> void:
 	var e: Array = info.get(key, [false, -1, 1, -1])
-	e[0] = count >= maxi(1, length / GAP) and count <= length / GAP + 2 and back - front <= (GAP + 2) * (count - 1)
+	var seam := anti_blink and split_seam.has(key)
+	var gap_tol := GAP + SPLIT_GAP_SLACK if seam else GAP + 2
+	var is_full := count >= maxi(1, length / GAP) and count <= length / GAP + 2 and back - front <= gap_tol * (count - 1)
+	if is_full:
+		full_misses.erase(key)
+		e[0] = true
+	elif anti_blink and bool(e[0]) and drawn.has(key) and count > 0:
+		var is_sp_out := split_outs.has(key)
+		if is_sp_out and length == 128 and count == 1 and front <= 78:
+			full_misses.erase(key)
+			e[0] = true
+		else:
+			var miss_k := SPLIT_MISS_K if seam else FULL_MISS_K
+			var misses := int(full_misses.get(key, 0)) + 1
+			if misses >= miss_k:
+				full_misses.erase(key)
+				e[0] = false
+			else:
+				full_misses[key] = misses
+	else:
+		full_misses.erase(key)
+		e[0] = false
 	if e.size() < 4:
 		e.append(-1)
 	e[3] = front if count > 0 else -1
@@ -527,6 +631,9 @@ func _obs_front(key: int) -> int:
 
 func drop(key: int) -> void:
 	info.erase(key)
+	full_misses.erase(key)
+	split_outs.erase(key)
+	split_seam.erase(key)
 	fed_gone.erase(key)
 	mids.erase(key)
 	moving_since.erase(key)
@@ -652,6 +759,8 @@ func update(job_state, sim, tick: int, view: Rect2, view_all: bool, known: Dicti
 	var tails: PackedInt32Array = sim.lane_tails(keys, TAIL_NEED) if tail and not keys.is_empty() else PackedInt32Array()
 	# (creep) The speed most of each lane's items move at.
 	var lane_v: PackedInt32Array = sim.lane_fronts(keys, 2 if creep_flow or creep_step else 1) 		if (creep or creep_step) and not keys.is_empty() else PackedInt32Array()
+	# (stack_sim) How high each lane's items are piled now (0: not all alike, -1 or the count's fill: none).
+	var stacks: PackedInt32Array = sim.lane_fronts(keys, 4) if stack_sim and piles and not keys.is_empty() else PackedInt32Array()
 	# (mask_open) The simulation's front item on each lane it has one on: where its items are.
 	var front_at := {}
 	if mask_open and mask_own:
@@ -673,6 +782,30 @@ func update(job_state, sim, tick: int, view: Rect2, view_all: bool, known: Dicti
 			if nx != 0:
 				feeds[nx] = key2
 				_release_behind(key2, tick)
+	var sim_links_ver := int(sim.links_ver) if sim != null else -1
+	if replan or (sim != null and sim_links_ver != _seam_links_ver):
+		_seam_links_ver = sim_links_ver
+		split_outs.clear()
+		split_seam.clear()
+		sim_feeds.clear()
+		var sim_multi := {}
+		for sk: int in lanes:
+			var sm: PackedInt32Array = lanes[sk]
+			var snx := int(sim.next_of(sk)) if sim != null else 0
+			if not sm.is_empty() and sm[0] == BeltSim.SPLIT_OUT:
+				split_outs[sk] = true
+				split_seam[sk] = true
+				if snx != 0:
+					split_seam[snx] = true
+			if snx != 0 and snx != sk and not sim_multi.has(snx):
+				if sim_feeds.has(snx):
+					sim_feeds.erase(snx)
+					sim_multi[snx] = true
+				else:
+					sim_feeds[snx] = sk
+	var chain_flow_q := {}
+	if run_unison and not drawn.is_empty() and not keys.is_empty():
+		chain_flow_q = _run_unison_chains(lanes, keys, fronts, lane_v, tick)
 	var base: float = records.base
 	for q in keys.size():
 		var key := keys[q]
@@ -696,23 +829,39 @@ func update(job_state, sim, tick: int, view: Rect2, view_all: bool, known: Dicti
 		# (standing_obs: the game's front on the lane at its last read or check, -1 none.)
 		var obs := _obs_front(key) if standing_obs else -1
 		var st := _stack_of(key) if ln == null or replan or heard.has(key) else ln.stack
+		if stacks.size() > q * 3 + 2 and fronts[q * 3 + 2] > 0:
+			var sim_st := stacks[q * 3 + 2]
+			if sim_st <= 0:
+				# (stack_sim) Stacks of different heights on it: the simulation draws each item's own pile. Still
+				# wanted, so it is looked at again each update and drawn once its items are alike.
+				if ln != null:
+					_remove(key, res)
+				undrawn[key] = true
+				continue
+			st = clampi(sim_st, 1, MAX_STACK)
 		var short := fronts[q * 3 + 2] < maxi(1, m[1] / GAP)
-		if ln != null and ((ln.v > 0 and short and has) or (BeltSim.take_sync and (not has or (ln.v > 0 and short)))) and sim_full and fed_gone.has(key) \
-				and tick - int(fed_gone[key]) <= FED_GONE_TICKS \
-				or tail and tails.size() > q and tails[q] == 1 and (not has or short and (ln == null or ln.v > 0)):
-			# (sim_full) Moving, and the simulation has it short of full: the line behind it ended or is gone;
-			# (tail) or a packed block's tail went onto it (or past it: none left there, the lattice standing then)
-			# with nothing close behind.
-			var e: Array = info.get(key, [])
-			if not e.is_empty():
-				e[0] = false
-			want.erase(key)
-			if ln != null:
-				_remove(key, res)
-			continue
+		var evict_fed := ln != null and ((ln.v > 0 and short and has) or (BeltSim.take_sync and (not has or (ln.v > 0 and short)))) and sim_full and fed_gone.has(key) \
+				and tick - int(fed_gone[key]) <= FED_GONE_TICKS
+		var evict_tail := tail and tails.size() > q and tails[q] == 1 and (not has or short and (ln == null or ln.v > 0))
+		var hold_tail := evict_tail and not evict_fed and split_seam.has(key) and short
+		if evict_fed or evict_tail:
+			if anti_blink and ln != null and _obs_front(key) >= 0 and (not has or hold_tail):
+				pass  # Hold lattice mask while BeltSim dipped/emptied and bridge still observed items.
+			else:
+				# (sim_full) Moving, and the simulation has it short of full: the line behind it ended or is gone;
+				# (tail) or a packed block's tail went onto it (or past it: none left there, the lattice standing then)
+				# with nothing close behind.
+				var e: Array = info.get(key, [])
+				if not e.is_empty():
+					e[0] = false
+				want.erase(key)
+				if ln != null:
+					_remove(key, res)
+				continue
 		# (creep_step sees the lanes in this update's check: all of them with unison on, the default.)
 		if creep_step and close and settle and ln != null and q * 3 + 2 < lane_v.size():
-			_creep_step(ln, lane_v[q * 3 + 2], m[2], f, v, has, tick)
+			if _creep_step(ln, lane_v[q * 3 + 2], m[2], f, v, has, tick):
+				_write_lane(job_state, key, ln, m, look, base, res, ln.stack)
 		if close and settle and ln != null and ln.slide_at >= 0:
 			# (close) A slide a take ahead asked for: written at its belt's speed (a lane whose standing slots
 			# aren't a moving lane's stands, as before); once the drawn clock is past it, standing a gap on.
@@ -802,41 +951,98 @@ func update(job_state, sim, tick: int, view: Rect2, view_all: bool, known: Dicti
 						continue
 					if ln.creeping:
 						continue  # (sliding at its share: the simulation's stops and starts aren't taken)
-					if creep_flow and ln.v > 0 and tick - ln.t0 >= FLOW_GATE_TICKS and ln.flow_q < FLOW_GATE:
+					var eff_flow_q: int = maxi(ln.flow_q, int(chain_flow_q.get(key, ln.flow_q))) if run_unison else ln.flow_q
+					if not unfreeze and creep_flow and ln.v > 0 and tick - ln.t0 >= FLOW_GATE_TICKS and eff_flow_q < FLOW_GATE:
 						# (creep_flow) At the simulation's speed this long, its items hardly went on past its exit
 						# (fronts it had coming back with reads): the simulation runs it where the game's stands.
 						var td3 := _t_draw(tick)
 						_set_motion(ln, _phase_at(ln, td3), 0, td3)
 						ln.pend_v = -1
 						ln.pend_n = 0
+						ln.pend_f = -1
+						ln.pend_u = -1
+						ln.pend_seed_t = -1
 						ln.gated = true
 						_write_lane(job_state, key, ln, m, look, base, res, st)
 						continue
 				if v != ln.v:
+					var cur_u: int = lane_v[q * 3 + 2] if q * 3 + 2 < lane_v.size() else -1
 					if v == ln.pend_v:
-						ln.pend_n += 1
+						if not unfreeze or ln.pend_seed_t != tick:
+							ln.pend_n += 1
+						if ln.pend_f < 0:
+							ln.pend_f = f
+							ln.pend_u = cur_u
 					else:
 						ln.pend_v = v
 						ln.pend_n = 1
 						ln.pend_t = tick
+						ln.pend_f = f
+						ln.pend_u = cur_u
+						ln.pend_seed_t = -1
 					if ln.pend_n < (1 if unison else SPEED_CHECKS):
 						continue
 					var released := start and settle and ln.v == 0 and v > 0 and ln.release_t >= 0 and ln.slide_at < 0
-					if settle and ln.v == 0 and not released and (tick - ln.pend_t) * v <= SETTLE_GAPS * GAP:
-						continue  # (a line closing a hole: a gap on it stands again, the same picture)
+					if settle and ln.v == 0 and not released:
+						if unfreeze:
+							var disp := 0
+							if ln.pend_f >= 0:
+								if f <= ln.pend_f:
+									disp = ln.pend_f - f
+								elif cur_u >= 0 and ln.pend_u >= 0 and cur_u != ln.pend_u:
+									disp = ln.pend_f + GAP - f
+							var moved_ok := disp >= m[2] or (tick - ln.pend_t) * v >= GAP / 4
+							if ln.pend_n < UNFREEZE_CHECKS or not moved_ok:
+								continue
+						elif (tick - ln.pend_t) * v <= SETTLE_GAPS * GAP:
+							continue  # (a line closing a hole: a gap on it stands again, the same picture)
 					if start and start_stops and settle and ln.v > 0 and v == 0 and not ln.creeping:
 						# (start) Stopping: on to the tick its lattice comes to the simulation's standing front's phase.
-						var over := posmod(ln.v * (tick - ln.t0) - (ln.r0 - f), GAP)
-						var t_stop := tick - roundi(float(over) / float(ln.v))
-						if t_stop > drawn_tick and t_stop > maxi(ln.t0, ln.go_lo):
-							ln.pend_n = 0
-							ln.pend_v = -1
-							if ln.go_lo < 0:
-								ln.go_lo = ln.t0
-							ln.go_hi = t_stop
-							_write_lane(job_state, key, ln, m, look, base, res, st)
-							continue
-					if ln.gated and ln.flow_q >= FLOW_GATE:
+						if unfreeze:
+							var pred_p := posmod(ln.r0 - ln.v * (tick - ln.t0), GAP)
+							var fp := posmod(f, GAP)
+							var rem := posmod(pred_p - fp + GAP / 2 - 1, GAP) - (GAP / 2 - 1)
+							if rem <= 0:
+								ln.pend_n = 0
+								ln.pend_v = -1
+								ln.pend_f = -1
+								ln.pend_u = -1
+								ln.pend_seed_t = -1
+								_set_motion(ln, fp, 0, tick)
+								_write_lane(job_state, key, ln, m, look, base, res, st)
+								continue
+							var t_stop := tick + roundi(float(rem) / float(ln.v))
+							if t_stop > drawn_tick and t_stop > maxi(ln.t0, ln.go_lo):
+								ln.pend_n = 0
+								ln.pend_v = -1
+								ln.pend_f = -1
+								ln.pend_u = -1
+								ln.pend_seed_t = -1
+								if ln.go_lo < 0:
+									ln.go_lo = ln.t0
+								ln.go_hi = t_stop
+								_write_lane(job_state, key, ln, m, look, base, res, st)
+								continue
+						else:
+							var over := posmod(ln.v * (tick - ln.t0) - (ln.r0 - f), GAP)
+							var t_stop := tick - roundi(float(over) / float(ln.v))
+							if t_stop > drawn_tick and t_stop > maxi(ln.t0, ln.go_lo):
+								ln.pend_n = 0
+								ln.pend_v = -1
+								ln.pend_f = -1
+								ln.pend_u = -1
+								ln.pend_seed_t = -1
+								if ln.go_lo < 0:
+									ln.go_lo = ln.t0
+								ln.go_hi = t_stop
+								_write_lane(job_state, key, ln, m, look, base, res, st)
+								continue
+					var ds_active := false
+					if unfreeze and ln.gated and ln.next != 0:
+						var pnx: Lane = drawn.get(ln.next)
+						if pnx != null and pnx.v > 0 and not pnx.gated:
+							ds_active = true
+					if ln.gated and (ln.flow_q >= FLOW_GATE or (unfreeze and v > 0 and (ln.pend_n >= 3 or ds_active))):
 						ln.gated = false
 					if ln.v == 0 and ln.gated:
 						continue  # (creep_flow: stood for want of net flow; moves again with it)
@@ -847,6 +1053,9 @@ func update(job_state, sim, tick: int, view: Rect2, view_all: bool, known: Dicti
 						var t_go := tick - roundi(float(posmod(ln.r0 - f, GAP)) / float(v))
 						ln.pend_n = 0
 						ln.pend_v = -1
+						ln.pend_f = -1
+						ln.pend_u = -1
+						ln.pend_seed_t = -1
 						ln.release_t = -1
 						_set_motion(ln, ln.r0, v, t_go)
 						ln.go_lo = t_go
@@ -857,12 +1066,18 @@ func update(job_state, sim, tick: int, view: Rect2, view_all: bool, known: Dicti
 					# check, obs; settle: it stands on the simulation's standing front at once.)
 					ln.pend_n = 0
 					ln.pend_v = -1
+					ln.pend_f = -1
+					ln.pend_u = -1
+					ln.pend_seed_t = -1
 					_set_motion(ln, posmod(_world_phase(m) - v * tick, GAP) if wl and v > 0 else (posmod(f, GAP) if settle and v == 0 else pred),
 						v, tick)
 					_write_lane(job_state, key, ln, m, look, base, res, st)
 					continue
 				ln.pend_n = 0
 				ln.pend_v = -1
+				ln.pend_f = -1
+				ln.pend_u = -1
+				ln.pend_seed_t = -1
 				if settle and ln.v == 0:
 					obs = f  # (the simulation's front stands on the lane: its phase, not a read's mid-way)
 				if ln.v == 0 and obs >= 0:
@@ -948,6 +1163,25 @@ func update(job_state, sim, tick: int, view: Rect2, view_all: bool, known: Dicti
 			continue
 		_rekey_lane(key, ln, target_kk, res)
 		_write_lane(job_state, key, ln, m_rekey, look, base, res, ln.stack)
+	if full:
+		# (relook / _find_height / _set_lane_inset) Lanes skipped above as standing or in_step still need
+		# their records rewritten when their item look or belt height changed (pile_step, lift, item_turns).
+		for key: int in drawn:
+			var ln: Lane = drawn[key]
+			var lk := _look_key(ln.kind_key)
+			var look: Array = known.get(lk, [])
+			if look.is_empty():
+				continue
+			var m_lk: PackedInt32Array = lanes.get(key, PackedInt32Array())
+			if m_lk.is_empty():
+				continue
+			var lift_y := (look[0] as Vector3).y
+			var pile_s := float(look[2]) if look.size() > 2 else 0.07
+			var l_turns := bool(look[1])
+			if not ln.look_set or not is_equal_approx(ln.look_lift_y, lift_y) \
+					or not is_equal_approx(ln.look_pile, pile_s) or ln.look_turns != l_turns \
+					or not is_equal_approx(ln.look_height, float(job_state.height)):
+				_write_lane(job_state, key, ln, m_lk, look, base, res, ln.stack)
 	_open_ends(job_state, sim, known, base, res, front_at, tick)
 	if tight_cull:
 		for kk in kinds:
@@ -1423,9 +1657,9 @@ func _front_flow(ln: Lane, u: int, tick: int) -> int:
 
 ## (creep_step) A new front item (u) on a standing lane queues a one-gap slide from the tick its items moved (f, fv:
 ## the simulation's front's place and speed; step the belt's speed), unless close slid it for that take already.
-func _creep_step(ln: Lane, u: int, step: int, f: int, fv: int, has: bool, tick: int) -> void:
+func _creep_step(ln: Lane, u: int, step: int, f: int, fv: int, has: bool, tick: int) -> bool:
 	if not has:
-		return
+		return false
 	var prev_t := ln.flow_t
 	var dd := _front_flow(ln, u, tick)
 	if dd < 0:
@@ -1441,11 +1675,21 @@ func _creep_step(ln: Lane, u: int, step: int, f: int, fv: int, has: bool, tick: 
 			_slide_clear(ln)
 			ln.step_bal = maxi(ln.step_bal - 1, 0)
 			nb -= 1
-		return
+		return false
 	if dd == 0 or ln.v != 0 or ln.creeping or step <= 0:
-		return
+		return false
 	if ln.flow_q * 2 >= step * FLOW_ONE:
-		return  # (at half the belt's speed or more: the usual rules take the simulation's speed)
+		# (At half the belt's speed or more: the usual rules take the simulation's speed. A lane its steps kept sliding
+		# (a line that started to flow) takes it now, from where it is drawn: left to settle's two gaps' wait it stood
+		# once the slides ran out, then jumped to the simulation's phase.)
+		if ln.slide_at >= 0 and fv > 0:
+			var td := _t_draw(tick)
+			_set_motion(ln, _phase_at(ln, td), fv, td)
+			ln.pend_v = -1
+			ln.pend_n = 0
+			ln.step_bal = 0
+			return true
+		return false
 	if ln.bal_t >= 0 and absi(tick - ln.bal_t) > STEP_BAL_TICKS:
 		ln.step_bal = 0
 	ln.bal_t = tick
@@ -1462,7 +1706,7 @@ func _creep_step(ln: Lane, u: int, step: int, f: int, fv: int, has: bool, tick: 
 		k -= 1
 		moved = maxi(0, moved - GAP)
 	if k <= 0:
-		return
+		return false
 	ln.step_bal = mini(ln.step_bal + k, CLOSE_MORE)
 	var t_s := 0
 	if fv > 0:
@@ -1477,6 +1721,7 @@ func _creep_step(ln: Lane, u: int, step: int, f: int, fv: int, has: bool, tick: 
 		ln.slide_more = mini(k - 1, CLOSE_MORE)
 	else:
 		ln.slide_more = mini(ln.slide_more + k, CLOSE_MORE)
+	return false
 
 
 ## (creep_flow) The tick a creeping lane's new motion starts from: the drawn clock's (not before its last).
@@ -1546,16 +1791,48 @@ func _release_behind(key: int, tick: int) -> void:
 
 ## (close) A take on tick `at` from lane `key` (standing, or not drawn): the drawn standing lanes behind it,
 ## its straight run back (feeds), each a slide of a gap from then (written with the next update), or one more
-## after the slide it has.
+## after the slide it has. With run_unison, bridges short non-drawn gaps via sim_feeds.
 func _close_behind(key: int, at: int) -> void:
+	var base_item := -1
+	var init_ln: Lane = drawn.get(key)
+	if init_ln != null:
+		base_item = init_ln.item
+	elif info.has(key):
+		var ie: Array = info[key]
+		if ie.size() > 1:
+			base_item = int(ie[1])
+	var seen := {key: true}
 	var down := key
 	for _i in 4096:
 		var up_key: int = feeds.get(down, 0)
+		var bridged := false
+		var bridge_next := down
+		if up_key == 0 and run_unison:
+			var cur := down
+			for _hop in 4:
+				var nxt: int = sim_feeds.get(cur, 0)
+				if nxt == 0 or seen.has(nxt):
+					break
+				seen[nxt] = true
+				var cand: Lane = drawn.get(nxt)
+				if cand != null:
+					if (base_item < 0 or cand.item == base_item) and cand.v == 0 and not cand.creeping and cand.next == cur:
+						up_key = nxt
+						bridged = true
+						bridge_next = cur
+					break
+				cur = nxt
 		if up_key == 0 or up_key == key:
 			return
+		if not bridged:
+			if seen.has(up_key):
+				return
+			seen[up_key] = true
 		var up: Lane = drawn.get(up_key)
-		if up == null or up.next != down or up.v != 0 or up.creeping:
+		if up == null or up.next != bridge_next or up.v != 0 or up.creeping:
 			return
+		if base_item < 0:
+			base_item = up.item
 		if creep_step:
 			# (creep_step) Its front's change already slid it for this take: not again.
 			if up.bal_t >= 0 and absi(at - up.bal_t) > STEP_BAL_TICKS:
@@ -1682,6 +1959,7 @@ func _rekey_lane(key: int, ln: Lane, new_kk: int, res: Dictionary) -> void:
 func _remove(key: int, res: Dictionary) -> void:
 	var ln: Lane = drawn[key]
 	drawn.erase(key)
+	full_misses.erase(key)
 	if ln.next != 0 and feeds.get(ln.next, 0) == key:
 		feeds.erase(ln.next)
 	if res.has("removed_keys"):
@@ -1762,6 +2040,14 @@ func _write_lane(job_state, key: int, ln: Lane, m: PackedInt32Array, look: Array
 		ln.slots.append(s)
 	var lift: Vector3 = look[0]
 	var pile_step := float(look[2]) if look.size() > 2 else 0.07
+	var look_turns := bool(look[1])
+	var had_look := ln.look_set
+	var turns_changed := not had_look or ln.look_turns != look_turns
+	ln.look_set = true
+	ln.look_lift_y = lift.y
+	ln.look_pile = pile_step
+	ln.look_turns = look_turns
+	ln.look_height = float(job_state.height)
 	var period := float(GAP) / float(ln.v) if moving else (float(GAP) / float(ln.slide_v) if sliding else 0.0)
 	var ends := _ends(job_state, key, length)
 	# (Its clock from where slot k is at 64k + r0 on tick t0: the shader's fract() starts at (64 - r0) / 64.)
@@ -1826,6 +2112,18 @@ func _write_lane(job_state, key: int, ln: Lane, m: PackedInt32Array, look: Array
 		for j in range(1, st):
 			var i := k * st + j
 			if i < placed:
+				var rc_p := kd.base + ln.slots[i]
+				var oc_p := rc_p * BeltRecords.FLOATS
+				if not is_equal_approx(d[oc_p + 14], pile_step) or turns_changed:
+					if item_turns:
+						d[oc_p + 8] = 0.0
+						d[oc_p + 9] = 0.0
+					else:
+						var ca_p := ItemCards.turn_for(uid, j)
+						d[oc_p + 8] = cos(ca_p)
+						d[oc_p + 9] = sin(ca_p)
+					d[oc_p + 14] = pile_step
+					records.dirty[rc_p / records.per_page] = true
 				continue
 			var rc := kd.base + ln.slots[i]
 			var oc := rc * BeltRecords.FLOATS
@@ -2031,10 +2329,9 @@ static func _point(job_state, key: int, pos: float) -> Vector4:
 	var x: float
 	var y: float
 	if m[0] == BeltSim.CURVE and job_state.arcs.has(key) and not (job_state.arcs[key] as PackedFloat64Array).is_empty():
-		var arc: PackedFloat64Array = job_state.arcs[key]
-		var a := arc[3] + arc[4] * f
-		x = arc[0] + cos(a) * arc[2]
-		y = arc[1] + sin(a) * arc[2]
+		var c := LaneInset.curve_xy(job_state.arcs[key], f)  # (--belt-curve-speed)
+		x = c.x
+		y = c.y
 	else:
 		x = lerpf(float(m[3]), float(m[7]), f)
 		y = lerpf(float(m[4]), float(m[8]), f)
@@ -2103,7 +2400,266 @@ func clear(res_gone: PackedInt64Array) -> void:
 	for key: int in drawn.keys():
 		_remove(key, res)
 	feeds.clear()
+	sim_feeds.clear()
+	_seam_links_ver = -1
 	lane_keys.clear()
 	cap_3d_slots = 0
 	cap_eligible_slots = 0
 	cap_limit_d2 = INF
+
+
+## (run_unison) Walks ONLY chains that have at least one active seed lane in `keys` (start candidate,
+## FLOW_GATE candidate, or stop candidate), in deterministic ascending-head / min-cycle-key order.
+func _run_unison_chains(lanes: Dictionary, keys: PackedInt64Array, fronts: PackedInt32Array,
+		lane_v: PackedInt32Array, tick: int) -> Dictionary:
+	var chain_flow_q := {}
+	var nk := mini(keys.size(), fronts.size() / 3)
+	var seeds: Array[int] = []
+	for q in nk:
+		var k := keys[q]
+		var ln: Lane = drawn.get(k)
+		if ln == null or ln.creeping:
+			continue
+		var has_q := fronts[q * 3 + 2] > 0
+		var v_q := fronts[q * 3 + 1]
+		var part_a := has_q and v_q > 0 and ln.v == 0
+		var part_b := not unfreeze and creep and creep_flow and ln.v > 0 and tick - ln.t0 >= FLOW_GATE_TICKS and ln.flow_q < FLOW_GATE
+		var part_c := ln.v > 0 and has_q and v_q == 0 and ln.pend_v == 0
+		if part_a or part_b or part_c:
+			seeds.append(k)
+	if seeds.is_empty():
+		return chain_flow_q
+	var q_of := {}
+	for q in nk:
+		q_of[keys[q]] = q
+	var starts: Array[int] = []
+	var starts_seen := {}
+	for seed_k: int in seeds:
+		var cur := seed_k
+		var walk_seen := {}
+		var is_cycle := false
+		var min_cycle_k := cur
+		for _hop in 4096:
+			walk_seen[cur] = true
+			if not lanes.has(cur) or not drawn.has(cur):
+				break
+			var cur_ln: Lane = drawn[cur]
+			var cur_m: PackedInt32Array = lanes[cur]
+			if cur_m.size() <= 2:
+				break
+			var up_k: int = feeds.get(cur, 0)
+			if up_k == 0 or up_k == cur or not drawn.has(up_k) or not lanes.has(up_k):
+				break
+			var up_ln: Lane = drawn[up_k]
+			var up_m: PackedInt32Array = lanes[up_k]
+			if up_m.size() <= 2 or up_ln.item != cur_ln.item or up_m[2] != cur_m[2] or up_ln.next != cur:
+				break
+			if walk_seen.has(up_k):
+				is_cycle = true
+				min_cycle_k = up_k
+				var c: int = up_ln.next
+				var ch := 0
+				while ch < 4096 and c != up_k and c != 0:
+					min_cycle_k = mini(min_cycle_k, c)
+					var pc: Lane = drawn.get(c)
+					if pc == null:
+						break
+					c = pc.next
+					ch += 1
+				break
+			cur = up_k
+		var start_k := min_cycle_k if is_cycle else cur
+		if not starts_seen.has(start_k):
+			starts_seen[start_k] = true
+			starts.append(start_k)
+	starts.sort()
+	var visited := {}
+	for start_k: int in starts:
+		if not visited.has(start_k):
+			_process_unison_chain(start_k, lanes, fronts, lane_v, tick, q_of, visited, chain_flow_q)
+	return chain_flow_q
+
+
+func _process_unison_chain(start_k: int, lanes: Dictionary, fronts: PackedInt32Array, lane_v: PackedInt32Array,
+		tick: int, q_of: Dictionary, visited: Dictionary, chain_flow_q: Dictionary) -> void:
+	var chain: Array[int] = []
+	var cur := start_k
+	for _hop in 4096:
+		if visited.has(cur) or not drawn.has(cur) or not lanes.has(cur):
+			break
+		var cur_ln: Lane = drawn[cur]
+		var cur_m: PackedInt32Array = lanes[cur]
+		if cur_m.size() <= 2:
+			break
+		visited[cur] = true
+		chain.append(cur)
+		var nx: int = cur_ln.next
+		if nx == 0 or nx == cur or visited.has(nx) or not drawn.has(nx) or not lanes.has(nx):
+			break
+		var nx_ln: Lane = drawn[nx]
+		var nx_m: PackedInt32Array = lanes[nx]
+		if nx_m.size() <= 2 or nx_ln.item != cur_ln.item or nx_m[2] != cur_m[2]:
+			break
+		cur = nx
+	var n := chain.size()
+	if n == 0:
+		return
+	# A. Unified start (SETTLE_GAPS / release_t / gated coherence).
+	var i := 0
+	while i < n:
+		var k0 := chain[i]
+		if not q_of.has(k0):
+			i += 1
+			continue
+		var q0: int = int(q_of[k0])
+		var ln0: Lane = drawn[k0]
+		if fronts[q0 * 3 + 2] <= 0 or fronts[q0 * 3 + 1] <= 0 or ln0.creeping:
+			i += 1
+			continue
+		var j := i + 1
+		while j < n:
+			var kj := chain[j]
+			if not q_of.has(kj):
+				break
+			var qj: int = int(q_of[kj])
+			var lnj: Lane = drawn[kj]
+			if fronts[qj * 3 + 2] <= 0 or fronts[qj * 3 + 1] <= 0 or lnj.creeping:
+				break
+			j += 1
+		var any_released := false
+		var any_settled := false
+		var have_pend := false
+		var min_pend_t := tick
+		for idx in range(i, j):
+			var ks := chain[idx]
+			var qs: int = int(q_of[ks])
+			var lns: Lane = drawn[ks]
+			var sv := fronts[qs * 3 + 1]
+			if lns.release_t >= 0 and tick - lns.release_t <= RELEASE_TICKS:
+				any_released = true
+			if (lns.v > 0 and not lns.gated) \
+					or (lns.v == 0 and lns.pend_v == sv and (tick - lns.pend_t) * sv > SETTLE_GAPS * GAP):
+				any_settled = true
+			if lns.v == 0 and lns.pend_v == sv:
+				if not have_pend or lns.pend_t < min_pend_t:
+					min_pend_t = lns.pend_t
+					have_pend = true
+		if any_released:
+			for idx in range(i, j):
+				var ks := chain[idx]
+				var qs: int = int(q_of[ks])
+				var lns: Lane = drawn[ks]
+				var sv := fronts[qs * 3 + 1]
+				var cu: int = lane_v[qs * 3 + 2] if qs * 3 + 2 < lane_v.size() else -1
+				if lns.v == 0 and lns.slide_at < 0:
+					if not unfreeze or not lns.gated:
+						lns.gated = false
+					lns.release_t = tick
+					var was_diff := lns.pend_v != sv
+					lns.pend_v = sv
+					lns.pend_n = maxi(lns.pend_n, 1)
+					if was_diff or lns.pend_f < 0:
+						lns.pend_f = fronts[qs * 3]
+						lns.pend_u = cu
+					if was_diff:
+						lns.pend_seed_t = tick
+		elif any_settled:
+			var any_ungated_moving := false
+			for idx in (range(i, j) if unfreeze else []):  # (only read with unfreeze on)
+				var lns_u: Lane = drawn[chain[idx]]
+				if lns_u.v > 0 and not lns_u.gated:
+					any_ungated_moving = true
+					break
+			for idx in range(i, j):
+				var ks := chain[idx]
+				var qs: int = int(q_of[ks])
+				var lns: Lane = drawn[ks]
+				var sv := fronts[qs * 3 + 1]
+				var cu: int = lane_v[qs * 3 + 2] if qs * 3 + 2 < lane_v.size() else -1
+				if lns.v == 0 and lns.slide_at < 0:
+					var ready_t := tick - floori(float(SETTLE_GAPS * GAP) / float(sv)) - 1
+					if have_pend:
+						ready_t = mini(ready_t, min_pend_t)
+					if not unfreeze or not lns.gated or any_ungated_moving or lns.pend_n >= 3:
+						lns.gated = false
+					lns.pend_t = ready_t
+					var was_diff := lns.pend_v != sv
+					lns.pend_v = sv
+					lns.pend_n = maxi(lns.pend_n, 1)
+					if was_diff or lns.pend_f < 0:
+						lns.pend_f = fronts[qs * 3]
+						lns.pend_u = cu
+					if was_diff:
+						lns.pend_seed_t = tick
+		else:
+			for idx in range(i, j):
+				var ks := chain[idx]
+				var qs: int = int(q_of[ks])
+				var lns: Lane = drawn[ks]
+				var sv := fronts[qs * 3 + 1]
+				var cu: int = lane_v[qs * 3 + 2] if qs * 3 + 2 < lane_v.size() else -1
+				if lns.v == 0:
+					lns.pend_t = min_pend_t
+					var was_diff := lns.pend_v != sv
+					lns.pend_v = sv
+					lns.pend_n = maxi(lns.pend_n, 1)
+					if was_diff or lns.pend_f < 0:
+						lns.pend_f = fronts[qs * 3]
+						lns.pend_u = cu
+					if was_diff:
+						lns.pend_seed_t = tick
+		i = j
+	# B. Unified FLOW_GATE coherence.
+	i = 0
+	while i < n:
+		var ln0: Lane = drawn[chain[i]]
+		if ln0.v <= 0 or ln0.creeping:
+			i += 1
+			continue
+		var j := i + 1
+		var run_max_flow_q := ln0.flow_q
+		while j < n:
+			var lnj: Lane = drawn[chain[j]]
+			if lnj.v <= 0 or lnj.creeping:
+				break
+			run_max_flow_q = maxi(run_max_flow_q, lnj.flow_q)
+			j += 1
+		for idx in range(i, j):
+			chain_flow_q[chain[idx]] = run_max_flow_q
+		i = j
+	# C. Unified stop coherence.
+	i = 0
+	while i < n:
+		var k0 := chain[i]
+		if not q_of.has(k0):
+			i += 1
+			continue
+		var q0: int = int(q_of[k0])
+		var ln0: Lane = drawn[k0]
+		if ln0.v <= 0 or ln0.creeping or fronts[q0 * 3 + 2] <= 0 or fronts[q0 * 3 + 1] != 0:
+			i += 1
+			continue
+		var j := i + 1
+		while j < n:
+			var kj := chain[j]
+			if not q_of.has(kj):
+				break
+			var qj: int = int(q_of[kj])
+			var lnj: Lane = drawn[kj]
+			if lnj.v <= 0 or lnj.creeping or fronts[qj * 3 + 2] <= 0 or fronts[qj * 3 + 1] != 0:
+				break
+			j += 1
+		var have_stop_pend := false
+		var min_stop_pend_t := tick
+		for idx in range(i, j):
+			var lns: Lane = drawn[chain[idx]]
+			if lns.pend_v == 0:
+				if not have_stop_pend or lns.pend_t < min_stop_pend_t:
+					min_stop_pend_t = lns.pend_t
+					have_stop_pend = true
+		if have_stop_pend:
+			for idx in range(i, j):
+				var lns: Lane = drawn[chain[idx]]
+				if lns.pend_v == 0:
+					lns.pend_t = min_stop_pend_t
+		i = j

@@ -8,6 +8,7 @@ import json
 import math
 import pathlib
 import socket
+import struct
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -133,6 +134,10 @@ check(len(steps_m) == 1 and kinds_m.index("steps") > kinds_m.index("eprops")
       and st_s[steps_m[0]["u"][0] - 1][0] == "core/sound/walking/transport-belt"
       and any(st_s[i - 1][0] == "base/sound/walking/plant/plant" for _, i in (r for r in steps_m[0]["dl"])),
       "the mock sends vanilla's steps' sounds after eprops: dirt-1 is sand, lava silent, the belts' metal, plants' rustle")
+# QOL E5: where prototypes come from (mod_owners.lua's phist), with the handshake.
+ph_rows = [r for m in of_type(msgs, "phist") for r in m["l"]]
+check(any(r[2] == "entity" and "assembling-machine-2" in r[3] and r[0] == "base" and r[1] == ["space-age"] for r in ph_rows),
+      f"the mock sends phist with the handshake: {ph_rows}")
 items = {rec[0]: rec[1] for m in of_type(msgs, "iprotos") for rec in m["l"]}
 check("iron-plate" in items.values(), "item dictionary sent")
 check(any(rec[1:] == ["rail", "straight-rail"] for m in of_type(msgs, "iprotos") for rec in m["l"]),
@@ -293,6 +298,51 @@ step(7)
 again = of_type(take(), "bs")
 check(key in {m["lm"][i] for m in again for i in range(0, len(m.get("lm", [])), 12)} and key in sl_keys(again),
       f"bs bre: the lane comes again with lm and sl")
+# lg (hello lg, belt_sim_group.lua's twin): the lane groups, each half of a column one group, south (its front) first;
+# sent once, and again only when one changes.
+HELLO["lg"] = 1
+send(HELLO)
+step(13)
+lgm = of_type(take(), "bs")
+grp = {}
+for m in lgm:
+    lg, i = m.get("lg", []), 0
+    while i < len(lg):
+        grp[lg[i]] = lg[i + 3:i + 3 + lg[i + 2]]
+        i += 3 + lg[i + 2]
+grouped = [k for keys in grp.values() for k in keys]
+check(field_keys <= set(grouped) and len(grouped) == len(set(grouped))
+      and all(keys[0] == gid and all(a // 8 % 65536 == b // 8 % 65536 + 1 for a, b in zip(keys, keys[1:])) for gid, keys in grp.items()),
+      f"bs lg: every lane in one group, a column's half front (south) first: {list(grp.items())[:2]}")
+step(13)
+check(not any(m.get("lg") for m in of_type(take(), "bs")), "bs lg: not sent again while the groups stay as they are")
+# gs (hello gs, belt_sim_group_sum.lua's twin): each group's full summary once a beat (300 ticks), staggered by its
+# id (a short look: the checks after this one go by the mock's clock).
+HELLO["gs"] = 1
+send(HELLO)
+step(150)
+gsr = [r for m in of_type(take(), "bs") for r in zip(*[iter(m.get("gs", []))] * 6)]
+check(gsr and {r[0] for r in gsr} <= set(grp) and all(r[2] >= 0 for r in gsr) and len({r[1] for r in gsr}) > 1
+      and len({r[0] for r in gsr}) == len(gsr) and len(gsr) < len(grp),
+      f"bs gs: full summaries of some groups, each once, over several ticks: {len(gsr)} of {len(grp)} {gsr[:1]}")
+# gr (hello gr, belt_sim_group_read.lua's twin): a gre answered with the group's every lane, read on one tick.
+HELLO["gr"] = 1
+send(HELLO)
+g0 = sorted(grp)[0]
+send({"t": "gre", "l": [g0]})
+step(13)
+grr = [m.get("gr", []) for m in of_type(take(), "bs") if m.get("gr")]
+flat = [v for r in grr for v in r]
+recs, i = [], 0
+while i + 6 <= len(flat):
+    recs.append(flat[i:i + 6])
+    i += 6 + 4 * flat[i + 5]
+check(recs and {r[0] for r in recs} == {g0} and len({r[1] for r in recs}) == 1 and [r[4] for r in recs] == list(grp[g0])
+      and all(r[2] == len(grp[g0]) for r in recs) and [r[3] for r in recs] == list(range(len(grp[g0]))),
+      f"bs gr: the group asked for, every lane on one tick, front first: {recs[:3]}")
+HELLO.pop("gr")
+HELLO.pop("gs")
+HELLO.pop("lg")
 # ew: a column running out of the square's south edge (bfar n 6 round the focus): the lane on the
 # last belt inside leads out (lm next -1), and while its items only move on alike its new front
 # comes as ew (protocol.py checks each; the starter belt runs out of the square too); the lane past
@@ -314,6 +364,23 @@ check(edge_lane <= out_keys and edge_lane & {key for key, _ in ews} and {key for
       and not past & (set().union(*({m["lm"][i] for i in range(0, len(m.get("lm", [])), 12)} for m in edge))),
       f"bs ew: the lanes leading out are lm next -1 and send their front as ew: {sorted(out_keys)} {ews[:4]}")
 mock_server.BELT_SPEED = belt_speed
+# --belt-fullsim (`bfar` fs, additive): the simulated square reaches fs while n stays the client's draw window;
+# fs 0 (or none) as before. The validator takes fs 0..640, never under n.
+send({"t": "bfar", "r": 0, "n": 6, "fs": 12})
+step(13)
+fs_on = [m.get("fr") for m in of_type(take(), "bs") if "fr" in m]
+send({"t": "bfar", "r": 0, "n": 6, "fs": 0})
+step(13)
+fs_off = [m.get("fr") for m in of_type(take(), "bs") if "fr" in m]
+check(fs_on and set(fs_on) == {12} and fs_off and set(fs_off) == {6} and game.fs_r is None,
+      f"mock bfar fs: the bs square is fs (12), back to n (6) with fs 0: {fs_on[:3]} {fs_off[:3]}")
+check(not protocol.client_problems({"t": "bfar", "r": 440, "n": 128, "m": 6000, "u": 10000000})
+      and not protocol.client_problems({"t": "bfar", "r": 440, "n": 128, "m": 0, "u": 0, "fs": 440})
+      and not protocol.client_problems({"t": "bfar", "r": 0, "n": 6, "fs": 0}),
+      "protocol allows bfar with and without fs")
+check(all(protocol.client_problems(m) for m in ({"t": "bfar", "r": 440, "n": 128, "fs": 641}, {"t": "bfar", "r": 440, "n": 128, "fs": 64},
+                                                {"t": "bfar", "r": 440, "n": 128, "fs": 12.5}, {"t": "bfar", "n": 128})),
+      "protocol rejects bfar fs over 640, under n, not whole, and a bfar without r")
 send({"t": "bfar", "r": 0})
 del HELLO["bs"]
 del HELLO["bl"]
@@ -457,6 +524,21 @@ step(3)
 adds = of_type(take(), "add")
 check(adds and adds[0]["e"][1] == protos["straight-rail"] and adds[0]["e"][2:4] == [-256, 23 * 256],
       f"rail builds a straight rail on the two-tile grid: {adds[:1]}")
+# v032-snd-w2: a refused build carries `s` (cannot_build), as puppet.refuse; a plain message has none.
+send({"t": "build", "item": "transport-belt", "x": 60 * 256, "y": 20 * 256, "d": 0})
+step(2)
+far = [m for m in of_type(take(), "msg") if m["text"] == "Out of reach"]
+check(far and all(m.get("s") == "cannot_build" for m in far), f"v032-snd-w2: a build out of reach says so with s = cannot_build: {far}")
+chests_had = game.player["inventory"].get("wooden-chest", 0)
+game.player["inventory"]["wooden-chest"] = 0
+send({"t": "build", "item": "wooden-chest", "x": -4 * 256, "y": 18 * 256, "d": 0})
+step(2)
+plain = [m for m in of_type(take(), "msg") if m["text"] == "You have no wooden-chest"]
+# v032-snd-w2b: every refusal has the sound; beyond building and reach it is marked rf = 1 (refuse_any).
+check(plain and all(m.get("s") == "cannot_build" and m.get("rf") == 1 for m in plain),
+      f"v032-snd-w2b: none in the inventory is a refusal: s = cannot_build, rf = 1: {plain}")
+check(far and all("rf" not in m for m in far), f"v032-snd-w2b: W2's reach refusal carries no rf: {far}")
+game.player["inventory"]["wooden-chest"] = chests_had
 
 # machine screens: a chest, an assembler, a furnace, reach
 def find_ent(name, x, y):
@@ -946,13 +1028,33 @@ send({"t": "set_desc", "u": const[0], "text": "Outpost"})
 step(2)
 g = [m for m in of_type(take(), "gui") if m["u"] == const[0]]
 check(g and g[-1].get("desc") == "Outpost", f"set_desc: a combinator's description: {g[-1:]}")
+# QOL E2: Factorio's "Toggle entity" over the constant combinator: off, on again.
+send({"t": "toggle_entity", "u": const[0], "p": const[1], "x": const[2], "y": const[3]})
+step(2)
+g = [m for m in of_type(take(), "gui") if m["u"] == const[0]]
+check(g and g[-1]["cb"]["enabled"] is False, f"toggle_entity switches the constant combinator off: {g[-1:]}")
+send({"t": "toggle_entity", "u": const[0], "p": const[1], "x": const[2], "y": const[3]})
+step(2)
+g = [m for m in of_type(take(), "gui") if m["u"] == const[0]]
+check(g and g[-1]["cb"]["enabled"] is True, "... and on again")
+# QOL E5: Factoriopedia's "Show unresearched".
+send({"t": "pedia_locked", "hide": 1})
+step(1)
+pl = of_type(take(), "plock")
+check(pl and pl[-1]["hide"] == 1 and any(r[0] == "technology" for r in pl[-1]["l"]), f"pedia_locked hides the unresearched technologies: {pl[-1:]}")
+send({"t": "pedia_locked", "hide": 0})
+step(1)
+pl = of_type(take(), "plock")
+check(pl and pl[-1]["hide"] == 0 and not pl[-1]["l"], "... and shows them again")
 # Wire tools: a green wire from the constant combinator to the lamp beside it, then off again.
 lamp = find_ent("small-lamp", 13.5, 2.5)
 game.player["x"], game.player["y"] = 14.0, 4.0
 end = lambda r: {"u": r[0], "p": r[1], "x": r[2], "y": r[3], "mx": r[2], "my": r[3]}
 send({"t": "wire", "k": "g", "a": end(const), "b": end(lamp)})
 step(2)
-upd = {m["e"][0]: m["e"] for m in of_type(take(), "upd")}
+msgs = take()
+upd = {m["e"][0]: m["e"] for m in of_type(msgs, "upd")}
+check([m["s"] for m in of_type(msgs, "ui_sfx")] == ["wire_connect_pole"], f"v032-snd-w2: a wire connected plays wire_connect_pole: {of_type(msgs, 'ui_sfx')}")
 check(upd.get(lamp[0], [0] * 6)[5:] and upd[lamp[0]][5].get("g") == [const[0]], f"wire: a green wire's ends are sent again: {upd}")
 send(open_cmd(lamp))
 step(2)
@@ -970,10 +1072,69 @@ g = screens(take(), lamp)
 check(g and g[-1].get("ao") == 1, f"set_lamp: a lamp's Always on: {g[-1:]}")
 send({"t": "wire", "k": "g", "a": end(const), "b": end(lamp)})
 step(2)
-upd = {m["e"][0]: m["e"] for m in of_type(take(), "upd")}
+msgs = take()
+upd = {m["e"][0]: m["e"] for m in of_type(msgs, "upd")}
+check([m["s"] for m in of_type(msgs, "ui_sfx")] == ["wire_disconnect"], f"v032-snd-w2: the same wire again plays wire_disconnect: {of_type(msgs, 'ui_sfx')}")
 check(lamp[0] in upd and "g" not in (upd[lamp[0]][5:] or [{}])[0], "the same wire again removes it")
+# QOL U1: wires made and removed are undo entries (wiring.lua), with what and how many (hist n, nm).
+send({"t": "wire", "k": "g", "a": end(const), "b": end(lamp)})
+step(2)
+hist = of_type(take(), "hist")
+check(hist and hist[-1]["what"] == "wire" and hist[-1].get("n") == 1 and hist[-1].get("nm") == "green",
+      f"U1: a wire made is an undo entry: {hist}")
+send({"t": "undo", "h": hist[-1]["h"] if hist else 0})
+step(2)
+upd = {m["e"][0]: m["e"] for m in of_type(take(), "upd")}
+check(lamp[0] in upd and "g" not in (upd[lamp[0]][5:] or [{}])[0], f"U1: undo takes the wire away: {upd.get(lamp[0])}")
+send({"t": "redo", "h": hist[-1]["h"] if hist else 0})
+step(2)
+upd = {m["e"][0]: m["e"] for m in of_type(take(), "upd")}
+check(upd.get(lamp[0], [0] * 6)[5:] and upd[lamp[0]][5].get("g") == [const[0]], f"U1: redo makes it again: {upd.get(lamp[0])}")
+send({"t": "undo", "h": hist[-1]["h"] if hist else 0})
+step(2)
+take()
+# Tiles laid in one drag (st) are one entry; undo puts the ground back (the mock has no robots).
+send({"t": "tile", "item": "concrete", "x": 256 * 14 + 128, "y": 256 * 6 + 128, "n": 1, "st": 5})
+send({"t": "tile", "item": "concrete", "x": 256 * 15 + 128, "y": 256 * 6 + 128, "n": 1, "st": 5})
+step(2)
+hist = of_type(take(), "hist")
+check(len(hist) == 2 and hist[0]["h"] == hist[1]["h"] and hist[-1]["what"] == "tiles" and hist[-1].get("n") == 2
+      and hist[-1].get("nm") == "concrete", f"U1: a drag of tiles is one entry, sent again as it grows: {hist}")
+send({"t": "undo", "h": hist[-1]["h"] if hist else 0})
+step(2)
+flat = [v for m in of_type(take(), "tiles") for v in m["l"]]
+check(len(flat) == 6 and flat[2] != mock_server.TID["concrete"] and flat[5] != mock_server.TID["concrete"],
+      f"U1: undo takes the tiles up again: {flat}")
+send({"t": "redo", "h": hist[-1]["h"] if hist else 0})
+step(2)
+flat = [v for m in of_type(take(), "tiles") for v in m["l"]]
+check(flat[2::3] == [mock_server.TID["concrete"]] * 2, f"and redo lays them again: {flat}")
+send({"t": "tile_mine", "x": 256 * 14 + 128, "y": 256 * 6 + 128, "n": 2, "st": 6})
+step(2)
+hist = of_type(take(), "hist")
+check(hist and hist[-1]["what"] == "tile removal" and hist[-1].get("n") == 2, f"U1: tiles mined are an entry too: {hist}")
 send({"t": "close"})
 game.player["x"], game.player["y"] = -3.0, 0.5
+step(2)
+take()
+
+# QOL U2: a deconstruction planner with the depleted-drill filter (depleted_drills.lua) marks only the mining
+# drills with nothing under them.
+dd_full = game.add(mock_server.Entity(game._unit(), "electric-mining-drill", 60.5, 60.5, 0, {}))
+game.add(mock_server.Entity(0, "iron-ore", 60.5, 60.5, 0, {}))
+dd_empty = game.add(mock_server.Entity(game._unit(), "electric-mining-drill", 68.5, 60.5, 0, {}))
+dd_chest = game.add(mock_server.Entity(game._unit(), "wooden-chest", 72.5, 60.5, 0, {}))
+send({"t": "bp_set", "q": 81, "i": 0, "s": mock_server.bp_encode(
+    {"deconstruction_planner": {"item": "deconstruction-planner", "settings": {"zenith_depleted_drills": True}}})})
+step(2)
+ok = of_type(take(), "bp_ok")
+dd_slot = ok[-1]["i"] if ok else 0
+send({"t": "decon", "i": dd_slot, "x1": 256 * 56, "y1": 256 * 56, "x2": 256 * 76, "y2": 256 * 64, "cancel": 0})
+step(2)
+hist = of_type(take(), "hist")
+check(dd_empty.extra.get("d") == 1 and "d" not in dd_full.extra and "d" not in dd_chest.extra and hist and hist[-1].get("n") == 1,
+      f"U2: the depleted-drill filter marks only the drill with no ore under it: {hist}")
+send({"t": "decon", "i": dd_slot, "x1": 256 * 56, "y1": 256 * 56, "x2": 256 * 76, "y2": 256 * 64, "cancel": 1})
 step(2)
 take()
 
@@ -1085,6 +1246,26 @@ send({"t": "tag_del", "id": 1})
 step(2)
 tags = of_type(take(), "tags")
 check(tags and tags[-1]["l"] == [], "tag_del removes it")
+# M5: tag_move puts the same tag elsewhere (charted ground only); M4: msearch finds the world's machines by recipe,
+# its ore in 8-tile cells and its stops by name.
+send({"t": "tag_add", "x": 5 * 256, "y": 6 * 256, "text": "moved"})
+step(2)
+tags = of_type(take(), "tags")
+moved_id = tags[-1]["l"][0][0] if tags and tags[-1]["l"] else 0
+send({"t": "tag_move", "id": moved_id, "x": 9 * 256, "y": 10 * 256})
+step(2)
+tags = of_type(take(), "tags")
+check(tags and tags[-1]["l"] == [[moved_id, 9 * 256, 10 * 256, "moved", "", ""]], f"tag_move: {tags[-1:]}")
+send({"t": "tag_del", "id": moved_id})
+send({"t": "msearch", "q": 4, "s": "gear", "n": ["iron-gear-wheel"]})
+send({"t": "msearch", "q": 5, "s": "iron", "n": ["iron-ore"]})
+send({"t": "msearch", "q": 6, "s": "west"})
+step(2)
+found = {m["q"]: m for m in of_type(take(), "msearch")}
+check(set(found) == {4, 5, 6} and found[4]["p"] and all(r[0] == "iron-gear-wheel" for r in found[4]["p"]),
+      f"msearch: the mock's assemblers making gears: {found.get(4)}")
+check(found[5]["res"] and all(r[0] == "iron-ore" for r in found[5]["res"]) and [s[0] for s in found[6]["st"]] == ["West"],
+      f"msearch: the iron ore's patches, the stop named West: {found.get(5, {}).get('res', [])[:1]} {found.get(6)}")
 send({"t": "map", "cx1": -1, "cy1": -1, "cx2": 0, "cy2": 0, "res": 4, "si": 2})
 send({"t": "tag_add", "x": 3 * 256, "y": 3 * 256, "text": "hub", "si": 2})
 step(3)
@@ -1214,12 +1395,56 @@ g = [m for m in of_type(take(), "gui") if m["u"] == 700]
 sch = g[-1]["tr"]["sched"] if g else {}
 check(sch.get("interrupts") and sch["interrupts"][0]["name"] == "Fuel" and sch["records"][sch["current"] - 1].get("temporary"),
       f"set_interrupts and train_temp: {sch}")
+check(sch.get("records") and sch["records"][sch["current"] - 1].get("wait_conditions") == [{"type": "time", "compare_type": "and", "ticks": 300}],
+      f"train_temp: a temporary stop waits Factorio's 5 s: {sch}")
+check(g and g[-1]["tr"].get("ints") == ["Fuel", "Unload anything"], f"tr.ints: the force's interrupt names: {g[-1]['tr'].get('ints') if g else None}")
+send({"t": "set_interrupts", "u": 700, "interrupts": sch.get("interrupts", []) + [
+    {"name": "Unload anything", "conditions": [], "targets": [], "inside_interrupt": False}]})
+send({"t": "rename_interrupt", "u": 700, "old": "Fuel", "new": "Unload anything"})
+send({"t": "rename_interrupt", "u": 700, "old": "Fuel", "new": "Refuel"})
+step(2)
+got = take()
+g = [m for m in of_type(got, "gui") if m["u"] == 700]
+ints = g[-1]["tr"]["sched"]["interrupts"] if g else []
+check([i["name"] for i in ints] == ["Refuel", "Unload anything"] and ints[1]["targets"][0]["station"] == "[virtual-signal=signal-item-parameter] Unload"
+      and ints[1]["conditions"][0]["condition"]["first_signal"]["name"] == "signal-item-parameter"
+      and any(m["text"] == "Interrupt names must be unique." for m in of_type(got, "msg")),
+      f"one of the force's interrupts added by name comes with its wildcards; rename_interrupt refuses a used name: {ints}")
+# TRAIN-GAPS S3/S4/S7: Change station, Add station by name or a Shift+click near a stop, the missing stop (sx), tra.
+waits = [{"type": "time", "compare_type": "or", "ticks": 1800}]
+send({"t": "set_schedule", "u": 700, "records": [{"station": "East", "wait_conditions": waits}, {"station": "Gone", "wait_conditions": waits}]})
+send({"t": "train_station", "u": 700, "i": 1, "station": "West"})
+send({"t": "train_add_stop", "u": 700, "station": "East", "waits": waits})
+send({"t": "train_add_stop", "u": 700, "x": int(west.x * 256), "y": int(west.y * 256), "r": 512, "waits": waits})
+send({"t": "train_access", "u": 700})
+game.player["x"], game.player["y"] = game.mover_entity(700).x, game.mover_entity(700).y - 3
+step(2)
+msgs = take()
+g = [m for m in of_type(msgs, "gui") if m["u"] == 700]
+tr = g[-1]["tr"] if g else {}
+recs = tr.get("sched", {}).get("records", [])
+check([r.get("station") for r in recs] == ["West", "Gone", "East", "West"] and recs[0].get("wait_conditions") == waits
+      and tr.get("sx") == ["Gone"], f"train_station keeps the waits, train_add_stop by name and near a stop, sx: {tr}")
+check(of_type(msgs, "tra") and of_type(msgs, "tra")[-1]["l"] == [], f"train_access answers tra: {of_type(msgs, 'tra')}")
 send({"t": "trains_list"})
 step(1)
 trl = of_type(take(), "trl")
 check(trl and trl[-1]["l"][0][0] == 1 and trl[-1]["l"][0][6] == 700, f"trains_list: the overview (trl): {trl}")
+check(trl and trl[-1]["l"][0][14] == [r["station"] for r in game.train["records"] if r.get("station") and not r.get("temporary")],
+      f"trl: the train's route, its stops without the temporary one (O1): {trl}")
+send({"t": "stations_list"})
+step(1)
+tsl = [r for m in of_type(take(), "tsl") for r in m["l"]]
+check(any(r[1] == "West" and r[2] == 1 for r in tsl) and any(r[1] == "East" for r in tsl), f"stations_list: the stops by name (tsl, O2): {tsl}")
 send({"t": "set_schedule", "u": 700, "records": records})
 send({"t": "train_mode", "u": 700, "auto": 1})
+step(1)
+take()
+send({"t": "train_path", "id": 1})
+step(1)
+tp = of_type(take(), "tpath")
+check(tp and tp[-1]["id"] == 1 and tp[-1]["l"] and tp[-1]["l"][0][0] == 1 and tp[-1]["l"][0][2] == -48 * 256,
+      f"train_path: the train's path along its rail to its stop (O3): {tp}")
 game.player["x"], game.player["y"] = west.x, west.y + 2
 send({"t": "open", "u": west.unit, "p": protos["train-stop"], "x": int(west.x * 256), "y": int(west.y * 256)})
 send({"t": "set_stop", "u": west.unit, "name": "Smelting", "limit": 1})
@@ -1560,6 +1785,19 @@ send({"t": "inv_filter", "i": 3, "item": ""})
 step(2)
 sl = of_type(take(), "slots")
 check(sl and "fl" not in sl[-1], "and clears it")
+# I1: copy-inventory-filter / paste-inventory-filter between main slots.
+send({"t": "inv_filter", "i": 3, "item": "iron-plate"})
+send({"t": "filter_copy", "inv": "main", "i": 3})
+send({"t": "filter_paste", "inv": "main", "i": 5})
+step(2)
+sl = of_type(take(), "slots")
+check(sl and sl[-1].get("fl") == [[3, "iron-plate"], [5, "iron-plate"]], f"filter_copy / filter_paste copies a slot's filter: {sl[-1:]}")
+send({"t": "filter_copy", "inv": "main", "i": 7})
+send({"t": "filter_paste", "inv": "main", "i": 3})
+step(2)
+sl = of_type(take(), "slots")
+check(sl and sl[-1].get("fl") == [[5, "iron-plate"]], f"and a slot without a filter copies none, whose paste clears one: {sl[-1:]}")
+send({"t": "inv_filter", "i": 5, "item": ""})
 send({"t": "close"})
 step(2)
 take()
@@ -2237,6 +2475,27 @@ for _ in range(15):
     step(1)
     rc_alt_after.extend(m for m in take() if m["t"] == "rc")
 check(not rc_alt_after, f"rb + altc off: mock server stops rc after clear: {rc_alt_after}")
+
+# hello rci: 1 streams rc under rb even when altc is off; rci=0 clears once and stops.
+HELLO.update({"rci": 1})
+send(HELLO)
+rc_rci_on = []
+for _ in range(15):
+    step(1)
+    rc_rci_on.extend(m for m in take() if m["t"] == "rc")
+check(bool(rc_rci_on) and all(not protocol.problems(m) for m in rc_rci_on),
+      f"rb + rci=1: mock server emits valid rc without altc: {rc_rci_on[:2]}")
+HELLO.pop("rci", None)
+send(HELLO)
+step(2)
+rc_rci_clr = [m for m in take() if m["t"] == "rc"]
+check(len(rc_rci_clr) >= 1 and rc_rci_clr[-1].get("l") == [],
+      f"rb + rci=0: mock server clears rc with empty l: {rc_rci_clr}")
+rc_rci_after = []
+for _ in range(15):
+    step(1)
+    rc_rci_after.extend(m for m in take() if m["t"] == "rc")
+check(not rc_rci_after, f"rb + rci=0: mock server stops rc after clear: {rc_rci_after}")
 HELLO.pop("rb", None)
 
 # Selective NACK ring replay hit & aged-out chunk requeue miss fallback (and protocol.client_problems):
@@ -2435,6 +2694,117 @@ check(protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "fl": [{"fluid": 
 fl_bad = protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "fl": [{"fluid": "", "amount": -1, "capacity": 10}]})
 check(any("hinfo: fl" in p for p in fl_bad),
       f"protocol rejects invalid hinfo.fl entries: {fl_bad}")
+
+# The bridge governor's `ups` report (gov.lua) and `gv` in wb: the mock stores the report and, with --gov-pressure, tells it.
+check(not protocol.client_problems({"t": "ups", "u": 583, "ul": 591, "ld": 0, "h": 1})
+      and all(protocol.client_problems(m) for m in ({"t": "ups", "u": 6001, "ul": 0, "ld": 0, "h": 1}, {"t": "ups", "u": 1.5, "ul": 0, "ld": 0, "h": 1},
+                                                    {"t": "ups", "u": 1, "ul": 1, "ld": 2, "h": 1}, {"t": "ups", "u": 1, "ul": 1, "ld": 0}))
+      and not protocol.problems({"t": "wb", "k": 1, "b": 300, "avg": 0, "max": 0, "over": 0, "n": 60, "q": {}, "gv": [3, 9, 3, 0, 0, 0]})
+      and all(protocol.problems({"t": "wb", "k": 1, "b": 300, "avg": 0, "max": 0, "over": 0, "n": 60, "q": {}, "gv": gv})
+              for gv in ([3, 9, 3, 0, 0], [3, 9, 3, 0, 0, -1], [3, 9, 3, 0, 0, 1.5])),
+      "protocol: ups is {u, ul 0-6000, ld, h 0/1}; wb's gv is six whole numbers >= 0")
+take()
+step(61)
+check(not [m for m in of_type(take(), "wb") if "gv" in m], "mock: no gv in wb without --gov-pressure")
+game.gov_pressure = 4
+send({"t": "ups", "u": 400, "ul": 410, "ld": 0, "h": 1})
+step(61)
+gvs = [m.get("gv") for m in of_type(take(), "wb")]
+check(gvs and gvs[-1] == [4, 9, 3, 0, 0, 0], f"mock --gov-pressure 4: wb carries gv for a client that reported h 1: {gvs[-1:]}")
+send({"t": "ups", "u": 400, "ul": 410, "ld": 0, "h": 0})
+step(61)
+check(not [m for m in of_type(take(), "wb") if "gv" in m], "mock --gov-pressure: no gv for a client that reports h 0")
+send({"t": "ups", "u": 400, "ul": 410, "ld": 0, "h": 1})
+step(361)
+check(not [m for m in of_type(take(), "wb")[-1:] if "gv" in m], "mock --gov-pressure: no gv 5 seconds after the last report")
+game.gov_pressure = None
+
+# The relay's `mux` (docs/PROTOCOL.md, "The relay's mux socket"): protocol-valid only as {t, p 1-65535}; the mock ignores it
+# without --mux; with --mux the client's datagrams come as frames [client port u16 LE][length u32 LE][bytes] on that
+# port, one datagram a tick (when it has anything to say), and nothing on the client's own socket.
+check(not protocol.client_problems({"t": "mux", "p": 40000}) and not protocol.client_problems({"t": "mux", "p": 1})
+      and all(protocol.client_problems(m) for m in ({"t": "mux"}, {"t": "mux", "p": 0}, {"t": "mux", "p": 65536},
+                                                    {"t": "mux", "p": 1.5}, {"t": "mux", "p": "5"}, {"t": "mux", "p": 5, "x": 1})),
+      "protocol: mux is {t, p: whole number 1-65535}")
+mux_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+mux_sock.bind(("127.0.0.1", 0))
+mux_sock.setblocking(False)
+mux_port = mux_sock.getsockname()[1]
+take()
+send({"t": "mux", "p": mux_port})
+step(5)
+check(len(take()) > 0 and not game.mux_ports, "mock without --mux: `mux` ignored, the client's own socket still gets everything")
+game.mux_on = True
+send({"t": "mux", "p": mux_port})
+step(1)
+take()
+try:
+    while True:
+        mux_sock.recvfrom(65536)
+except BlockingIOError:
+    pass
+mux_datagrams, mux_pieces = 0, []
+for _ in range(20):
+    step(1)
+    try:
+        while True:
+            data, _ = mux_sock.recvfrom(65536)
+            mux_datagrams += 1
+            at = 0
+            while at + 6 <= len(data):
+                cport, n = struct.unpack_from("<HI", data, at)
+                mux_pieces.append((cport, data[at + 6:at + 6 + n]))
+                at += 6 + n
+            check(at == len(data), "mock --mux: a mux datagram is whole frames")
+    except BlockingIOError:
+        pass
+check(5 <= mux_datagrams <= 20 and len(mux_pieces) == mux_datagrams and all(p == client.getsockname()[1] for p, _ in mux_pieces),
+      f"mock --mux: at most one mux datagram a tick, a frame each for the client's port: {mux_datagrams} datagrams, {len(mux_pieces)} frames")
+check(all(protocol.split_datagram(b) for _, b in mux_pieces) and not take(),
+      "mock --mux: each frame is a datagram of messages, and nothing comes on the client's own socket")
+game.mux_on = False
+game.mux_ports.clear()
+mux_sock.close()
+step(2)
+check(len(take()) > 0, "mock: back to the client's own socket without --mux")
+
+# R5: Heading driving mode (`hd`) turns the parked car toward the target world heading.
+car = next(m for m in game.movers if m["unit"] == 601)
+game.player["x"], game.player["y"] = car["x"], car["y"] - 2.0
+send({"t": "focus", "x": int(round(car["x"] * 256)), "y": int(round(car["y"] * 256)), "r": 48})
+send({"t": "enter"})
+step(4)
+car_ori_before = car["o"]
+take()
+for _ in range(8):
+    send({"t": "drive", "a": 1, "s": 0, "hd": 0})  # target North (0)
+    step(9)
+msgs = take()
+car_ori_after = [r[4] for m in of_type(msgs, "mv") for r in m["l"] if r[0] == car["unit"]]
+check(bool(car_ori_after) and (abs(car_ori_after[-1] - 0) < 250 or car_ori_after[-1] > 750),
+      f"R5: heading mode steers mock car toward target heading: {car_ori_before} -> {car_ori_after[-1:]}")
+send({"t": "drive", "a": 0, "s": 0})
+send({"t": "enter"})
+step(2)
+
+# R4: remote driving on the mock's locomotive emits `rd`, switches to manual, and `rd=0` stops.
+mock_loco = next(m for m in game.movers if m["name"] == "locomotive")
+lx, ly, _ = game.mover_state(mock_loco)
+game.train["manual"] = False
+take()
+send({"t": "drive", "rd": 1, "u": mock_loco["unit"], "x": int(round(lx * 256)), "y": int(round(ly * 256)), "a": 0, "s": 0})
+step(2)
+rd_on = of_type(take(), "rd")
+check(game.train["manual"] is True and any(m.get("u") == mock_loco["unit"] for m in rd_on),
+      f"R4: mock remote driving switches train to manual and sends rd: {rd_on}")
+send({"t": "couple", "c": 1})
+step(2)
+check(any("Nothing to connect to" in m["text"] for m in of_type(take(), "msg")),
+      "R4: couple while remote driving in mock addresses the remote train")
+send({"t": "drive", "rd": 0, "a": 0, "s": 0})
+step(2)
+rd_off = of_type(take(), "rd")
+check(any(m.get("u") == 0 for m in rd_off), f"R4: mock rd=0 stops remote driving: {rd_off}")
 
 # Every RELIABLE | IMMEDIATE protocol type must be represented across tools/mock*.py:
 import re as _re

@@ -7,7 +7,9 @@ extends SceneTree
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/switches_test.gd
 
 const Switches := preload("res://scripts/switches.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const BridgeBsLaunch := preload("res://scripts/net/bridge_bs_launch.gd")
 
 var _fails := 0
 
@@ -45,6 +47,9 @@ func _is_passthrough(flag: String) -> bool:
 
 
 func _initialize() -> void:
+	var bs := BridgeBsLaunch.parse("sched=on, sched_send=on,bad,x=%,=on,a=b=c")
+	_check(bs == [["sched", "on"], ["sched_send", "on"]], "--bridge-bs parses key=value pairs and skips bad ones: %s" % [bs])
+	_check(BridgeBsLaunch.parse("").is_empty() and not BridgeBsLaunch.new("").active(), "--bridge-bs empty sends nothing")
 	var files: Array[String] = []
 	_collect_gd_files("res://scripts", files)
 	_check(files.size() > 50, "scanned res://scripts/ (%d .gd files)" % files.size())
@@ -72,11 +77,16 @@ func _initialize() -> void:
 		print("Missing switches in REGISTRY: ", missing)
 	_check(missing.is_empty(), "every non-passthrough switch in res://scripts/ is in Switches.REGISTRY (%d checked)" % seen_flags.size())
 
-	# The bundled add-ons' own switches (addons-src/, outside res://): each is known, so a run with one
-	# logs no "unknown CLI flag" line (main.gd warns before any add-on starts). Skipped without the folder.
-	var addons_dir := ProjectSettings.globalize_path("res://").path_join("../addons-src").simplify_path()
+	# The add-ons' own switches (their clones, outside res://; the four once in addons-src/): each is known, so a
+	# run with one logs no "unknown CLI flag" line (main.gd warns before any add-on starts). Skipped without them.
 	var addon_files: Array[String] = []
-	_collect_gd_files(addons_dir, addon_files)
+	for add_id: String in ["cinematic-shaders", "immersive-enemies", "immersive-weather", "sprint"]:
+		var addon_dir: String = AddonSources.find(add_id)
+		if addon_dir == "":
+			print(AddonSources.skip_note(add_id))
+			_check(not AddonSources.required(), "switches of add-on %s read" % add_id)
+		else:
+			_collect_gd_files(addon_dir, addon_files)
 	if not addon_files.is_empty():
 		var addon_missing: Array[String] = []
 		var addon_flags: Dictionary = {}

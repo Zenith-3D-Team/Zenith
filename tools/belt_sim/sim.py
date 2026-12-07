@@ -31,6 +31,9 @@ GAP = 64
 SPLIT_BUFFER = 51  # a splitter input's end lies this far into its outputs
 
 
+SPLIT_RESET = [False]  # --split-reset (a recording that starts as its splitters are built)
+
+
 class Splitter:
     """A splitter's state and rules (docs/BELT-RULES.md section 6). Its belts are halves 0 (lines 1-2 in,
     5-6 out) and 1 (lines 3-4, 7-8); a side is a lane side (0: lines 1, 3, 5, 7; 1: lines 2, 4, 6, 8):
@@ -50,6 +53,12 @@ class Splitter:
         self.outs = [[ls.get(5), ls.get(6)], [ls.get(7), ls.get(8)]]
         self.out_turn = [None, None]
         self.in_turn = [None, None]
+        if SPLIT_RESET[0]:
+            # --split-reset: the state the game gives a splitter just built, rebuilt or upgraded (measured on 2.1.24,
+            # docs/BELT-DETERMINISM.md 2): the next item into the right output (half 1), the left input (half 0)
+            # first; not taken from the recording's first crossings.
+            self.out_turn = [1, 1]
+            self.in_turn = [0, 0]
         any_lane = next(L for L in ls.values())
         inp, outp, flt = (any_lane.prio + ["none", "none", ""])[:3]
         # Which half is the left belt, looking the way items go (an output or input priority names it).
@@ -93,7 +102,8 @@ class Splitter:
 
 class Lane:
     __slots__ = ("j", "unit", "name", "type", "shape", "dir", "line", "length", "exit", "mid", "entry",
-                 "step", "status", "next", "kind", "items", "side", "split", "half", "sside", "prio", "succ", "prevs")
+                 "step", "status", "next", "kind", "items", "side", "split", "half", "sside", "prio", "succ", "prevs",
+                 "w_rem", "w_grow")
 
     def __init__(self, j, m):
         self.j = j
@@ -389,8 +399,263 @@ def fallback_ok(L, it, prio):
     return True
 
 
+def cross_item(L, it, now, game_next):
+    """Splitter input L's front item `it` (it[0] < 0: how far past the end) goes into an output, or waits at 0.
+    Returns whether it went."""
+    sp, side = L.split, L.sside
+    if sp.out_turn[side] is None and sp.out_prio is None and not sp.filter:
+        # Its turn not known yet (the game's own state can't be read): the way the game
+        # sent this item says it.
+        g = game_next.get(it[1])
+        for h in (0, 1):
+            if g is not None and g[0] is sp.outs[h][side]:
+                sp.out_turn[side] = h
+    went = False
+    tries = sp.targets(L.half, side, it[3])
+    for k, o in enumerate(tries):
+        if o is None:
+            continue
+        if k == 1 and sp.out_prio is not None and tries[0] is not None and not fallback_ok(L, it, tries[0]):
+            break
+        # An input's end lies 51 steps into the outputs: an item leaving it is at 77 there,
+        # on by what is left of its step; behind an item already there (after that
+        # output's move this tick), 64 behind it; never on the output's back edge (128) or
+        # past it, else it tries the other output, else it waits at 0.
+        at = o.length - SPLIT_BUFFER + it[0]
+        if o.items:
+            at = max(at, o.items[-1][0] + GAP)
+            if (SPLIT_WAKE[0] and at < o.length and (WAKE_PRIO[0] or (sp.in_prio is None and sp.out_prio is None and not sp.filter))
+                    and not MOVED.get(id(o), True)):
+                lx = now - LAST_X.get((sp.unit, side), -100)
+                oo = sp.outs[1][side] if o is sp.outs[0][side] else sp.outs[0][side]
+                b = o.items[-1]
+                if (b[4] if len(b) > 5 and b[5] == now else b[0]) + GAP >= o.length:
+                    if WAKE_RULE[0] == "r0":
+                        cond = 1 <= lx <= 2 or (lx == 3 and oo is not None and MOVED.get(id(oo), False))
+                    else:
+                        # R4 (docs/BELT-RULES.md section 6): the input that crossed last moved last tick and
+                        # crossed less than 64 + one step of travel ago, or the other output moved last
+                        # tick and moves now with a crossing 3 ticks ago or less.
+                        li = LAST_IN.get((sp.unit, side))
+                        oth = sp.ins[li][side] if li is not None else None
+                        oth_mv = oth is not None and MOVED.get(id(oth), False)
+                        closing = lx * L.step < GAP + L.step
+                        oo_mv = oo is not None and MOVED.get(id(oo), False)
+                        oo_now = oo is not None and id(oo) in SNAP and SNAP[id(oo)][1] != [(q[0], q[1]) for q in oo.items]
+                        cond = (oth_mv and closing) or (oo_mv and oo_now and lx <= 3)
+                    if cond:
+                        continue
+        hold = False
+        if at >= o.length and sp.in_prio == L.half and (not o.items or o.items[-1][0] < o.length - 1):
+            # The priority input's item goes in anyway, at the output's back (127), however
+            # close the item in front (15 seen), and stands there until it is 64 behind it
+            # (lab, input priority: it never waits while the output's back is free).
+            at, hold = o.length - 1, True
+        if at < o.length:
+            it[0] = at
+            it[4] = at
+            it[5] = now
+            it[6] = hold
+            o.items.append(it)
+            o.items.sort()
+            went = True
+            LAST_X[(sp.unit, side)] = now
+            LAST_IN[(sp.unit, side)] = L.half
+            sp.went(L.half, side, 0 if o is sp.outs[0][side] else 1)
+            break
+    if not went:
+        it[0] = 0
+    return went
+
+
+def side_item(L, it, now):
+    """Side lane L's front item `it` (it[0] < 0) joins the lane it side-loads onto, or waits at 0. Returns whether
+    it joined. --side-rule / --side-limit: the game's rule and limit as measured (docs/BELT-DETERMINISM.md 3)."""
+    B, j = L.side
+    if SIDE_RULE[0]:
+        # N: the point level with the side lane, one less for the lane further along the main belt (the point in
+        # the belt's front half). The item lands a step on from N, 64 behind every main item that is ahead of N
+        # or that it would land on or in front of (after the main lane's move this tick); an item behind where
+        # it lands is no obstacle. Further back than N + limit: it waits.
+        N = j - 1 if j < B.length // 2 else j
+        at = N + it[0]
+        qs = [q[0] for q in B.items]
+        nx = B.next
+        if nx is not None and nx.items:
+            qs += [q[0] - nx.length for q in nx.items if q[0] - nx.length > at - 2 * GAP]
+        for q in sorted(qs):
+            if (q < N or q <= at) and q > at - GAP:
+                at = q + GAP
+        ok = at <= N + (63 if SIDE_LIMIT[0] else 60) and at < B.length
+        if ok:
+            it[0] = at
+            it[4] = at
+            it[5] = now
+            B.items.append(it)
+            B.items.sort()
+            return True
+        it[0] = 0
+        return False
+    at = j - 1 + it[0]  # (the game lands it a step past the point level with the side lane: 59 for 68 moving 8)
+    # Where an item of the main lane (after its move this tick) is in the way, the side item
+    # goes in 64 behind it instead, and behind the next one if that is in the way too:
+    # Zenith Test's packed side-loads joined at the back of the main lane's queue every
+    # time (52 joins: nominal 172 with items at 47..175 landed at 239 = 175 + 64).
+    for q in B.items:
+        if at - GAP < q[0] < at + GAP - 3:
+            at = q[0] + GAP
+    # But never further back than the side lane's own width: up to 60 past the point (the
+    # side belt's lane runs 60 either side of it); beyond, it waits (a downstream lane at 68
+    # with the main lane's queue reaching 252 waited for 600 ticks).
+    if at <= j + (63 if SIDE_LIMIT[0] else 60) and at < B.length:
+        it[0] = at
+        it[4] = at
+        B.items.append(it)
+        B.items.sort()
+    else:
+        it[0] = 0
+        return False
+    return True
+
+
+# --walk (docs/BELT-DETERMINISM.md 1, measured on Factorio 2.1.24): a line moves by a walk from its front, not as a
+# block. The front item moves its step, or as far as its line's end lets it; `rem` is what it could not move. Going
+# back, a gap over 64 closes (rem shrinks by what the gap has over 64), a gap under 64 opens (rem grows, by one step of
+# opening for the whole line a tick at most), and each item moves step - rem. Off: the block move above.
+WALK = [False]
+SIDE_RULE = [False]   # --side-rule: the side-load join as measured (side_item)
+SIDE_LIMIT = [False]  # --side-limit: a side item joins up to N + 63 (off: + 60)
+
+
+def ahead_state(L, done):
+    """The hindmost item ahead of lane L on its line, in L's positions: (where it is, where it was before this tick's
+    move, the walk's rem and opening left behind it); None when the lanes in front are empty to the end of what is
+    known (-off: how far that end is) or L has no next."""
+    off = 0
+    x = L.next
+    n = 0
+    while x is not None and n < 100000:
+        n += 1
+        off += x.length
+        if x.items:
+            it = x.items[-1]
+            if id(x) in done:
+                return (it[0] - off, (it[4] if len(it) > 5 and it[5] == TICK[0] else it[0]) - off, x.w_rem, x.w_grow)
+            # (a ring: the lane in front not stepped yet this tick: as if it moved its whole step)
+            return (it[0] - x.step - off, it[0] - off, 0, x.step)
+        x = x.next
+    return None if L.next is None else -off
+
+
+def step_lane_walk(L, now, done, game_next, given):
+    """step_lane with the walk (see WALK)."""
+    done.add(id(L))
+    L.w_rem, L.w_grow = 0, L.step
+    if not L.items:
+        return
+    for it in L.items:
+        while len(it) < 7:
+            it.append((it[0], -1, False)[len(it) - 4])
+        if it[5] != now:
+            it[4] = it[0]  # (where it is before this tick's move, for the items in front's rules)
+    step = L.step
+    ends = L.side is not None or L.split is not None
+    st = None if ends else ahead_state(L, done)
+    limit = -10 ** 9
+    prev_old = None
+    rem, grow = 0, step
+    if isinstance(st, tuple):
+        prev_new, prev_old, rem, grow = st
+    elif not ends:
+        if st is None:
+            limit = 0
+            if L.next is None:
+                u = L.items[0][1]
+                g = game_next.get(u)
+                given.add(u)
+                limit = g[1] if g is not None and g[0] is L else -10 ** 9
+        else:
+            limit = st
+    out = []
+    left = False  # the item in front left the recorded square this tick
+    for it in L.items:
+        old = it[0]
+        if it[5] == now:
+            # came onto this lane this tick from a line stepped before it: it has moved
+            rem = step
+            prev_old = old
+            out.append(it)
+            continue
+        it[5] = now
+        it[4] = old
+        if prev_old is None:
+            free = old - step
+            N = L.next
+            if free < 0 and N is not None and N.step != step:
+                free = -(((step - old) * N.step) // step)
+            if left:
+                g = game_next.get(it[1])
+                if g is not None and g[0] is L:
+                    limit = g[1]
+                    given.add(it[1])
+            new = max(free, limit)
+            if new > old:
+                new = old
+            if new < 0 and ends:
+                it[0] = new
+                went = cross_item(L, it, now, game_next) if L.split is not None else side_item(L, it, now)
+                if went:
+                    continue  # (the next item is the line's front now)
+                new = 0
+                it[0] = old
+            if new < 0 and L.next is None and not ends:
+                left = True
+            rem = step - (old - new)
+            if new < 0 and L.next is None and not ends:
+                rem = 0
+        else:
+            g = old - prev_old
+            if g > GAP:
+                if rem > 0:
+                    rem -= min(g - GAP, rem)
+            elif g < GAP:
+                gr = min(GAP - g, grow)
+                if gr > 0:
+                    rem += gr
+                    grow -= gr
+            new = old - (step - rem)
+            if new > old and new > L.length - 1 and not L.prevs:
+                new = old  # (a gap can't open past the line's back end)
+            if left:
+                # The item in front left the recorded square this tick (a chest took it): how far this one may
+                # follow isn't recorded, so it too does what the game did (as step_lane).
+                left = False
+                gg = game_next.get(it[1])
+                if gg is not None and gg[0] is L:
+                    new = gg[1]
+                    given.add(it[1])
+                    rem = step - (old - new)
+        it[0] = new
+        prev_old = old
+        out.append(it)
+    L.w_rem, L.w_grow = rem, grow
+    stay = []
+    for it in out:
+        if it[0] < 0 and L.next is not None:
+            N = L.next
+            it[0] += N.length
+            it[4] += N.length
+            N.items.append(it)
+        else:
+            stay.append(it)
+    L.items = stay
+
+
+
 def step_lane(L, now, done, game_next, given):
     """One tick of one lane's items (see tick())."""
+    if WALK[0]:
+        return step_lane_walk(L, now, done, game_next, given)
     if True:
         done.add(id(L))
         if not L.items:
@@ -468,90 +733,10 @@ def step_lane(L, now, done, game_next, given):
                 it[0] = 0  # (crossings come from the game's reads: it waits)
                 stay.append(it)
             elif it[0] < 0 and L.split is not None:
-                sp, side = L.split, L.sside
-                if sp.out_turn[side] is None and sp.out_prio is None and not sp.filter:
-                    # Its turn not known yet (the game's own state can't be read): the way the game
-                    # sent this item says it.
-                    g = game_next.get(it[1])
-                    for h in (0, 1):
-                        if g is not None and g[0] is sp.outs[h][side]:
-                            sp.out_turn[side] = h
-                went = False
-                tries = sp.targets(L.half, side, it[3])
-                for k, o in enumerate(tries):
-                    if o is None:
-                        continue
-                    if k == 1 and sp.out_prio is not None and tries[0] is not None and not fallback_ok(L, it, tries[0]):
-                        break
-                    # An input's end lies 51 steps into the outputs: an item leaving it is at 77 there,
-                    # on by what is left of its step; behind an item already there (after that
-                    # output's move this tick), 64 behind it; never on the output's back edge (128) or
-                    # past it, else it tries the other output, else it waits at 0.
-                    at = o.length - SPLIT_BUFFER + it[0]
-                    if o.items:
-                        at = max(at, o.items[-1][0] + GAP)
-                        if (SPLIT_WAKE[0] and at < o.length and (WAKE_PRIO[0] or (sp.in_prio is None and sp.out_prio is None and not sp.filter))
-                                and not MOVED.get(id(o), True)):
-                            lx = now - LAST_X.get((sp.unit, side), -100)
-                            oo = sp.outs[1][side] if o is sp.outs[0][side] else sp.outs[0][side]
-                            b = o.items[-1]
-                            if (b[4] if len(b) > 5 and b[5] == now else b[0]) + GAP >= o.length:
-                                if WAKE_RULE[0] == "r0":
-                                    cond = 1 <= lx <= 2 or (lx == 3 and oo is not None and MOVED.get(id(oo), False))
-                                else:
-                                    # R4 (docs/BELT-RULES.md section 6): the input that crossed last moved last tick and
-                                    # crossed less than 64 + one step of travel ago, or the other output moved last
-                                    # tick and moves now with a crossing 3 ticks ago or less.
-                                    li = LAST_IN.get((sp.unit, side))
-                                    oth = sp.ins[li][side] if li is not None else None
-                                    oth_mv = oth is not None and MOVED.get(id(oth), False)
-                                    closing = lx * L.step < GAP + L.step
-                                    oo_mv = oo is not None and MOVED.get(id(oo), False)
-                                    oo_now = oo is not None and id(oo) in SNAP and SNAP[id(oo)][1] != [(q[0], q[1]) for q in oo.items]
-                                    cond = (oth_mv and closing) or (oo_mv and oo_now and lx <= 3)
-                                if cond:
-                                    continue
-                    hold = False
-                    if at >= o.length and sp.in_prio == L.half and (not o.items or o.items[-1][0] < o.length - 1):
-                        # The priority input's item goes in anyway, at the output's back (127), however
-                        # close the item in front (15 seen), and stands there until it is 64 behind it
-                        # (lab, input priority: it never waits while the output's back is free).
-                        at, hold = o.length - 1, True
-                    if at < o.length:
-                        it[0] = at
-                        it[4] = at
-                        it[5] = now
-                        it[6] = hold
-                        o.items.append(it)
-                        o.items.sort()
-                        went = True
-                        LAST_X[(sp.unit, side)] = now
-                        LAST_IN[(sp.unit, side)] = L.half
-                        sp.went(L.half, side, 0 if o is sp.outs[0][side] else 1)
-                        break
-                if not went:
-                    it[0] = 0
+                if not cross_item(L, it, now, game_next):
                     stay.append(it)
             elif it[0] < 0 and L.side is not None:
-                B, j = L.side
-                at = j - 1 + it[0]  # (the game lands it a step past the point level with the side lane: 59 for 68 moving 8)
-                # Where an item of the main lane (after its move this tick) is in the way, the side item
-                # goes in 64 behind it instead, and behind the next one if that is in the way too:
-                # Zenith Test's packed side-loads joined at the back of the main lane's queue every
-                # time (52 joins: nominal 172 with items at 47..175 landed at 239 = 175 + 64).
-                for q in B.items:
-                    if at - GAP < q[0] < at + GAP - 3:
-                        at = q[0] + GAP
-                # But never further back than the side lane's own width: up to 60 past the point (the
-                # side belt's lane runs 60 either side of it); beyond, it waits (a downstream lane at 68
-                # with the main lane's queue reaching 252 waited for 600 ticks).
-                if at <= j + 60 and at < B.length:
-                    it[0] = at
-                    it[4] = at
-                    B.items.append(it)
-                    B.items.sort()
-                else:
-                    it[0] = 0
+                if not side_item(L, it, now):
                     stay.append(it)
             else:
                 stay.append(it)
@@ -763,9 +948,18 @@ def main():
     ap.add_argument("--xinputs", action="store_true", help="the inputs are read too (as `sh`/`sl` do)")
     ap.add_argument("--xnoback", action="store_true", help="predict: an item crossed before the game did stays on its output")
     ap.add_argument("--xrecross", action="store_true", help="predict: an input an item was put back onto may cross again before the next read")
+    ap.add_argument("--walk", action="store_true", help="lines move by the game's walk from the front (a gap under 64 opens, "
+                    "one step of opening a line a tick; docs/BELT-DETERMINISM.md 1) instead of as blocks")
+    ap.add_argument("--side-rule", action="store_true", help="the side-load join as measured: 64 behind every main item ahead "
+                    "of the point or in the way, an item behind the landing place no obstacle")
+    ap.add_argument("--side-limit", action="store_true", help="a side item joins up to 63 past its point (off: 60)")
+    ap.add_argument("--split-reset", action="store_true", help="splitters start in the state the game gives one just built "
+                    "(right output, left input first), for a recording that starts there; off: their first turns from the game")
     ap.add_argument("--ticks", type=int, default=0, help="only the first N ticks")
     ap.add_argument("--near", type=int, default=38, help="an item within this (1/256) counts as drawn in place (0.15 tile)")
     a = ap.parse_args()
+    WALK[0], SIDE_RULE[0], SIDE_LIMIT[0] = a.walk, a.side_rule, a.side_limit
+    SPLIT_RESET[0] = a.split_reset
     SPLIT_WAKE[0] = a.split_wake
     WAKE_RULE[0] = a.wake_rule
     WAKE_PRIO[0] = a.wake_prio

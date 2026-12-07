@@ -8,6 +8,7 @@ extends Node3D
 const WorldMirror := preload("res://scripts/world/world.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const InterfaceState := preload("res://scripts/ui/interface_state.gd")
 const Switches := preload("res://scripts/switches.gd")
 
 ## Over the stop (about 2.2 tiles tall).
@@ -51,7 +52,7 @@ func _process(delta: float) -> void:
 	if _timer > 0.0:
 		return
 	_timer = REFRESH
-	if world == null or not enabled or not alt_mode:
+	if world == null or not enabled or not alt_mode or InterfaceState.hidden():
 		_show([])
 		return
 	var f: Vector2 = world.focus()

@@ -30,6 +30,10 @@ class ZenithFsrUpscaler : public RefCounted {
 	float sharpness = 0.575f; // Upscaler sharpness, 0 none .. 1 most (the setting as it is saved).
 	bool driver_version = false; // --fsr-driver-version=on: let AMD's driver supply a newer FSR than vendor/amd's.
 	bool debug_checking = false; // AMD's runtime checks the inputs and reports to the log (window test).
+	bool reactive = true; // Hand FSR the colour buffer's alpha as the reactive mask (Godot's FSR 2.2 does).
+	float reactive_max = 0.5f; // The reactive mask's ceiling: Godot's FSR 2.2 uses 0.9, FSR 3.1 reacts harder to the same mask (speckle at 0.9).
+	int experiment = 0;
+	bool auto_exposure = true; // AMD's own exposure reduction (FSR 3.1/4.1); off = fixed exposure 1, as Godot's FSR 2.2.
 	int barrier_mode = 0; // Enhanced barriers: 0 bridge through COMMON, 1 hand the layouts over as states.
 	// Godot's unwritten (-1, -1) motion vectors derived from depth and the camera first (motion_fill.h), as its own
 	// FSR 2.2 does; false (--upscaler-mv=raw) hands the velocity buffer over as it is (before alt/upscaler-fix).
@@ -75,6 +79,11 @@ public:
 	bool get_driver_version() const { return driver_version; }
 	void set_debug_checking(bool p_on) { debug_checking = p_on; }
 	bool get_debug_checking() const { return debug_checking; }
+	void set_reactive_max(float p_v) { reactive_max = p_v < 0.0f ? 0.0f : (p_v > 1.0f ? 1.0f : p_v); }
+	void set_reactive(bool p_on) { reactive = p_on; }
+	void set_experiment(int p_e) { experiment = p_e; }
+	void set_auto_exposure(bool p_on) { auto_exposure = p_on; }
+	bool get_auto_exposure() const { return auto_exposure; }
 	void set_barrier_mode(int p_mode) { barrier_mode = p_mode; }
 	int get_barrier_mode() const { return barrier_mode; }
 	void set_fill_motion_vectors(bool p_on) { fill_motion_vectors = p_on; }

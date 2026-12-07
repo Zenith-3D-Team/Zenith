@@ -54,7 +54,9 @@ between (M2: a plain run, a side-loaded one kept, pipes-to-ground over pipes, th
 a script's own create_entity{fast_replace, character} does to the run; `--only vehitems` vehicles (N2: Ctrl+click into a
 car, tank, spidertron, locomotive and cargo wagon and out of them; N3: the vehicle's `guns`, `gun` and `vammo` while
 driving, and a printed line on whether `shoot` fires the vehicle's gun; N4: `repair` on a car and a cargo wagon);
-`--only pipeend` the pipes and belts beside what the bridge's character mines (no event raised) sent again with
+`--only eprops` what Alt-mode and hover draw for inserters, splitters,
+undergrounds and pipes-to-ground as a join gets it (eprops' parts each under the datagram limit, all in, the arrows' vectors and reaches, a
+splitter's extra.spr; alt-broken); `--only pipeend` the pipes and belts beside what the bridge's character mines (no event raised) sent again with
 their new shapes: a run's ends, a corner, a T losing its branch, a cross an arm, pipes-to-ground, a pump and a tank
 going, belts straightened and curved, a pipe `die`d and one a robot takes, `/f3d-perf mined_neighbours off`; walls and
 heat pipes only their `del` (the client joins them).
@@ -75,7 +77,7 @@ server's mods: an echo there and back, `who` naming this client's character, the
 message over 4 KB, a bad channel dropped, a second client answered alone and its coming and going raised. Run it
 twice, the server restarted on the saved game in between (`/server-save`, then run-server.ps1 -Save), so the second
 run checks the mod's on_load path: the bridge's event ids made again on loading.
-`--only sprint` the Sprint add-on's Factorio mod (addons-src/sprint/mod/zenith-sprint, with the fixture mod above, both in
+`--only sprint` the Sprint add-on's Factorio mod (mod/zenith-sprint in the Zenith-Sprint clone, with the fixture mod above, both in
 the server's mods) played as the add-on would: on, held, off, the 90-tick time-out, a client dropping mid-sprint, another
 mod's change to the running speed surviving; then garbage `ext`, a stranger's port and an `ext` before the welcome.
 """
@@ -191,6 +193,7 @@ from live.player_and_ui import (  # noqa: E402
     check_pickup,
     check_research,
     check_triggers,
+    check_eprops,
     check_ui_parity,
     check_walk,
     eq_of,
@@ -239,7 +242,7 @@ def parse_args():
     parser.add_argument("--server-log", help="the server's factorio-current.log, for the barrier check (default: server/data's, "
                                              "when it is this server's)")
     parser.add_argument("--only", choices=["platforms", "planets", "space", "ride", "collectors", "ui", "input", "cliffs", "save", "gear", "planners", "circuits", "build", "buildrules", "info",
-                                           "alerts", "multi", "remnants", "machines", "logic", "vehicles", "hud", "turrets", "weapons", "enemies", "console", "remote", "walk", "pickup", "states", "repair", "mapinfo", "triggers", "minevehicles", "alt", "asplayer", "modgfx", "beltswitch", "barrier", "research", "join", "underclear", "vehitems", "pipeend", "pipevis", "link", "sprint", "steps", "enemysight", "enemysightfix", "invdiff", "infodiff", "infodiff", "craftdiff", "plannerdiff", "logidiff", "traindiff", "trainui", "combdiff", "circdiff", "resdiff"], help="run just these checks after the handshake")
+                                           "alerts", "multi", "remnants", "machines", "logic", "vehicles", "hud", "turrets", "weapons", "enemies", "console", "remote", "walk", "pickup", "states", "repair", "mapinfo", "triggers", "minevehicles", "alt", "asplayer", "modgfx", "beltswitch", "barrier", "research", "join", "underclear", "vehitems", "pipeend", "pipevis", "link", "sprint", "steps", "enemysight", "enemysightfix", "invdiff", "infodiff", "infodiff", "craftdiff", "plannerdiff", "logidiff", "traindiff", "trainui", "combdiff", "circdiff", "resdiff", "eprops"], help="run just these checks after the handshake")
     parser.add_argument("--binary", action="store_true", help="every hello asks for binary frames (bin): the checks read "
                         "them as the client does (protocol.py), and the end says how many datagrams came binary")
     args = parser.parse_args()
@@ -326,6 +329,7 @@ def main():
         "enemysight": check_enemy_sight,
         "enemysightfix": lambda cl, h: check_enemy_sight(cl, h, nest_only=True),
         "ui": check_ui_parity,
+        "eprops": check_eprops,
         "input": check_input,
         "planners": check_planners,
         "circuits": check_circuits,

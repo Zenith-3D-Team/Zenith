@@ -46,7 +46,36 @@ tick(2)
 msgs = take()
 check([m["s"] for m in of_type(msgs, "ui_sfx")] == ["cannot-build"],
       f"#20: paste_settings to missing target emits cannot-build ui_sfx: {of_type(msgs, 'ui_sfx')}")
-for e in (ins_src, ins_dst, fins_src, sp_src, sp_dst, sp_blk):
+# QOL-GAPS E1: the special pastes. A pair of different types goes to copy_settings and the engine
+# decides: an assembler onto an inserter gives "enable when the product < N".
+sp_asm = spawn("assembling-machine-1", pp.x + 20.5, pp.y + 10.5, force="player")
+sp_asm.set_recipe("iron-gear-wheel")
+sp_ins = spawn("inserter", pp.x + 22.5, pp.y + 8.5, force="player")
+sp_ins2 = spawn("inserter", pp.x + 23.5, pp.y + 8.5, force="player")
+sp_from_asm = [sp_asm.unit_number, eid_of(sp_asm.name), fixed(pp.x + 20.5), fixed(pp.y + 10.5)]
+send({"t": "paste_settings", "f": sp_from_asm, **target_of(sp_ins)})
+tick(2)
+msgs = take()
+sp_cb = sp_ins.get_control_behavior()
+check(sp_cb is not None and sp_cb.connect_to_logistic_network is True and sp_cb.logistic_condition.first_signal.name == "iron-gear-wheel"
+      and "entity-settings-pasted" in [m["s"] for m in of_type(msgs, "ui_sfx")],
+      f"E1: assembler -> inserter goes to copy_settings (enable when iron-gear-wheel < N): {of_type(msgs, 'ui_sfx')} {of_type(msgs, 'msg')}")
+# A pair the engine pastes nothing for: Factorio's refusal, no change.
+send({"t": "paste_settings", "f": [ins_src.unit_number, eid_of(ins_src.name), fixed(pp.x + 2.5), fixed(pp.y + 0.5)], **target_of(sp_asm)})
+tick(2)
+msgs = take()
+check(sp_asm.get_recipe() and sp_asm.get_recipe()[0].name == "iron-gear-wheel" and "cannot-build" in [m["s"] for m in of_type(msgs, "ui_sfx")]
+      and any(m["text"] == "Can't paste those settings here" for m in of_type(msgs, "msg")),
+      f"E1: inserter -> assembler, which the engine doesn't paste, says it can't: {of_type(msgs, 'ui_sfx')} {of_type(msgs, 'msg')}")
+# /f3d-perf paste_any_type off: the old strict list refuses before copy_settings.
+g.storage.f3d_perf = lua.table_from({"paste_any_type": False})
+send({"t": "paste_settings", "f": sp_from_asm, **target_of(sp_ins2)})
+tick(2)
+msgs = take()
+check(sp_ins2.get_control_behavior() is None and any(m["text"] == "Can't paste those settings here" for m in of_type(msgs, "msg")),
+      f"E1: paste_any_type off refuses assembler -> inserter as before: {of_type(msgs, 'msg')}")
+g.storage.f3d_perf = None
+for e in (ins_src, ins_dst, fins_src, sp_src, sp_dst, sp_blk, sp_asm, sp_ins, sp_ins2):
     e.destroy()
 tick(2)
 take()

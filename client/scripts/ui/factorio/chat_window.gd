@@ -4,7 +4,7 @@ extends VBoxContainer
 ## input line (/ starts it with a slash), Enter sends, Esc closes. A line starting with / is a
 ## console command, run wherever it can be (console_commands.gd: here, by the bridge, over RCON,
 ## or in Factorio itself), and its answer is shown. Up and Down go back through what was typed,
-## Tab completes a command's name, as in Factorio's console.
+## Tab completes a command's name or a player's, as in Factorio's console.
 ## While open, the whole history shows and the keys go to the line, not the character.
 ##
 ## Lines look like Factorio's: the player's name in their chat colour, rich text (rich_text.gd:
@@ -18,6 +18,7 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const Commands := preload("res://scripts/ui/factorio/console_commands.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## A [gps=…] link was clicked, or a line with one arrived (`clicked` false): position in tiles.
 signal gps(at: Vector2, surface: String, clicked: bool)
@@ -27,6 +28,8 @@ const SHOW_SECONDS := 10.0
 const FADE_SECONDS := 1.5
 const MAX_SHOWN := 12
 const MAX_HISTORY := 100
+## H5: Tab completes players' names too; `--chat-names=off`: only commands' names, as before.
+static var complete_names := Switches.on("--chat-names")
 
 var model
 ## Runs the / lines (factorio_ui.gd gives it RCON and the windows).
@@ -101,6 +104,14 @@ func open(with_slash := false) -> void:
 	_refresh()
 
 
+## Puts text into the line where the caret is (place-in-chat's gps tag), opening it if needed.
+func insert(text: String) -> void:
+	if not is_open():
+		open()
+	_input.insert_text_at_caret(text)
+	_input.grab_focus.call_deferred()
+
+
 func close() -> void:
 	_input.visible = false
 	_input.release_focus()
@@ -136,13 +147,28 @@ func browse(step: int) -> void:
 	_input.caret_column = _input.text.length()
 
 
-## Tab: completes the command's name, or lists the choices.
+## Tab: completes the command's name, or a player's name (H5), or lists the choices.
 func complete() -> void:
 	var got: Array = Commands.complete(_input.text)
+	var names := false
+	if complete_names and str(got[0]) == _input.text and (got[1] as Array).is_empty():
+		got = Commands.complete_name(_input.text, player_names())
+		names = true
 	_input.text = str(got[0])
 	_input.caret_column = _input.text.length()
 	if not (got[1] as Array).is_empty():
-		_say_local("/" + " /".join(PackedStringArray(got[1])))
+		_say_local(", ".join(PackedStringArray(got[1])) if names else "/" + " /".join(PackedStringArray(got[1])))
+
+
+## The game's players' names (the bridge's `pl`), for Tab.
+func player_names() -> Array:
+	var out: Array = []
+	var list = model.get("players") if model != null else null
+	if list is Array:
+		for p in list:
+			if p is Dictionary and str(p.get("name", "")) != "":
+				out.append(str(p["name"]))
+	return out
 
 
 ## /clear: the console starts empty again.

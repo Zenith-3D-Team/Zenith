@@ -9,11 +9,14 @@
 #include "biter_ragdoll_native.h"
 #include "movers_native.h"
 #include "decor_native.h"
+#include "far_gather_native.h"
+#include "ground_blocks_native.h"
 #include "chunk_build_native.h"
 #include "inserter_arms_native.h"
 #include "inserter_ingest_native.h"
 #include "inserter_pose_native.h"
 #include "inserter_swing_native.h"
+#include "job_pool_native.h"
 #include "lod_mesher_native.h"
 #include "terrain_field_native.h"
 #include "texture_compress_native.h"
@@ -43,12 +46,16 @@ static void initialize_belt_sim(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(MoversNative);
 	GDREGISTER_CLASS(UdpSocketNative);
 	GDREGISTER_CLASS(DecorNative);
+	GDREGISTER_CLASS(FarGatherNative);
 	GDREGISTER_CLASS(WireDecodeNative);
 	GDREGISTER_CLASS(ChunkBuildNative);
+	GDREGISTER_CLASS(ChunkWalkNative);
 	GDREGISTER_CLASS(InserterArmsNative);
 	GDREGISTER_CLASS(InserterSwingNative);
 	GDREGISTER_CLASS(InserterPoseNative);
+	GDREGISTER_CLASS(GroundBlocksNative);
 	GDREGISTER_CLASS(InserterIngestNative);
+	GDREGISTER_CLASS(JobPoolNative);
 	GDREGISTER_CLASS(LodMesherNative);
 	GDREGISTER_CLASS(TerrainFieldNative);
 	GDREGISTER_CLASS(TextureCompressNative);

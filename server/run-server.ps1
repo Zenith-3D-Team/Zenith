@@ -12,7 +12,11 @@ param(
   [int]$GamePort = 34197,
   [int]$RconPort = 34198,
   # The map seed when a new map is created (0: Factorio picks one).
-  [long]$Seed = 0
+  [long]$Seed = 0,
+  # Keep a copy of the bridge found in data\mods (one put there on purpose) instead of moving it aside.
+  [switch]$KeepModCopy,
+  # Link the mod into data\mods and stop (tests: no Factorio needed).
+  [switch]$LinkOnly
 )
 $ErrorActionPreference = "Stop"
 
@@ -21,6 +25,33 @@ $repo = Split-Path $here -Parent
 if ($Save -eq "") { $Save = Join-Path $here "saves\world.zip" }
 $data = Join-Path $here "data"
 $mods = Join-Path $data "mods"
+
+# Link the mod from the repo (a junction needs no admin rights), so edits apply on restart.
+# Made again each run, as run-headless.sh and the menu do: an old link may point to a checkout
+# moved or deleted since (Test-Path is true even for a broken junction). rmdir without /s only
+# removes a link or an empty folder. A real folder left there (a copy, as test tools made before)
+# is the bridge this server would run from then on, whatever the checkout has (alt-broken: the
+# owner's server ran an old bridge without eprops in parts, so Alt-mode lost its arrows and
+# underground reaches): it is moved to data\mods-replaced (nothing deleted) and the link made,
+# unless -KeepModCopy.
+New-Item -ItemType Directory -Force -Path $mods | Out-Null
+$link = Join-Path $mods "factorio-3d-bridge"
+if (Test-Path $link) { cmd /c "rmdir `"$link`" 2>nul" | Out-Null }
+if ((Test-Path $link) -and $KeepModCopy) {
+  Write-Host "Keeping the bridge copy in $link (-KeepModCopy): this server runs it, not $repo\mod"
+} elseif (Test-Path $link) {
+  $aside = Join-Path $data "mods-replaced"
+  New-Item -ItemType Directory -Force -Path $aside | Out-Null
+  $n = 1
+  while (Test-Path (Join-Path $aside "factorio-3d-bridge-$n")) { $n++ }
+  $to = Join-Path $aside "factorio-3d-bridge-$n"
+  Move-Item -LiteralPath $link -Destination $to
+  Write-Host "The server's mods folder had a copy of the bridge, not a link to $repo\mod: moved it to $to (-KeepModCopy keeps one)"
+}
+if (-not (Test-Path $link)) {
+  New-Item -ItemType Junction -Path $link -Target (Join-Path $repo "mod\factorio-3d-bridge") | Out-Null
+}
+if ($LinkOnly) { return }
 
 # Look in every Steam library, then the standalone installer's default folder.
 if ($Factorio -eq "") {
@@ -53,16 +84,6 @@ $readData = (Resolve-Path (Join-Path (Split-Path $Factorio -Parent) "..\..\data"
 read-data=$readData
 write-data=$data
 "@ | Set-Content -Encoding ASCII (Join-Path $data "config.ini")
-
-# Link the mod from the repo (a junction needs no admin rights), so edits apply on restart.
-# Made again each run, as run-headless.sh and the menu do: an old link may point to a checkout
-# moved or deleted since (Test-Path is true even for a broken junction). rmdir without /s only
-# removes a link or an empty folder, never a mod copied there by hand.
-$link = Join-Path $mods "factorio-3d-bridge"
-if (Test-Path $link) { cmd /c "rmdir `"$link`" 2>nul" | Out-Null }
-if (-not (Test-Path $link)) {
-  New-Item -ItemType Junction -Path $link -Target (Join-Path $repo "mod\factorio-3d-bridge") | Out-Null
-}
 
 # RCON lets tools/rcon.py send console commands; the password stays in the untracked data folder.
 $passwordFile = Join-Path $data "rcon-password.txt"

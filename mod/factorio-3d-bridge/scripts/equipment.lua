@@ -190,7 +190,7 @@ local function grid_for(cmd)
       return nil
     end
     if puppet.vehicle(c) ~= v and not puppet.can_reach(c, v) then
-      puppet.message("Out of reach")
+      puppet.refuse("Out of reach")
       return nil
     end
     return c, M.grid_of(v), v
@@ -216,7 +216,7 @@ end
 function M.put(cmd)
   local c, g = grid_for(cmd)
   if not g then
-    return puppet.message("No equipment grid")
+    return puppet.refuse_any("No equipment grid")
   end
   local main = c.get_main_inventory()
   local fi = math.floor(tonumber(cmd.fi) or 0)
@@ -226,14 +226,14 @@ function M.put(cmd)
   local stack = main[fi]
   local eq = get(stack.prototype, "place_as_equipment_result")
   if not eq then
-    return puppet.message("That isn't equipment")
+    return puppet.refuse_any("That isn't equipment")
   end
   local q = get(stack, "quality")
   local spec = { name = eq.name, quality = q and q.name or "normal" }
   spec.position = position_of(cmd, "x", "y")
   local ok, placed = pcall(g.put, spec)
   if not (ok and placed) then
-    return puppet.message("No room for that in the grid")
+    return puppet.refuse_any("No room for that in the grid")
   end
   if stack.count > 1 then
     stack.count = stack.count - 1
@@ -258,7 +258,7 @@ function M.take(cmd)
   end
   local ok, item = pcall(g.take, { equipment = eq })
   if not (ok and item) then
-    return puppet.message("Can't take that out")
+    return puppet.refuse_any("Can't take that out")
   end
   local stack = { name = item.name, count = item.count or 1, quality = item.quality or "normal" }
   local main = c.get_main_inventory()
@@ -296,7 +296,7 @@ function M.move(cmd)
     ok, moved = pcall(g.move, eq, to)
   end
   if not (ok and moved) then
-    puppet.message("Can't put that there")
+    puppet.refuse_any("Can't put that there")
   end
   changed()
 end

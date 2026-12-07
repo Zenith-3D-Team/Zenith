@@ -32,8 +32,10 @@ extends CanvasLayer
 ##     (Settings.dev_tools()): a public download says so and quits with exit code 3
 
 const ExitGuard := preload("res://scripts/menu/exit_guard.gd")
+const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
+const UiSounds := preload("res://scripts/ui/factorio/ui_sounds.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const SettingsWindow := preload("res://scripts/menu/settings_window.gd")
 const Saves := preload("res://scripts/menu/saves.gd")
@@ -43,6 +45,7 @@ const UpdateCheck := preload("res://scripts/menu/update_check.gd")
 const Switches := preload("res://scripts/switches.gd")
 const ServerLauncher := preload("res://scripts/menu/server_launcher.gd")
 const MenuBackground := preload("res://scripts/menu/menu_background.gd")
+const MenuWarmup := preload("res://scripts/menu/menu_warmup.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const ColorFilter := preload("res://scripts/menu/color_filter.gd")
 const MapGen := preload("res://scripts/menu/map_gen.gd")
@@ -52,6 +55,8 @@ const ModChoices := preload("res://scripts/menu/mod_choices.gd")
 const AddonsWindow := preload("res://scripts/menu/addons_window.gd")
 const ModelPacksWindow := preload("res://scripts/menu/model_packs_window.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
+const Looks := preload("res://scripts/world/looks.gd")
+const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const BackdropRecorder := preload("res://scripts/menu/backdrop_recorder.gd")
 const BackdropList := preload("res://scripts/menu/backdrop_list.gd")
 const BACKDROP_TIP := "What the main menu shows behind it: Zenith's own factory, or one of the views you recorded in your games"
@@ -78,6 +83,7 @@ const READY_GRACE_MSEC := 6000
 ## models' pipelines compiled (world.gd join_left, pipeline_warm.gd): a first draw of a model froze
 ## a frame for 0.2-0.9 s in play. At most this long after "ready"; `--join-warm=off` skips it.
 const WARM_GRACE_MSEC := 25000
+const LOOK_SWAP_GRACE_MSEC := 20000
 
 enum State { MENU, BUSY, CONNECTING, PLAYING }
 
@@ -99,8 +105,11 @@ var _update_check: Node  # update_check.gd, made once the menu opens
 var _update_button: Button
 var _update_popup: Control
 var _background: Node3D = null
+var _menu_warm: Node3D = null  # menu_warmup.gd: the dark menu after the boot screen's Skip
 var _sfx: Node = null
 var _progress: Dictionary = {}  # "root", "label", "bar", "cancel" while a progress window shows
+var _look_swap: Dictionary = {}
+var _look_swap_token := 0
 var _esc_menu: Control = null
 ## A backdrop recording from the Esc menu is under way (backdrop_recorder.gd).
 var _recording_backdrop := false
@@ -143,6 +152,7 @@ func _ready() -> void:
 	GameSwap.write_launch_info()
 	layer = 20
 	name = "FrontEnd"
+	UiSounds.install(self)  # the menus' clicks by Factorio's styles (--ui-clicks)
 	launcher.name = "ServerLauncher"
 	add_child(launcher)
 	launcher.progress.connect(_on_launch_progress)
@@ -221,6 +231,7 @@ func open_menu() -> void:
 		_create_and_launch.call_deferred(parts[0], map_settings, parts[2] if parts.size() > 2 else "")
 	if Settings.has_arg("--perf-test") and not Settings.dev_tools():
 		printerr("--perf-test is in Zenith's development builds only; this is a public download")
+		QuitTrace.note("--perf-test refused in a public build")
 		get_tree().quit.call_deferred(PERF_NOT_IN_BUILD)
 	elif Settings.has_arg("--perf-test"):
 		var perf_mode := Settings.arg_value("--perf-test=").to_lower()
@@ -246,7 +257,7 @@ func open_direct(address: String) -> void:
 ## Something of the menus is over the game (the game menu, a dialog, the settings, connecting):
 ## add-ons leave the keys and the mouse alone meanwhile (scripts/addons/addon_host.gd).
 func covers_game() -> bool:
-	return state != State.PLAYING or _esc_menu != null or _settings != null or not _overlays.is_empty()
+	return state != State.PLAYING or _esc_menu != null or _settings != null or not _overlays.is_empty() or not _progress.is_empty()
 
 
 func _process(delta: float) -> void:
@@ -300,6 +311,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if key == null or not key.pressed or key.echo or key.physical_keycode != KEY_ESCAPE:
 		return
+	if not _look_swap.is_empty():
+		if not bool(_look_swap.get("cancelling", false)):
+			_cancel_look_swap()
+		get_viewport().set_input_as_handled()
+		return
 	if _settings != null:
 		return  # the settings window handles its own Esc (a key being rebound, or close)
 	if _perf != null:
@@ -320,6 +336,7 @@ func _unhandled_input(event: InputEvent) -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		QuitTrace.note("window close request (WM_CLOSE_REQUEST: the user, Windows or the window manager closed the window)")
 		_quit(true)
 	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT and bool(Settings.get_value("graphics", "minimize_on_focus_loss")) 			and not AddonRequests.keeps_drawing():  # an add-on recording: a minimised window draws nothing
 		# Factorio's "Minimize on focus loss", for full screen only (a window can just stay behind).
@@ -358,6 +375,19 @@ func _clear_overlays() -> void:
 
 
 func _show_background(on: bool) -> void:
+	# After the boot screen's Skip: a dark menu while the warm-up finishes (--skip-menu=dark), the
+	# live backdrop once it has (_on_menu_warmed); a game starting stops it (the next visit resumes).
+	if on and _background == null and main != null and MenuWarmup.pending() \
+			and MenuWarmup.menu_mode(Switches.args()) == "dark":
+		if _menu_warm == null or not is_instance_valid(_menu_warm):
+			_menu_warm = MenuWarmup.new()
+			_menu_warm.warmed.connect(_on_menu_warmed)
+			main.add_child(_menu_warm)
+		return
+	if not on and _menu_warm != null:
+		if is_instance_valid(_menu_warm):
+			_menu_warm.stop()
+		_menu_warm = null
 	if on and _background == null and main != null:
 		_background = MenuBackground.new()
 		_background.name = "MenuBackground"
@@ -369,6 +399,13 @@ func _show_background(on: bool) -> void:
 		_background.queue_free()
 		_background = null
 		_sfx = null
+
+
+## The menu's warm-up finished: the live backdrop under its fading fill (the warm-up node frees itself
+## after the fade; a game starting meanwhile drops it at once, `_show_background(false)`).
+func _on_menu_warmed() -> void:
+	if state != State.PLAYING:
+		_show_background(true)
 
 
 ## The menu's background made again: the backdrop chosen, or the models changed (a swapped model
@@ -462,7 +499,9 @@ func _show_main_menu(sub := "") -> void:
 				add.call("Performance test", _show_perf_test, PERF_TIP)
 			add.call("Report a bug", _report_bug, BUG_TIP)
 			add.call("About", _show_about)
-			add.call("Exit", func() -> void: _quit(true))
+			add.call("Exit", func() -> void:
+				QuitTrace.note("main menu Exit")
+				_quit(true))
 
 	var version := Label.new()
 	version.theme_type_variation = "FVersionLabel"
@@ -1389,6 +1428,7 @@ func _show_settings_page(tab: String, list: Control, close_all: Callable) -> voi
 	window.start_tab = tab
 	window.page_mode = true
 	window.addons = main.get("addons") if main != null else null
+	window.on_look_selected = func(look_id: String) -> void: begin_look_swap(look_id, o, window)
 	if state == State.PLAYING and session == "launched":
 		window.rcon = launcher.rcon
 	MenuKit.overlay_center(o).add_child(window)
@@ -1600,11 +1640,13 @@ func _start_perf_test(mode_id: String, quit_after := false) -> void:
 	state = State.MENU
 	print("perf test: " + ("results in %s" % outcome["file"] if bool(outcome["ok"]) else "stopped: %s" % str(outcome["error"]).replace("\n", " | ")))
 	if quit_after:
+		QuitTrace.note("--perf-test quit-after, exit code %d" % int(outcome["exit_code"]))
 		Bridge.disconnect_from()
 		ExitGuard.arm()
 		get_tree().quit(int(outcome["exit_code"]))
 		return
 	if quit_asked:
+		QuitTrace.note("quit asked during a perf test")
 		_quit(true)
 		return
 	_show_background(true)
@@ -1724,6 +1766,208 @@ func _hide_progress() -> void:
 
 func _on_launch_progress(text: String, fraction: float) -> void:
 	_set_progress(text, fraction)
+
+
+# --- staged look swap ------------------------------------------------------------------------
+
+func _poll_look_models() -> void:
+	if ModelLibrary.polled_frame < Engine.get_process_frames() - 1:
+		ModelLibrary.poll()
+
+
+func _restore_look_settings_ui(settings_page: Control, settings_win: Control) -> void:
+	if is_instance_valid(settings_page):
+		settings_page.visible = true
+	if is_instance_valid(settings_win) and settings_win.has_method("refresh_current_tab"):
+		settings_win.call("refresh_current_tab")
+	if main != null and state == State.PLAYING and not covers_game():
+		main.set_game_input(true)
+
+
+func _finish_look_swap(settings_page: Control, settings_win: Control) -> void:
+	if main != null and main.has_method("set_joining"):
+		main.set_joining(false)
+	_set_progress("Done", 1.0)
+	_hide_progress()
+	_look_swap = {}
+	_restore_look_settings_ui(settings_page, settings_win)
+
+
+## Switches `graphics/look` across frame-yielding stages with a cancellable Factorio progress window.
+func begin_look_swap(target_look: String, settings_page: Control = null, settings_win: Control = null) -> void:
+	if not _look_swap.is_empty():
+		return
+	var prev_look := str(Settings.get_value("graphics", "look"))
+	if target_look == prev_look:
+		return
+	var prev_order: Array = ModelPacks.saved_order().duplicate()
+	var prev_off: Array = ModelPacks.saved_off().duplicate()
+	var prev_look_pack_ids: Array[String] = []
+	for pid in ModelPacks.look_pack_ids:
+		prev_look_pack_ids.append(pid)
+	_look_swap_token += 1
+	var token := _look_swap_token
+	_look_swap = {
+		"token": token,
+		"prev_look": prev_look,
+		"target_look": target_look,
+		"prev_order": prev_order,
+		"prev_off": prev_off,
+		"prev_look_pack_ids": prev_look_pack_ids,
+		"settings_page": settings_page,
+		"settings_win": settings_win,
+		"packs_changed": false,
+		"cancelling": false,
+	}
+	if is_instance_valid(settings_page):
+		settings_page.visible = false
+	if main != null:
+		main.set_game_input(false)
+	var target_name := Looks.display_name(target_look)
+	_show_progress("Switching look: " + target_name, "Preparing look…", 0.05, false, _cancel_look_swap)
+	if not is_inside_tree():
+		return
+	await get_tree().process_frame
+	if not is_inside_tree() or _look_swap_token != token:
+		return
+
+	# Stage 1: lighting, environment, shaders, UI skin (deferring synchronous pack reload).
+	_set_progress("Applying lighting & shaders…", 0.15)
+	await get_tree().process_frame
+	if not is_inside_tree() or _look_swap_token != token:
+		return
+	if main != null:
+		main.defer_look_pack_sync = true
+	Settings.set_value("graphics", "look", target_look)
+	if main != null:
+		main.defer_look_pack_sync = false
+	await get_tree().process_frame
+	if not is_inside_tree() or _look_swap_token != token:
+		return
+
+	# Stage 2: let active model jobs finish without stalling, then switch paired model packs.
+	_set_progress("Switching model packs…", 0.25)
+	await get_tree().process_frame
+	if not is_inside_tree() or _look_swap_token != token:
+		return
+	var drain_t0 := Time.get_ticks_msec()
+	while ModelLibrary.pending_count() > 0 and Time.get_ticks_msec() - drain_t0 < 1500:
+		_poll_look_models()
+		await get_tree().process_frame
+		if not is_inside_tree() or _look_swap_token != token:
+			return
+	var packs_changed: bool = main.apply_look_packs_for(target_look) if main != null and main.has_method("apply_look_packs_for") \
+		else ModelLibrary.sync_look_packs(target_look, Looks.look_pack_map(), Looks.known_look_packs())
+	if _look_swap_token != token:
+		return
+	_look_swap["packs_changed"] = packs_changed
+	var pack_t0 := Time.get_ticks_msec()
+	while not ModelPacks.is_ready() and Time.get_ticks_msec() - pack_t0 < LOOK_SWAP_GRACE_MSEC:
+		_poll_look_models()
+		var pack_frac := 0.30 + 0.20 * clampf(float(Time.get_ticks_msec() - pack_t0) / 4000.0, 0.0, 1.0)
+		_set_progress("Preparing model packs…", pack_frac)
+		await get_tree().process_frame
+		if not is_inside_tree() or _look_swap_token != token:
+			return
+
+	# Stage 3: in-game chunk, model, terrain & decorative rebuilds.
+	if main != null and main.get("world") != null:
+		if main.has_method("set_joining"):
+			main.set_joining(true)
+		_set_progress("Rebuilding world…", 0.50)
+		for _i in 2:
+			await get_tree().process_frame
+			if not is_inside_tree() or _look_swap_token != token:
+				return
+		var peak := 1
+		var started := Time.get_ticks_msec()
+		var zero_frames := 0
+		while Time.get_ticks_msec() - started < LOOK_SWAP_GRACE_MSEC:
+			_poll_look_models()
+			var st: Dictionary = main.look_swap_status() if main.has_method("look_swap_status") else {}
+			var total := int(st.get("total", 0))
+			if total == 0:
+				zero_frames += 1
+				if zero_frames >= 2:
+					break
+			else:
+				zero_frames = 0
+				peak = maxi(peak, total)
+				var msg := "Compiling shaders…"
+				if not bool(st.get("packs_ready", true)):
+					msg = "Preparing model packs…"
+				elif int(st.get("models", 0)) > 0:
+					msg = "Loading models… (%d left)" % int(st["models"])
+				elif int(st.get("terrain", 0)) > 0:
+					msg = "Rebuilding terrain… (%d left)" % int(st["terrain"])
+				elif int(st.get("chunks", 0)) > 0:
+					msg = "Rebuilding world… (%d chunks left)" % int(st["chunks"])
+				elif int(st.get("decoratives", 0)) > 0:
+					msg = "Rebuilding decoratives… (%d left)" % int(st["decoratives"])
+				var frac := 0.50 + 0.48 * clampf(1.0 - float(total) / float(peak), 0.0, 1.0)
+				_set_progress(msg, frac)
+			await get_tree().process_frame
+			if not is_inside_tree() or _look_swap_token != token:
+				return
+
+	_finish_look_swap(settings_page, settings_win)
+
+
+func _cancel_look_swap() -> void:
+	if _look_swap.is_empty() or bool(_look_swap.get("cancelling", false)):
+		return
+	_look_swap["cancelling"] = true
+	_look_swap_token += 1
+	var prev_look := str(_look_swap.get("prev_look", "factorio"))
+	var prev_order_v: Variant = _look_swap.get("prev_order", [])
+	var prev_order: Array = prev_order_v if prev_order_v is Array else []
+	var prev_off_v: Variant = _look_swap.get("prev_off", [])
+	var prev_off: Array = prev_off_v if prev_off_v is Array else []
+	var prev_ids_v: Variant = _look_swap.get("prev_look_pack_ids", [])
+	var prev_ids: Array[String] = []
+	if prev_ids_v is Array:
+		for pid in (prev_ids_v as Array):
+			prev_ids.append(str(pid))
+	var packs_changed := bool(_look_swap.get("packs_changed", false))
+	var settings_page := _look_swap.get("settings_page", null) as Control
+	var settings_win := _look_swap.get("settings_win", null) as Control
+
+	if _progress.has("cancel") and is_instance_valid(_progress["cancel"]):
+		(_progress["cancel"] as Button).disabled = true
+	if _progress.has("label") and is_instance_valid(_progress["label"]):
+		(_progress["label"] as Label).text = "Cancelling — restoring %s…" % Looks.display_name(prev_look)
+	if not is_inside_tree():
+		_finish_look_swap(settings_page, settings_win)
+		return
+	await get_tree().process_frame
+	if not is_inside_tree():
+		return
+
+	if main != null:
+		main.defer_look_pack_sync = true
+	Settings.set_value("graphics", "look", prev_look)
+	if main != null:
+		main.defer_look_pack_sync = false
+	await get_tree().process_frame
+	if not is_inside_tree():
+		return
+
+	if packs_changed:
+		if main != null and main.has_method("restore_look_packs"):
+			main.restore_look_packs(prev_order, prev_off, prev_ids)
+		else:
+			Settings.set_value("model_packs", "order", prev_order.duplicate())
+			Settings.set_value("model_packs", "off", prev_off.duplicate())
+			ModelPacks.set_look_pack_ids(prev_ids)
+			ModelLibrary.apply_packs()
+		var t0 := Time.get_ticks_msec()
+		while not ModelPacks.is_ready() and Time.get_ticks_msec() - t0 < 5000:
+			_poll_look_models()
+			await get_tree().process_frame
+			if not is_inside_tree():
+				return
+
+	_finish_look_swap(settings_page, settings_win)
 
 
 # --- launching and connecting ----------------------------------------------------------------
@@ -1940,6 +2184,7 @@ func _exit_to_menu(save: bool) -> void:
 	await _leave_game(save)
 	if _quit_after_exit:
 		print("menu: --menu-quit-after-exit")
+		QuitTrace.note("--menu-quit-after-exit")
 		_quit(false)
 
 
@@ -2209,6 +2454,7 @@ func _ask_exit_to_menu() -> void:
 
 
 func _ask_quit() -> void:
+	QuitTrace.note("in-game Quit game")
 	if session != "launched":
 		_quit(false)
 		return

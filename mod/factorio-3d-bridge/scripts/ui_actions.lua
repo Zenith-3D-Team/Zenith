@@ -18,6 +18,7 @@ local map = require("scripts.map")
 local history = require("scripts.history")
 local alt_mode = require("scripts.alt_mode")
 local inventory = require("scripts.inventory")
+local ground_items = require("scripts.ground_items")
 local mining_sounds = require("scripts.mining_sounds")
 local belt_sim = require("scripts.belt_sim")
 local inserters = require("scripts.inserters")
@@ -64,7 +65,7 @@ local function target(c, cmd)
     return nil
   end
   if e.force ~= c.force then
-    puppet.message("That belongs to another force")
+    puppet.refuse_any("That belongs to another force")
     return nil
   end
   return e
@@ -77,7 +78,7 @@ end
 
 local LANE_KEYS = 8 -- belt_sim.lua's: unit number * 8 + line index
 
-local function belt_lanes_changed(belts)
+local function belt_lanes_changed(belts, now)
   if not perf.on("put_lanes") then
     return
   end
@@ -91,7 +92,12 @@ local function belt_lanes_changed(belts)
     end
   end
   if #keys > 0 then
-    belt_sim.resend({ l = keys })
+    if now and perf.on("drop_read_now") then
+      -- (drop_read_now) A Z drop's belt: read in the next update, ahead of the lanes already asked for.
+      belt_sim.resend_now(keys)
+    else
+      belt_sim.resend({ l = keys })
+    end
   end
 end
 
@@ -128,10 +134,10 @@ function M.drop(cmd)
   end
   local main = c.get_main_inventory()
   if not main or main.get_item_count(item) == 0 then
-    return puppet.message("You have no " .. item)
+    return puppet.refuse_any("You have no " .. item)
   end
   if distance(c.position, at) > c.drop_item_distance + 0.5 then
-    return puppet.message("Out of reach")
+    return puppet.refuse("Out of reach")
   end
   local hs = math.floor(tonumber(cmd.hs) or 0)
   local quality = puppet.held_quality(main, hs, item) or "normal"
@@ -152,7 +158,7 @@ function M.drop(cmd)
         puppet.send_inventory_now()
         if registry.BELT_SET[e.type] then
           dropped_on_belt(e, at)
-          belt_lanes_changed({ e })
+          belt_lanes_changed({ e }, true)
         end
         return
       end
@@ -160,6 +166,8 @@ function M.drop(cmd)
   end
   remove_held(main, hs, item, 1, quality)
   c.surface.spill_item_stack({ position = at, stack = stack, allow_belts = true, max_radius = 0, use_start_position_on_failure = true })
+  inventory.mark_dirty()
+  ground_items.mark_dirty()
   puppet.send_inventory_now()
   local types = registry.belt_types()
   if #types > 0 then
@@ -167,7 +175,7 @@ function M.drop(cmd)
     if belts[1] then
       dropped_on_belt(belts[1], at)
     end
-    belt_lanes_changed(belts)
+    belt_lanes_changed(belts, true)
   end
 end
 
@@ -178,7 +186,7 @@ function M.on_dropped_into(event)
   local e = event.entity
   if e and e.valid and registry.BELT_SET[e.type] and perf.on("drop_put") then
     belt_sim.wake_unit(e.unit_number)
-    belt_lanes_changed({ e })
+    belt_lanes_changed({ e }, true)
   end
 end
 
@@ -268,7 +276,7 @@ local function belt_transfer(c, e, main, item, n, quality, hs)
       end
     end
     if moved == 0 then
-      return puppet.message("No room on the belt")
+      return puppet.refuse_any("No room on the belt")
     end
     remove_held(main, hs, item, moved, quality)
     return
@@ -287,7 +295,7 @@ local function belt_transfer(c, e, main, item, n, quality, hs)
     end
   end
   if moved == 0 then
-    puppet.message("Nothing to take")
+    puppet.refuse_any("Nothing to take")
   end
 end
 
@@ -303,7 +311,7 @@ function M.fast(cmd)
     return
   end
   if not puppet.can_reach(c, e) then
-    return puppet.message("Out of reach")
+    return puppet.refuse("Out of reach")
   end
   local half = cmd.half == 1
   local main = c.get_main_inventory()
@@ -322,7 +330,7 @@ function M.fast(cmd)
       n = math.min(main.get_item_count({ name = item, quality = quality }), tonumber(cmd.n) or stack_size(item))
       n = half and math.ceil(n / 2) or n
       if n <= 0 then
-        return puppet.message("You have no " .. item)
+        return puppet.refuse_any("You have no " .. item)
       end
     else
       n = half and 1 or 0
@@ -343,11 +351,11 @@ function M.fast(cmd)
       n = math.ceil(n / 2)
     end
     if n <= 0 then
-      return puppet.message("You have no " .. item)
+      return puppet.refuse_any("You have no " .. item)
     end
     local ok, inserted = pcall(function() return e.insert({ name = item, count = n, quality = quality }) end)
     if not ok or inserted == 0 then
-      return puppet.message("Can't put " .. item .. " in there")
+      return puppet.refuse_any("Can't put " .. item .. " in there")
     end
     remove_held(main, hs, item, inserted, quality)
   else
@@ -393,7 +401,7 @@ function M.fast(cmd)
       end
     end
     if moved == 0 then
-      return puppet.message("Nothing to take")
+      return puppet.refuse_any("Nothing to take")
     end
   end
   puppet.send_inventory_now()
@@ -417,11 +425,12 @@ local NON_PASTE_TYPES = {
   corpse = true, ["character-corpse"] = true, ["rail-remnants"] = true, character = true,
 }
 
-local function paste_compatible(source, dest)
-  local st, dt = inner_type(source), inner_type(dest)
-  if NON_PASTE_TYPES[st] or NON_PASTE_TYPES[dt] then
-    return false
-  end
+-- The pairs Zenith let through before the special pastes (QOL-GAPS E1): the same type, an assembler
+-- onto a logistic chest, chest onto chest. With `paste_any_type` on (the default) every other pair
+-- goes to LuaEntity.copy_settings too and the engine decides, as Factorio's own Shift+click does
+-- (assembler -> inserter or constant combinator, furnace -> requester...); the API has no check of its
+-- own, so a pair the engine can't paste shows as nothing changed (paste_sig). Off: refused here.
+local function paste_compatible_strict(st, dt)
   if st == dt then
     return true
   end
@@ -432,6 +441,16 @@ local function paste_compatible(source, dest)
     return true
   end
   return false
+end
+
+-- Pasting is tried at all (true), and whether the pair is one the old strict list had (second value).
+local function paste_compatible(source, dest)
+  local st, dt = inner_type(source), inner_type(dest)
+  if NON_PASTE_TYPES[st] or NON_PASTE_TYPES[dt] then
+    return false, false
+  end
+  local strict = paste_compatible_strict(st, dt)
+  return strict or perf.on("paste_any_type") == true, strict
 end
 
 local function try_read(fn)
@@ -625,11 +644,12 @@ function M.paste_settings(cmd)
   if perf.on("paste_reach_limit") == true then
     for _, e in ipairs({ source, dest }) do
       if e.type ~= "entity-ghost" and not puppet.remote_view(c) and not puppet.can_reach(c, e) then
-        return puppet.message("Out of reach")
+        return puppet.refuse("Out of reach")
       end
     end
   end
-  if not paste_compatible(source, dest) then
+  local compatible, strict = paste_compatible(source, dest)
+  if not compatible then
     if cmd.drag ~= 1 then
       transport.send_now({ t = "ui_sfx", s = "cannot-build" })
       puppet.message("Can't paste those settings here")
@@ -646,7 +666,8 @@ function M.paste_settings(cmd)
     return dest.copy_settings(source)
   end)
   local rotated = false
-  if (ok or inner_type(source) == inner_type(dest)) and dest.rotatable and source.direction ~= dest.direction
+  -- Turning stays with the pairs of the old list: an inserter's settings never turn a combinator.
+  if strict and (ok or inner_type(source) == inner_type(dest)) and dest.rotatable and source.direction ~= dest.direction
       and paste_compatible_rotation(source, dest) then
     local prev_dir = dest.direction
     local ok_rot = pcall(function()
@@ -670,6 +691,11 @@ function M.paste_settings(cmd)
   end
   local has_removed = type(removed) == "table" and next(removed) ~= nil
   if not rotated and not has_removed and paste_sig(dest) == before_sig then
+    -- A pair only the engine was asked about, and it took nothing: Factorio can't paste these.
+    if not strict and cmd.drag ~= 1 then
+      transport.send_now({ t = "ui_sfx", s = "cannot-build" })
+      puppet.message("Can't paste those settings here")
+    end
     return
   end
   -- Items the old settings held (an assembler's ingredients) come back to the character.
@@ -681,7 +707,22 @@ function M.paste_settings(cmd)
   transport.send_now({ t = "ui_sfx", s = "entity-settings-pasted" })
 end
 
--- {u, p, x, y, v}: flips an entity (2.x `mirroring`); a vertical flip also turns it half way.
+-- 2.1.7's LuaEntity.flip, Factorio's own H / V: over the map's vertical or horizontal axis, so an
+-- east-facing inserter's H turns it west and keeps its V facing east (2.1.24, a headless check; the
+-- mirroring toggle alone flipped it over its own axis, which is V for one facing east or west), an
+-- underground belt swaps its ends, ghosts flip too. True when it flipped, false when the entity can't
+-- be, nil without the call. QOL-GAPS B6.
+local function engine_flip(e, horizontal)
+  local ok, done = pcall(function() return e.flip({ horizontal = horizontal }) end)
+  if ok then
+    return done == true
+  end
+  return nil
+end
+
+-- {u, p, x, y, v}: flips an entity, H or (v = 1) V, as Factorio does (engine_flip). Without
+-- LuaEntity.flip, or with /f3d-perf engine_flip off: its `mirroring` toggled, and V also turns it
+-- half way, as before.
 function M.flip(cmd)
   local c = puppet.get()
   local e = c and target(c, cmd)
@@ -689,21 +730,97 @@ function M.flip(cmd)
     return
   end
   if e.type ~= "entity-ghost" and not puppet.remote_view(c) and not puppet.can_reach(c, e) then
-    return puppet.message("Out of reach")
+    return puppet.refuse("Out of reach")
   end
-  local ok = pcall(function()
-    local before = e.mirroring
-    e.mirroring = not before
-    -- Entities that can't be flipped (2.x flips fluid-box machines) keep their state.
-    assert(e.mirroring ~= before, "not flippable")
-    if cmd.v == 1 and e.rotatable then
-      e.direction = (e.direction + 8) % 16
-    end
-  end)
+  local ok
+  if perf.on("engine_flip") then
+    ok = engine_flip(e, cmd.v ~= 1)
+  end
+  if ok == nil then
+    ok = pcall(function()
+      local before = e.mirroring
+      e.mirroring = not before
+      -- Entities that can't be flipped (2.x flips fluid-box machines) keep their state.
+      assert(e.mirroring ~= before, "not flippable")
+      if cmd.v == 1 and e.rotatable then
+        e.direction = (e.direction + 8) % 16
+      end
+    end)
+  end
   if not ok then
-    return puppet.message("This can't be flipped")
+    return puppet.refuse_any("This can't be flipped")
   end
   tracker.changed(e)
+  -- An underground's other end turns with it.
+  local okn, other = pcall(function() return e.type == "underground-belt" and e.neighbours or nil end)
+  if okn and other and other.valid then
+    tracker.changed(other)
+  end
+end
+
+-- A power switch whose enable/disable condition the circuit network (wired to it) or the logistic
+-- network (connected, with one there) decides: its window's switch is greyed (Factorio 2.1's words).
+local function switch_controlled(e)
+  local b = e.get_control_behavior()
+  if not b then
+    return false
+  end
+  if b.circuit_enable_disable then
+    for _, id in pairs({ defines.wire_connector_id.circuit_red, defines.wire_connector_id.circuit_green }) do
+      local ok, net = pcall(function() return e.get_circuit_network(id) end)
+      if ok and net then
+        return true
+      end
+    end
+  end
+  if b.connect_to_logistic_network then
+    local ok, net = pcall(function() return e.force.find_logistic_network_by_position(e.position, e.surface) end)
+    return ok and net ~= nil
+  end
+  return false
+end
+
+-- {u, p, x, y}: Factorio's "Toggle entity" (`toggle-entity`, unbound by default) on the entity under
+-- the mouse. It works the switch the entity's own window has, not LuaEntity::disabled_by_script: a
+-- constant combinator's on/off (its control behaviour's `enabled`), a power switch's
+-- (`power_switch_state`) and a locomotive's train between automatic and manual (`manual_mode`), the
+-- three players report 2.0's control taking (not checked in a game). Anything else is left as it is,
+-- without a word. A power switch the circuit or logistic network controls, or a frozen entity, keeps
+-- its state, as 2.1's window greys its switch then (2.1 changelog).
+function M.toggle_entity(cmd)
+  local c = puppet.get()
+  local e = c and target(c, cmd)
+  if not e then
+    return
+  end
+  local t = e.type
+  if t ~= "constant-combinator" and t ~= "power-switch" and t ~= "locomotive" then
+    return
+  end
+  if not puppet.remote_view(c) and not puppet.can_reach(c, e) then
+    return puppet.message("Out of reach")
+  end
+  local okf, frozen = pcall(function() return e.frozen end)
+  if okf and frozen then
+    return puppet.message("Frozen")
+  end
+  if t == "constant-combinator" then
+    local b = e.get_control_behavior() or e.get_or_create_control_behavior()
+    b.enabled = not b.enabled
+  elseif t == "power-switch" then
+    if switch_controlled(e) then
+      return puppet.message("Controlled by circuit network")
+    end
+    e.power_switch_state = not e.power_switch_state
+  else
+    local train = e.train
+    if not train then
+      return
+    end
+    train.manual_mode = not train.manual_mode
+  end
+  tracker.changed(e)
+  screens.refresh()
 end
 
 ---------------------------------------------------------------------------------------------
@@ -893,6 +1010,62 @@ local function send_clip(bp)
   transport.send_now({ t = "clip", l = l })
 end
 
+-- B3, the clipboard history: Factorio keeps a player's last 20 copies (Ctrl+C / Ctrl+X) with the map
+-- (wiki, Copy and paste), and while pasting cycle-clipboard-forwards / backwards (Shift+mouse wheel)
+-- step through them. LuaPlayer's clipboard (add_to_clipboard, activate_paste) is a player's, and the
+-- bridge's character has no player, so the mod keeps them: a script inventory of CLIP_HISTORY
+-- blueprints used as a ring, the newest at `clip_head`, `clip_count` of them filled, and `clip_at`
+-- how many copies back from the newest the one in `clipboard` (what Ctrl+V pastes) is.
+-- /f3d-perf clip_history off: one clipboard, as before.
+local CLIP_HISTORY = 20
+M.CLIP_HISTORY = CLIP_HISTORY
+
+local function clip_history()
+  local s = storage.f3d
+  if not (s.clip_history and s.clip_history.valid) then
+    s.clip_history = game.create_inventory(CLIP_HISTORY)
+    s.clip_head, s.clip_count, s.clip_at = 0, 0, 0
+    -- A save from before the history: its one copy starts it.
+    local now = s.clipboard and s.clipboard.valid and s.clipboard[1]
+    if now and now.valid_for_read and now.is_blueprint_setup() then
+      s.clip_history[1].set_stack(now)
+      s.clip_head, s.clip_count = 1, 1
+    end
+  end
+  return s.clip_history
+end
+
+-- The history's slot `back` copies before the newest.
+local function clip_slot(back)
+  local s = storage.f3d
+  return (s.clip_head - 1 - back) % CLIP_HISTORY + 1
+end
+
+-- A new copy (in the clipboard) becomes the newest, and the one Ctrl+V pastes.
+local function remember_clip(stack)
+  if not perf.on("clip_history") then
+    return
+  end
+  local s = storage.f3d
+  local hist = clip_history()
+  local head = (s.clip_head or 0) % CLIP_HISTORY + 1
+  hist[head].set_stack(stack)
+  s.clip_head = head
+  s.clip_count = math.min((s.clip_count or 0) + 1, CLIP_HISTORY)
+  s.clip_at = 0
+end
+
+-- The copy the history has chosen back in the clipboard (a copy of nothing leaves it as it was, as
+-- Factorio keeps its clipboard): true when there is one.
+local function restore_clip(stack)
+  local s = storage.f3d
+  if not perf.on("clip_history") or not (s.clip_history and s.clip_history.valid) or (s.clip_count or 0) == 0 then
+    return false
+  end
+  stack.set_stack(s.clip_history[clip_slot(s.clip_at or 0)])
+  return stack.valid_for_read
+end
+
 -- {x1, y1, x2, y2, cut, bp}: copies the area into the clipboard (cut = 1 also marks it for
 -- deconstruction, as Factorio's cut does), or with bp = 1 makes a new blueprint of it in the main
 -- inventory.
@@ -903,56 +1076,102 @@ function M.copy(cmd)
   end
   local area, why = area_of(cmd)
   if not area then
-    transport.send_now({ t = "clip", l = {} })
-    return puppet.message(why)
+    local now = cmd.bp ~= 1 and perf.on("clip_history") and clipboard()
+    if now and now.valid_for_read and now.is_blueprint_setup() then
+      send_clip(now)  -- the clipboard keeps its copy
+    else
+      transport.send_now({ t = "clip", l = {} })
+    end
+    return puppet.refuse_any(why)
   end
-  local stack = clipboard()
+  if cmd.bp ~= 1 and perf.on("clip_history") then
+    clip_history()  -- (made before the clipboard is written: an older save's copy starts it)
+  end
+  -- Alt+B (bp = 1) makes its blueprint in the scratch stack (history.lua's): Factorio's clipboard
+  -- isn't touched by it.
+  local scratch = cmd.bp == 1 and perf.on("clip_history")
+  local stack = scratch and history.scratch() or clipboard()
   stack.set_stack({ name = "blueprint", count = 1 })
   stack.create_blueprint({ surface = puppet.surface(c), force = c.force, area = area, include_modules = true,
     include_station_names = true, include_trains = true, include_fuel = true })
   if not stack.is_blueprint_setup() then
     stack.clear()
-    transport.send_now({ t = "clip", l = {} })
-    return puppet.message("Nothing to copy there")
+    if not scratch and restore_clip(stack) then
+      send_clip(stack)
+    else
+      transport.send_now({ t = "clip", l = {} })
+    end
+    return puppet.refuse_any("Nothing to copy there")
   end
   if cmd.bp == 1 then
-    local main = c.get_main_inventory()
-    local slot, index
-    local to = math.floor(tonumber(cmd.to) or 0)
-    if to ~= 0 then
-      -- Select new contents: into that blueprint (a main slot, or -1 the library one), keeping its
-      -- name and description.
-      slot, index = M.blueprint_stack and M.blueprint_stack(c, to), to
-      if not (slot and slot.valid_for_read and slot.is_blueprint) then
-        return puppet.message("That isn't a blueprint")
-      end
-      local label = slot.label
-      local _, description = pcall(function() return slot.blueprint_description end)
-      slot.set_stack(stack)
-      slot.label = label
-      pcall(function() slot.blueprint_description = description end)
-      puppet.send_inventory_now()
-      transport.send_reliable_priority({ t = "bp_ok", q = 0, i = index, item = "blueprint", new = 1 })
-      return puppet.message("Blueprint contents replaced")
+    M.copy_to_blueprint(c, cmd, stack)
+    if scratch then
+      stack.clear()
     end
-    if main then
-      slot, index = main.find_empty_stack()
-    end
-    if not slot then
-      return puppet.message("Inventory full")
-    end
-    slot.set_stack(stack)
-    puppet.send_inventory_now()
-    -- Its slot, so the client can open the blueprint's window as Factorio does after a selection.
-    transport.send_reliable_priority({ t = "bp_ok", q = 0, i = index or 0, item = "blueprint", new = 1 })
-    return puppet.message("Blueprint added to the inventory")
+    return
   end
+  remember_clip(stack)
   send_clip(stack)
   if cmd.cut == 1 then
     tracker.deconstructing(puppet.surface(c), area, c.force, function()
       puppet.surface(c).deconstruct_area({ area = area, force = c.force })
     end)
   end
+end
+
+-- {s}: while pasting, the next (s = 1, cycle-clipboard-forwards: the copy made after it, round to the
+-- oldest) or previous (s = -1, backwards: the one made before) copy in the history goes into the
+-- clipboard, and its entities to the client (`clip`).
+function M.clip_cycle(cmd)
+  local s = storage.f3d
+  if not perf.on("clip_history") then
+    return
+  end
+  clip_history()
+  local n = s.clip_count or 0
+  if n == 0 then
+    return puppet.message("The clipboard is empty")
+  end
+  local step = tonumber(cmd.s) == -1 and 1 or -1
+  s.clip_at = ((s.clip_at or 0) + step) % n
+  local stack = clipboard()
+  stack.set_stack(s.clip_history[clip_slot(s.clip_at)])
+  send_clip(stack)
+end
+
+-- Alt+B's selection (`copy` with bp = 1) from the blueprint made in `stack`: into the main inventory,
+-- or with `to` into that blueprint.
+function M.copy_to_blueprint(c, cmd, stack)
+  local main = c.get_main_inventory()
+  local slot, index
+  local to = math.floor(tonumber(cmd.to) or 0)
+  if to ~= 0 then
+    -- Select new contents: into that blueprint (a main slot, or -1 the library one), keeping its
+    -- name and description.
+    slot, index = M.blueprint_stack and M.blueprint_stack(c, to), to
+    if not (slot and slot.valid_for_read and slot.is_blueprint) then
+      return puppet.refuse_any("That isn't a blueprint")
+    end
+    local label = slot.label
+    local _, description = pcall(function() return slot.blueprint_description end)
+    slot.set_stack(stack)
+    slot.label = label
+    pcall(function() slot.blueprint_description = description end)
+    puppet.send_inventory_now()
+    transport.send_reliable_priority({ t = "bp_ok", q = 0, i = index, item = "blueprint", new = 1 })
+    return puppet.message("Blueprint contents replaced")
+  end
+  if main then
+    slot, index = main.find_empty_stack()
+  end
+  if not slot then
+    return puppet.refuse_any("Inventory full")
+  end
+  slot.set_stack(stack)
+  puppet.send_inventory_now()
+  -- Its slot, so the client can open the blueprint's window as Factorio does after a selection.
+  transport.send_reliable_priority({ t = "bp_ok", q = 0, i = index or 0, item = "blueprint", new = 1 })
+  return puppet.message("Blueprint added to the inventory")
 end
 
 -- {x, y, d}: the clipboard's ghosts, centred there.
@@ -965,7 +1184,7 @@ function M.paste(cmd)
   end
   local stack = s.clipboard and s.clipboard.valid and s.clipboard[1]
   if not (stack and stack.valid_for_read and stack.is_blueprint_setup()) then
-    return puppet.message("The clipboard is empty")
+    return puppet.refuse_any("The clipboard is empty")
   end
   if not map.check_charted(c, at) then
     return
@@ -973,7 +1192,7 @@ function M.paste(cmd)
   local ghosts = history.place(c, stack, { at.x, at.y }, math.floor(tonumber(cmd.d) or 0) % 16,
     defines.build_mode.forced)
   if #ghosts == 0 then
-    puppet.message("Nothing to place there")
+    puppet.refuse_any("Nothing to place there")
   end
 end
 
@@ -1209,7 +1428,7 @@ function M.stats(cmd)
     pole = e
     local ok, stats = pcall(function() return e and e.electric_network_statistics end)
     if not (ok and stats) then
-      return puppet.message("That isn't on an electric network")
+      return puppet.refuse_any("That isn't on an electric network")
     end
     flows[1] = stats
   elseif SURFACE_STATS[kind] then
@@ -1454,6 +1673,11 @@ local function overlay(proto)
   x.isq = alt_mode.sequences(proto)
   -- And its repair sound, the one a repair pack mending it plays (K13).
   x.rsd = mining_sounds.repair_of(proto.name)
+  -- Its window's open and close sounds, `[sound, volume x 100]` (v032-open-sounds; the ghost's own too).
+  x.os, x.cs = mining_sounds.open_of(proto.name)
+  -- Its own build, mined and rotated sounds and a vehicle's engine/no-fuel/brake sounds (v032-snd-w3).
+  x.bd, x.md, x.rd = mining_sounds.world_of(proto.name)
+  x.vs = mining_sounds.vehicle_of(proto.name)
   -- Assemblers' and drills' pipe connections show only while their recipe (resource) needs fluid. Not a
   -- pumpjack's: its output is always there (L8: its arrow didn't show while placing it).
   local ok, off = pcall(function() return proto.fluid_boxes_off_when_no_fluid_recipe end)
@@ -1471,6 +1695,33 @@ local function overlay(proto)
     if okt and tbd == true then
       x.tbd = 1
     end
+    -- B2: its range, as the build cursor draws it (`tr`), the hole in the middle it can't shoot into
+    -- (`tmr`, min_range) and the share of a full turn it aims over (`ttr`, turn_range, when less than all
+    -- round). An artillery turret's come from its gun's attack parameters.
+    local oka, ap = pcall(function() return proto.attack_parameters end)
+    if not (oka and type(ap) == "table") then
+      ap = nil
+      local okg, guns = pcall(function() return proto.guns end)
+      for _, g in pairs(okg and type(guns) == "table" and guns or {}) do
+        local okp, gp = pcall(function() return g.attack_parameters end)
+        if okp and type(gp) == "table" then
+          ap = gp
+          break
+        end
+      end
+    end
+    local r = ap and type(ap.range) == "number" and ap.range or nil
+    if not r then
+      local okr, tr = pcall(function() return proto.turret_range end)
+      r = okr and type(tr) == "number" and tr or nil
+    end
+    if r and r > 0 then
+      x.tr = math.floor(r * 100 + 0.5) / 100
+      local mr = ap and type(ap.min_range) == "number" and ap.min_range or 0
+      x.tmr = mr > 0 and mr < r and math.floor(mr * 100 + 0.5) / 100 or nil
+      local turn = ap and type(ap.turn_range) == "number" and ap.turn_range or 1
+      x.ttr = turn > 0 and turn < 1 and math.floor(turn * 10000 + 0.5) / 10000 or nil
+    end
   end
   return next(x) and x or nil
 end
@@ -1480,10 +1731,61 @@ end
 -- Prototypes only, so read once per load (7 ms on Space Age, every handshake).
 local eprops_cache
 
+-- Bytes of the list's records a part holds at most (about: each record's JSON). With Space Age the
+-- whole message came to 84 KB, over UDP's 65,507-byte datagram, so it was never received (eprops-split).
+M.EPROPS_PART_BYTES = 30000
+
+-- The list split into parts of at most EPROPS_PART_BYTES (a record bigger than that alone), in order;
+-- at least one part. Module-local cache only: prototypes, the same every handshake.
+local eprops_slices
+function M.eprops_slices(l)
+  local parts, part, size = {}, {}, 0
+  for _, rec in ipairs(l) do
+    local b = #helpers.table_to_json(rec) + 1
+    if size + b > M.EPROPS_PART_BYTES and size > 0 then
+      parts[#parts + 1] = part
+      part, size = {}, 0
+    end
+    part[#part + 1] = rec
+    size = size + b
+  end
+  parts[#parts + 1] = part
+  return parts
+end
+
+-- The messages: each part's slice of the list, `part` / `parts` (from 1); the first part also carries the
+-- window sounds' defaults (`ou`, `og`) and the world sounds' tables (v032-snd-w3: `gb`, `ua`, `ba`, `tsd`,
+-- `cu`). The client joins the parts into one message before it uses any (bridge.gd).
+function M.eprops_messages(l)
+  if not eprops_slices or eprops_slices.l ~= l then
+    eprops_slices = { l = l, parts = M.eprops_slices(l) }
+  end
+  local parts = eprops_slices.parts
+  local out = {}
+  for i, slice in ipairs(parts) do
+    local msg = { t = "eprops", l = slice, part = i, parts = #parts }
+    if i == 1 then
+      msg.ou = mining_sounds.gui_defaults()
+      msg.og = mining_sounds.ghost_sounds()
+      for k, v in pairs(mining_sounds.message_extras(registry.tile_id)) do
+        msg[k] = v
+      end
+    end
+    out[#out + 1] = msg
+  end
+  return out
+end
+
+local function send_eprops_messages(l)
+  for _, msg in ipairs(M.eprops_messages(l)) do
+    transport.send_reliable(msg)
+  end
+end
+
 function M.send_eprops(warm_only)
   if eprops_cache then
     if not warm_only then
-      transport.send_reliable({ t = "eprops", l = eprops_cache })
+      send_eprops_messages(eprops_cache)
     end
     return
   end
@@ -1520,7 +1822,7 @@ function M.send_eprops(warm_only)
     end
   end
   if not warm_only then
-    transport.send_reliable({ t = "eprops", l = l })
+    send_eprops_messages(l)
   end
 end
 

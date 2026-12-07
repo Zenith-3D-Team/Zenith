@@ -17,7 +17,13 @@ before, after...) so a busy moment of the PC lands on both:
 Measured: the client's frames (p50, p99, worst, frames over 16.7 and 33 ms, GPU p50), the bridge
 per tick (average, p99, worst, ticks over 16.7 ms), belt items' share, and the game's speed (UPS,
 from the trace's ticks against the log's clock). The table gives each figure's median over the
-runs. Settings are the client's own (user://settings.cfg), the same for both builds.
+runs.
+
+A checkout build runs "as shipped" by default (tools/test_profile.py: the Zenith pack, the release's add-ons;
+--profile bare or --bare: built-in packs, no add-ons); a release build runs as downloaded (its own pack and
+add-ons). Both start each run on a fresh settings file in the run's folder (a new player's settings, the same
+for both); --settings owner uses the client's own user://settings.cfg instead, as before. The profile's line is
+printed and kept in results.json ("profiles").
 
 Ports: UDP 36146, game 36147, RCON 36148, client 36149 by default (--port moves all four); never
 the owner's own games' ports. Only the server this starts is stopped. Results go to
@@ -39,6 +45,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import rcon  # noqa: E402
+import test_profile  # noqa: E402
 from percentile import pct  # noqa: E402
 
 REPO = os.environ.get("ZENITH_RELEASES", "Zenith-3D-Team/Zenith")  # --repo, or this, for a tag's download
@@ -65,12 +72,30 @@ class Build:
         self.exe = next(iter(folder.glob("Zenith.exe")), None)
         self.server_dir = folder / "server"
         self.data = self.server_dir / "data"
+        self.profile = None  # a checkout's tools/test_profile.py profile (set_profile); a release: its own
+        self.settings = "fresh"
 
-    def client_cmd(self, args, log):
+    def set_profile(self, name=None, settings="fresh"):
+        """A checkout's profile (shipped/bare, None: the default); a release build keeps what it ships."""
+        self.settings = settings
+        if not self.exe:
+            self.profile = test_profile.for_tool(name, self.folder)
+        return self
+
+    def profile_line(self):
+        if self.profile is not None:
+            return self.profile["line"]
+        return "profile: release build as downloaded (its own pack and add-ons)"
+
+    def client_cmd(self, args, log, settings_file=None):
+        """settings_file: the run's fresh settings (--settings fresh); None: the client's own."""
+        own = list(self.profile["args"]) if self.profile is not None else []
+        if settings_file is not None and self.settings == "fresh":
+            own.insert(0, "--settings-file=%s" % pathlib.Path(settings_file).as_posix())
         # --log-file: the run folder's own log, not the player's user://logs/ (a release's Zenith.exe too)
         if self.exe:
-            return [str(self.exe), "--audio-driver", "Dummy", "--log-file", str(log), "--"] + args
-        return [GODOT, "--audio-driver", "Dummy", "--path", str(self.folder / "client"), "--log-file", str(log), "--"] + args
+            return [str(self.exe), "--audio-driver", "Dummy", "--log-file", str(log), "--"] + own + args
+        return [GODOT, "--audio-driver", "Dummy", "--path", str(self.folder / "client"), "--log-file", str(log), "--"] + own + args
 
 
 def resolve(spec, work, repo):
@@ -156,8 +181,11 @@ def run_once(build, scenario, run_dir, ports, extra=()):
     probe = (run_dir / "probe.json").resolve()
     args = [f"--factorio-port={ports[0]}", f"--port={ports[3]}", "--gpu-profile", f"--stutter-probe={probe}@{ROUTE[scenario]}"] + list(extra)
     started = time.time()
+    settings = test_profile.fresh_settings((run_dir / "settings.cfg").resolve())
+    cmd = build.client_cmd(args, (run_dir / "godot.log").resolve(), settings)
+    (run_dir / "profile.txt").write_text(build.profile_line() + "\n", encoding="utf-8")
     with open(run_dir / "client.log", "w", encoding="utf-8", errors="ignore") as out:
-        client = subprocess.Popen(build.client_cmd(args, (run_dir / "godot.log").resolve()), stdout=out, stderr=subprocess.STDOUT)
+        client = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
         time.sleep(TRACE_AT)
         try:
             password = (build.data / "rcon-password.txt").read_text().strip()
@@ -265,6 +293,9 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--repo", default=REPO, help="the GitHub repository a tag's download comes from")
     ap.add_argument("--save", default=str(SAVE), help="the save each run plays a fresh copy of (default: Zenith Test)")
+    ap.add_argument("--settings", choices=["fresh", "owner"], default="fresh",
+                    help="fresh: a new settings file each run (the default); owner: the client's own user://settings.cfg (as before)")
+    test_profile.add_arguments(ap)
     a = ap.parse_args()
     SAVE = pathlib.Path(a.save)
     ports = (a.port, a.port + 1, a.port + 2, a.port + 3)
@@ -273,8 +304,13 @@ def main():
             sys.exit(f"port {p} is in use")
     out = pathlib.Path(a.out) if a.out else ROOT / "art-src" / "bench" / f"{slug(a.before)}-vs-{slug(a.after)}"
     out.mkdir(parents=True, exist_ok=True)
-    builds = [resolve(a.before, out, a.repo), resolve(a.after, out, a.repo)]
+    builds = [resolve(a.before, out, a.repo).set_profile(test_profile.chosen(a), a.settings),
+              resolve(a.after, out, a.repo).set_profile(test_profile.chosen(a), a.settings)]
     labels = [a.before, a.after]
+    profiles = {}
+    for build, label in zip(builds, labels):
+        profiles[label] = test_profile.record(build.profile) if build.profile is not None else {"line": build.profile_line()}
+        log(f"{label}: {build.profile_line()}; settings {a.settings}")
     results = {}
     for scenario in a.scenarios.split(","):
         results[scenario] = {labels[0]: [], labels[1]: []}
@@ -286,8 +322,9 @@ def main():
                 r = run_once(build, scenario, run_dir, ports)
                 log("  ", json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in r.items()}))
                 results[scenario][label].append(r)
-                (out / "results.json").write_text(json.dumps(results, indent=1))
-    md = table(results, labels[0], labels[1])
+                (out / "results.json").write_text(json.dumps(dict(results, profiles=profiles, settings=a.settings), indent=1))
+    md = table(results, labels[0], labels[1]) + "\n" + "\n".join(
+        f"- {label}: {b.profile_line()}" for b, label in zip(builds, labels)) + f"\n- settings: {a.settings}\n"
     (out / "table.md").write_text(md, encoding="utf-8")
     print(md)
 

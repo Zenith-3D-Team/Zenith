@@ -53,12 +53,14 @@
 #define F3D_SHADER_TIME
 #endif
 #endif
+// Declared either way: a merge's timed fade (f3d_lod_fade) reads it in fragment() whatever the clock.
+global uniform float f3d_time;
 #ifdef F3D_SHADER_TIME
 #define F3D_TIME TIME
 #else
-global uniform float f3d_time;
 #define F3D_TIME f3d_time
 #endif
+global uniform float f3d_belt_surface_time;
 
 #include "res://shaders/noise.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
@@ -220,6 +222,7 @@ instance uniform float f3d_paint_from = -1000.0;
 // isn't under the value less 2. The two levels of a switch take the same value, so together they
 // cover every pixel once, and neither shows through the other.
 instance uniform float f3d_lod_fade = 1.0;
+#define F3D_ZFADE_SECONDS 0.4
 // Where the instance's seed (its weathering, dirt, a 2-tile belt's parity) is read when .y is 1
 // (.xz the place), instead of its own position: the model preview (model_preview.gd) turns a model
 // about its middle, so its origin circles and the seed, a hash of it, changed every frame (the
@@ -559,6 +562,8 @@ uniform vec3 robot_pivot = vec3(0.0);
 uniform vec3 robot_axis = vec3(1.0, 0.0, 0.0);  // the pivot's east-west axis, model space
 uniform float robot_bob = 0.035;
 uniform float robot_bob_rate = 0.7;
+uniform float robot_grip = 0.0;  // inward claw angle (radians) on logistic-robot thrusters while carrying cargo
+uniform float robot_grip_hinge = 0.28;  // top hinge ring radius (model space) around robot_pivot.xz
 const float ROBOT_SWING = -0.5;  // radians the thrusters swing back at full speed
 const float ROBOT_WORK_FRAME = 1.0 / 18.0;  // working animation: 2 frames at 0.3 a tick
 // vehicle_anim.gd's ROBOT_FULL_SPEED, WORK_STILL and ARMS_REACH: the record's robots (MOVER).
@@ -573,6 +578,35 @@ void robot_vertex(inout vec3 v, inout vec3 n, vec4 c, float time) {
 	if ((robot_part == 2 && !cargo) || (robot_part == 3 && cargo)) {
 		v = vec3(0.0);  // the other lamp: nothing drawn
 		return;
+	}
+	if (robot_part == 1 && robot_grip > 0.0) {
+#ifdef MOVER
+		float grip_k = clamp(c.a, 0.0, 1.0);
+#else
+		float grip_k = cargo ? 1.0 : 0.0;
+#endif
+		float g = robot_grip * grip_k;
+		if (g > 1e-4) {
+			vec2 d_xz = v.xz - robot_pivot.xz;
+			float r = length(d_xz);
+			if (r > 0.02) {
+				vec2 u = d_xz / r;
+				float dr = r - robot_grip_hinge;
+				float dy = v.y - robot_pivot.y;
+				float cg = cos(g);
+				float sg = sin(g);
+				float nr = dr * cg + dy * sg;
+				float ny = -dr * sg + dy * cg;
+				float r_new = max(robot_grip_hinge + nr, 0.01);
+				v.xz = robot_pivot.xz + u * r_new;
+				v.y = robot_pivot.y + ny;
+				float n_rad = dot(n.xz, u);
+				float n_rad2 = n_rad * cg + n.y * sg;
+				float n_y2 = -n_rad * sg + n.y * cg;
+				n.xz += u * (n_rad2 - n_rad);
+				n.y = n_y2;
+			}
+		}
 	}
 	float angle = robot_part == 1 ? ROBOT_SWING * c.r : (robot_part == 5 ? c.a : 0.0);
 	if (angle != 0.0) {
@@ -973,8 +1007,12 @@ void vertex() {
 		bool animates = mover_flag(ms.flags, 16.0);
 		if (animates) {
 			amount = mover_toward(ms.carried.z, clamp(ms.speed / ROBOT_FULL_SPEED, 0.0, 1.0), 3.0 * ms.since);
-			bool working = mover_flag(ms.flags, 4.0) && (!mover_flag(ms.flags, 32.0) || mover_flag(ms.flags, 64.0)) && ms.still > ROBOT_WORK_STILL;
-			if (working) {
+			bool is_builder = mover_flag(ms.flags, 4.0);
+			bool working = is_builder && (!mover_flag(ms.flags, 32.0) || mover_flag(ms.flags, 64.0)) && ms.still > ROBOT_WORK_STILL;
+			if (!is_builder) {
+				float want_grip = mover_flag(ms.flags, 8.0) ? 1.0 : 0.0;
+				reach = mover_toward(ms.carried.w, want_grip, 4.5 * ms.grip_since);
+			} else if (working) {
 				float began = max(ms.since - (ms.still - ROBOT_WORK_STILL), 0.0);
 				reach = mover_toward(mover_toward(ms.carried.w, 0.0, 3.0 * began), ROBOT_ARMS_REACH, 3.0 * (ms.since - began));
 			} else {
@@ -1059,7 +1097,12 @@ void vertex() {
 	activity = glows && rig_mode != 4 ? clamp(f3d_glow >= 0.0 ? f3d_glow
 		: (timed ? anim_glow(INSTANCE_CUSTOM, float(INSTANCE_ID)) : icustom.a), 0.0, 1.0) : 1.0;
 #ifdef ROBOT
-	activity = glows ? robot_glow(icustom, F3D_TIME) : 1.0;
+#ifdef MOVER
+	float rb_time = f3d_mover_clock.w;
+#else
+	float rb_time = F3D_TIME;
+#endif
+	activity = glows ? robot_glow(icustom, rb_time) : 1.0;
 #endif
 
 	// Creatures' limbs: weathering stays painted on the limb as it moves.
@@ -1222,7 +1265,12 @@ void vertex() {
 		world_y = (MODEL_MATRIX * vec4(VERTEX, 1.0)).y;
 	}
 #ifdef ROBOT
-	robot_vertex(VERTEX, NORMAL, icustom, F3D_TIME);
+#ifdef MOVER
+	float rb_time_v = f3d_mover_clock.w;
+#else
+	float rb_time_v = F3D_TIME;
+#endif
+	robot_vertex(VERTEX, NORMAL, icustom, rb_time_v);
 #endif
 #ifdef MOVER
 	if (mover) {
@@ -1327,13 +1375,21 @@ void fragment() {
 #endif
 	// A level of detail cross-fading (f3d_lod_fade): a 4x4 Bayer screen door. Shadows stay whole
 	// (the level fading out casts none).
+	// Values past 10 are a timed fade (zoom_lod.gd: a far chunk's merge or unmerge): 10 + the start on
+	// f3d_time fading in, its negative fading out, over F3D_ZFADE_SECONDS.
 	if (f3d_lod_fade != 1.0 && !IN_SHADOW_PASS) {
+		float lod_fade = f3d_lod_fade;
+		if (lod_fade >= 10.0) {
+			lod_fade = clamp(mod(f3d_time - (lod_fade - 10.0) + 3600.0, 3600.0) / F3D_ZFADE_SECONDS, 0.0, 1.0);
+		} else if (lod_fade <= -10.0) {
+			lod_fade = 2.0 + clamp(mod(f3d_time - (-lod_fade - 10.0) + 3600.0, 3600.0) / F3D_ZFADE_SECONDS, 0.0, 1.0);
+		}
 		int bx = int(FRAGCOORD.x) & 3;
 		int by = int(FRAGCOORD.y) & 3;
 		int ba = bx ^ by;
 		int bayer = ((ba & 1) << 3) | ((by & 1) << 2) | (ba & 2) | ((by & 2) >> 1);
 		float d = (float(bayer) + 0.5) / 16.0;
-		if (f3d_lod_fade < 1.5 ? d >= f3d_lod_fade : d < f3d_lod_fade - 2.0) {
+		if (lod_fade < 1.5 ? d >= lod_fade : d < lod_fade - 2.0) {
 			discard;
 		}
 	}
@@ -1514,7 +1570,7 @@ void fragment() {
 	vec2 tuv = UV;
 	// Every belt runs all the time; one switched off stands still, all of them at the same place so
 	// their slats still line up from tile to tile.
-	float belt_t = belt_off > 0.5 ? 0.0 : F3D_TIME;
+	float belt_t = belt_off > 0.5 ? 0.0 : f3d_belt_surface_time;
 	// How far the surface is smeared this frame (tiles; 0 switched off, slow or still).
 	float smear = m_belt && belt_off < 0.5 ? min(belt_smear(belt_speed, f3d_frame_dt), 2.0 * BELT_PERIOD) : 0.0;
 	if (m_belt && use_albedo_tex && !merged) {

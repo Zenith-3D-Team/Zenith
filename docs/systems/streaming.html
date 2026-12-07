@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>World streaming</title>
+<meta name="zenith-doc" content="group=World &amp; rendering; order=1; summary=How the client subscribes to chunks by view, builds them in budgeted slices, caches them on disk and unloads them again.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
+.controls button,.controls select{min-height:32px}.controls input[type=range]{min-height:32px}
+.row{display:flex;flex-wrap:wrap;gap:12px}.row>*{min-width:0}
+.fig .wide{min-width:760px}
+canvas{touch-action:none}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style>
+</head><body><main>
+<h1>World streaming</h1>
+<p class="lead">Factorio never sends the whole map. The client tells the bridge which chunks (32x32 tiles) it wants, the bridge sends their entities, and the client builds them into 3D a few milliseconds at a time.</p>
+
+<h2>What it does and why</h2>
+<p>The client works out a square of chunks round the camera's chunk (the View distance setting, up to 50 chunks out) and sends it to the bridge mod as a <em>subscription</em> (<code>sub</code>). For each subscribed chunk the bridge sends the terrain (<code>chunk</code>) and the entity records (<code>ents</code>), nearest first. The client builds them, nearest first too, into one set of instanced meshes per chunk (a MultiMesh: many copies of one model drawn in one call). It keeps a copy of every chunk on disk, so a place seen before is replayed without asking Factorio for it again, and it lets chunks go when they leave the square. Everything that touches the scene runs on the main thread in slices under <em>one shared time allowance per frame</em>, so walking never freezes the game.</p>
+
+<h2>Diagram</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 1040 270" role="img" aria-label="Streaming data flow">
+<rect class="box" x="10" y="20" width="170" height="70" rx="6"/><text x="20" y="42">Factorio server</text><text x="20" y="60">bridge mod</text><text x="20" y="76" style="font-size:10px">mod/factorio-3d-bridge/scripts</text>
+<rect class="box" x="230" y="20" width="190" height="70" rx="6"/><text x="240" y="42">net/bridge.gd</text><text x="240" y="60">parse thread decodes</text><text x="240" y="76" style="font-size:11px">wire_decode.gd, parts_join.gd</text>
+<rect class="box" x="470" y="20" width="190" height="70" rx="6"/><text x="480" y="42">world/world.gd</text><text x="480" y="60">queues; ents 64 records/step</text><text x="480" y="76" style="font-size:11px">picks chunks, sends sub</text>
+<rect class="box" x="710" y="20" width="170" height="70" rx="6"/><text x="720" y="42">chunk build (main)</text><text x="720" y="60">chunk_view.gd +</text><text x="720" y="76" style="font-size:11px">ChunkBuildNative.collect_rows</text>
+<rect class="box" x="910" y="20" width="120" height="70" rx="6"/><text x="920" y="42">Chunk</text><text x="920" y="60">MultiMeshes</text><text x="920" y="76" style="font-size:11px">in the scene</text>
+<path class="a" d="M180 55H230M420 55H470M660 55H710M880 55H910"/>
+<rect class="box" x="470" y="160" width="190" height="70" rx="6"/><text x="480" y="182">chunk_disk_cache.gd</text><text x="480" y="200">ZCHK regions, 16x16 chunks</text><text x="480" y="216" style="font-size:11px">replayed by the hydrate slice</text>
+<rect class="box" x="710" y="160" width="190" height="70" rx="6"/><text x="720" y="182">frame_budget.gd</text><text x="720" y="200">one shared µs pool a frame</text><text x="720" y="216" style="font-size:11px">grants by priority</text>
+<rect class="box" x="230" y="160" width="190" height="70" rx="6"/><text x="240" y="182">free_later.gd</text><text x="240" y="200">frees a slice a frame</text><text x="240" y="216" style="font-size:11px">unload, LOD fade copies</text>
+<path class="a" d="M565 90V160M710 195H660M470 195H420"/>
+<path class="a" d="M805 160V90" stroke-dasharray="4 3"/>
+<text x="20" y="255" style="font-size:12px">sub (client to bridge): square centre, radius, row runs; h = chunks the client already holds, answered "same"</text>
+<text x="830" y="130" style="font-size:11px">budget gates each step</text>
+</svg>
+<figcaption>Messages flow left to right; the dashed arrow is the frame budget deciding how much of each main-thread step may run this frame. Far gather, model reads and cache trims run on worker threads (see "Who runs where").</figcaption></figure>
+
+<h2>Try it: the square, the allowance and the frame budget</h2>
+<p>Move the camera (arrow buttons, tap or drag on the map, or Auto-walk). Each cell is a chunk. The rules that are the real ones: the wanted set is a square of the view radius; chunks are asked for nearest first, only as many as the <em>stream allowance</em> lets be on their way at once (while moving <code>clamp(radius*3, 20, 48)</code>, standing <code>clamp(radius*4, 32, 64)</code>); the frame's pool is <code>clamp(16667 - 5000 - other scripts, 3000, 6000)</code> µs while near systems have work (10000 standing idle); systems are paid in priority order from their own slice and floor. The costs of one chunk (build 1500 µs, hydrate 500, unload 800, messages 700, states 300, lods 200 + 150 a chunk) are <em>illustrations</em>, not measurements, and one step is one frame shown slowly.</p>
+<figure class="fig">
+<div class="controls">
+<button id="bl" aria-label="Move left">&#9664;</button><button id="bu" aria-label="Move up">&#9650;</button><button id="bd" aria-label="Move down">&#9660;</button><button id="br" aria-label="Move right">&#9654;</button>
+<button id="bauto">Auto-walk: off</button><button id="bstep">Step 1 frame</button>
+<label>View radius (chunks) <input id="irad" type="range" min="2" max="8" value="4"></label><span id="radv">4</span>
+<label>Other scripts (ms) <input id="ioth" type="range" min="2" max="12" value="6"></label><span id="othv">6</span>
+</div>
+<div class="row">
+<canvas id="map" width="480" height="480" style="cursor:grab" aria-label="Chunk map"></canvas>
+<div style="flex:1 1 300px"><canvas id="bud" width="520" height="190" aria-label="Frame budget"></canvas>
+<div id="legend" style="font-size:13px;margin-top:6px"></div></div>
+</div>
+<figcaption>Grey outline = asked for, not built yet. Blue = built. Light amber = unloaded but on the disk cache (a revisit is a cheap <code>hydrate</code> replay). Dark = never seen. Orange square = the wanted square. The bar splits the pool by system; "pool" is the allowance, "used" what ran.</figcaption></figure>
+
+<h2>The pieces</h2>
+<h3>Subscriptions</h3>
+<p>The client sends the square as the middle chunk (<code>o</code>), a radius in chunks (<code>r</code>, 0-50) and, per row, runs of wanted chunks (<code>w</code>); the bridge can take at most 10,201 chunks (a 101x101 square, <code>MAX_SUBSCRIPTIONS</code> in <code>world.gd</code>). Between two squares the bridge touches only the chunks that came or went. A view direction (<code>f</code>) makes it queue chunks behind the player as if further away. <code>--stream-lookahead=off</code> turns off the flight-speed bias: above 12 tiles a second the direction counts 2.5 times and the square leads by up to 3 chunks. The camera-cone subscription (only the chunks an add-on camera sees) is <strong>off by default</strong>: <code>--camera-cone=on</code> tries it. The subscription is resent every 5 s in case a datagram was lost (<code>SUBSCRIBE_REFRESH</code>).</p>
+<h3>Entity records and build queues</h3>
+<p>A packed <code>ents</code> message of more than 64 records is applied 64 records a step (<code>ENTS_SLICE</code>, <code>--ents-slice</code>); a cache replay is sliced the same way, and a chunk replaying is not built until its replay is done. A chunk's records are then turned into draw rows nearest chunk first. This pass runs <strong>on the main thread</strong>: <code>ChunkBuildNative.collect_rows</code> in C++, 512 records at a time with the clock checked between (<code>--native-collect</code>); records the cache does not know yet take their row from a shape-key template table (<code>--walk-shape</code>), and what C++ leaves (cliffs, remnants, ores, cargo, belt ends, trees...) goes through GDScript <code>_walk_rec</code>. A chunk's draw lists are kept (<code>--collect-cache</code>), so a rebuild for the view alone, or a far merge, reuses them while nothing they came from changed. Putting the worker-thread version of this pass in is <code>--build-walk-worker=on</code>, <strong>off by default</strong> (streaming drained 5-9 frames later in the bench).</p>
+<h3>Disk cache</h3>
+<p><code>chunk_disk_cache.gd</code> writes Zstd-compressed region files of 16x16 chunks (magic <code>ZCHK</code>) under <code>user://chunk-cache/</code>, keyed by save, surface and prototype-table hash; 512 MB by default, flushed every 10 s in 1 ms slices, two reads in flight. On a revisit (or a restart) the cached chunk is replayed at once and the client offers the chunk's change count in its next <code>sub</code> (<code>h</code>); an unchanged chunk is answered with <code>same</code> and nothing more is sent. The file format has had four versions; each bump dropped the old copies once: 2 (change counts by tick, so another play of the same save cannot match), 3 (splitter priorities in the records), 4 (copies made under a bridge copy that lacked them). Far belt icons have their own file (<code>far-icons.bin</code>, <code>ZFAR</code>) and Distant Horizon its own cache (see Levels of detail).</p>
+<h3>Unload</h3>
+<p>A chunk that leaves the square is hidden at once (up to 3 ms a frame goes to hiding, whatever the pool has left), then taken apart leaf by leaf: each mesh or MultiMesh is handed to <code>free_later.gd</code> first so no single free holds a frame (<code>--unload-shed</code>). <code>free_later.gd</code> frees in a 1,000 µs slice a frame, at least one thing a frame, and the slice doubles when more than 512 things wait. LOD cross-fade copies go through it too (<code>--lod-fade-free-later</code>).</p>
+<h3>Frame budget</h3>
+<p>All sliced main-thread work asks <code>frame_budget.gd</code> how long it may run. The frame aims at 16,667 µs and reserves 5,000 for the renderer's CPU side, UI and the other scripts (their smoothed time is subtracted); what is left is the pool, between 3,000 and 6,000 µs (10,000 when nothing near has work). A system gets the lesser of its own slice and what is left after the higher-priority systems that still have work (their last use is held back); a floor means it always gets that much. A system with work waiting that got nothing for 20 frames gets 500 µs, so everything drains. Some far-view systems (levels of detail, belt stand-ins, shadow tiers, far merging) keep floors past the cap, up to 2,500 µs together; all other floors together are capped at 3,500 µs (<code>--budget-floor-cap=off</code> removes that cap).</p>
+<div class="tablewrap"><table><tr><th>System (priority)</th><th>Own slice µs</th><th>Floor µs</th><th>What</th></tr>
+<tr><td><code>messages</code> (0)</td><td>4,000</td><td>1,000</td><td>bridge messages handled</td></tr>
+<tr><td><code>states</code>, <code>terrain</code>, <code>blueprint</code> (1)</td><td>2,000 / 3,000 / 3,000</td><td>300 / 500 / 1,000</td><td>machine states, finished terrain meshes, held blueprint</td></tr>
+<tr><td><code>build</code>, <code>hydrate</code> (2)</td><td>6,000 / 2,500</td><td>1,500 / 500</td><td>chunks built nearest first; chunks replayed from the disk cache</td></tr>
+<tr><td><code>models</code> (3)</td><td>4,000</td><td>500</td><td>models finished on workers put in</td></tr>
+<tr><td><code>unload</code> (4)</td><td>2,500</td><td>800</td><td>unloaded chunks taken apart</td></tr>
+<tr><td><code>shadows</code>, <code>lods</code>, <code>belt_lods</code>, <code>pick</code> (5)</td><td>1,000 / 2,000 / 800 / 1,500</td><td>300 / 600 / 0 / 0</td><td>shadow tiers, model levels, belt stand-ins, the mouse-pick index</td></tr>
+<tr><td><code>decoratives</code>, <code>cliff_wall</code>, <code>pipelines</code> (6)</td><td>3,000 / 1,500 / 2,000</td><td>0 / 0 / 300</td><td>clutter, cliff walls, pipeline marks</td></tr>
+<tr><td><code>lanes</code></td><td>2,000</td><td>500</td><td>far belt icons; ranked 0 (with the messages) while <code>--frame-budget-belts</code> is <code>first</code>, the default, else 6 with no floor</td></tr>
+<tr><td><code>wires</code>, <code>far_decide</code> (7)</td><td>1,500 / 1,000</td><td>0</td><td>wires, far-merge visibility pass</td></tr>
+<tr><td><code>far_collect</code>, <code>far_install</code>, <code>lod_install</code> (8)</td><td>1,000 / 1,500 / 1,200</td><td>0</td><td>far gather, finished merges, Distant Horizon meshes put in</td></tr>
+<tr><td><code>anim_migrate</code>, <code>mover_migrate</code> (9)</td><td>300 / 300</td><td>0</td><td>moving groups moved onto the newer clock</td></tr></table></div>
+<p><span class="tag">constants in <code>frame_budget.gd</code></span> Far chunks that have nothing drawn yet raise <code>far_collect</code>/<code>far_install</code> to priority 2 with a 600 µs floor (<code>--far-priority=legacy</code> keeps them at 8).</p>
+<h3>Who runs where</h3>
+<div class="tablewrap"><table><tr><th>Thread</th><th>Does</th></tr>
+<tr><td>Main</td><td>Message routing, applying records, the chunk records' pass (<code>collect_rows</code>), putting finished meshes in the scene tree, anything touching nodes; all under the frame budget.</td></tr>
+<tr><td>Parse thread (<code>net/bridge.gd</code>)</td><td>Decoding wire messages (including Distant Horizon's <code>lod</code> in C++).</td></tr>
+<tr><td>Zenith job pool (<code>job_pool.gd</code> / <code>JobPoolNative</code>, <code>clamp(cores - 4, 1, 6)</code> threads)</td><td>Model and item model reads, far gather (<code>FarGatherNative</code>, FAR lane), far bakes and merges, kept-merge file reads, picture cache trims. A near lane runs before a far lane. Godot's render thread can never pick these up.</td></tr>
+<tr><td>Godot worker pool (<code>WorkerThreadPool</code>)</td><td>Disk-cache encoding and reads, Distant Horizon baking and meshing, other engine tasks; its size is capped by <code>--worker-threads</code>.</td></tr>
+<tr><td>Render thread (Godot)</td><td>Draws the frame. The main thread must not block on it; see the Rendering and frame time page.</td></tr></table></div>
+
+<h2>How it stays in step with Factorio</h2>
+<p>Factorio remains the simulation. The bridge sends a chunk's terrain and entities once, then changes: <code>add</code>, <code>upd</code>, <code>del</code> and machine states (<code>st</code>). The chunk's <strong>change count</strong> (<code>rv</code>, raised to the tick of the change) and entity count (<code>n</code>) travel with the <code>chunk</code> message; the client stores them with its disk copy, and offers them in <code>sub</code> <code>h</code>. If nothing changed the bridge says <code>same</code> and the client draws its copy. Chunks that left the square are listed in a <code>kept</code> message with the counts their copy now matches, so building something in them while they were subscribed does not make the copy look stale. Nothing is predicted for terrain or entities: the client only draws what it was sent, so the cost of a stale copy is a short time until the bridge's answer arrives. Full layouts are in <code>docs/PROTOCOL.md</code>.</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table><tr><th>Switch</th><th>Default</th><th>What "off" / the other value gives</th></tr>
+<tr><td><code>--ents-slice</code></td><td>on</td><td><code>off</code>: a packed <code>ents</code> message applied whole</td></tr>
+<tr><td><code>--collect-cache</code></td><td>on</td><td><code>off</code>: every build walks its records again, the far gather reads each record</td></tr>
+<tr><td><code>--native-collect</code>, <code>--resolve-memo</code></td><td>on</td><td><code>off</code>: records walked in GDScript / the model looked up three times as before</td></tr>
+<tr><td><code>--walk-shape</code></td><td>on</td><td><code>off</code>: every first build resolved record by record</td></tr>
+<tr><td><code>--build-walk-worker</code></td><td>off</td><td><code>on</code>: the records' pass on a job thread (chunks of 64 records or more)</td></tr>
+<tr><td><code>--unload-shed</code>, <code>--unload-fast</code></td><td>on</td><td><code>off</code>: unloaded chunk freed whole in one step / old hiding and floors</td></tr>
+<tr><td><code>--lod-fade-free-later</code>, <code>--free-later</code>, <code>--free-later-leaves</code></td><td>on</td><td><code>off</code>: freed in the frame / immediately / whole trees at once</td></tr>
+<tr><td><code>--stream-lookahead</code></td><td>on</td><td><code>off</code>: no flight-velocity bias of the view direction and square</td></tr>
+<tr><td><code>--camera-cone</code></td><td>cone streaming off</td><td><code>=on</code> tries streaming only what an add-on camera sees</td></tr>
+<tr><td><code>--fast-edit-coalesce</code></td><td>on</td><td><code>off</code>: no 35 ms coalescing of repeated edits to one chunk</td></tr>
+<tr><td><code>--optimistic-slice</code></td><td>on</td><td><code>off</code>: a cached chunk replayed whole in one call</td></tr>
+<tr><td><code>--chunk-disk-cache-async</code>, <code>--disk-flush-fine</code></td><td>on</td><td><code>off</code>: encode and flush on the main thread, coarser clock checks</td></tr>
+<tr><td><code>--frame-budget</code></td><td><code>shared</code></td><td><code>separate</code>: every system its own slice, as before</td></tr>
+<tr><td><code>--budget-floor-cap</code>, <code>--budget-hard-cap</code></td><td>on</td><td><code>off</code>: floors stack uncapped</td></tr>
+<tr><td><code>--drain-head-again</code></td><td>on</td><td><code>off</code>: a re-queued message slice waits for the next frame</td></tr>
+<tr><td><code>--job-pool</code>, <code>--far-gather</code></td><td>on, <code>job</code></td><td><code>off</code>: Godot's pool as before / <code>main</code>: GDScript far gather</td></tr>
+<tr><td><code>--worker-threads=all|&lt;n&gt;</code></td><td>cores - max(2, cores/3), 1 to 16</td><td>cap on Godot's worker pool; <code>all</code> removes the cap</td></tr></table></div>
+<p>Numbers, all from <code>PROGRESS.md</code> and measured headless unless said: a burst of 1,520 movers 132-220 ms to about 6 ms a frame (<code>stream-stutters</code>); a build for the view alone 7.3 to 0.33 µs an entity and the far gather 17.6 to 0.40 on the replay bench (<code>perf-world-12</code>); records resolved 6.4 to 1.9 µs a cached record (<code>perf-w3-world</code>); a first build from shape templates 34.7 to 10.0 µs a known-shape record (<code>perf-w4-walk</code>). Constants in the code: ENTS_SLICE 64, ZCHK version 4, 16x16-chunk regions, 512 MB cache, 5 s subscription refresh, 0.15 s stream step.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Nearly all streaming numbers are <strong>headless, main thread only</strong> (no GPU); none of the stream-stutter, <code>perf-w4-world</code> or <code>perf-w4-walk</code> work has been seen in a window yet, and the <code>world_stream.py</code> replay bench for <code>perf-w4-world</code>/<code>perf-w4-walk</code> is still owed. <span class="tag">per STATUS.md</span></li>
+<li>The owner's goal is 60 fps with a stable p99 while walking; after wave 2 of the walk-stutter work the 4K DLSS walk has not been measured on the second PC.</li>
+<li>The worker-thread chunk pass (<code>--build-walk-worker</code>) is shelved off. The camera-cone subscription never ran in play.</li>
+<li>Mods' unmodelled entities are drawn as sprite or icon cards; movers are streamed within 192 tiles only.</li>
+<li>Exact message layouts are in <code>docs/PROTOCOL.md</code>; this page does not repeat them. <span class="tag">not verified: how the bridge orders chunk sending internally</span></li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/world/world.gd</code> - subscription (<code>_update_subscription</code>), queues, ents slices, builds, unload.</li>
+<li><code>client/scripts/world/chunk_view.gd</code> - a chunk's build, draw lists, <code>_walk_rec</code>. <code>view_priority.gd</code> - the camera cone.</li>
+<li><code>client/scripts/world/frame_budget.gd</code> - the shared allowance.</li>
+<li><code>client/scripts/world/chunk_disk_cache.gd</code> - ZCHK regions and their versions.</li>
+<li><code>client/scripts/world/free_later.gd</code>, <code>job_pool.gd</code> - freeing and the job pool.</li>
+<li><code>client/scripts/net/bridge.gd</code>, <code>wire_decode.gd</code>, <code>parts_join.gd</code> - the receiving side.</li>
+<li><code>tools/bench/world_stream.py</code>, <code>tools/bench/walk_bench.py</code>, <code>client/scripts/debug/stutter_probe.gd</code> - measuring.</li>
+<li>PROGRESS.md entries: stream-stutters, perf-w4-world, perf-w4-walk, perf-world-12, perf-w3-world, walk-stutter.</li>
+</ul>
+
+<script>
+(function(){
+function $(i){return document.getElementById(i);}
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim();}
+var N=24,C=20,cv=$('map'),g=cv.getContext('2d');
+var cam={x:12,y:12},state=[],wt=0,auto=false,dir=1,frame=0,rad=4,other=6000,last=null,i,moveAt=-99;
+var cached=[],queue=[],unq=[];
+for(i=0;i<N*N;i++){state.push(0);cached.push(false);}
+// state: 0 never seen, 1 asked for (on its way), 2 built, 3 unloaded (on the disk cache)
+var SYS=[['messages',0,4000,1000,'#2f6f9f'],['states',1,2000,300,'#5aa0d6'],['build',2,6000,1500,'#3d8b4f'],['hydrate',2,2500,500,'#c98a1b'],['unload',4,2500,800,'#b8572b'],['lods',5,2000,600,'#8a6fb0']];
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+function tick(){
+ frame++;
+ var cx=Math.round(cam.x),cy=Math.round(cam.y),x,y,k,d,n,q;
+ var moving=frame-moveAt<90; // about 1.5 s at 60 frames a second
+ var allowed=moving?clamp(rad*3,20,48):clamp(rad*4,32,64);
+ var inSq=function(x,y){return Math.max(Math.abs(x-cx),Math.abs(y-cy))<=rad;};
+ var asked=0;
+ for(k=0;k<N*N;k++){x=k%N;y=(k-x)/N;
+  if(!inSq(x,y)){
+   if(state[k]===1){state[k]=cached[k]?3:0;}
+   else if(state[k]===2){state[k]=3;cached[k]=true;unq.push(k);}
+  } else if(state[k]===1)asked++;}
+ var cand=[];
+ for(k=0;k<N*N;k++){x=k%N;y=(k-x)/N;if(inSq(x,y)&&(state[k]===0||state[k]===3))cand.push([Math.max(Math.abs(x-cx),Math.abs(y-cy))+Math.hypot(x-cx,y-cy)/100,k]);}
+ cand.sort(function(a,b){return a[0]-b[0];});
+ for(i=0;i<cand.length&&asked<allowed;i++){k=cand[i][1];state[k]=1;queue.push({k:k,hy:cached[k]});asked++;}
+ queue=queue.filter(function(e){return state[e.k]===1;});
+ queue.sort(function(a,b){var ax=a.k%N,ay=(a.k-ax)/N,bx=b.k%N,by=(b.k-bx)/N;return Math.hypot(ax-cx,ay-cy)-Math.hypot(bx-cx,by-cy);});
+ unq=unq.filter(function(k){return state[k]===3;});
+ // the pool
+ var busy=queue.length>0||unq.length>0;
+ var pool=clamp(16667-5000-other,3000,busy?6000:10000),left=pool,use={messages:0,states:0,build:0,hydrate:0,unload:0,lods:0},gr={};
+ function grant(name){var s=SYS.filter(function(z){return z[0]===name;})[0];return Math.max(Math.min(s[2],left),s[3]);}
+ gr.messages=grant('messages');gr.states=grant('states');
+ use.states=Math.min(300+((frame*37)%300),gr.states);left-=use.states;
+ gr.build=grant('build');gr.hydrate=grant('hydrate');
+ n=0;
+ while(queue.length){q=queue[0];
+  if(q.hy){if(use.hydrate>0&&use.hydrate+500>gr.hydrate)break;use.hydrate+=500;}
+  else{if(use.build>0&&(use.build+1500>gr.build||use.messages+700>gr.messages))break;use.build+=1500;use.messages+=700;}
+  queue.shift();state[q.k]=2;n++;}
+ left-=use.messages+use.build+use.hydrate;
+ gr.unload=grant('unload');
+ while(unq.length&&(use.unload===0||use.unload+800<=gr.unload)){k=unq.shift();use.unload+=800;}
+ left-=use.unload;
+ gr.lods=grant('lods');use.lods=Math.min(gr.lods,200+n*150);
+ last={use:use,pool:pool,other:other,allowed:allowed,moving:moving,built:n};
+ draw();
+}
+function draw(){
+ var x,y,s,a=cam;g.clearRect(0,0,cv.width,cv.height);
+ for(y=0;y<N;y++)for(x=0;x<N;x++){s=state[y*N+x];
+  g.fillStyle=s===2?css('--accent2'):s===3?'rgba(201,138,27,.45)':css('--code');g.fillRect(x*C+1,y*C+1,C-2,C-2);
+  if(s===1){g.strokeStyle=css('--muted');g.strokeRect(x*C+1.5,y*C+1.5,C-3,C-3);}}
+ g.strokeStyle=css('--accent');g.lineWidth=2;var r=(rad+.5)*C,cx=Math.round(a.x),cy=Math.round(a.y);g.strokeRect(cx*C+C/2-r,cy*C+C/2-r,2*r,2*r);g.lineWidth=1;
+ g.fillStyle=css('--warn');g.beginPath();g.arc(a.x*C+C/2,a.y*C+C/2,5,0,7);g.fill();
+ var b=$('bud').getContext('2d');b.clearRect(0,0,520,190);b.font='12px system-ui';
+ b.fillStyle=css('--fg');b.fillText('Frame '+frame+': pool vs what the sliced systems used (µs)',4,14);
+ if(last){
+  var sc=500/Math.max(16667,last.pool),x0=4,tot=0;
+  b.strokeStyle=css('--line');b.strokeRect(4,24,500,30);
+  SYS.forEach(function(z){var v=last.use[z[0]]||0;tot+=v;var w=v*sc;b.fillStyle=z[4];b.fillRect(x0,25,w,28);x0+=w;});
+  b.strokeStyle=css('--warn');b.beginPath();b.moveTo(4+last.pool*sc,20);b.lineTo(4+last.pool*sc,58);b.stroke();
+  b.fillStyle=css('--fg');
+  b.fillText('pool '+last.pool+' µs = clamp(16667 - 5000 - '+last.other+', 3000, '+(last.pool>6000?'10000':'6000')+')',4,76);
+  b.fillText('used '+tot+' µs; the rest of the 16.7 ms frame is the other scripts and the renderer',4,94);
+  b.fillText((last.moving?'moving':'standing')+': allowance '+last.allowed+' chunks on their way; built this frame: '+last.built,4,112);
+ }
+ var c=[0,0,0,0];state.forEach(function(v){c[v]++;});
+ b.fillStyle=css('--fg');b.fillText('built '+c[2]+' | on their way '+c[1]+' | on disk cache '+c[3]+' | unload queue '+unq.length,4,134);
+ b.fillText('scale: full width = 16,667 µs; orange line = pool',4,152);
+ $('legend').innerHTML=SYS.map(function(z){return '<span style="color:'+z[4]+'">&#9632;</span> '+z[0];}).join(' &nbsp; ');
+}
+function mv(dx,dy){cam.x=clamp(cam.x+dx,0,N-1);cam.y=clamp(cam.y+dy,0,N-1);moveAt=frame;tick();}
+$('bl').onclick=function(){mv(-1,0);};$('br').onclick=function(){mv(1,0);};$('bu').onclick=function(){mv(0,-1);};$('bd').onclick=function(){mv(0,1);};
+$('bstep').onclick=tick;
+$('bauto').onclick=function(){auto=!auto;$('bauto').textContent='Auto-walk: '+(auto?'on':'off');};
+$('irad').oninput=function(){rad=+$('irad').value;$('radv').textContent=rad;tick();};
+$('ioth').oninput=function(){other=+$('ioth').value*1000;$('othv').textContent=$('ioth').value;tick();};
+var drag=false;
+function mp(e){var b=cv.getBoundingClientRect(),k=cv.width/b.width;cam.x=clamp(Math.floor((e.clientX-b.left)*k/C),0,N-1);cam.y=clamp(Math.floor((e.clientY-b.top)*k/C),0,N-1);moveAt=frame;tick();}
+cv.addEventListener('pointerdown',function(e){drag=true;cv.style.cursor='grabbing';try{cv.setPointerCapture(e.pointerId);}catch(x){}mp(e);});
+cv.addEventListener('pointermove',function(e){if(drag)mp(e);});
+function up(){drag=false;cv.style.cursor='grab';}
+cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
+setInterval(function(){if(auto){wt++;if(wt%6===0){cam.x+=dir;moveAt=frame;if(cam.x>N-5||cam.x<4)dir=-dir;}tick();}else if(queue.length||unq.length)tick();},100);
+tick();
+})();
+</script>
+</main></body></html>

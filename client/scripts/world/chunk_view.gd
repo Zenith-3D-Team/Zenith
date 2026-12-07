@@ -23,7 +23,9 @@ const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const CliffWall := preload("res://scripts/world/cliff_wall.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
+const ZoomLod := preload("res://scripts/world/zoom_lod.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 const SIZE := 32
 ## Entity types whose models get a per-entity random turn and size (see _model_transform).
@@ -42,6 +44,12 @@ static var chunk_mm_worker := Switches.on("--chunk-mm-worker")
 ## with --collect-cache on, the GDScript when the class is missing).
 static var native_collect := Switches.on("--native-collect")
 const COLLECT_SLICE := 512
+## --build-slice-tight=on (perf/stream-a): the records' pass checks its deadline every 4 slow records (_walk_rec; one is
+## 100-300 µs: models asked for, the shape cache filled) instead of every 16, and world.gd starts a chunk's first build
+## after the frame's first only while its typical cost fits (FrameBudget.item_est "build:first"). Off (the default):
+## as before. The A/B in tests/chunk_in_bench.gd was a wash under load (worst `build` frame 35.1/34.4 ms on vs
+## 38.6/29.6 off, two interleaved runs each): the long slices are the first build's own records, not the one more.
+static var slice_tight := Switches.on("--build-slice-tight", false)
 ## --walk-shape=off: a record the record cache doesn't hold (a chunk's first build) always resolved by _walk_rec,
 ## as before. On (perf-w4-walk), with --native-collect: a table of shape key (ChunkBuildNative.shape_key: proto
 ## id, dir and the extra values that pick the model, its variant) -> template ([mesh, parts, transform and rings
@@ -50,6 +58,56 @@ const COLLECT_SLICE := 512
 static var walk_shape := Switches.on("--walk-shape")
 static var _shapes := {}  # shape key -> template (cleared, never replaced: collect_rows' ctx holds it)
 static var _shape_counts := {}  # base shape key -> its variant count
+## --tree-shape=off: a tree a build hasn't cached (a chunk's first build) always resolved by _walk_rec, as before
+## (trees are VARIED_TYPES: each one's transform is its own, so no --walk-shape template). On (night-perf
+## iteration 4), with --walk-shape: shape key -> tree template ([mesh, parts, NatureLooks' ready shapes or null]),
+## filled where _walk_rec fills the record cache; collect_rows makes a tree's transform from its `fixed` hash as
+## _model_transform does (NatureLooks.placed, else the plain yaw and size) and its row from the template.
+static var tree_shape := Switches.on("--tree-shape")
+static var _tree_shapes := {}  # shape key -> tree template (cleared with _shapes, never replaced: ctx holds it)
+## Basis(Vector3.UP, yaw)'s four turning values for each of _model_transform's 65,536 yaws, made by the engine's own
+## sin/cos (ours in the DLL differ in the last bit for ~0.2% of yaws), on a job after the first tree template; trees
+## stay in GDScript until it is in (yaw_table()).
+static var _yaw_table := PackedFloat32Array()
+static var _yaw_job := -1
+static var _yaw_hold: YawTable = null
+
+
+class YawTable:
+	extends RefCounted
+	var out := PackedFloat32Array()
+
+	func make() -> void:
+		var t := PackedFloat32Array()
+		t.resize(65536 * 4)
+		for i in 65536:
+			var b := Basis(Vector3.UP, float(i) / 65536.0 * TAU)  # (as _model_transform and NatureLooks.placed)
+			t[i * 4] = b.x.x
+			t[i * 4 + 1] = b.z.x
+			t[i * 4 + 2] = b.x.z
+			t[i * 4 + 3] = b.z.z
+		out = t
+
+
+## The yaw table once made (empty until then; the first call starts its job). `now`: made here if not yet (tests).
+static func yaw_table(now := false) -> PackedFloat32Array:
+	if not _yaw_table.is_empty():
+		return _yaw_table
+	if _yaw_hold == null:
+		_yaw_hold = YawTable.new()
+		if now:
+			_yaw_hold.make()
+		else:
+			_yaw_job = JobPool.submit(Callable(_yaw_hold, &"make"), JobPool.FAR, "yaw table", _yaw_hold)
+	if _yaw_job >= 0:
+		if now:
+			JobPool.wait(_yaw_job)
+		if not JobPool.is_done(_yaw_job):
+			return _yaw_table
+		JobPool.release(_yaw_job)
+		_yaw_job = -1
+	_yaw_table = _yaw_hold.out
+	return _yaw_table
 static var _shapes_stamp: Array = []
 static var _shape_nat: Object = null
 static var _shape_nat_tried := false
@@ -59,6 +117,28 @@ const ROW_SLOW := 2
 const ROW_SWITCHABLE := 4
 const ROW_PIPE_GROUND := 8
 const ROW_DRILL := 16
+## --build-walk-worker (off by default until its review fixes: the snapshot unsliced, jobs freed with a world, the
+## fallback when the pool is busy): off = collect_rows' part of a build's records' pass on the main thread. On (walk-t5):
+## the chunk's records read once into a ChunkWalkNative (snapshot, main), the rows made on a job thread (JobPool, NEAR)
+## while the frame goes on, then merged into the lists slice by slice in the order collect_rows keeps (main, C++),
+## the records it doesn't take walked by _walk_rec between as before. A record changed while the job ran (its
+## cache_gen), new models or prototypes, or a new build: that slice and the rest walked live as before. The packing
+## job (ChunkPrepJob.run) goes on the job pool too (world.gd), off Godot's pool.
+static var build_walk_worker := Switches.on("--build-walk-worker", false)
+## Fewer records than this: walked on the main thread (a job's frame of waiting not worth it).
+const WALK_JOB_MIN := 64
+## Walk jobs at once at most (a chunk past it walks on the main thread meanwhile).
+const WALK_JOBS_MAX := 8
+static var _walk_jobs_live := 0
+## world.gd: this build walks on the main thread (a live edit's build: no frame of waiting).
+var walk_inline := false
+## The walk job this chunk's build waits for (-1: none).
+var _walk_id := -1
+var _walked := false  # a records' pass of the native collect ran for this chunk (_walk_job_ok)
+var _walk_frame := 0  # Engine.get_process_frames() when its walk job was handed over
+## A walk or packing job not started this many frames after it was handed over runs on the main thread
+## (a 1-thread pool busy with model reads: near chunks don't queue behind them).
+const WALK_STUCK_FRAMES := 2
 const WORKER_MIN_INSTANCES := 48
 const CHUNK_PREP_JOBS := 4
 
@@ -183,6 +263,9 @@ var _lod_fading := 0
 ## Set by world.gd while it looks at a chunk just shown again (behind_cull.gd): a switch then needs
 ## no cross-fade, as nothing of the chunk was on screen to fade from.
 var lod_snap := false
+## Set by far_chunks.gd while the chunk cross-fades to or from its merged mesh (--zoom-lod): a level
+## switch then takes no cross-fade of its own (both would drive the same f3d_lod_fade).
+var merge_fading := false
 ## Set when update_lods stopped early on its per-frame switch cap, so world.gd resumes this chunk
 ## next frame; lod_last_switches counts the level switches made in that call.
 var lod_partial := false
@@ -190,8 +273,23 @@ var lod_last_switches := 0
 const LOD_LOOK_AGAIN := 0.03
 ## How high a chunk's buildings reach, for its nearest point to the camera (tiles).
 const LOD_HEIGHT := 12.0
+## --zoom-lod in normal play (world.gd _update_lods): levels are measured from the camera, and chunks within
+## ZoomLod.NEAR_GUARD tiles of `zoom_guard_focus` (the character) take the finer of that and the measure
+## before (from `zoom_guard_at` with `zoom_guard_per_tile` / `zoom_guard_flat`), so close views keep their detail.
+static var zoom_guard_on := false
+static var zoom_guard_focus := Vector2.ZERO
+static var zoom_guard_at := Vector3.ZERO
+static var zoom_guard_per_tile := -1.0
+static var zoom_guard_flat := -1.0
 ## --lod-cpu-copy=off: read `mm.buffer` back from RenderingServer on LOD cross-fades as before.
 static var lod_cpu_copy := Switches.on("--lod-cpu-copy")
+## A cross-fade's copy (the level before, its own MultiMesh of the chunk's instances) handed to
+## free_later.gd when the fade ends instead of freed there: every fade a band crossing started ends
+## in the same frame, so a view's hundreds of copies were freed in one frame (unload_burst_perf_test,
+## headless: 200 copies of 400 instances, that frame 1.2 ms -> 0.8 ms, the copies then freed 1 ms a
+## frame; the renderer's buffer frees, not measured headless, go with them). `--lod-fade-free-later=off`:
+## freed as the fade ends, as before.
+static var lod_fade_free_later := Switches.on("--lod-fade-free-later")
 ## --render-reads=old: a LOD switch with no CPU copy of its instances reads them back from the RenderingServer
 ## (`mm.buffer`, `get_instance_transform`) as before; else it switches without the cross-fade (each read waits for
 ## the render thread when it runs on its own: frames of 15 -> 76 ms).
@@ -202,6 +300,9 @@ static var lod_mesh_touch := Switches.on("--lod-mesh-touch")
 ## --lod-fade-moving=off: keep cross-fading LOD transitions even while moving fast.
 static var lod_fade_moving := Switches.on("--lod-fade-moving")
 const LOD_SNAP_SPEED := 12.0
+## cam-spike F3: cross-fades a level switch may still start (each a MultiMesh copy, its buffer and a node for the
+## renderer); 0: the rest switch plain; -1: no cap (world.gd sets it each frame, `--lod-snap-motion=flat` -1).
+static var fade_budget := -1
 ## How a MultiMesh here was last filled (its meta MM_FILL): from a buffer (`_fill_buffer`, no copy of it
 ## in the engine) or instance by instance (`_fill`, the engine keeps a CPU copy). A per-instance write
 ## or a `mesh =` on one filled from a buffer makes Godot read the buffer back from the graphics card
@@ -715,6 +816,7 @@ var retired := false
 ## or full and met freed ones ("previously freed instance" in _apply_belt_lod, changing surface).
 func retire() -> void:
 	retired = true
+	_walk_end(_walk_id)  # (its coroutine never resumes: the job let go here, on the main thread)
 	draw_lists = null
 	BeltLods.untrack(self)
 	_belt_pairs.clear()
@@ -790,6 +892,8 @@ class ChunkPrepJob:
 	var coord := Vector2i.ZERO
 	var serial := 0
 	var task_id := -1
+	var pooled := false  # task_id is a JobPool job (--build-walk-worker), else a WorkerThreadPool task
+	var frame := 0  # Engine.get_process_frames() when handed over (pooled: still queued WALK_STUCK_FRAMES on, run here)
 	var wants: Array[Want] = []
 	var wanted := {}
 	var rings: Array = []
@@ -1248,10 +1352,69 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 		if shapes_on:
 			_shape_tables(protos)
 			ctx.append_array([_shapes, _shape_counts, 0])  # (collect_rows adds its hits to ctx[8])
+			if tree_shape and not _tree_shapes.is_empty() and not yaw_table().is_empty():
+				ctx.append_array([_tree_shapes, _yaw_table])  # (ctx[9], [10]: collect_rows only; the walk job's ctx stops at its shapes)
+
 		var kp: Array = [keep.by_model, keep.recs_by_model, keep.parts_by_model, keep.switchable, keep.belt_kinds, keep.rings, keep.belt_lo, keep.belt_hi]
 		var mp: Array = [mergeable.by_model, mergeable.recs_by_model, mergeable.parts_by_model, mergeable.switchable, mergeable.belt_kinds, mergeable.rings, mergeable.belt_lo, mergeable.belt_hi]
 		var fp: Array = [lists.w_off, lists.far_xf, lists.far_type, lists.far_parts, lists.far_slow]
 		var n: int = recs.size()
+		# --build-walk-worker (walk-t5): the rows made on a job thread from a snapshot of the records, merged below.
+		var walk: Object = null
+		var walk_stamp: Array = []
+		if _walk_job_ok(n):
+			var t_snap := Time.get_ticks_usec()
+			_walk_end(_walk_id)  # (an earlier build's, superseded while it waited)
+			walk = ClassDB.instantiate(&"ChunkWalkNative")
+			walk_stamp = _walk_stamp(protos, shapes_on)
+			var wctx: Array = ctx.slice(0, 6)
+			if shapes_on:
+				wctx.append_array(_shape_copies())  # (the job reads copies: main adds templates while it runs)
+			# Read a slice at a time, the deadline between (a 5,000-record chunk was ~10 ms in one call).
+			var s_at := 0
+			while s_at < n:
+				var s_to := mini(s_at + COLLECT_SLICE, n)
+				walk.snapshot(recs, wctx, s_at, s_to)
+				s_at = s_to
+				if _until > 0 and s_at < n and Time.get_ticks_usec() > _until:
+					count("us_walk_snap", Time.get_ticks_usec() - t_snap)
+					count("us_build_recs", Time.get_ticks_usec() - t_recs)
+					await _wait_for_more()
+					if retired or my_serial != build_serial:
+						walk.unmark()
+						return -1
+					t_recs = Time.get_ticks_usec()
+					t_snap = t_recs
+			var id := JobPool.submit(Callable(walk, &"run"), JobPool.NEAR, "chunk walk", walk)
+			_walk_id = id
+			_walk_frame = Engine.get_process_frames()
+			_walk_jobs_live += 1
+			count("us_walk_snap", Time.get_ticks_usec() - t_snap)
+			count("walk_jobs")
+			count("walk_job_recs", int(walk.size()))
+			if _until > 0:
+				while not JobPool.is_done(id):
+					if _walk_stuck():
+						JobPool.wait(id)  # still queued (behind model reads on a small pool): run here now
+						count("walk_inline")
+						break
+					count("us_build_recs", Time.get_ticks_usec() - t_recs)
+					await _wait_for_more()  # (world.gd resumes it once the job is done: walk_waiting)
+					if retired or my_serial != build_serial:
+						_walk_end(id)
+						walk.unmark()  # (the job done or not: only the records read)
+						return -1
+					t_recs = Time.get_ticks_usec()
+			else:
+				var t_wait := Time.get_ticks_usec()
+				JobPool.wait(id)  # no deadline (tests, benches): done now
+				count("us_walk_wait", Time.get_ticks_usec() - t_wait)
+				t_recs += Time.get_ticks_usec() - t_wait
+			_walk_end(id)
+			if not walk.has_run() or not _walk_same(protos, shapes_on, walk_stamp):
+				walk.unmark()
+				walk = null  # new models, prototypes or packs while it ran: every slice walked live, as before
+				count("walk_stale")
 		var at := 0
 		while at < n:
 			var to := mini(at + COLLECT_SLICE, n)
@@ -1261,16 +1424,37 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 			ctx[2] = PipelineWarm._seen_mesh
 			if shapes_on:
 				_shape_tables(protos)  # (cleared in place when the models changed)
-			var slow: PackedInt32Array = nat.collect_rows(recs, at, to, ctx, kp, mp, fp)
+			var t_nat := Time.get_ticks_usec() if Probing.on else 0
+			var slow: PackedInt32Array
+			if walk != null and not _walk_same(protos, shapes_on, walk_stamp):
+				walk.unmark()
+				walk = null
+				count("walk_stale")
+			if walk != null:
+				var t_merge := Time.get_ticks_usec()
+				slow = walk.merge(at, to, [working, PipelineWarm._seen_mesh, ctx[5]], kp, mp, fp)
+				if walk.failed():
+					walk = null  # a record of this slice changed since the snapshot: this slice and the rest live
+					count("walk_stale")
+				count("us_walk_merge", Time.get_ticks_usec() - t_merge)
+			if walk == null:
+				slow = nat.collect_rows(recs, at, to, ctx, kp, mp, fp)
+			if Probing.on:
+				count("us_walk_native", Time.get_ticks_usec() - t_nat)
+				count("walk_slow_recs", slow.size())
 			keep.belt_lo = kp[6]
 			keep.belt_hi = kp[7]
 			mergeable.belt_lo = mp[6]
 			mergeable.belt_hi = mp[7]
 			var k := 0
+			var every := 3 if slice_tight else 15
 			for i in slow:
+				var t_sl := Time.get_ticks_usec() if Probing.on else 0
 				_walk_rec(recs[i], lists, protos, working, filter_merged, whole, scattered)
+				if Probing.on:
+					_probe_slow(recs[i], protos, t_sl)
 				k += 1
-				if _until > 0 and (k & 15) == 0 and Time.get_ticks_usec() > _until:
+				if _until > 0 and (k & every) == 0 and Time.get_ticks_usec() > _until:
 					count("us_build_recs", Time.get_ticks_usec() - t_recs)
 					await _wait_for_more()
 					if retired or my_serial != build_serial:
@@ -1290,11 +1474,12 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 				t_recs = Time.get_ticks_usec()
 		count("native_collect_recs", n)
 		if shapes_on:
-			count("walk_shape_hits", int(ctx[8]))
+			count("walk_shape_hits", int(ctx[8]) + (int(walk.hits()) if walk != null else 0))
 	else:
+		var every := 3 if slice_tight else 15
 		for rec in recs:
 			done += 1
-			if _until > 0 and (done & 15) == 0 and Time.get_ticks_usec() > _until:
+			if _until > 0 and (done & every) == 0 and Time.get_ticks_usec() > _until:
 				count("us_build_recs", Time.get_ticks_usec() - t_recs)
 				await _wait_for_more()
 				if retired or my_serial != build_serial:
@@ -1315,6 +1500,77 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 			if rank == 0:
 				lists.ore_near[rock] = (keep.by_model[rock] as Array).size()
 	return done
+
+
+## Whether this build's records' pass goes to a walk job (--build-walk-worker; walk-t5): a chunk's first.
+func _walk_job_ok(n: int) -> bool:
+	var first := not _walked
+	_walked = true
+	# Only a chunk's first walk (coming into view: its records new, mostly shape hits); later ones (a change, its
+	# records cached) are as cheap on the main thread as the snapshot and merge, and needn't wait a frame.
+	if not first or not build_walk_worker or walk_inline or n < WALK_JOB_MIN or _walk_jobs_live >= WALK_JOBS_MAX:
+		return false
+	if not JobPool.native():
+		return false  # (--job-pool=off: a WorkerThreadPool task can't be let go before it ends)
+	if not _walk_class_tried:
+		_walk_class_tried = true
+		_walk_class = ClassDB.class_exists(&"ChunkWalkNative")  # an older DLL: as before
+	return _walk_class
+
+
+static var _walk_class := false
+static var _walk_class_tried := false
+
+
+## What a walk job's rows were made from: the models, the shape tables' stamp (_shape_tables replaces it when they
+## change) and the pipelines known warm (a new save's); _walk_same says whether it still holds.
+func _walk_stamp(protos: ProtoDB, shapes_on: bool) -> Array:
+	if shapes_on:
+		_shape_tables(protos)
+	return [ModelLibrary.generation, _shapes_stamp if shapes_on else null, PipelineWarm._seen_mesh]
+
+
+func _walk_same(protos: ProtoDB, shapes_on: bool, stamp: Array) -> bool:
+	var now := _walk_stamp(protos, shapes_on)
+	return int(now[0]) == int(stamp[0]) and is_same(now[1], stamp[1]) and is_same(now[2], stamp[2])
+
+
+## Copies of the shape tables for a walk job ([shapes, counts]), made again only when they changed: templates are
+## only added (_note_shape, counted in _shapes_rev) or the tables emptied (_shape_tables), so a copy handed to a job
+## is never changed after.
+static func _shape_copies() -> Array:
+	if _copy_rev != _shapes_rev or _copy_sizes != Vector2i(_shapes.size(), _shape_counts.size()):
+		_shapes_copy = _shapes.duplicate()
+		_counts_copy = _shape_counts.duplicate()
+		_copy_rev = _shapes_rev
+		_copy_sizes = Vector2i(_shapes.size(), _shape_counts.size())
+	return [_shapes_copy, _counts_copy]
+
+
+static var _shapes_rev := 0
+static var _shapes_copy := {}
+static var _counts_copy := {}
+static var _copy_rev := -1
+static var _copy_sizes := Vector2i(-1, -1)
+
+
+## Lets the walk job `id` go (main thread): a running one is dropped once done (JobPool.release).
+func _walk_end(id: int) -> void:
+	if id < 0 or id != _walk_id:
+		return
+	JobPool.release(id)
+	_walk_id = -1
+	_walk_jobs_live -= 1
+
+
+## world.gd: this chunk's build waits for its walk job, not yet done (it isn't resumed, and costs no build budget).
+func walk_waiting() -> bool:
+	return _walk_id >= 0 and not JobPool.is_done(_walk_id) and not _walk_stuck()
+
+
+## The walk job still queued WALK_STUCK_FRAMES frames after it was handed over: the build runs it on the main thread.
+func _walk_stuck() -> bool:
+	return Engine.get_process_frames() - _walk_frame >= WALK_STUCK_FRAMES and not JobPool.started(_walk_id)
 
 
 ## A record's part of the records' pass (_walk_records; collect_rows hands those it doesn't take here).
@@ -1480,6 +1736,9 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 			if native_collect and not VARIED_TYPES.has(proto.type) and not rec.extra.has(ModelLibrary.PACK_KEY) \
 					and not (proto.type == "train-stop" and rec.extra.has("col")) and PipelineWarm._seen_mesh.has(mesh):
 				_note_shape(rec, proto, protos, mesh, mparts, is_belt, belt_kind)
+			elif tree_shape and native_collect and proto.type == "tree" and own_rings.is_empty() and not is_belt \
+					and not rec.extra.has(ModelLibrary.PACK_KEY) and PipelineWarm._seen_mesh.has(mesh):
+				_note_tree_shape(rec, proto, protos, mesh, mparts)
 		if rec.extra.has("cb"):
 			if _add_cargo_pieces(rec, mxform, p.by_model, p.recs_by_model, p.parts_by_model):
 				p.waiting = true
@@ -1560,7 +1819,9 @@ static func _shape_tables(protos: ProtoDB) -> void:
 	if stamp != _shapes_stamp:
 		_shapes.clear()
 		_shape_counts.clear()
+		_tree_shapes.clear()
 		_shapes_stamp = stamp
+		_shapes_rev += 1
 
 
 ## A resolved record's shape template kept for collect_rows (_walk_rec, where it fills the record cache): its
@@ -1579,13 +1840,35 @@ static func _note_shape(rec, proto: ProtoDB.EntityProto, protos: ProtoDB, mesh: 
 	if key < 0 or _shapes.has(key):
 		return
 	_shape_counts[base] = n
+	_shapes_rev += 1
 	var x0 := ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, Vector3.ZERO)
 	var rings0: Array = []
 	ContactShade.collect(rings0, proto.name, proto.type, mesh, x0, proto.box_min, proto.box_max, Vector2(proto.tile_size))
 	_shapes[key] = [mesh, parts, x0, is_belt, belt_kind, rings0]
 
 
+## --tree-shape: a resolved tree's template kept for collect_rows (_walk_rec, where it fills the record cache):
+## its mesh, parts and NatureLooks' shapes ([cum, shapes], or null: the plain yaw and size), from which
+## collect_rows makes each tree's own transform as _model_transform does. Trees have no contact rings.
+static func _note_tree_shape(rec, proto: ProtoDB.EntityProto, protos: ProtoDB, mesh: Mesh, parts: Array) -> void:
+	var nat := _shapes_native()
+	if nat == null or not nat.has_method(&"tree_xform"):
+		return  # (an older DLL: _walk_rec)
+	var base: int = nat.shape_base(rec)
+	if base < 0:
+		return
+	_shape_tables(protos)
+	var n := ModelLibrary.variant_count(proto.name, proto.type, rec.extra, rec.dir)
+	var key: int = nat.shape_key(rec, n)
+	if key < 0 or _tree_shapes.has(key):
+		return
+	_shape_counts[base] = n
+	_shapes_rev += 1
+	_tree_shapes[key] = [mesh, parts, NatureLooks.ready_shapes(proto.name)]
+
+
 ## collect_rows' row of a prototype id: [flags, type] (ROW_*; ChunkBuildNative).
+
 static func _proto_row(id: int, protos: ProtoDB) -> Array:
 	var proto: ProtoDB.EntityProto = protos.entity(id)
 	if proto == null or ModelLibrary.hidden(proto.name):
@@ -1749,6 +2032,7 @@ func _apply(w: Want, working: Dictionary, anim: Anim, budget: Budget) -> void:
 	if mmi == null:
 		mmi = _new_mmi(w.material)
 		_nodes[w.key] = mmi
+		FarChunks.added(self, w.key, mmi)  # --zoom-lod: no pop-in over a merged mesh
 		if budget != null:
 			budget.left -= maxi(w.mesh.get_surface_count(), 1)
 		count("mmi")
@@ -1823,11 +2107,20 @@ func _fill_buffer(mm: MultiMesh, mesh: Mesh, n: int, with_colors: bool, custom: 
 	mm.set_meta(MM_FILL, FILL_BUFFER)
 
 
+## --stutter-probe: a slow record's _walk_rec time by its type (w_sl_<type>), night-perf iteration 3.
+static func _probe_slow(rec, protos: ProtoDB, t0: int) -> void:
+	var pr: ProtoDB.EntityProto = protos.entity(rec.proto_id) if rec != null else null
+	Probing.add("sl_" + (pr.type if pr != null else "?"), t0)
+
+
 func _apply_prepared(w: Want, working: Dictionary, anim: Anim, budget: Budget) -> void:
+	var t_ap := Time.get_ticks_usec() if Probing.on else 0
 	var mmi: MultiMeshInstance3D = _nodes.get(w.key)
 	if mmi == null:
 		mmi = _new_mmi(w.material)
+		Probing.add("ap_new", t_ap)
 		_nodes[w.key] = mmi
+		FarChunks.added(self, w.key, mmi)  # --zoom-lod: no pop-in over a merged mesh
 		if budget != null:
 			budget.left -= maxi(w.mesh.get_surface_count(), 1)
 		count("mmi")
@@ -1836,7 +2129,9 @@ func _apply_prepared(w: Want, working: Dictionary, anim: Anim, budget: Budget) -
 	var st_buf := PackedFloat32Array()
 	if not w.use_buf:
 		# MultiMeshes mutated per-instance or on LOD mesh switch keep CPU data_cache.
+		var t_f := Time.get_ticks_usec() if Probing.on else 0
 		_fill(mmi.multimesh, _lod_mesh(mmi, w), w.xforms, w.colors, w.custom)
+		Probing.add("ap_fill_g" if w.group else ("ap_fill_s" if not w.switches.is_empty() else "ap_fill_l"), t_f)
 		_thin(mmi.multimesh, w.key if w.part == null else null)
 		if w.compute_bounds:
 			if not w.bounds_done and not w.xforms.is_empty():
@@ -1851,7 +2146,9 @@ func _apply_prepared(w: Want, working: Dictionary, anim: Anim, budget: Budget) -
 		if not w.switches.is_empty() and not w.group:
 			_draw_switches(w, mmi.multimesh, working)
 		if w.group:
+			var t_g := Time.get_ticks_usec() if Probing.on else 0
 			group = _add_group(mmi.multimesh, w.part, w.xforms, w.recs, working, anim)
+			Probing.add("ap_group", t_g)
 		if w.pack_lod_buf:
 			if w.buf.is_empty() and not w.xforms.is_empty():
 				w.buf = ChunkPrepJob.pack_buffer(w.xforms, w.colors, w.custom, w.upright)
@@ -1872,6 +2169,7 @@ func _apply_prepared(w: Want, working: Dictionary, anim: Anim, budget: Budget) -
 			mmi.set_instance_shader_parameter("f3d_paint_from", w.paint_from)
 		st_buf = w.buf
 	count("instances", w.xforms.size())
+	Probing.add("ap_buf" if w.use_buf else "ap_fill", t_ap)
 	var st: LodState = _lods.get(mmi)
 	if st != null:
 		st.from_apply = true
@@ -2019,14 +2317,7 @@ func update_lods(camera: Vector3, allowed_per_tile: float, allowed_flat: float, 
 		return
 	if _lod_fading > 0:
 		_advance_fades(delta)
-	var allowed := allowed_flat
-	if allowed < 0.0:
-		var x0 := coord.x * SIZE
-		var z0 := coord.y * SIZE
-		var dx := maxf(maxf(x0 - camera.x, camera.x - (x0 + SIZE)), 0.0)
-		var dz := maxf(maxf(z0 - camera.z, camera.z - (z0 + SIZE)), 0.0)
-		var dy := maxf(camera.y - LOD_HEIGHT, 0.0) if camera.y > 0.0 else -camera.y
-		allowed = sqrt(dx * dx + dy * dy + dz * dz) * allowed_per_tile
+	var allowed := lod_allowed(camera, allowed_per_tile, allowed_flat)
 	if not lod_partial and _lod_generation == ModelLods.level_generation and _lod_allowed > 0.0 \
 			and absf(allowed - _lod_allowed) <= _lod_allowed * LOD_LOOK_AGAIN:
 		return
@@ -2043,6 +2334,36 @@ func update_lods(camera: Vector3, allowed_per_tile: float, allowed_flat: float, 
 			lod_last_switches += 1
 	_lod_allowed = maxf(allowed, 1e-6)
 	_lod_generation = ModelLods.level_generation
+
+
+## The tiles of error allowed at the chunk's nearest point (up to LOD_HEIGHT) from `camera` (see update_lods).
+func allowed_at(camera: Vector3, allowed_per_tile: float, allowed_flat: float) -> float:
+	if allowed_flat >= 0.0:
+		return allowed_flat
+	var x0 := coord.x * SIZE
+	var z0 := coord.y * SIZE
+	var dx := maxf(maxf(x0 - camera.x, camera.x - (x0 + SIZE)), 0.0)
+	var dz := maxf(maxf(z0 - camera.z, camera.z - (z0 + SIZE)), 0.0)
+	var dy := maxf(camera.y - LOD_HEIGHT, 0.0) if camera.y > 0.0 else -camera.y
+	return sqrt(dx * dx + dy * dy + dz * dz) * allowed_per_tile
+
+
+## The tiles of error update_lods allows here: from `camera`, and within --zoom-lod's guard round the
+## character no more than the character-anchored measure allows.
+func lod_allowed(camera: Vector3, allowed_per_tile: float, allowed_flat: float) -> float:
+	var allowed := allowed_at(camera, allowed_per_tile, allowed_flat)
+	if zoom_guard_on and guarded():
+		allowed = minf(allowed, allowed_at(zoom_guard_at, zoom_guard_per_tile, zoom_guard_flat))
+	return allowed
+
+
+## Whether the chunk is within ZoomLod.NEAR_GUARD tiles of the character (--zoom-lod's guard).
+func guarded() -> bool:
+	var x0 := float(coord.x * SIZE)
+	var z0 := float(coord.y * SIZE)
+	var dx := maxf(maxf(x0 - zoom_guard_focus.x, zoom_guard_focus.x - (x0 + SIZE)), 0.0)
+	var dz := maxf(maxf(z0 - zoom_guard_focus.y, zoom_guard_focus.y - (z0 + SIZE)), 0.0)
+	return dx * dx + dz * dz <= ZoomLod.NEAR_GUARD * ZoomLod.NEAR_GUARD
 
 
 ## Moves active cross-fades on by `delta` without switching any model's level (world.gd _lod_fades).
@@ -2078,10 +2399,15 @@ func _switch_level(mmi: MultiMeshInstance3D, st: LodState, level: int, levels: A
 		mm.mesh = to
 		if lod_mesh_touch and mm.instance_count > 0:
 			_touch_after_mesh_swap(mm, st)
-	if lod_snap:
+	if lod_snap or merge_fading:
 		return
 	if ModelLods.FADE_SECONDS <= 0.0 or ModelLods.full_detail or not mmi.visible or not mmi.is_inside_tree() or mm.instance_count == 0 or before == null:
 		return
+	if fade_budget == 0:
+		count("lod_fades_capped")
+		return  # (this frame's cross-fades started: switched at once)
+	if fade_budget > 0:
+		fade_budget -= 1
 	var copy := MultiMesh.new()
 	copy.transform_format = mm.transform_format
 	if lod_cpu_copy and not st.buffer.is_empty() and st.group == null and st.switches.is_empty():
@@ -2139,6 +2465,7 @@ func _switch_level(mmi: MultiMeshInstance3D, st: LodState, level: int, levels: A
 			if value != null:
 				node.set_instance_shader_parameter(param, value)
 	node.set_instance_shader_parameter(&"f3d_lod_fade", 2.0)
+	count("lod_fades")  # (a cross-fade copy and node made: the stutter probe's fly legs, cam-spike F3)
 	add_child(node)
 	mmi.set_instance_shader_parameter(&"f3d_lod_fade", 0.0)
 	st.fade = node
@@ -2183,6 +2510,15 @@ func lod_fading() -> bool:
 	return _lod_fading > 0
 
 
+## Ends every level cross-fade here at once (far_chunks.gd: a merge's cross-fade uses the same
+## f3d_lod_fade on these MultiMeshes).
+func end_lod_fades() -> void:
+	if _lod_fading <= 0:
+		return
+	for mmi: MultiMeshInstance3D in _lods:
+		_end_fade(mmi, _lods[mmi])
+
+
 func _advance_fades(delta: float) -> void:
 	for mmi: MultiMeshInstance3D in _lods:
 		var st: LodState = _lods[mmi]
@@ -2200,7 +2536,10 @@ func _advance_fades(delta: float) -> void:
 func _end_fade(mmi: MultiMeshInstance3D, st: LodState) -> void:
 	if st.fade == null:
 		return
-	st.fade.free()
+	if lod_fade_free_later:
+		FreeLater.node(st.fade)  # hidden now, its MultiMesh copy freed in a later frame's slice
+	else:
+		st.fade.free()
 	st.fade = null
 	_lod_fading -= 1
 	if is_instance_valid(mmi):
@@ -2532,7 +2871,9 @@ func _build_group(part: ModelLibrary.AnimPart, xforms: Array, recs: Array) -> An
 ## A moving part's or glowing model's instances, handed to anim.gd, which sets them to where their
 ## entities' states have them now (most move in the shader from there).
 func _add_group(mm: MultiMesh, part: ModelLibrary.AnimPart, xforms: Array, recs: Array, working: Dictionary, anim: Anim) -> Anim.Group:
+	var t_gb := Time.get_ticks_usec() if Probing.on else 0
 	var group := _build_group(part, xforms, recs)
+	Probing.add("ap_gbuild", t_gb)
 	group.mm = mm
 	Anim.place(group, anim, working)
 	anim_groups.append(group)

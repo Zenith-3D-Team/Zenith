@@ -1,8 +1,377 @@
 extends "res://tests/ui_test_base.gd"
 ## UI test sections: belts.
 
+## The owner: "Using Z to place items on the belt doesn't automatically add it to the Zenith belt simulation. It does a
+## weird fake slow-mo moving, then doesn't show until a sweeping check picks it up in the actual sim." With
+## --belt-drop-sim (on) Z puts the item into the simulation at once where it lands (an id of its own, no stand-in
+## card, no glide), going with its lane as any simulated item; on the tick of the bridge's put the game's item takes
+## its place there, and the bridge's next read of the lane (`sl`) agrees with what is drawn. On a moving and on a
+## standing lane; belt_sim.gd and its C++ twin, records and BeltDrawNative alike. Off: the card, as before.
+func _belt_drop_sim() -> void:
+	const Arms := preload("res://scripts/world/inserter_arms.gd")
+	var was := [BeltItemsScript.Job.view_cull, BeltItemsScript.State.force_gd, BeltItemsScript.State.draw_native,
+		BeltItemsScript.drop_show_now, BeltItemsScript.drop_glide, BeltItemsScript.drop_sim, Arms.events, Arms.handoff]
+	Arms.events = true
+	Arms.handoff = true
+	BeltItemsScript.Job.view_cull = false
+	BeltItemsScript.drop_show_now = true
+	BeltItemsScript.drop_glide = true
+	BeltItemsScript.drop_sim = true
+	var twins: Array = [[true, false]]
+	if ClassDB.class_exists("BeltSimNative"):
+		twins.append([false, false])
+		twins.append([false, true])
+	var vis := func(items, uid: int) -> bool:
+		if not items.has_item(uid):
+			return false
+		var sh: float = items.show_of(uid)
+		var hd: float = items.hide_of(uid)
+		return (sh < 0.0 or sh <= items._drawn + 0.001) and (hd < 0.0 or hd > items._drawn)
+	for tw: Array in twins:
+		BeltItemsScript.State.force_gd = bool(tw[0])
+		BeltItemsScript.State.draw_native = bool(tw[1])
+		var what := "%s/%s" % ["belt_sim.gd" if tw[0] else "BeltSimNative", "BeltDrawNative" if tw[1] else "GDScript"]
+		for step: int in [8, 0]:
+			var moving: bool = step > 0
+			var how := "moving" if moving else "standing"
+			var items = BeltItemsScript.new()
+			add_child(items)
+			items._sync = true
+			# One lane along +x, its exit at (2, 10), moving `step`/256 a tick (0: standing); nothing on it.
+			_bs_feed(items, 1990, {"lm": _bs_lane(9, 1, 256, step, 2.0, 10.0, 1.0, 10.0)})
+			for k in range(1991, 2000):
+				_bs_feed(items, k, {}, 1)
+			var prov: int = BeltItemsScript.Job.DROP_SIM_UID0 + 1
+			items.position_of(prov)
+			items.position_of(777)
+			items.predict_drop(3, 1.5, 10.1)
+			_bs_feed(items, 2000, {}, 1)
+			var p0: Variant = items.position_of(prov)
+			var in_sim: bool = vis.call(items, prov) and p0 is Vector3
+			var diag := "has %s show %.1f hide %.1f drawn %.1f" % [items.has_item(prov), items.show_of(prov), items.hide_of(prov), items._drawn]
+			check(in_sim and items.drops_shown().is_empty() and absf((p0 as Vector3).x - 1.5) < 0.04 and absf((p0 as Vector3).z - 10.0) < 0.02,
+				"drop sim (%s, %s): Z puts the item into the simulation at once where it lands (%s), no stand-in card (%d; %s)" % [
+					what, how, p0, items.drops_shown().size(), diag])
+			# The bridge's put of the game's item 777 on tick 2001 (the tick after its newest update: the game's clock runs
+			# ahead of the drawn one) where Z put it, told at once (drop_put).
+			var put_tick := 2001
+			var put_pos := 128
+			var at0 := int(items._state.sim.tick)
+			items.handle({"t": "ie", "k": put_tick, "n": 6, "p": 2, "part": 1, "parts": 1, "l": [6, 0, put_tick, 9, put_pos, 777, 3, 1, 1]})
+			# A few ticks on, before the drawn clock reaches the put: a simulated item, going with its lane at its speed
+			# (or standing).
+			var xs: Array = []
+			for k in range(2001, 2007):
+				_bs_feed(items, k, {}, 1)
+				var pk: Variant = items.position_of(prov)
+				xs.append((pk as Vector3).x if pk is Vector3 else NAN)
+			var full_speed := true
+			for j in range(1, xs.size()):
+				var dx: float = float(xs[j]) - float(xs[j - 1])
+				if is_nan(dx) or (moving and (dx < -0.0005 or dx > step / 256.0 + 0.002)) or (not moving and absf(dx) > 0.0005):
+					full_speed = false
+			var moved: float = float(xs[-1]) - (p0 as Vector3).x if p0 is Vector3 else NAN
+			check(full_speed and (moved > 0.06 if moving else absf(moved) < 0.001),
+				"drop sim (%s, %s): before the bridge's put it goes with its lane at the lane's speed, no slow glide (moved %.3f: %s)" % [
+					what, how, moved, xs])
+			# On the put's tick the game's item takes the place of ours, one item drawn at every tick, never two, never
+			# none. On a moving lane ours ran ahead of the game's from the simulation's tick at the drop to the put's: the
+			# most it can step back there.
+			var both := false
+			var none := false
+			var jump := 0.0
+			var last_x := float(xs[-1])
+			for k in range(2007, 2022):
+				_bs_feed(items, k, {}, 1)
+				var a: bool = vis.call(items, prov)
+				var b: bool = vis.call(items, 777)
+				both = both or (a and b)
+				none = none or (not a and not b)
+				var pk: Variant = items.position_of(777 if b else prov)
+				if pk is Vector3:
+					var dx: float = (pk as Vector3).x - last_x
+					jump = maxf(jump, absf(dx - (step / 256.0 if moving else 0.0)))
+					last_x = (pk as Vector3).x
+			var most := step / 256.0 * float(put_tick - at0) + 0.02
+			check(not both and not none and not items.has_item(prov) and items.has_item(777) and jump <= most,
+				"drop sim (%s, %s): the bridge's put takes over there (both %s, none %s, own left %s, step back %.3f tile, at most %.3f)" % [
+					what, how, both, none, items.has_item(prov), jump, most])
+			print("drop sim (%s, %s): step back at the put %.3f tile (simulation's tick at the drop %d, put %d)" % [what, how, jump, at0, put_tick])
+			# The bridge's read of the lane right after (drop_read_now), where the game has 777: one item, the game's.
+			var rk := 2022
+			var game_pos := maxi(put_pos - step * (rk - put_tick), 0)
+			_bs_feed(items, rk, {"sl": [9, rk, 1, 777, 3, game_pos, 1]}, 1)
+			for k in range(rk + 1, rk + 4):
+				_bs_feed(items, k, {}, 1)
+			check(items.has_item(777) and not items.has_item(prov) and items.count() == 1,
+				"drop sim (%s, %s): the bridge's next read of the lane has the same one item (count %d)" % [what, how, items.count()])
+			items.queue_free()
+		# Never told: ours leaves after DROP_SHOW_MSEC. Off: the card as before.
+		var it2 = BeltItemsScript.new()
+		add_child(it2)
+		it2._sync = true
+		_bs_feed(it2, 1990, {"lm": _bs_lane(9, 1, 256, 0, 2.0, 10.0, 1.0, 10.0)})
+		for k in range(1991, 2000):
+			_bs_feed(it2, k, {}, 1)
+		it2.predict_drop(3, 1.5, 10.1)
+		_bs_feed(it2, 2000, {}, 1)
+		var had: bool = it2.has_item(BeltItemsScript.Job.DROP_SIM_UID0 + 1)
+		for pe: Array in it2._state.drop_prov:
+			pe[2] = int(pe[2]) - BeltItemsScript.DROP_SHOW_MSEC - 1
+		for k in range(2001, 2006):
+			_bs_feed(it2, k, {}, 1)
+		check(had and not it2.has_item(BeltItemsScript.Job.DROP_SIM_UID0 + 1), "drop sim (%s): one the bridge never confirms leaves after %d ms" % [what, BeltItemsScript.DROP_SHOW_MSEC])
+		BeltItemsScript.drop_sim = false
+		it2.predict_drop(3, 1.5, 10.1)
+		_bs_feed(it2, 2006, {}, 1)
+		check(it2.drops_shown().size() == 1 and not it2.has_item(BeltItemsScript.Job.DROP_SIM_UID0 + 2), "drop sim (%s): --belt-drop-sim=off shows the card as before" % what)
+		BeltItemsScript.drop_sim = true
+		it2.queue_free()
+	BeltItemsScript.Job.view_cull = was[0]
+	BeltItemsScript.State.force_gd = was[1]
+	BeltItemsScript.State.draw_native = was[2]
+	BeltItemsScript.drop_show_now = was[3]
+	BeltItemsScript.drop_glide = was[4]
+	BeltItemsScript.drop_sim = was[5]
+	Arms.events = was[6]
+	Arms.handoff = was[7]
+
+
+## The owner: "the pickup animation should be used in reverse when we Z an item down". With --zdrop-anim (on) a Z drop
+## flies from the character to where it lands (FlyingItems.fly_drop, the pick-up's flight backwards) and nothing is put
+## on the belt ahead: the flight is moved to the lane's spot, and on the bridge's put it lands as the drawn clock
+## reaches the put's tick, where the game put it; the game's item is drawn from then there, so no step back. On a
+## moving lane, belt_sim.gd and its C++ twin alike. Off (no flight): --belt-drop-sim's own item, as before.
+func _belt_zdrop_anim() -> void:
+	const Arms := preload("res://scripts/world/inserter_arms.gd")
+	const Flying := preload("res://scripts/ui/factorio/flying_items.gd")
+	var was := [BeltItemsScript.Job.view_cull, BeltItemsScript.State.force_gd, BeltItemsScript.drop_show_now,
+		BeltItemsScript.drop_sim, Arms.events, Arms.handoff, BeltItemsScript.zdrop_land]
+	Arms.events = true
+	Arms.handoff = true
+	BeltItemsScript.Job.view_cull = false
+	BeltItemsScript.drop_show_now = true
+	BeltItemsScript.drop_sim = true
+	BeltItemsScript.zdrop_land = false  # (--zdrop-wait=put: the flight waits for the put, as it was)
+	var twins: Array = [true]
+	if ClassDB.class_exists("BeltSimNative"):
+		twins.append(false)
+	var vis := func(items, uid: int) -> bool:
+		if not items.has_item(uid):
+			return false
+		var sh: float = items.show_of(uid)
+		var hd: float = items.hide_of(uid)
+		return (sh < 0.0 or sh <= items._drawn + 0.001) and (hd < 0.0 or hd > items._drawn)
+	var step := 8
+	for gd: bool in twins:
+		BeltItemsScript.State.force_gd = gd
+		var what := "belt_sim.gd" if gd else "BeltSimNative"
+		var flyer = Flying.new()
+		add_child(flyer)
+		var items = BeltItemsScript.new()
+		add_child(items)
+		items._sync = true
+		items.drop_flyer = flyer
+		_bs_feed(items, 1990, {"lm": _bs_lane(9, 1, 256, step, 2.0, 10.0, 1.0, 10.0)})
+		for k in range(1991, 2000):
+			_bs_feed(items, k, {}, 1)
+		var secs: float = items.drop_flight_seconds()
+		var fid: int = flyer.fly_drop("iron-plate", 1, "character", Vector3(1.5, 0.25, 10.1), secs)
+		var f0: Array = flyer.flight(fid)
+		var end0 := int(f0[5]) if not f0.is_empty() else -1
+		items.predict_drop(3, 1.5, 10.1, fid)
+		_bs_feed(items, 2000, {}, 1)
+		var f1: Array = flyer.flight(fid)
+		var to1: Variant = f1[3] if not f1.is_empty() else null
+		check(fid > 0 and bool(f1[6]) and to1 is Vector3 and absf((to1 as Vector3).x - 1.5) < 0.04 and absf((to1 as Vector3).z - 10.0) < 0.02
+			and items.count() == 0 and items.drops_shown().is_empty() and not items.has_item(BeltItemsScript.Job.DROP_SIM_UID0 + 1),
+			"zdrop anim (%s): Z flies the item from the character to the lane's spot (%s), nothing on the belt ahead (count %d, cards %d)" % [
+				what, to1, items.count(), items.drops_shown().size()])
+		var put_tick := 2001
+		var put_pos := 128
+		items.handle({"t": "ie", "k": put_tick, "n": 6, "p": 2, "part": 1, "parts": 1, "l": [6, 0, put_tick, 9, put_pos, 777, 3, 1, 1]})
+		var drawn_then: float = items._drawn
+		var heard_ms := Time.get_ticks_msec()
+		_bs_feed(items, 2001, {}, 1)
+		var f2: Array = flyer.flight(fid)
+		var end2 := int(f2[5]) if not f2.is_empty() else -1
+		var want := heard_ms + int(maxf(0.0, float(put_tick) - drawn_then) / items._clock.rate * 1000.0)
+		var land: Variant = f2[3] if not f2.is_empty() else null
+		check(end2 > 0 and absi(end2 - want) <= 60 and land is Vector3 and absf((land as Vector3).x - 1.5) < 0.04,
+			"zdrop anim (%s): the bridge's put lands the flight as the drawn clock reaches the put, where the game put it (end %d ms from the drop's %d, want %d; at %s)" % [
+				what, end2 - heard_ms, end0 - heard_ms, want - heard_ms, land])
+		# The game's item from the put's tick: first drawn where the flight landed, going on with its lane, no step back.
+		var first: Variant = null
+		var last_x := NAN
+		var back := 0.0
+		for k in range(2002, 2016):
+			_bs_feed(items, k, {}, 1)
+			if vis.call(items, 777):
+				var pk: Variant = items.position_of(777)
+				if pk is Vector3:
+					if first == null:
+						first = pk
+					elif not is_nan(last_x):
+						back = maxf(back, last_x - (pk as Vector3).x)
+					last_x = (pk as Vector3).x
+		var gap := absf((first as Vector3).x - (land as Vector3).x) if first is Vector3 and land is Vector3 else INF
+		check(first is Vector3 and gap <= step / 256.0 * 2.0 + 0.01 and back <= 0.0005 and items.count() == 1,
+			"zdrop anim (%s): the game's item is drawn from where the flight landed (%.3f tile off, step back %.4f, count %d)" % [
+				what, gap, back, items.count()])
+		print("zdrop anim (%s): landing %.3f tile from the game's item, step back %.4f" % [what, gap, back])
+		items.queue_free()
+		flyer.queue_free()
+	BeltItemsScript.Job.view_cull = was[0]
+	BeltItemsScript.State.force_gd = was[1]
+	BeltItemsScript.drop_show_now = was[2]
+	BeltItemsScript.drop_sim = was[3]
+	Arms.events = was[4]
+	Arms.handoff = was[5]
+	BeltItemsScript.zdrop_land = was[6]
+
+
+## The owner: "when placing items with Z on a belt they don't immediately show up, and the check for them on place is
+## sometimes delayed, making them never appear." With --zdrop-wait=land (on) the flight is short and a stand-in goes into
+## the belt simulation at once, unseen till the flight ends: the bridge's put in time lands the flight on the game's
+## item (the stand-in never seen); a late put lands it on the stand-in, the game's item taking its place on the put's
+## tick; no put (refused) takes the stand-in off after DROP_LAND_WAIT_MSEC. Each drop is on screen from its first frame
+## (the icon, then one item on the belt), never two items for one drop, no step back. belt_sim.gd and its C++ twin.
+func _belt_zdrop_show() -> void:
+	const Arms := preload("res://scripts/world/inserter_arms.gd")
+	const Flying := preload("res://scripts/ui/factorio/flying_items.gd")
+	var was := [BeltItemsScript.Job.view_cull, BeltItemsScript.State.force_gd, BeltItemsScript.drop_show_now,
+		BeltItemsScript.drop_sim, Arms.events, Arms.handoff, BeltItemsScript.zdrop_land]
+	Arms.events = true
+	Arms.handoff = true
+	BeltItemsScript.Job.view_cull = false
+	BeltItemsScript.drop_show_now = true
+	BeltItemsScript.drop_sim = true
+	BeltItemsScript.zdrop_land = true
+	var twins: Array = [true]
+	if ClassDB.class_exists("BeltSimNative"):
+		twins.append(false)
+	var vis := func(items, uid: int) -> bool:
+		if not items.has_item(uid):
+			return false
+		var sh: float = items.show_of(uid)
+		var hd: float = items.hide_of(uid)
+		return (sh < 0.0 or sh <= items._drawn + 0.001) and (hd < 0.0 or hd > items._drawn)
+	var step := 8
+	var u0: int = BeltItemsScript.Job.DROP_SIM_UID0
+	for gd: bool in twins:
+		BeltItemsScript.State.force_gd = gd
+		var what := "belt_sim.gd" if gd else "BeltSimNative"
+		# case: [name, the drops' put ticks (-1: never), the feed tick each put is told on]
+		for cs: Array in [["on time", [2001], [2000]], ["0.5 s late", [2001], [2030]], ["refused", [-1], [-1]],
+				["two quick drops", [2001, 2007], [2000, 2006]]]:
+			var name: String = cs[0]
+			var puts: Array = cs[1]
+			var told: Array = cs[2]
+			var flyer = Flying.new()
+			add_child(flyer)
+			var items = BeltItemsScript.new()
+			add_child(items)
+			items._sync = true
+			items.drop_flyer = flyer
+			_bs_feed(items, 1990, {"lm": _bs_lane(9, 1, 256, step, 2.0, 10.0, 1.0, 10.0)})
+			for k in range(1991, 2000):
+				_bs_feed(items, k, {}, 1)
+			var fids: Array = []
+			var ends0: Array = []
+			var short := true
+			var game_uids: Array = []
+			for j in puts.size():
+				game_uids.append(777 + j)
+			var k := 2000
+			var drop_ks: Array = [2000, 2006]
+			var landed_on: Array = []  # per drop: the drawn tick its flight was meant to end (its stand-in's show tick)
+			var none_frames := 0
+			var none_at: Array = []
+			var both_frames := 0
+			var back := 0.0
+			var last_x: Array = []
+			var first_drawn: Array = []
+			for j in puts.size():
+				last_x.append(NAN)
+				first_drawn.append(-1.0)
+			while k < 2060:
+				for j in puts.size():
+					if k == int(drop_ks[j]):
+						var secs: float = items.drop_flight_seconds()
+						short = short and secs <= BeltItemsScript.DROP_FLY_MAX_SEC + 0.001
+						var fid: int = flyer.fly_drop("iron-plate", 1, "character", Vector3(1.5, 0.25, 10.1), secs)
+						fids.append(fid)
+						ends0.append(int(flyer.flight(fid)[5]))
+						items.predict_drop(3, 1.5, 10.1, fid)
+					if k == int(told[j]):
+						var t := int(puts[j])
+						items.handle({"t": "ie", "k": t, "n": 6, "p": 2, "part": 1, "parts": 1, "l": [6, 0, t, 9, 128, game_uids[j], 3, 1, 1]})
+				if name == "refused" and k == 2040:
+					for pe: Array in items._state.drop_prov:
+						pe[2] = int(pe[2]) - BeltItemsScript.DROP_LAND_WAIT_MSEC - 1
+				_bs_feed(items, k, {}, 1)
+				# Each drop: in the air till its flight's end in drawn ticks (its stand-in's show tick, or the put's
+				# tick when the put landed it), then exactly one item on the belt for it.
+				for j in fids.size():
+					var prov: int = u0 + j + 1
+					if landed_on.size() <= j:
+						landed_on.append(float(items._state.drop_handoffs.get(prov, -1)))
+					var a: bool = vis.call(items, prov)
+					var b: bool = vis.call(items, int(game_uids[j]))
+					var ft := float(landed_on[j])
+					if int(puts[j]) >= 0 and int(told[j]) <= k:
+						ft = minf(ft, float(puts[j])) if (int(flyer.flight(fids[j])[5]) if not flyer.flight(fids[j]).is_empty() else 0) < int(ends0[j]) else ft
+					if a and b:
+						both_frames += 1
+					var in_air: bool = items._drawn < ft
+					var refused_gone: bool = name == "refused" and k > 2040
+					if not in_air and not a and not b and not refused_gone:
+						none_frames += 1
+						none_at.append("%.2f sh %.2f hd %.2f has %s" % [items._drawn, items.show_of(u0 + j + 1), items.hide_of(u0 + j + 1), items.has_item(u0 + j + 1)])
+					if a or b:
+						var pk: Variant = items.position_of(int(game_uids[j]) if b else prov)
+						if pk is Vector3:
+							if float(first_drawn[j]) < 0.0:
+								first_drawn[j] = items._drawn
+							elif not is_nan(float(last_x[j])):
+								back = maxf(back, float(last_x[j]) - (pk as Vector3).x)
+							last_x[j] = (pk as Vector3).x
+				k += 1
+			var diag := "flight ends at drawn %s, first item drawn %s, drawn now %.1f, none at %s" % [landed_on, first_drawn, items._drawn, none_at]
+			check(short and fids.size() == puts.size() and not landed_on.has(-1.0),
+				"zdrop show (%s, %s): every Z flies at once, at most %.2f s, a stand-in in the simulation (%s)" % [what, name, BeltItemsScript.DROP_FLY_MAX_SEC, diag])
+			check(none_frames == 0 and both_frames == 0 and back <= 0.03,
+				"zdrop show (%s, %s): from the flight's end one item on the belt for each drop, never none, never two, no step back (none %d, both %d frames, back %.3f tile; %s)" % [
+					what, name, none_frames, both_frames, back, diag])
+			if name == "refused":
+				check(not items.has_item(u0 + 1) and items.count() == 0,
+					"zdrop show (%s): a drop the game never put leaves after %d ms (count %d)" % [what, BeltItemsScript.DROP_LAND_WAIT_MSEC, items.count()])
+			else:
+				var gone := true
+				for j in puts.size():
+					gone = gone and not items.has_item(u0 + j + 1) and items.has_item(int(game_uids[j]))
+				check(gone and items.count() == puts.size(),
+					"zdrop show (%s, %s): the game's items took over, no stand-in left (count %d)" % [what, name, items.count()])
+			if name == "on time":
+				var e1: Array = flyer.flight(fids[0])
+				check(e1.is_empty() or int(e1[5]) <= int(ends0[0]),
+					"zdrop show (%s): a put in time lands the flight on it, never later than planned" % what)
+			print("zdrop show (%s, %s): none %d both %d back %.3f; %s" % [what, name, none_frames, both_frames, back, diag])
+			items.queue_free()
+			flyer.queue_free()
+	BeltItemsScript.Job.view_cull = was[0]
+	BeltItemsScript.State.force_gd = was[1]
+	BeltItemsScript.drop_show_now = was[2]
+	BeltItemsScript.drop_sim = was[3]
+	Arms.events = was[4]
+	Arms.handoff = was[5]
+	BeltItemsScript.zdrop_land = was[6]
+
+
 func _belt_drop_show() -> void:
 	const Arms := preload("res://scripts/world/inserter_arms.gd")
+	var was_sim: bool = BeltItemsScript.drop_sim
+	BeltItemsScript.drop_sim = false  # (the card and glide: --belt-drop-sim=off)
 	var was_cull: bool = BeltItemsScript.Job.view_cull
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var was_dn: bool = BeltItemsScript.State.draw_native
@@ -137,13 +506,13 @@ func _belt_drop_show() -> void:
 			_bs_feed(items, k, {}, 1)
 		items.handle({"t": "ie", "k": 2061, "n": 6, "p": 2, "part": 1, "parts": 1, "l": [6, 0, 2061, 9, 128, 779, 3, 1, 1]})
 		var lag_show := -1.0
-		for k in range(2061, 2068):
+		for k in range(2061, 2072):
 			_bs_feed(items, k, {}, 1)
 			if items.show_of(779) >= 0.0 and lag_show < 0.0:
 				lag_show = items.show_of(779)
 		check(lag_show >= 2061.0 and lag_show <= float(2061 + BeltItemsScript.DROP_MAX_CATCHUP),
 			"Z-drop (%s): high-lag catchup is capped at +%d ticks (show_of=%.1f)" % [what, BeltItemsScript.DROP_MAX_CATCHUP, lag_show])
-		for k in range(2068, 2080):
+		for k in range(2072, 2080):
 			_bs_feed(items, k, {}, 1)
 		# (b) Pickup cancel: picked up (EV_PICKED) before handoff clears drop card immediately.
 		items.predict_drop(3, 1.5, 10.1)
@@ -205,6 +574,7 @@ func _belt_drop_show() -> void:
 	BeltItemsScript.Job.view_cull = was_cull
 	Arms.events = was_ev
 	Arms.handoff = was_ho
+	BeltItemsScript.drop_sim = was_sim
 
 
 ## K9 (owner: "when an item is picked up off a belt the items behind it jump to the start of the belt instead
@@ -2611,9 +2981,12 @@ func _track3_gpu_opts() -> void:
 	var fd_on: float = lk._focus_distance()
 	LooksScript.grade_focus_uniform = false
 	var fd_off: float = lk._focus_distance()
-	var cg_path := ProjectSettings.globalize_path("res://").path_join("../addons-src/cinematic-shaders/shaders/cinematic_grade.gdshader")
-	var cg_text := FileAccess.get_file_as_string(cg_path)
+	var cg_path: String = AddonSources.file("cinematic-shaders", "shaders/cinematic_grade.gdshader")
+	var cg_text := FileAccess.get_file_as_string(cg_path) if cg_path != "" else ""
 	var cg_ok := cg_text.contains("look_focus_dist") and cg_text.contains("fast_night_clouds")
+	if cg_path == "":
+		print(AddonSources.skip_note("cinematic-shaders"))
+		cg_ok = not AddonSources.required()
 	check(fd_on > 30.0 and fd_on <= 600.0 and is_zero_approx(fd_off) and cg_ok,
 		"looks focus uniform & night clouds: focus=%.1f, off=%.1f, shader updated=%s" % [fd_on, fd_off, str(cg_ok)])
 
@@ -2928,6 +3301,670 @@ func _belt_lane_inset_far() -> void:
 			for lane in 2:
 				for f in [0.0, 0.5, 1.0]:
 					var r := (BeltLanesScript.Job.curve_point(at2, d, way, lane, f, 0.21) - corner).length()
-					check(absf(absf(r - 0.5) - 0.21) < 0.002, "far curve d %d way %d lane %d f %.1f radius %.3f" % [d, way, lane, f, r])
+					# (--belt-curve-speed: the pack's offset at the curve's ends, blended towards Factorio's mid-curve.)
+					var want_off: float = 0.21 + (BeltLanesScript.LaneInset.curve_blend() * (BeltLanesScript.LANE - 0.21) if f == 0.5 else 0.0)
+					check(absf(absf(r - 0.5) - want_off) < 0.002, "far curve d %d way %d lane %d f %.1f radius %.3f (offset %.3f)" % [d, way, lane, f, r, want_off])
 				radii.append(signf((BeltLanesScript.Job.curve_point(at2, d, way, lane, 0.5, 0.21) - corner).length() - 0.5))
 			check(radii[0] != radii[1], "far curve lanes on either side of the middle radius (d %d way %d)" % [d, way])
+
+
+## --far-belt-items (belt_lanes.gd far_distance): past the Belt item distance, out to the real chunks drawn, lanes show
+## what they last carried (`bfar` r); the simulated square (near) stays the Belt item distance. off: no icons past it.
+func _far_belt_items_distance() -> void:
+	# View 5 chunks: the camera's cone reaches 8 chunks, the corners of 9 * 32 tiles sqrt 2 out, + 32: 440 tiles.
+	check(BeltLanesScript.far_distance(96, 5, "view") == 440, "far icons to the farthest real chunk drawn: %d" % BeltLanesScript.far_distance(96, 5, "view"))
+	check(BeltLanesScript.far_distance(96, 5, "view") >= ceili(5 * 32 * sqrt(2.0)), "past the view square's corners")
+	check(BeltLanesScript.far_distance(600, 2, "view") == 600, "never nearer than the Belt item distance")
+	check(BeltLanesScript.far_distance(96, 5, "off") == 96, "off: as before, only as far as the Belt item distance")
+	check(BeltLanesScript.far_distance(0, 5, "view") == 0, "Belt item distance 0: nothing drawn, as before")
+	check(BeltLanesScript.far_distance(96, 5, "300") == 300, "tiles given")
+	check(BeltLanesScript.far_distance(96, 64, "view") == BeltLanesScript.FAR_ITEMS_MAX, "the bridge's cap")
+
+
+## The owner: "a gap in time between unloading the real items and the distant ones loading in". An item whose lane
+## leaves the square (`dl`, the square smaller) stands where it is past KEEP_UPDATES jobs while no far icon is drawn on
+## its belt's tile, also when its chunk already has icons elsewhere, and goes once one is (never two); one kept goes when
+## the square takes its spot back (the simulation draws it again). GDScript and BeltDrawNative alike.
+## Off (--far-handover=old): it goes after KEEP_UPDATES jobs, a bare belt until the far round reaches it.
+func _far_handover() -> void:
+	const FarLanes := preload("res://tests/fake_far_lanes.gd")
+	BeltItemsScript.Job.view_cull = false
+	var was_gd: bool = BeltItemsScript.State.force_gd
+	var was_native: bool = BeltItemsScript.State.draw_native
+	var was_hold: bool = BeltItemsScript.Job.far_hold
+	var draws := [false]
+	if ClassDB.class_exists("BeltDrawNative") and ClassDB.class_exists("BeltSimNative"):
+		draws.append(true)
+	var tile := BeltItemsScript.Job.tile_key(30, 10)
+	for draw_nat in draws:
+		BeltItemsScript.State.force_gd = not draw_nat
+		BeltItemsScript.State.draw_native = draw_nat
+		var what := "BeltDrawNative" if draw_nat else "GDScript"
+		for hold in [true, false]:
+			BeltItemsScript.Job.far_hold = hold
+			var items = BeltItemsScript.new()
+			add_child(items)
+			var far := FarLanes.new()
+			add_child(far)
+			items.lanes = far
+			items._sync = true
+			# A standing belt on tile (30, 10) (its centre 30.5, 10.5, as Factorio's), inside the square (fr 40 round 0, 10), item 20 on it.
+			_bs_feed(items, 1000, {"lm": _bs_lane(9, 1, 256, 0, 31.0, 10.5, 30.0, 10.5), "sl": [9, 1000, 1, 20, 1, 128, 1]})
+			var k := 1001
+			while k < 1100 and items.position_of(20) == null:
+				_bs_feed(items, k, {})
+				k += 1
+			var had: bool = items.has_item(20)
+			# The square shrinks past it and the bridge drops the lane; no far icon for 70 jobs (> KEEP_UPDATES).
+			_bs_feed(items, k, {"fr": 20, "dl": [9]})
+			for f in 70:
+				_bs_feed(items, k + 1 + f, {"fr": 20})
+			k += 71
+			var stood: bool = items.has_item(20)
+			check(had and stood == hold, "far hand-over (%s, hold %s): an item whose lane left the square %s: had %s, drawn after 70 jobs %s"
+				% [what, hold, "stands until its far icon" if hold else "goes after KEEP_UPDATES, as before", had, stood])
+			if not hold:
+				items.queue_free()
+				far.queue_free()
+				continue
+			# Its chunk made, icons on another belt only: it still stands (no bare belt).
+			far.built = {Vector2i(0, 0): true}
+			far.chunks_ver += 1  # (as belt_lanes.gd counts a chunk made)
+			far.tiles = {Vector2i(0, 0): PackedInt64Array([BeltItemsScript.Job.tile_key(5, 10)])}
+			for f in 4:
+				_bs_feed(items, k + f, {"fr": 20})
+			k += 4
+			check(items.has_item(20), "far hand-over (%s): stands while its chunk's icons miss its belt" % what)
+			# Its belt's icon drawn: it goes (one, never two).
+			far.tiles = {Vector2i(0, 0): PackedInt64Array([BeltItemsScript.Job.tile_key(5, 10), tile])}
+			for f in 4:
+				_bs_feed(items, k + f, {"fr": 20})
+			k += 4
+			check(not items.has_item(20), "far hand-over (%s): goes once its belt's far icon is drawn" % what)
+			# The reverse: kept, then the square comes back over it: it goes (the simulation's lane is drawn again).
+			far.tiles = {}
+			_bs_feed(items, k, {"lm": _bs_lane(17, 1, 256, 0, 31.0, 11.5, 30.0, 11.5), "sl": [17, k, 1, 21, 1, 128, 1], "fr": 40})
+			k += 1
+			while k < 1400 and items.position_of(21) == null:
+				_bs_feed(items, k, {"fr": 40})
+				k += 1
+			_bs_feed(items, k, {"fr": 20, "dl": [17]})
+			for f in 4:
+				_bs_feed(items, k + 1 + f, {"fr": 20})
+			k += 5
+			var kept21: bool = items.has_item(21)
+			for f in 4:
+				_bs_feed(items, k + f, {"fr": 40})
+			check(kept21 and not items.has_item(21), "far hand-over (%s): a kept item goes when the square takes its spot back (kept %s)" % [what, kept21])
+			items.queue_free()
+			far.queue_free()
+	BeltItemsScript.Job.far_hold = was_hold
+	BeltItemsScript.State.draw_native = was_native
+	BeltItemsScript.State.force_gd = was_gd
+
+
+## far-static (owner: far icons are static pictures, "shouldn't be updated, or very rarely"). A lane that leaves the
+## square hands what the simulation last had on it to the far icons (Job far_snap -> belt_lanes.gd take_snapshots),
+## with no bridge read, GDScript and native simulation alike; belt_lanes.gd draws a chunk from the bridge's snapshot
+## with those lanes over it, drops a removed belt's, asks again (`bfr`) for a lane it couldn't hand over, and keeps
+## each chunk's icons on disk by its change count (dropped when the count differs). --far-static=off: none of it.
+func _far_static() -> void:
+	const FarLanes := preload("res://tests/fake_far_lanes.gd")
+	BeltItemsScript.Job.view_cull = false
+	var was_gd: bool = BeltItemsScript.State.force_gd
+	var was_native: bool = BeltItemsScript.State.draw_native
+	var was_static: bool = BeltItemsScript.Job.far_static
+	var draws := [false]
+	if ClassDB.class_exists("BeltDrawNative") and ClassDB.class_exists("BeltSimNative"):
+		draws.append(true)
+	for draw_nat in draws:
+		BeltItemsScript.State.force_gd = not draw_nat
+		BeltItemsScript.State.draw_native = draw_nat
+		var what := "native" if draw_nat else "GDScript"
+		for on in [true, false]:
+			BeltItemsScript.Job.far_static = on
+			var items = BeltItemsScript.new()
+			add_child(items)
+			var far := FarLanes.new()
+			add_child(far)
+			items.lanes = far
+			items._sync = true
+			# Lane 9 (belt unit 1, line 1) on tile (30, 10) with a stack of 3 of item 4 and one of item 5.
+			_bs_feed(items, 1000, {"lm": _bs_lane(9, 1, 256, 0, 31.0, 10.5, 30.0, 10.5),
+				"sl": [9, 1000, 2, 20, 4, 64, 3, 21, 5, 160, 1]})
+			var k := 1001
+			while k < 1100 and items.position_of(20) == null:
+				_bs_feed(items, k, {})
+				k += 1
+			_bs_feed(items, k, {"fr": 20, "dl": [9]})
+			_bs_feed(items, k + 1, {"fr": 20})
+			var want := PackedInt64Array([9, 1, roundi(30.5 * 256), roundi(10.5 * 256), 4, 4, 1])
+			if on:
+				check(far.snaps == want, "far-static (%s): a lane leaving the square hands over the simulation's last state %s (want %s)"
+					% [what, far.snaps, want])
+			else:
+				check(far.snaps.is_empty(), "far-static off (%s): nothing handed over, as before: %s" % [what, far.snaps])
+			items.queue_free()
+			far.queue_free()
+	BeltItemsScript.Job.far_static = was_static
+	BeltItemsScript.State.draw_native = was_native
+	BeltItemsScript.State.force_gd = was_gd
+
+	# belt_lanes.gd: a world with chunk (1, 0) holding belts 21 (40.5, 10.5) and 22 (41.5, 10.5).
+	var was_lanes_static: bool = BeltLanesScript.far_static
+	BeltLanesScript.far_static = true
+	var w := WorldMirror.new()
+	var base := "user://far-static-test-cache"
+	w._disk_cache.configure("far-static-test", 1, 123, base)
+	var c := Vector2i(1, 0)
+	var cv := ChunkView.new()
+	cv.coord = c
+	w.chunks[c] = cv
+	for u in [21, 22]:
+		var r := WorldMirror.Rec.new()
+		r.key = u
+		r.unit = u
+		r.chunk = c
+		r.fixed = Vector2i(roundi((40.5 + (u - 21)) * 256), roundi(10.5 * 256))
+		r.pos = Vector2(r.fixed) / 256.0
+		r.dir = 4
+		cv.entities[u] = r
+	w._live[c] = [1, 7, 2]
+	var bl := BeltLanesScript.new()
+	bl.world = w
+	bl.handle({"t": "bfar", "cx": 1, "cy": 0, "l": [10368, 2688, 4, 5, 0, 10624, 2688, 4, 6, 6], "c": [2, 0, 4, 4]})
+	var first: Array = bl._latest.get(c, [])
+	check(first.size() == 3 and Array(first[0]) == [10368, 2688, 4, 5, 0, 10624, 2688, 4, 6, 6],
+		"far-static: the bridge's snapshot drawn as it came: %s" % [first])
+	# Belt 22's lane 1 leaves the square with 2 of item 7, its lane 2 empty: drawn over the bridge's entry.
+	bl.take_snapshots(PackedInt64Array([22 * 8 + 1, 1, 10624, 2650, 7, 2, 1, 22 * 8 + 2, 1, 10624, 2720, 0, 0, 1]))
+	var mixed: Array = bl._latest.get(c, [])
+	check(mixed.size() == 3 and Array(mixed[0]) == [10368, 2688, 4, 5, 0, 10624, 2688, 4, 7, 0] and Array(mixed[1]) == [2, 0, 2, 0],
+		"far-static: a handed-over lane replaces the bridge's entry for its belt: %s" % [mixed])
+	# A lane whose state isn't known asks the bridge for its chunk.
+	bl.take_snapshots(PackedInt64Array([21 * 8 + 1, 1, 10368, 2650, -1, 0, 1]))
+	check(bl._ask.has(c), "far-static: a lane not known asks the bridge again (bfr)")
+	# A newer bridge snapshot naming belt 22 is newer than the hand-over.
+	bl.handle({"t": "bfar", "cx": 1, "cy": 0, "l": [10624, 2688, 4, 8, 8], "c": [1, 1]})
+	var newer: Array = bl._latest.get(c, [])
+	check(newer.size() == 3 and Array(newer[0]) == [10624, 2688, 4, 8, 8] and not bl._local.has(c),
+		"far-static: a newer bfar for the same belt replaces the handed-over lane: %s" % [newer])
+	# Handed over again, then the belt removed: its icons go.
+	bl.take_snapshots(PackedInt64Array([22 * 8 + 1, 1, 10624, 2650, 7, 2, 1]))
+	cv.entities.erase(22)
+	bl._entities_changed(c)
+	var gone: Array = bl._latest.get(c, [])
+	check(gone.size() == 3 and Array(gone[0]) == [10624, 2688, 4, 8, 8],
+		"far-static: a removed belt's handed-over lanes go (the bridge's re-read follows): %s" % [gone])
+	# The disk cache: written with the chunk's change count, read back by a later join (another BeltLanes), not
+	# when the chunk's count changed.
+	w._disk_cache.flush_sync()
+	var dc := ChunkDiskCacheScript.new()
+	dc.configure("far-static-test", 1, 123, base)
+	var kept: Array = dc.far_get(c)
+	check(kept.size() == 4 and int(kept[0]) == 7 and Array(kept[1]) == [10624, 2688, 4, 8, 8],
+		"far-static: a chunk's far icons kept on disk with its change count: %s" % [kept])
+	var bl2 := BeltLanesScript.new()
+	bl2.world = w
+	bl2._entities_changed(c)
+	check(bl2._latest.has(c) and Array((bl2._latest[c] as Array)[0]) == [10624, 2688, 4, 8, 8],
+		"far-static: a later join draws the chunk's far icons from the disk cache before the bridge's snapshot")
+	w._live[c] = [1, 8, 2]
+	var bl3 := BeltLanesScript.new()
+	bl3.world = w
+	bl3._entities_changed(c)
+	check(not bl3._latest.has(c), "far-static: a cached copy whose chunk changed since (another count) is dropped")
+	check(ChunkDiskCacheScript.far_decode(PackedByteArray([1, 2, 3])).is_empty(), "far-static: a bad far cache file reads as none")
+	# Off: the bridge's message alone, as before.
+	BeltLanesScript.far_static = false
+	var bl4 := BeltLanesScript.new()
+	bl4.world = w
+	bl4.handle({"t": "bfar", "cx": 1, "cy": 0, "l": [10368, 2688, 4, 5, 0], "c": [2, 0]})
+	bl4.take_snapshots(PackedInt64Array([21 * 8 + 1, 1, 10368, 2650, 7, 2, 1]))
+	check(Array((bl4._latest[c] as Array)[0]) == [10368, 2688, 4, 5, 0], "far-static off: hand-overs ignored, as before")
+	BeltLanesScript.far_static = was_lanes_static
+	dc.clear_disk()
+	for b in [bl, bl2, bl3, bl4]:
+		b.free()
+	cv.free()
+	w.free()
+
+
+## --far-snap-fast: take_snapshots finds a lane's record among its chunk's loaded neighbours found once a call and
+## asks for an unknown summary without the lookup; the same entries, icons and asks as before (=off), and a fly's
+## thousands of lanes in unloaded chunks take less time (the 9-18 ms hand-over frames).
+func _far_snap_fast() -> void:
+	var was_lanes_static: bool = BeltLanesScript.far_static
+	var was_fast: bool = BeltLanesScript.snap_fast
+	BeltLanesScript.far_static = true
+	var w := WorldMirror.new()
+	var views: Array = []
+	# Chunks (0, 0) and (1, 0) loaded; belts 1-40 in (0, 0), 41-60 in (1, 0); belt 61 in (1, 0) but named by a lane
+	# whose position lies in (2, 0) (unloaded: found beside it, a splitter's lane over the edge).
+	for cx in [0, 1]:
+		var cv := ChunkView.new()
+		cv.coord = Vector2i(cx, 0)
+		w.chunks[cv.coord] = cv
+		views.append(cv)
+	for u in range(1, 62):
+		var r := WorldMirror.Rec.new()
+		r.key = u
+		r.unit = u
+		r.chunk = Vector2i(0 if u <= 40 else 1, 0)
+		r.fixed = Vector2i(roundi(((u - 1) % 32 + 0.5 + (0 if u <= 40 else 32)) * 256), roundi((1.5 + (u - 1) / 32) * 256))
+		r.pos = Vector2(r.fixed) / 256.0
+		r.dir = 4
+		(views[0 if u <= 40 else 1] as ChunkView).entities[u] = r
+	var snap := PackedInt64Array()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 7
+	for n in 400:
+		var u := rng.randi_range(1, 70)  # 62-70: no record anywhere
+		var r = w.chunks[Vector2i(0, 0)].entities.get(u)
+		if r == null:
+			r = w.chunks[Vector2i(1, 0)].entities.get(u)
+		var pos: Vector2i = r.fixed if r != null else Vector2i(rng.randi_range(0, 32 * 256 * 4), 300)
+		if u == 61:
+			pos = Vector2i(2 * 32 * 256 + 100, 300)
+		var kind := 6 if rng.randf() < 0.15 else 1
+		var line := rng.randi_range(1, 8)
+		var item := -1 if rng.randf() < 0.2 else (0 if rng.randf() < 0.3 else rng.randi_range(1, 9))
+		snap.append_array([u * 8 + line, kind, pos.x, pos.y, item, rng.randi_range(1, 4), rng.randi_range(1, 3)])
+	# Lanes in unloaded chunks far off (the fly's case).
+	var far_snap := PackedInt64Array()
+	for n in 6000:
+		far_snap.append_array([(100 + n) * 8 + 1 + n % 2, 1, (40 + n % 50) * 8192 + 128, (n / 50) * 256, 3, 2, 1])
+	var out := {}
+	var usec := {}
+	for fast in [true, false]:
+		BeltLanesScript.snap_fast = fast
+		var bl := BeltLanesScript.new()
+		bl.world = w
+		bl.handle({"t": "bfar", "cx": 0, "cy": 0, "l": [128, 384, 4, 5, 0, 384, 384, 4, 6, 6], "c": [2, 0, 4, 4]})
+		bl.take_snapshots(snap)
+		var t0 := Time.get_ticks_usec()
+		bl.take_snapshots(far_snap)
+		usec[fast] = Time.get_ticks_usec() - t0
+		out[fast] = [var_to_str(bl._local), var_to_str(bl._ask), var_to_str(bl._latest), var_to_str(bl._pending)]
+		bl.free()
+	check(out[true] == out[false], "far-snap-fast: the same far entries, icons and asks both ways (%d lanes)" % (snap.size() / 7))
+	check((out[true][0] as String).length() > 40 and (out[true][1] as String).length() > 10,
+		"far-snap-fast: the test hands over lanes and asks (entries %d chars, asks %d)" % [(out[true][0] as String).length(), (out[true][1] as String).length()])
+	check(int(usec[true]) < int(usec[false]), "far-snap-fast: 6,000 lanes in unloaded chunks %d us vs %d us before" % [usec[true], usec[false]])
+	BeltLanesScript.snap_fast = was_fast
+	BeltLanesScript.far_static = was_lanes_static
+	for cv: ChunkView in views:
+		cv.free()
+	w.free()
+
+## --belt-fullsim (W1): the `bfar` command keeps its fields with full-view off (no `fs`, `n` the Belt item
+## distance) and with it on asks for the simulated radius (`fs`: the far icon distance, at most 640) while `n`
+## is the draw window (at most 256; --belt-fullsim-draw); fs 0 once when it goes off. belt_items.gd cuts the
+## job's view, the lattice's lanes, the items' shader rectangle and the far icons' hand-over at the draw
+## window, while every lane of the larger square is still simulated. GDScript and BeltDrawNative alike.
+func _belt_fullsim() -> void:
+	const FarLanes := preload("res://tests/fake_far_lanes.gd")
+	var was_fs: bool = BeltLanesScript.fullsim
+	var was_draw: int = BeltLanesScript.fullsim_draw
+	var bl = BeltLanesScript.new()
+	bl.near = 128
+	bl.distance = 440
+	bl.cap = 6000
+	BeltLanesScript.fullsim = false
+	var off: Dictionary = bl.bfar_command()
+	check(JSON.stringify(off) == JSON.stringify({"t": "bfar", "r": 440, "n": 128, "m": 6000, "u": BeltLanesScript.SMOOTH_UNITS,
+			"st": 1 if BeltLanesScript.far_static else 0}),
+		"fullsim off: bfar as before, no fs: %s" % JSON.stringify(off))
+	check(bl.draw_window() == 128 and bl.sim_radius() == 0, "fullsim off: draw window = near, no simulated radius")
+	BeltLanesScript.fullsim = true
+	var on: Dictionary = bl.bfar_command()
+	check(int(on.get("fs", -1)) == 440 and int(on["n"]) == 128, "fullsim on: fs the far distance 440, n the draw window 128: %s" % JSON.stringify(on))
+	BeltLanesScript.fullsim_draw = 64
+	check(int(bl.bfar_command()["n"]) == 64 and int(bl.bfar_command()["fs"]) == 440, "--belt-fullsim-draw=64: n 64, fs 440")
+	BeltLanesScript.fullsim_draw = 0
+	bl.near = 600
+	check(bl.draw_window() == BeltLanesScript.FULLSIM_DRAW_MAX and bl.sim_radius() == 440,
+		"draw window at most 256 (the lattice mask), fs never under it: %d %d" % [bl.draw_window(), bl.sim_radius()])
+	bl.near = 128
+	bl.distance = 1024
+	check(bl.sim_radius() == BeltLanesScript.MOVING_MAX, "fs at most 640 (the bridge's clamp): %d" % bl.sim_radius())
+	bl.distance = 440
+	bl.fs_ups_hold = 0.5
+	check(bl.sim_radius() == 128 + 156, "UPS governor's first step: half the way past the draw window: %d" % bl.sim_radius())
+	bl.fs_ups_hold = 0.0
+	check(bl.sim_radius() == 128, "UPS governor's second step: the draw window, never below: %d" % bl.sim_radius())
+	bl.fs_ups_hold = 1.0
+	bl._sent_fs = 440
+	BeltLanesScript.fullsim = false
+	check(bl.bfar_command().has("fs") and int(bl.bfar_command()["fs"]) == 0, "fullsim turned off: fs 0 sent once")
+	bl._sent_fs = 0
+	check(not bl.bfar_command().has("fs"), "and after it, none")
+	bl.free()
+	# The draw window in belt_items.gd: lanes at 30 and 100 tiles east of the focus (0, 10), a square of 150.
+	var was_gd: bool = BeltItemsScript.State.force_gd
+	var was_native: bool = BeltItemsScript.State.draw_native
+	var was_cull: bool = BeltItemsScript.Job.view_cull
+	BeltItemsScript.Job.view_cull = true
+	var draws := [false]
+	if ClassDB.class_exists("BeltDrawNative") and ClassDB.class_exists("BeltSimNative"):
+		draws.append(true)
+	for draw_nat in draws:
+		BeltItemsScript.State.force_gd = not draw_nat
+		BeltItemsScript.State.draw_native = draw_nat
+		var what := "BeltDrawNative" if draw_nat else "GDScript"
+		var lat_off := -1
+		for fs_on in [false, true]:
+			var items = BeltItemsScript.new()
+			add_child(items)
+			var far := FarLanes.new()
+			add_child(far)
+			far.near = 150
+			far.fs_r = 150 if fs_on else 0
+			far.fs_draw = 64
+			items.lanes = far
+			items._sync = true
+			var views: Array = []
+			var tap := func(job) -> void:
+				views.append([job.view, job.view_all, job.fs_window])
+			items.debug_tap = tap
+			_bs_feed(items, 1000, {"fr": 150, "lm": _bs_lane(9, 1, 256, 0, 31.0, 10.5, 30.0, 10.5) + _bs_lane(17, 1, 256, 0, 101.0, 10.5, 100.0, 10.5),
+				"sl": [9, 1000, 1, 20, 1, 128, 1, 17, 1000, 1, 21, 1, 128, 1]})
+			# Two packed lanes of one kind beside them (a lattice each when drawn), near and past the window.
+			_bs_feed(items, 1000, {"fr": 150, "lm": _bs_lane(25, 1, 256, 0, 31.0, 12.5, 30.0, 12.5) + _bs_lane(33, 1, 256, 0, 101.0, 12.5, 100.0, 12.5),
+				"sl": [25, 1000, 4, 40, 1, 32, 1, 41, 1, 96, 1, 42, 1, 160, 1, 43, 1, 224, 1,
+					33, 1000, 4, 50, 1, 32, 1, 51, 1, 96, 1, 52, 1, 160, 1, 53, 1, 224, 1]}, 0)
+			var k := 1001
+			while k < 1060 and (items.position_of(20) == null or not items.has_item(21)):
+				_bs_feed(items, k, {"fr": 150})
+				k += 1
+			for f in 3:
+				_bs_feed(items, k + f, {"fr": 150})
+			var last: Array = views[-1] if not views.is_empty() else [Rect2(), true, Vector3(0, 0, -1)]
+			var vr: Rect2 = last[0]
+			if fs_on:
+				check(not bool(last[1]) and vr.has_point(Vector2(30.5, 10.5)) and not vr.has_point(Vector2(100.5, 10.5)) and vr.size.x <= 2.0 * (64.0 + 2.0) + 0.01,
+					"fullsim (%s): the job's view is the draw window (64 round 0, 10), not the far lane: %s all %s" % [what, vr, last[1]])
+				check((last[2] as Vector3).is_equal_approx(Vector3(0.0, 10.0, 64.0)), "fullsim (%s): the job's window %s" % [what, last[2]])
+				check(far.last_square.is_equal_approx(Vector3(0.0, 10.0, 64.0)), "fullsim (%s): far icons handed the window, not the square: %s" % [what, far.last_square])
+				check(items._sent_view_rect.is_equal_approx(Vector4(-64.0, -54.0, 64.0, 74.0)), "fullsim (%s): items' shader cut at the window: %s" % [what, items._sent_view_rect])
+				# (The native simulation told the window emits nothing for the line past it: the draw doesn't have item 21,
+				# the simulation does.)
+				var sim_w = items._state.sim
+				var gated: bool = sim_w != null and sim_w.has_method("debug_item") and sim_w.has_method("get_draw_window") 					and bool(sim_w.get_draw_window().get("on", false))
+				if gated:
+					check(items.has_item(20) and not items.has_item(21) and not (sim_w.debug_item(21) as Dictionary).is_empty(),
+						"fullsim (%s): the lane past the window is still simulated, its items not emitted to the draw" % what)
+				else:
+					check(items.has_item(21) and items.has_item(20), "fullsim (%s): the lane past the window is still simulated" % what)
+				check(not far.heard.is_empty(), "fullsim (%s): each job's cost goes to the cap governor" % what)
+				var w: Vector3 = items.fullsim_window()
+				check(int(items.stats.get("lat_lanes", -1)) == lat_off - 1 and lat_off >= 2,
+					"fullsim (%s): the lattice draws no lane past the window: %d lanes (off: %d)" % [what, int(items.stats.get("lat_lanes", -1)), lat_off])
+				check(w.z == 64.0, "fullsim window half side 64: %s" % w)
+				# (Integration) The native simulation is told the window between jobs, and its corrections reach the line.
+				var sim = items._state.sim
+				if sim != null and sim.has_method("get_draw_window"):
+					var dw: Dictionary = sim.get_draw_window()
+					check(bool(dw.get("on", false)) and is_equal_approx(float(dw["r"]), 64.0) and is_equal_approx(float(dw["cy"]), 10.0),
+						"fullsim (%s): the simulation has the draw window (0, 10, 64): %s" % [what, dw])
+					check(far.figs.has("corr"), "fullsim (%s): correction_stats in the telemetry figures: %s" % [what, far.figs.keys()])
+					far.fs_r = 0
+					for f in 2:
+						_bs_feed(items, k + 3 + f, {"fr": 150})
+					check(not bool(sim.get_draw_window().get("on", true)), "fullsim off again (%s): the simulation's window off (-1)" % what)
+			else:
+				lat_off = int(items.stats.get("lat_lanes", -1))
+				check(bool(last[1]) and far.last_square.is_equal_approx(Vector3(0.0, 10.0, 150.0)) and far.heard.is_empty(),
+					"fullsim off (%s): no camera, all in view, far icons from the square as before: %s %s" % [what, last[1], far.last_square])
+				check(items._sent_view_rect.is_equal_approx(Vector4(-1.0e6, -1.0e6, 1.0e6, 1.0e6)), "fullsim off (%s): no shader cut: %s" % [what, items._sent_view_rect])
+				var sim_off = items._state.sim
+				if sim_off != null and sim_off.has_method("get_draw_window"):
+					check(not bool(sim_off.get_draw_window().get("on", true)) and items._fs_sim_win.z == -2.0,
+						"fullsim off (%s): the simulation is never told a window" % what)
+			items.queue_free()
+			far.queue_free()
+	BeltItemsScript.Job.view_cull = was_cull
+	BeltItemsScript.State.draw_native = was_native
+	BeltItemsScript.State.force_gd = was_gd
+	BeltLanesScript.fullsim = was_fs
+	BeltLanesScript.fullsim_draw = was_draw
+
+
+## --belt-fullsim (W4): the client's cap governor. The simulation over --belt-fullsim-ms a tick (or the lanes +
+## items over --belt-fullsim-cap) for 3 jobs shrinks the simulated radius 15% of the way toward the draw window,
+## at most every 2 s, never below the window; well under both for 10 jobs grows it back to the target.
+func _belt_fullsim_governor() -> void:
+	var was_fs: bool = BeltLanesScript.fullsim
+	var was_cap: int = BeltLanesScript.fullsim_cap
+	var was_ms: float = BeltLanesScript.fullsim_ms
+	BeltLanesScript.fullsim = true
+	BeltLanesScript.fullsim_cap = 250000
+	BeltLanesScript.fullsim_ms = 1.5
+	var bl = BeltLanesScript.new()
+	bl.near = 128
+	bl.distance = 440
+	var t := 100000
+	var moved := false
+	for i in 3:
+		moved = bl.fullsim_heard(2.5, 1000, t + i)
+	check(moved and bl.sim_radius() == 128 + 264, "over 1.5 ms a tick for 3 jobs: 440 -> %d (15%% toward 128)" % bl.sim_radius())
+	check(not bl.fullsim_heard(2.5, 1000, t + 10) and bl.sim_radius() == 392, "not again within 2 s")
+	var low := 10000
+	for n in 40:
+		t += 2500
+		for i in 3:
+			bl.fullsim_heard(9.0, 1000, t + i)
+		low = mini(low, bl.sim_radius())
+	check(low == 128 and bl.sim_radius() == 128, "shrinks to the draw window, never below it: %d" % low)
+	t += 2500
+	for i in 3:
+		bl.fullsim_heard(0.1, 300000, t + i)
+	check(bl.sim_radius() == 128, "the count cap holds it there too")
+	bl.fs_gov = -1
+	t += 2500
+	for i in 3:
+		bl.fullsim_heard(0.1, 300000, t + i)
+	check(bl.sim_radius() == 392, "lanes + items over the cap shrink it: %d" % bl.sim_radius())
+	var high := 0
+	for n in 40:
+		t += 2500
+		for i in 10:
+			bl.fullsim_heard(0.2, 1000, t + i)
+		high = maxi(high, bl.sim_radius())
+	check(high == 440 and bl.sim_radius() == 440 and bl.fs_gov == -1, "under 60%% for 10 jobs grows back to the target 440: %d" % bl.sim_radius())
+	for i in 10:
+		bl.fullsim_heard(-1.0, 1000, t + 3000 + i)
+	check(bl.sim_radius() == 440, "a job with no ticks moves nothing")
+	bl.fs_last = {"loaded": 440.0, "lanes": 20000, "items": 100000, "lines": 9000, "asleep": 0.8, "sim_ms": 0.6, "relink_ms": 1.2, "job_ms": 4.0, "asks": 3}
+	var line: String = bl.fullsim_line()
+	check(line.begins_with("belt-fullsim: radius 440") and line.contains("draw 128") and line.contains("lanes 20000") and line.contains("asleep 80%"),
+		"the once-a-second telemetry line: %s" % line)
+	BeltLanesScript.fullsim = false
+	check(not bl.fullsim_heard(9.0, 1000, t + 90000) and bl.sim_radius() == 0, "off: no governor")
+	bl.free()
+	# The UPS governor's full-view steps come first, only while full-view is on.
+	BeltLanesScript.fullsim = true
+	var with_fs: Array = UpsGovernor.order(true, true)
+	BeltLanesScript.fullsim = false
+	var without: Array = UpsGovernor.order(true, true)
+	check(str(with_fs[0][0]) == "fullsim" and str(with_fs[1][0]) == "fullsim" and with_fs.size() == without.size() + 2
+		and str(without[0][0]) != "fullsim", "UPS governor: full-view's radius steps first while on, none while off")
+	BeltLanesScript.fullsim = was_fs
+	BeltLanesScript.fullsim_cap = was_cap
+	BeltLanesScript.fullsim_ms = was_ms
+
+
+## A6: an item on a lane the bridge drops (`dl`) inside the loaded square goes at once: no far icon ever covers the spot,
+## so standing it for them (up to KEEP_UPDATES jobs) left an item on bare ground. Off (--belt-sim-drop-square=off): it stands.
+func _belt_drop_square() -> void:
+	const FarLanes := preload("res://tests/fake_far_lanes.gd")
+	BeltItemsScript.Job.view_cull = false
+	var was_gd: bool = BeltItemsScript.State.force_gd
+	var was_native: bool = BeltItemsScript.State.draw_native
+	var was_on: bool = BeltItemsScript.Job.drop_square
+	var was_rm: bool = BeltItemsScript.removed_now
+	var was_hold: bool = BeltItemsScript.Job.far_hold
+	BeltItemsScript.State.draw_native = false
+	BeltItemsScript.removed_now = false
+	BeltItemsScript.Job.far_hold = false  # (drop_square's own off case: standing for far icons inside the square, as before)
+	var sims := [true]
+	if ClassDB.class_exists("BeltSimNative"):
+		sims.append(false)
+	for force_gd in sims:
+		BeltItemsScript.State.force_gd = force_gd
+		var what := "belt_sim.gd" if force_gd else "BeltSimNative"
+		for on in [true, false]:
+			BeltItemsScript.Job.drop_square = on
+			var items = BeltItemsScript.new()
+			add_child(items)
+			var far := FarLanes.new()
+			add_child(far)
+			items.lanes = far
+			items._sync = true
+			var still: Array = []
+			for u in [1, 2, 3]:
+				still.append_array(_bs_lane(u * 8 + 1, 1, 256, 0, u + 1.0, 10.0, u, 10.0))
+			_bs_feed(items, 1000, {"lm": still, "sl": [25, 1000, 1, 30, 1, 240, 1, 17, 1000, 1, 20, 1, 220, 1, 9, 1000, 1, 10, 1, 200, 1]})
+			var k := 1001
+			while k < 1100 and items.position_of(20) == null:
+				_bs_feed(items, k, {})
+				k += 1
+			var had: bool = items.position_of(20) != null
+			_bs_feed(items, k, {"dl": [17]})
+			for f in 6:
+				_bs_feed(items, k + 1 + f, {})
+			var drawn20: bool = items.has_item(20) or items.position_of(20) != null
+			var others: bool = items.has_item(10) and items.has_item(30)
+			check(had and others and drawn20 != on,
+				"A6 (%s, drop_square %s): an item on a lane dropped inside the square %s: had %s, drawn %s, the others %s"
+				% [what, on, "goes at once" if on else "stands for far icons, as before", had, drawn20, others])
+			items.queue_free()
+			far.queue_free()
+	BeltItemsScript.removed_now = was_rm
+	BeltItemsScript.Job.far_hold = was_hold
+	BeltItemsScript.Job.drop_square = was_on
+	BeltItemsScript.State.draw_native = was_native
+	BeltItemsScript.State.force_gd = was_gd
+
+
+## A7: an item hidden from a tick (`hide_at`: a take guessed from a peek, or a hand that missed) shows again when a
+## change places it after that tick (a read lists it where it can still be); off (--belt-sim-hide-clear=off) it stays hidden.
+func _belt_hide_clear() -> void:
+	BeltItemsScript.Job.view_cull = false
+	var was_gd: bool = BeltItemsScript.State.force_gd
+	var was_native: bool = BeltItemsScript.State.draw_native
+	var was_on: bool = BeltItemsScript.Job.hide_clear
+	BeltItemsScript.State.draw_native = false
+	var sims := [true]
+	if ClassDB.class_exists("BeltSimNative"):
+		sims.append(false)
+	for force_gd in sims:
+		BeltItemsScript.State.force_gd = force_gd
+		var what := "belt_sim.gd" if force_gd else "BeltSimNative"
+		for on in [true, false]:
+			BeltItemsScript.Job.hide_clear = on
+			var items = BeltItemsScript.new()
+			add_child(items)
+			items._sync = true
+			# One lane along x, moving 2/256 a tick, the item 20 on it.
+			_bs_feed(items, 1000, {"lm": _bs_lane(9, 1, 256, 2, 3.0, 10.0, 2.0, 10.0), "sl": [9, 1000, 1, 20, 1, 250, 1]})
+			for k in range(1001, 1040):
+				_bs_feed(items, k, {})
+			var shown: bool = items.has_item(20)
+			# (A guess that it was taken, at the drawn tick.)
+			var it = items._state.items.get(20)
+			if it != null:
+				it.hide_at = float(items._drawn)
+			var hidden_first: float = items.hide_of(20)
+			# The game has it 40 further on at 1050: a change that starts after the hide tick.
+			_bs_feed(items, 1040, {"sl": [9, 1050, 1, 20, 1, 100, 1]})
+			for k in range(1041, 1060):
+				_bs_feed(items, k, {})
+			var h: float = items.hide_of(20)
+			check(shown and it != null and hidden_first >= 0.0 and (h < 0.0) == on,
+				"A7 (%s, hide_clear %s): an item hidden for a guessed take %s when a later change places it: shown %s, hide before %s, after %s"
+				% [what, on, "is shown again" if on else "stays hidden, as before", shown, hidden_first, h])
+			items.queue_free()
+	BeltItemsScript.Job.hide_clear = was_on
+	BeltItemsScript.State.draw_native = was_native
+	BeltItemsScript.State.force_gd = was_gd
+
+
+## The owner: "Still some issues with dropping items not aligning with the game. Once they go around a few times it
+## stabilises, but the initial drops cause desync." Measured on a real Factorio 2.1 server (zdrop-sync): a Z drop is
+## spilled exactly where it lands, however close to the items there, and the game then holds every item under 0.25 tile
+## (64/256) behind the one ahead until it is 64 behind it: the dropped item when it lands close behind one (9/256 behind:
+## it stood 7 ticks), the item behind when it lands close in front of one (3/256: it stood 8 ticks). The simulation moved
+## a lane as one block, keeping the short gap, so the dropped item or its follower ran up to a quarter tile ahead of the
+## game's until a read came (a quiet loop's drift checks: up to a minute). With --belt-sim-drop-hold (on) the bridge's
+## put (`ie` kind 6, no inserter) holds them as the game does; positions below are the real game's rule, tick by tick,
+## on a moving lane, in belt_sim.gd and BeltSimNative. Off: as before (the test's own check that it fails then).
+func _belt_drop_hold() -> void:
+	const Arms := preload("res://scripts/world/inserter_arms.gd")
+	const Sim := preload("res://scripts/world/belt_sim.gd")
+	var was := [BeltItemsScript.Job.view_cull, BeltItemsScript.State.force_gd, BeltItemsScript.State.draw_native, Arms.events,
+		Arms.handoff, Sim.drop_hold]
+	Arms.events = true
+	Arms.handoff = true
+	BeltItemsScript.Job.view_cull = false
+	BeltItemsScript.State.draw_native = false
+	var twins: Array = [true]
+	if ClassDB.class_exists("BeltSimNative"):
+		twins.append(false)
+	for gd: bool in twins:
+		for hold: bool in [true, false]:
+			BeltItemsScript.State.force_gd = gd
+			Sim.drop_hold = hold
+			var what := "%s, %s" % ["belt_sim.gd" if gd else "BeltSimNative", "on" if hold else "off"]
+			var items = BeltItemsScript.new()
+			add_child(items)
+			items._sync = true
+			# Two lanes along +x moving 8/256 a tick (a yellow belt), long enough to run 20 ticks: lane 9 (y 10) has A at
+			# 150, the drop B lands 9 behind it at 159; lane 17 (y 12) has C at 200, the drop D lands 3 in front of it at 197.
+			var lm: Array = _bs_lane(9, 1, 256, 8, 2.0, 10.0, 1.0, 10.0)
+			lm.append_array(_bs_lane(17, 1, 256, 8, 2.0, 12.0, 1.0, 12.0))
+			_bs_feed(items, 1990, {"lm": lm})
+			for k in range(1991, 2000):
+				_bs_feed(items, k, {}, 1)
+			var t0 := 2000
+			_bs_feed(items, t0, {"sl": [9, t0, 1, 501, 3, 150, 1, 17, t0, 1, 503, 3, 200, 1]}, 1)
+			items.handle({"t": "ie", "k": t0, "n": 6, "p": 2, "part": 1, "parts": 1,
+				"l": [6, 0, t0, 9, 159, 502, 3, 1, 1, 6, 0, t0, 17, 197, 504, 3, 1, 2]})
+			var worst := 0
+			var seen := 0
+			var trace := PackedStringArray()
+			for k in range(t0 + 1, t0 + 18):
+				_bs_feed(items, k, {}, 1)
+				var st: Array = items._state.sim.items_state()
+				var t := int(items._state.sim.tick)
+				var dt := t - t0
+				if dt < 0 or dt > 16:
+					continue
+				# The game's rule: an item moves 8 a tick but never to under 64 behind the item ahead, never back.
+				var a := 150 - 8 * dt
+				var b := mini(159, a + 64)
+				var d := 197 - 8 * dt
+				var c := mini(200, d + 64)
+				var want := {501: a, 502: b, 503: c, 504: d}
+				var su: PackedInt64Array = st[0]
+				var sp: PackedInt32Array = st[2]
+				var row := "%d:" % dt
+				for j in su.size():
+					var u := int(su[j])
+					if want.has(u):
+						worst = maxi(worst, absi(int(sp[j]) - int(want[u])))
+						seen += 1
+						row += " %d=%d/%d" % [u, sp[j], want[u]]
+				trace.append(row)
+			if hold:
+				check(seen >= 40 and worst <= 1, "drop hold (%s): the dropped item and the item behind it stand as the game's do, every item within 1/256 of the game's from the put on (worst %d/256 over %d; %s)" % [
+					what, worst, seen, " | ".join(trace.slice(0, 10))])
+			else:
+				check(worst >= 40, "drop hold (%s): without it the lane moves as one block, the drop and its follower run ahead of the game's (worst %d/256)" % [what, worst])
+			items.queue_free()
+	BeltItemsScript.Job.view_cull = was[0]
+	BeltItemsScript.State.force_gd = was[1]
+	BeltItemsScript.State.draw_native = was[2]
+	Arms.events = was[3]
+	Arms.handoff = was[4]
+	Sim.drop_hold = was[5]

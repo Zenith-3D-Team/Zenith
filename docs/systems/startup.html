@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Start-up and shaders</title>
+<meta name="zenith-doc" content="group=Start-up &amp; content; order=1; summary=The boot screen, shader warm-up and caches, and what 0.3.2 changed (numbers and an interactive timeline).">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}svg .box{fill:var(--panel);stroke:var(--line)}svg .hl{stroke:var(--accent);stroke-width:2.5}
+.sel button.on{border-color:var(--accent);background:var(--code)}#info{min-height:3em;background:var(--code);border-radius:6px;padding:8px 12px}
+.controls button,.controls select{min-height:36px}.controls select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit}
+.controls label{display:flex;flex-direction:column;font-size:13px;color:var(--muted);gap:2px}
+.out{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:10px 0}.out ol{margin:6px 0 6px 20px;padding:0}.out .yes{color:var(--warn);font-weight:600}.out .no{color:var(--ok);font-weight:600}
+.fig svg.wide{min-width:760px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body><main>
+
+<h1>Start-up and shaders</h1>
+<p class="lead">How Zenith gets from double-click to a menu that doesn't freeze: a boot screen, a shader warm-up, and caches that survive between starts.</p>
+
+<h2>What it does and why</h2>
+<p>A 3D game must compile its <b>shaders</b> (small programs that run on the graphics card) and have the graphics <b>driver</b> build <b>pipelines</b> from them (the driver's ready-to-run form of a shader plus the state it draws with). Godot compiles each 3D shader in several <b>versions</b> (with and without shadows, VR, and so on). Done on demand while you play, each one is a visible freeze. So Zenith does that work up front on a boot screen (<code>client/scripts/menu/boot.gd</code>, scene <code>client/scenes/boot.tscn</code>), using <code>client/scripts/world/shader_warmup.gd</code> to touch every shader once. Godot keeps the compiled results in a cache (<code>user://shader_cache</code>), so later starts take seconds.</p>
+<p>0.3.2 shortened the first start mostly by compiling fewer shader versions (see "Only the versions Zenith uses"); asking for all shaders at once helps less than it sounds in the exported game (see "Warm-ahead").</p>
+
+<h2>Parts and flow</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 960 330" role="img" aria-label="Start-up flow: engine, shader refresh, boot screen, warm-up, render warm-up, menu">
+<rect class="box" x="10" y="20" width="140" height="62" rx="6"/><text x="20" y="42">Engine start</text><text class="m" x="20" y="60">our clang-built Godot</text><text class="m" x="20" y="74">(0.3.2)</text>
+<rect class="box" x="175" y="20" width="170" height="62" rx="6"/><text x="185" y="42">shader_refresh.gd</text><text class="m" x="185" y="60">stamp, engine, wipe?</text>
+<rect class="box" x="370" y="20" width="150" height="62" rx="6"/><text x="380" y="42">boot.gd</text><text class="m" x="380" y="60">states, bar, ETA, Skip</text>
+<rect class="box" x="545" y="20" width="150" height="62" rx="6"/><text x="555" y="42">shader_warmup.gd</text><text class="m" x="555" y="60">every shader, hidden</text>
+<rect class="box" x="720" y="20" width="110" height="62" rx="6"/><text x="730" y="42">render_warm.gd</text><text class="m" x="730" y="60">click/hover pipes</text>
+<rect class="box" x="850" y="20" width="100" height="62" rx="6"/><text x="860" y="42">Menu / game</text><text class="m" x="860" y="60">main.gd</text>
+<path d="M150 51H175M345 51H370M520 51H545M695 51H720M830 51H850" stroke="var(--accent)" stroke-width="2" fill="none"/>
+<rect class="box" x="175" y="140" width="170" height="62" rx="6"/><text x="185" y="162">user://shader_cache</text><text class="m" x="185" y="180">Godot's compiled shaders</text><text class="m" x="185" y="194">(user://vulkan too)</text>
+<rect class="box" x="545" y="140" width="150" height="62" rx="6"/><text x="555" y="162">Graphics driver</text><text class="m" x="555" y="180">pipelines, own cache</text><text class="m" x="555" y="194">outside the profile</text>
+<rect class="box" x="370" y="240" width="190" height="62" rx="6"/><text x="380" y="262">Skip (menu_warmup.gd)</text><text class="m" x="380" y="280">dark menu, warm-up goes on</text><text class="m" x="380" y="294">behind it, then fades</text>
+<rect class="box" x="10" y="140" width="140" height="62" rx="6"/><text x="20" y="162">user://</text><text class="m" x="20" y="180">build-stamp.txt</text><text class="m" x="20" y="194">stamp warmed driver</text>
+<path d="M260 82V140M620 82V140M445 82V240" stroke="var(--muted)" stroke-dasharray="4 3" fill="none"/>
+<path d="M150 171H175" stroke="var(--muted)" stroke-dasharray="4 3" fill="none"/>
+<text class="m" x="10" y="226">The stamp file also holds engine= and variants=.</text>
+</svg>
+<figcaption>Solid arrows: the order of a start. Dashed: caches read or written, and the Skip branch.</figcaption></figure>
+
+<h2>Interactive: what happens at this start?</h2>
+<p>Pick the situation and see whether Zenith wipes its caches and starts again, and whether the boot screen's warm-up runs. The rules are the ones in <code>ShaderRefresh.restart_if_new_build()</code> and <code>needs_compile()</code> (0.3.2); the 600 MB cap is the constant <code>CACHE_CAP_BYTES</code>. Tap a choice; the result updates at once.</p>
+<div class="controls" id="dec">
+<label>Profile<select id="d_prof"><option value="existing">Existing (has a stamp file)</option><option value="fresh">Fresh (no stamp file yet)</option></select></label>
+<label>Shaders / add-on shaders<select id="d_stamp"><option value="same">Same as last start</option><option value="changed">Changed</option></select></label>
+<label>Godot engine<select id="d_eng"><option value="same">Same</option><option value="changed">Changed (new template or version)</option><option value="old">Stamp file from before 0.3.2 (no engine= line)</option></select></label>
+<label>Godot's caches<select id="d_big"><option value="small">600 MB or less</option><option value="big">Over 600 MB</option></select></label>
+<label>Last warm-up finished?<select id="d_warm"><option value="yes">Yes (warmed=1)</option><option value="no">No (skipped or cancelled)</option></select></label>
+<label>Renderer<select id="d_drv"><option value="same">Same as the last warm-up</option><option value="changed">Switched (D3D12 / Vulkan)</option></select></label>
+<label>Shader versions<select id="d_var"><option value="same">Same set</option><option value="more">More than last warm-up (--shader-variants=all, --xr-mode on)</option></select></label>
+<label>--shader-refresh<select id="d_arg"><option value="">(default)</option><option value="clean">clean (before 0.3.2)</option><option value="force">force</option><option value="off">off</option></select></label>
+</div>
+<div class="out" id="decout"></div>
+
+<h2>Interactive: start-up timeline, 0.3.1 vs 0.3.2</h2>
+<p>Time from launch to the menu on the exported builds, measured in a window (the PC was in use, so treat the figures as indicative; see "Key numbers"). Pick a scenario, press Play, and tap or hover a bar for detail.</p>
+<div class="controls sel" id="scen"></div>
+<div class="controls"><button id="play">Play / pause</button><button id="reset">Reset</button><span id="clock" class="tag">0.0 s</span></div>
+<figure class="fig"><canvas id="cv" width="1000" height="200"></canvas><figcaption>Bars fill in real proportion (midpoints of the measured pairs); the animation runs 8x faster than reality.</figcaption></figure>
+<div id="info">Tap a bar.</div>
+
+<h2>The pieces</h2>
+<h3>The boot screen's states</h3>
+<p><code>boot.gd</code> walks an <code>enum State</code>. Skip is enabled only while shaders or the renderer are warming. Frame-rate constants in the file: <code>BOOT_COLD_FPS</code> 30, <code>BOOT_UNFOCUSED_FPS</code> 15, <code>BOOT_WARM_FPS</code> 60.</p>
+<div class="tablewrap"><table><tr><th>State</th><th>What happens</th><th>Skip</th></tr>
+<tr><td><code>LOAD_MAIN</code></td><td>Loads <code>main.tscn</code> in the background.</td><td>disabled</td></tr>
+<tr><td><code>APPLY_WINDOW</code></td><td>Window mode and size from the settings.</td><td>disabled</td></tr>
+<tr><td><code>WARM_SHADERS</code></td><td><code>shader_warmup.gd</code>: every shader once ("Compiling shaders&hellip;", then "Building pipelines&hellip;").</td><td>enabled</td></tr>
+<tr><td><code>WARM_RENDER</code></td><td><code>render_warm.gd</code>: the pipelines for things first seen on a click, hover or setting change (hover marks, Alt-mode cards, post-effects), in a tiny hidden 64x64 view.</td><td>enabled</td></tr>
+<tr><td><code>PRE_HANDOFF</code>, <code>HANDOFF</code>, <code>FINISH</code>, <code>DONE</code></td><td>Hand the camera and priority to <code>main.gd</code>; <code>mark_warmed()</code> records <code>warmed=1</code> (not after a Skip).</td><td>disabled</td></tr>
+</table></div>
+
+<h3>Warm-ahead</h3>
+<p>The old warm-up asked for one or two shaders at a time. <code>--warm-ahead</code> (on) asks for every shader's threaded load at once. Each shader's test objects stay <em>hidden</em> as they arrive (up to <code>AHEAD_PER_FRAME</code> = 4 a frame) so the driver builds their pipelines in the background; once all have arrived they are shown <code>AHEAD_REVEAL_PER_FRAME</code> = 4 a frame for <code>STAGED_WARM_FRAMES</code> = 2 frames and freed. The boot screen counts shaders arrived, then shows "Building pipelines&hellip;".</p>
+<div class="callout"><b>Correction to what you might expect:</b> in the exported game the main scene has already loaded every shader before the warm-up starts, so the log reads "78 shaders, 0 threaded loads requested, 78 already in the cache". The "all at once" request parallelises nothing there; what warm-ahead buys is keeping every item hidden early, so the driver builds pipelines side by side. It matters for shaders that are not preloaded (add-ons' shaders, the headless tests). The big 0.3.2 gain in the exported build comes mostly from compiling fewer versions. <span class="tag">PROGRESS.md, v032-warm-ahead-fix</span></div>
+
+<h3>Only the versions Zenith uses</h3>
+<p>Godot compiled 50 versions of every 3D shader; Zenith uses about 6. 22 were VR (two-eye) versions, switched on for everyone by <code>xr/shaders/enabled</code>; 24 more serve LightmapGI, VoxelGI, GI baking and SDFGI, which Zenith never uses. Now VR versions are compiled only with <code>--xr-mode on</code>, and, with our engine patch <code>0004</code> plus <code>rendering/shader_compiler/disabled_scene_variants=15</code> in <code>client/project.godot</code>, the lightmap, VoxelGI, GI-bake and SDFGI versions are left out too: 14 of the 50 remain. Godot's official engine ignores that project setting and keeps 28. <code>--shader-variants=all</code> puts Godot's stock set back from the next start (for an add-on that uses those effects); the warm-up then runs once more, because <code>build-stamp.txt</code>'s <code>variants=</code> line differs.</p>
+<p>Measured, window, first start: versions compiled 4,592 &rarr; 1,495; D3D12 private memory at the menu 4,151-4,489 &rarr; 3,203-3,742 MB, Vulkan 10,057 &rarr; 5,579 MB; D3D12 warm-up with a warm driver cache 83.8 s &rarr; about 27 s.</p>
+
+<h3>Refresh without a wipe</h3>
+<p><code>shader_refresh.gd</code>: when a shader or an add-on's shaders change, Godot's caches are kept and the warm-up runs in that same start (unchanged shaders are read from the cache, only changed ones compile). A fresh profile only records the stamp. Caches are deleted and the game started again only for a new engine (<code>engine_id()</code>: version, commit hash, the engine exe's size and time, so the official engine and our template differ, and so does every template rebuild), caches over <code>CACHE_CAP_BYTES</code> (600 MB, checked only when the stamp is new), or <code>--shader-refresh=force</code>. Godot's cache is keyed by each shader's content, so the old wipe was tidiness, not correctness. The first process ends at once after starting the second (<code>--shader-refresh-parent=wait</code> keeps it waiting for launchers that follow the first process).</p>
+<p>The wiped folders are <code>user://shader_cache</code>, <code>user://vulkan</code> and <code>user://d3d12</code> (the last never exists today: D3D12 has no Godot pipeline cache of its own; Windows keeps one per exe path, outside the profile, and Zenith never touches it).</p>
+
+<h3>Skip and the dark menu</h3>
+<p>Skip sits beside Cancel. The first press warns about stutters (Wait with a live ETA, or Skip; Esc = Wait). The second ends the warm-up and starts the game, leaving <code>warmed=0</code> so the next start warms again; shaders already compiled stay in Godot's cache. Then <code>menu_warmup.gd</code> (<code>MenuWarmup</code>) opens the menu on a plain dark fill (the boot screen's colour, canvas layer 19) while the warm-up carries on behind it at a 5 ms budget a frame (a bottom line such as "Preparing shaders in the background: 42%"). When it finishes it calls <code>mark_warmed()</code>, the live backdrop shows and the fill fades out over 1 s. Starting or joining a game stops that background warm-up; going back to the menu resumes it. A Skip with threaded loads still in flight never waits for them: they are adopted by the menu's warm-up or collected 4 a frame later (a Skip with 50 loads in flight took 26-30 ms before, 1 ms now, headless).</p>
+
+<h3>Our own Godot engine (the template) and its patches</h3>
+<p>The public 0.3.1 ran on Godot's official engine, which cannot offer AMD FSR 3.1/4.1 or NVIDIA DLSS drawing. 0.3.2 starts on a template Zenith builds itself: <code>tools/godot/build_template.ps1</code> builds Godot 4.7.2 (D3D12 + Vulkan) with clang-cl and ThinLTO (the default; <code>-Compiler msvc</code> as before): 92.4 MB, 9.5 min. Why clang: Godot's GDScript interpreter dispatches with "computed goto" only under GCC/Clang (MSVC gets a plain <code>switch</code>), and LTO is off for MSVC; on our MSVC template 0.3.1 measured 8.6 ms against 7.5 ms with the official one (bench, High, Zenith Test, median). Patches in <code>tools/godot-patches/4.7.2/</code>, applied in name order (MIT, like Godot):</p>
+<ul>
+<li><code>0001-custom-upscaler-pr114670</code>: backport of upstream Godot pull request 114670 (<code>Viewport.SCALING_3D_MODE_CUSTOM</code>, <code>ViewportUpscaler</code>).</li>
+<li><code>0002-native-callback</code>: <code>RenderingDevice.native_callback_add</code>, which runs native code with the D3D12 command list (Direct3D 12 only).</li>
+<li><code>0003-upscale-inputs</code>: <code>RenderData.get_upscale_inputs</code> (colour, depth, motion vectors, jitter, exposure).</li>
+<li><code>0004-disabled-scene-variants</code>: the setting above. Not part of the upscaler hook.</li>
+<li>Optional <code>tools/godot-patches/4.7.2-optional/0005-pump-takes-no-tasks</code>: tried for walking stutter, no gain, not shipped.</li>
+</ul>
+
+<h3>D3D12 vs Vulkan</h3>
+<p>Direct3D 12 is the Windows default since 0.3.1 (<code>--rendering-driver d3d12|vulkan</code>, Settings &rarr; Graphics &rarr; Renderer; <code>project.godot</code> falls back to Vulkan if D3D12 cannot start): about half Vulkan's memory in the overnight soak. The staged warm-up runs once per driver (<code>driver=</code> in the stamp). The export-time shader baker (<code>package.py --shader-baker</code>, default off) was trialled and is not recommended: D3D12 warm-up only about 4% shorter (66.2 vs 68.7 s), Vulkan unchanged, zip +10.5 MB; even baking all 83 project shaders (+185 MB) saved only 13-15%, because the D3D12 pipelines are the cost, not the shader compile.</p>
+
+<h2>Why it is built this way</h2>
+<p>There is no bridge side here: start-up happens before any game connects. The design follows three facts. First, a shader's first use freezes the frame, so every shader is used once behind a loading screen. Second, Godot's cache is keyed by shader content, so a changed shader needs only itself recompiled, not a wipe. Third, the first start is the slow one (the driver builds hundreds of pipelines: 358-360 in 0.3.2's runs), so the player may Skip and finish the rest behind a dark menu rather than wait.</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table><tr><th>Switch</th><th>Default</th><th>What it does</th></tr>
+<tr><td><code>--boot-screen=off</code></td><td>on</td><td>Skip the boot screen and enter directly.</td></tr>
+<tr><td><code>--boot-skip=off</code></td><td>button on</td><td>Hide the Skip button.</td></tr>
+<tr><td><code>--skip-menu=dark|live</code></td><td>dark</td><td>Menu after Skip: dark fill while warming, or the live backdrop at once (its shaders then compile on the main thread, a freeze of about 20 s on a cold cache).</td></tr>
+<tr><td><code>--warm-ahead=on|off</code></td><td>on</td><td>All shaders requested at once, items hidden; off = the paced warm-up (1-2 shaders ahead under <code>--shader-compile=safe</code>).</td></tr>
+<tr><td><code>--warm-shaders=loaded|all|cold|off</code></td><td>loaded</td><td>Which shaders the warm-up touches (<code>all</code> or a cold start compiles all; <code>off</code> skips).</td></tr>
+<tr><td><code>--shader-compile=safe|fast|old</code></td><td>safe</td><td>Pacing of cold compiles: <code>safe</code> caps concurrency to 1-2 (paced mode), serialises heavy shaders and compiles at below-normal process priority; <code>fast</code>/<code>old</code> are uncapped.</td></tr>
+<tr><td><code>--shader-refresh=clean|build|off|force</code></td><td>smart</td><td>When caches are wiped (see above); <code>clean</code> = before 0.3.2; <code>build</code> = the legacy stamp with that old way; <code>off</code> skips; <code>force</code> wipes this start.</td></tr>
+<tr><td><code>--shader-variants=all</code></td><td>Zenith's set</td><td>Godot's stock shader versions from the next start (for add-ons using LightmapGI/VoxelGI/SDFGI).</td></tr>
+<tr><td><code>--xr-mode on</code></td><td>off</td><td>Compile VR versions (also what a VR run needs).</td></tr>
+<tr><td><code>--rendering-driver d3d12|vulkan</code></td><td>d3d12 (Windows)</td><td>Renderer for this start (Godot's own switch, before the <code>--</code>).</td></tr>
+<tr><td><code>--worker-threads=all|&lt;n&gt;</code></td><td>headroom cap</td><td>Caps Godot's worker pool so background compiles leave cores free.</td></tr>
+<tr><td><code>--boot-auto-skip=&lt;ms&gt;</code></td><td>off</td><td>Testing: press Skip automatically and print how long it took.</td></tr>
+</table></div>
+
+<h3>Key numbers</h3>
+<ul>
+<li><b>Measured in a window (PC in use, 60-97% of samples for 0.3.2's runs)</b>, exported 0.3.2 (clang template) vs 0.3.1 public, to the menu: D3D12 cold driver 69.0 / 70.3 vs 166.1 / 152.7 s; warm driver 29.7 / 29.1 vs 85.9 / 95.4 s; Vulkan 14.2 vs 33.0 s (one pair). Versions compiled 1,495 vs 4,030. 0.3.1 was run with <code>--shader-refresh=off</code>, so its numbers leave out its own restart and slightly favour it.</li>
+<li><b>Measured</b>, warm-ahead alone (official engine, before the variants change): cold driver 67.5 / 116.7 s vs paced 155.9 / 129.2 s; driver cache warm, within noise (62-66 vs 64-73 s); fully cached start 3.0 vs 4.8 s. The chart's "warm driver" means a fresh Godot cache with the driver's own cache warm.</li>
+<li><b>Measured headless</b>: an early Skip takes 0.1 ms in the exported build.</li>
+<li><b>Constants in the code</b>: <code>CACHE_CAP_BYTES</code> 600 MB; <code>AHEAD_PER_FRAME</code> 4; <code>AHEAD_REVEAL_PER_FRAME</code> 4; <code>STAGED_WARM_FRAMES</code> 2; <code>AHEAD_ARRIVE_SHARE</code> 0.85 (an item counts 85% of its weight when its shader arrives, the rest once shown); menu warm-up <code>BUDGET_MS</code> 5 and <code>FADE_SEC</code> 1.0.</li>
+</ul>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The 0.3.2 start-up work (warm-ahead, variants, refresh, dark menu, clang template) is merged on main for 0.3.2; most of it was checked headless plus short window runs on one desktop. The second PC and a cold driver cache on the baker runs were not tried.</li>
+<li>The dark menu after Skip was not seen in a window at other UI scales (the status line's place, the 1 s fade).</li>
+<li>An add-on that uses LightmapGI, VoxelGI or SDFGI on our engine: expected to log an error and skip that pass until <code>--shader-variants=all</code>; not tried.</li>
+<li>Pipeline creation on D3D12 (not shader compile) is most of the warm-up; the next idea is shipping a pipeline cache or fewer pipeline variants, not done.</li>
+<li>The shader baker stays in the tool, off by default (+10.5 MB for about 4%).</li>
+<li>Later starts with the render thread on printed <code>_texture_2d_update</code> "p_image is empty" errors in tests (D3D12 1-2, Vulkan 14), also with stock versions; not from this work.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/menu/boot.gd</code>, <code>client/scenes/boot.tscn</code>: boot screen, Skip, ETA.</li>
+<li><code>client/scripts/menu/shader_refresh.gd</code>: stamp, <code>engine_id()</code>, wipe rules, <code>needs_compile()</code>.</li>
+<li><code>client/scripts/menu/menu_warmup.gd</code>: the dark menu and the background warm-up after Skip.</li>
+<li><code>client/scripts/world/shader_warmup.gd</code>, <code>render_warm.gd</code>: warm-ahead, paced warm-up, renderer pipelines.</li>
+<li><code>tools/godot/build_template.ps1</code>, <code>tools/godot-patches/</code>: engine template and patches.</li>
+<li>PROGRESS.md anchors: #v032-warm-ahead, #v032-warm-ahead-fix, #v032-shader-variants, #v032-shader-refresh, #v032-shader-fixups, #v032-skip-menu, #rel-031-bootskip, #v032-shader-baker, #rel-031-clang, #d3d12-default.</li>
+</ul>
+
+</main><script>
+(function(){
+var $=function(i){return document.getElementById(i);};
+/* ---- decision explorer: mirrors ShaderRefresh.restart_if_new_build() and needs_compile() ---- */
+function decide(o){
+ var st=[],wipe=false,warm=false,note="";
+ if(o.arg==="off"){
+  st.push("<code>--shader-refresh=off</code>: nothing is checked, nothing is deleted.");
+  return {st:st,wipe:false,warm:false,note:"The boot screen's warm-up is skipped too (needs_compile is false)."};
+ }
+ var fresh=o.prof==="fresh",stampNew=fresh||o.stamp==="changed";
+ if(o.arg==="force"){wipe=true;st.push("<code>force</code>: delete the caches and start again.");}
+ else if(o.arg==="clean"){
+  if(!stampNew){st.push("<code>clean</code>: the stamp is the same, nothing to do.");}
+  else{wipe=true;st.push("<code>clean</code> (the way before 0.3.2): any new stamp, and a fresh profile, deletes the caches and starts again.");}
+ } else {
+  if(fresh){st.push("Fresh profile: Godot already made <code>user://shader_cache</code> before any script ran; nothing in it is stale. Zenith records the stamp (warmed=0) and deletes nothing.");}
+  else if(o.eng==="old"){
+   if(!stampNew){st.push("The stamp file has no <code>engine=</code> line (written before 0.3.2) but its stamp matches: the line is added, nothing deleted.");}
+   else{wipe=true;st.push("The stamp file has no <code>engine=</code> line and the stamp differs: one last wipe and restart, the old way.");}
+  } else if(o.eng==="changed"){wipe=true;st.push("New engine (version, commit, or the engine exe's size/time differ: official vs our template, or a template rebuild): delete and start again.");}
+  else if(!stampNew){st.push("Same engine, same stamp: nothing to do.");}
+  else if(o.big==="big"){wipe=true;st.push("New shaders and the caches are over 600 MB (<code>CACHE_CAP_BYTES</code>): delete and start again.");}
+  else{st.push("New shaders, same engine, caches 600 MB or less: the caches are kept, the stamp is recorded with warmed=0. Unchanged shaders come from the cache; only changed ones compile in this start.");}
+ }
+ if(wipe){st.push("Deleted: <code>user://shader_cache</code>, <code>user://vulkan</code>, <code>user://d3d12</code> (those that exist). The game is started again with the same arguments plus <code>--shader-refresh-restarted</code>; the first process ends at once.");}
+ /* needs_compile() in the process that carries on */
+ if(o.arg==="force"){warm=true;st.push("<code>force</code> always runs the warm-up.");}
+ else if(wipe||stampNew){warm=true;st.push("The stamp was just written with warmed=0, so the warm-up runs.");}
+ else if(o.warm==="no"){warm=true;st.push("The last warm-up did not finish (warmed=0): it runs again.");}
+ else if(o.drv==="changed"){warm=true;st.push("The renderer changed since the last warm-up (<code>driver=</code> differs): the pipelines of the other driver are not warm, so it runs once on this one, deleting nothing.");}
+ else if(o.vr==="more"){warm=true;st.push("This start compiles shader versions the last warm-up left out (<code>variants=</code> differs): it runs once, no wipe and no restart.");}
+ else{st.push("Stamp, warmed, driver and versions all match: no warm-up, straight to the menu (a few seconds).");}
+ return {st:st,wipe:wipe,warm:warm,note:note};
+}
+function readDec(){return {prof:$("d_prof").value,stamp:$("d_stamp").value,eng:$("d_eng").value,big:$("d_big").value,warm:$("d_warm").value,drv:$("d_drv").value,vr:$("d_var").value,arg:$("d_arg").value};}
+function showDec(){
+ var r=decide(readDec()),h="<ol>";
+ r.st.forEach(function(s){h+="<li>"+s+"</li>";});
+ h+="</ol><div>Caches deleted and game started again: <span class='"+(r.wipe?"yes":"no")+"'>"+(r.wipe?"yes":"no")+"</span> &nbsp; Boot screen warm-up: <span class='"+(r.warm?"yes":"no")+"'>"+(r.warm?"yes":"no")+"</span></div>";
+ if(r.note)h+="<div class='tag'>"+r.note+"</div>";
+ $("decout").innerHTML=h;
+}
+["d_prof","d_stamp","d_eng","d_big","d_warm","d_drv","d_var","d_arg"].forEach(function(i){$(i).onchange=showDec;});
+showDec();
+window.__decide=decide;
+
+/* ---- timeline ---- */
+var S={
+ d3d12cold:{n:"D3D12, cold driver",a:[["0.3.1",159.4,"Midpoint of 166.1 and 152.7 s to the menu: every shader version (4,030) compiled, paced one or two at a time."],["0.3.2",69.7,"Midpoint of 69.0 and 70.3 s: 1,495 versions, then pipelines built hidden side by side."]]},
+ d3d12warm:{n:"D3D12, warm driver",a:[["0.3.1",90.7,"Midpoint of 85.9 and 95.4 s."],["0.3.2",29.4,"Midpoint of 29.7 and 29.1 s."]]},
+ vulkan:{n:"Vulkan",a:[["0.3.1",33.0,"Vulkan to the menu, 0.3.1 public (one pair, fresh folder)."],["0.3.2",14.2,"Vulkan to the menu, exported 0.3.2."]]}
+};
+var cur="d3d12cold",t=0,run=false,last=0,hit=-1;
+var cv=$("cv"),g=cv.getContext("2d"),info=$("info"),clock=$("clock"),scen=$("scen");
+function css(v){return getComputedStyle(document.documentElement).getPropertyValue(v).trim();}
+Object.keys(S).forEach(function(k){var b=document.createElement("button");b.textContent=S[k].n;b.onclick=function(){cur=k;t=0;run=false;mark();draw();};b.dataset.k=k;scen.appendChild(b);});
+function mark(){Array.prototype.forEach.call(scen.children,function(b){b.className=b.dataset.k===cur?"on":"";});}
+function draw(){
+ g.clearRect(0,0,cv.width,cv.height);
+ var a=S[cur].a,max=170,x0=90,w=cv.width-x0-20;
+ g.font="15px system-ui";g.textBaseline="middle";
+ for(var i=0;i<a.length;i++){
+  var y=30+i*80,len=w*a[i][1]/max,sh=Math.min(t,a[i][1]);
+  g.fillStyle=css("--fg");g.fillText(a[i][0],10,y+20);
+  g.fillStyle=css("--line");g.fillRect(x0,y,len,40);
+  g.fillStyle=i?css("--ok"):css("--warn");g.fillRect(x0,y,w*sh/max,40);
+  g.fillStyle=css("--fg");g.fillText(a[i][1].toFixed(1)+" s",x0+len+(len>w-70?-70:8),y+20);
+  if(hit===i){g.strokeStyle=css("--accent");g.lineWidth=3;g.strokeRect(x0,y,len,40);}
+ }
+ clock.textContent=t.toFixed(1)+" s";
+}
+function pick(e){var r=cv.getBoundingClientRect(),y=(e.clientY-r.top)*cv.height/r.height;var i=Math.floor((y-30)/80);hit=(i>=0&&i<2&&y-30-i*80<40)?i:-1;info.textContent=hit<0?"Tap a bar.":S[cur].a[hit][0]+": "+S[cur].a[hit][2];draw();}
+cv.addEventListener("pointerdown",pick);cv.addEventListener("pointermove",function(e){if(e.pointerType==="mouse")pick(e);});
+function tick(ts){if(run){t+=(ts-last)/1000*8;if(t>=S[cur].a[0][1]){t=S[cur].a[0][1];run=false;}last=ts;draw();}requestAnimationFrame(tick);}
+$("play").onclick=function(){if(t>=S[cur].a[0][1])t=0;run=!run;last=performance.now();};
+$("reset").onclick=function(){run=false;t=0;draw();};
+mark();draw();requestAnimationFrame(tick);
+})();
+</script></body></html>

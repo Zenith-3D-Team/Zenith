@@ -4,6 +4,8 @@ extends Node3D
 ## mask discarding for LOD 0 (keeping Early-Z on LOD 1..4), radial horizon mist fade,
 ## and FrameBudget-sliced mesh installation.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ViewAhead := preload("res://scripts/world/view_ahead.gd")
 var _cut_seen := -10
 const FreeLater := preload("res://scripts/world/free_later.gd")
@@ -572,7 +574,7 @@ func refresh_palette_if_needed(protos: Object, model_bakes: Dictionary, dt: floa
 	_pal_job.old = _palette
 	_pal_tex_gen = TerrainTextures.generation
 	_pal_bakes_n = model_bakes.size()
-	_pal_task = WorkerThreadPool.add_task(Callable(_pal_job, "run"), false, "DH palette")
+	_pal_task = RtMarks.add_task(Callable(_pal_job, "run"), false, "DH palette")
 	Probing.add("dh_palette", t0)
 	if Probing.on:
 		print("DH palette snapshot %.1f ms, building on a worker (%s)" % [(Time.get_ticks_usec() - t0) / 1000.0, why])
@@ -1018,7 +1020,7 @@ func _dispatch_bake_job(cx: int, cy: int, rev: int, tiles_copy: PackedInt32Array
 	job.target_res = _base_res_for_quality()
 	_pending_bakes[c] = true
 	var cb := Callable(job, "run")
-	var tid := WorkerThreadPool.add_task(cb, false, "DH chunk bake")
+	var tid := JobPool.task(cb, JobPool.FAR, "DH chunk bake", job, "dh")
 	_bake_jobs.append([tid, job])
 
 
@@ -1337,12 +1339,12 @@ func finish_all() -> void:
 	_sched_list.clear()
 	for entry in _mesh_jobs:
 		var tid: int = int(entry[0])
-		WorkerThreadPool.wait_for_task_completion(tid)
+		JobPool.task_finish(tid, "dh")
 	_mesh_jobs.clear()
 	_ready_meshes.clear()
 	for entry in _bake_jobs:
 		var tid: int = int(entry[0])
-		WorkerThreadPool.wait_for_task_completion(tid)
+		JobPool.task_finish(tid, "dh")
 	_bake_jobs.clear()
 	_bake_queue.clear()
 	_bake_queued.clear()
@@ -1680,9 +1682,9 @@ func _poll_bake_jobs() -> void:
 	for i in range(_bake_jobs.size() - 1, -1, -1):
 		var entry: Array = _bake_jobs[i]
 		var tid: int = int(entry[0])
-		if not WorkerThreadPool.is_task_completed(tid):
+		if not JobPool.task_done(tid, "dh"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(tid)
+		JobPool.task_finish(tid, "dh")
 		_bake_jobs.remove_at(i)
 		var job: BakeJob = entry[1]
 		if job.gen == _surface_gen:
@@ -1912,8 +1914,8 @@ func _poll_and_install_meshes(run_gc := true) -> void:
 	for i in range(_mesh_jobs.size() - 1, -1, -1):
 		var entry: Array = _mesh_jobs[i]
 		var tid: int = int(entry[0])
-		if WorkerThreadPool.is_task_completed(tid):
-			WorkerThreadPool.wait_for_task_completion(tid)
+		if JobPool.task_done(tid, "dh"):
+			JobPool.task_finish(tid, "dh")
 			_mesh_jobs.remove_at(i)
 			_ready_meshes.append(entry[1])
 			_note_sampled_grid(entry[1])
@@ -2103,7 +2105,7 @@ func _dispatch_sections(candidates: Array) -> void:
 		st.grid_pending = sample_worker
 		st.grid_pal = _palette
 		var cb := Callable(job, "run")
-		var tid := WorkerThreadPool.add_task(cb, false, "DH section mesh")
+		var tid := JobPool.task(cb, JobPool.FAR, "DH section mesh", job, "dh")
 		_mesh_jobs.append([tid, job])
 		dispatched += 1
 

@@ -1,0 +1,57 @@
+Zenith patch 0004: leave scene shader versions a project never uses uncompiled.
+
+Godot compiles 50 versions (18 depth, 32 colour) of every 3D shader; 24 of them are only for LightmapGI,
+VoxelGI, GI baking's material pass and SDFGI, which Zenith never uses. A new project setting,
+rendering/shader_compiler/disabled_scene_variants (flags, 0 = stock: 1 lightmap colour versions (16),
+2 VoxelGI depth (4), 4 material pass (2), 8 SDF pass (2)), switches them off with ShaderRD's existing
+set_variant_enabled() in SceneShaderForwardClustered::init, before any shader exists. Compiling, the shader
+cache's load and save already skip disabled versions, and a cache file written without them is rebuilt when
+they come back on. Separate specular (SSR, subsurface scattering) stays on. Asking for a disabled version
+(a LightmapGI, VoxelGI or SDFGI in the scene) prints an error and that pass isn't drawn: set it to 0 then.
+Measured (v032-d3d12-warm-rd, with xr/shaders/enabled off): D3D12 first start 51 s -> 27-31 s, about 300 MB
+less memory. Zenith's own work, vendor-free, MIT like Godot.
+
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 44a97f3..009312d 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -691,6 +691,39 @@ void SceneShaderForwardClustered::init(const String p_defines) {
+ 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderForwardClustered::RENDER_PASS_UNIFORM_SET, 2));
+ 		shader.initialize(shader_versions, p_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
+ 
++		// Zenith patch 0004: scene shader versions a project never uses, left uncompiled. Flags (0 = stock):
++		// 1 lightmap colour versions (LightmapGI), 2 VoxelGI depth, 4 material depth pass (GI baking),
++		// 8 SDF depth pass (SDFGI). Separate specular (SSR, subsurface scattering) is never touched.
++		const int disabled_variants = GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/shader_compiler/disabled_scene_variants", PROPERTY_HINT_FLAGS, "Lightmap,VoxelGI,Material Pass,SDF Pass"), 0);
++		if (disabled_variants) {
++			int off = 0;
++			for (int u = 0; u < 2; u++) {
++				const int base = u * ShaderVersion::SHADER_VERSION_COLOR_PASS;
++				if (disabled_variants & 2) {
++					shader.set_variant_enabled(base + ShaderVersion::SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI, false);
++					shader.set_variant_enabled(base + ShaderVersion::SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW, false);
++					off += 2;
++				}
++				if (disabled_variants & 4) {
++					shader.set_variant_enabled(base + ShaderVersion::SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL, false);
++					off++;
++				}
++				if (disabled_variants & 8) {
++					shader.set_variant_enabled(base + ShaderVersion::SHADER_VERSION_DEPTH_PASS_WITH_SDF, false);
++					off++;
++				}
++			}
++			if (disabled_variants & 1) {
++				for (int i = 0; i < SHADER_COLOR_PASS_FLAG_COUNT; i++) {
++					if (i & SHADER_COLOR_PASS_FLAG_LIGHTMAP) {
++						shader.set_variant_enabled(ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + i, false);
++						off++;
++					}
++				}
++			}
++			print_line(vformat("Scene shader versions left uncompiled: %d of %d (rendering/shader_compiler/disabled_scene_variants = %d).", off, (int64_t)shader.get_variant_count(), disabled_variants));
++		}
++
+ 		if (RendererCompositorRD::get_singleton()->is_xr_enabled()) {
+ 			shader.enable_group(SHADER_GROUP_MULTIVIEW);
+ 		}

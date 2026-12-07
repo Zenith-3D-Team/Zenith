@@ -1045,7 +1045,7 @@ func _f6_projection() -> void:
 
 ## Issue #17 (camera_rig.gd focus_fix; owner: "camera still sags below the character, should just always
 ## be in the middle"): the character's body is at the screen's centre in every view, on a 3-tile hill and
-## on flat ground: zoomed all the way in at the lowest tilt, the default view, far out, looking down,
+## on flat ground: zoomed all the way in at 20 degrees and at the lowest tilt (2 degrees since 0.3.2), the default view, far out, looking down,
 ## orthographic and Factorio's view (F6, at its 48 degrees), with Camera follows the hills off (and an old
 ## saved value on changing nothing); the camera over the ground in each. The first camera fix kept the
 ## default view level on hills (the character 13% of the screen low on a 3-tile hill) and centred the feet
@@ -1090,13 +1090,16 @@ func _camera_focus() -> void:
 		var eye: Vector3 = rig.camera.global_position
 		return eye.y - CameraRig.GroundHeight.at(eye.x, eye.z)
 	var closest := func(yaw: float) -> void:
-		rig._snap(yaw, CameraRig.MIN_PITCH, CameraRig.MIN_DISTANCE, false)
+		# At the old lowest tilt (20 degrees): the hill checks below were made for it; 0.3.2's 2 degrees
+		# (--camera-min-pitch) at the closest zoom is always lifted over the ground, checked on its own.
+		rig._snap(yaw, CameraRig.OLD_MIN_PITCH, CameraRig.MIN_DISTANCE, false)
 		rig.global_position = me.position  # as main.gd puts it after a jump
 	# Every view, settled: "name off% over" for each, and whether all are centred and over the ground.
 	var views := func() -> Array:
 		var said := []
 		var ok := true
-		for v in [["closest, lowest tilt", 45.0, CameraRig.MIN_PITCH, CameraRig.MIN_DISTANCE, false], ["default", 45.0, 50.0, 30.0, false],
+		for v in [["closest, 20 degrees", 45.0, CameraRig.OLD_MIN_PITCH, CameraRig.MIN_DISTANCE, false],
+				["closest, lowest tilt", 45.0, CameraRig.MIN_PITCH, CameraRig.MIN_DISTANCE, false], ["default", 45.0, 50.0, 30.0, false],
 				["far out", 45.0, 50.0, 140.0, false], ["looking down", 0.0, CameraRig.MAX_PITCH, 12.0, false],
 				["orthographic", 45.0, 50.0, 30.0, true], ["Factorio's view", 0.0, 0.0, 0.0, true]]:
 			if v[0] == "Factorio's view":
@@ -1108,7 +1111,11 @@ func _camera_focus() -> void:
 			run.call(150)
 			var off: float = off_centre.call(0.0)
 			var over: float = over_ground.call()
-			ok = ok and off < 0.01 and over >= 1.0 and is_equal_approx(rig.shown_pitch(), CameraRig.FACTORIO_PITCH if v[0] == "Factorio's view" else rig.pitch_degrees)
+			var pitch_ok := is_equal_approx(rig.shown_pitch(), CameraRig.FACTORIO_PITCH if v[0] == "Factorio's view" else rig.pitch_degrees)
+			if v[0] == "closest, lowest tilt":
+				# 2 degrees zoomed all the way in: the view may be tilted up to keep the camera over the ground.
+				pitch_ok = rig.shown_pitch() >= rig.pitch_degrees - 0.01
+			ok = ok and off < 0.01 and over >= 1.0 and pitch_ok
 			said.append("%s %.1f%% %.1f" % [v[0], minf(off, 9.99) * 100.0, over])
 			if v[0] == "Factorio's view":
 				rig.toggle_factorio_view()
@@ -1180,7 +1187,7 @@ func _camera_focus() -> void:
 	var lifted: float = rig.shown_pitch()
 	var above_b: float = over_ground.call()
 	var centre_b: float = off_centre.call(0.0)
-	check(lifted > CameraRig.MIN_PITCH + 5.0 and above_b >= CameraRig.CLEARANCE - 0.01 and centre_b < 0.01,
+	check(lifted > CameraRig.OLD_MIN_PITCH + 5.0 and above_b >= CameraRig.CLEARANCE - 0.01 and centre_b < 0.01,
 		"a hill behind the camera tilts the view up (%.1f degrees) over it (%.2f tiles), the character still in the middle (%.1f%% off)"
 		% [lifted, above_b, minf(centre_b, 9.99) * 100.0])
 	# Gone again: the tilt eases back down to the player's.
@@ -1188,17 +1195,20 @@ func _camera_focus() -> void:
 	run.call(1)
 	var easing: float = rig.shown_pitch()
 	run.call(240)
-	check(easing > CameraRig.MIN_PITCH + 1.0 and easing < lifted and absf(rig.shown_pitch() - CameraRig.MIN_PITCH) < 0.01,
+	check(easing > CameraRig.OLD_MIN_PITCH + 1.0 and easing < lifted and absf(rig.shown_pitch() - CameraRig.OLD_MIN_PITCH) < 0.01,
 		"with the hill gone the view eases back (%.1f degrees a frame on) to the player's tilt (%.2f)" % [easing, rig.shown_pitch()])
 	# Running (9 tiles a second) along rolling hills, a ridge behind the camera coming and going, zoomed
 	# in at the lowest tilt and at the default view: on every frame over the ground, the character in the
 	# middle (the height's small glide aside), and no jumps.
 	field.call(func(x: float, z: float) -> float:
 		return 2.0 + 1.5 * sin(TAU * x / 24.0) + 2.5 * (0.5 + 0.5 * sin(TAU * x / 40.0)) * smoothstep(1.0, 6.0, z))
-	for view in ["closest", "default"]:
+	for view in ["closest", "default", "lowest tilt"]:
 		me.position = Vector3(-40.0, 0.0, 0.5)
 		if view == "closest":
 			closest.call(0.0)
+		elif view == "lowest tilt":
+			rig._snap(0.0, CameraRig.MIN_PITCH, CameraRig.MIN_DISTANCE, false)
+			rig.global_position = me.position
 		else:
 			rig._snap(0.0, 50.0, 30.0, false)
 			rig.global_position = me.position
@@ -1219,6 +1229,8 @@ func _camera_focus() -> void:
 			if eyes.size() > 20:  # past the start, where the test's character is at full speed at once
 				jolt = maxf(jolt, (eyes[-1] - 2.0 * eyes[-2] + eyes[-3]).length())
 		var ridge_ok := raised > 30 and raised < eyes.size() - 30 if view == "closest" else raised == 0
+		if view == "lowest tilt":
+			ridge_ok = true  # 2 degrees zoomed in: lifted over the ground on (nearly) every frame
 		check(lowest >= CameraRig.CLEARANCE - 0.01 and worst < 0.02 and jolt < 0.06 and ridge_ok,
 			"running over hills (%s view): the camera at least %.2f tiles over the ground, the character at most %.1f%% off the centre, no jumps (%.3f tiles a frame squared), the view raised over the ridge on %d of %d frames"
 			% [view, lowest, minf(worst, 9.99) * 100.0, jolt, raised, eyes.size()])

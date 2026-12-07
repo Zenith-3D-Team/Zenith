@@ -38,6 +38,8 @@ local alerts = require("scripts.alerts")
 local enemies = require("scripts.enemies")
 local enemy_sight = require("scripts.enemy_sight")
 local session = require("scripts.session")
+local mp = require("scripts.mp")
+local gov = require("scripts.gov")
 local barrier = require("scripts.barrier")
 local console = require("scripts.console")
 local profile = require("scripts.profile")
@@ -151,6 +153,7 @@ local WARM = {
   function() tiles.warm_item_uses(true) end,
   pedia.warm_lookups,
   pedia.warm_index,
+  require("scripts.mod_owners").warm,
 }
 local warmed = 0
 
@@ -160,6 +163,8 @@ script.on_event(defines.events.on_tick, function()
     profile.run("warm", barrier.call, "warm", WARM[warmed])
   end
   profile.run("poll", barrier.call, "poll", transport.poll)
+  barrier.call("mp", mp.tick)  -- clients counted, each its slot, rate floor and budget share (mp.lua)
+  barrier.call("gov", gov.tick)  -- the bridge governor: pressure from the clients' UPS reports, what each is served (gov.lua)
   profile.run("bridge", session.each_client, barrier.call, "serve", serve)
   barrier.call("link", link.raise)  -- clients that timed out
   profile.run("transport", barrier.call, "transport", transport.end_tick)
@@ -185,6 +190,15 @@ map.register()
 lod.register()
 planets.register()
 trains.register()
+inventory.register()
+logistics.register()
+script.on_event({
+  defines.events.on_player_dropped_item,
+  defines.events.on_picked_up_item,
+}, function()
+  inventory.mark_dirty()
+  ground_items.mark_dirty()
+end)
 script.on_event(defines.events.on_console_chat, ui_actions.on_console_chat)
 
 -- Factorio lets any player run a mod's command: in a multiplayer game these are for admins

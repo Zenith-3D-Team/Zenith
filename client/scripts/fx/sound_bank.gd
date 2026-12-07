@@ -113,6 +113,35 @@ class Loop:
 	## sound_accents: [SoundDef, frame] each, played as the working animation passes that frame
 	## (the rocket silo's welding and turning while it builds a rocket).
 	var accents: Array = []
+	## Every `main_sounds` entry, in order (a vehicle's engine driving, tracks and idle engine play together);
+	## empty for a working sound without main_sounds. `sound` above stays the first one's.
+	var layers: Array = []  # Layer
+
+
+## One `main_sounds` entry (MainSound): its sound, fades and how its volume and pitch follow the
+## entity's activity (ActivityMatchingModifiers: [multiplier, offset, minimum, maximum, inverted], or [] when
+## not given).
+class Layer:
+	var sound: SoundDef
+	var fade_in := 8.0 / 60.0
+	var fade_out := 20.0 / 60.0
+	var match_volume := false
+	var match_speed := false
+	var volume_mods: Array = []
+	var speed_mods: Array = []
+
+
+## An ActivityMatchingModifiers value for `activity`. Factorio's docs give the fields (multiplier 1, offset 0,
+## minimum 0, maximum infinity, inverted false) but no formula; read here as activity * multiplier + offset,
+## clamped to [minimum, maximum], and `inverted` as its reciprocal (so an idle engine fades as activity rises).
+## [] (no modifiers): the activity itself.
+static func activity_value(mods: Array, activity: float) -> float:
+	if mods.is_empty():
+		return activity
+	var v := clampf(activity * float(mods[0]) + float(mods[1]), float(mods[2]), float(mods[3]))
+	if bool(mods[4]):
+		v = 1.0 / v if v > 0.0001 else 0.0
+	return v
 
 
 ## A Lua file's text with its braces matched, to find the table round any point.
@@ -659,6 +688,9 @@ static func working_sound(entity: String) -> Loop:
 		for d: SoundDef in [loop.sound, loop.idle, loop.activate, loop.deactivate]:
 			if d != null:
 				_keep_present(d)
+		for layer: Layer in loop.layers:
+			_keep_present(layer.sound)
+		loop.layers = loop.layers.filter(func(l: Layer) -> bool: return not l.sound.files.is_empty())
 		if loop.sound.files.is_empty():
 			loop = null
 	_working[entity] = loop
@@ -891,6 +923,37 @@ static func _index_entities(lt: LuaText) -> void:
 			_entity_ws[name] = [lt, at]
 
 
+## One main_sounds entry (the table opening at brace `open`), or null without a sound.
+static func _parse_layer(wl: LuaText, open: int) -> Layer:
+	var layer := Layer.new()
+	var own := wl.top_level(open)
+	for c: Array in wl.children(open):
+		match str(c[1]):
+			"sound":
+				layer.sound = _sound_value(wl, c[0])
+			"activity_to_volume_modifiers":
+				layer.volume_mods = _activity_mods(wl.top_level(c[0]))
+			"activity_to_speed_modifiers":
+				layer.speed_mods = _activity_mods(wl.top_level(c[0]))
+	if layer.sound == null or layer.sound.files.is_empty():
+		return null
+	layer.match_volume = _flag(own, "match_volume_to_activity")
+	layer.match_speed = _flag(own, "match_speed_to_activity")
+	layer.fade_in = _num(own, "fade_in_ticks", 8.0) / 60.0
+	layer.fade_out = _num(own, "fade_out_ticks", 20.0) / 60.0
+	return layer
+
+
+## [multiplier, offset, minimum, maximum, inverted] with Factorio's defaults.
+static func _activity_mods(t: String) -> Array:
+	return [_num(t, "multiplier", 1.0), _num(t, "offset", 0.0), _num(t, "minimum", 0.0), _num(t, "maximum", INF),
+		_flag(t, "inverted")]
+
+
+static func _flag(t: String, key: String) -> bool:
+	return RegEx.create_from_string("(?:^|[^a-z_])" + key + "\\s*=\\s*true").search(t) != null
+
+
 ## A working_sound at text position `at` (the word itself).
 static func _parse_working(lt: LuaText, at: int) -> Loop:
 	var value := _value_at(lt, at + "working_sound".length())
@@ -920,6 +983,10 @@ static func _parse_working(lt: LuaText, at: int) -> Loop:
 							if accent != null and not accent.files.is_empty():
 								loop.accents.append([accent, frame])
 			"main_sounds":
+				for each: Array in wl.children(child[0]):
+					var layer := _parse_layer(wl, each[0])
+					if layer != null:
+						loop.layers.append(layer)
 				var first: Array = wl.children(child[0])
 				if first.size() > 0:
 					var entry: int = first[0][0]

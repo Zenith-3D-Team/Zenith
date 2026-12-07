@@ -238,7 +238,7 @@ func _walk() -> void:
 	await _row("Graphics", "graphics", "render_scale", 0.5, func() -> float: return root.scaling_3d_scale, 0.5, true)
 	await _row("Graphics", "graphics", "view_radius", 4, func() -> int: return main.world.view_radius, 4, true, 120)
 	await _row("Graphics", "graphics", "entity_radius", 64, func() -> int: return main.world.focus_radius, 64)
-	await _row("Graphics", "graphics", "belt_distance", 32, func() -> int: return main.belt_lanes.distance, 32, true, 90)
+	await _row("Graphics", "graphics", "belt_distance", 32, func() -> int: return main.belt_lanes.near, 32, true, 90)
 	await _row("Graphics", "graphics", "belt_updates", 1000, func() -> String: return "%s %s" % [main.belt_lanes.cap, main.belt_lanes.auto],
 		func(s: String) -> bool: return s.ends_with("false") and int(s.get_slice(" ", 0)) <= 1000)
 	await _row("Graphics", "graphics", "hold_ups", false, func() -> bool: return main.ups_governor.enabled, false)
@@ -563,7 +563,7 @@ func _verify() -> void:
 		"antialiasing": root.screen_space_aa, "merged_materials": ModelLibrary.merge_materials,
 		"render_thread": int(ProjectSettings.get_setting("rendering/driver/threads/thread_model")), "item_models_max": ItemCards.model_cap,
 		"fps_cap": Engine.max_fps, "vsync": DisplayServer.window_get_vsync_mode(), "effects": FxSettings.effects_enabled,
-		"entity_radius": main.world.focus_radius, "belt_distance": main.belt_lanes.distance, "decorative_distance": main.decoratives.distance,
+		"entity_radius": main.world.focus_radius, "belt_distance": main.belt_lanes.near, "decorative_distance": main.decoratives.distance,
 	}
 	var wants := {
 		"lod_quality": float(ModelLods.QUALITY["low"][1]), "grass_3d": func(r: float) -> bool: return r > 0.0 and r <= 30.0,

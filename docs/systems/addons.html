@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Add-ons</title>
+<meta name="zenith-doc" content="group=Start-up &amp; content; order=3; summary=The add-on API, the bundled add-ons and the engine hooks each uses, plus native classes for add-ons.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}svg .box{fill:var(--panel);stroke:var(--line)}svg .hl{stroke:var(--accent);stroke-width:2.5}
+.sel button.on{border-color:var(--accent);background:var(--code)}#info{min-height:3em;background:var(--code);border-radius:6px;padding:8px 12px}
+.controls button,.controls select,.controls input[type=range]{min-height:36px}.controls label{display:flex;gap:8px;align-items:center;min-height:36px;flex-wrap:wrap}
+.fig svg.wide{min-width:760px}
+.lv{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:6px;margin:8px 0}
+.lv div{border:1px solid var(--line);border-radius:6px;padding:6px 8px;background:var(--panel);font-size:14px}
+.lv .okc{border-color:var(--ok);border-width:2px}.lv .badc{border-color:var(--warn);border-width:2px;color:var(--muted)}
+.lv .gone{opacity:.5}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body><main>
+
+<h1>Add-ons</h1>
+<p class="lead">Add-ons are small GDScript packages that change how Zenith looks or behaves without touching its code. The add-on API is the contract between them and the engine.</p>
+
+<h2>What it does and why</h2>
+<p>Look-and-feel departures from Factorio (cinematic shaders, weather, ragdoll enemies, hills) belong in add-ons, not the base game, so the base stays as close to Factorio as possible and every extra can be switched off. An add-on is a folder or zip with an <code>addon.json</code> and an entry script; Zenith's loader (<code>client/scripts/addons/addon_loader.gd</code>) finds it, and the host (<code>addon_host.gd</code>) adds the entry script as a node and calls its <code>addon_start(api)</code>, giving it an <code>api</code> object (<code>addon_api.gd</code>) with one sub-object per area. Switching it off calls <code>addon_stop()</code> and takes away everything it set up through the API. The API has a major version (<code>API_VERSION</code> = 1) and a <b>level</b> with the additions (<code>API_LEVEL</code> = 1.96 on <code>main</code>; levels are decimals, so the one after 1.9 is 1.91, not 1.10). An add-on's <code>addon.json</code> names the level it needs in <code>"api"</code>; one that needs a newer level than this Zenith offers is refused with a message.</p>
+<p>An add-on is a program running with the player's rights (GDScript cannot be sandboxed), so a newly found add-on starts <em>off</em>; switching it on is the consent. Model, icon and tile packs are pure data and cannot run code.</p>
+
+<h2>Parts and flow</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 960 250" role="img" aria-label="Add-on loading flow">
+<rect class="box" x="10" y="20" width="170" height="62" rx="6"/><text x="20" y="42">addon.json + main.gd</text><text class="m" x="20" y="60">id, version, "api": level,</text><text class="m" x="20" y="74">entry, dependencies</text>
+<rect class="box" x="205" y="20" width="190" height="62" rx="6"/><text x="215" y="42">addon_loader.gd</text><text class="m" x="215" y="60">finds, checks level and</text><text class="m" x="215" y="74">dependencies, duplicate ids</text>
+<rect class="box" x="420" y="20" width="170" height="62" rx="6"/><text x="430" y="42">addon_host.gd</text><text class="m" x="430" y="60">starts / stops, camera,</text><text class="m" x="430" y="74">hidden UI, lifecycle</text>
+<rect class="box" x="615" y="20" width="160" height="62" rx="6"/><text x="625" y="42">addon_api.gd</text><text class="m" x="625" y="60">api.camera, .world, ...</text><text class="m" x="625" y="74">one object per add-on</text>
+<rect class="box" x="800" y="20" width="150" height="62" rx="6"/><text x="810" y="42">Zenith systems</text><text class="m" x="810" y="60">camera, world, shaders,</text><text class="m" x="810" y="74">native C++ classes</text>
+<path d="M180 51H205M395 51H420M590 51H615M775 51H800" stroke="var(--accent)" stroke-width="2" fill="none"/>
+<rect class="box" x="205" y="140" width="190" height="62" rx="6"/><text x="215" y="162">Add-ons window</text><text class="m" x="215" y="180">[addons] in settings.cfg,</text><text class="m" x="215" y="194">new add-ons start off</text>
+<rect class="box" x="615" y="140" width="160" height="62" rx="6"/><text x="625" y="162">Factorio mod (optional)</text><text class="m" x="625" y="180">api.game messages,</text><text class="m" x="625" y="194">best effort, 4 KB</text>
+<rect class="box" x="800" y="140" width="150" height="62" rx="6"/><text x="810" y="162">api.native_class()</text><text class="m" x="810" y="180">BiterRagdollNative ...</text><text class="m" x="810" y="194">null if unavailable</text>
+<path d="M300 82V140M695 82V140M875 82V140" stroke="var(--muted)" stroke-dasharray="4 3" fill="none"/>
+</svg>
+<figcaption>An add-on never reaches into engine internals; everything goes through <code>api</code>. Only <code>api.game</code> (through a mod of its own) can change the game.</figcaption></figure>
+
+<h2>Interactive: which hooks does each add-on use?</h2>
+<p>Click an add-on to light up the API areas it uses; click a hook to see what it gives. Every add-on now lives in its own repository in the Zenith-3D-Team organization (once Cinematic shaders, Immersive Weather and Immersive Enemies were in this repository's <code>addons-src/</code>; those three were counted by searching their scripts for <code>api.&lt;area&gt;</code>). <b>Cinematic camera</b> and <b>Terrain Elevation</b> their hooks below are from their descriptions in <code>docs/ADDONS.md</code> <span class="tag">not verified against their source</span>.</p>
+<div class="controls sel" id="addons"></div>
+<figure class="fig"><svg class="wide" viewBox="0 0 960 330" id="dia"></svg></figure>
+<div id="info">Tap an add-on or a hook.</div>
+
+<h2>Interactive: which add-ons load at which API level?</h2>
+<p>Move the slider to the API level a Zenith offers. An add-on whose <code>addon.json</code> asks for a higher level is refused (the rule in <code>AddonLoader</code>). The levels and what each added are from the comment in <code>addon_loader.gd</code>; the add-on levels are from their <code>addon.json</code> files.</p>
+<div class="controls"><label>API level <b id="lvv">1.96</b> <input type="range" id="lvs" min="0" max="13" step="1" value="13"></label></div>
+<div class="lv" id="lvadd"></div>
+<div id="lvfeat" class="callout"></div>
+
+<h2>The bundled add-ons</h2>
+<div class="tablewrap"><table><tr><th>Add-on</th><th>Version / API level</th><th>What it does</th></tr>
+<tr><td>Cinematic shaders</td><td>0.6.3 / 1.7</td><td>Filmic colour, bloom on lights and fire, soft shadows, ambient occlusion and bounce light, depth haze, local contrast, vignette, film grain, temporal anti-aliasing. Switched on it is the look; off, Zenith's Factorio look comes back (<code>addons-src/cinematic-shaders/</code>).</td></tr>
+<tr><td>Cinematic camera</td><td>own repo</td><td>Free camera, camera paths and recording; per the user guide F8 starts the free camera, F11 hides the HUD, F12 saves a screenshot. <span class="tag">source not in this repo</span></td></tr>
+<tr><td>Terrain Elevation</td><td>own repo</td><td>3D hills from a height field; uses <code>api.terrain</code> and, where present, the native <code>TerrainFieldNative</code>. <span class="tag">source not in this repo</span></td></tr>
+<tr><td>Immersive Weather</td><td>0.3.5 / 1.8</td><td>Nauvis only: open skies and overcast, wind, 3D rain with splashes, wet surfaces, puddles, thunderstorms with 3D lightning and delayed thunder (12 weather states, a Weather Control Panel on Alt+F9) (<code>addons-src/immersive-weather/</code>).</td></tr>
+<tr><td>Immersive Enemies</td><td>0.1.3 / 1.9</td><td>Physics ragdolls for Nauvis and Gleba enemies (biters, spitters, worms, nests, wrigglers, strafers, stompers), body splitting, gore, acid goo, reworked animations (<code>addons-src/immersive-enemies/</code>).</td></tr>
+</table></div>
+<p>The release ships these five (<code>docs/ADDONS.md</code>, user guide). All five are fetched by <code>tools/release/package.py</code> from their own repos' pinned releases (<code>BUNDLED</code>), and <code>addons/bundled.json</code> says which are on at the first start. A sixth, <b>Sprint</b> (Zenith-Sprint, 0.1.0, API 1.7), is a worked example with its own Factorio mod and is not bundled by default. Duplicate ids resolve to the highest version (a folder wins a tie); <code>--addons</code> always wins. Add-ons are looked for in <code>--addons=&lt;folder&gt;</code>, the user data folder's <code>addons/</code>, and <code>addons/</code> beside the program; zips are unpacked into <code>user://addons-cache/</code>.</p>
+
+<h2>Native classes for add-ons</h2>
+<p><code>api.native_class(name)</code> (API 1.93, main thread only) returns an instance of one of Zenith's C++ classes for hot loops: <code>BiterRagdollNative</code>, <code>BiterGoreNative</code>, <code>AcidGooNative</code>, <code>BiterAnimNative</code> (the allow-list <code>NATIVE_CLASSES</code>); any other name gives null. It also returns null where the native library is missing (Linux, macOS, ARM64), where the class is not in this build, or with <code>--enemies-native=off</code>, so add-ons keep a GDScript fallback. Immersive Enemies 0.1.1's "Fast native simulation" setting used it; <b>measured headless</b>, ragdoll limbs 3.4x, separation 6.5x, gore 7-8x, acid goo about 40x faster, with parity tests (limbs: max difference 0 over 32 bodies x 240 steps). Rigid-body integration and animation stay in GDScript because they ask the game for ground height and walls. Terrain Elevation has its own <code>api.terrain.native()</code> returning a <code>TerrainFieldNative</code> (added in Zenith 0.2.3; ask <code>has_method("native")</code> first). Background work goes to <code>api.jobs</code> (1.96), which runs on Zenith's own job threads instead of Godot's pool, so a job cannot hold up the render thread.</p>
+
+<h2>API areas</h2>
+<p>The areas at API level 1.96, with the level each arrived at, from the comment in <code>addon_api.gd</code> and <code>addon_loader.gd</code>. The diagram above shows the ones the in-repo add-ons use.</p>
+<div class="tablewrap"><table><tr><th>Area</th><th>Since</th><th>Use</th></tr>
+<tr><td><code>api.camera</code></td><td>base (<code>mode</code> 1.7)</td><td>Take the camera and hand it back.</td></tr>
+<tr><td><code>api.keys</code></td><td>base</td><td>The add-on's own controls, in Settings &rarr; Controls.</td></tr>
+<tr><td><code>api.world</code></td><td>base</td><td>Read-only world (entities, ground, ticks: <code>hold_chunks</code> 1.6, <code>tick</code> 1.91, <code>prepare_view</code> 1.94).</td></tr>
+<tr><td><code>api.events</code></td><td>base</td><td>A train leaving, a rocket launching, a fight starting, as signals.</td></tr>
+<tr><td><code>api.view</code></td><td>base (<code>screenshot</code>, <code>full_detail</code> 1.6)</td><td>Hide the interface, save frames, hold the time of day.</td></tr>
+<tr><td><code>api.ui</code></td><td>base</td><td>Windows in Zenith's style, messages, an overlay layer.</td></tr>
+<tr><td><code>api.updates</code>, <code>api.storage</code></td><td>base</td><td>Ask the bridge for lighter updates; the add-on's data per save and for all saves.</td></tr>
+<tr><td><code>api.settings</code></td><td>1.1</td><td>Settings on the add-on's page of the Add-ons menu.</td></tr>
+<tr><td><code>api.terrain</code></td><td>1.2</td><td>Height field for hills, drawn only.</td></tr>
+<tr><td><code>api.shaders</code></td><td>1.3</td><td>Looks and full-screen shader passes, drawn only.</td></tr>
+<tr><td><code>api.character</code>, <code>api.sound</code>, <code>api.game</code>, <code>api.addons</code></td><td>1.7</td><td>The client's own character; its own sounds and Zenith's replaced or muted by kind; messages to and from a Factorio mod of its own; other add-ons' versions. (<code>addon.json</code> dependencies, reload and script errors arrived at 1.7 too.)</td></tr>
+<tr><td><code>api.weather</code></td><td>1.8</td><td>Atmosphere, sky, cloud, wind, wet and puddle surface overrides (<code>--addon-weather=off</code> ignores them).</td></tr>
+<tr><td><code>api.creatures</code></td><td>1.9</td><td>Enemy damage and death hooks, ragdoll helpers, blood puddles (<code>make_ragdoll_part_nodes</code> 1.95).</td></tr>
+<tr><td><code>api.native_class</code>, <code>api.jobs</code></td><td>1.93, 1.96</td><td>C++ classes for hot loops; background jobs.</td></tr>
+</table></div>
+
+<h2>Why it is built this way</h2>
+<p>An add-on only reads the game or changes what this client shows. It never mutates Factorio's world, because Factorio stays the simulation: a gameplay change needs a Factorio mod of its own that everyone in the game has, talked to through <code>api.game</code>. The level number lets an add-on say what it needs and an older Zenith refuse it cleanly, and lets an add-on check <code>api.level &gt;= 1.96</code> (or <code>api.get("jobs") != null</code>) before using something new. Heavy loops move to C++ behind <code>api.native_class</code> with the GDScript kept as the fallback, as the project's rule is to keep the old behaviour behind a switch.</p>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table><tr><th>Switch</th><th>What it does</th></tr>
+<tr><td><code>--addons=&lt;folder&gt;[,&lt;folder&gt;]</code></td><td>Load add-ons from those folders for this run, always on; wins on duplicate ids.</td></tr>
+<tr><td><code>--no-addons</code></td><td>Load no add-on at all.</td></tr>
+<tr><td><code>--addons-default=on</code></td><td>New add-ons start enabled (the rule before bundled defaults).</td></tr>
+<tr><td><code>--addon-weather=off</code></td><td>Ignore add-ons' <code>api.weather</code> overrides.</td></tr>
+<tr><td><code>--enemies-native=off</code></td><td>Immersive Enemies' ragdoll, gore and acid step in GDScript instead of the native classes.</td></tr>
+<tr><td><code>--enemies-burst=old</code></td><td>Immersive Enemies draws every death of a frame at once, as before 0.1.2 (80 deaths: 25-34 ms measured headless against about 4.4 ms spread).</td></tr>
+<tr><td><code>--terrain-native=off</code></td><td>Terrain Elevation's native maths off (its GDScript is used).</td></tr>
+<tr><td><code>--addons-dev</code>, <code>--addon-reload=off</code>, <code>--addon-errors=off</code>, <code>--addon-requires=off</code></td><td>Reload on every add-on's page; no reload; script errors in the log only; skip the dependency check.</td></tr>
+</table></div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Immersive Weather and Immersive Enemies (incl. Gleba support) are headless-verified; a live Factorio play-test is still pending. The native enemy classes were not seen in a window.</li>
+<li>No native library on Linux, macOS or ARM64 (<code>api.native_class</code> is null there; add-ons must keep their GDScript).</li>
+<li>Add-ons run with the player's rights; that is why new ones start off.</li>
+<li>Where Terrain Elevation starts at a first install is stated differently in the code: <code>package.py</code>'s <code>BUNDLED</code> table says on, but the comments in <code>addon_loader.gd</code> and <code>package.py</code> still say off. The user guide says on. <span class="tag">first-start state not verified</span></li>
+<li>Cinematic camera and Terrain Elevation sources are not in this repo, so their API use above is from descriptions.</li>
+<li>The usage counts in the diagram are searches for <code>api.&lt;name&gt;</code> in the scripts, not a trace of what runs.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>docs/ADDONS.md</code>: the full API reference, folder layout, dependencies, good manners.</li>
+<li><code>client/scripts/addons/addon_loader.gd</code>, <code>addon_host.gd</code>, <code>addon_api.gd</code>: loading, lifecycle, the <code>api</code> object; one <code>addon_&lt;area&gt;.gd</code> per area.</li>
+<li>Zenith-3D-Team's add-on repos (<code>docs/ADDONS.md</code>, "Zenith's own add-ons"): sources of Cinematic shaders, Immersive Weather, Immersive Enemies, Sprint, Cinematic camera, Terrain Elevation; cloned beside the main checkout for work and tests.</li>
+<li><code>client/tests/addon_fixtures/test_addon/</code>: a minimal test add-on.</li>
+<li>PROGRESS.md anchors: #immersive-weather, #enemies-native, #enemies-gleba, #enemies-burst, #te-native.</li>
+</ul>
+
+</main><script>
+(function(){
+var A={
+ "Cinematic shaders":{h:["shaders","settings"],note:"Counted in source: api.shaders (6 uses), api.settings (2).",ok:1},
+ "Cinematic camera":{h:["camera","view","keys","settings"],note:"Not counted (source in its own repository): camera, interface hiding and screenshots, hotkeys.",ok:0},
+ "Terrain Elevation":{h:["terrain","world","settings"],note:"Not counted (source in its own repository): api.terrain and its native class.",ok:0},
+ "Immersive Weather":{h:["settings","sound","world","weather","terrain","ui","camera","view","keys","storage"],note:"Counted in source: settings 41, sound 33, world 30, weather 26, terrain 12, ui 7, camera 7, view 5, keys 4, storage 3.",ok:1},
+ "Immersive Enemies":{h:["creatures","settings","world","ui","native_class"],note:"Counted in source: creatures 94, settings 16, world 5, ui 4, native_class 3.",ok:1}
+};
+var H={camera:"Camera modes and control.",keys:"The add-on's own hotkeys.",world:"Read-only world data and ticks.",view:"What is shown; hide interface, screenshots.",ui:"Windows and messages.",settings:"Settings on the add-on's page.",terrain:"Height field for hills.",shaders:"Looks and shader passes.",sound:"Its own sounds, Zenith's replaced or muted.",weather:"Atmosphere, sky, wind, wetness overrides.",creatures:"Enemy hooks, ragdolls, blood.",storage:"Add-on data storage.",native_class:"Zenith's C++ classes for hot loops (null where unavailable)."};
+var $=function(i){return document.getElementById(i);};
+var hooks=Object.keys(H),names=Object.keys(A),selA=null,selH=null;
+var dia=$("dia"),info=$("info"),holder=$("addons");
+names.forEach(function(n){var b=document.createElement("button");b.textContent=n;b.onclick=function(){selA=selA===n?null:n;selH=null;render();};b.dataset.n=n;holder.appendChild(b);});
+function addonsOf(h){return names.filter(function(n){return A[n].h.indexOf(h)>=0;});}
+function render(){
+ Array.prototype.forEach.call(holder.children,function(b){b.className=b.dataset.n===selA?"on":"";});
+ var s="";
+ hooks.forEach(function(h,i){
+  var x=10+(i%7)*136,y=190+Math.floor(i/7)*66;
+  var on=selA?A[selA].h.indexOf(h)>=0:(selH===h);
+  s+='<g data-h="'+h+'" style="cursor:pointer"><rect x="'+x+'" y="'+y+'" width="126" height="48" rx="6" class="box'+(on?' hl':'')+'"/><text x="'+(x+8)+'" y="'+(y+28)+'">api.'+h+'</text></g>';
+ });
+ names.forEach(function(n,i){
+  var x=10+i*190,y=20,on=(selA===n)||(selH&&A[n].h.indexOf(selH)>=0);
+  s+='<g data-a="'+n+'" style="cursor:pointer"><rect x="'+x+'" y="'+y+'" width="176" height="52" rx="6" class="box'+(on?' hl':'')+'"/><text x="'+(x+8)+'" y="'+(y+31)+'">'+n+(A[n].ok?'':' *')+'</text></g>';
+  hooks.forEach(function(h,j){
+   if(A[n].h.indexOf(h)<0)return;
+   var hx=10+(j%7)*136+63,hy=190+Math.floor(j/7)*66;
+   var lit=(selA===n)||(selH===h);
+   s+='<path d="M'+(x+88)+' '+(y+52)+'L'+hx+' '+hy+'" fill="none" stroke="'+(lit?'var(--accent)':'var(--line)')+'" stroke-width="'+(lit?2:1)+'"/>';
+  });
+ });
+ s+='<text class="m" x="10" y="322">* hooks from descriptions, not counted in source</text>';
+ dia.innerHTML=s;
+ Array.prototype.forEach.call(dia.querySelectorAll("g[data-a]"),function(g){g.onclick=function(){var n=g.getAttribute("data-a");selA=selA===n?null:n;selH=null;render();};});
+ Array.prototype.forEach.call(dia.querySelectorAll("g[data-h]"),function(g){g.onclick=function(){var h=g.getAttribute("data-h");selH=selH===h?null:h;selA=null;render();};});
+ if(selA)info.textContent=selA+": "+A[selA].h.map(function(h){return "api."+h;}).join(", ")+". "+A[selA].note;
+ else if(selH)info.textContent="api."+selH+": "+H[selH]+" Used by: "+(addonsOf(selH).join(", ")||"none of the five")+".";
+ else info.textContent="Tap an add-on or a hook.";
+}
+render();
+
+/* API level explorer: levels and additions from addon_loader.gd's comment; add-on levels from their addon.json */
+var LEVELS=[1,1.1,1.2,1.3,1.6,1.7,1.8,1.9,1.91,1.92,1.93,1.94,1.95,1.96];
+var ADD={1:"The base: camera, keys, world, events, view, ui, updates, storage.",1.1:"api.settings, the Add-ons menu's pages, view.keep_drawing.",1.2:"api.terrain.",1.3:"api.shaders.",1.6:"world.hold_chunks, view.full_detail and view.screenshot.",1.7:"api.character, camera.mode, api.game, addon.json dependencies, api.addons, api.sound, reload and script errors.",1.8:"api.weather, api.sound.loop / update_loop / stop_loop.",1.9:"api.creatures.",1.91:"world.tick, smooth_tick, cue_tick.",1.92:"cue_changed and a cue the game sets while running.",1.93:"api.native_class.",1.94:"world.prepare_view, release_view, mark_cut.",1.95:"creatures.make_ragdoll_part_nodes.",1.96:"api.jobs (Zenith's job threads)."};
+var NEED=[["Cinematic shaders",1.7],["Immersive Weather",1.8],["Immersive Enemies",1.9],["Sprint (example, not bundled)",1.7]];
+var lvs=$("lvs");lvs.max=LEVELS.length-1;lvs.value=LEVELS.length-1;
+function lv(){
+ var L=LEVELS[+lvs.value];
+ $("lvv").textContent=L;
+ var h="";
+ NEED.forEach(function(n){var ok=L>=n[1];h+='<div class="'+(ok?'okc':'badc')+'"><b>'+n[0]+'</b><br>needs '+n[1]+': '+(ok?'loads':'refused: needs a newer API')+'</div>';});
+ $("lvadd").innerHTML=h;
+ 
+ $("lvfeat").textContent="At level "+L+": "+ADD[L]+(L===1.96?"":" Newer areas than this are not there.");
+}
+lvs.oninput=lv;lv();
+})();
+</script></body></html>

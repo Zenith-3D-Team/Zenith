@@ -34,6 +34,7 @@ const LogicWindows := preload("res://scripts/ui/factorio/logic_windows.gd")
 const PlanetInfo := preload("res://scripts/ui/factorio/planet_info.gd")
 const ProductionPanels := preload("res://scripts/ui/factorio/production_panels.gd")
 const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
 
 ## A slot of one of the character's inventories was clicked ("main", "guns", "ammo", "armor").
 signal slot_clicked(role: String, index: int, button_index: int, shift: bool, ctrl: bool)
@@ -85,6 +86,7 @@ var _trash_box := VBoxContainer.new()
 var _trash_grid := Kit.slot_grid()
 var _logistics_sig := "-"
 var _color_swatch: ColorPickerButton
+var _swatch_picker_made := false
 var _info := VBoxContainer.new()
 var _info_stale := false
 ## The armour's grid (left of the inventory) and the open vehicle's (right of its screen).
@@ -192,7 +194,9 @@ func _ready() -> void:
 		if swatch.color != model.char_color:
 			model.set_character_color(swatch.color))
 	picker_button.pressed.connect(func() -> void: swatch.get_popup().popup_centered())
+	swatch.picker_created.connect(func() -> void: _swatch_picker_made = true)
 	_color_swatch = swatch
+	_swatch_picker_made = false
 	var fill := ColorRect.new()
 	fill.name = "Fill"
 	fill.color = swatch.color
@@ -337,9 +341,38 @@ func _ready() -> void:
 		model.connect("logistics_changed", _update_tabs)
 	if model.has_signal("inventory_changed"):
 		model.connect("inventory_changed", _refresh_logistics)
+	model.hover_items_changed.connect(_on_hover_items)
+	set_process(false)
 	_refresh()
 	_refresh_equipment()
 	_update_visibility()
+
+
+## I2: the stacks of the items the hovered fixed slot or recipe stands for are lit (ui_model.gd
+## hover_items) while the mouse stays on it. A slot made again in place takes the hover over; one gone,
+## hidden or left without its mouse_exited (rebuilt under the mouse) ends it, checked each frame.
+func _on_hover_items() -> void:
+	for c in _grid.get_children():
+		var s := c as Slot
+		s.set_hover_lit(s.item != "" and model.hover_items.has(s.item))
+	set_process(_slots_pending or not model.hover_items.is_empty())
+
+
+func _process(_delta: float) -> void:
+	if _slots_pending:
+		_prebuild_step()
+	if model.hover_items.is_empty():
+		if not _slots_pending:
+			set_process(false)
+		return
+	if not is_instance_valid(model.hover_owner):
+		model.clear_hover_items()
+		return
+	var o: Control = model.hover_owner
+	if not o.is_visible_in_tree():
+		model.clear_hover_items()
+	elif o.size.x > 0.0 and not o.get_global_rect().has_point(o.get_global_mouse_position()):
+		model.clear_hover_items()
 
 
 ## Factorio's armour window's right half: "Equipment grid" over the whole grid (no scrolling, as
@@ -640,6 +673,20 @@ func focus_search() -> void:
 	_crafting.focus_search()
 
 
+## I4: a letter typed with the mouse at `at` (factorio_ui.gd _shortcut_input): over the recipe
+## chooser or the crafting tab its search starts with the letter, as Factorio's GUIs search on
+## typing. False elsewhere (the key stays the game's).
+func type_search(typed: String, at: Vector2) -> bool:
+	if screen != null and screen.is_visible_in_tree() and screen.get_global_rect().has_point(at):
+		return screen.focus_search(typed)
+	if not (is_open() and _crafting_frame.is_visible_in_tree() and _crafting.is_visible_in_tree()):
+		return false
+	if not _crafting_frame.get_global_rect().has_point(at):
+		return false
+	_crafting.focus_search(typed)
+	return true
+
+
 ## The Logistics tab as tall as its sections up to the crafting tab's height (the window keeps its
 ## size switching tabs; at least four slot rows, at most 60% of the window), scrolling past that.
 func _fit_logistics() -> void:
@@ -671,9 +718,19 @@ func _logistics_editing() -> bool:
 	return _has_active_editor(_logistics)
 
 
+## Whether the colour swatch's picker is open. ColorPickerButton.get_popup()'s first call makes the picker,
+## which reads the renderer once (viewport_get_texture, a wait for the render thread when it runs on its own);
+## a refresh no longer makes it (a picker never made is not open), so that one-off read moves to the player's
+## first open (picker_created). `--render-reads=old`: get_popup() on a refresh, as before.
+func _swatch_popup_open() -> bool:
+	if RenderReads.old:
+		return _color_swatch.get_popup().visible
+	return _swatch_picker_made and _color_swatch.get_popup().visible
+
+
 ## The character's logistic requests (`clog`) and its network (`ln`), when the mod sends them.
 func _refresh_logistics() -> void:
-	if _color_swatch != null and _color_swatch.color != model.char_color and not _color_swatch.get_popup().visible:
+	if _color_swatch != null and _color_swatch.color != model.char_color and not _swatch_popup_open():
 		_color_swatch.color = model.char_color
 		(_color_swatch.get_node("Fill") as ColorRect).color = model.char_color
 	if not _logistics.is_visible_in_tree():
@@ -897,6 +954,9 @@ var _stale := false
 func _refresh() -> void:
 	if not is_visible_in_tree():
 		_stale = true
+		if CraftingPanel.prebuild and _grid.get_child_count() < model.shown_main_slots().size():
+			_slots_pending = true  # E: the slots made while shut, a few a frame (_process)
+			set_process(true)
 		return
 	_stale = false
 	var slots := model.shown_main_slots()  # less the builds sent the bridge hasn't reported yet (L2)
@@ -925,8 +985,37 @@ func _refresh() -> void:
 		_show(_trash_grid.get_child(i), "trash", i + 1, trash[i])
 
 
+## E (first open): the inventory's slots made while the window is shut after join, PREBUILD_SLOTS a
+## frame (110 slots were 9.5-11.6 ms of the first open); `_stale` stays, so the open still shows
+## them as the model stands, in place. `--inventory-prebuild=off`: made at the first open, as before.
+const PREBUILD_SLOTS := 16
+var _slots_pending := false
+
+
+## One slice of the hidden build (from _process, which also follows I2's hover lights).
+func _prebuild_step() -> void:
+	if is_visible_in_tree():
+		_slots_pending = false  # _refresh makes the rest as it opens
+		return
+	var slots := model.shown_main_slots()
+	var end := mini(slots.size(), _grid.get_child_count() + PREBUILD_SLOTS)
+	while _grid.get_child_count() < end:
+		var i := _grid.get_child_count()
+		var s := _new_slot("main", i + 1)
+		_grid.add_child(s)
+		_show(s, "main", i + 1, slots[i])
+	if _grid.get_child_count() >= slots.size():
+		_slots_pending = false
+
+
+## Whether the hidden first build of the slots is still under way (tests, probes).
+func prebuilding() -> bool:
+	return _slots_pending
+
+
 func _show(s: Slot, role: String, index: int, stack: Dictionary) -> void:
 	s.set_highlight(model.main_highlight_until(index) if role == "main" else 0)
+	s.set_hover_lit(role == "main" and not stack.is_empty() and model.hover_items.has(str(stack.get("item", ""))))
 	var in_hand: bool = hand_slot.size() >= 2 and hand_slot[0] == role and int(hand_slot[1]) == index and not stack.is_empty()
 	s.set_hand(in_hand, Slot.hand_left_of(hand_slot, stack))
 	var filter: String = model.main_filters.get(index, "") if role == "main" else ""

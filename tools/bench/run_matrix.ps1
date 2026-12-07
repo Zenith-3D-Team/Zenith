@@ -32,6 +32,9 @@ param(
   [int]$PortBase = 36300,
   [int]$Warmup = 15,
   [int]$ClientTimeoutSec = 360,
+  # Hold the game at 60 UPS on in every test's settings (off by default: the matrix measures the game as it runs).
+  # For comparing the client's own governor with the bridge's (a build's "|--bridge-governor=off").
+  [switch]$HoldUps,
   [switch]$AltMode,
   [switch]$NoResume,
   [switch]$NoInterleave,
@@ -352,7 +355,8 @@ function Resolve-ZenithBuild {
     throw "Missing server\run-server.ps1 under $buildDir"
   }
 
-  # Detect whether Cinematic Shaders is bundled or must be supplied from addons-src.
+  # Detect whether Cinematic Shaders is bundled or must be supplied from a checkout: an older checkout's
+  # addons-src, else the add-on's clone (ZENITH_ADDON_DIRS, or Zenith-Cinematic-Shaders beside the checkout).
   $addonArg = ""
   $bundledAddons = Join-Path $buildDir "addons"
   $hasBundledCinematic = $false
@@ -361,9 +365,22 @@ function Resolve-ZenithBuild {
     if ($matches.Count -gt 0) { $hasBundledCinematic = $true }
   }
   if (-not $hasBundledCinematic) {
-    $srcAddon = Join-Path $buildDir "addons-src\cinematic-shaders"
-    if (Test-Path (Join-Path $srcAddon "addon.json")) {
-      $addonArg = "--addons=" + $srcAddon
+    $candidates = @((Join-Path $buildDir "addons-src\cinematic-shaders"))
+    if ($env:ZENITH_ADDON_DIRS) {
+      foreach ($d in ($env:ZENITH_ADDON_DIRS -split ';')) {
+        if ($d) { $candidates += $d; $candidates += (Join-Path $d "cinematic-shaders") }
+      }
+    }
+    $candidates += (Join-Path (Split-Path $buildDir -Parent) "Zenith-Cinematic-Shaders")
+    foreach ($srcAddon in $candidates) {
+      $manifest = Join-Path $srcAddon "addon.json"
+      if ((Test-Path $manifest) -and ((Get-Content -Raw $manifest) -match '"id"\s*:\s*"cinematic-shaders"')) {
+        $addonArg = "--addons=" + $srcAddon
+        break
+      }
+    }
+    if (-not $addonArg) {
+      Write-Warning "Cinematic Shaders not found for $buildDir (clone Zenith-3D-Team/Zenith-Cinematic-Shaders beside it or set ZENITH_ADDON_DIRS): its look runs without it"
     }
   }
 
@@ -470,7 +487,7 @@ function Build-TestSettingsText {
     "antialiasing"         = "smaa"
     "look"                 = "factorio"
     "look_before"          = "factorio"
-    "hold_ups"             = $false
+    "hold_ups"             = [bool]$HoldUps
     "render_thread"        = $false
     "merged_materials"     = $false
     "merge_far"            = $true

@@ -10,6 +10,7 @@ local budget = require("scripts.budget")
 local profile = require("scripts.profile")
 local write = require("scripts.belt_sim_write")
 local options = require("scripts.belt_sim_options")
+local perf = require("scripts.perf")
 
 local floor = math.floor
 local ceil = math.ceil
@@ -201,6 +202,7 @@ end
 -- Line objects by unit number: module-local (getting one costs about as much as a check); the
 -- units are counted whether it was kept or not, so every peer counts the same.
 local line_cache = {}
+local inv_cache = {}
 
 local function lines_of(belt, unit)
   local lines = line_cache[unit]
@@ -368,8 +370,10 @@ local function wake_after(b, unit, depth)
   end
   for _, u in ipairs(rec[7] or {}) do
     local r = b.belts[u]
-    if r and not b.wset[u] then
-      wake(r)
+    if r then
+      if O.quiet_pc and (not b.wset[u] or (O.drift_ins_quiet and ins_driven() and r[16])) then
+        wake(r)
+      end
     end
     wake_after(b, u, depth - 1)
   end
@@ -386,14 +390,39 @@ local function wake_unit(unit)
 end
 
 
+-- (split_quiet) A splitter removed: its last-set tick is forgotten (belt_sim_splitq.lua).
+tracker.remove_listeners[#tracker.remove_listeners + 1] = function(entity)
+  if H.splitq and (entity.type == "splitter" or entity.type == "lane-splitter") then
+    H.splitq.removed(entity.unit_number)
+  end
+end
+
 -- (quiet_pc) A splitter set again (its filter, its priorities): the belts after it woken, as a watched belt's tails.
 -- (Its lanes change at once in the game; a put or take's tails reach as far.)
 tracker.configure_listeners[#tracker.configure_listeners + 1] = function(entity)
   local s = storage.f3d
   local b = s and s.bs
   local u = entity.unit_number
+  -- (split_quiet: every client's settled sides of it are taught again, belt_sim_splitq.lua.)
+  if u and (entity.type == "splitter" or entity.type == "lane-splitter") and H.splitq then
+    H.splitq.configured(u)
+  end
   if b and b.belts and u and b.belts[u] and (entity.type == "splitter" or entity.type == "lane-splitter") then
     wake_after(b, u, 2)
+    if perf.on("splitter_fix") then
+      local rec = b.belts[u]
+      rec[19] = true
+      if not rec[18] then
+        local cok, behavior = pcall(function() return entity.get_control_behavior() end)
+        if cok and behavior then
+          rec[18] = behavior
+        end
+      end
+      b.wake[u] = true
+    end
+  end
+  if H.cert and u and H.cert.on(b) and (entity.type == "splitter" or entity.type == "lane-splitter") then
+    H.cert.on_configured(b, u)
   end
 end
 
@@ -426,6 +455,9 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
   end
   local ck = (b.wset[unit] and "rw_" or "ru_") .. (why or read_cause)
   M.counts[ck] = (M.counts[ck] or 0) + 1
+  if write.bytes.on then
+    write.count_read(ck)
+  end
   if not rec[9] then
     rec[9] = fixed(line_len(lines, i))
   end
@@ -444,9 +476,17 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
     local edge = lane_out(b, br, unit, i, belt)
     local changed = rec[16] ~= edge
     rec[16] = edge
-    if p and (p.sent[key] ~= now or (O.lane_next and (p.msent[key] ~= now or changed))) then
+    -- (grp: the lane's ends and edges again, its group formed again at the tick's step: belt_sim_group.lua.)
+    local grp = b.grp ~= nil
+    if grp then
+      H.group.meta(b, belt, unit, i, line)
+    end
+    if p and (p.sent[key] ~= now or (why == "meta" and p.msent[key] ~= now) or (O.lane_next and (p.msent[key] ~= now or changed))) then
       p.msent[key] = now
       write_meta(p.lm, belt, unit, i, line, lines.v, edge)
+      if grp then
+        H.group.sent(p, key)
+      end
     end
   end
   -- (A lane is sent once a tick: read again on a later tick of the same update, it goes again, the
@@ -495,6 +535,13 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
     -- (The count is what was listed: the same as the check's on one tick, but the list is what the
     -- client gets.)
     sl[at] = (m - at) / 4
+    -- (put_log, measuring only: belt_sim_putlog.lua.)
+    if O.put_log then
+      for _, item in pairs(contents) do
+        H.putlog.read(item.unique_id, now)
+      end
+    end
+    rec[18] = now
     M.counts.items = M.counts.items + n
   elseif n > 0 then
     local contents = (f and f[3]() or line.get_detailed_contents())
@@ -518,18 +565,29 @@ local function belt_record(b, belt, unit, x, y)
   local watched = not (t == "transport-belt" or t == "underground-belt")
   -- (rec[16], ins_driven: watched for inserters alone. other: watched for anything else.)
   local ins, other = false, watched
+  -- (rec[21], sched: a drop belt only drills put on, nothing else watching it: drl, and nd (watched for anything but a drill).)
+  local drl, nd = false, watched
+  -- (rec[22], sched_loader: a loader, or a belt watched for the loader next to it alone: lw; ow, watched for anything else.)
+  local lw, ow = H.LOADERS[t] or false, watched and not H.LOADERS[t]
   local here, u1 = H.targets_of(b, surface, x, y)
   units = units + u1
   -- rec[11]: inserters or drills use it (1 drop, 2 pickup, 3 the belt behind a pickup belt).
   if here[unit] then
     watched = true
+    ow = true
     rec[11] = here[unit]
     rec[12] = true
     -- (A drill's drop belt, or one in a chunk read before drills were told apart: watched, drills send nothing.)
     if here.dv and not (here.d and here.d[unit]) then
       ins = true
+      nd = true
     else
       other = true
+      if here.iv and here.d and here.d[unit] and not (here.ins and here.ins[unit]) then
+        drl = true
+      else
+        nd = true
+      end
     end
   end
   -- rec[7], rec[8]: the unit numbers of the belts it feeds and that feed it (an underground's other
@@ -555,6 +613,8 @@ local function belt_record(b, belt, unit, x, y)
         if H.LOADERS[e.type] then
           watched = true
           other = true
+          nd = true
+          lw = true
           rec[12] = true
         end
       end
@@ -567,6 +627,8 @@ local function belt_record(b, belt, unit, x, y)
         if H.LOADERS[e.type] then
           watched = true
           other = true
+          nd = true
+          lw = true
           rec[12] = true
         elseif e.unit_number then
           local q = e.position
@@ -575,6 +637,8 @@ local function belt_record(b, belt, unit, x, y)
           if there[e.unit_number] == 2 then
             watched = true  -- the belt behind a pickup belt: hands chase items there
             ins = true
+            nd = true
+            ow = true
             rec[11] = rec[11] or 3
             rec[12] = true
           end
@@ -582,11 +646,18 @@ local function belt_record(b, belt, unit, x, y)
       end
     end
   end
+  local is_split = t == "splitter" or t == "lane-splitter"
   local cok, behavior = pcall(function() return belt.get_control_behavior() end)
   if cok and behavior then
     watched = true
     other = true
-    rec[5] = true
+    nd = true
+    ow = true
+    if perf.on("splitter_fix") and is_split then
+      rec[18] = behavior
+    else
+      rec[5] = true
+    end
     rec[12] = true
   end
   if H.LOADERS[t] then
@@ -594,6 +665,8 @@ local function belt_record(b, belt, unit, x, y)
   end
   rec[4] = watched
   rec[16] = ins and not other or nil
+  rec[21] = drl and not nd or nil
+  rec[22] = lw and not ow or nil
   return rec, units, ok and nb and nb.outputs or nil, partner
 end
 
@@ -612,7 +685,7 @@ local function is_off(belt)
   if not off then
     return false
   end
-  local ok, st = pcall(function() return belt.status end)
+  local ok, st = pcall(H.get_status, belt)
   return ok and st == off
 end
 
@@ -720,6 +793,9 @@ end
 -- A changed watched belt's tail: at most this many belts on (the client's carrying on from an item's
 -- last read is a few ticks; a long tail through splitters cost more than it fixed).
 local function catch_up_fn(b, unit, dt, p, depth)
+  if H.cert and H.cert.on(b) then
+    return 0
+  end
   local rec = b.belts[unit]
   if not (rec and rec[1].valid) or depth > H.CATCH_DEPTH then
     return 0
@@ -752,8 +828,15 @@ local function load_belt(b, belt, unit, x, y, p)
   if old then
     rec[6] = old[6]
   end
+  if perf.on("splitter_fix") and (rec[14] == "splitter" or rec[14] == "lane-splitter") then
+    rec[20] = splitter_extra(belt)
+  end
   b.belts[unit] = rec
   b.wver = (b.wver or 0) + 1
+  -- (sched_loader: a loader, or the belt next to a scheduled one, (re)armed; belt_sim_sched.lua.)
+  if rec[22] then
+    H.sched.loader_seen(b, unit, rec)
+  end
   local was_w, was_i = b.wset[unit], b.iset[unit]
   b.wset[unit] = rec[4] or nil
   b.cset[unit] = rec[5] or nil
@@ -807,18 +890,22 @@ local function load_belt(b, belt, unit, x, y, p)
         end
       end
       if r then
-        local since = now
-        for i = 1, LANE_KEYS do
-          local lr = b.lanes[u * LANE_KEYS + i]
-          if lr and lr[6] < since then
-            since = lr[6]
+        if H.cert and H.cert.on(b) then
+          H.cert.on_built(b, u)
+        else
+          local since = now
+          for i = 1, LANE_KEYS do
+            local lr = b.lanes[u * LANE_KEYS + i]
+            if lr and lr[6] < since then
+              since = lr[6]
+            end
           end
-        end
-        if since < now then
-          local r0, c0 = M.counts.read, set_cause("catch")
-          units = units + catch_up_fn(b, u, now - since, p, 0)
-          set_cause(c0)
-          M.counts.r_catch = (M.counts.r_catch or 0) + M.counts.read - r0
+          if since < now then
+            local r0, c0 = M.counts.read, set_cause("catch")
+            units = units + catch_up_fn(b, u, now - since, p, 0)
+            set_cause(c0)
+            M.counts.r_catch = (M.counts.r_catch or 0) + M.counts.read - r0
+          end
         end
       end
     end
@@ -846,13 +933,21 @@ local function load_belt(b, belt, unit, x, y, p)
       end
     end
   end
+  local toggled = false
   if rec[5] then
     local off = is_off(belt)
-    if off ~= (rec[6] or false) and p then
+    toggled = off ~= (rec[6] or false)
+    if toggled and p then
       p.of[#p.of + 1] = S(unit)
       p.of[#p.of + 1] = S(off and 1 or 0)
     end
     rec[6] = off
+  end
+  if H.cert then
+    H.cert.on_load_belt(b, unit, rec, old ~= nil, false)
+    if toggled then
+      H.cert.on_circuit_toggle(b, unit)
+    end
   end
   M.counts.loaded = M.counts.loaded + 1
   return units
@@ -870,6 +965,10 @@ local function drop_belt(b, unit, p)
   b.belts[unit], b.wset[unit], b.cset[unit], b.oset[unit], b.iset[unit] = nil, nil, nil, nil, nil
   if b.wake then
     b.wake[unit] = nil
+  end
+  if b.sxp then
+    -- (sx_packed: a splitter's packed-row state goes with it; the client's holds end with its lanes.)
+    b.sxp[unit * 2], b.sxp[unit * 2 + 1] = nil, nil
   end
   if b.at then
     local k = H.tile_key(rec[2], rec[3])
@@ -916,12 +1015,18 @@ local function drop_belt(b, unit, p)
     local key = unit * LANE_KEYS + i
     meta_cache[key] = nil
     if b.lanes[key] then
+      if b.grp then
+        H.group.drop(b, key)
+      end
       b.lanes[key] = nil
       M.counts.dl = M.counts.dl + 1
       if p then
         p.dl[#p.dl + 1] = S(key)
       end
     end
+  end
+  if H.cert then
+    H.cert.on_drop_belt(b, unit, rec)
   end
 end
 
@@ -948,7 +1053,7 @@ local function event_lane(b, belt, unit, i, lines, p)
   M.counts.ins_checks = (M.counts.ins_checks or 0) + 1
   local units = H.CHECK_UNITS
   local same = n > 0 and n == rec[1] and p1 == rec[2] and pn == rec[3] and total == rec[4]
-  if same and M.identity then
+  if same and M.identity and (n == 1 or pn - p1 == GAP * (n - 1)) then
     units = units + n * H.ITEM_UNITS
     same = not H.front_moved(lines[i], rec, f)
   end
@@ -964,7 +1069,7 @@ end
 -- belts it feeds, as far as an item can have gone in `dt` ticks (a changed watched belt's tails, do_step), whatever its
 -- lanes showed: an item taken as it left the belt, or put and run off it since, is on the next belt in the client's
 -- simulation. Returns the units and the extra units (the tails, under extra_units).
-local function event_belt(b, u, p, dt)
+local function event_belt(b, u, p, dt, is_feeder)
   local rec = b.belts[u]
   if not rec then
     return 0, 0
@@ -976,28 +1081,35 @@ local function event_belt(b, u, p, dt)
   end
   M.counts.ins_belts = (M.counts.ins_belts or 0) + 1
   local lines = lines_of(belt, u)
-  local units = 0
+  local units, any_read = 0, false
   for i = 1, #lines do
-    units = units + event_lane(b, belt, u, i, lines, p)
+    local u1, did_read = event_lane(b, belt, u, i, lines, p)
+    units = units + u1
+    any_read = any_read or did_read
   end
   rec[9] = game.tick
   local win = floor(tonumber(O.ins_window) or 0)
-  if win > 0 then
+  if win > 0 and (not is_feeder or any_read) then
     b.iwin = b.iwin or {}
     b.iwin[u] = b.count + win
   end
   local extra = 0
-  if O.quiet_pc then
-    wake_after(b, u, H.TAIL_DEPTH)
-  end
-  if M.tails and H.extra_left(b) then
-    local r0, c0 = M.counts.read, set_cause("tail")
-    for _, w in ipairs(rec[7] or {}) do
-      extra = extra + catch_up_fn(b, w, math.max(1, dt), p, H.CATCH_DEPTH - H.TAIL_DEPTH + 1)
+  if not is_feeder then
+    if O.quiet_pc then
+      wake_after(b, u, H.TAIL_DEPTH)
     end
-    set_cause(c0)
-    M.counts.r_tail = (M.counts.r_tail or 0) + M.counts.read - r0
-    H.extra_spend(b, extra)
+    if M.tails and H.extra_left(b) then
+      local r0, c0 = M.counts.read, set_cause("tail")
+      for _, w in ipairs(rec[7] or {}) do
+        extra = extra + catch_up_fn(b, w, math.max(1, dt), p, H.CATCH_DEPTH - H.TAIL_DEPTH + 1)
+      end
+      set_cause(c0)
+      M.counts.r_tail = (M.counts.r_tail or 0) + M.counts.read - r0
+      H.extra_spend(b, extra)
+    end
+    if O.drift_ins_quiet then
+      wake(rec)
+    end
   end
   return units, extra
 end
@@ -1009,19 +1121,29 @@ end
 function mod.reset()
   meta_cache = {}
   line_cache = {}
+  inv_cache = {}
   read_cause = "other"
 end
 
 function mod.init(m, h)
   M, H = m, h
   H.fns = fns
+  H.inv_cache = inv_cache
+  H.get_status = function(e) return e.status end
+  H.get_products = function(e) return e.products_finished end
+  H.get_inv_count = function(inv) return inv.get_item_count() end
+  H.get_chest_inv = function(e) return e.get_inventory(defines.inventory.chest) end
+  H.get_drop_target = function(e) return e.drop_target end
+  H.get_pickup_target = function(e) return e.pickup_target end
+  H.get_drop_pos = function(e) return e.drop_position end
+  H.get_pickup_pos = function(e) return e.pickup_position end
   M.wake_unit = wake_unit
   H.PRIORITY = { none = 0, left = 1, right = 2 }
   H.TWO_CALL_FULL = 16
   M.two_call_line = two_call_line  -- (tests)
   M.line_fns = function(lines, i) return H.fns(lines, i) end  -- (tests)
   M.READ_CAUSES = { "load", "reload", "next", "exits", "catch", "run", "tail", "settle", "settled", "watched", "asked",
-    "ins", "edge", "other" }
+    "ins", "edge", "meta", "loader", "other" }
   H.CATCH_DEPTH = 8
   H.TAIL_DEPTH = 2
   H.belt_record = belt_record

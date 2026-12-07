@@ -382,6 +382,8 @@ def main(argv=None):
             if msg.get("t") != "bs":
                 continue
             n_msgs += 1
+            if n_msgs == 1:
+                msg["offline"] = 1  # (marker: a stand-in capture holds no `bre` answers; belt_bs_replay answers its own)
             out.write(json.dumps(msg, separators=(",", ":")) + "\n")
             k = int(msg.get("k", t))
             if cur is None or cur["tick"] != k:

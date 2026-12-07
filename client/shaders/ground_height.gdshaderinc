@@ -14,19 +14,45 @@ global uniform float f3d_ground_on;
 global uniform sampler2D f3d_ground_prev;
 global uniform vec4 f3d_ground_prev_rect;
 global uniform float f3d_ground_mix;
+// Which texture holds the field shown (ground_height.gd --ground-set): 0 f3d_ground (the field faded from in
+// f3d_ground_prev), 1 the other way round, so a fade sends one texture, not two. The rects keep their
+// meaning (f3d_ground_rect the field shown's).
+global uniform float f3d_ground_flip;
+
+vec4 ground_fetch_now(ivec2 i) {
+	if (f3d_ground_flip > 0.5) {
+		return texelFetch(f3d_ground_prev, i, 0);
+	}
+	return texelFetch(f3d_ground, i, 0);
+}
+
+vec4 ground_fetch_prev(ivec2 i) {
+	if (f3d_ground_flip > 0.5) {
+		return texelFetch(f3d_ground, i, 0);
+	}
+	return texelFetch(f3d_ground_prev, i, 0);
+}
+
+ivec2 ground_size_now() {
+	return f3d_ground_flip > 0.5 ? textureSize(f3d_ground_prev, 0) : textureSize(f3d_ground, 0);
+}
+
+ivec2 ground_size_prev() {
+	return f3d_ground_flip > 0.5 ? textureSize(f3d_ground, 0) : textureSize(f3d_ground_prev, 0);
+}
 
 float ground_texel(ivec2 i, ivec2 size, bool low) {
-	vec4 t = texelFetch(f3d_ground, clamp(i, ivec2(0), size - 1), 0);
+	vec4 t = ground_fetch_now(clamp(i, ivec2(0), size - 1));
 	return low && f3d_ground_rect.w > 0.5 ? t.g : t.r;
 }
 
 float ground_prev_texel(ivec2 i, ivec2 size, bool low) {
-	vec4 t = texelFetch(f3d_ground_prev, clamp(i, ivec2(0), size - 1), 0);
+	vec4 t = ground_fetch_prev(clamp(i, ivec2(0), size - 1));
 	return low && f3d_ground_prev_rect.w > 0.5 ? t.g : t.r;
 }
 
 float ground_h_now(vec2 xz, bool low) {
-	ivec2 size = textureSize(f3d_ground, 0);
+	ivec2 size = ground_size_now();
 	vec2 g = (xz - f3d_ground_rect.xy) / f3d_ground_rect.z - 0.5;
 	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
 		return 0.0;
@@ -42,7 +68,7 @@ float ground_h_prev(vec2 xz, bool low) {
 	if (f3d_ground_prev_rect.z <= 0.0) {
 		return 0.0;
 	}
-	ivec2 size = textureSize(f3d_ground_prev, 0);
+	ivec2 size = ground_size_prev();
 	vec2 g = (xz - f3d_ground_prev_rect.xy) / f3d_ground_prev_rect.z - 0.5;
 	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
 		return 0.0;
@@ -75,17 +101,17 @@ float ground_h(vec2 xz) {
 global uniform float f3d_cliff_fit;  // 1: cliffs seated (ground_lift_cliff); 0: --cliff-fit=off, on the low ground as before
 
 vec3 ground3_texel(ivec2 i, ivec2 size) {
-	vec4 t = texelFetch(f3d_ground, clamp(i, ivec2(0), size - 1), 0);
+	vec4 t = ground_fetch_now(clamp(i, ivec2(0), size - 1));
 	return vec3(t.r, f3d_ground_rect.w > 0.5 ? t.g : t.r, t.b);
 }
 
 vec3 ground3_prev_texel(ivec2 i, ivec2 size) {
-	vec4 t = texelFetch(f3d_ground_prev, clamp(i, ivec2(0), size - 1), 0);
+	vec4 t = ground_fetch_prev(clamp(i, ivec2(0), size - 1));
 	return vec3(t.r, f3d_ground_prev_rect.w > 0.5 ? t.g : t.r, t.b);
 }
 
 vec3 ground3_now(vec2 xz) {
-	ivec2 size = textureSize(f3d_ground, 0);
+	ivec2 size = ground_size_now();
 	vec2 g = (xz - f3d_ground_rect.xy) / f3d_ground_rect.z - 0.5;
 	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
 		return vec3(0.0);
@@ -101,7 +127,7 @@ vec3 ground3_prev(vec2 xz) {
 	if (f3d_ground_prev_rect.z <= 0.0) {
 		return vec3(0.0);
 	}
-	ivec2 size = textureSize(f3d_ground_prev, 0);
+	ivec2 size = ground_size_prev();
 	vec2 g = (xz - f3d_ground_prev_rect.xy) / f3d_ground_prev_rect.z - 0.5;
 	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
 		return vec3(0.0);

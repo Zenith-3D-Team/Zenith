@@ -66,6 +66,7 @@ python3 tools/code_health.py                     # 100-pt tech-debt & health sco
 python3 tools/release/leak_scan.py .             # ASCII + UTF-16LE privacy/path audit
 python3 tools/release/package.py                 # public release zip (--channel dev for the testing build)
 # --windows-template <exe>: export Windows with our own Godot template (tools/godot/build_template.ps1)
+# --shader-baker: bake shaders into the pck at export (opens an editor window for the export; default off)
 python3 tools/release/build_mod_zip.py             # standalone mod zip
 python3 tools/net_cost.py [--port 34200]
 python3 tools/bench/compare_builds.py --before v0.1.2 --after v0.1.3

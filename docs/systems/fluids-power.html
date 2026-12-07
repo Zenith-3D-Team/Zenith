@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Fluids and power</title>
+<meta name="zenith-doc" content="group=World &amp; rendering; order=7; summary=How pipes, fluid windows, underground pipes, poles and wires are drawn, and how brownouts and working states reach the client.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+.sw{font-size:13px}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+select,label{font-size:14px}
+
+.controls button,.controls select,.controls input[type=range]{min-height:32px}
+.controls input[type=range]{min-width:120px;flex:1 1 140px;max-width:260px}
+.fig canvas{touch-action:pan-y;width:100%}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--muted);margin:6px 0}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.stat b{color:var(--fg)}
+.fig svg[width="1040"]{min-width:760px}.fig svg[width="700"]{min-width:520px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Fluids and power</h1>
+<p class="lead">Pipes, tanks, poles and wires change slowly, so the bridge reads them once a second and the client redraws only what an update really touched. This page covers how fluid levels, pipe joints and covers, underground pairs, wires and power shortages are drawn, and how a brownout is told to the client.</p>
+
+<h2>What it does and why</h2>
+<p>Factorio's pipes carry fluid according to rules the client does not copy. Instead the bridge mod reads what is in each fluid box near the camera and sends it (<code>fl</code>), together with which machines are short of power (<code>pw</code>) and how hot heat pipes and reactors are (<code>ht</code>). The client shows that the way Factorio does: a level window on storage tanks (off by default) and on pipes that have a window, a blinking red lightning icon over a machine with no power, a line under the cursor naming the fluid and amount, and the fluid's icon over pipes in Alt-mode (see the page Alt-mode overlays).</p>
+<p>The shape of the pipe network comes from the entity records, not from <code>fl</code>: a pipe's record carries <code>pc</code>, a bitmask of the sides it connects on (1 north, 2 east, 4 south, 8 west; only ordinary connections to something, not an underground side). The client draws the matching pipe piece, joints and covers from that.</p>
+
+<h2>Diagram: three small streams</h2>
+<figure class="fig">
+<svg viewBox="0 0 1040 300" width="1040" height="300" role="img" aria-label="fl, pw, ht, pc and wires from the bridge to fluids_power.gd, wires.gd and pipe pieces">
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+<rect class="box a" x="10" y="15" width="270" height="270" rx="8"/><text x="145" y="38" text-anchor="middle">Bridge mod (Lua)</text>
+<text class="m" x="145" y="64" text-anchor="middle">fluids_power.lua, every 60 ticks</text><text class="m" x="145" y="84" text-anchor="middle">fl: [unit, box, fluid, amount,</text><text class="m" x="145" y="100" text-anchor="middle">capacity, temperature, ...]</text><text class="m" x="145" y="122" text-anchor="middle">pw: [unit, 0 / 1 / 2, ...]</text><text class="m" x="145" y="140" text-anchor="middle">ht: [unit, temperature, ...]</text>
+<text class="m" x="145" y="170" text-anchor="middle">world_chunk.lua: pipe record pc</text><text class="m" x="145" y="188" text-anchor="middle">and wires extra.w / r / g</text>
+<text class="m" x="145" y="218" text-anchor="middle">movers.lua: st (working 1 / 0,</text><text class="m" x="145" y="236" text-anchor="middle">low power counts as working)</text><text class="m" x="145" y="262" text-anchor="middle">eprops: underground reach,</text><text class="m" x="145" y="278" text-anchor="middle">wire reach, supply area</text>
+<rect class="box b" x="340" y="15" width="330" height="125" rx="8"/><text x="505" y="38" text-anchor="middle">world/fluids_power.gd</text><text class="m" x="505" y="62" text-anchor="middle">handle(): keeps the last complete fl</text><text class="m" x="505" y="80" text-anchor="middle">windows redrawn only if a windowed</text><text class="m" x="505" y="98" text-anchor="middle">unit's first box changed</text><text class="m" x="505" y="120" text-anchor="middle">no-power icons from pw (state 0)</text>
+<rect class="box b" x="340" y="160" width="330" height="125" rx="8"/><text x="505" y="183" text-anchor="middle">pipe_covers.gd, underground_pairs.gd</text><text class="m" x="505" y="207" text-anchor="middle">covers on open connections, from</text><text class="m" x="505" y="225" text-anchor="middle">the prototype's connections (fb)</text><text class="m" x="505" y="243" text-anchor="middle">and the neighbours' pc; pairs found</text><text class="m" x="505" y="261" text-anchor="middle">as Factorio pairs them</text>
+<rect class="box b" x="730" y="15" width="300" height="125" rx="8"/><text x="880" y="38" text-anchor="middle">world/wires.gd</text><text class="m" x="880" y="62" text-anchor="middle">one mesh a chunk of the wires</text><text class="m" x="880" y="80" text-anchor="middle">starting in it; sag 0.045 a tile</text><text class="m" x="880" y="98" text-anchor="middle">rebuilt with the chunk or a</text><text class="m" x="880" y="116" text-anchor="middle">neighbour (4 a frame)</text>
+<rect class="box b" x="730" y="160" width="300" height="125" rx="8"/><text x="880" y="183" text-anchor="middle">player/pole_coverage.gd</text><text class="m" x="880" y="207" text-anchor="middle">supply areas tinted on the ground</text><text class="m" x="880" y="225" text-anchor="middle">while a pole is held or hovered</text><text class="m" x="880" y="243" text-anchor="middle">(eprops supply: half the side,</text><text class="m" x="880" y="261" text-anchor="middle">+1 tile each way per quality)</text>
+<path class="ar" d="M280 75H340" marker-end="url(#h)"/><path class="ar" d="M280 200H340" marker-end="url(#h)"/><path class="ar" d="M280 160H700V140" marker-end="url(#h)"/><path class="ar" d="M670 220H730" marker-end="url(#h)" stroke-dasharray="4 4"/>
+</svg>
+<figcaption>The unit numbers in <code>fl</code>, <code>pw</code> and <code>ht</code> match the entity records, so the client needs no extra lookup.</figcaption></figure>
+
+<h2>Interactive 1: a change redraws only what it must</h2>
+<p>Eight fluid boxes in two chunks. Only the tank and the straight pipes with a window (outlined) show a level; the elbow, the pump and the assembler's box do not. Each press delivers one complete <code>fl</code>. With the fluid-window index on (default) a redraw happens only when a windowed unit's first box changed (<code>_fl_changes_windows</code> compares fluid, amount and capacity); with <code>--fluid-windows-index=off</code> every complete <code>fl</code> redraws and walks every fluid box in view.</p>
+<div class="fig">
+<div class="controls" id="f_ctl">
+<button data-ev="m">fl: the assembler's box changes</button>
+<button data-ev="p">fl: windowed pipe 3's amount changes</button>
+<button data-ev="e">fl: the elbow's amount changes</button>
+<button data-ev="n">fl: nothing changes</button>
+<button data-ev="b">A building is placed in chunk B</button>
+<button data-ev="r">Reset</button>
+<label><input type="checkbox" id="f_tank"> Tank window (<code>--tank-window=on</code>)</label>
+</div>
+<svg id="f_svg" viewBox="0 0 700 250" width="700" height="250" role="img" aria-label="Fluid units and redraw counters"></svg>
+<div class="stat" id="f_stat"></div>
+<figcaption>An illustration of the rule in <code>fluids_power.gd</code>; the units and amounts are made up. Outlined units are the windowed ones the index watches. The old column walks all 8 boxes on every <code>fl</code>.</figcaption>
+</div>
+
+<h2>Interactive 2: what a power shortage looks like</h2>
+<p>The bridge sends <code>pw</code> for machines near the focus that are short of power: 0 no power, 1 low power, 2 not connected to any pole; machines with enough are not listed. Pick a state to see what the client does with it.</p>
+<div class="fig">
+<div class="controls">
+<label>Machine's power <select id="p_state"><option value="ok">enough power (not in pw)</option><option value="1">1: low power (brownout)</option><option value="0">0: no power</option><option value="2">2: not connected to any pole</option></select></label>
+<label><input type="checkbox" id="p_sw" checked> <code>/f3d-perf st_low_power</code> on (default)</label>
+</div>
+<div class="tablewrap"><table id="p_tbl"></table></div>
+<figcaption>From <code>fluids_power.gd</code> (<code>NO_POWER</code> 0, <code>LOW_POWER</code> 1, icons only for 0), <code>fluids_power.lua</code> (<code>power_state</code>), <code>movers.lua</code> (<code>st</code>) and the <code>v032-low-power</code> entry in <code>PROGRESS.md</code>.</figcaption>
+</div>
+
+<h2>The parts, in plain words</h2>
+<ul>
+<li><strong>Pipes, joints, covers.</strong> The client picks the pipe piece from <code>pc</code>. A <em>cover</em> is the cap on a machine's fluid connection with nothing attached: <code>pipe_covers.gd</code> works out which connections are open from the prototype's connections (<code>eprops</code> <code>fb</code>) and what stands on the tile each leads onto (a pipe whose <code>pc</code> reaches back, a pipe to ground facing it, or another machine with a connection back). A mining drill shows its connections only while it takes fluid; a crafting machine only those its recipe uses. The cover is the pack's <code>pipe-cover</code> model, else the end cap of its pipe kit; a pack with neither draws none. <code>--pipe-covers=own</code> takes the entity's own drawing pack, <code>--pipe-covers=off</code> none.</li>
+<li><strong>Underground pairs.</strong> An underground belt's entrance looks ahead (the way items go) for the nearest underground belt of its own kind facing the same way, up to the prototype's reach (<code>eprops</code>, the prototype's <code>max_underground_distance</code>); an exit there is its other end, another entrance cuts it off, other kinds are passed over. A pipe-to-ground's direction is its pipe connection, so its underground side is behind it; it looks back for one of its kind facing the other way. A held piece shows the connection it would make.</li>
+<li><strong>Fluid windows.</strong> Straight pipes with Factorio's window show a flowing column; storage tanks a level window on the south face (off by default); <code>--pipe-windows=off</code> removes the window models and columns. Hollow window pipes get inward faces so you do not see through the far wall (<code>pipe_insides.gd</code>, <code>--pipe-insides=off</code>).</li>
+<li><strong>Poles and wires.</strong> Wires are copper (orange-brown) and red and green circuit wires, thin lines sagging <code>SAG_PER_TILE</code> 0.045 of the span between the poles' insulators. A record lists the unit numbers at the other end in <code>extra.w</code>, <code>r</code>, <code>g</code>; a wire may be listed by one end only. Factorio has no event for adding a wire, so the bridge compares a wire signature to notice a change. Reach: <code>eprops</code> carries each pole's maximum wire distance and supply area.</li>
+<li><strong>Working states.</strong> <code>st</code> says per machine 1 working or 0 not; a brownout's <code>low_power</code> counts as working so a short dip no longer stops every animation, lamp and working sound at once. Machines still animate at full speed at low power (Factorio slows them: a follow-up for the owner to decide).</li>
+</ul>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>Cadence:</strong> <code>fl</code>, <code>pw</code> and <code>ht</code> are read every 60 ticks (once a second) in slices spread over ticks (a job's reads are priced against the work budget); a message part holds up to 200 boxes. The radius is the detail radius, or the whole focus radius while Alt-mode is on (<code>alt_fluid_range</code>), so Alt-mode's fluid icons reach as far as the view.</li>
+<li><strong>Complete or part:</strong> <code>fl</code> arrives in parts; the client collects them and replaces its last complete list only when the final part lands.</li>
+<li><strong>No simulation:</strong> the client does not compute flow. The fluid shown is the last second's reading; pipes full of moving fluid change nearly every second, so a base with many windowed pipes in view still redraws often (now a cheaper walk).</li>
+<li><strong>Multiplayer:</strong> the file's header says it is read-only on <code>storage</code>; later review fixes (<code>PROGRESS.md</code> rel-031-fix2 and fix3) moved its scan lists into <code>storage</code> so peers agree.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>What "off" / "old" gives</th></tr>
+<tr><td><code>--fluid-windows-index</code></td><td>on</td><td><code>=off</code>: every complete <code>fl</code> redraws the windows, walking every fluid box in view</td></tr>
+<tr><td><code>--tank-window</code></td><td>off</td><td><code>=on</code>: the storage tank level window</td></tr>
+<tr><td><code>--pipe-windows</code></td><td>on</td><td><code>=off</code>: no window models, insides or pipe fluid columns</td></tr>
+<tr><td><code>--pipe-covers</code></td><td>follow the active pipe pack</td><td><code>=off</code> none; <code>=own</code> from the entity's own pack</td></tr>
+<tr><td><code>--pipeline-joints</code></td><td>on</td><td><code>=old</code>: the earlier pipe joint chevrons (hidden now)</td></tr>
+<tr><td><code>--pipe-cap-edge</code></td><td>on</td><td><code>=old</code>: caps not flush with the edge</td></tr>
+<tr><td><code>--alt-pipe-range</code></td><td>on</td><td><code>=old</code>: the earlier Alt-mode pipe reach</td></tr>
+<tr><td><code>/f3d-perf st_low_power</code></td><td>on</td><td><code>off</code>: only the exact status <code>working</code> counts as 1</td></tr>
+</table></div>
+<p>Key numbers (constants): <code>INTERVAL</code> 60 ticks; <code>BOXES_PER_MESSAGE</code> 200; wire sag 0.045 a tile, 12 segments, 4 wire rebuilds a frame. <em>Measured headless</em> (<code>fluids_burner_scan_test</code>, 15x15 chunks, 18,200 fluid boxes): an <code>fl</code> moving no window 67-86 ms before and 0.03 ms with the index; a forced redraw 70 to 30 ms. <em>Live, a copy of the owner's save on real Factorio 2.1.25:</em> through an 11-second brownout 196-204 machines and lamps stayed "on" with the switch on, against 79-112 with it off.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The fluid-window index was measured <strong>headless</strong> only (no window, no real Factorio, no owner save); in the bench pipes find no model, so the columns are equal but empty. <code>STATUS.md</code> still words it as not merged, but the switch and its code are in main (<code>fluids_power.gd</code> <code>windows_index</code>).</li>
+<li>Low power has no icon, as in Factorio (the entity info says "Low power"). Machines do not yet slow down at low power.</li>
+<li>The brownout fix was not seen in a window.</li>
+<li>Heat: <code>ht</code> temperatures show as a "Temperature: N °C" line when a heat pipe, reactor or heat interface is hovered, and heat pipes glow from 350 °C (<code>anim.gd</code>, <code>--heat-glow=always</code> keeps them lit); I did not check how reactors themselves are drawn.</li>
+</ul>
+
+<h2>Where to look</h2>
+<table>
+<tr><td><code>mod/factorio-3d-bridge/scripts/fluids_power.lua</code></td><td><code>fl</code>, <code>pw</code>, <code>ht</code>: reads in slices, <code>power_state</code></td></tr>
+<tr><td><code>mod/factorio-3d-bridge/scripts/world_chunk.lua</code></td><td>pipe <code>pc</code> mask and wires <code>w</code>, <code>r</code>, <code>g</code></td></tr>
+<tr><td><code>client/scripts/world/fluids_power.gd</code></td><td>the client side: windows, icons, the index</td></tr>
+<tr><td><code>client/scripts/world/pipe_covers.gd</code>, <code>pipe_insides.gd</code>, <code>underground_pairs.gd</code></td><td>covers, window insides, pairs</td></tr>
+<tr><td><code>client/scripts/world/wires.gd</code>, <code>client/scripts/player/pole_coverage.gd</code></td><td>wires, supply areas</td></tr>
+<tr><td><code>docs/PROTOCOL.md</code></td><td><code>fl</code>, <code>pw</code>, <code>ht</code>, <code>st</code>, <code>eprops</code></td></tr>
+<tr><td><code>PROGRESS.md</code> anchors</td><td><code>#perf-world-8</code>, <code>#v032-low-power</code>, <code>#eprops-split</code></td></tr>
+</table>
+<p>Neighbouring pages: Alt-mode overlays, Bridge (the work budget and rate levels), Movers (rails and vehicles that follow the ground).</p>
+
+<script>
+(function(){
+function $(i){return document.getElementById(i)}
+var NS='ht'+'tp://www.w3.org/2000/svg';
+function el(n,a,p,t){var e=document.createElementNS(NS,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;if(p)p.appendChild(e);return e}
+var U=[{n:'tank',c:0,w:'tank'},{n:'pipe 1',c:0,w:1},{n:'pipe 2',c:0,w:1},{n:'elbow',c:0,w:0},{n:'pipe 3',c:1,w:1},{n:'pipe 4',c:1,w:1},{n:'assembler',c:1,w:0},{n:'pump',c:1,w:0}];
+var amt=[800,400,350,200,500,500,60,300];
+var st={nf:0,old:0,newr:0,oldWalk:0,newWalk:0,msg:''};
+var NAMES=['chunk A','chunk B'];
+function isWin(i){var u=U[i];if(u.w==='tank')return $('f_tank').checked;return !!u.w}
+var sv=$('f_svg');
+function draw(){sv.innerHTML='';
+ for(var c=0;c<2;c++){el('rect',{x:10+c*340,y:10,width:330,height:150,rx:8,fill:'none',stroke:'var(--line)','stroke-dasharray':'4 4'},sv);el('text',{x:20+c*340,y:28,class:'m'},sv,NAMES[c])}
+ U.forEach(function(u,i){var cx=20+u.c*340+(i-u.c*4)*78,cy=50;var w=isWin(i);
+  el('rect',{x:cx,y:cy,width:70,height:90,rx:6,fill:'var(--panel)',stroke:w?'var(--accent)':'var(--line)','stroke-width':w?3:1.5},sv);
+  el('text',{x:cx+35,y:cy+16,'text-anchor':'middle',style:'font-size:11px'},sv,u.n);
+  var h=Math.round(amt[i]/1000*50);el('rect',{x:cx+20,y:cy+78-h,width:30,height:h,fill:'var(--accent2)','fill-opacity':0.7},sv);
+  el('text',{x:cx+35,y:cy+86,'text-anchor':'middle',class:'m',style:'font-size:10px'},sv,amt[i]+'')});
+ el('text',{x:20,y:190,style:'font-size:13px'},sv,'New (index on): '+st.newr+' redraws, '+st.newWalk+' units walked');
+ el('text',{x:20,y:212,style:'font-size:13px'},sv,'Old (--fluid-windows-index=off): '+st.old+' redraws, '+st.oldWalk+' units walked');
+ el('text',{x:20,y:236,class:'m',style:'font-size:11px'},sv,'fl messages delivered: '+st.nf+' (outlined units are the windowed ones)');
+ $('f_stat').textContent=st.msg||'Press an event.'}
+function winCount(){var n=0;U.forEach(function(u,i){if(isWin(i))n++});return n}
+function ev(k){
+ if(k==='r'){amt=[800,400,350,200,500,500,60,300];st={nf:0,old:0,newr:0,oldWalk:0,newWalk:0,msg:''};draw();return}
+ var changedWin=false;
+ if(k==='m'){amt[6]=(amt[6]+130)%1000;st.nf++}
+ if(k==='p'){amt[4]=(amt[4]+170)%1000;changedWin=isWin(4);st.nf++}
+ if(k==='e'){amt[3]=(amt[3]+110)%1000;st.nf++}
+ if(k==='n'){st.nf++}
+ if(k==='b'){st.msg='entities_changed in chunk B: it holds windowed units, so the windows are marked dirty and redrawn (both rules).';st.newr++;st.old++;st.newWalk+=winCount();st.oldWalk+=8;draw();return}
+ st.old++;st.oldWalk+=8;
+ if(changedWin){st.newr++;st.newWalk+=winCount();st.msg='A windowed unit\'s first box moved: redraw.'}
+ else st.msg='No windowed unit\'s first box moved: the new rule skips the redraw (fl_skips).';
+ draw()}
+Array.prototype.forEach.call(document.querySelectorAll('#f_ctl button'),function(b){b.addEventListener('click',function(){ev(b.getAttribute('data-ev'))})});
+$('f_tank').addEventListener('change',draw);
+draw();
+// power table
+function ptab(){var s=$('p_state').value,sw=$('p_sw').checked,rows=[];
+ var inpw=s!=='ok',code=s==='ok'?'(none)':s;
+ var icon=s==='0'?'blinking red lightning over the machine (fluids_power.gd)':s==='2'?'Factorio\'s unplugged icon, from the alerts (alert_icons.gd)':s==='1'?'none: low power has no icon, as in Factorio; the entity info says "Low power"':'none';
+ var work=s==='0'||s==='2'?'0 (not working)':s==='1'?(sw?'1 (counts as working)':'0 (only the exact status working is 1)'):'1 while it works';
+ var lamp=s==='1'?(sw?'stays lit, glow dimmer':'goes dark with the 0 in st'):s==='ok'?'normal':'dark (no power: pw keeps a stale-working lamp dark)';
+ rows.push(['pw entry',code]);rows.push(['Icon',icon]);rows.push(['st value',work]);rows.push(['A lamp',lamp]);
+ rows.push(['Machine animation',s==='1'?(sw?'keeps playing at full speed (Factorio slows it: not yet copied)':'stops'):s==='ok'?'plays while working':'stops']);
+ $('p_tbl').innerHTML='<tr><th>What</th><th>Result</th></tr>'+rows.map(function(r){return '<tr><td>'+r[0]+'</td><td>'+r[1]+'</td></tr>'}).join('')}
+$('p_state').addEventListener('change',ptab);$('p_sw').addEventListener('change',ptab);ptab();
+})();
+</script>
+
+</main></body></html>

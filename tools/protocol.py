@@ -6,28 +6,36 @@ two can't drift apart. `problems(msg)` returns a list of strings; empty means va
 
 RELIABLE = {"cmdr", "welcome", "protos", "tprotos", "iprotos", "fprotos", "ready", "chunk", "ents", "add", "upd", "del", "aiu", "tiles", "st", "inv", "recipes",
             "guns", "slots", "qb", "rdet", "craftable", "techs", "rdone", "clog", "surface", "eprops", "surfs", "planet",
-            "bp", "bp_ok", "bpl", "hist", "quals", "iuse", "pidx", "dprotos", "dec", "ccol", "kept", "ac", "am", "steps", "cue"}
+            "bp", "bp_ok", "bpl", "hist", "quals", "iuse", "pidx", "dprotos", "dec", "ccol", "kept", "ac", "am", "steps", "cue",
+            "phist", "plock"}
+HSW_WIDTH = 11
 IMMEDIATE = {"me", "mv", "bi", "ih", "ie", "gi", "sky", "msg", "gui", "hp", "tf", "ts", "afx", "atk", "died", "cq", "rs", "fl", "pw", "ht", "chart", "tags", "tr", "ln", "rc", "rb", "plat",
-             "ai", "clip", "chat", "stats", "trl", "seg", "lt", "legs", "cp", "pg", "sp", "fz", "rk", "pst", "bf",
-             "eq", "cinfo", "dead", "pl", "ach", "bq", "smap", "al", "pedia", "lnets", "lnet", "lnet_locs", "bonus", "perms", "spd", "unghost", "pick", "hinfo", "terr", "mtr", "mrp", "lpad", "cov", "bfar", "raise", "pj", "gf", "shot", "en", "acol", "wb", "gfx", "mgui", "bs", "dg", "pol",
-             "mnd", "pku", "rpatch", "ext", "pols", "lodm", "lodr", "lod", "ui_sfx", "rblk"}
+             "ai", "clip", "chat", "stats", "trl", "tra", "tsl", "tpath", "seg", "lt", "legs", "cp", "pg", "sp", "fz", "rk", "pst", "bf",
+             "eq", "cinfo", "dead", "pl", "plp", "ach", "bq", "smap", "al", "pedia", "lnets", "lnet", "lnet_locs", "bonus", "perms", "spd", "unghost", "pick", "hinfo", "terr", "mtr", "mrp", "lpad", "cov", "bfar", "raise", "pj", "gf", "shot", "en", "acol", "wb", "gfx", "mgui", "bs", "dg", "pol",
+             "mnd", "pku", "rpatch", "ext", "pols", "lodm", "lodr", "lod", "ui_sfx", "rblk",
+             "msearch", "pinp", "vsnd", "hsw", "rd"}
 CLIENT = {
-    "alt", "altc", "bfar", "blueprint", "bonuses", "bp_del", "bp_get", "bp_lib", "bp_page", "bp_rec", "bp_set",
-    "bre", "budget", "build", "bye", "cancel_craft", "chat", "close", "cmd", "copy", "craft", "decon", "drive",
+    "alt", "altc", "bfar", "bfr", "blueprint", "bonuses", "bp_del", "bp_get", "bp_lib", "bp_page", "bp_rec", "bp_set",
+    "bre", "gre", "budget", "build", "bye", "cancel_craft", "chat", "close", "cmd", "copy", "couple", "craft", "decon", "drive",
     "drop", "enter", "eq_move", "eq_put", "eq_take", "eq_toggle", "ext", "fast", "flip", "flush", "focus", "gfx",
     "gun", "hello", "hinfo", "inv_filter", "land", "lnet", "lnet_find", "lnets", "lod_sub", "lpad", "map", "mine", "mine_stop",
-    "modreq", "move", "mpress", "mrp", "mset", "mtr", "nack", "open", "paste", "paste_settings", "pedia", "pedia_index",
-    "perms", "photo", "pickup", "pickup_stop", "plat_board", "plat_go", "plat_new", "plat_pause", "plat_sched",
-    "put", "qb_page", "qb_sel", "qb_set", "rails", "rate", "rblk", "redo", "repair", "research", "research_cancel",
+    "modreq", "move", "mpress", "mrp", "mset", "mtr", "nack", "open", "paste", "paste_settings", "pedia", "pedia_index", "pedia_locked",
+    "perms", "photo", "pickup", "pickup_stop", "pin_q", "plat_board", "plat_go", "plat_new", "plat_pause", "plat_sched",
+    "put", "qb_page", "qb_sel", "qb_set", "rails", "rate", "rblk", "redo", "rename_interrupt", "repair", "research", "research_cancel",
     "pick", "respawn", "resync", "ride", "rotate", "rpatch", "set_artillery", "set_bar", "set_cb", "set_cc",
     "set_char_color", "set_char_requests", "set_chest_logistics", "set_collector", "set_color", "set_desc",
     "set_hub", "set_inserter", "set_interrupts", "set_lamp", "set_lnet_name", "set_pad", "set_panel", "set_pump", "set_recipe",
     "set_requests", "set_schedule", "set_section", "set_silo", "set_speaker", "set_splitter", "set_stop",
     "set_storage_filter", "set_switch", "set_targets", "set_train_group", "set_vehicle", "shoot", "silo_launch",
-    "smap", "sort", "spider_go", "spider_q", "stats", "sub", "tag_add", "tag_del", "take", "throw", "tile",
-    "tile_mine", "train_go", "train_mode", "train_mode_id", "train_temp", "trains_list", "undo", "unghost",
-    "upgrade", "view", "walk", "wire", "wire_clear", "xfer",
+    "smap", "sort", "spider_go", "spider_q", "stations_list", "stats", "sub", "tag_add", "tag_del", "take", "throw", "tile",
+    "tile_mine", "toggle_entity", "train_access", "train_add_stop", "train_go", "train_mode", "train_mode_id", "train_path", "train_station",
+    "train_temp", "trains_list", "undo", "unghost",
+    "ups", "upgrade", "view", "walk", "wire", "wire_clear", "xfer",
+    "msearch", "tag_move",
+    "filter_copy", "filter_paste",
+    "mux",  # the relay's, not the player's (server/relay.py): its mux socket's port
 }
+CLIENT |= {"clip_cycle"}  # QOL-GAPS B3: the clipboard history while pasting
 NACK_RING_SIZE = 256
 NACK_MAX_R = 64
 CHARACTER_ROLES = {"main", "guns", "ammo", "armor", "trash"}
@@ -43,7 +51,7 @@ RECORD_TYPES = {"blueprint", "blueprint-book", "deconstruction-planner", "upgrad
 STATS_KINDS = {"item", "fluid", "kill", "electric", "build", "pollution"}
 ALERT_KINDS = {"destroyed", "attack", "fire", "no_ammo", "no_material", "no_robots", "no_repair", "train_fuel", "train_path",
                "platform_path", "platform_storage", "collector", "launch", "pipeline", "unplugged", "no_fuel", "output_full",
-               "depleted", "no_storage", "no_roboport_storage"}
+               "depleted", "no_storage", "no_roboport_storage", "no_network"}
 QUALITY_COMPARATORS = {"=", "≠", "!=", "<", "≤", "<=", ">", "≥", ">="}
 PEDIA_KINDS = {"item", "fluid", "entity", "recipe", "technology", "tile", "planet", "space-location", "quality"}
 
@@ -81,9 +89,23 @@ def doc_problems(path=None):
 # starts with k u32 (and r u32 with flag bit 0), then the kind's scalar fields, then its blocks: width u8 (4 or
 # 8), count u32, `count` signed numbers of `width` bytes.
 WIRE_MAGIC = 0xF3
-WIRE_VERSION = 5  # 1: mv; 2: bs and bfar too; 3: chunk, ents, st and ih too; 4: rb too; 5: bs's crossing hints (sx, a block
-# after qu's text in a part that has some) (a datagram's second byte: the version its client was answered)
+WIRE_VERSION = 8  # 1: mv; 2: bs and bfar too; 3: chunk, ents, st and ih too; 4: rb too; 5: bs's crossing hints (sx, a block
+# after qu's text in a part that has some); 6: bs's lane groups (lg, a block after sx's, which a part with groups always
+# has, maybe empty); 7: bs's sources' schedule (ss, sv, sb: three blocks after lg's, which a part with them always has,
+# maybe empty); 8: bs's lane groups' summaries (gs, a block after sb's, which a part with them always has: sx's to sb's
+# maybe empty), and whole group reads (gr, a block after gs's, which a part with them always has: sx's to gs's maybe
+# empty) (a datagram's second byte: the version its client was answered)
 SX_STRIDE = 7  # a bs crossing hint: unit, side, tick, out0, out1, in0, in1
+# The sources' schedule (belt_sim_sched.lua): ss [id, kind, lane key, line pos, item id, stack, rate, prog0, t0, seq,
+# state]; sv [id, seq, tick, hit, lane count, front pos, new uid, its pos, state, prog0, t0, rate]; sb [id, seq].
+SCHED_FIELDS = ("ss", "sv", "sb")
+SCHED_STRIDE = {"ss": 11, "sv": 12, "sb": 2}
+# A lane group's summary (belt_sim_group_sum.lua): [gid, tick, count (< 0: light, -1 - count items over the front and
+# back lanes), id hash (0 .. 2^31 - 1, logs only), front pos (-1: none), hash of kinds and stacks (0 .. 2^31 - 1)].
+GS_STRIDE = 6
+# A whole group read (belt_sim_group_read.lua), a lane a record: [gid, tick, lanes, seq, key, n, (uid, item, pos,
+# stack) x n].
+GR_HEAD = 6
 KIND_JSON, KIND_DG, KIND_MV, KIND_BS, KIND_BFAR = 0, 1, 16, 17, 18
 KIND_CHUNK, KIND_ENTS, KIND_ST, KIND_IH, KIND_RB = 19, 20, 21, 22, 23
 ENT_STRIDE = 5  # an `ents` record's numbers: unit, prototype id, x, y, direction (its extras in the JSON tail)
@@ -172,8 +194,12 @@ def _bs_body(msg, width=None, version=WIRE_VERSION):
     qu = msg.get("qu") or []
     uids, names = qu[0::2], qu[1::2]
     sx = list(msg.get("sx") or []) if version >= 5 else []
+    lg = list(msg.get("lg") or []) if version >= 6 else []
+    sched = [list(msg.get(f) or []) if version >= 7 else [] for f in SCHED_FIELDS]
+    gs = list(msg.get("gs") or []) if version >= 8 else []
+    gr = list(msg.get("gr") or []) if version >= 8 else []
     if width is None:
-        width = 4 if all(-2 ** 31 <= v < 2 ** 31 for b in blocks + [uids, sx] for v in b) else 8
+        width = 4 if all(-2 ** 31 <= v < 2 ** 31 for b in blocks + [uids, sx, lg, gs, gr] + sched for v in b) else 8
     code = "i" if width == 4 else "q"
     body = struct.pack("<IIIIIiiII", msg["k"], msg["part"], msg["parts"], msg.get("p", 0), msg.get("w", 0),
                        msg.get("fx", 0), msg.get("fy", 0), msg.get("fr", 0), msg.get("ld", 0))
@@ -181,8 +207,18 @@ def _bs_body(msg, width=None, version=WIRE_VERSION):
         body += struct.pack(f"<BI{len(b)}{code}", width, len(b), *b)
     text = ",".join(names).encode()
     body += struct.pack("<I", len(text)) + text
-    if sx:
+    any_sched = any(sched) or bool(gs) or bool(gr)
+    if sx or lg or any_sched:
         body += struct.pack(f"<BI{len(sx)}{code}", width, len(sx), *sx)
+    if lg or any_sched:
+        body += struct.pack(f"<BI{len(lg)}{code}", width, len(lg), *lg)
+    if any_sched:
+        for b in sched:
+            body += struct.pack(f"<BI{len(b)}{code}", width, len(b), *b)
+    if gs or gr:
+        body += struct.pack(f"<BI{len(gs)}{code}", width, len(gs), *gs)
+    if gr:
+        body += struct.pack(f"<BI{len(gr)}{code}", width, len(gr), *gr)
     return body
 
 
@@ -401,10 +437,37 @@ def _decode_bs(data, at, end, flags, version=WIRE_VERSION):
         raise ValueError("bs qu names of the wrong length")
     if text_end != end:
         sx, q = _read_block(data, text_end, end)
-        if q != end or len(sx) % SX_STRIDE:
+        if (q != end and version < 6) or len(sx) % SX_STRIDE:
             raise ValueError("bs sx: not records of 7 ending the frame")
         if sx:
             msg["sx"] = sx
+        if q != end:
+            lg, q = _read_block(data, q, end)
+            if (q != end and version < 7) or lg_problem(lg):
+                raise ValueError("bs lg: not records [gid, flags, n, key x n] ending the frame")
+            if lg:
+                msg["lg"] = lg
+            if q != end:
+                for field in SCHED_FIELDS:
+                    flat, q = _read_block(data, q, end)
+                    if len(flat) % SCHED_STRIDE[field]:
+                        raise ValueError(f"bs {field}: not records of {SCHED_STRIDE[field]}")
+                    if flat:
+                        msg[field] = flat
+                if q != end and version >= 8:
+                    flat, q = _read_block(data, q, end)
+                    if len(flat) % GS_STRIDE:
+                        raise ValueError(f"bs gs: not records of {GS_STRIDE}")
+                    if flat:
+                        msg["gs"] = flat
+                if q != end and version >= 8:
+                    flat, q = _read_block(data, q, end)
+                    if gr_problem(flat, empty_ok=True):
+                        raise ValueError("bs gr: not records [gid, tick, lanes, seq, key, n, items x 4n]")
+                    if flat:
+                        msg["gr"] = flat
+                if q != end:
+                    raise ValueError("bs: the schedule's (and summaries') blocks don't end the frame")
     names = data[p:text_end].decode("utf-8").split(",") if n else []
     if len(names) != len(uids):
         raise ValueError("bs qu: ids and names differ in number")
@@ -563,6 +626,26 @@ def steps_problems(msg):
     return out
 
 
+def lg_problem(lg):
+    """Why a bs `lg` list isn't records [gid, flags 0-7, n >= 1, key x n] with gid its first key and every key once,
+    or None."""
+    i, seen = 0, set()
+    while i < len(lg):
+        if i + 3 > len(lg) or not all(_int(v) for v in lg[i:i + 3]):
+            return f"record at {i} cut short"
+        gid, flags, n = lg[i:i + 3]
+        keys = lg[i + 3:i + 3 + n]
+        if n < 1 or len(keys) != n or not all(_int(k) and k > 0 for k in keys):
+            return f"group {gid}: n >= 1 lane keys > 0"
+        if not 0 <= flags <= 7 or keys[0] != gid:
+            return f"group {gid}: flags 0-7 (1 loop, 2 soft front, 4 soft back), its id its first key"
+        if seen & set(keys) or len(set(keys)) != n:
+            return f"group {gid}: a lane in two groups of the part"
+        seen |= set(keys)
+        i += 3 + n
+    return None
+
+
 def bs_problems(msg):
     """bs (belt_sim.lua: belts for a client that simulates them): part, parts, p, w, fx, fy, fr and
     optional lm, sl, qu, pc, dl, of lists (docs/PROTOCOL.md)."""
@@ -574,7 +657,7 @@ def bs_problems(msg):
         return out
     if not (1 <= msg["part"] <= msg["parts"]) or msg["p"] < 1 or msg["w"] < 0 or msg["fr"] < 0:
         out.append(f"bs: part 1..parts, p >= 1, w >= 0, fr >= 0: {msg['part']} {msg['parts']} {msg['p']} {msg['w']} {msg['fr']}")
-    for k in ("lm", "sl", "qu", "pc", "pu", "ew", "dl", "of", "sx"):
+    for k in ("lm", "sl", "qu", "pc", "pu", "ew", "dl", "of", "sx", "lg", "ss", "sv", "sb", "gs", "gr"):
         if k in msg and not _list(msg[k]):
             out.append(f"bs: {k} must be a list")
     if out:
@@ -640,11 +723,97 @@ def bs_problems(msg):
     if len(of) % 2 or not all(_int(v) for v in of) or not all(v in (0, 1) for v in of[1::2]):
         out.append(f"bs: of must be [unit number, 0 or 1, ...]: {of!r}"[:200])
     sx = _items(msg.get("sx", []))
-    if "sx" in msg and (not sx or len(sx) % SX_STRIDE or not all(_int(v) and v >= 0 for v in sx)
-                        or not all(u > 0 and side in (0, 1) and t >= 0 for u, side, t in zip(sx[0::7], sx[1::7], sx[2::7]))):
-        out.append(f"bs: sx must be [splitter unit > 0, side 0 or 1, tick, out0, out1, in0, in1 (unique ids, 0: none), ...], "
-                   f"not empty: {sx!r}"[:200])
+    # (A packed row, sx_packed: out0 -1, out1 the since tick; its fronts as a hint's.)
+    if "sx" in msg and (not sx or len(sx) % SX_STRIDE or not all(_int(v) for v in sx)
+                        or not all(v >= 0 or (j % 7 == 3 and v == -1) for j, v in enumerate(sx))
+                        or not all(u > 0 and side in (0, 1) and t >= 0 for u, side, t in zip(sx[0::7], sx[1::7], sx[2::7]))
+                        or not all(since <= t for t, o0, since in zip(sx[2::7], sx[3::7], sx[4::7]) if o0 == -1)):
+        out.append(f"bs: sx must be [splitter unit > 0, side 0 or 1, tick, out0, out1, in0, in1 (unique ids, 0: none), ...] "
+                   f"(a packed row: out0 -1, out1 its since <= tick), not empty: {sx!r}"[:200])
+    lg = _items(msg.get("lg", []))
+    if "lg" in msg:
+        why = "empty" if not lg else lg_problem(lg)
+        if why:
+            out.append(f"bs: lg must be [gid, flags, n, lane key x n, ...] (belt_sim_group.lua): {why}"[:200])
+    for field in SCHED_FIELDS:
+        if field in msg:
+            why = sched_problem(field, _items(msg[field]))
+            if why:
+                out.append(f"bs: {field} (belt_sim_sched.lua): {why}"[:200])
+    if "gs" in msg:
+        why = gs_problem(_items(msg["gs"]))
+        if why:
+            out.append(f"bs: gs (belt_sim_group_sum.lua): {why}"[:200])
+    if "gr" in msg:
+        why = gr_problem(_items(msg["gr"]))
+        if why:
+            out.append(f"bs: gr (belt_sim_group_read.lua): {why}"[:200])
     return out
+
+
+def gr_problem(flat, empty_ok=False):
+    """Why a bs gr list isn't whole group reads [gid, tick, lanes, seq, key, n, (uid, item, pos, stack) x n]
+    (docs/PROTOCOL.md `bs`, belt_sim_group_read.lua), or None: gid and key lane keys (> 8), tick >= 0, lanes >= 1,
+    0 <= seq < lanes, n >= 0, items as `sl`'s (pos >= 0, stack 1-4)."""
+    if not flat:
+        return None if empty_ok else "empty"
+    if not all(_int(v) for v in flat):
+        return "not integers"
+    i = 0
+    while i < len(flat):
+        if i + GR_HEAD > len(flat):
+            return f"gr record cut short at {i}"
+        gid, tick, lanes, seq, key, n = flat[i:i + GR_HEAD]
+        if gid <= 8 or key <= 8 or tick < 0 or lanes < 1 or not 0 <= seq < lanes or n < 0 or i + GR_HEAD + 4 * n > len(flat):
+            return f"gr {flat[i:i + GR_HEAD]!r}: gid, key > 8, tick >= 0, lanes >= 1, 0 <= seq < lanes, n >= 0, n items"
+        for j in range(n):
+            pos, stack = flat[i + GR_HEAD + 4 * j + 2], flat[i + GR_HEAD + 4 * j + 3]
+            if pos < 0 or not 1 <= stack <= 4:
+                return f"gr item {flat[i + GR_HEAD + 4 * j:i + GR_HEAD + 4 * j + 4]!r}: pos >= 0, stack 1-4"
+        i += GR_HEAD + 4 * n
+    return None
+
+
+def gs_problem(flat):
+    """Why a bs gs list isn't lane group summaries [gid, tick, count, id hash, front pos, hash] (docs/PROTOCOL.md
+    `bs`), or None: gid a lane key (> 8), tick >= 0, count any (< 0 light), id hash 0 .. 2^31 - 1 (0 with no items),
+    front pos >= -1, hash 0 .. 2^31 - 1 (belt-predict P7: kinds and stacks, no ids)."""
+    if not flat or len(flat) % GS_STRIDE or not all(_int(v) for v in flat):
+        return f"not empty, records of {GS_STRIDE} integers"
+    for i in range(0, len(flat), GS_STRIDE):
+        gid, tick, count, fu, fp, h = flat[i:i + GS_STRIDE]
+        n = -1 - count if count < 0 else count
+        if gid <= 8 or tick < 0 or not 0 <= fu < 2 ** 31 or fp < -1 or not 0 <= h < 2 ** 31 or (n == 0) != (fu == 0 and fp == -1):
+            return f"gs {flat[i:i + GS_STRIDE]!r}: gid > 8, tick >= 0, id hash < 2^31, pos >= -1, hash < 2^31, none = 0, -1"
+    return None
+
+
+def sched_problem(field, flat):
+    """Why a bs ss / sv / sb list isn't its records (docs/PROTOCOL.md `bs`), or None. ids are unit * 8 + kind (kinds 1
+    drill, 6 its productivity bar, 4 an inserter putting a machine's products on a belt, 5 one taking from a belt into a
+    machine: sched_mach; 2 a loader filling its belt, 3 one draining it: sched_loader), states 0 running, 1 blocked,
+    2 starved, 3 off, 4 gone."""
+    stride = SCHED_STRIDE[field]
+    if not flat or len(flat) % stride or not all(_int(v) for v in flat):
+        return f"not empty, records of {stride} integers"
+    for i in range(0, len(flat), stride):
+        r = flat[i:i + stride]
+        sid = r[0]
+        if sid <= 8 or sid % 8 not in (1, 2, 3, 4, 5, 6):
+            return f"id {sid}: unit * 8 + kind 1-6"
+        if field == "ss":
+            kind, lane, pos, item, stack, rate, prog, t0, seq, state = r[1:]
+            if kind != sid % 8 or lane < 0 or pos < -1 or item < 0 or not 1 <= stack <= 4 or rate < 0 or prog < 0                     or t0 < 0 or seq < 0 or not 0 <= state <= 4:
+                return f"ss {r!r}: kind = id % 8, lane key >= 0, pos >= -1, item >= 0, stack 1-4, rate, prog0, t0, seq >= 0, state 0-4"
+        elif field == "sv":
+            seq, tick, hit, count, front, uid, upos, state, prog, t0, rate = r[1:]
+            # (hit + 4: the source's next put goes unread, sched_noread; only on a hit or a held put. 9: a loader's check sent
+            # unread, its fields compact: sched_noread + hello `spl`)
+            if seq < 0 or tick < 0 or hit not in (0, 1, 2, 5, 6) + ((9,) if sid % 8 in (2, 3) else ()) or count < 0 or front < -1 or uid < 0 or upos < -1                     or not 0 <= state <= 4 or prog < 0 or t0 < 0 or rate < 0 or (hit >= 1 and uid == 0):
+                return f"sv {r!r}: seq, tick >= 0, hit 0/1/2 (+4 next put unread, a loader's 9 unread; a hit or held put names its uid), count, front >= -1, uid, pos >= -1, state 0-4"
+        elif r[1] < 0:
+            return f"sb {r!r}: seq >= 0"
+    return None
 
 
 def entity_record_problems(rec, where):
@@ -680,6 +849,8 @@ def entity_record_problems(rec, where):
         out.append(f"{where}: extra.fa (a recipe's fluid in 1 / out 2, Alt-mode's arrows; a drill's fluid box 1) is 1-3: {rec!r}")
     elif len(rec) == 6 and "ai" in rec[5] and not _alt_icon(rec[5]["ai"]):
         out.append(f"{where}: extra.ai (Alt-mode icon) is [icon type, name, more filters?]: {rec!r}")
+    elif len(rec) == 6 and "spr" in rec[5] and not _splitter_prio(rec[5]["spr"]):
+        out.append(f"{where}: extra.spr (a splitter's priorities) is two of l/n/r, input then output, not \"nn\": {rec!r}")
     elif len(rec) == 6 and "fc" in rec[5] and not _fluid_connections(rec[5]["fc"]):
         out.append(f"{where}: extra.fc (L10) is [[dx, dy, way 0/4/8/12, \"i\"|\"o\"|\"b\", fluid], ...]: {rec!r}")
     elif len(rec) == 6 and "lp" in rec[5] and not (_int(rec[5]["lp"]) and 1 <= rec[5]["lp"] <= 3):
@@ -690,6 +861,8 @@ def entity_record_problems(rec, where):
         out.append(f"{where}: extra.sg (rail signal state hint) is 1-4: {rec!r}")
     elif len(rec) == 6 and "el" in rec[5] and rec[5]["el"] != 1:
         out.append(f"{where}: extra.el (a rail signal on elevated rails) is 1: {rec!r}")
+    elif len(rec) == 6 and "mi" in rec[5] and rec[5]["mi"] != 1:
+        out.append(f"{where}: extra.mi (a flipped inserter or drill, B6) is 1: {rec!r}")
     return out
 
 
@@ -698,6 +871,11 @@ def _fluid_connections(v):
     return isinstance(v, list) and v and all(
         isinstance(c, list) and len(c) == 5 and _num(c[0]) and _num(c[1]) and c[2] in (0, 4, 8, 12)
         and c[3] in ("i", "o", "b") and isinstance(c[4], str) for c in v)
+
+
+def _splitter_prio(v, none_ok=False):
+    """A splitter's priorities for Alt-mode's arrows: input then output side, each l/n/r ("" none)."""
+    return isinstance(v, str) and ((none_ok and v == "") or (len(v) == 2 and all(c in "lnr" for c in v) and v != "nn"))
 
 
 def _alt_icon(v):
@@ -760,6 +938,12 @@ def recipe_detail_problems(rec):
     return out + amount_list_problems(ings, f"rdet {name} ingredients") + amount_list_problems(prods, f"rdet {name} products")
 
 
+def _gui_sound(v):
+    """A window sound as eprops sends it: [variations' prefix in the player's install, volume x 100]."""
+    return (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and "/" in v[0] and not v[0].startswith("__")
+            and _int(v[1]) and v[1] >= 0)
+
+
 def eprops_overlay_problems(x):
     """eprops' fifth entry: {ip, id: [x, y], rs, es} inserter vectors and hand speeds, {lr, cr} roboport radii, {mr, vp?}
     mining radius and drop vector, {fb: [[x, y, direction, "i"|"o"|"b"], ...]} fluid connections, fj the same for a tank's or
@@ -770,7 +954,8 @@ def eprops_overlay_problems(x):
     turret's ammo and a locomotive's fuel (K1, K2),
     rsd its own repair sound (K13), rk a mining drill's resource categories (a list) or a resource's own (a string),
     rr 1: a drill needs a resource under it to be built, hl 1: a resource Factorio marks while a drill that mines it
-    is held (L8), rf 1: a resource that needs fluid to be mined (uranium ore)."""
+    is held (L8), rf 1: a resource that needs fluid to be mined (uranium ore); tr, tmr, ttr a turret's range, min range
+    and turn range (B2)."""
     if not isinstance(x, dict) or not x:
         return [f"must be a non-empty object: {x!r}"]
     out = []
@@ -784,6 +969,10 @@ def eprops_overlay_problems(x):
             ok = (isinstance(v, str) and v != "") or (isinstance(v, list) and v and all(isinstance(c, str) and c for c in v))
         elif k in ("lr", "cr", "mr", "cw", "ww"):
             ok = _num(v) and v >= 0
+        elif k in ("tr", "tmr"):
+            ok = _num(v) and v > 0  # B2: a turret's range and min range (tiles)
+        elif k == "ttr":
+            ok = _num(v) and 0 < v < 1  # B2: the share of a full turn a turret aims over, when not all round
         elif k in ("rs", "es"):
             ok = _num(v) and v > 0  # an inserter's rotation (turns a tick) and extension (tiles a tick) speed
         elif k == "spd":
@@ -798,6 +987,14 @@ def eprops_overlay_problems(x):
             # J11: its own mining sound, K13: its repair sound, each its variations' prefix in the player's
             # install ("base/sound/x").
             ok = isinstance(v, str) and "/" in v and not v.startswith("__")
+        elif k in ("os", "cs", "bd", "md", "rd"):
+            # v032-open-sounds: its window's open_sound / close_sound; v032-snd-w3: its build_sound, mined_sound,
+            # rotated_sound; each [variations' prefix, volume x 100].
+            ok = _gui_sound(v)
+        elif k == "vs":
+            # v032-snd-w3: a vehicle's [engine start, stop, no fuel, brakes, brake speed x 1000], each sound or 0.
+            ok = (isinstance(v, list) and len(v) == 5 and all(e == 0 or _gui_sound(e) for e in v[:4])
+                  and _int(v[4]) and v[4] >= 0 and any(e != 0 for e in v[:4]))
         elif k == "ids":
             # icon_draw_specification: [shift x, shift y, scale], only when not the default.
             ok = isinstance(v, list) and len(v) == 3 and all(_num(n) for n in v) and v[2] > 0 and v != [0, 0, 1]
@@ -905,6 +1102,8 @@ def pedia_problems(msg):
     for k in ("prod_detail", "mine_detail"):
         if k in d and not (_list(d[k]) and all(isinstance(a, list) and len(a) == 3 and all(_num(v) for v in a) for a in _items(d[k]))):
             out.append(f"pedia: {k} must be [[probability, lowest, highest], ...]: {d[k]!r}")
+    if "hres" in d and d["hres"] != 1:
+        out.append(f"pedia: hres is 1 or left out: {d['hres']!r}")
     for k in ("stack", "fuel", "hp", "energy", "power", "craft", "time", "modules", "level"):
         if k in d and not _num(d[k]):
             out.append(f"pedia: {k} must be a number: {d[k]!r}")
@@ -1021,10 +1220,13 @@ def gui_problems(msg):
                 out.append(f"gui: stop.pri is 0-255: {stop!r}")
             if "train" in stop and not _int(stop["train"]):
                 out.append(f"gui: stop.train is a train id or 0: {stop!r}")
+            if "named" in stop and not (_int(stop["named"]) and stop["named"] >= 1):
+                out.append(f"gui: stop.named counts the stops with this name (this one too): {stop!r}")
             if "trs" in stop and not (_list(stop["trs"]) and all(
-                    isinstance(t, list) and len(t) == 4 and _int(t[0]) and isinstance(t[1], str) and t[2] in (0, 1) and _int(t[3])
+                    isinstance(t, list) and len(t) in (4, 6) and _int(t[0]) and isinstance(t[1], str) and t[2] in (0, 1) and _int(t[3])
+                    and (len(t) == 4 or (_int(t[4]) and t[4] >= -1 and isinstance(t[5], str)))
                     for t in _items(stop["trs"]))):
-                out.append(f"gui: stop.trs is [[train id, state, heading here, front unit], ...]: {stop!r}")
+                out.append(f"gui: stop.trs is [[train id, state, heading here, front unit, tiles left (-1 none), its stop], ...]: {stop!r}")
             cb = stop.get("cb")
             if cb is not None:
                 flags = ("wired", "en", "send", "read", "stopped", "limit", "count", "pri")
@@ -1074,7 +1276,9 @@ def circuit_settings_problems(cc):
         return [f"gui: cc must be {{o, w, ln?, nets: {{r, g}}, f}}: {cc!r}"]
     out = []
     for k, v in (cc["f"] if isinstance(cc["f"], dict) else {}).items():
-        if k.endswith("_condition") and k != "circuit_condition_enabled" and not k.startswith("enable_"):
+        if k in ("input_networks", "output_networks"):  # 2.1.7's wire choice per section
+            ok = isinstance(v, dict) and v.get("red") in (0, 1) and v.get("green") in (0, 1)
+        elif k.endswith("_condition") and k != "circuit_condition_enabled" and not k.startswith("enable_"):
             ok = condition_ok(v)
         elif k.endswith(CC_SIGNAL_SUFFIX) and k not in ("close_signal", "read_signal"):
             ok = signal_id_ok(v)
@@ -1295,6 +1499,8 @@ def space_problems(msg, kind):
             if not all(isinstance(f, list) and len(f) == 3 and isinstance(f[0], str) and _int(f[1]) and _int(f[2])
                        for f in _items(hub.get("fuel", []))):
                 out.append(f"gui: hub.fuel is [[fluid, amount, capacity], ...]: {hub!r}")
+            if "ints" in hub and not _strs(hub["ints"]):
+                out.append(f"gui: hub.ints must be the force's platform interrupt names: {hub['ints']!r}")
             sched = hub.get("sched")
             if sched is not None:
                 if not (isinstance(sched, dict) and _int(sched.get("current")) and _list(sched.get("records"))):
@@ -1438,8 +1644,19 @@ def train_info_problems(tr):
         out.append(f"gui: tr.groups is [[group, trains], ...]: {tr['groups']!r}")
     if "stops" in tr and not _strs(tr["stops"]):
         out.append(f"gui: tr.stops must be names: {tr['stops']!r}")
+    if "ints" in tr and not _strs(tr["ints"]):
+        out.append(f"gui: tr.ints must be the force's interrupt names: {tr['ints']!r}")
+    if "sx" in tr and not (_strs(tr["sx"]) and len(tr["sx"]) > 0):
+        out.append(f"gui: tr.sx is the schedule's stations no stop has, names: {tr['sx']!r}")
+    if "sd" in tr and not (isinstance(tr["sd"], dict) and tr["sd"] and all(
+            isinstance(v, list) and len(v) == 2 and _int(v[0]) and _int(v[1]) and 0 < v[1] <= v[0] for v in tr["sd"].values())):
+        out.append(f"gui: tr.sd is {{name: [stops, disabled]}} for names with a disabled stop: {tr['sd']!r}")
     if "pos" in tr and not (isinstance(tr["pos"], list) and len(tr["pos"]) == 2 and all(_int(v) for v in tr["pos"])):
         out.append(f"gui: tr.pos must be [x, y] fixed: {tr['pos']!r}")
+    if "dist" in tr and not (_int(tr["dist"]) and tr["dist"] >= 0):
+        out.append(f"gui: tr.dist (tiles left on its path) is a whole number: {tr['dist']!r}")
+    if "wp" in tr and not (_list(tr["wp"]) and all(_int(v) and -1 <= v <= 1000 for v in _items(tr["wp"]))):
+        out.append(f"gui: tr.wp is each wait condition's progress, 0-1000 or -1: {tr['wp']!r}")
     return out
 
 
@@ -1700,18 +1917,85 @@ def client_problems(msg):
             if not (isinstance(c, list) and len(c) <= 1000 and all(
                     isinstance(p, list) and len(p) == 2 and _int(p[0]) and _int(p[1]) for p in c)):
                 out.append(f"resync: c must be at most 1000 [cx, cy] integer pairs: {c!r}")
+    elif t == "ups":
+        for k in ("u", "ul"):
+            if not (_int(msg.get(k)) and 0 <= msg[k] <= 6000):
+                out.append(f"ups: {k} is the UPS times 10, a whole number 0..6000: {msg.get(k)!r}")
+        for k in ("ld", "h"):
+            if msg.get(k) not in (0, 1):
+                out.append(f"ups: {k} must be 0 or 1: {msg.get(k)!r}")
+    elif t == "mux":
+        if not (_int(msg.get("p")) and 1 <= msg["p"] <= 65535):
+            out.append(f"mux: p is the relay's mux UDP port, a whole number 1-65535: {msg.get('p')!r}")
+        if set(msg) - {"t", "p"}:
+            out.append(f"mux: carries only t and p: {sorted(msg)}")
+    elif t == "bfar":
+        if not (_int(msg.get("r")) and 0 <= msg["r"] <= 1024):
+            out.append(f"bfar: r is the far icon distance, 0..1024 tiles: {msg.get('r')!r}")
+        for k, hi in (("n", 640), ("fs", 640)):
+            if k in msg and not (_int(msg[k]) and 0 <= msg[k] <= hi):
+                out.append(f"bfar: {k} is a whole number of tiles 0..{hi}: {msg[k]!r}")
+        if "m" in msg and not (_int(msg["m"]) and (msg["m"] == 0 or 200 <= msg["m"] <= 100000)):
+            out.append(f"bfar: m is 0 or 200..100,000: {msg['m']!r}")
+        if msg.get("fs", 0) and "n" in msg and _int(msg.get("fs")) and _int(msg.get("n")) and msg["fs"] < msg["n"]:
+            out.append(f"bfar: fs (the simulated radius) is never under n (the draw window): {msg!r}")
+        if "st" in msg and msg["st"] not in (0, 1):
+            out.append(f"bfar: st is 0 or 1: {msg['st']!r}")
+    elif t == "bfr":
+        c = msg.get("c")
+        if not (isinstance(c, list) and len(c) % 2 == 0 and len(c) <= 512 and all(_int(v) for v in c)):
+            out.append(f"bfr: c must be up to 256 chunks as cx, cy integers: {c!r}")
     elif t == "bre":
         l = msg.get("l")
         if not (isinstance(l, list) and len(l) <= 512 and all(_int(v) and v > 0 for v in l)):
             out.append(f"bre: l must be up to 512 positive integer lane keys: {l!r}")
+    elif t == "gre":
+        l = msg.get("l")
+        if not (isinstance(l, list) and 1 <= len(l) <= 32 and all(_int(v) and v > 8 for v in l)):
+            out.append(f"gre: l must be 1 to 32 lane group ids (front lane keys): {l!r}")
+        if "u" in msg and msg["u"] not in (0, 1):
+            out.append(f"gre: u is 1 (groups held unsettled, not to read) or absent: {msg['u']!r}")
     elif t == "focus":
         if "ir" in msg and not (_int(msg["ir"]) and 0 <= msg["ir"] <= 128):
             out.append(f"focus: ir is the live inserter radius, a whole number of tiles 0..128: {msg['ir']!r}")
+    elif t in ("train_temp", "train_add_stop"):
+        # A click from the map or the train's camera: a position (train_temp's rail, train_add_stop's
+        # x, y) and r, all fixed; train_add_stop by name (station) instead, with the new record's waits.
+        if "r" in msg and not (_int(msg["r"]) and msg["r"] > 0):
+            out.append(f"{t}: r is the click's radius, fixed and positive: {msg['r']!r}")
+        if t == "train_add_stop":
+            if not (isinstance(msg.get("station"), str) or (_int(msg.get("x")) and _int(msg.get("y")) and "r" in msg)):
+                out.append(f"train_add_stop: needs a station, or x, y and r: {msg!r}")
+            if "waits" in msg and not (_list(msg["waits"]) and all(isinstance(w, dict) and isinstance(w.get("type"), str)
+                                                                    for w in _items(msg["waits"]))):
+                out.append(f"train_add_stop: waits are wait conditions with a type: {msg['waits']!r}")
+        elif "r" in msg and not (isinstance(msg.get("rail"), list) and len(msg["rail"]) == 2 and all(_int(v) for v in msg["rail"])):
+            out.append(f"train_temp: with r, rail is the click's [x, y] fixed: {msg!r}")
+    elif t == "train_station":
+        if not (_int(msg.get("i")) and msg["i"] >= 1 and isinstance(msg.get("station"), str)):
+            out.append(f"train_station: i (the record, from 1) and station: {msg!r}")
+    elif t == "msearch":
+        if not (_int(msg.get("q")) and isinstance(msg.get("s"), str) and len(msg["s"]) <= 60):
+            out.append(f"msearch: q and s (the text, at most 60 characters): {msg!r}")
+        if "n" in msg and not (_list(msg["n"]) and len(_items(msg["n"])) <= 400 and all(isinstance(v, str) for v in _items(msg["n"]))):
+            out.append(f"msearch: n is at most 400 prototype names: {msg['n']!r}")
+    elif t == "tag_move":
+        if not (_int(msg.get("id")) and _int(msg.get("x")) and _int(msg.get("y"))):
+            out.append(f"tag_move: id and the new x, y (fixed): {msg!r}")
     elif t == "bp_get":
         if "i" in msg and not _int(msg["i"]):
             out.append(f"bp_get: i must be an integer: {msg['i']!r}")
         if "to" in msg and not (_int(msg["to"]) and msg["to"] >= -1):
             out.append(f"bp_get: to must be -1, 0, or a main inventory slot: {msg['to']!r}")
+    elif t == "toggle_entity":
+        if not all(_int(msg.get(k)) for k in ("u", "p", "x", "y")):
+            out.append(f"toggle_entity: u, p, x, y (the entity under the mouse) are integers: {msg!r}")
+    elif t == "pedia_locked":
+        if "hide" in msg and msg["hide"] not in (0, 1):
+            out.append(f"pedia_locked: hide must be 0 or 1: {msg['hide']!r}")
+    elif t == "clip_cycle":
+        if msg.get("s") not in (1, -1):
+            out.append(f"clip_cycle: s is 1 (next clipboard) or -1 (previous): {msg.get('s')!r}")
     return out
 
 
@@ -1840,6 +2124,8 @@ def problems(msg):
         out += entity_record_problems(msg.get("e"), t)
     elif t in ("del", "died"):
         need("u", "p", "x", "y")
+        if t == "del" and "by" in msg and msg["by"] not in ("p", "r"):
+            out.append(f"del: by must be \"p\" (a player) or \"r\" (a robot): {msg['by']!r}")
         if t == "died":
             for f in ("cx", "cy"):
                 if f in msg and not _int(msg[f]):
@@ -1919,6 +2205,19 @@ def problems(msg):
         g = msg.get("g")
         if "g" in msg and (not _list(g) or not all(_int(v) for v in _items(g))):
             out.append(f"rb: g must be a list of integers: {g!r}")
+    elif t == "hsw":
+        # (hand_puts, belt_sim_hand.lua) Inserters' swings: flat groups of HSW_WIDTH integers
+        # [kind, unit, tick, item, count, quality, ticks, belt, line, place, since pickup].
+        need("k", "part", "parts")
+        l = msg.get("l")
+        if not _list(l) or len(_items(l)) % HSW_WIDTH or not all(_int(v) for v in _items(l)):
+            out.append(f"hsw: l must be flat groups of {HSW_WIDTH} integers")
+        elif msg.get("z", 0) != 1:
+            for i in range(0, len(_items(l)), HSW_WIDTH):
+                r = _items(l)[i:i + HSW_WIDTH]
+                if not (1 <= r[0] <= 5) or r[1] <= 0 or r[2] < 0 or r[4] < 0 or r[6] < 0 or r[8] < 0 or r[9] < -1:
+                    out.append(f"hsw: bad record: {r!r}")
+                    break
     elif t in ("bi", "ih", "ie", "gi", "fl", "pw", "ht"):
         need("part", "parts")
         l = msg.get("l")
@@ -2083,6 +2382,12 @@ def problems(msg):
                     and all(isinstance(v, str) for v in rec[11:])):
                 out.append(f"pl: entry must be [index, name, connected 0/1, r, g, b, character unit, surface, admin 0/1, "
                            f"afk ticks, tag, armour?]: {rec!r}")
+    elif t == "plp":
+        need("si")
+        need("l", check=_list)
+        for rec in _items(msg.get("l")):
+            if not (isinstance(rec, list) and len(rec) == 4 and all(_int(v) for v in rec) and rec[0] > 0 and 0 <= rec[3] < 16):
+                out.append(f"plp: entry must be [player index, x, y (1/256 tile), direction 0-15]: {rec!r}")
     elif t == "guns":
         need("sel")
         need("l", check=_list)
@@ -2170,11 +2475,13 @@ def problems(msg):
         ov = msg.get("ov")
         if ov is not None:
             sizes = {"e": 4, "w": 5, "t": 4, "l": 5, "s": 4, "g": 4, "c": 4, "b": 3}
+            # A stop's state (0, 1 disabled, 2 full) and a chain signal's chain state come after.
+            longer = {"s": 5, "g": 5}
             if not isinstance(ov, list):
                 out.append(f"chart: ov must be a list: {ov!r}")
             else:
                 for r in ov:
-                    if not (isinstance(r, list) and r and r[0] in sizes and len(r) == sizes[r[0]]
+                    if not (isinstance(r, list) and r and r[0] in sizes and len(r) in (sizes[r[0]], longer.get(r[0], 0))
                             and _int(r[1]) and _int(r[2])):
                         out.append(f"chart: ov entries are [kind, x, y, ...] (e t l s g c b): {r!r}")
                         break
@@ -2186,6 +2493,10 @@ def problems(msg):
                         out.append(f"chart: ov {r[0]} needs a name: {r!r}")
                     if r[0] == "g" and r[3] not in (0, 1, 2, 3):
                         out.append(f"chart: ov signal state must be 0-3: {r!r}")
+                    if r[0] == "g" and len(r) == 5 and r[4] not in (0, 1, 2, 3):
+                        out.append(f"chart: ov chain signal state must be 0-3: {r!r}")
+                    if r[0] == "s" and len(r) == 5 and r[4] not in (0, 1, 2):
+                        out.append(f"chart: ov stop state must be 0 (normal), 1 (disabled) or 2 (full): {r!r}")
     elif t == "planet":
         need("name", check=lambda v: isinstance(v, str))
         props = msg.get("props")
@@ -2337,18 +2648,54 @@ def problems(msg):
     elif t == "spd":
         need("l", check=_list)
         for rec in _items(msg.get("l")):
-            if not (isinstance(rec, list) and len(rec) == 2 and _int(rec[0]) and _list(rec[1])
-                    and all(isinstance(p, list) and len(p) == 2 and _int(p[0]) and _int(p[1]) for p in _items(rec[1]))):
-                out.append(f"spd: entry must be [unit, [[x, y], ...]]: {rec!r}")
+            # Bridges before T3 sent [unit, points] only.
+            if not (isinstance(rec, list) and len(rec) in (2, 7) and _int(rec[0]) and _list(rec[1])
+                    and all(isinstance(p, list) and len(p) == 2 and _int(p[0]) and _int(p[1]) for p in _items(rec[1]))
+                    and (len(rec) == 2 or (all(_int(v) and v >= 0 for v in rec[2:4]) and _int(rec[4]) and _int(rec[5])
+                                           and isinstance(rec[6], list) and len(rec[6]) == 3
+                                           and all(_int(c) and 0 <= c <= 255 for c in rec[6])))):
+                out.append(f"spd: entry must be [unit, [[x, y], ...], patrol, follow unit, follow x, follow y, [r, g, b]]: {rec!r}")
+    elif t == "pinp":
+        need("l", check=_list)
+        need("g", check=_list)
+        for rec in _items(msg.get("l")):
+            if not (isinstance(rec, list) and len(rec) == 4 and all(_int(v) for v in rec) and rec[0] > 0 and rec[3] > 0):
+                out.append(f"pinp: entry must be [unit, x, y, surface index]: {rec!r}")
+        for u in _items(msg.get("g")):
+            if not (_int(u) and u > 0):
+                out.append(f"pinp: g must list unit numbers: {u!r}")
     elif t == "trl":
         need("part", "parts")
         need("l", check=_list)
         for rec in _items(msg.get("l")):
-            if not (isinstance(rec, list) and len(rec) == 13 and _int(rec[0]) and isinstance(rec[1], str) and rec[2] in (0, 1)
+            if not (isinstance(rec, list) and len(rec) in (13, 14, 16) and _int(rec[0]) and isinstance(rec[1], str) and rec[2] in (0, 1)
                     and isinstance(rec[3], str) and isinstance(rec[4], str) and all(_int(v) for v in rec[5:11])
-                    and _list(rec[11]) and _list(rec[12])):
+                    and _list(rec[11]) and _list(rec[12]) and (len(rec) == 13 or (_int(rec[13]) and rec[13] >= -1))
+                    and (len(rec) < 16 or (_strs(rec[14]) and _int(rec[15]) and rec[15] >= len(_items(rec[14]))))):
                 out.append(f"trl: entry must be [id, state, manual, stop, group, carriages, front unit, x, y, surface, speed, "
-                           f"[[item, count]...], [[fluid, amount]]]: {rec!r}")
+                           f"[[item, count]...], [[fluid, amount]], tiles left (-1 none), [route's stop names], route's stops]: {rec!r}")
+    elif t == "tra":
+        need("u")
+        need("l", check=_list)
+        for rec in _items(msg.get("l")):
+            if not (isinstance(rec, list) and len(rec) == 3 and isinstance(rec[0], str) and _int(rec[1]) and _int(rec[2])
+                    and 0 <= rec[1] < rec[2]):
+                out.append(f"tra: entry must be [name, accessible stops, stops], fewer accessible than stops: {rec!r}")
+    elif t == "tsl":
+        need("part", "parts")
+        need("l", check=_list)
+        for rec in _items(msg.get("l")):
+            if not (isinstance(rec, list) and len(rec) == 8 and _int(rec[0]) and isinstance(rec[1], str)
+                    and all(_int(v) for v in rec[2:8]) and rec[2] >= 1 and rec[4] >= -1
+                    and all(0 <= v <= rec[2] for v in (rec[5], rec[6], rec[7]))):
+                out.append(f"tsl: entry must be [surface, name, stops, trains, limit or -1, stops without a limit, "
+                           f"circuit-limited stops, circuit-disabled stops]: {rec!r}")
+    elif t == "tpath":
+        need("id", "u", "si", check=_int)
+        need("l", check=_list)
+        for rec in _items(msg.get("l")):
+            if not (isinstance(rec, list) and len(rec) >= 5 and len(rec) % 2 == 1 and all(_int(v) for v in rec)):
+                out.append(f"tpath: entry must be [train id, x, y, x, y, ...] (at least two points): {rec!r}")
     elif t == "surfs":
         need("l", check=_list)
         for rec in _items(msg.get("l")):
@@ -2376,6 +2723,24 @@ def problems(msg):
                 out.append(f"rpatch: y is the yields summed in percent: {msg!r}")
             if "more" in msg and msg["more"] != 1:
                 out.append(f"rpatch: more is 1 when the patch was cut short: {msg!r}")
+    elif t == "msearch":
+        need("q", "si")
+        for key in ("p", "res", "st"):
+            need(key, check=_list)
+        for rec in _items(msg.get("p", [])):
+            if not (_list(rec) and len(rec) == 5 and isinstance(rec[0], str) and all(_int(v) for v in rec[1:4]) and rec[3] > 0
+                    and _list(rec[4]) and len(_items(rec[4])) == 3 * rec[3] and all(_int(v) for v in _items(rec[4]))):
+                out.append(f"msearch: a p entry is [recipe, x, y, n, [bx, by, size, ...] (n machines)]: {rec!r}")
+        for rec in _items(msg.get("res", [])):
+            if not (_list(rec) and len(rec) == 5 and isinstance(rec[0], str) and all(_int(v) for v in rec[1:4]) and rec[3] > 0
+                    and _list(rec[4]) and len(_items(rec[4])) % 3 == 0 and all(_int(v) for v in _items(rec[4]))
+                    and all(v > 0 for v in _items(rec[4])[2::3])):
+                out.append(f"msearch: a res entry is [resource, x, y, n, [cy, cx, length, ...]]: {rec!r}")
+        for rec in _items(msg.get("st", [])):
+            if not (_list(rec) and len(rec) == 3 and isinstance(rec[0], str) and _int(rec[1]) and _int(rec[2])):
+                out.append(f"msearch: an st entry is [name, x, y]: {rec!r}")
+        if "more" in msg and msg["more"] != 1:
+            out.append(f"msearch: more is 1 when a list was cut short: {msg!r}")
     elif t == "hinfo":
         need("q", "u")
         if "pl" in msg and not (_list(msg["pl"]) and len(msg["pl"]) == 2 and all(_int(v) and v > 0 for v in msg["pl"])):
@@ -2437,6 +2802,13 @@ def problems(msg):
                             for k in ("log", "con", "ch"))
                     and ("req" not in ln or requests_problems(ln["req"], "hinfo.ln.req") == [])):
                 out.append(f"hinfo: ln is {{id, name?, mode?, log?, con?, ch?, f?, fq?, req?}}: {ln!r}")
+        # QOL E4: a ghost's or an item request proxy's pending deliveries (rq) and pickups (pu), and what robots
+        # are bringing it (ow): [[item, count, quality?], ...], counts over 0.
+        for k in ("rq", "pu", "ow"):
+            if k in msg and not (_list(msg[k]) and all(
+                    _list(it) and len(it) in (2, 3) and isinstance(it[0], str) and it[0] != "" and _int(it[1]) and it[1] > 0
+                    and (len(it) == 2 or isinstance(it[2], str)) for it in _items(msg[k]))):
+                out.append(f"hinfo: {k} is [[item, count, quality?], ...]: {msg!r}")
     elif t == "cmdr":
         need("id")
         need("l", check=_list)
@@ -2506,6 +2878,15 @@ def problems(msg):
             out.append(f"wb: q maps queue names to lengths: {q!r}")
         if "ph" in msg and msg["ph"] != 1:
             out.append(f"wb: ph (photo mode on) is 1 when given: {msg!r}")
+        if "gv" in msg:
+            gv = msg["gv"]
+            if not (isinstance(gv, list) and len(gv) == 6 and all(_int(v) and v >= 0 for v in gv)):
+                out.append(f"wb: gv is [pressure, p_max, level, entity_cap, item_cap, updates_cap], six whole numbers >= 0: {gv!r}")
+        if "cr" in msg:
+            cr = msg["cr"]
+            if not (isinstance(cr, list) and len(cr) == 8 and all(_int(v) for v in cr)
+                    and all(v >= 0 for v in cr[:7]) and 0 <= cr[7] <= 1000 and cr[3] + cr[4] <= cr[2]):
+                out.append(f"wb: cr is [unc_groups, unc_lanes, checks, ok, drift, stale_max, lat_max, min_score]: {cr!r}")
     elif t == "cov":
         need("si")
         need("l", check=_list)
@@ -2543,6 +2924,12 @@ def problems(msg):
             out.append("recipes: l must be names")
     elif t == "msg":
         need("text", check=lambda v: isinstance(v, str))
+        # v032-snd-w2: a refusal's utility sound (cannot_build), optional.
+        if "s" in msg and not (isinstance(msg["s"], str) and msg["s"]):
+            out.append(f"msg: s is a utility sound's name: {msg!r}")
+        # v032-snd-w2b: rf = 1 a refusal beyond building and reach (needs s). (`r` is the reliable sequence number.)
+        if "rf" in msg and not (msg["rf"] == 1 and "s" in msg):
+            out.append(f"msg: rf is 1, with s: {msg!r}")
         # (Bridges before `rdone` named a finished research's technology here.)
         if "tech" in msg and not isinstance(msg["tech"], str):
             out.append(f"msg: a research notification's tech is its name: {msg!r}")
@@ -2580,6 +2967,16 @@ def problems(msg):
         l = msg.get("l")
         if not (isinstance(l, list) and len(l) == 100 and all(isinstance(v, str) for v in l)):
             out.append("qb: l must be 100 item names or \"\"")
+        for rec in msg.get("rec", []) if isinstance(msg.get("rec", []), list) else [None]:
+            # I3: library records on the quickbar, {i, src, path (mine) | ix (game, player), item, label, ic}.
+            if not (isinstance(rec, dict) and _int(rec.get("i")) and 1 <= rec["i"] <= 100
+                    and rec.get("item") in ("blueprint", "blueprint-book", "deconstruction-planner", "upgrade-planner")
+                    and isinstance(rec.get("label", ""), str)
+                    and ((rec.get("src") == "mine" and _list(rec.get("path")) and len(rec["path"]) >= 1 and all(_int(v) for v in rec["path"]))
+                         or (rec.get("src") in ("game", "player") and _int(rec.get("ix")) and rec["ix"] >= 1))
+                    and _list(rec.get("ic", []))
+                    and all(isinstance(c, list) and len(c) == 2 and all(isinstance(v, str) for v in c) for c in _items(rec.get("ic", [])))):
+                out.append(f"qb: rec must be [{{i, src, path | ix, item, label, ic}}, ...]: {rec!r}")
     elif t == "rdet":
         need("part", "parts")
         need("l", check=_list)
@@ -2609,11 +3006,45 @@ def problems(msg):
             out += tech_problems(rec)
     elif t == "eprops":
         need("l", check=_list)
+        # eprops-split: in parts (`part` 1..`parts`, the client joins the slices of `l`); a bridge before sends it whole.
+        if "part" in msg or "parts" in msg:
+            pa, ps = msg.get("part"), msg.get("parts")
+            if not (_int(pa) and _int(ps) and 1 <= pa <= ps):
+                out.append(f"eprops: part must be 1..parts: {pa!r} {ps!r}")
         for rec in _items(msg.get("l")):
             if not (isinstance(rec, list) and len(rec) in (4, 5) and _int(rec[0]) and all(_num(v) and v >= 0 for v in rec[1:4])):
                 out.append(f"eprops: entry must be [proto id, underground reach, wire reach, supply area, overlay?]: {rec!r}")
             elif len(rec) == 5:
                 out += [f"eprops: overlay of {rec[0]}: {p}" for p in eprops_overlay_problems(rec[4])]
+        # v032-open-sounds: UtilitySounds machine_gui_open/close (`ou`) and the entity-ghost's own (`og`),
+        # [open, close], 0 for one missing; optional (older bridges send neither).
+        for key in ("ou", "og"):
+            v = msg.get(key)
+            if v is not None and not (isinstance(v, list) and len(v) == 2 and all(e == 0 or _gui_sound(e) for e in v)):
+                out.append(f"eprops: {key} must be [open, close], each [prefix, volume x 100] or 0: {v!r}")
+        # v032-snd-w3, each optional: the entity-ghost's build sounds by size (`gb`), UtilityConstants' area
+        # thresholds (`ua` entities', `ba` a blueprint's, rising), tiles' [id, build small, medium, large, mined]
+        # (`tsd`), use-on-self capsules' eat sounds (`cu`).
+        gb = msg.get("gb")
+        if gb is not None and not (isinstance(gb, list) and len(gb) == 4 and all(e == 0 or _gui_sound(e) for e in gb)):
+            out.append(f"eprops: gb must be [small, medium, large, huge], each [prefix, volume x 100] or 0: {gb!r}")
+        for key, n in (("ua", 4), ("ba", 3)):
+            v = msg.get(key)
+            if v is not None and not (isinstance(v, list) and len(v) == n and all(_num(e) and e > 0 for e in v)
+                                      and all(v[i] < v[i + 1] for i in range(n - 1))):
+                out.append(f"eprops: {key} must be {n} rising area sizes: {v!r}")
+        tsd = msg.get("tsd")
+        if tsd is not None:
+            if not _list(tsd):
+                out.append(f"eprops: tsd must be a list: {tsd!r}")
+            for rec in _items(tsd):
+                if not (isinstance(rec, list) and len(rec) == 5 and _int(rec[0]) and rec[0] > 0
+                        and all(e == 0 or _gui_sound(e) for e in rec[1:]) and any(e != 0 for e in rec[1:])):
+                    out.append(f"eprops: tsd entry must be [tile id, small, medium, large, mined], each sound or 0: {rec!r}")
+        cu = msg.get("cu")
+        if cu is not None and not (isinstance(cu, dict) and all(isinstance(k, str) and _gui_sound(e) for k, e in cu.items())):
+            if not (isinstance(cu, list) and len(cu) == 0):  # an empty Lua table arrives as []
+                out.append(f"eprops: cu must be {{capsule: [prefix, volume x 100]}}: {cu!r}")
     elif t == "iuse":
         need("part", "parts")
         need("l", check=_list)
@@ -2654,6 +3085,9 @@ def problems(msg):
             if not (isinstance(rec, list) and len(rec) in (2, 3) and _int(rec[0]) and _int(rec[1]) and 0 <= rec[1] <= 3
                     and (len(rec) == 2 or (rec[1] > 0 and _fluid_connections(rec[2])))):
                 out.append(f"aiu: fa entry must be [unit, fluid mask 0-3, connections?]: {rec!r}")
+        for rec in _items(msg.get("spr", [])):
+            if not (isinstance(rec, list) and len(rec) == 2 and _int(rec[0]) and _splitter_prio(rec[1], True)):
+                out.append(f"aiu: spr entry must be [unit, two of l/n/r or \"\"]: {rec!r}")
     elif t == "clip":
         need("l", check=_list)
         for rec in _items(msg.get("l")):
@@ -2662,6 +3096,13 @@ def problems(msg):
                 out.append(f"clip: entry must be [proto id, x, y, direction, extra?]: {rec!r}")
     elif t == "ui_sfx":
         need("s", check=lambda v: isinstance(v, str) and v != "")
+    elif t == "vsnd":
+        # v032-snd-w3: a vehicle's sound the client plays from its prototype's (`s` "nf": its sound_no_fuel).
+        need("u", check=_int)
+        need("s", check=lambda v: v in ("nf",))
+    elif t == "rd":
+        # R4: remote driving locomotive unit (0 when stopped).
+        need("u", check=lambda v: _int(v) and v >= 0)
     elif t == "bp":
         need("q", "part", "parts", "i")
         need("s", check=lambda v: isinstance(v, str))
@@ -2687,7 +3128,11 @@ def problems(msg):
     elif t == "hist":
         need("h")
         need("what", check=lambda v: v in ("blueprint", "deconstruction", "cancel deconstruction", "upgrade", "cancel upgrade",
-                                           "settings", "rotation"))
+                                           "settings", "rotation", "wire", "wire removal", "tiles", "tile removal"))
+        if "n" in msg and not (_int(msg["n"]) and msg["n"] >= 0):
+            out.append(f"hist: n counts what the entry touched: {msg['n']!r}")
+        if "nm" in msg and not isinstance(msg["nm"], str):
+            out.append(f"hist: nm is the one name they all have: {msg['nm']!r}")
     elif t == "quals":
         need("l", check=_list)
         for rec in _items(msg.get("l")):
@@ -2709,6 +3154,27 @@ def problems(msg):
         if "g" in msg and not (_list(msg["g"]) and all(isinstance(g, list) and len(g) == 2 and all(isinstance(v, str) for v in g)
                                                         for g in _items(msg["g"]))):
             out.append(f"pidx: g must be [[group, order], ...]: {msg['g']!r}")
+    elif t == "phist":
+        need("part", "parts")
+        need("l", check=_list)
+        for rec in _items(msg.get("l")):
+            if not (isinstance(rec, list) and len(rec) == 4 and isinstance(rec[0], str) and rec[0]
+                    and _list(rec[1]) and all(isinstance(m, str) and m for m in _items(rec[1]))
+                    and rec[2] in ("item", "entity", "fluid", "recipe", "technology", "tile")
+                    and isinstance(rec[3], list) and rec[3] and all(isinstance(n, str) for n in rec[3])):
+                out.append(f"phist: entry must be [created, [changed, ...], kind, [names...]]: {rec!r}")
+            elif rec[0] == "base" and not _items(rec[1]):
+                out.append(f"phist: the base mod's own unchanged prototypes aren't listed: {rec!r}")
+    elif t == "plock":
+        need("part", "parts")
+        need("l", check=_list)
+        if msg.get("hide") not in (0, 1):
+            out.append(f"plock: hide must be 0 or 1: {msg.get('hide')!r}")
+        for rec in _items(msg.get("l")):
+            if not (isinstance(rec, list) and len(rec) == 2 and rec[0] in PEDIA_KINDS and isinstance(rec[1], str)):
+                out.append(f"plock: entry must be [kind, name]: {rec!r}")
+        if msg.get("hide") == 0 and _items(msg.get("l")):
+            out.append(f"plock: nothing is locked while unresearched things are shown: {msg!r}")
     elif t == "pedia":
         out += pedia_problems(msg)
     elif t == "gfx":

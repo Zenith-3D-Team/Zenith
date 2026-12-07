@@ -1,0 +1,25 @@
+Zenith patch 0006: no jitter-count error while a custom upscaler is being set or cleared.
+
+The server refuses an upscaler before the viewport is in the custom 3D scaling mode, so attaching one sets the
+mode first, and its buffers are configured once with no upscaler; detaching clears the upscaler while the mode
+may still be custom. Either way _configure_3d_render_buffers asked the empty RID for its jitter phase count and
+logged 'Parameter "viewport_upscaler" is null' (each NVIDIA DLSS / AMD FSR start and stop). It now counts no
+jitter until the upscaler is there. Zenith's own work, vendor-free, MIT like Godot.
+
+diff --git a/servers/rendering/renderer_viewport.cpp b/servers/rendering/renderer_viewport.cpp
+index 0ec8478..90f1ccb 100644
+--- a/servers/rendering/renderer_viewport.cpp
++++ b/servers/rendering/renderer_viewport.cpp
+@@ -269,7 +269,11 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
+ 
+ 			uint32_t jitter_phase_count = 0;
+ 			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_CUSTOM) {
+-				jitter_phase_count = RSG::viewport->viewport_upscaler_get_jitter_phase_count(p_viewport->scaling_3d_custom_upscaler);
++				// The custom mode is set before its upscaler (the server refuses an upscaler without it) and an upscaler
++				// may be cleared before the mode leaves it: no upscaler yet, no jitter (instead of an error).
++				if (p_viewport->scaling_3d_custom_upscaler.is_valid()) {
++					jitter_phase_count = RSG::viewport->viewport_upscaler_get_jitter_phase_count(p_viewport->scaling_3d_custom_upscaler);
++				}
+ 			} else if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
+ 				// Implementation has been copied from ffxFsr2GetJitterPhaseCount.
+ 				// Also used for MetalFX Temporal scaling.

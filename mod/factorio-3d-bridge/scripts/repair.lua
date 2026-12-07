@@ -149,7 +149,7 @@ function M.cmd(cmd)
   end
   if not puppet.can_reach(c, e) then
     s.repair = nil
-    return puppet.message("Out of reach")
+    return puppet.refuse("Out of reach")
   end
   local okm, modifier = pcall(function() return e.prototype.repair_speed_modifier end)
   modifier = okm and tonumber(modifier) or 1

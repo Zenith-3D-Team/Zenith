@@ -126,7 +126,7 @@ var _bulbs: MultiMeshInstance3D
 var _spots := PackedVector3Array()
 var _tints := PackedColorArray()
 var _real_weights := PackedFloat32Array()
-var _height_cache := {}  # Vector2 -> float
+var _height_cache := {}  # Vector2 -> Vector3(height, GroundHeight.version_at() and version() it was read at)
 var _height_ver := -1
 var _bulb_buf := PackedFloat32Array()
 var _timer := 0.0
@@ -562,13 +562,15 @@ func _process(delta: float) -> void:
 	_lit = mini(total, max_bulbs)
 	var mm := _bulbs.multimesh
 	var hills := GroundHeight.version()
-	if hills != _height_ver or _height_cache.size() > 16384:
+	var region_ver := GroundHeight.version_blocks
+	if (hills != _height_ver and not region_ver) or _height_cache.size() > 16384:
 		_height_cache.clear()
-		_height_ver = hills
+	_height_ver = hills
 	# The glow and the light are placed here, on the CPU, so the hills' lift (done in the shaders for
 	# the lamp's model and the ground) is added here, once: at the flat height they sat inside the
 	# raised ground, every lamp on a hill dark at night (J19). Heights read again each refresh when
-	# GroundHeight.version() changes (0 at once while the ground is flat).
+	# GroundHeight.version() changes (0 at once while the ground is flat), and then only where
+	# GroundHeight.version_at() under the lamp moved (--ground-version=field: every lamp, as before).
 	_spots.resize(_lit)
 	_tints.resize(_lit)
 	_real_weights.resize(_lit)
@@ -582,10 +584,18 @@ func _process(delta: float) -> void:
 		var max_v := Vector3(-INF, -INF, -INF)
 		for i in _lit:
 			var pos := lit[i]
-			var gh: float = _height_cache.get(pos, NAN)
+			var gh := NAN
+			var hc: Variant = _height_cache.get(pos)
+			if hc != null:
+				var e: Vector3 = hc
+				if int(e.z) == hills:
+					gh = e.x
+				elif GroundHeight.version_at(pos.x, pos.y) == int(e.y):
+					gh = e.x
+					_height_cache[pos] = Vector3(e.x, e.y, hills)
 			if is_nan(gh):
 				gh = GroundHeight.at(pos.x, pos.y)
-				_height_cache[pos] = gh
+				_height_cache[pos] = Vector3(gh, GroundHeight.version_at(pos.x, pos.y), hills)
 			var wpos := Vector3(pos.x, GLASS_HEIGHT + gh, pos.y)
 			_spots[i] = wpos
 			var tint: Color = glow_tint(colored[pos]) if colored.has(pos) else Color.WHITE

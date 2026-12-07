@@ -46,6 +46,11 @@ static var _sharp_until := 0
 static var shader_time := 0.0
 static var _rollover := -1.0
 static var _time_frame := -1  # the process frame shader_time last stepped on (once a frame)
+## --belt-surface-clock=wall: drive belt surface scroll with wall-clock shader_time instead of drawn belt ticks.
+static var surface_clock_wall := false
+## The shaders' belt surface clock (f3d_belt_surface_time), stepped by drawn belt ticks while connected.
+static var belt_surface_time := 0.0
+static var _belt_clock_frame := -10
 
 
 ## Tiles a belt of `speed` tiles a second is smeared over in a frame of `dt` seconds, as the shader
@@ -71,6 +76,18 @@ static func sharp_now() -> bool:
 	return _off == 1 or Engine.get_process_frames() < _sharp_until or Settings.taa_on() or (Settings.fsr2_active() and not Settings.belt_reactive_mask_active())
 
 
+## Advances the belt surface scroll clock (`f3d_belt_surface_time`) by `tick_delta / 60.0` seconds
+## so belt slats and chevrons travel at the exact drawn item rate.
+static func set_belt_tick_step(tick_delta: float) -> void:
+	if _rollover < 0.0:
+		_rollover = maxf(float(ProjectSettings.get_setting("rendering/limits/time/time_rollover_secs", 3600.0)), 1.0)
+	_belt_clock_frame = Engine.get_process_frames()
+	if surface_clock_wall:
+		return
+	belt_surface_time = fmod(belt_surface_time + maxf(tick_delta, 0.0) / 60.0, _rollover)
+	RenderingServer.global_shader_parameter_set(&"f3d_belt_surface_time", belt_surface_time)
+
+
 ## This frame's length for the shaders (`delta`: under --fixed-fps it is 1/fps, as TIME's step).
 static func frame(delta: float) -> void:
 	var capped := clampf(delta, 0.0, MAX_DT)
@@ -85,3 +102,9 @@ static func frame(delta: float) -> void:
 	_time_frame = f
 	shader_time = fmod(shader_time + maxf(delta, 0.0), _rollover)
 	RenderingServer.global_shader_parameter_set(&"f3d_time", shader_time)
+	if surface_clock_wall:
+		belt_surface_time = shader_time
+		RenderingServer.global_shader_parameter_set(&"f3d_belt_surface_time", belt_surface_time)
+	elif f - _belt_clock_frame > 2:
+		belt_surface_time = fmod(belt_surface_time + maxf(delta, 0.0), _rollover)
+		RenderingServer.global_shader_parameter_set(&"f3d_belt_surface_time", belt_surface_time)

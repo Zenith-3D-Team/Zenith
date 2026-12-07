@@ -50,6 +50,25 @@ def main_checkout(repo: pathlib.Path) -> pathlib.Path:
     return repo
 
 
+def local_path_strings(repo: pathlib.Path) -> list[str]:
+    """This machine's own paths, found at run time (never written in a file): the main checkout and the user's
+    home folder, each with backslashes and with forward slashes. For a binary built here (the belt DLL), whose
+    compiler may have kept a source or cache path: --local-paths."""
+    out: list[str] = []
+    for base in (main_checkout(repo), pathlib.Path.home()):
+        try:
+            s = str(base.resolve())
+        except OSError:
+            continue
+        if len(s) < 4:  # a drive root says nothing about the owner
+            continue
+        bs, fs = s.replace("/", chr(92)), s.replace(chr(92), "/")
+        for v in (bs, fs):
+            if v not in out:
+                out.append(v)
+    return out
+
+
 def _load_lines(path: pathlib.Path | None) -> list[str]:
     if path is None or not path.is_file():
         return []
@@ -88,10 +107,10 @@ def _scan_bytes(data: bytes, location: str, forbidden: list[tuple[str, bytes, by
 # is allowed only in a Windows x86_64 zip whose BUILD.json says its "vendor" includes nvidia
 # (package.py --ship-nvidia) AND when the scan itself is told yes (--allow-nvidia; package.py passes its
 # own --ship-nvidia): a zip's own word is never enough on its own. Then only Zenith's own Streamline build: exactly VENDOR_NVIDIA_FILES, all
-# four. NVIDIA's own nvngx_dlss.dll (the player's download) and anything else there always fail.
+# five (Streamline's MIT license.txt with them). NVIDIA's own nvngx_dlss.dll (the player's download) and anything else there always fail.
 VENDOR_AMD_DLLS = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll")
 VENDOR_AMD_LICENSE = "license.md"
-VENDOR_NVIDIA_FILES = ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt")
+VENDOR_NVIDIA_FILES = ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt", "license.txt")
 _WINDOWS_ZIP_RE = re.compile(r"-windows\.zip$", re.IGNORECASE)
 
 
@@ -185,10 +204,12 @@ def scan_target(
     strings_file: pathlib.Path | None = None,
     private_paths_file: pathlib.Path | None = None,
     allow_nvidia: bool = False,
+    extra_strings: list[str] | None = None,
 ) -> list[str]:
-    """Scan a directory or .zip archive and return a list of leak hit descriptions. allow_nvidia: the
-    scan's own yes (--allow-nvidia) to Zenith's Streamline build in a zip whose BUILD.json ships it."""
-    raw_strings = _load_lines(strings_file)
+    """Scan a directory, .zip archive or single file (a .pck, a DLL) and return a list of leak hit descriptions.
+    allow_nvidia: the scan's own yes (--allow-nvidia) to Zenith's Streamline build in a zip whose BUILD.json
+    ships it. extra_strings: more forbidden strings (--local-paths' machine paths), in both encodings too."""
+    raw_strings = _load_lines(strings_file) + list(extra_strings or [])
     forbidden = [(s, s.encode("utf-8"), s.encode("utf-16-le")) for s in raw_strings]
     private_prefixes = [p.replace("\\", "/").removeprefix("./") for p in _load_lines(private_paths_file)]
 
@@ -245,6 +266,12 @@ def main(argv: list[str] | None = None) -> int:
         help="let Zenith's Streamline build (vendor/nvidia/) through in a Windows zip whose BUILD.json ships it "
              "(package.py --ship-nvidia); without it any NVIDIA file is a hit, whatever the zip says",
     )
+    parser.add_argument(
+        "--local-paths",
+        action="store_true",
+        help="also forbid this machine's main checkout and home folder paths (found at run time): for a binary "
+             "built here, e.g. client/native/bin/*.dll after build.bat",
+    )
     args = parser.parse_args(argv)
 
     strings_path: pathlib.Path | None
@@ -267,7 +294,8 @@ def main(argv: list[str] | None = None) -> int:
 
     target = pathlib.Path(args.target)
     try:
-        hits = scan_target(target, strings_path, private_path, args.allow_nvidia)
+        extra = local_path_strings(repo_root) if args.local_paths else []
+        hits = scan_target(target, strings_path, private_path, args.allow_nvidia, extra)
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

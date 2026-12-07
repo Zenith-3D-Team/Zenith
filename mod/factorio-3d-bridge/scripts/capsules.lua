@@ -20,7 +20,7 @@ function M.throw(cmd)
   local item = prototypes.item[item_name]
   local ok, action = pcall(function() return item and item.capsule_action end)
   if not ok or not action then
-    return puppet.message("Can't use " .. item_name)
+    return puppet.refuse_any("Can't use " .. item_name)
   end
   local x, y = tonumber(cmd.x), tonumber(cmd.y)
   if not x or not y then
@@ -33,7 +33,7 @@ function M.throw(cmd)
     local range = action.attack_parameters and action.attack_parameters.range or 0
     local dx, dy = target.x - c.position.x, target.y - c.position.y
     if range > 0 and math.sqrt(dx * dx + dy * dy) > range + RANGE_SLACK then
-      return puppet.message("Out of range")
+      return puppet.refuse_any("Out of range")
     end
   end
   if action.type == "artillery-remote" then
@@ -43,7 +43,7 @@ function M.throw(cmd)
       force = c.force, movement = { 0, 0 }, height = 0, vertical_speed = 0, frame_speed = 0 })
     if not made or not flare then
       log("[factorio-3d-bridge] artillery flare: " .. tostring(flare))
-      puppet.message("Can't use " .. item_name)
+      puppet.refuse_any("Can't use " .. item_name)
     end
     return
   end
@@ -56,7 +56,7 @@ function M.throw(cmd)
     scratch.destroy()
     if not used then
       log("[factorio-3d-bridge] use_capsule: " .. tostring(err))
-      puppet.message("Can't use " .. item_name)
+      puppet.refuse_any("Can't use " .. item_name)
     end
     return
   end
@@ -66,19 +66,19 @@ function M.throw(cmd)
   local stack = puppet.held_stack(inventory, cmd.hs, item_name, puppet.held_quality(inventory, cmd.hs, item_name))
   stack = stack or (inventory and inventory.find_item_stack(item_name))
   if not stack then
-    return puppet.message("You have no " .. item_name)
+    return puppet.refuse_any("You have no " .. item_name)
   end
   if action.type == "destroy-cliffs" then
     -- Cliff explosives need a cliff in their radius, like the game's "no cliff there".
     local r = action.radius or 1.5
     if c.surface.count_entities_filtered({ type = "cliff", position = target, radius = r + 1, limit = 1 }) == 0 then
-      return puppet.message("No cliff there")
+      return puppet.refuse_any("No cliff there")
     end
   end
   local used, err = pcall(stack.use_capsule, c, target)
   if not used then
     log("[factorio-3d-bridge] use_capsule: " .. tostring(err))
-    puppet.message("Can't use " .. item_name)
+    puppet.refuse_any("Can't use " .. item_name)
   end
 end
 

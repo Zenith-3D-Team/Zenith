@@ -243,7 +243,15 @@ fixture_msgs = [
             929, 5, 256, 8, 1, 2, 3, 4, 5, 6, 13, -2400000001],
      "sl": [2400000001, 6, 2, 501, 3, 64, 1, 502, 3, 128, 4, 929, 6, 0], "ew": [929, 6, 501, 64], "sh": [930, 6],
      "pc": [929, 6, 1, 64, 64], "pu": [929, 501, 501], "dl": [931, 2400000008], "of": [116, 1],
-     "qu": [501, "rare", 502, "epic"], "sx": [116, 0, 7, 501, 0, 502, 0, 116, 0, 7, 2 ** 33 + 1, 0, 502, 0]},
+     "qu": [501, "rare", 502, "epic"], "sx": [116, 0, 7, 501, 0, 502, 0, 116, 0, 7, 2 ** 33 + 1, 0, 502, 0,
+           116, 1, 7, -1, 5, 503, 0],  # (the last a packed row: out0 -1, since 5)
+     # (Wire version 7: the sources' schedule after an empty lg; a source id past 32 bits.)
+     "ss": [929, 1, 929, 120, 3, 1, 139810, 1398, 6, 2, 0], "sv": [929, 2, 128, 1, 1, 120, 503, 120, 0, 1398, 6, 139810],
+     "sb": [929, 2, 2 ** 36 + 6, 1],
+     # (Wire version 8: a lane group's summaries after sb's, a light one (count < 0) and a full one.)
+     "gs": [929, 6, -3, 501, 64, 2147483000, 2400000001, 6, 2, 501, 64, 77],
+     # (Wire version 8: whole group reads after gs's, a lane a record, an empty lane last.)
+     "gr": [929, 6, 2, 0, 929, 1, 501, 3, 64, 1, 929, 6, 2, 1, 2400000001, 0]},
     {"t": "bs", "k": 7, "part": 2, "parts": 2, "p": 6, "w": 0, "fx": -5120, "fy": 2688, "fr": 160, "dl": [16]},
     {"t": "bfar", "k": 7, "cx": -3, "cy": 2, "l": [-768, 512, 4, 12, 0, -512, 512, 4, 12, 13], "c": [4, 0, 2, 1], "h": [2, 1, 1, 1]},
     {"t": "bfar", "k": 7, "cx": 5, "cy": 5, "l": [], "c": []},
@@ -306,9 +314,9 @@ for _ in range(4):
 check(binary.raw and all(d[:1] == bytes((protocol.WIRE_MAGIC,)) for d in binary.raw), "on again: binary frames again")
 
 # A hello asking for a wire version past this bridge's gets the bridge's; junk gets JSON.
-binary.send({**HELLO, "w": 1, "bin": 7})
+binary.send({**HELLO, "w": 1, "bin": protocol.WIRE_VERSION + 1})
 binary.tick()
-check(binary.g.storage.f3d.client.bin == protocol.WIRE_VERSION, "bin 7 is answered with the bridge's version")
+check(binary.g.storage.f3d.client.bin == protocol.WIRE_VERSION, "a bin past the bridge's is answered with the bridge's version")
 for junk in ("x", -1, 0, None, [1]):
     binary.send({**HELLO, "w": 1, "bin": junk})
     binary.tick()

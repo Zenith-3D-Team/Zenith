@@ -1014,7 +1014,7 @@ func _pbr_light() -> void:
 		await _pbr_light_cinematic()
 
 
-## cinematic-pbr-flat: the same measures under the Cinematic shaders add-on's look (addons-src), its noon sun from the
+## cinematic-pbr-flat: the same measures under the Cinematic shaders add-on's look (its clone, AddonSources), its noon sun from the
 ## north-west (0.5.1) and, "before", high behind the view (sun_side off), at `--pbr-light-daytime=<d>` (default 0,
 ## noon). Its clouds and grain are off for the measure (they move about the picture); the rest as it draws.
 ## Checked: the matte sphere's lit-to-shaded ratio under it at least PBR_LIGHT_CINEMATIC, and above before's.
@@ -1024,7 +1024,10 @@ const PBR_LIGHT_CINEMATIC := 2.5
 
 
 func _pbr_light_cinematic() -> void:
-	var src := ProjectSettings.globalize_path("res://").path_join("../addons-src/cinematic-shaders").simplify_path()
+	var src: String = AddonSources.find("cinematic-shaders")
+	if src == "":
+		check(not AddonSources.required(), AddonSources.skip_note("cinematic-shaders"))
+		return
 	var holder := Node.new()
 	add_child(holder)
 	var look_before = Settings.get_value("graphics", "look")
@@ -1034,7 +1037,7 @@ func _pbr_light_cinematic() -> void:
 	host.autoload = false
 	host.main = holder
 	holder.add_child(host)
-	host.load_all([[src.get_base_dir(), "test"]])
+	host.load_all([[src, "test"]])
 	await get_tree().process_frame
 	var node: Node = host.find("cinematic-shaders").get("node")
 	if node == null:
@@ -1147,7 +1150,7 @@ func _pbr_light_under(look_id: String, tag: String, daytime := 0.0) -> Dictionar
 	return ratios
 
 
-## lighting-fixes (steps 4, 1, 2), in a window only: under the Factorio look and Cinematic (the add-on, from addons-src;
+## lighting-fixes (steps 4, 1, 2), in a window only: under the Factorio look and Cinematic (the add-on, from its clone;
 ## its clouds and grain off), "before" (0.2.2: --light-env=shader, its ambient, the roughness floor on "pbr" packs, the
 ## sun's highlight 0.25 / 0.6) and "after" (the lighting environment in the sky's cubemap, the look's lit ambient, the
 ## packs' own roughness, the highlight 0.5 / 1.0), at noon: flat ground's lit-to-shadow ratio (a box casting only its
@@ -1173,27 +1176,29 @@ func _light_env_window() -> void:
 		DirAccess.make_dir_recursive_absolute(shots)
 	var dir := _pbr_arg("light-env-models")
 	var looks_to := [["factorio", "factorio"]]
-	var src := ProjectSettings.globalize_path("res://").path_join("../addons-src/cinematic-shaders").simplify_path()
+	var src: String = AddonSources.find("cinematic-shaders")
+	if src == "":
+		print(AddonSources.skip_note("cinematic-shaders"))
 	var holder := Node.new()
 	add_child(holder)
 	var host: Node = null
 	var cin: Node = null
 	var on_before = Settings.get_value("addons", "cinematic-shaders")
 	var look_before = Settings.get_value("graphics", "look")
-	if DirAccess.dir_exists_absolute(src):
+	if src != "":
 		Settings.set_value("addons", "cinematic-shaders", true)
 		host = AddonHostScript.new()
 		host.autoload = false
 		host.main = holder
 		holder.add_child(host)
-		host.load_all([[src.get_base_dir(), "test"]])
+		host.load_all([[src, "test"]])
 		await get_tree().process_frame
 		cin = host.find("cinematic-shaders").get("node")
 	if cin != null:
 		cin.api.settings.set_value("clouds", 0.0, false)
 		cin.api.settings.set_value("grain", 0.0, false)
 		looks_to.append([str(cin.LOOK), "cinematic"])
-	else:
+	elif src != "" or AddonSources.required():
 		check(false, "light env: the Cinematic add-on starts from " + src)
 	for lt: Array in looks_to:
 		await _light_env_look(str(lt[0]), str(lt[1]), dir, shots)

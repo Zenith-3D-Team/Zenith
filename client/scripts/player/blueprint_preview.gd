@@ -54,6 +54,7 @@ const NATURE := {"tree": true, "simple-entity": true}
 ## The machines a flip mirrors (Factorio's `mirror`), and the rails that mirror into other pieces of
 ## the same rail (planners.lua MIRROR_TYPES, RAIL_MIRROR: the mod's mirrored copy).
 const MIRROR_TYPES := {"assembling-machine": true, "furnace": true}
+const TURRET_TYPES := preload("res://scripts/player/turret_ranges.gd").TURRET_TYPES
 const RAIL_MIRROR_8 := {"straight-rail": 16, "elevated-straight-rail": 16, "half-diagonal-rail": 18,
 	"elevated-half-diagonal-rail": 18}
 const RAIL_MIRROR_16 := {"curved-rail-a": 18, "elevated-curved-rail-a": 18, "curved-rail-b": 18, "elevated-curved-rail-b": 18}
@@ -85,6 +86,10 @@ var _mirror := false
 var _stage := 0
 var _i := 0
 var _place: Array = []  # per entry: [proto, local Vector2, dir, flipped, extra from the blueprint] or null
+## B2: its turrets, [[proto id, local Vector2, dir], ...], as laid out (turret_ranges.gd draws their ranges);
+## turret_version changes with them.
+var turret_spots: Array = []
+var turret_version := 0
 var _extra: Array = []  # per entry: the model's extra (belt shape, pipe and wall joins, underground end)
 var _belt_ends: Array = []  # per entry: belt_ends bitmask
 var _belt_at := {}  # doubled local tile -> entry index (belts and undergrounds)
@@ -232,6 +237,8 @@ func _begin(key: Variant, entries: Array, tiles: Array, turn: int, mirror: bool)
 	_stage = 1
 	_i = 0
 	_place = []
+	turret_spots = []
+	turret_version += 1
 	_extra = []
 	_belt_ends = []
 	_belt_at.clear()
@@ -311,6 +318,8 @@ func _step_place() -> void:
 		dir = posmod(dir + _turn * 4, 16)
 		var x = e.get("x")
 		_place.append([proto, at, dir, flipped, x if x is Dictionary else {}])
+		if TURRET_TYPES.has(proto.type):
+			turret_spots.append([proto.id, at, dir])
 		var k := Vector2i(roundi(at.x * 2.0), roundi(at.y * 2.0))
 		if BELTS.has(proto.type):
 			_belt_at[k] = _i

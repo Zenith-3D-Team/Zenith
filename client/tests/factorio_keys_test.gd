@@ -25,7 +25,8 @@ const DEFAULTS_21 := ["; toggle-map=TAB", "; toggle-map-alternative=M", "; next-
 	"; undo=CONTROL + Z", "; redo=CONTROL + Y", "; redo-alternative=CONTROL + SHIFT + Z", "; drop-cursor=Z",
 	"; increase-ui-scale=CONTROL + KP_PLUS", "; decrease-ui-scale=CONTROL + KP_MINUS", "; reset-ui-scale=CONTROL + KP_0",
 	"; larger-terrain-building-area=KP_PLUS", "; smaller-terrain-building-area=KP_MINUS", "; copy=CONTROL + C",
-	"; give-copper-wire=ALT + C", "; pick-items=F", "; toggle-personal-roboport=ALT + F", "; focus-search=CONTROL + F"]
+	"; give-copper-wire=ALT + C", "; pick-items=F", "; toggle-personal-roboport=ALT + F", "; focus-search=CONTROL + F",
+	"; connect-train=J", "; disconnect-train=K"]
 
 var _fails := 0
 var _dir := ""
@@ -87,7 +88,7 @@ func _report() -> void:
 	var text := "\n".join(_config(["toggle-driving=TAB", "move-up=UP", "move-up-alternative=KP_8", "rotate-alternative=SHIFT + ALT + T",
 		"next-weapon=", "pipette=mouse-button-3", "shoot-selected=CONTROL + mouse-button-1",
 		"larger-terrain-building-area-alternative=SHIFT + ALT + mouse-wheel-up", "move-up-controller=controller-dpup",
-		"connect-train=CONTROL + J", "copy=CONTROL + SHIFT + C", "toggle-console=GRAVE"]))
+		"zoom-out=CONTROL + J", "copy=CONTROL + SHIFT + C", "toggle-console=GRAVE"]))
 	var r: Dictionary = FactorioKeys.report(text)
 	var keys: Dictionary = r["keys"]
 	_check(keys == {"enter_vehicle": [KEY_TAB, -1], "move_up": [KEY_UP, KEY_KP_8], "rotate": [-1, KEY_T | KEY_MASK_SHIFT | KEY_MASK_ALT],
@@ -104,7 +105,7 @@ func _report() -> void:
 		why[str(s[0])] = str(s[2])
 	_check(why.size() == 5 and why["pipette"].contains("mouse button") and why["shoot-selected"].contains("mouse button")
 		and why["larger-terrain-building-area-alternative"].contains("wheel") and why["move-up-controller"].contains("controller")
-		and why["connect-train"].contains("no key"), "skipped lists mouse buttons, the wheel, controller lines and controls Zenith hasn't: %s" % [why])
+		and why["zoom-out"].contains("no key"), "skipped lists mouse buttons, the wheel, controller lines and controls Zenith hasn't: %s" % [why])
 	_check(FactorioKeys.report("")["keys"].is_empty() and FactorioKeys.report("[controls]\n; move-up=W\n")["copied"].is_empty(),
 		"no file: nothing; only defaults: nothing copied")
 	var only: Dictionary = FactorioKeys.report("[controls]\r\n; move-up=W\r\n; move-up-alternative=\r\n; pipette=mouse-button-3\r\n;comment\r\n")
@@ -258,6 +259,11 @@ func _clashes() -> void:
 		and Settings.keys_for("shoot_cursor")[0] == (KEY_SPACE | KEY_MASK_SHIFT) and Settings.factorio_keys_changed == 0,
 		"with only Factorio's default lines, Zenith answers 2.1's keys: %s %s" % [Settings.keys_for("toggle_rail_layer"), Settings.keys_for("enter_vehicle")])
 	_check(_all_clashes().is_empty(), "with 2.1's default lines no binding clashes: %s" % [_all_clashes()])
+	# T1: connect-train (J) and disconnect-train (K, shared with Zenith's kill statistics: K in a train uncouples).
+	_check(FactorioKeys.ACTIONS.get("connect-train") == "connect_train" and FactorioKeys.ACTIONS.get("disconnect-train") == "disconnect_train"
+		and Settings.keys_for("connect_train")[0] == KEY_J and Settings.keys_for("disconnect_train")[0] == KEY_K
+		and Controls.shared("kill_statistics", "disconnect_train") and ControlsInfo.name_of("connect_train") == "Connect train",
+		"T1: Factorio's connect-train / disconnect-train are Zenith's J and K: %s %s" % [Settings.keys_for("connect_train"), Settings.keys_for("disconnect_train")])
 	# Each press against every action that could answer it: [key, the action it fires, the ones it mustn't].
 	var presses := [
 		[KEY_SPACE | KEY_MASK_SHIFT, "shoot_cursor", ["shoot_enemies"]], [KEY_SPACE, "shoot_enemies", ["shoot_cursor"]],
@@ -428,14 +434,14 @@ const PLAYER_SET := ["move-up=E", "move-down=D", "move-left=S", "move-right=F", 
 	"pipette=mouse-button-3", "pipette-alternative=Q", "drop-cursor=V", "toggle-driving=RETURN",
 	"shoot-selected=CONTROL + mouse-button-1", "next-weapon=TAB", "toggle-console=GRAVE", "quick-bar-button-1-alternative=KP_1",
 	"quick-bar-button-2-alternative=KP_2", "quick-bar-button-3-alternative=KP_3",
-	"larger-terrain-building-area=SHIFT + ALT + mouse-wheel-up", "redo=CONTROL + SHIFT + Z", "connect-train=CONTROL + J",
+	"larger-terrain-building-area=SHIFT + ALT + mouse-wheel-up", "redo=CONTROL + SHIFT + Z", "zoom-out=CONTROL + J",
 	"zoom-in-alternative=KP_PLUS", "production-statistics=F11", "clear-cursor=CAPSLOCK", "copy=CONTROL + SHIFT + C",
 	"open-factoriopedia=F4", "cycle-quality-up=PAGEUP", "cycle-quality-down=PAGEDOWN", "move-up-controller=controller-dpup",
 	"toggle-personal-roboport=CONTROL + F12", "flip-horizontal=AC_BACK", "give-blueprint=CONTROL + SHIFT + ALT + K",
 	"logistic-networks="]
 ## The set lines above Zenith can't follow, and why (a word of factorio_keys.gd's reason).
 const PLAYER_SKIPPED := {"pipette": "mouse button", "shoot-selected": "mouse button", "larger-terrain-building-area": "wheel",
-	"connect-train": "no key", "zoom-in-alternative": "no key", "move-up-controller": "controller", "flip-horizontal": "doesn't know"}
+	"zoom-out": "no key", "zoom-in-alternative": "no key", "move-up-controller": "controller", "flip-horizontal": "doesn't know"}
 
 ## settings.cfg exactly as Zenith 0.2.1's own code (release 833f2cf4's settings.gd) wrote it for a player with
 ## the config.ini above who then changed, in Zenith's Settings > Controls: Enter/leave vehicle's key to G,
@@ -589,7 +595,7 @@ func _player() -> void:
 		and text.contains("  %s: Control + Left-click (a mouse button" % name_of.call("shoot_cursor"))
 		and text.contains("  %s: Shift + Alt + Mouse wheel up (the mouse wheel" % name_of.call("larger_tile_area"))
 		and text.contains("  %s (controller): controller-dpup" % name_of.call("move_up"))
-		and text.contains("  connect-train: Control + J (Zenith has no key") and text.contains("  %s: AC_BACK (a key Zenith" % name_of.call("flip_horizontal"))
+		and text.contains("  zoom-out: Control + J (Zenith has no key") and text.contains("  %s: AC_BACK (a key Zenith" % name_of.call("flip_horizontal"))
 		and text.contains("  %s: `\n" % name_of.call("toggle_console")) and text.contains("  %s: Control + Shift + C\n" % name_of.call("copy"))
 		and text.contains("  %s: Caps Lock\n" % name_of.call("clear_cursor")) and text.contains("  %s (alternative): Numpad 1\n" % name_of.call("quickbar_1"))
 		and not text.contains("QuoteLeft") and not text.contains("Kp ") and text.contains("put back to Factorio's: 4")

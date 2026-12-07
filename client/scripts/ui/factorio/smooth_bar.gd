@@ -4,7 +4,9 @@ extends RefCounted
 ## update). A crafter's report says how fast it goes (`ps`), so its bar runs on from where the craft
 ## stood at the game's measured tick rate and is checked against the bridge once a craft, not pulled
 ## to every report; a bar without a rate (fuel, mining) learns it from the reports and eases to them.
-## machine_screen.gd and entity_info.gd keep one per bar and call advance() every frame.
+## machine_screen.gd and entity_info.gd keep one per bar and call advance() every frame (only while
+## their window is open: a closed window costs nothing). `--smooth-bars=old` keeps the machine
+## window's bonus, research and lab pack bars as before (set on each rebuild); see machine_screen.gd.
 
 ## Further than this from what is drawn, a report is another state (a new recipe, refuelled): jump.
 const SNAP := 0.25
@@ -17,6 +19,12 @@ var value := -1.0
 var wraps := false
 ## With no report for this long the game is paused or gone, and the bar waits.
 var wait_ms := 1500
+## A bar that only fills (a lab's research): its rate is learnt from rising reports, it stops at 1.
+var rises := false
+## Tests: the clock (ms) and the game tick every bar uses instead of the engine's and the bridge's
+## (-1: theirs).
+static var clock_ms := -1
+static var tick_now := -1
 
 var _rate := 0.0  # what is drawn a real second, signed
 var _learnt := 0.0  # the rate the reports show, for bars without a given one
@@ -31,9 +39,18 @@ var _was_running := false
 var _ticks_per_s := 60.0
 
 
-func _init(cycle := false, wait := 1500) -> void:
+func _init(cycle := false, wait := 1500, fills := false) -> void:
 	wraps = cycle
 	wait_ms = wait
+	rises = fills
+
+
+func _now() -> int:
+	return clock_ms if clock_ms >= 0 else Time.get_ticks_msec()
+
+
+func _tick() -> int:
+	return tick_now if tick_now >= 0 else int(Bridge.server_tick)
 
 
 ## A report: `v` 0..1, `per_second` how much one second of game time at 60 UPS makes (below 0: not
@@ -41,8 +58,8 @@ func _init(cycle := false, wait := 1500) -> void:
 ## ingredients, output full): the bar then shows what the bridge says and waits.
 func report(v: float, per_second := -1.0, running := true) -> void:
 	v = clampf(v, 0.0, 1.0)
-	var now := Time.get_ticks_msec()
-	var tick: int = Bridge.server_tick
+	var now := _now()
+	var tick := _tick()
 	var dt := float(now - _last_ms) / 1000.0
 	var recent := _last >= 0.0 and dt > 0.05 and dt * 1000.0 < float(wait_ms)
 	if recent and tick > _last_tick:
@@ -51,7 +68,7 @@ func report(v: float, per_second := -1.0, running := true) -> void:
 		var d := v - _last
 		if wraps:
 			d -= floorf(d)  # came round: under one cycle a report
-		if wraps or d <= 0.02:  # fuel going up is the next item, not a rate
+		if wraps or (rises and d >= 0.0) or (not rises and d <= 0.02):  # fuel going up is the next item, not a rate
 			_learnt = lerpf(_learnt, d / dt, 0.5) if _learnt_any else d / dt
 			_learnt_any = true
 	_given = per_second >= 0.0
@@ -86,7 +103,7 @@ func report(v: float, per_second := -1.0, running := true) -> void:
 func advance(delta: float) -> float:
 	if value < 0.0:
 		return value
-	if Time.get_ticks_msec() - _last_ms < wait_ms:
+	if _now() - _last_ms < wait_ms:
 		value += _rate * delta
 	var take := _gap * (1.0 - exp(-delta * EASE))
 	value += take

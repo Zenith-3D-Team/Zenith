@@ -1,0 +1,152 @@
+{
+  "name": "average-nobuild",
+  "about": "The average profile without building: no build activity, no build or copy_paste actions (its weight goes to walking and standing in proportion). For runs on a scene that must stay as built (tools/bench/sched_load.py: a player building and mining on the belt truth track's belts takes its drills' belts apart). Everything else is average.json's.",
+  "sources": {
+    "hello_every_s": "client/scripts/net/bridge.gd: a hello every second (docs/PROTOCOL.md Session 1)",
+    "hello": "client/scripts/net/bridge.gd's hello with the client's defaults: z, b, bs, dq, lv, dc (decoratives on), mg 0 (mods' windows off), rb and rci (robot simulation on), no ie (inserter events off); the shipped client also asks for bin (binary frames, --binary here) and lod (Distant Horizon, whose lod_sub requests are not simulated)",
+    "view_radius": "client/scripts/menu/settings.gd: graphics view_radius 4 chunks (the default preset)",
+    "sub_refresh_s": "client/scripts/world/world.gd SUBSCRIBE_REFRESH 5.0; a new square whenever the focus chunk changes",
+    "focus": "world.gd FOCUS_INTERVAL 0.25 s, sent when moved a tile; focus_radius 96 tiles; ir 48 at the default zoom (rel-031-arms)",
+    "minimap": "client/scripts/ui/factorio/minimap.gd REFRESH 4.0 s at 2 tiles a pixel (MapCache.RESOLUTIONS[0])",
+    "walk": "client/scripts/player/player_input.gd REPEAT 0.15 s with the angle `a`; the character's 8.9 tiles/s is Factorio's 0.15 tiles a tick",
+    "hinfo": "client/scripts/ui/factorio/ui_model.gd ask_hover_info: at once for a new entity (one in flight, 120 ms), once a second while it stays",
+    "map": "client/scripts/ui/factorio/map_view.gd REFRESH 6.0 s, map_cache.gd blocks of at most 32x32 chunks, next after the last arrives or QUIET 1.5 s",
+    "mine": "docs/PROTOCOL.md mine: repeated every 0.15 s while held",
+    "pick": "docs/PROTOCOL.md pick: on hover over the map (ui_model.gd's pick request)",
+    "shares": "how long a player spends at each activity is a guess of ordinary play, not measured (no recorded client traffic in the repo)"
+  },
+  "hello_every_s": 1.0,
+  "hello": {
+    "z": 1,
+    "b": 1,
+    "bs": 1,
+    "dq": 1,
+    "lv": 1,
+    "dc": 1,
+    "mg": 0,
+    "rb": 1,
+    "rci": 1
+  },
+  "view_radius": 4,
+  "sub_refresh_s": 5.0,
+  "focus": {
+    "every_s": 0.25,
+    "r": 96,
+    "ir": 48,
+    "vr": 40
+  },
+  "minimap": {
+    "every_s": 4.0,
+    "chunks": 5,
+    "res": 2
+  },
+  "roam_tiles": 160,
+  "activities": {
+    "walk": {
+      "weight": 40,
+      "seconds": [
+        3,
+        15
+      ],
+      "speed": 8.9,
+      "repeat_s": 0.15,
+      "turn_every_s": [
+        2,
+        6
+      ]
+    },
+    "stand": {
+      "weight": 18,
+      "seconds": [
+        2,
+        10
+      ]
+    },
+    "window": {
+      "weight": 10,
+      "seconds": [
+        4,
+        16
+      ],
+      "hold_s": [
+        2,
+        8
+      ],
+      "reach": 8
+    },
+    "drive": {
+      "weight": 6,
+      "seconds": [
+        10,
+        40
+      ],
+      "speed": 25.0
+    },
+    "map": {
+      "weight": 8,
+      "seconds": [
+        5,
+        20
+      ],
+      "chunks": 64,
+      "res": 8,
+      "refresh_s": 6.0,
+      "block": 32,
+      "quiet_s": 1.5,
+      "pan_tiles_s": 40
+    },
+    "research": {
+      "weight": 6,
+      "seconds": [
+        4,
+        15
+      ],
+      "start_chance": 0.25
+    }
+  },
+  "actions": {
+    "hinfo": {
+      "every_s": 0.8,
+      "same_every_s": 1.0,
+      "during": [
+        "walk",
+        "stand",
+        "window",
+        "drive"
+      ]
+    },
+    "craft": {
+      "every_s": 40,
+      "during": "any",
+      "n": [
+        1,
+        5
+      ],
+      "recipes": [
+        "iron-gear-wheel",
+        "copper-cable",
+        "transport-belt",
+        "inserter",
+        "electronic-circuit",
+        "pipe",
+        "wooden-chest"
+      ]
+    },
+    "pick": {
+      "every_s": 0.4,
+      "during": [
+        "map"
+      ]
+    },
+    "chat": {
+      "every_s": 240,
+      "during": "any",
+      "texts": [
+        "on my way",
+        "need more iron",
+        "brb",
+        "where is the copper?"
+      ]
+    }
+  }
+}

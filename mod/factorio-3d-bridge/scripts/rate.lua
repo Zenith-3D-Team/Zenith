@@ -69,14 +69,27 @@ local JOBS = {
   ts = { tier = 3, max = 24, phase = 5 },     -- turrets' aim
   ih = { tier = 3, max = 24, phase = 3 },     -- inserter hands
   gi = { tier = 3, max = 120, phase = 29, slack = 6, price = 0.1, cost = 10 },   -- items on the ground
-  rc = { tier = 3, max = 40, phase = 13, slack = 6, price = 0.1, cost = 10 },    -- robots' cargo
+  rc = { tier = 2, max = 40, phase = 13, slack = 6, price = 0.1, cost = 10 },    -- robots' cargo
   rb = { tier = 3, max = 16, phase = 9 },                                        -- robot flight updates (event-driven + heartbeat)
   pol = { tier = 3, max = 1200, phase = 53, slack = 30, price = 0.02, cost = 15 }, -- chunks' pollution (pollution.lua)
 }
 
+-- The level state `s` is served at: its client's own (`rate`, or the console's hold), or with several clients the
+-- floor mp.lua gives it (s.mp_floor: by the client count, 3 while idle) and the governor's (s.gov_level, gov.lua),
+-- the highest. A hold wins over the floors.
+function M.level_of(s)
+  if not s then
+    return 0
+  end
+  local own = s.rate or 0
+  if s.rate_hold then
+    return own
+  end
+  return math.max(own, s.mp_floor or 0, s.gov_level or 0)
+end
+
 function M.level()
-  local s = storage.f3d
-  return s and s.rate or 0
+  return M.level_of(storage.f3d)
 end
 
 -- {l}: the client's slow-down level, 0 (normal) to MAX_LEVEL. While the level is held from the console
@@ -88,11 +101,12 @@ function M.set(cmd)
     s.rate_asked = l
     return
   end
-  local old = s.rate or 0
-  if l ~= old then
+  local old = M.level_of(s)
+  s.rate = l > 0 and l or nil
+  local new = M.level_of(s)
+  if new ~= old then
     s.rate_from, s.rate_at = old, game.tick
   end
-  s.rate = l > 0 and l or nil
 end
 
 -- `/f3d-rate <l> hold`: the level set and held against the client's `rate` commands (and a new client's
@@ -167,9 +181,10 @@ function M.period(name, interval, double, cap)
   return period_at(name, interval, M.level(), double, cap)
 end
 
--- Near-bubble counterpart to `M.period`: stays at level 0 (factor 1) while `near_rate` is on.
+-- Near-bubble counterpart to `M.period`: stays at level 0 (factor 1) while `near_rate` is on,
+-- except when `near_rate_yield` is on and rate >= 3 (yields to `M.period` under severe UPS loss).
 function M.period_near(name, interval, double, cap)
-  if perf.on("near_rate") then
+  if perf.on("near_rate") and not (perf.on("near_rate_yield") and M.level() >= 3) then
     return period_at(name, interval, 0, double, cap)
   end
   return M.period(name, interval, double, cap)
@@ -180,16 +195,20 @@ local function on_ticks(name, interval, level, double, cap)
   local p = period_at(name, interval, level, double, cap)
   -- Every job on its own phase, at level 0 too: on main's ticks they all fell together once a
   -- second (the bridge budget's finding: 190-250 ms ticks on the owner's save).
+  -- (mp_phase) With several clients each runs its jobs on (tick + its slot), so their updates don't all land on
+  -- one tick; with dg_stride's send on odd (tick + slot) the odd phases leave on the tick they are read.
   local phase = JOBS[name].phase
-  return game.tick % p == phase % p, p
+  local s = storage.f3d
+  local slot = s and s.mp_slot and perf.on("mp_phase") and s.mp_slot or 0
+  return (game.tick + slot) % p == phase % p, p
 end
 
 local function due_at(name, interval, double, cap, near)
   local s = storage.f3d
-  local level = near and 0 or (s.rate or 0)
+  local level = near and 0 or M.level_of(s)
   local now, p = on_ticks(name, interval, level, double, cap)
   local t = game.tick
-  if not near and not now and JOBS[name].ease and s.rate_at and (s.rate_from or 0) < (s.rate or 0)
+  if not near and not now and JOBS[name].ease and s.rate_at and (s.rate_from or 0) < level
       and t < s.rate_at + EASE_TICKS then
     now = on_ticks(name, interval, s.rate_from or 0, double, cap)
   end
@@ -226,9 +245,10 @@ function M.due(name, interval, double, cap)
 end
 
 -- Near-bubble counterpart to `M.due`: stays at level 0 cadence (still honoring `job.slack` via
--- `budget.admit`) while `near_rate` is on; delegates to `M.due` when off.
+-- `budget.admit`) while `near_rate` is on; delegates to `M.due` when off or when
+-- `near_rate_yield` is on and rate >= 3.
 function M.due_near(name, interval, double, cap)
-  if perf.on("near_rate") then
+  if perf.on("near_rate") and not (perf.on("near_rate_yield") and M.level() >= 3) then
     return due_at(name, interval, double, cap, true)
   end
   return M.due(name, interval, double, cap)

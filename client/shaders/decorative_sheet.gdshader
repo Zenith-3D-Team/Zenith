@@ -31,7 +31,8 @@ void fragment() {
 		discard;
 	}
 	float grown = raised_shade > 0.0 ? grass_grow(ground_at) : 0.0;
-	ALBEDO = c.rgb * (1.0 - raised_shade * grown);
+	float w_decor = foliage_wilt_at(ground_at);
+	ALBEDO = wilt_plant_albedo(c.rgb * (1.0 - raised_shade * grown), w_decor, ground_at);
 	EMISSION = lamp_light_emission(ALBEDO, ground_at, 0.0, 1.0);
-	ALPHA = c.a * smoothstep(0.75, 0.9, level);
+	ALPHA = c.a * smoothstep(0.75, 0.9, level) * mix(1.0, 0.76, clamp(w_decor, 0.0, 1.0));
 }

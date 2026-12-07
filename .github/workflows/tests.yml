@@ -88,6 +88,14 @@ jobs:
       - name: Import the project
         timeout-minutes: 10
         run: ~/godot/godot --headless --path client --log-file "$PWD/ci-logs/import.godot.log" --import
+      # Zenith's add-ons are their own Zenith-3D-Team repos: the tests that load one get it from its pinned
+      # release zip (the same one a download carries), and fail rather than skip when it isn't there.
+      - name: The add-ons at their pinned releases (tools/fetch_addons.py)
+        run: |
+          python tools/fetch_addons.py "$RUNNER_TEMP/zenith-addons" --also sprint
+          echo "ZENITH_ADDON_DIRS=$RUNNER_TEMP/zenith-addons" >> "$GITHUB_ENV"
+          echo "ZENITH_ADDON_ONLY_ENV=1" >> "$GITHUB_ENV"
+          echo "ZENITH_REQUIRE_ADDONS=1" >> "$GITHUB_ENV"
       # Each test stops itself on a parse error or past its time limit (client/tests/test_watchdog.gd),
       # and check.py stops one that still runs a minute later.
       - name: The Godot tests (tools/check.py --all godot)

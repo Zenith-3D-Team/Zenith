@@ -425,6 +425,107 @@ rs = {k: v for k, v in md.data.rs.items()} if md is not None and md.data.rs is n
 check(rs == {"stone-wall": "base/sound/manual-repair-simple"},
       "K13: zenith-mining-sounds has each entity's own repair sound: %r" % rs)
 
+# v032-open-sounds: entities' open_sound / close_sound as [prefix, volume x 100] (a Sound table, a bare file name,
+# variations with the first one's volume, none -> 100); not an item's (a blueprint's window: no selection box);
+# UtilitySounds machine_gui_open / close as `ou`.
+_, g8 = run("""return {
+  container = {
+    ["iron-chest"] = { type = "container", name = "iron-chest", selection_box = { { -0.5, -0.5 }, { 0.5, 0.5 } },
+      open_sound = { filename = "__base__/sound/metallic-chest-open.ogg", volume = 0.43 },
+      close_sound = { filename = "__base__/sound/metallic-chest-close.ogg", volume = 0.3 } },
+    ["mod-chest"] = { type = "container", name = "mod-chest", selection_box = { { -0.5, -0.5 }, { 0.5, 0.5 } },
+      open_sound = "__my-mod__/sound/lid.ogg",
+      close_sound = { variations = { { filename = "__my-mod__/sound/shut-1.ogg", volume = 0.8 },
+                                     { filename = "__my-mod__/sound/shut-2.ogg", volume = 0.8 } } } },
+    ["plain-chest"] = { type = "container", name = "plain-chest", selection_box = { { -0.5, -0.5 }, { 0.5, 0.5 } } },
+  },
+  blueprint = { blueprint = { type = "blueprint", name = "blueprint", open_sound = "__base__/sound/item-open.ogg" } },
+  ["entity-ghost"] = { ["entity-ghost"] = { type = "entity-ghost", name = "entity-ghost",
+    open_sound = { category = "gui-effect", filename = "__base__/sound/open-close/ghost-entity-open.ogg", volume = 0.7 } } },
+  ["utility-sounds"] = { default = { type = "utility-sounds", name = "default",
+    machine_gui_open = { filename = "__core__/sound/machine-gui-open.ogg", volume = 0.5 },
+    machine_gui_close = { filename = "__core__/sound/machine-gui-close.ogg", volume = 0.29 } } },
+}""")
+md8 = g8.data.raw["mod-data"]["zenith-mining-sounds"].data
+tolist = lambda t: [t[1], t[2]] if t is not None else None
+os8 = {k: tolist(v) for k, v in md8.os.items()}
+cs8 = {k: tolist(v) for k, v in md8.cs.items()}
+check(os8 == {"iron-chest": ["base/sound/metallic-chest-open", 43], "mod-chest": ["my-mod/sound/lid", 100],
+             "entity-ghost": ["base/sound/open-close/ghost-entity-open", 70]},
+      "v032-open-sounds: open_sound per entity, a bare file name too, the ghost's (no selection box), no item's: %r" % os8)
+check(cs8 == {"iron-chest": ["base/sound/metallic-chest-close", 30], "mod-chest": ["my-mod/sound/shut", 80]},
+      "v032-open-sounds: close_sound per entity, variations with their volume: %r" % cs8)
+check(md8.ou is not None and [tolist(md8.ou[1]), tolist(md8.ou[2])] == [["core/sound/machine-gui-open", 50], ["core/sound/machine-gui-close", 29]],
+      "v032-open-sounds: ou the UtilitySounds machine_gui_open / close")
+check(g7.data.raw["mod-data"]["zenith-mining-sounds"].data.ou is None, "and no ou without utility-sounds")
+
+# v032-snd-w3: entities' own build_sound / mined_sound / rotated_sound ([prefix, volume x 100]), the entity-ghost's
+# build sounds by size (gb), vehicles' engine/no-fuel/brake sounds (vs), tiles' TileBuildSound (or one Sound) and
+# mined sound (ts), use-on-self capsules' eat sound (cu), UtilityConstants' size thresholds (ua, ba).
+_, g9 = run("""return {
+  tree = { ["tree-01"] = { type = "tree", name = "tree-01", selection_box = { { -0.5, -0.5 }, { 0.5, 0.5 } },
+    mined_sound = { { filename = "__base__/sound/particles/tree-mined-1.ogg", volume = 0.4 },
+                    { filename = "__base__/sound/particles/tree-mined-2.ogg", volume = 0.4 } } } },
+  plant = { ["yumako-tree"] = { type = "plant", name = "yumako-tree", selection_box = { { -0.5, -0.5 }, { 0.5, 0.5 } },
+    build_sound = { filename = "__space-age__/sound/entity/plants/build-organic.ogg", volume = 0.5 } } },
+  ["mod-thing"] = { ["mod-thing"] = { type = "mod-thing", name = "mod-thing", selection_box = { { -1, -1 }, { 1, 1 } },
+    rotated_sound = "__my-mod__/sound/click.ogg" } },
+  ["entity-ghost"] = { ["entity-ghost"] = { type = "entity-ghost", name = "entity-ghost",
+    build_sound = { filename = "__core__/sound/build-ghost-small.ogg", volume = 0.6 },
+    medium_build_sound = { filename = "__core__/sound/build-ghost-medium.ogg", volume = 0.7 },
+    large_build_sound = { filename = "__core__/sound/build-ghost-large.ogg", volume = 0.7 },
+    mined_sound = { filename = "__core__/sound/deconstruct-ghost.ogg", volume = 0.4 } } },
+  car = { car = { type = "car", name = "car", selection_box = { { -0.7, -1 }, { 0.7, 1 } },
+    working_sound = { activate_sound = { filename = "__base__/sound/car-engine-start.ogg", volume = 0.67 },
+                      deactivate_sound = { filename = "__base__/sound/car-engine-stop.ogg", volume = 0.67 } },
+    sound_no_fuel = { filename = "__base__/sound/fight/car-no-fuel-1.ogg", volume = 0.6 },
+    stop_trigger_speed = 0.15,
+    stop_trigger = { { type = "play-sound", sound = { filename = "__base__/sound/car-breaks.ogg", volume = 0.2 } } } } },
+  tile = {
+    concrete = { type = "tile", name = "concrete",
+      build_sound = { small = { variations = { { filename = "__core__/sound/building-concrete-small-1.ogg", volume = 1 } } },
+                      medium = { filename = "__core__/sound/building-concrete-medium-1.ogg", volume = 0.8 },
+                      large = { filename = "__core__/sound/building-concrete-large-1.ogg", volume = 0.5 } },
+      mined_sound = { filename = "__base__/sound/deconstruct-bricks.ogg", volume = 0.8 } },
+    ["mod-floor"] = { type = "tile", name = "mod-floor", build_sound = { filename = "__my-mod__/sound/floor.ogg", volume = 0.3 } },
+    ["grass-1"] = { type = "tile", name = "grass-1" },
+  },
+  capsule = {
+    ["raw-fish"] = { type = "capsule", name = "raw-fish", capsule_action = { type = "use-on-self", attack_parameters = {
+      ammo_type = { action = { type = "direct", action_delivery = { type = "instant", target_effects = {
+        { type = "damage", damage = { type = "physical", amount = -80 } },
+        { type = "play-sound", sound = { { filename = "__base__/sound/eat-1.ogg", volume = 0.6 } } } } } } } } } },
+    grenade = { type = "capsule", name = "grenade", capsule_action = { type = "throw", attack_parameters = {} } },
+  },
+  ["utility-constants"] = { default = { type = "utility-constants", name = "default",
+    small_area_size = 1.5, medium_area_size = 6.5, large_area_size = 15, huge_area_size = 26,
+    small_blueprint_area_size = 50, medium_blueprint_area_size = 200, large_blueprint_area_size = 400 } },
+}""")
+md9 = g9.data.raw["mod-data"]["zenith-mining-sounds"].data
+pairs9 = lambda t: {k: tolist(v) for k, v in t.items()} if t is not None else None
+check(pairs9(md9.bd) == {"yumako-tree": ["space-age/sound/entity/plants/build-organic", 50]},
+      "v032-snd-w3: bd an entity's own build_sound (the ghost's are gb, not bd): %r" % pairs9(md9.bd))
+check(pairs9(md9.md) == {"tree-01": ["base/sound/particles/tree-mined", 40], "entity-ghost": ["core/sound/deconstruct-ghost", 40]},
+      "v032-snd-w3: md each entity's own mined_sound, a tree's tree-mined, the ghost's: %r" % pairs9(md9.md))
+check(pairs9(md9.rd) == {"mod-thing": ["my-mod/sound/click", 100]}, "v032-snd-w3: rd a rotated_sound: %r" % pairs9(md9.rd))
+gb9 = [tolist(md9.gb[i]) if md9.gb[i] != 0 else 0 for i in range(1, 5)] if md9.gb is not None else None
+check(gb9 == [["core/sound/build-ghost-small", 60], ["core/sound/build-ghost-medium", 70], ["core/sound/build-ghost-large", 70], 0],
+      "v032-snd-w3: gb the entity-ghost's build sounds by size, 0 for a missing huge: %r" % gb9)
+vs9 = md9.vs["car"] if md9.vs is not None else None
+vs9 = [tolist(vs9[i]) if vs9[i] != 0 else 0 for i in range(1, 5)] + [vs9[5]] if vs9 is not None else None
+check(vs9 == [["base/sound/car-engine-start", 67], ["base/sound/car-engine-stop", 67], ["base/sound/fight/car-no-fuel", 60],
+              ["base/sound/car-breaks", 20], 150],
+      "v032-snd-w3: vs a car's engine start/stop, no fuel, brakes (stop_trigger's play-sound) and brake speed: %r" % vs9)
+ts9 = {k: [tolist(v[i]) if v[i] != 0 else 0 for i in range(1, 5)] for k, v in md9.ts.items()} if md9.ts is not None else None
+check(ts9 == {"concrete": [["core/sound/building-concrete-small", 100], ["core/sound/building-concrete-medium", 80],
+                           ["core/sound/building-concrete-large", 50], ["base/sound/deconstruct-bricks", 80]],
+              "mod-floor": [["my-mod/sound/floor", 30]] * 3 + [0]},
+      "v032-snd-w3: ts a tile's build sounds by size (one Sound for all three) and mined sound, none for grass: %r" % ts9)
+check(pairs9(md9.cu) == {"raw-fish": ["base/sound/eat", 60]}, "v032-snd-w3: cu raw fish's eat sound, not a thrown capsule's: %r" % pairs9(md9.cu))
+check(md9.ua is not None and list(md9.ua.values()) == [1.5, 6.5, 15, 26] and list(md9.ba.values()) == [50, 200, 400],
+      "v032-snd-w3: ua / ba UtilityConstants' size thresholds")
+check(g7.data.raw["mod-data"]["zenith-mining-sounds"].data.ua is None, "and no ua without utility-constants")
+
 # Step 5 task 3a: the steps' sounds (zenith-step-sounds): tiles, rails, resources, decoratives, armours and
 # the two utility sounds, each sound once, a mod's oddly named files as a list, and a broken walking_sound
 # (a string, or a file outside any mod) costing only its own entry: left out, so the client plays its

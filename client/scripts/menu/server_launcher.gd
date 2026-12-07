@@ -16,6 +16,7 @@ const Rcon := preload("res://scripts/menu/rcon.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const MapGen := preload("res://scripts/menu/map_gen.gd")
 const ModChoices := preload("res://scripts/menu/mod_choices.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## Above the ports the docs use (34197/34198/34200 for run-server.ps1, 34400s for a second game);
 ## Settings → Factorio → First port for servers changes it.
@@ -459,17 +460,10 @@ func _prepare() -> bool:
 		return false
 	var config := "[path]\nread-data=%s\nwrite-data=%s\n" % [_native(Paths.read_data_dir(_exe)), _native(_data)]
 	_write(_data.path_join("config.ini"), config)
-	var link := mods.path_join("factorio-3d-bridge")
-	_unlink(link)
-	if not DirAccess.dir_exists_absolute(link):
-		var out: Array = []
-		if OS.get_name() == "Windows":
-			OS.execute("cmd.exe", ["/c", "mklink", "/J", _native(link), _native(Paths.mod_dir())], out)
-		else:
-			OS.execute("ln", ["-s", Paths.mod_dir(), link], out)
-		if not DirAccess.dir_exists_absolute(link):
-			error = "Couldn't link the mod into %s:\n%s" % [mods, "\n".join(out)]
-			return false
+	error = link_bridge(mods.path_join("factorio-3d-bridge"), Paths.mod_dir(), _data.path_join("mods-replaced"),
+			Switches.value("--server-mod-copy", "move") == "keep")
+	if error != "":
+		return false
 	var password_file := _data.path_join("rcon-password.txt")
 	if FileAccess.file_exists(password_file):
 		_password = FileAccess.get_file_as_string(password_file).strip_edges()
@@ -652,6 +646,38 @@ static func _enable_bridge(list_path: String) -> void:
 ## across updates (paths.gd) would otherwise go on loading an older version's mod, or a link to a
 ## folder deleted since. Only a link goes: `rmdir` without /s refuses a real folder that has files
 ## (a mod copied there by hand stays), and `rm` is only run on a symlink.
+## The bridge linked into a server's mods folder (`link`) from `target`. An old link goes first (`_unlink`: only a
+## link or an empty folder). A real folder left there (a copy, as test tools made before: tools/belt_view_check.py
+## sync_mod) would be the bridge that server runs from then on, whatever this checkout has (alt-broken: the
+## owner's server ran an old bridge without eprops in parts or splitters' priorities, so Alt-mode lost its arrows
+## and underground reaches): it is moved into `aside` as factorio-3d-bridge-<n> (nothing deleted) and the link
+## made, unless `keep_copy` (`--server-mod-copy=keep`: the copy stays and is run, as before). "" when linked or
+## kept, else the error for the menu.
+static func link_bridge(link: String, target: String, aside: String, keep_copy := false) -> String:
+	_unlink(link)
+	if DirAccess.dir_exists_absolute(link):
+		if keep_copy:
+			print("server: keeping the bridge copy in %s (--server-mod-copy=keep)" % link)
+			return ""
+		DirAccess.make_dir_recursive_absolute(aside)
+		var n := 1
+		while DirAccess.dir_exists_absolute(aside.path_join("factorio-3d-bridge-%d" % n)):
+			n += 1
+		var to := aside.path_join("factorio-3d-bridge-%d" % n)
+		if DirAccess.rename_absolute(link, to) != OK:
+			return ("A copy of the bridge in %s couldn't be moved aside to %s.\nMove it out of that folder, or start "
+					+ "Zenith with --server-mod-copy=keep to run it.") % [link, to]
+		print("server: the mods folder had a copy of the bridge, not a link to %s: moved it to %s" % [target, to])
+	var out: Array = []
+	if OS.get_name() == "Windows":
+		OS.execute("cmd.exe", ["/c", "mklink", "/J", _native(link), _native(target)], out)
+	else:
+		OS.execute("ln", ["-s", target, link], out)
+	if not DirAccess.dir_exists_absolute(link):
+		return "Couldn't link the mod into %s:\n%s" % [link.get_base_dir(), "\n".join(out)]
+	return ""
+
+
 static func _unlink(link: String) -> void:
 	var out: Array = []
 	if OS.get_name() == "Windows":

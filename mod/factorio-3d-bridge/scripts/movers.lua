@@ -441,9 +441,40 @@ local mv_recs = {}
 local MV_STRIDE = 5
 local INT32_MAX = 2147483647
 local mv_flat, mv_wide = {}, {}
+local mv_buf = {}
+local mv_scalars = { 0, 0, 0, 0 }
 
--- One part's records as JSON text (a binary part that could not be packed).
+-- One part's records as JSON text (a binary part that could not be packed, or a `gc_lean` text part).
 local function flat_text(flat, first, last)
+  if perf.on("gc_lean") then
+    local buf = mv_buf
+    local mn = 0
+    local small = transport.small
+    for i = first, last, MV_STRIDE do
+      if mn > 0 then
+        mn = mn + 1
+        buf[mn] = ","
+      end
+      local a, b, c, d, o = flat[i], flat[i + 1], flat[i + 2], flat[i + 3], flat[i + 4]
+      buf[mn + 1] = "["
+      buf[mn + 2] = small[a] or a
+      buf[mn + 3] = ","
+      buf[mn + 4] = small[b] or b
+      buf[mn + 5] = ","
+      buf[mn + 6] = small[c] or c
+      buf[mn + 7] = ","
+      buf[mn + 8] = small[d] or d
+      mn = mn + 8
+      if o >= 0 then
+        buf[mn + 1] = ","
+        buf[mn + 2] = small[o] or o
+        mn = mn + 2
+      end
+      mn = mn + 1
+      buf[mn] = "]"
+    end
+    return mn > 0 and table.concat(buf, "", 1, mn) or ""
+  end
   local out = {}
   for i = first, last, MV_STRIDE do
     local o = flat[i + 4]
@@ -466,14 +497,16 @@ local function send_movers(surface, s, every)
   end
   local bin = transport.binary()
   local z = not bin and transport.compact()
+  local lean = perf.on("gc_lean")
   local small = transport.small
   local fixed, floor, oriented = world.fixed, math.floor, registry.ORIENTED
   local recs, flat, wide = mv_recs, mv_flat, mv_wide
   local n = 0
   local pu, pe, px, py = 0, 0, 0, 0
+  local rd_driver = s.remote_drive and s.remote_drive.driver or nil
   for _, e in pairs(found) do
     local unit = e.unit_number or ids[e]
-    if unit and (not robots.active() or (e.type ~= "logistic-robot" and e.type ~= "construction-robot")) then
+    if unit and e ~= rd_driver and (not robots.active() or (e.type ~= "logistic-robot" and e.type ~= "construction-robot")) then
       local eid = info[e]
       if not eid then
         eid = { registry.entity_id(e.name), oriented[e.type] or false }
@@ -489,6 +522,17 @@ local function send_movers(surface, s, every)
         if unit > INT32_MAX then
           wide[math.ceil(n / MOVERS_PER_MESSAGE)] = true
         end
+      elseif lean then
+        local a, b, c, d = unit, eid[1], x, y
+        -- (A part's first record is written whole, the rest as differences from the one before.)
+        if z and n % MOVERS_PER_MESSAGE ~= 0 then
+          a, b, c, d = a - pu, b - pe, c - px, d - py
+        end
+        pu, pe, px, py = unit, eid[1], x, y
+        local at = n * MV_STRIDE
+        flat[at + 1], flat[at + 2], flat[at + 3], flat[at + 4] = a, b, c, d
+        flat[at + 5] = eid[2] and floor(e.orientation * 1000 + 0.5) or -1
+        n = n + 1
       else
         local tail = ""
         if eid[2] then
@@ -520,13 +564,25 @@ local function send_movers(surface, s, every)
       local first = (part - 1) * MOVERS_PER_MESSAGE * MV_STRIDE + 1
       local last = math.min(n, part * MOVERS_PER_MESSAGE) * MV_STRIDE
       -- (Packed inside pcall: a number string.pack refuses sends that part as JSON text instead.)
-      local ok, body = pcall(transport.pack_message, { game.tick, part, parts, every }, flat, first, last, wide[part] and 8 or 4)
+      local scalars
+      if lean then
+        mv_scalars[1], mv_scalars[2], mv_scalars[3], mv_scalars[4] = game.tick, part, parts, every
+        scalars = mv_scalars
+      else
+        scalars = { game.tick, part, parts, every }
+      end
+      local ok, body = pcall(transport.pack_message, scalars, flat, first, last, wide[part] and 8 or 4)
       if ok then
         transport.send_frame(transport.KIND_MV, "mv", body)
       else
         transport.send_text("mv", ',"part":' .. part .. ',"parts":' .. parts .. ',"p":' .. every .. ',"l":[' .. flat_text(flat, first, last) .. "]")
       end
       wide[part] = nil
+    elseif lean then
+      local first = (part - 1) * MOVERS_PER_MESSAGE * MV_STRIDE + 1
+      local last = math.min(n, part * MOVERS_PER_MESSAGE) * MV_STRIDE
+      local body = n > 0 and flat_text(flat, first, last) or ""
+      transport.send_text("mv", ',"part":' .. part .. ',"parts":' .. parts .. (z and ',"z":1' or "") .. ',"p":' .. every .. ',"l":[' .. body .. "]")
     else
       local first = (part - 1) * MOVERS_PER_MESSAGE + 1
       local body = n > 0 and table.concat(recs, ",", first, math.min(n, part * MOVERS_PER_MESSAGE)) or ""
@@ -534,7 +590,7 @@ local function send_movers(surface, s, every)
     end
   end
   local used, list = n, recs
-  if bin then
+  if bin or lean then
     used, list = n * MV_STRIDE, flat
   end
   for k = used + 1, #list do
@@ -593,6 +649,14 @@ local SILO_PHASES = {
 }
 local silo_phase_of  -- defines.rocket_silo_status value -> phase
 
+-- Whether a status counts as working (1 in `st`). st_low_power (perf.lua, on by default): low_power too, since
+-- in a brownout Factorio keeps machines and lamps running, slowed; off: only working, as before. The one rule for
+-- silos, lamps and both state loops below.
+local function status_on(status, low_ok)
+  local es = defines.entity_status
+  return status == es.working or (low_ok and status == es.low_power) or false
+end
+
 local function silo_phase(e)
   if not silo_phase_of then
     silo_phase_of = {}
@@ -600,7 +664,7 @@ local function silo_phase(e)
       silo_phase_of[value] = SILO_PHASES[name]
     end
   end
-  return silo_phase_of[e.rocket_silo_status] or (e.status == defines.entity_status.working and 1 or 0)
+  return silo_phase_of[e.rocket_silo_status] or (status_on(e.status, perf.on("st_low_power")) and 1 or 0)
 end
 
 -- K20: whether a lamp is set to Always on (LuaEntity.always_on, the checkbox in its window), lit by day
@@ -610,13 +674,13 @@ local function lamp_always_on(e)
   return ok and on == true
 end
 
--- A lamp is lit (1) while its status is working: by day a plain one is turned_off_during_daytime (0,
+-- A lamp is lit (1) while its status is working (or low_power, dimmed by the client: st_low_power): by day a plain one is turned_off_during_daytime (0,
 -- seen in 2.1.24). One set to Always on should read working by day too; should 2.1 still call it
 -- turned_off_during_daytime, its setting is read and it counts as lit (no power, or a circuit
 -- switching it off, still reads otherwise and stays 0).
 local function lamp_state(e)
   local status = e.status
-  if status == defines.entity_status.working then
+  if status_on(status, perf.on("st_low_power")) then
     return 1
   end
   if status == defines.entity_status.turned_off_during_daytime and lamp_always_on(e) then
@@ -658,22 +722,34 @@ local SPLITTER_PER_PASS = 16
 local WORKING_SLICES_NEAR = 10
 local WORKING_SLICES_FAR = 2
 
-local spl_parts = {}
+local SPL_HASH_MOD = 2147483647
 local spl_todo_buf = {}
 local spl_pre_buf = {}
 local spl_pick_buf = {}
 
 local function splitter_moving(e, sig)
   M.counts.splitter_checks = M.counts.splitter_checks + 1
-  local parts = perf.on("gc_lean") and spl_parts or {}
-  local pn = 0
+  local lean = perf.on("gc_lean")
+  local parts = not lean and {} or nil
+  local h, pn = 0, 0
   local front
   for i = 1, e.get_max_transport_line_index() do
     local line = e.get_transport_line(i)
     local n = #line
     if n > 0 then
       pn = pn + 1
-      parts[pn] = i .. ":" .. n .. ":" .. line.get_item_position(1) .. ":" .. line.get_item_position(n)
+      local p1 = line.get_item_position(1)
+      local p2 = n > 1 and line.get_item_position(n) or p1
+      if lean then
+        local q1 = math.floor(p1 * 65536 + 0.5)
+        local q2 = math.floor(p2 * 65536 + 0.5)
+        h = (h * 131 + i) % SPL_HASH_MOD
+        h = (h * 131 + n) % SPL_HASH_MOD
+        h = (h * 131 + (q1 % SPL_HASH_MOD)) % SPL_HASH_MOD
+        h = (h * 131 + (q2 % SPL_HASH_MOD)) % SPL_HASH_MOD
+      else
+        parts[pn] = i .. ":" .. n .. ":" .. p1 .. ":" .. p2
+      end
       if not front then
         local items = line.get_detailed_contents()
         front = items[1] and items[1].unique_id
@@ -684,7 +760,14 @@ local function splitter_moving(e, sig)
     sig[e.unit_number] = nil
     return 0
   end
-  local now = table.concat(parts, ",", 1, pn) .. "|" .. tostring(front)
+  local now
+  if lean then
+    local fid = tonumber(front) or 0
+    h = (h * 131 + pn) % SPL_HASH_MOD
+    now = (h * 131 + (fid % SPL_HASH_MOD)) % SPL_HASH_MOD
+  else
+    now = table.concat(parts, ",", 1, pn) .. "|" .. tostring(front)
+  end
   local was = sig[e.unit_number]
   sig[e.unit_number] = now
   return (was ~= nil and was ~= now) and 1 or 0
@@ -698,13 +781,25 @@ local function bs_splitter_moving(bs, unit, sig, bs_sig)
     return nil
   end
   local lanes = bs.lanes
-  local parts = perf.on("gc_lean") and spl_parts or {}
-  local pn = 0
+  local lean = perf.on("gc_lean")
+  local parts = not lean and {} or nil
+  local h, pn = 0, 0
   for i = 1, 8 do
     local lr = lanes[unit * 8 + i]
     if lr and lr[1] > 0 then
       pn = pn + 1
-      parts[pn] = i .. ":" .. lr[1] .. ":" .. lr[2] .. ":" .. lr[3] .. ":" .. tostring(lr[10] or 0)
+      if lean then
+        local p1 = lr[2] or 0
+        local p2 = lr[3] or 0
+        local fid = tonumber(lr[10]) or 0
+        h = (h * 131 + i) % SPL_HASH_MOD
+        h = (h * 131 + lr[1]) % SPL_HASH_MOD
+        h = (h * 131 + (p1 % SPL_HASH_MOD)) % SPL_HASH_MOD
+        h = (h * 131 + (p2 % SPL_HASH_MOD)) % SPL_HASH_MOD
+        h = (h * 131 + (fid % SPL_HASH_MOD)) % SPL_HASH_MOD
+      else
+        parts[pn] = i .. ":" .. lr[1] .. ":" .. lr[2] .. ":" .. lr[3] .. ":" .. tostring(lr[10] or 0)
+      end
     end
   end
   if pn == 0 then
@@ -713,7 +808,12 @@ local function bs_splitter_moving(bs, unit, sig, bs_sig)
     M.counts.splitter_bs_skips = M.counts.splitter_bs_skips + 1
     return 0
   end
-  local now = table.concat(parts, ",", 1, pn)
+  local now
+  if lean then
+    now = (h * 131 + pn) % SPL_HASH_MOD
+  else
+    now = table.concat(parts, ",", 1, pn)
+  end
   local was = bs_sig[unit]
   bs_sig[unit] = now
   if was ~= nil and was ~= now then
@@ -894,7 +994,8 @@ local function cached_animated_lists(surface, s, key, boxes, types, rescan_ticks
   s.st_scan = s.st_scan or {}
   local f = s.focus
   local meta = s.st_scan[key]
-  local factor = (key == 0 and perf.on("near_rate")) and 1 or rate.factor("mv")
+  local yield_near = perf.on("near_rate_yield") and rate.level() >= 3
+  local factor = (key == 0 and perf.on("near_rate") and not yield_near) and 1 or rate.factor("mv")
   local limit = rescan_ticks * factor
   if meta and not meta.dirty and meta.lists and meta.si == surface.index and meta.r == f.r
       and math.abs(f.x - meta.fx) < SCAN_MOVE and math.abs(f.y - meta.fy) < SCAN_MOVE
@@ -941,7 +1042,7 @@ local function send_states(surface, s, strip)
   local found_lists, read, rc = cached_animated_lists(surface, s, 100 + (strip or 0), { area },
     registry.animated_types(), ST_RESCAN_NEAR)
   local found = found_lists[1]
-  local working = defines.entity_status.working
+  local low_ok = perf.on("st_low_power")
   local changes, lc, ao = {}, {}, {}
   local seen = s.st_seen or {}
   local sig_was = s.split_sig or {}
@@ -969,7 +1070,7 @@ local function send_states(surface, s, strip)
         local ok, v = pcall(state_of, e)
         on = ok and v or 0
       else
-        on = (e.status == working) and 1 or 0
+        on = status_on(e.status, low_ok) and 1 or 0
       end
       -- (A machine on a strip's edge is found by both strips: once is enough.)
       if seen[unit] == nil or seen[unit] ~= on then
@@ -1055,7 +1156,7 @@ end
 
 -- One area's look: states that changed since sent, merged into s.working. Returns the entities read.
 local function state_region(surface, s, region)
-  local working = defines.entity_status.working
+  local low_ok = perf.on("st_low_power")
   local types = registry.animated_types()
   local sent = s.working
   local sig = s.split_sig or {}
@@ -1102,7 +1203,7 @@ local function state_region(surface, s, region)
           local ok, v = pcall(state_of, e)
           on = ok and v or 0
         else
-          on = (e.status == working) and 1 or 0
+          on = status_on(e.status, low_ok) and 1 or 0
         end
         local was = sent[unit]
         local force_refresh = slice_on and (unit % rmod == rphase)
@@ -1132,6 +1233,9 @@ local function state_region(surface, s, region)
   end
   s.st_in[region] = mine
   send_state_changes(changes, lc, ao, region == 0)
+  if perf.on("budget_account") and read > 0 then
+    budget.spend(math.ceil(read * 0.25), "st")
+  end
   return read
 end
 
@@ -1160,7 +1264,8 @@ local function states_by_distance(surface, s)
     return
   end
   local near_due, far_due
-  if rate.due_near then
+  local yield_near = perf.on("near_rate_yield") and rate.level() >= 3
+  if rate.due_near and not yield_near then
     near_due = rate.due_near("st", STATE_INTERVAL)
     far_due = rate.due("st", STATE_INTERVAL)
   else
@@ -1170,7 +1275,7 @@ local function states_by_distance(surface, s)
   local spread = settings.global["f3d-spread-jobs"].value
   local nr = 0
   if near_due then
-    if not slice_on and rate.crossed(rate.due_near and "st_near" or "st", STATE_INTERVAL * 10) then
+    if not slice_on and rate.crossed((rate.due_near and not yield_near) and "st_near" or "st", STATE_INTERVAL * 10) then
       s.working = {}
     end
     nr = state_region(surface, s, 0)
@@ -1221,12 +1326,16 @@ local function send_gates(surface, s)
     s.gates, s.gate_sent, s.gate_scan, s.gate_dirty = nil, nil, nil, nil
     return
   end
+  local bud_acct = perf.on("budget_account")
+  if bud_acct and budget.left() <= 0 then
+    return
+  end
   local t = game.tick
   local looked = false
+  local factor = rate.factor("mv")
   if perf.on("gc_lean") then
     local f = s.focus
     local n = math.min(GATE_NEAR, f.r)
-    local factor = rate.factor("mv")
     local gs = s.gate_scan
     local look_every = (s.gates and #s.gates > 0) and GATE_LOOK_LEAN or GATE_LOOK
     local need_scan = not s.gates or not gs or s.gate_dirty
@@ -1265,10 +1374,14 @@ local function send_gates(surface, s)
   if #gates == 0 then
     if looked then
       s.gate_sent = {}
+      if bud_acct then
+        budget.spend(2, "gates")
+      end
     end
     return
   end
-  if not looked and t % GATE_TICKS ~= 0 then
+  local gate_every = perf.on("spread_bursts") and (GATE_TICKS * factor) or GATE_TICKS
+  if not looked and t % gate_every ~= 0 then
     return
   end
   local sent = s.gate_sent
@@ -1304,6 +1417,9 @@ local function send_gates(surface, s)
     end
   end
   M.counts.gate_reads = M.counts.gate_reads + #gates
+  if bud_acct then
+    budget.spend((looked and 2 or 0) + math.max(1, math.ceil(#gates * 0.25)), "gates")
+  end
   if #changes > 0 then
     transport.send_states(changes, nil, nil, true)
   end
@@ -1313,7 +1429,8 @@ function M.tick()
   local s = storage.f3d
   local surface = world.surface()
   local interval = settings.global["f3d-mover-interval"].value
-  local mv_cap = (perf.on("near_rate") and (s.mv_scan and s.mv_scan.n or 0) <= NEAR_MOVER_COUNT_CAP)
+  local yield_near = perf.on("near_rate_yield") and rate.level() >= 3
+  local mv_cap = (not yield_near and perf.on("near_rate") and (s.mv_scan and s.mv_scan.n or 0) <= NEAR_MOVER_COUNT_CAP)
     and NEAR_MOVER_PERIOD_CAP or nil
   if rate.due("mv", interval, nil, mv_cap) then
     send_movers(surface, s, rate.period("mv", interval, nil, mv_cap))

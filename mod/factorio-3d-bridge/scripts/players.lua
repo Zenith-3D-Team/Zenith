@@ -1,8 +1,11 @@
 -- The other players on the server, for Factorio's players list and the names over their
--- characters (the characters themselves come with the movers). Read-only.
+-- characters (the characters themselves come with the movers), and where the connected ones are on
+-- the surface the client's world shows (`plp`, once a second while they move), for the map and the
+-- minimap. Read-only.
 
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
+local world = require("scripts.world")
 
 local M = {}
 
@@ -60,7 +63,7 @@ local function player_list()
   return list, me and me.index or 0, c and c.unit_number or 0
 end
 
-function M.tick()
+local function tick_list()
   -- Its own phase: the bridge's periodic jobs all fell on the same tick once a second (budget.lua).
   if (game.tick + 31) % INTERVAL ~= 0 then
     return
@@ -80,9 +83,60 @@ function M.tick()
   transport.send_now({ t = "pl", me = me, u = unit, l = list })
 end
 
+-- [index, x, y (1/256 tile), direction] of each connected player but the client's own, on the
+-- surface the client's world shows (world.surface), with that surface's index: Factorio's map and
+-- minimap draw the other players where they are, however far away.
+local function positions(me)
+  local surface = world.surface()
+  local list = {}
+  if not (surface and surface.valid) then
+    return list, 0
+  end
+  for _, p in pairs(game.players) do
+    if p.connected and p.index ~= me then
+      local c = get(p, "character")
+      local on = (c and c.valid and c.surface) or get(p, "physical_surface") or get(p, "surface")
+      local pos = (c and c.valid and c.position) or get(p, "physical_position") or get(p, "position")
+      if on and on.index == surface.index and pos then
+        list[#list + 1] = { p.index, math.floor((pos.x or pos[1] or 0) * 256 + 0.5), math.floor((pos.y or pos[2] or 0) * 256 + 0.5),
+          (c and c.valid and tonumber(get(c, "direction"))) or 0 }
+      end
+    end
+  end
+  return list, surface.index
+end
+
+local function tick_positions()
+  if (game.tick + 47) % INTERVAL ~= 0 then
+    return
+  end
+  local s = storage.f3d
+  local c = puppet.get()
+  local me = c and (puppet.player_of(c) or puppet.held_for())
+  local list, si = positions(me and me.index or 0)
+  -- Only a move of half a tile or more counts, so players standing still cost nothing.
+  local parts = { si }
+  for _, r in ipairs(list) do
+    parts[#parts + 1] = table.concat({ r[1], math.floor(r[2] / 128), math.floor(r[3] / 128), r[4] }, "/")
+  end
+  local sig = table.concat(parts, ",")
+  if s.plp_sig == sig and game.tick - (s.plp_tick or 0) < RESEND_TICKS then
+    return
+  end
+  s.plp_sig, s.plp_tick = sig, game.tick
+  transport.send_now({ t = "plp", si = si, l = list })
+end
+
+function M.tick()
+  tick_list()
+  tick_positions()
+end
+
 function M.send_initial()
   storage.f3d.pl_sig = nil
   storage.f3d.pl_tick = -RESEND_TICKS
+  storage.f3d.plp_sig = nil
+  storage.f3d.plp_tick = -RESEND_TICKS
 end
 
 return M

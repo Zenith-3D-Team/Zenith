@@ -42,6 +42,7 @@ func _run() -> void:
 	var shared_was := FrameBudget.shared
 	FrameBudget.shared = false
 	_unit()
+	_cut_detect()
 	var cam := Camera3D.new()
 	root.add_child(cam)
 	cam.fov = 50.0
@@ -56,10 +57,13 @@ func _run() -> void:
 		ModelLods._levels[m] = [[lod, err]]
 		_meshes.append(m)
 
-	for mode_on: bool in [true, false]:
+	var settle_was := ViewAhead.settle_view
+	for mode: String in ["new", "whole", "old"]:
+		var mode_on := mode != "old"
 		ViewAhead.on = mode_on
+		ViewAhead.settle_view = mode != "whole"
 		ViewAhead.reset()
-		var tag := "new" if mode_on else "old"
+		var tag := mode
 		var w: Node = _world()
 		var a = _chunk(w, Vector2i.ZERO)
 		var b = _chunk(w, FAR_CHUNK)
@@ -90,6 +94,15 @@ func _run() -> void:
 		check(_levels(b) == MODELS, "%s: let go, the far chunk back at its coarse level (%d)" % [tag, _levels(b)])
 
 		# 2. A cut seen: the camera jumps to the far chunk; one frame picks every level, no cross-fades.
+		# (F2: a chunk behind the camera there, two chunks south, is left for the frames after.)
+		var behind = _chunk(w, FAR_CHUNK + Vector2i(0, 2))
+		w._held[FAR_CHUNK + Vector2i(0, 2)] = true
+		w._lod_soon(FAR_CHUNK + Vector2i(0, 2))  # (as a chunk's build asks)
+		var settle_frames := 0
+		while _levels(behind) != MODELS and settle_frames < 40:
+			w._update_lods(0.016)
+			settle_frames += 1
+		check(_levels(behind) == MODELS, "%s: the chunk behind the cut's view coarse before it (%d)" % [tag, _levels(behind)])
 		ViewAhead.cut_now(cam.global_position)
 		ViewAhead._frame = -1  # the next frame (a script's first frames can share a process frame number)
 		cam.global_position = there
@@ -102,9 +115,57 @@ func _run() -> void:
 		else:
 			check(not w.cut_frame and _levels(b) > 0,
 				"old: the frame of the cut still has %d of %d models coarse (switch cap 16 a frame)" % [_levels(b), MODELS])
+		if mode_on and ViewAhead.settle_view:
+			check(_levels(behind) == MODELS, "new (F2): the chunk behind the cut's view is not settled in the cut's frame (%d coarse)" % _levels(behind))
+			var after := 0
+			while _levels(behind) != 0 and after < 30:
+				w.cut_frame = false
+				w._update_lods(0.016)
+				after += 1
+			check(_levels(behind) == 0 and _fades(behind) == 0,
+				"new (F2): it follows in %d frames under the cap, without cross-fades (%d coarse, %d fading)" % [after, _levels(behind), _fades(behind)])
+		elif mode_on:
+			check(_levels(behind) == 0, "new, --cut-settle=whole: the chunk behind settled in the cut's frame too")
 		w.cut_frame = false
 		w.queue_free()
 		await process_frame
+
+	# 4. cam-spike F3: at most LOD_FADE_CAP cross-fades start a frame (`--lod-snap-motion=flat`: up to the switch cap).
+	ViewAhead.on = true
+	ViewAhead.reset()
+	var snap3d_was: bool = World.lod_snap_motion_3d
+	for motion_3d: bool in [true, false]:
+		World.lod_snap_motion_3d = motion_3d
+		var tag := "new" if motion_3d else "flat"
+		var w: Node = _world()
+		var b = _chunk(w, FAR_CHUNK)
+		w._held[FAR_CHUNK] = true
+		cam.global_position = Vector3(16.0, ChunkView.LOD_HEIGHT + 1.0, 16.0)
+		cam.look_at(Vector3(16.0, 0.0, -16.0), Vector3.UP)
+		for i in 4:
+			w._update_lods(0.016)
+		for i in 3:
+			w._update_lods(1.0)  # (the fades to the coarse level ended)
+		check(_fades(b) == 0 and _levels(b) == MODELS, "%s: far chunk coarse, nothing fading (%d)" % [tag, _fades(b)])
+		cam.global_position = Vector3(FAR_CHUNK.x * 32.0 + 16.0, ChunkView.LOD_HEIGHT + 1.0, 16.0)  # (no cut: _process is off)
+		w._update_lods(0.016)
+		var switched: int = MODELS - _levels(b)
+		var fading := _fades(b)
+		if motion_3d:
+			check(switched == 16 and fading == World.LOD_FADE_CAP,
+				"new: %d switches in a frame, %d of them cross-faded (cap %d)" % [switched, fading, World.LOD_FADE_CAP])
+		else:
+			check(switched == 16 and fading == 16, "flat: %d switches in a frame, all %d cross-faded" % [switched, fading])
+		w.queue_free()
+		await process_frame
+	World.lod_snap_motion_3d = snap3d_was
+	ChunkView.fade_budget = -1
+	# The speed the snap goes by: a climb and a zoom count, as sideways motion did.
+	var climb: float = World.lod_motion_speed(Vector3(0, 41.4, 0), Vector3(0, 40, 0), 0.01, 0.01, 0.016)
+	var zoom: float = World.lod_motion_speed(Vector3(0, 40, 0), Vector3(0, 40, 0), 0.0105, 0.01, 0.016)
+	check(ChunkView.should_snap_for_speed(climb) and ChunkView.should_snap_for_speed(zoom)
+		and not ChunkView.should_snap_for_speed(World.lod_motion_speed(Vector3(0, 40.1, 0), Vector3(0, 40, 0), 0.01, 0.01, 0.016)),
+		"new: a climb of 87 tiles/s (%.0f) and a 5%% zoom in a frame (%.0f) snap, a slow rise doesn't" % [climb, zoom])
 
 	# 3. Far merges: a chunk far from the camera merges; announced ahead it is whole again, camera not moved.
 	for mode_on: bool in [true, false]:
@@ -156,6 +217,7 @@ func _run() -> void:
 		await process_frame
 
 	ViewAhead.on = on_was
+	ViewAhead.settle_view = settle_was
 	FrameBudget.shared = shared_was
 	ViewAhead.reset()
 	for m in _meshes:
@@ -189,6 +251,79 @@ func _unit() -> void:
 	ViewAhead.prepare("a", Vector3(1, 2, 3), Vector3.ZERO, 5.0)
 	check(not ViewAhead.active(), "--cut-lods=old: announcing is ignored")
 	ViewAhead.on = true
+
+
+## One frame of `delta` s with the camera at `pos`: whether view_ahead.gd calls it a cut.
+func _frame_at(pos: Vector3, delta: float) -> bool:
+	ViewAhead._frame = -1  # (a script's calls share a process frame)
+	return ViewAhead.cut_now(pos, delta)
+
+
+## cam-spike F1 (`--cut-detect=old` for before): a cut only where the camera leaves the line its velocity
+## carries it on; each case also run the old way, which the change must differ from.
+func _cut_detect() -> void:
+	var was := ViewAhead.detect_predicted
+	for predicted: bool in [true, false]:
+		ViewAhead.detect_predicted = predicted
+		var tag := "new" if predicted else "old"
+		# A 128 tiles/s flight through one 300 ms frame (38 tiles in it).
+		ViewAhead.reset()
+		var x := 0.0
+		var cuts := 0
+		for i in 20:
+			x += 128.0 * 0.016
+			cuts += int(_frame_at(Vector3(x, 40.0, 0.0), 0.016))
+		x += 128.0 * 0.3
+		var slow_cut := _frame_at(Vector3(x, 40.0, 0.0), 0.3)
+		for i in 10:
+			x += 128.0 * 0.016
+			cuts += int(_frame_at(Vector3(x, 40.0, 0.0), 0.016))
+		if predicted:
+			check(not slow_cut and cuts == 0, "new: a 128 tiles/s flight through a 300 ms frame is no cut (%d cuts)" % cuts)
+		else:
+			check(slow_cut, "old: the 300 ms frame of a 128 tiles/s flight was a cut")
+		# Moved a frame late (a mover after the world, as the stutter probe): the world sees each step with the next
+		# frame's length; frames of 16 and 250 ms mixed.
+		ViewAhead.reset()
+		x = 0.0
+		var late_cuts := 0
+		var lens := [0.016, 0.016, 0.25, 0.016, 0.016, 0.2, 0.016, 0.3, 0.016, 0.016, 0.016, 0.25, 0.016]
+		for i in range(1, lens.size()):
+			x += 128.0 * float(lens[i - 1])
+			late_cuts += int(_frame_at(Vector3(x, 40.0, 0.0), float(lens[i])))
+		if predicted:
+			check(late_cuts == 0, "new: a 128 tiles/s flight moved a frame late through 200-300 ms frames is no cut (%d)" % late_cuts)
+		else:
+			check(late_cuts > 0, "old: it cut %d frames" % late_cuts)
+		# The rig's glide from 500 tiles off (an eighth of the way a frame at 60 fps).
+		ViewAhead.reset()
+		var at := Vector3(500.0, 40.0, 0.0)
+		cuts = int(_frame_at(at, 0.016))
+		for i in 90:
+			at.x -= at.x / 8.0
+			cuts += int(_frame_at(at, 0.016))
+		if predicted:
+			check(cuts <= 1, "new: a glide of 500 tiles is one cut at most (%d)" % cuts)
+		else:
+			check(cuts > 1, "old: a glide of 500 tiles cut %d frames" % cuts)
+		# A real jump in steady flight still cuts that frame; a second within CUT_QUIET_MSEC only if announced.
+		ViewAhead.reset()
+		x = 0.0
+		for i in 10:
+			x += 1.0
+			_frame_at(Vector3(x, 40.0, 0.0), 0.016)
+		x += 400.0
+		check(_frame_at(Vector3(x, 40.0, 0.0), 0.016), "%s: a 400-tile jump in flight is a cut" % tag)
+		x += 400.0
+		var again := _frame_at(Vector3(x, 40.0, 0.0), 0.016)
+		if predicted:
+			check(not again, "new: a second jump within %d ms is no cut" % ViewAhead.CUT_QUIET_MSEC)
+		else:
+			check(again, "old: a second jump straight after is a cut")
+		ViewAhead.mark_cut()
+		check(_frame_at(Vector3(x, 40.0, 0.0), 0.016), "%s: an announced cut is one whatever came before" % tag)
+	ViewAhead.detect_predicted = was
+	ViewAhead.reset()
 
 
 func _tri_mesh() -> ArrayMesh:

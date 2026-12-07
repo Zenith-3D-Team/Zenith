@@ -101,6 +101,21 @@ uniform float crevice = 0.3;
 // whether they stop where the mipmaps have already blurred them away (RELIEF_SHARP, RELIEF_GONE).
 uniform bool ground_relief = true;
 uniform bool relief_fades = true;
+// EXPERIMENT (exp/brick-depth): stone path's bricks given depth from Factorio's own picture. Height = the
+// picture's brightness against its neighbourhood (dark grout sunk, light stones raised), stepped through along the
+// view (parallax occlusion), with the sun's shadow from the stones into the grout and a normal from the height.
+uniform bool brick_depth = true;
+// Per layer (terrain_textures.gd DEPTH): x tiles from the highest to the lowest point (0: no depth), y the
+// brightness / neighbourhood at or under which it is lowest, z at or over which highest, w the material block's
+// size in tiles (concrete's) or 0 for the variant rows' 4 / 2 / 1.
+uniform vec4 tile_depth[96];
+uniform float depth_scale = 1.0;
+uniform float brick_normal = 1.0;
+uniform float brick_shadow = 0.6;
+uniform float brick_ao = 0.6;
+// Shadow and AO strength grow with the tile's depth up to this depth (stone path 0.045); 0 = full strength at any depth.
+uniform float depth_ref = 0.045;
+global uniform vec3 f3d_exp_sun_dir;
 
 const vec2 SLOT = vec2(1.0 / 32.0, 1.0 / 16.0);
 // One texel of a tile picture, in tiles (terrain_textures.gd: 64 pixels a tile).
@@ -115,6 +130,12 @@ const float RELIEF_GONE = 3.0;
 
 float luma(vec3 c) {
 	return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float brick_height(int layer, vec2 uvq, float lod, float lo, float hi) {
+	float l = luma(textureLod(tiles, vec3(uvq, float(layer)), lod + 0.6).rgb);
+	float a = luma(textureLod(tiles, vec3(uvq, float(layer)), max(lod + 2.5, 3.2)).rgb);
+	return smoothstep(lo, hi, l / max(a, 0.002));
 }
 
 varying vec3 world_pos;
@@ -258,6 +279,9 @@ void fragment() {
 	float pbr_rough = -1.0;
 	float pbr_rough_w = 0.0;
 	float cavity = 0.0;
+	vec2 brick_grad = vec2(0.0);
+	float brick_lit = 1.0;
+	float brick_occ = 0.0;
 	// The noise's tilt of the normal (the picture's relief is added to it at the end).
 	vec2 noise_grad = vec2(0.0);
 	if (textured && own >= 0) {
@@ -283,9 +307,71 @@ void fragment() {
 				vec2 f_pom = clamp(f + shift, 0.5 / 64.0, 1.0 - 0.5 / 64.0);
 				uv = UV + (f_pom - f) * SLOT;
 			}
+			vec4 td = tile_depth[own];
+			float deep = td.x * depth_scale;
+			bool brick = brick_depth && ground_relief && top > 0.5 && deep > 0.0 && sharp > 0.0;
+			if (brick) {
+				vec2 tex_sz = vec2(textureSize(tiles, 0).xy);
+				float lod = max(0.0, log2(max(length(duv_x * tex_sz), length(duv_y * tex_sz))));
+				vec3 vdir = normalize(INV_VIEW_MATRIX[3].xyz - world_pos);
+				// The variant block this tile is part of (terrain_textures.gd: rows 0-7 4x4 variants, 8-9 2x2, 10 1x1),
+				// so the parallax runs on across the block's tiles and stops only at its edge.
+				vec2 corner = round((UV - f * SLOT) / SLOT);
+				float n = td.w > 0.5 ? td.w : (corner.y < 7.5 ? 4.0 : (corner.y < 9.5 ? 2.0 : 1.0));
+				vec2 bo = floor((corner + 0.01) / n) * n;
+				vec2 fb = corner - bo + f;  // position in the block, tiles
+				vec2 lo_b = vec2(0.5 / 64.0), hi_b = vec2(n - 0.5 / 64.0);
+				// The block position moves this far (tiles) per unit of depth (0 top .. 1 grout bottom), away from the camera.
+				float dk = depth_ref > 0.0 ? clamp(deep / depth_ref, 0.0, 1.0) : 1.0;
+				vec2 per = -vdir.xz / max(vdir.y, 0.25) * deep * sharp;
+				float steps = mix(28.0, 10.0, clamp(vdir.y, 0.0, 1.0));
+				float dstep = 1.0 / steps;
+				vec2 pb = fb;
+				float depth = 0.0;
+				float surf = 1.0 - brick_height(own, (bo + pb) * SLOT, lod, td.y, td.z);
+				float prev_depth = 0.0, prev_surf = surf;
+				for (int i = 0; i < 32; i++) {
+					if (depth >= surf || float(i) >= steps) break;
+					prev_depth = depth; prev_surf = surf;
+					depth += dstep;
+					pb = clamp(fb + per * depth, lo_b, hi_b);
+					surf = 1.0 - brick_height(own, (bo + pb) * SLOT, lod, td.y, td.z);
+				}
+				// Refine between the last two steps where the ray crossed the surface.
+				float a0 = prev_surf - prev_depth, a1 = surf - depth;
+				float t = clamp(a0 / max(a0 - a1, 1e-4), 0.0, 1.0);
+				float hit = mix(prev_depth, depth, t);
+				pb = clamp(fb + per * hit, lo_b, hi_b);
+				uv = (bo + pb) * SLOT;
+				float h = 1.0 - hit;
+				// Normal from the height around the hit (one texel-ish, wider when zoomed out).
+				float e = exp2(lod) / 64.0 * 1.5 + 1.0 / 64.0;
+				float hx = brick_height(own, (bo + clamp(pb + vec2(e, 0.0), lo_b, hi_b)) * SLOT, lod, td.y, td.z);
+				float hx2 = brick_height(own, (bo + clamp(pb - vec2(e, 0.0), lo_b, hi_b)) * SLOT, lod, td.y, td.z);
+				float hy = brick_height(own, (bo + clamp(pb + vec2(0.0, e), lo_b, hi_b)) * SLOT, lod, td.y, td.z);
+				float hy2 = brick_height(own, (bo + clamp(pb - vec2(0.0, e), lo_b, hi_b)) * SLOT, lod, td.y, td.z);
+				brick_grad = vec2(hx - hx2, hy - hy2) / (2.0 * e) * deep * brick_normal * sharp;
+				// The sun's shadow: walk from the hit towards the sun; a stone above the ray shades it.
+				vec3 sd = normalize(f3d_exp_sun_dir);
+				if (sd.y > 0.02 && brick_shadow > 0.0) {
+					vec2 sper = sd.xz / max(sd.y, 0.2) * deep;
+					float occl = 0.0;
+					for (int k = 1; k <= 8; k++) {
+						float up = hit * float(k) / 8.0;
+						float dd = hit - up;  // the ray's depth there
+						vec2 ps = clamp(pb + sper * up, lo_b, hi_b);
+						float ss = 1.0 - brick_height(own, (bo + ps) * SLOT, lod, td.y, td.z);
+						occl = max(occl, smoothstep(0.0, 0.08, dd - ss));
+					}
+					brick_lit = 1.0 - brick_shadow * dk * occl * sharp;
+				}
+				brick_occ = brick_ao * dk * smoothstep(0.15, 0.85, 1.0 - h) * sharp;
+			}
 			vec3 c0 = textureGrad(tiles, vec3(uv, float(own)), duv_x, duv_y).rgb;
 			albedo = c0 * texture_gain;
-			if (pbr_idx >= 0) {
+			if (brick) {
+				// nothing more: the bricks' own relief is above
+			} else if (pbr_idx >= 0) {
 				vec4 ps = textureGrad(tiles_pbr, vec3(uv, float(pbr_idx)), duv_x, duv_y);
 				if ((pbr_flags & 1) != 0) {
 					vec2 nxy = ps.rg * 2.0 - 1.0;
@@ -463,6 +549,9 @@ void fragment() {
 		}
 		relief *= own_share;
 		cavity *= own_share;
+		brick_grad *= own_share;
+		brick_lit = mix(1.0, brick_lit, own_share);
+		brick_occ *= own_share;
 		// Natural ground's matte, a floor's smoother (the wet shore above keeps its own).
 		roughness = mix(ground_roughness, floor_roughness, is_floor);
 	} else if (top > 0.5) {
@@ -522,7 +611,10 @@ void fragment() {
 		vec4 ds = textureGrad(decor_sheet, sheet_uv, sheet_dx, sheet_dy);
 		float da = ds.a * smoothstep(0.75, 0.9, hill_normal.y);
 		float grown = decor_raised_shade > 0.0 ? grass_grow(w) : 0.0;
-		albedo = mix(albedo, ds.rgb * (1.0 - decor_raised_shade * grown), da);
+		float w_decor = foliage_wilt_at(w);
+		vec3 ds_col = wilt_plant_albedo(ds.rgb * (1.0 - decor_raised_shade * grown), w_decor, w);
+		da *= mix(1.0, 0.74, clamp(w_decor, 0.0, 1.0));
+		albedo = mix(albedo, ds_col, da);
 		roughness = mix(roughness, 1.0, da);
 		specular = mix(specular, plant_specular(), da);
 		relief *= 1.0 - da;
@@ -531,7 +623,7 @@ void fragment() {
 		noise_grad *= 1.0 - da;
 	}
 
-	ALBEDO = albedo;
+	ALBEDO = albedo * brick_lit;
 	EMISSION = lamp_light_emission(ALBEDO, world_pos.xz, max(world_pos.y, 0.0), top);
 	ROUGHNESS = roughness;
 	METALLIC = 0.0;
@@ -541,12 +633,12 @@ void fragment() {
 	// light here (the environment's light affect times its AO channel affect, 0.5 x 0.5), and the
 	// ground round the buildings, nearly all lit by the sun, showed almost none. The picture's own
 	// crevices are the ground's occlusion (Godot takes the darker of it and SSAO).
-	AO = 1.0 - crevice * mix(1.0, 0.5, is_floor) * cavity;
+	AO = (1.0 - crevice * mix(1.0, 0.5, is_floor) * cavity) * (1.0 - brick_occ);
 	AO_LIGHT_AFFECT = ssao_on_sunlight * f3d_look_ao_direct;
 
 	if (top > 0.5) {
 		// The noise's tilt, then the picture's own relief.
-		vec2 grad = noise_grad + pbr_grad;
+		vec2 grad = noise_grad + pbr_grad + brick_grad;
 		grad += relief * relief_height * mix(1.0, floor_relief, is_floor);
 		if (f3d_weather_wet.x > 0.001 || f3d_weather_wet.z > 0.001) {
 			weather_apply_ground(w, hill_normal, cavity, is_floor, length(VERTEX), ALBEDO, ROUGHNESS, SPECULAR, grad, EMISSION, vec3(0.45, 0.52, 0.62));

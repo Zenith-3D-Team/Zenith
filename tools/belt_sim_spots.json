@@ -1,0 +1,62 @@
+{
+  "save": "Zenith Test.zip",
+  "notes": "Surveyed 32x32 factory clusters in Zenith Test.zip across splitters, red-circuit bus, slow/sparse science labs, smelting+sideloading, dense undergrounds+inserters, train balancer, and sparse control.",
+  "spots": [
+    {
+      "id": "bus_splitters",
+      "name": "Main bus & splitter matrix",
+      "at": [-62, -26],
+      "size": 64,
+      "aspects": ["accuracy", "vacuums", "unison", "motion"],
+      "description": "Dense main bus with multi-lane splitters, balancers, fast/turbo belts, and full/partial lanes."
+    },
+    {
+      "id": "bus_red_circuits",
+      "name": "Red circuit bus & splitter cluster",
+      "at": [-180, -23],
+      "size": 64,
+      "aspects": ["accuracy", "vacuums", "unison", "motion", "load"],
+      "description": "High-density bus (b~599, ug~84, sp~26) with backed-up/sparse advanced circuits and mixed belt tiers."
+    },
+    {
+      "id": "science_labs",
+      "name": "Science lab array",
+      "at": [-16, 48],
+      "size": 64,
+      "aspects": ["accuracy", "vacuums", "unison", "motion"],
+      "description": "Research labs (lab=6, ins=25) fed by sparse moving science pack lanes over express belts and turbo undergrounds."
+    },
+    {
+      "id": "smelting_sideload",
+      "name": "Furnace & sideload feeds",
+      "at": [-176, -80],
+      "size": 64,
+      "aspects": ["accuracy", "vacuums", "unison", "motion"],
+      "description": "Furnace/assembler columns (fur=2, asm=21, ins=49) mixing yellow and turbo belts with inserter takes and side-loading."
+    },
+    {
+      "id": "undergrounds_circuits",
+      "name": "Dense undergrounds & inserters",
+      "at": [-272, 16],
+      "size": 64,
+      "aspects": ["accuracy", "vacuums", "unison", "motion"],
+      "description": "Assembler subfactory (asm=41, ins=129, ug=39) with dense express underground weaving and heavy inserter activity."
+    },
+    {
+      "id": "train_balancer",
+      "name": "Train station & turbo balancer",
+      "at": [-80, 176],
+      "size": 64,
+      "aspects": ["accuracy", "vacuums", "unison", "motion"],
+      "description": "Train unload station (tr=3, ins=60, sp=12) feeding a 135-belt turbo steel/calcite balancer."
+    },
+    {
+      "id": "quiet_control",
+      "name": "Sparse bus edge control",
+      "at": [-272, -14],
+      "size": 64,
+      "aspects": ["accuracy", "vacuums", "unison", "motion"],
+      "description": "Established Zenith Test baseline control area."
+    }
+  ]
+}

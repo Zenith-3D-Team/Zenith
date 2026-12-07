@@ -266,8 +266,9 @@ check(all(a[0] in dels for a in adds), f"cut (Ctrl+X) over ghosts removes them a
 send({"t": "copy", "x1": fixed(5), "y1": fixed(5), "x2": fixed(11), "y2": fixed(8), "cut": 0, "bp": 1})
 tick(2)
 bp_slots = [i for i in range(1, 81) if inv[i].valid_for_read and inv[i].name == "blueprint"]
-check(len(bp_slots) >= 1 and any(m["text"] == "Blueprint added to the inventory" for m in of_type(take(), "msg")),
-      "Alt+B's area becomes a blueprint in the inventory")
+w2b = [m for m in of_type(take(), "msg") if m["text"] == "Blueprint added to the inventory"]
+check(len(bp_slots) >= 1 and w2b, "Alt+B's area becomes a blueprint in the inventory")
+check(all("s" not in m and "rf" not in m for m in w2b), f"W2b: a confirmation (blueprint added) is information: no s, no rf: {w2b}")
 # to: Select new contents, into that blueprint, its name kept.
 inv[bp_slots[0]].label = "Keep me"
 before = len([i for i in range(1, 81) if inv[i].valid_for_read and inv[i].name == "blueprint"])
@@ -677,6 +678,7 @@ send({"t": "pedia", "kind": "item", "name": "no-such-item"})
 send({"t": "pedia", "kind": "recipe", "name": "uranium-processing"})
 send({"t": "pedia", "kind": "entity", "name": "huge-rock"})
 send({"t": "pedia", "kind": "recipe", "name": "transport-belt"})
+send({"t": "pedia", "kind": "entity", "name": "stone-wall"})
 for n in ("firearm-magazine", "pistol", "grenade", "heavy-armor"):
     send({"t": "pedia", "kind": "item", "name": n})
 tick(12)  # answered under the work budget (requests.lua), a few a tick
@@ -703,6 +705,9 @@ check(magazine.get("mag") == 10 and magazine.get("ammo") == "bullet" and magazin
       and pages.get(("item", "grenade"), {}).get("d", {}).get("arange") == 15
       and armor.get("res") == [["physical", 6, 30], ["explosion", 20, 30], ["fire", 0, 30]],
       f"ammo: magazine size, category, damage; a gun's and a capsule's range; armour's resistances in order: {magazine} {pistol} {armor.get('res')}")
+wall = pages.get(("entity", "stone-wall"), {}).get("d", {})
+check(wall.get("hres") == 1 and "hres" not in belt.get("entity", {}),
+      f"hres (tooltips list health and resistances) only where hide_resistances is false: {wall.get('hres')} {belt.get('entity', {}).get('hres')}")
 uran = pages.get(("recipe", "uranium-processing"), {}).get("d", {})
 rock = pages.get(("entity", "huge-rock"), {}).get("d", {})
 check(uran.get("prod_detail") == [[0.007, 1, 1], [0.993, 1, 1]] and rock.get("mine_detail") == [[1, 24, 50], [1, 24, 50]]
@@ -1158,6 +1163,29 @@ send({"t": "set_splitter", "u": spl.unit_number, "i": "left", "o": "right", "f":
 tick(2)
 gui = guis(take(), spl)
 check(gui and gui[-1]["spl"] == {"i": "left", "o": "right", "f": "iron-plate"}, f"set_splitter: {gui[-1:]}")
+# Alt-mode's priority arrows: extra.spr / aiu spr (input then output side, l/n/r).
+spl_state = lua.eval('function(e) local i, a, v, s = package.loaded["scripts.alt_mode"].state(e) return s, v end')
+spl_spr, spl_sig = spl_state(spl)
+check(spl_spr == "lr" and str(spl_sig).endswith("#lr"), f"alt_mode.state gives a splitter's priorities: {spl_spr!r} {spl_sig!r}")
+send({"t": "set_splitter", "u": spl.unit_number, "i": "none", "o": "none", "f": ""})
+tick(1)
+check(spl_state(spl)[0] is None, "no priorities: no extra.spr")
+send({"t": "set_splitter", "u": spl.unit_number, "i": "none", "o": "left"})
+tick(1)
+# (Its chunk subscribed for the check, as a client that has it loaded; put back after.)
+lua.eval("""function(e)
+  local subs = storage.f3d.subs
+  local k = math.floor(e.position.x / 32) .. "," .. math.floor(e.position.y / 32)
+  local was = subs[k]
+  subs[k] = subs[k] or true
+  package.loaded["scripts.alt_mode"].check(e, nil)
+  subs[k] = was
+end""")(spl)
+g.package.loaded["scripts.transport"].flush_priority()
+g.package.loaded["scripts.transport"].flush()
+spl_msgs = take()
+spl_aiu = [r for m in spl_msgs if m.get("t") == "aiu" for r in (m.get("spr") or []) if r[0] == spl.unit_number]
+check(spl_aiu and spl_aiu[-1][1] == "nl", f"the open splitter's new priorities come in aiu spr: {spl_aiu}")
 sw = spawn("power-switch", -3.0, -1.0, force="player")
 send(open_cmd(sw))
 send({"t": "set_switch", "u": sw.unit_number, "on": 1})
@@ -1241,6 +1269,7 @@ check(ccol and ccol[-1]["c"] == [10, 200, 30] and abs(pc.g - 200 / 255) < 1e-6,
       f"set_char_color sets the character's colour and ccol says so: {ccol}")
 
 F.network = F.make_network(7, lua.table_from([3, 5, 1, 2]), lua.table_from([lua.table_from(["iron-plate", 50]), lua.table_from(["copper-plate", 80])]))
+g.storage.f3d.ln_idle = None
 px, py = g.storage.f3d.puppet.position.x, g.storage.f3d.puppet.position.y
 req = spawn("requester-chest", px + 2.5, py + 1.5, force="player")
 sto = spawn("storage-chest", px + 3.5, py + 1.5, force="player")
@@ -1458,7 +1487,7 @@ take()
 px, py = g.storage.f3d.puppet.position.x, g.storage.f3d.puppet.position.y
 demo = F.add_segmented_unit(F.surface, "small-demolisher", "small-demolisher-segment",
                             lua.table_from([lua.table_from([px + 6, py, 0.25]), lua.table_from([px + 11, py, 0.25])]))
-tick(2)
+tick(120)
 seg = [r for m in of_type(take(), "seg") for r in m["l"] if r[0] == demo.unit_number]
 check(seg and seg[-1][1] == eid["small-demolisher"] and seg[-1][2] == [eid["small-demolisher-segment"], fixed(px + 6), fixed(py), 250,
                                                                      eid["small-demolisher-segment"], fixed(px + 11), fixed(py), 250],
@@ -1504,7 +1533,11 @@ tower.owned_plants = lua.table_from([plant])
 pod = spawn("small-stomper-pentapod", px + 8.0, py - 6.0, force="enemy")
 nest = spawn("gleba-spawner", px + 14.5, py - 8.5, force="enemy")
 nest.units = lua.table_from([pod])
+if g.storage.f3d.planets_empty is not None:
+    g.storage.f3d.planets_empty.sp = None
 cold = spawn("inserter", px - 3.5, py + 3.5, force="player", frozen=True)
+# Nauvis needs no heating (fz's scan is skipped under event_gate); this check stands in for Aquilo.
+F.surface.planet.prototype.entities_require_heating = True
 F["raise"]("on_tower_planted_seed", lua.table_from({"tower": tower, "plant": plant, "seed": lua.table_from({"name": "yumako-seed"})}))
 tick(1)
 check([m for m in of_type(take(), "add") if m["e"][2:4] == [fixed(px + 4.5), fixed(py + 4.5)]], "a plant the tower planted is added to the world")
@@ -1519,6 +1552,21 @@ sp = [v for m in of_type(msgs, "sp") for v in m["l"]]
 check([nest.unit_number, 1] in [sp[i:i + 2] for i in range(0, len(sp), 2)], f"sp: a spawner and its units out: {sp}")
 fz = [v for m in of_type(msgs, "fz") for v in m["l"]]
 check(cold.unit_number in fz, f"fz: a frozen inserter: {fz}")
+# Where the planet's machines need no heating, event_gate skips the scan; with event_gate off it scans anyway.
+F.surface.planet.prototype.entities_require_heating = False
+tick(1)
+while g.game.tick % 60:
+    tick(1)
+fz_skip = [v for m in of_type(take(), "fz") for v in m["l"]]
+check(cold.unit_number not in fz_skip, f"fz: no scan on a planet without heating (event_gate): {fz_skip}")
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate off"}))
+tick(1)
+while g.game.tick % 60:
+    tick(1)
+fz_off = [v for m in of_type(take(), "fz") for v in m["l"]]
+check(cold.unit_number in fz_off, f"fz: event_gate off scans whatever the planet: {fz_off}")
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate default"}))
+F.surface.planet.prototype.entities_require_heating = True
 tick(4)
 legs = [r for m in of_type(take(), "legs") for r in m["l"] if r[0] == pod.unit_number]
 check(legs and len(legs[-1][1]) == 10 and legs[-1][1][:2] == [fixed(px + 8.0 - 3.7), fixed(py - 6.0 - 5.1)],
@@ -1934,6 +1982,9 @@ plat2 = g.game.forces.player.platforms[2]
 check(plat2 is not None and plat2.state == g.defines.space_platform_state.waiting_for_starter_pack and plat2.space_location.name == "nauvis"
       and puppet.get_main_inventory().get_item_count("space-platform-starter-pack") == 1,
       f"plat_new: a platform over the planet waits for the pack, which stays in the inventory: {texts(msgs)}")
+w2b_np = [m for m in of_type(msgs, "msg") if m["text"].startswith("New platform")]
+check(w2b_np and all("s" not in m and "rf" not in m for m in w2b_np),
+      f"W2b: 'New platform ...' is a confirmation: no s, no rf (no refusal sound): {w2b_np}")
 
 pp = puppet.position
 silo_e = spawn("rocket-silo", pp.x + 7.5, pp.y + 0.5, force="player")
@@ -2153,10 +2204,16 @@ sched = h.get("sched", {})
 check([r["station"] for r in sched.get("records", [])] == ["vulcanus"] and sched["records"][0]["wait_conditions"] == waits
       and sched.get("interrupts", [{}])[0].get("name") == "Refuel" and sched["interrupts"][0]["targets"][0]["station"] == "nauvis",
       f"the hub edits its platform's schedule and interrupts like a train's (unknown places dropped): {sched}")
+# S2: the platforms' interrupts are the force's too, apart from the trains' (checked in 2.1.24).
+check(h.get("ints") == ["Refuel"], f"hub.ints: the force's platform interrupt names, not the trains': {h.get('ints')}")
+send({"t": "rename_interrupt", "u": hub.unit_number, "old": "Refuel", "new": "Refuel in orbit"})
 send({"t": "set_section", "u": hub.unit_number, "i": 1, "on": 0, "m": 2})
 send({"t": "set_section", "u": hub.unit_number, "i": 0})
 tick(31)
 gs = guis(take(), hub)
+h_renamed = gs[-1].get("hub", {}) if gs else {}
+check([i["name"] for i in h_renamed.get("sched", {}).get("interrupts", [])] == ["Refuel in orbit"] and h_renamed.get("ints") == ["Refuel in orbit"],
+      f"rename_interrupt on a hub renames the platform's: {h_renamed.get('sched', {}).get('interrupts')} {h_renamed.get('ints')}")
 secs = gs[-1].get("hub", {}).get("sec", []) if gs else []
 check(len(secs) == 2 and secs[0]["on"] == 0 and secs[0]["m"] == 2, f"set_section: off, a multiplier, a second section: {secs}")
 send({"t": "set_section", "u": hub.unit_number, "i": 2, "del": 1})
@@ -2188,14 +2245,16 @@ take_by_port()
 data2.chunks[1] = lua.table_from({"name": "metallic-asteroid-chunk", "position": {"x": hp.x + 10, "y": hp.y - 4},
                                   "movement": {"x": 0, "y": 0}}, recursive=True)
 tick(10)
-take_by_port()
+sync_r(take_by_port())
 data2.chunks[1] = None
 tick(20)
-ach = of_type(take_by_port().get(CLIENT_PORT, []), "ach")
+by_ach = take_by_port()
+sync_r(by_ach)
+ach = of_type(by_ach.get(CLIENT_PORT, []), "ach")
 check(len(ach) == 1 and ach[0]["l"] == [], f"ach: the empty list reaches its client with another client connected: {ach}")
 send({"t": "bye"}, port=PORT_B)
 tick(1)
-take_by_port()
+sync_r(take_by_port())
 
 # Asteroid collectors' arms (`acol`, F3): their arms, speed and filters, and the chunks they catch,
 # seen as chunks gone from their catch circle (5 tiles in front, radius 7.5).

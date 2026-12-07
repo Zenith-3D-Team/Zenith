@@ -45,9 +45,72 @@ local function note_wires(entity)
   end
 end
 
+-- refresh_dedupe (perf.lua): while on_tick's step runs (M.tick), the belts and pipes beside what was built or
+-- removed are collected here and each read and sent once at the step's end, with its final shape, instead of
+-- once per neighbour that changed (a belt blueprint landing sent as many `upd` as `add`: each belt placed
+-- re-read the belts beside it, most of them placed the same tick). One still queued as `add` (events_enqueue)
+-- is skipped: its first record is read when its turn comes. Module-local, set and cleared within one
+-- on_tick (no state crosses ticks); outside the step (an event's direct send) they are nil and the
+-- neighbour is sent at once, as before.
+local refresh_set, refresh_list
+local pending_add  -- (defined with the event queue below)
+-- send_once (perf.lua, with refresh_dedupe): the unit numbers whose record went out during this step. Nothing
+-- changes the world inside the bridge's on_tick step, so a record read in it is current: a belt whose `add` the
+-- drain sent this tick needs no `upd` when a belt beside it is drained later the same tick (a row of 40 belts:
+-- 40 `add` and 39 `upd` -> 40 `add`). Nil outside the step or with the switch off.
+local sent_set
+-- (send_once) The queue item being drained was queued at this tick (nil outside the drain); a neighbour whose
+-- `add` the drain sent at a later tick than that (storage.f3d.evq.sa_u[unit] = tick, kept SENT_KEEP ticks in
+-- sa[tick] buckets) was read with that neighbour in the world already: no `upd` for it either.
+local drain_item_tick
+local SENT_KEEP = 120
+
+local function sent_after(u, tick)
+  local q = storage.f3d and storage.f3d.evq
+  local st = q and q.sa_u and q.sa_u[u]
+  return st ~= nil and st > tick
+end
+
 local function send_entity(t, e)
   local p = e.position
   transport.send_reliable_priority({ t = t, e = world.record(e) }, math.floor(p.x / 32), math.floor(p.y / 32))
+  if sent_set then
+    local u = e.unit_number
+    if u then
+      sent_set[u] = true
+    end
+  end
+end
+
+local function refresh_send(e)
+  if refresh_set then
+    if pending_add(e) then
+      return
+    end
+    local u = e.unit_number
+    if u then
+      if not refresh_set[u] and not (sent_set and sent_set[u])
+          and not (sent_set and drain_item_tick and sent_after(u, drain_item_tick)) then
+        refresh_set[u] = true
+        refresh_list[#refresh_list + 1] = e
+      end
+      return
+    end
+  end
+  send_entity("upd", e)
+end
+
+local function flush_refresh()
+  local list, sent = refresh_list, sent_set
+  refresh_set, refresh_list, sent_set = nil, nil, nil
+  if not list then
+    return
+  end
+  for _, e in ipairs(list) do
+    if watched(e) and not pending_add(e) and not (sent and e.unit_number and sent[e.unit_number]) then
+      send_entity("upd", e)
+    end
+  end
 end
 
 local function refresh_neighbour_belts(entity)
@@ -58,7 +121,7 @@ local function refresh_neighbour_belts(entity)
   })
   for _, belt in pairs(belts) do
     if belt ~= entity and watched(belt) then
-      send_entity("upd", belt)
+      refresh_send(belt)
     end
   end
 end
@@ -76,7 +139,7 @@ local function refresh_pipes_near(surface, box)
   })
   for _, pipe in pairs(pipes) do
     if watched(pipe) then
-      send_entity("upd", pipe)
+      refresh_send(pipe)
     end
   end
 end
@@ -110,6 +173,9 @@ M.listeners = {}
 -- Functions called with an entity whose settings were set again (pasted, its window closed, Zenith's own screen):
 -- belt_sim.lua wakes the belts after a splitter (quiet_pc).
 M.configure_listeners = {}
+-- Functions called with an entity about to be removed (M.removed, still valid; an event): belt_sim_splitq.lua
+-- forgets a splitter's last-set tick.
+M.remove_listeners = {}
 
 function M.configured(entity)
   if entity and entity.valid then
@@ -154,6 +220,15 @@ local function event_key(entity)
   return entity.surface.index .. ":" .. entity.name .. ":" .. p.x .. "," .. p.y
 end
 
+pending_add = function(entity)
+  local q = storage.f3d and storage.f3d.evq
+  if not q then
+    return false
+  end
+  local it = q.pend[event_key(entity)]
+  return it ~= nil and it.k == "add"
+end
+
 local function event_queue()
   local s = storage.f3d
   local q = s.evq
@@ -185,6 +260,7 @@ local function enqueue(entity, kind)
   local key = event_key(entity)
   local item = q.pend[key]
   if item then
+    item.t = game.tick  -- newest change: send_once's "read after it" test needs this
     if kind == "add" then
       item.k = "add"
       item.e = entity
@@ -193,7 +269,7 @@ local function enqueue(entity, kind)
   end
   q.seq = q.seq + 1
   local p = entity.position
-  item = { e = entity, k = kind, key = key, x = p.x, y = p.y, n = q.seq }
+  item = { e = entity, k = kind, key = key, x = p.x, y = p.y, n = q.seq, t = game.tick }
   q.pend[key] = item
   q.list[#q.list + 1] = item
   q.sorted = false
@@ -332,6 +408,18 @@ local function drain_events(s)
     q.sorted = true
   end
   local tp = profile.start()
+  if q.sa then
+    for tick, b in pairs(q.sa) do
+      if tick < game.tick - SENT_KEEP then
+        for _, u in ipairs(b) do
+          if q.sa_u[u] == tick then
+            q.sa_u[u] = nil
+          end
+        end
+        q.sa[tick] = nil
+      end
+    end
+  end
   local done = 0
   local sorted = q.sorted
   -- (A sorted queue stays nearest first, taken from the end, however short it gets; an unsorted, short
@@ -347,11 +435,24 @@ local function drain_events(s)
       q.pend[it.key] = nil
       local e = it.e
       if e and e.valid then
+        drain_item_tick = sent_set and it.t or nil
         if it.k == "add" then
+          if sent_set and e.unit_number then
+            local tick = game.tick
+            q.sa, q.sa_u = q.sa or {}, q.sa_u or {}
+            local b = q.sa[tick]
+            if not b then
+              b = {}
+              q.sa[tick] = b
+            end
+            b[#b + 1] = e.unit_number
+            q.sa_u[e.unit_number] = tick
+          end
           added_work(e)
         else
           changed_work(e, nil)
         end
+        drain_item_tick = nil
       end
       budget.spend(EVENT_PRICE, "events")
       done = done + 1
@@ -422,8 +523,9 @@ function M.neighbours_change(entity)
   end
 end
 
--- Called while the entity is still valid (before it is removed).
-function M.removed(entity)
+-- Called while the entity is still valid (before it is removed). `by` (optional): "p" a player mined it,
+-- "r" a robot (its `del` says so).
+function M.removed(entity, by)
   -- (events_enqueue) Still queued: its record first, while it is valid, so its `del` comes after it.
   local pending = take_pending(entity)
   if pending == "add" then
@@ -432,6 +534,11 @@ function M.removed(entity)
     changed_work(entity, nil)
   end
   tell(entity)
+  if entity.valid then
+    for _, f in ipairs(M.remove_listeners) do
+      f(entity)
+    end
+  end
   local s = storage.f3d
   if s.wire_sigs and entity.valid and entity.unit_number then
     s.wire_sigs[entity.unit_number] = nil
@@ -443,6 +550,7 @@ function M.removed(entity)
   local pos = entity.valid and entity.position or nil
   local msg = M.removal_message(entity)
   if msg then
+    msg.by = by
     local cx = pos and math.floor(pos.x / 32) or math.floor(msg.x / 8192)
     local cy = pos and math.floor(pos.y / 32) or math.floor(msg.y / 8192)
     transport.send_reliable_priority(msg, cx, cy)
@@ -573,8 +681,75 @@ local function watch_wire_strip(s)
   s.wire_in[strip] = mine
 end
 
+-- (refresh_dedupe) The pipes' and belts' refresh lists (what was removed last tick) drained REFRESH_PRICE units
+-- an entry from the events' share of the work budget, at least REFRESH_LEAST a tick, the rest next tick: 300
+-- belts deconstructed in one tick made 150 searches and their records on the next. Off: all at once, as before.
+local REFRESH_PRICE = 2
+local REFRESH_LEAST = 16
+
+local function drain_refresh(s, field, fn)
+  local pending = s[field]
+  local n = #pending
+  if n == 0 then
+    return
+  end
+  if not perf.on("refresh_dedupe") then
+    s[field] = {}
+    for _, at in pairs(pending) do
+      fn(at)
+    end
+    return
+  end
+  local i, done = 1, 0
+  while i <= n do
+    if done >= REFRESH_LEAST and not budget.can(REFRESH_PRICE, "events", EVENT_SHARE) then
+      break
+    end
+    fn(pending[i])
+    budget.spend(REFRESH_PRICE, "events")
+    done, i = done + 1, i + 1
+  end
+  if i > n then
+    s[field] = {}
+  else
+    local rest = {}
+    for j = i, n do
+      rest[#rest + 1] = pending[j]
+    end
+    s[field] = rest
+  end
+end
+
+local function refresh_pipe_at(at)
+  local surface = game.get_surface(at.surface)
+  if surface then
+    refresh_pipes_near(surface, at.box)
+  end
+end
+
+local function refresh_belts_at(at)
+  local surface = game.get_surface(at.surface)
+  if surface then
+    local belts = surface.find_entities_filtered({
+      area = { { at.x - 1.5, at.y - 1.5 }, { at.x + 1.5, at.y + 1.5 } },
+      type = "transport-belt",
+    })
+    for _, belt in pairs(belts) do
+      if watched(belt) then
+        refresh_send(belt)
+      end
+    end
+  end
+end
+
 function M.tick()
   local s = storage.f3d
+  if perf.on("refresh_dedupe") then
+    refresh_set, refresh_list = {}, {}
+    if perf.on("send_once") then
+      sent_set = {}
+    end
+  end
   drain_events(s)
   if rate.due("wires", WIRE_INTERVAL) then
     if perf.on("wire_strips") then
@@ -583,35 +758,9 @@ function M.tick()
       watch_wires(s)
     end
   end
-  if #s.pipe_refresh > 0 then
-    local pending = s.pipe_refresh
-    s.pipe_refresh = {}
-    for _, at in pairs(pending) do
-      local surface = game.get_surface(at.surface)
-      if surface then
-        refresh_pipes_near(surface, at.box)
-      end
-    end
-  end
-  if #s.belt_refresh == 0 then
-    return
-  end
-  local pending = s.belt_refresh
-  s.belt_refresh = {}
-  for _, at in pairs(pending) do
-    local surface = game.get_surface(at.surface)
-    if surface then
-      local belts = surface.find_entities_filtered({
-        area = { { at.x - 1.5, at.y - 1.5 }, { at.x + 1.5, at.y + 1.5 } },
-        type = "transport-belt",
-      })
-      for _, belt in pairs(belts) do
-        if watched(belt) then
-          send_entity("upd", belt)
-        end
-      end
-    end
-  end
+  drain_refresh(s, "pipe_refresh", refresh_pipe_at)
+  drain_refresh(s, "belt_refresh", refresh_belts_at)
+  flush_refresh()
 end
 
 function M.register()
@@ -628,13 +777,19 @@ function M.register()
   }, on_added)
 
   script.on_event({
-    defines.events.on_player_mined_entity,
-    defines.events.on_robot_mined_entity,
     defines.events.on_space_platform_mined_entity,
     defines.events.script_raised_destroy,
     defines.events.on_resource_depleted,
   }, function(event)
     M.removed(event.entity)
+  end)
+  -- Who mined it goes on its `del` (`by`, v032-snd-w3): the client plays a robot's deconstruct sound, and
+  -- another player's mining, as Factorio does.
+  script.on_event(defines.events.on_player_mined_entity, function(event)
+    M.removed(event.entity, "p")
+  end)
+  script.on_event(defines.events.on_robot_mined_entity, function(event)
+    M.removed(event.entity, "r")
   end)
   -- on_entity_died is registered by combat.lua, which also tells the client about the death.
   -- What a building leaves when destroyed: its remnants, sent like a new entity.

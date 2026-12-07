@@ -18,11 +18,19 @@ extends RefCounted
 signal changed(id: String, value: Variant)
 
 const Settings := preload("res://scripts/menu/settings.gd")
+const Switches := preload("res://scripts/switches.gd")
 const TYPES := ["bool", "number", "choice", "text"]
 
 var _host
 var _api
 var _defs := {}  # id -> the declaration (see list())
+## --addon-settings-cache (default on; `=off` = every value() read from the settings file as before): value()
+## keeps what it read until Settings.revision moves (any change told to the listeners, the file read) or a
+## setting is declared again. Night-perf iteration 11: Immersive Weather reads ~20 settings a frame
+## (0.22 ms a frame, every frame, on the 4K walk); same values both ways.
+static var cache_on := Switches.value("--addon-settings-cache", "on") != "off"
+var _cache := {}
+var _cache_rev := -1
 
 
 func _init(host, api) -> void:
@@ -46,6 +54,7 @@ func add(id: String, type: String, default: Variant, label: String, options := {
 			def["max"] = maxf(float(options.get("max", 100.0)), float(def["min"]))
 			def["step"] = maxf(float(options.get("step", 1.0)), 0.0)
 			def["unit"] = str(options.get("unit", ""))
+			def["max_label"] = str(options.get("max_label", ""))
 			def["integer"] = default is int and float(def["step"]) >= 1.0 and float(def["step"]) == floorf(float(def["step"]))
 			def["default"] = default
 			def["default"] = _clean(def, default)
@@ -62,11 +71,27 @@ func add(id: String, type: String, default: Variant, label: String, options := {
 			def["placeholder"] = str(options.get("placeholder", ""))
 			def["default"] = str(default)
 	_defs[id] = def
+	_cache.erase(id)
 	return value(id)
 
 
 ## A setting's value now (the default when it was never set; null for one never declared).
 func value(id: String) -> Variant:
+	if cache_on:
+		if _cache_rev != Settings.revision:
+			_cache.clear()
+			_cache_rev = Settings.revision
+		elif _cache.has(id):
+			return _cache[id]
+		var v: Variant = _read(id)
+		# Only plain values: an Array or Dictionary a caller might change stays read each time.
+		if v == null or v is bool or v is int or v is float or v is String:
+			_cache[id] = v
+		return v
+	return _read(id)
+
+
+func _read(id: String) -> Variant:
 	if not _defs.has(id):
 		return null
 	var def: Dictionary = _defs[id]

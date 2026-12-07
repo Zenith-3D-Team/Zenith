@@ -55,6 +55,74 @@ const RESCUE_WINDOW := 60
 ## multi-tick _may_rescue + empty pc l_seen + forward rescue guard, aligned TAKE_LEAD/TAKE_REACH + feeder back-edge,
 ## and _take_known outflow check. Off: old behavior.
 static var take_sync := not Switches.has("--belt-take-sync=old")
+## (--belt-sim-splitter-fix=off): bounded _in_holds TTL, _split_timing count guard, lane_tails SPLIT_OUT
+## guard, _rescue/_dead_end splitter guards, and deterministic _split_put toggle latch. Off: old behavior.
+static var splitter_fix := Switches.on("--belt-sim-splitter-fix")
+## (--belt-sim-same-line-swap=off): fill same-line >1-gap pull vacuums with displaced identical items. Off: old behavior.
+static var same_line_swap := Switches.on("--belt-sim-same-line-swap")
+## (--belt-sim-pc-splitter-only=off): narrow _apply_check packed mismatch suppression to splitter-fed lines only. Off: 4c8cd970 behavior.
+static var pc_splitter_only := Switches.on("--belt-sim-pc-splitter-only")
+## (--belt-sim-split-wake-held=off): a splitter input held by a crossing hint (`bs.sx`) or an `sh` hold sleeps only
+## until the hold ends (then tries to cross on that tick), not until the next read. Off: asleep until a read woke it.
+static var split_wake_held := Switches.on("--belt-sim-split-wake-held")
+## (--belt-sim-drop-hold=off): a hand's put (a Z drop: the bridge's `ie` put with no inserter, or belt_items.gd's own
+## stand-in) closer than GAP behind the item ahead stands, as the game's does, until it is GAP behind it, and an item it
+## lands closer than GAP in front of stands too (held: _step_line's hold rule, the line stepped every tick meanwhile);
+## a lane moving as one block kept the short gap, so the dropped item (or its follower) ran ahead of the game's till a
+## read came (up to a minute on a quiet loop). Off: as before.
+static var drop_hold := Switches.on("--belt-sim-drop-hold")
+## (--belt-sim-side-cut=off): a side-loaded item that goes onto a line not stepped yet this tick (the game's update
+## order: the side lane first) cuts in ahead of the main lane's items behind the point however close, and they stand
+## till GAP behind it (the drop hold's rule), as Factorio 2.1 does (split-desync: 37 of 37 such joins on a real
+## server); only an item ahead within GAP still puts it behind. Off: an item up to 61 behind the point (its place
+## before its move) also put the side item behind it, or made it wait, so it joined up to 10 ticks after the game's
+## and stayed that far behind until a splitter's read. A line stepped already keeps the old rule.
+static var side_cut := Switches.on("--belt-sim-side-cut")
+## (--belt-sim-walk=on; off by default) A line moves by the game's walk from its front, measured on Factorio 2.1.24
+## (docs/BELT-DETERMINISM.md 1), not as a block: the front item moves its step or what its end allows (`rem`: what it
+## could not); going back, a gap over GAP closes (rem shrinks), a gap under GAP opens (rem grows, by one step of opening
+## for the whole line a tick at most), and each item moves step - rem. So an item put in closer than GAP in front of
+## another (a side-load, a hand's put, a priority input, a read) makes that one stand, or go back when the line in front
+## is blocked, until they are GAP apart. Only a line with a gap under GAP is stepped differently (item by item, every
+## tick); the rest is as before. On, it takes the place of the hold rule everywhere: drop_hold's and side_cut's holds
+## and the splitter priority input's (Line.holds) no longer act. Off: the block move with those special cases.
+static var gap_walk := Switches.on("--belt-sim-walk", false)
+## (--belt-sim-side-rule=on; off by default) A side-loaded item's place as the game's (docs/BELT-DETERMINISM.md 3): from
+## the point N level with its lane (one less for the lane further along the main belt), a step on, then GAP behind every
+## main item that is ahead of N or that it would land on or in front of; an item behind where it lands is no obstacle.
+## It takes the place of side_cut's placement and its margin, and of "up to 61 behind the point is in the way". Off: as before.
+static var side_rule := Switches.on("--belt-sim-side-rule", false)
+## (--belt-sim-side-limit=on; off by default) A side-loaded item joins up to 63 past its point, as the game; off: 60.
+static var side_limit := Switches.on("--belt-sim-side-limit", false)
+## (gap_walk, side_rule; testing: tests/belt_sim_replay.gd --walk-age=off) A late read aged by the walk: a gap under GAP
+## in the read opens by what the item in front of it moved since (read_age and _side_read_fix), and two items that
+## joined a lane since the read keep the gap they have (_side_keep_joined); and every lane's late read is aged as a
+## side-load's lanes' are (_side_read_fix), not only those. Off: a late read is aged as one block, as without the walk.
+static var walk_age := true
+## (--belt-sim-walk-fix=on; off by default) Fixes late-read `wide` ageing on stopped/moving lanes, late inserter puts
+## behind slower/stopped items, and late whole-group walk ageing in `_apply_group`.
+static var walk_fix := Switches.on("--belt-sim-walk-fix", false)
+## (--belt-sim-split-state=on; off: as before) A splitter side's two turns as the game keeps them (measured on 2.1.24,
+## docs/BELT-DETERMINISM.md 2): a splitter new to the simulation starts as the game's does when built, rebuilt or
+## upgraded (a new unit number): the next item into the right output (half 1), the left input (half 0) first, in place
+## of "not known" (which goes left first); the wait rules of split_wake (R4 and the one before it) are not applied; a
+## lone crossing between two of the bridge's crossing hints sets both turns (_teach); and a side whose next crossing
+## the rules don't settle is marked (split_unpredicted). The stepping order (outputs, then the input whose turn it is)
+## and where an item lands (SPLIT_BUFFER, or GAP behind the output's hindmost item, never on its back edge) are as
+## before.
+static var split_state := Switches.on("--belt-sim-split-state", false)
+## (--belt-sim-side-ask=off) A side item's join is told (take_changes' side_ask: its lane and the next) so the client
+## asks for them, and a read of a flowing line side-loaded onto puts its items where they flowed to since (none could
+## have stood); off: between the read's place and that, the simulation's own kept (a join a step off stayed so till a
+## splitter's read).
+static var side_ask := Switches.on("--belt-sim-side-ask")
+static var side_cut_margin := 1  # (--belt-sim-side-cut-margin=N) how far behind the point an item must be to be cut in ahead of
+## (--belt-sim-load-hold=off): holds loaded lanes during initial `ld` fill and unfed frontier lanes
+## during `ld` wave so staggered rings don't drain gaps before upstream arrives. Off: old behavior.
+static var load_hold := true
+const FRONTIER_HOLD_TICKS := 30
+var loading_hold := false
+var loading_wave := false
 
 ## Lane kinds (`lm`).
 const STRAIGHT := 1
@@ -92,9 +160,21 @@ var head_move := true
 ## (seen at -62,-26). The client sets it (--belt-sim-read-apply=off: as before). n_past_back (probes):
 ## items that went instead (no single feeder, no room).
 var read_bound := true
+const HAND_DEDUP_TTL := 600
+var hand_dedup := false:  # (--belt-sim-hand-dedup, G4a)
+	set(v):
+		hand_dedup = v
+		if not v:
+			_put_seen.clear()
+			_take_seen.clear()
+			_hand_dedup_sweep = -1
+var _put_seen := {}  # uid -> tick
+var _take_seen := {}  # ins -> [tick, src] (0 = ie/take_at, 1 = hsw_take)
+var _hand_dedup_sweep := -1
 var n_past_back := 0
 var n_carried := 0  # (probes) items carried back onto a feeder's line (_carry_back)
 const CARRY_HOPS := 8
+const MAX_SHIFT_PACKED := 256
 ## A read takes off only the items the game no longer has between its own (inserters' takes): those
 ## the line has in the read lane behind or ahead of the read's items go out of the lane that way
 ## (_rescue), what goes past a back end is carried back up to CARRY_HOPS_CONSERVE lines (a balancer's
@@ -112,8 +192,27 @@ const CARRY_HOPS_CONSERVE := 32
 ## of 4,042 in 600 ticks), and a packed bus never fills a hole again until the lane is read again.
 ## n_forward / n_forward_gone (probes): carried / gone for want of a next or room. Off: as before.
 var read_forward := true
+## A read that reaches the simulation after its tick (the bridge's live parts overtaking an update's spooled ones)
+## is brought up to the simulation's tick as the line's own items are: a flowing line's (and a mode-2 line's
+## flowing tail's) items move on by what the line moved since, and a read older than the lane's newest applied
+## one is dropped. Off: as before. n_stale_dropped / n_aged (probes): reads dropped / items moved on.
+var read_age := true
+var n_stale_dropped := 0
+var n_aged := 0
 var n_forward := 0
 var n_forward_gone := 0
+## (belt-tjunction) A late read of a lane at a side-load (a lane of a line whose front side-loads, or a lane
+## side-loaded onto) puts each item where the game can have it since the read's tick: between where the read had it
+## (stood) and a full step a tick on (flowed), the simulation's own place when that lies between; an item the
+## simulation already put through the side-load that could have got there in time stays put, and the target lane
+## keeps the side items that joined it after the read's tick (_side_read_fix, _side_keep_joined). Off: read_age as
+## before (a read pulled side items back to the side belt's end and aged a waiting lane as if it flowed).
+## n_side_kept / n_side_clamped (probes).
+var side_read := true
+const SIDE_ALL := true
+var n_side_kept := 0
+var n_side_clamped := 0
+var _side_joined := {}  # (side_read) uid -> the tick it went through a side-load
 ## A read's packed-run shift (_shift_packed) stops at an item outside the lane that the shift would bring
 ## into it where the read hasn't it: the item stays where the simulation had it (in the game 81% of such
 ## items were still on the belts, ahead or behind, against the every-tick recording at -62,-26: 814 of the
@@ -125,6 +224,13 @@ var shift_keep := true
 ## item's record again (half the reads at -62,-26 were such). n_same (probes): reads skipped.
 var read_skip_same := true
 var n_same := 0
+var n_reads_applied := 0
+var n_rewrites := 0
+var n_rewrites_same := 0
+var n_skipped_agreeing := 0
+## (--belt-verify-hud) Count rewrites (n_rewrites, n_rewrites_same) for the readout; also counted with
+## verify_stats_on. Off with both: a read copies nothing and relinks nothing extra (as before the counters).
+var rw_count_on := false
 ## A read of a lane an inserter's hand took from on its tick (the bridge sends `bs` before `ie` in a tick,
 ## and the mod sees a pick at its check, up to TAKE_LEAD ticks after the hand closed) used to come before the
 ## take: it found the item missing behind its own (or the lane empty) and pushed it back out of the lane as one
@@ -249,6 +355,7 @@ var l_y1 := PackedInt32Array()
 var l_xm := PackedInt32Array()  # (handoff) its middle (line position length / 2)
 var l_ym := PackedInt32Array()
 var l_read := PackedInt64Array()  # (handoff) the tick of its newest read applied (-1 none)
+var l_load_tick := PackedInt64Array()  # (load_hold) sim tick when the lane was created / recreated (-1 none)
 var l_seq := PackedInt64Array()  # when it was set: sim.py's lane order
 var l_xnext := PackedInt64Array()  # the bridge's next lane key (0: by geometry)
 var l_next := PackedInt32Array()
@@ -307,6 +414,12 @@ class Line:
 	var pr_v := 0
 	## Items a splitter's priority input put in closer than 64 to the one in front: they stand till 64.
 	var holds := {}
+	## (gap_walk) After a step at w_tick: the opening left for the lines behind it on the same belt this tick.
+	var w_grow := 0
+	var w_tick := -1
+	## (gap_walk) The line may hold a gap under GAP: set where items are put in or read (_insert, _rebuild, _touched),
+	## cleared by a step that finds none, so a line of gaps of GAP and more is not scanned at every step.
+	var sg := true
 
 
 ## A splitter's state and rules (docs/BELT-RULES.md section 6; sim.py's Splitter). Halves 0 (lines
@@ -319,12 +432,16 @@ class Splitter:
 	var outs := PackedInt32Array([-1, -1, -1, -1])
 	var out_turn := PackedInt32Array([-1, -1])
 	var in_turn := PackedInt32Array([-1, -1])
+	## (split_state) Per side: 1 once a crossing hint set its turns (till then they are the reset state, right for a
+	## splitter built in view, a guess for one that was there before the client).
+	var taught := PackedInt32Array([0, 0])
 	var in_prio := -1  # the half an input priority names
 	var out_prio := -1
 	var filter := 0  # item id
 	var crossed := 0
 	var node := 0  # its place among the stepping order's nodes
 	var done_tick := -1
+	var last_extra := -1
 
 
 var _splitters := {}  # unit -> Splitter
@@ -346,6 +463,7 @@ var _in_step := false
 
 var _dirty := {}  # lane index -> true: relink
 var _dirty_any := false
+var _split_dirty := false
 var _order_dirty := false
 var _lane_pos := PackedInt32Array()  # each lane's place in the stepping order
 var _run_dirty := false
@@ -375,7 +493,70 @@ const DEAD_KEEP := 4  # (dead_walls) walls a lane not leading out keeps
 ## Splitter inputs the bridge saw stand as their last read left them (`sh`): lane index -> the tick from
 ## which their items don't cross into the outputs, until the lane's next read (hold_inputs).
 var _in_holds := {}
+## (split_wake_held) Splitter inputs whose front item a crossing hint or a timed wait holds: lane index -> the
+## tick to try again (asleep there, not until a read wakes them).
+var _sp_retry := {}
+## (drop_hold) The game's items a hand put (and items found under GAP behind them): uid -> the tick watched from. Each
+## is held while under GAP behind the item ahead (reads included: one can bring the item ahead closer), watched
+## DROP_HOLD_MAX ticks. Not belt_items.gd's own stand-ins (ids from DROP_OWN_UID0): put when the game's item is
+## predicted, not when it is put, a real item can pass the spot meanwhile, and holding it there would be wrong.
+var _drop_held := {}
+const DROP_HOLD_MAX := 600
+const DROP_OWN_UID0 := 1 << 40
+## (--belt-verify-predict, belt-predict P3: pred_put_at) Predicted puts' own ids: past any game's (32-bit), below
+## DROP_OWN_UID0 (they stand for the game's items: held and holding as theirs). _pred: uid -> [lane key, item, stack,
+## predicted tick, put tick (-1 not yet), flags (1 a read has it absent, 2 the game said so again), first absent tick].
+const PRED_UID0 := 1 << 36
+const PRED_GAP := 64
+## (--belt-verify-predict-sv-place, on by default; belt-predict P8) The bridge's check naming the game's item puts it at
+## the game's place when ours is off by more than PRED_TOL (with no read of the drop lane nothing else would), and one
+## saying nothing was put (pos PRED_SV_NONE from belt_predict.gd) removes the prediction at once; off = P3's: the id
+## taken in place, a miss waiting for a read to confirm it.
+static var pred_sv_place := Switches.on("--belt-verify-predict-sv-place")
+const PRED_SV_NONE := -2
+const PRED_HOLD_MAX := 600  # ticks a put waits for room before it is given up (never drawn)
+const PRED_TOL := 16  # adopted within this: in place
+const PRED_FAR := 128  # adopted within this (plus as far as the lane went since the read)
+const PE_PUT := 1  # a: lane position, b: ticks it waited for room
+const PE_SAME := 2  # the game's item took its id in place: a: its uid, b: distance
+const PE_MOVED := 3  # the same, moved there: a: its uid, b: distance
+const PE_LATE := 4  # not put: a read of its lane (a: ticks after the predicted one) or its check (-1) came first
+const PE_GONE := 5  # removed or given up: a: PG_*
+const PE_ABSENT := 6  # a read after its put hasn't it (kept): a: the read's tick
+const PE_LEFT := 7  # off the belts under its own id (ran on, taken, lane dropped)
+const PG_ABSENT := 1
+const PG_DOUBLE := 2
+const PG_NO_LANE := 3
+const PG_NO_ROOM := 4
+var _pred := {}
+var _pred_keep: Array = []
+var pred_events := PackedInt64Array()
+## (--belt-verify-mach, belt-predict P5 client half: pred_take_at / pred_untake_at) Machine chains' takes. Events (uid is
+## the take's tag, an id of the predictor's from PRED_UID0): PE_TAKEN a: the game's item taken, b: its lane position |
+## stack << 16 | item << 20; PE_TAKE_NONE a: TN_* why nothing was taken; PE_UNTAKE (uid: the tag) a: the item put back
+## (-1 none), b: UT_*. _pred_took: tag -> [uid, item, stack, key, lane pos, neighbour uid (0 none), its lane pos, tick]
+## of the takes made, kept PRED_HOLD_MAX ticks for a put back; _pred_cancel: tags whose take is not to be made.
+const PE_TAKEN := 8
+const PE_TAKE_NONE := 9
+const PE_UNTAKE := 10
+const TN_EMPTY := 1  # no item of its kind on the lane
+const TN_READ := 2  # a read of the lane as of that tick or later came first (it has the game's take)
+const TN_NO_LANE := 3
+const TN_CANCEL := 4  # cancelled (pred_take_cancel: the inserter's own `ie` events came)
+const TN_UNSURE := 5  # the rule's item can't be told from the simulation's state: nothing taken till the check names it
+const UT_NONE := 0  # nothing to put back (unknown tag, or on the belts again: a read put it back)
+const UT_IN_PLACE := 1  # the named item, still drawn within a slot of where ours would be, took our item's id there
+const UT_MOVED := 2  # ours put back where it would now be, the named one taken
+const UT_BACK := 3  # ours put back, nothing named to take
+const TAKE_SLACK := 4  # (put back in place: the named item within PRED_GAP + this of ours)
+## (--belt-verify-mach-rule=old) The first rule, kept to compare: on a packed lane the 4th from the front, else the
+## front one (wrong in a third of takes at station M: docs/BELT-DETERMINISM.md section 10).
+var take_rule_old := false
+const TAKE_DEEP := 4
+var _pred_took := {}
+var _pred_cancel := {}
 var hold_inputs := true
+const HOLD_TTL := 16
 ## split_wake: a splitter side that let an item through a tick or two ago (three, while its other output
 ## moves) is awake in the game and takes its turn before the belts that start moving this tick: an
 ## output that stood last tick and has room only once its items moved on this tick takes nothing from
@@ -396,6 +577,13 @@ var _ib2 := {}
 var _side_x := {}
 var _side_in := {}
 var n_woke := 0  # (probes) crossings split_wake held back
+var n_drop_hold := 0
+var n_side_cut := 0
+var n_side_ask := 0
+var n_side_read := 0
+var n_side_read_wide := 0
+var n_side_keep_joined := 0
+var n_load_hold := 0
 ## split_hints (--belt-sim-split-hints=off): whether the game lets a waiting splitter item cross on the tick its
 ## output restarts or one later is its hidden update order (docs/BELT-RULES.md section 6). The bridge's crossing
 ## hints (`bs.sx`, /f3d-bs crossings hints) say, for a splitter side whose output changed, which item was at each
@@ -408,12 +596,71 @@ var split_hints := true
 var _sx := {}
 var _sx_sweep := -1
 const SX_STRIDE := 5
+## (split_state) Why a splitter side's next crossing is not settled by the rules (split_unpredicted's bits):
+## UNPRED_PRIO an output priority whose priority output had no room (which item goes to the other output, and when,
+## is a guess: _fallback_ok); UNPRED_WAITED an item crossed into an output that stood full the tick before, or found
+## no room (whether the game lets it cross on the tick its output moves on or one later is its update order: what
+## split_wake's rules guessed at); UNPRED_EMPTY this side is fed by a line an item was put onto while it was empty
+## (the game then sometimes moves the item two steps that tick, so it may get here a step early); UNPRED_ASSUMED its
+## turns are the reset state, never set by a hint. The first two last UNPRED_TTL ticks, the third until the item has
+## had time to get here.
+const UNPRED_PRIO := 1
+const UNPRED_WAITED := 2
+const UNPRED_EMPTY := 4
+const UNPRED_ASSUMED := 8
+const UNPRED_TTL := 16
+## (split_state; replays) In the replay's oracle mode too a new splitter starts in the reset state (a recording that
+## starts when its splitters are built), instead of taking its first turns from the game.
+var split_reset := false
+var split_quiet := false:
+	set(v):
+		if v == split_quiet:
+			return
+		split_quiet = v
+		if not v:
+			_clear_split_quiet()
+var _sq := {}  # unit * 2 + side -> [settled: bool, hints: int, last_hint_t: int, settled_at: int, ask_until: int]
+var _sq_chk := {}  # unit * 2 + side -> Array of [t: int, o0: PackedInt64Array, o1: PackedInt64Array, in0: int, in1: int]
+var n_sq_hints := 0
+var n_sq_settled_ev := 0
+var n_sq_verified_ok := 0
+var n_sq_mismatch := 0
+var n_sq_bre := 0
+var _unpred := {}  # unit * 2 + side -> PackedInt64Array [PRIO until this tick, WAITED, EMPTY, count, count, count]
+## (split_state) The bridge's hints as _teach reads them: unit * 2 + side -> [tick, outs of half 0, outs of half 1,
+## in0, in1, the tick of the hints before, their output uids (a set), their in0, in1, taught already]; _sxq: the lone
+## crossings read from hints a later one has followed, [tick, uid, output half, input half or -1] * n by tick.
+var _sxg := {}
+var _sxq := {}
+var _sxp_in := {}  # (split_state) unit * 2 + side -> [tick, uid, half]: a packed row's lone front that crossed
+var n_taught := 0  # (probes) lone crossings read from hints
+var n_taught_changed := 0  # (probes) those that changed a turn the simulation had
 var n_hint_held := 0  # (probes) crossings held back as a hint has the item at its input's front
 var n_hint_steered := 0  # (probes) crossings sent to the output a hint has the item on
+## split_packed (--belt-sim-split-packed=off: as before): the bridge's packed rows (`bs.sx` with out0 -1, /f3d-bs
+## sx_packed) for a side that goes without hints (packed with one kind, or over the bridge's hint budget): the items at
+## its inputs' fronts don't cross until a later row names another front, the old one held to the row's since (the
+## last tick the bridge had it there); `sh` holds give way to them. _sxp: unit * 2 + side -> [heard, open0, open1,
+## (uid, until) * n]; a side not heard from for SXP_TTL ticks goes by the rules again.
+var _sxp := {}
+var split_packed := true:
+	set(v):
+		split_packed = v
+		if not v:
+			_sxp.clear()  # (turned on again later: no stale holds)
+var _sxp_sweep := -1
+const SXP_TTL := 1800
+const SXP_RETRY := 60
+const SXP_OPEN := 1 << 60
+var n_packed_held := 0  # (probes) crossings a packed row held back
+var n_packed_rows := 0  # (probes) packed rows taken
 ## split_reconcile (--belt-sim-split-reconcile=off): a read (`sl`) of a splitter's input or output lane that
 ## differs from the simulation only by when items crossed (the reads of the splitter's other lanes in the same
 ## batch, or the hints, have them across) or by a lane's lag isn't applied (_split_timing). Off: applied as before.
 var split_reconcile := true
+var split_pack_fix := false
+var packed_stabilize := false
+var _batch_reads := {}
 var n_reconciled := 0  # (probes) splitter reads left unapplied as only the crossings' timing differed
 ## (split_reconcile) The batch being applied's reads of splitter lanes: uid -> [lane key, the read's tick].
 var _sx_batch := {}
@@ -449,7 +696,10 @@ var out_num := PackedInt64Array()  # (turn_id) the item's number (_num; -1 none)
 var out_gone := PackedInt64Array()
 var out_gone_tick := PackedInt64Array()  # the tick it went on
 var out_gone_at := PackedInt32Array()  # the changes before it (in out_uid): the order of the two
+var out_gone_why := PackedInt32Array()  # (--belt-verify-keep) 1: a take the game made (_take_one, take_item); 0: the simulation's own
 var out_mismatch := PackedInt64Array()
+var out_side_ask := PackedInt64Array()  # (side_ask) lanes a side item just joined, and the lane after: asked for (`bre`)
+var out_split_ask := PackedInt64Array()  # (split_quiet) splitter lane keys to ask for (`bre`) on verification mismatch
 var out_mismatch_n := PackedInt32Array()  # per mismatch: 1 the count differed (or a lane linked up), 0 places or ids only
 ## Counts the relinks that worked links out again (the reline-only ones, switched belts, leave next_of as it
 ## was): the drawing (belt_items.gd's later queue) tries its held changes again when it moves.
@@ -487,6 +737,7 @@ func set_lane(key: int, kind: int, length: int, step: int, p0: Vector2i, pm: Vec
 				and l_xnext[i] == next_key:
 			return
 		_marking = "set_lane changed k%d n%d" % [int(l_kind[i] != kind), int(l_xnext[i] != next_key)]
+		_vmark(key, tick)
 		_mark_near(i)
 		_grid_remove(i)
 	else:
@@ -528,6 +779,8 @@ func set_lane(key: int, kind: int, length: int, step: int, p0: Vector2i, pm: Vec
 			lst.append(i)
 			_xnext_wait[next_key] = lst
 	l_off[i] = 1 if _units_off.has(_unit(key)) else 0
+	if l_alive[i] == 0:
+		l_load_tick[i] = tick
 	l_alive[i] = 1
 	_grid_add(i)
 	_mark_near(i)
@@ -573,9 +826,16 @@ func drop_lane(key: int) -> void:
 	_walls.erase(key)
 	_dead_last.erase(key)
 	_in_holds.erase(i)
+	_sp_retry.erase(i)
 	_rescued.erase(i)
 	_qload.erase(key)
+	if split_quiet and (l_kind[i] == SPLIT_IN or l_kind[i] == SPLIT_OUT):
+		# (split_quiet) A splitter's lane gone: the splitters rebuilt at the next relink (its settled state with it).
+		# Off: as before (no relink of its own).
+		_split_dirty = true
+		_dirty_any = true
 	l_alive[i] = 0
+	l_load_tick[i] = -1
 	_key_idx.erase(key)
 	_free_lanes.append(i)
 	_dirty.erase(i)
@@ -643,7 +903,8 @@ func _dead_end(key: int) -> bool:
 	if not dead_walls:
 		return false
 	var i: int = _key_idx.get(key, -1)
-	return i >= 0 and l_next[i] < 0 and l_side[i] < 0 and l_xnext[i] == 0 and l_kind[i] != SPLIT_IN 		and l_kind[i] != UG_HIDDEN and not _ug_back_half(i)
+	return i >= 0 and l_next[i] < 0 and l_side[i] < 0 and l_xnext[i] == 0 and l_kind[i] != SPLIT_IN \
+		and (not splitter_fix or l_kind[i] != SPLIT_OUT) and l_kind[i] != UG_HIDDEN and not _ug_back_half(i)
 
 
 ## Whether a lane's front follows its walls (set_wall): one leading out of what is sent, or (dead_walls)
@@ -678,6 +939,19 @@ func set_off(unit: int, off: bool, at_tick: int = -1) -> void:
 	_enqueue(at_tick if at_tick >= 0 else tick, 2, [unit, off])
 
 
+## Holds loaded lanes still during initial `ld` fill (`hold_all`) and holds unfed frontier lanes
+## during `ld` wave (`wave`) for up to `FRONTIER_HOLD_TICKS` while upstream rings arrive.
+func set_load_state(hold_all: bool, wave: bool) -> void:
+	var was_hold := loading_hold
+	var was_any := loading_hold or loading_wave
+	loading_hold = hold_all
+	loading_wave = wave
+	if (was_hold and not loading_hold) or (was_any and not (loading_hold or loading_wave)):
+		for L: Line in _lines:
+			if L != null and L.alive and not L.uid.is_empty():
+				_wake(L)
+
+
 ## Steps every line up to `to_tick`, applying what was queued at each tick on the way.
 ## `sh`: at `at_tick` the bridge found splitter input `key` as its last read left it (`items`, kept by
 ## the caller; empty: not known). The lane is put back as that read had it where the simulation has it
@@ -692,6 +966,9 @@ func hold_input(key: int, at_tick: int, items := PackedInt64Array()) -> void:
 func step_to(to_tick: int) -> void:
 	if tick < 0:
 		tick = to_tick
+		for i in l_key.size():
+			if l_alive[i] == 1 and l_load_tick[i] < 0:
+				l_load_tick[i] = tick
 		_apply_queue(tick)
 		_relink()
 		return
@@ -705,6 +982,8 @@ func step_to(to_tick: int) -> void:
 		us_step += c1 - c0
 		_apply_queue(tick)
 		us_queue += Time.get_ticks_usec() - c1
+		if split_quiet and not _sq_chk.is_empty():
+			_check_sq_hints(tick)
 	c0 = Time.get_ticks_usec()
 	_relink()
 	us_relink += Time.get_ticks_usec() - c0
@@ -727,6 +1006,11 @@ func skip_to(to_tick: int) -> void:
 		if not L.uid.is_empty():
 			_rec_set_range(L, 0, L.uid.size(), -1)
 	_bucket.clear()
+	if verify_hand and not _hsw_swings.is_empty():
+		for unit_k: int in _hsw_swings.keys():
+			var sw_d: Dictionary = _hsw_swings[unit_k]
+			if to_tick - int(sw_d["land_tick"]) >= HAND_HOLD_MAX:
+				_hsw_swings.erase(unit_k)
 	tick = to_tick
 	_apply_queue(tick)
 	for L in _lines:
@@ -738,6 +1022,7 @@ func skip_to(to_tick: int) -> void:
 
 ## Puts an item on a lane now (at line position `pos` of that lane), taking it from wherever it is.
 func put_item(key: int, uid: int, item: int, stack: int, pos: int) -> void:
+	_vmark(key, tick)
 	if _uid_line.has(uid):
 		take_item(uid, false)
 	_relink()
@@ -761,13 +1046,14 @@ func take_item(uid: int, gone := true) -> void:
 		return
 	var L: Line = _lines[id]
 	_materialize(L, tick)
+	_vmark_line(L.id, tick)
 	var j := L.uid.find(uid)
 	if j >= 0:
 		_remove_at(L, j)
 	_uid_line.erase(uid)
 	L.holds.erase(uid)
 	if gone:
-		_gone(uid)
+		_gone(uid, 1)
 	_touched(L, tick)
 
 
@@ -791,6 +1077,1205 @@ func put_at(at_tick: int, key: int, uid: int, item: int, stack: int, pos: int, i
 	_enqueue(at_tick, 6, [key, uid, item, stack, pos, inserter])
 
 
+## (--belt-drop-sim) Item `uid` off the belts on `at_tick` (gone then): a Z drop's own item (belt_items.gd), put in
+## the simulation at once, leaving it on the tick the game's item, told by the bridge, comes onto the belt.
+func take_uid_at(at_tick: int, uid: int) -> void:
+	_enqueue(at_tick, 7, [uid])
+
+
+# ---------------------------------------------------------------- (--belt-verify-predict) predicted puts, belt-predict P3
+
+## A source's (a drill's) predicted put (belt_predict.gd, from the bridge's `ss`): item `uid` (PRED_UID0 on, our own)
+## onto lane `key` at line position `pos` (where the game's item is at the read of `at_tick`) on `at_tick`, by the
+## game's put rules (_pred_put): an item within PRED_GAP in front of the spot puts it PRED_GAP behind that item (on to
+## the lane's first free place), the item behind squeezed (drop_hold); no room on the lane: no put, tried each tick,
+## put the first tick with room. Not made when a read of the lane as of that tick or later came first (the read has
+## the game's item). The game's item takes its place (_pred_swap: its id, not its place) when a read of its lane
+## (_pred_read) or the bridge's check (pred_sv_at) names it.
+func pred_put_at(at_tick: int, key: int, uid: int, item: int, stack: int, pos: int) -> void:
+	_pred[uid] = PackedInt64Array([key, item, stack, at_tick, -1, 0, -1])
+	_enqueue(at_tick, 8, [key, uid, item, stack, pos, at_tick])
+
+
+## The bridge's check (`sv`) of predicted put `uid`, on `at_tick`: `guid` the game's new item (0: none put, a miss), at
+## `gpos`. Not put yet: the prediction is dropped (the game's item, if any, comes by its read). Put: the game's item
+## takes its id; none: the game confirms it absent once (gone when a read of its lane confirms it too).
+func pred_sv_at(at_tick: int, uid: int, guid: int, gpos: int) -> void:
+	_enqueue(at_tick, 9, [uid, guid, gpos])
+
+
+## The predicted puts' events since the last call, PRED_EV ints each: [uid, kind (PE_*), tick, a, b]; a predicted item
+## no longer on the belts under its own id (run on, taken, its lane dropped) is told once (PE_LEFT) and forgotten.
+func pred_take_events() -> PackedInt64Array:
+	for u: int in _pred.keys():
+		var e: PackedInt64Array = _pred[u]
+		if e[4] >= 0 and not _uid_line.has(u):
+			_pred.erase(u)
+			_pred_ev(u, PE_LEFT, tick, 0, 0)
+	if not _pred_took.is_empty():
+		for g: int in _pred_took.keys():
+			if tick - int(_pred_took[g][7]) > PRED_HOLD_MAX:
+				_pred_took.erase(g)
+	var out := pred_events
+	pred_events = PackedInt64Array()
+	return out
+
+
+## Predicted puts known (made or waiting).
+func pred_count() -> int:
+	return _pred.size()
+
+
+func _pred_ev(uid: int, kind: int, t: int, a: int, b: int) -> void:
+	pred_events.append_array(PackedInt64Array([uid, kind, t, a, b]))
+
+
+## (kind 8) A predicted put due: the game's rules on this lane now (see pred_put_at). `want` its predicted tick.
+func _pred_put(at: int, key: int, uid: int, item: int, stack: int, pos: int, want: int) -> void:
+	var e: Variant = _pred.get(uid)
+	if e == null:
+		return
+	_relink()
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+		_pred.erase(uid)
+		_pred_ev(uid, PE_GONE, tick, PG_NO_LANE, 0)
+		return
+	if l_read[i] >= at:
+		# (A read of its lane as of this tick or later came first: it has the game's item where the game put it.)
+		_pred.erase(uid)
+		_pred_ev(uid, PE_LATE, tick, l_read[i] - want, 0)
+		return
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var p := clampi(pos - maxi(0, tick - at) * l_step[i], 0, maxi(l_len[i] - 1, 0))
+	var lo := l_base[i]
+	var lp := lo + p
+	var x := L.f
+	for j in L.uid.size():
+		if j > 0:
+			x += L.gap[j]
+		if x <= lp:
+			if lp - x < PRED_GAP and L.uid[j] != uid:
+				lp = x + PRED_GAP  # (taken: behind the item in front, and on past any it now reaches)
+		else:
+			break
+	if lp >= lo + l_len[i]:
+		# (No room on the lane: the drill waits, its put the first tick with room.)
+		if tick - want >= PRED_HOLD_MAX:
+			_pred.erase(uid)
+			_pred_ev(uid, PE_GONE, tick, PG_NO_ROOM, 0)
+			return
+		_enqueue(tick + 1, 8, [key, uid, item, stack, p, want])
+		return
+	put_item(key, uid, item, stack, lp - lo)
+	var e2: PackedInt64Array = e
+	e2[4] = tick
+	_pred[uid] = e2
+	# (belt-all) With the walk on, the walk makes the item behind stand (as for hands' puts and side cuts): no hold.
+	if drop_hold and not gap_walk:
+		_hold_drop(uid)
+	_pred_ev(uid, PE_PUT, tick, lp - lo, tick - want)
+
+
+## Item `prov` (a predicted put on the belts) becomes the game's `guid` where it is: same place, line and number.
+func _pred_swap(prov: int, guid: int) -> void:
+	var id: int = _uid_line.get(prov, -1)
+	if id < 0 or _lines[id] == null:
+		return
+	var L: Line = _lines[id]
+	_materialize(L, tick)
+	var j := L.uid.find(prov)
+	if j < 0:
+		return
+	var x := L.f
+	for k in range(1, j + 1):
+		x += L.gap[k]
+	var item := L.itm[j]
+	var stack := L.stk[j]
+	var held := L.holds.has(prov)
+	var n: int = _num.get(prov, -1)
+	var dh: Variant = _drop_held.get(prov)
+	_remove_at(L, j)
+	_uid_line.erase(prov)
+	L.holds.erase(prov)
+	_drop_held.erase(prov)
+	# (belt-all) An id change, not a drop: why 1, so --belt-verify-keep never draws the old id on beside the new.
+	_gone(prov, 1)
+	_pred.erase(prov)
+	if n >= 0:
+		_set_num(guid, n)
+	_insert(L, x, guid, item, stack, -1)
+	if held:
+		L.holds[guid] = true
+	if dh != null:
+		_drop_held[guid] = dh
+	_touched(L, tick)
+
+
+## (kind 0, before _apply_load) A read of lane `key` on tick `t`: each predicted item on the lane takes the id of the
+## game's new item of its kind nearest it (one no simulated item has, within PRED_FAR and as far as items went since
+## the read): in place (PE_SAME, within PRED_TOL) or moved to the game's place by the read (PE_MOVED). One the read
+## hasn't is kept through the read (taken off and put back after it, unseen: _pred_after_read) if the read is older
+## than its put; else the read says it absent (PE_ABSENT), and it goes only when the game says so again (the check's
+## miss, or a second read).
+func _pred_read(key: int, t: int, items: PackedInt64Array) -> void:
+	_relink()
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+		return
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var provs: Array = []
+	var x := L.f
+	for j in L.uid.size():
+		if j > 0:
+			x += L.gap[j]
+		if x < lo:
+			continue
+		if x >= hi:
+			break
+		if L.uid[j] >= PRED_UID0 and _pred.has(L.uid[j]):
+			provs.append([L.uid[j], x - lo, L.itm[j], L.stk[j]])
+	if provs.is_empty():
+		return
+	var shift := maxi(0, tick - t) * l_step[i]
+	var used := {}
+	var nr := items.size() / 4
+	for pv: Array in provs:
+		var u: int = pv[0]
+		var pp: int = pv[1]
+		var best := -1
+		var bd := 1 << 30
+		for m in nr:
+			var ru := int(items[m * 4])
+			if used.has(m) or ru >= PRED_UID0 or int(items[m * 4 + 1]) != int(pv[2]) or _uid_line.has(ru):
+				continue
+			var rp := int(items[m * 4 + 2])
+			var d := mini(absi(rp - pp), absi(rp - shift - pp))
+			if d < bd:
+				bd = d
+				best = m
+		if best >= 0 and bd <= PRED_FAR + shift:
+			used[best] = true
+			_pred_swap(u, int(items[best * 4]))
+			_pred_ev(u, PE_SAME if bd <= PRED_TOL else PE_MOVED, tick, int(items[best * 4]), bd)
+			continue
+		var e: PackedInt64Array = _pred[u]
+		if t >= e[4]:
+			if e[5] & 1 and t > e[6]:
+				e[5] |= 2  # (a second read without it, of a later tick)
+			if not (e[5] & 1):
+				e[6] = t
+			e[5] |= 1
+			_pred[u] = e
+			_pred_ev(u, PE_ABSENT, tick, t, 0)
+			if e[5] & 2:
+				take_item(u, true)
+				_pred.erase(u)
+				_pred_ev(u, PE_GONE, tick, PG_ABSENT, 0)
+				continue
+		take_item(u, false)
+		_pred_keep.append([u, key, pp, int(pv[2]), int(pv[3])])
+
+
+## (kind 0, after _apply_load) The predicted items _pred_read kept through the read put back where they were.
+func _pred_after_read() -> void:
+	var keep := _pred_keep
+	_pred_keep = []
+	for k: Array in keep:
+		if _pred.has(int(k[0])) and not _uid_line.has(int(k[0])):
+			put_item(int(k[1]), int(k[0]), int(k[3]), int(k[4]), int(k[2]))
+
+
+## (kind 9) The bridge's check of predicted put `uid` (pred_sv_at).
+func _pred_sv(uid: int, guid: int, gpos: int, at: int) -> void:
+	var e: Variant = _pred.get(uid)
+	if e == null:
+		return
+	var ev: PackedInt64Array = e
+	if pred_sv_place and gpos >= 0:
+		# (The check's place is the game's on tick `at`: where it is now, the lane flowing, when the check came late.)
+		_relink()
+		var li: int = _key_idx.get(int(ev[0]), -1)
+		if li >= 0:
+			gpos = maxi(0, gpos - maxi(0, tick - at) * l_step[li])
+			gpos = mini(gpos, maxi(l_len[li] - 1, 0))
+	if ev[4] < 0:
+		# (Not put yet (it waits for room the game had): with pred_sv_place the game's item goes in at its place, as a
+		# read would have put it; else none till a read.)
+		_pred.erase(uid)
+		var placed := pred_sv_place and guid > 0 and gpos >= 0 and not _uid_line.has(guid)
+		if placed:
+			put_item(int(ev[0]), guid, int(ev[1]), int(ev[2]), gpos)
+		_pred_ev(uid, PE_LATE, tick, -1, 1 if placed else 0)
+		return
+	if not _uid_line.has(uid):
+		return
+	if guid > 0:
+		if _uid_line.has(guid):
+			# (A read put the game's item already, unmatched: ours is a second.)
+			take_item(uid, true)
+			_pred.erase(uid)
+			_pred_ev(uid, PE_GONE, tick, PG_DOUBLE, 0)
+		else:
+			# (pred_sv_place: the game's place wins; the event's b signed, the game's place minus ours.)
+			var ds := gpos - _pred_pos(uid)
+			var d := absi(ds)
+			_pred_swap(uid, guid)
+			if pred_sv_place and d > PRED_TOL and gpos >= 0:
+				put_item(int(ev[0]), guid, int(ev[1]), int(ev[2]), gpos)
+			_pred_ev(uid, PE_SAME if d <= PRED_TOL else PE_MOVED, tick, guid, ds if pred_sv_place else d)
+		return
+	if pred_sv_place and gpos == PRED_SV_NONE:
+		# (The bridge saw nothing put for it: a wrong prediction, gone at once.)
+		take_item(uid, true)
+		_pred.erase(uid)
+		_pred_ev(uid, PE_GONE, tick, PG_ABSENT, 0)
+		return
+	ev[5] |= 2
+	_pred[uid] = ev
+	if ev[5] & 1:
+		take_item(uid, true)
+		_pred.erase(uid)
+		_pred_ev(uid, PE_GONE, tick, PG_ABSENT, 0)
+
+
+## Item uid's position on its lane (-1 not on the belts).
+func _pred_pos(uid: int) -> int:
+	var id: int = _uid_line.get(uid, -1)
+	if id < 0 or _lines[id] == null:
+		return -1
+	var L: Line = _lines[id]
+	_materialize(L, tick)
+	var x := L.f
+	for j in L.uid.size():
+		if j > 0:
+			x += L.gap[j]
+		if L.uid[j] == uid:
+			return x - L.base[_lane_at(L, x)]
+	return -1
+
+
+# ---------------------------------------------------------------- (--belt-verify-mach) machine chains' takes, belt-predict P5
+
+## A machine chain's predicted take (belt_predict.gd, from the bridge's `ss` kind 5): on `at_tick` the item the game's
+## rule takes leaves lane `key` (gone then, as an inserter's take: the drawing takes it off as the hand closes): the
+## hindmost item of kind `item` (0: any) on the lane as the lane stood the tick before (measured on Factorio 2.1, 2,101
+## of 2,101 takes: docs/BELT-DETERMINISM.md section 10). The queue runs after the step to `at_tick`, so an item within a
+## step of the lane's end may have come onto it on this tick: on a flowing line (every item moved) it did, and the
+## one ahead of it is the rule's; on a line standing asleep it didn't; otherwise the take is unsure (TN_UNSURE): nothing
+## taken till the check (`sv`) names the item. (take_rule_old: the first rule.)
+## Not made when a read of the lane as of that tick or later came first, or when cancelled (pred_take_cancel). `tag`
+## names the take in the events (PE_TAKEN, PE_TAKE_NONE) and for a put back (pred_untake_at).
+func pred_take_at(at_tick: int, key: int, tag: int, item: int) -> void:
+	_enqueue(at_tick, 10, [key, tag, item])
+
+
+## The take `tag` is not to be made (its inserter's own `ie` events came first: they win). Now, not queued.
+func pred_take_cancel(tag: int) -> void:
+	_pred_cancel[tag] = true
+
+
+## The bridge's check (`sv`) named item `guid` (0: none) for the take `tag` made on another item: ours goes back on the
+## belt where it would now be (beside the item it had in front, as far as that moved since, else as its lane moved) and
+## the named one goes; when the named one is still drawn within a slot of that place and of the same kind, it takes
+## our item's id there instead (UT_IN_PLACE: nothing seen to change). Applied on `at_tick` (queue kind 11).
+func pred_untake_at(at_tick: int, tag: int, guid: int) -> void:
+	_enqueue(at_tick, 11, [tag, guid])
+
+
+## Takes made and still kept for a put back.
+func pred_took_count() -> int:
+	return _pred_took.size()
+
+
+## (kind 10) A predicted take due (pred_take_at).
+func _pred_take(at: int, key: int, tag: int, item: int) -> void:
+	if _pred_cancel.has(tag):
+		_pred_cancel.erase(tag)
+		_pred_ev(tag, PE_TAKE_NONE, tick, TN_CANCEL, 0)
+		return
+	_relink()
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+		_pred_ev(tag, PE_TAKE_NONE, tick, TN_NO_LANE, 0)
+		return
+	if l_read[i] >= at:
+		_pred_ev(tag, PE_TAKE_NONE, tick, TN_READ, 0)
+		return
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var js := PackedInt32Array()
+	var xs := PackedInt64Array()
+	var x := L.f
+	for j in L.uid.size():
+		if j > 0:
+			x += L.gap[j]
+		if x < lo:
+			continue
+		if x >= hi:
+			break
+		if L.uid[j] >= DROP_OWN_UID0 or (item > 0 and L.itm[j] != item):
+			continue
+		js.append(j)
+		xs.append(x)
+	if js.is_empty():
+		_pred_ev(tag, PE_TAKE_NONE, tick, TN_EMPTY, 0)
+		return
+	var m := 0
+	if take_rule_old:
+		if js.size() >= TAKE_DEEP:
+			var packed := true
+			for k in range(1, TAKE_DEEP):
+				if xs[k] - xs[k - 1] > PRED_GAP + TAKE_SLACK:
+					packed = false
+					break
+			if packed:
+				m = TAKE_DEEP - 1
+	else:
+		m = js.size() - 1
+		if xs[m] >= hi - l_step[i]:
+			if L.mode == 1:
+				m -= 1  # (flowing: it came onto the lane on this tick)
+				if m < 0:
+					_pred_ev(tag, PE_TAKE_NONE, tick, TN_EMPTY, 0)
+					return
+			elif not (L.mode == 0 and L.due < 0):
+				_pred_ev(tag, PE_TAKE_NONE, tick, TN_UNSURE, 0)
+				return
+	var j := js[m]
+	var uid := L.uid[j]
+	var itm := L.itm[j]
+	var stk := L.stk[j]
+	var pos := int(xs[m]) - lo
+	# (Its neighbour: the item in front on the line, else the one behind, to put it back beside.)
+	var nb := 0
+	var nbp := 0
+	if j > 0:
+		nb = L.uid[j - 1]
+		nbp = int(xs[m]) - L.gap[j] - lo
+	elif j + 1 < L.uid.size():
+		nb = L.uid[j + 1]
+		nbp = int(xs[m]) + L.gap[j + 1] - lo
+	# (belt-all) Unconfirmed till its check names the item (pred_take_sure): gone_why 0, so --belt-verify-keep draws it on
+	# and a put back within the keep ticks is seen as nothing moving.
+	_take_one(uid, tick, 0)
+	_pred_took[tag] = [uid, itm, stk, key, pos, nb, nbp, tick]
+	_pred_ev(tag, PE_TAKEN, tick, uid, pos | (stk << 16) | (itm << 20))
+
+
+## (belt-all) A predicted take's check named the item it took: it goes again, confirmed (gone_why 1), so a drawing that
+## keeps unconfirmed takes (--belt-verify-keep) lets it go now. Nothing when it is on the belts (put back).
+func pred_take_sure(uid: int) -> void:
+	if not emit_changes or uid <= 0 or _uid_line.has(uid):
+		return
+	out_gone.append(uid)
+	out_gone_tick.append(tick)
+	out_gone_at.append(out_uid.size())
+	out_gone_why.append(1)
+
+
+## (kind 11) The put back of take `tag`, the named `guid` taken (pred_untake_at).
+func _pred_untake(tag: int, guid: int) -> void:
+	var tk: Variant = _pred_took.get(tag)
+	if tk == null:
+		_pred_ev(tag, PE_UNTAKE, tick, -1, UT_NONE)
+		return
+	_pred_took.erase(tag)
+	var t: Array = tk
+	var uid: int = t[0]
+	if _uid_line.has(uid):
+		# (A read put it back already.)
+		if guid > 0 and guid != uid and _uid_line.has(guid):
+			_take_one(guid, tick)
+		_pred_ev(tag, PE_UNTAKE, tick, -1, UT_NONE)
+		return
+	var key: int = t[3]
+	_relink()
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+		if guid > 0 and _uid_line.has(guid):
+			_take_one(guid, tick)
+		_pred_ev(tag, PE_UNTAKE, tick, -1, UT_NONE)
+		return
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var lo := l_base[i]
+	var p := int(t[4]) - maxi(0, tick - int(t[7])) * l_step[i]
+	var nb: int = t[5]
+	if nb > 0 and _uid_line.get(nb, -1) == L.id:
+		var jn := L.uid.find(nb)
+		if jn >= 0:
+			var xn := L.f
+			for k in range(1, jn + 1):
+				xn += L.gap[k]
+			p = xn - lo + int(t[4]) - int(t[6])
+	p = clampi(p, 0, maxi(l_len[i] - 1, 0))
+	var lp := lo + p
+	# (The named one still drawn within a slot of there, the same kind: it takes our item's id in place.)
+	if guid > 0 and guid != uid and _uid_line.get(guid, -1) == L.id:
+		var jg := L.uid.find(guid)
+		if jg >= 0 and L.itm[jg] == int(t[1]):
+			var xg := L.f
+			for k in range(1, jg + 1):
+				xg += L.gap[k]
+			if absi(xg - lp) <= PRED_GAP + TAKE_SLACK:
+				_pred_swap(guid, uid)
+				_pred_ev(tag, PE_UNTAKE, tick, uid, UT_IN_PLACE)
+				return
+	var x := L.f
+	for j in L.uid.size():
+		if j > 0:
+			x += L.gap[j]
+		if x <= lp:
+			if lp - x < PRED_GAP:
+				lp = x + PRED_GAP
+		else:
+			break
+	lp = mini(lp, lo + maxi(l_len[i] - 1, 0))
+	put_item(key, uid, int(t[1]), int(t[2]), lp - lo)
+	if guid > 0 and guid != uid and _uid_line.has(guid):
+		_take_one(guid, tick)
+		_pred_ev(tag, PE_UNTAKE, tick, uid, UT_MOVED)
+	else:
+		_pred_ev(tag, PE_UNTAKE, tick, uid, UT_BACK)
+
+
+# ---------------------------------------------------------------- (--belt-verify-loader) loaders as running sources, belt-predict P4
+
+## (--belt-verify-loader, belt-predict P4 client half; set by belt_predict.gd from the bridge's `ss` kinds 2 and 3)
+## A loader runs inside the step (_loader_step, called at the end of _step_tick), by what was measured on Factorio 2.1
+## (docs/BELT-DETERMINISM.md section 11): a filling loader (kind 2) puts on each of its two lanes, the tick the newest
+## item of that lane (on the loader's lane, else at the back of the belt in front) is at line position top - 64 or
+## less (top: the lane's length - 8, 120 of 128), one stack-1 item at that item + 64 (top when no item is that near:
+## a start or a resume); none while the newest stands further up (backed up), one each time room opens. A draining
+## loader (kind 3) takes each item the tick after it is within 40/256 of its lane's end (now within 40 - its step).
+## Not run (left to the reads): a lane of another speed in front, a lane in front with side-loads, no lane in front
+## (fill); a source not running (`run` false: the schedule's states 1-3; a full chest's items stand by the reads the
+## bridge sends again). Ids from LDR_UID0 on (below DROP_OWN_UID0, past PRED_UID0): the game's take theirs when the
+## bridge's check (`sv`, loader_sv_at) names the newest put of a lane, when a read of the lane has an item of the kind
+## at the place (_ldr_read), or a drift check names the front or back item there (_apply_check).
+const LDR_UID0 := PRED_UID0 + (1 << 35)
+const LDR_PACK := 64
+const LDR_TOP_GAP := 8
+const LDR_TAKE := 40
+const LDR_RING := 32
+const LDR_NONE := -(1 << 30)
+## lane-1 key -> PackedInt64Array [kind, item, run (0/1), last sv tick (-1 none), skipped (1: not run: speeds/side-loads)]
+var _ldr := {}
+## lane-1 key -> PackedInt64Array of [tick, uid lane 1 (0 none), uid lane 2 (0 none)] * its last LDR_RING puts / takes
+var _ldr_ring := {}
+var _ldr_seq := 0
+## puts, takes, adopted (sv, read or check), misses (an sv's count not ours: the lanes asked for)
+var ldr_n := PackedInt64Array([0, 0, 0, 0])
+
+
+## Loader source on lanes `key` and `key` + 1 (its lane 1 and 2): kind 2 fill, 3 drain; `item` the fill's item (stack
+## 1); `run` false: nothing made (the schedule's states 1-3).
+func loader_set(key: int, kind: int, item: int, run: bool) -> void:
+	var e: Variant = _ldr.get(key)
+	if e == null:
+		_ldr[key] = PackedInt64Array([kind, item, 1 if run else 0, -1, 0])
+		_ldr_ring[key] = PackedInt64Array()
+		return
+	var a: PackedInt64Array = e
+	if a[0] != kind:
+		_ldr_ring[key] = PackedInt64Array()
+		a[3] = -1
+	a[0] = kind
+	a[1] = item
+	a[2] = 1 if run else 0
+	_ldr[key] = a
+
+
+func loader_clear(key: int) -> void:
+	_ldr.erase(key)
+	_ldr_ring.erase(key)
+
+
+## The bridge's check of loader `key` on `at_tick` (`sv`, unread): `n` puts a lane since its last check (a fill), the
+## newest of lane 1 and 2 the game's `guid1` / `guid2` (0: none named). Queue kind 14.
+func loader_sv_at(at_tick: int, key: int, n: int, guid1: int, guid2: int) -> void:
+	_enqueue(at_tick, 14, [key, n, guid1, guid2])
+
+
+## [puts, takes, adopted, misses] so far.
+func loader_stats() -> PackedInt64Array:
+	return ldr_n
+
+
+## Loader sources known.
+func loader_count() -> int:
+	return _ldr.size()
+
+
+## (The step's hook, after every line stepped to tick t.)
+func _loader_step(t: int) -> void:
+	_relink()
+	for key: int in _ldr.keys():
+		var e: PackedInt64Array = _ldr[key]
+		if e[2] == 0:
+			continue
+		if e[0] == 2:
+			_ldr_fill(key, e, t)
+		elif e[0] == 3:
+			_ldr_drain(key, t)
+
+
+## Lane i's newest item's line position on it (the back of its line when on lane i, else the back of lane nx's line
+## past its start), LDR_NONE when there is none so near.
+func _ldr_newest(i: int, nx: int) -> int:
+	var L: Line = _lines[l_line[i]]
+	if not L.uid.is_empty():
+		_materialize(L, tick)
+		var q := L.f + L.span - l_base[i]
+		if q >= -l_len[nx]:
+			return q
+	var mid := l_line[nx]
+	if mid < 0 or _lines[mid] == null:
+		return LDR_NONE
+	var M: Line = _lines[mid]
+	if M.uid.is_empty():
+		return LDR_NONE
+	_materialize(M, tick)
+	var y := M.f + M.span - l_base[nx]
+	if y < 0:
+		return LDR_NONE
+	return y - l_len[nx]
+
+
+func _ldr_fill(key: int, e: PackedInt64Array, t: int) -> void:
+	var uids := [0, 0]
+	var made := false
+	var skip := 0
+	for ln in 2:
+		var i: int = _key_idx.get(key + ln, -1)
+		if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+			continue
+		var nx := l_next[i]
+		if nx < 0 or l_step[nx] != l_step[i] or not (l_sideins[nx] as PackedInt32Array).is_empty() or l_line[nx] < 0:
+			skip = 1
+			continue
+		var s := l_step[i]
+		var top := l_len[i] - LDR_TOP_GAP
+		if s <= 0 or top <= LDR_PACK:
+			continue
+		var q := _ldr_newest(i, nx)
+		if q > top - LDR_PACK:
+			continue  # (backed up, or the last put not far enough on yet)
+		var p := q + LDR_PACK if q + LDR_PACK >= top - s + 1 else top
+		_ldr_seq += 1
+		var uid := LDR_UID0 + _ldr_seq
+		put_item(key + ln, uid, int(e[1]), 1, p)
+		uids[ln] = uid
+		made = true
+		ldr_n[0] += 1
+	e[4] = skip
+	_ldr[key] = e
+	if made:
+		_ldr_note(key, t, uids[0], uids[1])
+
+
+func _ldr_drain(key: int, t: int) -> void:
+	var took := [0, 0]
+	var any := false
+	for ln in 2:
+		var i: int = _key_idx.get(key + ln, -1)
+		if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+			continue
+		var L: Line = _lines[l_line[i]]
+		var guard := 0
+		while not L.uid.is_empty() and guard < 4:
+			guard += 1
+			_materialize(L, tick)
+			var p := L.f - l_base[i]
+			if p < 0 or p > LDR_TAKE - l_step[i]:
+				break
+			var u: int = L.uid[0]
+			take_item(u, true)
+			took[ln] = u
+			any = true
+			ldr_n[1] += 1
+	if any:
+		_ldr_note(key, t, took[0], took[1])
+
+
+func _ldr_note(key: int, t: int, a: int, b: int) -> void:
+	var r: PackedInt64Array = _ldr_ring.get(key, PackedInt64Array())
+	r.append_array(PackedInt64Array([t, a, b]))
+	if r.size() > LDR_RING * 3:
+		r = r.slice(r.size() - LDR_RING * 3)
+	_ldr_ring[key] = r
+
+
+## (kind 14) loader_sv_at: a fill's puts a lane since the last check against ours (per lane), the newest put of each
+## lane up to `at` given the game's id (in place); a count not ours: a miss, its lanes and the lanes in front asked for.
+func _ldr_sv(key: int, n: int, g1: int, g2: int, at: int) -> void:
+	var e: Variant = _ldr.get(key)
+	if e == null:
+		return
+	var a: PackedInt64Array = e
+	if a[0] != 2:
+		a[3] = at
+		_ldr[key] = a
+		return
+	var r: PackedInt64Array = _ldr_ring.get(key, PackedInt64Array())
+	var cnt := [0, 0]
+	var newest := [0, 0]
+	for j in range(0, r.size(), 3):
+		var pt := r[j]
+		if pt > at:
+			continue
+		for ln in 2:
+			if r[j + 1 + ln] != 0:
+				newest[ln] = r[j + 1 + ln]
+				if pt > a[3]:
+					cnt[ln] += 1
+	var checked := a[3] >= 0
+	a[3] = at
+	_ldr[key] = a
+	if checked and a[4] == 0 and a[2] == 1 and (int(cnt[0]) != n or int(cnt[1]) != n):
+		ldr_n[3] += 1
+		_relink()
+		for ln in 2:
+			var i: int = _key_idx.get(key + ln, -1)
+			if i < 0:
+				continue
+			out_mismatch.append(key + ln)
+			out_mismatch_n.append(1)
+			if l_next[i] >= 0:
+				out_mismatch.append(l_key[l_next[i]])
+				out_mismatch_n.append(1)
+		return
+	var g := [g1, g2]
+	for ln in 2:
+		var u: int = newest[ln]
+		if n > 0 and u >= LDR_UID0 and int(g[ln]) > 0 and _uid_line.has(u) and not _uid_line.has(int(g[ln])):
+			_pred_swap(u, int(g[ln]))
+			ldr_n[2] += 1
+
+
+## (kind 0, a read of lane `key` on tick t, with loaders) Our loader items on the lane take the ids of the read's items of
+## their kind at their place (within PRED_TOL and as far as the lane went since the read), none the simulation has.
+func _ldr_read(key: int, t: int, items: PackedInt64Array) -> void:
+	_relink()
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+		return
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var provs: Array = []
+	var x := L.f
+	for j in L.uid.size():
+		if j > 0:
+			x += L.gap[j]
+		if x < lo:
+			continue
+		if x >= hi:
+			break
+		if L.uid[j] >= LDR_UID0 and L.uid[j] < DROP_OWN_UID0:
+			provs.append([L.uid[j], x - lo, L.itm[j]])
+	if provs.is_empty():
+		return
+	var shift := maxi(0, tick - t) * l_step[i]
+	var used := {}
+	var nr := items.size() / 4
+	for pv: Array in provs:
+		var best := -1
+		var bd := 1 << 30
+		for m in nr:
+			var ru := int(items[m * 4])
+			if used.has(m) or ru >= PRED_UID0 or int(items[m * 4 + 1]) != int(pv[2]) or _uid_line.has(ru):
+				continue
+			var d := absi(int(items[m * 4 + 2]) - shift - int(pv[1]))
+			if d < bd:
+				bd = d
+				best = m
+		if best >= 0 and bd <= PRED_TOL:
+			used[best] = true
+			_pred_swap(int(pv[0]), int(items[best * 4]))
+			ldr_n[2] += 1
+
+
+## (_apply_check, with loaders) A drift check naming the front / back item where ours is: ours takes its id.
+func _ldr_check_ids(fu: int, front_uid: int, bu: int, back_uid: int) -> void:
+	if fu >= LDR_UID0 and fu < DROP_OWN_UID0 and front_uid > 0 and front_uid != fu and not _uid_line.has(front_uid):
+		_pred_swap(fu, front_uid)
+		ldr_n[2] += 1
+	if bu != fu and bu >= LDR_UID0 and bu < DROP_OWN_UID0 and back_uid > 0 and back_uid != bu and not _uid_line.has(back_uid):
+		_pred_swap(bu, back_uid)
+		ldr_n[2] += 1
+
+
+# ---------------------------------------------------------------- (--belt-verify-hand, G4a) Inserters by the hand
+const HSW_UID0 := PRED_UID0 + (1 << 34)
+const HAND_HOLD_MAX := 600
+var verify_hand := false:
+	set(v):
+		verify_hand = v
+		if not v:
+			_hsw_ins.clear()
+			_hsw_swings.clear()
+			_hsw_prov.clear()
+			_hsw_keep.clear()
+			_hsw_ie_live.clear()
+			_hsw_next_seq = 0
+var _hsw_ins := {}  # unit -> [px, py, dx, dy, belt_stack]
+var _hsw_swings := {}  # unit -> Dictionary
+var _hsw_prov := {}  # uid -> [unit, put_tick]
+var _hsw_keep: Array = []  # [[uid, key, pos, item, stack], ...]
+var _hsw_ie_live := {}  # unit -> live_tick
+var _hsw_next_seq := 0
+var _hsw_next_uid := 0
+var _hsw_stats_arr := PackedInt64Array([0, 0, 0, 0, 0, 0, 0])  # swings, held, blocked, landed, gone, swaps, ie_dropped
+
+
+func set_inserter(unit: int, px: int, py: int, dx: int, dy: int, belt_stack := 1) -> void:
+	if unit <= 0:
+		return
+	_hsw_ins[unit] = PackedInt64Array([px, py, dx, dy, maxi(belt_stack, 1)])
+
+
+func drop_inserter(unit: int) -> void:
+	_hsw_ins.erase(unit)
+	_hsw_swings.erase(unit)
+	_hsw_ie_live.erase(unit)
+
+
+func _hsw_resolve(sw: Dictionary) -> bool:
+	var line_no := int(sw["line"])
+	var place_in := int(sw["place"])
+	var belt := int(sw["belt"])
+	if line_no > 0 and place_in >= 0:
+		var k := belt * 8 + line_no
+		sw["key"] = k
+		var i: int = int(_key_idx.get(k, -1))
+		if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+			return false
+		var max_p := maxi(l_len[i] - 1, 0)
+		sw["p"] = clampi(place_in, 0, max_p)
+		sw["resolved"] = true
+		return true
+	var unit := int(sw["unit"])
+	if not _hsw_ins.has(unit):
+		return false
+	var ins: PackedInt64Array = _hsw_ins[unit]
+	var cands: Array = []
+	var min_d := INF
+	for ln in range(1, 9):
+		var key := belt * 8 + ln
+		var i: int = int(_key_idx.get(key, -1))
+		if i < 0 or l_alive[i] == 0 or l_kind[i] == UG_HIDDEN or l_line[i] < 0 or _lines[l_line[i]] == null:
+			continue
+		_project(i, float(ins[2]), float(ins[3]))
+		var d := sqrt(_pj_d2)
+		var pkx := _pj_qx - float(ins[0])
+		var pky := _pj_qy - float(ins[1])
+		var pk_d2 := pkx * pkx + pky * pky
+		var max_p := maxi(l_len[i] - 1, 0)
+		var cand_p := clampi(roundi(_pj_pos) - l_step[i], 0, max_p)
+		cands.append([key, d, pk_d2, cand_p])
+		if d < min_d:
+			min_d = d
+	if cands.is_empty():
+		return false
+	var best_idx := -1
+	for k in cands.size():
+		var c: Array = cands[k]
+		if float(c[1]) - min_d >= 16.0:
+			continue
+		if best_idx < 0:
+			best_idx = k
+		else:
+			var b: Array = cands[best_idx]
+			if float(c[2]) > float(b[2]) + 1e-6 or (absf(float(c[2]) - float(b[2])) <= 1e-6 and float(c[1]) < float(b[1])):
+				best_idx = k
+	if best_idx < 0:
+		return false
+	var chosen: Array = cands[best_idx]
+	sw["key"] = int(chosen[0])
+	sw["p"] = int(chosen[3])
+	sw["resolved"] = true
+	return true
+
+
+func _hsw_revoke(uid: int) -> void:
+	_hsw_prov.erase(uid)
+	var id: int = int(_uid_line.get(uid, -1))
+	if id < 0:
+		return
+	var L: Line = _lines[id]
+	if L != null:
+		_materialize(L, tick)
+		_vmark_line(L.id, tick)
+		var j := L.uid.find(uid)
+		if j >= 0:
+			_remove_at(L, j)
+		L.holds.erase(uid)
+		_touched(L, tick)
+	_uid_line.erase(uid)
+	_drop_held.erase(uid)
+	_gone(uid, 1)
+
+
+func _hsw_swap(prov: int, guid: int) -> void:
+	var id: int = int(_uid_line.get(prov, -1))
+	if id < 0 or _lines[id] == null:
+		return
+	var L: Line = _lines[id]
+	_materialize(L, tick)
+	var j := L.uid.find(prov)
+	if j < 0:
+		return
+	var x := L.f
+	for k in range(1, j + 1):
+		x += L.gap[k]
+	var item := L.itm[j]
+	var stack := L.stk[j]
+	var held := L.holds.has(prov)
+	var n: int = int(_num.get(prov, -1))
+	var dh: Variant = _drop_held.get(prov)
+	_remove_at(L, j)
+	_uid_line.erase(prov)
+	L.holds.erase(prov)
+	_drop_held.erase(prov)
+	_hsw_prov.erase(prov)
+	_hsw_stats_arr[5] += 1
+	_gone(prov, 1)
+	if n >= 0:
+		_set_num(guid, n)
+	_insert(L, x, guid, item, stack, -1)
+	if held:
+		L.holds[guid] = true
+	if dh != null:
+		_drop_held[guid] = dh
+	_touched(L, tick)
+
+
+func _hsw_put(unit: int, seq: int) -> void:
+	if not verify_hand:
+		return
+	var sw_v: Variant = _hsw_swings.get(unit)
+	if sw_v == null:
+		return
+	var sw: Dictionary = sw_v
+	if int(sw["seq"]) != seq or bool(sw["voided"]) or int(sw["rem"]) <= 0:
+		return
+	_relink()
+	if not bool(sw["resolved"]) and not _hsw_resolve(sw):
+		return
+	var key := int(sw["key"])
+	var i: int = int(_key_idx.get(key, -1))
+	if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+		return
+	var land_tick := int(sw["land_tick"])
+	if not bool(sw["placed_first"]) and not bool(sw["retried"]) and l_read[i] >= land_tick:
+		sw["voided"] = true
+		return
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var max_p := maxi(l_len[i] - 1, 0)
+	var p_base := clampi(int(sw["p"]), 0, max_p)
+	sw["p"] = p_base
+	var p_try := p_base
+	if not bool(sw["placed_first"]) and not bool(sw["retried"]) and tick > land_tick:
+		var late := tick - land_tick
+		p_try = clampi(p_base - late * l_step[i], 0, max_p)
+	var lo := l_base[i]
+	var hi := lo + max_p
+	var lp := lo + p_try
+	var max_lp := mini(hi, lo + p_try + GAP)
+	var x := L.f
+	for j in L.uid.size():
+		if j > 0:
+			x += L.gap[j]
+		if x <= lp:
+			if lp - x < GAP:
+				lp = x + GAP
+		elif x - lp < GAP:
+			lp = x + GAP
+		else:
+			break
+	if lp > max_lp:
+		sw["retried"] = true
+		_hsw_stats_arr[1] += 1
+		if tick - land_tick >= HAND_HOLD_MAX:
+			sw["voided"] = true
+			return
+		_enqueue(tick + 1, 15, [unit, seq])
+		return
+	var belt_stack := 1
+	if _hsw_ins.has(unit):
+		belt_stack = maxi(int((_hsw_ins[unit] as PackedInt64Array)[4]), 1)
+	var drop := mini(int(sw["rem"]), belt_stack)
+	_hsw_next_uid += 1
+	var uid := HSW_UID0 + _hsw_next_uid
+	var local_p := lp - lo
+	var was_fresh := not bool(sw["placed_first"]) and not bool(sw["retried"])
+	put_item(key, uid, int(sw["item"]), drop, local_p)
+	if drop_hold and not gap_walk:
+		_hold_drop(uid)
+	var put_t := land_tick if was_fresh else tick
+	_hsw_prov[uid] = PackedInt64Array([unit, put_t])
+	var sw_after_v: Variant = _hsw_swings.get(unit)
+	if sw_after_v != null:
+		var sw_after: Dictionary = sw_after_v
+		if int(sw_after["seq"]) == seq:
+			var provs: Array = sw_after["prov_uids"]
+			provs.append(uid)
+			sw_after["rem"] = int(sw_after["rem"]) - drop
+			sw_after["placed_first"] = true
+			sw_after["retried"] = false
+			if int(sw_after["rem"]) > 0:
+				_enqueue(tick + 1, 15, [unit, seq])
+	_hand_out(uid, put_t, unit, key, local_p, HAND_PUT)
+
+
+func hsw_swing(at_tick: int, unit: int, item: int, count: int, quality: int, ticks: int,
+		belt: int, line: int, place: int, since: int) -> void:
+	if not verify_hand or unit <= 0 or belt <= 0 or count <= 0:
+		return
+	if _hsw_ie_live.has(unit) and at_tick <= int(_hsw_ie_live[unit]):
+		return
+	if _hsw_swings.has(unit):
+		var prev: Dictionary = _hsw_swings[unit]
+		var prev_provs: Array = prev["prov_uids"]
+		var prev_land := int(prev["land_tick"])
+		var same_or_unlanded := bool(prev["voided"]) or prev_provs.is_empty() \
+			or int(prev["rem"]) > 0 or at_tick <= prev_land \
+			or (at_tick - since) < prev_land + maxi(1, (ticks + since) / 2)
+		if same_or_unlanded:
+			for pu_v in prev_provs.duplicate():
+				var pu := int(pu_v)
+				if _hsw_prov.has(pu):
+					_hsw_revoke(pu)
+		_hsw_swings.erase(unit)
+	_hsw_stats_arr[0] += 1
+	_hsw_next_seq += 1
+	var seq := _hsw_next_seq
+	var land_tick := at_tick + ticks
+	var sw := {
+		"seq": seq,
+		"unit": unit,
+		"item": item,
+		"rem": count,
+		"quality": quality,
+		"belt": belt,
+		"line": line,
+		"place": place,
+		"start_tick": at_tick,
+		"land_tick": land_tick,
+		"since": since,
+		"key": 0,
+		"p": -1,
+		"resolved": false,
+		"placed_first": false,
+		"retried": false,
+		"voided": false,
+		"prov_uids": [],
+	}
+	_hsw_swings[unit] = sw
+	if tick >= land_tick:
+		_hsw_put(unit, seq)
+	else:
+		_enqueue(land_tick, 15, [unit, seq])
+
+
+func hsw_take(at_tick: int, unit: int, item: int, count: int, belt: int, line: int, _place: int, ticks: int) -> void:
+	if not verify_hand or unit <= 0 or count <= 0:
+		return
+	if _hsw_ie_live.has(unit) and at_tick <= int(_hsw_ie_live[unit]):
+		return
+	if line > 0:
+		take_uid_at(at_tick, line)
+		return
+	if not _hsw_ins.has(unit):
+		return
+	var ins: PackedInt64Array = _hsw_ins[unit]
+	var px := int(ins[0])
+	var py := int(ins[1])
+	if take_first:
+		var list: Array = _takes.get(belt, [])
+		list.append([_qseq, at_tick, item, count, px, py, unit, ticks, 1])
+		_takes[belt] = list
+	_enqueue(at_tick, 5, [belt, item, count, px, py, unit, ticks, 1])
+
+
+func hsw_blocked(at_tick: int, unit: int) -> void:
+	if not verify_hand or unit <= 0:
+		return
+	if _hsw_ie_live.has(unit) and at_tick <= int(_hsw_ie_live[unit]):
+		return
+	_hsw_stats_arr[2] += 1
+	if not _hsw_swings.has(unit):
+		return
+	var sw: Dictionary = _hsw_swings[unit]
+	sw["voided"] = true
+	_hsw_next_seq += 1
+	sw["seq"] = _hsw_next_seq
+	var provs: Array = sw["prov_uids"]
+	for pu_v in provs.duplicate():
+		var pu := int(pu_v)
+		if _hsw_prov.has(pu):
+			_hsw_revoke(pu)
+
+
+func hsw_landed(at_tick: int, unit: int, _item: int, _count: int, _belt: int) -> void:
+	if not verify_hand or unit <= 0:
+		return
+	if _hsw_ie_live.has(unit) and at_tick <= int(_hsw_ie_live[unit]):
+		return
+	_hsw_stats_arr[3] += 1
+	_hsw_next_seq += 1
+	_hsw_swings.erase(unit)
+
+
+func hsw_gone(_at_tick: int, unit: int) -> void:
+	if not verify_hand or unit <= 0:
+		return
+	_hsw_stats_arr[4] += 1
+	_hsw_next_seq += 1
+	_hsw_swings.erase(unit)
+
+
+func hsw_note_ie(unit: int, at_tick: int, gone: bool, _key: int, duid: int, item: int) -> void:
+	if not verify_hand or unit <= 0:
+		return
+	if gone:
+		_hsw_ie_live.erase(unit)
+		return
+	_hsw_ie_live[unit] = maxi(int(_hsw_ie_live.get(unit, at_tick)), at_tick)
+	if duid > 0 and duid < PRED_UID0 and not _uid_line.has(duid) and not _hsw_prov.is_empty():
+		var best_uid := 0
+		var best_dt := 3
+		for pv_uid_v in _hsw_prov.keys():
+			var pv_uid := int(pv_uid_v)
+			var info: PackedInt64Array = _hsw_prov[pv_uid]
+			if int(info[0]) != unit:
+				continue
+			var dt := absi(at_tick - int(info[1]))
+			if dt > 2:
+				continue
+			if item > 0:
+				var lid: int = int(_uid_line.get(pv_uid, -1))
+				if lid < 0 or _lines[lid] == null:
+					continue
+				var L: Line = _lines[lid]
+				var j := L.uid.find(pv_uid)
+				if j < 0 or L.itm[j] != item:
+					continue
+			if best_uid == 0 or dt < best_dt or (dt == best_dt and pv_uid < best_uid):
+				best_uid = pv_uid
+				best_dt = dt
+		if best_uid > 0:
+			_hsw_swap(best_uid, duid)
+	if _hsw_swings.has(unit):
+		var sw: Dictionary = _hsw_swings[unit]
+		if int(sw["start_tick"]) <= at_tick:
+			var provs: Array = sw["prov_uids"]
+			if not bool(sw["voided"]) and (provs.is_empty() or int(sw["rem"]) > 0 or int(sw["land_tick"]) > at_tick):
+				_hsw_stats_arr[6] += 1
+			_hsw_swings.erase(unit)
+
+
+func hsw_stats() -> Dictionary:
+	return {
+		"hsw_swings": _hsw_stats_arr[0],
+		"hsw_held": _hsw_stats_arr[1],
+		"hsw_blocked": _hsw_stats_arr[2],
+		"hsw_landed": _hsw_stats_arr[3],
+		"hsw_gone": _hsw_stats_arr[4],
+		"hsw_swaps": _hsw_stats_arr[5],
+		"hsw_ie_dropped": _hsw_stats_arr[6],
+	}
+
+
+func _hsw_read(key: int, t: int, items: PackedInt64Array) -> void:
+	if not verify_hand or _hsw_prov.is_empty():
+		return
+	_relink()
+	var i: int = int(_key_idx.get(key, -1))
+	if i < 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+		return
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var provs: Array = []
+	var x := L.f
+	for j in L.uid.size():
+		if j > 0:
+			x += L.gap[j]
+		if x < lo:
+			continue
+		if x >= hi:
+			break
+		var u := L.uid[j]
+		if u >= HSW_UID0 and u < LDR_UID0 and _hsw_prov.has(u):
+			var info: PackedInt64Array = _hsw_prov[u]
+			provs.append([u, x - lo, L.itm[j], L.stk[j], int(info[1])])
+	if provs.is_empty():
+		return
+	var shift := maxi(0, tick - t) * l_step[i]
+	var used := {}
+	var nr := items.size() / 4
+	for pv: Array in provs:
+		var u := int(pv[0])
+		var pp := int(pv[1])
+		var item_id := int(pv[2])
+		var stk := int(pv[3])
+		var put_t := int(pv[4])
+		if put_t > t:
+			take_item(u, false)
+			_hsw_keep.append([u, key, pp, item_id, stk])
+			continue
+		var best := -1
+		var bd := 1 << 30
+		for m in nr:
+			var ru := int(items[m * 4])
+			if used.has(m) or ru >= PRED_UID0 or int(items[m * 4 + 1]) != item_id or _uid_line.has(ru):
+				continue
+			var rp := int(items[m * 4 + 2])
+			var d := mini(absi(rp - pp), absi(rp - shift - pp))
+			if d < bd:
+				bd = d
+				best = m
+		if best >= 0 and bd <= PRED_FAR + shift:
+			used[best] = true
+			_hsw_swap(u, int(items[best * 4]))
+
+
+func _hsw_after_read() -> void:
+	var keep := _hsw_keep
+	_hsw_keep = []
+	for k: Array in keep:
+		if _hsw_prov.has(int(k[0])) and not _uid_line.has(int(k[0])):
+			put_item(int(k[1]), int(k[0]), int(k[3]), int(k[4]), int(k[2]))
+
+
+func _hsw_check_ids(fu: int, front_uid: int, bu: int, back_uid: int, first_j: int, last_j: int) -> PackedInt64Array:
+	var out_fu := fu
+	var out_bu := bu
+	if first_j >= 0 and out_fu >= HSW_UID0 and out_fu < LDR_UID0 and _hsw_prov.has(out_fu) \
+			and front_uid > 0 and front_uid < PRED_UID0 and not _uid_line.has(front_uid):
+		_hsw_swap(out_fu, front_uid)
+		out_fu = front_uid
+		if last_j == first_j:
+			out_bu = front_uid
+	if last_j >= 0 and last_j != first_j and out_bu >= HSW_UID0 and out_bu < LDR_UID0 and _hsw_prov.has(out_bu) \
+			and back_uid > 0 and back_uid < PRED_UID0 and not _uid_line.has(back_uid):
+		_hsw_swap(out_bu, back_uid)
+		out_bu = back_uid
+	return PackedInt64Array([out_fu, out_bu])
+
+
 ## Changes since the last call: per change parallel arrays uid, item, stack, key (lane), pos (line
 ## position on that lane at `tick`), tick, speed (1/256 a tick from then; 0 standing), reach (how far
 ## it can go at that speed before its motion must change: along its straight run of one speed);
@@ -801,7 +2286,7 @@ func put_at(at_tick: int, key: int, uid: int, item: int, stack: int, pos: int, i
 func take_changes() -> Dictionary:
 	var d := {"uid": out_uid, "item": out_item, "stack": out_stack, "key": out_key, "pos": out_pos,
 		"tick": out_tick, "speed": out_speed, "reach": out_reach, "run": out_run, "num": out_num, "gone": out_gone,
-		"gone_tick": out_gone_tick, "gone_at": out_gone_at, "mismatch": out_mismatch, "mismatch_n": out_mismatch_n,
+		"gone_tick": out_gone_tick, "gone_at": out_gone_at, "gone_why": out_gone_why, "mismatch": out_mismatch, "mismatch_n": out_mismatch_n, "side_ask": out_side_ask, "split_ask": out_split_ask,
 		"hand_uid": out_hand_uid, "hand_tick": out_hand_tick, "hand_ins": out_hand_ins, "hand_key": out_hand_key,
 		"hand_pos": out_hand_pos, "hand_why": out_hand_why}
 	out_hand_uid = PackedInt64Array()
@@ -823,8 +2308,11 @@ func take_changes() -> Dictionary:
 	out_gone = PackedInt64Array()
 	out_gone_tick = PackedInt64Array()
 	out_gone_at = PackedInt32Array()
+	out_gone_why = PackedInt32Array()
 	out_mismatch = PackedInt64Array()
 	out_mismatch_n = PackedInt32Array()
+	out_side_ask = PackedInt64Array()
+	out_split_ask = PackedInt64Array()
 	return d
 
 
@@ -875,6 +2363,8 @@ func run_of(key: int) -> int:
 ## whose front waits at its exit while the items behind it close up (a stop-and-go or creeping lane) moves.
 ## 2 (belt_lattice.gd creep_flow): as 1, with the front item's unique id (its low 31 bits) for the count.
 ## 3 (belt_lattice.gd turn_id): as 1, with the front item's number (_num; -1 none) for the count.
+## 4 (belt_lattice.gd stack_sim): as 1, with how high the lane's items are piled for the count: their one stack
+## size (1-4), 0 when they differ (a lane its stacked items are going onto or off).
 func lane_fronts(keys: PackedInt64Array, speed_of := 0) -> PackedInt32Array:
 	_relink()
 	var out := PackedInt32Array()
@@ -910,6 +2400,8 @@ func lane_fronts(keys: PackedInt64Array, speed_of := 0) -> PackedInt32Array:
 			mvv.resize(nl)
 		if speed_of >= 2:
 			fu.resize(nl)
+		if speed_of == 4:
+			fu.fill(-1)
 		var d := maxi(tick - L.ft, 0)
 		var pos := L.f - (L.s * d if L.mode == 1 else 0)
 		var li := 0
@@ -939,6 +2431,12 @@ func lane_fronts(keys: PackedInt64Array, speed_of := 0) -> PackedInt32Array:
 						fu[li] = L.uid[j] & 0x7fffffff
 					elif speed_of == 3:
 						fu[li] = int(_num.get(L.uid[j], -1))
+				if speed_of == 4:
+					var sk := clampi(L.stk[j], 1, 4)
+					if fu[li] < 0:
+						fu[li] = sk
+					elif fu[li] != sk:
+						fu[li] = 0
 				if speed_of >= 1 and v > 0:
 					mv[li] += 1
 					mvv[li] = maxi(mvv[li], v)
@@ -976,12 +2474,25 @@ func lane_tails(keys: PackedInt64Array, need: int) -> PackedInt32Array:
 				break
 			left -= maxi(hi - at, 0)
 			if left <= 0:
+				if splitter_fix and at >= L.total - 512:
+					var b2: int = L.lanes[L.lanes.size() - 1]
+					var fs2: PackedInt32Array = l_feeders[b2]
+					if fs2.size() == 1 and (l_sideins[b2] as PackedInt32Array).is_empty() and l_kind[fs2[0]] == SPLIT_OUT:
+						var has_sp_in := false
+						for sp_in in _split_inputs_of(fs2[0]):
+							if l_line[sp_in] >= 0 and _lines[l_line[sp_in]] != null and not (_lines[l_line[sp_in]] as Line).uid.is_empty():
+								has_sp_in = true
+								break
+						if has_sp_in:
+							break
 				out[q] = 1
 				break
 			# On into the line behind its back lane: fed by one lane only, joined or not, nothing side-loading.
 			var b: int = L.lanes[L.lanes.size() - 1]
 			var fs: PackedInt32Array = l_feeders[b]
 			if fs.size() != 1 or not (l_sideins[b] as PackedInt32Array).is_empty() or l_line[fs[0]] < 0:
+				break
+			if splitter_fix and l_kind[fs[0]] == SPLIT_OUT:
 				break
 			L = _lines[l_line[fs[0]]]
 			at = l_base[fs[0]]
@@ -1031,6 +2542,82 @@ func items_state() -> Array:
 	return [u, k, p]
 
 
+## (far-static, belt_lanes.gd) What lane `key` carries, for its far icon as it leaves the square: [item id (the
+## kind it holds most of by items, 0 none), icons (its items, at most FAR_ICONS), pile (items over those icons,
+## rounded up, 1 to FAR_PILE)], as the bridge reads a far lane (belt_items.lua lane_item); [] when not known (no such
+## lane, or its line waits to be made again). Reads only: nothing is stepped or relinked. BeltSimNative the same.
+const FAR_ICONS := 4
+const FAR_PILE := 4
+
+
+func lane_summary(key: int) -> PackedInt32Array:
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or _dirty.has(i) or _relines.has(i) or l_line[i] < 0 or l_line[i] >= _lines.size():
+		return PackedInt32Array()
+	var L: Line = _lines[l_line[i]]
+	if L == null:
+		return PackedInt32Array()
+	var j := L.lanes.find(i)
+	if j < 0:
+		return PackedInt32Array()
+	var lo: int = L.base[j]
+	var hi: int = L.base[j + 1] if j + 1 < L.base.size() else (1 << 40)
+	var pos: int = L.f - L.s * (tick - L.ft) if L.mode == 1 and tick > L.ft else L.f
+	var by := {}
+	var all := 0
+	for n in L.uid.size():
+		if n > 0:
+			pos += L.gap[n]
+		if pos >= hi:
+			break
+		if pos >= lo:
+			all += L.stk[n]
+			by[L.itm[n]] = int(by.get(L.itm[n], 0)) + L.stk[n]
+	var best := 0
+	var most := 0
+	for it: int in by:
+		var c: int = by[it]
+		if c > most or (c == most and it < best):
+			best = it
+			most = c
+	var icons := mini(all, FAR_ICONS)
+	var pile := mini(FAR_PILE, ceili(float(all) / icons)) if icons > 0 else 1
+	return PackedInt32Array([best, icons, pile])
+
+
+## (belt-predict P6, belt_groups.gd's summaries) What lane `key` holds now: [count, then uid, stack, pos (1/256 tile on
+## the lane) an item, front first]; [] when not known (no such lane, or its line waits to be made again). Reads only,
+## as lane_summary. BeltSimNative the same.
+func lane_items(key: int) -> PackedInt64Array:
+	var out := PackedInt64Array()
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or _dirty.has(i) or _relines.has(i) or l_line[i] < 0 or l_line[i] >= _lines.size():
+		return out
+	var L: Line = _lines[l_line[i]]
+	if L == null:
+		return out
+	var j := L.lanes.find(i)
+	if j < 0:
+		return out
+	var lo: int = L.base[j]
+	var hi: int = L.base[j + 1] if j + 1 < L.base.size() else (1 << 40)
+	var pos: int = L.f - L.s * (tick - L.ft) if L.mode == 1 and tick > L.ft else L.f
+	out.append(0)
+	var n := 0
+	for q in L.uid.size():
+		if q > 0:
+			pos += L.gap[q]
+		if pos >= hi:
+			break
+		if pos >= lo:
+			out.append(L.uid[q])
+			out.append(L.stk[q])
+			out.append(pos - lo)
+			n += 1
+	out[0] = n
+	return out
+
+
 ## How many items and lines (for tests and probes).
 func stats() -> Dictionary:
 	var lines := 0
@@ -1046,7 +2633,12 @@ func stats() -> Dictionary:
 			asleep += 1
 		elif L.mode == 1:
 			flowing += 1
-	return {"lanes": _key_idx.size(), "lines": lines, "items": items, "asleep": asleep, "flowing": flowing}
+	return {
+		"lanes": _key_idx.size(), "lines": lines, "items": items, "asleep": asleep, "flowing": flowing,
+		"n_drop_hold": n_drop_hold, "n_side_cut": n_side_cut, "n_side_ask": n_side_ask,
+		"n_side_read": n_side_read, "n_side_read_wide": n_side_read_wide,
+		"n_side_keep_joined": n_side_keep_joined, "n_load_hold": n_load_hold, "n_woke": n_woke,
+	}
 
 
 # ======================================================================== queue
@@ -1075,12 +2667,31 @@ func _apply_queue(now: int) -> void:
 		due.sort_custom(func(a: Array, b: Array) -> bool:
 			if a[0] != b[0]:
 				return a[0] < b[0]
+			# ((belt-predict P7) A tick's claims before anything else of it: they check the simulation as stepped.)
+			var ca: bool = a[2] == 12
+			if ca != (b[2] == 12):
+				return ca
 			var ta: bool = a[2] == 5
 			if ta != (b[2] == 5):
 				return ta
 			return a[1] < b[1])
 	else:
-		due.sort_custom(func(a: Array, b: Array) -> bool: return a[1] < b[1])
+		var claims := false
+		for q in due:
+			if int(q[2]) == 12:
+				claims = true
+				break
+		if claims:
+			# ((belt-predict P7) With claims due: by tick, a tick's claims first, then as they came.)
+			due.sort_custom(func(a: Array, b: Array) -> bool:
+				if a[0] != b[0]:
+					return a[0] < b[0]
+				var ca: bool = a[2] == 12
+				if ca != (b[2] == 12):
+					return ca
+				return a[1] < b[1])
+		else:
+			due.sort_custom(func(a: Array, b: Array) -> bool: return a[1] < b[1])
 	if rescue_seen and read_conserve:
 		# (The whole batch's reads count as seen before any is applied: a pickup belt's read and its
 		# feeder's come in one update, either first.)
@@ -1088,6 +2699,11 @@ func _apply_queue(now: int) -> void:
 			if int(q[2]) == 0:
 				var data: Array = q[3]
 				_note_seen(int(data[0]), int(q[0]), data[1])
+	if split_pack_fix:
+		_batch_reads.clear()
+		for q in due:
+			if int(q[2]) == 0:
+				_batch_reads[int((q[3] as Array)[0])] = true
 	if split_reconcile and not _splitters.is_empty():
 		_sx_batch.clear()
 		for q in due:
@@ -1110,26 +2726,129 @@ func _apply_queue(now: int) -> void:
 						if ql.is_empty():
 							_qload.erase(int(data[0]))
 				var li: int = _key_idx.get(int(data[0]), -1)
+				if read_age and li >= 0 and int(q[0]) < l_read[li]:
+					n_stale_dropped += 1
+					continue
 				if li >= 0 and int(q[0]) > l_read[li]:
 					l_read[li] = int(q[0])
+				# (belt-all) With --belt-verify-lane, predicted puts take the game's ids first, so an agreeing read
+				# never renames a prediction past _pred (PROGRESS.md#belt-all, interactions).
+				var pred_done := false
+				var ldr_done := false
+				var hsw_done := false
+				if verify_lane and not _ldr.is_empty():
+					_ldr_read(int(data[0]), int(q[0]), data[1])
+					ldr_done = true
+				if verify_lane and not _pred.is_empty():
+					_pred_read(int(data[0]), int(q[0]), data[1])
+					pred_done = true
+				if verify_lane and verify_hand and not _hsw_prov.is_empty():
+					_hsw_read(int(data[0]), int(q[0]), data[1])
+					hsw_done = true
+				# ((belt-predict P7, --belt-verify-lane) A grouped lane's read that agrees as drawn: ids only.)
+				if verify_lane and _vskip(q, li, now):
+					if not _pred_keep.is_empty():
+						_pred_after_read()
+					if not _hsw_keep.is_empty():
+						_hsw_after_read()
+					continue
+				_vcount("read_applied")
+				n_reads_applied += 1
+				if verify_stats_on and li >= 0 and not _lane_is(li, data[1]):
+					var vl: PackedInt64Array = _vlane.get(int(data[0]), PackedInt64Array([0, 0, 0, 0, 0, 0, 0]))
+					vl[0] += 1
+					_vs["rw_all"] = int(_vs.get("rw_all", 0)) + 1
+					if int(_vevent.get(int(data[0]), -(1 << 40))) < int(q[0]) - VERIFY_UNTOUCHED:
+						_vs["rw_untouched"] = int(_vs.get("rw_untouched", 0)) + 1
+						vl[1] += 1
+					if int(q[0]) == now:
+						var dd := _lane_diff(li, data[1])
+						if dd[0] >= 1:
+							vl[2 + dd[0]] += 1
+						if dd[0] == 3:
+							vl[6] += dd[1]
+					_vlane[int(data[0])] = vl
+				if not ldr_done and not _ldr.is_empty():
+					_ldr_read(int(data[0]), int(q[0]), data[1])
+				if not pred_done and not _pred.is_empty():
+					_pred_read(int(data[0]), int(q[0]), data[1])
+				if not hsw_done and verify_hand and not _hsw_prov.is_empty():
+					_hsw_read(int(data[0]), int(q[0]), data[1])
 				_apply_load(int(data[0]), data[1])
+				if not _pred_keep.is_empty():
+					_pred_after_read()
+				if not _hsw_keep.is_empty():
+					_hsw_after_read()
 			1:
+				if verify_lane and _vskip(q, _key_idx.get(int(data[0]), -1), now):
+					continue
 				_apply_check(int(data[0]), int(data[1]), int(data[2]), int(data[3]), int(data[4]), int(data[5]))
 			2:
+				if verify_summary or verify_stats_on:
+					for j in range(1, 9):
+						_vmark(int(data[0]) * 8 + j, int(q[0]))
 				_apply_off(int(data[0]), bool(data[1]))
 			3:
 				set_lane(int(data[0]), int(data[1]), int(data[2]), int(data[3]), data[4], data[5], data[6], int(data[7]), int(data[8]))
 				set_out_edge(int(data[0]), bool(data[9]))
+				_vmark(int(data[0]), int(q[0]))
 			4:
+				var li4: int = _key_idx.get(int(data[0]), -1)
+				if verify_hand and not _hsw_prov.is_empty() and li4 >= 0 and l_kind[li4] == SPLIT_IN and not (data[1] as PackedInt64Array).is_empty():
+					_hsw_read(int(data[0]), int(q[0]), data[1])
+				if verify_lane and _vskip(q, li4, now):
+					if not _hsw_keep.is_empty():
+						_hsw_after_read()
+					continue
 				_apply_hold(int(data[0]), data[1])
+				if not _hsw_keep.is_empty():
+					_hsw_after_read()
 			5:
+				if verify_summary or verify_stats_on:
+					for j in range(1, 9):
+						_vmark(int(data[0]) * 8 + j, int(q[0]))
 				var nt := _take_left(int(data[0]), int(q[1]), int(data[2])) if take_first else int(data[2])
 				if nt > 0:
 					_apply_take(int(q[0]), int(data[0]), int(data[1]), nt, int(data[3]), int(data[4]), int(data[5]),
-						int(data[6]) if data.size() > 6 else 0)
+						int(data[6]) if data.size() > 6 else 0, int(data[7]) if data.size() > 7 else 0)
 			6:
+				_vmark(int(data[0]), int(q[0]))
 				_apply_put(int(q[0]), int(data[0]), int(data[1]), int(data[2]), int(data[3]), int(data[4]), int(data[5]))
+			7:
+				if (verify_summary or verify_stats_on) and _uid_line.has(int(data[0])):
+					_vmark_line(int(_uid_line[int(data[0])]), int(q[0]))
+				_take_one(int(data[0]), int(q[0]))
+			8:
+				_pred_put(int(q[0]), int(data[0]), int(data[1]), int(data[2]), int(data[3]), int(data[4]), int(data[5]))
+			9:
+				_pred_sv(int(data[0]), int(data[1]), int(data[2]), int(q[0]))
+			12:
+				if verify_summary:
+					_apply_claim(q, now)
+			13:
+				if verify_hand and not _hsw_prov.is_empty():
+					var ga: PackedInt64Array = data[1]
+					var gx := 0
+					while gx + 2 <= ga.size():
+						var gn := int(ga[gx + 1])
+						if gn < 0 or gx + 2 + gn * 4 > ga.size():
+							break
+						_hsw_read(int(ga[gx]), int(q[0]), ga.slice(gx + 2, gx + 2 + gn * 4))
+						gx += 2 + gn * 4
+				_apply_group(q, now)
+				if not _hsw_keep.is_empty():
+					_hsw_after_read()
+			10:
+				_pred_take(int(q[0]), int(data[0]), int(data[1]), int(data[2]))
+			11:
+				_pred_untake(int(data[0]), int(data[1]))
+			14:
+				_ldr_sv(int(data[0]), int(data[1]), int(data[2]), int(data[3]), int(q[0]))
+			15:
+				_hsw_put(int(data[0]), int(data[1]))
 	_read_t = -1
+	if not _batch_reads.is_empty():
+		_batch_reads.clear()
 	if not _sx_batch.is_empty():
 		_sx_batch.clear()
 
@@ -1211,31 +2930,50 @@ func _may_rescue(uid: int, L: Line, to: int, at: int, feeder := true, empty := f
 	return true
 
 
+func _sweep_hand_dedup() -> void:
+	if _hand_dedup_sweep < 0:
+		_hand_dedup_sweep = tick
+		return
+	if tick - _hand_dedup_sweep < HAND_DEDUP_TTL:
+		return
+	_hand_dedup_sweep = tick
+	for k in _put_seen.keys():
+		if tick - int(_put_seen[k]) > HAND_DEDUP_TTL:
+			_put_seen.erase(k)
+	for k in _take_seen.keys():
+		var ts: PackedInt64Array = _take_seen[k]
+		if tick - int(ts[0]) > HAND_DEDUP_TTL:
+			_take_seen.erase(k)
+
+
 ## (take_at) The take, on the tick it is applied at (its own, or later when it came late: an item that moved
 ## on since is looked for that much further on too).
-func _apply_take(at: int, unit: int, item: int, n: int, hx: int, hy: int, ins: int, unc := 0) -> void:
-	var got := _take_rescued(at, unit, item, n, hx, hy, ins, unc) if take_first else 0
-	if got >= maxi(n, 1):
-		return
-	if take_line and not _qload.is_empty():
-		got += _take_known(at, unit, item, maxi(n, 1) - got, hx, hy, ins, unc)
-		if got >= maxi(n, 1):
+func _apply_take(at: int, unit: int, item: int, n: int, hx: int, hy: int, ins: int, unc := 0, src := 0) -> void:
+	if hand_dedup and ins != 0 and _take_seen.has(ins):
+		var ts: PackedInt64Array = _take_seen[ins]
+		if absi(at - int(ts[0])) <= 1 and (src == 0 or int(ts[1]) == 0):
 			return
-	var nc := _take_cands(at, unit, item, hx, hy, false, unc)
-	if nc < 0:
-		if got == 0:
-			_hand_out(0, at, ins, l_key[_tc_lane], 0, HAND_READ)
-		return
-	if nc == 0:
-		if got == 0:
-			_hand_out(0, at, ins, l_key[_tc_lane] if _tc_lane >= 0 else 0, 0, HAND_NONE)
-		return
-	for k in nc:
-		if got >= maxi(n, 1):
-			break
-		_take_one(_tc_u[k], at)
-		_hand_out(_tc_u[k], at, ins, l_key[_tc_l[k]], _tc_p[k], HAND_TAKEN)
-		got += maxi(_tc_s[k], 1)
+	var got := _take_rescued(at, unit, item, n, hx, hy, ins, unc) if take_first else 0
+	if got < maxi(n, 1) and take_line and not _qload.is_empty():
+		got += _take_known(at, unit, item, maxi(n, 1) - got, hx, hy, ins, unc)
+	if got < maxi(n, 1):
+		var nc := _take_cands(at, unit, item, hx, hy, false, unc)
+		if nc < 0:
+			if got == 0:
+				_hand_out(0, at, ins, l_key[_tc_lane], 0, HAND_READ)
+		elif nc == 0:
+			if got == 0:
+				_hand_out(0, at, ins, l_key[_tc_lane] if _tc_lane >= 0 else 0, 0, HAND_NONE)
+		else:
+			for k in nc:
+				if got >= maxi(n, 1):
+					break
+				_take_one(_tc_u[k], at)
+				_hand_out(_tc_u[k], at, ins, l_key[_tc_l[k]], _tc_p[k], HAND_TAKEN)
+				got += maxi(_tc_s[k], 1)
+	if hand_dedup and ins != 0 and got > 0:
+		_take_seen[ins] = PackedInt64Array([at, src])
+		_sweep_hand_dedup()
 
 
 ## (take_line) The take by what the game says: the first read of each of the belt's lanes that is queued
@@ -1348,6 +3086,10 @@ func _take_cands(at: int, unit: int, item: int, hx: int, hy: int, ignore_read :=
 	var dt := tick - at
 	var lead := TAKE_LEAD_SYNC if take_sync else TAKE_LEAD
 	var reach := (TAKE_REACH_SYNC + mini(maxi(unc, 0), 4) * 128) if take_sync else TAKE_REACH
+	if verify_hand and unc > 4:
+		var unc_cap := mini(unc, 12)
+		lead = maxi(lead, unc_cap)
+		reach = (TAKE_REACH_SYNC if take_sync else TAKE_REACH) + unc_cap * 128
 	var cd := PackedFloat64Array()
 	var reach2 := float(reach) * float(reach)
 	for i in lanes:
@@ -1442,26 +3184,102 @@ func _take_cands(at: int, unit: int, item: int, hx: int, hy: int, ignore_read :=
 ## goes meanwhile).
 func _apply_put(at: int, key: int, uid: int, item: int, stack: int, pos: int, ins: int) -> void:
 	if _uid_line.has(uid):
+		if hand_dedup:
+			_put_seen[uid] = at
+			_sweep_hand_dedup()
 		_hand_out(uid, at, ins, key, pos, HAND_HAD)
 		return
+	if hand_dedup and _put_seen.has(uid):
+		if tick - int(_put_seen[uid]) <= HAND_DEDUP_TTL:
+			_hand_out(uid, at, ins, key, pos, HAND_HAD)
+			return
 	_relink()
 	var i: int = _key_idx.get(key, -1)
 	if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
 		_hand_out(uid, at, ins, key, pos, HAND_NO_LANE)
 		return
 	var p := clampi(pos - maxi(0, tick - at) * l_step[i], 0, maxi(l_len[i] - 1, 0))
+	if walk_fix and gap_walk and ins != 0 and tick > at:
+		var L: Line = _lines[l_line[i]]
+		_materialize(L, tick)
+		var lo := l_base[i]
+		var lp := lo + p
+		var x := L.f
+		for j in L.uid.size():
+			if j > 0:
+				x += L.gap[j]
+			if x <= lp:
+				if lp - x < GAP and L.uid[j] != uid:
+					lp = x + GAP
+			else:
+				break
+		var p_hi := maxi(p, mini(pos, maxi(l_len[i] - 1, 0)))
+		p = clampi(lp - lo, p, p_hi)
 	put_item(key, uid, item, stack, p)
+	if hand_dedup:
+		_put_seen[uid] = at
+		_sweep_hand_dedup()
+	if drop_hold and not gap_walk and ins == 0 and uid < DROP_OWN_UID0:
+		_hold_drop(uid)
 	_hand_out(uid, at, ins, key, p, HAND_PUT)
+
+
+## (drop_hold) Item `uid`, just put by hand: held if under GAP behind the item ahead on its line, and the item behind it
+## held if under GAP behind it (the game's items stand till 64 apart; a line otherwise moves them as one block).
+func _hold_drop(uid: int) -> void:
+	var id: int = _uid_line.get(uid, -1)
+	if id < 0 or _lines[id] == null:
+		return
+	_drop_held[uid] = tick
+	var L: Line = _lines[id]
+	if _drop_hold_on(L, tick):
+		_touched(L, tick)
+
+
+## (drop_hold) Whether line A holds an item a hand's put held that is still under GAP behind the item ahead (stepped
+## every tick then); held items that are not (or that left, or held DROP_HOLD_MAX ticks) are let go.
+func _drop_hold_on(A: Line, t: int) -> bool:
+	var under := false
+	for u: int in _drop_held.keys():
+		var id: int = _uid_line.get(u, -1)
+		if id < 0 or t - int(_drop_held[u]) > DROP_HOLD_MAX:
+			_drop_held.erase(u)
+			if id >= 0 and _lines[id] != null:
+				(_lines[id] as Line).holds.erase(u)
+			continue
+		if id != A.id:
+			continue
+		var j := A.uid.find(u)
+		if j < 0:
+			continue
+		# (Never against one of belt_items.gd's stand-ins, in front or behind: the game has nothing there. Looked at
+		# again once it has left.)
+		if j > 0 and A.gap[j] < GAP and A.uid[j - 1] < DROP_OWN_UID0:
+			A.holds[u] = true
+			under = true
+		else:
+			A.holds.erase(u)
+		if j + 1 < A.uid.size() and A.gap[j + 1] < GAP and A.uid[j + 1] < DROP_OWN_UID0:
+			var b: int = A.uid[j + 1]
+			A.holds[b] = true
+			if not _drop_held.has(b):
+				_drop_held[b] = int(_drop_held[u])
+			under = true
+	return under
 
 
 ## Where (hx, hy) (1/256 tile) is along lane i (by its exit, middle and entry): _pj_pos the line position
 ## on the lane, _pj_d2 the squared distance from it (floats: doubles, as the C++ twin's).
 var _pj_pos := 0.0
 var _pj_d2 := 0.0
+var _pj_qx := 0.0
+var _pj_qy := 0.0
 func _project(i: int, hx: float, hy: float) -> void:
 	var half := float(l_len[i]) * 0.5
 	_pj_pos = 0.0
 	_pj_d2 = INF
+	_pj_qx = 0.0
+	_pj_qy = 0.0
 	for s in 2:
 		var ax := float(l_x0[i] if s == 0 else l_xm[i])
 		var ay := float(l_y0[i] if s == 0 else l_ym[i])
@@ -1479,10 +3297,12 @@ func _project(i: int, hx: float, hy: float) -> void:
 		if d2 < _pj_d2:
 			_pj_pos = half * (float(s) + t)
 			_pj_d2 = d2
+			_pj_qx = ax + dx * t
+			_pj_qy = ay + dy * t
 
 
 ## (take_at) One item off the belts, gone on tick `at`.
-func _take_one(uid: int, at: int) -> void:
+func _take_one(uid: int, at: int, why := 1) -> void:
 	var id: int = _uid_line.get(uid, -1)
 	if id < 0:
 		return
@@ -1494,10 +3314,13 @@ func _take_one(uid: int, at: int) -> void:
 	_uid_line.erase(uid)
 	L.holds.erase(uid)
 	_forget_seen(uid)
+	if verify_hand and not _hsw_prov.is_empty():
+		_hsw_prov.erase(uid)
 	if emit_changes:
 		out_gone.append(uid)
 		out_gone_tick.append(at)
 		out_gone_at.append(out_uid.size())
+		out_gone_why.append(why)
 	_touched(L, tick)
 
 
@@ -1529,9 +3352,17 @@ func _takes_first(i: int, items: PackedInt64Array) -> void:
 	for e: Array in (_takes[unit] as Array):
 		var left := int(e[3])
 		var at := int(e[1])
-		if left <= 0 or at > tick + lead:
+		var unc_e := int(e[7]) if e.size() > 7 else 0
+		var e_lead := maxi(lead, mini(unc_e, 12) if verify_hand and unc_e > 4 else 0)
+		if left <= 0 or at > tick + e_lead:
 			continue
-		var nc := _take_cands(at, unit, int(e[2]), int(e[4]), int(e[5]), true, int(e[7]) if e.size() > 7 else 0)
+		var e_ins := int(e[6])
+		var e_src := int(e[8]) if e.size() > 8 else 0
+		if hand_dedup and e_ins != 0 and _take_seen.has(e_ins):
+			var ts: PackedInt64Array = _take_seen[e_ins]
+			if absi(at - int(ts[0])) <= 1 and (e_src == 0 or int(ts[1]) == 0):
+				continue
+		var nc := _take_cands(at, unit, int(e[2]), int(e[4]), int(e[5]), true, unc_e)
 		var got := 0
 		for k in nc:
 			if got >= maxi(left, 1):
@@ -1539,11 +3370,14 @@ func _takes_first(i: int, items: PackedInt64Array) -> void:
 			if _tc_l[k] != i or loaded.has(_tc_u[k]):
 				continue
 			_take_one(_tc_u[k], at)
-			_hand_out(_tc_u[k], at, int(e[6]), l_key[i], _tc_p[k], HAND_TAKEN)
+			_hand_out(_tc_u[k], at, e_ins, l_key[i], _tc_p[k], HAND_TAKEN)
 			n_take_read += 1
 			got += maxi(_tc_s[k], 1)
 		if got > 0:
 			e[3] = maxi(left, 1) - got
+			if hand_dedup and e_ins != 0 and int(e[3]) <= 0:
+				_take_seen[e_ins] = PackedInt64Array([at, e_src])
+				_sweep_hand_dedup()
 
 
 func _prune_rescued(i: int, items := PackedInt64Array()) -> void:
@@ -1652,6 +3486,10 @@ func _take_rescued(at: int, unit: int, item: int, n: int, hx: int, hy: int, ins:
 	_relink()
 	var lead := TAKE_LEAD_SYNC if take_sync else TAKE_LEAD
 	var reach := (TAKE_REACH_SYNC + mini(maxi(unc, 0), 4) * 128) if take_sync else TAKE_REACH
+	if verify_hand and unc > 4:
+		var unc_cap := mini(unc, 12)
+		lead = maxi(lead, unc_cap)
+		reach = (TAKE_REACH_SYNC if take_sync else TAKE_REACH) + unc_cap * 128
 	var reach2 := float(reach) * float(reach)
 	var cd := PackedFloat64Array()
 	var cu := PackedInt64Array()
@@ -1790,6 +3628,28 @@ func _lane_is(i: int, items: PackedInt64Array) -> bool:
 ## side of the lane that the read doesn't cover move with them, so the lane's neighbours aren't torn
 ## (an item that crossed into the lane in front was dropped as gone, one from the lane behind pulled
 ## out of it, leaving holes that let the simulation's line flow where the game's stands).
+func _lane_items(i: int) -> PackedInt64Array:
+	var out := PackedInt64Array()
+	if i < 0 or l_line[i] < 0 or l_line[i] >= _lines.size():
+		return out
+	var L: Line = _lines[l_line[i]]
+	if L == null:
+		return out
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var pos := L.f
+	for j in L.uid.size():
+		if j > 0:
+			pos += L.gap[j]
+		if pos < lo:
+			continue
+		if pos >= hi:
+			break
+		out.append(L.uid[j])
+		out.append(pos - lo)
+	return out
+
+
 func _apply_load(key: int, items: PackedInt64Array) -> void:
 	_relink()
 	var i: int = _key_idx.get(key, -1)
@@ -1799,9 +3659,91 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 		_wake(_lines[l_line[i]])
 	var L: Line = _lines[l_line[i]]
 	_materialize(L, tick)
+	# (rewrite counts: --belt-sum-log / --belt-verify-hud) the lane as it was; nothing copied with both off.
+	var rw_count := verify_stats_on or rw_count_on
+	var rw_before := _lane_items(i) if rw_count else PackedInt64Array()
 	if _fresh_tick != tick:
 		_fresh.clear()
 		_fresh_tick = tick
+	var side_fixed: Array = _side_read_fix(i, L, items) if side_read and read_age and _read_t >= 0 and tick > _read_t else []
+	if not side_fixed.is_empty():
+		items = side_fixed[0]
+	elif read_age and _read_t >= 0 and tick > _read_t and not items.is_empty():
+		var aged := (tick - _read_t) * l_step[i]
+		if L.mode == 1:
+			var skip_age := false
+			if split_pack_fix:
+				var nli := items.size() / 4
+				if items.size() >= 8 and int(items[2]) < aged \
+						and maxi(int(items[6]) - aged, 0) < mini(GAP, int(items[6]) - int(items[2])):
+					skip_age = true
+				var lpos := L.lanes.find(i)
+				var ds_unread := false
+				if not skip_age and lpos > 0:
+					for li in lpos:
+						if not _batch_reads.has(l_key[L.lanes[li]]):
+							ds_unread = true
+							break
+				if not skip_age and nli >= 2 and int(items[2]) <= GAP / 2 \
+						and int(items[(nli - 1) * 4 + 2]) - int(items[2]) <= (nli - 1) * GAP + L.s * 2 \
+						and (l_kind[i] == SPLIT_OUT or (lpos > 0 and ds_unread)):
+					skip_age = true
+				if not skip_age and ds_unread and not L.uid.is_empty():
+					var lo_i := l_base[i]
+					if L.f < lo_i and L.f < GAP + PACK_SLACK \
+							and (L.f + GAP + PACK_SLACK >= lo_i
+									or (L.uid.size() >= 2 and L.f + L.gap[1] < lo_i and L.gap[1] <= GAP + PACK_SLACK)):
+						skip_age = true
+			if not skip_age:
+				# The read is as of _read_t: this flowing line's items have moved on since (a standing line's haven't).
+				items = items.duplicate()
+				var pr1 := 0
+				var pn1 := 0
+				for k in items.size() / 4:
+					var r1 := int(items[k * 4 + 2])
+					var n1 := maxi(r1 - aged, 0)
+					if gap_walk and walk_age and k > 0 and r1 - pr1 < GAP:
+						# (gap_walk) A gap under GAP in the read has opened since by what the item in front moved, up to GAP.
+						n1 = maxi(n1, pn1 + mini(GAP, r1 - pr1 + maxi(pr1 - pn1, 0)))
+					if split_pack_fix and k > 0:
+						if r1 - pr1 < GAP:
+							n1 = maxi(n1, pn1 + mini(GAP, maxi(r1 - pr1, 0)))
+						elif n1 < pn1 + GAP:
+							n1 = pn1 + GAP
+					items[k * 4 + 2] = n1
+					pr1 = r1
+					pn1 = n1
+				n_aged += items.size() / 4
+		elif L.mode == 2 and L.ck > 0 and L.ck < L.uid.size():
+			# Head stands (0..ck-1) while tail flows (ck..): age only items at or behind the flowing tail's wall.
+			var stand_back := L.f
+			for j in range(1, L.ck):
+				stand_back += L.gap[j]
+			var local_wall := stand_back - l_base[i] + GAP
+			var min_floor := maxi(local_wall, 0)
+			var wall_floor := min_floor
+			var pr2 := -1
+			var pn2 := 0
+			var copied := false
+			for k in items.size() / 4:
+				var p_k := int(items[k * 4 + 2])
+				if p_k >= local_wall:
+					if not copied:
+						items = items.duplicate()
+						copied = true
+					var floor_k := min_floor
+					if gap_walk and walk_age and pr2 >= 0 and p_k - pr2 < GAP:
+						# (gap_walk) Behind an item the read has it under GAP behind: that gap opened by what the item moved.
+						floor_k = maxi(wall_floor, pn2 + mini(GAP, p_k - pr2 + maxi(pr2 - pn2, 0)))
+					var np := maxi(p_k - aged, floor_k)
+					items[k * 4 + 2] = np
+					min_floor = maxi(min_floor, np + GAP)
+					pr2 = p_k
+					pn2 = np
+					n_aged += 1
+	if side_read and read_age and _read_t >= 0 and tick > _read_t and not (l_sideins[i] as PackedInt32Array).is_empty() \
+			and not _side_joined.is_empty():
+		items = _side_keep_joined(i, L, items)
 	if take_first and not _takes.is_empty():
 		_takes_first(i, items)
 	if rescue_seen and read_conserve:
@@ -1811,6 +3753,7 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 				_strikes.erase(items[k * 4])
 	if read_skip_same and _lane_is(i, items):
 		n_same += 1
+		n_skipped_agreeing += 1
 		for k in items.size() / 4:
 			_fresh[items[k * 4]] = true
 		if l_kind[i] == SPLIT_OUT:
@@ -1822,11 +3765,23 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 		return
 	var lo := l_base[i]
 	var hi := lo + l_len[i]
+	if packed_stabilize and _stabilize_packed_read(i, L, items, lo, hi):
+		n_skipped_agreeing += 1
+		if l_kind[i] == SPLIT_OUT:
+			for jj in range(1, L.uid.size()):
+				if L.gap[jj] < GAP:
+					L.holds[L.uid[jj]] = true
+		if take_sync and take_first:
+			_prune_rescued(i, items)
+		return
 	if split_reconcile and (l_kind[i] == SPLIT_IN or l_kind[i] == SPLIT_OUT) and _split_timing(i, L, items, lo, hi):
 		n_reconciled += 1
 		if take_sync and take_first:
 			_prune_rescued(i, items)
 		return
+	if split_quiet and (l_kind[i] == SPLIT_IN or l_kind[i] == SPLIT_OUT):
+		if (read_skip_same or not _lane_is(i, items)) and (split_reconcile or not _split_timing(i, L, items, lo, hi)):
+			_sq_lane_bre(i)
 	var n := L.uid.size()
 	var total: int = L.base[L.base.size() - 1] + l_len[L.lanes[L.lanes.size() - 1]] if read_bound else -1
 	# Each item's position now and its record's speed.
@@ -1915,7 +3870,7 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 				past.append([L.uid[j], L.itm[j], L.stk[j], P[j] - total])
 	var loaded := {}
 	for k in nl:
-		loaded[items[k * 4]] = true
+		loaded[items[k * 4]] = k
 	# (read_forward) The items _rescue put out past the line's front (lo 0: the lane is the line's first):
 	# [uid, item, stack, how far past the exit], carried on (_carry_forward).
 	var fwd: Array = []
@@ -1927,7 +3882,9 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 				fwd_j[j] = true
 	# Off with what the lane has now; the read's items come from wherever they are.
 	var drop := PackedInt64Array()
+	var drop_j := PackedInt32Array()
 	var keep := PackedInt32Array()
+	var pulled_j := PackedInt32Array()
 	for j in n:
 		var q := P[j]
 		if fwd_j.has(j):
@@ -1936,8 +3893,21 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 			continue  # (in `past`, or read)
 		if q < hi and (q >= lo or lo == 0 and q < 0) or gone_between.has(j):
 			drop.append(L.uid[j])
+			if not loaded.has(L.uid[j]):
+				drop_j.append(j)
 		elif not loaded.has(L.uid[j]):
 			keep.append(j)
+		else:
+			pulled_j.append(j)
+	var displaced_uid := PackedInt64Array()
+	var displaced_itm := PackedInt32Array()
+	var displaced_stk := PackedInt32Array()
+	for dj_idx in drop_j:
+		if not loaded.has(L.uid[dj_idx]):
+			displaced_uid.append(L.uid[dj_idx])
+			displaced_itm.append(L.itm[dj_idx])
+			displaced_stk.append(L.stk[dj_idx])
+	var swapped_drop := {}
 	var U := PackedInt64Array()
 	var I := PackedInt32Array()
 	var S := PackedInt32Array()
@@ -1953,6 +3923,33 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 		_uid_line.erase(L.uid[j])
 	for j in keep:
 		_uid_line[L.uid[j]] = L.id
+	if splitter_fix and same_line_swap and not displaced_uid.is_empty() and not pulled_j.is_empty():
+		for j in pulled_j:
+			var u: int = L.uid[j]
+			var k_load: int = int(loaded[u])
+			var new_pos := lo + int(items[k_load * 4 + 2])
+			if absi(P[j] - new_pos) <= GAP:
+				continue
+			var jit := L.itm[j]
+			var jstk := L.stk[j]
+			for di in displaced_uid.size():
+				var du: int = displaced_uid[di]
+				if du != 0 and displaced_itm[di] == jit and displaced_stk[di] == jstk:
+					U.append(du)
+					I.append(jit)
+					S.append(jstk)
+					Q.append(P[j])
+					V.append(-1)
+					_uid_line[du] = L.id
+					if L.holds.has(u):
+						L.holds.erase(u)
+						L.holds[du] = true
+					else:
+						L.holds.erase(du)
+					_swap_num(u, du)
+					displaced_uid[di] = 0
+					swapped_drop[du] = true
+					break
 	if l_kind[i] == SPLIT_OUT:
 		_turns_from_read(i, items)
 	for k in nl:
@@ -1962,7 +3959,26 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 			var O: Line = _lines[other]
 			_materialize(O, tick)
 			var m := O.uid.find(u)
-			if m >= 0:
+			var swapped := false
+			if m >= 0 and splitter_fix and not displaced_uid.is_empty() and not _is_adjacent_line(L, O):
+				var kitm := int(items[k * 4 + 1])
+				var kstk := int(items[k * 4 + 3])
+				for di in displaced_uid.size():
+					var du: int = displaced_uid[di]
+					if du != 0 and displaced_itm[di] == kitm and displaced_stk[di] == kstk:
+						O.uid[m] = du
+						if O.holds.has(u):
+							O.holds.erase(u)
+							O.holds[du] = true
+						L.holds.erase(du)
+						_rec_set_one(O, m, -1)
+						_swap_num(u, du)
+						_uid_line[du] = O.id
+						displaced_uid[di] = 0
+						swapped_drop[du] = true
+						swapped = true
+						break
+			if m >= 0 and not swapped:
 				_remove_at(O, m)
 			_uid_line.erase(u)
 			_touched(O, tick)
@@ -1988,7 +4004,7 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 				rmin = mini(rmin, jj)
 				rmax = maxi(rmax, jj)
 		for u in drop:
-			if loaded.has(u):
+			if loaded.has(u) or swapped_drop.has(u):
 				continue
 			var jd: int = idx.get(u, -1)
 			var why := "drop, none of the read's in the line" if rmax < 0 else ("drop, ahead" if jd < rmin else ("drop, behind" if jd > rmax else "drop, between"))
@@ -2001,8 +4017,9 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 			drop_log.append([tick, u, key, "read crowded"])
 	for u in drop:
 		if not loaded.has(u):
-			_gone(u)
-			L.holds.erase(u)
+			if not swapped_drop.has(u):
+				_gone(u)
+				L.holds.erase(u)
 	if not past.is_empty():
 		var carry: Array = []
 		for e in past:
@@ -2022,6 +4039,173 @@ func _apply_load(key: int, items: PackedInt64Array) -> void:
 			if L.gap[jj] < GAP:
 				L.holds[L.uid[jj]] = true
 	_touched(L, tick)
+	if split_pack_fix and not L.uid.is_empty():
+		var nl_p := items.size() / 4
+		if nl_p >= 2 and int(items[(nl_p - 1) * 4 + 2]) - int(items[2]) <= (nl_p - 1) * GAP + PACK_SLACK \
+				and nl_p * GAP >= l_len[i] - GAP:
+			var is_split_fed := l_kind[i] == SPLIT_OUT
+			if not is_split_fed and split_packed and not _sxp.is_empty() and not L.lanes.is_empty():
+				var b_lane := L.lanes[L.lanes.size() - 1]
+				var chk: Array[int] = []
+				if l_kind[b_lane] == SPLIT_OUT:
+					chk.append(b_lane)
+				for fl: int in l_feeders[b_lane]:
+					if l_kind[fl] == SPLIT_OUT:
+						chk.append(fl)
+				for so in chk:
+					for sin in _split_inputs_of(so):
+						var s_lid := l_line[sin]
+						var SI: Line = _lines[s_lid] if s_lid >= 0 else null
+						if SI != null and not SI.uid.is_empty():
+							var pf_r := _packed_for(_unit(l_key[sin]) * 2 + l_sp1[sin], tick, SI.uid[0])
+							if pf_r[0] >= 0:
+								is_split_fed = true
+								break
+					if is_split_fed:
+						break
+			if is_split_fed:
+				var nx0 := l_next[L.lanes[0]]
+				var stop_phantom := nx0 < 0
+				if not stop_phantom:
+					var ah := _ahead(L, tick)
+					if ah == 1:
+						if L.f - _ah_new <= GAP or not _batch_reads.has(l_key[nx0]):
+							stop_phantom = true
+					elif ah == 2:
+						stop_phantom = true
+					else:
+						var x := nx0
+						var walk_off := 0
+						var X: Line = null
+						while x >= 0 and walk_off <= WALK:
+							if l_off[x] == 1:
+								break
+							var xl := l_line[x]
+							var C: Line = _lines[xl] if xl >= 0 else null
+							if C == null:
+								break
+							if not C.uid.is_empty():
+								X = C
+								break
+							walk_off += l_base[x] + l_len[x]
+							x = l_next[C.lanes[0]]
+						var ds_stand := X == null or ((X.mode == 0 or X.pr_v == 0) and L.f - _ah_new <= GAP)
+						var ds_proven_flowing := X != null and X.mode != 0 and X.pr_v > 0 \
+								and (_batch_reads.has(l_key[nx0]) or (x >= 0 and _batch_reads.has(l_key[x])))
+						if ds_stand or not ds_proven_flowing:
+							stop_phantom = true
+				if stop_phantom:
+					_enter_mode(L, tick, 0, 0)
+					_still = true
+					_schedule(L, tick)
+	if rw_count:
+		_relink()
+		var rj: int = _key_idx.get(key, -1)
+		if _lane_items(rj) == rw_before:
+			n_rewrites_same += 1
+		else:
+			n_rewrites += 1
+
+
+func _stabilize_packed_read(i: int, L: Line, items: PackedInt64Array, lo: int, hi: int) -> bool:
+	if verify_exact or L == null:
+		return false
+	var nl := items.size() / 4
+	if nl < 2:
+		return false
+	var r_itm := int(items[1])
+	var r_stk := int(items[3])
+	for m in range(1, nl):
+		if int(items[m * 4 + 1]) != r_itm or int(items[m * 4 + 3]) != r_stk:
+			return false
+	var r_front := int(items[2])
+	var r_back := int(items[(nl - 1) * 4 + 2])
+	if r_back - r_front > (nl - 1) * GAP + PACK_SLACK:
+		return false
+	if nl * GAP < l_len[i] - GAP:
+		return false
+	var sim_idx: Array[int] = []
+	var pos_sim: Array[int] = []
+	var pos := L.f
+	for j in L.uid.size():
+		if j > 0:
+			pos += L.gap[j]
+		if pos < lo:
+			continue
+		if pos >= hi:
+			break
+		if L.itm[j] != r_itm or L.stk[j] != r_stk:
+			return false
+		sim_idx.append(j)
+		pos_sim.append(pos)
+	var c := sim_idx.size()
+	if c != nl:
+		return false
+	if pos_sim[c - 1] - pos_sim[0] > (c - 1) * GAP + PACK_SLACK:
+		return false
+	for m in c:
+		if pos_sim[m] != lo + int(items[m * 4 + 2]):
+			return false
+	var seen_new := {}
+	for m in c:
+		var nu := int(items[m * 4])
+		if seen_new.has(nu):
+			return false
+		seen_new[nu] = true
+		if _uid_line.has(nu):
+			if int(_uid_line[nu]) != L.id or L.uid.find(nu) < 0:
+				return false
+	var pre_uid := L.uid.duplicate()
+	for m in c:
+		var j := sim_idx[m]
+		var ou := L.uid[j]
+		var nu := int(items[m * 4])
+		if ou != nu:
+			if _uid_line.has(nu):
+				var oj := L.uid.find(nu)
+				L.uid[j] = nu
+				L.uid[oj] = ou
+				var ho := L.holds.has(ou)
+				var hn := L.holds.has(nu)
+				if ho != hn:
+					if ho:
+						L.holds.erase(ou)
+						L.holds[nu] = true
+					else:
+						L.holds.erase(nu)
+						L.holds[ou] = true
+				_swap_num(ou, nu)
+			else:
+				_uid_line.erase(ou)
+				_uid_line[nu] = L.id
+				L.uid[j] = nu
+				if L.holds.has(ou):
+					L.holds.erase(ou)
+					L.holds[nu] = true
+				_swap_num(ou, nu)
+	for m in c:
+		var ou := pre_uid[sim_idx[m]]
+		if not _uid_line.has(ou):
+			_gone(ou, 1)
+	var un := L.uid.size()
+	var pos_k := L.f
+	for k in un:
+		if k > 0:
+			pos_k += L.gap[k]
+		if L.uid[k] == pre_uid[k]:
+			continue
+		var r := _rec_index(L, k)
+		var old_rv: int = L.rv[r] if r >= 0 and r < L.rv.size() else -1
+		_rec_set_one(L, k, -1)
+		if old_rv >= 0:
+			var v_k := 0 if (L.mode == 0 or (L.mode == 2 and k < L.ck)) else L.s
+			var li := _lane_at(L, pos_k)
+			_emit_one(L.uid[k], L.itm[k], L.stk[k], L.lanes[li], pos_k - L.base[li], tick, v_k, pos_k)
+			_rec_set_one(L, k, v_k)
+	for m in c:
+		_fresh[int(items[m * 4])] = true
+	n_same += 1
+	return true
 
 
 ## (split_reconcile) Whether a read of splitter lane i differs from the simulation only by when items crossed the
@@ -2068,6 +4252,8 @@ func _split_timing(i: int, L: Line, items: PackedInt64Array, lo: int, hi: int) -
 			ok = hv == 2 if l_kind[i] == SPLIT_OUT else (hv == 0 or hv == 1)
 		if not ok:
 			return false
+	if splitter_fix and have.size() != items.size() / 4:
+		return false
 	for k in range(0, items.size(), 4):
 		var u: int = items[k]
 		if have.has(u):
@@ -2231,7 +4417,7 @@ func _rescue(i: int, L: Line, P: PackedInt32Array, RV: PackedInt32Array, idx: Di
 			if rescue_seen:
 				var at_fwd := -1
 				if take_sync:
-					if to_front < 0 and l_kind[i] != SPLIT_IN:
+					if to_front < 0 and (splitter_fix or l_kind[i] != SPLIT_IN):
 						skip[j] = true
 						denied.append(j)
 						n_rescue_denied += 1
@@ -2406,6 +4592,8 @@ func _shift_packed(L: Line, P: PackedInt32Array, RV: PackedInt32Array, idx: Dict
 	var d := 0
 	var best := 0
 	for c in cnt:
+		if splitter_fix and absi(c) > MAX_SHIFT_PACKED:
+			continue
 		if int(cnt[c]) > best or int(cnt[c]) == best and absi(c) < absi(d):
 			best = cnt[c]
 			d = c
@@ -2418,11 +4606,31 @@ func _shift_packed(L: Line, P: PackedInt32Array, RV: PackedInt32Array, idx: Dict
 			a = mini(a, j)
 			b = maxi(b, j)
 	var between := PackedInt32Array()
-	for j in range(a + 1, b):
-		if not gp.has(j):
-			between.append(j)
+	if not splitter_fix or b - a <= nl + 2:
+		for j in range(a + 1, b):
+			if not gp.has(j):
+				between.append(j)
 	if d == 0:
 		return between
+	if packed_stabilize and L.mode == 0 and d % GAP == 0 and a < n:
+		var all_one_packed := true
+		var k_itm := -1
+		var k_stk := -1
+		var cnt_hi := 0
+		for jj in range(0, n):
+			if P[jj] >= hi:
+				break
+			if P[jj] < lo:
+				continue
+			if cnt_hi == 0:
+				k_itm = L.itm[jj]
+				k_stk = L.stk[jj]
+			elif L.itm[jj] != k_itm or L.stk[jj] != k_stk or P[jj] - P[jj - 1] > GAP + PACK_SLACK:
+				all_one_packed = false
+				break
+			cnt_hi += 1
+		if all_one_packed and cnt_hi >= 2 and cnt_hi * GAP >= (hi - lo) - GAP:
+			return between
 	# In front.
 	var front := PackedInt32Array()
 	var prev := P[a]
@@ -2726,6 +4934,7 @@ func _stays_at(L: Line, P: PackedInt32Array, gp: Dictionary, j: int, lo: int, hi
 func _rebuild(L: Line, U: PackedInt64Array, I: PackedInt32Array, S: PackedInt32Array, Q: PackedInt32Array,
 		V: PackedInt32Array) -> void:
 	var n := U.size()
+	L.sg = true
 	var order: Array = range(n)
 	order.sort_custom(func(x: int, y: int) -> bool: return Q[x] < Q[y] or Q[x] == Q[y] and U[x] < U[y])
 	L.uid = PackedInt64Array()
@@ -2773,6 +4982,11 @@ func _apply_check(key: int, count: int, front: int, back: int, front_uid := 0, b
 	var b := -1
 	var fu := 0
 	var bu := 0
+	var first_j := -1
+	var last_j := -1
+	var same_kind := true
+	var first_itm := 0
+	var first_stk := 0
 	for j in L.uid.size():
 		if j > 0:
 			pos += L.gap[j]
@@ -2782,13 +4996,39 @@ func _apply_check(key: int, count: int, front: int, back: int, front_uid := 0, b
 			if c == 0:
 				f = pos - lo
 				fu = L.uid[j]
+				first_j = j
+				first_itm = L.itm[j]
+				first_stk = L.stk[j]
+			elif L.itm[j] != first_itm or L.stk[j] != first_stk:
+				same_kind = false
 			b = pos - lo
 			bu = L.uid[j]
+			last_j = j
 			c += 1
+	if not _ldr.is_empty() and front_uid != 0 and c == count and f == front and b == back and (fu >= LDR_UID0 or bu >= LDR_UID0):
+		_ldr_check_ids(fu, front_uid, bu, back_uid)
+		if fu >= LDR_UID0 and fu < DROP_OWN_UID0 and not _uid_line.has(fu):
+			fu = front_uid
+		if bu >= LDR_UID0 and bu < DROP_OWN_UID0 and not _uid_line.has(bu):
+			bu = back_uid
+	if verify_hand and not _hsw_prov.is_empty() and front_uid != 0 and c == count and f == front and b == back and (fu >= HSW_UID0 or bu >= HSW_UID0):
+		var hsw_ids := _hsw_check_ids(fu, front_uid, bu, back_uid, first_j, last_j)
+		fu = int(hsw_ids[0])
+		bu = int(hsw_ids[1])
 	# (A packed lane a whole gap off has the same count, front and back: its items' ids tell.)
-	if c != count or f != front or b != back or (front_uid != 0 and (fu != front_uid or bu != back_uid)):
+	var mismatch := c != count or f != front or b != back or (front_uid != 0 and (fu != front_uid or bu != back_uid))
+	if splitter_fix and mismatch and c == count and c >= 2 and same_kind and (b - f <= (c - 1) * GAP + L.s * 2) and (back - front <= (count - 1) * GAP + L.s * 2):
+		var tol := GAP if c * GAP >= l_len[i] else L.s * 2
+		if absi(f - front) <= tol and absi(b - back) <= tol:
+			if _fed_by_splitter(L) or (not pc_splitter_only and (f != front or b != back)):
+				mismatch = false
+	if mismatch and _is_load_held(L, tick):
+		mismatch = false
+	if mismatch:
 		out_mismatch.append(key)
-		out_mismatch_n.append(1 if c != count else 0)
+		out_mismatch_n.append((2 if c == 0 else 1) if c != count else 0)
+		if split_quiet and (l_kind[i] == SPLIT_IN or l_kind[i] == SPLIT_OUT):
+			_sq_lane_bre(i)
 	elif take_sync and rescue_seen and read_conserve and count == 0 and c == 0:
 		var rt := _read_t if _read_t >= 0 else tick
 		if rt > l_seen[i]:
@@ -2835,6 +5075,7 @@ func _new_lane() -> int:
 		l_off[i] = 0
 		l_run[i] = -1
 		l_base[i] = 0
+		l_load_tick[i] = -1
 		return i
 	var i := l_key.size()
 	l_key.resize(i + 1)
@@ -2851,6 +5092,7 @@ func _new_lane() -> int:
 	l_xm.resize(i + 1)
 	l_ym.resize(i + 1)
 	l_read.resize(i + 1)
+	l_load_tick.resize(i + 1)
 	l_seen.resize(i + 1)
 	l_empty.resize(i + 1)
 	l_next.resize(i + 1)
@@ -2864,6 +5106,7 @@ func _new_lane() -> int:
 	l_off.resize(i + 1)
 	l_alive.resize(i + 1)
 	l_run[i] = -1
+	l_load_tick[i] = -1
 	l_feeders.append(PackedInt32Array())
 	l_sideins.append(PackedInt32Array())
 	return i
@@ -3121,6 +5364,7 @@ static func _round_half_even(x: float) -> int:
 
 ## Each splitter unit's Splitter (its turns kept across rebuilds).
 func _build_splitters() -> void:
+	_split_dirty = false
 	var units := {}
 	for i in l_key.size():
 		if l_alive[i] == 1 and (l_kind[i] == SPLIT_IN or l_kind[i] == SPLIT_OUT):
@@ -3128,7 +5372,14 @@ func _build_splitters() -> void:
 	var old := _splitters
 	_splitters = {}
 	for u in units:
-		var sp: Splitter = old.get(u, Splitter.new())
+		var sp: Splitter = old.get(u)
+		var had_old := sp != null
+		if not had_old:
+			sp = Splitter.new()
+			if _split_rules() and (edge_mode != EDGE_ORACLE or split_reset):
+				# (split_state / split_quiet) New to the simulation: the game's state for one just built.
+				sp.out_turn = PackedInt32Array([1, 1])
+				sp.in_turn = PackedInt32Array([0, 0])
 		sp.unit = u
 		sp.ins = PackedInt32Array([-1, -1, -1, -1])
 		sp.outs = PackedInt32Array([-1, -1, -1, -1])
@@ -3156,6 +5407,17 @@ func _build_splitters() -> void:
 				sp.outs[((k - 5) / 2) * 2 + (k - 5) % 2] = j
 		var any_lane: int = slots.values()[0]
 		var ex := l_extra[any_lane]
+		var ui := int(u)
+		if had_old and sp.last_extra >= 0 and sp.last_extra != ex:
+			if split_quiet:
+				_erase_splitter_side(ui * 2)
+				_erase_splitter_side(ui * 2 + 1)
+			else:
+				_sq.erase(ui * 2)
+				_sq.erase(ui * 2 + 1)
+				_sq_chk.erase(ui * 2)
+				_sq_chk.erase(ui * 2 + 1)
+		sp.last_extra = ex
 		var inp := ex % 3
 		var outp := (ex / 3) % 3
 		sp.filter = ex / 9
@@ -3170,7 +5432,25 @@ func _build_splitters() -> void:
 			left = 0 if (l_x0[o5] * lx + l_y0[o5] * ly) > (l_x0[o7] * lx + l_y0[o7] * ly) else 1
 		sp.in_prio = -1 if inp == 0 else (left if inp == 1 else 1 - left)
 		sp.out_prio = -1 if outp == 0 else (left if outp == 1 else 1 - left)
+		if outp != 0:
+			_sq.erase(ui * 2)
+			_sq.erase(ui * 2 + 1)
+			_sq_chk.erase(ui * 2)
+			_sq_chk.erase(ui * 2 + 1)
 		_splitters[u] = sp
+	for ou_v in old:
+		var ou := int(ou_v)
+		if not _splitters.has(ou):
+			var hk0 := ou * 2
+			var hk1 := hk0 + 1
+			if split_quiet:
+				_erase_splitter_side(hk0)
+				_erase_splitter_side(hk1)
+			else:
+				_sq.erase(hk0)
+				_sq.erase(hk1)
+				_sq_chk.erase(hk0)
+				_sq_chk.erase(hk1)
 
 
 ## The splitter inputs on the same side as an output lane (they wait for room in it).
@@ -3188,6 +5468,50 @@ func _split_inputs_of(out_lane: int) -> PackedInt32Array:
 	return r
 
 
+func _swap_num(u: int, du: int) -> void:
+	var has_nu := _num.has(u)
+	var has_ndu := _num.has(du)
+	if has_nu and has_ndu:
+		var nu: int = _num[u]
+		_num[u] = _num[du]
+		_num[du] = nu
+	elif has_nu:
+		_num[du] = _num[u]
+		_num.erase(u)
+	elif has_ndu:
+		_num[u] = _num[du]
+		_num.erase(du)
+
+
+func _line_connects_to(src: Line, dst_id: int) -> bool:
+	if src.lanes.is_empty():
+		return false
+	var a0: int = src.lanes[0]
+	if (l_next[a0] >= 0 and l_line[l_next[a0]] == dst_id) or (l_side[a0] >= 0 and l_line[l_side[a0]] == dst_id):
+		return true
+	if l_kind[a0] == SPLIT_OUT:
+		for sp_in in _split_inputs_of(a0):
+			if l_line[sp_in] == dst_id:
+				return true
+	return false
+
+
+func _is_adjacent_line(a: Line, b: Line) -> bool:
+	return _line_connects_to(a, b.id) or _line_connects_to(b, a.id)
+
+
+func _fed_by_splitter(L: Line) -> bool:
+	if L.lanes.is_empty():
+		return false
+	if l_kind[L.lanes[0]] == SPLIT_OUT:
+		return true
+	var b: int = L.lanes[L.lanes.size() - 1]
+	for f in l_feeders[b]:
+		if l_kind[f] == SPLIT_OUT:
+			return true
+	return false
+
+
 ## Relinks the lanes marked since the last time and rebuilds the lines round them.
 var _relines := {}  # lane index -> true: lanes whose lines are made again (no link changes)
 
@@ -3197,6 +5521,8 @@ func _relink() -> void:
 		return
 	_dirty_any = false
 	if _dirty.is_empty():
+		if _split_dirty:
+			_build_splitters()
 		_reline()
 		return
 	links_ver += 1
@@ -3220,6 +5546,11 @@ func _relink() -> void:
 		for x in [l_next[i], l_side[i]]:
 			if x >= 0:
 				touched[x] = true
+	var was_unfed := {}  # alive lanes with no feeder before this relink
+	if load_hold:
+		for i in touched:
+			if l_alive[i] == 1 and (l_feeders[i] as PackedInt32Array).is_empty() and (l_sideins[i] as PackedInt32Array).is_empty():
+				was_unfed[i] = true
 	var was_open := {}  # lanes that led nowhere before this relink
 	for i in lanes:
 		if l_alive[i] == 1:
@@ -3256,7 +5587,7 @@ func _relink() -> void:
 			L.ord = _lane_pos[L.lanes[0]]
 	if _run_dirty:
 		_runs()
-	if ask_on_link:
+	if ask_on_link and not (load_hold and loading_hold):
 		# A lane that led nowhere loaded and now leads on: its items (and those behind it) ran off
 		# or stood at its end meanwhile, where the game's stood behind what is in front: asked for again.
 		var asked := {}
@@ -3269,6 +5600,16 @@ func _relink() -> void:
 			asked[L.id] = true
 			for x in L.lanes:
 				out_mismatch.append(l_key[x])
+				out_mismatch_n.append(1)
+		if load_hold:
+			for i in was_unfed:
+				if l_alive[i] == 0 or l_line[i] < 0 or tick - l_load_tick[i] <= 0:
+					continue
+				if (l_feeders[i] as PackedInt32Array).is_empty() and (l_sideins[i] as PackedInt32Array).is_empty():
+					continue
+				if asked.has(l_line[i]):
+					continue
+				out_mismatch.append(l_key[i])
 				out_mismatch_n.append(1)
 
 
@@ -3324,6 +5665,8 @@ func _joinable(a: int, b: int) -> bool:
 	if l_kind[a] > UG_HIDDEN or l_kind[b] > UG_HIDDEN or l_step[a] != l_step[b]:
 		return false
 	if l_off[a] == 1 or l_off[b] == 1:
+		return false
+	if verify_groups and not _vjoin(a, b):
 		return false
 	return (l_feeders[b] as PackedInt32Array).size() == 1 and (l_sideins[b] as PackedInt32Array).is_empty()
 
@@ -3631,7 +5974,7 @@ func _step_tick() -> void:
 	us_relink += Time.get_ticks_usec() - r0
 	var t := tick + 1
 	given.clear()
-	if split_wake and not _splitters.is_empty():
+	if (split_wake or _split_rules()) and not _splitters.is_empty():
 		_note_outputs()
 	_in_step = true
 	_cur_t = t
@@ -3671,6 +6014,8 @@ func _step_tick() -> void:
 			_step_line(L, t)
 	_in_step = false
 	tick = t
+	if not _ldr.is_empty():
+		_loader_step(t)  # (--belt-verify-loader: loaders' puts and takes, after the lines)
 
 
 ## (split_wake) Each splitter output's hindmost item where it is now (the end of the tick before the
@@ -3752,6 +6097,8 @@ func _step_input(lane: int, t: int) -> void:
 ## A splitter side's two inputs, in the order its in_turn says. While that isn't known (the replay's
 ## first ticks), both orders are tried and the one that does what the game did is kept (sim.py).
 func _step_side(sp: Splitter, side: int, t: int) -> void:
+	if split_quiet and (not _sxg.is_empty() or not _sxq.is_empty() or not _sxp_in.is_empty()):
+		_teach(sp, side, t)
 	if sp.in_turn[side] >= 0 or sp.in_prio >= 0 or edge_mode != EDGE_ORACLE:
 		var first := sp.in_prio if sp.in_prio >= 0 else maxi(sp.in_turn[side], 0)
 		_step_input(sp.ins[first * 2 + side], t)
@@ -3851,6 +6198,7 @@ func _trim_out(n: int, ng: int) -> void:
 	out_gone.resize(mini(out_gone.size(), ng))
 	out_gone_tick.resize(mini(out_gone_tick.size(), ng))
 	out_gone_at.resize(mini(out_gone_at.size(), ng))
+	out_gone_why.resize(mini(out_gone_why.size(), ng))
 
 
 ## Items closer than 64 behind the one in front on a splitter's output can only be a priority input's,
@@ -3898,6 +6246,7 @@ func _done(X: Line, t: int) -> bool:
 ## positions: now and before this tick's move), [1, limit] a dead end there, [2] nothing near.
 var _ah_new := 0
 var _ah_old := 0
+var _ah_grow := 0  # (gap_walk) the opening the line in front has left this tick
 var _still := false  # the line just stepped moved nothing
 
 
@@ -3912,6 +6261,7 @@ func _ahead(A: Line, t: int) -> int:
 		if not X.uid.is_empty():
 			var bn: int
 			var bo: int
+			_ah_grow = X.w_grow if X.w_tick == t else X.s
 			if _done(X, t):
 				bn = _back_at(X, t)
 				if X.bp_tick == t:
@@ -3939,11 +6289,38 @@ func _is_sidesplit(l0: int) -> bool:
 	return l_side[l0] >= 0 or l_kind[l0] == SPLIT_IN
 
 
+func _is_load_held(A: Line, t: int) -> bool:
+	if not load_hold or A == null or A.lanes.is_empty():
+		return false
+	if loading_hold:
+		return true
+	if not loading_wave:
+		return false
+	var b: int = A.lanes[A.lanes.size() - 1]
+	if b < 0:
+		return false
+	if not (l_feeders[b] as PackedInt32Array).is_empty() or not (l_sideins[b] as PackedInt32Array).is_empty():
+		return false
+	if l_kind[b] == LOADER:
+		return false
+	if l_kind[b] == SPLIT_OUT:
+		var sp: Splitter = _splitters.get(_unit(l_key[b]))
+		if sp != null:
+			for k in 4:
+				if sp.ins[k] >= 0:
+					return false
+	return l_load_tick[b] >= 0 and t - l_load_tick[b] <= FRONTIER_HOLD_TICKS
+
+
 ## One tick of a line, exactly sim.py's lane steps for its lanes.
 func _step_line(A: Line, t: int) -> void:
 	n_line_steps += 1
 	_materialize(A, t - 1)
+	if not gap_walk and not _drop_held.is_empty():
+		if _drop_hold_on(A, t):  # (drop_hold: held or let go as the gaps are now, a read's included)
+			n_drop_hold += 1
 	var n := A.uid.size()
+	A.w_tick = -1
 	if n == 0:
 		A.mode = 0
 		A.due = -1
@@ -3957,6 +6334,20 @@ func _step_line(A: Line, t: int) -> void:
 		A.bp_tick = t
 		_emit_pattern(A, t, 0)
 		A.due = -1
+		_promise(A, t)
+		return
+	if _is_load_held(A, t):
+		n_load_hold += 1
+		A.mode = 0
+		A.ft = t
+		A.bp = A.f + A.span
+		A.bp_tick = t
+		_emit_pattern(A, t, 0)
+		if loading_hold:
+			A.due = -1
+		else:
+			var b: int = A.lanes[A.lanes.size() - 1]
+			_set_due(A, l_load_tick[b] + FRONTIER_HOLD_TICKS + 1)
 		_promise(A, t)
 		return
 	var s := A.s
@@ -3973,6 +6364,7 @@ func _step_line(A: Line, t: int) -> void:
 	var lk := 0  # 0 tuple (la new, lo old), 1 scalar la
 	var la := 0
 	var lo := 0
+	var ah_grow := s
 	var in0 := F < len0
 	# A lane leading out: its wall (set_wall). wall_i: the wall item's index when items run off ahead of it.
 	var wall_i := -1
@@ -4015,6 +6407,7 @@ func _step_line(A: Line, t: int) -> void:
 		if r == 0:
 			la = _ah_new
 			lo = _ah_old
+			ah_grow = _ah_grow
 		elif r == 1:
 			lk = 1
 			la = _ah_new
@@ -4030,9 +6423,18 @@ func _step_line(A: Line, t: int) -> void:
 	if sidesplit:
 		hb = maxi(hb, len0)
 	var holds := A.holds
+	if gap_walk and not holds.is_empty():
+		holds.clear()  # (the walk does what the hold rule did)
 	var held := not holds.is_empty()
 	if held:
 		hb = 1 << 40  # (items held by a splitter's priority input: all one by one)
+	# (gap_walk) A line with a gap under GAP (or whose front is under GAP behind the item in front of it): every item one
+	# by one, by the walk. w_rem: what is left of the step at the item just walked; w_grow: the opening left this tick.
+	var wk := gap_walk and ((lk == 0 and F - lo < GAP) or (A.sg and _short_gap(A, n_eff)))
+	var w_rem := 0
+	var w_grow := s
+	if wk:
+		hb = 1 << 40
 	# A lane leading out of the square (the replay): the item behind one that left follows the game.
 	var open_front := nx < 0 and not sidesplit and edge_mode == EDGE_ORACLE
 	var hp := PackedInt32Array()  # old positions
@@ -4051,7 +6453,29 @@ func _step_line(A: Line, t: int) -> void:
 		if p - s < 0 and spd_change and s > 0:
 			mf = p + ((s - p) * ns) / s
 		var m: int
-		if i == 0:
+		if wk:
+			if i == 0 and lk == 1:
+				m = mf if la == FAR else maxi(0, mini(mf, p - la))
+				w_rem = 0 if m >= mf else s - m
+			else:
+				var wg := A.gap[i]
+				if i == 0:
+					wg = p - lo
+					w_rem = clampi(s - (lo - la), 0, 2 * s)
+					w_grow = ah_grow
+				if wg > GAP:
+					if w_rem > 0:
+						w_rem -= mini(wg - GAP, w_rem)
+				elif wg < GAP and not _own_gap(A, i):
+					var gr := mini(GAP - wg, w_grow)
+					if gr > 0:
+						w_rem += gr
+						w_grow -= gr
+				m = s - w_rem
+				if m < 0 and p - m > A.total - 1:
+					m = mini(0, maxi(m, p - (A.total - 1)))  # (a gap can't open past the line's back end)
+					w_rem = s - m
+		elif i == 0:
 			if lk == 1:
 				m = mf if la == FAR else maxi(0, mini(mf, p - la))
 			elif held and holds.has(A.uid[0]):
@@ -4064,11 +6488,15 @@ func _step_line(A: Line, t: int) -> void:
 			m = maxi(0, mini(mf, m_prev + maxi(0, A.gap[i] - GAP)))
 		if i == wall_i:
 			m = maxi(0, mini(m, p - wall_p))
+			if wk:
+				w_rem = maxi(0, s - m)
 		if follow:
 			var g: Variant = oracle.get(A.uid[i])
 			if g != null and int(g[0]) == l_key[l0]:
 				m = maxi(0, mini(mf, p - int(g[1])))
 				given[A.uid[i]] = true
+				if wk:
+					w_rem = maxi(0, s - m)
 		hp.append(p)
 		hm.append(m)
 		m_prev = m
@@ -4084,7 +6512,48 @@ func _step_line(A: Line, t: int) -> void:
 	keep.fill(1)
 	var removed := 0
 	var gone_front := false
-	if sidesplit:
+	if sidesplit and wk:
+		# (gap_walk) One by one from the front: an item past the exit joins the other lane or crosses the splitter, and
+		# the next is then the line's front; one that has to wait stands at 0 and those behind it walk from there.
+		var has_prev := false
+		var prev_old := 0
+		w_rem = 0
+		w_grow = s
+		for k in h:
+			var np := hn[k] if k == 0 else hp[k] - s
+			if has_prev:
+				var wg2 := hp[k] - prev_old
+				if wg2 > GAP:
+					if w_rem > 0:
+						w_rem -= mini(wg2 - GAP, w_rem)
+				elif wg2 < GAP and not _own_gap(A, k):
+					var gr2 := mini(GAP - wg2, w_grow)
+					if gr2 > 0:
+						w_rem += gr2
+						w_grow -= gr2
+				np = hp[k] - (s - w_rem)
+				if np > hp[k] and np > A.total - 1:
+					np = maxi(hp[k], A.total - 1)
+					w_rem = s - (hp[k] - np)
+			else:
+				if np < 0:
+					var ok2: bool
+					if l_side[l0] >= 0:
+						ok2 = _side_put(A, k, l0, np, hp[k], t)
+					else:
+						ok2 = _split_put(A, k, l0, np, t, hp, hn, h)
+					if ok2:
+						keep[k] = 0
+						removed += 1
+						hn[k] = np
+						continue
+					np = 0
+				w_rem = maxi(0, s - (hp[k] - np))
+				has_prev = true
+			prev_old = hp[k]
+			hn[k] = np
+			hm[k] = hp[k] - np
+	elif sidesplit:
 		# sim.py: the lane-0 items moved; past the exit they join the other lane or the splitter's
 		# outputs where there is room, else wait at 0; behind one that waited they stand a gap back.
 		for k in h:
@@ -4169,6 +6638,12 @@ func _step_line(A: Line, t: int) -> void:
 	n = A.uid.size()
 	A.ft = t
 	A.mode = 0
+	if wk:
+		A.w_grow = w_grow
+		A.w_tick = t
+	if gap_walk and A.sg:
+		# (A step by the old rule of a line with no gap under GAP leaves none; items that arrived this tick may.)
+		A.sg = _short_gap(A, n) if wk or arrived else false
 	if n == 0:
 		A.due = -1
 		_promise(A, t)
@@ -4238,6 +6713,22 @@ func _asleep(lane: int) -> bool:
 		return true
 	var X: Line = _lines[l_line[lane]]
 	return X == null or X.mode == 0 and X.due < 0
+
+
+## (gap_walk) Whether any of the line's first n items stands under GAP behind the one in front of it.
+func _short_gap(A: Line, n: int) -> bool:
+	var g := A.gap
+	for j in range(1, mini(n, g.size())):
+		if g[j] < GAP and not _own_gap(A, j):
+			return true
+	return false
+
+
+## (gap_walk) Whether item i of line A or the one in front of it is one of belt_items.gd's own stand-ins (a Z drop
+## shown before the game's item is put): the walk opens no gap for one, as drop_hold held none: the game's item is
+## not there yet, and a real item can pass the spot meanwhile.
+static func _own_gap(A: Line, i: int) -> bool:
+	return A.uid[i] >= DROP_OWN_UID0 or (i > 0 and A.uid[i - 1] >= DROP_OWN_UID0)
 
 
 func _min_gap(A: Line) -> int:
@@ -4408,37 +6899,73 @@ func _side_put(A: Line, k: int, l0: int, new_pos: int, _old_pos: int, t: int) ->
 	var jj0 := l_side_at[l0]
 	# (A step past the point level with the side lane: 59 for 68 moving 8.)
 	var at := jj0 - 1 + new_pos
+	var top := jj0 + (63 if side_limit else 60)
+	var nn := -1
+	if side_rule:
+		# (side_rule) N: the point, one less for the lane further along the main belt (its point in the belt's front half).
+		nn = jj0 - 1 if jj0 < l_len[b] / 2 else jj0
+		at = nn + new_pos
+		top = nn + (63 if side_limit else 60)
 	var u: int = A.uid[k]
 	if X == A:
 		# Onto its own back lane (a loop whose end side-loads onto its start; one on Aquilo crashed the
 		# C++ twin): the line is being stepped, its head and item count taken before the move, so the
 		# item can't go in yet. Whether it fits is judged on the lane as the line stands; it goes in
 		# once the step has written the line back, as into a line stepped already (_put_self_side).
-		var fit := _side_at(A, b, at)
-		if fit > jj0 + 60 or fit >= l_len[b]:
+		var fit := _side_at(A, b, at, false, nn)
+		if fit > top or fit >= l_len[b]:
 			return false
-		_self_side.append([A, u, A.itm[k], A.stk[k], A.holds.has(u), b, at])
+		_self_side.append([A, u, A.itm[k], A.stk[k], A.holds.has(u), b, at, nn])
 		A.holds.erase(u)
 		return true
 	var done := _done(X, t)
 	_materialize(X, t if done else t - 1)
 	# Behind what is in the way on the other lane, but never further back than the side lane's own
-	# width (60 past the point), else it waits.
-	at = _side_at(X, b, at)
-	if at > jj0 + 60 or at >= l_len[b]:
+	# width (60 past the point), else it waits. (side_cut) Onto a line not stepped yet: ahead of what is behind.
+	var cut := side_cut and not done and nn < 0
+	at = _side_at(X, b, at, cut, nn)
+	if at > top or at >= l_len[b]:
 		return false
 	_side_insert(X, b, at, u, A.itm[k], A.stk[k], A.holds.has(u), t)
 	A.holds.erase(u)
+	if cut:
+		n_side_cut += 1
+		if not gap_walk:
+			_hold_drop(u)  # (the items it cut in ahead of stand till GAP behind it)
+	if side_ask:
+		n_side_ask += 1
+		out_side_ask.append(l_key[b])
+		if l_next[b] >= 0:
+			out_side_ask.append(l_key[l_next[b]])
 	return true
 
 
 ## Where an item side-loaded at `at` on lane b of line X goes: where an item of that lane (after its
 ## move this tick) is in the way, 64 behind it instead, and behind the next if that is in the way
-## too (_side_put says how far back is too far).
-func _side_at(X: Line, b: int, at: int) -> int:
+## too (_side_put says how far back is too far). cut (side_cut): only items ahead of `at` are in the way.
+func _side_at(X: Line, b: int, at: int, cut := false, nn := -1) -> int:
 	var lo := l_base[b]
 	var hi := lo + l_len[b]
 	var n := X.uid.size()
+	if nn >= 0 and n > 0:
+		# (side_rule) From the items up to two gaps in front of lane b on to its end, front first: one ahead of the point
+		# or where the item would land (or in front of that), and under GAP in front of where it would land, puts it GAP
+		# behind itself. An item behind where it lands is no obstacle.
+		var q2 := X.f + X.span
+		var j2 := n - 1
+		while j2 > 0 and q2 - X.gap[j2] >= lo - 2 * GAP:
+			q2 -= X.gap[j2]
+			j2 -= 1
+		while j2 < n:
+			if q2 >= hi:
+				break
+			var ql2 := q2 - lo
+			if (ql2 < nn or ql2 <= at) and ql2 > at - GAP:
+				at = ql2 + GAP
+			j2 += 1
+			if j2 < n:
+				q2 += X.gap[j2]
+		return at
 	if n > 0:
 		# The first item of lane b (from the back).
 		var q := X.f + X.span
@@ -4451,7 +6978,7 @@ func _side_at(X: Line, b: int, at: int) -> int:
 				if q >= hi:
 					break
 				var ql := q - lo
-				if at - GAP < ql and ql < at + GAP - 3:
+				if at - GAP < ql and ql < (at + side_cut_margin if cut else at + GAP - 3):
 					at = ql + GAP
 				j += 1
 				if j < n:
@@ -4460,7 +6987,176 @@ func _side_at(X: Line, b: int, at: int) -> int:
 
 
 ## A side-loaded item into lane b of line X at `at`.
+## (side_read) A late read (as of _read_t, applied at tick) of lane i at a side-load: [items], or [] when not such a
+## lane (read_age as before). Each item moves on by what the lane moves in the time, but no closer than the read's
+## own gap (at most 64) to the item ahead, never past the line's end; an item that could have reached the line's end
+## in the time goes where the simulation has it, and one the simulation already put through the side-load stays
+## where it is; items it has that came onto the lane from behind since the read stay too. Lanes of a line whose
+## front side-loads, and every lane of a line side-loaded onto while it is stepped every tick.
+## (BeltSimNative's twin, which says why.)
+func _side_read_fix(i: int, L: Line, items: PackedInt64Array) -> Array:
+	var feeder := not L.lanes.is_empty() and l_side[L.lanes[0]] >= 0
+	# (Or a lane of the line leading into one: items it hands on cross where the read can't see them.)
+	var target := false
+	if not feeder:
+		var T: Line = L
+		for hop in 2:
+			if T == null or target:
+				break
+			for x in T.lanes:
+				if not (l_sideins[x] as PackedInt32Array).is_empty():
+					target = true
+					break
+			var nx: int = -1 if T.lanes.is_empty() else l_next[T.lanes[0]]
+			T = _lines[l_line[nx]] if nx >= 0 and l_line[nx] >= 0 else null
+	# (gap_walk: every lane's late read is aged this way, not only a side-load's. An item that came onto the lane
+	# since the read stays, one the simulation already took past its front stays where that put it: aged as a block,
+	# a read a tick old took a crossing back or set an entering item back a step. Not a line whose head stands while
+	# its tail flows: read_age's own rule for it, as before. On a line not flowing as one, no item is put further on
+	# than the simulation has it: a standing item has not moved.)
+	var wide := gap_walk and walk_age and not feeder and not target and not (L.mode == 2 and L.ck > 0 and L.ck < L.uid.size())
+	if (not feeder and not target and not wide) or items.is_empty():
+		return []
+	if walk_fix and not feeder and not target and L.mode == 0 and L.pr_v == 0 and not L.uid.is_empty():
+		return []
+	var clamp_all := wide and L.mode != 1 and (not walk_fix or L.pr_v == 0)
+	var out := PackedInt64Array()
+	var aged := (tick - _read_t) * l_step[i]
+	var lo := l_base[i]
+	var at := {}
+	var p := L.f
+	for j in L.uid.size():
+		if j > 0:
+			p += L.gap[j]
+		at[L.uid[j]] = p
+	var prev := 0
+	var prev_r := 0
+	var first := true
+	var through := false
+	for k in items.size() / 4:
+		var u := items[k * 4]
+		var r := int(items[k * 4 + 2])
+		var np := maxi(r - aged, 0)
+		var has := at.has(u)
+		if has and int(at[u]) < lo and int(at[u]) >= r + lo - aged:
+			n_side_kept += 1
+			if gap_walk and walk_age:
+				# (gap_walk) The item behind it opens its gap from where the simulation has this one (past the lane's front).
+				through = true
+				prev = int(at[u]) - lo
+				prev_r = r
+			continue
+		if has and (SIDE_ALL or clamp_all or (first and r + lo - aged <= 0)):
+			if side_ask and not feeder and L.mode == 1 and r + lo - aged > 0 and not L.holds.has(u):
+				# (side_ask) On a flowing line side-loaded onto (not one whose front waits at a side-load), too far
+				# from its end to have stood waiting there and not held: it flowed on since the read, as any read's
+				# item (the simulation's place, a join's guess, is not kept).
+				n_side_clamped += 1
+			else:
+				var c := mini(maxi(int(at[u]) - lo, np), r)
+				if c != np:
+					n_side_clamped += 1
+				np = c
+		elif first and r + lo - aged <= 0:
+			if not has and _uid_line.has(u):
+				n_side_kept += 1
+				continue
+		if through and first and r - prev_r < GAP:
+			np = maxi(np, prev + mini(GAP, r - prev_r + maxi(prev_r - prev, 0)))
+		through = false
+		if not first:
+			var rg := r - prev_r
+			if gap_walk and walk_age and rg < GAP:
+				# (gap_walk) A gap under GAP in the read has opened since by what the item in front moved, up to GAP.
+				rg = mini(GAP, rg + maxi(prev_r - prev, 0))
+			np = maxi(np, prev + mini(rg, GAP))
+		first = false
+		prev = np
+		prev_r = r
+		out.append_array([u, items[k * 4 + 1], np, items[k * 4 + 3]])
+	var lpos_w := L.lanes.find(i)
+	var keep_behind := not walk_fix or feeder or target or L.mode == 1 \
+			or (lpos_w >= 0 and lpos_w + 1 < L.lanes.size()) or not (l_feeders[i] as PackedInt32Array).is_empty()
+	if keep_behind:
+		var listed := {}
+		for k in items.size() / 4:
+			listed[items[k * 4]] = true
+		var len_i := l_len[i]
+		var back := -GAP if out.is_empty() else int(out[out.size() - 2])
+		p = L.f
+		for j in L.uid.size():
+			if j > 0:
+				p += L.gap[j]
+			var c := p - lo
+			if c >= len_i:
+				break
+			if c < 0 or c < len_i - aged or c < back + GAP - 3 or listed.has(L.uid[j]):
+				continue
+			out.append_array([L.uid[j], L.itm[j], c, L.stk[j]])
+			back = c
+			n_side_kept += 1
+	n_aged += out.size() / 4
+	if feeder or target:
+		n_side_read += 1
+	else:
+		n_side_read_wide += 1
+	return [out]
+
+
+## (side_read) A late read of lane i, a lane side-loaded onto, already aged: the simulation's items on it that
+## joined from a side lane after the read's tick, and fit between the read's, are kept (the read is from before
+## they came). (BeltSimNative's twin.)
+func _side_keep_joined(i: int, L: Line, items: PackedInt64Array) -> PackedInt64Array:
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var out := items.duplicate()
+	var in_read := {}
+	for k in items.size() / 4:
+		in_read[items[k * 4]] = true
+	var kept := false
+	var p := L.f
+	for j in L.uid.size():
+		if j > 0:
+			p += L.gap[j]
+		var u := L.uid[j]
+		if p < lo or p >= hi or in_read.has(u):
+			continue
+		if not _side_joined.has(u) or int(_side_joined[u]) <= _read_t:
+			continue
+		var c := p - lo
+		var fits := true
+		var at_k := out.size() / 4
+		for k in out.size() / 4:
+			var dq := c - int(out[k * 4 + 2])
+			# (side_rule: only an item in front of it, or where it is, is in its way; one behind it is no obstacle, however
+			# close, as where it joined. And only one of the read's: two that joined since keep the gap they have here, which
+			# the walk opens.)
+			if (dq >= 0 and dq < GAP - 3 and in_read.has(out[k * 4])) if side_rule and walk_age else absi(dq) < GAP - 3:
+				fits = false
+				break
+			if at_k == out.size() / 4 and int(out[k * 4 + 2]) > c:
+				at_k = k
+		if not fits:
+			continue
+		var row := PackedInt64Array([u, L.itm[j], c, L.stk[j]])
+		var head := out.slice(0, at_k * 4)
+		head.append_array(row)
+		head.append_array(out.slice(at_k * 4))
+		out = head
+		n_side_kept += 1
+		kept = true
+	if kept:
+		n_side_keep_joined += 1
+	return out
+
+
 func _side_insert(X: Line, b: int, at: int, u: int, item: int, stack: int, held: bool, t: int) -> void:
+	if side_read:
+		if _side_joined.size() > 4096:
+			for k in _side_joined.keys():
+				if int(_side_joined[k]) < t - 600:
+					_side_joined.erase(k)
+		_side_joined[u] = t
 	var lo := l_base[b]
 	var jj := _insert(X, lo + at, u, item, stack, -1)
 	if held:
@@ -4488,7 +7184,7 @@ func _put_self_side(A: Line, t: int) -> void:
 			later.append(e)  # (another line's: left for the end of its own step)
 			continue
 		var b: int = e[5]
-		var at := mini(_side_at(A, b, int(e[6])), l_len[b] - 1)
+		var at := mini(_side_at(A, b, int(e[6]), false, int(e[7])), l_len[b] - 1)
 		_side_insert(A, b, at, int(e[1]), int(e[2]), int(e[3]), bool(e[4]), t)
 	_self_side = later
 
@@ -4505,22 +7201,59 @@ func _split_put(A: Line, k: int, l0: int, new_pos: int, t: int, hp: PackedInt32A
 	var sp: Splitter = _splitters.get(_unit(l_key[l0]))
 	if sp == null:
 		return false
-	if not _in_holds.is_empty() and _in_holds.has(l0) and t > int(_in_holds[l0]):
-		n_held += 1
-		return false
+	var packed_side := false
+	var hk_p := sp.unit * 2 + l_sp1[l0]
 	var half := l_sp0[l0]
+	if split_packed and not _sxp.is_empty():
+		# (split_packed: a side the bridge sends packed rows for crosses only what they let go.)
+		var pf := _packed_for(hk_p, t, A.uid[k])
+		packed_side = pf[1] != 0
+		if pf[0] >= 0:
+			n_packed_held += 1
+			if split_wake_held:
+				_sp_retry[l0] = t + SXP_RETRY if pf[0] >= SXP_OPEN else pf[0] + 1
+			return false
+		var sq_settled := split_quiet and _sq.has(hk_p) and bool((_sq[hk_p] as Array)[0])
+		if split_pack_fix and packed_side and not sq_settled and not _sx.has(hk_p) and _sxp.has(hk_p):
+			var sa: PackedInt64Array = _sxp[hk_p]
+			if sa.size() >= 3 and int(sa[1 + half]) != 0:
+				var st0: int = int(sa[0])
+				if t - st0 <= 12:
+					var wait_until := mini(t + 6, st0 + 12)
+					if wait_until > t:
+						n_packed_held += 1
+						if split_wake_held:
+							_sp_retry[l0] = wait_until
+						return false
+	if not packed_side and not _in_holds.is_empty() and _in_holds.has(l0):
+		var hold_t := int(_in_holds[l0])
+		if t > hold_t:
+			if splitter_fix and t - hold_t >= HOLD_TTL:
+				_in_holds.erase(l0)
+				_wake(A)
+			else:
+				n_held += 1
+				return false
 	var side := l_sp1[l0]
 	var uid: int = A.uid[k]
 	var item: int = A.itm[k]
+	if _split_rules() and (not _sxg.is_empty() or not _sxq.is_empty() or not _sxp_in.is_empty()):
+		_teach(sp, side, t)
 	var hint_out := -1
+	var hint_hv := -1
+	var waited := false
 	if split_hints and not _sx.is_empty():
 		var hk := sp.unit * 2 + side
 		if _sx.has(hk):
 			var hv := _hint_for(_sx[hk], t, uid)
 			if hv == 2:
 				n_hint_held += 1
+				if split_wake_held:
+					# (The game moves it on the tick after the last hint that has it at the front.)
+					_sp_retry[l0] = _hint_end(_sx[hk], t, uid) + 1
 				return false
 			if hv == 0 or hv == 1:
+				hint_hv = hv
 				hint_out = sp.outs[hv * 2 + side]
 	if sp.out_turn[side] < 0 and sp.out_prio < 0 and sp.filter == 0:
 		# Its turn not known yet: the way the game sent this item says it (the replay).
@@ -4548,6 +7281,8 @@ func _split_put(A: Line, k: int, l0: int, new_pos: int, t: int, hp: PackedInt32A
 		var o: int = tries[ti]
 		if o < 0:
 			continue
+		if _split_rules() and ti == 1 and sp.out_prio >= 0 and tries[0] >= 0:
+			_flag(sp.unit * 2 + side, 0, t + UNPRED_TTL)
 		if ti == 1 and sp.out_prio >= 0 and tries[0] >= 0 and not _fallback_ok(A, k, l0, tries[0], hp, hn, h, t):
 			break
 		var X: Line = _lines[l_line[o]]
@@ -4558,17 +7293,27 @@ func _split_put(A: Line, k: int, l0: int, new_pos: int, t: int, hp: PackedInt32A
 		var at := olen - SPLIT_BUFFER + _sp_newpos
 		if not empty:
 			at = maxi(at, back_l + GAP)
-			if split_wake and at < olen and sp.in_prio < 0 and sp.out_prio < 0 and sp.filter == 0:
+			if (split_wake or _split_rules()) and at < olen and sp.in_prio < 0 and sp.out_prio < 0 and sp.filter == 0:
 				var b1: int = _ob1.get(o, -1)
 				if b1 >= 0 and b1 + GAP >= olen and b1 == int(_ob2.get(o, -1)):
 					var lx: int = t - int(_side_x.get(sp.unit * 2 + side, -100))
 					var oo: int = sp.outs[(1 if o == sp.outs[side] else 0) * 2 + side]
-					if split_wake_r4:
+					if _split_rules():
+						# (The output stood full the tick before and has room now: crossed, as the rules say, and marked.)
+						_flag(sp.unit * 2 + side, 1, t + UNPRED_TTL)
+						# Note: keep compatible with split_quiet (skipping _r4_wait when split_quiet handles full/crossing waits).
+						if walk_fix and not split_quiet and split_wake_r4 and _r4_wait(sp, side, o, l0, t):
+							n_woke += 1
+							waited = true
+							continue
+					elif split_wake_r4:
 						if _r4_wait(sp, side, o, l0, t):
 							n_woke += 1
+							waited = true
 							continue
 					elif lx >= 1 and (lx <= 2 or lx == 3 and oo >= 0 and int(_ob1.get(oo, -1)) != int(_ob2.get(oo, -1))):
 						n_woke += 1
+						waited = true
 						continue
 		var hold := false
 		if at >= olen and sp.in_prio == half and (empty or back_l < olen - 1):
@@ -4589,15 +7334,428 @@ func _split_put(A: Line, k: int, l0: int, new_pos: int, t: int, hp: PackedInt32A
 			_side_in[sp.unit * 2 + side] = half
 			sp.out_turn[side] = 1 - (0 if o == sp.outs[side] else 1)
 			sp.in_turn[side] = 1 - half
+			if _split_rules() and sp.out_prio >= 0 and sp.filter == 0 and o != sp.outs[sp.out_prio * 2 + side]:
+				# (Into the other output than the priority's, a hint's choice included: the priority output was full.)
+				_flag(sp.unit * 2 + side, 0, t + UNPRED_TTL)
+			if _split_rules():
+				# (The side this line feeds: put onto an empty line the item may reach it a step early, and one that crossed
+				# here while this side was marked is no surer. Until it has had time to get there.)
+				var mk := _marked(sp.unit * 2 + side, t)
+				var fl := _run_end(X, not mk) if mk or empty else -1
+				if fl >= 0 and l_kind[fl] == SPLIT_IN:
+					_flag(_unit(l_key[fl]) * 2 + l_sp1[fl], 2, t + _run_len / maxi(1, l_step[fl]) + UNPRED_TTL)
 			_wake(X)
 			_touched_promise(X, t)
 			return true
+	if splitter_fix and hint_out >= 0:
+		sp.out_turn[side] = 1 - hint_hv
+	if waited and split_wake_held:
+		_sp_retry[l0] = t + 1
+	if _split_rules() and sp.in_prio < 0 and sp.out_prio < 0 and sp.filter == 0:
+		_flag(sp.unit * 2 + side, 1, t + UNPRED_TTL)
 	return false
+
+
+## (split_state) A splitter side's next crossing is not settled by the rules, for reason `r` (0 UNPRED_PRIO, 1
+## UNPRED_WAITED, 2 UNPRED_EMPTY), until tick `until`.
+func _flag(hk: int, r: int, until: int) -> void:
+	var a: PackedInt64Array = _unpred.get(hk, PackedInt64Array([-1000000, -1000000, -1000000, 0, 0, 0]))
+	if a[r] < tick:
+		a[3 + r] += 1  # (a new stretch of it)
+	a[r] = maxi(a[r], until)
+	_unpred[hk] = a
+
+
+## (split_state) The front lane of the game's line X is part of (the run of belts on from it, which here may be
+## several lines), when the run ends at a splitter's input or a side-load, else -1; with empty_only, only when none
+## of the lines after X has an item (X had none when one was put onto it: measured, the game then sometimes moves the
+## item two steps that tick; not on a run that just ends). _run_len: the run's length from X's back end.
+var _run_len := 0
+
+
+func _run_end(X: Line, empty_only: bool) -> int:
+	var Y: Line = X
+	_run_len = 0
+	for hop in 16:
+		if empty_only and Y != X and not Y.uid.is_empty():
+			return -1
+		_run_len += Y.total
+		var fl: int = Y.lanes[0]
+		if l_kind[fl] == SPLIT_IN or l_side[fl] >= 0:
+			return fl
+		var nx := l_next[fl]
+		if nx < 0 or l_line[nx] < 0 or _lines[l_line[nx]] == null:
+			return -1
+		Y = _lines[l_line[nx]]
+	return -1
+
+
+func _marked(hk: int, t: int) -> bool:
+	var a: PackedInt64Array = _unpred.get(hk, PackedInt64Array())
+	return a.size() >= 3 and (t <= a[0] or t <= a[1] or t <= a[2])
+
+
+## (split_state) Why splitter `unit`'s side `side` (0, 1) is not predicted at the simulation's tick: UNPRED_* bits, 0
+## when the rules settle its next crossing. For whoever decides which lanes still need the game's reads.
+func split_unpredicted(unit: int, side: int) -> int:
+	var bits := 0
+	var sp: Splitter = _splitters.get(unit)
+	if sp != null and sp.taught[side] == 0:
+		bits |= UNPRED_ASSUMED
+	var a: PackedInt64Array = _unpred.get(unit * 2 + side, PackedInt64Array())
+	if a.size() >= 3:
+		for r in 3:
+			if tick <= a[r]:
+				bits |= 1 << r
+	return bits
+
+
+## (split_state; tests) Every side ever marked: unit * 2 + side -> [stretches of UNPRED_PRIO, of UNPRED_WAITED, of
+## UNPRED_EMPTY].
+func split_unpredicted_counts() -> Dictionary:
+	var d := {}
+	for hk: int in _unpred:
+		var a: PackedInt64Array = _unpred[hk]
+		d[hk] = [a[3], a[4], a[5]]
+	return d
+
+
+## (split_state; tests) split_unpredicted for the side an output or input lane of a splitter belongs to (-1: not one).
+func split_unpredicted_lane(key: int) -> int:
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or (l_kind[i] != SPLIT_IN and l_kind[i] != SPLIT_OUT):
+		return -1
+	var sp: Splitter = _splitters.get(_unit(key))
+	if sp == null:
+		return -1
+	var j := sp.outs.find(i)
+	if j < 0:
+		j = sp.ins.find(i)
+	return split_unpredicted(sp.unit, j % 2) if j >= 0 else -1
+
+
+## (split_state) The turns of side `side` as the bridge's hints have them, before an item is tried at tick t. Hints
+## (`bs.sx`, add_split_hint) list, at the bridge's tick T, every item on the side's two outputs (out0, out1: one record
+## a pair, back first) and the item at each input's front (in0, in1). Against the hints before them, at T': exactly
+## one item on the outputs at T that was on neither at T' is a lone crossing in (T', T]. It is in out<h>: the next
+## item goes to the other output (out_turn 1 - h). It was in<k> at T': input k crossed last, the other goes first
+## (in_turn 1 - k); where it was neither front at T' (it came to the front and crossed between the two), the input is
+## not taught. Two or more new items (both inputs crossed, or one twice) teach neither. Both hold from the end of tick
+## T, so they are set at the first try after it. An item the simulation still has in front of this side has not
+## crossed here yet: the turns are then set so that it does, into that output. A packed row (`bs.sx` with out0 -1,
+## add_split_packed) lists no outputs: one front replaced by another, the other unchanged, teaches the input only.
+func _teach(sp: Splitter, side: int, t: int) -> void:
+	var hk := sp.unit * 2 + side
+	if _sxg.has(hk):
+		var g: Array = _sxg[hk]
+		if not bool(g[9]) and t > int(g[0]):
+			g[9] = true
+			_lone(hk, g)
+	if _sxq.has(hk):
+		var q: PackedInt64Array = _sxq[hk]
+		var j := 0
+		while j < q.size() and q[j] < t:
+			var nu := q[j + 1]
+			var nh := int(q[j + 2])
+			var ot := 1 - nh
+			var it := -1 if q[j + 3] < 0 else 1 - int(q[j + 3])
+			var still := _on_input(sp, side, nu)
+			if still >= 0:
+				ot = nh
+				it = still
+			_set_turns(sp, side, ot, it)
+			j += 4
+		if j >= q.size():
+			_sxq.erase(hk)
+		elif j > 0:
+			_sxq[hk] = q.slice(j)
+	if _sxp_in.has(hk):
+		var p: Array = _sxp_in[hk]
+		if t > int(p[0]):
+			_sxp_in.erase(hk)
+			var still2 := _on_input(sp, side, int(p[1]))
+			_set_turns(sp, side, -1, still2 if still2 >= 0 else 1 - int(p[2]))
+
+
+## (split_state) A finished group of hints g of side hk against the one before: its lone crossing, if it has one,
+## queued for _teach.
+func _lone(hk: int, g: Array) -> void:
+	if int(g[5]) < 0:
+		if not split_quiet:
+			return
+		var g0: PackedInt64Array = g[1]
+		var g1: PackedInt64Array = g[2]
+		if g0.size() + g1.size() == 1:
+			var nu := int(g1[0]) if g0.is_empty() else int(g0[0])
+			var nh := 1 if g0.is_empty() else 0
+			var unit := hk >> 1
+			var side := hk & 1
+			var sp: Splitter = _splitters.get(unit)
+			if sp != null:
+				var ik := _on_input(sp, side, nu)
+				if ik >= 0:
+					var q1: PackedInt64Array = _sxq.get(hk, PackedInt64Array())
+					q1.append_array(PackedInt64Array([int(g[0]), nu, nh, ik]))
+					_sxq[hk] = q1
+		return
+	var prev: Dictionary = g[6]
+	var nu := 0
+	var nh := -1
+	var nn := 0
+	for h in 2:
+		for u in (g[1 + h] as PackedInt64Array):
+			if not prev.has(u):
+				nn += 1
+				nu = u
+				nh = h
+	if nn != 1:
+		return
+	var ik := -1
+	if nu == int(g[7]) and nu != int(g[8]):
+		ik = 0
+	elif nu == int(g[8]) and nu != int(g[7]):
+		ik = 1
+	var q: PackedInt64Array = _sxq.get(hk, PackedInt64Array())
+	q.append_array(PackedInt64Array([int(g[0]), nu, nh, ik]))
+	_sxq[hk] = q
+
+
+func _set_turns(sp: Splitter, side: int, ot: int, it: int) -> void:
+	n_taught += 1
+	var ch := false
+	if ot >= 0 and sp.out_prio < 0 and sp.filter == 0:
+		ch = sp.out_turn[side] != ot
+		sp.out_turn[side] = ot
+		sp.taught[side] = 1
+	if it >= 0 and sp.in_prio < 0:
+		ch = ch or sp.in_turn[side] != it
+		sp.in_turn[side] = it
+	if ch:
+		n_taught_changed += 1
+
+
+## (split_state) The input half of splitter sp's side the simulation still has item uid in front of (-1: none).
+func _on_input(sp: Splitter, side: int, uid: int) -> int:
+	var id: int = _uid_line.get(uid, -1)
+	if id < 0 or _lines[id] == null:
+		return -1
+	var fl: int = (_lines[id] as Line).lanes[0]
+	if l_kind[fl] == SPLIT_IN and _unit(l_key[fl]) == sp.unit and l_sp1[fl] == side:
+		return l_sp0[fl]
+	return -1
+
+
+func _split_rules() -> bool:
+	return split_state or split_quiet
+
+
+func _clear_split_quiet() -> void:
+	_sq.clear()
+	_sq_chk.clear()
+	out_split_ask = PackedInt64Array()
+	if not split_state:
+		_sxg.clear()
+		_sxq.clear()
+		_sxp_in.clear()
+
+
+func _erase_splitter_side(hk: int) -> void:
+	_sq.erase(hk)
+	_sq_chk.erase(hk)
+	_sxg.erase(hk)
+	_sxq.erase(hk)
+	_sx.erase(hk)
+	_sxp.erase(hk)
+	_sxp_in.erase(hk)
+
+
+func _lane_uids(i: int) -> PackedInt64Array:
+	var out := PackedInt64Array()
+	if i < 0 or l_alive[i] == 0 or l_line[i] < 0:
+		return out
+	var L: Line = _lines[l_line[i]]
+	if L == null:
+		return out
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var pos := L.f - L.s * (tick - L.ft) if L.mode == 1 and tick > L.ft else L.f
+	for j in L.uid.size():
+		if j > 0:
+			pos += L.gap[j]
+			if L.mode == 2 and tick > L.ft and j == L.ck:
+				pos -= L.s * (tick - L.ft)
+		if pos >= hi:
+			break
+		if pos < lo and not (lo == 0 and pos < 0):
+			continue
+		out.append(L.uid[j])
+	return out
+
+
+func _sq_has_uid(xs: PackedInt64Array, u: int) -> bool:
+	return u > 0 and xs.has(u)
+
+
+func _sq_trigger_bre(sp: Splitter, side: int, now: int) -> void:
+	if sp == null:
+		return
+	var hk := sp.unit * 2 + side
+	if not _sq.has(hk):
+		return
+	var sq: Array = _sq[hk]
+	if not bool(sq[0]) or now < int(sq[4]):
+		return
+	var cand := PackedInt32Array([sp.outs[side], sp.outs[2 + side], sp.ins[side], sp.ins[2 + side]])
+	var ask_key := 0
+	for li in cand:
+		if li >= 0 and l_alive[li] == 1:
+			ask_key = l_key[li]
+			break
+	sq[0] = false
+	sq[1] = 0
+	sq[3] = -1
+	sq[4] = now + 60
+	_sq_chk.erase(hk)
+	n_sq_mismatch += 1
+	if ask_key != 0:
+		n_sq_bre += 1
+		out_split_ask.append(ask_key)
+
+
+func _sq_lane_bre(i: int, eval_t: int = -1) -> void:
+	if not split_quiet or i < 0 or (l_kind[i] != SPLIT_IN and l_kind[i] != SPLIT_OUT):
+		return
+	var sp: Splitter = _splitters.get(_unit(l_key[i]))
+	if sp == null:
+		return
+	var side := -1
+	for k in 4:
+		if sp.outs[k] == i or sp.ins[k] == i:
+			side = k % 2
+			break
+	if side < 0:
+		return
+	var hk := sp.unit * 2 + side
+	if not _sq.has(hk):
+		return
+	var sq: Array = _sq[hk]
+	if not bool(sq[0]):
+		return
+	var ev := eval_t if eval_t >= 0 else (_read_t if _read_t >= 0 else tick)
+	if ev <= int(sq[3]) or tick < int(sq[4]):
+		return
+	_sq_trigger_bre(sp, side, tick)
+
+
+func _check_sq_hints(t: int) -> void:
+	if not split_quiet or _sq_chk.is_empty():
+		return
+	var keys: Array = _sq_chk.keys()
+	keys.sort()
+	for hk_v in keys:
+		var hk := int(hk_v)
+		if not _sq_chk.has(hk):
+			continue
+		var unit := hk >> 1
+		var side := hk & 1
+		var sq: Array = _sq.get(hk, [])
+		var sp: Splitter = _splitters.get(unit)
+		if sq.is_empty() or not bool(sq[0]) or sp == null:
+			_sq_chk.erase(hk)
+			continue
+		var vec: Array = _sq_chk[hk]
+		var triggered := false
+		while not vec.is_empty() and int((vec[0] as Array)[0]) <= t:
+			var v: Array = vec.pop_front()
+			var vt := int(v[0])
+			if vt <= int(sq[3]) or t < int(sq[4]):
+				continue
+			var raw0: PackedInt64Array = v[1]
+			var raw1: PackedInt64Array = v[2]
+			var g0 := PackedInt64Array()
+			for k in range(raw0.size() - 1, -1, -1):
+				g0.append(raw0[k])
+			var g1 := PackedInt64Array()
+			for k in range(raw1.size() - 1, -1, -1):
+				g1.append(raw1[k])
+			var in0 := int(v[3])
+			var in1 := int(v[4])
+			var sim_o0 := _lane_uids(sp.outs[side])
+			var sim_o1 := _lane_uids(sp.outs[2 + side])
+			var sim_i0 := _lane_uids(sp.ins[side])
+			var sim_i1 := _lane_uids(sp.ins[2 + side])
+			var bad := false
+			if vt == t:
+				var has_pred := false
+				for u in sim_o0:
+					if u >= PRED_UID0:
+						has_pred = true
+						break
+				if not has_pred:
+					for u in sim_o1:
+						if u >= PRED_UID0:
+							has_pred = true
+							break
+				if not has_pred:
+					for u in g0:
+						if u >= PRED_UID0:
+							has_pred = true
+							break
+				if not has_pred:
+					for u in g1:
+						if u >= PRED_UID0:
+							has_pred = true
+							break
+				if not has_pred:
+					if sim_o0 != g0 or sim_o1 != g1:
+						bad = true
+				else:
+					if sim_o0.size() != g0.size() or sim_o1.size() != g1.size():
+						bad = true
+					else:
+						for k in sim_o0.size():
+							if sim_o0[k] < PRED_UID0 and g0[k] < PRED_UID0 and sim_o0[k] != g0[k]:
+								bad = true
+								break
+						if not bad:
+							for k in sim_o1.size():
+								if sim_o1[k] < PRED_UID0 and g1[k] < PRED_UID0 and sim_o1[k] != g1[k]:
+									bad = true
+									break
+				if not bad and ((in0 > 0 and (_sq_has_uid(sim_o0, in0) or _sq_has_uid(sim_o1, in0)))
+						or (in1 > 0 and (_sq_has_uid(sim_o0, in1) or _sq_has_uid(sim_o1, in1)))):
+					bad = true
+			if not bad:
+				for u in g0:
+					if _sq_has_uid(sim_i0, u) or _sq_has_uid(sim_i1, u) or _sq_has_uid(sim_o1, u):
+						bad = true
+						break
+			if not bad:
+				for u in g1:
+					if _sq_has_uid(sim_i0, u) or _sq_has_uid(sim_i1, u) or _sq_has_uid(sim_o0, u):
+						bad = true
+						break
+			if bad:
+				_sq_trigger_bre(sp, side, t)
+				triggered = true
+				break
+			n_sq_verified_ok += 1
+		if not triggered and vec.is_empty():
+			_sq_chk.erase(hk)
 
 
 ## (split_hints) What the hints queued for a splitter side at tick `t` or later say of item `uid`: 2 a hint has it
 ## at an input's front (the game hadn't let it cross by then), 0 or 1 a hint has it as that output half's last
 ## item (it crossed there), -1 nothing. An input outweighs an output: the game had it there later or at once.
+## (split_wake_held) The last tick (t or later) a queued hint has item uid at its input's front (t - 1: none).
+static func _hint_end(a: PackedInt64Array, t: int, uid: int) -> int:
+	var e := t - 1
+	for j in range(0, a.size(), SX_STRIDE):
+		if a[j] >= t and a[j] > e and (a[j + 3] == uid or a[j + 4] == uid):
+			e = a[j]
+	return e
+
+
 static func _hint_for(a: PackedInt64Array, t: int, uid: int) -> int:
 	var out := -1
 	for j in range(0, a.size(), SX_STRIDE):
@@ -4620,6 +7778,113 @@ func add_split_hint(unit: int, side: int, at_tick: int, out0: int, out1: int, in
 	if not split_hints:
 		return
 	var hk := unit * 2 + side
+	if _split_rules():
+		var g: Array = _sxg.get(hk, [])
+		if g.is_empty():
+			g = [at_tick, PackedInt64Array(), PackedInt64Array(), in0, in1, -1, {}, 0, 0, false]
+		elif at_tick > int(g[0]):
+			if not bool(g[9]):
+				_lone(hk, g)
+			var po := {}
+			for h in 2:
+				for u in (g[1 + h] as PackedInt64Array):
+					po[u] = true
+			g = [at_tick, PackedInt64Array(), PackedInt64Array(), in0, in1, g[0], po, g[3], g[4], false]
+		if at_tick == int(g[0]):
+			if out0 != 0:
+				var a0: PackedInt64Array = g[1]
+				a0.append(out0)
+				g[1] = a0
+			if out1 != 0:
+				var a1: PackedInt64Array = g[2]
+				a1.append(out1)
+				g[2] = a1
+			_sxg[hk] = g
+	if split_quiet:
+		var outp := 0
+		for line in range(1, 9):
+			var j: int = _key_idx.get(unit * 8 + line, -1)
+			if j >= 0 and l_alive[j] == 1:
+				outp = (l_extra[j] / 3) % 3
+				break
+		var can_settle := outp == 0
+		var sq: Array = _sq.get(hk, [false, 0, -1, -1, -1])
+		_sq[hk] = sq
+		if not bool(sq[0]):
+			if at_tick > int(sq[2]):
+				sq[2] = at_tick
+				sq[1] = int(sq[1]) + 1
+				n_sq_hints += 1
+			if int(sq[1]) >= 2 and can_settle:
+				sq[0] = true
+				sq[3] = at_tick
+				n_sq_settled_ev += 1
+				_sxp.erase(hk)
+				_sxp_in.erase(hk)
+				var sp: Splitter = _splitters.get(unit)
+				if sp != null:
+					for h in 2:
+						var li := sp.ins[h * 2 + side]
+						if li >= 0 and _in_holds.erase(li) and tick >= 0 and l_line[li] >= 0:
+							var L: Line = _lines[l_line[li]]
+							if L != null:
+								_wake(L)
+		elif at_tick > int(sq[3]):
+			if at_tick > tick:
+				var chk: Array = _sq_chk.get(hk, [])
+				_sq_chk[hk] = chk
+				var found: Array = []
+				for vit in chk:
+					var ve: Array = vit
+					if int(ve[0]) == at_tick:
+						found = ve
+						break
+				if found.is_empty():
+					var vo0 := PackedInt64Array()
+					if out0 != 0:
+						vo0.append(out0)
+					var vo1 := PackedInt64Array()
+					if out1 != 0:
+						vo1.append(out1)
+					var nv := [at_tick, vo0, vo1, in0, in1]
+					var ins := 0
+					while ins < chk.size() and int((chk[ins] as Array)[0]) < at_tick:
+						ins += 1
+					chk.insert(ins, nv)
+				else:
+					if out0 != 0:
+						var fa0: PackedInt64Array = found[1]
+						fa0.append(out0)
+						found[1] = fa0
+					if out1 != 0:
+						var fa1: PackedInt64Array = found[2]
+						fa1.append(out1)
+						found[2] = fa1
+					if in0 != 0:
+						found[3] = in0
+					if in1 != 0:
+						found[4] = in1
+			elif tick >= int(sq[4]):
+				var sp: Splitter = _splitters.get(unit)
+				if sp != null:
+					var sim_o0 := _lane_uids(sp.outs[side])
+					var sim_o1 := _lane_uids(sp.outs[2 + side])
+					var sim_i0 := _lane_uids(sp.ins[side])
+					var sim_i1 := _lane_uids(sp.ins[2 + side])
+					var bad := false
+					if out0 > 0 and (_sq_has_uid(sim_i0, out0) or _sq_has_uid(sim_i1, out0) or _sq_has_uid(sim_o1, out0)):
+						bad = true
+					if not bad and out1 > 0 and (_sq_has_uid(sim_i0, out1) or _sq_has_uid(sim_i1, out1) or _sq_has_uid(sim_o0, out1)):
+						bad = true
+					if not bad and at_tick == tick:
+						if ((in0 > 0 and (_sq_has_uid(sim_o0, in0) or _sq_has_uid(sim_o1, in0)))
+								or (in1 > 0 and (_sq_has_uid(sim_o0, in1) or _sq_has_uid(sim_o1, in1)))):
+							bad = true
+					if bad:
+						_sq_trigger_bre(sp, side, tick)
+					elif at_tick > int(sq[2]):
+						sq[2] = at_tick
+						n_sq_verified_ok += 1
 	var a := PackedInt64Array()
 	if _sx.has(hk):
 		a = _sx[hk]
@@ -4643,6 +7908,84 @@ func add_split_hint(unit: int, side: int, at_tick: int, out0: int, out1: int, in
 
 
 const SX_SWEEP := 600
+
+
+## (split_packed) Whether a packed row of side hk holds item uid at tick t: [the tick it is held to (SXP_OPEN: an open
+## front, till a later row; -1 not held), 1 if the side goes by fresh rows else 0].
+func _packed_for(hk: int, t: int, uid: int) -> PackedInt64Array:
+	if not _sxp.has(hk):
+		return PackedInt64Array([-1, 0])
+	var a: PackedInt64Array = _sxp[hk]
+	if a.size() < 3 or t - a[0] > SXP_TTL:
+		return PackedInt64Array([-1, 0])
+	var managed := 1 if a[1] != 0 or a[2] != 0 or a.size() > 3 else 0
+	if uid != 0 and (a[1] == uid or a[2] == uid):
+		return PackedInt64Array([SXP_OPEN, managed])
+	for j in range(3, a.size() - 1, 2):
+		if a[j] == uid and t <= a[j + 1]:
+			return PackedInt64Array([a[j + 1], managed])
+	return PackedInt64Array([-1, managed])
+
+
+## (split_packed) A packed row (`bs.sx` with out0 -1): at `at_tick` side `side`'s inputs had `in0`, `in1` at their fronts
+## (0: none); a front it names in place of another lets the old one go from `since` + 1, its input tried again then.
+func add_split_packed(unit: int, side: int, at_tick: int, since: int, in0: int, in1: int) -> void:
+	if not split_packed:
+		return
+	n_packed_rows += 1
+	var hk := unit * 2 + side
+	if split_quiet and _sq.has(hk):
+		var sq: Array = _sq[hk]
+		if bool(sq[0]) and at_tick >= int(sq[3]):
+			return
+	var a := PackedInt64Array([at_tick, 0, 0])
+	if _sxp.has(hk):
+		a = _sxp[hk]
+	if at_tick < a[0]:
+		return  # (an older row come late: its fronts are past)
+	var keep := PackedInt64Array([at_tick, a[1], a[2]])
+	for j in range(3, a.size() - 1, 2):
+		if a[j + 1] >= tick:
+			keep.append(a[j])
+			keep.append(a[j + 1])
+	a = keep
+	var sp: Splitter = _splitters.get(unit)
+	var fr := [in0, in1]
+	if _split_rules():
+		# (One front replaced, the other as it was: that input crossed last. _teach)
+		var c0 := in0 >= 0 and in0 != a[1] and a[1] != 0
+		var c1 := in1 >= 0 and in1 != a[2] and a[2] != 0
+		if c0 != c1:
+			_sxp_in[hk] = [at_tick, a[1] if c0 else a[2], 0 if c0 else 1]
+		else:
+			_sxp_in.erase(hk)
+	for h in 2:
+		var nu: int = fr[h]
+		var ou: int = a[1 + h]
+		if nu < 0 or nu == ou:
+			continue
+		if ou != 0:
+			a.append(ou)
+			a.append(since)
+		a[1 + h] = nu
+		if sp != null:
+			var l0: int = sp.ins[h * 2 + side]
+			if l0 >= 0 and l_line[l0] >= 0:
+				var L: Line = _lines[l_line[l0]]
+				var at := maxi(since + 1, tick + 1)
+				_sp_retry[l0] = at
+				if L != null and (L.due < 0 or L.due > at):
+					_set_due(L, at)
+	if a[1] == 0 and a[2] == 0 and a.size() <= 3:
+		_sxp.erase(hk)
+	else:
+		_sxp[hk] = a
+	if tick - _sxp_sweep >= SX_SWEEP:
+		_sxp_sweep = tick
+		for k2: int in _sxp.keys():
+			var b: PackedInt64Array = _sxp[k2]
+			if b.size() == 0 or tick - b[0] > SXP_TTL:
+				_sxp.erase(k2)
 
 
 ## With an output priority, may an item the priority output has no room for go into the other one
@@ -4696,6 +8039,7 @@ func _lane_has_items(x: int, t: int) -> bool:
 ## Returns its index. The line must be materialized at the current tick.
 func _insert(X: Line, pos: int, uid: int, item: int, stack: int, rv: int) -> int:
 	var n := X.uid.size()
+	X.sg = true
 	_uid_line[uid] = X.id
 	if n == 0:
 		X.uid.append(uid)
@@ -4789,6 +8133,7 @@ func _remove_at(X: Line, j: int) -> void:
 
 ## A line changed outside its step (an item put on or taken off): step it next tick, tell those behind.
 func _touched(L: Line, _t: int) -> void:
+	L.sg = true
 	L.mode = 0
 	L.ft = tick
 	_wake(L)
@@ -4834,6 +8179,12 @@ func _schedule(A: Line, t: int) -> void:
 		K = mini(K, (F - len0) / s + 1 if F >= len0 else NEVER)
 		if K == 0 and not sidesplit:
 			prof[7] += 1
+	if not gap_walk and not _drop_held.is_empty() and _drop_hold_on(A, t):
+		K = 0  # (drop_hold: a held item under GAP: stepped every tick, as the hold rule moves it)
+	# (gap_walk) A gap under GAP opens a step a tick (or its item goes back): stepped every tick while there is one.
+	var walk_busy := gap_walk and A.sg and _short_gap(A, n)
+	if walk_busy:
+		K = 0
 	if A.arr_tick == t and A.arr > 0:
 		K = 0
 	# The item in front (its promise: where it is now, how fast its back goes on).
@@ -4876,6 +8227,16 @@ func _schedule(A: Line, t: int) -> void:
 		else:
 			Ka = NEVER if v >= s else 0
 		K = mini(K, Ka)
+		if gap_walk and D0 < GAP:
+			walk_busy = true  # (its front under GAP behind the item in front: it stands or goes back till GAP)
+			K = 0
+	var sxp_u := -1
+	var sxp_active := false
+	if (split_pack_fix or walk_fix) and l_kind[l0] == SPLIT_IN and split_packed and not _sxp.is_empty() and n > 0:
+		var pf_s := _packed_for(_unit(l_key[l0]) * 2 + l_sp1[l0], t, A.uid[0])
+		sxp_u = pf_s[0]
+		sxp_active = sxp_u >= 0
+	var can_split_sleep := not walk_busy or (walk_fix and sxp_active)
 	# A lane leading out (set_wall): stepped every tick until its front stands at a wall no later one moves.
 	var wall_lane := nx < 0 and not sidesplit and _walled(l_key[l0])
 	var wall_blocked := false
@@ -4894,6 +8255,8 @@ func _schedule(A: Line, t: int) -> void:
 			blocked = wall_blocked
 		elif F == 0 and nx < 0 and not sidesplit and edge_mode == EDGE_STOP:
 			blocked = true
+		if walk_busy:
+			blocked = false
 		if blocked and not sidesplit and not (nx < 0 and edge_mode == EDGE_ORACLE and F < len0) \
 				and not (A.arr_tick == t and A.arr > 0):
 			var k := _next_loose(A, 1, n)
@@ -4909,11 +8272,28 @@ func _schedule(A: Line, t: int) -> void:
 					why_tick[8] += 1
 					A.mode = 0
 					_set_due(A, t + 1)
-		elif sidesplit and _still and F < len0 and (l_side[l0] >= 0 and _asleep(l_side[l0]) 				or l_kind[l0] == SPLIT_IN and _split_outs_asleep(l0)):
+		elif split_pack_fix and can_split_sleep and _still and F <= 0 and sxp_active:
+			_enter_mode(A, t, 0, 0)
+			_set_due(A, t + SXP_RETRY if sxp_u >= SXP_OPEN else sxp_u + 1)
+		elif can_split_sleep and sidesplit and _still and F < len0 and (l_side[l0] >= 0 and _asleep(l_side[l0]) \
+				or l_kind[l0] == SPLIT_IN and _split_outs_asleep(l0)):
 			# Waiting for room where nothing moves: asleep until the other line moves, its items' records
 			# standing (one still saying it moves would be drawn moving on while it waits).
 			_enter_mode(A, t, 0, 0)
-			A.due = -1
+			var wake_at := -1
+			if splitter_fix and l_kind[l0] == SPLIT_IN and _in_holds.has(l0):
+				wake_at = maxi(t + 1, int(_in_holds[l0]) + HOLD_TTL)
+			if split_wake_held and l_kind[l0] == SPLIT_IN and _sp_retry.has(l0):
+				# (Held by a hint or a timed wait: tried again when it ends, not when a read comes.)
+				var r := int(_sp_retry[l0])
+				if r > t:
+					wake_at = r if wake_at < 0 else mini(wake_at, r)
+				else:
+					_sp_retry.erase(l0)
+			if wake_at >= 0:
+				_set_due(A, wake_at)
+			else:
+				A.due = -1
 		else:
 			prof[5] += 1
 			# (Why it is stepped next tick: probes.)
@@ -5010,13 +8390,16 @@ func _wake_one(id: int, worse: bool, depth: int) -> void:
 
 # ---------------------------------------------------------------- records (output)
 
-func _gone(uid: int) -> void:
+func _gone(uid: int, why := 0) -> void:
 	_forget_seen(uid)
 	_num.erase(uid)
+	if verify_hand and not _hsw_prov.is_empty():
+		_hsw_prov.erase(uid)
 	if emit_changes:
 		out_gone.append(uid)
 		out_gone_tick.append(_cur_t if _in_step else tick)
 		out_gone_at.append(out_uid.size())
+		out_gone_why.append(why)
 
 
 func _emit_one(uid: int, item: int, stack: int, lane: int, pos: int, t: int, v: int, line_pos: int) -> void:
@@ -5204,6 +8587,9 @@ func _emit_head(A: Line, t: int, h: int, hp: PackedInt32Array, hm: PackedInt32Ar
 			# (As before: the step it was given, items that left not emitted.)
 			if keep[k] == 0:
 				continue
+			if hm[k] < 0:
+				_emit_left(A, k, t, hp, hn)  # (gap_walk: pushed back; standing where it went)
+				continue
 			var r := _rec_index(A, k)
 			if A.rv[r] != hm[k]:
 				var li := _lane_at(A, hp[k])
@@ -5380,6 +8766,28 @@ func debug_links() -> Dictionary:
 	return d
 
 
+## The lanes at side-loads and in front of splitters (tests/belt_sim_replay.gd --late-reads): "side" the keys of the
+## lanes that side-load and of those side-loaded onto, "split" of splitters' input lanes and the lanes leading into them.
+func debug_read_sets() -> Dictionary:
+	_relink()
+	var side := PackedInt64Array()
+	var split := PackedInt64Array()
+	var split_in := PackedInt64Array()
+	var split_lead := PackedInt64Array()
+	for i in l_key.size():
+		if l_alive[i] == 0:
+			continue
+		if l_side[i] >= 0 or not (l_sideins[i] as PackedInt32Array).is_empty():
+			side.append(l_key[i])
+		if l_kind[i] == SPLIT_IN:
+			split.append(l_key[i])
+			split_in.append(l_key[i])
+		elif l_next[i] >= 0 and l_kind[l_next[i]] == SPLIT_IN:
+			split.append(l_key[i])
+			split_lead.append(l_key[i])
+	return {"side": side, "split": split, "splitin": split_in, "splitlead": split_lead}
+
+
 ## The line holding an item, for debugging: its lanes, mode, due tick and items.
 func debug_item(uid: int) -> Dictionary:
 	var id: int = _uid_line.get(uid, -1)
@@ -5392,3 +8800,684 @@ func debug_item(uid: int) -> Dictionary:
 	return {"lanes": keys, "base": L.base, "mode": L.mode, "due": L.due, "ft": L.ft, "f": L.f,
 		"span": L.span, "gap": L.gap, "uid": L.uid, "lp": L.lp, "ck": L.ck, "ord": L.ord,
 		"pr": [L.pr_has, L.pr_pos, L.pr_t, L.pr_v], "done": L.done_tick}
+
+
+# ======================================================================== verify before apply (belt-predict P7)
+# BeltSimNative's twin (same names). The bridge's lane groups (`lg`) can cut the lines (verify_groups); its groups'
+# summaries (`gs`) are claims checked at their tick (queue kind 12): agreement stamps the group's lanes verified at that
+# tick, and a per-lane read (sl / pc / sh) of a verified lane at that tick or before that would change nothing drawn is
+# skipped; a mismatch (past VERIFY_PENDING ticks after an event) names the group for take_verify_mismatches (the
+# client asks for it whole: `gre`), and a whole group read (`gr`, queue kind 13) swaps it on one tick. All off: as before.
+
+const VERIFY_PENDING := 6
+const VERIFY_UNTOUCHED := 60
+## --belt-verify-groups: a line goes no further than the bridge's group (and its soft cuts).
+var verify_groups := false:
+	set(v):
+		if v == verify_groups:
+			return
+		verify_groups = v
+		for key in _vgrp:
+			var i: int = _key_idx.get(key, -1)
+			if i >= 0:
+				_relines[i] = true
+				_dirty_any = true
+## --belt-verify-summary: claims compared, agreeing reads skipped.
+var verify_summary := false:
+	set(v):
+		verify_summary = v
+		if not v:
+			_vtick.clear()
+			_vevent.clear()
+## --belt-verify-summary-log: the untouched-rewrite count (a scan a read).
+var verify_stats_on := false
+## --belt-verify-lane: a grouped lane's read that agrees as drawn takes only the ids (no rewrite).
+var verify_lane := false
+## --belt-verify-exact: stub for GDScript fallback (--belt-sim-native=off); C++ BeltSimNative is canonical.
+var verify_exact := false
+var exact_gre := false
+var exact_gr_served := false
+var _vuns := {}  # lane keys of unsettled groups (belt_groups.gd): their reads apply as before
+var _vagree := PackedInt64Array()
+var _vlane := {}  # (verify_stats_on) lane key -> [rewrites, untouched, agreeing, by count, by kind, by place, place sum]
+var _vgrp := {}  # lane key -> [group id, flags]
+var _vtick := {}  # lane key -> the tick its group last agreed (or was read whole)
+var _vevent := {}  # lane key -> its last put / take / build tick (while verify_summary)
+var _vmis := PackedInt64Array()
+var _vs := {}
+const V_NAMES := ["agree_light", "agree_full", "mismatch", "late", "pending", "unknown", "by_count", "by_hash", "by_pos",
+	"skip_read", "skip_old", "skip_check", "skip_hold", "group_applied", "group_lanes", "group_changed", "rw_untouched",
+	"rw_all", "read_applied", "remap", "remap_conflict", "verify_exact_ok", "verify_exact_mismatch",
+	"verify_exact_partial_fb", "verify_exact_waited", "verify_exact_released", "verify_exact_release_dropped"]
+
+
+func exact_waiting() -> int:
+	return 0
+
+
+func take_exact_gre() -> PackedInt64Array:
+	return PackedInt64Array()
+
+
+func set_lane_group(key: int, gid: int, flags: int) -> void:
+	var had: bool = _vgrp.has(key)
+	if gid == 0:
+		if not had:
+			return
+		_vgrp.erase(key)
+	else:
+		if had and int(_vgrp[key][0]) == gid and int(_vgrp[key][1]) == flags:
+			return
+		_vgrp[key] = [gid, flags]
+	if verify_groups:
+		var i: int = _key_idx.get(key, -1)
+		if i >= 0:
+			_relines[i] = true
+			_dirty_any = true
+
+
+func _vjoin(a: int, b: int) -> bool:
+	if not verify_groups or _vgrp.is_empty():
+		return true
+	var ga: Variant = _vgrp.get(l_key[a])
+	var gb: Variant = _vgrp.get(l_key[b])
+	if ga == null or gb == null:
+		return true
+	if int(ga[0]) == int(gb[0]):
+		return true
+	return (int(ga[1]) & 2) != 0 and (int(gb[1]) & 4) != 0
+
+
+func _vmark(key: int, t: int) -> void:
+	if verify_summary or verify_stats_on:
+		_vevent[key] = t
+
+
+func _vmark_line(line_id: int, t: int) -> void:
+	if not (verify_summary or verify_stats_on) or line_id < 0 or line_id >= _lines.size() or _lines[line_id] == null:
+		return
+	var L: Line = _lines[line_id]
+	for lane in L.lanes:
+		_vevent[l_key[lane]] = t
+
+
+func _vcount(name: String, n := 1) -> void:
+	_vs[name] = int(_vs.get(name, 0)) + n
+
+
+## [count, id hash, front pos along the lanes, hash of kinds and stacks, first lane's step], or [] (a lane not known).
+func _vsum(keys: PackedInt64Array, light: bool) -> PackedInt64Array:
+	var z := keys.size()
+	if z == 0:
+		return PackedInt64Array()
+	_relink()
+	var n := 0
+	var ih := 0
+	var fp := -1
+	var h := 0
+	var step := 0
+	var off := 0
+	for j in z:
+		var i: int = _key_idx.get(keys[j], -1)
+		if i < 0 or l_alive[i] == 0:
+			return PackedInt64Array()
+		if j == 0:
+			step = l_step[i]
+		if not light or j == 0 or j + 1 == z:
+			if l_line[i] < 0 or _lines[l_line[i]] == null:
+				return PackedInt64Array()
+			var L: Line = _lines[l_line[i]]
+			_materialize(L, tick)
+			var lo := l_base[i]
+			var hi := lo + l_len[i]
+			var pos := L.f
+			for q in L.uid.size():
+				if q > 0:
+					pos += L.gap[q]
+				if pos < lo:
+					continue
+				if pos >= hi:
+					break
+				var st := mini(4, L.stk[q])
+				if n == 0:
+					fp = off + pos - lo
+				n += 1
+				ih = posmod(ih * 31 + L.uid[q] * 4 + st, MOD31)
+				h = (h * 31 + L.itm[q] * 8 + st) % MOD31
+		off += l_len[i]
+	return PackedInt64Array([n, ih, fp, h, step])
+
+const MOD31 := 2147483648
+
+
+func group_summary(keys: PackedInt64Array, light: bool) -> PackedInt64Array:
+	return _vsum(keys, light)
+
+
+func _lane_draws_same(i: int, items: PackedInt64Array) -> bool:
+	return int(_lane_diff(i, items)[0]) == 0
+
+
+## How lane i differs from read `items` as drawn: [0 the same, 1 the count, 2 a kind or stack, 3 a place by more than a
+## tick's travel; the largest place difference, simulation minus game, 1/256].
+func _lane_diff(i: int, items: PackedInt64Array) -> PackedInt64Array:
+	_relink()
+	if l_line[i] < 0 or _lines[l_line[i]] == null:
+		return PackedInt64Array([1, 0])
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var tol := maxi(1, l_step[i])
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var nl := items.size() / 4
+	var pos := L.f
+	var m := 0
+	var why := 0
+	var most := 0
+	for j in L.uid.size():
+		if j > 0:
+			pos += L.gap[j]
+		if pos < lo:
+			continue
+		if pos >= hi:
+			break
+		if m >= nl:
+			return PackedInt64Array([1, most])
+		if L.itm[j] != items[m * 4 + 1] or mini(4, L.stk[j]) != mini(4, int(items[m * 4 + 3])):
+			if why == 0 or why == 3:
+				why = 2
+		var d := pos - lo - int(items[m * 4 + 2])
+		if absi(d) > absi(most):
+			most = d
+		if absi(d) > tol and why == 0:
+			why = 3
+		m += 1
+	if m != nl:
+		return PackedInt64Array([1, most])
+	return PackedInt64Array([why, most])
+
+
+func _lane_check_same(i: int, count: int, front: int, back: int) -> bool:
+	_relink()
+	if l_line[i] < 0 or _lines[l_line[i]] == null:
+		return false
+	var L: Line = _lines[l_line[i]]
+	_materialize(L, tick)
+	var tol := maxi(1, l_step[i])
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var pos := L.f
+	var n := 0
+	var f := -1
+	var b := -1
+	for j in L.uid.size():
+		if j > 0:
+			pos += L.gap[j]
+		if pos < lo:
+			continue
+		if pos >= hi:
+			break
+		if n == 0:
+			f = pos - lo
+		b = pos - lo
+		n += 1
+	if n != count:
+		return false
+	if n == 0:
+		return true
+	return absi(f - front) <= tol and absi(b - back) <= tol
+
+
+## (--belt-verify-lane) A queued per-lane read q ([tick, seq, kind, data]: sl, pc, sh) of a lane the bridge has in a
+## group (not an unsettled one), on its own tick: agreeing as drawn (count, kinds and stacks, places within one tick's
+## travel; a check: count, front, back), the lane isn't rewritten, only the game's ids taken, stamped and counted.
+func _vskip(q: Array, i: int, now: int) -> bool:
+	var data: Array = q[3]
+	var key := int(data[0])
+	if not verify_lane or i < 0 or int(q[0]) != now or not _vgrp.has(key) or _vuns.has(key):
+		return false
+	match int(q[2]):
+		0, 4:
+			var items: PackedInt64Array = data[1]
+			if int(q[2]) == 4 and items.is_empty():
+				return false
+			if _lane_draws_same(i, items):
+				_vremap(i, items)
+				_vtick[key] = int(q[0])
+				if verify_stats_on:
+					var sv: PackedInt64Array = _vlane.get(key, PackedInt64Array([0, 0, 0, 0, 0, 0, 0]))
+					sv[2] += 1
+					_vlane[key] = sv
+				_vcount("skip_read" if int(q[2]) == 0 else "skip_hold")
+				n_skipped_agreeing += 1
+				return true
+		1:
+			if _lane_check_same(i, int(data[1]), int(data[2]), int(data[3])):
+				var fu := int(data[4]) if data.size() > 4 else 0
+				var bu := int(data[5]) if data.size() > 5 else 0
+				var L: Line = _lines[l_line[i]]
+				if L != null and (fu != 0 or bu != 0):
+					var lo := l_base[i]
+					var hi := lo + l_len[i]
+					var pos := L.f
+					var first := -1
+					var last := -1
+					for j in L.uid.size():
+						if j > 0:
+							pos += L.gap[j]
+						if pos < lo:
+							continue
+						if pos >= hi:
+							break
+						if first < 0:
+							first = j
+						last = j
+					var any := false
+					if fu != 0 and first >= 0:
+						any = _vrename(L, first, fu) or any
+					if bu != 0 and last >= 0 and last != first:
+						any = _vrename(L, last, bu) or any
+					if any:
+						_touched(L, tick)
+				_vtick[key] = int(q[0])
+				_vcount("skip_check")
+				n_skipped_agreeing += 1
+				return true
+	return false
+
+
+## One item of line L takes the game's id nu in place (nothing moves); false when nu is on the belts already.
+func _vrename(L: Line, j: int, nu: int) -> bool:
+	var ou := L.uid[j]
+	if ou == nu:
+		return false
+	if _uid_line.has(nu):
+		# (The game's id is on another item: the two swap ids; their numbers stay where they are.)
+		var oid: int = _uid_line[nu]
+		var O: Line = _lines[oid] if oid >= 0 and oid < _lines.size() else null
+		var m := O.uid.find(nu) if O != null else -1
+		if m < 0 or not _uid_line.has(ou):
+			_vcount("remap_conflict")
+			return false
+		O.uid[m] = ou
+		L.uid[j] = nu
+		_uid_line[ou] = O.id
+		_uid_line[nu] = L.id
+		var ho: bool = O.holds.has(nu)
+		var hl: bool = L.holds.has(ou)
+		if ho:
+			O.holds.erase(nu)
+			O.holds[ou] = true
+		if hl:
+			L.holds.erase(ou)
+			L.holds[nu] = true
+		_swap_num(ou, nu)
+		_rec_set_one(O, m, -1)
+		_rec_set_one(L, j, -1)
+		if O != L:
+			_touched(O, tick)
+		_vcount("remap_conflict")
+		_vcount("remap")
+		return true
+	L.uid[j] = nu
+	_uid_line.erase(ou)
+	_uid_line[nu] = L.id
+	if L.holds.has(ou):
+		L.holds.erase(ou)
+		L.holds[nu] = true
+	_swap_num(ou, nu)
+	# (belt-all) An id change, not a drop: why 1, so --belt-verify-keep never draws the old id on beside the new.
+	_gone(ou, 1)
+	_rec_set_one(L, j, -1)
+	_vcount("remap")
+	return true
+
+
+func _vremap(i: int, items: PackedInt64Array) -> void:
+	if l_line[i] < 0 or _lines[l_line[i]] == null:
+		return
+	var L: Line = _lines[l_line[i]]
+	var lo := l_base[i]
+	var hi := lo + l_len[i]
+	var nl := items.size() / 4
+	var pos := L.f
+	var m := 0
+	var any := false
+	for j in L.uid.size():
+		if m >= nl:
+			break
+		if j > 0:
+			pos += L.gap[j]
+		if pos < lo:
+			continue
+		if pos >= hi:
+			break
+		any = _vrename(L, j, items[m * 4]) or any
+		m += 1
+	if any:
+		_touched(L, tick)
+
+
+func set_lanes_unsettled(keys: PackedInt64Array, on: bool) -> void:
+	for k in keys:
+		if on:
+			_vuns[k] = true
+		else:
+			_vuns.erase(k)
+
+
+## (verify_stats_on) [key, rewrites, of them untouched, taken as agreeing, differed by count, by kind, by place, place
+## difference sum, ...] for every lane counted since the last reset.
+func lane_verify_counts(reset := false) -> PackedInt64Array:
+	var out := PackedInt64Array()
+	for key in _vlane:
+		out.append(key)
+		out.append_array(_vlane[key])
+	if reset:
+		_vlane.clear()
+	return out
+
+
+func take_verify_agrees() -> PackedInt64Array:
+	var out := _vagree
+	_vagree = PackedInt64Array()
+	return out
+
+
+func add_claim(at_tick: int, gid: int, count: int, fpos: int, hash: int, keys: PackedInt64Array, _id_hash: int = -1) -> void:
+	if keys.is_empty():
+		return
+	_enqueue(at_tick, 12, [gid, count, fpos, hash, keys.duplicate()])
+
+
+func _apply_claim(q: Array, now: int) -> void:
+	var t := int(q[0])
+	if t < now:
+		_vcount("late")
+		return
+	var data: Array = q[3]
+	var count := int(data[1])
+	var light := count < 0
+	var want := -1 - count if light else count
+	var keys: PackedInt64Array = data[4]
+	var r := _vsum(keys, light)
+	if r.is_empty():
+		_vcount("unknown")
+		return
+	var tol := maxi(1, int(r[4]))
+	var fp := int(r[2])
+	var gfp := int(data[2])
+	var pos_ok := (fp < 0 and gfp < 0) or (fp >= 0 and gfp >= 0 and absi(fp - gfp) <= tol)
+	if int(r[0]) == want and int(r[3]) == int(data[3]) and pos_ok:
+		for key in keys:
+			_vtick[key] = t
+		_vcount("agree_light" if light else "agree_full")
+		if _vagree.size() < 65536:
+			_vagree.append(int(data[0]))
+		return
+	var pending := false
+	for key in keys:
+		_vtick.erase(key)
+		if int(_vevent.get(key, -(1 << 40))) >= t - VERIFY_PENDING:
+			pending = true
+	if pending:
+		_vcount("pending")
+		return
+	_vcount("mismatch")
+	_vcount("by_count" if int(r[0]) != want else ("by_hash" if int(r[3]) != int(data[3]) else "by_pos"))
+	_vmis.append(int(data[0]))
+
+
+func take_verify_mismatches() -> PackedInt64Array:
+	var out := _vmis
+	_vmis = PackedInt64Array()
+	return out
+
+
+## (tests) The lane keys of the line holding lane `key`, front first ([] when none).
+func line_lanes(key: int) -> PackedInt64Array:
+	var out := PackedInt64Array()
+	_relink()
+	var i: int = _key_idx.get(key, -1)
+	if i < 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+		return out
+	var L: Line = _lines[l_line[i]]
+	for lane in L.lanes:
+		out.append(l_key[lane])
+	return out
+
+
+func verified_at(key: int) -> int:
+	return int(_vtick.get(key, -1))
+
+
+func load_group(at_tick: int, gid: int, lanes: PackedInt64Array) -> void:
+	_enqueue(at_tick, 13, [gid, lanes.duplicate()])
+
+
+## A whole group read (kind 13): [key, n, (uid, item, pos, stack) x n] a lane, all read on its tick (BeltSimNative's
+## _apply_group).
+func _apply_group(q: Array, now: int) -> void:
+	_relink()
+	if _fresh_tick != tick:
+		_fresh.clear()
+		_fresh_tick = tick
+	var data: Array = q[3]
+	var a: PackedInt64Array = data[1]
+	var lanes: Array = []  # [key, lane index, at, n]
+	var x := 0
+	while x + 2 <= a.size():
+		var n := int(a[x + 1])
+		if n < 0 or x + 2 + n * 4 > a.size():
+			break
+		lanes.append([int(a[x]), int(_key_idx.get(int(a[x]), -1)), x + 2, n])
+		x += 2 + n * 4
+	var read_uids := {}
+	var line_order: Array = []
+	var by_line := {}
+	for g in lanes.size():
+		var e: Array = lanes[g]
+		for k in int(e[3]):
+			read_uids[a[int(e[2]) + k * 4]] = true
+		var i := int(e[1])
+		if i < 0 or l_alive[i] == 0 or l_line[i] < 0 or _lines[l_line[i]] == null:
+			continue
+		var id := l_line[i]
+		if not by_line.has(id):
+			line_order.append(id)
+			by_line[id] = []
+		by_line[id].append(g)
+	for u in read_uids:
+		var lid: int = _uid_line.get(u, -1)
+		if lid < 0 or by_line.has(lid):
+			continue
+		if lid < _lines.size() and _lines[lid] != null:
+			var O: Line = _lines[lid]
+			_materialize(O, tick)
+			var m := O.uid.find(u)
+			if m >= 0:
+				_remove_at(O, m)
+				O.holds.erase(u)
+				_touched(O, tick)
+		_uid_line.erase(u)
+	var aged := now - int(q[0]) if now > int(q[0]) else 0
+	for id: int in line_order:
+		var L: Line = _lines[id]
+		_materialize(L, tick)
+		var gl: Array = by_line[id]
+		var rw_before: Array = []
+		if verify_stats_on or rw_count_on:
+			for r in gl.size():
+				rw_before.append(_lane_items(int(lanes[gl[r]][1])))
+		var ranges: Array = []
+		for g: int in gl:
+			var i := int(lanes[g][1])
+			ranges.append(Vector2i(l_base[i], l_base[i] + l_len[i]))
+		var U := PackedInt64Array()
+		var I := PackedInt32Array()
+		var S := PackedInt32Array()
+		var Q := PackedInt32Array()
+		var V := PackedInt32Array()
+		var dropped := PackedInt64Array()
+		var old_u := PackedInt64Array()
+		var old_q := PackedInt64Array()
+		var n := L.uid.size()
+		var RV := PackedInt32Array()
+		RV.resize(n)
+		RV.fill(-1)
+		for r in L.rs.size():
+			var en: int = L.rs[r + 1] if r + 1 < L.rs.size() else n
+			for j in range(L.rs[r], en):
+				RV[j] = L.rv[r]
+		var walk_g := gap_walk and walk_age and walk_fix
+		var cur_at := {}
+		var pos := L.f
+		for j in n:
+			if j > 0:
+				pos += L.gap[j]
+			var u := L.uid[j]
+			if walk_g and aged > 0 and L.mode == 0 and L.pr_v > 0:
+				cur_at[u] = pos
+			var inside := false
+			for rg: Vector2i in ranges:
+				if pos >= rg.x and pos < rg.y:
+					inside = true
+					break
+			if inside:
+				old_u.append(u)
+				old_q.append(pos)
+				if not read_uids.has(u):
+					dropped.append(u)
+				continue
+			if read_uids.has(u):
+				continue
+			U.append(u)
+			I.append(L.itm[j])
+			S.append(L.stk[j])
+			Q.append(pos)
+			V.append(RV[j])
+		var rq: Array = []
+		for g: int in gl:
+			var e: Array = lanes[g]
+			for k in int(e[3]):
+				rq.append([l_base[int(e[1])] + int(a[int(e[2]) + k * 4 + 2]), int(e[2]) + k * 4])
+		rq.sort_custom(func(p: Array, r: Array) -> bool: return p[0] < r[0] or p[0] == r[0] and p[1] < r[1])
+		var floor_q := 0
+		var mode2_ok := walk_g and aged > 0 and L.mode == 2 and L.ck > 0 and L.ck < L.uid.size()
+		var wall_q := 0
+		if mode2_ok:
+			var stand_back := L.f
+			for j in range(1, L.ck):
+				stand_back += L.gap[j]
+			wall_q = maxi(stand_back + GAP, 0)
+			floor_q = wall_q
+		var pr1 := 0
+		var pn1 := 0
+		var first_q := true
+		var new_u := PackedInt64Array()
+		var new_q := PackedInt64Array()
+		for p: Array in rq:
+			var r1 := int(p[0])
+			var qq := r1
+			var at := int(p[1])
+			if not walk_g:
+				if aged > 0 and L.mode == 1:
+					qq = maxi(qq - aged * L.s, floor_q)
+				floor_q = qq + GAP
+			elif aged > 0:
+				if L.mode == 1:
+					var fq := floor_q
+					if not first_q and r1 - pr1 < GAP:
+						fq = pn1 + mini(GAP, r1 - pr1 + maxi(pr1 - pn1, 0))
+					qq = maxi(r1 - aged * L.s, fq)
+					floor_q = qq + GAP
+					pr1 = r1
+					pn1 = qq
+					first_q = false
+				elif mode2_ok:
+					if r1 >= wall_q:
+						var fq := floor_q
+						if not first_q and r1 - pr1 < GAP:
+							fq = maxi(wall_q, pn1 + mini(GAP, r1 - pr1 + maxi(pr1 - pn1, 0)))
+						qq = maxi(r1 - aged * L.s, fq)
+						floor_q = maxi(floor_q, qq + GAP)
+						pr1 = r1
+						pn1 = qq
+						first_q = false
+				elif L.mode == 0 and L.pr_v > 0:
+					qq = maxi(r1 - aged * L.s, 0)
+					if cur_at.has(a[at]):
+						qq = mini(maxi(int(cur_at[a[at]]), qq), r1)
+					if not first_q:
+						var fq := floor_q if r1 - pr1 >= GAP else (pn1 + mini(GAP, r1 - pr1 + maxi(pr1 - pn1, 0)))
+						qq = maxi(qq, fq)
+					floor_q = qq + GAP
+					pr1 = r1
+					pn1 = qq
+					first_q = false
+			U.append(a[at])
+			I.append(int(a[at + 1]))
+			S.append(int(a[at + 3]))
+			Q.append(qq)
+			V.append(-1)
+			_fresh[a[at]] = true
+			new_u.append(a[at])
+			new_q.append(qq)
+		var crowded := _space_out(U, I, S, Q, V, -1, [])
+		_rebuild(L, U, I, S, Q, V)
+		for u in new_u:
+			_uid_line[u] = L.id
+			L.holds.erase(u)
+		for u in dropped:
+			_uid_line.erase(u)
+			_gone(u)
+			L.holds.erase(u)
+		for u in crowded:
+			_uid_line.erase(u)
+			_gone(u)
+			L.holds.erase(u)
+		_touched(L, tick)
+		if not rw_before.is_empty():
+			_relink()
+			for r in gl.size():
+				var gk := int(lanes[gl[r]][0])
+				var gj: int = _key_idx.get(gk, -1)
+				if _lane_items(gj) == rw_before[r]:
+					n_rewrites_same += 1
+				else:
+					n_rewrites += 1
+		if old_u != new_u or old_q != new_q:
+			_vcount("group_changed")
+	for e: Array in lanes:
+		_vtick[int(e[0])] = int(q[0])
+		var i := int(e[1])
+		if i >= 0 and int(q[0]) > l_read[i]:
+			l_read[i] = int(q[0])
+	_vcount("group_applied")
+	_vcount("group_lanes", lanes.size())
+
+
+func verify_stats(reset := false) -> Dictionary:
+	var d := {}
+	for k: String in V_NAMES:
+		d[k] = int(_vs.get(k, 0))
+	if reset:
+		_vs.clear()
+	d["verified_lanes"] = _vtick.size()
+	d["grouped_lanes"] = _vgrp.size()
+	d["n_reads_applied"] = n_reads_applied
+	d["n_rewrites"] = n_rewrites
+	d["n_rewrites_same"] = n_rewrites_same
+	d["n_skipped_agreeing"] = n_skipped_agreeing
+	var sq_settled_sides := 0
+	for sq_v in _sq.values():
+		var sq: Array = sq_v
+		if bool(sq[0]):
+			sq_settled_sides += 1
+	d["sq_hints"] = n_sq_hints
+	d["sq_settled_ev"] = n_sq_settled_ev
+	d["sq_settled_sides"] = sq_settled_sides
+	d["sq_verified_ok"] = n_sq_verified_ok
+	d["sq_mismatch"] = n_sq_mismatch
+	d["sq_bre"] = n_sq_bre
+	return d

@@ -6,6 +6,7 @@ extends RefCounted
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## Technology effects whose value is a count, not a percentage ("Bulk inserter capacity: +1").
 const EFFECT_COUNTS := ["bulk-inserter-capacity-bonus", "inserter-stack-size-bonus", "worker-robot-storage",
@@ -19,6 +20,13 @@ const EFFECT_WORDS := {"unlock-circuit-network": "Unlocks circuit network.",
 	"cliff-deconstruction-enabled": "Allows the deconstruction planner, rail planner and forced building mode to mark cliffs for deconstruction.",
 	"mining-with-fluid": "Allows the usage of fluid in mining drills.", "vehicle-logistics": "Unlocks vehicle logistics."}
 const STAT := Color(0.85, 0.85, 0.85)
+## Entity types whose tooltips list health and resistances when a page has no `hres` (the bridge's
+## pedia.lua MILITARY_TYPES, the same list): Factorio shows them where the prototype's hide_resistances
+## is false, as the base game's walls, gates and turrets have it.
+const MILITARY_TYPES := {"wall": true, "gate": true, "ammo-turret": true, "electric-turret": true, "fluid-turret": true,
+	"artillery-turret": true, "turret": true, "car": true, "spider-vehicle": true, "character": true}
+## `--recipe-tooltip=full`: items' tooltips list every entity's health and resistances, as before.
+static var tooltip_full := Switches.has("--recipe-tooltip=full")
 const ROBOT_EFFECTS := {"speed": "Speed", "productivity": "Productivity", "consumption": "Energy consumption",
 	"pollution": "Pollution", "quality": "Quality"}
 ## LuaSpaceLocationPrototype surface properties: name, unit, scale.
@@ -107,8 +115,19 @@ static func display_name(kind: String, name: String) -> String:
 	return Kit.pretty(name)
 
 
-## An entity's stats (d: a page's data, or an item page's "entity"), Factorio's order.
-static func entity_lines(d: Dictionary) -> Array:
+## Whether an item's tooltip lists its entity's health and resistances (d: the entity's page data).
+static func tooltip_health(d: Dictionary) -> bool:
+	if tooltip_full:
+		return true
+	if d.has("hres"):
+		return int(d["hres"]) == 1
+	return MILITARY_TYPES.has(str(d.get("type", "")))
+
+
+## An entity's stats (d: a page's data, or an item page's "entity"), Factorio's order. `tooltip`: for
+## an item's tooltip, where Factorio leaves out health and resistances but for military buildings.
+static func entity_lines(d: Dictionary, tooltip := false) -> Array:
+	var health := not tooltip or tooltip_health(d)
 	var lines: Array = []
 	if d.has("craft"):
 		lines.append(["Crafting speed: %s" % num(float(d["craft"]))])
@@ -142,9 +161,9 @@ static func entity_lines(d: Dictionary) -> Array:
 		for f in d["fuels"]:
 			names.append(Kit.pretty(str(f)) + " fuel")
 		lines.append(["Fuel: %s" % ", ".join(names)])
-	if d.has("hp"):
+	if d.has("hp") and health:
 		lines.append(["Health: %s" % num(float(d["hp"]))])
-	for r in d.get("res", []):
+	for r in (d.get("res", []) if health else []):
 		if r is Array and r.size() >= 3:
 			lines.append(["  %s: %s/%s%%" % [Kit.pretty(str(r[0])), num(float(r[1])), num(float(r[2]))], "", STAT])
 	if d.has("range"):
@@ -167,7 +186,8 @@ static func entity_lines(d: Dictionary) -> Array:
 
 
 ## An item's own stats (stack size, fuel, weight, spoiling, module effects), then its entity's.
-static func item_lines(d: Dictionary) -> Array:
+## `tooltip`: for its tooltip (entity_lines).
+static func item_lines(d: Dictionary, tooltip := false) -> Array:
 	var lines: Array = []
 	if d.has("fuel"):
 		lines.append(["Fuel value: %s" % joules(float(d["fuel"]))])
@@ -210,7 +230,7 @@ static func item_lines(d: Dictionary) -> Array:
 		if r is Array and r.size() >= 3:
 			lines.append(["  %s: %s/%s%%" % [Kit.pretty(str(r[0])), num(float(r[1])), num(float(r[2]))], "", STAT])
 	if d.get("entity") is Dictionary:
-		lines.append_array(entity_lines(d["entity"]))
+		lines.append_array(entity_lines(d["entity"], tooltip))
 	return lines
 
 

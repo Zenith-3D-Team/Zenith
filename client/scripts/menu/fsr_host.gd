@@ -49,11 +49,11 @@ static func use(root: Viewport, value: String, scale: float, sharpness: float) -
 	return host._use(root, value, scale, sharpness)
 
 
-## Stops AMD FSR on root (the caller sets the next scaling mode).
-static func stop(root: Viewport) -> void:
+## Stops AMD FSR on root, the viewport left in `next_mode` (the caller then sets the one it wants).
+static func stop(root: Viewport, next_mode := Viewport.SCALING_3D_MODE_BILINEAR) -> void:
 	var host = _host(root, false)
 	if host != null:
-		host._stop()
+		host._stop(next_mode)
 
 
 ## Whether AMD FSR draws root now.
@@ -94,6 +94,10 @@ func _use(vp: Viewport, value: String, scale: float, sharpness: float) -> bool:
 	upscaler.call("set_sharpness", clampf(sharpness, 0.0, 1.0))
 	upscaler.call("set_driver_version", Switches.on("--fsr-driver-version", false))
 	upscaler.call("set_debug_checking", Switches.has("--fsr-debug"))
+	upscaler.call("set_auto_exposure", Switches.on("--fsr-auto-exposure", true))
+	upscaler.call("set_reactive_max", float(Switches.value("--fsr-reactive-max")) if Switches.value("--fsr-reactive-max") != "" else 0.5)
+	upscaler.call("set_reactive", Switches.on("--fsr-reactive", true))
+	upscaler.call("set_experiment", int(Switches.value("--fsr-exp")) if Switches.value("--fsr-exp") != "" else 0)
 	upscaler.call("set_barrier_mode", 1 if Switches.value("--fsr-barriers") == "direct" else 0)
 	upscaler.call("set_fill_motion_vectors", Switches.value("--upscaler-mv") != "raw")
 	if not bool(upscaler.call("is_attached")):
@@ -102,14 +106,20 @@ func _use(vp: Viewport, value: String, scale: float, sharpness: float) -> bool:
 			return false
 		_frames = 0
 		print("Upscaling: AMD FSR %s through the engine hook (AMD's runtime from %s)" % [version, Upscalers.amd_dir()])
+		print("Upscaling: AMD FSR settings: auto exposure %s, reactive mask %s, motion vectors %s, barriers %s, --fsr-exp %s" % [Switches.on("--fsr-auto-exposure", true), Switches.on("--fsr-reactive", true), "raw" if Switches.value("--upscaler-mv") == "raw" else "filled", "direct" if Switches.value("--fsr-barriers") == "direct" else "bridge", Switches.value("--fsr-exp") if Switches.value("--fsr-exp") != "" else "0"])
 	upscaler.call("set_render_scale", scale)
 	_vp = vp
 	set_process(true)
 	return true
 
 
-func _stop() -> void:
+## Leaves the custom mode first (for `next_mode`, Bilinear when that is the custom one again), then detaches: the
+## viewport's upscaler cleared while it is still in the custom mode had Godot ask the cleared one for its jitter
+## phase count ("Parameter "viewport_upscaler" is null" at each stop).
+func _stop(next_mode := Viewport.SCALING_3D_MODE_BILINEAR) -> void:
 	if upscaler != null and bool(upscaler.call("is_attached")):
+		if _vp != null and is_instance_valid(_vp) and int(_vp.scaling_3d_mode) == SCALING_3D_MODE_CUSTOM:
+			_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR if int(next_mode) == SCALING_3D_MODE_CUSTOM else next_mode
 		upscaler.call("detach")
 	set_process(false)
 

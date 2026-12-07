@@ -335,12 +335,88 @@ Dictionary read_bs(const Buf &b, int flags, int64_t start, int64_t end, int vers
 	}
 	if (text_end != end) {
 		Block sx = block_at(b, text_end, end);
-		if (!sx.ok || sx.next != end || sx.count % SX_STRIDE != 0) {
+		// (Wire version 6: a part with lane groups has sx's block (maybe empty), then lg's, [gid, flags, n, key x n].)
+		if (!sx.ok || (sx.next != end && version < 6) || sx.count % SX_STRIDE != 0) {
 			return none;
 		}
 		if (sx.count > 0) {
 			block_wide(b, sx, flat);
 			msg["sx"] = to_packed64(flat);
+		}
+		if (sx.next != end) {
+			Block lg = block_at(b, sx.next, end);
+			// (Wire version 7: a part with the sources' schedule has lg's block (maybe empty), then ss's, sv's and sb's.)
+			if (!lg.ok || (lg.next != end && version < 7)) {
+				return none;
+			}
+			if (lg.count > 0) {
+				block_wide(b, lg, flat);
+				int64_t at = 0, size = (int64_t)flat.size();
+				while (at < size) {
+					if (at + 3 > size || flat[at + 2] < 1 || at + 3 + flat[at + 2] > size) {
+						return none;
+					}
+					at += 3 + flat[at + 2];
+				}
+				msg["lg"] = to_packed64(flat);
+			}
+			if (lg.next != end) {
+				static const char *SCHED_FIELDS[3] = { "ss", "sv", "sb" };
+				static const int64_t SCHED_STRIDE[3] = { 11, 12, 2 };
+				int64_t at = lg.next;
+				for (int f = 0; f < 3; f++) {
+					Block k = block_at(b, at, end);
+					if (!k.ok || k.count % SCHED_STRIDE[f] != 0) {
+						return none;
+					}
+					at = k.next;
+					if (k.count > 0) {
+						block_wide(b, k, flat);
+						msg[SCHED_FIELDS[f]] = to_packed64(flat);
+					}
+				}
+				// (Wire version 8: a part with lane groups' summaries has gs's block after sb's, 6 numbers a record.)
+				if (at != end && version >= 8) {
+					Block k = block_at(b, at, end);
+					if (!k.ok || k.count % 6 != 0) {
+						return none;
+					}
+					at = k.next;
+					if (k.count > 0) {
+						block_wide(b, k, flat);
+						msg["gs"] = to_packed64(flat);
+					}
+				}
+				// (Wire version 8: a part with whole group reads has gs's block (maybe empty), then gr's: [gid, tick,
+				// lanes, seq, key, n, (uid, item, pos, stack) x n] a lane.)
+				if (at != end && version >= 8) {
+					Block k = block_at(b, at, end);
+					if (!k.ok) {
+						return none;
+					}
+					at = k.next;
+					if (k.count > 0) {
+						block_wide(b, k, flat);
+						size_t i = 0;
+						while (i < flat.size()) {
+							if (i + 6 > flat.size()) {
+								return none;
+							}
+							int64_t lanes = flat[i + 2];
+							int64_t seq = flat[i + 3];
+							int64_t n = flat[i + 5];
+							if (lanes < 1 || seq < 0 || seq >= lanes || n < 0 || (int64_t)(flat.size() - i - 6) < n * 4) {
+								return none;
+							}
+							i += 6 + (size_t)n * 4;
+						}
+						msg["gr"] = to_packed64(flat);
+					}
+				}
+				if (at != end) {
+					return none;
+				}
+			}
 		}
 	}
 	if (n > 0 || uids.count > 0) {

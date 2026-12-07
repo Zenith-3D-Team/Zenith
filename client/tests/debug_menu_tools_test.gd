@@ -271,6 +271,7 @@ func _run() -> void:
 	await get_tree().process_frame
 
 	await _test_tabs_and_controls(dm)
+	_test_belt_verification_section(dm)
 	await _test_dev_tools_gating(dm, main, vp)
 	await _test_render_tab_and_reset(dm, main, vp)
 	await _test_item_lod_override_and_shadows(vp, cam)
@@ -309,6 +310,45 @@ func _run() -> void:
 	print("debug_menu_tools_test: %s" % ("PASS" if fails == 0 else "%d FAILED" % fails))
 	TestEnv.clean()
 	get_tree().quit(1 if fails > 0 else 0)
+
+
+## (belt-all) The Simulation page's Belt verification section: a box for every live switch of every belt branch
+## (BeltItems.LIVE_VERIFY, no duplicate ids) and for the bridge's own (DebugMenu.BS_VERIFY); each box toggled on and
+## off runs its handler (live switches through set_sim_switch, the bridge's through send_bridge_cmd: no game here,
+## refused) and leaves the switch as it was.
+func _test_belt_verification_section(dm: Control) -> void:
+	var ids: Array = []
+	for l: Array in BeltItems.LIVE_VERIFY:
+		ids.append(str(l[0]))
+	var dup: Array = []
+	for id: String in ids:
+		if ids.count(id) > 1 and not dup.has(id):
+			dup.append(id)
+	check(dup.is_empty(), "Belt verification: no id twice (%s)" % [dup])
+	for id: String in ["verify_ease", "verify_keep", "summary", "summary_log", "groups", "lane", "atomic", "predict", "mach", "loader",
+			"gap_walk", "side_rule", "side_limit", "split_state"]:
+		check(ids.has(id), "Belt verification lists %s" % id)
+	var n := 0
+	for id: String in ids:
+		var box := dm.find_child("Sim_" + id, true, false) as BaseButton
+		check(box != null, "Belt verification box Sim_%s" % id)
+		if box == null:
+			continue
+		var was := BeltItems.live_on(id)
+		box.button_pressed = not was
+		check(BeltItems.live_on(id) == (not was), "Sim_%s toggled waits for the next job" % id)
+		box.button_pressed = was
+		check(BeltItems.live_on(id) == was, "Sim_%s back" % id)
+		n += 1
+	for l: Array in DebugMenu.BS_VERIFY:
+		var bb := dm.find_child("Sim_bs_" + str(l[0]), true, false) as BaseButton
+		check(bb != null, "Belt verification bridge box Sim_bs_%s" % str(l[0]))
+		if bb != null:
+			bb.button_pressed = true
+			bb.button_pressed = false
+			n += 1
+	check(dm.find_child("Sim_grp_sum", true, false) != null, "Belt verification: the Bridge summaries box")
+	print("debug_menu_tools_test: belt verification boxes toggled %d" % n)
 
 
 func _test_tabs_and_controls(dm: Control) -> void:

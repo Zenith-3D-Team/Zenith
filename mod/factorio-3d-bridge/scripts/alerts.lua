@@ -277,9 +277,15 @@ end
 -- A drill with nothing left to mine is Factorio's resources-depleted icon (J27): no alert in its bar, an icon
 -- over the drill.
 local STATUS_KINDS = { no_power = "no_power", not_plugged_in_electric_network = "unplugged", no_fuel = "no_fuel",
-  full_output = "output_full", full_burnt_result_output = "output_full", no_minable_resources = "depleted" }
+  full_output = "output_full", full_burnt_result_output = "output_full", no_minable_resources = "depleted",
+  out_of_logistic_network = "no_network" }
 local PASS_KINDS = { "no_ammo", "unplugged", "no_fuel", "output_full", "launch", "collector",
-  "no_material", "no_robots", "depleted", "pipeline" }
+  "no_material", "no_robots", "depleted", "pipeline", "no_network" }
+-- Factorio's "no network" icon (its prototypes' render_not_in_network_icon, too-far-from-roboport-icon.png, on by
+-- default): over a logistic chest, infinity chest or rocket silo whose status is out_of_logistic_network, as the
+-- player's Interface setting "Show missing logistic network icon" asks (the client's to show). `net_icons`
+-- (perf.lua) off: those chests aren't read and none is listed, as before.
+local NET_ICON_TYPES = { "logistic-container", "infinity-container" }
 -- A pipe-type entity's share of the pass's per-tick budget (a base has many, and most need one status read).
 local PIPE_COST = 0.25
 
@@ -368,6 +374,8 @@ local function check_entity(e, found)
   local kind = name and STATUS_KINDS[name]
   if kind == "no_power" then
     kind = not e.electric_network_id and "unplugged" or nil
+  elseif kind == "no_network" and not perf.on("net_icons") then
+    kind = nil
   end
   if e.type == "rocket-silo" and (name == "waiting_for_space_in_destination" or name == "not_connected_to_hub_or_pad") then
     kind = "launch"
@@ -805,6 +813,11 @@ local function start_pass()
     found[k] = {}
   end
   local pass_types = types(PASS_TYPES)
+  if perf.on("net_icons") then
+    for _, t in ipairs(types(NET_ICON_TYPES)) do
+      pass_types[#pass_types + 1] = t
+    end
+  end
   if perf.on("pipe_alerts") then
     for _, t in ipairs(pipelines.types()) do
       pass_types[#pass_types + 1] = t
@@ -1042,9 +1055,19 @@ local function step_train_scan(t)
   if not job or train_scan_at == t then
     return
   end
+  local cap = TRAINS_PER_TICK
+  local acct = perf.on("budget_account")
+  if acct then
+    local left = budget.left()
+    if left <= 0 then
+      M.counts.budget_yields = M.counts.budget_yields + 1
+      return
+    end
+    cap = math.min(TRAINS_PER_TICK, math.max(1, math.floor(left)))
+  end
   train_scan_at = t
   local list, i = job.list, job.i
-  local last = math.min(#list, i + TRAINS_PER_TICK - 1)
+  local last = math.min(#list, i + cap - 1)
   while i <= last do
     local train = list[i]
     if train.valid then
@@ -1239,7 +1262,7 @@ local SCANS_NOW = { scan_repair, scan_trains_all, scan_platforms, scan_logistics
 -- The order of Factorio's alert bar, then the machine warnings.
 local ORDER = { "destroyed", "attack", "fire", "no_ammo", "no_material", "no_robots", "no_repair", "no_storage",
   "train_fuel", "train_path", "platform_path", "platform_storage", "collector", "no_roboport_storage", "launch",
-  "pipeline", "unplugged", "no_fuel", "output_full", "depleted" }
+  "pipeline", "unplugged", "no_fuel", "output_full", "depleted", "no_network" }
 
 local function from_events(al, kind)
   local list = {}
@@ -1567,7 +1590,8 @@ function M.tick()
   -- Its own phase: the bridge's periodic jobs all fell on the same tick once a second (budget.lua);
   -- sooner when the warned machines round the focus changed.
   local s = storage.f3d
-  if (t + 29) % SEND_INTERVAL == 0 or (s.al_dirty and t - (s.al_sent_at or -CHANGE_GAP) >= CHANGE_GAP) then
+  local send_every = (perf.on("budget_account") and rate.level() >= 2) and (SEND_INTERVAL * rate.factor("al")) or SEND_INTERVAL
+  if (t + 29) % send_every == 0 or (s.al_dirty and t - (s.al_sent_at or -CHANGE_GAP) >= CHANGE_GAP) then
     s.al_dirty = nil
     s.al_sent_at = t
     local tp = profile.start()
@@ -1599,7 +1623,9 @@ function M.reset()
   scans = {}
   inv_cache = {}
   train_scan = nil
+  train_scan_at = -1
   pass = nil
+  stepped_at = -1
   next_pass = 0
   empty = {}
   local s = storage.f3d

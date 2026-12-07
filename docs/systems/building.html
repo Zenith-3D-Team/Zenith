@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Building and editing</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=5; summary=How a click becomes a build: the puppet character, predicted ghosts, drag placement, blueprints, undo and refusals.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
+.controls button,.controls select{min-height:34px}.controls input[type=range]{min-width:150px;min-height:28px}.controls label{display:inline-flex;gap:6px;align-items:center}svg .t2{fill:var(--muted)}svg .ok{fill:var(--ok)}svg .warn{fill:var(--warn)}svg .ac{fill:var(--accent)}svg .a2{fill:var(--accent2)}.log{font:12px ui-monospace,Consolas,monospace;background:var(--code);padding:6px 8px;border-radius:6px;min-height:3.2em;white-space:pre-wrap;overflow-wrap:anywhere}.legend span{display:inline-block;margin-right:10px;font-size:13px}.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
+.fig svg{min-width:640px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Building and editing</h1>
+<p class="lead">How a click in the 3D world becomes a belt, a wall or a pasted blueprint in Factorio, and why you see it before Factorio has confirmed it.</p>
+
+<h2>What it does and why</h2>
+<p>Factorio does all the real building; Zenith never changes the world itself. The client works out what you mean (which tile, which way it faces, whether it is a ghost), sends one small <code>build</code> message per footprint, and the bridge mod's <em>puppet</em> (the character it owns when no Factorio player is attached) places it with Factorio's own API. A <em>ghost</em> is Factorio's see-through order to build something later; a <em>preview</em> is the same picture following your cursor before you click.</p>
+<p>Waiting for the game's answer would feel slow, so the client draws a prediction at once (the "latency layer", after FFF #83, in <code>predicted.gd</code>). When the game's real entity arrives as an <code>add</code> message the prediction goes; if the game refuses, the prediction is removed and a refusal sound plays.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg viewBox="0 0 920 270" role="img" aria-label="From click to built entity">
+<rect class="box" x="10" y="20" width="190" height="80" rx="6"/><text x="20" y="42">Your input</text><text x="20" y="60">player_input.gd</text><text x="20" y="76">drag_build.gd, cursor_overlay.gd</text>
+<rect class="box" x="250" y="20" width="200" height="80" rx="6"/><text x="260" y="42">predicted.gd</text><text x="260" y="60">draws the model at once</text><text x="260" y="76">(only if in reach, not blocked)</text>
+<rect class="box" x="250" y="150" width="200" height="80" rx="6"/><text x="260" y="172">Bridge.send {t: build}</text><text x="260" y="190">item, x, y (1/256 tile), d,</text><text x="260" y="206">ghost?, m?, q?, sf?, hs?</text>
+<rect class="box" x="500" y="150" width="200" height="80" rx="6"/><text x="510" y="172">building.lua / puppet.lua</text><text x="510" y="190">upd, fast replace or</text><text x="510" y="206">can_place_entity + create</text>
+<rect class="box" x="720" y="150" width="190" height="80" rx="6"/><text x="730" y="172">Factorio 2.1</text><text x="730" y="190">places it, raises events</text><text x="730" y="206">history.lua keeps undo</text>
+<rect class="box" x="720" y="20" width="190" height="80" rx="6"/><text x="730" y="42">add / upd / del / msg</text><text x="730" y="60">back to the client;</text><text x="730" y="76">world.gd draws the real one</text>
+<path class="a" d="M200 60H250M105 100V190H250M450 190H500M700 190H720M815 150V100M720 60H700"/>
+<text x="468" y="52" class="t2">replaced by the real entity,</text><text x="468" y="68" class="t2">or dropped if refused</text>
+</svg><figcaption>The prediction (top) and the real request (bottom) start together; the game's answer replaces the prediction.</figcaption></figure>
+
+<h2>Try it: step through one drag-build</h2>
+<p>A 24-tile line of belt, built by dragging with the left button. Each <b>Frame</b> button press is one client frame: the drag may step at most 4 tiles a frame (<code>MAX_STEPS_PER_FRAME</code> in <code>drag_build.gd</code>), each step sends a <code>build</code>, and the game's answer comes the frame after (the real delay is one game tick; the one-frame gap here is an illustration). The character reaches 10 tiles (<code>BUILD_REACH</code>, <code>player_input.gd</code>); beyond that the preview is red and the bridge refuses ("Out of reach", <code>building.lua</code>; its own check is the build distance plus 1.5 tiles, so the graphic's cut at exactly 10 is a simplification). With no items left the drag stops on the client with "You have no ..." and a refusal sound (<code>_send_at</code>).</p>
+<figure class="fig">
+<canvas id="cv" width="760" height="190"></canvas>
+<div class="controls">
+<button id="step">Frame</button><button id="auto">Auto</button><button id="reset">Reset</button>
+<label>Belts in hand <input type="range" id="items" min="0" max="30" value="30"><b id="itv">30</b></label>
+<label>Character at tile <input type="range" id="who" min="0" max="23" value="2"><b id="whv">2</b></label>
+</div>
+<div class="legend"><span><i class="sw" style="background:var(--line)"></i>untouched</span><span><i class="sw" style="background:var(--accent2);opacity:.55"></i>sent, shown as prediction</span><span><i class="sw" style="background:var(--muted)"></i>sent, no prediction (out of reach)</span><span><i class="sw" style="background:var(--ok)"></i>built by the game</span><span><i class="sw" style="background:var(--warn)"></i>refused</span></div>
+<div class="log" id="log"></div>
+<figcaption>Illustration of the real sequence: send, predict where the client's own check allows, game answers, prediction replaced or dropped. Frame timing here is simplified.</figcaption></figure>
+
+<h2>Drag, rotate, flip</h2>
+<ul>
+<li><b>Belts</b> go along the line of the held belt's way through where the drag began, each facing the held way; dragging against it builds backwards. <b>R</b> while dragging turns the line at its last belt towards the cursor (Factorio's "fast belt bending"); with Smart belt building an obstacle is jumped with an underground pair. (header of <code>drag_build.gd</code>)</li>
+<li><b>Pipes</b> follow the cursor's path and jump obstacles with pipes-to-ground; <b>walls</b> follow the cursor tile by tile in any shape; <b>poles</b> go as far apart as their wire reaches; undergrounds go in pairs at their maximum reach. Anything else is placed one footprint after another.</li>
+<li><b>Shift</b> makes the drag all ghosts; a real drag stops when the items run out. Ctrl+Shift sends <code>sf</code>: the ghost goes down even where something is in the way, and what is in the way is marked for deconstruction (<code>build_ghost</code> in <code>building.lua</code>). A blueprint placed with Ctrl+Shift is built in Factorio's super-forced mode the same way.</li>
+<li><b>H / V</b> flip what you hold (<code>m</code> in <code>build</code>), or send <code>flip</code> for the entity under the mouse; <b>R</b> sends <code>rotate</code> for a hovered entity (<code>player_input.gd</code>).</li>
+<li>A faster belt dragged over an existing line replaces it: the mod uses a fast replace when the game's <code>can_fast_replace</code> agrees (<code>docs/PROTOCOL.md</code>, Building).</li>
+</ul>
+
+<h2>Blueprints, copy and paste, undo</h2>
+<ul>
+<li>A held blueprint is drawn as one MultiMesh per model in Factorio's ghost blue, red where it cannot go (<code>blueprint_preview.gd</code>). Clicking sends <code>blueprint</code>; the mod calls <code>build_blueprint</code> so each ghost arrives as an <code>add</code>.</li>
+<li>Ctrl+C / Ctrl+X send <code>copy</code>, Ctrl+V sends <code>paste</code> with the cursor position and direction. The clipboard lives in the bridge's storage; the last 20 copies are kept (<code>/f3d-perf clip_history</code>).</li>
+<li>Held blueprints can be nudged with Shift+arrows (entities) and Ctrl+arrows (absolute grid), but only a blueprint that has absolute snapping reacts; without it the keys do nothing (<code>blueprint_nudge.gd</code>, switch <code>--blueprint-nudge=off</code>).</li>
+<li><b>Undo / redo</b>: Factorio's own undo stack cannot be written from a script, so <code>history.lua</code> keeps the bridge's own list (the last 100 entries) of blueprints placed, deconstruction and upgrade marks, pasted settings, rotations, wires and tiles; the client sends <code>undo</code> / <code>redo</code> with an id. Undoing something more than a minute old asks first (<code>undo_confirm.gd</code>).</li>
+</ul>
+
+<h2>Refusals and their sound</h2>
+<p>When an action is refused the bridge sends a <code>msg</code> (with <code>rf</code> = 1 for the generic case) and the client plays Factorio's <code>cannot_build</code> utility sound through <code>ActionSounds.refuse</code>: at most once every 100 ms (<code>REFUSE_GAP_MS</code>) and the same text at most once every 500 ms (<code>REPEAT_GAP_MS</code>), because a held command is resent every 0.15 s.</p>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li>Positions go as integers in 1/256 tile; the mod snaps them to the grid, and the client aims at the footprint's centre (<code>_aim</code>) so the prediction stands where the game's entity will.</li>
+<li>A prediction is dropped when its entity is drawn, or when the game has moved on without it: 20 game ticks and at least 600 ms (<code>REFUSED_TICKS</code>, <code>REFUSED_MSEC</code>), and in any case after 4 s (<code>GIVE_UP_MSEC</code>). Underground belts, rails, rolling stock and a few others are never predicted because the mod decides their look from their surroundings (<code>NOT_PREDICTED</code>).</li>
+<li>The client spends predicted items from its own count (<code>Predicted.spend</code>) so a long drag does not send more than the hand holds.</li>
+<li>Ghosts and planner marks are ordinary entity records (<code>extra.gh</code>, <code>extra.d</code>, <code>extra.up</code>) drawn by <code>ghosts.gd</code>; a ghost is dropped when its entity is added on the same spot.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>What it does</th></tr>
+<tr><td><code>--build-spend=off</code></td><td>On by default (<code>Switches.on</code>); off: the client does not count predicted spends (<code>spend_fix</code> in <code>predicted.gd</code>).</td></tr>
+<tr><td><code>--build-spend-reach=cursor</code></td><td>Reach check at the cursor instead of the bridge's reach.</td></tr>
+<tr><td><code>--wall-drag=line</code>, <code>--pipe-drag=line</code></td><td>Walls / pipes held to one straight line as before.</td></tr>
+<tr><td><code>--action-sounds=off|build</code></td><td>All action sounds off; or only building and reach refusals.</td></tr>
+<tr><td><code>--cursor-icon-world=old</code></td><td>Hide the held building's icon by the cursor when a ghost shows.</td></tr>
+<tr><td><code>--ghost-lod=off</code></td><td>Far ghosts keep full-detail meshes.</td></tr>
+<tr><td><code>--fast-edit-coalesce=off</code></td><td>No burst coalescing of repeated live edits to one chunk (35 ms).</td></tr>
+<tr><td><code>/f3d-perf clip_history</code></td><td>On: last 20 copies kept; off: one clipboard.</td></tr>
+</table></div>
+<p>Numbers above are constants in the code (4 tiles a frame, reach 10, 20 ticks, 600 ms, 4 s, undo 100). None is a measurement.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The drag, ghost, preview and undo waves are headless-verified only; the window and live Factorio checks are still pending (<code>STATUS.md</code>, "Drag-placement, ghost/preview ..." and "Playtest batch 4/5").</li>
+<li>The QOL second batch (clipboard history, nudging, undo of wires and tiles) is tested with mod and headless tests, not seen in a window; its files are in the main checkout (<code>blueprint_nudge.gd</code>, <code>undo_confirm.gd</code>, <code>history.lua</code>), although <code>STATUS.md</code> still lists the batch as not merged.</li>
+<li>Factorio's own undo queue is never touched (the API cannot add or apply an item), so the bridge's list is separate.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/player/drag_build.gd</code>: the drag rules per entity kind.</li>
+<li><code>client/scripts/player/player_input.gd</code>: clicks, R / H / V, copy and paste, undo keys.</li>
+<li><code>client/scripts/world/predicted.gd</code>, <code>ghosts.gd</code>: prediction and ghost drawing.</li>
+<li><code>client/scripts/player/cursor_overlay.gd</code>, <code>blueprint_preview.gd</code>, <code>blueprint_nudge.gd</code>, <code>action_sounds.gd</code>.</li>
+<li><code>mod/factorio-3d-bridge/scripts/building.lua</code>, <code>puppet.lua</code>, <code>planners.lua</code>, <code>history.lua</code>.</li>
+<li><code>docs/PROTOCOL.md</code>: "Building", "Blueprints, ghosts and planners". <code>PROGRESS.md</code> anchor: qol-batch2 (and the "Drag-placement ..." line of <code>STATUS.md</code>).</li>
+</ul>
+<script>
+(function(){
+var css=getComputedStyle(document.documentElement);function col(n){return css.getPropertyValue(n).trim()}
+function $(i){return document.getElementById(i)}
+var cv=$('cv'),c=cv.getContext('2d'),N=24,TW=30,X0=20,Y0=70,REACH=10,STEPS=4;
+var S;
+function reset(){S={n:0,items:+$('items').value,t:[],log:['drag starts at tile 0'],frame:0,ran:false,stop:false};for(var i=0;i<N;i++)S.t.push({s:'e',pred:false,old:0});draw()}
+function who(){return +$('who').value}
+function inReach(i){return Math.abs(i+0.5-who()-0.5)<=REACH}
+function step(){
+ S.frame++;var L=['frame '+S.frame];
+ // game answers last frame's sends
+ for(var i=0;i<N;i++){var t=S.t[i];if(t.s==='sent'){
+   if(inReach(i)){t.s='built';t.pred=false;L.push('  add  tile '+i+' (game built it)')}
+   else{t.s='refused';t.pred=false;L.push('  msg  tile '+i+': Out of reach (cannot_build)')}}}
+ var k=0;
+ while(k<STEPS&&S.n<N&&!S.stop){
+   var i=S.n,t=S.t[i];
+   if(S.items<=0){if(!S.ran){S.ran=true;L.push('  client: You have no transport-belt (cannot_build); drag stops')}S.stop=true;break}
+   t.s='sent';L.push('  send build tile '+i);
+   if(inReach(i)){t.pred=true;S.items--}
+   S.n++;k++}
+ if(S.n>=N&&!S.t.some(function(t){return t.s==='sent'}))L.push('  drag finished');
+ S.log=L;draw()}
+function draw(){
+ c.clearRect(0,0,cv.width,cv.height);
+ var FG=col('--fg'),LN=col('--line'),B=col('--accent2'),OK=col('--ok'),W=col('--warn'),M=col('--muted'),AC=col('--accent');
+ var w=who();
+ c.fillStyle=AC;c.globalAlpha=.12;c.fillRect(X0+(w+.5-REACH)*TW,Y0-36,2*REACH*TW,TW+72);c.globalAlpha=1;
+ c.fillStyle=FG;c.font='12px sans-serif';c.fillText('reach: '+REACH+' tiles',Math.max(4,X0+(w+.5-REACH)*TW+4),Y0-40);
+ for(var i=0;i<N;i++){var t=S.t[i],x=X0+i*TW;
+  c.strokeStyle=LN;c.strokeRect(x+.5,Y0+.5,TW-1,TW-1);
+  if(t.s==='built'){c.fillStyle=OK;c.fillRect(x+4,Y0+4,TW-8,TW-8)}
+  else if(t.s==='refused'){c.fillStyle=W;c.fillRect(x+4,Y0+4,TW-8,TW-8)}
+  else if(t.s==='sent'){c.fillStyle=t.pred?B:M;c.globalAlpha=t.pred?.55:.8;c.fillRect(x+4,Y0+4,TW-8,TW-8);c.globalAlpha=1}
+  if(t.s!=='e'){c.fillStyle=FG;c.beginPath();c.moveTo(x+TW-9,Y0+TW/2);c.lineTo(x+TW-14,Y0+TW/2-3);c.lineTo(x+TW-14,Y0+TW/2+3);c.fill()}
+  if(i%4===0){c.fillStyle=M;c.fillText(i,x+3,Y0+TW+14)}}
+ c.fillStyle=FG;c.beginPath();c.arc(X0+(w+.5)*TW,Y0+TW+34,7,0,6.3);c.fill();c.fillText('character',X0+(w+.5)*TW+10,Y0+TW+38);
+ if(S.n<N&&!S.stop){c.strokeStyle=AC;c.lineWidth=2;c.strokeRect(X0+S.n*TW+1,Y0+1,TW-2,TW-2);c.lineWidth=1}
+ c.fillStyle=FG;c.fillText('belts left in hand: '+S.items+'   tiles sent: '+S.n+' / '+N,X0,16);
+ $('log').textContent=S.log.join('\n');$('itv').textContent=$('items').value;$('whv').textContent=$('who').value}
+var timer=null;
+$('step').onclick=function(){step()};
+$('auto').onclick=function(){if(timer){clearInterval(timer);timer=null;this.textContent='Auto'}else{this.textContent='Stop';timer=setInterval(function(){step();if(S.stop||(S.n>=N&&!S.t.some(function(t){return t.s==='sent'}))){clearInterval(timer);timer=null;$('auto').textContent='Auto'}},500)}};
+$('reset').onclick=function(){if(timer){clearInterval(timer);timer=null;$('auto').textContent='Auto'}reset()};
+$('items').oninput=reset;$('who').oninput=function(){reset()};
+reset();
+})();
+</script>
+
+</main>
+</body></html>

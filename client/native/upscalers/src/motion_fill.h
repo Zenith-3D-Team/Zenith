@@ -31,6 +31,8 @@ public:
 
 	~MotionFill();
 
+	godot::RID reactive_mask() const { return reactive; } // Valid after process() filled it this frame.
+	float reactive_max = 0.9f; // The mask's ceiling; Godot's FSR 2.2 clamps to 0.9 (FFX_FSR2_OPTION_GODOT_REACTIVE_MASK_CLAMP).
 	int64_t passes() const { return passes_.load(); }
 	std::string problem() const;
 
@@ -39,6 +41,7 @@ private:
 	void set_problem(const std::string &p_why);
 
 	godot::RID shader, pipeline, sampler;
+	godot::RID reactive, set_color; // R8, render size: the colour buffer's alpha (Godot's reactive mask), clamped to 0.9.
 	godot::RID texture; // R16G16 float, render size: what the upscaler gets.
 	int32_t tex_w = 0, tex_h = 0;
 	godot::RID uniform_set;

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Map and minimap</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=8; summary=How the map view and minimap are charted, cached and layered, and which layers show at each zoom.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
+.controls button,.controls select{min-height:34px}.controls input[type=range]{min-width:150px;min-height:28px}.controls label{display:inline-flex;gap:6px;align-items:center}svg .t2{fill:var(--muted)}svg .ok{fill:var(--ok)}svg .warn{fill:var(--warn)}svg .ac{fill:var(--accent)}svg .a2{fill:var(--accent2)}.log{font:12px ui-monospace,Consolas,monospace;background:var(--code);padding:6px 8px;border-radius:6px;min-height:3.2em;white-space:pre-wrap;overflow-wrap:anywhere}.legend span{display:inline-block;margin-right:10px;font-size:13px}.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
+.fig svg{min-width:640px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Map and minimap</h1>
+<p class="lead">How the map view (M) and the minimap are charted from the bridge, cached in pages, and drawn in layers that change with the zoom.</p>
+
+<h2>What it does and why</h2>
+<p>Factorio's map is a low-resolution picture of the ground you have <em>charted</em> (seen by walking or by radar), with overlays for electric networks, turrets, trains, robots and so on. Zenith draws the same thing as a 2D window over the 3D game. The bridge mod paints one small picture per 32-tile chunk and sends it; the client keeps the pictures in a cache shared by the map and the minimap, and draws the overlays itself from rows the mod attaches to each chunk. Zooming in past the closest map zoom drops you into the 3D remote view at that spot.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg viewBox="0 0 920 280" role="img" aria-label="Map data flow">
+<rect class="box" x="10" y="20" width="200" height="100" rx="6"/><text x="20" y="42">map.lua (bridge)</text><text x="20" y="60">chart per chunk, nearest</text><text x="20" y="76">first, as the work budget</text><text x="20" y="92">allows; at most 1,024 chunks</text><text x="20" y="108">a request</text>
+<rect class="box" x="260" y="20" width="230" height="100" rx="6"/><text x="270" y="42">map_cache.gd</text><text x="270" y="60">pages of 16 x 16 chunks,</text><text x="270" y="76">blocks of up to 32 x 32 asked</text><text x="270" y="92">nearest the middle first;</text><text x="270" y="108">refresh and full passes</text>
+<rect class="box" x="540" y="20" width="170" height="100" rx="6"/><text x="550" y="42">map_view.gd</text><text x="550" y="60">M window: pan, zoom,</text><text x="550" y="76">tags, surfaces, search</text>
+<rect class="box" x="750" y="20" width="160" height="100" rx="6"/><text x="760" y="42">minimap.gd</text><text x="760" y="60">top-right corner,</text><text x="760" y="76">click opens the map</text>
+<path class="a" d="M210 70H260M490 70H540M710 70H750"/>
+<rect class="box" x="260" y="170" width="230" height="90" rx="6"/><text x="270" y="192">map_layers.gd</text><text x="270" y="210">construction, logistic, electric,</text><text x="270" y="226">turret, shade, territory, wires,</text><text x="270" y="242">trains, marks</text>
+<rect class="box" x="540" y="170" width="370" height="90" rx="6"/><text x="550" y="192">ov rows per chunk (what the layers draw)</text><text x="550" y="210">e pole, w wire, t turret, l roboport, s train stop,</text><text x="550" y="226">g signal, c recipe, b robot; pol pollution;</text><text x="550" y="242">terr territories, plp other players, tags</text>
+<path class="a" d="M375 120V170M540 215H490"/>
+</svg><figcaption>Charts and overlay rows come from the bridge; the layers are drawn once into an off-screen picture and shown as one rectangle until something changes.</figcaption></figure>
+
+<h2>Try it: zoom a toy map</h2>
+<p>The slider is the map's zoom in GUI pixels per tile, in steps of &radic;2 between 0.25 and 8 (<code>MIN_ZOOM</code>, <code>MAX_ZOOM</code>, <code>ZOOM_STEP</code> in <code>map_view.gd</code>; the map opens at 2). The toy world is made up (an illustration); the rules shown are the real ones: <code>MapCache.resolution_for</code> picks the first of 2, 4, 8, 16, 32 tiles per chart pixel where <code>res &times; zoom &ge; 1</code>, the chart is drawn with nearest-neighbour filtering from zoom 0.5 up, recipe icons appear from zoom 1.0 (side clamped 10 to 48 px), robot dots are at least 1.5 px, signal dots at least 2 px, and the territory stripes double their period while <code>period &times; zoom &lt; 36</code>. The minimap draws only trains, train stops, unseen-ground shade and territories.</p>
+<figure class="fig">
+<canvas id="cv" width="760" height="330"></canvas>
+<div class="controls">
+<label>Zoom <input type="range" id="z" min="0" max="10" value="6"><b id="zv"></b></label>
+<label>Draw as <select id="who"><option value="map">map view</option><option value="mini">minimap</option></select></label>
+</div>
+<div class="controls">
+<label><input type="checkbox" id="lrecipes" checked> recipes</label>
+<label><input type="checkbox" id="lrobots" checked> robots</label>
+<label><input type="checkbox" id="lsignals" checked> signals</label>
+<label><input type="checkbox" id="lstops" checked> train stops</label>
+<label><input type="checkbox" id="lterr" checked> territories</label>
+<label><input type="checkbox" id="lpol" checked> pollution</label>
+<label><input type="checkbox" id="lplayers" checked> other players</label>
+</div>
+<div class="log" id="info"></div>
+<figcaption>Illustration of the zoom rules; positions and the world are invented, the thresholds are constants from <code>map_view.gd</code>, <code>map_cache.gd</code> and <code>map_layers.gd</code>.</figcaption></figure>
+
+<h2>Parts</h2>
+<ul>
+<li><b>Charts.</b> Each pixel of a chart is the map colour of the tile at its centre, overdrawn by ore, then trees and rocks, then buildings (by bounding box). Colours are the prototypes' <code>friendly_map_color</code> and friends. A chunk the force has not charted comes back empty (<code>n</code> = 0). A headless server with no player never charts, so the bridge charts 96 tiles around its character every 2 seconds and remembers where it has been.</li>
+<li><b>The cache.</b> Charts are copied into pages of 16 x 16 chunks at 2 tiles per pixel; a page's texture updates at most once a frame, so drawing is a few rectangles at any zoom. A request is at most 32 x 32 chunks, nearest the middle first, the next once the last arrived or 1.5 s of quiet; requests are at least 0.3 s apart; the same area is asked again every 6 s in the map (4 s in the minimap); a full pass every 60 s includes uncharted ground (to find radar coverage far away), otherwise only a 3-chunk frontier round charted ground is asked.</li>
+<li><b>Stamps.</b> A chart can carry a stamp (what it was made from); a client that holds a picture lists its stamps, and an unchanged chunk is answered <code>same</code> with just the live parts, no new picture.</li>
+<li><b>Layers.</b> Coverage areas (electric supply, turret range, roboport logistic and construction radii), wires, trains, and marks (robots, signals, stops, recipe icons) come from the chunk's <code>ov</code> rows (at most 400 a chunk). Signals are coloured by signal state, chain signals by the state after them; stops are white, red when disabled by the circuit network, blue when full. Pollution tints up to 10,000 as the strongest.</li>
+<li><b>Territories by shader.</b> Vulcanus' demolisher territories are one mesh striped in <code>map_territory.gdshader</code> in a layer of their own (so walking or roboport changes do not redraw them); on a Vulcanus base the map open fell from 138-160 ms to 11-33 ms (D3D12 window, 4K, a copy of a real save: <code>PROGRESS.md#v032-first-open</code>).</li>
+<li><b>Tags and pings.</b> Tags are Factorio's chart tags: right-click or double-click creates one, dragging moves it (<code>tag_move</code>), tags show only where the map is charted. Ctrl+Alt+click pings a place for every player (<code>--ping-clicks=off</code> gives the clicks back). Other players appear in their colours with names (<code>plp</code>, <code>--map-players=off</code>).</li>
+<li><b>Alerts.</b> The bar at bottom right lists Factorio's alerts per kind; the bridge works them out for the force (<code>alerts.lua</code>), and a click looks at the entities in remote view.</li>
+<li><b>Surfaces and search.</b> A button per planet and space platform the mod lists (<code>surfs</code>); Up / Down switch surface, Alt+Left / Alt+Right go back and forward through jumps. Ctrl+F searches production, resources, tags and train stops: the bridge searches 128-tile squares in rings out from the map's middle under half the work budget (<code>msearch</code>).</li>
+</ul>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li>A chart is a snapshot, not a stream: the client asks again (4 to 6 s) while a view is shown; the mod sends charts nearest the request's centre first and a new <code>map</code> request replaces one still being sent.</li>
+<li>Roboports for the logistic layer come from <code>mrp</code>, asked every 10 s while a map or the 3D remote view needs it; territories come as <code>terr</code> (chunk coordinates of each territory a demolisher still holds).</li>
+<li>Charts are unreliable messages, so a chunk that did not arrive is asked for once more at once.</li>
+<li>Remote building (ghosts, blueprints) works only where the force has charted the map, as in Factorio.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>What it does</th></tr>
+<tr><td><code>--map-territory=old</code></td><td>Territories clipped and drawn stripe by stripe inside the shade layer, as before.</td></tr>
+<tr><td><code>--map-stop-colors=off</code></td><td>All stop names white.</td></tr>
+<tr><td><code>--map-signal-colors=off</code></td><td>Signals by plain state, chain signals included.</td></tr>
+<tr><td><code>--map-players=off</code></td><td>Only your own character on the map.</td></tr>
+<tr><td><code>--ping-clicks=off</code></td><td>Ctrl+Alt+click and Shift+click do what they did before.</td></tr>
+<tr><td><code>--map-resource-info=off</code></td><td>No resource patch outline and total under the mouse.</td></tr>
+<tr><td><code>--train-paths=map|off</code></td><td>Train paths on the map.</td></tr>
+</table></div>
+<p>Constants in the code: chunk 32 tiles, page 16 chunks, resolutions 2/4/8/16/32, zoom 0.25 to 8 (default 2), minimap zoom step 2.0, minimap refresh 4 s, map refresh 6 s, full pass 60 s, search panel 350 x 500 px, search wait 0.25 s.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The territories-by-shader numbers were measured in a D3D12 window on a copy of a save (owner using the PC); the other map costs in <code>PROGRESS.md#perf-soak</code> (map open about 110 ms on Vulcanus before that fix).</li>
+<li>Factorio's player-names and pipelines map switches are not drawn yet (comment above <code>LAYER_BUTTONS</code> in <code>map_view.gd</code>).</li>
+<li>The map-search, tag, surface-key and back/forward features (M4-M6) are part of QOL batch 2, tested with headless and mod tests, not seen in a window; the files (<code>map_search.gd</code>, <code>map_history.gd</code>) are in the main checkout, although <code>STATUS.md</code> still lists the batch as not merged.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/ui/factorio/map_view.gd</code>, <code>minimap.gd</code>, <code>map_cache.gd</code>, <code>map_layers.gd</code>, <code>map_search.gd</code>, <code>map_history.gd</code>, <code>map_tag_dialog.gd</code>, <code>alerts.gd</code>, <code>player_gps.gd</code>.</li>
+<li><code>client/shaders/map_territory.gdshader</code>.</li>
+<li><code>mod/factorio-3d-bridge/scripts/map.lua</code>, <code>map_search.lua</code>, <code>alerts.lua</code>, <code>pins.lua</code>.</li>
+<li><code>docs/PROTOCOL.md</code>: "Map". <code>PROGRESS.md</code> anchors: v032-first-open, perf-soak, qol-batch2.</li>
+</ul>
+<script>
+(function(){
+var css=getComputedStyle(document.documentElement);function col(n){return css.getPropertyValue(n).trim()}
+function $(i){return document.getElementById(i)}
+var cv=$('cv'),c=cv.getContext('2d'),W=cv.width,H=cv.height;
+var WORLD=420,HW=210,RES=[2,4,8,16,32];
+function rnd(s){return function(){s=(s*1664525+1013904223)>>>0;return s/4294967296}}
+// terrain: 0 ground, 1 water, 2 ore, 3 trees
+var ter=new Uint8Array(WORLD*HW);
+for(var y=0;y<HW;y++)for(var x=0;x<WORLD;x++){var t=0,dx=x-300,dy=y-60;if(dx*dx/900+dy*dy/400<1)t=1;
+ var ox=x-170,oy=y-120;if(ox*ox/300+oy*oy/160<1)t=2;
+ if(t===0&&(Math.sin(x/9)+Math.cos(y/7)>1.35))t=3;ter[y*WORLD+x]=t}
+var R=rnd(7),assemblers=[],robots=[],signals=[],stops=[],players=[];
+for(var i=0;i<28;i++)assemblers.push([150+Math.floor(R()*90),70+Math.floor(R()*50)]);
+for(var i=0;i<24;i++)robots.push([150+R()*100,60+R()*70]);
+for(var i=0;i<10;i++)signals.push([100+i*12,100+(i%2)*4]);
+stops=[[110,96,'Iron mine'],[250,100,'Smelter']];players=[[160,80,'Ada'],[230,120,'Bo']];
+var terr=[[330,140,380,200]];
+function stripe(sc){var p=4;while(p*sc<36)p*=2;return p}
+function sc(){var i=+$('z').value;return 0.25*Math.pow(1.4142135,i)}
+function draw(){
+ var s=sc(),mini=$('who').value==='mini';if(mini)s=Math.min(s,8);
+ var FG=col('--fg'),LN=col('--line'),AC=col('--accent'),B=col('--accent2'),OK=col('--ok'),WN=col('--warn'),CODE=col('--code'),PN=col('--panel');
+ var res=2;for(var k=0;k<RES.length;k++){if(RES[k]*s>=1){res=RES[k];break}res=RES[RES.length-1]}
+ var smooth=s<0.5;
+ c.fillStyle=PN;c.fillRect(0,0,W,H);
+ var cx=210,cy=105; // world centre in tiles
+ function sx(x){return W/2+(x-cx)*s}function sy(y){return H/2+(y-cy)*s}
+ // chart: one pixel per res x res tiles, taken at the cell's centre
+ var cell=res*s;
+ var x0=Math.max(0,Math.floor((cx-W/2/s)/res)*res),x1=Math.min(WORLD,Math.ceil((cx+W/2/s)/res)*res);
+ var y0=Math.max(0,Math.floor((cy-H/2/s)/res)*res),y1=Math.min(HW,Math.ceil((cy+H/2/s)/res)*res);
+ var cols=[CODE,B,AC,OK];
+ var step=Math.max(res,1);
+ for(var y=y0;y<y1;y+=res)for(var x=x0;x<x1;x+=res){
+  var tx=Math.min(WORLD-1,x+Math.floor(res/2)),ty=Math.min(HW-1,y+Math.floor(res/2));
+  c.fillStyle=cols[ter[ty*WORLD+tx]];c.globalAlpha=ter[ty*WORLD+tx]===0?1:.55;
+  var w=cell+(smooth?0.6:0);c.fillRect(sx(x),sy(y),w,w)}
+ c.globalAlpha=1;
+ var showAll=!mini;
+ if($('lpol').checked&&showAll){var g=c.createRadialGradient(sx(200),sy(95),0,sx(200),sy(95),60*s);g.addColorStop(0,'rgba(200,60,40,.45)');g.addColorStop(1,'rgba(200,60,40,0)');c.fillStyle=g;c.fillRect(0,0,W,H)}
+ if($('lterr').checked){var tt=terr[0],p=stripe(s);c.fillStyle='rgba(230,30,20,.12)';c.fillRect(sx(tt[0]),sy(tt[1]),(tt[2]-tt[0])*s,(tt[3]-tt[1])*s);
+  c.save();c.beginPath();c.rect(sx(tt[0]),sy(tt[1]),(tt[2]-tt[0])*s,(tt[3]-tt[1])*s);c.clip();c.strokeStyle='rgba(230,30,20,.35)';c.lineWidth=Math.max(1,p*s/2);
+  for(var d=-HW-WORLD;d<WORLD+HW;d+=p){c.beginPath();c.moveTo(sx(d),sy(0));c.lineTo(sx(d-HW),sy(HW));c.stroke()}c.restore();c.lineWidth=1;
+  c.strokeStyle='rgba(230,30,20,.9)';c.strokeRect(sx(tt[0]),sy(tt[1]),(tt[2]-tt[0])*s,(tt[3]-tt[1])*s)}
+ var info=[];
+ if($('lrobots').checked&&showAll){c.fillStyle=FG;robots.forEach(function(r){c.beginPath();c.arc(sx(r[0]),sy(r[1]),Math.max(1.5,0.35*s),0,6.3);c.fill()})}
+ if($('lsignals').checked&&showAll){signals.forEach(function(g,i){c.fillStyle=i%3===0?WN:OK;c.beginPath();c.arc(sx(g[0]),sy(g[1]),Math.max(2,0.45*s),0,6.3);c.fill()})}
+ var iconsOn=s>=1.0;
+ if($('lrecipes').checked&&showAll&&iconsOn){var side=Math.min(48,Math.max(10,2.2*s));assemblers.forEach(function(a){c.fillStyle=AC;c.fillRect(sx(a[0])-side/2,sy(a[1])-side/2,side,side);c.strokeStyle=FG;c.strokeRect(sx(a[0])-side/2+.5,sy(a[1])-side/2+.5,side-1,side-1)})}
+ if($('lstops').checked){stops.forEach(function(p){c.fillStyle=WN;c.fillRect(sx(p[0])-3,sy(p[1])-3,6,6);c.fillStyle=FG;c.font='12px sans-serif';c.fillText(p[2],sx(p[0])+8,sy(p[1])+4)})}
+ if($('lplayers').checked&&showAll){players.forEach(function(p,i){c.fillStyle=i?B:AC;c.beginPath();c.arc(sx(p[0]),sy(p[1]),5,0,6.3);c.fill();c.fillStyle=FG;c.fillText(p[2],sx(p[0])+8,sy(p[1])-6)})}
+ c.fillStyle=FG;c.beginPath();c.arc(W/2,H/2,5,0,6.3);c.fill();c.strokeStyle=PN;c.stroke();
+ c.strokeStyle=LN;c.strokeRect(.5,.5,W-1,H-1);
+ $('zv').textContent=s.toFixed(2)+' px/tile';
+ $('info').textContent='zoom '+s.toFixed(2)+' px/tile  |  chart resolution asked: '+res+' tiles per pixel ('+(32/res)+' px a chunk side)  |  filter: '+(smooth?'linear':'nearest')+'  |  recipe icons: '+(iconsOn?'drawn':'hidden (zoom < 1.0)')+'  |  territory stripe period: '+stripe(s)+' tiles'+(mini?'  |  minimap: only trains, stops, shade, territories':'')}
+['z','who','lrecipes','lrobots','lsignals','lstops','lterr','lpol','lplayers'].forEach(function(i){$(i).oninput=draw;$(i).onchange=draw});
+draw();
+})();
+</script>
+
+</main>
+</body></html>

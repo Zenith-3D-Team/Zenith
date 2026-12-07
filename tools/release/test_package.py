@@ -4,6 +4,7 @@ items/ folder go into Zenith.zip under the same names. Builds nothing else and r
 """
 import io
 import pathlib
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -52,6 +53,37 @@ def test_items_folder():
             f"the zip's top level is unchanged ({top})")
         check(not any(n.startswith("other/") for n in names), "other sub-folders stay out")
         check(count == 3, f"three models counted (b.glb, c.gltf, items/a.glb): {count}")
+
+
+def test_character_folder():
+    # Vasillo's engineer: the pack's character/ folder (models and colour masks) goes in as character/<name>.
+    with tempfile.TemporaryDirectory() as tmp:
+        pack = pathlib.Path(tmp)
+        (pack / "b.glb").write_bytes(b"glb b")
+        (pack / "character").mkdir()
+        (pack / "character" / "character.glb").write_bytes(b"glb c")
+        (pack / "character" / "char_level_0_Mask.png").write_bytes(b"png")
+        (pack / "character" / "notes.txt").write_text("not a model")
+        count, names = names_in(pack)
+        check("character/character.glb" in names and "character/char_level_0_Mask.png" in names
+              and "character/notes.txt" not in names and count == 2, f"character/ zips as character/<name> ({names})")
+
+
+def test_extra_pack():
+    with tempfile.TemporaryDirectory() as tmp:
+        pack = pathlib.Path(tmp) / "Cozy"
+        (pack / "items").mkdir(parents=True)
+        (pack / "pack.json").write_text('{"name": "Cozy", "look": "cozy-shaders/cozy"}')
+        (pack / "a.glb").write_bytes(b"glb a" * 100)
+        (pack / "items" / "b.glb").write_bytes(b"glb b")
+        (pack / "a.glb.import").write_text("godot")
+        out = pathlib.Path(tmp) / "out" / "Cozy.zip"
+        n = package.extra_pack_zip(pack, out)
+        with zipfile.ZipFile(out) as z:
+            names = sorted(z.namelist())
+            deflated = all(i.compress_type == zipfile.ZIP_DEFLATED for i in z.infolist())
+        check(n == 3 and names == ["a.glb", "items/b.glb", "pack.json"] and deflated,
+              f"--extra-pack zips the pack folder as it is, deflated, .import left out ({names})")
 
 
 def test_no_items_folder():
@@ -148,17 +180,22 @@ def test_build_manifest_and_version_validation():
         (ext / "addon.json").write_text('{"id": "my-addon", "version": "1.2.3", "api": 1.8, "entry": "main.gd"}', encoding="utf-8")
         (ext / "main.gd").write_text("extends Node\n", encoding="utf-8")
         ns = type("Args", (), {"no_addons": False, "channel": "dev", "addon": [f"{ext}:off"]})()
-        gathered = package.gather_addons(ns)
-        check(len(gathered) == 1 and gathered[0]["source"] == "local:my-addon" and gathered[0]["on"] is False,
-              f"gather_addons on dev channel skips untagged BUNDLED and sanitizes external path ({gathered})")
-
-        ns_pub = type("Args", (), {"no_addons": False, "channel": "public", "addon": []})()
-        pub_failed = False
+        real_bundled = package.BUNDLED
+        package.BUNDLED = [{"repo": "Zenith-3D-Team/Zenith-Untagged", "tag": "", "on": True}]
         try:
-            package.gather_addons(ns_pub)
-        except SystemExit:
-            pub_failed = True
-        check(pub_failed, "gather_addons on public channel refuses untagged BUNDLED entries")
+            gathered = package.gather_addons(ns)
+            check(len(gathered) == 1 and gathered[0]["source"] == "local:my-addon" and gathered[0]["on"] is False,
+                  f"gather_addons on dev channel skips untagged BUNDLED and sanitizes external path ({gathered})")
+
+            ns_pub = type("Args", (), {"no_addons": False, "channel": "public", "addon": []})()
+            pub_failed = False
+            try:
+                package.gather_addons(ns_pub)
+            except SystemExit:
+                pub_failed = True
+            check(pub_failed, "gather_addons on public channel refuses untagged BUNDLED entries")
+        finally:
+            package.BUNDLED = real_bundled
 
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
@@ -211,6 +248,73 @@ def test_windows_template_option():
         pass
     check(seen == [True] and presets.read_bytes() == before,
           "with_windows_template sets the template for the export and restores export_presets.cfg after")
+
+
+def test_shader_baker_option():
+    real = (package.ROOT / "client" / "export_presets.cfg").read_text(encoding="utf-8")
+    check("shader_baker/enabled" not in real, "export_presets.cfg keeps the baker off (no shader_baker line)")
+    for nl in ("\n", "\r\n"):
+        text = real.replace("\r\n", "\n").replace("\n", nl)
+        out = package.set_preset_option(text, "Windows Desktop", "shader_baker/enabled", "true", raw_value=True, add=True)
+        check(out.count("shader_baker/enabled=true" + nl) == 1 and out.count(nl) == text.count(nl) + 1
+              and out.replace("shader_baker/enabled=true" + nl, "", 1) == text,
+              "set_preset_option(add=True) adds one unquoted shader_baker line (%r)" % nl)
+        check(out.index("[preset.0.options]") < out.index("shader_baker/enabled=true") < out.index("[preset.1]"),
+              "the added line sits in the Windows preset's own options section (%r)" % nl)
+        again = package.set_preset_option(out, "Windows Desktop", "shader_baker/enabled", "false", raw_value=True, add=True)
+        check(again.count("shader_baker/enabled") == 1 and "shader_baker/enabled=false" + nl in again,
+              "an existing shader_baker line is set in place, not added twice (%r)" % nl)
+    try:
+        package.set_preset_option(real, "Windows Desktop", "shader_baker/enabled", "true", raw_value=True)
+        check(False, "without add a missing key still raises")
+    except ValueError:
+        check(True, "without add a missing key still raises")
+    presets = package.ROOT / "client" / "export_presets.cfg"
+    project = package.ROOT / "client" / "project.godot"
+    before, project_before = presets.read_bytes(), project.read_bytes()
+    seen = []
+
+    def fake_export(godot, preset, out_exe, headless=True):
+        seen.append(("shader_baker/enabled=true" in presets.read_text(encoding="utf-8"), headless))
+        project.write_bytes(project_before + b"\n; the editor saved me\n")  # as a windowed editor does
+        raise RuntimeError("export failed")
+    try:
+        package.with_shader_baker(fake_export)("godot", "Windows Desktop", pathlib.Path("x"))
+    except RuntimeError:
+        pass
+    finally:
+        restored = project.read_bytes() == project_before
+        project.write_bytes(project_before)
+    check(seen == [(True, False)] and presets.read_bytes() == before and restored,
+          "with_shader_baker turns the baker on, exports with a renderer (not headless), "
+          "restores export_presets.cfg and project.godot after")
+    cmds = []
+
+    class Done(Exception):
+        pass
+
+    def fake_run(cmd, **kw):
+        cmds.append(cmd)
+        raise Done()
+    old = package.subprocess.run
+    package.subprocess.run = fake_run
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for headless in (True, False):
+                try:
+                    package.export("godot", "Windows Desktop", pathlib.Path(tmp) / "Zenith.exe", headless=headless)
+                except Done:
+                    pass
+    finally:
+        package.subprocess.run = old
+    check(len(cmds) == 2 and "--headless" in cmds[0] and "--headless" not in cmds[1]
+          and cmds[1][cmds[1].index("--audio-driver") + 1] == "Dummy" and "--log-file" in cmds[1],
+          "the baker's export runs without --headless, still muted and with its own --log-file")
+    check(set(package.BAKEABLE) <= set(package.PRESETS) and "macos" not in package.BAKEABLE,
+          "Windows and Linux presets can bake from this editor, macOS (Metal) not")
+    m = package.build_manifest("0.3.2", "public", [], shaders="baked")
+    check(m["shaders"] == "baked" and package.build_manifest("0.3.2", "public", [])["shaders"] == "runtime",
+          "BUILD.json records shaders baked or runtime")
 
 
 def _mk_zip(path, names):
@@ -326,14 +430,14 @@ def test_native_libraries():
         check(package.build_manifest("0.3.1", "public", [])["vendor"] == "none", "build_manifest defaults: vendor none")
 
 
-NVIDIA_FILES = ["vendor/nvidia/" + n for n in ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt")]
+NVIDIA_FILES = ["vendor/nvidia/" + n for n in ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt", "license.txt")]
 
 
 def test_nvidia_vendor_rules():
     top = "Zenith-1.0.0-windows/"
     vp = leak_scan.vendor_problems
     sl = [top + n for n in NVIDIA_FILES]
-    check(len(vp("Zenith-1.0.0-windows.zip", [top + n for n in AMD_FILES] + sl)) == 4,
+    check(len(vp("Zenith-1.0.0-windows.zip", [top + n for n in AMD_FILES] + sl)) == 5,
           "Streamline's files fail without BUILD.json saying nvidia (one problem a file)")
     check(vp("Zenith-1.0.0-windows.zip", [top + n for n in AMD_FILES] + sl, True) == [],
           "exactly Zenith's Streamline build passes when BUILD.json ships nvidia")
@@ -390,6 +494,7 @@ def test_copy_nvidia_runtimes():
             (built / n).write_bytes(n.encode())
         (built / "nvngx_dlss.dll").write_bytes(b"nvidia's own")
         (built / "BUILD.txt").write_text("build notes", encoding="utf-8")
+        (built / "license.txt").write_text("MIT", encoding="utf-8")
         lines = ["# Zenith's self-built Streamline. sha256  file"]
         lines += [f"{hashlib.sha256(n.encode()).hexdigest()}  {n}" for n in dlls]
         (built / "zenith-sl-manifest.txt").write_text("\n".join(lines[:-1]) + "\n0000  sl.dlss.dll\n", encoding="ascii")
@@ -401,8 +506,8 @@ def test_copy_nvidia_runtimes():
         (built / "zenith-sl-manifest.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
         package.copy_nvidia_runtimes(src, out)
         got = sorted(p.name for p in (out / "vendor" / "nvidia").iterdir())
-        check(got == sorted(list(dlls) + ["zenith-sl-manifest.txt"]),
-              f"the Streamline build's four files are copied, not nvngx_dlss.dll or BUILD.txt ({got})")
+        check(got == sorted(list(dlls) + ["zenith-sl-manifest.txt", "license.txt"]),
+              f"the Streamline build's five files are copied, not nvngx_dlss.dll or BUILD.txt ({got})")
     check(package.vendor_label("v", False) == "amd", "without --ship-nvidia BUILD.json says amd")
 
 
@@ -463,13 +568,102 @@ def test_fetch_vendor_runtimes():
             f.AMD_FILES, f.AMD_ARCHIVE_SHA256 = old
 
 
+# The downloads' add-ons as before the move to the Zenith-3D-Team repos (0.3.1: five, all on; Sprint not in them),
+# and since 0.3.2's respin the three look add-ons, all on (owner: every add-on on in the release).
+EXPECTED_BUNDLED = [("cinematic-shaders", "v0.6.3", True), ("immersive-enemies", "v0.1.3", True),
+                    ("immersive-weather", "v0.3.5", True), ("cinematic-camera", "v0.3.3", True),
+                    ("terrain-elevation", "v0.1.13", True), ("cozy-shaders", "v0.7.0", True),
+                    ("cell-shaded-shaders", "v0.1.0", True), ("grim-industrial", "v0.1.0", True)]
+
+
+def test_org_addons():
+    got = [(package.bundled_id(e["repo"]), e["tag"], e["on"]) for e in package.BUNDLED]
+    check(got == EXPECTED_BUNDLED, f"BUNDLED is the downloads' add-ons, pinned, same on/off ({got})")
+    check(all(e["repo"].startswith("Zenith-3D-Team/") for e in package.BUNDLED + package.OTHER_ADDONS),
+          "every add-on repo is in the Zenith-3D-Team organization")
+    check(all(e["tag"].startswith("v") for e in package.BUNDLED + package.OTHER_ADDONS), "every add-on repo has a pinned tag")
+    check(package.IN_REPO_ADDONS == {}, "no in-repo add-ons left (each has its own repo)")
+    others = {package.bundled_id(e["repo"]) for e in package.OTHER_ADDONS}
+    check(others == {"sprint"} and
+          not others & {i for i, _, _ in EXPECTED_BUNDLED}, f"OTHER_ADDONS: known, not bundled ({sorted(others)})")
+    check(package.bundled_id("Zenith-3D-Team/Terrain-Elevation") == "terrain-elevation"
+          and package.bundled_id("Zenith-3D-Team/Zenith-Cinematic-Camera") == "cinematic-camera", "bundled_id")
+    moved = ["addons-src/" + i for i in ("cinematic-shaders", "immersive-enemies", "immersive-weather", "sprint")]
+    tracked = subprocess.run(["git", "-C", str(package.ROOT), "ls-files", "--", *moved],
+                             capture_output=True, text=True).stdout.strip()
+    check(tracked == "", "the add-ons that have their own repo are not tracked in addons-src/ any more")
+
+    # The dry run reads clones, never downloads, and a local --addon still replaces a bundled one.
+    real_fetch = package.fetch_addon
+
+    def no_fetch(*_a, **_k):
+        raise AssertionError("downloaded")
+    package.fetch_addon = no_fetch
+    with tempfile.TemporaryDirectory() as tmp:
+        local = pathlib.Path(tmp) / "cinematic-shaders"
+        local.mkdir()
+        (local / "addon.json").write_text('{"id": "cinematic-shaders", "version": "9.9.9", "api": 1.7, "entry": "main.gd"}',
+                                          encoding="utf-8")
+        ns = type("Args", (), {"no_addons": False, "channel": "public", "addon": [f"{local}:off"]})()
+        try:
+            plan = package.addons_plan(ns)
+        finally:
+            package.fetch_addon = real_fetch
+        ids = [a["id"] for a in plan]
+        check(ids.count("cinematic-shaders") == 1 and plan[-1]["version"] == "9.9.9" and plan[-1]["on"] is False
+              and len(plan) == len(EXPECTED_BUNDLED), f"addons_plan: --addon replaces the bundled one ({plan})")
+        check(all(a["source"].startswith("github:Zenith-3D-Team/") for a in plan[:-1]), "addons_plan: pinned sources")
+        unchecked = [a for a in plan if not a["checked"]]
+        print(f"  addons_plan: {len(plan) - len(unchecked)} of {len(plan)} checked against a local clone")
+
+
+def test_fetch_addons():
+    """tools/fetch_addons.py: release zips (root or one folder down) into OUT/<id>/, kept when the version is there."""
+    sys.path.insert(0, str(package.ROOT / "tools"))
+    import fetch_addons
+
+    def zip_of(top):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(top + "addon.json", '{"id": "%s", "version": "%s", "entry": "main.gd"}' % (calls[-1][0], calls[-1][1]))
+            z.writestr(top + "scripts/x.gd", "extends Node\n")
+        return buf.getvalue()
+
+    calls = []
+
+    def fake(repo, tag):
+        calls.append((package.bundled_id(repo), tag.lstrip("v")))
+        top = "" if len(calls) % 2 else repo.rsplit("/", 1)[-1] + "-" + tag.lstrip("v") + "/"
+        return zip_of(top), f"github:{repo}@{tag}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = pathlib.Path(tmp)
+        done = fetch_addons.fetch(out, fetcher=fake)
+        ids = [d[0] for d in done]
+        check(ids == [package.bundled_id(e["repo"]) for e in package.BUNDLED] and len(calls) == len(package.BUNDLED),
+              f"fetch_addons: every BUNDLED add-on fetched ({ids})")
+        check(all((out / i / "addon.json").is_file() and (out / i / "scripts" / "x.gd").is_file() for i in ids),
+              "fetch_addons: OUT/<id>/ holds the add-on, a tag archive's top folder dropped")
+        before = len(calls)
+        again = fetch_addons.fetch(out, fetcher=fake)
+        check(len(calls) == before and all(w.endswith("(kept)") for _, _, w in again), "fetch_addons: a fetched version is kept")
+        fetch_addons.fetch(out, fetcher=fake, also=["sprint"])
+        check((out / "sprint" / "addon.json").is_file(), "fetch_addons --also sprint: that one of OTHER_ADDONS")
+        fetch_addons.fetch(out, include_other=True, fetcher=fake)
+        check(all((out / package.bundled_id(e["repo"]) / "addon.json").is_file() for e in package.OTHER_ADDONS),
+              "fetch_addons --all: every OTHER_ADDONS one too")
+
+
 if __name__ == "__main__":
     test_items_folder()
+    test_character_folder()
+    test_extra_pack()
     test_no_items_folder()
     test_only_items()
     test_leak_scan_clean_and_hits()
     test_build_manifest_and_version_validation()
     test_windows_template_option()
+    test_shader_baker_option()
     test_vendor_rules()
     test_copy_vendor_runtimes()
     test_fetch_vendor_runtimes()
@@ -477,5 +671,7 @@ if __name__ == "__main__":
     test_nvidia_vendor_rules()
     test_copy_nvidia_runtimes()
     test_default_pack_matches_owner_zip()
+    test_org_addons()
+    test_fetch_addons()
     print(f"{len(FAILS)} fail(s)")
     sys.exit(1 if FAILS else 0)

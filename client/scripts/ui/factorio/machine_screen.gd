@@ -34,6 +34,8 @@ const CircuitWindow := preload("res://scripts/ui/factorio/circuit_window.gd")
 const SmoothBar := preload("res://scripts/ui/factorio/smooth_bar.gd")
 const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const OpenSounds := preload("res://scripts/fx/open_sounds.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## Shown or hidden (the window lays itself out around it).
 signal opened_changed(open: bool)
@@ -72,6 +74,9 @@ const STATUS_TEXT := {
 }
 
 var protos: ProtoDB
+## The open window's entity prototype and whether it's a ghost, for its close sound.
+var _sound_proto := 0
+var _sound_ghost := false
 ## Set by factorio_ui.gd: the UI model (commands), the item chooser, the held item, the names of
 ## train stops near the camera, and opening the statistics window (kind, target).
 var model = null
@@ -81,6 +86,10 @@ var stop_names := Callable()
 var open_stats := Callable()
 ## (unit, map position): remote view following a mover (a train window's camera click).
 var remote_follow := Callable()
+## (unit, map position): start remote driving a locomotive; stop_remote_drive() ends it; unit 0 none.
+var remote_drive := Callable()
+var stop_remote_drive := Callable()
+var remote_drive_unit := 0
 ## (unit, prototype name, type): the model chooser for the open building (M8, model_chooser.gd),
 ## from the title bar's Model button.
 var open_model := Callable()
@@ -114,6 +123,15 @@ var _progress_key := "pr"
 ## The progress and fuel bars drawn on between the twice-a-second states (I26).
 var _progress_smooth := SmoothBar.new(true, 1000)
 var _fuel_smooth := SmoothBar.new(false, 1000)
+## smooth-progress: the productivity bonus bar, a lab's research bar and its packs' pies run on the
+## same way, moved in place instead of rebuilding the screen at each 5% / 1% / message
+## (`--smooth-bars=old`: set from the message on each rebuild, as before).
+static var smooth_more := Switches.value("--smooth-bars") != "old"
+var _bonus_smooth := SmoothBar.new(true, 1000)
+var _research_smooth := SmoothBar.new(false, 2500, true)  # `rs` comes once a second
+var _research_seen := -1.0
+var _research_tech := ""
+var _pack_smooth: Dictionary = {}  # lab pack slot (1-based) -> SmoothBar
 var _sig := ""
 var _scroll_key := ""  # unit|kind of the last build, whose scroll places a rebuild keeps
 var _last_msec := 0
@@ -197,10 +215,17 @@ func _fit_to_window() -> void:
 
 ## Asks the mod to open an entity. The panel shows once its first state arrives.
 func request(target_unit: int, cmd: Dictionary) -> void:
+	# Opening another entity from an open window: only the new one's open sound plays.
+	var switching := visible
 	unit = target_unit
 	target = cmd.duplicate()
 	_progress_smooth = SmoothBar.new(true, 1000)
 	_fuel_smooth = SmoothBar.new(false, 1000)
+	_bonus_smooth = SmoothBar.new(true, 1000)
+	_research_smooth = SmoothBar.new(false, 2500, true)
+	_research_seen = -1.0
+	_research_tech = ""
+	_pack_smooth.clear()
 	_last_msec = Time.get_ticks_msec()
 	_sig = ""
 	_recipes = []
@@ -213,7 +238,7 @@ func request(target_unit: int, cmd: Dictionary) -> void:
 	set_meta("chooser_search", "")
 	set_meta("storage_filter_q", "normal")
 	_last = {}
-	_set_open(false)
+	_set_open(false, switching)
 	Bridge.send(cmd)
 
 
@@ -260,8 +285,9 @@ func choosing_recipe() -> bool:
 	return _picking or str(_last.get("recipe", "")) == ""
 
 
-## Ctrl+F while the recipe chooser is open: its search box. False when there is none.
-func focus_search() -> bool:
+## Ctrl+F while the recipe chooser is open: its search box. False when there is none. `typed`
+## (I4, a letter typed over the chooser): the search starts with it in place of what it held.
+func focus_search(typed := "") -> bool:
 	if not (is_open() and choosing_recipe()):
 		return false
 	var box: LineEdit = find_child("ChooserSearch", true, false)
@@ -269,7 +295,7 @@ func focus_search() -> bool:
 		return false
 	box.visible = true
 	box.grab_focus()
-	box.select_all()
+	ProductionPanels.CraftingPanel.start_search(box, typed)
 	return true
 
 
@@ -402,6 +428,8 @@ func handle(msg: Dictionary) -> void:
 	SpacePanels.refresh(self, msg)
 	LogicWindows.refresh(self, msg)
 	_follow_train(msg)
+	_sound_proto = int(msg.get("p", 0))
+	_sound_ghost = int(msg.get("gh", 0)) == 1
 	_set_open(true)
 	circuit_dock.refresh(msg, LogicWindows.entity_type(self))
 	# The chooser and the machine are different windows (alone or beside the inventory).
@@ -441,7 +469,52 @@ func _report_bars(msg: Dictionary) -> void:
 		_progress_smooth.report(int(msg[_progress_key]) / 1000.0, per_second, running)
 	if msg.has("bn"):
 		_fuel_smooth.report(int(msg["bn"]) / 1000.0, -1.0, running)
+	if smooth_more:
+		_report_more(msg, status, running)
 	_draw_bars(0.0)
+
+
+## smooth-progress: the purple bonus bar (a crafter's runs at its craft rate times the bonus, a
+## drill's is learnt), a lab's research (learnt from `rs`, reported only when it moved) and its
+## packs' pies (learnt, like the fuel).
+func _report_more(msg: Dictionary, status: String, running: bool) -> void:
+	if msg.has("bp") and int(msg.get("pb", 0)) > 0:
+		var bonus_rate := -1.0
+		if _progress_key == "pr" and msg.has("ps") and status != "low_power":
+			bonus_rate = int(msg["ps"]) / 1000.0 * int(msg["pb"]) / 1000.0
+		_bonus_smooth.report(int(msg["bp"]) / 1000.0, bonus_rate, running)
+	if str(msg.get("kind", "")) != "lab":
+		return
+	var tech := str(model.research) if model != null else ""
+	var progress := float(model.research_progress) if model != null else 0.0
+	if tech != _research_tech or not is_equal_approx(progress, _research_seen) or not running:
+		_research_tech = tech
+		_research_seen = progress
+		_research_smooth.report(progress, -1.0, running and tech != "")
+	var packs := _meta_node("lab_packs")
+	if packs == null:
+		return
+	var seen := {}
+	for entry in Wire.array(msg.get("ld")):
+		if entry is Array and entry.size() >= 2:
+			var i := int(entry[0])
+			seen[i] = true
+			if not _pack_smooth.has(i):
+				_pack_smooth[i] = SmoothBar.new(false, 1000)
+			(_pack_smooth[i] as SmoothBar).report(int(entry[1]) / 1000.0, -1.0, running)
+	for i in _pack_smooth.keys():
+		if not seen.has(i):
+			_pack_smooth.erase(i)
+			if i >= 1 and i <= packs.get_child_count() and packs.get_child(i - 1) is Slot:
+				(packs.get_child(i - 1) as Slot).set_progress(-1.0)
+
+
+## A bar or row production_panels.gd put in a meta of this screen, if it is still in it.
+func _meta_node(key: String) -> Control:
+	if not has_meta(key):
+		return null
+	var node = get_meta(key)
+	return node if is_instance_valid(node) and node is Control and is_ancestor_of(node) else null
 
 
 func _draw_bars(delta: float) -> void:
@@ -456,6 +529,35 @@ func _draw_bars(delta: float) -> void:
 		var f := _fuel_smooth.advance(delta)
 		if f >= 0.0:
 			fuel.value = f * 1000.0
+	if smooth_more:
+		_draw_more(delta)
+
+
+func _draw_more(delta: float) -> void:
+	var bonus := _meta_node("bonus_bar") as ProgressBar
+	if bonus != null:
+		var b := _bonus_smooth.advance(delta)
+		if b >= 0.0:
+			bonus.value = b * 1000.0
+	var research := _meta_node("lab_bar") as ProgressBar
+	if research != null:
+		var r := _research_smooth.advance(delta)
+		if r >= 0.0:
+			research.value = r * 1000.0
+			var pct := _meta_node("lab_pct") as Label
+			var shown := floori(r * 100.0)
+			if pct != null and int(pct.get_meta("pct", -1)) != shown:
+				pct.set_meta("pct", shown)
+				pct.text = "%d%%" % shown
+	if _pack_smooth.is_empty():
+		return
+	var packs := _meta_node("lab_packs")
+	if packs == null:
+		return
+	for i in _pack_smooth:
+		var p := (_pack_smooth[i] as SmoothBar).advance(delta)
+		if p >= 0.0 and i >= 1 and i <= packs.get_child_count() and packs.get_child(i - 1) is Slot:
+			(packs.get_child(i - 1) as Slot).set_progress(p)
 
 
 ## production_panels.gd's burner bar in the screen, if it has one.
@@ -470,7 +572,7 @@ func _fuel_bar() -> ProgressBar:
 ## the time (a moving train's speed and state).
 func _panel_sig(msg: Dictionary) -> String:
 	var tr = msg.get("tr")
-	var train_part = [tr.get("manual"), tr.get("sched"), tr.get("cargo"), tr.get("fuel"), tr.get("fluids"), tr.get("stops")] if tr is Dictionary else null
+	var train_part = [tr.get("manual"), tr.get("sched"), tr.get("cargo"), tr.get("fuel"), tr.get("fluids"), tr.get("stops"), tr.get("ints")] if tr is Dictionary else null
 	if tr is Dictionary:
 		train_part.append(tr.get("name"))
 	var ins = msg.get("ins")
@@ -478,7 +580,7 @@ func _panel_sig(msg: Dictionary) -> String:
 		ins = ins.duplicate()
 		ins.erase("h")  # the hand: logic_windows.gd's refresh() shows it without a rebuild
 	var hub = msg.get("hub")
-	var hub_part = [hub.get("n"), hub.get("pa"), hub.get("prov"), hub.get("sched"), hub.get("sec"), hub.get("dest")] if hub is Dictionary else null
+	var hub_part = [hub.get("n"), hub.get("pa"), hub.get("prov"), hub.get("sched"), hub.get("sec"), hub.get("dest"), hub.get("ints")] if hub is Dictionary else null
 	return JSON.stringify([ins, msg.get("ao"), msg.get("desc"), msg.get("guns"), msg.get("spl"), msg.get("sw"), msg.get("rk"), msg.get("dp"), msg.get("bar"),
 		msg.get("cb"), msg.get("stop"), msg.get("lg"), msg.get("sig"), train_part, msg.get("cc"), msg.get("col"), msg.get("spk"),
 		msg.get("pf"), msg.get("tgt"), hub_part, msg.get("pad"), msg.get("eff"), msg.get("rq"), msg.get("ql")])
@@ -490,10 +592,16 @@ func _production_sig(msg: Dictionary) -> String:
 	# with the labs standing still nothing else in its message changes.
 	var research: Array = []
 	if str(msg.get("kind", "")) == "lab" and model != null:
-		research = [model.research, floori(float(model.research_progress) * 100.0), model.research_finished, model.research_finished_level,
+		# smooth-progress: the bar and its % move in place (_draw_more), so only the name and the end rebuild.
+		var whole := -1 if smooth_more else floori(float(model.research_progress) * 100.0)
+		research = [model.research, whole, model.research_finished, model.research_finished_level,
 			ProductionPanels.lab_finished]
-	return JSON.stringify([msg.get("rd"), msg.get("rp"), msg.get("fixed"), msg.get("mt"), msg.get("lc"), msg.get("li"), msg.get("ld"),
-		int(msg.get("pb", 0)) > 0, msg.has("bn"), roundi(int(msg.get("bp", 0)) / 50.0),
+	# smooth-progress: the packs' pies (coming and going too) and the bonus bar move in place, so
+	# neither each `ld` nor the bonus's 5% steps rebuild the screen any more.
+	var ld = msg.get("ld") if not smooth_more else null
+	var bp := -1 if smooth_more else roundi(int(msg.get("bp", 0)) / 50.0)
+	return JSON.stringify([msg.get("rd"), msg.get("rp"), msg.get("fixed"), msg.get("mt"), msg.get("lc"), msg.get("li"), ld,
+		int(msg.get("pb", 0)) > 0, msg.has("bn"), bp,
 		roundi(int(msg.get("tc", 0)) / 100.0), _pick_group, _pick_quality, _recipe_groups.size(), research])
 
 
@@ -502,21 +610,27 @@ func _editing() -> bool:
 	return focus is LineEdit and is_ancestor_of(focus)
 
 
-func _set_open(open: bool) -> void:
+## `quiet`: no close sound (another entity's window takes its place).
+func _set_open(open: bool, quiet := false) -> void:
 	if visible != open:
 		visible = open
+		# v032-open-sounds: the entity's open_sound as the bridge's answer opens it, its close_sound as
+		# it closes (Esc, E, the mod closing it); a refused open never shows, so plays nothing.
+		if open or not quiet:
+			OpenSounds.play(_sound_proto, _sound_ghost, not open)
 		opened_changed.emit(open)
 	if not open:
 		_setting_bar = false
 		_bar_hover = 0
 		_bar_slots.clear()
 		circuit_dock.refresh({}, "")
-		# The train window's "Change train group" popup hangs off the screen itself, not its body:
-		# left behind, it showed over the next screen and moved that one's train.
-		var group_popup := get_node_or_null("TrainGroupDialog")
-		if group_popup != null:
-			remove_child(group_popup)
-			group_popup.queue_free()
+		# The train window's "Change train group" and "Add interrupt" popups hang off the screen
+		# itself, not its body: left behind, one showed over the next screen and moved that one's train.
+		for popup_name in ["TrainGroupDialog", "InterruptDialog"]:
+			var popup := get_node_or_null(popup_name)
+			if popup != null:
+				remove_child(popup)
+				popup.queue_free()
 
 
 ## The screen is rebuilt whenever what it shows changes (a hub's inventory every second on a busy

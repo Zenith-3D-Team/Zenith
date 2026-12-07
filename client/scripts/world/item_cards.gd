@@ -8,6 +8,7 @@ extends Node3D
 ## (put_records(), belt_records.gd): the shaders place each from its record and the drawn clock, so
 ## their instances are never written after a kind's size changes (belt_items.gd).
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const ItemModels := preload("res://scripts/world/item_models.gd")
@@ -17,6 +18,7 @@ const ContactShade := preload("res://scripts/world/contact_shade.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
 
 const CARD_SIZE := 0.32
 ## Stands in `_mv_last_hash` for "uploaded by the fast path without hashing" (BeltMv's change flag):
@@ -29,8 +31,16 @@ const CARD_PILE := 0.07
 const BLOCK_SIZE := Vector3(0.22, 0.08, 0.22)
 ## Every loose item turns by up to this much either way (radians), by item, so a full belt of plates
 ## doesn't look tiled: models, icon cards and blocks alike (owner: lone plastic bars stood square near
-## and turned far, icon cards always square). One rule for every path, turn_for().
+## and turned far, icon cards always square). One rule for every path, turn_for(). Only with
+## `--belt-item-yaw=old` now (max_yaw).
 const MAX_YAW := 0.35
+## How far either way a loose item turns by its id (radians), the one value every path reads (yaw_for,
+## lattice_turn, belt_mv.gd, the shader's `f3d_belt_item_yaw`, the C++ twins' item_max_yaw).
+## `--belt-item-yaw` (default): 0, every item faces the same way, as Factorio draws its items (owner: items
+## twisting as they moved looked out of sync: a per-item turn is re-rolled whenever an item is handed
+## between paths: the simulation hashes its unique id, a packed lane who it is along its run, far icons
+## their place, a hand its unit). `=old`: MAX_YAW, as before.
+static var max_yaw := MAX_YAW if Switches.value("--belt-item-yaw", "aligned") == "old" else 0.0
 ## A pile's copies turn this much more each, so a pile doesn't look like one tall block (owner: back
 ## to 0.1.2's piles after trying Factorio's neat, straight ones).
 const PILE_TURN := 0.45
@@ -343,7 +353,9 @@ static func _lattice_variants_arg() -> String:
 ## --item-lod-blend, --item-lod2 (wins for that run).
 static func configure_from_command_line() -> void:
 	for arg in Switches.args():
-		if arg.begins_with("--item-models="):
+		if arg.begins_with("--belt-item-yaw="):
+			set_max_yaw(MAX_YAW if arg.get_slice("=", 1) == "old" else 0.0)
+		elif arg.begins_with("--item-models="):
 			use_models = arg.get_slice("=", 1) != "off"
 		elif arg.begins_with("--belt-item-contact="):
 			var v := arg.get_slice("=", 1)
@@ -369,6 +381,20 @@ static func configure_from_command_line() -> void:
 				ItemModels.lod2_mode = v
 
 
+## Sets max_yaw (--belt-item-yaw) and hands it to the shaders and to `native` (a BeltDrawNative /
+## BeltLatticeNative / BeltMvNative: one value for the whole library) when given.
+static func set_max_yaw(y: float, native: Object = null) -> void:
+	max_yaw = y
+	apply_max_yaw(native)
+
+
+## Hands max_yaw to the shaders' `f3d_belt_item_yaw` and to `native` (any of the belt library's classes).
+static func apply_max_yaw(native: Object = null) -> void:
+	RenderingServer.global_shader_parameter_set(&"f3d_belt_item_yaw", max_yaw)
+	if native != null and native.has_method(&"set_item_max_yaw"):
+		native.call(&"set_item_max_yaw", max_yaw)
+
+
 ## Pixels a 1x1 tile covers at `ref_pos` for `cam`, capped at MAX_LOD_LINES lines of `vp_h`.
 static func tile_pixels(cam: Camera3D, ref_pos: Vector3, vp_h: float) -> float:
 	if cam == null:
@@ -385,7 +411,7 @@ static func tile_pixels(cam: Camera3D, ref_pos: Vector3, vp_h: float) -> float:
 ## A slight turn for one item, the same every frame: `seed` is its unique id, or anything
 ## else that stays put (a position on the ground, an inserter's unit number).
 static func yaw_for(seed: int) -> float:
-	return (posmod(hash(seed), 2001) / 1000.0 - 1.0) * MAX_YAW
+	return (posmod(hash(seed), 2001) / 1000.0 - 1.0) * max_yaw
 
 
 ## The one turn every loose item is drawn with (radians about +Y): on belts near (belt_items.gd) and
@@ -400,7 +426,7 @@ static func turn_for(seed: int, copy := 0) -> float:
 ## count) and the run's seed, in the same range as yaw_for and the same pile rule. A lattice's slots slide
 ## and wrap, so a slot can't keep a turn of its own: the item it carries is who the shader works out.
 static func lattice_turn(who: int, run: int, copy := 0) -> float:
-	return (float(_lattice_hash(who, run) % 2001) / 1000.0 - 1.0) * MAX_YAW + PILE_TURN * copy
+	return (float(_lattice_hash(who, run) % 2001) / 1000.0 - 1.0) * max_yaw + PILE_TURN * copy
 
 
 ## lattice_turn's and lattice_variant's hash (a shader's uint steps).
@@ -582,7 +608,8 @@ func _sync_records_mmi(mmi: MultiMeshInstance3D, base: int, n: int, cap: int, bo
 		mmi.set_instance_shader_parameter("belt_tex", record_tex)
 
 
-func _sync_mv_mmi(mmi: MultiMeshInstance3D, buf: PackedFloat32Array, visible_count: int, cap: int, bounds: AABB) -> void:
+func _sync_mv_mmi(mmi: MultiMeshInstance3D, buf: PackedFloat32Array, visible_count: int, cap: int, bounds: AABB,
+		belt_base_val := -2, skip_upload := false) -> void:
 	var mm := mmi.multimesh
 	var first_mv := not _needs_identity.has(mmi)
 	if mm.instance_count != cap:
@@ -592,17 +619,18 @@ func _sync_mv_mmi(mmi: MultiMeshInstance3D, buf: PackedFloat32Array, visible_cou
 		_mv_last_hash.erase(mmi)
 	if first_mv:
 		mm.custom_aabb = bounds
-		mmi.set_instance_shader_parameter("belt_base", -2)
+		mmi.set_instance_shader_parameter("belt_base", belt_base_val)
 		if record_tex != 0:
 			mmi.set_instance_shader_parameter("belt_tex", record_tex)
 		_needs_identity[mmi] = true
 	elif mm.custom_aabb != bounds:
 		mm.custom_aabb = bounds
-	var skip_empty := mv_skip_clean and visible_count == 0 and mm.visible_instance_count == 0
-	if not skip_empty and cap > 0 and buf.size() == cap * STRIDE:
-		if not mv_skip_clean:
+	var skip_empty := (mv_skip_clean or belt_base_val == -3) and visible_count == 0 and mm.visible_instance_count == 0
+	if not skip_empty and not (skip_upload and not first_mv) and cap > 0 and buf.size() == cap * STRIDE:
+		if belt_base_val == -3 or not mv_skip_clean:
 			RenderingServer.multimesh_set_buffer(mm.get_rid(), buf)
-			mv_uploads += 1
+			if belt_base_val != -3:
+				mv_uploads += 1
 		else:
 			var sig := hash(buf)
 			if first_mv or not _mv_last_hash.has(mmi) or int(_mv_last_hash[mmi]) != sig:
@@ -614,12 +642,13 @@ func _sync_mv_mmi(mmi: MultiMeshInstance3D, buf: PackedFloat32Array, visible_cou
 
 
 func _reapply_mv(item_id: int, mmi: MultiMeshInstance3D) -> void:
-	if not _mv_handles(item_id):
-		return
 	var mv: Variant = _mv_buffers.get(item_id)
 	if not (mv is Array):
 		return
 	var arr := mv as Array
+	var base_val := int(arr[5]) if arr.size() > 5 else -2
+	if base_val != -3 and not _mv_handles(item_id):
+		return
 	var buf := PackedFloat32Array()
 	if arr[0] is PackedFloat32Array:
 		buf = arr[0] as PackedFloat32Array
@@ -628,7 +657,7 @@ func _reapply_mv(item_id: int, mmi: MultiMeshInstance3D) -> void:
 		buf = mv_buf_getter.call(src_id) as PackedFloat32Array
 	_needs_identity.erase(mmi)
 	_mv_last_hash.erase(mmi)
-	_sync_mv_mmi(mmi, buf, int(arr[1]), int(arr[2]), arr[3] as AABB)
+	_sync_mv_mmi(mmi, buf, int(arr[1]), int(arr[2]), arr[3] as AABB, base_val)
 
 
 ## A kind drawn from CPU-evaluated MultiMesh buffers (`belt_base = -2`, BeltMv) for temporal motion vectors.
@@ -797,6 +826,55 @@ func restore_records() -> void:
 			continue
 		var rp: Array = _record_params[id_v]
 		put_records(kid, int(rp[0]), int(rp[1]), int(rp[2]), rp[3] as AABB)
+
+
+## A kind drawn by RobotItems (`belt_base = -3`): world transform + `INSTANCE_CUSTOM` robot placement.
+func put_robot_items(item_id: int, buf: PackedFloat32Array, visible_count: int, cap: int, bounds: AABB, dirty := true) -> void:
+	var vis_n := maxi(visible_count, 0)
+	_record_counts[item_id] = vis_n
+	var mv_entry := [buf, vis_n, cap, bounds, false, -3]
+	var prev_state: Array = _mv_state.get(item_id, [])
+	var first_entry := not _mv_buffers.has(item_id)
+	_mv_buffers[item_id] = mv_entry
+	var mmi := _kind(item_id)
+	_bounded[item_id] = true
+	var vis_nonzero := vis_n > 0
+	var prev_nonzero := bool(prev_state[0]) if prev_state.size() > 0 else false
+	var prev_mask := int(prev_state[1]) if prev_state.size() > 1 else -1
+	if not _loading.has(item_id) and (first_entry or prev_nonzero != vis_nonzero or (_dist_lods.has(item_id) and prev_mask != _lod_band_mask)):
+		if not vis_nonzero:
+			mmi.visible = false
+		elif _dist_lods.has(item_id):
+			_apply_dist_subset(item_id)
+		else:
+			mmi.visible = true
+	if not mmi.visible or _loading.has(item_id):
+		_mv_deferred[item_id] = true
+		if vis_n == 0 and mmi.multimesh.visible_instance_count != 0:
+			mmi.multimesh.visible_instance_count = 0
+	else:
+		var had_deferred := _mv_deferred.has(item_id)
+		_mv_deferred.erase(item_id)
+		_sync_mv_mmi(mmi, buf, vis_n, cap, bounds, -3, not dirty and not had_deferred)
+	if not _has_lod_bounds and bounds.has_volume():
+		_lod_bounds = bounds
+		_has_lod_bounds = true
+	_mv_state[item_id] = [vis_nonzero, _lod_band_mask, 0, false]
+
+
+## Hides a previously active RobotItems batch without freeing its MultiMesh capacity.
+func hide_robot_kind(item_id: int) -> void:
+	_record_counts[item_id] = 0
+	_mv_deferred.erase(item_id)
+	var mv_v: Variant = _mv_buffers.get(item_id)
+	if mv_v is Array:
+		(mv_v as Array)[1] = 0
+	_mv_state[item_id] = [false, _lod_band_mask, 0, false]
+	var mmi: MultiMeshInstance3D = _kinds.get(item_id)
+	if mmi != null:
+		mmi.visible = false
+		if mmi.multimesh != null and mmi.multimesh.visible_instance_count != 0:
+			mmi.multimesh.visible_instance_count = 0
 
 
 ## A kind drawn from records (belt_items.gd, belt_records.gd): `cap` instances reading records `base`
@@ -1303,7 +1381,7 @@ static func _look_ready(item: String, icon := false) -> bool:
 		_prof("icons_prepare", tp)
 		var holder := [null]
 		var load_icon := func() -> void: holder[0] = ItemIcons.load_uncached(item)
-		_icon_jobs[item] = [WorkerThreadPool.add_task(load_icon, false, "item icon"), holder]
+		_icon_jobs[item] = [RtMarks.add_task(load_icon, false, "item icon"), holder]
 		return false
 	if not WorkerThreadPool.is_task_completed(job[0]):
 		return false
@@ -2204,7 +2282,8 @@ func _with_contact(mesh: Mesh, material: Material, footprint: float, want_contac
 		out = ItemModels.copy_mesh(mesh) as ArrayMesh  # (from the CPU copy when kept: duplicate() reads the renderer)
 	elif mesh is PrimitiveMesh:
 		out = ArrayMesh.new()
-		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, (mesh as PrimitiveMesh).get_mesh_arrays())
+		# Kept on the mesh after the first read (get_mesh_arrays() reads the renderer; --render-reads=old: each time).
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, RenderReads.primitive_arrays(mesh as PrimitiveMesh))
 	else:
 		return null
 	if material != null:

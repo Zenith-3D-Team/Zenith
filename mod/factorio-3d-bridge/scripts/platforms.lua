@@ -316,7 +316,7 @@ local function command_platform(cmd)
   end
   local p = find(c.force, cmd.i)
   if not p then
-    puppet.message("No such platform")
+    puppet.refuse_any("No such platform")
     return nil
   end
   return p, c
@@ -351,14 +351,14 @@ function M.go(cmd)
   end
   local to = tostring(cmd.to or "")
   if not known_destination(c.force, to) then
-    return puppet.message("Can't travel to " .. to)
+    return puppet.refuse_any("Can't travel to " .. to)
   end
   local ok, err = pcall(function()
     set_records(p, { to })
     p.paused = false
   end)
   if not ok then
-    puppet.message("Can't set the destination: " .. tostring(err))
+    puppet.refuse_any("Can't set the destination: " .. tostring(err))
   end
   M.send()
 end
@@ -383,7 +383,7 @@ function M.set_schedule(cmd)
     end
   end)
   if not ok then
-    puppet.message("Can't set the schedule: " .. tostring(err))
+    puppet.refuse_any("Can't set the schedule: " .. tostring(err))
   end
   M.send()
 end
@@ -410,27 +410,27 @@ function M.board_command(cmd)
   if i == 0 then
     local p = M.of_surface(c.surface)
     if not p then
-      return puppet.message("You're not on a platform")
+      return puppet.refuse_any("You're not on a platform")
     end
     local loc = p.space_location
     if not (loc and loc.type == "planet") then
-      return puppet.message("The platform must be stopped at a planet to drop to it")
+      return puppet.refuse_any("The platform must be stopped at a planet to drop to it")
     end
     ok, err = M.descend(c, loc.name)
   else
     local p = find(c.force, i)
     if not p then
-      return puppet.message("No such platform")
+      return puppet.refuse_any("No such platform")
     end
     local here = M.planet_of(c.surface)
     local loc = p.space_location
     if not (here and loc and loc.name == here) then
-      return puppet.message("That platform isn't in orbit here")
+      return puppet.refuse_any("That platform isn't in orbit here")
     end
     ok, err = M.board(c, p)
   end
   if not ok then
-    puppet.message(err)
+    puppet.refuse_any(err)
   end
 end
 

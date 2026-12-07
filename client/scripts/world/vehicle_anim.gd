@@ -693,10 +693,12 @@ func _step_chassis(rig: Rig, forward_accel: float, lat_accel: float, delta: floa
 
 
 func _apply_chassis(rig: Rig) -> void:
-	if rig.body != null:
+	if rig.body != null and is_instance_valid(rig.body):
 		rig.body.transform = rig.chassis_xf
 	for pair in rig.parts.get("headlight", []):
-		(pair[0] as MeshInstance3D).transform = rig.chassis_xf
+		# A model pack change frees the old headlight meshes before the rig is rebuilt: skip those.
+		if is_instance_valid(pair[0]):
+			(pair[0] as MeshInstance3D).transform = rig.chassis_xf
 
 
 func _attach_tank_tracks(rig: Rig) -> void:

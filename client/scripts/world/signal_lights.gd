@@ -99,7 +99,7 @@ class SigRec:
 
 
 var _signals := {}  # chunk Vector2i -> Array of SigRec
-var _chunk_hills := {}  # chunk Vector2i -> GroundHeight.version()
+var _chunk_hills := {}  # chunk Vector2i -> Vector2i(GroundHeight.version(), version_in() of the chunk)
 var _is_signal := {}  # proto_id -> 0 none, 1 rail-signal, 2 rail-chain-signal
 var _state_colors_lin := {}  # state int -> linear Color
 var _spots := PackedVector3Array()
@@ -288,7 +288,7 @@ func _on_entities_changed(c: Vector2i) -> void:
 		_chunk_hills.erase(c)
 	else:
 		_signals[c] = recs
-		_chunk_hills[c] = -1
+		_chunk_hills[c] = Vector2i(-1, -1)
 
 
 ## What a refresh draws from, to compare with the last full one's (skip_same); empty when it can't tell
@@ -372,14 +372,22 @@ func _process(delta: float) -> void:
 			if fogging and not fog.seen(Vector2(c) * 32.0 + Vector2(16.0, 16.0)):
 				continue
 			var chunk_recs: Array = _signals[c]
-			if int(_chunk_hills.get(c, -1)) != hills:
+			var seen_hills: Vector2i = _chunk_hills.get(c, Vector2i(-1, -1))
+			if seen_hills.x != hills:
+				# Read again only where the heights changed (the chunk and a few tiles round it, as a signal's
+				# lights may stand off it; --ground-version=field: every chunk on every field, as before).
+				var rv := GroundHeight.version_in(Rect2(c.x * 32.0 - 4.0, c.y * 32.0 - 4.0, 40.0, 40.0))
+				if rv == seen_hills.y:
+					_chunk_hills[c] = Vector2i(hills, rv)
+					seen_hills = _chunk_hills[c]
+			if seen_hills.x != hills:
 				for sr_var in chunk_recs:
 					var srh: SigRec = sr_var
 					srh.h1 = GroundHeight.at(srh.p1.x, srh.p1.z)
 					if srh.kind == 1:
 						srh.h2 = GroundHeight.at(srh.p2.x, srh.p2.z)
 						srh.h3 = GroundHeight.at(srh.p3.x, srh.p3.z)
-				_chunk_hills[c] = hills
+				_chunk_hills[c] = Vector2i(hills, GroundHeight.version_in(Rect2(c.x * 32.0 - 4.0, c.y * 32.0 - 4.0, 40.0, 40.0)))
 			for sr_var in chunk_recs:
 				var sr: SigRec = sr_var
 				var rec = world.entities.get(sr.unit)

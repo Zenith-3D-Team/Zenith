@@ -1,6 +1,6 @@
 extends Control
 ## Zenith's debug menu, opened only by its key (Settings > Controls > Miscellaneous > Debug menu,
-## Ctrl+F12): out of players' way, and only in dev builds (Settings.dev_tools(): development
+## Ctrl+F12): out of players' way, and only in dev builds (Settings.dev_tools(): the dev
 ## downloads and a checkout); a public download has no key for it and it never opens, so its
 ## overlays and probes can't be switched on there either. Eight tabs in Factorio's style:
 ## - Time: the time of day (a slider and Dawn / Noon / Sunset / Night), freezing the day/night
@@ -46,6 +46,7 @@ const DebugOverlay := preload("res://scripts/debug/debug_overlay.gd")
 const RenderStats := preload("res://scripts/debug/render_stats.gd")
 const ChunkGrid := preload("res://scripts/debug/chunk_grid.gd")
 const UpdateOverlay := preload("res://scripts/debug/update_overlay.gd")
+const BeltVerifyStats := preload("res://scripts/world/belt_verify_stats.gd")
 const RobotProbe := preload("res://scripts/debug/robot_probe.gd")
 const FlickerProbe := preload("res://scripts/debug/flicker_probe.gd")
 const BeltPathProbe := preload("res://scripts/debug/belt_path_probe.gd")
@@ -54,6 +55,7 @@ const LodDump := preload("res://scripts/debug/lod_dump.gd")
 const FxDemo := preload("res://scripts/fx/fx_demo.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
+const PlanetSky := preload("res://scripts/world/sky.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const PerfWarning := preload("res://scripts/ui/factorio/perf_warning.gd")
 const BeltItems := preload("res://scripts/world/belt_items.gd")
@@ -180,6 +182,10 @@ var light_sun: DirectionalLight3D
 var light_shadows
 var _sim_boxes := {}  # belt switch id -> CheckBox
 var _sim_note: Label
+var _hud_box: CheckBox  # (--belt-verify-hud) the corrections readout
+var _fs_box: CheckBox  # (--belt-fullsim) the tick
+var _fs_sliders := {}  # knob -> [HSlider, value Label]
+var _fs_readout: Label
 
 var _render_note: Label
 var _render_draw_btns := {}  # id -> Button
@@ -340,6 +346,8 @@ func _process(delta: float) -> void:
 			_sync_render_stats()
 		elif TABS[_tab] == "Tests":
 			_sync_pos_label()
+		elif TABS[_tab] == "Simulation":
+			_sync_fullsim_readout()
 	var now := Time.get_ticks_msec()
 	for id in _asked.keys():
 		if now - int(_asked[id][0]) > ANSWER_MSEC:
@@ -1488,8 +1496,113 @@ func _sim_page() -> Control:
 	_sim_note.add_theme_color_override("font_color", Kit.RED_TEXT)
 	_sim_note.visible = false
 	page.add_child(_sim_note)
-	page.add_child(Kit.label("Belts", "FHeading"))
-	for l: Array in BeltItems.LIVE:
+	var lists: Array = [["Belts", BeltItems.LIVE], ["Belt verification", BeltItems.LIVE_VERIFY]]
+	for sec: Array in lists:
+		page.add_child(Kit.label(str(sec[0]), "FHeading"))
+		_sim_rows(page, sec[1])
+		if sec[1] == BeltItems.LIVE_VERIFY:
+			_grp_sum_row(page)
+			_cert_reads_row(page)
+			_bs_verify_rows(page)
+		if sec[0] == "Belt verification":
+			_hud_box = MenuKit.checkbox("Corrections readout", BeltVerifyStats.on)
+			_hud_box.name = "Sim_verify_hud"
+			_hud_box.tooltip_text = "--belt-verify-hud: a corner panel with how often the belt state was corrected (belt corrections /s on top) and the verification counters by group."
+			_hud_box.toggled.connect(func(on: bool) -> void: set_verify_hud(on))
+			page.add_child(_hud_box)
+	_fullsim_section(page)
+	_sync_sim()
+	return page
+
+
+## (belt-all) The bridge's own belt-verification switches (`/f3d-bs <key> on|off`; all off by default, global, live):
+## [key, label, what it does]. Sent through the Bridge tab's command path when ticked; the bridge's state isn't read
+## back, the boxes show what was last sent from here. grp_sum / grp_read: the Bridge summaries box above.
+const BS_VERIFY := [
+	["grp", "Bridge lane groups", "The bridge walks its lanes into groups and sends them (bs lg) to a client saying lg (/f3d-bs grp); needed by the summaries, group reads and Lines as groups."],
+	["sched", "Bridge schedule", "The bridge keeps drills' (and with the two below, machine chains' and loaders') puts on a schedule and checks them instead of watching their belts (/f3d-bs sched)."],
+	["sched_send", "Send the schedule", "The schedule goes to the client (bs ss / sv / sb), which Predicted drill puts needs (/f3d-bs sched_send; needs sched)."],
+	["sched_mach", "Schedule machine chains", "Inserter chains to and from machines on the schedule too (/f3d-bs sched_mach; needs sched)."],
+	["sched_loader", "Schedule loaders", "Loaders on the schedule (/f3d-bs sched_loader; needs sched)."],
+	["sched_noread", "Puts without reads", "A put on schedule onto a belt only scheduled sources use is told by its sv alone, not a read of the lane, for a client saying sp (drills) or spm (chains) (/f3d-bs sched_noread; needs sched and sched_send)."],
+	["sched_world", "Shared world schedule", "Shares one schedule per surface across connected clients instead of one copy per client (/f3d-bs sched_world; needs sched)."],
+	["grp_sum_sched", "Summaries at puts", "A light group summary at each drill put found on time (/f3d-bs grp_sum_sched; needs grp_sum)."],
+	["grp_nopc", "No drift checks in settled groups", "Drift checks left out inside settled groups for a client saying vl (/f3d-bs grp_nopc)."],
+	["grp_norun", "No packed rereads in settled groups", "Packed-run rereads left out inside settled groups for a client saying vl (/f3d-bs grp_norun)."],
+	["walk_far_fix", "Walk far handover fix", "Unloaded chunks inside sq are not marked done for bfar_safety before being sent (/f3d-bs walk_far_fix)."],
+	["walk_load_prio", "Walk load priority", "Refresh unloaded belt rings per tick up to draw_radius, run step_load first under tight budget, and throttle non-actor pc / read_runs while thin (/f3d-bs walk_load_prio)."],
+	["sxp_fix", "SXP budget-stale hold fix", "Preserve the prior sxp held front and streak count when urgent sxp budget runs out instead of resetting st[si] to 0 (/f3d-bs sxp_fix)."],
+	["hand_puts", "Hand puts (hsw)", "Bypass bridge belt reads around inserters using hand swing forecasts (--belt-verify-hand; /f3d-bs hand_puts)."],
+	["split_quiet", "Quiet settled splitters", "After 2 crossing hints on a side with no output priority and no standing full input, leaves settled splitter lanes unread except in doubling verification windows (/f3d-bs split_quiet)."],
+]
+
+
+## (belt-all) One tick box a BS_VERIFY switch: `/f3d-bs <key> on|off` sent as ticked.
+func _bs_verify_rows(page: Control) -> void:
+	for l: Array in BS_VERIFY:
+		var key: String = l[0]
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", Kit.px(10))
+		var box := MenuKit.checkbox(str(l[1]), false)
+		box.name = "Sim_bs_" + key
+		box.tooltip_text = str(l[2])
+		box.custom_minimum_size.x = Kit.px(220)
+		var flip := func(on: bool) -> void: send_bridge_cmd("/f3d-bs %s %s" % [key, "on" if on else "off"])
+		box.toggled.connect(flip)
+		row.add_child(box)
+		var spacer := Kit.label("")
+		spacer.custom_minimum_size.x = Kit.px(130)
+		row.add_child(spacer)
+		var what := MenuKit.paragraph(str(l[2]), 290)
+		what.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+		row.add_child(what)
+		page.add_child(row)
+
+
+## (belt-predict P6) The bridge's side of the group summaries: `/f3d-bs grp on` + `grp_sum on` (or `grp_sum off`) sent
+## through the Bridge tab's command path when ticked. The bridge's own state isn't read back: the box shows what was
+## last sent from here.
+func _bridge_toggle_row(page: Control, title: String, node_name: String, what_text: String, flip: Callable) -> void:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", Kit.px(10))
+	var box := MenuKit.checkbox(title, false)
+	box.name = node_name
+	box.tooltip_text = what_text
+	box.custom_minimum_size.x = Kit.px(220)
+	box.toggled.connect(flip)
+	row.add_child(box)
+	var spacer := Kit.label("")
+	spacer.custom_minimum_size.x = Kit.px(130)
+	row.add_child(spacer)
+	var what := MenuKit.paragraph(what_text, 290)
+	what.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	row.add_child(what)
+	page.add_child(row)
+
+
+## Adds the bridge's group summaries checkbox: turning it on also asks the bridge to form groups (`grp on`),
+## because `grp_sum` only summarises groups once `grp` has made them. Shows what was last sent from here.
+func _grp_sum_row(page: Control) -> void:
+	var what_text := "The bridge makes its lane groups' summaries and answers whole group reads (/f3d-bs grp on, grp_sum on and grp_read on; off: grp_sum and grp_read off). Needs the Group summaries box (and Ask whole groups) for the hello. Sent as a command now; the box shows what was sent from here, not the bridge's state."
+	var flip := func(on: bool) -> void:
+		if on:
+			send_bridge_cmd("/f3d-bs grp on")
+		send_bridge_cmd("/f3d-bs grp_sum " + ("on" if on else "off"))
+		send_bridge_cmd("/f3d-bs grp_read " + ("on" if on else "off"))
+	_bridge_toggle_row(page, "Bridge summaries", "Sim_grp_sum", what_text, flip)
+
+
+## Adds the bridge's certainty-reads checkbox (`/f3d-bs cert_reads on|off`). Shows what was last sent from here.
+func _cert_reads_row(page: Control) -> void:
+	var what_text := "The bridge replaces blind polling (`pc`, `beat_of`, `line_rereads`, tails, settle) with spare-budget lowest-certainty exact reads + hard ceiling (/f3d-bs cert_reads on|off) for clients whose hello says `cr=1` (Certainty verify reads)."
+	var flip := func(on: bool) -> void:
+		send_bridge_cmd("/f3d-bs cert_reads " + ("on" if on else "off"))
+	_bridge_toggle_row(page, "Bridge certainty reads", "Sim_cert_reads", what_text, flip)
+
+
+## The Simulation page's tick-box rows for one list of BeltItems' live switches ([id, name, what it does]).
+func _sim_rows(page: Control, list: Array) -> void:
+	for l: Array in list:
 		var id: String = l[0]
 		var row := HBoxContainer.new()
 		row.add_theme_constant_override("separation", Kit.px(10))
@@ -1509,8 +1622,173 @@ func _sim_page() -> Control:
 		row.add_child(what)
 		page.add_child(row)
 		_sim_boxes[id] = box
-	_sync_sim()
-	return page
+
+
+## (--belt-fullsim) The client's knobs: [key, label, min, max, step, what it does]. Taken at the next `bfar` send.
+const FULLSIM_CLIENT := [
+	["draw", "Draw window", 16.0, 256.0, 8.0, "Tiles round the focus moving belt items are drawn in (--belt-fullsim-draw); past it simulated lanes show as far icons."],
+	["cap", "Client cap", 0.0, 1000000.0, 10000.0, "Lanes + items the client simulates before its governor shrinks the radius (--belt-fullsim-cap; 0: none)."],
+	["ms", "Sim ms a tick", 0.25, 5.0, 0.05, "The client simulation's ms a tick its governor keeps under (--belt-fullsim-ms)."],
+]
+## (--belt-fullsim) The bridge's knobs (`/f3d-bs <key> <value>`, global): [key, label, min, max, step, default, what it does].
+const FULLSIM_BRIDGE := [
+	["fs_near", "Band 0 (tiles)", 32.0, 128.0, 8.0, 64.0, "Tiles round the focus checked every update (raised to the view + 8, at most 96)."],
+	["fs_band", "Band width", 16.0, 128.0, 8.0, 48.0, "Tiles each further band reaches."],
+	["fs_growth", "Period growth", 1.5, 4.0, 0.5, 2.0, "Each band is checked this many times less often than the one inside it."],
+	["fs_max", "Longest period", 600.0, 7200.0, 300.0, 3600.0, "Ticks a band's checks are at most apart."],
+	["fs_tails_band", "No tails from", 1.0, 9.0, 1.0, 2.0, "From this band: no tails, packed-run reads, settle reads, crossing hints or input holds."],
+	["fs_squeeze_max", "Squeeze at most", 1.0, 8.0, 1.0, 8.0, "How far the bridge's bound may slow bands 2 and up before the square shrinks."],
+]
+
+
+func _fullsim_section(page: Control) -> void:
+	page.add_child(Kit.label("Full-view belts", "FHeading"))
+	var about := MenuKit.paragraph("Simulate every belt out to the far icon distance and draw moving items only in the draw window (--belt-fullsim). The client's numbers are taken at once (the bridge gets the new radius); the bridge's are sent as /f3d-bs commands when a slider is let go. Nothing is saved.", 660)
+	about.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	page.add_child(about)
+	_fs_box = MenuKit.checkbox("Full-view belt simulation", BeltLanes.fullsim)
+	_fs_box.name = "Sim_fullsim"
+	_fs_box.tooltip_text = "--belt-fullsim: lanes simulated out to the far icon distance, drawn as far icons past the draw window."
+	_fs_box.toggled.connect(func(on: bool) -> void: set_fullsim(on))
+	page.add_child(_fs_box)
+	for l: Array in FULLSIM_CLIENT:
+		var key: String = l[0]
+		var sl := _fullsim_row(page, "FsClient_" + key, str(l[1]), float(l[2]), float(l[3]), float(l[4]), _fullsim_client_value(key), str(l[5]))
+		sl.value_changed.connect(func(v: float) -> void: set_fullsim_knob(key, v))
+	for l: Array in FULLSIM_BRIDGE:
+		var key: String = l[0]
+		var sl := _fullsim_row(page, "FsBridge_" + key, str(l[1]), float(l[2]), float(l[3]), float(l[4]), float(l[5]), str(l[6]))
+		sl.value_changed.connect(func(v: float) -> void: _fullsim_value_label(key, v))
+		var on_drag := func(changed: bool) -> void:
+			if changed:
+				send_fullsim_bridge(key, sl.value)
+		sl.drag_ended.connect(on_drag)
+	var bands := MenuKit.button("Bridge bands")
+	bands.name = "FsBands"
+	bands.custom_minimum_size.x = Kit.px(150)
+	bands.pressed.connect(func() -> void: send_bridge_cmd("/f3d-bs bands"))
+	page.add_child(bands)
+	_fs_readout = Kit.label("")
+	_fs_readout.name = "FsReadout"
+	_fs_readout.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_fs_readout.custom_minimum_size.x = Kit.px(640)
+	_fs_readout.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	page.add_child(_fs_readout)
+	_sync_fullsim_readout()
+
+
+func _fullsim_row(page: Control, sl_name: String, label: String, lo: float, hi: float, step: float, v: float, what: String) -> HSlider:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", Kit.px(10))
+	var name_label := Kit.label(label)
+	name_label.custom_minimum_size.x = Kit.px(140)
+	name_label.tooltip_text = what
+	row.add_child(name_label)
+	var sl: HSlider = MenuKit.slider(lo, hi, step, v)
+	sl.name = sl_name
+	sl.custom_minimum_size.x = Kit.px(300)
+	sl.tooltip_text = what
+	row.add_child(sl)
+	var val := Kit.label(_fs_fmt(v))
+	val.name = sl_name + "_value"
+	val.custom_minimum_size.x = Kit.px(110)
+	row.add_child(val)
+	page.add_child(row)
+	_fs_sliders[sl_name.trim_prefix("FsClient_").trim_prefix("FsBridge_")] = [sl, val]
+	return sl
+
+
+static func _fs_fmt(v: float) -> String:
+	return str(int(v)) if is_equal_approx(v, roundf(v)) else "%.2f" % v
+
+
+func _fullsim_value_label(key: String, v: float) -> void:
+	if _fs_sliders.has(key):
+		((_fs_sliders[key] as Array)[1] as Label).text = _fs_fmt(v)
+
+
+func _fullsim_client_value(key: String) -> float:
+	match key:
+		"draw":
+			var bl = main.get("belt_lanes") if main != null else null
+			if BeltLanes.fullsim_draw > 0 or bl == null:
+				return float(BeltLanes.fullsim_draw if BeltLanes.fullsim_draw > 0 else 128)
+			return float(clampi(int(bl.near), 16, BeltLanes.FULLSIM_DRAW_MAX))
+		"cap":
+			return float(BeltLanes.fullsim_cap)
+		"ms":
+			return BeltLanes.fullsim_ms
+	return 0.0
+
+
+## Full-view belts on or off (taken at the lanes' next `bfar` send). False in a public build: the box goes back.
+## The UPS governor takes up its full-view steps when it holds nothing back now.
+func set_fullsim(on: bool) -> bool:
+	if not Settings.dev_tools():
+		if _sim_note != null:
+			_sim_note.text = "Dev builds only"
+			_sim_note.visible = true
+		if _fs_box != null:
+			_fs_box.set_pressed_no_signal(BeltLanes.fullsim)
+		return false
+	BeltLanes.fullsim = on
+	var gov = main.get("ups_governor") if main != null else null
+	if gov != null and int(gov.get("level")) == 0 and gov.has_method("_sync_steps"):
+		gov._sync_steps()
+	if _fs_box != null and _fs_box.button_pressed != on:
+		_fs_box.set_pressed_no_signal(on)
+	_sync_fullsim_readout()
+	return true
+
+
+## A client knob of full-view belts (FULLSIM_CLIENT), live.
+func set_fullsim_knob(key: String, v: float) -> bool:
+	if not Settings.dev_tools():
+		return false
+	match key:
+		"draw":
+			BeltLanes.fullsim_draw = clampi(roundi(v), 0, BeltLanes.FULLSIM_DRAW_MAX)
+		"cap":
+			BeltLanes.fullsim_cap = maxi(0, roundi(v))
+		"ms":
+			BeltLanes.fullsim_ms = maxf(0.01, v)
+		_:
+			return false
+	_fullsim_value_label(key, v)
+	return true
+
+
+## A bridge knob of full-view belts: `/f3d-bs <key> <value>` through the Bridge tab's command path.
+func send_fullsim_bridge(key: String, v: float) -> bool:
+	return send_bridge_cmd("/f3d-bs %s %s" % [key, _fs_fmt(v)])
+
+
+func _sync_fullsim_readout() -> void:
+	if _fs_box != null and _fs_box.button_pressed != BeltLanes.fullsim:
+		_fs_box.set_pressed_no_signal(BeltLanes.fullsim)
+	if _fs_readout == null:
+		return
+	var bl = main.get("belt_lanes") if main != null else null
+	if not BeltLanes.fullsim:
+		_fs_readout.text = "Off"
+	elif bl == null:
+		_fs_readout.text = "On (not in a game)"
+	else:
+		var line: String = bl.fullsim_line()
+		_fs_readout.text = line if line != "" else "On: radius %d, draw window %d (no belt job yet)" % [int(bl.sim_radius()), int(bl.draw_window())]
+
+
+## The belt verification readout on or off (belt_items.gd set_verify_hud). False without a game or in a public build:
+## the box goes back.
+func set_verify_hud(on: bool) -> bool:
+	var layer = main.get("belt_items") if main != null else null
+	var ok: bool = Settings.dev_tools() and layer != null and bool(layer.set_verify_hud(on))
+	if not ok and on and _sim_note != null:
+		_sim_note.text = "Dev builds only, in a game" if Settings.dev_tools() else "Dev builds only"
+		_sim_note.visible = true
+	if _hud_box != null and _hud_box.button_pressed != BeltVerifyStats.on:
+		_hud_box.set_pressed_no_signal(BeltVerifyStats.on)
+	return ok
 
 
 ## A belt switch on or off for the next belt job (belt_items.gd set_live). False in a public build (no dev
@@ -1737,6 +2015,7 @@ const LIVE := [
 	["shadow_bias", "Shadow bias", 0.0, 1.0, 0.005, "The sun shadow's depth bias (low: thin shadows kept, high: no acne)."],
 	["shadow_normal_bias", "Shadow normal bias", 0.0, 8.0, 0.05, "The sun shadow's normal bias."],
 	["ambient_energy", "Ambient energy", 0.0, 4.0, 0.02, "The ambient light's strength (the time of day sets it each frame until you move this)."],
+	["space_ambient", "Space ambient", 0.0, 2.0, 0.01, "On a space platform: the share of the planet's ambient the sky gives (default 0.65; 1.25 is brighter; applies in space only)."],
 	["ground_rough", "Ground roughness", -0.5, 0.5, 0.01, "Added to every ground tile's own roughness (terrain_textures.gd SURFACES; 0: as drawn)."],
 ]
 const LIVE_TOGGLES := [
@@ -1784,6 +2063,8 @@ func _live_read(key: String) -> float:
 		var m := ContactShade.material()
 		var v = m.get_shader_parameter(u)
 		return float(v) if v != null else float(CONTACT_FALLBACK[u])
+	if key == "space_ambient":
+		return PlanetSky.space_ambient
 	if key == "ground_rough":
 		var g = Visuals.terrain_material().get_shader_parameter("surface_roughness_add")
 		return float(g) if g != null else 0.0
@@ -1808,6 +2089,8 @@ func _live_put(key: String, v: float) -> void:
 	var s := _live_sun()
 	if CONTACT_UNIFORMS.has(key):
 		_contact_put(key, v)
+	elif key == "space_ambient":
+		PlanetSky.space_ambient = v
 	elif key == "ground_rough":
 		Visuals.set_terrain_param(&"surface_roughness_add", v)
 	elif key == "shadow_blur":
@@ -2138,6 +2421,12 @@ func _apply_belt_item_debug(rebuild_kinds: bool) -> void:
 		var bi = main.get("belt_items")
 		if bi.has_method("apply_debug_item_settings"):
 			bi.apply_debug_item_settings(rebuild_kinds)
+	if main != null and main.get("movers") != null:
+		var mv = main.get("movers")
+		if mv != null and mv.get("robot_items") != null:
+			var ri = mv.get("robot_items")
+			if ri.has_method("apply_debug_item_settings"):
+				ri.apply_debug_item_settings(rebuild_kinds)
 
 
 func _apply_belt_lanes_debug(dist_changed: bool, rebuild_all: bool) -> void:

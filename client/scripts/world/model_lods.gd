@@ -33,6 +33,7 @@ extends RefCounted
 ## model's job is done its chunks draw it whole and it casts its own shadow.
 
 const Switches := preload("res://scripts/switches.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 ## --tree-shadow-decimate=off: keep all non-core leaf cards in tree shadow stand-ins (50% decimation off).
 static var tree_shadow_decimate: bool:
@@ -1692,11 +1693,11 @@ static func poll() -> bool:
 	for i in range(_running.size() - 1, -1, -1):
 		var entry: Array = _running[i]
 		if int(entry[0]) >= 0:  # -1: finish_all() already waited for it
-			if not WorkerThreadPool.is_task_completed(entry[0]):
+			if not JobPool.task_done(entry[0], "lods"):
 				continue
 			if finish_usec > 0 and finished > 0 and Time.get_ticks_usec() - t0 > finish_usec:
 				break  # the rest next frame
-			WorkerThreadPool.wait_for_task_completion(entry[0])
+			JobPool.task_finish(entry[0], "lods")
 		_running.remove_at(i)
 		finished += 1
 		var tf := Time.get_ticks_usec()
@@ -1742,7 +1743,7 @@ static func poll() -> bool:
 		var next: Array = _queue.pop_front()
 		var queued: Job = next[0]
 		var step := queued.run_levels if queued.proxy_done and queued.proxy else queued.run
-		_running.append([WorkerThreadPool.add_task(step, false, "model lods"), next[0], next[1], next[2]])
+		_running.append([JobPool.task(step, JobPool.FAR, "model lods", queued, "lods"), next[0], next[1], next[2]])
 	if done:
 		generation += 1
 	main_usec += Time.get_ticks_usec() - t0
@@ -1806,7 +1807,7 @@ static func busy() -> bool:
 static func finish_all() -> void:
 	for entry in _running:
 		if int(entry[0]) >= 0:
-			WorkerThreadPool.wait_for_task_completion(entry[0])
+			JobPool.task_finish(entry[0], "lods")
 			entry[0] = -1
 
 

@@ -18,18 +18,34 @@ static var _mutex := Mutex.new()
 static var _last := {}
 static var _queued := [false]
 static var _asked_usec := 0
+## Reads made straight from the main thread while the renderer runs on its own (each waits for it): the
+## stutter probe test's count.
+static var main_thread_reads := 0
+
+
+static func _count_main_read() -> void:
+	if OS.get_thread_caller_id() == OS.get_main_thread_id() and not RenderingServer.is_on_render_thread():
+		main_thread_reads += 1
 
 
 ## Whether the renderer runs on its own thread (reads from the main thread wait for it).
+## Asked on the main thread, from what runs: with one thread the renderer's thread is the main one (Godot 4.7
+## RenderingServerDefault sets server_thread = MAIN_ID), with its own thread it isn't, so `--render-thread
+## separate|safe` on the command line counts whatever the project setting or user://engine.cfg says. Off the
+## main thread (no way to ask there), the project setting.
 static func threaded() -> bool:
+	if OS.get_thread_caller_id() == OS.get_main_thread_id():
+		return not RenderingServer.is_on_render_thread()
 	return int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1)) == 2
 
 
 ## The numbers: keys draws, prims, objects, vmem (bytes), view_draws, view_prims, shadow_draws, shadow_prims,
 ## gpu_ms, cpu_ms (the last four only with a valid `vp`). Threaded: the last ones read on the render thread
-## (empty at first: use .get(key, 0)), a new read asked at most every `every` seconds.
-static func read(vp: RID = RID(), every := 0.0) -> Dictionary:
-	if old or not threaded():
+## (empty at first: use .get(key, 0)), a new read asked at most every `every` seconds. `force_copy`: the
+## render-thread copy even under `--render-reads=old` (the stutter probe, so an A/B of that switch doesn't
+## measure the probe's own reads).
+static func read(vp: RID = RID(), every := 0.0, force_copy := false) -> Dictionary:
+	if (old and not force_copy) or not threaded():
 		return _read_now(vp)
 	_mutex.lock()
 	var out := _last.duplicate()
@@ -53,6 +69,7 @@ static func read(vp: RID = RID(), every := 0.0) -> Dictionary:
 
 
 static func _read_now(vp: RID) -> Dictionary:
+	_count_main_read()
 	var v := {
 		"draws": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME),
 		"prims": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME),
@@ -96,8 +113,9 @@ static var _steps_queued := [false]
 ## {step: cpu ms}], each step named by the mark that starts it and summed over the frame's viewports;
 ## [] when Godot wasn't started with --gpu-profile (no marks), headless (no RenderingDevice), or nothing new.
 ## Threaded: read on the render thread (the RenderingDevice belongs to it) into a shared copy, one frame old.
-static func steps() -> Array:
-	if old or not threaded():
+## `force_copy` as read()'s.
+static func steps(force_copy := false) -> Array:
+	if (old and not force_copy) or not threaded():
 		return _steps_now()
 	_mutex.lock()
 	var out: Array = _steps_last[0] if not _steps_last.is_empty() else []
@@ -124,6 +142,7 @@ static var _steps_frame := -1
 
 
 static func _steps_now() -> Array:
+	_count_main_read()
 	var rd := RenderingServer.get_rendering_device()
 	if rd == null:
 		return []

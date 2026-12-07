@@ -174,6 +174,7 @@ enum {
 	RES_DEPTH,
 	RES_VELOCITY,
 	RES_OUTPUT,
+	RES_REACTIVE, // MotionFill's copy of the colour buffer's alpha: Godot's FSR 2.2 reactive mask.
 	RES_COUNT
 };
 
@@ -221,6 +222,9 @@ struct FrameParams {
 	char version[8];
 	bool driver_version;
 	bool debug_checking;
+	bool auto_exposure;
+	int experiment;
+	bool reactive;
 	int barrier_mode;
 };
 
@@ -476,7 +480,15 @@ static void fail(ZenithFsrUpscaler::State *s, int32_t p_code, const std::string 
 
 // (Re)creates AMD's context when the sizes, version or flags changed; false when there is none to use.
 static bool ensure_context(ZenithFsrUpscaler::State *s, const FrameParams *p, ID3D12Device *p_device) {
-	uint32_t flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+	uint32_t flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+	// Godot's FSR 2.2 runs with a fixed exposure (1, or the camera's own texture); AMD's reduction over a scene with
+	// glints (water, belts) drifts and blotches at low render scales (--fsr-auto-exposure=on = before).
+	if (p->experiment & 128) {
+		flags &= ~uint32_t(FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE);
+	}
+	if (p->auto_exposure) {
+		flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+	}
 	if (p->debug_checking) {
 		flags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
 	}
@@ -609,19 +621,42 @@ static void native_dispatch(const NativeCallbackInfo *p_info, void *p_userdata) 
 	d.depth = ffxApiGetResourceDX12((ID3D12Resource *)p_info->resources[RES_DEPTH], ffx_states[RES_DEPTH]);
 	d.motionVectors = ffxApiGetResourceDX12((ID3D12Resource *)p_info->resources[RES_VELOCITY], ffx_states[RES_VELOCITY]);
 	d.output = ffxApiGetResourceDX12((ID3D12Resource *)p_info->resources[RES_OUTPUT], ffx_states[RES_OUTPUT], FFX_API_RESOURCE_USAGE_UAV);
+	if (p->experiment & 256) {
+		static int logged = 0;
+		if (logged++ < 6) {
+			UtilityFunctions::print(String("AMD FSR inputs: formats color ") + String::num_int64(int64_t(d.color.description.format)) + " depth " + String::num_int64(int64_t(d.depth.description.format)) + " mv " + String::num_int64(int64_t(d.motionVectors.description.format)) + " output " + String::num_int64(int64_t(d.output.description.format)) + ", jitter " + String::num(p->jitter_x) + ", " + String::num(p->jitter_y) + ", render " + String::num_int64(p->render_w) + "x" + String::num_int64(p->render_h) + ", near " + String::num(p->z_near) + " far " + String::num(p->z_far) + " fov " + String::num(p->fovy) + " dt " + String::num(p->delta_ms));
+		}
+	}
 	typed_format(d.color);
 	typed_format(d.depth);
 	typed_format(d.motionVectors);
 	typed_format(d.output);
+	if (p->reactive) {
+		// Godot's FSR 2.2 gets the colour alpha as its reactive mask (belts' blur, fast UV scrolling, looks' marks).
+		d.reactive = ffxApiGetResourceDX12((ID3D12Resource *)p_info->resources[RES_REACTIVE], ffx_states[RES_REACTIVE]);
+		typed_format(d.reactive);
+	}
 	// Godot's motion vectors are previous minus current in UV units (scene_forward_clustered.glsl), jitter
 	// already taken out, as Godot's own FSR 2.2 hands them over (effects/fsr2.cpp): scale by the render size. The
 	// pixels Godot's motion pass didn't write (static objects: most of the screen) are filled in by MotionFill
 	// first; FSR 2.2 does that inside its shaders, AMD's runtime can't.
 	d.jitterOffset = { p->jitter_x, p->jitter_y };
 	d.motionVectorScale = { float(p->render_w), float(p->render_h) };
+	if (p->experiment & 1) {
+		d.motionVectorScale = { float(p->output_w), float(p->output_h) };
+	}
+	if (p->experiment & 2) {
+		d.jitterOffset = { -p->jitter_x, -p->jitter_y };
+	}
+	if (p->experiment & 4) {
+		d.jitterOffset = { p->jitter_x, -p->jitter_y };
+	}
+	if (p->experiment & 8) {
+		d.motionVectorScale = { -float(p->render_w), -float(p->render_h) };
+	}
 	d.renderSize = { p->render_w, p->render_h };
 	d.upscaleSize = { p->output_w, p->output_h };
-	d.enableSharpening = p->sharpness > 1e-6f;
+	d.enableSharpening = p->sharpness > 1e-6f && !(p->experiment & 16);
 	d.sharpness = p->sharpness;
 	d.frameTimeDelta = p->delta_ms;
 	d.preExposure = 1.0f;
@@ -665,6 +700,11 @@ void ZenithFsrUpscaler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_driver_version"), &ZenithFsrUpscaler::get_driver_version);
 	ClassDB::bind_method(D_METHOD("set_debug_checking", "on"), &ZenithFsrUpscaler::set_debug_checking);
 	ClassDB::bind_method(D_METHOD("get_debug_checking"), &ZenithFsrUpscaler::get_debug_checking);
+	ClassDB::bind_method(D_METHOD("set_reactive_max", "v"), &ZenithFsrUpscaler::set_reactive_max);
+	ClassDB::bind_method(D_METHOD("set_reactive", "on"), &ZenithFsrUpscaler::set_reactive);
+	ClassDB::bind_method(D_METHOD("set_experiment", "e"), &ZenithFsrUpscaler::set_experiment);
+	ClassDB::bind_method(D_METHOD("set_auto_exposure", "on"), &ZenithFsrUpscaler::set_auto_exposure);
+	ClassDB::bind_method(D_METHOD("get_auto_exposure"), &ZenithFsrUpscaler::get_auto_exposure);
 	ClassDB::bind_method(D_METHOD("set_barrier_mode", "mode"), &ZenithFsrUpscaler::set_barrier_mode);
 	ClassDB::bind_method(D_METHOD("get_barrier_mode"), &ZenithFsrUpscaler::get_barrier_mode);
 	ClassDB::bind_method(D_METHOD("set_fill_motion_vectors", "on"), &ZenithFsrUpscaler::set_fill_motion_vectors);
@@ -846,9 +886,20 @@ void ZenithFsrUpscaler::_render(Object *p_render_data) {
 	snprintf(p->version, sizeof(p->version), "%s", v.get_data());
 	p->driver_version = driver_version;
 	p->debug_checking = debug_checking;
+	p->auto_exposure = auto_exposure;
+	p->experiment = experiment;
+	p->reactive = reactive;
 	p->barrier_mode = barrier_mode;
 	// Godot's unwritten motion vectors filled in (a compute pass recorded here, before the dispatch reads it).
-	const RID motion = fill_motion_vectors ? s->fill.process(rd, in) : velocity;
+	s->fill.reactive_max = reactive_max;
+	const RID filled = s->fill.process(rd, in);
+	const RID motion = fill_motion_vectors ? filled : velocity;
+	const RID reactive_mask = s->fill.reactive_mask();
+	if (!reactive_mask.is_valid()) {
+		delete p;
+		s->failures++;
+		return;
+	}
 	TypedArray<RID> textures;
 	PackedInt32Array usages;
 	textures.push_back(color);
@@ -859,6 +910,8 @@ void ZenithFsrUpscaler::_render(Object *p_render_data) {
 	usages.push_back(USAGE_TEXTURE_SAMPLE);
 	textures.push_back(output);
 	usages.push_back(USAGE_STORAGE_IMAGE_READ_WRITE);
+	textures.push_back(reactive_mask);
+	usages.push_back(USAGE_TEXTURE_SAMPLE);
 	int64_t err = rd->call("native_callback_add", int64_t(intptr_t(&native_dispatch)), int64_t(intptr_t(p)), textures, usages);
 	if (err != 0) {
 		delete p;

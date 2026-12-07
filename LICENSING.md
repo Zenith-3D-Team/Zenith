@@ -38,9 +38,14 @@ beside them:
 
 - AMD FSR SDK signed runtime libraries (`amd_fidelityfx_*.dll`), under AMD's FSR SDK licence
   (its `license.md` is shipped beside them in `vendor/amd/`);
-- NVIDIA DLSS and NVIDIA Streamline runtime libraries (`nvngx_*.dll`, `sl.*.dll`), under the NVIDIA
-  RTX SDKs License and Streamline's licence. Zenith does not ship these: you get them from NVIDIA
-  and put them in `vendor/nvidia/` yourself, and this permission covers Zenith loading them there.
+- NVIDIA DLSS runtime libraries (`nvngx_*.dll`), under the NVIDIA RTX SDKs License. Zenith does not
+  ship these: you get them from NVIDIA and put them in `vendor/nvidia/` yourself, and this permission
+  covers Zenith loading them there;
+- NVIDIA Streamline (`sl.*.dll`), which connects Zenith to DLSS. The Windows download ships Zenith's
+  own build of it in `vendor/nvidia/`, compiled from NVIDIA's MIT-licensed source (v2.14.16) with
+  Zenith's patches that take out its downloader and updater (`tools/dlss/`); Streamline's MIT licence
+  is shipped beside it as `license.txt`. MIT is compatible with the GPL; this permission covers
+  Streamline passing Zenith's frames to NVIDIA's DLSS libraries above.
 
 This permission covers those libraries only. Zenith's own code that calls them stays under the GPL,
 with its full source. Zenith works without them: delete the `vendor` folder and the matching
@@ -51,10 +56,12 @@ remove it.
 
 These keep their own terms. They are separate works shipped alongside Zenith:
 
-- **A Windows download's `vendor/` folder** (AMD's FSR runtime libraries; NVIDIA's DLSS and
-  Streamline files if you put them there yourself, never shipped by Zenith): © Advanced Micro
-  Devices, Inc. and © NVIDIA Corporation. Closed-source, under their own licences (AMD's
-  `license.md` is in the folder); you may not reverse engineer them or pass them on apart from Zenith.
+- **A Windows download's `vendor/` folder:** `vendor/amd/` holds AMD's FSR runtime libraries,
+  © Advanced Micro Devices, Inc., closed-source under AMD's licence (its `license.md` is in the
+  folder); you may not reverse engineer them or pass them on apart from Zenith. `vendor/nvidia/`
+  holds Zenith's build of NVIDIA Streamline, © NVIDIA Corporation, under the MIT licence in its
+  `license.txt`, and NVIDIA's DLSS file (`nvngx_dlss.dll`) if you put it there yourself, closed-source
+  under NVIDIA's licence and never shipped by Zenith.
 - **`client/assets/branding/`** (Zenith's logo and icon, `client/icon.png`, `client/icon.ico`):
   © David (Vasillo). Used in Zenith with his permission; see the folder's README.
 - **A download's `models/Zenith.zip`**, the Zenith model pack (the development builds carry
@@ -66,9 +73,10 @@ These keep their own terms. They are separate works shipped alongside Zenith:
   printable release (listed in
   [client/assets/models/packs/wube3dp/CREDITS.md](client/assets/models/packs/wube3dp/CREDITS.md)),
   under Wube's CC BY-NC licence.
-- **`addons-src/immersive-weather/sounds/`** (wind, rain and thunder audio clips):
+- **The Immersive Weather add-on's `sounds/`** (wind, rain and thunder audio clips; the add-on is its own
+  repo, [Zenith-Immersive-Weather](https://github.com/Zenith-3D-Team/Zenith-Immersive-Weather), and in the downloads as `addons/immersive-weather_<version>.zip`):
   from *Weather Elements* by Helton Yan (https://heltonyan.itch.io/weatherelements), CC BY 4.0;
-  see [addons-src/immersive-weather/CREDITS.md](addons-src/immersive-weather/CREDITS.md).
+  see that repo's [CREDITS.md](https://github.com/Zenith-3D-Team/Zenith-Immersive-Weather/blob/main/CREDITS.md).
 - **Factorio** itself and its graphics, sounds and fonts are © Wube Software and aren't part of
   Zenith: the client reads them from your own Factorio install.
 

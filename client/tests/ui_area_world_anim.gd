@@ -686,7 +686,7 @@ func _surface_change() -> void:
 	var entry: Array = w._terrain_jobs.get(Vector2i.ZERO, [])
 	check(entry.size() == 5, "a chunk's ground is built on a worker")
 	if entry.size() == 5:
-		WorkerThreadPool.wait_for_task_completion(entry[0])
+		preload("res://scripts/world/job_pool.gd").task_finish(entry[0], "terrain")
 		w._terrain_jobs.erase(Vector2i.ZERO)
 		first.apply_terrain(entry[1])
 		w._keep_terrain(Vector2i.ZERO, int(entry[3]), int(entry[4]), first)  # as if every picture were loaded
@@ -714,7 +714,7 @@ func _surface_change() -> void:
 		w._start_terrain_jobs()
 		check(w._terrain_jobs.has(Vector2i.ZERO), "the same chunk on another surface: built, not taken from the first")
 		for e: Array in w._terrain_jobs.values():
-			WorkerThreadPool.wait_for_task_completion(e[0])
+			preload("res://scripts/world/job_pool.gd").task_finish(e[0], "terrain")
 		w._terrain_jobs.clear()
 	w.reset()
 	check(w.terrain_cache_size() == 0, "another game forgets the kept meshes")
@@ -1050,6 +1050,60 @@ func _tree_crowns() -> void:
 		"#22: InserterArms._update_rest duplicates live map so mutating caller's dict preserves _rest_live")
 	arms.queue_free()
 	arms_w.free()
+
+
+## --timed-shaders-ahead: the model shaders' TIME variants come from the worker's job (made off the
+## main thread), each with the define and its own code, and timed_shader hands those out.
+func _timed_ahead() -> void:
+	var Looks: GDScript = ModelLibrary.Looks
+	Looks.timed_ahead()
+	var until := Time.get_ticks_msec() + 10000
+	while int(Looks._ahead_job) >= 0 and Time.get_ticks_msec() < until:
+		Looks.timed_ahead()
+		await get_tree().process_frame
+	var base := load("res://shaders/factorio_material.gdshader") as Shader
+	var timed: Shader = Looks.timed_shader(base)
+	check(timed != null and timed != base and timed.code.contains(Looks.TIMED_DEFINE), "timed_ahead: factorio_material's TIME variant made")
+	var all_ahead := true
+	for path: String in Looks.STATIC_MV_SHADERS:
+		var sh := load(path) as Shader
+		all_ahead = all_ahead and (Looks._timed_shaders as Dictionary).has(sh)
+	check(all_ahead, "timed_ahead: every model shader's TIME variant made ahead, before any creature asked")
+	check(Looks.timed_shader(base) == timed, "timed_ahead: the same variant handed out again")
+
+
+## --anim-write-hoist: _write's per-part answers kept on the group give the same custom data as asking
+## for each instance (a splitter roller, a scattered cycle part and a plain part), and are kept on it.
+func _anim_write_hoist() -> void:
+	var anim := AnimScript.new()
+	add_child(anim)
+	var roller := ModelLibrary.AnimPart.new()
+	roller.kind = "baked"
+	roller.roller = true
+	roller.model = "splitter"
+	var plain := ModelLibrary.AnimPart.new()
+	plain.kind = "spin_drill"
+	plain.model = "burner-mining-drill"
+	var was: bool = AnimScript.write_hoist
+	var same := true
+	var unit := 9700
+	for part: ModelLibrary.AnimPart in [roller, plain]:
+		var outs: Array = []
+		for hoist in [false, true]:
+			unit += 1
+			AnimScript.write_hoist = hoist
+			var group := _anim_group(part, unit, Transform3D(Basis(), Vector3(3.5, 0.0, 4.5)))
+			group.kind = AnimScript.KIND_TIMED
+			var working := {unit: 1}
+			anim._write(group, 0, working)
+			var c: Color = group.customs[0]
+			outs.append([c.g, c.b])  # (r: the time since the state's start, different units)
+			if hoist:
+				check(group._part_known and group._p_roller == (part == roller), "anim_write_hoist: %s's answers kept on its group" % part.kind)
+		same = same and outs[0] == outs[1]
+	AnimScript.write_hoist = was
+	check(same, "anim_write_hoist: the same custom data as asking for each instance")
+	anim.queue_free()
 
 
 func _creature_motion() -> void:

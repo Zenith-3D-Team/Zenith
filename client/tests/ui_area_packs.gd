@@ -1318,7 +1318,7 @@ func _model_packs_layout() -> void:
 	var dir := OS.get_user_data_dir().path_join("ui-test-model-packs-layout")
 	var chest := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path(_own_glb("wooden-chest")))
 	var fixture: Array = []
-	for i in 6:
+	for i in 5:
 		var file := dir.path_join("Pack %d/wooden-chest.glb" % (i + 1))
 		DirAccess.make_dir_recursive_absolute(file.get_base_dir())
 		var f := FileAccess.open(file, FileAccess.WRITE)
@@ -1329,16 +1329,16 @@ func _model_packs_layout() -> void:
 	var order_was: Variant = Settings.get_value("model_packs", "order")
 	var off_was: Variant = Settings.get_value("model_packs", "off")
 	Settings.set_value("model_packs", "order", [])
-	Settings.set_value("model_packs", "off", ["dir:Pack 6"])
-	# A seventh pack refused for a copy of the (stand-in) install's file: its red card in Available.
-	var copy_file := dir.path_join("Pack 7/art/borrowed.png")
+	Settings.set_value("model_packs", "off", ["dir:Pack 5"])
+	# A sixth pack refused for a copy of the (stand-in) install's file: its red card in Available.
+	var copy_file := dir.path_join("Pack 6/art/borrowed.png")
 	var fake_data := _copy_fixture(copy_file, dir.path_join("fake-install"))
-	var pack7 := dir.path_join("Pack 7/wooden-chest.glb")
-	var f7 := FileAccess.open(pack7, FileAccess.WRITE)
-	f7.store_buffer(chest)
-	f7.close()
+	var pack6 := dir.path_join("Pack 6/wooden-chest.glb")
+	var f6 := FileAccess.open(pack6, FileAccess.WRITE)
+	f6.store_buffer(chest)
+	f6.close()
 	ModelPacks.PackCheck.test_install = fake_data
-	ModelPacks.configure(dir, [], ["dir:Pack 6"])
+	ModelPacks.configure(dir, [], ["dir:Pack 5"])
 	ModelPacks.wait()
 	ModelPacks.folder = dir
 	var sizes := [Vector2(1280, 720), Vector2(1920, 1080), Vector2(2560, 1440)]
@@ -1395,9 +1395,8 @@ func _model_packs_layout() -> void:
 					for row in selected.get_children():
 						if row.has_meta("pack"):
 							rows += 1
-							if str(row.get_meta("pack")) != ModelPacks.FACTORIO_ID:
-								all_in = all_in and shown.encloses((row as Control).get_global_rect())
-					check(rows >= 8 and all_in, "every Selected row (%d, five packs over the three built in) in view without scrolling at 1080p" % rows)
+							all_in = all_in and shown.encloses((row as Control).get_global_rect())
+					check(rows >= 8 and all_in, "every Selected row (%d, four packs over the four built in) in view without scrolling at 1080p" % rows)
 					var grid := w.find_child("Models", true, false) as GridContainer
 					check(grid.columns >= 2, "the models in columns as wide as fit: %d" % grid.columns)
 				var sel := w.find_child("Selected", true, false) as Control
@@ -1495,10 +1494,10 @@ func _model_packs_layout() -> void:
 	ModelPacks.folder = saved_folder
 	ModelPacks.PackCheck.test_install = null
 	ModelPacks.PackCheck.forget()
-	for file: String in [copy_file, pack7]:
+	for file: String in [copy_file, pack6]:
 		DirAccess.remove_absolute(file)
 	DirAccess.remove_absolute(copy_file.get_base_dir())
-	DirAccess.remove_absolute(pack7.get_base_dir())
+	DirAccess.remove_absolute(pack6.get_base_dir())
 	Settings.set_value("model_packs", "order", order_was)
 	Settings.set_value("model_packs", "off", off_was)
 	for file: String in fixture:
@@ -2317,6 +2316,7 @@ func _twelfth_list(hud: Hud) -> void:
 	check(button.visible and button.position.is_equal_approx(Kit.pxv(8, 8)), "M4: the button is back in the corner with the screen closed")
 	ui.show_factorio = show_was
 	m.techs = saved_techs
+	m.techs_rev += 1
 	m.handle({"t": "rs", "cur": "", "pr": 0, "q": []})
 	await get_tree().process_frame
 

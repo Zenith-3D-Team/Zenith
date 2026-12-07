@@ -1,5 +1,9 @@
 extends "res://tests/ui_test_base.gd"
 ## UI test sections: hud.
+const Sfx := preload("res://scripts/fx/sfx.gd")
+const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
+const CraftingPanelScript := preload("res://scripts/ui/factorio/crafting_panel.gd")
+const ModelPreviewScript := preload("res://scripts/ui/factorio/model_preview.gd")
 
 func _hud(hud: Hud, player: Node) -> void:
 	var ui = hud.ui
@@ -52,6 +56,7 @@ func _hud(hud: Hud, player: Node) -> void:
 	var tech := {"order": "a", "prerequisites": [], "ingredients": [], "count": 10, "seconds": 10.0, "state": 1, "trigger": "",
 		"effects": [], "level": 1, "max_level": 1, "trigger_detail": [], "saved": 0.0, "formula": ""}
 	m.techs["automation"] = tech.duplicate()
+	m.techs_rev += 1
 	m.handle({"t": "rs", "cur": "automation", "pr": 100, "q": []})
 	m.handle({"t": "rs", "cur": "", "pr": 0, "q": []})  # cancelled, not finished
 	await get_tree().process_frame
@@ -61,6 +66,7 @@ func _hud(hud: Hud, player: Node) -> void:
 	await get_tree().process_frame
 	check(not r._hint.visible and r._name.visible and r._percent.text == "37%", "researching: the name, the bar and the percentage: %s" % r._percent.text)
 	m.techs["automation"]["state"] = 2
+	m.techs_rev += 1
 	m.handle({"t": "rs", "cur": "", "pr": 0, "q": []})
 	await get_tree().process_frame
 	check(r.finished == "automation" and r._name.text.ends_with("finished. Press T.") and r._percent.text == "100%",
@@ -68,6 +74,7 @@ func _hud(hud: Hud, player: Node) -> void:
 	m.handle({"t": "rs", "cur": "automation", "pr": 0, "q": []})
 	check(r.finished == "", "the next research clears it")
 	m.techs["automation"]["ingredients"] = [["automation-science-pack", 1]]
+	m.techs_rev += 1
 	var now := Time.get_ticks_msec()
 	r._samples.clear()
 	r.note_progress(now - 30000, "automation", 2.0)
@@ -81,6 +88,7 @@ func _hud(hud: Hud, player: Node) -> void:
 	rtip.free()
 	m.techs.clear()
 	m.techs.merge(saved_techs)
+	m.techs_rev += 1
 
 	# --- the shortcut bar: every shortcut, the chooser -------------------------------------------
 	var bar = ui.shortcuts
@@ -292,6 +300,40 @@ func _hud(hud: Hud, player: Node) -> void:
 			trash_box.button_pressed = true
 		var sw := sent_one("set_char_requests")
 		check(sw.get("trash") == 1 and not sw.has("l"), "Trash unrequested with sections sends the switch only, no flat request list: %s" % [sw])
+		# "Add a request" answered by the picker after the tab was redrawn (its sections holder freed): the owner's
+		# repeated `space_panels.gd:350` error (_default_stack_size on Nil) and no request; now it is sent.
+		var holder: Node = null
+		for c in w._logistics.get_children():
+			if c.get("_last") is Dictionary and c.get("model") != null:  # character_window.gd CharacterSections
+				holder = c
+		var fake_picker := AnswerPicker.new()
+		var add_slot: Control = null
+		if holder != null:
+			holder.set("picker", fake_picker)
+			holder.set("held_item", Callable())
+			for b in _all_slots(holder):
+				if b.tooltip_text.begins_with("Add a request") or str(b.get("tip_title")) == "Add a request":
+					add_slot = b
+					break
+		check(add_slot != null, "the sections holder's empty request slot")
+		if add_slot != null:
+			add_slot.clicked.emit(MOUSE_BUTTON_LEFT, false)
+			w._logistics_sig = "-"
+			w._refresh_logistics()
+			await get_tree().process_frame
+			check(not is_instance_valid(holder), "the holder freed by the redraw")
+			sent()
+			if fake_picker.answer.is_valid():
+				fake_picker.answer.call("item", "copper-plate")
+			var asked := sent().filter(func(msg: Dictionary) -> bool: return JSON.stringify(msg).contains("copper-plate"))
+			var want := SpacePanels._stack_size_of(m, "copper-plate")
+			var row: Array = []
+			if asked.size() == 1:
+				for req in asked[0].get("f", []):
+					if req is Array and str(req[0]) == "copper-plate":
+						row = req
+			check(fake_picker.answer.is_valid() and row.size() >= 3 and int(row[2]) == want and want > 0,
+				"a request picked after the tab was redrawn is still sent with the stack size (%d): %s" % [want, asked])
 		m.set("char_sections", null)
 	ui.close_all()
 
@@ -332,6 +374,129 @@ func _hud(hud: Hud, player: Node) -> void:
 	await get_tree().process_frame
 	check(not ui.chat.backdrop_shown, "closed: no backdrop")
 	sent()
+
+	# H3: Shift+wheel horizontal scroll in scroll panes (switch on and --shift-wheel-hscroll=off).
+	# Keep the test scroll pane within the headless root viewport (64x64) so gui_get_hovered_control() resolves.
+	var h3_frame := PanelContainer.new()
+	h3_frame.position = Vector2.ZERO
+	h3_frame.mouse_filter = Control.MOUSE_FILTER_STOP
+	ui.add_child(h3_frame)
+	var h3_scroll := ScrollContainer.new()
+	h3_scroll.custom_minimum_size = Vector2(48, 36)
+	h3_frame.add_child(h3_scroll)
+	var h3_row := HBoxContainer.new()
+	h3_scroll.add_child(h3_row)
+	var h3_preview := ModelPreviewScript.new()
+	h3_preview.custom_minimum_size = Vector2(24, 32)
+	h3_preview.interactive = true
+	h3_preview.shown_mesh = BoxMesh.new()
+	h3_row.add_child(h3_preview)
+	var h3_wide := Button.new()
+	h3_wide.custom_minimum_size = Vector2(200, 32)
+	h3_wide.text = "WideH3"
+	h3_row.add_child(h3_wide)
+	await get_tree().process_frame
+	await get_tree().process_frame
+
+	var push_wheel := func(at: Vector2, idx: int, shift: bool) -> void:
+		var mm := InputEventMouseMotion.new()
+		mm.position = at
+		mm.global_position = at
+		get_viewport().push_input(mm)
+		var ev := InputEventMouseButton.new()
+		ev.button_index = idx
+		ev.pressed = true
+		ev.shift_pressed = shift
+		ev.position = at
+		ev.global_position = at
+		ev.factor = 1.0
+		get_viewport().push_input(ev)
+
+	var h3_input := PlayerInput.new()
+	var h3_rig := CameraRig.new()
+	h3_input.hud = hud
+	h3_input.rig = h3_rig
+	var preview_center: Vector2 = h3_preview.get_global_rect().get_center()
+	var btn_center: Vector2 = Vector2(h3_scroll.get_global_rect().position.x + 40.0, h3_scroll.get_global_rect().get_center().y)
+	var cam_was: float = h3_rig._distance_goal
+	var preview_zoom_was: float = h3_preview.zoom
+	push_wheel.call(preview_center, MOUSE_BUTTON_WHEEL_DOWN, true)
+	var hovered_after_preview: bool = ui.shift_wheel_leaks(false)
+	await get_tree().process_frame
+	check(h3_scroll.scroll_horizontal > 0 and is_equal_approx(h3_preview.zoom, preview_zoom_was)
+		and hovered_after_preview,
+		"H3: Shift+wheel over interactive ModelPreview inside horizontal ScrollContainer scrolls pane sideways without zooming preview: h=%d zoom=%.2f hscroll=%s" % [
+			h3_scroll.scroll_horizontal, h3_preview.zoom, hovered_after_preview])
+
+	# Edge suppression: at scroll_horizontal == 0, Shift+wheel UP must not leak to PlayerInput camera zoom or held blueprint book.
+	h3_scroll.scroll_horizontal = 0
+	await get_tree().process_frame
+	cam_was = h3_rig._distance_goal
+	push_wheel.call(btn_center, MOUSE_BUTTON_WHEEL_UP, true)
+	var edge_ev := InputEventMouseButton.new()
+	edge_ev.button_index = MOUSE_BUTTON_WHEEL_UP
+	edge_ev.pressed = true
+	edge_ev.shift_pressed = true
+	edge_ev.position = btn_center
+	edge_ev.global_position = btn_center
+	h3_input._mouse_button(edge_ev)
+	await get_tree().process_frame
+	check(h3_scroll.scroll_horizontal == 0 and is_equal_approx(h3_rig._distance_goal, cam_was),
+		"H3: Shift+wheel at left edge of horizontal ScrollContainer does not leak to PlayerInput camera zoom: cam=%.2f vs %.2f" % [
+			h3_rig._distance_goal, cam_was])
+
+	# Minimap Shift+wheel still zooms when not over a horizontal ScrollContainer.
+	var mm_zoom_was := float(ui.minimap.settings.get_value("map/minimap_zoom"))
+	if ui.minimap.visible:
+		push_wheel.call(ui.minimap._area.get_global_rect().get_center(), MOUSE_BUTTON_WHEEL_UP, true)
+		var mm_hscroll: bool = ui.shift_wheel_leaks(true)
+		await get_tree().process_frame
+		check(float(ui.minimap.settings.get_value("map/minimap_zoom")) > mm_zoom_was and not mm_hscroll,
+			"H3: minimap Shift+wheel zoom still works outside ScrollContainer")
+		ui.minimap.settings.set_value("map/minimap_zoom", mm_zoom_was)
+
+	# Switch off: --shift-wheel-hscroll=off restores ModelPreview Shift+wheel zoom capture and edge leak.
+	Kit.shift_wheel_hscroll = false
+	h3_scroll.scroll_horizontal = 0
+	await get_tree().process_frame
+	preview_zoom_was = h3_preview.zoom
+	push_wheel.call(preview_center, MOUSE_BUTTON_WHEEL_UP, true)
+	await get_tree().process_frame
+	check(h3_scroll.scroll_horizontal == 0 and h3_preview.zoom < preview_zoom_was,
+		"H3: --shift-wheel-hscroll=off lets ModelPreview capture Shift+wheel zoom again: h=%d zoom=%.2f->%.2f" % [
+			h3_scroll.scroll_horizontal, preview_zoom_was, h3_preview.zoom])
+	cam_was = h3_rig._distance_goal
+	push_wheel.call(btn_center, MOUSE_BUTTON_WHEEL_UP, true)
+	h3_input._mouse_button(edge_ev)
+	var off_hscroll: bool = ui.shift_wheel_leaks(true)
+	await get_tree().process_frame
+	check(h3_rig._distance_goal < cam_was and not off_hscroll,
+		"H3: --shift-wheel-hscroll=off restores edge-leak to camera zoom: %.2f->%.2f" % [cam_was, h3_rig._distance_goal])
+	Kit.shift_wheel_hscroll = true
+	# A vertical-only pane inside the sideways one that still has room to scroll the way the notch goes is not
+	# a leak: the guard must leave that notch to it. Without room it is swallowed, as before.
+	var h3_in := ScrollContainer.new()
+	h3_in.custom_minimum_size = Vector2(40, 20)
+	h3_in.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	var h3_col := VBoxContainer.new()
+	var h3_tall := Button.new()
+	h3_tall.custom_minimum_size = Vector2(30, 100)
+	h3_col.add_child(h3_tall)
+	h3_in.add_child(h3_col)
+	h3_row.add_child(h3_in)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	h3_in.scroll_vertical = 0
+	check(Kit.shift_wheel_leaks(h3_tall, true) and not Kit.shift_wheel_leaks(h3_tall, false),
+		"H3: Shift+wheel over a vertical pane inside a sideways one: swallowed up at its top (no room), left to it down (room)")
+	h3_in.scroll_vertical = 100000
+	await get_tree().process_frame
+	check(not Kit.shift_wheel_leaks(h3_tall, true) and Kit.shift_wheel_leaks(h3_tall, false),
+		"H3: ... and the other way round at its bottom")
+	h3_rig.free()
+	h3_input.free()
+	h3_frame.queue_free()
+	await get_tree().process_frame
 
 
 ## The information windows: the alert bar (`al`: buttons, counts, tooltips, clicking through the
@@ -400,6 +565,33 @@ func _info(hud: Hud, player: Node) -> void:
 		"alert icons are drawn only over entities the world has (a mined drill's goes, a train's follows its locomotive): %s" % [icons.shown])
 	check(icons.placed.get("train_fuel", []).size() == 1 and (icons.placed["train_fuel"][0] as Vector3).x == 30.0,
 		"the train's icon is over the locomotive where it is drawn: %s" % [icons.placed.get("train_fuel")])
+	# O4 (FFF-395): a train's state over its locomotive, from `tr`: "No path" flashing always, "Destination
+	# full" steady and only in Alt-mode; the alert list's no-path icon isn't drawn twice.
+	var state_movers := GDScript.new()
+	state_movers.source_code = "extends RefCounted\nfunc position_of(unit: int) -> Variant:\n\treturn {77: Vector3(30, 0, 4), 88: Vector3(50, 0, 4)}.get(unit)\n"
+	state_movers.reload()
+	icons.movers = state_movers.new()
+	m.handle({"t": "tr", "l": [[5, "no_path", 0, 0, 0, "", [77, 78]], [6, "destination_full", 0, 0, 0, "", [88]],
+		[7, "on_the_path", 0, 250, 0, "Iron", [99]], [8, "destination_full", 0, 0, 0, "", [404]]]})
+	m.handle({"t": "al", "l": [["train_path", 1, [[7680, 1024, 1, "locomotive", 77]]]]})
+	await get_tree().process_frame
+	var full_mesh := icons._meshes.get("train_destination_full") as MultiMeshInstance3D
+	var path_mesh := icons._meshes.get("train_no_path") as MultiMeshInstance3D
+	var path_blinks: bool = path_mesh != null and float((path_mesh.material_override as ShaderMaterial).get_shader_parameter("blink_period")) > 0.0
+	var full_steady: bool = full_mesh != null and float((full_mesh.material_override as ShaderMaterial).get_shader_parameter("blink_period")) == 0.0
+	check(icons.shown.get("train_no_path") == 1 and (icons.placed["train_no_path"][0] as Vector3).x == 30.0 and path_blinks
+		and icons.shown.get("train_destination_full") == 1 and (icons.placed["train_destination_full"][0] as Vector3).x == 50.0 and full_steady
+		and icons.shown.get("train_path") == 0,
+		"O4: no path (flashing) and destination full (steady) over the trains' front carriages, from tr; the alert's no-path icon not again: %s" % [icons.shown])
+	var alt_was: bool = ui.alt_mode
+	ui.set_alt_mode(false)
+	var hidden_off: bool = full_mesh != null and not full_mesh.visible and path_mesh.visible
+	ui.set_alt_mode(true)
+	var shown_on: bool = full_mesh != null and full_mesh.visible and path_mesh.visible
+	ui.set_alt_mode(alt_was)
+	check(hidden_off and shown_on, "O4: destination full only in Alt-mode (FFF-395), no path always")
+	m.handle({"t": "tr", "l": []})
+	icons.movers = fake_movers.new()
 	var fuel_button = ui.alerts._buttons.get("no_fuel")
 	check((fuel_button == null or not fuel_button.visible) and icons.shown.has("no_fuel"),
 		"no fuel is an icon over the entity, not on the alert bar, as in Factorio (H5)")
@@ -851,6 +1043,67 @@ func _info(hud: Hud, player: Node) -> void:
 	check(silent == 2 and beeps[0] == 3, "alert sound: --alert-sounds=off is silent as before; on, the next destroyed entity beeps: %d %d" % [silent, beeps[0]])
 	check(ac.TYPES.any(func(t: Array) -> bool: return t[0] == "Pipeline overextended" and t[2] == "pipeline"),
 		"Alerts configuration: Pipeline overextended is the bar's pipeline alert (its Disabled and Latest work)")
+	# M7: right click on an alert button mutes that kind. A Zenith extra, off by default: `--alert-rmb-mute=on`.
+	var said_m7: Array = []
+	var on_m7_say := func(txt: String) -> void: said_m7.append(txt)
+	bar.say.connect(on_m7_say)
+	al.call([["destroyed", 1, [[10100, 0, 1, "stone-wall", 0]]]])
+	await get_tree().process_frame
+	var d_btn: Alerts.AlertButton = bar._buttons.get("destroyed")
+	var rmb_mute := InputEventMouseButton.new()
+	rmb_mute.button_index = MOUSE_BUTTON_RIGHT
+	rmb_mute.pressed = true
+	var was_rmb: bool = Alerts.rmb_mute_on
+	# Default (no switch): nothing changes.
+	var muted_start: Array = ac.muted().duplicate()
+	Alerts.rmb_mute_on = false
+	bar.refresh_muted()
+	d_btn.gui_input.emit(rmb_mute)
+	var tip_off: Array = bar.tooltip_lines("destroyed")
+	check(not bar.muted_kinds.has("destroyed") and not ac.muted().has("Entity destroyed") and not d_btn.muted and said_m7.is_empty()
+		and not tip_off.any(func(l: Array) -> bool: return str(l[0]).begins_with("Right-click:") or str(l[0]).begins_with("Muted")),
+		"M7: default (off): right-click does nothing, no Right-click/Muted lines, no mark, no message: %s" % [tip_off])
+	Alerts.rmb_mute_on = true
+	bar.refresh_muted()
+	d_btn.gui_input.emit(rmb_mute)
+	check(bar.muted_kinds.has("destroyed") and ac.muted().has("Entity destroyed")
+		and d_btn.visible and d_btn.muted and said_m7 == ["Muted: Entity destroyed"],
+		"M7: --alert-rmb-mute=on: right-click on destroyed mutes it once, keeps the button visible/marked, saves it & says: %s %s" % [bar.muted_kinds, said_m7])
+	check(ac.muted().count("Entity destroyed") == 1 and bar.muted_kinds.count("destroyed") == 1, "M7: one path, no double toggle")
+	var tip_muted: Array = bar.tooltip_lines("destroyed")
+	check(tip_muted.any(func(l: Array) -> bool: return str(l[0]) == "Muted (alert sound off)")
+		and tip_muted.any(func(l: Array) -> bool: return str(l[0]) == "Right-click: unmute"),
+		"M7: muted alert tooltip shows muted state & unmute hint: %s" % [tip_muted])
+	var before_muted_beep: int = beeps[0]
+	al.call([["destroyed", 2, [[10100, 0, 1, "stone-wall", 0], [10200, 0, 1, "stone-wall", 0]]]])
+	check(beeps[0] == before_muted_beep, "M7: alert muted by right-click makes no beep: %d vs %d" % [beeps[0], before_muted_beep])
+	said_m7.clear()
+	d_btn.gui_input.emit(rmb_mute)
+	check(not bar.muted_kinds.has("destroyed") and not ac.muted().has("Entity destroyed")
+		and not d_btn.muted and said_m7 == ["Unmuted: Entity destroyed"],
+		"M7: second right-click unmutes alert and syncs AlertsConfig: %s %s" % [bar.muted_kinds, said_m7])
+	var tip_unmuted: Array = bar.tooltip_lines("destroyed")
+	check(tip_unmuted.any(func(l: Array) -> bool: return str(l[0]) == "Right-click: mute"),
+		"M7: unmuted alert tooltip shows Right-click: mute: %s" % [tip_unmuted])
+	# Every muteable kind has a TYPES row and a KINDS entry; a KINDS kind without a row is refused, nothing saved.
+	var type_kinds: Array = ac.muteable_kinds()
+	var rows_ok := true
+	for tk in type_kinds:
+		rows_ok = rows_ok and Alerts.KINDS.has(tk)
+	check(rows_ok and bar.muteable_kinds == type_kinds, "M7: every muteable kind is an alert bar kind: %s" % [type_kinds])
+	var refused_ok := true
+	for kk in Alerts.KINDS.keys():
+		var has_row: bool = type_kinds.has(kk)
+		var before_muted: Array = ac.muted().duplicate()
+		said_m7.clear()
+		var did: bool = bar.toggle_mute(str(kk))
+		refused_ok = refused_ok and did == has_row and (has_row or (ac.muted() == before_muted and said_m7.is_empty() and not bar.muted_kinds.has(kk)))
+		if did:
+			bar.toggle_mute(str(kk))  # back
+	check(refused_ok and ac.muted() == muted_start, "M7: each KINDS key either has a TYPES row (muted and saved) or is refused unsaved: %s" % [ac.muted()])
+	Alerts.rmb_mute_on = was_rmb
+	bar.refresh_muted()
+	bar.say.disconnect(on_m7_say)
 	bar.alert_beep = was_beep
 	m.alerts = had_alerts
 	m.alerts_changed.emit()
@@ -1084,7 +1337,7 @@ func _mod_windows(hud: Hud) -> void:
 		"mod windows: a switch's side is clicked to set it: %s" % [mg.sets_sent])
 	# A choose-elem-button opens Zenith's picker; the pick goes to the bridge (a signal as {type, name}).
 	var picked_kinds := []
-	var fake_picker := PickerStub.new()
+	var fake_picker := AnswerPicker.new()
 	fake_picker.opened = func(kinds: Array, cb: Callable) -> void:
 		picked_kinds.append(kinds)
 		cb.call("virtual", "signal-B")
@@ -2462,3 +2715,216 @@ func _alt_robot_items() -> void:
 ## Turrets (turrets.gd) from the mod's turret states: folded until a target comes, raised at
 ## Factorio's preparing_speed, turned at its rotation_speed, shots no faster than the cooldown, a
 ## laser's beam, folded again after the target has gone.
+
+
+## Factorio's GUI clicks (ui_sounds.gd, --ui-clicks): style.lua read with parents, type defaults, `{}`
+## for none and a switch's button sub-style; then real controls of the in-game windows clicked through
+## the hook with a recording player: a tab plays gui-tab, an item-group tab gui-square-button-large, a recipe slot the inventory-slot-button sound
+## at its 0.6, an inventory slot nothing, a right click nothing, a checkbox once even with its code's
+## own call, the close X the tool button; a menu's Back back_button's (gui-click), not gui-back; chat
+## and players' console sounds; old/off silent. Then, with the install there, the real style.lua's.
+func _ui_clicks(hud: Hud) -> void:
+	var ui = hud.ui
+	var US: GDScript = load("res://scripts/ui/factorio/ui_sounds.gd")
+	var SB: GDScript = load("res://scripts/fx/sound_bank.gd")
+	ui.close_all()
+	var fake := "data:extend({\n  {\n    type = \"gui-style\",\n    name = \"default\",\n    button =\n    {\n      type = \"button_style\",\n      -- a comment with a { brace\n      left_click_sound = \"__core__/sound/gui-click.ogg\"\n    },\n    slot =\n    {\n      type = \"button_style\",\n      parent = \"button\",\n      default_graphical_set = { base = {position = {0, 0}, size = 80} },\n      left_click_sound = { filename = \"__core__/sound/gui-inventory-slot-button.ogg\", volume = 0.6 }\n    },\n    slot_button = { type = \"button_style\", parent = \"slot\" },\n    red_slot_button = { type = \"button_style\", parent = \"slot_button\" },\n    inventory_slot = { type = \"button_style\", parent = \"slot\", left_click_sound = {} },\n    back_button = { type = \"button_style\", parent = \"dialog_button\" },\n    dialog_button = { type = \"button_style\", font = \"x\" },\n    frame_action_button = { type = \"button_style\", left_click_sound = {{ filename = \"__core__/sound/gui-tool-button.ogg\", volume = 1 }} },\n    tab = { type = \"tab_style\", left_click_sound = \"__core__/sound/gui-tab.ogg\" },\n    filter_group_tab = { type = \"button_style\", left_click_sound = { filename = \"__core__/sound/gui-square-button-large.ogg\" } },\n    checkbox = { type = \"checkbox_style\", left_click_sound = { filename = \"__core__/sound/gui-checkbox-click.ogg\" } },\n    switch =\n    {\n      type = \"switch_style\",\n      default_background = {position = {0, 96}, size = {64, 32}},\n      button = { type = \"button_style\", left_click_sound = { filename = \"__core__/sound/gui-switch.ogg\", volume = 0.7 } }\n    },\n    dropdown = { type = \"dropdown_style\", opened_sound = { filename = \"__core__/sound/gui-dropdown-open.ogg\" } }\n  }\n})\n"
+	var parsed: Dictionary = US.parse(fake)
+	check(parsed.size() == 13 and parsed["slot"]["parent"] == "button" and parsed["inventory_slot"]["click"] == {}
+		and parsed["slot"]["click"] == {"path": "core/sound/gui-inventory-slot-button.ogg", "volume": 0.6}
+		and parsed["switch"]["click"] == {"path": "core/sound/gui-switch.ogg", "volume": 0.7}
+		and parsed["frame_action_button"]["click"]["path"] == "core/sound/gui-tool-button.ogg"
+		and not parsed["slot_button"].has("click") and parsed["dropdown"]["opened"]["path"] == "core/sound/gui-dropdown-open.ogg",
+		"ui clicks: style.lua's styles, parents and sounds read (a brace in a comment, {} none, {{...}}, a switch's button): %s" % [parsed.keys()])
+	# The hook's table from the made-up file, whatever the install has.
+	US.reset()
+	US._styles = parsed
+	US._loaded_from = SB.data_dir()
+	check(US.style_sound("red_slot_button") == {"path": "core/sound/gui-inventory-slot-button.ogg", "volume": 0.6}
+		and US.style_sound("back_button")["path"] == "core/sound/gui-click.ogg" and US.style_sound("inventory_slot").is_empty()
+		and US.style_sound("nonexistent").is_empty(),
+		"ui clicks: through parents (red_slot_button -> slot), a parentless style's type default (back_button -> dialog_button -> button), {} none")
+	var heard: Array = []
+	var was_player: Callable = US.player
+	US.player = func(s: Dictionary) -> void: heard.append(s)
+	var was_mode := str(US.mode)
+	US.mode = "on"
+	var frame_end := func() -> void:
+		await get_tree().process_frame
+		await get_tree().process_frame
+	var files := func() -> Array:
+		return heard.map(func(s: Dictionary) -> String: return str(s.get("path", s.get("utility", ""))).get_file())
+	var before := int(US.played)
+	ui.toggle_inventory()
+	await frame_end.call()
+	var tab: Button = null
+	var group_tab: Button = null
+	var close_x: Button = null
+	var inv_slot: Button = null
+	var stack: Array = [ui.window]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is Button:
+			var v := str((n as Button).theme_type_variation)
+			if v == "FTab" and str(n.name) == "CraftingTab":  # the window's Crafting / Logistics tabs: Factorio's tab
+				tab = n
+			elif v == "FFrameAction" and close_x == null and n.is_visible_in_tree():
+				close_x = n
+			elif v == "FSlot" and str(n.get("slot_role")) == "main" and inv_slot == null and n.is_visible_in_tree():
+				inv_slot = n
+		if n.get_script() == CraftingPanelScript and group_tab == null:
+			# The crafting groups' tab as crafting_panel.gd makes it (the test's model has one group: none shown).
+			group_tab = n.call("_tab", "logistics")
+			ui.add_child(group_tab)
+		stack.append_array(n.get_children())
+	var recipe: Node = null  # any recipe slot (red or not: red_slot_button inherits slot_button; the sections before change the recipes)
+	stack = [ui.window]
+	while not stack.is_empty() and recipe == null:
+		var n: Node = stack.pop_back()
+		if n is Button and n.has_meta("recipe") and str((n as Button).theme_type_variation) in ["FSlotButton", "FRedSlotButton"] and not n.is_queued_for_deletion():
+			recipe = n
+		stack.append_array(n.get_children())
+	check(tab != null and group_tab != null and group_tab.has_meta("_ui_click_hooked") and close_x != null and inv_slot != null and recipe != null and recipe.has_meta("_ui_click_hooked")
+		and tab.has_meta("_ui_click_hooked"), "ui clicks: the character window's tab, frame action X, inventory and recipe slots are hooked: %s" % [
+		[tab, group_tab, close_x, inv_slot, recipe, recipe.has_meta("_ui_click_hooked") if recipe != null else null, US._roots]])
+	if tab == null or group_tab == null or close_x == null or inv_slot == null or recipe == null:
+		US.player = was_player
+		US.mode = was_mode
+		US.reset()
+		return
+	tab.pressed.emit()
+	await frame_end.call()
+	check(files.call() == ["gui-tab.ogg"], "ui clicks: a tab plays gui-tab: %s" % [heard])
+	heard.clear()
+	recipe.pressed.emit()
+	await frame_end.call()
+	check(heard.size() == 1 and str(heard[0].get("path")).ends_with("gui-inventory-slot-button.ogg") and is_equal_approx(float(heard[0].get("volume")), 0.6),
+		"ui clicks: a recipe slot plays gui-inventory-slot-button at 0.6: %s" % [heard])
+	heard.clear()
+	inv_slot.pressed.emit()
+	await frame_end.call()
+	check(heard.is_empty(), "ui clicks: an inventory slot plays no click (inventory_slot's {}): %s" % [heard])
+	var right := InputEventMouseButton.new()
+	right.button_index = MOUSE_BUTTON_RIGHT
+	right.pressed = true
+	recipe.gui_input.emit(right)
+	recipe.pressed.emit()
+	await frame_end.call()
+	check(heard.is_empty(), "ui clicks: a right click on a recipe slot plays no click: %s" % [heard])
+	var left := InputEventMouseButton.new()
+	left.button_index = MOUSE_BUTTON_LEFT
+	left.pressed = true
+	recipe.gui_input.emit(left)
+	heard.clear()
+	close_x.pressed.emit()
+	await frame_end.call()
+	check(files.call() == ["gui-tool-button.ogg"], "ui clicks: the frame action X plays gui-tool-button: %s" % [heard])
+	heard.clear()
+	var box := CheckBox.new()
+	box.pressed.connect(func() -> void: Sfx.play_ui("gui-checkbox-click"))  # as the menus' own code does
+	ui.add_child(box)
+	box.pressed.emit()
+	box.toggled.emit(true)
+	await frame_end.call()
+	check(files.call() == ["gui-checkbox-click.ogg"], "ui clicks: a checkbox plays once, not twice (its code's own call merged): %s" % [heard])
+	heard.clear()
+	var silent := Button.new()
+	silent.set_meta("ui_click", "")
+	var own := Button.new()
+	own.set_meta("ui_click", "utility:list_box_click")
+	ui.add_child(silent)
+	ui.add_child(own)
+	silent.pressed.emit()
+	await frame_end.call()
+	own.pressed.emit()
+	await frame_end.call()
+	check(heard == [{"utility": "list_box_click"}], "ui clicks: a control opts out or names its own: %s" % [heard])
+	heard.clear()
+	var sw = load("res://scripts/ui/factorio/switch.gd").new()
+	ui.add_child(sw)
+	sw.pick("right")
+	await frame_end.call()
+	check(heard == [{"path": "core/sound/gui-switch.ogg", "volume": 0.7}], "ui clicks: a switch plays its button's gui-switch at 0.7: %s" % [heard])
+	heard.clear()
+	# A menu's Back (menu_kit.gd's dialog row) with the menus' own gui-back call: back_button's sound.
+	var back := Button.new()
+	back.theme_type_variation = "FBackButton"
+	back.pressed.connect(func() -> void: Sfx.play_ui("gui-back"))
+	ui.add_child(back)
+	back.pressed.emit()
+	await frame_end.call()
+	check(files.call() == ["gui-click.ogg"], "ui clicks: a menu's Back plays back_button's gui-click, not gui-back: %s" % [heard])
+	heard.clear()
+	Sfx.play_ui("gui-back")  # alone (a key): through the table too
+	await frame_end.call()
+	check(files.call() == ["gui-click.ogg"], "ui clicks: an explicit gui-back alone plays back_button's: %s" % [heard])
+	heard.clear()
+	# Chat and the players' console lines.
+	var m = ui.model
+	US._players_seen = false  # the sections before may have had players of their own
+	m.handle({"t": "chat", "from": "someone", "text": "hello"})
+	m.handle({"t": "pl", "me": 1, "l": [[1, "me", 1, 0, 0, 0, 0, "nauvis", 0, 0, ""], [2, "other", 0, 0, 0, 0, 0, "nauvis", 0, 0, ""]]})
+	m.handle({"t": "pl", "me": 1, "l": [[1, "me", 1, 0, 0, 0, 0, "nauvis", 0, 0, ""], [2, "other", 1, 0, 0, 0, 0, "nauvis", 0, 0, ""]]})
+	m.handle({"t": "pl", "me": 1, "l": [[1, "me", 1, 0, 0, 0, 0, "nauvis", 0, 0, ""], [2, "other", 0, 0, 0, 0, 0, "nauvis", 0, 0, ""]]})
+	check(files.call() == ["console_message", "console_player_joined", "console_player_left"],
+		"ui clicks: a chat line, a player joining and leaving play the console sounds: %s" % [heard])
+	heard.clear()
+	m.console_line("[technology=automation] researched")  # the game's own line: no sender, its own sounds elsewhere
+	await frame_end.call()
+	check(heard.is_empty(), "ui clicks: the game's own console line (no sender) plays no console_message: %s" % [heard])
+	check(int(US.played) > before, "ui clicks: the in-game clicks counted rise from %d to %d" % [before, US.played])
+	heard.clear()
+	US.mode = "old"
+	tab.pressed.emit()
+	check(not US.takes("gui-click"), "ui clicks: --ui-clicks=old leaves the menus' own calls to Sfx")
+	await frame_end.call()
+	US.mode = "off"
+	recipe.pressed.emit()
+	check(US.takes("gui-back"), "ui clicks: --ui-clicks=off silences the menus' own calls too")
+	m.handle({"t": "chat", "from": "someone", "text": "hello"})
+	await frame_end.call()
+	check(heard.is_empty(), "ui clicks: old and off play nothing in the windows: %s" % [heard])
+	US.mode = "on"
+	heard.clear()
+	if is_instance_valid(group_tab):  # last: picking a group may rebuild the recipe slots
+		group_tab.pressed.emit()
+		await frame_end.call()
+	check(files.call() == ["gui-square-button-large.ogg"], "ui clicks: an item-group tab plays filter_group_tab's gui-square-button-large: %s" % [heard])
+	for c in [box, silent, own, sw, back, group_tab]:
+		c.queue_free()
+	ui.close_all()
+	# The player's install's own style.lua, when it is there.
+	US.reset()
+	if SB.data_dir() != "" and FileAccess.file_exists(SB.data_dir().path_join(US.FILE)):
+		check(US.style_sound("slot_button") == {"path": "core/sound/gui-inventory-slot-button.ogg", "volume": 0.6}
+			and US.style_sound("inventory_slot").is_empty() and US.style_sound("tool_equip_ammo_slot").is_empty()
+			and US.style_sound("back_button")["path"] == "core/sound/gui-click.ogg"
+			and US.style_sound("frame_action_button")["path"] == "core/sound/gui-tool-button.ogg"
+			and US.style_sound("tab")["path"] == "core/sound/gui-tab.ogg" and US.style_sound("technology_slot")["path"] == "core/sound/gui-square-button-large.ogg"
+			and US.style_sound("filter_group_tab")["path"] == "core/sound/gui-square-button-large.ogg"
+			and US.style_sound("switch") == {"path": "core/sound/gui-switch.ogg", "volume": 0.7}
+			and US.style_sound("slider")["path"] == "core/sound/gui-slider.ogg" and US.opened_sound("dropdown")["path"] == "core/sound/gui-dropdown-open.ogg",
+			"ui clicks: the install's style.lua gives Factorio's sounds (slot_button 0.6, inventory/weapon slots none, back_button gui-click...)")
+		for v: String in US.VARIATIONS:
+			var st := str(US.VARIATIONS[v])
+			check(st.begins_with("utility:") or US._styles.has(st), "ui clicks: %s's style %s is in the install's style.lua" % [v, st])
+	else:
+		print("ui clicks: no Factorio install, its style.lua not checked")
+	US.player = was_player
+	US.mode = was_mode
+
+
+class AnswerPicker extends RefCounted:
+	var answer := Callable()
+
+	func choose(_types: Array, cb: Callable) -> void:
+		answer = cb
+
+
+static func _all_slots(n: Node) -> Array:
+	var out: Array = []
+	if n.has_signal(&"clicked") and n is Control:
+		out.append(n)
+	for c in n.get_children():
+		out.append_array(_all_slots(c))
+	return out

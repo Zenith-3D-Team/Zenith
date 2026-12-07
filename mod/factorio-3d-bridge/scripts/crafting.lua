@@ -6,6 +6,7 @@
 
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
+local inventory = require("scripts.inventory")
 
 local M = {}
 
@@ -266,6 +267,7 @@ local function record_crafts(c, done)
       end
     end
   end
+  inventory.mark_dirty()
 end
 
 -- Between commands the queue only changes by crafting, which finishes its front: whole entries
@@ -318,6 +320,7 @@ function M.cancel_craft(cmd)
     if item.index == i then
       c.cancel_crafting({ index = i, count = math.min(n, item.count) })
       storage.f3d.craft_seen = nil
+      inventory.mark_dirty()
       send_queue(c, storage.f3d)
       return
     end
@@ -353,6 +356,7 @@ function M.invalidate()
   s.craftable_inv = nil
   s.craft_job = nil
   s.queue_sent = true
+  inventory.mark_dirty()
 end
 
 return M

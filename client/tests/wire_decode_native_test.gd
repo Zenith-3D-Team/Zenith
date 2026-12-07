@@ -46,6 +46,98 @@ func _initialize() -> void:
 				if fails <= 8:
 					print("DIFF (%s) %s  packet=%s" % [set_name, why, p.hex_encode().substr(0, 200)])
 		print("%s: %d datagrams, %d refused (bad)" % [set_name, group.size(), bad_count])
+	# A v6 bs part with lane groups: both decoders give its lg; at v5 both refuse it (its parts end at sx).
+	var part := PackedByteArray([WireDecode.WIRE_MAGIC, 6])
+	var body := PackedByteArray()
+	for v in [7, 1, 1, 6, 0, 0, 0, 0, 0]:
+		_u32(body, v)
+	for f in 8:
+		body.append(4)
+		_u32(body, 0)
+	body.append(4)
+	_u32(body, 0)
+	_u32(body, 0)
+	body.append(4)
+	_u32(body, 0)
+	body.append(4)
+	_u32(body, 6)
+	for v in [17, 0, 3, 17, 25, 33]:
+		_u32(body, v)
+	part.append_array(_frame(WireDecode.KIND_BS, 0, body))
+	var want := PackedInt64Array([17, 0, 3, 17, 25, 33])
+	var ga: Array = WireDecode.read_gd(part)
+	var na: Array = nat.read(part, WireDecode.WIRE_VERSION)
+	var got_gd: Variant = (ga[0][0] as Dictionary).get("lg") if not (ga[0] as Array).is_empty() else null
+	var got_nat: Variant = (na[0][0] as Dictionary).get("lg") if not (na[0] as Array).is_empty() else null
+	if got_gd != want or got_nat != want:
+		fails += 1
+		print("FAIL lg: v6 part's lane groups %s / %s, want %s" % [got_gd, got_nat, want])
+	part[1] = 5
+	if not (WireDecode.read_gd(part)[0] as Array).is_empty() or not (nat.read(part, WireDecode.WIRE_VERSION)[0] as Array).is_empty():
+		fails += 1
+		print("FAIL lg: a v5 part with a block past sx is refused by both")
+	# A v7 bs part with the sources' schedule (ss / sv / sb after an empty lg): both decoders give it; at v6 both refuse.
+	var part7 := PackedByteArray([WireDecode.WIRE_MAGIC, 7])
+	var body7 := PackedByteArray()
+	for v in [7, 1, 1, 6, 0, 0, 0, 0, 0]:
+		_u32(body7, v)
+	for f in 8:
+		body7.append(4)
+		_u32(body7, 0)
+	body7.append(4)
+	_u32(body7, 0)
+	_u32(body7, 0)
+	var want7 := {"ss": [7433, 1, 929, 120, 3, 1, 139810, 1398, 6, 2, 0],
+		"sv": [7433, 2, 128, 1, 1, 120, 503, 120, 0, 1398, 6, 139810], "sb": [7433, 2, 7438, 1]}
+	for blk in [[], [], want7["ss"], want7["sv"], want7["sb"]]:
+		body7.append(4)
+		_u32(body7, (blk as Array).size())
+		for v in blk:
+			_u32(body7, int(v))
+	part7.append_array(_frame(WireDecode.KIND_BS, 0, body7))
+	var g7: Array = WireDecode.read_gd(part7)
+	var n7: Array = nat.read(part7, WireDecode.WIRE_VERSION)
+	for field: String in ["ss", "sv", "sb"]:
+		var w := PackedInt64Array(want7[field])
+		var got_g: Variant = (g7[0][0] as Dictionary).get(field) if not (g7[0] as Array).is_empty() else null
+		var got_n: Variant = (n7[0][0] as Dictionary).get(field) if not (n7[0] as Array).is_empty() else null
+		if got_g != w or got_n != w:
+			fails += 1
+			print("FAIL %s: v7 part's schedule %s / %s, want %s" % [field, got_g, got_n, w])
+	part7[1] = 6
+	if not (WireDecode.read_gd(part7)[0] as Array).is_empty() or not (nat.read(part7, WireDecode.WIRE_VERSION)[0] as Array).is_empty():
+		fails += 1
+		print("FAIL sched: a v6 part with blocks past lg is refused by both")
+	# A v8 bs part with lane groups' summaries (gs after empty sx, lg, ss, sv, sb): both decoders give it; at v7 both refuse.
+	var part8 := PackedByteArray([WireDecode.WIRE_MAGIC, 8])
+	var body8 := PackedByteArray()
+	for v in [8, 1, 1, 6, 0, 0, 0, 0, 0]:
+		_u32(body8, v)
+	for f in 8:
+		body8.append(4)
+		_u32(body8, 0)
+	body8.append(4)
+	_u32(body8, 0)
+	_u32(body8, 0)
+	var want8 := [7433, 120, -5, 501, 64, 1234567, 7441, 126, 12, 502, 0, 99]
+	for blk in [[], [], [], [], [], want8]:
+		body8.append(4)
+		_u32(body8, (blk as Array).size())
+		for v in blk:
+			_u32(body8, int(v) & 0xFFFFFFFF)
+	part8.append_array(_frame(WireDecode.KIND_BS, 0, body8))
+	var g8: Array = WireDecode.read_gd(part8)
+	var n8: Array = nat.read(part8, WireDecode.WIRE_VERSION)
+	var w8 := PackedInt64Array(want8)
+	var gg8: Variant = (g8[0][0] as Dictionary).get("gs") if not (g8[0] as Array).is_empty() else null
+	var gn8: Variant = (n8[0][0] as Dictionary).get("gs") if not (n8[0] as Array).is_empty() else null
+	if gg8 != w8 or gn8 != w8:
+		fails += 1
+		print("FAIL gs: v8 part's summaries %s / %s, want %s" % [gg8, gn8, w8])
+	part8[1] = 7
+	if not (WireDecode.read_gd(part8)[0] as Array).is_empty() or not (nat.read(part8, WireDecode.WIRE_VERSION)[0] as Array).is_empty():
+		fails += 1
+		print("FAIL gs: a v7 part with a block past sb is refused by both")
 	# Timing on the valid set.
 	var t0 := Time.get_ticks_usec()
 	for p: PackedByteArray in packets:
@@ -160,7 +252,19 @@ func _one_frame(version: int) -> PackedByteArray:
 			var text := ",".join(names).to_utf8_buffer()
 			_u32(b, text.size())
 			b.append_array(text)
-			if version >= 5 and rng.randf() < 0.5:
+			if version >= 6 and rng.randf() < 0.4:
+				# (Wire version 6: lane groups, after sx's block, maybe empty.)
+				_block(b, 7 * rng.randi_range(0, 3))
+				_lg_block(b)
+				if version >= 7 and rng.randf() < 0.5:
+					# (Wire version 7: the sources' schedule's blocks after lg's, now and then a record cut short.)
+					_block(b, 11 * rng.randi_range(0, 2) + (1 if rng.randf() < 0.05 else 0))
+					_block(b, 12 * rng.randi_range(0, 2))
+					_block(b, 2 * rng.randi_range(0, 3))
+					if version >= 8 and rng.randf() < 0.5:
+						# (Wire version 8: the groups' summaries after sb's, now and then a record cut short.)
+						_block(b, 6 * rng.randi_range(0, 3) + (1 if rng.randf() < 0.05 else 0))
+			elif version >= 5 and rng.randf() < 0.5:
 				_block(b, 7 * rng.randi_range(1, 5))
 		18:
 			b = PackedByteArray()
@@ -234,6 +338,28 @@ func _bs_block(out: PackedByteArray, wide: int) -> void:
 			_u32(out, v)
 			if is64:
 				_u32(out, 0 if v >= 0 else -1)
+
+
+## An lg block: records [gid, flags, n >= 1, key x n] (now and then one cut short or with n 0: both refuse it).
+func _lg_block(out: PackedByteArray) -> void:
+	var nums: Array = []
+	for r in rng.randi_range(0, 4):
+		var n := rng.randi_range(1, 6)
+		var gid := rng.randi_range(9, 900000)
+		nums.append_array([gid, rng.randi_range(0, 7), n, gid])
+		for k in n - 1:
+			nums.append(rng.randi_range(9, 900000))
+	if rng.randf() < 0.05 and nums.size() > 0:
+		nums.resize(nums.size() - 1)
+	elif rng.randf() < 0.05 and nums.size() > 0:
+		nums[2] = 0
+	var is64 := rng.randf() < 0.3
+	out.append(8 if is64 else 4)
+	_u32(out, nums.size())
+	for v: int in nums:
+		_u32(out, v)
+		if is64:
+			_u32(out, 0)
 
 
 func _sl_block(out: PackedByteArray) -> void:

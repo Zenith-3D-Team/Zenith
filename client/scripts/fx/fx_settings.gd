@@ -7,6 +7,7 @@ extends RefCounted
 ##   --volume=0.8 --sfx-volume=1 --music-volume=0.3 --ui-volume=1 --mute
 ##   --max-voices=12 --sfx-log --no-fx (no smoke, dust, flashes or explosions)
 ##   --pack-sounds=off (no sounds from model packs: model_packs.gd sounds_on)
+##   --spatial-audio=on|off (spatial 3D sound for this run: sfx.gd SPATIAL_*)
 ##
 ## Volumes are linear, 0 to 1. Music is off (0) unless asked for.
 
@@ -34,6 +35,8 @@ static var enabled := {}
 static var max_voices := 32
 static var log_sounds := false
 static var effects_enabled := true
+## Spatial 3D sound (Settings > Sound, [sound] spatial_audio; on by default; off: Factorio's sound).
+static var spatial := true
 static var _loaded := false
 ## Set from the command line for this run: not saved, and the file doesn't change it.
 static var _overridden := {}
@@ -64,6 +67,9 @@ static func load_settings() -> void:
 		elif arg == "--no-fx":
 			effects_enabled = false
 			_overridden["fx"] = true
+		elif arg.begins_with("--spatial-audio="):
+			spatial = value == "on"
+			_overridden["spatial"] = true
 	Settings.listen(_on_setting)
 	setup_buses()
 	apply_device()
@@ -88,6 +94,8 @@ static func _read() -> void:
 			enabled[key] = bool(Settings.get_value("sound", key + "_on")) if Settings.has_value("sound", key + "_on") else true
 	if not _overridden.has("max_voices"):
 		max_voices = clampi(int(Settings.get_value("sound", "max_voices")), 0, 64)
+	if not _overridden.has("spatial"):
+		spatial = bool(Settings.get_value("sound", "spatial_audio"))
 	if not _overridden.has("fx"):
 		effects_enabled = bool(Settings.get_value("graphics", "effects"))
 	ModelPacks.set_sounds_on(ModelPacks.arg_on("--pack-sounds") and bool(Settings.get_value("sound", "pack_sounds")))

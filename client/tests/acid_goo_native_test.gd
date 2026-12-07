@@ -9,6 +9,7 @@ extends SceneTree
 ##   godot --headless --audio-driver Dummy --path client --log-file <abs> -s res://tests/acid_goo_native_test.gd
 
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 
 var fails := 0
 
@@ -33,7 +34,12 @@ func _initialize() -> void:
 		print("acid_goo_native_test: AcidGooNative not loaded, skipped")
 		quit(0)
 		return
-	var AcidGoo: GDScript = load(ProjectSettings.globalize_path("res://").path_join("../addons-src/immersive-enemies/scripts/acid_goo.gd").simplify_path())
+	var goo_path: String = AddonSources.file("immersive-enemies", "scripts/acid_goo.gd")
+	if goo_path == "":
+		print("acid_goo_native_test: " + AddonSources.skip_note("immersive-enemies"))
+		quit(1 if AddonSources.required() else 0)
+		return
+	var AcidGoo: GDScript = load(goo_path)
 	var root := Node3D.new()
 	get_root().add_child(root)
 	var api := Api.new()

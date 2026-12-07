@@ -4,7 +4,8 @@ extends Node3D
 ## cursor, green where the tile can go, red where it can't (the wrong ground, out of reach) and
 ## blue as ghosts (Shift, none left, remote view); holding the left button paints, the right button
 ## mines placed tiles back. R turns hazard concrete's stripes. The mod lays the tiles
-## (`tile`, `tile_mine`); the world redraws them from `tiles`.
+## (`tile`, `tile_mine`); the world redraws them from `tiles`. Each drag carries its number (`st`),
+## so the mod remembers all of it as one undo entry, as Factorio does (QOL U1).
 
 const WorldMirror := preload("res://scripts/world/world.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
@@ -26,6 +27,11 @@ var _mm := MultiMesh.new()
 var _mmi := MultiMeshInstance3D.new()
 var _timer := 0.0
 var _last_paint := Vector2(INF, INF)
+## The drag's number (`st`): from a random start, so a new run's drags don't match one the mod
+## remembers from the last; a press of the left button starts the next, as does the right button
+## held again after a frame without mining.
+var stroke := randi() % 1000000000
+var _mine_frame := -2
 
 
 func _ready() -> void:
@@ -120,7 +126,7 @@ func paint(item: String, ground: Vector2, ghost_mode: bool, delta: float) -> voi
 		return
 	_last_paint = tile
 	_timer = REPEAT * 3.0
-	var cmd := {"t": "tile", "item": item, "x": pi.wire(ground.x), "y": pi.wire(ground.y), "n": size}  # (J9: as the brush is drawn)
+	var cmd := {"t": "tile", "item": item, "x": pi.wire(ground.x), "y": pi.wire(ground.y), "n": size, "st": stroke}  # (J9: as the brush is drawn)
 	if ghost_mode:
 		cmd["ghost"] = 1
 	if alt:
@@ -134,16 +140,21 @@ func paint(item: String, ground: Vector2, ghost_mode: bool, delta: float) -> voi
 
 ## Holding the right button with a tile in hand mines the placed tiles under the brush.
 func mine(ground: Vector2, delta: float) -> void:
+	var frame := Engine.get_process_frames()
+	if frame - _mine_frame > 1:
+		stroke += 1
+	_mine_frame = frame
 	_timer -= delta
 	if _timer > 0.0:
 		return
 	_timer = REPEAT
-	Bridge.send({"t": "tile_mine", "x": pi.wire(ground.x), "y": pi.wire(ground.y), "n": size})
+	Bridge.send({"t": "tile_mine", "x": pi.wire(ground.x), "y": pi.wire(ground.y), "n": size, "st": stroke})
 
 
 func reset_drag() -> void:
 	_last_paint = Vector2(INF, INF)
 	_timer = 0.0
+	stroke += 1
 
 
 ## For tests: how many brush tiles are drawn, and how many in each state.

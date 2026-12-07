@@ -86,10 +86,12 @@ func _process(_d: float) -> bool:
 		return false
 	match _phase:
 		0:
-			if _frames == 40:
+			# Early: --warm-ahead (the default) finishes the whole list in ~40 frames headless.
+			if _frames == 12:
 				var w := _probe.get(&"_shader_warm") as Node
 				_check(w != null, "real ShaderWarmup node exists")
-				_check(w != null and not bool(w.call(&"is_done")), "real warm-up still running after 40 frames")
+				_check(w != null and str(w.get(&"warm_phase")) != "", "a cold boot warm-up asks for every shader at once (--warm-ahead)")
+				_check(w != null and not bool(w.call(&"is_done")), "real warm-up still running after 12 frames")
 				_check(int(_probe.get(&"_state")) == Boot.State.WARM_SHADERS, "state WARM_SHADERS")
 				var sb := _probe.get(&"_skip_btn") as Button
 				_check(sb != null and sb.visible and not sb.disabled, "Skip button enabled while shaders warm")
@@ -103,7 +105,7 @@ func _process(_d: float) -> bool:
 				_check(w != null and is_instance_valid(w), "warm-up keeps running under the warning")
 				_phase = 1
 		1:
-			if _frames == 60:
+			if _frames == 20:
 				var wb := _probe.get(&"_skip_wait_btn") as Button
 				print("wait text: ", wb.text)
 				_check(wb.text.begins_with("Wait"), "Wait button text starts with Wait")
@@ -117,6 +119,11 @@ func _process(_d: float) -> bool:
 				_probe.call(&"_on_skip_confirm")
 				_check(bool(_probe.get(&"_skipped")), "second Skip skips")
 				_check(int(_probe.get(&"_state")) == Boot.State.PRE_HANDOFF, "PRE_HANDOFF")
+				# What the menu's background warm-up resumes (menu_warmup.gd, --skip-menu=dark).
+				var rec: Dictionary = _sw_script.get(&"boot_skip")
+				_check(bool(rec.get("shaders_left", false)) and bool(rec.get("render_left", false))
+					and bool(rec.get("include_all", false)) and bool(rec.get("warmup_ran", false)) and rec.has("dirs"),
+					"skip records what's left for the menu: %s" % str(rec))
 				var w2 := _dropped[0] as Node
 				_check(w2 == null or not is_instance_valid(w2) or w2.is_queued_for_deletion(), "ShaderWarmup node dropped")
 				_phase = 2
@@ -137,6 +144,8 @@ func _process(_d: float) -> bool:
 
 
 func _end() -> bool:
+	if _sw_script != null:
+		_sw_script.set(&"boot_skip", {})
 	SafeDelete.remove_tree_checked(_temp)
 	print("BOOT SKIP REAL FAILS: %d" % _fails)
 	quit(1 if _fails > 0 else 0)

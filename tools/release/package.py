@@ -3,11 +3,11 @@ server scripts beside it, zipped as dist/Zenith-<version>-<platform>.zip. Upload
 
     python3 tools/release/package.py [--godot <godot exe>] [--channel public|dev]
         [--platform windows|linux|linux-arm64|windows-arm64|macos|supported|unsupported|all]
-        [--no-addons] [--addon <add-on folder>[:off]]... [--models <folder>]
+        [--no-addons] [--addon <add-on folder>[:off]]... [--addons-dry-run] [--models <folder>]
     python3 tools/release/package.py --models <folder> --zenith-zip <out.zip>   # the zip alone
 
 Two channels (owner: public downloads carry no testing tools; dev builds do). `public`, the
-default, is the release on the public repo. `dev` is for testers' builds:
+default, is the release on the public repo. `dev` is for the shared private dev repo:
 dist/Zenith-<version>-dev-<platform>.zip, exported with the custom feature tag `zenith_dev` (set
 on the export preset for that export alone, export_presets.cfg put back after), which
 Settings.dev_tools() reads: the main menu's Performance test and --perf-test, the debug menu
@@ -15,16 +15,20 @@ Settings.dev_tools() reads: the main menu's Performance test and --perf-test, th
 the docs' dev-build parts (between <!-- dev --> and <!-- /dev --> marks, cut from a public zip's
 copies), and START HERE.txt says it is a development build.
 
-Every download can carry Zenith's own add-ons (BUNDLED: the Cinematic camera, switched on; Terrain
-Elevation, switched off until the player turns it on; and any local add-ons from addons-src/ such
-as cinematic-shaders, immersive-enemies, immersive-weather, or sprint via --addon), each fetched
-from a pinned GitHub release tag in BUNDLED (never floating on an unpinned branch) into
-addons/<id>_<version>.zip, with addons/bundled.json giving each one's first state
-(addon_loader.gd) and BUILD.json recording the build's version, channel, and bundled add-ons.
---addon <folder>[:off] bundles a local folder instead of (or besides) them; --no-addons leaves them all out.
+Every download carries Zenith's own add-ons (BUNDLED: Cinematic shaders, Immersive Enemies, Immersive
+Weather, the Cinematic camera, Terrain Elevation and the look add-ons Cozy shaders, Cell Shaded shaders and
+Grim Industrial, all switched on), each its own public GPL-3.0 repo in
+the Zenith-3D-Team organization, fetched from the pinned release tag in BUNDLED (never floating on an
+unpinned branch) into addons/<id>_<version>.zip, with addons/bundled.json giving each one's first state
+(addon_loader.gd) and BUILD.json recording the build's version, channel, and bundled add-ons. OTHER_ADDONS
+lists the organization's add-on repos that are not in the downloads (Sprint: its Factorio mod isn't packaged).
+--addon <folder>[:off] bundles a local folder (an add-on's clone, a work in progress) instead of (or besides)
+them, the old way; --no-addons leaves them all out; --addons-dry-run prints the add-on list a build would
+carry (ids and versions read from the local clones at the pinned tags, nothing downloaded) and builds nothing.
 
 --models <folder> zips a modeller's models (the .glb and .gltf files at the folder's top and in its
-items/ folder, with any files a .gltf points at) into the download's models/Zenith.zip beside the program, with a pack.json
+items/ folder, with any files a .gltf points at, and its character/ folder: Vasillo's engineer and its masks, on in a
+new settings file) into the download's models/Zenith.zip beside the program, with a pack.json
 (name "Zenith", author Vasillo, his permission) and a README.txt. Zenith reads that folder at
 start-up and the zip is a model pack (model_packs.gd), on top of the built-in ones (FUE5, Wube3DP,
 Placeholders) the first time, so the download shows them out of the box; the Model packs window
@@ -32,6 +36,12 @@ moves it or turns it off, and `-- --no-custom-models` leaves it out. Only for bu
 agreed (the dev builds with Vasillo's models): the models aren't Zenith's, and the zip and
 the models folder's README.txt say so. --zenith-zip <out.zip> (or its old name
 --default-zip) writes that zip alone (a source build's models/Zenith.zip) and builds nothing else.
+--extra-pack <folder> (repeatable) zips another model pack folder as it is (pack.json and all) into the download's
+models/<folder name>.zip: the look add-ons' packs (Cozy, GrimIndustrial), off in a new settings file and turned on by
+their look (settings.gd DEFAULTS model_packs off, "Model packs follow look").
+--pack-textures webp (default) writes the zip's .glb files with their pictures as WebP
+(tools/models/compress_pack.py: colour maps lossy at 90, normal and data maps lossless; about a
+quarter of the size); png puts the modeller's files in as they are, as before.
 
 windows and linux are the downloads Zenith supports. linux-arm64 (issue #8), windows-arm64 and
 macos (a universal app: Apple Silicon and Intel) are UNSUPPORTED (owner's label): built the same way, never run by
@@ -59,6 +69,17 @@ custom_template/release is set to it for that export alone and export_presets.cf
 for byte after, as with the dev feature, so no build path is ever committed. Without it nothing
 changes: Godot's official template, as before.
 
+--shader-baker (default off) turns on Godot's export-time shader baker (Godot 4.5+, the preset option
+shader_baker/enabled) for that export alone, export_presets.cfg put back byte for byte after. Godot then
+compiles the engine's own shaders and the exported materials' shaders to the platform's driver format
+(the project's rendering/rendering_device/driver for that platform: DXIL for Windows' d3d12, SPIR-V for
+Linux's vulkan) and stores them in the pck's res://.godot/shader_cache/, so a player's first start
+skips that compile (the driver's pipeline step still runs). Shaders of materials made in code at run
+time, add-ons' and mods' shaders, and the other driver (Vulkan on Windows) are not baked. The baker
+needs the exporting editor to run a real renderer, so such an export runs Godot WITHOUT --headless (an
+editor window opens for the export; muted). macOS (Metal) can't be baked from a Windows editor: its
+export stays as before, with a note. BUILD.json's "shaders" says "baked" or "runtime".
+
 --vendor-runtimes <dir>|none puts AMD's FSR runtime libraries into the Windows x86_64 download's
 vendor/amd/ (the two signed DLLs and AMD's license.md, from <dir>/amd/, which
 tools/release/fetch_vendor_runtimes.py fills). Default none: no vendor files, so a release only
@@ -66,8 +87,8 @@ carries them when the owner turns it on. No other platform, and no source archiv
 (tools/release/leak_scan.py checks that on every zip).
 
 --ship-nvidia (default off; needs --vendor-runtimes <dir>) also puts Zenith's own Streamline build, from
-<dir>/streamline-built/ (tools/dlss/build_streamline.ps1: sl.interposer.dll, sl.common.dll, sl.dlss.dll and
-zenith-sl-manifest.txt, whose SHA-256s are checked against the manifest), into the Windows x86_64 download's
+<dir>/streamline-built/ (tools/dlss/build_streamline.ps1: sl.interposer.dll, sl.common.dll, sl.dlss.dll,
+zenith-sl-manifest.txt and Streamline's MIT license.txt; the DLLs' SHA-256s are checked against the manifest), into the Windows x86_64 download's
 vendor/nvidia/, and BUILD.json then says "vendor": "amd+nvidia", the one case leak_scan.py lets vendor/nvidia/
 through. NVIDIA's own nvngx_dlss.dll is never shipped: the player downloads it. Without the flag, no NVIDIA file.
 """
@@ -257,7 +278,7 @@ USER-GUIDE.md has the controls and everything else. Bug reports are welcome on t
 issue tracker.
 """
 START_HERE_DEV = """
-This is a DEVELOPMENT BUILD, for testers: it has the testing tools the public
+This is a DEVELOPMENT BUILD, for the dev repo's testers: it has the testing tools the public
 downloads leave out, the main menu's Performance test (PERFORMANCE-TEST.md) and the debug menu
 (Ctrl+F12 in a game). Please don't pass it on.
 """
@@ -321,10 +342,14 @@ def with_dev_feature(godot, preset, out_exe, export_fn):
         presets.write_bytes(before)
 
 
-def set_preset_option(text, preset, key, value):
-    """export_presets.cfg text with `key` in the options of the preset named `preset` set to `value`."""
+def set_preset_option(text, preset, key, value, raw_value=False, add=False):
+    """export_presets.cfg text with `key` in the options of the preset named `preset` set to `value`
+    (a quoted string, or written as it is with raw_value, e.g. true). With add, a missing key is added
+    at the end of that options section instead of raising."""
     lines = text.splitlines(keepends=True)
-    section, number, found = None, None, False
+    nl = "\r\n" if "\r\n" in text else "\n"
+    written = value if raw_value else '"%s"' % value.replace("\\", "/").replace('"', '\\"')
+    section, number, found, last = None, None, False, None
     for i, raw in enumerate(lines):
         line = raw.rstrip("\r\n")
         if line.startswith("["):
@@ -332,15 +357,21 @@ def set_preset_option(text, preset, key, value):
             continue
         if number is None and line == f'name="{preset}"' and re.fullmatch(r"\[preset\.\d+\]", section or ""):
             number = section[len("[preset."):-1]
-        elif number is not None and section == f"[preset.{number}.options]" and line.startswith(key + "="):
-            quoted = value.replace("\\", "/").replace('"', '\\"')
-            lines[i] = f'{key}="{quoted}"' + raw[len(line):]
-            found = True
-            break
+        elif number is not None and section == f"[preset.{number}.options]":
+            if line.startswith(key + "="):
+                lines[i] = f"{key}={written}" + raw[len(line):]
+                found = True
+                break
+            if line:
+                last = i
     if number is None:
         raise ValueError(f"no export preset named {preset}")
     if not found:
-        raise ValueError(f"export preset {preset} has no {key} line")
+        if not add or last is None:
+            raise ValueError(f"export preset {preset} has no {key} line")
+        if not lines[last].endswith(("\n", "\r")):
+            lines[last] += nl
+        lines.insert(last + 1, f"{key}={written}{nl}")
     return "".join(lines)
 
 
@@ -359,6 +390,31 @@ def with_windows_template(template, export_fn):
     return run
 
 
+# Platforms whose driver's baker a Windows editor has (Godot's editor_node.cpp registers the Vulkan and
+# D3D12 bakers on Windows; Metal's only in an Apple build).
+BAKEABLE = ("windows", "windows-arm64", "linux", "linux-arm64")
+
+
+def with_shader_baker(export_fn):
+    """export_fn with the preset's shader_baker/enabled set to true for that one export (added if the
+    preset has no such line), export_presets.cfg put back byte for byte after. export_fn is called
+    with headless=False: the baker is off unless the editor runs a RenderingDevice renderer. A windowed
+    editor also saves project.godot on its way (keys reordered, ones at Godot's default dropped), so
+    that is put back byte for byte too."""
+    def run(godot, preset, out_exe):
+        presets = ROOT / "client" / "export_presets.cfg"
+        project = ROOT / "client" / "project.godot"
+        before, project_before = presets.read_bytes(), project.read_bytes()
+        presets.write_text(set_preset_option(before.decode("utf-8"), preset, "shader_baker/enabled", "true",
+                                             raw_value=True, add=True), encoding="utf-8", newline="")
+        try:
+            export_fn(godot, preset, out_exe, headless=False)
+        finally:
+            presets.write_bytes(before)
+            project.write_bytes(project_before)
+    return run
+
+
 def channel_doc(text, channel):
     """A doc as the channel ships it: dev-build parts kept without their marks, or cut."""
     if channel == "dev":
@@ -374,9 +430,11 @@ def godot_log(name):
     return ["--log-file", str(folder / (re.sub(r"[^\w.-]+", "_", name) + ".godot.log"))]
 
 
-def export(godot, preset, out_exe):
+def export(godot, preset, out_exe, headless=True):
     out_exe.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [godot, "--headless", "--path", str(ROOT / "client"), *godot_log("export " + preset), "--export-release", preset, str(out_exe)]
+    # headless=False (the shader baker): a real renderer, still muted
+    mode = ["--headless"] if headless else ["--audio-driver", "Dummy"]
+    cmd = [godot, *mode, "--path", str(ROOT / "client"), *godot_log("export " + preset), "--export-release", preset, str(out_exe)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0 or not out_exe.exists():
         log = (result.stdout + result.stderr)[-2000:]
@@ -391,21 +449,39 @@ def export(godot, preset, out_exe):
 EXECUTABLE = (".x86_64", ".arm64", ".sh")
 
 
-# In-repo add-ons under addons-src/ (each can be bundled locally with --addon addons-src/<name>).
-IN_REPO_ADDONS = {
-    "cinematic-shaders": {"path": "addons-src/cinematic-shaders", "default_on": True},
-    "immersive-enemies": {"path": "addons-src/immersive-enemies", "default_on": True},
-    "immersive-weather": {"path": "addons-src/immersive-weather", "default_on": True},
-    "sprint": {"path": "addons-src/sprint", "default_on": False},
-}
+# In-repo add-ons: none since every add-on has its own repo (BUNDLED). The old way, a local folder in the
+# download, is `--addon <folder>`; tools/test_profile.py still reads entries here ({id: {"path", "default_on"}}).
+IN_REPO_ADDONS = {}
 
-# Zenith's own external add-ons, in every download unless --no-addons is passed.
-# Each entry pins a GitHub repo and release tag (e.g. "v0.3.0"); an empty tag requires
-# setting the pinned tag here when cutting a release or passing --no-addons with --addon <folder>.
+# Zenith's own add-ons, in every download unless --no-addons is passed: each a public GPL-3.0 repo in the
+# Zenith-3D-Team organization, fetched from its pinned release tag; "on" is its first state in the download.
+# The add-on id is the repo's name in lower case without "Zenith-" (bundled_id). A new add-on version: release
+# a tag in its repo, then bump the tag here (docs/ADDONS.md, "Zenith's own add-ons").
 BUNDLED = [
-    {"repo": "unjustodin/Zenith-Cinematic-Camera", "tag": "", "on": True},
-    {"repo": "unjustodin/Terrain-Elevation", "tag": "", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Cinematic-Shaders", "tag": "v0.6.3", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Immersive-Enemies", "tag": "v0.1.3", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Immersive-Weather", "tag": "v0.3.5", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Cinematic-Camera", "tag": "v0.3.3", "on": True},
+    {"repo": "Zenith-3D-Team/Terrain-Elevation", "tag": "v0.1.13", "on": True},
+    # The look add-ons: on in the download too (owner: every add-on on). One look draws at a time (Settings, Graphics,
+    # Look): Cinematic shaders keeps it at the first start; the others' effects run only under their own look.
+    {"repo": "Zenith-3D-Team/Zenith-Cozy-Shaders", "tag": "v0.7.0", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Cell-Shaded-Shaders", "tag": "v0.1.0", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Grim-Industrial", "tag": "v0.1.0", "on": True},
 ]
+
+# The organization's other add-on repos, known (tests and tools find their clones) but not in the downloads:
+# Sprint (the worked add-on and Factorio mod pair: neither package.py nor the launcher installs its Factorio mod,
+# zenith-sprint, so in a download it would do nothing). `--addon <its clone>[:off]` bundles one locally.
+OTHER_ADDONS = [
+    {"repo": "Zenith-3D-Team/Zenith-Sprint", "tag": "v0.1.0", "on": False},
+]
+
+
+def bundled_id(repo):
+    """The add-on id a repo holds: its name in lower case without a leading "Zenith-"."""
+    name = repo.rsplit("/", 1)[-1].lower()
+    return name[len("zenith-"):] if name.startswith("zenith-") else name
 
 
 def _get(url):
@@ -486,7 +562,7 @@ def gather_addons(args):
             repo = entry["repo"]
             tag = entry["tag"]
             on = entry["on"]
-            hint_id = repo.rsplit("/", 1)[-1].removeprefix("Zenith-").lower()
+            hint_id = bundled_id(repo)
             if hint_id in override_ids:
                 continue
             if not tag and channel == "dev":
@@ -514,6 +590,56 @@ def gather_addons(args):
     return out
 
 
+def _test_profile():
+    sys.path.insert(0, str(ROOT / "tools"))
+    import test_profile  # noqa: E402  (standard library only; finds the add-on clones)
+    return test_profile
+
+
+def addons_plan(args):
+    """The add-ons a build would carry, nothing downloaded: [{id, version, on, source, checked}], each BUNDLED entry's
+    id and version read from its local clone at the pinned tag (`git show <tag>:addon.json`), checked False when
+    no clone or tag is here (the id then the repo's name, the version unknown)."""
+    tp = _test_profile()
+    main = tp.main_checkout(ROOT)
+    env, config = dict(os.environ), tp.load_config(main)
+    plan, override_ids = [], set()
+    for spec in getattr(args, "addon", ()):
+        folder, state = spec, "on"
+        if spec.endswith((":off", ":on")):
+            folder, _, state = spec.rpartition(":")
+        m = zip_manifest(folder_zip(folder))
+        if not m:
+            sys.exit(f"--addon {folder}: no addon.json in that folder")
+        override_ids.add(m["id"])
+        plan.append({"id": m["id"], "version": str(m["version"]), "on": state != "off",
+                     "source": _safe_local_source(folder), "checked": True})
+    bundled = [] if getattr(args, "no_addons", False) else BUNDLED
+    out = []
+    for entry in bundled:
+        repo, tag = entry["repo"], entry["tag"]
+        add_id, version, checked = bundled_id(repo), "?", False
+        clone, _how = tp.outside_addon(add_id, repo, main, env, config)
+        if clone is not None and tag:
+            r = subprocess.run(["git", "-C", str(clone), "show", f"{tag}:addon.json"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            if r.returncode == 0:
+                try:
+                    m = json.loads(r.stdout)
+                    add_id, version, checked = str(m["id"]), str(m["version"]), True
+                except (ValueError, KeyError):
+                    pass
+        if add_id in override_ids:
+            continue
+        out.append({"id": add_id, "version": version, "on": bool(entry["on"]), "source": f"github:{repo}@{tag}",
+                    "checked": checked})
+    return out + plan
+
+
+# A --models folder's subfolders that go into Zenith.zip besides its top: items/ (a pack's item models) and
+# character/ (Vasillo's engineer: character.glb, its pickaxe and pistol, the colour masks; character_gltf.gd).
+BUNDLED_SUBFOLDERS = ("items", "character")
+
 # Files a modeller's folder can hold for a model: the models themselves, and what a .gltf points at.
 MODEL_FILES = (".glb", ".gltf", ".bin", ".png", ".jpg", ".jpeg", ".webp", ".ktx2")
 
@@ -530,26 +656,58 @@ def bundled_models(folder):
                       if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in MODEL_FILES)
 
     files = model_files(folder)
-    if (folder / "items").is_dir():
-        files += model_files(folder / "items")
+    for sub in BUNDLED_SUBFOLDERS:
+        if (folder / sub).is_dir():
+            files += model_files(folder / sub)
     if not any(p.suffix.lower() in (".glb", ".gltf") for p in files):
         sys.exit(f"--models {folder}: no .glb or .gltf files in it")
     return [(p, p.relative_to(folder).as_posix()) for p in files]
 
 
-def default_zip(models, out):
+PACK_TEXTURES = ("webp", "png")
+
+
+def default_zip(models, out, pack_textures="png"):
     """models/Zenith.zip from a modeller's model files (bundled_models): them at its top (items/ for a pack's items), with
     DEFAULT_PACK as its pack.json, DEFAULT_README and Zenith's gear as the pack's picture. The models
-    are stored, not deflated: .glb files hardly shrink, and Zenith unpacks the zip once (model_packs.gd) faster so."""
+    are stored, not deflated: .glb files hardly shrink, and Zenith unpacks the zip once (model_packs.gd) faster so.
+    pack_textures "webp": each .glb's pictures as WebP (tools/models/compress_pack.py); "png": as they are."""
     out = pathlib.Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if pack_textures not in PACK_TEXTURES:
+        raise ValueError(f"pack_textures {pack_textures!r}: one of {', '.join(PACK_TEXTURES)}")
+    files = None
+    if pack_textures == "webp" and models:
+        sys.path.insert(0, str(ROOT / "tools" / "models"))
+        import compress_pack  # noqa: E402 - Pillow, only when asked for
+        files = compress_pack.compress_files(models)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
         z.writestr("pack.json", json.dumps(DEFAULT_PACK, indent=1, ensure_ascii=False) + "\n")
         z.writestr("README.txt", DEFAULT_README)
         z.write(DEFAULT_ICON, DEFAULT_PACK["icon_image"])
-        for p, name in models:
-            z.write(p, name)
+        if files is None:
+            for p, name in models:
+                z.write(p, name)
+        else:
+            for name, data in files:
+                z.writestr(name, data)
     return sum(1 for p, _ in models if p.suffix.lower() in (".glb", ".gltf"))
+
+
+def extra_pack_zip(folder, out):
+    """models/<name>.zip from a model pack folder as it is (pack.json, models, items/, icons/, tiles/ ...), deflated
+    (a pack's PNG tiles and icons shrink; Zenith unpacks a pack zip once, model_packs.gd). Returns the file count."""
+    folder = pathlib.Path(folder)
+    if not (folder / "pack.json").is_file():
+        sys.exit(f"--extra-pack {folder}: no pack.json in it")
+    files = sorted(p for p in folder.rglob("*") if p.is_file() and not p.name.startswith(".")
+                   and "__pycache__" not in p.parts and p.suffix.lower() not in (".import", ".tmp", ".blend1"))
+    out = pathlib.Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for p in files:
+            z.write(p, p.relative_to(folder).as_posix())
+    return len(files)
 
 
 def template_label(template):
@@ -600,13 +758,15 @@ def require_upscalers(windows_template, vendor_runtimes, bin_dir=None):
                          "build it with client/native/upscalers/build.bat (or copy the main checkout's)")
 
 
-def build_manifest(version, channel, addons, template="official", vendor="none"):
-    """Return the BUILD.json payload recording Zenith version, channel, Godot template, vendor runtimes, and bundled add-ons."""
+def build_manifest(version, channel, addons, template="official", vendor="none", shaders="runtime"):
+    """Return the BUILD.json payload recording Zenith version, channel, Godot template, vendor runtimes,
+    shaders ("baked" by the export's shader baker, or "runtime"), and bundled add-ons."""
     return {
         "version": version,
         "channel": channel,
         "template": template,
         "vendor": vendor,
+        "shaders": shaders,
         "addons": [
             {
                 "id": a["id"],
@@ -655,7 +815,7 @@ def copy_nvidia_runtimes(src, folder):
         if len(parts) == 2 and not line.lstrip().startswith("#"):
             pins[parts[1]] = parts[0].lower()
     for n in NVIDIA_FILES:
-        if n == NVIDIA_MANIFEST:
+        if not n.endswith(".dll"):  # the manifest and Streamline's MIT license.txt
             continue
         got = hashlib.sha256((built / n).read_bytes()).hexdigest()
         if pins.get(n) != got:
@@ -681,7 +841,8 @@ def copy_vendor_runtimes(src, folder):
 
 
 def package(godot, platform, version, addons=(), channel="public", models=(), windows_template=None,
-            vendor_runtimes=None, ship_nvidia=False):
+            vendor_runtimes=None, ship_nvidia=False, shader_baker=False, extra_packs=(),
+            pack_textures="webp"):
     preset, exe = PRESETS[platform]
     dev = channel == "dev"
     folder = ROOT / "dist" / f"Zenith-{version}{'-dev' if dev else ''}-{platform}{'-unsupported' if platform in UNSUPPORTED else ''}"
@@ -691,6 +852,12 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
     if windows_template and platform == "windows":
         export_fn = with_windows_template(windows_template, export_fn)
         print(f"  Godot template: self-built ({pathlib.Path(windows_template).name})")
+    baked = bool(shader_baker and platform in BAKEABLE)
+    if shader_baker and not baked:
+        print(f"  shader baker: not for {platform} from this editor (no baker for its driver), shaders compile at run time")
+    if baked:
+        export_fn = with_shader_baker(export_fn)
+        print("  shader baker: on (an editor window opens for the export)")
     if dev:
         with_dev_feature(godot, preset, folder / exe, export_fn)
     else:
@@ -719,9 +886,13 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
         what, body = UNSUPPORTED[platform]
         (folder / "UNSUPPORTED.txt").write_text(UNSUPPORTED_HEAD.format(version=version, what=what) + body, encoding="utf-8")
     (folder / "models").mkdir()
-    count = default_zip(models, folder / "models" / BUNDLED_ZIP) if models else 0
+    count = default_zip(models, folder / "models" / BUNDLED_ZIP, pack_textures) if models else 0
     if count:
         print(f"  {count} model(s) in models/{BUNDLED_ZIP}")
+    for pack in extra_packs:
+        name = pathlib.Path(pack).name + ".zip"
+        n = extra_pack_zip(pack, folder / "models" / name)
+        print(f"  extra pack models/{name}: {n} file(s), off until its look")
     (folder / "models" / "README.txt").write_text(MODELS_README + (MODELS_BUNDLED.format(count=count) if count else ""),
                                                   encoding="utf-8")
     (folder / "addons").mkdir()
@@ -734,7 +905,8 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
     windows = platform == "windows"
     manifest = build_manifest(version, channel, addons, template_label(windows_template if windows else None),
                               vendor_label(vendor_runtimes if windows else None,
-                                           bool(windows and vendor_runtimes and ship_nvidia)))
+                                           bool(windows and vendor_runtimes and ship_nvidia)),
+                              "baked" if baked else "runtime")
     (folder / "BUILD.json").write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
     out = folder.parent / f"{folder.name}.zip"
     app_zip = folder / exe if platform == "macos" else None
@@ -773,9 +945,18 @@ def main():
                         help="public (the release; no testing tools) or dev (the performance test and debug menu)")
     parser.add_argument("--addon", action="append", default=[], help="a local add-on folder to bundle, :off for off (repeatable)")
     parser.add_argument("--no-addons", action="store_true", help="bundle no add-ons")
+    parser.add_argument("--addons-dry-run", action="store_true",
+                        help="print the add-ons a build would carry (ids and versions from the local clones at the "
+                             "pinned tags, nothing downloaded) and build nothing")
     parser.add_argument("--models", help="a folder of a modeller's models to put in the download's models/" + BUNDLED_ZIP)
+    parser.add_argument("--extra-pack", action="append", default=[], metavar="FOLDER",
+                        help="another model pack folder (with its pack.json) to zip as it is into the download's "
+                             "models/<folder name>.zip (repeatable; the look add-ons' Cozy and GrimIndustrial)")
     parser.add_argument("--zenith-zip", "--default-zip", dest="zenith_zip", metavar="OUT",
                         help="with --models: write that " + BUNDLED_ZIP + " to OUT and nothing else (--default-zip: its old name)")
+    parser.add_argument("--pack-textures", choices=PACK_TEXTURES, default="webp",
+                        help="the " + BUNDLED_ZIP + "'s .glb pictures: webp (default; colour lossy at 90, data "
+                             "lossless, about a quarter of the size) or png (the modeller's files as they are)")
     parser.add_argument("--windows-template", metavar="EXE",
                         help="a self-built Godot Windows release template (tools/godot/build_template.ps1) "
                              "for the Windows export, instead of the official one")
@@ -785,7 +966,15 @@ def main():
     parser.add_argument("--ship-nvidia", action="store_true",
                         help="with --vendor-runtimes: also put Zenith's Streamline build (<dir>/streamline-built/) in the "
                              "Windows x86_64 download's vendor/nvidia/ (never nvngx_dlss.dll); default off")
+    parser.add_argument("--shader-baker", action="store_true",
+                        help="bake shaders into the pck at export (Godot's shader baker; Windows and Linux; opens "
+                             "an editor window for the export); default off")
     args = parser.parse_args()
+    if args.addons_dry_run:
+        for a in addons_plan(args):
+            print(f"{a['id']} {a['version']} {'on' if a['on'] else 'off'} from {a['source']}"
+                  + ("" if a["checked"] else " (no local clone at that tag: not checked)"))
+        return
     vendor = None
     if args.vendor_runtimes.lower() != "none":
         vendor = pathlib.Path(args.vendor_runtimes).resolve()
@@ -806,7 +995,7 @@ def main():
     if args.zenith_zip:
         if not args.models:
             sys.exit("--zenith-zip needs --models <folder>")
-        count = default_zip(bundled_models(args.models), args.zenith_zip)
+        count = default_zip(bundled_models(args.models), args.zenith_zip, args.pack_textures)
         print(f"wrote {args.zenith_zip}: {count} model(s), pack.json, README.txt and zenith.png")
         return
     version = json.loads((MOD / "info.json").read_text())["version"]
@@ -819,7 +1008,8 @@ def main():
     addons = gather_addons(args)
     for platform in groups.get(args.platform, [args.platform]):
         package(args.godot, platform, version, addons, args.channel, models, template,
-                vendor if platform == "windows" else None, args.ship_nvidia)
+                vendor if platform == "windows" else None, args.ship_nvidia, args.shader_baker, args.extra_pack,
+                args.pack_textures)
 
 
 if __name__ == "__main__":

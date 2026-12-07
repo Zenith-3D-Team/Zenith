@@ -51,6 +51,7 @@ void BeltLatticeNative::set_lane(i64 key, const PackedInt32Array &meta, const Pa
 		for (int i = 0; i < 5; i++) {
 			a.a[i] = arc[i];
 		}
+		a.prof = beltcurve::build(a.a[2], a.a[4], (double)mt.m[1], curve_blend);
 		arcs[key] = a;
 	} else {
 		arcs.erase(key);
@@ -59,14 +60,37 @@ void BeltLatticeNative::set_lane(i64 key, const PackedInt32Array &meta, const Pa
 
 // ---------------------------------------------------------------- what the bridge said
 
+// How many items make a lane of `length` full: a gap's worth each (a lane shorter than two gaps, two; lone_full: one, as
+// before). A curve's inner lane (106) holds one or two of a packed run's items by turns: with one counting, a lone item
+// read there (or checked) made it a lattice that a mixed run's items then passed through drawn as that one kind, at the
+// lattice's phase, not where they are (belt_lattice.gd lone_full).
+i64 BeltLatticeNative::_full_n(i64 length) const {
+	return std::max<i64>(lone_full ? 1 : 2, length / GAP);
+}
+
 void BeltLatticeNative::note_read(i64 key, i64 length, const PackedInt64Array &items) {
 	note_read_raw(key, length, items.ptr(), (i64)items.size());
 }
 
 void BeltLatticeNative::note_read_raw(i64 key, i64 length, const i64 *it, i64 n_ints) {
+	Info *have = info.get(key);
+	bool prev_full = have != nullptr && have->full;
+	i64 prev_item = have != nullptr ? have->item : -1;
 	i64 n = n_ints / 4;
+	if (tail_stand) {
+		// (tail=stand) What this read says of the lane's tail, stamped at the next update.
+		ReadMark rm;
+		rm.gap = n < _full_n(length);
+		for (i64 j = 1; j < n && !rm.gap; j++) {
+			if (it[j * 4 + 2] - it[j * 4 - 2] > GAP + 2) {
+				rm.gap = true;
+			}
+		}
+		read_pending[key] = rm;
+	}
 	Info none;
 	if (n == 0) {
+		full_misses.erase(key);
 		info.set(key, none);
 		dirty.set(key, true);
 		return;
@@ -74,7 +98,9 @@ void BeltLatticeNative::note_read_raw(i64 key, i64 length, const i64 *it, i64 n_
 	dirty.set(key, true);
 	i64 item = it[1];
 	i64 front = it[2];
-	bool full = n >= std::max<i64>(1, length / GAP);
+	bool seam = anti_blink && split_seam.count(key) > 0;
+	i64 gap_tol = seam ? (GAP + SPLIT_GAP_SLACK) : (GAP + 2);
+	bool full = n >= _full_n(length);
 	int counts[MAX_STACK + 1] = { 0, 0, 0, 0, 0 };
 	for (i64 j = 0; j < n; j++) {
 		counts[std::clamp<i64>(it[j * 4 + 3], 1, MAX_STACK)] += 1;
@@ -82,11 +108,12 @@ void BeltLatticeNative::note_read_raw(i64 key, i64 length, const i64 *it, i64 n_
 			continue;
 		}
 		if (it[j * 4 + 1] != item) {
+			full_misses.erase(key);
 			none.front = front;
 			info.set(key, none);
 			return;
 		}
-		if (it[j * 4 + 2] - it[j * 4 - 2] > GAP + 2) {
+		if (it[j * 4 + 2] - it[j * 4 - 2] > gap_tol) {
 			full = false;
 		}
 	}
@@ -95,6 +122,26 @@ void BeltLatticeNative::note_read_raw(i64 key, i64 length, const i64 *it, i64 n_
 		if (counts[c] > counts[stack]) {
 			stack = c;
 		}
+	}
+	if (full) {
+		full_misses.erase(key);
+	} else if (anti_blink && prev_full && drawn.has(key) && item == prev_item) {
+		bool is_sp_out = split_outs.count(key) > 0;
+		if (is_sp_out && length == 128 && n == 1 && front <= 78) {
+			full = true;
+			full_misses.erase(key);
+		} else {
+			int miss_k = seam ? SPLIT_MISS_K : FULL_MISS_K;
+			int misses = full_misses[key] + 1;
+			if (misses >= miss_k) {
+				full_misses.erase(key);
+			} else {
+				full_misses[key] = misses;
+				full = true;
+			}
+		}
+	} else {
+		full_misses.erase(key);
 	}
 	Info e;
 	e.full = full;
@@ -110,7 +157,36 @@ void BeltLatticeNative::note_check(i64 key, i64 length, i64 count, i64 front, i6
 	if (have != nullptr) {
 		e = *have;
 	}
-	e.full = count >= std::max<i64>(1, length / GAP) && count <= length / GAP + 2 && back - front <= (GAP + 2) * (count - 1);
+	bool seam = anti_blink && split_seam.count(key) > 0;
+	i64 gap_tol = seam ? (GAP + SPLIT_GAP_SLACK) : (GAP + 2);
+	if (tail_stand) {
+		ReadMark rm;
+		rm.gap = !(count >= _full_n(length) && back - front <= (GAP + 2) * (count - 1));
+		read_pending[key] = rm;
+	}
+	bool is_full = count >= _full_n(length) && count <= length / GAP + 2 && back - front <= gap_tol * (count - 1);
+	if (is_full) {
+		full_misses.erase(key);
+		e.full = true;
+	} else if (anti_blink && e.full && drawn.has(key) && count > 0) {
+		bool is_sp_out = split_outs.count(key) > 0;
+		if (is_sp_out && length == 128 && count == 1 && front <= 78) {
+			full_misses.erase(key);
+			e.full = true;
+		} else {
+			int miss_k = seam ? SPLIT_MISS_K : FULL_MISS_K;
+			int misses = full_misses[key] + 1;
+			if (misses >= miss_k) {
+				full_misses.erase(key);
+				e.full = false;
+			} else {
+				full_misses[key] = misses;
+			}
+		}
+	} else {
+		full_misses.erase(key);
+		e.full = false;
+	}
 	e.front = count > 0 ? front : -1;
 	info.set(key, e);
 	dirty.set(key, true);
@@ -123,8 +199,19 @@ i64 BeltLatticeNative::_obs_front(i64 key) {
 }
 
 void BeltLatticeNative::drop(i64 key) {
+	if (tail_stand) {
+		read_mark.erase(key);
+		read_pending.erase(key);
+		tail_since.erase(key);
+		tail_last.erase(key);
+		flow_avg.erase(key);
+		flow_at.erase(key);
+	}
 	fed_gone.erase(key);
 	info.erase(key);
+	full_misses.erase(key);
+	split_outs.erase(key);
+	split_seam.erase(key);
 	mids.erase(key);
 	moving_since.erase(key);
 	lane_keys.erase(key);
@@ -318,6 +405,11 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 		sim->lane_fronts_batch(keys, turn_id && item_turns, (creep || creep_step) ? (creep_flow || creep_step ? 2 : 1) : 0,
 				fronts, nums, lane_v);
 	}
+	// (stack_sim) How high each lane's items are piled now (belt_lattice.gd): 0 not all alike.
+	PackedInt32Array stacks;
+	if (stack_sim && piles && keys.size() > 0 && sim != nullptr) {
+		stacks = sim->lane_fronts(keys, 4);
+	}
 	// (tail) Whether a packed block's tail has gone onto each lane, nothing close behind it.
 	PackedInt32Array tails;
 	if (tail && keys.size() > 0 && sim != nullptr) {
@@ -355,10 +447,46 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 			}
 		}
 	}
+	i64 sim_links_ver = sim != nullptr ? sim->get_links_ver() : -1;
+	if (replan || (sim != nullptr && sim_links_ver != seam_links_ver)) {
+		seam_links_ver = sim_links_ver;
+		split_outs.clear();
+		split_seam.clear();
+		sim_feeds.clear();
+		std::unordered_set<i64> sim_multi;
+		for (const auto &kv : lanes) {
+			i64 snx = sim != nullptr ? sim->next_of(kv.first) : 0;
+			if (kv.second.m[0] == SPLIT_OUT) {
+				split_outs.insert(kv.first);
+				split_seam.insert(kv.first);
+				if (snx != 0) {
+					split_seam.insert(snx);
+				}
+			}
+			if (snx != 0 && snx != kv.first && sim_multi.count(snx) == 0) {
+				auto sf = sim_feeds.find(snx);
+				if (sf != sim_feeds.end()) {
+					sim_feeds.erase(sf);
+					sim_multi.insert(snx);
+				} else {
+					sim_feeds[snx] = kv.first;
+				}
+			}
+		}
+	}
 	const int32_t *fr = fronts.ptr();
 	int nk = (int)keys.size();
 	if (fronts.size() < nk * 3) {
 		nk = (int)(fronts.size() / 3);
+	}
+	std::unordered_map<i64, i64> chain_flow_q;
+	if (run_unison && drawn.size() > 0 && nk > 0) {
+		_run_unison_chains(keys.ptr(), nk, fr, lane_v.ptr(), (int)lane_v.size(), tick, chain_flow_q);
+	}
+	// (run_phase) Each moving lane's phase carried on from the lane feeding it (belt_lattice.gd run_phase).
+	std::unordered_map<i64, i64> run_r;
+	if (run_phase && nk > 0) {
+		_run_phases(keys.ptr(), nk, fr, tick, run_r);
 	}
 	for (int q = 0; q < nk; q++) {
 		i64 key = keys[q];
@@ -395,25 +523,87 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 		// (standing_obs: the game's front on the lane at its last read or check, -1 none.)
 		i64 obs = standing_obs ? _obs_front(key) : -1;
 		int st = (ln == nullptr || replan || heard.count(key)) ? _stack_of(key) : ln->stack;
-		bool short_ = (i64)fr[q * 3 + 2] < std::max<i64>(1, (i64)m[1] / GAP);
-		if ((sim_full && ln != nullptr && ((ln->v > 0 && has && short_) || (take_sync && (!has || (ln->v > 0 && short_))))
-					&& fed_gone.count(key) && tick - fed_gone[key] <= FED_GONE_TICKS)
-				|| (tail && q < (i64)tails.size() && tails[q] == 1 && (!has || (short_ && (ln == nullptr || ln->v > 0))))) {
-			// (sim_full) Moving, and the simulation has it short of full; (tail) or a packed block's tail went onto it
-			// (or past it) with nothing close behind (belt_lattice.gd).
-			Info *e = info.get(key);
-			if (e != nullptr) {
-				e->full = false;
+		if ((i64)stacks.size() > q * 3 + 2 && fr[q * 3 + 2] > 0) {
+			i64 sim_st = stacks[q * 3 + 2];
+			if (sim_st <= 0) {
+				// (stack_sim) Stacks of different heights on it: the simulation draws each item's own pile. Still
+				// wanted, so it is looked at again each update and drawn once its items are alike (belt_lattice.gd).
+				if (ln != nullptr) {
+					_remove(key);
+				}
+				undrawn.set(key, true);
+				continue;
 			}
-			want.erase(key);
-			if (ln != nullptr) {
-				_remove(key);
+			st = (int)std::clamp<i64>(sim_st, 1, MAX_STACK);
+		}
+		bool short_ = (i64)fr[q * 3 + 2] < _full_n((i64)m[1]);
+		bool evict_fed = sim_full && ln != nullptr && ((ln->v > 0 && has && short_) || (take_sync && (!has || (ln->v > 0 && short_))))
+				&& fed_gone.count(key) && tick - fed_gone[key] <= FED_GONE_TICKS;
+		bool evict_tail = tail && q < (i64)tails.size() && tails[q] == 1 && (!has || (short_ && (ln == nullptr || ln->v > 0)));
+		if (tail_stand) {
+			// (tail=stand) The simulation's tail alone does not open a gap in a standing lane's drawing: its own corrections
+			// drop items the bridge's next read puts back. A lane flowing at about belt speed lets go at once.
+			auto pd = read_pending.find(key);
+			if (pd != read_pending.end()) {
+				pd->second.tick = tick;
+				read_mark[key] = pd->second;
+				read_pending.erase(pd);
 			}
-			continue;
+			double &av = flow_avg[key];
+			i64 &at = flow_at[key];
+			i64 dt = at == 0 ? STAND_AVG_TICKS : std::clamp<i64>(tick - at, 0, STAND_AVG_TICKS);
+			at = tick;
+			av += ((has ? (double)v : 0.0) - av) * (double)dt / (double)STAND_AVG_TICKS;
+			bool flowing = m[2] > 0 && av >= STAND_FLOW * (double)m[2];
+			if (evict_tail) {
+				tail_last[key] = tick;
+				auto ts_it = tail_since.find(key);
+				i64 ts = ts_it == tail_since.end() ? (tail_since[key] = tick) : ts_it->second;
+				auto rm = read_mark.find(key);
+				if (flowing) {
+					tc_flow++;
+				} else if (rm != read_mark.end() && rm->second.tick >= ts && rm->second.gap) {
+					tc_read++;
+				} else if (tick - ts > STAND_FALLBACK) {
+					tc_fall++;
+				} else {
+					tc_supp++;
+					evict_tail = false;
+				}
+			} else {
+				auto tl = tail_last.find(key);
+				if (tl == tail_last.end() || tick - tl->second > STAND_FLICKER) {
+					tail_since.erase(key);
+				}
+			}
+			if (tail_log && tick - tc_print >= 1800) {
+				tc_print = tick;
+				UtilityFunctions::print("[tailread] let-gos flowing ", tc_flow, " read ", tc_read, " fallback ", tc_fall, " suppressed ", tc_supp);
+			}
+		}
+		bool hold_tail = evict_tail && !evict_fed && split_seam.count(key) > 0 && short_;
+		if (evict_fed || evict_tail) {
+			if (anti_blink && ln != nullptr && _obs_front(key) >= 0 && (!has || hold_tail)) {
+				// Hold lattice mask while BeltSim dipped/emptied and bridge still observed items.
+			} else {
+				// (sim_full) Moving, and the simulation has it short of full; (tail) or a packed block's tail went onto it
+				// (or past it) with nothing close behind (belt_lattice.gd).
+				Info *e = info.get(key);
+				if (e != nullptr) {
+					e->full = false;
+				}
+				want.erase(key);
+				if (ln != nullptr) {
+					_remove(key);
+				}
+				continue;
+			}
 		}
 		// (creep_step sees the lanes in this update's check: all of them with unison on, the default.)
 		if (creep_step && close && settle && ln != nullptr && q * 3 + 2 < (int)lane_v.size()) {
-			_creep_step(ln, lane_v[q * 3 + 2], m[2], f, v, has, tick);
+			if (_creep_step(ln, lane_v[q * 3 + 2], m[2], f, v, has, tick)) {
+				_write_lane(key, ln, m, lk->second, ln->stack);
+			}
 		}
 		if (close && settle && ln != nullptr && ln->slide_at >= 0) {
 			// (close) A slide a take ahead asked for: written at its belt's speed; once over, standing a gap on.
@@ -524,49 +714,124 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 					if (ln->creeping) {
 						continue;  // (sliding at its share: the simulation's stops and starts aren't taken)
 					}
-					if (creep_flow && ln->v > 0 && tick - ln->t0 >= FLOW_GATE_TICKS && ln->flow_q < FLOW_GATE) {
+					i64 eff_flow_q = ln->flow_q;
+					if (run_unison) {
+						auto cf = chain_flow_q.find(key);
+						if (cf != chain_flow_q.end()) {
+							eff_flow_q = std::max(eff_flow_q, cf->second);
+						}
+					}
+					if (!unfreeze && creep_flow && ln->v > 0 && tick - ln->t0 >= FLOW_GATE_TICKS && eff_flow_q < FLOW_GATE) {
 						// (creep_flow) At the simulation's speed this long, its items hardly went on past its exit
 						// (belt_lattice.gd).
 						i64 td3 = _t_draw(tick);
 						_set_motion(ln, _phase_at(ln, td3), 0, td3);
 						ln->pend_v = -1;
 						ln->pend_n = 0;
+						ln->pend_f = -1;
+						ln->pend_u = -1;
+						ln->pend_seed_t = -1;
 						ln->gated = true;
 						_write_lane(key, ln, m, lk->second, st);
 						continue;
 					}
 				}
 				if (v != ln->v) {
+					i64 cur_u = q * 3 + 2 < (int)lane_v.size() ? lane_v[q * 3 + 2] : -1;
 					if (v == ln->pend_v) {
-						ln->pend_n += 1;
+						if (!unfreeze || ln->pend_seed_t != tick) {
+							ln->pend_n += 1;
+						}
+						if (ln->pend_f < 0) {
+							ln->pend_f = f;
+							ln->pend_u = cur_u;
+						}
 					} else {
 						ln->pend_v = v;
 						ln->pend_n = 1;
 						ln->pend_t = tick;
+						ln->pend_f = f;
+						ln->pend_u = cur_u;
+						ln->pend_seed_t = -1;
 					}
 					if (ln->pend_n < (unison ? 1 : SPEED_CHECKS)) {
 						continue;
 					}
 					bool released = start && settle && ln->v == 0 && v > 0 && ln->release_t >= 0 && ln->slide_at < 0;
-					if (settle && ln->v == 0 && !released && (tick - ln->pend_t) * v <= SETTLE_GAPS * GAP) {
-						continue;  // (a line closing a hole: a gap on it stands again, the same picture)
+					if (settle && ln->v == 0 && !released) {
+						if (unfreeze) {
+							i64 disp = 0;
+							if (ln->pend_f >= 0) {
+								if (f <= ln->pend_f) {
+									disp = ln->pend_f - f;
+								} else if (cur_u >= 0 && ln->pend_u >= 0 && cur_u != ln->pend_u) {
+									disp = ln->pend_f + GAP - f;
+								}
+							}
+							bool moved_ok = disp >= (i64)m[2] || (tick - ln->pend_t) * v >= GAP / 4;
+							if (ln->pend_n < UNFREEZE_CHECKS || !moved_ok) {
+								continue;
+							}
+						} else if ((tick - ln->pend_t) * v <= SETTLE_GAPS * GAP) {
+							continue;  // (a line closing a hole: a gap on it stands again, the same picture)
+						}
 					}
 					if (start && start_stops && settle && ln->v > 0 && v == 0 && !ln->creeping) {
 						// (start) Stopping: on to the tick its lattice comes to the simulation's standing front's phase.
-						i64 over = posmod(ln->v * (tick - ln->t0) - (ln->r0 - f), GAP);
-						i64 t_stop = tick - roundi((double)over / (double)ln->v);
-						if (t_stop > drawn_tick && t_stop > std::max(ln->t0, ln->go_lo)) {
-							ln->pend_n = 0;
-							ln->pend_v = -1;
-							if (ln->go_lo < 0) {
-								ln->go_lo = ln->t0;
+						if (unfreeze) {
+							i64 pred_p = posmod(ln->r0 - ln->v * (tick - ln->t0), GAP);
+							i64 fp = posmod(f, GAP);
+							i64 rem = posmod(pred_p - fp + GAP / 2 - 1, GAP) - (GAP / 2 - 1);
+							if (rem <= 0) {
+								ln->pend_n = 0;
+								ln->pend_v = -1;
+								ln->pend_f = -1;
+								ln->pend_u = -1;
+								ln->pend_seed_t = -1;
+								_set_motion(ln, fp, 0, tick);
+								_write_lane(key, ln, m, lk->second, st);
+								continue;
 							}
-							ln->go_hi = t_stop;
-							_write_lane(key, ln, m, lk->second, st);
-							continue;
+							i64 t_stop = tick + roundi((double)rem / (double)ln->v);
+							if (t_stop > drawn_tick && t_stop > std::max(ln->t0, ln->go_lo)) {
+								ln->pend_n = 0;
+								ln->pend_v = -1;
+								ln->pend_f = -1;
+								ln->pend_u = -1;
+								ln->pend_seed_t = -1;
+								if (ln->go_lo < 0) {
+									ln->go_lo = ln->t0;
+								}
+								ln->go_hi = t_stop;
+								_write_lane(key, ln, m, lk->second, st);
+								continue;
+							}
+						} else {
+							i64 over = posmod(ln->v * (tick - ln->t0) - (ln->r0 - f), GAP);
+							i64 t_stop = tick - roundi((double)over / (double)ln->v);
+							if (t_stop > drawn_tick && t_stop > std::max(ln->t0, ln->go_lo)) {
+								ln->pend_n = 0;
+								ln->pend_v = -1;
+								ln->pend_f = -1;
+								ln->pend_u = -1;
+								ln->pend_seed_t = -1;
+								if (ln->go_lo < 0) {
+									ln->go_lo = ln->t0;
+								}
+								ln->go_hi = t_stop;
+								_write_lane(key, ln, m, lk->second, st);
+								continue;
+							}
 						}
 					}
-					if (ln->gated && ln->flow_q >= FLOW_GATE) {
+					bool ds_active = false;
+					if (unfreeze && ln->gated && ln->next != 0) {
+						Lane **pnx = drawn.get(ln->next);
+						if (pnx != nullptr && *pnx != nullptr && (*pnx)->v > 0 && !(*pnx)->gated) {
+							ds_active = true;
+						}
+					}
+					if (ln->gated && (ln->flow_q >= FLOW_GATE || (unfreeze && v > 0 && (ln->pend_n >= 3 || ds_active)))) {
 						ln->gated = false;
 					}
 					if (ln->v == 0 && ln->gated) {
@@ -577,6 +842,9 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 						i64 t_go = tick - roundi((double)posmod(ln->r0 - f, GAP) / (double)v);
 						ln->pend_n = 0;
 						ln->pend_v = -1;
+						ln->pend_f = -1;
+						ln->pend_u = -1;
+						ln->pend_seed_t = -1;
 						ln->release_t = -1;
 						_set_motion(ln, ln->r0, v, t_go);
 						ln->go_lo = t_go;
@@ -588,13 +856,21 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 					// check, obs; settle: it stands on the simulation's standing front at once.)
 					ln->pend_n = 0;
 					ln->pend_v = -1;
-					_set_motion(ln, (wl && v > 0) ? posmod(_world_phase(m) - v * tick, GAP) : ((settle && v == 0) ? posmod(f, GAP) : pred),
+					ln->pend_f = -1;
+					ln->pend_u = -1;
+					ln->pend_seed_t = -1;
+					auto rr0 = (run_phase && v > 0) ? run_r.find(key) : run_r.end();
+					_set_motion(ln, (rr0 != run_r.end() && rr0->second >= 0) ? rr0->second
+							: (wl && v > 0) ? posmod(_world_phase(m) - v * tick, GAP) : ((settle && v == 0) ? posmod(f, GAP) : pred),
 							v, tick);
 					_write_lane(key, ln, m, lk->second, st);
 					continue;
 				}
 				ln->pend_n = 0;
 				ln->pend_v = -1;
+				ln->pend_f = -1;
+				ln->pend_u = -1;
+				ln->pend_seed_t = -1;
 				if (settle && ln->v == 0) {
 					obs = f;  // (the simulation's front stands on the lane: its phase, not a read's mid-way)
 				}
@@ -603,6 +879,16 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 						continue;  // (standing at the game's phase)
 					}
 				} else {
+					// (run_phase) Moving on at its speed: onto its run's phase when that is not where it is now.
+					auto rr1 = (run_phase && ln->v > 0) ? run_r.find(key) : run_r.end();
+					// (creep_step: a lane its steps handed over to the simulation's speed keeps its own front's phase, which a
+					// run's can be a few 256ths behind: put on it, the moving lane stepped back.)
+					if (rr1 != run_r.end() && rr1->second >= 0 && ln->slide_at < 0 && ln->go_hi < 0 && !ln->stepped
+							&& posmod(_phase_at(ln, tick), GAP) != rr1->second) {
+						_set_motion(ln, rr1->second, ln->v, tick);
+						_write_lane(key, ln, m, lk->second, st);
+						continue;
+					}
 					i64 off = std::abs(pred - posmod(f, GAP));
 					bool in_step = std::min(off, GAP - off) <= DRIFT;
 					if (wl || in_step) {  // (wl: the map's phase, nothing drifts)
@@ -652,6 +938,12 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 			nv = v;
 		} else {
 			nr0 = _world_phase(m);
+		}
+		if (run_phase && nv > 0) {
+			auto rr = run_r.find(key);
+			if (rr != run_r.end() && rr->second >= 0) {
+				nr0 = rr->second;
+			}
 		}
 		if (settle && has && v == 0) {
 			obs = f;
@@ -703,6 +995,27 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 		}
 		_rekey_lane(key, ln, target_kk);
 		_write_lane(key, ln, lf->second.m, lk->second, ln->stack);
+	}
+	if (full) {
+		// (relook / _find_height / _set_lane_inset) Rewrite drawn lanes whose item look or belt height changed.
+		for (i64 key : drawn.key_list()) {
+			Lane *ln = *drawn.get(key);
+			i64 lk_id = look_key(ln->kind_key);
+			auto lk = known.find(lk_id);
+			if (lk == known.end()) {
+				continue;
+			}
+			auto lf = lanes.find(key);
+			if (lf == lanes.end()) {
+				continue;
+			}
+			const Look &cur_look = lk->second;
+			if (!ln->look_set || std::abs(ln->look_lift_y - (double)cur_look.lift.y) > 1e-6
+					|| std::abs(ln->look_pile - cur_look.pile) > 1e-6 || ln->look_turns != cur_look.turns
+					|| std::abs(ln->look_height - height) > 1e-6) {
+				_write_lane(key, ln, lf->second.m, cur_look, ln->stack);
+			}
+		}
 	}
 	_open_ends(front_at, tick);
 	if (tight_cull) {
@@ -1171,9 +1484,9 @@ i64 BeltLatticeNative::_front_flow(Lane *ln, i64 u, i64 tick) {
 }
 
 // belt_lattice.gd _creep_step.
-void BeltLatticeNative::_creep_step(Lane *ln, i64 u, i64 step, i64 f, i64 fv, bool has, i64 tick) {
+bool BeltLatticeNative::_creep_step(Lane *ln, i64 u, i64 step, i64 f, i64 fv, bool has, i64 tick) {
 	if (!has) {
-		return;
+		return false;
 	}
 	i64 prev_t = ln->flow_t;
 	i64 dd = _front_flow(ln, u, tick);
@@ -1190,13 +1503,25 @@ void BeltLatticeNative::_creep_step(Lane *ln, i64 u, i64 step, i64 f, i64 fv, bo
 			ln->step_bal = std::max<i64>(ln->step_bal - 1, 0);
 			nb -= 1;
 		}
-		return;
+		return false;
 	}
 	if (dd == 0 || ln->v != 0 || ln->creeping || step <= 0) {
-		return;
+		return false;
 	}
 	if (ln->flow_q * 2 >= step * FLOW_ONE) {
-		return;  // (at half the belt's speed or more: the usual rules)
+		// (At half the belt's speed or more: the usual rules. A lane its steps kept sliding (a line that started to
+		// flow) takes the simulation's speed now, from where it is drawn: left to settle's two gaps' wait it stood
+		// once the slides ran out, then jumped to the simulation's phase; belt_lattice.gd.)
+		if (ln->slide_at >= 0 && fv > 0) {
+			i64 td = _t_draw(tick);
+			_set_motion(ln, _phase_at(ln, td), fv, td);
+			ln->stepped = true;
+			ln->pend_v = -1;
+			ln->pend_n = 0;
+			ln->step_bal = 0;
+			return true;
+		}
+		return false;
 	}
 	if (ln->bal_t >= 0 && std::llabs(tick - ln->bal_t) > STEP_BAL_TICKS) {
 		ln->step_bal = 0;
@@ -1215,7 +1540,7 @@ void BeltLatticeNative::_creep_step(Lane *ln, i64 u, i64 step, i64 f, i64 fv, bo
 		moved = std::max<i64>(0, moved - GAP);
 	}
 	if (k <= 0) {
-		return;
+		return false;
 	}
 	ln->step_bal = std::min<i64>(ln->step_bal + k, CLOSE_MORE);
 	i64 t_s = 0;
@@ -1234,6 +1559,7 @@ void BeltLatticeNative::_creep_step(Lane *ln, i64 u, i64 step, i64 f, i64 fv, bo
 	} else {
 		ln->slide_more = std::min<i64>(ln->slide_more + k, CLOSE_MORE);
 	}
+	return false;
 }
 
 // belt_lattice.gd _creep_flow.
@@ -1310,6 +1636,7 @@ void BeltLatticeNative::_set_motion(Lane *ln, i64 r0, i64 v, i64 tick) {
 	ln->r0 = r0;
 	ln->v = v;
 	ln->t0 = tick;
+	ln->stepped = false;  // (creep_step sets it again after a hand-over)
 }
 
 // (close) A slide over: standing a gap on, each slot the item that was behind it; the next queued, if any.
@@ -1347,18 +1674,161 @@ void BeltLatticeNative::_release_behind(i64 key, i64 tick) {
 
 // (close) A take on tick `at` from lane `key` (standing, or not drawn): the drawn standing lanes behind it
 // (feeds), each a slide of a gap from then, or one more after the slide it has (belt_lattice.gd).
+// (run_phase) The phase (line position of a slot, modulo GAP, on `tick`) each moving full lane of this update takes
+// so that a run's slots go on from lane to lane without a seam: a lane fed (sim_feeds: its only feeder) by another full
+// lane moving at its speed takes that lane's phase carried over its own length (the feeder's exit is its entry: its
+// slots at its length plus the feeder's); a run's first lane (fed by a lane drawn from the simulation's items) the
+// simulation's front item's phase, where those items are; a lane fed by none as before (the map's phase on straight
+// lanes, world). The map's phase is a function of where a lane's exit is along its way, so across a curve (its items
+// turn onto the other axis after 106 or 295 steps, 42 and 39 modulo a gap) and on any run after one it disagreed with
+// the lane before by 22 or 25 steps, and a lone item drawn as a lattice sat up to half a gap off where it is: items
+// jumped there each time they passed (the owner's loop: "the jitters around the bends"). A ring's first lane met is
+// its first. Off (--belt-draw-lattice-phase=map): every lane as before.
+void BeltLatticeNative::_run_phases(const int64_t *keys_ptr, int nk, const int32_t *fr, i64 tick, std::unordered_map<i64, i64> &out) {
+	std::unordered_map<i64, int> qi;
+	qi.reserve((size_t)nk * 2);
+	for (int q = 0; q < nk; q++) {
+		if (fr[q * 3 + 1] > 0 && fr[q * 3 + 2] > 0) {
+			qi[keys_ptr[q]] = q;
+		}
+	}
+	// (A lane's own phase when nothing full feeds it at its speed: the simulation's front item's when a lane feeds it
+	// (that lane's items are drawn from the simulation), else as the update would have given it.)
+	auto own = [&](i64 key, int q) -> i64 {
+		auto lf = lanes.find(key);
+		if (lf == lanes.end()) {
+			return posmod((i64)fr[q * 3], GAP);
+		}
+		const int32_t *m = lf->second.m;
+		if (sim_feeds.count(key)) {
+			return posmod((i64)fr[q * 3], GAP);
+		}
+		bool wl = world && (m[0] == STRAIGHT || m[0] == UG_VISIBLE || (world_all && (m[0] == CURVE || m[0] == SPLIT_IN || m[0] == SPLIT_OUT)));
+		return wl ? posmod(_world_phase(m) - (i64)fr[q * 3 + 1] * tick, GAP) : posmod((i64)fr[q * 3], GAP);
+	};
+	auto len_of = [&](i64 key) -> i64 {
+		auto lf = lanes.find(key);
+		return lf == lanes.end() ? 0 : (i64)lf->second.m[1];
+	};
+	std::vector<i64> path;
+	std::unordered_set<i64> on_path;
+	for (int q = 0; q < nk; q++) {
+		i64 key = keys_ptr[q];
+		if (out.count(key) || !qi.count(key)) {
+			continue;
+		}
+		path.clear();
+		on_path.clear();
+		i64 k = key;
+		i64 base_key = 0;  // the full lane feeding path.back() whose phase is known, 0: none (path.back() is a run's first)
+		for (int guard = 0; guard < 65536; guard++) {
+			path.push_back(k);
+			on_path.insert(k);
+			auto sf = sim_feeds.find(k);
+			if (sf == sim_feeds.end()) {
+				break;
+			}
+			i64 up = sf->second;
+			auto uq = qi.find(up);
+			if (uq == qi.end() || fr[uq->second * 3 + 1] != fr[qi[k] * 3 + 1] || on_path.count(up)) {
+				break;
+			}
+			auto ou = out.find(up);
+			if (ou != out.end()) {
+				if (ou->second < 0) {
+					base_key = -1;  // (its feeder's run kept its phases: so does it)
+				} else {
+					base_key = up;
+				}
+				break;
+			}
+			k = up;
+		}
+		i64 last = path.back();
+		if (base_key < 0) {
+			for (i64 pk : path) {
+				out[pk] = -1;
+			}
+			continue;
+		}
+		if (base_key == 0) {
+			// (Fed by a lattice lane not moving at its speed this update (a read just set it, it starts or stops): the
+			// run keeps the phases it has; taking its first lane's own here and its feeder's next time tore it.)
+			auto sf = sim_feeds.find(last);
+			if (sf != sim_feeds.end() && drawn.has(sf->second) && !on_path.count(sf->second)) {
+				for (i64 pk : path) {
+					out[pk] = -1;
+				}
+				continue;
+			}
+		}
+		i64 r = base_key != 0 ? posmod(out[base_key] + len_of(last), GAP) : own(last, qi[last]);
+		out[last] = r;
+		for (int i = (int)path.size() - 2; i >= 0; i--) {
+			r = posmod(r + len_of(path[(size_t)i]), GAP);
+			out[path[(size_t)i]] = r;
+		}
+	}
+}
+
+// With run_unison, bridges short non-drawn gaps via sim_feeds.
 void BeltLatticeNative::_close_behind(i64 key, i64 at) {
+	i64 base_item = -1;
+	Lane **pinit = drawn.get(key);
+	if (pinit != nullptr) {
+		base_item = (*pinit)->item;
+	} else {
+		Info *ie = info.get(key);
+		if (ie != nullptr) {
+			base_item = ie->item;
+		}
+	}
+	std::unordered_set<i64> seen;
+	seen.insert(key);
 	i64 down = key;
 	for (int i = 0; i < 4096; i++) {
 		auto ff = feeds.find(down);
 		i64 up_key = ff == feeds.end() ? 0 : ff->second;
+		bool bridged = false;
+		i64 bridge_next = down;
+		if (up_key == 0 && run_unison) {
+			i64 cur = down;
+			for (int hop = 0; hop < 4; hop++) {
+				auto sf = sim_feeds.find(cur);
+				i64 nxt = sf == sim_feeds.end() ? 0 : sf->second;
+				if (nxt == 0 || seen.count(nxt) > 0) {
+					break;
+				}
+				seen.insert(nxt);
+				Lane **pcand = drawn.get(nxt);
+				if (pcand != nullptr) {
+					Lane *cand = *pcand;
+					if ((base_item < 0 || cand->item == base_item) && cand->v == 0 && !cand->creeping && cand->next == cur) {
+						up_key = nxt;
+						bridged = true;
+						bridge_next = cur;
+					}
+					break;
+				}
+				cur = nxt;
+			}
+		}
 		if (up_key == 0 || up_key == key) {
 			return;
 		}
+		if (!bridged) {
+			if (seen.count(up_key) > 0) {
+				return;
+			}
+			seen.insert(up_key);
+		}
 		Lane **pu = drawn.get(up_key);
 		Lane *up = pu == nullptr ? nullptr : *pu;
-		if (up == nullptr || up->next != down || up->v != 0 || up->creeping) {
+		if (up == nullptr || up->next != bridge_next || up->v != 0 || up->creeping) {
 			return;
+		}
+		if (base_item < 0) {
+			base_item = up->item;
 		}
 		if (creep_step) {
 			// (creep_step) Its front's change already slid it for this take: not again.
@@ -1461,6 +1931,7 @@ bool BeltLatticeNative::_seed(Lane *ln, i64 at, i64 num, i64 tick) {
 void BeltLatticeNative::_remove(i64 key) {
 	Lane *ln = *drawn.get(key);
 	drawn.erase(key);
+	full_misses.erase(key);
 	if (ln->next != 0) {
 		auto ff = feeds.find(ln->next);
 		if (ff != feeds.end() && ff->second == key) {
@@ -1560,6 +2031,13 @@ void BeltLatticeNative::_write_lane(i64 key, Lane *ln, const int32_t *m, const L
 	}
 	Vector3 lift = look.lift;
 	double pile_step = look.pile;
+	bool had_look = ln->look_set;
+	bool turns_changed = !had_look || ln->look_turns != look.turns;
+	ln->look_set = true;
+	ln->look_lift_y = lift.y;
+	ln->look_pile = pile_step;
+	ln->look_turns = look.turns;
+	ln->look_height = height;
 	double period = moving ? (double)GAP / (double)ln->v : (sliding ? (double)GAP / (double)ln->slide_v : 0.0);
 	Ends ends = _ends(key, length);
 	// (Its clock from where slot k is at 64k + r0 on tick t0: the shader's fract() starts at (64 - r0) / 64.)
@@ -1624,6 +2102,20 @@ void BeltLatticeNative::_write_lane(i64 key, Lane *ln, const int32_t *m, const L
 		for (int j = 1; j < st; j++) {
 			i64 i = k * st + j;
 			if (i < placed) {
+				int rc_p = kd->base + ln->slots[(size_t)i];
+				size_t oc_p = (size_t)rc_p * FLOATS;
+				if (!had_look || turns_changed || std::abs(d[oc_p + 14] - (float)pile_step) > 1e-6f) {
+					if (!item_turns) {
+						double a = yaw_for(uid) + PILE_TURN * (double)j;
+						d[oc_p + 8] = (float)std::cos(a);
+						d[oc_p + 9] = (float)std::sin(a);
+					} else {
+						d[oc_p + 8] = 0.0f;
+						d[oc_p + 9] = 0.0f;
+					}
+					d[oc_p + 14] = (float)pile_step;
+					records.mark(rc_p / records.per_page);
+				}
 				continue;
 			}
 			int rc = kd->base + ln->slots[(size_t)i];
@@ -1740,6 +2232,20 @@ Vector4 BeltLatticeNative::_along(i64 key, double pos, i64 length, const Ends &e
 	return _point(key, pos);
 }
 
+// (--belt-curve-speed) Every curve's profile again for a new blend (belt_curve_map.h).
+void BeltLatticeNative::set_curve_blend(double v) {
+	if (v == curve_blend) {
+		return;
+	}
+	curve_blend = v;
+	for (auto &e : arcs) {
+		auto f = lanes.find(e.first);
+		if (f != lanes.end()) {
+			e.second.prof = beltcurve::build(e.second.a[2], e.second.a[4], (double)f->second.m[1], curve_blend);
+		}
+	}
+}
+
 // Where line position `pos` of lane `key` is: belt_items.gd's Job._point.
 Vector4 BeltLatticeNative::_point(i64 key, double pos) const {
 	auto f = lanes.find(key);
@@ -1755,9 +2261,14 @@ Vector4 BeltLatticeNative::_point(i64 key, double pos) const {
 	}
 	if (m[0] == CURVE && ar != arcs.end() && ar->second.ok) {
 		const double *a = ar->second.a;
-		double ang = a[3] + a[4] * fr;
-		x = a[0] + std::cos(ang) * a[2];
-		y = a[1] + std::sin(ang) * a[2];
+		double u = fr;
+		double r = a[2];
+		if (ar->second.prof.on) {
+			beltcurve::at(ar->second.prof, fr, u, r);
+		}
+		double ang = a[3] + a[4] * u;
+		x = a[0] + std::cos(ang) * r;
+		y = a[1] + std::sin(ang) * r;
 	} else {
 		x = lerpd((double)m[3], (double)m[7], fr);
 		y = lerpd((double)m[4], (double)m[8], fr);
@@ -1843,6 +2354,8 @@ PackedInt64Array BeltLatticeNative::clear() {
 		_remove(key);
 	}
 	feeds.clear();
+	sim_feeds.clear();
+	seam_links_ver = -1;
 	lane_keys.clear();
 	cap_3d_slots = 0;
 	cap_eligible_slots = 0;
@@ -2029,23 +2542,38 @@ void BeltLatticeNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_creep", "on"), &BeltLatticeNative::set_creep);
 	ClassDB::bind_method(D_METHOD("set_creep_flow", "on"), &BeltLatticeNative::set_creep_flow);
 	ClassDB::bind_method(D_METHOD("set_creep_step", "on"), &BeltLatticeNative::set_creep_step);
+	ClassDB::bind_method(D_METHOD("set_unfreeze", "on"), &BeltLatticeNative::set_unfreeze);
+	ClassDB::bind_method(D_METHOD("get_unfreeze"), &BeltLatticeNative::get_unfreeze);
 	ClassDB::bind_method(D_METHOD("set_close", "on"), &BeltLatticeNative::set_close);
 	ClassDB::bind_method(D_METHOD("set_take_sync", "on"), &BeltLatticeNative::set_take_sync);
+	ClassDB::bind_method(D_METHOD("set_anti_blink", "on"), &BeltLatticeNative::set_anti_blink);
 	ClassDB::bind_method(D_METHOD("set_mask_inner", "on"), &BeltLatticeNative::set_mask_inner);
 	ClassDB::bind_method(D_METHOD("set_mask_own", "on"), &BeltLatticeNative::set_mask_own);
 	ClassDB::bind_method(D_METHOD("set_mask_open", "on"), &BeltLatticeNative::set_mask_open);
 	ClassDB::bind_method(D_METHOD("set_handover", "on"), &BeltLatticeNative::set_handover);
 	ClassDB::bind_method(D_METHOD("set_sim_full", "on"), &BeltLatticeNative::set_sim_full);
 	ClassDB::bind_method(D_METHOD("set_tail", "on"), &BeltLatticeNative::set_tail);
+	ClassDB::bind_method(D_METHOD("set_tail_stand", "on"), &BeltLatticeNative::set_tail_stand);
+	ClassDB::bind_method(D_METHOD("set_tail_log", "on"), &BeltLatticeNative::set_tail_log);
 	ClassDB::bind_method(D_METHOD("set_start", "on"), &BeltLatticeNative::set_start);
 	ClassDB::bind_method(D_METHOD("set_start_stops", "on"), &BeltLatticeNative::set_start_stops);
 	ClassDB::bind_method(D_METHOD("feed_gone", "key", "tick"), &BeltLatticeNative::feed_gone);
 	ClassDB::bind_method(D_METHOD("set_drawn_tick", "t"), &BeltLatticeNative::set_drawn_tick);
 	ClassDB::bind_method(D_METHOD("set_item_turns", "on"), &BeltLatticeNative::set_item_turns);
+	ClassDB::bind_method(D_METHOD("set_item_max_yaw", "yaw"), &BeltLatticeNative::set_item_max_yaw);
 	ClassDB::bind_method(D_METHOD("set_turn_id", "on"), &BeltLatticeNative::set_turn_id);
 	ClassDB::bind_method(D_METHOD("set_edge_shut", "on"), &BeltLatticeNative::set_edge_shut);
 	ClassDB::bind_method(D_METHOD("set_mask_tiled", "on"), &BeltLatticeNative::set_mask_tiled);
 	ClassDB::bind_method(D_METHOD("set_tight_cull", "on"), &BeltLatticeNative::set_tight_cull);
+	ClassDB::bind_method(D_METHOD("set_run_unison", "on"), &BeltLatticeNative::set_run_unison);
+	ClassDB::bind_method(D_METHOD("set_run_phase", "on"), &BeltLatticeNative::set_run_phase);
+	ClassDB::bind_method(D_METHOD("set_lone_full", "on"), &BeltLatticeNative::set_lone_full);
+	ClassDB::bind_method(D_METHOD("set_curve_blend", "blend"), &BeltLatticeNative::set_curve_blend);
+	ClassDB::bind_method(D_METHOD("get_curve_blend"), &BeltLatticeNative::get_curve_blend);
+	ClassDB::bind_method(D_METHOD("lane_point", "key", "pos"), &BeltLatticeNative::lane_point);
+	ClassDB::bind_method(D_METHOD("get_run_unison"), &BeltLatticeNative::get_run_unison);
+	ClassDB::bind_method(D_METHOD("set_stack_sim", "on"), &BeltLatticeNative::set_stack_sim);
+	ClassDB::bind_method(D_METHOD("get_stack_sim"), &BeltLatticeNative::get_stack_sim);
 	ClassDB::bind_method(D_METHOD("set_shown", "t"), &BeltLatticeNative::set_shown);
 	ClassDB::bind_method(D_METHOD("set_model_cap_near", "on"), &BeltLatticeNative::set_model_cap_near);
 	ClassDB::bind_method(D_METHOD("set_cap_anchor", "anchor", "cam_led", "cam_pos", "cam_dir", "cam_planes", "sim_d2"),
@@ -2073,4 +2601,354 @@ void BeltLatticeNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_slots_n", "v"), &BeltLatticeNative::set_slots_n);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "lanes_n"), "set_lanes_n", "get_lanes_n");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "slots_n"), "set_slots_n", "get_slots_n");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "run_unison"), "set_run_unison", "get_run_unison");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "unfreeze"), "set_unfreeze", "get_unfreeze");
+}
+
+// (run_unison) Walks ONLY chains that have at least one active seed lane in `keys` (start candidate,
+// FLOW_GATE candidate, or stop candidate), in deterministic ascending-head / min-cycle-key order.
+void BeltLatticeNative::_run_unison_chains(const int64_t *keys_ptr, int nk, const int32_t *fr,
+		const int32_t *lv, int n_lv, i64 tick, std::unordered_map<i64, i64> &chain_flow_q) {
+	std::vector<i64> seeds;
+	for (int q = 0; q < nk; q++) {
+		i64 k = keys_ptr[q];
+		Lane **pln = drawn.get(k);
+		if (pln == nullptr) {
+			continue;
+		}
+		Lane *ln = *pln;
+		if (ln->creeping) {
+			continue;
+		}
+		bool has_q = fr[q * 3 + 2] > 0;
+		i64 v_q = fr[q * 3 + 1];
+		bool part_a = has_q && v_q > 0 && ln->v == 0;
+		bool part_b = !unfreeze && creep && creep_flow && ln->v > 0 && tick - ln->t0 >= FLOW_GATE_TICKS && ln->flow_q < FLOW_GATE;
+		bool part_c = ln->v > 0 && has_q && v_q == 0 && ln->pend_v == 0;
+		if (part_a || part_b || part_c) {
+			seeds.push_back(k);
+		}
+	}
+	if (seeds.empty()) {
+		return;
+	}
+	std::unordered_map<i64, int> q_of;
+	q_of.reserve((size_t)nk);
+	for (int q = 0; q < nk; q++) {
+		q_of[keys_ptr[q]] = q;
+	}
+	std::vector<i64> starts;
+	std::unordered_set<i64> starts_seen;
+	starts.reserve(seeds.size());
+	starts_seen.reserve(seeds.size());
+	for (i64 seed_k : seeds) {
+		i64 cur = seed_k;
+		std::unordered_set<i64> walk_seen;
+		bool is_cycle = false;
+		i64 min_cycle_k = cur;
+		for (int hop = 0; hop < 4096; hop++) {
+			walk_seen.insert(cur);
+			auto lcur = lanes.find(cur);
+			if (lcur == lanes.end()) {
+				break;
+			}
+			Lane **pcur = drawn.get(cur);
+			if (pcur == nullptr) {
+				break;
+			}
+			Lane *cur_ln = *pcur;
+			const int32_t *cur_m = lcur->second.m;
+			auto ff = feeds.find(cur);
+			i64 up_k = ff != feeds.end() ? ff->second : 0;
+			if (up_k == 0 || up_k == cur) {
+				break;
+			}
+			Lane **pu = drawn.get(up_k);
+			auto ulf = lanes.find(up_k);
+			if (pu == nullptr || ulf == lanes.end()) {
+				break;
+			}
+			Lane *up_ln = *pu;
+			const int32_t *up_m = ulf->second.m;
+			if (up_ln->item != cur_ln->item || up_m[2] != cur_m[2] || up_ln->next != cur) {
+				break;
+			}
+			if (walk_seen.count(up_k) > 0) {
+				is_cycle = true;
+				min_cycle_k = up_k;
+				i64 c = up_ln->next;
+				for (int ch = 0; ch < 4096 && c != up_k && c != 0; ch++) {
+					min_cycle_k = std::min(min_cycle_k, c);
+					Lane **pc = drawn.get(c);
+					if (pc == nullptr) {
+						break;
+					}
+					c = (*pc)->next;
+				}
+				break;
+			}
+			cur = up_k;
+		}
+		i64 start_k = is_cycle ? min_cycle_k : cur;
+		if (starts_seen.insert(start_k).second) {
+			starts.push_back(start_k);
+		}
+	}
+	std::sort(starts.begin(), starts.end());
+	std::unordered_set<i64> visited;
+	visited.reserve(starts.size() * 4);
+	for (i64 start_k : starts) {
+		if (visited.count(start_k) == 0) {
+			_process_unison_chain(start_k, fr, lv, n_lv, tick, q_of, visited, chain_flow_q);
+		}
+	}
+}
+
+void BeltLatticeNative::_process_unison_chain(i64 start_k, const int32_t *fr, const int32_t *lv, int n_lv, i64 tick,
+		const std::unordered_map<i64, int> &q_of, std::unordered_set<i64> &visited,
+		std::unordered_map<i64, i64> &chain_flow_q) {
+	std::vector<i64> chain;
+	i64 cur = start_k;
+	for (int hop = 0; hop < 4096; hop++) {
+		if (visited.count(cur) > 0) {
+			break;
+		}
+		Lane **pcur = drawn.get(cur);
+		auto lcur = lanes.find(cur);
+		if (pcur == nullptr || lcur == lanes.end()) {
+			break;
+		}
+		Lane *cur_ln = *pcur;
+		const int32_t *cur_m = lcur->second.m;
+		visited.insert(cur);
+		chain.push_back(cur);
+		i64 nx = cur_ln->next;
+		if (nx == 0 || nx == cur || visited.count(nx) > 0) {
+			break;
+		}
+		Lane **pnx = drawn.get(nx);
+		auto lnx = lanes.find(nx);
+		if (pnx == nullptr || lnx == lanes.end()) {
+			break;
+		}
+		Lane *nx_ln = *pnx;
+		const int32_t *nx_m = lnx->second.m;
+		if (nx_ln->item != cur_ln->item || nx_m[2] != cur_m[2]) {
+			break;
+		}
+		cur = nx;
+	}
+	size_t n = chain.size();
+	if (n == 0) {
+		return;
+	}
+	// A. Unified start (SETTLE_GAPS / release_t / gated coherence).
+	size_t i = 0;
+	while (i < n) {
+		i64 k0 = chain[i];
+		auto qf0 = q_of.find(k0);
+		if (qf0 == q_of.end()) {
+			i += 1;
+			continue;
+		}
+		int q0 = qf0->second;
+		Lane *ln0 = *drawn.get(k0);
+		if (fr[q0 * 3 + 2] <= 0 || fr[q0 * 3 + 1] <= 0 || ln0->creeping) {
+			i += 1;
+			continue;
+		}
+		size_t j = i + 1;
+		while (j < n) {
+			i64 kj = chain[j];
+			auto qfj = q_of.find(kj);
+			if (qfj == q_of.end()) {
+				break;
+			}
+			int qj = qfj->second;
+			Lane *lnj = *drawn.get(kj);
+			if (fr[qj * 3 + 2] <= 0 || fr[qj * 3 + 1] <= 0 || lnj->creeping) {
+				break;
+			}
+			j += 1;
+		}
+		bool any_released = false;
+		bool any_settled = false;
+		bool have_pend = false;
+		i64 min_pend_t = tick;
+		for (size_t idx = i; idx < j; idx++) {
+			i64 ks = chain[idx];
+			int qs = q_of.at(ks);
+			Lane *lns = *drawn.get(ks);
+			i64 sv = fr[qs * 3 + 1];
+			if (lns->release_t >= 0 && tick - lns->release_t <= RELEASE_TICKS) {
+				any_released = true;
+			}
+			if ((lns->v > 0 && !lns->gated)
+					|| (lns->v == 0 && lns->pend_v == sv && (tick - lns->pend_t) * sv > SETTLE_GAPS * GAP)) {
+				any_settled = true;
+			}
+			if (lns->v == 0 && lns->pend_v == sv) {
+				if (!have_pend || lns->pend_t < min_pend_t) {
+					min_pend_t = lns->pend_t;
+					have_pend = true;
+				}
+			}
+		}
+		if (any_released) {
+			for (size_t idx = i; idx < j; idx++) {
+				i64 ks = chain[idx];
+				int qs = q_of.at(ks);
+				Lane *lns = *drawn.get(ks);
+				i64 sv = fr[qs * 3 + 1];
+				i64 cu = (lv != nullptr && qs * 3 + 2 < n_lv) ? lv[qs * 3 + 2] : -1;
+				if (lns->v == 0 && lns->slide_at < 0) {
+					if (!unfreeze || !lns->gated) {
+						lns->gated = false;
+					}
+					lns->release_t = tick;
+					bool was_diff = lns->pend_v != sv;
+					lns->pend_v = sv;
+					lns->pend_n = std::max<i64>(lns->pend_n, 1);
+					if (was_diff || lns->pend_f < 0) {
+						lns->pend_f = fr[qs * 3];
+						lns->pend_u = cu;
+					}
+					if (was_diff) {
+						lns->pend_seed_t = tick;
+					}
+				}
+			}
+		} else if (any_settled) {
+			bool any_ungated_moving = false;
+			for (size_t idx = i; unfreeze && idx < j; idx++) {  // (only read with unfreeze on)
+				Lane *lns = *drawn.get(chain[idx]);
+				if (lns->v > 0 && !lns->gated) {
+					any_ungated_moving = true;
+					break;
+				}
+			}
+			for (size_t idx = i; idx < j; idx++) {
+				i64 ks = chain[idx];
+				int qs = q_of.at(ks);
+				Lane *lns = *drawn.get(ks);
+				i64 sv = fr[qs * 3 + 1];
+				i64 cu = (lv != nullptr && qs * 3 + 2 < n_lv) ? lv[qs * 3 + 2] : -1;
+				if (lns->v == 0 && lns->slide_at < 0) {
+					i64 ready_t = tick - (SETTLE_GAPS * GAP) / sv - 1;
+					if (have_pend) {
+						ready_t = std::min<i64>(ready_t, min_pend_t);
+					}
+					if (!unfreeze || !lns->gated || any_ungated_moving || lns->pend_n >= 3) {
+						lns->gated = false;
+					}
+					lns->pend_t = ready_t;
+					bool was_diff = lns->pend_v != sv;
+					lns->pend_v = sv;
+					lns->pend_n = std::max<i64>(lns->pend_n, 1);
+					if (was_diff || lns->pend_f < 0) {
+						lns->pend_f = fr[qs * 3];
+						lns->pend_u = cu;
+					}
+					if (was_diff) {
+						lns->pend_seed_t = tick;
+					}
+				}
+			}
+		} else {
+			for (size_t idx = i; idx < j; idx++) {
+				i64 ks = chain[idx];
+				int qs = q_of.at(ks);
+				Lane *lns = *drawn.get(ks);
+				i64 sv = fr[qs * 3 + 1];
+				i64 cu = (lv != nullptr && qs * 3 + 2 < n_lv) ? lv[qs * 3 + 2] : -1;
+				if (lns->v == 0) {
+					lns->pend_t = min_pend_t;
+					bool was_diff = lns->pend_v != sv;
+					lns->pend_v = sv;
+					lns->pend_n = std::max<i64>(lns->pend_n, 1);
+					if (was_diff || lns->pend_f < 0) {
+						lns->pend_f = fr[qs * 3];
+						lns->pend_u = cu;
+					}
+					if (was_diff) {
+						lns->pend_seed_t = tick;
+					}
+				}
+			}
+		}
+		i = j;
+	}
+	// B. Unified FLOW_GATE coherence.
+	i = 0;
+	while (i < n) {
+		Lane *ln0 = *drawn.get(chain[i]);
+		if (ln0->v <= 0 || ln0->creeping) {
+			i += 1;
+			continue;
+		}
+		size_t j = i + 1;
+		i64 run_max_flow_q = ln0->flow_q;
+		while (j < n) {
+			Lane *lnj = *drawn.get(chain[j]);
+			if (lnj->v <= 0 || lnj->creeping) {
+				break;
+			}
+			run_max_flow_q = std::max(run_max_flow_q, lnj->flow_q);
+			j += 1;
+		}
+		for (size_t idx = i; idx < j; idx++) {
+			chain_flow_q[chain[idx]] = run_max_flow_q;
+		}
+		i = j;
+	}
+	// C. Unified stop coherence.
+	i = 0;
+	while (i < n) {
+		i64 k0 = chain[i];
+		auto qf0 = q_of.find(k0);
+		if (qf0 == q_of.end()) {
+			i += 1;
+			continue;
+		}
+		int q0 = qf0->second;
+		Lane *ln0 = *drawn.get(k0);
+		if (ln0->v <= 0 || ln0->creeping || fr[q0 * 3 + 2] <= 0 || fr[q0 * 3 + 1] != 0) {
+			i += 1;
+			continue;
+		}
+		size_t j = i + 1;
+		while (j < n) {
+			i64 kj = chain[j];
+			auto qfj = q_of.find(kj);
+			if (qfj == q_of.end()) {
+				break;
+			}
+			int qj = qfj->second;
+			Lane *lnj = *drawn.get(kj);
+			if (lnj->v <= 0 || lnj->creeping || fr[qj * 3 + 2] <= 0 || fr[qj * 3 + 1] != 0) {
+				break;
+			}
+			j += 1;
+		}
+		bool have_stop_pend = false;
+		i64 min_stop_pend_t = tick;
+		for (size_t idx = i; idx < j; idx++) {
+			Lane *lns = *drawn.get(chain[idx]);
+			if (lns->pend_v == 0) {
+				if (!have_stop_pend || lns->pend_t < min_stop_pend_t) {
+					min_stop_pend_t = lns->pend_t;
+					have_stop_pend = true;
+				}
+			}
+		}
+		if (have_stop_pend) {
+			for (size_t idx = i; idx < j; idx++) {
+				Lane *lns = *drawn.get(chain[idx]);
+				if (lns->pend_v == 0) {
+					lns->pend_t = min_stop_pend_t;
+				}
+			}
+		}
+		i = j;
+	}
 }

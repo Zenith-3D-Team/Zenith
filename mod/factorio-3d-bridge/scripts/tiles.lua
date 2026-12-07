@@ -3,6 +3,14 @@
 -- for the robots; and mining placed tiles back. Also `iuse`, what the client needs to know about
 -- items that aren't built as entities (tiles, capsules, rail planners) and the parts drag
 -- building puts in by itself (a belt's underground, a pipe's pipe-to-ground).
+--
+-- QOL U1: tiles laid and removed are undo entries (history.lua, `tiles` / `tile removal`), one per
+-- drag of the brush (the client's `st`), as Factorio 2.0's built-tile and removed-tile undo
+-- actions. As Factorio undoes a player's building with deconstruction orders and a removal with
+-- ghosts: undoing a placement marks the tile for deconstruction (or, where it went over another
+-- placed tile, which deconstructing wouldn't bring back, puts a ghost of that one over it) and takes
+-- the placement's own ghosts away; undoing a removal puts a ghost of the tile (or of the removed
+-- ghost) back. Redo the other way round. `/f3d-perf undo_wires_tiles off`: not remembered, as before.
 
 local registry = require("scripts.registry")
 local transport = require("scripts.transport")
@@ -10,6 +18,8 @@ local puppet = require("scripts.puppet")
 local world = require("scripts.world")
 local map = require("scripts.map")
 local tracker = require("scripts.tracker")
+local history = require("scripts.history")
+local perf = require("scripts.perf")
 
 local M = {}
 
@@ -129,10 +139,120 @@ local function ghost_tile(surface, force, name, p)
   return ok
 end
 
+-- Takes the force's tile ghosts (of `name` only, when given) off a tile, telling the client.
+local function remove_ghosts(surface, force, p, name)
+  for _, g in pairs(surface.get_tile(p.x, p.y).get_tile_ghosts(force)) do
+    if g.valid and (name == nil or g.ghost_name == name) then
+      local removal = tracker.removal_message(g)
+      g.destroy()
+      if removal then
+        transport.send_reliable_priority(removal, math.floor(removal.x / 8192), math.floor(removal.y / 8192))
+      end
+    end
+  end
+end
+
+local function has_ghost(surface, force, p, name)
+  for _, g in pairs(surface.get_tile(p.x, p.y).get_tile_ghosts(force)) do
+    if g.valid and g.ghost_name == name then
+      return true
+    end
+  end
+  return false
+end
+
+---------------------------------------------------------------------------------------------
+-- Undo (history.lua): an entry's list holds {x, y, s (surface index), nm (the tile's name for
+-- `hist`)} and, for a placement, new (the tile laid), old (the one it went over), ghost (true: a
+-- ghost was placed); for a removal, old (the tile mined) and under (what it left), or ghost (the
+-- name of the ghost taken away).
+
+local function remember(what, c, list, stroke)
+  if #list > 0 and perf.on("undo_wires_tiles") then
+    history.record_stroke({ what = what, force = c.force.name, list = list }, tonumber(stroke))
+  end
+end
+
+-- Whether a tile is one an item places (robots can build its ghost).
+local function placeable(name)
+  local proto = prototypes.tile[name]
+  local ok, items = pcall(function() return proto.items_to_place_this end)
+  return ok and items ~= nil and #items > 0
+end
+
+local function order_deconstruction(tile, force)
+  pcall(function() tile.order_deconstruction(force) end)
+end
+
+local function hidden_under(tile)
+  local ok, hidden = pcall(function() return tile.hidden_tile end)
+  return ok and hidden or nil
+end
+
+local function reverse_placed(surface, force, rec, back)
+  if back then
+    if rec.ghost then
+      remove_ghosts(surface, force, rec, rec.new)
+    end
+    local tile = surface.get_tile(rec.x, rec.y)
+    if tile.name ~= rec.new then
+      return -- not built (yet), or changed since
+    end
+    if rec.old ~= hidden_under(tile) and placeable(rec.old) then
+      ghost_tile(surface, force, rec.old, rec)
+    else
+      order_deconstruction(tile, force)
+    end
+    return
+  end
+  remove_ghosts(surface, force, rec, rec.old) -- the undo's ghost of the tile it went over
+  local tile = surface.get_tile(rec.x, rec.y)
+  if tile.name == rec.new then
+    local ok, marked = pcall(function() return tile.to_be_deconstructed(force) end)
+    if ok and marked then
+      tile.cancel_deconstruction(force)
+    end
+  elseif not has_ghost(surface, force, rec, rec.new) then
+    ghost_tile(surface, force, rec.new, rec)
+  end
+end
+
+local function reverse_removed(surface, force, rec, back)
+  local name = rec.ghost or rec.old
+  if back then
+    if surface.get_tile(rec.x, rec.y).name ~= name and not has_ghost(surface, force, rec, name) then
+      ghost_tile(surface, force, name, rec)
+    end
+    return
+  end
+  remove_ghosts(surface, force, rec, name)
+  local tile = surface.get_tile(rec.x, rec.y)
+  if not rec.ghost and tile.name == rec.old then
+    order_deconstruction(tile, force)
+  end
+end
+
+local function reverse(entry, back)
+  local placed = entry.what == "tiles"
+  for _, rec in ipairs(entry.list) do
+    local surface = game.get_surface(rec.s)
+    if surface then
+      if placed then
+        reverse_placed(surface, entry.force, rec, back)
+      else
+        reverse_removed(surface, entry.force, rec, back)
+      end
+    end
+  end
+end
+history.kinds["tiles"] = reverse
+history.kinds["tile removal"] = reverse
+
 -- {item, x, y (fixed: the brush's centre), n (brush size), ghost? (1: tile ghosts), r? (1: hazard
 -- concrete's other direction)}: lays the item's tile under the brush where it may go, one item
 -- each, handing back what the old tile is mined into. Ghosts need no items or reach.
 -- hs?: the main inventory slot the client's hand holds the item from: that stack pays first (L7).
+-- st?: the client's number for the drag: one undo entry for all of it (U1).
 function M.place(cmd)
   local c = puppet.get()
   if not c then
@@ -141,7 +261,7 @@ function M.place(cmd)
   local item_name = tostring(cmd.item or "")
   local result = placement(item_name)
   if not result then
-    return puppet.message("Can't place " .. item_name .. " as tiles")
+    return puppet.refuse("Can't place " .. item_name .. " as tiles")
   end
   local x, y = tonumber(cmd.x), tonumber(cmd.y)
   if not x or not y then
@@ -160,6 +280,7 @@ function M.place(cmd)
   local quality = inventory and puppet.held_quality(inventory, cmd.hs, item_name) or "normal"
   local have = (not ghost and inventory) and inventory.get_item_count({ name = item_name, quality = quality }) or 0
   local tiles, ghosts, refunds = {}, {}, {}
+  local olds = {} -- the tile each of `ghosts` and `tiles` goes over, for undo
   local skipped_reach = false
   for _, p in pairs(M.brush(x / 256, y / 256, n)) do
     local old = surface.get_tile(p.x, p.y)
@@ -169,11 +290,13 @@ function M.place(cmd)
       if ghost then
         if not old.has_tile_ghost(c.force) then
           ghosts[#ghosts + 1] = p
+          olds[p] = old_proto.name
         end
       elseif not in_reach(c, p) then
         skipped_reach = true
       elseif #tiles < have then
         tiles[#tiles + 1] = { name = tile.name, position = p }
+        olds[p] = old_proto.name
         -- A mineable tile under it comes back as its item, as when a player paints over it.
         local mp = old_proto.mineable_properties
         if mp and mp.minable and not old_proto.is_foundation then
@@ -186,8 +309,11 @@ function M.place(cmd)
       end
     end
   end
+  local undo = {}
   for _, p in pairs(ghosts) do
-    ghost_tile(surface, c.force, tile.name, p)
+    if ghost_tile(surface, c.force, tile.name, p) then
+      undo[#undo + 1] = { x = p.x, y = p.y, s = surface.index, new = tile.name, old = olds[p], ghost = true, nm = tile.name }
+    end
   end
   if #tiles > 0 then
     surface.set_tiles(tiles, true, false, true, true)
@@ -195,18 +321,26 @@ function M.place(cmd)
     for name, count in pairs(refunds) do
       give(c, { name = name, count = count })
     end
+    for _, t in pairs(tiles) do
+      local p = t.position
+      undo[#undo + 1] = { x = p.x, y = p.y, s = surface.index, new = t.name, old = olds[p], nm = t.name }
+    end
+  end
+  remember("tiles", c, undo, cmd.st)
+  if #tiles > 0 then
+    return
   elseif not ghost and #ghosts == 0 then
     if have == 0 then
-      puppet.message("You have no " .. item_name)
+      puppet.refuse_any("You have no " .. item_name)
     elseif skipped_reach then
-      puppet.message("Out of reach")
+      puppet.refuse("Out of reach")
     end
   end
 end
 
--- {x, y (fixed), n}: mines the placed tiles under the brush back into the inventory, as a
+-- {x, y (fixed), n, st?}: mines the placed tiles under the brush back into the inventory, as a
 -- player's right click does with a tile in hand (LuaControl.mine_tile gives the item and puts
--- back the tile underneath), and removes tile ghosts there.
+-- back the tile underneath), and removes tile ghosts there. st: as `tile`'s.
 function M.mine(cmd)
   local c = puppet.get()
   if not c then
@@ -218,27 +352,34 @@ function M.mine(cmd)
   end
   local n = math.max(1, math.min(M.MAX_BRUSH, math.floor(tonumber(cmd.n) or 1)))
   local surface = puppet.surface(c)
-  local changed = {}
+  local changed, undo = {}, {}
   for _, p in pairs(M.brush(x / 256, y / 256, n)) do
     local tile = surface.get_tile(p.x, p.y)
     for _, g in pairs(tile.get_tile_ghosts(c.force)) do
       local removal = tracker.removal_message(g)
+      local ok_name, ghost_name = pcall(function() return g.ghost_name end)
       g.destroy()
       if removal then
         transport.send_reliable_priority(removal, math.floor(removal.x / 8192), math.floor(removal.y / 8192))
       end
+      if ok_name and ghost_name then
+        undo[#undo + 1] = { x = p.x, y = p.y, s = surface.index, ghost = ghost_name, nm = ghost_name }
+      end
     end
     local mp = tile.valid and tile.prototype.mineable_properties
     if mp and mp.minable and in_reach(c, p) then
+      local was = tile.name
       local ok, mined = pcall(c.mine_tile, tile)
       if ok and mined then
         changed[#changed + 1] = p
+        undo[#undo + 1] = { x = p.x, y = p.y, s = surface.index, old = was, under = surface.get_tile(p.x, p.y).name, nm = was }
       end
     end
   end
   if #changed > 0 then
     world.tiles_changed(surface, changed)
   end
+  remember("tile removal", c, undo, cmd.st)
 end
 
 ---------------------------------------------------------------------------------------------

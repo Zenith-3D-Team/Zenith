@@ -10,6 +10,7 @@ extends Node3D
 const WorldMirror := preload("res://scripts/world/world.gd")
 const IconShader := preload("res://shaders/billboard_icon_cut.gdshader")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const InterfaceState := preload("res://scripts/ui/interface_state.gd")
 const Switches := preload("res://scripts/switches.gd")
 
 const ENTITY_ICON := 0.42
@@ -277,12 +278,12 @@ func _process(delta: float) -> void:
 	if world == null or model == null:
 		return
 	if not static_cache:
-		if not alt_mode:
+		if not alt_mode or InterfaceState.hidden():
 			_hide_all()
 			return
 		_process_unpacked()
 		return
-	if not alt_mode:
+	if not alt_mode or InterfaceState.hidden():
 		if _shown:
 			_shown = false
 			_items_fresh = false

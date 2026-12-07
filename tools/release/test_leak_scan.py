@@ -53,6 +53,20 @@ with tempfile.TemporaryDirectory() as tmp:
         found = leak_scan.scan_target(ROOT / rel, generic, None)
         check(not found, f"{rel} carries no {worktrees}: {found}")
 
+    # --local-paths: a binary carrying this machine's checkout path (either slash, ASCII or UTF-16) is a hit,
+    # found at run time, never from a list in a committed file; without the flag the same file is clean.
+    local = leak_scan.local_path_strings(ROOT)
+    home = str(pathlib.Path.home().resolve())
+    check(any(home.replace("/", chr(92)) == s for s in local) and any(home.replace(chr(92), "/") == s for s in local),
+          f"home folder in both slash forms: {len(local)} strings")
+    co = str(leak_scan.main_checkout(ROOT).resolve())
+    for i, enc in enumerate(("utf-8", "utf-16-le")):
+        dll = root / f"fake{i}.dll"
+        dll.write_bytes(b"\x00MZ" + (co.replace(chr(92), "/") + "/client/native/x.cpp").encode(enc) + b"\x00")
+        check(leak_scan.scan_target(dll, None, None, False, local) != [], f"checkout path in a binary ({enc}) is a hit")
+        check(leak_scan.scan_target(dll, None, None) == [] or "Users" in co,
+              f"without --local-paths the checkout path alone is not a hit ({enc})")
+
 if failures:
     print(f"{len(failures)} leak_scan check(s) failed")
     raise SystemExit(1)

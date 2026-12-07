@@ -109,6 +109,21 @@ const ITEM_EMA := 0.1
 static var _item_ema := {}  # "system" or "system:kind" -> µs
 ## For tests: the frame's other scripts' time so far, instead of the clock's.
 static var test_spent_other_usec := -1
+## --stream-joint=off (on; night-perf iteration 6): the bridge's budgeted message loop and World's chunk builds share
+## one allowance a frame, JOINT_USEC together: whichever asks second this frame gets at most what the first left of it
+## (never less than its JOINT_FLOORS), on top of the pool's own grant. Most slow frames (~70%, 18-19 ms) were these two
+## at 2-3 ms each in one frame, the build overrunning its grant by starting one more chunk. With the allowance used up,
+## the build starts no new chunk that its typical first-build cost says won't fit (joint_defer; at most STARVE_FRAMES
+## frames in a row, then one goes as before). Not clipped: the first of the two, a `behind` catch-up, a screenshot's
+## boost, and every other system (but what the second yields comes off the frame's pool, so far merging, clutter and
+## the rest after it don't take it in its place); the character's `me`, priority, live and belt messages never ask here at all
+## (bridge.gd drains them before the budgeted loop). off: the pool's grants alone, as before.
+static var stream_joint := Switches.on("--stream-joint")
+const JOINT_USEC := 3500
+const JOINT_FLOORS := {&"messages": 1000, &"build": 500}
+## Whether this frame's grant to a joint system was clipped by the allowance (system -> true).
+static var joint_clipped := {}
+static var _joint_defers := 0
 
 
 ## A system's [priority, slice, floor]: SYSTEMS', or with belts_first the belts' own.
@@ -224,6 +239,7 @@ static func _roll() -> void:
 	_floor_used = 0
 	used.clear()
 	granted.clear()
+	joint_clipped.clear()
 
 
 ## How long `system` may run now, in µs. 0: nothing this frame (it does nothing, not even one item).
@@ -315,10 +331,43 @@ static func grant(system: StringName, scale := 1, behind := false) -> int:
 		if g < slice:
 			g = slice
 			catchups[system] = int(catchups.get(system, 0)) + 1
+	if stream_joint and not behind and not boost and JOINT_FLOORS.has(system):
+		var first_used := 0
+		for s: StringName in JOINT_FLOORS:
+			if s != system:
+				first_used += int(used.get(s, 0))
+		if first_used > 0:
+			var cap := maxi(JOINT_USEC - first_used, int(JOINT_FLOORS[system]))
+			if g > cap:
+				# What it yields leaves the frame shorter: the lower systems (far merging, clutter...) don't take it.
+				if not joint_clipped.has(system):
+					pool -= g - cap
+				g = cap
+				joint_clipped[system] = true
 	if g > 0:
 		_starved.erase(system)
 	granted[system] = maxi(int(granted.get(system, 0)), g)
 	return g
+
+
+## (--stream-joint) Whether `system`, its grant clipped by the joint allowance this frame, should leave a new item of
+## typical cost `est` µs for a later frame although it has done none yet (`allow` µs granted, `start` its slice's start).
+## Never more than STARVE_FRAMES frames in a row, so its queue keeps moving.
+static func joint_defer(system: StringName, start: int, allow: int, est: int) -> bool:
+	if not stream_joint or not joint_clipped.has(system) or est <= 0:
+		return false
+	if Time.get_ticks_usec() - start + est <= allow:
+		return false
+	if _joint_defers >= STARVE_FRAMES:
+		_joint_defers = 0
+		return false
+	_joint_defers += 1
+	return true
+
+
+## (--stream-joint) `system` started an item this frame (its deferral run ends).
+static func joint_went(_system: StringName) -> void:
+	_joint_defers = 0
 
 
 ## The frame's unbudgeted scripts (everything since the first ask that wasn't sliced work) past what the pool was
@@ -418,6 +467,8 @@ static func reset() -> void:
 	_reduce_used = 0
 	_floor_used = 0
 	far_urgent = false
+	joint_clipped.clear()
+	_joint_defers = 0
 	used.clear()
 	granted.clear()
 	queued.clear()

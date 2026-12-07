@@ -354,7 +354,7 @@ function M.press(cmd)
   if presser and presser.can(e, tags) then
     local ok, done = pcall(presser.press, p, e, tags)
     if not (ok and done) then
-      transport.send_now({ t = "msg", text = "That button didn't work from Zenith: use it in Factorio (Ctrl+F9)" })
+      transport.send_now({ t = "msg", text = "That button didn't work from Zenith: use it in Factorio (Ctrl+F9)", s = "cannot_build", rf = 1 })
     end
     soon = true
   end

@@ -35,6 +35,7 @@ def bs_of(msgs):
 
 
 bs_mod = lua.eval('package.loaded["scripts.belt_sim"]')
+bs_mod.option_command("ins_driven off")
 bx, by = 300.5, 300.5
 sb1 = spawn("transport-belt", bx, by, force="player", direction=4)
 sb2 = spawn("transport-belt", bx + 1, by, force="player", direction=4)
@@ -167,6 +168,31 @@ bs_mod.pc_every = 1000
 check(uw * 8 + 1 in dw_on["pc"] and uw * 8 + 1 not in dw_off["pc"] and u3 * 8 + 2 in dw_off["pc"],
       f"bs drift_watched: a watched lane's drift check is sent with it on, not off; an unwatched one's either way: "
       f"{dw_on['pc'].get(uw * 8 + 1)} {dw_off['pc'].get(uw * 8 + 1)}")
+# drift_quiet (C2): a watched belt whose lanes stood 4 * quiet_after checks gets a drift check on every 8th of its turns
+# (off, or its lanes not standing: none, drift_watched being off).
+bs_mod.pc_every = 1
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "quiet_pc off"}))
+
+
+def dq_run(opt, standing):
+    F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drift_quiet " + opt}))
+    seen_ = 0
+    for _ in range(24):
+        for i_ in (1, 2):
+            rec_ = g.storage.f3d.bs.lanes[uw * 8 + i_]
+            if rec_ is not None:
+                rec_[7] = 100 if standing else 0
+        tick(6)
+        got_ = bs_of(take())["pc"]
+        seen_ += (uw * 8 + 1 in got_) + (uw * 8 + 2 in got_)
+    return seen_
+
+
+dq_on, dq_off, dq_busy = dq_run("on", True), dq_run("off", True), dq_run("on", False)
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drift_quiet default"}))
+bs_mod.pc_every = 1000
+check(dq_on >= 2 and dq_off == 0 and dq_busy == 0,
+      f"bs drift_quiet: a watched belt standing long is drift-checked now and then, not with it off or while it changes: {dq_on} {dq_off} {dq_busy}")
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "quiet_pc default"}))
 
 
@@ -260,7 +286,24 @@ off = bs_of(take())["of"]
 s_wired.status = g.defines.entity_status.working
 tick(12)
 on = bs_of(take())["of"]
-check(off == [uw, 1] and on == [uw, 0], f"bs of: a wired belt switched off, then on: {off} {on}")
+
+
+def _of_runs(lst):
+    out = []
+    for i in range(0, len(lst), 2):
+        if out[-2:] != lst[i:i + 2]:
+            out += lst[i:i + 2]
+    return out
+
+
+# (dl_repeat: each `of` goes again in the next updates, so a run of the same record is one switch.)
+check(_of_runs(off) == [uw, 1] and _of_runs(off + on) == [uw, 1, uw, 0] and on[-2:] == [uw, 0],
+      f"bs of: a wired belt switched off, then on: {off} {on}")
+tick(60)
+more = bs_of(take())["of"]
+n_on = sum(1 for i in range(0, len(on + more), 2) if (on + more)[i:i + 2] == [uw, 0])
+check(n_on == 3 and [uw, 1] not in [(on + more)[i:i + 2] for i in range(2, len(on + more), 2)],
+      f"dl_repeat: an `of` goes in 3 updates in all (1 + 2 again), the old state not again: {on} {more}")
 # A lane leading out is checked on every update's tick and sent when it changed at all, flowing on
 # too (the client's front there moves only where the bridge's reads say).
 F.move_on_belt(sx, 1, 8105, 0.25)
@@ -460,6 +503,38 @@ pl = placed_records(take(), u_sd)
 check(pl and pl[0][3] == u2 * 8 + 2 and pl[0][4] == 230 and pl[0][5] == 8112 and pl[0][6] == iid["iron-plate"] and pl[0][7] == 1
       and pl[0][8] == u2,
       f"ie placed (ho): the item a hand put on its belt, by lane, line position and unique_id: {pl[:1]}")
+# A3 (place_new): the uid a put is given is one not on the belt at that hand's last put there (a dropped item is new),
+# not the newest id near the hand: 9000 stood there already, 8132 came with the drop.
+phase_ = g.game.tick % 300  # (the periodic jobs' phase is put back after: later checks depend on it)
+F.put_on_belt(sb2, 2, "iron-plate", 0.9, 9000)
+F.set_hand(s_drop, bx + 1, by - 1, "iron-plate")
+tick(30)
+take()
+F.set_hand(s_drop, bx + 0.6, by + 0.234, None)
+tick(40)
+take()  # (a put to arm it: 9000 is seen on the belt now)
+F.set_hand(s_drop, bx + 1, by - 1, "iron-plate")
+tick(30)
+take()
+F.put_on_belt(sb2, 2, "iron-plate", 0.9, 8132)
+F.set_hand(s_drop, bx + 0.6, by + 0.234, None)
+tick(12)
+pl2 = placed_records(take(), u_sd)
+F.commands["f3d-ih"](lua.table_from({"name": "f3d-ih", "parameter": "place_new off"}))
+F.set_hand(s_drop, bx + 1, by - 1, "iron-plate")
+tick(30)
+take()
+F.put_on_belt(sb2, 2, "iron-plate", 0.9, 8133)
+F.set_hand(s_drop, bx + 0.6, by + 0.234, None)
+tick(12)
+pl3 = placed_records(take(), u_sd)
+F.commands["f3d-ih"](lua.table_from({"name": "f3d-ih", "parameter": "place_new default"}))
+for uid_ in (9000, 8132, 8133):
+    F.move_on_belt(sb2, 2, uid_, None)
+while g.game.tick % 300 != phase_:
+    tick(1)
+check(pl2 and pl2[0][5] == 8132 and pl3 and pl3[0][5] == 9000,
+      f"ie placed (place_new): the item not on the belt at the hand's last put (8132), not the newest id there (off: 9000): {pl2[:1]} {pl3[:1]}")
 send({"t": "hello", "v": 1, "sid": "s1", "w": 1, "z": 1, "bl": 1, "bs": 1, "ie": 2})
 F.set_hand(s_drop, bx + 1, by - 1, "iron-plate")
 tick(30)
@@ -681,6 +756,7 @@ check((bs_mod.counts.sx or 0) == s3 and (bs_mod.counts.hint_ids or 0) == i3_ and
 tick(120)
 take()
 bsq = g.storage.f3d.bs
+g.storage.f3d_perf = lua.table_from({"splitter_fix": False})
 bsq.cut = 1000000  # (a cut square: far above any lane, so only hint_left sees it)
 s4, i4_, k4 = bs_mod.counts.sx or 0, bs_mod.counts.hint_ids or 0, bs_mod.counts.sx_skipped or 0
 F.put_on_belt(sp8, 8, "iron-plate", 0.8, 8237)
@@ -689,6 +765,7 @@ for _ in range(60):  # (held every tick: the round logic would grow a cut back t
     bsq.cut = 1000000
     tick(1)
 bsq.cut = None
+g.storage.f3d_perf = None
 nb = bs_of(take())
 check((bs_mod.counts.sx or 0) == s4 and (bs_mod.counts.hint_ids or 0) == i4_ and (bs_mod.counts.sx_skipped or 0) > k4
       and not [r for r in nb["sx"] if r[0] == u8],
@@ -1366,9 +1443,9 @@ check(far_on == [] and queued_on == 0 and (-1, -2) in far_off and queued_off > 0
       f"far_lanes: a simulating client whose square reaches the far distance gets no far lanes read (off: {far_off}, {queued_off} chunks)")
 # The watched belts' order without a Lua comparator: the same list as the sort's.
 order_on = to_py(bs_mod.watch_list())
-g.storage.f3d_bs = lua.table_from({"watch_nosort": False})
+g.storage.f3d_bs = lua.table_from({"watch_nosort": False, "ins_driven": False})
 order_off = to_py(bs_mod.watch_list())
-g.storage.f3d_bs = None
+g.storage.f3d_bs = lua.table_from({"ins_driven": False})
 spots = {int(q_belts[k].unit_number) for k in (0, 1, 3)}
 check(order_on == order_off and len(order_on) >= 4 and set(order_on[:3]) == spots and int(q_split.unit_number) in order_on,
       f"watch_nosort: the watched belts in the sort's order, input spots first: {order_on} vs {order_off}")
@@ -1379,12 +1456,29 @@ q_belts[1].destroy()
 alive(12)
 dl_on = bs_of(take())["dl"]
 still = g.storage.f3d.bs.belts[gone_unit] is not None
-g.storage.f3d_bs = lua.table_from({"quiet_first": False})
+g.storage.f3d_bs = lua.table_from({"quiet_first": False, "ins_driven": False})
 alive(12)
 dl_off = bs_of(take())["dl"]
-g.storage.f3d_bs = None
+g.storage.f3d_bs = lua.table_from({"ins_driven": False})
 check(still and gone_unit * 8 + 1 not in dl_on and gone_unit * 8 + 1 in dl_off,
       f"quiet_first: a quiet watched belt gone without an event waits for its check (off: dropped at once): {dl_on} / {dl_off}")
+# dl_repeat: the drop goes again in the next two updates (bs is unreliable), then stops; off (0), once.
+rep = [gone_unit * 8 + 1 in dl_off]
+for _ in range(10):
+    alive(12)
+    rep.append(bs_of(take())["dl"].count(gone_unit * 8 + 1))
+rep_n = (1 if rep[0] else 0) + sum(rep[1:])
+check(rep_n == 3, f"dl_repeat: a dropped lane's dl is sent in 3 updates in all (1 + 2 again): {rep}")
+gone2 = int(q_belts[3].unit_number)
+g.storage.f3d_bs = lua.table_from({"quiet_first": False, "dl_repeat": 0, "ins_driven": False})
+q_belts[3].destroy()
+alive(12)
+rep0 = bs_of(take())["dl"].count(gone2 * 8 + 1)
+for _ in range(6):
+    alive(12)
+    rep0 += bs_of(take())["dl"].count(gone2 * 8 + 1)
+g.storage.f3d_bs = lua.table_from({"ins_driven": False})
+check(rep0 == 1, f"dl_repeat 0: a dropped lane's dl is sent once: {rep0}")
 bs_mod.spot_quiet_ticks = saved_spot_quiet
 # First loads of belts past walk_near: LOAD_MIN (400) a tick while the tick's budget is in use (here 250 of
 # 300 units), their share when it is idle; off, their share either way. Only once the client's square has
@@ -1393,7 +1487,7 @@ bsst, bud = g.storage.f3d.bs, g.storage.f3d.bud
 saved_load = (bsst.load_i, bsst.thin, bsst.whole, bud.used, bud.limit)
 bsst.load_i, bsst.thin, bsst.whole, bud.limit = 1, None, True, 300
 bud.jobs.bsload = 0
-g.storage.f3d_bs = lua.table_from({"walk_near": 0})
+g.storage.f3d_bs = lua.table_from({"walk_near": 0, "ins_driven": False})
 bud.used = 0
 idle_limit = bs_mod.load_limit_now()
 bud.used = 250
@@ -1401,9 +1495,9 @@ busy_limit = bs_mod.load_limit_now()
 bsst.whole = None
 busy_first = bs_mod.load_limit_now()
 bsst.whole = True
-g.storage.f3d_bs = lua.table_from({"walk_near": 0, "far_load_cap": False})
+g.storage.f3d_bs = lua.table_from({"walk_near": 0, "far_load_cap": False, "ins_driven": False})
 busy_off = bs_mod.load_limit_now()
-g.storage.f3d_bs = None
+g.storage.f3d_bs = lua.table_from({"ins_driven": False})
 bsst.load_i, bsst.thin, bsst.whole, bud.used, bud.limit = saved_load
 check(idle_limit == 3000 and busy_limit == 400 and busy_off == 1000,
       f"far_load_cap: loads past walk_near take LOAD_MIN unless the budget is idle: idle {idle_limit}, busy {busy_limit}, off {busy_off}")
@@ -1454,6 +1548,7 @@ send({"t": "bfar", "r": 0})
 for e in q_belts + q_ins + [q_split, lone]:
     if e.valid:
         e.destroy()
+bs_mod.option_command("ins_driven default")
 alive(6)
 take()
 

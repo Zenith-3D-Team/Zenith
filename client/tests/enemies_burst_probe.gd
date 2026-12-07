@@ -11,6 +11,7 @@ extends SceneTree
 const ModelLib := preload("res://scripts/world/model_library.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const AddonSources := preload("res://tests/addon_sources.gd")
 
 const PROTOS := ["small-biter", "medium-biter", "big-biter", "behemoth-biter",
 	"small-spitter", "medium-spitter", "big-spitter", "behemoth-spitter"]
@@ -108,7 +109,11 @@ func _run() -> void:
 	_api.settings = FakeSettings.new()
 	_api.ui = FakeUi.new()
 	_api.creatures = _AddonCreatures.new(null, _api)
-	var src := ProjectSettings.globalize_path("res://").path_join("../addons-src/immersive-enemies/main.gd").simplify_path()
+	var src: String = AddonSources.file("immersive-enemies", "main.gd")
+	if src == "":
+		print("enemies_burst_probe: " + AddonSources.skip_note("immersive-enemies"))
+		quit(1 if AddonSources.required() else 0)
+		return
 	var script: Script = load(src)
 	_main = script.new()
 	root.add_child(_main)

@@ -97,6 +97,11 @@ func hidden(c: Vector2i) -> bool:
 	return _hidden.has(c) or _to_hide.has(c) or _to_show.has(c)
 
 
+## Whether chunk `c` is only queued to hide (hidden() already says so; a cancelled hide sends no signal).
+func pending_hide(c: Vector2i) -> bool:
+	return _to_hide.has(c)
+
+
 func hidden_count() -> int:
 	return _hidden.size()
 

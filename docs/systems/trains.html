@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trains and rails</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=6; summary=How rails, signal blocks, stops, schedules and train paths are drawn and kept in step with Factorio.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
+.controls button,.controls select{min-height:34px}.controls input[type=range]{min-width:150px;min-height:28px}.controls label{display:inline-flex;gap:6px;align-items:center}svg .t2{fill:var(--muted)}svg .ok{fill:var(--ok)}svg .warn{fill:var(--warn)}svg .ac{fill:var(--accent)}svg .a2{fill:var(--accent2)}.log{font:12px ui-monospace,Consolas,monospace;background:var(--code);padding:6px 8px;border-radius:6px;min-height:3.2em;white-space:pre-wrap;overflow-wrap:anywhere}.legend span{display:inline-block;margin-right:10px;font-size:13px}.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
+.fig svg{min-width:640px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Trains and rails</h1>
+<p class="lead">How Zenith draws track, signals and trains, shows signal blocks while you place a signal, and mirrors Factorio's train windows, schedules and paths.</p>
+
+<h2>What it does and why</h2>
+<p>Factorio's rail network is the most rule-heavy part of the game: curves, ramps, elevated rails, signal blocks and a pathfinder that decides where each train goes. Zenith leaves all of that to Factorio. The bridge mod reports where each carriage is and what each train is doing; the client draws the carriages riding the rails (see the page <b>Movers</b>) and builds Factorio's windows on top of the data. What the client computes itself is the geometry needed while you <em>place</em> things: the rail planner's path, where a signal or train stop will snap, and, for plain stretches, which signal block a rail belongs to.</p>
+<p>A <em>signal block</em> is the stretch of track between signals; only one train may be in a block at a time. Holding a rail signal or chain signal shows each block in its own colour.</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg viewBox="0 0 920 290" role="img" aria-label="Rail data flow">
+<rect class="box" x="10" y="20" width="200" height="90" rx="6"/><text x="20" y="42">Factorio 2.1</text><text x="20" y="60">rails, signals, stops,</text><text x="20" y="76">trains, schedules, paths</text>
+<rect class="box" x="260" y="20" width="230" height="90" rx="6"/><text x="270" y="42">bridge mod</text><text x="270" y="60">trains.lua: tr every 30 ticks</text><text x="270" y="76">movers.lua: carriages (mv)</text><text x="270" y="92">rail_blocks.lua: rblk answers</text>
+<rect class="box" x="540" y="20" width="180" height="90" rx="6"/><text x="550" y="42">client world</text><text x="550" y="60">movers.gd: rolling stock</text><text x="550" y="76">signal_lights.gd: glows</text><text x="550" y="92">world.gd: rail height</text>
+<rect class="box" x="750" y="20" width="160" height="90" rx="6"/><text x="760" y="42">windows</text><text x="760" y="60">train_window.gd</text><text x="760" y="76">schedule_editor.gd</text><text x="760" y="92">trains_window.gd</text>
+<path class="a" d="M210 65H260M490 65H540M720 65H750"/>
+<rect class="box" x="10" y="170" width="200" height="90" rx="6"/><text x="20" y="192">while you hold a rail item</text><text x="20" y="210">rail_planner.gd: A* path over</text><text x="20" y="226">client/data/rail_extensions.json</text>
+<rect class="box" x="260" y="170" width="230" height="90" rx="6"/><text x="270" y="192">rail_blocks.gd</text><text x="270" y="210">snaps signals / stops, outlines,</text><text x="270" y="226">colours blocks; asks rblk at</text><text x="270" y="242">junctions and crossings</text>
+<rect class="box" x="540" y="170" width="180" height="90" rx="6"/><text x="550" y="192">train_vis.gd</text><text x="550" y="210">boxes where wagons will stand</text><text x="550" y="226">behind a held train stop</text>
+<rect class="box" x="750" y="170" width="160" height="90" rx="6"/><text x="760" y="192">Bridge.send</text><text x="760" y="210">rails, build, rblk,</text><text x="760" y="226">set_schedule, train_go...</text>
+<path class="a" d="M210 215H260M490 215H540M720 215H750M110 170V110"/>
+<text x="10" y="284" class="t2">Top row: what Factorio knows, flowing to the screen. Bottom row: what the client works out while you place things.</text>
+</svg><figcaption>Rails are ordinary entities; the new parts are the planning helpers and the train windows.</figcaption></figure>
+
+<h2>Try it: a train passing through signal blocks</h2>
+<p>A 120-tile straight track with signals at tiles 30, 60 and 90, a train stop at the end, and a three-stock train. Stock stand 7 tiles apart (joint distance 4 plus connection distance 3) and the front stock stops with its centre 4 tiles behind the end of the stop's rail (both measured on 2.1.24, <code>train_vis.gd</code>). "Show blocks" paints each block in one of the held-signal colours (<code>BLOCK_COLORS</code> in <code>rail_blocks.gd</code>). The signal lights follow Factorio's rule, red while the block ahead holds a train; that rule is taken from the game, not from Zenith's code (the client only shows the signals' live state), and chain signals and crossings are not modelled <span class="tag">not verified in code</span>. The train waits 300 ticks at the stop, Factorio's temporary-stop wait (<code>TEMPORARY_WAIT</code> in <code>trains.lua</code>); the bar is the schedule window's <code>wp</code> progress (thousandths; time waits come from <code>ticks_in_station</code>). Speed, the blocks and the one-train-per-block rule are an illustration, not a measurement.</p>
+<figure class="fig">
+<canvas id="cv" width="760" height="230"></canvas>
+<div class="controls">
+<button id="play">Pause</button><button id="step">Step 10 ticks</button><button id="reset">Reset</button>
+<label>Speed (tiles per tick) <input type="range" id="spd" min="5" max="25" value="12"><b id="spv">0.12</b></label>
+<label><input type="checkbox" id="blocks" checked> Show blocks (holding a signal)</label>
+</div>
+<div class="log" id="info"></div>
+<figcaption>Colours of the blocks come from the client's palette; signal lights: green free, red occupied ahead.</figcaption></figure>
+
+<h2>Parts</h2>
+<ul>
+<li><b>Rails and elevated rails.</b> Straight, curved, half-diagonal and ramp pieces are normal entity records drawn from models. Elevated track is drawn 4.45 tiles up (<code>ModelLibrary.ELEVATED_TRACK</code>); rolling stock reads the height under its two bogies (2 tiles either side of the middle), sits at the mean and pitches by the slope (<code>--elevated-trains=old</code> gives the earlier 3-tile lift). A ramp follows <code>ramp_height</code> along its 16 tiles.</li>
+<li><b>Rail planner.</b> The client plans the path with Factorio's own rail geometry, read from 2.1.23 into <code>client/data/rail_extensions.json</code> (an A* search over the extensions of each rail end). A click or a drag from a free rail end sends <code>rails</code>. Alt+R toggles the rail layer: a ramp start and a support every 14 tiles for elevated track. (<code>docs/PROTOCOL.md</code>, "Tiles, capsules and the rail planner")</li>
+<li><b>Signals and blocks.</b> <code>rail_blocks.gd</code> snaps a held signal within 3.5 tiles of a rail and a train stop within 4.0 (<code>SNAP_RADIUS_*</code>), draws attachment outlines within 16 tiles, and colours blocks within 24 tiles (<code>BLOCK_RADIUS</code>). Straight and simple stretches are solved in the client with no traffic; junctions and crossings send <code>rblk</code> (up to 128 rails per query, at least 300 ms apart). The mod answers <code>[rail, block id]</code> pairs from the game's rail-segment APIs, bounded by 512 rails per group, 64 segment steps and 2,048 engine calls per query (<code>rail_blocks.lua</code>). Signal glows in the world come from the signals' live state (<code>signal_lights.gd</code>).</li>
+<li><b>Train stops.</b> A held stop shows boxes where each stock of a train will stand behind it, as many as Interface &rarr; "Train visualization length" says (5 by default), white and the last one yellow (<code>train_vis.gd</code>). Station names show in 3D only in map view unless <code>--stop-labels=alt</code>.</li>
+<li><b>Train window and schedule.</b> The locomotive window and Factorio 2.1's schedule list are rebuilt in <code>train_window.gd</code> and <code>schedule_editor.gd</code>: stations with wait conditions, AND / OR, interrupts with wildcard signals, Add / Change station, Ctrl+click on the map to send the train to a temporary stop. Wait conditions fill and go green from the bridge's <code>tr.wp</code> estimates (the game's API gives no wait progress, so the bridge works it out: time and inactivity exactly, cargo, fuel, passenger, circuit and station conditions as done / not done, the rest uncoloured).</li>
+<li><b>Overview.</b> <code>trains_list</code> returns <code>trl</code> (every train of the force, with its route as Factorio groups them) and <code>stations_list</code> returns <code>tsl</code> for the Stations tab.</li>
+<li><b>Train paths on the map.</b> <code>train_path</code> returns <code>tpath</code>: the rails ahead as joints between them, at most 400 rails for one train, 1,200 over at most 6 trains for a stop; drawn for the open locomotive and for the trains heading to a hovered stop.</li>
+<li><b>Coupling keys.</b> J couples and K uncouples the hovered stock or the one you sit in (<code>couple</code>); R turns a hovered lone wagon round.</li>
+</ul>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><code>tr</code> lists every train with a carriage within the focus radius every 30 ticks (every 120 once nothing has changed for 120 ticks; <code>INTERVAL</code>, <code>IDLE_INTERVAL</code> in <code>trains.lua</code>): id, state (<code>defines.train_state</code> names such as <code>on_the_path</code>, <code>wait_station</code>), manual flag, speed in thousandths of a tile per tick, the stop it stands at, the stop it heads for and its carriages' units. The carriages move as movers (<code>mv</code>, every 2 ticks within the focus). Schedules, interrupts and stop settings arrive with the window when it is opened.</li>
+<li>Edits go back as commands: <code>set_schedule</code>, <code>set_interrupts</code>, <code>train_go</code>, <code>train_mode</code>, <code>train_temp</code>, <code>train_add_stop</code>, <code>train_station</code>, <code>set_stop</code>. The interrupt list is the force's; the bridge keeps each train's copy in line (<code>interrupts.lua</code>).</li>
+<li>Block ids from <code>rblk</code> are the lowest rail unit of the group that query formed, so two queries could name one block differently; the client sends one already-answered rail of each cached block as an anchor (up to 32) and renames if the answer disagrees (<code>--rblk-anchors=off</code> turns it off).</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>What it does</th></tr>
+<tr><td><code>--rail-signal-blocks=off</code></td><td>No attachment outlines, block overlays or <code>rblk</code> queries.</td></tr>
+<tr><td><code>--rblk-anchors=off</code></td><td>No anchors: ids as the bridge replies.</td></tr>
+<tr><td><code>--train-vis=off</code></td><td>No wagon boxes behind a held train stop.</td></tr>
+<tr><td><code>--elevated-trains=old</code></td><td>Stock lifted 3 tiles, rails found by selection boxes, signals on the ground.</td></tr>
+<tr><td><code>--stop-labels=alt</code></td><td>Floating station names also in Alt-mode (default: map view only).</td></tr>
+<tr><td><code>--train-paths=map|off</code>, <code>--trains-overview=old</code>, <code>--wait-progress=off</code>, <code>--train-distance=off</code>, <code>--station-picker=off</code>, <code>--schedule-clicks=off</code>, <code>--interrupt-params=off</code>, <code>--interrupt-list=off</code>, <code>--stock-keys=off</code>, <code>--train-state-icons=off</code>, <code>--map-stop-colors=off</code>, <code>--map-signal-colors=off</code></td><td>Each turns one trains-batch1 feature back to the earlier behaviour (<code>PROGRESS.md#trains-batch1</code>).</td></tr>
+<tr><td><code>--native-rail-height=off</code></td><td>Rolling stock finds rail height in GDScript instead of <code>MoversNative.rail_heights</code>.</td></tr>
+</table></div>
+<p>Key numbers are constants in the code: snap radii 3.5 / 4.0, block radius 24, <code>rblk</code> 128 rails and 300 ms, <code>tr</code> every 30 ticks (120 when idle), temporary wait 300 ticks. The rail-height native path: 60 trains 1.11 to 0.42 ms, measured headless (<code>PROGRESS.md#perf-w3-movers</code>).</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Trains batch 1 is checked with mod and headless tests and the API on a headless 2.1.24 server; none of it is seen in a window or tried with the client in a real game (<code>PROGRESS.md#trains-batch1</code>).</li>
+<li>Open there: remote driving, the Heading / Steering driving mode, rolling-stock upgrades, the rail planner's obstacle avoidance and super-forced build, the green preview path.</li>
+<li>Block colours are an overlay for placing signals; occupancy itself shows as the signals' lights, not in the block colours.</li>
+<li>Elevated trains and signals were fixed on a branch with screenshots as the evidence; see <code>PROGRESS.md#elevated-trains</code>.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/player/rail_planner.gd</code>, <code>rail_blocks.gd</code>, <code>rail_obstacles.gd</code>, <code>train_vis.gd</code>.</li>
+<li><code>client/scripts/world/signal_lights.gd</code>, <code>movers.gd</code> (rolling stock), <code>stop_labels.gd</code>.</li>
+<li><code>client/scripts/ui/factorio/train_window.gd</code>, <code>schedule_editor.gd</code>, <code>schedule_dialogs.gd</code>, <code>trains_window.gd</code>, <code>train_view.gd</code>.</li>
+<li><code>mod/factorio-3d-bridge/scripts/trains.lua</code>, <code>interrupts.lua</code>, <code>rail_blocks.lua</code>, <code>rail_planner.lua</code>, <code>movers.lua</code>.</li>
+<li><code>docs/PROTOCOL.md</code>: "Trains". <code>docs/TRAIN-GAPS.md</code>: the audit against Factorio 2.1.</li>
+</ul>
+<script>
+(function(){
+var css=getComputedStyle(document.documentElement);function col(n){return css.getPropertyValue(n).trim()}
+function $(i){return document.getElementById(i)}
+var cv=$('cv'),c=cv.getContext('2d'),LEN=120,SIG=[30,60,90],STOP_END=114,STOCK=3,GAP=7,WAIT=300,PX=6,X0=20,Y=110;
+var PAL=['rgb(38,235,242)','rgb(242,224,38)','rgb(242,64,217)','rgb(64,140,255)'];
+var T;
+function reset(){T={tick:0,front:-2,wait:0,state:'on_the_path',done:0};draw()}
+function frontStop(){return STOP_END-4}
+function advance(n){for(var k=0;k<n;k++){T.tick++;var v=+$('spd').value/100;
+ if(T.state==='on_the_path'){T.front+=v;if(T.front>=frontStop()){T.front=frontStop();T.state='wait_station';T.wait=0}}
+ else if(T.state==='wait_station'){T.wait++;if(T.wait>=WAIT){T.state='leaving'}}
+ else{T.front+=v;if(T.front-(STOCK*GAP)>LEN+4){reset();return}}}}
+function occupied(a,b){var rear=T.front-STOCK*GAP+GAP/2,fr=T.front+GAP/2;return fr>a&&rear<b}
+function draw(){
+ var W=cv.width,FG=col('--fg'),LN=col('--line'),M=col('--muted'),AC=col('--accent'),OK=col('--ok'),WN=col('--warn');
+ c.clearRect(0,0,W,cv.height);var edges=[0].concat(SIG).concat([LEN]);
+ for(var i=0;i<4;i++){var a=edges[i],b=edges[i+1];
+  if($('blocks').checked){c.fillStyle=PAL[i];c.globalAlpha=.35;c.fillRect(X0+a*PX,Y-16,(b-a)*PX,32);c.globalAlpha=1}
+  var occ=occupied(a,b);c.fillStyle=occ?WN:M;c.font='12px sans-serif';c.fillText('block '+(i+1)+(occ?' (train)':''),X0+a*PX+4,Y-22)}
+ c.strokeStyle=FG;c.lineWidth=2;c.beginPath();c.moveTo(X0,Y);c.lineTo(X0+LEN*PX,Y);c.stroke();
+ for(var t=0;t<=LEN;t+=2){c.beginPath();c.moveTo(X0+t*PX,Y-5);c.lineTo(X0+t*PX,Y+5);c.stroke()}c.lineWidth=1;
+ for(var s=0;s<SIG.length;s++){var x=X0+SIG[s]*PX,ahead=occupied(SIG[s],edges[s+2]);
+  c.fillStyle=FG;c.fillRect(x-1,Y+10,2,16);c.fillStyle=ahead?WN:OK;c.beginPath();c.arc(x,Y+30,6,0,6.3);c.fill();
+  c.fillStyle=M;c.fillText('signal',x-18,Y+52)}
+ var sx=X0+STOP_END*PX;c.fillStyle=AC;c.fillRect(sx-3,Y-30,6,24);c.fillStyle=FG;c.fillText('train stop',sx-48,Y-34);
+ for(var k=0;k<STOCK;k++){var cx=T.front-k*GAP,x0=X0+(cx-3)*PX;c.fillStyle=k===0?AC:col('--accent2');c.fillRect(x0,Y-9,6*PX,18);c.strokeStyle=FG;c.strokeRect(x0+.5,Y-8.5,6*PX-1,17)}
+ var wp=T.state==='wait_station'?Math.round(T.wait/WAIT*1000):(T.state==='leaving'?1000:-1);
+ c.fillStyle=LN;c.fillRect(X0,Y+70,300,12);if(wp>=0){c.fillStyle=OK;c.fillRect(X0,Y+70,300*wp/1000,12)}
+ c.fillStyle=FG;c.fillText('wait condition: time 300 ticks   wp = '+(wp<0?'-1 (not waiting)':wp+' / 1000'),X0+310,Y+80);
+ $('info').textContent='tick '+T.tick+'   tr state: '+(T.state==='leaving'?'on_the_path':T.state)+'   front stock centre at tile '+T.front.toFixed(1)+'   speed '+(+$('spd').value/100).toFixed(2)+' tiles/tick (illustration)';
+ $('spv').textContent=(+$('spd').value/100).toFixed(2)}
+var play=true;
+setInterval(function(){if(play){advance(2);draw()}},1000/30);
+$('play').onclick=function(){play=!play;this.textContent=play?'Pause':'Play'};
+$('step').onclick=function(){play=false;$('play').textContent='Play';advance(10);draw()};
+$('reset').onclick=reset;$('spd').oninput=draw;$('blocks').onchange=draw;
+reset();
+})();
+</script>
+
+</main>
+</body></html>

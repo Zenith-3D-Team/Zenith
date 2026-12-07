@@ -8,6 +8,7 @@ local map = require("scripts.map")
 local tracker = require("scripts.tracker")
 local budget = require("scripts.budget")
 local profile = require("scripts.profile")
+local perf = require("scripts.perf")
 local write = require("scripts.belt_sim_write")
 local options = require("scripts.belt_sim_options")
 
@@ -22,11 +23,27 @@ local UNITS_PER_BUDGET_UNIT = options.UNITS_PER_BUDGET_UNIT
 local M, H
 local mod = {}
 
+-- (Full-view) How far a chunk's nearest tile is from (fx, fy), max(|dx|, |dy|).
+local function chunk_dist(cx, cy, fx, fy)
+  local x0, y0 = cx * 32, cy * 32
+  local dx = fx < x0 and x0 - fx or (fx > x0 + 32 and fx - x0 - 32 or 0)
+  local dy = fy < y0 and y0 - fy or (fy > y0 + 32 and fy - y0 - 32 or 0)
+  return math.max(dx, dy)
+end
+
 local function chunk_belts(b, surface, cx, cy)
   b.bc = b.bc or {}
   local key = H.chunk_key(cx * 32, cy * 32)
   local list = b.bc[key]
-  if list and game.tick - list.tick < H.CHUNK_REFRESH + key % H.CHUNK_REFRESH then
+  -- (Full-view: a chunk wholly past the draw window is searched again FS_REFRESH times less often.)
+  local every = H.CHUNK_REFRESH
+  if H.fsr then
+    local f = storage.f3d.focus
+    if chunk_dist(cx, cy, f.x, f.y) >= options.draw_radius() then
+      every = every * H.FS_REFRESH
+    end
+  end
+  if list and game.tick - list.tick < every + key % every then
     return list, 0
   end
   list = { tick = game.tick }
@@ -86,11 +103,23 @@ local function forget_touched(b)
   if not dirty then
     return 0
   end
-  b.dirty = nil
-  M.counts.dirty = (M.counts.dirty or 0) + #dirty
+  local total = #dirty
+  local stop = total
+  if perf.on("spread_bursts") and total > H.MAX_DIRTY_PER_TICK then
+    stop = H.MAX_DIRTY_PER_TICK
+    local rest = {}
+    for i = stop + 1, total do
+      rest[i - stop] = dirty[i]
+    end
+    b.dirty = rest
+  else
+    b.dirty = nil
+  end
+  M.counts.dirty = (M.counts.dirty or 0) + stop
   local si = world.surface().index
   local units = 0
-  for _, at in ipairs(dirty) do
+  for i = 1, stop do
+    local at = dirty[i]
     if at[1] == si then
       local x, y = at[2], at[3]
       if b.bc then
@@ -332,14 +361,30 @@ local function scan_step(b, sc, limit)
   local spent = 0
   local finds, most = 0, b.scan and H.SCAN_FINDS or math.huge
   if not sc.list then
-    -- The chunks the square touches.
+    -- The chunks the square touches. (Full-view, fs_subs: past the draw window only the chunks the client
+    -- subscribes, and those taken so by the scan before while they stay in the square: sc.fsc, bs.fsc.)
     local list = {}
+    local subs = H.fsr and O.fs_subs and storage.f3d.subs
+    local draw = subs and options.draw_radius()
+    local kept = subs and b.fsc or {}
+    local fsc = subs and {} or nil
     for cx = floor((sc.fx - sc.r) / 32), floor((sc.fx + sc.r) / 32) do
       for cy = floor((sc.fy - sc.r) / 32), floor((sc.fy + sc.r) / 32) do
-        list[#list + 1] = { cx, cy }
+        if not subs or chunk_dist(cx, cy, sc.fx, sc.fy) < draw then
+          list[#list + 1] = { cx, cy }
+        else
+          local key = H.chunk_key(cx * 32, cy * 32)
+          if subs[cx .. "," .. cy] or kept[key] then
+            list[#list + 1] = { cx, cy }
+            fsc[key] = true
+          else
+            M.counts.fs_unsubbed = (M.counts.fs_unsubbed or 0) + 1
+          end
+        end
       end
     end
     sc.list = list
+    sc.fsc = fsc
   end
   -- (The remote view's filter as the game is now, not its module-local cache: what is read goes in
   -- storage.)
@@ -493,6 +538,7 @@ local function prune_step(b, p)
         local u = pr.ac[i]
         if not live[u] then
           b.actors[u] = nil
+          b.aver = (b.aver or 0) + 1
         end
       end
       pr.aci = stop + 1
@@ -559,7 +605,15 @@ local function scan_cap_edge(b, sc, c)
         end
       end
     end
+    -- (Full-view: the cap's edge never inside the draw window.)
+    if edge and H.fsr then
+      edge = math.max(edge, options.draw_radius())
+    end
     keep = math.min(sc.r, (edge or sc.r) + H.DROP)
+    -- (Full-view, W6: what this client holds, for the others' share of fs_cap.)
+    if H.fsr then
+      b.fsu = edge and (cum[edge - 1] or total) or total
+    end
   end
   b.edge = edge
   return keep
@@ -604,6 +658,7 @@ local function prune_scan_caches(b, sc, margin, drop, p, c)
       for _, u in ipairs(gone) do
         if not kept[u] then
           b.actors[u] = nil
+          b.aver = (b.aver or 0) + 1
           pruned = true
         end
       end
@@ -709,6 +764,8 @@ end
 local function take_scan(b, sc, p)
   local inside = sc.idx
   local c = options.cap(M.max_items)
+  -- (Full-view: the far chunks this scan took, kept for the next while they stay in the square.)
+  b.fsc = sc.fsc
   local tt = profile.start()
   local keep = scan_cap_edge(b, sc, c)
   profile.stop("bsc.cum", tt)
@@ -851,9 +908,14 @@ local function load_step(b, limit, p)
   local j = b.load_i or 1
   -- (With the cap: items + lanes of the loaded lanes passed so far, ring by ring.)
   local total = b.load_total or 0
+  -- (Full-view: a call that starts inside the draw window stops at its edge, the far part under its own limit
+  -- (load_limit_now); far loads stop once fs_parts parts' worth of them wait to be sent, bs.fsp.)
+  local far_from = H.fsr and options.draw_radius() or nil
+  local near_start = far_from and j <= sc.n and sc.rings[j] < far_from
+  local fs_room = far_from and math.max(1, tonumber(O.fs_parts) or 4) * options.part_numbers()
   while j <= sc.n and spent < limit do
     local ring = sc.rings[j]
-    if ring >= stop then
+    if ring >= stop or (near_start and ring >= far_from) then
       break
     end
     local unit = sc.units[j]
@@ -876,12 +938,22 @@ local function load_step(b, limit, p)
       end
     end
     j = j + 1
-    if total > c and (j > sc.n or sc.rings[j] ~= ring) then
+    if total > c and (j > sc.n or sc.rings[j] ~= ring) and not (H.fsr and ring + 1 < options.draw_radius()) then
       b.edge = ring + 1
       break
     end
+    if fs_room and ring >= far_from then
+      H.fs_note_loads(b, j - 1, j - 1)
+      if (b.fsp or 0) + (b.fsn or 0) > fs_room then
+        M.counts.fs_load_held = (M.counts.fs_load_held or 0) + 1
+        break
+      end
+    end
   end
   b.load_i, b.load_total = j, total
+  if H.fsr and c < math.huge then
+    b.fsu = math.max(b.fsu or 0, total)
+  end
   return spent
 end
 
@@ -933,6 +1005,20 @@ local function load_limit_now(b)
   if M.load_cap then
     return M.load_cap
   end
+  -- (Full-view: past the draw window the loads go in the background, held while fs_parts parts' worth of them wait
+  -- to be sent (bs.fsp), LOAD_MIN a tick while the tick's budget isn't idle, their share when it is; from the join.)
+  local sc = b.scan
+  if H.fsr and sc and (b.load_i or 1) <= sc.n and sc.rings[b.load_i or 1] >= options.draw_radius() then
+    if (b.fsp or 0) + (b.fsn or 0) > math.max(1, tonumber(O.fs_parts) or 4) * options.part_numbers() then
+      M.counts.fs_load_held = (M.counts.fs_load_held or 0) + 1
+      return 0
+    end
+    local head = math.max(0, floor(budget.left() * UNITS_PER_BUDGET_UNIT))
+    if budget.left() < budget.limit() * H.IDLE_SHARE then
+      return math.min(H.LOAD_MIN, head)
+    end
+    return math.max(math.min(H.LOAD_MIN, head), floor(budget.left("bsload", H.LOAD_SHARE) * UNITS_PER_BUDGET_UNIT))
+  end
   if not O.load_budget then
     local limit = math.max(H.LOAD_MIN, floor(budget.left("bsload", H.LOAD_SHARE) * UNITS_PER_BUDGET_UNIT))
     if b.thin then
@@ -949,7 +1035,10 @@ local function load_limit_now(b)
   local limit = math.max(floor_u, share)
   if b.thin then
     local walk = floor(tonumber(O.walk_load) or 0)
-    local walk_cap = walk > 0 and math.min(walk, math.max(H.LOAD_FLOOR, head)) or 0
+    local fr_now = tonumber(b.thin_fr)
+    local view_near = H.walk_prio and H.walk_prio() and math.max(H.VIEW_NEAR, options.draw_radius()) or H.VIEW_NEAR
+    local near_floor = (fr_now and fr_now < 44) and walk or ((fr_now and fr_now < view_near) and math.min(walk, H.VIEW_LOAD_FLOOR) or H.LOAD_FLOOR)
+    local walk_cap = walk > 0 and math.min(walk, math.max(near_floor, head)) or 0
     return math.max(limit, walk_cap)
   end
   if O.far_load_cap and b.whole and far_loads(b) and budget.left() < budget.limit() * H.IDLE_SHARE then
@@ -963,7 +1052,11 @@ end
 function mod.init(m, h)
   M, H = m, h
   H.DROP_MIN, H.DROP_MAX, H.PRUNE, H.EDGE_MIN, H.EDGE_MAX, H.LOAD_FLOOR = 32, 128, 64, 200, 1200, 200
+  H.VIEW_NEAR, H.VIEW_LOAD_FLOOR = 56, 800
+  H.MAX_DIRTY_PER_TICK = 24
   H.flatten_step = flatten_step
+  H.FS_REFRESH = 8
+  H.chunk_dist = chunk_dist
   H.prune_step = prune_step
   H.SCAN_FINDS = 2
   H.CHAIN_RINGS = 4

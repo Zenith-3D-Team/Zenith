@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Player and camera</title>
+<meta name="zenith-doc" content="group=Gameplay & UI; order=9; summary=The three views, the character avatar, zoom towards the cursor, and how camera cuts are handled for levels of detail.">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
+.controls button,.controls select{min-height:34px}.controls input[type=range]{min-width:150px;min-height:28px}.controls label{display:inline-flex;gap:6px;align-items:center}svg .t2{fill:var(--muted)}svg .ok{fill:var(--ok)}svg .warn{fill:var(--warn)}svg .ac{fill:var(--accent)}svg .a2{fill:var(--accent2)}.log{font:12px ui-monospace,Consolas,monospace;background:var(--code);padding:6px 8px;border-radius:6px;min-height:3.2em;white-space:pre-wrap;overflow-wrap:anywhere}.legend span{display:inline-block;margin-right:10px;font-size:13px}.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
+.fig svg{min-width:640px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head><body>
+<main>
+<h1>Player and camera</h1>
+<p class="lead">The three ways to look at the game (angled, Factorio's own view, first person), how the character is drawn and animated, and what the camera tells the level-of-detail system when it jumps.</p>
+
+<h2>What it does and why</h2>
+<p>The 3D client has no fixed camera. By default it sits close behind and above your character and follows it; one key snaps to a view that looks like Factorio's own 2D screen, another puts the camera in the character's eyes. The character is always the middle of the screen, also on hills (an add-on's terrain), so what you aim at and what you see stay together. The keys are Factorio's: if you changed a binding in Factorio's own controls, Zenith reads it from Factorio's <code>config.ini</code> and uses it as the default (<code>factorio_keys.gd</code>; off with "Use the keys set in Factorio").</p>
+
+<h2>Diagram</h2>
+<figure class="fig"><svg viewBox="0 0 920 270" role="img" aria-label="Camera and avatar parts">
+<rect class="box" x="10" y="20" width="200" height="90" rx="6"/><text x="20" y="42">Bridge: me</text><text x="20" y="60">character position, direction,</text><text x="20" y="76">health, vehicle, ...</text>
+<rect class="box" x="260" y="20" width="200" height="90" rx="6"/><text x="270" y="42">avatar.gd</text><text x="270" y="60">draws the character model,</text><text x="270" y="76">follows the mod's position;</text><text x="270" y="92">hides it in a vehicle</text>
+<rect class="box" x="510" y="20" width="200" height="90" rx="6"/><text x="520" y="42">character_anim.gd</text><text x="520" y="60">Factorio's animation set</text><text x="520" y="76">and timing, posed by</text><text x="520" y="92">character_pose.gd</text>
+<path class="a" d="M210 65H260M460 65H510"/>
+<rect class="box" x="10" y="160" width="200" height="90" rx="6"/><text x="20" y="182">controls.gd, factorio_keys.gd</text><text x="20" y="200">keys as Godot actions with</text><text x="20" y="216">Factorio's defaults</text>
+<rect class="box" x="260" y="160" width="200" height="90" rx="6"/><text x="270" y="182">camera_rig.gd</text><text x="270" y="200">angled, Factorio's, first</text><text x="270" y="216">person, remote, add-on take-over</text>
+<rect class="box" x="510" y="160" width="200" height="90" rx="6"/><text x="520" y="182">view_ahead.gd</text><text x="520" y="200">cut detection, announced</text><text x="520" y="216">viewpoints, LOD settle</text>
+<rect class="box" x="750" y="160" width="160" height="90" rx="6"/><text x="760" y="182">world LOD</text><text x="760" y="200">picks model levels</text><text x="760" y="216">from the camera</text>
+<path class="a" d="M210 205H260M460 205H510M710 205H750M360 160V110"/>
+</svg><figcaption>The mod places the character; the camera follows it; when the camera jumps, the LOD system is told so it can settle at once.</figcaption></figure>
+
+<h2>Try it: switch views on a small scene</h2>
+<p>A made-up scene (three buildings, a tree, the character) drawn with the real kind of projection for each view, using constants from <code>camera_rig.gd</code>: <b>angled</b> is a perspective camera, vertical field of view 35 degrees, at the default distance 30 and pitch 50, turned 45 degrees; <b>Factorio's view</b> (F6) is orthographic, north up, pitch 48 degrees (<code>FACTORIO_PITCH</code>), sized in the real client so Factorio's 32 pixels a tile fit (<code>FACTORIO_PX_PER_TILE</code>: the view is the window height divided by 32, times the sine of 48 degrees, tiles high); <b>first person</b> (F5) is perspective with a 75 degree field of view and the eyes 1.55 above the feet (<code>FIRST_PERSON_FOV</code>, <code>EYE_HEIGHT</code>). The drawing is a wireframe illustration, not a render. <b>The toy does not model that 32-pixel scale:</b> every orthographic view in it (Factorio's view and the F7 switch in the angled view) uses the angled view's rule, a picture 0.65 x the distance tall (<code>ORTHO_SCALE</code>, so 19.5 tiles at distance 30), which is the real rule only for the angled view with F7; in the real Factorio view the size follows the window's height. First person is always shown perspective, looking level. Things behind the camera are not drawn.</p>
+<figure class="fig">
+<canvas id="cv" width="760" height="360"></canvas>
+<div class="controls">
+<button id="v_angled">Angled</button><button id="v_factorio">Factorio's view (F6)</button><button id="v_first">First person (F5)</button>
+<label>Turn <input type="range" id="yaw" min="0" max="359" value="45"><b id="yawv"></b></label>
+<label>Tilt <input type="range" id="pitch" min="2" max="85" value="50"><b id="pitchv"></b></label>
+<label><input type="checkbox" id="persp" checked> perspective (F7 toggles)</label>
+</div>
+<div class="log" id="info"></div>
+<figcaption>In Factorio's view turning and tilting are ignored (the view snaps to yaw 0, pitch 48). Tilt goes down to 2 degrees (<code>MIN_PITCH</code>) and up to 85.</figcaption></figure>
+
+<h2>Parts</h2>
+<ul>
+<li><b>Angled view.</b> The camera sits <code>distance</code> behind and above the character's body middle (0.85 above the feet), tilted by the pitch. Distance goes from 6 to 140 by default (<code>MIN_DISTANCE</code>, <code>MAX_DISTANCE</code>; Settings &rarr; Camera &rarr; Furthest zoom allows 60 to 400). The camera turns in 90 degree steps with <b>,</b> and <b>.</b> (or freely with the middle mouse button); Page Up / Page Down tilt.</li>
+<li><b>Factorio's view (F6).</b> Snaps to north up, 48 degrees, Factorio's default zoom, orthographic; pressing it again goes back to the view you had. If you then turn, tilt or zoom, it no longer counts as Factorio's view and the next press snaps again.</li>
+<li><b>First person (F5).</b> The eyes are the camera; mouse look is 0.15 degrees per pixel (<code>LOOK_DEGREES_PER_PIXEL</code>). Building and mining aim at the middle of the screen.</li>
+<li><b>F7</b> switches perspective and orthographic for the view in use. <b>Hills:</b> where a hill would come between camera and character the view tilts up over it and eases back; the camera stays at least 1.25 tiles over the ground (<code>CLEARANCE</code>).</li>
+<li><b>Zoom towards the cursor.</b> Factorio 2.1.13's option, on in Interface settings: the wheel zooms about the point under the mouse. By default (<code>--zoom-to-cursor</code> unset = <code>remote</code>) this applies only in the remote view; round the character the view stays on the character (the owner's wish). <code>--zoom-to-cursor=on</code> also shifts it round the character, by at most 0.3 of the distance, gliding back when the character moves.</li>
+<li><b>The avatar.</b> Drawn from the mod's <code>me</code> messages, eased to them (<code>FOLLOW_RATE</code> 18). Animations follow Factorio's own timing: idle breathing 22 frames at 0.15 a tick (2.4 s); running one loop (two steps) per 22 x 0.13 / 0.6 = 4.77 tiles, which at the character's 0.15 tiles a tick is about 1.9 loops a second; mining swings 26 frames, one swing about half a second; with a gun the upper body twists to the aim and stays at the ready for 600 ticks (ten seconds).</li>
+<li><b>Cinematic camera.</b> A bundled add-on (free camera, paths, recording; F8 in the user guide). It takes the camera with <code>take_over</code>, and the add-on API lets it announce where a shot will cut to (<code>api.world.prepare_view</code>) or that a cut happens now (<code>mark_cut</code>). <span class="tag">the add-on's own source is not in this checkout (only Cinematic shaders, Immersive Enemies, Immersive Weather and Sprint are in <code>addons-src</code>), so its internals are not verified; <code>take_over</code>, <code>prepare_view</code> and <code>mark_cut</code> themselves exist in <code>camera_rig.gd</code> and <code>addon_world.gd</code> (API 1.94), and its bundling and F8 come from <code>docs/ADDONS.md</code> and the user guide</span></li>
+</ul>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li>The camera and avatar are client-side: the character's position comes from the mod's <code>me</code> and the avatar eases to it, so the camera follows a smoothed body rather than raw messages. In a vehicle the avatar is hidden and the camera follows the vehicle's mover.</li>
+<li><b>Camera cuts and levels of detail.</b> Models and far merges are switched by distance from the camera under a per-frame budget; after a jump of tens or hundreds of tiles they would still be set for the old place. <code>view_ahead.gd</code> treats a frame as a <em>cut</em> when the camera is more than 32 tiles (<code>JUMP_TILES</code>) from where its last velocity should have carried it, so fast continuous motion is never a cut; after a cut none for 0.5 s unless announced. A cut picks the levels of the chunks in view and round the camera at once, without cross-fades, and the rest follow under the usual budget; an announced viewpoint is prepared a second before the shot.</li>
+<li>The follow glides: up and down the centre moves at <code>VERTICAL_RATE</code> 12 so hills' kinks do not jolt the view; a goal further than 8 tiles away (<code>JUMP</code>) is glided to at <code>FOLLOW_RATE</code> 8.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch / key</th><th>What it does</th></tr>
+<tr><td><code>--camera=factorio|first-person|&lt;yaw&gt;,&lt;pitch&gt;,&lt;distance&gt;[,ortho]</code></td><td>Start in that view instead of the Camera setting's.</td></tr>
+<tr><td><code>--camera-focus=off</code></td><td>Camera at the feet, level over hills, trailing a little, as before.</td></tr>
+<tr><td><code>--camera-min-pitch=old</code></td><td>20 degree minimum tilt instead of 2.</td></tr>
+<tr><td><code>--f6-leave=old</code></td><td>Leaving Factorio's view keeps it orthographic; F7 there as before.</td></tr>
+<tr><td><code>--zoom-to-cursor=on|off</code></td><td>Also round the character / never (default: remote view only).</td></tr>
+<tr><td><code>--cut-detect=old</code></td><td>A cut whenever the camera moved more than 32 tiles in one frame.</td></tr>
+<tr><td><code>--cut-settle=whole</code></td><td>A cut settles every chunk in its frame instead of the ones in view first.</td></tr>
+<tr><td><code>--cut-lods=old</code></td><td>No announced viewpoints, no settle at a cut.</td></tr>
+<tr><td><code>--lod-snap-motion=flat</code></td><td>Fast sideways motion only counts for skipping cross-fades.</td></tr>
+<tr><td>F5, F6, F7, <b>,</b> <b>.</b>, Page Up / Down</td><td>First person, Factorio's view, projection, turn left / right, tilt (<code>controls.gd</code>). F8, the free camera, is not a built-in key: the Cinematic camera add-on registers it (the user guide lists it).</td></tr>
+</table></div>
+<p>Constants: field of view 35 degrees (75 in first person), near 0.5, far 2,000, jump 32 tiles, cut quiet time 500 ms, announced viewpoints at most 30 s (<code>MAX_SECONDS</code>). Measured effect of the cut work: blend+glide flights that gave 18-21 false cuts now give 0, a cut frame's switches dropped from 74-82 to 5-6, climbs and zooms' cross-fades from 15-18 a second to 0 (headless mock only, <code>PROGRESS.md#fly-a</code>).</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The camera-cut work (<code>perf/fly-a</code>) was headless and mock only, script times within noise, not seen in a window (<code>STATUS.md</code>, "Flying the camera").</li>
+<li>Zoom towards the cursor (<code>zoom_cursor_mode</code> in <code>camera_rig.gd</code>) and the other QOL batch 2 items are tested headless, not seen in a window; the code is in the main checkout.</li>
+<li>Engine-level camera cone culling (<code>--camera-cone</code>) is off by default and has not been run in play.</li>
+<li>VR views and add-on take-overs are separate modes (<code>view_mode()</code> returns <code>vr</code>, <code>addon</code>, <code>ride</code>, <code>remote</code>, <code>first_person</code>, <code>factorio</code>, <code>angled</code>).</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>client/scripts/player/camera_rig.gd</code>: all views, zoom, hills, take-over.</li>
+<li><code>client/scripts/player/avatar.gd</code>, <code>character_anim.gd</code>, <code>character_pose.gd</code>, <code>character_points.gd</code>.</li>
+<li><code>client/scripts/player/controls.gd</code>, <code>factorio_keys.gd</code>, <code>player_input.gd</code>.</li>
+<li><code>client/scripts/world/view_ahead.gd</code>; <code>docs/ADDONS.md</code> for <code>prepare_view</code> and <code>mark_cut</code>.</li>
+<li><code>docs/SWITCHES.md</code>: camera switches. <code>PROGRESS.md</code> anchors: fly-a.</li>
+</ul>
+<script>
+(function(){
+var css=getComputedStyle(document.documentElement);function col(n){return css.getPropertyValue(n).trim()}
+function $(i){return document.getElementById(i)}
+var cv=$('cv'),c=cv.getContext('2d'),W=cv.width,H=cv.height,D2R=Math.PI/180;
+var mode='angled';
+function box(x,z,w,d,h){return {x:x,z:z,w:w,d:d,h:h}}
+var B=[box(-4,-3,3,3,2),box(3,-5,2,4,1.5),box(2,3,3,2,2.5),box(-5,4,1.2,1.2,3.5)];
+var ch=box(-0.3,-0.3,0.6,0.6,1.7);
+function corners(b){var o=[];for(var i=0;i<8;i++)o.push([b.x+(i&1?b.w:0),(i&4)?b.h:0,b.z+(i&2?b.d:0)]);return o}
+var EDG=[[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]];
+function cam(){
+ var yaw=+$('yaw').value,pitch=+$('pitch').value,persp=$('persp').checked,fov=35,tgt=[0,0.85,0],dist=30,ortho=!persp,pos,Bs;
+ if(mode==='factorio'){yaw=0;pitch=48;ortho=true}
+ if(mode==='first'){fov=75;var ys=yaw*D2R,ps=0;return {first:true,pos:[0,1.55,0],yaw:ys,pitch:ps,fov:fov,ortho:!persp&&false}}
+ var y=yaw*D2R,p=pitch*D2R;
+ // basis columns: right, up, back = Ry(yaw) * Rx(-pitch)
+ var cy=Math.cos(y),sy=Math.sin(y),cp=Math.cos(p),sp=Math.sin(p);
+ var right=[cy,0,-sy],up=[sy*sp,cp,cy*sp],back=[sy*cp,-sp,cy*cp];
+ pos=[tgt[0]+back[0]*dist,tgt[1]+back[1]*dist,tgt[2]+back[2]*dist];
+ return {right:right,up:up,back:back,pos:pos,fov:fov,ortho:ortho,dist:dist}}
+function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
+function proj(P,k){var d=[P[0]-k.pos[0],P[1]-k.pos[1],P[2]-k.pos[2]],cx,cy,cz;
+ if(k.first){var cyw=Math.cos(k.yaw),syw=Math.sin(k.yaw);
+  var right=[cyw,0,-syw],fwd=[-syw,0,-cyw];cx=dot(d,right);cy=d[1];cz=dot(d,fwd)}
+ else{cx=dot(d,k.right);cy=dot(d,k.up);cz=-dot(d,k.back)}
+ if(k.ortho){var size=k.dist*0.65,s=H/size;return {x:W/2+cx*s,y:H/2-cy*s,z:cz,ok:true}}
+ if(cz<0.5)return {ok:false};
+ var f=H/2/Math.tan(k.fov*D2R/2);return {x:W/2+cx/cz*f,y:H/2-cy/cz*f,z:cz,ok:true}}
+function draw(){
+ var FG=col('--fg'),LN=col('--line'),AC=col('--accent'),B2=col('--accent2'),PN=col('--panel'),M=col('--muted');
+ c.fillStyle=PN;c.fillRect(0,0,W,H);var k=cam();
+ // ground grid
+ c.strokeStyle=LN;c.lineWidth=1;
+ for(var i=-10;i<=10;i++){[[[i,0,-10],[i,0,10]],[[-10,0,i],[10,0,i]]].forEach(function(l){var a=proj(l[0],k),b=proj(l[1],k);if(a.ok&&b.ok){c.beginPath();c.moveTo(a.x,a.y);c.lineTo(b.x,b.y);c.stroke()}})}
+ function drawBox(b,colr,w){var cs=corners(b).map(function(p){return proj(p,k)});c.strokeStyle=colr;c.lineWidth=w;EDG.forEach(function(e){var a=cs[e[0]],bb=cs[e[1]];if(a.ok&&bb.ok){c.beginPath();c.moveTo(a.x,a.y);c.lineTo(bb.x,bb.y);c.stroke()}})}
+ B.forEach(function(b){drawBox(b,B2,1.5)});
+ if(!k.first)drawBox(ch,AC,2.5);
+ // north arrow
+ var n0=proj([0,0,0],k),n1=proj([0,0,-2],k);if(n0.ok&&n1.ok){c.strokeStyle=FG;c.beginPath();c.moveTo(n0.x,n0.y);c.lineTo(n1.x,n1.y);c.stroke();c.fillStyle=FG;c.font='12px sans-serif';c.fillText('N',n1.x+4,n1.y)}
+ if(k.first){c.strokeStyle=FG;c.beginPath();c.moveTo(W/2-8,H/2);c.lineTo(W/2+8,H/2);c.moveTo(W/2,H/2-8);c.lineTo(W/2,H/2+8);c.stroke()}
+ c.lineWidth=1;c.strokeStyle=LN;c.strokeRect(.5,.5,W-1,H-1);
+ var nm={angled:'angled',factorio:'factorio',first:'first_person'}[mode];
+ $('yawv').textContent=$('yaw').value+'°';$('pitchv').textContent=(mode==='factorio'?48:$('pitch').value)+'°';
+ $('info').textContent='view_mode: '+nm+'   '+(k.first?'perspective, fov 75, eyes 1.55 above the feet':(k.ortho?'orthographic':'perspective, fov 35')+', '+(mode==='factorio'?'size from the window height in the real client, drawn here as in the angled view':'distance 30')+', pitch '+(mode==='factorio'?48:$('pitch').value)+', yaw '+(mode==='factorio'?0:$('yaw').value))}
+function set(m){mode=m;['angled','factorio','first'].forEach(function(n){$('v_'+n).style.borderColor=n===m?col('--accent'):''});draw()}
+$('v_angled').onclick=function(){set('angled')};$('v_factorio').onclick=function(){set('factorio')};$('v_first').onclick=function(){set('first')};
+['yaw','pitch','persp'].forEach(function(i){$(i).oninput=draw;$(i).onchange=draw});
+set('angled');
+})();
+</script>
+
+</main>
+</body></html>

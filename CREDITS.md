@@ -51,12 +51,13 @@ underground belts, inserters and burner mining drill in the development builds' 
 
 ## Weather audio (Immersive Weather add-on)
 
-The wind, rain and thunder `.ogg` clips bundled in `addons-src/immersive-weather/sounds/` are from
+The wind, rain and thunder `.ogg` clips in the Immersive Weather add-on's `sounds/` (its own repo,
+[Zenith-Immersive-Weather](https://github.com/Zenith-3D-Team/Zenith-Immersive-Weather), bundled in the downloads as `addons/immersive-weather_<version>.zip`) are from
 **Weather Elements** (https://heltonyan.itch.io/weatherelements) by **Helton Yan**, licensed under
 **CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/). Selected stereo 44.1 kHz WAV files
 were trimmed, crossfaded or faded out, loudness-normalized, and encoded to Ogg Vorbis; each
 file's source clip mapping is listed in
-[addons-src/immersive-weather/CREDITS.md](addons-src/immersive-weather/CREDITS.md). They keep CC BY 4.0,
+that repo's [CREDITS.md](https://github.com/Zenith-3D-Team/Zenith-Immersive-Weather/blob/main/CREDITS.md). They keep CC BY 4.0,
 not the GPL.
 
 ## Upscaling libraries (Windows downloads)
@@ -64,11 +65,14 @@ not the GPL.
 - **AMD FSR** (FSR SDK): © Advanced Micro Devices, Inc., under the licence in `vendor/amd/license.md`.
   AMD, Radeon and FSR are trademarks of Advanced Micro Devices, Inc. Zenith is not sponsored or
   endorsed by AMD.
-- **NVIDIA DLSS** uses NVIDIA's own files, which you install yourself in `vendor/nvidia/`; Zenith does
-  not ship them. NVIDIA, GeForce RTX and DLSS are trademarks of NVIDIA Corporation. Zenith is not
-  sponsored or endorsed by NVIDIA.
+- **NVIDIA Streamline** (v2.14.16): © NVIDIA Corporation, MIT licence (`vendor/nvidia/license.txt`).
+  The Windows download ships Zenith's own build of it, with its downloader and updater taken out
+  ([tools/dlss](tools/dlss/README.md)).
+- **NVIDIA DLSS** uses NVIDIA's own file (`nvngx_dlss.dll`), which you install yourself in
+  `vendor/nvidia/`; Zenith does not ship it. NVIDIA, GeForce RTX and DLSS are trademarks of NVIDIA
+  Corporation. Zenith is not sponsored or endorsed by NVIDIA.
 
-These libraries are closed-source, are not part of Zenith and are not under its GPL
+AMD's and NVIDIA's DLSS libraries are closed-source, are not part of Zenith and are not under its GPL
 ([LICENSING.md](LICENSING.md), vendor upscaler exception). Zenith never asks them to download updates.
 NVIDIA's graphics driver, though, runs its own DLSS updater (`nvngx_update.exe`, which may contact NVIDIA)
 whenever DLSS starts, so Zenith asks the player before turning DLSS on ([docs/USER-GUIDE.md](docs/USER-GUIDE.md)).

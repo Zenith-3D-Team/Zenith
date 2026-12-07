@@ -220,19 +220,11 @@ static func _f32(v: float) -> float:
 	return PackedFloat32Array([v])[0]
 
 
-## The Game render scaling DLSS draws at when it isn't the asked one (Settings shows it beside the slider): "" when
-## they round to the same percentage.
-static func scale_note(asked: float, used: float) -> String:
-	if asked <= 0.0 or used <= 0.0 or roundi(asked * 100.0) == roundi(used * 100.0):
-		return ""
-	return "NVIDIA DLSS draws %d%%" % roundi(used * 100.0)
-
-
-## Stops DLSS on root (the caller sets the next scaling mode).
-static func stop(root: Viewport) -> void:
+## Stops DLSS on root, the viewport left in `next_mode` (the caller then sets the one it wants).
+static func stop(root: Viewport, next_mode := Viewport.SCALING_3D_MODE_BILINEAR) -> void:
 	var host = _host(root, false)
 	if host != null:
-		host._stop()
+		host._stop(next_mode)
 
 
 ## Whether DLSS draws root now.
@@ -288,8 +280,13 @@ func _use(vp: Viewport, scale: float) -> bool:
 	return true
 
 
-func _stop() -> void:
+## Leaves the custom mode first (for `next_mode`, Bilinear when that is the custom one again), then detaches: the
+## viewport's upscaler cleared while it is still in the custom mode had Godot ask the cleared one for its jitter
+## phase count ("Parameter "viewport_upscaler" is null" at each stop).
+func _stop(next_mode := Viewport.SCALING_3D_MODE_BILINEAR) -> void:
 	if upscaler != null and bool(upscaler.call("is_attached")):
+		if _vp != null and is_instance_valid(_vp) and int(_vp.scaling_3d_mode) == SCALING_3D_MODE_CUSTOM:
+			_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR if int(next_mode) == SCALING_3D_MODE_CUSTOM else next_mode
 		upscaler.call("detach")
 	set_process(false)
 
@@ -331,7 +328,7 @@ func _process(_delta: float) -> void:
 
 
 ## The render scale fitted to DLSS's sizes as they are now (fit_scale's are 32-bit values: compared exactly); Settings'
-## window hears of a change (its "NVIDIA DLSS draws n%" note).
+## window hears of a change (its "NVIDIA DLSS draws W × H (n%)" note, Settings.render_size_note).
 func _refit() -> void:
 	if _vp == null or not is_instance_valid(_vp):
 		return

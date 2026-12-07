@@ -28,7 +28,11 @@ static constexpr int START_PAGES = 8;  // (small) the pages the array starts wit
 static constexpr int FLOATS = TEXELS * 4;
 static constexpr int MIN_RUN = 64;
 static constexpr float HIDDEN = -1.0f;
-static constexpr double MAX_YAW = 0.35;  // item_cards.gd
+static constexpr double MAX_YAW = 0.35;  // item_cards.gd MAX_YAW (--belt-item-yaw=old)
+// item_cards.gd max_yaw: how far either way a loose item turns by its id (radians). 0 (--belt-item-yaw, the
+// default): every item faces the same way on every path, as Factorio draws them; MAX_YAW with =old. One value
+// for the whole library, set from GDScript (BeltDrawNative / BeltLatticeNative / BeltMvNative set_item_max_yaw).
+inline double item_max_yaw = 0.0;
 
 inline i64 now_us() {
 	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -78,7 +82,7 @@ inline i64 roundi(double x) {
 
 // item_cards.gd yaw_for
 inline double yaw_for(i64 seed) {
-	return ((double)posmod((i64)hash_int(seed), 2001) / 1000.0 - 1.0) * MAX_YAW;
+	return ((double)posmod((i64)hash_int(seed), 2001) / 1000.0 - 1.0) * item_max_yaw;
 }
 
 // item_cards.gd lattice_turn (belt_path.gdshaderinc belt_lattice_turn): a packed lane's item's turn from who
@@ -94,7 +98,7 @@ inline uint32_t lattice_hash(i64 who, i64 run) {
 }
 
 inline double lattice_turn(i64 who, i64 run) {
-	return ((double)(lattice_hash(who, run) % 2001u) / 1000.0 - 1.0) * MAX_YAW;
+	return ((double)(lattice_hash(who, run) % 2001u) / 1000.0 - 1.0) * item_max_yaw;
 }
 
 // item_cards.gd lattice_variant (belt_path.gdshaderinc belt_lattice_variant): which of `count` model variants.

@@ -3,7 +3,7 @@ extends SceneTree
 ## given the same calls and must answer the same, every tick: items_state(), take_changes() (every
 ## change, item gone and mismatch, in order), stats() and the counters.
 ##
-##   godot --headless --path client -s res://tests/belt_sim_native_test.gd -- [rec.json] [--ticks=N]
+##   godot --headless --path client -s res://tests/belt_sim_native_test.gd -- [rec.json] [--ticks=N] [--window]
 ##
 ## Worlds: the replay fixture (tests/data/belt_sim_small.json) with the game's oracle and with edges
 ## stopping, then a synthetic one (loops, runs ending nowhere, side-loads, a splitter) where items are
@@ -38,6 +38,8 @@ func both(method: String, args: Array = []) -> void:
 
 
 func compare(where: String) -> bool:
+	if win_mode:
+		return _compare_win(where)
 	checked += 1
 	for i in gd.l_key.size():
 		if gd.l_alive[i] == 1 and gd.l_line[i] < 0:
@@ -89,6 +91,11 @@ func compare(where: String) -> bool:
 	if gd.n_take_read != nat.n_take_read or gd.n_take_rescued != nat.n_take_rescued:
 		return _fail(where, "takes made at a read %d/%d, from a push-back %d/%d" % [gd.n_take_read, nat.n_take_read,
 			gd.n_take_rescued, nat.n_take_rescued])
+	var vsa: Dictionary = gd.verify_stats(false)
+	var vsb: Dictionary = nat.verify_stats(false)
+	for vk: String in ["n_reads_applied", "n_rewrites", "n_rewrites_same", "n_skipped_agreeing"]:
+		if int(vsa[vk]) != int(vsb[vk]):
+			return _fail(where, "verify_stats %s: %d against %d" % [vk, int(vsa[vk]), int(vsb[vk])])
 	return true
 
 
@@ -130,11 +137,23 @@ var ug_guard := true
 var rescue_seen := true
 ## Bug #18 fixes, as before --belt-take-sync=old: a pass.
 var take_sync := true
+## (--belt-sim-walk, --belt-sim-side-rule, --belt-sim-side-limit: _walk_cases) Set on both in _fresh.
+var gap_walk := false
+var side_rule := false
+var side_limit := false
+var split_state := false  # (--belt-sim-split-state)
+var walk_fix := false  # (--belt-sim-walk-fix)
+## The simulation's fixes from BELT-SIM-FIXES.md: each a switch of both twins.
+const FIX_SWITCHES := ["read_age"]
 
 
 func _fresh(edge: int) -> void:
 	gd = BeltSim.new()
 	nat = ClassDB.instantiate("BeltSimNative")
+	if win_mode:
+		# (The draw window: both native, nat's window walking, its far loads as sent.)
+		gd = ClassDB.instantiate("BeltSimNative")
+		nat.far_load_quantum = 0
 	BeltSim.take_sync = take_sync
 	nat.take_sync = take_sync
 	gd.edge_mode = edge
@@ -161,6 +180,16 @@ func _fresh(edge: int) -> void:
 	nat.split_reconcile = split_reconcile
 	gd.read_skip_same = read_skip_same
 	nat.read_skip_same = read_skip_same
+	BeltSim.gap_walk = gap_walk
+	BeltSim.side_rule = side_rule
+	BeltSim.side_limit = side_limit
+	nat.set("gap_walk", gap_walk)  # (set(): a library built before them has no such switches)
+	nat.set("side_rule", side_rule)
+	nat.set("side_limit", side_limit)
+	BeltSim.split_state = split_state
+	nat.set("split_state", split_state)
+	BeltSim.walk_fix = walk_fix
+	nat.set("walk_fix", walk_fix)
 	gd.take_first = take_first
 	nat.take_first = take_first
 	gd.take_line = take_line
@@ -171,6 +200,16 @@ func _fresh(edge: int) -> void:
 	nat.ug_guard = ug_guard
 	gd.rescue_seen = rescue_seen
 	nat.rescue_seen = rescue_seen
+	# (Switches of docs/BELT-SIM-FIXES.md: both on; a library built before one has no such property and
+	# runs as before, so the GDScript twin runs as before too.)
+	var nat_props := {}
+	for pr in nat.get_property_list():
+		nat_props[pr["name"]] = true
+	for sw in FIX_SWITCHES:
+		var on: bool = nat_props.has(sw)
+		gd.set(sw, on)
+		if on:
+			nat.set(sw, true)
 
 
 ## --belt-sim-lattice-no-bre: a lane the lattice draws whose drift check failed is not asked for again
@@ -213,6 +252,17 @@ func _initialize() -> void:
 		elif not a.begins_with("--"):
 			path = a
 	var t0 := Time.get_ticks_msec()
+	if "--window" in OS.get_cmdline_user_args():
+		# (The draw window's cases alone.)
+		_window_cases()
+		print("%s in %d ms: %d checks, %d differences" % ["PASS" if fails == 0 else "FAIL", Time.get_ticks_msec() - t0, checked, fails])
+		quit(1 if fails > 0 else 0)
+		return
+	if "--g2" in OS.get_cmdline_user_args():
+		_g2_walk_fix_cases()
+		print("%s in %d ms: %d checks, %d differences" % ["PASS" if fails == 0 else "FAIL", Time.get_ticks_msec() - t0, checked, fails])
+		quit(1 if fails > 0 else 0)
+		return
 	for edge in [BeltSim.EDGE_ORACLE, BeltSim.EDGE_STOP, BeltSim.EDGE_RUN_OFF]:
 		_recording(path, edge, max_ticks)
 		print("recording, edge mode %d: %d checks, %d differences" % [edge, checked, fails])
@@ -290,6 +340,10 @@ func _initialize() -> void:
 	if fails == 0:
 		_split_cases()
 	if fails == 0:
+		_walk_cases()
+	if fails == 0:
+		_g2_walk_fix_cases()
+	if fails == 0:
 		_lat_no_bre_case()
 	if fails == 0:
 		read_skip_same = false
@@ -327,6 +381,8 @@ func _initialize() -> void:
 		_lattice_model_cap_and_bands()
 	if fails == 0:
 		_bug3_and_bug9_cases()
+	if fails == 0:
+		_window_cases()
 	print("%s in %d ms: %d checks, %d differences" % ["PASS" if fails == 0 else "FAIL", Time.get_ticks_msec() - t0,
 		checked, fails])
 	quit(1 if fails > 0 else 0)
@@ -337,6 +393,68 @@ func _initialize() -> void:
 ## splitters' output and input lanes read every 6 ticks (queued ahead too, so reads land on hints' ticks): R4's
 ## holds, the hints' holds and steers and the reads left unapplied (split_reconcile: with hints and split_wake off
 ## the simulation's crossings go a tick off the reads') must all happen, alike.
+## The walk and the side-load's rule and limit (BeltSim.gap_walk, side_rule, side_limit) replayed into both twins on
+## the two cuts of real recordings (tests/data/belt_walk_block.json, belt_walk_side.json) and the small fixture: alike
+## with the walk on and with all three on. Skipped, saying so, with a library built before the switches.
+var nat_has_state := 0
+var nat_has_walk_fix := 0
+
+
+func _walk_cases() -> void:
+	var has := false
+	for p: Dictionary in ClassDB.class_get_property_list("BeltSimNative"):
+		if str(p.get("name", "")) == "gap_walk":
+			has = true
+	if not has:
+		# (The C++ twin has the walk since belt/walk: a library without it is stale, rebuild it.)
+		print("walk: the C++ library was built before --belt-sim-walk: rebuild it (client/native/belt_sim/build.bat)")
+		fails += 1
+		return
+	for path in ["res://tests/data/belt_walk_block.json", "res://tests/data/belt_walk_side.json", DEFAULT]:
+		for mode in ["walk", "walk, side rule and limit", "side rule and limit", "all and split state", "all, split_state and walk_fix"]:
+			gap_walk = mode != "side rule and limit"
+			side_rule = mode != "walk"
+			side_limit = mode != "walk"
+			split_state = mode == "all and split state" or mode == "all, split_state and walk_fix"
+			walk_fix = mode == "all, split_state and walk_fix"
+			if split_state and nat_has_state == 0:
+				for p2: Dictionary in ClassDB.class_get_property_list("BeltSimNative"):
+					if str(p2.get("name", "")) == "split_state":
+						nat_has_state = 1
+				if nat_has_state == 0:
+					nat_has_state = -1
+			if split_state and nat_has_state < 0:
+				print("walk: the C++ library was built before --belt-sim-split-state: rebuild it")
+				fails += 1
+				break
+			if walk_fix and nat_has_walk_fix == 0:
+				for p3: Dictionary in ClassDB.class_get_property_list("BeltSimNative"):
+					if str(p3.get("name", "")) == "walk_fix":
+						nat_has_walk_fix = 1
+				if nat_has_walk_fix == 0:
+					nat_has_walk_fix = -1
+			if walk_fix and nat_has_walk_fix < 0:
+				print("walk: the C++ library was built before --belt-sim-walk-fix: rebuild it")
+				fails += 1
+				break
+			_recording(path, BeltSim.EDGE_ORACLE, 1 << 30)
+			print("walk, %s, %s: %d checks, %d differences" % [path.get_file(), mode, checked, fails])
+			if fails > 0:
+				break
+		if fails > 0:
+			break
+	gap_walk = false
+	side_rule = false
+	side_limit = false
+	split_state = false
+	walk_fix = false
+	BeltSim.split_state = false
+	BeltSim.gap_walk = false
+	BeltSim.side_rule = false
+	BeltSim.side_limit = false
+	BeltSim.walk_fix = false
+
+
 func _split_cases() -> void:
 	var totals := PackedInt64Array([0, 0, 0, 0])
 	for path in ["res://tests/data/belt_sim_split_wait.json", DEFAULT]:
@@ -650,6 +768,7 @@ func _synthetic(seed: int, n_ticks: int) -> void:
 			if gd.debug_links() != nat.debug_links():
 				_fail("synthetic %d tick %d" % [seed, t], "debug_links")
 				return
+		_win_walk(t)
 		both("step_to", [maxi(t, int(gd.tick)) + rng.randi_range(0, 2)])
 		if not compare("synthetic %d tick %d" % [seed, t]):
 			return
@@ -1983,3 +2102,549 @@ func _bug3_and_bug9_cases() -> void:
 	take_sync = true
 	BeltSim.take_sync = was_sync
 	print("Bug #3 & #9 regression cases: %d checks, %d differences" % [checked, fails])
+
+
+# ---------------------------------------------------------------- (--belt-fullsim, W5a/W5b) the draw window
+
+## The window's random walk over the synthetic world (win_mode): gd and nat are both BeltSimNative, nat with a draw
+## window that moves, turns off and on; compare() then checks the simulation is the same either way and that what the
+## window's lines emitted draws the same as all the changes do (_compare_win).
+var win_mode := false
+var _win_rng := RandomNumberGenerator.new()
+var _rec_a := {}  # uid -> [key, pos, tick, speed, reach]: gd's records as a drawing would hold them
+var _rec_b := {}
+
+
+func _win_records(rec: Dictionary, ch: Dictionary) -> void:
+	var uids: PackedInt64Array = ch["uid"]
+	var gone: PackedInt64Array = ch["gone"]
+	var gone_at: PackedInt32Array = ch["gone_at"]
+	var g := 0
+	for i in uids.size():
+		while g < gone.size() and gone_at[g] <= i:
+			rec.erase(gone[g])
+			g += 1
+		rec[uids[i]] = [int(ch["key"][i]), int(ch["pos"][i]), int(ch["tick"][i]), int(ch["speed"][i]), int(ch["reach"][i])]
+	while g < gone.size():
+		rec.erase(gone[g])
+		g += 1
+
+
+## Where a record draws its item now: [key, pos] standing, [-1, line position] moving.
+static func _win_drawn(r: Array, now: int) -> Array:
+	if int(r[3]) <= 0:
+		return [int(r[0]), int(r[1])]
+	return [-1, maxi(int(r[4]) - int(r[3]) * (now - int(r[2])), 0)]
+
+
+func _compare_win(where: String) -> bool:
+	checked += 1
+	var a: Array = gd.items_state()
+	var b: Array = nat.items_state()
+	if a != b:
+		return _fail(where, "window on/off: items_state differ (%d against %d items)" % [(a[0] as PackedInt64Array).size(),
+			(b[0] as PackedInt64Array).size()])
+	if gd.stats() != nat.stats():
+		return _fail(where, "window on/off: stats %s against %s" % [gd.stats(), nat.stats()])
+	if gd.n_line_steps != nat.n_line_steps or gd.tick != nat.tick or gd.n_hand != nat.n_hand or gd.links_ver != nat.links_ver:
+		return _fail(where, "window on/off: counters differ")
+	var keys := PackedInt64Array()
+	for k in (a[1] as PackedInt64Array):
+		keys.append(k)
+	for speed_of in 4:
+		if gd.lane_fronts(keys, speed_of) != nat.lane_fronts(keys, speed_of):
+			return _fail(where, "window on/off: lane_fronts differ")
+	var ca: Dictionary = gd.take_changes()
+	var cb: Dictionary = nat.take_changes()
+	for k in ["gone", "gone_tick", "mismatch", "mismatch_n", "hand_uid", "hand_tick", "hand_ins", "hand_key", "hand_pos", "hand_why"]:
+		if ca[k] != cb[k]:
+			return _fail(where, "window on/off: %s differ" % k)
+	_win_records(_rec_a, ca)
+	_win_records(_rec_b, cb)
+	# (Every item on a lane in the window: its line emits, so it is drawn where all the changes draw it.)
+	var now := int(nat.tick)
+	var uids: PackedInt64Array = b[0]
+	var lks: PackedInt64Array = b[1]
+	var inw: PackedInt32Array = nat.lanes_in_window(lks)
+	for j in uids.size():
+		if inw[j] != 1:
+			continue
+		var u: int = uids[j]
+		if not _rec_a.has(u):
+			continue
+		var da := _win_drawn(_rec_a[u], now)
+		var db: Array = _win_drawn(_rec_b[u], now) if _rec_b.has(u) else []
+		if da != db:
+			return _fail(where, "window on: item %d drawn %s against %s (records %s / %s)" % [u, db, da, _rec_b.get(u, []), _rec_a[u]])
+	return true
+
+
+## (win_mode) Before each step: the window may move, turn off or on.
+func _win_walk(t: int) -> void:
+	if not win_mode or t % 23 != 0:
+		return
+	var r := _win_rng.randf()
+	if r < 0.12:
+		nat.set_draw_window(0.0, 0.0, -1.0)
+	else:
+		nat.set_draw_window(_win_rng.randf_range(-4.0, 40.0), _win_rng.randf_range(-4.0, 80.0), _win_rng.randf_range(2.0, 14.0),
+			_win_rng.randf_range(0.0, 3.0))
+
+
+## Two runs far apart, the window on the first: the second emits nothing; the window moved onto it, each of its
+## items is emitted once, where it is; the first then emits nothing more.
+func _win_two_runs() -> void:
+	var off: RefCounted = ClassDB.instantiate("BeltSimNative")
+	var on: RefCounted = ClassDB.instantiate("BeltSimNative")
+	off.edge_mode = BeltSim.EDGE_STOP
+	on.edge_mode = BeltSim.EDGE_STOP
+	on.far_load_quantum = 0
+	var near := []
+	var far := []
+	for run in 2:
+		var y := 0 if run == 0 else 100 * 256
+		for k in 10:
+			var en := Vector2i(k * 256, y)
+			var ex := en + Vector2i(256, 0)
+			var key := (1 + run * 100 + k) * 8 + 1
+			var l := [key, BeltSim.STRAIGHT, 256, 8, ex, (en + ex) / 2, en, 0, 0]
+			off.callv("set_lane", l)
+			on.callv("set_lane", l)
+			(near if run == 0 else far).append(key)
+	on.set_draw_window(5.0, 0.0, 6.0, 2.0)
+	var uid := 1
+	for run in 2:
+		var lst: Array = near if run == 0 else far
+		for key: int in lst:
+			var it := PackedInt64Array([uid, 1, 60, 1, uid + 1, 1, 200, 2])
+			uid += 2
+			off.load_lane(key, 0, it)
+			on.load_lane(key, 0, it)
+	var far_set := {}
+	for k: int in far:
+		far_set[k] = true
+	var ok := true
+	for t in range(0, 40, 3):
+		off.step_to(t)
+		on.step_to(t)
+		if off.items_state() != on.items_state():
+			ok = _fail("window two runs t%d" % t, "items_state differ") and false
+			break
+		off.take_changes()
+		var ch: Dictionary = on.take_changes()
+		for i in (ch["key"] as PackedInt64Array).size():
+			if far_set.has(int(ch["key"][i])):
+				ok = _fail("window two runs t%d" % t, "a far lane's change emitted (lane %d)" % int(ch["key"][i])) and false
+				break
+		if not ok:
+			break
+		if on.line_emits(far[0]) or not on.line_emits(near[0]) or on.lane_in_window(far[0]) or not on.lane_in_window(near[0]):
+			ok = _fail("window two runs", "line_emits / lane_in_window wrong") and false
+			break
+	checked += 1
+	if ok:
+		# (Onto the far run: each of its 20 items once, where items_state has it; none of the near run.)
+		on.set_draw_window(5.0, 100.0, 6.0, 2.0)
+		off.step_to(39)
+		on.step_to(39)
+		var st: Array = on.items_state()
+		var where := {}
+		for j in (st[0] as PackedInt64Array).size():
+			where[int(st[0][j])] = [int(st[1][j]), int(st[2][j])]
+		var ch2: Dictionary = on.take_changes()
+		var seen := {}
+		var cst: Dictionary = on.correction_stats()
+		for i in (ch2["uid"] as PackedInt64Array).size():
+			var u := int(ch2["uid"][i])
+			var k := int(ch2["key"][i])
+			if not far_set.has(k):
+				ok = _fail("window two runs moved", "near lane %d emitted after the window left it" % k) and false
+				break
+			seen[u] = int(seen.get(u, 0)) + 1
+			var r := [k, int(ch2["pos"][i]), int(ch2["tick"][i]), int(ch2["speed"][i]), int(ch2["reach"][i])]
+			if int(r[3]) == 0 and where.get(u, []) != [k, int(r[1])]:
+				ok = _fail("window two runs moved", "item %d emitted at %s, is at %s" % [u, r, where.get(u, [])]) and false
+				break
+		for u: int in seen:
+			if int(seen[u]) != 1:
+				ok = _fail("window two runs moved", "item %d emitted %d times" % [u, seen[u]]) and false
+		if ok and seen.size() != 20:
+			ok = _fail("window two runs moved", "%d far items emitted, 20 there (%s)" % [seen.size(), cst]) and false
+		if ok and int(cst["reemitted"]) < 20:
+			ok = _fail("window two runs moved", "correction_stats reemitted %d" % int(cst["reemitted"])) and false
+		checked += 1
+	if ok:
+		# (Window off: every line emits again, the near run's items once each.)
+		on.set_draw_window(0.0, 0.0, -1.0)
+		off.step_to(39)
+		on.step_to(39)
+		var ch3: Dictionary = on.take_changes()
+		off.take_changes()
+		var n_near := 0
+		var near_set := {}
+		for k: int in near:
+			near_set[k] = true
+		for i in (ch3["key"] as PackedInt64Array).size():
+			if near_set.has(int(ch3["key"][i])):
+				n_near += 1
+		if n_near != 20:
+			ok = _fail("window off", "near run emitted %d changes on coming back, 20 items" % n_near) and false
+		checked += 1
+	print("draw window, two runs: %s" % ("ok" if ok else "WRONG"))
+
+
+## Far first loads: with the window on, a new lane outside it whose meta and read come as of tick 21 is made on tick 32
+## (quantum 16) with its read, a new lane inside it on tick 21; a far one dropped before its tick never comes.
+## Correction sizes: reads by lanes in and out of the window.
+func _win_quantum_and_corrections() -> void:
+	var s: RefCounted = ClassDB.instantiate("BeltSimNative")
+	s.edge_mode = BeltSim.EDGE_STOP
+	s.set_draw_window(0.0, 0.0, 10.0, 2.0)
+	s.step_to(0)
+	s.step_to(10)
+	var near_key := 11 * 8 + 1
+	var far_key := 12 * 8 + 1
+	var gone_key := 13 * 8 + 1
+	var mk := func(key: int, x: int, y: int) -> Array:
+		var en := Vector2i(x * 256, y * 256)
+		var ex := en + Vector2i(256, 0)
+		return [key, BeltSim.STRAIGHT, 256, 0, ex, (en + ex) / 2, en, 0, 0, false]
+	var ln: Array = mk.call(near_key, 2, 0)
+	var lf: Array = mk.call(far_key, 2, 50)
+	var lg: Array = mk.call(gone_key, 4, 50)
+	s.callv("set_lane_at", [21] + ln)
+	s.load_lane(near_key, 21, PackedInt64Array([1, 1, 100, 1]))
+	s.callv("set_lane_at", [21] + lf)
+	s.load_lane(far_key, 21, PackedInt64Array([2, 1, 100, 1]))
+	s.load_lane(far_key, 25, PackedInt64Array([2, 1, 120, 1]))  # (a newer read before its tick: after the first)
+	s.callv("set_lane_at", [22] + lg)
+	s.load_lane(gone_key, 22, PackedInt64Array([3, 1, 100, 1]))
+	var ok := true
+	s.step_to(21)
+	if s.lane_window(near_key) != 1 or s.lane_window(far_key) != -1:
+		ok = _fail("far load quantum", "tick 21: near %d far %d (1, -1 wanted)" % [s.lane_window(near_key), s.lane_window(far_key)]) and false
+	s.drop_lane(gone_key)
+	s.step_to(31)
+	if ok and s.lane_window(far_key) != -1:
+		ok = _fail("far load quantum", "far lane made before tick 32") and false
+	s.step_to(32)
+	var st: Array = s.items_state()
+	var far_pos := -1
+	for j in (st[0] as PackedInt64Array).size():
+		if int(st[0][j]) == 2:
+			far_pos = int(st[2][j])
+	if ok and (s.lane_window(far_key) != 0 or far_pos != 120):
+		ok = _fail("far load quantum", "tick 32: far lane %d, its item at %d (0, 120 wanted)" % [s.lane_window(far_key), far_pos]) and false
+	if ok and s.lane_window(gone_key) != -1:
+		ok = _fail("far load quantum", "a far lane dropped before its tick came") and false
+	var cs: Dictionary = s.correction_stats(true)
+	if ok and (int(cs["far_loads_deferred"]) != 2 or int(cs["far_loads_waiting"]) != 0):
+		ok = _fail("far load quantum", "stats %s" % cs) and false
+	# (Corrections: the near lane's item read 64 on, the far one's 300 back and one more item.)
+	s.load_lane(near_key, 33, PackedInt64Array([1, 1, 164, 1]))
+	s.load_lane(far_key, 33, PackedInt64Array([4, 1, 20, 1, 2, 1, 220, 1]))
+	s.step_to(33)
+	cs = s.correction_stats()
+	var ci: Dictionary = cs["in"]
+	var co: Dictionary = cs["out"]
+	if ok and (int(ci["reads"]) != 1 or int(ci["moved"]) != 1 or absf(float(ci["most_tiles"]) - 0.25) > 1e-9 or int(ci["added"]) != 0):
+		ok = _fail("corrections", "in the window: %s" % ci) and false
+	if ok and (int(co["reads"]) != 1 or int(co["moved"]) != 1 or absf(float(co["most_tiles"]) - 100.0 / 256.0) > 1e-9 or int(co["added"]) != 1):
+		ok = _fail("corrections", "out of the window: %s" % co) and false
+	# (Off: a far new lane comes on its own tick.)
+	var s2: RefCounted = ClassDB.instantiate("BeltSimNative")
+	s2.step_to(0)
+	s2.callv("set_lane_at", [21] + lf)
+	s2.step_to(21)
+	if ok and s2.lane_window(far_key) != 1:
+		ok = _fail("far load quantum off", "window off: the lane not made on its tick") and false
+	checked += 1
+	print("draw window, far load quantum and corrections: %s" % ("ok" if ok else "WRONG"))
+
+
+## (W5b) BeltDrawNative's far ask class: with the simulation's window on, a failing lane outside it is asked at most
+## every 60 s, one inside every 3 s as before; the far one asked at once when it comes into the window.
+func _win_far_asks() -> void:
+	if not ClassDB.class_exists(&"BeltDrawNative"):
+		return
+	var s: RefCounted = ClassDB.instantiate("BeltSimNative")
+	var near_key := 21 * 8 + 1
+	var far_key := 22 * 8 + 1
+	s.set_lane(near_key, BeltSim.STRAIGHT, 256, 8, Vector2i(256, 0), Vector2i(128, 0), Vector2i(0, 0), 0, 0)
+	s.set_lane(far_key, BeltSim.STRAIGHT, 256, 8, Vector2i(256, 90 * 256), Vector2i(128, 90 * 256), Vector2i(0, 90 * 256), 0, 0)
+	s.set_draw_window(0.0, 0.0, 10.0)
+	s.step_to(0)
+	var d: RefCounted = ClassDB.instantiate("BeltDrawNative")
+	d.set_sim(s)
+	var ask := func(now: int) -> PackedInt64Array:
+		var ch: Dictionary = s.take_changes()
+		ch["mismatch"] = PackedInt64Array([far_key, near_key])
+		ch["mismatch_n"] = PackedInt32Array([1, 1])
+		var res: Dictionary = d.run_job(ch, {"now_msec": now})
+		return res["resend"]
+	var ok := true
+	var r1: PackedInt64Array = ask.call(1000)
+	var r2: PackedInt64Array = ask.call(5000)
+	var r3: PackedInt64Array = ask.call(62000)
+	if r1 != PackedInt64Array([near_key, far_key]) or r2 != PackedInt64Array([near_key]) or r3 != PackedInt64Array([near_key, far_key]):
+		ok = _fail("far asks", "asked %s, %s, %s" % [r1, r2, r3]) and false
+	s.set_draw_window(0.0, 90.0, 10.0)
+	s.step_to(1)
+	var r4: PackedInt64Array = ask.call(63000)
+	if ok and not r4.has(far_key):
+		ok = _fail("far asks", "come into the window, not asked at once: %s" % r4) and false
+	# (Window off: as before, both every 3 s.)
+	s.set_draw_window(0.0, 0.0, -1.0)
+	s.step_to(2)
+	var r5: PackedInt64Array = ask.call(70000)
+	if ok and r5.size() != 2:
+		ok = _fail("far asks", "window off: asked %s" % r5) and false
+	checked += 1
+	print("draw window, far asks: %s" % ("ok" if ok else "WRONG"))
+
+
+func _window_cases() -> void:
+	if not ClassDB.class_has_method(&"BeltSimNative", &"set_draw_window"):
+		print("draw window: this library has none (skipped)")
+		return
+	_win_two_runs()
+	if fails == 0:
+		_win_quantum_and_corrections()
+	if fails == 0:
+		_win_far_asks()
+	if fails == 0:
+		win_mode = true
+		for seed in [1, 2, 3]:
+			_win_rng.seed = seed * 7919
+			_rec_a.clear()
+			_rec_b.clear()
+			_synthetic(seed, 1500)
+			var cs: Dictionary = nat.correction_stats()
+			print("synthetic world %d, window walking: %d checks, %d differences (%d changes gated, %d items emitted again, %d window moves)" % [
+				seed, checked, fails, int(cs["gated"]), int(cs["reemitted"]), int(cs["window_moves"])])
+			if fails > 0:
+				break
+		win_mode = false
+
+
+func _g2_pos_map(sim: RefCounted) -> Dictionary:
+	var st: Array = sim.items_state()
+	var uids: PackedInt64Array = st[0]
+	var poses: PackedInt32Array = st[2]
+	var out := {}
+	for k in uids.size():
+		out[int(uids[k])] = int(poses[k])
+	return out
+
+
+func _g2_walk_fix_cases() -> void:
+	# 1) Standing wide lane late read: unknown put + c >= len - aged resurrection (walk_fix on vs off).
+	read_conserve = false
+	for wf: bool in [false, true]:
+		gap_walk = true
+		walk_fix = wf
+		_fresh(BeltSim.EDGE_STOP)
+		both("set_lane", [101, BeltSim.STRAIGHT, 256, 8, Vector2i(0, 0), Vector2i(128, 0), Vector2i(256, 0), 0, 0])
+		both("step_to", [0])
+		both("load_lane", [101, 0, PackedInt64Array([1, 1, 0, 1, 2, 1, 64, 1, 3, 1, 128, 1, 4, 1, 192, 1])])
+		for t in range(1, 11):
+			both("step_to", [t])
+			if not compare("g2 wide standing t%d wf=%s" % [t, wf]):
+				read_conserve = true
+				return
+		both("load_lane", [101, 2, PackedInt64Array([1, 1, 0, 1, 99, 1, 160, 1])])
+		both("step_to", [10])
+		if not compare("g2 wide standing read wf=%s" % wf):
+			read_conserve = true
+			return
+		var pm := _g2_pos_map(gd)
+		checked += 1
+		if wf:
+			if int(pm.get(99, -1)) != 160 or pm.has(4) or int(gd.n_side_read_wide) != 0:
+				_fail("g2 wide standing wf=true", "expected 99@160, 4 dropped, wide=0; got %s wide=%d" % [pm, gd.n_side_read_wide])
+				read_conserve = true
+				return
+		else:
+			if int(pm.get(99, -1)) != 96 or int(pm.get(4, -1)) != 192 or int(gd.n_side_read_wide) != 1:
+				_fail("g2 wide standing wf=false", "expected 99@96, 4@192, wide=1; got %s wide=%d" % [pm, gd.n_side_read_wide])
+				read_conserve = true
+				return
+	read_conserve = true
+
+	# 2) Late read on walk_busy flowing lane (mode=0, pr_v>0): still ages unknown puts, does not resurrect tail items.
+	read_conserve = false
+	for wf: bool in [false, true]:
+		gap_walk = true
+		walk_fix = wf
+		_fresh(BeltSim.EDGE_STOP)
+		both("set_lane", [102, BeltSim.STRAIGHT, 256, 8, Vector2i(0, 0), Vector2i(128, 0), Vector2i(256, 0), 0, 0])
+		both("step_to", [0])
+		both("load_lane", [102, 0, PackedInt64Array([10, 1, 40, 1, 11, 1, 68, 1])])
+		both("step_to", [1])
+		both("step_to", [2])
+		both("put_at", [2, 102, 12, 1, 1, 250, 1])
+		both("step_to", [3])
+		if not compare("g2 walk_busy setup t3 wf=%s" % wf):
+			read_conserve = true
+			return
+		# At t=3: 10@16, 11@68 (gap=52<64 -> walk_busy, mode=0), 12@242 (pr_v=8 > 0; 242 >= 256 - 24 = 232).
+		# Late read as of t=0 (aged=24) adds unknown put 99 at 180 (-> 156) and omits 12.
+		both("load_lane", [102, 0, PackedInt64Array([10, 1, 40, 1, 11, 1, 92, 1, 99, 1, 180, 1])])
+		both("step_to", [3])
+		if not compare("g2 walk_busy read wf=%s" % wf):
+			read_conserve = true
+			return
+		var pm2 := _g2_pos_map(gd)
+		checked += 1
+		if wf:
+			if int(pm2.get(99, -1)) != 156 or pm2.has(12) or int(gd.n_side_read_wide) != 1:
+				_fail("g2 walk_busy wf=true", "expected 99@156, 12 dropped, wide=1; got %s wide=%d" % [pm2, gd.n_side_read_wide])
+				read_conserve = true
+				return
+		else:
+			if int(pm2.get(99, -1)) != 156 or int(pm2.get(12, -1)) != 242 or int(gd.n_side_read_wide) != 1:
+				_fail("g2 walk_busy wf=false", "expected 99@156, 12@242, wide=1; got %s wide=%d" % [pm2, gd.n_side_read_wide])
+				read_conserve = true
+				return
+	read_conserve = true
+
+	# 3) Late load_group (kind 13) with < GAP short gap and aged > 0 across mode 1, mode 2, and mode 0 pr_v > 0.
+	for wf: bool in [false, true]:
+		gap_walk = true
+		walk_fix = wf
+		_fresh(BeltSim.EDGE_STOP)
+		both("set_lane", [103, BeltSim.STRAIGHT, 256, 8, Vector2i(0, 0), Vector2i(128, 0), Vector2i(256, 0), 0, 0])
+		both("set_lane", [104, BeltSim.STRAIGHT, 512, 8, Vector2i(0, 256), Vector2i(256, 256), Vector2i(512, 256), 0, 0])
+		both("set_lane", [105, BeltSim.STRAIGHT, 256, 8, Vector2i(0, 512), Vector2i(128, 512), Vector2i(256, 512), 0, 0])
+		both("step_to", [0])
+		both("load_lane", [103, 0, PackedInt64Array([20, 1, 100, 1, 21, 1, 140, 1])])  # mode 1
+		both("load_lane", [104, 0, PackedInt64Array([30, 1, 0, 1, 31, 1, 64, 1, 32, 1, 200, 1])])  # mode 2 (ck=2, stand_back=64)
+		both("load_lane", [105, 0, PackedInt64Array([40, 1, 48, 1, 41, 1, 68, 1, 42, 1, 168, 1])])  # mode 0 pr_v>0 at t=5 (walk_busy)
+		for t in range(1, 6):
+			both("step_to", [t])
+			if not compare("g2 group setup t%d wf=%s" % [t, wf]):
+				return
+		both("load_group", [2, 1, PackedInt64Array([103, 2, 20, 1, 10, 1, 21, 1, 50, 1])])
+		both("load_group", [2, 2, PackedInt64Array([104, 4, 30, 1, 0, 1, 31, 1, 64, 1, 32, 1, 140, 1, 33, 1, 170, 1])])
+		both("load_group", [2, 3, PackedInt64Array([105, 3, 40, 1, 32, 1, 41, 1, 68, 1, 42, 1, 156, 1])])
+		both("step_to", [5])
+		if not compare("g2 group apply wf=%s" % wf):
+			return
+		var pm3 := _g2_pos_map(gd)
+		checked += 1
+		if wf:
+			# mode 1: 20 moves 10->0 (moved 10), 21 gap 40 opens by 10 to 50.
+			# mode 2: wall_q=128, 32 moves 140->128 (moved 12), 33 gap 30 opens by 12 to 128+42=170 (170-24=146 < 170).
+			# mode 0 pr_v>0: 40 bounded by cur_at=8 (moved 24), 41 gap 36 opens by 24 to 68, 42 ages 156->132.
+			if int(pm3.get(20, -1)) != 0 or int(pm3.get(21, -1)) != 50 or int(pm3.get(32, -1)) != 128 or int(pm3.get(33, -1)) != 170 or int(pm3.get(40, -1)) != 8 or int(pm3.get(41, -1)) != 68 or int(pm3.get(42, -1)) != 132:
+				_fail("g2 group wf=true", "unexpected positions %s" % pm3)
+				return
+		else:
+			if int(pm3.get(21, -1)) != 64 or int(pm3.get(32, -1)) != 140 or int(pm3.get(40, -1)) != 32:
+				_fail("g2 group wf=false", "unexpected old positions %s" % pm3)
+				return
+
+	# 4) Late put_at (ins != 0, tick > at) ahead of slower/stopped item.
+	for wf: bool in [false, true]:
+		gap_walk = true
+		walk_fix = wf
+		_fresh(BeltSim.EDGE_STOP)
+		both("set_lane", [106, BeltSim.STRAIGHT, 256, 8, Vector2i(0, 0), Vector2i(128, 0), Vector2i(256, 0), 0, 0])
+		both("step_to", [0])
+		both("load_lane", [106, 0, PackedInt64Array([50, 1, 0, 1])])
+		for t in range(1, 6):
+			both("step_to", [t])
+			if not compare("g2 late put setup t%d wf=%s" % [t, wf]):
+				return
+		both("put_at", [2, 106, 500, 1, 1, 80, 99])
+		both("put_at", [2, 106, 501, 1, 1, 50, 100])
+		both("step_to", [5])
+		if not compare("g2 late put wf=%s" % wf):
+			return
+		var pm4 := _g2_pos_map(gd)
+		checked += 1
+		if wf:
+			if int(pm4.get(500, -1)) != 64 or int(pm4.get(501, -1)) != 50:
+				_fail("g2 late put wf=true", "expected 500@64 and 501@50, got %s" % pm4)
+				return
+		else:
+			if int(pm4.get(500, -1)) != 56 or int(pm4.get(501, -1)) != 26:
+				_fail("g2 late put wf=false", "expected 500@56 and 501@26, got %s" % pm4)
+				return
+
+	# 5) 6-counter parity check: gap_walk=off vs walk+side_rule+side_limit+split_state+walk_fix=on.
+	for new_on: bool in [false, true]:
+		gap_walk = new_on
+		side_rule = new_on
+		side_limit = new_on
+		split_state = new_on
+		walk_fix = new_on
+		_fresh(BeltSim.EDGE_STOP)
+		# Main line k201 -> k205 (side-loads onto k203) while k203 side-loads onto k201 (cycle puts k203 before k201 so cut=true when !side_rule), plus splitter 300, plus wide lane k204.
+		var k201 := 201 * 8 + 1
+		var k205 := 205 * 8 + 1
+		var k203 := 203 * 8 + 1
+		var k204 := 204 * 8 + 1
+		var k301 := 300 * 8 + 1
+		var k302 := 300 * 8 + 3
+		var k303 := 300 * 8 + 5
+		var k304 := 300 * 8 + 7
+		both("set_lane", [k201, BeltSim.STRAIGHT, 256, 8, Vector2i(0, 0), Vector2i(128, 0), Vector2i(256, 0), 0, k205])
+		both("set_lane", [k205, BeltSim.STRAIGHT, 256, 8, Vector2i(128, 128), Vector2i(64, 64), Vector2i(0, 0), 0, 0])
+		both("set_lane", [k203, BeltSim.STRAIGHT, 256, 8, Vector2i(128, 0), Vector2i(128, 128), Vector2i(128, 256), 0, 0])
+		both("set_lane", [k204, BeltSim.STRAIGHT, 256, 8, Vector2i(0, 512), Vector2i(128, 512), Vector2i(256, 512), 0, 0])
+		both("set_lane", [k301, BeltSim.SPLIT_IN, 128, 8, Vector2i(0, 768), Vector2i(64, 768), Vector2i(128, 768), 0, 0])
+		both("set_lane", [k302, BeltSim.SPLIT_IN, 128, 8, Vector2i(0, 896), Vector2i(64, 896), Vector2i(128, 896), 0, 0])
+		both("set_lane", [k303, BeltSim.SPLIT_OUT, 128, 8, Vector2i(-128, 768), Vector2i(-64, 768), Vector2i(0, 768), 0, 0])
+		both("set_lane", [k304, BeltSim.SPLIT_OUT, 128, 8, Vector2i(-128, 896), Vector2i(-64, 896), Vector2i(0, 896), 0, 0])
+		both("step_to", [0])
+		both("load_lane", [k201, 0, PackedInt64Array([1001, 1, 190, 1])])
+		both("load_lane", [k203, 0, PackedInt64Array([1002, 1, 20, 1])])
+		both("load_lane", [k204, 0, PackedInt64Array([1003, 1, 180, 1])])
+		both("load_lane", [k301, 0, PackedInt64Array([1004, 1, 8, 1])])
+		both("load_lane", [k302, 0, PackedInt64Array([1005, 1, 8, 1])])
+		both("step_to", [1])
+		# Trigger n_load_hold via loading_hold for 1 tick (1->2).
+		both("set_load_state", [true, false])
+		both("step_to", [2])
+		both("set_load_state", [false, false])
+		both("step_to", [3])
+		# Trigger n_drop_hold (hand drop ins=0 < GAP behind item 1003).
+		both("put_at", [3, k204, 1010, 1, 1, 184, 0])
+		both("step_to", [3])
+		for t in range(4, 11):
+			both("step_to", [t])
+			if not compare("g2 counters t%d new=%s" % [t, new_on]):
+				return
+		# Trigger late read on side-loaded k201 (keeps joined item 1002 -> n_side_read & n_side_keep_joined) and late read on k204 (wide).
+		both("load_lane", [k201, 2, PackedInt64Array([1001, 1, 220, 1])])
+		both("load_lane", [k204, 5, PackedInt64Array([1003, 1, 148, 1])])
+		both("step_to", [10])
+		if not compare("g2 counters late reads new=%s" % new_on):
+			return
+		var st_c: Dictionary = gd.stats()
+		checked += 1
+		if not new_on:
+			if int(st_c["n_drop_hold"]) == 0 or int(st_c["n_side_cut"]) == 0 or int(st_c["n_side_ask"]) == 0 \
+					or int(st_c["n_side_read"]) == 0 or int(st_c["n_side_keep_joined"]) == 0 or int(st_c["n_load_hold"]) == 0:
+				_fail("g2 counters off", "expected all 6 special counters > 0, got %s" % st_c)
+				return
+		else:
+			if int(st_c["n_drop_hold"]) != 0 or int(st_c["n_side_cut"]) != 0 or int(st_c["n_woke"]) != 0:
+				_fail("g2 counters on", "expected n_drop_hold==0, n_side_cut==0, n_woke==0, got %s" % st_c)
+				return
+			if int(st_c["n_side_read_wide"]) == 0:
+				_fail("g2 counters on", "expected n_side_read_wide > 0, got %s" % st_c)
+				return
+
+	gap_walk = false
+	side_rule = false
+	side_limit = false
+	split_state = false
+	walk_fix = false
+	BeltSim.gap_walk = false
+	BeltSim.side_rule = false
+	BeltSim.side_limit = false
+	BeltSim.split_state = false
+	BeltSim.walk_fix = false
+	print("G2 walk_fix & counters parity cases: %d checks, %d differences" % [checked, fails])

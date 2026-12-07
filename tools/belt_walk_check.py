@@ -30,6 +30,9 @@ draw-dump reader and live timing. What differs from a belt_view_check run:
   items there would all count as phantoms (13-16% on two walks). Each lane's time in view is tracked sample by sample: a lane in view
   at the recording's first sample counts as steady; one that comes in later is aged from the sample it
   came in on. Buckets: under 1 s, 1-3 s, 3-10 s, 10 s and more (steady).
+- The client runs "as shipped" by default (tools/test_profile.py: the Zenith pack, the release's add-ons of the
+  checkout under test; --profile bare or --bare: built-in packs, no add-ons); its line is printed, kept in
+  run.json, the report and --json.
 - Images: side_walk_<shot>_<tick>.png (the client's screenshot on top, the game's items at the nearest
   sample as dots over the same bounds below) and a 2x crop of the middle band.
 """
@@ -50,6 +53,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import belt_view_check as bvc  # noqa: E402
 import rcon  # noqa: E402
+import test_profile  # noqa: E402
 
 AGE_BUCKETS = [(60, "under 1 s"), (180, "1-3 s"), (600, "3-10 s"), (1 << 60, "10 s and more")]
 # Factorio's 16-way directions the probe walks in: (dx, dy) per tile.
@@ -493,6 +497,8 @@ def format_report(rep, run, info):
         info.get("client"), info.get("sample"), info.get("near", ["?"])[0] * 2 if info.get("near") else "?",
         info.get("near", ["?", "?"])[1] * 2 if info.get("near") else "?", rep["samples"] + len(rep["not_scored"]),
         info.get("ticks", 0), info.get("seconds", {}).get("recording", 0), info.get("ticks", 0) / max(1.0, float(info.get("seconds", {}).get("recording", 1)))))
+    if info.get("profile"):
+        L.append("   %s" % info["profile"])
     if info.get("walked"):
         L.append("   the character walked %.0f tiles over x %.0f..%.0f, y %.0f..%.0f" % tuple(info["walked"]))
     if rep.get("view_offset"):
@@ -640,6 +646,17 @@ def record_walk(wt, ports, area, ticks, every, phase, hw, hh, out):
             pass
 
 
+def client_cmd(a, godot, wt, ports, out, cfg, cam, warm, shot_times, profile):
+    """The client's command line: the profile's arguments after the settings file, the probe and capture after."""
+    args = [godot, "--path", str(wt / "client"), "--log-file", str((out / "godot.log").resolve()), "--", "--factorio-port=%d" % ports[0], "--port=%d" % a.client_port,
+            "--settings-file=%s" % cfg] + list(profile["args"]) + ["--camera=%s" % cam, "--sky=@0", "--belt-capture=%s" % (out / "stream.jsonl"),
+            "--belt-draw-dump=%s" % (out / "draw.bin"), "--stutter-probe=%s@%s" % (out / "probe.json", a.route), "--probe-warmup=%d" % warm]
+    args.extend(a.client_arg)
+    for t in shot_times:
+        args.append("--screenshot=%s@%d" % (out / ("shot_%03d.png" % t), t))
+    return args
+
+
 def live(a, wt, ports, out, lock):
     wt = pathlib.Path(wt)
     godot = bvc.godot_exe(a.godot)
@@ -667,7 +684,9 @@ def live(a, wt, ports, out, lock):
     seconds = a.seconds if a.seconds > 0 else max(10.0, route_secs - 4.0)
     ticks = int(seconds * a.ups_guess)
     warm = a.settle + a.warm_extra
-    info = {"client": "Zenith, windowed (Belt updates automatic; time of day held at 0; stutter probe route %s, warm-up %d s)" % (a.route, warm),
+    profile = test_profile.for_tool(test_profile.chosen(a), wt)
+    print(profile["line"], flush=True)
+    info = {"profile": profile["line"], "client": "Zenith, windowed (Belt updates automatic; time of day held at 0; stutter probe route %s, warm-up %d s)" % (a.route, warm),
             "hold60": a.hold60, "camera": cam, "route": a.route, "legs": legs, "moving": moving, "sample": a.sample,
             "near": [hw, hh], "area": list(area), "ticks": ticks, "size": a.size, "server": "started", "speed_guess": a.speed}
     if a.bs:
@@ -687,12 +706,7 @@ def live(a, wt, ports, out, lock):
         info["bs"] = list(a.bs)
         bvc.teleport(wt, ports[2], at)
         t_client = time.time()
-        args = [godot, "--path", str(wt / "client"), "--log-file", str((out / "godot.log").resolve()), "--", "--factorio-port=%d" % ports[0], "--port=%d" % a.client_port,
-                "--settings-file=%s" % cfg, "--camera=%s" % cam, "--sky=@0", "--belt-capture=%s" % stream,
-                "--belt-draw-dump=%s" % dump, "--stutter-probe=%s@%s" % (probe, a.route), "--probe-warmup=%d" % warm]
-        args.extend(a.client_arg)
-        for t in shot_times:
-            args.append("--screenshot=%s@%d" % (out / ("shot_%03d.png" % t), t))
+        args = client_cmd(a, godot, wt, ports, out, cfg, cam, warm, shot_times, profile)
         (out / "cmd.txt").write_text(" ".join(args))
         client = subprocess.Popen(args, cwd=str(wt), stdout=open(out / "client.out", "w"), stderr=subprocess.STDOUT)
         while True:
@@ -830,6 +844,7 @@ def main():
                     "<yaw>,<pitch>,<distance>[,ortho] (a perspective camera's recorded area is --size round the view, widened)")
     ap.add_argument("--bs", action="append", default=[], help="a bridge switch set once the server is up: name=value (/f3d-bs name value)")
     ap.add_argument("--godot", default="")
+    test_profile.add_arguments(ap)
     ap.add_argument("--lock", default="")
     ap.add_argument("--keep", default="")
     ap.add_argument("--json", default="")

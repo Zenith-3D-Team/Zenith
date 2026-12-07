@@ -74,6 +74,7 @@ const PICTURE_ZOOM := 3.0
 const BurnerFx := preload("res://scripts/fx/burner_fx.gd")
 const SpriteFx := preload("res://scripts/fx/sprite_fx.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const RenderReads := preload("res://scripts/world/render_reads.gd")
 ## Meta on a drawn piece: the seed point _pin_seeds gave it last (asking the renderer for the instance
 ## parameter waits for the render thread, every frame while a preview is open).
@@ -742,6 +743,8 @@ func _gui_input(event: InputEvent) -> void:
 			_panning = button.pressed
 			accept_event()
 		elif button.pressed and (button.button_index == MOUSE_BUTTON_WHEEL_UP or button.button_index == MOUSE_BUTTON_WHEEL_DOWN):
+			if Kit.shift_wheel_hscroll and button.shift_pressed and Kit.hscroll_for(get_parent()) != null:
+				return
 			var notches := button.factor if button.factor > 0.0 else 1.0
 			var by := pow(ZOOM_STEP, notches)
 			zoom_by(1.0 / by if button.button_index == MOUSE_BUTTON_WHEEL_UP else by)

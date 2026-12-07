@@ -16,6 +16,10 @@ bridge's console, so single-player needs no RCON).
 Steam's Factorio only takes its own --config when started with a steam_appid.txt beside
 factorio.exe: the script adds one for the run and removes it after (FACTORIO=<install folder> for another
 install). Ports 36130-36131 (hybrid) and 36146-36149 (server). Results in art-src/bench/hybrid/.
+
+Zenith runs "as shipped" by default (tools/test_profile.py: the Zenith pack, the release's add-ons; --profile
+bare or --bare: built-in packs, no add-ons) on a fresh settings file each run, all three ways alike; the
+profile's line is printed and kept in the results and the table.
 """
 import argparse
 import json
@@ -34,6 +38,7 @@ import compare_builds as cb  # noqa: E402
 sys.path.append(str(ROOT / "tools"))
 import factorio_install  # noqa: E402
 import safe_delete  # noqa: E402
+import test_profile  # noqa: E402
 
 FACTORIO_EXE = pathlib.Path(factorio_install.exe())
 TRACE = {"stand": 1500, "laps": 3600}
@@ -43,11 +48,16 @@ MINIMISE = ("Add-Type -Name W -Namespace Z -MemberDefinition '[DllImport(\"user3
             "ForEach-Object { [Z.W]::ShowWindow($_.MainWindowHandle, 6) | Out-Null }")
 
 
-def client(args, out, log):
+def client_cmd(args, log, profile, settings=None):
+    """The hybrid runs' client: this checkout, its profile's arguments (test_profile.for_tool), a fresh settings file."""
     godot = os.environ.get("GODOT", "godot")
+    own = ([f"--settings-file={pathlib.Path(settings).as_posix()}"] if settings else []) + list(profile["args"])
     # --log-file: the run folder's own log, not the player's user://logs/
-    return subprocess.Popen([godot, "--audio-driver", "Dummy", "--path", str(ROOT / "client"), "--log-file", str(log), "--"] + args,
-                            stdout=out, stderr=subprocess.STDOUT)
+    return [godot, "--audio-driver", "Dummy", "--path", str(ROOT / "client"), "--log-file", str(log), "--"] + own + args
+
+
+def client(args, out, log, profile, settings=None):
+    return subprocess.Popen(client_cmd(args, log, profile, settings), stdout=out, stderr=subprocess.STDOUT)
 
 
 def hybrid_folder(work):
@@ -75,7 +85,7 @@ def stop_factorio(h):
     time.sleep(3)
 
 
-def run_hybrid(h, scenario, run_dir, minimise):
+def run_hybrid(h, scenario, run_dir, minimise, profile):
     run_dir.mkdir(parents=True, exist_ok=True)
     save = run_dir / "save.zip"
     shutil.copyfile(cb.SAVE, save)
@@ -94,7 +104,8 @@ def run_hybrid(h, scenario, run_dir, minimise):
     args = ["--factorio-port=36130", "--port=36131", "--gpu-profile", f"--stutter-probe={probe}@{cb.ROUTE[scenario]}",
             f"--probe-trace={TRACE[scenario]}"]
     with open(run_dir / "client.log", "w", encoding="utf-8", errors="ignore") as out:
-        c = client(args, out, (run_dir / "godot.log").resolve())
+        c = client(args, out, (run_dir / "godot.log").resolve(), profile,
+                   test_profile.fresh_settings((run_dir / "settings.cfg").resolve()))
         if minimise:
             time.sleep(20)
             subprocess.run(["powershell", "-NoProfile", "-Command", MINIMISE % game.pid], capture_output=True)
@@ -128,9 +139,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--scenario", default="stand", choices=["stand", "laps"])
+    test_profile.add_arguments(ap)
     a = ap.parse_args()
     work = ROOT / "art-src" / "bench" / "hybrid"
     work.mkdir(parents=True, exist_ok=True)
+    server = cb.Build("checkout", ROOT).set_profile(test_profile.chosen(a))
+    profile = server.profile
+    cb.log(profile["line"])
     appid = FACTORIO_EXE.parent / "steam_appid.txt"
     added = not appid.exists()
     if added:
@@ -138,7 +153,6 @@ def main():
     results = {"server": [], "hybrid": [], "minimised": []}
     try:
         h = hybrid_folder(work)
-        server = cb.Build("checkout", ROOT)
         for i in range(a.runs):
             for way in results:
                 cb.log(f"{a.scenario} run {i + 1}: {way}")
@@ -147,10 +161,10 @@ def main():
                     r = cb.run_once(server, a.scenario, d, (36146, 36147, 36148, 36149))
                     r.update({k: v for k, v in measure(d).items() if k == "ups_client"})
                 else:
-                    r = run_hybrid(h, a.scenario, d, way == "minimised")
+                    r = run_hybrid(h, a.scenario, d, way == "minimised", profile)
                 cb.log("  ", json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in r.items()}))
                 results[way].append(r)
-                (work / f"results-{a.scenario}.json").write_text(json.dumps(results, indent=1))
+                (work / f"results-{a.scenario}.json").write_text(json.dumps(dict(results, profile=test_profile.record(profile)), indent=1))
     finally:
         if added and appid.exists():
             appid.unlink()
@@ -165,7 +179,7 @@ def main():
             v = [r[key] for r in results[way] if r.get(key) is not None]
             cells.append(f"{statistics.median(v):.1f}" if v else "-")
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
-    md = "\n".join(lines)
+    md = "\n".join(lines) + "\n\n" + profile["line"] + "\n"
     (work / f"table-{a.scenario}.md").write_text(md, encoding="utf-8")
     print(md)
 

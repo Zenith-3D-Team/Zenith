@@ -24,6 +24,8 @@ var queue_place := 0
 var compact := false
 ## Tooltip lines under the name, as Kit.tooltip takes them.
 var tip_lines: Array = []
+## When valid, called for the tooltip lines instead (the technology screen's list works them out on hover).
+var tip_fn := Callable()
 ## The name shown (an infinite technology's with its level); the technology's own when empty.
 var title := ""
 ## Drawn in the top right corner: "∞" for infinite technologies.
@@ -68,7 +70,8 @@ func set_progress(value: float, place: int) -> void:
 
 
 func _make_custom_tooltip(_for_text: String) -> Object:
-	return Kit.tooltip(title if title != "" else Kit.tech_name(tech), tip_lines)
+	var lines: Array = tip_fn.call() if tip_fn.is_valid() else tip_lines
+	return Kit.tooltip(title if title != "" else Kit.tech_name(tech), preload("res://scripts/ui/factorio/mod_owners.gd").lead("technology", tech, lines))
 
 
 func _draw() -> void:

@@ -195,6 +195,23 @@ check(len(rc_clr) == 1 and rc_clr[0].get("l") == [],
 tick(12)
 check(not of_type(take(), "rc"), "rb + altc off: emits no further rc after clear")
 
+# hello rci=1 streams carried items for rb without altc (omitting q), quiet while unchanged, clears on rci=0.
+send({"t": "hello", "v": 1, "sid": "rb1", "w": 1, "b": 1, "rb": 1, "rci": 1})
+tick(12)
+rc_rci = of_type(take(), "rc")
+rc_rci_hit = next((m for m in rc_rci if rb_pcon.unit_number in (m.get("l") or [])), None)
+check(rc_rci_hit is not None and not rc_rci_hit.get("q"),
+      f"rb + rci=1: emits rc without altc and skips q: {rc_rci}")
+tick(25)
+check(not of_type(take(), "rc"), "rb + rci=1: stays quiet between RC_SYNC_TICKS when cargo unchanged")
+send({"t": "hello", "v": 1, "sid": "rb1", "w": 1, "b": 1, "rb": 1})
+tick(4)
+rc_rci_clr = of_type(take(), "rc")
+check(len(rc_rci_clr) == 1 and rc_rci_clr[0].get("l") == [],
+      f"rb + rci=0: emits single empty rc clear: {rc_rci_clr}")
+tick(12)
+check(not of_type(take(), "rc"), "rb + rci=0: emits no further rc after clear")
+
 rb_pcon.destroy()
 rb_log2.destroy()
 rb_char.logistic_cell = None
@@ -683,7 +700,7 @@ budget_check = lua.eval("""function()
   local B = package.loaded["scripts.budget"]
   B.begin()
   B.spend(30, "chunks")
-  storage.f3d_perf = { near_rate = true }
+  storage.f3d_perf = { near_rate = true, near_rate_yield = false }
   local on_can = B.can(40, "chunks", 0.5, 150)
   local used_after = storage.f3d.bud.used
   storage.f3d_perf = { near_rate = false }
@@ -695,7 +712,7 @@ check(budget_check[1] is True and budget_check[2] is False and budget_check[3] =
       f"near_rate budget.can floor: on={budget_check[1]}, off={budget_check[2]}, used_unchanged={budget_check[3]}")
 
 g.storage.f3d.rate = 3
-set_perf(near_rate=True)
+set_perf(near_rate=True, near_rate_yield=False)
 check(rate_mod.period_near("st", 30) == 30 and rate_mod.period("st", 30) == 120
       and rate_mod.crossed("nonexistent_job", 300) is False,
       f"near_rate rate.period_near keeps level-0 cadence ({rate_mod.period_near('st', 30)}) while period slows ({rate_mod.period('st', 30)})")
@@ -706,6 +723,7 @@ set_perf()
 g.storage.f3d.rate = None
 
 # states_near region 0 stays at 30t while FAR_STRIPS slow to 120t independently, + movers NEAR_MOVER_RADIUS=48 near scan + mv_scan.n>150 uncapping + inserters ie cadence:
+set_perf(near_rate=True, near_rate_yield=False)
 send({"t": "focus", "x": 0, "y": 0, "r": 128})
 send({"t": "rate", "l": 3})
 near_am = spawn("assembling-machine-1", 4.5, 4.5, force="player")
@@ -823,7 +841,7 @@ check(big_mv_ps == {16}, f"near_rate movers >150: mv_cap lifts so rate 3 uses p=
 ie_rate_ins = spawn("inserter", 3.5, 3.5, force="player")
 F.commands["f3d-ih"](lua.table_from({"name": "f3d-ih", "parameter": "repeat 4"}))
 def ie_cadence(nr_on):
-    set_perf(near_rate=nr_on)
+    set_perf(near_rate=nr_on, near_rate_yield=False)
     ins_mod.reset()
     ks_ie = []
     for _ in range(10):
@@ -849,7 +867,7 @@ take()
 
 # world.lua near chunk floor: under budget=60, near chunk (0,0) with entities advances faster with near_rate=True than False.
 def near_chunk_ticks(nr_on):
-    set_perf(near_rate=nr_on)
+    set_perf(near_rate=nr_on, near_rate_yield=False)
     send({"t": "bye"})
     tick(1)
     send({"t": "hello", "v": 1, "sid": f"nr-ch-{nr_on}", "w": 0, "z": 1, "b": 1, **({"bin": protocol.WIRE_VERSION} if BINARY else {})})
@@ -921,12 +939,9 @@ check(bs_mod.spooled() >= 2 and int(g.game.tick + 1) % 6 != 1,
       f"near_spool setup: spool={bs_mod.spooled()}, next_tick_mod6={(int(g.game.tick) + 1) % 6}")
 head_k, head_part, head_parts = lua.eval("""(function()
   local bs = package.loaded["scripts.belt_sim"]
-  for i = 1, 255 do
-    local n, v = debug.getupvalue(bs.spooled, i)
-    if not n then break end
-    if n == "spool" and v[1] then
-      return v[1][4], v[1][2], v[1][5][1]
-    end
+  local v = bs.spool_list()
+  if v[1] then
+    return v[1][4], v[1][2], v[1][5][1]
   end
   return 0, 0, 0
 end)()""")
@@ -936,10 +951,8 @@ check(int(head_part) > 1 and int(head_parts) >= 2,
 # inserts strictly between the in-progress head and any later unstarted update:
 lua.execute("""
   local bs = package.loaded["scripts.belt_sim"]
-  for i = 1, 255 do
-    local n, v = debug.getupvalue(bs.spooled, i)
-    if not n then break end
-    if n == "spool" then
+  for _, v in ipairs({ bs.spool_list() }) do
+    do
       local tail = v[#v]
       local fk = tail[4] + 100
       for p = 1, 2 do
@@ -980,10 +993,8 @@ while int(g.game.tick + 1) % 6 == 1:
     take()
 lua.execute("""
   local bs = package.loaded["scripts.belt_sim"]
-  for i = 1, 255 do
-    local n, v = debug.getupvalue(bs.spooled, i)
-    if not n then break end
-    if n == "spool" then
+  for _, v in ipairs({ bs.spool_list() }) do
+    do
       local fk = game.tick + 200
       for p = 1, 2 do
         v[#v + 1] = { ',"parts":2,"p":6,"w":0,"fx":0,"fy":0,"fr":160', p, { lm = {}, sl = {}, qu = {}, pc = {}, pu = {}, dl = {}, of = {}, ew = {}, sh = {}, sx = {} }, fk, { 2, 6, 0, 0, 0, 160, 0 } }
@@ -1459,6 +1470,13 @@ bud.jobs.bsload = 0
 bsst.thin = True
 bud.used = 300
 lb_thin_0 = int(bs_mod.load_limit_now())
+bsst.thin_fr = 24
+lb_view_24 = int(bs_mod.load_limit_now())
+bsst.thin_fr = 48
+lb_view_48 = int(bs_mod.load_limit_now())
+bsst.thin_fr = 72
+lb_view_72 = int(bs_mod.load_limit_now())
+bsst.thin_fr = None
 bud.used = 280
 lb_thin_20 = int(bs_mod.load_limit_now())
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "load_budget off"}))
@@ -1473,8 +1491,9 @@ g.storage.f3d_bs = lua.table_from({"walk_near": 0, "load_budget": False})
 lb_far_off = int(bs_mod.load_limit_now())
 g.storage.f3d_bs = None
 bsst.load_i, bsst.thin, bsst.whole, bud.used, bud.limit = saved_lb
-check(lb_thin_0 == 200 and lb_thin_20 == 400 and lb_thin_off == 1200 and lb_far_on == 0 and lb_far_off == 400,
-      f"load_budget (on/off): thin(0/20/off)={lb_thin_0}/{lb_thin_20}/{lb_thin_off}, far(on/off)={lb_far_on}/{lb_far_off}")
+check(lb_thin_0 == 200 and lb_thin_20 == 400 and lb_thin_off == 1200 and lb_far_on == 0 and lb_far_off == 400
+      and lb_view_24 == 1200 and lb_view_48 == 800 and lb_view_72 == 200,
+      f"load_budget (on/off): thin(0/20/off)={lb_thin_0}/{lb_thin_20}/{lb_thin_off}, view(24/48/72)={lb_view_24}/{lb_view_48}/{lb_view_72}, far(on/off)={lb_far_on}/{lb_far_off}")
 
 # 1d. belt_sim edge_budget (on vs off):
 ex0, ey0 = 2400.5, 2460.5
@@ -2036,6 +2055,77 @@ check(ups_tracker.event_queue_length() == 0, "events_enqueue off: nothing queued
 alive(1)
 off_ups = [m["e"][0] for m in of_type(take(), "upd") if m["e"][0] in dist]
 check(len(off_ups) == 50, f"events_enqueue off: all 50 records in the next flush ({len(off_ups)})")
+# refresh_dedupe (the streaming round, on by default): the belts beside what was built are read once at the end of
+# tracker's step with their final shape, none while still queued as `add`; a row of belts placed in one tick (a
+# blueprint) sends each belt once as `add` and only the ones built before their neighbour as `upd`. Off: a belt's
+# `upd` per neighbour placed, before or after its own `add`. The removals' belt refresh list drains under the budget.
+def rd_row(on, once=False):
+    g.storage.f3d_perf = lua.table_from({"refresh_dedupe": on, "send_once": once})
+    alive(2)
+    take()
+    belts = [spawn("transport-belt", px + 2.5 + i, py + 36.5, force="player") for i in range(40)]
+    for b in belts:
+        F["raise"]("on_built_entity", lua.table_from({"entity": b, "player_index": 1}))
+    units = {b.unit_number for b in belts}
+    adds, upds, early = [], [], 0
+    for _ in range(40):
+        alive(1)
+        for m in take():
+            if m["t"] == "add" and m["e"][0] in units:
+                adds.append(m["e"][0])
+            elif m["t"] == "upd" and m["e"][0] in units:
+                upds.append(m["e"][0])
+                if m["e"][0] not in adds:
+                    early += 1
+    for b in belts:
+        F["raise"]("on_player_mined_entity", lua.table_from({"entity": b, "player_index": 1}))
+        b.destroy()
+    alive(1)
+    take()
+    left = len(g.storage.f3d.belt_refresh)
+    alive(10)
+    take()
+    return sorted(adds), len(upds), early, left, len(g.storage.f3d.belt_refresh)
+
+
+rd_adds_on, rd_upds_on, rd_early_on, rd_left_on, rd_end_on = rd_row(True)
+rd_adds_off, rd_upds_off, rd_early_off, rd_left_off, rd_end_off = rd_row(False)
+check(len(rd_adds_on) == 40 and len(set(rd_adds_on)) == 40, f"refresh_dedupe: every belt of the row added once ({len(rd_adds_on)})")
+check(rd_early_on == 0 and rd_early_off > 0,
+      f"refresh_dedupe: no `upd` of a belt still queued as `add` (on {rd_early_on}, off {rd_early_off})")
+check(rd_upds_on < rd_upds_off and rd_upds_on < len(rd_adds_on),
+      f"refresh_dedupe: fewer neighbour `upd` than belts added (on {rd_upds_on}, off {rd_upds_off}, adds {len(rd_adds_on)})")
+check(rd_left_on > 0 and rd_end_on == 0 and rd_left_off == 0,
+      f"refresh_dedupe: 40 removed belts' refreshes drain under the budget (left after a tick: on {rd_left_on}, off {rd_left_off}; later {rd_end_on})")
+# send_once (on by default, with refresh_dedupe): a record sent during the step is current (nothing changes the world
+# inside on_tick), so a belt added this tick is not refreshed again as its later-drained neighbour's neighbour: the
+# row goes as one `add` each and no `upd`.
+rd_adds_once, rd_upds_once, rd_early_once, _, _ = rd_row(True, True)
+check(len(rd_adds_once) == 40 and len(set(rd_adds_once)) == 40 and rd_upds_once == 0 and rd_early_once == 0,
+      f"send_once: a row of 40 belts placed at once goes as 40 `add` and no `upd` ({len(rd_adds_once)} adds, {rd_upds_once} upd; dedupe alone {rd_upds_on})")
+# (send_once) A queued entity that changes again merges into its item, and the item's tick moves up to the newest change:
+# the drain skips a neighbour's `upd` only when that neighbour's record went out after this tick, so a stale tick
+# (the first change's) would skip a read made before the second turn. No tick passes between the marks here (the drain
+# would take the item), so the tick is moved by hand.
+g.storage.f3d_perf = lua.table_from({"refresh_dedupe": True, "send_once": True})
+alive(2)
+take()
+so_chest = spawn("wooden-chest", px + 2.5, py + 36.5, force="player")
+mark_all([so_chest])
+so_q = g.storage.f3d.evq
+so_t0 = int(g.game.tick)
+so_items = [so_q.list[i] for i in range(1, len(so_q.list) + 1) if so_q.list[i].e.unit_number == so_chest.unit_number]
+check(len(so_items) == 1 and int(so_items[0].t) == so_t0, "send_once: a queued item carries the tick of its first change")
+g.game.tick = so_t0 + 7
+mark_all([so_chest])
+check(len(so_items) == 1 and int(so_items[0].t) == so_t0 + 7,
+      f"send_once: a second change of a queued entity moves its item's tick up (t {int(so_items[0].t)}, now {so_t0 + 7})")
+alive(3)
+take()
+so_chest.destroy()
+g.storage.f3d_perf = lua.table_from({})
+alive(2)
+take()
 # alerts_topk (on by default): `al`'s nearest PER_KIND of each kind picked in one pass, the same as the sort of the
 # whole list (switch off), and kept until the list or the focus changes; a shown one gone makes it again.
 ups_alerts = lua.eval('package.loaded["scripts.alerts"]')
@@ -2356,7 +2446,7 @@ check(r2_off == (16, 8, 8), f"robot_opt off ignores rate scaling at rate 2: {r2_
 send({"t": "rate", "l": 0})
 
 # Budget & rate capping of robot_checks and rr_budget:
-set_perf(robot_opt=True)
+set_perf(robot_opt=True, budget_account=False)
 ro_bx, ro_by = 6400, 6400
 send({"t": "focus", "x": ro_bx * 256, "y": ro_by * 256, "r": 64})
 ro_swarm = [spawn("construction-robot", ro_bx - 20 + (i % 12) * 3, ro_by - 20 + (i // 12) * 3, force="player") for i in range(120)]
@@ -2370,7 +2460,8 @@ rc0 = int(ro_mod.counts.robot_checks)
 ro_tick(1)
 rc1 = int(ro_mod.counts.robot_checks)
 check((rc1 - rc0) == 50,
-      f"robot_opt budget cap: 120 due robots capped to 50 under budget=50 (got {rc1 - rc0})")
+      f"robot_opt budget cap (budget_account=off): 120 due robots capped to 50 under budget=50 (got {rc1 - rc0})")
+set_perf(robot_opt=True, budget_account=True)
 ro_tick(4)
 take()
 send({"t": "budget", "u": 300})

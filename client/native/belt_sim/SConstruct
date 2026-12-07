@@ -2,23 +2,84 @@
 # The native belt simulation (BeltSimNative, a twin of scripts/world/belt_sim.gd) as a GDExtension.
 # godot-cpp (its 4.5 branch) goes in ../godot-cpp; docs/RUNNING.md says how to build.
 #   scons target=template_release        (from a shell with MSVC's vcvars64; build.bat does that)
+import atexit
 import os
+import time
 
 # godot_cpp=<dir>: a godot-cpp built elsewhere (another worktree's copy; it is 6.5 GB built).
 godot_cpp = ARGUMENTS.get("godot_cpp", "../godot-cpp")
+
+
+def _pid_alive(pid):
+	if os.name == "nt":
+		import ctypes
+		h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+		if not h:
+			return False
+		ctypes.windll.kernel32.CloseHandle(h)
+		return True
+	try:
+		os.kill(pid, 0)
+		return True
+	except OSError:
+		return False
+
+
+def _lock_cache():
+	# Builds from several worktrees share one godot-cpp (its objects and library are written into it):
+	# one build at a time, the others wait here. The lock is a file next to godot-cpp holding the
+	# builder's pid; it is taken over when that process is gone or the file is older than 90 minutes.
+	lock = os.path.join(os.path.dirname(os.path.abspath(godot_cpp)), "build.lock")
+	waited = False
+	while True:
+		try:
+			fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+			os.write(fd, str(os.getpid()).encode())
+			os.close(fd)
+			break
+		except FileExistsError:
+			stale = False
+			try:
+				pid = int(open(lock).read().strip() or 0)
+				stale = (pid and not _pid_alive(pid)) or time.time() - os.path.getmtime(lock) > 5400
+			except (OSError, ValueError):
+				pass  # being written or just removed: look again
+			if stale:
+				try:
+					os.remove(lock)
+				except OSError:
+					pass
+				continue
+			if not waited:
+				print("belt_sim build: waiting for another build to finish with " + os.path.dirname(os.path.abspath(godot_cpp)))
+				waited = True
+			time.sleep(2)
+		except OSError:
+			return  # cache not writable: build without a lock
+	atexit.register(lambda: os.path.exists(lock) and os.remove(lock))
+
+
+_lock_cache()
+# SCons judges what is up to date from its signature file, which by default lives beside this SConstruct,
+# so a fresh worktree knew nothing of the shared godot-cpp's objects and rebuilt all of them (the flags
+# were the second cause). One file in the cache, written under the lock above, for every worktree.
+SConsignFile(os.path.join(os.path.dirname(os.path.abspath(godot_cpp)), "belt_sim.sconsign"))
 env = SConscript(os.path.join(godot_cpp, "SConstruct"))
-env.Append(CPPPATH=["src/"])
 if env["platform"] == "windows" and not env.get("use_mingw"):
 	env.Append(CCFLAGS=["/O2", "/Oi", "/GL"], LINKFLAGS=["/LTCG"])
 	# The DLL ships in public downloads, so it must not carry where it was built: godot-cpp's error
 	# macros put __FILE__ into the binary (I:\...\worktrees\...\godot-cpp\src\core\memory.cpp).
-	# /d1trimfile cuts these folders off __FILE__ ("godot-cpp\src\core\memory.cpp" is left). On env
-	# so godot-cpp's own sources get it too (its library is built again once with the flag).
+	# /d1trimfile cuts these folders off __FILE__ ("godot-cpp\src\core\memory.cpp" is left).
+	# On env (so godot-cpp's own sources get it) only the folder holding godot-cpp, the same from every
+	# worktree, so the shared cache's objects are built once; the worktree's own folder is added to
+	# our clone below (lib_env), never to env, or every worktree would rebuild all of godot-cpp.
 	native_root = os.path.abspath(os.path.join(Dir("#").abspath, ".."))
-	trim_roots = {native_root, os.path.dirname(os.path.abspath(godot_cpp))}
+	cpp_root = os.path.dirname(os.path.abspath(godot_cpp))
 	# A folder with a space is quoted on the command line, and a quote after one backslash would be
 	# read as a literal quote: two there, which cl reads as one.
-	env.Append(CCFLAGS=["/d1trimfile:" + r + ("\\\\" if " " in r else "\\") for r in sorted(trim_roots)])
+	def _trim(r):
+		return "/d1trimfile:" + r + ("\\\\" if " " in r else "\\")
+	env.Append(CCFLAGS=[_trim(cpp_root)])
 elif env["platform"] == "linux":
 	# Trim host paths from __FILE__ / debug info so built .so files do not carry runner paths.
 	native_root = os.path.abspath(os.path.join(Dir("#").abspath, ".."))
@@ -28,8 +89,11 @@ elif env["platform"] == "linux":
 # beside the DLL (git-ignored), for crash backtraces. /PDBALTPATH:%_PDB% records the .pdb's file name
 # alone in the DLL, not the full path it was linked at (debuggers look beside the DLL first).
 lib_env = env.Clone()
+# Our include folder only on the clone: on env it would sit on godot-cpp's command lines as this worktree's
+# absolute path, and every worktree would rebuild the shared godot-cpp.
+lib_env.Append(CPPPATH=["src/"])
 if env["platform"] == "windows" and not env.get("use_mingw"):
-	lib_env.Append(CCFLAGS=["/Zi", "/FS"], LINKFLAGS=["/DEBUG", "/PDBALTPATH:%_PDB%", "/OPT:REF", "/OPT:ICF", "/MAP"])
+	lib_env.Append(CCFLAGS=[_trim(r) for r in sorted({native_root, cpp_root} - {cpp_root})] + ["/Zi", "/FS"], LINKFLAGS=["/DEBUG", "/PDBALTPATH:%_PDB%", "/OPT:REF", "/OPT:ICF", "/MAP"])
 else:
 	# GCC/Clang may fuse a*b+c into one FMA (x86-64-v3, ARM), rounding once where MSVC and GDScript round
 	# twice: the parity tests (native against GDScript) want the same floats on every platform.

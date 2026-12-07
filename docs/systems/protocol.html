@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Wire protocol</title>
+<meta name="zenith-doc" content="group=Overview; order=4; summary=The messages between the bridge mod and the Godot client: families, JSON and binary forms, positions in 1/256 tile, parts, the protocol version and the five places that change together.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:640px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}.box.on{stroke:var(--accent);stroke-width:3}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.chips button{min-height:34px;min-width:44px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer;font:13px ui-monospace,Consolas,monospace}
+.chips button[aria-pressed=true]{border-color:var(--accent);background:var(--code);font-weight:700}
+.fam{font-size:12px;color:var(--muted);margin:10px 0 0;text-transform:uppercase;letter-spacing:.04em}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0}
+.card dl{margin:0;display:grid;grid-template-columns:max-content 1fr;gap:4px 12px}.card dt{color:var(--muted)}.card dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.stages{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.stage{flex:1 1 150px;min-width:140px;border:1px solid var(--line);border-radius:6px;padding:6px 8px;background:var(--panel);font-size:13px}
+.stage.on{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent) inset}.stage.dim{opacity:.45}.stage b{display:block;font-size:12px;color:var(--muted)}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+input[type=range]{width:min(100%,360px);min-height:32px}input[type=number]{width:8em;min-height:32px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:2px 6px}
+label{font-size:14px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Wire protocol</h1>
+<p class="lead">Factorio and the 3D client never share memory. They talk through a small set of messages sent over a local network link. This page shows what the messages are, how they are packed, and what has to change together when one of them changes.</p>
+
+<h2>What it does and why</h2>
+<p>The Factorio game runs unchanged (normally as a headless server). A Lua mod, the <em>bridge</em> (<code>mod/factorio-3d-bridge/</code>), reads the game and sends state to the Godot client over <strong>UDP</strong>, a fast link that may lose a datagram now and then. The client sends its wishes back (walk, build, open a machine, which chunks it wants). Every message is a small table with a type <code>t</code> and the game tick <code>k</code> it was sent on. The full list of messages and fields is <code>docs/PROTOCOL.md</code>; this page is the map of it.</p>
+<p>Because UDP can drop a datagram, messages come in two kinds. <strong>Reliable</strong> ones (the world: chunks, entities, inventories) carry a running number <code>r</code>, are kept in a 256-frame ring, and are asked for again if one is missing. <strong>Immediate</strong> ones (positions, belts, inserter hands, states of the moment) are simply replaced by the next update, so a lost one costs nothing lasting.</p>
+
+<h2>Diagram: who sends what</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 860 330" role="img" aria-label="Bridge mod to client over UDP, relay over TCP, and the five files that must agree">
+<rect class="box a" x="10" y="20" width="230" height="120" rx="8"/>
+<text x="24" y="42" font-weight="700">Factorio 2.1 + bridge mod</text>
+<text class="m" x="24" y="62">mod/factorio-3d-bridge/scripts/</text>
+<text class="m" x="24" y="80">belt_sim.lua, inserters.lua, movers.lua,</text>
+<text class="m" x="24" y="96">robots.lua, world.lua, screens.lua ...</text>
+<text class="m" x="24" y="116">transport.lua: batch, binary frames,</text>
+<text class="m" x="24" y="130">reliable outbox + 256-frame ring</text>
+<rect class="box b" x="620" y="20" width="230" height="120" rx="8"/>
+<text x="634" y="42" font-weight="700">Godot client</text>
+<text class="m" x="634" y="62">net/bridge.gd (UdpSocketNative)</text>
+<text class="m" x="634" y="80">net/wire_decode.gd (WireDecodeNative)</text>
+<text class="m" x="634" y="96">net/message_decode.gd, parts_join.gd</text>
+<text class="m" x="634" y="116">world/world.gd handle, belt_items.gd,</text>
+<text class="m" x="634" y="130">movers, inserter_arms.gd, UI ...</text>
+<path class="ar" d="M240 55 H620"/><polygon points="620,55 610,50 610,60" fill="var(--muted)"/>
+<text x="300" y="48">state, mod to client (UDP 34200 side)</text>
+<path class="ar" d="M620 105 H240"/><polygon points="240,105 250,100 250,110" fill="var(--muted)"/>
+<text x="300" y="124">commands: hello, sub, focus, walk, build ... (client port 34201)</text>
+<rect class="box" x="330" y="150" width="200" height="50" rx="6"/>
+<text x="344" y="171">server/relay.py (other PC)</text><text class="m" x="344" y="188">TCP 34200, frames of 4-byte length</text>
+<path class="ar" stroke-dasharray="4 3" d="M240 120 L330 175"/><path class="ar" stroke-dasharray="4 3" d="M530 175 L620 125"/>
+<text class="m" x="20" y="222">The five places that describe the same messages (change them together):</text>
+<rect class="box a" x="10" y="234" width="160" height="40" rx="6"/><text x="22" y="258">mod/.../scripts/ (sender)</text>
+<rect class="box b" x="180" y="234" width="160" height="40" rx="6"/><text x="192" y="258">client/scripts/ (receiver)</text>
+<rect class="box" x="350" y="234" width="160" height="40" rx="6"/><text x="362" y="258">tools/mock_server.py</text>
+<rect class="box" x="520" y="234" width="160" height="40" rx="6"/><text x="532" y="258">tools/protocol.py</text>
+<rect class="box" x="690" y="234" width="160" height="40" rx="6"/><text x="702" y="258">docs/PROTOCOL.md</text>
+<text class="m" x="10" y="302">protocol.py checks every message the real mod and the mock send against PROTOCOL.md's table.</text>
+</svg>
+<figcaption>The bridge speaks to one or more clients (up to 8 on a server); toward a client on another PC the relay carries the same datagrams over TCP.</figcaption>
+</figure>
+
+<h2>Interactive: pick a message</h2>
+<p>Choose a message, then step it through its journey. Tick the box to lose its datagram on the way and see what the protocol does about it. The fields, rates and binary kinds on the card are the ones in <code>docs/PROTOCOL.md</code>; "illustration" marks the timeline only.</p>
+<div class="fig">
+<div id="chips"></div>
+<div class="card" id="card" aria-live="polite"></div>
+<div class="controls">
+<button id="bStep">Step</button><button id="bPlay">Play</button><button id="bReset">Reset</button>
+<label><input type="checkbox" id="lose"> lose this datagram</label>
+</div>
+<div class="stages" id="stages"></div>
+<div class="stat" id="note"></div>
+</div>
+
+<h2>Message families</h2>
+<div class="tablewrap"><table>
+<tr><th>Family</th><th>Messages</th><th>Kind</th><th>What they carry</th></tr>
+<tr><td>Handshake</td><td><code>hello</code> (client), <code>welcome</code>, <code>protos</code>, <code>tprotos</code>, <code>iprotos</code>, <code>fprotos</code>, <code>ready</code>, <code>eprops</code></td><td>reliable</td><td>Protocol version, session id, the dictionaries that turn numbers into names, then the character's state.</td></tr>
+<tr><td>World</td><td><code>sub</code> (client), <code>chunk</code>, <code>ents</code>, <code>add</code>/<code>upd</code>/<code>del</code>, <code>st</code>, <code>kept</code></td><td>reliable</td><td>Which chunks the client wants, their tiles and entity records, then changes.</td></tr>
+<tr><td>Belts</td><td><code>bs</code>, <code>bfar</code>, <code>bi</code>; <code>bre</code> (client)</td><td>immediate</td><td>Lanes and their items for the belt simulation, far lane icons, plain item positions.</td></tr>
+<tr><td>Inserters</td><td><code>ih</code>, <code>ie</code></td><td>immediate</td><td>Hand positions, or hand events (picked, dropped, status).</td></tr>
+<tr><td>Movers</td><td><code>mv</code>, <code>rb</code></td><td>immediate</td><td>Trains, cars, creatures; worker robots' legs with <code>rb</code>.</td></tr>
+<tr><td>UI requests and answers</td><td><code>open</code>, <code>take</code>, <code>put</code>, <code>move</code>, <code>pick</code>, <code>hinfo</code>, <code>cmd</code> (client) &rarr; <code>gui</code>, <code>pick</code>, <code>hinfo</code>, <code>cmdr</code></td><td>mixed</td><td>Clicks and questions from Factorio's windows, answered by the mod; answers echo the request id <code>q</code> or <code>id</code>.</td></tr>
+</table></div>
+
+<h2>How it stays in step with Factorio</h2>
+<h3>Session</h3>
+<ol>
+<li>The client sends <code>hello</code> every second (with <code>v</code>, <code>sid</code> and the features it wants: <code>z</code> delta-coded lists, <code>b</code> batching, <code>bs</code>, <code>ie</code>, <code>rb</code>, <code>bin</code>).</li>
+<li>The mod answers <code>welcome</code>, then the dictionaries, <code>ready</code>, <code>eprops</code> and the character's state, under a per-tick work budget (default 300 units a tick, <code>budget</code> command) so no server tick is slow.</li>
+<li>The client sends <code>sub</code> (the square of chunks round its camera) and <code>focus</code>; the mod streams chunk snapshots nearest first, then deltas and live state.</li>
+<li>No <code>hello</code> for 10 seconds: the mod drops the client.</li>
+</ol>
+<h3>Reliable messages</h3>
+<p>A reliable message gets the next <code>r</code> and is saved in a ring of 256 frames (<code>NACK_RING_SIZE</code> in <code>transport.lua</code>). When the client sees <code>r</code> jump, it sends <code>nack</code> naming 1 to 64 missing numbers and the mod resends exactly those frames. If a nack gets no answer in about 250 ms, or with <code>--nack=off</code>, the client falls back to <code>resync</code>. The mod also re-sends one subscribed chunk every 5 seconds to heal any missed change.</p>
+<h3>Immediate messages</h3>
+<p>No <code>r</code>. The next update replaces them. <code>tools/protocol.py</code> holds the two sets (<code>RELIABLE</code>, <code>IMMEDIATE</code>) and a doc check (<code>doc_problems</code>) that every message has a row in PROTOCOL.md marked <code>R</code> exactly when it is reliable.</p>
+
+<h2>Forms: JSON, binary, parts, positions</h2>
+<h3>JSON and binary</h3>
+<p>By default a datagram holds JSON lines. A client whose <code>hello</code> says <code>bin: N</code> gets <strong>binary frames</strong> instead (the welcome answers with <code>min(N, 5)</code>): the datagram starts with the byte <code>0xF3</code> and the wire version, then frames of <em>kind, flags, length</em>. Kind 0 is a JSON line (the fallback for messages without a packed form or ones holding floats), kind 1 is the datagram counter <code>dg</code>, kinds 16 to 23 are packed messages. Packing a number costs about 40 ns against 290 to 670 ns as JSON text (from PROTOCOL.md; not re-measured here). The client decodes them with <code>wire_decode.gd</code> and, with the native library, <code>WireDecodeNative</code> (switch <code>--native-decode=off</code> reads them in GDScript).</p>
+<div class="tablewrap"><table>
+<tr><th>Kind</th><th>Message</th><th>From wire version</th></tr>
+<tr><td>16</td><td><code>mv</code></td><td>1</td></tr>
+<tr><td>17</td><td><code>bs</code> (crossing hints <code>sx</code> appended from 5)</td><td>2</td></tr>
+<tr><td>18</td><td><code>bfar</code></td><td>2</td></tr>
+<tr><td>19</td><td><code>chunk</code> (tiles only)</td><td>3</td></tr>
+<tr><td>20</td><td><code>ents</code></td><td>3</td></tr>
+<tr><td>21</td><td><code>st</code></td><td>3</td></tr>
+<tr><td>22</td><td><code>ih</code></td><td>3</td></tr>
+<tr><td>23</td><td><code>rb</code></td><td>4</td></tr>
+</table></div>
+<h3>Datagram size, batching and parts</h3>
+<p>Factorio caps a datagram at 65,507 bytes and each send costs about 1 ms whatever its size, so with <code>b: 1</code> the bridge packs several messages into one datagram (up to 60,000 bytes) and flushes them at the end of the tick (<code>transport.end_tick</code>). A message too big for one datagram goes in <code>part</code>/<code>parts</code>: the client joins them (<code>parts_join.gd</code>) before anything uses them. A single message over the limit is not sent and the bridge logs its type once (this is why <code>eprops</code>, 84 KB with Space Age, is sent in parts of about 30 KB).</p>
+<h3>Positions in 1/256 tile</h3>
+<p>Every position on the wire is a whole number: <code>round(tiles x 256)</code>, the engine's own resolution. Factorio's <code>x</code> is east and <code>y</code> is south; Godot gets <code>(x, height, y)</code>. Try it:</p>
+<div class="fig">
+<div class="controls"><label>tile x <input type="number" id="tx" value="12.5" step="0.25"></label><label>tile y <input type="number" id="ty" value="-3.75" step="0.25"></label></div>
+<div class="stat" id="posout"></div>
+</div>
+
+<h2>The protocol version and the five places</h2>
+<p>The client says its <code>PROTOCOL</code> in every <code>hello</code> (<code>v</code>); the bridge says its own in <code>welcome</code>. Both are currently <code>1</code> (<code>M.PROTOCOL</code> in <code>mod/.../scripts/session.lua</code>, <code>const PROTOCOL</code> in <code>client/scripts/net/bridge.gd</code>). A mismatch does not stop anything: the client logs a warning naming the mod's version, and <code>/f3d-status</code> prints "the client speaks protocol X and this bridge Y: update the older one". So a bump means "an older side now reads messages wrongly": raise it only for an incompatible change, in both files together. Additive fields (older clients ignore what they do not know) need no bump.</p>
+<p>The binary side has its own number, the <strong>wire version</strong> (<code>WIRE_VERSION</code> = 5 in <code>transport.lua</code>, <code>wire_decode.gd</code> and <code>tools/protocol.py</code>): 1 <code>mv</code>; 2 adds <code>bs</code> and <code>bfar</code>; 3 adds <code>chunk</code>, <code>ents</code>, <code>st</code>, <code>ih</code>; 4 adds <code>rb</code>; 5 adds <code>bs</code>'s crossing hints. A client below a message's version still receives it as JSON in a kind-0 frame.</p>
+<div class="callout"><b>Change together:</b> <code>mod/factorio-3d-bridge/</code> (sender), <code>client/scripts/</code> (receiver), <code>tools/mock_server.py</code>, <code>tools/protocol.py</code> (validator) and <code>docs/PROTOCOL.md</code>. A change to one without the others fails <code>test_bridge</code>, <code>test_mock_server</code> or the doc check.</div>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Name</th><th>What</th></tr>
+<tr><td><code>--native-decode=off</code></td><td>binary frames unpacked in GDScript instead of <code>WireDecodeNative</code>.</td></tr>
+<tr><td><code>--udp-socket=native|godot</code></td><td>native socket with an 8 MB receive buffer (<code>--udp-rcvbuf</code>) or Godot's <code>PacketPeerUDP</code>.</td></tr>
+<tr><td><code>--nack=off</code></td><td>no nack; a gap goes straight to <code>resync</code>.</td></tr>
+<tr><td><code>--binary-messages=off</code></td><td>the client does not ask for binary frames.</td></tr>
+<tr><td><code>/f3d-perf nack_ring</code></td><td>the mod's retransmit ring.</td></tr>
+<tr><td>constants</td><td>UDP 34200 (mod), 34201 to 34208 (clients); datagram cap 65,507 bytes, batch 60,000; ring 256 frames; hello every 1 s, drop after 10 s; relay frame cap 1 MB. All from <code>docs/PROTOCOL.md</code> and <code>transport.lua</code>.</td></tr>
+<tr><td><code>f3d-detail-interval</code> / <code>f3d-mover-interval</code></td><td>the mod's map settings: defaults 6 ticks (belt, inserter, item updates) and 2 ticks (movers), from <code>settings.lua</code>.</td></tr>
+</table></div>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Most protocol work has been checked headless (mod tests with the fake API, the mock server) and on a headless real Factorio with <code>tools/live_check.py</code>; very recent additions are listed in <code>STATUS.md</code> as not yet seen in a window.</li>
+<li><code>docs/PROTOCOL.md</code> is long (about 1,450 lines); its heading still says "v1" because <code>PROTOCOL</code> has never been bumped.</li>
+<li>The "Rates and byte figures" on the card come from the doc; this page did not run a capture. <span class="tag">not verified live</span></li>
+<li>Belt full-view simulation (<code>bfar</code> field <code>fs</code>) is off by default and was tested with the mock and unit tests only (<code>STATUS.md</code>).</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>docs/PROTOCOL.md</code> - every message and field; "Mod &rarr; client" and "Client &rarr; mod" tables.</li>
+<li><code>mod/factorio-3d-bridge/scripts/transport.lua</code> - batching, binary packing, reliable outbox, retransmit ring.</li>
+<li><code>mod/factorio-3d-bridge/scripts/session.lua</code> - <code>PROTOCOL</code>, hello/welcome.</li>
+<li><code>client/scripts/net/bridge.gd</code>, <code>wire_decode.gd</code>, <code>message_decode.gd</code>, <code>parts_join.gd</code> - the receiving side.</li>
+<li><code>tools/protocol.py</code> - the validator, <code>RELIABLE</code>, <code>IMMEDIATE</code>, a Python binary encoder and decoder.</li>
+<li>See also the pages "The bridge and its messages", "Multiplayer and the relay", "Belt simulation" and "Testing and tools".</li>
+</ul>
+</main>
+<script>
+const DET="every f3d-detail-interval ticks (default 6)";
+const MSGS=[
+{f:"Handshake",n:"hello",dir:"client to mod",rel:"command",kind:"JSON",rate:"every second; a new sid starts a session",fields:"v, sid, w, z, dc, b, bs, ie, rb, bin ...",does:"The mod learns the client's protocol, which features it wants and its session; it answers welcome.",mod:"session.lua",cli:"net/bridge.gd (_send hello)",c:true},
+{f:"Handshake",n:"welcome",dir:"mod to client",rel:"reliable",kind:"JSON (kind 0)",rate:"once per session; again if the character is replaced",fields:"v, mod, surface, si, u, x, y, mp, sq ...",does:"The client compares v with its own PROTOCOL and warns on a mismatch; then the dictionaries follow.",mod:"session.lua",cli:"net/bridge.gd"},
+{f:"Handshake",n:"eprops",dir:"mod to client",rel:"reliable",kind:"JSON, in parts",rate:"once in the handshake",fields:"part, parts, l (underground reach, wire reach, supply area...)",does:"84 KB with Space Age, over the 65,507-byte datagram, so it comes in parts of about 30 KB that parts_join.gd joins.",mod:"ui_actions.lua send_eprops",cli:"net/parts_join.gd"},
+{f:"World",n:"sub",dir:"client to mod",rel:"command",kind:"JSON",rate:"when the wanted square changes",fields:"o [cx,cy], r (0-50 chunks), w rows of runs, h (kept chunks), f (view direction)",does:"The full set of chunks to stream; the mod sends them nearest first and only touches what came or went between two squares.",mod:"session.lua handlers.sub, world.lua",cli:"sent by world/world.gd",c:true},
+{f:"World",n:"chunk",dir:"mod to client",rel:"reliable",kind:"16-23: kind 19",ver:3,rate:"on subscription, then when a chunk changes (change count rv, n)",fields:"cx, cy, tiles (run-length, 1024 tiles), parts, rs, rv, n",does:"Tiles of a 32x32 chunk. If the client kept a copy that still matches (sub h), the answer is a small 'same'.",mod:"world.lua",cli:"main.gd / world/world.gd handle"},
+{f:"World",n:"ents",dir:"mod to client",rel:"reliable",kind:"kind 20",ver:3,rate:"with each chunk snapshot",fields:"cx, cy, part, parts, e (unit, proto, x, y, dir + extras)",does:"Replaces the chunk's entity records; later changes come as add, upd and del.",mod:"world.lua",cli:"main.gd / world/world.gd handle"},
+{f:"World",n:"st",dir:"mod to client",rel:"reliable",kind:"kind 21",ver:3,rate:"on change",fields:"l: [unit, state, ...]",does:"Machines that started or stopped working, signal colours, accumulators.",mod:"movers.lua, belt_items.lua",cli:"main.gd / world/world.gd"},
+{f:"Belts",n:"bs",dir:"mod to client",rel:"immediate",kind:"kind 17",ver:2,rate:DET,fields:"part, parts, p, w, fx, fy, fr, ld, lm, sl, ew, sh, pc, pu, dl, of, sx",does:"Lane meta and slices of the belt lanes for a client that simulates belts itself; the client's BeltSimNative corrects its own run with them. See the page Belt simulation.",mod:"belt_sim.lua",cli:"main.gd -> belt_items.handle (BeltSimNative)"},
+{f:"Belts",n:"bfar",dir:"mod to client",rel:"immediate",kind:"kind 18",ver:2,rate:"rounds while the client asks; a chunk only when its belts changed (far-static)",fields:"cx, cy, l [x, y, dir, lane item ids], c, h",does:"Far belts as icons of what each lane carries most, for chunks outside the simulated square.",mod:"belt_items.lua",cli:"main.gd -> belt_lanes.handle"},
+{f:"Belts",n:"bi",dir:"mod to client",rel:"immediate",kind:"JSON (delta-coded with z)",rate:DET,fields:"part, parts, l [unique id, item id, x, y ...], fx, fy, fr",does:"Items on belts as plain positions, for a client that does not ask for bs. The current client asks for bs (hello bs 1) and draws nothing from bi; belt_items.gd only notes an old bridge.",mod:"belt_items.lua",cli:"main.gd -> belt_items.handle"},
+{f:"Inserters",n:"ih",dir:"mod to client",rel:"immediate",kind:"kind 22",ver:3,rate:DET,fields:"part, parts, l [unit, hand x, hand y, item id]",does:"Hand positions of inserters in range; not sent to a client whose hello says ie 1.",mod:"inserters.lua",cli:"main.gd -> arms.handle"},
+{f:"Inserters",n:"ie",dir:"mod to client",rel:"immediate",kind:"JSON",rate:"events, when a hand picks, drops or changes status",fields:"part, parts, l [kind, unit, tick, a, b, c, hand x, hand y, belt]",does:"The client plays the swings from the events (9 whole numbers a record). See the page Inserters.",mod:"inserters.lua",cli:"main.gd -> arms.handle_events"},
+{f:"Movers",n:"mv",dir:"mod to client",rel:"immediate",kind:"kind 16",ver:1,rate:"every 2 ticks within the focus (f3d-mover-interval)",fields:"part, parts, p, l [unit, proto, x, y, orientation]",does:"Trains, cars and creatures; the client draws them a little behind so they glide over the gap.",mod:"movers.lua",cli:"main.gd -> movers.handle"},
+{f:"Movers",n:"rb",dir:"mod to client",rel:"immediate",kind:"kind 23",ver:4,rate:"heartbeat p ticks (robots.lua)",fields:"part, parts, p, sm, snap, u (stride 11), g",does:"Worker robots' start, target and state; the client flies them (hello rb 1). See Trains, vehicles and robots.",mod:"robots.lua",cli:"main.gd -> movers.handle_robots"},
+{f:"UI",n:"open",dir:"client to mod",rel:"command",kind:"JSON",rate:"on click",fields:"u, p, x, y, rv?, si?",does:"Opens an entity's machine screen if it is in reach (or covered, from the remote view).",mod:"screens.lua (handlers.open = screens.open)",cli:"ui/factorio/machine_screen.gd",c:true},
+{f:"UI",n:"gui",dir:"mod to client",rel:"immediate",kind:"JSON",rate:"every 30 ticks and right after a command",fields:"u, p, kind, inv, slots, status, recipe, pr ...",does:"The open machine screen's contents, so the window can update.",mod:"screens.lua",cli:"ui/factorio/machine_screen.gd"},
+{f:"UI",n:"hinfo",dir:"mod to client",rel:"immediate",kind:"JSON",rate:"answers a client hinfo request, queued under the work budget",fields:"q, u, eff, m, b ...",does:"What Factorio's entity info panel shows for the hovered entity; q echoes the request.",mod:"requests.lua (handlers.hinfo)",cli:"ui/factorio/ui_model.gd"},
+{f:"Reliability",n:"nack",dir:"client to mod",rel:"command",kind:"JSON",rate:"when r jumps ahead",fields:"r [1-64 missing numbers], c?",does:"The mod resends exactly those frames from its 256-frame ring.",mod:"session.lua handlers.nack; ring in transport.lua",cli:"net/bridge.gd",c:true}
+];
+const $=id=>document.getElementById(id);
+let cur=0,step=-1,timer=null;
+function stagesFor(m){
+ const cmd=!!m.c;
+ const a=cmd?["Client builds it","Datagram to 127.0.0.1:34200","Mod reads it","Mod acts","Answer, if any"]:
+  ["Lua builds it ("+m.mod+")","transport.lua: "+(m.rel==="reliable"?"outbox, gets r, saved in the ring":"no r, batched this tick"),"Datagram, up to 60,000 bytes, UDP","Client decodes ("+(String(m.kind).indexOf("kind")>=0?"binary frame, WireDecodeNative":"JSON line")+")","Used: "+m.cli];
+ return a;
+}
+function render(){
+ const m=MSGS[cur];
+ const verTxt=m.ver?(" (wire version "+m.ver+"+; older clients get it as JSON)"):"";
+ $("card").innerHTML="<dl><dt>Message</dt><dd><code>"+m.n+"</code> &mdash; "+m.dir+", "+m.rel+"</dd><dt>Form</dt><dd>"+m.kind+verTxt+"</dd><dt>Rate</dt><dd>"+m.rate+"</dd><dt>Fields</dt><dd><code>"+m.fields+"</code></dd><dt>Use</dt><dd>"+m.does+"</dd></dl>";
+ const st=stagesFor(m);
+ $("stages").innerHTML=st.map((s,i)=>"<div class='stage"+(i===step?" on":(step>=0&&i>step?" dim":""))+"'><b>"+(i+1)+"</b>"+s+"</div>").join("");
+ let note="";
+ if(step>=2&&$("lose").checked&&!m.c){
+  note=m.rel==="reliable"?"Lost: the client sees r jump, sends nack with the missing number; the mod resends the same frame from its ring (about 250 ms with no answer: resync).":"Lost: nothing is resent. The next update replaces it ("+m.rate+").";
+ } else if(step>=0&&m.c) note="Commands are sent again where it matters (walk every ~150 ms while held); the mod replies with the messages above.";
+ else if(step<0) note="Press Step to follow the message.";
+ else note="Step "+(step+1)+" of "+st.length+".";
+ $("note").textContent=note;
+}
+function buildChips(){
+ let h="",last="";
+ MSGS.forEach((m,i)=>{
+  if(m.f!==last){h+=(last?"</div>":"")+"<div class='fam'>"+m.f+"</div><div class='chips'>";last=m.f;}
+  h+="<button data-i='"+i+"' aria-pressed='"+(i===cur)+"'>"+m.n+"</button>";
+ });
+ $("chips").innerHTML=h+"</div>";
+ $("chips").onclick=e=>{const b=e.target.closest("button");if(!b)return;cur=+b.dataset.i;step=-1;stop();buildChips();render();};
+}
+function stop(){if(timer){clearInterval(timer);timer=null;$("bPlay").textContent="Play";}}
+function advance(){const n=stagesFor(MSGS[cur]).length;step=step+1;if(step>=n){step=0;}render();}
+$("bStep").onclick=()=>{stop();advance();};
+$("bReset").onclick=()=>{stop();step=-1;render();};
+$("bPlay").onclick=()=>{if(timer){stop();return;}$("bPlay").textContent="Pause";timer=setInterval(advance,900);};
+$("lose").onchange=render;
+function pos(){
+ const x=parseFloat($("tx").value),y=parseFloat($("ty").value);
+ if(isNaN(x)||isNaN(y)){$("posout").textContent="";return;}
+ const wx=Math.round(x*256),wy=Math.round(y*256);
+ $("posout").textContent="wire: x="+wx+", y="+wy+"   Godot: ("+x+", height, "+y+")   one step of the wire is "+(1/256).toFixed(5)+" tile";
+}
+$("tx").oninput=pos;$("ty").oninput=pos;
+buildChips();render();pos();
+</script>
+</body></html>

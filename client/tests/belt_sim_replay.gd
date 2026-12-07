@@ -7,6 +7,7 @@ extends SceneTree
 ##   godot --headless --path client -s res://tests/belt_sim_replay.gd -- [rec.json] [--ticks=N] [--bench]
 ##       [--gd | --native] [--split-wake=off|old] [--game-crossings=N] [--game-inputs] [--split-hints=N|off]
 ##       [--split-reconcile=off] [--read-probe] [--max-off=N] [--min-off=N]
+##       [--late-reads=D [--late-every=P] [--late-where=side|split|both|splitin|splitlead] [--walk-age=off]] [--split-reset]
 ##
 ## Exits 1 when an item is anywhere else than where the game has it on the default fixture
 ## (tests/data/belt_sim_small.json: Zenith Test -272,-23 to -266,-18, 300 ticks: straight belts,
@@ -25,9 +26,20 @@ extends SceneTree
 ## --min-off=N exit 1 when the item-ticks not where the game has them are past those bounds (the wait fixture,
 ## tests/data/belt_sim_split_wait.json: the R&D's lab1.lua, its turbo block k = -1, ticks from 299: one splitter
 ## whose first cycle holds an item a tick where the second, the same to the eye, doesn't).
+## --late-reads=D: every P ticks (--late-every, 6) the lanes at the side-loads and in front of the splitters (--late-where:
+## the lanes that side-load and those side-loaded onto; the splitters' input lanes and the lanes leading into them) are
+## read from the recording, those that changed since they were last sent, and given to the simulation D ticks later
+## (load_lane with the tick the read was made, as a late `sl`), with the client's read switches as belt_items.gd sets
+## them. --walk-age=off: with --belt-sim-walk, a late read still aged as one block (BeltSim.walk_age).
+## --split-reset (with --belt-sim-split-state=on): the splitters start in the state the game gives one just built
+## (BeltSim.split_reset), their first turns not taken from the recording: for one that starts as they are built.
+## The summary's "crossings" line: items the game put onto a splitter's output, how many the simulation put onto the
+## same output, and on the same tick; with split_state, how many of the others were at a side marked unpredicted
+## (BeltSim.split_unpredicted) and how many of all were.
 
 const BeltSim := preload("res://scripts/world/belt_sim.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const BeltItems := preload("res://scripts/world/belt_items.gd")
 const DEFAULT := "res://tests/data/belt_sim_small.json"
 const KEY_OFF := 8 * 100000000
 const UID_OFF := 1 << 34
@@ -152,6 +164,10 @@ func _initialize() -> void:
 	var min_off := -1  # --min-off=N
 	var dump: FileAccess = null
 	var which := ""
+	var split_reset := false  # --split-reset
+	var late := -1  # --late-reads=D
+	var late_every := 6  # --late-every=P
+	var late_where := "both"  # --late-where=side|split|both
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--ticks="):
 			max_ticks = int(a.substr(8))
@@ -181,6 +197,16 @@ func _initialize() -> void:
 			max_off = int(a.substr(10))
 		elif a.begins_with("--min-off="):
 			min_off = int(a.substr(10))
+		elif a.begins_with("--late-reads="):
+			late = int(a.substr(13))
+		elif a.begins_with("--late-every="):
+			late_every = maxi(1, int(a.substr(13)))
+		elif a.begins_with("--late-where="):
+			late_where = a.substr(13)
+		elif a == "--walk-age=off":
+			BeltSim.walk_age = false
+		elif a == "--split-reset":
+			split_reset = true
 		elif a.begins_with("--dump="):
 			dump = FileAccess.open(a.substr(7), FileAccess.WRITE)
 		elif not a.begins_with("--"):
@@ -207,6 +233,15 @@ func _initialize() -> void:
 	sim.set("split_wake_r4", split_r4)
 	sim.set("split_hints", hints_x > 0)
 	sim.set("split_reconcile", reconcile)
+	sim.set("split_reset", split_reset)
+	if not (sim is BeltSim):
+		# (--native) The walk's switches are belt_sim.gd statics; the C++ twin takes them as properties.
+		sim.set("gap_walk", BeltSim.gap_walk)
+		sim.set("side_rule", BeltSim.side_rule)
+		sim.set("side_limit", BeltSim.side_limit)
+		sim.set("split_state", BeltSim.split_state)
+		sim.set("walk_age", BeltSim.walk_age)
+		sim.set("walk_fix", BeltSim.walk_fix)
 	if game_x > 0 and read_probe and sim.get("probe_reads") != null:
 		sim.set("probe_reads", true)
 	sim.emit_changes = bench
@@ -243,6 +278,52 @@ func _initialize() -> void:
 				Vector2i(int(mid[0]), int(mid[1])) + sh, Vector2i(int(en[0]), int(en[1])) + sh, extra,
 				next_key + c * KEY_OFF if next_key != 0 else 0)
 	var n_ticks := mini(ticks.size(), max_ticks)
+	var late_keys := {}  # (--late-reads) recording lane index -> true
+	var late_queue: Array = []  # [deliver tick, key, read tick, items]
+	var late_sent := {}
+	var n_late := 0
+	if late >= 0:
+		# (The client's read switches, as belt_items.gd sets them on its simulation.)
+		sim.head_move = BeltItems.State.head_move
+		sim.read_bound = BeltItems.Job.read_apply
+		sim.read_conserve = BeltItems.Job.read_conserve
+		sim.read_forward = BeltItems.Job.read_forward
+		sim.shift_keep = BeltItems.Job.shift_keep
+		sim.read_skip_same = BeltItems.Job.read_skip_same
+		sim.take_first = BeltItems.Job.take_first
+		sim.set("take_line", BeltItems.Job.take_line)
+		sim.set("take_edge", BeltItems.Job.take_edge)
+		sim.set("rescue_seen", BeltItems.Job.rescue_seen)
+		sim.set("read_age", BeltItems.Job.read_age)
+		# (Which lanes: asked of belt_sim.gd, whichever twin is replayed.)
+		var topo := BeltSim.new()
+		topo.set("next_named", false)
+		for j in metas.size():
+			var m: Array = metas[j]
+			var e: Array = m[7]
+			var mid: Array = m[8]
+			var en: Array = m[9]
+			var nk := 0
+			if str(m[2]) == "underground-belt" and str(m[3]) == "input" and int(m[5]) <= 2:
+				nk = keys[j + 1] + 2
+			topo.set_lane(keys[j + 1], kinds[j + 1], int(m[6]), int(m[10]), Vector2i(int(e[0]), int(e[1])),
+				Vector2i(int(mid[0]), int(mid[1])), Vector2i(int(en[0]), int(en[1])), 0, nk)
+		var sets: Dictionary = topo.debug_read_sets()
+		var want := {}
+		if late_where != "split":
+			for k in (sets["side"] as PackedInt64Array):
+				want[k] = true
+		if late_where == "splitin" or late_where == "splitlead":
+			want = {}
+			for k in (sets[late_where] as PackedInt64Array):
+				want[k] = true
+		elif late_where != "side":
+			for k in (sets["split"] as PackedInt64Array):
+				want[k] = true
+		for j in range(1, metas.size() + 1):
+			if want.has(keys[j]):
+				late_keys[j] = true
+		print("late reads: %d lanes (%s), %d ticks late, every %d" % [late_keys.size(), late_where, late, late_every])
 	var sides := split_sides(metas)  # (--split-hints)
 	var hint_sig := {}  # unit * 2 + side -> the outputs' last look (side_hints)
 	var n_hints := 0
@@ -282,6 +363,14 @@ func _initialize() -> void:
 	var bus_sim := 0
 	var lost := 0
 	var prev_game := {}
+	var kind_by_key := {}
+	for j in range(1, metas.size() + 1):
+		kind_by_key[keys[j]] = kinds[j]
+	var gx := {}  # "uid:unit" -> [tick, output lane key] the game's crossings
+	var sx := {}  # the simulation's
+	var xflag := {}  # "uid:unit" -> split_unpredicted's bits at either
+	var prev_simk := {}
+	var can_flag: bool = BeltSim.split_state and sim.has_method("split_unpredicted_lane")
 	for t in range(n_ticks - 1):
 		var row: Array = ticks[t + 1]
 		var game := {}  # uid -> [key, pos, kind, item, stack]
@@ -338,6 +427,28 @@ func _initialize() -> void:
 							var q: int = e[1]
 							sorted.append_array(arr.slice(q * 4, q * 4 + 4))
 						sim.load_lane(key, int(rrow[0]), sorted)
+		if late >= 0:
+			if t % late_every == 0:
+				# The lanes as the game has them at this tick, those that changed since they were last sent.
+				var by := {}
+				for i in range(1, row.size(), 5):
+					if late_keys.has(int(row[i])):
+						var l: Array = by.get(int(row[i]), [])
+						l.append([int(row[i + 2]), int(row[i + 1]), int(row[i + 4]), int(row[i + 3])])
+						by[int(row[i])] = l
+				for j: int in late_keys:
+					var l: Array = by.get(j, [])
+					l.sort()
+					var arr := PackedInt64Array()
+					for e: Array in l:
+						arr.append_array([e[1], e[2], e[0], e[3]])
+					if late_sent.get(j, PackedInt64Array()) != arr:
+						late_sent[j] = arr
+						late_queue.append([int(row[0]) + late, keys[j], int(row[0]), arr])
+			while not late_queue.is_empty() and int(late_queue[0][0]) <= int(row[0]):
+				var q: Array = late_queue.pop_front()
+				sim.load_lane(q[1], q[2], q[3])
+				n_late += 1
 		var c0 := Time.get_ticks_usec()
 		sim.step_to(int(row[0]))
 		var c1 := Time.get_ticks_usec() - c0
@@ -353,6 +464,30 @@ func _initialize() -> void:
 		var where := {}
 		for i in su.size():
 			where[su[i]] = i
+		if tile == 1:
+			# Crossings: an item on a splitter's output that was not on one of that splitter's the tick before.
+			var simk := {}
+			for i in su.size():
+				simk[su[i]] = sk[i]
+				if t > 0 and int(kind_by_key.get(sk[i], 0)) == 6:
+					var pk: int = prev_simk.get(su[i], 0)
+					if not (int(kind_by_key.get(pk, 0)) == 6 and pk / 8 == sk[i] / 8):
+						var xk := "%d:%d" % [su[i], sk[i] / 8]
+						if not sx.has(xk):
+							sx[xk] = [int(row[0]), sk[i]]
+							if can_flag:
+								xflag[xk] = int(xflag.get(xk, 0)) | maxi(0, int(sim.split_unpredicted_lane(sk[i])))
+			prev_simk = simk
+			for u in game:
+				var gg: Array = game[u]
+				if t > 0 and int(gg[2]) == 6:
+					var pg: Variant = prev_game.get(u)
+					if pg == null or not (int(pg[2]) == 6 and int(pg[0]) / 8 == int(gg[0]) / 8):
+						var xk2 := "%d:%d" % [u, int(gg[0]) / 8]
+						if not gx.has(xk2):
+							gx[xk2] = [int(row[0]), int(gg[0])]
+							if can_flag:
+								xflag[xk2] = int(xflag.get(xk2, 0)) | maxi(0, int(sim.split_unpredicted_lane(int(gg[0]))))
 		if dump != null:
 			var lines := PackedStringArray()
 			for i in su.size():
@@ -421,6 +556,39 @@ func _initialize() -> void:
 			"on" if reconcile else "off", int(sim.get("n_reconciled") if sim.get("n_reconciled") != null else -1)])
 	if game_x > 0 and sim.get("probe_reads") == true:
 		print("  read probe, items reads took off: %s" % [sim.gone_probe])
+	if late >= 0:
+		print("  late reads: %d given, %d ticks late" % [n_late, late])
+	if not gx.is_empty():
+		var same_out := 0
+		var same_tick := 0
+		var wrong_flagged := 0
+		var all_flagged := 0
+		for xk: String in gx:
+			var fl := int(xflag.get(xk, 0)) & 7
+			if fl != 0:
+				all_flagged += 1
+			var ok := false
+			if sx.has(xk) and int(sx[xk][1]) == int(gx[xk][1]):
+				same_out += 1
+				if int(sx[xk][0]) == int(gx[xk][0]):
+					same_tick += 1
+					ok = true
+			if not ok and fl != 0:
+				wrong_flagged += 1
+		print("crossings: %d in the game; same output %d, same output and tick %d (%.3f%%), otherwise %d" % [gx.size(),
+			same_out, same_tick, 100.0 * same_tick / gx.size(), gx.size() - same_tick])
+		if can_flag:
+			var cnt: Dictionary = sim.split_unpredicted_counts()
+			var by := [0, 0, 0]
+			var ev := [0, 0, 0]
+			for hk: int in cnt:
+				for r in 3:
+					if int(cnt[hk][r]) > 0:
+						by[r] += 1
+						ev[r] += int(cnt[hk][r])
+			print("unpredicted: of the %d crossings otherwise, %d at a side marked then; %d of all crossings at a marked side (%.2f%%); sides ever marked %d of %d: priority output full %d (%d events), waited %d (%d), onto an empty line %d (%d); hints taught %d, changed a turn %d" % [
+				gx.size() - same_tick, wrong_flagged, all_flagged, 100.0 * all_flagged / gx.size(), cnt.size(), sides.size(),
+				by[0], ev[0], by[1], ev[1], by[2], ev[2], int(sim.get("n_taught")), int(sim.get("n_taught_changed"))])
 	if hints_x > 0:
 		print("  crossing hints every %d ticks: %d queued; held %d, steered %d" % [hints_x, n_hints,
 			int(sim.get("n_hint_held") if sim.get("n_hint_held") != null else -1),

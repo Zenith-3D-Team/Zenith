@@ -6,7 +6,7 @@ extends RefCounted
 const Switches := preload("res://scripts/switches.gd")
 
 const CACHE_DIR := "user://pedia-cache"
-const VERSION := 1
+const VERSION := 2  # 2: entity pages' `hres` (recipe-tooltip)
 const KEEP := 12
 const SAVE_DELAY_MSEC := 3000
 ## Matches mod/factorio-3d-bridge/scripts/pedia.lua FORCE_PAGES: depends on force research state.

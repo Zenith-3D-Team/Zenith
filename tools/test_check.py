@@ -110,8 +110,8 @@ def main() -> int:
 
     # 3. Repaired tests moved out of MANUAL into --all godot, and AREAS plan() mappings.
     verify(
-        manual_keys == {"udp_burst_test.gd", "inserter_events_test.gd"},
-        f"MANUAL holds only udp_burst_test.gd and inserter_events_test.gd (got {sorted(manual_keys)})",
+        manual_keys == {"udp_burst_test.gd", "inserter_events_test.gd", "tools/test_profile.py"},
+        f"MANUAL holds only udp_burst_test.gd, inserter_events_test.gd and the helper tools/test_profile.py (got {sorted(manual_keys)})",
     )
     verify(
         {"char_lod_zoom_test", "cliff_fit_test", "profiler_overlay_test"} <= godot_targets,
@@ -127,6 +127,8 @@ def main() -> int:
     verify("ui_test planners" in planned(["client/scripts/ui/factorio/planner_ui.gd"]), "planner_ui.gd -> ui_test planners")
     verify("ui_test circuits" in planned(["client/scripts/ui/factorio/circuit_panel.gd"]), "circuit_panel.gd -> ui_test circuits")
     verify("ui_test ui" in planned(["client/scripts/ui/factorio/crafting_panel.gd"]), "crafting_panel.gd -> ui_test ui")
+    verify("inventory_first_open_test" in planned(["client/scripts/ui/factorio/crafting_panel.gd"]),
+           "crafting_panel.gd -> inventory_first_open_test too (with_area)")
     verify("ui_test ui" in planned(["client/scripts/ui/hud.gd"]), "hud.gd -> ui_test ui")
     verify("ui_test backdrop" in planned(["client/scripts/menu/menu_background.gd"]), "menu_background.gd -> ui_test backdrop")
     verify("ui_test menu" in planned(["client/scripts/menu/front_end.gd"]), "front_end.gd -> ui_test menu")

@@ -23,6 +23,7 @@ local world = require("scripts.world")
 local puppet = require("scripts.puppet")
 local platforms = require("scripts.platforms")
 local modules = require("scripts.modules")
+local interrupts = require("scripts.interrupts")
 
 local M = {}
 
@@ -296,7 +297,7 @@ function M.write_section(secs, cmd)
   local i = math.floor(tonumber(cmd.i) or 0)
   if cmd.del == 1 then
     if not secs.remove_section(i) then
-      puppet.message("That section can't be removed")
+      puppet.refuse_any("That section can't be removed")
     end
     return
   end
@@ -308,17 +309,17 @@ function M.write_section(secs, cmd)
       sec = secs.add_section()
     end
     if not sec then
-      return puppet.message("No more sections fit")
+      return puppet.refuse_any("No more sections fit")
     end
   else
     sec = secs.get_section(i)
     if not sec then
-      return puppet.message("No such section")
+      return puppet.refuse_any("No such section")
     end
   end
   local ok_man, is_man = pcall(function() return sec.is_manual end)
   if ok_man and is_man == false then
-    puppet.message("That section is read-only")
+    puppet.refuse_any("That section is read-only")
     return
   end
   local ok_edit, edit_err = pcall(function()
@@ -345,7 +346,7 @@ function M.write_section(secs, cmd)
     end
   end)
   if not ok_edit then
-    puppet.message("Can't edit section: " .. tostring(edit_err))
+    puppet.refuse_any("Can't edit section: " .. tostring(edit_err))
   end
 end
 
@@ -443,6 +444,8 @@ local function hub_info(e)
   info.sec = M.sections_of(e)
   info.prov = bit(try(function() return e.providing_to_other_platforms end))
   info.dest = destinations(e.force)
+  -- The force's platform interrupts by name, for "+ Add interrupt" (interrupts.lua).
+  info.ints = try(interrupts.names, e.force, "platform")
   return info
 end
 
@@ -472,7 +475,7 @@ end
 function M.set_schedule(e, cmd)
   local p = platforms.of_surface(e.surface)
   if type(cmd.records) ~= "table" then
-    return puppet.message("That isn't a schedule")
+    return puppet.refuse_any("That isn't a schedule")
   end
   local records = {}
   for _, rec in ipairs(cmd.records) do
@@ -490,7 +493,7 @@ end
 
 function M.set_interrupts(e, cmd)
   if type(cmd.interrupts) ~= "table" then
-    return puppet.message("Those aren't interrupts")
+    return puppet.refuse_any("Those aren't interrupts")
   end
   local list = {}
   for _, int in ipairs(cmd.interrupts) do
@@ -503,7 +506,17 @@ function M.set_interrupts(e, cmd)
         targets = targets, inside_interrupt = int.inside_interrupt == true or int.inside_interrupt == 1 }
     end
   end
-  platforms.of_surface(e.surface).get_schedule().set_interrupts(list)
+  -- The force's, as a train's (interrupts.lua): one it has already is added as it is, a change
+  -- is made for every platform that has it.
+  interrupts.set(platforms.of_surface(e.surface).get_schedule(), e.force, "platform", list)
+end
+
+-- {u, old, new}: Factorio's "Edit interrupt name", for every platform of the force that has it.
+function M.rename_interrupt(e, cmd)
+  local refused = interrupts.rename(platforms.of_surface(e.surface).get_schedule(), e.force, "platform", cmd.old, cmd.new)
+  if refused then
+    puppet.refuse_any(refused)
+  end
 end
 
 -- {u, prov?: 0/1, pa?: 0/1}: provide to other platforms; pause the platform.
@@ -573,11 +586,11 @@ function M.launch(e, cmd)
     end
   end
   if not target then
-    return puppet.message("No such platform")
+    return puppet.refuse_any("No such platform")
   end
   local loc = target.space_location
   if not (loc and loc.name == platforms.planet_of(e.surface)) then
-    return puppet.message("That platform isn't in orbit here")
+    return puppet.refuse_any("That platform isn't in orbit here")
   end
   -- A platform still waiting for its starter pack gets it from any rocket that carries one: the
   -- game launches that by itself (seen in 2.1.23).
@@ -590,10 +603,10 @@ function M.launch(e, cmd)
   -- launch_rocket(destination?, character?) takes its arguments in order (2.1.23).
   local ok, launched = pcall(function() return e.launch_rocket(dest) end)
   if not ok then
-    return puppet.message("Can't launch: " .. tostring(launched))
+    return puppet.refuse_any("Can't launch: " .. tostring(launched))
   end
   if not launched then
-    puppet.message("The rocket isn't ready")
+    puppet.refuse_any("The rocket isn't ready")
   end
 end
 
@@ -608,13 +621,13 @@ function M.ride(e, cmd)
     return
   end
   if puppet.pod(c) or puppet.hub(c) then
-    return puppet.message("You're already on your way")
+    return puppet.refuse_any("You're already on your way")
   end
   if puppet.vehicle(c) then
-    return puppet.message("Get out of the vehicle first")
+    return puppet.refuse_any("Get out of the vehicle first")
   end
   if not c.can_reach_entity(e) then
-    return puppet.message("The rocket silo is out of reach")
+    return puppet.refuse("The rocket silo is out of reach")
   end
   local target
   for _, p in pairs(try(function() return e.force.platforms end) or {}) do
@@ -623,23 +636,23 @@ function M.ride(e, cmd)
     end
   end
   if not target then
-    return puppet.message("No such platform")
+    return puppet.refuse_any("No such platform")
   end
   local loc = target.space_location
   if not (loc and loc.name == platforms.planet_of(e.surface)) then
-    return puppet.message("That platform isn't in orbit here")
+    return puppet.refuse_any("That platform isn't in orbit here")
   end
   if not (target.hub and target.hub.valid) then
-    return puppet.message("That platform has no hub yet: send it its starter pack first")
+    return puppet.refuse_any("That platform has no hub yet: send it its starter pack first")
   end
   local ok, launched = pcall(function()
     return e.launch_rocket({ type = defines.cargo_destination.station, station = target.hub }, c)
   end)
   if not ok then
-    return puppet.message("Can't launch: " .. tostring(launched))
+    return puppet.refuse_any("Can't launch: " .. tostring(launched))
   end
   if not launched or not puppet.pod(c) then
-    return puppet.message("The rocket isn't ready")
+    return puppet.refuse_any("The rocket isn't ready")
   end
   storage.f3d.trip = { up = true }
 end
@@ -820,11 +833,11 @@ function M.new_platform(cmd)
     end
   end
   if not pack then
-    return puppet.message("You need a space platform starter pack")
+    return puppet.refuse_any("You need a space platform starter pack")
   end
   local planet = type(cmd.planet) == "string" and cmd.planet ~= "" and cmd.planet or platforms.planet_of(c.surface)
   if not (planet and game.planets[planet]) then
-    return puppet.message("Platforms are made over a planet")
+    return puppet.refuse_any("Platforms are made over a planet")
   end
   local spec = { planet = planet, starter_pack = pack }
   if quality_ok(cmd.q) then
@@ -832,7 +845,7 @@ function M.new_platform(cmd)
   end
   local ok, p = pcall(function() return c.force.create_space_platform(spec) end)
   if not (ok and p) then
-    return puppet.message("Can't make a platform there: " .. tostring(p))
+    return puppet.refuse_any("Can't make a platform there: " .. tostring(p))
   end
   puppet.message("New platform " .. p.name .. " over " .. planet .. ": launch its starter pack from a rocket silo")
   platforms.send()

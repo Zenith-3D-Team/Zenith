@@ -19,6 +19,7 @@ extends Node3D
 ## them off too, so model screenshots stay clean. `--sky=<planet>[@<daytime 0..1>]` shows another
 ## planet's sky (and holds the time of day), for screenshots against the mock.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const SKY_SHADER := preload("res://shaders/planet_sky.gdshader")
 const SHADOW_SHADER := preload("res://shaders/cloud_shadows.gdshader")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
@@ -147,9 +148,11 @@ const LIGHT_FLOOR := 14.0
 ## quarters behind what the default view looks at, for the most relief.
 const YAW_NOON := -30.0
 ## On a space platform there is no air to light the shade: the ambient light is this much of the
-## planet's by day and turns a cold neutral, while the sun keeps its direction and strength (Factorio
-## lights a platform as by day). Space itself is near black (space_sky.gdshader), as Factorio's.
+## planet's by day (0.65, the owner's choice; `--space-ambient=<0-4>`, or the lighting debug menu's
+## "Space ambient" slider live; try 1.25) and turns a cold neutral, while the sun keeps its direction and
+## strength (Factorio lights a platform as by day). Space itself is near black (space_sky.gdshader), as Factorio's.
 const SPACE_AMBIENT := 0.65
+const SPACE_AMBIENT_OLD := 0.65
 const SPACE_AMBIENT_COLOR := Color(0.7, 0.74, 0.84)
 const SPACE_BACKGROUND := Color(0.004, 0.004, 0.009)
 const LOW_SUN_ENERGY := 2.1
@@ -169,6 +172,7 @@ const LIGHTNING_GAP := Vector2(3.0, 12.0)
 ## the shadows' crawl (shadows-bp.md: a step that doesn't pop is as frequent as smooth). The sky's
 ## sun, `state` and the passes stay smooth.
 static var sun_step := _sun_step_arg()
+static var space_ambient := _space_ambient_arg()
 static var _shape_tex: Texture2D
 static var _detail_tex: Texture2D
 static var _loading := false
@@ -231,6 +235,23 @@ static func _sun_step_arg() -> float:
 		if arg.begins_with("--sun-step="):
 			return maxf(float(arg.get_slice("=", 1)), 0.0)
 	return 0.0
+
+
+## `--space-ambient=old` (0.65) or `<0-4>` among `args`; SPACE_AMBIENT (0.65) without one.
+static func space_ambient_arg(args: PackedStringArray) -> float:
+	var out := SPACE_AMBIENT
+	for arg in args:
+		if arg.begins_with("--space-ambient="):
+			var v := arg.get_slice("=", 1)
+			if v == "old":
+				out = SPACE_AMBIENT_OLD
+			elif v.is_valid_float():
+				out = clampf(v.to_float(), 0.0, 4.0)
+	return out
+
+
+static func _space_ambient_arg() -> float:
+	return space_ambient_arg(Switches.args())
 
 
 ## The light's rotation (degrees) with a step: `held` (null: none yet) until `want` points more than
@@ -479,14 +500,14 @@ func apply(env: Environment, sun: DirectionalLight3D, daytime: float, night: flo
 				sun_side = sun_side.lerp(wx["sky_horizon_tint"], sky_amt * 0.85)
 	env.background_color = horizon
 	if space:
-		env.ambient_light_energy *= SPACE_AMBIENT
+		env.ambient_light_energy *= space_ambient
 		env.ambient_light_color = env.ambient_light_color.lerp(SPACE_AMBIENT_COLOR, 0.6)
 		env.background_color = SPACE_BACKGROUND
 	var wx_flash := float(wx.get("flash", 0.0)) if wx_on else 0.0
 	var eff_flash := _update_lightning(env, delta, night, wx_flash)
-	if not _loaded.is_empty():
-		_take_loaded()
+	_take_loaded()
 	var to_sun := sun.global_transform.basis.z.normalized()
+	RenderingServer.global_shader_parameter_set(&"f3d_exp_sun_dir", to_sun)  # brick-depth experiment
 	if sun_step > 0.0:
 		# The light alone steps; to_sun above (the sky, state, the passes) stays smooth.
 		_held_sun = stepped_sun(_held_sun, sun.rotation_degrees, sun_step)
@@ -646,7 +667,7 @@ func _load_noise() -> void:
 			var shape_path := data.path_join("core/graphics/clouds-noise.png")
 			var detail_path := data.path_join("core/graphics/clouds-detail-noise.png")
 			if FileAccess.file_exists(shape_path) and FileAccess.file_exists(detail_path):
-				WorkerThreadPool.add_task(_load_images.bind(shape_path, detail_path), false, "cloud noise")
+				RtMarks.add_task(_load_images.bind(shape_path, detail_path), false, "cloud noise")
 	_set_noise()
 
 
@@ -671,9 +692,11 @@ static func _load_images(shape_path: String, detail_path: String) -> void:
 
 
 func _take_loaded() -> void:
-	_loaded_lock.lock()
-	var images := _loaded
-	_loaded = []
+	if not _loaded_lock.try_lock():
+		return
+	var images: Array = _loaded
+	if not images.is_empty():
+		_loaded = []
 	_loaded_lock.unlock()
 	if images.size() == 2:
 		_shape_tex = ImageTexture.create_from_image(images[0])

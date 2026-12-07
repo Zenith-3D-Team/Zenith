@@ -48,10 +48,29 @@ local function state()
   return b
 end
 
+-- (mp_budget_split) With several clients the units the served client may use this tick: its share of one budget
+-- for all (s.mp_share, mp.lua), never over its own limit (the client's `budget`, which Hold 60 UPS sets).
+local function eff(b)
+  local s = storage.f3d
+  local share = s and s.mp_share
+  local lim = b.limit
+  -- (A client still in its handshake keeps its whole budget: a join isn't made slower by the others.)
+  if s and s.hs_stage == nil then
+    if share and perf.on("mp_budget_split") then
+      lim = math.min(lim, math.max(M.FLOOR, share))
+    end
+    if s.gov_budget then
+      lim = math.min(lim, s.gov_budget)  -- (the bridge governor's step, gov.lua; read only, no require)
+    end
+  end
+  return lim
+end
+
 -- Called before the client's modules run each tick.
 function M.begin()
   local b = state()
   b.used, b.load = 0, 0
+  b.charged = {}
   for k in pairs(b.jobs) do
     b.jobs[k] = 0
   end
@@ -59,17 +78,22 @@ end
 
 -- The budget, units a tick.
 function M.limit()
-  return state().limit
+  return eff(state())
 end
 
 -- Units left this tick. With `job` and `share` (0-1), also no more than that share of the budget
 -- for this job, so one long queue can't starve the others. With `floor_units` and `near_rate` on,
--- evaluates limit/share against `math.max(b.limit, floor_units)` while `b.used` stays unchanged.
+-- evaluates limit/share against `math.max(b.limit, floor_units)` while `b.used` stays unchanged,
+-- unless `near_rate_yield` triggers (`rate >= 3` or `b.limit <= 100`).
 function M.left(job, share, floor_units)
   local b = state()
-  local limit = b.limit
+  local limit = eff(b)
   if type(floor_units) == "number" and floor_units > 0 and perf.on("near_rate") then
-    limit = math.max(limit, floor_units)
+    local yield = perf.on("near_rate_yield")
+        and ((math.max(storage.f3d and storage.f3d.rate or 0, storage.f3d and storage.f3d.gov_belts or 0) >= 3) or b.limit <= 100)
+    if not yield then
+      limit = math.max(limit, floor_units)
+    end
   end
   local free = limit - b.used
   if job and share then
@@ -100,7 +124,7 @@ end
 
 -- How big one slice of a job may be: half the budget, so a tick fits about two, at least `least`.
 function M.slice(least)
-  return math.max(least or 25, math.floor(state().limit / 2))
+  return math.max(least or 25, math.floor(eff(state()) / 2))
 end
 
 -- The periodic jobs (rate.lua's with a `slack`: machine states, the wire check, fluids and power,
@@ -135,7 +159,7 @@ end
 function M.admit(name, default, force)
   local b = costs()
   local est = M.estimate(name, default)
-  local cap = b.limit * M.PERIODIC
+  local cap = eff(b) * M.PERIODIC
   local held = b.used + (b.load or 0)
   -- (A job dearer than a whole tick runs on a tick that holds little else.)
   if not force and held + est > cap and held > cap / 4 then
@@ -190,8 +214,13 @@ function M.finish()
   if b.used > b.max then
     b.max = b.used
   end
-  if b.used > b.limit then
+  local lim = eff(b)
+  if b.used > lim then
     b.over = b.over + 1
+  end
+  -- (mp_budget_split) A client that used its share this tick wants more: it takes the others' room for a second.
+  if storage.f3d.mp_share and b.used >= lim then
+    b.want_until = game.tick + 60
   end
   if b.n < REPORT_TICKS then
     return
@@ -202,8 +231,18 @@ function M.finish()
     q[name] = ok and math.floor(tonumber(n) or 0) or 0
   end
   -- ph: photo mode is on (photo.lua), so the client knows its screenshot is loading faster.
-  transport.send_now({ t = "wb", b = b.limit, avg = math.floor(b.sum / b.n + 0.5), max = b.max, over = b.over,
-    n = b.n, q = q, ph = photo.on() and 1 or nil })
+  local msg = { t = "wb", b = eff(b), avg = math.floor(b.sum / b.n + 0.5), max = b.max, over = b.over,
+    n = b.n, q = q, ph = photo.on() and 1 or nil }
+  -- Extra fields from a module that cannot be required here (session.lua sets it: the governor's `gv`).
+  if M.wb_extra then
+    local ok, extra = pcall(M.wb_extra)
+    if ok and type(extra) == "table" then
+      for k, v in pairs(extra) do
+        msg[k] = v
+      end
+    end
+  end
+  transport.send_now(msg)
   b.sum, b.n, b.max, b.over = 0, 0, 0, 0
 end
 

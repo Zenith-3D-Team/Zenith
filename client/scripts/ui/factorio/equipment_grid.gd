@@ -10,6 +10,8 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
+const ItemSounds := preload("res://scripts/fx/item_sounds.gd")
+const Sfx := preload("res://scripts/fx/sfx.gd")
 
 ## A cell is the equipment_slot sprite: 80 atlas pixels at scale 0.5 (utility-sprites.lua).
 const CELL := 40
@@ -44,6 +46,11 @@ static var _paths_loaded := false
 static var _sprites := {}  # equipment -> Texture2D or null
 
 var _hover := Vector2i(-1, -1)
+## W4: the armour's grid ("char") plays its armour's open_sound / close_sound (armor-open, armor-close at
+## 0.8) as it shows and hides, as Factorio's armour window does; the armour it opened for, so the close
+## is that armour's even once it is taken off. `--inv-move-sfx=off`: silent as before.
+var _shown := false
+var _shown_armor := ""
 
 
 func _init() -> void:
@@ -96,9 +103,27 @@ func _gui_input(event: InputEvent) -> void:
 
 
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED:
+		_window_sound()
 	if what == NOTIFICATION_MOUSE_EXIT and _hover.x >= 0:
 		_hover = Vector2i(-1, -1)
 		queue_redraw()
+
+
+func _window_sound() -> void:
+	var now := is_visible_in_tree()
+	if now == _shown:
+		return
+	_shown = now
+	if kind != "char" or model == null:
+		return
+	if now:
+		_shown_armor = str(model.stack_at("armor", 1).get("item", ""))
+	if not ItemSounds.sounds_on or _shown_armor == "":
+		return
+	var sound := ItemSounds.open_sound(_shown_armor) if now else ItemSounds.close_sound(_shown_armor)
+	if not sound.is_empty():
+		Sfx.play_ui(str(sound[0]), float(sound[1]))
 
 
 func set_held(item: String, item_size: Vector2i, from_cell: Vector2i) -> void:

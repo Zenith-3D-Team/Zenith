@@ -123,6 +123,39 @@ local function on_rail(surface, position, direction)
   return { x = best.position.x, y = best.position.y }, facing
 end
 
+-- B7 (2.1.7: "Rolling stock can now be manually fast-replaced"): a locomotive or wagon built over
+-- one of its fast-replace group (another quality of it, or another of the group) replaces that one
+-- where it stands. Measured in 2.1.24: create_entity with fast_replace at the old one's position and
+-- orientation keeps its train, manual mode, schedule, colour, fuel and cargo, and with `character`
+-- puts the old one's item in that character's inventory (the new one's isn't taken); a spot off its
+-- position builds nothing, and can_fast_replace answers false for rolling stock. An automatic train
+-- comes out of it in manual mode. /f3d-perf stock_replace off: it goes on the nearest rail as before.
+local STOCK_TYPES = { "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon" }
+
+-- The character's force's rolling stock under the point (inside its selection box, along its
+-- orientation) that `proto` in `quality` would fast-replace, or nil.
+local function stock_under(surface, proto, quality, at, force)
+  local ok, group = pcall(function() return proto.fast_replaceable_group end)
+  if not ok or not group or group == "" then
+    return nil
+  end
+  for _, e in pairs(surface.find_entities_filtered({
+    area = { { at.x - 4, at.y - 4 }, { at.x + 4, at.y + 4 } }, type = STOCK_TYPES, force = force,
+  })) do
+    local p = e.prototype
+    if p.fast_replaceable_group == group and (e.name ~= proto.name or quality_name(e) ~= quality) then
+      local box = p.selection_box
+      local o = e.orientation * 2 * math.pi
+      local ax, ay = math.sin(o), -math.cos(o)
+      local dx, dy = at.x - e.position.x, at.y - e.position.y
+      if math.abs(dx * ax + dy * ay) <= box.right_bottom.y and math.abs(dx * ay - dy * ax) <= box.right_bottom.x then
+        return e
+      end
+    end
+  end
+  return nil
+end
+
 -- Rail signals and train stops snap to the track as a player's cursor does: Factorio puts a signal
 -- on the side of the rail the cursor is on, facing along it, and turns a stop to the rail, whatever
 -- direction the client holds (create_entity takes the position and direction as given and refuses
@@ -565,11 +598,11 @@ local function build_ghost(c, proto, position, direction, mirror, super)
     end
   end
   if not can_place(surface, proto, position, direction, c.force, defines.build_check_type.manual) then
-    return puppet.message(refusal(surface, proto, position, c.force))
+    return puppet.refuse(refusal(surface, proto, position, c.force))
   end
   destroy_colliding_ghosts(surface, proto, position, direction, c.force)
   if not surface.create_entity(spec) then
-    puppet.message(refusal(surface, proto, position, c.force))
+    puppet.refuse(refusal(surface, proto, position, c.force))
   end
 end
 
@@ -585,14 +618,14 @@ function M.build(cmd)
   local item = prototypes.item[item_name]
   local proto = item and registry.place_result(item)
   if not proto then
-    return puppet.message("Can't build " .. item_name)
+    return puppet.refuse("Can't build " .. item_name)
   end
   local inventory = c.get_main_inventory()
   local quality = inventory and pick_quality(inventory, item_name,
     (cmd.q and tostring(cmd.q)) or puppet.held_quality(inventory, cmd.hs, item_name) or nil)
   local held = quality and puppet.held_stack(inventory, cmd.hs, item_name, quality) or nil
   if not quality and cmd.ghost ~= 1 then
-    return puppet.message("You have no " .. item_name)
+    return puppet.refuse_any("You have no " .. item_name)
   end
   local fx, fy = tonumber(cmd.x), tonumber(cmd.y)
   if not fx or not fy then
@@ -607,9 +640,27 @@ function M.build(cmd)
   local position = { x = snap(fx / 256, w, grid), y = snap(fy / 256, h, grid) }
   local surface = puppet.surface(c)
   if ROLLING_STOCK[proto.type] then
+    local old = cmd.ghost ~= 1 and quality and perf.on("stock_replace")
+      and stock_under(surface, proto, quality, { x = fx / 256, y = fy / 256 }, c.force) or nil
+    if old then
+      if distance(c.position, old.position) > c.build_distance + REACH_SLACK then
+        return puppet.message("Out of reach")
+      end
+      local spec = { name = proto.name, position = old.position, orientation = old.orientation, force = c.force,
+        fast_replace = true, character = c, raise_built = true }
+      if quality ~= "normal" then
+        spec.quality = quality
+      end
+      local ok, made = pcall(surface.create_entity, spec)
+      if not (ok and made) then
+        return puppet.message("Can't place that there")
+      end
+      puppet.take_held(inventory, cmd.hs, item_name, 1, quality)
+      return
+    end
     position, direction = on_rail(surface, { x = fx / 256, y = fy / 256 }, direction)
     if not position then
-      return puppet.message("Rolling stock goes on rails")
+      return puppet.refuse("Rolling stock goes on rails")
     end
   end
   if RAIL_SNAP[proto.type] then
@@ -622,7 +673,7 @@ function M.build(cmd)
     return build_ghost(c, proto, position, direction, cmd.m == 1, cmd.sf == 1)
   end
   if distance(c.position, position) > c.build_distance + REACH_SLACK then
-    return puppet.message("Out of reach")
+    return puppet.refuse("Out of reach")
   end
 
   -- With a player to act as, build from their cursor, so Factorio raises on_built_entity for other
@@ -632,7 +683,7 @@ function M.build(cmd)
     local built = as_player.build(c, item_name, quality, position, direction, cmd.m == 1, surface, held)
     if built ~= nil then
       if not built then
-        puppet.message(refusal(surface, proto, position, c.force))
+        puppet.refuse(refusal(surface, proto, position, c.force))
       end
       return
     end
@@ -730,10 +781,10 @@ function M.build(cmd)
     entity = surface.create_entity(spec)
   else
     -- Space Age: the planet's pressure, gravity or magnetic field may be what forbids it.
-    return puppet.message(refusal(surface, proto, position, c.force))
+    return puppet.refuse(refusal(surface, proto, position, c.force))
   end
   if not entity then
-    return puppet.message("Can't place that there")
+    return puppet.refuse("Can't place that there")
   end
   puppet.take_held(inventory, cmd.hs, item_name, 1, quality)
   clear_between(c, entity, upgrade)

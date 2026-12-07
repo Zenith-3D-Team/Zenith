@@ -51,11 +51,48 @@ static func bake(path: String, read := {}) -> Dictionary:
 	for i in nodes.size():
 		for c in (nodes[i] as Dictionary).get("children", []):
 			parent[int(c)] = i
+	var overlaps := false
+	var active_anims: Array = anims
+	if anims.size() > 1:
+		var seen := {}
+		for anim: Dictionary in anims:
+			for ch: Dictionary in anim.get("channels", []):
+				var target: Dictionary = ch.get("target", {})
+				if not target.has("node"):
+					continue
+				var key := "%d:%s" % [int(target["node"]), str(target.get("path", ""))]
+				if seen.has(key):
+					overlaps = true
+					break
+				seen[key] = true
+			if overlaps:
+				break
+		if overlaps:
+			var picked: Dictionary = {}
+			for anim: Dictionary in anims:
+				if str(anim.get("name", "")) == "Idle1":
+					picked = anim
+					break
+			if picked.is_empty():
+				for anim: Dictionary in anims:
+					var smp_list: Array = anim.get("samplers", [])
+					var has_dur := false
+					for ch: Dictionary in anim.get("channels", []):
+						var smp: Dictionary = smp_list[int(ch["sampler"])]
+						var ts := _floats(glb, int(smp["input"]))
+						if not ts.is_empty() and ts[ts.size() - 1] > 0.0:
+							has_dur = true
+							break
+					if has_dur:
+						picked = anim
+						break
+			if not picked.is_empty():
+				active_anims = [picked]
 	# Every action's channels by node, each with its action's length.
 	var tracks := {}  # node -> {path -> [times, values, interpolation, length]}
 	var duration := 0.0
 	var spacing := INF  # the closest two keys of any channel (s)
-	for anim: Dictionary in anims:
+	for anim: Dictionary in active_anims:
 		var samplers: Array = anim.get("samplers", [])
 		var length := 0.0
 		var chans: Array = []
@@ -92,7 +129,7 @@ static func bake(path: String, read := {}) -> Dictionary:
 				mesh_xform = _global(nodes, parent, {}, i, 0.0)
 				break
 	var unmesh := mesh_xform.affine_inverse()
-	var animated := duration >= 1.5 / FPS
+	var animated := duration >= 1.5 / FPS and not overlaps
 	# Objects with a mesh (not skinned) whose place the actions change.
 	var node_joints := {}
 	var node_list: Array = []
@@ -106,10 +143,11 @@ static func bake(path: String, read := {}) -> Dictionary:
 		return {}
 	var rest: Array = []
 	var rest_cache := {}
+	var rest_tracks: Dictionary = tracks if overlaps else {}
 	for j in joints.size():
 		# Applied before the loader moves the vertices by the mesh object's transform (merged()), so
 		# that transform is undone first: drawn, the vertex lands where glTF's skin puts it.
-		rest.append(unmesh * _global(nodes, parent, {}, int(joints[j]), 0.0, rest_cache) * inv_binds[j])
+		rest.append(unmesh * _global(nodes, parent, rest_tracks, int(joints[j]), 0.0, rest_cache) * inv_binds[j])
 	# The skeleton as built, for a rig drawn by Zenith (model_rig.gd): each joint's name, inverse bind
 	# matrix and parent joint (-1 at the root).
 	var names := PackedStringArray()
@@ -327,6 +365,90 @@ static func peak_y(bake: Dictionary, groups: Array) -> float:
 			break
 		frame = mini(frame + step, frames - 1)
 	return best
+
+
+## Per-frame 0..1 "is the drill bit plunged into the ore" curve for baked mining-drill animations.
+## Finds the moving joint with the largest vertical plunge near the bottom of the drill; returns an
+## empty array if the model has no significant vertical plunge (e.g. spin-only drills).
+static func drill_down_frames(bake: Dictionary, groups: Array) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	var image: Image = bake.get("image")
+	var frames := int(bake.get("frames", 0))
+	var joints := int(bake.get("joints", 0))
+	if image == null or frames <= 1 or joints <= 0:
+		return out
+	var has_box := PackedByteArray()
+	var bmin := PackedVector3Array()
+	var bmax := PackedVector3Array()
+	has_box.resize(joints)
+	bmin.resize(joints)
+	bmax.resize(joints)
+	for g: Array in groups:
+		var arrays: Array = g[1]
+		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		var c3: Variant = arrays[Mesh.ARRAY_CUSTOM3]
+		if verts.is_empty() or not (c3 is PackedFloat32Array):
+			continue
+		var weights := c3 as PackedFloat32Array
+		if weights.size() != verts.size() * 4:
+			continue
+		for v in verts.size():
+			var p: Vector3 = verts[v]
+			for k in 4:
+				var enc := weights[v * 4 + k]
+				var w := enc - floorf(enc)
+				if w <= 0.01:
+					continue
+				var j := int(floorf(enc))
+				if j < 0 or j >= joints:
+					continue
+				if has_box[j] == 0:
+					has_box[j] = 1
+					bmin[j] = p
+					bmax[j] = p
+				else:
+					bmin[j] = bmin[j].min(p)
+					bmax[j] = bmax[j].max(p)
+	var j_min := PackedFloat32Array()
+	var j_max := PackedFloat32Array()
+	j_min.resize(joints)
+	j_max.resize(joints)
+	var overall_min := INF
+	for j in joints:
+		j_min[j] = INF
+		j_max[j] = -INF
+		if has_box[j] == 0:
+			continue
+		var lo: Vector3 = bmin[j]
+		var hi: Vector3 = bmax[j]
+		for f in frames:
+			var r1 := image.get_pixel(j * 3 + 1, f)
+			var y_lo := r1.r * (lo.x if r1.r >= 0.0 else hi.x) + r1.g * (lo.y if r1.g >= 0.0 else hi.y) + r1.b * (lo.z if r1.b >= 0.0 else hi.z) + r1.a
+			j_min[j] = minf(j_min[j], y_lo)
+			j_max[j] = maxf(j_max[j], y_lo)
+		overall_min = minf(overall_min, j_min[j])
+	var best_j := -1
+	var best_travel := 0.0
+	for j in joints:
+		if has_box[j] == 0:
+			continue
+		var travel := j_max[j] - j_min[j]
+		if travel > 0.08 and j_min[j] <= overall_min + 1.25 and travel > best_travel:
+			best_travel = travel
+			best_j = j
+	if best_j < 0 or best_travel <= 0.08:
+		return out
+	out.resize(frames)
+	var lo_b: Vector3 = bmin[best_j]
+	var hi_b: Vector3 = bmax[best_j]
+	var min_y := j_min[best_j]
+	for f in frames:
+		var r1 := image.get_pixel(best_j * 3 + 1, f)
+		var y_f := r1.r * (lo_b.x if r1.r >= 0.0 else hi_b.x) + r1.g * (lo_b.y if r1.g >= 0.0 else hi_b.y) + r1.b * (lo_b.z if r1.b >= 0.0 else hi_b.z) + r1.a
+		var h := clampf((y_f - min_y) / best_travel, 0.0, 1.0)
+		var t := clampf((h - 0.18) / (0.45 - 0.18), 0.0, 1.0)
+		out[f] = 1.0 - t * t * (3.0 - 2.0 * t)
+	return out
 
 
 ## Each vertex's four bones and weights for CUSTOM3: bone + weight * 0.999 per channel, so the shader

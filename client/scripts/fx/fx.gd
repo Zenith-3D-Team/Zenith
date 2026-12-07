@@ -31,10 +31,16 @@ const BurnerFx := preload("res://scripts/fx/burner_fx.gd")
 const FlameSound := preload("res://scripts/fx/flame_sound.gd")
 const CombatSounds := preload("res://scripts/fx/combat_sounds.gd")
 const StepSounds := preload("res://scripts/fx/step_sounds.gd")
+const VehicleSounds := preload("res://scripts/fx/vehicle_sounds.gd")
+const OpenSounds := preload("res://scripts/fx/open_sounds.gd")
+const WorldSounds := preload("res://scripts/fx/world_sounds.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const VehicleAnim := preload("res://scripts/world/vehicle_anim.gd")
 const VehicleTracks := preload("res://scripts/fx/vehicle_tracks.gd")
+const MachinePlumes := preload("res://scripts/fx/machine_plumes.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
+const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 
 const SCAN_INTERVAL := 0.25
@@ -125,6 +131,9 @@ class Tracked:
 	var seen := 0
 	var exhaust_due := 0.0
 	var dust_due := 0.0
+	var moving := false  # its engine sound started (v032-snd-w3)
+	var top := 0.0  # its fastest lately (tiles a second), for the brakes on a stop
+	var cued := false  # its moving state known (a vehicle first heard already driving plays no start)
 
 
 class Emitter:
@@ -162,6 +171,8 @@ var burners := BurnerFx.new()
 var steps := StepSounds.new()
 ## Persistent vehicle tread tracks and ballistic dirt/mud clods & dust plumes (vehicle_tracks.gd).
 var vehicle_tracks := VehicleTracks.new()
+## GPU-simulated rising machine smoke/steam plumes and drill ground dust (machine_plumes.gd).
+var plumes := MachinePlumes.new()
 
 var _tracked := {}  # unit -> Tracked, from mv
 var _gun := "pistol"
@@ -191,17 +202,26 @@ var _states := {}  # unit -> working state last scan, for activate/deactivate so
 var _track_proto := {}  # proto_id -> bool (true only for vehicles and enemies tracked in _scan)
 ## Working machines near with sound accents: unit -> [Loop, position, animation frame, proto name].
 var _accents := {}
+## v032-snd-w3: a blueprint stamped lately: {"at": msec sent, "rect": Rect2 of its ghosts, "first": msec the
+## first came, "done": its sound played}; {} none.
+var _stamp := {}
+## The character's last tile command: {"at": msec, "x", "y" (tiles), "n" (brush), "mined"}; {} none.
+var _tile_op := {}
 
 
 func _ready() -> void:
 	FxSettings.load_settings()
 	sfx.name = "Sfx"
 	add_child(sfx)
+	var bridge := get_node_or_null("/root/Bridge")
+	if bridge != null and bridge.has_signal("command_sent"):
+		bridge.command_sent.connect(_on_command_sent)
 	sprites.name = "Sprites"
 	sprites.visible = FxSettings.effects_enabled
 	add_child(sprites)
 	weapons.name = "Weapons"
 	weapons.sprites = sprites
+	weapons.plumes = plumes
 	weapons.sfx = sfx
 	combat_sounds.sfx = sfx
 	weapons.extra_sounds = combat_sounds
@@ -213,6 +233,10 @@ func _ready() -> void:
 	vehicle_tracks.name = "VehicleTracks"
 	vehicle_tracks.visible = FxSettings.effects_enabled
 	add_child(vehicle_tracks)
+	plumes.name = "MachinePlumes"
+	MachinePlumes.refresh_enabled()
+	plumes.visible = FxSettings.effects_enabled and MachinePlumes.enabled
+	add_child(plumes)
 	# After the player's input (which sets combat's aim each frame) and fx_demo.gd.
 	process_priority = 2
 	for arg in Switches.args():
@@ -236,6 +260,9 @@ func _exit_tree() -> void:
 func set_planet(planet: String, space: bool) -> void:
 	sfx.ambience.set_planet(planet, space)
 	weapons.in_space = space
+	plumes.in_space = space
+	if space:
+		plumes.clear()
 
 
 func reset() -> void:
@@ -246,6 +273,7 @@ func reset() -> void:
 	sprites.clear()
 	lightning.clear()
 	vehicle_tracks.clear()
+	plumes.clear()
 	sfx.stop_all()
 	weapons.reset()
 	_burning.clear()
@@ -273,6 +301,8 @@ func handle(msg: Dictionary) -> void:
 				_on_del(msg)
 		"died":
 			_warm_combat()
+			if not WorldSounds.old:
+				WorldSounds.note_died(int(msg.get("p", 0)), int(msg.get("x", 0)), int(msg.get("y", 0)), Time.get_ticks_msec())
 			_on_died(msg)
 		"afx":
 			_warm_combat()
@@ -300,6 +330,18 @@ func handle(msg: Dictionary) -> void:
 		"eprops":
 			_mining_sounds = mining_sounds_of(msg)
 			_repair_sounds = mining_sounds_of(msg, "rsd")
+			OpenSounds.take_eprops(msg)
+			WorldSounds.take_eprops(msg)
+		"tiles":
+			if not WorldSounds.old and Bridge.world_ready:
+				_on_tiles(msg)
+		"vsnd":
+			# The bridge's word that the character's vehicle has no fuel (its sound_no_fuel).
+			if not WorldSounds.old and str(msg.get("s", "")) == "nf":
+				var u := int(msg.get("u", 0))
+				var t: Tracked = _tracked.get(u)
+				var at := avatar.position if avatar != null else Vector3.ZERO
+				WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id if t != null else 0, 2), at, "vehicle/no-fuel")
 		"welcome":
 			steps.reset()  # a bridge without the list (older, or its data stage failed) sends none: the table
 		"steps":
@@ -308,9 +350,10 @@ func handle(msg: Dictionary) -> void:
 			_night = clampf(int(msg.get("n", 0)) / 850.0, 0.0, 1.0)
 			sfx.ambience.darkness = int(msg.get("n", 0)) / 1000.0
 		"ui_sfx":
+			# A utility sound's name ("cannot-build", "entity-settings-pasted"): the install's table.
 			var s := str(msg.get("s", ""))
-			if s != "":
-				Sfx.play_ui(s)
+			if s != "" and ActionSounds.allows(s):  # W2's wire and refusal sounds follow --action-sounds
+				Sfx.play_utility(s)
 
 
 func _process(delta: float) -> void:
@@ -325,10 +368,13 @@ func _process(delta: float) -> void:
 	weapons.aim = combat.aim if combat != null and combat.aim_mode == 1 else null
 	if not Bridge.world_ready or MomentHold.on:
 		return  # a screenshot's moment: no new smoke, steps or sounds
+	_update_stamp()
 	_scan_timer += delta
 	if _scan_timer >= SCAN_INTERVAL:
 		_scan(_scan_timer)
 		_scan_timer = 0.0
+	if VehicleSounds.follow and is_instance_valid(movers):
+		sfx.place_loops(_vehicle_voice_at)
 	if not _warmed:
 		_warmed = true
 		_warm_sounds()
@@ -340,9 +386,17 @@ func _process(delta: float) -> void:
 	combat_sounds.character(delta, avatar.health, avatar.max_health, avatar.position + Vector3(0, 1, 0))
 	sprites.visible = FxSettings.effects_enabled  # the Settings window can change it in the game
 	vehicle_tracks.visible = FxSettings.effects_enabled
+	if MachinePlumes.refresh_enabled() and not MachinePlumes.enabled:
+		plumes.clear()  # switched off: no puffs left standing
+	plumes.night = _night
+	plumes.visible = FxSettings.effects_enabled and MachinePlumes.enabled
 	if FxSettings.effects_enabled:
+		if MachinePlumes.enabled:
+			var here := sfx.listener_position()
+			plumes.step(world, Vector2(here.x, here.z), delta)
 		_update_emitters(delta)
-		burners.step(sprites, delta, WIND)
+		if not MachinePlumes.enabled:
+			burners.step(sprites, delta, WIND)
 		_update_vehicle_fx(delta)
 	_update_combat_fx(delta)
 
@@ -381,6 +435,8 @@ func _scan(elapsed: float) -> void:
 		if not working:
 			continue
 		if EMITTERS.has(proto.name) and emitters.size() < MAX_EMITTERS:
+			if MachinePlumes.enabled and proto.name != "thruster":
+				continue
 			var e: Emitter = _emitters.get(unit)
 			if e == null:
 				e = _make_emitter(r, proto)
@@ -414,11 +470,21 @@ func _scan(elapsed: float) -> void:
 		if proto == null:
 			continue
 		var vkey := vehicle_sound_key(proto)
+		if not WorldSounds.old and (vkey != "" or proto.type == "spider-vehicle"):
+			_vehicle_cues(t, Vector3(t.pos.x, 1.0, t.pos.y), elapsed)
 		if vkey != "":
 			var spec: Array = VEHICLE_SOUNDS[vkey]
 			var inside: bool = avatar != null and avatar.vehicle == int(unit)
 			var at := Vector3(t.pos.x, 1.0, t.pos.y)
 			var rules := SoundBank.working_sound(proto.name)
+			if not VehicleSounds.old:
+				# Every main_sounds layer by the vehicle's activity, as Factorio (vehicle_sounds.gd); a mod's
+				# vehicle the install doesn't define takes its type's base vehicle's (car, locomotive).
+				if rules == null or rules.layers.is_empty():
+					rules = SoundBank.working_sound(vkey)
+				if rules != null and not rules.layers.is_empty():
+					sources.append_array(VehicleSounds.sources(rules, proto.name, int(unit), at, t.speed, inside))
+					continue
 			var vehicle := {"key": "v%d" % unit, "pos": at, "group": vkey, "reach": 1.0, "own": inside,
 				"per_group": rules.max_per_prototype if rules != null else 0,
 				"fade_in": rules.fade_in if rules != null else 0.13, "fade_out": rules.fade_out if rules != null else 0.33}
@@ -648,6 +714,29 @@ func _update_emitters(delta: float) -> void:
 			_puff(e)
 
 
+## v032-snd-w3: a vehicle's engine start as it sets off and stop as it comes to rest (its working sound's
+## activate_sound / deactivate_sound), and its brakes (stop_trigger) when it stops from at least its
+## stop_trigger_speed. Inferred from the prototypes' names: the docs don't say when each plays.
+func _vehicle_cues(t: Tracked, at: Vector3, elapsed: float) -> void:
+	var moving := t.speed > (0.25 if t.moving else 0.6)  # some hysteresis: a crawl doesn't start and stop it
+	t.top = maxf(t.speed, t.top - elapsed * 5.0)
+	if not t.cued:
+		t.cued = true
+		t.moving = moving
+		return
+	if moving == t.moving:
+		return
+	t.moving = moving
+	if moving:
+		WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 0), at, "vehicle/start")
+		return
+	WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 1), at, "vehicle/stop")
+	var bs := WorldSounds.brake_speed(t.proto_id)
+	if bs > 0.0 and t.top >= bs * 60.0:
+		WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 3), at, "vehicle/brakes")
+	t.top = 0.0
+
+
 static func vehicle_sound_key(proto: ProtoDB.EntityProto) -> String:
 	if proto == null:
 		return ""
@@ -691,54 +780,74 @@ func _vehicle_ground(p: Vector2) -> Array:
 
 
 ## Exhaust smoke, persistent tread tracks, ballistic dirt/mud clods, and wheel/track dust for
-## moving, turning, and occupied idling cars & tanks.
+## moving, turning, and occupied idling cars, tanks, and locomotives.
 func _update_vehicle_fx(delta: float) -> void:
 	if MomentHold.on or world == null or world.protos == null:
 		return
 	var here := sfx.listener_position()
 	var focus := Vector2(here.x, here.z)
 	vehicle_tracks.tick(delta, focus)
-	if not VehicleAnim.enhanced and not VehicleTracks.enabled:
+	# The new exhaust (cars, tanks and locomotives by their fuel) only with the GPU plumes on; off: as before.
+	var new_fx := MachinePlumes.enabled
+	var exhaust_on := new_fx and bool(Settings.get_value("graphics", "vehicle_exhaust"))
+	if not VehicleAnim.enhanced and not VehicleTracks.enabled and not exhaust_on:
 		return
 	for unit in _tracked.keys():
 		var t: Tracked = _tracked[unit]
 		if t.pos.distance_to(focus) > HEARING:
 			continue
 		var proto: ProtoDB.EntityProto = world.protos.entity(t.proto_id)
-		if proto == null or (proto.name != "car" and proto.name != "tank"):
+		if proto == null or (proto.name != "car" and proto.name != "tank" and not (new_fx and proto.name == "locomotive")):
 			continue
 		var is_tank := proto.name == "tank"
+		var is_loco := proto.name == "locomotive"
 		var inside: bool = avatar != null and avatar.vehicle == int(unit)
 		var yaw := float(movers.yaw_of(int(unit))) if movers != null else 0.0
 		var mpos: Variant = movers.position_of(int(unit)) if movers != null else null
 		var vpos := Vector2((mpos as Vector3).x, (mpos as Vector3).z) if mpos is Vector3 else t.pos
 		var driving := t.speed > 0.35
-		var track_step := VehicleTracks.enabled and (driving or inside or vehicle_tracks.needs_step(int(unit), vpos, yaw))
-		if not track_step and (not VehicleAnim.enhanced or (not driving and not inside)):
+		var track_step := not is_loco and VehicleTracks.enabled and (driving or inside or vehicle_tracks.needs_step(int(unit), vpos, yaw))
+		var fuel_id := int(world.vehicle_fuel.get(int(unit), -1))
+		var has_fuel := fuel_id > 0
+		var want_exhaust := exhaust_on and (driving or inside or (is_loco and has_fuel))  # exhaust_on: new_fx only
+		if not track_step and not want_exhaust and (is_loco or not VehicleAnim.enhanced or (not driving and not inside)):
 			continue
 		var vground: Array = []
 		if track_step:
 			vground = _vehicle_ground(vpos)
 			vehicle_tracks.step_vehicle(int(unit), vpos, yaw, t.speed, is_tank,
 				str(vground[0]), vground[1] as Color, delta)
-		if not VehicleAnim.enhanced or (not driving and not inside):
-			continue
-		var rot := Basis(Vector3.UP, yaw)
 		var gy := GroundHeight.at(vpos.x, vpos.y)
 		var base := Vector3(vpos.x, gy, vpos.y)
-		var ex_rate := (2.0 if is_tank else 1.5) + clampf(t.speed * 0.45, 0.0, 5.5 if is_tank else 4.5)
-		t.exhaust_due -= delta * ex_rate
-		while t.exhaust_due <= 0.0:
-			t.exhaust_due += 1.0
-			var ex_local := Vector3(randf_range(-0.22, 0.22), 0.65, 1.42) if is_tank else Vector3(0.28, 0.55, 1.05)
-			var ex_col := Color(0.28, 0.27, 0.26, 0.48) if is_tank else Color(0.45, 0.44, 0.43, 0.36)
-			var puff := sprites.emit("smoke", base + rot * ex_local,
-				randf_range(0.38, 0.58) if is_tank else randf_range(0.28, 0.42),
-				randf_range(0.7, 1.05) if is_tank else randf_range(0.55, 0.85), ex_col)
-			if puff != null:
-				puff.vel = WIND + rot * Vector3(0.0, 0.0, 0.45) + Vector3(randf_range(-0.15, 0.15), randf_range(0.4, 0.8), randf_range(-0.15, 0.15))
-				puff.rise = 0.25
-		if t.speed <= 1.2:
+		var rot := Basis(Vector3.UP, yaw)
+		if not new_fx:
+			# As before the GPU plumes: SpriteFx exhaust from driven or occupied cars and tanks.
+			if not VehicleAnim.enhanced or (not driving and not inside):
+				continue
+			var old_rate := (2.0 if is_tank else 1.5) + clampf(t.speed * 0.45, 0.0, 5.5 if is_tank else 4.5)
+			t.exhaust_due -= delta * old_rate
+			while t.exhaust_due <= 0.0:
+				t.exhaust_due += 1.0
+				var ex_local := Vector3(randf_range(-0.22, 0.22), 0.65, 1.42) if is_tank else Vector3(0.28, 0.55, 1.05)
+				var ex_col := Color(0.28, 0.27, 0.26, 0.48) if is_tank else Color(0.45, 0.44, 0.43, 0.36)
+				var puff := sprites.emit("smoke", base + rot * ex_local,
+					randf_range(0.38, 0.58) if is_tank else randf_range(0.28, 0.42),
+					randf_range(0.7, 1.05) if is_tank else randf_range(0.55, 0.85), ex_col)
+				if puff != null:
+					puff.vel = WIND + rot * Vector3(0.0, 0.0, 0.45) + Vector3(randf_range(-0.15, 0.15), randf_range(0.4, 0.8), randf_range(-0.15, 0.15))
+					puff.rise = 0.25
+		elif want_exhaust and (fuel_id != 0 or driving):
+			var fuel_name := world.protos.item_name(fuel_id) if has_fuel else ""
+			var fspec := MachinePlumes.fuel_exhaust_spec(fuel_name)
+			var base_rate := 2.4 if is_loco else (2.0 if is_tank else 1.5)
+			var ex_rate := (base_rate + clampf(t.speed * 0.40, 0.0, 5.5)) * float(fspec["rate"])
+			if not driving:
+				ex_rate *= 0.45
+			t.exhaust_due -= delta * ex_rate
+			while t.exhaust_due <= 0.0:
+				t.exhaust_due += 1.0
+				plumes.emit_vehicle_exhaust(proto.name, base, yaw, t.speed, fuel_name)
+		if is_loco or not VehicleAnim.enhanced or (not driving and not inside) or t.speed <= 1.2:
 			continue
 		var dust_scale := 0.45 if VehicleTracks.enabled else 1.0
 		var dust_rate := clampf(t.speed * 1.1, 2.0, 12.0) * dust_scale
@@ -873,6 +982,21 @@ func _update_combat_fx(delta: float) -> void:
 				flame.vel = Vector3(randf_range(-0.2, 0.2), 0.35, randf_range(-0.2, 0.2))
 		if float(entry[0]) <= 0.0:
 			_burning.erase(unit)
+
+
+## Where a vehicle's loop voice (key "v<unit>" or "v<unit>:<layer>", set in _scan) is drawn now, or null for
+## any other voice. Placed only at each scan (every SCAN_INTERVAL), the voice stood behind a moving vehicle and
+## jumped onto it four times a second: a pulse in its loudness and side at a fixed rate whenever it moved,
+## whatever the speed (the owner's "footsteps" in a tank). `--vehicle-sound-follow=off` = placed at scans.
+func _vehicle_voice_at(key: Variant) -> Variant:
+	var unit := VehicleSounds.unit_of(key)
+	if unit == 0:
+		return null
+	var p: Variant = movers.position_of(unit)
+	if not p is Vector3:
+		return null
+	var at: Vector3 = p
+	return Vector3(at.x, 1.0, at.z)  # the height _scan gives them
 
 
 # --- The character ----------------------------------------------------------------------------------
@@ -1051,6 +1175,20 @@ func _update_mining(delta: float) -> void:
 		if _mine_kind == "ore" and _last_mining_progress > avatar.mining + 30:
 			sfx.play_at(SoundBank.pick("core/sound/picked-up-item"), avatar.position, 0.35, 0.05, 1.0, "Effects", "pickup", true)
 		_last_mining_progress = avatar.mining
+	# Dust at each pickaxe strike: new with the GPU plumes (off: none, as before).
+	if avatar.poll_mine_strike() and MachinePlumes.enabled and not avatar.repairing and FxSettings.effects_enabled:
+		var gy := GroundHeight.at(at.x, at.y)
+		var starget := Vector3(at.x, gy, at.y)
+		var stoward := avatar.position - starget
+		stoward.y = 0.0
+		var strike_pos := starget + stoward.normalized() * minf(0.45, stoward.length()) + Vector3(0.0, 0.12, 0.0)
+		var dust_col := Color(0.45, 0.36, 0.22, 0.48) if _mine_kind == "wood" else Color(0.55, 0.50, 0.44, 0.46)
+		if _mine_kind != "wood":
+			var surf := _ground_under(at)
+			if surf.size() > 1 and surf[1] is Color:
+				var sc: Color = surf[1] as Color
+				dust_col = Color(sc.r, sc.g, sc.b, 0.46)
+		plumes.emit_mine_dust(strike_pos, dust_col, 2)
 	_mine_timer -= delta
 	if _mine_timer > 0.0:
 		return
@@ -1235,15 +1373,38 @@ func _on_add(e) -> void:
 	if proto == null or proto.type in ["resource", "tree", "simple-entity", "fish", "item-entity"]:
 		return
 	var pos := Vector2(int(e[2]), int(e[3])) / 256.0
-	if pos.distance_to(avatar.ground_position()) > BUILD_RANGE:
-		return
 	var ghost: bool = e.size() > 5 and e[5] is Dictionary and e[5].has("gh")
-	var size := _size_class(proto)
 	var at := Vector3(pos.x, 0.3, pos.y)
-	if ghost:
-		sfx.play_at("core/sound/build-ghost-%s.ogg" % size, at, 0.5, 0.0, 1.0, "Effects", "build/ghost")
-		return
-	sfx.play_at("core/sound/build-%s.ogg" % size, at, 0.7, 0.04, 1.0, "Effects", "build/" + proto.name)
+	if WorldSounds.old:
+		if pos.distance_to(avatar.ground_position()) > BUILD_RANGE:
+			return
+		var size := WorldSounds.old_class(proto)
+		if ghost:
+			sfx.play_at("core/sound/build-ghost-%s.ogg" % size, at, 0.5, 0.0, 1.0, "Effects", "build/ghost")
+			return
+		sfx.play_at("core/sound/build-%s.ogg" % size, at, 0.7, 0.04, 1.0, "Effects", "build/" + proto.name)
+	else:
+		# A ghost sounds by its entity (extra.gh), not the entity-ghost prototype; tile ghosts on UI, no dust.
+		var info := WorldSounds.add_info(world.protos, e)
+		proto = info["proto"]
+		var ui: bool = info["ui"]
+		var now := Time.get_ticks_msec()
+		if ui and _stamping(now):
+			# One of a stamped blueprint's ghosts, however far (the stamp is the player's own): the stamp's
+			# one sound once they are in (_update_stamp).
+			var r := Rect2(pos + proto.box_min, proto.size())
+			_stamp["rect"] = (_stamp["rect"] as Rect2).merge(r) if _stamp.has("rect") else r
+			if not _stamp.has("first"):
+				_stamp["first"] = now
+			return
+		if pos.distance_to(avatar.ground_position()) > BUILD_RANGE:
+			return
+		var choice: Variant = WorldSounds.build_choice(proto, ghost, int(e[2]), int(e[3]), now)
+		if choice == null:
+			return  # remnants, a death's ghost: no sound, no dust
+		WorldSounds.play(choice, at, "build/ghost" if ui else "build/" + proto.name)
+		if ui:
+			return
 	if FxSettings.effects_enabled:
 		var s := proto.size()
 		for i in clampi(int(s.x * s.y), 2, 8):
@@ -1251,6 +1412,77 @@ func _on_add(e) -> void:
 			if c != null:
 				c.size1 = 1.2
 				c.vel = Vector3(randf_range(-0.4, 0.4), 0.3, randf_range(-0.4, 0.4))
+
+
+## v032-snd-w3: a blueprint was stamped lately and its ghosts may still be coming.
+func _stamping(now: int) -> bool:
+	return not _stamp.is_empty() and now - int(_stamp["at"]) <= WorldSounds.STAMP_MS
+
+
+## The stamp's one sound, by its ghosts' area, once they have been coming for a moment.
+func _update_stamp() -> void:
+	if _stamp.is_empty():
+		return
+	var now := Time.get_ticks_msec()
+	if _stamp.has("first") and not bool(_stamp.get("done", false)) and now - int(_stamp["first"]) >= WorldSounds.STAMP_GATHER_MS:
+		_stamp["done"] = true
+		var r: Rect2 = _stamp["rect"]
+		var c := r.get_center()
+		WorldSounds.play(WorldSounds.blueprint_choice(r.get_area()), Vector3(c.x, 0.3, c.y), "build/blueprint")
+	if now - int(_stamp["at"]) > WorldSounds.STAMP_MS and (bool(_stamp.get("done", false)) or not _stamp.has("first")):
+		_stamp = {}
+
+
+## What the client sends (Bridge.command_sent): a blueprint stamped, tiles laid or mined, a fish eaten.
+func _on_command_sent(cmd: Dictionary) -> void:
+	if WorldSounds.old:
+		return
+	var now := Time.get_ticks_msec()
+	match str(cmd.get("t", "")):
+		"blueprint":
+			_stamp = {"at": now}
+		"tile":
+			if int(cmd.get("ghost", 0)) != 1:
+				_tile_op = {"at": now, "x": float(cmd.get("x", 0)) / 256.0, "y": float(cmd.get("y", 0)) / 256.0, "n": int(cmd.get("n", 1)), "mined": false}
+		"tile_mine":
+			_tile_op = {"at": now, "x": float(cmd.get("x", 0)) / 256.0, "y": float(cmd.get("y", 0)) / 256.0, "n": int(cmd.get("n", 1)), "mined": true}
+		"throw":
+			var choice: Variant = WorldSounds.capsule_choice(str(cmd.get("item", "")))
+			if choice != null and avatar != null:
+				WorldSounds.play(choice, avatar.position + Vector3(0, 1.0, 0), "eat/" + str(cmd.get("item", "")))
+
+
+## `tiles` after the character's own tile command: the tile's build sound by how many went down, or the
+## mined one's mined sound (world.gd hasn't taken the change yet, so the old tile is still there).
+func _on_tiles(msg: Dictionary) -> void:
+	if _tile_op.is_empty() or Time.get_ticks_msec() - int(_tile_op["at"]) > 1500:
+		return
+	var l = msg.get("l")
+	if not (l is Array):
+		return
+	var half := float(_tile_op["n"]) * 0.5 + 1.0
+	var cx: float = _tile_op["x"]
+	var cy: float = _tile_op["y"]
+	var mined: bool = _tile_op["mined"]
+	var counts := {}
+	var n := 0
+	var i := 0
+	while i + 2 < (l as Array).size():
+		var x := int(l[i])
+		var y := int(l[i + 1])
+		if absf(x + 0.5 - cx) <= half and absf(y + 0.5 - cy) <= half:
+			var id := world.tile_at(x, y) if mined else int(l[i + 2])
+			counts[id] = int(counts.get(id, 0)) + 1
+			n += 1
+		i += 3
+	if n == 0:
+		return
+	_tile_op = {}
+	var best := -1
+	for id in counts:
+		if best < 0 or int(counts[id]) > int(counts[best]):
+			best = int(id)
+	WorldSounds.play(WorldSounds.tile_choice(best, n, mined), Vector3(cx, 0.2, cy), "build/tile")
 
 
 func _on_upd(e) -> void:
@@ -1264,13 +1496,20 @@ func _on_upd(e) -> void:
 	if old.pos.distance_to(avatar.ground_position()) > BUILD_RANGE:
 		return
 	var proto: ProtoDB.EntityProto = world.protos.entity(old.proto_id)
+	var at := Vector3(old.pos.x, 0.3, old.pos.y)
+	if not WorldSounds.old and proto != null:
+		WorldSounds.play(WorldSounds.rotate_choice(proto), at, "rotate/" + proto.name)
+		return
 	var size := _size_class(proto) if proto != null else "small"
-	sfx.play_at("core/sound/rotate-%s.ogg" % ("big" if size == "large" else size), Vector3(old.pos.x, 0.3, old.pos.y), 0.6, 0.0, 1.0, "Effects", "rotate/" + (proto.name if proto != null else ""))
+	sfx.play_at("core/sound/rotate-%s.ogg" % ("big" if size == "large" else size), at, 0.6, 0.0, 1.0, "Effects", "rotate/" + (proto.name if proto != null else ""))
 
 
-## The thing the character was mining is gone: Factorio's sound for having mined it.
+## The thing the character was mining is gone: Factorio's sound for having mined it. v032-snd-w3: a robot's
+## deconstruction (`by` "r") plays deconstruct_robot, another player's mining (`by` "p") its mined sound.
 func _on_del(msg: Dictionary) -> void:
-	if Time.get_ticks_msec() - _last_mining_msec > 1500:
+	var by := str(msg.get("by", ""))
+	var mine := Time.get_ticks_msec() - _last_mining_msec <= 1500
+	if not mine and (WorldSounds.old or by == ""):
 		return
 	var unit := int(msg.get("u", 0))
 	var key = unit if unit > 0 else WorldMirror.static_key(int(msg.get("p", 0)), int(msg.get("x", 0)), int(msg.get("y", 0)))
@@ -1280,18 +1519,27 @@ func _on_del(msg: Dictionary) -> void:
 	var proto: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
 	if proto == null:
 		return
-	if not WorldMirror.selection_rect(proto, r.pos, r.dir).grow(0.6).has_point(_last_mining_at):
-		return
 	var at := Vector3(r.pos.x, 0.4, r.pos.y)
 	var kind := "mined/" + proto.name
-	match proto.type:
-		"tree":
-			sfx.play_at(SoundBank.pick("core/sound/mining-wood"), at, 0.8, 0.0, 1.0, "Effects", kind)
-		"simple-entity":
-			sfx.play_at("core/sound/deconstruct-bricks.ogg", at, 0.7, 0.0, 1.0, "Effects", kind)
-		_:
-			sfx.play_at("core/sound/deconstruct-%s.ogg" % _size_class(proto), at, 0.7, 0.0, 1.0, "Effects", kind)
-	if FxSettings.effects_enabled:
+	var own := mine and WorldMirror.selection_rect(proto, r.pos, r.dir).grow(0.6).has_point(_last_mining_at)
+	if not WorldSounds.old:
+		if not own and (by == "" or r.pos.distance_to(avatar.ground_position()) > BUILD_RANGE):
+			return
+		if not own and by == "r":
+			WorldSounds.play(WorldSounds.robot_choice(), at, kind)
+			return
+		WorldSounds.play(WorldSounds.mined_choice(proto), at, kind)
+	else:
+		if not own:
+			return
+		match proto.type:
+			"tree":
+				sfx.play_at(SoundBank.pick("core/sound/mining-wood"), at, 0.8, 0.0, 1.0, "Effects", kind)
+			"simple-entity":
+				sfx.play_at("core/sound/deconstruct-bricks.ogg", at, 0.7, 0.0, 1.0, "Effects", kind)
+			_:
+				sfx.play_at("core/sound/deconstruct-%s.ogg" % _size_class(proto), at, 0.7, 0.0, 1.0, "Effects", kind)
+	if FxSettings.effects_enabled and proto.type not in ["entity-ghost", "tile-ghost"]:
 		for i in 4:
 			var c := sprites.emit("dust", at + Vector3(randf_range(-0.4, 0.4), randf_range(0.0, 0.6), randf_range(-0.4, 0.4)), 0.6, 0.8, Color(0.5, 0.46, 0.4, 0.4))
 			if c != null:
@@ -1300,8 +1548,7 @@ func _on_del(msg: Dictionary) -> void:
 
 
 static func _size_class(proto: ProtoDB.EntityProto) -> String:
-	var s := maxi(proto.tile_size.x, proto.tile_size.y)
-	return "small" if s <= 1 else ("medium" if s <= 3 else "large")
+	return WorldSounds.old_class(proto)
 
 
 # --- Deaths -------------------------------------------------------------------------------------
@@ -1398,4 +1645,5 @@ func _on_died(msg: Dictionary) -> void:
 
 
 func status() -> String:
-	return "sound %d loops %d one-shots · %d effect cards · %d smoke sources · %s" % [sfx.busy_loops(), sfx.busy_shots(), sprites.count(), _emitters.size(), weapons.status()]
+	var smoke_n := int(plumes.status_counts().get("emitters", 0)) if MachinePlumes.enabled else _emitters.size()
+	return "sound %d loops %d one-shots · %d effect cards · %d smoke sources · %s" % [sfx.busy_loops(), sfx.busy_shots(), sprites.count(), smoke_n, weapons.status()]

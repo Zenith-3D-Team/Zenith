@@ -20,6 +20,7 @@ extends RefCounted
 ## --nature-looks=off draws every tree and rock as before (one shape, +-10%); --leaf-atlas=off keeps
 ## the shader's own leaves.
 
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 const MaterialRows := preload("res://scripts/world/material_rows.gd")
@@ -146,7 +147,17 @@ static func placed(proto_name: String, h: int, at: Vector3) -> Variant:
 	return Transform3D(turn * (s[0] as Basis) * jitter, at - turn * (s[1] as Vector3))
 
 
+## A prototype's [cum, shapes] as placed() uses them, or null when it has none (placed() returns null):
+## chunk_view.gd's tree templates (--tree-shape), from which ChunkBuildNative makes placed()'s transforms.
+static func ready_shapes(proto_name: String) -> Variant:
+	var ready: Variant = _shapes.get(proto_name)
+	if ready == null:
+		ready = _ready_shapes(proto_name)
+	return ready if ready is Array else null
+
+
 ## Its entry in _shapes, made now; returns it.
+
 static func _ready_shapes(proto_name: String) -> Variant:
 	_load()
 	var e = _trees.get(proto_name) if enabled else null
@@ -233,7 +244,7 @@ static func prepare(mesh: Mesh, name: String) -> void:
 		ModFiles.prepare()
 		var holder: Array = [null]
 		var job := func() -> void: holder[0] = atlas(leaves)
-		_jobs[file] = [WorkerThreadPool.add_task(job, false, "leaf atlas " + file.get_file()), holder, leaves]
+		_jobs[file] = [RtMarks.add_task(job, false, "leaf atlas " + file.get_file()), holder, leaves]
 	var list: Array = _waiting.get(file, [])
 	list.append_array(cards)
 	_waiting[file] = list
@@ -299,7 +310,7 @@ static func _give_grain(mesh: ArrayMesh) -> void:
 		var layers: Array = _grain.get("layers", [])
 		var size := int(_grain.get("size", 64))
 		var job := func() -> void: holder[0] = grain_layers(layers, size)
-		_grain_job = [WorkerThreadPool.add_task(job, false, "nature grain"), holder]
+		_grain_job = [RtMarks.add_task(job, false, "nature grain"), holder]
 
 
 static func _poll_grain() -> void:

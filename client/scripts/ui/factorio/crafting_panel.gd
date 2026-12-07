@@ -8,15 +8,49 @@ extends VBoxContainer
 ## The group tabs are filter_group_tab buttons (71 wide at least, 72 high) stretched over the
 ## width, five to a row as in Factorio's 10-slot-wide panel.
 
+const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
+const Wire := preload("res://scripts/util/wire.gd")
+
+## I4: a letter typed over the crafting tab or the recipe chooser starts its search (factorio_ui.gd
+## _shortcut_input), and Enter leaves a search field (2.1.7); `--type-search=off`: neither, only
+## Ctrl+F or the magnifier opens the search, as before.
+static var type_search := Switches.on("--type-search")
 
 ## --recipe-made-in=off: restore category text ("Made in: ...") instead of machine icon rows.
 static var recipe_made_in := not (Switches.has("--recipe-made-in=off"))
+
+## E (first open): a recipe list whose shown recipes are the same (groups, tab, search and that
+## tab's recipe names, subgroups and icons) keeps its slots and only restyles them (counts, red,
+## tooltips: `_refresh_counts`, 0.5-0.75 ms) instead of freeing and making the ~90 cells again
+## (8-12 ms on every open in play, since each `craftable` ends in recipes_changed).
+## `--crafting-rebuild=old`: every recipes_changed rebuilds the whole grid, as before.
+static var keep_grid := Switches.value("--crafting-rebuild") != "old"
+
+## E: the grid's first build runs while the window is still shut after join, PREBUILD_CELLS cells
+## a frame, so the first open finds it made. `--inventory-prebuild=off`: built at the first open, as
+## before (also character_window.gd's 110 inventory slots).
+static var prebuild := Switches.on("--inventory-prebuild")
+const PREBUILD_CELLS := 16
+
+## H2: Factorio's recipe notifications (Settings → Interface → "Enable recipe notifications", on by
+## default, read from Factorio's config.ini as the other interface settings): the recipes a finished
+## research unlocks carry Factorio's notification mark (core/graphics/icons/mip/notification.png, the
+## yellow "!") on their slot, here and in a machine's recipe chooser (production_panels.gd), and their
+## group's tab carries it too, until the mouse goes over the recipe in either, as in Factorio (hovering
+## clears it). The bridge's character has no player, so the marks are the client's own for the session
+## (UiModel.recipe_notes), not LuaPlayer.get_recipe_notifications(). `--recipe-notifications=off`: none,
+## as before.
+static var notes_on := Switches.on("--recipe-notifications")
+## Factorio's notification sprite: 20 pixels drawn at half (utility-sprites.lua `notification`).
+const NOTE_SIZE := 10
+const NOTE_NAME := "RecipeNotification"
 
 ## Rows of recipes visible at once, with and without tabs (the panel then matches the inventory).
 const ROWS_WITH_TABS := 6
@@ -55,32 +89,61 @@ func _ready() -> void:
 	_scroll.add_child(_grid)
 	model.recipes_changed.connect(_rebuild)
 	model.inventory_changed.connect(_refresh_counts)
+	set_process(false)
+	model.research_done.connect(_note_research)
 	visibility_changed.connect(func() -> void:
 		if not is_visible_in_tree():
 			return
-		if _rebuild_stale:
+		if _rebuild_stale or _pre_plan.size() > 0:
 			_rebuild()
-		elif _counts_stale:
-			_refresh_counts())
+		else:
+			if _counts_stale:
+				_refresh_counts()
+			_refresh_notes())
 	_rebuild()
 
 
 ## The whole grid is built again only while it shows: a new recipe list or details (`recipes`,
 ## `rdet`, `craftable` all end in recipes_changed) cost 16-27 ms a time on the owner's save, while
-## the panel was shut. Built when it next shows.
+## the panel was shut. Built when it next shows (or, before its first build, in slices while shut).
 var _rebuild_stale := false
+## The tab strip's groups and the grid's shown recipes as last built ("" = none yet).
+var _tabs_sig := ""
+var _grid_sig := ""
+## A hidden first build in progress: the cells still to add (a recipe Dictionary, or null for an
+## empty cell) from `_pre_next`, for the grid `_pre_sig`.
+var _pre_plan: Array = []
+var _pre_next := 0
+var _pre_sig := ""
+## Whether a build has made recipe cells yet (the panel's first, in _ready, has none before join).
+var _built_recipes := false
 
 
 func _rebuild() -> void:
 	if is_inside_tree() and not is_visible_in_tree():
 		_rebuild_stale = true
+		if prebuild and not _built_recipes and not model.recipes.is_empty():
+			_start_prebuild()
 		return
 	_rebuild_stale = false
+	_set_tabs()
+	_fill_grid()
+	_mark_tabs()
+
+
+## The group tabs, made again only when the groups changed (`--crafting-rebuild=old`: every time).
+func _set_tabs() -> void:
 	if model.groups.size() > 0 and not model.groups.has(_group):
 		_group = model.groups[0]
 	var with_tabs := model.groups.size() > 1
 	_tab_strip.visible = with_tabs
 	_scroll.custom_minimum_size.y = Kit.px(Kit.SLOT * (ROWS_WITH_TABS if with_tabs else ROWS))
+	var sig := ",".join(PackedStringArray(model.groups))
+	if keep_grid and sig == _tabs_sig and _tabs.get_child_count() == (model.groups.size() if with_tabs else 0):
+		for t in _tabs.get_children():
+			(t as Button).set_pressed_no_signal(str(t.get_meta("group", "")) == _group)
+		return
+	_tabs_sig = sig
 	for child in _tabs.get_children():
 		_tabs.remove_child(child)  # out of the layout now, not at the end of the frame
 		child.queue_free()
@@ -88,17 +151,41 @@ func _rebuild() -> void:
 	if with_tabs:
 		for g in model.groups:
 			_tabs.add_child(_tab(str(g)))
-	_fill_grid()
 
 
-## Ctrl+F: shows the search field and puts the keys in it.
-func focus_search() -> void:
+## Ctrl+F: shows the search field and puts the keys in it. `typed` (I4, a letter typed over the
+## panel): the search starts with it in place of what it held.
+func focus_search(typed := "") -> void:
 	search.visible = true
 	search.grab_focus()
-	search.select_all()
+	start_search(search, typed)
+
+
+## A search field just focused: its text selected (Ctrl+F; typing replaces it), or `typed` in its
+## place with the caret after it (I4), the field told of the change as if typed.
+static func start_search(box: LineEdit, typed: String) -> void:
+	if typed == "":
+		box.select_all()
+		return
+	box.text = typed
+	box.caret_column = typed.length()
+	box.text_changed.emit(typed)
+
+
+## Enter in a search field leaves it, the text kept (Factorio 2.1.7); `--type-search=off`: as before
+## (Godot's LineEdit kept the focus).
+static func search_enter(box: LineEdit, event: InputEvent) -> bool:
+	var key := event as InputEventKey
+	if not type_search or key == null or not key.pressed or not (key.keycode in [KEY_ENTER, KEY_KP_ENTER] or key.physical_keycode in [KEY_ENTER, KEY_KP_ENTER]):
+		return false
+	box.release_focus()
+	box.accept_event()
+	return true
 
 
 func _on_search_key(event: InputEvent) -> void:
+	if search_enter(search, event):
+		return
 	var key := event as InputEventKey
 	if key != null and key.pressed and key.physical_keycode == KEY_ESCAPE:
 		search.text = ""
@@ -111,6 +198,7 @@ func _on_search_key(event: InputEvent) -> void:
 func _tab(group: String) -> Button:
 	var b := Button.new()
 	b.theme_type_variation = "FTab"
+	b.set_meta("ui_click", "filter_group_tab")  # Factorio's item-group tab: gui-square-button-large
 	b.toggle_mode = true
 	b.button_pressed = group == _group
 	b.focus_mode = Control.FOCUS_NONE
@@ -132,17 +220,38 @@ func _tab(group: String) -> Button:
 			(t as Button).set_pressed_no_signal(t == b)
 		_fill_grid()
 	b.pressed.connect(pick)
+	b.set_meta("group", group)
 	return b
 
 
 func _fill_grid() -> void:
-	for child in _grid.get_children():
-		_grid.remove_child(child)  # out of the layout now, not at the end of the frame
-		child.queue_free()
+	var plan := _grid_plan()
+	var sig: String = plan[0]
+	if keep_grid and _pre_plan.size() > 0 and sig == _pre_sig:
+		_prebuild_step(_pre_plan.size())  # opened before the hidden build ended: the rest now
+	if keep_grid and sig == _grid_sig and _pre_plan.is_empty():
+		_restyle()  # the same cells: counts, red, tooltips and notification marks only
+		_refresh_notes()
+		return
+	_pre_plan = []
+	set_process(false)
+	_clear_grid()
+	for cell in plan[1]:
+		_grid.add_child(_cell(cell))
+	_grid_sig = sig
+	_built_recipes = _built_recipes or not model.recipes.is_empty()
+
+
+## The grid's cells as the model stands: [signature, cells], each cell a recipe Dictionary or null
+## (an empty cell); the signature: the search, the tab and each shown recipe's name, subgroup, icon and
+## ingredients (its slot's hover lights are made from them). Each subgroup starts a row, as in Factorio; at least the panel's rows are filled.
+func _grid_plan() -> Array:
+	var cells: Array = []
+	var parts := PackedStringArray()
 	var with_tabs := model.groups.size() > 1
-	var cells := 0
 	var subgroup := ""
 	var query := search.text.strip_edges().to_lower() if search != null else ""
+	parts.append("%s|%s|%s" % [query, with_tabs, _group if with_tabs and query == "" else ""])
 	for r in model.recipes:
 		if query != "":
 			var name := str(r["name"])
@@ -150,17 +259,69 @@ func _fill_grid() -> void:
 				continue
 		elif with_tabs and r["group"] != _group:
 			continue
-		if r["subgroup"] != subgroup and cells % Kit.COLUMNS != 0:
-			while cells % Kit.COLUMNS != 0:  # each subgroup starts a row, as in Factorio
-				_grid.add_child(Kit.empty_cell())
-				cells += 1
+		if r["subgroup"] != subgroup and cells.size() % Kit.COLUMNS != 0:
+			while cells.size() % Kit.COLUMNS != 0:
+				cells.append(null)
 		subgroup = r["subgroup"]
-		_grid.add_child(_recipe_slot(r))
-		cells += 1
+		cells.append(r)
+		parts.append("%s/%s/%s/%s" % [r["name"], subgroup, _icon_item(r), r.get("ingredients", [])])
 	var rows := ROWS_WITH_TABS if with_tabs else ROWS
-	while cells < rows * Kit.COLUMNS or cells % Kit.COLUMNS != 0:
-		_grid.add_child(Kit.empty_cell())
-		cells += 1
+	while cells.size() < rows * Kit.COLUMNS or cells.size() % Kit.COLUMNS != 0:
+		cells.append(null)
+	return [";".join(parts), cells]
+
+
+func _cell(cell: Variant) -> Control:
+	return Kit.empty_cell() if cell == null else _recipe_slot(cell)
+
+
+func _clear_grid() -> void:
+	for child in _grid.get_children():
+		_grid.remove_child(child)  # out of the layout now, not at the end of the frame
+		child.queue_free()
+
+
+## E: the first build while shut, in slices (`_process`). A change of the shown recipes on the way
+## starts it again; one of counts only is restyled when the panel shows.
+func _start_prebuild() -> void:
+	_set_tabs()  # picks the shown tab the plan follows
+	var plan := _grid_plan()
+	if _pre_plan.size() > 0 and plan[0] == _pre_sig:
+		_counts_stale = true
+		return
+	_clear_grid()
+	_pre_sig = plan[0]
+	_pre_plan = plan[1]
+	_pre_next = 0
+	set_process(true)
+
+
+func _process(_delta: float) -> void:
+	if _pre_plan.is_empty():
+		set_process(false)
+		return
+	_prebuild_step(PREBUILD_CELLS)
+
+
+## Adds up to `n` of the hidden build's cells; the last one makes the grid current.
+func _prebuild_step(n: int) -> void:
+	var end := mini(_pre_plan.size(), _pre_next + n)
+	for i in range(_pre_next, end):
+		_grid.add_child(_cell(_pre_plan[i]))
+	_pre_next = end
+	if _pre_next < _pre_plan.size():
+		return
+	_pre_plan = []
+	set_process(false)
+	_grid_sig = _pre_sig
+	_built_recipes = true
+	_rebuild_stale = false
+	_counts_stale = true  # counts as they were while it was built: restyled when the panel shows
+
+
+## Whether a hidden first build is still under way (tests, probes).
+func prebuilding() -> bool:
+	return _pre_plan.size() > 0
 
 
 func _recipe_slot(r: Dictionary) -> Slot:
@@ -169,22 +330,34 @@ func _recipe_slot(r: Dictionary) -> Slot:
 	s.item = _icon_item(r)
 	s.set_meta("recipe", name)
 	_style_recipe(s, r)
+	if model.recipe_notes.has(name) and notes_shown():
+		add_note(s)
+	s.mouse_entered.connect(func() -> void: clear_note(name, s))
 	var craft := func(button_index: int, shift: bool) -> void:
 		if button_index == MOUSE_BUTTON_MIDDLE:
 			return
 		var cur := model.recipe(name)
 		if not bool(cur.get("hand", true)):
-			_show_notice("Cannot be crafted by hand")
+			_show_notice("Cannot be crafted by hand", true)
 			return
 		var n := 5 if button_index == MOUSE_BUTTON_RIGHT else 1
 		if shift:  # Factorio: as many as the inventory has ingredients for
 			n = maxi(1, int(cur.get("craftable", 1)))
 		model.craft(name, n)
 	s.clicked.connect(craft)
+	# I2: its ingredients light up in the inventory while hovered, as Factorio's crafting menu does.
+	var ingredients: Array = []
+	for ing in r.get("ingredients", []):
+		if ing is Array and not (ing as Array).is_empty():
+			ingredients.append(str(ing[0]))
+	model.hover_lights(s, "craft:" + name, ingredients)
 	return s
 
 
-func _show_notice(text: String) -> void:
+## `refused`: a refused action, said with Factorio's cannot_build (v032-snd-w2b; --action-sounds).
+func _show_notice(text: String, refused := false) -> void:
+	if refused:
+		ActionSounds.refuse_sound(ActionSounds.REFUSE)
 	var p := get_parent()
 	while p != null:
 		if p.has_method("hud_message"):
@@ -208,7 +381,7 @@ func _tip_lines(r: Dictionary) -> Array:
 ## ui_model.short_ingredients); a Total raw item red, as have/need, when fewer are held than one
 ## craft breaks down to. Without (an assembler's recipe chooser, J14) nothing is red.
 static func recipe_tip_lines(m, r: Dictionary, inventory := true) -> Array:
-	var lines: Array = []
+	var lines: Array = preload("res://scripts/ui/factorio/mod_owners.gd").lead("recipe", str(r.get("name", "")), [])  # E5: "Base mod › Space Age"
 	var short: Dictionary = m.short_ingredients(r) if inventory else {}
 	if not r.get("ingredients", []).is_empty():
 		lines.append(["Ingredients:"])
@@ -225,7 +398,10 @@ static func recipe_tip_lines(m, r: Dictionary, inventory := true) -> Array:
 		for p in products:
 			if p is Array and p.size() >= 2:
 				lines.append(["%s × %s" % [_amount(float(p[1])), Kit.pretty(str(p[0]))], str(p[0])])
-	var raw: Dictionary = m.total_raw(str(r.get("name", "")), r)
+	# Settings → Interface → "Show total raw in recipe tooltips" (Factorio's, on by default) off: none.
+	var raw: Dictionary = {"too_complex": false, "expanded": false}
+	if bool(Settings.get_value("interface", "show_total_raw")):
+		raw = m.total_raw(str(r.get("name", "")), r)
 	if bool(raw["too_complex"]):
 		lines.append(["Total raw:"])
 		lines.append(["Too complex to calculate", "", Kit.DISABLED_TEXT])
@@ -297,9 +473,104 @@ func _refresh_counts() -> void:
 	if not is_visible_in_tree():
 		_counts_stale = true
 		return
+	_restyle()
+
+
+func _restyle() -> void:
 	_counts_stale = false
 	for child in _grid.get_children():
 		if child is Slot and child.has_meta("recipe"):
 			var r := model.recipe(str(child.get_meta("recipe")))
 			if not r.is_empty():
 				_style_recipe(child, r)
+
+
+## Whether recipe notifications show: the switch and Settings → Interface → "Enable recipe notifications".
+static func notes_shown() -> bool:
+	return notes_on and bool(Settings.get_value("interface", "recipe_notifications"))
+
+
+## A research finished (`rdone`): the recipes it unlocks get the notification mark.
+func _note_research(done: Array, _more: int, _tick: int) -> void:
+	if not notes_shown():
+		return
+	var added := false
+	for d in done:
+		var tech = model.techs.get(str((d as Dictionary).get("name", ""))) if d is Dictionary else null
+		if not (tech is Dictionary):
+			continue
+		for e in Wire.array((tech as Dictionary).get("effects")):
+			if e is Array and (e as Array).size() >= 2 and str(e[0]) == "unlock-recipe":
+				model.recipe_notes[str(e[1])] = true
+				added = true
+	if not added:
+		return
+	if is_inside_tree() and not is_visible_in_tree():
+		_rebuild_stale = true
+		return
+	for child in _grid.get_children():
+		if child is Slot and child.has_meta("recipe") and model.recipe_notes.has(str(child.get_meta("recipe"))):
+			add_note(child)
+	_mark_tabs()
+
+
+## The mouse over a recipe: its notification goes, as in Factorio.
+func clear_note(name: String, s: Control) -> void:
+	if not model.recipe_notes.erase(name):
+		return
+	remove_note(s)
+	_mark_tabs()
+
+
+## Factorio's mark in the top left corner of a slot or tab (once).
+static func add_note(c: Control) -> void:
+	if c.get_node_or_null(NOTE_NAME) != null:
+		return
+	var mark := TextureRect.new()
+	mark.name = NOTE_NAME
+	mark.texture = GuiAssets.core_sprite("icons/mip/notification.png")
+	mark.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	mark.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	mark.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	mark.position = Kit.pxv(2, 2)
+	mark.size = Kit.pxv(NOTE_SIZE, NOTE_SIZE)
+	c.add_child(mark)
+
+
+## The mark off a slot or tab.
+static func remove_note(c: Control) -> void:
+	var mark := c.get_node_or_null(NOTE_NAME)
+	if mark != null:
+		c.remove_child(mark)
+		mark.queue_free()
+
+
+## A group's tab carries the mark while one of its recipes (in the panel) has one.
+func _mark_tabs() -> void:
+	var marked := {}
+	if notes_shown():
+		for r in model.recipes:
+			if model.recipe_notes.has(str(r["name"])):
+				marked[str(r["group"])] = true
+	mark_group_tabs(_tabs, marked)
+
+
+## Marks the tabs (children with a "group" meta) whose group is in `marked`, unmarks the rest.
+static func mark_group_tabs(tabs: Node, marked: Dictionary) -> void:
+	for t in tabs.get_children():
+		if marked.has(str(t.get_meta("group", ""))):
+			add_note(t)
+		else:
+			remove_note(t)
+
+
+## The marks as the notes are now (one cleared in a machine's recipe chooser meanwhile goes).
+func _refresh_notes() -> void:
+	var shown := notes_shown()
+	for child in _grid.get_children():
+		if child is Slot and child.has_meta("recipe"):
+			if shown and model.recipe_notes.has(str(child.get_meta("recipe"))):
+				add_note(child)
+			else:
+				remove_note(child)
+	_mark_tabs()

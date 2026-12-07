@@ -904,7 +904,18 @@ func _rocket_launch_vfx() -> void:
 	check(shaft_obj.clamps >= 0.99 and clamped_up and rocket_mover.visible and vfx.smoke_count() == 0 and not shaft_obj.pit_light.visible,
 		"SILO_UP engages hold-down clamps silently with zero idle smoke or idle light")
 
-	# Launch sequence: clamps retract, 5-act plume + sparks + pyroclastic smoke + blast ring fire cleanly.
+	# Launch sequence: clamps retract, 5-act plume + sparks + pyroclastic smoke + blast ring fire cleanly,
+	# and side engine nozzles drive angled side plumes & hill-lifted throat shader.
+	var rocket_mesh := ModelLibrary.mesh_for("rocket-silo-rocket")
+	var side_nozzles := ModelLibrary.rocket_side_nozzles("rocket-silo-rocket")
+	var ph_mesh := ModelLibrary.mesh_for("rocket-silo-rocket@builtin:placeholders")
+	var ph_nozzles := ModelLibrary.rocket_side_nozzles("rocket-silo-rocket@builtin:placeholders")
+	var side_detect_ok := (rocket_mesh == null or (side_nozzles.size() == 2
+		and absf((side_nozzles[0]["dir"] as Vector3).x) > 0.20
+		and (side_nozzles[0]["dir"] as Vector3).y < -0.5)) and (ph_mesh == null or ph_nozzles.size() == 4)
+	check(side_detect_ok,
+		"auto-detected side engine nozzles for rocket models (default=%d, placeholders=%d)" % [side_nozzles.size(), ph_nozzles.size()])
+
 	rlayer._on_launch(77, Vector2(24.0, 24.0), "")
 	for _step in 30:
 		rlayer._process(0.25)
@@ -913,6 +924,17 @@ func _rocket_launch_vfx() -> void:
 	var launch_dict: Dictionary = rlayer._launches[0]
 	var plume: Variant = launch_dict.get("plume")
 	var plume_on: bool = plume != null and plume.root.visible
+	var throat_shader_ok: bool = plume != null and (plume.throat_mat is ShaderMaterial)
+	var side_plume_ok := true
+	if plume != null and not side_nozzles.is_empty():
+		var active_sides: Array = plume.side_plumes
+		side_plume_ok = active_sides.size() == side_nozzles.size()
+		for sp_var: Variant in active_sides:
+			var sp: Dictionary = sp_var
+			var sp_root: Node3D = sp["root"]
+			var plen := float((sp["core_mat"] as ShaderMaterial).get_shader_parameter("plume_length"))
+			if (-sp_root.basis.y).y >= -0.85 or plen <= 1.0 or plen >= 6.0:
+				side_plume_ok = false
 	var shaft_lit: bool = shaft_obj.fire_glow > 0.5 and shaft_obj.pit_light.visible and shaft_obj.ring.visible and shaft_obj.clamps < 0.05
 	for _step in 10:
 		rlayer._process(0.25)
@@ -920,8 +942,8 @@ func _rocket_launch_vfx() -> void:
 	world_stub.working[77] = RocketsScript.SILO_CLOSING
 	for _step in 12:
 		rlayer._process(0.25)
-	check(pre_liftoff_smoke > 20 and pre_liftoff_sparks > 0 and plume_on and shaft_lit and lifted and shaft_obj.lift < 0.5,
-		"5-act launch retracts clamps, drives plume/sparks/smoke/ring, and SILO_CLOSING lowers cradle")
+	check(pre_liftoff_smoke > 20 and pre_liftoff_sparks > 0 and plume_on and throat_shader_ok and side_plume_ok and shaft_lit and lifted and shaft_obj.lift < 0.5,
+		"5-act launch retracts clamps, drives side & main plumes/sparks/smoke/ring, and SILO_CLOSING lowers cradle")
 
 	rlayer.reset()
 	check(vfx.shaft_count() == 0 and vfx.smoke_count() == 0 and vfx.spark_count() == 0 and rlayer._launches.is_empty(),
@@ -967,12 +989,33 @@ func _collectors() -> void:
 		for i in int(round(seconds * 60.0)):
 			layer._process(dt)
 			layer.advance(5, base, dt)
+	# --collector-cache: every part's transform the same with the cache as worked out from scratch.
+	var parity := func(arm: int) -> Array:
+		var worst := 0.0
+		var c: Variant = layer._collectors.get(5)
+		if c == null or arm >= c.list.size():
+			return [INF, 0]
+		for part: ModelLibrary.AnimPart in parts.values():
+			var was_on: bool = CollectorLayer.cache_on
+			CollectorLayer.cache_on = true
+			var cached: Transform3D = layer._arm_transform(c, c.list[arm], part)
+			var again: Transform3D = layer._arm_transform(c, c.list[arm], part)
+			CollectorLayer.cache_on = false
+			var fresh: Transform3D = layer._arm_transform(c, c.list[arm], part)
+			CollectorLayer.cache_on = was_on
+			worst = maxf(worst, maxf((cached.origin - fresh.origin).length(), (cached.basis.x - fresh.basis.x).length()
+				+ (cached.basis.y - fresh.basis.y).length() + (cached.basis.z - fresh.basis.z).length()))
+			if again != cached:
+				worst = INF
+		return [worst, parts.size()]
+	var parity_worst := 0.0
 	layer.handle({"t": "acol", "l": [[5, 1, 200, 1, []]]})
 	var chunk := {"name": "metallic-asteroid-chunk", "position": Vector2(10, 14), "velocity": Vector2.ZERO}
 	cm.set_chunks([chunk])
 	var rest := base * CollectorLayer.HEAD_REST
 	var far := rest.distance_to(Vector3(10, CollectorLayer.CHUNK_HEIGHT, 14))
 	run.call(0.2)
+	parity_worst = maxf(parity_worst, parity.call(0)[0])
 	var head := layer.head_of(5)
 	check(layer.arm_state(5)[0] == "reach" and absf(head.distance_to(rest) - 12.0 * 0.2) < 0.15,
 		"collectors: the head flies at the chunk at the arm's speed, 0.2 tiles a tick (%.2f tiles in 0.2 s)" % head.distance_to(rest))
@@ -985,7 +1028,9 @@ func _collectors() -> void:
 	run.call((far - CollectorLayer.HEAD_RADIUS) / 12.0 - 0.2 + 0.05)
 	check(layer.arm_state(5) == ["back", "metallic-asteroid-chunk"] and chunk.get("held", false),
 		"collectors: the head takes the chunk when it reaches it (%.2f s for %.1f tiles) and pulls it in" % [(far - 0.6) / 12.0, far])
+	parity_worst = maxf(parity_worst, parity.call(0)[0])
 	run.call(far / 12.0 + 0.1)
+	parity_worst = maxf(parity_worst, parity.call(0)[0])
 	check(layer.arm_state(5) == ["idle", ""] and layer.head_of(5).distance_to(rest) < 0.01,
 		"collectors: the arm is back at rest and the chunk dropped in")
 	cm.set_chunks([])
@@ -1011,6 +1056,8 @@ func _collectors() -> void:
 	cm.set_chunks([{"name": "metallic-asteroid-chunk", "position": Vector2(8, 13), "velocity": Vector2.ZERO},
 		{"name": "oxide-asteroid-chunk", "position": Vector2(13, 13), "velocity": Vector2.ZERO}])
 	run.call(0.2)
+	parity_worst = maxf(parity_worst, maxf(parity.call(0)[0], parity.call(1)[0]))
+	check(parity_worst < 1e-5, "collectors: --collector-cache gives every part the transform worked out from scratch (reach, back, rest, a second arm; worst %.6f)" % parity_worst)
 	check(layer.arm_state(5, 0)[0] == "reach" and layer.arm_state(5, 1)[0] == "reach"
 		and layer.head_of(5, 0).distance_to(layer.head_of(5, 1)) > 1.0, "collectors: two arms go for two chunks at once")
 	# G10: switched off (2), arms reaching out turn back and fold home; held (0) they'd stay out.

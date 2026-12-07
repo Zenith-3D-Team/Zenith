@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Lighting, sky and weather</title>
+<meta name="zenith-doc" content="group=World &amp; rendering; order=5; summary=How the game's time of day becomes sun, ambient light, sky, clouds, lamps and shadows, and where weather and space platforms change it.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+.sw{font-size:13px}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+select,label{font-size:14px}
+
+.controls button,.controls select,.controls input[type=range]{min-height:32px}
+.controls input[type=range]{min-width:120px;flex:1 1 140px;max-width:260px}
+.fig canvas{touch-action:pan-y;width:100%}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--muted);margin:6px 0}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.stat b{color:var(--fg)}
+.fig svg[width="1040"]{min-width:760px}.fig svg[width="700"]{min-width:520px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Lighting, sky and weather</h1>
+<p class="lead">Factorio only tells the client two numbers about the sky: the time of day and how dark it is. Zenith turns those into a moving sun, an ambient light, a sky dome with stars and clouds, shadows, lamps that switch on one by one, and, on Nauvis with the Immersive Weather add-on, rain and storms.</p>
+
+<h2>What it does and why</h2>
+<p>The bridge sends a <code>sky</code> message once a second: <code>d</code> the daytime in thousandths (0 is noon, 500 midnight) and <code>n</code> the darkness in thousandths (0 in daylight, about 850 at night). <code>main.gd</code> eases the darkness, divides it by 0.85 to get a 0-1 "night" value and hands both to <code>sky.gd</code>'s <code>apply()</code>, which sets the sun light, the ambient light, the sky dome's colours and the cloud and haze shaders in one place. Lamps read the raw darkness themselves.</p>
+<p>Each planet has its own look, copied from the <code>surface_render_parameters</code> of its planet prototype: Nauvis, Gleba and Fulgora have cloud shadows; Vulcanus, Gleba and Aquilo have a haze (strengths 0.045, 0.025, 0.02 in the table); Fulgora has lightning at night. A space platform keeps its own sky (<code>space_sky.gdshader</code>) and lights the shade with a fixed ambient level.</p>
+
+<h2>Diagram: one second of sky data to a lit frame</h2>
+<figure class="fig">
+<svg viewBox="0 0 1040 300" width="1040" height="300" role="img" aria-label="Sky message to sky.gd to light, shaders, lamps and shadows">
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+<rect class="box a" x="10" y="20" width="190" height="90" rx="8"/><text x="105" y="44" text-anchor="middle">Bridge: sky.lua</text><text class="m" x="105" y="66" text-anchor="middle">sky: d (daytime), n (darkness)</text><text class="m" x="105" y="84" text-anchor="middle">once a second</text>
+<rect class="box b" x="260" y="20" width="250" height="150" rx="8"/><text x="385" y="44" text-anchor="middle">main.gd</text><text class="m" x="385" y="66" text-anchor="middle">_darkness eased to the message</text><text class="m" x="385" y="84" text-anchor="middle">night = darkness / 0.85</text><text class="m" x="385" y="108" text-anchor="middle">night vision: armour grid on</text><text class="m" x="385" y="126" text-anchor="middle">and darkness &gt;= 0.5, eased</text><text class="m" x="385" y="150" text-anchor="middle">calls sky.apply()</text>
+<rect class="box b" x="570" y="20" width="230" height="150" rx="8"/><text x="685" y="44" text-anchor="middle">world/sky.gd</text><text class="m" x="685" y="66" text-anchor="middle">PLANETS table per planet</text><text class="m" x="685" y="84" text-anchor="middle">sun_model(): elevation, colour</text><text class="m" x="685" y="102" text-anchor="middle">sun + ambient light, sky dome</text><text class="m" x="685" y="120" text-anchor="middle">clouds, haze, lightning</text><text class="m" x="685" y="138" text-anchor="middle">WeatherState overrides on top</text>
+<rect class="box b" x="850" y="20" width="180" height="250" rx="8"/><text x="940" y="44" text-anchor="middle">What it lights</text><text class="m" x="940" y="68" text-anchor="middle">planet_sky.gdshader</text><text class="m" x="940" y="86" text-anchor="middle">cloud_shadows.gdshader</text><text class="m" x="940" y="110" text-anchor="middle">sun_shadows.gd (shadow map)</text><text class="m" x="940" y="134" text-anchor="middle">water tint, god rays,</text><text class="m" x="940" y="152" text-anchor="middle">pollution haze</text><text class="m" x="940" y="176" text-anchor="middle">looks.gd (Cinematic,</text><text class="m" x="940" y="194" text-anchor="middle">night vision grade)</text>
+<rect class="box b" x="260" y="200" width="540" height="85" rx="8"/><text x="530" y="222" text-anchor="middle">lamp_lights.gd (reads the raw darkness itself)</text><text class="m" x="530" y="244" text-anchor="middle">lamp on at its own point between darkness 0.3 and 0.5; all on at 0.5</text><text class="m" x="530" y="262" text-anchor="middle">powered lamps only (st / pw); up to 48 real lights, the rest in a lightmap</text>
+<path class="ar" d="M200 65H260" marker-end="url(#h)"/><path class="ar" d="M510 95H570" marker-end="url(#h)"/><path class="ar" d="M800 95H850" marker-end="url(#h)"/><path class="ar" d="M385 170V200" marker-end="url(#h)"/>
+</svg>
+<figcaption>The lamps do not wait for the sky model: they use the game's darkness directly, as Factorio's lamps do.</figcaption></figure>
+
+<h2>Interactive: a day on one planet</h2>
+<p>Drag the time of day. The numbers are computed with the real constants from <code>sky.gd</code> and <code>lamp_lights.gd</code>: darkness is 0 until daytime 0.25, rises to 0.85 at 0.45, stays there until 0.55 and is back to 0 at 0.75. The dot is the sun (or, at night, the light that stands in for the moon). Eight lamps with unit numbers 1 to 8 each switch on at their own darkness between 0.3 and 0.5.</p>
+<div class="fig">
+<div class="controls">
+<label>Daytime <input type="range" id="l_d" min="0" max="1" step="0.001" value="0.35"></label>
+<button id="l_play">Play</button>
+<label>Planet <select id="l_pl"></select></label>
+<label>Sun model <select id="l_mod"><option value="plain">plain blend (no sunset)</option><option value="set">sunset model</option></select></label>
+<label><input type="checkbox" id="l_nv"> Night vision armour</label>
+</div>
+<canvas id="l_cv" height="330"></canvas>
+<div class="stat" id="l_stat"></div>
+<div class="legend"><span><i style="background:var(--accent)"></i>sun / moon light</span><span><i style="background:var(--ok)"></i>lamp lit</span><span><i style="background:var(--line)"></i>lamp off</span></div>
+<figcaption>The planet colours, sun and ambient energies and the day/night curves are the code's values. The sky strip is a flat gradient of the planet's zenith and horizon colours, a sketch of what the sky shader paints, not a render. The sun and ambient energies are the planet's own, before a look's multipliers, and the sun is drawn where the sky model puts it, which the default Factorio look then holds still. Play speed is an illustration (a real Nauvis day is longer).</figcaption>
+</div>
+
+<h2>The parts, in plain words</h2>
+<ul>
+<li><strong>Two models of the sun.</strong> The <em>plain blend</em> (the Factorio and Classic looks, where <code>twilight</code> is 0) fades the sun's and ambient light's colour and energy between a day and a night value and moves the sun on a simple arc. The default Factorio look does not even do that: it holds the sun still at one angle (pitch -42, yaw -112) so shadows fall as Factorio's do, and only lets the sky itself sunset a little (<code>sky_twilight</code> 0.35). The sun crosses the sky in Classic Zenith and in add-on looks that set no fixed angle; the Cinematic shaders look has a "sunset" setting that drives the sunset model. The <em>sunset model</em> (<code>sun_model()</code>) drives everything from one value, the sun's elevation: it follows the time of day while it is high and the game's darkness as it goes below the horizon (60 degrees at noon, 18 at dusk, -8 when set), reddening the light by how much air it crosses and handing over to a moon-like light with no pop. A light lower than 14 degrees still lights from 14 (<code>LIGHT_FLOOR</code>), because a shadow map's texels stretch badly at low angles.</li>
+<li><strong>Shadows.</strong> <code>sun_shadows.gd</code> fits one shadow map to the ground the camera sees, just past the furthest ground in view, instead of Godot's cascades over the whole range (the cascades only take over in first person or a low tilt). Per quality (shadow atlas size and the furthest the shadows reach): Low 2048 and 80 tiles, Medium 4096 and 110, High 4096 and 150, Ultra 8192 and 200. <em>Measured on a copy of the owner's save, High, noon:</em> the fitted map cost 2.2 ms of GPU and 0.7 ms of render CPU a frame less than the fixed four-split setup.</li>
+<li><strong>Orthographic views.</strong> Godot sizes an orthographic camera's shadow splits from its far plane (2000 tiles, 4,710 with Distant Horizon), not the shadow distance, so Factorio's view (F6), F7 and the map's remote view lost every shadow but the trees'. Since 0.3.2 the split fractions are set from the camera's range to end just past the ground in view (<code>--ortho-shadows=old</code> puts the fixed fractions 0.1 / 0.2 / 0.5 back).</li>
+<li><strong>Tree shadows.</strong> Solid crown "hulls" and coarser wood shadow indices, plus a fourth far tree level of detail (<code>--tree-impostor=off</code> turns these off), and rounded, LOD0, real near-tree shadow shapes (<code>--tree-shadow-shape=old</code>, <code>--near-tree-real-shadows=off</code>).</li>
+<li><strong>Lamps and night vision.</strong> A lit lamp glows with Factorio's own light picture and its nearest ones get a real light that reaches 18 tiles; past the detailed zone, lamps are splatted into a 512x512 HDR lightmap (<code>f3d_lamp_light</code>, Settings, Graphics, Far lamp lighting). At low power a lamp glows dimmer. A lamp set to Always on is lit by day too, with a fainter glow. Night vision turns on in the game by itself past half darkness while the armour has power, so the client eases a brighter, greener grade in at 2 per second.</li>
+<li><strong>Clouds.</strong> Drawn in the sky dome and as drifting soft shadows over the ground (one full-screen pass, <code>cloud_shadows.gdshader</code>); <code>CLOUD_HEIGHT</code> is 70. Nauvis, Gleba and Fulgora have cloud shadows at opacity 0.25; Vulcanus and Aquilo have none (cover 1.0). Settings, Graphics, clouds turns them off.</li>
+<li><strong>Immersive Weather (add-on, version 0.3.5).</strong> Nauvis only; 12 weather states (Open Skies, Sunny, Fair, Partly Cloudy, Hazy Sun, Overcast, Heavy Overcast, Light Drizzle, Steady Rain, Heavy Downpour, Thunderstorm, Severe Thunderstorm). It changes the sky through <code>api.weather</code> (<code>WeatherState</code>): scales and tints for sun, ambient, sky, clouds, wind, plus surface wetness and puddles. Off on other planets and on platforms, and <code>--addon-weather=off</code> ignores it.</li>
+<li><strong>Space platforms.</strong> No air to light the shade: the ambient light is 0.65 of the planet's by day (<code>SPACE_AMBIENT</code>, the owner's choice) and turns a cold neutral colour, while the sun keeps its direction and strength; space itself is near black. <code>--space-ambient=&lt;0-4&gt;</code> or the lighting debug menu's slider changes it live.</li>
+</ul>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>Time:</strong> the <code>sky</code> message is once a second, so every frame <code>main.gd</code> moves its drawn daytime (the short way round the clock) and darkness a step towards the last message's (<code>_daytime</code>, <code>_darkness</code>). The platform message <code>plat</code> also lists each planet's ticks per day and daytime.</li>
+<li><strong>Lamps:</strong> each powered lamp's state comes in <code>st</code>; one reported without power (<code>pw</code>) stays dark; a brownout (<code>low_power</code>) counts as working so a short dip no longer switches every lamp off at once (<code>/f3d-perf st_low_power</code>). Far lamps ride the entity record as light hints: <code>extra.lp</code> (bit 0 powered, bit 1 Always on) and <code>extra.lc</code> (colour when not white).</li>
+<li><strong>Lightning</strong> is the game's strike (<code>lt</code>) flashing the sky and ground, or, in Immersive Weather, visual only (zero Factorio damage).</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>What "off" / "old" gives</th></tr>
+<tr><td><code>--ortho-shadows</code></td><td>on</td><td><code>=old</code>: fixed cascade fractions 0.1 / 0.2 / 0.5 in orthographic views</td></tr>
+<tr><td><code>--tree-impostor</code></td><td>on</td><td><code>=off</code>: no crown shadow hulls, no 4th far tree level</td></tr>
+<tr><td><code>--tree-shadow-shape</code></td><td>on</td><td><code>=old</code>: the earlier tree shadow shapes</td></tr>
+<tr><td><code>--near-tree-real-shadows</code></td><td>on</td><td><code>=off</code>: near trees without their real shadows</td></tr>
+<tr><td><code>--space-ambient</code></td><td>0.65</td><td><code>=&lt;0-4&gt;</code> sets the platform ambient level</td></tr>
+<tr><td><code>--addon-weather</code></td><td>on</td><td><code>=off</code>: ignore add-ons' sky, cloud and wetness overrides</td></tr>
+<tr><td><code>--cloud-ray-opt</code></td><td>on</td><td><code>=off</code>: fixed volumetric cloud ray-march steps (Cinematic shader)</td></tr>
+<tr><td><code>--signal-omni-lights</code></td><td>off</td><td><code>=on</code>: pooled real lights on rail signals again</td></tr>
+<tr><td><code>--lamp-radius</code></td><td>new reach</td><td><code>=old</code>: lamp range 7, attenuation 1</td></tr>
+<tr><td><code>--far-lights</code></td><td>on</td><td><code>=old</code>: the fixed 48 lights, no lightmap</td></tr>
+</table></div>
+<p>Key numbers (constants in the code): darkness 0 / 0.85 with the ramps at daytime 0.25, 0.45, 0.55, 0.75; lamps on between darkness 0.3 and 0.5; 48 real lamp lights; detailed lamp lights 64 / 128 / 224 / 288 at Low / Medium / High / Ultra level of detail; a lamp's light reaches 18 tiles.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>The shadow, orthographic, sunset and lamp work was verified <strong>headless or with mock window shots</strong>; <code>PROGRESS.md</code> says real Factorio was not tried for the orthographic fix and several lighting entries are "not seen in a window".</li>
+<li>Forests and long view distances cost the GPU most, shadows included (<code>STATUS.md</code> open items E14, E15).</li>
+<li>Immersive Weather is Nauvis only. A cloud or haze look that a look's own clouds replace turns Zenith's off.</li>
+<li>The weather timeline and Cinematic look parameters are not described here. <span class="tag">not verified</span></li>
+</ul>
+
+<h2>Where to look</h2>
+<table>
+<tr><td><code>client/scripts/world/sky.gd</code></td><td><code>PLANETS</code>, <code>darkness_at</code>, <code>sun_elevation</code>, <code>sun_model</code>, <code>apply</code></td></tr>
+<tr><td><code>client/scripts/main.gd</code></td><td>darkness easing, night vision, the call to <code>apply()</code></td></tr>
+<tr><td><code>client/scripts/world/sun_shadows.gd</code></td><td>the fitted shadow map and its quality table</td></tr>
+<tr><td><code>client/scripts/world/lamp_lights.gd</code>, <code>signal_lights.gd</code>, <code>vehicle_lights.gd</code></td><td>lamps, rail signals, car headlights</td></tr>
+<tr><td><code>client/scripts/world/weather_state.gd</code></td><td>what an add-on may override</td></tr>
+<tr><td><code>Zenith-Immersive-Weather</code> (its own repo)</td><td>the weather add-on (README lists its states and settings)</td></tr>
+<tr><td><code>mod/factorio-3d-bridge/scripts/sky.lua</code></td><td>sends <code>sky</code></td></tr>
+</table>
+<p>Neighbouring pages: Rendering (the passes and looks), Level of detail, Terrain and ground.</p>
+
+<script>
+(function(){
+function $(i){return document.getElementById(i)}
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function lerp(a,b,t){return a+(b-a)*t}
+function sm(a,b,x){var s=(x-a)/(b-a);s=s<0?0:s>1?1:s;return s*s*(3-2*s)}
+function fpos(x,m){return x-Math.floor(x/m)*m}
+var DUSK=0.25,EVENING=0.45,MORNING=0.55,DAWN=0.75,FULL=0.85,E_NOON=60,E_DUSK=18,E_SET=-8,FLOOR=14,SPACE_AMB=0.65;
+function dark(d){d=fpos(d,1);if(d<=DUSK||d>=DAWN)return 0;if(d<EVENING)return FULL*(d-DUSK)/(EVENING-DUSK);if(d<=MORNING)return FULL;return FULL*(DAWN-d)/(DAWN-MORNING)}
+function elev(d,night){var high=Math.max(Math.cos(2*Math.PI*d),0);return lerp(lerp(E_DUSK,E_NOON,high),E_SET,night)}
+// planets: zenith[day,night], horizon[day,night], sun[day,night] colours, sun energy, ambient energy, cover, shadow
+function C(r,g,b){return [r,g,b]}
+var P={
+ nauvis:{z:[C(.27,.47,.76),C(.012,.02,.05)],h:[C(.7,.8,.88),C(.05,.07,.12)],s:[C(1,.97,.92),C(.6,.68,.95)],se:[1.1,.12],ae:[.6,.12],cover:.46,shadow:.25},
+ vulcanus:{z:[C(.36,.2,.12),C(.05,.025,.02)],h:[C(.86,.56,.3),C(.2,.08,.04)],s:[C(1,.8,.58),C(.75,.42,.3)],se:[1.15,.14],ae:[.62,.15],cover:1,shadow:0},
+ gleba:{z:[C(.42,.55,.42),C(.02,.04,.03)],h:[C(.78,.82,.62),C(.07,.1,.07)],s:[C(.97,1,.84),C(.55,.7,.6)],se:[1,.12],ae:[.62,.13],cover:.46,shadow:.25},
+ fulgora:{z:[C(.3,.26,.4),C(.015,.01,.035)],h:[C(.68,.58,.7),C(.07,.04,.1)],s:[C(.95,.86,1),C(.5,.45,.85)],se:[.95,.08],ae:[.56,.1],cover:.4,shadow:.25},
+ aquilo:{z:[C(.42,.52,.66),C(.01,.015,.035)],h:[C(.75,.82,.9),C(.05,.07,.11)],s:[C(.85,.92,1),C(.5,.6,.9)],se:[.75,.08],ae:[.52,.1],cover:1,shadow:0}};
+var sel=$('l_pl');['nauvis','vulcanus','gleba','fulgora','aquilo','space platform (over Nauvis)'].forEach(function(n){var o=document.createElement('option');o.value=n.split(' ')[0];o.textContent=n;sel.appendChild(o)});
+function mix(a,b,t){return [lerp(a[0],b[0],t),lerp(a[1],b[1],t),lerp(a[2],b[2],t)]}
+function rgb(c,k){k=k||1;return 'rgb('+Math.round(Math.min(1,c[0]*k)*255)+','+Math.round(Math.min(1,c[1]*k)*255)+','+Math.round(Math.min(1,c[2]*k)*255)+')'}
+var cv=$('l_cv'),ctx=cv.getContext('2d');
+function draw(){
+ var W=cv.clientWidth||600,Hh=330,dpr=window.devicePixelRatio||1;cv.width=Math.round(W*dpr);cv.height=Math.round(Hh*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);
+ var d=+$('l_d').value,space=$('l_pl').value==='space',p=P[space?'nauvis':$('l_pl').value];
+ var dk=dark(d),night=Math.min(1,dk/FULL),set=$('l_mod').value==='set';
+ var zen=mix(p.z[0],p.z[1],night),hor=mix(p.h[0],p.h[1],night);
+ var sunE,ambE,pitch,yaw,e=elev(d,night),sunCol=mix(p.s[0],p.s[1],night);
+ if(!set){sunE=lerp(p.se[0],p.se[1],night);ambE=lerp(p.ae[0],p.ae[1],night);var high=Math.min(1,Math.max(0,Math.cos(2*Math.PI*d)*0.5+0.5));pitch=lerp(20,60,high);yaw=-30+60*Math.sin(2*Math.PI*d)}
+ else{var morning=fpos(d,1)>0.5;if(e<-1){var across=Math.min(1,Math.max(0,(fpos(d,1)-0.3)/0.4));pitch=34+16*Math.sin(Math.PI*across);yaw=lerp(75,-75,across);sunE=p.se[1]*sm(-2,-7,e)}
+  else{pitch=Math.max(e,FLOOR);var t=Math.min(1,Math.max(0,(E_NOON-e)/E_NOON));var end=morning?102:-102;var w=end+30;w=((w+180)%360+360)%360-180;yaw=lerp(-30,-30+w,t);sunE=p.se[0]*sm(0,5,e)*lerp(2.1,1,sm(8,45,e))}
+  ambE=lerp(p.ae[0],p.ae[1],night)}
+ if(space)ambE*=SPACE_AMB;
+ var bg=space?[0.004,0.004,0.009]:null;
+ var g=ctx.createLinearGradient(0,0,0,200);g.addColorStop(0,bg?rgb(bg):rgb(zen));g.addColorStop(1,bg?rgb(bg):rgb(hor));ctx.fillStyle=g;ctx.fillRect(0,0,W,200);
+ // ground tinted by ambient + sun
+ var gl=Math.min(1,0.12+ambE*0.55+sunE*0.28*Math.max(0,Math.sin(pitch*Math.PI/180)));
+ ctx.fillStyle='rgb('+Math.round(70*gl)+','+Math.round(96*gl)+','+Math.round(60*gl)+')';ctx.fillRect(0,200,W,Hh-200-60);
+ // sun marker
+ var sx=W/2+(yaw/120)*(W/2-30),sy=200-(Math.max(pitch,0)/90)*185;
+ ctx.fillStyle=css('--accent');ctx.globalAlpha=Math.max(0.25,Math.min(1,sunE/0.9));ctx.beginPath();ctx.arc(sx,sy,10,0,7);ctx.fill();ctx.globalAlpha=1;
+ ctx.strokeStyle=css('--line');ctx.beginPath();ctx.moveTo(0,200);ctx.lineTo(W,200);ctx.stroke();
+ ctx.fillStyle='#fff';ctx.font='11px system-ui,sans-serif';ctx.globalAlpha=0.85;ctx.fillText('light: yaw '+yaw.toFixed(0)+'°, pitch '+pitch.toFixed(0)+'°',8,16);ctx.globalAlpha=1;
+ // lamps
+ var lit=0,nv=$('l_nv').checked&&dk>=0.5;
+ for(var u=1;u<=8;u++){var on=lerp(0.3,0.5,fpos(u*0.6180339887,1));var isOn=dk>=0.5||dk>=on;if(dk>=0.5)isOn=true;if(isOn)lit++;
+  var x=W*(u/9),y=Hh-34;ctx.fillStyle=isOn?css('--ok'):css('--line');ctx.beginPath();ctx.arc(x,y,9,0,7);ctx.fill();
+  if(isOn){var rg=ctx.createRadialGradient(x,y,2,x,y,28);rg.addColorStop(0,'rgba(255,214,120,0.55)');rg.addColorStop(1,'rgba(255,214,120,0)');ctx.fillStyle=rg;ctx.fillRect(x-30,y-30,60,60)}
+  ctx.fillStyle=css('--muted');ctx.textAlign='center';ctx.fillText(u+': '+on.toFixed(2),x,Hh-10);ctx.textAlign='left'}
+ var gap=dk>=0.5?'all lamps on':'';
+ $('l_stat').innerHTML='daytime <b>'+d.toFixed(3)+'</b> &middot; darkness <b>'+dk.toFixed(3)+'</b> &middot; night <b>'+night.toFixed(2)+'</b> &middot; sun energy <b>'+sunE.toFixed(2)+'</b> &middot; ambient energy <b>'+ambE.toFixed(2)+'</b>'+(set?' &middot; sun elevation <b>'+e.toFixed(1)+'°</b>':'')+' &middot; lamps lit <b>'+lit+'/8</b>'+(gap?' ('+gap+')':'')+' &middot; night vision lift: <b>'+(nv?'on':'off')+'</b>'+(p.shadow?' &middot; cloud shadow opacity '+p.shadow:' &middot; no cloud shadows')+(space?' &middot; platform: ambient x0.65':'');
+}
+['l_d','l_pl','l_mod','l_nv'].forEach(function(i){$(i).addEventListener('input',draw);$(i).addEventListener('change',draw)});
+var timer=null;$('l_play').addEventListener('click',function(){if(timer){clearInterval(timer);timer=null;this.textContent='Play'}else{this.textContent='Pause';timer=setInterval(function(){var v=(+$('l_d').value+0.002)%1;$('l_d').value=v;draw()},50)}});
+window.addEventListener('resize',draw);if(window.matchMedia)matchMedia('(prefers-color-scheme: dark)').addEventListener('change',draw);
+draw();
+})();
+</script>
+
+</main></body></html>

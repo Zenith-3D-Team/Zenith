@@ -14,6 +14,8 @@ extends Control
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const PlatformInfo := preload("res://scripts/ui/factorio/platform_info.gd")
+const MapView := preload("res://scripts/ui/factorio/map_view.gd")
+const Controls := preload("res://scripts/player/controls.gd")
 
 ## The title bar's close: leave the remote view.
 signal close_requested
@@ -91,6 +93,16 @@ func _ready() -> void:
 			b.pressed.connect(func() -> void: reset_requested.emit())
 		elif spec[0] == "Search":
 			b.pressed.connect(func() -> void: search_requested.emit())
+		elif MapView.browse_on:
+			# M6: back and forward through the places the map jumped to (map_view.gd's browse); greyed when
+			# there is none, and off the map. --remote-browse=off: always greyed, as before.
+			var by := -1 if spec[0] == "Back" else 1
+			var keys := Controls.keys_text("browse_back" if by < 0 else "browse_forward")
+			if keys != "":
+				b.tooltip_text = "%s (%s)" % [spec[2], keys]  # Factorio's "Back (__CONTROL__back__)"
+			b.pressed.connect(func() -> void:
+				if map_view != null:
+					map_view.browse(by))
 		bar.add_child(b)
 		bar.move_child(b, bar.get_child_count() - 2)
 	title_bar.add_child(bar)
@@ -152,6 +164,11 @@ func _process(_delta: float) -> void:
 			tb.visible = not networks_open
 			if b == "Search":
 				(tb as Button).disabled = mode != "map"
+	if MapView.browse_on and map_view != null:
+		for spec in [["Back", -1], ["Forward", 1]]:
+			var arrow := title_bar.find_child(spec[0], true, false) as Button
+			if arrow != null:
+				arrow.disabled = not (mode == "map" and map_view.can_browse(int(spec[1])))
 	if map_view != null and map_view.surfaces_panel.get_parent() == self:
 		map_view.surfaces_panel.visible = not networks_open and not map_view.model.map_surfaces.is_empty()
 		map_view.surfaces_panel.position = Vector2(Kit.px(BORDER) + Kit.px(4), maxf(Kit.px(TITLE_HEIGHT) + Kit.px(4), left_top))

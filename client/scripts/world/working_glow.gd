@@ -79,7 +79,7 @@ var _base_max_lights := MAX_LIGHTS
 var _full_detail := false
 var _far_glows: Array = []  # [[Vector2 xz, Color, energy, range], ...] for lamp_lights' 2D lightmap
 ## entity key -> [rec, MACHINES entry, level 0-1, seed, prototype name, the hills' height under its
-## light, GroundHeight.version() it was read at]
+## light, GroundHeight.version() it was read at, GroundHeight.version_at() it was read at]
 var _shown := {}
 var _chunk_machines := {}  # chunk Vector2i -> Array of [unit, rec, MACHINES entry, seed, proto_name]
 var _proto_machine := {}  # proto_id -> [MACHINES entry, proto_name] or []
@@ -272,7 +272,11 @@ func _process(delta: float) -> void:
 		else:
 			energy *= flicker
 		if int(s[6]) != hills:
-			s[5] = GroundHeight.at(at.x, at.z)
+			# Read again only where the heights changed (--ground-version=field: on every field, as before).
+			var rv := GroundHeight.version_at(at.x, at.z)
+			if rv != int(s[7]):
+				s[5] = GroundHeight.at(at.x, at.z)
+				s[7] = rv
 			s[6] = hills
 		var lp := at + Vector3(0.0, float(s[5]), 0.0)
 		lit.append([Vector2(at.x, at.z).distance_squared_to(focus), lp, entry[3], energy, true])
@@ -380,7 +384,7 @@ func _refresh() -> void:
 				var rec = item[1]
 				if not world.entities.has(unit) or rec.pos.distance_squared_to(focus) > r2:
 					continue
-				_shown[unit] = [rec, item[2], 0.0, float(item[3]), item[4], 0.0, -1]
+				_shown[unit] = [rec, item[2], 0.0, float(item[3]), item[4], 0.0, -1, -1]
 	if _chunk_machines.size() > world.chunks.size() + 64:
 		for c_old in _chunk_machines.keys():
 			if not world.chunks.has(c_old):

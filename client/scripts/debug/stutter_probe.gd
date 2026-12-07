@@ -13,6 +13,7 @@ const Settings := preload("res://scripts/menu/settings.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const NatureLooks := preload("res://scripts/world/nature_looks.gd")
 const Switches := preload("res://scripts/switches.gd")
+const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const WARMUP := 15.0
 ## --probe-warmup=<s>: a longer warm-up (a big save at long distances takes a while to load); with
 ## --probe-variants the variants also wait until no chunk is left to build (or 3 minutes).
@@ -49,6 +50,9 @@ const ROUTES := {
 		[4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35],
 		[4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35]],
 	"stand": [[-1, 30.0]],  # stands where it joined: the steady cost of a busy view
+	# Walks 8 s south into the mock's --busy factory, then stands 25 s (with --camera=0,50,140: the furthest
+	# default zoom over a busy base, zoom_lod.gd; --probe-unload --probe-unload-walk count what is drawn).
+	"busystand": [[8, 8.0], [-1, 25.0]],
 	# The join itself: stands 90 s from the world being ready (pass --probe-warmup=0 so every frame
 	# of the first load is in the frames), and notes when the view was fully drawn (JOIN line).
 	# With --probe-stay the client goes on after writing the file (belt_view_check keeps scoring).
@@ -73,6 +77,13 @@ const ROUTES := {
 	# Laps as "fast" does, then standing: what the laps left drawn behind (trailing chunks, warm ones,
 	# their levels of detail) and how soon it goes.
 	"laps": [[4, 5.0], [8, 3.0], [12, 10.0], [0, 6.0], [4, 10.0], [8, 3.0], [12, 5.0], [-1, 10.0]],
+	# cam-spike F0: the camera taken as the Cinematic camera's free camera has it (focus ahead of the camera,
+	# the view cone) and flown: level at --probe-fly-speed (FLY_LEG), a climb to FLY_TOP (FLY_CLIMB), a half-turn
+	# of the look up there (FLY_LOOK), down again (FLY_DESCEND) and back level, a blend of BLEND_TILES (FLY_BLEND,
+	# eased as the add-on's blend to a far shot), the glide back to where it began (FLY_GLIDE, 1.4 s as the
+	# add-on's), a real cut of CUT_TILES (FLY_CUT), and the camera given back (FLY_HAND: a cut back to the character).
+	"fly": [[-1, 3.0], [-7, 6.0], [-8, 3.0], [-9, 2.0], [-10, 3.0], [-7, 6.0], [-11, 4.5], [-12, 2.0], [-13, 1.4],
+		[-12, 2.0], [-14, 3.0], [-15, 4.0]],
 }
 ## Route "pan"'s legs: degrees a second the view turns, the zoom out-and-back, and the free camera's
 ## speed (tiles a second, about the Cinematic camera's fast fly) out from where it was taken and back.
@@ -82,6 +93,34 @@ const PAN_LEG := -5
 const TURN_LEG := -6
 const SPIN_RATE := 240.0
 const PAN_SPEED := 60.0
+## Route "fly"'s legs (cam-spike F0).
+const FLY_LEG := -7
+const FLY_CLIMB := -8
+const FLY_LOOK := -9
+const FLY_DESCEND := -10
+const FLY_BLEND := -11
+const FLY_HOLD := -12
+const FLY_GLIDE := -13
+const FLY_CUT := -14
+const FLY_HAND := -15
+const LEG_NAMES := {-1: "stand", -2: "shot", -3: "spin", -4: "zoom", -5: "pan", -6: "turn", -7: "fly", -8: "climb",
+	-9: "look", -10: "descend", -11: "blend", -12: "hold", -13: "glide", -14: "cut", -15: "hand back"}
+## --probe-fly-speed=<tiles a second>: the level legs' speed (64; the free camera's fastest is 128).
+var fly_speed: float = float(Settings.arg_value("--probe-fly-speed=")) if Settings.has_arg("--probe-fly-speed=") else 64.0
+const FLY_HEIGHT := 40.0
+const FLY_TOP := 300.0
+const FLY_PITCH := 30.0  # degrees below the horizon
+const BLEND_TILES := 1500.0
+const CUT_TILES := 400.0
+var _fly_eye := Vector3.INF
+var _fly_yaw := 0.0  # 0 looks east (+x), PI/2 south (+z)
+var _fly_from := Vector3.ZERO
+var _fly_yaw_from := 0.0
+var _fly_blend_from := Vector3.ZERO
+## The camera where the world saw it this frame (the probe moves it last in the frame), for `cam_v`.
+var _cam_prev := Vector3.INF
+var _cpu_prev := -1
+var _cuts_before := 0
 var _cam_t := 0.0
 var _cam_from := Vector2.ZERO
 var _zoom_from := 0.0
@@ -155,27 +194,106 @@ var _shot := false  # this variant's screenshot (--probe-shots) is taken
 ## With the render thread on its own (project setting thread_model 2) the renderer's measured times
 ## can only be read by waiting for that thread, which would make every frame wait: they're left
 ## out there (-1), unless --probe-render-times asks for them anyway.
-var _times: bool = ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1) != 2 or Switches.has("--probe-render-times")
+const RenderStats := preload("res://scripts/debug/render_stats.gd")
+const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+var _times: bool = (ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1) != 2 if Switches.has("--probe-render-reads=old")
+	else not RenderStats.threaded()) or Switches.has("--probe-render-times")
+## walk-t1: with the render thread on its own the probe reads nothing of the renderer's on the main thread
+## (each read waits for that thread, and Godot's debug build logs a warning with a backtrace for each, 3-10 ms
+## apiece: the walk's 63 ms frames were the probe measuring itself, walk-stutter-rd2): the passes and the
+## renderer's steps come from RenderStats' render-thread copy (a frame or two old), and a stamp queued on the
+## render thread at the end of each frame's scripts gives the frame's `rt_lag` (how long that thread took to
+## reach it: what the engine's sync, the frame's `flush`, waits for). `--probe-render-reads=old`: the passes
+## and steps read on the main thread as before, no stamp. `--render-reads=old` leaves the probe on the copy.
+var _rt_copy: bool = RenderStats.threaded() and not Switches.has("--probe-render-reads=old")
+## Renderer reads this probe made on the main thread (the old way): the probe test's count.
+static var main_reads := 0
 
 
 func _render_cpu(vp: RID) -> float:
-	return RenderingServer.viewport_get_measured_render_time_cpu(vp) if _times else -1.0
+	if not _times:
+		return -1.0
+	main_reads += 1
+	return RenderingServer.viewport_get_measured_render_time_cpu(vp)
 
 
 func _render_gpu(vp: RID) -> float:
-	return RenderingServer.viewport_get_measured_render_time_gpu(vp) if _times else -1.0
+	if not _times:
+		return -1.0
+	main_reads += 1
+	return RenderingServer.viewport_get_measured_render_time_gpu(vp)
+
+
+## The render-thread stamp: [queued usec, ran usec (0 until it has), the render thread's id, reported (0/1)],
+## shared with the lambda that runs there (static: nothing of the probe's own is touched on that thread).
+static var _rt_stamp := [0, 0, 0, 1]
+static var _rt_mutex := Mutex.new()
+
+
+## Queues the stamp on the render thread unless the last one hasn't run yet (no pile-up while it is behind).
+static func queue_rt_stamp() -> void:
+	_rt_mutex.lock()
+	# (a stamp that ran but isn't reported yet is kept too, so a late one is never lost)
+	var pending := int(_rt_stamp[0]) > 0 and (int(_rt_stamp[1]) < int(_rt_stamp[0]) or int(_rt_stamp[3]) == 0)
+	if not pending:
+		_rt_stamp[0] = Time.get_ticks_usec()
+		_rt_stamp[1] = 0
+		_rt_stamp[3] = 0
+	_rt_mutex.unlock()
+	if pending:
+		return
+	var stamp := _rt_stamp
+	var mutex := _rt_mutex
+	var fn := func() -> void:
+		var t := Time.get_ticks_usec()
+		mutex.lock()
+		stamp[1] = t
+		stamp[2] = OS.get_thread_caller_id()
+		mutex.unlock()
+	RenderingServer.call_on_render_thread(fn)
+
+
+## The stamp's part of a frame's phases: `rt_lag` ms once it ran (reported once), `rt_behind` 1 while the
+## render thread still hasn't reached it a frame or more later (a guard: on Godot 4.7 RenderingServer::sync()
+## drains the whole queue before each draw, so a stamp always runs within its frame and this stays 0).
+static func rt_phase(out: Dictionary) -> void:
+	_rt_mutex.lock()
+	var queued := int(_rt_stamp[0])
+	var ran := int(_rt_stamp[1])
+	var reported := int(_rt_stamp[3]) == 1
+	if ran >= queued and queued > 0:
+		_rt_stamp[3] = 1
+	_rt_mutex.unlock()
+	if queued <= 0 or reported:
+		return
+	if ran >= queued:
+		out["rt_lag"] = snappedf((ran - queued) / 1000.0, 0.01)
+	else:
+		out["rt_behind"] = 1
+
+
+## The render thread's id as the stamp saw it (0 before the first stamp ran).
+static func render_thread_id() -> int:
+	_rt_mutex.lock()
+	var id := int(_rt_stamp[2])
+	_rt_mutex.unlock()
+	return id
 
 
 ## Notes when the frame's _process calls start (first of all nodes), so the probe (last) knows how
 ## long every script's _process took together.
 class FrameStart extends Node:
 	var at := 0
+	## A render-thread mark (rt_marks.gd) after the subtree before it: "s:<subtree>".
+	var rt_name := &""
 
 	func _ready() -> void:
 		process_priority = -1000
 
 	func _process(_delta: float) -> void:
 		at = Time.get_ticks_usec()
+		if rt_name != &"" and RtMarks.on:
+			RtMarks.mark(rt_name)
 
 
 var _start := FrameStart.new()
@@ -220,6 +338,11 @@ var _stay := Switches.has("--probe-stay")
 func _ready() -> void:
 	process_priority = 1000  # last in the frame: the counters hold this frame's work
 	Probing.on = true  # the world, animator, far chunks and bridge keep their timings from now
+	# --probe-lines=<n>: headless, the window counted as <n> lines (16:9) for what goes by the size on screen
+	# (levels of detail, far merges: tools/bench/zoom_lod_census.py); a headless window is 64 lines.
+	if Settings.has_arg("--probe-lines=") and DisplayServer.get_name() == "headless":
+		var n := maxi(int(Settings.arg_value("--probe-lines=")), 64)
+		get_tree().root.size = Vector2i(n * 16 / 9, n)
 	if Settings.has_arg("--probe-timing="):
 		var t := Settings.arg_value("--probe-timing=").split(",")
 		VARIANT_SETTLE = float(t[0])
@@ -238,6 +361,12 @@ func _ready() -> void:
 		if _phys_usec <= _end_usec:
 			_phys_usec = Time.get_ticks_usec())
 	RenderingServer.frame_post_draw.connect(func() -> void: _post_usec = Time.get_ticks_usec())
+	if _rt_copy and Switches.on("--probe-rt-marks", false):
+		# Render-thread marks (rt_marks.gd): where that thread's time goes, for its stalls. Asked for only: they
+		# cost the walk ~1 ms of p99 (night-perf iteration 9), so the usual probe runs stay comparable.
+		RtMarks.on = true
+		RenderingServer.frame_pre_draw.connect(func() -> void: RtMarks.draw_queued())
+		get_tree().process_frame.connect(func() -> void: RtMarks.frame_started())
 	_add_marks.call_deferred()
 
 
@@ -302,18 +431,21 @@ func _add_marks() -> void:
 			parent.move_child(mark, child.get_index() + 1)
 			mark.process_priority = 0
 			_marks.append([mark, str(child.name)])
+			mark.rt_name = StringName("s:" + str(child.name))
 	for child in ([] if _deep else world.get_children()):
 		if child.name == "Animator":
 			var before := FrameStart.new()
 			world.add_child(before)
 			world.move_child(before, child.get_index())
 			before.process_priority = 0
-			_marks.append([before, "World itself"])  # world.gd and its children before the animator
+			_marks.append([before, "World itself"])
+			before.rt_name = &"s:World itself"  # world.gd and its children before the animator
 			var mark := FrameStart.new()
 			world.add_child(mark)
 			world.move_child(mark, child.get_index() + 1)
 			mark.process_priority = 0
-			_marks.append([mark, "Animator"])  # world.gd's own _process runs before its children
+			_marks.append([mark, "Animator"])
+			mark.rt_name = &"s:Animator"  # world.gd's own _process runs before its children
 	# Scripts that run after every priority-0 node (fx.gd at 2; sun_shadows.gd and vehicle_anim.gd
 	# at 10): marks between the priorities split them from the rest.
 	for p in ([[1, "rest at priority 0 (unscripted nodes)"]] if _deep else [[1, "rest at priority 0"], [3, "fx.gd (priority 2)"], [999, "sun_shadows.gd, vehicle_anim.gd (priority 10)"]]):
@@ -322,6 +454,7 @@ func _add_marks() -> void:
 		add_child(late)
 		late.process_priority = int(p[0])
 		_marks.append([late, str(p[1])])
+		late.rt_name = StringName("s:" + str(p[1]).left(12))
 	var spec := out_path.split("@")
 	out_path = spec[0]
 	_route = ROUTES.get(spec[1] if spec.size() > 1 else "busy", ROUTES["busy"])
@@ -373,6 +506,8 @@ func _process(delta: float) -> void:
 		if Settings.has_arg("--probe-trace="):
 			Bridge.send({"t": "cmd", "id": 9999, "text": "/f3d-profile trace %d" % int(Settings.arg_value("--probe-trace="))})
 	var shooting := false
+	var leg_now := _leg
+	var cam_seen := _camera_pos()
 	if not walking:
 		_warm += delta
 	elif _leg >= _route.size():
@@ -408,6 +543,7 @@ func _process(delta: float) -> void:
 	var vp := get_viewport().get_viewport_rid()
 	var f: Vector2 = world.focus()
 	var phases := _phases()
+	_fly_phases(phases, leg_now, cam_seen, delta)
 	for k in ["pipes_draw", "pipes_spec", "pipes_mesh"]:
 		if c[k] != _before[k]:
 			phases[k] = c[k] - _before[k]
@@ -430,6 +566,9 @@ func _process(delta: float) -> void:
 			_deep_scan()
 		_obj_end = int(Performance.get_monitor(Performance.OBJECT_COUNT))
 	_end_usec = Time.get_ticks_usec()
+	if _rt_copy:
+		queue_rt_stamp()
+		RtMarks.mark(&"frame_end")
 	(func() -> void: _deferred_usec = Time.get_ticks_usec()).call_deferred()
 	_elapsed += delta
 	if _settled_at < 0.0 and _settled() and world.undrawn() == 0:
@@ -495,6 +634,9 @@ func _camera_leg(code: int, delta: float, length: float) -> void:
 	var first := _cam_t == 0.0
 	_cam_t += delta
 	var f := clampf(_cam_t / length, 0.0, 1.0)
+	if code <= FLY_LEG:
+		_fly_leg(rig, code, first, f, delta)
+		return
 	match code:
 		TURN_LEG:
 			if first:
@@ -523,6 +665,120 @@ func _camera_leg(code: int, delta: float, length: float) -> void:
 				rig.hand_back()
 
 
+## cam-spike F0, each frame: the leg (index in the route), the camera's speed (tiles a second, 3D) and height
+## as the world saw it, a cut (view_ahead.gd), the levels of detail switched, and the main thread's CPU ms
+## (JobPoolNative.thread_cpu_usec: a wall-long frame with little CPU was the thread stood still, not working).
+func _fly_phases(out: Dictionary, leg: int, cam: Vector3, delta: float) -> void:
+	const ViewAhead := preload("res://scripts/world/view_ahead.gd")
+	out["leg"] = leg
+	if cam != Vector3.INF and _cam_prev != Vector3.INF and delta > 0.0:
+		out["cam_v"] = snappedf(cam.distance_to(_cam_prev) / delta, 0.1)
+	if cam != Vector3.INF:
+		out["cam_y"] = snappedf(cam.y, 0.1)
+	_cam_prev = cam
+	if ViewAhead.cuts != _cuts_before:
+		out["cut"] = ViewAhead.cuts - _cuts_before
+		_cuts_before = ViewAhead.cuts
+	if int(world.lod_switches) > 0:
+		out["lod_sw"] = int(world.lod_switches)
+	var cpu := thread_cpu_usec()
+	if cpu >= 0 and _cpu_prev >= 0:
+		out["cpu"] = snappedf((cpu - _cpu_prev) / 1000.0, 0.01)
+	_cpu_prev = cpu
+
+
+## The calling thread's CPU time in µs (user + kernel), or -1 without the native library.
+static func thread_cpu_usec() -> int:
+	return Probing.thread_cpu_usec()
+
+
+func _camera_pos() -> Vector3:
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	return cam.global_position if cam != null else Vector3.INF
+
+
+## The route's legs by name (route "fly": the per-leg summary of tools/bench/walk_bench.py).
+func leg_names() -> Array:
+	var out: Array = []
+	for i in _route.size():
+		out.append("%d %s" % [i, LEG_NAMES.get(int(_route[i][0]), "walk %d" % int(_route[i][0]))])
+	return out
+
+
+## Route "fly" (cam-spike F0): the camera as the Cinematic camera's free camera flies it. Its eye and look
+## from the leg's start (`first`), `f` of the way through, `delta` this frame; the focus ahead of the
+## camera on the ground and the view cone as the add-on host sets them for an add-on camera.
+func _fly_leg(rig, code: int, first: bool, f: float, delta: float) -> void:
+	if code == FLY_HAND:
+		if first and rig.taken():
+			rig.hand_back()
+		return
+	if _fly_eye == Vector3.INF or not rig.taken():
+		rig.take_over()
+		var at: Vector2 = world.focus()
+		_fly_eye = Vector3(at.x, FLY_HEIGHT, at.y)
+		_fly_yaw = 0.0
+		_fly_blend_from = _fly_eye
+	if first:
+		_fly_from = _fly_eye
+		_fly_yaw_from = _fly_yaw
+		if code == FLY_BLEND:
+			_fly_blend_from = _fly_eye
+	var dir := Vector3(cos(_fly_yaw), 0.0, sin(_fly_yaw))
+	match code:
+		FLY_LEG:
+			_fly_eye += dir * fly_speed * delta
+		FLY_CLIMB:
+			_fly_eye.y = lerpf(_fly_from.y, FLY_TOP, f)
+		FLY_DESCEND:
+			_fly_eye.y = lerpf(_fly_from.y, FLY_HEIGHT, f)
+		FLY_LOOK:
+			_fly_yaw = _fly_yaw_from + PI * f
+		FLY_BLEND:
+			# Eased as smootherstep (its fastest is 1.875 times the mean speed, as the add-on's blend).
+			_fly_eye = _fly_from + dir * BLEND_TILES * (f * f * f * (f * (f * 6.0 - 15.0) + 10.0))
+		FLY_GLIDE:
+			_fly_eye = _fly_from.lerp(_fly_blend_from, smoothstep(0.0, 1.0, f))
+		FLY_CUT:
+			if first:
+				_fly_eye += dir * CUT_TILES
+	var look := Vector3(cos(_fly_yaw), 0.0, sin(_fly_yaw)) * cos(deg_to_rad(FLY_PITCH)) + Vector3.DOWN * sin(deg_to_rad(FLY_PITCH))
+	var xf := Transform3D(Basis.looking_at(look, Vector3.UP), _fly_eye)
+	rig.camera.global_transform = xf
+	_fly_shot(code, f)
+	var er: Variant = world.get("focus_radius")
+	rig.taken_focus = ViewPriority.addon_focus_point(xf, float(er) if er != null else 96.0)
+	rig.taken_cone = true
+
+
+## --probe-fly-shot=<dir> (probe only, night-perf iteration 11's pop-in check): route `fly` saves the window at
+## fixed points of the eased blend (the same spot each run): 60% through (`blend60.png`) and where it ends, at the
+## hold's start (`blend_end.png`), and 0.5 s into the hold (`hold05.png`). Each read waits for the renderer, so
+## such a run's frames are not for numbers.
+var _fly_shot_dir: String = Settings.arg_value("--probe-fly-shot=") if Settings.has_arg("--probe-fly-shot=") else ""
+var _fly_shots_done := {}
+
+
+func _fly_shot(code: int, f: float) -> void:
+	if _fly_shot_dir == "":
+		return
+	var name := ""
+	if code == FLY_BLEND and f >= 0.6:
+		name = "blend60"
+	elif code == FLY_HOLD and f >= 0.25:
+		name = "hold05"
+	elif code == FLY_HOLD:
+		name = "blend_end"
+	if name == "" or _fly_shots_done.has(name):
+		return
+	_fly_shots_done[name] = true
+	DirAccess.make_dir_recursive_absolute(_fly_shot_dir)
+	var img := get_viewport().get_texture().get_image()
+	if img != null:
+		img.save_png(_fly_shot_dir.path_join(name + ".png"))
+		print("[probe] fly shot %s at eye %s" % [name, _fly_eye])
+
+
 var _shot_t0 := 0
 var _free_drawn := [0, 0]
 var _shot_total := 0
@@ -530,7 +786,16 @@ var _shot_total := 0
 
 ## Draw calls and primitives of the view and of the shadow passes: [view draws, view prims,
 ## shadow draws, shadow prims].
+## The renderer's video memory in use (MB, render-thread copy): the frame's `vmem_mb` (rt_marks' stall study).
+var _vmem_mb := 0
+
+
 func _passes(vp: RID) -> Array:
+	if _rt_copy:
+		var v := RenderStats.read(vp, 0.0, true)
+		_vmem_mb = int(v.get("vmem", 0)) / 1048576
+		return [int(v.get("view_draws", 0)), int(v.get("view_prims", 0)), int(v.get("shadow_draws", 0)), int(v.get("shadow_prims", 0))]
+	main_reads += 4
 	return [RenderingServer.viewport_get_render_info(vp, RenderingServer.VIEWPORT_RENDER_INFO_TYPE_VISIBLE, RenderingServer.VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME),
 		RenderingServer.viewport_get_render_info(vp, RenderingServer.VIEWPORT_RENDER_INFO_TYPE_VISIBLE, RenderingServer.VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME),
 		RenderingServer.viewport_get_render_info(vp, RenderingServer.VIEWPORT_RENDER_INFO_TYPE_SHADOW, RenderingServer.VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME),
@@ -546,6 +811,9 @@ var _ts_frame := -1
 
 
 func _pass_times() -> Array:
+	if _rt_copy:
+		return _pass_times_copy()
+	main_reads += 1
 	if _rd == null:
 		_rd = RenderingServer.get_rendering_device()
 	if _rd == null:
@@ -567,6 +835,40 @@ func _pass_times() -> Array:
 	return [gpu, cpu]
 
 
+var _steps_seen: Array = []
+
+
+## _pass_times from RenderStats.steps()' render-thread copy: the same tables (viewports' steps folded, snapped),
+## [] until a new frame's arrive (each frame's steps counted once).
+func _pass_times_copy() -> Array:
+	var got := RenderStats.steps(true)
+	if got.size() < 2 or is_same(got, _steps_seen):
+		return []
+	_steps_seen = got
+	var out := [{}, {}]
+	for side in 2:
+		var into: Dictionary = out[side]
+		for step: String in (got[side] as Dictionary):
+			var name := step
+			if name.begins_with("vp_"):
+				name = name.get_slice("_", 0) + "_" + name.get_slice("_", 1)
+			into[name] = snappedf(float(into.get(name, 0.0)) + float(got[side][step]), 0.001)
+	return out
+
+
+## What the run's engine ran with (walk_bench.py keeps it in its summary): the rendering driver and method, the
+## render thread (as RenderStats tells it), the worker pool's cap (-1: Godot's default, all cores) beside the
+## processor count, and the 3D scaling the viewport ended with (mode, scale).
+func engine_record() -> Dictionary:
+	var vp := get_viewport()
+	return {"driver": RenderingServer.get_current_rendering_driver_name(), "method": RenderingServer.get_current_rendering_method(),
+		"render_thread": "separate" if RenderStats.threaded() else "safe",
+		"worker_pool_max_threads": int(ProjectSettings.get_setting("threading/worker_pool/max_threads", -1)),
+		"processors": OS.get_processor_count(),
+		"scaling_3d_mode": int(vp.scaling_3d_mode) if vp != null else -1, "scaling_3d_scale": snappedf(vp.scaling_3d_scale, 0.001) if vp != null else 0.0,
+		"probe_reads": "old" if not _rt_copy and Switches.has("--probe-render-reads=old") else "copy" if _rt_copy else "main (one thread)"}
+
+
 ## Whether the world has nothing left to build: chunks, their MultiMeshes, terrain.
 func _settled() -> bool:
 	return world._dirty.is_empty() and world._pending.is_empty() and world.terrain_queue_size() == 0 \
@@ -581,6 +883,10 @@ func _phases() -> Dictionary:
 		out["flush"] = snappedf((_pre_usec - _end_usec) / 1000.0, 0.01)
 		out["draw"] = snappedf((_post_usec - _pre_usec) / 1000.0, 0.01)
 		out["present"] = snappedf((_start.at - _post_usec) / 1000.0, 0.01)
+	elif _rt_copy and _end_usec > 0 and _pre_usec > _end_usec and _start.at >= _pre_usec:
+		# With the render thread on its own its post-draw (emitted there) often comes after the next frame has
+		# begun: the engine's sync wait (`flush`) is still the main thread's, so it is kept without the draw.
+		out["flush"] = snappedf((_pre_usec - _end_usec) / 1000.0, 0.01)
 	# The frame's start to the first _process: SceneTree's process_frame handlers (coroutines awaiting
 	# it, ground_height.gd's walk) and the message queue's flush; from the last _process to that start:
 	# freed nodes, physics, the draw.
@@ -593,6 +899,12 @@ func _phases() -> Dictionary:
 			out["ap_delete_timers_draw"] = snappedf((to - _deferred_usec) / 1000.0, 0.01)
 			if to != _pf_usec:
 				out["ap_physics"] = snappedf((_pf_usec - to) / 1000.0, 0.01)
+	if _rt_copy:
+		rt_phase(out)
+		RtMarks.phase(out)
+		RtMarks.jobs_phase(out)
+		if RtMarks.on and _vmem_mb > 0:
+			out["vmem_mb"] = _vmem_mb
 	if _deep:
 		out["objs_phys"] = _obj_phys_delta  # objects made (+) or freed (-) in the physics part of the frame's start
 		out["objs_tail"] = _obj_tail_delta  # and between the last _process and it (deferred calls, the delete queue)
@@ -868,9 +1180,18 @@ func _drawn_census() -> Dictionary:
 	var cast_total := 0
 	for k in cast_by:
 		cast_total += int(cast_by[k])
+	var tri_total := 0
+	for k in tri_by:
+		tri_total += int(tri_by[k])
+	var dc_total := 0
+	for k in dc_by:
+		dc_total += int(dc_by[k])
 	var dc_top: Array = dc_by.keys().map(func(k) -> Array: return [int(dc_by[k]), str(k)])
 	dc_top.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0])
-	return {"c_in_dc_by": dc_top.slice(0, 10), "c_cast_tris": cast_total, "c_cast_by": cast_top.slice(0, 8), "c_in": in_inst, "c_out": out_inst, "c_out_nodes": out_nodes, "c_far": far_inst, "c_out_by": top.slice(0, 6), "c_in_tris_by": tri_top.slice(0, 8)}
+	var zs: Dictionary = world.far_chunks.zoom_state() if world.far_chunks != null and world.far_chunks.has_method("zoom_state") else {}
+	return {"c_zoom": zs, "c_by_cam": world.lod_by_camera, "c_cam_d": snappedf(ViewPriority.camera_zoom_distance(cam, f), 0.1),
+		"c_in_tris": tri_total, "c_in_dc": dc_total, "c_lines": get_viewport().get_visible_rect().size.y,
+		"c_in_dc_by": dc_top.slice(0, 10), "c_cast_tris": cast_total, "c_cast_by": cast_top.slice(0, 8), "c_in": in_inst, "c_out": out_inst, "c_out_nodes": out_nodes, "c_far": far_inst, "c_out_by": top.slice(0, 6), "c_in_tris_by": tri_top.slice(0, 8)}
 
 
 var _tris_cache := {}
@@ -1462,7 +1783,7 @@ static func _print_windows(frames: Array) -> void:
 				for k: String in (w[18] as Dictionary):
 					if k.begins_with("ms_"):
 						most[k] = float(most.get(k, 0.0)) + float(w[18][k]) / window.size()  # the mean
-					else:
+					elif typeof(w[18][k]) == TYPE_INT or typeof(w[18][k]) == TYPE_FLOAT:  # (the census walk's lists left out)
 						most[k] = maxi(int(most.get(k, 0)), int(w[18][k]))
 		for k: String in most.keys():
 			if k.begins_with("ms_"):
@@ -1557,7 +1878,9 @@ func _finish() -> void:
 	print("JOIN settled (chunks, terrain, models) at %.1f s, belt first load done at %.1f s, fully drawn at %.1f s (of %.1f s; -1: not yet)" % [
 		_settled_at, _belt_done_at, _drawn_at, _elapsed])
 	var text := JSON.stringify({"summary": phases, "frames": _frames, "load_frames": _load_frames, "variants": _variant_results, "latency": lat,
-		"frame_budget": "shared" if preload("res://scripts/world/frame_budget.gd").shared else "separate", "join": join})
+		"frame_budget": "shared" if preload("res://scripts/world/frame_budget.gd").shared else "separate", "join": join,
+		"setup": preload("res://scripts/debug/run_profile.gd").last, "engine": engine_record(), "legs": leg_names(),
+		"fly_speed": fly_speed})
 	var f := FileAccess.open(out_path, FileAccess.WRITE)
 	if f != null:
 		f.store_string(text)

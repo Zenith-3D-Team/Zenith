@@ -11,15 +11,20 @@ local puppet = require("scripts.puppet")
 local space = require("scripts.space")
 local rate = require("scripts.rate")
 local robots = require("scripts.robots")
+local perf = require("scripts.perf")
 
 local M = {}
 
 local NETWORK_INTERVAL = 60
+local NETWORK_IDLE_INTERVAL = 180
 local CHARACTER_INTERVAL = 30
+local CLOG_SAFETY_TICKS = 300
 local CARGO_INTERVAL = 10
 local MAX_ITEMS = 200       -- network contents listed in a screen
 local MAX_ROBOTS = 2000
 local NO_MAX = -1
+
+M.counts = { clog_skips = 0, clog_checks = 0, ln_skips = 0, ln_checks = 0 }
 
 local ROBOT_TYPES = { "logistic-robot", "construction-robot" }
 
@@ -104,6 +109,9 @@ end
 -- listed leave it, and new ones go into the first section that isn't a shared group (one is made
 -- when there is none). Other sections' filters that aren't items (signals) stay as they are.
 local function write_requests(owner, list)
+  if storage.f3d then
+    storage.f3d.clog_dirty = true
+  end
   local wanted, order = {}, {}
   for _, r in ipairs(list) do
     if type(r) == "table" and type(r[1]) == "string" and prototypes.item[r[1]] then
@@ -273,20 +281,20 @@ end
 function M.set_requests(e, cmd)
   local mode = logistic_mode(e)
   if not (mode == "requester" or mode == "buffer") or type(cmd.l) ~= "table" then
-    return puppet.message("That chest doesn't take requests")
+    return puppet.refuse_any("That chest doesn't take requests")
   end
   local ok, err = pcall(function()
     write_requests(e.get_logistic_sections(), cmd.l)
   end)
   if not ok then
-    puppet.message("Can't set the requests: " .. tostring(err))
+    puppet.refuse_any("Can't set the requests: " .. tostring(err))
   end
 end
 
 -- {item ("" clears), q?}: what a storage chest takes.
 function M.set_storage_filter(e, cmd)
   if logistic_mode(e) ~= "storage" then
-    return puppet.message("That isn't a storage chest")
+    return puppet.refuse_any("That isn't a storage chest")
   end
   local item = tostring(cmd.item or "")
   if item == "" then
@@ -345,7 +353,11 @@ end
 
 local function send_character(c, force)
   local s = storage.f3d
+  s.clog_dirty = nil
+  s.clog_check_tick = game.tick
+  M.counts.clog_checks = M.counts.clog_checks + 1
   local state = c and character_state(c)
+  s.clog_has_point = state ~= nil
   if not state then
     return
   end
@@ -369,12 +381,13 @@ function M.set_char_section(cmd)
   local c = puppet.get()
   local ok, point = pcall(function() return c and c.get_requester_point() end)
   if not (ok and point) then
-    return puppet.message("No logistic requests yet (research them first)")
+    return puppet.refuse_any("No logistic requests yet (research them first)")
   end
   local ok2, err = pcall(space.write_section, point, cmd)
   if not ok2 then
-    puppet.message("Can't change that section: " .. tostring(err))
+    puppet.refuse_any("Can't change that section: " .. tostring(err))
   end
+  storage.f3d.clog_dirty = true
   send_character(c, false)
 end
 
@@ -393,7 +406,7 @@ function M.set_char_color(cmd)
   color.a = 1
   local ok, err = pcall(function() c.color = color end)
   if not ok then
-    return puppet.message("Can't set the colour: " .. tostring(err))
+    return puppet.refuse_any("Can't set the colour: " .. tostring(err))
   end
   local okp, p = pcall(function() return c.player end)
   if okp and p then
@@ -428,7 +441,7 @@ function M.set_char_requests(cmd)
   local c = puppet.get()
   local ok, point = pcall(function() return c and c.get_requester_point() end)
   if not (ok and point) then
-    return puppet.message("No logistic requests yet (research them first)")
+    return puppet.refuse_any("No logistic requests yet (research them first)")
   end
   local ok2, err = pcall(function()
     if type(cmd.l) == "table" then
@@ -442,8 +455,9 @@ function M.set_char_requests(cmd)
     end
   end)
   if not ok2 then
-    puppet.message("Can't set the requests: " .. tostring(err))
+    puppet.refuse_any("Can't set the requests: " .. tostring(err))
   end
+  storage.f3d.clog_dirty = true
   send_character(c, false)
 end
 
@@ -501,16 +515,45 @@ function M.tick()
   end
   local t = game.tick
   if t % CHARACTER_INTERVAL == 0 then
-    send_character(c, false)
+    local gate = perf.on("event_gate")
+    local unlocked = false
+    if gate and not s.clog_has_point then
+      local ok, has = pcall(function() return c.force.character_logistic_requests end)
+      unlocked = ok and has == true
+    end
+    if not gate or s.clog_dirty or unlocked or t - (s.clog_check_tick or -999) >= CLOG_SAFETY_TICKS then
+      send_character(c, false)
+    else
+      M.counts.clog_skips = M.counts.clog_skips + 1
+    end
     M.send_color(c, false)
   end
   if t % NETWORK_INTERVAL == 0 then
-    local ok, net = pcall(function() return c.force.find_logistic_network_by_position(c.position, c.surface) end)
-    local info = ok and summary(net, false) or nil
-    transport.send_now(info and { t = "ln", id = info.id, log = info.log, con = info.con } or { t = "ln", id = 0 })
+    local p = c.position
+    local si = c.surface.index
+    local skip_ln = false
+    if perf.on("event_gate") and s.ln_idle and s.ln_tick and s.ln_si == si
+        and t - s.ln_tick < NETWORK_IDLE_INTERVAL then
+      local dx, dy = p.x - (s.ln_x or p.x), p.y - (s.ln_y or p.y)
+      if dx * dx + dy * dy < 1 then
+        skip_ln = true
+      end
+    end
+    if skip_ln then
+      M.counts.ln_skips = M.counts.ln_skips + 1
+    else
+      M.counts.ln_checks = M.counts.ln_checks + 1
+      local ok, net = pcall(function() return c.force.find_logistic_network_by_position(p, c.surface) end)
+      local info = ok and summary(net, false) or nil
+      s.ln_tick = t
+      s.ln_x, s.ln_y, s.ln_si = p.x, p.y, si
+      s.ln_idle = (not info) or (info.log[1] == info.log[2] and info.con[1] == info.con[2])
+      transport.send_now(info and { t = "ln", id = info.id, log = info.log, con = info.con } or { t = "ln", id = 0 })
+    end
   end
   if not robots.active() and rate.due("rc", CARGO_INTERVAL) then
-    local r = math.min(settings.global["f3d-detail-radius"].value, s.focus.r)
+    local dr = settings.global["f3d-detail-radius"].value
+    local r = (s.client and s.client.rci == true) and math.min(dr * 2, s.focus.r) or math.min(dr, s.focus.r)
     local flat, read, q = {}, 0, nil
     if r > 0 then
       flat, read, q = robot_cargo(s, r)
@@ -986,9 +1029,27 @@ function M.find_in_network(cmd)
   transport.send_now({ t = "lnet_locs", id = id, si = si, l = locs })
 end
 
+function M.register()
+  script.on_event(defines.events.on_entity_logistic_slot_changed, function(_event)
+    local s = storage.f3d
+    if s then
+      s.clog_dirty = true
+    end
+  end)
+end
+
 -- After a handshake: the character's requests again.
 function M.send_initial()
-  storage.f3d.clog_sig = nil
+  local s = storage.f3d
+  s.clog_sig = nil
+  s.clog_dirty = true
+  s.clog_check_tick = nil
+  s.clog_has_point = nil
+  s.ln_idle = nil
+  s.ln_tick = nil
+  s.ln_x = nil
+  s.ln_y = nil
+  s.ln_si = nil
   send_character(puppet.get(), true)
   M.send_color(puppet.get(), true)
 end

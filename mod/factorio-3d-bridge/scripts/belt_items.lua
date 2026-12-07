@@ -31,9 +31,13 @@ local transport = require("scripts.transport")
 local world = require("scripts.world")
 local map = require("scripts.map")
 local rate = require("scripts.rate")
+local mp = require("scripts.mp")
 local belt_sim = require("scripts.belt_sim")
+local bs_options = require("scripts.belt_sim_options")
+local bs_write = require("scripts.belt_sim_write")
 local perf = require("scripts.perf")
 local tracker = require("scripts.tracker")
+local work_budget = require("scripts.budget")
 
 local M = {}
 
@@ -735,7 +739,7 @@ end
 local function read(round, budget, now, surface)
   local p = payload(round)
   -- The client's Belt updates (-1: Unlimited, every belt within its distance), else the mod's own.
-  local cap = storage.f3d.bi_cap or M.max_items
+  local cap = mp.item_cap(storage.f3d.bi_cap or M.max_items)
   if cap < 0 then
     cap = math.huge
   end
@@ -918,7 +922,7 @@ end
 local function near_radius()
   local s = storage.f3d
   if s.near_r then
-    return s.near_r
+    return mp.item_r(s.near_r)
   end
   return math.min(settings.global["f3d-detail-radius"].value, s.focus.r)
 end
@@ -1140,7 +1144,35 @@ local function far_state()
   local s = storage.f3d
   s.far = s.far or { queue = {}, next = 1, sent = {}, empty = {} }
   s.far.empty = s.far.empty or {}
+  s.far.done = s.far.done or {}
+  s.far.dirty = s.far.dirty or {}
   return s.far
+end
+
+-- Static far icons (far-static, the default for a client that says `bfar` st 1): a far lane icon is a picture
+-- of what its lane carried, not polled. A chunk is read once (its first snapshot: far.done = the tick), then
+-- again only when a belt in it is built, removed, rotated or upgraded (far.dirty, tracker.listeners), when the
+-- client asks (`bfr`), or by the slow safety refresh (`/f3d-perf bfar_safety <seconds>`, 300 by default, 0
+-- off), a few chunks a round so they spread out. A belt-simulating client draws a lane that leaves its square
+-- from its own simulation's last state, so chunks inside the square are never read for it. `/f3d-perf
+-- bfar_rounds on` (or a client without st): every chunk read again every round and sent when it changed, as
+-- before.
+-- (Full-view) The square whose far lanes aren't read: a full-view client simulates out to fs_r but draws items
+-- only within the draw window (`bfar` n), so past it its far lanes are far-static snapshots: the square the
+-- simulation covered, cut to the draw window. Not full-view: the square as given.
+local function draw_cover(sq)
+  if not sq or not bs_options.fs_on() then
+    return sq
+  end
+  local d = bs_options.draw_radius()
+  if sq[3] <= d then
+    return sq
+  end
+  return { sq[1], sq[2], d }
+end
+
+local function far_static(s)
+  return s.far_st and not perf.on("bfar_rounds")
 end
 
 -- Re-check chunks cached as having no belts every this many rounds (catches script-spawned belts;
@@ -1155,11 +1187,17 @@ tracker.listeners[#tracker.listeners + 1] = function(entity)
   local key = floor(p.x / 32) .. "," .. floor(p.y / 32)
   if storage.f3d and storage.f3d.far and storage.f3d.far.empty then
     storage.f3d.far.empty[key] = nil
+    if storage.f3d.far.dirty then
+      storage.f3d.far.dirty[key] = true
+    end
   end
   if storage.f3d_clients then
     for _, cs in pairs(storage.f3d_clients) do
       if cs.far and cs.far.empty then
         cs.far.empty[key] = nil
+        if cs.far.dirty then
+          cs.far.dirty[key] = true
+        end
       end
     end
   end
@@ -1175,6 +1213,9 @@ local function lane_item(line)
     return 0, 0, 1
   end
   local best, most, all = nil, 0, 0
+  if bs_write.bytes.on then
+    bs_write.count_read("bfar")
+  end
   for _, it in pairs(line.get_contents()) do
     all = all + it.count
     if it.count > most then
@@ -1229,8 +1270,29 @@ local function far_read(cur, budget, sq)
     if belt.valid and not belt_sim.hidden(belt.unit_number) then
       local p = belt.position
       if not (sx and math.abs(p.x - sx) < sr and math.abs(p.y - sy) < sr) then
-      local a, na, ha = lane_item(belt.get_transport_line(1))
-      local b, nb, hb = lane_item(belt.get_transport_line(2))
+      local a, na, ha, b, nb, hb
+      if perf.on("splitter_fix") and (belt.type == "splitter" or belt.type == "lane-splitter") then
+        local max_l = belt.get_max_transport_line_index()
+        if belt.type == "splitter" and max_l >= 8 then
+          a, na, ha = lane_item(belt.get_transport_line(5))
+          if a == 0 then
+            a, na, ha = lane_item(belt.get_transport_line(7))
+          end
+          b, nb, hb = lane_item(belt.get_transport_line(6))
+          if b == 0 then
+            b, nb, hb = lane_item(belt.get_transport_line(8))
+          end
+        elseif belt.type == "lane-splitter" and max_l >= 4 then
+          a, na, ha = lane_item(belt.get_transport_line(3))
+          b, nb, hb = lane_item(belt.get_transport_line(4))
+        else
+          a, na, ha = lane_item(belt.get_transport_line(1))
+          b, nb, hb = lane_item(belt.get_transport_line(2))
+        end
+      else
+        a, na, ha = lane_item(belt.get_transport_line(1))
+        b, nb, hb = lane_item(belt.get_transport_line(2))
+      end
       if a ~= 0 or b ~= 0 then
         if bin then
           local m = #l
@@ -1301,6 +1363,12 @@ function M.resend(cmd)
   belt_sim.resend(cmd)
 end
 
+-- `gre` {l = [group id, ...]}: lane groups a simulating client found otherwise than their summary (`gs`) says: each
+-- read whole on one tick and sent as `gr` (belt_sim_group_read.lua, `/f3d-bs grp_read`).
+function M.group_read(cmd)
+  belt_sim.group_read(cmd)
+end
+
 function M.set_far(cmd)
   local s = storage.f3d
   s.far_r = math.max(0, math.min(1024, math.floor(tonumber(cmd.r) or 0)))
@@ -1314,13 +1382,34 @@ function M.set_far(cmd)
   end
   local u = tonumber(cmd.u)
   s.bi_units = u and u > 0 and math.max(100, math.min(10000000, math.floor(u))) or nil
+  -- st 1: the client draws far icons as static snapshots (far_static).
+  s.far_st = tonumber(cmd.st) == 1 or nil
+  -- fs, optional: full-view belt simulation's simulated radius (tiles; `--belt-fullsim`), never less than the
+  -- draw window n, at most FS_MAX_R (640). 0 or absent: off, everything as before (belt_sim_options.fs_on).
+  local fs = tonumber(cmd.fs)
+  s.fs_r = fs and fs > 0 and math.min(bs_options.FS_MAX_R, math.max(s.near_r or 0, math.floor(fs))) or nil
   local far = far_state()
   far.queue, far.next, far.started, far.cur = {}, 1, nil, nil
 end
 
+-- `bfr` {c = [cx, cy, ...]}: chunks whose far icons the client wants read again (far_static), at most 256.
+function M.far_request(cmd)
+  local c = cmd.c
+  if type(c) ~= "table" then
+    return
+  end
+  local far = far_state()
+  for i = 1, math.min(#c - 1, 511), 2 do
+    local cx, cy = tonumber(c[i]), tonumber(c[i + 1])
+    if cx and cy then
+      far.dirty[floor(cx) .. "," .. floor(cy)] = true
+    end
+  end
+end
+
 function M.far_tick()
   local s = storage.f3d
-  local r = s.far_r or 0
+  local r = mp.item_r(s.far_r or 0)
   local types = registry.belt_types()
   if r <= 0 or #types == 0 or not s.subs then
     return
@@ -1332,11 +1421,17 @@ function M.far_tick()
   -- loaded). Joining, after a jump or with the square cut the icons fill in as before.
   local far_opt = perf.on("far_lanes")
   local bs_lanes = s.client and s.client.bs and far_opt
-  local cover = bs_lanes and belt_sim.covered()
+  local cover = bs_lanes and draw_cover(belt_sim.covered())
   if cover and cover[3] >= r then
     if far.cur or far.next <= #far.queue then
       far.queue, far.next, far.cur = {}, 1, nil
     end
+    return
+  end
+  local account = perf.on("budget_account")
+  local rlevel = rate.level()
+  local bleft = account and work_budget.left() or nil
+  if account and rlevel >= 2 and bleft <= 0 then
     return
   end
   if far.next > #far.queue and not far.cur then
@@ -1346,6 +1441,9 @@ function M.far_tick()
     far.started = game.tick
     far.rounds = (far.rounds or 0) + 1
     local recheck = far.rounds % FAR_EMPTY_EVERY == 0
+    local static = far_static(s)
+    local safety = static and perf.number("bfar_safety") * 60 or 0
+    local due = {}
     -- The next round: subscribed chunks within r, nearest first; forget chunks no longer subscribed
     -- (the client dropped them, so they are sent again when they come back).
     local f = s.focus
@@ -1353,10 +1451,12 @@ function M.far_tick()
     -- Chunks whose every belt is inside the square the last belt items update covered (bi fx, fy,
     -- fr, less a tile) aren't read: their items move there, and the client draws no icons inside
     -- it. Forgotten as sent, so they are sent again once the square leaves them.
-    local sq = (s.bi and s.bi.sq) or (bs_lanes and cover) or belt_sim.square()
+    local sq = (s.bi and s.bi.sq) or (bs_lanes and cover) or draw_cover(belt_sim.square())
     -- (far_lanes: for a belt-simulating client, whose icons are drawn round the square's middle, the
     -- chunks wholly past the far distance from it are left out, not read for a margin.)
     local cx0, cy0 = sq and sq[1] or f.x, sq and sq[2] or f.y
+    bs_options.read_options()
+    local walk_far_fix = bs_options.O.walk_far_fix
     for key, c in pairs(s.subs) do
       local dx, dy = c[1] * 32 + 16 - f.x, c[2] * 32 + 16 - f.y
       local x0, y0 = c[1] * 32, c[2] * 32
@@ -1368,19 +1468,61 @@ function M.far_tick()
       end
       if sq and x0 + 0.5 > sq[1] - sq[3] + 1 and x0 + 31.5 < sq[1] + sq[3] - 1
         and y0 + 0.5 > sq[2] - sq[3] + 1 and y0 + 31.5 < sq[2] + sq[3] - 1 then
-        far.sent[key] = nil
+        if static and bs_lanes then
+          -- (The client's simulation hands its lanes over to far icons as they leave the square.)
+          if walk_far_fix then
+            far.done[key] = far.sent[key] and (far.done[key] or game.tick) or nil
+          else
+            far.done[key] = far.done[key] or game.tick
+          end
+          far.dirty[key] = nil
+        else
+          far.sent[key] = nil
+          far.done[key] = nil
+        end
         M.counts.far_skipped = M.counts.far_skipped + 1
+      elseif static and far.done[key] and not far.dirty[key] then
+        if safety > 0 and game.tick - far.done[key] >= safety and not outside
+          and dx * dx + dy * dy <= (r + FAR_MARGIN) * (r + FAR_MARGIN) then
+          due[#due + 1] = { key, c, dx * dx + dy * dy, far.done[key] }
+        else
+          M.counts.far_skipped = M.counts.far_skipped + 1
+        end
       elseif far_opt and not recheck and far.empty[key] and not far.sent[key] then
         M.counts.far_skipped = M.counts.far_skipped + 1
       elseif not outside and dx * dx + dy * dy <= (r + FAR_MARGIN) * (r + FAR_MARGIN) then
         far.queue[#far.queue + 1] = { key, c, dx * dx + dy * dy }
       end
     end
+    -- (static) The safety refresh: the oldest snapshots first, as many a round as spread them all over
+    -- the safety period.
+    if #due > 0 then
+      table.sort(due, function(a, b) return a[4] < b[4] or (a[4] == b[4] and a[1] < b[1]) end)
+      local n_subs = 0
+      for _ in pairs(s.subs) do
+        n_subs = n_subs + 1
+      end
+      local per_round = math.max(1, ceil(n_subs * FAR_ROUND_TICKS * rate.factor("lanes") / safety))
+      for i = 1, math.min(#due, per_round) do
+        far.queue[#far.queue + 1] = due[i]
+      end
+      M.counts.far_skipped = M.counts.far_skipped + math.max(0, #due - per_round)
+    end
     -- Nearest first; the key breaks ties so every peer sorts the same.
     table.sort(far.queue, function(a, b) return a[3] < b[3] or (a[3] == b[3] and a[1] < b[1]) end)
     for key in pairs(far.sent) do
       if not s.subs[key] then
         far.sent[key] = nil
+      end
+    end
+    for key in pairs(far.done) do
+      if not s.subs[key] then
+        far.done[key] = nil
+      end
+    end
+    for key in pairs(far.dirty) do
+      if not s.subs[key] then
+        far.dirty[key] = nil
       end
     end
     for key in pairs(far.empty) do
@@ -1393,16 +1535,30 @@ function M.far_tick()
   local read_sq = bs_lanes and (cover or belt_sim.square()) or nil
   -- Slowed down (rate.lua): rounds start less often and read fewer belts a tick.
   local per = M.far_belts_per_tick
-  local budget = math.max(math.min(FAR_MIN_BELTS, per), math.floor(per / rate.factor("lanes")))
-  while budget > 0 do
+  local cap = math.max(math.min(FAR_MIN_BELTS, per), math.floor(per / rate.factor("lanes")))
+  if account then
+    if rlevel >= 2 then
+      cap = math.min(cap, math.floor(bleft))
+    elseif bleft > 0 then
+      cap = math.min(cap, math.max(math.min(FAR_MIN_BELTS, per), math.floor(bleft)))
+    else
+      cap = math.min(cap, math.min(FAR_MIN_BELTS, per))
+    end
+  end
+  local belts_left = cap
+  local spent = 0
+  while belts_left > 0 do
     local cur = far.cur
     if cur then
-      budget = budget - far_read(cur, budget, read_sq)
+      local r_n = far_read(cur, belts_left, read_sq)
+      belts_left = belts_left - r_n
+      spent = spent + r_n
       if cur.i > #cur.belts then
         far.cur = nil
         -- A chunk the client dropped meanwhile is left for when it comes back.
         if s.subs[cur.key] then
           far_finish(cur, far.sent)
+          far.done[cur.key] = game.tick
         end
       end
     elseif far.next <= #far.queue then
@@ -1411,14 +1567,21 @@ function M.far_tick()
       if s.subs[entry[1]] then
         local found
         far.cur, found = far_find(surface, types, entry[1], entry[2])
+        -- (A change while it is read marks it again: read again next round.)
+        far.dirty[entry[1]] = nil
         if far_opt then
           far.empty[entry[1]] = #far.cur.belts == 0 or nil
         end
-        budget = budget - math.max(1, ceil(found / FAR_FIND_PER_BELT))
+        local find_cost = math.max(1, ceil(found / FAR_FIND_PER_BELT))
+        belts_left = belts_left - find_cost
+        spent = spent + find_cost
       end
     else
-      return
+      break
     end
+  end
+  if account and spent > 0 then
+    work_budget.spend(spent, "bfar")
   end
 end
 
@@ -1432,6 +1595,10 @@ function M.far_reset()
   storage.f3d.bw, storage.f3d.bt, storage.f3d.bw_dirty, storage.f3d.bc = nil, nil, nil, nil
   pays[storage.f3d] = nil
   belt_sim.reset()
+end
+
+function M.cert_wb()
+  return belt_sim.cert_wb()
 end
 
 return M

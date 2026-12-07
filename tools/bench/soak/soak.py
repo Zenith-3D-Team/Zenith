@@ -14,6 +14,11 @@ private bytes; dedicated GPU memory every 60 s). Free RAM is checked every 5 s: 
 session is stopped at once; a session starts only with --ram-start GB free. Stops only what it started.
 Results: <out>/sessions/<n>-<preset>-<save>/{frames.jsonl, proc.jsonl, ups.jsonl, godot.log, spikes.log}
 and <out>/soak.jsonl (one line per session). tools/bench/soak/analyze.py writes the summary.
+
+The client runs "as shipped" by default (tools/test_profile.py: the Zenith pack, the release's add-ons beside
+the driver); --profile bare (or --bare): built-in packs and only the driver; --addons <folder> replaces the
+profile's add-ons with that folder's (the release's zips). The profile's line is printed, written to soak.log
+and kept in every soak.jsonl line ("profile"). --dry-run prints it with the first session's client command.
 """
 
 import argparse
@@ -29,6 +34,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 TOOLS = os.path.join(REPO, "tools")
+sys.path.insert(0, TOOLS)
+import test_profile  # noqa: E402
 SERVER_LOG = os.path.join(REPO, "server", "data", "factorio-current.log")
 
 PRESET_KEYS = {  # client/scripts/menu/settings.gd PRESETS (0.3.0)
@@ -272,6 +279,24 @@ def write_settings(path, preset, extra):
         f.write("\n[interface]\n\nshow_help=false\n\n[sound]\n\nmaster=0.0\n\n")
 
 
+def soak_profile(a):
+    """The client's profile with the driver add-on (and --addons' folder in place of the profile's add-ons)."""
+    driver = os.path.join(HERE, "driver")
+    p = test_profile.for_tool(test_profile.chosen(a), REPO, extra_addons=[driver])
+    if a.addons:
+        p["args"] = [x for x in p["args"] if not x.startswith("--addons=")] + ["--addons=" + ",".join([a.addons, driver])]
+        p["line"] += " (its add-ons replaced by --addons' folder)"
+    return p
+
+
+def client_cmd(a, session_dir, settings, steps_path, frames):
+    return [a.godot, "--path", os.path.join(REPO, "client"), "--audio-driver", "Dummy"] + a.godot_arg + [
+        "--log-file", os.path.join(session_dir, "godot.log"), "--",
+        "--settings-file=" + settings, "--factorio-port=%d" % a.udp, "--port=%d" % a.client_port] + list(a.client_profile["args"]) + [
+        "--spike-log=25", "--soak=" + steps_path, "--soak-out=" + frames, "--soak-py=" + a.python, "--soak-tools=" + TOOLS,
+        "--soak-rcon=%d" % a.rcon] + a.client_arg
+
+
 class Session:
     def __init__(self, a, idx, preset, save_name, save_path, idle_min, first_in_save, reps=1):
         self.a, self.idx, self.preset, self.save_name, self.reps = a, idx, preset, save_name, reps
@@ -279,7 +304,8 @@ class Session:
         self.dir = os.path.join(a.out, "sessions", "%02d-%s-%s" % (idx, preset, save_name))
         os.makedirs(self.dir, exist_ok=True)
         self.pids = {}
-        self.result = {"session": idx, "preset": preset, "save": save_name, "dir": self.dir, "idle_min": idle_min, "reps": reps}
+        self.result = {"session": idx, "preset": preset, "save": save_name, "dir": self.dir, "idle_min": idle_min, "reps": reps,
+                       "profile": a.client_profile["line"]}
 
     def log(self, msg):
         line = "[%s] s%02d %s" % (time.strftime("%H:%M:%S"), self.idx, msg)
@@ -350,12 +376,7 @@ class Session:
         spikes = os.path.join(user, "debug", "spikes.log")
         if os.path.exists(spikes):
             os.remove(spikes)
-        cmd = [a.godot, "--path", os.path.join(REPO, "client"), "--audio-driver", "Dummy"] + a.godot_arg + [
-               "--log-file", os.path.join(self.dir, "godot.log"), "--",
-               "--settings-file=" + settings, "--factorio-port=%d" % a.udp, "--port=%d" % a.client_port,
-               "--addons=" + ",".join(x for x in [a.addons, os.path.join(HERE, "driver")] if x), "--spike-log=25",
-               "--soak=" + steps_path, "--soak-out=" + frames, "--soak-py=" + a.python, "--soak-tools=" + TOOLS,
-               "--soak-rcon=%d" % a.rcon] + a.client_arg
+        cmd = client_cmd(a, self.dir, settings, steps_path, frames)
         t0 = time.time()
         client = subprocess.Popen(cmd, cwd=REPO, env=env, stdout=open(os.path.join(self.dir, "client.out.log"), "w"),
                                   stderr=subprocess.STDOUT)
@@ -468,11 +489,11 @@ def main():
     ap.add_argument("--time-scale", type=float, default=1.0, help="waits shortened by this factor (a trial run)")
     ap.add_argument("--client-arg", action="append", default=[], help="another client switch (repeatable)")
     ap.add_argument("--godot-arg", action="append", default=[], help="an engine argument before -- (e.g. --rendering-driver=d3d12)")
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="print the profile, the first session's client command and steps")
+    test_profile.add_arguments(ap)
     a = ap.parse_args()
     a.udp, a.game_port, a.rcon, a.client_port = a.port_base, a.port_base + 1, a.port_base + 2, a.port_base + 3
     if not a.godot:
-        sys.path.insert(0, TOOLS)
         import check  # noqa: E402  (the repo's Godot lookup)
         a.godot = check.godot_path() or ""
         if not a.godot and not a.dry_run:
@@ -480,9 +501,16 @@ def main():
     saves = dict(s.split("=", 1) for s in a.save)
     plan = [tuple(p.split(":")) for p in a.plan.split(",")]
     os.makedirs(a.out, exist_ok=True)
+    a.client_profile = soak_profile(a)
+    print(a.client_profile["line"], flush=True)
     if a.dry_run:
+        d = os.path.join(a.out, "sessions", "01-dry-run")
+        print("client: " + subprocess.list2cmdline(client_cmd(a, d, os.path.join(d, "settings.cfg"), os.path.join(d, "steps.json"),
+                                                              os.path.join(d, "frames.jsonl"))))
         print(json.dumps(steps_for(1, a.idle, True), indent=1)[:3000])
         return
+    with open(os.path.join(a.out, "soak.log"), "a", encoding="utf-8") as f:
+        f.write(a.client_profile["line"] + "\n")
     deadline = time.time() + a.hours * 3600
     start = time.time()
     seen = set()

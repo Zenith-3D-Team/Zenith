@@ -370,7 +370,7 @@
 					"name": "items/advanced-circuit"
 				}
 			],
-			"note": "Items from his 'Items Added' push (c1270abc): each exported somewhere else (up to 1.9 tiles off), centred on its own box in X and Z, Y kept, into items/."
+			"note": "Items from his 'Items Added' push (dev repo c1270abc): each exported somewhere else (up to 1.9 tiles off), centred on its own box in X and Z, Y kept, into items/."
 		},
 		"automation-science-pack": {
 			"centre": true,
@@ -581,7 +581,7 @@
 			"metal": 0
 		},
 		"atomic-bomb": {
-			"note": "Items from his 'New items + Walls' push (e86f60c2): in MODEL_TRANSFER/Items/, centred in X and Z, into items/.",
+			"note": "Items from his 'New items + Walls' push (dev repo e86f60c2): in MODEL_TRANSFER/Items/, centred in X and Z, into items/.",
 			"centre": true,
 			"out": [
 				{
@@ -670,7 +670,7 @@
 			]
 		},
 		"wall-single": {
-			"note": "Walls from his 'New items + Walls' push (e86f60c2): 1x1 footprint, height 2.042; single pillar serves stone-wall and stone-wall-pylon, plus gate-connected single walls (buttress shells dropped and gate socket/light from wall-gate-side diff wall-end added).",
+			"note": "Walls from his 'New items + Walls' push (dev repo e86f60c2): 1x1 footprint, height 2.042; single pillar serves stone-wall and stone-wall-pylon, plus gate-connected single walls (buttress shells dropped and gate socket/light from wall-gate-side diff wall-end added).",
 			"out": [
 				{
 					"name": "stone-wall"

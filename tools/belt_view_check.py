@@ -58,6 +58,11 @@ the server was started or reused, and how the recorder sampled. Beside it lane_m
 lanes from above, each coloured by its state at the last update (right, off, other lane, hole, not
 simulated) over the same ground as the pinned camera's screenshots.
 
+The windowed client runs "as shipped" by default (tools/test_profile.py: the Zenith pack, the release's add-ons
+of the checkout under test; --profile bare or --bare: built-in packs, no add-ons), the settings file still its own;
+the profile's line is printed, kept in run.json and --json ("profile") and in the report's client line. The
+replay (a -s test) and --stand-in have no client to give it.
+
 --main <wt> runs the same spot on a checkout without the `bs` stream (main) for screenshots only.
 --analyze --stream <bs.jsonl> --truth <rec.json> [--at x,y] skips the live part.
 Live runs take about 4 GB for the server: --lock <file> waits for that file to be free (polling every
@@ -84,6 +89,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import rcon  # noqa: E402
 import safe_delete  # noqa: E402
+import test_profile  # noqa: E402
 
 NEAR = 38  # 0.15 tile in 1/256
 RINGS = [(0, 8, "0-8"), (8, 16, "8-16"), (16, 32, "16-32"), (32, 1e9, "32+")]
@@ -581,6 +587,8 @@ def format_report(rep):
         if run.get("client") or run.get("recorder"):
             p("   client: %s; server: %s; recorder (record.py --sample): %s"
               % (run.get("client") or "?", run.get("server") or "?", run.get("recorder") or "?"))
+        if run.get("profile"):
+            p("   %s" % run["profile"])
         if run.get("pace"):
             # (game.tick over wall time, polled every 2 s: the game's pace as the client's F4 line has it;
             # a heavy recording slows the server, and the client then has more wall time a tick than in play.)
@@ -603,6 +611,11 @@ def format_report(rep):
         p("   visible %.1f%% (%d of %d item-ticks, by place; last tick %.1f%%)   phantoms %.1f%% (%d of %d drawn)"
           % (lv["visible_pct"], lc.get("seen", 0), lc.get("game", 0), lv["visible_last_pct"], lv["phantom_pct"],
              lc.get("phantoms", 0), lc.get("drawn", 0)))
+        if "phantom_solid_pct" in lv:
+            p("   phantoms off the lattice: %d (%.1f%% of the %d drawn that are not lattice slots; the most in one tick %d)"
+              % (lc.get("phantoms solid", 0), lv["phantom_solid_pct"], lc.get("drawn solid", 0), lv.get("phantom_max_tick", 0)))
+        if lv.get("motion"):
+            p("   " + format_motion(lv["motion"]))
         p("   visible inside the bounds %.1f%% (a diagnostic: %d of the game's item-ticks lie on recorded lanes past the bounds,"
           " where nothing is drawn)" % (lv.get("visible_inside_pct", lv["visible_pct"]), lc.get("game outside", 0)))
         p("   by id %.1f%% (drawn within 0.15 tile; off %d, not drawn %d); on packed lanes by id %.1f%% (%d of %d; %s)"
@@ -833,6 +846,10 @@ class DrawState:
         if paths is not None:
             self.paths = paths
 
+    def lattice_uids(self):
+        """uids of the lattice slots among the records (texel 3: x < 0.5 and y > 0.5)."""
+        return {int(u) for u, v in self.items.items() if v[1][13] < 0.5 and v[1][14] > 0.5}
+
     def drawn_at(self, t):
         """Where each item's record draws it at tick t: (uids int64[], ids (n, 8), x[], z[], shown bool[])."""
         import numpy as np
@@ -964,11 +981,13 @@ def truth_rows(truth):
     return out
 
 
-def score_live_tick(game, drawn, placer, names, kinds, bounds, tol=0.15):
+def score_live_tick(game, drawn, placer, names, kinds, bounds, tol=0.15, lattice=None, phantom_lanes=None):
     """One recorded tick: the game's items (truth_rows' list) against what the records draw there
     (DrawState.drawn_at). Counter: game, seen (matched one to one by place, same item name, within tol),
     id right / off / not drawn, packed (game items on packed lanes) and packed right by id, drawn
-    (shown within the view), phantoms, holes and hole items; by name: {name: [game, seen]}."""
+    (shown within the view), phantoms, holes and hole items; by name: {name: [game, seen]}.
+    `lattice` (DrawState.lattice_uids): uids of lattice slots; "drawn solid" and "phantoms solid" then count
+    only the other things, since slots dilute the phantom share (BELT-SIM-FIXES F)."""
     import numpy as np
     uids, ids, x, z, shown = drawn
     x0, y0, x1, y1 = bounds
@@ -1021,6 +1040,21 @@ def score_live_tick(game, drawn, placer, names, kinds, bounds, tol=0.15):
             c["seen"] += 1
             by_name[name][1] += 1
     c["phantoms"] = c["drawn"] - len(taken)
+    if phantom_lanes is not None:
+        # (tools/belt_phantom_sources.py: the phantoms by the lane their record names, lattice slots apart, and
+        # whether the phantom is drawn on top of a matched item of its kind (within 0.03 tile: two records for
+        # one item, invisible as such) or stands alone.)
+        for i in np.nonzero(inside)[0].tolist():
+            if i not in taken:
+                name = kinds.get(int(ids[i, 1]), "?%d" % int(ids[i, 1]))
+                cx, cz = int(math.floor(x[i] * cell)), int(math.floor(z[i] * cell))
+                double = any(j in taken and j != i and math.hypot(x[j] - x[i], z[j] - z[i]) <= 0.03
+                             for dx in (-1, 0, 1) for dz in (-1, 0, 1) for j in grid.get((name, cx + dx, cz + dz), ()))
+                phantom_lanes[(int(ids[i, 3]), lattice is not None and int(uids[i]) in lattice, double)] += 1
+    if lattice is not None:
+        solid = [i for i in np.nonzero(inside)[0].tolist() if int(uids[i]) not in lattice]
+        c["drawn solid"] = len(solid)
+        c["phantoms solid"] = sum(1 for i in solid if i not in taken)
     # Packed lanes: by id (another item of the kind in its place looks the same, so only the id says
     # whether the lane holds the right items in the right order).
     for key, gs in per_lane.items():
@@ -1043,6 +1077,150 @@ def score_live_tick(game, drawn, placer, names, kinds, bounds, tol=0.15):
                 c["hole items"] += run
             run = 0
     return c, by_name
+
+
+# ---------------------------------------------------------------- motion and identity, by drawn uid
+# (docs/BELT-SIM-FIXES.md section 0.) Scores consecutive compared ticks by the uid a drawn thing carries,
+# what the by-name one-to-one match of score_live_tick cannot see. Pure Python on small dicts so it can be
+# tested on synthetic captures; belt_jumps.py and score_live feed it. Measurement only.
+
+MOTION_ALLOW = 0.07   # tile: slack over a belt's travel before a move is a jump
+MOTION_STILL = 1.0 / 256.0  # a thing that moved less than this is standing
+PULL_BACK_MAX_DT = 12  # ticks: a longer gap can take a thing round a corner or a U-turn, so "against the lane" says nothing
+EARLY_STOP_TICKS = 20  # drawn stood this long while the game's same uid still moved
+MOTION_KEYS = ("jumps", "pull_backs", "frozen", "ghost_moving", "same_kind_phantom", "id_phantom", "early_stop", "compared")
+
+
+def lane_dirs(truth):
+    """{lane key: (dx, dy, step): unit direction of the lane's items' travel (items run from the entry p1 to the
+    exit p0) and the lane's own travel a tick in tiles (a yellow lane beside a blue one is judged by its own speed)}."""
+    out = {}
+    for m in truth["lanes"]:
+        dx, dy = float(m[7][0]) - float(m[9][0]), float(m[7][1]) - float(m[9][1])
+        n = math.hypot(dx, dy)
+        out[int(m[0]) * 8 + int(m[5])] = (dx / n, dy / n, float(m[10]) / 256.0) if n > 0 else None
+    return out
+
+
+def game_motion_view(game, placer, names, dirs):
+    """truth_rows' list for one tick -> {uid: (x, y, kind, dir)} in tiles."""
+    out = {}
+    for uid, key, item, pos, count in game:
+        gx, gy = placer[key](pos)
+        out[int(uid)] = (gx, gy, names[item - 1] if 1 <= item <= len(names) else "#%d" % item, dirs.get(key))
+    return out
+
+
+def drawn_motion_view(drawn, kinds, dirs, bounds=None, skip=None):
+    """DrawState.drawn_at's tuple -> {uid: (x, y, kind, dir)} of the shown things (inside bounds when given;
+    not the uids in `skip`: lattice slots are no items, so no phantoms by id)."""
+    uids, ids, x, z, shown = drawn
+    out = {}
+    for i in range(len(uids)):
+        if not shown[i] or (skip and int(uids[i]) in skip):
+            continue
+        if bounds and not (bounds[0] <= x[i] <= bounds[2] and bounds[1] <= z[i] <= bounds[3]):
+            continue
+        out[int(uids[i])] = (float(x[i]), float(z[i]), kinds.get(int(ids[i, 1]), "?%d" % int(ids[i, 1])), dirs.get(int(ids[i, 3])))
+    return out
+
+
+class MotionScorer:
+    """Feed it consecutive (tick, drawn view, game view); step() returns that tick's Counter and the list of
+    (kind, uid, detail) events, and totals/per_tick accumulate. `step` is a belt's travel in tiles a tick
+    (8/256 yellow). early_stop is tracked across ticks: a drawn uid standing for EARLY_STOP_TICKS while the
+    game's same uid still moves (once per standing episode; needs every-tick captures)."""
+
+    def __init__(self, step=8 / 256.0, allow=MOTION_ALLOW, tol=0.15, early=EARLY_STOP_TICKS):
+        self.step, self.allow, self.tol, self.early = step, allow, tol, early
+        self.prev = None  # (tick, drawn, game)
+        self.still_since = {}  # uid -> tick the drawn thing began standing
+        self.flagged = set()
+        self.totals = collections.Counter()
+        self.per_tick = []  # (tick, Counter)
+        self.events = []
+
+    def step_tick(self, t, drawn, game):
+        c = collections.Counter()
+        ev = []
+        if self.prev is not None and t > self.prev[0]:
+            pt, pd, pg = self.prev
+            dt = t - pt
+            for uid, (x, y, kind, d) in drawn.items():
+                q = pd.get(uid)
+                if q is not None:
+                    travel = (d[2] if d is not None and len(d) > 2 else self.step) * dt
+                    c["compared"] += 1
+                    mx, my = x - q[0], y - q[1]
+                    dm = math.hypot(mx, my)
+                    if d is not None and dt <= PULL_BACK_MAX_DT and mx * d[0] + my * d[1] < -self.allow:
+                        c["jumps"] += 1
+                        c["pull_backs"] += 1
+                        ev.append(("pull_back", uid, dm))
+                    elif dm > travel + self.allow:
+                        c["jumps"] += 1
+                        ev.append(("jump", uid, dm))
+                    g, pg_ = game.get(uid), pg.get(uid)
+                    if g is not None and pg_ is not None:
+                        gm = math.hypot(g[0] - pg_[0], g[1] - pg_[1])
+                        moving = travel / 2.0
+                        d_still, g_still = dm < MOTION_STILL * dt, gm < MOTION_STILL * dt
+                        if d_still and gm >= moving:
+                            c["frozen"] += 1
+                            ev.append(("frozen", uid, gm))
+                        elif g_still and dm >= moving:
+                            c["ghost_moving"] += 1
+                            ev.append(("ghost_moving", uid, dm))
+                        if dt > PULL_BACK_MAX_DT:
+                            self.still_since.pop(uid, None)  # (a sampled capture: how long it stood is not known)
+                            self.flagged.discard(uid)
+                        elif d_still:
+                            since = self.still_since.setdefault(uid, pt)
+                            if gm >= moving and t - since >= self.early and uid not in self.flagged:
+                                self.flagged.add(uid)
+                                c["early_stop"] += 1
+                                ev.append(("early_stop", uid, t - since))
+                        else:
+                            self.still_since.pop(uid, None)
+                            self.flagged.discard(uid)
+            for uid in [u for u in self.still_since if u not in drawn]:
+                self.still_since.pop(uid, None)
+                self.flagged.discard(uid)
+        # Identity: no game uid equal to the drawn one within tol, whatever kind of game item is near.
+        cell = 1.0 / self.tol
+        grid = collections.defaultdict(list)
+        for uid, (x, y, kind, d) in game.items():
+            grid[(kind, int(math.floor(x * cell)), int(math.floor(y * cell)))].append((x, y))
+        for uid, (x, y, kind, d) in drawn.items():
+            g = game.get(uid)
+            if g is not None and math.hypot(g[0] - x, g[1] - y) <= self.tol:
+                continue
+            c["id_phantom"] += 1
+            cx, cy = int(math.floor(x * cell)), int(math.floor(y * cell))
+            near = any(math.hypot(gx - x, gy - y) <= self.tol
+                       for ddx in (-1, 0, 1) for ddy in (-1, 0, 1) for gx, gy in grid.get((kind, cx + ddx, cy + ddy), ()))
+            if near:
+                c["same_kind_phantom"] += 1
+                ev.append(("same_kind_phantom", uid, 0.0))
+        self.prev = (t, drawn, game)
+        self.totals.update(c)
+        self.per_tick.append((t, c))
+        self.events.extend((t,) + e for e in ev)
+        return c, ev
+
+    def summary(self):
+        out = {k: self.totals.get(k, 0) for k in MOTION_KEYS}
+        out["ticks"] = len(self.per_tick)
+        for k in ("jumps", "frozen", "ghost_moving", "same_kind_phantom", "early_stop"):
+            out["max_" + k] = max([c.get(k, 0) for _, c in self.per_tick] or [0])
+        return out
+
+
+def format_motion(s):
+    return ("motion by drawn uid over %d ticks: jumps %d (pull-backs %d; most in a tick %d), frozen %d (most %d), ghost moving %d, "
+            "phantoms by id %d of which same-kind %d (most %d), early stops %d"
+            % (s["ticks"], s["jumps"], s["pull_backs"], s["max_jumps"], s["frozen"], s["max_frozen"], s["ghost_moving"],
+               s["id_phantom"], s["same_kind_phantom"], s["max_same_kind_phantom"], s["early_stop"]))
 
 
 def live_timing(frames_hdr, applies):
@@ -1074,7 +1252,7 @@ def live_timing(frames_hdr, applies):
     return out
 
 
-def score_live(truth, dump, apply_path, bounds, kinds, every=1):
+def score_live(truth, dump, apply_path, bounds, kinds, every=1, phantom_lanes=None):
     """The live draw against the game at every recorded tick (every `every`'th): the records in effect
     when the drawn clock showed that tick, placed as the shader places them. Returns the report's
     "live" dict, or None when no recorded tick was drawn."""
@@ -1107,12 +1285,17 @@ def score_live(truth, dump, apply_path, bounds, kinds, every=1):
     per_tick = []
     hdrs = []
     last = None
+    dirs = lane_dirs(truth)
+    motion = MotionScorer(step=max([int(m[10]) for m in truth["lanes"]] or [8]) / 256.0)
     for h, ids, recs, gone, paths in dump_frames(dump):
         hdrs.append(h)
         state.apply(ids, recs, gone, paths)
         n = int(h["n"])
         for t in want.get(n, ()):
-            c, bn = score_live_tick(rows[t], state.drawn_at(t), placer, names, kinds, bounds)
+            dr = state.drawn_at(t)
+            lat = state.lattice_uids()
+            c, bn = score_live_tick(rows[t], dr, placer, names, kinds, bounds, lattice=lat, phantom_lanes=phantom_lanes)
+            motion.step_tick(t, drawn_motion_view(dr, kinds, dirs, bounds, lat), game_motion_view(rows[t], placer, names, dirs))
             total.update(c)
             for k, v in bn.items():
                 by_name[k][0] += v[0]
@@ -1128,6 +1311,9 @@ def score_live(truth, dump, apply_path, bounds, kinds, every=1):
            "not_scored": [t for t in ticks if t not in scored]}
     rep["visible_pct"] = 100.0 * total["seen"] / max(1, total["game"])
     rep["phantom_pct"] = 100.0 * total["phantoms"] / max(1, total["drawn"])
+    rep["phantom_solid_pct"] = 100.0 * total["phantoms solid"] / max(1, total["drawn solid"])
+    rep["phantom_max_tick"] = max(p[5] for p in per_tick)
+    rep["motion"] = motion.summary()
     rep["id_pct"] = 100.0 * total["id right"] / max(1, total["game"])
     rep["strict_pct"] = 100.0 * total["packed right"] / max(1, total["packed"])
     rep["visible_last_pct"] = 100.0 * last[1]["seen"] / max(1, last[1]["game"])
@@ -1256,10 +1442,16 @@ def lane_map(truth, view, at, size, cam, path, px=SHOT_PX):
 def godot_exe(given):
     if given:
         return given
+    found = os.environ.get("GODOT") or shutil.which("godot")
+    if found:
+        return found
+    builds = sorted(glob.glob(os.path.expanduser("~/Tools/Godot/Godot_*_console.exe")))
+    if builds:
+        return builds[-1]
     hits = glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\GodotEngine*\**\Godot_v4.7.2-stable_win64_console.exe"), recursive=True)
-    if not hits:
-        raise SystemExit("Godot 4.7.2 not found: pass --godot")
-    return hits[0]
+    if hits:
+        return hits[-1]
+    raise SystemExit("Godot 4.7.2 not found: pass --godot")
 
 
 def replay(godot, wt, stream, truth, out, log, every_tick=True, extra=()):
@@ -1374,16 +1566,20 @@ def mod_hash(wt):
 
 
 def sync_mod(wt):
+    """Links the worktree's server mods folder to the worktree's own mod, as run-server.ps1 and the menu do, so the
+    server runs `<wt>/mod`. Never a copy: a copy outlives the run, and the launchers only replace links, so a copy
+    in a checkout's server folder froze that server's bridge (alt-broken: the main checkout's server ran a copy a
+    walk_bench run left, without eprops in parts or splitters' priorities, so Alt-mode lost its arrows and
+    underground reaches). A link to another checkout's mod or an old copy is replaced (as a link: its target is
+    never touched)."""
     src = pathlib.Path(wt) / "mod" / "factorio-3d-bridge"
     dst = pathlib.Path(wt) / "server" / "data" / "mods" / "factorio-3d-bridge"
-    # A junction is a link too (is_symlink() is False for one): only the link goes, never what it points to.
-    linked = safe_delete.is_link(dst)
-    if linked or not dst.exists() or any(
-            not (dst / f.relative_to(src)).exists() or (dst / f.relative_to(src)).read_bytes() != f.read_bytes()
-            for f in src.rglob("*") if f.is_file()):
-        safe_delete.remove_tree(dst)
-        shutil.copytree(src, dst)
-        print("copied the worktree's mod into server/data/mods", flush=True)
+    if safe_delete.links_to(dst, src):
+        return
+    was = "a link to another mod" if safe_delete.is_link(dst) else "an old copy" if dst.exists() else "nothing"
+    safe_delete.remove_tree(dst)
+    safe_delete.make_link(dst, src)
+    print("linked the worktree's mod into server/data/mods (was %s)" % was, flush=True)
 
 
 def start_server(wt, save, ports, log_dir):
@@ -1498,8 +1694,17 @@ def puppet_at(wt, port):
         return None
 
 
-def teleport(wt, port, at):
-    rc(wt, port, "/c __factorio-3d-bridge__ local p = %s; if p then p.teleport({%f, %f}) end" % (PUPPET, at[0], at[1]))
+def teleport(wt, port, at, surface=""):
+    """The bridge's puppet to `at`; with `surface` (e.g. "nauvis") onto that surface too (a save left on a space
+    platform: walk_bench --surface)."""
+    to = ", %s" % json.dumps(surface) if surface else ""
+    rc(wt, port, "/c __factorio-3d-bridge__ local p = %s; if p then p.teleport({%f, %f}%s) end" % (PUPPET, at[0], at[1], to))
+
+
+def puppet_surface(wt, port):
+    """The bridge's puppet's surface name ("none" without one)."""
+    r = rc(wt, port, "/c __factorio-3d-bridge__ local p = %s; rcon.print(p and p.surface.name or 'none')" % PUPPET)
+    return r.strip().splitlines()[-1] if r.strip() else "none"
 
 
 def settings_file(path, mode, hold60="on", extra=()):
@@ -1563,9 +1768,35 @@ def first_bs(path):
     """Whether the capture has a `bs` line yet."""
     try:
         with open(path, "rb") as f:
-            return b'"t":"bs"' in f.read(1 << 16)
+            prev = b""
+            while True:
+                chunk = f.read(1 << 16)
+                if not chunk:
+                    return False
+                if b'"t":"bs"' in (prev + chunk):
+                    return True
+                prev = chunk[-8:]
     except OSError:
         return False
+
+
+def client_cmd(a, godot, wt, ports, out, prefix, cfg, cam, capture, profile):
+    """The windowed client's command line (its profile's arguments after the settings file) and its screenshot times."""
+    args = [godot] + a.godot_arg + ["--path", str(wt / "client"), "--log-file", str((out / ("%sgodot.log" % prefix)).resolve()), "--", "--factorio-port=%d" % ports[0], "--port=%d" % a.client_port,
+            "--settings-file=%s" % cfg] + list(profile["args"])
+    if cam:
+        args.append("--camera=%s" % cam)
+    args.extend(a.client_arg)
+    if a.daytime != "game":
+        args.append("--sky=@%s" % a.daytime)  # sky.gd: the game's planet, the time of day held
+    if capture:
+        args.append("--belt-capture=%s" % (out / ("%sstream.jsonl" % prefix)))
+        if a.draw_dump == "on":
+            args.append("--belt-draw-dump=%s" % (out / ("%sdraw.bin" % prefix)))
+    shot_times = list(range(15, int(a.settle_max + a.first_bs + a.seconds * 30), 10))
+    for t in shot_times:
+        args.append("--screenshot=%s@%d" % (out / ("%sshot_%03d.png" % (prefix, t)), t))
+    return args, shot_times
 
 
 def live(a, wt, ports, out, shots, prefix, capture, lock):
@@ -1594,12 +1825,16 @@ def live(a, wt, ports, out, shots, prefix, capture, lock):
     for f in (stream, truth):
         f.unlink(missing_ok=True)
     cam = camera_arg(a.camera, a.size)
+    profile = None if stand_in else test_profile.for_tool(test_profile.chosen(a), wt)
+    if profile is not None:
+        print("%s%s" % (prefix, profile["line"]), flush=True)
     info = {"client": "stand-in (tools/belt_bench.py --bs, bfar m %d n %d)" % (a.stand_in_cap, a.stand_in_near) if stand_in
             else "Zenith, windowed (Belt updates %s; %s)" % (
                 a.settings, "the game's time of day" if a.daytime == "game" else "time of day held at %s" % a.daytime),
             "daytime": None if stand_in else a.daytime,
             "hold60": None if stand_in else a.hold60, "recorder": a.record if (capture or a.record_main) else None,
-            "camera": cam or "the client's own", "server": "started"}  # (a stand-in's: the lane map's ground)
+            "camera": cam or "the client's own", "server": "started",  # (a stand-in's: the lane map's ground)
+            "profile": profile["line"] if profile is not None else None}
     client = server = poller = None
     t_start = time.time()
     shot_times = []
@@ -1614,6 +1849,12 @@ def live(a, wt, ports, out, shots, prefix, capture, lock):
         print("%sserver %s in %.0f s" % (prefix, info["server"], time.time() - t_locked), flush=True)
         if a.at:
             teleport(wt, ports[2], a.at)
+        for opt in a.bs_option:
+            # (--bs-option name=value: the bridge's belt switch, /f3d-bs (ih:name=value: the hands', /f3d-ih), set
+            # before the client joins.)
+            name, _, value = opt.partition("=")
+            cmd = "/f3d-ih %s %s" % (name[3:], value) if name.startswith("ih:") else "/f3d-bs %s %s" % (name, value)
+            print("%s%s: %s" % (prefix, cmd, rc_quiet(wt, ports[2], cmd).strip()), flush=True)
         t_client = time.time()
         if stand_in:
             args = [sys.executable, str(ROOT / "tools" / "belt_bench.py"), "--udp-port", str(ports[0]), "--rcon-port", str(ports[2]),
@@ -1621,20 +1862,7 @@ def live(a, wt, ports, out, shots, prefix, capture, lock):
                     "--teleport=" + ("%f,%f" % a.at if a.at else ""), "--warmup", "100000", "--seconds", "1",
                     "--cap", str(a.stand_in_cap), "--near", str(a.stand_in_near)]
         else:
-            args = [godot] + a.godot_arg + ["--path", str(wt / "client"), "--log-file", str((out / ("%sgodot.log" % prefix)).resolve()), "--", "--factorio-port=%d" % ports[0], "--port=%d" % a.client_port,
-                    "--settings-file=%s" % cfg]
-            if cam:
-                args.append("--camera=%s" % cam)
-            args.extend(a.client_arg)
-            if a.daytime != "game":
-                args.append("--sky=@%s" % a.daytime)  # sky.gd: the game's planet, the time of day held
-            if capture:
-                args.append("--belt-capture=%s" % stream)
-                if a.draw_dump == "on":
-                    args.append("--belt-draw-dump=%s" % (out / ("%sdraw.bin" % prefix)))
-            shot_times = list(range(15, int(a.settle_max + a.first_bs + a.seconds * 30), 10))
-            for t in shot_times:
-                args.append("--screenshot=%s@%d" % (out / ("%sshot_%03d.png" % (prefix, t)), t))
+            args, shot_times = client_cmd(a, godot, wt, ports, out, prefix, cfg, cam, capture, profile)
         client = subprocess.Popen(args, cwd=str(wt), stdout=open(out / ("%sclient.out" % prefix), "w"), stderr=subprocess.STDOUT)
         poller = TickPoller(wt, ports[2], out / ("%spoll.jsonl" % prefix)).start()
         # Joined: the capture's first `bs` line (no RCON: /f3d-status can go silent). A checkout
@@ -1801,6 +2029,9 @@ def main():
                     "whichever of its items is where)")
     ap.add_argument("--godot-arg", action="append", default=[], help="more for Godot itself, before --path, e.g. "
                     "--godot-arg=--gpu-profile (the render steps' times for --stutter-probe); repeatable")
+    ap.add_argument("--bs-option", action="append", default=[], help="a bridge belt switch for the run, name=value "
+                    "(/f3d-bs name value on the started server before the client joins, e.g. dl_repeat=0; ih:name=value for the hands' "
+                    "/f3d-ih, e.g. ih:place_new=off); repeatable")
     ap.add_argument("--client-arg", action="append", default=[], help="more for the client's command line, e.g. "
                     "--client-arg=--belt-draw-coalesce=off; repeatable (the replay doesn't get them)")
     ap.add_argument("--replay", choices=["every-tick", "update"], default="every-tick",
@@ -1809,6 +2040,7 @@ def main():
     ap.add_argument("--replay-arg", action="append", default=[], help="more for the replay (belt_bs_replay.gd), e.g. "
                     "--replay-arg=--belt-draw-lead=off; repeatable")
     ap.add_argument("--godot", default="")
+    test_profile.add_arguments(ap)
     ap.add_argument("--analyze", action="store_true", help="no live run: --stream and --truth given")
     ap.add_argument("--stream", default="")
     ap.add_argument("--truth", default="")
@@ -1864,6 +2096,7 @@ def main():
     run = run_info(stream, status, cfg, (views[0]["tick"], views[-1]["tick"]))
     if info:
         run["client"] = info.get("client")
+        run["profile"] = info.get("profile")
         run["server"] = info.get("server")
         run["capture_tail"] = info.get("capture_tail")
         if info.get("hold60") is None and "stand-in" in str(info.get("client")):

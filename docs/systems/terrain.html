@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Terrain and ground</title>
+<meta name="zenith-doc" content="group=World &amp; rendering; order=4; summary=How Zenith draws Factorio's flat ground: tile pictures, optional hills from the Terrain Elevation add-on, cliffs, water and decoratives.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+.sw{font-size:13px}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+select,label{font-size:14px}
+
+.controls button,.controls select,.controls input[type=range]{min-height:32px}
+.controls input[type=range]{min-width:120px;flex:1 1 140px;max-width:260px}
+.fig canvas{touch-action:pan-y;width:100%}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--muted);margin:6px 0}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.stat b{color:var(--fg)}
+.fig svg[width="1040"]{min-width:760px}.fig svg[width="700"]{min-width:520px}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Terrain and ground</h1>
+<p class="lead">Factorio's map is flat. Zenith draws it as a 3D landscape: tile pictures on the ground, decoratives (grass, flowers, small rocks) on top, cliffs as generated walls, water below the land, and, when the Terrain Elevation add-on is on, hills that lift everything drawn without changing a single rule of the game.</p>
+
+<h2>What it does and why</h2>
+<p>The bridge sends each 32x32-tile chunk as a run-length list of tile ids (<code>chunk</code>), decoratives per chunk (<code>dec</code>) and cliffs as ordinary entity records. The client turns them into meshes on worker threads (<code>terrain_mesher.gd</code>), covers each tile with Factorio's own picture read from the player's install at run time (<code>terrain_textures.gd</code>; nothing of Wube's is copied into the repo), and draws decoratives and cliffs on top. Everything on this page is <em>drawing only</em>: Factorio keeps simulating a flat world.</p>
+<p>The one idea that touches every other system is the <strong>height field</strong>. An add-on may hand the client a grid of heights (in tiles). Every shader that draws the world then lifts its vertices by the height under them, and the few things placed by script (the mouse's ground point, the camera focus, Alt-mode icons) ask <code>GroundHeight.at(x, z)</code>, which reads the same grid the same way. So a building, the belt beside it and the ground under both agree.</p>
+
+<h2>Diagram: from the game's tiles to a lifted picture</h2>
+<figure class="fig">
+<svg viewBox="0 0 1040 330" width="1040" height="330" role="img" aria-label="Terrain data flow: tiles and cliffs from the bridge, tile pictures, add-on height field, shaders">
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+<rect class="box a" x="10" y="15" width="200" height="130" rx="8"/><text x="110" y="38" text-anchor="middle">Bridge mod (Lua)</text>
+<text class="m" x="110" y="62" text-anchor="middle">chunk: tile runs</text><text class="m" x="110" y="80" text-anchor="middle">tiles: placed / mined</text><text class="m" x="110" y="98" text-anchor="middle">dec + dprotos: decoratives</text><text class="m" x="110" y="116" text-anchor="middle">ents: cliffs, rocks, trees</text><text class="m" x="110" y="134" text-anchor="middle">tprotos: tile names, map colours</text>
+<rect class="box b" x="270" y="15" width="270" height="200" rx="8"/><text x="405" y="38" text-anchor="middle">Client: what is drawn</text>
+<text class="m" x="405" y="64" text-anchor="middle">terrain_mesher.gd (worker thread)</text><text class="m" x="405" y="82" text-anchor="middle">terrain_textures.gd (4x4, 2x2, 1x1)</text><text class="m" x="405" y="100" text-anchor="middle">terrain.gdshader, water.gdshader</text>
+<text class="m" x="405" y="126" text-anchor="middle">decoratives.gd (MultiMesh a chunk)</text><text class="m" x="405" y="144" text-anchor="middle">+ 3D grass near the character</text>
+<text class="m" x="405" y="170" text-anchor="middle">cliff_wall.gd (one wall a chunk)</text><text class="m" x="405" y="188" text-anchor="middle">pack pieces if wall is off</text>
+<rect class="box a" x="270" y="235" width="270" height="85" rx="8"/><text x="405" y="258" text-anchor="middle">Terrain Elevation add-on</text><text class="m" x="405" y="278" text-anchor="middle">api.terrain.set_heights(image, ...)</text><text class="m" x="405" y="296" text-anchor="middle">TerrainFieldNative: hills, cliffs, pads</text>
+<rect class="box b" x="600" y="235" width="240" height="85" rx="8"/><text x="720" y="258" text-anchor="middle">ground_height.gd</text><text class="m" x="720" y="278" text-anchor="middle">height texture f3d_ground</text><text class="m" x="720" y="296" text-anchor="middle">GroundBlocksNative: 32-tile blocks</text>
+<rect class="box b" x="890" y="15" width="140" height="130" rx="8"/><text x="960" y="38" text-anchor="middle">Everything drawn</text><text class="m" x="960" y="62" text-anchor="middle">ground, models,</text><text class="m" x="960" y="80" text-anchor="middle">belts, wires, icons,</text><text class="m" x="960" y="98" text-anchor="middle">effects: vertex</text><text class="m" x="960" y="116" text-anchor="middle">lifted by the</text><text class="m" x="960" y="134" text-anchor="middle">height under it</text>
+<path class="ar" d="M210 80H270" marker-end="url(#h)"/>
+<path class="ar" d="M540 275H600" marker-end="url(#h)"/>
+<path class="ar" d="M840 275H960V147" marker-end="url(#h)"/>
+<path class="ar" d="M540 110H890" marker-end="url(#h)" stroke-dasharray="4 4"/>
+<path class="ar" d="M405 235V217" marker-end="url(#h)" stroke-dasharray="4 4"/>
+<text class="m" x="600" y="104" text-anchor="middle" style="font-size:11px">drawn with the lift applied in the shaders</text>
+<text class="m" x="440" y="228" text-anchor="start" style="font-size:11px">asks buildings_in_chunk, cliffs_in_chunk</text>
+</svg>
+<figcaption>Solid: height data. Dashed: the client's own drawing and the add-on's questions to it. The add-on's own source is not in this repository: its steps are the ones <code>docs/ADDONS.md</code> lists for it, which Zenith's native twin (<code>TerrainFieldNative</code>) repeats one for one.</figcaption></figure>
+
+<h2>The parts, in plain words</h2>
+<ul>
+<li><strong>Tile pictures.</strong> Each tile type in a loaded chunk gets one layer of a texture array, repacked from Factorio's sheet into 64 pixels a tile: 4x4-tile variants, 2x2 variants and 1x1 variants. The client picks a variant per tile the way Factorio does (a bigger block where the whole aligned block is that tile and a roll passes). Without an install, or with <code>--plain-terrain</code>, the ground is the map colours with procedural detail.</li>
+<li><strong>Land, shore and water.</strong> Land and water are two surfaces of one chunk mesh, water drawn below the land (<code>WATER_Y</code> -0.2). With Factorio's textures the shore is a wet shelf just above the water, not a bank. Water is opaque (a known limit).</li>
+<li><strong>Decoratives.</strong> One MultiMesh per chunk per decorative (a MultiMesh draws many copies in one call). Most lie flat as in Factorio; grass and low plants near the character also rise into 3D. No pack ships 3D decorative models now (the 48 procedural ones were removed), and Settings, Graphics, "3D decorative models" is off by default, so decoratives are Factorio's sprites with procedural grass shaders; a pack's own <code>decoratives/*.glb</code> are used when the setting is on.</li>
+<li><strong>Cliffs.</strong> A Factorio cliff is a chain of entities on a 4x4-tile grid. By default Nauvis's cliffs are one generated wall a chunk (<code>cliff_wall.gd</code>): blocks of uneven width with a ragged top, pale crest stones and a scree apron, three levels of detail by distance, built on a worker thread. A pack other than Placeholders that draws Nauvis's cliffs wins, and other planets' cliffs are the pack's pieces.</li>
+<li><strong>Hills.</strong> The field's red channel is the ground, green the ground without its cliffs' terraces (what cliff rock sits on), blue how near a cliff each texel is (0-1; the ground tints towards scree by up to <code>CLIFF_TINT</code> 0.55).</li>
+<li><strong>Ground fits buildings.</strong> The add-on levels the ground under each building to a "pad" and blends it back into the hill. That step (<code>pads</code>) has a C++ twin in the repo, so it is shown exactly below. The twin's other stages are <code>hills</code>, <code>cliffs</code>, <code>water_distance</code> (distance to water), <code>base</code> (puts hills, cliff raise and shore together) and <code>interleave</code> (packs the channels).</li>
+</ul>
+
+<h2>Interactive: a slice through a height field</h2>
+<p>Below is a 128-tile slice of ground, one texel a tile. The grey dashed line is the raw hills. The solid line is the ground after the pad step of <code>TerrainFieldNative.pads()</code>: for each building the level is the field's height at its centre; each texel near a footprint gets a weight <code>w = 1 - smoothstep(0, margin, distance outside the footprint)</code>; the texel moves towards the weighted average level by <code>min(sum of weights, 1)</code>. The orange marker is <code>GroundHeight.at()</code>: bilinear between texel centres, and 0 outside the field. The faint boxes are the 32-tile blocks with the lowest and highest height inside (plus a texel each side, as bilinear reads reach), which is what <code>GroundBlocksNative</code> gives <code>--hill-bounds</code>.</p>
+<div class="fig">
+<div class="controls">
+<label>Hill height <input type="range" id="t_h" min="2" max="12" step="0.5" value="8"></label>
+<label>Seed <input type="range" id="t_s" min="1" max="9" step="1" value="3"></label>
+<label>Margin (tiles) <input type="range" id="t_m" min="0" max="8" step="0.5" value="4"></label>
+</div>
+<div class="controls">
+<label>Building A at <input type="range" id="t_a" min="6" max="122" step="1" value="40"></label>
+<label>half width <input type="range" id="t_ah" min="1" max="6" step="0.5" value="3"></label>
+<label><input type="checkbox" id="t_bon" checked> Building B</label>
+<label>at <input type="range" id="t_b" min="6" max="122" step="1" value="62"></label>
+<label>Probe x <input type="range" id="t_p" min="-6" max="134" step="0.5" value="20"></label>
+</div>
+<canvas id="t_cv" height="300"></canvas>
+<div class="stat" id="t_stat"></div>
+<figcaption>An illustration with the real pad formula. The hill shape here is a simple smooth noise, not the add-on's (the real field is Godot's FastNoiseLite Perlin, 3 octaves, gain 0.45, plus a smaller bump layer, as in <code>TerrainFieldNative::hills</code>); the margin is a parameter the add-on passes, so its value here is a slider, not a measured setting.</figcaption>
+</div>
+
+<h2>How it stays in step with Factorio</h2>
+<ul>
+<li><strong>Tiles:</strong> a chunk's snapshot carries 1024 tiles as <code>[id, count, ...]</code> runs; later changes arrive as <code>tiles</code> <code>[x, y, tile id, ...]</code>. A chunk's change count (<code>rv</code>) is raised by every tile change, so the chunk disk cache can tell a stale copy.</li>
+<li><strong>Decoratives:</strong> only for a client whose hello says it wants them (<code>dc</code>); sent after the chunk's entities, and again when a tile is placed or mined. The hello's <code>dd</code> says how far the client draws decoratives; a chunk's are sent only while it is within that distance and 64 tiles of the square's middle, as <code>docs/SWITCHES.md</code> (<code>dec_distance</code>) puts it, and the rest are held until the middle brings them inside.</li>
+<li><strong>Hills never reach Factorio.</strong> The add-on reads the world through <code>api.terrain</code>: <code>chunk_kinds(chunk)</code> (land, water, empty space), <code>cliffs_in_chunk(chunk)</code>, <code>buildings_in_chunk(chunk)</code> and <code>take_changed_chunks()</code> (chunks whose buildings came, went or changed). Not levelled: cliffs, trees, rocks (<code>simple-entity</code>), ore, fish, corpses, units, ghosts, and vehicles and rolling stock (a parked car used to sit in a pit cut to its centre's height; rolling stock rides its rails, which stay levelled). Cars, tanks, the character and walkers are lifted whole by the ground under their origin, so they stand level there instead of being sheared along the slope (<code>--mover-lift=vertex</code> = every vertex by its own ground, as before); trains ride their rails' hills, spidertrons' legs reach their feet.</li>
+<li><strong>Several readers, one field.</strong> <code>set_field()</code> takes an image whose first texel's corner is at <code>origin</code>; a new field fades in over at most <code>FADE_MAX</code> 3 s. Readers that stay put (Alt-mode icons, lamps, signals, turrets) read again only where a block's hash changed (<code>GroundHeight.version_in()</code>), so a field moved with the character leaves unchanged ground alone.</li>
+</ul>
+
+<h2>Switches and key numbers</h2>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>What "off" / "old" gives</th></tr>
+<tr><td><code>--cliff-wall</code></td><td>on</td><td><code>=off</code> (or Settings, Graphics, "Cliffs as one wall" off): the pack's separate cliff pieces</td></tr>
+<tr><td><code>--cliff-fit</code></td><td>on</td><td><code>=off</code>: rock on the low ground at its own height, blocks on the terraced ground</td></tr>
+<tr><td><code>--cliff-ground-tint</code></td><td>on</td><td><code>=off</code>: no scree tint on the ground by a cliff</td></tr>
+<tr><td><code>--hill-bounds</code></td><td>on</td><td><code>=field</code>: every node grows by the whole field's range, not its own 32-tile blocks'</td></tr>
+<tr><td><code>--ground-version</code></td><td>on</td><td><code>=field</code>: every reader re-reads on every field and fade step</td></tr>
+<tr><td><code>--ground-set</code></td><td>on</td><td><code>=old</code>: copy into the faded-from texture, block grid on the main thread</td></tr>
+<tr><td><code>--terrain-native</code></td><td>on</td><td><code>=off</code>: the add-on's GDScript maths (also where the library is missing)</td></tr>
+<tr><td><code>--terrain-threads</code></td><td>cores less 2, at most 8</td><td><code>=all</code>: up to 8 by the cores; <code>=&lt;n&gt;</code> a fixed number</td></tr>
+<tr><td><code>--terrain-opt</code></td><td>on</td><td><code>=old</code>: one surface and <code>terrain_old.gdshader</code></td></tr>
+<tr><td><code>--plain-terrain</code></td><td>off</td><td>map colours with procedural detail instead of Factorio's tile pictures</td></tr>
+<tr><td><code>--decor-models</code></td><td>on, but the setting "3D decorative models" is off</td><td>both must be on for 3D decorative models; <code>=off</code> forces 2D sprites and procedural grass shaders</td></tr>
+<tr><td><code>--mover-lift</code></td><td>whole</td><td><code>=vertex</code>: every vertex of a vehicle or walker lifted by its own ground</td></tr>
+<tr><td><code>--wet-rock</code></td><td>on</td><td><code>=old</code>: the older cliff and rock wetness look</td></tr>
+</table></div>
+<p>Key numbers: block size <code>BLOCK</code> 32 tiles (one chunk); a field of up to 256x256 texels is measured at once, bigger ones on a worker thread (<code>MEASURE_NOW</code>); a grass chunk raises at most 106,496 triangles (<code>GRASS_CHUNK_TRIANGLES</code>). <em>Measured headless, from <code>PROGRESS.md</code>:</em> the native height maths took a base of 4,000 buildings from 1.0-1.4 s to 37-55 ms; a 768x768 <code>set_field</code> went 7.2 to 1.75 ms a call.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>Water is opaque; there is no 3D foliage yet (open item C14).</li>
+<li>Forests and long view distances cost the GPU most (<code>STATUS.md</code>, open items E14, E15).</li>
+<li>The hill, cliff-groove and block-grid work was measured <strong>headless</strong> (the numbers above); several entries say "not seen in a window". The "cars dig pits" fix is in the code on main (<code>NOT_BUILDINGS</code> lists cars and rolling stock); <code>PROGRESS.md</code> still words it as the owner's report, and I did not trace the "groove at cliffs' foot" fix.</li>
+<li>The Terrain Elevation add-on's own source is a separate project, not in this repository: what it does with these calls is taken from <code>docs/ADDONS.md</code> and the native twin, not from its code. <span class="tag">add-on code not read</span></li>
+<li>The cliff wall exists for Nauvis only.</li>
+</ul>
+
+<h2>Where to look</h2>
+<table>
+<tr><td><code>client/scripts/world/ground_height.gd</code></td><td>the field, its texture, fades, bounds, <code>at()</code>, <code>normal()</code>, cliff seating</td></tr>
+<tr><td><code>client/native/belt_sim/src/terrain_field_native.cpp</code></td><td><code>TerrainFieldNative</code>: <code>hills</code>, <code>cliffs</code>, <code>water_distance</code>, <code>base</code>, <code>pads</code>, <code>interleave</code></td></tr>
+<tr><td><code>client/native/belt_sim/src/ground_blocks_native.cpp</code></td><td><code>GroundBlocksNative</code>: each 32-tile block's lowest/highest lift and a hash</td></tr>
+<tr><td><code>client/scripts/addons/addon_terrain.gd</code></td><td><code>api.terrain</code>, <code>buildings_in_chunk</code>, <code>NOT_BUILDINGS</code></td></tr>
+<tr><td><code>client/scripts/world/terrain_mesher.gd</code>, <code>terrain_textures.gd</code></td><td>chunk mesh on a worker; tile pictures</td></tr>
+<tr><td><code>client/scripts/world/cliff_wall.gd</code>, <code>decoratives.gd</code></td><td>generated cliff wall; decoratives and 3D grass</td></tr>
+<tr><td><code>PROGRESS.md</code> anchors</td><td><code>#ground-warp</code>, <code>#terrain-responsive</code>, <code>#te-native</code>, <code>#cliff-wall</code>, <code>#perf-world-3</code></td></tr>
+</table>
+<p>Neighbouring pages: Rendering (the passes), Level of detail (far merges and Distant Horizon, which also draw the hills), Add-ons (the API).</p>
+
+<script>
+(function(){
+var cv=document.getElementById('t_cv'),ctx=cv.getContext('2d');
+var N=128,STEP=1;
+function $(i){return document.getElementById(i)}
+function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function ss(a,b,x){var s=(x-a)/(b-a);s=s<0?0:s>1?1:s;return s*s*(3-2*s)}
+function hash(i,seed){var x=Math.sin(i*127.1+seed*311.7)*43758.5453;return x-Math.floor(x)}
+function vnoise(x,seed){var i=Math.floor(x),f=x-i;var u=f*f*(3-2*f);return hash(i,seed)*(1-u)+hash(i+1,seed)*u}
+function raw(H,seed){var f=new Float32Array(N);for(var i=0;i<N;i++){var x=i+0.5;var n=vnoise(x/30,seed)*0.65+vnoise(x/11,seed+5)*0.35;var b=Math.min(1,Math.max(0,(n-0.5)*1.7+0.5));f[i]=H*b*b*(3-2*b)}return f}
+function pads(f,list,margin){var out=Float32Array.from(f),wsum=new Float32Array(N),hsum=new Float32Array(N),lv=[];
+ list.forEach(function(p){var i=Math.min(N-1,Math.max(0,Math.floor(p.at/STEP)));lv.push(f[i])});
+ list.forEach(function(p,k){var reach=p.half+margin;var i0=Math.max(0,Math.floor((p.at-reach)/STEP)),i1=Math.min(N-1,Math.floor((p.at+reach)/STEP));
+  for(var i=i0;i<=i1;i++){var c=(i+0.5)*STEP;var o=Math.max(Math.abs(c-p.at)-p.half,0);var w=1-ss(0,margin,o);if(w<=0)continue;wsum[i]+=w;hsum[i]+=w*lv[k]}});
+ for(var i=0;i<N;i++){var w=wsum[i];if(w>0){out[i]=f[i]+(hsum[i]/w-f[i])*Math.min(w,1)}}
+ return {out:out,lv:lv}}
+function at(f,x){var g=x/STEP-0.5;if(g<-0.5||g>N-0.5)return 0;var i=Math.floor(g),fr=g-i;var a=f[Math.min(N-1,Math.max(0,i))],b=f[Math.min(N-1,Math.max(0,i+1))];return a+(b-a)*fr}
+function draw(){
+ var W=cv.clientWidth||600,Hh=300,dpr=window.devicePixelRatio||1;cv.width=Math.round(W*dpr);cv.height=Math.round(Hh*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);
+ var H=+$('t_h').value,seed=+$('t_s').value,margin=+$('t_m').value;
+ var list=[{at:+$('t_a').value,half:+$('t_ah').value}];if($('t_bon').checked)list.push({at:+$('t_b').value,half:+$('t_ah').value});
+ var f=raw(H,seed),r=pads(f,list,margin),g=r.out;
+ var padL=34,padR=10,top=16,base=Hh-30,sx=(W-padL-padR)/(N+12),ymax=14,sy=(base-top)/ymax;
+ function X(x){return padL+(x+6)*sx}function Y(h){return base-h*sy}
+ ctx.clearRect(0,0,W,Hh);ctx.font='11px system-ui,sans-serif';
+ // blocks
+ for(var b=0;b<4;b++){var lo=1e9,hi=-1e9;for(var i=Math.max(0,b*32-1);i<=Math.min(N-1,b*32+32);i++){lo=Math.min(lo,g[i]);hi=Math.max(hi,g[i])}
+  ctx.fillStyle=css('--accent2');ctx.globalAlpha=0.10;ctx.fillRect(X(b*32),Y(hi),32*sx,(hi-lo)*sy);ctx.globalAlpha=1;
+  ctx.strokeStyle=css('--accent2');ctx.setLineDash([2,3]);ctx.strokeRect(X(b*32),Y(hi),32*sx,(hi-lo)*sy);ctx.setLineDash([]);
+  ctx.fillStyle=css('--muted');ctx.fillText('block '+b+': '+lo.toFixed(1)+'..'+hi.toFixed(1),X(b*32)+3,base+14)}
+ // axes
+ ctx.strokeStyle=css('--line');ctx.beginPath();ctx.moveTo(X(-6),Y(0));ctx.lineTo(X(N+6),Y(0));ctx.stroke();
+ ctx.fillStyle=css('--muted');for(var h=0;h<=12;h+=4){ctx.fillText(h+'',4,Y(h)+4)}
+ ctx.fillText('x (tiles)',X(N)-30,base+26);
+ // field outside marker
+ ctx.fillStyle=css('--muted');ctx.fillText('outside the field: 0',X(-6)+2,top+2);
+ // raw
+ ctx.strokeStyle=css('--muted');ctx.setLineDash([5,4]);ctx.beginPath();for(var i=0;i<N;i++){var x=X(i+0.5),y=Y(f[i]);i?ctx.lineTo(x,y):ctx.moveTo(x,y)}ctx.stroke();ctx.setLineDash([]);
+ // after
+ ctx.fillStyle=css('--ok');ctx.globalAlpha=0.22;ctx.beginPath();ctx.moveTo(X(0.5),Y(0));for(var i=0;i<N;i++)ctx.lineTo(X(i+0.5),Y(g[i]));ctx.lineTo(X(N-0.5),Y(0));ctx.closePath();ctx.fill();ctx.globalAlpha=1;
+ ctx.strokeStyle=css('--ok');ctx.lineWidth=2;ctx.beginPath();for(var i=0;i<N;i++){var x=X(i+0.5),y=Y(g[i]);i?ctx.lineTo(x,y):ctx.moveTo(x,y)}ctx.stroke();ctx.lineWidth=1;
+ // buildings
+ list.forEach(function(p,k){var lv=r.lv[k];var x0=X(p.at-p.half),w=2*p.half*sx,hh=1.6*sy;ctx.fillStyle=css('--panel');ctx.strokeStyle=css('--accent');ctx.lineWidth=2;ctx.fillRect(x0,Y(lv)-hh,w,hh);ctx.strokeRect(x0,Y(lv)-hh,w,hh);ctx.lineWidth=1;
+  ctx.fillStyle=css('--fg');ctx.fillText('level '+lv.toFixed(2),x0,Y(lv)-hh-4)});
+ // probe
+ var px=+$('t_p').value,ph=at(g,px);ctx.strokeStyle=css('--warn');ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(X(px),Y(0)+4);ctx.lineTo(X(px),Y(ph));ctx.stroke();ctx.fillStyle=css('--warn');ctx.beginPath();ctx.arc(X(px),Y(ph),5,0,7);ctx.fill();ctx.lineWidth=1;
+ $('t_stat').innerHTML='at('+px+') = <b>'+ph.toFixed(2)+'</b> tiles'+(px<0||px>N?' (outside the field: 0)':'')+' &middot; levels: '+r.lv.map(function(v){return v.toFixed(2)}).join(', ')+' &middot; margin '+margin+' tiles';
+}
+['t_h','t_s','t_m','t_a','t_ah','t_bon','t_b','t_p'].forEach(function(i){$(i).addEventListener('input',draw)});
+window.addEventListener('resize',draw);
+if(window.matchMedia)matchMedia('(prefers-color-scheme: dark)').addEventListener('change',draw);
+draw();
+})();
+</script>
+
+</main></body></html>

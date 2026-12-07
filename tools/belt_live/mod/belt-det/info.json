@@ -1,0 +1,9 @@
+{
+  "name": "belt-det",
+  "version": "0.0.1",
+  "title": "Zenith belt determinism probe",
+  "author": "Zenith",
+  "description": "Measurement only (tools/belt_live): builds small belt layouts on a surface of its own and writes every item on their lanes, every tick, to script-output. Never part of a release.",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1.0", "? space-age"]
+}

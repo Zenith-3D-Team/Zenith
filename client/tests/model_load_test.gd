@@ -15,6 +15,8 @@ const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const MaterialRows := preload("res://scripts/world/material_rows.gd")
 const TestEnv := preload("res://tests/test_env.gd")
+const MakeSteps := preload("res://tests/model_make_steps_test.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 ## How far a corner's value may drift between the two ways, on average, by array.
 const PER_CORNER := {Mesh.ARRAY_NORMAL: 0.03}
@@ -54,7 +56,7 @@ func _initialize() -> void:
 	if OS.get_cmdline_user_args().is_empty():
 		_edits_check()
 		_wall_layout_check()
-	_async_check()
+	_async_check(names)
 
 
 func _fail(what: String) -> void:
@@ -743,7 +745,7 @@ func _assembling_machines_anim_check() -> void:
 
 
 ## ready() starts a job and returns at once; poll() finishes it; the mesh is the one mesh_for gives.
-func _async_check() -> void:
+func _async_check(names: Array) -> void:
 	var name := "assembling-machine-2"
 	var t0 := Time.get_ticks_usec()
 	var first := ModelLibrary.ready(name)
@@ -787,8 +789,46 @@ func _async_check() -> void:
 	if not ModelLibrary.ready("no-such-model-anywhere"):
 		_fail("a model with no file wasn't ready at once")
 	_assembling_machines_anim_check()
+	await _ways_check(names)
 	print("MODEL LOAD checked %d models | surfaces %d -> %d | ready() %d us | job done after %d polls | FAILS: %d"
 		% [_checked, _surfaces_before, _surfaces_after, asked_usec, frames, _fails])
 	print("MODEL LOAD FAILS: %d" % _fails)
 	TestEnv.clean()
 	quit(1 if _fails > 0 else 0)
+
+
+## (--job-pool, --model-make, walk-t4) Every model loaded as a world loads it, a frame at a time through poll():
+## the new way (read on Zenith's job pool, made in steps) against the old (WorkerThreadPool, made whole); the
+## same mesh, materials, parts, top and rig both ways (model_make_steps_test.gd's snapshot).
+func _ways_check(names: Array) -> void:
+	var asked: Array = []
+	for n in names:
+		var pack_name := str(n)
+		asked.append("%s@%s" % [pack_name.get_slice("/", 1), pack_name.get_slice("/", 0)] if pack_name.contains("/") else pack_name)
+	var ways: Array = []
+	for way in [["off", false], ["on", true]]:
+		ModelLibrary.choices_changed([])
+		JobPool.set_mode(way[0])
+		ModelLibrary.make_steps = way[1]
+		var left := asked.duplicate()
+		var frames := 0
+		while not left.is_empty() and frames < 40000:
+			left = left.filter(func(n: String) -> bool: return not ModelLibrary.ready(n))
+			ModelLibrary.poll()
+			frames += 1
+			await process_frame
+		if not left.is_empty():
+			_fail("%s: %d models never ready" % [way[0], left.size()])
+		var got := {}
+		for n: String in asked:
+			got[n] = MakeSteps.snapshot(n)
+		ways.append(got)
+	var differ := 0
+	for n: String in asked:
+		var why := MakeSteps.compare(ways[0][n], ways[1][n])
+		if why != "":
+			differ += 1
+			_fail("%s differs made in steps on the job pool: %s" % [n, why])
+	print("MODEL LOAD both ways (job pool + steps vs WorkerThreadPool + whole): %d models, %d differ" % [asked.size(), differ])
+	ModelLibrary.make_steps = true
+	JobPool.set_mode("on")

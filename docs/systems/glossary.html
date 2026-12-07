@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Glossary</title>
+<meta name="zenith-doc" content="group=Overview; order=7; summary=The words the other pages use, each in one or two plain sentences with the page to read next.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:640px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
+
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}
+input[type=search]{min-height:36px;width:min(100%,420px);background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:15px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.chips button{min-height:34px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer;font:13px system-ui,sans-serif}
+.chips button[aria-pressed=true]{border-color:var(--accent);background:var(--code);font-weight:700}
+dl.g{margin:0}dl.g dt{font-weight:700;margin-top:12px}dl.g dd{margin:2px 0 0;max-width:75ch}
+.pg{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--accent2);color:var(--accent2);margin-left:6px}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+</style></head>
+<body><main>
+<h1>Glossary</h1>
+<p class="lead">The words the other pages use, in plain language. The blue tag names the page to read next. Type in the box, or pick a group, to narrow the list.</p>
+
+<h2>What it does and why</h2>
+<p>Zenith mixes game terms (tick, chunk, lane), graphics terms (LOD, MultiMesh, motion vectors) and project words (twin, switch, pack). This page puts each in one or two sentences so the pages on the systems can stay short. Definitions describe how Zenith's code and docs use the word.</p>
+
+<h2>Diagram: where the words live</h2>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 860 190" role="img" aria-label="Terms grouped by where they belong: game, network, drawing, project">
+<rect class="box a" x="10" y="20" width="200" height="140" rx="8"/><text x="22" y="44" font-weight="700">The game side</text><text class="m" x="22" y="68">tick, UPS, chunk, entity,</text><text class="m" x="22" y="86">lane, bridge, work budget,</text><text class="m" x="22" y="104">rate level, headless</text>
+<rect class="box b" x="230" y="20" width="200" height="140" rx="8"/><text x="242" y="44" font-weight="700">The link</text><text class="m" x="242" y="68">UDP, reliable, immediate,</text><text class="m" x="242" y="86">nack, resync, part, wire</text><text class="m" x="242" y="104">version, relay, focus, sub</text>
+<rect class="box" x="450" y="20" width="200" height="140" rx="8"/><text x="462" y="44" font-weight="700">Drawing</text><text class="m" x="462" y="68">LOD, MultiMesh, motion</text><text class="m" x="462" y="86">vectors, stand-in, pack,</text><text class="m" x="462" y="104">Distant Horizon, p99</text>
+<rect class="box" x="670" y="20" width="180" height="140" rx="8"/><text x="682" y="44" font-weight="700">The project</text><text class="m" x="682" y="68">twin, switch, probe,</text><text class="m" x="682" y="86">add-on, mock, parity test,</text><text class="m" x="682" y="104">window check</text>
+</svg>
+</figure>
+
+<h2>Interactive: find a word</h2>
+<div class="fig">
+<div class="controls"><label for="q">Search <input type="search" id="q" placeholder="e.g. lane, switch, p99"></label><span class="stat" id="count"></span></div>
+<div class="chips" id="grp" role="group" aria-label="Group"></div>
+<dl class="g" id="list"></dl>
+</div>
+
+<h2>Why it is built this way</h2>
+<p>The list is data in this page's script (term, group, definition, page), so it can grow without changing the layout. Page names are written as text, not links, because the board shows each page in its own frame.</p>
+
+<h2>Known limits and open items</h2>
+<ul>
+<li>It covers the words these pages use, not every term in <code>docs/</code>; for a message or switch name, look in <code>docs/PROTOCOL.md</code> or <code>docs/SWITCHES.md</code>.</li>
+<li>Numbers in the definitions (32 tiles, 60 UPS, 300 units, 0 to 3) are constants from the code or docs; none are measurements.</li>
+</ul>
+
+<h2>Where to look</h2>
+<ul>
+<li><code>docs/PROTOCOL.md</code>, <code>docs/SWITCHES.md</code>, <code>docs/ADDONS.md</code>, <code>docs/REPO-MAP.md</code> for the full names.</li>
+<li>The other pages in this group: "How Zenith works", "Wire protocol", "Native C++ library", "Testing and tools".</li>
+</ul>
+</main>
+<script>
+const T=[
+["Add-on","Project","A package of extra behaviour for the client (Cinematic shaders, Terrain Elevation, Immersive Weather, Immersive Enemies ...) that adds looks or features without changing the core. Look and feel changes belong here.","Add-ons"],
+["Alt-mode","Game","Factorio's Alt key overlay: icons for recipes, filters, arrows and contents drawn over machines and belts. Zenith draws it in 3D.","Factorio's interface in Zenith"],
+["Bridge","Game","The Lua mod (<code>mod/factorio-3d-bridge/</code>) that runs inside Factorio, reads the game and sends it to the client, and carries the client's commands back.","The bridge and its messages"],
+["Chunk","Game","A square of 32 by 32 tiles, the unit Factorio and Zenith stream the world in.","World streaming"],
+["Distant Horizon","Drawing","A far terrain view built from coarse, quadtree-shaped sections of charted chunks so the world seems to reach the horizon cheaply.","Levels of detail"],
+["Entity","Game","Anything placed in the world: a belt, machine, tree, train. The bridge sends each as a record (unit number, prototype, position, direction).","World streaming"],
+["Fake API","Project","A small stand-in for Factorio's Lua API used to run the bridge mod in tests; it throws on a missing key as the real API does.","Testing and tools"],
+["Focus","Network","The centre and radius the client tells the bridge to give movers and machine states for: roughly where the camera and character are.","The bridge and its messages"],
+["Headless","Project","Run with no window (and, for Godot, muted). A headless Factorio is the server; a headless Godot run is how most tests execute.","Testing and tools"],
+["Hybrid single-player","Game","Playing single-player with Zenith drawing the world beside Factorio's own window, instead of a headless server.","How Zenith works"],
+["LOD (level of detail)","Drawing","Drawing a thing in less detail the further or smaller it is: a simpler model, a merged mesh, or just an icon.","Levels of detail"],
+["Lane","Belts","One of a belt's two sides that items ride on. The simulation and the wire message <code>bs</code> work lane by lane.","Belt simulation"],
+["Motion vectors","Drawing","Per-pixel or per-instance movement data the temporal upscalers (TAA, FSR 2.2) need; Zenith writes them for moving belt items, robots and creatures so they do not smear.","Rendering and frame time"],
+["MultiMesh","Drawing","A Godot object that draws many copies of one mesh in a single draw call. Zenith uses one per chunk per mesh instead of one node per belt or building.","Rendering and frame time"],
+["Nack","Network","A request from the client naming reliable messages it missed; the bridge resends them from its 256-frame ring.","Wire protocol"],
+["Pack (model pack)","Drawing","A set of 3D models for the game's prototypes. Packs are ordered, top first: packs in the models folder (such as the Zenith pack) sit above the built-in FUE5, Wube3DP and Placeholders, then comes a Factorio pack that draws each entity's own picture as a card. The first pack with a model wins; an entity none has is drawn as a coloured box.","Models and packs"],
+["Parity test","Project","A test that runs the C++ class and its GDScript twin on the same input and demands the same answer.","Native C++ library"],
+["Part","Network","One slice of a message too big for a datagram (<code>part</code> and <code>parts</code>); the client joins them before use.","Wire protocol"],
+["Probe","Project","The client's stutter probe (<code>--stutter-probe</code>): it walks a fixed route and records every frame, which the walk bench summarises.","Testing and tools"],
+["p99","Project","The frame time that 99 out of 100 frames beat. The owner's goal is a steady 60 fps judged by this tail, not by the average.","Testing and tools"],
+["Rate level","Game","A 0 to 3 setting that makes the bridge send its costliest periodic updates less often when the server is under load.","The bridge and its messages"],
+["Relay","Network","<code>server/relay.py</code>: lets a Zenith on another PC reach the bridge by carrying its datagrams over TCP.","Multiplayer and the relay"],
+["Reliable / immediate","Network","Reliable messages are numbered and resent if lost (the world); immediate ones are replaced by the next update (positions, belts).","Wire protocol"],
+["Resync","Network","The client's fallback request to resend subscribed chunks (or restart the session) when a nack gets no answer in about 250 ms.","Wire protocol"],
+["Session id (sid)","Network","A number the client puts in every hello; a new one starts a fresh session, the same one lets a reconnecting client keep its character.","Multiplayer and the relay"],
+["Stand-in","Drawing","A placeholder shown or simulated until the real thing exists: a sprite card for a model not yet loaded, a shadow stand-in mesh, or an item put into the belt simulation at once when dropped with Z.","Models and packs"],
+["Sub (subscription)","Network","The client's message naming the square of chunks it wants streamed.","Wire protocol"],
+["Switch","Project","A command-line flag such as <code>--belt-sim-native=off</code> that turns a feature or its old behaviour on or off. New behaviour usually keeps the old one behind a switch.","Native C++ library"],
+["Tick","Game","Factorio's unit of time: 60 per second at full speed. Message times and many rates are counted in ticks.","The bridge and its messages"],
+["Twin","Project","The GDScript version of something also written in C++ (or the reverse), kept so both give the same answers and the old path can be switched back on.","Native C++ library"],
+["UPS","Game","Updates per second: how fast the game itself runs; 60 is full speed. Not the same as frames per second, which is how fast the client draws.","Rendering and frame time"],
+["Window check","Project","The status wording for a change someone has looked at in a real windowed client; \"headless only\" means it has not been.","Testing and tools"],
+["Wire version","Network","The binary format's number (currently 5): which messages have a packed form. Separate from the protocol version.","Wire protocol"],
+["Work budget","Game","A per-tick allowance (default 300 units) the bridge spends on big jobs so no server tick runs long.","The bridge and its messages"]
+];
+const $=id=>document.getElementById(id);
+let g="All";
+const groups=["All"].concat([...new Set(T.map(t=>t[1]))]);
+function draw(){
+ const q=$("q").value.toLowerCase();
+ $("grp").innerHTML=groups.map(x=>"<button data-g='"+x+"' aria-pressed='"+(x===g)+"'>"+x+"</button>").join("");
+ const rows=T.filter(t=>(g==="All"||t[1]===g)&&(!q||(t[0]+" "+t[2]).toLowerCase().indexOf(q)>=0));
+ $("list").innerHTML=rows.map(t=>"<dt>"+t[0]+"<span class='pg'>"+t[3]+"</span></dt><dd>"+t[2]+"</dd>").join("")||"<dd>No match.</dd>";
+ $("count").textContent=rows.length+" of "+T.length;
+}
+$("grp").onclick=e=>{const b=e.target.closest("button");if(!b)return;g=b.dataset.g;draw();};
+$("q").oninput=draw;
+draw();
+</script>
+</body></html>

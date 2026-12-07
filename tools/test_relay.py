@@ -11,6 +11,7 @@ import json
 import logging
 import pathlib
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -49,9 +50,10 @@ class FakeBridge:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
         self.sock.bind(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
+        self.mux_said = []  # (source port, p) of every `mux` command the relay's links sent
 
     def take(self, count=1, timeout=2.0):
-        """Up to `count` datagrams as (bytes, source port)."""
+        """Up to `count` datagrams as (bytes, source port); the relay's `mux` commands are noted, not returned."""
         out = []
         end = time.monotonic() + timeout
         while len(out) < count:
@@ -64,6 +66,9 @@ class FakeBridge:
             except socket.timeout:
                 break
             except ConnectionResetError:
+                continue
+            if data.startswith(b'{"t":"mux"'):
+                self.mux_said.append((addr[1], json.loads(data)["p"]))
                 continue
             out.append((data, addr[1]))
         return out
@@ -264,6 +269,79 @@ check(behind > 0 and 0 < len(seen) < sent and whole and order == sorted(order),
       "%d dropped, each whole, in order)" % (len(seen), sent, behind))
 slow.close()
 stop.set()
+
+# --- the mux socket: one datagram from the bridge for every Zenith -------------------------------------
+def mux_frames(*pieces):
+    """A datagram on the mux socket: (client port, bytes) pieces as [port u16 LE][length u32 LE][bytes]."""
+    return b"".join(struct.pack("<HI", port, len(data)) + data for port, data in pieces)
+
+
+relay, stop = start(bridge)
+check(relay.mux_sock is not None and relay.mux_port, "the relay opens a mux socket by default (127.0.0.1:%d)" % relay.mux_port)
+ma, mb = connect(relay), connect(relay)
+ma.send(hello("mux-a"))
+mb.send(hello("mux-b"))
+got = bridge.take(2)
+pa = next(p for d, p in got if json.loads(d)["sid"] == "mux-a")
+pb = next(p for d, p in got if json.loads(d)["sid"] == "mux-b")
+bridge.take(1, 0.3)
+check({m for m in bridge.mux_said if m[0] in (pa, pb)} == {(pa, relay.mux_port), (pb, relay.mux_port)},
+      "each link tells the bridge the mux port from its own port, once its hello is through: %s" % bridge.mux_said)
+bridge.mux_said.clear()
+bridge.take(1, 2.0)
+check({m for m in bridge.mux_said if m[0] in (pa, pb)} == {(pa, relay.mux_port), (pb, relay.mux_port)},
+      "... and again every second (the bridge forgets it otherwise)")
+# Several frames for several players in one datagram: each gets its own, in order, none lost or doubled.
+a_msgs = [b'{"t":"me","k":%d}' % i for i in range(1, 6)]
+b_msgs = [b'{"t":"sky","k":%d,"pad":"%s"}' % (i, b"y" * (i * 700)) for i in range(1, 6)]
+pieces = []
+for i in range(5):
+    pieces += [(pa, a_msgs[i]), (pb, b_msgs[i])]
+bridge.send(relay.mux_port, mux_frames(*pieces[:6]))  # cut between players' frames
+bridge.send(relay.mux_port, mux_frames(*pieces[6:]))
+got_a = [ma.frame(2.0) for _ in range(5)]
+got_b = [mb.frame(2.0) for _ in range(5)]
+check(got_a == a_msgs and got_b == b_msgs and ma.frame(0.3) is None and mb.frame(0.3) is None,
+      "a mux datagram of frames for two Zeniths is cut right: each gets exactly its own, in order, none doubled")
+check(relay.mux_frames == 10 and relay.mux_unknown == 0 and relay.mux_bad == 0, "... counted: %d frames" % relay.mux_frames)
+# A frame for a port the relay doesn't know is dropped and counted; the frames round it are not.
+bridge.send(relay.mux_port, mux_frames((pa, b'{"t":"me","k":10}'), (7, b"nobody"), (pb, b'{"t":"me","k":11}')))
+check(ma.frame(2.0) == b'{"t":"me","k":10}' and mb.frame(2.0) == b'{"t":"me","k":11}' and relay.mux_unknown == 1,
+      "a frame for an unknown port is dropped and counted, its neighbours come through")
+# A datagram cut short: what was whole comes, the rest is dropped and counted.
+whole = mux_frames((pa, b'{"t":"me","k":12}'), (pb, b'{"t":"me","k":13}'))
+bridge.send(relay.mux_port, whole[:-3])
+check(ma.frame(2.0) == b'{"t":"me","k":12}' and mb.frame(0.3) is None and relay.mux_bad == 1,
+      "a mux datagram cut short: the whole frames come, the broken one is dropped and counted")
+bridge.send(relay.mux_port, b"\x01\x02")
+bridge.send(pb, b'{"t":"me","k":14}')
+check(mb.frame(2.0) == b'{"t":"me","k":14}' and relay.mux_bad == 2,
+      "a stub shorter than a header is dropped, and the link's own socket is still read (the bridge's fallback)")
+# A 60,000-byte datagram through the mux, and a Zenith that is gone.
+big = (b"z" * 59990)
+bridge.send(relay.mux_port, mux_frames((pa, big)))
+check(ma.frame(2.0) == big, "a 59,990-byte frame (a full mux datagram) comes whole")
+mb.close()
+check(wait_until(lambda: relay.by_sid["mux-b"].zenith is None), "a Zenith goes ...")
+before = relay.mux_unknown
+bridge.send(relay.mux_port, mux_frames((pb, b"for nobody"), (pa, b'{"t":"me","k":15}')))
+check(ma.frame(2.0) == b'{"t":"me","k":15}' and relay.mux_unknown == before and relay.by_sid["mux-b"].unsent >= 1,
+      "... a frame for its kept port is dropped like a datagram on the link's own socket (not 'unknown')")
+ma.close()
+stop.set()
+
+relay, stop = start(bridge, mux=False)
+check(relay.mux_sock is None and relay.mux_port == 0, "--no-mux: no mux socket")
+na = connect(relay)
+na.send(hello("no-mux"))
+got = bridge.take(1)
+bridge.mux_said.clear()
+bridge.take(1, 2.3)
+check(len(got) == 1 and not bridge.mux_said, "... and no `mux` command to the bridge, ever")
+bridge.send(got[0][1], b'{"t":"me","k":1}')
+check(na.frame(2.0) == b'{"t":"me","k":1}', "... datagrams come on the link's own socket, as before")
+na.close()
+stop.set()
 bridge.sock.close()
 
 # --- the mock behind the relay, losing packets ----------------------------------------------------------
@@ -298,6 +376,65 @@ if "--quick" not in sys.argv:
         mock_log.close()
         if failures and out:
             print("      the mock's last output:\n" + out[-2000:])
+
+    # The mock answering through the mux socket (--mux), two Zeniths: each gets its own world, no gap, no doubling.
+    for label, mock_args, relay_args in (("mux", ["--mux"], {}), ("--no-mux relay", ["--mux"], {"mux": False}),
+                                         ("mock without --mux", [], {})):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        mock_port = probe.getsockname()[1]
+        probe.close()
+        mock_log = tempfile.TemporaryFile()
+        mock = subprocess.Popen([sys.executable, str(HERE / "mock_server.py"), "--host", "127.0.0.1", "--port",
+                                 str(mock_port)] + mock_args, stdout=mock_log, stderr=subprocess.STDOUT)
+        sessions, links = [], []
+        try:
+            time.sleep(1.0)
+            relay, stop = start(type("B", (), {"port": mock_port})(), **relay_args)
+            results = {}
+
+            def play(i):
+                link = RelayClient(relay.address[0], relay.address[1])
+                links.append(link)
+                s = relay_check.Session(link, "mux-check-%d-%d" % (i, int(time.time() * 1000)))
+                sessions.append(s)
+                s.hello()
+                results[i] = s.run(30.0, lambda x: x.complete())
+
+            threads = [threading.Thread(target=play, args=(i,), daemon=True) for i in range(2)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(45.0)
+            # (a little longer, so the stream carries on after the world is whole)
+            time.sleep(1.0)
+            datagrams = sum(s.datagrams for s in sessions)
+            problems = [p for s in sessions for p in s.problems]
+            gaps = sum(s.gaps for s in sessions)
+            via_mux = relay.mux_frames
+            ok = len(results) == 2 and all(results.values()) and not problems and gaps == 0
+            check(ok, "the mock behind the relay (%s), two Zeniths: both get the whole world, no gap, no protocol "
+                  "problem (%s)" % (label, "; ".join(s.summary() for s in sessions)))
+            if label == "mux":
+                check(via_mux > 0 and relay.mux_unknown == 0 and relay.mux_bad == 0 and relay.own_frames <= 4,
+                      "... and their datagrams came through the mux socket (%d frames, %d on the links' own sockets "
+                      "before the first `mux`; none unknown or broken)" % (via_mux, relay.own_frames))
+            else:
+                check(via_mux == 0 and relay.own_frames > 0, "... none through a mux socket (%d)" % via_mux)
+            stop.set()
+        finally:
+            for link in links:
+                link.close()
+            mock.terminate()
+            try:
+                mock.wait(5)
+            except subprocess.TimeoutExpired:
+                mock.kill()
+            mock_log.seek(0)
+            out = mock_log.read().decode("utf-8", "replace").strip()
+            mock_log.close()
+            if failures and out:
+                print("      the mock's last output:\n" + out[-2000:])
 
 print("\n%d failure(s)" % len(failures) if failures else "\nall relay checks passed")
 sys.exit(1 if failures else 0)

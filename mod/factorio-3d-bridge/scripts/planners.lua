@@ -14,6 +14,8 @@ local transport = require("scripts.transport")
 local history = require("scripts.history")
 local tracker = require("scripts.tracker")
 local ui_actions = require("scripts.ui_actions")
+local inventory = require("scripts.inventory")
+local depleted = require("scripts.depleted_drills")
 
 local M = {}
 
@@ -82,7 +84,7 @@ end
 local function area_of(cmd)
   local area, why = world.area_in(cmd)
   if not area then
-    puppet.message(why)
+    puppet.refuse_any(why)
   end
   return area
 end
@@ -188,7 +190,7 @@ function M.blueprint(cmd)
   local stack = c and stack_at(c, cmd.i)
   local bp = stack and blueprint_of(stack)
   if not (bp and bp.valid_for_read and bp.is_blueprint and bp.is_blueprint_setup()) then
-    return puppet.message("That isn't a blueprint")
+    return puppet.refuse_any("That isn't a blueprint")
   end
   local fx, fy = tonumber(cmd.x), tonumber(cmd.y)
   if not fx or not fy then
@@ -202,7 +204,7 @@ function M.blueprint(cmd)
     local why
     flipped, why = mirrored(bp)
     if not flipped then
-      return puppet.message(why)
+      return puppet.refuse_any(why)
     end
     bp = flipped
   end
@@ -211,7 +213,7 @@ function M.blueprint(cmd)
     flipped.clear()
   end
   if #ghosts == 0 then
-    puppet.message("Nothing to place there")
+    puppet.refuse("Nothing to place there")
   end
 end
 
@@ -227,7 +229,7 @@ function M.superforced(cmd)
   local proto = item and item.place_result
   local fx, fy = tonumber(cmd.x), tonumber(cmd.y)
   if not proto or not fx or not fy then
-    return puppet.message("That can't be built")
+    return puppet.refuse("That can't be built")
   end
   local at = { fx / 256, fy / 256 }
   if not map.check_charted(c, { x = at[1], y = at[2] }) then
@@ -246,14 +248,15 @@ function M.superforced(cmd)
   local ghosts = history.place(c, stack, at, 0, defines.build_mode.superforced)
   stack.clear()
   if #ghosts == 0 then
-    puppet.message("Can't build there")
+    puppet.refuse("Can't build there")
   end
 end
 
 -- {i (slot of a deconstruction planner, -1 the library one, or 0 for everything), x1, y1, x2, y2,
 -- cancel, nh? (1: not remembered for undo)}: marks the area for deconstruction, or with cancel = 1 unmarks it. Without a planner it
 -- works like Factorio's deconstruction shortcut, on everything of the character's force and trees
--- and rocks.
+-- and rocks. A planner with the depleted-drill filter (depleted_drills.lua, U2) takes only the
+-- force's mining drills with nothing left to mine.
 function M.decon(cmd)
   local c = puppet.get()
   if not c then
@@ -268,11 +271,20 @@ function M.decon(cmd)
   if (tonumber(cmd.i) or 0) ~= 0 then
     stack = stack_at(c, cmd.i)
     if not (stack and stack.is_deconstruction_item) then
-      return puppet.message("That isn't a deconstruction planner")
+      return puppet.refuse_any("That isn't a deconstruction planner")
     end
   end
   local before = cancel and history.marked(puppet.surface(c), spec.area, false) or history.unmarked(puppet.surface(c), spec.area, false)
-  if cancel then
+  local ok_tr, trees_only = pcall(function() return stack and stack.trees_and_rocks_only end)
+  if stack and depleted.on(stack) and not (ok_tr and trees_only) then
+    for _, e in pairs(depleted.drills(stack, puppet.surface(c), spec.area, c.force)) do
+      if cancel then
+        e.cancel_deconstruction(c.force)
+      else
+        e.order_deconstruction(c.force)
+      end
+    end
+  elseif cancel then
     if stack then
       stack.cancel_deconstruct_area(spec)
     else
@@ -327,7 +339,7 @@ function M.upgrade(cmd)
   end
   local stack = stack_at(c, cmd.i)
   if not (stack and stack.is_upgrade_item) then
-    return puppet.message("That isn't an upgrade planner")
+    return puppet.refuse_any("That isn't an upgrade planner")
   end
   -- Unlike deconstruction planners, upgrade planners have no area methods (2.1): the surface
   -- takes the planner as `item`.
@@ -442,7 +454,7 @@ function M.get(cmd)
         dst, dst_slot = inventory.find_empty_stack()
       end
       if not dst then
-        puppet.message("Inventory full")
+        puppet.refuse_any("Inventory full")
         return send_string(q, "", "", src_i, { err = "Inventory full" })
       end
     elseif to == -1 then
@@ -463,6 +475,7 @@ function M.get(cmd)
       if not ok_set or copied == false or not dst.valid_for_read then
         return send_string(q, "", "", src_i, { err = "Couldn't save blueprint there" })
       end
+      depleted.copied(stack, dst)
     end
     local ok_name, item_name = pcall(function() return dst.name end)
     if dst_slot ~= -1 then
@@ -475,6 +488,7 @@ function M.get(cmd)
   if not ok or type(data) ~= "string" or data == "" then
     return send_string(q, "", "", src_i, { err = "Nothing to export there" })
   end
+  data = depleted.exported(stack, data)
   local ok_name, item_name = pcall(function() return stack.name end)
   send_string(q, data, ok_name and item_name or "", src_i)
 end
@@ -523,7 +537,7 @@ local function import_into(c, i, data)
       stack, slot = inventory.find_empty_stack()
     end
     if not stack then
-      puppet.message("Inventory full")
+      puppet.refuse_any("Inventory full")
       return nil
     end
   else
@@ -535,17 +549,18 @@ local function import_into(c, i, data)
   -- import_stack turns any stack into the string's item; a stack of something else is left alone.
   if stack.valid_for_read and not (stack.is_blueprint or stack.is_blueprint_book or stack.is_deconstruction_item
       or stack.is_upgrade_item) then
-    puppet.message("That slot holds something else")
+    puppet.refuse_any("That slot holds something else")
     return nil
   end
   local ok, result = pcall(function() return stack.import_stack(data) end)
   if not ok or result == 1 then
-    puppet.message("That isn't a blueprint string Factorio can import")
+    puppet.refuse_any("That isn't a blueprint string Factorio can import")
     return nil
   end
   if result == -1 then
     puppet.message("Imported, with errors (some of it isn't in this game)")
   end
+  depleted.imported(stack, data)
   if i ~= -1 then
     puppet.send_inventory_now()
   end
@@ -616,6 +631,35 @@ local function icons_of(r)
   end
   return out
 end
+
+-- I3: which of those libraries a record (a player's quickbar slot's) is in, and its index: by
+-- identity, else the only record there of its kind and label.
+local function find_record(r)
+  local ok_t, kind = pcall(function() return r.type end)
+  local ok_l, label = pcall(function() return r.label end)
+  local alike, alike_src, alike_ix = 0, nil, nil
+  for _, lib in pairs(libraries()) do
+    for ix, other in pairs(lib.records) do
+      local ok_e, same_one = pcall(function() return other == r end)
+      if ok_e and same_one then
+        return lib.src, ix
+      end
+      if ok_t and ok_l and alike < 2 then
+        local ok_s, is_same = pcall(function() return other.type == kind and other.label == label end)
+        if ok_s and is_same then
+          alike, alike_src, alike_ix = alike + 1, lib.src, ix
+        end
+      end
+    end
+  end
+  if alike == 1 then
+    return alike_src, alike_ix
+  end
+  return nil
+end
+
+-- The quickbar's record slots (inventory.lua) read these libraries through this.
+inventory.library = { record_of = record_of, find = find_record, icons = icons_of }
 
 -- {}: lists those libraries: `bpl` {src, who, l: [[index, type, label, icons]]} each.
 function M.library(_)

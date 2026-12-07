@@ -100,6 +100,20 @@ var _tile := ""  # the Tiles tab's ground tile shown ("grass-1", "concrete"...),
 var _tile_shown_pack := ""  # whose version of it is shown
 var _decor := ""  # the Decoratives tab's decorative shown ("green-hairy-grass"...), "" none
 var _decor_shown_pack := ""  # whose version of it is shown
+var _selected_packs: Array[String] = []  # multi-selected pack ids in the left column
+var _pack_anchor := ""  # anchor pack id for Shift+click range selection
+var _pack_bulk_bar: HFlowContainer
+var _pack_bulk_count: Label
+var _pack_bulk_enable: Button
+var _pack_bulk_disable: Button
+var _grid_order: Array[String] = []  # ordered item keys in the middle column's current list
+var _multi_items: Array[String] = []  # multi-selected keys in the middle column
+var _multi_anchor := ""  # anchor item key for Shift+click range selection
+var _item_bulk_bar: HFlowContainer
+var _item_bulk_count: Label
+var _item_bulk_enable: Button
+var _item_bulk_disable: Button
+var _item_bulk_order: Button
 var _icon_view: Control  # the pack's icon/tile/decorative and Factorio's side by side, over the 3D preview
 var _loading: Label  # "Loading... N / M" in the list's corner while the Models tab fills
 var _fill: Dictionary = {}  # the Models tab's fill under way: pack, families, names, at ({} none)
@@ -246,6 +260,35 @@ func _packs_column() -> Control:
 	_available_none.name = "AvailableNone"
 	_available_none.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	column.add_child(_available_none)
+	_pack_bulk_bar = HFlowContainer.new()
+	_pack_bulk_bar.name = "PackBulkBar"
+	_pack_bulk_bar.add_theme_constant_override("h_separation", Kit.px(6))
+	_pack_bulk_bar.add_theme_constant_override("v_separation", Kit.px(4))
+	_pack_bulk_bar.visible = false
+	_pack_bulk_count = Kit.label("")
+	_pack_bulk_count.name = "PackBulkCount"
+	_pack_bulk_count.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_pack_bulk_count.tooltip_text = "Ctrl+click to toggle packs, Shift+click to select a range"
+	_pack_bulk_count.mouse_filter = Control.MOUSE_FILTER_PASS
+	_pack_bulk_bar.add_child(_pack_bulk_count)
+	_pack_bulk_enable = MenuKit.button("Enable")
+	_pack_bulk_enable.name = "PackBulkEnable"
+	_pack_bulk_enable.tooltip_text = "Enable all selected packs"
+	_pack_bulk_enable.pressed.connect(func() -> void: set_packs_on(_selected_packs, true))
+	_pack_bulk_bar.add_child(_pack_bulk_enable)
+	_pack_bulk_disable = MenuKit.button("Disable")
+	_pack_bulk_disable.name = "PackBulkDisable"
+	_pack_bulk_disable.tooltip_text = "Disable all selected packs"
+	_pack_bulk_disable.pressed.connect(func() -> void: set_packs_on(_selected_packs, false))
+	_pack_bulk_bar.add_child(_pack_bulk_disable)
+	var pack_clear := MenuKit.button("Clear")
+	pack_clear.name = "PackBulkClear"
+	pack_clear.tooltip_text = "Clear pack selection"
+	pack_clear.pressed.connect(func() -> void:
+		Sfx.play_ui("gui-click")
+		select_pack(selected_pack))
+	_pack_bulk_bar.add_child(pack_clear)
+	column.add_child(_pack_bulk_bar)
 	return column
 
 
@@ -294,6 +337,48 @@ func _models_column() -> Control:
 	_search.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_search.text_changed.connect(func(_t: String) -> void: _fill_models())
 	column.add_child(_search)
+	_item_bulk_bar = HFlowContainer.new()
+	_item_bulk_bar.name = "ItemBulkBar"
+	_item_bulk_bar.add_theme_constant_override("h_separation", Kit.px(4))
+	_item_bulk_bar.add_theme_constant_override("v_separation", Kit.px(4))
+	_item_bulk_bar.visible = false
+	_item_bulk_count = Kit.label("")
+	_item_bulk_count.name = "ItemBulkCount"
+	_item_bulk_count.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_item_bulk_count.tooltip_text = "Ctrl+click to toggle, Shift+click to select a range, Ctrl+A to select all"
+	_item_bulk_count.mouse_filter = Control.MOUSE_FILTER_PASS
+	_item_bulk_bar.add_child(_item_bulk_count)
+	_item_bulk_enable = MenuKit.button("Enable")
+	_item_bulk_enable.name = "ItemBulkEnable"
+	_item_bulk_enable.tooltip_text = "Enable all selected items in this pack"
+	_item_bulk_enable.pressed.connect(enable_selected_items)
+	_item_bulk_bar.add_child(_item_bulk_enable)
+	_item_bulk_disable = MenuKit.button("Disable")
+	_item_bulk_disable.name = "ItemBulkDisable"
+	_item_bulk_disable.tooltip_text = "Disable all selected items in this pack"
+	_item_bulk_disable.pressed.connect(disable_selected_items)
+	_item_bulk_bar.add_child(_item_bulk_disable)
+	_item_bulk_order = MenuKit.button("Pack order")
+	_item_bulk_order.name = "ItemBulkOrder"
+	_item_bulk_order.tooltip_text = "Reset overrides so selected items follow the pack order"
+	_item_bulk_order.pressed.connect(reset_selected_items)
+	_item_bulk_bar.add_child(_item_bulk_order)
+	var item_all := MenuKit.button("Select all")
+	item_all.name = "ItemBulkAll"
+	item_all.pressed.connect(func() -> void:
+		Sfx.play_ui("gui-click")
+		select_grid_items(_grid_order))
+	_item_bulk_bar.add_child(item_all)
+	var item_clear := MenuKit.button("Clear")
+	item_clear.name = "ItemBulkClear"
+	item_clear.pressed.connect(func() -> void:
+		Sfx.play_ui("gui-click")
+		_multi_items.clear()
+		_multi_anchor = ""
+		_sync_grid_highlights()
+		_sync_item_bulk_bar())
+	_item_bulk_bar.add_child(item_clear)
+	column.add_child(_item_bulk_bar)
 	var deep: Array = Kit.deep_scroll(Kit.pxv(0, 120))
 	(deep[0] as Control).size_flags_vertical = Control.SIZE_EXPAND_FILL
 	column.add_child(deep[0])
@@ -415,6 +500,12 @@ func _unhandled_input(event: InputEvent) -> void:
 	if key != null and key.pressed and not key.echo and key.physical_keycode == KEY_ESCAPE:
 		get_viewport().set_input_as_handled()
 		_close()
+		return
+	if key != null and key.pressed and not key.echo and (key.ctrl_pressed or key.meta_pressed) \
+			and key.physical_keycode == KEY_A:
+		if (_search == null or not _search.has_focus()) and _tab != "other" and not _grid_order.is_empty():
+			get_viewport().set_input_as_handled()
+			select_grid_items(_grid_order)
 
 
 func _close() -> void:
@@ -440,6 +531,15 @@ func _refresh() -> void:
 	_packs = ModelPacks.listed(_folder(), ModelLibrary._pack_ids(Settings, "order"), ModelLibrary._pack_ids(Settings, "off"))
 	if selected_pack == "" or _pack_by_id(selected_pack).is_empty():
 		selected_pack = str(_packs[0]["id"]) if not _packs.is_empty() else ""
+	var valid_packs: Array[String] = []
+	for pid: String in _selected_packs:
+		if not _pack_by_id(pid).is_empty():
+			valid_packs.append(pid)
+	_selected_packs = valid_packs
+	if _selected_packs.is_empty() and selected_pack != "":
+		_selected_packs = _single_str_array(selected_pack)
+	if _pack_anchor == "" or _pack_by_id(_pack_anchor).is_empty():
+		_pack_anchor = selected_pack
 	for list: VBoxContainer in [_available, _selected]:
 		for c in list.get_children():
 			list.remove_child(c)
@@ -460,6 +560,7 @@ func _refresh() -> void:
 	_available_frame.visible = off > 0
 	_available_none.visible = off == 0
 	(_available.get_parent() as Control).custom_minimum_size.y = Kit.px(50 * mini(maxi(off, 1), 3))
+	_sync_pack_bulk_bar()
 	_fill_models()
 	_show_family()
 	_say()
@@ -487,7 +588,7 @@ func _pack_row(p: Dictionary, on: bool, at: int, of: int) -> Control:
 		var mb := event as InputEventMouseButton
 		if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
 			Sfx.play_ui("gui-click")
-			select_pack(id))
+			_handle_pack_click(id, mb.shift_pressed, mb.ctrl_pressed or mb.meta_pressed))
 	var h := HBoxContainer.new()
 	h.add_theme_constant_override("separation", Kit.px(8))
 	h.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -576,13 +677,17 @@ func _pack_row(p: Dictionary, on: bool, at: int, of: int) -> Control:
 		locked.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 		locked.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		h.add_child(locked)
-		_mark_row(row, id == selected_pack)
+		_mark_row(row, _is_pack_highlighted(id))
 		return row
-	_mark_row(row, id == selected_pack)
+	_mark_row(row, _is_pack_highlighted(id))
 	if not on:
 		var add := _arrow("add", "▶", "Use this pack (on top of Selected)")
 		add.disabled = str(p["problem"]) != ""
-		add.pressed.connect(func() -> void: set_pack_on(id, true))
+		add.pressed.connect(func() -> void:
+			if _selected_packs.size() > 1 and _selected_packs.has(id):
+				set_packs_on(_selected_packs, true)
+			else:
+				set_pack_on(id, true))
 		h.add_child(add)
 		return row
 	var arrows := HBoxContainer.new()
@@ -591,7 +696,11 @@ func _pack_row(p: Dictionary, on: bool, at: int, of: int) -> Control:
 	arrows.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	h.add_child(arrows)
 	var remove := _arrow("remove", "◀", "Stop using this pack")
-	remove.pressed.connect(func() -> void: set_pack_on(id, false))
+	remove.pressed.connect(func() -> void:
+		if _selected_packs.size() > 1 and _selected_packs.has(id):
+			set_packs_on(_selected_packs, false)
+		else:
+			set_pack_on(id, false))
 	arrows.add_child(remove)
 	var up := _arrow("up", "▲", "Above the pack over it")
 	up.disabled = at <= 0
@@ -876,15 +985,126 @@ func start_on(pack: String, fam: String) -> void:
 		select_family(fam, selected_pack)
 
 
+static func _single_str_array(s: String) -> Array[String]:
+	var out: Array[String] = []
+	if s != "":
+		out.append(s)
+	return out
+
+
 ## Lists a pack's models.
 func select_pack(id: String) -> void:
+	var changed := id != selected_pack
 	selected_pack = id
+	_selected_packs = _single_str_array(id)
+	_pack_anchor = id
+	if changed:
+		_multi_items.clear()
+		_multi_anchor = ""
 	for list: VBoxContainer in [_available, _selected]:
 		for row in list.get_children():
 			if row is PanelContainer:
-				_mark_row(row as PanelContainer, str(row.get_meta("pack", "")) == id)
+				_mark_row(row as PanelContainer, _is_pack_highlighted(str(row.get_meta("pack", ""))))
+	_sync_pack_bulk_bar()
 	_fill_models()
 	_show_family()
+
+
+func _is_pack_highlighted(id: String) -> bool:
+	return _selected_packs.has(id) or (_selected_packs.is_empty() and id == selected_pack)
+
+
+## Programmatic / Shift+Ctrl pack multi-selection (keeps `primary` or first as listed pack).
+func select_packs(ids: Array, primary := "", keep_anchor := false) -> void:
+	var next: Array[String] = []
+	for raw_id: Variant in ids:
+		var s := str(raw_id)
+		if s != "" and not _pack_by_id(s).is_empty() and not next.has(s):
+			next.append(s)
+	var listed := primary if (primary != "" and next.has(primary)) else (next[0] if not next.is_empty() else selected_pack)
+	var changed := listed != selected_pack
+	selected_pack = listed
+	_selected_packs = next
+	if not keep_anchor:
+		if primary != "":
+			_pack_anchor = primary
+		elif not next.is_empty() and not next.has(_pack_anchor):
+			_pack_anchor = next[0]
+	for list: VBoxContainer in [_available, _selected]:
+		for row in list.get_children():
+			if row is PanelContainer:
+				_mark_row(row as PanelContainer, _is_pack_highlighted(str(row.get_meta("pack", ""))))
+	_sync_pack_bulk_bar()
+	if changed:
+		_multi_items.clear()
+		_multi_anchor = ""
+		_fill_models()
+		_show_family()
+
+
+func _ordered_pack_ids_in_lists() -> Array[String]:
+	var out: Array[String] = []
+	for list: VBoxContainer in [_selected, _available]:
+		if list == null:
+			continue
+		for row in list.get_children():
+			if row is PanelContainer:
+				out.append(str(row.get_meta("pack", "")))
+	return out
+
+
+func _handle_pack_click(id: String, shift: bool, ctrl: bool) -> void:
+	if not shift and not ctrl:
+		select_pack(id)
+		return
+	var ordered := _ordered_pack_ids_in_lists()
+	var next: Array[String] = _selected_packs.duplicate()
+	if shift and _pack_anchor != "" and ordered.has(_pack_anchor) and ordered.has(id):
+		var a := ordered.find(_pack_anchor)
+		var b := ordered.find(id)
+		var lo := mini(a, b)
+		var hi := maxi(a, b)
+		if not ctrl:
+			next.clear()
+		for i in range(lo, hi + 1):
+			var pid := ordered[i]
+			if not next.has(pid):
+				next.append(pid)
+	elif ctrl:
+		if next.has(id):
+			next.erase(id)
+		else:
+			next.append(id)
+		_pack_anchor = id
+	else:
+		next = [id]
+		_pack_anchor = id
+	if next.is_empty():
+		next = [id]
+	var primary := id if next.has(id) else next[0]
+	select_packs(next, primary, shift)
+
+
+func _sync_pack_bulk_bar() -> void:
+	if _pack_bulk_bar == null:
+		return
+	var multi := _selected_packs.size() > 1
+	_pack_bulk_bar.visible = multi
+	if not multi:
+		return
+	_pack_bulk_count.text = "%d packs selected" % _selected_packs.size()
+	var can_enable := false
+	var can_disable := false
+	for pid: String in _selected_packs:
+		var p := _pack_by_id(pid)
+		if p.is_empty() or ModelPacks.fixed(p):
+			continue
+		if _is_on(p):
+			can_disable = true
+		elif str(p["problem"]) == "":
+			can_enable = true
+	_pack_bulk_enable.disabled = not can_enable
+	_pack_bulk_disable.disabled = not can_disable
 
 
 static var _row_styles := {}  # [state, ui pixels] -> the row's panel style
@@ -954,19 +1174,37 @@ func _paint_row(row: PanelContainer, state: String) -> void:
 
 ## Turns a pack on (on top of the packs in use) or off, saved and used at once.
 func set_pack_on(id: String, on: bool) -> void:
+	set_packs_on([id], on)
+
+
+## Turns multiple packs on or off together in one batch, saved and applied once.
+func set_packs_on(ids: Array, on: bool) -> void:
 	Sfx.play_ui("gui-click")
-	var p := _pack_by_id(id)
-	if p.is_empty() or ModelPacks.fixed(p):
-		return
-	p["on"] = on
+	var changed := false
+	var ordered := ids.duplicate()
 	if on:
-		# On top of the packs in use (under a --models pack, which stays first for its run).
-		_packs.erase(p)
-		var at := 0
-		while at < _packs.size() and str(_packs[at]["kind"]) == "arg":
-			at += 1
-		_packs.insert(at, p)
-	_save_order()
+		# Preserve top-to-bottom list priority when moving multiple packs to the top of Selected.
+		ordered.reverse()
+	for raw_id: Variant in ordered:
+		var id := str(raw_id)
+		var p := _pack_by_id(id)
+		if p.is_empty() or ModelPacks.fixed(p):
+			continue
+		if on and str(p["problem"]) != "":
+			continue
+		if bool(p["on"]) == on:
+			continue
+		p["on"] = on
+		changed = true
+		if on:
+			# On top of the packs in use (under a --models pack, which stays first for its run).
+			_packs.erase(p)
+			var at := 0
+			while at < _packs.size() and str(_packs[at]["kind"]) == "arg":
+				at += 1
+			_packs.insert(at, p)
+	if changed:
+		_save_order()
 
 
 ## Moves a pack in use one place up (-1) or down (1) among those in use, saved and used at once.
@@ -1005,6 +1243,9 @@ func open_tab(id: String) -> void:
 	var before_flat := _tab == "icons" or _tab == "tiles" or _tab == "decoratives"
 	var now_flat := id == "icons" or id == "tiles" or id == "decoratives"
 	var icons_changed := before_flat != now_flat or (before_flat and _tab != id)
+	if id != _tab:
+		_multi_items.clear()
+		_multi_anchor = ""
 	_tab = id
 	for key: String in _tab_buttons:
 		(_tab_buttons[key] as Button).set_pressed_no_signal(key == id)
@@ -1064,6 +1305,9 @@ func _clear_grid() -> void:
 	_factorio_tile_queue.clear()
 	_factorio_decor_queue.clear()
 	_fill = {}  # an unfinished fill of another pack, tab or search goes with the grid
+	_grid_order.clear()
+	if _item_bulk_bar != null:
+		_item_bulk_bar.visible = false
 	if _loading != null:
 		_loading.visible = false
 	for c in _models.get_children():
@@ -1109,6 +1353,7 @@ func _fill_items_tab(pack: Dictionary, filter: String) -> void:
 
 ## Fills the grid with `make`'s button for each of `names`, a slice a frame (_fill_step).
 func _start_fill(pack: Dictionary, names: Array, make: Callable) -> void:
+	_set_grid_order(names)
 	_fill = {"pack": pack, "families": {}, "names": names, "at": 0, "make": make}
 	_fill_step()
 
@@ -1190,9 +1435,11 @@ func _load_factorio_decor(budget := ICON_BUDGET_USEC) -> void:
 ## One item's button in the Items tab: its icon and name, ✔ when chosen from this pack, dim when
 ## another pack's is in use.
 func _item_button(pack: Dictionary, item: String) -> Button:
+	var listed := str(pack["id"])
 	var b := Button.new()
 	b.name = "item-" + item
-	b.theme_type_variation = "FListItemSelected" if item == selected_item else "FListItem"
+	b.set_meta("grid_key", item)
+	b.theme_type_variation = "FListItemSelected" if _is_grid_key_highlighted(item, item == selected_item) else "FListItem"
 	b.focus_mode = Control.FOCUS_NONE
 	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
@@ -1202,15 +1449,20 @@ func _item_button(pack: Dictionary, item: String) -> Button:
 	b.set_meta("item", true)
 	_set_family_icon(b, item)
 	var using: Dictionary = ModelPacks.item_source(item).get("pack", {})
-	if ModelPacks.item_choice(item) == pack["id"]:
+	var dis := ModelPacks.is_item_disabled(listed, ModelPacks.ITEM_PREFIX + item.to_lower())
+	if dis:
+		b.text = "✕ " + b.text
+	elif ModelPacks.item_choice(item) == listed:
 		b.text = "✔ " + b.text
-	if not using.is_empty() and using["id"] != pack["id"]:
-		b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
-	b.tooltip_text = "%s\n%s" % [item, ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty() else ""]
-	var listed := str(pack["id"])
+	if dis or (not using.is_empty() and using["id"] != listed):
+		b.set_meta("dim_row", true)
+		if b.theme_type_variation != "FListItemSelected":
+			b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	b.tooltip_text = "%s\n%s%s" % [item, ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty() else "",
+		("\nDisabled in %s" % pack.get("short", pack["title"])) if dis else ""]
 	b.pressed.connect(func() -> void:
 		Sfx.play_ui("gui-click")
-		select_item(item, listed))
+		_handle_grid_click("items", item, listed))
 	return b
 
 
@@ -1244,7 +1496,8 @@ func _icon_button(pack: Dictionary, key: String) -> Button:
 	var b := Button.new()
 	b.name = "icon-" + key.replace("/", "_")
 	b.set_meta("icon_key", key)
-	b.theme_type_variation = "FListItemSelected" if key == _icon else "FListItem"
+	b.set_meta("grid_key", key)
+	b.theme_type_variation = "FListItemSelected" if _is_grid_key_highlighted(key, key == _icon) else "FListItem"
 	b.focus_mode = Control.FOCUS_NONE
 	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
@@ -1264,16 +1517,21 @@ func _icon_button(pack: Dictionary, key: String) -> Button:
 		b.icon = picture if picture != null else blank_icon()
 	b.text = icon_label(key)
 	var using := _icon_in_use(key)
-	if ModelPacks.icon_choice(key.get_file()) == listed:
+	var dis := ModelPacks.is_item_disabled(listed, ModelPacks.ICON_PREFIX + key.get_file().to_lower())
+	if dis:
+		b.text = "✕ " + b.text
+	elif ModelPacks.icon_choice(key.get_file()) == listed:
 		b.text = "✔ " + b.text
-	if not using.is_empty() and using["id"] != listed:
-		b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	if dis or (not using.is_empty() and using["id"] != listed):
+		b.set_meta("dim_row", true)
+		if b.theme_type_variation != "FListItemSelected":
+			b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	var where := ("Factorio's own, from your install" if sprite else "icons/%s.png" % key)
-	b.tooltip_text = "%s\n%s" % [where, ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty()
-		else "Not in use (the pack is off)"]
+	b.tooltip_text = "%s\n%s%s" % [where, ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty()
+		else "Not in use (the pack is off)", ("\nDisabled in %s" % pack.get("short", pack["title"])) if dis else ""]
 	b.pressed.connect(func() -> void:
 		Sfx.play_ui("gui-click")
-		select_icon(key, listed))
+		_handle_grid_click("icons", key, listed))
 	return b
 
 
@@ -1349,9 +1607,7 @@ static func factorio_icon(key: String) -> Texture2D:
 func select_icon(key: String, pack := "") -> void:
 	_icon = key
 	_icon_shown_pack = pack
-	for b in _models.get_children():
-		if b is Button and b.has_meta("icon_key"):
-			(b as Button).theme_type_variation = "FListItemSelected" if str(b.get_meta("icon_key")) == key else "FListItem"
+	_sync_grid_highlights()
 	_show_family()
 
 
@@ -1366,6 +1622,7 @@ func choose_icon(key: String, pack: String) -> void:
 		map.erase(choice_key)
 	else:
 		map[choice_key] = pack
+		_enable_choice_in_pack(pack, choice_key)
 	Settings.set_value("model_packs", "choices", map)
 	ModelLibrary.apply_choices([choice_key])  # no model's family: only the icons follow
 	_fill_models()
@@ -1507,7 +1764,8 @@ func _tile_button(pack: Dictionary, tile_name: String) -> Button:
 	var b := Button.new()
 	b.name = "tile-" + tile_name
 	b.set_meta("tile_name", tile_name)
-	b.theme_type_variation = "FListItemSelected" if tile_name == _tile else "FListItem"
+	b.set_meta("grid_key", tile_name)
+	b.theme_type_variation = "FListItemSelected" if _is_grid_key_highlighted(tile_name, tile_name == _tile) else "FListItem"
 	b.focus_mode = Control.FOCUS_NONE
 	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
@@ -1530,10 +1788,15 @@ func _tile_button(pack: Dictionary, tile_name: String) -> Button:
 		b.icon = picture if picture != null else blank_icon()
 	b.text = tile_label(tile_name)
 	var using := _tile_in_use(tile_name)
-	if ModelPacks.tile_choice(tile_name) == listed:
+	var dis := ModelPacks.is_item_disabled(listed, ModelPacks.TILE_PREFIX + tile_name.to_lower())
+	if dis:
+		b.text = "✕ " + b.text
+	elif ModelPacks.tile_choice(tile_name) == listed:
 		b.text = "✔ " + b.text
-	if not using.is_empty() and using["id"] != listed:
-		b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	if dis or (not using.is_empty() and using["id"] != listed):
+		b.set_meta("dim_row", true)
+		if b.theme_type_variation != "FListItemSelected":
+			b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	var where := "Factorio's own, from your install"
 	if not sprite:
 		var files := ModelPacks.tile_in(pack, tile_name)
@@ -1547,11 +1810,11 @@ func _tile_button(pack: Dictionary, tile_name: String) -> Button:
 			where = ("tiles/%s (+ %s)" % [str(files[0]).get_file(), map_txt]) if not map_names.is_empty() else ("tiles/%s" % str(files[0]).get_file())
 		else:
 			where = ("tiles/%s (%d variants, + %s)" % [tile_name, files.size(), map_txt]) if not map_names.is_empty() else ("tiles/%s (%d variants)" % [tile_name, files.size()])
-	b.tooltip_text = "%s (%s)\n%s" % [where, tile_name, ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty()
-		else "Not in use (the pack is off)"]
+	b.tooltip_text = "%s (%s)\n%s%s" % [where, tile_name, ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty()
+		else "Not in use (the pack is off)", ("\nDisabled in %s" % pack.get("short", pack["title"])) if dis else ""]
 	var on_press := func() -> void:
 		Sfx.play_ui("gui-click")
-		select_tile(tile_name, listed)
+		_handle_grid_click("tiles", tile_name, listed)
 	b.pressed.connect(on_press)
 	return b
 
@@ -1621,9 +1884,7 @@ static func factorio_tile_texture(tile_name: String) -> Texture2D:
 func select_tile(tile_name: String, pack := "") -> void:
 	_tile = tile_name
 	_tile_shown_pack = pack
-	for b in _models.get_children():
-		if b is Button and b.has_meta("tile_name"):
-			(b as Button).theme_type_variation = "FListItemSelected" if str(b.get_meta("tile_name")) == tile_name else "FListItem"
+	_sync_grid_highlights()
 	_show_family()
 
 
@@ -1636,6 +1897,7 @@ func choose_tile(tile_name: String, pack: String) -> void:
 		map.erase(choice_key)
 	else:
 		map[choice_key] = pack
+		_enable_choice_in_pack(pack, choice_key)
 	Settings.set_value("model_packs", "choices", map)
 	ModelLibrary.apply_choices([choice_key])
 	_fill_models()
@@ -1749,7 +2011,8 @@ func _decor_button(pack: Dictionary, decor_name: String) -> Button:
 	var b := Button.new()
 	b.name = "decor-" + decor_name
 	b.set_meta("decor_name", decor_name)
-	b.theme_type_variation = "FListItemSelected" if decor_name == _decor else "FListItem"
+	b.set_meta("grid_key", decor_name)
+	b.theme_type_variation = "FListItemSelected" if _is_grid_key_highlighted(decor_name, decor_name == _decor) else "FListItem"
 	b.focus_mode = Control.FOCUS_NONE
 	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
@@ -1775,10 +2038,15 @@ func _decor_button(pack: Dictionary, decor_name: String) -> Button:
 	if hidden:
 		b.text += " (hidden)"
 	var using := _decor_in_use(decor_name)
-	if ModelPacks.decor_choice(decor_name) == listed:
+	var dis := ModelPacks.is_item_disabled(listed, ModelPacks.DECOR_PREFIX + decor_name.to_lower())
+	if dis:
+		b.text = "✕ " + b.text
+	elif ModelPacks.decor_choice(decor_name) == listed:
 		b.text = "✔ " + b.text
-	if not using.is_empty() and using["id"] != listed:
-		b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	if dis or (not using.is_empty() and using["id"] != listed):
+		b.set_meta("dim_row", true)
+		if b.theme_type_variation != "FListItemSelected":
+			b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	var where := "Factorio's own, from your install"
 	if not sprite:
 		if hidden and imgs.is_empty() and mods.is_empty():
@@ -1789,11 +2057,11 @@ func _decor_button(pack: Dictionary, decor_name: String) -> Button:
 			where = "decoratives/%s" % str(imgs[0]).get_file()
 		else:
 			where = "decoratives/%s (%d variants)" % [decor_name, imgs.size()]
-	b.tooltip_text = "%s (%s)\n%s" % [where, decor_name, ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty()
-		else "Not in use (the pack is off)"]
+	b.tooltip_text = "%s (%s)\n%s%s" % [where, decor_name, ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty()
+		else "Not in use (the pack is off)", ("\nDisabled in %s" % pack.get("short", pack["title"])) if dis else ""]
 	var on_decor_press := func() -> void:
 		Sfx.play_ui("gui-click")
-		select_decor(decor_name, listed)
+		_handle_grid_click("decoratives", decor_name, listed)
 	b.pressed.connect(on_decor_press)
 	return b
 
@@ -1857,9 +2125,7 @@ static func factorio_decor_texture(decor_name: String) -> Texture2D:
 func select_decor(decor_name: String, pack := "") -> void:
 	_decor = decor_name
 	_decor_shown_pack = pack
-	for b in _models.get_children():
-		if b is Button and b.has_meta("decor_name"):
-			(b as Button).theme_type_variation = "FListItemSelected" if str(b.get_meta("decor_name")) == decor_name else "FListItem"
+	_sync_grid_highlights()
 	_show_family()
 
 
@@ -1872,6 +2138,7 @@ func choose_decor(decor_name: String, pack: String) -> void:
 		map.erase(choice_key)
 	else:
 		map[choice_key] = pack
+		_enable_choice_in_pack(pack, choice_key)
 	Settings.set_value("model_packs", "choices", map)
 	ModelLibrary.apply_choices([choice_key])
 	_fill_models()
@@ -1985,6 +2252,7 @@ func _fill_family_tab(p: Dictionary, filter: String) -> void:
 	if names.is_empty():
 		_grid_note("No models in this pack match.")
 		return
+	_set_grid_order(names)
 	_fill = {"pack": p, "families": families, "names": names, "at": 0}
 	_fill_step()
 
@@ -2027,9 +2295,11 @@ func filling() -> bool:
 
 
 func _family_button(p: Dictionary, families: Dictionary, fam: String) -> Button:
+	var listed := str(p["id"])
 	var b := Button.new()
 	b.name = "model-" + fam
-	b.theme_type_variation = "FListItemSelected" if fam == selected_family else "FListItem"
+	b.set_meta("grid_key", fam)
+	b.theme_type_variation = "FListItemSelected" if _is_grid_key_highlighted(fam, fam == selected_family) else "FListItem"
 	b.focus_mode = Control.FOCUS_NONE
 	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
@@ -2040,16 +2310,21 @@ func _family_button(p: Dictionary, families: Dictionary, fam: String) -> Button:
 	_set_family_icon(b, fam)
 	var using := _pack_in_use(fam)
 	var chosen := str(ModelPacks.choices.get(fam, ""))
-	if chosen == p["id"]:
+	var dis := ModelPacks.is_item_disabled(listed, fam)
+	if dis:
+		b.text = "✕ " + b.text
+	elif chosen == listed:
 		b.text = "✔ " + b.text
 	# Its name whole without the count, for a list too narrow for both (_fit_model_columns).
 	b.set_meta("full_text", b.text)
-	b.set_meta("short_text", ("✔ " if chosen == p["id"] else "") + _family_name(fam))
-	if not using.is_empty() and using["id"] != p["id"]:
-		b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
-	b.tooltip_text = "%s\n%s" % [", ".join(families[fam]), ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty() else ""]
+	b.set_meta("short_text", ("✕ " if dis else ("✔ " if chosen == listed else "")) + _family_name(fam))
+	if dis or (not using.is_empty() and using["id"] != listed):
+		b.set_meta("dim_row", true)
+		if b.theme_type_variation != "FListItemSelected":
+			b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	b.tooltip_text = "%s\n%s%s" % [", ".join(families[fam]), ("In use: %s's" % using.get("short", using["title"])) if not using.is_empty() else "",
+		("\nDisabled in %s" % p.get("short", p["title"])) if dis else ""]
 	# From a pack's list the preview shows that pack's version (the one in use is marked on its button).
-	var listed := str(p["id"])
 	var matched_variant := ""
 	var filter := _search.text.strip_edges().to_lower() if _search != null else ""
 	if filter != "" and not fam.contains(filter) and not _family_name(fam).to_lower().contains(filter):
@@ -2060,9 +2335,7 @@ func _family_button(p: Dictionary, families: Dictionary, fam: String) -> Button:
 				break
 	var on_press := func() -> void:
 		Sfx.play_ui("gui-click")
-		if matched_variant != "":
-			_variant = matched_variant
-		select_family(fam, listed)
+		_handle_grid_click("models", fam, listed, matched_variant)
 	b.pressed.connect(on_press)
 	return b
 
@@ -2368,9 +2641,7 @@ func select_family(fam: String, pack := "") -> void:
 	selected_family = fam
 	selected_item = ""
 	_shown_pack = pack
-	for b in _models.get_children():
-		if b is Button:
-			(b as Button).theme_type_variation = "FListItemSelected" if str(b.name) == "model-" + fam else "FListItem"
+	_sync_grid_highlights()
 	_show_family()
 
 
@@ -2649,9 +2920,7 @@ func select_item(item: String, pack := "") -> void:
 	selected_family = ""
 	_variant = ""
 	_shown_pack = pack
-	for b in _models.get_children():
-		if b is Button:
-			(b as Button).theme_type_variation = "FListItemSelected" if str(b.name) == "item-" + item else "FListItem"
+	_sync_grid_highlights()
 	_show_family()
 
 
@@ -2818,6 +3087,8 @@ func _version_card(fam: String, p: Dictionary, shown: bool, in_use: bool, chosen
 	var item := kind == "item"
 	var id := str(p["id"])
 	var key := id.replace(":", "_")
+	var choice_key := _choice_key_for("icons" if icon else ("tiles" if tile else ("decoratives" if decor else ("items" if item else "models"))), fam)
+	var item_disabled := ModelPacks.is_item_disabled(id, choice_key)
 	var card := PanelContainer.new()
 	card.name = "version-" + key
 	card.set_meta("pack", id)
@@ -2859,6 +3130,12 @@ func _version_card(fam: String, p: Dictionary, shown: bool, in_use: bool, chosen
 		words.add_theme_color_override("font_color", Kit.GREEN_TEXT)
 		tag.add_child(words)
 		text.add_child(tag)
+	elif item_disabled:
+		var dis_words := _wrapped("Disabled in this pack")
+		dis_words.name = "disabled_tag"
+		dis_words.custom_minimum_size.x = Kit.px(40)
+		dis_words.add_theme_color_override("font_color", Kit.RED_TEXT)
+		text.add_child(dis_words)
 	var buttons := HFlowContainer.new()
 	buttons.name = "buttons"
 	buttons.add_theme_constant_override("h_separation", Kit.px(4))
@@ -2889,10 +3166,10 @@ func _version_card(fam: String, p: Dictionary, shown: bool, in_use: bool, chosen
 			select_family(fam, id)
 	view.pressed.connect(on_view)
 	buttons.add_child(view)
-	var select := MenuKit.button("Selected" if chosen == id else "Select")
+	var select := MenuKit.button("Enable" if item_disabled else ("Selected" if chosen == id else "Select"))
 	select.name = "use-" + key
 	select.custom_minimum_size.x = Kit.px(64)
-	select.disabled = chosen == id
+	select.disabled = chosen == id and not item_disabled
 	var select_what := "Draw %s's version of this model and its variants in the game, whatever the order"
 	if icon:
 		select_what = "Draw %s's icon everywhere in the game, whatever the order"
@@ -3233,6 +3510,296 @@ func _pack_details(p: Dictionary) -> void:
 		details.add_child(about)
 
 
+## Multi-select helpers & bulk Enable / Disable for the middle column (Models, Items, Icons, Tiles, Decoratives).
+func _set_grid_order(names: Array) -> void:
+	_grid_order.clear()
+	var present := {}
+	for n_v: Variant in names:
+		var s := str(n_v)
+		_grid_order.append(s)
+		present[s] = true
+	var kept: Array[String] = []
+	for s: String in _multi_items:
+		if present.has(s):
+			kept.append(s)
+	_multi_items = kept
+	if _multi_anchor != "" and not present.has(_multi_anchor):
+		_multi_anchor = _multi_items[0] if not _multi_items.is_empty() else ""
+	_sync_item_bulk_bar()
+
+
+func _is_grid_key_highlighted(key: String, single_match: bool) -> bool:
+	if _multi_items.size() > 1:
+		return _multi_items.has(key)
+	if not _multi_items.is_empty():
+		return _multi_items.has(key) or single_match
+	return single_match
+
+
+static func _choice_key_for(tab: String, key: String) -> String:
+	match tab:
+		"items":
+			return ModelPacks.ITEM_PREFIX + key.to_lower()
+		"icons":
+			return ModelPacks.ICON_PREFIX + key.get_file().to_lower()
+		"tiles":
+			return ModelPacks.TILE_PREFIX + key.to_lower()
+		"decoratives":
+			return ModelPacks.DECOR_PREFIX + key.to_lower()
+		_:
+			return key
+
+
+func _sync_grid_highlights() -> void:
+	if _models == null:
+		return
+	var cur := _current_single_key_for_tab(_tab)
+	for child in _models.get_children():
+		var b := child as Button
+		if b == null:
+			continue
+		var gk := str(b.get_meta("grid_key", ""))
+		if gk == "":
+			continue
+		var lit := _is_grid_key_highlighted(gk, gk == cur)
+		b.theme_type_variation = "FListItemSelected" if lit else "FListItem"
+		if lit:
+			b.remove_theme_color_override("font_color")
+		elif bool(b.get_meta("dim_row", false)):
+			b.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+		else:
+			b.remove_theme_color_override("font_color")
+
+
+func _current_single_key_for_tab(tab: String) -> String:
+	match tab:
+		"items":
+			return selected_item
+		"icons":
+			return _icon
+		"tiles":
+			return _tile
+		"decoratives":
+			return _decor
+		_:
+			return selected_family
+
+
+func _sync_item_bulk_bar() -> void:
+	if _item_bulk_bar == null:
+		return
+	var multi := _multi_items.size() > 1
+	_item_bulk_bar.visible = multi
+	if not multi:
+		return
+	var pid := selected_pack
+	var can_enable := false
+	var can_disable := false
+	var has_override := false
+	var saved_choices: Variant = Settings.get_value("model_packs", "choices")
+	var cmap: Dictionary = saved_choices as Dictionary if saved_choices is Dictionary else {}
+	for k: String in _multi_items:
+		var ck := _choice_key_for(_tab, k)
+		if ModelPacks.is_item_disabled(pid, ck):
+			can_enable = true
+			has_override = true
+		else:
+			can_disable = true
+			if str(cmap.get(ck, "")) == ModelPacks.canonical_id(pid) or str(cmap.get(ck, "")) == pid:
+				has_override = true
+			elif str(cmap.get(ck, "")) == "":
+				can_enable = true
+	_item_bulk_count.text = "%d selected" % _multi_items.size()
+	_item_bulk_enable.disabled = not can_enable
+	_item_bulk_disable.disabled = not can_disable
+	_item_bulk_order.disabled = not has_override
+
+
+func _handle_grid_click(tab: String, key: String, listed_pack: String, matched_variant := "") -> void:
+	var shift := Input.is_key_pressed(KEY_SHIFT)
+	var ctrl := Input.is_key_pressed(KEY_CTRL) or Input.is_key_pressed(KEY_META)
+	if not shift and not ctrl:
+		_multi_items = _single_str_array(key)
+		_multi_anchor = key
+		_preview_grid_key(tab, key, listed_pack, matched_variant)
+		_sync_grid_highlights()
+		_sync_item_bulk_bar()
+		return
+	if shift and _multi_anchor != "" and _grid_order.has(_multi_anchor) and _grid_order.has(key):
+		var a := _grid_order.find(_multi_anchor)
+		var b := _grid_order.find(key)
+		var lo := mini(a, b)
+		var hi := maxi(a, b)
+		if not ctrl:
+			_multi_items.clear()
+		for i in range(lo, hi + 1):
+			var k := _grid_order[i]
+			if not _multi_items.has(k):
+				_multi_items.append(k)
+	elif ctrl:
+		if _multi_items.has(key):
+			_multi_items.erase(key)
+		else:
+			_multi_items.append(key)
+		_multi_anchor = key
+	if _multi_items.is_empty():
+		_multi_items = _single_str_array(key)
+	if _multi_items.has(key):
+		_preview_grid_key(tab, key, listed_pack, matched_variant)
+	elif not _multi_items.is_empty():
+		_preview_grid_key(tab, _multi_items[_multi_items.size() - 1], listed_pack, "")
+	_sync_grid_highlights()
+	_sync_item_bulk_bar()
+
+
+func _preview_grid_key(tab: String, key: String, listed_pack: String, matched_variant := "") -> void:
+	match tab:
+		"items":
+			select_item(key, listed_pack)
+		"icons":
+			select_icon(key, listed_pack)
+		"tiles":
+			select_tile(key, listed_pack)
+		"decoratives":
+			select_decor(key, listed_pack)
+		_:
+			if matched_variant != "":
+				_variant = matched_variant
+			select_family(key, listed_pack)
+
+
+## Selects the specified item keys in the middle grid (preserving tab order; optional Shift anchor).
+func select_grid_items(keys: Array, anchor := "") -> void:
+	var next: Array[String] = []
+	for k_v: Variant in keys:
+		var k := str(k_v)
+		if k != "" and not next.has(k):
+			next.append(k)
+	_multi_items = next
+	if anchor != "" and next.has(anchor):
+		_multi_anchor = anchor
+	elif not next.is_empty():
+		_multi_anchor = next[0]
+	else:
+		_multi_anchor = ""
+	if not next.is_empty():
+		_preview_grid_key(_tab, next[next.size() - 1], selected_pack)
+	_sync_grid_highlights()
+	_sync_item_bulk_bar()
+
+
+func enable_selected_items() -> void:
+	set_items_disabled(selected_pack, _tab, _multi_items, false, true)
+
+
+func disable_selected_items() -> void:
+	set_items_disabled(selected_pack, _tab, _multi_items, true, false)
+
+
+func reset_selected_items() -> void:
+	if _multi_items.is_empty() or selected_pack == "":
+		return
+	Sfx.play_ui("gui-click")
+	var saved_c: Variant = Settings.get_value("model_packs", "choices")
+	var cmap: Dictionary = (saved_c as Dictionary).duplicate() if saved_c is Dictionary else {}
+	var saved_d: Variant = Settings.get_value("model_packs", "disabled")
+	var dmap: Dictionary = (saved_d as Dictionary).duplicate(true) if saved_d is Dictionary else {}
+	var pid := ModelPacks.canonical_id(selected_pack)
+	var changed_keys: Array = []
+	var model_fams: Array = []
+	var bucket: Array = _disabled_list_for_pack(dmap, pid)
+	for k: String in _multi_items:
+		var ck := _choice_key_for(_tab, k)
+		cmap.erase(ck)
+		bucket.erase(ck)
+		changed_keys.append(ck)
+		if _tab == "models":
+			model_fams.append(k)
+	_write_disabled_list(dmap, pid, bucket)
+	Settings.set_value("model_packs", "choices", cmap)
+	Settings.set_value("model_packs", "disabled", dmap)
+	ModelLibrary.apply_choices(changed_keys)
+	if world != null and not model_fams.is_empty():
+		world.models_changed(model_fams)
+	_fill_models()
+	_show_family()
+	_say()
+
+
+func _disabled_list_for_pack(dmap: Dictionary, pid: String) -> Array:
+	var raw: Variant = dmap.get(pid)
+	var out: Array = []
+	if raw is Array:
+		for v: Variant in (raw as Array):
+			out.append(str(v))
+	elif raw is Dictionary:
+		for k in (raw as Dictionary):
+			if bool((raw as Dictionary)[k]):
+				out.append(str(k))
+	return out
+
+
+func _write_disabled_list(dmap: Dictionary, pid: String, list: Array) -> void:
+	if list.is_empty():
+		dmap.erase(pid)
+	else:
+		dmap[pid] = list
+
+
+func _enable_choice_in_pack(pack_id: String, choice_key: String) -> void:
+	var saved_d: Variant = Settings.get_value("model_packs", "disabled")
+	if not (saved_d is Dictionary):
+		return
+	var dmap: Dictionary = (saved_d as Dictionary).duplicate(true)
+	var pid := ModelPacks.canonical_id(pack_id)
+	var bucket := _disabled_list_for_pack(dmap, pid)
+	if bucket.has(choice_key):
+		bucket.erase(choice_key)
+		_write_disabled_list(dmap, pid, bucket)
+		Settings.set_value("model_packs", "disabled", dmap)
+
+
+## Enables (`disable == false`) or disables (`disable == true`) a batch of keys in `pack_id`.
+func set_items_disabled(pack_id: String, tab: String, keys: Array, disable: bool, also_choose := false) -> void:
+	if pack_id == "" or keys.is_empty():
+		return
+	Sfx.play_ui("gui-click")
+	var saved_c: Variant = Settings.get_value("model_packs", "choices")
+	var cmap: Dictionary = (saved_c as Dictionary).duplicate() if saved_c is Dictionary else {}
+	var saved_d: Variant = Settings.get_value("model_packs", "disabled")
+	var dmap: Dictionary = (saved_d as Dictionary).duplicate(true) if saved_d is Dictionary else {}
+	var pid := ModelPacks.canonical_id(pack_id)
+	var p := _pack_by_id(pack_id)
+	var pack_on := not p.is_empty() and _is_on(p)
+	var bucket := _disabled_list_for_pack(dmap, pid)
+	var changed_keys: Array = []
+	var model_fams: Array = []
+	for k_v: Variant in keys:
+		var k := str(k_v)
+		var ck := _choice_key_for(tab, k)
+		if disable:
+			if not bucket.has(ck):
+				bucket.append(ck)
+			if ModelPacks.canonical_id(str(cmap.get(ck, ""))) == pid:
+				cmap.erase(ck)
+		else:
+			bucket.erase(ck)
+			if also_choose and pack_on:
+				cmap[ck] = pid
+		changed_keys.append(ck)
+		if tab == "models":
+			model_fams.append(k)
+	_write_disabled_list(dmap, pid, bucket)
+	Settings.set_value("model_packs", "choices", cmap)
+	Settings.set_value("model_packs", "disabled", dmap)
+	ModelLibrary.apply_choices(changed_keys)
+	if world != null and not model_fams.is_empty():
+		world.models_changed(model_fams)
+	_fill_models()
+	_show_family()
+	_say()
+
+
 ## Takes a family from `pack` whatever the order ("" back to the order's), saved and drawn at once.
 func choose_pack(fam: String, pack: String) -> void:
 	Sfx.play_ui("gui-click")
@@ -3242,6 +3809,7 @@ func choose_pack(fam: String, pack: String) -> void:
 		map.erase(fam)
 	else:
 		map[fam] = pack
+		_enable_choice_in_pack(pack, fam)
 	Settings.set_value("model_packs", "choices", map)
 	ModelLibrary.apply_choices([fam])
 	if world != null:
@@ -3262,6 +3830,7 @@ func choose_item_pack(item: String, pack: String) -> void:
 		map.erase(key)
 	else:
 		map[key] = pack
+		_enable_choice_in_pack(pack, key)
 	Settings.set_value("model_packs", "choices", map)
 	ModelLibrary.apply_choices([key])
 	_fill_models()
@@ -3273,16 +3842,28 @@ func choose_item_pack(item: String, pack: String) -> void:
 func reset_choices() -> void:
 	var saved: Variant = Settings.get_value("model_packs", "choices")
 	var families: Array = (saved as Dictionary).keys() if saved is Dictionary else []
-	if families.is_empty():
+	var saved_d: Variant = Settings.get_value("model_packs", "disabled")
+	var dis_map: Dictionary = saved_d as Dictionary if saved_d is Dictionary else {}
+	var all_changed: Dictionary = {}
+	for f: Variant in families:
+		all_changed[str(f)] = true
+	for pid in dis_map:
+		var raw_keys: Variant = dis_map[pid]
+		if raw_keys is Array:
+			for k: Variant in (raw_keys as Array):
+				all_changed[str(k)] = true
+	if all_changed.is_empty() and ModelPacks.choices.is_empty() and ModelPacks.disabled.is_empty():
 		return
 	Settings.set_value("model_packs", "choices", {})
-	ModelLibrary.apply_choices(families)
+	Settings.set_value("model_packs", "disabled", {})
+	var keys_arr := all_changed.keys()
+	ModelLibrary.apply_choices(keys_arr)
 	if world != null:
 		var is_model_choice := func(f) -> bool:
 			var s := str(f)
 			return not s.begins_with(ModelPacks.ICON_PREFIX) and not s.begins_with(ModelPacks.TILE_PREFIX) \
 				and not s.begins_with(ModelPacks.DECOR_PREFIX) and not s.begins_with(ModelPacks.SOUND_PREFIX)
-		world.models_changed(families.filter(is_model_choice))
+		world.models_changed(keys_arr.filter(is_model_choice))
 	_fill_models()
 	_show_family()
 	_say()
@@ -3306,6 +3887,9 @@ func _say() -> void:
 		text += " %d tile%s from a chosen pack." % [tiles_chosen, "" if tiles_chosen == 1 else "s"]
 	if decor_chosen > 0:
 		text += " %d decorative%s from a chosen pack." % [decor_chosen, "" if decor_chosen == 1 else "s"]
+	var dis_n := ModelPacks.disabled_count()
+	if dis_n > 0:
+		text += " %d item%s disabled in packs." % [dis_n, "" if dis_n == 1 else "s"]
 	var custom_pbr_packs := ModelPacks.pbr_packs.size()
 	var custom_pbr_models := ModelPacks.pbr_models.size()
 	if custom_pbr_packs > 0 or custom_pbr_models > 0:
@@ -3322,7 +3906,7 @@ func _say() -> void:
 	if world != null:
 		text += " Buildings and items change at once; trains, robots, creatures and inserter arms already drawn at the next start."
 	_note.text = text
-	(find_child("ResetChoices", true, false) as Button).disabled = ModelPacks.choices.is_empty()
+	(find_child("ResetChoices", true, false) as Button).disabled = ModelPacks.choices.is_empty() and dis_n == 0
 
 
 func _sync_pack_pbr_controls(pbr_btn: Button, shading: Label, p: Dictionary) -> void:

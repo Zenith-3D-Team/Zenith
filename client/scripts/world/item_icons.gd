@@ -208,6 +208,77 @@ static func texture_for_kind(kind: String, name: String) -> Texture2D:
 	return texture
 
 
+## texture_for_kind(kind, name)'s icon read past the caches, for a worker thread once prepare_for_threads() has
+## run (a technology's 256 px icon took 2.2 ms on the main thread); store_kind() puts it in the caches
+## (icons_ahead.gd reads the technologies' icons ahead this way).
+static func load_kind_uncached(kind: String, name: String) -> Texture2D:
+	return _texture_or_null(load_kind_image_uncached(kind, name))
+
+
+## load_kind_uncached()'s picture without making a texture: what a worker thread reads (icons_ahead.gd), the
+## texture then made on the main thread with texture_of().
+static func load_kind_image_uncached(kind: String, name: String) -> Image:
+	var image := pack_image(kind, name)
+	if image == null:
+		var layers = layers_of(kind, name)
+		if layers is Array:
+			image = _compose_image(layers, COMPOSED_TECH if kind == "technology" else COMPOSED)
+	return image
+
+
+## load_any_uncached(name)'s pictures without making textures, for a worker thread: [item picture,
+## {"kind:name": picture}]; textures_of_any() on the main thread turns them into store_any()'s input.
+static func load_any_images_uncached(name: String) -> Array:
+	var item := pack_image("item", name)
+	if item == null:
+		var layers = layers_of("item", name)
+		if layers is Array:
+			item = _compose_image(layers)
+		if item == null and data_dir != "":
+			for mod in MODS:
+				var path := "%s/graphics/icons/%s.png" % [mod, name]
+				if ModFiles.exists(path):
+					item = _icon_image(path)
+					break
+	var kinds := {}
+	if item == null:
+		for kind in ["fluid", "virtual-signal", "recipe", "entity"]:
+			var image := load_kind_image_uncached(kind, name)
+			kinds[kind + ":" + name] = image
+			if image != null:
+				break
+	return [item, kinds]
+
+
+## The icon texture of a picture a worker read (main thread), or null for none.
+static func texture_of(image: Image) -> Texture2D:
+	return _texture_or_null(image)
+
+
+## load_any_images_uncached()'s pictures made textures (main thread), for store_any().
+static func textures_of_any(loaded: Array) -> Array:
+	var kinds := {}
+	var images: Dictionary = loaded[1]
+	for k: String in images:
+		kinds[k] = _texture_or_null(images[k])
+	return [_texture_or_null(loaded[0]), kinds]
+
+
+## Puts an icon load_kind_uncached() read in the caches, keeping one already there; returns the cached one.
+static func store_kind(kind: String, name: String, texture: Texture2D) -> Texture2D:
+	_follow_list()
+	var key := kind + ":" + name
+	if not _kinds.has(key):
+		_kinds[key] = texture
+	return _kinds[key]
+
+
+## Whether texture_for_kind(kind, name) answers from the caches (no file read or composed).
+static func kind_ready(kind: String, name: String) -> bool:
+	_follow_list()
+	return _kinds.has(kind + ":" + name)
+
+
 ## A kind's icon as Factorio has it, past the packs' icons and the cache.
 static func install_kind_texture(kind: String, name: String) -> Texture2D:
 	var layers = layers_of(kind, name)
@@ -220,6 +291,11 @@ static func install_kind_texture(kind: String, name: String) -> Texture2D:
 ## A model pack's icon for `name` of `kind` (model_packs.gd icon_file()), mipmapped, uncached; null
 ## when no pack in use has one. Safe on a worker.
 static func pack_texture(kind: String, name: String) -> Texture2D:
+	return _texture_or_null(pack_image(kind, name))
+
+
+## pack_texture()'s picture, mipmapped, without making a texture. Safe on a worker.
+static func pack_image(kind: String, name: String) -> Image:
 	var path := ModelPacks.icon_file(kind, name)
 	if path == "":
 		return null
@@ -227,7 +303,7 @@ static func pack_texture(kind: String, name: String) -> Texture2D:
 	if image == null:
 		return null
 	image.generate_mipmaps()
-	return _texture(image)
+	return image
 
 
 ## The prototypes' icons (tools/icon_index.py): {kind: {name: [[file, icon_size, tint, scale,
@@ -248,11 +324,17 @@ static func index() -> Dictionary:
 ## premultiplied alpha (a tint's alpha below one lets the layers under it show through, as on
 ## barrels). The first layer sets the icon's size, `size` pixels across.
 static func _compose(layers: Array, size := COMPOSED) -> Texture2D:
+	return _texture_or_null(_compose_image(layers, size))
+
+
+## _compose()'s picture, mipmapped, without making a texture (a worker thread makes no texture: the
+## headless renderer's texture store isn't thread-safe; icons_ahead.gd makes it on the main thread).
+static func _compose_image(layers: Array, size := COMPOSED) -> Image:
 	if layers.is_empty():
 		return null
 	var first: Array = layers[0]
 	if layers.size() == 1 and first[2] == null and first[3] == null and first[4] == null:
-		return _load_icon(str(first[0]), int(first[1]))
+		return _icon_image(str(first[0]), int(first[1]))
 	var ppu := size / (float(first[1]) * _scale_of(first, size))
 	if layers.all(func(l: Array) -> bool: return l[2] == null):
 		return _compose_plain(layers, size, ppu)
@@ -299,11 +381,11 @@ static func _compose(layers: Array, size := COMPOSED) -> Texture2D:
 			if a > 0.0:
 				out.set_pixel(x, y, Color(minf(acc[i] / a, 1.0), minf(acc[i + 1] / a, 1.0), minf(acc[i + 2] / a, 1.0), a))
 	out.generate_mipmaps()
-	return _texture(out)
+	return out
 
 
 ## Layers without tints (technologies' bonus badges): blended whole, much faster than per pixel.
-static func _compose_plain(layers: Array, size: int, ppu: float) -> Texture2D:
+static func _compose_plain(layers: Array, size: int, ppu: float) -> Image:
 	var out := Image.create(size, size, false, Image.FORMAT_RGBA8)
 	for layer: Array in layers:
 		var image := _layer_image(str(layer[0]), int(layer[1]))
@@ -318,7 +400,7 @@ static func _compose_plain(layers: Array, size: int, ppu: float) -> Texture2D:
 		var at := Vector2i(roundi(size * 0.5 + shift.x * ppu - px * 0.5), roundi(size * 0.5 + shift.y * ppu - px * 0.5))
 		out.blend_rect(image, Rect2i(0, 0, px, px), at)
 	out.generate_mipmaps()
-	return _texture(out)
+	return out
 
 
 ## An icon's texture keeping its picture on the CPU (CPU_IMAGE_META) when it is icon sized: ImageTexture.get_image()
@@ -330,6 +412,11 @@ static func _texture(image: Image) -> ImageTexture:
 	if keep_images and tex != null and image.get_width() <= 128:
 		tex.set_meta(CPU_IMAGE_META, image)
 	return tex
+
+
+## _texture() of a picture, or null for none.
+static func _texture_or_null(image: Image) -> Texture2D:
+	return _texture(image) if image != null else null
 
 
 static func _scale_of(layer: Array, size := COMPOSED) -> float:
@@ -352,6 +439,11 @@ static func _layer_image(path: String, size: int) -> Image:
 ## Icons hold their own smaller mipmaps to the right of the full-size one (a 64x64 icon is a
 ## 120x64 image); only the square on the left (`size` across when known) is kept.
 static func _load_icon(path: String, size := 0) -> Texture2D:
+	return _texture_or_null(_icon_image(path, size))
+
+
+## _load_icon()'s picture, mipmapped, without making a texture.
+static func _icon_image(path: String, size := 0) -> Image:
 	var image := ModFiles.load_image(path)
 	if image == null:
 		return null
@@ -359,7 +451,7 @@ static func _load_icon(path: String, size := 0) -> Texture2D:
 	if image.get_width() != side or image.get_height() != side:
 		image = image.get_region(Rect2i(0, 0, side, side))
 	image.generate_mipmaps()
-	return _texture(image)
+	return image
 
 
 static func _find_data_dir() -> String:

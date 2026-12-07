@@ -23,6 +23,12 @@ overflows on a tick's burst. The protocol heals a loss only by asking for the ch
 resends just the lost segment, paces the stream to what the network takes and never fragments; on a
 LAN its delay is well under a frame. When a Zenith falls behind, the relay holds up to --max-buffer
 for it and then drops whole datagrams, which the protocol already treats as lost (a gap, a resync).
+
+One send_udp costs the game about 1.5 ms whatever its size, so with several Zeniths the relay also opens ONE extra UDP
+socket on 127.0.0.1 and tells the bridge about it (`mux`, from each link's own socket, once a second). The bridge then
+sends every Zenith's datagrams of a tick in one datagram of frames [client port u16 LE][length u32 LE][bytes], which the
+relay cuts up and queues to each Zenith as if they had come on its own link (docs/PROTOCOL.md, "The relay's mux
+socket"). An older bridge ignores `mux`; --no-mux leaves the socket out.
 """
 
 import argparse
@@ -49,6 +55,10 @@ LAN = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.
 GREET_SECONDS = 10.0
 HELLO_WAIT_SECONDS = 3.0
 HELLO_WAIT_FRAMES = 64
+# The mux socket (docs/PROTOCOL.md, "The relay's mux socket"): each link says its port to the bridge this often, and the
+# bridge's datagrams for all of them arrive on it as frames [client port u16 LE][length u32 LE][bytes].
+MUX_SECONDS = 1.0
+MUX_HEADER = struct.Struct("<HI")
 
 log = logging.getLogger("zenith-relay")
 
@@ -148,11 +158,12 @@ class Link:
         self.left_at = None  # when its Zenith went (kept for --keep seconds for it to come back)
         self.unsent = 0  # datagrams that came while no Zenith was connected
         self.send_errors = 0
+        self.mux_at = None  # when this link last told the bridge the mux port
 
 
 class Relay:
     def __init__(self, host="0.0.0.0", port=DEFAULT_PORT, bridge_port=34200, allow=None, rcon_port=0,
-                 max_clients=8, timeout=30.0, keep=30.0, max_buffer=8 << 20, rcvbuf=8 << 20):
+                 max_clients=8, timeout=30.0, keep=30.0, max_buffer=8 << 20, rcvbuf=8 << 20, mux=True):
         self.bridge = ("127.0.0.1", bridge_port)
         self.allow = parse_allow(allow or ["lan"])
         self.rcon_port = rcon_port
@@ -181,6 +192,16 @@ class Relay:
         self.zeniths = set()
         self.links = set()
         self.by_sid = {}
+        self.by_port = {}  # a link's local UDP port -> the link (what a mux frame names)
+        self.mux_sock = None
+        self.mux_port = 0
+        self.mux_frames = 0  # frames queued to a Zenith from the mux socket
+        self.mux_unknown = 0  # frames for a port no link has (dropped)
+        self.mux_bad = 0  # mux datagrams cut short (the rest of each dropped)
+        self.own_frames = 0  # datagrams read from a link's own socket (what the bridge sends when it does not mux)
+        self.mux_said = False
+        if mux:
+            self._open_mux()
         self.stopped = False
         self._house_at = 0.0
 
@@ -204,6 +225,8 @@ class Relay:
                     self._flush(obj)
             elif kind == "udp":
                 self._read_bridge(obj)
+            elif kind == "mux":
+                self._read_mux()
             elif kind == "pipe":
                 # (Its Zenith may have gone earlier in this round: then its pipe went with it.)
                 if events & selectors.EVENT_READ and obj.pipe is not None:
@@ -225,6 +248,13 @@ class Relay:
             self._drop(z, "the relay stopped")
         for link in list(self.links):
             self._forget(link)
+        if self.mux_sock is not None:
+            try:
+                self.sel.unregister(self.mux_sock)
+            except (KeyError, ValueError):
+                pass
+            self.mux_sock.close()
+            self.mux_sock = None
         try:
             self.sel.unregister(self.listener)
         except (KeyError, ValueError):
@@ -332,6 +362,7 @@ class Relay:
                 self._send_bridge(z.link, d)
         self._send_bridge(z.link, data)
         z.up += len(data)
+        self._tell_mux(z.link, time.monotonic())
 
     def _send_bridge(self, link, data):
         try:
@@ -369,6 +400,7 @@ class Relay:
                             got // 1024)
             link = Link(sock, z.ip, sid)
             self.links.add(link)
+            self.by_port[link.port] = link
             if sid:
                 self.by_sid[sid] = link
             self.sel.register(sock, selectors.EVENT_READ, ("udp", link))
@@ -445,21 +477,90 @@ class Relay:
                 continue  # Windows: an earlier send found nothing listening on the bridge's port
             except OSError:
                 break
-            if z is None:
-                link.unsent += 1
-                continue
-            if z.out_bytes > self.max_buffer:
-                z.dropped += 1
-                now = time.monotonic()
-                if now - z.dropped_said > 5.0:
-                    z.dropped_said = now
-                    log.warning("%s: Zenith is %.1f MB behind: dropping datagrams (%d so far); it asks again for "
-                                "what it lost", z.name, z.out_bytes / 1e6, z.dropped)
-                continue
-            z.queue(frame(data))
-            z.down += len(data)
+            self.own_frames += 1
+            self._deliver(link, data)
         if z is not None and z in self.zeniths:
             self._flush(z)
+
+    def _deliver(self, link, data):
+        """Queues a datagram the bridge sent to `link`'s port to its Zenith (dropped, counted, when none or behind)."""
+        z = link.zenith
+        if z is None:
+            link.unsent += 1
+            return
+        if z.out_bytes > self.max_buffer:
+            z.dropped += 1
+            now = time.monotonic()
+            if now - z.dropped_said > 5.0:
+                z.dropped_said = now
+                log.warning("%s: Zenith is %.1f MB behind: dropping datagrams (%d so far); it asks again for "
+                            "what it lost", z.name, z.out_bytes / 1e6, z.dropped)
+            return
+        z.queue(frame(data))
+        z.down += len(data)
+
+    # --- the mux socket ----------------------------------------------------------------------
+
+    def _open_mux(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.rcvbuf)
+        except OSError:
+            pass
+        sock.bind(("127.0.0.1", 0))
+        sock.setblocking(False)
+        self.mux_sock = sock
+        self.mux_port = sock.getsockname()[1]
+        self.sel.register(sock, selectors.EVENT_READ, ("mux", None))
+
+    def _tell_mux(self, link, now):
+        """Says the mux port to the bridge from `link`'s own socket (so from its client port): after the first datagram
+        sent (the hello, which makes it a client) and then every MUX_SECONDS."""
+        if self.mux_sock is None or link is None:
+            return
+        if link.mux_at is not None and now - link.mux_at < MUX_SECONDS:
+            return
+        link.mux_at = now
+        self._send_bridge(link, json.dumps({"t": "mux", "p": self.mux_port}, separators=(",", ":")).encode())
+
+    def _read_mux(self):
+        touched = set()
+        for _ in range(512):
+            try:
+                data = self.mux_sock.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                break
+            except ConnectionResetError:
+                continue
+            except OSError:
+                break
+            if not self.mux_said:
+                self.mux_said = True
+                log.info("the bridge sends through the mux socket (127.0.0.1:%d): one datagram a tick for all Zeniths", self.mux_port)
+            at = 0
+            size = len(data)
+            while at < size:
+                if size - at < MUX_HEADER.size:
+                    self.mux_bad += 1
+                    break
+                port, n = MUX_HEADER.unpack_from(data, at)
+                at += MUX_HEADER.size
+                if size - at < n:
+                    self.mux_bad += 1
+                    break
+                piece = data[at:at + n]
+                at += n
+                link = self.by_port.get(port)
+                if link is None:
+                    self.mux_unknown += 1
+                    continue
+                self.mux_frames += 1
+                self._deliver(link, piece)
+                if link.zenith is not None:
+                    touched.add(link.zenith)
+        for z in touched:
+            if z in self.zeniths:
+                self._flush(z)
 
     # --- RCON --------------------------------------------------------------------------------
 
@@ -521,6 +622,8 @@ class Relay:
                 waiting, z.waiting = z.waiting, []
                 for d in waiting:
                     self._send_bridge(z.link, d)
+            if z.kind == "game" and z.link is not None:
+                self._tell_mux(z.link, now)
         for link in list(self.links):
             if link.zenith is None and link.left_at is not None and now - link.left_at > self.keep:
                 self._forget(link)
@@ -532,6 +635,8 @@ class Relay:
             pass
         link.sock.close()
         self.links.discard(link)
+        if self.by_port.get(link.port) is link:
+            del self.by_port[link.port]
         if link.sid and self.by_sid.get(link.sid) is link:
             del self.by_sid[link.sid]
         log.debug("127.0.0.1:%d closed (session %s)", link.port, link.sid or "?")
@@ -580,6 +685,9 @@ def main(argv=None):
                         help="seconds a gone Zenith's port to the bridge is kept, for it to come back to")
     parser.add_argument("--max-buffer", type=float, default=8.0,
                         help="MB waiting for a Zenith that falls behind before datagrams are dropped (default %(default)s)")
+    parser.add_argument("--no-mux", action="store_true",
+                        help="don't open the mux socket: every Zenith's datagrams come on its own socket, one send "
+                             "a tick each from the game (default: one extra socket for all, one send a tick)")
     parser.add_argument("--log", metavar="FILE", help="also write the log to this file")
     parser.add_argument("-v", "--verbose", action="store_true", help="also log each connection as it opens and each port to the bridge as it is let go")
     args = parser.parse_args(argv)
@@ -591,7 +699,7 @@ def main(argv=None):
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S", handlers=handlers)
     try:
         relay = Relay(args.host, args.port, args.bridge_port, args.allow or ["lan"], args.rcon_port, args.max_clients,
-                      args.timeout, args.keep, int(args.max_buffer * (1 << 20)))
+                      args.timeout, args.keep, int(args.max_buffer * (1 << 20)), mux=not args.no_mux)
     except OSError as e:
         log.error("can't listen on %s:%d: %s", args.host, args.port, e)
         return 1

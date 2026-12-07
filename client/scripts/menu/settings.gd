@@ -40,6 +40,13 @@ const DEFAULT_MODEL_CHOICES := {
 	"pumpjack": "builtin:fue5",
 }
 
+## The Model packs window's per-pack disabled entries for a new settings file: none, so the Zenith pack's
+## engineer (`character`) is on (owner: on by default in 0.3.2; it was {"zip:Zenith.zip": ["character"]}).
+const DEFAULT_DISABLED := {}
+## Packs off in a new settings file: the look add-ons' packs the download carries (package.py --extra-pack),
+## turned on by their look ("Model packs follow look", model_library.gd sync_look_packs) or the Model packs window.
+const DEFAULT_OFF_PACKS := ["zip:Cozy.zip", "zip:GrimIndustrial.zip"]
+
 const DEFAULTS := {
 	"graphics": {
 		"window_mode": "borderless",  # windowed, borderless, fullscreen
@@ -77,6 +84,7 @@ const DEFAULTS := {
 		"pack_tiles": true,  # ground textures from model packs (model_packs.gd tiles_on; --pack-tiles=off)
 		"pack_decoratives": true,  # decoratives and 3D grass from model packs (model_packs.gd decor_on; --pack-decoratives=off)
 		"decor_models": false,  # off: the placeholder 3D decoratives were removed (owner); a pack's own 3D .glb/.gltf decorative models vs 2D sprites (model_packs.gd decor_models_on; --decor-models=off)
+		"look_packs": true,  # model packs paired with a look (an add-on look's model_pack, a pack.json "look") on only with that look (--look-packs=off)
 		"shadows": "high",  # off, low, medium, high, ultra (sun_shadows.gd)
 		"shadow_distance": 0,  # tiles the shadows may reach from the camera; 0: the quality's (sun_shadows.gd)
 		# high, medium, low: how soon far-away models and their shadows simplify (model_lods.gd); the
@@ -150,7 +158,16 @@ const DEFAULTS := {
 		"server_first": true,
 		"item_icons": true,  # Factorio's icons on items on belts and on the ground
 		"item_models_max": 20500,  # Items in 3D: the most belt items drawn as models, nearest first; 0 icons only; ITEM_MODELS_ALL every one
+		"robot_items_3d": true,  # Carried items held by flying logistic and construction robots (robot_items.gd)
 		"effects": true,  # Factorio's "Show all smoke" and "Show particles": smoke, dust, flashes, explosions
+		# Machine smoke (machine_plumes.gd), on by default (owner: new features on in 0.3.2; off = the SpriteFx smoke as before):
+		# GPU machine smoke plumes, white steam, drill dust, muzzle smoke (--machine-plumes=gpu|old).
+		"smoke_plumes": true,
+		"smoke_amount": 1.0,  # with smoke_plumes: emission/opacity multiplier, 0 to 2
+		"smoke_rise_speed": 1.0,  # with smoke_plumes: climb speed multiplier, 0.3 to 2
+		"smoke_distance": 180,  # with smoke_plumes: draw distance in tiles, 60 to 320
+		"vehicle_exhaust": true,  # with smoke_plumes: exhaust from cars, tanks and locomotives (off: none)
+		"smog_particles": true,  # with smoke_plumes and Smog: subtle floating smog motes in polluted chunks
 		"belt_step": true,  # the character drawn on top of belts it walks over (avatar.gd; drawn only, owner)
 		"clouds": true,  # clouds in the sky and their shadows on the ground, planets' haze (scripts/world/sky.gd)
 		"decoratives": true,  # grass, flowers and small rocks from Factorio (scripts/world/decoratives.gd)
@@ -173,8 +190,11 @@ const DEFAULTS := {
 		"max_voices": 32,  # machine and vehicle loops playing at once (12 before the sound pool)
 		"output_device": "Default",
 		"pack_sounds": true,  # sounds from model packs (model_packs.gd sounds_on; --pack-sounds=off)
+		"spatial_audio": true,  # spatial 3D sound (sfx.gd SPATIAL_*; --spatial-audio=on|off); off: Factorio's
 	},
 	"interface": {
+		"ui_skin": "factorio",  # factorio (default classic UI), auto (follows Look), cozy, cell-shaded, midnight, or add-on skin id (--ui-skin)
+		"pack_icons": true,  # UI item/fluid/recipe/tab icons from active model packs, as before 0.3.2's switch (--pack-icons=on|off)
 		"ui_scale": "auto",  # auto, 0.75 ... 2.0
 		"mod_windows": false,  # mods' windows drawn in Zenith (off: not usable yet, owner; use Factorio with Ctrl+F9)
 		"mod_clicks": true,  # a mod's button pressed in Zenith clicks it in Factorio's own window (hybrid, Windows)
@@ -211,13 +231,49 @@ const DEFAULTS := {
 		# off: Factorio's driving, the opposite key brakes and then reverses; on: it brakes to a stop and holds
 		# there until let go (settings.gd vehicle_brake_hold, sent by player_input.gd; --vehicle-brake-hold=on|off)
 		"vehicle_brake_hold": false,
+		# Factorio's Controls > "Vehicle driving mode" (R5): "steering" (W/S accelerate/reverse, A/D steer) or
+		# "heading" (WASD / stick turns and drives toward that side of the screen). --vehicle-driving-mode=steering|heading
+		"vehicle_driving_mode": "steering",
 		# Auto-sort character main inventory and other inventories (trash, open chests, cargo, trunks)
 		"auto_sort_inventory": true,
 		"auto_sort_containers": true,
+		# Factorio 2.1.21's Interface > Quick pipette (on by default): a quickbar key on an empty slot
+		# pipettes what is under the mouse into it (factorio_ui.gd _quickbar_key)
+		"quick_pipette": true,
+		# Factorio 2.0's Interface > "Show undo/redo confirmation dialogs" (on by default): undoing or redoing
+		# an action more than a minute old asks first (undo_confirm.gd, player_input.gd _ask_first)
+		"undo_confirm": true,
+		# Factorio's Interface > "Pick ghost item if no items are available" (on by default, as Zenith always did): the
+		# pipette (Q, a window's slot, quick pipette) or a quickbar key on a buildable item with none in the
+		# inventory gives a ghost cursor; off, the cursor stays empty (player_input.gd, factorio_ui.gd)
+		"pick_ghost_cursor": true,
 		# Factorio 2.1's fluid pipeline visualization (N9, pipeline_marks.gd): with a fluid entity held, in
 		# Alt-mode, every pipeline in view; and the hovered entity's pipelines
 		"fluid_vis": true,
 		"fluid_vis_selected": true,
+		# Factorio's "Show turret radius when blueprinting" (B2, turret_ranges.gd): a held blueprint's turrets'
+		# ranges (a held turret's and the hovered turret's always show; Alt-mode alone shows none,
+		# `--turret-ranges-alt=on` = every turret's round the cursor in Alt-mode with this on, as before)
+		"turret_radius": true,
+		# Factorio's "Show rail block visualization" (G2, rail_blocks.gd show_blocks): a held rail signal or train
+		# stop colours the rail blocks round it
+		"rail_block_vis": true,
+		# Factorio's "Train visualization length" (P1, train_vis.gd): the stocks drawn behind a held train stop
+		"train_vis_length": 5,
+		# Factorio 2.1.13's "Zoom towards the cursor where possible" (M8, camera_rig.gd zoom; the map view's
+		# wheel too); on by default, as its map always zoomed about the cursor
+		"zoom_to_cursor": true,
+		# Factorio's "Enable recipe notifications" (H2, crafting_panel.gd): a research's new recipes marked
+		"recipe_notifications": true,
+		# Factorio's "Show mod owners in tooltips" (E5, mod_owners.gd): "Base mod › Space Age" under a tooltip's
+		# title; on in a fresh Factorio config
+		"mod_owners": true,
+		# Factorio's "Show total raw in recipe tooltips" (on in a fresh 2.1.24 config.ini): a recipe tooltip's
+		# Total raw (crafting_panel.gd recipe_tip_lines)
+		"show_total_raw": true,
+		# Factorio's "Show missing logistic network icon" (on in a fresh 2.1.24 config.ini): its icon over
+		# logistic chests out of every logistic network (alert_icons.gd's `no_network`)
+		"missing_network_icon": true,
 		# The main menu's backdrop (menu_background.gd): "default", Zenith's built-in factory, or the id of a
 		# view recorded in a game (backdrop_recorder.gd, the Esc menu; listed in user://backdrops/,
 		# backdrop_list.gd; "snapshot": the one file before 0.2.2); --menu-backdrop=default overrules it
@@ -275,12 +331,16 @@ const DEFAULTS := {
 	# none, as before); a saved one, `{}` too (the window's reset), stays the player's.
 	# `pbr_packs`: canonical pack id -> bool overriding the pack's PBR shading.
 	# `pbr_models`: "<pack id>|<family or item:<name>>" -> bool overriding one model/item's PBR shading.
+	# `disabled`: canonical pack id -> Array of choice keys disabled in that pack. By default the Zenith
+	# pack's `character` (Vasillo's engineer, drawn by character_gltf.gd) is on; the Model packs window's
+	# Disable (or --character-rig=old) gives Wube's engineer back (DEFAULT_DISABLED).
 	"model_packs": {
 		"order": [],
-		"off": [],
+		"off": DEFAULT_OFF_PACKS,
 		"choices": DEFAULT_MODEL_CHOICES,
 		"pbr_packs": {},
 		"pbr_models": {},
+		"disabled": DEFAULT_DISABLED,
 	},
 }
 
@@ -308,8 +368,33 @@ static func sync_engine_overrides() -> void:
 	var want_threads := worker_threads_cap()
 	if int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", THREAD_SAFE)) != want \
 			or str(ProjectSettings.get_setting("rendering/rendering_device/driver.windows", "")) != renderer() \
-			or (not has_threads_arg and int(ProjectSettings.get_setting("threading/worker_pool/max_threads", -1)) != want_threads):
+			or (not has_threads_arg and int(ProjectSettings.get_setting("threading/worker_pool/max_threads", -1)) != want_threads) \
+			or shader_variants_stock() != shader_variants_stock_now():
 		write_engine_overrides()
+
+
+## Project settings that choose which of Godot's shader versions are compiled. Zenith's (project.godot): no VR
+## (two-eye) versions (`--xr-mode on` turns them on for a VR run by itself) and, on Zenith's Godot
+## (tools/godot-patches/4.7.2/0004), no lightmap/VoxelGI/GI-bake/SDFGI versions. `--shader-variants=all` writes
+## Godot's stock values into ENGINE_OVERRIDES for the next start (the old way: every version compiled).
+const XR_SHADERS := "xr/shaders/enabled"
+const DISABLED_SCENE_VARIANTS := "rendering/shader_compiler/disabled_scene_variants"
+
+
+## True when `--shader-variants=all` asks for Godot's stock shader versions (from the next start).
+static func shader_variants_stock() -> bool:
+	return shader_variants_stock_for(arg_value("--shader-variants="))
+
+
+## shader_variants_stock() for a given `--shader-variants=` value ("" = not passed).
+static func shader_variants_stock_for(raw: String) -> bool:
+	return raw.strip_edges().to_lower() == "all"
+
+
+## True when this start runs with the stock shader versions (VR versions on or none left out).
+static func shader_variants_stock_now() -> bool:
+	return bool(ProjectSettings.get_setting(XR_SHADERS, false)) \
+			or int(ProjectSettings.get_setting(DISABLED_SCENE_VARIANTS, 0)) == 0
 
 
 ## Maximum WorkerThreadPool threads written to ENGINE_OVERRIDES so background shader/asset jobs leave
@@ -335,11 +420,20 @@ static func renderer() -> String:
 
 ## Writes ENGINE_OVERRIDES from the settings; Godot reads it at the next start.
 static func write_engine_overrides() -> void:
+	engine_overrides(shader_variants_stock()).save(ENGINE_OVERRIDES)
+
+
+## ENGINE_OVERRIDES' contents from the settings; `stock_variants` adds Godot's stock shader-version settings
+## (`--shader-variants=all`), otherwise project.godot's apply.
+static func engine_overrides(stock_variants: bool) -> ConfigFile:
 	var cfg := ConfigFile.new()
 	cfg.set_value("rendering", "driver/threads/thread_model", THREAD_SEPARATE if bool(get_value("graphics", "render_thread")) else THREAD_SAFE)
 	cfg.set_value("rendering", "rendering_device/driver.windows", renderer())
 	cfg.set_value("threading", "worker_pool/max_threads", worker_threads_cap())
-	cfg.save(ENGINE_OVERRIDES)
+	if stock_variants:
+		cfg.set_value("xr", "shaders/enabled", true)
+		cfg.set_value("rendering", "shader_compiler/disabled_scene_variants", 0)
+	return cfg
 
 
 ## Graphics presets (Settings > Graphics > Preset): the settings each sets together, from cheapest to
@@ -452,6 +546,9 @@ static var legacy := {
 
 static var _cfg := ConfigFile.new()
 static var _loaded := false
+## Bumped whenever a value may have changed (a change told to the listeners, or the file read): what
+## add-ons' cached setting values (addon_settings.gd, --addon-settings-cache) are checked against.
+static var revision := 0
 ## The look in use asks for temporal anti-aliasing (looks.gd), whatever the setting says.
 static var look_taa := false
 static var _listeners: Array[Callable] = []
@@ -494,7 +591,7 @@ static var factorio_keys_lookups := 0
 static var factorio_values := {}
 
 ## The build's channel (tools/release/package.py --channel): the public downloads carry no testing
-## tools, development downloads and a checkout do (owner). A dev export has the custom feature tag
+## tools, the dev builds and a checkout do (owner). A dev export has the custom feature tag
 ## DEV_FEATURE, baked into its .pck by package.py, so the build itself says what it is: no file
 ## beside the program to lose, copy or forge.
 const DEV_FEATURE := "zenith_dev"
@@ -517,6 +614,7 @@ static func load_settings() -> void:
 	if _loaded:
 		return
 	_loaded = true
+	revision += 1
 	if path == "":
 		path = arg_value("--settings-file=")
 		if path == "":
@@ -535,13 +633,14 @@ static func load_settings() -> void:
 	var belt_auto := _belt_auto_once()
 	var still_cards := _mod_anim_off_once()
 	var full_res := _full_screen_resolution_once()
+	var real_res := _resolution_real_once()
 	var grass := _grass_preset_once()
 	var dual := _dual_distance_once()
 	var wind := _wind_volume_once()
 	if fresh:
 		# Add-ons are off until switched on; a new file has none to keep on (addon_loader.gd _migrate_once).
 		_cfg.set_value("meta", ADDONS_OFF_BY_DEFAULT, true)
-	if _migrate() or renamed or reset or belt_auto or still_cards or full_res or grass or dual or wind or not existed:
+	if _migrate() or renamed or reset or belt_auto or still_cards or full_res or real_res or grass or dual or wind or not existed:
 		_cfg.save(path)
 
 
@@ -615,6 +714,20 @@ static func _full_screen_resolution_once() -> bool:
 	if bool(_cfg.get_value("meta", "full_screen_resolution", false)):
 		return false
 	_cfg.set_value("meta", "full_screen_resolution", true)
+	if str(_cfg.get_value("graphics", "window_mode", "windowed")) != "windowed" and _cfg.has_section_key("graphics", "resolution"):
+		_cfg.erase_section_key("graphics", "resolution")
+	return true
+
+
+## Resolution is the real size since alt/resolution-fix: in full screen the monitor's, so it no longer scales
+## the 3D picture (Game render scaling and Upscaling quality do). Once, in files saved before: one in full screen
+## drops its Resolution (follow_window_size() writes the monitor's at the next start); Game render scaling stays
+## as the player set it. Not with --fullscreen-resolution=old, which keeps the file as it is for that run.
+## True when the file needs saving.
+static func _resolution_real_once() -> bool:
+	if old_resolution() or bool(_cfg.get_value("meta", "resolution_real", false)):
+		return false
+	_cfg.set_value("meta", "resolution_real", true)
 	if str(_cfg.get_value("graphics", "window_mode", "windowed")) != "windowed" and _cfg.has_section_key("graphics", "resolution"):
 		_cfg.erase_section_key("graphics", "resolution")
 	return true
@@ -860,6 +973,7 @@ static func reset_value(section: String, key: String) -> void:
 
 
 static func _notify(section: String, key: String) -> void:
+	revision += 1
 	for f in _listeners.duplicate():
 		if f.is_valid():
 			f.call(section, key)
@@ -1427,11 +1541,13 @@ static func fsr2_active(root: Viewport = null) -> bool:
 	return temporal_upscaler_active(root)
 
 
-## The resolution_ratio() in use now: 1 unless the window really is full screen. VR draws for the
-## headset, whatever the desktop window is. --scale-like-full-screen does the sums with the window
-## as the monitor, so a test can see the scaling without taking the screen over.
+## The resolution_ratio() in use now: always 1, as full screen's Resolution is the monitor's own (the 3D picture's
+## size comes from Game render scaling and the upscaler alone). With --fullscreen-resolution=old (before
+## alt/resolution-fix) a Resolution below the monitor's scaled the picture down in full screen: 1 unless the window
+## really is full screen. VR draws for the headset, whatever the desktop window is. --scale-like-full-screen does
+## the old sums with the window as the monitor, so a test can see the scaling without taking the screen over.
 static func full_screen_ratio() -> float:
-	if DisplayServer.get_name() == "headless" or has_arg("--vr"):
+	if not old_resolution() or DisplayServer.get_name() == "headless" or has_arg("--vr"):
 		return 1.0
 	var res := str(get_value("graphics", "resolution"))
 	if has_arg("--scale-like-full-screen"):
@@ -1457,9 +1573,9 @@ static func apply_window_scales(root: Window) -> void:
 	# Only one of them draws a window: the other is stopped first.
 	var vendor := upscaler_in_effect() if int(mode) == FsrHost.SCALING_3D_MODE_CUSTOM else ""
 	if vendor != "dlss":
-		DlssHost.stop(root)
+		DlssHost.stop(root, mode)
 	if vendor != "fsr4" and vendor != "fsr3":
-		FsrHost.stop(root)
+		FsrHost.stop(root, mode)
 	if vendor == "dlss":
 		if not DlssHost.use(root, scale_3d):
 			mode = Viewport.SCALING_3D_MODE_FSR2
@@ -1493,9 +1609,13 @@ static func chosen_screen() -> int:
 	return screen
 
 
-## Settings > Graphics > Resolution's items for a monitor, [label, value]: windowed, the window sizes
-## that fit on it; in full screen the monitor's own and the common sizes it can scale up from.
-static func resolution_choices(monitor: Vector2i, full_screen: bool) -> Array:
+## Settings > Graphics > Resolution's items for a monitor, [label, value]: windowed, the window sizes that fit on
+## it, and `current` (the window's real size, "1700x950") when it is none of them; in full screen only the monitor's
+## own (the row is greyed: full screen uses the monitor's resolution, as in Factorio). With
+## --fullscreen-resolution=old full screen offers the monitor's own and the common sizes it can scale up from.
+static func resolution_choices(monitor: Vector2i, full_screen: bool, current := "") -> Array:
+	if full_screen and not old_resolution():
+		return [["%d × %d" % [monitor.x, monitor.y], "%dx%d" % [monitor.x, monitor.y]]]
 	var own := default_window_size()
 	var choices: Array = [["%d × %d (default)" % [monitor.x, monitor.y] if full_screen else "%d × %d (default)" % [own.x, own.y], ""]]
 	var listed: Array = RESOLUTIONS.duplicate()
@@ -1506,7 +1626,118 @@ static func resolution_choices(monitor: Vector2i, full_screen: bool) -> Array:
 		var size := parse_resolution(str(r))
 		if size.x <= monitor.x and size.y <= monitor.y and (not full_screen or resolution_ratio(str(r), monitor) < 1.0):
 			choices.append(["%d × %d" % [size.x, size.y], r])
+	var real := parse_resolution(current)
+	if not full_screen and real != Vector2i.ZERO and current != "%dx%d" % [own.x, own.y]:
+		var listed_now := false
+		for c: Array in choices:
+			listed_now = listed_now or str(c[1]) == current
+		if not listed_now:
+			choices.append(["%d × %d" % [real.x, real.y], current])
 	return choices
+
+
+## --fullscreen-resolution=old: Resolution as before alt/resolution-fix (in full screen a size below the monitor's
+## scales the 3D picture down, multiplying Game render scaling; a window resized by hand leaves the setting as it was).
+static func old_resolution() -> bool:
+	return Switches.value("--fullscreen-resolution") == "old"
+
+
+## The size Resolution means now, the real one: the window's in a window (maximised too), the monitor's in full
+## screen; (0, 0) while minimised or headless.
+static func real_resolution() -> Vector2i:
+	if DisplayServer.get_name() == "headless":
+		return Vector2i.ZERO
+	match DisplayServer.window_get_mode():
+		DisplayServer.WINDOW_MODE_MINIMIZED:
+			return Vector2i.ZERO
+		DisplayServer.WINDOW_MODE_FULLSCREEN, DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN:
+			return DisplayServer.screen_get_size(DisplayServer.window_get_current_screen())
+	return DisplayServer.window_get_size()
+
+
+## Resolution follows the real size (real_resolution()): a window resized or maximised by hand, or full screen's
+## monitor, is what the setting says and saves (a moment later, once a drag settles). A window at its default size
+## keeps "" (Default). Going full screen keeps the windowed Resolution from before ("" included) for coming back
+## (back_from_full), once: a later full-screen change (another monitor) doesn't overwrite it. Not with
+## --fullscreen-resolution=old, nor for screenshot runs or VR.
+static func follow_window_size() -> void:
+	if old_resolution() or has_arg("--screenshot=") or has_arg("--borderless") or has_arg("--vr"):
+		return
+	var size := real_resolution()
+	if size.x <= 0 or size.y <= 0:
+		return
+	var was := str(get_value("graphics", "resolution"))
+	var windowed := DisplayServer.window_get_mode() in [DisplayServer.WINDOW_MODE_WINDOWED, DisplayServer.WINDOW_MODE_MAXIMIZED]
+	var step := followed(was, size, windowed, default_window_size(), _cfg.has_section_key("meta", WINDOWED_BACK_KEY))
+	if not bool(step["change"]):
+		return
+	if bool(step["stash"]):
+		_cfg.set_value("meta", WINDOWED_BACK_KEY, was)
+	var value := str(step["value"])
+	# Straight into the file's values: the listeners already hear of a resize (main.gd applies the window's scales on
+	# size_changed, Settings' window shows the row again), and a drag sends many.
+	_cfg.set_value("graphics", "resolution", value)
+	if not _save_pending:
+		_save_pending = true
+		var tree := Engine.get_main_loop() as SceneTree
+		if tree == null:
+			_save_followed()
+		else:
+			tree.create_timer(0.5, true, false, true).timeout.connect(_save_followed)
+
+
+static var _save_pending := false
+static var _watched: Dictionary = {}
+
+
+static func _save_followed() -> void:
+	_save_pending = false
+	if _cfg != null and path != "":
+		_cfg.save(path)
+
+
+## follow_window_size() on every change of root's size (once per window; apply_window).
+static func watch_window_size(root: Window) -> void:
+	if root == null or old_resolution() or _watched.has(root.get_instance_id()):
+		return
+	_watched[root.get_instance_id()] = true
+	var follow := func() -> void: follow_window_size()
+	root.size_changed.connect(follow)
+	follow_window_size()
+
+
+const WINDOWED_BACK_KEY := "windowed_resolution"
+
+
+## What follow_window_size() does with a real `size` while Resolution is `was`: {"change": false} for nothing, else
+## {"change": true, "value": the new Resolution, "stash": whether to keep `was` for coming back from full screen}.
+## A window at `default_size` is "" (Default); full screen keeps `was` ("" too) only when nothing is kept yet
+## (`has_stash`), so another monitor's size never replaces the window's.
+static func followed(was: String, size: Vector2i, windowed: bool, default_size: Vector2i, has_stash: bool) -> Dictionary:
+	var value := "%dx%d" % [size.x, size.y]
+	if windowed and size == default_size:
+		value = ""
+	if was == value:
+		return {"change": false}
+	return {"change": true, "value": value, "stash": not windowed and not has_stash}
+
+
+## The Resolution to come back to from full screen: the windowed one kept on the way there ("" for the default
+## window, which Godot restores as it was), or "" when nothing was kept (the file started in full screen). Never
+## the monitor's size, which would maximise the window.
+static func back_from_full(has_stash: bool, stash: String) -> String:
+	return stash if has_stash else ""
+
+
+## Beside Game render scaling: the size the 3D world is really drawn at for an `output` (the window's size) at the
+## viewport's `scale`, and its share of the output each way, e.g. "Draws 2560 × 1440 (67%)"; `who` names the
+## upscaler that sets it ("NVIDIA DLSS"). Godot truncates each side (DlssHost.drawn_size). "" for no output.
+static func render_size_note(output: Vector2i, scale: float, who := "") -> String:
+	if output.x <= 0 or output.y <= 0 or scale <= 0.0:
+		return ""
+	var drawn := DlssHost.drawn_size(output, scale)
+	var pct := roundi(100.0 * float(drawn.y) / float(output.y))
+	return "%s %d × %d (%d%%)" % [(who + " draws") if who != "" else "Draws", drawn.x, drawn.y, pct]
 
 
 ## The window's size when Zenith starts with no Resolution set (project.godot's).
@@ -1548,6 +1779,7 @@ static func apply_window(root: Window) -> void:
 	if not has_arg("--screenshot="):
 		_apply_window_mode()
 	apply_window_scales(root)
+	watch_window_size(root)
 
 
 ## The window's mode, size and screen from the settings.
@@ -1563,15 +1795,35 @@ static func _apply_window_mode() -> void:
 			var exclusive := str(get_value("graphics", "window_mode")) == "fullscreen"
 			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN if exclusive else DisplayServer.WINDOW_MODE_FULLSCREEN)
 		_:
-			if DisplayServer.window_get_mode() != DisplayServer.WINDOW_MODE_WINDOWED:
+			var mode_was := DisplayServer.window_get_mode()
+			var from_full := mode_was == DisplayServer.WINDOW_MODE_FULLSCREEN or mode_was == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
+			var wanted := parse_resolution(str(get_value("graphics", "resolution")))
+			var area := DisplayServer.screen_get_usable_rect(screen)
+			if not old_resolution():
+				# Back from full screen (Resolution followed the monitor's): the windowed Resolution from before, used once.
+				if from_full:
+					load_settings()
+					var has_stash := _cfg.has_section_key("meta", WINDOWED_BACK_KEY)
+					var back := back_from_full(has_stash, str(_cfg.get_value("meta", WINDOWED_BACK_KEY, "")))
+					if has_stash:
+						_cfg.erase_section_key("meta", WINDOWED_BACK_KEY)
+					wanted = parse_resolution(back)
+					set_value("graphics", "resolution", back)
+				# A size as large as the screen's room (the monitor's, or a maximised window's): maximised.
+				if wanted != Vector2i.ZERO and (wanted.x >= area.size.x or wanted.y >= area.size.y):
+					if mode_was != DisplayServer.WINDOW_MODE_MAXIMIZED:
+						if not on_screen:
+							DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+							DisplayServer.window_set_current_screen(screen)
+						DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MAXIMIZED)
+					return
+			if mode_was != DisplayServer.WINDOW_MODE_WINDOWED:
 				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 			var size := DisplayServer.window_get_size()
-			var wanted := parse_resolution(str(get_value("graphics", "resolution")))
 			if wanted != Vector2i.ZERO:
 				size = wanted
 			if size != DisplayServer.window_get_size() or not on_screen:
 				DisplayServer.window_set_size(size)
-				var area := DisplayServer.screen_get_usable_rect(screen)
 				DisplayServer.window_set_position(area.position + (area.size - size) / 2)
 
 
@@ -2017,3 +2269,22 @@ static func vehicle_brake_hold() -> bool:
 		if arg == "--vehicle-brake-hold=off":
 			return false
 	return bool(get_value("interface", "vehicle_brake_hold"))
+
+
+## CLI override for Vehicle driving mode ("steering" / "heading"), or "" if none.
+static func vehicle_driving_mode_forced() -> String:
+	for arg in OS.get_cmdline_user_args():
+		if arg == "--vehicle-driving-mode=steering":
+			return "steering"
+		if arg == "--vehicle-driving-mode=heading":
+			return "heading"
+	return ""
+
+
+## Factorio's Controls > "Vehicle driving mode" (R5): "steering" (default) or "heading".
+## `--vehicle-driving-mode=steering|heading` overrides for one run (steering restores the old behaviour).
+static func vehicle_driving_mode() -> String:
+	var forced := vehicle_driving_mode_forced()
+	if forced != "":
+		return forced
+	return "heading" if str(get_value("interface", "vehicle_driving_mode")) == "heading" else "steering"

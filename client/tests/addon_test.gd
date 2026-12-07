@@ -153,7 +153,7 @@ func _ready() -> void:
 	_write(DISK + "/refcounted/main.gd", "extends RefCounted\n")
 	_write(DISK + "/level-addon/addon.json", JSON.stringify({"id": "level-addon", "name": "Needs 1.1", "version": "1", "api": 1.1, "entry": "main.gd"}))
 	_write(DISK + "/level-addon/main.gd", "extends Node\n")
-	_write(DISK + "/later-addon/addon.json", JSON.stringify({"id": "later-addon", "name": "Needs 1.96", "version": "1", "api": 1.96, "entry": "main.gd"}))
+	_write(DISK + "/later-addon/addon.json", JSON.stringify({"id": "later-addon", "name": "Needs 1.98", "version": "1", "api": 1.98, "entry": "main.gd"}))
 	_write(DISK + "/later-addon/main.gd", "extends Node\n")
 	_write(DISK + "/level17-addon/addon.json", JSON.stringify({"id": "level17-addon", "name": "Needs 1.7", "version": "1", "api": 1.7, "entry": "main.gd"}))
 	_write(DISK + "/level17-addon/main.gd", "extends Node\n")
@@ -196,10 +196,24 @@ func _ready() -> void:
 	check(by_id.has("dup-two") and not by_id["dup-two"].has("zip") and str(by_id["dup-two"]["version"]) == "2.0", "a folder newer than the zip wins")
 	check(found.filter(func(m: Dictionary) -> bool: return m["id"] == "dup-addon").size() == 1, "and each is listed once")
 	check(AddonLoader.compare_versions("1.10.0", "1.9.2") == 1 and AddonLoader.compare_versions("2", "2.0.0") == 0, "versions compare by number")
+	# --no-addons (tools/test_profile.py's bare runs): no folder searched, the command line's, user folder's and
+	# Zenith's alike; without it the usual three. Tests' own folders still win (they set test_folders).
+	var noad_sw := preload("res://scripts/switches.gd")
+	var kept_args := noad_sw.args()
+	var kept_folders := AddonLoader.test_folders
+	AddonLoader.test_folders = []
+	noad_sw.set_test_args(PackedStringArray(["--addons=" + ProjectSettings.globalize_path(DISK), "--no-addons"]))
+	check(AddonLoader.folders().is_empty() and AddonLoader.scan().is_empty(), "--no-addons: no add-on folder searched, none found: %s" % [AddonLoader.folders()])
+	noad_sw.set_test_args(PackedStringArray(["--addons=" + ProjectSettings.globalize_path(DISK)]))
+	var usual := AddonLoader.folders()
+	var sources := usual.map(func(f: Array) -> String: return str(f[1]))
+	check(sources.has("user") and sources.has("Zenith"), "without --no-addons: the user folder and Zenith's are searched: %s" % [usual])
+	noad_sw.set_test_args(kept_args)
+	AddonLoader.test_folders = kept_folders
 	check(by_id.has("level17-addon") and by_id["level17-addon"]["ok"] and by_id.has("level18-addon") and by_id["level18-addon"]["ok"] and by_id.has("level19-addon") and by_id["level19-addon"]["ok"],
 		"1.9: add-ons asking for API 1.7, 1.8 and 1.9 all load")
-	check(by_id.has("later-addon") and not by_id["later-addon"]["ok"] and str(by_id["later-addon"]["problem"]).contains("needs a newer Zenith (add-on API 1.96; this Zenith has 1.95)"),
-		"1.9: one asking for 1.96 is refused with the newer-Zenith message: " + str(by_id.get("later-addon", {}).get("problem", "")))
+	check(by_id.has("later-addon") and not by_id["later-addon"]["ok"] and str(by_id["later-addon"]["problem"]).contains("needs a newer Zenith (add-on API 1.98; this Zenith has 1.97)"),
+		"1.9: one asking for 1.98 is refused with the newer-Zenith message: " + str(by_id.get("later-addon", {}).get("problem", "")))
 
 	area_api_author._trust(where, by_id)
 	# The add-ons the rest of the test starts, switched on as a player would (new ones are off); dup-two
@@ -248,7 +262,7 @@ func _ready() -> void:
 	check(node != null and node.started == 1 and node.api != null, "the entry script was started with its API")
 	var api = node.api if node != null else null
 	check(api != null and api.version == AddonLoader.API_VERSION and api.id == "test-addon", "the API says its version and the add-on's id")
-	check(api != null and is_equal_approx(api.level, 1.95), "and its level, 1.95")
+	check(api != null and is_equal_approx(api.level, 1.97), "and its level, 1.97")
 	if api != null:
 		# 1.94: a viewpoint announced ahead of a cut, by this add-on's id, let go with release_view.
 		var ViewAhead := preload("res://scripts/world/view_ahead.gd")
@@ -365,6 +379,30 @@ func _ready() -> void:
 	check(not spy.keys.has(KEY_W), "and W still doesn't reach Zenith's controls")
 	fake.hud.ui.debug_menu.open = false
 	check(not host.windows_open() and api.keys.pressed(_event(KEY_W), "fly"), "closed: the camera keys work again")
+	# Alt-mode toggles on plain Alt press+release while an add-on holds the camera.
+	check(not fake.hud.ui.alt_mode, "alt_mode starts off")
+	spy.keys.clear()
+	_key(KEY_ALT)
+	check(fake.hud.ui.alt_mode and not spy.keys.has(KEY_ALT), "Alt toggles Alt-mode on while add-on holds camera")
+	_key(KEY_ALT)
+	check(not fake.hud.ui.alt_mode, "Alt toggles Alt-mode back off while add-on holds camera")
+	# Chording Alt with another key does not toggle Alt-mode.
+	var alt_down := _event(KEY_ALT)
+	get_viewport().push_input(alt_down)
+	_key(KEY_K)
+	var alt_up := alt_down.duplicate() as InputEventKey
+	alt_up.pressed = false
+	get_viewport().push_input(alt_up)
+	check(not fake.hud.ui.alt_mode, "Alt+K chord does not toggle Alt-mode")
+	# Blocked while menu or debug menu is open.
+	fake.front_end.covered = true
+	_key(KEY_ALT)
+	check(not fake.hud.ui.alt_mode, "Alt does not toggle Alt-mode under menu")
+	fake.front_end.covered = false
+	fake.hud.ui.debug_menu.open = true
+	_key(KEY_ALT)
+	check(not fake.hud.ui.alt_mode, "Alt does not toggle Alt-mode while debug menu is open")
+	fake.hud.ui.debug_menu.open = false
 	fake.hud.queue_free()
 	fake.hud = null
 	fake.input.set_process(true)  # main.gd turns them on when its menu closes
@@ -385,6 +423,12 @@ func _ready() -> void:
 	rig._process(0.0)
 	check(not rig.use_view_cone(), "character focus mode disables view cone")
 	api.camera.release()
+	var prev_pitch: float = rig.pitch_degrees
+	rig.tilt(-100.0)
+	check(is_equal_approx(rig.pitch_degrees, CameraRig.min_pitch) and is_equal_approx(CameraRig.min_pitch, 2.0), "regular camera tilts down to 2°")
+	rig.tilt(200.0)
+	check(is_equal_approx(rig.pitch_degrees, CameraRig.MAX_PITCH), "regular camera tilts up to MAX_PITCH")
+	rig.pitch_degrees = prev_pitch
 	spy.keys.clear()
 	_key(KEY_W)
 	check(spy.keys.has(KEY_W), "W reaches Zenith again")
@@ -404,15 +448,72 @@ func _ready() -> void:
 	var debug_layer := CanvasLayer.new()
 	debug_layer.add_to_group(AddonHost.SHOWN_WITH_INTERFACE_HIDDEN)
 	hud_layer.add_child(debug_layer)
+	# 3D Alt-mode world overlays (AltArrows fluid arrows/icons, QualityMarks) hide with the interface.
+	const AltArrows := preload("res://scripts/world/alt_arrows.gd")
+	const QualityMarks := preload("res://scripts/world/quality_marks.gd")
+	var alt_cam := Camera3D.new()
+	fake._game.add_child(alt_cam)
+	alt_cam.position = Vector3(10, 35, 25)
+	alt_cam.look_at(Vector3(10, 0, 10))
+	alt_cam.current = true
+	var alt_w := WorldMirror.new()
+	fake._game.add_child(alt_w)
+	alt_w.protos.add_entities([[92, "chemical-plant", "assembling-machine", -1.5, -1.5, 1.5, 1.5, 0, 0, 0, 3, 3]])
+	alt_w.chunks[Vector2i(0, 0)] = ChunkView.new()
+	alt_w._add([502, 92, 10 * 256 + 128, 10 * 256 + 128, 0, {"fa": 3, "fc": [[1, 2, 8, "i", "water"]], "q": "rare"}])
+	var alt_model_gs := GDScript.new()
+	alt_model_gs.source_code = "extends Node\nvar eprops := {}\nvar belt_quality := {}\n"
+	alt_model_gs.reload()
+	var alt_model: Node = alt_model_gs.new()
+	alt_model.eprops = {92: {"x": {"fb": [[-1, -1, 0, "i"], [1, 1, 8, "o"]]}}}
+	fake._game.add_child(alt_model)
+	var alt_arrows := AltArrows.new()
+	alt_arrows.world = alt_w
+	alt_arrows.model = alt_model
+	alt_arrows.alt_mode = true
+	fake._game.add_child(alt_arrows)
+	var qm := QualityMarks.new()
+	qm.world = alt_w
+	qm.model = alt_model
+	qm.alt_mode = true
+	fake._game.add_child(qm)
+	alt_arrows._process(0.1)
+	qm._process(0.1)
+	var any_arrow_vis := func() -> bool:
+		for l in alt_arrows._layers:
+			if (l as MultiMeshInstance3D).visible:
+				return true
+		for l in alt_arrows._icon_layers.values():
+			if (l as MultiMeshInstance3D).visible:
+				return true
+		return false
+	var any_qm_vis := func() -> bool:
+		for l in qm._layers.values():
+			if (l as MultiMeshInstance3D).multimesh.visible_instance_count > 0:
+				return true
+		return false
+	check(any_arrow_vis.call() and any_qm_vis.call(), "3D Alt-mode overlays are visible when Alt-mode is on and interface is shown")
 	api.view.hide_interface(true)
+	alt_arrows._process(0.1)
+	qm._process(0.1)
 	check(not hud_layer.visible and host.interface_hidden(), "hide_interface hides the HUD's layers")
 	check(debug_layer.visible, "but not the debug menu's layer (it opens over a clean shot)")
 	check(not alert_icons.visible, "and the alert icons over entities")
+	check(not any_arrow_vis.call() and not any_qm_vis.call(), "3D Alt-mode fluid arrows/icons and quality marks hide with the interface")
 	var win: Dictionary = api.ui.window("Test window")
 	api.ui.show(win["frame"])
 	check(api.ui.is_open(win["frame"]) and not (win["frame"] as Control).visible, "an add-on's window stays out of sight while hidden")
 	api.view.hide_interface(false)
+	alt_arrows._process(0.1)
+	qm._process(0.1)
 	check(hud_layer.visible and (win["frame"] as Control).visible and alert_icons.visible, "and they all come back")
+	check(any_arrow_vis.call() and any_qm_vis.call(), "3D Alt-mode fluid arrows/icons and quality marks return with the interface")
+	alt_cam.current = false
+	alt_arrows.queue_free()
+	qm.queue_free()
+	alt_w.queue_free()
+	alt_model.queue_free()
+	alt_cam.queue_free()
 	# Its title bar drags it through Kit's drag handle alone: a second handler of its own moved the
 	# window twice as far as the mouse.
 	var bar: Control = (win["box"] as VBoxContainer).get_child(0)
@@ -512,6 +613,23 @@ func _ready() -> void:
 	api.settings.reset("speed")
 	check(int(api.settings.value("speed")) == 8 and not Settings.has_value(section, "speed") and api.settings.is_default("speed"), "reset() goes back to the default")
 	check(api.settings.add("speed", "number", 8, "Speed", {"min": 1, "max": 40}) == 8 and api.settings.list().size() == 5, "declaring again keeps one of each")
+	# --addon-settings-cache (night-perf iteration 11): a kept value follows every way a setting changes.
+	var cache_was: bool = api.settings.cache_on
+	api.settings.cache_on = true
+	check(int(api.settings.value("speed")) == 8 and api.settings._cache.has("speed"), "settings cache: a value read is kept")
+	Settings.set_value(section, "speed", 12)
+	check(int(api.settings.value("speed")) == 12, "settings cache: a change straight in the settings file is seen")
+	api.settings.set_value("speed", 30)
+	check(int(api.settings.value("speed")) == 30, "settings cache: set_value is seen")
+	Settings.hold(section, {"speed": 5})
+	check(int(api.settings.value("speed")) == 5, "settings cache: a held value is seen")
+	Settings.release(section)
+	check(int(api.settings.value("speed")) == 30, "settings cache: and its release")
+	api.settings.reset("speed")
+	check(int(api.settings.value("speed")) == 8, "settings cache: reset is seen")
+	api.settings.cache_on = false
+	check(int(api.settings.value("speed")) == 8 and api.settings.value("look") == "down", "settings cache off: the same values")
+	api.settings.cache_on = cache_was
 
 	# The Add-ons menu: the list, a page with the settings and keys.
 	var win_a := AddonsWindow.new()
@@ -602,6 +720,7 @@ func _ready() -> void:
 	await area_shaders._sunset_look(api)
 	await area_shaders._screenshot_mode(api, host, fake, hud_layer)
 	area_api_author._game_link(api, host)
+	await area_api_author._jobs(api)
 	area_weather_enemies._weather_api(api, host, fake)
 
 	# Keeping Zenith drawing while recording (API 1.1).
