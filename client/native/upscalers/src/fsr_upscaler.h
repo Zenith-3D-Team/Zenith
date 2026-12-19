@@ -16,6 +16,8 @@
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/string.hpp>
 
+#include <mutex>
+
 namespace godot {
 
 class Viewport;
@@ -25,8 +27,13 @@ class ZenithFsrUpscaler : public RefCounted {
 
 	RID upscaler; // RenderingServer's viewport upscaler.
 	RID viewport; // The viewport it is attached to.
+	uint64_t viewport_obj_id = 0;
 
+	mutable std::mutex cfg_mx_;
 	String version = "3.1"; // The FSR version asked for: "4.1" (fsr4) or "3.1" (fsr3), Upscalers.FSR_VERSION.
+	char version_cstr[8] = "3.1";
+	float render_scale = 1.0f;
+	bool has_render_scale = false;
 	float sharpness = 0.575f; // Upscaler sharpness, 0 none .. 1 most (the setting as it is saved).
 	bool driver_version = false; // --fsr-driver-version=on: let AMD's driver supply a newer FSR than vendor/amd's.
 	bool debug_checking = false; // AMD's runtime checks the inputs and reports to the log (window test).
@@ -38,6 +45,7 @@ class ZenithFsrUpscaler : public RefCounted {
 	// Godot's unwritten (-1, -1) motion vectors derived from depth and the camera first (motion_fill.h), as its own
 	// FSR 2.2 does; false (--upscaler-mv=raw) hands the velocity buffer over as it is (before alt/upscaler-fix).
 	bool fill_motion_vectors = true;
+	int ortho_depth_mode = 0; // Orthographic depth: 0 = persp (remapped via MotionFill), 1 = raw ortho depth.
 
 	void _render(Object *p_render_data);
 	void _release_state();
@@ -72,22 +80,24 @@ public:
 	bool is_attached() const { return upscaler.is_valid(); }
 
 	void set_version(const String &p_version);
-	String get_version() const { return version; }
+	String get_version() const { std::lock_guard<std::mutex> lock(cfg_mx_); return version; }
 	void set_sharpness(float p_sharpness);
-	float get_sharpness() const { return sharpness; }
-	void set_driver_version(bool p_on) { driver_version = p_on; }
-	bool get_driver_version() const { return driver_version; }
-	void set_debug_checking(bool p_on) { debug_checking = p_on; }
-	bool get_debug_checking() const { return debug_checking; }
-	void set_reactive_max(float p_v) { reactive_max = p_v < 0.0f ? 0.0f : (p_v > 1.0f ? 1.0f : p_v); }
-	void set_reactive(bool p_on) { reactive = p_on; }
-	void set_experiment(int p_e) { experiment = p_e; }
-	void set_auto_exposure(bool p_on) { auto_exposure = p_on; }
-	bool get_auto_exposure() const { return auto_exposure; }
-	void set_barrier_mode(int p_mode) { barrier_mode = p_mode; }
-	int get_barrier_mode() const { return barrier_mode; }
-	void set_fill_motion_vectors(bool p_on) { fill_motion_vectors = p_on; }
-	bool get_fill_motion_vectors() const { return fill_motion_vectors; }
+	float get_sharpness() const { std::lock_guard<std::mutex> lock(cfg_mx_); return sharpness; }
+	void set_driver_version(bool p_on) { std::lock_guard<std::mutex> lock(cfg_mx_); driver_version = p_on; }
+	bool get_driver_version() const { std::lock_guard<std::mutex> lock(cfg_mx_); return driver_version; }
+	void set_debug_checking(bool p_on) { std::lock_guard<std::mutex> lock(cfg_mx_); debug_checking = p_on; }
+	bool get_debug_checking() const { std::lock_guard<std::mutex> lock(cfg_mx_); return debug_checking; }
+	void set_reactive_max(float p_v) { std::lock_guard<std::mutex> lock(cfg_mx_); reactive_max = p_v < 0.0f ? 0.0f : (p_v > 1.0f ? 1.0f : p_v); }
+	void set_reactive(bool p_on) { std::lock_guard<std::mutex> lock(cfg_mx_); reactive = p_on; }
+	void set_experiment(int p_e) { std::lock_guard<std::mutex> lock(cfg_mx_); experiment = p_e; }
+	void set_auto_exposure(bool p_on) { std::lock_guard<std::mutex> lock(cfg_mx_); auto_exposure = p_on; }
+	bool get_auto_exposure() const { std::lock_guard<std::mutex> lock(cfg_mx_); return auto_exposure; }
+	void set_barrier_mode(int p_mode) { std::lock_guard<std::mutex> lock(cfg_mx_); barrier_mode = p_mode; }
+	int get_barrier_mode() const { std::lock_guard<std::mutex> lock(cfg_mx_); return barrier_mode; }
+	void set_fill_motion_vectors(bool p_on) { std::lock_guard<std::mutex> lock(cfg_mx_); fill_motion_vectors = p_on; }
+	bool get_fill_motion_vectors() const { std::lock_guard<std::mutex> lock(cfg_mx_); return fill_motion_vectors; }
+	void set_ortho_depth_mode(int p_mode) { std::lock_guard<std::mutex> lock(cfg_mx_); ortho_depth_mode = p_mode; }
+	int get_ortho_depth_mode() const { std::lock_guard<std::mutex> lock(cfg_mx_); return ortho_depth_mode; }
 	// The render scale the viewport draws at: sets the jitter phase count (AMD's 8 x ratio squared), read by the
 	// engine when it configures the render buffers. Call it before changing scaling_3d_scale.
 	void set_render_scale(float p_scale);

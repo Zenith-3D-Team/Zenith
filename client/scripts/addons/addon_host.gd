@@ -29,6 +29,7 @@ const WeatherState := preload("res://scripts/world/weather_state.gd")
 const PlumeStyle := preload("res://scripts/fx/plume_style.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 ## The list changed, or an add-on started or stopped (the Mods window redraws).
 signal addons_changed
@@ -93,6 +94,8 @@ var _toast_waiting := false
 var shot_note_waits := not Switches.has("--shot-note=old")
 ## Tests without a renderer (headless draws nothing): makes a screenshot's picture instead, given its size.
 var test_capture := Callable()
+## Tests only: an extra class name allowed as native_entry on this host instance.
+var _test_native_entry := ""
 ## The interface-hidden state's reason for a screenshot.
 const SHOT_REASON := "#screenshot"
 
@@ -159,18 +162,40 @@ func start(m: Dictionary) -> bool:
 		m["error"] = unpacked
 		print("addons: %s: %s" % [m["id"], m["error"]])
 		return false
-	var path := str(m["dir"]).path_join(str(m["entry"]))
-	var script = load(path)
-	if not script is Script or not (script as Script).can_instantiate():
-		m["error"] = _entry_error(m, errors_from)
-		print("addons: %s: %s" % [m["id"], m["error"]])
-		return false
-	var base := str((script as Script).get_instance_base_type())
-	if base != "Node" and not ClassDB.is_parent_class(base, "Node"):
-		m["error"] = "its entry script must extend Node"
-		print("addons: %s: %s" % [m["id"], m["error"]])
-		return false
-	var node: Node = (script as Script).new()
+	var native_entry := str(m.get("native_entry", ""))
+	var node: Node = null
+	if native_entry != "":
+		if not AddonApi.is_allowed_native_entry(native_entry) and native_entry != _test_native_entry:
+			m["error"] = "its native entry \"%s\" is not an allowed native add-on class" % native_entry
+			print("addons: %s: %s" % [m["id"], m["error"]])
+			return false
+		if not NativeLibrary.ensure() or not ClassDB.class_exists(native_entry):
+			m["error"] = "its native entry %s is not available" % native_entry
+			print("addons: %s: %s" % [m["id"], m["error"]])
+			return false
+		if not ClassDB.is_parent_class(native_entry, "Node"):
+			m["error"] = "its native entry %s must extend Node" % native_entry
+			print("addons: %s: %s" % [m["id"], m["error"]])
+			return false
+		var inst: Object = ClassDB.instantiate(native_entry)
+		if not inst is Node:
+			m["error"] = "its native entry %s failed to instantiate" % native_entry
+			print("addons: %s: %s" % [m["id"], m["error"]])
+			return false
+		node = inst as Node
+	else:
+		var path := str(m["dir"]).path_join(str(m["entry"]))
+		var script = load(path)
+		if not script is Script or not (script as Script).can_instantiate():
+			m["error"] = _entry_error(m, errors_from)
+			print("addons: %s: %s" % [m["id"], m["error"]])
+			return false
+		var base := str((script as Script).get_instance_base_type())
+		if base != "Node" and not ClassDB.is_parent_class(base, "Node"):
+			m["error"] = "its entry script must extend Node"
+			print("addons: %s: %s" % [m["id"], m["error"]])
+			return false
+		node = (script as Script).new()
 	var api := AddonApi.new()
 	api._setup(self, m)
 	m["object"] = api
@@ -184,6 +209,8 @@ func start(m: Dictionary) -> bool:
 	print("addons: %s %s started (%s)" % [m["name"], m["version"], m["dir"]])
 	if _game_on and not _tell_pending:
 		api.game_started.emit()
+	if _game_on:
+		_sync_creatures_hooks()
 	addons_changed.emit()
 	return true
 
@@ -206,6 +233,9 @@ func stop(m: Dictionary) -> void:
 	m.erase("node")
 	m.erase("object")
 	api._let_go()
+	if _game_on:
+		_sync_creatures_hooks()
+		events.refresh()
 	addons_changed.emit()
 
 
@@ -253,12 +283,15 @@ func _tell_started() -> void:
 	_apply_hidden()  # an add-on that hid the interface before the game's nodes were there
 	for m in running():
 		m["object"].game_started.emit()
+	_sync_creatures_hooks()
 
 
 ## Called before the game's nodes are freed: add-ons hear of it while they can still save.
 func game_ended() -> void:
 	if not _game_on:
 		return
+	screenshot_cancel()
+	_sync_creatures_hooks()
 	if _holder != null:
 		var api = _holder
 		release_camera(api)
@@ -320,19 +353,43 @@ func creatures_node():
 
 
 func _attach_creatures() -> void:
-	var c = creatures_node()
-	if c != null:
-		c.on_died_hook = _on_creature_died
-	var fx = game_node("fx")
-	if fx != null and fx.get("on_damaged_hook") != null:
-		fx.on_damaged_hook = _on_creature_damaged
-	var weapons = fx.get("weapons") if fx != null else null
-	if weapons is Object and is_instance_valid(weapons):
-		if weapons.get("on_stream_hook") != null:
-			weapons.on_stream_hook = _on_weapon_stream
-		if weapons.get("on_ground_hook") != null:
-			weapons.on_ground_hook = _on_weapon_ground
+	_sync_creatures_hooks()
 	_update_creatures_anim()
+
+
+func _any_creatures_listener(sig: StringName) -> bool:
+	for m in running():
+		var api = m["object"]
+		if api != null and api.creatures != null and api.creatures.has_connections(sig):
+			return true
+	return false
+
+
+static func _sync_obj_hook(obj: Object, prop: StringName, handler: Callable, want: bool) -> void:
+	if obj == null or not is_instance_valid(obj):
+		return
+	var cur: Variant = obj.get(prop)
+	if not (cur is Callable):
+		return
+	var valid := (cur as Callable).is_valid()
+	if want and not valid:
+		obj.set(prop, handler)
+	elif not want and valid:
+		obj.set(prop, Callable())
+
+
+func _sync_creatures_hooks() -> void:
+	var lazy := Switches.on("--addon-lazy-hooks")
+	_sync_obj_hook(creatures_node(), &"on_died_hook", _on_creature_died,
+		not lazy or _any_creatures_listener(&"died"))
+	var fx = game_node("fx")
+	_sync_obj_hook(fx, &"on_damaged_hook", _on_creature_damaged,
+		not lazy or _any_creatures_listener(&"damaged"))
+	var weapons = fx.get("weapons") if fx != null else null
+	_sync_obj_hook(weapons, &"on_stream_hook", _on_weapon_stream,
+		not lazy or _any_creatures_listener(&"stream_event"))
+	_sync_obj_hook(weapons, &"on_ground_hook", _on_weapon_ground,
+		not lazy or _any_creatures_listener(&"ground_fx"))
 
 
 func _detach_creatures() -> void:
@@ -360,28 +417,28 @@ func _detach_creatures() -> void:
 func _on_creature_died(info: Dictionary) -> void:
 	for m in running():
 		var api = m["object"]
-		if api != null and api.creatures != null:
+		if api != null and api.creatures != null and api.creatures.has_connections(&"died"):
 			api.creatures.died.emit(info)
 
 
 func _on_creature_damaged(info: Dictionary) -> void:
 	for m in running():
 		var api = m["object"]
-		if api != null and api.creatures != null:
+		if api != null and api.creatures != null and api.creatures.has_connections(&"damaged"):
 			api.creatures.damaged.emit(info)
 
 
 func _on_weapon_stream(info: Dictionary) -> void:
 	for m in running():
 		var api = m["object"]
-		if api != null and api.creatures != null:
+		if api != null and api.creatures != null and api.creatures.has_connections(&"stream_event"):
 			api.creatures.stream_event.emit(info)
 
 
 func _on_weapon_ground(info: Dictionary) -> void:
 	for m in running():
 		var api = m["object"]
-		if api != null and api.creatures != null:
+		if api != null and api.creatures != null and api.creatures.has_connections(&"ground_fx"):
 			api.creatures.ground_fx.emit(info)
 
 
@@ -431,8 +488,12 @@ var _welcome_mods := {}  # the last welcome's mods, name -> version
 func _connect_link() -> void:
 	Bridge.ext_received.connect(_on_ext)
 	Bridge.welcomed.connect(_on_link_welcome)
-	Bridge.connection_lost.connect(_set_link.bind(false))
+	Bridge.connection_lost.connect(_on_link_lost)
 	Bridge.cue_changed.connect(_on_cue)
+
+
+func _on_link_lost() -> void:
+	_set_link(false)
 
 
 ## (1.92) The game set a filmed scene's cue: every running add-on hears it.
@@ -637,6 +698,7 @@ func _process(delta: float) -> void:
 	_tick_toast(delta)
 	if not _game_on:
 		return
+	_sync_creatures_hooks()
 	if _holder != null:
 		var r = rig()
 		var ride = game_node("ride")
@@ -873,15 +935,28 @@ func _finish_frames() -> void:
 
 
 func _exit_tree() -> void:
+	screenshot_cancel()
 	Settings.unlisten(_on_cam_setting)
-	var had_pack_overrides := false
-	for m in running():
-		var api = m["object"]
-		if api != null and api.creatures != null and not api.creatures._pack_overrides.is_empty():
-			api.creatures._pack_overrides.clear()
-			had_pack_overrides = true
-	if had_pack_overrides:
-		_sync_creature_pack_overrides()
+	if RenderingServer.frame_pre_draw.is_connected(_hold_shot_camera):
+		RenderingServer.frame_pre_draw.disconnect(_hold_shot_camera)
+	if Bridge.ext_received.is_connected(_on_ext):
+		Bridge.ext_received.disconnect(_on_ext)
+	if Bridge.welcomed.is_connected(_on_link_welcome):
+		Bridge.welcomed.disconnect(_on_link_welcome)
+	if Bridge.connection_lost.is_connected(_on_link_lost):
+		Bridge.connection_lost.disconnect(_on_link_lost)
+	if Bridge.cue_changed.is_connected(_on_cue):
+		Bridge.cue_changed.disconnect(_on_cue)
+	var active := running()
+	var sort_desc := func(a: Dictionary, b: Dictionary) -> bool:
+		return int(a.get("start_n", 0)) > int(b.get("start_n", 0))
+	active.sort_custom(sort_desc)
+	for m: Dictionary in active:
+		stop(m)
+	var ac := load("res://scripts/addons/addon_creatures.gd") as Script
+	if ac != null:
+		ac.call(&"clear_precut_jobs")
+		ac.call(&"clear_leg_cache")
 	for t in _frame_tasks:
 		WorkerThreadPool.wait_for_task_completion(t)
 	_frame_tasks.clear()
@@ -1375,8 +1450,8 @@ func _shot_view(vp: Viewport, cam: Camera3D, size: Vector2i, msaa: int) -> Image
 	sub.positional_shadow_atlas_16_bits = vp.positional_shadow_atlas_16_bits
 	for q in 4:
 		sub.set_positional_shadow_atlas_quadrant_subdiv(q, vp.get_positional_shadow_atlas_quadrant_subdiv(q))
-	# FSR 2 is the window's anti-aliasing too: kept, at full size. Otherwise plain, at full size.
-	var fsr2 := vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2
+	# FSR 2 is the window's anti-aliasing too (and DLSS / FSR 3.1 / 4.1 in CUSTOM mode): kept at full size when >= 128x128.
+	var fsr2 := Settings.temporal_scaling_mode(vp) and size.x >= 128 and size.y >= 128
 	sub.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR2 if fsr2 else Viewport.SCALING_3D_MODE_BILINEAR
 	sub.scaling_3d_scale = 1.0
 	sub.fsr_sharpness = vp.fsr_sharpness if fsr2 else 0.0
@@ -1923,7 +1998,7 @@ func _read_again(m: Dictionary) -> void:
 	if str(fresh["id"]) != str(m["id"]):
 		fresh["ok"] = false
 		fresh["problem"] = "its addon.json now says id \"%s\": restart Zenith to load it under that id" % fresh["id"]
-	for key in ["name", "version", "api", "entry", "description", "author", "inner", "ok", "problem", "dependency_strings", "dependencies"]:
+	for key in ["name", "version", "api", "entry", "native_entry", "description", "author", "inner", "ok", "problem", "dependency_strings", "dependencies"]:
 		if fresh.has(key):
 			m[key] = fresh[key]
 	m.erase("error")

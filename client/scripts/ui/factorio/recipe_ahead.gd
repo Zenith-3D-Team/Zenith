@@ -13,7 +13,9 @@ extends Node
 ## for none, and a mod change (a new fingerprint) empties them and they are asked for again.
 ## `--recipe-cache=off`: nothing asked ahead, each page on the first hover as before.
 
+const Probing := preload("res://scripts/debug/probing.gd")
 const Switches := preload("res://scripts/switches.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 ## Pages asked for and not answered at once (ours and the player's), at most.
 const IN_FLIGHT := 2
@@ -31,6 +33,7 @@ var _queue: Array = []  # item names still to ask for
 var _dirty := false
 var _fp := ""  # the fingerprint the queue was made under
 var _recipes_msec := -1
+var _recipes_rev: Variant = null
 
 
 func _init(ui_model: Object = null) -> void:
@@ -43,15 +46,21 @@ func _ready() -> void:
 		set_process(false)
 		return
 	model.recipes_changed.connect(_on_recipes)
-	model.pedia_index_changed.connect(func() -> void: _dirty = true)
+	var on_pedia := func() -> void:
+		_recipes_rev = null
+		_dirty = true
+	model.pedia_index_changed.connect(on_pedia)
 	if not model.recipes.is_empty():
 		_on_recipes()
 
 
 func _on_recipes() -> void:
-	_dirty = true
 	if _recipes_msec < 0:
 		_recipes_msec = Time.get_ticks_msec()
+	var rev: Variant = model.get("recipes_rev")
+	if rev != null and rev == _recipes_rev:
+		return
+	_dirty = true
 
 
 ## Whether anything is still to be asked for (tests).
@@ -65,6 +74,7 @@ func _process(_delta: float) -> void:
 		return  # the disk cache for this game's mods may still be loading: don't ask for what it holds
 	if fp != _fp:
 		_fp = fp
+		_recipes_rev = null
 		_dirty = true
 	if _dirty:
 		_dirty = false
@@ -84,22 +94,9 @@ func _process(_delta: float) -> void:
 ## The products of every recipe, the hand-craftable ones' first, without the pages already held; only
 ## items once Factoriopedia's index is known (a fluid has no item page).
 func _fill() -> void:
-	var items := {}
-	for e in model.pedia_index:
-		if e is Dictionary and str(e.get("kind", "")) == "item":
-			items[str(e["name"])] = true
-	var seen := {}
-	var first: Array = []
-	var later: Array = []
-	for r in model.recipes:
-		if not (r is Dictionary):
-			continue
-		for p in r.get("products", []):
-			if not (p is Array and (p as Array).size() >= 1):
-				continue
-			var item := str(p[0])
-			if seen.has(item) or model.pedia_pages.has("item/" + item) or (not items.is_empty() and not items.has(item)):
-				continue
-			seen[item] = true
-			(first if bool(r.get("hand", true)) else later).append(item)
-	_queue = first + later
+	var t0 := Time.get_ticks_usec() if Probing.on else 0
+	_recipes_rev = model.get("recipes_rev")
+	var q: PackedStringArray = UiCore.get_instance().recipe_ahead_queue(model.recipes, model.pedia_index, model.pedia_pages)
+	_queue = Array(q)
+	if Probing.on:
+		Probing.add("ra_fill", t0)

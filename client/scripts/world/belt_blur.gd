@@ -73,7 +73,7 @@ static func sharp_frames(frames := 2) -> void:
 static func sharp_now() -> bool:
 	if _off < 0:
 		_off = 1 if Switches.has("--no-belt-smear") else 0
-	return _off == 1 or Engine.get_process_frames() < _sharp_until or Settings.taa_on() or (Settings.fsr2_active() and not Settings.belt_reactive_mask_active())
+	return _off == 1 or Engine.get_process_frames() < _sharp_until or Settings.taa_on() or (Settings.fsr2_active() and not Settings.belt_reactive_mask_enabled())
 
 
 ## Advances the belt surface scroll clock (`f3d_belt_surface_time`) by `tick_delta / 60.0` seconds

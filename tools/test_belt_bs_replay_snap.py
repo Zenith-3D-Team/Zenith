@@ -9,7 +9,7 @@ recording") and gave up on the whole file for one cut line. Now it compares the 
 recorded tick it stepped through (SnapJob), reads past the cut line and hands the `ie` events to the job
 at their own tick.
 
-    python tools/test_belt_bs_replay_snap.py        (needs Godot: $GODOT, else winget's 4.7.2)
+    python tools/test_belt_bs_replay_snap.py        (needs Godot 4.8: $GODOT, else our 4.8 build)
 """
 
 import json

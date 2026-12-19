@@ -84,11 +84,25 @@ const SunShadows := preload("res://scripts/world/sun_shadows.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const PlanetSky := preload("res://scripts/world/sky.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
+const ContactShade := preload("res://scripts/world/contact_shade.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	return _wa_native
 const WeatherState := preload("res://scripts/world/weather_state.gd")
 const REACTIVE_CLEAR_SHADER := preload("res://shaders/look_reactive_clear.gdshader")
 const Switches := preload("res://scripts/switches.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
 
+signal look_releasing
 signal look_changed(id: String)
 
 ## On a space platform, whatever the look: no air, so no haze or fog (a look's fog, lit and seen
@@ -296,8 +310,17 @@ static var _shader_light_env := not light_env_switch(Switches.args()) or Switche
 static var _env_shaders := {}  # Shader -> Shader compiled with #define SHADER_LIGHT_ENV
 var _env_sky_mat: ShaderMaterial = null
 var _env_cache := {}
+## Reset look state cleanly on live look switches and avoid per-frame env source flip-flops;
+## `--look-switch-reset=off` restores the previous behaviour.
+static var look_switch_reset := Switches.on("--look-switch-reset")
 ## The lighting environment put_light_env last drew (linear): {sky, ground, sky_mix, gain}, for the tests.
 var env_put := {}
+## The look's own sky_mix (share of the drawn sky in the lighting environment) while put_light_env holds env on the sky.
+var _look_sky_mix := 0.0
+var _sky_rebake_frames := 0
+var _sky_rebake_target: Sky = null
+var _last_night := 0.0
+var _last_space := false
 ## The environment's ambient and reflection sources as the look left them, while put_light_env holds them on the sky.
 var _env_held := {}
 ## The fog's light as the look left it, while apply() scales it by the debug menu's sliders (released with _env_held).
@@ -321,6 +344,7 @@ var ao_direct_put := 1.0
 var pbr_put := {}
 ## What SPACE_ENV replaced, while in space: property -> the value it had.
 var _space_saved := {}
+var _last_ao_ssao := -1  # cached env.ssao_enabled (0/1) for 4.8+ multi-bounce AO updates
 
 
 static func _builtins() -> void:
@@ -357,7 +381,15 @@ func _ready() -> void:
 	apply_pack_shading()
 
 
+func _process(_delta: float) -> void:
+	if _sky_rebake_frames > 0:
+		_sky_rebake_frames -= 1
+		if _sky_rebake_frames == 0:
+			_finish_sky_rebake()
+
+
 func _exit_tree() -> void:
+	_finish_sky_rebake()
 	if active == self:
 		active = null
 	if env != null:
@@ -391,10 +423,15 @@ func attach(e: Environment, s: DirectionalLight3D) -> void:
 		fill_light.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_ONLY
 		fill_light.light_cull_mask = 0xFFFFF & ~Visuals.GROUND_LAYER
 		fill_light.visible = false
+		if "shadow_contact_shadows_allow" in fill_light:
+			fill_light.set(&"shadow_contact_shadows_allow", false)
 		add_child(fill_light)
 	if _light_env_sky and e.sky != null:
 		e.sky.radiance_size = LIGHT_ENV_RADIANCE
+	_last_ao_ssao = -1
 	use(_forced if _forced != "" and looks.has(_forced) else current, true)
+	Visuals.configure_sun_contact_shadows(sun, Visuals.sscs_active() and ContactShade.enabled)
+	Visuals.configure_ao_multibounce(env)
 	for id in extras:
 		_show_extra(int(id))
 
@@ -409,6 +446,7 @@ static func register(id: String, spec: Dictionary, owner := "") -> bool:
 	if pack_target != "":
 		known_packs[pack_target.to_lower()] = true
 	looks[id] = s
+	_normals_seen.clear()
 	if not order.has(id):
 		order.append(id)
 	if active != null and id == active.current and active.env != null:
@@ -449,6 +487,7 @@ static func remove_owner(owner: String) -> void:
 	for id in order.duplicate():
 		if str(looks[id].get("owner", "")) == owner:
 			looks.erase(id)
+			_normals_seen.clear()
 			order.erase(id)
 			if active != null and id == active.current:
 				active.use("factorio")
@@ -471,6 +510,9 @@ static func load_file(path: String) -> void:
 
 ## A look written in JSON: arrays of 2 become Vector2, of 3 or 4 Color; the rest as written.
 static func from_json(v: Variant) -> Variant:
+	var n: Object = _native()
+	if n != null:
+		return n.call(&"looks_from_json", v)
 	if v is Dictionary:
 		var out := {}
 		for k in v:
@@ -519,9 +561,13 @@ func use(id: String, force := false) -> void:
 	current = id
 	if env == null:
 		return
+	if look_switch_reset:
+		look_releasing.emit()
 	_env_release()
 	_space_back()  # the old look's own values first, so it comes off cleanly; apply() puts space back
 	_restore()
+	if look_switch_reset:
+		_env_cache.clear()
 	var L: Dictionary = looks[id]
 	_put_on(L)
 	for p in L.get("passes", []):
@@ -531,6 +577,9 @@ func use(id: String, force := false) -> void:
 			_key_params(node, L)
 	if not L.get("factorio_lut", false):
 		_luts.clear(env)
+	if look_switch_reset:
+		_sync_look_state(L)
+		_trigger_sky_rebake()
 	sync_pre_aa()
 	look_changed.emit(id)
 
@@ -539,6 +588,8 @@ func use(id: String, force := false) -> void:
 ## is kept for _take_off.
 func _put_on(L: Dictionary) -> void:
 	_env_release()
+	if look_switch_reset and (not _set_env.is_empty() or not _set_sun.is_empty()):
+		_take_off()
 	env.tonemap_mode = int(L.get("tonemap", Environment.TONE_MAPPER_LINEAR))
 	env.tonemap_exposure = float(L.get("exposure", 1.0))
 	env.tonemap_white = float(L.get("white", 1.0))
@@ -550,11 +601,19 @@ func _put_on(L: Dictionary) -> void:
 	ao_direct_put = clampf(float(L.get("ao_direct", 1.0)), 0.0, 1.0)
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ao_direct", ao_direct_put)
 	var e: Dictionary = L.get("environment", {})
+	# --ssao=on|off wins over a look's own ssao_enabled (and --ssao=off its ssil_enabled);
+	# --look-takeover=old: the look decides, as before 0.3.3
+	var ssao_cmd := Settings.ssao_arg(Switches.args()) if Switches.value("--look-takeover") != "old" else ""
 	for key in e:
 		if not str(key) in env:
 			continue
 		_base_env[key] = env.get(key)
-		env.set(key, e[key])
+		var v: Variant = e[key]
+		if ssao_cmd != "" and str(key) == "ssao_enabled":
+			v = ssao_cmd == "on"
+		elif ssao_cmd == "off" and str(key) == "ssil_enabled":
+			v = false
+		env.set(key, v)
 		_set_env.append(key)
 	var s: Dictionary = L.get("sun", {})
 	for key in s:
@@ -568,6 +627,9 @@ func _put_on(L: Dictionary) -> void:
 	_key_values(L)
 	_apply_limiter(L)
 	_apply_taa(L)
+	Visuals.configure_sun_contact_shadows(sun, Visuals.sscs_active() and ContactShade.enabled)
+	Visuals.configure_ao_multibounce(env)
+	_last_ao_ssao = 1 if env.ssao_enabled else 0
 
 
 ## Notes what at_twilight and at_dawn move, and from what: the look's own value (now on the
@@ -620,6 +682,9 @@ func _key_params(node: MeshInstance3D, L: Dictionary) -> void:
 
 
 static func _blended(row: Array, t: float, morning: bool) -> Variant:
+	var n: Object = _native()
+	if n != null:
+		return n.call(&"blend_look_row", row, t, morning)
 	var target = row[2] if morning and row[2] != null else row[1]
 	# A dawn-only key has nothing to go to at dusk.
 	return row[0] if target == null else lerp(row[0], target, t)
@@ -633,7 +698,15 @@ func _blend_keyed(L: Dictionary, t: float, morning: bool) -> void:
 	_tw_last = t
 	_tw_morning = morning
 	for key in _tw_env:
-		env.set(key, _blended(_tw_env[key], t, morning))
+		var blended_val: Variant = _blended(_tw_env[key], t, morning)
+		if look_switch_reset and _env_held.has(key):
+			_env_held[key] = blended_val
+		else:
+			env.set(key, blended_val)
+	if look_switch_reset and (_tw_env.has("ambient_light_source") or _tw_env.has("ambient_light_sky_contribution")):
+		var src: Variant = _env_held.get("ambient_light_source", env.ambient_light_source)
+		var contrib: Variant = _env_held.get("ambient_light_sky_contribution", env.ambient_light_sky_contribution)
+		_look_sky_mix = float(contrib) if src == Environment.AMBIENT_SOURCE_SKY else 0.0
 	for key in _tw_sun:
 		sun.set(key, _blended(_tw_sun[key], t, morning))
 	for node: MeshInstance3D in _tw_params:
@@ -660,7 +733,8 @@ func _apply_limiter(L: Dictionary) -> void:
 func _apply_taa(L: Dictionary) -> void:
 	Settings.look_taa = bool(L.get("taa", false))
 	# TAA on the viewport, and SMAA out while it is on (Settings.follow_taa).
-	Settings.follow_taa(get_viewport())
+	if is_inside_tree():
+		Settings.follow_taa(get_viewport())
 
 
 ## How much of a sunset the look in use has, for its light and for its sky (sky.gd).
@@ -726,18 +800,24 @@ func _take_off() -> void:
 	_env_release()
 	for key in _set_env:
 		env.set(key, _base_env[key])
-	for key in _set_sun:
-		sun.set(key, _base_sun[key])
+	if sun != null:
+		for key in _set_sun:
+			sun.set(key, _base_sun[key])
 	if shadows != null:
 		shadows.set_look(0.0)
 	_set_env.clear()
 	_set_sun.clear()
+	_base_env.clear()
+	_base_sun.clear()
 
 
 func _restore() -> void:
 	_take_off()
 	for n in _pass_nodes:
-		n.queue_free()
+		if is_instance_valid(n):
+			if look_switch_reset and n.get_parent() == self:
+				remove_child(n)
+			n.queue_free()
 	_pass_nodes.clear()
 	_tw_params.clear()
 
@@ -947,6 +1027,9 @@ static func apply_pack_shading() -> void:
 ## Before Settings writes what a look may also set (ambient occlusion, brightness...): the look's
 ## own values come off, so what Settings writes is what comes back when the look goes. `settle` after.
 func lift() -> void:
+	if look_switch_reset:
+		_env_cache.clear()
+		look_releasing.emit()
 	if env != null:
 		_env_release()
 		_space_back()
@@ -958,12 +1041,69 @@ func settle(id: String) -> void:
 	apply_pack_shading()
 	if env == null:
 		return
+	if look_switch_reset:
+		_env_cache.clear()
 	var want := id if looks.has(id) else "factorio"
 	if _forced == "" and want != current:
 		use(want)
 	else:
-		_put_on(looks.get(current, {}))
+		var L: Dictionary = looks.get(current, {})
+		_put_on(L)
+		if look_switch_reset:
+			_sync_look_state(L)
+			_trigger_sky_rebake()
 	_luts.reapply(env)
+
+
+func _trigger_sky_rebake() -> void:
+	if not look_switch_reset or env == null or env.sky == null:
+		return
+	if _sky_rebake_target != null and _sky_rebake_target != env.sky:
+		_sky_rebake_target.process_mode = Sky.PROCESS_MODE_INCREMENTAL
+	_sky_rebake_target = env.sky
+	_sky_rebake_frames = 2
+	env.sky.process_mode = Sky.PROCESS_MODE_QUALITY
+
+
+func _finish_sky_rebake() -> void:
+	if _sky_rebake_target != null:
+		_sky_rebake_target.process_mode = Sky.PROCESS_MODE_INCREMENTAL
+		_sky_rebake_target = null
+	elif env != null and env.sky != null:
+		env.sky.process_mode = Sky.PROCESS_MODE_INCREMENTAL
+	_sky_rebake_frames = 0
+
+
+func _sync_look_state(L: Dictionary) -> void:
+	if env == null:
+		return
+	if sun != null and L.has("sun_angle"):
+		var a: Vector2 = L["sun_angle"]
+		sun.rotation_degrees = Vector3(a.x, a.y, 0.0)
+	var rough_min := float(L.get("roughness_min", 0.0))
+	RenderingServer.global_shader_parameter_set(&"f3d_look_roughness_min", rough_min)
+	RenderingServer.global_shader_parameter_set(&"f3d_look_roughness_min_pbr", rough_min if _pbr_rough_floor else 0.0)
+	rough_put = Vector2(rough_min, rough_min if _pbr_rough_floor else 0.0)
+	if sun != null and _sun_specular_arg >= 0.0:
+		sun.light_specular = _sun_specular_arg
+	RenderingServer.global_shader_parameter_set(&"f3d_look_texture_metal", texture_metal(L))
+	RenderingServer.global_shader_parameter_set(&"f3d_look_pbr_metal", pbr_metal(L))
+	light_now = texture_light(L)
+	RenderingServer.global_shader_parameter_set(&"f3d_look_texture_light", light_now)
+	if not light_tune.is_empty():
+		var game_ambient := env.ambient_light_energy
+		var game_sun := sun.light_energy if sun != null else 1.0
+		apply_light_tune(env, sun)
+		scene_now = Vector2(pbr_fill_scene(game_ambient, env.ambient_light_energy), pbr_fill_scene(game_sun, sun.light_energy if sun != null else 1.0))
+		_pbr_fill_scene = scene_now.x if _pbr_scene_on else 1.0
+	else:
+		scene_now = Vector2.ONE
+		_pbr_fill_scene = 1.0
+	_put_pbr_scene(L)
+	fill_put = model_fill(L, _last_night) * _pbr_fill_scene
+	RenderingServer.global_shader_parameter_set(&"f3d_look_model_fill", fill_put)
+	_put_fill_light(L, _last_night, _last_space)
+	put_light_env(_last_space)
 
 
 func _focus_distance() -> float:
@@ -986,9 +1126,15 @@ func _focus_distance() -> float:
 func apply(daytime: float, night: float, planet: String, space: bool, state := {}) -> void:
 	if env == null:
 		return
+	_last_night = night
+	_last_space = space
 	var L: Dictionary = looks.get(current, {})
 	sun_state = state
-	_env_release()
+	var keep_light_env := look_switch_reset and _light_env_sky and env.sky != null and env.sky.sky_material is ShaderMaterial
+	if keep_light_env:
+		_release_frame_held()
+	else:
+		_env_release()
 	var low := float(state.get("twilight", 0.0))
 	sun.light_energy *= float(L.get("sun_energy", 1.0))
 	var amb_k := float(L.get("ambient_energy", 1.0))
@@ -1002,6 +1148,10 @@ func apply(daytime: float, night: float, planet: String, space: bool, state := {
 	_space_env(space)
 	if not space and WeatherState.active:
 		_apply_weather_env(WeatherState.state)
+	var ssao_flag := 1 if env.ssao_enabled else 0
+	if ssao_flag != _last_ao_ssao:
+		_last_ao_ssao = ssao_flag
+		Visuals.configure_ao_multibounce(env)
 	if night_vision > 0.0:
 		# Factorio's night vision lifts the night (a brighter, greener ambient); its colour lookup is the LUT's.
 		env.ambient_light_energy += (NIGHT_VISION_AMBIENT_OLD if night_vision_old else NIGHT_VISION_AMBIENT) * night_vision
@@ -1071,13 +1221,17 @@ func _put_fill_light(L: Dictionary, night: float, space := false) -> void:
 	var base := float(L.get("fill_light", 0.0)) if _fill_light_arg < 0.0 else _fill_light_arg
 	fill_light_put = 0.0 if space else maxf(base, 0.0) * (1.0 - clampf(night, 0.0, 1.0)) * scene_now.y
 	fill_light.visible = fill_light_put > 0.0
+	fill_light.light_energy = fill_light_put
 	if not fill_light.visible:
 		return
-	fill_light.light_energy = fill_light_put
-	fill_light.light_color = sun.light_color
+	fill_light.light_color = sun.light_color if sun != null else Color.WHITE
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	var yaw := cam.global_rotation.y if cam != null else 0.0
-	fill_light.global_rotation = Vector3(deg_to_rad(-FILL_PITCH), yaw + deg_to_rad(FILL_YAW), 0.0)
+	var fill_rot := Vector3(deg_to_rad(-FILL_PITCH), yaw + deg_to_rad(FILL_YAW), 0.0)
+	if fill_light.is_inside_tree():
+		fill_light.global_rotation = fill_rot
+	else:
+		fill_light.rotation = fill_rot
 
 
 ## --fill-light=off (or 0): no fill light under any look; a number: that energy under every look; absent: the look's.
@@ -1117,6 +1271,7 @@ static func shader_for(base: Shader) -> Shader:
 	var idx := base.code.find("#include ")
 	s.code = (base.code.substr(0, idx) + "#define SHADER_LIGHT_ENV\n" + base.code.substr(idx)) if idx >= 0 else ("#define SHADER_LIGHT_ENV\n" + base.code)
 	_env_shaders[base] = s
+	OpaqueFade.note_variant(s, base, &"env")
 	return s
 
 
@@ -1160,6 +1315,7 @@ static func timed_shader(base: Shader) -> Shader:
 	var idx := base.code.find("#include ")
 	s.code = (base.code.substr(0, idx) + TIMED_DEFINE + base.code.substr(idx)) if idx >= 0 else (TIMED_DEFINE + base.code)
 	_timed_shaders[base] = s
+	OpaqueFade.note_variant(s, base, &"timed")
 	return s
 
 
@@ -1207,6 +1363,13 @@ static func _adopt_ahead() -> void:
 	_ahead_made = {}
 
 
+static func _is_alpha_clip_leaf(base: Shader) -> bool:
+	if base == null:
+		return false
+	var code := base.code
+	return code.contains("#define BLEND_ALPHA") or code.contains("#define ALPHA_CLIP") or code.contains("#define LEAF_CUT")
+
+
 ## On a worker: each variant's Shader with its code, and its uniform list asked for (so the render
 ## thread has compiled it before a material on the main thread asks).
 static func _make_timed(bases: Array[Shader], codes: PackedStringArray, out: Dictionary) -> void:
@@ -1215,6 +1378,21 @@ static func _make_timed(bases: Array[Shader], codes: PackedStringArray, out: Dic
 		s.code = codes[i]
 		s.get_shader_uniform_list()
 		out[bases[i]] = s
+	# The models' materials have the opaque variants now (opaque_fade.gd), and timed_shader() is asked for
+	# those: made here too, with their timed variants, so the first idle creature's make doesn't wait on them.
+	OpaqueFade.make_all()
+	for base: Shader in bases:
+		if _is_alpha_clip_leaf(base):
+			continue
+		var o := OpaqueFade.opaque(base)
+		if o == base:
+			continue
+		var idx := o.code.find("#include ")
+		var t := Shader.new()
+		t.code = (o.code.substr(0, idx) + TIMED_DEFINE + o.code.substr(idx)) if idx >= 0 else (TIMED_DEFINE + o.code)
+		t.get_shader_uniform_list()
+		out[o] = t
+		OpaqueFade.note_variant(t, o, &"timed")
 
 
 ## --static-mv=old: the factorio_material shaders themselves given F3D_SHADER_TIME, in place, before
@@ -1271,17 +1449,21 @@ func put_light_env(space := false) -> void:
 	var L: Dictionary = looks.get(current, {})
 	# What the look asked for, before it is held on the sky: its share of the drawn sky.
 	# (From the held values when there are some: a second put in a frame, night vision's, sees the forced ones.)
-	var src = _env_held.get("ambient_light_source", env.ambient_light_source)
-	var contrib = _env_held.get("ambient_light_sky_contribution", env.ambient_light_sky_contribution)
-	var sky_mix := float(contrib) if src == Environment.AMBIENT_SOURCE_SKY else 0.0
+	var src: Variant = _env_held.get("ambient_light_source", env.ambient_light_source)
+	var contrib: Variant = _env_held.get("ambient_light_sky_contribution", env.ambient_light_sky_contribution)
+	_look_sky_mix = float(contrib) if src == Environment.AMBIENT_SOURCE_SKY else 0.0
+	var sky_mix := _look_sky_mix
 	if _env_held.is_empty():
 		_env_held = {"ambient_light_source": env.ambient_light_source, "ambient_light_sky_contribution": env.ambient_light_sky_contribution,
 			"reflected_light_source": env.reflected_light_source}
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_sky_contribution = 1.0
-	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
-	var to_sun := (sun.global_transform.basis.z if sun.is_inside_tree() else sun.basis.z).normalized()
-	var sun_lin := sun.light_color.srgb_to_linear() * (sun.light_energy if sun.visible else 0.0)
+	if env.ambient_light_source != Environment.AMBIENT_SOURCE_SKY:
+		env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	if not is_equal_approx(env.ambient_light_sky_contribution, 1.0):
+		env.ambient_light_sky_contribution = 1.0
+	if env.reflected_light_source != Environment.REFLECTION_SOURCE_SKY:
+		env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	var to_sun := (sun.global_transform.basis.z if sun.is_inside_tree() else sun.basis.z).normalized() if sun != null else Vector3.UP
+	var sun_lin := sun.light_color.srgb_to_linear() * (sun.light_energy if sun.visible else 0.0) if sun != null else Color.BLACK
 	var ks := float(light_env_tune.get("sky", 1.0))
 	var kg := float(light_env_tune.get("ground", 1.0))
 	var halves := env_halves(env.ambient_light_color, env.ambient_light_energy, sun_lin, to_sun, L)
@@ -1305,6 +1487,10 @@ func put_light_env(space := false) -> void:
 ## The lighting environment's two halves, linear: [the upper (the ambient, `amb_color` in sRGB times `amb_energy`),
 ## the lower (look `L`'s ground albedo times the sun `sun_lin` on flat ground plus that ambient)].
 static func env_halves(amb_color: Color, amb_energy: float, sun_lin: Color, to_sun: Vector3, L: Dictionary) -> Array:
+	var n: Object = _native()
+	if n != null:
+		var res: Array = n.call(&"env_halves", amb_color, amb_energy, sun_lin, to_sun, L)
+		return res
 	var amb := amb_color.srgb_to_linear() * amb_energy
 	var on_ground := sun_lin * maxf(to_sun.y, 0.0)
 	var g: Color = L["env_ground"] if L.get("env_ground") is Color else LIGHT_ENV_GROUND
@@ -1421,7 +1607,7 @@ static func preview_light_switch(args: PackedStringArray) -> bool:
 
 ## The ambient and reflection sources back as the look left them (put_light_env holds them on the sky each frame), so
 ## what a look or Settings saves and blends is its own.
-func _env_release() -> void:
+func _release_frame_held() -> void:
 	if env == null:
 		return
 	for key in _scene_held:
@@ -1434,11 +1620,18 @@ func _env_release() -> void:
 		else:
 			env.set(key, _weather_held[key])
 	_weather_held.clear()
+
+
+func _env_release() -> void:
+	if env == null:
+		return
+	_release_frame_held()
 	if _env_held.is_empty():
 		return
 	for key in _env_held:
 		env.set(key, _env_held[key])
 	_env_held.clear()
+	_look_sky_mix = 0.0
 
 
 func _apply_weather_env(wx: Dictionary) -> void:
@@ -1536,7 +1729,11 @@ static func apply_light_tune(e: Environment, s: DirectionalLight3D) -> void:
 func _space_env(space: bool) -> void:
 	if space:
 		for key in SPACE_ENV:
-			if env.get(key) != SPACE_ENV[key]:
+			if look_switch_reset and _env_held.has(key):
+				if _env_held[key] != SPACE_ENV[key]:
+					_space_saved[key] = _env_held[key]
+					_env_held[key] = SPACE_ENV[key]
+			elif env.get(key) != SPACE_ENV[key]:
 				_space_saved[key] = env.get(key)
 				env.set(key, SPACE_ENV[key])
 	elif not _space_saved.is_empty():
@@ -1545,7 +1742,10 @@ func _space_env(space: bool) -> void:
 
 func _space_back() -> void:
 	for key in _space_saved:
-		env.set(key, _space_saved[key])
+		if look_switch_reset and _env_held.has(key):
+			_env_held[key] = _space_saved[key]
+		else:
+			env.set(key, _space_saved[key])
 	_space_saved.clear()
 
 
@@ -1557,6 +1757,7 @@ static func add_pass(spec: Dictionary, owner := "") -> int:
 	var id := _next_pass
 	_next_pass += 1
 	extras[id] = {"spec": spec.duplicate(), "owner": owner}
+	_normals_seen.clear()
 	if active != null and active.env != null:
 		active._show_extra(id)
 	return id
@@ -1564,8 +1765,13 @@ static func add_pass(spec: Dictionary, owner := "") -> int:
 
 static func remove_pass(id: int) -> void:
 	extras.erase(id)
+	_normals_seen.clear()
 	if active != null and active._extra_nodes.has(id):
-		(active._extra_nodes[id] as Node).queue_free()
+		var extra_n: Node = active._extra_nodes[id] as Node
+		if is_instance_valid(extra_n):
+			if look_switch_reset and extra_n.get_parent() == active:
+				active.remove_child(extra_n)
+			extra_n.queue_free()
 		active._extra_nodes.erase(id)
 		active.sync_pre_aa()
 
@@ -1598,13 +1804,13 @@ func _show_extra(id: int) -> void:
 
 
 static func _fsr2_flag(vp: Viewport) -> float:
-	if vp != null and Settings.fsr2_fixes_enabled() and vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2:
+	if vp != null and Settings.fsr2_fixes_enabled() and Settings.temporal_scaling_mode(vp):
 		return 1.0
 	return 0.0
 
 
 func _sync_reactive_clear(vp: Viewport) -> void:
-	var need := _fsr2_flag(vp) > 0.5 and (not _pass_nodes.is_empty() or not _extra_nodes.is_empty())
+	var need := _fsr2_flag(vp) > 0.5 and not Settings.dlss_drawing(vp) and (not _pass_nodes.is_empty() or not _extra_nodes.is_empty())
 	if need and _reactive_clear == null:
 		var m := ShaderMaterial.new()
 		m.shader = REACTIVE_CLEAR_SHADER
@@ -1624,16 +1830,67 @@ func _sync_reactive_clear(vp: Viewport) -> void:
 		_reactive_clear.visible = need
 
 
+static func _pre_aa_mode() -> String:
+	var mode := Switches.value("--look-pre-aa", "").to_lower()
+	if mode == "" and Switches.has("--look-pre-aa"):
+		return "on"
+	if mode in ["auto", "on", "off", "old"]:
+		return mode
+	return "auto"
+
+
+static func _apply_pre_aa(m: ShaderMaterial, vp: Viewport) -> void:
+	var mode := _pre_aa_mode()
+	var amt := Settings.look_pre_aa_for(vp)
+	var old_flag := 0.0
+	match mode:
+		"off":
+			amt = 0.0
+		"old":
+			old_flag = 1.0
+		"on":
+			amt = 1.0
+			old_flag = 1.0
+	m.set_shader_parameter("look_pre_aa", amt)
+	m.set_shader_parameter("look_fsr2", _fsr2_flag(vp))
+	m.set_shader_parameter("look_pre_aa_old", old_flag)
+
+
 func sync_pre_aa(vp: Viewport = null) -> void:
 	var v := vp if vp != null else (get_viewport() if is_inside_tree() else null)
-	var amt := Settings.look_pre_aa_for(v)
-	var fsr2 := _fsr2_flag(v)
 	for n: MeshInstance3D in _pass_nodes + _extra_nodes.values():
 		var m := n.material_override as ShaderMaterial
 		if m != null:
-			m.set_shader_parameter("look_pre_aa", amt)
-			m.set_shader_parameter("look_fsr2", fsr2)
+			_apply_pre_aa(m, v)
 	_sync_reactive_clear(v)
+
+
+## Whether look `id`'s passes, or the passes over every look (extras), read the scene's normals (a
+## normal-roughness texture, or look_pass.gdshaderinc's LOOK_PASS_NORMALS): Godot's depth pre-pass writes them
+## (settings.gd depth_prepass_wanted).
+static func passes_read_normals(id: String) -> bool:
+	if _normals_seen.has(id):
+		return bool(_normals_seen[id])
+	var out := _scan_passes_normals(id)
+	_normals_seen[id] = out
+	return out
+
+
+## passes_read_normals() kept per look id, emptied when a look or a pass over every look is added or removed.
+static var _normals_seen := {}
+
+
+static func _scan_passes_normals(id: String) -> bool:
+	var specs: Array = (looks.get(id, {}) as Dictionary).get("passes", []).duplicate()
+	for e in extras.values():
+		specs.append((e as Dictionary).get("spec", {}))
+	for spec in specs:
+		if not (spec is Dictionary):
+			continue
+		var shader := _shader_of(spec)
+		if shader != null and (shader.code.contains("hint_normal_roughness_texture") or shader.code.contains("LOOK_PASS_NORMALS")):
+			return true
+	return false
 
 
 static func _shader_of(spec: Dictionary) -> Shader:
@@ -1662,9 +1919,7 @@ func _make_pass(spec: Dictionary, owner: String, base := 0) -> MeshInstance3D:
 	for k in params:
 		m.set_shader_parameter(k, params[k])
 	if is_inside_tree():
-		var vp := get_viewport()
-		m.set_shader_parameter("look_pre_aa", Settings.look_pre_aa_for(vp))
-		m.set_shader_parameter("look_fsr2", _fsr2_flag(vp))
+		_apply_pre_aa(m, get_viewport())
 	var quad := QuadMesh.new()
 	quad.size = Vector2(2.0, 2.0)
 	var mi := MeshInstance3D.new()

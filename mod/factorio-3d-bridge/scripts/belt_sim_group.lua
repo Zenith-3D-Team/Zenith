@@ -103,13 +103,21 @@ end
 -- Lane `key`'s kind, speed and ends from the game (belt, its line i).
 local function read_ends(g, belt, unit, i, line)
   local key = unit * LANE_KEYS + i
-  local kind = H.kind_of(belt, i)
-  local len = line.line_length
-  local p0 = line.get_line_item_position(0)
-  local p1 = line.get_line_item_position(len)
   local step = floor(belt.prototype.belt_speed * 256 + 0.5)
-  g.ln[key] = { kind, step, fixed(p0.x), fixed(p0.y), fixed(p1.x), fixed(p1.y), H.next_of(belt, unit, i, kind),
-    fixed(len) }
+  local kind, len, p0x, p0y, p1x, p1y
+  if O.geom_cache and H.geom_of then
+    local gm = H.geom_of(belt, unit, i, line)
+    local bp = belt.position
+    kind, len = gm.kind, gm.len
+    p0x, p0y, p1x, p1y = fixed(bp.x + gm.dx0), fixed(bp.y + gm.dy0), fixed(bp.x + gm.dx1), fixed(bp.y + gm.dy1)
+  else
+    kind = H.kind_of(belt, i)
+    len = line.line_length
+    local p0 = line.get_line_item_position(0)
+    local p1 = line.get_line_item_position(len)
+    p0x, p0y, p1x, p1y = fixed(p0.x), fixed(p0.y), fixed(p1.x), fixed(p1.y)
+  end
+  g.ln[key] = { kind, step, p0x, p0y, p1x, p1y, H.next_of(belt, unit, i, kind), fixed(len) }
   g.ed[key] = true
 end
 

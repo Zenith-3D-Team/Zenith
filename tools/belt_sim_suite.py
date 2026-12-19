@@ -43,6 +43,62 @@ import test_profile  # noqa: E402
 
 ALL_ASPECTS = ("accuracy", "vacuums", "unison", "motion", "load")
 VALID_ASPECTS = ALL_ASPECTS + ("walk",)
+VALID_ENGINES = ("v1", "v2")
+V2_HELLO_EXTRA = {"sxp": 1, "sp": 1, "ef": 1, "ie": 1, "ho": 1, "lg": 1, "ss": 1}
+
+
+def engine_args(engine: str, extra_args: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """Return replay/client arguments ensuring `--belt-engine=<engine>` is explicitly set unless overridden."""
+    if engine not in VALID_ENGINES:
+        raise SystemExit(f"Unknown belt engine {engine!r}; valid: {VALID_ENGINES}")
+    args = list(extra_args)
+    if not any(arg.startswith("--belt-engine=") for arg in args):
+        args.append(f"--belt-engine={engine}")
+    return args
+
+
+def engine_hello_extra(engine: str) -> dict[str, int] | None:
+    """Return extra hello capability flags needed by stand-in captures for `--engine`."""
+    if engine not in VALID_ENGINES:
+        raise SystemExit(f"Unknown belt engine {engine!r}; valid: {VALID_ENGINES}")
+    return dict(V2_HELLO_EXTRA) if engine == "v2" else None
+
+
+def parse_v2_metrics(spot_dir: pathlib.Path, stream_path: pathlib.Path | None = None, prefix: str = "") -> dict:
+    """Extract Belt v2 telemetry from captured stream fields (`ef`/`sx`/`sh`/`ie`/`sp`) and `[belt-v2]` log lines."""
+    wire_counts: dict[str, int] = collections.Counter()
+    if stream_path is not None and stream_path.exists():
+        with stream_path.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    msg = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                t = msg.get("t")
+                if t == "ie":
+                    wire_counts["ie"] += 1
+                elif t == "bs":
+                    for fld in ("ef", "sx", "sh", "sp", "lg", "ss"):
+                        if msg.get(fld):
+                            wire_counts[fld] += 1
+    log_lines: list[str] = []
+    fnames = ("client.out", f"{prefix}replay.out", f"{prefix}load_replay.out")
+    if prefix:
+        fnames += ("replay.out", "load_replay.out")
+    seen_files: set[str] = set()
+    for fname in fnames:
+        if fname in seen_files:
+            continue
+        seen_files.add(fname)
+        lp = spot_dir / fname
+        if lp.exists():
+            for ln in lp.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "[belt-v2]" in ln:
+                    log_lines.append(ln.strip())
+    return {"wire_msgs": dict(sorted(wire_counts.items())), "log_lines": log_lines[-10:]}
 
 DISCOVER_LUA = r'''/sc
 local s = game.surfaces["nauvis"]
@@ -579,7 +635,8 @@ def _verify_stream_focus(stream: pathlib.Path, at: tuple[float, float], spot_id:
 
 
 def _capture_load_standin(wt: pathlib.Path, ports: tuple[int, int, int], spot: dict, out_dir: pathlib.Path,
-                          load_seconds: float, cap: int, near: int, sample: str = "6@1") -> tuple[pathlib.Path, pathlib.Path]:
+                          load_seconds: float, cap: int, near: int, sample: str = "6@1",
+                          hello_extra: dict[str, int] | None = None) -> tuple[pathlib.Path, pathlib.Path]:
     """Reset mod belt state, record `sample` from tick 0 while stand-in connects cleanly (`ld=1` -> `ld=0`)."""
     stream = out_dir / "load_stream.jsonl"
     truth = out_dir / "load_truth.json"
@@ -608,6 +665,8 @@ def _capture_load_standin(wt: pathlib.Path, ports: tuple[int, int, int], spot: d
         f"--teleport={at[0]},{at[1]}", "--warmup", str(max(4.0, load_seconds - 1.0)), "--seconds", "1",
         "--cap", str(cap), "--near", str(near),
     ]
+    if hello_extra:
+        bench_cmd += ["--hello-extra", json.dumps(hello_extra, separators=(",", ":"))]
     br = subprocess.run(bench_cmd, capture_output=True, text=True)
     rec_out, _ = rec_proc.communicate(timeout=180)
     (out_dir / "load_capture.out").write_text((br.stdout or "") + (br.stderr or "") + "\n---REC---\n" + (rec_out or ""))
@@ -618,7 +677,8 @@ def _capture_load_standin(wt: pathlib.Path, ports: tuple[int, int, int], spot: d
 
 
 def _capture_steady_standin(wt: pathlib.Path, ports: tuple[int, int, int], spot: dict, out_dir: pathlib.Path,
-                            seconds: float, settle: float, cap: int, near: int, sample: str = "6@1") -> tuple[pathlib.Path, pathlib.Path]:
+                            seconds: float, settle: float, cap: int, near: int, sample: str = "6@1",
+                            hello_extra: dict[str, int] | None = None) -> tuple[pathlib.Path, pathlib.Path]:
     """Capture steady-state stand-in `stream.jsonl` and `truth.json` against the shared running server."""
     stream = out_dir / "stream.jsonl"
     truth = out_dir / "truth.json"
@@ -635,6 +695,8 @@ def _capture_steady_standin(wt: pathlib.Path, ports: tuple[int, int, int], spot:
         f"--teleport={at[0]},{at[1]}", "--warmup", "100000", "--seconds", "1",
         "--cap", str(cap), "--near", str(near),
     ]
+    if hello_extra:
+        bench_cmd += ["--hello-extra", json.dumps(hello_extra, separators=(",", ":"))]
     client = subprocess.Popen(bench_cmd, cwd=str(wt), stdout=open(out_dir / "client.out", "w"), stderr=subprocess.STDOUT)
     try:
         t0 = time.time()
@@ -680,16 +742,18 @@ def _capture_steady_standin(wt: pathlib.Path, ports: tuple[int, int, int], spot:
 
 
 def evaluate_spot(godot: str, wt: pathlib.Path, spot: dict, spot_dir: pathlib.Path, aspects: tuple[str, ...],
-                  replay_args: list[str], prefix: str = "", every_tick: bool = False) -> dict:
-    """Replay saved capture(s) for a spot and score requested aspects."""
+                  replay_args: list[str], prefix: str = "", every_tick: bool = False,
+                  engine: str = "v1") -> dict:
+    """Replay saved capture(s) for a spot and score requested aspects under `engine` (v1|v2)."""
     at = tuple(spot["at"])
-    out: dict = {"id": spot["id"], "at": spot["at"], "aspects": {}}
+    eff_args = engine_args(engine, replay_args)
+    out: dict = {"id": spot["id"], "at": spot["at"], "engine": engine, "aspects": {}}
     steady_aspects = [a for a in aspects if a in ("accuracy", "vacuums", "unison", "motion")]
     stream = spot_dir / "stream.jsonl"
     truth_p = spot_dir / "truth.json"
     if steady_aspects and stream.exists() and truth_p.exists():
         truth = json.loads(truth_p.read_text(encoding="utf-8"))
-        draw_p, views, drawn = _replay_spot(godot, wt, stream, truth_p, spot_dir, prefix, replay_args, every_tick=every_tick)
+        draw_p, views, drawn = _replay_spot(godot, wt, stream, truth_p, spot_dir, prefix, eff_args, every_tick=every_tick)
         apply_p = pathlib.Path(str(draw_p) + ".apply.jsonl")
         if "accuracy" in steady_aspects:
             out["aspects"]["accuracy"] = score_accuracy(truth, views, drawn, at, every_tick=every_tick)
@@ -704,7 +768,7 @@ def evaluate_spot(godot: str, wt: pathlib.Path, spot: dict, spot_dir: pathlib.Pa
         l_truth_p = spot_dir / "load_truth.json"
         if l_stream.exists() and l_truth_p.exists():
             l_truth = json.loads(l_truth_p.read_text(encoding="utf-8"))
-            _, l_views, _ = _replay_spot(godot, wt, l_stream, l_truth_p, spot_dir, prefix + "load_", replay_args, every_tick=every_tick)
+            _, l_views, _ = _replay_spot(godot, wt, l_stream, l_truth_p, spot_dir, prefix + "load_", eff_args, every_tick=every_tick)
             out["aspects"]["load"] = score_load(l_truth, l_views, l_stream)
     if "walk" in aspects:
         walk_p = spot_dir / "walk.json"
@@ -714,38 +778,56 @@ def evaluate_spot(godot: str, wt: pathlib.Path, spot: dict, spot_dir: pathlib.Pa
                 "pass": bool(wdata.get("pass", True)),
                 "buckets": wdata.get("buckets", wdata.get("live_buckets", {})),
             }
+    if engine == "v2":
+        out["v2"] = parse_v2_metrics(spot_dir, stream if stream.exists() else None, prefix=prefix)
+        missing_v2_logs = []
+        for rname in (f"{prefix}replay.out", f"{prefix}load_replay.out"):
+            rp = spot_dir / rname
+            if rp.exists() and "[belt-v2]" not in rp.read_text(encoding="utf-8", errors="replace"):
+                missing_v2_logs.append(rname)
+        if missing_v2_logs:
+            out["aspects"]["v2_engine"] = {
+                "pass": False,
+                "error": f"{', '.join(missing_v2_logs)} missing [belt-v2] telemetry (silent V1 fallback)",
+            }
     out["pass"] = all(bool(v.get("pass", True)) for v in out["aspects"].values())
     return out
 
 
 def walk_cmd(wt: pathlib.Path, save_path: pathlib.Path, ports: tuple[int, int, int], spot: dict,
-             spot_dir: pathlib.Path, extra_args: list[str], profile: str | None = None) -> list[str]:
-    """tools/belt_walk_check.py's command for a spot, with the suite's --profile (None: walk_check's default)."""
+             spot_dir: pathlib.Path, extra_args: list[str], profile: str | None = None,
+             engine: str = "v1") -> list[str]:
+    """tools/belt_walk_check.py's command for a spot, with the suite's --profile and --engine."""
     walk_dir = spot_dir / "walk"
     walk_json = spot_dir / "walk.json"
     at = spot["at"]
+    eff_args = engine_args(engine, extra_args)
     return [
         sys.executable, str(ROOT / "tools" / "belt_walk_check.py"),
         "--worktree", str(wt), "--save", str(save_path),
         "--ports", f"{ports[0]},{ports[1]},{ports[2]}",
         f"--at={at[0]},{at[1]}", "--size", str(int(spot.get("size", 64))),
         "--keep", str(walk_dir), "--json", str(walk_json),
-    ] + ([f"--profile={profile}"] if profile else []) + [f"--replay-arg={x}" for x in extra_args]
+    ] + ([f"--profile={profile}"] if profile else []) + [f"--client-arg={x}" for x in eff_args]
 
 
 def _run_walk_spot(wt: pathlib.Path, save_path: pathlib.Path, ports: tuple[int, int, int], spot: dict,
-                   spot_dir: pathlib.Path, extra_args: list[str], profile: str | None = None) -> None:
+                   spot_dir: pathlib.Path, extra_args: list[str], profile: str | None = None,
+                   engine: str = "v1") -> None:
     """Delegate walking-character verification to tools/belt_walk_check.py for a spot."""
     (spot_dir / "walk").mkdir(parents=True, exist_ok=True)
     walk_json = spot_dir / "walk.json"
-    cmd = walk_cmd(wt, save_path, ports, spot, spot_dir, extra_args, profile)
+    cmd = walk_cmd(wt, save_path, ports, spot, spot_dir, extra_args, profile, engine=engine)
     r = subprocess.run(cmd, cwd=str(wt))
     if r.returncode != 0 and not walk_json.exists():
         raise SystemExit(f"belt_walk_check failed for {spot['id']}")
 
 
-def format_suite_table(results: list[dict], title: str = "Zenith Belt Sim Multi-Area Suite") -> str:
-    lines = [title, "=" * len(title)]
+def format_suite_table(results: list[dict], title: str = "Zenith Belt Sim Multi-Area Suite",
+                       engine: str | None = None) -> str:
+    eng = engine or (results[0].get("engine") if results else None)
+    full_title = f"{title} [engine={eng}]" if eng else title
+    lines = [full_title, "=" * len(full_title)]
     hdr = f"{'Spot':<22} {'Vis%':>6} {'Ph%':>5} {'MidVac':>6} {'Wipe':>4} {'Gap%':>5} {'Pkt%':>5} {'Jmp/1k':>6} {'Load0-3s':>8} {'Status':>6}"
     lines.append(hdr)
     lines.append("-" * len(hdr))
@@ -773,6 +855,15 @@ def format_suite_table(results: list[dict], title: str = "Zenith Belt Sim Multi-
             f"{ld_s:>8} "
             f"{'PASS' if r['pass'] else 'FAIL':>6}"
         )
+    v2_rows = [r for r in results if r.get("v2")]
+    if v2_rows:
+        lines.append("")
+        lines.append("Belt v2 Telemetry:")
+        for r in v2_rows:
+            v2 = r["v2"]
+            wm = ", ".join(f"{k}={v}" for k, v in (v2.get("wire_msgs") or {}).items()) or "none"
+            tail = (v2.get("log_lines") or [])[-1] if v2.get("log_lines") else "no [belt-v2] log"
+            lines.append(f"  {r['id']}: wire[{wm}]; {tail}")
     return "\n".join(lines)
 
 
@@ -842,6 +933,8 @@ def main() -> int:
                     help="replay job cadence: update (fast, job per update tick) or every-tick (--inserter-handoff-slack=0)")
     ap.add_argument("--sample", default="6@1", help="tools/belt_sim/record.py --sample (default 6@1)")
     ap.add_argument("--replay-arg", action="append", default=[])
+    ap.add_argument("--engine", choices=VALID_ENGINES, default="v1",
+                    help="belt engine under test: v1 (default, existing behavior) or v2 (--belt-engine=v2 + v2 capabilities/telemetry)")
     ap.add_argument("--ab-flags", default="", help="(--mode analyze) baseline CLI flags string for before/after delta")
     ap.add_argument("--godot", default="")
     ap.add_argument("--json", default="")
@@ -877,89 +970,148 @@ def main() -> int:
         if not godot:
             raise
     spots = load_spots(pathlib.Path(a.spots_file), a.spots)
+    telemetry = None
+    try:
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        import test_telemetry  # noqa: E402
+        spot_steps = [str(s["id"]) for s in spots]
+        telemetry = test_telemetry.start_telemetry(
+            f"belt_sim_suite.py --mode {a.mode} --engine {a.engine}",
+            f"belt_sim_suite:{a.mode}:{a.engine}",
+            checks=spot_steps,
+        )
+    except Exception:
+        telemetry = None
 
-    if a.mode == "stand-in":
-        bvc.sync_mod(wt)
-        save = wt / "server" / "saves" / "suite-serve.zip"
-        save.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(save_path, save)
-        proc = bvc.start_server(wt, save, ports, out_dir)
-        try:
-            for spot in spots:
-                sdir = out_dir / spot["id"]
-                sdir.mkdir(parents=True, exist_ok=True)
-                spot_aspects = [x for x in aspects if x in spot.get("aspects", ALL_ASPECTS)] or list(aspects)
-                if any(x in ("accuracy", "vacuums", "unison", "motion") for x in spot_aspects):
-                    print(f"[{spot['id']}] capturing steady stand-in at {spot['at']}...", flush=True)
-                    _capture_steady_standin(wt, ports, spot, sdir, a.seconds, a.settle, a.stand_in_cap, a.stand_in_near, a.sample)
-                if "load" in aspects and "load" in spot.get("aspects", []):
-                    print(f"[{spot['id']}] capturing initial load wave at {spot['at']}...", flush=True)
-                    _capture_load_standin(wt, ports, spot, sdir, a.load_seconds, a.stand_in_cap, a.stand_in_near, a.sample)
-        finally:
-            bvc.stop_server(wt)
-            bvc.kill_tree(proc.pid)
-            save.unlink(missing_ok=True)
-        if "walk" in aspects:
-            for spot in spots:
-                _run_walk_spot(wt, save_path, ports, spot, out_dir / spot["id"], list(a.replay_arg), profile_name)
-    elif a.mode == "live":
-        bvc.sync_mod(wt)
-        save = wt / "server" / "saves" / "suite-serve.zip"
-        save.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(save_path, save)
-        proc = bvc.start_server(wt, save, ports, out_dir)
-        try:
-            for spot in spots:
-                sdir = out_dir / spot["id"]
-                sdir.mkdir(parents=True, exist_ok=True)
-                print(f"[{spot['id']}] capturing windowed live client at {spot['at']}...", flush=True)
-                la = argparse.Namespace(
-                    worktree=str(wt), ports=a.ports, client_port=ports[0] + 3, at=tuple(spot["at"]),
-                    size=float(spot.get("size", 64)), seconds=a.seconds, settle=a.settle, settle_max=180.0,
-                    first_bs=60.0, hold60="on", settings="automatic", client_setting=[], record="updates",
-                    camera="top", daytime="0", stand_in=False, stand_in_cap=a.stand_in_cap, stand_in_near=a.stand_in_near,
-                    reuse_server=True, stop_server=False, save=str(save_path), shots="", json="", main="",
-                    record_main=False, tail_wait=30.0, lock="", keep=str(sdir), record_bounds="view",
-                    draw_dump="on", dump="", gate_by_id="off", godot_arg=[], client_arg=list(a.replay_arg),
-                    replay="every-tick", replay_arg=[], godot=godot, analyze=False, stream="", truth="",
-                    profile=profile_name, bare=False,
-                )
-                bvc.live(la, wt, ports, sdir, sdir / "shots", "", True, bvc.Lock("", "suite"))
-        finally:
-            bvc.stop_server(wt)
-            bvc.kill_tree(proc.pid)
-            save.unlink(missing_ok=True)
-        if "walk" in aspects:
-            for spot in spots:
-                _run_walk_spot(wt, save_path, ports, spot, out_dir / spot["id"], list(a.replay_arg), profile_name)
+    all_pass = False
+    try:
+        if a.mode == "stand-in":
+            hello_extra = engine_hello_extra(a.engine)
+            bvc.sync_mod(wt)
+            save = wt / "server" / "saves" / "suite-serve.zip"
+            save.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(save_path, save)
+            proc = bvc.start_server(wt, save, ports, out_dir)
+            try:
+                for spot in spots:
+                    if telemetry is not None:
+                        try:
+                            telemetry.set_current(f"capture:{spot['id']}")
+                        except Exception:
+                            pass
+                    sdir = out_dir / spot["id"]
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    spot_aspects = [x for x in aspects if x in spot.get("aspects", ALL_ASPECTS)] or list(aspects)
+                    if any(x in ("accuracy", "vacuums", "unison", "motion") for x in spot_aspects):
+                        print(f"[{spot['id']}] capturing steady stand-in ({a.engine}) at {spot['at']}...", flush=True)
+                        _capture_steady_standin(wt, ports, spot, sdir, a.seconds, a.settle, a.stand_in_cap,
+                                                a.stand_in_near, a.sample, hello_extra=hello_extra)
+                    if "load" in aspects and "load" in spot.get("aspects", []):
+                        print(f"[{spot['id']}] capturing initial load wave ({a.engine}) at {spot['at']}...", flush=True)
+                        _capture_load_standin(wt, ports, spot, sdir, a.load_seconds, a.stand_in_cap,
+                                              a.stand_in_near, a.sample, hello_extra=hello_extra)
+            finally:
+                bvc.stop_server(wt)
+                bvc.kill_tree(proc.pid)
+                save.unlink(missing_ok=True)
+            if "walk" in aspects:
+                for spot in spots:
+                    if telemetry is not None:
+                        try:
+                            telemetry.set_current(f"walk:{spot['id']}")
+                        except Exception:
+                            pass
+                    _run_walk_spot(wt, save_path, ports, spot, out_dir / spot["id"], list(a.replay_arg),
+                                   profile_name, engine=a.engine)
+        elif a.mode == "live":
+            bvc.sync_mod(wt)
+            save = wt / "server" / "saves" / "suite-serve.zip"
+            save.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(save_path, save)
+            proc = bvc.start_server(wt, save, ports, out_dir)
+            live_client_args = engine_args(a.engine, list(a.replay_arg))
+            try:
+                for spot in spots:
+                    if telemetry is not None:
+                        try:
+                            telemetry.set_current(f"live:{spot['id']}")
+                        except Exception:
+                            pass
+                    sdir = out_dir / spot["id"]
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    print(f"[{spot['id']}] capturing windowed live client ({a.engine}) at {spot['at']}...", flush=True)
+                    la = argparse.Namespace(
+                        worktree=str(wt), ports=a.ports, client_port=ports[0] + 3, at=tuple(spot["at"]),
+                        size=float(spot.get("size", 64)), seconds=a.seconds, settle=a.settle, settle_max=180.0,
+                        first_bs=60.0, hold60="on", settings="automatic", client_setting=[], record="updates",
+                        camera="top", daytime="0", stand_in=False, stand_in_cap=a.stand_in_cap, stand_in_near=a.stand_in_near,
+                        reuse_server=True, stop_server=False, save=str(save_path), shots="", json="", main="",
+                        record_main=False, tail_wait=30.0, lock="", keep=str(sdir), record_bounds="view",
+                        draw_dump="on", dump="", gate_by_id="off", godot_arg=[], client_arg=live_client_args,
+                        replay="every-tick", replay_arg=[], godot=godot, analyze=False, stream="", truth="",
+                        profile=profile_name, bare=False,
+                    )
+                    bvc.live(la, wt, ports, sdir, sdir / "shots", "", True, bvc.Lock("", "suite"))
+            finally:
+                bvc.stop_server(wt)
+                bvc.kill_tree(proc.pid)
+                save.unlink(missing_ok=True)
+            if "walk" in aspects:
+                for spot in spots:
+                    if telemetry is not None:
+                        try:
+                            telemetry.set_current(f"walk:{spot['id']}")
+                        except Exception:
+                            pass
+                    _run_walk_spot(wt, save_path, ports, spot, out_dir / spot["id"], list(a.replay_arg),
+                                   profile_name, engine=a.engine)
 
-    every_tick = a.replay == "every-tick"
-    results = []
-    for spot in spots:
-        sdir = out_dir / spot["id"]
-        if not sdir.exists():
-            continue
-        results.append(evaluate_spot(godot, wt, spot, sdir, aspects, list(a.replay_arg), every_tick=every_tick))
-
-    print(format_suite_table(results))
-    ab_results = None
-    if a.ab_flags:
-        old_args = shlex.split(a.ab_flags)
-        ab_results = []
+        every_tick = a.replay == "every-tick"
+        results = []
         for spot in spots:
             sdir = out_dir / spot["id"]
             if not sdir.exists():
                 continue
-            ab_results.append(evaluate_spot(godot, wt, spot, sdir, aspects, old_args, prefix="ab_old_", every_tick=every_tick))
-        print()
-        print(format_ab_table(results, ab_results))
+            if telemetry is not None:
+                try:
+                    telemetry.set_current(str(spot["id"]))
+                except Exception:
+                    pass
+            results.append(evaluate_spot(godot, wt, spot, sdir, aspects, list(a.replay_arg),
+                                         every_tick=every_tick, engine=a.engine))
+            if telemetry is not None:
+                try:
+                    telemetry.mark_done(str(spot["id"]))
+                except Exception:
+                    pass
 
-    payload = {"mode": a.mode, "dir": str(out_dir), "results": results, "ab_old": ab_results,
-               "profile": test_profile.record(profile) if profile is not None else None}
-    out_json = pathlib.Path(a.json) if a.json else (out_dir / "suite_report.json")
-    out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    all_pass = all(r["pass"] for r in results) if results else False
-    return 0 if all_pass else 1
+        print(format_suite_table(results, engine=a.engine))
+        ab_results = None
+        if a.ab_flags:
+            old_args = shlex.split(a.ab_flags)
+            ab_results = []
+            for spot in spots:
+                sdir = out_dir / spot["id"]
+                if not sdir.exists():
+                    continue
+                ab_results.append(evaluate_spot(godot, wt, spot, sdir, aspects, old_args, prefix="ab_old_",
+                                                every_tick=every_tick, engine=a.engine))
+            print()
+            print(format_ab_table(results, ab_results))
+
+        payload = {"mode": a.mode, "engine": a.engine, "dir": str(out_dir), "results": results, "ab_old": ab_results,
+                   "profile": test_profile.record(profile) if profile is not None else None}
+        out_json = pathlib.Path(a.json) if a.json else (out_dir / "suite_report.json")
+        out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        all_pass = all(r["pass"] for r in results) if results else False
+        return 0 if all_pass else 1
+    finally:
+        if telemetry is not None:
+            try:
+                telemetry.finish(ok=all_pass)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

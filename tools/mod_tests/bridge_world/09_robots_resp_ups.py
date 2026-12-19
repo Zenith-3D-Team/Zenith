@@ -723,7 +723,7 @@ set_perf()
 g.storage.f3d.rate = None
 
 # states_near region 0 stays at 30t while FAR_STRIPS slow to 120t independently, + movers NEAR_MOVER_RADIUS=48 near scan + mv_scan.n>150 uncapping + inserters ie cadence:
-set_perf(near_rate=True, near_rate_yield=False)
+set_perf(near_rate=True, near_rate_yield=False, call_pace=False)
 send({"t": "focus", "x": 0, "y": 0, "r": 128})
 send({"t": "rate", "l": 3})
 near_am = spawn("assembling-machine-1", 4.5, 4.5, force="player")
@@ -841,7 +841,7 @@ check(big_mv_ps == {16}, f"near_rate movers >150: mv_cap lifts so rate 3 uses p=
 ie_rate_ins = spawn("inserter", 3.5, 3.5, force="player")
 F.commands["f3d-ih"](lua.table_from({"name": "f3d-ih", "parameter": "repeat 4"}))
 def ie_cadence(nr_on):
-    set_perf(near_rate=nr_on, near_rate_yield=False)
+    set_perf(near_rate=nr_on, near_rate_yield=False, call_pace=False)
     ins_mod.reset()
     ks_ie = []
     for _ in range(10):
@@ -1292,6 +1292,52 @@ check(sm1 == sm0 and sm2 == sm0 + 1,
       f"scan_step_min=20 clamped by bound_r/2=8 at r=16 (6t no scan, 9t scans): {sm0} {sm1} {sm2}")
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "scan_step_min default"}))
 
+# 1a2. scan_step_near (/f3d-bs, default 0, opt-in): at r=32..48, caps step to scan_step_near (default/0 restores 12).
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "scan_step_near 6"}))
+send({"t": "focus", "x": fixed(bx0), "y": fixed(by0), "r": 32})
+send({"t": "bfar", "r": 0, "n": 32, "m": 0})
+for _ in range(120):
+    alive(1)
+    _bs = g.storage.f3d.bs
+    if _bs and _bs.scanning is None and _bs.scan is not None and abs(float(_bs.scan.fx) - bx0) < 1 and int(_bs.scan.r) == 32:
+        break
+take()
+sn0 = int(bs_mod.counts.scan_moved)
+send({"t": "focus", "x": fixed(bx0 + 5), "y": fixed(by0), "r": 32})
+alive(12)
+sn1 = int(bs_mod.counts.scan_moved)
+send({"t": "focus", "x": fixed(bx0 + 7), "y": fixed(by0), "r": 32})
+for _ in range(30):
+    alive(1)
+    if int(bs_mod.counts.scan_moved) > sn0:
+        break
+sn2 = int(bs_mod.counts.scan_moved)
+take()
+check(sn1 == sn0 and sn2 == sn0 + 1,
+      f"scan_step_near=6 at r=32 (5t no scan, 7t scans): {sn0} {sn1} {sn2}")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "scan_step_near default"}))
+for _ in range(120):
+    alive(1)
+    _bs = g.storage.f3d.bs
+    if _bs and _bs.scanning is None and _bs.scan is not None and abs(float(_bs.scan.fx) - (bx0 + 7)) < 1:
+        break
+take()
+sn3 = int(bs_mod.counts.scan_moved)
+send({"t": "focus", "x": fixed(bx0 + 14), "y": fixed(by0), "r": 32})
+alive(12)
+sn4 = int(bs_mod.counts.scan_moved)
+send({"t": "focus", "x": fixed(bx0 + 20), "y": fixed(by0), "r": 32})
+for _ in range(30):
+    alive(1)
+    if int(bs_mod.counts.scan_moved) > sn3:
+        break
+sn5 = int(bs_mod.counts.scan_moved)
+take()
+check(sn4 == sn3 and sn5 == sn3 + 1,
+      f"scan_step_near=default(0) restores 12t step at r=32 (7t no scan, 13t scans): {sn3} {sn4} {sn5}")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "scan_step_near default"}))
+send({"t": "bfar", "r": 0, "n": 16, "m": 0})
+
 # 1b. scan_incremental (/f3d-bs, on): the square's scan flattened over ticks, into the arrays of the scan before last
 # (b.spare), taken the tick after: the same belts in the same order and rings as the one-tick flatten (off), for a
 # first scan and for one that reused a spare.
@@ -1309,6 +1355,14 @@ def si_scan(x):
     sc = g.storage.f3d.bs.scan
     n = int(sc.n)
     return [(int(sc.units[j]), int(sc.rings[j])) for j in range(1, n + 1)], int(sc.idx[sc.units[1]]) if n else 0
+# On-path (scan_retain_034, 0.3.3 default): walking back over retained chunks gives the same belts in the same rings
+# (within a ring, retained chunks come before rescanned ones, so the order may differ from the one-tick flatten).
+bs_mod.reset()
+si_ret_a, _ = si_scan(si_x)
+si_ret_b, _ = si_scan(si_x + 8)
+si_ret_c, _ = si_scan(si_x)
+# (The exact-order checks below are the legacy scan's: scan_retain_034 off, the "Zenith (belt v1)" launch file's setting.)
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "scan_retain_034 off"}))
 bs_mod.reset()
 si_on_a, _ = si_scan(si_x)
 si_units_a = g.storage.f3d.bs.scan.units
@@ -1321,12 +1375,20 @@ si_off_a, _ = si_scan(si_x)
 bs_mod.reset()
 si_off_b, _ = si_scan(si_x + 8)
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "scan_incremental default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "scan_retain_034 default"}))
+si_rings_c = [r_ for _, r_ in si_ret_c]
+check(sorted(si_ret_a) == sorted(si_off_a) and sorted(si_ret_b) == sorted(si_off_b) and sorted(si_ret_c) == sorted(si_off_a)
+      and si_rings_c == sorted(si_rings_c),
+      f"scan_retain_034: retained walk-back scan has the one-tick flatten's belts and rings, rings in order "
+      f"({len(si_ret_a)}, {len(si_ret_b)}, {len(si_ret_c)} belts)")
 check(len(si_on_a) >= 20 and len(si_on_b) >= 20 and si_on_a == si_off_a and si_on_b == si_off_b and si_idx_b == 1
       and si_on_c == si_off_a and si_reused,
       f"scan_incremental: same scan as the one-tick flatten, first and reusing a spare ({len(si_on_a)}, {len(si_on_b)} "
       f"belts; same {si_on_a == si_off_a}, {si_on_b == si_off_b}, {si_on_c == si_off_a}; spare reused {si_reused})")
 
 # 1b. belt_sim drop_margin & take_slice (on vs off):
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drop_ttl 0"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "cache_ttl 0"}))
 inner_belts = [spawn("transport-belt", bx0 + i, by0, force="player", direction=4) for i in range(10)]
 outer_belts = [spawn("transport-belt", bx0 - 30.0, by0 - 10.0 + i, force="player", direction=4) for i in range(40)]
 ups_cleanup.extend(inner_belts + outer_belts)
@@ -1428,6 +1490,122 @@ check(load_i_off == 1 and drop_q_off is None and ts_delta_off == 0 and len(outer
 bs_mod.drop_slice = None
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drop_margin default"}))
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "take_slice default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drop_ttl default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "cache_ttl default"}))
+
+# 1b2. belt_sim drop_ttl + drop_ttl_margin + cache_ttl: sticky retention during walk reversal, drop after TTL:
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drop_ttl 60"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drop_ttl_margin 32"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "cache_ttl 120"}))
+send({"t": "focus", "x": fixed(bx0), "y": fixed(by0), "r": 64})
+send({"t": "bfar", "r": 0, "n": 32, "m": 0})
+for _ in range(160):
+    alive(1)
+    if g.storage.f3d.bs.scanning is None and g.storage.f3d.bs.drop_q is None and outer_ids <= {int(u) for u in g.storage.f3d.bs.belts}:
+        break
+take()
+check(outer_ids <= {int(u) for u in g.storage.f3d.bs.belts}, "drop_ttl setup: outer belts loaded")
+# Shift +20 tiles -> outer belts at dx=50 (>= r+drop_margin=48, < r+drop_margin+drop_ttl_margin=80): kept by TTL.
+sc_ttl0 = int(bs_mod.counts.scans)
+send({"t": "focus", "x": fixed(bx0 + 20), "y": fixed(by0), "r": 64})
+for _ in range(60):
+    alive(1)
+    if int(bs_mod.counts.scans) > sc_ttl0 and g.storage.f3d.bs.scanning is None:
+        break
+alive(6)
+take()
+kept_by_ttl = outer_ids & {int(u) for u in g.storage.f3d.bs.belts}
+check(len(kept_by_ttl) == 40, f"drop_ttl (on): outer belts at r+drop_margin..+ttl_margin kept ({len(kept_by_ttl)}/40)")
+# Advance past TTL (60 ticks) and trigger another scan -> expired belts drop cleanly.
+alive(65)
+sc_ttl1 = int(bs_mod.counts.scans)
+send({"t": "focus", "x": fixed(bx0 + 34), "y": fixed(by0), "r": 64})
+for _ in range(100):
+    alive(1)
+    if int(bs_mod.counts.scans) > sc_ttl1 and g.storage.f3d.bs.scanning is None and g.storage.f3d.bs.drop_q is None:
+        break
+take()
+after_ttl_drop = outer_ids & {int(u) for u in g.storage.f3d.bs.belts}
+check(len(after_ttl_drop) == 0, f"drop_ttl (on): expired outer belts drop cleanly ({len(after_ttl_drop)} left)")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drop_ttl default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drop_ttl_margin default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "cache_ttl default"}))
+bs_opts_mod = lua.eval('package.loaded["scripts.belt_sim_options"]')
+check(int(bs_opts_mod.OPTIONS.drop_ttl) == 0 and int(bs_opts_mod.OPTIONS.drop_ttl_margin) == 0
+      and int(bs_opts_mod.OPTIONS.cache_ttl) == 0 and int(bs_opts_mod.OPTIONS.scan_tick_cap) == 0
+      and int(bs_opts_mod.OPTIONS.reload_cap) == 0,
+      f"belt_sim defaults: TTL/caps disabled by default (drop_ttl={bs_opts_mod.OPTIONS.drop_ttl}, "
+      f"margin={bs_opts_mod.OPTIONS.drop_ttl_margin}, cache_ttl={bs_opts_mod.OPTIONS.cache_ttl}, "
+      f"scan_tick_cap={bs_opts_mod.OPTIONS.scan_tick_cap}, reload_cap={bs_opts_mod.OPTIONS.reload_cap})")
+
+# 1b3. belt_sim near-focus reload prioritization & uncapped default vs opt-in reload_cap, plus near-first scan chunks:
+prio_near = [spawn("transport-belt", bx0 + 2 + i, by0 + 2, force="player", direction=4) for i in range(4)]
+prio_far = [spawn("transport-belt", bx0 + 40 + (i % 8), by0 + 40 + (i // 8), force="player", direction=4) for i in range(68)]
+ups_cleanup.extend(prio_near + prio_far)
+bs_mod.reset()
+send({"t": "focus", "x": fixed(bx0), "y": fixed(by0), "r": 64})
+send({"t": "bfar", "r": 0, "n": 64, "m": 0})
+for _ in range(200):
+    alive(1)
+    if g.storage.f3d.bs and g.storage.f3d.bs.scanning is None and all(g.storage.f3d.bs.belts[int(b.unit_number)] is not None for b in prio_near + prio_far):
+        break
+take()
+near_ids = [int(b.unit_number) for b in prio_near]
+far_ids = [int(b.unit_number) for b in prio_far]
+# Verify scan_step sorts chunks nearest-to-focus first even when walk_lead == 0:
+lua.execute("""
+local bs = storage.f3d.bs
+bs.scan = nil
+bs.scanning = nil
+""")
+send({"t": "focus", "x": fixed(bx0 + 16), "y": fixed(by0), "r": 64})
+alive(1)
+take()
+sc_chunks = g.storage.f3d.bs.scanning and g.storage.f3d.bs.scanning.list
+if sc_chunks is not None and len(sc_chunks) >= 2:
+    fcx, fcy = (bx0 + 16) / 32.0 - 0.5, by0 / 32.0 - 0.5
+    c0x, c0y = float(sc_chunks[1][1]), float(sc_chunks[1][2])
+    c1x, c1y = float(sc_chunks[len(sc_chunks)][1]), float(sc_chunks[len(sc_chunks)][2])
+    d0 = (c0x - fcx) ** 2 + (c0y - fcy) ** 2
+    d1 = (c1x - fcx) ** 2 + (c1y - fcy) ** 2
+    check(d0 <= d1, f"scan_step sorts chunks nearest-to-focus first (d0={d0:.2f} <= d1={d1:.2f})")
+for _ in range(120):
+    alive(1)
+    if g.storage.f3d.bs.scanning is None:
+        break
+take()
+# Queue far belts FIRST (with duplicates) and near belts LAST; with default reload_cap=0 all 72 unique reload in 1 round:
+lua.execute("storage.f3d.bs.reload = {}")
+for u in far_ids + far_ids[:4] + near_ids:
+    lua.execute(f"storage.f3d.bs.reload[#storage.f3d.bs.reload + 1] = {u}")
+rd0 = int(bs_mod.counts.rw_reload or 0) + int(bs_mod.counts.ru_reload or 0)
+alive(8)
+take()
+rd1 = int(bs_mod.counts.rw_reload or 0) + int(bs_mod.counts.ru_reload or 0)
+check(len(g.storage.f3d.bs.reload) == 0 and rd1 - rd0 >= 72,
+      f"reload_cap=0 (default): all {len(near_ids) + len(far_ids)} unique belts reloaded without 64-cap ({rd1 - rd0} lanes, left={len(g.storage.f3d.bs.reload)})")
+# With explicit reload_cap=8, near-focus belts are prioritized ahead of far belts even if queued last:
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "reload_cap 8"}))
+lua.execute("storage.f3d.bs.reload = {}")
+for u in far_ids + near_ids:
+    lua.execute(f"storage.f3d.bs.reload[#storage.f3d.bs.reload + 1] = {u}")
+alive(8)
+take()
+rem_reload = {int(v) for v in g.storage.f3d.bs.reload.values()}
+check(not (set(near_ids) & rem_reload) and len(rem_reload) == len(far_ids) - 4,
+      f"reload_cap=8: near-focus belts reloaded first, far remainder={len(rem_reload)}/{len(far_ids) - 4}")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "reload_cap default"}))
+lua.execute("storage.f3d.bs.reload = {}")
+# Stale / unloaded unit numbers queued in b.reload are filtered cleanly without crashing or stalling valid reloads:
+lua.execute("storage.f3d.bs.reload = { 99999901, 99999902 }")
+for u in near_ids:
+    lua.execute(f"storage.f3d.bs.reload[#storage.f3d.bs.reload + 1] = {u}")
+rd_stale0 = int(bs_mod.counts.rw_reload or 0) + int(bs_mod.counts.ru_reload or 0)
+alive(8)
+take()
+rd_stale1 = int(bs_mod.counts.rw_reload or 0) + int(bs_mod.counts.ru_reload or 0)
+check(len(g.storage.f3d.bs.reload) == 0 and rd_stale1 - rd_stale0 >= len(near_ids),
+      f"prioritize_reloads drops stale unit numbers cleanly and still reloads valid near belts ({rd_stale1 - rd_stale0})")
 
 # 1b-2. belt_sim H.prune_step: actor re-entered via b.bt before sliced pr.ac runs is NOT dropped:
 prune_ins = spawn("inserter", bx0, by0 + 1.0, force="player", direction=0)

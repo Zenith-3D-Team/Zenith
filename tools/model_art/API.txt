@@ -1,0 +1,22 @@
+# Shared Python API for artists. No external dependencies in model source.
+# from forge import Model
+# def build(): -> return Model    (thermal.py defines furnace() and centrifuge() instead)
+# Blender coordinates Z UP, X east, Y north, front facing viewer = -Y (south)
+# m = Model('pumpjack', seconds=3.0)
+# p = m.body
+# p = m.part('unique_name', pivot=(0,0,0), axis=(0,0,1), motion=lambda t: ((dx,dy,dz), angle_radians))
+# All geometry built in WORLD coordinates at angle zero, pivot in WORLD coords.
+# motion(t) receives fraction t in [0,1], returns (translation DELTA relative to pivot, angle around axis right hand)
+# use regular names NOT anim_*. No nesting. m.save exports GLB with 60Hz samples.
+# p.box(mat, center, size, bevel=0, rot=(0,0,0))  # radians around local xyz (matrix Rz Ry Rx); bevel chamfers all edges once
+# p.cyl(mat, a, b, r, n=10, r2=None, caps=True)  # endpoints. r2 is optional radius at b.
+# p.ring(mat, a, b, outer, inner, n=12)  # hollow
+# p.beam(mat, a, b, width, depth=None, up=(0,0,1)) # depth along projected up, defaults to width; if parallel to up fall back to +Y
+# p.pipe(mat, points, r, n=8) # miter polyline with end caps
+# p.prism(mat, points, offset) # list of 3D points planar in world, extrude by vector; winding automatic, concave ok
+# p.face(mat, points) # convex planar polygon 3D, CCW viewed from outside
+# MATERIALS use strings: steel, iron (dark cast), black (oily metal), chrome, rubber, rust, copper, brass,
+# yellow (industrial ochre), ivory, grey (grey-green paint), red, blue, green, teal, orange, brown, charcoal (paint),
+# ceramic, concrete, refractory, hazard (yellow/black stripes along long axis), grille (dark inset vents),
+# hot (emissive orange), lamp (emissive amber), lime (emissive green); all atlas mapped. No directional textures except grille/hazard.
+# m.save(path) outputs GLB. Please add def validate(): -> dict of numeric residuals/bounds, use asserts. No side effects on import.

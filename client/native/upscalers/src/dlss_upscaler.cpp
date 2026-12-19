@@ -3,11 +3,13 @@
 #include "hook_upscaler.h"
 #include "motion_fill.h"
 
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/math.hpp>
+#include <godot_cpp/core/object.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/projection.hpp>
@@ -16,10 +18,12 @@
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -59,8 +63,9 @@
 
 using namespace godot;
 
-// The patched engine's values (0001, 0002): Viewport's custom scaling mode and RenderingDevice's callback usages.
-static const int SCALING_3D_MODE_CUSTOM = 6;
+// The patched engine's values (0001, 0002): Viewport's custom scaling mode (resolved via ClassDBSingleton) and
+// RenderingDevice's callback usages.
+extern int zenith_custom_scaling_mode();
 static const int USAGE_TEXTURE_SAMPLE = 13;
 static const int USAGE_STORAGE_IMAGE_READ_WRITE = 15;
 
@@ -81,7 +86,24 @@ static const char *NGX_DLSS = "nvngx_dlss.dll";
 
 // Zenith's own project id for Streamline/NGX (a self-made GUID; engine type custom). No NVIDIA application id.
 static const char *PROJECT_ID = "3b835fc5-7679-42e6-b254-3a2ffe82bfb6";
-static const char *ENGINE_VERSION = "4.7.2";
+
+#ifdef ZENITH_DLSS
+static const char *resolve_engine_version() {
+	static std::string version;
+	if (version.empty()) {
+		Engine *eng = Engine::get_singleton();
+		if (eng) {
+			Dictionary v = eng->get_version_info();
+			version = std::to_string(int(v.get("major", 4))) + "." +
+					std::to_string(int(v.get("minor", 8))) + "." +
+					std::to_string(int(v.get("patch", 0)));
+		} else {
+			version = "4.8.0";
+		}
+	}
+	return version.c_str();
+}
+#endif
 
 // RenderingDeviceDriver::NativeCallbackInfo (patch 0002), as hook_upscaler.cpp has it: plain C, append-only.
 struct DlssNativeInfo {
@@ -136,6 +158,7 @@ struct SlRuntime {
 	bool supported = false; // DLSS is supported on Godot's adapter (slIsFeatureSupported).
 	uint64_t device = 0;
 	std::string init_problem;
+	std::atomic<uint32_t> frame_index{ 0 };
 	bool ok() const { return interposer && init && shutdown && is_supported && set_device && new_frame && set_constants && evaluate && free_resources && get_function; }
 };
 static SlRuntime g_sl;
@@ -386,7 +409,17 @@ static std::string load_runtime(const String &p_dir) {
 		FreeLibrary(mod);
 		return "sl.interposer.dll lacks Streamline's entry points";
 	}
-	g_sl = r;
+	g_sl.interposer = r.interposer;
+	g_sl.dir = std::move(r.dir);
+	g_sl.init = r.init;
+	g_sl.shutdown = r.shutdown;
+	g_sl.is_supported = r.is_supported;
+	g_sl.set_device = r.set_device;
+	g_sl.new_frame = r.new_frame;
+	g_sl.set_constants = r.set_constants;
+	g_sl.evaluate = r.evaluate;
+	g_sl.free_resources = r.free_resources;
+	g_sl.get_function = r.get_function;
 	return "";
 }
 
@@ -457,7 +490,7 @@ static bool ensure_sl(uint64_t p_device) {
 	pref.numFeaturesToLoad = 1;
 	pref.applicationId = 0;
 	pref.engine = sl::EngineType::eCustom;
-	pref.engineVersion = ENGINE_VERSION;
+	pref.engineVersion = resolve_engine_version();
 	pref.projectId = PROJECT_ID;
 	pref.renderAPI = sl::RenderAPI::eD3D12;
 	sl::Result res = g_sl.init(pref, sl::kSDKVersion);
@@ -523,10 +556,11 @@ struct ZenithDlssUpscaler::State {
 	sl::DLSSOptions options{};
 	bool options_set = false;
 #endif
-	uint32_t frame_index = 0;
 	int64_t frame = 0; // Native callbacks run.
+	bool prev_orthogonal = false; // Render thread only: forces a history reset on perspective <-> ortho toggle.
+	bool has_prev_orthogonal = false;
 
-	std::atomic<int64_t> frames{ 0 }, evaluated{ 0 }, failures{ 0 }, resets{ 0 }, presents{ 0 };
+	std::atomic<int64_t> frames{ 0 }, evaluated{ 0 }, failures{ 0 }, resets{ 0 }, presents{ 0 }, skipped_tiny{ 0 };
 	std::atomic<uint32_t> api{ 0 }, barrier_model{ 0 };
 	std::atomic<int32_t> mode{ 0 }, last_result{ 0 };
 	std::atomic<bool> sl_ready{ false }, gave_up{ false };
@@ -549,6 +583,8 @@ struct DlssFrameParams {
 	float jitter_x, jitter_y;
 	uint32_t render_w, render_h, output_w, output_h;
 	bool reset;
+	bool orthogonal;
+	bool use_native_ortho;
 	float z_near, z_far, fovy_rad;
 	int mode;
 	int barrier_mode;
@@ -720,12 +756,25 @@ static void native_evaluate(const DlssNativeInfo *p_info, void *p_userdata) {
 	s->sl_ready = true;
 	const sl::ViewportHandle vp(s->viewport_id);
 	sl::FrameToken *token = nullptr;
-	const uint32_t index = s->frame_index++;
+	const uint32_t index = g_sl.frame_index.fetch_add(1);
 	sl::Result res = g_sl.new_frame(token, &index);
 	if (res != sl::Result::eOk || !token) {
 		fail(s, int32_t(res), "slGetNewFrameToken failed");
 		return;
 	}
+	// Streamline's once-a-frame bookkeeping (frame counting, freeing what frames in flight let go), guaranteed on
+	// every return once slGetNewFrameToken succeeded.
+	struct PresentGuard {
+		ZenithDlssUpscaler::State *state;
+		~PresentGuard() {
+			if (g_sl.hook_present && g_sl.hook_after_present) {
+				bool skip = false;
+				g_sl.hook_present(nullptr, 0, 0, skip);
+				g_sl.hook_after_present(0);
+				state->presents++;
+			}
+		}
+	} present_guard{ s };
 
 	// Options: the mode for this quality, the output size; Godot's colour is HDR (before tonemapping), DLSS works
 	// out the exposure itself (sharpening is gone from DLSS: nothing to set).
@@ -807,13 +856,6 @@ static void native_evaluate(const DlssNativeInfo *p_info, void *p_userdata) {
 		if (action == 2) {
 			s->skipped_in_a_row++;
 			s->oversized++;
-			// Streamline's frame bookkeeping as on an evaluated frame.
-			if (g_sl.hook_present && g_sl.hook_after_present) {
-				bool skip = false;
-				g_sl.hook_present(nullptr, 0, 0, skip);
-				g_sl.hook_after_present(0);
-				s->presents++;
-			}
 			return;
 		}
 		if (action != 3) {
@@ -858,14 +900,14 @@ static void native_evaluate(const DlssNativeInfo *p_info, void *p_userdata) {
 	c.cameraFwd = sl::float3(0.0f, 0.0f, -1.0f);
 	c.cameraNear = p->z_near;
 	c.cameraFar = p->z_far;
-	c.cameraFOV = p->fovy_rad;
+	c.cameraFOV = p->orthogonal ? float(Math::deg_to_rad(35.0)) : p->fovy_rad;
 	c.cameraAspectRatio = float(p->render_w) / float(p->render_h);
 	c.motionVectorsInvalidValue = 0.0f;
 	c.depthInverted = sl::Boolean::eTrue;
 	c.cameraMotionIncluded = sl::Boolean::eTrue;
 	c.motionVectors3D = sl::Boolean::eFalse;
 	c.reset = p->reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-	c.orthographicProjection = sl::Boolean::eFalse;
+	c.orthographicProjection = (p->orthogonal && p->use_native_ortho) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 	c.motionVectorsDilated = sl::Boolean::eFalse;
 	c.motionVectorsJittered = sl::Boolean::eFalse;
 	res = g_sl.set_constants(c, *token, vp);
@@ -907,13 +949,6 @@ static void native_evaluate(const DlssNativeInfo *p_info, void *p_userdata) {
 	if (bridge) {
 		bridge_layouts(list, p_info, false);
 	}
-	// Streamline's once-a-frame bookkeeping (frame counting, freeing what frames in flight let go).
-	if (g_sl.hook_present && g_sl.hook_after_present) {
-		bool skip = false;
-		g_sl.hook_present(nullptr, 0, 0, skip);
-		g_sl.hook_after_present(0);
-		s->presents++;
-	}
 	if (res != sl::Result::eOk) {
 		fail(s, int32_t(res), "slEvaluateFeature failed (Streamline result " + std::to_string(int(res)) + ")");
 		return;
@@ -954,10 +989,14 @@ void ZenithDlssUpscaler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_jitter_sign"), &ZenithDlssUpscaler::get_jitter_sign);
 	ClassDB::bind_method(D_METHOD("set_barrier_mode", "mode"), &ZenithDlssUpscaler::set_barrier_mode);
 	ClassDB::bind_method(D_METHOD("get_barrier_mode"), &ZenithDlssUpscaler::get_barrier_mode);
+	ClassDB::bind_method(D_METHOD("set_skip_reactive", "on"), &ZenithDlssUpscaler::set_skip_reactive);
+	ClassDB::bind_method(D_METHOD("get_skip_reactive"), &ZenithDlssUpscaler::get_skip_reactive);
 	ClassDB::bind_method(D_METHOD("set_fill_motion_vectors", "on"), &ZenithDlssUpscaler::set_fill_motion_vectors);
 	ClassDB::bind_method(D_METHOD("get_fill_motion_vectors"), &ZenithDlssUpscaler::get_fill_motion_vectors);
 	ClassDB::bind_method(D_METHOD("set_fit_render_size", "on"), &ZenithDlssUpscaler::set_fit_render_size);
 	ClassDB::bind_method(D_METHOD("get_fit_render_size"), &ZenithDlssUpscaler::get_fit_render_size);
+	ClassDB::bind_method(D_METHOD("set_ortho_depth_mode", "mode"), &ZenithDlssUpscaler::set_ortho_depth_mode);
+	ClassDB::bind_method(D_METHOD("get_ortho_depth_mode"), &ZenithDlssUpscaler::get_ortho_depth_mode);
 	ClassDB::bind_static_method("ZenithDlssUpscaler", D_METHOD("mode_ratio", "mode"), &ZenithDlssUpscaler::mode_ratio);
 	ClassDB::bind_static_method("ZenithDlssUpscaler", D_METHOD("size_action", "render_size", "optimal", "min_size", "max_size", "skipped_in_a_row"), &ZenithDlssUpscaler::size_action);
 	ClassDB::bind_method(D_METHOD("set_render_scale", "scale"), &ZenithDlssUpscaler::set_render_scale);
@@ -1033,21 +1072,23 @@ PackedStringArray ZenithDlssUpscaler::ngx_modules_loaded() {
 	return found;
 }
 
-int ZenithDlssUpscaler::mode_for(const String &p_quality, float p_scale) {
-	if (p_quality == "native") {
-		return MODE_DLAA;
-	}
-	if (p_quality == "quality") {
-		return MODE_MAX_QUALITY;
-	}
-	if (p_quality == "balanced") {
-		return MODE_BALANCED;
-	}
-	if (p_quality == "performance") {
-		return MODE_MAX_PERFORMANCE;
-	}
-	if (p_quality == "ultra_performance") {
-		return MODE_ULTRA_PERFORMANCE;
+static int mode_for_cstr(const char *p_quality, float p_scale) {
+	if (p_quality) {
+		if (std::strcmp(p_quality, "native") == 0) {
+			return MODE_DLAA;
+		}
+		if (std::strcmp(p_quality, "quality") == 0) {
+			return MODE_MAX_QUALITY;
+		}
+		if (std::strcmp(p_quality, "balanced") == 0) {
+			return MODE_BALANCED;
+		}
+		if (std::strcmp(p_quality, "performance") == 0) {
+			return MODE_MAX_PERFORMANCE;
+		}
+		if (std::strcmp(p_quality, "ultra_performance") == 0) {
+			return MODE_ULTRA_PERFORMANCE;
+		}
 	}
 	// Custom: the mode whose ratio is nearest below the scale (DLSS takes any render size in its mode's range).
 	if (p_scale >= 0.95f) {
@@ -1063,6 +1104,18 @@ int ZenithDlssUpscaler::mode_for(const String &p_quality, float p_scale) {
 		return MODE_MAX_PERFORMANCE;
 	}
 	return MODE_ULTRA_PERFORMANCE;
+}
+
+int ZenithDlssUpscaler::mode_for(const String &p_quality, float p_scale) {
+	CharString u = p_quality.utf8();
+	return mode_for_cstr(u.get_data(), p_scale);
+}
+
+void ZenithDlssUpscaler::set_quality(const String &p_quality) {
+	CharString u = p_quality.utf8();
+	std::lock_guard<std::mutex> lock(cfg_mx_);
+	quality = p_quality;
+	quality_utf8 = u.get_data() ? u.get_data() : "";
 }
 
 float ZenithDlssUpscaler::mode_ratio(int p_mode) {
@@ -1115,7 +1168,11 @@ void ZenithDlssUpscaler::set_render_scale(float p_scale) {
 	if (p_scale <= 0.0f) {
 		return;
 	}
-	render_scale = p_scale;
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		render_scale = p_scale;
+		has_render_scale = true;
+	}
 	if (!upscaler.is_valid()) {
 		return;
 	}
@@ -1137,10 +1194,18 @@ bool ZenithDlssUpscaler::attach(Viewport *p_viewport, const String &nvidia_dir) 
 	state = new State;
 	state->viewport_id = g_next_viewport.fetch_add(1);
 	rs->call("viewport_upscaler_set_requires_motion_vectors", upscaler, true);
-	set_render_scale(float(p_viewport->get_scaling_3d_scale()));
+	float init_scale = float(p_viewport->get_scaling_3d_scale());
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		if (has_render_scale) {
+			init_scale = render_scale;
+		}
+	}
+	set_render_scale(init_scale);
 	rs->call("viewport_upscaler_set_render_callback", upscaler, callable_mp(this, &ZenithDlssUpscaler::_render));
 	viewport = p_viewport->get_viewport_rid();
-	p_viewport->set("scaling_3d_mode", SCALING_3D_MODE_CUSTOM);
+	viewport_obj_id = uint64_t(p_viewport->get_instance_id());
+	p_viewport->set("scaling_3d_mode", zenith_custom_scaling_mode());
 	rs->call("viewport_set_scaling_3d_custom_upscaler", viewport, upscaler);
 	return true;
 }
@@ -1151,13 +1216,22 @@ void ZenithDlssUpscaler::detach() {
 	}
 	RenderingServer *rs = RenderingServer::get_singleton();
 	if (rs) {
-		if (viewport.is_valid()) {
+		Viewport *vp = viewport_obj_id ? Object::cast_to<Viewport>(ObjectDB::get_instance(ObjectID(viewport_obj_id))) : nullptr;
+		if (vp && int(vp->get("scaling_3d_mode")) == zenith_custom_scaling_mode()) {
+			vp->set("scaling_3d_mode", int(Viewport::SCALING_3D_MODE_BILINEAR));
+		}
+		if (vp && viewport.is_valid()) {
 			rs->call("viewport_set_scaling_3d_custom_upscaler", viewport, RID());
 		}
 		rs->free_rid(upscaler);
 	}
 	upscaler = RID();
 	viewport = RID();
+	viewport_obj_id = 0;
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		has_render_scale = false;
+	}
 	_release_state();
 }
 
@@ -1172,6 +1246,9 @@ void ZenithDlssUpscaler::_release_state() {
 		rs->force_sync();
 	}
 	state->fill.release();
+	if (rs) {
+		rs->force_sync();
+	}
 #ifdef ZENITH_DLSS
 	if (state->sl_ready) {
 		wait_queue(state);
@@ -1202,6 +1279,25 @@ void ZenithDlssUpscaler::_render(Object *p_render_data) {
 	if (s->gave_up) {
 		return; // Streamline couldn't start (stats say why); the host goes back to FSR 2.2.
 	}
+	std::string cfg_quality;
+	float cfg_render_scale = 0.67f;
+	int cfg_jitter_sign = 0;
+	int cfg_barrier_mode = 0;
+	bool cfg_fill_mv = true;
+	bool cfg_skip_reactive = false;
+	bool cfg_fit_render_size = true;
+	int cfg_ortho_depth_mode = 0;
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		cfg_quality = quality_utf8;
+		cfg_render_scale = render_scale;
+		cfg_jitter_sign = jitter_sign;
+		cfg_barrier_mode = barrier_mode;
+		cfg_fill_mv = fill_motion_vectors;
+		cfg_skip_reactive = skip_reactive;
+		cfg_fit_render_size = fit_render_size;
+		cfg_ortho_depth_mode = ortho_depth_mode;
+	}
 	Dictionary in = p_render_data->call("get_upscale_inputs");
 	RID color = in.get("color", RID());
 	RID depth = in.get("depth", RID());
@@ -1212,44 +1308,66 @@ void ZenithDlssUpscaler::_render(Object *p_render_data) {
 		s->failures++;
 		return;
 	}
-	if (bool(in.get("orthogonal", false))) {
-		// Zenith falls back to FSR 1 / bilinear for orthographic views before it gets here (Settings).
-		s->failures++;
-		return;
-	}
 	Vector2i render_size = in.get("render_size", Vector2i());
 	Vector2i output_size = in.get("output_size", Vector2i());
+	if (render_size.x < 32 || render_size.y < 32 || output_size.x < 32 || output_size.y < 32) {
+		s->skipped_tiny++;
+		return;
+	}
+	const bool orthogonal = bool(in.get("orthogonal", false));
+	const bool use_native_ortho = (cfg_ortho_depth_mode == 1);
 	Vector2 jitter = in.get("jitter", Vector2());
 	DlssFrameParams *p = new DlssFrameParams{};
 	p->state = s;
-	p->jitter_x = float(jitter.x) * (jitter_sign == 1 ? -1.0f : 1.0f);
-	p->jitter_y = float(jitter.y) * (jitter_sign == 1 || jitter_sign == 2 ? -1.0f : 1.0f);
-	p->render_w = uint32_t(render_size.x > 0 ? render_size.x : 1);
-	p->render_h = uint32_t(render_size.y > 0 ? render_size.y : 1);
-	p->output_w = uint32_t(output_size.x > 0 ? output_size.x : 1);
-	p->output_h = uint32_t(output_size.y > 0 ? output_size.y : 1);
+	p->jitter_x = float(jitter.x) * (cfg_jitter_sign == 1 ? -1.0f : 1.0f);
+	p->jitter_y = float(jitter.y) * (cfg_jitter_sign == 1 || cfg_jitter_sign == 2 ? -1.0f : 1.0f);
+	p->render_w = uint32_t(render_size.x);
+	p->render_h = uint32_t(render_size.y);
+	p->output_w = uint32_t(output_size.x);
+	p->output_h = uint32_t(output_size.y);
 	p->reset = bool(in.get("reset", false));
+	if (s->has_prev_orthogonal && s->prev_orthogonal != orthogonal) {
+		p->reset = true;
+	}
+	s->prev_orthogonal = orthogonal;
+	s->has_prev_orthogonal = true;
+	p->orthogonal = orthogonal;
+	p->use_native_ortho = use_native_ortho;
 	p->z_near = float(in.get("z_near", 0.05));
 	p->z_far = float(in.get("z_far", 4000.0));
 	const double fovy = double(in.get("fovy", 60.0));
 	p->fovy_rad = float(Math::deg_to_rad(fovy));
-	p->mode = mode_for(quality, render_scale);
-	p->barrier_mode = barrier_mode;
-	p->fit_render_size = fit_render_size;
+	p->mode = mode_for_cstr(cfg_quality.c_str(), cfg_render_scale);
+	p->barrier_mode = cfg_barrier_mode;
+	p->fit_render_size = cfg_fit_render_size;
 	Projection reprojection = in.get("reprojection", Projection());
 	columns_of(reprojection, p->reprojection);
 	// The camera's projection as the hook's reprojection has it (Godot's depth correction: y flipped, reversed Z).
 	Projection correction;
 	correction.set_depth_correction(true, true, false);
 	const real_t aspect = real_t(p->render_w) / real_t(p->render_h);
-	columns_of(correction * Projection::create_perspective(real_t(fovy), aspect, real_t(p->z_near), real_t(p->z_far)), p->view_to_clip);
+	if (orthogonal && use_native_ortho) {
+		const double half_h = std::clamp(std::tan(Math::deg_to_rad(fovy) * 0.5), 0.01, 5000.0);
+		const double half_w = half_h * double(aspect);
+		columns_of(correction * Projection::create_orthogonal(real_t(-half_w), real_t(half_w), real_t(-half_h), real_t(half_h), real_t(p->z_near), real_t(p->z_far)), p->view_to_clip);
+	} else {
+		const real_t persp_fovy = orthogonal ? real_t(35.0) : real_t(fovy);
+		columns_of(correction * Projection::create_perspective(persp_fovy, aspect, real_t(p->z_near), real_t(p->z_far)), p->view_to_clip);
+	}
 	// Godot's unwritten motion vectors filled in (a compute pass recorded here, before the evaluate reads it).
-	const RID motion = fill_motion_vectors ? s->fill.process(rd, in) : velocity;
+	// In ortho mode with ortho_depth_mode == 0, sl.dlss does not forward orthographicProjection to NGX, so remap
+	// linear reversed-Z ortho depth to equivalent reversed-Z perspective depth in the same pass.
+	const bool remap_depth = orthogonal && !use_native_ortho;
+	s->fill.write_reactive = !cfg_skip_reactive;
+	s->fill.remap_ortho_depth = remap_depth;
+	const RID filled = (cfg_fill_mv || remap_depth) ? s->fill.process(rd, in) : velocity;
+	const RID motion = cfg_fill_mv ? filled : velocity;
+	const RID depth_tex = (remap_depth && s->fill.remapped_depth().is_valid()) ? s->fill.remapped_depth() : depth;
 	TypedArray<RID> textures;
 	PackedInt32Array usages;
 	textures.push_back(color);
 	usages.push_back(USAGE_TEXTURE_SAMPLE);
-	textures.push_back(depth);
+	textures.push_back(depth_tex);
 	usages.push_back(USAGE_TEXTURE_SAMPLE);
 	textures.push_back(motion);
 	usages.push_back(USAGE_TEXTURE_SAMPLE);
@@ -1264,14 +1382,26 @@ void ZenithDlssUpscaler::_render(Object *p_render_data) {
 
 Dictionary ZenithDlssUpscaler::stats() const {
 	Dictionary d;
-	d["quality"] = quality;
-	d["mode"] = mode_for(quality, render_scale);
-	d["mv_fill"] = fill_motion_vectors;
-	d["fit_render_size"] = fit_render_size;
+	String cfg_quality;
+	float cfg_render_scale = 0.67f;
+	bool cfg_fill_mv = true;
+	bool cfg_fit_render_size = true;
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		cfg_quality = quality;
+		cfg_render_scale = render_scale;
+		cfg_fill_mv = fill_motion_vectors;
+		cfg_fit_render_size = fit_render_size;
+	}
+	d["quality"] = cfg_quality;
+	d["mode"] = mode_for(cfg_quality, cfg_render_scale);
+	d["mv_fill"] = cfg_fill_mv;
+	d["fit_render_size"] = cfg_fit_render_size;
 	if (!state) {
 		d["frames"] = 0;
 		d["evaluated"] = 0;
 		d["failures"] = 0;
+		d["skipped_tiny"] = 0;
 		return d;
 	}
 	const State &k = *state;
@@ -1280,6 +1410,7 @@ Dictionary ZenithDlssUpscaler::stats() const {
 	d["failures"] = k.failures.load();
 	d["resets"] = k.resets.load();
 	d["presents"] = k.presents.load();
+	d["skipped_tiny"] = k.skipped_tiny.load();
 	d["api"] = int64_t(k.api.load());
 	d["barrier_model"] = int64_t(k.barrier_model.load());
 	d["last_result"] = int64_t(k.last_result.load());

@@ -48,6 +48,7 @@ SCRIPTS = REPO / "client" / "scripts"
 FILES = [
     "ui/factorio/model_preview.gd",
     "world/ghosts.gd",
+    "world/render_warm.gd",
     "world/pipe_covers.gd",
     "world/decoratives.gd",
     "world/sprite_standins.gd",

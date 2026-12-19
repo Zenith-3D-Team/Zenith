@@ -231,6 +231,16 @@ n_on = sum(1 for r in hp_on["reads"])
 check(n_on < n_off * 0.8, f"hand puts: fewer sl reads than with the switch off ({n_on} vs {n_off})")
 print(f"  hand puts: sl reads {n_off} -> {n_on}; hsw {c['hand_records']} records, {c['hand_bytes']} bytes "
       f"({c['hand_bytes'] / max(1, c['hand_records']):.1f} a record); counts {c}")
+hp_cov = lua.eval("""
+function(u)
+  local b = storage.f3d.bs
+  local a = b and b.actors and b.actors[u]
+  local hm = package.loaded["scripts.belt_sim_hand"]
+  return { conf = a and a.conf or 0, covered = hm.covered(b, u) }
+end
+""")(int(hp_on["puts"][0].ins.unit_number))
+check(int(hp_cov["conf"]) >= 850 and bool(hp_cov["covered"]),
+      f"hand puts: high confidence reaches >=850 and hand.covered() returns true ({dict(hp_cov)})")
 
 # 4. hand_verify 0: every put read, every forecast judged (right: the item where the swing said, on the tick said).
 hp_v0 = hp_scene(True, {"hp": 1}, verify=0, block=None)
@@ -374,4 +384,95 @@ for name in ("hand_puts", "hand_verify"):
     F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": name + " default"}))
 tick(2)
 F.multiplayer = hp_mp_was
+F.take_sent()
+
+# Stack-inserter `hsw.bs`, `a.sp == false` put-read non-skip under normal pressure:
+fresh_world()
+ST = SM_ST = g.defines.entity_status
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 4})
+hp_opt("hand_puts on")
+hp_opt("hand_p 6")
+hp_opt("mach_anchor off")
+PutChain.uid = 83000
+
+def _spawn_stack_chain(cx, cy, bs_cap):
+    m = spawn("wooden-chest", cx, cy, force="player")
+    m.get_inventory(g.defines.inventory.chest).insert(lua.table_from({"name": "iron-plate", "count": 50}))
+    b = spawn("transport-belt", cx, cy + 3, force="player", direction=4)
+    ins = spawn("stack-inserter", cx, cy + 2, force="player")
+    ins.belt_stack_size_override = bs_cap
+    ins.pickup_target, ins.drop_target = m, b
+    ins.pickup_position = lua.table_from({"x": cx, "y": cy + 1})
+    ins.drop_position = lua.table_from({"x": cx, "y": cy + 3.2})
+    ins.status = SM_ST.waiting_for_source_items
+    F.set_hand(ins, cx, cy + 1, None)
+    for ent in (b, m, ins):
+        F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+    return m, ins, b
+
+st_m1, st_i1, st_b1 = _spawn_stack_chain(HP_X + 12, HP_Y, 4)
+st_m2, st_i2, st_b2 = _spawn_stack_chain(HP_X + 16, HP_Y, 3)
+u_st1, u_st2 = int(st_i1.unit_number), int(st_i2.unit_number)
+h_bs = {**HP_HELLO, "sid": "hand-bs", "hp": 1, "w": 0}
+send(h_bs)
+send({"t": "focus", "x": fixed(HP_X), "y": fixed(HP_Y), "r": 64})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+tick(1)
+take()
+for _ in range(60):
+    tick(1)
+    take()
+    ready = lua.eval(f"function() local b = storage.f3d.bs return b and not b.scanning and b.actors[{u_st1}] ~= nil and b.actors[{u_st2}] ~= nil end")()
+    if ready:
+        break
+
+# Seed st_i1 actor with a.sp = false and recent a.hv = game.tick under normal pressure (p = 0 < hand_p):
+# verify_due() returns false, yet has_spot (type(a.sp) == "table") is false so skip_put must stay false.
+lua.execute(f"""
+  local a = storage.f3d.bs.actors[{u_st1}]
+  assert(a ~= nil, "st_i1 actor not registered")
+  a.sp = false
+  a.hv = game.tick
+""")
+bsm_st = g.package.loaded["scripts.belt_sim"]
+skip_put_0 = int(bsm_st.counts.hand_skip_put or 0)
+ins_reads_0 = int(bsm_st.counts.ins_reads or 0)
+
+# Perform simultaneous swings on st_i1 (stack=4) and st_i2 (stack=3) under normal pressure:
+# drop on step 11 (matches HandChain 12-tick swing landing window from step 0 pickup) so st_i2 judges on-time and learns a.sp.
+# Ensure pickup begins on an actor check boundary (`tick % 6 == 0`) by aligning first.
+while int(g.game.tick) % 6 != 5:
+    tick(1)
+    take()
+F.set_hand(st_i1, HP_X + 12, HP_Y + 1, "iron-plate", 4)
+F.set_hand(st_i2, HP_X + 16, HP_Y + 1, "iron-plate", 3)
+hsw_bs_msgs = []
+for step in range(25):
+    if step == 6:
+        F.set_hand(st_i1, HP_X + 12, HP_Y + 2.5, "iron-plate", 4)
+        F.set_hand(st_i2, HP_X + 16, HP_Y + 2.5, "iron-plate", 3)
+    elif step == 12:
+        F.put_on_belt(st_b1, 2, "iron-plate", 0.5, 83001, None, None, 4)
+        F.set_hand(st_i1, HP_X + 12, HP_Y + 3.2, None, 0)
+        F.put_on_belt(st_b2, 2, "iron-plate", 0.5, 83002, None, None, 3)
+        F.set_hand(st_i2, HP_X + 16, HP_Y + 3.2, None, 0)
+    tick(1)
+    hsw_bs_msgs.extend(of_type(take(), "hsw"))
+
+skip_put_1 = int(bsm_st.counts.hand_skip_put or 0)
+ins_reads_1 = int(bsm_st.counts.ins_reads or 0)
+sp_st2 = lua.eval(f"function() local a = storage.f3d.bs.actors[{u_st2}] return a and type(a.sp) or 'nil' end")()
+bs_seen = [m.get("bs") for m in hsw_bs_msgs if m.get("bs")]
+expected_sorted = sorted([(u_st1, 4), (u_st2, 3)])
+expected_bs = [v for pair in expected_sorted for v in pair]
+check(skip_put_1 == skip_put_0 and ins_reads_1 > ins_reads_0 and sp_st2 == "table",
+      f"hand_puts sp=false does not skip put read (skip_put {skip_put_0}->{skip_put_1}, ins_reads {ins_reads_0}->{ins_reads_1}, sp_st2={sp_st2})")
+check(any(bs == expected_bs for bs in bs_seen),
+      f"hand_puts hsw emits sorted bs [unit, belt_stack, ...] for stack-inserters: seen={bs_seen}, expected={expected_bs}")
+
+# Reset options cleanly
+for name in ("hand_puts", "hand_verify", "hand_p", "mach_anchor"):
+    F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": name + " default"}))
+tick(2)
 F.take_sent()

@@ -17,6 +17,7 @@ import json
 import pathlib
 import random
 import re
+import struct
 import sys
 
 from lupa import lua52
@@ -144,19 +145,37 @@ def tick(n, what):
 BINARY = {"datagrams": 0, "mv": 0, "v3": 0}  # binary datagrams seen, and with an mv frame (roughly)
 
 
+def _check_datagram(data, is_bin, out):
+    BINARY["datagrams"] += 1 if is_bin else 0
+    BINARY["mv"] += 1 if is_bin and bytes((protocol.KIND_MV, 0)) in data else 0
+    BINARY["v3"] += 1 if is_bin and bytes((protocol.KIND_ENTS, protocol.FLAG_RELIABLE)) in data else 0
+    for msg in protocol.split_datagram(data):
+        for problem in protocol.problems(msg):
+            check(False, f"protocol after fuzzing: {problem}")
+        out.append(msg)
+
+
 def take():
     out = []
     for item in F.take_sent().values():
         # A fuzzed hello can ask for joined datagrams (`b`): several messages, a line each; or for
-        # binary frames (`bin`), which fake_factorio hands over as hex.
-        data = bytes.fromhex(item[2]) if item[3] else str(item[2])
-        BINARY["datagrams"] += 1 if item[3] else 0
-        BINARY["mv"] += 1 if item[3] and bytes((protocol.KIND_MV, 0)) in data else 0
-        BINARY["v3"] += 1 if item[3] and bytes((protocol.KIND_ENTS, protocol.FLAG_RELIABLE)) in data else 0
-        for msg in protocol.split_datagram(data):
-            for problem in protocol.problems(msg):
-                check(False, f"protocol after fuzzing: {problem}")
-            out.append(msg)
+        # binary frames (`bin`), which fake_factorio hands over as hex; or `mux` frames, which
+        # start with [client_port u16][len u32].
+        if item[3] == "mux":
+            raw = bytes.fromhex(item[2])
+            pos = 0
+            while pos + 6 <= len(raw):
+                _cport, n = struct.unpack_from("<HI", raw, pos)
+                pos += 6
+                payload = raw[pos : pos + n]
+                pos += n
+                is_bin = payload[:1] == b"\xf3"
+                _check_datagram(payload if is_bin else payload.decode("utf-8"), is_bin, out)
+            check(pos == len(raw), f"protocol after fuzzing: trailing bytes in mux datagram ({len(raw) - pos})")
+        else:
+            is_bin = bool(item[3])
+            data = bytes.fromhex(item[2]) if is_bin else str(item[2])
+            _check_datagram(data, is_bin, out)
     return out
 
 
@@ -229,6 +248,18 @@ def main():
     F.spawn("assembling-machine-1", 6.5, 6.5, lua.table_from({"force": "player"}))
     F.spawn("transport-belt", 3.5, 6.5, lua.table_from({"force": "player"}))
     F.on_init()
+    lua.execute("""
+      local real_send_udp = helpers.send_udp
+      helpers.send_udp = function(port, data, who)
+        local b1 = type(data) == "string" and data:byte(1) or 0
+        if b1 ~= 0x7B and b1 ~= 0xF3 then
+          assert(who == nil or who == 0)
+          F.sent[#F.sent + 1] = { port, (data:gsub(".", function(c) return string.format("%02x", c:byte()) end)), "mux" }
+          return
+        end
+        return real_send_udp(port, data, who)
+      end
+    """)
     hello("fuzz", 0)
     tick(3, "the first hello")
     send({"t": "sub", "c": [[0, 0], [-1, 0], [0, -1], [-1, -1]]})

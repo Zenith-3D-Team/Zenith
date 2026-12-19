@@ -46,7 +46,7 @@ gear icon: the wordmark in the main menu and the application's icon, with the ot
 [client/assets/branding/](client/assets/branding/). They're his, used with his permission, and not
 under the GPL (the folder's README). He is also working on Zenith's future 3D
 models: the textured transport belts (with their curves and start and end pieces), splitters,
-underground belts, inserters and burner mining drill in the development builds' Zenith model pack
+underground belts, inserters, burner mining drill, assembling machine 1, gun turret and engineer armour in the development builds' Zenith model pack
 (`models/Zenith.zip`) are his, used with his permission, and not under the GPL.
 
 ## Weather audio (Immersive Weather add-on)

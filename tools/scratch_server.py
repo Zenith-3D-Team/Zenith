@@ -140,6 +140,7 @@ class ScratchServer:
         self.password_file = self.data_dir / "rcon-password.txt"
         self.save_path = pathlib.Path(save_path) if save_path else (self.saves_dir / "scratch.zip")
         self.proc: subprocess.Popen[bytes] | None = None
+        self.timings: dict[str, float] = {}  # seconds: create_map_s (when a map is made), rcon_ready_s (start to RCON)
 
     def prepare(self) -> None:
         """Create temp directories, config.ini, mod junctions, and map if needed."""
@@ -167,7 +168,9 @@ class ScratchServer:
             ]
             if self.seed != 0:
                 cmd.extend(["--map-gen-seed", str(self.seed)])
+            t_create = time.monotonic()
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self.timings["create_map_s"] = round(time.monotonic() - t_create, 1)
 
     def start(self, wait_timeout: float = 30.0) -> None:
         """Prepare the scratch workspace and launch the headless server on 127.0.0.1."""
@@ -195,7 +198,10 @@ class ScratchServer:
         finally:
             log_file.close()
 
-        if wait_timeout > 0 and not self.wait_ready(timeout=wait_timeout):
+        t_ready = time.monotonic()
+        ok = wait_timeout <= 0 or self.wait_ready(timeout=wait_timeout)
+        self.timings["rcon_ready_s"] = round(time.monotonic() - t_ready, 1)
+        if not ok:
             self.stop()
             raise TimeoutError(f"ScratchServer RCON on {LOCALHOST}:{self.rcon_port} did not become ready")
 

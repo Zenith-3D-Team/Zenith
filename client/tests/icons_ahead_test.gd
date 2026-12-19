@@ -29,6 +29,7 @@ class FakeModel:
 	signal inventory_changed
 	signal recipes_changed
 	var techs := {}
+	var techs_rev := 0
 	var main_slots: Array = []
 	var other_slots := {}
 	var recipes: Array = []
@@ -185,6 +186,40 @@ func _run() -> void:
 	_check(IconsAhead._jobs.is_empty(), "after leaving: no technology read left")
 	_check(Kit._icon_jobs.is_empty(), "after leaving: no item read left")
 	quit_node.free()
+
+	# 7. (lt-main-trim-s5, --icons-ahead-scan) Research progress (research_changed with the same technology list) scans
+	# nothing again; a new list (techs_rev) does; `old` scans on every research_changed as before.
+	for old in [false, true]:
+		IconsAhead.scan_old = old
+		var sm := _model(TECHS)
+		var sn: Node = IconsAhead.new(sm)
+		root.add_child(sn)
+		await _run_until_idle(sn)
+		var t_scans := IconsAhead.tech_scans
+		var i_scans := IconsAhead.item_scans
+		for i in 20:
+			sm.research_changed.emit()
+			await process_frame
+		var mode := "old" if old else "list"
+		if old:
+			_check(IconsAhead.tech_scans - t_scans == 20 and IconsAhead.item_scans - i_scans == 20,
+				"old: every research_changed scans again (%d, %d)" % [IconsAhead.tech_scans - t_scans, IconsAhead.item_scans - i_scans])
+		else:
+			_check(IconsAhead.tech_scans == t_scans and IconsAhead.item_scans == i_scans,
+				"list: research progress scans nothing (%d, %d)" % [IconsAhead.tech_scans - t_scans, IconsAhead.item_scans - i_scans])
+		sm.techs_rev += 1
+		sm.techs["no-such-tech-new"] = {"order": "z", "state": 1, "ingredients": [], "prerequisites": []}
+		t_scans = IconsAhead.tech_scans
+		sm.research_changed.emit()
+		await process_frame
+		_check(IconsAhead.tech_scans == t_scans + 1, "%s: a new technology list scans again" % mode)
+		sm.inventory_changed.emit()
+		i_scans = IconsAhead.item_scans
+		await process_frame
+		_check(IconsAhead.item_scans == i_scans + 1, "%s: an inventory change scans the items" % mode)
+		root.remove_child(sn)
+		sn.free()
+	IconsAhead.scan_old = false
 
 	print("ICONS AHEAD FAILS: %d" % _fails)
 	quit(1 if _fails > 0 else 0)

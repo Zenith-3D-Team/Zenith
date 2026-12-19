@@ -15,6 +15,9 @@ extends RefCounted
 
 ## Factorio's "section/key" -> [Zenith's section, key, kind]. Kinds: "volume" (0 to 1), "bool",
 ## "minutes" (an int, 0: never), "wagons" (an int, 0 to train_vis.gd MAX_LENGTH).
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := &"MenuCoreNative"
+
 const MAP := {
 	"sound/master-volume": ["sound", "master", "volume"],
 	"sound/game-effects-volume": ["sound", "effects", "volume"],
@@ -60,6 +63,16 @@ const UI_SCALES := ["0.75", "1.0", "1.25", "1.5", "1.75", "2.0"]
 const COLOR_FILTERS := ["protanopia", "deuteranopia", "tritanopia", "protanopia-correction",
 	"deuteranopia-correction", "tritanopia-correction"]
 
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if _nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(NATIVE_CLASS):
+			_nat = ClassDB.instantiate(NATIVE_CLASS)
+	return _nat
+
 
 ## {Zenith section: {key: value}} for what is set in Factorio's config.ini, or {} without one.
 ## The language is under "general": "locale" (not a Zenith setting: locale_names.gd's).
@@ -72,6 +85,9 @@ static func read() -> Dictionary:
 
 ## The same from config.ini's text.
 static func values_from(text: String) -> Dictionary:
+	var nat := _native()
+	if nat != null:
+		return nat.call("factorio_values_from", text)
 	var lines := parse(text)
 	var out := {}
 	for name in lines:
@@ -146,6 +162,9 @@ static func _ui_scale(lines: Dictionary) -> String:
 
 ## config.ini's set lines (not "; " comments) as "section/key" -> value, [controls] left out.
 static func parse(text: String) -> Dictionary:
+	var nat := _native()
+	if nat != null:
+		return nat.call("factorio_parse_ini", text)
 	var out := {}
 	var section := ""
 	for raw in text.split("\n"):

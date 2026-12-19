@@ -290,7 +290,7 @@ func _settings_rows(api) -> void:
 		return
 	_page.add_child(Kit.label("Settings", "FHeading"))
 	var grid: GridContainer = null
-	var section := "\u0000"
+	var section := "\u0001"
 	for def: Dictionary in defs:
 		if str(def["section"]) != section:
 			section = str(def["section"])

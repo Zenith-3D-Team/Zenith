@@ -12,7 +12,7 @@ var model
 var body := VBoxContainer.new()
 var search := ""
 var title_label: Label
-var _search_box := LineEdit.new()
+var _search_box: LineEdit = null
 
 
 func _init_frame(title: String, searchable := true) -> void:
@@ -26,6 +26,7 @@ func _init_frame(title: String, searchable := true) -> void:
 	title_label = bar.get_child(0)
 	(bar.get_child(bar.get_child_count() - 1) as Button).pressed.connect(func() -> void: open(false))
 	if searchable:
+		_search_box = LineEdit.new()
 		_search_box.placeholder_text = "Search"
 		_search_box.custom_minimum_size = Kit.pxv(180, 24)
 		_search_box.visible = false
@@ -64,6 +65,8 @@ func toggle() -> void:
 
 
 func toggle_search() -> void:
+	if _search_box == null:
+		return
 	_search_box.visible = not _search_box.visible
 	if _search_box.visible:
 		_search_box.grab_focus()
@@ -92,7 +95,7 @@ func _process(_delta: float) -> void:
 
 func _unhandled_key_input(event: InputEvent) -> void:
 	var k := event as InputEventKey
-	if visible and k != null and k.pressed and k.ctrl_pressed and k.keycode == KEY_F and _search_box.get_parent() != null:
+	if visible and k != null and k.pressed and k.ctrl_pressed and k.keycode == KEY_F and _search_box != null and _search_box.get_parent() != null:
 		toggle_search()
 		get_viewport().set_input_as_handled()
 

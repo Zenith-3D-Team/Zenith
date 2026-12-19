@@ -478,7 +478,7 @@ def main():
     ap.add_argument("--long-idle", type=float, default=35.0, help="minutes of idle for the session that starts past --long-idle-after")
     ap.add_argument("--long-idle-after", type=float, default=0.5, help="fraction of --hours")
     ap.add_argument("--addons", default="", help="a folder of add-ons (the release's zips) to run with the driver")
-    ap.add_argument("--godot", default="", help="Godot's console exe (default: tools/check.py's lookup: GODOT, PATH, ~/Tools/Godot)")
+    ap.add_argument("--godot", default="", help="Godot's console exe (default: tools/check.py's lookup: Godot 4.8 from $GODOT, else our 4.8 build)")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--factorio", default="", help="factorio.exe (run-server.ps1 looks for it when not given)")
     ap.add_argument("--port-base", type=int, default=36500)

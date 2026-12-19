@@ -18,6 +18,7 @@ const TerrainMesher := preload("res://scripts/world/terrain_mesher.gd")
 const TerrainTextures := preload("res://scripts/world/terrain_textures.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
+const SunShadows := preload("res://scripts/world/sun_shadows.gd")
 const CliffWall := preload("res://scripts/world/cliff_wall.gd")
 const StallWatchdog := preload("res://scripts/debug/stall_watchdog.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
@@ -33,6 +34,7 @@ const ViewAhead := preload("res://scripts/world/view_ahead.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const CHUNK := 32
 const SUBSCRIBE_REFRESH := 5.0  # resend the subscription now and then in case it was lost
@@ -99,7 +101,11 @@ const MOVING_SPEED := 3.0  # tiles a second the focus moves at before its way co
 const BEHIND := 3
 const MOVING_FOR := 1.5  # seconds after the focus last changed chunk that it counts as moving
 const JUMP_CHUNKS := 3  # the focus changing chunk by more than this is a jump, not moving
+static var focus_fast_walk := Switches.on("--focus-fast-walk", true)
 const FOCUS_INTERVAL := 0.25
+const FOCUS_FAST_INTERVAL := 0.10
+const FOCUS_FAST_DIST := 3.0
+const FOCUS_TELEPORT_DIST := 16.0
 # Main-thread time a frame may spend rebuilding chunks' entities is their slice in frame_budget.gd
 # (`build`, at least one rebuilt): a busy chunk takes 10-30 ms, and six of them in a frame made
 # walking into a big base stutter.
@@ -133,6 +139,9 @@ const WATCHDOG_INTERVAL := 3.0
 ## A chunk's entities were redrawn (something in it changed) or it was unloaded. Overlays drawn
 ## from entity records (wires, ghosts, marks) rebuild from this.
 signal entities_changed(chunk: Vector2i)
+## A cliff in `chunk` was added, removed, or updated (Q6, `--cliff-terrain-fast`): Terrain Elevation
+## listens via addon_terrain.gd to fast-path re-terracing.
+signal cliff_changed(chunk: Vector2i)
 ## A record's Alt-mode arrows changed without the chunk being drawn again (`aiu` fa).
 signal alt_changed(chunk: Vector2i)
 ## Tiles in a chunk were laid or mined (`tiles`); a snapshot's new ground comes with entities_changed.
@@ -176,6 +185,7 @@ class Rec:
 	## The cache as one Array for ChunkBuildNative.collect_rows (one read instead of six): [mesh, parts, xform,
 	## is_belt, belt kind, rings], set with the fields above.
 	var cache_row = null
+	var store_id := 0
 
 
 ## --world-fast-add=off: classify entity prototypes and connect neighbours individually per record as before.
@@ -209,6 +219,11 @@ static var stream_lookahead := Switches.on("--stream-lookahead")
 static var fast_edit_rebuild := Switches.on("--fast-edit-rebuild")
 ## --fast-edit-coalesce=off: disables 35 ms burst coalescing on repeated live edits to the same chunk.
 static var fast_edit_coalesce := not (Switches.has("--fast-edit-coalesce=off"))
+## --cliff-terrain-fast=off: disables immediate CliffWall/FarChunks invalidation and cliff_changed
+## notifications when a cliff is added, deleted, or updated (Q6).
+static var cliff_terrain_fast := Switches.on("--cliff-terrain-fast")
+## --shot-release-fast=off: legacy throttled hide queue, DH unload holds, and unboosted LOD/far settle after a shot.
+static var shot_release_fast := Switches.on("--shot-release-fast")
 const LIVE_COALESCE_MSEC := 35
 
 
@@ -379,7 +394,7 @@ const MINED_EARLY_MSEC := 3000
 var _unloaded: Array = []  # ChunkViews no longer wanted, still to free
 var _dirty_terrain := {}
 var silo_positions := {}  # unit -> Vector2: rocket silos currently loaded (for terrain shaft holes and 3D shafts)
-var _silo_hole_spec_seen := Vector3(0.0, 0.0, 2.60)
+var _silo_revision_seen := -1
 var _terrain_jobs := {}  # Vector2i -> [task id, TerrainMesher, ChunkView, signature, own signature]
 ## Terrain meshes kept by Vector3i(surface index, cx, cy): [signature, ArrayMesh, variant slots,
 ## its own tiles' signature], oldest first. A chunk drawn again with the same ground round it (back
@@ -411,6 +426,12 @@ var dh_handoff_ready: Callable
 var _dh_unloading := {}  # ChunkView -> Array [coord: Vector2i, start_msec: int]
 var _dh_unloading_by_coord := {}  # Vector2i -> Array[ChunkView]
 var _staged_snap := {}  # Vector2i -> Dictionary: double-buffered snapshot replacement
+## Staged chunk commits sliced across frames (forget + ents slices + delta replay) so walking
+## across dense chunk boundaries never hits a single-frame `ch_a_forget` / `add_rec` spike.
+static var staged_commit_slice := Switches.on("--staged-commit-slice")
+const STAGED_FORGET_SLICE := 128
+var _committing_snap := {}  # Vector2i -> Dictionary: active sliced staged commit
+var _commit_gen := 0
 var _optimistic_rv := {}  # Vector2i -> [rs, rv, n] for optimistically hydrated ChunkViews
 var _optimistic_queue: Array[Vector2i] = []
 var _optimistic_pending := {}  # Vector2i -> true
@@ -427,9 +448,91 @@ var _disk_cache_hash := 0
 var _disk_cache_proto_ver := -1
 var _disk_cache_proto_counts := Vector2i(-1, -1)
 var _focus_vel := Vector2.ZERO
+var _store: Object = _create_store()
+var _next_static_store_id := -1
+var _static_recs := {}  # negative store_id -> Rec
+var _lod_band_buf := PackedFloat64Array()
 ## Main-thread time by part of this node's _process, microseconds so far (for --stutter-probe:
 ## kept only while it runs, Probing.on).
 var prof := {}
+
+
+static var _hot_inst: RefCounted = null
+
+
+static func _create_store() -> Object:
+	if NativeLibrary.ensure() and ClassDB.class_exists(&"WorldStoreNative"):
+		return ClassDB.instantiate(&"WorldStoreNative")
+	return null
+
+
+static func _hot_native() -> RefCounted:
+	if _hot_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldBridgeHotNative"):
+			_hot_inst = ClassDB.instantiate(&"WorldBridgeHotNative")
+	return _hot_inst
+
+
+func _init() -> void:
+	if _store != null:
+		protos.bind_store(_store)
+
+
+func _sync_protos() -> void:
+	if _store != null and protos._store != _store:
+		protos.bind_store(_store)
+
+
+func _assign_store_id(r: Rec) -> int:
+	if r.unit > 0:
+		r.store_id = r.unit
+		return r.unit
+	if r.store_id == 0:
+		r.store_id = _next_static_store_id
+		_next_static_store_id -= 1
+	_static_recs[r.store_id] = r
+	return r.store_id
+
+
+func _rec_from_store_id(id: int) -> Rec:
+	if id > 0:
+		return entities.get(id)
+	if id < 0:
+		return _static_recs.get(id)
+	return null
+
+
+func _upsert_to_store(r: Rec, pf: int) -> void:
+	if _store == null:
+		return
+	_sync_protos()
+	var sid := _assign_store_id(r)
+	var gh_id := 0
+	var eflags := 0
+	var pc_in := -1
+	if r.extra.has("hid"):
+		eflags |= 1
+	if r.extra.has("gh"):
+		eflags |= 2
+		gh_id = int(r.extra["gh"])
+	if r.extra.has("tg"):
+		eflags |= 4
+	if (pf & ProtoDB.PF_PIPE_ANY) != 0:
+		if r.extra.has("pc_mod"):
+			eflags |= 8
+			pc_in = int(r.extra.get("pc", 0))
+		elif r.extra.has("pc"):
+			pc_in = int(r.extra["pc"])
+	if (pf & ProtoDB.PF_BELT) != 0:
+		if str(r.extra.get("u", "")) == "o":
+			eflags |= 16
+		var bshape: Variant = r.extra.get("s")
+		if bshape == "l":
+			eflags |= 32
+		elif bshape == "r":
+			eflags |= 64
+	_store.upsert_entity(sid, r.proto_id, r.fixed.x, r.fixed.y, r.dir, gh_id, eflags, pc_in)
 
 
 func _prof(key: String, t0: int) -> void:
@@ -450,6 +553,13 @@ class FrameEnd extends Node:
 
 	func _process(_delta: float) -> void:
 		Budget.frame_end()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		for n: Variant in [animator, far_chunks, behind_cull]:
+			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+				(n as Node).free()
 
 
 func _ready() -> void:
@@ -473,10 +583,12 @@ func _ready() -> void:
 		add_child(probe)
 	for arg in Switches.args():
 		if arg.begins_with("--stutter-probe="):
-			var stutter: Node = preload("res://scripts/debug/stutter_probe.gd").new()
-			stutter.world = self
-			stutter.out_path = arg.get_slice("=", 1)
-			add_child(stutter)
+			var stutter_script := load("res://scripts/debug/stutter_probe.gd") as Script
+			if stutter_script != null:
+				var stutter: Node = stutter_script.new()
+				stutter.world = self
+				stutter.out_path = arg.get_slice("=", 1)
+				add_child(stutter)
 		if arg.begins_with("--flicker-probe="):
 			var flicker: Node = preload("res://scripts/debug/flicker_probe.gd").new()
 			flicker.world = self
@@ -546,7 +658,14 @@ func reset(keep_protos := false, next_surface := -1, keep_cache := false) -> voi
 	_lod_fast_moving = false
 	_live.clear()
 	_warm.clear()
+	_pip.clear()
+	_pip_rect = Rect2i()
+	_pip_have = []
 	entities.clear()
+	_static_recs.clear()
+	_next_static_store_id = -1
+	if _store != null:
+		_store.clear_entities()
 	_mined_early.clear()
 	_ghosts.clear()
 	_ghosts_by_chunk.clear()
@@ -611,6 +730,8 @@ func reset(keep_protos := false, next_surface := -1, keep_cache := false) -> voi
 	_waiting_gfx.clear()
 	_held_reveal.clear()
 	_staged_snap.clear()
+	_committing_snap.clear()
+	_commit_gen += 1
 	_optimistic_rv.clear()
 	_optimistic_queue.clear()
 	_optimistic_pending.clear()
@@ -717,6 +838,8 @@ func handle(msg: Dictionary) -> void:
 				if not _replaying:
 					if _staged_snap.has(tc):
 						(_staged_snap[tc]["deltas"] as Array).append(msg.duplicate(true))
+					elif _committing_snap.has(tc):
+						(_committing_snap[tc]["deltas"] as Array).append(msg.duplicate(true))
 					var unit := int(e[0])
 					if unit > 0:
 						var prev: Rec = entities.get(unit)
@@ -728,6 +851,11 @@ func handle(msg: Dictionary) -> void:
 			_add(e)
 			if str(msg.get("t", "")) == "add":
 				_clear_remnants_under(e)
+			if cliff_terrain_fast and not _replaying and e is Array and e.size() >= 4:
+				var ep: ProtoDB.EntityProto = protos.entity(int(e[1]))
+				if (ep != null and ep.type == "cliff") or (e.size() >= 6 and e[5] is Dictionary and (e[5] as Dictionary).has("co")):
+					var cpos := Vector2(int(e[2]), int(e[3])) / 256.0
+					_notify_cliff_changed(chunk_of(cpos), cpos)
 			_marking_live = false
 		"del":
 			_marking_live = fast_edit_rebuild and not _replaying
@@ -747,15 +875,33 @@ func handle(msg: Dictionary) -> void:
 				if gone != null:
 					if _staged_snap.has(gone.chunk):
 						(_staged_snap[gone.chunk]["deltas"] as Array).append(msg.duplicate(true))
+					elif _committing_snap.has(gone.chunk):
+						(_committing_snap[gone.chunk]["deltas"] as Array).append(msg.duplicate(true))
 					_record_delta(gone.chunk, msg)
 				elif unit <= 0:
 					var dc := chunk_of(Vector2(int(msg.get("x", 0)), int(msg.get("y", 0))) / 256.0)
 					if _staged_snap.has(dc):
 						(_staged_snap[dc]["deltas"] as Array).append(msg.duplicate(true))
+					elif _committing_snap.has(dc):
+						(_committing_snap[dc]["deltas"] as Array).append(msg.duplicate(true))
 					_record_delta(dc, msg)
+				elif not _committing_snap.is_empty():
+					for cc: Vector2i in _committing_snap.keys():
+						var cst: Dictionary = _committing_snap[cc]
+						var fg: Variant = cst.get("forgotten")
+						if fg is Dictionary and (fg as Dictionary).has(key):
+							(cst["deltas"] as Array).append(msg.duplicate(true))
+							_record_delta(cc, msg)
+							break
 			_remove(key)
 			_unlink_pipes(gone)
 			_mined_early.erase(key)
+			if cliff_terrain_fast and not _replaying:
+				var del_proto: ProtoDB.EntityProto = protos.entity(gone.proto_id if gone != null else int(msg.get("p", 0)))
+				if (del_proto != null and del_proto.type == "cliff") or (gone != null and gone.extra.has("co")):
+					var cpos: Vector2 = gone.pos if gone != null else Vector2(int(msg.get("x", 0)), int(msg.get("y", 0))) / 256.0
+					var cc: Vector2i = gone.chunk if gone != null else chunk_of(cpos)
+					_notify_cliff_changed(cc, cpos)
 			_marking_live = false
 		"tiles":
 			_marking_live = fast_edit_rebuild and not _replaying
@@ -1042,6 +1188,13 @@ func _apply_ents_message(msg: Dictionary) -> void:
 ## optimistic queue's sort below).
 static var ents_slice := Switches.on("--ents-slice")
 const ENTS_SLICE := 64
+const ENTS_SLICE_TIGHT := 24
+## --ents-slice-tight=off: slice packed `ents` messages by 64 instead of 24 records per replay step.
+static var ents_slice_tight := Switches.on("--ents-slice-tight")
+
+
+static func ents_slice_size() -> int:
+	return ENTS_SLICE_TIGHT if ents_slice_tight else ENTS_SLICE
 
 
 ## How many records a packed `ents` message holds.
@@ -1054,7 +1207,7 @@ static func _ents_count(msg: Dictionary) -> int:
 
 ## Whether an `ents` message is applied in slices (ents_slice, packed, more than one slice).
 static func _ents_sliced(msg: Dictionary) -> bool:
-	return ents_slice and _ents_count(msg) > ENTS_SLICE
+	return ents_slice and _ents_count(msg) > ents_slice_size()
 
 
 ## Records [from, to) of a packed `ents` message, `xc` its `xi` cursor at `from`; returns the cursor at `to`. The last
@@ -1082,10 +1235,11 @@ func _apply_ents_live_sliced(msg: Dictionary) -> void:
 	var cursors := _xi_cursors(msg, n)
 	var queue: Array = []
 	var cv: Variant = chunks.get(c)
+	var slice_n := ents_slice_size()
 	for k in range(1, cursors.size()):
-		var from := k * ENTS_SLICE
-		queue.append([_ents_slice_next.bind(msg, c, cv, from, mini(from + ENTS_SLICE, n), cursors[k]), {"t": "ents_slice"}])  # (kind replay:ents_slice)
-	_apply_ents_range(msg, 0, mini(ENTS_SLICE, n), 0)
+		var from := k * slice_n
+		queue.append([_ents_slice_next.bind(msg, c, cv, from, mini(from + slice_n, n), cursors[k]), {"t": "ents_slice"}])  # (kind replay:ents_slice)
+	_apply_ents_range(msg, 0, mini(slice_n, n), 0)
 	Bridge.requeue_front(queue)
 
 
@@ -1096,19 +1250,8 @@ static func _xi_cursors(msg: Dictionary, n: int) -> PackedInt32Array:
 	var xe: Variant = msg.get("xe", [])
 	if not (xe is Array) or not WireDecode.packed(xi):
 		xi = PackedInt32Array()
-	var nx: int = mini(xi.size(), (xe as Array).size()) if xe is Array else 0
-	var out := PackedInt32Array()
-	var x := 0
-	var next_i := 0
-	var b := 0
-	while b < n:
-		out.append(x)
-		b += ENTS_SLICE
-		while x < nx and int(xi[x]) >= next_i and int(xi[x]) < mini(b, n):
-			next_i = int(xi[x]) + 1
-			x += 1
-		next_i = maxi(next_i, mini(b, n))
-	return out
+	var xe_size: int = (xe as Array).size() if xe is Array else 0
+	return _hot_native().compute_xi_cursors(xi as PackedInt32Array, xe_size, n, ents_slice_size())
 
 
 ## A later slice of a live `ents` message (_apply_ents_live_sliced). Dropped when its chunk went (or came back as
@@ -1120,26 +1263,149 @@ func _ents_slice_next(_m: Dictionary, msg: Dictionary, c: Vector2i, cv: Variant,
 	_apply_ents_range(msg, from, to, xc)
 
 
+func _staged_forget_range(cv: ChunkView, keys: Array, from: int, to: int) -> void:
+	for i in range(from, to):
+		var key = keys[i]
+		var old_r: Rec = cv.entities.get(key)
+		if old_r == null:
+			continue
+		cv.entities.erase(key)
+		if entities.get(key) == old_r:
+			entities.erase(key)
+		_forget(key, old_r)
+		if _cargo.has(key) or _cargo_ghosts.has(key):
+			_remove_cargo(key)
+
+
+func _staged_forget_next(_m: Dictionary, c: Vector2i, cv: ChunkView, gen: int, keys: Array, from: int, to: int, chunk_msg: Dictionary, finish_forget: bool) -> void:
+	var st: Variant = _committing_snap.get(c)
+	if not (st is Dictionary) or int((st as Dictionary).get("gen", -1)) != gen or not is_same(chunks.get(c), cv):
+		return
+	var ta0 := Time.get_ticks_usec() if Probing.on else 0
+	var was_replaying := _replaying
+	_replaying = true
+	_staged_forget_range(cv, keys, from, to)
+	if Probing.on:
+		Probing.add("ch_a_forget", ta0)
+	if finish_forget:
+		_apply_chunk_after_forget(c, cv, chunk_msg)
+	_replaying = was_replaying
+
+
+func _staged_ents_slice_next(_m: Dictionary, c: Vector2i, cv: ChunkView, gen: int, msg: Dictionary, from: int, to: int, xc: int) -> void:
+	var st: Variant = _committing_snap.get(c)
+	if not (st is Dictionary) or int((st as Dictionary).get("gen", -1)) != gen or not is_same(chunks.get(c), cv):
+		return
+	var was_replaying := _replaying
+	_replaying = true
+	_apply_ents_range(msg, from, to, xc)
+	_replaying = was_replaying
+
+
+func _staged_ents_whole_next(_m: Dictionary, c: Vector2i, cv: ChunkView, gen: int, msg: Dictionary) -> void:
+	var st: Variant = _committing_snap.get(c)
+	if not (st is Dictionary) or int((st as Dictionary).get("gen", -1)) != gen or not is_same(chunks.get(c), cv):
+		return
+	var was_replaying := _replaying
+	_replaying = true
+	_apply_ents_message(msg)
+	_replaying = was_replaying
+
+
+func _staged_finish_next(_m: Dictionary, c: Vector2i, cv: ChunkView, gen: int) -> void:
+	var st: Variant = _committing_snap.get(c)
+	if not (st is Dictionary) or int((st as Dictionary).get("gen", -1)) != gen or not is_same(chunks.get(c), cv):
+		return
+	var d := st as Dictionary
+	_committing_snap.erase(c)
+	var was_replaying := _replaying
+	_replaying = true
+	for dm: Dictionary in d["deltas"]:
+		handle(dm)
+	_replaying = was_replaying
+	cv.optimistic = false
+	_optimistic_rv.erase(c)
+	cv.snapshot_msec = mini(cv.snapshot_msec, int(d.get("msec", cv.snapshot_msec)))
+	_dirty[c] = true
+
+
 func _commit_staged(c: Vector2i) -> void:
 	var st: Variant = _staged_snap.get(c)
 	if not (st is Dictionary):
 		return
 	_staged_snap.erase(c)
 	var d := st as Dictionary
-	var was_replaying := _replaying
-	_replaying = true
-	_apply_chunk_immediate(d["chunk"] as Dictionary)
-	for m: Dictionary in d["ents"]:
-		_apply_ents_message(m)
-	for dm: Dictionary in d["deltas"]:
-		handle(dm)
-	_replaying = was_replaying
 	var cv: ChunkView = chunks.get(c)
-	if cv != null:
-		cv.optimistic = false
-		_optimistic_rv.erase(c)
-		cv.snapshot_msec = mini(cv.snapshot_msec, int(d.get("msec", cv.snapshot_msec)))
-		_dirty[c] = true
+	if not staged_commit_slice or not Bridge.draining() or _replaying or cv == null:
+		var was_replaying := _replaying
+		_replaying = true
+		_apply_chunk_immediate(d["chunk"] as Dictionary)
+		for m: Dictionary in d["ents"]:
+			_apply_ents_message(m)
+		for dm: Dictionary in d["deltas"]:
+			handle(dm)
+		_replaying = was_replaying
+		cv = chunks.get(c)
+		if cv != null:
+			cv.optimistic = false
+			_optimistic_rv.erase(c)
+			cv.snapshot_msec = mini(cv.snapshot_msec, int(d.get("msec", cv.snapshot_msec)))
+			_dirty[c] = true
+		return
+	_dirty.erase(c)
+	_dirty_live.erase(c)
+	_live_prep.erase(c)
+	_pending.erase(c)
+	_partial.erase(c)
+	_abandon_prep(c)
+	cv._held_prep = null
+	cv._prep_pending = null
+	cv.build_serial += 1
+	cv.building = false
+	cv._walk_end(cv._walk_id)
+	_commit_gen += 1
+	var gen := _commit_gen
+	var chunk_msg := d["chunk"] as Dictionary
+	var old_keys: Array = cv.entities.keys()
+	var forgotten := {}
+	for ok in old_keys:
+		forgotten[ok] = true
+	_committing_snap[c] = {
+		"cv": cv,
+		"deltas": d["deltas"],
+		"forgotten": forgotten,
+		"msec": int(d.get("msec", Time.get_ticks_msec())),
+		"gen": gen,
+	}
+	var n_old := old_keys.size()
+	var first_end := mini(STAGED_FORGET_SLICE, n_old)
+	var was_rep := _replaying
+	_replaying = true
+	var ta0 := Time.get_ticks_usec() if Probing.on else 0
+	_staged_forget_range(cv, old_keys, 0, first_end)
+	if Probing.on:
+		Probing.add("ch_a_forget", ta0)
+	if n_old <= STAGED_FORGET_SLICE:
+		_apply_chunk_after_forget(c, cv, chunk_msg)
+	_replaying = was_rep
+	var queue: Array = []
+	var k := STAGED_FORGET_SLICE
+	while k < n_old:
+		var slice_end := mini(k + STAGED_FORGET_SLICE, n_old)
+		queue.append([_staged_forget_next.bind(c, cv, gen, old_keys, k, slice_end, chunk_msg, slice_end >= n_old), {"t": "staged_forget"}])
+		k = slice_end
+	for m: Dictionary in d["ents"]:
+		if _ents_sliced(m):
+			var n := _ents_count(m)
+			var cursors := _xi_cursors(m, n)
+			var slice_n := ents_slice_size()
+			for s_idx in cursors.size():
+				var from := s_idx * slice_n
+				queue.append([_staged_ents_slice_next.bind(c, cv, gen, m, from, mini(from + slice_n, n), cursors[s_idx]), {"t": "ents_slice"}])
+		else:
+			queue.append([_staged_ents_whole_next.bind(c, cv, gen, m), {"t": "ents_slice"}])
+	queue.append([_staged_finish_next.bind(c, cv, gen), {"t": "staged_finish"}])
+	Bridge.requeue_front(queue)
 
 
 func _on_chunk(msg: Dictionary) -> void:
@@ -1152,6 +1418,7 @@ func _on_chunk(msg: Dictionary) -> void:
 	var parts := int(msg.get("parts", 1))
 	if double_buffer_refresh and not _replaying and cv.loaded and not cv.entities.is_empty() \
 			and not msg.get("none", false) and parts >= 1:
+		_committing_snap.erase(c)
 		_staged_snap[c] = {
 			"chunk": msg,
 			"parts_expected": parts,
@@ -1162,6 +1429,7 @@ func _on_chunk(msg: Dictionary) -> void:
 		}
 		return
 	_staged_snap.erase(c)
+	_committing_snap.erase(c)
 	_apply_chunk_immediate(msg)
 
 
@@ -1175,14 +1443,36 @@ func _apply_chunk_immediate(msg: Dictionary) -> void:
 		cv.optimistic = false
 		_optimistic_rv.erase(c)
 	for key in cv.entities.keys():
+		var old_r: Rec = cv.entities[key]
 		entities.erase(key)
-		_forget(key, cv.entities[key])
+		_forget(key, old_r)
 		if _cargo.has(key) or _cargo_ghosts.has(key):
 			_remove_cargo(key)  # a bay gone while the chunk was resent must open its neighbours' sides
+	if Probing.on:
+		Probing.add("ch_a_forget", ta0)
+	_apply_chunk_after_forget(c, cv, msg)
+
+
+func _apply_chunk_after_forget(c: Vector2i, cv: ChunkView, msg: Dictionary) -> void:
+	var ta0 := Time.get_ticks_usec() if Probing.on else 0
+	if not cv.entities.is_empty():
+		for key in cv.entities.keys():
+			var old_r: Rec = cv.entities[key]
+			entities.erase(key)
+			_forget(key, old_r)
+			if _cargo.has(key) or _cargo_ghosts.has(key):
+				_remove_cargo(key)
 	cv.clear_entities()
+	if _store != null:
+		_store.unload_chunk(c.x, c.y, false)
+		_store.clear_chunk_cargo_left(c.x, c.y)
+	var had_cargo_left := false
 	for key in _cargo_left.keys():
 		if _cargo_left[key] == c:
 			_remove_cargo(key)  # left with the chunk before: the snapshot adds it again if it's there
+			had_cargo_left = true
+	if had_cargo_left and not _batch_joins:
+		_apply_native_joins()
 	var before := cv.tile_ids
 	var was_loaded := cv.loaded
 	if not was_loaded:
@@ -1314,62 +1604,73 @@ func _flush_joins() -> void:
 		Probing.add("add_joins", tp)  # (--stutter-probe: the batched joins with _add_fields' own)
 
 
+func _apply_native_joins() -> void:
+	if _store == null:
+		return
+	if _belt_ends_on < 0:
+		_belt_ends_on = 1 if ModelLibrary.has_belt_ends() else 0
+	_store.set_belt_ends_enabled(_belt_ends_on != 0)
+	var deltas: PackedInt64Array = _store.compute_joins_packed()
+	var n: int = deltas.size() / 8
+	for i in n:
+		var base := i * 8
+		var sid: int = deltas[base]
+		var bits: int = deltas[base + 1]
+		var r: Rec = _rec_from_store_id(sid)
+		if r == null:
+			continue
+		var changed := false
+		if (bits & 1) != 0:
+			var be: int = deltas[base + 2]
+			if r.belt_ends != be:
+				r.belt_ends = be
+				r.cache_gen = -1
+				changed = true
+		if (bits & 4) != 0:
+			if int(r.extra.get("pw", 0)) != 1:
+				r.extra["pw"] = 1
+				r.cache_gen = -1
+		if (bits & 2) != 0:
+			var pc: int = deltas[base + 3]
+			if int(r.extra.get("pc", -1)) != pc:
+				r.extra["pc"] = pc
+				r.cache_gen = -1
+				changed = true
+		if (bits & 8) != 0:
+			var wc: int = deltas[base + 4]
+			var wg: int = deltas[base + 5]
+			if int(r.extra.get("wc", -1)) != wc or int(r.extra.get("wg", 0)) != wg:
+				r.extra["wc"] = wc
+				if wg != 0:
+					r.extra["wg"] = wg
+				else:
+					r.extra.erase("wg")
+				r.cache_gen = -1
+				changed = true
+		if (bits & 16) != 0:
+			var cb: int = deltas[base + 7]
+			if int(r.extra.get("cb", -1)) != cb:
+				r.extra["cb"] = cb
+				r.cache_gen = -1
+				changed = true
+		if changed:
+			_mark_dirty(r.chunk)
+	var cchunks: PackedInt32Array = _store.take_dirty_cargo_chunks()
+	for i in range(0, cchunks.size(), 2):
+		var cc := Vector2i(cchunks[i], cchunks[i + 1])
+		if chunks.has(cc):
+			_mark_dirty(cc)
+
+
 func _flush_joins_do() -> void:
 	_batch_joins = false
 	var covers: Array = _join_covers.keys() if not _join_covers.is_empty() else []
 	_join_covers.clear()
-	if not _join_walls.is_empty():
-		var seen := {}
-		for tile: Vector2i in _join_walls:
-			for dy in range(-1, 2):
-				for dx in range(-1, 2):
-					var nt := tile + Vector2i(dx, dy)
-					if not seen.has(nt) and _walls.has(nt):
-						seen[nt] = true
-						_connect_wall(nt)
-		_join_walls.clear()
-	if not _join_belts.is_empty():
-		var seen := {}
-		for tile: Vector2i in _join_belts:
-			if not seen.has(tile) and _belts.has(tile):
-				seen[tile] = true
-				_connect_belt(tile)
-			for step: Vector2i in PIPE_STEPS:
-				var nt: Vector2i = tile + step
-				if not seen.has(nt) and _belts.has(nt):
-					seen[nt] = true
-					_connect_belt(nt)
-		_join_belts.clear()
-	if not _join_pipes.is_empty():
-		var seen := {}
-		for tile: Vector2i in _join_pipes:
-			if not seen.has(tile) and _pipes.has(tile):
-				seen[tile] = true
-				_connect_pipe(tile)
-			for step: Vector2i in PIPE_STEPS:
-				var nt: Vector2i = tile + step
-				if not seen.has(nt) and _pipes.has(nt):
-					seen[nt] = true
-					_connect_pipe(nt)
-		_join_pipes.clear()
-	if not _join_cargo_rects.is_empty():
-		var nears: Array = []
-		for rect: Rect2i in _join_cargo_rects:
-			var near := rect.grow(4)
-			nears.append(near)
-			for corner in [near.position, near.end, Vector2i(near.position.x, near.end.y), Vector2i(near.end.x, near.position.y)]:
-				var c := chunk_of(Vector2(corner))
-				if chunks.has(c):
-					_dirty[c] = true
-		_join_cargo_rects.clear()
-		for key in _cargo:
-			var crect: Rect2i = _cargo[key]
-			for near: Rect2i in nears:
-				if near.intersects(crect):
-					var r: Rec = entities.get(key)
-					if r != null and (_pflags(protos.entity(r.proto_id)) & ProtoDB.PF_CARGO_BAY) != 0:
-						_connect_cargo(r)
-					break
+	_join_walls.clear()
+	_join_belts.clear()
+	_join_pipes.clear()
+	_join_cargo_rects.clear()
+	_apply_native_joins()
 	if not covers.is_empty():
 		var tc := Time.get_ticks_usec() if Probing.on else 0
 		for key in covers:
@@ -1445,6 +1746,10 @@ func _add_fields(unit: int, proto_id: int, fx: int, fy: int, dir: int, extra: Va
 				_remove(ghost.key)
 		if not r.extra.has("tg") and not _ghosts_by_chunk.is_empty():
 			_clear_overlapping_ghosts(r, rp)
+	if entities.is_empty() and _store != null and _store.entity_count() > 0:
+		_store.clear_entities()
+		_static_recs.clear()
+		_next_static_store_id = -1
 	entities[r.key] = r
 	cv.entities[r.key] = r
 	cv.content_rev += 1
@@ -1453,6 +1758,8 @@ func _add_fields(unit: int, proto_id: int, fx: int, fy: int, dir: int, extra: Va
 		_dirty_silo_terrain(r.pos)
 	if r.extra.has("ai") and not alt_icon(r).is_empty():
 		cv.alt[r.key] = r
+	var pf := _pflags(rp)
+	_upsert_to_store(r, pf)
 	if tp > 0:
 		Probing.add("add_rec", tp)
 		tp = Time.get_ticks_usec()
@@ -1466,25 +1773,22 @@ func _add_fields(unit: int, proto_id: int, fx: int, fy: int, dir: int, extra: Va
 		_mark_dirty(r.chunk)
 		if _is_pipe(r):
 			_pipes[_tile_of(r)] = r.key
-			_connect_pipes_around(_tile_of(r))
 			_cover_towards(_tile_of(r))
 		elif _has_ports(r):
 			_add_ports(r)
 		if _is_belt(r):
 			for t in _belt_tiles(r):
 				_belts[t] = r.key
-				_connect_belts_around(t)
 		if _is_wall(r):
 			_walls[_tile_of(r)] = r.key
-			_connect_walls_around(_tile_of(r))
 		if _is_cargo(r):
 			_add_cargo(r, false)
 		elif _is_cargo_ghost(r):
 			_add_cargo(r, true)
+		_apply_native_joins()
 		if tp > 0:
 			Probing.add("add_joins", tp)
 		return
-	var pf := _pflags(rp)
 	if (pf & ProtoDB.PF_REMNANT) != 0:
 		_remnants[r.key] = r
 	_mark_dirty(r.chunk)
@@ -1492,25 +1796,13 @@ func _add_fields(unit: int, proto_id: int, fx: int, fy: int, dir: int, extra: Va
 		if (pf & ProtoDB.PF_PIPE_ANY) != 0:
 			var tile := _tile_of(r)
 			_pipes[tile] = r.key
-			if r.extra.has("pc_mod") and not _has_local_pipes:
-				if (pf & ProtoDB.PF_PIPE_PLAIN) != 0 and posmod(tile.x + tile.y, 2) == 0:
-					r.extra["pw"] = 1
-				if not _port_targets.is_empty():
-					var tc := Time.get_ticks_usec() if tp > 0 else 0
-					_cover_towards(tile)
-					if tc > 0:
-						Probing.add("add_covers", tc)  # (--stutter-probe: inside add_joins)
-			else:
+			if not r.extra.has("pc_mod") or _has_local_pipes:
 				_has_local_pipes = true
-				if _batch_joins:
-					_join_pipes[tile] = true
-				else:
-					_connect_pipes_around(tile)
-				if not _port_targets.is_empty():
-					var tc := Time.get_ticks_usec() if tp > 0 else 0
-					_cover_towards(tile)
-					if tc > 0:
-						Probing.add("add_covers", tc)  # (--stutter-probe: inside add_joins)
+			if not _port_targets.is_empty():
+				var tc := Time.get_ticks_usec() if tp > 0 else 0
+				_cover_towards(tile)
+				if tc > 0:
+					Probing.add("add_covers", tc)  # (--stutter-probe: inside add_joins)
 		elif _has_ports(r):
 			var tc2 := Time.get_ticks_usec() if tp > 0 else 0
 			_add_ports(r)
@@ -1522,23 +1814,17 @@ func _add_fields(unit: int, proto_id: int, fx: int, fy: int, dir: int, extra: Va
 			if _belt_ends_on != 0:
 				for t in _belt_tiles(r):
 					_belts[t] = r.key
-					if _batch_joins:
-						_join_belts[t] = true
-					else:
-						_connect_belts_around(t)
 		if (pf & ProtoDB.PF_WALL_ANY) != 0:
 			var wtile := _tile_of(r)
 			_walls[wtile] = r.key
-			if _batch_joins:
-				_join_walls[wtile] = true
-			else:
-				_connect_walls_around(wtile)
 		if (pf & ProtoDB.PF_CARGO) != 0:
 			_add_cargo(r, false)
 	else:
 		var gp := protos.entity(int(r.extra["gh"]))
 		if (_pflags(gp) & ProtoDB.PF_CARGO) != 0:
 			_add_cargo(r, true)
+	if not _batch_joins:
+		_apply_native_joins()
 	if tp > 0:
 		Probing.add("add_joins", tp)
 
@@ -1748,6 +2034,10 @@ func _remove(key) -> void:
 	if r == null:
 		return
 	entities.erase(key)
+	if r.store_id < 0:
+		_static_recs.erase(r.store_id)
+	if _store != null and r.store_id != 0:
+		_store.remove_entity(r.store_id)
 	if r.unit > 0 and not lamp_colors.is_empty():
 		lamp_colors.erase(r.unit)
 	if r.unit > 0 and not lamp_always.is_empty():
@@ -1760,28 +2050,18 @@ func _remove(key) -> void:
 		_tile_ghosts.erase(tile)
 	if _same_key(_pipes.get(_tile_of(r)), key):
 		_pipes.erase(_tile_of(r))
-		if _batch_joins:
-			_join_pipes[_tile_of(r)] = true
-		else:
-			_connect_pipes_around(_tile_of(r))
 		if not _port_targets.is_empty():
 			_cover_towards(_tile_of(r))
 	_remove_ports(r, true)
 	for t in _belt_tiles(r):
 		if _same_key(_belts.get(t), key):
 			_belts.erase(t)
-			if _batch_joins:
-				_join_belts[t] = true
-			else:
-				_connect_belts_around(t)
 	if _same_key(_walls.get(_tile_of(r)), key):
 		_walls.erase(_tile_of(r))
-		if _batch_joins:
-			_join_walls[_tile_of(r)] = true
-		else:
-			_connect_walls_around(_tile_of(r))
 	if _cargo.has(key) or _cargo_ghosts.has(key):
 		_remove_cargo(key)
+	if not _batch_joins:
+		_apply_native_joins()
 	if r.unit > 0 and silo_positions.has(r.unit):
 		var old_silo_pos: Vector2 = silo_positions[r.unit]
 		silo_positions.erase(r.unit)
@@ -1799,27 +2079,34 @@ func _remove(key) -> void:
 ## `entities`, without redrawing its neighbours: a resent chunk adds its records again at once,
 ## an unloaded one isn't drawn. Cargo areas are the caller's (_on_chunk, _left_with_chunk).
 func _forget(key, r: Rec) -> void:
-	_remnants.erase(key)
-	if _same_key(_ghosts.get(r.fixed), key):
+	if not _remnants.is_empty():
+		_remnants.erase(key)
+	if r != null and r.store_id < 0 and not _static_recs.is_empty():
+		_static_recs.erase(r.store_id)
+	if not _ghosts.is_empty() and _same_key(_ghosts.get(r.fixed), key):
 		_ghosts.erase(r.fixed)
-	_forget_chunk_ghost(r.chunk, key)
-	var tile := _tile_of(r)
-	if _same_key(_tile_ghosts.get(tile), key):
-		_tile_ghosts.erase(tile)
+	if not _ghosts_by_chunk.is_empty():
+		_forget_chunk_ghost(r.chunk, key)
 	# (covers_batch: only the tables its prototype goes in, as _add_fields puts it there with --world-fast-add; every
 	# table when its prototype is gone, a new welcome's protos without it: it may still stand in any of them.)
 	var fp: ProtoDB.EntityProto = protos.entity(r.proto_id) if covers_batch and fast_add else null
 	var pf := _pflags(fp) if fp != null else -1
-	if (pf & ProtoDB.PF_PIPE_ANY) != 0 and _same_key(_pipes.get(tile), key):
-		_pipes.erase(tile)
-	if (pf & ProtoDB.PF_WALL_ANY) != 0 and _same_key(_walls.get(tile), key):
-		_walls.erase(tile)
-	_remove_ports(r, false)
-	if (pf & ProtoDB.PF_BELT) != 0:
+	var need_tile := not _tile_ghosts.is_empty() or (pf & (ProtoDB.PF_PIPE_ANY | ProtoDB.PF_WALL_ANY)) != 0
+	if need_tile:
+		var tile := _tile_of(r)
+		if not _tile_ghosts.is_empty() and _same_key(_tile_ghosts.get(tile), key):
+			_tile_ghosts.erase(tile)
+		if (pf & ProtoDB.PF_PIPE_ANY) != 0 and not _pipes.is_empty() and _same_key(_pipes.get(tile), key):
+			_pipes.erase(tile)
+		if (pf & ProtoDB.PF_WALL_ANY) != 0 and not _walls.is_empty() and _same_key(_walls.get(tile), key):
+			_walls.erase(tile)
+	if not _fluid_ports.is_empty() and _fluid_ports.has(r.proto_id):
+		_remove_ports(r, false)
+	if (pf & ProtoDB.PF_BELT) != 0 and not _belts.is_empty():
 		for t in _belt_tiles(r):
 			if _same_key(_belts.get(t), key):
 				_belts.erase(t)
-	if r.unit > 0 and silo_positions.has(r.unit):
+	if r.unit > 0 and not silo_positions.is_empty() and silo_positions.has(r.unit):
 		var old_silo_pos: Vector2 = silo_positions[r.unit]
 		silo_positions.erase(r.unit)
 		_dirty_silo_terrain(old_silo_pos)
@@ -1833,7 +2120,11 @@ func _left_with_chunk(key, r: Rec) -> void:
 		return
 	var back: ChunkView = chunks.get(r.chunk)
 	if back != null and back.loaded:
+		if _store != null and r.store_id != 0:
+			_store.remove_cargo_left(r.store_id)
 		_remove_cargo(key)
+		if not _batch_joins:
+			_apply_native_joins()
 	else:
 		_cargo_left[key] = r.chunk
 
@@ -1859,6 +2150,11 @@ static func _footprint_rect(proto: ProtoDB.EntityProto, pos: Vector2, dir: int) 
 func _clear_overlapping_ghosts(r: Rec, rp: ProtoDB.EntityProto) -> void:
 	if rp == null or rp.type == "resource" or rp.type == "entity-ghost" or rp.type == "tile-ghost" or rp.type.begins_with("elevated-") or ModelLibrary.REMNANT_TYPES.has(rp.type):
 		return
+	if ents_slice_tight and not _ghosts_by_chunk.has(r.chunk) and rp.tile_size.x <= 8 and rp.tile_size.y <= 8:
+		var lx := r.pos.x - float(r.chunk.x * CHUNK)
+		var ly := r.pos.y - float(r.chunk.y * CHUNK)
+		if lx >= 8.0 and lx <= 24.0 and ly >= 8.0 and ly <= 24.0:
+			return
 	var area := _footprint_rect(rp, r.pos, r.dir)
 	if not area.has_area():
 		return
@@ -2282,6 +2578,15 @@ func _unlink_pipes(gone: Rec) -> void:
 	var tile := _tile_of(gone)
 	if _pipes.has(tile):
 		return  # something stands there again
+	if _store != null:
+		var changed: PackedInt64Array = _store.unlink_pipes_around(tile.x, tile.y)
+		for i in range(0, changed.size(), 2):
+			var other: Rec = _rec_from_store_id(changed[i])
+			if other != null:
+				other.extra["pc"] = int(changed[i + 1])
+				other.cache_gen = -1
+				_mark_dirty(other.chunk)
+		return
 	for i in 4:
 		var other: Rec = entities.get(_pipes.get(tile + PIPE_STEPS[i], -1))
 		if other == null or not other.extra.has("pc_mod"):
@@ -2372,6 +2677,8 @@ func _add_cargo(r: Rec, ghost: bool) -> void:
 	var tiles := _cargo_ghost_tiles if ghost else _cargo_tiles
 	var rect := _cargo_rect(r)
 	area[r.key] = rect
+	if _store != null:
+		return
 	for y in range(rect.position.y, rect.end.y):
 		for x in range(rect.position.x, rect.end.x):
 			tiles[Vector2i(x, y)] = int(tiles.get(Vector2i(x, y), 0)) + 1
@@ -2388,6 +2695,8 @@ func _remove_cargo(key) -> void:
 	var tiles := _cargo_ghost_tiles if ghost else _cargo_tiles
 	var rect: Rect2i = area[key]
 	area.erase(key)
+	if _store != null:
+		return
 	for y in range(rect.position.y, rect.end.y):
 		for x in range(rect.position.x, rect.end.x):
 			var t := Vector2i(x, y)
@@ -2432,6 +2741,8 @@ func _connect_cargo(r: Rec) -> void:
 ## bays' too). The bay's own tiles count even before it is built, so a ghost bay and the held bay's
 ## preview are framed as it will be.
 func cargo_mask(rect: Rect2i, ghosts := false) -> int:
+	if _store != null:
+		return int(_store.compute_cargo_mask(rect.position.x, rect.position.y, rect.end.x, rect.end.y, ghosts))
 	var cb := 0
 	for k in 4:
 		var cell := rect.position + Vector2i(k % 2, k / 2) * 2
@@ -2484,6 +2795,8 @@ func _on_tiles(list: Array) -> void:
 			var tile_msg := {"t": "tiles", "l": by_chunk[c]}
 			if _staged_snap.has(c):
 				(_staged_snap[c]["deltas"] as Array).append(tile_msg)
+			elif _committing_snap.has(c):
+				(_committing_snap[c]["deltas"] as Array).append(tile_msg)
 			_record_delta(c, tile_msg)
 	for c: Vector2i in changed:
 		tiles_changed.emit(c)
@@ -2612,28 +2925,7 @@ func _prioritize_states_waiting() -> void:
 	var center := stream_center()
 	if _st_lists.size() == _st_prio_lists and center == _st_prio_center:
 		return
-	var near: Array = []
-	var outer: Array = []
-	for j in range(_st_at, _st_lists.size()):
-		var list: Variant = _st_lists[j]
-		var i := _st_i if j == _st_at else 0
-		while i + 1 < list.size():
-			var unit := int(list[i])
-			var state := int(list[i + 1])
-			i += 2
-			var r: Rec = entities.get(unit)
-			if r != null and maxi(absi(r.chunk.x - center.x), absi(r.chunk.y - center.y)) <= 2:
-				near.append(unit)
-				near.append(state)
-			else:
-				outer.append(unit)
-				outer.append(state)
-	var next_lists: Array = []
-	if not near.is_empty():
-		next_lists.append(near)
-	if not outer.is_empty():
-		next_lists.append(outer)
-	_st_lists = next_lists
+	_st_lists = _hot_native().prioritize_states(_st_lists, _st_at, _st_i, center, entities, 2)
 	_st_at = 0
 	_st_i = 0
 	_st_prio_lists = _st_lists.size()
@@ -3178,14 +3470,9 @@ func _sort_optimistic_queue() -> void:
 	var key := [center, _wanted_f, _opt_queue_gen]
 	if key == _opt_sorted_key:
 		return
-	var keys := PackedInt64Array()
-	keys.resize(_optimistic_queue.size())
-	for i in _optimistic_queue.size():
-		keys[i] = (_build_rank(_optimistic_queue[i], center) << 20) | i
-	keys.sort()
-	var was := _optimistic_queue.duplicate()
-	for i in keys.size():
-		_optimistic_queue[i] = was[keys[i] & 0xfffff]
+	var empty_dict := {}
+	_optimistic_queue.assign(_hot_native().rank_order_chunks(
+		_optimistic_queue, center, _wanted_f, empty_dict, empty_dict, behind_cull._hidden, false, BEHIND))
 	_opt_sorted_key = key
 
 
@@ -3207,7 +3494,7 @@ func _process_optimistic() -> void:
 		var c: Vector2i = _optimistic_queue.pop_front()
 		_optimistic_pending.erase(c)
 		var cv: ChunkView = chunks.get(c)
-		if cv == null or cv.loaded or _staged_snap.has(c):
+		if cv == null or cv.loaded or _staged_snap.has(c) or _committing_snap.has(c):
 			continue
 		var entry := _cache_entry_for_optimistic(c)
 		if not entry.is_empty():
@@ -3240,7 +3527,7 @@ func _process_optimistic_sliced() -> void:
 			var c: Vector2i = _optimistic_queue.pop_front()
 			_optimistic_pending.erase(c)
 			var cv: ChunkView = chunks.get(c)
-			if cv == null or cv.loaded or _staged_snap.has(c):
+			if cv == null or cv.loaded or _staged_snap.has(c) or _committing_snap.has(c):
 				continue
 			var entry := _cache_entry_for_optimistic(c)
 			var msgs: Array = entry.get("msgs", [])
@@ -3271,7 +3558,7 @@ func _process_optimistic_sliced() -> void:
 func _hydrate_valid() -> bool:
 	var c: Vector2i = _hyd["c"]
 	var cv: ChunkView = _hyd["cv"]
-	if not is_instance_valid(cv) or not is_same(chunks.get(c), cv) or _staged_snap.has(c):
+	if not is_instance_valid(cv) or not is_same(chunks.get(c), cv) or _staged_snap.has(c) or _committing_snap.has(c):
 		return false
 	if int(_hyd["step"]) == 0:
 		return not cv.loaded
@@ -3281,12 +3568,18 @@ func _hydrate_valid() -> bool:
 ## The next step's kind (its typical cost is looked up by it): "chunk", "ents", "delta" or "dec".
 func _hydrate_kind() -> String:
 	var i := int(_hyd["step"])
-	var nm := (_hyd["msgs"] as Array).size()
-	if i == 0:
-		return "chunk"
-	if i < nm:
-		return "ents_slice" if _ents_sliced((_hyd["msgs"] as Array)[i] as Dictionary) else "ents"
-	return "delta" if i < nm + (_hyd["deltas"] as Array).size() else "dec"
+	var msgs: Array = _hyd["msgs"]
+	var nm := msgs.size()
+	var is_sliced := i > 0 and i < nm and _ents_sliced(msgs[i] as Dictionary)
+	var plan: PackedInt32Array = _hot_native().hydrate_step_plan(
+		i, nm, (_hyd["deltas"] as Array).size(), (_hyd["dec"] as Array).size(),
+		int(_hyd.get("ri", 0)), 0, ents_slice_size(), is_sliced)
+	match plan[0]:
+		0: return "chunk"
+		1: return "ents"
+		2: return "ents_slice"
+		3: return "delta"
+		_: return "dec"
 
 
 ## One step of the chunk replayed from the cache; true when it was the last (the chunk is then as
@@ -3298,34 +3591,36 @@ func _hydrate_step() -> bool:
 	var deltas: Array = _hyd["deltas"]
 	var decs: Array = _hyd["dec"]
 	var i := int(_hyd["step"])
+	var em: Dictionary = msgs[i] as Dictionary if (i > 0 and i < msgs.size()) else {}
+	var is_sliced := not em.is_empty() and _ents_sliced(em)
+	var ec := _ents_count(em) if is_sliced else 0
+	var plan: PackedInt32Array = _hot_native().hydrate_step_plan(
+		i, msgs.size(), deltas.size(), decs.size(),
+		int(_hyd.get("ri", 0)), ec, ents_slice_size(), is_sliced)
 	var was_replaying := _replaying
 	_replaying = true
 	cv.optimistic = true
-	if i == 0:
-		_apply_chunk_immediate(msgs[0] as Dictionary)
-	elif i < msgs.size():
-		var em := msgs[i] as Dictionary
-		if _ents_sliced(em):
-			# ENTS_SLICE records a step, the message's place kept in _hyd (ri, xc); the step moves on after its last.
-			var from := int(_hyd.get("ri", 0))
-			var to := mini(from + ENTS_SLICE, _ents_count(em))
-			_hyd["xc"] = _apply_ents_range(em, from, to, int(_hyd.get("xc", 0)))
-			if to < _ents_count(em):
-				_hyd["ri"] = to
+	match plan[0]:
+		0:
+			_apply_chunk_immediate(msgs[0] as Dictionary)
+		1:
+			_apply_ents_message(em)
+		2:
+			_hyd["xc"] = _apply_ents_range(em, plan[1], plan[2], int(_hyd.get("xc", 0)))
+			if plan[5] == 0 and plan[4] == i:
+				_hyd["ri"] = plan[3]
 				_replaying = was_replaying
 				return false
 			_hyd.erase("ri")
 			_hyd.erase("xc")
-		else:
-			_apply_ents_message(em)
-	elif i < msgs.size() + deltas.size():
-		handle(deltas[i - msgs.size()] as Dictionary)
-	elif i < msgs.size() + deltas.size() + decs.size() and replay_dec.is_valid():
-		replay_dec.call(decs[i - msgs.size() - deltas.size()] as Dictionary)
+		3:
+			handle(deltas[i - msgs.size()] as Dictionary)
+		4:
+			if replay_dec.is_valid():
+				replay_dec.call(decs[i - msgs.size() - deltas.size()] as Dictionary)
 	_replaying = was_replaying
-	i += 1
-	_hyd["step"] = i
-	if i < msgs.size() + deltas.size() + decs.size():
+	_hyd["step"] = plan[4]
+	if plan[5] == 0:
 		return false
 	cv.optimistic = true
 	_optimistic_rv[c] = [surface_index, int(_hyd["rv"]), int(_hyd["n"])]
@@ -3707,6 +4002,8 @@ func held_count() -> int:
 
 ## Keeps a chunk the view left, or unloads it when it can't be held.
 func _leave(c: Vector2i) -> void:
+	if _pip.has(c):
+		return  # the second view's square keeps it (set_pip_area)
 	var cv: ChunkView = chunks[c]
 	if hold and cv.loaded and not cv.is_incomplete():
 		_held[c] = true
@@ -3845,6 +4142,8 @@ var _cover_seen := Callable()
 var _cover_gen := 0
 var _wanted_cover_gen := 0
 var _shot_built := false  # the shot's subscription is worked out and held
+var _shot_releasing := false  # true from clear_cover() through the next _update_subscription() unload pass
+var _shot_lod_cap_boost := false  # raised LOD_SWITCH_CAP pass after FullDetail exit
 var _shot_set := {}  # Vector2i -> true: the chunks in the shot's view it waits for (fixed)
 var _shot_left := {}  # of them, those not drawn yet
 var _shot_watch := {}  # of those, the ones asked for (looked at each frame)
@@ -3893,7 +4192,18 @@ func clear_cover() -> void:
 		_shot_set.clear()
 		_shot_left.clear()
 		_shot_watch.clear()
+		if shot_release_fast:
+			_shot_releasing = true
 		Bridge.send({"t": "photo", "on": 0})
+
+
+func is_shot_releasing() -> bool:
+	return _shot_releasing
+
+
+func on_full_detail_exit() -> void:
+	if shot_release_fast:
+		_shot_lod_cap_boost = true
 
 
 ## A screenshot's chunks (set_cover): `total` the chunks in its view it waits for (fixed when it was
@@ -4039,21 +4349,20 @@ func _cover_square(center: Vector2i, radius: int, most: int) -> Array:
 static var _ring_orders := {}
 
 
+static func _unpack_v2i(packed: PackedInt32Array) -> Array:
+	var n: int = packed.size() / 2
+	var out: Array = []
+	out.resize(n)
+	for i in n:
+		out[i] = Vector2i(packed[i * 2], packed[i * 2 + 1])
+	return out
+
+
 static func ring_order(radius: int) -> Array:
 	var order: Array = _ring_orders.get(radius, [])
 	if not order.is_empty():
 		return order
-	var buckets := {}  # squared distance -> offsets
-	for dy in range(-radius, radius + 1):
-		for dx in range(-radius, radius + 1):
-			var d := dx * dx + dy * dy
-			if not buckets.has(d):
-				buckets[d] = []
-			(buckets[d] as Array).append(Vector2i(dx, dy))
-	var distances: Array = buckets.keys()
-	distances.sort()
-	for d in distances:
-		order.append_array(buckets[d])
+	order = _unpack_v2i(_hot_native().prio_order_packed(radius, -1, Vector2i.ZERO, SECTORS, BEHIND))
 	_ring_orders[radius] = order
 	return order
 
@@ -4061,8 +4370,7 @@ static func ring_order(radius: int) -> Array:
 ## The view direction of a sector (SECTORS round, 0 east, clockwise on the map as Factorio's y grows
 ## south) as integers about 256 long: `sub` f, and prio_order's.
 static func sector_vector(sector: int) -> Vector2i:
-	var a := sector * TAU / SECTORS
-	return Vector2i(roundi(cos(a) * 256.0), roundi(sin(a) * 256.0))
+	return _hot_native().sector_vector(sector, SECTORS)
 
 
 ## A chunk's distance from the middle for the wanted order, in chunks squared: behind the view
@@ -4074,11 +4382,7 @@ static func view_distance(d: Vector2i, sector: int) -> int:
 
 ## view_distance with the sector's vector (`f`, Vector2i.ZERO for none) worked out already.
 static func distance_along(d: Vector2i, f: Vector2i) -> int:
-	var m := d.length_squared() * 65536
-	var dot := d.x * f.x + d.y * f.y
-	if dot < 0:
-		m += BEHIND * dot * dot
-	return m >> 16
+	return int(_hot_native().distance_along(d, f, BEHIND))
 
 
 ## ring_order for a view direction (I18): the same offsets, by view_distance (then row by row), so the
@@ -4089,20 +4393,7 @@ static var _lead_orders := {}
 
 
 static func _compute_prio_order(radius: int, sector: int) -> Array:
-	var order: Array = []
-	var buckets := {}
-	var f := sector_vector(sector) if sector >= 0 else Vector2i.ZERO
-	for dy in range(-radius, radius + 1):
-		for dx in range(-radius, radius + 1):
-			var d := distance_along(Vector2i(dx, dy), f)
-			if not buckets.has(d):
-				buckets[d] = []
-			(buckets[d] as Array).append(Vector2i(dx, dy))
-	var distances: Array = buckets.keys()
-	distances.sort()
-	for d in distances:
-		order.append_array(buckets[d])
-	return order
+	return _unpack_v2i(_hot_native().prio_order_packed(radius, sector, Vector2i.ZERO, SECTORS, BEHIND))
 
 
 static func prio_order(radius: int, sector: int) -> Array:
@@ -4124,20 +4415,7 @@ static func prio_order_lead(radius: int, sector: int, lead: Vector2i) -> Array:
 	var cached: Variant = _lead_orders.get(key)
 	if cached is Array and not (cached as Array).is_empty():
 		return cached as Array
-	var buckets := {}
-	var f := sector_vector(sector) if sector >= 0 else Vector2i.ZERO
-	for dy in range(-radius, radius + 1):
-		for dx in range(-radius, radius + 1):
-			var off := Vector2i(dx, dy)
-			var rank: int = off.length_squared() if off.length_squared() <= 4 else (4 + distance_along(off - lead, f))
-			if not buckets.has(rank):
-				buckets[rank] = []
-			(buckets[rank] as Array).append(off)
-	var distances: Array = buckets.keys()
-	distances.sort()
-	var out: Array = []
-	for d in distances:
-		out.append_array(buckets[d])
+	var out := _unpack_v2i(_hot_native().prio_order_packed(radius, sector, lead, SECTORS, BEHIND))
 	if _lead_orders.size() > 64:
 		_lead_orders.clear()
 	_lead_orders[key] = out
@@ -4147,9 +4425,9 @@ static func prio_order_lead(radius: int, sector: int, lead: Vector2i) -> Array:
 func _poll_prio_warm() -> void:
 	if _prio_warm_task < 0:
 		return
-	if not WorkerThreadPool.is_task_completed(_prio_warm_task):
+	if not JobPool.task_done(_prio_warm_task, "world"):
 		return
-	WorkerThreadPool.wait_for_task_completion(_prio_warm_task)
+	JobPool.task_finish(_prio_warm_task, "world")
 	for k in _prio_warm_out:
 		if not _prio_orders.has(k):
 			_prio_orders[k] = _prio_warm_out[k]
@@ -4173,7 +4451,7 @@ func _maybe_warm_prio(radius: int) -> void:
 	var work := func() -> void:
 		for s: int in missing:
 			out[radius * SECTORS + s] = _compute_prio_order(radius, s)
-	_prio_warm_task = RtMarks.add_task(work, false, "prio_order")
+	_prio_warm_task = JobPool.task(work, JobPool.FAR, "prio_order", out, "world")
 
 
 ## The subscription as `sub` carries it (docs/PROTOCOL.md, world.lua subscribe_square): per row of
@@ -4182,51 +4460,12 @@ func _maybe_warm_prio(radius: int) -> void:
 ## datagram holds; a full square is about 1.5 KB this way. The bridge orders the chunks itself,
 ## nearest `center` first, as ring_order does.
 static func square_rows(center: Vector2i, radius: int, list: Array) -> Array:
-	var side := radius * 2 + 1
-	var grid := PackedByteArray()
-	grid.resize(side * side)
-	for c: Vector2i in list:
-		var dx := c.x - center.x + radius
-		var dy := c.y - center.y + radius
-		if dx >= 0 and dx < side and dy >= 0 and dy < side:
-			grid[dy * side + dx] = 1
-	var rows: Array = []
-	for dy in side:
-		var base := dy * side
-		var end := base + side
-		var row: Array = []
-		# find() scans natively: a GDScript loop over every cell cost a millisecond a send at 50.
-		var at := grid.find(1, base)
-		while at >= 0 and at < end:
-			var stop := grid.find(0, at)
-			if stop < 0 or stop > end:
-				stop = end
-			row.append_array([center.x - radius + at - base, stop - at])
-			at = grid.find(1, stop) if stop < end else -1
-		if not row.is_empty():
-			row.push_front(center.y - radius + dy)
-			rows.append(row)
-	return rows
+	return _hot_native().square_rows(center, radius, list)
 
 
 ## Same row-run format built directly from the incremental per-row byte grid (`_sub_rows`).
 static func square_rows_from_rows(center: Vector2i, radius: int, row_grid: Array[PackedByteArray]) -> Array:
-	var side := radius * 2 + 1
-	var rows: Array = []
-	for dy in side:
-		var grid: PackedByteArray = row_grid[dy]
-		var row: Array = []
-		var at := grid.find(1, 0)
-		while at >= 0:
-			var stop := grid.find(0, at)
-			if stop < 0:
-				stop = side
-			row.append_array([center.x - radius + at, stop - at])
-			at = grid.find(1, stop) if stop < side else -1
-		if not row.is_empty():
-			row.push_front(center.y - radius + dy)
-			rows.append(row)
-	return rows
+	return _hot_native().square_rows_from_rows(center, radius, row_grid)
 
 
 var _wanted_lead := Vector2i.ZERO
@@ -4251,6 +4490,114 @@ func _stream_allowance(moving: bool, radius: int) -> int:
 	if moving and (_dirty.size() + _prep_jobs.size() > 16 or FrameBudget.pool <= FrameBudget.POOL_MIN):
 		cap = maxi(16, cap / 2)
 	return cap
+
+
+## Q28: a second small view's square (the locomotive window's camera, train_camera.gd, on a train away
+## from the character): its chunks are asked for in the `sub` beside the view's own and kept while it lasts
+## (_leave), its movers come with the focus (`pa`, /f3d-perf pip_movers). Its middle and half side (tiles)
+## as last sent, INF / 0 for none; the chunks it covers (Rect2i, empty for none) and holds.
+var _pip_at := Vector2.INF
+var _pip_r := 0
+var _pip_rect := Rect2i()
+var _pip := {}  # Vector2i -> true: chunks in the second view's square
+var _pip_have: Array = []  # cache offers for its new chunks, sent with the next `sub` (`h`)
+var _pip_release_msec := -1  # when a released square goes (release_pip_area), -1 none
+## Half side in tiles at most (session.lua PIP_MAX).
+const PIP_MAX := 64
+
+
+## Sets the second view's square: middle `at` (tiles, Factorio x/y) and half side `r` tiles (8..64), or
+## none (`at` not finite or `r` 0). Chunks it newly covers are made and asked for at once; those it leaves
+## go as the view's own would (unless the view's square has them). The focus is sent again when the
+## middle moved 4 tiles or more, so the bridge's square for its movers follows.
+func set_pip_area(at: Vector2, r: int) -> void:
+	_pip_release_msec = -1
+	var off := not at.is_finite() or r <= 0
+	if off:
+		at = Vector2.INF
+		r = 0
+	else:
+		r = clampi(r, 8, PIP_MAX)
+	if off != (not _pip_at.is_finite()) or r != _pip_r or (not off and at.distance_to(_pip_at) >= 4.0):
+		_pip_at = at
+		_pip_r = r
+		_last_focus_sent = Vector2(INF, INF)
+		_focus_timer = FOCUS_INTERVAL
+	var rect := Rect2i()
+	if not off:
+		var lo := chunk_of(at - Vector2(r, r))
+		var hi := chunk_of(at + Vector2(r, r))
+		rect = Rect2i(lo, hi - lo + Vector2i.ONE)
+	if rect == _pip_rect:
+		return
+	_pip_rect = rect
+	for c: Vector2i in _pip.keys():
+		if not rect.has_point(c):
+			_pip.erase(c)
+			if chunks.has(c) and not _asked.has(c) and not _warm.has(c) and not _held.has(c):
+				_leave(c)
+	for y in range(rect.position.y, rect.end.y):
+		for x in range(rect.position.x, rect.end.x):
+			var c := Vector2i(x, y)
+			if _pip.has(c):
+				continue
+			_pip[c] = true
+			if not chunks.has(c):
+				_spawn_chunk(c, _pip_have)
+	_sub_timer = SUBSCRIBE_REFRESH  # the next step sends the subscription with them
+
+
+## The second view's camera went (its window shut, or rebuilt): the square goes in a second unless a
+## set_pip_area comes first (a rebuilt window's camera), so a rebuild doesn't unload and reload it.
+func release_pip_area() -> void:
+	if _pip_at.is_finite() or _pip_rect.size != Vector2i.ZERO:
+		_pip_release_msec = Time.get_ticks_msec() + 1000
+
+
+## The second view's square, its chunks (tests, debug).
+func pip_chunks() -> Rect2i:
+	return _pip_rect
+
+
+## Chunks drawn only for the second view (not the view's own, kept or held).
+func _pip_only() -> int:
+	var n := 0
+	for c: Vector2i in _pip:
+		if chunks.has(c) and not _asked.has(c) and not _warm.has(c) and not _held.has(c):
+			n += 1
+	return n
+
+
+## Adds the second view's chunks to a `sub` about to go: rows past the square with `r` raised to reach them
+## (the bridge takes rows only within its `o` +- `r`, at most the welcome's `sq`), or a list's chunks; its
+## new chunks' cache offers in `h`. A square too far for `sq` gets nothing (its picture: Distant Horizon).
+func _add_pip(sub: Dictionary) -> void:
+	if not _pip_have.is_empty():
+		var h: Array = sub.get("h", [])
+		h.append_array(_pip_have)
+		sub["h"] = h
+		_pip_have = []
+	if _pip_rect.size == Vector2i.ZERO:
+		return
+	if sub.has("w"):
+		var o := Vector2i(int(sub["o"][0]), int(sub["o"][1]))
+		var reach := int(sub["r"])
+		for corner: Vector2i in [_pip_rect.position, _pip_rect.end - Vector2i.ONE]:
+			reach = maxi(reach, maxi(absi(corner.x - o.x), absi(corner.y - o.y)))
+		if reach > Bridge.square_subs:
+			return
+		sub["r"] = reach
+		var rows: Array = []
+		rows.append_array(sub["w"])
+		for y in range(_pip_rect.position.y, _pip_rect.end.y):
+			rows.append([y, _pip_rect.position.x, _pip_rect.size.x])
+		sub["w"] = rows
+	elif sub.has("c"):
+		var list: Array = []
+		list.append_array(sub["c"])
+		for c: Vector2i in _pip:
+			list.append([c.x, c.y])
+		sub["c"] = list
 
 
 func _spawn_chunk(c: Vector2i, have: Array) -> void:
@@ -4292,6 +4639,8 @@ func _drop_sub_cell(cx: int, cy: int) -> void:
 
 
 func _update_subscription(delta: float) -> void:
+	if _pip_release_msec >= 0 and Time.get_ticks_msec() >= _pip_release_msec:
+		set_pip_area(Vector2.INF, 0)
 	_poll_prio_warm()
 	# Held chunks never past the cap, whether or not this step goes on (the view may have grown).
 	if not _held.is_empty() and (not hold or _held.size() > _hold_limit()):
@@ -4416,7 +4765,7 @@ func _update_subscription(delta: float) -> void:
 	if use_inc:
 		var differs := false
 		var have: Array = []
-		var can_shift: bool = _sub_grid_valid and _sub_grid_radius == radius and chunks.size() == _asked.size() + _warm.size() + _held.size()
+		var can_shift: bool = _sub_grid_valid and _sub_grid_radius == radius and chunks.size() == _asked.size() + _warm.size() + _held.size() + _pip_only()
 		var shift := center - _sub_grid_center
 		var sx: int = shift.x
 		var sy: int = shift.y
@@ -4433,60 +4782,20 @@ func _update_subscription(delta: float) -> void:
 						_held.erase(hc)
 						if chunks.has(hc) and not _asked.has(hc):
 							_leave(hc)
-			var y_keep0 := maxi(0, sy)
-			var y_keep1 := mini(side, side + sy)
-			var x_keep0 := maxi(0, sx)
-			var x_keep1 := mini(side, side + sx)
-			var ox0 := _sub_grid_center.x - radius
-			var oy0 := _sub_grid_center.y - radius
-			for old_dy in range(0, y_keep0):
-				var r_drop: PackedByteArray = _sub_rows[old_dy]
-				var at := r_drop.find(1, 0)
-				while at >= 0:
+			if _store != null:
+				var shift_res: Array = _store.sub_shift_rows(_sub_grid_center, center, radius, _sub_rows)
+				var dropped: PackedInt32Array = shift_res[0]
+				for di in range(0, dropped.size(), 2):
 					differs = true
-					_drop_sub_cell(ox0 + at, oy0 + old_dy)
-					at = r_drop.find(1, at + 1) if at + 1 < side else -1
-			for old_dy in range(y_keep1, side):
-				var r_drop: PackedByteArray = _sub_rows[old_dy]
-				var at := r_drop.find(1, 0)
-				while at >= 0:
+					_drop_sub_cell(dropped[di], dropped[di + 1])
+				_sub_rows.assign(shift_res[1])
+			else:
+				var hot_shift: Dictionary = _hot_native().sub_ring_diff_and_shift(_sub_grid_center, center, radius, _sub_rows)
+				var dropped: PackedInt32Array = hot_shift["dropped"]
+				for di in range(0, dropped.size(), 2):
 					differs = true
-					_drop_sub_cell(ox0 + at, oy0 + old_dy)
-					at = r_drop.find(1, at + 1) if at + 1 < side else -1
-			for old_dy in range(y_keep0, y_keep1):
-				var r_keep: PackedByteArray = _sub_rows[old_dy]
-				if x_keep0 > 0:
-					var at := r_keep.find(1, 0)
-					while at >= 0 and at < x_keep0:
-						differs = true
-						_drop_sub_cell(ox0 + at, oy0 + old_dy)
-						at = r_keep.find(1, at + 1) if at + 1 < x_keep0 else -1
-				if x_keep1 < side:
-					var at := r_keep.find(1, x_keep1)
-					while at >= 0:
-						differs = true
-						_drop_sub_cell(ox0 + at, oy0 + old_dy)
-						at = r_keep.find(1, at + 1) if at + 1 < side else -1
-			var next_rows: Array[PackedByteArray] = []
-			next_rows.resize(side)
-			for new_dy in side:
-				var old_dy := new_dy + sy
-				if old_dy < 0 or old_dy >= side:
-					var empty := PackedByteArray()
-					empty.resize(side)
-					next_rows[new_dy] = empty
-				elif sx == 0:
-					next_rows[new_dy] = _sub_rows[old_dy].duplicate()
-				elif sx > 0:
-					var shifted := _sub_rows[old_dy].slice(sx, side)
-					shifted.resize(side)
-					next_rows[new_dy] = shifted
-				else:
-					var pad := PackedByteArray()
-					pad.resize(-sx)
-					pad.append_array(_sub_rows[old_dy].slice(0, side + sx))
-					next_rows[new_dy] = pad
-			_sub_rows = next_rows
+					_drop_sub_cell(dropped[di], dropped[di + 1])
+				_sub_rows.assign(hot_shift["rows"])
 			_sub_grid_center = center
 			_sub_cursor = 0
 			for dict: Dictionary in [_warm, _held]:
@@ -4542,16 +4851,15 @@ func _update_subscription(delta: float) -> void:
 				if not _asked.has(cc):
 					_coming.erase(cc)
 		if _coming.size() < allowed and _asked.size() < _wanted_count:
-			var ord := prio_order_lead(radius, sector, _wanted_lead)
-			var lim: int = mini(ord.size(), _wanted_count)
-			while _sub_cursor < lim and _coming.size() < allowed:
-				var c: Vector2i = center + (ord[_sub_cursor] as Vector2i)
-				_sub_cursor += 1
-				var dx: int = c.x - center.x + radius
-				var dy: int = c.y - center.y + radius
-				if _sub_rows[dy][dx] != 0:
-					continue
-				_sub_rows[dy][dx] = 1
+			var hot := _hot_native()
+			var ord_flat: PackedInt32Array = _store.sub_prio_order(radius, sector, _wanted_lead) if _store != null else hot.prio_order_packed(radius, sector, _wanted_lead, SECTORS, BEHIND)
+			var lim: int = mini(ord_flat.size() / 2, _wanted_count)
+			var pick_res: Dictionary = hot.sub_pick_from_order(ord_flat, _sub_rows, center, radius, _sub_cursor, lim, allowed - _coming.size())
+			_sub_cursor = int(pick_res["cursor"])
+			var picked: PackedInt32Array = pick_res["picked"]
+			for pi in range(0, picked.size(), 2):
+				var c := Vector2i(picked[pi], picked[pi + 1])
+				_sub_rows[c.y - center.y + radius][c.x - center.x + radius] = 1
 				_asked[c] = true
 				_coming[c] = true
 				differs = true
@@ -4573,14 +4881,16 @@ func _update_subscription(delta: float) -> void:
 				"t": "sub",
 				"o": [_sq_center.x, _sq_center.y],
 				"r": _sq_radius,
-				"w": square_rows_from_rows(_sq_center, _sq_radius, _sub_rows),
+				"w": _store.sub_square_rows(_sq_center, _sq_radius, _sub_rows) if _store != null else square_rows_from_rows(_sq_center, _sq_radius, _sub_rows),
 			}
 			if sector_sent >= 0:
 				var f := sector_vector(sector_sent)
 				sub["f"] = [f.x, f.y]
 			if not have.is_empty():
 				sub["h"] = have
+			_add_pip(sub)
 			Bridge.send(sub)
+		_finish_shot_release()
 		return
 
 	_sub_grid_valid = false
@@ -4660,7 +4970,23 @@ func _update_subscription(delta: float) -> void:
 			sub["c"] = out
 		if not have.is_empty():
 			sub["h"] = have
+		_add_pip(sub)
 		Bridge.send(sub)
+	_finish_shot_release()
+
+
+func _finish_shot_release() -> void:
+	if not _shot_releasing:
+		return
+	_shot_releasing = false
+	if unload_hide and _hide_at < _hide_queue.size():
+		while _hide_at < _hide_queue.size():
+			var cv = _hide_queue[_hide_at]
+			_hide_at += 1
+			if is_instance_valid(cv) and (cv as ChunkView).visible:
+				(cv as ChunkView).visible = false
+		_hide_queue = []
+		_hide_at = 0
 
 
 ## Standing, with more to ask for: whether every chunk asked for is drawn already, so the next
@@ -4692,12 +5018,19 @@ func _all_came() -> bool:
 
 ## A ghost's record got or lost `hid` (predicted.gd): drawn so at once.
 func hide_record(r: Rec) -> void:
+	if _store != null and r != null and r.store_id != 0:
+		_store.set_entity_hidden(r.store_id, r.extra.has("hid"))
 	ghost_hidden.emit(r.chunk)
 
 
 ## Builds a chunk's entities again (a change in what it holds: its records, a record's look).
 func redraw(c: Vector2i) -> void:
-	if chunks.has(c):
+	var cv: ChunkView = chunks.get(c)
+	if cv != null:
+		if _store != null and _store.entity_count() > 0:
+			for r: Rec in cv.entities.values():
+				if r != null and r.store_id != 0:
+					_store.set_entity_hidden(r.store_id, r.extra.has("hid"))
 		_dirty[c] = true
 
 
@@ -4733,6 +5066,8 @@ func set_building_pack(unit: int, pack: String) -> void:
 	else:
 		x[ModelLibrary.PACK_KEY] = pack
 	r.extra = x
+	if silo_positions.has(unit):
+		_dirty_silo_terrain(r.pos)
 	record_edited(r)
 
 
@@ -4741,6 +5076,11 @@ func set_building_pack(unit: int, pack: String) -> void:
 ## builds and caches look at it; the pick grid made again).
 func record_edited(r: Rec) -> void:
 	r.cache_gen = -1
+	if _store != null and r != null and r.store_id != 0:
+		var rp := protos.entity(r.proto_id)
+		_upsert_to_store(r, _pflags(rp))
+		if not _batch_joins:
+			_apply_native_joins()
 	var cv: ChunkView = chunks.get(r.chunk)
 	if cv != null:
 		cv.content_rev += 1
@@ -4772,6 +5112,46 @@ func cliff_wall_changed() -> void:
 			_dirty[c] = true
 
 
+## Q6 (`--cliff-terrain-fast`): immediately unthrottle rebuilds, clear empty CliffWall, invalidate
+## FarChunks, and emit `cliff_changed` when a cliff is blown up, added, or re-oriented.
+func _notify_cliff_changed(c: Vector2i, pos: Vector2) -> void:
+	_live_built_msec.erase(c)
+	_dirty[c] = true
+	_dirty_live[c] = true
+	var cv: ChunkView = chunks.get(c)
+	if cv != null:
+		if cv.far.far:
+			FarChunks.ask(cv)
+		if CliffWall.on and cv.wall.sig != 0:
+			var has_cliff := false
+			for r: Rec in cv.entities.values():
+				if r.extra.has("co"):
+					has_cliff = true
+					break
+			if not has_cliff:
+				CliffWall.want(cv, [])
+	var lx := pos.x - float(c.x * CHUNK)
+	var ly := pos.y - float(c.y * CHUNK)
+	var x0 := -1 if lx < 8.0 else 0
+	var x1 := 1 if lx > float(CHUNK) - 8.0 else 0
+	var y0 := -1 if ly < 8.0 else 0
+	var y1 := 1 if ly > float(CHUNK) - 8.0 else 0
+	for dy in range(y0, y1 + 1):
+		for dx in range(x0, x1 + 1):
+			if dx == 0 and dy == 0:
+				continue
+			var nc := Vector2i(c.x + dx, c.y + dy)
+			var ncv: ChunkView = chunks.get(nc)
+			if ncv != null and ncv.cliff_count > 0:
+				_live_built_msec.erase(nc)
+				_dirty[nc] = true
+				_dirty_live[nc] = true
+				if ncv.far.far:
+					FarChunks.ask(ncv)
+			cliff_changed.emit(nc)
+	cliff_changed.emit(c)
+
+
 ## Whether a chunk draws a model of one of these families: its buildings' own, their tier's base, an
 ## alias's, a belt's end pieces, a cargo bay's edges.
 func _draws_family(cv: ChunkView, wanted: Dictionary) -> bool:
@@ -4797,7 +5177,7 @@ func _drawn(c: Vector2i) -> bool:
 	var cv: ChunkView = chunks.get(c)
 	if cv == null or not cv.loaded or (not cv.has_ground() and cv.tile_ids.size() == CHUNK * CHUNK):
 		return false
-	if _dirty.has(c) or _pending.has(c) or _partial.has(c) or _prep_jobs.has(c) or _staged_snap.has(c):
+	if _dirty.has(c) or _pending.has(c) or _partial.has(c) or _prep_jobs.has(c) or _staged_snap.has(c) or _committing_snap.has(c):
 		return false
 	if cv.far.far and not cv.far.full and not cv.far.covers and not cv.entities.is_empty():
 		return cv.tiles_msec > 0 and Time.get_ticks_msec() - cv.tiles_msec >= REVEAL_HOLD_MSEC
@@ -4828,12 +5208,14 @@ func _unload(c: Vector2i) -> void:
 	chunk_unloaded.emit(c)
 	var hold_for_dh := dh_handoff and cv.visible and cv.revealed and cv.has_ground() \
 		and cv.tile_ids.size() == CHUNK * CHUNK and dh_handoff_ready.is_valid() \
-		and not _shot_built and not bool(dh_handoff_ready.call(c))
+		and not _shot_built and not _shot_releasing and not bool(dh_handoff_ready.call(c))
 	if not _shadow_uncounted.erase(c) and cv.shadow_tier != ChunkView.SHADOWS_NONE:
 		shadow_casters = maxi(shadow_casters - 1, 0)
 	_shadow_queued.erase(c)
 	_row_remove(c)
 	chunks.erase(c)
+	if _store != null:
+		_store.unload_chunk(c.x, c.y, true)
 	_live.erase(c)
 	_warm.erase(c)
 	behind_cull.removed(c)
@@ -4848,6 +5230,7 @@ func _unload(c: Vector2i) -> void:
 	_waiting_gfx.erase(c)
 	_held_reveal.erase(c)
 	_staged_snap.erase(c)
+	_committing_snap.erase(c)
 	_optimistic_rv.erase(c)
 	_optimistic_pending.erase(c)
 	_disk_waiting.erase(c)
@@ -4868,8 +5251,11 @@ func _unload(c: Vector2i) -> void:
 	else:
 		_unloaded.append(cv)
 		if unload_hide and cv.visible:
-			_hide_queue.append(cv)
-			_hide_sorted = false
+			if _shot_releasing:
+				cv.visible = false
+			else:
+				_hide_queue.append(cv)
+				_hide_sorted = false
 
 
 ## Unloaded chunks waiting for their records to leave `entities`: ChunkView -> [keys, next].
@@ -5147,7 +5533,14 @@ func set_remote_view(on: bool) -> void:
 
 func _update_focus(delta: float) -> void:
 	_focus_timer += delta
-	if _focus_timer < FOCUS_INTERVAL:
+	var interval := FOCUS_INTERVAL
+	if focus_fast_walk and _last_focus_sent.is_finite():
+		var moved := _focus.distance_to(_last_focus_sent)
+		if moved >= FOCUS_TELEPORT_DIST:
+			interval = 0.0
+		elif moved >= FOCUS_FAST_DIST:
+			interval = FOCUS_FAST_INTERVAL
+	if _focus_timer < interval:
 		return
 	var waited := _focus_timer
 	_focus_timer = 0.0
@@ -5169,6 +5562,8 @@ func _update_focus(delta: float) -> void:
 		msg["rv"] = 1
 	if ir >= 0:
 		msg["ir"] = ir
+	if _pip_at.is_finite() and _pip_r > 0:
+		msg["pa"] = [int(_pip_at.x * 256.0), int(_pip_at.y * 256.0), _pip_r]
 	Bridge.send(msg)
 
 
@@ -5189,7 +5584,7 @@ func _chunk_visually_ready(c: Vector2i, cv: ChunkView) -> bool:
 		return false
 	if not cv.has_ground() and cv.tile_ids.size() == CHUNK * CHUNK:
 		return false
-	if cv.building or cv.waiting_models or cv.is_incomplete() or _dirty.has(c) or _partial.has(c) or _pending.has(c) or _prep_jobs.has(c) or _staged_snap.has(c):
+	if cv.building or cv.waiting_models or cv.is_incomplete() or _dirty.has(c) or _partial.has(c) or _pending.has(c) or _prep_jobs.has(c) or _staged_snap.has(c) or _committing_snap.has(c):
 		return false
 	if cv.far.far and not cv.far.full and not cv.far.covers and not cv.entities.is_empty():
 		return false
@@ -5273,19 +5668,8 @@ static var queue_order_old := Switches.has("--queue-order=old")
 
 ## `cs` (Vector2i chunks) nearest first as `nearer` puts them: live edits first, then by _build_rank, ties by place.
 func _rank_order(cs: Array, center: Vector2i) -> Array:
-	var keys := PackedInt64Array()
-	keys.resize(cs.size())
 	var live_on := fast_edit_rebuild and not (_dirty_live.is_empty() and _live_prep.is_empty())
-	for i in cs.size():
-		var c: Vector2i = cs[i]
-		var live := live_on and (_dirty_live.has(c) or _live_prep.has(c))
-		keys[i] = ((0 if live else 1) << 62) | (_build_rank(c, center) << 20) | i
-	keys.sort()
-	var out: Array = []
-	out.resize(cs.size())
-	for i in keys.size():
-		out[i] = cs[keys[i] & 0xfffff]
-	return out
+	return _hot_native().rank_order_chunks(cs, center, _wanted_f, _dirty_live, _live_prep, behind_cull._hidden, live_on, BEHIND)
 
 
 ## The dirty chunks the waiting loop of _rebuild_dirty may build now: those it would pass over (staying dirty) left
@@ -5296,9 +5680,11 @@ func _buildable_dirty(now: int) -> Array:
 	for c: Vector2i in _dirty:
 		if coalesce and _dirty_live.has(c) and now - int(_live_built_msec.get(c, -1000000)) < LIVE_COALESCE_MSEC:
 			continue
+		if _committing_snap.has(c):
+			continue
 		var cv: ChunkView = chunks.get(c)
 		if cv != null:
-			if cv.building or _prep_jobs.has(c):
+			if cv.building or cv._held_prep != null or _prep_jobs.has(c):
 				continue
 			if whole_snapshots and cv.is_incomplete() and now - cv.snapshot_msec < PARTS_WAIT_MSEC:
 				continue
@@ -5317,16 +5703,21 @@ func _build_order(cs: Array, center: Vector2i, nearer: Callable) -> Array:
 
 
 func _rebuild_dirty() -> void:
+	# The rb_* parts (--stutter-probe) are timed and crumbed only while probing: no clock reads or crumb
+	# strings in normal play.
+	var t_rh := Time.get_ticks_usec() if Probing.on else 0
 	if not _staged_snap.is_empty():
 		var now_s := Time.get_ticks_msec()
 		for sc: Vector2i in _staged_snap.keys():
 			var st: Variant = _staged_snap.get(sc)
 			if st is Dictionary and now_s - int((st as Dictionary).get("msec", 0)) >= PARTS_WAIT_MSEC:
 				_commit_staged(sc)
-	if _batch_joins or not _join_walls.is_empty() or not _join_belts.is_empty() or not _join_pipes.is_empty() or not _join_cargo_rects.is_empty():
+	if _batch_joins or not _join_covers.is_empty():
 		_flush_joins()
 	if not _abandoned_prep_tasks.is_empty():
 		_reap_abandoned_prep()
+	if t_rh > 0:  # (0: the probe started part-way through)
+		_prof("rb_head", t_rh)
 	var tp := Time.get_ticks_usec()
 	if protos.refresh_water():
 		_terrain_cache.clear()  # what is water changed: banks and shores with it
@@ -5397,6 +5788,7 @@ func _rebuild_dirty() -> void:
 			return a_live
 		return _build_rank(a, center) < _build_rank(b, center)
 	# Chunks already built go on adding what they left for later first, nearest first.
+	var did_pending := false
 	if not _pending.is_empty():
 		tp = Time.get_ticks_usec()
 		var p_allow: int
@@ -5406,7 +5798,6 @@ func _rebuild_dirty() -> void:
 			p_allow = clampi(FRAME_WORK_USEC - Bridge.frame_handle_usec, int(FrameBudget.SYSTEMS[&"build"][2]), granted)
 		var pending_until := tp + p_allow if p_allow > 0 else tp
 		var order: Array = _build_order(_pending.keys(), center, nearer)
-		var did_pending := false
 		for c: Vector2i in order:
 			if surfaces.left <= 0:
 				break
@@ -5443,8 +5834,15 @@ func _rebuild_dirty() -> void:
 		if _dirty.size() + _partial.size() + _prep_jobs.size() > REBUILDS_PER_FRAME * boost:
 			allowed = granted
 	var until := started + allowed
+	var t_rp := Time.get_ticks_usec() if Probing.on else 0
+	var prep_applied := false
 	if not _prep_jobs.is_empty():
-		_finish_prep_jobs(surfaces, until, nearer, center)
+		prep_applied = _finish_prep_jobs(surfaces, until, nearer, center)
+	var did_work := did_pending or prep_applied
+	var t_rpa := 0
+	if t_rp > 0:  # (0: the probe started part-way through)
+		_prof("rb_prep", t_rp)
+		t_rpa = Time.get_ticks_usec()
 	var most := REBUILDS_PER_FRAME * boost
 	var budget := most
 	# Builds part-way through carry on first, nearest first.
@@ -5454,13 +5852,29 @@ func _rebuild_dirty() -> void:
 			if budget < most and Time.get_ticks_usec() > until:
 				break
 			var bcv: ChunkView = chunks.get(c)
+			var phase := str(_partial[c])
+			if phase == "prep":
+				if bcv == null or bcv.retired or bcv._held_prep == null or bcv._held_prep.serial != bcv.build_serial:
+					_partial.erase(c)
+					_live_prep.erase(c)
+					if bcv != null:
+						bcv._held_prep = null
+					continue
+				var tb_p := Time.get_ticks_usec()
+				var held_job: ChunkView.ChunkPrepJob = bcv._held_prep
+				bcv._held_prep = null
+				_partial.erase(c)
+				bcv._prep_pending = held_job
+				budget -= 1
+				_dispatch_or_finish_prep(c, bcv, surfaces, until, tb_p, prep_applied or budget < most)
+				did_work = true
+				continue
 			if bcv == null or not bcv.building:
 				_partial.erase(c)
 				_live_prep.erase(c)
 				continue
 			if bcv.walk_waiting():
 				continue  # its walk job still running (--build-walk-worker): resumed once done, no budget spent
-			var phase := str(_partial[c])
 			var tb := Time.get_ticks_usec()
 			bcv.resume_build(until)
 			budget -= 1
@@ -5469,11 +5883,15 @@ func _rebuild_dirty() -> void:
 			else:
 				_partial.erase(c)
 				if phase == "collect":
-					_dispatch_or_finish_prep(c, bcv, surfaces, until, tb)
+					_dispatch_or_finish_prep(c, bcv, surfaces, until, tb, true)
 				else:
 					_built(c, bcv, tb)
+			did_work = true
+	if t_rpa > 0:  # (0: the probe started part-way through)
+		_prof("rb_partial", t_rpa)
 	var now := Time.get_ticks_msec()
 	var rebuilt_live := false
+	var t_rl := Time.get_ticks_usec() if Probing.on else 0
 	if fast_edit_rebuild and not _dirty_live.is_empty():
 		var live_order: Array = _dirty_live.keys()
 		if live_order.size() > 1:
@@ -5485,7 +5903,7 @@ func _rebuild_dirty() -> void:
 				break
 			var cv: ChunkView = chunks.get(c)
 			if cv != null:
-				if cv.building or _prep_jobs.has(c):
+				if cv.building or cv._held_prep != null or _prep_jobs.has(c) or _committing_snap.has(c):
 					continue
 				if whole_snapshots and cv.is_incomplete() and now - cv.snapshot_msec < PARTS_WAIT_MSEC:
 					continue
@@ -5506,13 +5924,22 @@ func _rebuild_dirty() -> void:
 					_pending.erase(c)
 					_prof("build", t0)
 				else:
-					_dispatch_or_finish_prep(c, cv, surfaces, chunk_until, t0)
+					_dispatch_or_finish_prep(c, cv, surfaces, chunk_until, t0, true)
+				did_work = true
 			_dirty_live.erase(c)
 			_dirty.erase(c)
+	var t_ro := 0
+	if t_rl > 0:  # (0: the probe started part-way through)
+		_prof("rb_live", t_rl)
+		t_ro = Time.get_ticks_usec()
 	var waiting: Array = _dirty.keys() if queue_order_old else _buildable_dirty(now)
 	if _dirty.size() > budget:
 		# Nearest the focus first, so after a jump the buildings round the character come first.
 		waiting = _build_order(waiting, center, nearer)
+	var t_rw := 0
+	if t_ro > 0:  # (0: the probe started part-way through)
+		_prof("rb_order", t_ro)
+		t_rw = Time.get_ticks_usec()
 	for c in waiting:
 		if budget <= 0 or (budget < most and Time.get_ticks_usec() > until):
 			break
@@ -5523,7 +5950,7 @@ func _rebuild_dirty() -> void:
 			continue
 		var cv: ChunkView = chunks.get(c)
 		if cv != null:
-			if cv.building or _prep_jobs.has(c):
+			if cv.building or cv._held_prep != null or _prep_jobs.has(c) or _committing_snap.has(c):
 				continue  # built again once the build part-way through or queued prep is done (it stays dirty)
 			if whole_snapshots and cv.is_incomplete() and now - cv.snapshot_msec < PARTS_WAIT_MSEC:
 				continue  # more of its snapshot to come: built once, with the last part (it stays dirty)
@@ -5551,8 +5978,11 @@ func _rebuild_dirty() -> void:
 				_pending.erase(c)
 				_prof("build", t0)
 			else:
-				_dispatch_or_finish_prep(c, cv, surfaces, until, t0)
+				_dispatch_or_finish_prep(c, cv, surfaces, until, t0, true)
+			did_work = true
 		_dirty.erase(c)
+	if t_rw > 0:  # (0: the probe started part-way through)
+		_prof("rb_loop", t_rw)
 	if ChunkView.build_walk_worker and not _partial.is_empty() and Time.get_ticks_usec() < until:
 		_resume_walked(until)
 	FrameBudget.spent(&"build", Time.get_ticks_usec() - build_t0, _dirty.size() + _partial.size() + _pending.size() + _prep_jobs.size())
@@ -5573,7 +6003,7 @@ func _resume_walked(until: int) -> void:
 			_prof("build", tb)
 		else:
 			_partial.erase(c)
-			_dispatch_or_finish_prep(c, bcv, _surfaces, until, tb)
+			_dispatch_or_finish_prep(c, bcv, _surfaces, until, tb, true)
 
 
 var _surfaces := ChunkView.Budget.new(NEW_SURFACES)
@@ -5637,7 +6067,7 @@ static func _prep_finish(job: ChunkView.ChunkPrepJob) -> void:
 	job.task_id = -1
 
 
-func _dispatch_or_finish_prep(c: Vector2i, cv: ChunkView, surfaces: ChunkView.Budget, until: int, t0: int) -> void:
+func _dispatch_or_finish_prep(c: Vector2i, cv: ChunkView, surfaces: ChunkView.Budget, until: int, t0: int, can_defer := false) -> void:
 	var job: ChunkView.ChunkPrepJob = cv._prep_pending
 	cv._prep_pending = null
 	if job == null or cv.retired or job.serial != cv.build_serial:
@@ -5658,6 +6088,12 @@ func _dispatch_or_finish_prep(c: Vector2i, cv: ChunkView, surfaces: ChunkView.Bu
 		_pending.erase(c)
 		_prof("build", t0)
 		return
+	if ChunkView.prep_deadline and can_defer and until > 0 and Time.get_ticks_usec() > until:
+		cv._held_prep = job
+		_partial[c] = "prep"
+		_pending.erase(c)
+		_prof("build", t0)
+		return
 	job.run()
 	cv.apply_prepared(job, working, animator, surfaces, until)
 	if cv.building:
@@ -5668,7 +6104,7 @@ func _dispatch_or_finish_prep(c: Vector2i, cv: ChunkView, surfaces: ChunkView.Bu
 		_built(c, cv, t0)
 
 
-func _finish_prep_jobs(surfaces: ChunkView.Budget, until: int, nearer: Callable, center: Vector2i) -> void:
+func _finish_prep_jobs(surfaces: ChunkView.Budget, until: int, nearer: Callable, center: Vector2i) -> bool:
 	var finished: Array = []
 	for c in _prep_jobs:
 		var job: ChunkView.ChunkPrepJob = _prep_jobs[c]
@@ -5677,7 +6113,7 @@ func _finish_prep_jobs(surfaces: ChunkView.Budget, until: int, nearer: Callable,
 		elif job.pooled and ChunkView.build_walk_worker and Engine.get_process_frames() - job.frame >= ChunkView.WALK_STUCK_FRAMES and not JobPool.started(job.task_id):
 			finished.append(c)  # still queued behind longer jobs: _prep_finish runs it here (JobPool.finish)
 	if finished.is_empty():
-		return
+		return false
 	if finished.size() > 1:
 		finished = _build_order(finished, center, nearer)
 	var applied_any := false
@@ -5701,6 +6137,7 @@ func _finish_prep_jobs(surfaces: ChunkView.Budget, until: int, nearer: Callable,
 			_prof("build", t0)
 		else:
 			_built(c, cv, t0)
+	return applied_any
 ## A chunk's snapshot comes as its `chunk` and then `ents` parts of 120 records (world.lua
 ## ENTITIES_PER_MESSAGE), each marking it dirty: a busy chunk of 13 parts was built up to 13 times,
 ## each over everything come so far (client-cpu.md 3). It is built once its last part is in, or
@@ -5901,6 +6338,7 @@ const LOD_GEN_MSEC := 250
 ## and the next frame's renderer CPU (60-88 ms; art-src/perf-plans/after.md). Bypassed under
 ## ModelLods.full_detail; --lod-slice=off restores unbudgeted whole-ring switches.
 const LOD_SWITCH_CAP := 16
+const SHOT_LOD_SWITCH_CAP := 256
 static var lod_bands_on := not Switches.has("--lod-pass=every-frame")
 static var lod_slice_on := Switches.on("--lod-slice")
 
@@ -5939,12 +6377,7 @@ const LOD_ZOOM_REF := 32.0
 ## The camera's speed for the snap (tiles a second): its 3D motion from `prev` to `at` over `delta` s, plus the
 ## relative change of the error allowed a tile (`p` from `prev_p`) a second, at the camera's height.
 static func lod_motion_speed(at: Vector3, prev: Vector3, p: float, prev_p: float, delta: float) -> float:
-	if delta <= 0.0:
-		return 0.0
-	var v := at.distance_to(prev) / delta
-	if p > 0.0 and prev_p > 0.0:
-		v += absf(p / prev_p - 1.0) / delta * maxf(absf(at.y), LOD_ZOOM_REF)
-	return v
+	return float(_hot_native().lod_motion_speed(at, prev, p, prev_p, delta, LOD_ZOOM_REF))
 var _lod_fast_moving := false
 ## The point, tiles of error a tile and flat tiles of error the last LOD pass measured with (tests, probes).
 var lod_at := Vector3.ZERO
@@ -5972,6 +6405,8 @@ func _update_lod_bands(at: Vector3, per_tile: float, flat: float, delta: float) 
 	lod_looked = 0
 	lod_switches = 0
 	var cap_switches := lod_slice_on and not ModelLods.full_detail
+	var switch_cap := SHOT_LOD_SWITCH_CAP if _shot_lod_cap_boost else LOD_SWITCH_CAP
+	var snap_all := _shot_lod_cap_boost
 	if _lod_bands.is_empty():
 		for k in LOD_BANDS.size():
 			var band := LodBand.new()
@@ -5989,8 +6424,8 @@ func _update_lod_bands(at: Vector3, per_tile: float, flat: float, delta: float) 
 		if not cv.lod_fading():
 			_lod_fades.erase(cv)
 	# Under full detail (a screenshot) everything at once, as the pass before.
-	var allow := 0x3fffffff if ModelLods.full_detail else FrameBudget.grant(&"lods")
-	if not ModelLods.full_detail and FrameBudget.shared and allow <= 0:
+	var allow := 0x3fffffff if (ModelLods.full_detail or _shot_lod_cap_boost) else FrameBudget.grant(&"lods")
+	if not ModelLods.full_detail and not _shot_lod_cap_boost and FrameBudget.shared and allow <= 0:
 		lod_usec = Time.get_ticks_usec() - t0
 		FrameBudget.waiting(&"lods", maxi(_lod_now.size() + 9, 9))
 		return
@@ -5999,10 +6434,10 @@ func _update_lod_bands(at: Vector3, per_tile: float, flat: float, delta: float) 
 	var near_stop := false
 	for dy in range(-1, 2):
 		for dx in range(-1, 2):
-			if not _lod_budget_left(t1, allow, cap_switches):
+			if not _lod_budget_left(t1, allow, cap_switches, switch_cap):
 				near_stop = true
 				break
-			_lod_cell(cam_chunk + Vector2i(dx, dy), at, per_tile, flat, false, cap_switches)
+			_lod_cell(cam_chunk + Vector2i(dx, dy), at, per_tile, flat, snap_all, cap_switches, switch_cap)
 		if near_stop:
 			break
 	_lod_ahead(at, per_tile, flat, t1, allow, cap_switches, near_stop)
@@ -6016,17 +6451,33 @@ func _update_lod_bands(at: Vector3, per_tile: float, flat: float, delta: float) 
 	if not _held.is_empty():
 		reach = 0x3fffffff
 	var busy := 0
+	var nb := _lod_bands.size()
+	if _lod_band_buf.size() != nb * 9:
+		_lod_band_buf.resize(nb * 9)
+	for k in nb:
+		var b: LodBand = _lod_bands[k]
+		var off := k * 9
+		_lod_band_buf[off] = float(b.lo)
+		_lod_band_buf[off + 1] = float(b.ring)
+		_lod_band_buf[off + 2] = b.at.x
+		_lod_band_buf[off + 3] = b.at.y
+		_lod_band_buf[off + 4] = b.at.z
+		_lod_band_buf[off + 5] = b.p
+		_lod_band_buf[off + 6] = 1.0 if b.ortho else 0.0
+		_lod_band_buf[off + 7] = float(b.gen)
+		_lod_band_buf[off + 8] = float(b.msec)
+	var due: PackedInt32Array = _store.lod_bands_due(_lod_band_buf, at, p, ortho, gen, now, high, reach) if _store != null else _hot_native().lod_due_bands(_lod_band_buf, at, p, ortho, gen, now, high, reach, CHUNK, LOD_GEN_MSEC, ChunkView.LOD_LOOK_AGAIN)
+	for idx: int in due:
+		var band: LodBand = _lod_bands[idx]
+		if band.ring < 0:
+			_lod_start(band, at, p, ortho, gen, now, cam_chunk)
+		else:
+			band.again = true
 	for band: LodBand in _lod_bands:
-		if band.lo > reach and band.ring < 0:
-			continue
-		if _lod_due(band, at, p, ortho, gen, now, high):
-			if band.ring < 0:
-				_lod_start(band, at, p, ortho, gen, now, cam_chunk)
-			else:
-				band.again = true
 		if band.ring >= 0:
 			busy += 1
 	if _lod_now.is_empty() and busy == 0:
+		_shot_lod_cap_boost = false
 		lod_usec = Time.get_ticks_usec() - t0
 		if lod_switches > 0 or Time.get_ticks_usec() - t1 >= 100:
 			FrameBudget.spent(&"lods", lod_usec, 0)
@@ -6037,24 +6488,24 @@ func _update_lod_bands(at: Vector3, per_tile: float, flat: float, delta: float) 
 		RtMarks.mark(&"lod_pre")  # (probe only) the render thread's work before the level switches below
 	if not near_stop:
 		for c: Vector2i in _lod_now.keys():
-			if not _lod_budget_left(t1, allow, cap_switches):
+			if not _lod_budget_left(t1, allow, cap_switches, switch_cap):
 				break
 			var snap: bool = _lod_now[c]
 			_lod_now.erase(c)
-			_lod_cell(c, at, per_tile, flat, snap, cap_switches)
+			_lod_cell(c, at, per_tile, flat, snap or snap_all, cap_switches, switch_cap)
 		for band: LodBand in _lod_bands:
 			var out_of_budget := false
 			while band.ring >= 0:
-				if not _lod_budget_left(t1, allow, cap_switches):
+				if not _lod_budget_left(t1, allow, cap_switches, switch_cap):
 					out_of_budget = true
 					break
 				if band.hi == 0x3fffffff:
-					_lod_far_step(band, at, per_tile, flat, t1, allow, cap_switches)
+					_lod_far_step(band, at, per_tile, flat, t1, allow, cap_switches, switch_cap, snap_all)
 				elif band.ring >= band.hi or band.ring > reach:
 					band.ring = -1
 					band.ring_pos = 0
 				else:
-					if not _lod_ring_step(band, at, per_tile, flat, t1, allow, cap_switches):
+					if not _lod_ring_step(band, at, per_tile, flat, t1, allow, cap_switches, switch_cap, snap_all):
 						out_of_budget = true
 						break
 				if band.ring < 0 and band.again:
@@ -6065,14 +6516,16 @@ func _update_lod_bands(at: Vector3, per_tile: float, flat: float, delta: float) 
 	for band: LodBand in _lod_bands:
 		if band.ring >= 0:
 			busy += 1
+	if _lod_now.is_empty() and busy == 0:
+		_shot_lod_cap_boost = false
 	lod_usec = Time.get_ticks_usec() - t0
 	FrameBudget.spent(&"lods", lod_usec, busy + _lod_now.size())
 
 
-func _lod_budget_left(t1: int, allow: int, cap_switches: bool) -> bool:
+func _lod_budget_left(t1: int, allow: int, cap_switches: bool, switch_cap := LOD_SWITCH_CAP) -> bool:
 	if ModelLods.full_detail:
 		return true
-	if cap_switches and lod_switches >= LOD_SWITCH_CAP:
+	if cap_switches and lod_switches >= switch_cap:
 		return false
 	if lod_looked > 0 and Time.get_ticks_usec() - t1 > allow:
 		return false
@@ -6115,41 +6568,46 @@ func _lod_start(band: LodBand, at: Vector3, p: float, ortho: bool, gen: int, now
 
 ## The `pos`-th chunk offset around ring `r` (0 .. 8 * r - 1), walking top, bottom, left, right edges.
 static func _lod_ring_offset(r: int, pos: int) -> Vector2i:
-	var horiz := 2 * r + 1
-	if pos < horiz:
-		return Vector2i(pos - r, -r)
-	pos -= horiz
-	if pos < horiz:
-		return Vector2i(pos - r, r)
-	pos -= horiz
-	var vert := 2 * r - 1
-	if pos < vert:
-		return Vector2i(-r, pos - r + 1)
-	pos -= vert
-	return Vector2i(r, pos - r + 1)
+	return _hot_native().lod_ring_offset(r, pos)
 
 
 ## Steps through chunks at ring `band.ring` round `band.center`, yielding when the frame's time or
 ## switch budget runs out. Returns true when the ring finished.
-func _lod_ring_step(band: LodBand, at: Vector3, per_tile: float, flat: float, t1: int, allow: int, cap_switches: bool) -> bool:
+func _lod_ring_step(band: LodBand, at: Vector3, per_tile: float, flat: float, t1: int, allow: int, cap_switches: bool, switch_cap := LOD_SWITCH_CAP, snap := false) -> bool:
 	var r := band.ring
 	var total := 8 * r
+	if _store != null:
+		var batch := 64 if cap_switches else total
+		while band.ring_pos < total:
+			var start_pos := band.ring_pos
+			var sweep: Dictionary = _store.lod_band_sweep(band.center, r, r + 1, r, start_pos, batch)
+			var coords: PackedInt32Array = sweep["coords"]
+			var n: int = coords.size() / 2
+			for i in n:
+				if cap_switches and not _lod_budget_left(t1, allow, cap_switches, switch_cap):
+					band.ring_pos = start_pos + i
+					return false
+				_lod_cell(Vector2i(coords[i * 2], coords[i * 2 + 1]), at, per_tile, flat, snap, cap_switches, switch_cap)
+			band.ring_pos = int(sweep["ring_pos"]) if int(sweep["ring"]) >= 0 else total
+		band.ring_pos = 0
+		band.ring += 1
+		return true
 	while band.ring_pos < total:
-		if cap_switches and not _lod_budget_left(t1, allow, cap_switches):
+		if cap_switches and not _lod_budget_left(t1, allow, cap_switches, switch_cap):
 			return false
 		var offset := _lod_ring_offset(r, band.ring_pos)
 		band.ring_pos += 1
-		_lod_cell(band.center + offset, at, per_tile, flat, false, cap_switches)
+		_lod_cell(band.center + offset, at, per_tile, flat, snap, cap_switches, switch_cap)
 	band.ring_pos = 0
 	band.ring += 1
 	return true
 
 
 ## The far band: loaded chunks past the last band's rings (held ones), a slice of _lod_far at a time.
-func _lod_far_step(band: LodBand, at: Vector3, per_tile: float, flat: float, t1: int, allow: int, cap_switches: bool) -> void:
+func _lod_far_step(band: LodBand, at: Vector3, per_tile: float, flat: float, t1: int, allow: int, cap_switches: bool, switch_cap := LOD_SWITCH_CAP, snap := false) -> void:
 	var stop := mini(band.ring + 256, _lod_far.size())
 	while band.ring < stop:
-		if cap_switches and not _lod_budget_left(t1, allow, cap_switches):
+		if cap_switches and not _lod_budget_left(t1, allow, cap_switches, switch_cap):
 			return
 		var cv = _lod_far[band.ring]
 		band.ring += 1
@@ -6157,13 +6615,13 @@ func _lod_far_step(band: LodBand, at: Vector3, per_tile: float, flat: float, t1:
 			continue
 		var c: Vector2i = cv.coord
 		if maxi(absi(c.x - band.center.x), absi(c.y - band.center.y)) >= band.lo:
-			_lod_cell(c, at, per_tile, flat, false, cap_switches)
+			_lod_cell(c, at, per_tile, flat, snap, cap_switches, switch_cap)
 	if band.ring >= _lod_far.size():
 		band.ring = -1
 		_lod_far = []
 
 
-func _lod_cell(c: Vector2i, at: Vector3, per_tile: float, flat: float, snap: bool, cap_switches := true) -> void:
+func _lod_cell(c: Vector2i, at: Vector3, per_tile: float, flat: float, snap: bool, cap_switches := true, switch_cap := LOD_SWITCH_CAP) -> void:
 	var cv: ChunkView = chunks.get(c)
 	if _cut_rest_until > 0:
 		if Time.get_ticks_msec() > _cut_rest_until:
@@ -6191,7 +6649,7 @@ func _lod_cell(c: Vector2i, at: Vector3, per_tile: float, flat: float, snap: boo
 		cv.lod_last_switches = 0
 		cv.lod_partial = false
 		return
-	var budget := maxi(LOD_SWITCH_CAP - lod_switches, 0) if cap_switches else -1
+	var budget := maxi(switch_cap - lod_switches, 0) if cap_switches else -1
 	if snap or _lod_fast_moving:
 		var was_snap := cv.lod_snap
 		cv.lod_snap = true
@@ -6344,14 +6802,20 @@ func _lod_ahead(at: Vector3, per_tile: float, flat: float, t1: int, allow: int, 
 		_lod_ahead_gen = -1  # ran out: let go next frame
 	if _lod_ahead_points.is_empty() or stopped:
 		return
+	var hot := _hot_native()
 	for p: Vector3 in _lod_ahead_points:
 		var pc := chunk_of(Vector2(p.x, p.z))
 		for r in LOD_AHEAD_RINGS + 1:
-			var total := 1 if r == 0 else 8 * r
-			for i in total:
+			if r == 0:
 				if not _lod_budget_left(t1, allow, cap_switches):
 					return
-				_lod_cell(pc + (Vector2i.ZERO if r == 0 else _lod_ring_offset(r, i)), at, per_tile, flat, false, cap_switches)
+				_lod_cell(pc, at, per_tile, flat, false, cap_switches)
+				continue
+			var offs: PackedInt32Array = hot.lod_ring_offsets(r, 0, 8 * r)
+			for i in 8 * r:
+				if not _lod_budget_left(t1, allow, cap_switches):
+					return
+				_lod_cell(pc + Vector2i(offs[i * 2], offs[i * 2 + 1]), at, per_tile, flat, false, cap_switches)
 
 
 ## A cut: every chunk's levels picked now for where the camera is (and the viewpoints announced ahead),
@@ -6486,7 +6950,7 @@ func _update_shadow_casters() -> void:
 		_shadow_key = []
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	var on := sun != null and sun.shadow_enabled and sun.is_visible_in_tree() and cam != null
-	ChunkView.no_stand_ins = cam != null and cam.projection == Camera3D.PROJECTION_ORTHOGONAL
+	ChunkView.no_stand_ins = (not SunShadows.ortho_stand_ins) and cam != null and cam.projection == Camera3D.PROJECTION_ORTHOGONAL
 	var center := stream_center()
 	var full_key: Array = [on, ModelLods.generation, ModelLods.lod_bias, ChunkView.no_stand_ins]
 	var move_key: Array = [center]
@@ -6549,13 +7013,25 @@ func _update_shadow_casters() -> void:
 			if move_changed:
 				_shadow_hull = shadow_region(cam, sun)
 				_shadow_rows = {}
-				for ry: int in _chunks_by_row:
-					var row: Dictionary = _chunks_by_row[ry]
-					var now_run := _hull_chunk_run(_shadow_hull, ry)
+				var row_ys := PackedInt32Array()
+				var prev_runs := PackedInt32Array()
+				var keys := _chunks_by_row.keys()
+				row_ys.resize(keys.size())
+				prev_runs.resize(keys.size() * 2)
+				for ri in keys.size():
+					var ry := int(keys[ri])
+					row_ys[ri] = ry
 					var was_run: Vector2i = _shadow_runs.get(ry, Vector2i(1, 0))
-					_shadow_runs[ry] = now_run
-					if now_run != was_run:
-						_enqueue_shadow_diff(row, was_run, now_run)
+					prev_runs[ri * 2] = was_run.x
+					prev_runs[ri * 2 + 1] = was_run.y
+				var diff_res: Array = _hot_native().shadow_run_diffs(_shadow_hull, row_ys, prev_runs, CHUNK)
+				var new_runs: PackedInt32Array = diff_res[0]
+				var diff_spans: PackedInt32Array = diff_res[1]
+				for ri in row_ys.size():
+					_shadow_runs[row_ys[ri]] = Vector2i(new_runs[ri * 2], new_runs[ri * 2 + 1])
+				for si in range(0, diff_spans.size(), 3):
+					var ry: int = diff_spans[si]
+					_enqueue_shadow_span(_chunks_by_row[ry] as Dictionary, diff_spans[si + 1], diff_spans[si + 2])
 				if _shadow_center != _shadow_prev_center:
 					_enqueue_shadow_ring_square(_shadow_prev_center)
 					_enqueue_shadow_ring_square(_shadow_center)
@@ -6584,8 +7060,14 @@ func _update_shadow_casters() -> void:
 			_shadow_runs.clear()
 			var rows := chunks_by_row()
 			if on:
-				for ry: int in rows:
-					_shadow_runs[ry] = _hull_chunk_run(_shadow_hull, ry)
+				var row_keys := rows.keys()
+				var row_ys := PackedInt32Array()
+				row_ys.resize(row_keys.size())
+				for ri in row_keys.size():
+					row_ys[ri] = int(row_keys[ri])
+				var runs: PackedInt32Array = _hot_native().hull_chunk_runs(_shadow_hull, row_ys, CHUNK)
+				for ri in row_ys.size():
+					_shadow_runs[row_ys[ri]] = Vector2i(runs[ri * 2], runs[ri * 2 + 1])
 			var at := _shadow_start + _shadow_next if _shadow_next < _shadow_todo.size() else 0
 			_shadow_todo = chunks.values()
 			_shadow_start = at % maxi(_shadow_todo.size(), 1)
@@ -6664,63 +7146,34 @@ var _shadow_count := 0
 static func shadow_region(cam: Camera3D, light: DirectionalLight3D) -> PackedVector2Array:
 	var far := minf(light.directional_shadow_max_distance, cam.far)
 	var down := -light.global_transform.basis.z
-	var points := PackedVector2Array()
+	var hot := _hot_native()
 	if not ViewPriority.tight_cull:
 		var size := cam.get_viewport().get_visible_rect().size
 		var reach := SHADOW_CASTER_HEIGHT / maxf(tan(asin(clampf(-down.y, 0.0, 1.0))), 0.25) + SHADOW_SLACK + far * 0.02
+		var base := PackedVector2Array()
 		for corner in [Vector2.ZERO, Vector2(size.x, 0.0), Vector2(0.0, size.y), size]:
 			for depth in [cam.near, far]:
 				var p := cam.project_position(corner, depth)
-				# Grown by the reach as a square round each corner: the hull of those holds the
-				# outline grown by at least the reach.
-				for d in [Vector2(-reach, -reach), Vector2(reach, -reach), Vector2(-reach, reach), Vector2(reach, reach)]:
-					points.append(Vector2(p.x, p.z) + d)
+				base.append(Vector2(p.x, p.z))
+		var points: PackedVector2Array = hot.expand_shadow_points(base, reach, Vector2.ZERO)
 		return Geometry2D.convex_hull(points)
 	var sun_tan := maxf(tan(asin(clampf(-down.y, 0.0, 1.0))), 0.25)
 	var horiz := Vector2(-down.x, -down.z)
 	var up_sun := horiz.normalized() * minf(SHADOW_CASTER_HEIGHT / sun_tan, 64.0) if horiz.length_squared() > 1e-6 else Vector2.ZERO
 	var pad := SHADOW_SLACK + far * 0.02 + 2.0
-	for pair: Array in ViewPriority.ground_slab_points(cam, far, -4.0, SHADOW_CASTER_HEIGHT):
-		var pt: Vector2 = pair[0]
-		for d in [Vector2(-pad, -pad), Vector2(pad, -pad), Vector2(-pad, pad), Vector2(pad, pad)]:
-			points.append(pt + d)
-		if up_sun.length_squared() > 0.01:
-			var sp := pt + up_sun
-			for d in [Vector2(-pad, -pad), Vector2(pad, -pad), Vector2(-pad, pad), Vector2(pad, pad)]:
-				points.append(sp + d)
+	var slab := ViewPriority.ground_slab_points(cam, far, -4.0, SHADOW_CASTER_HEIGHT)
+	var base := PackedVector2Array()
+	base.resize(slab.size())
+	for si in slab.size():
+		base[si] = (slab[si] as Array)[0] as Vector2
+	var points: PackedVector2Array = hot.expand_shadow_points(base, pad, up_sun)
 	return Geometry2D.convex_hull(points)
 
 
 ## Whether a rectangle and a convex polygon (Geometry2D.convex_hull's, closed) overlap: no
 ## separating axis among the rectangle's two and the polygon's edges.
 static func _rect_meets_hull(rect: Rect2, hull: PackedVector2Array) -> bool:
-	if hull.size() < 4:
-		return false
-	var lo := Vector2(INF, INF)
-	var hi := Vector2(-INF, -INF)
-	var middle := Vector2.ZERO
-	for i in hull.size() - 1:
-		lo = lo.min(hull[i])
-		hi = hi.max(hull[i])
-		middle += hull[i]
-	if not rect.intersects(Rect2(lo, hi - lo)):
-		return false
-	middle /= hull.size() - 1
-	var corners := [rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y)]
-	for i in hull.size() - 1:
-		var edge := hull[i + 1] - hull[i]
-		var normal := Vector2(edge.y, -edge.x)
-		# The hull lies on its middle's side of each edge; the rectangle is outside if all its
-		# corners lie beyond one.
-		var inner := signf(normal.dot(middle - hull[i]))
-		var outside := true
-		for c in corners:
-			if signf(normal.dot(c - hull[i])) != -inner:
-				outside = false
-				break
-		if outside:
-			return false
-	return true
+	return bool(_hot_native().rect_meets_hull(rect, hull))
 
 
 ## Whether chunk `c` meets the shadow region (_rect_meets_hull's answer): the region's extent along
@@ -6738,23 +7191,7 @@ func _chunk_meets_hull(c: Vector2i) -> bool:
 ## (min x, max x), or (INF, -INF) where it doesn't reach. A rectangle spanning y0..y1 meets the
 ## polygon exactly when its x range overlaps this (the polygon's slice of the band is convex).
 static func hull_row(hull: PackedVector2Array, y0: float, y1: float) -> Vector2:
-	var lo := INF
-	var hi := -INF
-	if hull.size() < 4:
-		return Vector2(lo, hi)
-	for i in hull.size() - 1:
-		var a := hull[i]
-		var b := hull[i + 1]
-		if maxf(a.y, b.y) < y0 or minf(a.y, b.y) > y1:
-			continue
-		var xa := a.x
-		var xb := b.x
-		if a.y != b.y:
-			xa = lerpf(a.x, b.x, clampf((y0 - a.y) / (b.y - a.y), 0.0, 1.0))
-			xb = lerpf(a.x, b.x, clampf((y1 - a.y) / (b.y - a.y), 0.0, 1.0))
-		lo = minf(lo, minf(xa, xb))
-		hi = maxf(hi, maxf(xa, xb))
-	return Vector2(lo, hi)
+	return _hot_native().hull_row(hull, y0, y1)
 
 
 func terrain_queue_size() -> int:
@@ -6836,14 +7273,18 @@ func _silo_holes_for_chunk(c: Vector2i) -> PackedVector3Array:
 	var out := PackedVector3Array()
 	if not ModelLibrary.rocket_vfx_enhanced or silo_positions.is_empty():
 		return out
-	var spec := ModelLibrary.silo_hole_spec("rocket-silo")
-	var cut_r := maxf(spec.z + 0.06, 2.1)
+	var default_hole := ModelLibrary.silo_hole_spec("rocket-silo")
 	var x0 := float(c.x * CHUNK)
 	var z0 := float(c.y * CHUNK)
 	var x1 := x0 + float(CHUNK)
 	var z1 := z0 + float(CHUNK)
 	var hits: Array[Vector3] = []
-	for pos: Vector2 in silo_positions.values():
+	for unit in silo_positions:
+		var pos: Vector2 = silo_positions[unit]
+		var entity: Rec = entities.get(unit)
+		var pack := ModelLibrary.entity_pack(entity.extra) if entity != null else ""
+		var spec := default_hole if pack == "" else ModelLibrary.silo_hole_spec("rocket-silo@" + pack)
+		var cut_r := maxf(spec.z + 0.06, 2.1)
 		var hx := pos.x + spec.x
 		var hz := pos.y + spec.y
 		var near_x := clampf(hx, x0, x1)
@@ -6861,9 +7302,8 @@ func _silo_holes_for_chunk(c: Vector2i) -> PackedVector3Array:
 
 func _start_terrain_jobs() -> void:
 	if not silo_positions.is_empty():
-		var spec_now := ModelLibrary.silo_hole_spec("rocket-silo")
-		if spec_now != _silo_hole_spec_seen:
-			_silo_hole_spec_seen = spec_now
+		if ModelLibrary.silo_revision != _silo_revision_seen:
+			_silo_revision_seen = ModelLibrary.silo_revision
 			for pos: Vector2 in silo_positions.values():
 				_dirty_silo_terrain(pos)
 	var most := _terrain_job_cap()
@@ -6936,6 +7376,7 @@ func _start_terrain_jobs() -> void:
 			_waiting_gfx.erase(c)
 			_on_terrain_applied(c, cv)
 			continue
+		TerrainMesher._native()  # made here, on the main thread: the jobs on the pool only read it
 		_terrain_jobs[c] = [JobPool.task(job.run, JobPool.NEAR, "terrain", job, "terrain"), job, cv, sig, own]
 
 
@@ -7030,7 +7471,7 @@ func _exit_tree() -> void:
 	for cv: ChunkView in chunks.values():
 		cv._walk_end(cv._walk_id)  # (a world freed without reset(): its chunks' walk jobs let go here)
 	if _prio_warm_task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_prio_warm_task)
+		JobPool.task_finish(_prio_warm_task, "world")
 		_prio_warm_task = -1
 		_prio_warm_out = {}
 	for entry in _terrain_jobs.values():
@@ -7041,6 +7482,10 @@ func _exit_tree() -> void:
 	ModelLibrary.NatureLooks.finish_all()
 	PipelineWarm.flush()
 	set_joining(false)
+	if Bridge.welcomed.is_connected(_on_welcome):
+		Bridge.welcomed.disconnect(_on_welcome)
+	if Bridge.resync_chunks.is_valid() and Bridge.resync_chunks.get_object() == self:
+		Bridge.resync_chunks = Callable()
 
 
 ## The welcome: this save's models, asked for now (pipeline_warm.gd).
@@ -7080,7 +7525,7 @@ func join_left() -> int:
 				n += 1
 	if n > 0:
 		n += ModelLibrary.pending_count()
-	return n + PipelineWarm.pending_count()
+	return n + PipelineWarm.blocking_pending_count()
 
 
 ## What the look-swap loading screen waits for near the focus: loaded chunks within JOIN_RINGS
@@ -7131,6 +7576,13 @@ func ready_mesh(proto: ProtoDB.EntityProto, rec: Rec, dir := 0) -> Mesh:
 
 
 func pick(point: Vector2) -> Rec:
+	if _store != null and _store.entity_count() > 0:
+		var sid: int = _store.pick_point(point.x, point.y)
+		var r: Rec = _rec_from_store_id(sid)
+		if r == null:
+			return null
+		if chunks.has(r.chunk) and not r.extra.has("hid"):
+			return r
 	var best: Rec = null
 	var best_area := INF
 	var center := chunk_of(point)
@@ -7180,6 +7632,8 @@ const RAIL_REACH := {"straight-rail": 1.7, "half-diagonal-rail": 2.5, "curved-ra
 func rail_height(point: Vector2, was: float) -> float:
 	if ModelLibrary.elevated_old:
 		return _rail_height_old(point, was)
+	if _store != null and _store.entity_count() > 0:
+		return float(_store.rail_height(point.x, point.y, was, ModelLibrary.ELEVATED_TRACK, ModelLibrary.ELEVATION))
 	var ground := false
 	var elevated := false
 	var cell := Vector2i(floori(point.x / RAIL_CELL), floori(point.y / RAIL_CELL))
@@ -7292,6 +7746,14 @@ func _rail_height_old(point: Vector2, was: float) -> float:
 ## (stand_height.gd: the belt step-up and api.world.stand_height_at) Every drawn entity whose selection box holds `point`,
 ## from the pick index (not ones hidden by a prediction).
 func recs_at(point: Vector2) -> Array:
+	if _store != null and _store.entity_count() > 0:
+		var out_fast: Array = []
+		var ids: PackedInt64Array = _store.recs_at(point.x, point.y)
+		for sid in ids:
+			var r: Rec = _rec_from_store_id(sid)
+			if r != null and chunks.has(r.chunk) and not r.extra.has("hid"):
+				out_fast.append(r)
+		return out_fast
 	var out: Array = []
 	var center := chunk_of(point)
 	var cell := Vector2i(floori(point.x / PICK_CELL), floori(point.y / PICK_CELL))
@@ -7314,6 +7776,24 @@ func recs_at(point: Vector2) -> Array:
 func entities_overlapping(rect: Rect2) -> Array:
 	if rect.size.x <= 0.0 or rect.size.y <= 0.0:
 		return []
+	if _store != null and _store.entity_count() > 0:
+		var reach := _pick_reach()
+		var expanded := rect.grow(reach)
+		var c_lo := chunk_of(expanded.position)
+		var c_hi := chunk_of(expanded.end)
+		var gen := protos.entities.size()
+		for cy in range(c_lo.y, c_hi.y + 1):
+			for cx in range(c_lo.x, c_hi.x + 1):
+				var cv: ChunkView = chunks.get(Vector2i(cx, cy))
+				if cv != null and (cv.pick_grid.size() != 2 or int(cv.pick_grid[0]) != gen):
+					cv.pick_grid = [gen, {}]
+		var out_fast: Array = []
+		var ids: PackedInt64Array = _store.entities_overlapping(rect.position.x, rect.position.y, rect.end.x, rect.end.y)
+		for sid in ids:
+			var r: Rec = _rec_from_store_id(sid)
+			if r != null and chunks.has(r.chunk) and not r.extra.has("hid"):
+				out_fast.append(r)
+		return out_fast
 	var out: Array = []
 	var seen := {}
 	var reach := _pick_reach()

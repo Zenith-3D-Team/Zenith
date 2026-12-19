@@ -26,6 +26,7 @@ extends RefCounted
 ## transform). Models without one (a mod's picture card) keep the rings. `--contact-shape=box`: the rings for all, as before.
 
 const Switches := preload("res://scripts/switches.gd")
+const Visuals := preload("res://scripts/world/visuals.gd")
 
 ## Meta on a model's mesh: feet_of()'s feet, [[Rect2 of a foot in model space (x, z), its corners'
 ## radius], ...] in tiles; [] when it floats.
@@ -54,6 +55,26 @@ static var wide_patch := Switches.has("--contact-patch=wide")
 ## gets two rings, the rim's on the foot and the patch's on its tiles. `--contact-rim=clamped`: one clamped ring,
 ## as the drill-border fix first had it.
 static var rim_clamped := Switches.has("--contact-rim=clamped")
+
+
+## Building contact rim mode (`--contact-rim=sscs|mesh|both|off|clamped`).
+## Default is `"both"` (keeps Factorio's omnidirectional building foot rims & patches alongside Godot 4.8 SSCS).
+## `"sscs"` suppresses the mesh rim pass when Godot 4.8 SSCS is active (`--item-contact`), falling back to `"mesh"` otherwise.
+static func rim_mode() -> String:
+	var raw := Switches.value("--contact-rim", "").to_lower()
+	if raw == "off":
+		return "off"
+	if raw == "mesh" or raw == "clamped":
+		return "mesh"
+	if raw == "sscs":
+		return "sscs" if Visuals.sscs_active() else "mesh"
+	return "both"
+
+
+## True when building mesh contact rims/masks should be collected and drawn.
+static func mesh_rims_active() -> bool:
+	var mode := rim_mode()
+	return mode == "mesh" or mode == "both"
 ## Under the foot the rim and patch fade out over this much (tiles; the shader's inner_fade, its `inset`), gone
 ## before the ring's hole. They were drawn at full darkness from the foot's box in to the hole and cut off there:
 ## hidden under a solid base, but where a body doesn't fill its feet's box (Wube3DP's drill between its rear legs,
@@ -65,6 +86,16 @@ static var inner_hard := Switches.has("--contact-inner=hard")
 const NEIGHBOUR_GAP := 2.0 * REACH
 ## Inner ring ticks along each side: long sides follow the hills in steps of a tile or so.
 const TICKS := 8
+## On flat ground (no Terrain Elevation field active), mask quads need only 1x1 subdivisions.
+const FLAT_TICKS := 1
+## --contact-shade-opt=off: disables early fade-out discard and 1x1 flat mask quads.
+static var opt_enabled := Switches.on("--contact-shade-opt")
+## --contact-shade-nature=off: disables expanded contact shading on trees, plants, rocks, cliffs,
+## rail-supports, and spawners (restoring the previous NONE / NO_MASK_NAMES exclusions).
+static var nature_enabled := Switches.on("--contact-shade-nature")
+## --build-finish-slice=off: always re-upload ContactShade MultiMesh buffers even if unchanged.
+static var skip_unchanged := Switches.on("--build-finish-slice")
+const SIG_META := &"_cs_sig"
 
 ## The belts' rim strength (STYLES).
 const BELT_RIM := 0.8
@@ -108,6 +139,29 @@ const JOIN_SLACK := 0.03
 ## By name, before the type (a centrifuge is an assembling machine).
 const NAME_STYLES := {"centrifuge": [1.0, 0.16], "biolab": [1.0, 0.16], "pumpjack": [1.0, 0.12],
 	"oil-refinery": [1.0, 0.12], "nuclear-reactor": [1.0, 0.12]}
+## Expanded nature & world-prop contact styles (active when --contact-shade-nature=on;
+## when off, these types fall through to NONE and produce no contact rings).
+## - tree / plant: tight circular trunk-base contact (TRUNK_TYPES clamps radius to the trunk, never canopy).
+## - simple-entity: rocks, boulders, ruins, stromatolites, icebergs (grounded stone base).
+## - cliff: piece cliffs (Space Age cliffs and Nauvis pieces with --cliff-wall=off).
+## - rail-support: elevated-rail concrete/steel pillars standing on terrain.
+## - unit-spawner: static biter/spitter/gleba nests seated on the ground.
+const NATURE_STYLES := {
+	"tree": [0.55, 0.08],
+	"plant": [0.50, 0.08],
+	"simple-entity": [0.75, 0.08],
+	"cliff": [0.75, 0.10],
+	"rail-support": [0.85, 0.10],
+	"unit-spawner": [0.70, 0.12],
+}
+## Types whose contact shade is a compact circular trunk base clamped to trunk radii so wide
+## foliage canopies never create huge dark boxes on the ground.
+const TRUNK_TYPES := {"tree": true, "plant": true}
+const TRUNK_MIN_RADIUS := 0.14
+const TRUNK_MAX_RADIUS := 0.36
+const TRUNK_WORLD_MAX_RADIUS := 0.48
+const TRUNK_CENTER_CLAMP := 0.25
+const TRUNK_DEFAULT_RADIUS := 0.22
 const DEFAULT_STYLE := [1.0, 0.0]
 
 ## Meta on a model's mesh: its contact map, [Rect2 the mask covers (model x, z, tiles), its atlas slot, the slot of
@@ -142,17 +196,76 @@ static var _atlas_dirty := false
 static var _atlas_resized := false
 static var _atlas_slots := {}  # mask bytes -> slot (the same model loaded again shares one)
 static var _quad: ArrayMesh
+static var _quad_flat: ArrayMesh
 
 const FreeLater := preload("res://scripts/world/free_later.gd")
 const SHADER := preload("res://shaders/contact_shade.gdshader")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const AoZoom := preload("res://scripts/world/ao_zoom.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat: Object = _init_nat()
+
+
+static func _init_nat() -> Object:
+	if not ClassDB.class_exists(&"ContactShadeNative"):
+		NativeLibrary.ensure()
+	return ClassDB.instantiate(&"ContactShadeNative") if ClassDB.class_exists(&"ContactShadeNative") else null
+
+
+static func _native() -> Object:
+	if _nat == null and ClassDB.class_exists(&"ContactShadeNative"):
+		_nat = ClassDB.instantiate(&"ContactShadeNative")
+	return _nat
 
 static var enabled := true
 static var _material: ShaderMaterial
 static var _ring: ArrayMesh
 static var _anchor_on := false
 static var _anchor_pos := Vector2(INF, INF)
+
+## Chunks whose rims the shader fades to nothing are hidden (--contact-cull, owner's look choice A2: no
+## change in look). Around the character the rims end ANCHOR_GONE tiles from it (the shader's
+## anchor_fade_to, its patch 1.4 times further); with the view's camera leading (first person, F6, an
+## add-on's camera) they end where a pixel covers PX_GONE tiles of ground, and a pixel is never smaller
+## than the camera's distance times its slope per pixel (looking down at it straight; slanted ground and a
+## lower render scale make it bigger). A chunk is hidden only past those with CULL_PAD to spare. The chunks with
+## rims (registered as apply_prepared makes their node, their ground box kept) are each looked at again only
+## once the view has travelled as far as the chunk is from the edge where it would turn (its margin: a chunk's
+## nearest ground can't come nearer than the view has moved), kept in buckets by the view's travel (_odo), so a
+## chunk far from the edge costs nothing while the view moves and none is ever late by more than a frame's move
+## (under CULL_PAD / 2: a bigger jump, or a new kind of view, looks at all of them at once). They cost the vertex
+## pass:
+## 8 x 8 cells a ring, 0.34 M triangles in view on the laptop's heavy walk frames.
+## `--contact-cull=old`: every chunk's rims drawn, as before.
+static var cull_on := not Switches.has("--contact-cull=old")
+## The shader's anchor fade (material() sets it): rims full to ANCHOR_FADE_FROM tiles from the character,
+## gone by ANCHOR_FADE_TO, the patch 1.4 times further.
+const ANCHOR_FADE_FROM := 56.0
+const ANCHOR_FADE_TO := 96.0
+const ANCHOR_GONE := ANCHOR_FADE_TO * 1.4
+const PX_GONE := AoZoom.RIM_GONE * 2.0
+const CULL_PAD := 8.0
+## The view the chunks are judged by: anchored, anchor or camera position, tiles a pixel per tile of
+## distance (0 for an orthographic camera: _cull_px is then the pixel's size).
+static var _cull_anchor := true
+static var _cull_from := Vector2(INF, INF)
+static var _cull_slope := 0.0
+static var _cull_px := 0.0
+## The chunks with rims: instance id -> node, its ground box (x-z, once in the tree) and whether hidden.
+static var _cull_nodes := {}
+static var _cull_rects := {}
+static var _cull_local_aabb := {}
+static var _cull_hidden := {}
+## Tiles the view has travelled (summed frame moves); the buckets of chunks due a look at a whole tile of it
+## (bucket -> ids; an id's own bucket in _due_of, older entries skipped) and the last bucket looked at.
+static var _odo := 0.0
+static var _due := {}
+static var _due_of := {}
+static var _due_done := 0
+## Chunks hidden now (for tests and the debug line); chunks looked at last frame (tests).
+static var culled := 0
+static var looked := 0
 
 
 ## A model's feet from its merged surfaces ([keys, arrays, formats] as Load makes them): the
@@ -166,116 +279,14 @@ static var _anchor_pos := Vector2(INF, INF)
 ## part's vertices unused (model_library.gd _split_baked moves only their triangles to `anim_baked`),
 ## and a burner drill's bit 0.3 below its base made its feet a speck under the bit. Worker-thread safe.
 static func feet_of(groups: Array) -> Array:
-	var low := INF
-	var used_by: Array[PackedByteArray] = []  # per group, 1 for each vertex a triangle uses
-	for g: Array in groups:
-		var a: Array = g[1]
-		var v: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
-		var used := PackedByteArray()
-		used.resize(v.size())
-		var idx = a[Mesh.ARRAY_INDEX]
-		if idx is PackedInt32Array:
-			for i in (idx as PackedInt32Array):
-				used[i] = 1
-		else:
-			used.fill(1)
-		used_by.append(used)
-		for i in v.size():
-			if used[i] == 1:
-				low = minf(low, v[i].y)
-	if low > FLOATING or low == INF:
-		return []
-	var top := low + FOOT_HEIGHT
-	var points := PackedVector2Array()  # the foot's vertices, and points along its edges
-	for gi in groups.size():
-		var a: Array = (groups[gi] as Array)[1]
-		var v: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
-		var used := used_by[gi]
-		var on_ground := PackedByteArray()
-		on_ground.resize(v.size())
-		var any := false
-		for i in v.size():
-			if used[i] == 1 and v[i].y <= top:
-				on_ground[i] = 1
-				any = true
-				points.append(Vector2(v[i].x, v[i].z))
-		var idx = a[Mesh.ARRAY_INDEX]
-		if not any or not idx is PackedInt32Array:
-			continue
-		var ix: PackedInt32Array = idx
-		for t in range(0, ix.size() - 2, 3):
-			if on_ground[ix[t]] + on_ground[ix[t + 1]] + on_ground[ix[t + 2]] < 2:
-				continue
-			for e in 3:
-				var i0 := ix[t + e]
-				var i1 := ix[t + (e + 1) % 3]
-				if on_ground[i0] == 0 or on_ground[i1] == 0:
-					continue
-				var p0 := v[i0]
-				var p1 := v[i1]
-				var a2 := Vector2(p0.x, p0.z)
-				var b2 := Vector2(p1.x, p1.z)
-				var steps := int(a2.distance_to(b2) / (FOOT_CELL * 0.5))
-				for k in range(1, steps):
-					points.append(a2.lerp(b2, float(k) / float(steps)))
-	if points.is_empty():
-		return []
-	# Cells with foot in them, then their 8-connected pieces.
-	var cells := {}  # Vector2i -> piece (-1 not yet)
-	for q in points:
-		cells[Vector2i(floori(q.x / FOOT_CELL), floori(q.y / FOOT_CELL))] = -1
-	var pieces := 0
-	for start in cells.keys():
-		if int(cells[start]) >= 0:
-			continue
-		var stack: Array[Vector2i] = [start]
-		cells[start] = pieces
-		while not stack.is_empty():
-			var c: Vector2i = stack.pop_back()
-			for dx in [-1, 0, 1]:
-				for dy in [-1, 0, 1]:
-					var n := c + Vector2i(dx, dy)
-					if cells.has(n) and int(cells[n]) < 0:
-						cells[n] = pieces
-						stack.append(n)
-		pieces += 1
-	var by_piece: Array[PackedVector2Array] = []
-	if pieces > MAX_FEET:
-		by_piece.append(points)
-	else:
-		by_piece.resize(pieces)
-		for q in points:
-			var k: int = cells[Vector2i(floori(q.x / FOOT_CELL), floori(q.y / FOOT_CELL))]
-			by_piece[k].append(q)
-	var out: Array = []
-	for foot in by_piece:
-		var lo := Vector2.INF
-		var hi := -Vector2.INF
-		for q in foot:
-			lo = lo.min(q)
-			hi = hi.max(q)
-		var gaps := 0.0
-		for c in [lo, Vector2(hi.x, lo.y), Vector2(lo.x, hi.y), hi]:
-			var near := INF
-			for q in foot:
-				near = minf(near, q.distance_squared_to(c))
-			gaps += sqrt(near)
-		var half := (hi - lo) * 0.5
-		out.append([Rect2(lo, hi - lo), clampf(gaps * 0.25 / (1.0 - 1.0 / sqrt(2.0)), 0.02, maxf(minf(half.x, half.y), 0.02))])
-	return out
+	var nat := _native()
+	return nat.call(&"feet_of", groups) if nat != null else []
 
 
 ## A face counts as facing down for mask_of() when its normal's y is under minus this.
 const UNDER := 0.5
 ## --contact-belt-under=on: a belt surface's underside counts as contact, as before.
 static var belt_under := Switches.has("--contact-belt-under=on")
-const BeltReturn := preload("res://scripts/world/belt_return.gd")
-
-
-## Whether a group (Load's [keys, arrays, formats]) is a modeller's textured belt surface.
-static func _belt_surface(g: Array) -> bool:
-	var keys: Array = g[0]
-	return keys.size() == 1 and BeltReturn.is_surface((keys[0] as Array)[0])
 
 
 ## A model's contact map from its still body's groups and its moving parts' (`parts`, as Load has them: in model
@@ -285,137 +296,8 @@ static func _belt_surface(g: Array) -> bool:
 ## on the ground). Triangles are drawn from above with their edges too, so a wall standing upright, flat seen from
 ## above, still counts. Worker-thread safe.
 static func mask_of(groups: Array, parts: Array = [], joins := true) -> Array:
-	var low := INF
-	for g: Array in groups:
-		var a: Array = g[1]
-		var v: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
-		var idx = a[Mesh.ARRAY_INDEX]
-		if idx is PackedInt32Array:
-			for i in (idx as PackedInt32Array):
-				low = minf(low, v[i].y)
-		else:
-			for p in v:
-				low = minf(low, p.y)
-	if low > FLOATING or low == INF:
-		return []
-	var all: Array = groups.duplicate()
-	for p: Array in parts:
-		all.append_array(p[2])
-	# The triangles reaching below MASK_HEIGHT, [x, z, height] for each corner, and the box of them and of the feet.
-	var tris := PackedFloat32Array()
-	var lo := Vector2.INF
-	var hi := -Vector2.INF
-	var foot_lo := Vector2.INF
-	var foot_hi := -Vector2.INF
-	var top := low + MASK_HEIGHT
-	var foot_top := low + FOOT_HEIGHT
-	for g: Array in all:
-		var a: Array = g[1]
-		var v: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
-		var idx = a[Mesh.ARRAY_INDEX]
-		var ix: PackedInt32Array = idx if idx is PackedInt32Array else PackedInt32Array(range(v.size()))
-		# Each vertex's place once: below MASK_HEIGHT or not, and the boxes.
-		# A modeller's belt surface lies on the ground with its return strip (and the slab's underside): drawn
-		# (belt_return.gd), it sits over the ring's dark, which is no contact: its down-facing triangles don't count.
-		var norms: Variant = a[Mesh.ARRAY_NORMAL]
-		var skip_under := not belt_under and _belt_surface(g) and norms is PackedVector3Array and (norms as PackedVector3Array).size() == v.size()
-		var near := PackedByteArray()
-		near.resize(v.size())
-		for i in v.size():
-			var p := v[i]
-			if p.y <= top:
-				near[i] = 1
-		for t in range(0, ix.size() - 2, 3):
-			var i0 := ix[t]
-			var i1 := ix[t + 1]
-			var i2 := ix[t + 2]
-			if near[i0] + near[i1] + near[i2] == 0:
-				continue
-			if skip_under and ((norms as PackedVector3Array)[i0].y + (norms as PackedVector3Array)[i1].y + (norms as PackedVector3Array)[i2].y) / 3.0 < -UNDER:
-				continue
-			for i in [i0, i1, i2]:
-				var p := v[i]
-				lo.x = minf(lo.x, p.x)
-				lo.y = minf(lo.y, p.z)
-				hi.x = maxf(hi.x, p.x)
-				hi.y = maxf(hi.y, p.z)
-				if p.y <= foot_top:
-					foot_lo.x = minf(foot_lo.x, p.x)
-					foot_lo.y = minf(foot_lo.y, p.z)
-					foot_hi.x = maxf(foot_hi.x, p.x)
-					foot_hi.y = maxf(foot_hi.y, p.z)
-				tris.push_back(p.x)
-				tris.push_back(p.z)
-				tris.push_back(p.y - low)
-	if tris.is_empty():
-		return []
-	var region := Rect2(lo - Vector2(MASK_MARGIN, MASK_MARGIN), hi - lo + Vector2(MASK_MARGIN, MASK_MARGIN) * 2.0)
-	var n := MASK_SIZE
-	var cell := region.size / float(n)
-	var ox := region.position.x
-	var oz := region.position.y
-	# Each texel's weight: 1 under a part on the ground, falling to 0 at MASK_HEIGHT.
-	var w := PackedFloat32Array()
-	w.resize(n * n)
-	for t in range(0, tris.size(), 9):
-		# In texels (texel i's centre at i), and heights.
-		var ax := (tris[t] - ox) / cell.x - 0.5
-		var az := (tris[t + 1] - oz) / cell.y - 0.5
-		var ah := tris[t + 2]
-		var bx := (tris[t + 3] - ox) / cell.x - 0.5
-		var bz := (tris[t + 4] - oz) / cell.y - 0.5
-		var bh := tris[t + 5]
-		var cx := (tris[t + 6] - ox) / cell.x - 0.5
-		var cz := (tris[t + 7] - oz) / cell.y - 0.5
-		var ch := tris[t + 8]
-		var den := (bz - cz) * (ax - cx) + (cx - bx) * (az - cz)
-		if absf(den) >= 2.0:
-			# Big enough to hold texel centres: filled.
-			var x0 := maxi(ceili(minf(ax, minf(bx, cx))), 0)
-			var x1 := mini(floori(maxf(ax, maxf(bx, cx))), n - 1)
-			var y0 := maxi(ceili(minf(az, minf(bz, cz))), 0)
-			var y1 := mini(floori(maxf(az, maxf(bz, cz))), n - 1)
-			var inv := 1.0 / den
-			for y in range(y0, y1 + 1):
-				for x in range(x0, x1 + 1):
-					var b0 := ((bz - cz) * (x - cx) + (cx - bx) * (y - cz)) * inv
-					var b1 := ((cz - az) * (x - cx) + (ax - cx) * (y - cz)) * inv
-					var b2 := 1.0 - b0 - b1
-					if b0 < -1e-4 or b1 < -1e-4 or b2 < -1e-4:
-						continue
-					var i := y * n + x
-					var f := 1.0 - clampf((b0 * ah + b1 * bh + b2 * ch) / MASK_HEIGHT, 0.0, 1.0)
-					w[i] = maxf(w[i], f * f)
-			continue
-		# Thinner than a texel seen from above (an upright wall, a small part): its edges marked instead.
-		for e in 3:
-			var px := ax if e == 0 else (bx if e == 1 else cx)
-			var pz := az if e == 0 else (bz if e == 1 else cz)
-			var ph := ah if e == 0 else (bh if e == 1 else ch)
-			var qx := bx if e == 0 else (cx if e == 1 else ax)
-			var qz := bz if e == 0 else (cz if e == 1 else az)
-			var qh := bh if e == 0 else (ch if e == 1 else ah)
-			var steps := ceili(maxf(absf(qx - px), absf(qz - pz)) * 2.0) + 1
-			for k in steps + 1:
-				var f := float(k) / float(steps)
-				var x := roundi(lerpf(px, qx, f))
-				var y := roundi(lerpf(pz, qz, f))
-				if x >= 0 and y >= 0 and x < n and y < n:
-					var hh := 1.0 - clampf(lerpf(ph, qh, f) / MASK_HEIGHT, 0.0, 1.0)
-					w[y * n + x] = maxf(w[y * n + x], hh * hh)
-	var out: Array = [region, _distances(w, n, cell, {})]
-	# The joined variant (JOIN_EDGE): the sides whose contact reaches a half-tile line, carried on past it and cut there.
-	var cuts := {}
-	if joins and foot_lo.x < INF and minf(foot_hi.x - foot_lo.x, foot_hi.y - foot_lo.y) <= JOIN_MAX:
-		var ends := {0: foot_lo.x, 1: foot_hi.x, 2: foot_lo.y, 3: foot_hi.y}
-		for side: int in ends:
-			var line := roundf(float(ends[side]) * 2.0) * 0.5
-			if absf(float(ends[side]) - line) <= JOIN_EDGE:
-				var axis := 0 if side < 2 else 1
-				# In texels: the line's place, texel centres past it are cut.
-				cuts[side] = (line - (region.position.x if axis == 0 else region.position.y)) / (cell.x if axis == 0 else cell.y) - 0.5
-	out.append(_distances(w, n, cell, cuts) if not cuts.is_empty() else PackedByteArray())
-	return out
+	var nat := _native()
+	return nat.call(&"mask_of", groups, parts, joins, belt_under) if nat != null else []
 
 
 ## Rebuilds the rocket-silo contact mask from ground-level triangles only (y >= 0) outside the launch
@@ -424,162 +306,39 @@ static func mask_of(groups: Array, parts: Array = [], joins := true) -> Array:
 static func silo_mask_of(mesh: ArrayMesh, hole_spec: Vector3) -> Array:
 	if mesh == null:
 		return []
-	var hole_c := Vector2(hole_spec.x, hole_spec.y)
-	var clear_r := hole_spec.z + 0.12
-	var low := 0.0
-	var top := MASK_HEIGHT
-	var tris := PackedFloat32Array()
-	var lo := Vector2.INF
-	var hi := -Vector2.INF
-	var meta_arr: Variant = mesh.get_meta(&"f3d_arrays", [])
-	for si in mesh.get_surface_count():
-		var a: Array = meta_arr[si] if meta_arr is Array and si < (meta_arr as Array).size() else mesh.surface_get_arrays(si)
-		if a.is_empty() or not (a[Mesh.ARRAY_VERTEX] is PackedVector3Array):
-			continue
-		var v: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
-		var idx: Variant = a[Mesh.ARRAY_INDEX]
-		var ix: PackedInt32Array = idx if idx is PackedInt32Array else PackedInt32Array(range(v.size()))
-		var near := PackedByteArray()
-		near.resize(v.size())
-		for i in v.size():
-			var p := v[i]
-			if p.y >= -0.08 and p.y <= top:
-				near[i] = 1
-		for t in range(0, ix.size() - 2, 3):
-			var i0 := ix[t]
-			var i1 := ix[t + 1]
-			var i2 := ix[t + 2]
-			if near[i0] + near[i1] + near[i2] == 0:
-				continue
-			var p0 := v[i0]
-			var p1 := v[i1]
-			var p2 := v[i2]
-			if maxf(p0.y, maxf(p1.y, p2.y)) < -0.05:
-				continue
-			var cx := (p0.x + p1.x + p2.x) / 3.0
-			var cz := (p0.z + p1.z + p2.z) / 3.0
-			if Vector2(cx - hole_c.x, cz - hole_c.y).length() < clear_r:
-				continue
-			for p: Vector3 in [p0, p1, p2]:
-				lo.x = minf(lo.x, p.x)
-				lo.y = minf(lo.y, p.z)
-				hi.x = maxf(hi.x, p.x)
-				hi.y = maxf(hi.y, p.z)
-				tris.push_back(p.x)
-				tris.push_back(p.z)
-				tris.push_back(maxf(p.y - low, 0.0))
-	if tris.is_empty():
-		return []
-	var region := Rect2(lo - Vector2(MASK_MARGIN, MASK_MARGIN), hi - lo + Vector2(MASK_MARGIN, MASK_MARGIN) * 2.0)
-	var n := MASK_SIZE
-	var cell := region.size / float(n)
-	var ox := region.position.x
-	var oz := region.position.y
-	var w := PackedFloat32Array()
-	w.resize(n * n)
-	for t in range(0, tris.size(), 9):
-		var ax := (tris[t] - ox) / cell.x - 0.5
-		var az := (tris[t + 1] - oz) / cell.y - 0.5
-		var ah := tris[t + 2]
-		var bx := (tris[t + 3] - ox) / cell.x - 0.5
-		var bz := (tris[t + 4] - oz) / cell.y - 0.5
-		var bh := tris[t + 5]
-		var cx := (tris[t + 6] - ox) / cell.x - 0.5
-		var cz := (tris[t + 7] - oz) / cell.y - 0.5
-		var ch := tris[t + 8]
-		var den := (bz - cz) * (ax - cx) + (cx - bx) * (az - cz)
-		if absf(den) >= 2.0:
-			var x0 := maxi(ceili(minf(ax, minf(bx, cx))), 0)
-			var x1 := mini(floori(maxf(ax, maxf(bx, cx))), n - 1)
-			var y0 := maxi(ceili(minf(az, minf(bz, cz))), 0)
-			var y1 := mini(floori(maxf(az, maxf(bz, cz))), n - 1)
-			var inv := 1.0 / den
-			for y in range(y0, y1 + 1):
-				for x in range(x0, x1 + 1):
-					var b0 := ((bz - cz) * (x - cx) + (cx - bx) * (y - cz)) * inv
-					var b1 := ((cz - az) * (x - cx) + (ax - cx) * (y - cz)) * inv
-					var b2 := 1.0 - b0 - b1
-					if b0 < -1e-4 or b1 < -1e-4 or b2 < -1e-4:
-						continue
-					var i := y * n + x
-					var f := 1.0 - clampf((b0 * ah + b1 * bh + b2 * ch) / MASK_HEIGHT, 0.0, 1.0)
-					w[i] = maxf(w[i], f * f)
-			continue
-		for e in 3:
-			var px := ax if e == 0 else (bx if e == 1 else cx)
-			var pz := az if e == 0 else (bz if e == 1 else cz)
-			var ph := ah if e == 0 else (bh if e == 1 else ch)
-			var qx := bx if e == 0 else (cx if e == 1 else ax)
-			var qz := bz if e == 0 else (cz if e == 1 else az)
-			var qh := bh if e == 0 else (ch if e == 1 else ah)
-			var steps := ceili(maxf(absf(qx - px), absf(qz - pz)) * 2.0) + 1
-			for k in steps + 1:
-				var f := float(k) / float(steps)
-				var x := roundi(lerpf(px, qx, f))
-				var y := roundi(lerpf(pz, qz, f))
-				if x >= 0 and y >= 0 and x < n and y < n:
-					var hh := 1.0 - clampf(lerpf(ph, qh, f) / MASK_HEIGHT, 0.0, 1.0)
-					w[y * n + x] = maxf(w[y * n + x], hh * hh)
-	for y in n:
-		var wz := oz + (float(y) + 0.5) * cell.y
-		for x in n:
-			var wx := ox + (float(x) + 0.5) * cell.x
-			if Vector2(wx - hole_c.x, wz - hole_c.y).length() < clear_r:
-				w[y * n + x] = 0.0
-	var bytes := _distances(w, n, cell, {})
-	for y in n:
-		var wz := oz + (float(y) + 0.5) * cell.y
-		for x in n:
-			var wx := ox + (float(x) + 0.5) * cell.x
-			if Vector2(wx - hole_c.x, wz - hole_c.y).length() < clear_r:
-				bytes[y * n + x] = 255
-	return [region, bytes, PackedByteArray()]
+	var nat := _native()
+	return nat.call(&"silo_mask_of", mesh, hole_spec) if nat != null else []
 
 
 ## Ground-level outer foot box for the rocket silo (`--contact-shape=box` fallback), ignoring pit walls.
 static func silo_feet_of(mesh: ArrayMesh, hole_spec: Vector3) -> Array:
 	if mesh == null:
 		return []
-	var hole_c := Vector2(hole_spec.x, hole_spec.y)
-	var min_r := hole_spec.z + 0.05
-	var lo := Vector2.INF
-	var hi := -Vector2.INF
-	var pts := PackedVector2Array()
-	var meta_arr: Variant = mesh.get_meta(&"f3d_arrays", [])
-	for si in mesh.get_surface_count():
-		var a: Array = meta_arr[si] if meta_arr is Array and si < (meta_arr as Array).size() else mesh.surface_get_arrays(si)
-		if a.is_empty() or not (a[Mesh.ARRAY_VERTEX] is PackedVector3Array):
-			continue
-		var verts: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
-		for p: Vector3 in verts:
-			if p.y < -0.05 or p.y > 0.15:
-				continue
-			var q := Vector2(p.x, p.z)
-			if q.distance_to(hole_c) < min_r:
-				continue
-			lo = lo.min(q)
-			hi = hi.max(q)
-			pts.append(q)
-	if pts.is_empty():
-		return []
-	var gaps := 0.0
-	for c: Vector2 in [lo, Vector2(hi.x, lo.y), Vector2(lo.x, hi.y), hi]:
-		var nearest := INF
-		for q: Vector2 in pts:
-			nearest = minf(nearest, q.distance_squared_to(c))
-		gaps += sqrt(nearest)
-	var half := (hi - lo) * 0.5
-	return [[Rect2(lo, hi - lo), clampf(gaps * 0.25 / (1.0 - 1.0 / sqrt(2.0)), 0.02, maxf(minf(half.x, half.y), 0.02))]]
+	var nat := _native()
+	return nat.call(&"silo_feet_of", mesh, hole_spec) if nat != null else []
 
 
 ## Whether a model file gets a contact map at all: not those whose types never have contact shading (NONE: rails,
-## trees, rocks, ores, vehicles...), by name, as the loader knows only that. One missed costs only load time; one
-## wrongly skipped keeps the ring round its feet.
+## trees, ores, vehicles...), by name, as the loader knows only that. With --contact-shade-nature=on, rocks,
+## cliffs, and rail-supports get shape-hugging contact masks (trees/plants keep compact circular trunk rings
+## instead of 64x64 canopy masks). One missed costs only load time; one wrongly skipped keeps the ring round its feet.
 static func mask_wanted(file: String) -> bool:
 	for k: String in NO_MASK_NAMES:
-		if file.contains(k):
-			return file.contains("rail-signal") or file.contains("rail-chain-signal")
+		if not file.contains(k):
+			continue
+		if k == "rail" and (file.contains("rail-signal") or file.contains("rail-chain-signal")
+				or (nature_enabled and file.contains("rail-support"))):
+			continue
+		if nature_enabled and (k == "-rock" or k == "cliff"):
+			continue
+		return false
 	return true
+
+
+## Re-reads --contact-shade-nature from Switches (for tests toggling CLI args at runtime).
+static func refresh_nature_switch() -> bool:
+	nature_enabled = Switches.on("--contact-shade-nature")
+	return nature_enabled
 
 
 ## Whether it may be a joined style's (STYLES' third entry: belts, pipes, walls): those get the joined variant.
@@ -595,81 +354,8 @@ static func join_wanted(file: String) -> bool:
 ## each way). `cuts` {side (0 -x, 1 +x, 2 -z, 3 +z): the line in texels}: the weights next to the line carried on
 ## past it first, and everything past it none after.
 static func _distances(w_in: PackedFloat32Array, n: int, cell: Vector2, cuts: Dictionary) -> PackedByteArray:
-	var w := w_in
-	if not cuts.is_empty():
-		w = w_in.duplicate()
-		for side: int in cuts:
-			var line: float = cuts[side]
-			var edge := clampi(floori(line) if side % 2 == 1 else ceili(line), 0, n - 1)  # the last texel inside
-			for k in n:
-				for m in n:
-					var past := (m > line) if side % 2 == 1 else (m < line)
-					if not past:
-						continue
-					if side < 2:
-						w[k * n + m] = maxf(w[k * n + m], w_in[k * n + edge])
-					else:
-						w[m * n + k] = maxf(w[m * n + k], w_in[edge * n + k])
-	var cost := PackedFloat32Array()
-	cost.resize(n * n)
-	var seed := PackedInt32Array()
-	seed.resize(n * n)
-	var dist := PackedFloat32Array()
-	dist.resize(n * n)
-	for i in n * n:
-		seed[i] = -1
-		cost[i] = INF
-		if w[i] > 0.0:
-			var c := -MASK_FALLOFF * log(w[i])
-			if c < MASK_RANGE:
-				cost[i] = c
-				seed[i] = i
-		dist[i] = cost[i]
-	var cx2 := cell.x * cell.x
-	var cz2 := cell.y * cell.y
-	# The neighbours each sweep has already passed: (dx, dy) pairs.
-	var forward := PackedInt32Array([-1, 0, -1, -1, 0, -1, 1, -1])
-	var backward := PackedInt32Array([1, 0, 1, 1, 0, 1, -1, 1])
-	for sweep in 2:
-		var back := sweep == 1
-		var offs := backward if back else forward
-		for yy in n:
-			var y := n - 1 - yy if back else yy
-			for xx in n:
-				var x := n - 1 - xx if back else xx
-				var i := y * n + x
-				var best := dist[i]
-				if best == 0.0:
-					continue  # on the ground: nothing is nearer
-				var bs := seed[i]
-				for k in range(0, 8, 2):
-					var nx := x + offs[k]
-					var ny := y + offs[k + 1]
-					if nx < 0 or ny < 0 or nx >= n or ny >= n:
-						continue
-					var s := seed[ny * n + nx]
-					if s < 0 or s == bs:
-						continue
-					var ddx := x - s % n
-					var ddy := y - s / n
-					var d := sqrt(float(ddx * ddx) * cx2 + float(ddy * ddy) * cz2) + cost[s]
-					if d < best:
-						best = d
-						bs = s
-				dist[i] = best
-				seed[i] = bs
-	var out := PackedByteArray()
-	out.resize(n * n)
-	var scale := 255.0 / MASK_RANGE
-	for i in n * n:
-		out[i] = mini(roundi(dist[i] * scale), 255) if dist[i] < MASK_RANGE else 255
-	for side: int in cuts:
-		var line: float = cuts[side]
-		for k in n:
-			for m in n:
-				if (m > line) if side % 2 == 1 else (m < line):
-					out[k * n + m if side < 2 else m * n + k] = 255
-	return out
+	var nat := _native()
+	return nat.call(&"distances", w_in, n, cell, cuts) if nat != null else PackedByteArray()
 
 
 ## Puts a model's mask (mask_of()) in the atlas, on the main thread: [its Rect2, its slot, the joined variant's slot
@@ -709,12 +395,18 @@ static func _flush_atlas() -> void:
 	if not _atlas_dirty:
 		return
 	_atlas_dirty = false
+	if _atlas == null or _atlas.is_empty():
+		return
+	# Duplicate before upload so later blit_rect() calls on _atlas never race with a separate render thread.
+	var upload_img := _atlas.duplicate() as Image
+	if upload_img == null or upload_img.is_empty():
+		return
 	if _atlas_tex == null or _atlas_resized:
-		_atlas_tex = ImageTexture.create_from_image(_atlas)
+		_atlas_tex = ImageTexture.create_from_image(upload_img)
 		material().set_shader_parameter("mask_atlas", _atlas_tex)
 		_atlas_resized = false
 	else:
-		_atlas_tex.update(_atlas)
+		_atlas_tex.update(upload_img)
 
 
 ## The bytes in the atlas's memory (masks and the image), for the cost probe.
@@ -730,9 +422,106 @@ static func atlas_count() -> int:
 static func style_for(proto_name: String, proto_type: String) -> Array:
 	if NAME_STYLES.has(proto_name):
 		return NAME_STYLES[proto_name]
+	if nature_enabled and NATURE_STYLES.has(proto_type):
+		return NATURE_STYLES[proto_type]
 	if NONE.has(proto_type):
 		return []
 	return STYLES.get(proto_type, DEFAULT_STYLE)
+
+
+## Compact model-space trunk footprint Vector3(cx, cz, radius) for tree/plant types, clamped tight
+## to the trunk base so wide canopies or far-flung root tips never produce huge dark boxes.
+static func _trunk_model_footprint(mesh: Mesh, box_min: Vector2, box_max: Vector2) -> Vector3:
+	var has_rect := false
+	var raw := Rect2()
+	if mesh != null and mesh.has_meta(META):
+		var feet: Array = mesh.get_meta(META)
+		var near_limit := TRUNK_MAX_RADIUS * 2.5
+		var best_dist := INF
+		var closest := Rect2()
+		var has_closest := false
+		for foot_v in feet:
+			if not (foot_v is Array) or (foot_v as Array).is_empty():
+				continue
+			var r: Rect2 = (foot_v as Array)[0]
+			var rc := r.get_center()
+			var d := rc.length()
+			if d <= near_limit:
+				raw = raw.merge(r) if has_rect else r
+				has_rect = true
+			elif d < best_dist:
+				best_dist = d
+				closest = r
+				has_closest = true
+		if not has_rect and has_closest:
+			raw = closest
+			has_rect = true
+	if not has_rect:
+		var sz := box_max - box_min
+		if sz.x > 0.001 or sz.y > 0.001:
+			raw = Rect2(box_min, sz)
+			has_rect = true
+	if not has_rect:
+		return Vector3(0.0, 0.0, TRUNK_DEFAULT_RADIUS)
+	var c := raw.get_center()
+	var cx := clampf(c.x, -TRUNK_CENTER_CLAMP, TRUNK_CENTER_CLAMP)
+	var cz := clampf(c.y, -TRUNK_CENTER_CLAMP, TRUNK_CENTER_CLAMP)
+	var mr := clampf(0.25 * (raw.size.x + raw.size.y), TRUNK_MIN_RADIUS, TRUNK_MAX_RADIUS)
+	return Vector3(cx, cz, mr)
+
+
+## Places a circular trunk-base contact ring for a tree/plant at `xform`, scaled by XZ basis length
+## and clamped to TRUNK_WORLD_MAX_RADIUS regardless of yaw or canopy AABB.
+static func _collect_trunk(out: Array, mesh: Mesh, xform: Transform3D, box_min: Vector2, box_max: Vector2, style: Array) -> void:
+	var fp := _trunk_model_footprint(mesh, box_min, box_max)
+	var wc := xform * Vector3(fp.x, 0.0, fp.y)
+	var b := xform.basis
+	var sx := Vector2(b.x.x, b.x.z).length()
+	var sz := Vector2(b.z.x, b.z.z).length()
+	var sc := 0.5 * (sx + sz)
+	if sc <= 1e-4:
+		sc = 1.0
+	var wr := clampf(fp.z * sc, TRUNK_MIN_RADIUS, TRUNK_WORLD_MAX_RADIUS)
+	out.append([wc.x, wc.z, wr, wr, float(style[0]), float(style[1]), wr, false])
+
+
+## Compact origin-space contact template for ChunkBuildNative::collect_rows (--tree-shape for trees
+## and rocks): [] when no contact shade applies, else:
+##   [1, mcx, mcz, mr, rim, patch]                              (circular clamped trunk ring)
+##   [2, region: Rect2, slot: int, rim, patch, joins: bool]     (shape-hugging contact mask)
+##   [3, [[r: Rect2, corner, rim, patch, joins], ...]]          (pre-clamped model feet)
+##   [4, box_min: Vector2, box_max: Vector2, rim, patch, joins] (prototype box fallback)
+static func tree_template(proto_name: String, proto_type: String, mesh: Mesh,
+		box_min: Vector2, box_max: Vector2, footprint := Vector2.ZERO) -> Array:
+	var style := style_for(proto_name, proto_type)
+	if style.is_empty():
+		return []
+	if TRUNK_TYPES.has(proto_type):
+		var fp := _trunk_model_footprint(mesh, box_min, box_max)
+		return [1, fp.x, fp.y, fp.z, float(style[0]), float(style[1])]
+	if not box_shape and mesh != null and mesh.has_meta(MASK_META):
+		var m: Array = mesh.get_meta(MASK_META)
+		if not m.is_empty():
+			var joins := style.size() > 2 and bool(style[2]) and int(m[2]) >= 0
+			return [2, m[0], int(m[2]) if joins else int(m[1]), float(style[0]), float(style[1]), joins]
+	var style_joins := style.size() > 2 and bool(style[2])
+	if mesh == null or not mesh.has_meta(META):
+		return [4, box_min, box_max, float(style[0]), float(style[1]), style_joins]
+	var tiles := Rect2(-footprint * 0.5, footprint)
+	var clamped := not wide_patch and float(style[1]) > 0.0 and footprint.x > 0.0 and footprint.y > 0.0
+	var feet_entries: Array = []
+	for foot: Array in mesh.get_meta(META):
+		var r: Rect2 = foot[0]
+		var cr := float(foot[1])
+		if clamped:
+			var kept := r.intersection(tiles) if r.intersects(tiles) else Rect2(r.get_center().clamp(tiles.position, tiles.end), Vector2.ZERO)
+			if not rim_clamped and not kept.is_equal_approx(r):
+				feet_entries.append([r, cr, float(style[0]), 0.0, false])
+				feet_entries.append([kept, cr, 0.0, float(style[1]), false])
+				continue
+			r = kept
+		feet_entries.append([r, cr, float(style[0]), float(style[1]), style_joins])
+	return [3, feet_entries]
 
 
 ## Adds the rings of an entity drawn with `mesh` at `xform` to `out` ([centre x, centre z, half x,
@@ -742,8 +531,13 @@ static func style_for(proto_name: String, proto_type: String) -> Array:
 ## tiles, in model space round its position; zero: not clamped), so the patch stays on them.
 static func collect(out: Array, proto_name: String, proto_type: String, mesh: Mesh, xform: Transform3D,
 		box_min: Vector2, box_max: Vector2, footprint := Vector2.ZERO) -> void:
+	if not mesh_rims_active():
+		return
 	var style := style_for(proto_name, proto_type)
 	if style.is_empty():
+		return
+	if TRUNK_TYPES.has(proto_type):
+		_collect_trunk(out, mesh, xform, box_min, box_max, style)
 		return
 	if not box_shape and mesh != null and mesh.has_meta(MASK_META):
 		var m: Array = mesh.get_meta(MASK_META)
@@ -808,38 +602,8 @@ static func _add(out: Array, r: Rect2, corner: float, style: Array) -> void:
 ## the same width across, the same strength, touching or overlapping along the run. Each tile's own
 ## ring stacked two rims at every joint, a dark bead a tile apart along every belt.
 static func joined(rings: Array) -> Array:
-	var out: Array = []
-	var runs := {}  # [axis, across centre, across half, rim] (snapped) -> rings
-	for g: Array in rings:
-		if g.size() < 8 or not bool(g[7]):
-			out.append(g)
-			continue
-		# Along z when the ring is longer that way (or square: both are tried by the key below).
-		var axis := 1 if float(g[3]) >= float(g[2]) else 0
-		var key := [axis, roundi(float(g[1 - axis]) * 64.0), roundi(float(g[3 - axis]) * 64.0), roundi(float(g[4]) * 64.0)]
-		if not runs.has(key):
-			runs[key] = []
-		(runs[key] as Array).append(g)
-	for key: Array in runs:
-		var axis: int = key[0]
-		var list: Array = runs[key]
-		list.sort_custom(func(a: Array, b: Array) -> bool: return float(a[axis]) < float(b[axis]))
-		var cur: Array = (list[0] as Array).duplicate()
-		for i in range(1, list.size()):
-			var g: Array = list[i]
-			var cur_end := float(cur[axis]) + float(cur[2 + axis])
-			var g_start := float(g[axis]) - float(g[2 + axis])
-			if g_start <= cur_end + JOIN_SLACK:
-				var lo := float(cur[axis]) - float(cur[2 + axis])
-				var hi := maxf(cur_end, float(g[axis]) + float(g[2 + axis]))
-				cur[axis] = (lo + hi) * 0.5
-				cur[2 + axis] = (hi - lo) * 0.5
-				cur[6] = minf(float(cur[6]), float(g[6]))
-			else:
-				out.append(cur)
-				cur = g.duplicate()
-		out.append(cur)
-	return out
+	var nat := _native()
+	return nat.call(&"joined", rings) if nat != null else rings
 
 
 class Prepared:
@@ -852,86 +616,24 @@ class Prepared:
 	var mask_aabb := AABB()
 
 
-static func _pack_instance(buf: PackedFloat32Array, off: int, t: Transform3D, col: Color, cust: Color) -> void:
-	buf[off] = t.basis.x.x
-	buf[off + 1] = t.basis.y.x
-	buf[off + 2] = t.basis.z.x
-	buf[off + 3] = t.origin.x
-	buf[off + 4] = t.basis.x.y
-	buf[off + 5] = t.basis.y.y
-	buf[off + 6] = t.basis.z.y
-	buf[off + 7] = t.origin.y
-	buf[off + 8] = t.basis.x.z
-	buf[off + 9] = t.basis.y.z
-	buf[off + 10] = t.basis.z.z
-	buf[off + 11] = t.origin.z
-	buf[off + 12] = col.r
-	buf[off + 13] = col.g
-	buf[off + 14] = col.b
-	buf[off + 15] = col.a
-	buf[off + 16] = cust.r
-	buf[off + 17] = cust.g
-	buf[off + 18] = cust.b
-	buf[off + 19] = cust.a
-
-
 ## Computes joined rings, side halving, MultiMesh buffers, and world AABBs (safe on worker threads).
 static func prepare(rings: Array, patch_reach := -1.0) -> Prepared:
 	var p := Prepared.new()
 	if rings.is_empty():
 		return p
-	p.empty = false
 	if patch_reach < 0.0:
 		patch_reach = patch_ring_reach()
-	rings = joined(rings)
-	var all_sides := _sides(rings)
-	var masks: Array = []
-	var mask_sides: Array[Color] = []
-	var boxes: Array = []
-	var sides: Array[Color] = []
-	for i in rings.size():
-		var g: Array = rings[i]
-		if g.size() > 8:
-			masks.append(g)
-			mask_sides.append(all_sides[i])
-		else:
-			boxes.append(g)
-			sides.append(all_sides[i])
-	p.mask_count = masks.size()
-	if p.mask_count > 0:
-		p.mask_buf.resize(p.mask_count * 20)
-		var mlo := Vector2.INF
-		var mhi := -Vector2.INF
-		for i in p.mask_count:
-			var g: Array = masks[i]
-			var t: Transform3D = g[8]
-			_pack_instance(p.mask_buf, i * 20, t, mask_sides[i], Color(-1.0 - float(g[9]), 0.0, 0.0, float(g[5])))
-			for c: Vector3 in [Vector3(-1, 0, -1), Vector3(1, 0, -1), Vector3(-1, 0, 1), Vector3(1, 0, 1)]:
-				var w := t * c
-				mlo = mlo.min(Vector2(w.x, w.z))
-				mhi = mhi.max(Vector2(w.x, w.z))
-		p.mask_aabb = AABB(Vector3(mlo.x, 0.0, mlo.y), Vector3(mhi.x - mlo.x, 0.05, mhi.y - mlo.y))
-	p.box_count = boxes.size()
-	var lo := Vector2.INF
-	var hi := -Vector2.INF
-	if p.box_count == 0:
-		lo = Vector2.ZERO
-		hi = Vector2.ZERO
-	else:
-		p.box_buf.resize(p.box_count * 20)
-		for i in p.box_count:
-			var g: Array = boxes[i]
-			var gx := float(g[0])
-			var gz := float(g[1])
-			var hx := float(g[2])
-			var hz := float(g[3])
-			var patch := float(g[5])
-			var reach := patch_reach if patch > 0.0 else REACH
-			_pack_instance(p.box_buf, i * 20, Transform3D(Basis.IDENTITY, Vector3(gx, 0.0, gz)),
-				sides[i], Color(hx, hz, g[6], patch))
-			lo = lo.min(Vector2(gx - hx - reach, gz - hz - reach))
-			hi = hi.max(Vector2(gx + hx + reach, gz + hz + reach))
-	p.box_aabb = AABB(Vector3(lo.x, 0.0, lo.y), Vector3(hi.x - lo.x, 0.05, hi.y - lo.y))
+	var nat := _native()
+	if nat == null:
+		return p
+	var res: Dictionary = nat.call(&"prepare", rings, patch_reach)
+	p.empty = bool(res.get("empty", true))
+	p.box_count = int(res.get("box_count", 0))
+	p.box_buf = res.get("box_buf", PackedFloat32Array())
+	p.box_aabb = res.get("box_aabb", AABB())
+	p.mask_count = int(res.get("mask_count", 0))
+	p.mask_buf = res.get("mask_buf", PackedFloat32Array())
+	p.mask_aabb = res.get("mask_aabb", AABB())
 	return p
 
 
@@ -955,9 +657,13 @@ static func _fill_unpacked(mm: MultiMesh, count: int, buf: PackedFloat32Array) -
 		mm.set_instance_custom_data(i, Color(buf[off + 16], buf[off + 17], buf[off + 18], buf[off + 19]))
 
 
+static func _buf_sig(count: int, aabb: AABB, buf: PackedFloat32Array) -> Array:
+	return [count, aabb, buf.size(), hash(buf)]
+
+
 ## Installs pre-packed Prepared buffers onto the chunk's ContactShade and ContactMasks MultiMeshes.
 static func apply_prepared(parent: Node3D, node: MultiMeshInstance3D, p: Prepared) -> MultiMeshInstance3D:
-	if p == null or p.empty:
+	if not mesh_rims_active() or p == null or p.empty:
 		if node != null:
 			FreeLater.node(node)
 		return null
@@ -974,7 +680,6 @@ static func apply_prepared(parent: Node3D, node: MultiMeshInstance3D, p: Prepare
 		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		node.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
 		parent.add_child(node)
-	node.visible = enabled
 	var mask_node := node.get_node_or_null("ContactMasks") as MultiMeshInstance3D
 	if p.mask_count == 0:
 		if mask_node != null:
@@ -995,30 +700,53 @@ static func apply_prepared(parent: Node3D, node: MultiMeshInstance3D, p: Prepare
 			mask_node.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
 			node.add_child(mask_node)
 		var mmm := mask_node.multimesh
-		if mmm.instance_count != p.mask_count:
-			mmm.instance_count = p.mask_count
-		if use_buffer:
-			mmm.custom_aabb = _nonempty_aabb(p.mask_aabb)
-			mmm.buffer = p.mask_buf
-		else:
-			if mmm.custom_aabb != AABB():
-				mmm.custom_aabb = AABB()
-			_fill_unpacked(mmm, p.mask_count, p.mask_buf)
-		mask_node.custom_aabb = p.mask_aabb
-		GroundHeight.cull_box(mask_node, p.mask_aabb)
+		var qm := quad_mesh()
+		if mmm.mesh != qm:
+			mmm.mesh = qm
+			mask_node.remove_meta(SIG_META)
+		var mask_sig: Array = _buf_sig(p.mask_count, p.mask_aabb, p.mask_buf) if skip_unchanged else []
+		var mask_same := skip_unchanged and mmm.instance_count == p.mask_count and (mask_node.get_meta(SIG_META, []) as Array) == mask_sig
+		if not mask_same:
+			if mmm.instance_count != p.mask_count:
+				mmm.instance_count = p.mask_count
+			if use_buffer:
+				mmm.custom_aabb = _nonempty_aabb(p.mask_aabb)
+				mmm.buffer = p.mask_buf
+			else:
+				if mmm.custom_aabb != AABB():
+					mmm.custom_aabb = AABB()
+				_fill_unpacked(mmm, p.mask_count, p.mask_buf)
+			if skip_unchanged:
+				mask_node.set_meta(SIG_META, mask_sig)
+		mask_node.custom_aabb = _nonempty_aabb(p.mask_aabb) if skip_unchanged else p.mask_aabb
+		GroundHeight.cull_box(mask_node, mask_node.custom_aabb)
 	var mm := node.multimesh
-	if mm.instance_count != p.box_count:
-		mm.instance_count = p.box_count
-	if p.box_count > 0:
-		if use_buffer:
-			mm.custom_aabb = _nonempty_aabb(p.box_aabb)
-			mm.buffer = p.box_buf
-		else:
-			if mm.custom_aabb != AABB():
-				mm.custom_aabb = AABB()
-			_fill_unpacked(mm, p.box_count, p.box_buf)
-	node.custom_aabb = p.box_aabb
-	GroundHeight.cull_box(node, p.box_aabb)
+	var box_sig: Array = _buf_sig(p.box_count, p.box_aabb, p.box_buf) if skip_unchanged else []
+	var box_same := skip_unchanged and mm.instance_count == p.box_count and (node.get_meta(SIG_META, []) as Array) == box_sig
+	if not box_same:
+		if mm.instance_count != p.box_count:
+			mm.instance_count = p.box_count
+		if p.box_count > 0:
+			if use_buffer:
+				mm.custom_aabb = _nonempty_aabb(p.box_aabb)
+				mm.buffer = p.box_buf
+			else:
+				if mm.custom_aabb != AABB():
+					mm.custom_aabb = AABB()
+				_fill_unpacked(mm, p.box_count, p.box_buf)
+		if skip_unchanged:
+			node.set_meta(SIG_META, box_sig)
+	var node_aabb: AABB = _nonempty_aabb(p.box_aabb if p.box_count > 0 else p.mask_aabb) if skip_unchanged else p.box_aabb
+	node.custom_aabb = node_aabb
+	GroundHeight.cull_box(node, node_aabb)
+	var combined_aabb: Variant = null
+	if skip_unchanged:
+		combined_aabb = _nonempty_aabb(p.box_aabb.merge(p.mask_aabb)) if (p.box_count > 0 and p.mask_count > 0) else node_aabb
+	if cull_on:
+		_register(node, combined_aabb)
+		_cull_one(node.get_instance_id())
+	else:
+		node.visible = enabled and mesh_rims_active()
 	return node
 
 
@@ -1031,53 +759,14 @@ static func apply(parent: Node3D, node: MultiMeshInstance3D, rings: Array) -> Mu
 ## Each ring's rim strength per side (east, west, south, north as r, g, b, a): its style's, halved
 ## on a side another ring's rectangle faces within NEIGHBOUR_GAP (found through a grid of tiles).
 static func _sides(rings: Array) -> Array[Color]:
-	var grid := {}  # Vector2i tile -> ring indices touching it (grown by the gap)
-	for i in rings.size():
-		var g: Array = rings[i]
-		var gx: float = g[0]
-		var gz: float = g[1]
-		var hx: float = g[2]
-		var hz: float = g[3]
-		for x in range(floori(gx - hx - NEIGHBOUR_GAP), floori(gx + hx + NEIGHBOUR_GAP) + 1):
-			for y in range(floori(gz - hz - NEIGHBOUR_GAP), floori(gz + hz + NEIGHBOUR_GAP) + 1):
-				var t := Vector2i(x, y)
-				if not grid.has(t):
-					grid[t] = []
-				(grid[t] as Array).append(i)
 	var out: Array[Color] = []
-	out.resize(rings.size())
-	for i in rings.size():
-		var g: Array = rings[i]
-		var gx: float = g[0]
-		var gz: float = g[1]
-		var hx: float = g[2]
-		var hz: float = g[3]
-		var s: float = g[4]
-		var side := PackedFloat32Array([s, s, s, s])  # east, west, south, north
-		var seen := {}
-		for x in range(floori(gx - hx), floori(gx + hx) + 1):
-			for y in range(floori(gz - hz), floori(gz + hz) + 1):
-				for j: int in grid.get(Vector2i(x, y), []):
-					if j == i or seen.has(j):
-						continue
-					seen[j] = true
-					var o: Array = rings[j]
-					if float(o[4]) <= 0.0:
-						continue  # a patch's own ring (collect): no rim to meet, and it lies under its rim's
-					var ox: float = o[0]
-					var oz: float = o[1]
-					# The gaps between the two rectangles along x and z (< 0: they overlap that way).
-					var dx := absf(ox - gx) - float(o[2]) - hx
-					var dz := absf(oz - gz) - float(o[3]) - hz
-					if g.size() > 10 and o.size() > 10 and bool(g[10]) and bool(o[10]) and dx < JOIN_SLACK and dz < JOIN_SLACK:
-						continue  # the next piece of a belt's (pipe's, wall's) run: its joined mask meets this one's
-					if dx < NEIGHBOUR_GAP and dz < 0.0:
-						var k := 0 if ox > gx else 1
-						side[k] = minf(side[k], s * (0.5 + 0.5 * clampf(dx / NEIGHBOUR_GAP, 0.0, 1.0)))
-					elif dz < NEIGHBOUR_GAP and dx < 0.0:
-						var k := 2 if oz > gz else 3
-						side[k] = minf(side[k], s * (0.5 + 0.5 * clampf(dz / NEIGHBOUR_GAP, 0.0, 1.0)))
-		out[i] = Color(side[0], side[1], side[2], side[3])
+	var nat := _native()
+	if nat == null:
+		return out
+	var arr: Array = nat.call(&"sides", rings)
+	out.resize(arr.size())
+	for i in arr.size():
+		out[i] = arr[i] as Color
 	return out
 
 
@@ -1116,27 +805,33 @@ static func ring_mesh() -> ArrayMesh:
 	return _ring
 
 
-## The quad a mask is drawn on: -1 to 1 in x and z, in a grid so it follows the hills.
+## The quad a mask is drawn on: -1 to 1 in x and z, in a grid so it follows the hills (1x1 on flat ground).
 static func quad_mesh() -> ArrayMesh:
-	if _quad != null:
-		return _quad
-	var n := TICKS + 1
+	var ticks := FLAT_TICKS if (opt_enabled and not GroundHeight._on) else TICKS
+	var cached := _quad_flat if ticks == FLAT_TICKS else _quad
+	if cached != null:
+		return cached
+	var n := ticks + 1
 	var verts := PackedVector3Array()
 	for zi in n:
 		for xi in n:
-			verts.append(Vector3(-1.0 + 2.0 * float(xi) / float(TICKS), 0.0, -1.0 + 2.0 * float(zi) / float(TICKS)))
+			verts.append(Vector3(-1.0 + 2.0 * float(xi) / float(ticks), 0.0, -1.0 + 2.0 * float(zi) / float(ticks)))
 	var idx := PackedInt32Array()
-	for zi in TICKS:
-		for xi in TICKS:
+	for zi in ticks:
+		for xi in ticks:
 			var a := zi * n + xi
 			idx.append_array([a, a + 1, a + n, a + 1, a + n + 1, a + n])
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = verts
 	arrays[Mesh.ARRAY_INDEX] = idx
-	_quad = ArrayMesh.new()
-	_quad.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	return _quad
+	var made := ArrayMesh.new()
+	made.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	if ticks == FLAT_TICKS:
+		_quad_flat = made
+	else:
+		_quad = made
+	return made
 
 
 ## How far out a ring with a patch reaches: the rim's own reach, PATCH_REACH under --contact-patch=wide.
@@ -1152,12 +847,15 @@ static func material() -> ShaderMaterial:
 		_material.set_shader_parameter("fade_from", AoZoom.RIM_FULL)
 		_material.set_shader_parameter("fade_to", AoZoom.RIM_GONE)
 		_material.set_shader_parameter("use_anchor", _anchor_on)
+		_material.set_shader_parameter("anchor_fade_from", ANCHOR_FADE_FROM)
+		_material.set_shader_parameter("anchor_fade_to", ANCHOR_FADE_TO)
 		if _anchor_pos.x < INF:
 			_material.set_shader_parameter("anchor_xz", _anchor_pos)
 		_material.set_shader_parameter("ring_reach", REACH)
 		_material.set_shader_parameter("ring_patch_reach", patch_ring_reach())
 		_material.set_shader_parameter("patch_reach", PATCH_REACH - 0.05 if wide_patch else PATCH_EDGE)
 		_material.set_shader_parameter("inner_fade", 0.0 if inner_hard else INNER_FADE)
+		_material.set_shader_parameter("early_discard", opt_enabled)
 		_material.set_shader_parameter("mask_cell", float(MASK_SIZE))
 		_material.set_shader_parameter("mask_cols", float(MASK_COLS))
 		_material.set_shader_parameter("mask_range", MASK_RANGE)
@@ -1185,8 +883,182 @@ static func update_anchor(pos: Vector2, active: bool) -> void:
 ## Settings > Graphics > Contact shading: shows or hides every chunk's rings (chunk views: `chunks`).
 static func set_enabled(on: bool, chunks: Array) -> void:
 	enabled = on
+	var mesh_on := mesh_rims_active()
 	for cv in chunks:
 		var node = cv.get("contact_node")
 		if node is MultiMeshInstance3D and is_instance_valid(node):
-			(node as MultiMeshInstance3D).visible = on
+			(node as MultiMeshInstance3D).visible = on and mesh_on and not is_far(node)
 
+
+
+## The view the rims are faded by: `cam` (null: no camera) and the window's height in pixels. Anchored (the
+## character's view, update_anchor) the anchor; else the camera's.
+static func set_cull_view(cam: Camera3D, screen_h: float) -> void:
+	_cull_anchor = _anchor_on
+	if _anchor_on:
+		_cull_from = _anchor_pos
+		return
+	if cam == null or screen_h <= 0.0 or not cam.is_inside_tree():
+		_cull_from = Vector2(INF, INF)
+		return
+	var at := cam.global_position
+	_cull_from = Vector2(at.x, at.z)
+	if cam.projection == Camera3D.PROJECTION_ORTHOGONAL:
+		_cull_slope = 0.0
+		_cull_px = cam.size / screen_h
+	else:
+		# Keep height: fov is the vertical angle; keep width makes the pixels of a tall window smaller.
+		_cull_slope = 2.0 * tan(deg_to_rad(cam.fov) * 0.5) / screen_h
+		_cull_px = 0.0
+
+
+## A chunk's rims node made or refilled (apply_prepared): looked at from now on, its box worked out again.
+static func _register(node: MultiMeshInstance3D, local_aabb: Variant = null) -> void:
+	var id := node.get_instance_id()
+	_cull_nodes[id] = node
+	_cull_rects.erase(id)
+	if local_aabb is AABB:
+		_cull_local_aabb[id] = local_aabb
+	else:
+		_cull_local_aabb.erase(id)
+
+
+## The node's ground box (x-z), kept; null before it is in the tree.
+static func _rect_of(node: MultiMeshInstance3D, id: int) -> Variant:
+	var r: Variant = _cull_rects.get(id)
+	if r != null:
+		return r
+	if not node.is_inside_tree():
+		return null
+	var box: AABB
+	if skip_unchanged and _cull_local_aabb.has(id):
+		box = node.global_transform * (_cull_local_aabb[id] as AABB)
+	else:
+		box = node.global_transform * node.get_aabb()
+		var mask := node.get_node_or_null("ContactMasks") as MultiMeshInstance3D
+		if mask != null:
+			box = box.merge(mask.global_transform * mask.get_aabb())
+	r = Rect2(box.position.x, box.position.z, box.size.x, box.size.z)
+	_cull_rects[id] = r
+	return r
+
+
+## Whether the shader draws nothing of the rims in ground box `r` from the view (false with no view).
+static func _far_rect(r: Rect2) -> bool:
+	if _cull_from.x == INF:
+		return false
+	var near := Vector2(clampf(_cull_from.x, r.position.x, r.end.x), clampf(_cull_from.y, r.position.y, r.end.y))
+	var d := near.distance_to(_cull_from)
+	if _cull_anchor:
+		return d > ANCHOR_GONE + CULL_PAD
+	if _cull_slope <= 0.0:
+		return _cull_px > PX_GONE * 1.25
+	# Ground no nearer than d: its pixels no smaller than d * slope.
+	return (d - CULL_PAD) * _cull_slope > PX_GONE
+
+
+## Tiles the view can travel before ground box `r` could turn (hidden <-> shown): its distance from the edge
+## _far_rect turns at, which its nearest ground can't cross sooner. INF when only a new view turns it
+## (orthographic: one pixel size for all; no view).
+static func _margin(r: Rect2) -> float:
+	if _cull_from.x == INF or (not _cull_anchor and _cull_slope <= 0.0):
+		return INF
+	var near := Vector2(clampf(_cull_from.x, r.position.x, r.end.x), clampf(_cull_from.y, r.position.y, r.end.y))
+	var edge := ANCHOR_GONE + CULL_PAD if _cull_anchor else PX_GONE / _cull_slope + CULL_PAD
+	return absf(near.distance_to(_cull_from) - edge)
+
+
+## Puts a chunk in the bucket of the travel at which it is looked at again (`margin` tiles on; never a
+## bucket already passed).
+static func _schedule(id: int, margin: float) -> void:
+	if margin == INF:
+		_due_of.erase(id)
+		return
+	var b := maxi(int(floorf(_odo + margin)), _due_done + 1)
+	if int(_due_of.get(id, -1)) == b:
+		return
+	_due_of[id] = b
+	if _due.has(b):
+		(_due[b] as Array).append(id)
+	else:
+		_due[b] = [id]
+
+
+## Whether the shader draws nothing of this chunk's rims from the view (false with --contact-cull=old,
+## no view yet, or a node not in the tree).
+static func is_far(node: MultiMeshInstance3D) -> bool:
+	if not cull_on or node == null or _cull_from.x == INF:
+		return false
+	var r: Variant = _rect_of(node, node.get_instance_id())
+	return r != null and _far_rect(r)
+
+
+## Shows or hides one registered chunk by the view; false when it is gone (dropped).
+static func _cull_one(id: int) -> bool:
+	var node = _cull_nodes.get(id)
+	if node == null or not is_instance_valid(node):
+		_cull_nodes.erase(id)
+		_cull_rects.erase(id)
+		_cull_local_aabb.erase(id)
+		_due_of.erase(id)
+		if _cull_hidden.has(id):
+			_cull_hidden.erase(id)
+			culled -= 1
+		return false
+	looked += 1
+	var mmi := node as MultiMeshInstance3D
+	var r: Variant = _rect_of(mmi, id)
+	var far := r != null and _far_rect(r)
+	_schedule(id, _margin(r) if r != null else 0.0)  # (not in the tree yet: the next tile's bucket)
+	if far != _cull_hidden.has(id):
+		if far:
+			_cull_hidden[id] = true
+			culled += 1
+		else:
+			_cull_hidden.erase(id)
+			culled -= 1
+	var show := enabled and mesh_rims_active() and not far
+	if mmi.visible != show:
+		mmi.visible = show
+	return true
+
+
+## Each frame (main.gd): the view's move added to its travel, and the chunks whose bucket that travel has
+## reached looked at, each hidden where the shader fades its rims out and shown again where not, and put in
+## the bucket of its next look (_schedule); none while the view stands. A jump of CULL_PAD / 2 in a frame or
+## a new kind of view (anchor or camera, a new pixel size) looks at all of them now, as does `force`.
+## `screen_h`: the rendered lines (main.gd passes the window's times the render scale when that is over 1:
+## smaller pixels draw the rims further out; under 1 the window's, whose pixels are smaller than the rendered
+## ones, so the cull stays on the safe side).
+static func cull_chunks(cam: Camera3D, screen_h: float, force := false) -> void:
+	looked = 0
+	if not cull_on:
+		return
+	var was_anchor := _cull_anchor
+	var was_from := _cull_from
+	var was_slope := _cull_slope
+	var was_px := _cull_px
+	set_cull_view(cam, screen_h)
+	var step := was_from.distance_to(_cull_from) if was_from.x != INF and _cull_from.x != INF else 0.0
+	var all := force or was_anchor != _cull_anchor or (was_from.x == INF) != (_cull_from.x == INF) \
+		or not is_equal_approx(was_slope, _cull_slope) or not is_equal_approx(was_px, _cull_px) \
+		or step >= CULL_PAD * 0.5
+	_odo += step
+	if all:
+		_due.clear()
+		_due_of.clear()
+		_due_done = int(floorf(_odo))
+		for id in _cull_nodes.keys():
+			_cull_one(id)
+		return
+	var upto := int(floorf(_odo))
+	while _due_done < upto:
+		_due_done += 1
+		var ids: Variant = _due.get(_due_done)
+		if ids == null:
+			continue
+		_due.erase(_due_done)
+		for id in ids:
+			if int(_due_of.get(id, -1)) == _due_done:
+				_due_of.erase(id)
+				_cull_one(id)

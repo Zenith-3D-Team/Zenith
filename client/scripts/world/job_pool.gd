@@ -32,6 +32,13 @@ static var _pool: RefCounted = null  # JobPoolNative once started
 static var _tried := false
 ## WorkerThreadPool ids already waited for (Godot frees a task at its one wait: a second is an error).
 static var _waited := {}
+## Ids submit() gives are the native pool's serial with POOL_BIT set, so they can never equal a WorkerThreadPool task
+## id (both count up from 1). Calls route by that bit, not by the switch or whether the pool runs now: after
+## quit()/set_mode() a pool id is never passed to WorkerThreadPool (counts as done), and a WorkerThreadPool id never
+## goes to the pool.
+const POOL_BIT := 1 << 48
+static var _pooled := {}  # pool id -> the pool generation that made it (erased on release / a successful cancel)
+static var _gen := 0  # bumped by quit(): older pool ids belong to a pool that is gone
 
 
 ## True when jobs go to the native pool (started at the first ask, on the main thread).
@@ -45,7 +52,21 @@ static func native() -> bool:
 		return false
 	_pool = ClassDB.instantiate(NATIVE_CLASS)
 	_pool.call("start", threads_wanted())
+	_quit_with_tree()
 	return true
+
+
+## The pool stopped when the scene tree ends, whatever the main loop (main.gd's _exit_tree does it in the game; a
+## test's own SceneTree has none): a job still running then, like fire()'s sound scans (perf S3), would otherwise run
+## its GDScript on into the engine's teardown (the pool is only stopped when its static var goes, as the scripts are
+## freed) and crash the quit. WorkerThreadPool, as before S3, is waited for there by Godot itself.
+static func _quit_with_tree() -> void:
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree == null or tree.root == null:
+		return
+	var stop := Callable(load("res://scripts/world/job_pool.gd"), "quit")
+	if not tree.root.tree_exiting.is_connected(stop):
+		tree.root.tree_exiting.connect(stop, CONNECT_ONE_SHOT)
 
 
 ## Job threads asked for: --job-pool=<n>, else clamp(logical cores - 4, 1, 6) (4c/4t: 1, 8 threads: 4, 16 or
@@ -69,9 +90,12 @@ static func threads_wanted(cores := -1) -> int:
 ## Iteration 10 moved the rest `rt_jobs` still saw there: world.gd's terrain and chunk prep, Distant Horizon's section
 ## meshes and chunk bakes, decoratives and their sheets, belt lanes (pure CPU on their own snapshots; meshes made on
 ## the job as far merges are). `=on` all, `=off` none, or a comma list of kinds (`cliff`, `lods`, `terrain`, `prep`,
-## `dh`, `decor`, `lanes`; `=cliff,lods` = iteration 9's set).
+## `dh`, `decor`, `lanes`; `=cliff,lods` = iteration 9's set). pa-s3 added the leftovers the audit found still on
+## Godot's pool: `io` (disk caches and file scans), `tex` (terrain/nature/icon/sprite/cloud picture reads), `snd`
+## (sound bank and item sounds), `addons` (add-on creature pre-cuts), `world` (prio order, ground height ranges,
+## belt stand-ins/icons/items, DH palette, planet maps).
 static var render_safe := Switches.value("--render-safe-jobs", "on") != "off"
-const SAFE_KINDS := ["cliff", "lods", "terrain", "prep", "dh", "decor", "lanes"]
+const SAFE_KINDS := ["cliff", "lods", "terrain", "prep", "dh", "decor", "lanes", "io", "tex", "snd", "addons", "world"]
 static var safe_kinds := _parse_kinds(Switches.value("--render-safe-jobs", "on"))
 
 
@@ -97,14 +121,31 @@ static func task(fn: Callable, lane := FAR, label := "", hold: Variant = null, k
 	return RtMarks.add_task(fn, false, label)
 
 
+class _Sink extends RefCounted:
+	func done(_result: Variant) -> void:
+		pass
+
+
+static var _sink := _Sink.new()
+
+
+## A job nobody waits for (WorkerThreadPool.add_task with its id dropped): on the job threads for `kind`, freed by
+## the drain once done; WorkerThreadPool as before otherwise.
+static func fire(fn: Callable, lane := FAR, label := "", hold: Variant = null, kind := "") -> void:
+	if safe(kind) and native():
+		_pool.call("submit", fn, lane, hold, Callable(_sink, "done"))
+	else:
+		RtMarks.add_task(fn, false, label)
+
+
 ## Whether a task() job is done (WorkerThreadPool's is_task_completed with the switch off).
-static func task_done(id: int, kind := "") -> bool:
-	return is_done(id) if safe(kind) else WorkerThreadPool.is_task_completed(id)
+static func task_done(id: int, _kind := "") -> bool:
+	return is_done(id) if _is_pool(id) else WorkerThreadPool.is_task_completed(id)
 
 
 ## Waits for a task() job and lets it go (WorkerThreadPool's wait_for_task_completion with the switch off).
-static func task_finish(id: int, kind := "") -> void:
-	if safe(kind):
+static func task_finish(id: int, _kind := "") -> void:
+	if _is_pool(id):
 		finish(id)
 	else:
 		WorkerThreadPool.wait_for_task_completion(id)
@@ -119,34 +160,50 @@ static func threads() -> int:
 ## (a Callable doesn't keep its RefCounted object alive). `label` names a WorkerThreadPool task.
 static func submit(fn: Callable, lane := NEAR, label := "", hold: Variant = null) -> int:
 	if native():
-		return int(_pool.call("submit", fn, lane, hold, Callable()))
+		var id := int(_pool.call("submit", fn, lane, hold, Callable())) | POOL_BIT
+		_pooled[id] = _gen
+		return id
 	return WorkerThreadPool.add_task(fn, false, label)
 
 
+## A pooled id whose pool is the one running now.
+static func _is_pool(id: int) -> bool:
+	return (id & POOL_BIT) != 0
+
+
+static func _raw(id: int) -> int:
+	return id & ~POOL_BIT
+
+
+static func _live(id: int) -> bool:
+	return _pool != null and int(_pooled.get(id, -1)) == _gen
+
+
 static func is_done(id: int) -> bool:
-	if native():
-		return bool(_pool.call("is_done", id))
+	if _is_pool(id):
+		return not _live(id) or bool(_pool.call("is_done", _raw(id)))  # (a pool stopped by quit(): nothing runs any more)
 	return _waited.has(id) or WorkerThreadPool.is_task_completed(id)
 
 
 ## Whether the job is running now (native: taken by a job thread, not yet done; queued, done, released or unknown
 ## serials are not). On WorkerThreadPool: not completed yet (queued counts too: the pool can't say).
 static func running(id: int) -> bool:
-	if native():
-		return int(_pool.call("state", id)) == 2  # JobPoolNative.STATE_RUNNING
+	if _is_pool(id):
+		return _live(id) and int(_pool.call("state", _raw(id))) == 2  # JobPoolNative.STATE_RUNNING
 	return not _waited.has(id) and not WorkerThreadPool.is_task_completed(id)
 ## Whether a job has started (running or done; native). On WorkerThreadPool always true (it can't tell).
 ## (far_chunks.gd: a small job still queued behind long ones is finished on the main thread instead.)
 static func started(id: int) -> bool:
-	if native():
-		return int(_pool.call("state", id)) != 1  # JobPoolNative.STATE_QUEUED
+	if _is_pool(id):
+		return not _live(id) or int(_pool.call("state", _raw(id))) != 1  # JobPoolNative.STATE_QUEUED
 	return true
 
 
 ## Blocks until the job is done (the native pool runs a still-queued job here).
 static func wait(id: int) -> void:
-	if native():
-		_pool.call("wait", id)
+	if _is_pool(id):
+		if _live(id):
+			_pool.call("wait", _raw(id))
 	elif not _waited.has(id):
 		_waited[id] = true
 		WorkerThreadPool.wait_for_task_completion(id)
@@ -155,8 +212,11 @@ static func wait(id: int) -> void:
 ## Lets a job go here: a queued one never runs, a running one is dropped once done (native); on
 ## WorkerThreadPool it is waited for (once), as Godot needs.
 static func release(id: int) -> void:
-	if native():
-		_pool.call("release", id)
+	if _is_pool(id):
+		var live := _live(id)
+		_pooled.erase(id)
+		if live:
+			_pool.call("release", _raw(id))
 	elif not _waited.erase(id):
 		WorkerThreadPool.wait_for_task_completion(id)
 
@@ -170,9 +230,17 @@ static func finish(id: int) -> void:
 ## A queued job dropped before it runs (true); false when it already ran or runs (native: dropped once
 ## done) or on WorkerThreadPool (which can't take a task back: release() still waits for it).
 static func cancel(id: int) -> bool:
-	if native():
-		return bool(_pool.call("cancel", id))
+	if _live(id):
+		var cancelled := bool(_pool.call("cancel", _raw(id)))
+		if cancelled:
+			_pooled.erase(id)  # (callers that cancel never release)
+		return cancelled
 	return false
+
+
+## --pump-budget=<usec> (500; 0 = unbounded, as before): the time ModelLibrary.poll() lets one pump run; the
+## rest of the done-queue waits for the next frame.
+static var pump_budget := maxi(0, int(Switches.value("--pump-budget", "500"))) if Switches.value("--pump-budget") != "off" else 0
 
 
 ## Main thread, once a frame: the done-queue drained within `budget_usec` (on_done jobs applied, cancelled
@@ -191,6 +259,7 @@ static func pending() -> int:
 ## Quit: queued jobs dropped, running ones finished, the threads joined (main.gd _exit_tree).
 ## Later submits go to WorkerThreadPool; the pool's jobs and their holds are freed here.
 static func quit() -> void:
+	_gen += 1
 	if _pool != null:
 		_pool.call("stop")
 		_pool.call("drain", 0)
@@ -202,4 +271,5 @@ static func set_mode(how: String) -> void:
 	quit()
 	_tried = false
 	_waited.clear()
+	_pooled.clear()
 	mode = how

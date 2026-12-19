@@ -3,7 +3,7 @@
 ; Godot at start-up (this folder's .gdignore); without it Zenith runs the same, the vendor entries greyed out.
 [configuration]
 entry_symbol = "upscalers_library_init"
-compatibility_minimum = "4.7"
+compatibility_minimum = "4.8"
 
 [libraries]
 windows.debug.x86_64 = "res://native/bin/upscalers.windows.template_release.x86_64.dll"

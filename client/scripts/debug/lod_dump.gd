@@ -11,6 +11,7 @@ const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const PipelineWarm := preload("res://scripts/world/pipeline_warm.gd")
 const ChunkView := preload("res://scripts/world/chunk_view.gd")
 const BeltLods := preload("res://scripts/world/belt_lods.gd")
+const RenderStats := preload("res://scripts/debug/render_stats.gd")
 
 const WATCH_PROTOS := [
 	"biolab", "foundry", "electromagnetic-plant", "cryogenic-plant", "lab",
@@ -80,34 +81,9 @@ static func dump(main: Node, out_path := "user://debug/lod-dump.txt", radius := 
 	var ok := _write_text(out_path, text)
 	print("[Zenith] LOD dump saved to %s (%d chunks, %d anomalies)" % [out_path, coords.size(), anomaly_lines.size()])
 
-	var sum_lines: Array[String] = [
-		"LOD dump -> %s (%d chunks, %d anomalies)" % [out_path, coords.size(), anomaly_lines.size()],
-		"focus_chunk=%s cam_chunk=%s lod_threshold=%.2f lod_bias=%.2f distance_scale=%.2f gen=%d/%d" % [
-			str(focus_chunk), str(cam_chunk), ModelLods.lod_threshold, ModelLods.lod_bias,
-			ModelLods.distance_scale, ModelLods.level_generation, ModelLods.generation,
-		],
-	]
-	if anomaly_lines.is_empty():
-		sum_lines.append("Anomalies: none")
-	else:
-		sum_lines.append("Anomalies (first %d of %d):" % [mini(anomaly_lines.size(), 20), anomaly_lines.size()])
-		for i in mini(anomaly_lines.size(), 20):
-			sum_lines.append("  " + anomaly_lines[i])
-	if not watch_lines.is_empty():
-		sum_lines.append("Watched large buildings:")
-		for wl: String in watch_lines:
-			sum_lines.append("  " + wl)
-	if not ok:
-		sum_lines.append("WARNING: failed to write %s" % out_path)
-
-	return {
-		"ok": ok,
-		"path": out_path,
-		"chunks": coords.size(),
-		"anomalies": anomaly_lines.size(),
-		"summary": "\n".join(PackedStringArray(sum_lines)),
-		"text": text,
-	}
+	return RenderStats.probes_native().lod_format_summary(out_path, ok, coords.size(), focus_chunk, cam_chunk,
+		ModelLods.lod_threshold, ModelLods.lod_bias, ModelLods.distance_scale,
+		ModelLods.level_generation, ModelLods.generation, anomaly_lines, watch_lines, text)
 
 
 static func _write_text(out_path: String, text: String) -> bool:
@@ -221,37 +197,14 @@ static func _lod_view_params(world: Node3D, vp: Viewport, cam: Camera3D, focus: 
 
 
 static func _chunk_allowed(c: Vector2i, camera: Vector3, per_tile: float, flat: float) -> float:
-	if flat >= 0.0:
-		return flat
-	if per_tile < 0.0:
-		return 0.0
-	var x0 := float(c.x * ChunkView.SIZE)
-	var z0 := float(c.y * ChunkView.SIZE)
-	var dx := maxf(maxf(x0 - camera.x, camera.x - (x0 + float(ChunkView.SIZE))), 0.0)
-	var dz := maxf(maxf(z0 - camera.z, camera.z - (z0 + float(ChunkView.SIZE))), 0.0)
-	var dy := maxf(camera.y - ChunkView.LOD_HEIGHT, 0.0) if camera.y > 0.0 else -camera.y
-	return sqrt(dx * dx + dy * dy + dz * dz) * per_tile
+	return RenderStats.probes_native().lod_chunk_allowed(c, camera, per_tile, flat, ChunkView.SIZE, ChunkView.LOD_HEIGHT)
 
 
 static func _collect_chunks(chunks_dict: Dictionary, focus_chunk: Vector2i, cam_chunk: Vector2i, radius: int) -> Array[Vector2i]:
+	var raw: Array = RenderStats.probes_native().lod_collect_chunks(chunks_dict.keys(), focus_chunk, cam_chunk, radius)
 	var out: Array[Vector2i] = []
-	for key_v: Variant in chunks_dict.keys():
-		if not (key_v is Vector2i):
-			continue
-		var c := key_v as Vector2i
-		var df := maxi(absi(c.x - focus_chunk.x), absi(c.y - focus_chunk.y))
-		var dc := maxi(absi(c.x - cam_chunk.x), absi(c.y - cam_chunk.y))
-		if df <= radius or dc <= radius:
-			out.append(c)
-	var by_dist := func(a: Vector2i, b: Vector2i) -> bool:
-		var da := (a - focus_chunk).length_squared()
-		var db := (b - focus_chunk).length_squared()
-		if da != db:
-			return da < db
-		if a.y != b.y:
-			return a.y < b.y
-		return a.x < b.x
-	out.sort_custom(by_dist)
+	for v: Variant in raw:
+		out.append(v as Vector2i)
 	return out
 
 
@@ -312,12 +265,7 @@ static func _dump_chunk(lines: Array[String], anomaly_lines: Array[String], watc
 						missing_nodes[pname] = int(missing_nodes.get(pname, 0)) + 1
 
 	if not proto_counts.is_empty():
-		var pkeys: Array = proto_counts.keys()
-		pkeys.sort()
-		var pparts := PackedStringArray()
-		for pk_v: Variant in pkeys:
-			pparts.append("%s=%d" % [str(pk_v), int(proto_counts[pk_v])])
-		lines.append("  PROTOS: %s" % " ".join(pparts))
+		lines.append(RenderStats.probes_native().lod_format_protos(proto_counts))
 
 	for miss_name_v: Variant in missing_nodes:
 		var miss_name := str(miss_name_v)
@@ -473,19 +421,7 @@ static func _cached_entity_mesh(proto_name: String, proto_type: String, extra: D
 
 
 static func _key_label(key: Variant, mesh_names: Dictionary) -> String:
-	if key is Mesh:
-		var m := key as Mesh
-		if mesh_names.has(m):
-			return str(mesh_names[m])
-		return m.resource_name if m.resource_name != "" else "mesh#%d" % m.get_instance_id()
-	if key is Array:
-		var arr := key as Array
-		var head := _key_label(arr[0], mesh_names) if not arr.is_empty() else "empty"
-		var tail: Array[String] = []
-		for i in range(1, arr.size()):
-			tail.append(str(arr[i]))
-		return "%s[%s]" % [head, ",".join(PackedStringArray(tail))]
-	return str(key)
+	return RenderStats.probes_native().lod_key_label(key, mesh_names)
 
 
 static func _mesh_tag(mesh: Mesh, st: ChunkView.LodState, levels: Array) -> String:
@@ -531,34 +467,21 @@ static func _surface_summary(mesh: Mesh) -> Array:
 static func _node_anomalies(key: Variant, cv: ChunkView, mmi: MultiMeshInstance3D, mm: MultiMesh,
 		st: ChunkView.LodState, fade_v: Variant, rs_fade_mismatch: bool, mesh_mismatch: bool, bad_xform: bool,
 		far_hides: bool, empty_surf: bool) -> Array[String]:
-	var tags: Array[String] = []
 	var arr_key := key as Array if key is Array else []
 	var is_flat_belt: bool = arr_key.size() >= 2 and str(arr_key[1]) == "flat"
 	var is_belt_part: bool = cv.belt_flat and (
 		cv._belt_models.has(key)
 		or (not arr_key.is_empty() and cv._belt_models.has(arr_key[0]))
 	)
-	var intentional_hidden: bool = cv.far.far or is_flat_belt or is_belt_part
-	if not mmi.visible and not intentional_hidden:
-		tags.append("HIDDEN")
-	if fade_v != null and float(fade_v) < 0.999:
-		tags.append("FADE_LOW")
-	if rs_fade_mismatch:
-		tags.append("RS_FADE_MISMATCH")
-	if st != null and st.fade != null:
-		tags.append("STUCK_FADE")
-	if mm == null or mm.instance_count == 0 or mm.visible_instance_count == 0:
-		tags.append("ZERO_INST")
-	if mm == null or mm.mesh == null or mm.mesh.get_surface_count() == 0:
-		tags.append("NULL_MESH")
-	elif empty_surf:
-		tags.append("EMPTY_SURF")
-	if mesh_mismatch:
-		tags.append("MESH_MISMATCH")
-	if bad_xform:
-		tags.append("BAD_XFORM")
-	if not mmi.custom_aabb.position.is_finite() or not mmi.custom_aabb.size.is_finite():
-		tags.append("BAD_AABB")
-	if not cv.far.far and far_hides:
-		tags.append("FAR_HIDES_NEAR")
+	var zero_inst: bool = mm == null or mm.instance_count == 0 or mm.visible_instance_count == 0
+	var null_mesh: bool = mm == null or mm.mesh == null or mm.mesh.get_surface_count() == 0
+	var aabb_finite: bool = mmi.custom_aabb.position.is_finite() and mmi.custom_aabb.size.is_finite()
+	var packed: PackedStringArray = RenderStats.probes_native().lod_node_anomalies(
+		is_flat_belt, is_belt_part, cv.far.far, mmi.visible,
+		fade_v != null, float(fade_v) if fade_v != null else 1.0,
+		rs_fade_mismatch, st != null and st.fade != null,
+		zero_inst, null_mesh, empty_surf, mesh_mismatch, bad_xform, aabb_finite, far_hides)
+	var tags: Array[String] = []
+	for t: String in packed:
+		tags.append(t)
 	return tags

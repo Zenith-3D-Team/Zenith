@@ -183,27 +183,82 @@ tick(2)
 check(car_invs["trunk"].get_item_count("iron-plate") == 0 and inv.get_item_count("iron-plate") == plates0,
       "N2: Ctrl+click with an empty hand takes the car's trunk out")
 check(car_invs["fuel"].get_item_count("wood") == 10, "N2: and leaves the car's fuel in its fuel slot")
-# An empty hand never takes fuel (/f3d-perf fast_take): in 2.1 a locomotive's get_output_inventory is its
-# fuel slot, and a boiler's (an empty burnt result inventory) leaves the old fallback at inventory 1,
-# defines.inventory.chest, which is also its fuel (read in 2.1.24).
+# P6 (/f3d-perf fast_take_fuel, default on): stage 1 takes non-fuel output / holder inventories first
+# (leaving car fuel untouched when trunk had items); if moved == 0, stage 2 falls back to fuel only
+# for burner inserters (`e.type == "inserter"`), never for burner drills, boilers, furnaces, or locomotives.
 fast_boiler = spawn("boiler", -7.5, 6.0, force="player")
+fast_drill = spawn("burner-mining-drill", -9.5, 6.0, force="player")
+fast_furnace = spawn("stone-furnace", -5.5, 6.0, force="player")
+fast_b_ins = spawn("burner-inserter", -3.5, 6.0, force="player")
 F.inventories[fast_boiler]["fuel"].insert(lua.table_from({"name": "wood", "count": 5}))
+F.inventories[fast_drill]["fuel"].insert(lua.table_from({"name": "coal", "count": 6}))
+F.inventories[fast_furnace]["output"].insert(lua.table_from({"name": "iron-plate", "count": 4}))
+F.inventories[fast_furnace]["fuel"].insert(lua.table_from({"name": "coal", "count": 3}))
+F.inventories[fast_b_ins]["fuel"].insert(lua.table_from({"name": "wood", "count": 2}))
 take()
-for who, ent in (("locomotive", fast_loco), ("boiler", fast_boiler)):
+# Stone furnace: stage 1 takes output plates and leaves fuel untouched; second Ctrl+click also leaves fuel untouched.
+plates_before = inv.get_item_count("iron-plate")
+coal_before = inv.get_item_count("coal")
+send({"t": "fast", **target_of(fast_furnace), "half": 0})
+tick(2)
+check(F.inventories[fast_furnace]["output"].get_item_count("iron-plate") == 0
+      and F.inventories[fast_furnace]["fuel"].get_item_count("coal") == 3
+      and inv.get_item_count("iron-plate") == plates_before + 4
+      and inv.get_item_count("coal") == coal_before,
+      "P6: stone-furnace with output takes plates first and leaves fuel untouched")
+take()
+send({"t": "fast", **target_of(fast_furnace), "half": 0})
+tick(2)
+check(F.inventories[fast_furnace]["fuel"].get_item_count("coal") == 3
+      and inv.get_item_count("coal") == coal_before,
+      "P6: second Ctrl+click on empty-output stone-furnace leaves its fuel untouched")
+check(any(m["text"] == "Nothing to take" for m in of_type(take(), "msg")),
+      "P6: empty-output stone-furnace says Nothing to take")
+# Burner drill (get_output_inventory == fuel), locomotive, boiler: fuel stays untouched.
+coal_d = inv.get_item_count("coal")
+send({"t": "fast", **target_of(fast_drill), "half": 0})
+tick(2)
+check(F.inventories[fast_drill]["fuel"].get_item_count("coal") == 6 and inv.get_item_count("coal") == coal_d,
+      "P6: Ctrl+click with an empty hand on a burner-mining-drill leaves its coal")
+check(any(m["text"] == "Nothing to take" for m in of_type(take(), "msg")),
+      "P6: burner-mining-drill says Nothing to take")
+for who, ent, expect in (("locomotive", fast_loco, 5), ("boiler", fast_boiler, 5)):
     wood2 = inv.get_item_count("wood")
     send({"t": "fast", **target_of(ent), "half": 0})
     tick(2)
-    check(F.inventories[ent]["fuel"].get_item_count("wood") == 5 and inv.get_item_count("wood") == wood2,
-          f"N2: Ctrl+click with an empty hand on a {who} leaves its fuel")
-    check(any(m["text"] == "Nothing to take" for m in of_type(take(), "msg")), f"N2: and the {who} says there is nothing to take")
-# A lab's packs and a turret's ammo are still taken, as before (Factorio's wiki: "takes anything the entity has";
-# whether it does for these wasn't seen in Factorio).
-fast_lab = spawn("lab", -5.5, 9.5, force="player")
+    check(F.inventories[ent]["fuel"].get_item_count("wood") == expect and inv.get_item_count("wood") == wood2,
+          f"P6: Ctrl+click with an empty hand on a {who} leaves its fuel")
+    check(any(m["text"] == "Nothing to take" for m in of_type(take(), "msg")),
+          f"P6: {who} says Nothing to take")
+# Burner inserter: stage 2 takes its fuel.
+wood2 = inv.get_item_count("wood")
+send({"t": "fast", **target_of(fast_b_ins), "half": 0})
+tick(2)
+check(F.inventories[fast_b_ins]["fuel"].get_item_count("wood") == 0 and inv.get_item_count("wood") == wood2 + 2,
+      "P6: Ctrl+click with an empty hand on a burner-inserter takes its fuel")
+# P5: drop and fast with explicit hr="ammo" take from character ammo slots even when main has none.
 fast_turret = spawn("gun-turret", -2.0, 8.0, force="player")
+ammo_slots = F.slots[puppet].ammo
+ammo_slots[1].name = "firearm-magazine"
+ammo_slots[1].count = 5
+ammo_slots[1].ammo = 10
+send({"t": "fast", **target_of(fast_turret), "item": "firearm-magazine", "n": 3, "hs": 1, "hr": "ammo", "half": 0})
+tick(2)
+check(F.inventories[fast_turret]["turret_ammo"].get_item_count("firearm-magazine") == 3
+      and ammo_slots[1].name == "firearm-magazine" and ammo_slots[1].count == 2,
+      "P5: fast with hr=ammo transfers from the character's ammo slot")
+send({"t": "drop", "item": "firearm-magazine", "x": fixed(1.0), "y": fixed(0.0), "hs": 1, "hr": "ammo"})
+tick(2)
+check(ammo_slots[1].name == "firearm-magazine" and ammo_slots[1].count == 1,
+      "P5: drop with hr=ammo drops one from the character's ammo slot")
+ammo_slots[1].name = None
+ammo_slots[1].count = None
+ammo_slots[1].ammo = None
+# A lab's packs and a turret's ammo are still taken, as before.
+fast_lab = spawn("lab", -5.5, 9.5, force="player")
 F.inventories[fast_lab]["input"].insert(lua.table_from({"name": "automation-science-pack", "count": 3}))
-F.inventories[fast_turret]["turret_ammo"].insert(lua.table_from({"name": "firearm-magazine", "count": 4}))
 for who, ent, role, item, n in (("lab", fast_lab, "input", "automation-science-pack", 3),
-                                ("gun turret", fast_turret, "turret_ammo", "firearm-magazine", 4)):
+                                ("gun turret", fast_turret, "turret_ammo", "firearm-magazine", 3)):
     have = inv.get_item_count(item)
     send({"t": "fast", **target_of(ent), "half": 0})
     tick(2)
@@ -212,6 +267,16 @@ for who, ent, role, item, n in (("lab", fast_lab, "input", "automation-science-p
 take()
 fast_lab.destroy()
 fast_turret.destroy()
+# /f3d-perf fast_take_fuel off restores the N2 refusal on burner-inserter fuel.
+F.inventories[fast_b_ins]["fuel"].insert(lua.table_from({"name": "wood", "count": 2}))
+g.storage.f3d_perf = lua.table_from({"fast_take_fuel": False})
+take()
+send({"t": "fast", **target_of(fast_b_ins), "half": 0})
+tick(2)
+check(F.inventories[fast_b_ins]["fuel"].get_item_count("wood") == 2,
+      "P6: /f3d-perf fast_take_fuel off leaves burner-inserter fuel")
+check(any(m["text"] == "Nothing to take" for m in of_type(take(), "msg")),
+      "P6: and says Nothing to take for burner-inserter")
 g.storage.f3d_perf = lua.table_from({"fast_take": False})
 send({"t": "fast", **target_of(fast_boiler), "half": 0})
 tick(2)
@@ -219,6 +284,9 @@ check(F.inventories[fast_boiler]["fuel"].get_item_count("wood") == 0, "N2: /f3d-
 g.storage.f3d_perf = None
 take()
 fast_boiler.destroy()
+fast_drill.destroy()
+fast_furnace.destroy()
+fast_b_ins.destroy()
 fast_car.destroy()
 fast_loco.destroy()
 
@@ -679,7 +747,9 @@ send({"t": "pedia", "kind": "recipe", "name": "uranium-processing"})
 send({"t": "pedia", "kind": "entity", "name": "huge-rock"})
 send({"t": "pedia", "kind": "recipe", "name": "transport-belt"})
 send({"t": "pedia", "kind": "entity", "name": "stone-wall"})
-for n in ("firearm-magazine", "pistol", "grenade", "heavy-armor"):
+for n in ("gun-turret", "laser-turret"):
+    send({"t": "pedia", "kind": "entity", "name": n})
+for n in ("firearm-magazine", "pistol", "grenade", "heavy-armor", "rocket"):
     send({"t": "pedia", "kind": "item", "name": n})
 tick(12)  # answered under the work budget (requests.lua), a few a tick
 pages = {(m["kind"], m["name"]): m for m in of_type(take(), "pedia")}
@@ -705,6 +775,15 @@ check(magazine.get("mag") == 10 and magazine.get("ammo") == "bullet" and magazin
       and pages.get(("item", "grenade"), {}).get("d", {}).get("arange") == 15
       and armor.get("res") == [["physical", 6, 30], ["explosion", 20, 30], ["fire", 0, 30]],
       f"ammo: magazine size, category, damage; a gun's and a capsule's range; armour's resistances in order: {magazine} {pistol} {armor.get('res')}")
+# Q3x: turrets' attack (`tur`) and ammo whose damage is in the projectile it names.
+gun_t = pages.get(("entity", "gun-turret"), {}).get("d", {})
+laser_t = pages.get(("entity", "laser-turret"), {}).get("d", {})
+rocket_i = pages.get(("item", "rocket"), {}).get("d", {})
+check(gun_t.get("range") == 18 and gun_t.get("tur") == {"rate": 10, "cats": ["bullet"]}
+      and laser_t.get("tur") == {"rate": 1.5, "dmg": [["laser", 10]], "dmod": 2}
+      and rocket_i.get("dmg") == [["explosion", 200]],
+      f"turrets' tur (shots a second, ammo categories, a laser's beam damage and modifier); a rocket's projectile damage: "
+      f"{gun_t.get('tur')} {laser_t.get('tur')} {rocket_i.get('dmg')}")
 wall = pages.get(("entity", "stone-wall"), {}).get("d", {})
 check(wall.get("hres") == 1 and "hres" not in belt.get("entity", {}),
       f"hres (tooltips list health and resistances) only where hide_resistances is false: {wall.get('hres')} {belt.get('entity', {}).get('hres')}")
@@ -1620,6 +1699,7 @@ tick(1)
 check(any("Land from a platform" in m["text"] for m in of_type(take(), "msg")), "land on a planet is refused")
 for e in (rod, plant, tower, pod, nest, cold, belt2, silo, cargo):
     e.destroy()
+F.surface.planet.prototype.entities_require_heating = False
 tick(61)
 take()
 
@@ -1995,11 +2075,11 @@ rk = gs[-1].get("rk", {}) if gs else {}
 check(gs and gs[-1]["kind"] == "silo" and rk.get("st") == "building_rocket" and rk.get("auto") == 0
       and [2, "Platform 2", "waiting_for_starter_pack"] in rk.get("to", []) and "rocket" in gs[-1].get("slots", {}),
       f"a silo's screen: status, automatic launch, platforms to launch to, the rocket's cargo: {gs[-1:]}")
-send({"t": "set_silo", "u": silo_e.unit_number, "auto": 1})
+send({"t": "set_silo", "u": silo_e.unit_number, "auto": 1, "tr": 1})
 send({"t": "silo_launch", "u": silo_e.unit_number, "to": 2})
 tick(1)
-check(silo_e.send_to_orbit_automatically and "The rocket isn't ready" in texts(take()),
-      "set_silo turns automatic launches on; silo_launch without a rocket ready is refused")
+check(silo_e.send_to_orbit_automatically and silo_e.use_transitional_requests and "The rocket isn't ready" in texts(take()),
+      "set_silo turns automatic launches and space-platform requests on; silo_launch without a rocket ready is refused")
 silo_e.rocket_silo_status = g.defines.rocket_silo_status.rocket_ready
 send({"t": "silo_launch", "u": silo_e.unit_number, "to": 2})
 tick(1)
@@ -2013,6 +2093,26 @@ tick(1)
 take()
 check(F.launched.type == g.defines.cargo_destination.station and same(F.launched.station, plat2.hub),
       "silo_launch to a built platform lands at its hub")
+
+# Build new space platform straight from an open rocket silo carrying a starter pack in its rocket
+# inventory (even when the character's main inventory has none).
+puppet.get_main_inventory().remove(lua.table_from({"name": "space-platform-starter-pack", "count": 1}))
+silo_e.get_inventory(g.defines.inventory.rocket_silo_rocket).insert(
+    lua.table_from({"name": "space-platform-starter-pack", "count": 1}))
+silo_e.rocket_silo_status = g.defines.rocket_silo_status.rocket_ready
+send(open_cmd(silo_e))
+tick(2)
+gs_sp = guis(take(), silo_e)
+check(gs_sp and gs_sp[-1].get("rk", {}).get("sp") == 1, f"silo gui sets rk.sp=1 when rocket holds starter pack: {gs_sp[-1:]}")
+F.launched = None
+send({"t": "plat_new", "u": silo_e.unit_number})
+tick(1)
+msgs_sp = take()
+plat3 = g.game.forces.player.platforms[3]
+check(plat3 is not None and F.launched and F.launched.type == g.defines.cargo_destination.space_platform
+      and same(F.launched.space_platform, plat3)
+      and any("launching starter pack" in t for t in texts(msgs_sp)),
+      f"plat_new from ready silo creates platform and launches starter pack: {texts(msgs_sp)}")
 
 # Riding the rocket up (#10): into its pod, up to the platform's hub, and inside the hub (#17).
 send({"t": "ride", "u": silo_e.unit_number, "to": 2})

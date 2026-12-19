@@ -75,6 +75,7 @@ function M.sample(b, now)
       for i = 1, #lines do
         local ok, contents = pcall(lines[i].get_detailed_contents)
         if ok then
+          if H and H.count_dc_api then H.count_dc_api(u * 8 + i, "putlog") end
           for _, it in pairs(contents) do
             local id = it.unique_id
             if prev and id > prev and not puts[id] then

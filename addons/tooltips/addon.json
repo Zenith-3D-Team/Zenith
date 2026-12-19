@@ -1,0 +1,9 @@
+{
+	"id": "tooltips",
+	"name": "Tooltips",
+	"version": "0.1.0",
+	"api": 1.98,
+	"entry": "main.gd",
+	"author": "Zenith",
+	"description": "Customize machine details, production progress and fluid quantities by the cursor."
+}

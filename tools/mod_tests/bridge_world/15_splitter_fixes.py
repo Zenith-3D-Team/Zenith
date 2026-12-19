@@ -31,6 +31,38 @@ sf_saved_pc = sf_bs.pc_every
 sf_ents = []
 
 
+def sf_bs_of(msgs):
+    out = {"lm": {}, "sl": {}, "pc": {}, "pu": {}, "ew": {}, "sh": {}, "dl": [], "of": [], "qu": [], "sx": [], "heads": []}
+    for m in of_type(msgs, "bs"):
+        out["heads"].append((m["k"], m["fx"], m["fy"], m["fr"]))
+        lm = m.get("lm", [])
+        for i in range(0, len(lm), 12):
+            out["lm"][lm[i]] = lm[i + 1:i + 12]
+        sl, i = m.get("sl", []), 0
+        while i < len(sl):
+            n = sl[i + 2]
+            out["sl"][sl[i]] = (sl[i + 1], [sl[i + 3 + 4 * j:i + 7 + 4 * j] for j in range(n)])
+            i += 3 + 4 * n
+        pc = m.get("pc", [])
+        for i in range(0, len(pc), 5):
+            out["pc"][pc[i]] = pc[i + 1:i + 5]
+        pu = m.get("pu", [])
+        for i in range(0, len(pu), 3):
+            out["pu"].setdefault(pu[i], []).append(pu[i + 1:i + 3])
+        ew = m.get("ew", [])
+        for i in range(0, len(ew), 4):
+            out["ew"].setdefault(ew[i], []).append(ew[i + 1:i + 4])
+        sh = m.get("sh", [])
+        for i in range(0, len(sh), 2):
+            out["sh"].setdefault(sh[i], []).append(sh[i + 1])
+        sx = m.get("sx", [])
+        for i in range(0, len(sx), 7):
+            out["sx"].append(sx[i:i + 7])
+        for k in ("dl", "of", "qu"):
+            out[k] += m.get(k, [])
+    return out
+
+
 def sf_set_perf(**switches):
     if not switches:
         g.storage.f3d_perf = None
@@ -111,14 +143,14 @@ sf_set_perf()
 g.storage.f3d_bs = None
 sf_opts.read_options()
 send({"t": "rate", "l": 3})
-check(tuple(sf_opts.effective_far_tier()) == (True, 32, 250),
-      f"splitter_fix=True effective_far_tier rate 3 (default screen_ring): {tuple(sf_opts.effective_far_tier())}")
+check(tuple(sf_opts.effective_far_tier()) == (True, 28, 120),
+      f"call_pace=True splitter_fix=True effective_far_tier rate 3 (default screen_ring): {tuple(sf_opts.effective_far_tier())}")
 send({"t": "focus", "x": fixed(0), "y": fixed(0), "r": 96, "vr": 44})
-check(tuple(sf_opts.effective_far_tier()) == (True, 44, 250),
-      f"splitter_fix=True effective_far_tier allows zoomed-out vr=44 at rate 3: {tuple(sf_opts.effective_far_tier())}")
+check(tuple(sf_opts.effective_far_tier()) == (True, 28, 120),
+      f"call_pace=True splitter_fix=True effective_far_tier caps zoomed-out vr=44 at 28 under rate 3: {tuple(sf_opts.effective_far_tier())}")
 send({"t": "focus", "x": fixed(0), "y": fixed(0), "r": 96, "vr": 22})
-check(tuple(sf_opts.effective_far_tier()) == (True, 22, 250),
-      f"splitter_fix=True effective_far_tier follows focus.vr=22: {tuple(sf_opts.effective_far_tier())}")
+check(tuple(sf_opts.effective_far_tier()) == (True, 22, 120),
+      f"call_pace=True splitter_fix=True effective_far_tier follows focus.vr=22: {tuple(sf_opts.effective_far_tier())}")
 send({"t": "rate", "l": 0})
 lua.execute("storage.f3d.near_r = 128")
 check(tuple(sf_opts.effective_far_tier()) == (False, 96, 1200),
@@ -127,8 +159,21 @@ send({"t": "focus", "x": fixed(0), "y": fixed(0), "r": 96})
 send({"t": "rate", "l": 3})
 lua.execute("storage.f3d.near_r = nil")
 sf_set_perf(splitter_fix=False)
+check(tuple(sf_opts.effective_far_tier()) == (True, 28, 120),
+      f"call_pace=True splitter_fix=False effective_far_tier rate 3: {tuple(sf_opts.effective_far_tier())}")
+sf_set_perf(call_pace=False)
+check(tuple(sf_opts.effective_far_tier()) == (True, 32, 250),
+      f"call_pace=False splitter_fix=True effective_far_tier rate 3 (default screen_ring): {tuple(sf_opts.effective_far_tier())}")
+send({"t": "focus", "x": fixed(0), "y": fixed(0), "r": 96, "vr": 44})
+check(tuple(sf_opts.effective_far_tier()) == (True, 44, 250),
+      f"call_pace=False splitter_fix=True effective_far_tier allows zoomed-out vr=44 at rate 3: {tuple(sf_opts.effective_far_tier())}")
+send({"t": "focus", "x": fixed(0), "y": fixed(0), "r": 96, "vr": 22})
+check(tuple(sf_opts.effective_far_tier()) == (True, 22, 250),
+      f"call_pace=False splitter_fix=True effective_far_tier follows focus.vr=22: {tuple(sf_opts.effective_far_tier())}")
+send({"t": "focus", "x": fixed(0), "y": fixed(0), "r": 96})
+sf_set_perf(call_pace=False, splitter_fix=False)
 check(tuple(sf_opts.effective_far_tier()) == (True, 36, 250),
-      f"splitter_fix=False effective_far_tier rate 3: {tuple(sf_opts.effective_far_tier())}")
+      f"call_pace=False splitter_fix=False effective_far_tier rate 3: {tuple(sf_opts.effective_far_tier())}")
 sf_set_perf()
 
 g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 96})
@@ -217,7 +262,7 @@ for _ in range(18):
     bs_st.cut = 48
     sf_tick(1)
 bs_st.cut = None
-msgs_cut = bs_of(take())
+msgs_cut = sf_bs_of(take())
 sx_near_rows = [r for r in msgs_cut["sx"] if r[0] == u_sp_near]
 sx_far_rows = [r for r in msgs_cut["sx"] if r[0] == u_sp_far]
 check(len(sx_near_rows) > 0 and len(sx_far_rows) == 0 and int(sf_bs.counts.hint_ids or 0) > hid0_cnt,
@@ -339,7 +384,7 @@ sf_tick(12)
 take()
 F.move_on_belt(sp_hold, 1, 15302, 0.5)  # move back item only (count and p1 unchanged)
 sf_tick(6)
-sl_back = bs_of(take())["sl"]
+sl_back = sf_bs_of(take())["sl"]
 check((u_hold * 8 + 1) in sl_back,
       f"two_call disabled on active splitter input: back item move caught immediately in sl: {sorted(sl_back.keys())}")
 
@@ -351,7 +396,7 @@ take()
 sh_ticks = []
 for _ in range(5):  # past quiet_after=3 updates (30 ticks): quiet_first must NOT skip sp_hold
     sf_tick(6)
-    got_sh = bs_of(take())["sh"]
+    got_sh = sf_bs_of(take())["sh"]
     if (u_hold * 8 + 2) in got_sh:
         sh_ticks.append(got_sh[u_hold * 8 + 2])
 check(len(sh_ticks) == 5,
@@ -361,7 +406,7 @@ check(len(sh_ticks) == 5,
 F.move_on_belt(sp_hold, 2, 15310, None)
 F.put_on_belt(sp_hold, 2, "iron-plate", 0.125, 15311)
 sf_tick(6)
-swap_on = bs_of(take())
+swap_on = sf_bs_of(take())
 check((u_hold * 8 + 2) in swap_on["sl"] and (u_hold * 8 + 2) not in swap_on["sh"],
       f"hold_inputs catches single-item swap near exit (p1<=GAP): sl={sorted(swap_on['sl'])}, sh={swap_on['sh']}")
 
@@ -370,7 +415,7 @@ sf_set_perf(splitter_fix=False)
 F.move_on_belt(sp_hold, 2, 15311, None)
 F.put_on_belt(sp_hold, 2, "iron-plate", 0.125, 15312)
 sf_tick(6)
-swap_off = bs_of(take())
+swap_off = sf_bs_of(take())
 sf_set_perf()
 check((u_hold * 8 + 2) in swap_off["sh"] and (u_hold * 8 + 2) not in swap_off["sl"],
       f"splitter_fix=False misses single-item swap near exit (emits sh): sl={sorted(swap_off['sl'])}, sh={swap_off['sh']}")
@@ -393,7 +438,7 @@ of_before = int(sf_bs.counts.of or 0)
 sp_wired.splitter_output_priority = "left"
 sp_wired.splitter_filter = lua.table_from({"name": "iron-plate"})
 sf_tick(18)  # within quiet_ticks (12) + update period (6)
-lm_circuit = bs_of(take())["lm"]
+lm_circuit = sf_bs_of(take())["lm"]
 check((u_wired * 8 + 1) in lm_circuit and lm_circuit[u_wired * 8 + 1][9] > 3
       and int(sf_bs.counts.of or 0) == of_before,
       f"wired splitter priority/filter change emits lm without polling of: lm={lm_circuit.get(u_wired * 8 + 1)}")
@@ -408,7 +453,7 @@ take()
 sp_gui.splitter_input_priority = "right"
 sf_tracker.configured(sp_gui)
 sf_tick(6)
-lm_gui = bs_of(take())["lm"]
+lm_gui = sf_bs_of(take())["lm"]
 check((u_gui * 8 + 1) in lm_gui and lm_gui[u_gui * 8 + 1][9] == 2,
       f"configure_listeners wakes splitter and emits lm with new splitter_extra=2: {lm_gui.get(u_gui * 8 + 1)}")
 
@@ -428,7 +473,7 @@ sh_dead = []
 pc_out = []
 for _ in range(7):  # past quiet_after (3) + SPLIT_PC_TICKS (24) while dead-stopped full
     sf_tick(6)
-    pkt = bs_of(take())
+    pkt = sf_bs_of(take())
     if (u_full * 8 + 1) in pkt["sh"]:
         sh_dead.append(pkt["sh"][u_full * 8 + 1])
     for k_out in (u_full * 8 + 5, u_full * 8 + 7):
@@ -475,6 +520,152 @@ l_off = [v for m in bfar_off if (m["cx"], m["cy"]) == (far_cx, far_cy) for v in 
 sf_set_perf()
 check(len(l_off) == 0,
       f"splitter_fix=False bfar samples only empty lines 1..2 on splitters: l={l_off}")
+
+# Complex quality/comparator/`deconstruction` splitter filter emits negative sentinel `-(1 + inp + 3 * out)`.
+qual_spl = spawn("splitter", 6.0, 2.0, direction=0, force="player")
+qual_spl.splitter_input_priority = "left"   # inp = 1
+qual_spl.splitter_output_priority = "right" # out = 2
+qual_spl.splitter_filter = lua.table_from({"name": "iron-plate", "quality": "rare", "comparator": "="})
+sf_ents.append(qual_spl)
+decon_spl = spawn("splitter", 8.0, 2.0, direction=0, force="player")
+decon_spl.splitter_filter = "deconstruction"
+sf_ents.append(decon_spl)
+sf_tracker.added(qual_spl)
+sf_tracker.added(decon_spl)
+sf_bs.reset()
+send({"t": "hello", "v": 1, "sid": "sf-q", "w": 0, "z": 1, "b": 1, "bs": 1, **({"bin": protocol.WIRE_VERSION} if BINARY else {})})
+send({"t": "focus", "x": fixed(7.0), "y": fixed(2.0), "r": 16})
+tick(12)
+q_lm = [m["lm"] for m in of_type(take(), "bs") if m.get("lm")]
+flat_lm = [v for row in q_lm for v in row]
+extras_by_unit = {}
+for idx in range(0, len(flat_lm), 12):
+    extras_by_unit.setdefault(int(flat_lm[idx]) // 8, []).append(int(flat_lm[idx + 10]))
+check(extras_by_unit.get(int(qual_spl.unit_number), []) and all(e == -(1 + 1 + 3 * 2) for e in extras_by_unit[int(qual_spl.unit_number)]),
+      f"complex quality filter emits sentinel -(1 + inp + 3*out) = -8: {extras_by_unit.get(int(qual_spl.unit_number))}")
+check(extras_by_unit.get(int(decon_spl.unit_number), []) and all(e == -1 for e in extras_by_unit[int(decon_spl.unit_number)]),
+      f"deconstruction splitter filter emits sentinel -1: {extras_by_unit.get(int(decon_spl.unit_number))}")
+
+# 11. tail_lean on splitters: output/hold change propagates r_tail downstream even with ef=1 & tail_lean=on;
+#     input-only change skips r_tail ONLY when downstream is actively verified steady.
+send({"t": "bye"})
+tick(1)
+take()
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
+for o in ("tail_lean on", "cert_reads on", "cert_v2 on", "split_quiet off", "split_learn off", "grp off", "det_tail_opt off"):
+    F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": o}))
+tl_h = {"t": "hello", "v": 1, "sid": "sf-tl", "w": 0, "z": 1, "b": 1, "bs": 1, "ef": 1, "cr": 1, "sxp": 1,
+        **({"bin": protocol.WIRE_VERSION} if BINARY else {})}
+send(tl_h)
+tick(1)
+send({**tl_h, "w": 1})
+send({"t": "focus", "x": fixed(sx0), "y": fixed(sy0 + 20), "r": 48})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+tl_sp = spawn("splitter", sx0, sy0 + 20, force="player", direction=2, lines=8)
+tl_dn = spawn("transport-belt", sx0 + 1, sy0 + 20, force="player", direction=2)
+F.link_belts(tl_sp, tl_dn)
+sf_ents.extend([tl_sp, tl_dn])
+for ent in (tl_sp, tl_dn):
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+F.put_on_belt(tl_dn, 1, "iron-plate", 0.5, 15601)
+for _ in range(18):
+    tick(1)
+    take()
+
+# (a) Splitter output changes -> r_tail MUST propagate catch_up onto tl_dn even with tail_lean=on & ef=1!
+rt0 = int(sf_bs.counts.r_tail or 0)
+F.put_on_belt(tl_sp, 5, "iron-plate", 0.2, 15602)
+for _ in range(6):
+    tick(1)
+    take()
+rt1 = int(sf_bs.counts.r_tail or 0)
+check(rt1 > rt0, f"tail_lean=on + ef=1: splitter output change propagates r_tail downstream ({rt0} -> {rt1})")
+
+# (b) Splitter input-only change (outputs & holds unchanged): skips r_tail ONLY when downstream is certified steady!
+F.put_on_belt(tl_sp, 1, "iron-plate", 0.85, 15603)  # input back (p1 > GAP, no hold change, no output change)
+for _ in range(12):
+    tick(1)
+    take()
+# Case b1: downstream NOT certified steady (dirty_t > 0 / low score) -> r_tail runs on input change!
+lua.eval("""function(ud)
+  local b = storage.f3d.bs
+  local s = b.cert and b.cert.sub[-ud]
+  if s then s.score = 150; s.cov = 0; s.dirty_t = game.tick end
+  b.wake[ud] = nil
+end""")(int(tl_dn.unit_number))
+rt2 = int(sf_bs.counts.r_tail or 0)
+F.put_on_belt(tl_sp, 1, "iron-plate", 0.90, 15605)
+for _ in range(6):
+    tick(1)
+    take()
+rt3 = int(sf_bs.counts.r_tail or 0)
+check(rt3 > rt2, f"tail_lean=on: uncertified downstream still receives r_tail on splitter input change ({rt2} -> {rt3})")
+
+# Case b2: downstream IS actively verified steady (cov=1, score=950, clean) -> r_tail skipped on input-only change!
+lua.eval("""function(ud)
+  local b = storage.f3d.bs
+  local s = b.cert and b.cert.sub[-ud]
+  if s then s.score = 950; s.cov = 1; s.dirty_t = 0; s.fail_streak = 0; s.pend_t = nil; s.drift_t = nil end
+  b.wake[ud] = nil; b.iset[ud] = nil; b.oset[ud] = nil
+end""")(int(tl_dn.unit_number))
+rt4 = int(sf_bs.counts.r_tail or 0)
+F.move_on_belt(tl_sp, 1, 15605, None)
+for _ in range(6):
+    tick(1)
+    take()
+rt5 = int(sf_bs.counts.r_tail or 0)
+check(rt5 == rt4, f"tail_lean=on: certified steady downstream skips r_tail on input-only change ({rt4} -> {rt5})")
+
+# (c) Hold change (sh/sxp release on input 2) propagates r_tail downstream even when downstream was steady!
+F.put_on_belt(tl_sp, 2, "iron-plate", 0.125, 15604)
+for _ in range(12):
+    tick(1)
+    take()
+lua.eval("""function(ud)
+  local b = storage.f3d.bs
+  local s = b.cert and b.cert.sub[-ud]
+  if s then s.score = 950; s.cov = 1; s.dirty_t = 0; s.fail_streak = 0; s.pend_t = nil; s.drift_t = nil end
+end""")(int(tl_dn.unit_number))
+rt6 = int(sf_bs.counts.r_tail or 0)
+F.move_on_belt(tl_sp, 2, 15604, None)
+for _ in range(6):
+    tick(1)
+    take()
+rt7 = int(sf_bs.counts.r_tail or 0)
+check(rt7 > rt6, f"tail_lean=on: splitter hold change propagates r_tail downstream ({rt6} -> {rt7})")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "det_tail_opt default"}))
+
+# 12. pace de-bunching off tick % 6 == 5: 50 steady upstream bus splitters spread quiet checks across phases 2..0 mod 6.
+send({"t": "bye"})
+tick(1)
+take()
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "pace on"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "cert_reads off"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "split_quiet off"}))
+bus_sp = [spawn("splitter", sx0 + 2 * k, sy0 + 30, force="player", direction=4, lines=8) for k in range(50)]
+sf_ents.extend(bus_sp)
+for sp in bus_sp:
+    F["raise"]("script_raised_built", lua.table_from({"entity": sp}))
+send({"t": "hello", "v": 1, "sid": "sf-pace", "w": 0, "z": 1, "b": 1, "bs": 1,
+      **({"bin": protocol.WIRE_VERSION} if BINARY else {})})
+send({"t": "focus", "x": fixed(sx0 + 40), "y": fixed(sy0 + 30), "r": 96})
+send({"t": "bfar", "r": 0, "n": 96, "m": 0})
+for _ in range(48):
+    tick(1)
+    take()
+wake_mods = set(int(x) for x in lua.eval("""function(units)
+  local b = storage.f3d.bs
+  local mods = {}
+  for _, u in ipairs(units) do
+    local r = b.belts[u]
+    local due = r and r[13]
+    if due then mods[#mods + 1] = due % 6 end
+  end
+  return mods
+end""")(lua.table_from([int(sp.unit_number) for sp in bus_sp])).values())
+check(len(wake_mods) >= 4 and 1 not in wake_mods,
+      f"pace + quiet_for spreads 50 steady upstream bus splitters across 2..0 mod 6 (got mods={sorted(wake_mods)})")
 
 # Cleanup & restore.
 for e in sf_ents:

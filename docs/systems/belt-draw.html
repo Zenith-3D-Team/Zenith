@@ -30,6 +30,7 @@ select,label{font-size:14px}.sw{font-size:13px}.sw td:first-child{min-width:12em
 <body><main>
 <h1>Drawing belt items</h1>
 <p class="lead">The simulation knows where every item is. Drawing them all as full 3D models, everywhere, would be far too slow, so Zenith draws each item in the cheapest way that still looks right from where the camera is.</p>
+<div class="callout">This page documents <strong>v1</strong> record + lattice drawing. Under <code>--belt-engine=v2</code>, items are evaluated directly on the GPU from lock-free layered tables without a lattice; see <a href="belt-v2.html">Belt v2 (the Lines engine)</a>.</div>
 
 <h2>What it does and why</h2>
 <p>Three ways to draw an item share the work. Items near the camera come from the simulation, one by one: each item gets a small <em>record</em> (where it is at one tick, where it will be at another, its turn and path) and the graphics card moves it between the two by itself, so the CPU writes a record only when an item appears, leaves or changes its motion (<code>belt_records.gd</code>; the records are planned by C++ <code>BeltDrawNative</code>). Full, moving, packed lanes are drawn as a <em>lattice</em>: a regular row of slots that all move together, which is cheap and cannot drift apart. Belts past the simulated square show <em>far icons</em> of what each lane last carried. Whatever the source, the look is the same: items face one way, piles are stacked to the true height, and each item gets a detail band (full model, merged model, or a box) by its distance.</p>

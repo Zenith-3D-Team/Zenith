@@ -76,7 +76,7 @@ def main():
     a = ap.parse_args()
     godot = check.godot_path()
     if not godot:
-        raise SystemExit("Godot not found (GODOT, PATH, winget)")
+        raise SystemExit(check.GODOT_MISSING)
     folder = pathlib.Path(a.folder).resolve()
     recs = sorted(folder.glob("*.jsonl"))
     if a.names:

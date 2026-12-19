@@ -13,6 +13,7 @@ local world = require("scripts.world")
 local rate = require("scripts.rate")
 local budget = require("scripts.budget")
 local perf = require("scripts.perf")
+local obs_cache = require("scripts.obs_cache")
 local tracker = require("scripts.tracker")
 
 local M = {}
@@ -29,6 +30,8 @@ M.counts = { runs = 0, slices = 0, searches = 0, inv_gets = 0, empty_skips = 0 }
 
 -- (gc_lean) Module-local entity/inventory handle caches & pcall helpers (never in storage).
 local inv_cache = {}
+local inv_cache_n = 0
+local INV_CACHE_CAP = 4096
 local heat_set
 
 local function get_temperature(e) return e.temperature end
@@ -75,23 +78,38 @@ tracker.listeners[#tracker.listeners + 1] = function(entity)
 end
 
 local function prune_inv_cache()
+  if perf.on("obs_share") then
+    obs_cache.prune_invs()
+  end
+  local n = 0
   if next(inv_cache) ~= nil then
     for unit, c in pairs(inv_cache) do
       if not (c.e and c.e.valid and c.inv and c.inv.valid) then
         inv_cache[unit] = nil
+      else
+        n = n + 1
       end
     end
   end
+  inv_cache_n = n
 end
 
-local function cached_inv(e, inv_id)
+local function cached_inv(e, inv_id, unit)
   if not perf.on("gc_lean") then
     inv_cache = {}
+    inv_cache_n = 0
     M.counts.inv_gets = M.counts.inv_gets + 1
     local ok, inv = pcall(get_entity_inv, e, inv_id)
     return ok and inv or nil
   end
-  local unit = e.unit_number
+  if perf.on("obs_share") then
+    local inv, missed = obs_cache.inv(e, inv_id, unit)
+    if missed then
+      M.counts.inv_gets = M.counts.inv_gets + 1
+    end
+    return inv
+  end
+  unit = unit or e.unit_number
   if unit then
     local c = inv_cache[unit]
     if c and c.e == e and e.valid and c.inv and c.inv.valid then
@@ -100,8 +118,21 @@ local function cached_inv(e, inv_id)
     M.counts.inv_gets = M.counts.inv_gets + 1
     local ok, inv = pcall(get_entity_inv, e, inv_id)
     if ok and inv and inv.valid then
+      if c == nil then
+        if inv_cache_n >= INV_CACHE_CAP then
+          prune_inv_cache()
+          if inv_cache_n >= INV_CACHE_CAP then
+            inv_cache = {}
+            inv_cache_n = 0
+          end
+        end
+        inv_cache_n = inv_cache_n + 1
+      end
       inv_cache[unit] = { e = e, inv = inv }
       return inv
+    end
+    if c ~= nil then
+      inv_cache_n = inv_cache_n - 1
     end
     inv_cache[unit] = nil
     return ok and inv or nil
@@ -124,6 +155,7 @@ local function fp_cache_for(s, surface, fx, fy, dr)
       or math.abs(fx - fm.fx) >= FP_MOVE_THRESH or math.abs(fy - fm.fy) >= FP_MOVE_THRESH then
     if fm and (fm.si ~= surface.index or fm.client ~= s.client) then
       inv_cache = {}
+      inv_cache_n = 0
     end
     fm = { si = surface.index, fx = fx, fy = fy, dr = dr, client = s.client, fl = {}, ht = {} }
     s.fp_meta = fm
@@ -151,6 +183,7 @@ end
 
 function M.reset()
   inv_cache = {}
+  obs_cache.reset()
   if storage.f3d then
     storage.f3d.fp_meta = nil
   end
@@ -201,7 +234,7 @@ local function collect_fluids_area(surface, box, flat, seen, meta_bucket, cache_
   local lean = perf.on("gc_lean")
   for _, e in pairs(found) do
     -- (N3) Skipped only: entry.dirty comes from the tracker (storage), not from the list.
-    local valid = e.valid
+    local valid = obs_cache.valid(e)
     local unit = valid and e.unit_number
     if unit and (not seen or not seen[unit]) then
       if seen then
@@ -246,7 +279,7 @@ local function collect_heat_area(surface, box, flat, seen, meta_bucket, cache_ke
   local found, entry, rn = cached_area_search(meta_bucket, cache_key, surface, box, types, true)
   for _, e in pairs(found) do
     -- (N3) Skipped only: entry.dirty comes from the tracker (storage), not from the list.
-    local valid = e.valid
+    local valid = obs_cache.valid(e)
     local unit = valid and e.unit_number
     if unit and (not seen or not seen[unit]) then
       if seen then
@@ -280,12 +313,12 @@ end
 -- has enough. 2.1 gives a consumer out of reach of every pole no_power too (not_plugged_in_electric_network
 -- is only for generators), so no_power without an electric network id also counts as 2. `status`: its
 -- e.status when the caller has read it already.
-function M.power_state(e, status)
+function M.power_state(e, status, unit)
   if status == nil then
-    status = e.status
+    status = obs_cache.status(e, unit)
   end
   local state = power_states()[status]
-  if state == 0 and e.electric_network_id == nil then
+  if state == 0 and obs_cache.electric_network_id(e, unit) == nil then
     state = 2
   end
   return state
@@ -344,8 +377,8 @@ local function collect_power_area(surface, box, flat, unplugged, warn, seen)
         if unit and seen then
           seen[unit] = true
         end
-        local status = e.status
-        local state = M.power_state(e, status)
+        local status = obs_cache.status(e, unit)
+        local state = M.power_state(e, status, unit)
         if unit and state then
           flat[#flat + 1] = unit
           flat[#flat + 1] = state
@@ -373,7 +406,7 @@ local function collect_power_area(surface, box, flat, unplugged, warn, seen)
           seen[unit] = true
         end
         if e.type == "ammo-turret" then
-          local inv = cached_inv(e, ammo)
+          local inv = cached_inv(e, ammo, unit)
           if inv then
             local ok, empty = pcall(inv_is_empty, inv)
             if (ok and empty) or (not ok and inv.is_empty()) then
@@ -383,7 +416,7 @@ local function collect_power_area(surface, box, flat, unplugged, warn, seen)
               warn.no_ammo[#warn.no_ammo + 1] = e
             end
           end
-        elseif e.status == no_fuel then
+        elseif obs_cache.status(e, unit) == no_fuel then
           warn.no_fuel[#warn.no_fuel + 1] = e
         end
       end

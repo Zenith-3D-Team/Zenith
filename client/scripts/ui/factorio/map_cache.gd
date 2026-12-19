@@ -21,8 +21,11 @@ const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const Alerts := preload("res://scripts/ui/factorio/alerts.gd")
 const AlertIcons := preload("res://scripts/ui/factorio/alert_icons.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
 
 ## Factorio's default player colour (the character's map marker).
+const MapDiskCache := preload("res://scripts/ui/factorio/map_disk_cache.gd")
 const PLAYER_COLOR := Color(0.869, 0.5, 0.130)
 const CHUNK := 32
 ## Page pixels per chunk: 2 tiles per pixel.
@@ -70,6 +73,29 @@ var spots: Array[Rect2i] = []
 ## switched to them: si -> [pages, charted, uncharted].
 var _si := 0
 var _stash := {}
+var _nat: Object = null
+var _nat_synced_counts := Vector2i(-1, -1)
+var _disk_cache := MapDiskCache.new()
+var _save_id := ""
+var _graphics_fp := ""
+var _disk_loaded_si := {}
+var _last_disk_flush := -1e9
+
+
+func _ensure_nat() -> bool:
+	if _nat == null:
+		if NativeLibrary.ensure() and ClassDB.class_exists(&"MapLayersNative"):
+			_nat = ClassDB.instantiate(&"MapLayersNative")
+	return _nat != null
+
+
+func _sync_nat_cache() -> void:
+	if not _ensure_nat():
+		return
+	var now_counts := Vector2i(_charted.size(), _uncharted.size())
+	if now_counts != _nat_synced_counts:
+		_nat.call("cache_sync_state", _charted, _uncharted)
+		_nat_synced_counts = now_counts
 
 
 func _init(ui_model) -> void:
@@ -86,8 +112,11 @@ func _on_surface() -> void:
 		return
 	if _si == 0:  # the first surface named (welcome): the pictures so far are its own
 		_si = si
+		_load_surface_from_disk(si)
 		return
+	_flush_surface_disk(_si, _pages, -1)
 	_stash[_si] = [_pages, _charted, _uncharted]
+	var had_stash := _stash.has(si)
 	var back: Array = _stash.get(si, [{}, {}, {}])
 	_stash.erase(si)
 	_pages = back[0]
@@ -100,13 +129,119 @@ func _on_surface() -> void:
 	_goal = Rect2i()
 	_goal_res = 0
 	_last_full = -1e9
+	_nat_synced_counts = Vector2i(-1, -1)
+	if not had_stash:
+		_load_surface_from_disk(si)
 	updated.emit()
+
+
+## Configures the persistent disk cache for `(sid, si)` and immediately loads saved pages, stamps,
+## and resource patches for `si` so the explored map renders on join.
+func configure_disk(sid: String, si: int, gf := "", base_dir := MapDiskCache.ROOT_DIR) -> void:
+	if _save_id != "" and (_save_id != sid or _graphics_fp != gf or base_dir != _disk_cache.base_dir):
+		flush_disk(true)
+	_save_id = sid
+	_graphics_fp = gf
+	_disk_loaded_si.clear()
+	_disk_cache.configure(sid, si, gf, base_dir)
+	if si > 0:
+		_si = si
+		_load_surface_from_disk(si)
+
+
+func flush_disk(synchronous := true, max_pages := -1) -> void:
+	if not _disk_cache.is_active():
+		return
+	var t0 := Time.get_ticks_usec()
+	if synchronous or not MapDiskCache.async_flush:
+		var lim := -1 if synchronous else max_pages
+		if _si > 0:
+			_flush_surface_disk(_si, _pages, lim)
+		if synchronous:
+			for other_si_v in _stash:
+				var other_si := int(other_si_v)
+				var entry: Array = _stash[other_si]
+				if not entry.is_empty():
+					_flush_surface_disk(other_si, entry[0], -1)
+	elif _si > 0:
+		_flush_surface_disk_async(_si, _pages, max_pages)
+	Probing.add("map_disk_flush", t0)
+
+
+func wait_disk_flush() -> void:
+	_disk_cache.wait_async()
+
+
+func _flush_surface_disk(si: int, pages: Dictionary, max_pages: int) -> void:
+	if not _disk_cache.is_active() or si <= 0:
+		return
+	var stamps: Dictionary = model.map_stamps.get(si, {})
+	var res_map: Dictionary = model.map_stamp_res.get(si, {})
+	var rc_map: Dictionary = model.map_resource_cells.get(si, {})
+	_disk_cache.flush_surface(si, pages, stamps, res_map, rc_map, max_pages)
+
+
+func _flush_surface_disk_async(si: int, pages: Dictionary, max_pages: int) -> void:
+	if not _disk_cache.is_active() or si <= 0:
+		return
+	var stamps: Dictionary = model.map_stamps.get(si, {})
+	var res_map: Dictionary = model.map_stamp_res.get(si, {})
+	var rc_map: Dictionary = model.map_resource_cells.get(si, {})
+	_disk_cache.flush_surface_async(si, pages, stamps, res_map, rc_map, max_pages)
+
+
+func _load_surface_from_disk(si: int) -> void:
+	if si <= 0 or not _disk_cache.is_active() or _disk_loaded_si.has(si):
+		return
+	_disk_loaded_si[si] = true
+	var loaded := _disk_cache.load_surface(si)
+	var disk_pages: Dictionary = loaded["pages"]
+	var disk_stamps: Dictionary = loaded["stamps"]
+	var disk_res: Dictionary = loaded["stamp_res"]
+	var disk_rc: Dictionary = loaded["res_cells"]
+	if disk_pages.is_empty() and disk_stamps.is_empty() and disk_rc.is_empty():
+		return
+	var side := PAGE * CHUNK_PX
+	for page_at_v in disk_pages:
+		var page_at: Vector2i = page_at_v
+		var pbytes: PackedByteArray = disk_pages[page_at]
+		if pbytes.size() == side * side * 4 and not _pages.has(page_at):
+			var img := Image.create_from_data(side, side, false, Image.FORMAT_RGBA8, pbytes)
+			_pages[page_at] = [img, null, pbytes]
+			_dirty[page_at] = true
+	if not disk_stamps.is_empty():
+		var stamps: Dictionary = model.map_stamps.get(si, {})
+		var res_map: Dictionary = model.map_stamp_res.get(si, {})
+		for chunk_v in disk_stamps:
+			var chunk: Vector2i = chunk_v
+			if not stamps.has(chunk):
+				stamps[chunk] = int(disk_stamps[chunk])
+				res_map[chunk] = int(disk_res.get(chunk, 2))
+			if not _charted.has(chunk):
+				_charted[chunk] = -1e6
+		model.map_stamps[si] = stamps
+		model.map_stamp_res[si] = res_map
+	if not disk_rc.is_empty():
+		var si_rc: Dictionary = model.map_resource_cells.get(si, {})
+		for chunk_v in disk_rc:
+			var chunk: Vector2i = chunk_v
+			if not si_rc.has(chunk):
+				si_rc[chunk] = (disk_rc[chunk] as Array).duplicate(true)
+		model.map_resource_cells[si] = si_rc
+		model.mark_resources_dirty(si)
+	_nat_synced_counts = Vector2i(-1, -1)
+	if not _dirty.is_empty():
+		flush()
+	else:
+		updated.emit()
 
 
 ## Forgets every chart and tag (the character moved to another surface, which has its own map);
 ## the views ask for the new surface's charts on their next want().
 func reset() -> void:
+	flush_disk(true)
 	_stash.clear()
+	_disk_loaded_si.clear()
 	_si = model.shown_surface()
 	_pages = {}
 	_dirty.clear()
@@ -119,9 +254,17 @@ func reset() -> void:
 	_last_full = -1e9
 	model.map_charts.clear()
 	model.map_stamps.clear()
+	model.map_stamp_res.clear()
 	model.map_overlays.clear()
 	model.map_tags.clear()
+	model.map_resource_cells.clear()
+	model.map_resource_patches.clear()
+	model._map_resources_dirty.clear()
+	_nat_synced_counts = Vector2i(-1, -1)
+	if _nat != null:
+		_nat.call("cache_reset")
 	model.tags_changed.emit()
+	model.map_resources_changed.emit()
 	updated.emit()
 
 
@@ -143,6 +286,7 @@ static func resolution_for(scale: float) -> int:
 ## The area a view shows, at the chart resolution it needs; call every frame. Charts are
 ## snapshots, so the same area is asked for again every `refresh` seconds.
 func want(chunks: Rect2i, res: int, refresh: float) -> void:
+	_disk_cache.poll_async()
 	var now := _now()
 	if chunks != _goal or res != _goal_res:
 		# The same view moved (the minimap following the character): only the chunks it hasn't had
@@ -155,6 +299,11 @@ func want(chunks: Rect2i, res: int, refresh: float) -> void:
 		_start_pass(now, moved)
 	elif _blocks.is_empty() and _idle(now) and now - _goal_started >= _goal_refresh * refresh_scale:
 		_start_pass(now)
+	if not _blocks.is_empty() or not _idle(_now()):
+		pass
+	if _disk_cache.has_dirty() and now - _last_disk_flush >= 2.0:
+		_last_disk_flush = now
+		flush_disk(false, 2)
 	if not _idle(now) or now - _last_send < MIN_GAP:
 		return
 	if not _pending.is_empty() and not _retried:
@@ -217,6 +366,9 @@ func _start_pass(now: float, moved := false) -> void:
 ## The part of a block worth asking for: chunks not known to be uncharted, and the uncharted ones
 ## within FRONTIER of charted ground. Empty when it is all known uncharted ground.
 func _trim(block: Rect2i) -> Rect2i:
+	if _ensure_nat():
+		_sync_nat_cache()
+		return _nat.call("trim_block", block, FRONTIER)
 	var wanted: Array = []
 	for y in range(block.position.y, block.end.y):
 		for x in range(block.position.x, block.end.x):
@@ -232,6 +384,9 @@ func _trim(block: Rect2i) -> Rect2i:
 ## passes): what a moved view lacks, a strip or two. Rows of the same span join into one rectangle,
 ## so a diagonal move asks for an L as two pieces, not the whole block.
 func _stale(block: Rect2i, since: float) -> Array:
+	if _ensure_nat():
+		_sync_nat_cache()
+		return _nat.call("stale_runs", block, since)
 	var out: Array = []
 	var run := Rect2i()
 	for y in range(block.position.y, block.end.y):
@@ -281,35 +436,74 @@ func _send(block: Rect2i, now: float, retry := false) -> void:
 func _on_chart(chunk: Vector2i) -> void:
 	if _pending.erase(chunk):
 		_last_arrival = _now()
-	if model.map_chart_same:
-		# The picture held is still the chunk's (`same`): only its overlay and pollution came.
+	if model.map_chart_same or model.map_chart_preserved:
+		# The picture held is still the chunk's (`same`) or already at a finer resolution: keep pixels.
 		if _charted.has(chunk):
-			_charted[chunk] = _now()
+			var now_t := _now()
+			_charted[chunk] = now_t
+			if _nat != null:
+				_nat.call("cache_set_charted", chunk, now_t)
+				_nat_synced_counts = Vector2i(_charted.size(), _uncharted.size())
 		updated.emit()
 		return
 	var image: Image = model.map_charts.get(chunk)
 	if image == null:
 		if not _charted.has(chunk):
 			_uncharted[chunk] = true
+			if _nat != null:
+				_nat.call("cache_set_uncharted", chunk)
+				_nat_synced_counts = Vector2i(_charted.size(), _uncharted.size())
 		return  # not charted (yet): stays black, or keeps what it had
+	if image.is_empty():
+		return
 	_uncharted.erase(chunk)
 	var page_at := Vector2i(floori(chunk.x / float(PAGE)), floori(chunk.y / float(PAGE)))
 	var page: Array = _page(page_at)
+	if _ensure_nat():
+		var src_fmt := image.get_format()
+		if src_fmt == Image.FORMAT_RGB8 or src_fmt == Image.FORMAT_RGBA8 or src_fmt == Image.FORMAT_L8 or src_fmt == Image.FORMAT_LA8:
+			if page.size() < 3:
+				var img0 := page[0] as Image
+				if img0.get_format() != Image.FORMAT_RGBA8:
+					img0.convert(Image.FORMAT_RGBA8)
+				page.append(img0.get_data())
+			var rel := chunk - page_at * PAGE
+			page[2] = _nat.call("blit_chart_to_page", page[2], PAGE * CHUNK_PX, image.get_data(),
+				image.get_width(), image.get_height(), src_fmt, rel.x, rel.y, CHUNK_PX)
+			_dirty[page_at] = true
+			_disk_cache.mark_page_dirty(_si, page_at)
+			_disk_cache.mark_meta_dirty(_si)
+			var t_ch := _now()
+			_charted[chunk] = t_ch
+			_nat.call("cache_set_charted", chunk, t_ch)
+			_nat_synced_counts = Vector2i(_charted.size(), _uncharted.size())
+			return
 	var src := image
-	if src.get_width() != CHUNK_PX or src.get_format() != Image.FORMAT_RGBA8:
+	if src.get_width() != CHUNK_PX or src.get_height() != CHUNK_PX or src.get_format() != Image.FORMAT_RGBA8:
 		src = image.duplicate()
 		src.convert(Image.FORMAT_RGBA8)
 		src.resize(CHUNK_PX, CHUNK_PX, Image.INTERPOLATE_NEAREST)
 	(page[0] as Image).blit_rect(src, Rect2i(0, 0, CHUNK_PX, CHUNK_PX), (chunk - page_at * PAGE) * CHUNK_PX)
+	page[2] = (page[0] as Image).get_data()
 	_dirty[page_at] = true
-	_charted[chunk] = _now()
+	_disk_cache.mark_page_dirty(_si, page_at)
+	_disk_cache.mark_meta_dirty(_si)
+	var t_now := _now()
+	_charted[chunk] = t_now
+	if _nat != null:
+		_nat.call("cache_set_charted", chunk, t_now)
+		_nat_synced_counts = Vector2i(_charted.size(), _uncharted.size())
 
 
 func _page(at: Vector2i) -> Array:
 	if not _pages.has(at):
-		var image := Image.create(PAGE * CHUNK_PX, PAGE * CHUNK_PX, false, Image.FORMAT_RGBA8)
+		var side := PAGE * CHUNK_PX
+		var image := Image.create(side, side, false, Image.FORMAT_RGBA8)
 		image.fill(Color(0, 0, 0, 0))
-		_pages[at] = [image, null]
+		var buf := PackedByteArray()
+		buf.resize(side * side * 4)
+		buf.fill(0)
+		_pages[at] = [image, null, buf]
 	return _pages[at]
 
 
@@ -326,10 +520,20 @@ func flush() -> void:
 	# read a page half-written, or empty: "p_image->is_empty()" in texture_2d_update).
 	for at in _dirty:
 		var page: Array = _pages[at]
+		var img: Image = null
+		if page.size() >= 3:
+			var side := PAGE * CHUNK_PX
+			var pbytes := page[2] as PackedByteArray
+			if pbytes.size() == side * side * 4:
+				img = Image.create_from_data(side, side, false, Image.FORMAT_RGBA8, pbytes)
+				page[0] = img
+		var upload: Image = (img.duplicate() if img != null else (page[0] as Image).duplicate()) as Image
+		if upload == null or upload.is_empty():
+			continue
 		if page[1] == null:
-			page[1] = ImageTexture.create_from_image((page[0] as Image).duplicate())
+			page[1] = ImageTexture.create_from_image(upload)
 		else:
-			(page[1] as ImageTexture).update((page[0] as Image).duplicate())
+			(page[1] as ImageTexture).update(upload)
 	_dirty.clear()
 	updated.emit()
 

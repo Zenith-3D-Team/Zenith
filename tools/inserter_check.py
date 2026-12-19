@@ -869,6 +869,127 @@ def format_handoff(h):
     return "\n".join(out)
 
 
+def read_counts(path):
+    """The client trace's drawn held counts: [(T, {unit: count})] a frame (the "c" key, --inserter-arms-trace since
+    fix/inserter-pick-one; a hand not listed holds nothing)."""
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                v = json.loads(line)
+            except ValueError:
+                continue
+            if "T" not in v or "c" not in v:
+                continue
+            c = v.get("c") or []
+            out.append((float(v["T"]), {int(c[i]): int(c[i + 1]) for i in range(0, len(c) - 1, 2)}))
+    return out
+
+
+def picks_analysis(meta, rows, counts):
+    """(--picks, fix/inserter-pick-one) Each fill of a hand at a belt in the game (its held count rising from 0 until
+    it falls) against the drawn count: the game's picks (each tick the count rose) and the drawn ones (each frame the
+    drawn count rose), matched in order within the fill. Per inserter kind: fills, game picks a fill, drawn steps a
+    fill, fills drawn all at once (2+ game picks, 1 drawn step), each pick's drawn tick minus the game's (the frame's
+    arms tick T where the drawn count first reached the pick's count, rounded down), and the drawn count's error per
+    tick (the game's count at T's tick against the count drawn)."""
+    ticks = sorted(rows)
+    if not ticks or not counts:
+        return {}
+    belt_units = {u for u, m in meta.items() if m.get("pt") in BELT_TYPES}
+    kinds = {u: meta.get(u, {}).get("n", "?") for u in belt_units}
+    fills = collections.defaultdict(list)  # unit -> [[(tick, count), ...] a fill]
+    game_at = collections.defaultdict(dict)  # unit -> tick -> count
+    for u in belt_units:
+        cur, was = None, 0
+        for t in ticks:
+            hh = rows[t].get(u)
+            if hh is None:
+                continue
+            c = hh[2]
+            game_at[u][t] = c
+            if c > was:
+                if cur is None:
+                    cur = []
+                    fills[u].append(cur)
+                cur.append((t, c))
+            elif c < was:
+                cur = None
+            was = c
+    drawn = collections.defaultdict(list)  # unit -> [(T, count)] a frame
+    for T, cc in counts:
+        for u in belt_units:
+            drawn[u].append((T, cc.get(u, 0)))
+    out = {}
+    t0, t1 = ticks[0], ticks[-1]
+    for u in belt_units:
+        k = kinds[u]
+        r = out.setdefault(k, {"fills": 0, "game_picks": 0, "drawn_steps": 0, "at_once": 0, "multi": 0, "lag": [],
+                               "count_err": [], "count_ok": 0, "count_n": 0})
+        d = [(T, c) for T, c in drawn[u] if t0 + 2 <= T <= t1 - 2]
+        if not d:
+            continue
+        for fill in fills[u]:
+            f0, f1 = fill[0][0], fill[-1][0]
+            if f0 < d[0][0] + 6 or f1 > d[-1][0] - 6:
+                continue
+            r["fills"] += 1
+            r["game_picks"] += len(fill)
+            if len(fill) >= 2:
+                r["multi"] += 1
+            # (the drawn count's rises from f0 - 20 till the drawn count falls after f1)
+            steps, was = [], None
+            for T, c in d:
+                if T < f0 - 20:
+                    continue
+                if was is not None and c < was and T > f1:
+                    break
+                if was is not None and c > was:
+                    steps.append((T, c))
+                was = c
+                if T > f1 + 60:
+                    break
+            r["drawn_steps"] += len(steps)
+            if len(fill) >= 2 and len(steps) == 1:
+                r["at_once"] += 1
+            for t, c in fill:
+                hit = next((T for T, dc in steps if dc >= c), None)
+                if hit is not None:
+                    r["lag"].append(math.floor(hit) - t)
+        g = game_at[u]
+        for T, c in d:
+            gc = g.get(int(math.floor(T)))
+            if gc is None:
+                continue
+            r["count_n"] += 1
+            if gc == c:
+                r["count_ok"] += 1
+            r["count_err"].append(abs(gc - c))
+    rep = {}
+    for k, r in sorted(out.items()):
+        lag = r["lag"]
+        rep[k] = {"fills": r["fills"], "game_picks_per_fill": round(r["game_picks"] / max(1, r["fills"]), 2),
+                  "drawn_steps_per_fill": round(r["drawn_steps"] / max(1, r["fills"]), 2),
+                  "multi_pick_fills": r["multi"], "drawn_at_once": r["at_once"],
+                  "pick_lag_median": statistics.median(lag) if lag else None,
+                  "pick_lag_within_1": round(100.0 * sum(1 for x in lag if abs(x) <= 1) / len(lag), 1) if lag else None,
+                  "picks_matched": len(lag),
+                  "count_same_pct": round(100.0 * r["count_ok"] / max(1, r["count_n"]), 1),
+                  "count_err_mean": round(statistics.mean(r["count_err"]), 2) if r["count_err"] else None}
+    return rep
+
+
+def format_picks(rep):
+    lines = ["Picks (--picks): game fills of hands at belts against the drawn held count",
+             "  %-16s %6s %8s %8s %7s %8s %8s %8s %8s %8s" % ("kind", "fills", "picks/f", "steps/f", "multi", "at once",
+                                                            "lag p50", "lag<=1%", "count=%", "cnt err")]
+    for k, r in rep.items():
+        lines.append("  %-16s %6d %8s %8s %7d %8d %8s %8s %8s %8s" % (
+            k, r["fills"], r["game_picks_per_fill"], r["drawn_steps_per_fill"], r["multi_pick_fills"], r["drawn_at_once"],
+            r["pick_lag_median"], r["pick_lag_within_1"], r["count_same_pct"], r["count_err_mean"]))
+    return "\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bridge", required=True)
@@ -878,7 +999,17 @@ def main():
     ap.add_argument("--json", default="")
     ap.add_argument("--lag-range", type=int, default=60)
     ap.add_argument("--draw", default="", help="the run's --belt-draw-dump (draw.bin; its .apply.jsonl beside it): section 7")
+    ap.add_argument("--picks", action="store_true", help="only the picks section (hands filling at belts, drawn count "
+                    "against the game's per tick: fix/inserter-pick-one)")
     a = ap.parse_args()
+    if a.picks:
+        meta, rows, end = read_bridge(a.bridge)
+        rep = picks_analysis(meta, rows, read_counts(a.client))
+        print(format_picks(rep))
+        if a.json:
+            with open(a.json, "w", encoding="utf-8") as f:
+                json.dump({"picks": rep}, f, indent=1)
+        return 0
     events = []
     meta, rows, end = read_bridge(a.bridge, events)
     meets = []

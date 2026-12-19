@@ -11,6 +11,8 @@ render_mode unshaded, blend_premul_alpha, depth_draw_never, depth_test_disabled,
 #include "res://shaders/cloud_shadow_sample.gdshaderinc"
 
 uniform sampler2D depth_texture : hint_depth_texture, filter_nearest;
+uniform sampler2D half_depth_tex : filter_nearest, repeat_disable;
+uniform bool use_half_depth = false;
 uniform float strength = 0.5;
 uniform float smog_strength = 0.5;
 uniform vec3 sun_dir = vec3(0.0, 0.7, -0.7);
@@ -34,6 +36,10 @@ vec3 view_point(vec2 uv, float depth, mat4 inv_projection) {
 	return p.xyz / p.w;
 }
 
+float sample_scene_depth(vec2 uv) {
+	return use_half_depth ? textureLod(half_depth_tex, uv, 0.0).r : textureLod(depth_texture, uv, 0.0).r;
+}
+
 float hg(float cos_theta, float g) {
 	float gg = g * g;
 	return (1.0 - gg) / (4.0 * 3.14159265 * pow(max(1.0 + gg - 2.0 * g * cos_theta, 0.01), 1.5));
@@ -51,7 +57,7 @@ void fragment() {
 	vec3 near_v = view_point(SCREEN_UV, 1.0, INV_PROJECTION_MATRIX);
 	vec3 dir = normalize(mat3(INV_VIEW_MATRIX) * (view_point(SCREEN_UV, 0.5, INV_PROJECTION_MATRIX) - near_v));
 	vec3 origin = (INV_VIEW_MATRIX * vec4(near_v, 1.0)).xyz;
-	float depth = texture(depth_texture, SCREEN_UV).r;
+	float depth = sample_scene_depth(SCREEN_UV);
 	float scene_dist = far;
 	if (depth > 0.0) {
 		vec3 hit = (INV_VIEW_MATRIX * vec4(view_point(SCREEN_UV, depth, INV_PROJECTION_MATRIX), 1.0)).xyz;
@@ -155,7 +161,7 @@ void fragment() {
 					if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
 						break;
 					}
-					float open_sky = step(textureLod(depth_texture, suv, 0.0).r, 0.0);
+					float open_sky = step(sample_scene_depth(suv), 0.0);
 					if (open_sky > 0.5 && cloud_mode > 0.5) {
 						vec3 sdir = normalize(mix(dir, sky_sd, clamp(fk * frac_scale, 0.0, 1.0)));
 						open_sky *= clamp(1.0 - sky_cloud_at(origin, sdir) * 0.92, 0.08, 1.0);

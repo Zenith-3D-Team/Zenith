@@ -17,6 +17,9 @@ const PediaCache := preload("res://scripts/ui/factorio/pedia_cache.gd")
 const RecipeAhead := preload("res://scripts/ui/factorio/recipe_ahead.gd")
 # Loaded once the autoloads (Bridge) exist: preloads would compile before them.
 var UiModel: Script
+var EntityInfo: Script
+var WorldMirror: Script
+var ProtoDB: Script
 
 var _passes := 0
 var _fails := 0
@@ -25,6 +28,9 @@ const CHEST := {"stack": 50, "weight": 20000, "entity": {"type": "logistic-conta
 	"res": [["fire", 0, 90], ["impact", 0, 60]], "inv": 48, "size": [1, 1]}}
 const TURRET := {"stack": 10, "entity": {"type": "ammo-turret", "hp": 400, "hres": 1, "res": [["physical", 0, 10]], "size": [2, 2]}}
 const WALL_OLD := {"stack": 100, "entity": {"type": "wall", "hp": 350, "res": [["physical", 3, 20]], "size": [1, 1]}}
+const ASSEMBLER := {"stack": 50, "entity": {"type": "assembling-machine", "hp": 300,
+	"res": [["fire", 0, 70]], "etype": "electric", "energy": 75000, "drain": 2500,
+	"poll": {"pollution": 4.0}, "craft": 0.5, "size": [3, 3]}}
 
 
 func check(ok: bool, what: String) -> void:
@@ -38,6 +44,9 @@ func check(ok: bool, what: String) -> void:
 func _initialize() -> void:
 	TestEnv.isolate("recipe_tooltip_test")
 	UiModel = load("res://scripts/ui/factorio/ui_model.gd")
+	EntityInfo = load("res://scripts/ui/factorio/entity_info.gd")
+	WorldMirror = load("res://scripts/world/world.gd")
+	ProtoDB = load("res://scripts/world/protos.gd")
 	var give_up := func() -> void:
 		print("FAIL: timed out (a script error in _run?)")
 		quit(1)
@@ -50,6 +59,25 @@ func _texts(lines: Array) -> String:
 	for l in lines:
 		out.append(str(l[0]))
 	return "|".join(PackedStringArray(out))
+
+
+func _panel_text(panel: Node) -> String:
+	var rows: Array[String] = []
+	for row in (panel.get("_lines") as Node).get_children():
+		var parts: Array[String] = []
+		var stack: Array = [row]
+		while not stack.is_empty():
+			var n: Node = stack.pop_front()
+			if n is Label:
+				parts.append((n as Label).text)
+			elif n is RichTextLabel:
+				parts.append((n as RichTextLabel).get_parsed_text())
+			var kids := n.get_children()
+			kids.reverse()
+			for c in kids:
+				stack.push_front(c)
+		rows.append("".join(PackedStringArray(parts)))
+	return "|".join(PackedStringArray(rows))
 
 
 func _model(fp: String) -> Object:
@@ -128,6 +156,80 @@ func _run() -> void:
 	Info.tooltip_full = true
 	check(_texts(Info.item_lines(CHEST, true)).contains("Fire"), "--recipe-tooltip=full: the chest's as before")
 	Info.tooltip_full = false
+	var asm_tip := _texts(Info.item_lines(ASSEMBLER, true))
+	check(asm_tip.contains("Pollution: 4/m") and not asm_tip.contains("Health") and not asm_tip.contains("Fire"),
+		"Q7: assembler tooltip shows pollution and hides health/resistances: %s" % asm_tip)
+
+	# --- 3. Q7: entity info panel hides health/resistances on undamaged non-combat buildings, shows pollution ---
+	var world: Node = WorldMirror.new()
+	root.add_child(world)
+	world.protos = ProtoDB.new()
+	world.protos.add_entities([
+		[1, "assembling-machine-1", "assembling-machine", -1.4, -1.4, 1.4, 1.4, 160, 160, 160, 3, 3],
+		[2, "gun-turret", "ammo-turret", -0.9, -0.9, 0.9, 0.9, 180, 80, 80, 2, 2],
+	])
+	var combat_script := GDScript.new()
+	combat_script.source_code = "extends Node\nvar _health := {}\n"
+	combat_script.reload()
+	var combat_node: Node = combat_script.new()
+	var player_script := GDScript.new()
+	player_script.source_code = "extends Node\nvar world\nvar combat\n"
+	player_script.reload()
+	var player_node: Node = player_script.new()
+	player_node.world = world
+	player_node.combat = combat_node
+	player_node.add_child(combat_node)
+	root.add_child(player_node)
+	var em: Object = UiModel.new()
+	em.handle({"t": "pedia", "kind": "entity", "name": "assembling-machine-1", "found": 1, "d": ASSEMBLER["entity"]})
+	em.handle({"t": "pedia", "kind": "entity", "name": "gun-turret", "found": 1, "d": TURRET["entity"]})
+	var r_asm = WorldMirror.Rec.new()
+	r_asm.key = 101
+	r_asm.unit = 101
+	r_asm.proto_id = 1
+	r_asm.fixed = Vector2i(256, 0)
+	r_asm.extra = {}
+	world.entities[101] = r_asm
+	world.working[101] = 1
+	var r_turret = WorldMirror.Rec.new()
+	r_turret.key = 102
+	r_turret.unit = 102
+	r_turret.proto_id = 2
+	r_turret.fixed = Vector2i(512, 0)
+	r_turret.extra = {}
+	world.entities[102] = r_turret
+	var panel: Node = EntityInfo.new()
+	panel.model = em
+	panel.player = player_node
+	root.add_child(panel)
+	await process_frame
+	var full_was: bool = EntityInfo.full_tooltip
+	EntityInfo.full_tooltip = false
+	panel.show_entity(r_asm)
+	var asm_panel := _panel_text(panel)
+	check(asm_panel.contains("Pollution: 4/m") and not asm_panel.contains("Health:") and not asm_panel.contains("Fire:"),
+		"Q7: undamaged assembler entity panel shows pollution, hides health/resistances: %s" % asm_panel)
+	combat_node._health[101] = 0.5
+	panel.show_entity(r_asm)
+	var asm_dmg := _panel_text(panel)
+	check(asm_dmg.contains("Health: 150/300") and not asm_dmg.contains("Fire:"),
+		"Q7: damaged assembler entity panel shows current/max health, still hides resistances: %s" % asm_dmg)
+	combat_node._health.erase(101)
+	panel.show_entity(r_turret)
+	var turret_panel := _panel_text(panel)
+	check(turret_panel.contains("Health: 400/400") and turret_panel.contains("Physical:"),
+		"Q7: turret entity panel lists health and resistances: %s" % turret_panel)
+	EntityInfo.full_tooltip = true
+	panel.show_entity(r_asm)
+	var asm_full := _panel_text(panel)
+	check(asm_full.contains("Health: 300/300") and asm_full.contains("Fire:"),
+		"Q7: --entity-tooltip=full restores health and resistances on non-combat buildings: %s" % asm_full)
+	EntityInfo.full_tooltip = full_was
+	panel.queue_free()
+	player_node.queue_free()
+	world.queue_free()
+	await process_frame
+	check(PediaCache.VERSION >= 3, "Q7: PediaCache.VERSION bumped to invalidate caches without energy-source pollution (%d)" % PediaCache.VERSION)
 
 	print("RECIPE TOOLTIP passes: %d" % _passes)
 	print("RECIPE TOOLTIP FAILS: %d" % _fails)

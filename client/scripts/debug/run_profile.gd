@@ -9,6 +9,8 @@ extends RefCounted
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const AddonLoader := preload("res://scripts/addons/addon_loader.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
+const Looks := preload("res://scripts/world/looks.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## The last describe()'s result ({} before main.gd made one).
 static var last := {}
@@ -36,8 +38,26 @@ static func describe(host: Node) -> Dictionary:
 				not_started.append({"id": str(m["id"]), "version": str(m.get("version", "")), "error": str(m.get("problem", ""))})
 	var chosen: Variant = Settings.get_value("model_packs", "choices")
 	last = {"packs": packs, "addons": running, "addons_not_started": not_started,
-		"look": str(Settings.get_value("graphics", "look")), "model_choices": (chosen as Dictionary).size() if chosen is Dictionary else 0}
+		"look": _drawn_look(), "look_saved": str(Settings.get_value("graphics", "look")), "model_choices": (chosen as Dictionary).size() if chosen is Dictionary else 0}
 	return last
+
+
+## The look drawn now (Looks.active), not the saved setting: --look= and add-ons can make them differ.
+static func _drawn_look() -> String:
+	if Looks.active != null and str(Looks.active.current) != "":
+		return str(Looks.active.current)
+	return look_to_draw(Switches.args(), str(Settings.get_value("graphics", "look")))
+
+
+## What Looks will draw before it exists (the profile line is printed ahead of the world): a non-empty
+## `--look=` wins over the saved setting, and an id no look has falls back to factorio (Looks.use).
+static func look_to_draw(args: PackedStringArray, saved: String) -> String:
+	var id := saved
+	for a: String in args:
+		if a.begins_with("--look=") and a.get_slice("=", 1) != "":
+			id = a.get_slice("=", 1)
+	Looks.choices()
+	return id if Looks.looks.has(id) else "factorio"
 
 
 static func line(d: Dictionary) -> String:
@@ -56,5 +76,8 @@ static func line(d: Dictionary) -> String:
 		for a: Dictionary in failed:
 			bits.append("%s (%s)" % [a["id"], a["error"]])
 		text += "; NOT STARTED: " + ", ".join(bits)
-	text += "; look: %s; model choices: %d" % [d.get("look", ""), int(d.get("model_choices", 0))]
+	var look := str(d.get("look", ""))
+	if str(d.get("look_saved", look)) != look:
+		look += " (saved: %s)" % d.get("look_saved", "")
+	text += "; look: %s; model choices: %d" % [look, int(d.get("model_choices", 0))]
 	return text

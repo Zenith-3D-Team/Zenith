@@ -7,6 +7,7 @@ extends SceneTree
 const ShaderWarmup := preload("res://scripts/world/shader_warmup.gd")
 const RenderWarm := preload("res://scripts/world/render_warm.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
+const Switches := preload("res://scripts/switches.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 
 var _fails := 0
@@ -47,6 +48,7 @@ func _run() -> void:
 	await _test_warm_ahead(holder)
 	await _test_warm_ahead_stop(holder)
 	await _test_warm_ahead_throttle(holder)
+	_test_process_ahead_heavy_pacing(holder)
 	await _test_shader_warmup_legacy(holder)
 	await _test_render_warm(holder)
 
@@ -586,8 +588,38 @@ func _test_shader_warmup_legacy(holder: Node3D) -> void:
 	_check(ShaderWarmup.start(holder) == null, "ShaderWarmup.start() returns null when warmed_msec >= 0")
 
 
+func _test_process_ahead_heavy_pacing(holder: Node3D) -> void:
+	var w := ShaderWarmup.new()
+	w._staged = true
+	w._ahead = true
+	w.warm_phase = "show"
+	w._safe_mode = false
+	w.background_throttle = false
+	w._budget_ms = 100
+	holder.add_child(w)
+	for i in 3:
+		var n := Node3D.new()
+		n.visible = false
+		w.add_child(n)
+		w._hidden.append(ShaderWarmup._ActiveBatch.new(n, "heavy-%d" % i, 10.0, true, 3))
+	w._process_ahead()
+	_check(w.shown_count == 1 and w._active_batches.size() == 1 and w._hidden.size() == 2,
+		"_process_ahead heavy pacing: reveals at most 1 is_heavy batch per step (shown=%d active=%d hidden=%d)" % [
+			w.shown_count, w._active_batches.size(), w._hidden.size()])
+	w._process_ahead()
+	_check(w.shown_count == 1 and w._active_batches.size() == 1 and w._hidden.size() == 2,
+		"_process_ahead heavy pacing: holds next is_heavy while active heavy batch is still warming")
+	w._process_ahead()
+	w._process_ahead()
+	_check(w.shown_count == 2 and w._hidden.size() == 1,
+		"_process_ahead heavy pacing: reveals next is_heavy one-at-a-time once previous completes (shown=%d)" % w.shown_count)
+	w.free()
+
+
 func _test_render_warm(holder: Node3D) -> void:
+	var render_finished_was := RenderWarm.finished
 	RenderWarm.done = false
+	RenderWarm.finished = false
 	_check(RenderWarm.WARM_FRAMES == 4, "RenderWarm.WARM_FRAMES remains 4")
 	_check(RenderWarm.begin_staged(holder) == null, "RenderWarm.begin_staged() returns null cleanly in headless mode")
 	_check(not RenderWarm.done, "RenderWarm.done stays false when begin_staged() skips headless")
@@ -595,30 +627,66 @@ func _test_render_warm(holder: Node3D) -> void:
 	RenderWarm.done = true
 	_check(RenderWarm.begin_staged(holder) == null, "RenderWarm.begin_staged() returns null when RenderWarm.done is true")
 	RenderWarm.done = false
-	var rw := RenderWarm.new()
-	_check(rw.total_count == 3 and rw.done_count == 0
-		and rw.current_label == "" and not rw.is_done(),
-		"RenderWarm exposes staged progress defaults cleanly")
-	rw._staged = true
-	holder.add_child(rw)
-	_check(rw._vp != null and is_instance_valid(rw._vp), "RenderWarm staged creates SubViewport in _ready()")
+
+	# 1. Legacy single-step Phase 3 under --render-warm-split=off.
+	Switches.set_test_args(PackedStringArray(["--render-warm-split=off"]))
+	_check(not RenderWarm.split_on(), "--render-warm-split=off disables split Phase 3")
+	var rw_off := RenderWarm.new()
+	_check(rw_off.total_count == (4 if RenderWarm.item_warm_on() else 3) and rw_off.done_count == 0
+		and rw_off.current_label == "" and not rw_off.is_done(),
+		"RenderWarm exposes staged progress defaults cleanly (--render-warm-split=off)")
+	rw_off._staged = true
+	holder.add_child(rw_off)
+	_check(rw_off._vp != null and is_instance_valid(rw_off._vp), "RenderWarm staged creates SubViewport in _ready()")
 
 	await process_frame
-	_check(rw.done_count == 1 and rw.current_label == "Post-processing effects" and not rw.is_done(),
+	_check(rw_off.done_count == 1 and rw_off.current_label == "Post-processing effects" and not rw_off.is_done(),
 		"RenderWarm staged phase 0 sets up post-processing effects")
 	await process_frame
-	_check(rw.done_count == 2 and rw.current_label == "Hover & fluid overlays" and not rw.is_done(),
+	_check(rw_off.done_count == 2 and rw_off.current_label == "Hover & fluid overlays" and not rw_off.is_done(),
 		"RenderWarm staged phase 1 sets up hover & fluid overlays")
 	await process_frame
-	_check(rw.done_count == 3 and rw.current_label == "Alt-mode GPU icons" and not rw.is_done() and not RenderWarm.done,
+	_check(rw_off.done_count == 3 and rw_off.current_label == "Alt-mode GPU icons" and not rw_off.is_done() and not RenderWarm.done,
 		"RenderWarm staged phase 2 sets up Alt-mode GPU icons before hold frames")
+
+	await process_frame
+	_check(rw_off.done_count == 4 and rw_off.current_label == "Item & character pipelines" and not rw_off.is_done(),
+		"RenderWarm staged phase 3 sets up the item and character formats (single-step)")
 
 	for i in RenderWarm.WARM_FRAMES - 1:
 		await process_frame
-		_check(not rw.is_done() and not RenderWarm.done,
+		_check(not rw_off.is_done() and not RenderWarm.done,
 			"RenderWarm staged holds during frame %d of %d" % [i + 1, RenderWarm.WARM_FRAMES])
 	await process_frame
-	_check(rw.is_done() and RenderWarm.done and rw._vp == null,
+	_check(rw_off.is_done() and RenderWarm.done and rw_off._vp == null,
 		"RenderWarm staged marks done and frees SubViewport after WARM_FRAMES")
+	rw_off.queue_free()
+	await process_frame
+
+	# 2. Default split Phase 3 (3a/3b/3c+): --render-warm-split defaults true and splits entity warmups cleanly.
+	Switches.set_test_args(PackedStringArray())
+	RenderWarm.done = false
+	RenderWarm.finished = false
+	_check(RenderWarm.split_on(), "--render-warm-split defaults to true")
+	var rw := RenderWarm.new()
+	var want_total: int = (3 + 2 + RenderWarm._entity_chunks()) if RenderWarm.item_warm_on() else 3
+	_check(rw.total_count == want_total, "RenderWarm split total_count == %d (got %d)" % [want_total, rw.total_count])
+	rw._staged = true
+	holder.add_child(rw)
+	var labels: Array[String] = []
+	var max_split_frames := 0
+	while not rw.is_done() and max_split_frames < 64:
+		await process_frame
+		max_split_frames += 1
+		if rw.current_label != "" and (labels.is_empty() or labels[-1] != rw.current_label):
+			labels.append(rw.current_label)
+	_check(rw.is_done() and RenderWarm.done and rw._vp == null,
+		"RenderWarm split mode finishes and frees SubViewport (frames=%d)" % max_split_frames)
+	if RenderWarm.item_warm_on():
+		_check(labels.has("Item & character pipelines") and labels.has("Shadow-only pipelines")
+			and labels.has("Entity pipelines (1/3)") and labels.has("Entity pipelines (3/3)"),
+			"RenderWarm split mode steps Phase 3 -> Shadow -> Entity chunks cleanly (%s)" % [labels])
 	rw.queue_free()
 	await process_frame
+	Switches.reset_cache()
+	RenderWarm.finished = render_finished_was

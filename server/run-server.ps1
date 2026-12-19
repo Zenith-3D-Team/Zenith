@@ -15,6 +15,8 @@ param(
   [long]$Seed = 0,
   # Keep a copy of the bridge found in data\mods (one put there on purpose) instead of moving it aside.
   [switch]$KeepModCopy,
+  # On a hybrid CPU (big and small cores), Factorio on the big cores (core_split.ps1); Off: wherever Windows puts it.
+  [ValidateSet("Auto", "Off")] [string]$CoreSplit = "Auto",
   # Link the mod into data\mods and stop (tests: no Factorio needed).
   [switch]$LinkOnly
 )
@@ -105,6 +107,16 @@ if (-not (Test-Path $Save)) {
   if (-not (Test-Path $Save)) { Write-Error "Map creation failed; see $data\factorio-current.log" }
 }
 
+# Factorio inherits this script's CPUs: on a hybrid CPU the big cores, so its main thread isn't put on a small one
+# beside Zenith's load (core_split.ps1). Zenith is started on its own and keeps every core.
+if ($CoreSplit -ne "Off") {
+  . (Join-Path $here "core_split.ps1")
+  $split = Set-ZenithCoreSplit -ProcessId $PID -Mode $CoreSplit
+  Write-Host "[core-split] $split (-CoreSplit Off: as before)"
+  if ($split -like "error*") {
+    Write-Warning "Couldn't put Factorio on the big cores, so it runs on every core as before ($split)."
+  }
+}
 Write-Host "Starting headless Factorio ($Factorio): 3D client UDP on 127.0.0.1:$UdpPort, game port $GamePort, RCON $RconPort"
 & $Factorio @common `
   --start-server $Save `

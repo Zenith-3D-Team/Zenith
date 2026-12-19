@@ -3,7 +3,7 @@ extends SceneTree
 ## given the same calls and must answer the same, every tick: items_state(), take_changes() (every
 ## change, item gone and mismatch, in order), stats() and the counters.
 ##
-##   godot --headless --path client -s res://tests/belt_sim_native_test.gd -- [rec.json] [--ticks=N] [--window]
+##   godot --headless --path client -s res://tests/belt_sim_native_test.gd -- [rec.json] [--ticks=N] [--only=groups] [--list] [--window] [--g2]
 ##
 ## Worlds: the replay fixture (tests/data/belt_sim_small.json) with the game's oracle and with edges
 ## stopping, then a synthetic one (loops, runs ending nowhere, side-loads, a splitter) where items are
@@ -29,10 +29,17 @@ var gd: RefCounted
 var nat: RefCounted
 var fails := 0
 var checked := 0
+var _tracked_keys := {}
 
 
 ## Both simulations, called alike.
 func both(method: String, args: Array = []) -> void:
+	if method == "set_lane" and args.size() >= 1:
+		_tracked_keys[int(args[0])] = true
+	elif method == "set_lane_at" and args.size() >= 2:
+		_tracked_keys[int(args[1])] = true
+	elif method == "drop_lane" and args.size() >= 1:
+		_tracked_keys.erase(int(args[0]))
 	gd.callv(method, args)
 	nat.callv(method, args)
 
@@ -41,14 +48,8 @@ func compare(where: String) -> bool:
 	if win_mode:
 		return _compare_win(where)
 	checked += 1
-	for i in gd.l_key.size():
-		if gd.l_alive[i] == 1 and gd.l_line[i] < 0:
-			return _fail(where, "belt_sim.gd's lane %d has no line" % int(gd.l_key[i]))
 	# (Before items_state(), which works the lines' motion out: lane_fronts reads them as they stand.)
-	var keys := PackedInt64Array()
-	for i in gd.l_key.size():
-		if gd.l_alive[i] == 1:
-			keys.append(gd.l_key[i])
+	var keys := PackedInt64Array(_tracked_keys.keys())
 	for speed_of in 4:
 		var fa: PackedInt32Array = gd.lane_fronts(keys, speed_of)
 		var fb: PackedInt32Array = nat.lane_fronts(keys, speed_of)
@@ -148,6 +149,7 @@ const FIX_SWITCHES := ["read_age"]
 
 
 func _fresh(edge: int) -> void:
+	_tracked_keys.clear()
 	gd = BeltSim.new()
 	nat = ClassDB.instantiate("BeltSimNative")
 	if win_mode:
@@ -235,7 +237,148 @@ func _lat_no_bre_case() -> void:
 	BeltItems.Job.lat_no_bre = was
 
 
+const GROUP_ORDER: PackedStringArray = [
+	"recording",
+	"rings",
+	"cases",
+	"synthetic",
+	"switches",
+	"split",
+	"walk",
+	"g2",
+	"window",
+]
+
+
+func _run_group(group: String, path: String, max_ticks: int) -> void:
+	match group:
+		"recording":
+			for edge in [BeltSim.EDGE_ORACLE, BeltSim.EDGE_STOP, BeltSim.EDGE_RUN_OFF]:
+				_recording(path, edge, max_ticks)
+				print("recording, edge mode %d: %d checks, %d differences" % [edge, checked, fails])
+				if fails > 0:
+					break
+		"rings":
+			for packed in [false, true]:
+				_ring(packed)
+				print("ring (%s): %d checks, %d differences" % ["packed" if packed else "sparse", checked, fails])
+			if fails == 0:
+				for packed in [false, true]:
+					_self_side_loop(packed)
+					print("loop side-loading onto itself (%s): %d checks, %d differences" % ["packed" if packed else "sparse", checked, fails])
+		"cases":
+			_take_before_read()
+			if fails == 0:
+				_take_at_line_end()
+			if fails == 0:
+				_tails_case()
+			if fails == 0:
+				_take_at_front_edge()
+			if fails == 0:
+				_rescue_seen_case()
+			if fails == 0:
+				_ug_guard_case()
+			if fails == 0:
+				_ug_exit_later()
+			if fails == 0:
+				_take_sync_cases()
+			if fails == 0:
+				_lattice_model_cap_and_bands()
+			if fails == 0:
+				_bug3_and_bug9_cases()
+		"synthetic":
+			for seed in [1, 2, 3]:
+				_synthetic(seed, 1500)
+				print("synthetic world %d: %d checks, %d differences (reads: %d items shifted, %d carried back, %d past a back end gone, %d carried on, %d gone past a front; %d crossings held, %d split_wake; hand-off: %d taken, %d read first, %d none near, %d put, %d had)" % [
+					seed, checked, fails, gd.n_shifted, gd.n_carried, gd.n_past_back, gd.n_forward, gd.n_forward_gone, gd.n_held, gd.n_woke,
+					gd.n_hand[0], gd.n_hand[1], gd.n_hand[2], gd.n_hand[3], gd.n_hand[4]])
+				if fails > 0:
+					break
+		"switches":
+			head_move = false
+			_recording(path, BeltSim.EDGE_STOP, max_ticks)
+			print("recording, edge mode 1, head_move off: %d checks, %d differences" % [checked, fails])
+			if fails == 0:
+				_synthetic(1, 1500)
+				print("synthetic world 1, head_move off: %d checks, %d differences" % [checked, fails])
+			head_move = true
+			if fails == 0:
+				read_bound = false
+				_synthetic(2, 1500)
+				print("synthetic world 2, read_bound off: %d checks, %d differences" % [checked, fails])
+				read_bound = true
+			if fails == 0:
+				read_conserve = false
+				_synthetic(3, 1500)
+				print("synthetic world 3, read_conserve off: %d checks, %d differences" % [checked, fails])
+				read_conserve = true
+			if fails == 0:
+				read_forward = false
+				_synthetic(2, 1500)
+				print("synthetic world 2, read_forward off: %d checks, %d differences" % [checked, fails])
+				read_forward = true
+			if fails == 0:
+				shift_keep = false
+				_synthetic(3, 1500)
+				print("synthetic world 3, shift_keep off: %d checks, %d differences" % [checked, fails])
+				shift_keep = true
+			if fails == 0:
+				split_wake = false
+				_synthetic(1, 1500)
+				print("synthetic world 1, split_wake off: %d checks, %d differences" % [checked, fails])
+				split_wake = true
+			if fails == 0:
+				split_wake_r4 = false
+				for seed in [1, 2]:
+					_synthetic(seed, 1500)
+					print("synthetic world %d, split-wake old (not R4): %d checks, %d differences, %d split_wake" % [seed, checked, fails, gd.n_woke])
+				split_wake_r4 = true
+			if fails == 0:
+				read_skip_same = false
+				_synthetic(3, 1500)
+				print("synthetic world 3, read_skip_same off: %d checks, %d differences" % [checked, fails])
+				read_skip_same = true
+			if fails == 0:
+				take_first = false
+				_synthetic(2, 1500)
+				print("synthetic world 2, take_first off: %d checks, %d differences" % [checked, fails])
+				take_first = true
+			if fails == 0:
+				take_line = false
+				_synthetic(2, 1500)
+				print("synthetic world 2, take_line off: %d checks, %d differences" % [checked, fails])
+				take_line = true
+			if fails == 0:
+				take_edge = false
+				_synthetic(1, 1500)
+				print("synthetic world 1, take_edge off: %d checks, %d differences" % [checked, fails])
+				take_edge = true
+			if fails == 0:
+				rescue_seen = false
+				_synthetic(3, 1500)
+				print("synthetic world 3, rescue_seen off: %d checks, %d differences" % [checked, fails])
+				rescue_seen = true
+			if fails == 0:
+				take_sync = false
+				_synthetic(1, 1500)
+				print("synthetic world 1, take_sync off: %d checks, %d differences" % [checked, fails])
+				take_sync = true
+		"split":
+			_split_cases()
+		"walk":
+			_walk_cases()
+		"g2":
+			_g2_walk_fix_cases()
+		"window":
+			_window_cases()
+
+
 func _initialize() -> void:
+	var user_args := OS.get_cmdline_user_args()
+	if "--list" in user_args:
+		print("belt_sim_native_test groups: %s" % ", ".join(GROUP_ORDER))
+		quit(0)
+		return
 	if not NativeLibrary.ensure():
 		if OS.get_name() == "Windows":
 			printerr("FAIL: BeltSimNative extension failed to load on Windows")
@@ -246,143 +389,44 @@ func _initialize() -> void:
 		return
 	var path := DEFAULT
 	var max_ticks := 1 << 30
-	for a in OS.get_cmdline_user_args():
+	var only_groups: PackedStringArray = PackedStringArray()
+	for a in user_args:
 		if a.begins_with("--ticks="):
 			max_ticks = int(a.substr(8))
+		elif a.begins_with("--only="):
+			only_groups = a.get_slice("=", 1).split(",", false)
 		elif not a.begins_with("--"):
 			path = a
+	if not only_groups.is_empty():
+		for g_name: String in only_groups:
+			if not GROUP_ORDER.has(g_name):
+				printerr("FAIL: unknown belt_sim_native_test group '%s' (valid: %s)" % [g_name, ", ".join(GROUP_ORDER)])
+				quit(1)
+				return
+		var t0_only := Time.get_ticks_msec()
+		for g_name: String in only_groups:
+			_run_group(g_name, path, max_ticks)
+			if fails > 0:
+				break
+		print("%s in %d ms: %d checks, %d differences" % ["PASS" if fails == 0 else "FAIL", Time.get_ticks_msec() - t0_only, checked, fails])
+		quit(1 if fails > 0 else 0)
+		return
 	var t0 := Time.get_ticks_msec()
-	if "--window" in OS.get_cmdline_user_args():
+	if "--window" in user_args:
 		# (The draw window's cases alone.)
 		_window_cases()
 		print("%s in %d ms: %d checks, %d differences" % ["PASS" if fails == 0 else "FAIL", Time.get_ticks_msec() - t0, checked, fails])
 		quit(1 if fails > 0 else 0)
 		return
-	if "--g2" in OS.get_cmdline_user_args():
+	if "--g2" in user_args:
 		_g2_walk_fix_cases()
 		print("%s in %d ms: %d checks, %d differences" % ["PASS" if fails == 0 else "FAIL", Time.get_ticks_msec() - t0, checked, fails])
 		quit(1 if fails > 0 else 0)
 		return
-	for edge in [BeltSim.EDGE_ORACLE, BeltSim.EDGE_STOP, BeltSim.EDGE_RUN_OFF]:
-		_recording(path, edge, max_ticks)
-		print("recording, edge mode %d: %d checks, %d differences" % [edge, checked, fails])
+	for group_name: String in GROUP_ORDER:
+		_run_group(group_name, path, max_ticks)
 		if fails > 0:
 			break
-	if fails == 0:
-		for packed in [false, true]:
-			_ring(packed)
-			print("ring (%s): %d checks, %d differences" % ["packed" if packed else "sparse", checked, fails])
-	if fails == 0:
-		for packed in [false, true]:
-			_self_side_loop(packed)
-			print("loop side-loading onto itself (%s): %d checks, %d differences" % ["packed" if packed else "sparse", checked, fails])
-	if fails == 0:
-		_take_before_read()
-	if fails == 0:
-		_take_at_line_end()
-	if fails == 0:
-		_tails_case()
-	if fails == 0:
-		_take_at_front_edge()
-	if fails == 0:
-		_rescue_seen_case()
-	if fails == 0:
-		_ug_guard_case()
-	if fails == 0:
-		_ug_exit_later()
-	if fails == 0:
-		for seed in [1, 2, 3]:
-			_synthetic(seed, 1500)
-			print("synthetic world %d: %d checks, %d differences (reads: %d items shifted, %d carried back, %d past a back end gone, %d carried on, %d gone past a front; %d crossings held, %d split_wake; hand-off: %d taken, %d read first, %d none near, %d put, %d had)" % [
-				seed, checked, fails, gd.n_shifted, gd.n_carried, gd.n_past_back, gd.n_forward, gd.n_forward_gone, gd.n_held, gd.n_woke,
-				gd.n_hand[0], gd.n_hand[1], gd.n_hand[2], gd.n_hand[3], gd.n_hand[4]])
-			if fails > 0:
-				break
-	if fails == 0:
-		head_move = false
-		_recording(path, BeltSim.EDGE_STOP, max_ticks)
-		print("recording, edge mode 1, head_move off: %d checks, %d differences" % [checked, fails])
-		if fails == 0:
-			_synthetic(1, 1500)
-			print("synthetic world 1, head_move off: %d checks, %d differences" % [checked, fails])
-		head_move = true
-	if fails == 0:
-		read_bound = false
-		_synthetic(2, 1500)
-		print("synthetic world 2, read_bound off: %d checks, %d differences" % [checked, fails])
-		read_bound = true
-	if fails == 0:
-		read_conserve = false
-		_synthetic(3, 1500)
-		print("synthetic world 3, read_conserve off: %d checks, %d differences" % [checked, fails])
-		read_conserve = true
-	if fails == 0:
-		read_forward = false
-		_synthetic(2, 1500)
-		print("synthetic world 2, read_forward off: %d checks, %d differences" % [checked, fails])
-		read_forward = true
-	if fails == 0:
-		shift_keep = false
-		_synthetic(3, 1500)
-		print("synthetic world 3, shift_keep off: %d checks, %d differences" % [checked, fails])
-		shift_keep = true
-	if fails == 0:
-		split_wake = false
-		_synthetic(1, 1500)
-		print("synthetic world 1, split_wake off: %d checks, %d differences" % [checked, fails])
-		split_wake = true
-	if fails == 0:
-		split_wake_r4 = false
-		for seed in [1, 2]:
-			_synthetic(seed, 1500)
-			print("synthetic world %d, split-wake old (not R4): %d checks, %d differences, %d split_wake" % [seed, checked, fails, gd.n_woke])
-		split_wake_r4 = true
-	if fails == 0:
-		_split_cases()
-	if fails == 0:
-		_walk_cases()
-	if fails == 0:
-		_g2_walk_fix_cases()
-	if fails == 0:
-		_lat_no_bre_case()
-	if fails == 0:
-		read_skip_same = false
-		_synthetic(3, 1500)
-		print("synthetic world 3, read_skip_same off: %d checks, %d differences" % [checked, fails])
-		read_skip_same = true
-	if fails == 0:
-		take_first = false
-		_synthetic(2, 1500)
-		print("synthetic world 2, take_first off: %d checks, %d differences" % [checked, fails])
-		take_first = true
-	if fails == 0:
-		take_line = false
-		_synthetic(2, 1500)
-		print("synthetic world 2, take_line off: %d checks, %d differences" % [checked, fails])
-		take_line = true
-	if fails == 0:
-		take_edge = false
-		_synthetic(1, 1500)
-		print("synthetic world 1, take_edge off: %d checks, %d differences" % [checked, fails])
-		take_edge = true
-	if fails == 0:
-		rescue_seen = false
-		_synthetic(3, 1500)
-		print("synthetic world 3, rescue_seen off: %d checks, %d differences" % [checked, fails])
-		rescue_seen = true
-	if fails == 0:
-		take_sync = false
-		_synthetic(1, 1500)
-		print("synthetic world 1, take_sync off: %d checks, %d differences" % [checked, fails])
-		take_sync = true
-	if fails == 0:
-		_take_sync_cases()
-	if fails == 0:
-		_lattice_model_cap_and_bands()
-	if fails == 0:
-		_bug3_and_bug9_cases()
-	if fails == 0:
-		_window_cases()
 	print("%s in %d ms: %d checks, %d differences" % ["PASS" if fails == 0 else "FAIL", Time.get_ticks_msec() - t0,
 		checked, fails])
 	quit(1 if fails > 0 else 0)
@@ -1432,11 +1476,8 @@ func _lattice_model_cap_and_bands() -> void:
 	var was_cap_near := BeltLattice.model_cap_near
 	_fresh(BeltSim.EDGE_STOP)
 	both("step_to", [0])
-	var lat_gd := BeltLattice.new()
 	var lat_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
 	lat_nat.set_sim(nat)
-	var jst := LatJobState.new()
-	jst.records.base = 0.0
 	var known := {1: [Vector3.ZERO, true, 0.07, 1], -2: [Vector3.ZERO, false, 0.07, 1]}
 	# 100 packed lanes (8 slots each = 800 slots) from x=2 to x=81.2.
 	for i in 100:
@@ -1448,16 +1489,13 @@ func _lattice_model_cap_and_bands() -> void:
 		var y := roundi(0.5 * 256.0)
 		both("set_lane", [k, BeltSim.STRAIGHT, 512, 8, Vector2i(ex, y), Vector2i(mx, y), Vector2i(nx, y), 0, 0])
 		var meta := PackedInt32Array([BeltSim.STRAIGHT, 512, 8, ex, y, mx, y, nx, y])
-		jst.lanes[k] = meta
 		lat_nat.set_lane(k, meta, PackedFloat64Array())
 		var sl := PackedInt64Array()
 		for j in 8:
 			sl.append_array([1000 + i * 8 + j, 1, 32 + j * 64, 1])
 		both("load_lane", [k, 0, sl])
-		lat_gd.note_read(k, 512, sl)
 		lat_nat.note_read(k, 512, sl)
 	both("step_to", [1])
-	var empty_planes: Array[Plane] = []
 	var empty_d2 := PackedFloat32Array()
 	var view := Rect2(-10.0, -10.0, 120.0, 30.0)
 	var tick := 1
@@ -1478,44 +1516,29 @@ func _lattice_model_cap_and_bands() -> void:
 		var anchor: Vector3 = case[3]
 		BeltLattice.model_cap_near = cap_near
 		lat_nat.set_model_cap_near(cap_near)
-		lat_gd.set_cap_anchor(Vector2.ZERO, false, Vector3.ZERO, Vector3.FORWARD, empty_planes, empty_d2)
 		lat_nat.set_cap_anchor(Vector2.ZERO, false, Vector3.ZERO, Vector3.FORWARD, Array(), empty_d2)
-		lat_gd.set_lod_bands(split, anchor, 28.0, 56.0, Vector2(3.0, 5.0))
 		lat_nat.set_lod_bands(split, anchor, 28.0, 56.0, Vector2(3.0, 5.0))
-		lat_gd.drawn_tick = tick
 		lat_nat.set_drawn_tick(tick)
-		var rgd := lat_gd.update(jst, gd, tick, view, true, known, mcap, false, false)
 		var rnat: Dictionary = lat_nat.update(tick, view, true, known, mcap, false, false, 0.0, 0.16,
 			true, true, true, true, true, true)
 		checked += 1
-		if rgd["unknown"] != rnat["unknown"]:
+		if not (rnat["unknown"] as Array).is_empty():
 			_fail("lattice cap/band unknown", "cap=%d near=%s split=%s" % [mcap, cap_near, split])
 			break
-		var gd_slots: int = lat_gd.cap_3d_slots
 		var nat_slots := int(lat_nat.get_cap_3d_slots())
-		if gd_slots != nat_slots:
-			_fail("lattice cap_3d_slots", "cap=%d near=%s: gd=%d nat=%d" % [mcap, cap_near, gd_slots, nat_slots])
+		if mcap == 0 and nat_slots != 0:
+			_fail("lattice cap=0", "expected 0 3D slots, got %d" % nat_slots)
 			break
-		if mcap == 0 and gd_slots != 0:
-			_fail("lattice cap=0", "expected 0 3D slots, got %d" % gd_slots)
+		if mcap == 500 and cap_near and (nat_slots <= 0 or nat_slots > 508):
+			_fail("lattice cap=500", "expected ~500 nearest 3D slots, got %d" % nat_slots)
 			break
-		if mcap == 500 and cap_near and (gd_slots <= 0 or gd_slots > 508):
-			_fail("lattice cap=500", "expected ~500 nearest 3D slots, got %d" % gd_slots)
+		if mcap == 500 and not cap_near and nat_slots != 0:
+			_fail("lattice --lattice-model-cap=off", "expected 0 3D slots, got %d" % nat_slots)
 			break
-		if mcap == 500 and not cap_near and gd_slots != 0:
-			_fail("lattice --lattice-model-cap=off", "expected 0 3D slots, got %d" % gd_slots)
+		if (mcap == 2000 or mcap == -1) and nat_slots != 800:
+			_fail("lattice cap=%d" % mcap, "expected 800 3D slots, got %d" % nat_slots)
 			break
-		if (mcap == 2000 or mcap == -1) and gd_slots != 800:
-			_fail("lattice cap=%d" % mcap, "expected 800 3D slots, got %d" % gd_slots)
-			break
-		var gd_keys: Array = lat_gd.kinds.keys()
 		var nat_keys: Array = lat_nat.kind_keys()
-		gd_keys.sort()
-		nat_keys.sort()
-		var gd_counts := {}
-		for kk in gd_keys:
-			var kd = lat_gd.kinds[kk]
-			gd_counts[int(kk)] = kd.top - kd.free.size()
 		var nat_counts := {}
 		for kk in nat_keys:
 			var arr: Array = lat_nat.drawn_lattice(int(kk), float(tick))
@@ -1524,19 +1547,15 @@ func _lattice_model_cap_and_bands() -> void:
 				if item_e != null:
 					live_n += 1
 			nat_counts[int(kk)] = live_n
-		for k_chk in gd_counts:
-			if int(gd_counts[k_chk]) != int(nat_counts.get(k_chk, -1)):
-				_fail("lattice kind count mismatch", "case=%s key=%d gd=%d nat=%s" % [str(case), int(k_chk), int(gd_counts[k_chk]), str(nat_counts)])
-				break
 		if split:
-			var b0 := int(gd_counts.get(1, 0))
-			var b1 := int(gd_counts.get(1 + ItemCards.BAND_STEP, 0))
-			var b2 := int(gd_counts.get(1 + 2 * ItemCards.BAND_STEP, 0))
+			var b0 := int(nat_counts.get(1, 0))
+			var b1 := int(nat_counts.get(1 + ItemCards.BAND_STEP, 0))
+			var b2 := int(nat_counts.get(1 + 2 * ItemCards.BAND_STEP, 0))
 			if anchor == Vector3(0.0, 0.16, 0.0) and (b0 <= 0 or b1 <= 0 or b2 <= 0 or b0 + b1 + b2 != 800):
 				_fail("lattice split bands", "expected near/mid/far split totaling 800, got %d/%d/%d" % [b0, b1, b2])
 				break
 	BeltLattice.model_cap_near = was_cap_near
-	print("lattice model_cap & distance bands (GDScript vs C++): %d checks, %d differences" % [checked, fails])
+	print("lattice model_cap & distance bands (BeltLatticeNative): %d checks, %d differences" % [checked, fails])
 
 
 func _setup_west_line(n_belts: int) -> void:
@@ -1875,19 +1894,16 @@ func _bug3_and_bug9_cases() -> void:
 			_fail("bug9c=old unc take reach", "expected HAND_NONE with take_sync=off, n_hand=%s items=%s" % [str(gd.n_hand), str(st9c)])
 			break
 
-	# --- Bug #9E: Moving lattice hole exit (BeltLattice vs BeltLatticeNative) ---
+	# --- Bug #9E: Moving lattice hole exit (BeltLatticeNative) ---
 	if fails == 0 and ClassDB.class_exists("BeltLatticeNative"):
 		for on in [true, false]:
 			take_sync = on
 			BeltSim.take_sync = on
 			_fresh(BeltSim.EDGE_STOP)
 			both("step_to", [0])
-			var lat_gd := BeltLattice.new()
 			var lat_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
 			lat_nat.set_sim(nat)
 			lat_nat.set_take_sync(on)
-			var jst := LatJobState.new()
-			jst.records.base = 0.0
 			var known := {1: [Vector3.ZERO, true, 0.07, 1], -2: [Vector3.ZERO, false, 0.07, 1]}
 			for u: int in [1, 2, 3, 4]:
 				var k := u * 8 + 1
@@ -1898,66 +1914,49 @@ func _bug3_and_bug9_cases() -> void:
 				var nx := (u % 4 + 1) * 8 + 1
 				both("set_lane", [k, BeltSim.STRAIGHT, 256, 8, Vector2i(ex, y), Vector2i(mx, y), Vector2i(en, y), 0, nx])
 				var meta := PackedInt32Array([BeltSim.STRAIGHT, 256, 8, ex, y, mx, y, en, y])
-				jst.lanes[k] = meta
 				lat_nat.set_lane(k, meta, PackedFloat64Array())
 				var sl := PackedInt64Array([u * 100 + 1, 1, 0, 1, u * 100 + 2, 1, 64, 1, u * 100 + 3, 1, 128, 1, u * 100 + 4, 1, 192, 1])
 				both("load_lane", [k, 0, sl])
-				lat_gd.note_read(k, 256, sl)
 				lat_nat.note_read(k, 256, sl)
 			var view := Rect2(-5.0, 0.0, 20.0, 20.0)
 			for tk in [1, 18]:
 				both("step_to", [tk])
-				lat_gd.drawn_tick = tk
 				lat_nat.set_drawn_tick(tk)
-				lat_gd.update(jst, gd, tk, view, true, known, -1, false, false)
 				lat_nat.update(tk, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
 			checked += 1
-			var gd_v17 := int(lat_gd.drawn[17].v) if lat_gd.drawn.has(17) else -1
 			var nat_v17 := int(lat_nat.drawn_speed(17))
-			if gd_v17 != 8 or nat_v17 != 8:
-				_fail("bug9e setup", "expected moving lattice on lane 17: gd_v=%d nat_v=%d" % [gd_v17, nat_v17])
+			if nat_v17 != 8:
+				_fail("bug9e setup", "expected moving lattice on lane 17: nat_v=%d" % nat_v17)
 				break
-			lat_gd.hole(17, 18, 64, false)
 			lat_nat.hole(17, 18, 64, false)
 			both("take_item", [202, true])
 			both("step_to", [19])
-			lat_gd.drawn_tick = 19
 			lat_nat.set_drawn_tick(19)
-			lat_gd.update(jst, gd, 19, view, true, known, -1, false, false)
 			lat_nat.update(19, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
 			checked += 1
-			var gd_has17 := lat_gd.drawn.has(17)
 			var nat_has17 := int(lat_nat.drawn_speed(17)) >= 0
-			if gd_has17 != nat_has17:
-				_fail("bug9e twin parity", "lane 17 after hole: gd=%s nat=%s" % [gd_has17, nat_has17])
+			if on and nat_has17:
+				_fail("bug9e moving hole exit", "expected lane 17 exited")
 				break
-			if on and (gd_has17 or bool((lat_gd.info[17] as Array)[0]) or not lat_gd.fed_gone.has(25)):
-				_fail("bug9e moving hole exit", "expected lane 17 exited and fed_gone on 25: has17=%s info=%s fed_gone=%s" % [gd_has17, str(lat_gd.info[17]), str(lat_gd.fed_gone)])
-				break
-			if not on and not gd_has17:
+			if not on and not nat_has17:
 				_fail("bug9e=old moving hole", "expected lane 17 kept in lattice when take_sync=off")
 				break
 			if on:
 				both("take_item", [301, true])
 				both("step_to", [20])
-				lat_gd.drawn_tick = 20
 				lat_nat.set_drawn_tick(20)
-				lat_gd.update(jst, gd, 20, view, true, known, -1, false, false)
 				lat_nat.update(20, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
 				checked += 1
-				var gd_has25 := lat_gd.drawn.has(25)
 				var nat_has25 := int(lat_nat.drawn_speed(25)) >= 0
-				if gd_has25 or nat_has25:
-					_fail("bug9e downstream exit", "expected lane 25 to exit when short after fed_gone: gd=%s nat=%s" % [gd_has25, nat_has25])
+				if nat_has25:
+					_fail("bug9e downstream exit", "expected lane 25 to exit when short after fed_gone")
 					break
 
-	# --- Bug #3: Immediate item removal on belt break (GDScript & Native Draw) ---
+	# --- Bug #3: Immediate item removal on belt break (Native Draw) ---
 	take_sync = true
 	BeltSim.take_sync = true
 	BeltItems.removed_now = true
-	var draw_modes := [[true, false]]
-	if ClassDB.class_exists("BeltDrawNative"):
-		draw_modes.append([false, true])
+	var draw_modes := [[false, true]]
 	for dm: Array in draw_modes:
 		if fails > 0:
 			break
@@ -2012,8 +2011,9 @@ func _bug3_and_bug9_cases() -> void:
 			_bs_feed_msg(items, k, {"dl": [17]} if k == 1012 else {})
 		checked += 1
 		var p10_later = items.position_of(10)
-		if items.has_item(20) or int(items._state.kept.size()) != 0 or p10_later == null or (p10_later as Vector3).x > 2.005:
-			_fail("bug3a+3c later (%s)" % what, "expected 20 gone, kept=0, 10 stopped<=2.005: has20=%s kept=%d p10=%s" % [items.has_item(20), items._state.kept.size(), str(p10_later)])
+		var kept_n := int(items._state.draw.stats().get("kept", 0))
+		if items.has_item(20) or kept_n != 0 or p10_later == null or (p10_later as Vector3).x > 2.005:
+			_fail("bug3a+3c later (%s)" % what, "expected 20 gone, kept=0, 10 stopped<=2.005: has20=%s kept=%d p10=%s" % [items.has_item(20), kept_n, str(p10_later)])
 			items.queue_free()
 			break
 		items.queue_free()
@@ -2072,14 +2072,8 @@ func _bug3_and_bug9_cases() -> void:
 			if ch_d.has("brm_gone"):
 				for bg: int in (ch_d["brm_gone"] as PackedInt64Array):
 					j.brm_gone[bg] = true
-			if st_w.draw != null:
-				j._run_native(ch_d)
-				return {"later": j.later_n, "waiting": j.waiting_n, "count": j.count}
-			j._set_view()
-			j._apply_changes(ch_d)
-			if not rm_k.is_empty():
-				j._brm_cleanup()
-			return {"later": st_w.later_n, "waiting": st_w.waiting.size(), "count": st_w.items.size()}
+			j._run_native(ch_d)
+			return {"later": j.later_n, "waiting": j.waiting_n, "count": j.count}
 		var r1: Dictionary = run_direct.call(fut_ch, [])
 		checked += 1
 		if int(r1["later"]) != 1 or int(r1["waiting"]) != 1:

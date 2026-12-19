@@ -7,20 +7,61 @@ extends Node
 ## Positions are Godot's (x east, z south, tiles; y 0 on the ground).
 
 ## A train with a carriage near the focus left the stop it was at, or arrived at one.
-signal train_departed(train_id: int, stop_unit: int, position: Vector3)
-signal train_arrived(train_id: int, stop_unit: int, position: Vector3)
+## Backing signals exposed through getters below so Bridge / model hooks and `_process` stay off
+## until an add-on actually touches a signal (`--addon-lazy-hooks=off` connects eagerly as before).
+signal _train_departed(train_id: int, stop_unit: int, position: Vector3)
+signal _train_arrived(train_id: int, stop_unit: int, position: Vector3)
 ## A rocket launch was ordered at a silo on the surface shown (it lifts off a few seconds later).
-signal rocket_launched(silo_unit: int, position: Vector3)
+signal _rocket_launched(silo_unit: int, position: Vector3)
 ## Enemies started attacking, or turrets started firing, where nothing had for FIGHT_QUIET seconds;
 ## and a fight that stayed quiet that long ended. `size`: attackers and turrets seen in it so far.
-signal fight_started(position: Vector3, size: int)
-signal fight_ended(position: Vector3)
+signal _fight_started(position: Vector3, size: int)
+signal _fight_ended(position: Vector3)
 ## A space platform left a planet, or arrived at one (`location`: the planet).
-signal platform_departed(platform: int, location: String)
-signal platform_arrived(platform: int, location: String)
+signal _platform_departed(platform: int, location: String)
+signal _platform_arrived(platform: int, location: String)
 ## A player connected or left.
-signal player_joined(player_name: String)
-signal player_left(player_name: String)
+signal _player_joined(player_name: String)
+signal _player_left(player_name: String)
+
+var train_departed: Signal:
+	get:
+		_want_trains()
+		return _train_departed
+var train_arrived: Signal:
+	get:
+		_want_trains()
+		return _train_arrived
+var rocket_launched: Signal:
+	get:
+		_want_rocket()
+		return _rocket_launched
+var fight_started: Signal:
+	get:
+		_want_fights()
+		return _fight_started
+var fight_ended: Signal:
+	get:
+		_want_fights()
+		return _fight_ended
+var platform_departed: Signal:
+	get:
+		_want_platform()
+		return _platform_departed
+var platform_arrived: Signal:
+	get:
+		_want_platform()
+		return _platform_arrived
+var player_joined: Signal:
+	get:
+		_want_players()
+		return _player_joined
+var player_left: Signal:
+	get:
+		_want_players()
+		return _player_left
+
+const Switches := preload("res://scripts/switches.gd")
 
 ## Seconds without shots or attacks that end a fight; tiles within which attacks are one fight.
 const FIGHT_QUIET := 10.0
@@ -34,20 +75,95 @@ var _fights: Array = []
 var _train_stops := {}
 var _connected := {}  # player name -> true
 var _recent: Array = []  # newest first: {kind, time, position, ...}
+var _fights_wanted := false
+var _trains_wanted := false
+var _rocket_wanted := false
+var _platform_wanted := false
+var _players_wanted := false
+
+
+func _init() -> void:
+	set_process(false)
+
+
+func _lazy_on() -> bool:
+	return Switches.on("--addon-lazy-hooks")
+
+
+func _want_fights() -> void:
+	_fights_wanted = true
+	_sync()
+
+
+func _want_trains() -> void:
+	_trains_wanted = true
+	_sync()
+
+
+func _want_rocket() -> void:
+	_rocket_wanted = true
+	_sync()
+
+
+func _want_platform() -> void:
+	_platform_wanted = true
+	_sync()
+
+
+func _want_players() -> void:
+	_players_wanted = true
+	_sync()
+
+
+## Re-checks signal connection counts (e.g. after an add-on stops) and drops idle hooks.
+func refresh() -> void:
+	if not _lazy_on():
+		_sync()
+		return
+	_fights_wanted = not _fight_started.get_connections().is_empty() or not _fight_ended.get_connections().is_empty()
+	_trains_wanted = not _train_departed.get_connections().is_empty() or not _train_arrived.get_connections().is_empty()
+	_rocket_wanted = not _rocket_launched.get_connections().is_empty()
+	_platform_wanted = not _platform_departed.get_connections().is_empty() or not _platform_arrived.get_connections().is_empty()
+	_players_wanted = not _player_joined.get_connections().is_empty() or not _player_left.get_connections().is_empty()
+	if not _fights_wanted:
+		_fights.clear()
+	if not _trains_wanted:
+		_train_stops.clear()
+	if not _players_wanted:
+		_connected.clear()
+	_sync()
 
 
 ## Starts watching a game (main.gd's nodes; addon_host.gd calls it).
 func attach(main_node) -> void:
 	detach()
 	_main = main_node
-	if not Bridge.message_received.is_connected(_on_message):
-		Bridge.message_received.connect(_on_message)
+	_sync()
+
+
+func _connect_sig(s: Signal, f: Callable, on: bool) -> void:
+	if on and not s.is_connected(f):
+		s.connect(f)
+	elif not on and s.is_connected(f):
+		s.disconnect(f)
+
+
+func _sync() -> void:
+	var active := _main != null
+	var eager := not _lazy_on()
+	var want_fights := active and (eager or _fights_wanted or not _fight_started.get_connections().is_empty() or not _fight_ended.get_connections().is_empty())
+	var want_trains := active and (eager or _trains_wanted or not _train_departed.get_connections().is_empty() or not _train_arrived.get_connections().is_empty())
+	var want_rocket := active and (eager or _rocket_wanted or not _rocket_launched.get_connections().is_empty())
+	var want_platform := active and (eager or _platform_wanted or not _platform_departed.get_connections().is_empty() or not _platform_arrived.get_connections().is_empty())
+	var want_players := active and (eager or _players_wanted or not _player_joined.get_connections().is_empty() or not _player_left.get_connections().is_empty())
+	_connect_sig(Bridge.message_received, _on_message, want_fights)
+	set_process(want_fights)
 	var model = _model()
 	if model != null:
-		model.trains_changed.connect(_on_trains)
-		model.rocket_launched.connect(_on_rocket)
-		model.platform_state_changed.connect(_on_platform)
-		model.players_changed.connect(_on_players)
+		_connect_sig(model.trains_changed, _on_trains, want_trains)
+		_connect_sig(model.rocket_launched, _on_rocket, want_rocket)
+		_connect_sig(model.platform_state_changed, _on_platform, want_platform)
+		_connect_sig(model.players_changed, _on_players, want_players)
 
 
 func detach() -> void:
@@ -59,11 +175,17 @@ func detach() -> void:
 				[model.platform_state_changed, _on_platform], [model.players_changed, _on_players]]:
 			if (pair[0] as Signal).is_connected(pair[1]):
 				(pair[0] as Signal).disconnect(pair[1])
+	set_process(false)
 	_main = null
 	_fights.clear()
 	_train_stops.clear()
 	_connected.clear()
 	_recent.clear()
+	_fights_wanted = not _fight_started.get_connections().is_empty() or not _fight_ended.get_connections().is_empty()
+	_trains_wanted = not _train_departed.get_connections().is_empty() or not _train_arrived.get_connections().is_empty()
+	_rocket_wanted = not _rocket_launched.get_connections().is_empty()
+	_platform_wanted = not _platform_departed.get_connections().is_empty() or not _platform_arrived.get_connections().is_empty()
+	_players_wanted = not _player_joined.get_connections().is_empty() or not _player_left.get_connections().is_empty()
 
 
 ## The last events, newest first, at most `seconds` old: [{kind ("train_departed",
@@ -93,6 +215,11 @@ func fights() -> Array:
 
 
 func _process(_delta: float) -> void:
+	if _lazy_on() and _fight_started.get_connections().is_empty() and _fight_ended.get_connections().is_empty():
+		_fights_wanted = false
+		_fights.clear()
+		_sync()
+		return
 	var now := _now()
 	for i in range(_fights.size() - 1, -1, -1):
 		var f: Dictionary = _fights[i]
@@ -103,6 +230,8 @@ func _process(_delta: float) -> void:
 
 
 func _on_message(msg: Dictionary) -> void:
+	if _lazy_on() and _fight_started.get_connections().is_empty() and _fight_ended.get_connections().is_empty():
+		return
 	match str(msg.get("t", "")):
 		"en":
 			var l = msg.get("l")
@@ -191,15 +320,15 @@ func _emit(kind: String, at, extra: Dictionary) -> void:
 	if _recent.size() > KEEP:
 		_recent.resize(KEEP)
 	match kind:
-		"train_departed": train_departed.emit(int(extra["train_id"]), int(extra["stop_unit"]), at)
-		"train_arrived": train_arrived.emit(int(extra["train_id"]), int(extra["stop_unit"]), at)
-		"rocket_launched": rocket_launched.emit(int(extra["silo_unit"]), at)
-		"fight_started": fight_started.emit(at, int(extra["size"]))
-		"fight_ended": fight_ended.emit(at)
-		"platform_departed": platform_departed.emit(int(extra["platform"]), str(extra["location"]))
-		"platform_arrived": platform_arrived.emit(int(extra["platform"]), str(extra["location"]))
-		"player_joined": player_joined.emit(str(extra["player_name"]))
-		"player_left": player_left.emit(str(extra["player_name"]))
+		"train_departed": _train_departed.emit(int(extra["train_id"]), int(extra["stop_unit"]), at)
+		"train_arrived": _train_arrived.emit(int(extra["train_id"]), int(extra["stop_unit"]), at)
+		"rocket_launched": _rocket_launched.emit(int(extra["silo_unit"]), at)
+		"fight_started": _fight_started.emit(at, int(extra["size"]))
+		"fight_ended": _fight_ended.emit(at)
+		"platform_departed": _platform_departed.emit(int(extra["platform"]), str(extra["location"]))
+		"platform_arrived": _platform_arrived.emit(int(extra["platform"]), str(extra["location"]))
+		"player_joined": _player_joined.emit(str(extra["player_name"]))
+		"player_left": _player_left.emit(str(extra["player_name"]))
 
 
 func _position_of(unit: int) -> Vector3:

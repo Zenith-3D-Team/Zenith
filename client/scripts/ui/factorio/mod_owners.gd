@@ -12,6 +12,7 @@ extends RefCounted
 const Switches := preload("res://scripts/switches.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 ## Factorio's default_font_color.blue (core/prototypes/style.lua), the line's colour.
 const COLOR := Color8(128, 206, 240)
@@ -45,16 +46,7 @@ static func handle(msg: Dictionary) -> void:
 
 ## Replaces the list with `phist` rows ([created, [changed...], kind, [names...]]).
 static func set_rows(rows: Array) -> void:
-	owners = {}
-	for row in rows:
-		if not (row is Array and (row as Array).size() >= 4 and row[3] is Array):
-			continue
-		var chain: Array = [str(row[0])]
-		if row[1] is Array:
-			for m in row[1]:
-				chain.append(str(m))
-		for name in row[3]:
-			owners["%s/%s" % [str(row[2]), str(name)]] = chain
+	owners = UiCore.get_instance().mod_owners_set_rows(rows)
 
 
 static func enabled() -> bool:
@@ -68,29 +60,14 @@ static func enabled() -> bool:
 ## The chain of mods for a thing ([] when it's the base mod's own or not known). An item slot may
 ## hold a fluid; an entity falls back to the item of its name.
 static func chain_of(kind: String, name: String) -> Array:
-	var tries: Array = [kind]
-	if kind == "item":
-		tries = ["item", "fluid"]
-	elif kind == "entity":
-		tries = ["entity", "item"]
-	for k in tries:
-		var key := "%s/%s" % [k, name]
-		if owners.has(key):
-			return owners[key]
-	return []
+	return UiCore.get_instance().mod_owners_chain_of(owners, kind, name)
 
 
 ## "Base mod › Space Age", or "" (off, or nothing to say).
 static func text(kind: String, name: String) -> String:
 	if name == "" or owners.is_empty() or not enabled():
 		return ""
-	var chain := chain_of(kind, name)
-	if chain.is_empty():
-		return ""
-	var names: PackedStringArray = []
-	for m in chain:
-		names.append(title_of(str(m)))
-	return SEPARATOR.join(names)
+	return UiCore.get_instance().mod_owners_text(owners, kind, name, title_of)
 
 
 ## Kit.tooltip lines with the mod owners' line put first (the same array when there is none).

@@ -13,8 +13,24 @@ const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat: Object = _init_nat()
+
+
+static func _init_nat() -> Object:
+	if not ClassDB.class_exists(&"WiresNative"):
+		NativeLibrary.ensure()
+	return ClassDB.instantiate(&"WiresNative") if ClassDB.class_exists(&"WiresNative") else null
+
+
+static func _native() -> Object:
+	if _nat == null and ClassDB.class_exists(&"WiresNative"):
+		_nat = ClassDB.instantiate(&"WiresNative")
+	return _nat
 
 const KINDS := ["w", "r", "g"]
+const KIND_IDS := {"w": 0, "r": 1, "g": 2}
 ## Factorio's wire sprites: copper is a warm orange-brown, circuit wires plain red and green.
 const COLORS := {"w": Color(0.72, 0.4, 0.12), "r": Color(0.78, 0.1, 0.06), "g": Color(0.12, 0.62, 0.12)}
 const RADIUS := {"w": 0.022, "r": 0.016, "g": 0.016}
@@ -164,7 +180,9 @@ func _rebuild(c: Vector2i) -> void:
 			old.queue_free()
 			_meshes.erase(c)
 		return
-	var tube := Tube.new()
+	var starts := PackedVector3Array()
+	var ends := PackedVector3Array()
+	var kinds := PackedInt32Array()
 	var spans := 0
 	var wired := false
 	for rec: WorldMirror.Rec in cv.entities.values():
@@ -174,13 +192,16 @@ func _rebuild(c: Vector2i) -> void:
 			var list = rec.extra.get(kind)
 			if list is Array and not (list as Array).is_empty():
 				wired = true
+			var kid := int(KIND_IDS[kind])
 			for other_unit in Wire.array(list):
 				var other: WorldMirror.Rec = world.entities.get(int(other_unit))
 				if other == null or other.extra.has("gh"):
 					continue
 				if other.unit < rec.unit and _lists(other, kind, rec.unit):
 					continue
-				_add_span(tube, attach_point(rec, kind), attach_point(other, kind), kind)
+				starts.append(attach_point(rec, kind))
+				ends.append(attach_point(other, kind))
+				kinds.append(kid)
 				spans += 1
 	_wired[c] = wired
 	if spans == 0:
@@ -188,6 +209,16 @@ func _rebuild(c: Vector2i) -> void:
 			old.queue_free()
 			_meshes.erase(c)
 		return
+	var nat := _native()
+	var arrays: Array = nat.call(&"build_wires", starts, ends, kinds) if nat != null else []
+	if arrays.is_empty():
+		if old != null:
+			old.queue_free()
+			_meshes.erase(c)
+		return
+	var wire_mesh := ArrayMesh.new()
+	wire_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	wire_mesh.surface_set_material(0, _material)
 	# The chunk's node is kept and given the new mesh: freeing and making one per rebuild added to
 	# the frame's deferred frees while walking.
 	var mi := old
@@ -195,7 +226,7 @@ func _rebuild(c: Vector2i) -> void:
 		mi = MeshInstance3D.new()
 		add_child(mi)
 		_meshes[c] = mi
-	mi.mesh = tube.mesh(_material)
+	mi.mesh = wire_mesh
 	mi.set_meta("spans", spans)
 	mi.visible = _chunk_visible(c)
 	_spans += spans
@@ -222,16 +253,6 @@ func attach_point(rec: WorldMirror.Rec, kind: String) -> Vector3:
 	return base + Vector3(side[kind], top * 0.85, 0.0)
 
 
-func _add_span(tube: Tube, a: Vector3, b: Vector3, kind: String) -> void:
-	var sag := a.distance_to(b) * SAG_PER_TILE
-	var points := PackedVector3Array()
-	for s in SEGMENTS + 1:
-		var t := float(s) / SEGMENTS
-		# A parabola is close enough to a catenary at this little sag.
-		points.append(a.lerp(b, t) - Vector3(0.0, sag * 4.0 * t * (1.0 - t), 0.0))
-	tube.add_line(points, RADIUS[kind], COLORS[kind])
-
-
 static func _lists(rec: WorldMirror.Rec, kind: String, unit: int) -> bool:
 	for u in Wire.array(rec.extra.get(kind)):
 		if int(u) == unit:
@@ -239,47 +260,27 @@ static func _lists(rec: WorldMirror.Rec, kind: String, unit: int) -> bool:
 	return false
 
 
-## Thin three-sided tubes along polylines, in one surface with vertex colours.
+## Thin three-sided tubes along polylines, in one surface with vertex colours (via WiresNative).
 class Tube:
-	var verts := PackedVector3Array()
-	var normals := PackedVector3Array()
-	var colors := PackedColorArray()
-	var indices := PackedInt32Array()
+	var _starts := PackedVector3Array()
+	var _ends := PackedVector3Array()
+	var _kinds := PackedInt32Array()
 
-	func add_line(points: PackedVector3Array, radius: float, color: Color) -> void:
-		var start := verts.size()
-		var n := points.size()
-		for i in n:
-			var along := (points[mini(i + 1, n - 1)] - points[maxi(i - 1, 0)]).normalized()
-			var side := along.cross(Vector3.UP)
-			if side.length_squared() < 0.0001:
-				side = Vector3.RIGHT
-			side = side.normalized()
-			var up := side.cross(along).normalized()
-			for k in 3:
-				var angle := TAU * k / 3.0
-				var out := side * cos(angle) + up * sin(angle)
-				verts.append(points[i] + out * radius)
-				normals.append(out)
-				colors.append(color)
-		for i in n - 1:
-			for k in 3:
-				var a := start + i * 3 + k
-				var b := start + i * 3 + (k + 1) % 3
-				var c := a + 3
-				var d := b + 3
-				indices.append_array([a, c, b, b, c, d])
+	func add_line(points: PackedVector3Array, _radius: float, _color: Color) -> void:
+		if points.size() >= 2:
+			_starts.append(points[0])
+			_ends.append(points[points.size() - 1])
+			_kinds.append(0)
 
 	func mesh(material: Material) -> ArrayMesh:
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = verts
-		arrays[Mesh.ARRAY_NORMAL] = normals
-		arrays[Mesh.ARRAY_COLOR] = colors
-		arrays[Mesh.ARRAY_INDEX] = indices
 		var m := ArrayMesh.new()
-		m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		m.surface_set_material(0, material)
+		var nat: Object = ClassDB.instantiate(&"WiresNative") if ClassDB.class_exists(&"WiresNative") else null
+		if nat == null or _starts.is_empty():
+			return m
+		var arrays: Array = nat.call(&"build_wires", _starts, _ends, _kinds)
+		if not arrays.is_empty():
+			m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+			m.surface_set_material(0, material)
 		return m
 
 

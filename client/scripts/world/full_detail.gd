@@ -152,6 +152,12 @@ static func _apply(on: bool, main: Node) -> void:
 		Settings.hold("graphics", held)
 	else:
 		Settings.release("graphics")
+		var world = _node(main, "world")
+		if world != null and world.get("shot_release_fast") == true:
+			if world.far_chunks != null and world.far_chunks.has_method("settle_now"):
+				world.far_chunks.settle_now()
+			if world.has_method("on_full_detail_exit"):
+				world.on_full_detail_exit()
 
 
 ## Whether everything asked for is drawn: the chunks in the camera's view (built, ground meshed,

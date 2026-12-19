@@ -16,12 +16,44 @@ local tracker = require("scripts.tracker")
 local budget = require("scripts.budget")
 local profile = require("scripts.profile")
 local perf = require("scripts.perf")
+local rate = require("scripts.rate")
 local map_search = require("scripts.map_search")
+local map_inval = require("scripts.map_inval")
 
 local M = {}
 
--- What was sent, since loading (tests): `same` answers (chart_same).
-M.counts = { same = 0 }
+-- What was sent, since loading (tests): `same` answers (chart_same) and fg_cache_resume stats.
+M.counts = {
+  same = 0,
+  chart_hits = 0,
+  chart_misses = 0,
+  ov_hits = 0,
+  ov_misses = 0,
+  invalidations = 0,
+  resumes = 0,
+  rechart_skipped = 0,
+  rechart_invalidated = 0,
+  touched_skipped = 0,
+  gui_noop_skipped = 0,
+  rp_cells_hits = 0,
+  rp_cells_misses = 0,
+  chart_trust_hits = 0,
+  chart_trust_misses = 0,
+}
+
+if perf.OPTIONS.fg_cache_resume == nil then
+  perf.OPTIONS.fg_cache_resume = true
+  local seen = false
+  for i = 1, #perf.ORDER do
+    if perf.ORDER[i] == "fg_cache_resume" then
+      seen = true
+      break
+    end
+  end
+  if not seen then
+    perf.ORDER[#perf.ORDER + 1] = "fg_cache_resume"
+  end
+end
 
 local CHUNK = 32
 local MAX_CHUNKS = 1024        -- per request; the nearest to its centre are kept
@@ -30,33 +62,38 @@ local CHART_RADIUS = 96        -- tiles charted around a player-less character
 local RESOLUTIONS = { 2, 4, 8, 16, 32 } -- tiles per pixel
 
 -- Factorio's own chart colours (core/prototypes/utility-constants.lua, `chart`) for entities
--- whose prototype has no map colour.
-local DEFAULT_FRIENDLY = { 0, 97, 145 }
-local DEFAULT_ENEMY = { 255, 26, 26 }
-local GHOST = { 145, 97, 145 }
-local TREE = { 48, 99, 48 }
-local FRIENDLY_BY_TYPE = {
-  ["ammo-turret"] = { 202, 167, 24 }, ["electric-turret"] = { 217, 46, 46 },
-  ["fluid-turret"] = { 235, 117, 26 }, ["transport-belt"] = { 204, 161, 71 },
-  ["splitter"] = { 255, 209, 0 }, ["underground-belt"] = { 112, 92, 0 },
-  ["solar-panel"] = { 31, 33, 36 }, ["accumulator"] = { 122, 122, 122 }, ["wall"] = { 204, 217, 204 },
-  ["gate"] = { 128, 128, 128 }, ["heat-pipe"] = { 58, 130, 172 }, ["pipe"] = { 69, 130, 165 },
-  ["pipe-to-ground"] = { 25, 103, 150 }, ["pump"] = { 109, 154, 181 }, ["storage-tank"] = { 131, 166, 188 },
-  ["beacon"] = { 7, 68, 104 }, ["generator"] = { 0, 127, 160 }, ["fusion-generator"] = { 0, 127, 160 },
-  ["fusion-reactor"] = { 140, 160, 20 }, ["cargo-bay"] = { 78, 146, 198 },
-  ["cargo-landing-pad"] = { 103, 178, 235 }, ["space-platform-hub"] = { 103, 178, 235 },
-  ["roboport"] = { 211, 207, 136 },
-  ["straight-rail"] = { 140, 140, 140 }, ["half-diagonal-rail"] = { 140, 140, 140 },
-  ["curved-rail-a"] = { 140, 140, 140 }, ["curved-rail-b"] = { 140, 140, 140 },
-  ["legacy-straight-rail"] = { 140, 140, 140 }, ["legacy-curved-rail"] = { 140, 140, 140 },
-  ["elevated-straight-rail"] = { 186, 186, 186 }, ["elevated-half-diagonal-rail"] = { 186, 186, 186 },
-  ["elevated-curved-rail-a"] = { 186, 186, 186 }, ["elevated-curved-rail-b"] = { 186, 186, 186 },
-  ["rail-ramp"] = { 166, 166, 166 },
+-- whose prototype has no map colour, drawing layer order (highest layer wins per pixel), and
+-- prototype-derived caches (styles, tile_colours).
+local STYLE = {
+  DEFAULT_FRIENDLY = { 0, 97, 145 },
+  DEFAULT_ENEMY = { 255, 26, 26 },
+  GHOST = { 145, 97, 145 },
+  TREE = { 48, 99, 48 },
+  FRIENDLY_BY_TYPE = {
+    ["ammo-turret"] = { 202, 167, 24 }, ["electric-turret"] = { 217, 46, 46 },
+    ["fluid-turret"] = { 235, 117, 26 }, ["transport-belt"] = { 204, 161, 71 },
+    ["splitter"] = { 255, 209, 0 }, ["underground-belt"] = { 112, 92, 0 },
+    ["solar-panel"] = { 31, 33, 36 }, ["accumulator"] = { 122, 122, 122 }, ["wall"] = { 204, 217, 204 },
+    ["gate"] = { 128, 128, 128 }, ["heat-pipe"] = { 58, 130, 172 }, ["pipe"] = { 69, 130, 165 },
+    ["pipe-to-ground"] = { 25, 103, 150 }, ["pump"] = { 109, 154, 181 }, ["storage-tank"] = { 131, 166, 188 },
+    ["beacon"] = { 7, 68, 104 }, ["generator"] = { 0, 127, 160 }, ["fusion-generator"] = { 0, 127, 160 },
+    ["fusion-reactor"] = { 140, 160, 20 }, ["cargo-bay"] = { 78, 146, 198 },
+    ["cargo-landing-pad"] = { 103, 178, 235 }, ["space-platform-hub"] = { 103, 178, 235 },
+    ["roboport"] = { 211, 207, 136 },
+    ["straight-rail"] = { 140, 140, 140 }, ["half-diagonal-rail"] = { 140, 140, 140 },
+    ["curved-rail-a"] = { 140, 140, 140 }, ["curved-rail-b"] = { 140, 140, 140 },
+    ["legacy-straight-rail"] = { 140, 140, 140 }, ["legacy-curved-rail"] = { 140, 140, 140 },
+    ["elevated-straight-rail"] = { 186, 186, 186 }, ["elevated-half-diagonal-rail"] = { 186, 186, 186 },
+    ["elevated-curved-rail-a"] = { 186, 186, 186 }, ["elevated-curved-rail-b"] = { 186, 186, 186 },
+    ["rail-ramp"] = { 166, 166, 166 },
+  },
+  LAYER_ORE = 1,
+  LAYER_NATURE = 2,
+  LAYER_BUILDING = 3,
+  NATURE = { tree = true, ["simple-entity"] = true, cliff = true, fish = true, plant = true },
+  styles = {},
+  tile_colours = {},
 }
-
--- Drawing order: a pixel shows the highest layer covering it.
-local LAYER_ORE, LAYER_NATURE, LAYER_BUILDING = 1, 2, 3
-local NATURE = { tree = true, ["simple-entity"] = true, cliff = true, fish = true, plant = true }
 
 local function rgb(color)
   if not color then
@@ -67,19 +104,10 @@ local function rgb(color)
   return { math.floor(r * scale + 0.5), math.floor(g * scale + 0.5), math.floor(b * scale + 0.5) }
 end
 
-local function not_on_map(proto)
-  local ok, flags = pcall(function() return proto.flags end)
-  return ok and type(flags) == "table" and flags["not-on-map"] == true
-end
-
--- Derived only from prototypes (see registry.lua): name .. "|" .. side -> {colour, layer} or false.
-local styles = {}
-local tile_colours = {}
-
 -- side: "own" (the character's force), "neutral" or "enemy".
 local function style(e, side)
   local key = e.name .. "|" .. side
-  local s = styles[key]
+  local s = STYLE.styles[key]
   if s ~= nil then
     return s
   end
@@ -87,27 +115,27 @@ local function style(e, side)
   local t = e.type
   local colour
   if t == "entity-ghost" then
-    colour = GHOST
-  elseif not not_on_map(proto) then
+    colour = STYLE.GHOST
+  elseif not map_inval.not_on_map(proto) then
     if side == "own" then
-      colour = rgb(proto.friendly_map_color) or rgb(proto.map_color) or FRIENDLY_BY_TYPE[t] or DEFAULT_FRIENDLY
+      colour = rgb(proto.friendly_map_color) or rgb(proto.map_color) or STYLE.FRIENDLY_BY_TYPE[t] or STYLE.DEFAULT_FRIENDLY
     elseif side == "enemy" then
-      colour = rgb(proto.enemy_map_color) or rgb(proto.map_color) or DEFAULT_ENEMY
+      colour = rgb(proto.enemy_map_color) or rgb(proto.map_color) or STYLE.DEFAULT_ENEMY
     else
-      colour = rgb(proto.map_color) or (t == "tree" and TREE or nil)
+      colour = rgb(proto.map_color) or (t == "tree" and STYLE.TREE or nil)
     end
   end
-  local layer = t == "resource" and LAYER_ORE or (NATURE[t] and LAYER_NATURE or LAYER_BUILDING)
+  local layer = t == "resource" and STYLE.LAYER_ORE or (STYLE.NATURE[t] and STYLE.LAYER_NATURE or STYLE.LAYER_BUILDING)
   s = colour and { colour, layer } or false
-  styles[key] = s
+  STYLE.styles[key] = s
   return s
 end
 
 local function tile_colour(name)
-  local c = tile_colours[name]
+  local c = STYLE.tile_colours[name]
   if not c then
     c = rgb(prototypes.tile[name].map_color) or { 0, 0, 0 }
-    tile_colours[name] = c
+    STYLE.tile_colours[name] = c
   end
   return c
 end
@@ -181,23 +209,30 @@ end
 -- kept current by tracker.listeners (built and removed radars; M.tick drops removed ones every
 -- RADAR_PRUNE_TICKS, never the reads, which a module-local cache times). The scan starts again now and then (RADAR_RESCAN_TICKS) for radars made
 -- without an event. The same scan finds the cargo landing pads (reg.pads), which the map view
--- centres on when it switches to a planet (H23).
-local SCANNED = { "radar", "cargo-landing-pad" }
-local RADAR_REGION = 4 * CHUNK
-local RADAR_REGION_PRICE = 32       -- units for one square (16 chunks; ~0.4 ms on a busy base)
-local RADAR_SHARE = 0.3
-local RADAR_RESCAN_TICKS = 36000
-local RADAR_PRUNE_TICKS = 600    -- how often gone radars and pads leave the lists
+-- centres on when it switches to a planet (H23), and the vehicles that aren't rolling stock (cars, tanks,
+-- spidertrons: reg.vehicles), which the map draws as Factorio's chart does (`mtr` `v`; trains come from the
+-- train manager).
+local RADAR = {
+  SCANNED = { "radar", "cargo-landing-pad", "car", "spider-vehicle" },
+  MAP_VEHICLE = { car = true, ["spider-vehicle"] = true },
+  REGION = 4 * CHUNK,
+  REGION_PRICE = 32,       -- units for one square (16 chunks; ~0.4 ms on a busy base)
+  SHARE = 0.3,
+  RESCAN_TICKS = 36000,
+  PRUNE_TICKS = 600,       -- how often gone radars and pads leave the lists
+  reveal_of_proto = {},
+}
 
 local function radar_registry(surface)
   storage.f3d_radars = storage.f3d_radars or {}
   local reg = storage.f3d_radars[surface.index]
   if not reg then
-    reg = { list = {}, pads = {}, ring = 0, i = 0, empty = true, done = false }
+    reg = { list = {}, pads = {}, vehicles = {}, ring = 0, i = 0, empty = true, done = false }
     storage.f3d_radars[surface.index] = reg
-  elseif not reg.pads then
-    -- Kept from before the scan also looked for landing pads: scan again.
-    reg.pads, reg.done, reg.ring, reg.i, reg.empty = {}, false, 0, 0, true
+  elseif not reg.pads or not reg.vehicles then
+    -- Kept from before the scan also looked for landing pads or vehicles: scan again.
+    reg.pads, reg.vehicles = reg.pads or {}, {}
+    reg.done, reg.ring, reg.i, reg.empty = false, 0, 0, true
   end
   return reg
 end
@@ -223,21 +258,23 @@ end
 local function scan_radars(surface)
   local reg = radar_registry(surface)
   if reg.done then
-    if game.tick - (reg.done_tick or 0) < RADAR_RESCAN_TICKS then
+    if game.tick - (reg.done_tick or 0) < RADAR.RESCAN_TICKS then
       return
     end
     reg.done, reg.ring, reg.i, reg.empty = false, 0, 0, true
   end
-  while budget.can(RADAR_REGION_PRICE, "radars", RADAR_SHARE) do
-    budget.spend(RADAR_REGION_PRICE, "radars")
+  while budget.can(RADAR.REGION_PRICE, "radars", RADAR.SHARE) do
+    budget.spend(RADAR.REGION_PRICE, "radars")
     local rx, ry = ring_square(reg.ring, reg.i)
-    local area = { { rx * RADAR_REGION, ry * RADAR_REGION }, { (rx + 1) * RADAR_REGION, (ry + 1) * RADAR_REGION } }
+    local area = { { rx * RADAR.REGION, ry * RADAR.REGION }, { (rx + 1) * RADAR.REGION, (ry + 1) * RADAR.REGION } }
     if surface.count_entities_filtered({ area = area, limit = 1 }) > 0 then
       reg.empty = false
-      for _, r in pairs(surface.find_entities_filtered({ area = area, type = SCANNED })) do
+      for _, r in pairs(surface.find_entities_filtered({ area = area, type = RADAR.SCANNED })) do
         if r.unit_number then
           if r.type == "radar" then
             reg.list[r.unit_number] = r
+          elseif RADAR.MAP_VEHICLE[r.type] then
+            reg.vehicles[r.unit_number] = r
           else
             reg.pads[r.unit_number] = r
           end
@@ -257,7 +294,11 @@ end
 
 -- Built or removed radars and landing pads (tracker.listeners), on surfaces being kept.
 local function radar_touched(entity)
-  if not (entity and entity.valid and entity.unit_number) then
+  if not (entity and entity.valid) then
+    return
+  end
+  map_inval.on_radar_touched(entity)
+  if not entity.unit_number then
     return
   end
   local reg = storage.f3d_radars and storage.f3d_radars[entity.surface.index]
@@ -265,6 +306,8 @@ local function radar_touched(entity)
     reg.list[entity.unit_number] = entity
   elseif reg and reg.pads and entity.type == "cargo-landing-pad" then
     reg.pads[entity.unit_number] = entity
+  elseif reg and reg.vehicles and RADAR.MAP_VEHICLE[entity.type] then
+    reg.vehicles[entity.unit_number] = entity
   end
 end
 tracker.listeners[#tracker.listeners + 1] = radar_touched
@@ -284,13 +327,12 @@ local function radars_of(surface, force)
 end
 
 -- How many chunks round itself a radar keeps revealed: its prototype's, the same on every peer.
-local reveal_of_proto = {}
 local function reveal_of(r)
-  local d = reveal_of_proto[r.name]
+  local d = RADAR.reveal_of_proto[r.name]
   if not d then
     local okd, v = pcall(function() return r.prototype.max_distance_of_nearby_sector_revealed end)
     d = okd and tonumber(v) or 3
-    reveal_of_proto[r.name] = d
+    RADAR.reveal_of_proto[r.name] = d
   end
   return d
 end
@@ -305,6 +347,11 @@ local function prune_radars(reg)
   for unit, pad in pairs(reg.pads or {}) do
     if not pad.valid then
       reg.pads[unit] = nil
+    end
+  end
+  for unit, v in pairs(reg.vehicles or {}) do
+    if not v.valid then
+      reg.vehicles[unit] = nil
     end
   end
 end
@@ -353,26 +400,28 @@ end
 
 -- roboport_sees for what is only sent (the remote view's filter, the map's trains): kept one to two
 -- seconds per chunk (spread, so the chunks round the view aren't all read again in one tick).
-local ROBOPORT_SEEN_TICKS = 60
-local rp_seen = {}  -- "si,force,cx,cy" -> {seen, until}
-local rp_seen_count = 0
-local rp_lookups = 0     -- roboport_sees calls made (the map trains' job prices them)
+local RP_SEEN = {
+  ttl = 60,
+  map = {},  -- "si,force,cx,cy" -> {seen, until}
+  count = 0,
+  lookups = 0, -- roboport_sees calls made (the map trains' job prices them)
+}
 
 local function roboport_seen(surface, force, cx, cy)
   local key = surface.index .. "," .. force.name .. "," .. cx .. "," .. cy
-  local hit = rp_seen[key]
+  local hit = RP_SEEN.map[key]
   if hit and game.tick < hit[2] then
     return hit[1]
   end
   if not hit then
-    if rp_seen_count >= 8192 then
-      rp_seen, rp_seen_count = {}, 0
+    if RP_SEEN.count >= 8192 then
+      RP_SEEN.map, RP_SEEN.count = {}, 0
     end
-    rp_seen_count = rp_seen_count + 1
+    RP_SEEN.count = RP_SEEN.count + 1
   end
-  rp_lookups = rp_lookups + 1
+  RP_SEEN.lookups = RP_SEEN.lookups + 1
   local seen = roboport_sees(surface, force, cx, cy)
-  rp_seen[key] = { seen, game.tick + ROBOPORT_SEEN_TICKS + (cx * 7 + cy * 13) % ROBOPORT_SEEN_TICKS }
+  RP_SEEN.map[key] = { seen, game.tick + RP_SEEN.ttl + (cx * 7 + cy * 13) % RP_SEEN.ttl }
   return seen
 end
 
@@ -425,6 +474,7 @@ function M.reset()
   storage.f3d.map_rp_next = nil
   storage.f3d.lpad_wait = nil
   storage.f3d.msearch = nil
+  map_inval.reset()
 end
 
 ---------------------------------------------------------------------------------------------
@@ -432,22 +482,28 @@ end
 -- logistic networks, turret coverage, train stop names, rail signal states, recipe icons, worker
 -- robots), sent with each chunk's chart.
 
-local MAX_OVERLAY = 400 -- per chunk
-local TURRET_TYPES = { ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true }
-local SIGNAL_TYPES = { ["rail-signal"] = true, ["rail-chain-signal"] = true }
-local ROBOT_TYPES = { "construction-robot", "logistic-robot" }
-local OVERLAY_TYPES = {
-  "electric-pole", "ammo-turret", "electric-turret", "fluid-turret",
-  "roboport", "train-stop", "rail-signal", "rail-chain-signal",
-  "assembling-machine", "furnace",
+local OV = {
+  MAX = 400, -- per chunk
+  TURRET_TYPES = { ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true },
+  SIGNAL_TYPES = { ["rail-signal"] = true, ["rail-chain-signal"] = true },
+  ROBOT_TYPES = { "construction-robot", "logistic-robot" },
+  TYPES = {
+    "electric-pole", "ammo-turret", "electric-turret", "fluid-turret",
+    "roboport", "train-stop", "rail-signal", "rail-chain-signal",
+    "assembling-machine", "furnace",
+  },
+  SET = {},
+  -- Derived only from prototypes: name -> radius (or {logistic, construction}), false for none.
+  radii = {},
+  NO_STOP_LIMIT = 4294967295, -- how 2.1 reads a stop without a limit
 }
-M.ROBOT_TYPES = ROBOT_TYPES
+for _, t in ipairs(OV.TYPES) do
+  OV.SET[t] = true
+end
+M.ROBOT_TYPES = OV.ROBOT_TYPES
 -- fn(surface, force name, x0, y0, x1, y1) -> the force's robots in that box, or nil when it can't say
 -- (movers.lua sets it: the movers its last search found, where the search covered the box).
 M.robots_in = nil
-
--- Derived only from prototypes: name -> radius (or {logistic, construction}), false for none.
-local radii = {}
 
 local function first_number(proto, getters)
   for _, get in ipairs(getters) do
@@ -460,7 +516,7 @@ local function first_number(proto, getters)
 end
 
 local function radius(proto, t)
-  local r = radii[proto.name]
+  local r = OV.radii[proto.name]
   if r ~= nil then
     return r
   end
@@ -469,7 +525,7 @@ local function radius(proto, t)
       function(p) return p.get_supply_area_distance() end,
       function(p) return p.supply_area_distance end,
     })
-  elseif TURRET_TYPES[t] then
+  elseif OV.TURRET_TYPES[t] then
     r = first_number(proto, {
       function(p) return p.attack_parameters.range end,
       function(p) return p.turret_range end,
@@ -485,8 +541,8 @@ local function radius(proto, t)
     })
     r = (l or c) and { l or 0, c or 0 } or false
   end
-  radii[proto.name] = r or false
-  return radii[proto.name]
+  OV.radii[proto.name] = r or false
+  return OV.radii[proto.name]
 end
 
 local function rounded(v)
@@ -506,13 +562,13 @@ local function overlay(found, own, x0, y0, ya, yb, out, signals)
     return p.x >= x0 and p.x < x0 + CHUNK and p.y >= ya and p.y < yb
   end
   for _, e in pairs(found) do
-    if #out + #signals >= MAX_OVERLAY then
+    if #out + #signals >= OV.MAX then
       break
     end
     if e.force.name == own and inside(e.position) then
       local t = e.type
       local x, y = world.fixed(e.position.x), world.fixed(e.position.y)
-      if t == "electric-pole" or TURRET_TYPES[t] then
+      if t == "electric-pole" or OV.TURRET_TYPES[t] then
         local r = radius(e.prototype, t)
         if r then
           out[#out + 1] = { t == "electric-pole" and "e" or "t", x, y, rounded(r) }
@@ -522,7 +578,7 @@ local function overlay(found, own, x0, y0, ya, yb, out, signals)
           local ok, connector = pcall(e.get_wire_connector, defines.wire_connector_id.pole_copper, false)
           for _, c in pairs(ok and connector and connector.connections or {}) do
             local other = c.target.owner
-            if other.unit_number and e.unit_number and other.unit_number > e.unit_number and #out < MAX_OVERLAY then
+            if other.unit_number and e.unit_number and other.unit_number > e.unit_number and #out < OV.MAX then
               out[#out + 1] = { "w", x, y, world.fixed(other.position.x), world.fixed(other.position.y) }
             end
           end
@@ -532,7 +588,7 @@ local function overlay(found, own, x0, y0, ya, yb, out, signals)
         if r then
           out[#out + 1] = { "l", x, y, rounded(r[1]), rounded(r[2]) }
         end
-      elseif t == "train-stop" or SIGNAL_TYPES[t] then
+      elseif t == "train-stop" or OV.SIGNAL_TYPES[t] then
         -- (A stop's name and whether it is disabled or full change without an event, as a signal's state.)
         signals[#signals + 1] = { e, x, y }
       elseif t == "assembling-machine" or t == "furnace" then
@@ -547,7 +603,6 @@ end
 
 -- A train stop's map label (Factorio's chart_train_stop_*_text_color): 1 disabled by its circuit
 -- condition (red), 2 full, as many trains on the way as its limit (blue), 0 neither (white).
-local NO_STOP_LIMIT = 4294967295 -- how 2.1 reads a stop without a limit
 local function stop_state(e)
   local okd, disabled = pcall(function()
     local cb = e.get_control_behavior()
@@ -558,7 +613,7 @@ local function stop_state(e)
   end
   local okf, full = pcall(function()
     local limit = e.trains_limit
-    return limit ~= nil and limit < NO_STOP_LIMIT and e.trains_count >= limit
+    return limit ~= nil and limit < OV.NO_STOP_LIMIT and e.trains_count >= limit
   end)
   return (okf and full) and 2 or 0
 end
@@ -570,7 +625,7 @@ local function live_overlay(surface, own, x0, y0, fixed_part, signals)
     out[i] = row
   end
   for _, sig in ipairs(signals) do
-    if #out >= MAX_OVERLAY then
+    if #out >= OV.MAX then
       break
     end
     local e = sig[1]
@@ -587,15 +642,15 @@ local function live_overlay(surface, own, x0, y0, fixed_part, signals)
       out[#out + 1] = row
     end
   end
-  if #out < MAX_OVERLAY then
+  if #out < OV.MAX then
     -- (From the movers' last search where it covers the chunk (M.robots_in, set by movers.lua): a
     -- search of the chunk for every chunk asked for was the other half of a refresh's cost.)
     local robots = M.robots_in and M.robots_in(surface, own, x0, y0, x0 + CHUNK, y0 + CHUNK)
       or surface.find_entities_filtered({
-        area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = ROBOT_TYPES, force = own, limit = MAX_OVERLAY - #out,
+        area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = OV.ROBOT_TYPES, force = own, limit = OV.MAX - #out,
       })
     for _, e in pairs(robots) do
-      if #out >= MAX_OVERLAY then
+      if #out >= OV.MAX then
         break
       end
       out[#out + 1] = { "b", world.fixed(e.position.x), world.fixed(e.position.y) }
@@ -615,16 +670,152 @@ end
 -- depends on this cache.
 local CHART_KEEP_TICKS = 1800
 local CHART_CACHE_MAX = 4096
-local chart_cache = {}  -- "si,cx,cy,res" -> {tick, count, own, pal, px, ov, signals}
-local chart_cached = 0
+local chart_cache = {} -- "si,cx,cy,res" -> {tick, rv, count, own, pal, px, ov, signals, ...}
+local CC = { map = chart_cache, count = 0, order = {}, head = 1, tail = 0 }
+local OC = { map = {}, count = 0, order = {}, head = 1, tail = 0 } -- "si,cx,cy" -> {tick, rv, count, own, ov, ov_json_inner, signals}
+local hooked_events = {}
+
+local function hook_event(id, fn)
+  if not id then
+    return
+  end
+  local cur = script.get_event_handler(id)
+  if cur and cur == hooked_events[id] then
+    return
+  end
+  local before = cur
+  local function wrapper(event)
+    if before then
+      before(event)
+    end
+    fn(event)
+  end
+  hooked_events[id] = wrapper
+  script.on_event(id, wrapper)
+end
 
 local function chart_key(si, cx, cy, res)
   return si .. "," .. cx .. "," .. cy .. "," .. res
 end
 
+local function ov_key(si, cx, cy)
+  return si .. "," .. cx .. "," .. cy
+end
+
+local function ensure_ov_json(entry)
+  if entry.ov_json_inner == nil then
+    entry.ov_json_inner = (entry.ov and #entry.ov > 0) and helpers.table_to_json(entry.ov):sub(2, -2) or ""
+  end
+  return entry.ov_json_inner
+end
+
+local function ensure_hit_json(hit)
+  if hit.pal_json == nil then
+    hit.pal_json = helpers.table_to_json(hit.pal)
+    hit.px_json = helpers.table_to_json(hit.px)
+    hit.rc_json = hit.rc and helpers.table_to_json(hit.rc) or nil
+  end
+  ensure_ov_json(hit)
+end
+
+local function put_chart_cache(key, hit, fifo, cx, cy)
+  if fifo then
+    ensure_hit_json(hit)
+    local o34 = map_inval.map034()
+    if o34 and cx and cy then
+      hit.exp = game.tick + map_inval.keep_ttl(cx, cy)
+    end
+    local existing = chart_cache[key]
+    if existing then
+      if o34 and existing.seq then
+        CC.order[existing.seq] = nil
+      end
+    else
+      if o34 then
+        CC.map = chart_cache
+        map_inval.prune_fifo_expired(CC, game.tick)
+      end
+      while CC.count >= CHART_CACHE_MAX and CC.head <= CC.tail do
+        local oldk = CC.order[CC.head]
+        CC.order[CC.head] = nil
+        CC.head = CC.head + 1
+        if oldk and chart_cache[oldk] then
+          chart_cache[oldk] = nil
+          CC.count = CC.count - 1
+        end
+      end
+      if CC.count >= CHART_CACHE_MAX then
+        chart_cache, CC.count = {}, 0
+        CC.map = chart_cache
+        CC.order, CC.head, CC.tail = {}, 1, 0
+      end
+      CC.count = CC.count + 1
+    end
+    if CC.head > CC.tail then
+      CC.head, CC.tail = 1, 0
+    end
+    CC.tail = CC.tail + 1
+    if o34 then
+      hit.seq = CC.tail
+    end
+    CC.order[CC.tail] = key
+    chart_cache[key] = hit
+    return
+  end
+  if not chart_cache[key] then
+    if CC.count >= CHART_CACHE_MAX then
+      chart_cache, CC.count = {}, 0
+      CC.map = chart_cache
+    end
+    CC.count = CC.count + 1
+  end
+  chart_cache[key] = hit
+end
+
+local function put_overlay_cache(okey, entry, cx, cy)
+  ensure_ov_json(entry)
+  local o34 = map_inval.map034()
+  if o34 and cx and cy then
+    entry.exp = game.tick + map_inval.keep_ttl(cx, cy)
+  end
+  local existing = OC.map[okey]
+  if existing then
+    if o34 and existing.seq then
+      OC.order[existing.seq] = nil
+    end
+  else
+    if o34 then
+      map_inval.prune_fifo_expired(OC, game.tick)
+    end
+    while OC.count >= CHART_CACHE_MAX and OC.head <= OC.tail do
+      local oldk = OC.order[OC.head]
+      OC.order[OC.head] = nil
+      OC.head = OC.head + 1
+      if oldk and OC.map[oldk] then
+        OC.map[oldk] = nil
+        OC.count = OC.count - 1
+      end
+    end
+    if OC.count >= CHART_CACHE_MAX then
+      OC.map, OC.count = {}, 0
+      OC.order, OC.head, OC.tail = {}, 1, 0
+    end
+    OC.count = OC.count + 1
+  end
+  if OC.head > OC.tail then
+    OC.head, OC.tail = 1, 0
+  end
+  OC.tail = OC.tail + 1
+  if o34 then
+    entry.seq = OC.tail
+  end
+  OC.order[OC.tail] = okey
+  OC.map[okey] = entry
+end
+
 -- Something was built, mined, rotated or destroyed: its chunk's charts are made again.
 -- A chunk's entity count as its chart found it, by chart key, in storage.f3d_charts (every client's,
--- like storage.f3d_radars): {tick, count, force name}. A chart younger than M.chart_trust ticks of a
+-- like storage.f3d_radars): {tick, count, force name[, done_rv]}. A chart younger than M.chart_trust ticks of a
 -- chunk nothing was built, mined, rotated or destroyed in since (tracker.listeners forget it) is
 -- trusted and its count not read again: the count was most of what a minimap refresh cost
 -- (count_entities_filtered over every chunk asked for, a thousand a request, 1 ms a tick at
@@ -632,46 +823,319 @@ end
 -- (A field for tests: 0 counts every time, as before.)
 M.chart_trust = 1200
 
-local function trusted_count(key, own)
-  local c = storage.f3d_charts and storage.f3d_charts[key]
-  if c and c[3] == own and game.tick - c[1] < M.chart_trust then
+local function prune_storage_charts(charts)
+  local now = game.tick
+  local keep = 0
+  for k, v in pairs(charts) do
+    if k ~= "n" and k ~= "_o" and k ~= "_h" and k ~= "_t" then
+      if type(v) == "table" and now - (v[1] or 0) < M.chart_trust then
+        keep = keep + 1
+      else
+        charts[k] = nil
+      end
+    end
+  end
+  if keep > CHART_CACHE_MAX then
+    local entries = {}
+    for k, v in pairs(charts) do
+      if k ~= "n" and k ~= "_o" and k ~= "_h" and k ~= "_t" and type(v) == "table" then
+        entries[#entries + 1] = { k, v[1] or 0 }
+      end
+    end
+    table.sort(entries, function(a, b)
+      if a[2] ~= b[2] then
+        return a[2] < b[2]
+      end
+      return a[1] < b[1]
+    end)
+    local drop = math.floor(#entries / 2)
+    for i = 1, drop do
+      charts[entries[i][1]] = nil
+      keep = keep - 1
+    end
+  end
+  charts.n = keep
+end
+
+local function remember_count(key, own, count, done_rv, cx, cy)
+  local o34 = map_inval.map034()
+  local charts = storage.f3d_charts
+  if not charts then
+    charts = o34 and { n = 0, _o = {}, _h = 1, _t = 0 } or { n = 0 }
+    storage.f3d_charts = charts
+  elseif o34 and not charts._o then
+    charts._o, charts._h, charts._t = {}, 1, 0
+  end
+  local existing = charts[key]
+  if not o34 then
+    if not existing then
+      charts.n = (charts.n or 0) + 1
+      if charts.n > CHART_CACHE_MAX then
+        if perf.on("fg_cache_resume") then
+          prune_storage_charts(charts)
+          charts.n = (charts.n or 0) + 1
+        else
+          -- (Emptied rather than pruned: a request's chunks are counted again, once.)
+          charts = { n = 1 }
+          storage.f3d_charts = charts
+        end
+      end
+    end
+    local keep_rv = done_rv or (existing and existing[4]) or nil
+    charts[key] = keep_rv and { game.tick, count, own, keep_rv } or { game.tick, count, own }
+    return
+  end
+  map_inval.put_storage_chart_034(charts, key, existing, own, count, done_rv, cx, cy)
+end
+
+local function trusted_count(key, own, si, cx, cy)
+  local ttl = map_inval.trust_ttl(cx, cy)
+  if ttl <= 0 then
+    return nil
+  end
+  local charts = storage.f3d_charts
+  if not charts then
+    return nil
+  end
+  local now = game.tick
+  local c = charts[key]
+  if c and c[3] == own and now - c[1] < ttl then
     return c[2]
+  end
+  if perf.on("fg_cache_resume") and si and cx and cy then
+    for _, r in ipairs(RESOLUTIONS) do
+      local ck = chart_key(si, cx, cy, r)
+      local oc = charts[ck]
+      if oc and oc[3] == own and now - oc[1] < ttl then
+        remember_count(key, own, oc[2], nil, cx, cy)
+        charts[key][1] = oc[1]
+        if charts[key][5] ~= nil and oc[5] ~= nil then
+          charts[key][5] = oc[5]
+        end
+        return oc[2]
+      end
+    end
   end
   return nil
 end
 
-local function remember_count(key, own, count)
+local function has_trusted_meta(si, cx, cy, res, own)
+  local ttl = map_inval.trust_ttl(cx, cy)
+  if ttl <= 0 then
+    return false
+  end
   local charts = storage.f3d_charts
   if not charts then
-    charts = { n = 0 }
-    storage.f3d_charts = charts
+    return false
   end
-  if not charts[key] then
-    charts.n = (charts.n or 0) + 1
-    if charts.n > CHART_CACHE_MAX then
-      -- (Emptied rather than pruned: a request's chunks are counted again, once.)
-      charts = { n = 1 }
-      storage.f3d_charts = charts
+  local now = game.tick
+  local c = charts[chart_key(si, cx, cy, res)]
+  if c and c[3] == own and now - c[1] < ttl then
+    return true
+  end
+  for _, r in ipairs(RESOLUTIONS) do
+    local oc = charts[chart_key(si, cx, cy, r)]
+    if oc and oc[3] == own and now - oc[1] < ttl then
+      return true
     end
   end
-  charts[key] = { game.tick, count, own }
+  return false
+end
+
+local function has_done_meta(si, cx, cy, res, own, cur_rv, has_st)
+  local charts = storage.f3d_charts
+  local c = charts and charts[chart_key(si, cx, cy, res)]
+  return c ~= nil and c[3] == own and c[4] ~= false and c[4] == cur_rv
+      and (has_st or game.tick - c[1] < map_inval.keep_ttl(cx, cy))
+end
+
+local function has_any_done_meta(si, cx, cy, own, cur_rv, has_st)
+  local charts = storage.f3d_charts
+  if not charts then
+    return false
+  end
+  local ttl = map_inval.keep_ttl(cx, cy)
+  local now = game.tick
+  for _, r in ipairs(RESOLUTIONS) do
+    local c = charts[chart_key(si, cx, cy, r)]
+    if c and c[3] == own and c[4] ~= false and c[4] == cur_rv and (has_st or now - c[1] < ttl) then
+      return true
+    end
+  end
+  return false
+end
+
+local function invalidate_chunk(si, cx, cy)
+  local charts = storage.f3d_charts
+  local changed = false
+  for _, res in ipairs(RESOLUTIONS) do
+    local key = chart_key(si, cx, cy, res)
+    local cached = chart_cache[key]
+    if cached then
+      if cached.seq then
+        CC.order[cached.seq] = nil
+      end
+      chart_cache[key] = nil
+      CC.count = math.max(0, CC.count - 1)
+      changed = true
+    end
+    local old = charts and charts[key]
+    if old then
+      if old[6] and charts._o then
+        charts._o[old[6]] = nil
+      end
+      charts[key] = nil
+      if charts.n and charts.n > 0 then
+        charts.n = charts.n - 1
+      end
+      changed = true
+    end
+  end
+  local okey = ov_key(si, cx, cy)
+  local oentry = OC.map[okey]
+  if oentry then
+    if oentry.seq then
+      OC.order[oentry.seq] = nil
+    end
+    OC.map[okey] = nil
+    OC.count = math.max(0, OC.count - 1)
+    changed = true
+  end
+  local m = storage.f3d and storage.f3d.map
+  if m and m.job and m.job.cx == cx and m.job.cy == cy then
+    local ms = m.si or (world.surface() and world.surface().index)
+    if ms == si then
+      m.job.dirty = true
+      changed = true
+    end
+  end
+  if changed then
+    M.counts.invalidations = M.counts.invalidations + 1
+    map_inval.note_count("map_inval")
+  end
+end
+
+map_inval.init({
+  map = M,
+  chunk = CHUNK,
+  chart_keep_ticks = CHART_KEEP_TICKS,
+  chart_cache_max = CHART_CACHE_MAX,
+  overlay_set = OV.SET,
+  map_vehicle = RADAR.MAP_VEHICLE,
+  invalidate_chunk = invalidate_chunk,
+})
+
+local function invalidate_surface(si)
+  local prefix = si .. ","
+  local plen = #prefix
+  for k, v in pairs(chart_cache) do
+    if k:sub(1, plen) == prefix then
+      if v and v.seq then
+        CC.order[v.seq] = nil
+      end
+      chart_cache[k] = nil
+      CC.count = math.max(0, CC.count - 1)
+    end
+  end
+  for k, v in pairs(OC.map) do
+    if k:sub(1, plen) == prefix then
+      if v and v.seq then
+        OC.order[v.seq] = nil
+      end
+      OC.map[k] = nil
+      OC.count = math.max(0, OC.count - 1)
+    end
+  end
+  local charts = storage.f3d_charts
+  if charts then
+    for k, v in pairs(charts) do
+      if k ~= "n" and k ~= "_o" and k ~= "_h" and k ~= "_t" and k:sub(1, plen) == prefix then
+        if type(v) == "table" and v[6] and charts._o then
+          charts._o[v[6]] = nil
+        end
+        charts[k] = nil
+        if charts.n and charts.n > 0 then
+          charts.n = charts.n - 1
+        end
+      end
+    end
+  end
+  map_inval.clear_rp_cell_cache(si)
 end
 
 local function chunk_touched(entity)
   if not (entity and entity.valid) then
     return
   end
-  local p, si = entity.position, entity.surface.index
-  local cx, cy = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
-  local charts = storage.f3d_charts
-  for _, res in ipairs(RESOLUTIONS) do
-    local key = chart_key(si, cx, cy, res)
-    if chart_cache[key] then
-      chart_cache[key] = nil
-      chart_cached = chart_cached - 1
+  local o34 = map_inval.map034()
+  if o34 and map_inval.touched_skip_entity(entity) then
+    M.counts.touched_skipped = M.counts.touched_skipped + 1
+    map_inval.note_count("map_touched_skipped")
+    return
+  end
+  local si = entity.surface.index
+  if not perf.on("fg_cache_resume") then
+    local p = entity.position
+    local cx, cy = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
+    local charts = storage.f3d_charts
+    for _, res in ipairs(RESOLUTIONS) do
+      local key = chart_key(si, cx, cy, res)
+      local cached = chart_cache[key]
+      if cached then
+        if cached.seq then
+          CC.order[cached.seq] = nil
+        end
+        chart_cache[key] = nil
+        CC.count = CC.count - 1
+      end
+      local old = charts and charts[key]
+      if old then
+        if old[6] and charts._o then
+          charts._o[old[6]] = nil
+        end
+        charts[key] = nil
+        if charts.n and charts.n > 0 then
+          charts.n = charts.n - 1
+        end
+      end
     end
-    if charts and charts[key] then
-      charts[key] = nil
+    return
+  end
+  local p = entity.position
+  local x1, y1, x2, y2 = p.x, p.y, p.x, p.y
+  local okb, box
+  if o34 then
+    okb, box = pcall(map_inval.read_bounding_box, entity)
+  else
+    okb, box = pcall(function() return entity.bounding_box end)
+  end
+  if okb and box and box.left_top and box.right_bottom then
+    x1 = math.min(x1, tonumber(box.left_top.x or box.left_top[1]) or x1)
+    y1 = math.min(y1, tonumber(box.left_top.y or box.left_top[2]) or y1)
+    x2 = math.max(x2, tonumber(box.right_bottom.x or box.right_bottom[1]) or x2)
+    y2 = math.max(y2, tonumber(box.right_bottom.y or box.right_bottom[2]) or y2)
+  end
+  local cx1, cy1 = math.floor(x1 / CHUNK), math.floor(y1 / CHUNK)
+  local cx2 = math.max(cx1, math.floor((x2 - 0.001) / CHUNK))
+  local cy2 = math.max(cy1, math.floor((y2 - 0.001) / CHUNK))
+  for cy = cy1, cy2 do
+    for cx = cx1, cx2 do
+      invalidate_chunk(si, cx, cy)
+    end
+  end
+  if entity.type == "electric-pole" then
+    local okc, connector = pcall(entity.get_wire_connector, defines.wire_connector_id.pole_copper, false)
+    if okc and connector then
+      for _, conn in pairs(connector.connections or {}) do
+        local other = conn.target and conn.target.owner
+        if other and other.valid and other.surface.index == si then
+          local op = other.position
+          local ocx, ocy = math.floor(op.x / CHUNK), math.floor(op.y / CHUNK)
+          if ocx < cx1 or ocx > cx2 or ocy < cy1 or ocy > cy2 then
+            invalidate_chunk(si, ocx, ocy)
+          end
+        end
+      end
     end
   end
 end
@@ -687,7 +1151,13 @@ tracker.listeners[#tracker.listeners + 1] = chunk_touched
 -- the game only (counts), so it moves the same way on every peer; the pixels being built are
 -- module-local (`scratches`, one per client), as they only decide what is sent. A cached chart (chart_cache) is still
 -- walked through slice by slice and priced the same, it just reads nothing.
-local MAP_SHARE = 0.6
+local MAP_SLICE = {
+  SHARE = 0.6,
+  SHARE_WALK = 0.3,
+  CHARTS_PER_TICK = 2,
+  CHARTS_WALK = 1,
+  WALK_HOLD_TICKS = 30,
+}
 local scratches = {}  -- client port -> {id, cached, pal, index, px, layers, ov, signals}
 
 local function strips_for(count)
@@ -700,9 +1170,20 @@ local function strips_for(count)
 end
 
 -- What the job's next slice costs, in units.
-local function job_price(job, res)
+local function job_price(job, res, si, own)
+  local fg = perf.on("fg_cache_resume")
   if job.step < 0 then
+    if fg and si and own and has_trusted_meta(si, job.cx, job.cy, res, own) then
+      return 1
+    end
     return 2
+  elseif job.same then
+    if fg and job.cached then
+      return 1
+    end
+    return 4
+  elseif fg and job.cached then
+    return 1
   elseif job.step == 0 then
     local n = CHUNK / res
     return 1 + math.ceil(n * n / budget.TILES_PER_UNIT)
@@ -722,20 +1203,83 @@ local function colour_index(sc, c)
 end
 
 -- chart_same (perf.lua): each chart carries a stamp (`st`) of what its picture was made from: the chunk's
--- change count (world.rev: every build, mine, rotation, death and tile change there), its entity count and the
--- resolution. A client that holds pictures names their stamps in its request (`map` h), and a chunk whose stamp
--- is still the same is answered with `same` (the live parts only: pollution, signals, robots) instead of the
--- picture again; the cache keeps a picture until something touched the chunk or its count changed, not
--- CHART_KEEP_TICKS, so the job finds it and reads nothing. The minimap asks for its whole area every few
--- seconds: the picture remade every 30 s and sent again was most of what it cost.
-local RES_INDEX = { [2] = 0, [4] = 1, [8] = 2, [16] = 3, [32] = 4 }
+-- change count (world.rev: every build, mine, rotation, death and tile change there) and its entity count,
+-- decoupled from zoom resolution so zooming out never invalidates sharper cached tiles. A client that holds
+-- pictures names their stamps in its request (`map` h), and a chunk whose stamp is still the same is answered
+-- with `same` (the live parts only: pollution, signals, robots) instead of the picture again; the cache keeps a
+-- picture until something touched the chunk or its count changed, not CHART_KEEP_TICKS, so the job finds it
+-- and reads nothing.
+local RES_CELL = 8
 
-local function stamp_of(si, cx, cy, count, res)
+local function stamp_of(si, cx, cy, count, _res)
   local rv = world.rev(si, cx .. "," .. cy)
   if rv >= 1073741824 or count >= 1048576 then
     return nil -- (past what a double holds exactly)
   end
-  return (rv * 1048576 + count) * 8 + (RES_INDEX[res] or 0)
+  return rv * 1048576 + count
+end
+
+local function add_resource_cell(res_cells, e)
+  local p = e.position
+  local okp, proto = pcall(function() return e.prototype end)
+  if not (okp and proto) then
+    return
+  end
+  local cx8 = math.floor(p.x / RES_CELL)
+  local cy8 = math.floor(p.y / RES_CELL)
+  local name = e.name
+  local k = name .. ":" .. cx8 .. ":" .. cy8
+  local cell = res_cells[k]
+  if not cell then
+    local okr, sr = pcall(function() return proto.resource_patch_search_radius end)
+    local r = math.max(1, math.floor((okr and tonumber(sr)) or 3))
+    local oki, inf = pcall(function() return proto.infinite_resource end)
+    local okn, norm = pcall(function() return proto.normal_resource_amount end)
+    local nval = (okn and tonumber(norm)) or 1
+    if nval <= 0 then
+      nval = 1
+    end
+    cell = {
+      n = name, x = cx8, y = cy8, a = 0, c = 0, r = r,
+      sx = 0, sy = 0, inf = (oki and inf) and true or false, norm = nval, ysum = 0,
+    }
+    res_cells[k] = cell
+  end
+  local oka, amt = pcall(function() return e.amount end)
+  local amount = (oka and tonumber(amt)) or 0
+  cell.a = cell.a + amount
+  cell.c = cell.c + 1
+  cell.sx = cell.sx + p.x
+  cell.sy = cell.sy + p.y
+  if cell.inf then
+    cell.ysum = cell.ysum + amount / cell.norm * 100
+  end
+end
+
+local function pack_resources(res_cells)
+  if not res_cells then
+    return nil
+  end
+  local out = {}
+  for _, cell in pairs(res_cells) do
+    local row = {
+      cell.n, cell.x, cell.y, math.floor(cell.a + 0.5), cell.c, cell.r,
+      world.fixed(cell.sx / cell.c), world.fixed(cell.sy / cell.c),
+    }
+    if cell.inf then
+      row[9] = math.floor(cell.ysum + 0.5)
+    end
+    out[#out + 1] = row
+  end
+  if #out == 0 then
+    return nil
+  end
+  table.sort(out, function(a, b)
+    if a[1] ~= b[1] then return a[1] < b[1] end
+    if a[2] ~= b[2] then return a[2] < b[2] end
+    return a[3] < b[3]
+  end)
+  return out
 end
 
 local function live_parts(msg, surface, own, cx, cy, hit)
@@ -751,15 +1295,144 @@ local function live_parts(msg, surface, own, cx, cy, hit)
   end
 end
 
+local function live_parts_text(surface, own, cx, cy, fixed_count, ov_json_inner, signals)
+  local x0, y0 = cx * CHUNK, cy * CHUNK
+  local okp, pollution = pcall(surface.get_pollution, { x0 + 16, y0 + 16 })
+  local pol_str = (okp and pollution and pollution >= 0.5) and (',"pol":' .. math.floor(pollution + 0.5)) or ""
+  local live_rows = {}
+  for _, sig in ipairs(signals) do
+    if fixed_count + #live_rows >= OV.MAX then
+      break
+    end
+    local e = sig[1]
+    if e.valid and e.type == "train-stop" then
+      live_rows[#live_rows + 1] = { "s", sig[2], sig[3], e.backer_name or "", stop_state(e) }
+    elseif e.valid then
+      local ok, state = pcall(function() return e.signal_state end)
+      local row = { "g", sig[2], sig[3], ok and state or 0 }
+      if e.type == "rail-chain-signal" then
+        local okc, chain = pcall(function() return e.chain_signal_state end)
+        row[5] = okc and chain or 0
+      end
+      live_rows[#live_rows + 1] = row
+    end
+  end
+  if fixed_count + #live_rows < OV.MAX then
+    local robots = M.robots_in and M.robots_in(surface, own, x0, y0, x0 + CHUNK, y0 + CHUNK)
+      or surface.find_entities_filtered({
+        area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = OV.ROBOT_TYPES, force = own,
+        limit = OV.MAX - (fixed_count + #live_rows),
+      })
+    for _, e in pairs(robots) do
+      if fixed_count + #live_rows >= OV.MAX then
+        break
+      end
+      live_rows[#live_rows + 1] = { "b", world.fixed(e.position.x), world.fixed(e.position.y) }
+    end
+  end
+  local ov_str = ""
+  if #live_rows == 0 then
+    if ov_json_inner and ov_json_inner ~= "" then
+      ov_str = ',"ov":[' .. ov_json_inner .. ']'
+    end
+  else
+    local live_inner = helpers.table_to_json(live_rows):sub(2, -2)
+    if ov_json_inner and ov_json_inner ~= "" then
+      ov_str = ',"ov":[' .. ov_json_inner .. ',' .. live_inner .. ']'
+    else
+      ov_str = ',"ov":[' .. live_inner .. ']'
+    end
+  end
+  return pol_str, ov_str
+end
+
+local function send_chart_fast(surface, own, cx, cy, n, hit, st)
+  ensure_hit_json(hit)
+  local pol_str, ov_str = live_parts_text(surface, own, cx, cy, #hit.ov, hit.ov_json_inner, hit.signals)
+  local fields = ',"cx":' .. cx .. ',"cy":' .. cy .. ',"n":' .. n
+    .. ',"pal":' .. hit.pal_json .. ',"px":' .. hit.px_json .. ',"si":' .. surface.index
+    .. (st and (',"st":' .. st) or "")
+    .. (hit.rc_json and (',"rc":' .. hit.rc_json) or "")
+    .. pol_str .. ov_str
+  transport.send_text("chart", fields)
+end
+
+local function send_same_fast(surface, own, cx, cy, st, ov_part, ov_json_inner, sig_part)
+  local pol_str, ov_str = live_parts_text(surface, own, cx, cy, #ov_part, ov_json_inner, sig_part)
+  local fields = ',"cx":' .. cx .. ',"cy":' .. cy .. ',"si":' .. surface.index .. ',"same":' .. st .. pol_str .. ov_str
+  transport.send_text("chart", fields)
+end
+
 local function send_chart(surface, own, cx, cy, n, hit, st)
   local msg = { t = "chart", cx = cx, cy = cy, n = n, pal = hit.pal, px = hit.px, si = surface.index, st = st }
+  if hit.rc then
+    msg.rc = hit.rc
+  end
   live_parts(msg, surface, own, cx, cy, hit)
   transport.send_now(msg)
 end
 
+local function init_chart_scratch(id, surface, x0, y0, n, res)
+  local sc = { id = id, pal = {}, index = {}, px = {}, layers = {}, ov = {}, signals = {}, res_cells = {} }
+  local half = math.floor(res / 2)
+  for py = 0, n - 1 do
+    for pxx = 0, n - 1 do
+      local tile = surface.get_tile(x0 + pxx * res + half, y0 + py * res + half)
+      sc.px[py * n + pxx + 1] = colour_index(sc, tile_colour(tile.name))
+      sc.layers[py * n + pxx + 1] = 0
+    end
+  end
+  return sc
+end
+
+local function run_chart_strip(sc, surface, own, x0, y0, n, res, step, strips)
+  local h = CHUNK / strips
+  local ya = y0 + (step - 1) * h
+  local yb = ya + h
+  local found = surface.find_entities_filtered({ area = { { x0, ya }, { x0 + CHUNK, yb } },
+    type = registry.excluded_types(), invert = true })
+  for _, e in pairs(found) do
+    local f = e.force.name
+    local st = style(e, f == own and "own" or (f == "neutral" and "neutral" or "enemy"))
+    if st then
+      local box = e.bounding_box
+      local i1 = math.max(0, math.floor((box.left_top.x - x0) / res))
+      local i2 = math.min(n - 1, math.floor((box.right_bottom.x - x0 - 0.001) / res))
+      local j1 = math.max(0, math.floor((box.left_top.y - y0) / res))
+      local j2 = math.min(n - 1, math.floor((box.right_bottom.y - y0 - 0.001) / res))
+      local ci, layer = nil, st[2]
+      for j = j1, j2 do
+        for i = i1, i2 do
+          local k = j * n + i + 1
+          if layer >= sc.layers[k] then
+            ci = ci or colour_index(sc, st[1])
+            sc.px[k], sc.layers[k] = ci, layer
+          end
+        end
+      end
+    end
+    if e.type == "resource" then
+      local p = e.position
+      if p.x >= x0 and p.x < x0 + CHUNK and p.y >= ya and p.y < yb then
+        add_resource_cell(sc.res_cells, e)
+      end
+    end
+  end
+  overlay(found, own, x0, y0, ya, yb, sc.ov, sc.signals)
+end
+
 -- One slice of the job in m.job; clears m.job when the chart is sent.
 local function chart_step(surface, force, m)
+  local fg = perf.on("fg_cache_resume")
   local job, res = m.job, m.res
+  local port = storage.f3d.client and storage.f3d.client.port or 0
+  if fg and job.dirty then
+    job.dirty = nil
+    job.step = -1
+    job.cached = nil
+    job.started = game.tick
+    scratches[port] = nil
+  end
   local cx, cy = job.cx, job.cy
   local n = CHUNK / res
   local x0, y0 = cx * CHUNK, cy * CHUNK
@@ -767,91 +1440,157 @@ local function chart_step(surface, force, m)
   local area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }
   local key = chart_key(surface.index, cx, cy, res)
   local id = key .. "@" .. job.started
+  local cur_rv = fg and world.rev(surface.index, cx .. "," .. cy) or nil
   if job.step < 0 then
     if not charted(surface, force, cx, cy) then
       transport.send_now({ t = "chart", cx = cx, cy = cy, n = 0, si = surface.index })
       m.job = nil
       return
     end
-    local trusted = trusted_count(key, own)
+    local trusted = trusted_count(key, own, surface.index, cx, cy)
     if trusted then
       job.count = trusted
+      M.counts.chart_trust_hits = M.counts.chart_trust_hits + 1
+      map_inval.note_count("map_chart_trust_hit")
     else
       job.count = surface.count_entities_filtered({ area = area, type = registry.excluded_types(), invert = true })
-      remember_count(key, own, job.count)
+      M.counts.chart_trust_misses = M.counts.chart_trust_misses + 1
+      map_inval.note_count("map_chart_trust_miss")
+      map_inval.note_count("map_count_entities")
+      remember_count(key, own, job.count, nil, cx, cy)
     end
-    -- (chart_same: the client's picture is still this one: the live parts alone, sent at the job's end. The job
-    -- still walks its slices, priced the same, reading nothing where chart_cache has the picture: its place in
-    -- storage must not depend on that module-local cache, which a peer that loaded since hasn't got.)
+    -- (chart_same: the client's picture is still this one: fast-path directly to one overlay pass.)
     job.st = perf.on("chart_same") and stamp_of(surface.index, cx, cy, job.count, res) or nil
     local have = m.have and m.have[cx .. "," .. cy]
     job.same = job.st ~= nil and have == job.st or nil
-    job.strips = strips_for(job.count)
-    job.step = 0
+    if fg then
+      if job.same then
+        job.cached = has_any_done_meta(surface.index, cx, cy, own, cur_rv, true) or nil
+      else
+        job.cached = has_done_meta(surface.index, cx, cy, res, own, cur_rv, job.st ~= nil) or nil
+      end
+    end
+    if job.same then
+      job.strips = 1
+      job.step = 1
+    else
+      job.strips = strips_for(job.count)
+      job.step = 0
+    end
     return
   end
-  local port = storage.f3d.client and storage.f3d.client.port or 0
-  local sc = scratches[port]
-  if job.step == 0 then
-    local hit = chart_cache[key]
-    if hit and hit.count == job.count and hit.own == own and (job.st or game.tick - hit.tick < CHART_KEEP_TICKS) then
-      scratches[port] = { id = id, cached = hit }
-    elseif job.same then
-      scratches[port] = { id = id, same_only = true, ov = {}, signals = {} }
-    else
-      sc = { id = id, pal = {}, index = {}, px = {}, layers = {}, ov = {}, signals = {} }
-      local half = math.floor(res / 2)
-      for py = 0, n - 1 do
-        for pxx = 0, n - 1 do
-          local tile = surface.get_tile(x0 + pxx * res + half, y0 + py * res + half)
-          sc.px[py * n + pxx + 1] = colour_index(sc, tile_colour(tile.name))
-          sc.layers[py * n + pxx + 1] = 0
+  if job.same then
+    local okey = ov_key(surface.index, cx, cy)
+    local now = game.tick
+    local hit
+    if fg then
+      local oc = OC.map[okey]
+      if oc and oc.count == job.count and oc.own == own and (not oc.rv or oc.rv == cur_rv)
+          and (job.st or map_inval.is_chart_kept(oc, cx, cy, now)) then
+        hit = oc
+        M.counts.ov_hits = M.counts.ov_hits + 1
+        map_inval.note_count("map_ov_hit")
+      end
+    end
+    if not hit then
+      for _, r in ipairs(RESOLUTIONS) do
+        local c = chart_cache[chart_key(surface.index, cx, cy, r)]
+        if c and c.count == job.count and c.own == own
+            and (not fg or not c.rv or c.rv == cur_rv)
+            and (job.st or map_inval.is_chart_kept(c, cx, cy, now)) then
+          hit = c
+          if fg then
+            M.counts.ov_hits = M.counts.ov_hits + 1
+            map_inval.note_count("map_ov_hit")
+            put_overlay_cache(okey, {
+              tick = c.tick, rv = c.rv or cur_rv, count = c.count, own = own,
+              ov = c.ov, signals = c.signals, ov_json_inner = c.ov_json_inner,
+            }, cx, cy)
+          end
+          break
         end
       end
-      scratches[port] = sc
+    end
+    local ov_part, sig_part, ov_json_inner
+    if hit then
+      ov_part, sig_part = hit.ov, hit.signals
+      ov_json_inner = fg and ensure_ov_json(hit) or nil
+    else
+      if fg then
+        M.counts.ov_misses = M.counts.ov_misses + 1
+        map_inval.note_count("map_ov_miss")
+      end
+      ov_part, sig_part = {}, {}
+      local found = surface.find_entities_filtered({
+        area = area,
+        type = OV.TYPES,
+        force = own,
+      })
+      overlay(found, own, x0, y0, y0, y0 + CHUNK, ov_part, sig_part)
+      if fg then
+        local entry = { tick = game.tick, rv = cur_rv, count = job.count, own = own, ov = ov_part, signals = sig_part }
+        put_overlay_cache(okey, entry, cx, cy)
+        ov_json_inner = entry.ov_json_inner
+        remember_count(key, own, job.count, cur_rv, cx, cy)
+      end
+    end
+    m.job = nil
+    local st = job.st and stamp_of(surface.index, cx, cy, job.count, m.res) == job.st and job.st or nil
+    if st then
+      if fg then
+        send_same_fast(surface, own, cx, cy, st, ov_part, ov_json_inner, sig_part)
+      else
+        local msg = { t = "chart", cx = cx, cy = cy, si = surface.index, same = st }
+        live_parts(msg, surface, own, cx, cy, { ov = ov_part, signals = sig_part })
+        transport.send_now(msg)
+      end
+      M.counts.same = M.counts.same + 1
+      map_inval.note_count("map_same")
+    end
+    return
+  end
+  local sc = scratches[port]
+  local now = game.tick
+  if job.step == 0 then
+    local hit = chart_cache[key]
+    if hit and hit.count == job.count and hit.own == own
+        and (not fg or not hit.rv or hit.rv == cur_rv)
+        and (job.st or map_inval.is_chart_kept(hit, cx, cy, now)) then
+      if fg then
+        M.counts.chart_hits = M.counts.chart_hits + 1
+        map_inval.note_count("map_chart_hit")
+      end
+      scratches[port] = { id = id, cached = hit }
+    else
+      if fg then
+        M.counts.chart_misses = M.counts.chart_misses + 1
+        map_inval.note_count("map_chart_miss")
+      end
+      scratches[port] = init_chart_scratch(id, surface, x0, y0, n, res)
     end
     job.step = 1
     return
   end
-  -- A strip of rows. Without the job's scratch (the game was loaded part way) nothing is read and
-  -- nothing sent; the client asks again.
-  if sc and sc.id == id and not sc.cached then
-    local h = CHUNK / job.strips
-    local ya = y0 + (job.step - 1) * h
-    local yb = ya + h
-    if sc.same_only then
-      local found = surface.find_entities_filtered({
-        area = { { x0, ya }, { x0 + CHUNK, yb } },
-        type = OVERLAY_TYPES,
-        force = own,
-      })
-      overlay(found, own, x0, y0, ya, yb, sc.ov, sc.signals)
+  -- Without the job's scratch (the game was loaded part way or a peer joined mid-job), fg_cache_resume
+  -- reconstructs `sc` module-locally without mutating `storage` so peers stay deterministic and no chunk is dropped.
+  if fg and not (sc and sc.id == id) then
+    local hit = chart_cache[key]
+    if hit and hit.count == job.count and hit.own == own
+        and (not hit.rv or hit.rv == cur_rv)
+        and (job.st or map_inval.is_chart_kept(hit, cx, cy, now)) then
+      sc = { id = id, cached = hit }
     else
-      local found = surface.find_entities_filtered({ area = { { x0, ya }, { x0 + CHUNK, yb } },
-        type = registry.excluded_types(), invert = true })
-      for _, e in pairs(found) do
-        local f = e.force.name
-        local st = style(e, f == own and "own" or (f == "neutral" and "neutral" or "enemy"))
-        if st then
-          local box = e.bounding_box
-          local i1 = math.max(0, math.floor((box.left_top.x - x0) / res))
-          local i2 = math.min(n - 1, math.floor((box.right_bottom.x - x0 - 0.001) / res))
-          local j1 = math.max(0, math.floor((box.left_top.y - y0) / res))
-          local j2 = math.min(n - 1, math.floor((box.right_bottom.y - y0 - 0.001) / res))
-          local ci, layer = nil, st[2]
-          for j = j1, j2 do
-            for i = i1, i2 do
-              local k = j * n + i + 1
-              if layer >= sc.layers[k] then
-                ci = ci or colour_index(sc, st[1])
-                sc.px[k], sc.layers[k] = ci, layer
-              end
-            end
-          end
-        end
+      sc = init_chart_scratch(id, surface, x0, y0, n, res)
+      for prev = 1, job.step - 1 do
+        run_chart_strip(sc, surface, own, x0, y0, n, res, prev, job.strips)
       end
-      overlay(found, own, x0, y0, ya, yb, sc.ov, sc.signals)
     end
+    scratches[port] = sc
+    M.counts.resumes = M.counts.resumes + 1
+  end
+  -- A strip of rows.
+  if sc and sc.id == id and not sc.cached then
+    run_chart_strip(sc, surface, own, x0, y0, n, res, job.step, job.strips)
   end
   if job.step < job.strips then
     job.step = job.step + 1
@@ -862,37 +1601,42 @@ local function chart_step(surface, force, m)
     return
   end
   scratches[port] = nil
-  if sc.same_only then
-    local st = job.st and stamp_of(surface.index, cx, cy, job.count, m.res) == job.st and job.st or nil
-    if st and job.same then
-      local msg = { t = "chart", cx = cx, cy = cy, si = surface.index, same = st }
-      live_parts(msg, surface, own, cx, cy, sc)
-      transport.send_now(msg)
-      M.counts.same = M.counts.same + 1
-    end
-    return
-  end
   local hit = sc.cached
   if not hit then
-    if not chart_cache[key] then
-      if chart_cached >= CHART_CACHE_MAX then
-        chart_cache, chart_cached = {}, 0
-      end
-      chart_cached = chart_cached + 1
+    hit = {
+      tick = game.tick, rv = cur_rv, count = job.count, own = own,
+      pal = sc.pal, px = sc.px, ov = sc.ov, signals = sc.signals,
+      rc = pack_resources(sc.res_cells),
+    }
+    put_chart_cache(key, hit, fg, cx, cy)
+    if fg then
+      put_overlay_cache(ov_key(surface.index, cx, cy), {
+        tick = hit.tick, rv = cur_rv, count = job.count, own = own,
+        ov = hit.ov, signals = hit.signals, ov_json_inner = hit.ov_json_inner,
+      }, cx, cy)
+      remember_count(key, own, job.count, cur_rv, cx, cy)
     end
-    hit = { tick = game.tick, count = job.count, own = own, pal = sc.pal, px = sc.px, ov = sc.ov, signals = sc.signals }
-    chart_cache[key] = hit
   end
   -- (A stamp only when nothing changed in the chunk since the job began: the picture may predate it.)
   local st = job.st and stamp_of(surface.index, cx, cy, job.count, m.res) == job.st and job.st or nil
   if st and job.same then
-    local msg = { t = "chart", cx = cx, cy = cy, si = surface.index, same = st }
-    live_parts(msg, surface, own, cx, cy, hit)
-    transport.send_now(msg)
+    if fg then
+      ensure_hit_json(hit)
+      send_same_fast(surface, own, cx, cy, st, hit.ov, hit.ov_json_inner, hit.signals)
+    else
+      local msg = { t = "chart", cx = cx, cy = cy, si = surface.index, same = st }
+      live_parts(msg, surface, own, cx, cy, hit)
+      transport.send_now(msg)
+    end
     M.counts.same = M.counts.same + 1
+    map_inval.note_count("map_same")
     return
   end
-  send_chart(surface, own, cx, cy, n, hit, st)
+  if fg then
+    send_chart_fast(surface, own, cx, cy, n, hit, st)
+  else
+    send_chart(surface, own, cx, cy, n, hit, st)
+  end
 end
 
 ---------------------------------------------------------------------------------------------
@@ -979,12 +1723,130 @@ function M.on_tags_changed()
   end
 end
 
+local function on_tiles_invalidated(event)
+  if not perf.on("fg_cache_resume") then
+    return
+  end
+  local si = event and event.surface_index
+  if not (si and type(event.tiles) == "table") then
+    return
+  end
+  local seen = {}
+  for _, t in pairs(event.tiles) do
+    local p = t.position
+    if p then
+      local cx = math.floor((p.x or p[1]) / CHUNK)
+      local cy = math.floor((p.y or p[2]) / CHUNK)
+      local k = cx .. "," .. cy
+      if not seen[k] then
+        seen[k] = true
+        invalidate_chunk(si, cx, cy)
+      end
+    end
+  end
+end
+
+function M.on_chunk_charted(event)
+  map_inval.on_chunk_charted(event)
+end
+
 function M.register()
   script.on_event({
     defines.events.on_chart_tag_added,
     defines.events.on_chart_tag_modified,
     defines.events.on_chart_tag_removed,
   }, M.on_tags_changed)
+
+  for _, id in ipairs({
+    defines.events.on_player_built_tile,
+    defines.events.on_robot_built_tile,
+    defines.events.on_space_platform_built_tile,
+    defines.events.on_player_mined_tile,
+    defines.events.on_robot_mined_tile,
+    defines.events.on_space_platform_mined_tile,
+    defines.events.script_raised_set_tiles,
+  }) do
+    hook_event(id, on_tiles_invalidated)
+  end
+
+  hook_event(defines.events.on_chunk_generated, function(event)
+    if not perf.on("fg_cache_resume") then
+      return
+    end
+    local s, pos = event and event.surface, event and event.position
+    if s and s.valid and pos then
+      invalidate_chunk(s.index, pos.x or pos[1], pos.y or pos[2])
+    end
+  end)
+
+  hook_event(defines.events.on_chunk_charted, M.on_chunk_charted)
+
+  hook_event(defines.events.on_chunk_deleted, function(event)
+    world.clear_skip_region_bump()
+    local si, positions = event and event.surface_index, event and event.positions
+    if si and type(positions) == "table" then
+      local fg = perf.on("fg_cache_resume")
+      for _, pos in pairs(positions) do
+        local cx, cy = pos.x or pos[1], pos.y or pos[2]
+        if cx and cy then
+          map_inval.forget_chunk_charted(si, cx, cy)
+          if fg then
+            invalidate_chunk(si, cx, cy)
+          end
+        end
+      end
+    end
+  end)
+
+  local ok_go, id_go = pcall(function() return defines.events.on_gui_opened end)
+  if ok_go and id_go then
+    hook_event(id_go, map_inval.on_gui_opened)
+  end
+  local ok_gc, id_gc = pcall(function() return defines.events.on_gui_closed end)
+  if ok_gc and id_gc then
+    local prev_gui_closed = script.get_event_handler(id_gc)
+    if prev_gui_closed ~= hooked_events[id_gc] then
+      local function gui_closed_wrapper(event)
+        local active_o34 = map_inval.map034()
+        local suppress, entity, changed = false, nil, false
+        if active_o34 then
+          suppress, entity, changed = map_inval.on_gui_closed_pre(event)
+        end
+        if prev_gui_closed then
+          prev_gui_closed(event)
+        end
+        if active_o34 then
+          map_inval.on_gui_closed_post(suppress, entity, changed)
+        end
+      end
+      hooked_events[id_gc] = gui_closed_wrapper
+      script.on_event(id_gc, gui_closed_wrapper)
+    end
+  end
+
+  local ok_up, id_up = pcall(function() return defines.events.on_entity_upgraded end)
+  if ok_up and id_up then
+    hook_event(id_up, function(event)
+      if perf.on("fg_cache_resume") and event and event.entity then
+        chunk_touched(event.entity)
+      end
+    end)
+  end
+  for _, ev_name in ipairs({ "on_surface_deleted", "on_surface_cleared" }) do
+    local ok_ev, ev_id = pcall(function() return defines.events[ev_name] end)
+    if ok_ev and ev_id then
+      hook_event(ev_id, function(event)
+        world.clear_skip_region_bump()
+        if event and event.surface_index then
+          map_inval.forget_surface_charted(event.surface_index)
+          map_inval.clear_rp_cell_cache(event.surface_index)
+          if perf.on("fg_cache_resume") then
+            invalidate_surface(event.surface_index)
+          end
+        end
+      end)
+    end
+  end
 end
 
 ---------------------------------------------------------------------------------------------
@@ -1018,25 +1880,9 @@ function M.request(cmd)
   local half = math.floor(math.sqrt(MAX_CHUNKS) / 2)
   x1, x2 = math.max(x1, math.floor(mx) - half + 1), math.min(x2, math.floor(mx) + half)
   y1, y2 = math.max(y1, math.floor(my) - half + 1), math.min(y2, math.floor(my) + half)
-  local queue = {}
-  for cy = y1, y2 do
-    for cx = x1, x2 do
-      queue[#queue + 1] = { cx, cy, (cx - mx) ^ 2 + (cy - my) ^ 2 }
-    end
-  end
-  table.sort(queue, function(a, b)
-    if a[3] ~= b[3] then
-      return a[3] < b[3]
-    end
-    if a[2] ~= b[2] then
-      return a[2] < b[2]
-    end
-    return a[1] < b[1]
-  end)
   local m = state()
-  m.queue, m.head, m.res, m.job = queue, 1, res, nil
   -- `h`: [[cx, cy, stamp], ...], the pictures the client holds (chart_same), by chunk.
-  m.have = nil
+  local new_have = nil
   if type(cmd.h) == "table" then
     local have, n = {}, 0
     for _, e in pairs(cmd.h) do
@@ -1050,11 +1896,41 @@ function M.request(cmd)
         n = n + 1
       end
     end
-    m.have = n > 0 and have or nil
+    new_have = n > 0 and have or nil
   end
   -- `si`: another surface's map (the map view's surface switcher); else the character's.
-  local si = tonumber(cmd.si)
-  m.si = si and game.get_surface(math.floor(si)) and math.floor(si) or nil
+  local si_in = tonumber(cmd.si)
+  local new_si = si_in and game.get_surface(math.floor(si_in)) and math.floor(si_in) or nil
+  local def_si = world.surface() and world.surface().index
+  local keep_job = perf.on("fg_cache_resume") and m.job and not m.job.dirty and not m.job.same and m.res == res
+    and (m.si or def_si) == (new_si or def_si)
+    and m.job.cx >= x1 and m.job.cx <= x2 and m.job.cy >= y1 and m.job.cy <= y2
+    and not (new_have and new_have[m.job.cx .. "," .. m.job.cy])
+  local queue = {}
+  for cy = y1, y2 do
+    for cx = x1, x2 do
+      if not (keep_job and cx == m.job.cx and cy == m.job.cy) then
+        queue[#queue + 1] = { cx, cy, (cx - mx) ^ 2 + (cy - my) ^ 2 }
+      end
+    end
+  end
+  table.sort(queue, function(a, b)
+    if a[3] ~= b[3] then
+      return a[3] < b[3]
+    end
+    if a[2] ~= b[2] then
+      return a[2] < b[2]
+    end
+    return a[1] < b[1]
+  end)
+  m.queue, m.head, m.res = queue, 1, res
+  if keep_job then
+    M.counts.resumes = M.counts.resumes + 1
+  else
+    m.job = nil
+  end
+  m.have = new_have
+  m.si = new_si
   m.tags_dirty = true
 end
 
@@ -1107,9 +1983,59 @@ function M.unghost(cmd)
 end
 
 -- Entities a click on the map never picks: ground, plants, ghosts and what has no window.
-local PICK_SKIP = { resource = true, character = true, corpse = true, ["entity-ghost"] = true, ["tile-ghost"] = true,
-  ["item-entity"] = true, ["item-request-proxy"] = true, tree = true, ["simple-entity"] = true, ["simple-entity-with-owner"] = true,
-  cliff = true, fish = true, ["highlight-box"] = true, ["deconstructible-tile-proxy"] = true }
+local PICK = {
+  SKIP = {
+    resource = true, character = true, corpse = true, ["entity-ghost"] = true, ["tile-ghost"] = true,
+    ["item-entity"] = true, ["item-request-proxy"] = true, tree = true, ["simple-entity"] = true,
+    ["simple-entity-with-owner"] = true, cliff = true, fish = true, ["highlight-box"] = true,
+    ["deconstructible-tile-proxy"] = true,
+  },
+  MAP_PICKABLE = {
+    ["train-stop"] = true,
+    locomotive = true,
+    ["cargo-wagon"] = true,
+    ["fluid-wagon"] = true,
+    ["artillery-wagon"] = true,
+  },
+  CARS_MAX = 32, -- carriages a pick reply lists (keeps it inside one datagram)
+  WAGON_TYPES = {
+    ["cargo-wagon"] = true,
+    ["fluid-wagon"] = true,
+    ["artillery-wagon"] = true,
+  },
+}
+
+-- Train/coverage/remote-view config and module-local caches (shared by pick, trains, view_filter).
+local TR = {
+  TRAIN_PART = 400,
+  TRAIN_ASK_TICKS = 20,      -- more asks than this are ignored (a client can't make it busy)
+  LOCO_COLOR = 0xEB1200,     -- Factorio's default locomotive colour {0.92, 0.07, 0}
+  WAGON_COLOR = 0x9A9A9A,
+  carriage_size = {},        -- prototype name -> {length, width}: prototypes only
+  COVERAGE_TICKS = 60,       -- the radars' statuses are read at most this often (only what is sent)
+  coverage = { tick = -60 },
+  coverage_sets = { key = nil, set = nil },
+  VIEW_NEAR = (CHART_RADIUS + CHUNK / 2) ^ 2,
+  views = { [false] = { tick = -1 }, [true] = { tick = -1 } },
+  TRAIN_SHARE = 0.3,
+  TRAIN_LEAST = 24,
+  CAR_PRICE = 1,
+  LOOKUP_PRICE = 20,
+  TRAIN_STALE_TICKS = 600,
+  -- A client's state -> its pass {id, si, asked, trains?, i, cars?, k, parts, current} (weak: a client gone takes it).
+  jobs = setmetatable({}, { __mode = "k" }),
+  seq = 0,
+}
+
+local function size_of(car)
+  local size = TR.carriage_size[car.name]
+  if not size then
+    local box = car.prototype.collision_box
+    size = { world.fixed(box.right_bottom.y - box.left_top.y), world.fixed(box.right_bottom.x - box.left_top.x) }
+    TR.carriage_size[car.name] = size
+  end
+  return size
+end
 
 -- {x, y, r?, si?, q}: a click or hover on the map. Answers `pick` {q, u?, p?, x?, y?} with the building,
 -- rolling stock or vehicle of the character's force under that point, as the world view's selection
@@ -1123,11 +2049,17 @@ function M.pick(cmd)
     return
   end
   local px, py = x / 256, y / 256
-  local r = math.max(0.05, math.min(3, (tonumber(cmd.r) or 0) / 256))
+  local r = math.max(0.05, math.min(12, (tonumber(cmd.r) or 0) / 256))
   local surface = surface_of(cmd, c)
+  local map_only = tonumber(cmd.map) == 1
   local best, best_pri, best_d
-  for _, e in pairs(surface.find_entities_filtered({ area = { { px - r, py - r }, { px + r, py + r } } })) do
-    if e.valid and e.unit_number and not PICK_SKIP[e.type] and e.force == c.force then
+  local filter = { area = { { px - r, py - r }, { px + r, py + r } }, force = c.force }
+  if map_only then
+    filter.type = { "train-stop", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon" }
+  end
+  for _, e in pairs(surface.find_entities_filtered(filter)) do
+    if e.valid and e.unit_number and not PICK.SKIP[e.type] and e.force == c.force
+        and (not map_only or PICK.MAP_PICKABLE[e.type]) then
       local ok, pri = pcall(function()
         local proto = e.prototype
         if proto.selectable_in_game == false then
@@ -1143,12 +2075,48 @@ function M.pick(cmd)
       end
     end
   end
+  -- On the 2D map (or outside radar coverage), clicking any carriage of a train opens its locomotive.
+  if best and PICK.WAGON_TYPES[best.type] and (map_only or not M.covered(surface, c.force, best.position)) then
+    local ok_t, tr = pcall(function() return best.train end)
+    if ok_t and tr and tr.valid then
+      local locos = tr.locomotives
+      local pick_loco = (locos and locos.front_movers and locos.front_movers[1])
+        or (locos and locos.back_movers and locos.back_movers[1])
+      if pick_loco and pick_loco.valid then
+        best = pick_loco
+      end
+    end
+  end
   local msg = { t = "pick", q = math.floor(tonumber(cmd.q) or 0) }
   if best then
     msg.u = best.unit_number
     msg.p = registry.entity_id(best.name)
     msg.x = world.fixed(best.position.x)
     msg.y = world.fixed(best.position.y)
+    if best.type == "locomotive" or PICK.WAGON_TYPES[best.type] then
+      local ok_t, tr = pcall(function() return best.train end)
+      if ok_t and tr and tr.valid then
+        local cars = {}
+        for _, car in pairs(tr.carriages or {}) do
+          if #cars >= PICK.CARS_MAX * 5 then
+            break
+          end
+          if car.valid then
+            local p = car.position
+            local sz = size_of(car)
+            local n = #cars
+            cars[n + 1] = world.fixed(p.x)
+            cars[n + 2] = world.fixed(p.y)
+            cars[n + 3] = math.floor(car.orientation * 1000 + 0.5) % 1000
+            cars[n + 4] = sz[1]
+            cars[n + 5] = sz[2]
+          end
+        end
+        if #cars > 0 then
+          msg.cars = cars
+        end
+      end
+    end
   end
   transport.send_now(msg)
 end
@@ -1159,21 +2127,16 @@ end
 -- carriage per six numbers, in parts small enough for a datagram. The first part also carries
 -- `cov`: [cx, cy, d, ...], each working radar's chunk and how many chunks round it it keeps
 -- revealed, so the map can dim what no radar covers (with the ground round the character).
-local TRAIN_PART = 400
-local TRAIN_ASK_TICKS = 20     -- more asks than this are ignored (a client can't make it busy)
-local LOCO_COLOR = 0xEB1200    -- Factorio's default locomotive colour {0.92, 0.07, 0}
-local WAGON_COLOR = 0x9A9A9A
-local carriage_size = {}       -- prototype name -> {length, width}: prototypes only
-local COVERAGE_TICKS = 60      -- the radars' statuses are read at most this often (only what is sent)
-local coverage = { tick = -COVERAGE_TICKS }
-local coverage_sets = { key = nil, set = nil }
+-- Each part has `lp`: the carriages' entity prototype ids, one per carriage of `l`, for their
+-- minimap_representation; the last part has `v`: the other vehicles seen (cars, tanks, spidertrons:
+-- reg.vehicles) as [x, y, orientation, length, width, entity prototype id, ...].
 
 -- The chunks a radar list ([cx, cy, d, ...]) covers ("cx,cy" -> true), made again only when the
 -- list changed: worked out from the list alone, so the same on every peer.
 local function coverage_set(si, list)
   local key = si .. ":" .. table.concat(list, ",")
-  if coverage_sets.key == key then
-    return coverage_sets.set
+  if TR.coverage_sets.key == key then
+    return TR.coverage_sets.set
   end
   local set = {}
   for i = 1, #list, 3 do
@@ -1184,7 +2147,7 @@ local function coverage_set(si, list)
       end
     end
   end
-  coverage_sets.key, coverage_sets.set = key, set
+  TR.coverage_sets.key, TR.coverage_sets.set = key, set
   return set
 end
 
@@ -1193,9 +2156,9 @@ end
 -- is sent: a peer that loaded since has another second's statuses (or none). With `exact`, read
 -- now, for what decides what goes in storage (belt items' rounds).
 local function radar_coverage(surface, force, exact)
-  if not exact and coverage.surface == surface.index and coverage.force == force.name
-    and game.tick - coverage.tick < COVERAGE_TICKS then
-    return coverage.list, coverage.set
+  if not exact and TR.coverage.surface == surface.index and TR.coverage.force == force.name
+    and game.tick - TR.coverage.tick < TR.COVERAGE_TICKS then
+    return TR.coverage.list, TR.coverage.set
   end
   local list = {}
   local working, low = defines.entity_status.working, defines.entity_status.low_power
@@ -1209,7 +2172,7 @@ local function radar_coverage(surface, force, exact)
   end
   local set = coverage_set(surface.index, list)
   if not exact then
-    coverage = { tick = game.tick, surface = surface.index, force = force.name, list = list, set = set }
+    TR.coverage = { tick = game.tick, surface = surface.index, force = force.name, list = list, set = set }
   end
   return list, set
 end
@@ -1223,8 +2186,6 @@ end
 -- (radar_coverage, roboport_seen), module-local, so a peer that loaded since sees a little
 -- differently: it may only decide what is sent. What decides what goes in storage (belt items'
 -- rounds keep the belts they found) asks for the `exact` one: the game as it is this tick.
-local VIEW_NEAR = (CHART_RADIUS + CHUNK / 2) ^ 2
-local views = { [false] = { tick = -1 }, [true] = { tick = -1 } }
 
 -- nil outside the remote view (everything is sent), else a function (x, y) -> whether that map
 -- position is seen. Built once a tick per client, chunks memoised.
@@ -1234,7 +2195,7 @@ function M.view_filter(exact)
     return nil
   end
   exact = exact and true or false
-  local view = views[exact]
+  local view = TR.views[exact]
   if view.tick == game.tick and view.state == s then
     return view.fn
   end
@@ -1271,7 +2232,7 @@ function M.view_filter(exact)
       seen = set[cx .. "," .. cy] == true
       if not seen and near then
         local dx, dy = near.x - (cx * CHUNK + CHUNK / 2), near.y - (cy * CHUNK + CHUNK / 2)
-        seen = dx * dx + dy * dy <= VIEW_NEAR
+        seen = dx * dx + dy * dy <= TR.VIEW_NEAR
       end
       if not seen then
         seen = sees(surface, force, cx, cy)
@@ -1328,16 +2289,6 @@ local function send_view_coverage(c)
   transport.send_now(msg)
 end
 
-local function size_of(car)
-  local size = carriage_size[car.name]
-  if not size then
-    local box = car.prototype.collision_box
-    size = { world.fixed(box.right_bottom.y - box.left_top.y), world.fixed(box.right_bottom.x - box.left_top.x) }
-    carriage_size[car.name] = size
-  end
-  return size
-end
-
 local function colour_of(car)
   local ok, c = pcall(function() return car.color end)
   if ok and c then
@@ -1347,13 +2298,12 @@ local function colour_of(car)
     end
     return math.floor(r + 0.5) * 65536 + math.floor(g + 0.5) * 256 + math.floor(b + 0.5)
   end
-  return car.type == "locomotive" and LOCO_COLOR or WAGON_COLOR
+  return car.type == "locomotive" and TR.LOCO_COLOR or TR.WAGON_COLOR
 end
 
--- One carriage into a pass's numbers (`acc` {parts, current}) when it is seen: a working radar's chunk, the
--- character's charting radius, or a roboport's construction area.
-local function add_carriage(acc, car, surface, force, covered_set, near)
-  local p = car.position
+-- Whether the map sees position `p`: a working radar's chunk, the character's charting radius, or a
+-- roboport's construction area.
+local function map_sees(p, surface, force, covered_set, near)
   local cx, cy = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
   local seen = covered_set[cx .. "," .. cy]
   if not seen and near then
@@ -1363,7 +2313,20 @@ local function add_carriage(acc, car, surface, force, covered_set, near)
   if not seen then
     seen = roboport_seen(surface, force, cx, cy)
   end
-  if seen then
+  return seen
+end
+
+-- One carriage into a pass's numbers (`acc` {parts, current, id_parts, ids}) when the map sees it
+-- or its chunk is charted (Factorio draws trains on all charted chunks, even outside radar view).
+local function add_carriage(acc, car, surface, force, covered_set, near)
+  local p = car.position
+  local cx, cy = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
+  local shown = map_sees(p, surface, force, covered_set, near)
+  if not shown then
+    local okc, is_ch = pcall(function() return force.is_chunk_charted(surface, { cx, cy }) end)
+    shown = okc and is_ch == true
+  end
+  if shown then
     local current = acc.current
     local size = size_of(car)
     local n = #current
@@ -1373,23 +2336,56 @@ local function add_carriage(acc, car, surface, force, covered_set, near)
     current[n + 4] = size[1]
     current[n + 5] = size[2]
     current[n + 6] = colour_of(car)
-    if n + 6 >= TRAIN_PART * 6 then
+    acc.ids = acc.ids or {}
+    acc.ids[#acc.ids + 1] = registry.entity_id(car.name)
+    if n + 6 >= TR.TRAIN_PART * 6 then
       acc.parts[#acc.parts + 1] = current
-      acc.current = {}
+      acc.id_parts = acc.id_parts or {}
+      acc.id_parts[#acc.parts] = acc.ids
+      acc.current, acc.ids = {}, {}
     end
   end
 end
 
--- A pass's `mtr` messages, in order (the first with `cov`, and `all` on a platform).
+-- The surface's other vehicles the map sees (the force's cars, tanks and spidertrons, reg.vehicles):
+-- [x, y, orientation, length, width, entity prototype id, ...]. Read only (the list is kept by the scan
+-- and the events), so it suits a module-local pass.
+local function map_vehicles(surface, force, covered_set, near)
+  local out = {}
+  local reg = storage.f3d_radars and storage.f3d_radars[surface.index]
+  for _, v in pairs(reg and reg.vehicles or {}) do
+    if v.valid and v.force == force and v.surface == surface then
+      local p = v.position
+      if map_sees(p, surface, force, covered_set, near) then
+        local size = size_of(v)
+        local n = #out
+        out[n + 1] = world.fixed(p.x)
+        out[n + 2] = world.fixed(p.y)
+        out[n + 3] = math.floor(v.orientation * 1000 + 0.5) % 1000
+        out[n + 4] = size[1]
+        out[n + 5] = size[2]
+        out[n + 6] = registry.entity_id(v.name)
+      end
+    end
+  end
+  return out
+end
+
+-- A pass's `mtr` messages, in order (the first with `cov`, and `all` on a platform; the last with `v`).
 local function train_messages(surface, radars, acc)
   local parts = acc.parts
+  acc.id_parts = acc.id_parts or {}
   if #acc.current > 0 or #parts == 0 then
     parts[#parts + 1] = acc.current
+    acc.id_parts[#parts] = acc.ids or {}
   end
   local okp, platform = pcall(function() return surface.platform end)
   local msgs = {}
   for i, l in ipairs(parts) do
-    local msg = { t = "mtr", si = surface.index, part = i, parts = #parts, l = l }
+    local msg = { t = "mtr", si = surface.index, part = i, parts = #parts, l = l, lp = acc.id_parts[i] or {} }
+    if i == #parts then
+      msg.v = acc.vehicles or {}
+    end
     if i == 1 then
       msg.cov = radars
       -- A space platform is seen whole (as `cov` says with `all`); it has no radars to list.
@@ -1417,23 +2413,14 @@ end
 -- it, so peers may differ; after a load the pass is gone and the next ask starts another. Its parts go one a tick,
 -- the first as it ends (the client keeps the parts until the last). An ask while a pass for that surface is under way (or sending)
 -- waits for it (one older than TRAIN_STALE_TICKS starts again).
-local TRAIN_SHARE = 0.3
-local TRAIN_LEAST = 24
-local CAR_PRICE = 1
-local LOOKUP_PRICE = 20
-local TRAIN_STALE_TICKS = 600
--- A client's state -> its pass {id, si, asked, trains?, i, cars?, k, parts, current} (weak: a client gone takes it).
-local mtr_jobs = setmetatable({}, { __mode = "k" })
-local mtr_seq = 0
-
 local function trains_step(c)
-  local job = mtr_jobs[storage.f3d]
+  local job = TR.jobs[storage.f3d]
   if not job then
     return
   end
   local surface = game.get_surface(job.si)
   if not (surface and surface.valid) then
-    mtr_jobs[storage.f3d] = nil
+    TR.jobs[storage.f3d] = nil
     return
   end
   local force = c and c.force or game.forces.player
@@ -1446,7 +2433,7 @@ local function trains_step(c)
       transport.send_now(msg)
     end
     if job.sent >= #job.sending then
-      mtr_jobs[storage.f3d] = nil
+      TR.jobs[storage.f3d] = nil
     end
     profile.stop("map.trains_send", tp)
     return
@@ -1462,7 +2449,7 @@ local function trains_step(c)
   profile.stop("map.trains_cov", tp)
   tp = profile.start()
   local limit = budget.limit()
-  local allowance = math.max(TRAIN_LEAST, math.min(budget.left(), math.floor(limit * TRAIN_SHARE)))
+  local allowance = math.max(TR.TRAIN_LEAST, math.min(budget.left(), math.floor(limit * TR.TRAIN_SHARE)))
   local near = c and c.valid and c.surface == surface and c.position or nil
   local trains = job.trains
   local units = 0
@@ -1476,15 +2463,15 @@ local function trains_step(c)
       job.i = job.i + 1
       cars = train.valid and train.carriages or {}
       job.cars, job.k = cars, 1
-      units = units + CAR_PRICE
+      units = units + TR.CAR_PRICE
     end
     local car = cars[job.k]
     if car then
       job.k = job.k + 1
       if car.valid then
-        local before = rp_lookups
+        local before = RP_SEEN.lookups
         add_carriage(job, car, surface, force, covered_set, near)
-        units = units + CAR_PRICE + (rp_lookups - before) * LOOKUP_PRICE
+        units = units + TR.CAR_PRICE + (RP_SEEN.lookups - before) * TR.LOOKUP_PRICE
       end
     else
       job.cars = nil
@@ -1492,18 +2479,19 @@ local function trains_step(c)
   end
   profile.stop("map.trains_cars", tp)
   if job.cars == nil and not trains[job.i] then
-    -- Done: its first part now, the rest one a tick.
+    -- Done: its first part now, the rest one a tick (the other vehicles, few, read now).
+    job.vehicles = map_vehicles(surface, force, covered_set, near)
     job.sending, job.sent = train_messages(surface, radars, job), 1
     transport.send_now(job.sending[1])
     if #job.sending <= 1 then
-      mtr_jobs[storage.f3d] = nil
+      TR.jobs[storage.f3d] = nil
     end
   end
 end
 
 -- The trains' pass under way (tests, /c): nil, or {id, si, i, n}.
 function M.trains_job()
-  local job = mtr_jobs[storage.f3d]
+  local job = TR.jobs[storage.f3d]
   return job and { id = job.id, si = job.si, i = job.i, n = job.trains and #job.trains or nil } or nil
 end
 
@@ -1513,18 +2501,18 @@ function M.trains(cmd)
   local surface = surface_of(cmd, c)
   M.watch_radars(surface)  -- from the command itself, not behind the limit below
   local s = storage.f3d
-  if game.tick - (s.mtr_ask or -TRAIN_ASK_TICKS) < TRAIN_ASK_TICKS then
+  if game.tick - (s.mtr_ask or -TR.TRAIN_ASK_TICKS) < TR.TRAIN_ASK_TICKS then
     return
   end
   s.mtr_ask = game.tick
   if perf.on("map_trains_slice") then
-    local job = mtr_jobs[s]
+    local job = TR.jobs[s]
     -- (One that hasn't moved for TRAIN_STALE_TICKS, the map's step not running without a character, starts again.)
-    if job and job.si == surface.index and game.tick - job.asked < TRAIN_STALE_TICKS then
+    if job and job.si == surface.index and game.tick - job.asked < TR.TRAIN_STALE_TICKS then
       return
     end
-    mtr_seq = mtr_seq + 1
-    mtr_jobs[s] = { id = mtr_seq, si = surface.index, asked = game.tick, parts = {}, current = {} }
+    TR.seq = TR.seq + 1
+    TR.jobs[s] = { id = TR.seq, si = surface.index, asked = game.tick, parts = {}, current = {} }
     return
   end
   local force = c and c.force or game.forces.player
@@ -1537,6 +2525,7 @@ function M.trains(cmd)
       add_carriage(acc, car, surface, force, covered_set, near)
     end
   end
+  acc.vehicles = map_vehicles(surface, force, covered_set, near)
   send_trains(surface, radars, acc)
 end
 
@@ -1559,12 +2548,15 @@ local function small_int(v)
   return 0
 end
 
-local ROBOPORT_PART = 500
-local ROBOPORT_ASK_TICKS = 60
-local ROBOPORT_SHARE = 0.3
-local CELLS_PER_UNIT = 4            -- a cell's owner, position and two radii: a few API reads
+local RP_CFG = {
+  PART = 500,
+  ASK_TICKS = 60,
+  SHARE = 0.3,
+  CELLS_PER_UNIT = 4, -- a cell's owner, position and two radii: a few API reads
+}
 
 local function start_roboports(si, q)
+  map_inval.clear_rp_cell_cache()
   storage.f3d.map_rp = { si = si, q = q, net = 1, cell = 1, part = 0, l = {}, started = game.tick }
 end
 
@@ -1579,7 +2571,7 @@ function M.roboports(cmd)
     end
     return
   end
-  if job and job.si == surface.index and game.tick - job.started < ROBOPORT_ASK_TICKS then
+  if job and job.si == surface.index and game.tick - job.started < RP_CFG.ASK_TICKS then
     return
   end
   start_roboports(surface.index, q)
@@ -1606,6 +2598,7 @@ local function roboports_step(force)
   local surface = game.get_surface(job.si)
   if not (surface and surface.valid) then
     s.map_rp = nil
+    map_inval.clear_rp_cell_cache()
     return
   end
   local nets = (force.logistic_networks or {})[surface.name] or {}
@@ -1614,18 +2607,22 @@ local function roboports_step(force)
     if not net then
       send_roboports(job, true)
       job.done = true
+      map_inval.clear_rp_cell_cache()
       return
     end
-    -- net.cells makes a table of every cell each time it is read: priced in.
-    local cells = net.valid and net.cells or {}
-    local count = math.max(0, math.min(#cells - job.cell + 1, budget.slice(25) * CELLS_PER_UNIT))
-    local price = 1 + math.ceil(count / CELLS_PER_UNIT) + math.floor(#cells / (8 * CELLS_PER_UNIT))
-    if not budget.can(price, "roboports", ROBOPORT_SHARE) then
+    -- net.cells makes a table of every cell each time it is read: cached within the network slice under map_inval_034.
+    local cells = map_inval.get_net_cells(job, force, net)
+    local count = math.max(0, math.min(#cells - job.cell + 1, budget.slice(25) * RP_CFG.CELLS_PER_UNIT))
+    local price = 1 + math.ceil(count / RP_CFG.CELLS_PER_UNIT) + math.floor(#cells / (8 * RP_CFG.CELLS_PER_UNIT))
+    if not budget.can(price, "roboports", RP_CFG.SHARE) then
       return
     end
     budget.spend(price, "roboports")
     for i = job.cell, job.cell + count - 1 do
       local cell = cells[i]
+      if cell and not cell.valid then
+        map_inval.clear_rp_cell_cache()
+      end
       local owner = cell and cell.valid and cell.owner
       if owner and owner.valid and owner.type == "roboport" then
         local lr, cr = tonumber(cell.logistic_radius), tonumber(cell.construction_radius)
@@ -1640,7 +2637,7 @@ local function roboports_step(force)
         l[n + 2] = world.fixed(p.y)
         l[n + 3] = world.fixed(lr)
         l[n + 4] = world.fixed(cr)
-        if n + 4 >= ROBOPORT_PART * 4 then
+        if n + 4 >= RP_CFG.PART * 4 then
           send_roboports(job, false)
         end
       end
@@ -1648,6 +2645,7 @@ local function roboports_step(force)
     job.cell = job.cell + count
     if job.cell > #cells then
       job.net, job.cell = job.net + 1, 1
+      map_inval.clear_rp_cell_cache()
     end
   end
 end
@@ -1765,12 +2763,29 @@ end
 
 ---------------------------------------------------------------------------------------------
 
+local function run_map_step(fn, force)
+  local ok, err = pcall(fn, force)
+  if not ok then
+    storage.f3d.map_rp, storage.f3d.map_rp_next, storage.f3d.lpad_wait = nil, nil, nil
+    map_inval.clear_rp_cell_cache()
+    transport.send_now({ t = "msg", text = "Map error: " .. tostring(err) })
+  end
+end
+
 function M.tick()
+  map_inval.sync_perf_if_needed()
   local m = storage.f3d.map
   local c = puppet.get()
   if not c then
     return
   end
+  local s = storage.f3d
+  local cp = c.position
+  local tx, ty = math.floor(cp.x), math.floor(cp.y)
+  if s.map_px ~= nil and (s.map_px ~= tx or s.map_py ~= ty) then
+    s.map_move_t = game.tick
+  end
+  s.map_px, s.map_py = tx, ty
   if game.tick % CHART_INTERVAL == 0 and not c.player then
     local p = c.position
     pcall(c.force.chart, c.surface, { { p.x - CHART_RADIUS, p.y - CHART_RADIUS }, { p.x + CHART_RADIUS, p.y + CHART_RADIUS } })
@@ -1783,16 +2798,16 @@ function M.tick()
   do
     local ok, err = pcall(trains_step, c)
     if not ok then
-      mtr_jobs[storage.f3d] = nil
+      TR.jobs[storage.f3d] = nil
       log("[factorio-3d-bridge] map trains: " .. tostring(err))
     end
   end
-  for _, step in ipairs({ roboports_step, answer_landing_pad }) do
-    local ok, err = pcall(step, c.force)
-    if not ok then
-      storage.f3d.map_rp, storage.f3d.map_rp_next, storage.f3d.lpad_wait = nil, nil, nil
-      transport.send_now({ t = "msg", text = "Map error: " .. tostring(err) })
-    end
+  local o34 = map_inval.map034()
+  if not o34 or (s.map_rp and not s.map_rp.done) or s.map_rp_next then
+    run_map_step(roboports_step, c.force)
+  end
+  if not o34 or s.lpad_wait then
+    run_map_step(answer_landing_pad, c.force)
   end
   do
     -- M4: the map search's squares (map_search.lua).
@@ -1805,12 +2820,12 @@ function M.tick()
   -- Radars still being looked for on any surface (the shown surface's, and those asked about:
   -- M.watch_radars, M.landing_pad).
   radar_registry(world.surface())
-  local prune = game.tick % RADAR_PRUNE_TICKS == 0
+  local prune = game.tick % RADAR.PRUNE_TICKS == 0
   for si, reg in pairs(storage.f3d_radars) do
     if prune then
       prune_radars(reg)
     end
-    if not reg.done or game.tick - (reg.done_tick or 0) >= RADAR_RESCAN_TICKS then
+    if not reg.done or game.tick - (reg.done_tick or 0) >= RADAR.RESCAN_TICKS then
       local surface = game.get_surface(si)
       if surface and surface.valid then
         local tp = profile.start()
@@ -1832,6 +2847,11 @@ function M.tick()
       transport.send_now({ t = "msg", text = "Map error: " .. tostring(err) })
     end
   end
+  local cap_on = perf.on("map_chart_cap")
+  local moving = cap_on and ((s.map_move_t and (game.tick - s.map_move_t) <= MAP_SLICE.WALK_HOLD_TICKS) or rate.level() >= 1)
+  local share = moving and MAP_SLICE.SHARE_WALK or MAP_SLICE.SHARE
+  local chart_limit = moving and MAP_SLICE.CHARTS_WALK or MAP_SLICE.CHARTS_PER_TICK
+  local charts_done = 0
   local force = c.force
   while true do
     if not m.job then
@@ -1844,8 +2864,8 @@ function M.tick()
       m.head = m.head + 1
       m.job = { cx = entry[1], cy = entry[2], step = -1, started = game.tick }
     end
-    local price = job_price(m.job, m.res)
-    if not budget.can(price, "map", MAP_SHARE) then
+    local price = job_price(m.job, m.res, surface.index, force.name)
+    if not budget.can(price, "map", share) then
       return
     end
     budget.spend(price, "map")
@@ -1860,6 +2880,12 @@ function M.tick()
       m.queue, m.head, m.job = {}, 1, nil
       transport.send_now({ t = "msg", text = "Map error: " .. tostring(err) })
       return
+    end
+    if cap_on and not m.job then
+      charts_done = charts_done + 1
+      if charts_done >= chart_limit then
+        return
+      end
     end
   end
 end

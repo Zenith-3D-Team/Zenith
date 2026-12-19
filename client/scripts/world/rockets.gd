@@ -21,11 +21,15 @@ extends Node3D
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const Creatures := preload("res://scripts/world/creatures.gd")
 const RocketVfx := preload("res://scripts/world/rocket_vfx.gd")
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _shared_native: Variant = null
 
 ## A rocket silo's `st`, past 0 (idle) and 1 (building a rocket): movers.lua's silo_phase.
 const SILO_OPENING := 2
@@ -69,6 +73,11 @@ const RED_LIGHT_HEIGHT := 1.0
 ## The red blinking beacons round the launch pad in the 3D launch VFX: off (owner); `--silo-red-lights=on` shows
 ## them again (the pit's own glow and the legacy `--rocket-vfx=old` cards are unchanged).
 static var red_lights := Switches.has("--silo-red-lights=on")
+## --silo-shaft-skip=off: every watched silo's shaft (rocket_vfx.gd update_shaft: shader values, elevator, clamp arms)
+## set every frame, as before; on, only when one of its values changed.
+static var silo_shaft_skip := Switches.on("--silo-shaft-skip")
+## Shaft updates made (tests).
+var shaft_updates := 0
 ## The shaft's picture lies this high, under the doors, and this wide.
 const SHAFT_HEIGHT := 0.06
 const SHAFT_WIDTH := 6.4
@@ -89,6 +98,118 @@ const MATCH_DISTANCE := 1.0
 ## How fast the gap between a chunk's drawn and sent place closes (per second).
 const CHUNK_SETTLE := 6.0
 const WIND := Vector3(0.45, 0.0, 0.15)
+const PAD := "rocket-silo"
+const CARGO := "rocket-silo-rocket"
+
+## One resolved profile per active silo family, independent of GLB load order.
+## Arrays follow EnvironmentNative::rkt_step_launch and ::rkt_step_silo.
+class LaunchProfile:
+	var generation := ModelLibrary.layout_generation
+	var version := ModelLibrary.ModelPacks.version
+	var enhanced := ModelLibrary.rocket_vfx_enhanced
+	var overrides: Dictionary
+	var sink: float
+	var depth: float
+	var door_time: float
+	var rise_time: float
+	var clearance: float
+	var smoke: float
+	var plume: float
+	var launch: PackedFloat64Array
+	var silo: PackedFloat64Array
+	var rig: RocketVfx.ShaftRig
+	var pad := PAD
+	var cargo := CARGO
+	var mesh: Mesh
+	var resolved := false
+
+	func _init(values: Dictionary, pack := "") -> void:
+		if pack != "":
+			pad += "@" + pack
+			if not ModelLibrary.ModelPacks.find_in(pack, CARGO).is_empty():
+				cargo += "@" + pack
+				ModelLibrary.ready(cargo)
+		overrides = values
+		sink = float(values.get("sink", Visuals.ROCKET_SINK))
+		depth = float(values.get("rise_depth", RISE_DEPTH_3D if enhanced else RISE_DEPTH))
+		door_time = float(values.get("door_time", DOOR_TIME))
+		rise_time = float(values.get("rise_time", RISE_TIME))
+		clearance = float(values.get("clearance", CLEAR_OF_SHAFT))
+		smoke = float(values.get("smoke_intensity", 1.0))
+		plume = float(values.get("plume_scale", 1.0))
+		launch = PackedFloat64Array([sink, values.get("ignite_after", IGNITE_AFTER),
+			values.get("engine_start", ENGINE_START), values.get("lift_after", LIFT_AFTER),
+			values.get("climb_scale", CLIMB_SCALE), values.get("climb_power", CLIMB_POWER),
+			HATCH_GLOW_HEIGHT, 1.0 if enhanced else 0.0, values.get("shake_scale", 1.0)])
+		silo = PackedFloat64Array([door_time, rise_time, values.get("blink_time", BLINK_TIME),
+			values.get("elevator_return_time", ELEVATOR_RETURN_TIME),
+			values.get("clamp_engage_time", CLAMP_ENGAGE_TIME),
+			values.get("clamp_release_time", CLAMP_RELEASE_TIME), float(SILO_OPENING)])
+		if enhanced:
+			rig = RocketVfx.ShaftRig.new(values, sink, depth)
+
+	func load_rocket() -> Mesh:
+		if not resolved and ModelLibrary.ready(cargo):
+			mesh = ModelLibrary.mesh_for(cargo)
+			if mesh == null and cargo != CARGO:
+				cargo = CARGO
+				return load_rocket()
+			resolved = true
+			if cargo != CARGO:
+				Creatures.mark_rigid(mesh)
+		return mesh
+
+
+## A mover belongs to movers.gd. Keep its normal children so a per-building
+## pack change can restore them without rebuilding the mover or its records.
+class HeldRocket:
+	var owner: Node3D
+	var proxy: MeshInstance3D
+	var hidden: Array[MeshInstance3D] = []
+	var previous: Mesh
+
+	func _init(node: Node3D) -> void:
+		owner = node
+		if node is MeshInstance3D:
+			proxy = node
+			previous = node.mesh
+		else:
+			for child in node.get_children():
+				if child is MeshInstance3D and child.visible:
+					child.hide()
+					hidden.append(child)
+			proxy = MeshInstance3D.new()
+			node.add_child(proxy)
+
+	func restore() -> void:
+		if not is_instance_valid(owner):
+			return
+		if proxy == owner:
+			proxy.mesh = previous
+		else:
+			proxy.queue_free()
+			for child in hidden:
+				if is_instance_valid(child):
+					child.show()
+
+
+static var _profile: LaunchProfile
+var _applied: LaunchProfile
+var _pack_profiles := {}  # pack ID -> LaunchProfile, cleared when source selection changes
+var _sites := {}  # only units with per-building overrides
+var _held_models := {}  # mover unit -> HeldRocket
+
+
+static func launch_profile() -> LaunchProfile:
+	if _profile == null or _profile.generation != ModelLibrary.layout_generation \
+			or _profile.version != ModelLibrary.ModelPacks.version or _profile.enhanced != ModelLibrary.rocket_vfx_enhanced:
+		var values := {}
+		if ModelLibrary.ModelPacks.is_ready():
+			values = ModelLibrary.animation_profile(PAD).get("launch", {})
+		_profile = LaunchProfile.new(values)
+		Visuals.rocket_sink = _profile.sink  # movers joining before their first silo update
+	return _profile
+
 
 var movers  # movers.gd
 ## The surface the world shows (main.gd sets it on `surface`): launches elsewhere aren't drawn here
@@ -110,6 +231,19 @@ var _pods := {}                  # unit -> {"state", "t"}
 var _chunk_meshes := {}          # chunk name -> MultiMeshInstance3D
 var _chunks_msec := 0            # when the chunks drawn now were sent (Time.get_ticks_msec)
 var _vfx: RocketVfx
+var _native: Variant = null
+
+
+static func _ensure_shared_native() -> Variant:
+	if _shared_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"EnvironmentNative"):
+		_shared_native = ClassDB.instantiate(&"EnvironmentNative")
+	return _shared_native
+
+
+func _ensure_native() -> Variant:
+	if _native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"EnvironmentNative"):
+		_native = ClassDB.instantiate(&"EnvironmentNative")
+	return _native
 
 
 func _ready() -> void:
@@ -123,6 +257,11 @@ func _ready() -> void:
 
 
 func _ensure_vfx() -> RocketVfx:
+	var profile := launch_profile()
+	if _applied != profile:
+		_pack_profiles.clear()
+		_sites.clear()
+		_applied = profile
 	if not ModelLibrary.rocket_vfx_enhanced:
 		return null
 	if _vfx == null:
@@ -130,6 +269,32 @@ func _ensure_vfx() -> RocketVfx:
 		_vfx.name = "RocketVfx"
 		add_child(_vfx)
 	return _vfx
+
+
+func _site_profile(unit: int) -> LaunchProfile:
+	return _sites.get(unit, _applied) if _applied != null else launch_profile()
+
+
+func _choose_site(unit: int, entities: Dictionary) -> LaunchProfile:
+	var rec: Variant = entities.get(unit)
+	if rec != null and rec.extra.has(ModelLibrary.PACK_KEY) and ModelLibrary.ModelPacks.pack_animations:
+		var pack := ModelLibrary.entity_pack(rec.extra)
+		if not pack.is_empty() and ModelLibrary.ModelPacks.is_ready():
+			if not _pack_profiles.has(pack):
+				var profile := ModelLibrary.animation_profile(PAD + "@" + pack)
+				_pack_profiles[pack] = LaunchProfile.new(profile.get("launch", {}), pack)
+			_sites[unit] = _pack_profiles[pack]
+			return _sites[unit]
+	return _applied
+
+
+func profile_at(at: Vector2) -> LaunchProfile:
+	var l := _launch_at(at)
+	if not l.is_empty():
+		return l.profile
+	if not _sites.is_empty() and movers != null and movers.world != null:
+		return _site_profile(int(movers.world.unit_near(PAD, at, SILO_REACH)))
+	return launch_profile()
 
 
 func reset() -> void:
@@ -144,6 +309,10 @@ func reset() -> void:
 	_pods.clear()
 	_rocket_start.clear()
 	_rocket_hidden.clear()
+	for held: HeldRocket in _held_models.values():
+		held.restore()
+	_held_models.clear()
+	_sites.clear()
 	if _vfx != null:
 		_vfx.reset()
 	for mm in _chunk_meshes.values():
@@ -185,54 +354,67 @@ func _launch_at(at: Vector2) -> Dictionary:
 	return {}
 
 
-func _hole_pos(at: Vector2) -> Vector2:
+func _hole_pos(at: Vector2, pad := PAD) -> Vector2:
 	if not ModelLibrary.rocket_vfx_enhanced:
 		return at
-	var spec := ModelLibrary.silo_hole_spec("rocket-silo")
+	var spec := ModelLibrary.silo_hole_spec(pad)
 	return at + Vector2(spec.x, spec.y)
 
 
-func _hole_radius() -> float:
-	return ModelLibrary.silo_hole_spec("rocket-silo").z
+func _hole_radius(pad := PAD) -> float:
+	return ModelLibrary.silo_hole_spec(pad).z
 
 
 # --- rockets ----------------------------------------------------------------------------------
 
 ## How much of the engine's start is done `t` seconds after the launch was ordered, 0 to 1.
-static func ignition_at(t: float) -> float:
-	return clampf((t - IGNITE_AFTER) / ENGINE_START, 0.0, 1.0)
+static func ignition_at(t: float, profile: LaunchProfile = null) -> float:
+	var nat: Variant = _ensure_shared_native()
+	var params := launch_profile().launch if profile == null else profile.launch
+	return float(nat.rkt_ignition_at(t, params[1], params[2]))
 
 
 ## How far a rocket has climbed `t` seconds after it let go (tiles).
 static func climb_at(t: float) -> float:
-	return CLIMB_SCALE * pow(maxf(t, 0.0), CLIMB_POWER)
+	var nat: Variant = _ensure_shared_native()
+	var params := launch_profile().launch
+	return float(nat.rkt_climb_at(t, params[4], params[5]))
 
 
 ## Whether a launch at `at` still has its base inside the shaft: the doors stay open for it, whatever
 ## the game says (Factorio draws the rocket clear of its silo sooner than a 17-tile model is).
 func in_shaft(at: Vector2) -> bool:
 	for l in _launches:
-		if (l["at"] as Vector2).distance_to(at) < SILO_REACH and (l["node"] as Node3D).position.y < CLEAR_OF_SHAFT:
+		if (l["at"] as Vector2).distance_to(at) < SILO_REACH and (l["node"] as Node3D).position.y < l.profile.clearance:
 			return true
 	return false
 
 
-func _on_launch(_silo: int, at: Vector2, launch_surface: String) -> void:
-	_start_launch(at, launch_surface)
+func _on_launch(silo: int, at: Vector2, launch_surface: String) -> void:
+	_start_launch(at, launch_surface, silo)
 
 
 ## A launch out of the silo at `at`, or {} when it isn't drawn here.
-func _start_launch(at: Vector2, launch_surface: String) -> Dictionary:
+func _start_launch(at: Vector2, launch_surface: String, unit := 0) -> Dictionary:
 	if surface != "" and launch_surface != "" and launch_surface != surface:
 		return {}
 	# Only out of a silo the world has: `rk` comes for every silo the force has, wherever it stands.
 	if movers != null and movers.world != null and not movers.world.has_near("rocket-silo", at, SILO_REACH):
 		return {}
-	var hole := _hole_pos(at)
+	var vfx := _ensure_vfx()
+	if movers != null and movers.world != null:
+		if unit == 0:
+			unit = int(movers.world.unit_near(PAD, at, SILO_REACH))
+		var entities: Variant = movers.world.get("entities")
+		if entities is Dictionary:
+			_sites.erase(unit)
+			_choose_site(unit, entities)
+	var profile := _site_profile(unit)
+	var hole := _hole_pos(at, profile.pad)
 	var root := Node3D.new()
-	root.position = Vector3(hole.x, -Visuals.ROCKET_SINK, hole.y)
+	root.position = Vector3(hole.x, -profile.sink, hole.y)
 	var body := MeshInstance3D.new()
-	body.mesh = ModelLibrary.mesh_for("rocket-silo-rocket") if ModelLibrary.ready("rocket-silo-rocket") else null
+	body.mesh = profile.load_rocket()
 	if body.mesh == null:  # no model (or not read yet): a white rocket of the right size
 		var c := CylinderMesh.new()
 		c.top_radius = 0.9
@@ -242,9 +424,8 @@ func _start_launch(at: Vector2, launch_surface: String) -> Dictionary:
 		# Its plain material isn't lifted onto an add-on's hills, as the model's is: lifted here.
 		body.position.y = 6.0 + GroundHeight.at(hole.x, hole.y)
 	root.add_child(body)
-	var side_nozzles := ModelLibrary.rocket_side_nozzles("rocket-silo-rocket") if body.mesh != null and ModelLibrary.ready("rocket-silo-rocket") else []
-	var vfx := _ensure_vfx()
-	var plume: RocketVfx.PlumeRig = vfx.attach_plume(root, side_nozzles) if vfx != null else null
+	var side_nozzles := ModelLibrary.rocket_side_nozzles(profile.cargo) if profile.mesh != null else []
+	var plume: RocketVfx.PlumeRig = vfx.attach_plume(root, side_nozzles, profile.plume) if vfx != null else null
 	var light := OmniLight3D.new()
 	light.light_color = Color(1.0, 0.68, 0.32)
 	light.omni_range = 46.0 if vfx != null else 30.0
@@ -252,11 +433,33 @@ func _start_launch(at: Vector2, launch_surface: String) -> Dictionary:
 	add_child(root)
 	add_child(light)
 	var l := {"node": root, "light": light, "plume": plume, "at": at, "t": 0.0, "cards": {},
+		"unit": unit, "profile": profile, "bound": profile if profile.resolved else null,
 		"steam": 0.0, "billow": 0.0, "trail": 0.0, "sparks": 0.0, "clamps": false, "lifted": false,
 		"ground": 0.0, "hills": -1, "side_nozzles": side_nozzles, "side_fumes": 0.0, "side_idx": 0}
 	_launches.append(l)
 	_sound("base/sound/silo-clamps-off", at, 0.8)
 	return l
+
+
+## A launch can precede an asynchronous model load. Keep rendering its current
+## mesh until the replacement and its nozzle anchors can switch together.
+func _refresh_rocket(l: Dictionary, profile: LaunchProfile, vfx: RocketVfx) -> void:
+	var mesh := profile.load_rocket()
+	if not profile.resolved:
+		return
+	l.bound = profile
+	if mesh == null:
+		return
+	var root: Node3D = l.node
+	var body := root.get_child(0) as MeshInstance3D
+	body.mesh = mesh
+	body.position.y = 0.0
+	l.side_nozzles = ModelLibrary.rocket_side_nozzles(profile.cargo)
+	if vfx != null:
+		if l.plume != null:
+			l.plume.root.hide()
+			l.plume.root.queue_free()
+		l.plume = vfx.attach_plume(root, l.side_nozzles, profile.plume)
 
 
 ## The add-on's hills under a launch's silo (ground_height.gd): the rocket's model and the launch's
@@ -314,55 +517,62 @@ func _sound(prefix: String, at: Vector2, volume: float, reach := 3.0) -> void:
 func _update_launches(delta: float) -> void:
 	var done: Array = []
 	var vfx := _ensure_vfx()
+	var nat: Variant = _ensure_native()
 	for l in _launches:
-		l["t"] = float(l["t"]) + delta
-		var t: float = l["t"]
+		var t_prev := float(l["t"])
+		var t := t_prev + delta
+		l["t"] = t
 		var root: Node3D = l["node"]
 		var light: OmniLight3D = l["light"]
 		var at: Vector2 = l["at"]
-		var hole := _hole_pos(at)
+		var profile := _site_profile(int(l.unit))
+		if l.profile != profile:
+			l.profile = profile
+		if l.bound != profile:
+			_refresh_rocket(l, profile, vfx)
+		var hole := _hole_pos(at, profile.pad)
 		var driven := bool(l.get("driven", false))
-		var ignition := ignition_at(t)
-		var climbed := climb_at(t - LIFT_AFTER)
 		if driven:
-			ignition = float(l["ign"])
-			climbed = float(l["h"])
 			l["seen"] = float(l["seen"]) + delta
-		var y := -Visuals.ROCKET_SINK + climbed
-		# Mechanical hold-down shudder and liftoff vibration, fading as the rocket clears the tower.
-		var shake_amp := (0.045 * ignition + 0.025 * ignition * ignition) * (1.0 - clampf(climbed / 45.0, 0.0, 1.0))
-		var sx := (sin(t * 53.0) * 0.7 + cos(t * 19.0) * 0.3) * shake_amp
-		var sz := (cos(t * 47.0) * 0.7 + sin(t * 23.0) * 0.3) * shake_amp
+		var res: PackedFloat64Array = nat.rkt_step_launch(
+			t_prev, delta, driven, float(l.get("h", 0.0)), float(l.get("ign", 0.0)), profile.launch)
+		var ignition: float = float(res[0])
+		var climbed: float = float(res[1])
+		var y: float = float(res[2])
+		var sx: float = float(res[3])
+		var sz: float = float(res[4])
+		var flicker: float = float(res[5])
+		var glow_y: float = float(res[6])
+		var far: float = float(res[7])
+		var energy: float = float(res[8])
+		var shaft_heat: float = float(res[9])
 		root.position = Vector3(hole.x + sx, y, hole.y + sz)
-		var flicker := 0.85 + 0.10 * sin(t * 37.0) + 0.05 * cos(t * 71.0)
 		(root.get_child(0) as MeshInstance3D).set_instance_shader_parameter("f3d_glow", ignition)  # rocket-static-emission
 		# Until the engines are out of the shaft their light comes up through the hatch.
-		var glow_y := maxf(y, HATCH_GLOW_HEIGHT)
 		light.position = Vector3(hole.x, glow_y + _ground(l), hole.y)
-		var far := 1.0 - clampf((climbed - 120.0) / 140.0, 0.0, 1.0)
+		light.light_energy = energy
 		var cards: Dictionary = l["cards"]
 		if vfx != null:
-			light.light_energy = (14.0 if climbed > 0.1 else 8.0) * ignition * far * flicker
 			var plume: RocketVfx.PlumeRig = l.get("plume")
-			vfx.update_plume(plume, ignition, climbed, flicker)
+			vfx.update_plume(plume, ignition, climbed, flicker, profile.plume)
 			_held(cards, "glare", "rocket-glare", Vector3(hole.x, glow_y, hole.y), lerpf(12.0, 18.0, ignition), 0.55 * ignition * far * flicker)
 			_exhaust_vfx(vfx, l, delta, hole, y, ignition, climbed)
 		else:
-			light.light_energy = 6.0 * ignition * flicker
-			_held(cards, "jet", "rocket-jet", Vector3(at.x, y - 2.6, at.y), 6.5 + clampf(climbed / 20.0, 0.0, 2.5), ignition * flicker, Color.WHITE, JET_FPS)
+			_held(cards, "jet", "rocket-jet", Vector3(at.x, y - 2.6 * profile.plume, at.y),
+				(6.5 + clampf(climbed / 20.0, 0.0, 2.5)) * profile.plume,
+				ignition * flicker if profile.plume > 0.0 else 0.0, Color.WHITE, JET_FPS)
 			_held(cards, "glare", "rocket-glare", Vector3(at.x, glow_y, at.y), 15.0, 0.75 * ignition * far * flicker)
-			_smoke_columns(cards, at, y, climbed)
-			_exhaust_legacy(l, delta, at, y, ignition, climbed)
+			_smoke_columns(cards, at, y, climbed, profile.smoke)
+			_exhaust_legacy(l, delta * profile.smoke, at, y, ignition, climbed)
 		var silo := _silo_at(at)
 		if not silo.is_empty():
-			var shaft_heat := ignition * (1.0 - clampf(climbed / 48.0, 0.0, 1.0))
 			silo["glow"] = shaft_heat
 			silo["ember"] = maxf(float(silo.get("ember", 0.0)), shaft_heat * 0.9)
-			silo["keep"] = DOOR_TIME + 0.5
+			silo["keep"] = profile.door_time + 0.5
 			if vfx != null and not bool(l.get("lifted", false)) and climbed > 0.05:
 				l["lifted"] = true
 				silo["shock"] = 0.01
-				_liftoff_surge(vfx, hole, y)
+				_liftoff_surge(vfx, hole, y, profile)
 		if not bool(l.get("roared", false)) and ignition > 0.4:
 			l["roared"] = true
 			_sound("base/sound/entity/silo-rocket-takeoff/silo-rocket", at, 1.0, 6.0)  # audible_distance_modifier
@@ -382,12 +592,15 @@ func _exhaust_vfx(vfx: RocketVfx, l: Dictionary, delta: float, hole: Vector2, y:
 	if not FxSettings.effects_enabled:
 		return
 	var t: float = l["t"]
+	var profile: LaunchProfile = l.profile
+	var smoke_step := delta * profile.smoke
 	# Act 3a: Hold-down clamp release steam burst right after launch command.
 	if not bool(l.get("clamps", false)) and t >= 0.15:
 		l["clamps"] = true
-		var r := _hole_radius()
-		for k in 14:
-			var ang := float(k) / 14.0 * TAU + randf_range(-0.1, 0.1)
+		var r := _hole_radius(profile.pad)
+		var count := roundi(14 * profile.smoke)
+		for k in count:
+			var ang := float(k) / count * TAU + randf_range(-0.1, 0.1)
 			var dir := Vector2.from_angle(ang)
 			vfx.emit_smoke(
 				Vector3(hole.x + dir.x * r * 0.9, 0.55, hole.y + dir.y * r * 0.9),
@@ -412,7 +625,7 @@ func _exhaust_vfx(vfx: RocketVfx, l: Dictionary, delta: float, hole: Vector2, y:
 			vfx.emit_spark(spawn, Vector3(dir.x * spd, vy, dir.y * spd), randf_range(0.45, 1.1), col, randf_range(0.12, 0.22), 0.65)
 	# Act 3c: Pre-liftoff steam + fire-lit shaft exhaust pushing out of the hatch.
 	if y < 0.0:
-		l["steam"] = float(l["steam"]) + delta * 28.0 * ignition
+		l["steam"] = float(l["steam"]) + smoke_step * 28.0 * ignition
 		while float(l["steam"]) >= 1.0:
 			l["steam"] = float(l["steam"]) - 1.0
 			var off := Vector2.from_angle(randf() * TAU) * randf_range(0.3, 2.3)
@@ -425,7 +638,7 @@ func _exhaust_vfx(vfx: RocketVfx, l: Dictionary, delta: float, hole: Vector2, y:
 	# Act 3d / 4a: Massive 360-degree ground-hugging fire-lit pyroclastic smoke doughnut.
 	if y > -10.0 and climbed < 75.0:
 		var billow_rate := 68.0 * (0.45 + 0.55 * ignition) * (1.0 - clampf((climbed - 45.0) / 30.0, 0.0, 1.0))
-		l["billow"] = float(l["billow"]) + delta * billow_rate
+		l["billow"] = float(l["billow"]) + smoke_step * billow_rate
 		while float(l["billow"]) >= 1.0:
 			l["billow"] = float(l["billow"]) - 1.0
 			var dir := Vector2.from_angle(randf() * TAU)
@@ -440,7 +653,7 @@ func _exhaust_vfx(vfx: RocketVfx, l: Dictionary, delta: float, hole: Vector2, y:
 	# Act 4b: Towering ascending fire-lit smoke contrail behind the climbing rocket.
 	if y > -1.0 and climbed < 220.0:
 		var trail_rate := 42.0 * (1.0 - clampf((climbed - 150.0) / 70.0, 0.0, 1.0))
-		l["trail"] = float(l["trail"]) + delta * trail_rate
+		l["trail"] = float(l["trail"]) + smoke_step * trail_rate
 		while float(l["trail"]) >= 1.0:
 			l["trail"] = float(l["trail"]) - 1.0
 			var jitter := Vector2.from_angle(randf() * TAU) * randf_range(0.0, 1.1)
@@ -456,7 +669,7 @@ func _exhaust_vfx(vfx: RocketVfx, l: Dictionary, delta: float, hole: Vector2, y:
 	if not side_nozzles.is_empty() and y > 0.2 and climbed < 170.0:
 		var fade_alt := 1.0 - clampf((climbed - 105.0) / 65.0, 0.0, 1.0)
 		var fume_rate := float(side_nozzles.size()) * 24.0 * ignition * fade_alt
-		l["side_fumes"] = float(l.get("side_fumes", 0.0)) + delta * fume_rate
+		l["side_fumes"] = float(l.get("side_fumes", 0.0)) + smoke_step * fume_rate
 		var idx := int(l.get("side_idx", 0))
 		while float(l["side_fumes"]) >= 1.0:
 			l["side_fumes"] = float(l["side_fumes"]) - 1.0
@@ -480,12 +693,13 @@ func _exhaust_vfx(vfx: RocketVfx, l: Dictionary, delta: float, hole: Vector2, y:
 		l["side_idx"] = idx
 
 
-func _liftoff_surge(vfx: RocketVfx, hole: Vector2, y: float) -> void:
+func _liftoff_surge(vfx: RocketVfx, hole: Vector2, y: float, profile: LaunchProfile) -> void:
 	if not FxSettings.effects_enabled:
 		return
-	var r := _hole_radius()
-	for k in 28:
-		var ang := float(k) / 28.0 * TAU + randf_range(-0.08, 0.08)
+	var r := _hole_radius(profile.pad)
+	var count := roundi(28 * profile.smoke)
+	for k in count:
+		var ang := float(k) / count * TAU + randf_range(-0.08, 0.08)
 		var dir := Vector2.from_angle(ang)
 		var spd := randf_range(12.0, 22.0)
 		vfx.emit_smoke(
@@ -504,8 +718,9 @@ func _liftoff_surge(vfx: RocketVfx, hole: Vector2, y: float) -> void:
 
 
 ## Factorio's smoke columns (rocket_smoke_top1-3, bottom1-2), used only under `--rocket-vfx=old`.
-func _smoke_columns(cards: Dictionary, at: Vector2, y: float, climbed: float) -> void:
+func _smoke_columns(cards: Dictionary, at: Vector2, y: float, climbed: float, smoke: float) -> void:
 	var alpha := clampf((climbed - SMOKE_FROM) / (SMOKE_FULL - SMOKE_FROM), 0.0, 1.0) * (1.0 - clampf((climbed - 90.0) / 110.0, 0.0, 1.0))
+	alpha = minf(alpha * smoke, 1.0)
 	if alpha <= 0.0 and cards.is_empty():
 		return
 	for i in SMOKE_COLUMNS.size():
@@ -595,7 +810,7 @@ func _watch(unit: int, at: Vector2) -> Dictionary:
 		var cur_phase := int(movers.world.working.get(unit, 0)) if movers != null and movers.world != null else 0
 		var up_now := cur_phase == SILO_UP
 		var launching := _launch_near(at)
-		s = {"unit": unit, "at": at, "phase": cur_phase, "since": 0.0, "keep": DOOR_TIME + 0.5,
+		s = {"unit": unit, "at": at, "phase": cur_phase, "since": 0.0, "keep": _site_profile(unit).door_time + 0.5,
 			"glow": 0.0, "ember": 0.0, "shock": 0.0, "steam_t": 0.0,
 			"lift": 1.0 if up_now else 0.0, "clamps": 1.0 if (up_now and not launching) else 0.0,
 			"work": 0.0, "rise_p": 1.0 if up_now else 0.0, "cards": {}}
@@ -605,116 +820,94 @@ func _watch(unit: int, at: Vector2) -> Dictionary:
 
 func _sync_world_silos() -> void:
 	var vfx := _ensure_vfx()
-	if vfx == null or movers == null or movers.world == null:
+	if movers == null or movers.world == null:
 		return
 	var pos_map: Variant = movers.world.get("silo_positions")
 	if not (pos_map is Dictionary):
 		return
 	var map_dict: Dictionary = pos_map
-	var wanted := {}
-	var spec := ModelLibrary.silo_hole_spec("rocket-silo")
-	var off := Vector2(spec.x, spec.y)
-	for unit_var: Variant in map_dict:
-		var unit := int(unit_var)
-		var pos: Vector2 = map_dict[unit_var]
-		wanted[unit] = pos + off
+	var records: Variant = movers.world.get("entities")
+	var entities: Dictionary = records if records is Dictionary else {}
+	_sites.clear()
+	var spec := ModelLibrary.silo_hole_spec(PAD)
+	if vfx != null:
+		vfx.prune_shafts(map_dict)
+	for unit: int in map_dict:
+		var profile := _choose_site(unit, entities)
+		if vfx == null:
+			continue
+		var hole := spec if profile == _applied else ModelLibrary.silo_hole_spec(profile.pad)
+		var pos: Vector2 = map_dict[unit]
+		vfx.ensure_shaft(unit, pos + Vector2(hole.x, hole.y), hole.z, profile.rig)
 		if int(movers.world.working.get(unit, 0)) >= SILO_OPENING and not _silos.has(unit):
 			_watch(unit, pos)
-	vfx.sync_shafts(wanted, spec.z)
 
 
 ## What a busy silo shows besides its doors (anim.gd): the shaft's walls under them, elevator
 ## cradle & clamp arms during reload, engine firelight, red alarm lights, and post-launch steam.
 func _update_silos(delta: float) -> void:
 	var vfx := _ensure_vfx()
+	var nat: Variant = _ensure_native()
 	var gone: Array = []
 	for unit: int in _silos:
 		var s: Dictionary = _silos[unit]
 		var at: Vector2 = s["at"]
-		var hole := _hole_pos(at)
+		var profile := _site_profile(unit)
+		var hole := _hole_pos(at, profile.pad)
 		var phase := int(movers.world.working.get(unit, 0)) if movers != null and movers.world != null else 0
 		var prev_phase := int(s["phase"])
 		if phase != prev_phase:
 			if phase >= SILO_OPENING or prev_phase >= SILO_OPENING:
 				_phase_sound(phase, at)
-			if phase == SILO_RISING and prev_phase < SILO_RISING:
-				s["rise_p"] = 0.0
 			s["phase"] = phase
-			s["since"] = 0.0
-		s["since"] = float(s["since"]) + delta
-		if phase >= SILO_OPENING and phase != SILO_CLOSING:
-			s["keep"] = DOOR_TIME + 0.5
-		s["keep"] = float(s["keep"]) - delta
-		if float(s["keep"]) <= 0.0:
+		var launching := _launch_near(at)
+		var res: PackedFloat64Array = nat.rkt_step_silo(
+			phase, prev_phase, float(s["since"]), float(s["keep"]), float(s["glow"]),
+			float(s.get("ember", 0.0)), float(s.get("shock", 0.0)), float(s.get("lift", 0.0)),
+			float(s.get("clamps", 0.0)), float(s.get("work", 0.0)), float(s.get("rise_p", 0.0)),
+			launching, delta, profile.silo)
+		s["since"] = float(res[0])
+		s["keep"] = float(res[1])
+		if float(res[14]) > 0.5:
 			gone.append(unit)
 			continue
-		var launching := _launch_near(at)
-		if not launching:
-			s["glow"] = move_toward(float(s["glow"]), 0.0, delta * 2.5)
-		var lift := float(s.get("lift", 0.0))
-		var clamps := float(s.get("clamps", 0.0))
-		var work_goal := 0.0
-		match phase:
-			SILO_OPENING:
-				lift = move_toward(lift, 0.0, delta / ELEVATOR_RETURN_TIME)
-				clamps = move_toward(clamps, 0.0, delta / CLAMP_RELEASE_TIME)
-				if float(s["since"]) > 0.6:
-					work_goal = 0.55
-			SILO_RISING:
-				var rp := clampf(float(s.get("rise_p", 0.0)) + delta / RISE_TIME, 0.0, 1.0)
-				s["rise_p"] = rp
-				lift = rp * rp * (3.0 - 2.0 * rp)
-				clamps = move_toward(clamps, 0.0, delta / CLAMP_RELEASE_TIME)
-				work_goal = 1.0
-			SILO_UP:
-				if not launching:
-					lift = move_toward(lift, 1.0, delta / 1.5)
-					if lift >= 0.96:
-						clamps = move_toward(clamps, 1.0, delta / CLAMP_ENGAGE_TIME)
-					else:
-						clamps = move_toward(clamps, 0.0, delta / CLAMP_RELEASE_TIME)
-					if clamps < 0.95:
-						work_goal = 0.45
-				else:
-					clamps = move_toward(clamps, 0.0, delta / CLAMP_RELEASE_TIME)
-			SILO_CLOSING:
-				lift = move_toward(lift, 0.0, delta / ELEVATOR_RETURN_TIME)
-				clamps = move_toward(clamps, 0.0, delta / CLAMP_RELEASE_TIME)
-			_:
-				if not launching:
-					lift = move_toward(lift, 0.0, delta / ELEVATOR_RETURN_TIME)
-				clamps = move_toward(clamps, 0.0, delta / CLAMP_RELEASE_TIME)
+		var glow := float(res[2])
+		var lift := float(res[3])
+		var clamps := float(res[4])
+		var work_glow := float(res[5])
+		var ember := float(res[7])
+		var shock := float(res[8])
+		var blink := float(res[9])
+		var pit_energy := float(res[10])
+		var pit_col := Color(float(res[11]), float(res[12]), float(res[13]))
+		s["glow"] = glow
 		s["lift"] = lift
 		s["clamps"] = clamps
-		var work_glow := move_toward(float(s.get("work", 0.0)), work_goal, delta * 2.2)
 		s["work"] = work_glow
-		var glow := float(s["glow"])
-		var ember := move_toward(float(s.get("ember", 0.0)), 0.0, delta * 0.14)
+		s["rise_p"] = float(res[6])
 		s["ember"] = ember
-		var shock := float(s.get("shock", 0.0))
-		if shock > 0.0 and shock < 1.0:
-			shock = minf(shock + delta / 0.65, 1.0)
-			if shock >= 1.0:
-				shock = 0.0
-			s["shock"] = shock
-		var blink := 0.0
-		if phase == SILO_OPENING or phase == SILO_CLOSING:
-			blink = 0.5 + 0.5 * sin(float(s["since"]) * TAU / BLINK_TIME - PI / 2.0)
-		elif glow > 0.05:
-			blink = 0.5 + 0.5 * sin(float(s["since"]) * TAU / 0.45)
+		s["shock"] = shock
 		if vfx != null:
-			var shaft := vfx.ensure_shaft(unit, hole, _hole_radius())
-			var pit_col := Color(1.0, 0.55, 0.18).lerp(Color(1.0, 0.14, 0.08), clampf((1.0 - glow) * blink, 0.0, 1.0))
-			var pit_energy := maxf(glow * 12.0, maxf(ember * 2.5, blink * 1.4))
-			if pit_energy < work_glow * 2.4:
-				pit_energy = work_glow * 2.4
-				pit_col = Color(1.0, 0.76, 0.42)
-			vfx.update_shaft(shaft, glow, ember, blink, shock, pit_energy, pit_col, glow * 0.95, lift, clamps, work_glow)
+			var shaft := vfx.ensure_shaft(unit, hole, _hole_radius(profile.pad), profile.rig)
+			# A silo standing in one state (a rocket ready, waiting) gives the shaft the same values frame after
+			# frame: set only when one changed (--silo-shaft-skip=off: every frame, as before).
+			# Three vectors, not an array a silo a frame; pit_energy and pit_col follow from these.
+			var key_a := Vector4(glow, ember, blink, shock)
+			var key_b := Vector3(lift, clamps, work_glow)
+			var key_c := Vector3(hole.x, hole.y, float(GroundHeight.version()))
+			if not silo_shaft_skip or s.get("shaft_a") != key_a or s.get("shaft_b") != key_b \
+					or s.get("shaft_c") != key_c or shaft != s.get("shaft_of"):
+				s["shaft_a"] = key_a
+				s["shaft_b"] = key_b
+				s["shaft_c"] = key_c
+				s["shaft_of"] = shaft
+				vfx.update_shaft(shaft, glow, ember, blink, shock, pit_energy, pit_col, glow * 0.95, lift, clamps, work_glow)
+				shaft_updates += 1
 			if FxSettings.effects_enabled:
 				for i in (RED_LIGHTS.size() if red_lights else 0):
 					var spot: Vector2 = RED_LIGHTS[i]
 					vfx.queue_beacon(Vector3(hole.x + spot.x, RED_LIGHT_HEIGHT, hole.y + spot.y), blink)
-				_silo_ambient_steam(vfx, s, delta, hole, phase, glow, ember)
+				_silo_ambient_steam(vfx, s, delta * profile.smoke, hole, phase, glow, ember)
 		else:
 			var cards: Dictionary = s["cards"]
 			var ground := Vector3(at.x, SHAFT_HEIGHT, at.y)
@@ -883,6 +1076,21 @@ func _on_chunks() -> void:
 			mmi.multimesh.instance_count = maxi(list.size(), mmi.multimesh.instance_count * 2)
 		mmi.multimesh.visible_instance_count = list.size()
 		mmi.set_meta("chunks", list)
+		var p_pos := PackedVector2Array()
+		var p_vel := PackedVector2Array()
+		var p_off := PackedVector2Array()
+		var p_phase := PackedFloat32Array()
+		p_pos.resize(list.size())
+		p_vel.resize(list.size())
+		p_off.resize(list.size())
+		p_phase.resize(list.size())
+		for i in list.size():
+			var cd: Dictionary = list[i]
+			p_pos[i] = cd["position"] as Vector2
+			p_vel[i] = cd["velocity"] as Vector2
+			p_off[i] = cd.get("offset", Vector2.ZERO) as Vector2
+			p_phase[i] = float(cd.get("phase", 0.0))
+		mmi.set_meta("chunks_packed", [p_pos, p_vel, p_off, p_phase])
 	_place_chunks()
 
 
@@ -930,18 +1138,25 @@ static func _chunk_at(c: Dictionary, dt: float) -> Vector2:
 func _place_chunks() -> void:
 	var dt := (Time.get_ticks_msec() - _chunks_msec) / 1000.0
 	var t := Time.get_ticks_msec() / 1000.0
+	var nat: Variant = _ensure_native()
 	for name in _chunk_meshes:
 		var mmi: MultiMeshInstance3D = _chunk_meshes[name]
+		var vis_n: int = mmi.multimesh.visible_instance_count
+		if vis_n <= 0:
+			continue
 		var list: Array = mmi.get_meta("chunks", [])
-		for i in mini(list.size(), mmi.multimesh.visible_instance_count):
-			var c: Dictionary = list[i]
-			# A chunk an asteroid collector's arm holds is drawn in its claw (collectors.gd).
-			if c.get("held", false):
-				mmi.multimesh.set_instance_transform(i, Transform3D(Basis.from_scale(Vector3.ONE * 0.0001), Vector3.ZERO))
-				continue
-			var p := _chunk_at(c, dt)
-			var spin := Basis(Vector3(0.3, 1, 0.2).normalized(), t * 0.8 + float(c.get("phase", 0.0)))
-			mmi.multimesh.set_instance_transform(i, Transform3D(spin.scaled(Vector3.ONE * CHUNK_SCALE), Vector3(p.x, CHUNK_HEIGHT, p.y)))
+		var packed: Array = mmi.get_meta("chunks_packed", [])
+		if list.is_empty() or packed.size() < 4:
+			continue
+		var n := mini(list.size(), vis_n)
+		var held := PackedByteArray()
+		held.resize(n)
+		for i in n:
+			held[i] = 1 if bool((list[i] as Dictionary).get("held", false)) else 0
+		mmi.multimesh.buffer = nat.rkt_pack_asteroid_chunks(
+			packed[0] as PackedVector2Array, packed[1] as PackedVector2Array,
+			packed[2] as PackedVector2Array, packed[3] as PackedFloat32Array,
+			held, dt, t, CHUNK_SCALE, CHUNK_HEIGHT, CHUNK_SETTLE, mmi.multimesh.instance_count)
 
 
 func _process(delta: float) -> void:
@@ -969,6 +1184,24 @@ func _silo_pos(silo_unit: int, fallback: Vector2) -> Vector2:
 	return fallback
 
 
+## Only an individual building with a matching vehicle mesh overrides its
+## mover. If the selected GLB is still loading, keep the global mesh visible.
+func _held_model(unit: int, node: Node3D, profile: LaunchProfile) -> void:
+	var held: HeldRocket = _held_models.get(unit)
+	var mesh := profile.load_rocket() if profile.cargo != CARGO else null
+	if held != null and (held.owner != node or mesh == null):
+		held.restore()
+		_held_models.erase(unit)
+		held = null
+	if mesh == null:
+		return
+	if held == null:
+		held = HeldRocket.new(node)
+		_held_models[unit] = held
+	if held.proxy.mesh != mesh:
+		held.proxy.mesh = mesh
+
+
 func _hide_flying_rockets() -> void:
 	if movers == null:
 		return
@@ -992,13 +1225,19 @@ func _hide_flying_rockets() -> void:
 			_rocket_hidden.erase(unit)
 			node.visible = true
 		if node.visible:
+			var profile := _site_profile(silo_unit)
+			if profile.cargo != CARGO or _held_models.has(unit):
+				_held_model(unit, node, profile)
 			node.position.y = _waiting_height(silo_unit, silo_at)
 			if ModelLibrary.rocket_vfx_enhanced:
-				var hole := _hole_pos(silo_at)
+				var hole := _hole_pos(silo_at, profile.pad)
 				node.position.x = hole.x
 				node.position.z = hole.y
 	for unit in _rocket_start.keys():
 		if not seen.has(unit):
+			if _held_models.has(unit):
+				_held_models[unit].restore()
+				_held_models.erase(unit)
 			_rocket_start.erase(unit)
 			_rocket_silo.erase(unit)
 			_rocket_hidden.erase(unit)
@@ -1014,19 +1253,20 @@ func _launch_near(at: Vector2) -> bool:
 ## How high a rocket in its silo is drawn: down the shaft until the doors are open, then rising
 ## smoothly on the elevator cradle to its waiting pad position.
 func _waiting_height(silo_unit: int, silo_at: Vector2) -> float:
+	var profile := _site_profile(silo_unit)
 	if silo_unit == 0:
-		return -Visuals.ROCKET_SINK
+		return -profile.sink
 	var s := _watch(silo_unit, silo_at)
-	s["keep"] = DOOR_TIME + 0.5
+	s["keep"] = profile.door_time + 0.5
 	if ModelLibrary.rocket_vfx_enhanced:
-		return -Visuals.ROCKET_SINK - RISE_DEPTH_3D * (1.0 - float(s.get("lift", 0.0)))
+		return -profile.sink - profile.depth * (1.0 - float(s.get("lift", 0.0)))
 	var risen := 1.0
 	match int(s["phase"]):
 		SILO_OPENING:
 			risen = 0.0
 		SILO_RISING:
-			risen = clampf(float(s["since"]) / RISE_TIME, 0.0, 1.0)
-	return -Visuals.ROCKET_SINK - RISE_DEPTH * (1.0 - risen)
+			risen = clampf(float(s["since"]) / profile.rise_time, 0.0, 1.0)
+	return -profile.sink - profile.depth * (1.0 - risen)
 
 
 ## A rocket is drawn standing only in a silo. Joining a game with rockets already in flight, the

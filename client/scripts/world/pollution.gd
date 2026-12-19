@@ -11,11 +11,33 @@ extends Node3D
 ## frame when the numbers come in, and the smog thickens and thins gently.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const PlanetSky := preload("res://scripts/world/sky.gd")
+const GodRays := preload("res://scripts/world/god_rays.gd")
 const SMOG_SHADER := preload("res://shaders/smog.gdshader")
 const Switches := preload("res://scripts/switches.gd")
 const PRIORITY := 3
+## --volumetrics-halfres=off: renders volumetric Smog at full resolution directly in the main viewport.
+static var halfres_enabled: bool = Switches.on("--volumetrics-halfres")
+const _COMP_SHADER_CODE := """shader_type spatial;
+render_mode unshaded, blend_premul_alpha, depth_draw_never, depth_test_disabled, cull_disabled, fog_disabled, shadows_disabled;
+uniform sampler2D tex : filter_linear, repeat_disable;
+void vertex() {
+	POSITION = vec4(VERTEX.xy, 1.0, 1.0);
+}
+void fragment() {
+	vec4 c = texture(tex, SCREEN_UV);
+	if (c.a < 0.002 && max(c.r, max(c.g, c.b)) < 0.0005) {
+		discard;
+	}
+	ALBEDO = c.rgb;
+	ALPHA = c.a;
+}
+"""
+static var _comp_shader: Shader
 ## --smog-look=old: keep 0.2.2's flat 5-tile ground layer instead of volumetric ground-to-sky smog.
 static var old_look: bool = Switches.has("--smog-look=old")
 ## --smog-cache=off: disable persistent distant pollution caching and per-surface cache.
@@ -34,7 +56,7 @@ const FAR_CELL_CHUNKS := 4
 const CACHE_MAGIC := "ZPOL"
 const CACHE_VERSION := 1
 const FLUSH_INTERVAL := 30.0
-## Separable blur radius (chunks) for the elevated aloft smog canopy (B channel).
+## Separable blur radius (chunks) for the elevated aloft smog canopy (B channel; pollution_native.cpp has its own copy).
 const ALOFT_RADIUS := 2
 ## Fallback half-width (chunks) cleared when `pol` sends `w = 0` without an active `_live_rect`.
 const LIVE_CLEAR_RADIUS := 8
@@ -71,9 +93,9 @@ var _noise_tex: ImageTexture
 var _origin := Vector2i.ZERO
 var _damage := 60.0
 ## Chunk -> Vector2(dying, smog) as the last `pol`/chart says, and as drawn now (easing towards it).
-var _target := {}
-var _shown := {}
-var _raw := {}
+## Every chunk's raw pollution, its target level and its shown level live in the native PollutionNative
+## (lt-main-trim; debug_levels() gives them as dictionaries).
+var _levels: RefCounted = _make_native()
 var _live_rect := Rect2i()
 var _focus_chunk := Vector2i.ZERO
 var _surface_index := -1
@@ -85,13 +107,17 @@ var _dirty_disk := false
 var _flush_timer := 0.0
 var _write_task := -1
 var _write_job: CacheWriteJob = null
-var _local_grid := PackedFloat32Array()
-var _blur_tmp := PackedFloat32Array()
 var _easing := false
 var _write_timer := 0.0
 var _redraw := true
 var _quad := MeshInstance3D.new()
+var _full_quad_mesh: QuadMesh
 var _material := ShaderMaterial.new()
+var _vp: SubViewport
+var _vp_cam: Camera3D
+var _vp_quad: MeshInstance3D
+var _comp_quad: MeshInstance3D
+var _comp_mat: ShaderMaterial
 var _strength := 0.0
 ## Chunks whose texel holds smog (as last written), their bounds, and a count of the writes that
 ## changed them; whether the view has any of them, for the view's chunks and the write it was found for.
@@ -145,10 +171,14 @@ class CacheWriteJob:
 func _ensure_textures() -> void:
 	if _texture == null:
 		_image.fill(Color(0.0, 0.0, 0.0, 1.0))
-		_texture = ImageTexture.create_from_image(_image.duplicate() as Image)
+		var up_img := _image.duplicate() as Image
+		if up_img != null and not up_img.is_empty():
+			_texture = ImageTexture.create_from_image(up_img)
 	if _far_texture == null:
 		_far_image.fill(Color.BLACK)
-		_far_texture = ImageTexture.create_from_image(_far_image.duplicate() as Image)
+		var far_up := _far_image.duplicate() as Image
+		if far_up != null and not far_up.is_empty():
+			_far_texture = ImageTexture.create_from_image(far_up)
 		_far_prev.resize(FAR_SIZE * FAR_SIZE)
 		_far_prev.fill(0)
 		_far_cur.resize(FAR_SIZE * FAR_SIZE)
@@ -156,8 +186,6 @@ func _ensure_textures() -> void:
 
 
 func _ready() -> void:
-	_local_grid.resize(SIZE * SIZE)
-	_blur_tmp.resize(SIZE * SIZE)
 	_ensure_textures()
 	RenderingServer.global_shader_parameter_set(GLOBAL_TEX, _texture)
 	RenderingServer.global_shader_parameter_set(GLOBAL_RECT, Vector4(0.0, 0.0, 32.0, 0.0))
@@ -168,26 +196,73 @@ func _ready() -> void:
 	# After the see-through things (ghosts, smoke, item cards, effects: up to 2), before God rays (4)
 	# and the remote view's fog (5), which covers it, and the cursor's build preview and name tags (10).
 	_material.render_priority = PRIORITY
-	var quad := QuadMesh.new()
-	quad.size = Vector2(2.0, 2.0)
-	_quad.mesh = quad
+	_full_quad_mesh = QuadMesh.new()
+	_full_quad_mesh.size = Vector2(2.0, 2.0)
+	_quad.mesh = _full_quad_mesh
 	_quad.material_override = _material
 	_quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_quad.extra_cull_margin = 16384.0  # it covers the screen wherever it is
 	_quad.name = "Smog"
 	_quad.visible = false
 	add_child(_quad)
+	if halfres_enabled:
+		if _comp_shader == null:
+			_comp_shader = Shader.new()
+			_comp_shader.code = _COMP_SHADER_CODE
+		_vp = SubViewport.new()
+		_vp.name = "SmogHalfRes"
+		_vp.own_world_3d = true
+		_vp.world_3d = World3D.new()
+		_vp.transparent_bg = true
+		_vp.use_hdr_2d = true
+		_vp.msaa_3d = Viewport.MSAA_DISABLED
+		_vp.positional_shadow_atlas_size = 0
+		_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		_vp.size = Vector2i(320, 180)
+		add_child(_vp)
+		_vp_cam = Camera3D.new()
+		_vp_cam.current = true
+		_vp.add_child(_vp_cam)
+		_vp_quad = MeshInstance3D.new()
+		_vp_quad.mesh = _full_quad_mesh
+		_vp_quad.material_override = _material
+		_vp_quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_vp_quad.extra_cull_margin = 16384.0
+		_vp.add_child(_vp_quad)
+		_comp_mat = ShaderMaterial.new()
+		_comp_mat.shader = _comp_shader
+		_comp_mat.render_priority = PRIORITY
+		_comp_mat.set_shader_parameter("tex", _vp.get_texture())
+		_comp_quad = MeshInstance3D.new()
+		_comp_quad.name = "SmogComposite"
+		_comp_quad.mesh = _full_quad_mesh
+		_comp_quad.material_override = _comp_mat
+		_comp_quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_comp_quad.extra_cull_margin = 16384.0
+		_comp_quad.visible = false
+		add_child(_comp_quad)
 	set_volumetric(not old_look)
 	_read_setting()
 	Settings.listen(_on_setting)
 
 
 func _exit_tree() -> void:
+	Settings.unlisten(_on_setting)
 	flush_cache()
+	GodRays.release_halfres_depth(get_viewport(), self)
+	if _comp_mat != null:
+		_comp_mat.set_shader_parameter("tex", null)
 	PlanetSky.clear_cloud_uniforms(_material, _cloud_cache)
 	_material.set_shader_parameter("smog_noise", null)
 	_noise_tex = null
+	RenderingServer.global_shader_parameter_set(GLOBAL_TEX, null)
 	RenderingServer.global_shader_parameter_set(GLOBAL_RECT, Vector4(0.0, 0.0, 32.0, 0.0))
+	_texture = null
+	_far_texture = null
+
+
+func halfres_viewport() -> SubViewport:
+	return _vp
 
 
 static func _build_noise_texture() -> ImageTexture:
@@ -213,11 +288,21 @@ func is_cache_enabled() -> bool:
 
 
 func cached_chunk_count() -> int:
-	return _target.size()
+	return _levels.target_count()
 
 
 func has_cached_chunk(chunk: Vector2i) -> bool:
-	return _target.has(chunk)
+	return _levels.has_target(chunk)
+
+
+## The shown level of a chunk, null when none.
+func shown_level(chunk: Vector2i) -> Variant:
+	return _levels.shown_at(chunk)
+
+
+## Tests and tools: "raw", "target" or "shown" as a Dictionary, in its order.
+func debug_levels(which: String) -> Dictionary:
+	return _levels.levels_dict(which)
 
 
 func far_texture() -> ImageTexture:
@@ -227,32 +312,21 @@ func far_texture() -> ImageTexture:
 
 func far_rect() -> Vector4:
 	return Vector4(float(_far_origin.x * 32), float(_far_origin.y * 32), float(FAR_CELL_CHUNKS * 32),
-		0.0 if _shown.is_empty() else 1.0)
+		0.0 if _levels.shown_count() == 0 else 1.0)
 
 
 func far_version() -> int:
 	return _far_version
 
 
-func _set_chunk_level(c: Vector2i, p: float, level: Vector2) -> void:
-	if p > 0.0 and level != Vector2.ZERO:
-		var was_shown := _shown.has(c)
-		var prev: Variant = _target.get(c)
-		var changed := not (prev is Vector2) or (prev as Vector2) != level
-		_raw[c] = p
-		_target[c] = level
-		if not was_shown:
-			_shown[c] = level
-			_redraw = true
-			_write_timer = 0.0
-			_dirty_disk = true
-		elif changed:
-			_easing = true
-			_dirty_disk = true
-	elif _target.has(c) or _raw.has(c) or _shown.has(c):
-		_raw.erase(c)
-		_target.erase(c)
+## What a PollutionNative change asks for (its flags: a chunk newly shown, levels to ease, the disk cache to write).
+func _apply_flags(flags: int) -> void:
+	if flags & 1:
+		_redraw = true
+		_write_timer = 0.0
+	if flags & 2:
 		_easing = true
+	if flags & 4:
 		_dirty_disk = true
 
 
@@ -261,18 +335,7 @@ func _update_damage(new_damage: float) -> void:
 	_damage = maxf(1.0, new_damage)
 	if is_equal_approx(prev_damage, _damage):
 		return
-	for old_c: Vector2i in _raw.keys():
-		var old_p := float(_raw[old_c])
-		var lvl := levels(old_p, _damage)
-		if lvl != Vector2.ZERO:
-			_target[old_c] = lvl
-			if not _shown.has(old_c):
-				_shown[old_c] = lvl
-				_redraw = true
-				_write_timer = 0.0
-		else:
-			_target.erase(old_c)
-			_raw.erase(old_c)
+	_apply_flags(_levels.relevel(_damage))
 	_easing = true
 	_dirty_disk = true
 
@@ -281,27 +344,14 @@ func _update_damage(new_damage: float) -> void:
 func handle(msg: Dictionary) -> void:
 	var w := int(msg.get("w", 0))
 	if not _cache_enabled:
-		_target.clear()
-		_raw.clear()
 		_live_rect = Rect2i()
 		if w > 0:
 			_damage = maxf(1.0, float(msg.get("md", 60)))
-			var cx := int(msg.get("cx", 0))
-			var cy := int(msg.get("cy", 0))
 			var l: Variant = msg.get("l")
 			var values: Array = l if l is Array else []
-			for i in mini(values.size(), w * w):
-				var p := float(values[i])
-				if p > 0.0:
-					var c := Vector2i(cx + i % w, cy + i / w)
-					var level := levels(p, _damage)
-					if level != Vector2.ZERO:
-						_raw[c] = p
-						_target[c] = level
-						if not _shown.has(c):
-							_shown[c] = level
-							_redraw = true
-							_write_timer = 0.0
+			_apply_flags(_levels.replace_live(int(msg.get("cx", 0)), int(msg.get("cy", 0)), w, values, _damage) & 1)
+		else:
+			_levels.replace_live(0, 0, 0, [], _damage)
 		_easing = true
 		return
 
@@ -312,21 +362,15 @@ func handle(msg: Dictionary) -> void:
 		_live_rect = Rect2i(cx, cy, w, w)
 		var l: Variant = msg.get("l")
 		var values: Array = l if l is Array else []
-		for i in mini(values.size(), w * w):
-			var c := Vector2i(cx + i % w, cy + i / w)
-			var p := float(values[i])
-			_set_chunk_level(c, p, levels(p, _damage))
+		_apply_flags(_levels.live_square(cx, cy, w, values, _damage))
 		_trim_cache()
 	else:
 		var has_live := _live_rect.size != Vector2i.ZERO
 		var focus_rect := Rect2i(
 			_focus_chunk - Vector2i(LIVE_CLEAR_RADIUS, LIVE_CLEAR_RADIUS),
 			Vector2i(LIVE_CLEAR_RADIUS * 2 + 1, LIVE_CLEAR_RADIUS * 2 + 1))
-		for c: Vector2i in _target.keys():
-			if (has_live and _live_rect.has_point(c)) or focus_rect.has_point(c):
-				_target.erase(c)
-				_raw.erase(c)
-				_dirty_disk = true
+		if _levels.clear_rects(_live_rect, has_live, focus_rect):
+			_dirty_disk = true
 	_easing = true
 
 
@@ -338,13 +382,7 @@ func handle_sparse(msg: Dictionary) -> void:
 	var l: Variant = msg.get("l")
 	if not (l is Array):
 		return
-	var vals: Array = l
-	for i in range(0, vals.size() - 2, 3):
-		var c := Vector2i(int(vals[i]), int(vals[i + 1]))
-		if _live_rect.has_point(c):
-			continue
-		var p := float(vals[i + 2])
-		_set_chunk_level(c, p, levels(p, _damage))
+	_apply_flags(_levels.sparse(l, _live_rect, _damage))
 	_trim_cache()
 
 
@@ -352,7 +390,7 @@ func handle_sparse(msg: Dictionary) -> void:
 func ingest_chart_pollution(chunk: Vector2i, amount: float) -> void:
 	if not _cache_enabled or _live_rect.has_point(chunk):
 		return
-	_set_chunk_level(chunk, amount, levels(amount, _damage))
+	_apply_flags(_levels.set_chunk(chunk, amount, _damage))
 	if amount > 0.0:
 		_trim_cache()
 
@@ -405,15 +443,15 @@ func configure(save_id: String, surface_index: int, base_dir := "user://pollutio
 
 
 func poll_cache_write() -> void:
-	if _write_task >= 0 and WorkerThreadPool.is_task_completed(_write_task):
-		WorkerThreadPool.wait_for_task_completion(_write_task)
+	if _write_task >= 0 and JobPool.task_done(_write_task, "io"):
+		JobPool.task_finish(_write_task, "io")
 		_write_task = -1
 		_write_job = null
 
 
 func wait_cache_write() -> void:
 	if _write_task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_write_task)
+		JobPool.task_finish(_write_task, "io")
 		_write_task = -1
 		_write_job = null
 
@@ -431,23 +469,19 @@ func _prepare_cache_write_job() -> CacheWriteJob:
 	var job := CacheWriteJob.new()
 	job.abs_dir = abs_dir
 	job.abs_path = abs_path
-	if _raw.is_empty():
+	var count: int = _levels.raw_count()
+	if count == 0:
 		job.remove_file = true
 		return job
 	var buf := PackedByteArray()
-	buf.resize(16 + _raw.size() * 12)
+	buf.resize(16)
 	var magic := CACHE_MAGIC.to_ascii_buffer()
 	for i in 4:
 		buf[i] = magic[i]
 	buf.encode_u32(4, CACHE_VERSION)
 	buf.encode_float(8, _damage)
-	buf.encode_u32(12, _raw.size())
-	var off := 16
-	for c: Vector2i in _raw:
-		buf.encode_s32(off, c.x)
-		buf.encode_s32(off + 4, c.y)
-		buf.encode_float(off + 8, float(_raw[c]))
-		off += 12
+	buf.encode_u32(12, count)
+	buf.append_array(_levels.raw_bytes())
 	job.payload = buf
 	return job
 
@@ -462,7 +496,7 @@ func flush_cache_async() -> void:
 	if job == null:
 		return
 	_write_job = job
-	_write_task = RtMarks.add_task(Callable(job, "run"), false, "pollution_cache_write")
+	_write_task = JobPool.task(Callable(job, "run"), JobPool.FAR, "pollution_cache_write", job, "io")
 
 
 func flush_cache() -> void:
@@ -501,16 +535,7 @@ func _load_disk_cache(si: int) -> bool:
 	f.close()
 	if buf.size() < int(cnt * 12):
 		return false
-	for i in cnt:
-		var off := i * 12
-		var c := Vector2i(buf.decode_s32(off), buf.decode_s32(off + 4))
-		var p := buf.decode_float(off + 8)
-		if p > 0.0:
-			var lvl := levels(p, _damage)
-			if lvl != Vector2.ZERO:
-				_raw[c] = p
-				_target[c] = lvl
-				_shown[c] = lvl
+	_levels.load_bytes(buf, cnt, _damage)
 	_dirty_disk = false
 	return true
 
@@ -526,13 +551,11 @@ func set_surface(si: int, keep_cache := true) -> void:
 		return
 	flush_cache()
 	if _surface_index >= 0 and _cache_enabled:
-		if _raw.is_empty():
+		if _levels.raw_count() == 0:
 			_surface_cache.erase(_surface_index)
 		else:
-			_surface_cache[_surface_index] = {"damage": _damage, "raw": _raw.duplicate()}
-	_target.clear()
-	_shown.clear()
-	_raw.clear()
+			_surface_cache[_surface_index] = {"damage": _damage, "raw": _levels.raw_snapshot()}
+	_levels.clear_levels()
 	_live_rect = Rect2i()
 	_smog_chunks = []
 	_smog_version += 1
@@ -545,18 +568,9 @@ func set_surface(si: int, keep_cache := true) -> void:
 	if _cache_enabled and si >= 0 and _surface_cache.has(si):
 		var saved: Dictionary = _surface_cache[si]
 		_damage = maxf(1.0, float(saved.get("damage", _damage)))
-		var raw_dict: Variant = saved.get("raw")
-		if raw_dict is Dictionary:
-			for k: Variant in raw_dict as Dictionary:
-				if k is Vector2i:
-					var c: Vector2i = k
-					var p := float((raw_dict as Dictionary)[k])
-					if p > 0.0:
-						var level := levels(p, _damage)
-						if level != Vector2.ZERO:
-							_raw[c] = p
-							_target[c] = level
-							_shown[c] = level
+		var snap: Variant = saved.get("raw")
+		if snap is PackedFloat64Array:
+			_levels.restore_raw(snap, _damage)
 	elif _cache_enabled and si >= 0 and _save_id != "":
 		_load_disk_cache(si)
 	_write()
@@ -565,9 +579,7 @@ func set_surface(si: int, keep_cache := true) -> void:
 ## A new game or full reset: wipes active and per-surface pollution immediately.
 func clear() -> void:
 	wait_cache_write()
-	_target.clear()
-	_shown.clear()
-	_raw.clear()
+	_levels.clear_levels()
 	_surface_cache.clear()
 	_live_rect = Rect2i()
 	_smog_chunks = []
@@ -580,27 +592,13 @@ func clear() -> void:
 
 
 func _trim_cache() -> void:
-	if _target.size() <= CACHE_MAX_CHUNKS:
-		return
-	var focus := _focus_chunk
-	var by_dist := func(a: Vector2i, b: Vector2i) -> bool:
-		return a.distance_squared_to(focus) > b.distance_squared_to(focus)
-	var keys: Array = _target.keys()
-	keys.sort_custom(by_dist)
-	var drop := _target.size() - CACHE_MAX_CHUNKS
-	for i in drop:
-		var c: Vector2i = keys[i]
-		_target.erase(c)
-		_raw.erase(c)
+	_levels.trim(CACHE_MAX_CHUNKS, _focus_chunk)
 
 
-## (dying, smog), each 0 to 1, for `p` pollution on a map whose trees take damage from `damage`.
+## (dying, smog), each 0 to 1, for `p` pollution on a map whose trees take damage from `damage`
+## (PollutionNative.levels, in C++).
 static func levels(p: float, damage: float) -> Vector2:
-	var dying := clampf(log(p / damage) / log(BARE), 0.0, 1.0) if p > damage else 0.0
-	var smog := 0.0
-	if p > SMOG_FROM:
-		smog = clampf(log(p / SMOG_FROM) / log(SMOG_FULL / SMOG_FROM), 0.0, 1.0)
-	return Vector2(dying, smog)
+	return _make_native().levels(p, damage)
 
 
 func set_volumetric(on: bool) -> void:
@@ -628,13 +626,17 @@ func update(at: Vector2, darkness: float, delta: float, atmo := {}) -> void:
 			floori(float(chunk.x - far_half) / float(FAR_CELL_CHUNKS)) * FAR_CELL_CHUNKS,
 			floori(float(chunk.y - far_half) / float(FAR_CELL_CHUNKS)) * FAR_CELL_CHUNKS)
 		_redraw = true
+	var tq := Time.get_ticks_usec()
 	if _easing:
 		_ease(delta)
+	Probing.add("pol_ease", tq)
+	tq = Time.get_ticks_usec()
 	_write_timer -= delta
 	if _redraw and _write_timer <= 0.0:
 		_write_timer = WRITE_EVERY
 		_redraw = false
 		_write()
+	Probing.add("pol_write", tq)
 	poll_cache_write()
 	if _dirty_disk:
 		_flush_timer += delta
@@ -646,8 +648,30 @@ func update(at: Vector2, darkness: float, delta: float, atmo := {}) -> void:
 	# Only while smog can show in view: the pass reads the depth and does its sums on every pixel
 	# before discarding them (estimated at 0.1 ms at 4K), and any pollution in the bridge's 25 x 25
 	# chunks round the focus kept it on wherever the view was.
-	_quad.visible = _strength > 0.001 and not space and smog_in_view()
-	if _quad.visible:
+	var want := _strength > 0.001 and not space and smog_in_view()
+	if not want:
+		_quad.visible = false
+		if halfres_enabled and _vp != null:
+			_comp_quad.visible = false
+			_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+			GodRays.sync_halfres_depth(get_viewport(), self, false, null)
+	else:
+		if halfres_enabled and _vp != null:
+			var main_cam := GodRays.sync_subviewport_camera(_vp, _vp_cam, get_viewport())
+			var dtex := GodRays.sync_halfres_depth(get_viewport(), self, true, main_cam)
+			if dtex != null:
+				_quad.visible = false
+				_comp_quad.visible = true
+				_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+				_material.set_shader_parameter("use_half_depth", true)
+				_material.set_shader_parameter("half_depth_tex", dtex)
+			else:
+				_comp_quad.visible = false
+				_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+				_quad.visible = true
+				_material.set_shader_parameter("use_half_depth", false)
+		else:
+			_quad.visible = true
 		_material.set_shader_parameter("ground_range", GroundHeight.lift_range())
 		if not atmo.is_empty():
 			var raw_sun: Variant = atmo.get("sun_dir", Vector3(0.0, 0.7, -0.7))
@@ -714,118 +738,45 @@ static func view_chunks(cam: Camera3D, screen: Vector2, low: float, pad := 1) ->
 	return Rect2i(a, b - a + Vector2i.ONE)
 
 
-## Moves every shown level towards its target; those that reach 0 are let go.
+## Moves every shown level towards its target; those that reach 0 are let go (PollutionNative.ease, in C++).
 func _ease(delta: float) -> void:
-	var step := delta / EASE
-	var moving := false
-	for c in _target:
-		if not _shown.has(c):
-			_shown[c] = Vector2.ZERO
-	for c in _shown.keys():
-		var now: Vector2 = _shown[c]
-		var want: Vector2 = _target.get(c, Vector2.ZERO)
-		if now == want:
-			if want == Vector2.ZERO:
-				_shown.erase(c)
-			continue
-		var next := Vector2(move_toward(now.x, want.x, step), move_toward(now.y, want.y, step))
-		_shown[c] = next
-		moving = true
-	_easing = moving
+	_easing = _levels.ease(delta / EASE)
 	_redraw = true
 
 
-## The shown levels into the RGBA8 texture (R dying, G local smog, B blurred aloft smog). Writes a
-## copy, as remote_fog.gd does: with the renderer on its own thread the upload happens there later.
+## The shown levels into the RGBA8 texture (R dying, G local smog, B blurred aloft smog) and the far grid
+## (PollutionNative.write, in C++). Writes a copy, as remote_fog.gd does: with the renderer on its own thread the
+## upload happens there later.
 func _write() -> void:
 	_ensure_textures()
-	_image.fill(Color(0.0, 0.0, 0.0, 1.0))
-	if _far_cur.size() != FAR_SIZE * FAR_SIZE:
-		_far_cur.resize(FAR_SIZE * FAR_SIZE)
 	if _far_prev.size() != FAR_SIZE * FAR_SIZE:
 		_far_prev.resize(FAR_SIZE * FAR_SIZE)
 		_far_prev.fill(0)
-	_far_cur.fill(0)
-	var want_smog := _strength > 0.001
-	if want_smog:
-		if _local_grid.size() != SIZE * SIZE:
-			_local_grid.resize(SIZE * SIZE)
-		if _blur_tmp.size() != SIZE * SIZE:
-			_blur_tmp.resize(SIZE * SIZE)
-		_local_grid.fill(0.0)
-	var bounds := Rect2i(Vector2i.ZERO, Vector2i(SIZE, SIZE))
+	var r: Array = _levels.write(_image, _far_cur, _origin, _far_origin, _strength > 0.001)
+	_far_cur = r[0]
 	var smoggy: Array[Vector2i] = []
-	var smog_bounds := Rect2i()
-	var has_smog := false
-	var min_x := SIZE
-	var min_y := SIZE
-	var max_x := -1
-	var max_y := -1
-	for c: Vector2i in _shown:
-		var v: Vector2 = _shown[c]
-		var fx := floori(float(c.x - _far_origin.x) / float(FAR_CELL_CHUNKS))
-		var fy := floori(float(c.y - _far_origin.y) / float(FAR_CELL_CHUNKS))
-		if fx >= 0 and fx < FAR_SIZE and fy >= 0 and fy < FAR_SIZE:
-			var b := roundi(clampf(v.x, 0.0, 1.0) * 255.0)
-			var fidx := fy * FAR_SIZE + fx
-			if b > _far_cur[fidx]:
-				_far_cur[fidx] = b
-		var local := c - _origin
-		if bounds.has_point(local):
-			_image.set_pixelv(local, Color(v.x, v.y, 0.0, 1.0))
-			if want_smog:
-				_local_grid[local.y * SIZE + local.x] = v.y
-				if v.y >= SMOG_SHOWN:
-					has_smog = true
-					min_x = mini(min_x, local.x)
-					min_y = mini(min_y, local.y)
-					max_x = maxi(max_x, local.x)
-					max_y = maxi(max_y, local.y)
-	if has_smog:
-		var bx0 := maxi(0, min_x - ALOFT_RADIUS)
-		var by0 := maxi(0, min_y - ALOFT_RADIUS)
-		var bx1 := mini(SIZE - 1, max_x + ALOFT_RADIUS)
-		var by1 := mini(SIZE - 1, max_y + ALOFT_RADIUS)
-		var weights: Array[float] = [0.12, 0.22, 0.32, 0.22, 0.12]
-		for y in range(by0, by1 + 1):
-			var row_off := y * SIZE
-			for x in range(bx0, bx1 + 1):
-				var hsum := 0.0
-				for k in range(-ALOFT_RADIUS, ALOFT_RADIUS + 1):
-					var sx := x + k
-					if sx >= 0 and sx < SIZE:
-						hsum += weights[k + ALOFT_RADIUS] * _local_grid[row_off + sx]
-				_blur_tmp[row_off + x] = hsum
-		for y in range(by0, by1 + 1):
-			var row_off := y * SIZE
-			for x in range(bx0, bx1 + 1):
-				var vsum := 0.0
-				for k in range(-ALOFT_RADIUS, ALOFT_RADIUS + 1):
-					var sy := y + k
-					if sy >= by0 and sy <= by1:
-						vsum += weights[k + ALOFT_RADIUS] * _blur_tmp[sy * SIZE + x]
-				var local_g := _local_grid[row_off + x]
-				var aloft := clampf(maxf(local_g * 0.72, vsum * 1.18), 0.0, 1.0)
-				if local_g >= SMOG_SHOWN or aloft >= SMOG_SHOWN:
-					var col := _image.get_pixel(x, y)
-					col.b = aloft
-					col.a = 1.0
-					_image.set_pixel(x, y, col)
-					var c := _origin + Vector2i(x, y)
-					smog_bounds = Rect2i(c, Vector2i.ONE) if smoggy.is_empty() else smog_bounds.merge(Rect2i(c, Vector2i.ONE))
-					smoggy.append(c)
+	smoggy.assign(r[1])
 	if smoggy != _smog_chunks:
 		_smog_chunks = smoggy
-		_smog_bounds = smog_bounds
+		_smog_bounds = r[2]
 		_smog_version += 1
-	_texture.update(_image.duplicate() as Image)
+	var up_img := _image.duplicate() as Image
+	if up_img != null and not up_img.is_empty():
+		_texture.update(up_img)
 	if _far_cur != _far_prev:
 		_far_image.set_data(FAR_SIZE, FAR_SIZE, false, Image.FORMAT_R8, _far_cur)
 		_far_prev = _far_cur.duplicate()
-		_far_texture.update(_far_image.duplicate() as Image)
+		var far_up := _far_image.duplicate() as Image
+		if far_up != null and not far_up.is_empty():
+			_far_texture.update(far_up)
 		_far_version += 1
-	var on := 0.0 if _shown.is_empty() else 1.0
+	var on := 0.0 if _levels.shown_count() == 0 else 1.0
 	RenderingServer.global_shader_parameter_set(GLOBAL_RECT, Vector4(_origin.x * 32.0, _origin.y * 32.0, 32.0, on))
+
+
+static func _make_native() -> RefCounted:
+	NativeLibrary.ensure()
+	return ClassDB.instantiate(&"PollutionNative")
 
 
 ## The Smog setting as drawn now, 0 to 1 (settings_probe.gd reads it).
@@ -834,59 +785,9 @@ func strength() -> float:
 
 
 ## Bilinear pollution at a world point `(x, z)` in tiles (matches pollution.gdshaderinc).
-## Returns `{raw, dying, smog, aloft}` with normalized 0..1 levels (all 0 on platforms).
+## Returns `{raw, dying, smog, aloft}` with normalized 0..1 levels (all 0 on platforms; PollutionNative.sample).
 func sample_at(point: Vector2) -> Dictionary:
-	if _shown.is_empty():
-		return {"raw": 0.0, "dying": 0.0, "smog": 0.0, "aloft": 0.0}
-	var gx := point.x / 32.0 - 0.5
-	var gy := point.y / 32.0 - 0.5
-	var ix := floori(gx)
-	var iy := floori(gy)
-	var fx := gx - float(ix)
-	var fy := gy - float(iy)
-
-	var c00 := Vector2i(ix, iy)
-	var c10 := Vector2i(ix + 1, iy)
-	var c01 := Vector2i(ix, iy + 1)
-	var c11 := Vector2i(ix + 1, iy + 1)
-
-	var v00_v: Variant = _shown.get(c00, Vector2.ZERO)
-	var v10_v: Variant = _shown.get(c10, Vector2.ZERO)
-	var v01_v: Variant = _shown.get(c01, Vector2.ZERO)
-	var v11_v: Variant = _shown.get(c11, Vector2.ZERO)
-	var v00: Vector2 = v00_v if v00_v is Vector2 else Vector2.ZERO
-	var v10: Vector2 = v10_v if v10_v is Vector2 else Vector2.ZERO
-	var v01: Vector2 = v01_v if v01_v is Vector2 else Vector2.ZERO
-	var v11: Vector2 = v11_v if v11_v is Vector2 else Vector2.ZERO
-
-	var va := v00.lerp(v10, fx)
-	var vb := v01.lerp(v11, fx)
-	var dying_smog := va.lerp(vb, fy)
-
-	var r00 := float(_raw.get(c00, 0.0))
-	var r10 := float(_raw.get(c10, 0.0))
-	var r01 := float(_raw.get(c01, 0.0))
-	var r11 := float(_raw.get(c11, 0.0))
-	var raw_val := lerpf(lerpf(r00, r10, fx), lerpf(r01, r11, fx), fy)
-
-	var cx := roundi(gx)
-	var cy := roundi(gy)
-	var wsum := 0.0
-	for dy in range(-1, 2):
-		for dx in range(-1, 2):
-			var w := 0.24 if (dx == 0 and dy == 0) else (0.12 if (dx == 0 or dy == 0) else 0.07)
-			var nv: Variant = _shown.get(Vector2i(cx + dx, cy + dy), Vector2.ZERO)
-			var nvec: Vector2 = nv if nv is Vector2 else Vector2.ZERO
-			wsum += nvec.y * w
-	var smog := clampf(dying_smog.y, 0.0, 1.0)
-	var aloft := clampf(maxf(smog * 0.85, wsum * 1.12), 0.0, 1.0)
-
-	return {
-		"raw": raw_val,
-		"dying": clampf(dying_smog.x, 0.0, 1.0),
-		"smog": smog,
-		"aloft": aloft,
-	}
+	return _levels.sample(point)
 
 
 func _on_setting(section: String, key: String) -> void:

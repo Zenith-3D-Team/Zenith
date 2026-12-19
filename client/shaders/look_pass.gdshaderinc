@@ -46,6 +46,8 @@ uniform float look_focus_dist = 0.0;
 uniform float look_pre_aa = 0.0;
 // 1.0 while AMD FSR 2.2 is active (with fixes enabled): passes skip pre-resolve sharpen/grain/aberration.
 uniform float look_fsr2 = 0.0;
+// 1.0 when --look-pre-aa=old (or =on) is set: restores pre-AA under SMAA (0.75) as before.
+uniform float look_pre_aa_old = 0.0;
 
 void vertex() {
 	POSITION = vec4(VERTEX.xy, 1.0, 1.0);
@@ -57,9 +59,22 @@ void vertex() {
 // Aquilo's and Gleba's water), so every read is made finite here: NaN reads as black, inf as this.
 const float LOOK_HDR_MAX = 64.0;
 
+float _finite_hdr_ch(float v) {
+	if (isnan(v)) {
+		return 0.0;
+	}
+	if (isinf(v)) {
+		return v < 0.0 ? 0.0 : LOOK_HDR_MAX;
+	}
+	return clamp(v, 0.0, LOOK_HDR_MAX);
+}
+
 vec3 finite_hdr(vec3 c) {
-	c = vec3(isnan(c.r) ? 0.0 : c.r, isnan(c.g) ? 0.0 : c.g, isnan(c.b) ? 0.0 : c.b);
-	return clamp(c, vec3(0.0), vec3(LOOK_HDR_MAX));
+	return vec3(_finite_hdr_ch(c.r), _finite_hdr_ch(c.g), _finite_hdr_ch(c.b));
+}
+
+vec3 sanitize_hdr(vec3 c) {
+	return finite_hdr(c);
 }
 
 vec3 scene_color_fast(vec2 uv) {
@@ -71,11 +86,16 @@ float _look_aa_luma(vec3 c) {
 	return sqrt(max(y, 0.0) / (1.0 + max(y, 0.0)));
 }
 
-// The solid scene's colour (linear, HDR, finite); when look_pre_aa > 0 (FXAA/SMAA active under a
-// look pass), smooths high-contrast edges in perceptual luma before sharpening, grading and grain run.
+// The solid scene's colour (linear, HDR, finite); when look_pre_aa > 0 (FXAA active under a
+// look pass, or SMAA as well with --look-pre-aa=old), smooths high-contrast edges in perceptual
+// luma before sharpening, grading and grain run. Skipped when FSR2/DLSS/SMAA already handles AA.
 vec3 scene_color(vec2 uv) {
 	vec3 rgbM = finite_hdr(textureLod(look_screen, uv, 0.0).rgb);
-	if (look_pre_aa <= 0.01) {
+	if (look_pre_aa_old > 0.5) {
+		if (look_pre_aa <= 0.01) {
+			return rgbM;
+		}
+	} else if (look_fsr2 > 0.5 || look_pre_aa < 0.9) {
 		return rgbM;
 	}
 	vec2 inv_sz = 1.0 / max(vec2(textureSize(look_screen, 0)), vec2(1.0));
@@ -169,18 +189,24 @@ float scene_distance(vec2 uv, mat4 inv_projection) {
 // The scene's normal (view space, unit length) and roughness at uv (with LOOK_PASS_NORMALS).
 vec4 scene_normal_roughness(vec2 uv) {
 	vec4 nr = texture(look_normal_roughness, uv);
-	return vec4(normalize(nr.xyz * 2.0 - 1.0), nr.w);
+	vec3 n = nr.xyz * 2.0 - 1.0;
+	float len2 = dot(n, n);
+	n = (any(isnan(n)) || any(isinf(n)) || len2 < 1e-8) ? vec3(0.0, 0.0, 1.0) : n * inversesqrt(len2);
+	float rough = (isnan(nr.w) || isinf(nr.w)) ? 0.5 : clamp(nr.w, 0.0, 1.0);
+	return vec4(n, rough);
 }
 #endif
 
 float luma(vec3 c) {
-	return dot(c, vec3(0.2126, 0.7152, 0.0722));
+	return dot(finite_hdr(c), vec3(0.2126, 0.7152, 0.0722));
 }
 
 vec3 to_srgb(vec3 c) {
-	return mix(12.92 * c, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+	vec3 s = finite_hdr(c);
+	return mix(12.92 * s, 1.055 * pow(max(s, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), s));
 }
 
 vec3 to_linear(vec3 c) {
-	return mix(c / 12.92, pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+	vec3 s = finite_hdr(c);
+	return mix(s / 12.92, pow((max(s, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), s));
 }

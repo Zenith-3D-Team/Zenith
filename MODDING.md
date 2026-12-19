@@ -4,7 +4,7 @@ Zenith renders whatever real Factorio runs underneath, while offering safe, laye
 
 ```mermaid
 flowchart LR
-    MP["Model Packs (.glb + pack.json)<br/>Asset-only packs in models/<br/>Custom meshes, tiles, decoratives, sounds"] --> CL["Zenith Client (Godot 4.7+)"]
+    MP["Model Packs (.glb + pack.json)<br/>Asset-only packs in models/<br/>Custom meshes, tiles, decoratives, sounds"] --> CL["Zenith Client (Godot 4.8)"]
     AD["Client Add-ons (GDScript, API 1.91)<br/>Sandboxed by user toggle in addons/<br/>Camera, shaders, weather, audio, UI, terrain"] --> CL
     FM["Factorio Mods (standard Lua)<br/>Enabled in Mods menu or save<br/>Rendered via gfx sprites & icons automatically"] <--> MOD["Factorio 2.1 + Bridge"]
     AD <-- "Optional api.game channel (ext)" --> FM
@@ -12,7 +12,7 @@ flowchart LR
 ```
 
 - **Code changes to Zenith itself** require a fork under GPL-3.0 ([CONTRIBUTING.md](CONTRIBUTING.md); the main repo does not accept pull requests).
-- **Client add-ons** use versioned **API `1.91`** ([docs/ADDONS.md](docs/ADDONS.md)); companion Factorio mods can exchange messages with an add-on via `api.game` (worked example: [Zenith-Sprint](https://github.com/Zenith-3D-Team/Zenith-Sprint)).
+- **Client add-ons** use versioned **API `1.91`** ([docs/ADDONS.md](docs/ADDONS.md)); companion Factorio mods can exchange messages with an add-on via `api.game`.
 
 ## What works today
 

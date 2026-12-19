@@ -20,6 +20,7 @@ extends Node3D
 
 const SpriteFx := preload("res://scripts/fx/sprite_fx.gd")
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const Avatar := preload("res://scripts/player/avatar.gd")
@@ -32,6 +33,7 @@ const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const TracerShader := preload("res://shaders/fx_tracer.gdshader")
 const CombatLights := preload("res://scripts/fx/combat_lights.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const DATA_PATH := "res://data/weapon_fx.json"
 const TICKS := 60.0
@@ -138,6 +140,7 @@ class Flyer:
 	var hills := 0.0
 	var hills_v := -1
 	var hills_pos := Vector2(1e9, 1e9)
+	var nat_id := -1
 
 
 ## A stream entity stays where the game made it while its particles fly inside it, and the API
@@ -156,7 +159,16 @@ class Stream:
 	var shooter = null  # Vector3 of the turret or mover it comes from, once found
 	var shooter_unit := 0  # that turret's or mover's unit number (0: none known)
 	var searched := false  # no building shoots it: not looked for again
-	var particles: Array = []  # [Card, age, flight seconds, from, to, arc height]
+	var _nat: Object = null
+	var _nat_id := -1
+	var _particles_fallback: Array = []
+	var particles: Array:
+		get:
+			if _nat != null and _nat_id >= 0:
+				var arr: Array = []
+				arr.resize(int(_nat.call("stream_particle_count", _nat_id)))
+				return arr
+			return _particles_fallback
 	var spawn_due := 0.0
 	var custom := false
 	var turret_lit := false  # its turret's or tank's nozzle found: turrets.gd lights it and its landing
@@ -266,14 +278,11 @@ var _flame_lead := {}  # shooter key -> id of its newest stream (the one drawn f
 var _beams := {}  # id -> Beam
 var _ground := {}  # id -> Ground
 var _recent: Array = []  # [name, Vector2, msec]: explosions played here, to skip the game's own
-var _recent_cells := {}  # Vector2i -> Array of recent entries for O(1) spatial dedup
 var _casings: Array = []  # [Card, resting]
 var _casing_cursor := 0
 var _flashes: Array = []  # [position, colour, energy, range, age, life, fast fade, shooter (0: an explosion)]
 var _muzzle_flashes := {}  # shooter unit -> flash entry in _flashes
 var _ex_flashes: Array = []  # recent explosion flashes (shooter == 0)
-var _fire_cells := {}  # Vector2i -> index in the frame's wants: fires merged (combat lights)
-var _stream_cells := {}  # Vector2i -> Array of indices in the frame's wants: stream lights merged
 var _want_pool: Array = []  # reusable 6-element entries for _light_wants
 var _light_wants: Array = []
 var _dead_ids: Array = []
@@ -289,7 +298,9 @@ var _cam_bx := Vector3.RIGHT
 var _cam_by := Vector3.UP
 var _cam_bz := Vector3.BACK
 var _cam_planes: Array[Plane] = []
+var _cam_planes_abcd := PackedFloat32Array()
 var _cam_ready := false
+var _nat: Object = null
 var _cached_sprites: SpriteFx = null
 var _smoke_cache := {}
 var _ex_cache := {}
@@ -320,10 +331,14 @@ const TRACER_COLOURS := {
 }
 const TRACER_DEFAULT := Color(1.0, 0.8, 0.35)
 var _tracer_mmi: MultiMeshInstance3D
-var _tracers: Array = []  # [from, to, age, colour], the oldest first
-var _tracer_cursor := 0
 var _tracer_last := {}  # shooter -> _clock of its last tracer
 var tracers_drawn := 0  # tracers started (for tests)
+
+
+func _ensure_native() -> Object:
+	if _nat == null and NativeLibrary.ensure() and ClassDB.class_exists(&"WeaponFxNative"):
+		_nat = ClassDB.instantiate(&"WeaponFxNative")
+	return _nat
 
 
 ## The setting (Settings > Graphics "Bullet tracers"), main.gd's apply.
@@ -340,6 +355,9 @@ static func tracers_on() -> bool:
 ## At most one a TRACER_GAP per `shooter` (a unit number, 0 for none) and MAX_TRACERS at once.
 func tracer(from: Vector3, to: Vector3, ammo := "", shooter := 0, pellets := 1) -> void:
 	if not tracers_on() or sprites == null:
+		return
+	var nat := _ensure_native()
+	if nat == null:
 		return
 	if shooter != 0:
 		if _clock - float(_tracer_last.get(shooter, -1.0)) < TRACER_GAP:
@@ -362,26 +380,15 @@ func tracer(from: Vector3, to: Vector3, ammo := "", shooter := 0, pellets := 1) 
 		var b := Vector3(end.x, end.y + (GroundHeight.at(end.x, end.z) if pellets > 1 else to_h), end.z) if hills_on else end
 		if a.distance_squared_to(b) < 0.25:
 			continue
-		if _tracers.size() >= MAX_TRACERS:
-			if fx_opt:
-				if _tracer_cursor >= _tracers.size():
-					_tracer_cursor = 0
-				_tracers[_tracer_cursor] = [a, b, 0.0, colour]
-				_tracer_cursor += 1
-				if _tracer_cursor >= MAX_TRACERS:
-					_tracer_cursor = 0
-			else:
-				_tracers.pop_front()
-				_tracers.append([a, b, 0.0, colour])
-		else:
-			_tracers.append([a, b, 0.0, colour])
+		nat.call("tracer_add", a, b, colour, fx_opt)
 		tracers_drawn += 1
 
 
 ## Each streak's head runs from the muzzle to the hit in TRACER_LIFE, its tail a third of the way
 ## behind (at most 4 tiles), then it fades at the hit: one MultiMesh of camera-facing quads.
 func _update_tracers(delta: float) -> void:
-	if _tracers.is_empty():
+	var nat := _ensure_native()
+	if nat == null or int(nat.call("tracer_count")) == 0:
 		if _tracer_mmi != null and _tracer_mmi.multimesh.visible_instance_count != 0:
 			_tracer_mmi.multimesh.visible_instance_count = 0
 		return
@@ -407,53 +414,9 @@ func _update_tracers(delta: float) -> void:
 		_tracer_mmi.multimesh = mm
 		add_child(_tracer_mmi)
 		_tracer_mmi.global_transform = Transform3D.IDENTITY
-	var mm := _tracer_mmi.multimesh
-	var n := 0
-	var step := minf(delta, 1.0 / 30.0)  # a slow frame doesn't end a streak before it is seen
-	var life_total := TRACER_LIFE + TRACER_FADE
-	var i := 0
-	var count := _tracers.size()
 	var cam_pos := cam.global_position if cam != null else Vector3.ZERO
-	while i < count:
-		var t: Array = _tracers[i]
-		var age: float = float(t[2]) + step
-		t[2] = age
-		if age >= life_total:
-			count -= 1
-			if i < count:
-				_tracers[i] = _tracers[count]
-			_tracers.pop_back()
-			continue
-		i += 1
-		if cam == null:
-			continue
-		var a: Vector3 = t[0]
-		var b: Vector3 = t[1]
-		var span := b - a
-		var dist := span.length()
-		var tail_len := minf(dist * 0.33, 4.0)
-		var head_k := minf(age / TRACER_LIFE, 1.0)
-		var head := a + span * head_k
-		var tail_d := maxf(dist * head_k - tail_len, 0.0)
-		if age > TRACER_LIFE:
-			tail_d = lerpf(tail_d, dist, (age - TRACER_LIFE) / TRACER_FADE)  # the tail catches up
-		var tail := a + span * (tail_d / dist)
-		var along := head - tail
-		var length := along.length()
-		if length < 0.02:
-			continue
-		var mid := (head + tail) * 0.5
-		var x := along / length
-		var view := cam_pos - mid
-		var y := x.cross(view).normalized()
-		if y.length_squared() < 0.001:
-			y = Vector3.UP
-		var width := TRACER_WIDTH + TRACER_WIDTH_FAR * view.length()
-		mm.set_instance_transform(n, Transform3D(Basis(x * length, y * width, x.cross(y).normalized()), mid))
-		var colour: Color = t[3]
-		mm.set_instance_color(n, Color(colour.r, colour.g, colour.b, 1.0))
-		n += 1
-	mm.visible_instance_count = n
+	var n := int(nat.call("tracer_step", delta, cam_pos, cam != null, _tracer_mmi.multimesh.get_rid()))
+	_tracer_mmi.multimesh.visible_instance_count = n
 
 
 func _ready() -> void:
@@ -481,23 +444,25 @@ func reset() -> void:
 	for g: Ground in _ground.values():
 		_drop_cards(g.cards)
 	for st: Stream in _streams.values():
-		_drop_cards(st.particles)
+		_drop_cards(st._particles_fallback)
+	if _nat != null:
+		_nat.call("flyer_clear")
+		_nat.call("stream_clear", sprites._nat if sprites != null else null)
+		_nat.call("dedup_clear")
+		_nat.call("tracer_clear")
+		_nat.call("lights_clear")
 	_flying.clear()
 	_streams.clear()
 	_flame_lead.clear()
 	_beams.clear()
 	_ground.clear()
 	_recent.clear()
-	_recent_cells.clear()
-	_tracers.clear()
-	_tracer_cursor = 0
 	_tracer_last.clear()
 	_casings.clear()
 	_casing_cursor = 0
 	_flashes.clear()
 	_muzzle_flashes.clear()
 	_ex_flashes.clear()
-	_stream_cells.clear()
 	_light_wants.clear()
 	_dead_ids.clear()
 	_turret_layer_cached = null
@@ -759,19 +724,11 @@ func _update_casings() -> void:
 
 # --- Explosions -------------------------------------------------------------------------------------
 
-func _recent_cell(at2: Vector2) -> Vector2i:
-	return Vector2i(floori(at2.x / DEDUP_RANGE), floori(at2.y / DEDUP_RANGE))
-
-
 func _record_recent(name: String, at2: Vector2, now: int) -> void:
-	var entry := [name, at2, now]
-	_recent.append(entry)
-	var cell := _recent_cell(at2)
-	var bucket = _recent_cells.get(cell)
-	if bucket == null:
-		_recent_cells[cell] = [entry]
-	else:
-		(bucket as Array).append(entry)
+	_recent.append([name, at2, now])
+	var nat := _ensure_native()
+	if nat != null:
+		nat.call("dedup_record", name, at2.x, at2.y, now, DEDUP_RANGE)
 
 
 ## Plays explosion prototype `name` at `at` (y is how high above the ground it happens). `dir`
@@ -984,38 +941,15 @@ func _smoke(name: String, at: Vector3, vel: Vector3) -> void:
 
 
 func _played_recently(name: String, at: Vector2) -> bool:
+	var nat := _ensure_native()
 	if _recent.is_empty():
-		_recent_cells.clear()
+		if nat != null:
+			nat.call("dedup_clear")
 		return false
 	var now := Time.get_ticks_msec()
 	var cutoff := now - int(DEDUP_SECONDS * 1000.0)
-	var range_sq := DEDUP_RANGE * DEDUP_RANGE
-	if _recent.size() <= 8:
-		for r: Array in _recent:
-			if r[0] == name and int(r[2]) > cutoff and (r[1] as Vector2).distance_squared_to(at) < range_sq:
-				return true
-		return false
-	var cx := floori(at.x / DEDUP_RANGE)
-	var cy := floori(at.y / DEDUP_RANGE)
-	for dy in range(-1, 2):
-		for dx in range(-1, 2):
-			var cell := Vector2i(cx + dx, cy + dy)
-			var bucket = _recent_cells.get(cell)
-			if bucket == null:
-				continue
-			var arr: Array = bucket
-			for i in range(arr.size() - 1, -1, -1):
-				var r: Array = arr[i]
-				if int(r[2]) <= cutoff:
-					var last := arr.size() - 1
-					if i < last:
-						arr[i] = arr[last]
-					arr.pop_back()
-					continue
-				if r[0] == name and (r[1] as Vector2).distance_squared_to(at) < range_sq:
-					return true
-			if arr.is_empty():
-				_recent_cells.erase(cell)
+	if nat != null:
+		return bool(nat.call("dedup_has", name, at.x, at.y, cutoff, DEDUP_RANGE))
 	return false
 
 
@@ -1111,12 +1045,17 @@ func _on_flying(msg: Dictionary) -> void:
 			f = _new_flyer(pname, at, now)
 			if f != null:
 				_flying[id] = f
+				f.pos = at
+				f.at_msec = now
+				f.seen = mark
+				_register_flyer(id, f)
 		else:
 			f.vel = (at - f.pos) / dt
-		if f != null:
 			f.pos = at
 			f.at_msec = now
 			f.seen = mark
+			if f.nat_id >= 0 and _nat != null:
+				_nat.call("flyer_update", f.nat_id, f.pos.x, f.pos.y, f.vel.x, f.vel.y, f.at_msec)
 		i += 4
 	var e := _items(msg.get("e"))
 	i = 0
@@ -1237,10 +1176,37 @@ func _cache_flyer_light(f: Flyer) -> void:
 		f.has_light = true
 
 
+func _register_flyer(id: int, f: Flyer) -> void:
+	var nat := _ensure_native()
+	if nat == null:
+		return
+	var pools := PackedInt32Array()
+	var handles := PackedInt64Array()
+	for entry: Array in f.cards:
+		var c: SpriteFx.Card = entry[0]
+		if c._nat != null:
+			pools.append(c._pool_id)
+			handles.append(c._handle)
+	var sp := -1
+	var sh := -1
+	if f.shadow != null and f.shadow._nat != null:
+		sp = f.shadow._pool_id
+		sh = f.shadow._handle
+	var rates := PackedFloat32Array()
+	if f.has_smk:
+		for s in f.smk:
+			rates.append(float(s[1]))
+	f.nat_id = int(nat.call("flyer_add", id, f.kind, f.pos.x, f.pos.y, f.first.x, f.first.y,
+		f.at_msec, f.near_shooter, f.landing, pools, handles, sp, sh, rates))
+
+
 func _remove_flyer(id: int) -> void:
 	var f: Flyer = _flying.get(id)
 	if f == null:
 		return
+	if f.nat_id >= 0 and _nat != null:
+		_nat.call("flyer_remove", f.nat_id)
+		f.nat_id = -1
 	_drop_cards(f.cards)
 	if f.shadow != null:
 		sprites.kill(f.shadow)
@@ -1294,6 +1260,39 @@ func _update_flyers(delta: float, now := -1) -> void:
 		return
 	if now < 0:
 		now = Time.get_ticks_msec()
+	var nat := _ensure_native()
+	var sfx_nat: Object = sprites._nat if sprites != null else null
+	if nat != null and sfx_nat != null:
+		var hr := GroundHeight.lift_range()
+		var lift_margin := maxf(absf(hr.x), absf(hr.y))
+		var av_pos := avatar.position if avatar != null else Vector3.ZERO
+		var ev_count := int(nat.call("step_flyers", delta, now, _cam != null,
+			_cam_pos, _cam_bx, _cam_by, _cam_planes_abcd, lift_margin,
+			avatar != null, av_pos, fx_opt, sfx_nat))
+		if ev_count > 0:
+			var ids: PackedInt32Array = nat.call("get_flyer_smoke_ids")
+			var vecs: PackedFloat32Array = nat.call("get_flyer_smoke_vecs")
+			for ei in ev_count:
+				var uid := ids[ei * 3]
+				var si := ids[ei * 3 + 1]
+				var cnt := ids[ei * 3 + 2]
+				var f: Flyer = _flying.get(uid)
+				if f == null or si < 0 or si >= f.smk.size():
+					continue
+				var s: Array = f.smk[si]
+				var dev: Array = s[2] if s.size() > 2 and s[2] is Array else [0.0, 0.0]
+				var dev_x := float(dev[0])
+				var dev_z := float(dev[1])
+				var smk_name := str(s[0])
+				var px := vecs[ei * 5]
+				var py := vecs[ei * 5 + 1]
+				var pz := vecs[ei * 5 + 2]
+				var bx := vecs[ei * 5 + 3]
+				var bz := vecs[ei * 5 + 4]
+				for _k in cnt:
+					_smoke(smk_name, Vector3(px + bx + randf_range(-1.0, 1.0) * dev_x, py, pz + bz + randf_range(-1.0, 1.0) * dev_z),
+						Vector3(randf_range(-0.1, 0.1), 0.15, randf_range(-0.1, 0.1)))
+		return
 	var has_cam := _cam != null
 	var cam_bx := _cam_bx
 	var cam_by := _cam_by
@@ -1632,15 +1631,28 @@ func _cache_stream_rec(st: Stream) -> void:
 	st.continuous = st.name.contains("flamethrower")
 	var layer := _pick_layer(st.rec.get("p", []), 0)
 	st.layer = layer
+	var tint := Color.WHITE
 	if not layer.is_empty():
 		st.width = _width(layer)
-		st.alpha = _tint(layer).a
+		tint = _tint(layer)
+		st.alpha = tint.a
+	var nat := _ensure_native()
+	if nat != null and sprites != null and sprites._nat != null:
+		if st._nat_id < 0:
+			st._nat = nat
+			st._nat_id = int(nat.call("stream_add", st.ss, st.sa, st.width, tint))
+		else:
+			nat.call("stream_set_style", st._nat_id, st.ss, st.sa, st.width, tint)
 
 
 func _update_streams(delta: float) -> void:
 	if _streams.is_empty():
 		return
 	_sync_sprite_caches()
+	var nat := _ensure_native()
+	var sfx_nat: Object = sprites._nat if sprites != null else null
+	if nat != null and sfx_nat != null:
+		nat.call("step_streams", delta, sfx_nat)
 	_dead_ids.clear()
 	for id in _streams:
 		var st: Stream = _streams[id]
@@ -1661,12 +1673,13 @@ func _update_streams(delta: float) -> void:
 		if st.pool == "" and not st.layer.is_empty():
 			st.pool = _pool(st.layer, true, false, 512, 0.0, 0.0)
 		var pool := st.pool
+		var cur_count := int(nat.call("stream_particle_count", st._nat_id)) if (nat != null and st._nat_id >= 0) else st._particles_fallback.size()
 		if spawning and pool != "":
 			var layer := st.layer
 			st.spawn_due += delta * TICKS / st.psi
 			var tint := _tint(layer)
 			var fps := maxf(float(layer[5]), 0.05) * TICKS
-			while st.spawn_due >= 1.0 and st.particles.size() < STREAM_PARTICLES:
+			while st.spawn_due >= 1.0 and cur_count < STREAM_PARTICLES:
 				st.spawn_due -= 1.0
 				var dx := st.to.x - st.from.x
 				var dz := st.to.z - st.from.z
@@ -1674,43 +1687,52 @@ func _update_streams(delta: float) -> void:
 				var c := sprites.emit(pool, st.from, st.width, 60.0, tint)
 				if c != null:
 					c.fps = fps
-					# A parabola under the stream's vertical acceleration: va * T² / 8 at the top.
-					st.particles.append([c, 0.0, maxf(ticks / TICKS, 0.05), st.from, st.to, _arc_top(st, ticks) if st.continuous else st.va * ticks * ticks / 8.0])
+					var dur := maxf(ticks / TICKS, 0.05)
+					var arc_top := _arc_top(st, ticks) if st.continuous else st.va * ticks * ticks / 8.0
+					if st._nat_id >= 0 and c._nat != null and nat != null:
+						nat.call("stream_add_particle", st._nat_id, c._pool_id, c._handle, dur, st.from, st.to, arc_top)
+					else:
+						st._particles_fallback.append([c, 0.0, dur, st.from, st.to, arc_top])
+					cur_count += 1
 			st.spawn_due = minf(st.spawn_due, 2.0)
-		var ss := st.ss
-		var sa := st.sa
-		var w := st.width
-		var alpha := st.alpha
-		var parts := st.particles
-		var pi := 0
-		var pn := parts.size()
-		while pi < pn:
-			var part: Array = parts[pi]
-			var c: SpriteFx.Card = part[0]
-			var age := float(part[1]) + delta
-			part[1] = age
-			var t := age / float(part[2])
-			if t >= 1.0:
-				sprites.kill(c)
-				pn -= 1
-				if pi < pn:
-					parts[pi] = parts[pn]
-				parts.pop_back()
-				continue
-			var a: Vector3 = part[3]
-			var b: Vector3 = part[4]
-			var p := a.lerp(b, t)
-			p.y += float(part[5]) * 4.0 * t * (1.0 - t)
-			c.pos = p
-			# Particles grow from particle_start_scale and brighten from particle_start_alpha.
-			c.size0 = w * lerpf(ss, 1.0, t)
-			c.size1 = c.size0
-			c.color.a = alpha * lerpf(sa, 1.0, t)
-			pi += 1
-		if not st.alive and parts.is_empty():
+		if not st._particles_fallback.is_empty():
+			var ss := st.ss
+			var sa := st.sa
+			var w := st.width
+			var alpha := st.alpha
+			var parts := st._particles_fallback
+			var pi := 0
+			var pn := parts.size()
+			while pi < pn:
+				var part: Array = parts[pi]
+				var c: SpriteFx.Card = part[0]
+				var age := float(part[1]) + delta
+				part[1] = age
+				var t := age / float(part[2])
+				if t >= 1.0:
+					sprites.kill(c)
+					pn -= 1
+					if pi < pn:
+						parts[pi] = parts[pn]
+					parts.pop_back()
+					continue
+				var a: Vector3 = part[3]
+				var b: Vector3 = part[4]
+				var p := a.lerp(b, t)
+				p.y += float(part[5]) * 4.0 * t * (1.0 - t)
+				c.pos = p
+				c.size0 = w * lerpf(ss, 1.0, t)
+				c.size1 = c.size0
+				c.color.a = alpha * lerpf(sa, 1.0, t)
+				pi += 1
+			cur_count = parts.size()
+		if not st.alive and cur_count == 0:
 			_dead_ids.append(id)
 	for id in _dead_ids:
 		var st: Stream = _streams.get(id)
+		if st != null and st._nat_id >= 0 and nat != null:
+			nat.call("stream_remove", st._nat_id, sfx_nat)
+			st._nat_id = -1
 		_streams.erase(id)
 		if st != null and st.owner_key != "" and int(_flame_lead.get(st.owner_key, -1)) == int(id):
 			_flame_lead.erase(st.owner_key)
@@ -1849,22 +1871,51 @@ func _update_beams() -> void:
 				card_idx += 1
 		var has_head := not beam.head_specs.is_empty()
 		var has_tail := not beam.tail_specs.is_empty()
-		for i in n:
-			var specs: Array = beam.body_specs
-			if i == 0 and has_head:
-				specs = beam.head_specs
-			elif i == n - 1 and n > 1 and has_tail:
-				specs = beam.tail_specs
-			var spec: Array = specs[i % specs.size()]
-			if not spec.is_empty() and card_idx < bcards.size() and bcards[card_idx][1] == spec[4]:
-				var card: SpriteFx.Card = bcards[card_idx][0]
-				card.pos = beam.from + span * ((i + 0.5) / n)
-				card.size0 = seg_w
-				card.size1 = seg_w
-				card.spin = angle
-				card_idx += 1
-			elif _beam_step_card(beam, card_idx, spec, beam.from + span * ((i + 0.5) / n), seg_w, angle):
-				card_idx += 1
+		var nat := _ensure_native()
+		var sfx_nat: Object = sprites._nat if sprites != null else null
+		var body_pools := PackedInt32Array()
+		var body_handles := PackedInt64Array()
+		var batch_ok := nat != null and sfx_nat != null and card_idx + n <= bcards.size()
+		if batch_ok:
+			body_pools.resize(n)
+			body_handles.resize(n)
+			for i in n:
+				var specs: Array = beam.body_specs
+				if i == 0 and has_head:
+					specs = beam.head_specs
+				elif i == n - 1 and n > 1 and has_tail:
+					specs = beam.tail_specs
+				var spec: Array = specs[i % specs.size()]
+				if spec.is_empty() or spec[4] == "" or bcards[card_idx + i][1] != spec[4]:
+					batch_ok = false
+					break
+				var c: SpriteFx.Card = bcards[card_idx + i][0]
+				if c._nat == null:
+					batch_ok = false
+					break
+				body_pools[i] = c._pool_id
+				body_handles[i] = c._handle
+		if batch_ok:
+			nat.call("beam_step_body", beam.from, beam.to, _cam_bx, _cam_by, _cam_bz, _cam != null,
+				n, seg_w, angle, body_pools, body_handles, sfx_nat)
+			card_idx += n
+		else:
+			for i in n:
+				var specs: Array = beam.body_specs
+				if i == 0 and has_head:
+					specs = beam.head_specs
+				elif i == n - 1 and n > 1 and has_tail:
+					specs = beam.tail_specs
+				var spec: Array = specs[i % specs.size()]
+				if not spec.is_empty() and card_idx < bcards.size() and bcards[card_idx][1] == spec[4]:
+					var card: SpriteFx.Card = bcards[card_idx][0]
+					card.pos = beam.from + span * ((i + 0.5) / n)
+					card.size0 = seg_w
+					card.size1 = seg_w
+					card.spin = angle
+					card_idx += 1
+				elif _beam_step_card(beam, card_idx, spec, beam.from + span * ((i + 0.5) / n), seg_w, angle):
+					card_idx += 1
 		if not beam.ending_specs.is_empty():
 			var e_spec: Array = beam.ending_specs[randi() % beam.ending_specs.size()]
 			if _beam_step_card(beam, card_idx, e_spec, beam.to, -1.0, angle):
@@ -2106,9 +2157,11 @@ func _flicker(phase: float) -> float:
 ## fires, all scaled by the strength setting; the pool's lights go to those that light the most of
 ## the screen (brightness and reach against the distance to the camera).
 func _update_combat_lights(delta: float) -> void:
+	var nat := _ensure_native()
+	if nat == null:
+		return
 	var gain := CombatLights.strength
-	var wants := _light_wants
-	wants.clear()
+	nat.call("lights_clear")
 	var fn := _flashes.size()
 	var fi := 0
 	while fi < fn:
@@ -2126,7 +2179,9 @@ func _update_combat_lights(delta: float) -> void:
 		var k := 1.0 - age / float(fl[5])
 		if bool(fl[6]):
 			k *= k  # an explosion: a bright flash, then a long dim tail
-		_push_want(fl[0], fl[1], float(fl[2]) * k * gain, maxf(float(fl[3]), FLASH_MIN_RANGE))
+		var fp: Vector3 = fl[0]
+		var fc: Color = fl[1]
+		nat.call("lights_push", fp.x, fp.y, fp.z, fc.r, fc.g, fc.b, float(fl[2]) * k * gain, maxf(float(fl[3]), FLASH_MIN_RANGE))
 		fi += 1
 	var hills_on := GroundHeight.is_on()
 	var hills_v := GroundHeight.version()
@@ -2143,9 +2198,9 @@ func _update_combat_lights(delta: float) -> void:
 					f.hills_pos = pxz
 					f.hills = GroundHeight.at(pos.x, pos.z)
 				pos = Vector3(pos.x, pos.y + f.hills, pos.z)
-			_push_want(pos, f.light_col, f.light_energy * 2.5 * gain, clampf(f.light_range * 0.8, 3.0, 10.0))
+			nat.call("lights_push", pos.x, pos.y, pos.z, f.light_col.r, f.light_col.g, f.light_col.b,
+				f.light_energy * 2.5 * gain, clampf(f.light_range * 0.8, 3.0, 10.0))
 	if not _streams.is_empty():
-		_stream_cells.clear()
 		for id in _streams:
 			var st: Stream = _streams[id]
 			if not st.alive or not st.lead or st.custom or not st.name.contains("flamethrower") or st.from == Vector3.ZERO:
@@ -2173,43 +2228,10 @@ func _update_combat_lights(delta: float) -> void:
 					st.mid_hills = GroundHeight.at(mid_x, mid_z)
 				land_y += st.land_hills
 				mid_y += st.mid_hills
-			var mid := Vector3(mid_x, mid_y, mid_z)
-			var cx := floori(mid_x / 3.0)
-			var cz := floori(mid_z / 3.0)
-			var near := false
-			if not _stream_cells.is_empty():
-				for oz in range(-1, 2):
-					for ox in range(-1, 2):
-						var bucket = _stream_cells.get(Vector2i(cx + ox, cz + oz))
-						if bucket == null:
-							continue
-						for j: int in bucket:
-							if (wants[j][0] as Vector3).distance_squared_to(mid) < STREAM_LIGHT_MERGE_SQ:
-								near = true
-								break
-						if near:
-							break
-					if near:
-						break
-			if near:
-				continue
-			var mid_idx := _push_want(mid, FIRE_COLOUR, float(STREAM_MID_LIGHT[0]) * gain * _flicker(phase), float(STREAM_MID_LIGHT[1]))
-			var scell := Vector2i(cx, cz)
-			var sbucket = _stream_cells.get(scell)
-			if sbucket == null:
-				_stream_cells[scell] = [mid_idx]
-			else:
-				(sbucket as Array).append(mid_idx)
-			if not st.turret_lit:
-				var land := Vector3(land_x, land_y, land_z)
-				var land_idx := _push_want(land, FIRE_COLOUR, float(STREAM_LAND_LIGHT[0]) * gain * _flicker(phase + 1.7), float(STREAM_LAND_LIGHT[1]))
-				var lcell := Vector2i(floori(land_x / 3.0), floori(land_z / 3.0))
-				var lbucket = _stream_cells.get(lcell)
-				if lbucket == null:
-					_stream_cells[lcell] = [land_idx]
-				else:
-					(lbucket as Array).append(land_idx)
-	_fire_cells.clear()
+			nat.call("lights_merge_stream", mid_x, mid_y, mid_z, float(STREAM_MID_LIGHT[0]) * gain * _flicker(phase),
+				float(STREAM_MID_LIGHT[1]), not st.turret_lit, land_x, land_y, land_z,
+				float(STREAM_LAND_LIGHT[0]) * gain * _flicker(phase + 1.7), float(STREAM_LAND_LIGHT[1]),
+				FIRE_COLOUR.r, FIRE_COLOUR.g, FIRE_COLOUR.b)
 	for id in _ground:
 		var g: Ground = _ground[id]
 		if not g.fire or g.cards.is_empty():
@@ -2218,36 +2240,30 @@ func _update_combat_lights(delta: float) -> void:
 		var a := c.color.a
 		if a <= 0.02:
 			continue
-		var cell := Vector2i(floori(g.pos.x / FIRE_MERGE), floori(g.pos.z / FIRE_MERGE))
-		if _fire_cells.has(cell):
-			var w: Array = wants[int(_fire_cells[cell])]
-			w[2] = minf(float(w[2]) + float(FIRE_LIGHT[0]) * 0.35 * a * gain, float(FIRE_LIGHT_MAX[0]) * gain)
-			w[3] = minf(float(w[3]) + 0.5, float(FIRE_LIGHT_MAX[1]))
-			continue
 		if g.hills_v != hills_v:
 			g.hills_v = hills_v
 			g.hills = GroundHeight.at(g.pos.x, g.pos.z) if hills_on else 0.0
-		_fire_cells[cell] = _push_want(Vector3(g.pos.x, g.pos.y + 1.2 + g.hills, g.pos.z), FIRE_COLOUR,
-			float(FIRE_LIGHT[0]) * a * gain * _flicker(g.pos.x * 1.3 + g.pos.z * 0.7), float(FIRE_LIGHT[1]))
+		nat.call("lights_merge_fire", g.pos.x, g.pos.y + 1.2 + g.hills, g.pos.z,
+			FIRE_COLOUR.r, FIRE_COLOUR.g, FIRE_COLOUR.b,
+			float(FIRE_LIGHT[0]) * a * gain * _flicker(g.pos.x * 1.3 + g.pos.z * 0.7),
+			float(FIRE_LIGHT[0]) * 0.35 * a * gain,
+			float(FIRE_LIGHT[1]), float(FIRE_LIGHT_MAX[0]) * gain, float(FIRE_LIGHT_MAX[1]), FIRE_MERGE)
 	var count := _lights.size()
 	var cam := _cam if _cam_ready else (get_viewport().get_camera_3d() if is_inside_tree() else null)
 	var eye := cam.global_position if cam != null else (avatar.position if avatar != null else Vector3.ZERO)
-	if wants.size() > count:
-		for w: Array in wants:
-			w[5] = CombatLights.light_score(w[0], eye, float(w[2]), float(w[3]))
-		wants.sort_custom(_by_score)
+	var kept := int(nat.call("lights_solve", eye, count))
+	var out: PackedFloat32Array = nat.call("lights_get_out")
 	var shadow_candidates: Array = []
 	for i in count:
 		var light: OmniLight3D = _lights[i]
-		if i < wants.size() and float(wants[i][2]) > 0.01:
-			var w: Array = wants[i]
-			light.position = w[0]
-			light.light_color = w[1]
-			light.light_energy = w[2]
-			light.omni_range = w[3]
+		var o := i * 9
+		if i < kept and out[o + 6] > 0.01:
+			light.position = Vector3(out[o], out[o + 1], out[o + 2])
+			light.light_color = Color(out[o + 3], out[o + 4], out[o + 5])
+			light.light_energy = out[o + 6]
+			light.omni_range = out[o + 7]
 			light.visible = true
-			var score := float(w[5]) if wants.size() > count else CombatLights.light_score(w[0], eye, float(w[2]), float(w[3]))
-			shadow_candidates.append([light, score])
+			shadow_candidates.append([light, out[o + 8]])
 		else:
 			light.visible = false
 			light.shadow_enabled = false
@@ -2271,13 +2287,23 @@ func _refresh_cam() -> void:
 		if fx_opt:
 			var raw := cam.get_frustum()
 			_cam_planes.clear()
+			_cam_planes_abcd.resize(maxi(0, raw.size() - 1) * 4)
+			var pi := 0
 			for idx in raw.size():
 				if idx != 1:
-					_cam_planes.append(raw[idx])
+					var pl: Plane = raw[idx]
+					_cam_planes.append(pl)
+					_cam_planes_abcd[pi * 4] = pl.normal.x
+					_cam_planes_abcd[pi * 4 + 1] = pl.normal.y
+					_cam_planes_abcd[pi * 4 + 2] = pl.normal.z
+					_cam_planes_abcd[pi * 4 + 3] = pl.d
+					pi += 1
 		else:
 			_cam_planes.clear()
+			_cam_planes_abcd.resize(0)
 	else:
 		_cam_planes.clear()
+		_cam_planes_abcd.resize(0)
 
 
 func _process(delta: float) -> void:
@@ -2289,31 +2315,22 @@ func _process(delta: float) -> void:
 	if not _pending.is_empty():
 		_finish_pools()
 	var now := Time.get_ticks_msec()
+	var nat := _ensure_native()
 	if not _recent.is_empty():
 		var cutoff := now - int(DEDUP_SECONDS * 1000.0)
 		var keep := 0
-		var rsize := _recent.size()
-		while keep < rsize and int(_recent[keep][2]) <= cutoff:
-			keep += 1
-		if keep >= rsize:
+		if nat != null:
+			keep = int(nat.call("dedup_prune", cutoff))
+		else:
+			var rsize := _recent.size()
+			while keep < rsize and int(_recent[keep][2]) <= cutoff:
+				keep += 1
+		if keep >= _recent.size():
 			_recent.clear()
-			_recent_cells.clear()
 		elif keep > 0:
-			for idx in range(keep):
-				var exp_entry: Array = _recent[idx]
-				var cell := _recent_cell(exp_entry[1] as Vector2)
-				var bucket = _recent_cells.get(cell)
-				if bucket is Array:
-					var barr := bucket as Array
-					var bpos := barr.find(exp_entry)
-					if bpos >= 0:
-						var blast := barr.size() - 1
-						if bpos < blast:
-							barr[bpos] = barr[blast]
-						barr.pop_back()
-						if barr.is_empty():
-							_recent_cells.erase(cell)
 			_recent = _recent.slice(keep)
+	elif nat != null:
+		nat.call("dedup_clear")
 	_update_flyers(delta, now)
 	_update_streams(delta)
 	_update_beams()
@@ -2343,7 +2360,7 @@ func _pool(layer: Array, cyclic: bool, flat: bool, capacity: int, fade_in := 0.0
 		_pools[key] = ""
 		return ""
 	var result: Array = []
-	var task := WorkerThreadPool.add_task(_atlas.bind(dir, layer, result), false, "weapon fx atlas")
+	var task := JobPool.task(_atlas.bind(dir, layer, result), JobPool.FAR, "weapon fx atlas", result, "tex")
 	_pending[key] = [task, result, layer, cyclic, flat, capacity, fade_in, fade_out]
 	return ""
 
@@ -2414,9 +2431,9 @@ func pools_pending() -> int:
 func _finish_pools() -> void:
 	for key in _pending.keys():
 		var p: Array = _pending[key]
-		if not WorkerThreadPool.is_task_completed(p[0]):
+		if not JobPool.task_done(p[0], "tex"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(p[0])
+		JobPool.task_finish(p[0], "tex")
 		_pending.erase(key)
 		var made: Array = p[1]
 		if made.is_empty():
@@ -2433,7 +2450,7 @@ func _finish_pools() -> void:
 func _exit_tree() -> void:
 	CombatLights.clear_shadow_source(get_instance_id())
 	for p: Array in _pending.values():
-		WorkerThreadPool.wait_for_task_completion(p[0])
+		JobPool.task_finish(p[0], "tex")
 	_pending.clear()
 
 

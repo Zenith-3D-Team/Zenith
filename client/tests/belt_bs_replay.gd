@@ -28,6 +28,8 @@ extends SceneTree
 ## and the simulated lanes; then a last line with the --drawn-check totals.
 
 const BeltItems := preload("res://scripts/world/belt_items.gd")
+const BeltV2 := preload("res://scripts/world/belt_v2_adapter.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const BeltRecords := preload("res://scripts/world/belt_records.gd")
 const BeltSim := preload("res://scripts/world/belt_sim.gd")
@@ -200,6 +202,7 @@ func _initialize() -> void:
 	var cam: Camera3D = null
 	var view_rect := Rect2()  # (--view) the camera's ground view the records are planned for, drifting view_drift a job
 	var view_drift := 0.0
+	var belt_engine := "v1"
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--stream="):
 			stream = a.substr(9)
@@ -299,6 +302,8 @@ func _initialize() -> void:
 			every_tick = true
 			if a.length() > 13:
 				lag = int(a.substr(13))
+		elif a.begins_with("--belt-engine="):
+			belt_engine = a.substr(14)
 	BeltItems.read_flags(OS.get_cmdline_user_args())
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--belt-draw-dump="):
@@ -307,6 +312,22 @@ func _initialize() -> void:
 	if drawn_check:
 		BeltItems.State.draw_native = false  # (DiagJob watches _apply_changes)
 	print("drawing: %s" % BeltItems.flags_text())
+	if belt_engine != "v1" and belt_engine != "v2":
+		printerr("belt_bs_replay: unknown --belt-engine=%s (expected v1 or v2)" % belt_engine)
+		quit(2)
+		return
+	var v2_ad: RefCounted = null
+	if belt_engine == "v2":
+		if not NativeLibrary.ensure() or not ClassDB.class_exists("BeltLinesNative"):
+			printerr("belt_bs_replay: --belt-engine=v2 requires native BeltLinesNative library")
+			quit(2)
+			return
+		var v2_args := PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"])
+		v2_args.append_array(OS.get_cmdline_user_args())
+		v2_args.append("--belt-engine=v2")
+		BeltV2.read_flags(v2_args)
+		v2_ad = BeltV2.new()
+		print("[belt-v2] replay: engine=v2 (BeltV2Adapter + BeltLinesNative)")
 	var d: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(truth))
 	var metas: Array = d["lanes"]
 	var keys := PackedInt64Array([0])
@@ -369,7 +390,7 @@ func _initialize() -> void:
 			unreadable += 1
 			continue
 		var msg = jp.data
-		if msg is Dictionary and (msg.get("t") == "ie" or msg.get("t") == "zp") and not cur.is_empty():
+		if msg is Dictionary and (msg.get("t") == "ie" or msg.get("t") == "zp" or msg.get("t") == "pku") and not cur.is_empty():
 			# (--inserter-handoff: the hands' events with the update before them; --ie-late=N: with the
 			# update N after it, as events that reach the client after the reads they explain.)
 			if ie_wire >= 0:
@@ -513,7 +534,7 @@ func _initialize() -> void:
 	var ps := [0, 0, 0, 0, 0]  # (--persist) all compared updates: items, exact, within 0.15 on their lane, other lane, missing
 	for step_e: Array in steps:
 		var k: int = step_e[0]
-		var job: BeltItems.Job = DiagJob.new() if drawn_check else (SnapJob.new() if every_tick else BeltItems.Job.new())
+		var job: BeltItems.Job = DiagJob.new() if drawn_check else (SnapJob.new() if (every_tick and v2_ad == null) else BeltItems.Job.new())
 		if drawn_check:
 			(job as DiagJob).last = _dx_last
 		if every_tick and job is SnapJob:
@@ -657,13 +678,19 @@ func _initialize() -> void:
 		# (Ticks till the next job's result is drawn, and a tick, as the client's _start_job sets it.)
 		job.lead = job_lead if job_lead >= 0.0 else clampf(float(job_every) + 1.0, 2.0, BeltItems.lead_max)
 		job.now_msec = k * 16
+		if v2_ad != null and not job.msgs.is_empty():
+			job.msgs = _v2_route_msgs(v2_ad, job.msgs)
 		job.run()
 		# (The kinds' looks, as the main thread gives them a job later.)
 		full = not job.unknown.is_empty()
 		for id in job.unknown:
 			known[id] = [Vector3.ZERO, cap >= 0, 0.07]
 		gone += job.gone_n
-		asked += job.resend.size()
+		var reask_keys: Array = job.resend.duplicate()
+		if v2_ad != null:
+			for ak2: int in v2_ad.take_asks():
+				reask_keys.append(ak2)
+		asked += reask_keys.size()
 		if game.has(k):
 			cost[0] += 1
 			cost[1] += job.usec
@@ -671,13 +698,18 @@ func _initialize() -> void:
 			cost[3] += job.renewed
 			cost[4] += job.changes
 			cost[5] += job.apply_usec + job.renew_usec + job.write_usec
-		if replay_bre and not job.resend.is_empty():
-			asks.append([last_ui + 2, job.resend.duplicate()])
+		if replay_bre and not reask_keys.is_empty():
+			asks.append([last_ui + 2, reask_keys])
 		# The job's records are drawn from tick k (its fold) till the next job's: compared at k with the
 		# simulation at k (the simulation runs ahead of the drawn clock: then as the job before left
 		# it), and (--drawn-check) at the end, the simulation's tick now, with the simulation now.
-		var now_st: Array = state.sim.items_state()
+		var v1_st: Array = state.sim.items_state()
+		var now_st: Array = v1_st
 		var now_t := int(state.sim.tick)
+		if v2_ad != null:
+			now_st = _v2_snapshot(v2_ad, state, v1_st, item_of, vf != null)
+			if v2_ad.v2_count() > 0:
+				now_t = int(v2_ad.eng.call("tick"))
 		if not fronts_trace.is_empty():
 			var f0t: PackedInt32Array = state.sim.lane_fronts(fronts_trace, 0)
 			var f1t: PackedInt32Array = state.sim.lane_fronts(fronts_trace, 1)
@@ -708,8 +740,8 @@ func _initialize() -> void:
 				ct = now_t
 			else:
 				st = []
-		if drawn_check and now_t > k and now_t <= k + job.ahead_used and game.has(k) and k <= cmp_until:
-			_drawn_precise(job as DiagJob, state, now_st[0], now_st[1], now_st[2], now_t, "(end) ")
+		if drawn_check and (v2_ad == null or not state.lanes.is_empty()) and now_t > k and now_t <= k + job.ahead_used and game.has(k) and k <= cmp_until:
+			_drawn_precise(job as DiagJob, state, v1_st[0], v1_st[1], v1_st[2], int(state.sim.tick), "(end) ")
 		prev_st = now_st
 		prev_t = now_t
 		# What is compared: (--every-tick) the simulation at each recorded tick this job stepped it through
@@ -738,12 +770,13 @@ func _initialize() -> void:
 			var su: PackedInt64Array = st[0]
 			var sk: PackedInt64Array = st[1]
 			var sp: PackedInt32Array = st[2]
+			var cur_lanes: Dictionary = st[3] if st.size() > 3 else state.lanes
 			var where := {}
 			for i in su.size():
 				where[su[i]] = i
 			for uid in g:
 				var e: Array = g[uid]
-				if not state.lanes.has(int(e[0])):
+				if not cur_lanes.has(int(e[0])):
 					continue
 				if not where.has(uid):
 					missing += 1
@@ -766,7 +799,7 @@ func _initialize() -> void:
 						shown += 1
 						print("  tick %d: game item %d on lane %d at %d, simulated on lane %d at %d" % [ct, uid, e[0], e[1], sk[i], sp[i]])
 			for i in su.size():
-				if not g.has(su[i]) and state.lanes.has(sk[i]):
+				if not g.has(su[i]) and cur_lanes.has(sk[i]):
 					extra += 1
 			if persist and oracle_tick >= 0:
 				var pc := [0, 0, 0, 0, 0]
@@ -774,7 +807,7 @@ func _initialize() -> void:
 					if not g0.has(uid):
 						continue
 					var e3: Array = g[uid]
-					if not state.lanes.has(int(e3[0])):
+					if not cur_lanes.has(int(e3[0])):
 						continue
 					if not closed.is_empty() and not closed.has(int(e3[0])):
 						continue
@@ -818,9 +851,9 @@ func _initialize() -> void:
 					print("  %d (lane %d) out_edge %s: game %s sim %s" % [fk, ((fk - 1) & 7) + 1, state.sim.is_out_edge(fk) if state.sim.has_method("is_out_edge") else "?", gp, spp])
 					fk = state.sim.next_of(fk)
 				follow_key = 0
-			if drawn_check:
-				_drawn_check(job, state, g, su, sk, sp, ct, dc, dk)
-				_drawn_precise(job as DiagJob, state, su, sk, sp, ct, "")
+			if drawn_check and (v2_ad == null or not state.lanes.is_empty()):
+				_drawn_check(job, state, g, v1_st[0], v1_st[1], v1_st[2], ct, dc, dk)
+				_drawn_precise(job as DiagJob, state, v1_st[0], v1_st[1], v1_st[2], int(state.sim.tick), "")
 			if sim_dump != null:
 				var parts := PackedStringArray()
 				parts.append(str(ct))
@@ -834,14 +867,14 @@ func _initialize() -> void:
 				var vs := {}
 				for i in su.size():
 					vs[str(su[i])] = [sk[i], sp[i], item_of.get(su[i], 0)]
-				view_last = JSON.stringify({"tick": ct, "lanes": state.lanes.keys(), "game": vg, "sim": vs})
+				view_last = JSON.stringify({"tick": ct, "lanes": cur_lanes.keys(), "game": vg, "sim": vs})
 				view_written = compared == 1 or (compared - 1) % view_every == 0
 				if view_written:
 					vf.store_line(view_last)
 			if not dump.is_empty() and ct >= dump_at:
 				var dg := {}
 				for uid in g:
-					if state.lanes.has(int(g[uid][0])):
+					if cur_lanes.has(int(g[uid][0])):
 						dg[str(uid)] = g[uid]
 				var ds := {}
 				for i in su.size():
@@ -852,9 +885,11 @@ func _initialize() -> void:
 				if not dump_all:
 					dump = ""
 			if compared <= 40 or compared % 20 == 0:
-				print("  update %d (sim tick %d, %d items, %d lanes): right %d, elsewhere %d, missing %d, extra %d%s" % [ct, int(state.sim.tick),
-					state.sim.stats()["items"], state.lanes.size(), right - r0, wrong - w0, missing - m0, extra - e0,
-					"; drawn by id within 0.15 %d, elsewhere %d, not drawn %d" % [dc[6] - dc0[6], dc[7] - dc0[7], dc[8] - dc0[8]] if drawn_check else ""])
+				var rep_tick: int = int(v2_ad.eng.call("tick")) if (v2_ad != null and v2_ad.v2_count() > 0) else int(state.sim.tick)
+				var rep_items: int = su.size() if v2_ad != null else int(state.sim.stats()["items"])
+				print("  update %d (sim tick %d, %d items, %d lanes): right %d, elsewhere %d, missing %d, extra %d%s" % [ct, rep_tick,
+					rep_items, cur_lanes.size(), right - r0, wrong - w0, missing - m0, extra - e0,
+					"; drawn by id within 0.15 %d, elsewhere %d, not drawn %d" % [dc[6] - dc0[6], dc[7] - dc0[7], dc[8] - dc0[8]] if (drawn_check and (v2_ad == null or not state.lanes.is_empty())) else ""])
 	if drawn_check:
 		print("by place, the game's items on lanes that show: %d; none simulated within 0.15 tile %.2f%%, none drawn within 0.15 tile %.2f%%" % [
 			dc[0], 100.0 * dc[1] / maxi(1, dc[0]), 100.0 * dc[2] / maxi(1, dc[0])])
@@ -922,6 +957,8 @@ func _initialize() -> void:
 	var all := maxi(1, right + wrong + missing)
 	print("compared %d updates: game items on simulated lanes where the game has them %d (%.2f%%), elsewhere %d (%.2f%%, on another lane %.2f%%, same lane off %.1f/256 on average), missing %d (%.2f%%); within 0.15 tile on their lane %.2f%%; simulated items the game hasn't %d; gone %d, asked again %d" % [
 		compared, right, 100.0 * right / all, wrong, 100.0 * wrong / all, 100.0 * other_lane / all, off_sum / maxf(1.0, wrong), missing, 100.0 * missing / all, 100.0 * (right + near) / all, extra, gone, asked])
+	if v2_ad != null:
+		print(v2_ad.log_line())
 	quit(0)
 
 
@@ -1294,3 +1331,68 @@ static func _sim_rec(sim: RefCounted, uid: int, said_v: int) -> String:
 	if rv == said_v:
 		return " [record v%d as said, %s]" % [rv, mode]
 	return " [record v%d, said v%d, %s]" % [rv, said_v, mode]
+
+
+static func _v2_route_msgs(v2_ad: RefCounted, msgs: Array) -> Array:
+	var v1_msgs: Array = []
+	var bs_group: Array = []
+	var bs_k := -1
+	var other_msgs: Array = []
+	for raw in msgs:
+		if not (raw is Dictionary):
+			continue
+		var m: Dictionary = raw
+		if m.get("t") == "bs":
+			var mk := int(m.get("k", 0))
+			if not bs_group.is_empty() and mk != bs_k:
+				v1_msgs.append_array(v2_ad.route(bs_group))
+				bs_group.clear()
+			bs_k = mk
+			bs_group.append(m)
+		else:
+			other_msgs.append(m)
+	if not bs_group.is_empty():
+		v1_msgs.append_array(v2_ad.route(bs_group))
+	for m: Dictionary in other_msgs:
+		var mt: String = str(m.get("t", ""))
+		if mt == "ie":
+			v2_ad.route_ie(m)
+			v1_msgs.append(m)
+		elif mt == "pku":
+			v2_ad.route_pku(m)
+		else:
+			v1_msgs.append(m)
+	return v1_msgs
+
+
+static func _v2_snapshot(v2_ad: RefCounted, state: RefCounted, v1_st: Array, item_of: Dictionary, note_kinds: bool) -> Array:
+	var sim_lanes := {}
+	var su := PackedInt64Array()
+	var sk := PackedInt64Array()
+	var sp := PackedInt32Array()
+	for lk in state.lanes:
+		if not v2_ad.has_v2(int(lk)):
+			sim_lanes[lk] = true
+	var su1: PackedInt64Array = v1_st[0]
+	var sk1: PackedInt64Array = v1_st[1]
+	var sp1: PackedInt32Array = v1_st[2]
+	for i1 in su1.size():
+		if not v2_ad.has_v2(sk1[i1]):
+			su.append(su1[i1])
+			sk.append(sk1[i1])
+			sp.append(sp1[i1])
+	for vk: int in v2_ad.v2_keys():
+		sim_lanes[vk] = true
+		var pi: PackedInt64Array = v2_ad.eng.call("piece_items", vk)
+		var q := 0
+		while q + 3 < pi.size():
+			var uid := int(pi[q])
+			var kind := int(pi[q + 1])
+			var pos := int(pi[q + 3])
+			su.append(uid)
+			sk.append(vk)
+			sp.append(pos)
+			if note_kinds and kind > 0:
+				item_of[uid] = kind
+			q += 4
+	return [su, sk, sp, sim_lanes]

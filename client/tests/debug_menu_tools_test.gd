@@ -7,6 +7,7 @@ extends Node
 const BeltItems := preload("res://scripts/world/belt_items.gd")
 const BeltLanes := preload("res://scripts/world/belt_lanes.gd")
 const BeltLods := preload("res://scripts/world/belt_lods.gd")
+const BeltV2 := preload("res://scripts/world/belt_v2_adapter.gd")
 const DebugMenu := preload("res://scripts/ui/factorio/debug_menu.gd")
 const DebugOverlay := preload("res://scripts/debug/debug_overlay.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
@@ -19,6 +20,7 @@ const PerfLog := preload("res://scripts/world/perf_log.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const SettingsWindow := preload("res://scripts/menu/settings_window.gd")
+const Switches := preload("res://scripts/switches.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 
@@ -48,6 +50,7 @@ class FakeFarChunks:
 
 class FakeWorld:
 	extends Node3D
+	var surface_index := 1
 	var far_chunks: FakeFarChunks = null
 	var chunks := {Vector2i.ZERO: true, Vector2i(1, 0): true}
 	var view_radius := 10
@@ -258,10 +261,15 @@ func _run() -> void:
 	add_child(vp)
 	var cam := Camera3D.new()
 	cam.fov = 50.0
-	cam.global_position = Vector3(0.0, 20.0, 0.0)
 	vp.add_child(cam)
+	cam.global_position = Vector3(0.0, 20.0, 0.0)
 	cam.current = true
 
+	# The Belt V2 page (lane activity viewer, its trace, the v2 drawing switches) needs the v2 engine, which
+	# BeltItems makes in _ready from the switches: named explicitly (v2 is the default from 0.3.3); the v1 case is
+	# _test_belt_logic_v1.
+	var was_args: PackedStringArray = Switches.args().duplicate()
+	Switches.set_test_args(PackedStringArray(["--belt-engine=v2"]))
 	var main := _make_fake_main(vp)
 	var model := UiModel.new()
 	var dm := DebugMenu.new()
@@ -271,6 +279,8 @@ func _run() -> void:
 	await get_tree().process_frame
 
 	await _test_tabs_and_controls(dm)
+	await _test_belt_logic(dm)
+	await _test_belt_logic_v1(dm)
 	_test_belt_verification_section(dm)
 	await _test_dev_tools_gating(dm, main, vp)
 	await _test_render_tab_and_reset(dm, main, vp)
@@ -306,6 +316,9 @@ func _run() -> void:
 	PerfLog.entries = was_perf_entries
 	ModelPacks.configure("", [], [])
 	ModelPacks.wait()
+	Switches.set_test_args(was_args)
+	BeltV2.read_flags(was_args)
+	BeltItems.read_flags(was_args)
 
 	print("debug_menu_tools_test: %s" % ("PASS" if fails == 0 else "%d FAILED" % fails))
 	TestEnv.clean()
@@ -351,12 +364,209 @@ func _test_belt_verification_section(dm: Control) -> void:
 	print("debug_menu_tools_test: belt verification boxes toggled %d" % n)
 
 
+func _test_belt_logic(dm: Control) -> void:
+	dm.open(true)
+	dm._open_tab(dm.TABS.find("Belt V2"))
+	await get_tree().process_frame
+	var viewer = dm._logic
+	var lanes: BeltLanes = dm.main.belt_lanes
+	for i in range(2, 8):
+		viewer._distance.item_selected.emit(i)
+		check(lanes.base_belt_distance(32) == [64, 96, 128, 192, 256, 320][i-2], "live belt distance %d" % i)
+	viewer._distance.item_selected.emit(1)
+	lanes.view_target = 144
+	check(lanes.base_belt_distance(32) == 144, "auto follows camera")
+	viewer._distance.item_selected.emit(0)
+	check(lanes.debug_radius == -1, "restore launch radius")
+	var settings: Dictionary = viewer.settings(0)
+	print("TraceTest: V2 toggles ", settings.size(), "   draw ", viewer.settings(2).size(), "   menu ", dm._frame.size)
+	check(settings.size() > 125 and settings.has("edge_flow") and settings.has("sink_first"), "V2 flags from running adapter")
+	check(viewer.settings(2).has("gpu_thread"), "live drawing switch")
+	check(dm._frame.size.x < 1280 and dm._frame.size.y < 720, "debug window fits HD")
+	check(dm.find_child("SpeedOneTick", true, false) != null, "one tick speed button available")
+	viewer._sent[5100] = "state"
+	viewer.reply(5100, {"l":[JSON.stringify({"flags":{"pflow":"on", "grp":false, "cert_reads":true}, "speed":1})]})
+	viewer.select_section(1)
+	check(viewer.flags.get("grp") == false and viewer.flags.get("pflow") == "on", "bridge readback keeps disabled and enum values")
+	viewer._search.text = "pflow"
+	viewer.rebuild()
+	check(viewer._grid.get_child_count() == 1, "settings search")
+	viewer._search.text = ""
+	viewer.enable(true)
+	check(viewer.active and not dm.is_open() and viewer._hud.visible, "overlay runs with menu closed")
+	var trace = viewer.history
+	var a := [81, "pf_jam", -1, 5, 0, 64, 128, 64, 256, 64]
+	var b := [82, "pf_flow", -1, 5, 0, 192, 128, 192, 256, 192]
+	var frame := {"t":"btrace","si":1,"k":101,"part":2,"parts":2,"sp":1.0/60.0,"rows":[b]}
+	Bridge.message_received.emit(frame)
+	frame = frame.duplicate()
+	frame.part = 1
+	frame.rows = [a]
+	Bridge.message_received.emit(frame)
+	Bridge.message_received.emit(frame)
+	viewer.render_tick()
+	check(viewer._marks.size() == 2 and viewer._rows == [a,b], "split side flow and hold independent, ordered, deduplicated")
+	viewer.inspect(1)
+	frame = frame.duplicate()
+	frame.k = 102
+	frame.parts = 1
+	frame.rows = []
+	Bridge.message_received.emit(frame)
+	viewer.render_tick()
+	check(trace.current().get("tick") == 101 and viewer._focus == b, "hold a chosen lane while ticks arrive")
+	viewer.step(1)
+	check(trace.current().get("tick") == 102 and viewer._marks.is_empty(), "quiet tick clears slow overlay")
+	viewer.step(-1)
+	check(trace.current().get("tick") == 101, "previous tick")
+	viewer.hold()
+	frame = frame.duplicate()
+	frame.k = 103
+	frame.rows = [[82, "drift", 4, 1, 0, 192, 128, 192, 256, 192], [82, "read_asked", 4, 1, 0, 192, 128, 192, 256, 192]]
+	Bridge.message_received.emit(frame)
+	viewer.render_tick()
+	check(viewer._marks.size() == 1 and viewer._rows.size() == 2, "retain all triggers on one lane")
+	viewer.inspect(1)
+	viewer.track_belt()
+	check(viewer._unit == 10 and trace.held.is_empty(), "follow the selected belt")
+	viewer.track_belt()
+	check(viewer._unit == -1, "return to all belts")
+	check(not trace.receive({"part":1,"parts":1,"k":104,"si":1,"rows":[[1]]}), "drop malformed row")
+	viewer.toggle_capture()
+	frame.k = 104
+	frame.totals = {"drift":33, "pf_flow":2}
+	Bridge.message_received.emit(frame)
+	Bridge.message_received.emit(frame)
+	frame.k = 105
+	frame.rows = []
+	frame.totals = {}
+	Bridge.message_received.emit(frame)
+	viewer.toggle_capture()
+	check(trace.replay and viewer._tick_values[0].text == "33" and viewer._clip_values[2].text == "2", "global counts independent of visible rows and duplicates")
+	for k in range(106, 290):
+		frame.k = k
+		Bridge.message_received.emit(frame)
+	viewer.step(1)
+	check(trace.current().tick == 105 and viewer._tick_values[0].text == "0", "quiet clip tick after live history rolls over")
+	viewer.step(-1)
+	check(trace.current().tick == 104 and trace.counted == 2, "recording retained")
+	viewer.hold()
+	check(trace.current().tick == 289, "return to live")
+	viewer.toggle_capture()
+	frame.erase("totals")
+	for k in range(290, 471):
+		frame.k = k
+		Bridge.message_received.emit(frame)
+	viewer.render_tick()
+	check(trace.replay and trace.clip.size() == 180 and viewer._clip_values[0].text == "-", "auto stop and unavailable totals")
+	viewer.hold()
+	viewer.speed_reply(1.0/60.0)
+	check(viewer.slow() and viewer._speed_hud.text.begins_with("Restore"), "speed control reads actual speed")
+	viewer.toggle_speed()
+	var restored := str(JSON.parse_string(Bridge.capture.back()).get("text"))
+	check(restored.begins_with("/f3d-debug speed ") and float(restored.get_slice(" ", 2)) == 1.0, "restore normal rate " + restored)
+	viewer.speed_reply(1.0)
+	viewer.toggle_speed()
+	check(JSON.parse_string(Bridge.capture.back()).get("text") == "/f3d-debug speed 1/60", "no 0.02 rounding")
+	viewer.speed_reply(1.0)
+	var prev_v2: Variant = dm.main.belt_items.get("_v2")
+	var prev_diag_mode: bool = viewer._diag_mode
+	var prev_live: Dictionary = viewer._client_live.duplicate()
+	var diag_ad: RefCounted = BeltV2.new()
+	var d_pieces := PackedInt64Array([
+		10, 256, 8, -1, 4, 3,
+		11, 256, 8, -1, 4, 3,
+		12, 256, 8, -1, 0, 3,
+		13, 256, 8, -1, 0, 3,
+	])
+	var d_junc := PackedInt64Array([
+		1, 777, 0, 10, -1, 12, -1, -1, -1, 0, 0,
+		1, 777, 1, 11, -1, 13, -1, -1, -1, 0, 0,
+	])
+	diag_ad.eng.call("set_junctions", d_junc)
+	diag_ad.eng.call("build", d_pieces, PackedInt64Array([10, 64, 1, 7, 1]), 10)
+	dm.main.belt_items.set("_v2", diag_ad)
+	viewer._diag_mode = false
+	viewer._client_live["det_split"] = true
+	viewer._client_live["split_diag"] = false
+	var dframe := {"t":"btrace","si":1,"k":500,"part":1,"parts":1,"sp":1.0/60.0,"rows":[]}
+	Bridge.message_received.emit(dframe)
+	check(not trace.current().has("splitters"),
+		"det_split=true alone does not poll splitter_diag_all on btrace part=1")
+	viewer._client_live["split_diag"] = true
+	dframe = dframe.duplicate()
+	dframe.k = 501
+	Bridge.message_received.emit(dframe)
+	check(trace.current().has("splitters") and (trace.current()["splitters"] as Dictionary).has(777),
+		"split_diag=true polls splitter_diag_all on btrace part=1")
+	viewer._client_live["split_diag"] = false
+	viewer._diag_mode = true
+	dframe = dframe.duplicate()
+	dframe.k = 502
+	Bridge.message_received.emit(dframe)
+	check(trace.current().has("splitters") and (trace.current()["splitters"] as Dictionary).has(777),
+		"_diag_mode=true polls splitter_diag_all on btrace part=1")
+	dm.main.belt_items.set("_v2", prev_v2)
+	viewer._diag_mode = prev_diag_mode
+	viewer._client_live = prev_live
+	var prev_det_split: bool = BeltV2.det_split
+	var prev_split_diag: bool = BeltV2.split_diag
+	var v2_live: RefCounted = prev_v2 if prev_v2 != null else BeltV2.new()
+	v2_live.call("set_live", "det_split", false)
+	v2_live.call("set_live", "split_diag", true)
+	Bridge._send_hello()
+	check(not BeltV2.det_split and BeltV2.split_diag and BeltV2.wanted(),
+		"Bridge._send_hello() preserves BeltV2.set_live() toggles and keeps wanted() true")
+	v2_live.call("set_live", "det_split", prev_det_split)
+	v2_live.call("set_live", "split_diag", prev_split_diag)
+	viewer.enable(false)
+	check(not viewer.active and trace.frames.is_empty() and not viewer._hud.visible, "trace cleared when off")
+	dm._open_tab(0)
+	dm.open(false)
+
+
+## Under belt engine v1 (--belt-engine=v1, the fallback from 0.3.3) there is no v2 engine: the Belt V2 page still opens and draws
+## without a script error, "Show lane activity" is greyed and refuses to start, the settings sections read empty.
+func _test_belt_logic_v1(dm: Control) -> void:
+	var main: FakeMain = dm.main
+	var v2_items = main.belt_items
+	var v2_args: PackedStringArray = Switches.args().duplicate()
+	Switches.set_test_args(PackedStringArray(["--belt-engine=v1"]))
+	var bi := BeltItems.new()
+	bi.protos = _make_protos()
+	bi.world = main.world
+	main.add_child(bi)
+	main.belt_items = bi
+	check(BeltV2.engine_v2 == false and bi.get("_v2") == null, "--belt-engine=v1: no v2 engine")
+	dm.open(true)
+	dm._open_tab(dm.TABS.find("Belt V2"))
+	await get_tree().process_frame
+	var viewer = dm._logic
+	viewer.enable(true)
+	viewer._sync()
+	check(not viewer.active and not viewer._hud.visible, "v1: lane activity refuses to start")
+	check(viewer._view.disabled, "v1: Show lane activity greyed")
+	for section in 3:
+		viewer.settings(section)
+	viewer.rebuild()
+	viewer.render_tick()
+	check(viewer.history.current().is_empty(), "v1: no trace frame")
+	dm._open_tab(0)
+	dm.open(false)
+	main.belt_items = v2_items
+	main.remove_child(bi)
+	bi.queue_free()
+	Switches.set_test_args(v2_args)
+	BeltV2.read_flags(v2_args)
+	BeltItems.read_flags(v2_args)
+	await get_tree().process_frame
+
+
 func _test_tabs_and_controls(dm: Control) -> void:
 	var tab_names: Array = []
 	for b: Button in dm._tab_buttons:
 		tab_names.append(b.text)
-	check(tab_names == ["Time", "Benchmarks", "Tests", "Updates", "Simulation", "Lighting", "Render", "Bridge"],
-		"Tabs: expected 8 tabs in order, got %s" % [tab_names])
+	check(tab_names == ["Time", "Benchmarks", "Tests", "Updates", "Simulation", "Lighting", "Render", "Bridge", "Belt V2"],
+		"Tabs: expected 9 tabs in order, got %s" % [tab_names])
 
 	var expected_names := [
 		"RenderDraw_disabled", "RenderDraw_wireframe", "RenderDraw_overdraw", "RenderDraw_unshaded",
@@ -556,7 +766,11 @@ func _test_item_lod_override_and_shadows(vp: SubViewport, cam: Camera3D) -> void
 	vp.add_child(cards)
 	var bounds := AABB(Vector3(-8, -1, -8), Vector3(16, 4, 16))
 	cards.put_records(1, 0, 4, 8, bounds)
-	await get_tree().process_frame
+	for _f in 120:
+		await get_tree().process_frame
+		if cards._loading.is_empty():
+			break
+	check(cards._loading.is_empty(), "ItemCards LOD distance: copper-cable finishes async model dress")
 
 	cards.update_distance_lod(cam, 1080.0, bounds)
 	var smmi: MultiMeshInstance3D = cards._shadow_kinds.get(1)
@@ -604,6 +818,13 @@ func _test_item_lod_override_and_shadows(vp: SubViewport, cam: Camera3D) -> void
 	check(cards._shadow_tier_ok(),
 		"ItemCards LOD distance: forced=2 keeps _shadow_tier_ok() true when item_geom_lod=false")
 	ItemModels.item_geom_lod = true
+	for contact_mode: String in ["sscs", "mesh"]:
+		Switches.set_test_args(PackedStringArray(["--item-contact=" + contact_mode]))
+		ItemCards.forced_lod_tier = 0
+		cards.update_distance_lod(cam, 1080.0, bounds)
+		check(cards._shadow_tier_ok() and (smmi != null and smmi.visible),
+			"ItemCards LOD distance: shadow proxy visible under --item-contact=%s" % contact_mode)
+	Switches.reset_cache()
 	ItemCards.forced_lod_tier = -1
 	cam.projection = Camera3D.PROJECTION_PERSPECTIVE
 	cam.size = 1.0

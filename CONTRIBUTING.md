@@ -4,7 +4,7 @@ Zenith is a personal open-source project (`GPL-3.0`): I do not accept pull reque
 
 ## Working on a fork
 
-Factorio 2.1 stays the simulation; `mod/factorio-3d-bridge/` streams state over localhost UDP (`--enable-lua-udp 34200`) and the Godot 4.7+ client draws it. See [ARCHITECTURE.md](ARCHITECTURE.md) for design and [docs/RUNNING.md](docs/RUNNING.md) for setup.
+Factorio 2.1 stays the simulation; `mod/factorio-3d-bridge/` streams state over localhost UDP (`--enable-lua-udp 34200`) and the Godot 4.8 client draws it. See [ARCHITECTURE.md](ARCHITECTURE.md) for design and [docs/RUNNING.md](docs/RUNNING.md) for setup.
 
 - **No Factorio needed for client UI/world work:** Run `python3 tools/mock_server.py` to stream a synthetic world speaking the full protocol.
 - **Setup & checks:** Create `.venv` and run `pip install -r requirements-dev.txt` (`lupa`, `gdtoolkit`, `numpy`). Run `python3 tools/check.py` after edits (`--all fast`, `--all godot`, or `--all both` for full suites), `python3 tools/release/leak_scan.py .` to guard privacy paths, `python3 tools/code_health.py` to track repo health, and `python3 tools/live_check.py` against real Factorio before relying on bridge changes. See [docs/COMMANDS-TESTS.md](docs/COMMANDS-TESTS.md).
@@ -14,7 +14,7 @@ Factorio 2.1 stays the simulation; `mod/factorio-3d-bridge/` streams state over 
 
 Client add-ons are GDScript modules (`addon.json` + entry script) using versioned **API `1.91`**: camera, custom keys (`Settings → Controls`), settings UI, read-only world queries, events, shaders, weather, terrain, sound, creatures, screenshots/video helpers, per-save storage, and companion Factorio mod messaging (`api.game`).
 
-- **Docs & examples:** Read [docs/ADDONS.md](docs/ADDONS.md). Inspect Zenith's own add-ons, each its own repo in [Zenith-3D-Team](https://github.com/Zenith-3D-Team) (Cinematic shaders, Immersive Weather, Immersive Enemies, Sprint, Cinematic camera, Terrain Elevation; [list](docs/ADDONS.md#zeniths-own-add-ons)).
+- **Docs & examples:** Read [docs/ADDONS.md](docs/ADDONS.md). Inspect Zenith's own add-ons, each its own repo in [Zenith-3D-Team](https://github.com/Zenith-3D-Team) (Cinematic shaders, Immersive Weather, Immersive Enemies, Cinematic camera, Terrain Elevation; [list](docs/ADDONS.md#zeniths-own-add-ons)).
 - **Develop & share:** Launch with `--addons=<folder>`, or zip the folder into `%APPDATA%\Godot\app_userdata\Zenith\addons\` (no unpacking needed). Add-ons stay in their own repositories under any licence you choose. Missing API hooks can be requested via bug reports or added in a fork.
 
 ## Other Factorio mods

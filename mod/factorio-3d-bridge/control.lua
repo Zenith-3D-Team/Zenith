@@ -50,16 +50,27 @@ local belt_switch = require("scripts.belt_switch")
 local gfx = require("scripts.gfx")
 local mod_gui = require("scripts.mod_gui")
 local perf = require("scripts.perf")
+local bs_opts = require("scripts.belt_sim_options")
+local obs_cache = require("scripts.obs_cache")
 local gc_pace = require("scripts.gc_pace")
 -- (Its event ids are made as it loads: unconditionally, the same on every peer. link.lua)
 local link = require("scripts.link")
+local recipe_events = require("scripts.recipe_events")
 
 local zenith_button = require("scripts.zenith_button")
 script.on_init(function()
   session.init_storage()
   zenith_button.update_all()
 end)
-script.on_load(session.on_load)
+-- A peer that loads a save (multiplayer join, save/load) starts with empty /f3d-perf and /f3d-bs switch caches
+-- until its first on_tick; an event handled before then (another mod's on_tick, a build in the join tick) took
+-- the 0.3.3 paths off on that peer only and wrote different storage (desync). Read both caches on load.
+-- Both only read storage and fill module-local tables, which on_load allows.
+script.on_load(function()
+  session.on_load()
+  perf.sync()
+  bs_opts.read_options()
+end)
 script.on_configuration_changed(function(data)
   session.on_configuration_changed(data)
   zenith_button.update_all()
@@ -75,6 +86,9 @@ script.on_event(defines.events.on_udp_packet_received, function(event)
   barrier.call("packet", session.on_packet, event)
   gc_pace.guard()  -- the heap's ceiling between ticks (gc_pace.lua)
   barrier.call("link", link.raise)
+  if not perf.exp("obs_cache_034") then
+    obs_cache.invalidate()
+  end
 end)
 
 -- In this order: queued world data goes first, so a fresh client gets its welcome before any
@@ -88,6 +102,7 @@ local STEPS = {
   { "planets", planets.tick }, { "space", space.tick }, { "collectors", collectors.tick },
   { "world", world.tick }, { "movers", movers.tick }, { "robots", robots.tick }, { "belt_items", belt_items.tick }, { "belt_lanes", belt_items.far_tick },
   { "ground_items", ground_items.tick }, { "fluids_power", fluids_power.tick },
+  { "movers_states", movers.states_tick },
   { "inserters", inserters.tick }, { "sky", sky.tick }, { "pollution", pollution.tick }, { "ui_actions", ui_actions.tick }, { "alt_mode", alt_mode.tick }, { "belt_switch", belt_switch.tick },
   { "alerts", alerts.tick }, { "equipment", equipment.tick }, { "players", players.tick },
   { "enemies", enemies.tick }, { "enemy_sight", enemy_sight.tick }, { "requests", requests.tick }, { "gfx", gfx.tick }, { "mod_gui", mod_gui.tick },
@@ -100,7 +115,7 @@ local STEPS = {
 local FAST_ORDER = {
   "transport", "tracker", "puppet", "repair", "combat", "turrets", "shots", "driving", "screens",
   "inventory", "crafting", "research",
-  "world", "movers", "robots", "belt_items", "belt_lanes", "ground_items", "fluids_power", "inserters",
+  "world", "movers", "robots", "belt_items", "belt_lanes", "ground_items", "fluids_power", "movers_states", "inserters",
   "map", "lod", "trains", "logistics", "platforms", "planets", "space", "collectors",
   "sky", "pollution", "ui_actions", "alt_mode", "belt_switch", "alerts", "equipment", "players",
   "enemies", "enemy_sight", "requests", "gfx", "mod_gui",
@@ -120,21 +135,26 @@ local function serve()
   if not storage.f3d.client or not session.tick() then
     return
   end
+  obs_cache.begin_serve()
   -- The tick's work budget (budget.lua): jobs that can be big take their slices from it.
   budget.begin()
   -- Belt items' share of this tick first, so the periodic jobs that may wait keep off it.
   budget.commit(belt_items.planned_units(), "bi")
   if session.handshaking() then
-    profile.run("transport", barrier.call, "transport", transport.flush)
+    local tname = profile.prof034_on() and "transport.flush" or "transport"
+    profile.run(tname, barrier.call, "transport", transport.flush)
     profile.run("handshake", barrier.call, "handshake", session.handshake_tick)
   else
     local flush_end = perf.on("flush_end")
+    local prof034 = profile.prof034_on()
     for _, step in ipairs(flush_end and STEPS_FAST or STEPS) do
       -- Each step once, inside its own barrier (barrier.lua), so one failing leaves the others.
-      profile.run(step[1], barrier.call, step[1], step[2])
+      local sname = (prof034 and step[1] == "transport") and "transport.flush" or step[1]
+      profile.run(sname, barrier.call, step[1], step[2])
     end
     if flush_end then
-      profile.run("transport", barrier.call, "transport", transport.flush_priority)
+      local pname = prof034 and "transport.flush_priority" or "transport"
+      profile.run(pname, barrier.call, "transport", transport.flush_priority)
     end
   end
   budget.finish()
@@ -158,6 +178,8 @@ local WARM = {
 local warmed = 0
 
 script.on_event(defines.events.on_tick, function()
+  perf.sync()
+  obs_cache.begin_tick()
   if warmed < #WARM then
     warmed = warmed + 1
     profile.run("warm", barrier.call, "warm", WARM[warmed])
@@ -165,14 +187,27 @@ script.on_event(defines.events.on_tick, function()
   profile.run("poll", barrier.call, "poll", transport.poll)
   barrier.call("mp", mp.tick)  -- clients counted, each its slot, rate floor and budget share (mp.lua)
   barrier.call("gov", gov.tick)  -- the bridge governor: pressure from the clients' UPS reports, what each is served (gov.lua)
+  if recipe_events.enabled() then
+    profile.run("recipe_events", recipe_events.flush_tick)
+  end
   profile.run("bridge", session.each_client, barrier.call, "serve", serve)
   barrier.call("link", link.raise)  -- clients that timed out
-  profile.run("transport", barrier.call, "transport", transport.end_tick)
+  local etname = profile.prof034_on() and "transport.end_tick" or "transport"
+  profile.run(etname, barrier.call, "transport", transport.end_tick)
   barrier.call("launch", session.launch_tick)
   barrier.call("corpses", corpses.tick)  -- the map's corpses marked once after loading (corpses.lua)
   barrier.call("shot_hold", console.hold_tick)
   -- The garbage collector's work, once a tick after the rest (gc_pace.lua; `/f3d-perf gc_pace`).
+  gc_pace.short = perf.on("gc_short")
   profile.run("gc", barrier.call, "gc", gc_pace.tick, perf.on("gc_pace"))
+  if profile.tracing() then
+    -- (Tracing only: the collector's steps this tick beside f3dtrace's times: steps, KB freed, cycle ended,
+    -- sweeping, heap KB.)
+    log("f3dgc " .. game.tick .. " " .. (gc_pace.last_n or 0) .. " " .. math.floor(gc_pace.last_freed or 0) .. " "
+      .. (gc_pace.last_done and 1 or 0) .. " " .. (gc_pace.last_sweep and 1 or 0) .. " " .. math.floor(collectgarbage("count")) .. " " .. gc_pace.counts.rescues)
+    gc_pace.last_n, gc_pace.last_freed, gc_pace.last_done = 0, 0, false
+  end
+  profile.late = perf.on("trace_late")
   barrier.call("profile", profile.end_tick)
 end)
 
@@ -230,14 +265,43 @@ commands.add_command("f3d-ih", { "command-help.f3d-ih" }, admins_only(session.ih
 console.register_remote()
 
 -- Several clients (session.lua): every game event reaches each client's state in turn.
+do
+  local bs_mod = package.loaded["scripts.belt_sim"]
+  if bs_mod and bs_mod.set_session and not session.in_each_client then
+    local raw_each = session.each_client
+    local each_depth = 0
+    local function in_each_client()
+      return each_depth > 0
+    end
+    local function finish_each(ok, ...)
+      each_depth = each_depth - 1
+      if not ok then
+        local err = ...
+        error(err, 0)
+      end
+      return ...
+    end
+    session.each_client = function(...)
+      each_depth = each_depth + 1
+      return finish_each(pcall(raw_each, ...))
+    end
+    bs_mod.set_session(session.first_state, session.serve, in_each_client)
+  end
+end
+-- Factorio's own Z onto a belt (hybrid, ui_actions.lua drop_put): registered before the
+-- per-client wrapper loop so multi-client peers share belt_lanes_changed / wake_unit parity.
+script.on_event(defines.events.on_player_dropped_item_into_entity, function(event) barrier.call("dropped_into", ui_actions.on_dropped_into, event) end)
 for name, id in pairs(defines.events) do
   if id ~= defines.events.on_tick and id ~= defines.events.on_udp_packet_received then
     local handler = script.get_event_handler(id)
     if handler then
-      script.on_event(id, function(event) session.each_client(barrier.call, name, handler, event) end)
+      script.on_event(id, function(event)
+        return profile.run_callback(name, session.each_client, barrier.call, name, handler, event)
+      end)
     end
   end
 end
+recipe_events.register()
 
 -- The real game's "Show in Zenith" key (data.lua): the client playing that player's character
 -- comes to the front (C7).
@@ -259,8 +323,6 @@ local function on_gui_click(event)
   session.on_gui_click(event)
 end
 script.on_event(defines.events.on_gui_click, function(event) barrier.call("on_gui_click", on_gui_click, event) end)
--- Factorio's own Z onto a belt (hybrid, ui_actions.lua drop_put): the belt woken and read.
-script.on_event(defines.events.on_player_dropped_item_into_entity, function(event) barrier.call("dropped_into", ui_actions.on_dropped_into, event) end)
 -- The Zenith button for each player, on top of what these events already do (puppet.lua).
 local function also(id, fn)
   local before = script.get_event_handler(id)
@@ -274,3 +336,49 @@ end
 also(defines.events.on_player_created, zenith_button.on_player)
 also(defines.events.on_player_joined_game, zenith_button.on_player)
 also(defines.events.on_runtime_mod_setting_changed, zenith_button.on_player)
+
+local function also_bs(id, fn)
+  if not id then
+    return
+  end
+  local before = script.get_event_handler(id)
+  script.on_event(id, function(event)
+    if before then
+      before(event)
+    end
+    barrier.call("belt_sim", fn, event)
+  end)
+end
+local function mut_bs(ent, reason, meta)
+  local bs = package.loaded["scripts.belt_sim"]
+  if bs and bs.on_world_mutated then
+    bs.on_world_mutated(ent, reason, meta)
+  end
+end
+also_bs(defines.events.on_player_fast_transferred, function(event)
+  mut_bs(event and event.entity, "fast_transfer", {
+    from_player = event and event.from_player,
+    is_split = event and event.is_split,
+    tick = event and event.tick,
+  })
+end)
+also_bs(defines.events.on_player_dropped_item_into_entity, function(event)
+  mut_bs(event and event.entity, "drop_into", {
+    from_player = event and event.from_player,
+    is_split = event and event.is_split,
+    tick = event and event.tick,
+  })
+end)
+also_bs(defines.events.on_research_finished, function()
+  if not perf.exp("circuit_ev_034") then
+    mut_bs(nil, "research")
+  end
+end)
+local ok_rs, id_rs = pcall(function() return defines.events.on_research_started end)
+if ok_rs and id_rs then
+  also_bs(id_rs, function()
+    if not perf.exp("circuit_ev_034") then
+      mut_bs(nil, "research")
+    end
+  end)
+end

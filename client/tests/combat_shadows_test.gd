@@ -145,7 +145,7 @@ func _run() -> void:
 	# Closest bright turret (#0 at x=0) should beat distant turret (#13 at x=52)
 	var st_near = turrets.state_of(1000)
 	var st_far = turrets.state_of(1013)
-	_check(st_near.light.shadow_enabled and not st_far.light.shadow_enabled,
+	_check(st_near.light != null and st_near.light.shadow_enabled and (st_far.light == null or not st_far.light.shadow_enabled),
 		"priority gives shadow slot to near prominent flash over distant flash")
 
 	# 4. --combat-shadows=off & global Shadows = "off" disable all combat shadows
@@ -172,10 +172,10 @@ func _run() -> void:
 	st_offset.muzzle = Vector3(10.0, 1.2, 10.0)
 	st_offset.forward = Vector3(1.0, 0.0, 0.0)
 	turrets._flash(st_offset, Color.WHITE, 2.0)
-	turrets._update_effects(st_offset, 1.0 / 60.0)
+	turrets._process(1.0 / 60.0)
 	var expect_pos: Vector3 = st_offset.muzzle + st_offset.forward * TurretLayer.MUZZLE_LIGHT_OFFSET
-	_check(st_offset.light.global_position.is_equal_approx(expect_pos),
-		"turret muzzle light nudged +%.2f along st.forward (%s == %s)" % [TurretLayer.MUZZLE_LIGHT_OFFSET, st_offset.light.global_position, expect_pos])
+	_check(st_offset.light != null and st_offset.light.global_position.is_equal_approx(expect_pos),
+		"turret muzzle light nudged +%.2f along st.forward (%s == %s)" % [TurretLayer.MUZZLE_LIGHT_OFFSET, st_offset.light.global_position if st_offset.light != null else Vector3.ZERO, expect_pos])
 
 	# WeaponFx shot muzzle offset for avatar
 	var mock_av := MockAvatar.new()

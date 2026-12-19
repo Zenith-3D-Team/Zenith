@@ -1,4 +1,22 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.3.3
+  Features:
+    - Belts: the reads, schedules and edge updates Zenith's new belt engine works from; static snapshots of far belts cover both sides of the simulated area; splitters released and paired outputs sent as they happen.
+    - Trains: the schedule window from any distance, train and stop colours, stops opened from the map, cargo and fuel totals.
+    - Rocket silo and platform hub: build a new space platform, automatic requests and construction materials.
+    - Fluids: a hovered pipe's or tank's whole fluid network and temperature (hinfo.fseg).
+    - Map: resource patch amounts, vehicles on the chart.
+    - Undo for upgrade and deconstruction planner work and for building over.
+    - Roboport coverage of the whole network; turret attack stats in tooltips and turrets in their player's colour.
+    - Console commands /editor, /screenshot and /whisper from Zenith.
+  Bugfixes:
+    - Blown-up cliffs are sent at once.
+    - Alt-mode chest contents follow a take or a fast replace at once.
+    - The flamethrower aims at the cursor and no longer locks onto enemies.
+    - Ctrl+click with an empty hand takes fuel only from burner inserters.
+  Changes:
+    - Less work a tick on big bases: event and chunk work sliced, map and periodic bursts capped.
+---------------------------------------------------------------------------------------------------
 Version: 0.3.2
   Features:
     - Sounds: entity windows' open and close sounds (eprops os, cs, og, ou), the refusal sound on refused actions (msg rf), other players' mining and robots' deconstruction (del by), vehicles' engine, brake and no-fuel sounds (vsnd).

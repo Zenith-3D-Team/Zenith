@@ -32,11 +32,13 @@ const FluidsPowerLayer := preload("res://scripts/world/fluids_power.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 static var on := Switches.on("--pipeline-vis")
 static var show_pipe_joints := Switches.has("--pipeline-joints=old")
 ## `--alt-pipe-range=old`: limit Alt-mode pipeline scanning to the old RADIUS := 2 chunk box.
 static var wide_range := not (Switches.has("--alt-pipe-range=old"))
+static var _highlight_native: Object = null
 
 ## What a pipeline is made of in the client; anything else with fluid (pumps, machines) ends it.
 const PIPE_TYPES := ["pipe", "infinity-pipe", "pipe-to-ground", "storage-tank"]
@@ -46,6 +48,8 @@ const HELD_TYPES := ["pipe", "infinity-pipe", "pipe-to-ground", "storage-tank", 
 const CAP := 4000
 ## Entities a search goes through each frame however little of its slice is left (about 0.3 ms).
 const MIN_STEP := 32
+## Entities at most per sliced frame in C++ so large pipelines yield across frames cleanly.
+const MAX_STEP := 1024
 ## Chunks either side of the cursor's whose pipelines show in Alt-mode (pole_coverage.gd's window).
 const RADIUS := 2
 ## Pipelines kept found but not shown, before the oldest are let go.
@@ -125,6 +129,10 @@ class Flood:
 	var displaced := {}
 	## key -> the Flood that held it before this one took it, put back if this one is dropped unfinished.
 	var prev_owner := {}
+	var _native_job_id := 0
+	var _native_done := false
+	var _collect_lists := false
+	var _native_ref: Object = null
 
 	func _init(w: WorldMirror, props: Dictionary, root: WorldMirror.Rec, limit: int) -> void:
 		world = w
@@ -133,8 +141,13 @@ class Flood:
 		queue.append(root)
 		queued[root.key] = true
 
+	func _notification(what: int) -> void:
+		if what == NOTIFICATION_PREDELETE and _native_job_id != 0 and _native_ref != null:
+			_native_ref.call("pipeline_drop", _native_job_id)
+			_native_job_id = 0
+
 	func finished() -> bool:
-		return capped or head >= queue.size()
+		return capped or (_native_done if _native_job_id != 0 else head >= queue.size())
 
 	func _note(at: Vector2) -> void:
 		var c := WorldMirror.chunk_of(at)
@@ -167,59 +180,73 @@ class Seg:
 	var color := Color(0, 0, 0, 0)
 
 
+static func _native() -> Object:
+	if _highlight_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"HighlightNative"):
+		_highlight_native = ClassDB.instantiate(&"HighlightNative")
+	return _highlight_native
+
+
 ## The pipeline `rec` is in, found whole at once (the UI test, live_check's twin): a Flood.
 static func segment_from(w: WorldMirror, rec: WorldMirror.Rec, eprops: Dictionary, cap := CAP) -> Flood:
 	var f := Flood.new(w, eprops, rec, cap)
+	f._collect_lists = true
 	step(f, 1 << 62)
 	return f
 
 
 ## Works on `f` until `deadline` (Time.get_ticks_usec()); true when its pipeline is whole (or capped).
 static func step(f: Flood, deadline: int) -> bool:
-	# At least MIN_STEP entities a call, so a frame whose slice is already spent still moves it on.
-	var from := f.head
-	while f.head < f.queue.size():
-		if f.nodes.size() >= f.cap:
-			f.capped = true
+	var nat := _native()
+	if nat == null:
+		return true
+	if f._native_job_id == 0:
+		if f.queue.is_empty():
+			f._native_done = true
 			return true
-		var r: WorldMirror.Rec = f.queue[f.head]
-		f.head += 1
-		f.done_keys[r.key] = true
-		f.nodes.append(r)
-		if f.owner != null:
-			var before = f.owner.get(r.key)
-			if before != null and before != f:
-				f.displaced[before] = true
-				f.prev_owner[r.key] = before
-			f.owner[r.key] = f
-		if r.unit > 0:
-			f.units[r.unit] = true
-		f._note(r.pos)
-		for n: Array in neighbours(f.world, f.eprops, r, f):
-			var o: WorldMirror.Rec = n[0]
-			f._note(n[2])
-			# A pipeline found to its cap holds what it reached: this one ends there (its joint is that one's),
-			# so a pipeline over the cap isn't found again and again from its far pipes, each taking the other's.
-			if f.owner != null:
-				var held = f.owner.get(o.key)
-				if held != null and held != f and (held as Flood).capped:
-					continue
-			if not f.done_keys.has(o.key):
-				if str(n[1]) == "u":
-					f.unders.append([r.pos, o.pos])
-					var d: Vector2 = o.pos - r.pos
-					var axis := d.normalized()
-					for k in range(1, roundi(d.length())):
-						_quad_into(f, true, r.pos + axis * k, axis, UNDER_SIZE * 0.5)
-				else:
-					f.joints.append([n[2], n[3]])
-					if show_pipe_joints:
-						_quad_into(f, false, n[2], (n[3] as Vector2).normalized(), JOINT_SIZE * 0.5)
-			if not f.queued.has(o.key):
-				f.queued[o.key] = true
-				f.queue.append(o)
-		if (f.head & 7) == 0 and f.head - from >= MIN_STEP and Time.get_ticks_usec() > deadline:
-			return false
+		f._native_ref = nat
+		f._native_job_id = int(nat.call("pipeline_begin", f.world, f.eprops, f.queue[0], f.cap, show_pipe_joints, f._collect_lists))
+		if f._native_job_id == 0:
+			f._native_done = true
+			return true
+	var max_step := 0 if deadline >= (1 << 60) else MAX_STEP
+	var res: Dictionary = nat.call("pipeline_step", f._native_job_id, f.owner, f, deadline, max_step)
+	var new_nodes: Array = res.get("new_nodes", [])
+	if not new_nodes.is_empty():
+		f.nodes.append_array(new_nodes)
+	var new_units: PackedInt64Array = res.get("new_units", PackedInt64Array())
+	for u in new_units:
+		f.units[u] = true
+	var new_chunks: Dictionary = res.get("new_chunks", {})
+	for c in new_chunks:
+		f.chunks[c] = new_chunks[c]
+	for d in (res.get("displaced", []) as Array):
+		f.displaced[d] = true
+	var prev_own: Dictionary = res.get("prev_owner", {})
+	for k in prev_own:
+		f.prev_owner[k] = prev_own[k]
+	f.capped = bool(res.get("capped", false))
+	var done := bool(res.get("finished", false))
+	if not done:
+		for qk in (res.get("new_queued_keys", []) as Array):
+			f.queued[qk] = true
+		return false
+	f._native_done = true
+	f.head = f.queue.size()
+	var jv: Variant = res.get("jv")
+	if jv is PackedVector3Array:
+		f.jv = jv
+		f.juv = res.get("juv", PackedVector2Array())
+		f.ji = res.get("ji", PackedInt32Array())
+	var uv3: Variant = res.get("uv3")
+	if uv3 is PackedVector3Array:
+		f.uv3 = uv3
+		f.uuv = res.get("uuv", PackedVector2Array())
+		f.ui = res.get("ui", PackedInt32Array())
+	if f._collect_lists:
+		f.joints = res.get("joints", [])
+		f.unders = res.get("unders", [])
+		for dk in (res.get("new_done_keys", []) as Array):
+			f.done_keys[dk] = true
 	return true
 
 
@@ -632,6 +659,9 @@ func _made(f: Flood) -> Seg:
 ## Lets go of what only the search needed (about 1-1.5 MB at 4,000 entities), keeping its entities, units
 ## and the chunks it read: what showing it, its red and its staleness need.
 static func _shed(f: Flood) -> void:
+	if f._native_job_id != 0 and _highlight_native != null:
+		_highlight_native.call("pipeline_drop", f._native_job_id)
+		f._native_job_id = 0
 	f.queue = []
 	f.queued = {}
 	f.done_keys = {}
@@ -644,32 +674,34 @@ static func _shed(f: Flood) -> void:
 	f.uuv = PackedVector2Array()
 	f.ui = PackedInt32Array()
 	f.displaced = {}
+	f.owner = null
 	f.prev_owner = {}
 	f.head = 0
 
 
 ## A quad centred on `c`, `h` either side, the picture standing on `a` (its top along it), into `f`'s
-## joints' or underground runs' arrays.
+## joints' or underground runs' arrays (backed by HighlightNative).
 static func _quad_into(f: Flood, under: bool, c: Vector2, a: Vector2, h: float) -> void:
-	var r := Vector2(-a.y, a.x)
-	var corners := [c + a * h - r * h, c + a * h + r * h, c - a * h + r * h, c - a * h - r * h]
+	var nat := _native()
+	if nat == null:
+		return
+	var packed: Array = nat.call("build_pipeline_quads", PackedVector2Array([c, a]), h, LIFT)
+	if packed.is_empty():
+		return
 	var base := f.uv3.size() if under else f.jv.size()
-	for i in 4:
-		var p: Vector2 = corners[i]
-		var v := Vector3(p.x, LIFT, p.y)
-		var t := Vector2(1.0 if i == 1 or i == 2 else 0.0, 1.0 if i >= 2 else 0.0)
-		if under:
-			f.uv3.append(v)
-			f.uuv.append(t)
-		else:
-			f.jv.append(v)
-			f.juv.append(t)
-	var idx := [base, base + 1, base + 2, base, base + 2, base + 3]
-	for k in idx:
-		if under:
-			f.ui.append(k)
-		else:
-			f.ji.append(k)
+	var qv: PackedVector3Array = packed[0]
+	var quv: PackedVector2Array = packed[1]
+	var qi: PackedInt32Array = packed[2]
+	if under:
+		f.uv3.append_array(qv)
+		f.uuv.append_array(quv)
+		for k in qi:
+			f.ui.append(base + k)
+	else:
+		f.jv.append_array(qv)
+		f.juv.append_array(quv)
+		for k in qi:
+			f.ji.append(base + k)
 
 
 ## Factorio's picture from the install, else one drawn here (white, to be tinted).
@@ -788,8 +820,33 @@ func _drop_job() -> void:
 				_owner[r.key] = before
 			else:
 				_owner.erase(r.key)
+	if _job._native_job_id != 0 and _highlight_native != null:
+		_highlight_native.call("pipeline_drop", _job._native_job_id)
+		_job._native_job_id = 0
+	_job.owner = null
+	_job.prev_owner = {}
 	_job = null
 	_deferred = false
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		if _job != null:
+			_drop_job()
+		for s: Seg in _segs:
+			if s.flood != null:
+				s.flood.owner = null
+				s.flood.prev_owner = {}
+				s.flood = null
+			if is_instance_valid(s.mesh) and s.mesh.get_parent() == null:
+				s.mesh.free()
+		_segs.clear()
+		_seg_of.clear()
+		_owner.clear()
+		_want.clear()
+		_want_list.clear()
+		_roots.clear()
+		_window.clear()
 
 
 ## The `pipeline` alerts changed (ui_model.gd's alerts_changed): their units are worked out again.

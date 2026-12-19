@@ -38,9 +38,13 @@ var repair_at := Vector2.ZERO
 ## click. -1 msec when there is none.
 var mine_hint_at := Vector2.ZERO
 var mine_hint_msec := -1
-## The vehicle the character sits in (its unit number), or 0, and its speed in km/h.
+## The vehicle the character sits in (its unit number), or 0, its speed in km/h, and its heading
+## (radians clockwise from north, from `me.vo`; NAN when on foot or unknown).
 var vehicle := 0
 var vehicle_speed := 0.0
+var vehicle_heading := NAN
+## Q15: `--vehicle-map-facing=off` keeps the map/minimap arrow on the character's own facing while riding.
+static var vehicle_map_facing := Switches.on("--vehicle-map-facing")
 ## The shield in the armour and its most (`me` `sd`, `msd`; 0 without shields), for add-ons
 ## (api.character); the HUD takes them from the message itself.
 var shield := 0
@@ -185,6 +189,20 @@ var _body_source := ""
 var _rig: MultiMeshInstance3D
 var _pose: CharacterPose
 var _anim := CharacterAnim.new()
+var _rig_native: RefCounted = null
+static var _rig_static_nat: RefCounted = null
+
+
+func _ensure_rig_native() -> RefCounted:
+	if _rig_native == null and ClassDB.class_exists(&"CharacterRigNative"):
+		_rig_native = ClassDB.instantiate(&"CharacterRigNative")
+	return _rig_native
+
+
+static func _static_rig_nat() -> RefCounted:
+	if _rig_static_nat == null and ClassDB.class_exists(&"CharacterRigNative"):
+		_rig_static_nat = ClassDB.instantiate(&"CharacterRigNative")
+	return _rig_static_nat
 var _materials: Array[ShaderMaterial] = []
 var _pickaxe: Node3D
 var _gun: Node3D
@@ -284,6 +302,12 @@ func _ready() -> void:
 	_rebuild_body()
 
 
+func _exit_tree() -> void:
+	if _belt_step >= 0:
+		Settings.unlisten(_read_belt_step)
+		_belt_step = -1
+
+
 static func _source_path(model_name: String) -> String:
 	var src := ModelLibrary.source_of(model_name)
 	if src.begins_with(ModelLibrary.GLTF_SOURCE):
@@ -308,7 +332,7 @@ func _make_gltf() -> CharacterGltf:
 		node.set_gun(_make_gun(), MUZZLE)
 	_body_source = char_path
 	node.set_char_color(_char_color)
-	node.set_armor_visible(armor != "")
+	node.set_armor_visible(armor != "", armor)
 	node.set_night(0.0 if lights_out() else _night)
 	return node
 
@@ -436,7 +460,7 @@ func set_armor(item: String) -> void:
 		return
 	if _gltf != null:
 		look = want
-		_gltf.set_armor_visible(item != "")
+		_gltf.set_armor_visible(item != "", item)
 		return
 	if want == look or _rig == null:
 		return
@@ -563,14 +587,24 @@ func snap_to(pos: Vector2) -> void:
 	_spots.clear()
 	_angles.clear()
 	_smooth_set = false
+	var nat := _ensure_rig_native()
+	if nat != null:
+		nat.call(&"avatar_snap", _target)
 
 
-## {t: "me", u, x, y, d, w, hp, q, mhp?, sh?, m?, mx?, my?, rp?, rx?, ry?, v?, vs?}
+## {t: "me", u, x, y, d, w, hp, q, mhp?, sh?, m?, mx?, my?, rp?, rx?, ry?, v?, vs?, vo?}
 func update_from(msg: Dictionary) -> void:
 	unit = int(msg.get("u", unit))
 	_target = Vector3(int(msg.get("x", 0)) / 256.0, 0.0, int(msg.get("y", 0)) / 256.0)
 	_sample(float(msg.get("k", -1)), _target, float(msg["a"]) / 1000.0 if msg.has("a") else -1.0)
 	walking = int(msg.get("w", 0)) == 1
+	vehicle = int(msg.get("v", 0))
+	# Thousandths of a tile per tick; a tile is a metre.
+	vehicle_speed = int(msg.get("vs", 0)) / 1000.0 * 60.0 * 3.6
+	if vehicle != 0 and vehicle_map_facing and msg.has("vo"):
+		vehicle_heading = float(msg["vo"]) / 1000.0 * TAU
+	elif vehicle == 0 or not vehicle_map_facing:
+		vehicle_heading = NAN
 	_yaw_goal = _facing_yaw(msg)
 	health = int(msg.get("hp", 0))
 	_has_state = msg.has("hp")
@@ -585,9 +619,6 @@ func update_from(msg: Dictionary) -> void:
 	if goal != _fly_goal:
 		_fly_down = goal < _fly_goal
 	_fly_goal = goal
-	vehicle = int(msg.get("v", 0))
-	# Thousandths of a tile per tick; a tile is a metre.
-	vehicle_speed = int(msg.get("vs", 0)) / 1000.0 * 60.0 * 3.6
 	_update_body()
 	_apply_night()
 	if msg.has("m"):
@@ -670,10 +701,17 @@ func body_shown() -> bool:
 ## is 0.15), negative moving against its facing: the two `me`s it is drawn between, unsmoothed. 0
 ## standing, in a vehicle, or with fewer than two of them.
 func drawn_speed() -> float:
-	var n := _ticks.size()
-	if vehicle != 0 or n < 2 or _clock.tick < 0.0:
+	if vehicle != 0 or _clock.tick < 0.0:
 		return 0.0
 	var drawn := _clock.tick - _clock.gap * GameClock.DELAY_SENDS
+	var nat := _ensure_rig_native()
+	if nat != null:
+		if int(nat.call(&"avatar_sample_count")) < 2:
+			return 0.0
+		return float(nat.call(&"avatar_drawn_speed", drawn, -global_transform.basis.z))
+	var n := _ticks.size()
+	if n < 2:
+		return 0.0
 	for i in range(1, n):
 		if drawn <= _ticks[i]:
 			if drawn < _ticks[i - 1]:
@@ -690,7 +728,16 @@ func drawn_speed() -> float:
 ## flashlight with it, would swing 22 degrees back and forth (owner's F7). A walk without an angle
 ## for ANGLE_HOLD ticks, or a direction off the line, ends it.
 func _facing_yaw(msg: Dictionary) -> float:
+	if vehicle != 0 and vehicle_map_facing and msg.has("vo"):
+		_line_yaw = NAN
+		var nat_v := _ensure_rig_native()
+		if nat_v != null and nat_v.has_method(&"avatar_clear_line_yaw"):
+			nat_v.call(&"avatar_clear_line_yaw")
+		return Visuals.orientation_yaw(float(msg["vo"]) / 1000.0)
 	var k := float(msg.get("k", -1))
+	var nat := _ensure_rig_native()
+	if nat != null:
+		return float(nat.call(&"avatar_facing_yaw", msg.has("a"), float(msg.get("a", 0.0)), int(msg.get("d", 0)), k, walking))
 	if msg.has("a"):
 		_line_yaw = -float(msg["a"]) / 1000.0 * TAU
 		_line_tick = k
@@ -787,6 +834,9 @@ static func _beam_axes() -> Array[Vector3]:
 ## the new flashlight's picture, as Godot's scene shader projects a spot's picture: through the
 ## spot's perspective, BEAM_ANGLE each way, the picture's top towards the spot's up. (-1, -1) behind it.
 static func beam_uv(p: Vector3) -> Vector2:
+	var nat := _static_rig_nat()
+	if nat != null:
+		return nat.call(&"avatar_beam_uv", p)
 	var axes := _beam_axes()
 	var v := p - Vector3(0.0, BEAM_HEIGHT, 0.0)
 	var along := v.dot(axes[2])
@@ -800,6 +850,9 @@ static func beam_uv(p: Vector3) -> Vector2:
 ## `normal`, per unit of energy and before its picture: Godot's fall-off (the range's window, no decay,
 ## the cone's edge to the power BEAM_EDGE) and the surface's slant to the spot.
 static func beam_spot_light(p: Vector3, normal := Vector3.UP) -> float:
+	var nat := _static_rig_nat()
+	if nat != null:
+		return float(nat.call(&"avatar_beam_spot_light", p, normal))
 	var to := p - Vector3(0.0, BEAM_HEIGHT, 0.0)
 	var d := to.length()
 	if d < 0.001:
@@ -823,6 +876,10 @@ static func cone_picture() -> Image:
 			image.convert(Image.FORMAT_LA8)
 			return image
 	var side := 200
+	var nat := _static_rig_nat()
+	if nat != null:
+		var nat_data: PackedByteArray = nat.call(&"avatar_cone_picture_pixels", side)
+		return Image.create_from_data(side, side, false, Image.FORMAT_LA8, nat_data)
 	var px := side / CONE_TILES
 	var data := PackedByteArray()
 	data.resize(side * side * 2)
@@ -841,6 +898,9 @@ static func cone_picture() -> Image:
 ## Factorio's light at a ground point `ahead` tiles in front of the character and `across` to its
 ## side, 0 to 1, from the picture's alpha (`data`: an LA8 picture `side` pixels square).
 static func cone_at(data: PackedByteArray, side: int, ahead: float, across: float) -> float:
+	var nat := _static_rig_nat()
+	if nat != null:
+		return float(nat.call(&"avatar_cone_at", data, side, ahead, across))
 	if ahead < BEAM_NEAREST:
 		return 0.0
 	var px := side / CONE_TILES
@@ -873,6 +933,15 @@ static func beam_texture() -> ImageTexture:
 	var side := picture.get_width()
 	var data := picture.get_data()
 	var n := BEAM_MASK_SIZE
+	var nat := _static_rig_nat()
+	if nat != null:
+		var res: Dictionary = nat.call(&"avatar_beam_mask_pixels", data, side, n)
+		_beam_image = Image.create_from_data(n, n, false, Image.FORMAT_RGB8, res["data"] as PackedByteArray)
+		var mipped_nat := _beam_image.duplicate() as Image
+		mipped_nat.generate_mipmaps()
+		_beam_texture = ImageTexture.create_from_image(mipped_nat)
+		_beam_gain = float(res["gain"])
+		return _beam_texture
 	var ratio := PackedFloat32Array()
 	ratio.resize(n * n)
 	var axes := _beam_axes()
@@ -1025,9 +1094,13 @@ func _step_onto(delta: float) -> void:
 	if _stand == goal:
 		return
 	var was_up := _stand > 0.0
-	_stand = lerpf(_stand, goal, 1.0 - exp(-delta * (STEP_UP_RATE if goal > _stand else STEP_DOWN_RATE)))
-	if absf(_stand - goal) < 0.002:
-		_stand = goal
+	var nat := _ensure_rig_native()
+	if nat != null:
+		_stand = float(nat.call(&"avatar_step_onto_ease", _stand, goal, delta))
+	else:
+		_stand = lerpf(_stand, goal, 1.0 - exp(-delta * (STEP_UP_RATE if goal > _stand else STEP_DOWN_RATE)))
+		if absf(_stand - goal) < 0.002:
+			_stand = goal
 	if (_stand > 0.0) != was_up:
 		_fit_box()
 
@@ -1048,6 +1121,9 @@ func _fit_box() -> void:
 
 ## A lift within the caps: height 0 to LIFT_MAX, across at most OFFSET_MAX; not-a-number counts as 0.
 static func cap_lift(v: Vector3) -> Vector3:
+	var nat := _static_rig_nat()
+	if nat != null:
+		return nat.call(&"avatar_cap_lift", v)
 	var up := 0.0 if is_nan(v.y) else clampf(v.y, 0.0, LIFT_MAX)
 	var across := Vector2(0.0 if is_nan(v.x) else v.x, 0.0 if is_nan(v.z) else v.z)
 	# Clamped first: an infinite offset would make limit_length's answer not-a-number.
@@ -1057,12 +1133,28 @@ static func cap_lift(v: Vector3) -> Vector3:
 
 ## A world-space lift in the avatar's own (turned) frame, where its lights and pose are placed.
 func _own_frame(v: Vector3) -> Vector3:
+	var nat := _ensure_rig_native()
+	if nat != null:
+		return nat.call(&"avatar_own_frame", v, rotation.y)
 	return v.rotated(Vector3.UP, -rotation.y)
 
 
 ## Remembers a sent position at game tick `k` (none when the message has no tick: then the avatar
 ## just follows the newest).
 func _sample(k: float, at: Vector3, angle := -1.0) -> void:
+	var nat := _ensure_rig_native()
+	if nat != null:
+		var res: int = int(nat.call(&"avatar_sample", k, at, angle))
+		if res == -1:
+			_ticks.clear()
+			_spots.clear()
+			_angles.clear()
+		elif res == 2:
+			_clock = GameClock.new()
+			_clock.heard(k)
+		elif res == 1:
+			_clock.heard(k)
+		return
 	if k < 0.0:
 		_ticks.clear()
 		_spots.clear()
@@ -1137,12 +1229,22 @@ func _process(delta: float) -> void:
 		_packs_version = ModelPacks.version
 		var want_src := _source_path(BODY_MODEL) if (gltf_rig_enabled and armor != MECH_ARMOR) else ""
 		var want_gltf := CharacterGltf.is_gltf_character(want_src)
-		if want_gltf != (_gltf != null) or (want_gltf and want_src != _body_source):
+		if want_gltf != (_gltf != null) or (want_gltf and (want_src != _body_source \
+				or _gltf.actions_changed(want_src))):
 			_rebuild_body()
-	var t := 1.0 - exp(-delta * FOLLOW_RATE)
-	var goal := _along_line(_drawn_target(delta), delta)
-	position = goal if _ticks.size() >= 2 and position.distance_to(goal) < 2.0 else position.lerp(goal, t)
-	rotation.y = lerp_angle(rotation.y, _body_yaw(), t)
+	var nat := _ensure_rig_native()
+	if nat != null:
+		var has_aim := aim_target != null
+		var aim_v: Vector3 = (aim_target as Vector3) if has_aim else Vector3.ZERO
+		var step_v: PackedFloat64Array = nat.call(&"avatar_follow_step", position, rotation.y, delta,
+			_clock.advance(delta), _target, firing, has_aim, aim_v, walking, _yaw_goal)
+		position = Vector3(step_v[0], step_v[1], step_v[2])
+		rotation.y = step_v[3]
+	else:
+		var t := 1.0 - exp(-delta * FOLLOW_RATE)
+		var goal := _along_line(_drawn_target(delta), delta)
+		position = goal if _ticks.size() >= 2 and position.distance_to(goal) < 2.0 else position.lerp(goal, t)
+		rotation.y = lerp_angle(rotation.y, _body_yaw(), t)
 	_aim_flashlight()
 	_step_onto(delta)
 	_lift_lights()
@@ -1162,7 +1264,10 @@ func _aim_flashlight() -> void:
 		var cam := get_viewport().get_camera_3d()
 		if cam != null:
 			var ahead := -cam.global_transform.basis.z
-			if Vector2(ahead.x, ahead.z).length() > 0.01:
+			var nat := _ensure_rig_native()
+			if nat != null:
+				yaw = float(nat.call(&"avatar_aim_flashlight_yaw", ahead, global_rotation.y))
+			elif Vector2(ahead.x, ahead.z).length() > 0.01:
 				yaw = wrapf(atan2(-ahead.x, -ahead.z) - global_rotation.y, -PI, PI)
 	_flashlight.rotation.y = yaw
 
@@ -1446,6 +1551,23 @@ func _update_jets() -> void:
 	if _jets.is_empty():
 		for side in ["_r", "_l"]:
 			_jets.append(_make_jet(side))
+	if _pose != null and _pose._ext_valid and _pose._ext_native != null:
+		var jd: PackedFloat32Array = _pose._ext_native.call(&"avatar_jets_compute", global_transform, lift, burn,
+			_first_person, Time.get_ticks_msec())
+		var emit_on := jd[10] > 0.5
+		var vis_on := jd[11] > 0.5
+		for idx in 2:
+			var jet: Dictionary = _jets[idx]
+			var base := idx * 5
+			var at := Vector3(jd[base], jd[base + 1], jd[base + 2])
+			var smoke: CPUParticles3D = jet["smoke"]
+			smoke.global_position = at
+			smoke.emitting = emit_on
+			var flame: MeshInstance3D = jet["flame"]
+			flame.visible = vis_on
+			flame.scale = Vector3(1.0, jd[base + 4], 1.0)
+			flame.global_position = Vector3(at.x, jd[base + 3], at.z)
+		return
 	for jet in _jets:
 		var side: String = jet["side"]
 		var foot := _pose.point("shin" + side, _pose.tail_of("shin" + side))

@@ -5,12 +5,28 @@ extends RefCounted
 ## on addon_stop() and game_ended().
 
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const CreatureModels := preload("res://scripts/world/creature_models.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
 const RagdollShader := preload("res://shaders/factorio_material_ragdoll.gdshader")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _native_mutex := Mutex.new()
+static var _native: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _native == null:
+		_native_mutex.lock()
+		if _native == null:
+			NativeLibrary.ensure()
+			if ClassDB.class_exists("CreatureMeshSliceNative"):
+				_native = ClassDB.instantiate("CreatureMeshSliceNative")
+		_native_mutex.unlock()
+	return _native
 
 ## Fired when a combat hit/burn effect (`afx`) arrives for a unit.
 ## Keys: unit (int), name (String), pos (Vector3), cause_pos (Vector3 or null),
@@ -436,6 +452,7 @@ func solid_at(x: float, z: float) -> bool:
 
 ## Clears this add-on's creature animation state, live wounds, and transient pack overrides.
 func clear() -> void:
+	clear_precut_jobs()
 	_anim_enabled = false
 	var c = _creatures()
 	var anim = _animator()
@@ -483,6 +500,29 @@ static func _zero_holes() -> Array[Vector4]:
 	return arr
 
 
+## Cancels/waits any in-flight creature precut worker jobs.
+static func clear_precut_jobs() -> void:
+	for proto: String in _precut_jobs.keys():
+		var job: Array = _precut_jobs[proto]
+		var task_id := int(job[0])
+		if task_id >= 0:
+			if not JobPool.task_done(task_id, "addons") and JobPool.cancel(task_id):
+				continue
+			JobPool.task_finish(task_id, "addons")
+	_precut_jobs.clear()
+
+
+## Clears cached leg/part slice meshes (all when `mesh` is null, else entries sourced from `mesh`).
+static func clear_leg_cache(mesh: Mesh = null) -> void:
+	if mesh == null:
+		_leg_cache.clear()
+		return
+	for key: Variant in _leg_cache.keys():
+		var rec: Variant = _leg_cache[key]
+		if rec is Dictionary and (rec as Dictionary).get("src") == mesh:
+			_leg_cache.erase(key)
+
+
 ## (Zenith 0.3.0; optional, check has_method) Cuts `proto`'s three split parts and its first `limbs`
 ## legs (0-12) on a worker thread, ahead of its first explosive death (each cut is 7-25 ms of GDScript;
 ## a horde's first grenade cut a few tiers' worth in one frame). Call it again later: true once they
@@ -490,53 +530,75 @@ static func _zero_holes() -> Array[Vector4]:
 func precut(proto: String, limbs := 0) -> bool:
 	if proto == "" or not ModelLibrary.ready(proto):
 		return false
+	_nat()
 	var mesh := ModelLibrary.mesh_for(proto)
 	if mesh == null:
 		return true
 	if _precut_jobs.has(proto):
-		if not WorkerThreadPool.is_task_completed(int((_precut_jobs[proto] as Array)[0])):
+		if not JobPool.task_done(int((_precut_jobs[proto] as Array)[0]), "addons"):
 			return false
 		_finish_precut(proto)
 		return true
-	var wanted: Array = []  # [key, part name or limb index]
+	var wanted: Array = []  # [key, part name / limb index / "anim_parts", ...]
 	for part: String in PART_IDS:
 		wanted.append(["%s:part:%s" % [proto, part], part])
 	for li in clampi(limbs, 0, 12):
 		wanted.append(["%s:%d" % [proto, li], li])
+	var anim_parts: Array = ModelLibrary.parts_for(proto)
+	var anim_key := "%s:anim_parts" % proto
 	var todo: Array = []
 	for w: Array in wanted:
 		var rec: Variant = _leg_cache.get(str(w[0]))
 		if not (rec is Dictionary) or (rec as Dictionary).get("src") != mesh:
 			todo.append(w)
+	if not anim_parts.is_empty():
+		var anim_rec: Variant = _leg_cache.get(anim_key)
+		if not (anim_rec is Dictionary) or (anim_rec as Dictionary).get("src") != mesh:
+			var specs := _collect_anim_parts_specs(anim_parts)
+			if not specs.is_empty():
+				todo.append([anim_key, "anim_parts", specs])
 	if todo.is_empty():
 		return true
 	var plans := {}
-	var task := WorkerThreadPool.add_task(_precut_plans.bind(_surfaces_info(mesh), todo, _split_scale(proto),
-		proto.contains("worm"), plans), false, "ragdoll cuts " + proto)
-	_precut_jobs[proto] = [task, mesh, plans]
+	var task := JobPool.task(_precut_plans.bind(_surfaces_info(mesh), todo, _split_scale(proto),
+		proto.contains("worm"), plans), JobPool.FAR, "ragdoll cuts " + proto, plans, "addons")
+	_precut_jobs[proto] = [task, mesh, plans, anim_parts]
 	return false
 
 
 ## The worker's part of precut(): every wanted cut as arrays (pure arithmetic).
 static func _precut_plans(surfaces: Array, todo: Array, scale: float, is_worm: bool, out: Dictionary) -> void:
+	var nat := _nat()
+	if nat == null:
+		return
 	for w: Array in todo:
-		if w[1] is String:
-			out[w[0]] = _part_plan(surfaces, int(PART_IDS[w[1]]), scale, is_worm)
+		if w[1] is String and str(w[1]) == "anim_parts":
+			out[w[0]] = _anim_parts_plan(w[2] as Array, nat)
+		elif w[1] is String:
+			out[w[0]] = nat.part_plan(surfaces, int(PART_IDS[w[1]]), scale, is_worm)
 		else:
-			out[w[0]] = _leg_plan(surfaces, int(w[1]))
+			out[w[0]] = nat.leg_plan(surfaces, int(w[1]))
 
 
 ## Waits for `proto`'s precut job and turns its plans into cached meshes (main thread).
 static func _finish_precut(proto: String) -> void:
 	var job: Array = _precut_jobs[proto]
 	_precut_jobs.erase(proto)
-	WorkerThreadPool.wait_for_task_completion(int(job[0]))
+	JobPool.task_finish(int(job[0]), "addons")
 	var mesh: Mesh = job[1]
 	if ModelLibrary.mesh_for(proto) != mesh:
 		return  # the model changed meanwhile: these cuts are of the old one
 	var plans: Dictionary = job[2]
+	var anim_parts: Array = job[3] if job.size() > 3 else []
+	var anim_key := "%s:anim_parts" % proto
 	var is_gleba := _is_gleba_proto(proto)
 	for key: String in plans:
+		if key == anim_key:
+			var built: Array = _assemble_anim_parts(plans[key], anim_parts, is_gleba)
+			var anim_rec: Dictionary = {"parts": built} if not built.is_empty() else {"none": true}
+			anim_rec["src"] = mesh
+			_leg_cache[key] = anim_rec
+			continue
 		var made: Variant = _assemble(mesh, plans[key], is_gleba)
 		var rec: Dictionary = made if made is Dictionary else {"none": true}
 		rec["src"] = mesh
@@ -574,24 +636,29 @@ func _extract_leg_entry(proto: String, limb_idx: int) -> Variant:
 	var mesh := ModelLibrary.mesh_for(proto)
 	if mesh == null:
 		return null
-	return _assemble(mesh, _leg_plan(_surfaces_info(mesh), limb_idx), _is_gleba_proto(proto))
+	return _assemble(mesh, _nat().leg_plan(_surfaces_info(mesh), limb_idx), _is_gleba_proto(proto))
 
 
-func _extract_anim_parts_entry(proto: String) -> Variant:
-	var anim_parts: Array = ModelLibrary.parts_for(proto)
-	if anim_parts.is_empty():
-		return null
-	var is_gleba := _is_gleba_proto(proto)
-	var blood_col := GLEBA_BLOOD_COLOR if is_gleba else NAUVIS_BLOOD_COLOR
-	var zero_holes := _zero_holes()
-	var built: Array = []
-	for ap_obj in anim_parts:
-		var ap: ModelLibrary.AnimPart = ap_obj as ModelLibrary.AnimPart
+static func _collect_anim_parts_specs(anim_parts: Array) -> Array:
+	var specs: Array = []
+	for idx in anim_parts.size():
+		var ap: ModelLibrary.AnimPart = anim_parts[idx] as ModelLibrary.AnimPart
 		if ap == null or ap.mesh == null:
 			continue
 		var surfaces := _surfaces_info(ap.mesh)
 		if surfaces.is_empty():
 			continue
+		specs.append({"idx": idx, "kind": ap.kind, "surfaces": surfaces})
+	return specs
+
+
+static func _anim_parts_plan(specs: Array, nat: RefCounted) -> Array:
+	if nat == null:
+		return []
+	var plans: Array = []
+	for spec_obj in specs:
+		var spec: Dictionary = spec_obj
+		var surfaces: Array = spec["surfaces"] as Array
 		var vmin := Vector3(INF, INF, INF)
 		var vmax := Vector3(-INF, -INF, -INF)
 		var total_verts := 0
@@ -621,10 +688,28 @@ func _extract_anim_parts_entry(proto: String) -> Variant:
 		if total_verts == 0 or per_surface.is_empty():
 			continue
 		var centroid := (vmin + vmax) * 0.5
-		var pieces := _sliced_arrays(per_surface, centroid)
+		var pieces: Array = nat.sliced_arrays(per_surface, centroid)
+		plans.append({"idx": int(spec["idx"]), "kind": str(spec["kind"]), "centroid": centroid, "pieces": pieces})
+	return plans
+
+
+static func _assemble_anim_parts(plans: Variant, anim_parts: Array, is_gleba: bool) -> Array:
+	if not (plans is Array):
+		return []
+	var blood_col := GLEBA_BLOOD_COLOR if is_gleba else NAUVIS_BLOOD_COLOR
+	var zero_holes := _zero_holes()
+	var built: Array = []
+	for plan_obj in plans:
+		var pd: Dictionary = plan_obj
+		var ap_idx: int = int(pd["idx"])
+		if ap_idx < 0 or ap_idx >= anim_parts.size():
+			continue
+		var ap: ModelLibrary.AnimPart = anim_parts[ap_idx] as ModelLibrary.AnimPart
+		if ap == null or ap.mesh == null:
+			continue
 		var out_mesh := ArrayMesh.new()
 		var mats: Array = []
-		for piece_obj in pieces:
+		for piece_obj in pd["pieces"]:
 			var piece: Dictionary = piece_obj
 			var s: int = int(piece["s"])
 			out_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, piece["arrays"], [], {}, int(piece["fmt"]))
@@ -643,7 +728,21 @@ func _extract_anim_parts_entry(proto: String) -> Variant:
 				out_mesh.surface_set_material(out_mesh.get_surface_count() - 1, m_copy)
 			mats.append(m_copy)
 		if out_mesh.get_surface_count() > 0:
-			built.append({"kind": ap.kind, "mesh": out_mesh, "mats": mats, "centroid": centroid})
+			built.append({"kind": str(pd["kind"]), "mesh": out_mesh, "mats": mats, "centroid": pd["centroid"]})
+	return built
+
+
+func _extract_anim_parts_entry(proto: String) -> Variant:
+	var nat := _nat()
+	if nat == null:
+		return null
+	var anim_parts: Array = ModelLibrary.parts_for(proto)
+	if anim_parts.is_empty():
+		return null
+	var specs := _collect_anim_parts_specs(anim_parts)
+	if specs.is_empty():
+		return null
+	var built := _assemble_anim_parts(_anim_parts_plan(specs, nat), anim_parts, _is_gleba_proto(proto))
 	if built.is_empty():
 		return null
 	return {"parts": built}
@@ -662,49 +761,6 @@ static func _surfaces_info(mesh: Mesh) -> Array:
 	return out
 
 
-## A leg's cut, as arrays only (pure arithmetic, safe on a worker thread); null when it has none.
-static func _leg_plan(surfaces: Array, limb_idx: int) -> Variant:
-	var per_surface := []
-	var vmin := Vector3(INF, INF, INF)
-	var vmax := Vector3(-INF, -INF, -INF)
-	var total_verts := 0
-
-	for info_obj in surfaces:
-		var info: Dictionary = info_obj
-		var src: Array = info["src"]
-		var verts: Variant = src[Mesh.ARRAY_VERTEX]
-		var uvs: Variant = src[Mesh.ARRAY_TEX_UV]
-		if not (verts is PackedVector3Array) or not (uvs is PackedVector2Array):
-			continue
-		var v_arr: PackedVector3Array = verts
-		var uv_arr: PackedVector2Array = uvs
-		var raw_idx: Variant = src[Mesh.ARRAY_INDEX]
-		var idx_arr: PackedInt32Array = raw_idx if raw_idx is PackedInt32Array else PackedInt32Array()
-		var n_idx: int = idx_arr.size() if not idx_arr.is_empty() else v_arr.size()
-		var picked := PackedInt32Array()
-		for k in range(0, n_idx - 2, 3):
-			var i0: int = idx_arr[k] if not idx_arr.is_empty() else k
-			var i1: int = idx_arr[k + 1] if not idx_arr.is_empty() else k + 1
-			var i2: int = idx_arr[k + 2] if not idx_arr.is_empty() else k + 2
-			if int(roundf(uv_arr[i0].x)) - 1 == limb_idx and int(roundf(uv_arr[i1].x)) - 1 == limb_idx and int(roundf(uv_arr[i2].x)) - 1 == limb_idx:
-				picked.append(i0)
-				picked.append(i1)
-				picked.append(i2)
-				for vi in [i0, i1, i2]:
-					var p := v_arr[vi]
-					vmin = vmin.min(p)
-					vmax = vmax.max(p)
-				total_verts += 3
-		if not picked.is_empty():
-			per_surface.append({"s": info["s"], "fmt": info["fmt"], "src": src, "v": v_arr, "uv": uv_arr, "picked": picked})
-
-	if total_verts == 0 or per_surface.is_empty():
-		return null
-
-	var centroid := (vmin + vmax) * 0.5
-	return {"centroid": centroid, "pieces": _sliced_arrays(per_surface, centroid), "cap": null}
-
-
 func _extract_part_entry(proto: String, part: String) -> Variant:
 	var mesh := ModelLibrary.mesh_for(proto)
 	if mesh == null:
@@ -712,7 +768,7 @@ func _extract_part_entry(proto: String, part: String) -> Variant:
 	var target_part := int(PART_IDS.get(part, -1))
 	if target_part < 0:
 		return null
-	return _assemble(mesh, _part_plan(_surfaces_info(mesh), target_part, _split_scale(proto), proto.contains("worm")), _is_gleba_proto(proto))
+	return _assemble(mesh, _nat().part_plan(_surfaces_info(mesh), target_part, _split_scale(proto), proto.contains("worm")), _is_gleba_proto(proto))
 
 
 static func _split_scale(proto: String) -> float:
@@ -727,165 +783,6 @@ static func _split_scale(proto: String) -> float:
 	if proto == "gleba-spawner-small":
 		return 0.5
 	return 1.0
-
-
-## A body part's cut and its cap, as arrays only (pure arithmetic, safe on a worker thread); null when
-## it has none.
-static func _part_plan(surfaces: Array, target_part: int, scale: float, is_worm: bool) -> Variant:
-	var head_cut := (WORM_HEAD_Y if is_worm else SPLIT_HEAD_Z) * scale
-	var abd_cut := (WORM_ABDOMEN_Y if is_worm else SPLIT_ABDOMEN_Z) * scale
-	var inv_weld := 500.0 / maxf(scale, 0.1)
-
-	var per_surface := []
-	var vmin := Vector3(INF, INF, INF)
-	var vmax := Vector3(-INF, -INF, -INF)
-	var total_verts := 0
-	var weld_map := {}  # Vector3i -> int
-	var weld_pos := PackedVector3Array()
-	var part_edges: Array = [{}, {}, {}]  # per part_id: Vector2i(a, b) -> true
-
-	for info_obj in surfaces:
-		var info: Dictionary = info_obj
-		var src: Array = info["src"]
-		var verts: Variant = src[Mesh.ARRAY_VERTEX]
-		var uvs: Variant = src[Mesh.ARRAY_TEX_UV]
-		if not (verts is PackedVector3Array) or not (uvs is PackedVector2Array):
-			continue
-		var v_arr: PackedVector3Array = verts
-		var uv_arr: PackedVector2Array = uvs
-		var raw_idx: Variant = src[Mesh.ARRAY_INDEX]
-		var idx_arr: PackedInt32Array = raw_idx if raw_idx is PackedInt32Array else PackedInt32Array()
-		var n_idx: int = idx_arr.size() if not idx_arr.is_empty() else v_arr.size()
-		var picked := PackedInt32Array()
-		for k in range(0, n_idx - 2, 3):
-			var i0: int = idx_arr[k] if not idx_arr.is_empty() else k
-			var i1: int = idx_arr[k + 1] if not idx_arr.is_empty() else k + 1
-			var i2: int = idx_arr[k + 2] if not idx_arr.is_empty() else k + 2
-			if int(roundf(uv_arr[i0].x)) != 0 or int(roundf(uv_arr[i1].x)) != 0 or int(roundf(uv_arr[i2].x)) != 0:
-				continue
-			var p0 := v_arr[i0]
-			var p1 := v_arr[i1]
-			var p2 := v_arr[i2]
-			var tri_part: int
-			if is_worm:
-				var cy := (p0.y + p1.y + p2.y) / 3.0
-				tri_part = 0 if cy >= head_cut else (1 if cy > abd_cut else 2)
-			else:
-				var cz := (p0.z + p1.z + p2.z) / 3.0
-				tri_part = 0 if cz <= head_cut else (1 if cz < abd_cut else 2)
-			var w0 := _weld_point(p0, inv_weld, weld_map, weld_pos)
-			var w1 := _weld_point(p1, inv_weld, weld_map, weld_pos)
-			var w2 := _weld_point(p2, inv_weld, weld_map, weld_pos)
-			var edges_dict: Dictionary = part_edges[tri_part]
-			if w0 != w1:
-				edges_dict[Vector2i(w0, w1)] = true
-			if w1 != w2:
-				edges_dict[Vector2i(w1, w2)] = true
-			if w2 != w0:
-				edges_dict[Vector2i(w2, w0)] = true
-			if tri_part == target_part:
-				picked.append(i0)
-				picked.append(i1)
-				picked.append(i2)
-				vmin = vmin.min(p0).min(p1).min(p2)
-				vmax = vmax.max(p0).max(p1).max(p2)
-				total_verts += 3
-		if not picked.is_empty():
-			per_surface.append({"s": info["s"], "fmt": info["fmt"], "src": src, "v": v_arr, "uv": uv_arr, "picked": picked})
-
-	if total_verts == 0 or per_surface.is_empty():
-		return null
-
-	var centroid := (vmin + vmax) * 0.5
-	return {"centroid": centroid, "pieces": _sliced_arrays(per_surface, centroid),
-		"cap": _cut_cap_arrays(target_part, part_edges, weld_pos, centroid, scale, head_cut, abd_cut, is_worm)}
-
-
-static func _weld_point(p: Vector3, inv_weld: float, weld_map: Dictionary, weld_pos: PackedVector3Array) -> int:
-	var key := Vector3i(roundi(p.x * inv_weld), roundi(p.y * inv_weld), roundi(p.z * inv_weld))
-	var existing: Variant = weld_map.get(key)
-	if existing != null:
-		return int(existing)
-	var id := weld_pos.size()
-	weld_map[key] = id
-	weld_pos.append(p)
-	return id
-
-
-## The picked triangles of each surface as new arrays (pure arithmetic): [{s, fmt, arrays}].
-static func _sliced_arrays(per_surface: Array, centroid: Vector3) -> Array:
-	var out: Array = []
-	for entry_obj in per_surface:
-		var entry: Dictionary = entry_obj
-		var s: int = int(entry["s"])
-		var src: Array = entry["src"]
-		var v_arr: PackedVector3Array = entry["v"]
-		var uv_raw: Variant = entry["uv"]
-		var picked: PackedInt32Array = entry["picked"]
-
-		var dst := []
-		dst.resize(Mesh.ARRAY_MAX)
-		var out_v := PackedVector3Array()
-		out_v.resize(picked.size())
-		for i in picked.size():
-			out_v[i] = v_arr[picked[i]] - centroid
-		dst[Mesh.ARRAY_VERTEX] = out_v
-
-		if src[Mesh.ARRAY_NORMAL] is PackedVector3Array:
-			var sn: PackedVector3Array = src[Mesh.ARRAY_NORMAL]
-			var out_n := PackedVector3Array()
-			out_n.resize(picked.size())
-			for i in picked.size():
-				out_n[i] = sn[picked[i]]
-			dst[Mesh.ARRAY_NORMAL] = out_n
-
-		if src[Mesh.ARRAY_TANGENT] is PackedFloat32Array:
-			var st: PackedFloat32Array = src[Mesh.ARRAY_TANGENT]
-			if st.size() == v_arr.size() * 4:
-				var out_t := PackedFloat32Array()
-				out_t.resize(picked.size() * 4)
-				for i in picked.size():
-					var si := picked[i] * 4
-					var di := i * 4
-					out_t[di] = st[si]
-					out_t[di + 1] = st[si + 1]
-					out_t[di + 2] = st[si + 2]
-					out_t[di + 3] = st[si + 3]
-				dst[Mesh.ARRAY_TANGENT] = out_t
-
-		if src[Mesh.ARRAY_COLOR] is PackedColorArray:
-			var sc: PackedColorArray = src[Mesh.ARRAY_COLOR]
-			var out_c := PackedColorArray()
-			out_c.resize(picked.size())
-			for i in picked.size():
-				out_c[i] = sc[picked[i]]
-			dst[Mesh.ARRAY_COLOR] = out_c
-
-		if uv_raw is PackedVector2Array:
-			var uv_arr: PackedVector2Array = uv_raw
-			var out_uv := PackedVector2Array()
-			out_uv.resize(picked.size())
-			for i in picked.size():
-				out_uv[i] = uv_arr[picked[i]]
-			dst[Mesh.ARRAY_TEX_UV] = out_uv
-
-		if src[Mesh.ARRAY_TEX_UV2] is PackedVector2Array:
-			var suv2: PackedVector2Array = src[Mesh.ARRAY_TEX_UV2]
-			var out_uv2 := PackedVector2Array()
-			out_uv2.resize(picked.size())
-			for i in picked.size():
-				out_uv2[i] = suv2[picked[i]]
-			dst[Mesh.ARRAY_TEX_UV2] = out_uv2
-
-		for ci in [Mesh.ARRAY_CUSTOM0, Mesh.ARRAY_CUSTOM1, Mesh.ARRAY_CUSTOM2, Mesh.ARRAY_CUSTOM3]:
-			var ca: Variant = src[ci]
-			var copied: Variant = _slice_vertex_array(ca, picked, v_arr.size())
-			if copied != null:
-				dst[ci] = copied
-
-		var fmt: int = int(entry["fmt"]) & ~Mesh.ARRAY_FORMAT_INDEX
-		out.append({"s": s, "fmt": fmt, "arrays": dst})
-	return out
 
 
 ## A cut's mesh and material copies from its plan (main thread); null when it has no surfaces.
@@ -926,208 +823,6 @@ static func _assemble(mesh: Mesh, plan: Variant, is_gleba := false) -> Variant:
 	return {"mesh": out_mesh, "mats": mats, "centroid": pd["centroid"]}
 
 
-## The cut faces' cap of a body part as arrays (pure arithmetic); null when there is none.
-static func _cut_cap_arrays(target_part: int, part_edges: Array,
-		weld_pos: PackedVector3Array, centroid: Vector3, scale: float, head_cut: float, abd_cut: float,
-		y_axis := false) -> Variant:
-	var cuts: Array = []
-	if y_axis:
-		if target_part == 0:
-			cuts = [[1, head_cut, Vector3(0.0, -1.0, 0.0)]]
-		elif target_part == 1:
-			cuts = [[0, head_cut, Vector3(0.0, 1.0, 0.0)], [2, abd_cut, Vector3(0.0, -1.0, 0.0)]]
-		elif target_part == 2:
-			cuts = [[1, abd_cut, Vector3(0.0, 1.0, 0.0)]]
-	else:
-		if target_part == 0:
-			cuts = [[1, head_cut, Vector3(0.0, 0.0, 1.0)]]
-		elif target_part == 1:
-			cuts = [[0, head_cut, Vector3(0.0, 0.0, -1.0)], [2, abd_cut, Vector3(0.0, 0.0, 1.0)]]
-		elif target_part == 2:
-			cuts = [[1, abd_cut, Vector3(0.0, 0.0, -1.0)]]
-
-	var cap_v := PackedVector3Array()
-	var cap_n := PackedVector3Array()
-	var cap_c := PackedColorArray()
-	var cap_uv := PackedVector2Array()
-	var mine: Dictionary = part_edges[target_part]
-
-	for cut_spec in cuts:
-		var spec: Array = cut_spec
-		var other_part := int(spec[0])
-		var cut_pos := float(spec[1])
-		var outward: Vector3 = spec[2] as Vector3
-		var theirs: Dictionary = part_edges[other_part]
-		var cut_edges: Array[Vector2i] = []
-		for e_obj in mine:
-			var e: Vector2i = e_obj as Vector2i
-			if theirs.has(Vector2i(e.y, e.x)):
-				cut_edges.append(e)
-		if cut_edges.is_empty():
-			var cut_tol := 0.18 * scale
-			for e_obj in mine:
-				var e: Vector2i = e_obj as Vector2i
-				if not mine.has(Vector2i(e.y, e.x)):
-					var mid_coord := ((weld_pos[e.x].y + weld_pos[e.y].y) if y_axis else (weld_pos[e.x].z + weld_pos[e.y].z)) * 0.5
-					if absf(mid_coord - cut_pos) <= cut_tol:
-						cut_edges.append(e)
-		if cut_edges.is_empty():
-			continue
-		_cap_cut_loops(cut_edges, weld_pos, centroid, outward, scale, cap_v, cap_n, cap_c, cap_uv)
-
-	if cap_v.is_empty():
-		return null
-	var dst := []
-	dst.resize(Mesh.ARRAY_MAX)
-	dst[Mesh.ARRAY_VERTEX] = cap_v
-	dst[Mesh.ARRAY_NORMAL] = cap_n
-	dst[Mesh.ARRAY_COLOR] = cap_c
-	dst[Mesh.ARRAY_TEX_UV] = cap_uv
-	return dst
-
-
-static func _cap_cut_loops(cut_edges: Array[Vector2i], weld_pos: PackedVector3Array, centroid: Vector3,
-		outward: Vector3, scale: float, cap_v: PackedVector3Array, cap_n: PackedVector3Array,
-		cap_c: PackedColorArray, cap_uv: PackedVector2Array) -> void:
-	var adj := {}  # int -> Array[int]
-	var indeg := {}
-	var outdeg := {}
-	for e: Vector2i in cut_edges:
-		if not adj.has(e.x):
-			adj[e.x] = []
-		(adj[e.x] as Array).append(e.y)
-		outdeg[e.x] = int(outdeg.get(e.x, 0)) + 1
-		indeg[e.y] = int(indeg.get(e.y, 0)) + 1
-
-	var used := {}  # Vector2i -> true
-	var closed_loops: Array = []
-	var open_chains: Array = []
-	var max_steps := cut_edges.size() + 2
-
-	# Trace open chains first (vertices with more outgoing than incoming cut edges).
-	for v_obj in outdeg:
-		var start_v := int(v_obj)
-		while int(outdeg.get(start_v, 0)) > int(indeg.get(start_v, 0)):
-			var chain := _trace_chain(start_v, adj, used, max_steps)
-			if chain.size() < 2:
-				break
-			outdeg[start_v] = int(outdeg[start_v]) - 1
-			if chain.size() >= 4 and chain[0] == chain[chain.size() - 1]:
-				closed_loops.append(chain)
-			else:
-				open_chains.append(chain)
-
-	# Trace remaining closed loops.
-	for e: Vector2i in cut_edges:
-		if used.has(e):
-			continue
-		var chain := _trace_chain(e.x, adj, used, max_steps)
-		if chain.size() >= 4 and chain[0] == chain[chain.size() - 1]:
-			closed_loops.append(chain)
-		elif chain.size() >= 2:
-			open_chains.append(chain)
-
-	var bulge := outward * (0.006 * scale)
-	for loop_obj in closed_loops:
-		var loop: Array = loop_obj
-		var n := loop.size() - 1
-		var center := Vector3.ZERO
-		for j in n:
-			center += weld_pos[int(loop[j])]
-		center = center / float(n) + bulge - centroid
-		for j in n:
-			var pa := weld_pos[int(loop[j])] - centroid
-			var pb := weld_pos[int(loop[j + 1])] - centroid
-			_emit_cap_tri(center, pa, pb, outward, cap_v, cap_n, cap_c, cap_uv)
-
-	if not open_chains.is_empty():
-		var center := Vector3.ZERO
-		var count := 0
-		for ch_obj in open_chains:
-			var ch: Array = ch_obj
-			for v_id in ch:
-				center += weld_pos[int(v_id)]
-				count += 1
-		center = center / float(maxi(count, 1)) + bulge - centroid
-		for ch_obj in open_chains:
-			var ch: Array = ch_obj
-			for j in range(ch.size() - 1):
-				var pa := weld_pos[int(ch[j])] - centroid
-				var pb := weld_pos[int(ch[j + 1])] - centroid
-				_emit_cap_tri(center, pa, pb, outward, cap_v, cap_n, cap_c, cap_uv)
-		# Bridge each open chain end to the nearest unused open chain start so the cross-section closes.
-		var used_starts := {}
-		for ci in open_chains.size():
-			var ch_end: Array = open_chains[ci]
-			var end_p := weld_pos[int(ch_end[ch_end.size() - 1])]
-			var best_j := -1
-			var best_d := INF
-			for cj in open_chains.size():
-				if used_starts.has(cj):
-					continue
-				var ch_start: Array = open_chains[cj]
-				var d := end_p.distance_squared_to(weld_pos[int(ch_start[0])])
-				if d < best_d:
-					best_d = d
-					best_j = cj
-			if best_j >= 0:
-				used_starts[best_j] = true
-				var ch_next: Array = open_chains[best_j]
-				var pa := end_p - centroid
-				var pb := weld_pos[int(ch_next[0])] - centroid
-				_emit_cap_tri(center, pa, pb, outward, cap_v, cap_n, cap_c, cap_uv)
-
-
-static func _trace_chain(start_v: int, adj: Dictionary, used: Dictionary, max_steps: int) -> Array:
-	var chain: Array = [start_v]
-	var cur := start_v
-	for _step in max_steps:
-		if not adj.has(cur):
-			break
-		var nexts: Array = adj[cur]
-		var picked := -1
-		for n_obj in nexts:
-			var nxt := int(n_obj)
-			var ek := Vector2i(cur, nxt)
-			if not used.has(ek):
-				used[ek] = true
-				picked = nxt
-				break
-		if picked < 0:
-			break
-		chain.append(picked)
-		cur = picked
-		if cur == start_v:
-			break
-	return chain
-
-
-static func _emit_cap_tri(center: Vector3, pa: Vector3, pb: Vector3, outward: Vector3,
-		cap_v: PackedVector3Array, cap_n: PackedVector3Array,
-		cap_c: PackedColorArray, cap_uv: PackedVector2Array) -> void:
-	var v1 := pa
-	var v2 := pb
-	var cr := (v1 - center).cross(v2 - center)
-	if cr.length_squared() < 1e-12:
-		return
-	# Godot front faces wind clockwise when viewed from +outward, so (v1-v0)x(v2-v0) faces -outward.
-	if cr.dot(outward) > 0.0:
-		v1 = pb
-		v2 = pa
-	cap_v.append(center)
-	cap_v.append(v1)
-	cap_v.append(v2)
-	cap_n.append(outward)
-	cap_n.append(outward)
-	cap_n.append(outward)
-	cap_c.append(Color(0.72, 0.72, 0.72, 0.70))
-	cap_c.append(Color(1.0, 1.0, 1.0, 0.95))
-	cap_c.append(Color(1.0, 1.0, 1.0, 0.95))
-	cap_uv.append(Vector2.ZERO)
-	cap_uv.append(Vector2.ZERO)
-	cap_uv.append(Vector2.ZERO)
-
-
 static func _make_meat_cap_material(is_gleba := false) -> ShaderMaterial:
 	var mat := ShaderMaterial.new()
 	mat.resource_name = "gleba_inner_meat" if is_gleba else "biter_inner_meat"
@@ -1157,35 +852,3 @@ static func _make_meat_cap_material(is_gleba := false) -> ShaderMaterial:
 	mat.set_shader_parameter("rig_burn", 0.0)
 	mat.set_shader_parameter("rig_holes", _zero_holes())
 	return mat
-
-
-static func _slice_vertex_array(src: Variant, picked: PackedInt32Array, vert_count: int) -> Variant:
-	if vert_count <= 0:
-		return null
-	if src is PackedFloat32Array:
-		var arr: PackedFloat32Array = src
-		var stride := arr.size() / vert_count
-		if stride <= 0 or stride * vert_count != arr.size():
-			return null
-		var out := PackedFloat32Array()
-		out.resize(picked.size() * stride)
-		for i in picked.size():
-			var si := picked[i] * stride
-			var di := i * stride
-			for k in stride:
-				out[di + k] = arr[si + k]
-		return out
-	if src is PackedByteArray:
-		var barr: PackedByteArray = src
-		var bstride := barr.size() / vert_count
-		if bstride <= 0 or bstride * vert_count != barr.size():
-			return null
-		var bout := PackedByteArray()
-		bout.resize(picked.size() * bstride)
-		for i in picked.size():
-			var si := picked[i] * bstride
-			var di := i * bstride
-			for k in bstride:
-				bout[di + k] = barr[si + k]
-		return bout
-	return null

@@ -6,7 +6,7 @@ clone beside the main checkout. CI has none: this writes OUT/<id>/ for every add
 (with --also <id>, that one of OTHER_ADDONS too; --all, every one), each from the same release zip a download
 carries (package.fetch_addon), and prints the line that points the tests at them:
 
-    python tools/fetch_addons.py art-src/addons-fetched [--also sprint] [--all]
+    python tools/fetch_addons.py art-src/addons-fetched [--also ID] [--all]
     ZENITH_ADDON_DIRS=<OUT>  (tools/test_profile.py, client/tests/addon_sources.gd; with
     ZENITH_REQUIRE_ADDONS=1 a test whose add-on is missing fails instead of skipping)
 
@@ -85,7 +85,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("out", help="the folder to write <id>/ folders into")
     ap.add_argument("--also", action="append", default=[], metavar="ID", help="one of OTHER_ADDONS too (repeatable)")
-    ap.add_argument("--all", action="store_true", help="every one of OTHER_ADDONS too (Sprint)")
+    ap.add_argument("--all", action="store_true", help="every one of OTHER_ADDONS too")
     a = ap.parse_args(argv)
     out = pathlib.Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)

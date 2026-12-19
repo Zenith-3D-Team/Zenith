@@ -16,6 +16,17 @@ const WorldMirror := preload("res://scripts/world/world.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const CursorOverlay := preload("res://scripts/player/cursor_overlay.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	return _wa_native
 
 ## Factorio's underground_sprite (core/graphics/arrows/underground-lines.png): the lane's edges orange
 ## to yellow, its arrow yellow. Where the furthest exit can go it is tinted green (the utility
@@ -50,6 +61,9 @@ static func is_underground(type: String) -> bool:
 
 ## The unit vector of a 16-way direction (north is (0, -1)).
 static func _vec(dir: int) -> Vector2:
+	var n: Object = _native()
+	if n != null:
+		return Vector2(n.call(&"underground_dir_vec", dir))
 	return CursorOverlay.dir_vector(dir).round()
 
 
@@ -192,7 +206,8 @@ static func cleared(world: WorldMirror, proto: ProtoDB.EntityProto, pos: Vector2
 				return []
 		else:
 			# The mod's connection mask (`pc`: 1 north, 2 east, 4 south, 8 west): nothing across the line.
-			var across := 5 if way.y == 0.0 else 10
+			var nat: Object = _native()
+			var across := int(nat.call(&"underground_pipe_across_mask", way)) if nat != null else (5 if way.y == 0.0 else 10)
 			if bp.type != "pipe" or (int(b.extra.get("pc", 0)) & across) != 0:
 				return []
 		out.append(b)
@@ -203,12 +218,17 @@ static func cleared(world: WorldMirror, proto: ProtoDB.EntityProto, pos: Vector2
 ## belt isn't Factorio's "simple" one any more).
 static func _fed_from_side(world: WorldMirror, at: Vector2, way: Vector2) -> bool:
 	var side := Vector2(-way.y, way.x)
+	var nat: Object = _native()
 	for s: float in [1.0, -1.0]:
 		var n: WorldMirror.Rec = world.pick(at + side * s)
 		if n == null or n.extra.has("gh") or n.extra.has("tg"):
 			continue
 		var np: ProtoDB.EntityProto = world.protos.entity(n.proto_id)
 		if np == null:
+			continue
+		if nat != null:
+			if bool(nat.call(&"underground_side_load_matches", np.type, n.pos, n.dir, str(n.extra.get("u", "i")), at)):
+				return true
 			continue
 		var f := _vec(n.dir)
 		match np.type:
@@ -233,10 +253,18 @@ static func _fed_from_side(world: WorldMirror, at: Vector2, way: Vector2) -> boo
 ## One tile of Factorio's underground connection at `at` (the tile's centre) for things going `flow`:
 ## the lane's edges as dashes and, for belts, a hollow arrow (cursor_overlay.gd draws it).
 static func tunnel(at: Vector2, flow: Vector2, colour: Color, arrow := true) -> Dictionary:
+	var n: Object = _native()
+	if n != null:
+		var res: Dictionary = n.call(&"underground_tunnel_mark", at, flow, colour, arrow)
+		return res
 	return {"k": "tunnel", "at": at, "dir": flow, "c": colour, "arrow": arrow}
 
 
 ## M2: one tile the build would mine, as Factorio's underground_remove_belts (pipes: underground_remove_pipes)
 ## draws it: red-orange corner brackets round the tile and, for belts, the yellow arrow (cursor_overlay.gd).
 static func removed(at: Vector2, flow: Vector2, arrow := true) -> Dictionary:
+	var n: Object = _native()
+	if n != null:
+		var res: Dictionary = n.call(&"underground_removed_mark", at, flow, REMOVE, REMOVE_ARROW, arrow)
+		return res
 	return {"k": "unbuilt", "at": at, "dir": flow, "c": REMOVE, "ca": REMOVE_ARROW, "arrow": arrow}

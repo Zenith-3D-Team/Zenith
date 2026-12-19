@@ -77,7 +77,7 @@ RECORDS_PER_MESSAGE = 80
 MOVERS_PER_MESSAGE = 200
 MAX_EXTRA_CLIENTS = 7
 # What each client has of its own (MockGame.serving swaps these); the rest is the shared world.
-PER_CLIENT = ("client", "rseq", "outbox", "nack_ring", "subs", "queue", "focus", "player", "guns_sig", "inv_sig", "layout",
+PER_CLIENT = ("client", "rseq", "outbox", "nack_ring", "subs", "queue", "focus", "pip", "player", "guns_sig", "inv_sig", "layout",
               "slots_sig", "craftable_sig", "quickbar", "queue_sent", "queue_empty_tick", "screen", "char_logistics", "char_color", "map_queue", "map_have",
               "map_res", "tags_dirty", "map_si", "alt", "altc", "filters", "clipboard", "remote_view", "live_ir", "work_budget",
               "lod_queue", "lod_res", "lod_si")
@@ -605,7 +605,7 @@ MOCK_PLAYERS = [  # [index, name, connected, r, g, b, character mover unit, surf
 ]
 CHARACTER_RESPAWN_TICKS = 600  # Factorio character respawn_time: 10 s
 ITEM_PROTOS = sorted({"iron-plate", "copper-plate", "iron-gear-wheel", "coal", "iron-ore", "copper-ore", "stone", "wood",
-                      "yumako", "jellynut", "stone-brick", *STARTING_ITEMS, *MACHINE_RECIPES, *BELT_FIELD_ITEMS,
+                      "yumako", "jellynut", "spoilage", "stone-brick", *STARTING_ITEMS, *MACHINE_RECIPES, *BELT_FIELD_ITEMS,
                       *EQUIPMENT, ARMOR, *mock_space.ITEMS, *mock_shots.GUNS, *(a for a, _, _ in mock_shots.GUNS.values()),
                       *mock_shots.CAPSULES})
 
@@ -991,6 +991,7 @@ class MockGame(mock_info.InfoMixin):
         self.batches = {}  # client address -> [datagrams waiting to be joined, bytes] (send_raw)
         self.subs, self.queue, self.kept_queue = {}, [], []
         self.focus = (0.0, 0.0, 48.0)
+        self.pip = None  # focus pa (Q28): (x, y, r) tiles, the second small view's square, or None
         self.live_ir = None  # focus ir: the live inserter radius the client's view wants (None: none sent)
         self.remote_view = False  # focus rv = 1: movers only where radars or the character see
         self.generated = set()
@@ -1816,6 +1817,8 @@ class MockGame(mock_info.InfoMixin):
         nexts = getattr(self, "bs_next", {})
         asked = getattr(self, "bs_bre", set())
         self.bs_bre = set()
+        asked_lv = getattr(self, "bs_bre_lv", {})
+        self.bs_bre_lv = {}
         # First loads, nearest ring first, at most BS_LOAD_PER_UPDATE an update.
         waiting = sorted((ring_of[key], key) for key in lanes if key not in loaded)
         load = {key for _, key in waiting[:self.BS_LOAD_PER_UPDATE]}
@@ -1827,7 +1830,7 @@ class MockGame(mock_info.InfoMixin):
             if key not in loaded and key not in load:
                 del lanes[key]
         step = round(BELT_SPEED * 256)
-        lm, sl, pc, ew = [], [], [], []
+        lm, sl, pc, pf, ew = [], [], [], [], []
         k = self.tick
         for key, items in sorted(lanes.items()):
             items.sort()
@@ -1838,7 +1841,8 @@ class MockGame(mock_info.InfoMixin):
             out = (tx + 0.5, ty + 1.5) in present and ahead not in lanes
             nxt = -1 if out else 0
             new = key not in loaded
-            if new or key in asked or nexts.get(key) != nxt:
+            lv_req = asked_lv.get(key, 5) if key in asked else None
+            if new or (key in asked and lv_req > 3) or nexts.get(key) != nxt:
                 x = fixed(tx + (0.25 if key % 8 == 1 else 0.75))
                 lm += [key, 1, 256, step, x, fixed(ty + 1), x, fixed(ty + 0.5), x, fixed(ty), 0, nxt]
                 sl += [key, k, len(items)]
@@ -1853,12 +1857,25 @@ class MockGame(mock_info.InfoMixin):
                 moved = {old[0] - pos for old, (pos, _, _) in zip(loaded[key], items)}
                 if len(moved) == 1 and min(moved) > 0:
                     ew += [key, k, items[0][1], items[0][0]]
-                elif moved and moved != {0}:
+                elif (moved and moved != {0}) or key in asked:
                     sl += [key, k, len(items)]
                     for pos, uid, item in items:
                         sl += [uid, item, pos, min(4, self.belt_stack(uid))]
-            elif (key + self.bs_count) % self.BS_PC_EVERY == 0:
+            elif (key in asked and lv_req <= 3) or (key + self.bs_count) % self.BS_PC_EVERY == 0:
                 pc += [key, k, len(items), items[0][0] if items else -1, items[-1][0] if items else -1]
+                total = sum(min(4, self.belt_stack(uid)) for _, uid, _ in items)
+                mid_pos = items[1 + ((k + key) % (len(items) - 2))][0] if len(items) >= 3 else -1
+                h = 0
+                if items:
+                    fp_mod, fp_mul = 2147483647, 65599
+                    h = 18652614
+                    for pos, uid, item in items:
+                        st = min(4, self.belt_stack(uid))
+                        for v in (pos, uid, item, st):
+                            h = (h * fp_mul + (v % fp_mod) + 1) % fp_mod
+                    if h == 0:
+                        h = 1
+                pf += [key, k, total, mid_pos, h]
             loaded[key] = tuple((pos, uid) for pos, uid, _ in items)
             nexts[key] = nxt
         dl = sorted(set(loaded) - set(lanes))
@@ -1877,13 +1894,20 @@ class MockGame(mock_info.InfoMixin):
                 sched["gr"] = gr
         parts = [{}]
         size = 0
-        for field, flat_list, width in (("dl", dl, 1), ("lm", lm, 12), ("ew", ew, 4), ("pc", pc, 5)):
+        for field, flat_list, width in (("dl", dl, 1), ("lm", lm, 12), ("ew", ew, 4)):
             for j in range(0, len(flat_list), width):
                 if size and size + width > self.BS_PART_NUMBERS:
                     parts.append({})
                     size = 0
                 parts[-1].setdefault(field, []).extend(flat_list[j:j + width])
                 size += width
+        for j in range(0, len(pc), 5):
+            if size and size + 10 > self.BS_PART_NUMBERS:
+                parts.append({})
+                size = 0
+            parts[-1].setdefault("pc", []).extend(pc[j:j + 5])
+            parts[-1].setdefault("pf", []).extend(pf[j:j + 5])
+            size += 10
         j = 0
         while j < len(sl):
             w = 3 + sl[j + 2] * 4
@@ -2254,8 +2278,8 @@ class MockGame(mock_info.InfoMixin):
                 self.day_offset = self.day_frozen - (0.15 + self.tick / self.day_length)
                 self.day_frozen = None
             lines = [f"The day/night cycle on {self.surface} " + ("is frozen" if on else "runs")]
-        elif what == "speed" and num(1) is not None:
-            self.speed = max(0.05, min(16.0, num(1)))
+        elif what == "speed" and (words[1:2] == ["1/60"] or num(1) is not None):
+            self.speed = 1/60 if words[1] == "1/60" else max(1/60, min(16.0, num(1)))
             lines = [f"Game speed {self.speed:g}x"]
         elif what == "pause":
             self.paused = {"on": True, "off": False}.get(words[1] if len(words) > 1 else "", not self.paused)
@@ -2440,8 +2464,15 @@ class MockGame(mock_info.InfoMixin):
         self.send_parts("fprotos", [[FID[name], name, *color] for name, color in FLUID_PROTOS])
         if self.client and self.client.get("dc"):
             self.send_parts("dprotos", [[DID[name], name] for name in DECORATIVE_PROTOS])
-        self.send_parts("iprotos", [[IID[name], name, PLACE_RESULT[name]] if name in PLACE_RESULT else [IID[name], name]
-                                    for name in ITEM_PROTOS])
+        iprotos = []
+        for name in ITEM_PROTOS:
+            if name in SPOILING:
+                iprotos.append([IID[name], name, PLACE_RESULT.get(name, ""), IID["spoilage"], 0])
+            elif name in PLACE_RESULT:
+                iprotos.append([IID[name], name, PLACE_RESULT[name]])
+            else:
+                iprotos.append([IID[name], name])
+        self.send_parts("iprotos", iprotos)
         self.send_reliable({"t": "ready"})
         # eprops-split: in parts as the bridge sends it (Space Age's came to 84 KB, over a datagram), the
         # sounds' tables on part 1 only; the client joins them (parts_join.gd).
@@ -2625,7 +2656,9 @@ class MockGame(mock_info.InfoMixin):
                                "hp": False,
                                # (sq: carries settled splitter sides on by the rule; the mock has no splitters, kept only)
                                "sq": msg.get("sq") == 1,
-                               "cr": msg.get("cr") == 1}
+                               "cr": msg.get("cr") == 1,
+                               # (ef: edge_flow runs; False here, so the next hello sends the empty one)
+                               "ef": False, "gh": msg.get("gh") == 1}
                 self.lanes, self.bs_lanes, self.bs_next, self.bs_groups = {}, {}, {}, {}
                 self.bs_src = None
                 self.ie_events, self.ie_last_sync, self.ie_prev_p, self.ie_last_hb = [], {}, {}, -100
@@ -2643,6 +2676,7 @@ class MockGame(mock_info.InfoMixin):
                 self.client["ss"] = msg.get("ss") == 1
                 self.client["gs"] = msg.get("gs") == 1
                 self.client["gr"] = msg.get("gr") == 1
+                self.client["gh"] = msg.get("gh") == 1
                 self.client["sp"] = msg.get("sp") == 1  # predicts the drills' puts (bridge's sched_noread)
                 self.client["spm"] = msg.get("spm") == 1  # and the machine chains' (sched_noread + sched_mach)
                 self.client["spl"] = msg.get("spl") == 1  # and the loaders (sched_noread + sched_loader)
@@ -2655,11 +2689,17 @@ class MockGame(mock_info.InfoMixin):
                 self.client["lv"] = msg.get("lv") == 1  # told the counts of chunks it keeps (`kept`)
                 self.client["sxp"] = msg.get("sxp") == 1  # reads packed splitter rows (bs.sx)
                 # (hp: goes by inserters' hands. The mock's inserters put nothing on belts, so a client that newly says
-                # hp gets one empty `hsw`: the message it must take, no swing in it.)
+                # hp gets one empty `hsw`: the message it must take, no swing in it; optional `bs` holds [unit, stack, ...] pairs.)
                 hp = msg.get("hp") == 1
                 if hp and not self.client.get("hp"):
                     self.send_now({"t": "hsw", "k": self.tick, "part": 1, "parts": 1, "l": []})
                 self.client["hp"] = hp
+                # (ef: the runs of the lanes leading out of the square, edge_flow. The mock's belts lead nowhere
+                # unsimulated, so a client that newly says ef gets one empty `ef`: the message it must take, no run in it.)
+                ef = msg.get("ef") == 1
+                if ef and not self.client.get("ef"):
+                    self.send_now({"t": "ef", "k": self.tick, "part": 1, "parts": 1, "l": []})
+                self.client["ef"] = ef
                 self.client["sq"] = msg.get("sq") == 1  # split_quiet (kept only)
                 self.client["cr"] = msg.get("cr") == 1  # cert_reads (kept only)
                 self.client["lod"] = msg.get("lod") in (1, True)
@@ -2747,6 +2787,11 @@ class MockGame(mock_info.InfoMixin):
             vr = msg.get("vr")
             self.focus_vr = max(12, min(int(round(float(vr))), 96)) if isinstance(vr, (int, float)) else None
             self.focus = (msg.get("x", 0) / 256, msg.get("y", 0) / 256, max(8.0, min(float(msg.get("r", 32)), 192.0)))
+            # pa (Q28, optional): the second small view's square (the locomotive window's camera), [x, y, r] with
+            # x, y fixed and r tiles (8..64, as session.lua): its movers go out with the focus's.
+            pa = msg.get("pa")
+            ok = isinstance(pa, list) and len(pa) >= 3 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in pa[:3])
+            self.pip = (pa[0] / 256, pa[1] / 256, max(8, min(int(pa[2]), 64))) if ok else None
             # ir (live inserter radius, optional): kept as session.lua does; the mock's hands ignore it.
             ir = msg.get("ir")
             self.live_ir = ir if isinstance(ir, int) and not isinstance(ir, bool) and 0 <= ir <= 128 else None
@@ -2941,6 +2986,13 @@ class MockGame(mock_info.InfoMixin):
             reply = {"t": "cmdr", "id": int(msg.get("id", 0)), "l": answers.get(name, [])}
             if name == "f3d-debug":
                 reply["l"], reply["dbg"] = self.debug_command(words[1:])
+            elif name == "f3d-bs" and words[1:2] == ["viewer"]:
+                # No simulated lane decisions in the mock. Never present synthetic checks as live.
+                reply["l"] = ["Lane activity requires a Factorio bridge"]
+                reply["ok"] = 0
+            elif name in ("f3d-bs", "f3d-perf") and words[1:3] == ["launch", "reset"]:
+                # The launch-session reset Zenith sends at every join (launch_session.lua): the mock keeps no switches.
+                reply["l"] = [f"[Zenith] /{name} launch reset: 0 put back"]
             elif name == "f3d-cue":
                 # The mock's stand-in for remote.call("zenith", "set_cue", tick): `f3d-cue` (now),
                 # `f3d-cue <tick>`, `f3d-cue off`.
@@ -2975,8 +3027,10 @@ class MockGame(mock_info.InfoMixin):
             # map.lua's pick: the entity under a point of the map (nearest centre; the mock has no
             # selection priorities), or nothing.
             x, y = msg.get("x", 0) / 256, msg.get("y", 0) / 256
-            r = min(3.0, max(0.05, msg.get("r", 0) / 256))
+            r = min(12.0, max(0.05, msg.get("r", 0) / 256))
+            map_only = int(msg.get("map", 0)) == 1
             hits = [e for e in list(self.entities.values()) if e.unit and e.type not in ("entity-ghost", "resource")
+                    and (not map_only or e.type in ("train-stop", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"))
                     and e.box()[0] <= x + r and x - r <= e.box()[2] and e.box()[1] <= y + r and y - r <= e.box()[3]]
             hit = min(hits, key=lambda e: (e.x - x) ** 2 + (e.y - y) ** 2, default=None)
             out = {"t": "pick", "q": int(msg.get("q", 0))}
@@ -3008,10 +3062,19 @@ class MockGame(mock_info.InfoMixin):
                 self.rate_from, self.rate_at = getattr(self, "rate", 0), self.tick
             self.rate = level
         elif t == "bre":
-            # belt_sim.lua's resend: lanes the client has otherwise are read (sent with lm) again.
-            for key in (msg.get("l", []) if isinstance(msg.get("l"), list) else [])[:512]:
-                if isinstance(key, int):
-                    self.bs_bre = getattr(self, "bs_bre", set()) | {key}
+            # belt_sim.lua's resend: lanes the client has otherwise are read (sent with lm) again,
+            # or checked via pc/sl when optional lv <= 3.
+            l = msg.get("l", []) if isinstance(msg.get("l"), list) else []
+            lv = msg.get("lv") if isinstance(msg.get("lv"), list) else []
+            bre_set = getattr(self, "bs_bre", set())
+            bre_lv = getattr(self, "bs_bre_lv", {})
+            for idx, key in enumerate(l[:512]):
+                if isinstance(key, int) and not isinstance(key, bool):
+                    level = lv[idx] if idx < len(lv) and isinstance(lv[idx], int) and not isinstance(lv[idx], bool) and 1 <= lv[idx] <= 5 else 5
+                    bre_set.add(key)
+                    bre_lv[key] = max(bre_lv.get(key, 0), level)
+            self.bs_bre = bre_set
+            self.bs_bre_lv = bre_lv
         elif t == "gre":
             # belt_sim_group_read.lua's ask: groups read whole in the next update (at most 32 a message, once each).
             q = self.__dict__.setdefault("bs_gre", [])
@@ -3047,15 +3110,24 @@ class MockGame(mock_info.InfoMixin):
         elif t == "mtr":
             si = msg.get("si") if isinstance(msg.get("si"), int) else self.surface_index()
             cars = []
+            car_ids = []
+            vehicles = []
             if si == self.surface_index():
                 for m in self.movers:
                     if m["kind"] == "train":
                         x, y, o = self.mover_state(m)
                         colour = 0xEB1200 if m["name"] == "locomotive" else 0x9A9A9A
                         cars += [round(x * 256), round(y * 256), round(o * 1000) % 1000, round(5.8 * 256), round(1.8 * 256), colour]
+                        car_ids.append(EID.get(m["name"], 0))
+                    elif m["name"] in ("car", "tank", "spidertron"):
+                        # map.lua's `v`: cars, tanks and spidertrons (sizes: their collision boxes).
+                        x, y, o = self.mover_state(m)
+                        length, width = {"car": (2.0, 1.4), "tank": (3.0, 1.8), "spidertron": (2.0, 2.0)}[m["name"]]
+                        vehicles += [round(x * 256), round(y * 256), round(o * 1000) % 1000, round(length * 256),
+                                     round(width * 256), EID.get(m["name"], 0)]
             # As map.lua: the surface's radars (the mock's world is the one shown), and on the
             # platform (surface 2 in send_surfaces) everything seen.
-            reply = {"t": "mtr", "si": si, "part": 1, "parts": 1, "l": cars,
+            reply = {"t": "mtr", "si": si, "part": 1, "parts": 1, "l": cars, "lp": car_ids, "v": vehicles,
                      "cov": self.radars() if si == self.surface_index() and self.surface != PLATFORM_SURFACE else []}
             if si == 2:
                 reply["all"] = 1
@@ -3179,7 +3251,7 @@ class MockGame(mock_info.InfoMixin):
             else:
                 self.clip_at = (self.clip_at + (1 if msg.get("s") == -1 else -1)) % len(self.clip_history)
                 self.clipboard = self.clip_history[-1 - self.clip_at]
-                self.send_now({"t": "clip", "l": self.clipboard})
+                self.send_reliable({"t": "clip", "l": self.clipboard})
         elif t == "bonuses":
             self.send_now({"t": "bonus", "l": [["inserter_stack_size_bonus", 1, ["inserter", "fast-inserter"]],
                                                ["mining_drill_productivity_bonus", 0.2, ["electric-mining-drill", "burner-mining-drill"]],
@@ -4522,6 +4594,7 @@ class MockGame(mock_info.InfoMixin):
         m["progress"] += 1
         if m["progress"] >= CRAFT_TICKS:
             m["progress"] = 0
+            m["finished"] = m.get("finished", 0) + 1
             for k, v in needs.items():
                 inp[k] -= v
                 if not inp[k]:
@@ -4694,7 +4767,7 @@ class MockGame(mock_info.InfoMixin):
             if msg.get("cut") == 1:  # the mock doesn't copy ghosts, but cutting still deletes them
                 self.remove_ghosts(x1, y1, x2, y2)
             if not found:
-                self.send_now({"t": "clip", "l": []})
+                self.send_reliable({"t": "clip", "l": []})
                 return self.refuse_any("Nothing to copy there")
             to = int(msg.get("to", 0))
             if msg.get("bp") == 1 and to != 0:
@@ -4726,7 +4799,7 @@ class MockGame(mock_info.InfoMixin):
             self.clipboard = [[EID[e.name], fixed(e.x - mx), fixed(e.y - my), e.dir] for e in found]
             self.clip_history = (self.clip_history + [self.clipboard])[-20:]
             self.clip_at = 0
-            self.send_now({"t": "clip", "l": self.clipboard})
+            self.send_reliable({"t": "clip", "l": self.clipboard})
             if msg.get("cut") == 1:
                 for e in found:
                     e.extra["d"] = 1
@@ -5107,14 +5180,28 @@ class MockGame(mock_info.InfoMixin):
         """The icons of the planners in the main inventory, as the mod's `ic` (inventory.lua)."""
         out = []
         for i, s in enumerate(slots, 1):
-            if not s or s[0] not in PLANNER_ITEMS.values() or i not in self.planner_data:
+            if not s or s[0] not in PLANNER_ITEMS.values():
                 continue
-            record = bp_decode(self.planner_data[i]) or {}
+            if i in self.planner_data:
+                record = bp_decode(self.planner_data[i]) or {}
+            elif s[0] == "upgrade-planner":
+                record = default_planner(s[0])
+            else:
+                continue
             body = next(iter(record.values()), {}) if record else {}
             icons = body.get("icons") or (body.get("settings") or {}).get("icons") or []
             icons = sorted((ic for ic in icons if isinstance(ic, dict) and "signal" in ic), key=lambda ic: ic.get("index", 0))
             if icons:
                 out.append([i, [[ic["signal"].get("type", "item"), ic["signal"]["name"]] for ic in icons]])
+            elif s[0] == "upgrade-planner":
+                # Q3x (inventory.lua upgrade_to_icons): no icons of its own: what it upgrades to, marked 1.
+                targets = []
+                for m in (body.get("settings") or {}).get("mappers") or []:
+                    to = m.get("to") if isinstance(m, dict) else None
+                    if isinstance(to, dict) and to.get("name") and [to.get("type") == "item" and "item" or "entity", to["name"]] not in targets:
+                        targets.append(["item" if to.get("type") == "item" else "entity", to["name"]])
+                if targets:
+                    out.append([i, targets[:4], 1])
         return out
 
     def send_slots(self):
@@ -5630,7 +5717,8 @@ class MockGame(mock_info.InfoMixin):
                 e = self.entities[r["unit"]]
                 msg.update(rp=1, rx=fixed(e.x), ry=fixed(e.y))
             if p["vehicle"] is not None:
-                msg.update(v=p["vehicle"]["unit"], vs=int(round(p["vehicle"]["speed"] * 1000)))
+                vo = int(round((p["vehicle"].get("o", 0.0) % 1.0) * 1000)) % 1000
+                msg.update(v=p["vehicle"]["unit"], vs=int(round(p["vehicle"]["speed"] * 1000)), vo=vo)
             self.ride_fields(msg)
             self.send_now(msg)
         if self.tick % 30 == 0:
@@ -5696,7 +5784,7 @@ class MockGame(mock_info.InfoMixin):
         mv = sum(EQUIPMENT[e[0]][4] for e in g["eq"]) if g["mvon"] else 0.0
         return {"t": "cinfo", "craft": 1000, "mine": 1500, "run": 1000, "speed": int(round(WALK_SPEED * (1 + mv) * 1000)),
                 "eqmv": int(round(mv * 1000)), "reach": int(REACH * 10), "build": 100, "rreach": 27, "pick": 11, "loot": 20, "drop": 100,
-                "invb": 10, "eqinv": 0, "trash": 10, "hp": CHARACTER_HEALTH, "hpb": 0, "robots": 0, "slots": MAIN_SLOTS, "mwf": 1}
+                "invb": 10, "eqinv": 0, "trash": 10, "hp": CHARACTER_HEALTH, "hpb": 0, "robots": 0, "slots": MAIN_SLOTS, "mwf": 1, "cde": 1}
 
     def gear_command(self, t, msg):
         kind = str(msg.get("kind", "char"))
@@ -6092,7 +6180,9 @@ class MockGame(mock_info.InfoMixin):
                 if self.client.get("rb") and m["name"] in ("logistic-robot", "construction-robot"):
                     continue
                 x, y, o = self.mover_state(m)
-                if abs(x - fx) <= fr and abs(y - fy) <= fr and self.view_seen(x, y):
+                pip = self.pip
+                in_pip = pip is not None and abs(x - pip[0]) <= pip[2] and abs(y - pip[1]) <= pip[2]
+                if ((abs(x - fx) <= fr and abs(y - fy) <= fr) or in_pip) and self.view_seen(x, y):
                     rec = [m["unit"], EID[m["name"]], fixed(x), fixed(y)]
                     if m.get("oriented"):
                         rec.append(int(o * 1000 + 0.5))
@@ -6268,6 +6358,13 @@ class MockGame(mock_info.InfoMixin):
                 if ao:
                     msg["ao"] = ao
                 self.send_reliable(msg)
+        if getattr(self, "btrace_demo", False):
+            self.send_now({
+                "t": "btrace", "part": 1, "parts": 1, "lost": 0, "missing": 0,
+                "sp": 1, "totals": {"watch": 0}, "rows": [],
+                "fr_meta": {"dc_total": 0, "dc_reused": 0, "dup_suppressed": 0, "reads_avoided": 0},
+                "sp_bridge": {"checks_avoided": 0, "by_unit": {}},
+            })
 
     def lamp_always_on(self, e):
         """K20: whether a lamp is set to Always on (its window's `ao`, set_lamp)."""
@@ -6420,6 +6517,152 @@ class MockGame(mock_info.InfoMixin):
             out[key].sort(key=lambda r: (-r[3], r[0], r[1]))
         return out
 
+    def fluid_segment_for(self, e):
+        """[fluid_or_empty, amount, capacity, temperature] across the connected fluid network in self.fluids."""
+        if e.type in ("locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"):
+            return None
+        boxes = self.fluids.get(e.unit)
+        if not boxes:
+            if e.type in ("pipe", "pipe-to-ground", "storage-tank", "infinity-pipe"):
+                return ["", 0, 25000 if e.type == "storage-tank" else 100, 15]
+            return None
+        fname, _, _, temp = boxes[0]
+        seen = {e.unit}
+        queue = [e]
+        total_amt = 0
+        total_cap = 0
+        fluid_ents = [o for o in self.entities.values() if o.unit and o.unit in self.fluids
+                      and o.type not in ("locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon")
+                      and self.fluids[o.unit][0][0] == fname]
+        while queue:
+            cur = queue.pop()
+            b = self.fluids[cur.unit][0]
+            total_amt += int(round(b[1]))
+            total_cap += int(round(b[2]))
+            cb = cur.box()
+            for o in fluid_ents:
+                if o.unit in seen:
+                    continue
+                ob = o.box()
+                # Touching orthogonally (overlapping on one axis, touching/overlapping on the other).
+                ox = min(cb[2], ob[2]) - max(cb[0], ob[0])
+                oy = min(cb[3], ob[3]) - max(cb[1], ob[1])
+                if (ox > 0.1 and oy >= -0.25) or (oy > 0.1 and ox >= -0.25):
+                    seen.add(o.unit)
+                    queue.append(o)
+        return [fname, total_amt, total_cap, int(round(temp))]
+
+    _HOVER_STATUS_MAP = {
+        "working": "working", "normal": "working", "charging": "working", "discharging": "working",
+        "full_output": "full", "full_burnt_result_output": "full",
+        "waiting_for_space_in_destination": "full", "fully_charged": "full",
+        "no_power": "power", "not_plugged_in_electric_network": "power",
+        "no_recipe": "idle", "item_ingredient_shortage": "idle", "fluid_ingredient_shortage": "idle",
+        "no_ingredients": "idle", "no_fuel": "idle", "no_minable_resources": "idle",
+        "missing_required_fluid": "idle", "missing_science_packs": "idle",
+        "no_research_in_progress": "idle", "no_input_fluid": "idle", "no_ammo": "idle",
+        "no_modules_to_transmit": "idle", "waiting_for_source_items": "idle", "low_temperature": "idle",
+    }
+
+    def _hover_machine(self, out, e, m):
+        for key in ("last", "hp", "maxhp", "rawq", "pollution", "bn"):
+            if key in m:
+                out[key] = m[key]
+        reason = "no_power" if e is self.unplugged else m.get("status")
+        if not reason and e.unit in self.working:
+            reason = "working" if self.working[e.unit] else "no_ingredients"
+        if reason:
+            out["reason"] = reason
+            status = self._HOVER_STATUS_MAP.get(reason)
+            if status:
+                out["st"] = status
+        if e.type in ("ammo-turret", "electric-turret", "fluid-turret", "artillery-turret"):
+            out["kills"] = int(m.get("kills", 0))
+        if e.type == "inserter":
+            held = next((item for ins, item in self.inserters if ins is e and item), None)
+            if held:
+                out["held"] = [held, 1]
+        if "temp" in m:
+            out["temp"] = [int(round(m["temp"] / 100.0)), int(m.get("tmax", 1000))]
+        elif e.unit in self.heat or e.type == "reactor":
+            out["temp"] = [int(round(self.heat.get(e.unit, 500))), 1000]
+        if e.type in ("generator", "burner-generator", "solar-panel", "fusion-generator"):
+            max_w = 900000 if e.type == "generator" else (60000 if e.type == "solar-panel" else 100000000)
+            out["pw"] = {"out": max_w if out.get("st") == "working" else 0, "max": max_w}
+        elif e.type in ("accumulator", "lightning-attractor"):
+            cap = 5000000 if e.type == "accumulator" else 1000000
+            frac = m.get("pw", 1000) / 1000.0
+            out["pw"] = {"e": int(round(cap * frac)), "b": cap, "out": 0, "max": 300000}
+        if e.type == "mining-drill":
+            speed = 250 if e.name == "burner-mining-drill" else (1000 if e.name == "pumpjack" else 500)
+            out["cs"] = speed
+            drill = m.get("drill")
+            if isinstance(drill, dict) and drill.get("mt"):
+                out["ms"] = int(round(1000 * 1000 / speed))
+                out["pr"] = int(drill.get("mp", 0))
+                out["ps"] = speed
+                out["io"] = {"i": [], "o": [[("fluid" if drill["mt"] == "crude-oil" else "item"), drill["mt"], speed]]}
+        elif e.type == "lab":
+            out["cs"] = 1000
+            out["ms"] = 15000
+            out["pr"] = 400
+            out["ps"] = 10
+            out["io"] = {"i": [["item", "automation-science-pack", 67]], "o": []}
+        elif e.type in ("offshore-pump", "pump"):
+            out["cs"] = 1200000
+            if e.type == "offshore-pump":
+                out["io"] = {"i": [], "o": [["fluid", "water", 1200000]]}
+        boxes = [{"fluid": name, "amount": amount, "capacity": cap, "temperature": temp}
+                 for name, amount, cap, temp in m.get("fb", self.fluids.get(e.unit, [])) if name]
+        if boxes:
+            out["fl"] = boxes
+
+    def _hover_crafter(self, out, e, m):
+        out["finished"] = m.get("finished", 0)
+        for key in ("last", "hp", "maxhp", "rawq", "pollution"):
+            if key in m:
+                out[key] = m[key]
+        reason = "no_power" if e is self.unplugged else m.get("status")
+        if not reason and not m.get("recipe"):
+            reason = "no_recipe"
+        if reason:
+            out["reason"] = reason
+            status = {"working": "working", "full_output": "full", "no_power": "power", "no_recipe": "idle",
+                      "item_ingredient_shortage": "idle", "fluid_ingredient_shortage": "idle",
+                      "no_ingredients": "idle"}.get(reason)
+            if status:
+                out["st"] = status
+        elif e.unit in self.working:
+            out["st"] = "working" if self.working[e.unit] else "idle"
+        if not m.get("recipe"):
+            return
+        # Match run_machine's fixed clock and the screen's recipe details.
+        crafts = TICKS_PER_SECOND / CRAFT_TICKS
+        out["pr"] = int(m.get("progress", 0) * 1000 / CRAFT_TICKS)
+        out["ps"] = round(1000 * crafts)
+        out["ms"] = round(1000 / crafts)
+        recipe = m["recipe"]
+        details = mock_machines.recipe_details(recipe, MACHINE_RECIPES)
+        if e.type == "furnace" and recipe in SMELTING.values():
+            ore = next(k for k, v in SMELTING.items() if v == recipe)
+            details = {"i": [["item", ore, 1]], "o": [["item", recipe, 1]], "e": 3.2}
+        if details:
+            out["cs"] = round(1000 * details["e"] * crafts)
+            out["io"] = {k: [[kind, name, round(n * crafts * 1000)] for kind, name, n in details[k]]
+                         for k in ("i", "o")}
+        boxes = []
+        for name, amount, cap, temp in m.get("fb", self.fluids.get(e.unit, [])):
+            if not name:
+                continue
+            box = {"fluid": name, "amount": amount, "capacity": cap, "temperature": temp}
+            roles = [role for key, role in (("i", "input"), ("o", "output"))
+                     if any(t == "fluid" and n == name for t, n, _ in out.get("io", {}).get(key, []))]
+            if len(roles) == 1:
+                box["role"] = roles[0]
+            boxes.append(box)
+        if boxes:
+            out["fl"] = boxes
+
     def hover_info(self, msg):
         """modules.lua's hover: a beacon's or a machine's effects, modules and the beacons between them."""
         out = {"t": "hinfo", "q": int(msg.get("q", 0)), "u": int(msg.get("u", 0))}
@@ -6431,13 +6674,16 @@ class MockGame(mock_info.InfoMixin):
             if ore is not None:
                 out["ra"] = int(ore.extra.get("a", 0))
             return out
-        if e.type in ("pipe", "pipe-to-ground", "storage-tank"):
+        if e.type in ("pipe", "pipe-to-ground", "storage-tank", "infinity-pipe"):
             # L11: its pipeline's extent and Factorio's limit (the mock's are short, but for N9's line).
             if e in getattr(self, "overextended", ()):
                 out["pl"] = [340, 320]
                 out["ox"] = 1
             else:
                 out["pl"] = [3, 320]
+            fseg = self.fluid_segment_for(e)
+            if fseg is not None:
+                out["fseg"] = fseg
             return out
         # H20: what draws electricity, as modules.lua's electricity(): the buffer (two ticks' worth here),
         # Max. consumption with the drain (a thirtieth of the use, Factorio's usual) and Min. consumption.
@@ -6452,6 +6698,20 @@ class MockGame(mock_info.InfoMixin):
             out["rn"] = [v for o in self.entities.values() if o is not e and o.type == "roboport"
                          and abs(o.x - e.x) <= 2 * LOGISTIC_REACH and abs(o.y - e.y) <= 2 * LOGISTIC_REACH
                          for v in (int(o.x * 256), int(o.y * 256))]
+        elif e.type in ("container", "logistic-container", "linked-container", "infinity-container"):
+            m_inv = self.machine(e) or {}
+            chest = m_inv.get("inv", {}).get("chest", {})
+            used = sum(1 for v in chest.values() if v > 0)
+            total = 48 if "steel" in e.name else (32 if "iron" in e.name else 16)
+            out["slots"] = [min(used, total), total, total]
+        elif e.type == "train-stop":
+            out["ts"] = {"c": 0, "lim": -1, "pri": 50}
+        elif e.type == "electric-pole":
+            out["en"] = {"sat": 1000, "dem": 0, "prod": 0, "cap": 0, "ae": 0, "ac": 0}
+        elif e.type == "radar":
+            out["rad"] = {"nr": 3, "sr": 14}
+        elif e.type in ("loader", "loader-1x1"):
+            out["lt"] = "o"
         # I2: what is inside, by role, as modules.lua's hover_inventories (modules are `m`); I26: a
         # crafter's progress and how much of a craft a second makes, so the panel's bar runs on.
         m = self.machine(e) if SCREEN_KINDS.get(e.type, "other") != "other" or e.unit in self.machines else None
@@ -6461,16 +6721,12 @@ class MockGame(mock_info.InfoMixin):
             inv = [rec for rec in inv if rec[1]]
             if inv:
                 out["inv"] = inv
-            if e.type in ("assembling-machine", "furnace") and m.get("recipe"):
-                out["pr"] = int(m.get("progress", 0) * 1000 / CRAFT_TICKS)
-                out["ps"] = 1000 * TICKS_PER_SECOND // CRAFT_TICKS
-                # J15: what it takes and makes a second (modules.lua's rates): a craft every CRAFT_TICKS.
-                crafts = TICKS_PER_SECOND / CRAFT_TICKS
-                smelted = {v: k for k, v in SMELTING.items()}
-                ins, out_item = MACHINE_RECIPES.get(m["recipe"], ({smelted[m["recipe"]]: 1} if m["recipe"] in smelted else {},
-                                                                  (m["recipe"], 1)))
-                out["io"] = {"i": [["item", k, round(n * crafts * 1000)] for k, n in ins.items()],
-                             "o": [["item", out_item[0], round(out_item[1] * crafts * 1000)]]}
+            if e.type in ("assembling-machine", "furnace", "rocket-silo"):
+                self._hover_crafter(out, e, m)
+            else:
+                self._hover_machine(out, e, m)
+        else:
+            self._hover_machine(out, e, {})
         near = lambda types: [o for o in self.entities.values() if o is not e and o.type in types
                               and abs(o.x - e.x) <= 5.5 and abs(o.y - e.y) <= 5.5]
         if e.type == "beacon":
@@ -6486,6 +6742,9 @@ class MockGame(mock_info.InfoMixin):
                 out["eff"] = {k: v * 3 // 2 * len(beacons) for k, v in self.BEACON_EFFECT.items()}
         elif e.type == "fluid-wagon" and isinstance(e.extra.get("fl"), list) and e.extra["fl"]:
             out["fl"] = e.extra["fl"]
+        fseg = self.fluid_segment_for(e)
+        if fseg is not None:
+            out["fseg"] = fseg
         # QOL E4 (modules.lua request_info): a machine's modules asked for and not in yet (`mrq`) are its
         # pending deliveries; a ghost in a roboport's construction area has a robot bringing its item.
         if m is not None and isinstance(m.get("mrq"), list):
@@ -6526,14 +6785,7 @@ class MockGame(mock_info.InfoMixin):
                                                 [2, "platform-1", "", self.platform["n"], self.platform["i"]],
                                                 [3, "f3d-lab", "", "", 0]]})
 
-    def chart(self, cx, cy, res):
-        si = self.map_si or self.surface_index()
-        if si != self.surface_index():
-            return self.chart_elsewhere(si, cx, cy, res)
-        if (cx, cy) not in self.charted:
-            self.send_now({"t": "chart", "cx": cx, "cy": cy, "n": 0, "si": si})
-            return
-        self.generate_chunk(cx, cy)
+    def _chart_pixels(self, cx, cy, res):
         n = CHUNK // res
         x0, y0 = cx * CHUNK, cy * CHUNK
         pal, index = [], {}
@@ -6561,13 +6813,50 @@ class MockGame(mock_info.InfoMixin):
                 for i in range(max(0, math.floor((bx1 - x0) / res)), min(n - 1, math.floor((bx2 - x0 - 0.001) / res)) + 1):
                     if layer >= layers[j * n + i]:
                         px[j * n + i], layers[j * n + i] = colour_index(c), layer
-        # The picture's stamp (map.lua's is the chunk's change and entity counts; here its pixels'), and
-        # `same` when the client holds it already.
-        st = (zlib.crc32(json.dumps([pal, px]).encode()) & 0x7fffffff) * 8 + MAP_RESOLUTIONS.index(res)
+        return n, pal, px
+
+    def map_resources(self, cx, cy):
+        cells = {}
+        for key in self.by_chunk.get((cx, cy), ()):
+            e = self.entities.get(key)
+            if e is None or e.type != "resource":
+                continue
+            if not (cx * CHUNK <= e.x < (cx + 1) * CHUNK and cy * CHUNK <= e.y < (cy + 1) * CHUNK):
+                continue
+            cx8, cy8 = math.floor(e.x / 8), math.floor(e.y / 8)
+            k = (e.name, cx8, cy8)
+            if k not in cells:
+                cells[k] = [e.name, cx8, cy8, 0, 0, 3, 0.0, 0.0]
+            row = cells[k]
+            row[3] += int(e.extra.get("a", 0))
+            row[4] += 1
+            row[6] += e.x
+            row[7] += e.y
+        out = []
+        for k in sorted(cells):
+            r = cells[k]
+            out.append([r[0], r[1], r[2], r[3], r[4], r[5], fixed(r[6] / r[4]), fixed(r[7] / r[4])])
+        return out
+
+    def chart(self, cx, cy, res):
+        si = self.map_si or self.surface_index()
+        if si != self.surface_index():
+            return self.chart_elsewhere(si, cx, cy, res)
+        if (cx, cy) not in self.charted:
+            self.send_now({"t": "chart", "cx": cx, "cy": cy, "n": 0, "si": si})
+            return
+        self.generate_chunk(cx, cy)
+        n, pal, px = self._chart_pixels(cx, cy, res)
+        # Canonical zoom-independent stamp at res=2 so zooming out keeps sharper cached tiles.
+        _, spal, spx = (n, pal, px) if res == 2 else self._chart_pixels(cx, cy, 2)
+        st = zlib.crc32(json.dumps([spal, spx]).encode()) & 0x7fffffff
         if getattr(self, "map_have", {}).get((cx, cy)) == st:
             msg = {"t": "chart", "cx": cx, "cy": cy, "si": si, "same": st}
         else:
             msg = {"t": "chart", "cx": cx, "cy": cy, "n": n, "pal": pal, "px": px, "si": si, "st": st}
+            rc = self.map_resources(cx, cy)
+            if rc:
+                msg["rc"] = rc
         # Pollution round the start (the furnaces), fading with distance, as map.lua's pol.
         pol = int(4000 / (1 + cx * cx + cy * cy))
         if pol > 0 and si == self.surface_index():
@@ -7191,7 +7480,8 @@ class MockGame(mock_info.InfoMixin):
             near = near or (abs(e.x - fx) <= fr and abs(e.y - fy) <= fr)
         info = self.train_info()
         speed = int(TRAIN_SPEED * 1000)
-        self.send_now({"t": "tr", "l": [[tr["id"], info["state"], info["manual"], speed, 0, info["dest"], list(TRAIN_UNITS)]] if near else []})
+        cols = [0xEB1200, -1, -1][:len(TRAIN_UNITS)]
+        self.send_now({"t": "tr", "l": [[tr["id"], info["state"], info["manual"], speed, 0, info["dest"], list(TRAIN_UNITS), cols]] if near else []})
 
     def train_command(self, t, msg):
         sc = self.screen

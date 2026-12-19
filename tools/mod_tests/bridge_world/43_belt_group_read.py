@@ -271,3 +271,46 @@ send({"t": "bye"})
 tick(2)
 g.storage.f3d_bs = None
 take()
+
+# HRUN instant lossless decompression on `gre`: active HRUN drops to state=0 and emits atomic `gr` with genuine UIDs.
+fresh_world()
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 64})
+gr_opt("grp on")
+gr_opt("grp_sum on")
+gr_opt("grp_read on")
+gr_opt("hrun_compress on")
+hr_h = {"t": "hello", "v": 1, "sid": "hr-gre", "w": 0, "z": 1, "bl": 1, "bs": 1, "lg": 1, "gs": 1, "gr": 1, "gh": 1}
+send(hr_h)
+tick(2)
+take()
+hr_h = {**hr_h, "w": 1}
+send(hr_h)
+send({"t": "focus", "x": fixed(GX), "y": fixed(GY), "r": 64})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+hr_chain = [spawn("transport-belt", GX + k, GY, force="player", direction=4) for k in range(4)]
+for a, b in zip(hr_chain, hr_chain[1:]):
+    F.link_belts(a, b)
+for k, ent in enumerate(hr_chain):
+    for j in range(4):
+        F.put_on_belt(ent, 1, "iron-plate", 0.125 + 0.25 * j, 43900 + k * 4 + j)
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+tick(30)
+take()
+hr_gid = int(lua.eval("function() return next(storage.f3d.bs.grp and storage.f3d.bs.grp.hr or {}) or 0 end")())
+check(hr_gid > 0 and int(lua.eval("function(a1) return storage.f3d.bs.grp.hr[a1].state end")(hr_gid)) > 0,
+      f"43_belt_group_read HRUN promoted group {hr_gid}")
+send({"t": "gre", "l": [hr_gid]})
+tick(6)
+gre_msgs = of_type(take(), "bs")
+gr_recs = [m["gr"] for m in gre_msgs if m.get("gr")]
+gh_off = [m["gh"] for m in gre_msgs if m.get("gh")]
+hr_st_after = int(lua.eval("function(a1) return storage.f3d.bs.grp.hr[a1] and storage.f3d.bs.grp.hr[a1].state or -1 end")(hr_gid))
+check(hr_st_after == 0 and len(gr_recs) >= 1 and any(r[i + 2] // 8 == 0 for r in gh_off for i in range(0, len(r), 8)),
+      f"HRUN gre triggers instant decompression: state={hr_st_after}, gr_msgs={len(gr_recs)}, gh_off={gh_off}")
+for name in ("hrun_compress", "grp_read", "grp_sum", "grp"):
+    gr_opt(name + " default")
+send({"t": "bye"})
+tick(2)
+g.storage.f3d_bs = None
+take()

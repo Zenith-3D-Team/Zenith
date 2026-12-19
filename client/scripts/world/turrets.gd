@@ -31,10 +31,15 @@ const VehicleAnim := preload("res://scripts/world/vehicle_anim.gd")
 const CombatLights := preload("res://scripts/fx/combat_lights.gd")
 const FlameSound := preload("res://scripts/fx/flame_sound.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 ## `--flame-streams=old`: the stream drawn here (no `pj` from the mod) arcs as low as before.
 static var flame_streams_old := Switches.has("--flame-streams=old")
 ## `--turret-ammo-guard=off`: queue ammo-delta shots even when a folded turret has no target.
 static var ammo_fire_guard := not (Switches.has("--turret-ammo-guard=off"))
+## `--turret-light-pool=off`: allocate unbounded OmniLight3Ds per firing turret instead of pooling 6 nearest.
+static var light_pool_default := Switches.on("--turret-light-pool")
+var light_pool := light_pool_default
+const LIGHT_POOL_MAX := 6
 
 ## A target counts as current this long after a report names it (reports come every 6 ticks).
 const TARGET_HOLD := 0.4
@@ -145,24 +150,170 @@ const HILL_REREAD := 0.25
 
 
 class TurretState:
+	var _nat: RefCounted
 	var unit := 0
 	var name := ""
-	var cfg: Dictionary = {}
-	var vehicle := false
-	var yaw := 0.0  # turns, as Factorio's orientation (absolute; a vehicle's relative to its body)
-	var goal := 0.0
-	var seen := false
-	var gun := 1
-	var fold := 0.0  # 0 folded, 1 prepared
-	var target := Vector3.ZERO
-	var target_seen := -1000.0
-	var shots: Array[float] = []  # clock times of shots still to draw
-	var next_shot := 0.0  # the weapon's cooldown
-	var since_shot := 100.0
-	var launcher := 0
-	var muzzle := Vector3.ZERO  # world position, updated with the head
-	var at := Vector2.INF  # a chunk turret's centre on the ground plane (its model's origin), once drawn
-	var forward := Vector3.FORWARD
+	var cfg: Dictionary = {}:
+		set(v):
+			cfg = v
+			if _nat != null and unit != 0 and not cfg.is_empty():
+				var pname := name
+				if pname == "":
+					for k: String in TURRETS:
+						if TURRETS[k] == cfg:
+							pname = k
+							break
+				if pname != "":
+					_nat.turret_set_proto(unit, pname, bool(cfg.get("vehicle", false)))
+				else:
+					var pose: Dictionary = cfg.get("pose", {})
+					var rec: Array = cfg.get("recoil", [0.0, 0.1])
+					var cname := "__custom_%d" % unit
+					_nat.turret_register_cfg(cname, float(cfg.get("rot", 0.015)),
+						float(cfg.get("prep", 0.08)), float(cfg.get("fold", 0.08)),
+						float(cfg.get("cooldown", 6.0)), bool(cfg.get("omni", false)),
+						bool(cfg.get("relative", false)), bool(cfg.get("vehicle", false)),
+						bool(cfg.get("torso", false)), str(cfg.get("kind", "")) == "artillery",
+						float(pose.get("drop", 0.0)), float(pose.get("back", 0.0)),
+						float(pose.get("squeeze", 1.0)), float(pose.get("pitch", 0.0)),
+						float(rec[0]), float(rec[1]))
+					_nat.turret_set_proto(unit, cname, bool(cfg.get("vehicle", false)))
+	var vehicle := false:
+		get:
+			if _nat != null and unit != 0:
+				return bool(_nat.turret_get_snapshot(unit).get("vehicle", vehicle))
+			return vehicle
+		set(v):
+			vehicle = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 11, 1.0 if v else 0.0)
+	var yaw := 0.0:  # turns, as Factorio's orientation (absolute; a vehicle's relative to its body)
+		get:
+			if _nat != null and unit != 0:
+				return float(_nat.turret_get_snapshot(unit).get("yaw", yaw))
+			return yaw
+		set(v):
+			yaw = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 0, v)
+	var goal := 0.0:
+		get:
+			if _nat != null and unit != 0:
+				return float(_nat.turret_get_snapshot(unit).get("goal", goal))
+			return goal
+		set(v):
+			goal = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 1, v)
+	var seen := false:
+		get:
+			if _nat != null and unit != 0:
+				return bool(_nat.turret_get_snapshot(unit).get("seen", seen))
+			return seen
+		set(v):
+			seen = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 2, 1.0 if v else 0.0)
+	var gun := 1:
+		get:
+			if _nat != null and unit != 0:
+				return int(_nat.turret_get_snapshot(unit).get("gun", gun))
+			return gun
+		set(v):
+			gun = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 3, float(v))
+	var fold := 0.0:  # 0 folded, 1 prepared
+		get:
+			if _nat != null and unit != 0:
+				return float(_nat.turret_get_snapshot(unit).get("fold", fold))
+			return fold
+		set(v):
+			fold = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 4, v)
+	var target := Vector3.ZERO:
+		get:
+			if _nat != null and unit != 0:
+				return _nat.turret_get_snapshot(unit).get("target", target)
+			return target
+		set(v):
+			target = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_vec3(unit, 0, v)
+	var target_seen := -1000.0:
+		get:
+			if _nat != null and unit != 0:
+				return float(_nat.turret_get_snapshot(unit).get("target_seen", target_seen))
+			return target_seen
+		set(v):
+			target_seen = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 5, v)
+	var shots: Array[float]:
+		get:
+			var out: Array[float] = []
+			if _nat != null and unit != 0:
+				for s in _nat.turret_get_shots(unit):
+					out.append(float(s))
+			return out
+		set(v):
+			if _nat != null and unit != 0:
+				_nat.turret_set_shots(unit, PackedFloat64Array(v))
+	var next_shot := 0.0:  # the weapon's cooldown
+		get:
+			if _nat != null and unit != 0:
+				return float(_nat.turret_get_snapshot(unit).get("next_shot", next_shot))
+			return next_shot
+		set(v):
+			next_shot = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 6, v)
+	var since_shot := 100.0:
+		get:
+			if _nat != null and unit != 0:
+				return float(_nat.turret_get_snapshot(unit).get("since_shot", since_shot))
+			return since_shot
+		set(v):
+			since_shot = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 7, v)
+	var launcher := 0:
+		get:
+			if _nat != null and unit != 0:
+				return int(_nat.turret_get_snapshot(unit).get("launcher", launcher))
+			return launcher
+		set(v):
+			launcher = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 8, float(v))
+	var muzzle := Vector3.ZERO:  # world position, updated with the head
+		get:
+			if _nat != null and unit != 0:
+				return _nat.turret_get_snapshot(unit).get("muzzle", muzzle)
+			return muzzle
+		set(v):
+			muzzle = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_vec3(unit, 1, v)
+	var at := Vector2.INF:  # a chunk turret's centre on the ground plane (its model's origin), once drawn
+		get:
+			if _nat != null and unit != 0:
+				return _nat.turret_get_snapshot(unit).get("at", at)
+			return at
+		set(v):
+			at = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_vec3(unit, 3, Vector3(v.x, 0.0, v.y))
+	var forward := Vector3.FORWARD:
+		get:
+			if _nat != null and unit != 0:
+				return _nat.turret_get_snapshot(unit).get("forward", forward)
+			return forward
+		set(v):
+			forward = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_vec3(unit, 2, v)
 	var beam_kind := ""
 	var beam_left := 0.0
 	var flame_left := 0.0
@@ -170,7 +321,13 @@ class TurretState:
 	var flame_sound := 0.0
 	var light: OmniLight3D
 	var light_energy := 0.0
+	var light_color := Color.WHITE
+	var light_range := FLASH_RANGE
 	var flame_light: OmniLight3D  # over where the stream lands
+	var flame_pos := Vector3.ZERO
+	var flame_energy := 0.0
+	var flame_range := FLAME_LANDING_RANGE
+	var flame_active := false
 	var beam: MeshInstance3D
 	var beam_age := 0.0
 	var ground := 0.0  # the hills' height under the muzzle, read at ground_at in GroundHeight.version() ground_v
@@ -179,8 +336,24 @@ class TurretState:
 	var target_ground := 0.0  # and under the target (or where a flame lands)
 	var target_at := Vector2.INF
 	var target_v := -1
-	var fired := 0  # shots drawn (for the UI test)
-	var heard := 0.0  # _clock at its last `ts`
+	var fired := 0:  # shots drawn (for the UI test)
+		get:
+			if _nat != null and unit != 0:
+				return int(_nat.turret_get_snapshot(unit).get("fired", fired))
+			return fired
+		set(v):
+			fired = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 10, float(v))
+	var heard := 0.0:  # _clock at its last `ts`
+		get:
+			if _nat != null and unit != 0:
+				return float(_nat.turret_get_snapshot(unit).get("heard", heard))
+			return heard
+		set(v):
+			heard = v
+			if _nat != null and unit != 0:
+				_nat.turret_set_scalar(unit, 9, v)
 
 
 ## movers.gd (vehicles), fx.gd (its sprites and sounds), world.gd (its entities); set by main.gd.
@@ -194,9 +367,18 @@ const FORGET_AFTER := 10.0
 var _forget_timer := 0.0
 
 var _states := {}  # unit -> TurretState
+var _fx_units := {}  # unit -> true (turrets with active light, beam, or flame)
 var _clock := 0.0
 var _muzzles := {}  # model -> muzzle point in model space
+var _muzzles_by_model := {}  # part key -> muzzle point in model space (by prototype)
 var _beam_materials := {}  # kind -> ShaderMaterial (null when the sheet is missing)
+var _flash_pool: Array[OmniLight3D] = []
+var _flash_free: Array[OmniLight3D] = []
+var _flame_pool: Array[OmniLight3D] = []
+var _flame_free: Array[OmniLight3D] = []
+var _pool_cands: Array = []
+static var _pool_cmp := func(a: Array, b: Array) -> bool: return float(a[0]) < float(b[0])
+var _nat: RefCounted = null
 ## True once a `pj` message has come: the game's beam and stream entities are drawn from it.
 var game_beams := false
 ## How far the railgun's beam runs (the Model packs window's preview keeps it in its picture).
@@ -206,11 +388,36 @@ var railgun_length := RAILGUN_LENGTH
 static var laser_origin_old := Switches.has("--laser-origin=old")
 
 
+func _init() -> void:
+	_ensure_native()
+
+
+func _ensure_native() -> RefCounted:
+	if _nat == null and NativeLibrary.ensure() and ClassDB.class_exists(&"AnimNative"):
+		_nat = ClassDB.instantiate(&"AnimNative")
+		for k: String in TURRETS:
+			var cfg: Dictionary = TURRETS[k]
+			var pose: Dictionary = cfg.get("pose", {})
+			var rec: Array = cfg.get("recoil", [0.0, 0.1])
+			_nat.turret_register_cfg(k, float(cfg.get("rot", 0.015)),
+				float(cfg.get("prep", 0.08)), float(cfg.get("fold", 0.08)),
+				float(cfg.get("cooldown", 6.0)), bool(cfg.get("omni", false)),
+				bool(cfg.get("relative", false)), bool(cfg.get("vehicle", false)),
+				bool(cfg.get("torso", false)), str(cfg.get("kind", "")) == "artillery",
+				float(pose.get("drop", 0.0)), float(pose.get("back", 0.0)),
+				float(pose.get("squeeze", 1.0)), float(pose.get("pitch", 0.0)),
+				float(rec[0]), float(rec[1]))
+	return _nat
+
+
 ## A new game, or (`keep_beams`) another surface of the same one, whose bridge still sends `pj`.
 func reset(keep_beams := false) -> void:
 	for st: TurretState in _states.values():
 		_free_nodes(st)
 	_states.clear()
+	_fx_units.clear()
+	if _ensure_native() != null:
+		_nat.turret_clear()
 	CombatLights.clear_shadow_source(get_instance_id())
 	if not keep_beams:
 		game_beams = false
@@ -221,11 +428,27 @@ func _exit_tree() -> void:
 
 
 func count() -> int:
-	return _states.size()
+	return _ensure_native().turret_count()
 
 
 func state_of(unit: int) -> TurretState:
-	return _states.get(unit)
+	var st: TurretState = _states.get(unit)
+	if st != null:
+		_sync_cfg_from_native(st)
+		return st
+	if _ensure_native().turret_has(unit):
+		return _state(unit)
+	return null
+
+
+func _sync_cfg_from_native(st: TurretState) -> void:
+	if not st.cfg.is_empty() or _nat == null:
+		return
+	var snap: Dictionary = _nat.turret_get_snapshot(st.unit)
+	var pname := str(snap.get("name", ""))
+	if pname != "" and TURRETS.has(pname):
+		st.name = pname
+		st.cfg = TURRETS[pname]
 
 
 ## {t: "ts", l: [[unit, orientation (1/1000 turn), shots, gun, target x?, target y?], ...]}
@@ -233,33 +456,8 @@ func handle_states(msg: Dictionary) -> void:
 	var list = msg.get("l")
 	if not (list is Array):
 		return
-	for rec in list:
-		if not (rec is Array) or rec.size() < 4:
-			continue
-		var st := _state(int(rec[0]))
-		st.heard = _clock
-		st.goal = int(rec[1]) / 1000.0
-		if not st.seen:
-			st.yaw = st.goal
-			st.seen = true
-		st.gun = maxi(1, int(rec[3]))
-		var has_target: bool = rec.size() >= 6
-		if has_target:
-			st.target = Vector3(int(rec[4]) / 256.0, 0.45, int(rec[5]) / 256.0)
-			st.target_seen = _clock
-		var raw_shots := int(rec[2])
-		if ammo_fire_guard and raw_shots > 0 and not has_target:
-			var target_recent := _clock - st.target_seen <= TARGET_HOLD + FOLD_DELAY
-			var is_vehicle := st.vehicle or int(rec[3]) > 0
-			# Artillery never names a target (no shooting_target in 2.1.x) and doesn't fold: the
-			# mod only counts its shots with its shell in flight (turrets.lua projectile_near).
-			var never_targets := str(st.cfg.get("kind", "")) == "artillery"
-			if not target_recent and not never_targets and (not is_vehicle or raw_shots > 4):
-				raw_shots = 0
-		var n := mini(raw_shots, MAX_QUEUED)
-		for i in n:
-			if st.shots.size() < MAX_QUEUED:
-				st.shots.append(_clock + REPORT_SECONDS * i / maxf(1.0, n))
+	_ensure_native().turret_handle_states(list, _clock, ammo_fire_guard,
+		TARGET_HOLD, FOLD_DELAY, REPORT_SECONDS, MAX_QUEUED)
 
 
 ## Any {t: "pj"} (projectiles, streams and beams in flight): the game's beams and streams are
@@ -270,59 +468,134 @@ func handle_projectiles(_msg: Dictionary) -> void:
 
 ## {t: "tf", u, x, y}: a turret's hit, where it landed (the target's centre).
 func handle_fire(msg: Dictionary) -> void:
-	var st: TurretState = _states.get(int(msg.get("u", 0)))
-	if st == null:
+	var u := int(msg.get("u", 0))
+	if not _ensure_native().turret_has(u):
 		return
-	st.target = Vector3(int(msg.get("x", 0)) / 256.0, 0.45, int(msg.get("y", 0)) / 256.0)
-	st.target_seen = _clock
+	var target := Vector3(int(msg.get("x", 0)) / 256.0, 0.45, int(msg.get("y", 0)) / 256.0)
+	_nat.turret_handle_fire(u, target, _clock)
+
+
+func _muzzle_for_part(part: ModelLibrary.AnimPart, kind: String) -> Vector3:
+	if part.bake.has("action_anchor"):
+		return part.bake["action_anchor"]
+	var key := part.source + ":" + part.model + ":" + part.kind + ":" + kind
+	if _muzzles_by_model.has(key):
+		return _muzzles_by_model[key]
+	var aabb := part.mesh.get_aabb() if part.mesh != null else AABB()
+	var point := aabb.get_center()
+	if kind == "tesla":
+		point = Vector3(aabb.get_center().x, aabb.end.y - 0.1, aabb.get_center().z)
+	elif part.mesh != null:
+		var faces := _faces(part.mesh)
+		var ahead := head_front(part)
+		if kind == "laser" and not laser_origin_old:
+			point = emitter_point(faces, aabb, ahead)
+		elif not faces.is_empty():
+			var front := -INF
+			for v in faces:
+				front = maxf(front, v.dot(ahead))
+			var sum := Vector3.ZERO
+			var n := 0
+			for v in faces:
+				if v.dot(ahead) >= front - 0.03:
+					sum += v
+					n += 1
+			if n > 0:
+				point = sum / n
+	_muzzles_by_model[key] = point
+	return point
+
+
+func _dispatch_events(unit: int, ev: int) -> void:
+	if ev == 0:
+		return
+	var st := _state(unit)
+	if (ev & 1) != 0:
+		_sound(st, "up")
+	if (ev & 2) != 0:
+		_sound(st, "down")
+	if (ev & 4) != 0:
+		_fire_due(st)
+
+
+## Batch step and MultiMesh transform packing for an entire chunk turret group (called by anim.gd).
+func step_group(group, delta: float) -> void:
+	var nat := _ensure_native()
+	var part: ModelLibrary.AnimPart = group.part
+	var size := part.mesh.get_aabb().size if part.mesh != null else Vector3.ONE
+	var cfg0: Dictionary = TURRETS.get(part.model, TURRETS["gun-turret"])
+	var kind := str(cfg0.get("kind", ""))
+	var muzzle_local := _muzzle_for_part(part, kind)
+	var mm_rid: MultiMesh = group.mm
+	var clip: Vector3 = part.bake.get("action_clip", Vector3.ZERO)
+	if clip != Vector3.ZERO and group.clip_colors.size() != group.units.size():
+		group.clip_colors.assign(Array(group.customs))
+	var events: PackedInt64Array = nat.turrets_step_group(group.units, group.bases, group.drawn,
+		mm_rid, part.model, part.pivot, part.pivot.affine_inverse(), size,
+		head_front(part) == Vector3.LEFT, muzzle_local, delta, _clock, clip, group.clip_colors)
+	var i := 0
+	while i + 1 < events.size():
+		_dispatch_events(int(events[i]), int(events[i + 1]))
+		i += 2
 
 
 ## A chunk turret's head: its transform in the model (anim.gd draws it at base * this), with the
 ## turret's state advanced by `delta`. `unit` 0 (no unit number) is drawn folded, facing north.
 func head_transform(unit: int, part: ModelLibrary.AnimPart, base: Transform3D, delta: float) -> Transform3D:
-	var st: TurretState = _states.get(unit) if unit > 0 else null
-	if st == null:
-		var cfg0: Dictionary = TURRETS.get(part.model, {})
-		return _pose(part, 0.0, 1.0 if float(cfg0.get("prep", 1.0)) == 0.0 else 0.0, cfg0, 100.0)
-	var base_turns := -base.basis.get_euler().y / TAU
-	if st.cfg.is_empty():
-		st.name = part.model
-		st.cfg = TURRETS.get(part.model, TURRETS["gun-turret"])
-		st.vehicle = bool(st.cfg.get("vehicle", false))
-		if float(st.cfg["prep"]) == 0.0:
-			st.fold = 1.0
-		if bool(st.cfg.get("omni", false)) and _clock - st.target_seen >= TARGET_HOLD and st.shots.is_empty() and absf(wrapf(st.goal, -0.5, 0.5)) < 0.002:
-			st.yaw = wrapf(base_turns, 0.0, 1.0)
-	_advance(st, delta, base_turns)
-	var relative := bool(st.cfg.get("relative", false))
-	var local_yaw := -st.yaw * TAU if relative else -(st.yaw - base_turns) * TAU
-	var xf := _pose(part, local_yaw, st.fold, st.cfg, st.since_shot)
-	var world := base * xf
-	st.at = Vector2(base.origin.x, base.origin.z)
-	st.muzzle = world * _muzzle_point(part, st)
-	st.forward = (world.basis * head_front(part)).normalized()
-	_fire_due(st)
-	return xf
+	var nat := _ensure_native()
+	var size := part.mesh.get_aabb().size if part.mesh != null else Vector3.ONE
+	var cfg0: Dictionary = TURRETS.get(part.model, TURRETS["gun-turret"])
+	var kind := str(cfg0.get("kind", ""))
+	var muzzle_local := _muzzle_for_part(part, kind)
+	var res: Array = nat.turret_step_one(unit, part.model, base, part.pivot, part.pivot.affine_inverse(),
+		size, head_front(part) == Vector3.LEFT, muzzle_local, delta, _clock)
+	var ev := int(res[1])
+	if ev != 0:
+		_dispatch_events(unit, ev)
+	return res[0] as Transform3D
 
 
 func _process(delta: float) -> void:
 	_clock += delta
+	var nat := _ensure_native()
 	if movers != null:
-		for st: TurretState in _states.values():
-			if st.cfg.is_empty() and movers.call("node_of", st.unit) != null:
-				var name: String = movers.call("proto_name_of", st.unit)
-				if TURRETS.has(name) and bool(TURRETS[name].get("vehicle", false)):
-					st.name = name
-					st.cfg = TURRETS[name]
+		for unit_var in nat.turret_all_units():
+			var u := int(unit_var)
+			var st: TurretState = _states.get(u)
+			if st == null:
+				if movers.call("node_of", u) != null:
+					st = _state(u)
+				else:
+					continue
+			else:
+				_sync_cfg_from_native(st)
+			if st.cfg.is_empty() and movers.call("node_of", u) != null:
+				var pname: String = movers.call("proto_name_of", u)
+				if TURRETS.has(pname) and bool(TURRETS[pname].get("vehicle", false)):
+					st.name = pname
+					st.cfg = TURRETS[pname]
 					st.vehicle = true
 					st.fold = 1.0
 			if st.vehicle:
 				_vehicle(st, delta)
 	var shadow_candidates: Array = []
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var eye := cam.global_position if cam != null else Vector3.ZERO
-	for st: TurretState in _states.values():
+	var eye := cam.global_position if cam != null else (Vector3(world.focus().x, 0.0, world.focus().y) if world != null and world.has_method("focus") else Vector3.ZERO)
+	for u_var in _fx_units.keys():
+		var u := int(u_var)
+		var st: TurretState = _states.get(u)
+		if st == null:
+			_fx_units.erase(u)
+			continue
 		_update_effects(st, delta)
+	if light_pool:
+		_assign_pooled_lights(eye)
+	for u_var in _fx_units.keys():
+		var u := int(u_var)
+		var st: TurretState = _states.get(u)
+		if st == null:
+			_fx_units.erase(u)
+			continue
 		if st.light != null and st.light.visible:
 			shadow_candidates.append([st.light, CombatLights.light_score(st.light.global_position, eye, st.light.light_energy, st.light.omni_range)])
 		elif st.light != null:
@@ -331,12 +604,18 @@ func _process(delta: float) -> void:
 			shadow_candidates.append([st.flame_light, CombatLights.light_score(st.flame_light.global_position, eye, st.flame_light.light_energy, st.flame_light.omni_range)])
 		elif st.flame_light != null:
 			st.flame_light.shadow_enabled = false
+		var light_on := st.light_energy > 0.01 if light_pool else (st.light != null and st.light.visible)
+		var flame_light_on := st.flame_active if light_pool else (st.flame_light != null and st.flame_light.visible)
+		if not light_on and not flame_light_on and st.beam_left <= 0.0 and st.flame_left <= 0.0:
+			_fx_units.erase(u)
 	CombatLights.submit_shadow_candidates(get_instance_id(), shadow_candidates)
 	_forget_timer += delta
 	if _forget_timer >= FORGET_INTERVAL and world != null:
 		_forget_timer = 0.0
-		for unit: int in _states.keys():
-			var quiet := _clock - (_states[unit] as TurretState).heard > FORGET_AFTER
+		for u_var in nat.turret_all_units():
+			var unit := int(u_var)
+			var snap: Dictionary = nat.turret_get_snapshot(unit)
+			var quiet := _clock - float(snap.get("heard", 0.0)) > FORGET_AFTER
 			if quiet and not world.entities.has(unit) and (movers == null or movers.call("node_of", unit) == null):
 				forget(unit)
 
@@ -345,37 +624,20 @@ func _state(unit: int) -> TurretState:
 	var st: TurretState = _states.get(unit)
 	if st == null:
 		st = TurretState.new()
+		st._nat = _ensure_native()
 		st.unit = unit
 		_states[unit] = st
+	_sync_cfg_from_native(st)
 	return st
 
 
 ## Turning, raising and folding, the cooldown.
 func _advance(st: TurretState, delta: float, base_turns := 0.0) -> void:
-	var cfg := st.cfg
-	var wants := _clock - st.target_seen < TARGET_HOLD or not st.shots.is_empty()
-	var idle_omni := bool(cfg.get("omni", false)) and not wants and absf(wrapf(st.goal, -0.5, 0.5)) < 0.002
-	if idle_omni and (st.fold <= 0.001 or float(cfg.get("prep", 0.0)) <= 0.0):
-		# Idle 360-degree turret folded at Factorio's default North: keep head aligned with its base facing.
-		st.yaw = wrapf(base_turns, 0.0, 1.0)
-	else:
-		var goal := wrapf(base_turns, 0.0, 1.0) if idle_omni else st.goal
-		var rate := float(cfg["rot"]) * 60.0 * delta * CATCH_UP
-		var diff := wrapf(goal - st.yaw, -0.5, 0.5)
-		st.yaw = wrapf(st.yaw + clampf(diff, -rate, rate), 0.0, 1.0)
-	st.since_shot += delta
-	var prep := float(cfg["prep"])
-	if prep <= 0.0:
-		st.fold = 1.0
-		return
-	if wants:
-		if st.fold <= 0.0:
-			_sound(st, "up")
-		st.fold = minf(1.0, st.fold + prep * 60.0 * delta)
-	elif _clock - st.target_seen > TARGET_HOLD + FOLD_DELAY and st.fold > 0.0:
-		if st.fold >= 1.0:
-			_sound(st, "down")
-		st.fold = maxf(0.0, st.fold - float(cfg["fold"]) * 60.0 * delta)
+	var ev: int = _ensure_native().turret_advance_only(st.unit, delta, _clock, base_turns)
+	if (ev & 1) != 0:
+		_sound(st, "up")
+	if (ev & 2) != 0:
+		_sound(st, "down")
 
 
 ## Which way a head's barrels point in its own model. Ours face north; FUE5's gun turret was
@@ -391,21 +653,11 @@ static func head_front(part: ModelLibrary.AnimPart) -> Vector3:
 func _pose(part: ModelLibrary.AnimPart, yaw: float, fold: float, cfg: Dictionary, since_shot: float) -> Transform3D:
 	var size := part.mesh.get_aabb().size if part.mesh != null else Vector3.ONE
 	var pose: Dictionary = cfg.get("pose", {})
-	var f := 1.0 - fold  # how folded
-	f = f * f * (3.0 - 2.0 * f)
-	var offset := Vector3(0.0, float(pose.get("drop", 0.0)) * size.y * f, float(pose.get("back", 0.0)) * size.z * f)
 	var recoil: Array = cfg.get("recoil", [0.0, 0.1])
-	if float(recoil[0]) > 0.0 and since_shot < float(recoil[1]):
-		var k := 1.0 - since_shot / float(recoil[1])
-		offset.z += float(recoil[0]) * k * k
-	var aim := Basis(Vector3.UP, yaw) * Basis(Vector3.RIGHT, float(pose.get("pitch", 0.0)) * f)
-	var squeeze := float(pose.get("squeeze", 1.0))
-	if squeeze != 1.0:
-		aim *= Basis.from_scale(Vector3(lerpf(1.0, squeeze, f), 1.0, 1.0))
-	# A head modelled facing west is brought to north first; its drop and recoil are the aim's.
-	var basis := aim * Basis(Vector3.UP, -PI / 2.0) if head_front(part) == Vector3.LEFT else aim
-	var moved := Transform3D(basis, aim * offset)
-	return part.pivot * moved * part.pivot.affine_inverse()
+	return _ensure_native().turret_pose(yaw, fold, part.pivot, part.pivot.affine_inverse(), size,
+		head_front(part) == Vector3.LEFT, float(pose.get("drop", 0.0)), float(pose.get("back", 0.0)),
+		float(pose.get("squeeze", 1.0)), float(pose.get("pitch", 0.0)),
+		float(recoil[0]), float(recoil[1]), since_shot)
 
 
 ## A vehicle's turret: its part under the mover's node turned relative to the body; the
@@ -495,21 +747,29 @@ func _gun_cfg(st: TurretState) -> Dictionary:
 
 ## Shots whose time has come, once the turret is raised, no faster than its cooldown.
 func _fire_due(st: TurretState) -> void:
-	if st.shots.is_empty():
+	var q: Array[float] = st.shots
+	if q.is_empty():
 		return
 	if st.fold < 1.0:
 		return
 	var gcfg := _gun_cfg(st)
 	var cooldown := float(gcfg.get("cooldown", st.cfg.get("cooldown", 6))) / 60.0
-	while not st.shots.is_empty() and st.shots[0] <= _clock:
-		var at: float = st.shots.pop_front()
+	var changed := false
+	while not q.is_empty() and q[0] <= _clock:
+		var at: float = q.pop_front()
+		changed = true
 		if at < _clock - 1.0:
 			continue  # stale (a stall): drop it
 		if _clock < st.next_shot - 0.5 / 60.0:
-			st.shots.push_front(maxf(at, st.next_shot))
+			q.push_front(maxf(at, st.next_shot))
 			break
 		st.next_shot = _clock + cooldown
+		st.shots = q
+		changed = false
 		_fire(st, gcfg)
+		q = st.shots
+	if changed:
+		st.shots = q
 
 
 func _fire(st: TurretState, gcfg: Dictionary) -> void:
@@ -602,6 +862,7 @@ func _flame_on(st: TurretState, gcfg: Dictionary) -> void:
 			_sound_path(st, str(gcfg.get("start", "")))
 		st.flame_sound = 0.0
 	st.flame_left = maxf(st.flame_left, float(gcfg.get("cooldown", 4)) / 60.0 + 0.12)
+	_fx_units[st.unit] = true
 
 
 ## The flamethrower (a turret's, a tank's) whose stream lands at `at`: [its nozzle, its unit], or
@@ -612,8 +873,9 @@ func _flame_on(st: TurretState, gcfg: Dictionary) -> void:
 func flame_nozzle(at: Vector2, reach: float) -> Array:
 	var best: TurretState = null
 	var best_score := INF
-	for st: TurretState in _states.values():
-		if st.muzzle == Vector3.ZERO or str(_gun_cfg(st).get("kind", st.cfg.get("kind", ""))) != "flame":
+	for u_var in _ensure_native().turret_all_units():
+		var st := state_of(int(u_var))
+		if st == null or st.muzzle == Vector3.ZERO or str(_gun_cfg(st).get("kind", st.cfg.get("kind", ""))) != "flame":
 			continue
 		var to := at - Vector2(st.muzzle.x, st.muzzle.z)
 		var d := to.length()
@@ -633,14 +895,14 @@ func flame_nozzle(at: Vector2, reach: float) -> Array:
 ## Whether `unit`'s shots are lit here (a turret's or vehicle's own flash light), so weapon_fx.gd
 ## doesn't light them twice.
 func lights_shots(unit: int) -> bool:
-	var st: TurretState = _states.get(unit)
+	var st: TurretState = state_of(unit)
 	return st != null and not st.cfg.is_empty()
 
 
 ## Where flamethrower `unit` (a turret, a vehicle) shoots: its last `ts` target (a turret's
 ## shooting_target, a vehicle gunner's aim) while current, else null (weapon_fx.gd lands its stream there).
 func flame_target(unit: int) -> Variant:
-	var st: TurretState = _states.get(unit)
+	var st: TurretState = state_of(unit)
 	if st == null or _clock - st.target_seen >= 1.5:
 		return null
 	return st.target
@@ -648,7 +910,7 @@ func flame_target(unit: int) -> Variant:
 
 ## A stream from turret `unit` was seen: it fires now (its flame, light and sound go on).
 func flame_fired(unit: int) -> void:
-	var st: TurretState = _states.get(unit)
+	var st: TurretState = state_of(unit)
 	if st != null and not st.cfg.is_empty():
 		_flame_on(st, _gun_cfg(st))
 
@@ -676,7 +938,127 @@ func _smoke(sprites: Node, at: Vector3, n: int, size: float) -> void:
 			puff.drag = 1.5
 
 
+func _new_pooled_omni(default_range: float) -> OmniLight3D:
+	var l := OmniLight3D.new()
+	l.omni_range = default_range
+	l.shadow_enabled = false
+	l.visible = false
+	CombatLights.configure_light(l)
+	add_child(l)
+	return l
+
+
+func _acquire_flash_light() -> OmniLight3D:
+	if not _flash_free.is_empty():
+		return _flash_free.pop_back()
+	if _flash_pool.size() < LIGHT_POOL_MAX:
+		var l := _new_pooled_omni(FLASH_RANGE)
+		_flash_pool.append(l)
+		return l
+	return null
+
+
+func _release_flash_light(st: TurretState) -> void:
+	if st.light == null:
+		return
+	var l := st.light
+	st.light = null
+	if is_instance_valid(l):
+		l.visible = false
+		l.shadow_enabled = false
+		if not _flash_free.has(l):
+			_flash_free.append(l)
+
+
+func _acquire_flame_light() -> OmniLight3D:
+	if not _flame_free.is_empty():
+		return _flame_free.pop_back()
+	if _flame_pool.size() < LIGHT_POOL_MAX:
+		var l := _new_pooled_omni(FLAME_LANDING_RANGE)
+		l.light_color = Color(1.0, 0.48, 0.1)
+		_flame_pool.append(l)
+		return l
+	return null
+
+
+func _release_flame_light(st: TurretState) -> void:
+	if st.flame_light == null:
+		return
+	var l := st.flame_light
+	st.flame_light = null
+	if is_instance_valid(l):
+		l.visible = false
+		l.shadow_enabled = false
+		if not _flame_free.has(l):
+			_flame_free.append(l)
+
+
+func _assign_pooled_lights(eye: Vector3) -> void:
+	_pool_cands.clear()
+	for u_var in _fx_units:
+		var st: TurretState = _states.get(int(u_var))
+		if st == null:
+			continue
+		var wants_flash := st.light_energy > 0.01
+		var wants_flame := st.flame_active
+		if not wants_flash and not wants_flame:
+			if st.light != null:
+				_release_flash_light(st)
+			if st.flame_light != null:
+				_release_flame_light(st)
+			continue
+		var d2 := st.muzzle.distance_squared_to(eye)
+		_pool_cands.append([d2, st])
+	if _pool_cands.size() > LIGHT_POOL_MAX:
+		_pool_cands.sort_custom(_pool_cmp)
+	var keep_n := mini(_pool_cands.size(), LIGHT_POOL_MAX)
+	for i in range(keep_n, _pool_cands.size()):
+		var dropped: TurretState = _pool_cands[i][1]
+		if dropped.light != null:
+			_release_flash_light(dropped)
+		if dropped.flame_light != null:
+			_release_flame_light(dropped)
+	for i in keep_n:
+		var st: TurretState = _pool_cands[i][1]
+		if st.light_energy > 0.01:
+			if st.light == null:
+				st.light = _acquire_flash_light()
+			if st.light != null:
+				st.light.light_color = st.light_color
+				st.light.omni_range = st.light_range
+				st.light.global_position = st.muzzle + st.forward * MUZZLE_LIGHT_OFFSET + Vector3(0.0, _muzzle_ground(st), 0.0)
+				st.light.light_energy = st.light_energy
+				st.light.visible = true
+		elif st.light != null:
+			_release_flash_light(st)
+		if st.flame_active:
+			if st.flame_light == null:
+				st.flame_light = _acquire_flame_light()
+			if st.flame_light != null:
+				st.flame_light.light_color = Color(1.0, 0.48, 0.1)
+				st.flame_light.omni_range = st.flame_range
+				st.flame_light.global_position = st.flame_pos
+				st.flame_light.light_energy = st.flame_energy
+				st.flame_light.visible = true
+		elif st.flame_light != null:
+			_release_flame_light(st)
+
+
 func _flash(st: TurretState, color: Color, energy: float) -> void:
+	st.light_color = color
+	st.light_range = FLASH_RANGE if CombatLights.old else FLASH_RANGE_NEW
+	_fx_units[st.unit] = true
+	if CombatLights.old:
+		st.light_energy = maxf(st.light_energy, energy * FLASH_GAIN)
+	else:
+		st.light_energy = maxf(st.light_energy, energy * FLASH_GAIN_NEW * CombatLights.strength)
+	if light_pool:
+		if st.light == null:
+			st.light = _acquire_flash_light()
+		if st.light != null:
+			st.light.omni_range = st.light_range
+			st.light.light_color = color
+		return
 	if st.light == null:
 		st.light = OmniLight3D.new()
 		st.light.omni_range = FLASH_RANGE
@@ -684,11 +1066,7 @@ func _flash(st: TurretState, color: Color, energy: float) -> void:
 		CombatLights.configure_light(st.light)
 		add_child(st.light)
 	st.light.light_color = color
-	if CombatLights.old:
-		st.light_energy = maxf(st.light_energy, energy * FLASH_GAIN)
-	else:
-		st.light.omni_range = FLASH_RANGE_NEW
-		st.light_energy = maxf(st.light_energy, energy * FLASH_GAIN_NEW * CombatLights.strength)
+	st.light.omni_range = st.light_range
 
 
 func _sound(st: TurretState, key: String) -> void:
@@ -709,6 +1087,7 @@ func _beam_start(st: TurretState, kind: String) -> void:
 	st.beam_kind = kind
 	st.beam_left = float(spec[9])
 	st.beam_age = 0.0
+	_fx_units[st.unit] = true
 	if kind == "railgun":
 		st.target = st.muzzle + (st.target - st.muzzle).normalized() * railgun_length if st.target.distance_to(st.muzzle) > 0.1 \
 			else st.muzzle + st.forward * railgun_length
@@ -717,15 +1096,20 @@ func _beam_start(st: TurretState, kind: String) -> void:
 
 ## Beams, flame streams and lights, every frame.
 func _update_effects(st: TurretState, delta: float) -> void:
-	if st.light != null:
+	if st.light_energy > 0.0 or st.light != null:
 		st.light_energy = maxf(0.0, st.light_energy - delta * (14.0 if CombatLights.old else FLASH_FADE_NEW))
 		var on := st.light_energy > 0.01
-		st.light.visible = on
-		if on:
-			st.light.global_position = st.muzzle + st.forward * MUZZLE_LIGHT_OFFSET + Vector3(0.0, _muzzle_ground(st), 0.0)
-			st.light.light_energy = st.light_energy
-		else:
-			st.light.shadow_enabled = false
+		if st.light != null:
+			st.light.visible = on
+			if on:
+				st.light.global_position = st.muzzle + st.forward * MUZZLE_LIGHT_OFFSET + Vector3(0.0, _muzzle_ground(st), 0.0)
+				st.light.light_energy = st.light_energy
+				st.light.light_color = st.light_color
+				st.light.omni_range = st.light_range
+			else:
+				st.light.shadow_enabled = false
+				if light_pool:
+					_release_flash_light(st)
 	if st.beam_left > 0.0:
 		st.beam_left -= delta
 		st.beam_age += delta
@@ -737,9 +1121,13 @@ func _update_effects(st: TurretState, delta: float) -> void:
 		_flame(st, delta)
 		if st.flame_left <= 0.0 and FlameSound.old:
 			_sound_path(st, str(_gun_cfg(st).get("end", "")))
-	elif st.flame_light != null and st.flame_light.visible:
-		st.flame_light.visible = false
-		st.flame_light.shadow_enabled = false
+	else:
+		st.flame_active = false
+		if st.flame_light != null and st.flame_light.visible:
+			st.flame_light.visible = false
+			st.flame_light.shadow_enabled = false
+		if light_pool and st.flame_light != null:
+			_release_flame_light(st)
 
 
 func _draw_beam(st: TurretState) -> void:
@@ -882,6 +1270,31 @@ func _flicker(st: TurretState, phase: float) -> float:
 
 ## The light on the ground where the burning stream comes down.
 func _light_landing(st: TurretState) -> void:
+	_fx_units[st.unit] = true
+	var at := st.target if _clock - st.target_seen < 1.5 else st.muzzle + st.forward * 10.0
+	if CombatLights.old:
+		st.flame_range = FLAME_LANDING_RANGE
+		st.flame_pos = Vector3(at.x, FLAME_LANDING_HEIGHT + _ground_under(st, at), at.z)
+		st.flame_energy = FLAME_LANDING_ENERGY * _flicker(st, 1.7)
+		st.flame_active = true
+	else:
+		st.flame_range = FLAME_LANDING_RANGE_NEW
+		st.flame_pos = Vector3(at.x, FLAME_LANDING_HEIGHT_NEW + _ground_under(st, at), at.z)
+		st.flame_energy = FLAME_LANDING_ENERGY_NEW * CombatLights.strength * _flicker(st, 1.7)
+		st.flame_active = CombatLights.strength > 0.0
+	if light_pool:
+		if st.flame_active and st.flame_light == null:
+			st.flame_light = _acquire_flame_light()
+		if st.flame_light != null:
+			if st.flame_active:
+				st.flame_light.light_color = Color(1.0, 0.48, 0.1)
+				st.flame_light.omni_range = st.flame_range
+				st.flame_light.global_position = st.flame_pos
+				st.flame_light.light_energy = st.flame_energy
+				st.flame_light.visible = true
+			else:
+				_release_flame_light(st)
+		return
 	if st.flame_light == null:
 		st.flame_light = OmniLight3D.new()
 		st.flame_light.omni_range = FLAME_LANDING_RANGE
@@ -889,16 +1302,10 @@ func _light_landing(st: TurretState) -> void:
 		st.flame_light.shadow_enabled = false
 		CombatLights.configure_light(st.flame_light)
 		add_child(st.flame_light)
-	var at := st.target if _clock - st.target_seen < 1.5 else st.muzzle + st.forward * 10.0
-	if CombatLights.old:
-		st.flame_light.global_position = Vector3(at.x, FLAME_LANDING_HEIGHT + _ground_under(st, at), at.z)
-		st.flame_light.light_energy = FLAME_LANDING_ENERGY * _flicker(st, 1.7)
-		st.flame_light.visible = true
-		return
-	st.flame_light.omni_range = FLAME_LANDING_RANGE_NEW
-	st.flame_light.global_position = Vector3(at.x, FLAME_LANDING_HEIGHT_NEW + _ground_under(st, at), at.z)
-	st.flame_light.light_energy = FLAME_LANDING_ENERGY_NEW * CombatLights.strength * _flicker(st, 1.7)
-	st.flame_light.visible = CombatLights.strength > 0.0
+	st.flame_light.omni_range = st.flame_range
+	st.flame_light.global_position = st.flame_pos
+	st.flame_light.light_energy = st.flame_energy
+	st.flame_light.visible = st.flame_active
 	if not st.flame_light.visible:
 		st.flame_light.shadow_enabled = false
 
@@ -907,6 +1314,8 @@ func _light_landing(st: TurretState) -> void:
 ## ends); the tesla's from the top of its coil; the laser's from its emitter, the foremost faces of
 ## the head's upper half (`--laser-origin=old`: of the whole head, as before).
 func _muzzle_point(part: ModelLibrary.AnimPart, st: TurretState) -> Vector3:
+	if part.bake.has("action_anchor"):
+		return part.bake["action_anchor"]
 	var key := part.source + ":" + part.model + ":" + part.kind
 	if _muzzles.has(key):
 		return _muzzles[key]
@@ -963,8 +1372,9 @@ static func emitter_point(faces: PackedVector3Array, aabb: AABB, ahead: Vector3)
 func turret_near(at: Vector2, radius: float) -> int:
 	var best := 0
 	var best_d := radius * radius
-	for st: TurretState in _states.values():
-		if st.vehicle or st.at == Vector2.INF:
+	for u_var in _ensure_native().turret_all_units():
+		var st := state_of(int(u_var))
+		if st == null or st.vehicle or st.at == Vector2.INF:
 			continue
 		var d := st.at.distance_squared_to(at)
 		if d <= best_d:
@@ -975,7 +1385,7 @@ func turret_near(at: Vector2, radius: float) -> int:
 
 ## A turret's or armed vehicle's muzzle now (world, over flat ground), or null when it is not known.
 func muzzle_of(unit: int) -> Variant:
-	var st: TurretState = _states.get(unit)
+	var st: TurretState = state_of(unit)
 	if st == null or st.muzzle == Vector3.ZERO:
 		return null
 	return st.muzzle
@@ -1011,18 +1421,25 @@ static func _load_texture(file: String) -> Texture2D:
 
 
 func _free_nodes(st: TurretState) -> void:
-	if st.light != null:
-		st.light.shadow_enabled = false
-		st.light.queue_free()
-	if st.flame_light != null:
-		st.flame_light.shadow_enabled = false
-		st.flame_light.queue_free()
+	if light_pool:
+		_release_flash_light(st)
+		_release_flame_light(st)
+	else:
+		if st.light != null:
+			st.light.shadow_enabled = false
+			st.light.queue_free()
+		if st.flame_light != null:
+			st.flame_light.shadow_enabled = false
+			st.flame_light.queue_free()
 	if st.beam != null:
 		st.beam.queue_free()
 
 
 ## Forgets a turret that is gone (anim.gd's cleanup of its own states, and _process).
 func forget(unit: int) -> void:
+	_fx_units.erase(unit)
+	if _nat != null:
+		_nat.turret_forget(unit)
 	var st: TurretState = _states.get(unit)
 	if st != null:
 		_free_nodes(st)

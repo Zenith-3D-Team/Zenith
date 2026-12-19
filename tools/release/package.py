@@ -17,12 +17,13 @@ copies), and START HERE.txt says it is a development build.
 
 Every download carries Zenith's own add-ons (BUNDLED: Cinematic shaders, Immersive Enemies, Immersive
 Weather, the Cinematic camera, Terrain Elevation and the look add-ons Cozy shaders, Cell Shaded shaders and
-Grim Industrial, all switched on), each its own public GPL-3.0 repo in
-the Zenith-3D-Team organization, fetched from the pinned release tag in BUNDLED (never floating on an
-unpinned branch) into addons/<id>_<version>.zip, with addons/bundled.json giving each one's first state
-(addon_loader.gd) and BUILD.json recording the build's version, channel, and bundled add-ons. OTHER_ADDONS
-lists the organization's add-on repos that are not in the downloads (Sprint: its Factorio mod isn't packaged).
---addon <folder>[:off] bundles a local folder (an add-on's clone, a work in progress) instead of (or besides)
+Grim Industrial, all switched on; plus optional in-repo add-ons in IN_REPO_ADDONS such as Tooltips from
+addons/tooltips/, switched off by default), each GitHub add-on from its pinned release tag in BUNDLED (never
+floating on an unpinned branch) into addons/<id>_<version>.zip, with addons/bundled.json giving each one's
+first state (addon_loader.gd) and BUILD.json recording the build's version, channel, and bundled add-ons.
+OTHER_ADDONS lists the organization's add-on repos that are known but not in the downloads (none at present).
+--addon <folder>[:off] bundles a local folder (an add-on's clone, a work in progress)
+instead of (or besides)
 them, the old way; --no-addons leaves them all out; --addons-dry-run prints the add-on list a build would
 carry (ids and versions read from the local clones at the pinned tags, nothing downloaded) and builds nothing.
 
@@ -48,16 +49,22 @@ macos (a universal app: Apple Silicon and Intel) are UNSUPPORTED (owner's label)
 anyone; each zip says so in its name ("-unsupported") and in UNSUPPORTED.txt inside. macOS is
 exported from Windows without Apple's signature (ad-hoc only) or notarization.
 
-Needs Godot's export templates for the same version as the editor (Godot: Editor → Manage Export
-Templates, or the .tpz from Godot's releases page unpacked into its templates folder). The
+Exports with Godot 4.8 only (--godot, default $GODOT, else our 4.8 build in art-src/godot-build/out/4.8-clang/).
+Needs the 4.8 export templates in Godot's export_templates/4.8.stable/ folder (Godot: Editor → Manage Export
+Templates, or the .tpz from Godot's releases page unpacked there); a platform whose template is missing stops
+the build before anything is exported, never an older engine's. The
 exported client finds `mod/` and `server/` next to its own executable (client/scripts/menu/paths.gd),
 so the zip unpacks into one folder that runs as it is.
 
-The native belt simulation (client/native/belt_sim.gdextension, docs/RUNNING.md) is copied here, not
+The native library (belt_sim: client/native/belt_sim.gdextension, docs/RUNNING.md) is copied here, not
 exported by Godot: client/native/ is hidden from Godot's editor (client/scripts/native_library.gd loads
-it, so platforms without it log no errors). The Windows download gets the .gdextension and
-client/native/bin's DLL beside Zenith.exe when the DLL is there (it is committed; nothing here builds
-it). The other platforms have no library and run belt_sim.gd. The upscalers library
+it). Every download gets the .gdextension and its platform's library from client/native/bin (all
+committed; nothing here builds them: Windows x86_64 by client/native/belt_sim/build.bat with MSVC, the
+others by build_cross.py with Zig) beside the program: Zenith.exe, Zenith.x86_64 / Zenith.arm64, and
+macOS's inside Zenith.app/Contents/MacOS/ (the universal dylib). Each library is checked first
+(native_check.py: its format, architecture and belt_sim_library_init exported). A platform whose library
+is missing or wrong stops the build; --allow-missing-native packages it without one (the old way: that
+download runs belt_sim.gd and the GDScript twins). The upscalers library
 (client/native/upscalers.gdextension and its git-ignored DLL, client/native/upscalers/build.bat; AMD FSR
 3.1/4.1 and NVIDIA DLSS's capability checks and drawing, client/scripts/menu/upscalers.gd) goes beside
 Zenith.exe the same way when the DLL is there; --windows-template or --vendor-runtimes without it is an
@@ -110,11 +117,22 @@ import zipfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fetch_vendor_runtimes  # noqa: E402
 import leak_scan  # noqa: E402
+import native_check  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # BeltSimNative's library and its .gdextension, put beside the program for native_library.gd to load.
 NATIVE_CONFIG = ROOT / "client" / "native" / "belt_sim.gdextension"
-NATIVE_DLL = "belt_sim.windows.template_release.x86_64.dll"
+# platform -> (the library in client/native/bin, the architectures it must hold). Windows x86_64's is MSVC's
+# (build.bat), the others Zig's (client/native/belt_sim/build_cross.py); macOS's is universal.
+NATIVE_LIBS = {"windows": ("belt_sim.windows.template_release.x86_64.dll", ("x86_64",)),
+               "windows-arm64": ("belt_sim.windows.template_release.arm64.dll", ("arm64",)),
+               "linux": ("libbelt_sim.linux.template_release.x86_64.so", ("x86_64",)),
+               "linux-arm64": ("libbelt_sim.linux.template_release.arm64.so", ("arm64",)),
+               "macos": ("libbelt_sim.macos.template_release.universal.dylib", ("x86_64", "arm64"))}
+NATIVE_DLL = NATIVE_LIBS["windows"][0]
+# Where the program is inside the download, when not at its top: macOS's inside the app bundle (Godot, and
+# native_library.gd, look beside the executable).
+NATIVE_DEST = {"macos": "Zenith.app/Contents/MacOS"}
 # The upscalers library (ZenithUpscalerCaps and the vendor upscalers, upscalers.gd), git-ignored: built by
 # client/native/upscalers/build.bat, put beside Zenith.exe when it is there.
 UPSCALERS_CONFIG = ROOT / "client" / "native" / "upscalers.gdextension"
@@ -227,7 +245,7 @@ DEFAULT_PACK = {
     "licence": "\u00a9 David (Vasillo), used in Zenith with his permission; not under Zenith's GPL licence",
     # The Model packs window's line over the preview (pack.json "credit", used as it is).
     "credit": "© Vasillo · used with permission",
-    "description": "Vasillo's textured models made for Zenith: transport belts of every tier with curves, start and end pieces, underground belts, splitters, inserters, mining drills, pipes, stone walls, gate, ores, and item models (including science packs, engines, ammo, rockets, and grenades).",
+    "description": "Vasillo's textured models made for Zenith: the engineer character (with light and heavy armor, pickaxe, and pistol), transport belts of every tier with curves, start and end pieces, underground belts, splitters, inserters, mining drills, assembling machine 1, pipes, gun turret, stone walls, gate, ores, and item models (including science packs, engines, ammo, rockets, and grenades).",
     "icon": "transport-belt-curve-left",
     # Zenith's gear (Vasillo's too, client/assets/branding/README.md), put in the zip by default_zip.
     "icon_image": "zenith.png",
@@ -282,13 +300,94 @@ This is a DEVELOPMENT BUILD, for the dev repo's testers: it has the testing tool
 downloads leave out, the main menu's Performance test (PERFORMANCE-TEST.md) and the debug menu
 (Ctrl+F12 in a game). Please don't pass it on.
 """
+# Belt v2 (the Lines engine) is the default from 0.3.3, with the 0.3.3 bridge optimizations and --dh-narrow-inval on
+# by default. A second launch file beside the program starts Zenith the old way, with belt v1 (the Permanent fallback,
+# --belt-engine=v1) and those optimizations off for that run; any extra arguments are passed on after it.
+V1_LAUNCHER = "Zenith (belt v1)"
+# The 0.3.3 bridge optimizations (default on) the v1 launcher turns off, by the bridge's /f3d-bs and /f3d-perf
+# switches (sent at every join by --bridge-bs / --bridge-perf). --bridge-session=on sends them as launch pairs: they
+# last only while Zenith runs from this launcher; the next normal start puts the save's own (or the defaults) back.
+# opt_034_master is sent off too, which forces every 0.3.3 optimization off, also any a save turned on by console.
+# Not prof_034 (a profiling gate) nor craft_events_count_only (a diagnostic mode): both are off by default.
+V1_BRIDGE_BS = ("opt_034_master", "cert_sched_034", "split_evid_034", "lane_wake_034", "scan_retain_034", "anchor_034",
+                "anchor_chest_034", "craft_events_034", "hand_geom_034", "drill_sched_034")
+V1_BRIDGE_PERF = ("opt_034_master", "obs_cache_034", "lod_opt_034", "map_inval_034", "circuit_ev_034")
+# The client arguments after `--`, one definition for the three platforms' launch files.
+V1_ARGS = ("--belt-engine=v1",
+           "--bridge-bs=" + ",".join(f"{k}=off" for k in V1_BRIDGE_BS),
+           "--bridge-perf=" + ",".join(f"{k}=off" for k in V1_BRIDGE_PERF),
+           "--bridge-session=on",
+           "--dh-narrow-inval=off")
+V1_ARGS_TEXT = " ".join(f'"{a}"' if "," in a else a for a in V1_ARGS)  # commas quoted for cmd's sake
+START_HERE_V1 = """
+Belts: Zenith 0.3.3 simulates belts itself with Belt V2, its new default engine: whole lines of belts
+at a time in its native library, checked against the game's reads. V2 is not finished yet: more belt
+work is planned before 0.4.0. "{launcher}" starts Zenith the old way instead, with the belt v1 engine
+and the new bridge optimizations off (the same as starting {exe} with: -- --belt-engine=v1 and the
+bridge switches in the launch file). Use it if belts look wrong with V2. It applies only while Zenith
+is started with this launch file: start {exe} itself and the same save runs with Belt V2 again.{extra}
+"""
+START_HERE_V1_MAC = ("\nmacOS refuses it the first time too: right-click it and choose Open, or run in Terminal:\n"
+                     '    xattr -d com.apple.quarantine "{launcher}"')
+
+
+def _check_module():
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    import check  # noqa: E402
+    return check
 
 
 def default_godot():
-    local = os.environ.get("LOCALAPPDATA", "")
-    found = list(pathlib.Path(local, "Microsoft", "WinGet", "Packages").glob(
-        "GodotEngine.GodotEngine*/Godot_v*_console.exe")) if local else []
-    return str(found[0]) if found else (shutil.which("godot") or "godot")
+    """The Godot 4.8 editor every platform exports with: $GODOT, else our 4.8 build
+    (art-src/godot-build/out/4.8-clang/), else a 4.8 elsewhere (tools/check.py godot_path); None without one."""
+    return _check_module().godot_path()
+
+
+# The release template each preset exports with, inside Godot's export_templates/<version>/ folder.
+TEMPLATE_FILES = {"windows": "windows_release_x86_64.exe", "windows-arm64": "windows_release_arm64.exe",
+                  "linux": "linux_release.x86_64", "linux-arm64": "linux_release.arm64", "macos": "macos.zip"}
+
+
+def template_folder_name(version):
+    """Godot's export templates folder for an editor's `--version` (4.8.stable.zenith.6b1d9928d -> 4.8.stable):
+    GODOT_VERSION_FULL_CONFIG, the version number and status without the build name or hash."""
+    match = re.match(r"(\d+\.\d+(?:\.\d+)?\.[a-z]+\d*)", version or "")
+    return match.group(1) if match else ""
+
+
+def export_templates_dir(godot):
+    """Where that editor looks for export templates: editor_data/export_templates beside it in self-contained
+    mode (a _sc_ file there), else the user's Godot data folder."""
+    exe = pathlib.Path(godot)
+    if (exe.parent / "_sc_").exists() or (exe.parent / "._sc_").exists():
+        return exe.parent / "editor_data" / "export_templates"
+    if sys.platform == "win32":
+        return pathlib.Path(os.environ.get("APPDATA", "")) / "Godot" / "export_templates"
+    if sys.platform == "darwin":
+        return pathlib.Path.home() / "Library" / "Application Support" / "Godot" / "export_templates"
+    data = os.environ.get("XDG_DATA_HOME") or str(pathlib.Path.home() / ".local" / "share")
+    return pathlib.Path(data) / "godot" / "export_templates"
+
+
+def require_godot_48(godot, platforms, windows_template=None):
+    """Stop before any export unless `godot` is a Godot 4.8 editor and every platform about to be exported
+    has its 4.8 release template (Windows with --windows-template uses that instead). Never an older one."""
+    check = _check_module()
+    if not godot:
+        sys.exit(check.GODOT_MISSING)
+    version = check.godot_version(godot)
+    if not check.is_godot_series(version):
+        sys.exit(f"{godot} is Godot {version or '(version unknown)'}: Zenith exports with Godot "
+                 f"{check.GODOT_SERIES} only (pass --godot or set $GODOT to a 4.8 editor)")
+    folder = export_templates_dir(godot) / template_folder_name(version)
+    missing = [TEMPLATE_FILES[p] for p in platforms
+               if not (p == "windows" and windows_template) and not (folder / TEMPLATE_FILES[p]).is_file()]
+    if missing:
+        sys.exit(f"Godot {version}'s export templates are missing: expected {', '.join(missing)} in {folder} "
+                 f"(install the {template_folder_name(version)} templates: Godot's Editor -> Manage Export "
+                 f"Templates, or unpack Godot_v{check.GODOT_SERIES}-stable_export_templates.tpz there)")
+    return version
 
 
 # Godot's macOS template is a universal binary only, and a universal (or arm64) export needs every
@@ -446,12 +545,14 @@ def export(godot, preset, out_exe, headless=True):
 
 # Programs and scripts that must be executable once unpacked on Linux or macOS. A zip made on Windows
 # carries no Unix permissions unless they are written into each entry.
-EXECUTABLE = (".x86_64", ".arm64", ".sh")
+EXECUTABLE = (".x86_64", ".arm64", ".sh", ".command")
 
 
-# In-repo add-ons: none since every add-on has its own repo (BUNDLED). The old way, a local folder in the
-# download, is `--addon <folder>`; tools/test_profile.py still reads entries here ({id: {"path", "default_on"}}).
-IN_REPO_ADDONS = {}
+# In-repo add-ons bundled directly from this repository ({id: {"path", "default_on"}}).
+# tools/test_profile.py also reads entries here; optional add-ons start off in addons/bundled.json.
+IN_REPO_ADDONS = {
+    "tooltips": {"path": "addons/tooltips", "default_on": False},
+}
 
 # Zenith's own add-ons, in every download unless --no-addons is passed: each a public GPL-3.0 repo in the
 # Zenith-3D-Team organization, fetched from its pinned release tag; "on" is its first state in the download.
@@ -459,10 +560,10 @@ IN_REPO_ADDONS = {}
 # a tag in its repo, then bump the tag here (docs/ADDONS.md, "Zenith's own add-ons").
 BUNDLED = [
     {"repo": "Zenith-3D-Team/Zenith-Cinematic-Shaders", "tag": "v0.6.3", "on": True},
-    {"repo": "Zenith-3D-Team/Zenith-Immersive-Enemies", "tag": "v0.1.3", "on": True},
-    {"repo": "Zenith-3D-Team/Zenith-Immersive-Weather", "tag": "v0.3.5", "on": True},
-    {"repo": "Zenith-3D-Team/Zenith-Cinematic-Camera", "tag": "v0.3.3", "on": True},
-    {"repo": "Zenith-3D-Team/Terrain-Elevation", "tag": "v0.1.13", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Immersive-Enemies", "tag": "v0.1.4", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Immersive-Weather", "tag": "v0.3.6", "on": True},
+    {"repo": "Zenith-3D-Team/Zenith-Cinematic-Camera", "tag": "v0.3.4", "on": True},
+    {"repo": "Zenith-3D-Team/Terrain-Elevation", "tag": "v0.1.14", "on": True},
     # The look add-ons: on in the download too (owner: every add-on on). One look draws at a time (Settings, Graphics,
     # Look): Cinematic shaders keeps it at the first start; the others' effects run only under their own look.
     {"repo": "Zenith-3D-Team/Zenith-Cozy-Shaders", "tag": "v0.7.0", "on": True},
@@ -471,11 +572,8 @@ BUNDLED = [
 ]
 
 # The organization's other add-on repos, known (tests and tools find their clones) but not in the downloads:
-# Sprint (the worked add-on and Factorio mod pair: neither package.py nor the launcher installs its Factorio mod,
-# zenith-sprint, so in a download it would do nothing). `--addon <its clone>[:off]` bundles one locally.
-OTHER_ADDONS = [
-    {"repo": "Zenith-3D-Team/Zenith-Sprint", "tag": "v0.1.0", "on": False},
-]
+# none at present. Same entry shape as BUNDLED; `--addon <its clone>[:off]` bundles one locally.
+OTHER_ADDONS = []
 
 
 def bundled_id(repo):
@@ -583,6 +681,27 @@ def gather_addons(args):
                 "source": where,
                 "on": on,
             })
+        for add_id, spec in IN_REPO_ADDONS.items():
+            if add_id in override_ids:
+                continue
+            folder = ROOT / spec["path"]
+            data = folder_zip(folder)
+            m = zip_manifest(data)
+            if not m:
+                sys.exit(f"in-repo add-on {spec['path']}: no addon.json in that folder")
+            if m["id"] in override_ids:
+                continue
+            on = bool(spec.get("default_on", False))
+            where = _safe_local_source(folder)
+            print(f"add-on {m['id']} {m['version']} from {where}, {'on' if on else 'off'}")
+            out.append({
+                "filename": f"{m['id']}_{m['version']}.zip",
+                "data": data,
+                "id": m["id"],
+                "version": str(m["version"]),
+                "source": where,
+                "on": on,
+            })
 
     for a in local_addons:
         out = [x for x in out if x["id"] != a["id"]]
@@ -633,6 +752,25 @@ def addons_plan(args):
             continue
         out.append({"id": add_id, "version": version, "on": bool(entry["on"]), "source": f"github:{repo}@{tag}",
                     "checked": checked})
+    if not getattr(args, "no_addons", False):
+        for add_id, spec in IN_REPO_ADDONS.items():
+            if add_id in override_ids:
+                continue
+            folder = ROOT / spec["path"]
+            version, checked = "?", False
+            manifest_path = folder / "addon.json"
+            if manifest_path.is_file():
+                try:
+                    m = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    add_id = str(m.get("id", add_id))
+                    version = str(m.get("version", "?"))
+                    checked = True
+                except (OSError, ValueError):
+                    pass
+            if add_id in override_ids:
+                continue
+            out.append({"id": add_id, "version": version, "on": bool(spec.get("default_on", False)),
+                        "source": _safe_local_source(folder), "checked": checked})
     return out + plan
 
 
@@ -729,23 +867,60 @@ def vendor_label(vendor_runtimes, ship_nvidia=False):
     return "+".join(parts) or "none"
 
 
-def copy_native_libraries(folder, bin_dir=None):
-    """belt_sim's and the upscalers' .gdextension + DLL beside Zenith.exe, each when its DLL is there.
+def native_library_problem(path, archs):
+    """Why a native library can't ship (missing, unreadable, an architecture or belt_sim_library_init
+    missing), or "" when it can."""
+    path = pathlib.Path(path)
+    if not path.is_file():
+        return f"no {path.name} in client/native/bin"
+    try:
+        infos = native_check.read(path)
+    except (ValueError, IndexError, native_check.struct.error) as exc:
+        return f"{path.name} is not a library ({exc})"
+    have = [i["arch"] for i in infos]
+    if sorted(have) != sorted(archs):
+        return f"{path.name} holds {', '.join(have)}, not {', '.join(archs)}"
+    if not all(native_check.ENTRY in i["exports"] for i in infos):
+        return f"{path.name} does not export {native_check.ENTRY}"
+    return ""
+
+
+def require_native(platform, bin_dir=None):
+    """Stop the build when the platform's native library is missing or wrong (--allow-missing-native skips this)."""
+    bin_dir = pathlib.Path(bin_dir) if bin_dir else NATIVE_BIN
+    problem = native_library_problem(bin_dir / NATIVE_LIBS[platform][0], NATIVE_LIBS[platform][1])
+    if problem:
+        raise SystemExit(f"{platform}: {problem}. Build it (Windows x86_64: client/native/belt_sim/build.bat; the others: "
+                         "client/native/belt_sim/build_cross.py) or pass --allow-missing-native to package it without "
+                         "(belt_sim.gd and the GDScript twins only)")
+
+
+def copy_native_libraries(folder, bin_dir=None, platform="windows", allow_missing=False):
+    """belt_sim's .gdextension + its platform's library beside the program (NATIVE_DEST), and on Windows
+    x86_64 the upscalers' .gdextension + DLL when that DLL is there. A missing or wrong belt_sim library
+    stops the build unless allow_missing (--allow-missing-native: belt_sim.gd only, as before).
     Returns {"belt_sim": bool, "upscalers": bool} and prints a line for each."""
     bin_dir = pathlib.Path(bin_dir) if bin_dir else NATIVE_BIN
-    got = {}
-    for key, config, name, without in (
-            ("belt_sim", NATIVE_CONFIG, NATIVE_DLL, "belt_sim.gd only"),
-            ("upscalers", UPSCALERS_CONFIG, UPSCALERS_DLL, "AMD FSR 3.1/4.1 and DLSS greyed out")):
-        dll = bin_dir / name
-        got[key] = dll.exists()
-        if got[key]:
-            shutil.copy2(config, folder / config.name)
-            shutil.copy2(dll, folder / name)
-    print(f"  native belt simulation: {'in the download' if got['belt_sim'] else 'not in it'}"
-          f"{'' if got['belt_sim'] else ' (no ' + NATIVE_DLL + ' in client/native/bin: belt_sim.gd only)'}")
-    print(f"  upscalers library: {'in the download' if got['upscalers'] else 'not in it'}"
-          f"{'' if got['upscalers'] else ' (no ' + UPSCALERS_DLL + ' in client/native/bin: AMD FSR 3.1/4.1 and DLSS greyed out)'}")
+    dest = pathlib.Path(folder) / NATIVE_DEST.get(platform, "")
+    name, archs = NATIVE_LIBS[platform]
+    problem = native_library_problem(bin_dir / name, archs)
+    if problem and not allow_missing:
+        require_native(platform, bin_dir)
+    got = {"belt_sim": not problem, "upscalers": False}
+    if got["belt_sim"]:
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(NATIVE_CONFIG, dest / NATIVE_CONFIG.name)
+        shutil.copy2(bin_dir / name, dest / name)
+    if platform == "windows":
+        got["upscalers"] = (bin_dir / UPSCALERS_DLL).exists()
+        if got["upscalers"]:
+            shutil.copy2(UPSCALERS_CONFIG, dest / UPSCALERS_CONFIG.name)
+            shutil.copy2(bin_dir / UPSCALERS_DLL, dest / UPSCALERS_DLL)
+    print(f"  native library: {'in the download' if got['belt_sim'] else 'not in it'}"
+          f"{'' if got['belt_sim'] else ' (' + problem + ', --allow-missing-native: belt_sim.gd only)'}")
+    if platform == "windows":
+        print(f"  upscalers library: {'in the download' if got['upscalers'] else 'not in it'}"
+              f"{'' if got['upscalers'] else ' (no ' + UPSCALERS_DLL + ' in client/native/bin: AMD FSR 3.1/4.1 and DLSS greyed out)'}")
     return got
 
 
@@ -840,10 +1015,41 @@ def copy_vendor_runtimes(src, folder):
     print(f"  vendor/amd: {', '.join(names)}")
 
 
+def v1_launcher(platform, exe):
+    """The belt v1 launch file for `platform`: (its name in the folder, its bytes). Beside the program (beside
+    Zenith.app on macOS); it starts the program with `-- ` V1_ARGS (belt v1, the 0.3.3 bridge optimizations off) and
+    passes on any arguments it is given. Windows: a .cmd (CRLF) that `start`s the program, so no console window stays
+    open. Linux: a .sh, macOS: a .command (double-clickable in Finder) that `open`s Zenith.app; both LF and made
+    executable in the zip (EXECUTABLE)."""
+    if platform.startswith("windows"):
+        text = ("@echo off\n"
+                "rem Starts Zenith with the belt v1 engine (--belt-engine=v1) and the 0.3.3 bridge optimizations\n"
+                "rem off for this run only (--bridge-bs, --bridge-perf, --bridge-session, --dh-narrow-inval);\n"
+                "rem extra arguments are passed on.\n"
+                f'start "" "%~dp0{exe}" -- {V1_ARGS_TEXT} %*\n')
+        return V1_LAUNCHER + ".cmd", text.replace("\n", "\r\n").encode("ascii")
+    if platform == "macos":
+        text = ("#!/bin/sh\n"
+                "# Starts Zenith with the belt v1 engine (--belt-engine=v1) and the 0.3.3 bridge optimizations\n"
+                "# off for this run only (--bridge-bs, --bridge-perf, --bridge-session, --dh-narrow-inval);\n"
+                "# extra arguments are passed on.\n"
+                f'exec open "$(dirname "$0")/Zenith.app" --args -- {V1_ARGS_TEXT} "$@"\n')
+        return V1_LAUNCHER + ".command", text.encode("ascii")
+    text = ("#!/bin/sh\n"
+            "# Starts Zenith with the belt v1 engine (--belt-engine=v1) and the 0.3.3 bridge optimizations\n"
+            "# off for this run only (--bridge-bs, --bridge-perf, --bridge-session, --dh-narrow-inval);\n"
+            "# extra arguments are passed on.\n"
+            f'exec "$(dirname "$0")/{exe}" -- {V1_ARGS_TEXT} "$@"\n')
+    return V1_LAUNCHER + ".sh", text.encode("ascii")
+
+
 def package(godot, platform, version, addons=(), channel="public", models=(), windows_template=None,
             vendor_runtimes=None, ship_nvidia=False, shader_baker=False, extra_packs=(),
-            pack_textures="webp"):
+            pack_textures="webp", allow_missing_native=False):
     preset, exe = PRESETS[platform]
+    # Before the export: a missing library stops here, not after minutes of exporting.
+    if not allow_missing_native:
+        require_native(platform)
     dev = channel == "dev"
     folder = ROOT / "dist" / f"Zenith-{version}{'-dev' if dev else ''}-{platform}{'-unsupported' if platform in UNSUPPORTED else ''}"
     if folder.exists():
@@ -862,8 +1068,8 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
         with_dev_feature(godot, preset, folder / exe, export_fn)
     else:
         export_fn(godot, preset, folder / exe)
+    copy_native_libraries(folder, platform=platform, allow_missing=allow_missing_native)
     if platform == "windows":
-        copy_native_libraries(folder)
         if vendor_runtimes:
             copy_vendor_runtimes(vendor_runtimes, folder)
         if vendor_runtimes and ship_nvidia:
@@ -880,7 +1086,12 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
         else:
             shutil.copy2(ROOT / src, folder / dst)
     shown = "Zenith.app" if platform == "macos" else exe
-    start = START_HERE.format(version=version, exe=shown) + (START_HERE_DEV if dev else "")
+    launcher, launcher_bytes = v1_launcher(platform, exe)
+    (folder / launcher).write_bytes(launcher_bytes)
+    start = (START_HERE.format(version=version, exe=shown)
+             + START_HERE_V1.format(launcher=launcher, exe=shown,
+                                    extra=START_HERE_V1_MAC.format(launcher=launcher) if platform == "macos" else "")
+             + (START_HERE_DEV if dev else ""))
     (folder / "START HERE.txt").write_text(start, encoding="utf-8")
     if platform in UNSUPPORTED:
         what, body = UNSUPPORTED[platform]
@@ -939,10 +1150,12 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--godot", default=default_godot())
+    parser.add_argument("--godot", default=default_godot(),
+                        help="the Godot 4.8 editor to export with (default: $GODOT, else our 4.8 build in "
+                             "art-src/godot-build/out/4.8-clang/)")
     parser.add_argument("--platform", choices=list(PRESETS) + ["supported", "unsupported", "all"], default="windows")
     parser.add_argument("--channel", choices=CHANNELS, default="public",
-                        help="public (the release; no testing tools) or dev (the performance test and debug menu)")
+                        help="public (the release; no testing tools) or dev (dev: the performance test and debug menu)")
     parser.add_argument("--addon", action="append", default=[], help="a local add-on folder to bundle, :off for off (repeatable)")
     parser.add_argument("--no-addons", action="store_true", help="bundle no add-ons")
     parser.add_argument("--addons-dry-run", action="store_true",
@@ -966,6 +1179,9 @@ def main():
     parser.add_argument("--ship-nvidia", action="store_true",
                         help="with --vendor-runtimes: also put Zenith's Streamline build (<dir>/streamline-built/) in the "
                              "Windows x86_64 download's vendor/nvidia/ (never nvngx_dlss.dll); default off")
+    parser.add_argument("--allow-missing-native", action="store_true",
+                        help="package a platform whose native library (client/native/bin) is missing or wrong without "
+                             "it, as before (belt_sim.gd only); default: such a platform stops the build")
     parser.add_argument("--shader-baker", action="store_true",
                         help="bake shaders into the pck at export (Godot's shader baker; Windows and Linux; opens "
                              "an editor window for the export); default off")
@@ -1006,10 +1222,12 @@ def main():
     groups = {"all": list(PRESETS), "supported": SUPPORTED, "unsupported": list(UNSUPPORTED)}
     models = bundled_models(args.models) if args.models else []
     addons = gather_addons(args)
-    for platform in groups.get(args.platform, [args.platform]):
+    platforms = groups.get(args.platform, [args.platform])
+    require_godot_48(args.godot, platforms, template)
+    for platform in platforms:
         package(args.godot, platform, version, addons, args.channel, models, template,
                 vendor if platform == "windows" else None, args.ship_nvidia, args.shader_baker, args.extra_pack,
-                args.pack_textures)
+                args.pack_textures, args.allow_missing_native)
 
 
 if __name__ == "__main__":

@@ -46,8 +46,10 @@ end
 -- causes, `split` a splitter step's reads, `pc_ids` a packed drift check's ids, `bfar` a far lane's contents), per
 -- client (its port; 0 none). Module-local, counting only: nothing read from it changes storage or what is sent, so
 -- peers may differ. Off: one test of `BY.on` a part or a read.
-local BY = { on = false, t0 = 0, per = {}, base = nil }
+local BY = { on = false, t0 = 0, per = {}, base = nil, causes = nil }
 M.bytes = BY
+local CAUSE_KEYS = { "dc_packed_interior", "dc_rot_interior", "anc_out_retry", "anc_pnet_probe", "anc_craft_verif_sum" }
+M.CAUSE_KEYS = CAUSE_KEYS
 
 local function by_client()
   local s = storage.f3d
@@ -65,6 +67,18 @@ function M.count_read(cause)
   if BY.on then
     local r = by_client().r
     r[cause] = (r[cause] or 0) + 1
+  end
+end
+
+-- One bounded diagnostic cause count (fixed keys in BY.causes; zero allocations when BY.on is false).
+function M.count_cause(key, n)
+  if BY.on then
+    local c = BY.causes
+    if not c then
+      c = {}
+      BY.causes = c
+    end
+    c[key] = (c[key] or 0) + (n or 1)
   end
 end
 
@@ -122,7 +136,7 @@ end
 -- The text of one part: its fields' ranges written as JSON lists. The lists hold the numbers' text
 -- already (S, where they are written), so each range is one table.concat in C, no loop over the
 -- numbers here (the perfbridge2 round: that loop was most of bse.text, 6-10 ms an update at -62,-26).
-local PART_FIELDS = { "lm", "sl", "ew", "sh", "pc", "pu", "dl", "of", "sx", "lg", "ss", "sv", "sb", "gs", "gr" }
+local PART_FIELDS = { "lm", "sl", "ew", "sh", "pc", "pu", "dl", "of", "sx", "lg", "ss", "sv", "sb", "gs", "gr", "sp", "pf", "gh" }
 local FIELD_HEAD = {}
 for _, field in ipairs(PART_FIELDS) do
   FIELD_HEAD[field] = ',"' .. field .. '":['
@@ -212,10 +226,17 @@ local BIN_FIELDS = { "lm", "sl", "ew", "sh", "pc", "pu", "dl", "of" }
 local BIN_STRIDE = { lm = 12, sl = 0, ew = 4, sh = 2, pc = 5, pu = 3, dl = 1, of = 2 }
 local BIN_KEYED = { lm = true, sl = true, ew = true, sh = true, pc = true, pu = true, dl = true }
 
+local function as_num(v)
+  if type(v) == "number" then
+    return v
+  end
+  return tonumber(v)
+end
+
 -- A lane key (a number or its text) as the belt's unit number and line index: 0 is 0, 0; minus a
 -- key (lm's next leading out) has the line negative.
 local function lane_pair(key)
-  local v = tonumber(key)
+  local v = as_num(key)
   if v == 0 then
     return 0, 0
   end
@@ -226,14 +247,20 @@ local function lane_pair(key)
 end
 
 local bin_tmp = {}
+local bin_out = {}
+local bin_names = {}
 local SCHED_FIELDS = { "ss", "sv", "sb", "gs" }
 -- Numbers a record of each (belt_sim_sched.lua).
 M.SCHED_STRIDE = { ss = 11, sv = 12, sb = 2, gs = 6 }
 
 function M.part_bin(scalars, k, number, part, width)
   local pack, run_format = string.pack, transport.run_format
-  local out = { pack("<I4I4I4I4I4i4i4I4I4", k, number, scalars[1], scalars[2], scalars[3], scalars[4], scalars[5],
-    scalars[6], scalars[7]) }
+  local out = bin_out
+  for j = #out, 1, -1 do
+    out[j] = nil
+  end
+  out[1] = pack("<I4I4I4I4I4i4i4I4I4", k, number, scalars[1], scalars[2], scalars[3], scalars[4], scalars[5],
+    scalars[6], scalars[7])
   local sizes = BY.on and { head = #out[1] } or nil
   local tmp = bin_tmp
   for _, field in ipairs(BIN_FIELDS) do
@@ -291,7 +318,7 @@ function M.part_bin(scalars, k, number, part, width)
   -- qu: the items' unique ids as a block, then their quality names joined by commas (u32 bytes, the text).
   local ranges = part.qu
   local at = #out + 1
-  local names, n = {}, 0
+  local names, n = bin_names, 0
   for r = 1, #ranges, 3 do
     local list = ranges[r]
     for y = ranges[r + 1], ranges[r + 2], 2 do
@@ -305,15 +332,21 @@ function M.part_bin(scalars, k, number, part, width)
   for j = n, 1, -1 do
     tmp[j] = nil
   end
-  local text = table.concat(names, ",")
+  local text = n > 0 and table.concat(names, ",", 1, n) or ""
+  for j = n, 1, -1 do
+    names[j] = nil
+  end
   out[#out + 1] = pack("<I4", #text) .. text
   if sizes then
     sizes.qu = piece_bytes(out, at, #out)
   end
   -- sx (wire version 5): its records' numbers as they are.
-  ranges = part.sx
-  local lg = part.lg
-  local with_gr = transport.binary(8) and part.gr ~= nil and #part.gr > 0
+  ranges = part.sx or {}
+  local lg = part.lg or {}
+  local with_gh = transport.binary(10) and part.gh ~= nil and #part.gh > 0
+  local with_pf = with_gh or (transport.binary(10) and part.pf ~= nil and #part.pf > 0)
+  local with_sp = with_pf or (transport.binary(9) and part.sp ~= nil and #part.sp > 0)
+  local with_gr = with_sp or (transport.binary(8) and part.gr ~= nil and #part.gr > 0)
   local with_gs = with_gr or (transport.binary(8) and part.gs ~= nil and #part.gs > 0)
   local with_sched = with_gs or (transport.binary(7) and ((part.ss and #part.ss > 0) or (part.sv and #part.sv > 0)
     or (part.sb and #part.sb > 0)))
@@ -363,7 +396,6 @@ function M.part_bin(scalars, k, number, part, width)
       if field == "gs" and not with_gs then
         break
       end
-      at = #out + 1
       local rs = part[field] or {}
       at = #out + 1
       n = 0
@@ -388,7 +420,7 @@ function M.part_bin(scalars, k, number, part, width)
   -- gr (wire version 8): whole group reads, their numbers as they are.
   if with_gr then
     at = #out + 1
-    local rs = part.gr
+    local rs = part.gr or {}
     n = 0
     for r = 1, #rs, 3 do
       local list = rs[r]
@@ -402,14 +434,85 @@ function M.part_bin(scalars, k, number, part, width)
     for j = n, 1, -1 do
       tmp[j] = nil
     end
-    if sizes then
+    if sizes and n > 0 then
       sizes.gr = piece_bytes(out, at, #out)
+    end
+  end
+  -- sp (wire version 9): spoiling items' spoil_ticks (`[uid, spoil_tick, ...]`).
+  if with_sp then
+    at = #out + 1
+    local rs = part.sp or {}
+    n = 0
+    for r = 1, #rs, 3 do
+      local list = rs[r]
+      for y = rs[r + 1], rs[r + 2] do
+        n = n + 1
+        tmp[n] = list[y]
+      end
+    end
+    out[#out + 1] = pack("<BI4", width, n)
+    transport.pack_runs(out, tmp, 1, n, width)
+    for j = n, 1, -1 do
+      tmp[j] = nil
+    end
+    if sizes and n > 0 then
+      sizes.sp = piece_bytes(out, at, #out)
+    end
+  end
+  -- pf (wire version 10): piece fingerprints (`[unit, line, tick, total, mid_pos, hash, ...]`).
+  if with_pf then
+    at = #out + 1
+    local rs = part.pf or {}
+    n = 0
+    for r = 1, #rs, 3 do
+      local list, a, b = rs[r], rs[r + 1], rs[r + 2]
+      for x = a, b, 5 do
+        tmp[n + 1], tmp[n + 2] = lane_pair(list[x])
+        tmp[n + 3] = list[x + 1]
+        tmp[n + 4] = list[x + 2]
+        tmp[n + 5] = list[x + 3]
+        tmp[n + 6] = list[x + 4]
+        n = n + 6
+      end
+    end
+    out[#out + 1] = pack("<BI4", width, n)
+    transport.pack_runs(out, tmp, 1, n, width)
+    for j = n, 1, -1 do
+      tmp[j] = nil
+    end
+    if sizes and n > 0 then
+      sizes.pf = piece_bytes(out, at, #out)
+    end
+  end
+  -- gh (wire version 10 optional trailing block when hello gh=1): homogeneous full belt runs, 8 ints/record.
+  if with_gh then
+    at = #out + 1
+    n = 0
+    ranges = part.gh
+    for r = 1, #ranges, 3 do
+      local list = ranges[r]
+      for y = ranges[r + 1], ranges[r + 2] do
+        n = n + 1
+        tmp[n] = list[y]
+      end
+    end
+    out[#out + 1] = pack("<BI4", width, n)
+    transport.pack_runs(out, tmp, 1, n, width)
+    for j = n, 1, -1 do
+      tmp[j] = nil
+    end
+    if sizes and n > 0 then
+      sizes.gh = piece_bytes(out, at, #out)
     end
   end
   if sizes then
     add_sizes(sizes)
   end
-  return table.concat(out)
+  local res = table.concat(out)
+  for j = #out, 1, -1 do
+    out[j] = nil
+  end
+  return res
 end
 
 local function is_near_unit(b, sc, near_r, unit)
@@ -435,27 +538,55 @@ function M.build_parts(b, p, period, fr, work, loading, most, near_spool, walk_n
   local parts = {}
   local cur, size = nil, 0
   local function new_part()
-    cur = { lm = {}, sl = {}, qu = {}, pc = {}, pu = {}, dl = {}, of = {}, ew = {}, sh = {}, sx = {}, lg = {}, ss = {}, sv = {},
-      sb = {}, gs = {}, gr = {} }
+    cur = { lm = {}, sl = {}, qu = {}, pc = {}, pu = {}, pf = {}, gh = {}, dl = {}, of = {}, ew = {}, sh = {}, sx = {}, lg = {},
+      ss = {}, sv = {}, sb = {}, gs = {}, gr = {}, sp = {} }
     parts[#parts + 1] = cur
     size = 0
   end
   new_part()
-  -- (A range: list, from, to; one after another in the part's field.)
+  -- (A range: list, from, to; coalesced for fixed-stride fields so part_text does one C concat per part.)
   local function add(field, list, from, to)
     if size > 0 and size + (to - from + 1) > most then
       new_part()
     end
     local out = cur[field]
     local m = #out
-    out[m + 1], out[m + 2], out[m + 3] = list, from, to
+    if field ~= "sl" and m > 0 and out[m - 2] == list and out[m] + 1 == from then
+      out[m] = to
+    else
+      out[m + 1], out[m + 2], out[m + 3] = list, from, to
+    end
     size = size + (to - from + 1)
   end
   local dl, of, lm, sl, qu, ew, sh, pc, sx = p.dl, p.of, p.lm, p.sl, p.qu, p.ew, p.sh, p.pc, p.sx or {}
   local lg = p.lg or {}
-  local ss, sv, sb, gs, gr = p.ss or {}, p.sv or {}, p.sb or {}, p.gs or {}, p.gr or {}
+  local ss, sv, sb, gs, gr, sp, pf, gh = p.ss or {}, p.sv or {}, p.sb or {}, p.gs or {}, p.gr or {}, p.sp or {}, p.pf or {}, p.gh or {}
+  local c_gh = storage and storage.f3d and storage.f3d.client and storage.f3d.client.gh == true
+  -- Recheck at assembly in case a reconnect downgraded an in-flight payload or pf_verify/gh turned off.
+  if (transport.binary(2) and not transport.binary(10)) or M.O.pf_verify == false then
+    pf = {}
+  end
+  if not c_gh or (transport.binary(2) and not transport.binary(10)) or M.O.hrun_compress == false then
+    gh = {}
+  end
+  local pf_at, pf_used
+  if #pf > 0 then
+    pf_at, pf_used = {}, {}
+    for z = 1, #pf, 5 do
+      local pk = as_num(pf[z])
+      local pt = as_num(pf[z + 1])
+      if pk and pt then
+        local by_t = pf_at[pk]
+        if not by_t then
+          by_t = {}
+          pf_at[pk] = by_t
+        end
+        by_t[pt] = z
+      end
+    end
+  end
   -- (pc 7 wide here: the last two its packed lane's front and back ids, 0 when not packed, sent in
-  -- `pu` in the same part.)
+  -- `pu` in the same part; matching `pf` fingerprint records ride in the same part as their `pc`.)
   local pu = {}
   local function emit_pc(y)
     add("pc", pc, y, y + 4)
@@ -464,11 +595,31 @@ function M.build_parts(b, p, period, fr, work, loading, most, near_spool, walk_n
       pu[m + 1], pu[m + 2], pu[m + 3] = pc[y], pc[y + 5], pc[y + 6]
       local out = cur.pu
       local k = #out
-      out[k + 1], out[k + 2], out[k + 3] = pu, m + 1, m + 3
+      if k > 0 and out[k - 2] == pu and out[k] == m then
+        out[k] = m + 3
+      else
+        out[k + 1], out[k + 2], out[k + 3] = pu, m + 1, m + 3
+      end
       size = size + 3
     end
+    if pf_at then
+      local pk = as_num(pc[y])
+      local by_t = pk and pf_at[pk]
+      local z = by_t and by_t[as_num(pc[y + 1])]
+      if z and not pf_used[z] then
+        pf_used[z] = true
+        local out = cur.pf
+        local k = #out
+        if k > 0 and out[k - 2] == pf and out[k] + 1 == z then
+          out[k] = z + 4
+        else
+          out[k + 1], out[k + 2], out[k + 3] = pf, z, z + 4
+        end
+        size = size + 5
+      end
+    end
   end
-  local est = #dl + #of + #lm + #sl + #qu + #ew + #sh + #sx + #lg + #ss + #sv + #sb + #gs + #gr + #pc + ceil(#pc / 7) * 3
+  local est = #dl + #of + #lm + #sl + #qu + #sp + #ew + #sh + #sx + #lg + #ss + #sv + #sb + #gs + #gr + #pc + #pf + ceil(#pc / 7) * 3
   local use_near = near_spool and sc and est > most
   local near_u, near_k
   if use_near then
@@ -483,7 +634,7 @@ function M.build_parts(b, p, period, fr, work, loading, most, near_spool, walk_n
       return v
     end
     near_k = function(k)
-      local v = tonumber(k)
+      local v = as_num(k)
       return near_u(v and floor((v - 1) / LANE_KEYS) or 0)
     end
   end
@@ -534,6 +685,12 @@ function M.build_parts(b, p, period, fr, work, loading, most, near_spool, walk_n
         add("gs", gs, y, y + 5)
       end
     end
+    -- (gh: homogeneous full belt runs, 8 numbers a record; banded by the group's id.)
+    for y = 1, #gh, 8 do
+      if not filter or near_k(gh[y]) == want then
+        add("gh", gh, y, y + 7)
+      end
+    end
     -- (gr: whole group reads, a lane a range, [gid, tick, lanes, seq, key, n, items x 4]; banded by the group's id.)
     x = 1
     while x <= #gr do
@@ -546,6 +703,9 @@ function M.build_parts(b, p, period, fr, work, loading, most, near_spool, walk_n
     if not want then
       for y = 1, #qu, 2 do
         add("qu", qu, y, y + 1)
+      end
+      for y = 1, #sp, 64 do
+        add("sp", sp, y, math.min(#sp, y + 63))
       end
       -- (ss / sv / sb: the sources' schedule, after the metas (an ss goes with its belt's lm), a few records a range.)
       for y = 1, #ss, 44 do
@@ -575,6 +735,14 @@ function M.build_parts(b, p, period, fr, work, loading, most, near_spool, walk_n
     for y = 1, #pc, 7 do
       if not filter or near_k(pc[y]) == want then
         emit_pc(y)
+      end
+    end
+    if pf_at then
+      for z = 1, #pf, 5 do
+        if not pf_used[z] and (not filter or near_k(pf[z]) == want) then
+          pf_used[z] = true
+          add("pf", pf, z, z + 4)
+        end
       end
     end
   end

@@ -4,10 +4,10 @@ extends RefCounted
 ## to every player in that game, makes the change; Zenith only carries the messages (`ext`,
 ## PROTOCOL.md "Messages for add-ons and their mods") and never looks inside them.
 ##
-## A channel is a Factorio mod's name, optionally followed by "/" and a topic ("zenith-sprint",
-## "zenith-sprint/state"). The add-on opens the channels it talks on; one add-on holds a channel at a
+## A channel is a Factorio mod's name, optionally followed by "/" and a topic ("my-mod",
+## "my-mod/state"). The add-on opens the channels it talks on; one add-on holds a channel at a
 ## time, and only it hears that channel's messages. Messages are best-effort: send the state you want
-## ("sprint on") and repeat it while it holds, and let the mod time it out.
+## ("boost on") and repeat it while it holds, and let the mod time it out.
 
 ## A message from the mod on one of this add-on's channels; `data` as the mod sent it (JSON: a
 ## Dictionary, Array, String, float or bool).

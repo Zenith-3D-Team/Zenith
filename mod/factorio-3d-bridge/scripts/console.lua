@@ -238,13 +238,91 @@ function commands.cheat(words)
   return lines
 end
 
+function commands.editor(_words)
+  local p = M.player()
+  if not p or not p.valid then
+    return { "The map editor needs a connected Factorio player (start with --player or use RCON)." }
+  end
+  local ok, err = pcall(function()
+    p.toggle_map_editor()
+  end)
+  if not ok then
+    return { "Could not toggle map editor: " .. tostring(err) }
+  end
+  local ok_ctrl, ctrl = pcall(function()
+    return p.controller_type
+  end)
+  if ok_ctrl and defines and defines.controllers and ctrl == defines.controllers.editor then
+    return { "Map editor enabled" }
+  elseif ok_ctrl and defines and defines.controllers then
+    return { "Map editor disabled" }
+  end
+  return { "Toggled map editor" }
+end
+
+function commands.screenshot(words)
+  local x = words[1] and tonumber(words[1]) or nil
+  local y = words[2] and tonumber(words[2]) or nil
+  local zoom = words[3] and tonumber(words[3]) or nil
+  if words[1] and (not x or not y) then
+    return { "/screenshot [x y zoom]: takes a screenshot of the game's view" }
+  end
+  local opts = {}
+  local c = puppet.get()
+  local p = M.player()
+  if p and p.valid then
+    opts.player = p
+  end
+  if c and c.valid then
+    opts.surface = c.surface
+  end
+  if x and y then
+    opts.position = { x = x, y = y }
+  elseif c and c.valid then
+    opts.position = c.position
+  end
+  if zoom and zoom > 0 then
+    opts.zoom = zoom
+  end
+  local ok, err = pcall(function()
+    game.take_screenshot(opts)
+  end)
+  if not ok then
+    return { "Could not take screenshot: " .. tostring(err) }
+  end
+  return { "Screenshot requested" }
+end
+
+function commands.whisper(words, raw_args)
+  local target_name = words[1]
+  local msg = raw_args and raw_args:match("^%S+%s+(.+)$") or ""
+  if not target_name or msg == "" then
+    return { "/whisper <player> <message>: to one player" }
+  end
+  local ok_get, target = pcall(game.get_player, target_name)
+  if not ok_get or not target or not target.valid then
+    return { 'Player "' .. tostring(target_name) .. '" was not found.' }
+  end
+  local sender_p = M.player()
+  local sender = (sender_p and sender_p.valid and sender_p.name) or "Server"
+  local ok_send, err = pcall(function()
+    target.print(string.format("%s (whisper): %s", sender, msg))
+  end)
+  if not ok_send then
+    return { "Could not whisper: " .. tostring(err) }
+  end
+  return { string.format("Whispered to %s: %s", target.name, msg) }
+end
+
+commands.w = commands.whisper
+
 ---------------------------------------------------------------------------------------------
 -- /f3d-debug: the client's debug menu (debug_menu.gd): the time of day, the day/night cycle, the
 -- game's speed, pausing, and moving the character to a spot. Every reply carries the state (`dbg`,
 -- M.debug_state), so the menu shows what the game has, not what it asked for.
 
 -- game.speed's range here; past these the client's drawn clock can't keep up anyway.
-local SPEED_MIN, SPEED_MAX = 0.05, 16
+local SPEED_MIN, SPEED_MAX = 1 / 60, 16
 
 local function debug_surface()
   local c = puppet.get()
@@ -323,7 +401,7 @@ commands["f3d-debug"] = function(words)
     surface.freeze_daytime = on
     return { (on and "The day/night cycle on %s is frozen" or "The day/night cycle on %s runs"):format(surface.name) }
   elseif what == "speed" then
-    local v = tonumber(words[2])
+    local v = words[2] == "1/60" and SPEED_MIN or tonumber(words[2])
     if not v or v ~= v then
       return { string.format("/f3d-debug speed <%g-%g>: 1 is normal", SPEED_MIN, SPEED_MAX) }
     end
@@ -374,16 +452,17 @@ end
 -- console commands here, dbg = M.debug_state() after /f3d-debug}.
 
 function M.run(cmd)
-  local text = tostring(cmd.text or ""):gsub("^%s*/", "")
+  local text = tostring(cmd.text or ""):gsub("^%s*/?", ""):gsub("^%s+", "")
   local words = words_of(text)
   local name = table.remove(words, 1) or ""
+  local raw_args = text:match("^%S+%s*(.*)$") or ""
   local reply = { t = "cmdr", id = math.floor(tonumber(cmd.id) or 0) }
   local fn = commands[name]
   if not M.allowed(M.from_player) then
     reply.l = { "Console commands are for admins in a multiplayer game" }
     reply.na = 1
   elseif fn then
-    local ok, lines = pcall(fn, words)
+    local ok, lines = pcall(fn, words, raw_args)
     reply.l = ok and lines or { "Error: " .. tostring(lines) }
     if name == "f3d-debug" then
       local got, state = pcall(M.debug_state)

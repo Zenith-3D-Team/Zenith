@@ -286,6 +286,94 @@ static func window(title: String, closable := false) -> Array:
 	return [frame, box, close]
 
 
+static func is_ctrl_f(event: InputEvent) -> bool:
+	var key := event as InputEventKey
+	return key != null and key.pressed and not key.echo and key.ctrl_pressed and not key.alt_pressed and not key.meta_pressed and (key.keycode == KEY_F or key.physical_keycode == KEY_F)
+
+
+static func is_escape(event: InputEvent) -> bool:
+	var key := event as InputEventKey
+	return key != null and key.pressed and not key.echo and (key.keycode == KEY_ESCAPE or key.physical_keycode == KEY_ESCAPE)
+
+
+## Adds a top-right magnifier button + collapsible search LineEdit into a title bar, keeping any close button last.
+static func title_search(bar: HBoxContainer, has_close: bool, on_change: Callable, placeholder := "Search...") -> Dictionary:
+	var close_btn: Node = bar.get_child(bar.get_child_count() - 1) if has_close and bar.get_child_count() > 0 else null
+	var search_box := textbox("", placeholder)
+	search_box.name = "SearchBox"
+	search_box.visible = false
+	search_box.clear_button_enabled = true
+	search_box.custom_minimum_size.x = Kit.px(180)
+	var search_btn := Kit.close_button()
+	search_btn.name = "SearchButton"
+	search_btn.tooltip_text = "Search (Ctrl+F)"
+	var search_icon := GuiAssets.core_sprite("icons/search.png")
+	search_btn.icon = search_icon
+	search_btn.text = "" if search_icon != null else "?"
+	bar.add_child(search_box)
+	bar.add_child(search_btn)
+	if close_btn != null:
+		bar.move_child(close_btn, bar.get_child_count() - 1)
+
+	var open_fn := func() -> void:
+		search_box.visible = true
+		search_box.grab_focus()
+		search_box.select_all()
+
+	var close_fn := func() -> void:
+		var had_text := search_box.text != ""
+		if had_text:
+			search_box.text = ""
+			if on_change.is_valid():
+				on_change.call("")
+		search_box.visible = false
+		if search_box.has_focus():
+			search_box.release_focus()
+
+	var toggle_fn := func() -> void:
+		if search_box.visible:
+			close_fn.call()
+		else:
+			open_fn.call()
+
+	var esc_fn := func() -> bool:
+		if search_box.text != "":
+			search_box.text = ""
+			if on_change.is_valid():
+				on_change.call("")
+			return true
+		if search_box.visible:
+			search_box.visible = false
+			if search_box.has_focus():
+				search_box.release_focus()
+			return true
+		return false
+
+	var on_text := func(new_text: String) -> void:
+		if on_change.is_valid():
+			on_change.call(new_text)
+
+	var on_box_input := func(ev: InputEvent) -> void:
+		if is_escape(ev):
+			if esc_fn.call():
+				search_box.get_viewport().set_input_as_handled()
+		elif is_ctrl_f(ev):
+			search_box.select_all()
+			search_box.get_viewport().set_input_as_handled()
+
+	search_btn.pressed.connect(toggle_fn)
+	search_box.text_changed.connect(on_text)
+	search_box.gui_input.connect(on_box_input)
+	return {
+		"button": search_btn,
+		"box": search_box,
+		"open": open_fn,
+		"close": close_fn,
+		"toggle": toggle_fn,
+		"handle_escape": esc_fn,
+	}
+
+
 ## Factorio's dialog button row: back (grey arrow left) on the left, the confirm button (green
 ## arrow right) on the right, a drag handle between. Returns [row, back, confirm]; either text ""
 ## leaves that button out.

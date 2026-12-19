@@ -17,14 +17,54 @@ var heads := PackedVector3Array()
 var tails := PackedVector3Array()
 var index := {}
 ## Per bone, its turn (Euler angles, radians, YXZ), set each frame by the animation.
-var turns := PackedVector3Array()
+var _turns_buf := PackedVector3Array()
+var turns: PackedVector3Array:
+	get:
+		if _ext_valid and _ext_native != null:
+			return _ext_native.call(&"pose_turns")
+		if _native != null:
+			return _native.call(&"pose_turns")
+		return _turns_buf
+	set(v):
+		_turns_buf = v
+		if _native != null:
+			_native.call(&"pose_set_turns", v)
 ## Moves the whole body (tiles), after `body_turn`.
 var root_offset := Vector3.ZERO
 ## Turns the whole body about `body_pivot` (falling over).
 var body_turn := Basis.IDENTITY
 var body_pivot := Vector3.ZERO
 ## Per bone: rest pose -> posed, in the model's frame.
-var skins: Array[Transform3D] = []
+var _skins_buf: Array[Transform3D] = []
+var skins: Array[Transform3D]:
+	get:
+		if _ext_valid and _ext_native != null:
+			var s: Variant = _ext_native.call(&"pose_skins")
+			if s is Array:
+				var out: Array[Transform3D] = []
+				out.assign(s)
+				return out
+		if _native != null:
+			var s2: Variant = _native.call(&"pose_skins")
+			if s2 is Array:
+				var out2: Array[Transform3D] = []
+				out2.assign(s2)
+				return out2
+		return _skins_buf
+	set(v):
+		_skins_buf = v
+var _native: RefCounted = null
+var _ext_native: RefCounted = null
+var _ext_rows: Array[Vector4] = []
+var _ext_valid := false
+
+
+func _ensure_native() -> RefCounted:
+	if _native == null and ClassDB.class_exists(&"CharacterRigNative"):
+		_native = ClassDB.instantiate(&"CharacterRigNative")
+		if not names.is_empty():
+			_native.call(&"pose_setup", PackedStringArray(names), parents, heads, tails)
+	return _native
 
 
 func load_rig(model: String) -> bool:
@@ -39,38 +79,76 @@ func load_rig(model: String) -> bool:
 		var t: Array = b["tail"]
 		heads.append(Vector3(float(h[0]), float(h[1]), float(h[2])))
 		tails.append(Vector3(float(t[0]), float(t[1]), float(t[2])))
-	turns.resize(names.size())
-	skins.resize(names.size())
+	_turns_buf.resize(names.size())
+	_skins_buf.resize(names.size())
+	_ext_valid = false
+	_ext_native = null
+	var nat := _ensure_native()
+	if nat != null and not names.is_empty():
+		nat.call(&"pose_setup", PackedStringArray(names), parents, heads, tails)
 	return not names.is_empty()
 
 
 func clear() -> void:
-	turns.fill(Vector3.ZERO)
+	_ext_valid = false
+	_ext_native = null
+	_turns_buf.fill(Vector3.ZERO)
 	root_offset = Vector3.ZERO
 	body_turn = Basis.IDENTITY
+	var nat := _ensure_native()
+	if nat != null:
+		nat.call(&"pose_clear")
 
 
 ## Adds `amount` of a turn to a bone (poses are sums of weighted layers).
 func add(bone: String, turn: Vector3, amount := 1.0) -> void:
+	_ext_valid = false
+	_ext_native = null
 	var i: int = index.get(bone, -1)
 	if i >= 0:
-		turns[i] += turn * amount
+		_turns_buf[i] += turn * amount
+		var nat := _ensure_native()
+		if nat != null:
+			nat.call(&"pose_add", i, turn, amount)
 
 
 func compute() -> void:
+	_ext_valid = false
+	_ext_native = null
+	var nat := _ensure_native()
+	if nat != null:
+		nat.call(&"pose_set_root", root_offset, body_turn, body_pivot)
+		nat.call(&"pose_compute")
+		return
 	var root := Transform3D(Basis.IDENTITY, root_offset) \
 		* Transform3D(body_turn, body_pivot - body_turn * body_pivot)
 	for i in names.size():
-		var r := Basis.from_euler(turns[i])
+		var r := Basis.from_euler(_turns_buf[i])
 		var local := Transform3D(r, heads[i] - r * heads[i])
-		skins[i] = (skins[parents[i]] if parents[i] >= 0 else root) * local
+		_skins_buf[i] = (_skins_buf[parents[i]] if parents[i] >= 0 else root) * local
+
+
+## Used by CharacterAnim when stepping directly inside its own CharacterRigNative instance.
+func _set_external_pose(nat: RefCounted, ext_rows: Array[Vector4]) -> void:
+	_ext_native = nat
+	_ext_rows = ext_rows
+	_ext_valid = true
 
 
 ## Rows of every bone's matrix for the material's rig_bone (16 bones, the rest at rest).
 func rows() -> Array[Vector4]:
+	if _ext_valid:
+		return _ext_rows
+	var nat := _ensure_native()
+	if nat != null:
+		var res: Variant = nat.call(&"pose_rows")
+		if res is Array:
+			var out: Array[Vector4] = []
+			out.assign(res)
+			return out
 	var out: Array[Vector4] = []
 	for i in 16:
-		var m: Transform3D = skins[i] if i < skins.size() else Transform3D.IDENTITY
+		var m: Transform3D = _skins_buf[i] if i < _skins_buf.size() else Transform3D.IDENTITY
 		var b := m.basis
 		for r in 3:
 			out.append(Vector4(b.x[r], b.y[r], b.z[r], m.origin[r]))
@@ -79,12 +157,22 @@ func rows() -> Array[Vector4]:
 
 ## Where a point of the rest pose on `bone` is now, in the model's frame.
 func point(bone: String, rest: Vector3) -> Vector3:
-	return skins[index[bone]] * rest
+	if _ext_valid and _ext_native != null:
+		return _ext_native.call(&"pose_point", int(index[bone]), rest)
+	var nat := _ensure_native()
+	if nat != null:
+		return nat.call(&"pose_point", int(index[bone]), rest)
+	return _skins_buf[index[bone]] * rest
 
 
 ## A frame carried by `bone`, given in the rest pose (a tool in the hand).
 func frame(bone: String, rest: Transform3D) -> Transform3D:
-	return skins[index[bone]] * rest
+	if _ext_valid and _ext_native != null:
+		return _ext_native.call(&"pose_frame", int(index[bone]), rest)
+	var nat := _ensure_native()
+	if nat != null:
+		return nat.call(&"pose_frame", int(index[bone]), rest)
+	return _skins_buf[index[bone]] * rest
 
 
 func head_of(bone: String) -> Vector3:

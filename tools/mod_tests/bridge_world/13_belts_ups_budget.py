@@ -43,29 +43,43 @@ for sw in ("bs_budget_yield", "budget_account", "spread_bursts"):
 bu_set_perf()
 g.storage.f3d_bs = None
 bu_opts.read_options()
+# A healthy budget (DEFAULT 300): under call_pace a budget <= 160 raises the pace level by itself
+# (budget.pressure(), belt_sim_options.pace_level), so rate 0 alone is only "rate 0" at full budget.
+send({"t": "budget", "u": int(bu_bud.DEFAULT)})
 send({"t": "rate", "l": 0})
 check(tuple(bu_opts.effective_far_tier()) == (False, 96, 1200),
       f"effective_far_tier rate 0: {tuple(bu_opts.effective_far_tier())}")
-# Legacy bs_budget_yield thresholds (with splitter_fix=False) and tight screen_ring thresholds (with splitter_fix=True):
+# Default call_pace=True thresholds (with splitter_fix=True):
+send({"t": "rate", "l": 1})
+check(tuple(bu_opts.effective_far_tier()) == (True, 64, 500),
+      f"effective_far_tier rate 1 (call_pace on, splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
+send({"t": "rate", "l": 2})
+check(tuple(bu_opts.effective_far_tier()) == (True, 36, 280),
+      f"effective_far_tier rate 2 (call_pace on, splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
+send({"t": "rate", "l": 3})
+check(tuple(bu_opts.effective_far_tier()) == (True, 28, 120),
+      f"effective_far_tier rate 3 (call_pace on, splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
+# Legacy bs_budget_yield thresholds (with call_pace=False):
+bu_set_perf(call_pace=False)
 send({"t": "rate", "l": 1})
 check(tuple(bu_opts.effective_far_tier()) == (True, 64, 700),
-      f"effective_far_tier rate 1 (splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
+      f"effective_far_tier rate 1 (call_pace off, splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
 send({"t": "rate", "l": 2})
 check(tuple(bu_opts.effective_far_tier()) == (True, 40, 450),
-      f"effective_far_tier rate 2 (splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
+      f"effective_far_tier rate 2 (call_pace off, splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
 send({"t": "rate", "l": 3})
 check(tuple(bu_opts.effective_far_tier()) == (True, 32, 250),
-      f"effective_far_tier rate 3 (splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
-bu_set_perf(splitter_fix=False)
+      f"effective_far_tier rate 3 (call_pace off, splitter_fix on): {tuple(bu_opts.effective_far_tier())}")
+bu_set_perf(call_pace=False, splitter_fix=False)
 send({"t": "rate", "l": 1})
 check(tuple(bu_opts.effective_far_tier()) == (True, 64, 800),
-      f"effective_far_tier rate 1 (splitter_fix off): {tuple(bu_opts.effective_far_tier())}")
+      f"effective_far_tier rate 1 (call_pace off, splitter_fix off): {tuple(bu_opts.effective_far_tier())}")
 send({"t": "rate", "l": 2})
 check(tuple(bu_opts.effective_far_tier()) == (True, 48, 500),
-      f"effective_far_tier rate 2 (splitter_fix off): {tuple(bu_opts.effective_far_tier())}")
+      f"effective_far_tier rate 2 (call_pace off, splitter_fix off): {tuple(bu_opts.effective_far_tier())}")
 send({"t": "rate", "l": 3})
 check(tuple(bu_opts.effective_far_tier()) == (True, 36, 250),
-      f"effective_far_tier rate 3 (splitter_fix off): {tuple(bu_opts.effective_far_tier())}")
+      f"effective_far_tier rate 3 (call_pace off, splitter_fix off): {tuple(bu_opts.effective_far_tier())}")
 bu_set_perf()
 
 # Explicit /f3d-bs far_tier off or on overrides auto-engagement.
@@ -86,23 +100,33 @@ check(tuple(bu_opts.effective_far_tier()) == (False, 96, 1200),
       f"effective_far_tier with bs_budget_yield=false at rate 3: {tuple(bu_opts.effective_far_tier())}")
 bu_set_perf()
 
-# 3. bound_units(), bound_min >= 32, rate_cap(), and steady_units cap under bs_budget_yield.
+# 3. bound_units(), bound_min >= 32, rate_cap(), and steady_units cap under bs_budget_yield (call_pace on & off).
 send({"t": "budget", "u": 60})
 send({"t": "rate", "l": 2})
 bu_opts.read_options()
+check(int(bu_opts.bound_units()) == 720 and int(bu_opts.rate_cap()) == 12,
+      f"call_pace on rate 2 budget 60 lowers bound_units=720 and rate_cap=12: {(int(bu_opts.bound_units()), int(bu_opts.rate_cap()))}")
+send({"t": "rate", "l": 3})
+check(int(bu_opts.bound_units()) == 540 and int(bu_opts.rate_cap()) == 24,
+      f"call_pace on rate 3 budget 60 lowers bound_units=540 and rate_cap=24: {(int(bu_opts.bound_units()), int(bu_opts.rate_cap()))}")
+bu_set_perf(call_pace=False)
+send({"t": "rate", "l": 2})
 check(int(bu_opts.bound_units()) == 3600 and int(bu_opts.rate_cap()) == 6,
-      f"rate 2 budget 60 keeps bound_units=3600 and rate_cap=6: {(int(bu_opts.bound_units()), int(bu_opts.rate_cap()))}")
+      f"call_pace off rate 2 budget 60 keeps bound_units=3600 and rate_cap=6: {(int(bu_opts.bound_units()), int(bu_opts.rate_cap()))}")
 
 send({"t": "rate", "l": 3})
 check(int(bu_opts.bound_units()) == 720 and int(bu_opts.rate_cap()) == 12,
-      f"rate 3 budget 60 lowers bound_units=720 and relaxes rate_cap=12: {(int(bu_opts.bound_units()), int(bu_opts.rate_cap()))}")
+      f"call_pace off rate 3 budget 60 lowers bound_units=720 and relaxes rate_cap=12: {(int(bu_opts.bound_units()), int(bu_opts.rate_cap()))}")
 
 # Floor safety on bound_units when share is small and budget is at FLOOR.
 send({"t": "budget", "u": 50})
 g.storage.f3d_bs = lua.table_from({"bound": 0.1})
 bu_opts.read_options()
 check(int(bu_opts.bound_units()) == 400,
-      f"rate 3 small share bound_units floors at 400: {int(bu_opts.bound_units())}")
+      f"call_pace off rate 3 small share bound_units floors at 400: {int(bu_opts.bound_units())}")
+bu_set_perf()
+check(int(bu_opts.bound_units()) == 240,
+      f"call_pace on rate 3 small share bound_units floors at 240: {int(bu_opts.bound_units())}")
 
 # Explicit period_max = 6 is honored even at rate 3, budget <= 60.
 g.storage.f3d_bs = lua.table_from({"period_max": 6})
@@ -133,17 +157,50 @@ check(cut_fix == 32 and cut_on == 32 and cut_off == 16,
       f"bound keeps b.cut >= 32 with splitter_fix ({cut_fix}) and bs_budget_yield ({cut_on}) vs {cut_off} off")
 bu_set_perf()
 
-# steady_units cap at rate >= 3.
+# steady_units cap at rate >= 3 (call_pace on & off).
 send({"t": "budget", "u": 60})
 send({"t": "rate", "l": 3})
 lua.execute("storage.f3d.bs = storage.f3d.bs or { belts = {}, lanes = {}, count = 0, work = 0, wset = {}, cset = {}, oset = {}, iset = {}, bre = {}, reload = {}, actors = {}, alist = {}, aseen = {}, wake = {}, nref = {} }")
 lua.execute("storage.f3d.bs.work = 30000")
+plan_pace = int(bu_bs.planned_units())
+bu_set_perf(call_pace=False)
 plan_on = int(bu_bs.planned_units())
 bu_set_perf(bs_budget_yield=False)
 plan_off = int(bu_bs.planned_units())
-check(plan_on == 45 and plan_off > 100,
-      f"steady_units capped at budget*0.75*20=900 (planned={plan_on}) vs uncapped ({plan_off})")
+check(plan_pace == 27 and plan_on == 45 and plan_off > 100,
+      f"steady_units capped: call_pace={plan_pace}(27) legacy={plan_on}(45) uncapped={plan_off}")
 bu_set_perf()
+
+# call_pace helper contracts across rate 0..3 and budget thresholds.
+cp_helpers = lua.eval("""function()
+  local O = package.loaded["scripts.belt_sim_options"]
+  local B = package.loaded["scripts.budget"]
+  storage.f3d_perf = { call_pace = true }
+  local function snap(rl, bud)
+    storage.f3d.rate = rl > 0 and rl or nil
+    B.set({ u = bud })
+    local wl, wf = O.walk_load_cap(1200)
+    return { O.extra_scale(), O.edge_shed(), O.edge_cap(512), O.anchor_cap(256),
+             O.actq_cap() or -1, O.sched_cap(256), wl, wf or -1, O.walk_finds_cap(2) }
+  end
+  local r0 = snap(0, 300)
+  local r1 = snap(1, 200)
+  local r2 = snap(2, 90)
+  local r3 = snap(3, 30)
+  storage.f3d_perf = { call_pace = false }
+  local off = snap(3, 30)
+  storage.f3d.rate = nil
+  storage.f3d_perf = nil
+  return { r0, r1, r2, r3, off }
+end""")()
+check(list(cp_helpers[1].values()) == [1, False, 512, 256, -1, 256, 1200, -1, 2]
+      and list(cp_helpers[2].values()) == [0.6, False, 128, 128, 128, 128, 500, 250, 2]
+      and list(cp_helpers[3].values()) == [0.3, True, 128, 32, 64, 64, 280, 140, 1]
+      and list(cp_helpers[4].values()) == [0.15, True, 128, 16, 24, 24, 150, 80, 1]
+      and list(cp_helpers[5].values()) == [1, False, 512, 256, -1, 256, 1200, -1, 2],
+      f"call_pace helper contracts r0..r3 & off: {[[x for x in cp_helpers[i].values()] for i in range(1, 6)]}")
+check(bool(bu_perf.OPTIONS["call_pace"]) is True and "call_pace" in list(bu_perf.ORDER.values()),
+      "perf.lua: call_pace defaults to true and is in ORDER")
 
 # 4. Near-vs-outer far_tier auto-engagement in live belt_sim ticks across rate 1/2/3.
 bx0, by0 = 8400.5, 8400.5
@@ -191,8 +248,8 @@ check(ft1 is not None
       and int(ring_ins[72].unit_number) in far1,
       f"rate 1 auto far_tier ring=64: near={sorted(near1)} far={sorted(far1)}")
 
-# Legacy ring=48 (rate 2) and ring=36 (rate 3) with splitter_fix=False:
-bu_set_perf(splitter_fix=False)
+# Legacy ring=48 (rate 2) and ring=36 (rate 3) with call_pace=False, splitter_fix=False:
+bu_set_perf(call_pace=False, splitter_fix=False)
 # Rate 2 -> ring 48 (20, 40 near; 52, 72 far).
 send({"t": "rate", "l": 2})
 bu_tick(12)

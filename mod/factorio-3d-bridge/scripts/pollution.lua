@@ -15,7 +15,23 @@ local map = require("scripts.map")
 local puppet = require("scripts.puppet")
 local perf = require("scripts.perf")
 
+if perf.OPTIONS.pol_cache == nil then
+  perf.OPTIONS.pol_cache = true
+  local seen = false
+  for i = 1, #perf.ORDER do
+    if perf.ORDER[i] == "pol_cache" then
+      seen = true
+      break
+    end
+  end
+  if not seen then
+    perf.ORDER[#perf.ORDER + 1] = "pol_cache"
+  end
+end
+
 local M = {}
+
+M.counts = { queries = 0, cache_hits = 0, total_skips = 0, delta_skips = 0, idle_skips = 0 }
 
 local INTERVAL = 300
 local MOVE_INTERVAL = 30
@@ -31,23 +47,75 @@ local MAX_SPARSE = 80
 -- Factorio's default for map_settings.pollution.min_pollution_to_damage_trees.
 local DEFAULT_DAMAGE = 60
 local pol_pos = { 0, 0 }
+local pol_samples = {}  -- si -> { tick = t, map = { [key] = v } }
+local pol_l_buf = {}
+
+local function get_map_pol() return game.map_settings.pollution end
+local function get_min_dmg(p) return p.min_pollution_to_damage_trees end
+local function get_platform(surface) return surface.platform end
+local function get_pollutant_name(surface)
+  local k = surface.pollutant_type
+  return k and k.name
+end
+local function get_total_pol(surface) return surface.get_total_pollution() end
 
 local function settings()
-  local ok, p = pcall(function() return game.map_settings.pollution end)
+  local ok, p = pcall(get_map_pol)
   if not ok or not p then
     return true, DEFAULT_DAMAGE
   end
-  local okd, md = pcall(function() return p.min_pollution_to_damage_trees end)
+  local okd, md = pcall(get_min_dmg, p)
   return p.enabled ~= false, okd and tonumber(md) or DEFAULT_DAMAGE
 end
 
 function M.reset()
+  pol_samples = {}
   local s = storage.f3d
   if not s then
     return
   end
   s.pol_last = nil
   s.pol_sweep = nil
+end
+
+local function surface_total_zero(surface, share)
+  if not share then
+    return false
+  end
+  local ok, total = pcall(get_total_pol, surface)
+  return ok and type(total) == "number" and total <= 0
+end
+
+local function sample_chunk(surface, si, x, y, share, use_pcall)
+  local key = (x + 131072) * 262144 + (y + 131072)
+  if share then
+    local sc = pol_samples[si]
+    if sc and sc.tick == game.tick then
+      local cached = sc.map[key]
+      if cached ~= nil then
+        M.counts.cache_hits = M.counts.cache_hits + 1
+        return cached, key
+      end
+    end
+  end
+  pol_pos[1], pol_pos[2] = x * 32 + 16, y * 32 + 16
+  M.counts.queries = M.counts.queries + 1
+  local v
+  if use_pcall then
+    local okv, raw = pcall(surface.get_pollution, pol_pos)
+    v = (okv and raw) and math.floor(raw + 0.5) or 0
+  else
+    v = math.floor(surface.get_pollution(pol_pos) + 0.5)
+  end
+  if share then
+    local sc = pol_samples[si]
+    if not sc or sc.tick ~= game.tick then
+      sc = { tick = game.tick, map = {} }
+      pol_samples[si] = sc
+    end
+    sc.map[key] = v
+  end
+  return v, key
 end
 
 local function in_square(cx, cy, sq)
@@ -57,7 +125,7 @@ local function in_square(cx, cy, sq)
   return cx >= sq.cx and cx < sq.cx + sq.w and cy >= sq.cy and cy < sq.cy + sq.w
 end
 
-local function sweep_charted(surface, damage, last_sq)
+local function sweep_charted(surface, damage, last_sq, share)
   local s = storage.f3d
   local si = surface.index
   local sw = s.pol_sweep
@@ -79,6 +147,10 @@ local function sweep_charted(surface, damage, last_sq)
   local gate = perf.on("event_gate")
   local interval = gate and EVENT_SWEEP_INTERVAL or SWEEP_INTERVAL
   sw.next_tick = game.tick + interval * math.max(1, rate.factor("pol"))
+  if share and next(sw.sent) == nil and surface_total_zero(surface, true) then
+    M.counts.total_skips = M.counts.total_skips + 1
+    return
+  end
   local c = puppet.get()
   local force = (c and c.force) or (game.forces and game.forces.player)
   local need_rebuild = not sw.list
@@ -117,19 +189,19 @@ local function sweep_charted(surface, damage, last_sq)
     local x, y = list[idx], list[idx + 1]
     idx = idx + 2
     if not in_square(x, y, last_sq) then
-      pol_pos[1], pol_pos[2] = x * 32 + 16, y * 32 + 16
-      local okv, raw = pcall(surface.get_pollution, pol_pos)
-      local v = (okv and raw) and math.floor(raw + 0.5) or 0
-      -- Bijective exact IEEE-754 integer key across Factorio's +-31,250 chunk range (zero string GC).
-      local key = (x + 131072) * 262144 + (y + 131072)
+      local v, key = sample_chunk(surface, si, x, y, share, true)
       local prev = sent[key] or 0
       if v >= 1 then
-        sparse[#sparse + 1] = x
-        sparse[#sparse + 1] = y
-        sparse[#sparse + 1] = v
-        sent[key] = v
-        if #sparse >= MAX_SPARSE * 3 then
-          break
+        if not share or v ~= prev then
+          sparse[#sparse + 1] = x
+          sparse[#sparse + 1] = y
+          sparse[#sparse + 1] = v
+          sent[key] = v
+          if #sparse >= MAX_SPARSE * 3 then
+            break
+          end
+        else
+          M.counts.delta_skips = M.counts.delta_skips + 1
         end
       elseif prev > 0 then
         sparse[#sparse + 1] = x
@@ -152,29 +224,35 @@ function M.tick()
   local s = storage.f3d
   local f = s.focus
   local surface = world.surface()
-  local okp, platform = pcall(function() return surface.platform end)
-  -- Only Nauvis' kind of pollution greys trees and greens lakes: Gleba's spores are another
-  -- pollutant (2.0's LuaSurface.pollutant_type), and Vulcanus, Fulgora and Aquilo have none.
-  local okt, kind = pcall(function()
-    local k = surface.pollutant_type
-    return k and k.name
-  end)
-  local other = okt and kind ~= nil and kind ~= "pollution"
-  local enabled, damage = settings()
-  local disabled = f.r <= 0 or (okp and platform) or other or not enabled
-
+  local share = perf.on("pol_cache")
   local fx, fy = math.floor(f.x / 32), math.floor(f.y / 32)
   local last = s.pol_last
   local due = rate.due("pol", INTERVAL)
-  local prompt = false
-  if not due and f.r > 0 and not disabled then
+  local prompt_geom = false
+  if not due and f.r > 0 then
     if not last or last.si ~= surface.index then
-      prompt = true
+      prompt_geom = true
     elseif math.max(math.abs(fx - last.fx), math.abs(fy - last.fy)) >= MOVE_CHUNKS
         and game.tick - last.tick >= MOVE_INTERVAL then
-      prompt = true
+      prompt_geom = true
     end
   end
+  if share then
+    local sw = s.pol_sweep
+    local sweep_due = f.r > 0 and (not sw or sw.si ~= surface.index or game.tick >= (sw.next_tick or 0))
+    if not due and not prompt_geom and not sweep_due then
+      M.counts.idle_skips = M.counts.idle_skips + 1
+      return
+    end
+  end
+  local okp, platform = pcall(get_platform, surface)
+  -- Only Nauvis' kind of pollution greys trees and greens lakes: Gleba's spores are another
+  -- pollutant (2.0's LuaSurface.pollutant_type), and Vulcanus, Fulgora and Aquilo have none.
+  local okt, kind = pcall(get_pollutant_name, surface)
+  local other = okt and kind ~= nil and kind ~= "pollution"
+  local enabled, damage = settings()
+  local disabled = f.r <= 0 or (okp and platform) or other or not enabled
+  local prompt = prompt_geom and not disabled
 
   if due or prompt then
     if disabled then
@@ -190,32 +268,45 @@ function M.tick()
     local n = math.min(MOST_CHUNKS, math.max(math.ceil(f.r / 32) + 2, sub_r + 4))
     local cx, cy = fx - n, fy - n
     local w = 2 * n + 1
-    local l, any = {}, false
-    for j = 0, w - 1 do
-      local y = (cy + j) * 32 + 16
-      pol_pos[2] = y
-      for i = 0, w - 1 do
-        pol_pos[1] = (cx + i) * 32 + 16
-        local v = math.floor(surface.get_pollution(pol_pos) + 0.5)
-        if v > 0 then
-          any = true
-        end
-        l[#l + 1] = v
-      end
-    end
-    rate.read("pol", w * w)
-    s.pol_last = { tick = game.tick, fx = fx, fy = fy, cx = cx, cy = cy, w = any and w or 0, si = surface.index }
-    if not any then
+    if surface_total_zero(surface, share) then
+      M.counts.total_skips = M.counts.total_skips + 1
+      rate.read("pol", w * w)
+      s.pol_last = { tick = game.tick, fx = fx, fy = fy, cx = cx, cy = cy, w = 0, si = surface.index }
       transport.send_now({ t = "pol", si = surface.index, w = 0 })
     else
-      transport.send_now({ t = "pol", si = surface.index, cx = cx, cy = cy, w = w, l = l, md = math.floor(damage + 0.5) })
+      local l = share and pol_l_buf or {}
+      local ln, any = 0, false
+      local si = surface.index
+      for j = 0, w - 1 do
+        local cj = cy + j
+        for i = 0, w - 1 do
+          local v = sample_chunk(surface, si, cx + i, cj, share, false)
+          if v > 0 then
+            any = true
+          end
+          ln = ln + 1
+          l[ln] = v
+        end
+      end
+      if share then
+        for k = #l, ln + 1, -1 do
+          l[k] = nil
+        end
+      end
+      rate.read("pol", w * w)
+      s.pol_last = { tick = game.tick, fx = fx, fy = fy, cx = cx, cy = cy, w = any and w or 0, si = si }
+      if not any then
+        transport.send_now({ t = "pol", si = si, w = 0 })
+      else
+        transport.send_now({ t = "pol", si = si, cx = cx, cy = cy, w = w, l = l, md = math.floor(damage + 0.5) })
+      end
     end
   elseif disabled then
     s.pol_sweep = nil
   end
 
   if not disabled then
-    sweep_charted(surface, damage, s.pol_last)
+    sweep_charted(surface, damage, s.pol_last, share)
   end
 end
 

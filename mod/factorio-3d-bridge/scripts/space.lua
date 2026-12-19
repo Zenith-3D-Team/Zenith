@@ -443,6 +443,7 @@ local function hub_info(e)
   info.sched = schedule_of(p)
   info.sec = M.sections_of(e)
   info.prov = bit(try(function() return e.providing_to_other_platforms end))
+  info.reqc = bit(try(function() return e.request_missing_construction_materials end))
   info.dest = destinations(e.force)
   -- The force's platform interrupts by name, for "+ Add interrupt" (interrupts.lua).
   info.ints = try(interrupts.names, e.force, "platform")
@@ -519,10 +520,14 @@ function M.rename_interrupt(e, cmd)
   end
 end
 
--- {u, prov?: 0/1, pa?: 0/1}: provide to other platforms; pause the platform.
+-- {u, prov?: 0/1, reqc?: 0/1, pa?: 0/1}: provide to other platforms; request missing construction
+-- materials; pause the platform.
 function M.set_hub(e, cmd)
   if cmd.prov == 0 or cmd.prov == 1 then
     e.providing_to_other_platforms = cmd.prov == 1
+  end
+  if cmd.reqc == 0 or cmd.reqc == 1 then
+    pcall(function() e.request_missing_construction_materials = cmd.reqc == 1 end)
   end
   if cmd.pa == 0 or cmd.pa == 1 then
     platforms.of_surface(e.surface).paused = cmd.pa == 1
@@ -560,19 +565,44 @@ local function launch_targets(e)
   return out
 end
 
--- Adds to gui.rk: st (rocket_silo_status), auto (sends to orbit by itself), to (platforms in orbit
--- that a rocket can go to: [[index, name, state], ...]).
+local function silo_starter_pack(e)
+  local inv = try(function() return e.get_inventory(defines.inventory.rocket_silo_rocket) end)
+  if not inv then
+    return nil, nil
+  end
+  for i = 1, #inv do
+    local stack = inv[i]
+    if stack and stack.valid_for_read then
+      local proto = prototypes.item[stack.name]
+      if proto and proto.type == "space-platform-starter-pack" then
+        local q = try(function() return stack.quality and stack.quality.name end)
+        return stack.name, q
+      end
+    end
+  end
+  return nil, nil
+end
+
+-- Adds to gui.rk: st (rocket_silo_status), auto (sends to orbit by itself), tr (automatic
+-- requests from space platforms, use_transitional_requests), sp (1 if the rocket carries a
+-- space-platform-starter-pack), to (platforms in orbit that a rocket can go to:
+-- [[index, name, state], ...]).
 function M.silo_info(e, rk)
   rk.st = silo_status(e)
   rk.auto = bit(try(function() return e.send_to_orbit_automatically end))
+  rk.tr = bit(try(function() return e.use_transitional_requests end))
+  rk.sp = silo_starter_pack(e) and 1 or 0
   rk.to = launch_targets(e)
   return rk
 end
 
--- {u, auto: 0/1}
+-- {u, auto?: 0/1, tr?: 0/1}
 function M.set_silo(e, cmd)
   if cmd.auto == 0 or cmd.auto == 1 then
     e.send_to_orbit_automatically = cmd.auto == 1
+  end
+  if cmd.tr == 0 or cmd.tr == 1 then
+    pcall(function() e.use_transitional_requests = cmd.tr == 1 end)
   end
 end
 
@@ -817,37 +847,68 @@ function M.smap_request()
   transport.send_now(M.smap_message(c and c.force or game.forces.player))
 end
 
--- {planet?, q?}: Factorio's "new platform": a platform over the planet, waiting for one of the
--- character's starter packs (a rocket silo then takes it up). The pack stays in the inventory
--- until it is launched, as in the game.
+-- {planet?, q?, u?, name?}: Factorio's "new platform": a platform over the planet, waiting for
+-- a starter pack (a rocket silo then takes it up). When `u` names an open rocket silo that
+-- carries a starter pack in its rocket inventory, uses that pack (and its quality) and launches
+-- the rocket immediately if ready. Otherwise uses a pack from the character's main inventory
+-- (which stays in the inventory until launched, as in the game).
 function M.new_platform(cmd)
   local c = puppet.get()
   if not c then
     return
   end
-  local pack
-  local main = c.get_main_inventory()
-  for name, item in pairs(prototypes.item) do
-    if item.type == "space-platform-starter-pack" and main and main.get_item_count(name) > 0 then
-      pack = pack or name
+  local silo
+  local sc = storage.f3d and storage.f3d.screen
+  if cmd.u ~= nil and sc and sc.entity and sc.entity.valid and tonumber(cmd.u) == sc.unit and sc.entity.type == "rocket-silo" then
+    silo = sc.entity
+  end
+  local pack, pack_q
+  local in_silo = false
+  if silo then
+    pack, pack_q = silo_starter_pack(silo)
+    in_silo = pack ~= nil
+  end
+  if not pack then
+    local main = c.get_main_inventory()
+    for name, item in pairs(prototypes.item) do
+      if item.type == "space-platform-starter-pack" and main and main.get_item_count(name) > 0 then
+        pack = pack or name
+      end
     end
   end
   if not pack then
     return puppet.refuse_any("You need a space platform starter pack")
   end
-  local planet = type(cmd.planet) == "string" and cmd.planet ~= "" and cmd.planet or platforms.planet_of(c.surface)
+  local planet = type(cmd.planet) == "string" and cmd.planet ~= "" and cmd.planet
+    or (silo and platforms.planet_of(silo.surface))
+    or platforms.planet_of(c.surface)
   if not (planet and game.planets[planet]) then
     return puppet.refuse_any("Platforms are made over a planet")
   end
   local spec = { planet = planet, starter_pack = pack }
-  if quality_ok(cmd.q) then
-    spec.starter_pack = { name = pack, quality = cmd.q }
+  local q = quality_ok(cmd.q) and cmd.q or (quality_ok(pack_q) and pack_q or nil)
+  if q then
+    spec.starter_pack = { name = pack, quality = q }
+  end
+  if type(cmd.name) == "string" and cmd.name ~= "" then
+    spec.name = cmd.name
   end
   local ok, p = pcall(function() return c.force.create_space_platform(spec) end)
   if not (ok and p) then
     return puppet.refuse_any("Can't make a platform there: " .. tostring(p))
   end
-  puppet.message("New platform " .. p.name .. " over " .. planet .. ": launch its starter pack from a rocket silo")
+  local launched = false
+  if silo and in_silo and try(function() return silo.rocket_silo_status end) == defines.rocket_silo_status.rocket_ready then
+    local lok, lres = pcall(function()
+      return silo.launch_rocket({ type = defines.cargo_destination.space_platform, space_platform = p })
+    end)
+    launched = lok and lres == true
+  end
+  if launched then
+    puppet.message("New platform " .. p.name .. " over " .. planet .. ": launching starter pack")
+  else
+    puppet.message("New platform " .. p.name .. " over " .. planet .. ": launch its starter pack from a rocket silo")
+  end
   platforms.send()
 end
 

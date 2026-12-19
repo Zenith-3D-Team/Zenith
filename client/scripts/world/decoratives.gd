@@ -249,10 +249,7 @@ static var texture_thread := Switches.on("--decor-texture-thread")
 ## --decor-parallel-load=off: holds _kind_mutex across decorative picture loading (one worker at a
 ## time, blocking main-thread index() swaps) as before.
 static var parallel_kind_load := Switches.on("--decor-parallel-load")
-## --native-decor=off: the per-decorative loops of a chunk's build (placement, order, instance buffers) stay
-## in GDScript; else DecorNative (native/belt_sim/src/decor_native.cpp) does them when the library is there.
-static var native_decor := Switches.on("--native-decor")
-## Made once on the main thread (_build); its methods keep no state, so workers share it.
+## Made once on the main thread (_build); its methods keep no state, so workers share it (DecorNative).
 static var _decor_native: Object = null
 ## --decor-sheet=off: keeps flat decoratives as overlapping MultiMeshInstance3Ds per chunk.
 static var sheet_enabled := Switches.on("--decor-sheet")
@@ -260,6 +257,7 @@ static var sheet_enabled := Switches.on("--decor-sheet")
 ## TextureCompressNative (BC3 / FORMAT_DXT5) is active (--native-bc-compress=on/force).
 static var _tex_compress_native: Object = null
 static var _tex_compress_checked := false
+static var _tex_compress_mutex := Mutex.new()
 static var sheet_compress := _init_sheet_compress()
 
 
@@ -274,14 +272,18 @@ static func _native_bc_mode() -> String:
 static func _native_tex_compressor() -> Object:
 	if _native_bc_mode() == "off":
 		return null
+	_tex_compress_mutex.lock()
 	if _tex_compress_native == null and not _tex_compress_checked:
 		if OS.get_thread_caller_id() == OS.get_main_thread_id():
 			_tex_compress_checked = true
 			if NativeLibrary.ensure() and ClassDB.class_exists(&"TextureCompressNative"):
 				_tex_compress_native = ClassDB.instantiate(&"TextureCompressNative")
 		elif ClassDB.class_exists(&"TextureCompressNative"):
+			_tex_compress_checked = true
 			_tex_compress_native = ClassDB.instantiate(&"TextureCompressNative")
-	return _tex_compress_native
+	var out: Object = _tex_compress_native
+	_tex_compress_mutex.unlock()
+	return out
 
 
 static func _use_native_bc3() -> bool:
@@ -302,9 +304,11 @@ static func _init_sheet_compress() -> bool:
 
 
 static func refresh_compress_mode() -> bool:
+	_tex_compress_mutex.lock()
 	_tex_compress_checked = false
 	if _native_bc_mode() == "off":
 		_tex_compress_native = null
+	_tex_compress_mutex.unlock()
 	sheet_compress = _init_sheet_compress()
 	return sheet_compress
 
@@ -454,6 +458,20 @@ const FREE_USEC := 1000
 static var drop_sliced := Switches.on("--unload-hide")
 ## 3D grass (set_grass). Tiles from the character; 0: off.
 var grass_range := 0.0
+## --grass-view-cull=old: 3D grass chunks tested against the view every frame, as before. Otherwise the test
+## runs with the view grown by GRASS_VIEW_MARGIN tiles and again only once the camera, the grass's centre or
+## its chunks have moved on by half that (a chunk shown by the grown view may be drawn a little outside the
+## view: the same picture, a few more triangles).
+static var grass_view_cached := Switches.value("--grass-view-cull", "cached") != "old"
+const GRASS_VIEW_MARGIN := 4.0
+var _gv_planes: Array[Plane] = []  # the view planes of the last full test (not grown)
+var _gv_at := Vector2.INF
+var _gv_range := -1.0
+var _gv_ver := -1  # _grass_ver of the last full test
+var _gv_hills := -1  # GroundHeight.version() of the last full test
+var _grass_ver := 0  # moves on whenever a grass chunk is made, freed or shown without the view test
+## Full view tests of the grass chunks (tests).
+var grass_view_tests := 0
 var grass_wind := false
 var _grass_culled_range := -1.0
 ## Where 3D grass is centred (_grass_centre): the character, or in front of the camera while it leads
@@ -575,7 +593,10 @@ func set_options(on: bool, share: float) -> void:
 	# The sheets the ground draws itself go with the layer.
 	RenderingServer.global_shader_parameter_set(&"f3d_decor_composite_on", 1.0 if on else 0.0)
 	if rebuild:
+		var has_world := world != null and is_instance_valid(world)
 		for c in _lists.keys():
+			if has_world and not world.chunks.has(c):
+				continue
 			_build(c)
 
 
@@ -669,17 +690,35 @@ func _process(delta: float) -> void:
 	_print_grass_stats(delta)
 	_sweep += delta
 	if _sweep >= 2.0 and world != null and _drops.is_empty():
-		_sweep = 0.0
-		for c in _lists.keys():
-			if not world.chunks.has(c):
-				if drop_sliced:
-					_drops.append(c)
-				else:
-					_drop(c)
+		sweep_now()
 	if not _drops.is_empty():
 		tp = Time.get_ticks_usec()
 		_drop_some()
 		Probing.add("dc_drop", tp)
+
+
+## Drops (or hides and queues for sliced freeing) any chunk clutter no longer in `world.chunks`.
+func sweep_now() -> void:
+	_sweep = 0.0
+	if world == null or not is_instance_valid(world):
+		return
+	var queued := {}
+	for c: Vector2i in _drops:
+		queued[c] = true
+	for c: Vector2i in _lists.keys():
+		if not world.chunks.has(c):
+			if drop_sliced:
+				var node: Node3D = _chunks.get(c)
+				if node != null:
+					node.visible = false
+				var gnode: Node3D = _grass.get(c)
+				if gnode != null:
+					gnode.visible = false
+				if not queued.has(c):
+					_drops.append(c)
+					queued[c] = true
+			else:
+				_drop(c)
 
 
 ## The chunks the sweep found gone, dropped FREE_USEC a frame (drop_sliced): after a screenshot zoomed far
@@ -701,11 +740,12 @@ func _drop_some() -> void:
 ## those whose mask may have changed (_restale), then a graphics list's rebuild (_relist).
 func _build_some(t0: int, allow: int) -> void:
 	var built := 0
+	var has_world := world != null and is_instance_valid(world)
 	for c: Vector2i in _restale.keys():
 		if built >= BUILDS_MIN and Time.get_ticks_usec() - t0 > allow / 2:
 			return
 		_restale.erase(c)
-		if _lists.has(c):
+		if _lists.has(c) and (not has_world or world.chunks.has(c)):
 			_build(c, true)
 			built += 1
 	while _relist_at < _relist.size():
@@ -713,7 +753,7 @@ func _build_some(t0: int, allow: int) -> void:
 			return
 		var c := _relist[_relist_at]
 		_relist_at += 1
-		if _lists.has(c):
+		if _lists.has(c) and (not has_world or world.chunks.has(c)):
 			_build(c)
 			built += 1
 	_relist = []
@@ -803,6 +843,7 @@ func _on_behind_visibility(c: Vector2i, drawn: bool) -> void:
 			gnode.visible = false
 		elif _grass_at.is_finite():
 			gnode.visible = _grass_chunk_visible(c, _grass_at)
+		_grass_ver += 1
 
 
 ## Something was built, mined or laid in a chunk: built again next frame if its tiles or entities
@@ -908,14 +949,19 @@ func _upload_mask() -> void:
 	if not _mask_dirty:
 		return
 	_mask_dirty = false
-	if _mask_image == null:
-		_mask_image = Image.create_from_data(MASK_CHUNKS, MASK_CHUNKS * CHUNK, false, Image.FORMAT_RGBA8, _mask_bytes)
-		_mask_texture = ImageTexture.create_from_image(_mask_image)
+	if _mask_bytes.size() != MASK_CHUNKS * MASK_CHUNKS * CHUNK * 4:
+		return
+	# Fresh Image + byte snapshot per upload so a separate render thread never races with mutations.
+	var img := Image.create_from_data(MASK_CHUNKS, MASK_CHUNKS * CHUNK, false, Image.FORMAT_RGBA8, _mask_bytes.duplicate())
+	if img == null or img.is_empty():
+		return
+	_mask_image = img
+	if _mask_texture == null:
+		_mask_texture = ImageTexture.create_from_image(img)
 		RenderingServer.global_shader_parameter_set(&"f3d_decor_mask", _mask_texture)
 		RenderingServer.global_shader_parameter_set(&"f3d_decor_mask_on", 1.0)
 		return
-	_mask_image.set_data(MASK_CHUNKS, MASK_CHUNKS * CHUNK, false, Image.FORMAT_RGBA8, _mask_bytes)
-	_mask_texture.update(_mask_image)
+	_mask_texture.update(img)
 
 
 ## The decoratives on a map tile (their ids, as `dec` lists them, whatever share is drawn): what the
@@ -1016,69 +1062,39 @@ func _cull() -> void:
 	_grass_follow(_grass_centre(at))
 	if at.distance_squared_to(_culled_at) < CULL_STEP * CULL_STEP and distance == _culled_distance:
 		return
-	if not cull_changed:
-		_culled_at = at
-		_culled_distance = distance
-		cull_looked = _chunks.size()
-		for c: Vector2i in _chunks:
-			_cull_one(c, _chunks[c], at)
+	_ensure_native()
+	var nat: Object = _decor_native
+	if nat == null:
 		return
-	# (--decor-cull=changed) Only the chunks due by the odometer, unless everything must be looked at again.
-	var behind := 1 if _behind_active() else 0
-	var full := not _culled_at.is_finite() or distance != _culled_distance or behind != _cull_behind
-	if _culled_at.is_finite():
-		_cull_odo += at.distance_to(_culled_at)
-	_culled_at = at
-	_culled_distance = distance
-	_cull_behind = behind
-	var last := floori(_cull_odo / CULL_STEP)
-	if full:
-		_cull_due.clear()
-		_cull_buckets.clear()
-		_cull_next = last
-		cull_looked = _chunks.size()
-		for c: Vector2i in _chunks:
-			_cull_one(c, _chunks[c], at)
-		return
-	cull_looked = 0
-	var due_buckets: Array = []
-	if last - _cull_next + 1 > _cull_buckets.size():
-		for b: int in _cull_buckets:
-			if b <= last:
-				due_buckets.append(b)
-		due_buckets.sort()
-	else:
-		due_buckets = range(_cull_next, last + 1)
-	for b: int in due_buckets:
-		var list: Variant = _cull_buckets.get(b)
-		if list == null:
-			continue
-		_cull_buckets.erase(b)
-		var keep: Array = []
-		for c: Vector2i in (list as Array):
-			var due: Variant = _cull_due.get(c)
-			if due == null or floori(float(due) / CULL_STEP) != b:
-				continue  # (gone, or put in again under another bucket)
-			var node: Node3D = _chunks.get(c)
-			if node == null:
-				_cull_due.erase(c)
-				continue
-			if float(due) <= _cull_odo:
-				cull_looked += 1
-				_cull_one(c, node, at)
-			else:
-				keep.append(c)
-		if not keep.is_empty():
-			var into: Array = _cull_buckets.get(b, [])
-			into.append_array(keep)
-			_cull_buckets[b] = into
-	_cull_next = last
-
-
-## (--decor-cull=changed) Whether chunk c is hidden by the behind-view cull only because it is queued to hide.
-func _behind_pending(c: Vector2i) -> bool:
 	var bc: Variant = world.get("behind_cull") if world != null and is_instance_valid(world) else null
-	return bc != null and is_instance_valid(bc) and bc.has_method("pending_hide") and bc.pending_hide(c)
+	var behind_obj: Object = bc if bc is Object and is_instance_valid(bc) else null
+	var behind_act: bool = ViewPriority.tight_cull and behind_obj != null and bool(behind_obj.is_active())
+	var state := {
+		"at": at,
+		"culled_at": _culled_at,
+		"distance": distance,
+		"culled_distance": _culled_distance,
+		"cull_changed": cull_changed,
+		"cull_odo": _cull_odo,
+		"cull_next": _cull_next,
+		"cull_behind": _cull_behind,
+		"behind_active": behind_act,
+		"tight_cull": ViewPriority.tight_cull,
+		"full_detail": full_detail,
+		"sheet_enabled": sheet_enabled,
+		"sheet_compress": sheet_compress,
+	}
+	var res: Dictionary = nat.call("cull_step", _chunks, _shares, _sheet_size, _bake_dirty,
+		_composited, _cull_due, _cull_buckets, state, behind_obj)
+	cull_looked = int(res["looked"])
+	_culled_at = res["culled_at"]
+	_culled_distance = float(res["culled_distance"])
+	_cull_odo = float(res["cull_odo"])
+	_cull_next = int(res["cull_next"])
+	_cull_behind = int(res["cull_behind"])
+	var vis_changed: Array = res["vis_changed"]
+	for pair: Array in vis_changed:
+		_composite_visible(pair[0], bool(pair[1]))
 
 
 ## (--decor-cull=changed) Whether the behind-view cull hides chunks now (a change culls every chunk again).
@@ -1087,18 +1103,6 @@ func _behind_active() -> bool:
 		return false
 	var bc: Variant = world.get("behind_cull")
 	return bc != null and is_instance_valid(bc) and bc.is_active()
-
-
-## (--decor-cull=changed) Chunk c, culled at _culled_at with its nearest edge `d` tiles away, looked at again once
-## the focus may have taken it over the nearest threshold its band or its sheet's size reads.
-func _cull_schedule(c: Vector2i, d: float) -> void:
-	var slack := absf(d - distance)
-	if not full_detail:
-		slack = minf(slack, minf(absf(d - FULL_DISTANCE), absf(d - HALF_DISTANCE)))
-	if sheet_enabled and _sheet_size.has(c):
-		slack = minf(slack, minf(minf(absf(d - SHEET_NEAR_DIST), absf(d - SHEET_NEAR_DIST - SHEET_HYSTERESIS)),
-			minf(absf(d - SHEET_MID_DIST), absf(d - SHEET_MID_DIST - SHEET_HYSTERESIS))))
-	_cull_due_at(c, _cull_odo + maxf(slack - CULL_MARGIN, 0.0))
 
 
 func _cull_due_at(c: Vector2i, due: float) -> void:
@@ -1120,30 +1124,25 @@ func _cull_soon(c: Vector2i) -> void:
 
 ## One chunk's clutter shown, and how much of it, from its distance to `at`.
 func _cull_one(c: Vector2i, node: Node3D, at: Vector2) -> void:
-	var area := Rect2(Vector2(c) * CHUNK, Vector2(CHUNK, CHUNK))
-	var near := area.get_center() + (at - area.get_center()).clamp(-area.size * 0.5, area.size * 0.5)
-	var d := near.distance_to(at)
-	if cull_changed:
-		if at == _culled_at:
-			_cull_schedule(c, d)
-		else:
-			_cull_soon(c)
-	var share := 0.0 if d > distance else (1.0 if d <= FULL_DISTANCE or full_detail else (0.5 if d <= HALF_DISTANCE else 0.25))
-	var behind := _behind_hidden(c)
-	node.visible = share > 0.0 and not behind
-	if behind and cull_changed and _behind_pending(c):
-		_cull_soon(c)  # (only queued to hide: a cancelled hide sends no signal, so looked at again next step)
-	_composite_visible(c, node.visible)
-	if share > 0.0 and _shares.get(c, -1.0) != share:
-		_shares[c] = share
-		for inst in node.get_children():
-			if inst is MultiMeshInstance3D:
-				var mm := (inst as MultiMeshInstance3D).multimesh
-				mm.visible_instance_count = ceili(mm.instance_count * share)
-	if sheet_enabled and share > 0.0 and _sheet_size.has(c):
-		var want := sheet_size_for(c, at, int(_sheet_size[c]))
-		if want != int(_sheet_size[c]):
-			_bake_dirty[c] = true
+	_ensure_native()
+	var nat: Object = _decor_native
+	if nat == null:
+		return
+	var bc: Variant = world.get("behind_cull") if world != null and is_instance_valid(world) else null
+	var behind_obj: Object = bc if bc is Object and is_instance_valid(bc) else null
+	var behind_act: bool = ViewPriority.tight_cull and behind_obj != null and bool(behind_obj.is_active())
+	var cfg := {
+		"distance": distance,
+		"full_detail": full_detail,
+		"cull_changed": cull_changed,
+		"sheet_enabled": sheet_enabled,
+		"sheet_compress": sheet_compress,
+		"tight_cull": ViewPriority.tight_cull,
+		"behind_active": behind_act,
+	}
+	var vis: bool = bool(nat.call("cull_one", c, node, at, _culled_at, _shares, _sheet_size, _bake_dirty,
+		_cull_due, _cull_buckets, _cull_odo, behind_obj, cfg))
+	_composite_visible(c, vis)
 
 
 ## 3D grass's centre this frame: the character (`at`) in the normal view; in front of the camera
@@ -1181,8 +1180,8 @@ func _grass_follow(g: Vector2) -> void:
 	_cull_grass(g)
 
 
-func _grass_chunk_visible(c: Vector2i, at: Vector2, planes: Array[Plane] = []) -> bool:
-	if _chunk_distance(c, at) > grass_range or _behind_hidden(c):
+func _grass_chunk_visible(c: Vector2i, at: Vector2, planes: Array[Plane] = [], margin := 0.0) -> bool:
+	if _chunk_distance(c, at) > grass_range + margin or _behind_hidden(c):
 		return false
 	if planes.is_empty():
 		return true
@@ -1206,8 +1205,66 @@ func _grass_view(at: Vector2) -> void:
 		if bc != null and is_instance_valid(bc) and bc.is_active():
 			var camera := get_viewport().get_camera_3d() if is_inside_tree() else null
 			var planes: Array[Plane] = ViewPriority.planes(camera) if camera != null else []
-			for c: Vector2i in _grass:
-				_grass[c].visible = _grass_chunk_visible(c, at, planes)
+			var m := 0.0
+			if not grass_view_cached or planes.is_empty():
+				grass_view_tests += 1
+				_gv_ver = -1
+			else:
+				if not _grass_view_due(at, planes, camera):
+					return
+				grass_view_tests += 1
+				_gv_planes = planes
+				_gv_at = at
+				_gv_range = grass_range
+				_gv_ver = _grass_ver
+				_gv_hills = GroundHeight.version()
+				m = GRASS_VIEW_MARGIN
+			_ensure_native()
+			var nat: Object = _decor_native
+			if nat != null:
+				var gh := {
+					"on": GroundHeight._on,
+					"blocks": GroundHeight.hill_blocks and GroundHeight._blocks() != null,
+					"lift": GroundHeight.lift_range(),
+					"b0": GroundHeight._g_b0,
+					"n": GroundHeight._g_n,
+					"range": GroundHeight._g_range,
+					"fading": GroundHeight._fading,
+					"p_on": GroundHeight._p_on,
+					"p_b0": GroundHeight._p_b0,
+					"p_n": GroundHeight._p_n,
+					"p_range": GroundHeight._p_range,
+				}
+				nat.call("cull_grass", _grass, at, grass_range, planes, bc, ViewPriority.tight_cull, gh, m)
+			else:
+				var test_planes: Array[Plane] = planes
+				if m != 0.0:
+					test_planes = []
+					for p: Plane in planes:
+						test_planes.append(Plane(p.normal, p.d + m))
+				for c: Vector2i in _grass:
+					_grass[c].visible = _grass_chunk_visible(c, at, test_planes, m)
+		else:
+			_gv_ver = -1
+
+
+## Whether the grass chunks must be tested against the view again: the first time, after a chunk came, went or
+## was shown without the test, the range or hills changed, the centre moved half the margin, or a view plane
+## moved half the margin anywhere the grass can be (its turn counted at the farthest grass).
+func _grass_view_due(at: Vector2, planes: Array[Plane], camera: Camera3D) -> bool:
+	if _gv_ver != _grass_ver or _gv_range != grass_range or _gv_hills != GroundHeight.version() \
+			or _gv_planes.size() != planes.size() or not _gv_at.is_finite():
+		return true
+	var half := GRASS_VIEW_MARGIN * 0.5
+	if at.distance_to(_gv_at) > half:
+		return true
+	var reach := camera.global_position.distance_to(Vector3(at.x, 0.0, at.y)) + grass_range + CHUNK * 1.5
+	for i in planes.size():
+		var a: Plane = planes[i]
+		var b: Plane = _gv_planes[i]
+		if absf(a.d - b.d) + reach * (a.normal - b.normal).length() > half:
+			return true
+	return false
 
 
 ## 1 close enough for height to show, 0 too far out, from the pixels a tile at the focus.
@@ -1243,6 +1300,7 @@ func _cull_grass(at: Vector2) -> void:
 	for c: Vector2i in _grass_lists:
 		if not _grass.has(c) and not _grass_queue.has(c) and _chunk_distance(c, at) <= grass_range + GRASS_MARGIN:
 			_grass_queue.append(c)
+	_grass_ver += 1
 	for c: Vector2i in _grass.keys():
 		var d := _chunk_distance(c, at)
 		_grass[c].visible = _grass_chunk_visible(c, at)
@@ -1302,6 +1360,7 @@ func _make_grass(c: Vector2i) -> void:
 	node.visible = _grass_chunk_visible(c, _grass_at)
 	_grass_root.add_child(node)
 	_grass[c] = node
+	_grass_ver += 1
 
 
 func _free_grass(c: Vector2i) -> void:
@@ -1309,6 +1368,7 @@ func _free_grass(c: Vector2i) -> void:
 	if node != null:
 		FreeLater.node(node)
 		_grass.erase(c)
+		_grass_ver += 1
 
 
 ## What the raised plants take now, exact: {chunks, multimeshes, instances, triangles}, and the same
@@ -1430,7 +1490,7 @@ func _build(c: Vector2i, mask_only := false) -> void:
 
 
 static func _ensure_native() -> void:
-	if native_decor and _decor_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"DecorNative"):
+	if _decor_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"DecorNative"):
 		_decor_native = ClassDB.instantiate(&"DecorNative")
 
 
@@ -1703,27 +1763,17 @@ static func _run_job(job: BuildJob) -> void:
 	_mask_of(job)
 	var mask := job.mask
 	var flat_near := _any_blocked(job)
-	var groups := {}  # id -> [x, y, ...] tiles kept
+	if _decor_native == null:
+		_ensure_native()
 	var nat: Object = _decor_native
-	if nat != null:
-		var placed: Dictionary = nat.call("place", PackedInt32Array(l), c.x, c.y, mask, job.density)
-		var pids: PackedInt32Array = placed["ids"]
-		var ptiles: Array = placed["tiles"]
-		for pi in pids.size():
-			groups[pids[pi]] = ptiles[pi]
-	for i in (range(0, l.size() - 3, 4) if nat == null else range(0)):
-		var id := _int(l[i])
-		var lx := _int(l[i + 1])
-		var ly := _int(l[i + 2])
-		if lx >= 0 and lx < CHUNK and ly >= 0 and ly < CHUNK and ((mask[ly] >> lx) & 1) == 1:
-			continue  # on a floor or under a building
-		var x := c.x * CHUNK + lx
-		var y := c.y * CHUNK + ly
-		if job.density < 1.0 and posmod(hash(Vector2i(x, y)), 1000) >= int(job.density * 1000.0):
-			continue
-		if not groups.has(id):
-			groups[id] = []
-		groups[id].append_array([x, y])
+	if nat == null:
+		return
+	var groups := {}  # id -> PackedInt32Array tiles kept
+	var placed: Dictionary = nat.call("place", PackedInt32Array(l), c.x, c.y, mask, job.density)
+	var pids: PackedInt32Array = placed["ids"]
+	var ptiles: Array = placed["tiles"]
+	for pi in pids.size():
+		groups[pids[pi]] = ptiles[pi]
 	# The chunk's raised plants within their budget: tufts and bushes first, carpets from what is
 	# left, the same share of each kind of the two.
 	var stand_triangles := 0
@@ -1743,117 +1793,8 @@ static func _run_job(job: BuildJob) -> void:
 		var data := _kind_data_for(name)
 		if data == null:
 			continue
-		var tiles = groups[id]
-		var count: int = tiles.size() >> 1
-		if nat != null:
-			_fill_native(nat, job, name, data, tiles, flat_near, carpet_share if data.grass_carpet else stand_share, id)
-			continue
-		var order: Array = range(count)
-		order.sort_custom(func(a: int, b: int) -> bool: return hash(Vector3i(tiles[a * 2], tiles[a * 2 + 1], 5)) < hash(Vector3i(tiles[b * 2], tiles[b * 2 + 1], 5)))
-		var rising := 0
-		if data.grass_height > 0.0:
-			rising = floori(count * (carpet_share if data.grass_carpet else stand_share))
-			# A tuft reaching over a floor or a building stays flat (its picture is cut at the edge):
-			# those come last, so none of them is among the raised first part.
-			if flat_near and not data.grass_carpet:
-				var clear: Array = []
-				var edge: Array = []
-				for k: int in order:
-					if _tuft_blocked(job, tiles[k * 2], tiles[k * 2 + 1], data):
-						edge.append(k)
-						job.edge.append_array([id, tiles[k * 2], tiles[k * 2 + 1]])
-					else:
-						clear.append(k)
-				if not edge.is_empty():
-					order = clear + edge
-					rising = mini(rising, clear.size())
-		var buffer := PackedFloat32Array()
-		buffer.resize(count * STRIDE)
-		var edge_floats: Array = []
-		var edge_mask := 0
-		var x0_c := float(c.x * CHUNK)
-		var z0_c := float(c.y * CHUNK)
-		var x1_c := x0_c + CHUNK
-		var z1_c := z0_c + CHUNK
-		var has_models := not data.model_paths.is_empty()
-		var model_count := data.model_paths.size()
-		var bucket_arrs: Array = []
-		if has_models:
-			for _vi in model_count:
-				bucket_arrs.append([])
-		for j in count:
-			var k: int = order[j]
-			var x: int = tiles[k * 2]
-			var y: int = tiles[k * 2 + 1]
-			var v := posmod(hash(Vector3i(x, y, 11)), maxi(data.uvs.size(), 1))
-			var size: Vector2 = data.sizes[v] if v < data.sizes.size() else Vector2.ONE
-			var shift: Vector2 = data.shifts[v] if v < data.shifts.size() else Vector2.ZERO
-			var lift := data.lift + TILE_STEP * posmod(hash(Vector2i(x, y)), TILE_STEPS)
-			var origin := Vector3(x + 0.5 + shift.x, lift, y + 0.5 + shift.y)
-			var scale := Vector3(size.x, 1.0, size.y)
-			if data.upright:
-				# Standing: the picture's bottom on the ground; its shift moves it sideways only.
-				origin = Vector3(x + 0.5 + shift.x, 0.0, y + 0.5)
-				scale = Vector3(size.x, size.y, 1.0)
-			# The transform's rows (a scale, then the place), then the atlas region as custom data.
-			var o := j * STRIDE
-			buffer[o] = scale.x
-			buffer[o + 3] = origin.x
-			buffer[o + 5] = scale.y
-			buffer[o + 7] = origin.y
-			buffer[o + 10] = scale.z
-			buffer[o + 11] = origin.z
-			var uv4: Vector4 = data.uvs[v] if v < data.uvs.size() else Vector4.ZERO
-			buffer[o + 12] = uv4.x
-			buffer[o + 13] = uv4.y
-			buffer[o + 14] = uv4.z
-			# Over 0.5: has a raised copy (decorative_flat.gdshader); the fraction is the plant's root.
-			buffer[o + 15] = 1.0 + uv4.w if j < rising else 0.0
-			if has_models and (data.upright or j < rising):
-				var mv := posmod(hash(Vector3i(x, y, 19)), model_count)
-				var ang := float(hash(Vector3i(x, y, 23)) & 0xffff) / 65536.0 * TAU
-				var cs := cos(ang)
-				var sn := sin(ang)
-				var js := (0.86 + 0.28 * (float(hash(Vector3i(x, y, 29)) & 0xffff) / 65536.0)) * data.model_scale
-				var jy := js * data.model_height_scale
-				var phase := float(hash(Vector3i(x, y, 31)) & 0xffff) / 65536.0
-				var mox := float(x) + 0.5 + data.model_shift.x
-				var moz := float(y) + 0.5 + data.model_shift.y
-				var barr: Array = bucket_arrs[mv]
-				barr.append_array([
-					cs * js, 0.0, sn * js, mox,
-					0.0, jy, 0.0, 0.0,
-					-sn * js, 0.0, cs * js, moz,
-					phase, 0.0, 0.0, 0.0])
-			if not data.upright and data.has_flat:
-				var min_x := origin.x - scale.x * 0.5
-				var max_x := origin.x + scale.x * 0.5
-				var min_z := origin.z - scale.z * 0.5
-				var max_z := origin.z + scale.z * 0.5
-				var ddx0 := -1 if min_x < x0_c else 0
-				var ddx1 := 1 if max_x > x1_c else 0
-				var ddy0 := -1 if min_z < z0_c else 0
-				var ddy1 := 1 if max_z > z1_c else 0
-				if ddx0 != 0 or ddx1 != 0 or ddy0 != 0 or ddy1 != 0:
-					for dy in range(ddy0, ddy1 + 1):
-						for dx in range(ddx0, ddx1 + 1):
-							if dx != 0 or dy != 0:
-								edge_mask |= _dir_bit(dx, dy)
-					edge_floats.append_array([
-						scale.x, 0.0, 0.0, origin.x,
-						0.0, scale.y, 0.0, origin.y,
-						0.0, 0.0, scale.z, origin.z,
-						buffer[o + 12], buffer[o + 13], buffer[o + 14], buffer[o + 15]])
-		if has_models:
-			var buckets: Array = []
-			for barr: Array in bucket_arrs:
-				buckets.append([PackedFloat32Array(barr), barr.size() / STRIDE])
-			job.groups.append([name, buffer, count, data, rising, buckets])
-		else:
-			job.groups.append([name, buffer, count, data, rising])
-		if not edge_floats.is_empty():
-			job.edge_groups.append([name, PackedFloat32Array(edge_floats), edge_floats.size() / STRIDE, data])
-			job.edge_dirs |= edge_mask
+		var tiles: PackedInt32Array = groups[id]
+		_fill_native(nat, job, name, data, tiles, flat_near, carpet_share if data.grass_carpet else stand_share, id)
 
 
 ## One kind's instances through DecorNative: the same as the loop in _run_job (order, raised first part,
@@ -1911,77 +1852,15 @@ static func _fill_native(nat: Object, job: BuildJob, name: String, data: KindDat
 ## The job's mask (the header): floor tiles, then its buildings' footprints and those of its
 ## neighbours reaching into it. Its own reaching out are kept for the neighbours (job.spill).
 static func _mask_of(job: BuildJob) -> void:
-	var c := job.chunk
-	var mask := PackedInt32Array()
-	mask.resize(CHUNK)
-	var kinds := job.floors.size()
-	if job.tiles.size() == CHUNK * CHUNK and job.floors.has(1):
-		for y in CHUNK:
-			var row := 0
-			var o := y * CHUNK
-			for x in CHUNK:
-				var id := job.tiles[o + x]
-				if id >= 0 and id < kinds and job.floors[id] == 1:
-					row |= 1 << x
-			mask[y] = row
-	var area := Rect2i(c * CHUNK, Vector2i(CHUNK, CHUNK))
-	for r in job.recs:
-		if ModelLibrary.rocket_vfx_enhanced and job.silos.has(r.proto_id):
-			var cx := floori(r.pos.x)
-			var cy := floori(r.pos.y)
-			for oct: Rect2i in [
-				Rect2i(cx - 2, cy - 4, 5, 8),
-				Rect2i(cx - 3, cy - 3, 7, 6),
-				Rect2i(cx - 4, cy - 2, 9, 4),
-			]:
-				_fill(mask, oct, area)
-				if not area.encloses(oct):
-					job.spill.append_array([oct.position.x, oct.position.y, oct.end.x, oct.end.y])
-			continue
-		var f = job.foot.get(r.proto_id)
-		if f == null:
-			continue
-		var box := footprint(r.pos, r.dir, f)
-		_fill(mask, box, area)
-		if not area.encloses(box):
-			job.spill.append_array([box.position.x, box.position.y, box.end.x, box.end.y])
-	var s := job.spill_in
-	for i in range(0, s.size() - 3, 4):
-		_fill(mask, Rect2i(s[i], s[i + 1], s[i + 2] - s[i], s[i + 3] - s[i + 1]), area)
-	job.mask = mask
-
-
-## The tiles a building covers: Factorio's tile size round its box's centre, both turned with it.
-## `f` is Vector4(tiles across, down, box centre x, y) for it facing north.
-static func footprint(pos: Vector2, dir: int, f: Vector4) -> Rect2i:
-	var w := int(f.x)
-	var h := int(f.y)
-	var off := Vector2(f.z, f.w)
-	match posmod(dir, 16):
-		4:
-			off = Vector2(-off.y, off.x)
-			var t := w
-			w = h
-			h = t
-		8:
-			off = -off
-		12:
-			off = Vector2(off.y, -off.x)
-			var t := w
-			w = h
-			h = t
-	var centre := pos + off
-	return Rect2i(roundi(centre.x - w * 0.5), roundi(centre.y - h * 0.5), w, h)
-
-
-## Sets a box's bits in a chunk's mask, where it overlaps the chunk's `area`.
-static func _fill(mask: PackedInt32Array, box: Rect2i, area: Rect2i) -> void:
-	var o := box.intersection(area)
-	if o.size.x <= 0 or o.size.y <= 0:
+	if _decor_native == null:
+		_ensure_native()
+	var nat: Object = _decor_native
+	if nat == null:
 		return
-	var bits := ((1 << o.size.x) - 1) << (o.position.x - area.position.x)
-	for y in range(o.position.y - area.position.y, o.end.y - area.position.y):
-		mask[y] = mask[y] | bits
+	var res: Dictionary = nat.call("build_mask", job.chunk.x, job.chunk.y, job.tiles, job.floors,
+		job.recs, job.foot, job.silos, job.spill_in, ModelLibrary.rocket_vfx_enhanced)
+	job.mask = res["mask"]
+	job.spill = res["spill"]
 
 
 ## Whether the job's chunk or a neighbour has any blocked tile (else no tuft needs testing).
@@ -1991,27 +1870,6 @@ static func _any_blocked(job: BuildJob) -> bool:
 	for m: PackedInt32Array in masks:
 		for row in m:
 			if row != 0:
-				return true
-	return false
-
-
-## Whether a map tile is blocked, by the job's mask or its neighbours' last ones.
-static func _job_blocked(job: BuildJob, x: int, y: int) -> bool:
-	var d := Vector2i(floori(x / float(CHUNK)), floori(y / float(CHUNK))) - job.chunk
-	var m: PackedInt32Array = job.mask if d == Vector2i.ZERO else job.near.get(d, PackedInt32Array())
-	return m.size() == CHUNK and ((m[posmod(y, CHUNK)] >> posmod(x, CHUNK)) & 1) == 1
-
-
-## Whether a tuft at tile (x, y) would cover a blocked tile: its picture, and south of it as far as
-## its raised blades lean along Factorio's camera ray (decorative_grass.gdshader).
-static func _tuft_blocked(job: BuildJob, x: int, y: int, data: KindData) -> bool:
-	var v := posmod(hash(Vector3i(x, y, 11)), data.uvs.size())
-	var half: Vector2 = data.sizes[v] * 0.5
-	var origin: Vector2 = Vector2(x + 0.5, y + 0.5) + data.shifts[v]
-	var lean := data.grass_height * 0.9 + 0.1
-	for ty in range(floori(origin.y - half.y), floori(origin.y + half.y + lean) + 1):
-		for tx in range(floori(origin.x - half.x), floori(origin.x + half.x) + 1):
-			if _job_blocked(job, tx, ty):
 				return true
 	return false
 

@@ -10,8 +10,115 @@ local perf = require("scripts.perf")
 local budget = require("scripts.budget")
 local profile = require("scripts.profile")
 local corpses = require("scripts.corpses")
+local world_chunk = require("scripts.world_chunk")
+local change_detect = require("scripts.change_detect")
 
 local M = {}
+
+local function cev034()
+  local f = perf.F
+  return f ~= nil and f.opt_034_master == true and f.circuit_ev_034 == true
+end
+
+local function hand034()
+  local opts = package.loaded["scripts.belt_sim_options"]
+  local o = opts and opts.O
+  return o ~= nil and o.opt_034_master ~= false and o.hand_geom_034 == true
+end
+
+local function obs034()
+  local f = perf.F
+  return f ~= nil and f.opt_034_master == true and f.obs_cache_034 == true
+end
+
+local function notify_hand_geom(si, unit, e)
+  if obs034() then
+    local obs = package.loaded["scripts.obs_cache"]
+    if obs and obs.invalidate_geometry then
+      obs.invalidate_geometry(si, unit)
+    elseif obs and obs.invalidate_entity then
+      obs.invalidate_entity(e or unit, si)
+    end
+  end
+  if hand034() then
+    local ins = package.loaded["scripts.inserters"]
+    if ins and ins.invalidate_geometry then
+      ins.invalidate_geometry(si, unit)
+    else
+      local bs = package.loaded["scripts.belt_sim"]
+      if bs and bs.hand and bs.hand.invalidate_geometry then
+        bs.hand.invalidate_geometry(si, unit)
+      end
+    end
+  end
+end
+
+local WIRE_KEYS
+local function get_wire_connectors_false(e) return e.get_wire_connectors(false) end
+local function read_conn_count(c) return c.connection_count end
+local function read_wire_type(c) return c.wire_type end
+local function read_connections(c) return c.connections end
+local function read_conn_target_unit(conn) return conn.target.owner.unit_number end
+
+-- Avoids allocating connector.connections tables for unwired connectors while falling back to
+-- world.wire_signature if any connector property is missing or raises an error.
+local function fast_wire_signature(entity)
+  if not WIRE_KEYS then
+    WIRE_KEYS = { [defines.wire_type.copper] = "w", [defines.wire_type.red] = "r", [defines.wire_type.green] = "g" }
+  end
+  local ok_c, conns = pcall(get_wire_connectors_false, entity)
+  if not ok_c or type(conns) ~= "table" then
+    return world.wire_signature(entity)
+  end
+  local out = nil
+  for _, connector in pairs(conns) do
+    local ok_n, cnt = pcall(read_conn_count, connector)
+    if not ok_n or type(cnt) ~= "number" then
+      return world.wire_signature(entity)
+    end
+    if cnt > 0 then
+      local ok_w, wt = pcall(read_wire_type, connector)
+      local key = ok_w and WIRE_KEYS[wt] or nil
+      if key then
+        local ok_list, list = pcall(read_connections, connector)
+        if not ok_list or type(list) ~= "table" then
+          return world.wire_signature(entity)
+        end
+        for _, connection in pairs(list) do
+          local ok_u, unit = pcall(read_conn_target_unit, connection)
+          if not ok_u then
+            return world.wire_signature(entity)
+          end
+          if unit then
+            out = out or {}
+            local bucket = out[key]
+            if not bucket then
+              bucket = {}
+              out[key] = bucket
+            end
+            bucket[#bucket + 1] = unit
+          end
+        end
+      end
+    end
+  end
+  if not out then
+    return ""
+  end
+  if out.w then table.sort(out.w) end
+  if out.r then table.sort(out.r) end
+  if out.g then table.sort(out.g) end
+  return "w" .. (out.w and table.concat(out.w, ",") or "")
+    .. ";r" .. (out.r and table.concat(out.r, ",") or "")
+    .. ";g" .. (out.g and table.concat(out.g, ",") or "")
+end
+
+local function entity_wire_sig(entity)
+  if cev034() then
+    return fast_wire_signature(entity)
+  end
+  return world.wire_signature(entity)
+end
 
 local WIRE_INTERVAL = 30
 
@@ -41,7 +148,7 @@ local function note_wires(entity)
     end
   end
   if wired_set[entity.type] then
-    s.wire_sigs[unit] = world.wire_signature(entity)
+    s.wire_sigs[unit] = entity_wire_sig(entity)
   end
 end
 
@@ -176,11 +283,28 @@ M.configure_listeners = {}
 -- Functions called with an entity about to be removed (M.removed, still valid; an event): belt_sim_splitq.lua
 -- forgets a splitter's last-set tick.
 M.remove_listeners = {}
+-- Called when rolling stock is recoloured (trains.lua M.mark_dirty, Q20; avoids circular require).
+M.on_stock_recoloured = nil
 
-function M.configured(entity)
+local function run_configure_listeners(entity)
+  for _, f in ipairs(M.configure_listeners) do
+    f(entity)
+  end
+end
+
+function M.configured(entity, geom_reason)
   if entity and entity.valid then
-    for _, f in ipairs(M.configure_listeners) do
-      f(entity)
+    if geom_reason ~= false and cev034() then
+      local si = entity.surface and entity.surface.index or nil
+      change_detect.notify_geometry(si, entity.unit_number, geom_reason or "configured", entity)
+    end
+    if cev034() then
+      change_detect.update_settings_sig(entity)
+    end
+    run_configure_listeners(entity)
+    local bs = package.loaded["scripts.belt_sim"]
+    if bs and bs.on_world_mutated then
+      bs.on_world_mutated(entity, "configured")
     end
   end
 end
@@ -190,6 +314,10 @@ local function tell(entity)
   alt_mode.on_entity_changed(entity)
   for _, f in ipairs(M.listeners) do
     f(entity)
+  end
+  local bs = package.loaded["scripts.belt_sim"]
+  if bs and bs.on_world_mutated then
+    bs.on_world_mutated(entity, "entity")
   end
 end
 
@@ -211,13 +339,21 @@ local EVENT_SHARE = 0.5
 local EVENT_LEAST = 8
 local EVENT_SORT_MIN = 32  -- shorter queues go oldest first, unsorted
 
+local function event_key_at(entity, si, x, y)
+  local u = entity.unit_number
+  if u then
+    return u
+  end
+  return si .. ":" .. entity.name .. ":" .. x .. "," .. y
+end
+
 local function event_key(entity)
   local u = entity.unit_number
   if u then
     return u
   end
   local p = entity.position
-  return entity.surface.index .. ":" .. entity.name .. ":" .. p.x .. "," .. p.y
+  return event_key_at(entity, entity.surface.index, p.x, p.y)
 end
 
 pending_add = function(entity)
@@ -240,12 +376,7 @@ local function event_queue()
 end
 
 -- Takes an entity off the queue: its kind ("add" or "upd"), or nil when it wasn't queued.
-local function take_pending(entity)
-  local q = storage.f3d and storage.f3d.evq
-  if not (q and entity and entity.valid) then
-    return nil
-  end
-  local key = event_key(entity)
+local function clear_pending_key(q, key)
   local item = q.pend[key]
   if not item then
     return nil
@@ -255,15 +386,37 @@ local function take_pending(entity)
   return item.k
 end
 
+local function take_pending(entity, old_si, ox, oy)
+  local q = storage.f3d and storage.f3d.evq
+  if not (q and entity and entity.valid) then
+    return nil
+  end
+  local k = clear_pending_key(q, event_key(entity))
+  if not entity.unit_number and old_si and ox and oy then
+    local ok2 = clear_pending_key(q, event_key_at(entity, old_si, ox, oy))
+    if k == nil then
+      k = ok2
+    elseif ok2 == "add" then
+      k = "add"
+    end
+  end
+  return k
+end
+
 local function enqueue(entity, kind)
   local q = event_queue()
   local key = event_key(entity)
   local item = q.pend[key]
   if item then
+    local p = entity.position
     item.t = game.tick  -- newest change: send_once's "read after it" test needs this
+    if item.x ~= p.x or item.y ~= p.y then
+      item.x, item.y = p.x, p.y
+      q.sorted = false
+    end
+    item.e = entity
     if kind == "add" then
       item.k = "add"
-      item.e = entity
     end
     return
   end
@@ -292,6 +445,9 @@ budget.register_queue("events", M.event_queue_length)
 local added_work, changed_work
 
 function M.added(entity)
+  if cev034() and entity and entity.valid then
+    change_detect.update_settings_sig(entity)
+  end
   tell(entity)
   added_work(entity, take_pending(entity))
 end
@@ -316,6 +472,9 @@ local RECOLOURED = { locomotive = true, ["cargo-wagon"] = true, ["fluid-wagon"] 
   ["train-stop"] = true }
 
 function M.changed(entity)
+  if cev034() and entity and entity.valid then
+    change_detect.update_settings_sig(entity)
+  end
   tell(entity)
   changed_work(entity, take_pending(entity))
 end
@@ -332,20 +491,42 @@ changed_work = function(entity, pending)
   end
 end
 
--- An entity turned (the client's R, a player's in the game, undo): its record, and an underground
--- belt's other end's too. LuaEntity.rotate turns a connected pair together, both swapping entrance
--- and exit and facing the other way (measured in 2.1.24), and nothing tells of the other end (J23:
--- the client drew only the one turned).
-local function rotated(entity, changed)
-  changed(entity)
+local function underground_other(entity)
   if not (entity and entity.valid and entity.type == "underground-belt") then
-    return
+    return nil
   end
   local ok, other = pcall(function() return entity.underground_belt_neighbour end)
   if not ok then
     ok, other = pcall(function() return entity.neighbours end) -- 2.0's name for it
   end
   if ok and other and other.valid then
+    return other
+  end
+  return nil
+end
+
+-- An entity turned (the client's R, a player's in the game, undo): its record, and an underground
+-- belt's other end's too. LuaEntity.rotate turns a connected pair together, both swapping entrance
+-- and exit and facing the other way (measured in 2.1.24), and nothing tells of the other end (J23:
+-- the client drew only the one turned).
+local function rotated(entity, changed)
+  if obs034() and entity and entity.valid then
+    local obs = package.loaded["scripts.obs_cache"]
+    if obs and obs.invalidate_entity then
+      obs.invalidate_entity(entity)
+    end
+  end
+  if cev034() and entity and entity.valid then
+    local si = entity.surface and entity.surface.index or nil
+    change_detect.notify_geometry(si, entity.unit_number, "rotated", entity)
+  end
+  changed(entity)
+  local other = underground_other(entity)
+  if other then
+    if cev034() then
+      local osi = other.surface and other.surface.index or nil
+      change_detect.notify_geometry(osi, other.unit_number, "rotated", other)
+    end
     changed(other)
   end
 end
@@ -364,6 +545,9 @@ local function event_with(entity, kind)
       M.changed(entity)
     end
     return
+  end
+  if cev034() and entity and entity.valid then
+    change_detect.update_settings_sig(entity)
   end
   tell(entity)
   enqueue(entity, kind)
@@ -540,10 +724,17 @@ function M.removed(entity, by)
     end
   end
   local s = storage.f3d
-  if s.wire_sigs and entity.valid and entity.unit_number then
-    s.wire_sigs[entity.unit_number] = nil
-    if s.wire_at then
-      s.wire_at[entity.unit_number] = nil
+  if entity.valid and entity.unit_number then
+    local unit = entity.unit_number
+    change_detect.forget_settings_sig(unit)
+    if s.wire_sigs then
+      s.wire_sigs[unit] = nil
+      if s.wire_at then
+        s.wire_at[unit] = nil
+      end
+    end
+    if s.turret_colors then
+      s.turret_colors[unit] = nil
     end
   end
   fluid_neighbours_changed(entity, true)
@@ -563,19 +754,113 @@ function M.removed(entity, by)
   end
 end
 
--- A rolling stock ghost the client was sent is gone (world.lua, stock_ghost): built by robots,
--- mined or cancelled, none of which the client otherwise hears of for a ghost of a mover.
-function M.on_object_destroyed(event)
-  local s = storage.f3d
-  local g = s and s.stock_ghosts and s.stock_ghosts[event.registration_number]
-  if not g then
+-- Q6 (`/f3d-perf cliff_destroy`): watch cliffs near thrown cliff explosives or marked for
+-- deconstruction via register_on_object_destroyed, so exploded cliffs send `del` immediately
+-- and surviving neighbours within 6 tiles send `upd` on the next tick.
+local WATCHED_CLIFF_TTL = 300
+local WATCHED_CLIFF_DECON_TTL = 3600
+
+local function prune_watched_cliffs(s)
+  local wc = s and s.watched_cliffs
+  if not wc or s.watched_cliffs_pruned == game.tick then
     return
   end
-  s.stock_ghosts[event.registration_number] = nil
-  local surface = game.get_surface(g.s)
-  if surface and world.is_subscribed(surface, { x = g.x / 256, y = g.y / 256 }) then
-    transport.send_reliable_priority({ t = "del", u = g.u, p = g.p, x = g.x, y = g.y },
-      math.floor(g.x / 8192), math.floor(g.y / 8192))
+  s.watched_cliffs_pruned = game.tick
+  local now = game.tick
+  for reg, entry in pairs(wc) do
+    local ttl = entry.ttl or WATCHED_CLIFF_TTL
+    if (entry.tick or 0) + ttl < now then
+      wc[reg] = nil
+    end
+  end
+end
+
+local function queue_cliff_refresh(si, x, y)
+  local s = storage.f3d
+  if not (s and s.client and si == s.surface_index) then
+    return
+  end
+  s.cliff_refresh = s.cliff_refresh or {}
+  s.cliff_refresh[#s.cliff_refresh + 1] = { surface = si, x = x, y = y }
+end
+
+local function watch_cliff(e, ttl)
+  if not (perf.on("cliff_destroy") and e and e.valid and e.type == "cliff" and script.register_on_object_destroyed) then
+    return
+  end
+  local s = storage.f3d
+  if not s then
+    return
+  end
+  local ok, reg = pcall(script.register_on_object_destroyed, e)
+  if ok and reg then
+    s.watched_cliffs = s.watched_cliffs or {}
+    local p = e.position
+    s.watched_cliffs[reg] = {
+      s = e.surface.index,
+      p = registry.entity_id(e.name),
+      x = p.x,
+      y = p.y,
+      u = e.unit_number or 0,
+      tick = game.tick,
+      ttl = ttl or WATCHED_CLIFF_TTL,
+    }
+  end
+end
+
+function M.watch_cliffs_around(surface, pos, radius)
+  if not (perf.on("cliff_destroy") and surface and pos and script.register_on_object_destroyed) then
+    return
+  end
+  prune_watched_cliffs(storage.f3d)
+  local r = tonumber(radius) or 6.5
+  local found = surface.find_entities_filtered({
+    type = "cliff",
+    position = pos,
+    radius = r,
+  })
+  for _, e in pairs(found) do
+    watch_cliff(e)
+  end
+end
+
+-- A rolling stock ghost the client was sent is gone (world.lua, stock_ghost): built by robots,
+-- mined or cancelled, none of which the client otherwise hears of for a ghost of a mover.
+-- Also handles cliffs registered in `watched_cliffs` (Q6).
+function M.on_object_destroyed(event)
+  local s = storage.f3d
+  if not s then
+    return
+  end
+  local g = s.stock_ghosts and s.stock_ghosts[event.registration_number]
+  if g then
+    s.stock_ghosts[event.registration_number] = nil
+    local surface = game.get_surface(g.s)
+    if surface and world.is_subscribed(surface, { x = g.x / 256, y = g.y / 256 }) then
+      transport.send_reliable_priority({ t = "del", u = g.u, p = g.p, x = g.x, y = g.y },
+        math.floor(g.x / 8192), math.floor(g.y / 8192))
+    end
+    return
+  end
+  local wc = s.watched_cliffs and s.watched_cliffs[event.registration_number]
+  if wc then
+    s.watched_cliffs[event.registration_number] = nil
+    if not perf.on("cliff_destroy") then
+      return
+    end
+    local pos = { x = wc.x, y = wc.y }
+    world.bump(wc.s, pos)
+    local surface = game.get_surface(wc.s)
+    if surface and world.is_subscribed(surface, pos) then
+      transport.send_reliable_priority({
+        t = "del",
+        u = wc.u,
+        p = wc.p,
+        x = world.fixed(wc.x),
+        y = world.fixed(wc.y),
+      }, math.floor(wc.x / 32), math.floor(wc.y / 32))
+    end
+    queue_cliff_refresh(wc.s, wc.x, wc.y)
   end
 end
 
@@ -616,12 +901,18 @@ local function watch_wires(s)
   for _, e in pairs(found) do
     local unit = e.unit_number
     if unit then
-      local sig = world.wire_signature(e)
+      local sig = entity_wire_sig(e)
       local before = s.wire_sigs[unit]
       seen[unit] = sig
-      if before and before ~= sig and watched(e) then
-        send_entity("upd", e)
-        pcall(belt_switch.rewired, e)
+      if before and before ~= sig then
+        if cev034() then
+          local si = (e.surface and e.surface.index) or (storage and storage.f3d and storage.f3d.surface_index) or (world.surface() and world.surface().index)
+          change_detect.notify_geometry(si, unit, "wires", e)
+        end
+        if watched(e) then
+          send_entity("upd", e)
+          pcall(belt_switch.rewired, e)
+        end
       end
     end
   end
@@ -663,12 +954,18 @@ local function watch_wire_strip(s)
     local unit = e.unit_number
     local y = unit and e.position.y
     if unit and y >= ya and (y < yb or strip == WIRE_STRIPS) then
-      local sig = world.wire_signature(e)
+      local sig = entity_wire_sig(e)
       local before = sigs[unit]
       sigs[unit], at[unit], mine[unit] = sig, strip, true
-      if before and before ~= sig and watched(e) then
-        send_entity("upd", e)
-        pcall(belt_switch.rewired, e)
+      if before and before ~= sig then
+        if cev034() then
+          local si = (e.surface and e.surface.index) or (storage and storage.f3d and storage.f3d.surface_index) or (world.surface() and world.surface().index)
+          change_detect.notify_geometry(si, unit, "wires", e)
+        end
+        if watched(e) then
+          send_entity("upd", e)
+          pcall(belt_switch.rewired, e)
+        end
       end
     end
   end
@@ -689,6 +986,9 @@ local REFRESH_LEAST = 16
 
 local function drain_refresh(s, field, fn)
   local pending = s[field]
+  if not pending then
+    return
+  end
   local n = #pending
   if n == 0 then
     return
@@ -720,15 +1020,26 @@ local function drain_refresh(s, field, fn)
   end
 end
 
+local function get_surface_safe(si)
+  if not (si and game and game.get_surface) then
+    return nil
+  end
+  local ok, surf = pcall(game.get_surface, si)
+  if ok and surf and surf.valid then
+    return surf
+  end
+  return nil
+end
+
 local function refresh_pipe_at(at)
-  local surface = game.get_surface(at.surface)
+  local surface = at and at.box and get_surface_safe(at.surface) or nil
   if surface then
     refresh_pipes_near(surface, at.box)
   end
 end
 
 local function refresh_belts_at(at)
-  local surface = game.get_surface(at.surface)
+  local surface = at and at.x and at.y and get_surface_safe(at.surface) or nil
   if surface then
     local belts = surface.find_entities_filtered({
       area = { { at.x - 1.5, at.y - 1.5 }, { at.x + 1.5, at.y + 1.5 } },
@@ -738,6 +1049,23 @@ local function refresh_belts_at(at)
       if watched(belt) then
         refresh_send(belt)
       end
+    end
+  end
+end
+
+local function refresh_cliffs_at(at)
+  local surface = at and at.x and at.y and get_surface_safe(at.surface) or nil
+  if not surface then
+    return
+  end
+  local cliffs = surface.find_entities_filtered({
+    area = { { at.x - 6, at.y - 6 }, { at.x + 6, at.y + 6 } },
+    type = "cliff",
+  })
+  for _, cliff in pairs(cliffs) do
+    world.bump(at.surface, cliff.position)
+    if watched(cliff) then
+      refresh_send(cliff)
     end
   end
 end
@@ -760,7 +1088,339 @@ function M.tick()
   end
   drain_refresh(s, "pipe_refresh", refresh_pipe_at)
   drain_refresh(s, "belt_refresh", refresh_belts_at)
+  drain_refresh(s, "cliff_refresh", refresh_cliffs_at)
   flush_refresh()
+end
+
+-- Re-emit and update turrets tracked by `player` or `storage.f3d.turret_colors` after a colour change.
+function M.refresh_turrets(force, player, new_col)
+  if not perf.on("turret_color") then
+    return
+  end
+  local s = storage.f3d
+  local tc = s and s.turret_colors or nil
+  local ok_s, list = pcall(function() return game.surfaces end)
+  if not ok_s or not list then
+    return
+  end
+  for _, surf in pairs(list) do
+    if surf and surf.valid then
+      local filter = { type = world_chunk.TURRET_TYPE_LIST }
+      if force then
+        filter.force = force
+      end
+      local ok_f, turrets = pcall(surf.find_entities_filtered, filter)
+      if ok_f and turrets then
+        for _, e in pairs(turrets) do
+          if e and e.valid then
+            local unit = e.unit_number
+            local matched = false
+            if player then
+              local ok_u, u = pcall(function() return e.last_user end)
+              if ok_u and u == player then
+                matched = true
+              end
+            end
+            if not matched and unit and tc and tc[unit] ~= nil then
+              matched = true
+              if new_col then
+                tc[unit] = { r = new_col.r or 0, g = new_col.g or 0, b = new_col.b or 0, a = new_col.a or 1 }
+              end
+            end
+            if matched then
+              world.bump(surf.index, e.position)
+              M.event_changed(e)
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+local hooked_events = {}
+local function hook_event(id, fn)
+  if not id then
+    return
+  end
+  local cur = script.get_event_handler and script.get_event_handler(id) or nil
+  if cur and cur == hooked_events[id] then
+    return
+  end
+  local before = cur
+  local function wrapper(event)
+    if before then
+      before(event)
+    end
+    fn(event)
+  end
+  hooked_events[id] = wrapper
+  script.on_event(id, wrapper)
+end
+
+local function read_ev_field(ev, key)
+  return ev[key]
+end
+
+local function on_pre_entity_settings_pasted(event)
+  if not cev034() or not event then
+    return
+  end
+  local ok_d, e = pcall(read_ev_field, event, "destination")
+  e = ok_d and e or nil
+  if e and e.valid then
+    change_detect.note_pre_paste(e)
+  end
+end
+
+local function on_entity_settings_pasted(event)
+  if not event then
+    return
+  end
+  local ok_d, e = pcall(read_ev_field, event, "destination")
+  e = ok_d and e or nil
+  if not (e and e.valid) then
+    return
+  end
+  local c_on = cev034()
+  local noop = c_on and change_detect.is_paste_noop and change_detect.is_paste_noop(e, true) or false
+  alt_mode.check(e)
+  belt_switch.configured(e)
+  local ok_s, surf = pcall(read_ev_field, e, "surface")
+  local si = (ok_s and surf and surf.valid) and surf.index or nil
+  if noop then
+    if change_detect.confirm_paste_noop then
+      change_detect.confirm_paste_noop(e)
+    end
+    if si then
+      world.bump(si, e.position)
+    end
+    if storage and storage.f3d then
+      note_wires(e)
+    end
+    return
+  end
+  if c_on or not hand034() then
+    M.configured(e, c_on and "entity_paste" or nil)
+  else
+    M.configured(e, false)
+    notify_hand_geom(si, e.unit_number, e)
+  end
+  if si then
+    world.bump(si, e.position)
+  end
+end
+
+local function on_blueprint_settings_pasted(event)
+  local c_on = cev034()
+  local h_on = hand034()
+  if not (c_on or h_on) or not event then
+    return
+  end
+  local ok_e, e = pcall(read_ev_field, event, "entity")
+  if not ok_e or not e then
+    local ok_d, d = pcall(read_ev_field, event, "destination")
+    e = ok_d and d or nil
+  end
+  if not (e and e.valid) then
+    return
+  end
+  local ok_s, surf = pcall(read_ev_field, e, "surface")
+  local si = (ok_s and surf and surf.valid) and surf.index or nil
+  if not c_on then
+    notify_hand_geom(si, e.unit_number, e)
+    return
+  end
+  local ok_pd, prev_dir = pcall(read_ev_field, event, "previous_direction")
+  local dir_changed = ok_pd and prev_dir ~= nil and e.direction ~= prev_dir
+  local noop = (not dir_changed) and change_detect.is_paste_noop and change_detect.is_paste_noop(e, true) or false
+  if noop and storage and storage.f3d and e.unit_number then
+    if not wired_set then
+      wired_set = {}
+      for _, t in pairs(registry.wired_types()) do
+        wired_set[t] = true
+      end
+    end
+    local cur_w = entity_wire_sig(e)
+    if wired_set[e.type] then
+      if storage.f3d.wire_sigs and cur_w ~= storage.f3d.wire_sigs[e.unit_number] then
+        noop = false
+      end
+    elseif cur_w ~= nil and cur_w ~= "" then
+      noop = false
+    end
+  end
+  alt_mode.check(e)
+  belt_switch.configured(e)
+  pcall(belt_switch.rewired, e)
+  if noop then
+    if change_detect.confirm_paste_noop then
+      change_detect.confirm_paste_noop(e)
+    end
+    if si then
+      world.bump(si, e.position)
+    end
+    return
+  end
+  change_detect.notify_geometry(si, e.unit_number, dir_changed and "rotated" or "blueprint_paste", e)
+  run_configure_listeners(e)
+  event_with(e, "upd")
+  if e.type == "underground-belt" and dir_changed then
+    local other = underground_other(e)
+    if other then
+      local osi = other.surface and other.surface.index or nil
+      change_detect.notify_geometry(osi, other.unit_number, "rotated", other)
+      M.event_changed(other)
+    end
+  end
+end
+
+local function prune_teleport_refresh(s, new_si, nx, ny)
+  local br = s.belt_refresh
+  if br and #br > 0 then
+    local kept = {}
+    for i = 1, #br do
+      local at = br[i]
+      if at and get_surface_safe(at.surface)
+          and not (new_si and nx and ny and at.surface == new_si and at.x == nx and at.y == ny) then
+        kept[#kept + 1] = at
+      end
+    end
+    s.belt_refresh = kept
+  end
+  local pr = s.pipe_refresh
+  if pr and #pr > 0 then
+    local kept = {}
+    for i = 1, #pr do
+      local at = pr[i]
+      if at and get_surface_safe(at.surface)
+          and not (new_si and nx and ny and at.surface == new_si and at.cx == nx and at.cy == ny) then
+        kept[#kept + 1] = at
+      end
+    end
+    s.pipe_refresh = kept
+  end
+end
+
+local function notify_teleport_old(s, e, old_si, new_si, ox, oy, moved)
+  if not (moved and ox and oy and old_si) then
+    return
+  end
+  local old_p = { x = ox, y = oy }
+  local old_surf = (old_si == new_si and e.surface and e.surface.valid and e.surface) or get_surface_safe(old_si)
+  if not old_surf then
+    return
+  end
+  world.bump(old_si, old_p)
+  if registry.is_static(e.type) and world.is_subscribed(old_surf, old_p) then
+    transport.send_reliable_priority({
+      t = "del",
+      u = e.unit_number or 0,
+      p = registry.entity_id(e.name),
+      x = world.fixed(ox),
+      y = world.fixed(oy),
+    }, math.floor(ox / 32), math.floor(oy / 32))
+    if s and BELT_TYPES[e.type] then
+      s.belt_refresh = s.belt_refresh or {}
+      s.belt_refresh[#s.belt_refresh + 1] = { surface = old_si, x = ox, y = oy }
+    end
+  end
+  if s and s.client and old_si == s.surface_index and registry.is_fluid(e.type) then
+    s.pipe_refresh = s.pipe_refresh or {}
+    s.pipe_refresh[#s.pipe_refresh + 1] = {
+      surface = old_si,
+      cx = ox,
+      cy = oy,
+      box = { left_top = { x = ox - 1, y = oy - 1 }, right_bottom = { x = ox + 1, y = oy + 1 } },
+    }
+  end
+end
+
+local function on_script_raised_teleported(event)
+  local c_on = cev034()
+  local h_on = hand034()
+  local bs_opts = package.loaded["scripts.belt_sim_options"]
+  local bso = bs_opts and bs_opts.O or nil
+  local bs_tel = h_on or (bso ~= nil and bso.opt_034_master ~= false
+      and (bso.anchor_034 == true or bso.anchor_chest_034 == true or bso.hand_geom_034 == true))
+  if not (c_on or bs_tel) or not event then
+    return
+  end
+  local ok_e, e = pcall(read_ev_field, event, "entity")
+  e = ok_e and e or nil
+  if not (e and e.valid) then
+    return
+  end
+  local s = storage and storage.f3d or nil
+  local ok_ns, nsurf = pcall(read_ev_field, e, "surface")
+  local new_si = (ok_ns and nsurf and nsurf.valid) and nsurf.index or nil
+  local u = e.unit_number
+  local ok_osi, osi = pcall(read_ev_field, event, "old_surface_index")
+  local old_si = (ok_osi and osi) or new_si
+  local ok_op, old_pos = pcall(read_ev_field, event, "old_position")
+  old_pos = ok_op and old_pos or nil
+  local ox = old_pos and (old_pos.x or old_pos[1]) or nil
+  local oy = old_pos and (old_pos.y or old_pos[2]) or nil
+  local pos = e.position
+  local nx, ny = pos and pos.x or nil, pos and pos.y or nil
+  if not c_on then
+    if h_on then
+      if old_si and old_si ~= new_si then
+        notify_hand_geom(old_si, u, e)
+      end
+      notify_hand_geom(new_si, u, e)
+    end
+    local bs = package.loaded["scripts.belt_sim"]
+    if bs and bs.on_entity_teleported then
+      bs.on_entity_teleported(e, old_si, ox, oy, new_si, nx, ny)
+    end
+    return
+  end
+  local moved = (old_si ~= new_si) or (ox ~= nil and oy ~= nil and nx ~= nil and ny ~= nil and (ox ~= nx or oy ~= ny))
+
+  take_pending(e, old_si, ox, oy)
+  if s and s.evq and s.evq.sa_u and u then
+    s.evq.sa_u[u] = nil
+  end
+  if refresh_set and u then
+    refresh_set[u] = nil
+  end
+  if s then
+    prune_teleport_refresh(s, new_si, nx, ny)
+  end
+
+  if moved then
+    if old_si and old_si ~= new_si then
+      change_detect.notify_geometry(old_si, u, "teleport_old", e)
+    end
+    change_detect.notify_geometry(new_si, u, "teleport", e)
+    notify_teleport_old(s, e, old_si, new_si, ox, oy, true)
+    if s and u and s.wire_sigs then
+      s.wire_sigs[u] = nil
+      if s.wire_at then
+        s.wire_at[u] = nil
+      end
+    end
+    local bs = package.loaded["scripts.belt_sim"]
+    if bs and bs.on_entity_teleported then
+      bs.on_entity_teleported(e, old_si, ox, oy, new_si, nx, ny)
+    end
+    for _, f in ipairs(M.remove_listeners) do
+      f(e)
+    end
+  else
+    change_detect.notify_geometry(new_si, u, "teleport", e)
+  end
+
+  alt_mode.check(e)
+  belt_switch.configured(e)
+  change_detect.update_settings_sig(e)
+  run_configure_listeners(e)
+  if moved then
+    M.event_added(e)
+  else
+    M.event_changed(e)
+  end
 end
 
 function M.register()
@@ -791,6 +1451,53 @@ function M.register()
   script.on_event(defines.events.on_robot_mined_entity, function(event)
     M.removed(event.entity, "r")
   end)
+  -- Q6: robot exploded a cliff: send `del` now and refresh surviving neighbours' cliff_orientation next tick.
+  if defines.events.on_pre_robot_exploded_cliff then
+    script.on_event(defines.events.on_pre_robot_exploded_cliff, function(event)
+      if not perf.on("cliff_destroy") then
+        return
+      end
+      local cliff = event.cliff
+      if not (cliff and cliff.valid) then
+        return
+      end
+      local si = cliff.surface.index
+      local p = cliff.position
+      local wc = storage.f3d and storage.f3d.watched_cliffs
+      if wc then
+        local fx, fy = world.fixed(p.x), world.fixed(p.y)
+        for reg, entry in pairs(wc) do
+          if entry.s == si and world.fixed(entry.x) == fx and world.fixed(entry.y) == fy then
+            wc[reg] = nil
+          end
+        end
+      end
+      M.removed(cliff, "r")
+      queue_cliff_refresh(si, p.x, p.y)
+    end)
+  end
+  -- Q6: a player in Factorio (hybrid / MP) threw a destroy-cliffs capsule: watch nearby cliffs so
+  -- exploded cliffs send `del` immediately via on_object_destroyed and refresh neighbours.
+  if defines.events.on_player_used_capsule then
+    script.on_event(defines.events.on_player_used_capsule, function(event)
+      if not perf.on("cliff_destroy") then
+        return
+      end
+      local item = event.item
+      local ok, action = pcall(function() return item and item.capsule_action end)
+      if not ok or not action or action.type ~= "destroy-cliffs" then
+        return
+      end
+      local player = event.player_index and game.get_player(event.player_index)
+      if not (player and player.valid and event.position) then
+        return
+      end
+      local ok_surf, surface = pcall(function() return player.surface end)
+      if ok_surf and surface then
+        M.watch_cliffs_around(surface, event.position, (action.radius or 1.5) + 5)
+      end
+    end)
+  end
   -- on_entity_died is registered by combat.lua, which also tells the client about the death.
   -- What a building leaves when destroyed: its remnants, sent like a new entity.
   -- A character's corpse too (corpses.lua).
@@ -812,29 +1519,48 @@ function M.register()
 
   -- Alt-mode's icon (issue #9) after settings pasted in the real game or a player there closing the
   -- machine's window (where its recipe or filters are set). The bridge's own paste sends `upd`.
-  script.on_event(defines.events.on_entity_settings_pasted, function(event)
-    alt_mode.check(event.destination)
-    if event.destination then
-      belt_switch.configured(event.destination)
-      M.configured(event.destination)
-    end
-    if event.destination and event.destination.valid then
-      world.bump(event.destination.surface.index, event.destination.position)
-    end
-  end)
-  -- A train or stop repainted, from Zenith's screen or in the real game (H21).
+  local ok_pre_ep, id_pre_ep = pcall(function() return defines.events.on_pre_entity_settings_pasted end)
+  if ok_pre_ep and id_pre_ep then
+    hook_event(id_pre_ep, on_pre_entity_settings_pasted)
+  end
+  local ok_ep, id_ep = pcall(function() return defines.events.on_entity_settings_pasted end)
+  if ok_ep and id_ep then
+    hook_event(id_ep, on_entity_settings_pasted)
+  end
+  -- A train or stop repainted, from Zenith's screen or in the real game (H21, Q20).
   script.on_event(defines.events.on_entity_color_changed, function(event)
-    if event.entity and event.entity.valid and RECOLOURED[event.entity.type] then
-      M.event_changed(event.entity)
+    local e = event.entity
+    if e and e.valid then
+      if RECOLOURED[e.type] then
+        if e.type == "train-stop" then
+          M.event_changed(e)
+        elseif M.on_stock_recoloured then
+          M.on_stock_recoloured(e)
+        end
+      elseif world_chunk.TURRET_TYPES[e.type] and perf.on("turret_color") then
+        M.event_changed(e)
+      end
     end
   end)
+  if defines.events.on_player_changed_color then
+    script.on_event(defines.events.on_player_changed_color, function(event)
+      if not perf.on("turret_color") then
+        return
+      end
+      local p = event.player_index and game.get_player(event.player_index)
+      if p and p.valid then
+        M.refresh_turrets(p.force, p, p.color)
+      end
+    end)
+  end
   script.on_event(defines.events.on_gui_closed, function(event)
-    if event.entity then
-      alt_mode.check(event.entity)
-      belt_switch.configured(event.entity)
-      M.configured(event.entity)
-      if event.entity.valid then
-        world.bump(event.entity.surface.index, event.entity.position)
+    local e = event and event.entity
+    if e and e.valid then
+      alt_mode.check(e)
+      belt_switch.configured(e)
+      M.configured(e)
+      if e.valid then
+        world.bump(e.surface.index, e.position)
       end
     end
   end)
@@ -844,15 +1570,38 @@ function M.register()
     M.event_rotated(event.entity)
   end)
   -- Marks for deconstruction and upgrade show in the record (extra.d, extra.up).
+  script.on_event(defines.events.on_marked_for_deconstruction, function(event)
+    local e = event.entity
+    if perf.on("cliff_destroy") and e and e.valid and e.type == "cliff" then
+      prune_watched_cliffs(storage.f3d)
+      watch_cliff(e, WATCHED_CLIFF_DECON_TTL)
+    end
+    M.event_changed(e)
+  end)
+  script.on_event(defines.events.on_player_flipped_entity, function(event)
+    local e = event.entity
+    if cev034() and e and e.valid then
+      local si = e.surface and e.surface.index or nil
+      change_detect.notify_geometry(si, e.unit_number, "flipped", e)
+    end
+    M.event_changed(e)
+  end)
   script.on_event({
-    defines.events.on_player_flipped_entity,
-    defines.events.on_marked_for_deconstruction,
     defines.events.on_cancelled_deconstruction,
     defines.events.on_marked_for_upgrade,
     defines.events.on_cancelled_upgrade,
   }, function(event)
     M.event_changed(event.entity)
   end)
+
+  local ok_bp, id_bp = pcall(function() return defines.events.on_blueprint_settings_pasted end)
+  if ok_bp and id_bp then
+    hook_event(id_bp, on_blueprint_settings_pasted)
+  end
+  local ok_tp, id_tp = pcall(function() return defines.events.script_raised_teleported end)
+  if ok_tp and id_tp then
+    hook_event(id_tp, on_script_raised_teleported)
+  end
 
   local function on_tiles(event)
     local surface = game.get_surface(event.surface_index)

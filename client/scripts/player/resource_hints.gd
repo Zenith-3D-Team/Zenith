@@ -50,9 +50,15 @@ static func _categories(x: Dictionary) -> Array:
 
 
 ## Each chunk's resources, made once a change (its content_rev): coordinate -> [the ChunkView, its content_rev (and eprops'),
-## {tile -> [record, proto]}, [[record, proto], ...] of those Factorio highlights (`hl`)]. An ore chunk holds a
-## thousand; held over it, a drill reads its few tiles from here instead of every record each frame.
+## {tile -> [record, proto]}, [[record, proto], ...] of those Factorio highlights (`hl`), PackedVector2Array of lit positions].
 static var _chunk_resources := {}
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 static func _resources_of(world, eprops: Dictionary, c: Vector2i) -> Array:
@@ -62,12 +68,13 @@ static func _resources_of(world, eprops: Dictionary, c: Vector2i) -> Array:
 		return [{}, []]
 	var cached: Array = _chunk_resources.get(c, [])
 	var rev := int(cv.content_rev) * 4096 + eprops.size()  # (the prototypes' `hl` come with eprops)
-	if cached.size() == 4 and is_same(cached[0], cv) and int(cached[1]) == rev:
-		return [cached[2], cached[3]]
+	if cached.size() == 5 and is_same(cached[0], cv) and int(cached[1]) == rev:
+		return [cached[2], cached[3], cached[4]]
 	if _chunk_resources.size() > 512:
 		_chunk_resources.clear()  # (chunks long left behind)
 	var by_tile := {}
 	var lit: Array = []
+	var lit_pos := PackedVector2Array()
 	for key in cv.entities:
 		var rec: WorldMirror.Rec = cv.entities[key]
 		var proto = world.protos.entity(rec.proto_id)
@@ -76,8 +83,9 @@ static func _resources_of(world, eprops: Dictionary, c: Vector2i) -> Array:
 		by_tile[Vector2i(floori(rec.pos.x), floori(rec.pos.y))] = [rec, proto]
 		if _x(eprops, proto.id).has("hl"):
 			lit.append([rec, proto])
-	_chunk_resources[c] = [cv, rev, by_tile, lit]
-	return [by_tile, lit]
+			lit_pos.append(rec.pos)
+	_chunk_resources[c] = [cv, rev, by_tile, lit, lit_pos]
+	return [by_tile, lit, lit_pos]
 
 
 ## Resources whose position lies inside the square `r` round `pos`: [[record, its proto], ...].
@@ -99,12 +107,25 @@ static func highlighted_in(world, eprops: Dictionary, pos: Vector2, r: float) ->
 	var out: Array = []
 	var lo := WorldMirror.chunk_of(pos - Vector2(r, r))
 	var hi := WorldMirror.chunk_of(pos + Vector2(r, r))
+	var nat := _nat()
 	for cy in range(lo.y, hi.y + 1):
 		for cx in range(lo.x, hi.x + 1):
-			for pair in _resources_of(world, eprops, Vector2i(cx, cy))[1]:
-				var rec: WorldMirror.Rec = pair[0]
-				if absf(rec.pos.x - pos.x) <= r and absf(rec.pos.y - pos.y) <= r:
-					out.append(pair)
+			var res := _resources_of(world, eprops, Vector2i(cx, cy))
+			if res.size() < 3:
+				continue
+			var lit: Array = res[1]
+			if lit.is_empty():
+				continue
+			if nat != null:
+				var lit_pos: PackedVector2Array = res[2]
+				var hits: PackedInt32Array = nat.call(&"resource_filter_in", lit_pos, pos, r)
+				for idx in hits:
+					out.append(lit[idx])
+			else:
+				for pair in lit:
+					var rec: WorldMirror.Rec = pair[0]
+					if absf(rec.pos.x - pos.x) <= r and absf(rec.pos.y - pos.y) <= r:
+						out.append(pair)
 	return out
 
 
@@ -205,8 +226,18 @@ static func _points_at(world, eprops: Dictionary, r: WorldMirror.Rec, tile: Vect
 	var proto = world.protos.entity(r.proto_id)
 	if proto == null or proto.type == "resource" or proto.type == "entity-ghost" or r.extra.has("gh"):
 		return false
+	var nat := _nat()
 	var fc = r.extra.get("fc")
 	if fc is Array and not (fc as Array).is_empty():
+		if nat != null:
+			var offs := PackedVector2Array()
+			var dirs := PackedInt32Array()
+			for c in fc:
+				if c is Array and c.size() >= 3:
+					offs.append(Vector2(float(c[0]), float(c[1])))
+					dirs.append(int(c[2]))
+			return bool(nat.call(&"pipe_points_at", r.pos, r.dir, offs, dirs, PackedByteArray(),
+				true, false, false, 0, false, tile))
 		for c in fc:
 			if c is Array and c.size() >= 3:
 				var at: Vector2 = r.pos + Vector2(float(c[0]), float(c[1])) + CursorOverlay.dir_vector(int(c[2]))
@@ -219,13 +250,27 @@ static func _points_at(world, eprops: Dictionary, r: WorldMirror.Rec, tile: Vect
 		return false
 	var fa := int(r.extra.get("fa", 0))
 	var crafter: bool = CRAFTERS.has(proto.type)
-	if x.has("fo") and not CursorOverlay.outputs_only(fb) and not (crafter and fa != 0):
+	var has_fo := x.has("fo")
+	var out_only := CursorOverlay.outputs_only(fb)
+	if has_fo and not out_only and not (crafter and fa != 0):
 		return false
+	if nat != null:
+		var offs := PackedVector2Array()
+		var dirs := PackedInt32Array()
+		var flows := PackedByteArray()
+		for c in fb:
+			if c is Array and c.size() >= 4:
+				offs.append(Vector2(float(c[0]), float(c[1])))
+				dirs.append(int(c[2]))
+				var fs := str(c[3])
+				flows.append(0 if fs == "i" else (1 if fs == "o" else 2))
+		return bool(nat.call(&"pipe_points_at", r.pos, r.dir, offs, dirs, flows,
+			false, has_fo, crafter, fa, out_only, tile))
 	for c in fb:
 		if not (c is Array) or c.size() < 4:
 			continue
 		var flow := str(c[3])
-		if crafter and x.has("fo") and not ((flow == "i" and fa & 1) or (flow == "o" and fa & 2) or (flow == "b" and fa != 0)):
+		if crafter and has_fo and not ((flow == "i" and fa & 1) or (flow == "o" and fa & 2) or (flow == "b" and fa != 0)):
 			continue
 		var at: Vector2 = r.pos + CursorOverlay.turn(Vector2(float(c[0]), float(c[1])), r.dir) + CursorOverlay.dir_vector(int(c[2]) + r.dir)
 		if Vector2i(floori(at.x), floori(at.y)) == tile:

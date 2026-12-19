@@ -21,6 +21,9 @@ const FluidsPower := preload("res://scripts/world/fluids_power.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _shared_native: Variant = null
 
 ## Factorio's lamps come on spread between these two (the lamp prototype's
 ## darkness_for_all_lamps_off and _on): each at its own point.
@@ -145,6 +148,19 @@ var _map_step := 2.0
 var _map_active := false
 var _map_splat_count := 0
 var _map_tex_bound := false
+var _native: Variant = null
+
+
+static func _ensure_shared_native() -> Variant:
+	if _shared_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"LightCullNative"):
+		_shared_native = ClassDB.instantiate(&"LightCullNative")
+	return _shared_native
+
+
+func _ensure_native() -> Variant:
+	if _native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"LightCullNative"):
+		_native = ClassDB.instantiate(&"LightCullNative")
+	return _native
 
 
 func _ready() -> void:
@@ -276,9 +292,8 @@ static func rgb_color(rgb: int) -> Color:
 ## in linear light, so each channel's share of it is taken out again, and the coloured glow is as bright
 ## as the white one's brightest channel.
 static func glow_tint(c: Color) -> Color:
-	var g := GLOW_COLOR.srgb_to_linear()
-	var l := c.srgb_to_linear()
-	return Color(l.r, l.g * g.r / g.g, l.b * g.r / g.b)
+	var nat: Variant = _ensure_shared_native()
+	return nat.glow_tint(c, GLOW_COLOR)
 
 
 func _add_lights(n: int) -> void:
@@ -295,12 +310,8 @@ func _add_lights(n: int) -> void:
 
 ## Smooth 1->0 cross-fade between `lo` and `hi` tiles without edge discontinuities.
 static func smooth_fade(lo: float, hi: float, d: float) -> float:
-	if d <= lo:
-		return 1.0
-	if d >= hi or hi <= lo:
-		return 0.0
-	var t := (d - lo) / (hi - lo)
-	return 1.0 - t * t * (3.0 - 2.0 * t)
+	var nat: Variant = _ensure_shared_native()
+	return float(nat.smooth_fade(lo, hi, d))
 
 
 ## Camera frustum planes oriented so `(sign * p.distance_to(pt)) <= margin` holds inside view.
@@ -313,26 +324,19 @@ static func frustum_context(cam: Camera3D) -> Dictionary:
 	var depth := clampf(cam.near + 2.0, 0.5, maxf(cam.far * 0.5, 1.0))
 	var xf := cam.global_transform
 	var ahead := xf.origin - xf.basis.z * depth
-	var planes: Array[Plane] = []
-	var signs := PackedFloat32Array()
-	for p: Plane in raw:
-		if p.normal.length_squared() < 0.0001:
-			continue
-		planes.append(p)
-		signs.append(1.0 if p.distance_to(ahead) <= 0.0 else -1.0)
-	return {"planes": planes, "signs": signs}
+	var nat: Variant = _ensure_shared_native()
+	var packed: PackedFloat32Array = nat.build_frustum(raw, ahead)
+	return {"packed": packed}
 
 
 static func in_frustum(ctx: Dictionary, pt: Vector3, margin: float) -> bool:
 	if ctx.is_empty():
 		return true
-	var planes: Array = ctx["planes"]
-	var signs: PackedFloat32Array = ctx["signs"]
-	for i in planes.size():
-		var p: Plane = planes[i]
-		if signs[i] * p.distance_to(pt) > margin:
-			return false
-	return true
+	var packed: PackedFloat32Array = ctx.get("packed", PackedFloat32Array())
+	if packed.is_empty():
+		return true
+	var nat: Variant = _ensure_shared_native()
+	return bool(nat.point_in_frustum(packed, pt, margin))
 
 
 func apply_lod_quality(quality: String, custom_distance := 0.0) -> void:
@@ -426,7 +430,8 @@ static func on_at(unit: int) -> float:
 ## Adds the lamp to those lit this refresh when the game says it works (or its snapshot hint says
 ## powered outside `focus.r`), it has power, it is in view of the remote view's radars, and its
 ## colour isn't black.
-func _light_up(unit: int, lit: Array[Vector2], dim: Dictionary, colored: Dictionary, night_ok: bool, check_fog := false) -> void:
+func _light_up(unit: int, cand_pos: PackedVector2Array, cand_col: PackedColorArray,
+		cand_flags: PackedByteArray, night_ok: bool, check_fog := false) -> void:
 	var rec = world.entities.get(unit)
 	if rec == null or (check_fog and not fog.seen(rec.pos)):
 		return
@@ -444,11 +449,16 @@ func _light_up(unit: int, lit: Array[Vector2], dim: Dictionary, colored: Diction
 		rgb = int(rec.extra.get("lc", -1))
 	if rgb == 0:
 		return  # black: Factorio's lamp shows nothing
-	lit.append(rec.pos)
-	if rgb > 0:
-		colored[rec.pos] = rgb_color(rgb)
+	cand_pos.append(rec.pos)
+	var fl := 0
 	if power != null and power.power_state(unit) == FluidsPower.LOW_POWER:
-		dim[rec.pos] = true
+		fl |= 1
+	if rgb > 0:
+		fl |= 2
+		cand_col.append(rgb_color(rgb))
+	else:
+		cand_col.append(Color.WHITE)
+	cand_flags.append(fl)
 
 
 func _process(delta: float) -> void:
@@ -456,9 +466,9 @@ func _process(delta: float) -> void:
 	if _timer < REFRESH:
 		return
 	_timer = 0.0
-	var lit: Array[Vector2] = []
-	var dim := {}  # positions of lamps at low power
-	var colored := {}  # positions of lamps showing a colour -> that colour
+	var cand_pos := PackedVector2Array()
+	var cand_col := PackedColorArray()
+	var cand_flags := PackedByteArray()
 	var want_far_map := far_lights_enabled and not legacy_lights and darkness > 0.01
 	if world != null and protos != null:
 		var always: Dictionary = world.lamp_always
@@ -488,14 +498,14 @@ func _process(delta: float) -> void:
 					var unit := int(unit_var)
 					var night_ok := all_on or darkness >= on_at(unit)
 					if night_ok or always.has(unit) or (not work_map.has(unit) and _hint_always.has(unit)):
-						_light_up(unit, lit, dim, colored, night_ok, false)
+						_light_up(unit, cand_pos, cand_col, cand_flags, night_ok, false)
 		else:
 			# By day only lamps set to Always on can be lit (K20): live `ao` plus distant snapshot hints.
 			var seen_always := {}
 			for unit_var in always.keys():
 				var u := int(unit_var)
 				seen_always[u] = true
-				_light_up(u, lit, dim, colored, false, fogging)
+				_light_up(u, cand_pos, cand_col, cand_flags, false, fogging)
 			for unit_var in _hint_always.keys():
 				var u := int(unit_var)
 				if seen_always.has(u) or work_map.has(u):
@@ -503,7 +513,7 @@ func _process(delta: float) -> void:
 				if world.entities.get(u) == null:
 					_hint_always.erase(u)
 					continue
-				_light_up(u, lit, dim, colored, false, fogging)
+				_light_up(u, cand_pos, cand_col, cand_flags, false, fogging)
 	# Full from dusk on; an always-on lamp in daylight glows dimmer, its light faint (K20).
 	var night := clampf(darkness / ON_DARKNESS, 0.0, 1.0)
 	var glow_share := lerpf(DAY_GLOW, 1.0, night)
@@ -512,54 +522,14 @@ func _process(delta: float) -> void:
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
 	var use_frustum := not legacy_lights and not _full_detail and cam != null
 	var fctx := frustum_context(cam) if use_frustum else {}
-	var near_ordered: Array = []  # [pos, dist_sq, bucket]
-	var far_ordered: Array = []
-	var det2 := _detail_distance * _detail_distance
-	if use_frustum and not fctx.is_empty():
-		var hr := GroundHeight.lift_range()
-		var margin := LIGHT_RANGE + absf(hr.y - hr.x) + 4.0
-		var near2 := 36.0 if ViewPriority.tight_cull else LIGHT_RANGE * LIGHT_RANGE * 4.0
-		for p: Vector2 in lit:
-			var d2 := p.distance_squared_to(focus)
-			if d2 <= det2:
-				var vis := d2 <= near2 or in_frustum(fctx, Vector3(p.x, LIGHT_HEIGHT, p.y), margin)
-				near_ordered.append([p, d2, 0 if vis else 1])
-			else:
-				far_ordered.append([p, d2, 2])
-		var cmp_frustum := func(a: Array, b: Array) -> bool:
-			var ba: int = int(a[2])
-			var bb: int = int(b[2])
-			if ba != bb:
-				return ba < bb
-			return float(a[1]) < float(b[1])
-		near_ordered.sort_custom(cmp_frustum)
-		if not far_ordered.is_empty() and near_ordered.size() + far_ordered.size() > max_bulbs:
-			for fe_var in far_ordered:
-				var fe: Array = fe_var
-				var fp: Vector2 = fe[0]
-				if not in_frustum(fctx, Vector3(fp.x, LIGHT_HEIGHT, fp.y), margin):
-					fe[2] = 3
-			far_ordered.sort_custom(cmp_frustum)
-	else:
-		for p: Vector2 in lit:
-			var d2 := p.distance_squared_to(focus)
-			if d2 <= det2:
-				near_ordered.append([p, d2, 0])
-			else:
-				far_ordered.append([p, d2, 2])
-		var cmp_dist := func(a: Array, b: Array) -> bool:
-			return float(a[1]) < float(b[1])
-		near_ordered.sort_custom(cmp_dist)
-		if not far_ordered.is_empty() and near_ordered.size() + far_ordered.size() > max_bulbs:
-			far_ordered.sort_custom(cmp_dist)
-	var ordered: Array = near_ordered
-	if not far_ordered.is_empty():
-		ordered.append_array(far_ordered)
-	var total := ordered.size()
-	lit.resize(total)
-	for i in total:
-		lit[i] = ordered[i][0]
-	_lit = mini(total, max_bulbs)
+	var fpacked: PackedFloat32Array = fctx.get("packed", PackedFloat32Array()) if not fctx.is_empty() else PackedFloat32Array()
+	var hr := GroundHeight.lift_range()
+	var margin := LIGHT_RANGE + absf(hr.y - hr.x) + 4.0
+	var near2 := 36.0 if ViewPriority.tight_cull else LIGHT_RANGE * LIGHT_RANGE * 4.0
+	var nat: Variant = _ensure_native()
+	_lit = int(nat.cull_lamps(cand_pos, focus, _detail_distance, near2, margin, LIGHT_HEIGHT, max_bulbs,
+		use_frustum and not fpacked.is_empty(), fpacked))
+	var ord: PackedInt32Array = nat.get_order()
 	var mm := _bulbs.multimesh
 	var hills := GroundHeight.version()
 	var region_ver := GroundHeight.version_blocks
@@ -571,129 +541,86 @@ func _process(delta: float) -> void:
 	# raised ground, every lamp on a hill dark at night (J19). Heights read again each refresh when
 	# GroundHeight.version() changes (0 at once while the ground is flat), and then only where
 	# GroundHeight.version_at() under the lamp moved (--ground-version=field: every lamp, as before).
-	_spots.resize(_lit)
-	_tints.resize(_lit)
-	_real_weights.resize(_lit)
+	var heights := PackedFloat32Array()
+	heights.resize(_lit)
+	for i in _lit:
+		var pos := cand_pos[ord[i]]
+		var gh := NAN
+		var hc: Variant = _height_cache.get(pos)
+		if hc != null:
+			var e: Vector3 = hc
+			if int(e.z) == hills:
+				gh = e.x
+			elif GroundHeight.version_at(pos.x, pos.y) == int(e.y):
+				gh = e.x
+				_height_cache[pos] = Vector3(e.x, e.y, hills)
+		if is_nan(gh):
+			gh = GroundHeight.at(pos.x, pos.y)
+			_height_cache[pos] = Vector3(gh, GroundHeight.version_at(pos.x, pos.y), hills)
+		heights[i] = gh
+	if _lit > 0 and mm.instance_count < _lit:
+		mm.instance_count = maxi(_lit, mm.instance_count * 2)
+	var use_old := old_radius()
+	var far_white_rng := light_range if use_old else FAR_LIGHT_RANGE
+	var far_col_rng := colored_range if use_old else FAR_COLORED_RANGE
+	var params := PackedFloat64Array([
+		glow_share, light_share, _detail_distance, GLASS_HEIGHT, LIGHT_HEIGHT,
+		light_range, colored_range, far_white_rng, far_col_rng,
+		GLOW_COLOR.r, GLOW_COLOR.g, GLOW_COLOR.b, DIM_GLOW.r,
+		LIGHT_COLOR.r, LIGHT_COLOR.g, LIGHT_COLOR.b, LIGHT_ENERGY, DIM_LIGHT_ENERGY,
+		FADE_FRAC, NEAR_GROUND_GAIN, LIGHTMAP_GAIN,
+		float(max_lights), float(mm.instance_count),
+		1.0 if _full_detail else 0.0,
+		1.0 if legacy_lights else 0.0,
+		1.0 if far_lights_enabled else 0.0,
+		1.0 if ViewPriority.tight_cull else 0.0,
+		1.0 if use_old else 0.0,
+	])
+	nat.pack_lamps(cand_pos, cand_col, cand_flags, heights, params)
+	_bulb_buf = nat.get_bulb_buf()
+	_spots = nat.get_spots()
+	_tints = nat.get_tints()
+	_real_weights = nat.get_real_weights()
 	if _lit > 0:
-		if mm.instance_count < _lit:
-			mm.instance_count = maxi(_lit, mm.instance_count * 2)
-		var need_floats := mm.instance_count * 16
-		if _bulb_buf.size() != need_floats:
-			_bulb_buf.resize(need_floats)
-		var min_v := Vector3(INF, INF, INF)
-		var max_v := Vector3(-INF, -INF, -INF)
-		for i in _lit:
-			var pos := lit[i]
-			var gh := NAN
-			var hc: Variant = _height_cache.get(pos)
-			if hc != null:
-				var e: Vector3 = hc
-				if int(e.z) == hills:
-					gh = e.x
-				elif GroundHeight.version_at(pos.x, pos.y) == int(e.y):
-					gh = e.x
-					_height_cache[pos] = Vector3(e.x, e.y, hills)
-			if is_nan(gh):
-				gh = GroundHeight.at(pos.x, pos.y)
-				_height_cache[pos] = Vector3(gh, GroundHeight.version_at(pos.x, pos.y), hills)
-			var wpos := Vector3(pos.x, GLASS_HEIGHT + gh, pos.y)
-			_spots[i] = wpos
-			var tint: Color = glow_tint(colored[pos]) if colored.has(pos) else Color.WHITE
-			if dim.has(pos):
-				tint *= DIM_GLOW
-			# (Colour only: the card's alpha stays, so the glow is added at the share asked.)
-			var c_out := Color(tint.r * glow_share, tint.g * glow_share, tint.b * glow_share, tint.a)
-			_tints[i] = c_out
-			_real_weights[i] = 0.0
-			var o := i * 16
-			_bulb_buf[o] = 1.0
-			_bulb_buf[o + 1] = 0.0
-			_bulb_buf[o + 2] = 0.0
-			_bulb_buf[o + 3] = wpos.x
-			_bulb_buf[o + 4] = 0.0
-			_bulb_buf[o + 5] = 1.0
-			_bulb_buf[o + 6] = 0.0
-			_bulb_buf[o + 7] = wpos.y
-			_bulb_buf[o + 8] = 0.0
-			_bulb_buf[o + 9] = 0.0
-			_bulb_buf[o + 10] = 1.0
-			_bulb_buf[o + 11] = wpos.z
-			_bulb_buf[o + 12] = c_out.r
-			_bulb_buf[o + 13] = c_out.g
-			_bulb_buf[o + 14] = c_out.b
-			_bulb_buf[o + 15] = c_out.a
-			min_v = min_v.min(wpos)
-			max_v = max_v.max(wpos)
 		mm.buffer = _bulb_buf
-		mm.custom_aabb = AABB(min_v - Vector3(2.0, 2.0, 2.0), (max_v - min_v) + Vector3(4.0, 4.0, 4.0))
+		mm.custom_aabb = nat.get_bulb_aabb()
 	else:
 		mm.custom_aabb = AABB()
 	mm.visible_instance_count = _lit
 	refreshed = true
-	# Determine fade cutoff for in-view detailed lights if max_lights saturated inside _detail_distance.
-	var in_view_cut := _detail_distance
-	if not legacy_lights and not _full_detail and far_lights_enabled and _lit > max_lights and max_lights > 0:
-		var last_idx := mini(_lit, max_lights) - 1
-		if int((ordered[last_idx] as Array)[2]) == 0 and int((ordered[max_lights] as Array)[2]) == 0:
-			in_view_cut = minf(_detail_distance, maxf(sqrt(float((ordered[last_idx] as Array)[1])), 16.0))
-	var max_bucket := 0 if (ViewPriority.tight_cull and not _full_detail and not legacy_lights) else 1
-	for i in _lights.size():
+	var lv: PackedByteArray = nat.get_light_visible()
+	var lp_arr: PackedVector3Array = nat.get_light_pos()
+	var lc_arr: PackedColorArray = nat.get_light_col()
+	var le_arr: PackedFloat32Array = nat.get_light_energy()
+	var lr_arr: PackedFloat32Array = nat.get_light_range()
+	var slot_n := mini(_lights.size(), lv.size())
+	for i in slot_n:
 		var light := _lights[i]
-		var eligible := i < _lit and i < max_lights and (_full_detail or legacy_lights or int((ordered[i] as Array)[2]) <= max_bucket)
-		if not eligible:
+		if lv[i] == 0:
 			light.visible = false
 			continue
-		var pos := lit[i]
-		var lamp_energy := DIM_LIGHT_ENERGY if dim.has(pos) else LIGHT_ENERGY
-		var base_energy := lamp_energy * light_share
-		var real_weight := 1.0
-		if far_lights_enabled and not legacy_lights and not _full_detail:
-			var dist := sqrt(float((ordered[i] as Array)[1]))
-			var cut := in_view_cut if int((ordered[i] as Array)[2]) == 0 else _detail_distance
-			real_weight = smooth_fade(cut * (1.0 - FADE_FRAC), cut, dist)
-		if real_weight <= 0.01:
-			light.visible = false
-			_real_weights[i] = 0.0
-			continue
-		_real_weights[i] = real_weight
 		light.visible = true
-		light.position = _spots[i] + Vector3(0.0, LIGHT_HEIGHT - GLASS_HEIGHT, 0.0)
-		light.light_energy = base_energy * real_weight
-		var own: bool = colored.has(pos)
-		light.light_color = colored[pos] if own else LIGHT_COLOR
-		light.omni_range = colored_range if own else light_range
+		light.position = lp_arr[i]
+		light.light_energy = le_arr[i]
+		light.light_color = lc_arr[i]
+		light.omni_range = lr_arr[i]
+	for i in range(slot_n, _lights.size()):
+		_lights[i].visible = false
 	if want_far_map:
-		_update_lightmap(lit, dim, colored, light_share)
+		_update_lightmap(nat)
 	elif _map_active or _map_splat_count != 0:
 		_clear_lightmap_global()
 
 
-func _update_lightmap(lit: Array[Vector2], dim: Dictionary, colored: Dictionary, light_share: float) -> void:
+func _update_lightmap(nat: Variant) -> void:
 	if _map_vp == null or _map_splats == null or not far_lights_enabled or legacy_lights or darkness <= 0.01:
 		if _map_active or _map_splat_count != 0:
 			_clear_lightmap_global()
 		return
-	var splats: Array = []  # [pos Vector2, lin_rgb Color, signed_range float]
-	var white_lin := LIGHT_COLOR.srgb_to_linear()
-	var use_old := old_radius()
-	var far_white_rng := light_range if use_old else FAR_LIGHT_RANGE
-	var far_col_rng := colored_range if use_old else FAR_COLORED_RANGE
-	for i in _lit:
-		var pos := lit[i]
-		var rw: float = _real_weights[i]
-		var fw := 1.0 - rw
-		var own := colored.has(pos)
-		var lin_col := (colored[pos] as Color).srgb_to_linear() if own else white_lin
-		var rng := far_col_rng if own else far_white_rng
-		var lamp_energy := DIM_LIGHT_ENERGY if dim.has(pos) else LIGHT_ENERGY
-		if fw > 0.01:
-			var e := lamp_energy * light_share * fw * LIGHTMAP_GAIN
-			if e > 0.005:
-				splats.append([pos, Color(lin_col.r * e, lin_col.g * e, lin_col.b * e, 1.0), rng])
-		if rw > 0.01:
-			var near_e := lamp_energy * light_share * rw * NEAR_GROUND_GAIN
-			if near_e > 0.005:
-				splats.append([pos, Color(lin_col.r * near_e, lin_col.g * near_e, lin_col.b * near_e, 1.0), -rng])
+	var extra_pos := PackedVector2Array()
+	var extra_col := PackedColorArray()
+	var extra_energy := PackedFloat32Array()
+	var extra_rng := PackedFloat32Array()
 	for src: Node in [working_glow, signal_lights]:
 		if src == null or not src.has_method("far_glows"):
 			continue
@@ -705,14 +632,10 @@ func _update_lightmap(lit: Array[Vector2], dim: Dictionary, colored: Dictionary,
 				var g: Array = g_var
 				if g.size() < 4:
 					continue
-				var e := float(g[2]) * LIGHTMAP_GAIN
-				if e <= 0.005:
-					continue
-				var gc := (g[1] as Color).srgb_to_linear()
-				splats.append([g[0], Color(gc.r * e, gc.g * e, gc.b * e, 1.0), float(g[3])])
-	if splats.is_empty():
-		_clear_lightmap_global()
-		return
+				extra_pos.append(g[0] as Vector2)
+				extra_col.append(g[1] as Color)
+				extra_energy.append(float(g[2]))
+				extra_rng.append(float(g[3]))
 	var vr := int(world.get("view_radius")) if world != null and world.get("view_radius") != null else 10
 	var want_step := 2.0 if vr <= 14 else (4.0 if vr <= 30 else 7.0)
 	var half := float(LIGHTMAP_SIZE) * want_step * 0.5
@@ -723,32 +646,23 @@ func _update_lightmap(lit: Array[Vector2], dim: Dictionary, colored: Dictionary,
 		_map_origin = Vector2(
 			floorf((focus.x - half) / 32.0) * 32.0,
 			floorf((focus.y - half) / 32.0) * 32.0)
-	var sm := _map_splats.multimesh
-	var kept: Array = []
-	for s_var in splats:
-		var s: Array = s_var
-		var pos: Vector2 = s[0]
-		var signed_rng := float(s[2])
-		var center_px := (pos - _map_origin) / _map_step
-		var radius_px := absf(signed_rng) / _map_step
-		if center_px.x + radius_px < 0.0 or center_px.x - radius_px > float(LIGHTMAP_SIZE) \
-				or center_px.y + radius_px < 0.0 or center_px.y - radius_px > float(LIGHTMAP_SIZE):
-			continue
-		kept.append([center_px, radius_px, s[1], signed_rng])
-	var count := kept.size()
+	var count: int = int(nat.pack_lightmap_splats(extra_pos, extra_col, extra_energy, extra_rng,
+		_map_origin, _map_step, LIGHTMAP_SIZE, LIGHTMAP_GAIN))
 	if count == 0:
 		_clear_lightmap_global()
 		return
+	var sm := _map_splats.multimesh
 	if sm.instance_count < count:
 		sm.instance_count = maxi(count, sm.instance_count * 2)
 	sm.visible_instance_count = count
+	var kept_cpx: PackedVector2Array = nat.get_kept_cpx()
+	var kept_rpx: PackedFloat32Array = nat.get_kept_rpx()
+	var kept_custom: PackedColorArray = nat.get_kept_custom()
 	for i in count:
-		var k: Array = kept[i]
-		var cpx: Vector2 = k[0]
-		var rpx: float = k[1]
-		var col := k[2] as Color
+		var cpx := kept_cpx[i]
+		var rpx := kept_rpx[i]
 		sm.set_instance_transform_2d(i, Transform2D(Vector2(rpx, 0.0), Vector2(0.0, rpx), cpx))
-		sm.set_instance_custom_data(i, Color(col.r, col.g, col.b, float(k[3])))
+		sm.set_instance_custom_data(i, kept_custom[i])
 	var mat := _map_splats.material as ShaderMaterial
 	if mat != null:
 		mat.set_shader_parameter("atten_power", attenuation)

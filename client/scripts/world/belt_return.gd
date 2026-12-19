@@ -23,7 +23,22 @@ extends RefCounted
 ## wins) shows its top run over the return, not the return's backward chevrons over it;
 ## --belt-return-first=off puts them after, as before 0.2.2.
 
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
+
+static var _native_inst: RefCounted = null
+static var _native_mutex := Mutex.new()
+
+
+static func _nat() -> RefCounted:
+	_native_mutex.lock()
+	if _native_inst == null:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		if ClassDB.class_exists(&"ModelAssetsNative"):
+			_native_inst = ClassDB.instantiate(&"ModelAssetsNative")
+	_native_mutex.unlock()
+	return _native_inst
 
 ## On unless --belt-return=off.
 static var enabled := Switches.on("--belt-return")
@@ -84,156 +99,13 @@ static func for_groups(groups: Array, shape: int) -> Array:
 ## A belt surface's return as arrays of its own (every per-vertex array the surface has, in step), or
 ## null when it has no top run to go under.
 static func build(arrays: Array, shape: int) -> Variant:
-	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-	var normals: Variant = arrays[Mesh.ARRAY_NORMAL]
-	if verts.is_empty() or not normals is PackedVector3Array or (normals as PackedVector3Array).size() != verts.size():
-		return null
-	var n: PackedVector3Array = normals
-	var idx: PackedInt32Array
-	if arrays[Mesh.ARRAY_INDEX] is PackedInt32Array and not (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).is_empty():
-		idx = arrays[Mesh.ARRAY_INDEX]
-	else:
-		idx = PackedInt32Array(range(verts.size()))
-	var top := PackedInt32Array()
-	var under := PackedInt32Array()
-	var top_low := INF
-	var top_high := -INF
-	for t in range(0, idx.size() - 2, 3):
-		var a := idx[t]
-		var b := idx[t + 1]
-		var c := idx[t + 2]
-		var up := (n[a].y + n[b].y + n[c].y) / 3.0
-		if up > UP:
-			top.append(t)
-			top_low = minf(top_low, minf(verts[a].y, minf(verts[b].y, verts[c].y)))
-			top_high = maxf(top_high, maxf(verts[a].y, maxf(verts[b].y, verts[c].y)))
-		elif up < -UP:
-			under.append(t)
-	if top.is_empty():
-		return null
-	var own := PackedInt32Array()
-	for t in under:
-		if maxf(verts[idx[t]].y, maxf(verts[idx[t + 1]].y, verts[idx[t + 2]].y)) < top_low - GAP:
-			own.append(t)
-	var out: Array
-	if not own.is_empty():
-		# Its inner side: the same faces turned to face up (normals flipped, winding reversed).
-		out = _subset(arrays, idx, own)
-		var on: PackedVector3Array = out[Mesh.ARRAY_NORMAL]
-		for i in on.size():
-			on[i] = -on[i]
-		out[Mesh.ARRAY_NORMAL] = on
-		var oi: PackedInt32Array = out[Mesh.ARRAY_INDEX]
-		for t in range(0, oi.size() - 2, 3):
-			var k := oi[t + 1]
-			oi[t + 1] = oi[t + 2]
-			oi[t + 2] = k
-		out[Mesh.ARRAY_INDEX] = oi
-	else:
-		out = _mirrored(arrays, idx, top, top_high, shape)
-		if out.is_empty():
-			return null
-	if out[Mesh.ARRAY_COLOR] is PackedColorArray:
-		var colors: PackedColorArray = out[Mesh.ARRAY_COLOR]
-		for i in colors.size():
-			var shaded := colors[i]
-			shaded.a = SHADE
-			colors[i] = shaded
-		out[Mesh.ARRAY_COLOR] = colors
-	return out
-
-
-## The top run mirrored top to bottom, its highest point coming down to FLOOR. Mirroring keeps the
-## winding facing up, the normals' up with it (x and z turn over); the UVs are mirrored along the way the
-## texture runs (its fit, as the scroll's), so the same scroll runs the return backwards. Empty without
-## a fit.
-static func _mirrored(arrays: Array, idx: PackedInt32Array, top: PackedInt32Array, top_high: float, shape: int) -> Array:
-	var out := _subset(arrays, idx, top)
-	if not out[Mesh.ARRAY_TEX_UV] is PackedVector2Array:
-		return []
-	var along := uv_fit(out, shape)
-	if along.length_squared() < 1e-8:
-		return []
-	var dir := along.normalized()
-	var uvs: PackedVector2Array = out[Mesh.ARRAY_TEX_UV]
-	var mid := Vector2.ZERO
-	for uv in uvs:
-		mid += uv
-	mid /= float(maxi(uvs.size(), 1))
-	for i in uvs.size():
-		uvs[i] -= 2.0 * dir * (uvs[i] - mid).dot(dir)
-	out[Mesh.ARRAY_TEX_UV] = uvs
-	var plane := (top_high + FLOOR) * 0.5
-	var verts: PackedVector3Array = out[Mesh.ARRAY_VERTEX]
-	var normals: PackedVector3Array = out[Mesh.ARRAY_NORMAL]
-	for i in verts.size():
-		var p := verts[i]
-		verts[i] = Vector3(p.x, 2.0 * plane - p.y, p.z)
-		normals[i] = Vector3(-normals[i].x, normals[i].y, -normals[i].z)
-	out[Mesh.ARRAY_VERTEX] = verts
-	out[Mesh.ARRAY_NORMAL] = normals
-	return out
-
-
-## The chosen triangles (their first indices) with their own vertices, every per-vertex array taken along.
-static func _subset(arrays: Array, idx: PackedInt32Array, tris: PackedInt32Array) -> Array:
-	var count := (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
-	var remap := PackedInt32Array()
-	remap.resize(count)
-	remap.fill(-1)
-	var order := PackedInt32Array()
-	var out_idx := PackedInt32Array()
-	for t in tris:
-		for k in 3:
-			var v := idx[t + k]
-			if remap[v] < 0:
-				remap[v] = order.size()
-				order.append(v)
-			out_idx.append(remap[v])
-	var out := []
-	out.resize(Mesh.ARRAY_MAX)
-	for type in Mesh.ARRAY_MAX:
-		var src: Variant = arrays[type]
-		if type == Mesh.ARRAY_INDEX or src == null:
-			continue
-		var per: int = src.size() / count
-		var dst: Variant = src.duplicate()
-		dst.resize(order.size() * per)
-		for i in order.size():
-			for c in per:
-				dst[i * per + c] = src[order[i] * per + c]
-		out[type] = dst
-	out[Mesh.ARRAY_INDEX] = out_idx
-	return out
+	return _nat().call(&"belt_return_build", arrays, shape)
 
 
 ## A surface's arrays with its return, for drawing (new arrays; neither is changed): the vertices the
 ## surface's then the return's, the return's triangles drawn first (`first`; after with it off).
 static func joined(arrays: Array, ret: Array) -> Array:
-	var out := []
-	out.resize(Mesh.ARRAY_MAX)
-	var base := (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
-	for type in Mesh.ARRAY_MAX:
-		if type == Mesh.ARRAY_INDEX or arrays[type] == null:
-			continue
-		var both: Variant = arrays[type].duplicate()
-		both.append_array(ret[type])
-		out[type] = both
-	var idx: PackedInt32Array
-	if arrays[Mesh.ARRAY_INDEX] is PackedInt32Array and not (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).is_empty():
-		idx = (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).duplicate()
-	else:
-		idx = PackedInt32Array(range(base))
-	var back := PackedInt32Array()
-	for k in (ret[Mesh.ARRAY_INDEX] as PackedInt32Array):
-		back.append(base + k)
-	if first:
-		back.append_array(idx)
-		idx = back
-	else:
-		idx.append_array(back)
-	out[Mesh.ARRAY_INDEX] = idx
-	return out
+	return _nat().call(&"belt_return_joined", arrays, ret, first) as Array
 
 
 ## The covered space under a belt's top run, for the shader's belt_cover: (lowest y of the top run, the
@@ -243,29 +115,7 @@ static func joined(arrays: Array, ret: Array) -> Array:
 static func cover(arrays: Array, shape: int) -> Vector4:
 	if not cover_on:
 		return Vector4.ZERO
-	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-	var normals: Variant = arrays[Mesh.ARRAY_NORMAL]
-	if verts.is_empty() or not normals is PackedVector3Array or (normals as PackedVector3Array).size() != verts.size():
-		return Vector4.ZERO
-	var low := INF
-	var lo := INF
-	var hi := -INF
-	var side := 1.0 if shape == 1 else -1.0
-	for v in verts.size():
-		if (normals as PackedVector3Array)[v].y <= UP:
-			continue
-		var p := verts[v]
-		low = minf(low, p.y)
-		var lat := absf(p.x)
-		if shape > 0:
-			lat = (Vector2(p.x, p.z) - Vector2(-0.5 * side, -0.5)).length()
-		lo = minf(lo, lat)
-		hi = maxf(hi, lat)
-	if low == INF:
-		return Vector4.ZERO
-	if shape == 0:
-		lo = 0.0 # the strip is symmetric about the belt's axis; its vertices sit at the edges, not the middle
-	return Vector4(low, lo, hi, 1.0)
+	return _nat().call(&"belt_return_cover", arrays, shape) as Vector4
 
 
 ## How far the return lies under its belt and how its texture runs, for tests: [lowest, highest y of the
@@ -285,40 +135,4 @@ static func describe(ret: Array, shape: int) -> Array:
 ## other way underneath, and fitting both cancelled to nothing). `runs_east`: a line's end piece, modelled
 ## with the belt running east. Zero without UVs or a spread along the belt.
 static func uv_fit(arrays: Array, shape: int, runs_east := false) -> Vector2:
-	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-	var uvs: Variant = arrays[Mesh.ARRAY_TEX_UV]
-	if not uvs is PackedVector2Array or verts.is_empty() or (uvs as PackedVector2Array).size() != verts.size():
-		return Vector2.ZERO
-	var normals: Variant = arrays[Mesh.ARRAY_NORMAL]
-	var top: Array[int] = []
-	if normals is PackedVector3Array and (normals as PackedVector3Array).size() == verts.size():
-		for v in verts.size():
-			if (normals as PackedVector3Array)[v].y > UP:
-				top.append(v)
-	if top.size() < 3:
-		top.clear()
-		for v in verts.size():
-			top.append(v)
-	var n := float(top.size())
-	var ms := 0.0
-	var mu := Vector2.ZERO
-	var ss: Array[float] = []
-	for v in top:
-		var p := verts[v]
-		var along := p.x if runs_east else -p.z
-		if shape > 0:
-			var side := 1.0 if shape == 1 else -1.0
-			var d := Vector2(p.x, p.z) - Vector2(-0.5 * side, -0.5)
-			along = atan2(-d.y, d.x * side) / (PI * 0.5) + 0.5
-		ss.append(along)
-		ms += along
-		mu += (uvs as PackedVector2Array)[v]
-	ms /= n
-	mu /= n
-	var var_s := 0.0
-	var cov := Vector2.ZERO
-	for k in top.size():
-		var ds := ss[k] - ms
-		var_s += ds * ds
-		cov += ds * ((uvs as PackedVector2Array)[top[k]] - mu)
-	return cov / var_s if var_s > 1e-6 else Vector2.ZERO
+	return _nat().call(&"belt_return_uv_fit", arrays, shape, runs_east) as Vector2

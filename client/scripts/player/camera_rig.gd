@@ -11,8 +11,12 @@ const MAX_ZOOM_RANGE := Vector2(60.0, 400.0)
 # Down to 2° lets the camera sit nearly at ground level; above 85° yaw stops making sense.
 const MIN_PITCH := 2.0
 const OLD_MIN_PITCH := 20.0
+const ORTHO_MIN_PITCH := 20.0
 const MAX_PITCH := 85.0
 static var min_pitch := OLD_MIN_PITCH if Switches.has("--camera-min-pitch=old") else MIN_PITCH
+## Orthographic downward pitch floor (`--ortho-min-pitch=off|<deg>`, default 20°): keeps F7 ortho
+## from tilting nearly parallel to the ground plane; `off` restores `min_pitch`.
+static var ortho_min_pitch := _ortho_min_pitch_arg()
 ## Factorio's own view: orthographic, north up, looking down at the angle its sprites were
 ## rendered at (fitted in tools/models/compare.py), at its default zoom of 32 px per tile.
 const FACTORIO_PITCH := 48.0
@@ -24,6 +28,8 @@ const EYE_HEIGHT := 1.55
 const FIRST_PERSON_FOV := 75.0
 ## First person with Settings > Camera > Projection in first person orthographic: tiles seen high.
 const FIRST_PERSON_ORTHO_SIZE := 12.0
+const FIRST_PERSON_ORTHO_MIN := 4.0
+const FIRST_PERSON_ORTHO_MAX := 48.0
 const LOOK_DEGREES_PER_PIXEL := 0.15
 const Settings := preload("res://scripts/menu/settings.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
@@ -44,6 +50,9 @@ static var focus_fix := Switches.on("--camera-focus")
 ## always switches what is on screen and says so: in Factorio's view itself it leaves it where it is,
 ## in the other projection. `--f6-leave=old`: the view stays orthographic and F7 there as before.
 static var f6_leave_fix := not (Switches.has("--f6-leave=old"))
+## Persistent global F7 orthographic mode (on by default): F7 toggles orthographic across every view
+## until pressed again; `--f7-ortho=per-view` keeps the old per-view toggle.
+static var f7_global := not Switches.has("--f7-ortho=per-view")
 ## The 1.7-tile character's middle over its feet: the view's centre.
 const BODY_MID := 0.85
 ## The default zoom: the up and down glide below is as tight on screen at every zoom as there.
@@ -95,12 +104,24 @@ var remote_orthographic := true
 ## First person's own projection (owner's I19: each view keeps the one set in Settings, and only F7
 ## changes it, in the view it is used in).
 var first_person_orthographic := false
+var first_person_ortho_size := FIRST_PERSON_ORTHO_SIZE
+var _fp_ortho_size_goal := FIRST_PERSON_ORTHO_SIZE
 ## A remote view opened by zooming into the map: zooming out to this distance and once more goes
 ## back to the map (issue #4, as Factorio 2.0 does); INF otherwise. factorio_ui.gd sets it.
 var map_handoff_distance := INF
+var _far_ignored_why := ""
 
 ## The wheel zoomed out past map_handoff_distance.
 signal zoomed_out_to_map
+## The wheel zoomed out at the farthest zoom (`out` true), or zoomed in (false), with no
+## map_handoff_distance in use: factorio_ui.gd's bar to the map (--zoom-out-map). Not in first person,
+## the cinematic view, a view an add-on took, or VR, whose wheel isn't the view's zoom.
+signal zoomed_out_at_far(out: bool)
+## The wheel zoomed in at the closest zoom (`in_` true: factorio_ui.gd's bar into first person,
+## --zoom-in-first-person), or out (false). Same exclusions as zoomed_out_at_far, and not in the map's
+## remote view. zoomed_out_of_first_person: the wheel out while in first person.
+signal zoomed_in_at_near(in_: bool)
+signal zoomed_out_of_first_person
 ## Emitted whenever the camera switches between perspective and orthographic projection.
 signal projection_changed(orthographic: bool)
 
@@ -188,6 +209,41 @@ var _zoom_shift := Vector3.ZERO
 var _zoom_shift_goal := Vector3.ZERO
 var _zoom_shift_target: Node3D = null
 var _zoom_shift_from := Vector3.INF
+var _native: RefCounted = null
+var _field_ver := -2
+var _physics_ray_hit: Dictionary = {}
+static var _aim_pick_script: GDScript = null
+
+
+static func _ortho_min_pitch_arg() -> float:
+	for arg: String in Switches.args():
+		if arg.begins_with("--ortho-min-pitch="):
+			var v := arg.get_slice("=", 1).strip_edges().to_lower()
+			if v == "off":
+				return 0.0
+			if v.is_valid_float():
+				return clampf(float(v), MIN_PITCH, MAX_PITCH)
+	return ORTHO_MIN_PITCH
+
+
+static func _aim_pick() -> GDScript:
+	# Loaded lazily so tests preloading CameraRig in a SceneTree without autoloads don't force world.gd/Bridge to compile.
+	if _aim_pick_script == null:
+		_aim_pick_script = load("res://scripts/world/aim_pick.gd") as GDScript
+	return _aim_pick_script
+
+
+func _ensure_native() -> RefCounted:
+	if _native == null and ClassDB.class_exists(&"CharacterRigNative"):
+		_native = ClassDB.instantiate(&"CharacterRigNative")
+	return _native
+
+
+func _sync_field(nat: RefCounted) -> void:
+	var ver := GroundHeight.version()
+	if ver != _field_ver:
+		_field_ver = ver
+		nat.call(&"set_field", GroundHeight.sample_state())
 
 
 func _ready() -> void:
@@ -231,6 +287,7 @@ func apply_settings() -> void:
 	# First person entered from Factorio's view goes back to it: its orthographic is kept too.
 	if not in_factorio_view() and not (first_person and not _saved_view.is_empty()):
 		orthographic = ortho
+	_clamp_ortho_pitch()
 
 
 func _process(delta: float) -> void:
@@ -240,6 +297,75 @@ func _process(delta: float) -> void:
 	if not _taken.is_empty():
 		if taken_focus != Vector2.INF:
 			global_position = _follow(Vector3(taken_focus.x, 0.0, taken_focus.y))
+		return
+	if first_person and first_person_orthographic and not is_equal_approx(first_person_ortho_size, _fp_ortho_size_goal):
+		first_person_ortho_size = lerpf(first_person_ortho_size, _fp_ortho_size_goal, 1.0 - exp(-delta * 10.0))
+		if absf(first_person_ortho_size - _fp_ortho_size_goal) < 0.001:
+			first_person_ortho_size = _fp_ortho_size_goal
+	_clamp_ortho_pitch()
+	var nat := _ensure_native()
+	if nat != null:
+		_sync_field(nat)
+		var target_valid := target != null
+		var target_pos := target.global_position if target_valid else Vector3.ZERO
+		var target_lifted := _lifted(target)
+		var has_lift := false
+		var view_lift_val := 0.0
+		if target_valid:
+			if target.has_method("view_lift"):
+				has_lift = true
+				view_lift_val = float(target.view_lift())
+			elif target.has_method("drawn_lift"):
+				has_lift = true
+				view_lift_val = float(target.drawn_lift())
+		var vp_size := get_viewport().get_visible_rect().size if is_inside_tree() else Vector2(16.0, 9.0)
+		var has_settle := not is_nan(_settle_pitch)
+		var settle_val := _settle_pitch if has_settle else 0.0
+		nat.call(&"camera_step", delta, target_valid, target_pos, target_lifted, view_lift_val, has_lift,
+			in_cinematic(), in_remote, first_person, orthographic, remote_orthographic, first_person_orthographic,
+			focus_fix, bool(Settings.get_value("camera", "follow_hills")), GroundHeight.is_on(),
+			GroundHeight.mix_now(), yaw_degrees, _yaw_goal, pitch_degrees, _cine_pitch, settle_val,
+			has_settle, distance, _distance_goal, _look_yaw, _look_pitch, vp_size, camera.near,
+			_mod_on, _mod_shown, _mod_offset, _mod_turn, _mod_fov, vr_view != null,
+			target == _zoom_shift_target, global_position)
+		global_position = nat.call(&"get_cam_global_pos") as Vector3
+		var base_xf: Transform3D = nat.call(&"get_cam_base_xform")
+		var local_xf: Transform3D = nat.call(&"get_cam_local_xform")
+		if not first_person:
+			yaw_degrees = float(nat.call(&"get_cam_yaw"))
+			distance = float(nat.call(&"get_cam_distance"))
+			pitch_degrees = float(nat.call(&"get_cam_pitch"))
+			_settle_pitch = float(nat.call(&"get_cam_settle_pitch")) if bool(nat.call(&"get_cam_has_settle_pitch")) else NAN
+			_clamp_ortho_pitch()
+			_ground_pitch = float(nat.call(&"get_cam_ground_pitch"))
+			_ground_back = float(nat.call(&"get_cam_ground_back"))
+			_zoom_shift = nat.call(&"get_cam_zoom_shift") as Vector3
+		if target != _zoom_shift_target:
+			_zoom_shift = Vector3.ZERO
+			_zoom_shift_goal = Vector3.ZERO
+			_zoom_shift_target = null
+		var use_ortho := bool(nat.call(&"get_cam_use_ortho"))
+		if use_ortho:
+			_set_projection(Camera3D.PROJECTION_ORTHOGONAL)
+			var want_size := first_person_ortho_size if first_person else float(nat.call(&"get_cam_ortho_size"))
+			if not is_equal_approx(camera.size, want_size):
+				camera.size = want_size
+		else:
+			_set_projection(Camera3D.PROJECTION_PERSPECTIVE)
+		if _mod_on or _mod_shown:
+			_mod_shown = bool(nat.call(&"get_cam_mod_shown"))
+			if _mod_shown:
+				_base = base_xf
+				camera.transform = base_xf
+				_base_world = camera.global_transform.basis
+				camera.transform = local_xf
+			else:
+				camera.transform = base_xf
+			var want_fov := float(nat.call(&"get_cam_fov"))
+			if not is_equal_approx(camera.fov, want_fov):
+				camera.fov = want_fov
+		else:
+			camera.transform = base_xf
 		return
 	if first_person:
 		# Locked to the character: any lag would feel like a lurching head.
@@ -251,8 +377,8 @@ func _process(delta: float) -> void:
 		# rendering server's camera and emits property_list_changed.
 		if first_person_orthographic:
 			_set_projection(Camera3D.PROJECTION_ORTHOGONAL)
-			if not is_equal_approx(camera.size, FIRST_PERSON_ORTHO_SIZE):
-				camera.size = FIRST_PERSON_ORTHO_SIZE
+			if not is_equal_approx(camera.size, first_person_ortho_size):
+				camera.size = first_person_ortho_size
 		else:
 			_set_projection(Camera3D.PROJECTION_PERSPECTIVE)
 		_modify()
@@ -277,12 +403,15 @@ func _process(delta: float) -> void:
 		if absf(pitch_degrees - _settle_pitch) < 0.05:
 			pitch_degrees = _settle_pitch
 			_settle_pitch = NAN
+	_clamp_ortho_pitch()
 	_hold_over_ground(delta)
 	var turn := Basis(Vector3.UP, deg_to_rad(yaw_degrees)) * Basis(Vector3.RIGHT, -deg_to_rad(shown_pitch()))
 	camera.transform = Transform3D(turn, turn * Vector3(0.0, 0.0, distance + _ground_back))
 	if view_orthographic():
 		_set_projection(Camera3D.PROJECTION_ORTHOGONAL)
-		camera.size = distance * ORTHO_SCALE
+		var want_size := distance * ORTHO_SCALE
+		if not is_equal_approx(camera.size, want_size):
+			camera.size = want_size
 	else:
 		_set_projection(Camera3D.PROJECTION_PERSPECTIVE)
 	_modify()
@@ -335,6 +464,19 @@ func modifier_reach() -> float:
 	return _mod_offset.length() if _mod_shown else 0.0
 
 
+## Minimum downward pitch currently allowed: orthographic views keep at least ortho_min_pitch.
+func _min_pitch_now() -> float:
+	return maxf(min_pitch, ortho_min_pitch) if view_orthographic() else min_pitch
+
+
+func _clamp_ortho_pitch() -> void:
+	if not in_cinematic() and view_orthographic():
+		var floor_deg := _min_pitch_now()
+		pitch_degrees = clampf(pitch_degrees, floor_deg, MAX_PITCH)
+		if not is_nan(_settle_pitch):
+			_settle_pitch = clampf(_settle_pitch, floor_deg, MAX_PITCH)
+
+
 ## Whether the view in use is drawn orthographic: first person's, the map's remote view's or the
 ## angled view's setting (Factorio's view is the angled view held orthographic).
 func view_orthographic() -> bool:
@@ -376,9 +518,10 @@ func toggle_factorio_view() -> void:
 			"first_person": was_first_person}
 	# Ground tiles in Factorio are FACTORIO_PX_PER_TILE apart on screen vertically too; through a
 	# camera pitched down by FACTORIO_PITCH a tile spans sin(pitch) of its length.
-	var tiles_high := get_viewport().get_visible_rect().size.y / FACTORIO_PX_PER_TILE
-	var size := tiles_high * sin(deg_to_rad(FACTORIO_PITCH))
-	_snap(360.0 * roundf(_yaw_goal / 360.0), FACTORIO_PITCH, size / ORTHO_SCALE, true)
+	var nat := _ensure_native()
+	var dist := float(nat.call(&"camera_factorio_distance", get_viewport().get_visible_rect().size.y)) if nat != null else (
+		(get_viewport().get_visible_rect().size.y / FACTORIO_PX_PER_TILE) * sin(deg_to_rad(FACTORIO_PITCH)) / ORTHO_SCALE)
+	_snap(360.0 * roundf(_yaw_goal / 360.0), FACTORIO_PITCH, dist, true)
 	_factorio_snap = [_yaw_goal, pitch_degrees, _distance_goal]
 	_centre_now()
 
@@ -401,9 +544,13 @@ func _snap(yaw: float, pitch: float, dist: float, ortho: bool) -> void:
 	_distance_goal = clampf(dist, MIN_DISTANCE, max_distance)
 	distance = _distance_goal
 	orthographic = ortho
+	_clamp_ortho_pitch()
 	# A jump to a view (F6 and back): the ground's hold is worked out again for it, not eased over.
 	_ground_pitch = 0.0
 	_ground_back = 0.0
+	var nat := _ensure_native()
+	if nat != null:
+		nat.call(&"camera_reset_ground")
 
 
 ## F7 (owner's H17): flips the projection of the view in use, first person, the map's remote view
@@ -413,6 +560,18 @@ func _snap(yaw: float, pitch: float, dist: float, ortho: bool) -> void:
 ## `--f6-leave=old`: Factorio's view stays orthographic and F7 there changes only the normal view's.
 func toggle_projection() -> String:
 	_left_factorio_view()
+	if f7_global:
+		var ortho := not view_orthographic()
+		Settings.set_value("camera", "orthographic", ortho)
+		Settings.set_value("camera", "map_orthographic", ortho)
+		Settings.set_value("camera", "first_person_orthographic", ortho)
+		orthographic = ortho
+		remote_orthographic = ortho
+		first_person_orthographic = ortho
+		if not _saved_view.is_empty():
+			_saved_view["ortho"] = ortho
+		_clamp_ortho_pitch()
+		return "Orthographic view: on" if ortho else "Orthographic view: off"
 	var key := "first_person_orthographic" if first_person else ("map_orthographic" if in_remote else "orthographic")
 	var ortho := not view_orthographic() if f6_leave_fix else not bool(Settings.get_value("camera", key))
 	var factorio_view := in_factorio_view()
@@ -421,15 +580,18 @@ func toggle_projection() -> String:
 	var kind := "orthographic" if ortho else "perspective"
 	if first_person:
 		first_person_orthographic = ortho
+		_clamp_ortho_pitch()
 		return "First person: " + kind
 	if in_remote:
 		remote_orthographic = ortho
+		_clamp_ortho_pitch()
 		return "Map view: " + kind
 	if not _saved_view.is_empty():
 		_saved_view["ortho"] = ortho
 	if factorio_view and not f6_leave_fix:
 		return "Normal view: %s (Factorio's view stays orthographic)" % kind
 	orthographic = ortho
+	_clamp_ortho_pitch()
 	return "Normal view: " + kind
 
 
@@ -440,14 +602,14 @@ func configure_from(args: PackedStringArray) -> void:
 		if not arg.begins_with("--camera=") or arg in ["--camera=factorio", "--camera=first-person"]:
 			continue
 		var parts := arg.get_slice("=", 1).split(",")
+		orthographic = parts.size() >= 4 and parts[3] == "ortho"
 		if parts.size() >= 3:
 			_yaw_goal = float(parts[0])
 			yaw_degrees = _yaw_goal
-			pitch_degrees = clampf(float(parts[1]), min_pitch, MAX_PITCH)
+			pitch_degrees = clampf(float(parts[1]), _min_pitch_now(), MAX_PITCH)
 			_distance_goal = clampf(float(parts[2]), MIN_DISTANCE, MAX_ZOOM_RANGE.y)
 			distance = _distance_goal
 			_arg_distance = _distance_goal
-		orthographic = parts.size() >= 4 and parts[3] == "ortho"
 
 
 ## A ride's camera (ride.gd): eases to this pitch and distance, out of first person and Factorio's
@@ -477,6 +639,7 @@ func cinematic_end() -> void:
 		toggle_factorio_view()
 	if bool(saved["fp"]):
 		toggle_first_person()
+	_clamp_ortho_pitch()
 
 
 func in_cinematic() -> bool:
@@ -580,6 +743,23 @@ func view_mode(own := false) -> String:
 ## Where the player's own view would put the camera now, round the character (an add-on glides
 ## there before handing the camera back).
 func own_view() -> Transform3D:
+	var nat := _ensure_native()
+	if nat != null:
+		_sync_field(nat)
+		var target_valid := target != null
+		var target_pos := target.global_position if target_valid else Vector3.ZERO
+		var has_lift := false
+		var view_lift_val := 0.0
+		if target_valid:
+			if target.has_method("view_lift"):
+				has_lift = true
+				view_lift_val = float(target.view_lift())
+			elif target.has_method("drawn_lift"):
+				has_lift = true
+				view_lift_val = float(target.drawn_lift())
+		return nat.call(&"camera_own_view", target_valid, target_pos, _lifted(target), view_lift_val,
+			has_lift, in_remote, first_person, focus_fix, _look_yaw, _look_pitch, _yaw_goal,
+			pitch_degrees, _distance_goal, global_position)
 	var at := target.global_position if target != null else global_position
 	if first_person:
 		var look := Basis(Vector3.UP, deg_to_rad(_look_yaw)) * Basis(Vector3.RIGHT, -deg_to_rad(_look_pitch))
@@ -601,6 +781,8 @@ func toggle_first_person() -> void:
 	if first_person:
 		_look_yaw = yaw_degrees
 		_look_pitch = 10.0
+		first_person_ortho_size = FIRST_PERSON_ORTHO_SIZE
+		_fp_ortho_size_goal = FIRST_PERSON_ORTHO_SIZE
 		camera.fov = FIRST_PERSON_FOV
 		camera.near = 0.05
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -616,6 +798,7 @@ func toggle_first_person() -> void:
 	elif is_instance_valid(_first_person_body):
 		_first_person_body.set_first_person(false)
 		_first_person_body = null
+	_clamp_ortho_pitch()
 
 
 ## Mouse look in first person, from a mouse motion in pixels.
@@ -672,16 +855,49 @@ func rotate_free(degrees: float) -> void:
 
 func tilt(degrees: float) -> void:
 	_settle_pitch = NAN
-	pitch_degrees = clampf(pitch_degrees + degrees, min_pitch, MAX_PITCH)
+	pitch_degrees = clampf(pitch_degrees + degrees, _min_pitch_now(), MAX_PITCH)
 
 
 ## `at`: the mouse (screen), for M8's zoom towards the cursor; INF zooms about the middle.
 func zoom(factor: float, at := Vector2.INF) -> void:
+	if first_person and first_person_orthographic:
+		if not in_remote and not in_cinematic() and not taken() and vr_view == null:
+			if factor > 1.0 and _fp_ortho_size_goal >= FIRST_PERSON_ORTHO_MAX - 0.01:
+				if Switches.on("--zoom-in-first-person", true):
+					zoomed_out_of_first_person.emit()
+				return
+			if factor < 1.0 and Switches.on("--zoom-in-first-person", true):
+				zoomed_in_at_near.emit(false)
+			_fp_ortho_size_goal = clampf(_fp_ortho_size_goal * factor, FIRST_PERSON_ORTHO_MIN, FIRST_PERSON_ORTHO_MAX)
+		return
+	if not in_remote and not in_cinematic() and not taken() and vr_view == null and Switches.on("--zoom-in-first-person", true):
+		if first_person:
+			if factor > 1.0:
+				zoomed_out_of_first_person.emit()
+				return
+		elif factor < 1.0 and _distance_goal <= MIN_DISTANCE + 0.01:
+			zoomed_in_at_near.emit(true)
+			return
+		elif factor > 1.0:
+			zoomed_in_at_near.emit(false)
 	# The map's remote view zooms out to its own distance (Settings > Camera), past Furthest zoom.
 	var far := map_handoff_distance if map_handoff_distance != INF else max_distance
 	if factor > 1.0 and map_handoff_distance != INF and _distance_goal >= far - 0.01:
 		zoomed_out_to_map.emit()
 		return
+	if map_handoff_distance == INF and not first_person and not in_cinematic() and not taken() and vr_view == null:
+		if factor > 1.0 and _distance_goal >= far - 0.01:
+			zoomed_out_at_far.emit(true)
+			return
+		if factor < 1.0:
+			zoomed_out_at_far.emit(false)
+	if factor > 1.0 and map_handoff_distance == INF and _distance_goal >= far - 0.01:
+		# The wheel at the farthest zoom did nothing to the map: say why, once per reason (the owner's
+		# "only works in the map" was not reproduced, so the next play log names what held it back).
+		var why := "first person" if first_person else ("a ride's camera" if in_cinematic() else ("an add-on's camera" if taken() else ("VR" if vr_view != null else "")))
+		if why != "" and why != _far_ignored_why:
+			_far_ignored_why = why
+			print("[zoom-out-map] wheel at the farthest zoom ignored: ", why)
 	var before := _distance_goal
 	_distance_goal = clampf(_distance_goal * factor, MIN_DISTANCE, far)
 	if at != Vector2.INF and zooms_to_cursor():
@@ -701,6 +917,20 @@ func zooms_to_cursor() -> bool:
 ## distance goes from `before` by `ratio`; what is already easing in is counted as done.
 func _zoom_toward(at: Vector2, before: float, ratio: float) -> void:
 	if is_equal_approx(ratio, 1.0) or not is_inside_tree():
+		return
+	var nat := _ensure_native()
+	if nat != null:
+		var res: Dictionary = nat.call(&"camera_zoom_toward", global_position, camera.project_ray_origin(at),
+			camera.project_ray_normal(at), before, ratio, in_remote, distance, _distance_goal, target.global_position)
+		if not bool(res.get("has_hit", false)):
+			return
+		_zoom_shift_target = target
+		var move: Vector3 = res["move"]
+		if in_remote:
+			target.global_position += move
+			_zoom_shift = nat.call(&"get_cam_zoom_shift") as Vector3
+			return
+		_zoom_shift_from = target.global_position
 		return
 	var hit = Plane(Vector3.UP, global_position.y).intersects_ray(camera.project_ray_origin(at), camera.project_ray_normal(at))
 	if hit == null:
@@ -758,6 +988,9 @@ static func _follow(p: Vector3) -> Vector3:
 func _centre_now() -> void:
 	if target == null:
 		return
+	var nat := _ensure_native()
+	if nat != null:
+		_sync_field(nat)
 	if focus_fix and not in_cinematic():
 		global_position = _focus_goal()
 		_last_goal = global_position
@@ -765,6 +998,8 @@ func _centre_now() -> void:
 		_glide = Vector3.ZERO
 	else:
 		global_position = _follow(target.global_position)
+	if nat != null:
+		nat.call(&"camera_snap", global_position, focus_fix, in_cinematic())
 
 
 ## The view's centre (focus_fix): the character's body where it is drawn, on the hills and in the air
@@ -826,10 +1061,10 @@ func shown_pitch() -> float:
 func _hold_over_ground(delta: float) -> void:
 	var pitch_need := 0.0
 	var back_need := 0.0
-	if focus_fix and _cine_saved.is_empty() and GroundHeight.is_on():
+	if focus_fix and _cine_saved.is_empty():
 		if view_orthographic():
 			back_need = _back_needed()
-		else:
+		elif GroundHeight.is_on():
 			pitch_need = _pitch_needed(_focus_goal() if target != null else global_position)
 	var ease := 1.0 - exp(-delta * LIFT_EASE)
 	if view_orthographic():
@@ -887,6 +1122,15 @@ func _clear_at(body: Vector3, pitch: float) -> bool:
 ## Orthographic: how far back along its axis the camera stands so its near plane, as wide and high as
 ## the view, is over the hills (0 when it is where it is).
 func _back_needed() -> float:
+	if not GroundHeight.is_on():
+		var rad := deg_to_rad(pitch_degrees)
+		var sin_p := sin(rad)
+		var cos_p := cos(rad)
+		var half_h := distance * ORTHO_SCALE * 0.5
+		var bottom_y := global_position.y + (distance - camera.near) * sin_p - half_h * cos_p
+		if bottom_y >= SIGHT_CLEARANCE:
+			return 0.0
+		return minf((SIGHT_CLEARANCE - bottom_y) / maxf(sin_p, 0.0001) + 0.001, 400.0)
 	if _near_clear(0.0):
 		return 0.0
 	var lo := 0.0
@@ -894,7 +1138,7 @@ func _back_needed() -> float:
 	var step := 4.0
 	var found := false
 	while hi < 400.0:
-		hi += step
+		hi = minf(hi + step, 400.0)
 		if _near_clear(hi):
 			found = true
 			break
@@ -917,10 +1161,12 @@ func _near_clear(back: float) -> bool:
 	var size := get_viewport().get_visible_rect().size if is_inside_tree() else Vector2(16.0, 9.0)
 	var half_w := half_h * size.x / maxf(size.y, 1.0)
 	var near := global_position + turn * Vector3(0.0, 0.0, distance + back - camera.near)
+	var ground_on := GroundHeight.is_on()
 	# Its bottom edge (left, middle, right) and the top's middle, the lowest and the furthest back.
 	for corner: Vector3 in [Vector3(-half_w, -half_h, 0.0), Vector3(0.0, -half_h, 0.0), Vector3(half_w, -half_h, 0.0), Vector3(0.0, half_h, 0.0)]:
 		var q := near + turn * corner
-		if q.y < GroundHeight.at(q.x, q.z) + SIGHT_CLEARANCE:
+		var g := GroundHeight.at(q.x, q.z) if ground_on else 0.0
+		if q.y < g + SIGHT_CLEARANCE:
 			return false
 	return true
 
@@ -935,6 +1181,9 @@ func focus_point() -> Vector2:
 ## Camera forward and right flattened onto the ground, for camera-relative movement. An add-on's
 ## modifier is left out (_view_basis): a sway or a shake must never bend the `walk` sent to the game.
 func ground_forward() -> Vector3:
+	var nat := _ensure_native()
+	if nat != null:
+		return nat.call(&"camera_ground_forward", _view_basis())
 	var basis := _view_basis()
 	var f := -basis.z
 	f.y = 0.0
@@ -945,6 +1194,9 @@ func ground_forward() -> Vector3:
 
 
 func ground_right() -> Vector3:
+	var nat := _ensure_native()
+	if nat != null:
+		return nat.call(&"camera_ground_right", _view_basis())
 	var r := _view_basis().x
 	r.y = 0.0
 	return r.normalized()
@@ -970,3 +1222,30 @@ func ray(screen_pos: Vector2) -> Array:
 	if vr_pointer.size() == 2:
 		return vr_pointer
 	return [camera.project_ray_origin(screen_pos), camera.project_ray_normal(screen_pos)]
+
+
+## Zero-allocation physics raycast from `screen_pos` into `_physics_ray_hit` (Godot 4.8's `intersect_ray_into`,
+## `intersect_ray` with `--raycast-into=off`). Returns the reused Dictionary (empty on miss).
+func ray_physics(screen_pos: Vector2, max_dist: float = 2000.0, collision_mask: int = 0xFFFFFFFF, space_state: Object = null) -> Dictionary:
+	var ss: Object = space_state
+	if ss == null and is_inside_tree() and get_world_3d() != null:
+		ss = get_world_3d().direct_space_state
+	if ss == null:
+		_physics_ray_hit.clear()
+		return _physics_ray_hit
+	var ap := _aim_pick()
+	if ap == null:
+		_physics_ray_hit.clear()
+		return _physics_ray_hit
+	var r := ray(screen_pos)
+	var origin: Vector3 = r[0]
+	var dir: Vector3 = (r[1] as Vector3).normalized()
+	ap.call(&"physics_raycast_into", ss, origin, origin + dir * max_dist, _physics_ray_hit, collision_mask)
+	return _physics_ray_hit
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		for n in [camera, _crosshair]:
+			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+				(n as Node).free()

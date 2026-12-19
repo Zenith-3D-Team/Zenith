@@ -5,6 +5,7 @@
 local registry = require("scripts.registry")
 local puppet = require("scripts.puppet")
 local transport = require("scripts.transport")
+local perf = require("scripts.perf")
 
 local M = {}
 
@@ -56,6 +57,30 @@ local function is_driver(v, c)
   end
   local ok, character = pcall(function() return d.character end)
   return ok and character == c
+end
+
+-- Q19 (`/f3d-perf loco_forward_drive`): true when `v` is a locomotive facing backwards relative to
+-- its train's front_movers. Factorio's `riding_state.acceleration` drives along the train's forward
+-- axis rather than the occupied locomotive's facing, so a back_mover swaps accelerating (1) and
+-- reversing (3) to drive in its own facing direction.
+local function is_back_mover(v)
+  if not (v and v.valid and v.type == "locomotive") then
+    return false
+  end
+  local ok, back = pcall(function()
+    local t = v.train
+    return t and t.locomotives and t.locomotives.back_movers or nil
+  end)
+  if not (ok and type(back) == "table") then
+    return false
+  end
+  local u = v.unit_number
+  for _, b in pairs(back) do
+    if b == v or (u ~= nil and b and b.valid and b.unit_number == u) then
+      return true
+    end
+  end
+  return false
 end
 
 local function stop_riding(c)
@@ -520,6 +545,13 @@ function M.tick()
     end
   else
     drive.braking, drive.held = nil, nil
+  end
+  if perf.on("loco_forward_drive") and is_back_mover(v) then
+    if accel == 1 then
+      accel = 3
+    elseif accel == 3 then
+      accel = 1
+    end
   end
   actor.riding_state = {
     acceleration = defines.riding.acceleration[ACCELERATION[accel]],

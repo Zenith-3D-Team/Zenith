@@ -5,6 +5,7 @@
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/core/object.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
@@ -15,10 +16,15 @@
 #endif
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 
 using namespace godot;
 
-// RenderingDeviceDriver::NativeCallbackInfo (tools/godot-patches/4.7.2/0002-native-callback.patch): plain C,
+static std::mutex g_hook_vp_mx;
+static std::unordered_map<const ZenithHookUpscaler *, uint64_t> g_hook_vp_ids;
+
+// RenderingDeviceDriver::NativeCallbackInfo (tools/godot-patches/4.8/0002-native-callback.patch): plain C,
 // append-only; struct_size says how much of it the engine filled.
 struct ZenithHookUpscaler::NativeInfo {
 	uint32_t struct_size;
@@ -33,11 +39,20 @@ struct ZenithHookUpscaler::NativeInfo {
 };
 
 // The patched engine's names and values (0001-0003); Viewport's custom scaling mode and RenderingDevice's
-// callback resource usages.
-static const int SCALING_3D_MODE_CUSTOM = 6;
+// callback resource usages. Viewport.SCALING_3D_MODE_CUSTOM is 6 on 4.8-stable (after
+// SCALING_3D_MODE_NEAREST = 5), resolved dynamically from ClassDBSingleton so any future shift also works.
+static const int SCALING_3D_MODE_CUSTOM_FALLBACK = 6;
 static const int USAGE_COPY_FROM = 1;
 static const int USAGE_COPY_TO = 2;
 static const int USAGE_TEXTURE_SAMPLE = 13;
+
+int zenith_custom_scaling_mode() {
+	ClassDBSingleton *db = ClassDBSingleton::get_singleton();
+	if (db && db->class_has_integer_constant("Viewport", "SCALING_3D_MODE_CUSTOM")) {
+		return int(db->class_get_integer_constant("Viewport", "SCALING_3D_MODE_CUSTOM"));
+	}
+	return SCALING_3D_MODE_CUSTOM_FALLBACK;
+}
 
 void ZenithHookUpscaler::_bind_methods() {
 	ClassDB::bind_static_method("ZenithHookUpscaler", D_METHOD("hook_in_build"), &ZenithHookUpscaler::hook_in_build);
@@ -78,19 +93,36 @@ bool ZenithHookUpscaler::attach(Viewport *p_viewport) {
 	rs->call("viewport_upscaler_set_jitter_phase_count", upscaler, 0);
 	rs->call("viewport_upscaler_set_render_callback", upscaler, callable_mp(this, &ZenithHookUpscaler::_render));
 	viewport = p_viewport->get_viewport_rid();
+	{
+		std::lock_guard<std::mutex> lock(g_hook_vp_mx);
+		g_hook_vp_ids[this] = uint64_t(p_viewport->get_instance_id());
+	}
 	ever_attached = true;
-	p_viewport->set("scaling_3d_mode", SCALING_3D_MODE_CUSTOM);
+	p_viewport->set("scaling_3d_mode", zenith_custom_scaling_mode());
 	rs->call("viewport_set_scaling_3d_custom_upscaler", viewport, upscaler);
 	return true;
 }
 
 void ZenithHookUpscaler::detach() {
+	uint64_t vp_obj_id = 0;
+	{
+		std::lock_guard<std::mutex> lock(g_hook_vp_mx);
+		auto it = g_hook_vp_ids.find(this);
+		if (it != g_hook_vp_ids.end()) {
+			vp_obj_id = it->second;
+			g_hook_vp_ids.erase(it);
+		}
+	}
 	if (!upscaler.is_valid()) {
 		return;
 	}
 	RenderingServer *rs = RenderingServer::get_singleton();
 	if (rs) {
-		if (viewport.is_valid()) {
+		Viewport *vp = vp_obj_id ? Object::cast_to<Viewport>(ObjectDB::get_instance(ObjectID(vp_obj_id))) : nullptr;
+		if (vp && int(vp->get("scaling_3d_mode")) == zenith_custom_scaling_mode()) {
+			vp->set("scaling_3d_mode", int(Viewport::SCALING_3D_MODE_BILINEAR));
+		}
+		if (vp && viewport.is_valid()) {
 			// Only if it is still ours: a viewport set to another mode has already let go.
 			rs->call("viewport_set_scaling_3d_custom_upscaler", viewport, RID());
 		}

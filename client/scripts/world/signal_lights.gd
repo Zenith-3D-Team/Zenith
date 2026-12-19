@@ -12,6 +12,7 @@ const LampLights := preload("res://scripts/world/lamp_lights.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const GLOW_SHADER := preload("res://shaders/signal_glow.gdshader")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const REFRESH := 0.5
 const ON_DARKNESS := 0.3
@@ -108,16 +109,27 @@ var _real_weights := PackedFloat32Array()
 var _mm_buf := PackedFloat32Array()
 var _cand_pos := PackedVector3Array()
 var _cand_state := PackedInt32Array()
-var _cand_d2 := PackedFloat32Array()
-var _cand_bucket := PackedInt32Array()
-var _near_order: Array[int] = []
-var _far_order: Array[int] = []
+var _state_colors_lin_arr := PackedColorArray()
+var _state_colors_srgb_arr := PackedColorArray()
+var _native: Variant = null
+
+
+func _ensure_native() -> Variant:
+	if _native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"LightCullNative"):
+		_native = ClassDB.instantiate(&"LightCullNative")
+	return _native
 
 
 func _ensure_linear_colors() -> void:
 	if _state_colors_lin.is_empty():
+		_state_colors_lin_arr.resize(5)
+		_state_colors_srgb_arr.resize(5)
 		for k in STATE_COLORS:
-			_state_colors_lin[k] = (STATE_COLORS[k] as Color).srgb_to_linear()
+			var sc: Color = STATE_COLORS[k] as Color
+			var lc: Color = sc.srgb_to_linear()
+			_state_colors_lin[k] = lc
+			_state_colors_srgb_arr[int(k)] = sc
+			_state_colors_lin_arr[int(k)] = lc
 
 
 func _ready() -> void:
@@ -193,8 +205,6 @@ func reset() -> void:
 	_is_signal.clear()
 	_cand_pos.resize(0)
 	_cand_state.resize(0)
-	_cand_d2.resize(0)
-	_cand_bucket.resize(0)
 	_clear_outputs()
 	_timer = REFRESH * 0.5
 
@@ -205,8 +215,6 @@ func _clear_outputs() -> void:
 	_spots = PackedVector3Array()
 	_tints = PackedColorArray()
 	_real_weights = PackedFloat32Array()
-	_near_order.clear()
-	_far_order.clear()
 	if _glows != null and _glows.multimesh != null:
 		_glows.multimesh.visible_instance_count = 0
 		_glows.multimesh.custom_aabb = AABB()
@@ -313,14 +321,6 @@ static func _lens_offset(kind: int, state: int) -> Vector3:
 	return CHAIN_SIGNAL_OFFSET
 
 
-func _cmp_cand(a: int, b: int) -> bool:
-	var ba: int = _cand_bucket[a]
-	var bb: int = _cand_bucket[b]
-	if ba != bb:
-		return ba < bb
-	return _cand_d2[a] < _cand_d2[b]
-
-
 func _process(delta: float) -> void:
 	_timer += delta
 	if _timer < REFRESH:
@@ -331,8 +331,6 @@ func _process(delta: float) -> void:
 			_clear_outputs()
 		return
 	_ensure_linear_colors()
-	_near_order.clear()
-	_far_order.clear()
 	var cand_count := 0
 	var cap := _cand_pos.size()
 	var night := clampf(darkness / ON_DARKNESS, 0.0, 1.0)
@@ -351,10 +349,9 @@ func _process(delta: float) -> void:
 	refreshes += 1
 	var use_frustum := not LampLights.legacy_lights and not _full_detail and cam != null
 	var fctx := LampLights.frustum_context(cam) if use_frustum else {}
-	var use_planes := use_frustum and not fctx.is_empty()
+	var fpacked: PackedFloat32Array = fctx.get("packed", PackedFloat32Array()) if not fctx.is_empty() else PackedFloat32Array()
 	var hr := GroundHeight.lift_range()
 	var margin := LIGHT_RANGE + absf(hr.y - hr.x) + 4.0
-	var det2 := _detail_distance * _detail_distance
 	var near2 := 36.0 if ViewPriority.tight_cull else LIGHT_RANGE * LIGHT_RANGE * 4.0
 	if world != null and protos != null:
 		var fogging: bool = fog != null and fog.hiding()
@@ -406,83 +403,36 @@ func _process(delta: float) -> void:
 						wpos = Vector3(sr.p3.x, sr.p3.y + sr.h3, sr.p3.z)
 				else:
 					wpos = Vector3(sr.p1.x, sr.p1.y + sr.h1, sr.p1.z)
-				var dx := wpos.x - focus.x
-				var dz := wpos.z - focus.y
-				var d2 := dx * dx + dz * dz
 				var idx := cand_count
 				if idx >= cap:
 					cap = maxi(64, cap * 2)
 					_cand_pos.resize(cap)
 					_cand_state.resize(cap)
-					_cand_d2.resize(cap)
-					_cand_bucket.resize(cap)
 				_cand_pos[idx] = wpos
 				_cand_state[idx] = sig_state
-				_cand_d2[idx] = d2
-				if d2 <= det2:
-					var vis := not use_planes or d2 <= near2 or LampLights.in_frustum(fctx, wpos, margin)
-					_cand_bucket[idx] = 0 if vis else 1
-					_near_order.append(idx)
-				else:
-					_cand_bucket[idx] = 2
-					_far_order.append(idx)
 				cand_count += 1
-	if _near_order.size() > 1:
-		_near_order.sort_custom(_cmp_cand)
-	if not _far_order.is_empty() and _near_order.size() + _far_order.size() > max_glows:
-		if use_planes:
-			for fidx: int in _far_order:
-				if not LampLights.in_frustum(fctx, _cand_pos[fidx], margin):
-					_cand_bucket[fidx] = 3
-		if _far_order.size() > 1:
-			_far_order.sort_custom(_cmp_cand)
-	var order: Array[int] = _near_order
-	if not _far_order.is_empty():
-		order.append_array(_far_order)
-	var total := order.size()
-	_lit = mini(total, max_glows)
 	var mm := _glows.multimesh
-	_spots.resize(_lit)
-	_tints.resize(_lit)
-	_real_weights.resize(_lit)
+	if cand_count > 0 and mm.instance_count < mini(cand_count, max_glows):
+		mm.instance_count = maxi(mini(cand_count, max_glows), mm.instance_count * 2)
+	var nat: Variant = _ensure_native()
+	var params := PackedFloat64Array([
+		focus.x, focus.y, _detail_distance, near2, margin,
+		glow_share, light_share, night, LIGHT_ENERGY, FADE_FRAC,
+		float(max_glows), float(max_lights), float(mm.instance_count),
+		1.0 if _full_detail else 0.0,
+		1.0 if LampLights.legacy_lights else 0.0,
+		1.0 if ViewPriority.tight_cull else 0.0,
+		1.0 if omni_lights_enabled else 0.0,
+		float(cand_count),
+	])
+	_lit = int(nat.cull_and_pack_signals(_cand_pos, _cand_state, _state_colors_lin_arr, _state_colors_srgb_arr, params, fpacked))
+	_mm_buf = nat.get_bulb_buf()
+	_spots = nat.get_spots()
+	_tints = nat.get_tints()
+	_real_weights = nat.get_real_weights()
 	if _lit > 0:
-		if mm.instance_count < _lit:
-			mm.instance_count = maxi(_lit, mm.instance_count * 2)
-		var need_floats := mm.instance_count * 16
-		if _mm_buf.size() != need_floats:
-			_mm_buf.resize(need_floats)
-		var min_v := Vector3(INF, INF, INF)
-		var max_v := Vector3(-INF, -INF, -INF)
-		for i in _lit:
-			var idx: int = order[i]
-			var wpos: Vector3 = _cand_pos[idx]
-			var sig_state: int = _cand_state[idx]
-			var lin := _state_colors_lin[sig_state] as Color
-			var tint := Color(lin.r * glow_share, lin.g * glow_share, lin.b * glow_share, 1.0)
-			_spots[i] = wpos
-			_tints[i] = tint
-			_real_weights[i] = 0.0
-			var o := i * 16
-			_mm_buf[o] = 1.0
-			_mm_buf[o + 1] = 0.0
-			_mm_buf[o + 2] = 0.0
-			_mm_buf[o + 3] = wpos.x
-			_mm_buf[o + 4] = 0.0
-			_mm_buf[o + 5] = 1.0
-			_mm_buf[o + 6] = 0.0
-			_mm_buf[o + 7] = wpos.y
-			_mm_buf[o + 8] = 0.0
-			_mm_buf[o + 9] = 0.0
-			_mm_buf[o + 10] = 1.0
-			_mm_buf[o + 11] = wpos.z
-			_mm_buf[o + 12] = tint.r
-			_mm_buf[o + 13] = tint.g
-			_mm_buf[o + 14] = tint.b
-			_mm_buf[o + 15] = 1.0
-			min_v = min_v.min(wpos)
-			max_v = max_v.max(wpos)
 		mm.buffer = _mm_buf
-		mm.custom_aabb = AABB(min_v - Vector3(2.0, 2.0, 2.0), (max_v - min_v) + Vector3(4.0, 4.0, 4.0))
+		mm.custom_aabb = nat.get_bulb_aabb()
 	else:
 		mm.custom_aabb = AABB()
 	mm.visible_instance_count = _lit
@@ -493,34 +443,19 @@ func _process(delta: float) -> void:
 		return
 	if _lights.size() < max_lights:
 		_add_lights(max_lights)
-	var in_view_cut := _detail_distance
-	if not LampLights.legacy_lights and not _full_detail and _lit > max_lights and max_lights > 0:
-		var last_idx := mini(_lit, max_lights) - 1
-		var last_cand: int = order[last_idx]
-		var next_cand: int = order[max_lights]
-		if _cand_bucket[last_cand] == 0 and _cand_bucket[next_cand] == 0:
-			in_view_cut = minf(_detail_distance, maxf(sqrt(_cand_d2[last_cand]), 16.0))
-	var max_bucket := 0 if ViewPriority.tight_cull else 1
-	for i in _lights.size():
+	var lv: PackedByteArray = nat.get_light_visible()
+	var lp_arr: PackedVector3Array = nat.get_light_pos()
+	var lc_arr: PackedColorArray = nat.get_light_col()
+	var le_arr: PackedFloat32Array = nat.get_light_energy()
+	var slot_n := mini(_lights.size(), lv.size())
+	for i in slot_n:
 		var light := _lights[i]
-		var eligible := night > 0.01 and i < _lit and i < max_lights and (_full_detail or _cand_bucket[order[i]] <= max_bucket)
-		if not eligible:
+		if lv[i] == 0:
 			light.visible = false
 			continue
-		var idx: int = order[i]
-		var rw := 1.0
-		if not _full_detail and not LampLights.legacy_lights:
-			var dist := sqrt(_cand_d2[idx])
-			var cut := in_view_cut if _cand_bucket[idx] == 0 else _detail_distance
-			rw = LampLights.smooth_fade(cut * (1.0 - FADE_FRAC), cut, dist)
-		if rw <= 0.01:
-			light.visible = false
-			_real_weights[i] = 0.0
-			continue
-		_real_weights[i] = rw
-		var wpos: Vector3 = _cand_pos[idx]
-		var col := STATE_COLORS[_cand_state[idx]] as Color
 		light.visible = true
-		light.position = wpos + Vector3(0.0, 0.18, 0.0)
-		light.light_color = col
-		light.light_energy = LIGHT_ENERGY * light_share * rw
+		light.position = lp_arr[i]
+		light.light_color = lc_arr[i]
+		light.light_energy = le_arr[i]
+	for i in range(slot_n, _lights.size()):
+		_lights[i].visible = false

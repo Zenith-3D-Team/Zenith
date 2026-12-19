@@ -11,6 +11,7 @@ const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Anim := preload("res://scripts/world/anim.gd")
 const TerrainMesher := preload("res://scripts/world/terrain_mesher.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const BeltLods := preload("res://scripts/world/belt_lods.gd")
@@ -33,22 +34,48 @@ const VARIED_TYPES := {"tree": true, "simple-entity": true, "resource": true}
 ## How far up its model a train stop's paint starts: Factorio paints only the top (its mask over the
 ## girder above the rails), which on FUE5's model starts at 3 of its 4.76 tiles.
 const PAINT_FROM := 0.63
+## --train-paint=old: old top-only multiply tint for train stops instead of chroma-masked paint (Q20).
+static var old_train_paint := Switches.value("--train-paint") == "old"
+## Static entity types that read `extra.col` into per-colour MultiMeshes (H21, P8).
+const TURRET_PAINT_TYPES := {
+	"ammo-turret": true,
+	"electric-turret": true,
+	"fluid-turret": true,
+	"artillery-turret": true,
+}
+const PAINTED_STATIC_TYPES := {
+	"train-stop": true,
+	"ammo-turret": true,
+	"electric-turret": true,
+	"fluid-turret": true,
+	"artillery-turret": true,
+}
+## --turret-color=off: draw turrets in their model's default paint instead of player/force colour (P8).
+static var turret_color := Switches.on("--turret-color")
+
+
+static func is_painted_type(proto_type: String) -> bool:
+	return proto_type == "train-stop" or (turret_color and TURRET_PAINT_TYPES.has(proto_type))
 ## --build-rec-cache=off: resolve every entity's model, transform, and moving parts fresh on every
 ## rebuild instead of reusing the static lookup cached on Rec.
 static var build_rec_cache := Switches.on("--build-rec-cache")
 ## --chunk-mm-worker=off: pack MultiMesh buffers, instance bounds, and contact-shade rings on the main
 ## thread as before rather than in a WorkerThreadPool task when total instances >= WORKER_MIN_INSTANCES.
 static var chunk_mm_worker := Switches.on("--chunk-mm-worker")
-## --native-collect=off: every record of a build walked in GDScript (_walk_rec), as before; on, those the record
-## cache holds are walked by ChunkBuildNative.collect_rows in slices of COLLECT_SLICE (perf-rd-world task 4b;
-## with --collect-cache on, the GDScript when the class is missing).
-static var native_collect := Switches.on("--native-collect")
 const COLLECT_SLICE := 512
+const WALK_COLLECT_SLICE := 128
+## --build-walk-slice=off: walk records in slices of 512 instead of 128 in ChunkView._walk_records().
+static var walk_collect_slice := Switches.on("--build-walk-slice")
+## --build-prep-deadline=off: allow collect_entities() to start wants/prep or world.gd to run inline job.run()
+## after `until` has already expired instead of yielding cleanly to the next frame.
+static var prep_deadline := Switches.on("--build-prep-deadline")
 ## --build-slice-tight=on (perf/stream-a): the records' pass checks its deadline every 4 slow records (_walk_rec; one is
 ## 100-300 µs: models asked for, the shape cache filled) instead of every 16, and world.gd starts a chunk's first build
 ## after the frame's first only while its typical cost fits (FrameBudget.item_est "build:first"). Off (the default):
 ## as before. The A/B in tests/chunk_in_bench.gd was a wash under load (worst `build` frame 35.1/34.4 ms on vs
 ## 38.6/29.6 off, two interleaved runs each): the long slices are the first build's own records, not the one more.
+## --build-finish-slice=off: run _refresh_lists, ContactShade, FarChunks.built, and _apply_shadows in one un-sliced block.
+static var finish_slice := Switches.on("--build-finish-slice")
 static var slice_tight := Switches.on("--build-slice-tight", false)
 ## --walk-shape=off: a record the record cache doesn't hold (a chunk's first build) always resolved by _walk_rec,
 ## as before. On (perf-w4-walk), with --native-collect: a table of shape key (ChunkBuildNative.shape_key: proto
@@ -117,6 +144,13 @@ const ROW_SLOW := 2
 const ROW_SWITCHABLE := 4
 const ROW_PIPE_GROUND := 8
 const ROW_DRILL := 16
+const ROW_ORE := 32
+## --native-walk-ext=off: rocks, ore tiles (a plain one from a template, a staged one's scattered rocks), and the
+## records with pipe covers or belt ends a build hasn't cached all walked by _walk_rec, as before. On (perf audit
+## S5a), with --native-collect and --walk-shape: collect_rows makes their rows too (rocks and plain ores from the
+## tree templates, ModelLibrary.ore_rock_places in C++, the record's own model for a record with pieces, which
+## _walk_extras then adds); the same lists, transforms bit for bit.
+static var native_walk_ext := Switches.on("--native-walk-ext")
 ## --build-walk-worker (off by default until its review fixes: the snapshot unsliced, jobs freed with a world, the
 ## fallback when the pool is busy): off = collect_rows' part of a build's records' pass on the main thread. On (walk-t5):
 ## the chunk's records read once into a ChunkWalkNative (snapshot, main), the rows made on a job thread (JobPool, NEAR)
@@ -166,6 +200,7 @@ var entities := {}  # key -> WorldMirror.Rec
 var content_rev := 0
 var build_serial := 0
 var _prep_pending: ChunkPrepJob
+var _held_prep: ChunkPrepJob
 var alt := {}  # key -> WorldMirror.Rec: those with an Alt-mode icon (extra.ai, issue #9)
 ## world.gd pick()'s index of `entities` by PICK_CELL square: built when first needed, emptied
 ## whenever an entity comes or goes. [protos count it was built with, {cell: [[rec, rect, area]]}];
@@ -180,6 +215,9 @@ var parts_got := {}
 
 ## Anim.Group per moving part and per glowing model, for anim.gd.
 var anim_groups: Array = []
+## The groups of anim_groups anim.gd's _process ticks (kinds from KIND_WORM, but not still/timed/lit/switch), kept beside it
+## (--anim-tick-groups).
+var anim_tick_groups: Array = []
 ## Keys of entities drawn as placeholders, whose colour shows the working state (a state
 ## change needs a rebuild; models show it through anim_groups instead).
 var placeholder_keys := {}
@@ -313,6 +351,9 @@ static var fade_budget := -1
 ## --mm-writes=instance: as before (the engine reads back or keeps both copies; counted under
 ## `mm_buf_instance_writes` / `mm_buf_mesh_readbacks`).
 static var mm_buffer_writes := not Switches.has("--mm-writes=instance")
+## --mm-lod-buf=off: static MultiMeshes of models with levels of detail are filled instance by instance as before
+## (default: from a buffer, re-sent on a level swap, never read back).
+static var mm_lod_buf := Switches.on("--mm-lod-buf")
 const MM_FILL := &"f3d_fill"
 const FILL_BUFFER := 1
 const FILL_INSTANCE := 2
@@ -356,8 +397,8 @@ class LodState:
 	var buffer := PackedFloat32Array()
 	## The paint the last apply gave its node (f3d_paint, f3d_paint_from): the cross-fade's copy takes it from
 	## here, not by asking the renderer (get_instance_shader_parameter waits for the render thread).
-	var paint := Color.WHITE
-	var paint_from := 0.0
+	var paint := Color(1.0, 1.0, 1.0, 0.0)
+	var paint_from := -1000.0
 ## Each tile's texture slot (x + 64 * y), kept between rebuilds: it depends only on this chunk's
 ## tiles and their pictures, and neighbours arriving rebuild the terrain several times. Empty:
 ## work them out again (terrain_mesher.gd).
@@ -433,6 +474,7 @@ func clear_entities() -> void:
 	draw_lists = null
 	build_serial += 1
 	_prep_pending = null
+	_held_prep = null
 
 
 func start_snapshot(parts: int) -> void:
@@ -764,6 +806,15 @@ func _apply_belt_flat() -> void:
 	_apply_belt_lod()
 
 
+static func _belt_mmi_ready(mmi: MultiMeshInstance3D) -> bool:
+	if mmi == null or not is_instance_valid(mmi):
+		return false
+	var mm := mmi.multimesh
+	if mm == null or mm.mesh == null or mm.mesh.get_surface_count() <= 0:
+		return false
+	return mm.instance_count > 0
+
+
 ## Shows each belt model's full meshes (and moving parts), mid stand-in, or flat stand-in by belt_lod.
 ## A pair the merged far mesh hides now (far_chunks.gd) is left as it is: that shows its hidden
 ## ones again and then calls _apply_shadows.
@@ -788,11 +839,42 @@ func _apply_belt_lod() -> void:
 			continue
 		if fulls.any(func(m: MultiMeshInstance3D) -> bool: return FarChunks.hides(self, m)):
 			continue
-		var show_flat := belt_lod == BeltLods.TIER_FLAT and flat_mmi != null
-		var show_mid := belt_lod == BeltLods.TIER_MID and mid_mmi != null
-		if belt_lod == BeltLods.TIER_FLAT and flat_mmi == null and mid_mmi != null:
-			show_mid = true
-		var show_full := not show_flat and not show_mid
+		var flat_ready := _belt_mmi_ready(flat_mmi) if BeltLods.edge_guard else (flat_mmi != null)
+		var mid_ready := _belt_mmi_ready(mid_mmi) if BeltLods.edge_guard else (mid_mmi != null)
+		var show_flat := false
+		var show_mid := false
+		var show_full := false
+		if belt_lod == BeltLods.TIER_FLAT:
+			if flat_ready:
+				show_flat = true
+			elif BeltLods.edge_guard:
+				# Keep the previous visible belt LOD mesh visible until the async FLAT replacement is installed.
+				var was_full: bool = fulls.any(func(m: MultiMeshInstance3D) -> bool: return m.visible)
+				if mid_ready and mid_mmi.visible:
+					show_mid = true
+				elif was_full and not fulls.is_empty():
+					show_full = true
+				elif mid_ready:
+					show_mid = true
+				else:
+					show_full = true
+			elif mid_ready:
+				show_mid = true
+			else:
+				show_full = true
+		elif belt_lod == BeltLods.TIER_MID:
+			if mid_ready:
+				show_mid = true
+			elif BeltLods.edge_guard:
+				# Keep the previous visible belt LOD mesh visible until the async MID replacement is installed.
+				if flat_ready and flat_mmi.visible:
+					show_flat = true
+				else:
+					show_full = true
+			else:
+				show_full = true
+		else:
+			show_full = true
 		for m: MultiMeshInstance3D in fulls:
 			if m.visible != show_full:
 				m.visible = show_full
@@ -817,6 +899,8 @@ var retired := false
 func retire() -> void:
 	retired = true
 	_walk_end(_walk_id)  # (its coroutine never resumes: the job let go here, on the main thread)
+	_prep_pending = null
+	_held_prep = null
 	draw_lists = null
 	BeltLods.untrack(self)
 	_belt_pairs.clear()
@@ -867,7 +951,7 @@ class Want:
 	## The first of a model's MultiMeshes (its parts and stand-in follow): a build may stop for the
 	## frame before it, never between a model and its parts, which share instance order.
 	var starts := false
-	var paint := Color.WHITE  # a train stop's colour (_painted_wants)
+	var paint := Color(1.0, 1.0, 1.0, 0.0)  # a train stop's colour (_painted_wants; a == 0 unpainted)
 	var paint_from := -1000.0
 	var buf := PackedFloat32Array()
 	var stride := 12
@@ -910,77 +994,29 @@ class ChunkPrepJob:
 	var contact_prep: ContactShade.Prepared
 	var done := false
 
-	## --native-chunk-build=off: the packing and bounds loops in GDScript, not ChunkBuildNative.
-	static var native_chunk_build := Switches.on("--native-chunk-build")
 	static var _chunk_native: Object  # a stateless ChunkBuildNative, shared by the worker threads
 	static var _chunk_native_tried := false
+	static var _chunk_native_mutex := Mutex.new()
 
 	static func chunk_native() -> Object:
+		_chunk_native_mutex.lock()
 		if not _chunk_native_tried:
 			_chunk_native_tried = true
-			if native_chunk_build and NativeLibrary.ensure() and ClassDB.class_exists(&"ChunkBuildNative"):
+			if OS.get_thread_caller_id() == OS.get_main_thread_id():
+				NativeLibrary.ensure()
+			if ClassDB.class_exists(&"ChunkBuildNative"):
 				_chunk_native = ClassDB.instantiate(&"ChunkBuildNative")
-		return _chunk_native
+		var out: Object = _chunk_native
+		_chunk_native_mutex.unlock()
+		return out
 
 	static func pack_buffer(xforms: Array, colors: Array, custom: bool, upright: bool) -> PackedFloat32Array:
 		var nat: Object = chunk_native()
-		if nat != null:
-			return nat.pack_buffer(xforms, colors, custom, upright)
-		return pack_buffer_gd(xforms, colors, custom, upright)
-
-	static func pack_buffer_gd(xforms: Array, colors: Array, custom: bool, upright: bool) -> PackedFloat32Array:
-		var n: int = xforms.size()
-		if n == 0:
-			return PackedFloat32Array()
-		var with_colors: bool = not colors.is_empty()
-		var stride: int = 12 + (4 if with_colors else 0) + (4 if custom else 0)
-		var out := PackedFloat32Array()
-		out.resize(n * stride)
-		for i in n:
-			var t: Transform3D = xforms[i]
-			var off: int = i * stride
-			if upright:
-				out[off + 0] = 1.0
-				out[off + 3] = t.origin.x
-				out[off + 5] = 1.0
-				out[off + 7] = t.origin.y
-				out[off + 10] = 1.0
-				out[off + 11] = t.origin.z
-			else:
-				var b: Basis = t.basis
-				var o: Vector3 = t.origin
-				out[off + 0] = b.x.x
-				out[off + 1] = b.y.x
-				out[off + 2] = b.z.x
-				out[off + 3] = o.x
-				out[off + 4] = b.x.y
-				out[off + 5] = b.y.y
-				out[off + 6] = b.z.y
-				out[off + 7] = o.y
-				out[off + 8] = b.x.z
-				out[off + 9] = b.y.z
-				out[off + 10] = b.z.z
-				out[off + 11] = o.z
-			if with_colors:
-				var c: Color = colors[i]
-				out[off + 12] = c.r
-				out[off + 13] = c.g
-				out[off + 14] = c.b
-				out[off + 15] = c.a
-		return out
+		return nat.pack_buffer(xforms, colors, custom, upright) if nat != null else PackedFloat32Array()
 
 	static func box_bounds(box: AABB, xforms: Array) -> AABB:
 		var nat: Object = chunk_native()
-		if nat != null:
-			return nat.box_bounds(box, xforms)
-		return box_bounds_gd(box, xforms)
-
-	static func box_bounds_gd(box: AABB, xforms: Array) -> AABB:
-		var out := AABB()
-		for i in xforms.size():
-			var b: AABB = (xforms[i] as Transform3D) * box
-			out = b if i == 0 else out.merge(b)
-		return out
+		return nat.box_bounds(box, xforms) if nat != null else AABB()
 
 	func run() -> void:
 		for w: Want in wants:
@@ -1199,6 +1235,7 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 	build_serial += 1
 	var my_serial := build_serial
 	_prep_pending = null
+	_held_prep = null
 	pending.clear()
 
 	ChunkPrepJob.chunk_native()  # made here on the main thread, before a worker packs with it
@@ -1253,6 +1290,11 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 		for i in parts.size():
 			var part: ModelLibrary.AnimPart = parts[i]
 			wants.append(_want([model, i], part.mesh, by_model[model], [], null, true, recs_by_model[model], part, true))
+		# A turret with no bridge colour still inherits the player's current colour.
+		if turret_color and not model_recs.is_empty() and TURRET_PAINT_TYPES.has(str(model_recs[0][1])):
+			for j in range(wants.size() - parts.size() - 1, wants.size()):
+				wants[j].paint = Color.WHITE
+				wants[j].paint_from = -2000.0
 		if belt_kinds.has(model):
 			col_belt_models[model] = parts.size()
 			var flat := BeltLods.stand_in(model, belt_kinds[model])
@@ -1295,8 +1337,7 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 		w.stride = 12 + (4 if w.with_colors else 0) + (4 if w.custom else 0)
 		w.custom_off = 12 + (4 if w.with_colors else 0)
 		var has_lods := _want_has_lods(w)
-		w.use_buf = not w.group and w.switches.is_empty() and not has_lods
-		w.pack_lod_buf = not w.group and w.switches.is_empty() and has_lods
+		_buf_mode(w, has_lods)
 		w.compute_bounds = hold_ground and (ViewPriority.tight_cull or not w.group)
 		if w.compute_bounds or w.use_buf:
 			w.mesh_box = _mesh_box(w.mesh)
@@ -1328,6 +1369,10 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 	job.waiting_models = col_waiting_models
 	job.belt_waiting = col_belt_waiting
 	job.total_instances = total_instances
+	if prep_deadline and _until > 0 and Time.get_ticks_usec() > _until:
+		await _wait_for_more()
+		if retired or my_serial != build_serial:
+			return
 	_prep_pending = job
 
 
@@ -1342,151 +1387,164 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 	var done := 0
 	var t_recs := Time.get_ticks_usec()  # (--stutter-probe: the records' pass and the MultiMeshes' as c_us_*)
 	var recs: Array = entities.values()
-	var nat: Object = ChunkPrepJob.chunk_native() if (whole and native_collect and build_rec_cache) else null
-	if nat != null and not nat.has_method(&"collect_rows"):
-		nat = null  # an older DLL: GDScript
-	if nat != null:
-		# The records the record cache holds walked in C++ a slice at a time; the rest here, in order.
-		var ctx: Array = [ModelLibrary.generation, working, PipelineWarm._seen_mesh, {}, _proto_row.bind(protos), Callable(FarChunks, &"merges")]
-		var shapes_on := _shapes_native() != null
-		if shapes_on:
-			_shape_tables(protos)
-			ctx.append_array([_shapes, _shape_counts, 0])  # (collect_rows adds its hits to ctx[8])
-			if tree_shape and not _tree_shapes.is_empty() and not yaw_table().is_empty():
-				ctx.append_array([_tree_shapes, _yaw_table])  # (ctx[9], [10]: collect_rows only; the walk job's ctx stops at its shapes)
-
-		var kp: Array = [keep.by_model, keep.recs_by_model, keep.parts_by_model, keep.switchable, keep.belt_kinds, keep.rings, keep.belt_lo, keep.belt_hi]
-		var mp: Array = [mergeable.by_model, mergeable.recs_by_model, mergeable.parts_by_model, mergeable.switchable, mergeable.belt_kinds, mergeable.rings, mergeable.belt_lo, mergeable.belt_hi]
-		var fp: Array = [lists.w_off, lists.far_xf, lists.far_type, lists.far_parts, lists.far_slow]
-		var n: int = recs.size()
-		# --build-walk-worker (walk-t5): the rows made on a job thread from a snapshot of the records, merged below.
-		var walk: Object = null
-		var walk_stamp: Array = []
-		if _walk_job_ok(n):
-			var t_snap := Time.get_ticks_usec()
-			_walk_end(_walk_id)  # (an earlier build's, superseded while it waited)
-			walk = ClassDB.instantiate(&"ChunkWalkNative")
-			walk_stamp = _walk_stamp(protos, shapes_on)
-			var wctx: Array = ctx.slice(0, 6)
-			if shapes_on:
-				wctx.append_array(_shape_copies())  # (the job reads copies: main adds templates while it runs)
-			# Read a slice at a time, the deadline between (a 5,000-record chunk was ~10 ms in one call).
-			var s_at := 0
-			while s_at < n:
-				var s_to := mini(s_at + COLLECT_SLICE, n)
-				walk.snapshot(recs, wctx, s_at, s_to)
-				s_at = s_to
-				if _until > 0 and s_at < n and Time.get_ticks_usec() > _until:
-					count("us_walk_snap", Time.get_ticks_usec() - t_snap)
-					count("us_build_recs", Time.get_ticks_usec() - t_recs)
-					await _wait_for_more()
-					if retired or my_serial != build_serial:
-						walk.unmark()
-						return -1
-					t_recs = Time.get_ticks_usec()
-					t_snap = t_recs
-			var id := JobPool.submit(Callable(walk, &"run"), JobPool.NEAR, "chunk walk", walk)
-			_walk_id = id
-			_walk_frame = Engine.get_process_frames()
-			_walk_jobs_live += 1
-			count("us_walk_snap", Time.get_ticks_usec() - t_snap)
-			count("walk_jobs")
-			count("walk_job_recs", int(walk.size()))
-			if _until > 0:
-				while not JobPool.is_done(id):
-					if _walk_stuck():
-						JobPool.wait(id)  # still queued (behind model reads on a small pool): run here now
-						count("walk_inline")
-						break
-					count("us_build_recs", Time.get_ticks_usec() - t_recs)
-					await _wait_for_more()  # (world.gd resumes it once the job is done: walk_waiting)
-					if retired or my_serial != build_serial:
-						_walk_end(id)
-						walk.unmark()  # (the job done or not: only the records read)
-						return -1
-					t_recs = Time.get_ticks_usec()
-			else:
-				var t_wait := Time.get_ticks_usec()
-				JobPool.wait(id)  # no deadline (tests, benches): done now
-				count("us_walk_wait", Time.get_ticks_usec() - t_wait)
-				t_recs += Time.get_ticks_usec() - t_wait
-			_walk_end(id)
-			if not walk.has_run() or not _walk_same(protos, shapes_on, walk_stamp):
-				walk.unmark()
-				walk = null  # new models, prototypes or packs while it ran: every slice walked live, as before
-				count("walk_stale")
-		var at := 0
-		while at < n:
-			var to := mini(at + COLLECT_SLICE, n)
-			# Read live right before each slice, as _walk_rec reads them: models or a pack choice may have landed
-			# in a wait or in the slow records' _walk_rec since the last one.
-			ctx[0] = ModelLibrary.generation
-			ctx[2] = PipelineWarm._seen_mesh
-			if shapes_on:
-				_shape_tables(protos)  # (cleared in place when the models changed)
-			var t_nat := Time.get_ticks_usec() if Probing.on else 0
-			var slow: PackedInt32Array
-			if walk != null and not _walk_same(protos, shapes_on, walk_stamp):
-				walk.unmark()
-				walk = null
-				count("walk_stale")
-			if walk != null:
-				var t_merge := Time.get_ticks_usec()
-				slow = walk.merge(at, to, [working, PipelineWarm._seen_mesh, ctx[5]], kp, mp, fp)
-				if walk.failed():
-					walk = null  # a record of this slice changed since the snapshot: this slice and the rest live
-					count("walk_stale")
-				count("us_walk_merge", Time.get_ticks_usec() - t_merge)
-			if walk == null:
-				slow = nat.collect_rows(recs, at, to, ctx, kp, mp, fp)
-			if Probing.on:
-				count("us_walk_native", Time.get_ticks_usec() - t_nat)
-				count("walk_slow_recs", slow.size())
-			keep.belt_lo = kp[6]
-			keep.belt_hi = kp[7]
-			mergeable.belt_lo = mp[6]
-			mergeable.belt_hi = mp[7]
-			var k := 0
-			var every := 3 if slice_tight else 15
-			for i in slow:
-				var t_sl := Time.get_ticks_usec() if Probing.on else 0
-				_walk_rec(recs[i], lists, protos, working, filter_merged, whole, scattered)
-				if Probing.on:
-					_probe_slow(recs[i], protos, t_sl)
-				k += 1
-				if _until > 0 and (k & every) == 0 and Time.get_ticks_usec() > _until:
-					count("us_build_recs", Time.get_ticks_usec() - t_recs)
-					await _wait_for_more()
-					if retired or my_serial != build_serial:
-						return -1
-					t_recs = Time.get_ticks_usec()
-			kp[6] = keep.belt_lo
-			kp[7] = keep.belt_hi
-			mp[6] = mergeable.belt_lo
-			mp[7] = mergeable.belt_hi
-			done += to - at
-			at = to
-			if _until > 0 and at < n and Time.get_ticks_usec() > _until:
-				count("us_build_recs", Time.get_ticks_usec() - t_recs)
-				await _wait_for_more()
-				if retired or my_serial != build_serial:
-					return -1
-				t_recs = Time.get_ticks_usec()
-		count("native_collect_recs", n)
-		if shapes_on:
-			count("walk_shape_hits", int(ctx[8]) + (int(walk.hits()) if walk != null else 0))
+	var nat: Object = ChunkPrepJob.chunk_native()
+	if nat == null:
+		return 0
+	var ctx: Array = [ModelLibrary.generation, working, PipelineWarm._seen_mesh, {}, _proto_row.bind(protos), Callable(FarChunks, &"merges")]
+	var ext_scattered: Dictionary = scattered  # (--native-walk-ext: collect_rows adds the ore rocks of the tiles it takes)
+	var ext_extras: Array = []
+	var shapes_on := _shapes_native() != null
+	if shapes_on:
+		_shape_tables(protos)
+		ctx.append_array([_shapes, _shape_counts, 0])  # (collect_rows adds its hits to ctx[8])
+		var ext_nat: Object = nat if (native_walk_ext and nat.has_method(&"walk_ext")) else null
+		if ext_nat != null:
+			# (ctx[9..12]: collect_rows only; the walk job's ctx stops at its shapes) trees' and rocks' templates, the yaw
+			# table (empty until made: the ore rocks and trees wait for it), the ore rocks' list, the pieces still to add.
+			yaw_table()
+			ctx.append_array([_tree_shapes, _yaw_table, ext_scattered, ext_extras])
+		elif tree_shape and not _tree_shapes.is_empty() and not yaw_table().is_empty():
+			ctx.append_array([_tree_shapes, _yaw_table, null, null])
+		else:
+			ctx.append_array([null, null, null, null])
 	else:
+		ctx.append_array([null, null, 0, null, null, null, null])
+	ctx.append_array([build_rec_cache, whole, filter_merged, turret_color])
+
+	var kp: Array = [keep.by_model, keep.recs_by_model, keep.parts_by_model, keep.switchable, keep.belt_kinds, keep.rings, keep.belt_lo, keep.belt_hi, keep.painted]
+	var mp: Array = [mergeable.by_model, mergeable.recs_by_model, mergeable.parts_by_model, mergeable.switchable, mergeable.belt_kinds, mergeable.rings, mergeable.belt_lo, mergeable.belt_hi, mergeable.painted]
+	var fp: Array = [lists.w_off, lists.far_xf, lists.far_type, lists.far_parts, lists.far_slow]
+	var n: int = recs.size()
+	# --build-walk-worker (walk-t5): the rows made on a job thread from a snapshot of the records, merged below.
+	var walk: Object = null
+	var walk_stamp: Array = []
+	if whole and build_rec_cache and _walk_job_ok(n):
+		var t_snap := Time.get_ticks_usec()
+		_walk_end(_walk_id)  # (an earlier build's, superseded while it waited)
+		walk = ClassDB.instantiate(&"ChunkWalkNative")
+		walk_stamp = _walk_stamp(protos, shapes_on)
+		var wctx: Array = ctx.slice(0, 6)
+		if shapes_on:
+			wctx.append_array(_shape_copies())  # (the job reads copies: main adds templates while it runs)
+		# Read a slice at a time, the deadline between (a 5,000-record chunk was ~10 ms in one call).
+		var s_at := 0
+		while s_at < n:
+			var s_to := mini(s_at + collect_slice(), n)
+			walk.snapshot(recs, wctx, s_at, s_to)
+			s_at = s_to
+			if _until > 0 and s_at < n and Time.get_ticks_usec() > _until:
+				count("us_walk_snap", Time.get_ticks_usec() - t_snap)
+				count("us_build_recs", Time.get_ticks_usec() - t_recs)
+				await _wait_for_more()
+				if retired or my_serial != build_serial:
+					walk.unmark()
+					return -1
+				t_recs = Time.get_ticks_usec()
+				t_snap = t_recs
+		var id := JobPool.submit(Callable(walk, &"run"), JobPool.NEAR, "chunk walk", walk)
+		_walk_id = id
+		_walk_frame = Engine.get_process_frames()
+		_walk_jobs_live += 1
+		count("us_walk_snap", Time.get_ticks_usec() - t_snap)
+		count("walk_jobs")
+		count("walk_job_recs", int(walk.size()))
+		if _until > 0:
+			while not JobPool.is_done(id):
+				if _walk_stuck():
+					JobPool.wait(id)  # still queued (behind model reads on a small pool): run here now
+					count("walk_inline")
+					break
+				count("us_build_recs", Time.get_ticks_usec() - t_recs)
+				await _wait_for_more()  # (world.gd resumes it once the job is done: walk_waiting)
+				if retired or my_serial != build_serial:
+					_walk_end(id)
+					walk.unmark()  # (the job done or not: only the records read)
+					return -1
+				t_recs = Time.get_ticks_usec()
+		else:
+			var t_wait := Time.get_ticks_usec()
+			JobPool.wait(id)  # no deadline (tests, benches): done now
+			count("us_walk_wait", Time.get_ticks_usec() - t_wait)
+			t_recs += Time.get_ticks_usec() - t_wait
+		_walk_end(id)
+		if not walk.has_run() or not _walk_same(protos, shapes_on, walk_stamp):
+			walk.unmark()
+			walk = null  # new models, prototypes or packs while it ran: every slice walked live, as before
+			count("walk_stale")
+	var at := 0
+	while at < n:
+		var to := mini(at + collect_slice(), n)
+		# Read live right before each slice, as _walk_rec reads them: models or a pack choice may have landed
+		# in a wait or in the slow records' _walk_rec since the last one.
+		if int(ctx[0]) != ModelLibrary.generation:
+			(ctx[3] as Dictionary).clear()  # proto rows (ores' rock meshes, ready state) went stale with the models
+		ctx[0] = ModelLibrary.generation
+		ctx[2] = PipelineWarm._seen_mesh
+		if shapes_on:
+			_shape_tables(protos)  # (cleared in place when the models changed)
+		var t_nat := Time.get_ticks_usec() if Probing.on else 0
+		var slow: PackedInt32Array
+		if walk != null and not _walk_same(protos, shapes_on, walk_stamp):
+			walk.unmark()
+			walk = null
+			count("walk_stale")
+		if walk != null:
+			var t_merge := Time.get_ticks_usec()
+			slow = walk.merge(at, to, [working, PipelineWarm._seen_mesh, ctx[5]], kp, mp, fp)
+			if walk.failed():
+				walk = null  # a record of this slice changed since the snapshot: this slice and the rest live
+				count("walk_stale")
+			count("us_walk_merge", Time.get_ticks_usec() - t_merge)
+		if walk == null:
+			slow = nat.collect_rows(recs, at, to, ctx, kp, mp, fp)
+		if Probing.on:
+			count("us_walk_native", Time.get_ticks_usec() - t_nat)
+			count("walk_slow_recs", slow.size())
+		keep.belt_lo = kp[6]
+		keep.belt_hi = kp[7]
+		mergeable.belt_lo = mp[6]
+		mergeable.belt_hi = mp[7]
+		if not ext_extras.is_empty():
+			for e: Array in ext_extras:
+				_walk_extras(e[0], e[1], int(e[2]) == 1, lists, protos)
+			count("walk_ext_extras", ext_extras.size())
+			ext_extras.clear()
+		var k := 0
 		var every := 3 if slice_tight else 15
-		for rec in recs:
-			done += 1
-			if _until > 0 and (done & every) == 0 and Time.get_ticks_usec() > _until:
+		for i in slow:
+			var t_sl := Time.get_ticks_usec() if Probing.on else 0
+			_walk_rec(recs[i], lists, protos, working, filter_merged, whole, scattered)
+			if Probing.on:
+				_probe_slow(recs[i], protos, t_sl)
+			k += 1
+			if _until > 0 and (k & every) == 0 and Time.get_ticks_usec() > _until:
 				count("us_build_recs", Time.get_ticks_usec() - t_recs)
 				await _wait_for_more()
 				if retired or my_serial != build_serial:
 					return -1
 				t_recs = Time.get_ticks_usec()
-			_walk_rec(rec, lists, protos, working, filter_merged, whole, scattered)
+		kp[6] = keep.belt_lo
+		kp[7] = keep.belt_hi
+		mp[6] = mergeable.belt_lo
+		mp[7] = mergeable.belt_hi
+		done += to - at
+		at = to
+		if _until > 0 and at < n and Time.get_ticks_usec() > _until:
+			count("us_build_recs", Time.get_ticks_usec() - t_recs)
+			await _wait_for_more()
+			if retired or my_serial != build_serial:
+				return -1
+			t_recs = Time.get_ticks_usec()
+	count("native_collect_recs", n)
+	if shapes_on:
+		count("walk_shape_hits", int(ctx[8]) + (int(walk.hits()) if walk != null else 0))
 	count("us_build_recs", Time.get_ticks_usec() - t_recs)
+	_finish_scattered(lists, scattered)
+	return done
+
+
+static func _finish_scattered(lists: DrawLists, scattered: Dictionary) -> void:
+	var keep := lists.keep
 	for rock: Mesh in scattered:
 		if not keep.by_model.has(rock):
 			keep.by_model[rock] = []
@@ -1499,7 +1557,6 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 				keep.recs_by_model[rock].append([entry[1], "resource"])
 			if rank == 0:
 				lists.ore_near[rock] = (keep.by_model[rock] as Array).size()
-	return done
 
 
 ## Whether this build's records' pass goes to a walk job (--build-walk-worker; walk-t5): a chunk's first.
@@ -1631,6 +1688,7 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 	var has_rec_cache: bool = "cache_gen" in rec
 	if build_rec_cache and has_rec_cache and int(rec.cache_gen) == ModelLibrary.generation and rec.cache_mesh != null \
 			and not rec.extra.has("cb") and not (rec.extra.has("fa") and proto.type == "mining-drill") \
+			and not (is_painted_type(proto.type) and rec.extra.has("col")) \
 			and rec.covers == 0 and rec.belt_ends == 0 and not under_open:
 		var cmesh: Mesh = rec.cache_mesh
 		var cp := keep
@@ -1685,7 +1743,7 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 	if mesh != null and not PipelineWarm.model_ready(mesh, proto.name, proto.type, rec.extra, rec.dir):
 		p.waiting = true  # its pipelines compiling (pipeline_warm.gd): drawn in a moment, not in a frozen frame
 		return
-	if mesh != null and proto.type == "train-stop" and rec.extra.get("col") is Array and rec.extra["col"].size() >= 3:
+	if mesh != null and is_painted_type(proto.type) and rec.extra.get("col") is Array and rec.extra["col"].size() >= 3:
 		var col: Array = rec.extra["col"]
 		var paint_key := [mesh, Color8(int(col[0]), int(col[1]), int(col[2]))]
 		if not p.painted.has(paint_key):
@@ -1733,12 +1791,19 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 			rec.cache_belt_kind = belt_kind
 			rec.cache_rings = own_rings
 			rec.cache_row = [mesh, mparts, mxform, is_belt, belt_kind, own_rings]
-			if native_collect and not VARIED_TYPES.has(proto.type) and not rec.extra.has(ModelLibrary.PACK_KEY) \
-					and not (proto.type == "train-stop" and rec.extra.has("col")) and PipelineWarm._seen_mesh.has(mesh):
+			if not VARIED_TYPES.has(proto.type) and not rec.extra.has(ModelLibrary.PACK_KEY) \
+					and not (is_painted_type(proto.type) and rec.extra.has("col")) and PipelineWarm._seen_mesh.has(mesh):
 				_note_shape(rec, proto, protos, mesh, mparts, is_belt, belt_kind)
-			elif tree_shape and native_collect and proto.type == "tree" and own_rings.is_empty() and not is_belt \
-					and not rec.extra.has(ModelLibrary.PACK_KEY) and PipelineWarm._seen_mesh.has(mesh):
+			elif not is_belt and not rec.extra.has(ModelLibrary.PACK_KEY) \
+					and (tree_shape and proto.type == "tree" or native_walk_ext and (proto.type == "simple-entity" \
+					or proto.type == "resource" and not ModelLibrary.ORE_STAGES.has(proto.name))) \
+					and PipelineWarm._seen_mesh.has(mesh):
 				_note_tree_shape(rec, proto, protos, mesh, mparts)
+		elif native_walk_ext and build_rec_cache and has_rec_cache and not VARIED_TYPES.has(proto.type) \
+				and not rec.extra.has(ModelLibrary.PACK_KEY) and not (is_painted_type(proto.type) and rec.extra.has("col")) \
+				and PipelineWarm._seen_mesh.has(mesh):
+			# A record with covers, belt ends, cb, fa, or an open end: its own row's template as any (collect_rows adds its row).
+			_note_shape(rec, proto, protos, mesh, mparts, is_belt, belt_kind)
 		if rec.extra.has("cb"):
 			if _add_cargo_pieces(rec, mxform, p.by_model, p.recs_by_model, p.parts_by_model):
 				p.waiting = true
@@ -1815,7 +1880,7 @@ static func _shapes_native() -> Object:
 ## that a new welcome clears and refills, maybe under other ids) or the packs (their variants, a pack's readiness).
 static func _shape_tables(protos: ProtoDB) -> void:
 	var stamp := [ModelLibrary.generation, ModelLibrary.layout_generation, protos.get_instance_id(), protos.version,
-			ModelLibrary.ModelPacks.version, ModelLibrary.ModelPacks.is_ready()]
+			ModelLibrary.ModelPacks.version, ModelLibrary.ModelPacks.is_ready(), ContactShade.nature_enabled, ContactShade.box_shape]
 	if stamp != _shapes_stamp:
 		_shapes.clear()
 		_shape_counts.clear()
@@ -1847,6 +1912,27 @@ static func _note_shape(rec, proto: ProtoDB.EntityProto, protos: ProtoDB, mesh: 
 	_shapes[key] = [mesh, parts, x0, is_belt, belt_kind, rings0]
 
 
+## --native-walk-ext: what _walk_rec adds after a record's own model for a record collect_rows took without it: the
+## pipe covers and the belt end pieces (`xform` the model's transform, `merged` the side its model is on).
+func _walk_extras(rec, xform: Transform3D, merged: bool, lists: DrawLists, protos: ProtoDB) -> void:
+	var proto: ProtoDB.EntityProto = protos.entity(rec.proto_id)
+	var p := lists.merge if merged else lists.keep
+	if rec.extra.has("cb"):
+		if _add_cargo_pieces(rec, xform, p.by_model, p.recs_by_model, p.parts_by_model):
+			p.waiting = true
+	if rec.extra.has("fa") and proto.type == "mining-drill":
+		if _add_wet(rec, proto, xform, p.by_model, p.recs_by_model, p.parts_by_model):
+			p.waiting = true
+	var under_open: bool = proto.type == "pipe-to-ground" and (int(rec.extra.get("pc", 0)) & (1 << ((int(rec.dir) >> 2) & 3))) == 0
+	if rec.covers != 0 or under_open:
+		if _add_covers(rec, proto, xform, p.by_model, p.recs_by_model, p.parts_by_model):
+			p.waiting = true
+	if rec.belt_ends != 0:
+		if _add_belt_ends(rec, proto, xform, p.by_model, p.recs_by_model, p.parts_by_model, p.cap_parts):
+			p.waiting = true
+
+
+
 ## --tree-shape: a resolved tree's template kept for collect_rows (_walk_rec, where it fills the record cache):
 ## its mesh, parts and NatureLooks' shapes ([cum, shapes], or null: the plain yaw and size), from which
 ## collect_rows makes each tree's own transform as _model_transform does. Trees have no contact rings.
@@ -1854,17 +1940,39 @@ static func _note_tree_shape(rec, proto: ProtoDB.EntityProto, protos: ProtoDB, m
 	var nat := _shapes_native()
 	if nat == null or not nat.has_method(&"tree_xform"):
 		return  # (an older DLL: _walk_rec)
-	var base: int = nat.shape_base(rec)
+	var ore: bool = proto.type == "resource"
+	if ore and not nat.has_method(&"walk_ext"):
+		return
+	var base: int = nat.shape_base(rec, ore) if ore else nat.shape_base(rec)
 	if base < 0:
 		return
 	_shape_tables(protos)
 	var n := ModelLibrary.variant_count(proto.name, proto.type, rec.extra, rec.dir)
-	var key: int = nat.shape_key(rec, n)
+	var key: int = nat.shape_key(rec, n, ore) if ore else nat.shape_key(rec, n)
 	if key < 0 or _tree_shapes.has(key):
 		return
 	_shape_counts[base] = n
 	_shapes_rev += 1
-	_tree_shapes[key] = [mesh, parts, NatureLooks.ready_shapes(proto.name)]
+	# [mesh, parts, NatureLooks' shapes, 1 for an ore tile (its own transform from the amount), contact template]
+	_tree_shapes[key] = [mesh, parts, null, 1] if ore else [mesh, parts, NatureLooks.ready_shapes(proto.name), 0,
+			ContactShade.tree_template(proto.name, proto.type, mesh, proto.box_min, proto.box_max, Vector2(proto.tile_size))]
+
+
+## --native-walk-ext: a staged ore's scattered rocks as collect_rows makes them: [rocks, stage counts, rocks a stage, sizes
+## a stage, spread], or null (a rock not made or its pipelines compiling, no rocks, another density): _walk_rec.
+static func _ore_table(ore: String) -> Variant:
+	if ModelLibrary.ore_density != "factorio" or not ModelLibrary.ORE_STAGES.has(ore):
+		return null
+	var rocks: Variant = ModelLibrary.ore_rocks(ore)
+	if not rocks is Array or (rocks as Array).is_empty():
+		return null
+	for rock: Mesh in rocks:
+		if not PipelineWarm.mesh_ready(rock):
+			return null
+	var counts: Array = ModelLibrary.ORE_STAGES[ore]
+	if counts.size() < 2 or ModelLibrary.ORE_ROCKS.size() < counts.size() or ModelLibrary.ORE_SIZES.size() < counts.size():
+		return null
+	return [rocks, counts, ModelLibrary.ORE_ROCKS, ModelLibrary.ORE_SIZES, ModelLibrary.ORE_SPREAD]
 
 
 ## collect_rows' row of a prototype id: [flags, type] (ROW_*; ChunkBuildNative).
@@ -1876,6 +1984,10 @@ static func _proto_row(id: int, protos: ProtoDB) -> Array:
 	var flags := 0
 	if proto.type == "cliff" or ModelLibrary.REMNANT_TYPES.has(proto.type) or (proto.type == "resource" and ModelLibrary.ORE_STAGES.has(proto.name)):
 		flags |= ROW_SLOW
+		if native_walk_ext and proto.type == "resource":
+			var tab: Variant = _ore_table(proto.name)
+			if tab != null:
+				return [flags | ROW_ORE, proto.type, tab]  # (still ROW_SLOW: a walk without this switch leaves it to _walk_rec)
 	if Anim.SWITCHABLE_TYPES.has(proto.type):
 		flags |= ROW_SWITCHABLE
 	if proto.type == "pipe-to-ground":
@@ -1892,6 +2004,7 @@ func apply_prepared(job: ChunkPrepJob, working: Dictionary, anim: Anim = null, b
 		return
 	_until = until_usec
 	anim_groups.clear()
+	anim_tick_groups.clear()
 	placeholder_keys = job.placeholder_keys
 	_ore_near = job.ore_near
 	_belt_models = job.belt_models
@@ -1939,19 +2052,59 @@ func apply_prepared(job: ChunkPrepJob, working: Dictionary, anim: Anim = null, b
 		await _wait_for_more()  # the lists, shadows and contact rings next time
 		if retired or job.serial != build_serial:
 			return
-	t_apply = Time.get_ticks_usec()
-	_refresh_lists()
-	_apply_shadows()
-	if job.contact_prep != null:
-		contact_node = ContactShade.apply_prepared(self, contact_node, job.contact_prep)
+	if finish_slice:
+		var total_finish_us := 0
+		t_apply = Time.get_ticks_usec()
+		_refresh_lists()
+		var dt_lists := Time.get_ticks_usec() - t_apply
+		total_finish_us += dt_lists
+		count("us_bf_lists", dt_lists)
+		if apply_deadline and _until > 0 and Time.get_ticks_usec() > _until:
+			await _wait_for_more()
+			if retired or job.serial != build_serial:
+				return
+		var t_cs := Time.get_ticks_usec()
+		if job.contact_prep != null:
+			contact_node = ContactShade.apply_prepared(self, contact_node, job.contact_prep)
+		else:
+			contact_node = ContactShade.apply(self, contact_node, job.rings)
+		var dt_cs := Time.get_ticks_usec() - t_cs
+		total_finish_us += dt_cs
+		count("us_bf_contact", dt_cs)
+		if apply_deadline and _until > 0 and Time.get_ticks_usec() > _until:
+			await _wait_for_more()
+			if retired or job.serial != build_serial:
+				return
+		var t_fc := Time.get_ticks_usec()
+		FarChunks.built(self, job.merged)
+		var dt_fc := Time.get_ticks_usec() - t_fc
+		total_finish_us += dt_fc
+		count("us_bf_far", dt_fc)
+		var t_sh := Time.get_ticks_usec()
+		_apply_shadows()
+		var dt_sh := Time.get_ticks_usec() - t_sh
+		total_finish_us += dt_sh
+		count("us_bf_shadows", dt_sh)
+		count("us_build_finish", total_finish_us)
 	else:
-		contact_node = ContactShade.apply(self, contact_node, job.rings)
-	FarChunks.built(self, job.merged)
-	count("us_build_finish", Time.get_ticks_usec() - t_apply)
+		t_apply = Time.get_ticks_usec()
+		_refresh_lists()
+		_apply_shadows()
+		if job.contact_prep != null:
+			contact_node = ContactShade.apply_prepared(self, contact_node, job.contact_prep)
+		else:
+			contact_node = ContactShade.apply(self, contact_node, job.rings)
+		FarChunks.built(self, job.merged)
+		count("us_build_finish", Time.get_ticks_usec() - t_apply)
 
 
 ## A build part-way through (build_entities' until_usec) waits for this, with a new deadline.
 signal _more_time
+## Walk records slice size (--build-walk-slice=off restores 512).
+static func collect_slice() -> int:
+	return WALK_COLLECT_SLICE if walk_collect_slice else COLLECT_SLICE
+
+
 ## Builds stop at their deadline between models' MultiMeshes too, not only in the records' pass
 ## (`--build-apply-deadline=off`: the MultiMeshes all filled in one go, as before).
 static var apply_deadline := Switches.on("--build-apply-deadline")
@@ -2005,9 +2158,17 @@ func _painted_wants(key: Array, entry: Array) -> Array[Want]:
 	for i in parts.size():
 		var part: ModelLibrary.AnimPart = parts[i]
 		out.append(_want([model, key[1], i], part.mesh, entry[0], [], null, true, entry[1], part, true))
+	var pcol: Color = key[1]
+	var paint := Color(pcol.r, pcol.g, pcol.b, 1.0)
+	var is_turret := false
+	if entry.size() >= 2 and entry[1] is Array and not (entry[1] as Array).is_empty():
+		var first_pair: Variant = (entry[1] as Array)[0]
+		if first_pair is Array and first_pair.size() >= 2:
+			is_turret = TURRET_PAINT_TYPES.has(str(first_pair[1]))
+	var pfrom := -2000.0 if is_turret else (model.get_aabb().end.y * PAINT_FROM if old_train_paint else -1000.0)
 	for w in out:
-		w.paint = key[1]
-		w.paint_from = model.get_aabb().end.y * PAINT_FROM
+		w.paint = paint
+		w.paint_from = pfrom
 	return out
 
 
@@ -2016,6 +2177,7 @@ func _want(key, mesh: Mesh, xforms: Array, colors: Array, material: Material, cu
 	var w := Want.new()
 	w.key = key
 	w.mesh = mesh
+	OpaqueFade.want_mesh(mesh)  # (its twin for the cross-fades is built now, on a job: --opaque-early-z)
 	w.xforms = xforms
 	w.colors = colors
 	w.material = material
@@ -2047,7 +2209,7 @@ func _apply(w: Want, working: Dictionary, anim: Anim, budget: Budget) -> void:
 		GroundHeight.cull_box(mmi, _bounds(_mesh_box(w.mesh), w.xforms))
 	else:
 		GroundHeight.cull_box(mmi, AABB())
-	if w.paint != Color.WHITE:
+	if w.paint.a > 0.0:
 		mmi.set_instance_shader_parameter("f3d_paint", w.paint)
 		mmi.set_instance_shader_parameter("f3d_paint_from", w.paint_from)
 	if not w.switches.is_empty() and not w.group:
@@ -2140,7 +2302,7 @@ func _apply_prepared(w: Want, working: Dictionary, anim: Anim, budget: Budget) -
 			GroundHeight.cull_box(mmi, w.body_bounds)
 		else:
 			GroundHeight.cull_box(mmi, AABB())
-		if w.paint != Color.WHITE:
+		if w.paint.a > 0.0:
 			mmi.set_instance_shader_parameter("f3d_paint", w.paint)
 			mmi.set_instance_shader_parameter("f3d_paint_from", w.paint_from)
 		if not w.switches.is_empty() and not w.group:
@@ -2164,7 +2326,7 @@ func _apply_prepared(w: Want, working: Dictionary, anim: Anim, budget: Budget) -
 		_fill_buffer(mmi.multimesh, _lod_mesh(mmi, w), w.xforms.size(), w.with_colors, w.custom, w.buf, w.body_bounds)
 		_thin(mmi.multimesh, w.key if w.part == null else null)
 		GroundHeight.cull_box(mmi, w.body_bounds if w.compute_bounds else AABB())
-		if w.paint != Color.WHITE:
+		if w.paint.a > 0.0:
 			mmi.set_instance_shader_parameter("f3d_paint", w.paint)
 			mmi.set_instance_shader_parameter("f3d_paint_from", w.paint_from)
 		st_buf = w.buf
@@ -2278,6 +2440,14 @@ func _drop(key) -> void:
 	if shadow != null:
 		shadow.free()
 	_shadows.erase(key)
+
+
+## How a Want's MultiMesh is filled: from the packed buffer (a model with levels of detail too, with --mm-lod-buf: a level
+## swap sends the kept buffer again, _switch_level) unless it holds a moving group or switchable belts; with the switch off
+## a model with levels is filled instance by instance and only its buffer kept (`pack_lod_buf`).
+static func _buf_mode(w: Want, has_lods: bool) -> void:
+	w.use_buf = not w.group and w.switches.is_empty() and (not has_lods or mm_lod_buf)
+	w.pack_lod_buf = not w.group and w.switches.is_empty() and has_lods and not mm_lod_buf
 
 
 static func _want_has_lods(w: Want) -> bool:
@@ -2417,6 +2587,7 @@ func _switch_level(mmi: MultiMeshInstance3D, st: LodState, level: int, levels: A
 		copy.custom_aabb = mm.custom_aabb
 		copy.mesh = before
 		copy.buffer = st.buffer
+		copy.set_meta(MM_FILL, FILL_BUFFER)  # (filled from a buffer: a twin swap of it goes by the kept buffer)
 		count("lod_cpu_copies")
 	elif lod_cpu_copy and st.from_apply:
 		var xforms: Array = _lod_xforms(st)
@@ -2456,7 +2627,7 @@ func _switch_level(mmi: MultiMeshInstance3D, st: LodState, level: int, levels: A
 	node.extra_cull_margin = mmi.extra_cull_margin
 	node.layers = mmi.layers
 	if lod_no_readback:
-		if st.paint != Color.WHITE:  # as the apply set it on `mmi`
+		if st.paint.a > 0.0:  # as the apply set it on `mmi`
 			node.set_instance_shader_parameter(&"f3d_paint", st.paint)
 			node.set_instance_shader_parameter(&"f3d_paint_from", st.paint_from)
 	else:  # --render-reads=old: asked from the renderer, as before
@@ -2468,6 +2639,8 @@ func _switch_level(mmi: MultiMeshInstance3D, st: LodState, level: int, levels: A
 	count("lod_fades")  # (a cross-fade copy and node made: the stutter probe's fly legs, cam-spike F3)
 	add_child(node)
 	mmi.set_instance_shader_parameter(&"f3d_lod_fade", 0.0)
+	OpaqueFade.begin(node, _twin_swap_cb.bind(st))  # both levels draw with the whole shader while they fade: per instance (--opaque-early-z)
+	OpaqueFade.begin(mmi, _twin_swap_cb.bind(st))
 	st.fade = node
 	st.fade_left = ModelLods.FADE_SECONDS
 	_lod_fading += 1
@@ -2533,9 +2706,51 @@ func _advance_fades(delta: float) -> void:
 		st.fade.set_instance_shader_parameter(&"f3d_lod_fade", 2.0 + shown)
 
 
+## A fade's twin mesh (opaque_fade.gd) on a MultiMesh's renderer side, or the MultiMesh's own mesh back (`to` null),
+## without the MultiMesh object changing (its mesh, count, custom AABB). Never a readback:
+##   a CPU copy of the instance buffer (the LodState's): the way _switch_level does it, allocate 0, set the mesh,
+##     allocate again, send the kept buffer (that is the touch too);
+##   instances written one by one: the mesh set, then the touch from the CPU transforms;
+##   no CPU copy: false, and the fade keeps the opaque shader (counted by opaque_fade.gd).
+func twin_swap(node: Node, to: Mesh, st_in: Variant = null) -> bool:
+	var m := node as MultiMeshInstance3D
+	var mm: MultiMesh = m.multimesh if m != null else null
+	if mm == null or mm.instance_count == 0:
+		return false
+	var st: LodState = st_in if st_in != null else _lods.get(m)
+	var target: Mesh = to if to != null else mm.mesh
+	if st == null or target == null:
+		return false
+	var rid := mm.get_rid()
+	var n := mm.instance_count
+	if mm_buffer_writes and _filled_by_buffer(mm) and st.buffer.size() == n * _stride(mm):
+		var vis := mm.visible_instance_count
+		var fmt := int(mm.transform_format)
+		RenderingServer.multimesh_allocate_data(rid, 0, fmt, mm.use_colors, mm.use_custom_data)
+		RenderingServer.multimesh_set_mesh(rid, target.get_rid())
+		RenderingServer.multimesh_allocate_data(rid, n, fmt, mm.use_colors, mm.use_custom_data)
+		if vis >= 0:
+			RenderingServer.multimesh_set_visible_instances(rid, mini(vis, n))
+		RenderingServer.multimesh_set_buffer(rid, st.buffer)
+		count("fade_twin_buffer_swaps")
+		return true
+	if _filled_by_buffer(mm):
+		return false  # filled from a buffer we hold no copy of: the swap would read it back
+	RenderingServer.multimesh_set_mesh(rid, target.get_rid())
+	if lod_mesh_touch:
+		_touch_after_mesh_swap(mm, st)
+	return true
+
+
+var _twin_swap_cb := twin_swap
+
+
 func _end_fade(mmi: MultiMeshInstance3D, st: LodState) -> void:
 	if st.fade == null:
 		return
+	OpaqueFade.end(st.fade, false)  # (freed next: not put back)
+	if is_instance_valid(mmi):
+		OpaqueFade.end(mmi)
 	if lod_fade_free_later:
 		FreeLater.node(st.fade)  # hidden now, its MultiMesh copy freed in a later frame's slice
 	else:
@@ -2877,4 +3092,6 @@ func _add_group(mm: MultiMesh, part: ModelLibrary.AnimPart, xforms: Array, recs:
 	group.mm = mm
 	Anim.place(group, anim, working)
 	anim_groups.append(group)
+	if Anim.is_ticked_kind(group.kind):
+		anim_tick_groups.append(group)
 	return group

@@ -62,6 +62,7 @@ uniform float mask_cell = 64.0;
 uniform float mask_cols = 16.0;
 uniform float mask_range = 0.4;
 uniform float mask_margin = 0.3;
+uniform bool early_discard = true;
 
 varying vec2 local;      // from the rectangle's middle, world-aligned (tiles)
 varying vec2 world_xz;
@@ -119,6 +120,21 @@ float speckle_hash(vec2 c) {
 }
 
 void fragment() {
+	// A pixel's size on the ground (derivatives first, before any discard): used for pixel-aware
+	// falloff and early fade-out discard.
+	vec2 wx = dFdx(world_xz);
+	vec2 wy = dFdy(world_xz);
+	float px = max(length(wx), length(wy));
+	float rim_fade = 1.0 - smoothstep(fade_from, fade_to, px);
+	float patch_fade = 1.0 - smoothstep(fade_from * 2.0, fade_to * 2.0, px);
+	if (use_anchor) {
+		float ad = length(world_xz - anchor_xz);
+		rim_fade = 1.0 - smoothstep(anchor_fade_from, anchor_fade_to, ad);
+		patch_fade = 1.0 - smoothstep(anchor_fade_from * 1.4, anchor_fade_to * 1.4, ad);
+	}
+	if (early_discard && rim_fade <= 0.001 && (patch <= 0.001 || patch_fade <= 0.001)) {
+		discard;
+	}
 	// Distance outside the rounded rectangle (negative under the building).
 	vec2 q = abs(local) - (half_size - vec2(corner));
 	float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - corner;
@@ -127,18 +143,13 @@ void fragment() {
 	if (mask_slot >= 0.0) {
 		vec2 cell = vec2(mod(mask_slot, mask_cols), floor(mask_slot / mask_cols));
 		vec2 at = cell * mask_cell + clamp(mask_uv * mask_cell, vec2(0.5), vec2(mask_cell - 0.5));
-		d = texture(mask_atlas, at / vec2(textureSize(mask_atlas, 0))).r * mask_range;
+		d = textureLod(mask_atlas, at / vec2(textureSize(mask_atlas, 0)), 0.0).r * mask_range;
 		patch_d = d - 0.05;
 	}
 	// Which side's strength: the x sides near the x edges, the z sides near the z edges.
 	float sx = local.x > 0.0 ? sides.r : sides.g;
 	float sz = local.y > 0.0 ? sides.b : sides.a;
 	float s = mix(sz, sx, clamp(0.5 + (q.x - q.y) * 6.0, 0.0, 1.0));
-	// A pixel's size on the ground: the falloff never sharper than about a pixel (its darkness spread,
-	// not lost), and it fades out where it would be under one.
-	vec2 wx = dFdx(world_xz);
-	vec2 wy = dFdy(world_xz);
-	float px = max(length(wx), length(wy));
 	float k = max(rim_falloff, px * 0.7);
 	float dd = max(d, 0.0);
 	float rim = rim_dark * (rim_falloff / k) * exp(-dd / k) * (1.0 - smoothstep(rim_end * 0.6, rim_end, dd));
@@ -146,19 +157,15 @@ void fragment() {
 	float cell = speckle_hash(floor(world_xz * speckle_cells));
 	float sp = 1.0 + speckle * (cell * 2.0 - 1.0) * (1.0 - smoothstep(0.5, 1.0, px * speckle_cells))
 		* (1.0 - smoothstep(0.0, 0.08, dd));
-	float rim_fade = 1.0 - smoothstep(fade_from, fade_to, px);
-	float patch_fade = 1.0 - smoothstep(fade_from * 2.0, fade_to * 2.0, px);
-	if (use_anchor) {
-		float ad = length(world_xz - anchor_xz);
-		rim_fade = 1.0 - smoothstep(anchor_fade_from, anchor_fade_to, ad);
-		patch_fade = 1.0 - smoothstep(anchor_fade_from * 1.4, anchor_fade_to * 1.4, ad);
-	}
 	rim = clamp(rim * sp, 0.0, 0.85) * s * rim_fade;
 	// The big machines' patch: a faint darkening under them, fading out just past their foot.
 	float pa = patch * (1.0 - smoothstep(-0.05, patch_reach, patch_d)) * patch_fade;
 	// Under the foot: faded out before the hole (inner_fade), no hard inner edge where the ground shows.
 	float inner = fade_in > 0.0 ? smoothstep(-fade_in, 0.0, d) : 1.0;
 	float dark = 1.0 - (1.0 - rim * inner) * (1.0 - pa * inner);
+	if (early_discard && dark <= 0.001) {
+		discard;
+	}
 	// The profile is how dark Factorio's sprites are there, on screen (sRGB); this multiplies the scene's
 	// linear light before the tone mapping, so it is turned into linear here. Used as it was, a 47% rim
 	// showed as about 25% and a belt's band as about 15%, which no one could see.

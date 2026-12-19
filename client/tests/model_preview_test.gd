@@ -12,6 +12,7 @@ extends SceneTree
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelPreview := preload("res://scripts/ui/factorio/model_preview.gd")
 const Looks := preload("res://scripts/world/looks.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const PlanetSky := preload("res://scripts/world/sky.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const InserterArms := preload("res://scripts/world/inserter_arms.gd")
@@ -427,7 +428,7 @@ func _check_drawn(pv: ModelPreview, name: String) -> void:
 	check(body != null and body.mesh == mesh and body.material_override == null, "%s: the body drawn as it is, no override" % name)
 	for i in mesh.get_surface_count():
 		var m := mesh.surface_get_material(i) as ShaderMaterial
-		var game_shader := m != null and m.shader != null and m.shader.resource_path.begins_with("res://shaders/factorio_material")
+		var game_shader := m != null and m.shader != null and OpaqueFade.base_of(m.shader).resource_path.begins_with("res://shaders/factorio_material")
 		check(game_shader, "%s: surface %d drawn with the game's model shader: %s" % [name, i, mesh.surface_get_material(i)])
 		if game_shader and m.get_shader_parameter("use_albedo_tex") == true:
 			check(m.get_shader_parameter("albedo_tex") is Texture2D, "%s: surface %d keeps its own picture" % [name, i])
@@ -761,7 +762,7 @@ func _check_parts(pv: ModelPreview, name: String) -> void:
 		var mesh: Mesh = (c as MeshInstance3D).mesh if c is MeshInstance3D else (c as MultiMeshInstance3D).multimesh.mesh
 		for i in mesh.get_surface_count():
 			var m := mesh.surface_get_material(i) as ShaderMaterial
-			check(m != null and m.shader != null and m.shader.resource_path.begins_with("res://shaders/factorio_material"),
+			check(m != null and m.shader != null and OpaqueFade.base_of(m.shader).resource_path.begins_with("res://shaders/factorio_material"),
 				"%s: %s surface %d drawn with the game's model shader: %s" % [name, c.name, i, mesh.surface_get_material(i)])
 		if not (c is MultiMeshInstance3D):
 			continue
@@ -782,7 +783,14 @@ func _check_parts(pv: ModelPreview, name: String) -> void:
 				"%s: %s surface %d set up for its bones (anim_mode 8, bake_tex)" % [name, c.name, i])
 		if not str(c.name).begins_with("BeltEnd"):
 			var rest: AABB = c.get_meta("rest_box")
-			check(body_box.grow(0.15).encloses(rest), "%s: %s at rest inside the body %s: %s" % [name, c.name, body_box, rest])
+			if name.begins_with("beacon@"):
+				# Foundry beacon's rotating spire sits atop its base body (X/Z within footprint).
+				var grown := body_box.grow(0.15)
+				check(rest.position.x >= grown.position.x and rest.end.x <= grown.end.x
+					and rest.position.z >= grown.position.z and rest.end.z <= grown.end.z,
+					"%s: %s at rest within body footprint %s: %s" % [name, c.name, body_box, rest])
+			else:
+				check(body_box.grow(0.15).encloses(rest), "%s: %s at rest inside the body %s: %s" % [name, c.name, body_box, rest])
 			var part: ModelLibrary.AnimPart = c.get_meta("anim_part", null)
 			if name == "splitter@arg" and part != null and part.roller:
 				# Its axle across the belt, as it stands in the file: Vasillo's rollers' keys left out that
@@ -1245,7 +1253,9 @@ func _play(pv: ModelPreview) -> void:
 	for c in pv._holder.get_children():
 		if c is MeshInstance3D and not (c as MeshInstance3D).visible:
 			hidden += 1
-	check(hidden > 0 and state.copies.size() >= hidden, "the moving meshes drawn by their copies: %d hidden, %d copies" % [hidden, state.copies.size()])
+	var all_baked := state.groups.all(func(g: Anim.Group) -> bool: return g.part != null and g.part.motion == Anim.MOTION_BAKED)
+	check((hidden > 0 and state.copies.size() >= hidden) or (all_baked and not state.groups.is_empty()),
+		"the moving meshes drawn by their copies (or baked MultiMesh): %d hidden, %d copies, baked=%s" % [hidden, state.copies.size(), all_baked])
 	var t0 := state.time()
 	for i in 10:
 		await process_frame
@@ -1406,11 +1416,13 @@ func _turrets(pv: ModelPreview) -> void:
 		if part == null:
 			continue
 		var idle_layer := Turrets.new()
-		var idle: Transform3D = idle_layer.head_transform(0, part, Transform3D.IDENTITY, 0.0)
+		var idle: Transform3D = Transform3D.IDENTITY if part.bake.has("action_clip") else idle_layer.head_transform(0, part, Transform3D.IDENTITY, 0.0)
 		idle_layer.free()
 		var head: Node3D = null
 		for c in pv._holder.get_children():
-			if c is MeshInstance3D and (c as MeshInstance3D).mesh == part.mesh:
+			var mi := c as MeshInstance3D
+			var mmi := c as MultiMeshInstance3D
+			if (mi != null and mi.mesh == part.mesh) or (mmi != null and mmi.multimesh != null and mmi.multimesh.mesh == part.mesh):
 				head = c
 		check(head != null and head.transform.is_equal_approx(idle), "%s: at rest its head stands as an idle turret's" % name)
 		if sounds:
@@ -1428,6 +1440,7 @@ func _turrets(pv: ModelPreview) -> void:
 			"%s: the target in the picture (%s)" % [name, on_screen])
 		var times: Array = []
 		var effect := false
+		var flashed := false
 		var raised := false
 		var err0 := -1.0
 		var err := 1.0
@@ -1443,6 +1456,8 @@ func _turrets(pv: ModelPreview) -> void:
 			raised = raised or st.fold >= 1.0
 			while times.size() < st.fired:
 				times.append(drv._clock)
+			if st.light != null and st.light.visible:
+				flashed = true
 			match kind:
 				"laser", "tesla", "railgun":
 					effect = effect or (st.beam_kind == kind and st.beam_left > 0.0)
@@ -1461,7 +1476,7 @@ func _turrets(pv: ModelPreview) -> void:
 		var mean := (float(times[-1]) - float(times[0])) / (times.size() - 1) if times.size() > 1 else 100.0
 		check(times.size() >= 2 and spacing >= cooldown - 1.5 / 60.0 and mean <= cooldown * 1.6,
 			"%s: fires at its cooldown (%.2f s): %d shots, %.3f s apart at least, %.3f on average" % [name, cooldown, times.size(), spacing, mean])
-		check(effect and st.light != null, "%s: its shot drawn (%s) with its flash" % [name, kind])
+		check(effect and flashed, "%s: its shot drawn (%s) with its flash" % [name, kind])
 		var aim: Vector3 = drv._aim - pv._holder.global_position
 		aim.y = 0.0
 		var front: Vector3 = st.forward

@@ -1,0 +1,106 @@
+{
+  "engine": "v2",
+  "sample": "live",
+  "ticks": 240,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "name": "reroute_standing",
+  "description": "(v2-rebuild-frame) The owner's reroute video: a packed, standing yellow line (dead end, nothing drains it); a belt mid-line mined at t=40 and placed again at t=80, then a curve and four belts after it built at the dead end at t=120 (the line runs into them); the engine running 6 ticks ahead of the reads as the client's does (every update rewinds it, every capture a partial resync); drawn by the GPU path at half a tick past each tick",
+  "belts": [
+    {
+      "id": "a",
+      "from": [
+        0,
+        0
+      ],
+      "to": [
+        11,
+        0
+      ],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    },
+    {
+      "id": "b",
+      "from": [
+        12,
+        1
+      ],
+      "to": [
+        12,
+        4
+      ],
+      "dir": "S",
+      "tier": "yellow",
+      "fill": [
+        "empty",
+        "empty"
+      ]
+    }
+  ],
+  "curves": [
+    {
+      "id": "cv",
+      "at": [
+        12,
+        0
+      ],
+      "from_dir": "E",
+      "to_dir": "S",
+      "tier": "yellow",
+      "fill": [
+        "empty",
+        "empty"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "type": "mine",
+      "target": "a[5]",
+      "at": 40
+    },
+    {
+      "type": "build",
+      "target": "a[5]",
+      "at": 80,
+      "present": true
+    },
+    {
+      "type": "build",
+      "target": "cv",
+      "at": 120
+    },
+    {
+      "type": "build",
+      "target": "b",
+      "at": 120
+    }
+  ],
+  "switches": [
+    "--belt-lab-draw=gpu",
+    "--belt-lab-frac=0.5"
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "max_phantom_moves": 0,
+    "max_rewinds": 0,
+    "max_holes": 0,
+    "max_missing_item_ticks": 0,
+    "max_extra_item_ticks": 0,
+    "max_change_missing": 0,
+    "max_change_extra": 0,
+    "min_sim_exact_pct": 100.0,
+    "min_drawn_near_pct": 100.0,
+    "min_drawn_uid_exact_pct": 100.0
+  },
+  "engine_ahead": 6
+}

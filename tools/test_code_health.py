@@ -143,15 +143,15 @@ def godot_script(name, script):
     # Release & docs
     _write(root / "LICENSING.md", "GPL-3.0\n")
     _write(root / "CREDITS.md", "Credits\n")
-    gd_ver = "4.7" if healthy else "4.4"
-    gd_ext = "4.7" if healthy else "4.5"
+    gd_ver = "4.8" if healthy else "4.4"
+    gd_ext = "4.8" if healthy else "4.5"
     _write(root / "client" / "project.godot",
            f'[application]\nconfig/version="0.3.0"\nconfig/features=PackedStringArray("{gd_ver}", "Forward Plus")\n')
     _write(root / "client" / "native" / "belt_sim.gdextension", f'compatibility_minimum = "{gd_ext}"\n')
     _write(root / "client" / "export_presets.cfg",
            'application/version="0.3.0"\n' if healthy else 'application/version="0.2.1"\n')
     _write(root / ".github" / "workflows" / "tests.yml",
-           'GODOT_VERSION: "4.7.2"\nrun: scons\n' if healthy else 'GODOT_VERSION: "4.7.2"\n')
+           'GODOT_VERSION: "4.8"\nrun: scons\n' if healthy else 'GODOT_VERSION: "4.6"\n')
     _write(root / "docs" / "tracker" / "releases.json",
            '{"releases": [{"version": "0.3.0"}]}' if healthy else '{"releases": [{"version": "0.2.1"}]}')
     _write(root / "addons-src" / "cam" / "addon.json", '{"id": "cam", "api": 1.8}')
@@ -255,6 +255,16 @@ local d -- trailing comment with , comma
     check("live repo score in [0, 100] & reconciles",
           len(live["pillars"]) == 5 and 0.0 <= live["total"] <= 100.0 and abs(pillar_scores - live["total"]) <= 0.2,
           f"total={live['total']}, sum={pillar_scores}")
+
+    # 7. Non-scoring --rules and --formal-drift helpers
+    re_sum = code_health._collect_rule_enforcement(REPO)
+    fd_sum = code_health._collect_formal_drift(REPO)
+    check("rule_enforcement helper returns structured summary without changing score",
+          bool(re_sum.get("available")) and isinstance(re_sum.get("total_violations"), int),
+          str(re_sum))
+    check("formal_drift helper returns structured summary without changing score",
+          bool(fd_sum.get("available")) and fd_sum.get("drift_status") in ("IN_SYNC", "DRIFT_DETECTED"),
+          str(fd_sum))
 
     if failures:
         print(f"\n{len(failures)} check(s) failed")

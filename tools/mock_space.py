@@ -93,6 +93,7 @@ class Space:
             m["sec"] = [section([["iron-plate", "normal", 200, -1, "nauvis", -1],
                                  ["rocket-fuel", "normal", 50, 100, "nauvis", 20]])]
             m["prov"] = 0
+            m["reqc"] = 1
             m["interrupts"] = []
             m["waits"] = {}
         elif kind == "pad":
@@ -103,6 +104,7 @@ class Space:
             m["inv"] = {"input": {"processing-unit": 40, "low-density-structure": 40, "rocket-fuel": 40},
                         "rocket": {"space-platform-starter-pack": 1}}
             m["auto"] = 0
+            m["tr"] = 0
         elif kind == "collector":
             m["inv"] = {"output": {"metallic-asteroid-chunk": 3, "carbonic-asteroid-chunk": 1}}
             m["col"] = {"n": 3, "f": ["metallic-asteroid-chunk", "", ""]}
@@ -126,7 +128,7 @@ class Space:
                      "fuel": [["thruster-fuel", 1600, 2000], ["thruster-oxidizer", 1400, 2000]],
                      "sched": {"current": pf["sched"]["c"] if pf["sched"] else 0, "records": records, "group": "",
                                "interrupts": m["interrupts"]},
-                     "sec": m["sec"], "prov": m["prov"], "dest": self.destinations()})
+                     "sec": m["sec"], "prov": m["prov"], "reqc": m.get("reqc", 1), "dest": self.destinations()})
         return info
 
     def gui_fields(self, entity, m, kind):
@@ -145,7 +147,9 @@ class Space:
             out["col"] = m["col"]
         elif kind == "silo":
             out["rk"] = {"parts": m.get("parts", 0), "need": PARTS_NEEDED, "st": m.get("st", "building_rocket"),
-                         "auto": m["auto"], "to": self.launch_targets()}
+                         "auto": m["auto"], "tr": m.get("tr", 0),
+                         "sp": 1 if m.get("inv", {}).get("rocket", {}).get("space-platform-starter-pack", 0) > 0 else 0,
+                         "to": self.launch_targets()}
         elif kind == "crafter":
             out["ql"] = QUALITIES
             if m.get("q") and m["q"] != "normal":
@@ -186,13 +190,19 @@ class Space:
                         "con": [list(c) for c in CONNECTIONS]})
             return True
         if t == "plat_new":
+            silo_e, silo_m, silo_kind = (self.open_entity(msg) if msg.get("u") is not None else (None, None, None))
+            in_silo = silo_kind == "silo" and silo_m.get("inv", {}).get("rocket", {}).get("space-platform-starter-pack", 0) > 0
             inv = s.player["inventory"]
-            if inv.get("space-platform-starter-pack", 0) < 1:
+            if not in_silo and inv.get("space-platform-starter-pack", 0) < 1:
                 s.message("You need a space platform starter pack")
             else:
                 i = 2 + len(self.new_platforms)
                 self.new_platforms.append({"i": i, "n": f"Platform {i}"})
-                s.message(f"New platform Platform {i} over nauvis: launch its starter pack from a rocket silo")
+                if in_silo and silo_m.get("st") == "rocket_ready":
+                    self.launch(silo_e, silo_m, i)
+                    s.message(f"New platform Platform {i} over nauvis: launching starter pack")
+                else:
+                    s.message(f"New platform Platform {i} over nauvis: launch its starter pack from a rocket silo")
             return True
         if t not in ("set_section", "set_hub", "set_silo", "silo_launch", "set_pad", "set_collector",
                      "set_schedule", "train_go", "set_interrupts", "set_recipe"):
@@ -253,11 +263,15 @@ class Space:
         elif t == "set_hub":
             if msg.get("prov") in (0, 1):
                 m["prov"] = msg["prov"]
+            if msg.get("reqc") in (0, 1):
+                m["reqc"] = msg["reqc"]
             if msg.get("pa") in (0, 1):
                 s.platform["pa"] = msg["pa"]
         elif t == "set_silo":
             if msg.get("auto") in (0, 1):
                 m["auto"] = msg["auto"]
+            if msg.get("tr") in (0, 1):
+                m["tr"] = msg["tr"]
         elif t == "silo_launch":
             if m.get("st") != "rocket_ready":
                 s.message("The rocket isn't ready")

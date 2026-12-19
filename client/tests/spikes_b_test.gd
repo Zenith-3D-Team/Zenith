@@ -192,7 +192,8 @@ func _stream_joint() -> void:
 	# grant, so nothing here can hold them.
 	var src := FileAccess.get_file_as_string("res://scripts/net/bridge.gd")
 	var body := src.substr(src.find("func _drain() -> void:"))
-	var at_grant := body.find("FrameBudget.grant(&\"messages\"")
+	# (--budget-fast-drain rolls pre_grant upfront before accounting fast_usec; match the budgeted loop grant.)
+	var at_grant := body.find("limit = FrameBudget.grant(&\"messages\"")
 	for lane in ["_drain_fast(_me_waiting", "_drain_fast(_prio_waiting", "_drain_live()", "_drain_belts()"]:
 		var at := body.find(lane)
 		_check(at >= 0 and at_grant > 0 and at < at_grant, "%s runs before the budgeted messages' grant" % lane)

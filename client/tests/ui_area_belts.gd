@@ -8,6 +8,7 @@ extends "res://tests/ui_test_base.gd"
 ## its place there, and the bridge's next read of the lane (`sl`) agrees with what is drawn. On a moving and on a
 ## standing lane; belt_sim.gd and its C++ twin, records and BeltDrawNative alike. Off: the card, as before.
 func _belt_drop_sim() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const Arms := preload("res://scripts/world/inserter_arms.gd")
 	var was := [BeltItemsScript.Job.view_cull, BeltItemsScript.State.force_gd, BeltItemsScript.State.draw_native,
 		BeltItemsScript.drop_show_now, BeltItemsScript.drop_glide, BeltItemsScript.drop_sim, Arms.events, Arms.handoff]
@@ -135,6 +136,7 @@ func _belt_drop_sim() -> void:
 	BeltItemsScript.drop_sim = was[5]
 	Arms.events = was[6]
 	Arms.handoff = was[7]
+	_v1_belt_end(_v1_belts)
 
 
 ## The owner: "the pickup animation should be used in reverse when we Z an item down". With --zdrop-anim (on) a Z drop
@@ -143,6 +145,7 @@ func _belt_drop_sim() -> void:
 ## reaches the put's tick, where the game put it; the game's item is drawn from then there, so no step back. On a
 ## moving lane, belt_sim.gd and its C++ twin alike. Off (no flight): --belt-drop-sim's own item, as before.
 func _belt_zdrop_anim() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const Arms := preload("res://scripts/world/inserter_arms.gd")
 	const Flying := preload("res://scripts/ui/factorio/flying_items.gd")
 	var was := [BeltItemsScript.Job.view_cull, BeltItemsScript.State.force_gd, BeltItemsScript.drop_show_now,
@@ -228,6 +231,7 @@ func _belt_zdrop_anim() -> void:
 	Arms.events = was[4]
 	Arms.handoff = was[5]
 	BeltItemsScript.zdrop_land = was[6]
+	_v1_belt_end(_v1_belts)
 
 
 ## The owner: "when placing items with Z on a belt they don't immediately show up, and the check for them on place is
@@ -237,6 +241,7 @@ func _belt_zdrop_anim() -> void:
 ## tick; no put (refused) takes the stand-in off after DROP_LAND_WAIT_MSEC. Each drop is on screen from its first frame
 ## (the icon, then one item on the belt), never two items for one drop, no step back. belt_sim.gd and its C++ twin.
 func _belt_zdrop_show() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const Arms := preload("res://scripts/world/inserter_arms.gd")
 	const Flying := preload("res://scripts/ui/factorio/flying_items.gd")
 	var was := [BeltItemsScript.Job.view_cull, BeltItemsScript.State.force_gd, BeltItemsScript.drop_show_now,
@@ -366,9 +371,11 @@ func _belt_zdrop_show() -> void:
 	Arms.events = was[4]
 	Arms.handoff = was[5]
 	BeltItemsScript.zdrop_land = was[6]
+	_v1_belt_end(_v1_belts)
 
 
 func _belt_drop_show() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const Arms := preload("res://scripts/world/inserter_arms.gd")
 	var was_sim: bool = BeltItemsScript.drop_sim
 	BeltItemsScript.drop_sim = false  # (the card and glide: --belt-drop-sim=off)
@@ -575,6 +582,7 @@ func _belt_drop_show() -> void:
 	Arms.events = was_ev
 	Arms.handoff = was_ho
 	BeltItemsScript.drop_sim = was_sim
+	_v1_belt_end(_v1_belts)
 
 
 ## K9 (owner: "when an item is picked up off a belt the items behind it jump to the start of the belt instead
@@ -587,6 +595,7 @@ func _belt_drop_show() -> void:
 
 
 func _belt_take() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var sims := [true]
@@ -638,6 +647,7 @@ func _belt_take() -> void:
 	BeltItemsScript.Job.take_line = true
 	BeltItemsScript.Job.rescue_seen = true
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## E46 (batches of items jumping about one update's travel on long straight runs): a moving item's record runs on
@@ -650,6 +660,7 @@ func _belt_take() -> void:
 
 
 func _belt_early_stop() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var was_dn: bool = BeltItemsScript.State.draw_native
@@ -696,6 +707,7 @@ func _belt_early_stop() -> void:
 	BeltItemsScript.State.draw_native = was_dn
 	BeltItemsScript.Job.early_stop = true
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## The debug menu's Simulation tab (owner: "start belt fixes on and can be turned off in a new debug menu for
@@ -707,6 +719,7 @@ func _belt_early_stop() -> void:
 
 
 func _belt_line_end() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var sims := [true]
@@ -845,6 +858,7 @@ func _belt_line_end() -> void:
 	BeltItemsScript.Job.take_edge = true
 	BeltLatticeScript.settle = true
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## E46 (owner: "items on belts sometimes hold in place for like 10 seconds or groups of items"): an inserter no `ie`
@@ -855,15 +869,15 @@ func _belt_line_end() -> void:
 
 
 func _belt_step_creep() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var kept_native: bool = BeltItemsScript.State.lattice_native
-	# [force_gd, lattice_native]: each simulation with the GDScript lattice, and the C++ lattice (on the C++ simulation).
-	var twins := [[true, false]]
-	if ClassDB.class_exists("BeltSimNative"):
-		twins.append([false, false])
-		if ClassDB.class_exists("BeltLatticeNative"):
-			twins.append([false, true])
+	var kept_creep_step: bool = BeltLatticeScript.creep_step
+	# [force_gd, lattice_native]: each simulation with the canonical C++ lattice (BeltLattice GDScript twin retired).
+	var twins := [[true, true]]
+	if ClassDB.class_exists("BeltSimNative") and ClassDB.class_exists("BeltLatticeNative"):
+		twins.append([false, true])
 	for mode in ["step", "off"]:
 		for tw: Array in twins:
 			var force_gd: bool = tw[0]
@@ -976,8 +990,9 @@ func _belt_step_creep() -> void:
 			items.queue_free()
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.State.lattice_native = kept_native
-	BeltLatticeScript.creep_step = false
+	BeltLatticeScript.creep_step = kept_creep_step
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## The stuck gap (owner: "after pulling items off a full backed up belt these gaps appear and items move past but
@@ -988,10 +1003,11 @@ func _belt_step_creep() -> void:
 
 
 func _belt_lattice_mask_join() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var kept_native: bool = BeltItemsScript.State.lattice_native
-	var twins := [[true, false]]
+	var twins := [[true, true]]
 	if ClassDB.class_exists("BeltSimNative") and ClassDB.class_exists("BeltLatticeNative"):
 		twins.append([false, true])
 	for mode in ["own", "entry"]:
@@ -1038,6 +1054,7 @@ func _belt_lattice_mask_join() -> void:
 	BeltItemsScript.State.lattice_native = kept_native
 	BeltLatticeScript.mask_own = true
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## Performance upgrades (A5 dedicated worker thread, A6b tiled f3d_belt_mask, A7 native bs body decode):
@@ -1046,6 +1063,7 @@ func _belt_lattice_mask_join() -> void:
 
 
 func _belt_perf_upgrades() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	var was_cull: bool = BeltItemsScript.Job.view_cull
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var was_lat_nat: bool = BeltItemsScript.State.lattice_native
@@ -1194,6 +1212,7 @@ func _belt_perf_upgrades() -> void:
 	BeltLatticeScript.mask_tiled = was_tiled
 	BeltItemsScript.Job.native_decode = was_dec
 	BeltItemsScript.job_thread = was_thr
+	_v1_belt_end(_v1_belts)
 
 
 ## Track 2A Client CPU opts: ProtoDB bitmask + world.fast_add / batched ents joins parity,
@@ -1201,13 +1220,16 @@ func _belt_perf_upgrades() -> void:
 
 
 func _belt_lattice_open() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var kept_native: bool = BeltItemsScript.State.lattice_native
-	var twins := [[true, false]]
+	var kept_creep_step: bool = BeltLatticeScript.creep_step
+	BeltLatticeScript.creep_step = false
+	var twins := [[true, true]]
 	if ClassDB.class_exists("BeltSimNative") and ClassDB.class_exists("BeltLatticeNative"):
 		twins.append([false, true])
-	var seen := {}  # [open, twin] -> the exit cell's marks at each phase
+	var seen := {}  # [open, force_gd] -> the exit cell's marks at each phase
 	for open in [true, false]:
 		for tw: Array in twins:
 			BeltItemsScript.State.force_gd = tw[0]
@@ -1260,8 +1282,8 @@ func _belt_lattice_open() -> void:
 				marks.append([exit_cell, mid])
 
 				items.queue_free()
-			seen[[open, tw[1]]] = marks
-			var what := "%s, %s lattice" % ["open" if open else "--belt-draw-lattice-open=off", "C++" if tw[1] else "GDScript"]
+			seen[[open, tw[0]]] = marks
+			var what := "%s, %s lattice" % ["open" if open else "--belt-draw-lattice-open=off", "belt_sim.gd" if tw[0] else "BeltSimNative"]
 			var n_open := 0
 			var all_mid := true
 			var made := true
@@ -1277,12 +1299,14 @@ func _belt_lattice_open() -> void:
 					"the moving gap (%s): the exit cell before a lane drawn from the simulation is left unmarked at the phases the lattice is ahead at, kept at the others (%s)" % [what, marks])
 			else:
 				check(n_open == 0, "the moving gap (%s): as before, every exit cell marked (%s)" % [what, marks])
-	if seen.has([true, true]):
-		check(str(seen[[true, true]]) == str(seen[[true, false]]), "the moving gap: the C++ lattice opens the same cells as GDScript's (%s, %s)" % [seen[[true, true]], seen[[true, false]]])
+	if seen.has([true, true]) and seen.has([true, false]):
+		check(str(seen[[true, true]]) == str(seen[[true, false]]), "the moving gap: BeltSimNative opens the same cells as belt_sim.gd (%s, %s)" % [seen[[true, false]], seen[[true, true]]])
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.State.lattice_native = kept_native
+	BeltLatticeScript.creep_step = kept_creep_step
 	BeltLatticeScript.mask_open = true
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## The handover at an open lattice end (belts-handover-clean): with the exit's cell unmarked (--belt-draw-lattice-open)
@@ -1293,6 +1317,7 @@ func _belt_lattice_open() -> void:
 
 
 func _belt_lattice_handover() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var kept_native: bool = BeltItemsScript.State.lattice_native
@@ -1366,6 +1391,7 @@ func _belt_lattice_handover() -> void:
 	BeltItemsScript.State.lattice_native = kept_native
 	BeltLatticeScript.handover = true
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 
@@ -1377,9 +1403,12 @@ func _belt_lattice_handover() -> void:
 
 
 func _belt_lattice_tail() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var kept_native: bool = BeltItemsScript.State.lattice_native
+	var kept_creep_step: bool = BeltLatticeScript.creep_step
+	BeltLatticeScript.creep_step = false
 	var twins := [[true, false]]
 	if ClassDB.class_exists("BeltSimNative") and ClassDB.class_exists("BeltLatticeNative"):
 		twins.append([false, true])
@@ -1421,8 +1450,10 @@ func _belt_lattice_tail() -> void:
 			items.queue_free()
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.State.lattice_native = kept_native
+	BeltLatticeScript.creep_step = kept_creep_step
 	BeltLatticeScript.tail = true
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 ## K22 (owner: "breaking a belt with items shows the 3d items in the world for a while"): a belt Zenith takes away
 ## (`mnd`, `del`: main.gd's belt_removed) loses its lanes and the items drawn on them in the next job, the
@@ -1434,6 +1465,7 @@ func _belt_lattice_tail() -> void:
 
 
 func _belt_removed() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var sims := [true]
@@ -1523,6 +1555,7 @@ func _belt_removed() -> void:
 		BeltItemsScript.Job.replace_at = true
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## A loop whose last belt side-loads onto its own first (one on Aquilo crashed Zenith in the C++
@@ -1598,6 +1631,7 @@ func _belt_self_side() -> void:
 
 
 func _belt_sim() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	var items = BeltItemsScript.new()
 	add_child(items)
 	items._sync = true
@@ -1858,6 +1892,7 @@ func _belt_sim() -> void:
 		"bs: a bridge sending `bi` (older than `bs`) is reported once a connection (%d, %d after a reset) and draws nothing (%d items)" % [said_first, said[0], old.count()])
 	old.queue_free()
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## Unison (owner): a backed-up line moves as one block. When its front gets room every item of the run
@@ -1867,6 +1902,7 @@ func _belt_sim() -> void:
 
 
 func _belt_unison() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	var items = BeltItemsScript.new()
 	add_child(items)
 	items._sync = true
@@ -2023,6 +2059,7 @@ func _belt_unison() -> void:
 		"bs unison: a full closed loop of mixed items circulates as an unbroken ring (%d frames; gaps off by at most %.3f tile at %s; an item went %.2f tiles round)" % [ring_frames, ring_gap, ring_worst, went])
 	loop.queue_free()
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## K14 (owner: "items change their orientation as they move on the belts, looks really off"): a packed
@@ -2035,8 +2072,12 @@ func _belt_unison() -> void:
 
 
 func _belt_lattice_turns() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	var kept_native: bool = BeltItemsScript.State.lattice_native
-	var natives := [false]
+	var kept_creep_step: bool = BeltLatticeScript.creep_step
+	var was_yaw: float = ItemCardsScript.max_yaw
+	ItemCardsScript.max_yaw = ItemCardsScript.MAX_YAW
+	var natives := []
 	if ClassDB.class_exists("BeltLatticeNative") and ClassDB.class_exists("BeltSimNative"):
 		natives.append(true)
 	var drawn_by: Array = []  # each twin's ring: its items' turns (cosines, sorted)
@@ -2052,8 +2093,10 @@ func _belt_lattice_turns() -> void:
 		check(slots[0] >= 140 and slots[1] > 4,
 			"K14 %s lattice: with --belt-draw-lattice-turns=slot the same item takes a new turn as it slides (%d turns over %d frames)" % [twin, slots[1], slots[0]])
 		# (K19's --belt-draw-lattice-settle leaves a standing lattice where it is while its run moves on one
-		# gap: the start and stop of a one-gap move are K14's own with it off; with it on the lattice stands,
-		# and a run that moves on for longer than the settle time starts and stops with its turns kept.)
+		# gap without --belt-draw-lattice-creep=step: the start and stop of a one-gap move are K14's own with
+		# settle off; with it on the lattice stands, and a run that moves on for longer than the settle time
+		# starts and stops with its turns kept.)
+		BeltLatticeScript.creep_step = false
 		BeltLatticeScript.settle = false
 		var run: Array = _lattice_turns_run()
 		check(run[0] >= 40 and run[1] == 1 and run[2] > 0.2,
@@ -2070,9 +2113,12 @@ func _belt_lattice_turns() -> void:
 		for i in (drawn_by[0] as Array).size() if same else 0:
 			same = same and absf(float(drawn_by[0][i]) - float(drawn_by[1][i])) < 0.0001
 		check(same, "K14: the GDScript and C++ lattices turn the ring's items alike (%d and %d drawn)" % [(drawn_by[0] as Array).size(), (drawn_by[1] as Array).size()])
+	ItemCardsScript.max_yaw = was_yaw
 	BeltItemsScript.State.lattice_native = kept_native
 	BeltLatticeScript.item_turns = true
 	BeltLatticeScript.settle = true
+	BeltLatticeScript.creep_step = kept_creep_step
+	_v1_belt_end(_v1_belts)
 
 
 ## (_belt_lattice_turns) Follows the drawn lattice item nearest `at` for `frames` frames (a tick each): each
@@ -3027,14 +3073,17 @@ func _track3_gpu_opts() -> void:
 
 
 func _belt_turn_id() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var kept_native: bool = BeltItemsScript.State.lattice_native
-	var twins := [[true, false]]
+	var was_yaw: float = ItemCardsScript.max_yaw
+	ItemCardsScript.max_yaw = ItemCardsScript.MAX_YAW
+	var twins := [[true, true]]
 	if ClassDB.class_exists("BeltSimNative") and ClassDB.class_exists("BeltLatticeNative"):
 		twins.append([false, true])
 	for tw: Array in twins:
-		var twin := "C++" if tw[1] else "GDScript"
+		var twin := "GDScript" if tw[0] else "C++"
 		for on in [true, false]:
 			BeltItemsScript.State.force_gd = tw[0]
 			BeltItemsScript.State.lattice_native = tw[1]
@@ -3111,10 +3160,12 @@ func _belt_turn_id() -> void:
 				check(sim_n >= 2 and sim_in < sim_n,
 					"turn_id %s: with --belt-draw-turn-id=old the simulation's items turn by their unique ids, not as the lattice's slots (%d of %d alike)" % [twin, sim_in, sim_n])
 			items.queue_free()
+	ItemCardsScript.max_yaw = was_yaw
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.State.lattice_native = kept_native
 	BeltLatticeScript.turn_id = true
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts)
 
 
 ## Items' model variants on belts (owner: "it should automatically choose variants when named like this"): a pack's
@@ -3125,6 +3176,7 @@ func _belt_turn_id() -> void:
 
 
 func _belt_item_variants() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const ItemModels := preload("res://scripts/world/item_models.gd")
 	var step := ItemCardsScript.VARIANT_STEP
 	var coal := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path(ItemModels.DIR + "coal.glb"))
@@ -3259,6 +3311,7 @@ func _belt_item_variants() -> void:
 	BeltItemsScript.Job.view_cull = true
 	ModelPacksScript.configure("", [], [])
 	_remove_tree(dir)
+	_v1_belt_end(_v1_belts)
 
 
 ## The moving gap (owner: "they don't just move in unison"): a moving lattice has the map's phase, its line's items
@@ -3327,6 +3380,7 @@ func _far_belt_items_distance() -> void:
 ## the square takes its spot back (the simulation draws it again). GDScript and BeltDrawNative alike.
 ## Off (--far-handover=old): it goes after KEEP_UPDATES jobs, a bare belt until the far round reaches it.
 func _far_handover() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const FarLanes := preload("res://tests/fake_far_lanes.gd")
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
@@ -3401,6 +3455,7 @@ func _far_handover() -> void:
 	BeltItemsScript.Job.far_hold = was_hold
 	BeltItemsScript.State.draw_native = was_native
 	BeltItemsScript.State.force_gd = was_gd
+	_v1_belt_end(_v1_belts)
 
 
 ## far-static (owner: far icons are static pictures, "shouldn't be updated, or very rarely"). A lane that leaves the
@@ -3409,6 +3464,7 @@ func _far_handover() -> void:
 ## with those lanes over it, drops a removed belt's, asks again (`bfr`) for a lane it couldn't hand over, and keeps
 ## each chunk's icons on disk by its change count (dropped when the count differs). --far-static=off: none of it.
 func _far_static() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const FarLanes := preload("res://tests/fake_far_lanes.gd")
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
@@ -3528,6 +3584,7 @@ func _far_static() -> void:
 		b.free()
 	cv.free()
 	w.free()
+	_v1_belt_end(_v1_belts)
 
 
 ## --far-snap-fast: take_snapshots finds a lane's record among its chunk's loaded neighbours found once a call and
@@ -3603,6 +3660,7 @@ func _far_snap_fast() -> void:
 ## job's view, the lattice's lanes, the items' shader rectangle and the far icons' hand-over at the draw
 ## window, while every lane of the larger square is still simulated. GDScript and BeltDrawNative alike.
 func _belt_fullsim() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const FarLanes := preload("res://tests/fake_far_lanes.gd")
 	var was_fs: bool = BeltLanesScript.fullsim
 	var was_draw: int = BeltLanesScript.fullsim_draw
@@ -3728,6 +3786,7 @@ func _belt_fullsim() -> void:
 	BeltItemsScript.State.force_gd = was_gd
 	BeltLanesScript.fullsim = was_fs
 	BeltLanesScript.fullsim_draw = was_draw
+	_v1_belt_end(_v1_belts)
 
 
 ## --belt-fullsim (W4): the client's cap governor. The simulation over --belt-fullsim-ms a tick (or the lanes +
@@ -3797,6 +3856,7 @@ func _belt_fullsim_governor() -> void:
 ## A6: an item on a lane the bridge drops (`dl`) inside the loaded square goes at once: no far icon ever covers the spot,
 ## so standing it for them (up to KEEP_UPDATES jobs) left an item on bare ground. Off (--belt-sim-drop-square=off): it stands.
 func _belt_drop_square() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const FarLanes := preload("res://tests/fake_far_lanes.gd")
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
@@ -3845,11 +3905,13 @@ func _belt_drop_square() -> void:
 	BeltItemsScript.Job.drop_square = was_on
 	BeltItemsScript.State.draw_native = was_native
 	BeltItemsScript.State.force_gd = was_gd
+	_v1_belt_end(_v1_belts)
 
 
 ## A7: an item hidden from a tick (`hide_at`: a take guessed from a peek, or a hand that missed) shows again when a
 ## change places it after that tick (a read lists it where it can still be); off (--belt-sim-hide-clear=off) it stays hidden.
 func _belt_hide_clear() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var was_native: bool = BeltItemsScript.State.draw_native
@@ -3888,6 +3950,7 @@ func _belt_hide_clear() -> void:
 	BeltItemsScript.Job.hide_clear = was_on
 	BeltItemsScript.State.draw_native = was_native
 	BeltItemsScript.State.force_gd = was_gd
+	_v1_belt_end(_v1_belts)
 
 
 ## The owner: "Still some issues with dropping items not aligning with the game. Once they go around a few times it
@@ -3900,6 +3963,7 @@ func _belt_hide_clear() -> void:
 ## put (`ie` kind 6, no inserter) holds them as the game does; positions below are the real game's rule, tick by tick,
 ## on a moving lane, in belt_sim.gd and BeltSimNative. Off: as before (the test's own check that it fails then).
 func _belt_drop_hold() -> void:
+	var _v1_belts: Array = _v1_belt_begin()
 	const Arms := preload("res://scripts/world/inserter_arms.gd")
 	const Sim := preload("res://scripts/world/belt_sim.gd")
 	var was := [BeltItemsScript.Job.view_cull, BeltItemsScript.State.force_gd, BeltItemsScript.State.draw_native, Arms.events,
@@ -3968,3 +4032,127 @@ func _belt_drop_hold() -> void:
 	Arms.events = was[3]
 	Arms.handoff = was[4]
 	Sim.drop_hold = was[5]
+	_v1_belt_end(_v1_belts)
+
+
+## Phase 3 (`--belt-radius=view|manual`): ViewPriority.belt_radius* helpers, BeltLanes stepping/reset,
+## ignoring saved belt_distance = 0 in view mode, and UPS governor _player('far'/'near') without false cuts.
+func _view_belt_radius() -> void:
+	var prev_mode: String = BeltLanesScript.belt_radius_mode
+	var prev_bd: Variant = Settings.get_value("graphics", "belt_distance")
+	var prev_er: Variant = Settings.get_value("graphics", "entity_radius")
+	var prev_vr: Variant = Settings.get_value("graphics", "view_radius")
+	var prev_ups: Variant = Settings.get_value("graphics", "hold_ups")
+
+	check(Switches.is_known("--belt-radius") and Switches.is_known("--belt-radius=view") and Switches.is_known("--belt-radius=manual"),
+		"view belt radius: --belt-radius switch is registered")
+
+	check(ViewPriority.belt_radius_for_rect(Vector2.ZERO, Rect2(), 320) == -1
+		and ViewPriority.belt_radius(null, Vector2.ZERO, 320) == -1,
+		"view belt radius: empty rect or null camera returns -1")
+	check(ViewPriority.belt_radius_for_rect(Vector2.ZERO, Rect2(-5, -5, 10, 10), 320) == ViewPriority.BELT_VIEW_MIN,
+		"view belt radius: small rect clamps to BELT_VIEW_MIN (%d)" % ViewPriority.BELT_VIEW_MIN)
+	check(ViewPriority.belt_radius_for_rect(Vector2(100, 100), Rect2(70, 60, 50, 50), 320) == 64,
+		"view belt radius: corner dist 40 + margin 12 = 52 rounds up by step 16 to 64")
+	check(ViewPriority.belt_radius_for_rect(Vector2.ZERO, Rect2(-500, -500, 1000, 1000), 320) == 320
+		and ViewPriority.belt_radius_for_rect(Vector2.ZERO, Rect2(-500, -500, 1000, 1000), 128) == 128,
+		"view belt radius: huge rect clamps to max_r")
+
+	# Hysteresis: immediate first snap, immediate grow, 1.5 s shrink hold, keep current when want < 0.
+	var st: Array = ViewPriority.belt_radius_settle(-1, 64, 0.0, 0.016)
+	check(int(st[0]) == 64 and is_zero_approx(float(st[1])), "view belt radius settle: first valid snaps immediately")
+	st = ViewPriority.belt_radius_settle(64, 96, 0.5, 0.25)
+	check(int(st[0]) == 96 and is_zero_approx(float(st[1])), "view belt radius settle: larger grows immediately and resets hold")
+	var cur := 96
+	var low := 0.0
+	var dips := []
+	for want in [64, 64, 96, 64, 64, 64]:
+		st = ViewPriority.belt_radius_settle(cur, want, low, 0.25)
+		cur = int(st[0])
+		low = float(st[1])
+		dips.append(cur)
+	check(dips == [96, 96, 96, 96, 96, 96], "view belt radius settle: brief dips under 1.5 s hold current (%s)" % [dips])
+	var shrinks := []
+	cur = 96
+	low = 0.0
+	for i in 6:
+		st = ViewPriority.belt_radius_settle(cur, 48, low, 0.25)
+		cur = int(st[0])
+		low = float(st[1])
+		shrinks.append(cur)
+	check(shrinks == [96, 96, 96, 96, 96, 48] and is_zero_approx(low),
+		"view belt radius settle: shrinks after 1.5 s hold (%s)" % [shrinks])
+	st = ViewPriority.belt_radius_settle(80, -1, 0.75, 0.25)
+	check(int(st[0]) == 80 and is_zero_approx(float(st[1])), "view belt radius settle: invalid want keeps current and clears hold")
+
+	# Real Camera3D in SubViewport: close vs zoomed out vs first_person cap (128).
+	var vp := SubViewport.new()
+	vp.size = Vector2i(1280, 720)
+	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	add_child(vp)
+	var cam := Camera3D.new()
+	cam.fov = 60.0
+	vp.add_child(cam)
+	cam.position = Vector3(0.0, 120.0, 120.0)
+	cam.look_at(Vector3.ZERO, Vector3.UP)
+	var r_far: int = ViewPriority.belt_radius(cam, Vector2.ZERO, 320, false)
+	var r_fp: int = ViewPriority.belt_radius(cam, Vector2.ZERO, 320, true)
+	cam.position = Vector3(0.0, 12.0, 12.0)
+	cam.look_at(Vector3.ZERO, Vector3.UP)
+	var r_near: int = ViewPriority.belt_radius(cam, Vector2.ZERO, 320, false)
+	check(r_far > 128 and r_fp == ViewPriority.BELT_VIEW_FIRST_PERSON_MAX and r_near < r_far and r_near >= ViewPriority.BELT_VIEW_MIN,
+		"view belt radius camera: zoomed out (%d) > first person cap (%d), zoomed in (%d) smaller" % [r_far, r_fp, r_near])
+
+	# BeltLanes stepping, map pause, reset(), and manual fallback.
+	BeltLanesScript.belt_radius_mode = "view"
+	var lanes := BeltLanesScript.new()
+	add_child(lanes)
+	check(BeltLanesScript.is_view_radius() and lanes.base_belt_distance(0) == 48,
+		"view belt radius: defaults to view mode and ignores saved belt_distance=0 (%d)" % lanes.base_belt_distance(0))
+	check(not lanes.step_view_radius(0.016, null, Vector2.ZERO, 10, false, false) and lanes.view_target == -1,
+		"view belt radius: null camera leaves view_target -1")
+	check(lanes.step_view_radius(0.016, cam, Vector2.ZERO, 10, false, false) and lanes.view_target == r_near,
+		"view belt radius: immediate step on first valid camera (%d == %d)" % [lanes.view_target, r_near])
+	cam.position = Vector3(0.0, 120.0, 120.0)
+	cam.look_at(Vector3.ZERO, Vector3.UP)
+	check(not lanes.step_view_radius(0.05, cam, Vector2.ZERO, 10, false, false) and lanes.view_target == r_near,
+		"view belt radius: respects 0.25 s interval after initial snap")
+	check(not lanes.step_view_radius(0.30, cam, Vector2.ZERO, 10, false, true) and lanes.view_target == r_near,
+		"view belt radius: skipped while 2D/space map is open")
+	check(lanes.step_view_radius(0.25, cam, Vector2.ZERO, 10, false, false) and lanes.view_target == r_far,
+		"view belt radius: grows immediately on next 0.25 s tick when map closes (%d)" % lanes.view_target)
+	check(lanes.base_belt_distance(0) == r_far, "view belt radius: base_belt_distance returns view_target")
+	lanes.reset()
+	check(lanes.view_target == -1 and is_zero_approx(lanes._view_timer) and is_zero_approx(lanes._view_low_for),
+		"view belt radius: reset() clears view_target, _view_timer, and _view_low_for")
+
+	# UPS governor reads lanes.base_belt_distance() in view mode so zoomed-in radius doesn't log false cuts.
+	Settings.set_value("graphics", "belt_distance", 160, false)
+	Settings.set_value("graphics", "entity_radius", 160, false)
+	Settings.set_value("graphics", "view_radius", 10, false)
+	Settings.set_value("graphics", "hold_ups", true, false)
+	lanes.view_target = 48
+	var gov := UpsGovernor.new()
+	add_child(gov)
+	gov.set_process(false)
+	gov.lanes = lanes
+	check(gov._player("far") == 48.0 and gov._player("near") == 48.0,
+		"view belt radius: UPS governor _player('far'/'near') uses view target 48, not saved 160 (%s/%s)" % [gov._player("far"), gov._player("near")])
+	while gov._next_down() >= 0 and str(gov.steps[gov._next_down()][0]) != "view":
+		gov._step(1)
+	check(not gov.status().contains("moving belt distance"),
+		"view belt radius: UPS governor logs no false moving-belt cut while view target is 48 (%s)" % gov.status())
+	gov.queue_free()
+
+	BeltLanesScript.belt_radius_mode = "manual"
+	check(not BeltLanesScript.is_view_radius() and lanes.base_belt_distance(96) == 96 and lanes.base_belt_distance(0) == 0,
+		"view belt radius: --belt-radius=manual restores fallback_setting")
+
+	lanes.queue_free()
+	vp.queue_free()
+	BeltLanesScript.belt_radius_mode = prev_mode
+	PerfLog.clear()
+	Settings.set_value("graphics", "belt_distance", prev_bd, false)
+	Settings.set_value("graphics", "entity_radius", prev_er, false)
+	Settings.set_value("graphics", "view_radius", prev_vr, false)
+	Settings.set_value("graphics", "hold_ups", prev_ups, false)

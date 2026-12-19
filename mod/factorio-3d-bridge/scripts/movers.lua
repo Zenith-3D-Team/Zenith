@@ -9,10 +9,16 @@ local rate = require("scripts.rate")
 local budget = require("scripts.budget")
 local profile = require("scripts.profile")
 local perf = require("scripts.perf")
+local obs_cache = require("scripts.obs_cache")
 local robots = require("scripts.robots")
 local tracker = require("scripts.tracker")
 
 local M = {}
+
+local function obs034()
+  local f = perf.F
+  return f ~= nil and f.opt_034_master == true and f.obs_cache_034 == true
+end
 
 local MOVERS_PER_MESSAGE = 200
 local STATE_INTERVAL = 30
@@ -75,7 +81,7 @@ local SCAN_PRICE = 0.02  -- units per entity found, beside SCAN_BASE for the are
 local SCAN_BASE = 380  -- ~7.8 ms a search on the owner's save, most of it the area
 -- Module-local counters for tests/probes (never in storage).
 M.counts = { mv_scans = 0, st_refreshes = 0, splitter_checks = 0, splitter_bs_skips = 0, splitter_throttled = 0,
-  gate_reads = 0, gate_scans = 0, st_scans = 0, live_reuses = 0 }
+  gate_reads = 0, gate_scans = 0, st_scans = 0, live_reuses = 0, lamp_sig_skips = 0 }
 -- The list found, per client (its state table, weak: a state loaded from a save is a new table and
 -- searches again): with two clients one list for both gave each the other's movers, or searched
 -- again every tick.
@@ -211,12 +217,15 @@ local function movers_in_focus(surface, s)
   -- (every: the ticks between searches, SCAN_TICKS, doubled while searches find the same movers,
   -- up to the f3d-mover-rescan setting: rescan_every.)
   local every = m and m.every or SCAN_TICKS
+  local bp = perf.on("call_pace") and budget.pressure() or 0
+  local pfac = bp > 0 and math.max(factor, 1 + bp) or factor
   if m and m.si == surface.index and m.r == f.r and m.rb == sim_on then
     local moved = math.max(math.abs(f.x - m.x), math.abs(f.y - m.y))
     local age = t - m.tick
     local move_due
     if perf.on("mover_move_scan") then
-      move_due = moved >= SCAN_MOVE_WIDE and age >= SCAN_MOVE_COOLDOWN
+      local move_cd = perf.on("call_pace") and (SCAN_MOVE_COOLDOWN * pfac) or SCAN_MOVE_COOLDOWN
+      move_due = moved >= SCAN_MOVE_WIDE and age >= move_cd
     else
       move_due = moved >= SCAN_MOVE
     end
@@ -252,7 +261,12 @@ local function movers_in_focus(surface, s)
   end
   -- near_rate: when the full square scan is backed off past SCAN_TICKS (or stretched by rate),
   -- keep the near box around the focus fresh every SCAN_TICKS and register new near unitless movers deterministically.
-  if not want and perf.on("near_rate") and t - (s.mv_near_tick or -999) >= SCAN_TICKS then
+  local pace = perf.on("call_pace")
+  local yield_near = perf.on("near_rate_yield") and rate.level() >= (pace and 2 or 3)
+  local near_every = pace and (SCAN_TICKS * pfac) or SCAN_TICKS
+  if not want and perf.on("near_rate") and not (pace and (yield_near or bp >= 2))
+      and not (pace and (rate.level() >= 1 or bp >= 1) and budget.left() <= 0)
+      and t - (s.mv_near_tick or -999) >= near_every then
     s.mv_near_tick = t
     local nr = math.min(NEAR_MOVER_RADIUS, f.r)
     local near_found = surface.find_entities_filtered({
@@ -268,7 +282,7 @@ local function movers_in_focus(surface, s)
     local seen = {}
     local merged = {}
     for _, e in pairs(scan.list) do
-      if e.valid then
+      if obs_cache.valid(e) then
         local uid = e.unit_number or scan.ids[e]
         if not uid then
           local nid = nids[e]
@@ -294,7 +308,7 @@ local function movers_in_focus(surface, s)
       end
     end
     for _, e in pairs(near_found) do
-      if e.valid then
+      if obs_cache.valid(e) then
         local nid = nids[e]
         local uid = e.unit_number or nid or scan.ids[e] or e
         if not seen[uid] then
@@ -314,7 +328,7 @@ local function movers_in_focus(surface, s)
   if perf.on("gc_lean") then
     local n = 0
     for _, e in pairs(scan.list) do
-      if e.valid then
+      if obs_cache.valid(e) then
         n = n + 1
         mv_live[n] = e
       end
@@ -325,7 +339,7 @@ local function movers_in_focus(surface, s)
   end
   local list = {}
   for _, e in pairs(scan.list) do
-    if e.valid then
+    if obs_cache.valid(e) then
       list[#list + 1] = e
     end
   end
@@ -353,9 +367,9 @@ map.robots_in = function(surface, own, x0, y0, x1, y1)
   end
   local out = {}
   for _, e in pairs(scan.list) do
-    if e.valid and ROBOT[e.type] then
-      local p = e.position
-      if p.x >= x0 and p.x < x1 and p.y >= y0 and p.y < y1 and e.force.name == own then
+    if obs_cache.valid(e) and ROBOT[e.type] then
+      local px, py = obs_cache.pos_xy(e, e.unit_number)
+      if px >= x0 and px < x1 and py >= y0 and py < y1 and e.force.name == own then
         out[#out + 1] = e
       end
     end
@@ -385,7 +399,7 @@ function M.found(kind, surface)
       end
       local n = 0
       for _, e in pairs(list) do
-        if e.valid then
+        if obs_cache.valid(e) then
           n = n + 1
           live[n] = e
         end
@@ -395,7 +409,7 @@ function M.found(kind, surface)
     else
       local live = {}
       for _, e in pairs(list) do
-        if e.valid then
+        if obs_cache.valid(e) then
           live[#live + 1] = e
         end
       end
@@ -417,6 +431,12 @@ end
 
 -- A new client or world: search again before the next send.
 function M.reset()
+  if obs034() then
+    local c = storage.f3d and storage.f3d.client
+    obs_cache.reset_client(c and c.port or nil)
+  else
+    obs_cache.reset()
+  end
   if storage.f3d then
     scans[storage.f3d] = nil
     storage.f3d.st_scan = nil
@@ -424,6 +444,7 @@ function M.reset()
     storage.f3d.mv_near_tick = nil
     storage.f3d.gate_scan = nil
     storage.f3d.gate_dirty = nil
+    storage.f3d.lamp_sig_t = nil
   end
 end
 
@@ -483,8 +504,60 @@ local function flat_text(flat, first, last)
   return table.concat(out, ",")
 end
 
+-- Q28 (pip_movers): the movers in the client's second small view (focus `pa`, the locomotive window's
+-- camera), past the focus square: the found list with them added (a new table; the scan's own list is
+-- kept), those with a unit number only (no registration: nothing of game state written). Searched again
+-- every PIP_SCAN_TICKS or when the area or surface changes; each send reads their positions live. The
+-- list is module-local and only decides what is sent (no budget commit from it: a peer loaded since
+-- searches on another tick).
+local PIP_SCAN_TICKS = 10
+local pip_scans = setmetatable({}, { __mode = "k" })
+M.counts.pip_scans = 0
+
+local function with_pip_movers(surface, s, found)
+  local pa = s.focus and s.focus.pa
+  if not (pa and perf.on("pip_movers")) then
+    pip_scans[s] = nil
+    return found
+  end
+  local t = game.tick
+  local c = pip_scans[s]
+  if not c or t - c.tick >= PIP_SCAN_TICKS or t < c.tick or c.si ~= surface.index or c.r ~= pa.r
+      or math.abs(c.x - pa.x) >= 8 or math.abs(c.y - pa.y) >= 8 then
+    c = { tick = t, si = surface.index, x = pa.x, y = pa.y, r = pa.r,
+      list = surface.find_entities_filtered({ area = { { pa.x - pa.r, pa.y - pa.r }, { pa.x + pa.r, pa.y + pa.r } },
+        type = mover_search_types() }) }
+    pip_scans[s] = c
+    M.counts.pip_scans = M.counts.pip_scans + 1
+  end
+  if #c.list == 0 then
+    return found
+  end
+  local seen = {}
+  for _, e in pairs(found) do
+    if obs_cache.valid(e) and e.unit_number then
+      seen[e.unit_number] = true
+    end
+  end
+  local out
+  for _, e in pairs(c.list) do
+    local u = obs_cache.valid(e) and e.unit_number
+    if u and not seen[u] then
+      if not out then
+        out = {}
+        for _, f in pairs(found) do
+          out[#out + 1] = f
+        end
+      end
+      seen[u] = true
+      out[#out + 1] = e
+    end
+  end
+  return out or found
+end
+
 local function send_movers(surface, s, every)
-  local found = map.view_only(movers_in_focus(surface, s))
+  local found = map.view_only(with_pip_movers(surface, s, movers_in_focus(surface, s)))
   local tp = profile.start()
   local sc = scans[s]
   local ids = sc and sc.ids or {}
@@ -512,8 +585,8 @@ local function send_movers(surface, s, every)
         eid = { registry.entity_id(e.name), oriented[e.type] or false }
         info[e] = eid
       end
-      local p = e.position
-      local x, y = fixed(p.x), fixed(p.y)
+      local mx, my = obs_cache.pos_xy(e, unit)
+      local x, y = fixed(mx), fixed(my)
       if bin then
         local at = n * MV_STRIDE
         flat[at + 1], flat[at + 2], flat[at + 3], flat[at + 4] = unit, eid[1], x, y
@@ -657,14 +730,14 @@ local function status_on(status, low_ok)
   return status == es.working or (low_ok and status == es.low_power) or false
 end
 
-local function silo_phase(e)
+local function silo_phase(e, unit)
   if not silo_phase_of then
     silo_phase_of = {}
     for name, value in pairs(defines.rocket_silo_status) do
       silo_phase_of[value] = SILO_PHASES[name]
     end
   end
-  return silo_phase_of[e.rocket_silo_status] or (status_on(e.status, perf.on("st_low_power")) and 1 or 0)
+  return silo_phase_of[e.rocket_silo_status] or (status_on(obs_cache.status(e, unit), perf.on("st_low_power")) and 1 or 0)
 end
 
 -- K20: whether a lamp is set to Always on (LuaEntity.always_on, the checkbox in its window), lit by day
@@ -678,8 +751,8 @@ end
 -- seen in 2.1.24). One set to Always on should read working by day too; should 2.1 still call it
 -- turned_off_during_daytime, its setting is read and it counts as lit (no power, or a circuit
 -- switching it off, still reads otherwise and stays 0).
-local function lamp_state(e)
-  local status = e.status
+local function lamp_state(e, unit)
+  local status = obs_cache.status(e, unit)
   if status_on(status, perf.on("st_low_power")) then
     return 1
   end
@@ -693,8 +766,8 @@ local STATE_OF = {
   lamp = lamp_state,
   ["rail-signal"] = signal_colour,
   ["rail-chain-signal"] = signal_colour,
-  accumulator = function(e)
-    local status = e.status
+  accumulator = function(e, unit)
+    local status = obs_cache.status(e, unit)
     if status == defines.entity_status.charging then
       return 1
     elseif status == defines.entity_status.discharging then
@@ -861,7 +934,7 @@ local function prepare_splitters(s, found_lists, sig, bs_sig)
   local tn = 0
   for _, found in ipairs(found_lists) do
     for _, e in pairs(found) do
-      if e.valid then
+      if obs_cache.valid(e) then
         local unit = e.unit_number
         if unit and SPLITTER_TYPES[e.type] and spl_pre[unit] == nil then
           local v = bs_splitter_moving(bs, unit, sig, bs_sig)
@@ -939,14 +1012,26 @@ local LAMP_WEIGHT = 4
 -- one shows nothing): an unlit one is forgotten, as its `st` 0 makes the client do. `ao` lets the client
 -- light the lamp by day: it lights the others only when it is dark, so a lamp whose state it no longer
 -- hears (out of the focus square) doesn't stay lit into the day.
+local function prune_absent(t, seen)
+  if not t then
+    return
+  end
+  for unit in pairs(t) do
+    if seen[unit] == nil then
+      t[unit] = nil
+    end
+  end
+end
+
 local function lamp_change(e, unit, on, state_sent, s, lc, ao)
   local lcol, lao = s.lamp_col, s.lamp_ao
   if on ~= 1 then
     lcol[unit], lao[unit] = nil, nil
     return 0
   end
-  local ok, col = pcall(lamp_color, e)
-  col = ok and col or -1
+  local ok, c = pcall(lamp_color, e)
+  local col = ok and c or -1
+  local w = LAMP_WEIGHT - 1
   if state_sent then
     if col ~= -1 then
       lc[#lc + 1] = unit
@@ -963,7 +1048,7 @@ local function lamp_change(e, unit, on, state_sent, s, lc, ao)
     ao[#ao + 1] = always and 1 or 0
   end
   lao[unit] = always or nil
-  return LAMP_WEIGHT - 1
+  return w
 end
 
 local function send_state_changes(changes, lc, ao, priority)
@@ -994,7 +1079,7 @@ local function cached_animated_lists(surface, s, key, boxes, types, rescan_ticks
   s.st_scan = s.st_scan or {}
   local f = s.focus
   local meta = s.st_scan[key]
-  local yield_near = perf.on("near_rate_yield") and rate.level() >= 3
+  local yield_near = perf.on("near_rate_yield") and rate.level() >= (perf.on("call_pace") and 2 or 3)
   local factor = (key == 0 and perf.on("near_rate") and not yield_near) and 1 or rate.factor("mv")
   local limit = rescan_ticks * factor
   if meta and not meta.dirty and meta.lists and meta.si == surface.index and meta.r == f.r
@@ -1049,6 +1134,7 @@ local function send_states(surface, s, strip)
   local sig = s.st_sig or {}
   s.bs_split_sig = s.bs_split_sig or {}
   local bs_sig = s.bs_split_sig
+  s.lamp_sig_t = nil
   s.lamp_col, s.lamp_ao = s.lamp_col or {}, s.lamp_ao or {}
   local lcol, lao = s.lamp_col, s.lamp_ao
   local spl_pre, spl_pick
@@ -1058,7 +1144,7 @@ local function send_states(surface, s, strip)
   for _, e in pairs(found) do
     -- (N3) An invalid one in the cached list is skipped, not a reason to rescan: storage's dirty
     -- flag is the tracker's alone.
-    local unit = e.valid and e.unit_number
+    local unit = obs_cache.valid(e) and e.unit_number
     if unit then
       local state_of = STATE_OF[e.type]
       local on
@@ -1067,10 +1153,10 @@ local function send_states(surface, s, strip)
         on, w = eval_splitter(e, unit, sig, sig_was, spl_pre, spl_pick, s.working[unit], throttle_on)
         read = read + w
       elseif state_of then
-        local ok, v = pcall(state_of, e)
+        local ok, v = pcall(state_of, e, unit)
         on = ok and v or 0
       else
-        on = status_on(e.status, low_ok) and 1 or 0
+        on = status_on(obs_cache.status(e, unit), low_ok) and 1 or 0
       end
       -- (A machine on a strip's edge is found by both strips: once is enough.)
       if seen[unit] == nil or seen[unit] ~= on then
@@ -1099,13 +1185,10 @@ local function send_states(surface, s, strip)
     s.st_seen, s.st_sig, s.st_read = nil, nil, nil
     -- (A lamp the round no longer found: its state goes again when it comes back, its colour and
     -- Always on with it.)
-    for _, t in pairs({ lcol, lao, bs_sig, s.st_spl_tick or {} }) do
-      for unit in pairs(t) do
-        if seen[unit] == nil then
-          t[unit] = nil
-        end
-      end
-    end
+    prune_absent(lcol, seen)
+    prune_absent(lao, seen)
+    prune_absent(bs_sig, seen)
+    prune_absent(s.st_spl_tick, seen)
     rate.read("st", read)
   end
   send_state_changes(changes, lc, ao)
@@ -1155,6 +1238,21 @@ local function region_areas(s, region)
 end
 
 -- One area's look: states that changed since sent, merged into s.working. Returns the entities read.
+local function record_state_change(unit, on, sent, slice_on, rmod, rphase, changes)
+  local was = sent[unit]
+  local force_refresh = slice_on and (unit % rmod == rphase)
+  if was ~= on or force_refresh then
+    if force_refresh and was == on then
+      M.counts.st_refreshes = M.counts.st_refreshes + 1
+    end
+    changes[#changes + 1] = unit
+    changes[#changes + 1] = on
+    sent[unit] = on
+    return true
+  end
+  return false
+end
+
 local function state_region(surface, s, region)
   local low_ok = perf.on("st_low_power")
   local types = registry.animated_types()
@@ -1164,10 +1262,12 @@ local function state_region(surface, s, region)
   s.bs_split_sig = s.bs_split_sig or {}
   local bs_sig = s.bs_split_sig
   s.st_at, s.st_in = s.st_at or {}, s.st_in or {}
+  s.lamp_sig_t = nil
   s.lamp_col, s.lamp_ao = s.lamp_col or {}, s.lamp_ao or {}
   local at, lcol, lao = s.st_at, s.lamp_col, s.lamp_ao
   local slice_on = perf.on("st_working_slice")
   local throttle_on = perf.on("splitter_throttle")
+  local single_pass = throttle_on and perf.on("single_pass_states")
   local rphase, rmod
   if slice_on then
     s.st_refresh = s.st_refresh or {}
@@ -1180,48 +1280,76 @@ local function state_region(surface, s, region)
   local boxes = region_areas(s, region)
   local rescan_t = region == 0 and ST_RESCAN_NEAR or ST_RESCAN_FAR
   local found_lists, read, rc = cached_animated_lists(surface, s, region, boxes, types, rescan_t)
-  local spl_pre, spl_pick
+  local spl_pre, spl_pick, spl_todo, tn
   if throttle_on then
-    spl_pre, spl_pick = prepare_splitters(s, found_lists, sig, bs_sig)
+    if single_pass then
+      s.st_spl_tick = s.st_spl_tick or {}
+      spl_todo = perf.on("gc_lean") and clear_map(spl_todo_buf) or {}
+      tn = 0
+    else
+      spl_pre, spl_pick = prepare_splitters(s, found_lists, sig, bs_sig)
+    end
   end
+  local spl_tick = s.st_spl_tick
+  local bs = s.bs
   for _, found in ipairs(found_lists) do
     for _, e in pairs(found) do
       -- (N3) Skipped only: rc.dirty comes from the tracker (storage), not from the list.
-      local valid = e.valid
+      local valid = obs_cache.valid(e)
       local unit = valid and e.unit_number
       -- (One on the edge of two boxes is found by both: once is enough.)
       if unit and not mine[unit] then
         mine[unit] = true
         at[unit] = region
-        local state_of = STATE_OF[e.type]
-        local on
-        if SPLITTER_TYPES[e.type] then
-          local w
-          on, w = eval_splitter(e, unit, sig, nil, spl_pre, spl_pick, sent[unit], throttle_on)
-          read = read + w
-        elseif state_of then
-          local ok, v = pcall(state_of, e)
-          on = ok and v or 0
-        else
-          on = status_on(e.status, low_ok) and 1 or 0
-        end
-        local was = sent[unit]
-        local force_refresh = slice_on and (unit % rmod == rphase)
-        if was ~= on or force_refresh then
-          if force_refresh and was == on then
-            M.counts.st_refreshes = M.counts.st_refreshes + 1
+        local etype = e.type
+        if SPLITTER_TYPES[etype] then
+          if single_pass then
+            local v = bs_splitter_moving(bs, unit, sig, bs_sig)
+            if v ~= nil then
+              record_state_change(unit, v, sent, slice_on, rmod, rphase, changes)
+            else
+              tn = tn + 1
+              spl_todo[tn] = { unit, e, spl_tick[unit] or -1 }
+            end
+          else
+            local on, w = eval_splitter(e, unit, sig, nil, spl_pre, spl_pick, sent[unit], throttle_on)
+            read = read + w
+            record_state_change(unit, on, sent, slice_on, rmod, rphase, changes)
           end
-          changes[#changes + 1] = unit
-          changes[#changes + 1] = on
-          sent[unit] = on
-        end
-        if e.type == "lamp" then
-          read = read + lamp_change(e, unit, on, was ~= on or force_refresh, s, lc, ao)
+        else
+          local state_of = STATE_OF[etype]
+          local on
+          if state_of then
+            local ok, v = pcall(state_of, e, unit)
+            on = ok and v or 0
+          else
+            on = status_on(obs_cache.status(e, unit), low_ok) and 1 or 0
+          end
+          local changed = record_state_change(unit, on, sent, slice_on, rmod, rphase, changes)
+          if etype == "lamp" then
+            read = read + lamp_change(e, unit, on, changed, s, lc, ao)
+          end
         end
       end
     end
   end
-  local spl_tick = s.st_spl_tick
+  if single_pass and tn > 0 then
+    local pick = pick_splitters(s, spl_todo)
+    for i = 1, tn do
+      local item = spl_todo[i]
+      local unit, e = item[1], item[2]
+      local on
+      if pick and not pick[unit] then
+        M.counts.splitter_throttled = M.counts.splitter_throttled + 1
+        on = sent[unit] or 0
+      else
+        local ok, v = pcall(splitter_moving, e, sig)
+        on = ok and v or 0
+        read = read + (SPLITTER_WEIGHT - 1)
+      end
+      record_state_change(unit, on, sent, slice_on, rmod, rphase, changes)
+    end
+  end
   -- Gone from this area and not found in another since: forgotten, as a round's replace did.
   for unit in pairs(s.st_in[region] or {}) do
     if not mine[unit] and at[unit] == region then
@@ -1264,7 +1392,7 @@ local function states_by_distance(surface, s)
     return
   end
   local near_due, far_due
-  local yield_near = perf.on("near_rate_yield") and rate.level() >= 3
+  local yield_near = perf.on("near_rate_yield") and rate.level() >= (perf.on("call_pace") and 2 or 3)
   if rate.due_near and not yield_near then
     near_due = rate.due_near("st", STATE_INTERVAL)
     far_due = rate.due("st", STATE_INTERVAL)
@@ -1389,7 +1517,7 @@ local function send_gates(surface, s)
   local changes = {}
   local lean = perf.on("gc_lean")
   for _, e in pairs(gates) do
-    local valid = e.valid
+    local valid = obs_cache.valid(e)
     if not valid and lean then
       s.gate_dirty = true
     end
@@ -1425,19 +1553,7 @@ local function send_gates(surface, s)
   end
 end
 
-function M.tick()
-  local s = storage.f3d
-  local surface = world.surface()
-  local interval = settings.global["f3d-mover-interval"].value
-  local yield_near = perf.on("near_rate_yield") and rate.level() >= 3
-  local mv_cap = (not yield_near and perf.on("near_rate") and (s.mv_scan and s.mv_scan.n or 0) <= NEAR_MOVER_COUNT_CAP)
-    and NEAR_MOVER_PERIOD_CAP or nil
-  if rate.due("mv", interval, nil, mv_cap) then
-    send_movers(surface, s, rate.period("mv", interval, nil, mv_cap))
-  end
-  if s.focus then
-    send_gates(surface, s)
-  end
+local function states_tick_body(surface, s)
   if perf.on("states_near") then
     s.st_strip = nil
     states_by_distance(surface, s)
@@ -1458,6 +1574,31 @@ function M.tick()
     if rate.due("st", STATE_INTERVAL) then
       send_states(surface, s)
     end
+  end
+end
+
+function M.states_tick()
+  if not perf.on("obs_share") then
+    return
+  end
+  states_tick_body(world.surface(), storage.f3d)
+end
+
+function M.tick()
+  local s = storage.f3d
+  local surface = world.surface()
+  local interval = settings.global["f3d-mover-interval"].value
+  local yield_near = perf.on("near_rate_yield") and rate.level() >= (perf.on("call_pace") and 2 or 3)
+  local mv_cap = (not yield_near and perf.on("near_rate") and (s.mv_scan and s.mv_scan.n or 0) <= NEAR_MOVER_COUNT_CAP)
+    and NEAR_MOVER_PERIOD_CAP or nil
+  if rate.due("mv", interval, nil, mv_cap) then
+    send_movers(surface, s, rate.period("mv", interval, nil, mv_cap))
+  end
+  if s.focus then
+    send_gates(surface, s)
+  end
+  if not perf.on("obs_share") then
+    states_tick_body(surface, s)
   end
 end
 

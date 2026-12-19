@@ -500,6 +500,9 @@ void InserterPoseNative::set_state(int slot, const PackedFloat64Array &st) {
 	a.moved_at = st[6];
 	a.held_was = (int)st[7];
 	a.grabs = (int)st[8];
+	a.held_item = 0;
+	a.held_grabs = -1;
+	a.held_key = 0;
 	a.was_live = st[9] != 0.0;
 	a.cur_count = st.size() >= 11 ? (int)st[10] : (a.cur_item > 0 ? 1 : 0);
 	a.reported = -1;
@@ -753,6 +756,168 @@ Array InserterPoseNative::frame_draw(const PackedFloat64Array &p, const Array &k
 	return out;
 }
 
+void InserterPoseNative::clear_held_variants() {
+	held_variants.clear();
+	for (Slot &a : slots) {
+		a.held_item = 0;
+		a.held_grabs = -1;
+		a.held_key = 0;
+	}
+}
+
+void InserterPoseNative::clear_held_keys() {
+	held_keys.clear();
+	held_buckets.clear();
+	held_active_idx.clear();
+}
+
+void InserterPoseNative::set_held_variant(int item_id, int variant_count) {
+	held_variants[item_id] = variant_count;
+}
+
+void InserterPoseNative::set_held_key(int key, double pile_step, bool turns) {
+	auto it = held_keys.find(key);
+	if (it != held_keys.end()) {
+		it->second.pile_step = pile_step;
+		it->second.turns = turns;
+		return;
+	}
+	int idx = (int)held_buckets.size();
+	held_buckets.emplace_back();
+	held_buckets.back().key = key;
+	held_keys[key] = { pile_step, turns, idx };
+}
+
+Array InserterPoseNative::pack_held(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack, double item_drop,
+		double pile_turn, double max_yaw, Dictionary held, Dictionary held_yaws) {
+	constexpr int VARIANT_STEP = 1 << 20;
+	PackedInt32Array miss_items, miss_keys;
+	for (int idx : held_active_idx) {
+		held_buckets[idx].pos.clear();
+		held_buckets[idx].yaw.clear();
+		held_buckets[idx].active = false;
+	}
+	held_active_idx.clear();
+
+	auto push_unique = [](PackedInt32Array &arr, int v) {
+		for (int64_t j = 0; j < arr.size(); j++) {
+			if (arr[j] == v) {
+				return;
+			}
+		}
+		arr.push_back(v);
+	};
+
+	const int64_t n = hold.size();
+	const double *h = hold.ptr();
+	bool missing = false;
+	for (int64_t i = 0; i + 11 < n; i += 12) {
+		const int s = (int)h[i];
+		if (!valid(s)) {
+			continue;
+		}
+		Slot &a = slots[s];
+		const int item_id = (int)h[i + 2];
+		const int grabs = (int)h[i + 3];
+		int key = a.held_key;
+		if (a.held_item != item_id || a.held_grabs != grabs || key == 0) {
+			auto vit = held_variants.find(item_id);
+			if (vit == held_variants.end()) {
+				push_unique(miss_items, item_id);
+				missing = true;
+				continue;
+			}
+			const int vc = vit->second;
+			if (vc > 1) {
+				Array pair;
+				pair.resize(2);
+				pair[0] = (int64_t)a.unit;
+				pair[1] = (int64_t)grabs;
+				const uint32_t seed = Variant(pair).hash();
+				const int pick = (int)(((seed >> 4) & 0xffffu) % (uint32_t)vc);
+				key = item_id + pick * VARIANT_STEP;
+			} else {
+				key = item_id;
+			}
+			a.held_item = item_id;
+			a.held_grabs = grabs;
+			a.held_key = key;
+		}
+		auto kit = held_keys.find(key);
+		if (kit == held_keys.end()) {
+			push_unique(miss_keys, key);
+			missing = true;
+			continue;
+		}
+		if (missing) {
+			continue;
+		}
+		const HeldKeyMeta &km = kit->second;
+		const double angle = h[i + 1];
+		const bool gripped = h[i + 10] == 1.0;
+		const int count = (int)h[i + 11];
+		const Vector3 base_pos = gripped
+				? Vector3((real_t)h[i + 7], (real_t)(h[i + 8] - km.pile_step * 0.5), (real_t)h[i + 9])
+				: Vector3((real_t)h[i + 4], (real_t)(h[i + 5] - item_drop), (real_t)h[i + 6]);
+		double base_yaw = 0.0;
+		if (gripped && km.turns) {
+			base_yaw = -angle;
+		} else if (max_yaw != 0.0) {
+			if (a.cached_yaw_unit != a.unit || a.cached_yaw_max != max_yaw) {
+				const uint32_t uh = Variant((int64_t)a.unit).hash();
+				a.cached_yaw_unit = a.unit;
+				a.cached_yaw_max = max_yaw;
+				a.cached_yaw_val = ((double)(uh % 2001u) / 1000.0 - 1.0) * max_yaw;
+			}
+			base_yaw = a.cached_yaw_val;
+		}
+		const int copies = hand_stack ? std::clamp(count, 1, max_held_stack) : 1;
+		HeldBucket &b = held_buckets[km.dense_idx];
+		if (!b.active) {
+			b.active = true;
+			held_active_idx.push_back(km.dense_idx);
+		}
+		if (copies <= 1) {
+			b.pos.push_back(base_pos);
+			b.yaw.push_back(base_yaw);
+		} else {
+			for (int c = 0; c < copies; c++) {
+				b.pos.push_back(Vector3(base_pos.x, (real_t)(base_pos.y + km.pile_step * (double)c), base_pos.z));
+				b.yaw.push_back(base_yaw + pile_turn * (double)c);
+			}
+		}
+	}
+
+	if (!missing) {
+		for (int idx : held_active_idx) {
+			const HeldBucket &b = held_buckets[idx];
+			const int64_t m = (int64_t)b.pos.size();
+			Array pos_arr;
+			pos_arr.resize(m);
+			Array yaw_arr;
+			yaw_arr.resize(m);
+			for (int64_t j = 0; j < m; j++) {
+				pos_arr[j] = b.pos[j];
+				yaw_arr[j] = b.yaw[j];
+			}
+			held[b.key] = pos_arr;
+			held_yaws[b.key] = yaw_arr;
+		}
+	} else {
+		for (int idx : held_active_idx) {
+			held_buckets[idx].pos.clear();
+			held_buckets[idx].yaw.clear();
+			held_buckets[idx].active = false;
+		}
+		held_active_idx.clear();
+	}
+
+	Array out;
+	out.push_back(miss_items);
+	out.push_back(miss_keys);
+	return out;
+}
+
 void InserterPoseNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("add_arm"), &InserterPoseNative::add_arm);
 	ClassDB::bind_method(D_METHOD("remove_arm", "slot"), &InserterPoseNative::remove_arm);
@@ -785,4 +950,10 @@ void InserterPoseNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("apply_pose", "slot"), &InserterPoseNative::apply_pose);
 	ClassDB::bind_method(D_METHOD("set_hidden", "hidden"), &InserterPoseNative::set_hidden);
 	ClassDB::bind_method(D_METHOD("frame_draw", "p", "keys"), &InserterPoseNative::frame_draw);
+	ClassDB::bind_method(D_METHOD("clear_held_variants"), &InserterPoseNative::clear_held_variants);
+	ClassDB::bind_method(D_METHOD("clear_held_keys"), &InserterPoseNative::clear_held_keys);
+	ClassDB::bind_method(D_METHOD("set_held_variant", "item_id", "variant_count"), &InserterPoseNative::set_held_variant);
+	ClassDB::bind_method(D_METHOD("set_held_key", "key", "pile_step", "turns"), &InserterPoseNative::set_held_key);
+	ClassDB::bind_method(D_METHOD("pack_held", "hold", "hand_stack", "max_held_stack", "item_drop", "pile_turn", "max_yaw",
+			"held", "held_yaws"), &InserterPoseNative::pack_held);
 }

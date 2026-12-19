@@ -108,6 +108,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--fly-speed", type=float, default=0.0, help="route fly: the level legs' tiles a second (probe default 64)")
     ap.add_argument("--mock", action="store_true", help="against tools/mock_server.py --busy, no Factorio")
     ap.add_argument("--headless", action="store_true", help="no window (Godot's --headless): main-thread numbers only")
+    ap.add_argument("--diagnostic", action="store_true", help="explicit short/diagnostic run (relaxed duration check; never qualifies production targets)")
     test_profile.add_arguments(ap)
     a = ap.parse_args(argv)
     a.port_list = [int(p) for p in a.ports.split(",")]
@@ -124,7 +125,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 # [meta] lines: full_screen_resolution set, so settings.gd's one-time cleanup (_full_screen_resolution_once) never
 # drops the run's resolution in full screen.
-META_LINES = ["full_screen_resolution=true"]
+# ssao_off: without it settings.gd's one-time SSAO migration turns ssao off in every run's file (run_matrix.ps1
+# has it too), so a --client-setting ssao=true never reached the client.
+META_LINES = ["full_screen_resolution=true", "ssao_off=true"]
 
 
 def write_settings(path: pathlib.Path, a) -> None:
@@ -136,6 +139,8 @@ def write_settings(path: pathlib.Path, a) -> None:
     if "[meta]" not in text:
         text += "\n[meta]\n\n"
     path.write_text(text.rstrip("\n") + "\n" + "".join(line + "\n" for line in META_LINES))
+    import cfg_check
+    cfg_check.require_valid(path)
 
 
 def settings_lines(a) -> list[str]:
@@ -176,6 +181,200 @@ def client_command(a, exe: str, out: pathlib.Path, cfg: pathlib.Path, profile_ar
 
 # --- the summary ------------------------------------------------------------------------------------------
 
+# Expected nominal route durations (seconds) from stutter_probe.gd ROUTES for incomplete-run detection.
+EXPECTED_ROUTE_SECONDS = {
+    "busy": 60.0,
+    "bus": 63.0,
+    "short": 6.0,
+    "fast": 86.0,
+    "sway": 21.0,
+    "stand": 30.0,
+    "stand12": 12.0,
+    "busystand": 33.0,
+    "join": 90.0,
+    "stand75": 75.0,
+    "stand120": 120.0,
+    "fight": 150.0,
+    "shot": 10.0,
+    "pan": 36.0,
+    "turn": 26.0,
+    "laps": 52.0,
+    "fly": 39.9,
+}
+
+NONNEGATIVE_PHASE_KEYS = (
+    "flush", "draw", "present", "pre_process", "after_process",
+    "ap_deferred", "rt_lag", "cpu",
+)
+
+
+def _is_finite_number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def validate_probe(
+    probe: object,
+    *,
+    route: str = "",
+    info: dict | None = None,
+    diagnostic: bool = False,
+) -> dict:
+    """Validate probe payload and run state; never silently accept empty, malformed, non-finite, or incomplete runs."""
+    reasons: list[str] = []
+    details: dict = {}
+    if not isinstance(probe, dict):
+        return {
+            "valid": False,
+            "status": "INVALID",
+            "reasons": ["MALFORMED_PROBE"],
+            "diagnostic": bool(diagnostic),
+            "valid_frames": 0,
+            "invalid_frames": 0,
+            "details": {"error": f"probe root must be dict, got {type(probe).__name__}"},
+        }
+
+    if probe.get("incomplete"):
+        reasons.append("INCOMPLETE_PROBE")
+        details["probe_incomplete"] = probe.get("incomplete")
+
+    run_info = info or {}
+    if run_info.get("client_quit") is False:
+        reasons.append("CLIENT_TIMEOUT")
+    exit_code = run_info.get("client_exit_code")
+    if exit_code is not None and exit_code != 0:
+        reasons.append("CLIENT_NONZERO_EXIT")
+        details["client_exit_code"] = exit_code
+
+    raw_frames = probe.get("frames")
+    if not isinstance(raw_frames, list):
+        reasons.append("MALFORMED_FRAMES")
+        return {
+            "valid": False,
+            "status": "INVALID",
+            "reasons": reasons,
+            "diagnostic": bool(diagnostic),
+            "valid_frames": 0,
+            "invalid_frames": 0,
+            "details": details,
+        }
+    if len(raw_frames) == 0:
+        reasons.append("EMPTY_FRAMES")
+        return {
+            "valid": False,
+            "status": "INVALID",
+            "reasons": reasons,
+            "diagnostic": bool(diagnostic),
+            "valid_frames": 0,
+            "invalid_frames": 0,
+            "details": details,
+        }
+
+    valid_frames = 0
+    invalid_frames = 0
+    non_finite_count = 0
+    invalid_timing_count = 0
+    malformed_row_count = 0
+    total_ms = 0.0
+    recorded_legs: set[int] = set()
+
+    for row in raw_frames:
+        if not isinstance(row, list) or not row:
+            malformed_row_count += 1
+            invalid_frames += 1
+            continue
+        frame_val = row[0]
+        if not _is_finite_number(frame_val):
+            non_finite_count += 1
+            invalid_frames += 1
+            continue
+        frame_ms = float(frame_val)
+        if frame_ms <= 0.0:
+            invalid_timing_count += 1
+            invalid_frames += 1
+            continue
+        if len(row) > 12 and row[12] is not None:
+            if not _is_finite_number(row[12]):
+                non_finite_count += 1
+                invalid_frames += 1
+                continue
+            if float(row[12]) < 0.0:
+                invalid_timing_count += 1
+                invalid_frames += 1
+                continue
+        if len(row) > 19 and row[19] is not None and not isinstance(row[19], dict):
+            malformed_row_count += 1
+            invalid_frames += 1
+            continue
+        ph = _phases(row)
+        bad_phase = False
+        for k, v in ph.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                if not math.isfinite(float(v)):
+                    non_finite_count += 1
+                    bad_phase = True
+                    break
+                if (k.startswith("w_") or k in NONNEGATIVE_PHASE_KEYS) and float(v) < 0.0:
+                    invalid_timing_count += 1
+                    bad_phase = True
+                    break
+        if bad_phase:
+            invalid_frames += 1
+            continue
+        if "leg" in ph and _is_finite_number(ph["leg"]):
+            recorded_legs.add(int(ph["leg"]))
+        valid_frames += 1
+        total_ms += frame_ms
+
+    if malformed_row_count:
+        reasons.append("MALFORMED_FRAME_ROW")
+    if non_finite_count:
+        reasons.append("NON_FINITE_TIMING")
+    if invalid_timing_count:
+        reasons.append("INVALID_TIMING")
+    if valid_frames == 0 and "EMPTY_FRAMES" not in reasons:
+        reasons.append("NO_VALID_FRAMES")
+
+    seconds = total_ms / 1000.0
+    expected_s = probe.get("expected_seconds", probe.get("duration_s"))
+    if _is_finite_number(expected_s) and float(expected_s) > 0.0:
+        exp = float(expected_s)
+        if not diagnostic and seconds < exp * 0.5:
+            reasons.append("INCOMPLETE_DURATION")
+            details["recorded_seconds"] = round(seconds, 2)
+            details["expected_seconds"] = exp
+    elif not diagnostic and route in EXPECTED_ROUTE_SECONDS:
+        exp = EXPECTED_ROUTE_SECONDS[route]
+        if seconds < exp * 0.25:
+            reasons.append("INCOMPLETE_DURATION")
+            details["recorded_seconds"] = round(seconds, 2)
+            details["expected_seconds"] = exp
+
+    legs = probe.get("legs")
+    if isinstance(legs, list) and legs and not diagnostic:
+        missing_legs = [i for i in range(len(legs)) if i not in recorded_legs]
+        if missing_legs:
+            reasons.append("INCOMPLETE_LEGS")
+            details["missing_legs"] = missing_legs
+
+    details["valid_frames"] = valid_frames
+    details["invalid_frames"] = invalid_frames
+    if malformed_row_count or non_finite_count or invalid_timing_count:
+        details["malformed_rows"] = malformed_row_count
+        details["non_finite_rows"] = non_finite_count
+        details["invalid_timing_rows"] = invalid_timing_count
+
+    valid = len(reasons) == 0
+    return {
+        "valid": valid,
+        "status": "PASS" if valid else "INVALID",
+        "reasons": reasons,
+        "diagnostic": bool(diagnostic),
+        "valid_frames": valid_frames,
+        "invalid_frames": invalid_frames,
+        "details": details,
+    }
+
+
 def pct(values: list[float], p: float) -> float:
     """The probe's percentile (stutter_probe.gd pct): the ceil(p*n)-th smallest."""
     if not values:
@@ -197,11 +396,16 @@ def frame_parts(row: list) -> dict:
     """One probe frame's numbers: frame, render wait (flush less its deferred calls), main (the frame less that
     wait), rt lag (or None)."""
     ph = _phases(row)
-    process = float(row[12]) if len(row) > 12 else 0.0
-    wait = max(0.0, float(ph.get("flush", 0.0)) - float(ph.get("ap_deferred", 0.0)))
+    process = float(row[12]) if len(row) > 12 and _is_finite_number(row[12]) else 0.0
+    flush_v = float(ph.get("flush", 0.0)) if _is_finite_number(ph.get("flush", 0.0)) else 0.0
+    apd_v = float(ph.get("ap_deferred", 0.0)) if _is_finite_number(ph.get("ap_deferred", 0.0)) else 0.0
+    wait = max(0.0, flush_v - apd_v)
     frame = float(row[0])
+    rt_raw = ph.get("rt_lag")
+    rt_lag = float(rt_raw) if _is_finite_number(rt_raw) else None
+    rt_behind = int(ph.get("rt_behind", 0)) if _is_finite_number(ph.get("rt_behind", 0)) else 0
     return {"frame": frame, "process": process, "main": max(0.0, frame - wait), "render_wait": wait,
-            "rt_lag": float(ph["rt_lag"]) if "rt_lag" in ph else None, "rt_behind": int(ph.get("rt_behind", 0))}
+            "rt_lag": rt_lag, "rt_behind": rt_behind}
 
 
 def worst_parts(row: list, most: int = 8) -> dict:
@@ -220,7 +424,8 @@ def worst_parts(row: list, most: int = 8) -> dict:
 
 def summarize(probe: dict) -> dict:
     """The walk's summary from the probe's output (its `frames`, the walk; screenshot frames are apart)."""
-    frames = [r for r in probe.get("frames", []) if isinstance(r, list) and r]
+    raw_frames = probe.get("frames", []) if isinstance(probe, dict) else []
+    frames = [r for r in raw_frames if isinstance(r, list) and r and _is_finite_number(r[0]) and float(r[0]) > 0.0]
     rows = [frame_parts(r) for r in frames]
     lags = [r["rt_lag"] for r in rows if r["rt_lag"] is not None]
     # The stalls: frames of 100-300 ms, placed by the sum of the frame times before them.
@@ -261,7 +466,7 @@ def _scripts_ms(row: list) -> float:
 
 def by_leg(probe: dict) -> list:
     """Route fly (cam-spike F0): the frames by leg (the probe's `leg` index and `legs` names)."""
-    frames = [r for r in probe.get("frames", []) if isinstance(r, list) and r]
+    frames = [r for r in probe.get("frames", []) if isinstance(r, list) and r and _is_finite_number(r[0]) and float(r[0]) > 0.0]
     names = probe.get("legs") or []
     groups: dict = {}
     for r in frames:
@@ -416,6 +621,7 @@ def run_mock(a, wt: pathlib.Path, out: pathlib.Path, cmd: list, info: dict) -> N
     """--mock: tools/mock_server.py --busy on the UDP port, then the client until it quits (or --timeout). Only the
     two processes started here are stopped (their PIDs in pids.txt)."""
     import belt_view_check as bvc
+    import test_profile
     mock = subprocess.Popen([sys.executable, str(wt / "tools" / "mock_server.py"), "--busy", "--port", str(a.port_list[0])],
                             stdout=open(out / "mock.out", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=str(wt))
     (out / "pids.txt").write_text("%d mock\n" % mock.pid)
@@ -449,6 +655,11 @@ def run_mock(a, wt: pathlib.Path, out: pathlib.Path, cmd: list, info: dict) -> N
                 mock.kill()
 
 
+def format_cmd_line(cmd: list) -> str:
+    """Format a subprocess command vector with Windows-safe quoting for cmd.txt logs."""
+    return subprocess.list2cmdline([str(x) for x in cmd])
+
+
 def run(a) -> int:
     import belt_view_check as bvc
     import test_profile
@@ -466,14 +677,46 @@ def run(a) -> int:
     cfg = out / "settings.cfg"
     write_settings(cfg, a)
     cmd = client_command(a, exe, out, cfg, list(profile["args"]))
-    (out / "cmd.txt").write_text(" ".join(cmd), encoding="utf-8")
+    (out / "cmd.txt").write_text(format_cmd_line(cmd), encoding="utf-8")
     print(profile["line"], flush=True)
     if a.mock and not a.dry_run:
-        info = {"profile": test_profile.record(profile) if not a.exe else profile["line"], "view": "headless" if a.headless else a.view,
-                "render_thread": a.render_thread, "camera": camera_value(a) or "free", "route": a.route, "server": "mock --busy",
-                "exe": "exported" if a.exe else "source"}
-        run_mock(a, wt, out, cmd, info)
-        return finish(a, out, info)
+        tel = None
+        try:
+            import test_telemetry  # noqa: E402
+            tel = test_telemetry.start_telemetry(
+                f"walk_bench.py --route {a.route} --mock",
+                f"walk_bench:{a.route}:mock",
+                checks=["mock_run", "summarize"],
+                repo=wt,
+                profile=str(profile.get("profile") or "exe"),
+                execution="headless" if a.headless else "mock",
+            )
+        except Exception:
+            tel = None
+        rc = 1
+        try:
+            info = {"profile": test_profile.record(profile) if not a.exe else profile["line"], "view": "headless" if a.headless else a.view,
+                    "render_thread": a.render_thread, "camera": camera_value(a) or "free", "route": a.route, "server": "mock --busy",
+                    "exe": "exported" if a.exe else "source", "diagnostic": bool(getattr(a, "diagnostic", False))}
+            run_mock(a, wt, out, cmd, info)
+            if tel is not None:
+                try:
+                    tel.mark_done("mock_run", current="summarize")
+                except Exception:
+                    pass
+            rc = finish(a, out, info)
+            if tel is not None:
+                try:
+                    tel.mark_done("summarize")
+                except Exception:
+                    pass
+            return rc
+        finally:
+            if tel is not None:
+                try:
+                    tel.finish(ok=(rc == 0), status="PASS" if rc == 0 else "INVALID")
+                except Exception:
+                    pass
     if a.dry_run:
         print("server root: %s" % server_root)
         print("settings.cfg:\n" + cfg.read_text())
@@ -494,85 +737,207 @@ def run(a) -> int:
     client = server = None
     info = {"profile": test_profile.record(profile) if not a.exe else profile["line"], "view": a.view,
             "render_thread": a.render_thread, "camera": camera_value(a) or "free", "route": a.route, "at": list(a.at_xy),
-            "exe": "exported" if a.exe else "source", "save": save_src.name}
+            "exe": "exported" if a.exe else "source", "save": save_src.name, "diagnostic": bool(getattr(a, "diagnostic", False))}
+    tel = None
+    try:
+        import test_telemetry  # noqa: E402
+        tel = test_telemetry.start_telemetry(
+            f"walk_bench.py --route {a.route}",
+            f"walk_bench:{a.route}",
+            checks=["server_start", "join", a.route, "summarize"],
+            repo=wt,
+            profile=str(profile.get("profile") or "exe"),
+            execution="headless" if getattr(a, "headless", False) else "window",
+        )
+    except Exception:
+        tel = None
+    rc = 1
     t0 = time.time()
     lock.acquire()
     try:
-        server = bvc.start_server(server_root, save, a.port_list, out)
-        bvc.teleport(server_root, a.port_list[2], a.at_xy, a.surface)
-        print("server up in %.0f s; client starting (%s view, render thread %s)" % (time.time() - t0, a.view, a.render_thread), flush=True)
-        t_client = time.time()
-        client = subprocess.Popen(cmd, cwd=str(wt), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
-                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        # Joined: the bridge's /f3d-status names the client's port (belt_view_check's wait without a capture);
-        # then the character goes to the walk's start again (the bridge takes it over on joining).
-        port_text = "client on port %d" % (a.port_list[0] + 3)
-        while port_text not in bvc.rc_quiet(server_root, a.port_list[2], "/f3d-status"):
-            if client.poll() is not None:
-                record_client_end(info, client, out)
-                write_early_summary(info, out, "the client stopped before joining")
-                raise SystemExit("FAIL: the client stopped before joining (exit code %s): see %s" % (info.get("client_exit_code"), out / "client.out"))
-            if time.time() - t_client > a.join_timeout:
-                raise SystemExit("FAIL: the client didn't join in %.0f s (--join-timeout)" % a.join_timeout)
-            time.sleep(1)
-        bvc.teleport(server_root, a.port_list[2], a.at_xy, a.surface)
-        at = bvc.puppet_at(server_root, a.port_list[2])
-        info["joined_s"] = round(time.time() - t_client, 1)
-        info["at_joined"] = list(at) if at else None
-        info["surface"] = bvc.puppet_surface(server_root, a.port_list[2])
-        print("joined after %.0f s; character at %s on %s" % (info["joined_s"], at, info["surface"]), flush=True)
-        while client.poll() is None:
-            time.sleep(1)
-            if time.time() - t_client > a.timeout:
-                print("the client didn't finish in %.0f s: stopped" % a.timeout, flush=True)
-                break
-        info["client_quit"] = client.poll() is not None
-        record_client_end(info, client, out)
-        info["seconds"] = round(time.time() - t_client)
-    finally:
-        if client is not None and client.poll() is None:
-            bvc.kill_tree(client.pid)
-        bvc.stop_server(server_root)
-        if server is not None:
-            bvc.kill_tree(server.pid)
-        for _ in range(30):
-            try:
-                save.unlink(missing_ok=True)
-                break
-            except PermissionError:
+        try:
+            server = bvc.start_server(server_root, save, a.port_list, out)
+            bvc.teleport(server_root, a.port_list[2], a.at_xy, a.surface)
+            if tel is not None:
+                try:
+                    tel.mark_done("server_start", current="join")
+                except Exception:
+                    pass
+            print("server up in %.0f s; client starting (%s view, render thread %s)" % (time.time() - t0, a.view, a.render_thread), flush=True)
+            t_client = time.time()
+            client = subprocess.Popen(cmd, cwd=str(wt), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
+                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            # Joined: the bridge's /f3d-status names the client's port (belt_view_check's wait without a capture);
+            # then the character goes to the walk's start again (the bridge takes it over on joining).
+            port_text = "client on port %d" % (a.port_list[0] + 3)
+            while port_text not in bvc.rc_quiet(server_root, a.port_list[2], "/f3d-status"):
+                if client.poll() is not None:
+                    record_client_end(info, client, out)
+                    write_early_summary(info, out, "the client stopped before joining")
+                    raise SystemExit("FAIL: the client stopped before joining (exit code %s): see %s" % (info.get("client_exit_code"), out / "client.out"))
+                if time.time() - t_client > a.join_timeout:
+                    raise SystemExit("FAIL: the client didn't join in %.0f s (--join-timeout)" % a.join_timeout)
                 time.sleep(1)
-        lock.release()
-    return finish(a, out, info)
+            bvc.teleport(server_root, a.port_list[2], a.at_xy, a.surface)
+            at = bvc.puppet_at(server_root, a.port_list[2])
+            info["joined_s"] = round(time.time() - t_client, 1)
+            info["at_joined"] = list(at) if at else None
+            info["surface"] = bvc.puppet_surface(server_root, a.port_list[2])
+            print("joined after %.0f s; character at %s on %s" % (info["joined_s"], at, info["surface"]), flush=True)
+            if tel is not None:
+                try:
+                    tel.mark_done("join", current=a.route)
+                except Exception:
+                    pass
+            while client.poll() is None:
+                time.sleep(1)
+                if time.time() - t_client > a.timeout:
+                    print("the client didn't finish in %.0f s: stopped" % a.timeout, flush=True)
+                    break
+            info["client_quit"] = client.poll() is not None
+            record_client_end(info, client, out)
+            info["seconds"] = round(time.time() - t_client)
+            if tel is not None:
+                try:
+                    tel.mark_done(a.route, current="summarize")
+                except Exception:
+                    pass
+        finally:
+            if client is not None and client.poll() is None:
+                bvc.kill_tree(client.pid)
+            bvc.stop_server(server_root)
+            if server is not None:
+                bvc.kill_tree(server.pid)
+            for _ in range(30):
+                try:
+                    save.unlink(missing_ok=True)
+                    break
+                except PermissionError:
+                    time.sleep(1)
+            lock.release()
+        rc = finish(a, out, info)
+        if tel is not None:
+            try:
+                tel.mark_done("summarize")
+            except Exception:
+                pass
+        return rc
+    finally:
+        if tel is not None:
+            try:
+                tel.finish(ok=(rc == 0), status="PASS" if rc == 0 else "INVALID")
+            except Exception:
+                pass
 
 
 def finish(a, out: pathlib.Path, info: dict) -> int:
     probe = out / "probe.json"
+    is_diag = bool(getattr(a, "diagnostic", False) or getattr(a, "mock", False) or getattr(a, "headless", False))
     if not probe.exists():
         if "client_last_lines" not in info:
             info["client_last_lines"] = log_tail([out / "client.out", out / "godot.log"])
         write_early_summary(info, out, "the walk wasn't finished: the stutter probe wrote nothing")
-        print("FAIL: the stutter probe wrote nothing (client exit code %s): see %s" % (info.get("client_exit_code"), out / "client.out"))
+        print("INVALID: the stutter probe wrote nothing (client exit code %s): see %s" % (info.get("client_exit_code"), out / "client.out"))
         return 1
-    data = json.loads(probe.read_text(encoding="utf-8"))
-    s = summarize(data)
-    info["engine"] = engine_conditions(data, [out / "client.out", out / "godot.log"])
+    try:
+        data = json.loads(probe.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if "client_last_lines" not in info:
+            info["client_last_lines"] = log_tail([out / "client.out", out / "godot.log"])
+        val = {"valid": False, "status": "INVALID", "reasons": ["MALFORMED_PROBE"], "diagnostic": bool(getattr(a, "diagnostic", False)),
+               "valid_frames": 0, "invalid_frames": 0, "details": {"error": str(exc)}}
+        (out / "summary.json").write_text(json.dumps({"status": "INVALID", "valid": False, "validation": val, "incomplete": "malformed probe.json", "run": info}, indent=1), encoding="utf-8")
+        print("INVALID: malformed probe.json (%s): %s" % (exc, probe))
+        print("summary: %s" % (out / "summary.json"))
+        return 1
+
+    val = validate_probe(data, route=getattr(a, "route", ""), info=info, diagnostic=bool(getattr(a, "diagnostic", False)))
+    valid = bool(val["valid"])
+    qualifies_production = bool(valid and not is_diag)
+    if isinstance(data, dict) and isinstance(data.get("frames"), list):
+        s = summarize(data)
+    else:
+        s = {"frames": 0, "seconds": 0.0, "frame": stats([]), "main": stats([]), "render_wait": stats([]),
+             "rt_lag": None, "rt_behind_frames": 0, "over": {"16.7": 0, "33": 0, "50": 0},
+             "stalls": {"100_300": 0, "over_300": 0, "share": 0.0, "gap_p50_s": None}, "worst": []}
+    info["engine"] = engine_conditions(data if isinstance(data, dict) else {}, [out / "client.out", out / "godot.log"])
     if a.route == "fly":
         s["te_timer_lines"] = te_timer_lines([out / "client.out", out / "godot.log"])
+    s["status"] = val["status"]
+    s["valid"] = valid
+    s["diagnostic"] = bool(getattr(a, "diagnostic", False))
+    s["qualifies_production"] = qualifies_production
+    s["validation"] = val
+    if not valid:
+        s["invalid_reasons"] = val["reasons"]
     s["run"] = info
     (out / "summary.json").write_text(json.dumps(s, indent=1), encoding="utf-8")
+    try:  # headline numbers for the Agent Board's plan conditions (art-src/check-logs/metrics.jsonl)
+        import test_telemetry  # noqa: E402
+        fr, ov = s.get("frame") or {}, s.get("over") or {}
+        if fr.get("n", 0) > 0:
+            exec_mode = "headless" if getattr(a, "headless", False) else ("mock" if getattr(a, "mock", False) else "window")
+            server_mode = "mock" if getattr(a, "mock", False) else "factorio"
+            eng_rec = info.get("engine") or {}
+            prov = test_telemetry.git_provenance(pathlib.Path(getattr(a, "worktree", ROOT)))
+            env_meta = {
+                "server": server_mode,
+                "execution": exec_mode,
+                "view": "headless" if getattr(a, "headless", False) else a.view,
+                "profile": (info.get("profile") or {}).get("profile") if isinstance(info.get("profile"), dict) else str(info.get("profile") or ""),
+                "route": a.route,
+                "driver": str(eng_rec.get("driver") or getattr(a, "driver", "") or ""),
+                "exe": info.get("exe", "source"),
+                "render_thread": a.render_thread,
+            }
+            metric_prefix = (
+                "walk_bench.%s" % a.route
+                if qualifies_production
+                else "walk_bench.diag.%s.%s.%s" % (a.route, server_mode, exec_mode)
+            )
+            test_telemetry.record_metrics(
+                metric_prefix,
+                {"frame_p99_ms": fr.get("p99"), "frame_max_ms": fr.get("max"),
+                 "frames_over_16_7": ov.get("16.7"), "frames_over_33": ov.get("33")},
+                valid=qualifies_production if metric_prefix == f"walk_bench.{a.route}" else valid,
+                qualifies_production=qualifies_production,
+                status=val["status"],
+                env=env_meta,
+                commit=str(prov.get("commit") or ""),
+                dirty=prov.get("dirty"),
+                branch=str(prov.get("branch") or ""),
+                how="walk_bench, %s, %s, %s" % (server_mode, exec_mode, out.name),
+            )
+    except Exception:
+        pass
     print(format_summary(s))
+    if not valid:
+        print("INVALID: walk benchmark rejected (%s)" % ", ".join(val["reasons"]))
+    elif not qualifies_production:
+        print("DIAGNOSTIC: valid non-production run (diagnostic/mock/headless)")
     print("summary: %s" % (out / "summary.json"))
-    return 0
+    return 0 if valid else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     a = parse_args(argv)
     if a.summarize:
         path = pathlib.Path(a.summarize)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        s = summarize(data)
-        s["engine"] = engine_conditions(data, [path.parent / "client.out", path.parent / "godot.log"])
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            print(f"INVALID: malformed probe JSON ({exc}): {path}")
+            return 1
+        val = validate_probe(data, route="", diagnostic=bool(getattr(a, "diagnostic", False)))
+        s = summarize(data) if isinstance(data, dict) else {"frames": 0, "seconds": 0.0, "frame": stats([]), "main": stats([]), "render_wait": stats([]), "rt_lag": None, "rt_behind_frames": 0, "over": {"16.7": 0, "33": 0, "50": 0}, "stalls": {"100_300": 0, "over_300": 0, "share": 0.0, "gap_p50_s": None}, "worst": []}
+        s["engine"] = engine_conditions(data if isinstance(data, dict) else {}, [path.parent / "client.out", path.parent / "godot.log"])
+        s["status"] = val["status"]
+        s["valid"] = val["valid"]
+        s["validation"] = val
         print(format_summary(s))
+        if not val["valid"]:
+            print("INVALID: probe rejected (%s)" % ", ".join(val["reasons"]))
+            return 1
         return 0
     return run(a)
 

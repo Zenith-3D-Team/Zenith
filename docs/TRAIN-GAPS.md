@@ -119,7 +119,7 @@ Use and size as in QOL-GAPS (Use: how often a player would notice; Size: S a day
 ## The batch built
 
 X1, S1-S8, P1-P4, G1-G2, O1-O4 and R1-R3 are built on `trains/batch1` (detail in
-[PROGRESS.md](../PROGRESS.md#trains-batch1)), each behind a switch, tested headless, none checked in a window or
+[PROGRESS.md](progress/archive-0.3.x.md#trains-batch1)), each behind a switch, tested headless, none checked in a window or
 against Factorio 2.1 with the client yet. R3 needed nothing: 2.1 opens no fluid wagon window. G2 is Factorio's
 setting (on by default, gating the block colours of a held signal or stop), not an always-on view. Left for later:
 R4, R5, R6 and L1.

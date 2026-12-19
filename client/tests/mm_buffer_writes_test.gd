@@ -77,7 +77,7 @@ func _test_layout() -> void:
 	var cols := _colors(3)
 	for with_colors: bool in [false, true]:
 		for custom: bool in [false, true]:
-			var buf := ChunkView.ChunkPrepJob.pack_buffer_gd(xf, cols if with_colors else [], custom, false)
+			var buf := ChunkView.ChunkPrepJob.pack_buffer(xf, cols if with_colors else [], custom, false)
 			var mm := MultiMesh.new()
 			mm.transform_format = MultiMesh.TRANSFORM_3D
 			mm.use_colors = with_colors
@@ -96,9 +96,6 @@ func _test_layout() -> void:
 					var c := o + stride - 4
 					ok = ok and buf[c] == 0.0 and buf[c + 1] == 0.0 and buf[c + 2] == 0.0 and buf[c + 3] == 0.0
 			check(ok, "packed buffer matches Transform3D/Color (colours %s, custom %s, stride %d)" % [with_colors, custom, stride])
-			if ChunkView.ChunkPrepJob.chunk_native() != null:
-				var nat := ChunkView.ChunkPrepJob.pack_buffer(xf, cols if with_colors else [], custom, false)
-				check(nat == buf, "native pack_buffer matches the script's (colours %s, custom %s)" % [with_colors, custom])
 
 
 func _cv() -> Node3D:
@@ -114,7 +111,7 @@ func _test_flip_to_instances(mode: bool) -> void:
 	var mm := _mm()
 	var mesh := _box(1.0)
 	var xf := _xforms(4)
-	var buf := ChunkView.ChunkPrepJob.pack_buffer_gd(xf, [], false, false)
+	var buf := ChunkView.ChunkPrepJob.pack_buffer(xf, [], false, false)
 	cv._fill_buffer(mm, mesh, 4, false, false, buf, AABB(Vector3.ZERO, Vector3.ONE))
 	var was_buf := ChunkView._filled_by_buffer(mm)
 	ChunkView.counters.clear()
@@ -139,13 +136,13 @@ func _test_flip_to_buffer(mode: bool) -> void:
 	var xf := _xforms(3)
 	ChunkView._fill(mm, mesh, xf, [], false)
 	ChunkView.counters.clear()
-	cv._fill_buffer(mm, mesh, 3, false, false, ChunkView.ChunkPrepJob.pack_buffer_gd(xf, [], false, false), AABB(Vector3.ZERO, Vector3.ONE))
+	cv._fill_buffer(mm, mesh, 3, false, false, ChunkView.ChunkPrepJob.pack_buffer(xf, [], false, false), AABB(Vector3.ZERO, Vector3.ONE))
 	var flips := _count("mm_fill_flips")
 	check(ChunkView._filled_by_buffer(mm) and mm.instance_count == 3 and flips == (1 if mode else 0),
 		"instance -> buffer fill %s (%d flips)" % ["empties it first" if mode else "keeps the engine's copy (old)", flips])
 	# Filled from a buffer again: nothing more to do.
 	ChunkView.counters.clear()
-	cv._fill_buffer(mm, mesh, 3, false, false, ChunkView.ChunkPrepJob.pack_buffer_gd(xf, [], false, false), AABB(Vector3.ZERO, Vector3.ONE))
+	cv._fill_buffer(mm, mesh, 3, false, false, ChunkView.ChunkPrepJob.pack_buffer(xf, [], false, false), AABB(Vector3.ZERO, Vector3.ONE))
 	check(_count("mm_fill_flips") == 0 and _count("mm_buf_mesh_readbacks") == 0, "buffer -> buffer at the same mesh: no flip, no read-back")
 	cv.free()
 
@@ -157,7 +154,7 @@ func _test_mesh_change(mode: bool) -> void:
 	var a := _box(1.0)
 	var b := _box(2.0)
 	var xf := _xforms(5)
-	var buf := ChunkView.ChunkPrepJob.pack_buffer_gd(xf, [], false, false)
+	var buf := ChunkView.ChunkPrepJob.pack_buffer(xf, [], false, false)
 	cv._fill_buffer(mm, a, 5, false, false, buf, AABB(Vector3.ZERO, Vector3.ONE))
 	ChunkView.counters.clear()
 	cv._fill_buffer(mm, b, 5, false, false, buf, AABB(Vector3.ZERO, Vector3.ONE))
@@ -166,7 +163,7 @@ func _test_mesh_change(mode: bool) -> void:
 		"buffer-filled mesh swap: %d read-backs (%s)" % [readbacks, "new" if mode else "old"])
 	# A smaller count re-allocates before the swap: no read-back either way.
 	ChunkView.counters.clear()
-	cv._fill_buffer(mm, a, 4, false, false, ChunkView.ChunkPrepJob.pack_buffer_gd(_xforms(4), [], false, false), AABB(Vector3.ZERO, Vector3.ONE))
+	cv._fill_buffer(mm, a, 4, false, false, ChunkView.ChunkPrepJob.pack_buffer(_xforms(4), [], false, false), AABB(Vector3.ZERO, Vector3.ONE))
 	check(mm.mesh == a and mm.instance_count == 4 and _count("mm_buf_mesh_readbacks") == 0, "resized buffer-filled mesh swap: no read-back")
 	# And through _fill (buffer -> instances with another mesh).
 	ChunkView.counters.clear()
@@ -186,7 +183,7 @@ func _test_lod_switch(mode: bool) -> void:
 	mmi.multimesh = _mm()
 	cv.add_child(mmi)
 	var xf := _xforms(6)
-	var buf := ChunkView.ChunkPrepJob.pack_buffer_gd(xf, [], false, false)
+	var buf := ChunkView.ChunkPrepJob.pack_buffer(xf, [], false, false)
 	cv._fill_buffer(mmi.multimesh, model, 6, false, false, buf, AABB(Vector3.ZERO, Vector3.ONE))
 	var st := ChunkView.LodState.new()
 	st.model = model
@@ -227,7 +224,7 @@ func _test_thinned_realloc(mode: bool) -> void:
 	var a := _box(1.0)
 	var b := _box(2.0)
 	var xf := _xforms(5)
-	var buf := ChunkView.ChunkPrepJob.pack_buffer_gd(xf, [], false, false)
+	var buf := ChunkView.ChunkPrepJob.pack_buffer(xf, [], false, false)
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = _mm()
 	cv.add_child(mmi)

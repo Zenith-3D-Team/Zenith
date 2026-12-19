@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GODOT_VERSION: "4.7.2"
+  GODOT_VERSION: "4.8"
   FACTORIO_VERSION: "2.1.23"
 
 # Every job: a pinned runner image (ubuntu-latest moves to a new Ubuntu by itself), a time limit, a
@@ -92,7 +92,7 @@ jobs:
       # release zip (the same one a download carries), and fail rather than skip when it isn't there.
       - name: The add-ons at their pinned releases (tools/fetch_addons.py)
         run: |
-          python tools/fetch_addons.py "$RUNNER_TEMP/zenith-addons" --also sprint
+          python tools/fetch_addons.py "$RUNNER_TEMP/zenith-addons"
           echo "ZENITH_ADDON_DIRS=$RUNNER_TEMP/zenith-addons" >> "$GITHUB_ENV"
           echo "ZENITH_ADDON_ONLY_ENV=1" >> "$GITHUB_ENV"
           echo "ZENITH_REQUIRE_ADDONS=1" >> "$GITHUB_ENV"

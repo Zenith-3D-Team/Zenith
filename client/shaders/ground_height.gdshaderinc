@@ -18,6 +18,29 @@ global uniform float f3d_ground_mix;
 // f3d_ground_prev), 1 the other way round, so a fade sends one texture, not two. The rects keep their
 // meaning (f3d_ground_rect the field shown's).
 global uniform float f3d_ground_flip;
+// 1: the fields' pictures are 32-bit float of one or two channels (ground_height.gd --ground-hw-filter), so the
+// texture unit's own bilinear filter (one textureLod, clamped to the edge: the manual filter's clamp(i) taps
+// are the same texels, its weights a 1/256 step finer) gives the same sum as the four texelFetch calls. 0: the
+// four calls (three-channel float pictures aren't filterable on every GPU).
+global uniform float f3d_ground_hw;
+
+// The field shown / faded from, filtered by the texture unit at the point `g` (texel units, centres at 0, inside
+// -0.5 .. size - 0.5 as the callers check).
+vec4 ground_hw_now(vec2 g, ivec2 size) {
+	vec2 uv = (clamp(g, vec2(0.0), vec2(size) - 1.0) + 0.5) / vec2(size);  // (the manual path's edge: the last texel held)
+	if (f3d_ground_flip > 0.5) {
+		return textureLod(f3d_ground_prev, uv, 0.0);
+	}
+	return textureLod(f3d_ground, uv, 0.0);
+}
+
+vec4 ground_hw_prev(vec2 g, ivec2 size) {
+	vec2 uv = (clamp(g, vec2(0.0), vec2(size) - 1.0) + 0.5) / vec2(size);  // (the manual path's edge: the last texel held)
+	if (f3d_ground_flip > 0.5) {
+		return textureLod(f3d_ground, uv, 0.0);
+	}
+	return textureLod(f3d_ground_prev, uv, 0.0);
+}
 
 vec4 ground_fetch_now(ivec2 i) {
 	if (f3d_ground_flip > 0.5) {
@@ -57,6 +80,10 @@ float ground_h_now(vec2 xz, bool low) {
 	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
 		return 0.0;
 	}
+	if (f3d_ground_hw > 0.5) {
+		vec4 t = ground_hw_now(g, size);
+		return low && f3d_ground_rect.w > 0.5 ? t.g : t.r;
+	}
 	ivec2 i = ivec2(floor(g));
 	vec2 f = g - vec2(i);
 	float a = mix(ground_texel(i, size, low), ground_texel(i + ivec2(1, 0), size, low), f.x);
@@ -72,6 +99,10 @@ float ground_h_prev(vec2 xz, bool low) {
 	vec2 g = (xz - f3d_ground_prev_rect.xy) / f3d_ground_prev_rect.z - 0.5;
 	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
 		return 0.0;
+	}
+	if (f3d_ground_hw > 0.5) {
+		vec4 t = ground_hw_prev(g, size);
+		return low && f3d_ground_prev_rect.w > 0.5 ? t.g : t.r;
 	}
 	ivec2 i = ivec2(floor(g));
 	vec2 f = g - vec2(i);
@@ -116,6 +147,10 @@ vec3 ground3_now(vec2 xz) {
 	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
 		return vec3(0.0);
 	}
+	if (f3d_ground_hw > 0.5) {
+		vec4 t = ground_hw_now(g, size);
+		return vec3(t.r, f3d_ground_rect.w > 0.5 ? t.g : t.r, t.b);
+	}
 	ivec2 i = ivec2(floor(g));
 	vec2 f = g - vec2(i);
 	vec3 a = mix(ground3_texel(i, size), ground3_texel(i + ivec2(1, 0), size), f.x);
@@ -131,6 +166,10 @@ vec3 ground3_prev(vec2 xz) {
 	vec2 g = (xz - f3d_ground_prev_rect.xy) / f3d_ground_prev_rect.z - 0.5;
 	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
 		return vec3(0.0);
+	}
+	if (f3d_ground_hw > 0.5) {
+		vec4 t = ground_hw_prev(g, size);
+		return vec3(t.r, f3d_ground_prev_rect.w > 0.5 ? t.g : t.r, t.b);
 	}
 	ivec2 i = ivec2(floor(g));
 	vec2 f = g - vec2(i);

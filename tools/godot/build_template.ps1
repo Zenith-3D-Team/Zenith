@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Builds Zenith's own Godot Windows x86_64 release export template from Godot's source (tools/godot/README.md).
+Builds Zenith's own Godot 4.8 Windows x86_64 release export template from Godot's source (tools/godot/README.md).
 
 .DESCRIPTION
 Fetches the pinned Godot tag into a git-ignored folder (art-src/godot-build/ of the main checkout by
@@ -16,8 +16,8 @@ client/native/belt_sim does; clang-cl -ffile-prefix-map) so the binary carries n
 The result is copied to <BuildDir>\out\<version>-clang\ (clang) or <BuildDir>\out\<version>\ (msvc),
 windows_release_x86_64.exe (+ _console.exe and BUILD.txt);
 export with it through `tools/release/package.py --windows-template <that exe>`.
--Optional <name>[,<name>] also applies those patches from tools/godot-patches/<version>-optional/ (by number,
-`0005`, or file name), after the default ones, into an out folder of its own (`<version>-clang-0005\` for 0005),
+-Optional <name>[,<name>] also applies those patches from tools/godot-patches/<version>-optional/ (by number
+or file name; none exist for 4.8 yet), after the default ones, into an out folder of its own (`4.8-clang-<number>\`),
 so the default template is never overwritten; a run without it is unchanged. -DryRun prints the patch list and
 out folder and stops before touching the source.
 
@@ -25,9 +25,9 @@ out folder and stops before touching the source.
 powershell -ExecutionPolicy Bypass -File tools\godot\build_template.ps1
 powershell -ExecutionPolicy Bypass -File tools\godot\build_template.ps1 -Compiler msvc
 powershell -ExecutionPolicy Bypass -File tools\godot\build_template.ps1 -Jobs 4 -BuildDir D:\godot-build
-powershell -ExecutionPolicy Bypass -File tools\godot\build_template.ps1 -Optional 0005 -Jobs 8
 #>
 param(
+	[ValidateSet("4.8")][string]$GodotVersion = "4.8",  # Zenith runs on Godot 4.8 only
 	[ValidateSet("clang", "msvc")][string]$Compiler = "clang",
 	[string]$BuildDir = "",
 	[int]$Jobs = 0,
@@ -41,10 +41,13 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-# Pinned Godot: the tag and the commit it must point at (github.com/godotengine/godot, 4.7.2-stable).
-$Version = "4.7.2"
-$Tag = "4.7.2-stable"
-$Commit = "ed1daf0bf001b61586d9930840f2f1394092c079"
+# Pinned Godot versions: tag and commit each must point at (github.com/godotengine/godot).
+$PinnedVersions = @{
+	"4.8"   = @{ Tag = "4.8-stable";   Commit = "6b1d9928daae3867beddb1110a99468b4b09cf34" }
+}
+$Version = $GodotVersion
+$Tag = $PinnedVersions[$Version].Tag
+$Commit = $PinnedVersions[$Version].Commit
 
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 # The main checkout (worktrees share it): its art-src\ holds the source, dependencies and objects once.
@@ -63,7 +66,7 @@ $Patches = Join-Path $Repo "tools\godot-patches\$Version"
 $OptionalDir = Join-Path $Repo "tools\godot-patches\$Version-optional"
 
 # Patch list: every default patch in name order, then the optional ones asked for (in name order). Each
-# optional patch adds its number to the flavour (0005-pump-takes-no-tasks: -0005), so its
+# optional patch adds its number to the flavour (e.g. 0005-name.patch: -0005), so its
 # template, log and batch never replace the default build's.
 $patchFiles = @(Get-ChildItem $Patches -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name)
 $optionalFiles = @()

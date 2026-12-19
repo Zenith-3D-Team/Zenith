@@ -32,11 +32,16 @@ layout(set = 0, binding = 1) uniform sampler2D velocity_in;
 layout(rg16f, set = 0, binding = 2) uniform restrict writeonly image2D velocity_out;
 layout(set = 0, binding = 3) uniform sampler2D color_buffer;
 layout(r8, set = 0, binding = 4) uniform restrict writeonly image2D reactive_out;
+layout(r32f, set = 0, binding = 5) uniform restrict writeonly image2D depth_out;
 
 layout(push_constant, std430) uniform Params {
 	highp mat4 reprojection_matrix;
 	vec2 resolution;
-	vec2 pad; // x: the reactive mask's ceiling (0.9 as Godot's FSR 2.2)
+	vec2 pad; // x: the reactive mask's ceiling (0.9 as Godot's FSR 2.2), y: write_reactive (> 0.5)
+	float z_near;
+	float z_far;
+	float remap_ortho_depth;
+	float _pad2;
 }
 params;
 
@@ -51,15 +56,34 @@ void main() {
 		return;
 	}
 	vec2 velocity = texelFetch(velocity_in, pos, 0).xy;
-	if (all(lessThanEqual(velocity, vec2(-1.0f, -1.0f)))) {
-		float depth = texelFetch(depth_buffer, pos, 0).x;
+	bool need_mv = all(lessThanEqual(velocity, vec2(-1.0f, -1.0f)));
+	bool do_remap = params.remap_ortho_depth > 0.5f;
+	float depth = 0.0f;
+	if (need_mv || do_remap) {
+		depth = texelFetch(depth_buffer, pos, 0).x;
+	}
+	if (need_mv) {
 		vec2 uv = (vec2(pos) + 0.5f) / params.resolution;
 		velocity = derive_motion_vector(uv, depth, params.reprojection_matrix);
 	}
 	imageStore(velocity_out, pos, vec4(velocity, 0.0f, 0.0f));
 	// Godot's FSR 2.2 reads its reactive mask from the colour buffer's alpha (get_internal_texture_reactive, clamped
 	// to 0.9 by FFX_FSR2_OPTION_GODOT_REACTIVE_MASK_CLAMP); the looks and belt_reactive.gdshader write it there.
-	imageStore(reactive_out, pos, vec4(min(texelFetch(color_buffer, pos, 0).a, params.pad.x), 0.0f, 0.0f, 0.0f));
+	if (params.pad.y > 0.5f) {
+		imageStore(reactive_out, pos, vec4(min(texelFetch(color_buffer, pos, 0).a, params.pad.x), 0.0f, 0.0f, 0.0f));
+	}
+	if (do_remap) {
+		float d_clamped = clamp(depth, 0.0f, 1.0f);
+		float d_persp = 0.0f;
+		if (d_clamped >= 1.0f) {
+			d_persp = 1.0f;
+		} else if (d_clamped > 0.0f) {
+			float z_view = mix(params.z_far, params.z_near, d_clamped);
+			float denom = z_view * max(params.z_far - params.z_near, 1e-5f);
+			d_persp = clamp((params.z_near * (params.z_far - z_view)) / max(denom, 1e-5f), 0.0f, 1.0f);
+		}
+		imageStore(depth_out, pos, vec4(d_persp, 0.0f, 0.0f, 0.0f));
+	}
 }
 )";
 
@@ -67,7 +91,12 @@ struct FillPush {
 	float reprojection[16];
 	float resolution[2];
 	float pad[2];
+	float z_near;
+	float z_far;
+	float remap_ortho_depth;
+	float _pad2;
 };
+static_assert(sizeof(FillPush) == 96, "FillPush std430 size");
 
 std::string MotionFill::problem() const {
 	std::lock_guard<std::mutex> lock(text_lock);
@@ -173,8 +202,68 @@ RID MotionFill::process(RenderingDevice *p_rd, const Dictionary &p_inputs) {
 			return velocity;
 		}
 	}
+	// Binding 5 (depth_out): 1x1 dummy R32F in perspective (zero full-res VRAM); full-res R32F lazily in ortho.
+	RID depth_out_rid;
+	if (remap_ortho_depth) {
+		if (!remapped_depth_.is_valid() || !p_rd->texture_is_valid(remapped_depth_) || remapped_w != size.x || remapped_h != size.y) {
+			if (uniform_set.is_valid() && p_rd->uniform_set_is_valid(uniform_set)) {
+				p_rd->free_rid(uniform_set);
+			}
+			uniform_set = RID();
+			if (remapped_depth_.is_valid() && p_rd->texture_is_valid(remapped_depth_)) {
+				p_rd->free_rid(remapped_depth_);
+			}
+			Ref<RDTextureFormat> df;
+			df.instantiate();
+			df->set_format(RenderingDevice::DATA_FORMAT_R32_SFLOAT);
+			df->set_width(uint32_t(size.x));
+			df->set_height(uint32_t(size.y));
+			df->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice::TEXTURE_USAGE_STORAGE_BIT);
+			Ref<RDTextureView> dv;
+			dv.instantiate();
+			remapped_depth_ = p_rd->texture_create(df, dv);
+			remapped_w = size.x;
+			remapped_h = size.y;
+			if (!remapped_depth_.is_valid()) {
+				remapped_w = remapped_h = 0;
+				failed = true;
+				set_problem("the remapped ortho depth texture wasn't made: raw velocity handed over");
+				return velocity;
+			}
+		}
+		depth_out_rid = remapped_depth_;
+	} else {
+		if (remapped_depth_.is_valid()) {
+			if (uniform_set.is_valid() && p_rd->uniform_set_is_valid(uniform_set)) {
+				p_rd->free_rid(uniform_set);
+			}
+			uniform_set = RID();
+			if (p_rd->texture_is_valid(remapped_depth_)) {
+				p_rd->free_rid(remapped_depth_);
+			}
+			remapped_depth_ = RID();
+			remapped_w = remapped_h = 0;
+		}
+		if (!dummy_depth.is_valid() || !p_rd->texture_is_valid(dummy_depth)) {
+			Ref<RDTextureFormat> df;
+			df.instantiate();
+			df->set_format(RenderingDevice::DATA_FORMAT_R32_SFLOAT);
+			df->set_width(1);
+			df->set_height(1);
+			df->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice::TEXTURE_USAGE_STORAGE_BIT);
+			Ref<RDTextureView> dv;
+			dv.instantiate();
+			dummy_depth = p_rd->texture_create(df, dv);
+			if (!dummy_depth.is_valid()) {
+				failed = true;
+				set_problem("the dummy depth texture wasn't made: raw velocity handed over");
+				return velocity;
+			}
+		}
+		depth_out_rid = dummy_depth;
+	}
 	// Godot's buffers are remade on resize (and the uniform set freed with them): a new set when any changed.
-	if (!uniform_set.is_valid() || !p_rd->uniform_set_is_valid(uniform_set) || set_depth != depth || set_velocity != velocity || set_texture != texture || set_color != color) {
+	if (!uniform_set.is_valid() || !p_rd->uniform_set_is_valid(uniform_set) || set_depth != depth || set_velocity != velocity || set_texture != texture || set_color != color || set_depth_out != depth_out_rid) {
 		if (uniform_set.is_valid() && p_rd->uniform_set_is_valid(uniform_set)) {
 			p_rd->free_rid(uniform_set);
 		}
@@ -206,17 +295,24 @@ RID MotionFill::process(RenderingDevice *p_rd, const Dictionary &p_inputs) {
 		u_react->set_uniform_type(RenderingDevice::UNIFORM_TYPE_IMAGE);
 		u_react->set_binding(4);
 		u_react->add_id(reactive);
+		Ref<RDUniform> u_depth_out;
+		u_depth_out.instantiate();
+		u_depth_out->set_uniform_type(RenderingDevice::UNIFORM_TYPE_IMAGE);
+		u_depth_out->set_binding(5);
+		u_depth_out->add_id(depth_out_rid);
 		TypedArray<Ref<RDUniform>> uniforms;
 		uniforms.push_back(u_depth);
 		uniforms.push_back(u_velocity);
 		uniforms.push_back(u_out);
 		uniforms.push_back(u_color);
 		uniforms.push_back(u_react);
+		uniforms.push_back(u_depth_out);
 		uniform_set = p_rd->uniform_set_create(uniforms, shader, 0);
 		set_depth = depth;
 		set_velocity = velocity;
 		set_texture = texture;
 		set_color = color;
+		set_depth_out = depth_out_rid;
 		if (!uniform_set.is_valid()) {
 			failed = true;
 			set_problem("the fill pass's inputs couldn't be bound: raw velocity handed over");
@@ -233,6 +329,11 @@ RID MotionFill::process(RenderingDevice *p_rd, const Dictionary &p_inputs) {
 	push.resolution[0] = float(size.x);
 	push.resolution[1] = float(size.y);
 	push.pad[0] = reactive_max;
+	push.pad[1] = write_reactive ? 1.0f : 0.0f;
+	push.z_near = float(p_inputs.get("z_near", 0.05));
+	push.z_far = float(p_inputs.get("z_far", 4000.0));
+	push.remap_ortho_depth = remap_ortho_depth ? 1.0f : 0.0f;
+	push._pad2 = 0.0f;
 	PackedByteArray bytes;
 	bytes.resize(sizeof(FillPush));
 	memcpy(bytes.ptrw(), &push, sizeof(FillPush));
@@ -251,13 +352,19 @@ RID MotionFill::process(RenderingDevice *p_rd, const Dictionary &p_inputs) {
 static void free_fill_rids(const Array &p_rids) {
 	RenderingServer *rs = RenderingServer::get_singleton();
 	RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
-	if (!rd || p_rids.size() < 6) {
+	if (!rd || p_rids.size() < 8) {
 		return;
 	}
 	const RID set = p_rids[0], texture = p_rids[1], pipeline = p_rids[2], sampler = p_rids[3], shader = p_rids[4];
-	const RID reactive = p_rids[5];
+	const RID reactive = p_rids[5], remapped_depth = p_rids[6], dummy_depth = p_rids[7];
 	if (set.is_valid() && rd->uniform_set_is_valid(set)) {
 		rd->free_rid(set);
+	}
+	if (remapped_depth.is_valid() && rd->texture_is_valid(remapped_depth)) {
+		rd->free_rid(remapped_depth);
+	}
+	if (dummy_depth.is_valid() && rd->texture_is_valid(dummy_depth)) {
+		rd->free_rid(dummy_depth);
 	}
 	if (reactive.is_valid() && rd->texture_is_valid(reactive)) {
 		rd->free_rid(reactive);
@@ -277,7 +384,7 @@ static void free_fill_rids(const Array &p_rids) {
 }
 
 void MotionFill::release() {
-	if (!shader.is_valid() && !texture.is_valid() && !sampler.is_valid()) {
+	if (!shader.is_valid() && !texture.is_valid() && !sampler.is_valid() && !remapped_depth_.is_valid() && !dummy_depth.is_valid()) {
 		return;
 	}
 	Array rids;
@@ -287,9 +394,12 @@ void MotionFill::release() {
 	rids.push_back(sampler);
 	rids.push_back(shader);
 	rids.push_back(reactive);
-	uniform_set = texture = pipeline = sampler = shader = reactive = RID();
-	set_depth = set_velocity = set_texture = set_color = RID();
+	rids.push_back(remapped_depth_);
+	rids.push_back(dummy_depth);
+	uniform_set = texture = pipeline = sampler = shader = reactive = remapped_depth_ = dummy_depth = RID();
+	set_depth = set_velocity = set_texture = set_color = set_depth_out = RID();
 	tex_w = tex_h = 0;
+	remapped_w = remapped_h = 0;
 	failed = false;
 	RenderingServer *rs = RenderingServer::get_singleton();
 	if (rs) {

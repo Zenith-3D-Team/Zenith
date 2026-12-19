@@ -86,8 +86,10 @@ func _initialize() -> void:
 	var nat: RefCounted = null
 	if NativeLibrary.ensure() and ClassDB.class_exists("InserterArmsNative"):
 		nat = ClassDB.instantiate("InserterArmsNative")
-	else:
-		print("inserter_rest_index_test: InserterArmsNative not built, the native half skipped")
+	if nat == null:
+		print("inserter_rest_index_test: InserterArmsNative not built, skipped")
+		quit(0)
+		return
 	root.add_child(world)
 	_proto(1, "inserter", "inserter")
 	_proto(2, "long-handed-inserter", "inserter")
@@ -152,11 +154,10 @@ func _initialize() -> void:
 	ModelLibrary.placed("inserter", "inserter", 0, {}, Vector3.ZERO)
 	Arms._platform_lift("inserter", 0)
 	var old := _arms(nat)
-	var idx_gd := _arms(null)
 	var idx_nat := _arms(nat)
 	var idx_job := _arms(nat)  # (--rest-arms-job) the index and the rebuilds in one native call each
 	# One live arm in the first chunk: left out of the resting arms.
-	for a: Arms in [old, idx_gd, idx_nat, idx_job]:
+	for a: Arms in [old, idx_nat, idx_job]:
 		for r: Rec in (world.chunks[CHUNKS[0]] as Chunk).entities.values():
 			if r.proto_id == 2:
 				a._rest_live[r.unit] = CHUNKS[0]
@@ -167,30 +168,25 @@ func _initialize() -> void:
 		_inject(old)
 		check(old._rest_chunk(c), "old _rest_chunk %s done" % c)
 		Arms.rest_index = true
-		_inject(idx_gd)
-		check(idx_gd._rest_chunk(c), "indexed (GDScript) _rest_chunk %s done" % c)
-		if nat != null:
-			Arms.rest_job = false
-			_inject(idx_nat)
-			check(idx_nat._rest_chunk(c), "indexed (native) _rest_chunk %s done" % c)
-			Arms.rest_job = true
-			_inject(idx_job)
-			check(idx_job._rest_chunk(c), "indexed (native, one call) _rest_chunk %s done" % c)
-			check(idx_job._rest_chunk(c), "indexed (native, one call) _rest_chunk %s done again" % c)
-	_compare("indexed, GDScript", old, idx_gd, all_chunks)
-	if nat != null:
-		_compare("indexed, native", old, idx_nat, all_chunks)
-		_compare("indexed, native, one call", old, idx_job, all_chunks)
-		_compare_exact("one call vs a call a model", idx_nat, idx_job, all_chunks)
-		_test_job_index(idx_gd, idx_job, all_chunks)
-		_test_job_walk(idx_nat, idx_job, all_chunks)
+		Arms.rest_job = false
+		_inject(idx_nat)
+		check(idx_nat._rest_chunk(c), "indexed (native) _rest_chunk %s done" % c)
+		Arms.rest_job = true
+		_inject(idx_job)
+		check(idx_job._rest_chunk(c), "indexed (native, one call) _rest_chunk %s done" % c)
+		check(idx_job._rest_chunk(c), "indexed (native, one call) _rest_chunk %s done again" % c)
+	_compare("indexed, native", old, idx_nat, all_chunks)
+	_compare("indexed, native, one call", old, idx_job, all_chunks)
+	_compare_exact("one call vs a call a model", idx_nat, idx_job, all_chunks)
+	_test_job_index(idx_nat, idx_job, all_chunks)
+	_test_job_walk(idx_nat, idx_job, all_chunks)
 	check(old.rest_index_builds == 0, "the old path builds no index (%d)" % old.rest_index_builds)
-	check(idx_gd.rest_index_builds == all_chunks.size(), "one index a chunk (%d)" % idx_gd.rest_index_builds)
+	check(idx_nat.rest_index_builds == all_chunks.size(), "one index a chunk (%d)" % idx_nat.rest_index_builds)
 
-	_test_belt_at(old, idx_gd, rng)
-	_test_drop(idx_gd)
-	_test_shadows()
-	_bench(old, idx_gd, idx_nat if nat != null else null, idx_job if nat != null else null)
+	_test_belt_at(old, idx_nat, rng)
+	_test_drop(idx_nat)
+	_test_shadows(nat)
+	_bench(old, idx_nat, idx_job)
 	Arms.rest_index = true
 	Arms.rest_job = true
 	print("inserter_rest_index_test: %d passed, %d failed" % [passes, fails])
@@ -205,7 +201,6 @@ func _arms(nat: RefCounted) -> Arms:
 	a.protos = protos
 	a.eprops = eprops
 	a._native = nat
-	a._native_tried = true
 	_inject(a)
 	return a
 
@@ -348,8 +343,8 @@ func _test_drop(idx: Arms) -> void:
 	check(idx.rest_index_builds == builds + 1, "the prototypes' version moving on makes it again")
 
 
-func _test_shadows() -> void:
-	var a := _arms(null)
+func _test_shadows(nat: RefCounted) -> void:
+	var a := _arms(nat)
 	Arms.rest_index = true
 	for i in 70:
 		var c := Vector2i(100 + i, 0)
@@ -369,7 +364,7 @@ func _test_shadows() -> void:
 			on += 1
 	check(on == 70, "their shadows set (%d)" % on)
 	Arms.rest_index = false
-	var b := _arms(null)
+	var b := _arms(nat)
 	b._rest_3d_mmis = a._rest_3d_mmis
 	b._sync_rest_3d_shadows()
 	check(b._rest_3d_shadow.size() == 70, "off: every chunk every frame (%d)" % b._rest_3d_shadow.size())
@@ -378,17 +373,14 @@ func _test_shadows() -> void:
 	Arms.rest_index = true
 
 
-func _bench(old: Arms, idx_gd: Arms, idx_nat: Arms, idx_job: Arms) -> void:
+func _bench(old: Arms, idx_nat: Arms, idx_job: Arms) -> void:
 	for c: Vector2i in [CHUNKS[1], RIG_CHUNK]:
-		_bench_chunk(c, "all four ways" if c != RIG_CHUNK else "rigs only", old, idx_gd, idx_nat, idx_job)
+		_bench_chunk(c, "all four ways" if c != RIG_CHUNK else "rigs only", old, idx_nat, idx_job)
 
 
-func _bench_chunk(c: Vector2i, what: String, old: Arms, idx_gd: Arms, idx_nat: Arms, idx_job: Arms) -> void:
-	var runs := [["old (every entity, GDScript)", old, false, false], ["indexed, GDScript", idx_gd, true, false]]
-	if idx_nat != null:
-		runs.append(["indexed, native", idx_nat, true, false])
-	if idx_job != null:
-		runs.append(["indexed, native, one call (--rest-arms-job)", idx_job, true, true])
+func _bench_chunk(c: Vector2i, what: String, old: Arms, idx_nat: Arms, idx_job: Arms) -> void:
+	var runs := [["old (every entity, native)", old, false, false], ["indexed, native", idx_nat, true, false],
+		["indexed, native, one call (--rest-arms-job)", idx_job, true, true]]
 	for run: Array in runs:
 		Arms.rest_index = run[2]
 		Arms.rest_job = run[3]

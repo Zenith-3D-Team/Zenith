@@ -197,7 +197,9 @@ sp_char = spawn("character", 0.5, 0.5, force="player")
 F.make_player(sp_char)
 send({"t": "hello", "v": 1, "sid": "s9", "w": 1, "pn": "player"})
 tick(4)
-take()
+_sp_msgs = take()
+if "st_sounds" not in globals():
+    st_parts, st_sounds, st_lists, _, _ = steps_of(_sp_msgs)
 check(F.freeplay.disable_crashsite is None and not g.package.loaded["scripts.takeover"].no_crash_site(),
       "L13: single-player keeps freeplay's intro (the bridge never turns its crash site off there)")
 check(same(g.storage.f3d.puppet, sp_char) and not g.storage.f3d.zenith_owner, "L13: and its player plays as before")

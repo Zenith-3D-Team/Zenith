@@ -41,6 +41,7 @@ const OPTIONS := {
 	"map/show_signals": [false],
 	"map/show_recipes": [false],
 	"map/show_pollution": [false],
+	"map/show_resources": [true],
 }
 ## The map view switches in Factorio's order, with Factorio's names ([gui-map-view-settings]).
 const MAP_LAYERS := [
@@ -53,6 +54,7 @@ const MAP_LAYERS := [
 	["map/show_signals", "Rail signal states"],
 	["map/show_recipes", "Recipe icons"],
 	["map/show_pollution", "Pollution"],
+	["map/show_resources", "Resources"],
 ]
 
 static var _shared = null

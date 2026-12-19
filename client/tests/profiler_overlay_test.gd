@@ -412,6 +412,93 @@ func _test_addon_split() -> void:
 	main.free()
 
 
+## --spike-log-path=<path> (default user://debug/spikes.log), writing to a custom temp path, and 8 MB size cap.
+func _test_spike_log_path_and_cap() -> void:
+	check(DebugOverlay.spike_arg_path(PackedStringArray()) == DebugOverlay.SPIKE_PATH,
+		"spike_arg_path default is SPIKE_PATH")
+	check(DebugOverlay.spike_arg_path(PackedStringArray(["--spike-log-path="])) == DebugOverlay.SPIKE_PATH,
+		"spike_arg_path empty falls back to SPIKE_PATH")
+	check(DebugOverlay.spike_arg_path(PackedStringArray(["--spike-log-path=user://debug/a.log", "--spike-log-path=user://debug/b.log"])) == "user://debug/b.log",
+		"spike_arg_path last flag wins")
+
+	var custom_path := ProjectSettings.globalize_path("user://debug/sub_custom/spikes_custom.log")
+	if FileAccess.file_exists(custom_path):
+		DirAccess.remove_absolute(custom_path)
+	var overlay: DebugOverlay = DebugOverlay.new()
+	root.add_child(overlay)
+	overlay.spike_path = custom_path
+	overlay.spike_log = true
+	overlay._spike_write("custom line test")
+	overlay.spike_log = false
+	check(FileAccess.file_exists(custom_path), "custom spike_path file created with parent dirs")
+	var custom_text := FileAccess.get_file_as_string(custom_path)
+	check(custom_text.contains("# spike log on:") and custom_text.contains("custom line test") and custom_text.contains("# spike log off"),
+		"custom spike_path contains header, line, and footer")
+
+	# Size cap enforcement (> SPIKE_MAX_BYTES): stops writing after writing cap sentinel line
+	var cap_path := ProjectSettings.globalize_path("user://debug/sub_custom/spikes_cap.log")
+	var f := FileAccess.open(cap_path, FileAccess.WRITE)
+	if f != null:
+		var chunk := PackedByteArray()
+		chunk.resize(65536)
+		chunk.fill(65)  # 'A'
+		var blocks := int(DebugOverlay.SPIKE_MAX_BYTES / 65536) + 1
+		for _i in blocks:
+			f.store_buffer(chunk)
+		f.close()
+	DebugOverlay.spike_rotate = false  # (--spike-log-rotate=off: the cap counts the whole file, as before)
+	overlay.spike_path = cap_path
+	overlay.spike_log = true
+	check(overlay._spike_file == null, "spike log over SPIKE_MAX_BYTES closes file and stops")
+	overlay._spike_write("must not be written after cap")
+	overlay.spike_log = false
+	var cap_file := FileAccess.open(cap_path, FileAccess.READ)
+	var tail_str := ""
+	if cap_file != null:
+		cap_file.seek(maxi(0, cap_file.get_length() - 256))
+		tail_str = cap_file.get_as_text()
+		cap_file.close()
+	check(tail_str.contains("# spike log full (8 MB): stopped") and not tail_str.contains("must not be written after cap"),
+		"spike log cap writes sentinel and ignores further lines")
+	# (--spike-log-rotate, default on) the same full log is moved to <name>.1.log when the log opens and this session
+	# writes a fresh one; a log under half the cap is appended to and the cap counts only this session's bytes.
+	DirAccess.remove_absolute(cap_path)
+	var rot_path := ProjectSettings.globalize_path("user://debug/sub_custom/spikes_rot.log")
+	var rot_old := ProjectSettings.globalize_path("user://debug/sub_custom/spikes_rot.1.log")
+	for pth: String in [rot_path, rot_old]:
+		if FileAccess.file_exists(pth):
+			DirAccess.remove_absolute(pth)
+	f = FileAccess.open(rot_path, FileAccess.WRITE)
+	if f != null:
+		var chunk2 := PackedByteArray()
+		chunk2.resize(65536)
+		chunk2.fill(66)  # 'B'
+		for _i in int(DebugOverlay.SPIKE_MAX_BYTES / 65536) + 1:
+			f.store_buffer(chunk2)
+		f.close()
+	DebugOverlay.spike_rotate = true
+	overlay.spike_path = rot_path
+	overlay.spike_log = true
+	check(overlay._spike_file != null, "rotate: a log full from past sessions no longer stops this one")
+	overlay._spike_write("written after rotation")
+	overlay.spike_log = false
+	check(FileAccess.file_exists(rot_old) and FileAccess.open(rot_old, FileAccess.READ).get_length() > DebugOverlay.SPIKE_MAX_BYTES,
+		"rotate: the full log kept as <name>.1.log")
+	var rot_text := FileAccess.get_file_as_string(rot_path)
+	check(rot_text.begins_with("# spike log on:") and rot_text.contains("written after rotation") and rot_text.length() < 4096,
+		"rotate: this session's log starts fresh (%d bytes)" % rot_text.length())
+	check(not DebugOverlay.spike_rotate_file(rot_path, DebugOverlay.SPIKE_MAX_BYTES / 2), "rotate: a small log is not moved")
+	# a small log is appended to; the cap counts from where this session began
+	overlay.spike_path = rot_path
+	overlay.spike_log = true
+	check(overlay._spike_file != null and overlay._spike_base > 0, "rotate: a small log appended to (base %d)" % overlay._spike_base)
+	overlay.spike_log = false
+	DirAccess.remove_absolute(rot_path)
+	DirAccess.remove_absolute(rot_old)
+	DirAccess.remove_absolute(custom_path)
+	overlay.free()
+
+
 func _initialize() -> void:
 	TestEnv.isolate("profiler-overlay-test")
 	_run.call_deferred()
@@ -426,6 +513,7 @@ func _run() -> void:
 	_test_spike_log()
 	_test_spike_render()
 	await _test_addon_split()
+	_test_spike_log_path_and_cap()
 
 	await process_frame
 	print("profiler_overlay_test: %s" % ("PASS" if fails == 0 else "%d FAILED" % fails))

@@ -50,6 +50,7 @@ const CONE_TYPES := {"tree": true, "plant": true}
 ## lifts them the one tile up the screen Factorio draws them.
 ## How far a waiting rocket's base sits below the ground (its model is 16.9 tiles tall).
 const ROCKET_SINK := 15.5
+static var rocket_sink := ROCKET_SINK  # Current pack, updated by Rockets on a model switch.
 ## Heights movers are drawn at by type. Robots fly well above the buildings, as Factorio draws them
 ## (H11: at 1.2 they skimmed the machines). A rocket waiting in its silo stands down in the shaft with
 ## only its nose in the open hatch, under the silo's rim (H6: at the ground it towered 17 tiles over the silo); rockets.gd
@@ -76,7 +77,7 @@ static func height_for(proto: ProtoDB.EntityProto) -> float:
 
 
 static func flying_height(type: String) -> float:
-	return FLYING.get(type, 0.0)
+	return -rocket_sink if type == "rocket-silo-rocket" else FLYING.get(type, 0.0)
 
 
 ## Positive flight height for hover previews, ghosts, blueprints and sprite stand-ins (excludes sunken rockets).
@@ -241,3 +242,50 @@ static func placeholder_transform(proto: ProtoDB.EntityProto, pos: Vector2, dire
 	var turn := Basis(Vector3.UP, yaw)
 	var origin := Vector3(pos.x, y, pos.y) + turn * Vector3(c.x, height * 0.5, c.y)
 	return Transform3D(turn * Basis.from_scale(Vector3(size.x, height, size.y)), origin)
+
+
+const SSCS_CONTACT_SHADOW_SETTING := "rendering/lights_and_shadows/contact_shadow/enabled"
+const AO_MULTIBOUNCE_SETTING := "rendering/lights_and_shadows/multi_bounce_occlusion/enabled"
+
+
+## Active item/contact shadow mode (`--item-contact=sscs|mesh|off`). Defaults to `"sscs"` (Godot 4.8's
+## Screen-Space Contact Shadows on the sun); `mesh` restores the mesh decal boxes, `off` neither.
+static func item_contact_mode() -> String:
+	var raw := Switches.value("--item-contact", "").to_lower()
+	if raw == "off":
+		return "off"
+	if raw == "mesh":
+		return "mesh"
+	return "sscs"
+
+
+## True when Godot 4.8's Screen-Space Contact Shadows are the item/contact mode (`--item-contact`, default sscs).
+static func sscs_active() -> bool:
+	return item_contact_mode() == "sscs"
+
+
+## Configures Godot 4.8's Screen-Space Contact Shadows on `sun` and its project setting.
+static func configure_sun_contact_shadows(sun: DirectionalLight3D, enable: Variant = null, blur: float = 0.5) -> bool:
+	var active: bool = bool(enable) if enable != null else sscs_active()
+	ProjectSettings.set_setting(SSCS_CONTACT_SHADOW_SETTING, active)
+	if sun == null:
+		return false
+	sun.set(&"shadow_contact_shadows_allow", active)
+	sun.set(&"shadow_contact_shadows_blur", blur)
+	return active
+
+
+## True when SSAO is enabled (if `env` is given) and `--ao-multibounce=off` is not set.
+static func ao_multibounce_active(env: Environment = null) -> bool:
+	if not Switches.on("--ao-multibounce"):
+		return false
+	if env != null and not env.ssao_enabled:
+		return false
+	return true
+
+
+## Applies Godot 4.8's multi-bounce AO (its project setting) dynamically when SSAO is active.
+static func configure_ao_multibounce(env: Environment) -> bool:
+	var wanted := ao_multibounce_active(env)
+	ProjectSettings.set_setting(AO_MULTIBOUNCE_SETTING, wanted)
+	return wanted

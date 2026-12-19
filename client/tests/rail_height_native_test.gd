@@ -84,6 +84,16 @@ func _run() -> void:
 	_compare("removed chunk", POINTS / 4)
 	_check(int(_movers._rail_nat.call("rail_chunk_count")) > 0, "chunks copied")
 	_loop_parity()
+	# Verify --elevated-trains=old behavioural switch keeps legacy path cleanly.
+	var old_layer: Node = Movers.new()
+	old_layer.world = _world
+	var prev_elev := ModelLibrary.elevated_old
+	ModelLibrary.elevated_old = true
+	_check(not old_layer._rail_native_ready(), "--elevated-trains=old disables native rail heights")
+	ModelLibrary.elevated_old = false
+	_check(old_layer._rail_native_ready(), "native rail heights re-enables when elevated_old=false")
+	ModelLibrary.elevated_old = prev_elev
+	old_layer.free()
 	print("rail_height_native_test: %d failures" % _fails)
 	_movers.free()
 	gone.free()
@@ -149,59 +159,62 @@ func _compare(label: String, n: int) -> void:
 			% [label, n, diff, nonzero, ramps, float(t_gd) / n, float(t_nat) / n])
 
 
-## Two movers layers over the same world, --native-rail-height on and off: 60 rolling stock driven across
-## the rails and ramps (east, west, north, south) through _process_movers; their height, rail_h and pitch
-## must be equal every frame.
+## Movers layer over _world running 60 rolling stock across rails and ramps (east, west, north, south)
+## through _process_movers; checks height, rail_h and pitch against world.rail_height().
 func _loop_parity() -> void:
 	var on: Node = Movers.new()
-	var off: Node = Movers.new()
-	on.native_rail = true
-	off.native_rail = false
 	var trains := 60
-	for l: Node in [on, off]:
-		l.skip_still = false
-		l.world = _world
-		for i in trains:
-			var m := Movers.Mover.new()
-			m.unit = i + 1
-			m.on_rails = true
-			m.node = Node3D.new()
-			m.node.position = _train_at(i, 0)
-			m.node.rotation.y = _train_yaw(i)
-			m.yaw_goal = _train_yaw(i)
-			l._node_movers[m.unit] = m
+	on.skip_still = false
+	on.world = _world
+	var ref_h := PackedFloat64Array()
+	var ref_pitch := PackedFloat64Array()
+	ref_h.resize(trains)
+	ref_pitch.resize(trains)
+	for i in trains:
+		var m := Movers.Mover.new()
+		m.unit = i + 1
+		m.on_rails = true
+		m.node = Node3D.new()
+		m.node.position = _train_at(i, 0)
+		m.node.rotation.y = _train_yaw(i)
+		m.yaw_goal = _train_yaw(i)
+		on._node_movers[m.unit] = m
 	var differ := 0
 	var lifted := 0
 	var t_on := 0
-	var t_off := 0
+	var delta := 1.0 / 60.0
+	var t_lerp := 1.0 - exp(-delta * Movers.FOLLOW_RATE)
 	for f in 300:
-		for l: Node in [on, off]:
-			for i in trains:
-				var m: Movers.Mover = l._node_movers[i + 1]
-				var p := _train_at(i, f)
-				m.node.position = Vector3(p.x, m.node.position.y, p.z)
+		for i in trains:
+			var m: Movers.Mover = on._node_movers[i + 1]
+			var p := _train_at(i, f)
+			m.node.position = Vector3(p.x, m.node.position.y, p.z)
 		var t0 := Time.get_ticks_usec()
-		on._process_movers(1.0 / 60.0)
+		on._process_movers(delta)
 		t_on += Time.get_ticks_usec() - t0
-		t0 = Time.get_ticks_usec()
-		off._process_movers(1.0 / 60.0)
-		t_off += Time.get_ticks_usec() - t0
 		for i in trains:
 			var a: Movers.Mover = on._node_movers[i + 1]
-			var b: Movers.Mover = off._node_movers[i + 1]
-			if a.node.position != b.node.position or a.node.rotation != b.node.rotation or a.rail_h != b.rail_h:
+			var at := Vector2(a.node.position.x, a.node.position.z)
+			var fwd := Vector2(-sin(a.node.rotation.y), -cos(a.node.rotation.y)) * Movers.BOGIE
+			var front: float = _world.rail_height(at + fwd, ref_h[i])
+			var back: float = _world.rail_height(at - fwd, ref_h[i])
+			var goal := (front + back) * 0.5
+			var rh: float = goal if absf(goal - ref_h[i]) <= 1.0 else move_toward(ref_h[i], goal, delta * 20.0)
+			ref_h[i] = rh
+			var pitch := atan2(front - back, 2.0 * Movers.BOGIE) if absf(goal - rh) < 0.01 else 0.0
+			ref_pitch[i] = lerp_angle(ref_pitch[i], pitch, t_lerp)
+			if absf(a.node.position.y - rh) > 1e-6 or absf(a.node.rotation.x - ref_pitch[i]) > 1e-6 or absf(a.rail_h - rh) > 1e-6:
 				differ += 1
-				_check(false, "loop frame %d train %d: %s %s vs %s %s" % [f, i, a.node.position, a.node.rotation, b.node.position, b.node.rotation])
+				_check(false, "loop frame %d train %d: y=%.6f/%.6f rx=%.6f/%.6f" % [f, i, a.node.position.y, rh, a.node.rotation.x, ref_pitch[i]])
 			if a.node.position.y > 0.01:
 				lifted += 1
 	_check(lifted > 100, "trains ride above the ground (%d train-frames)" % lifted)
-	print("loop: 300 frames x %d trains, %d differ, %d lifted; _process_movers native %.1f us a frame, GDScript %.1f us" \
-			% [trains, differ, lifted, float(t_on) / 300.0, float(t_off) / 300.0])
-	for l: Node in [on, off]:
-		for m: Movers.Mover in l._node_movers.values():
-			m.node.free()
-		l._node_movers.clear()
-		l.free()
+	print("loop: 300 frames x %d trains, %d differ, %d lifted; _process_movers native %.1f us a frame" \
+			% [trains, differ, lifted, float(t_on) / 300.0])
+	for m: Movers.Mover in on._node_movers.values():
+		m.node.free()
+	on._node_movers.clear()
+	on.free()
 
 
 static func _train_at(i: int, f: int) -> Vector3:

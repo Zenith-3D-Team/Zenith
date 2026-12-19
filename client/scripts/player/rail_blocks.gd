@@ -9,6 +9,7 @@ const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 ## --rail-signal-blocks=off: disable signal-block segment overlays and bridge `rblk` queries.
 static var enabled := not (Switches.has("--rail-signal-blocks=off"))
@@ -75,6 +76,15 @@ var _pending_rev := {}  # unit -> rev_sig sent with the query
 var _last_query_units: Array = []
 var _last_query_rev: Array = []
 var _last_query_msec := 0
+static var _bp_native: Object = null
+
+
+static func _native() -> Object:
+	if _bp_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"BlueprintPreviewNative"):
+		_bp_native = ClassDB.instantiate(&"BlueprintPreviewNative")
+	if _bp_native != null and not bool(_bp_native.call("rail_has_data")):
+		_bp_native.call("rail_set_data", RailPlanner.data())
+	return _bp_native
 
 
 func _init() -> void:
@@ -258,85 +268,25 @@ func _gather_rails_and_signals(world: WorldMirror, at: Vector2, radius: float, i
 
 
 func _collect_spots(world: WorldMirror, rails: Array, is_stop: bool, ghost_mode: bool, eprops: Dictionary = {}) -> Array:
-	var data: Dictionary = RailPlanner.data()
-	var signals_table: Dictionary = data.get("signals", {})
-	var seen := {}
+	var nat := _native()
+	if nat == null:
+		return []
+	var cands: Array = nat.call("rail_collect_spot_candidates", rails, is_stop)
 	var out: Array = []
-	for pair in rails:
-		var rec: WorldMirror.Rec = pair[0]
-		var proto: ProtoDB.EntityProto = pair[1]
-		if is_stop:
-			if proto.type != "straight-rail" and proto.type != "legacy-straight-rail":
-				continue
-			var candidates: Array = []
-			if posmod(rec.dir, 8) == 0:
-				candidates = [[rec.pos + Vector2(2.0, 0.0), 0], [rec.pos + Vector2(-2.0, 0.0), 8]]
-			elif posmod(rec.dir, 8) == 4:
-				candidates = [[rec.pos + Vector2(0.0, 2.0), 4], [rec.pos + Vector2(0.0, -2.0), 12]]
-			for cand in candidates:
-				var spos: Vector2 = cand[0]
-				var sdir := int(cand[1])
-				var key := "%d,%d,%d,0" % [roundi(spos.x * 2.0), roundi(spos.y * 2.0), sdir]
-				if seen.has(key):
-					continue
-				seen[key] = true
-				var st := _spot_status(world, spos, true, 0, ghost_mode, eprops)
-				out.append({"pos": spos, "dir": sdir, "el": 0, "status": st})
-		else:
-			for end_info in _ends_for(proto.type, rec.dir, rec.pos):
-				var end_pos: Vector2 = end_info[0]
-				var edir := int(end_info[1])
-				var el := int(end_info[2])
-				var sig_list: Variant = signals_table.get(str(edir), [])
-				if not (sig_list is Array):
-					continue
-				for s in (sig_list as Array):
-					if not (s is Array) or (s as Array).size() < 3:
-						continue
-					var sa: Array = s
-					var spos := end_pos + Vector2(float(sa[0]), float(sa[1]))
-					var sdir := int(sa[2])
-					var key := "%d,%d,%d,%d" % [roundi(spos.x * 2.0), roundi(spos.y * 2.0), sdir, el]
-					if seen.has(key):
-						continue
-					seen[key] = true
-					var st := _spot_status(world, spos, false, el, ghost_mode, eprops)
-					out.append({"pos": spos, "dir": sdir, "el": el, "status": st})
+	for cand in cands:
+		var ca: Array = cand
+		var spos: Vector2 = ca[0]
+		var sdir := int(ca[1])
+		var el := int(ca[2])
+		var st := _spot_status(world, spos, is_stop, el, ghost_mode, eprops)
+		out.append({"pos": spos, "dir": sdir, "el": el, "status": st})
 	return out
 
 
 ## Returns [[end_pos: Vector2, end_dir: int, layer: int (0 ground, 1 elevated)], ...].
 static func _ends_for(rail_type: String, dir: int, pos: Vector2) -> Array:
-	var out: Array = []
-	if rail_type == "rail-ramp":
-		var ramp_ends: Variant = RailPlanner.data().get("ramp", [])
-		if ramp_ends is Array:
-			var turns := posmod(dir, 16) / 4
-			for e in (ramp_ends as Array):
-				if e is Array and (e as Array).size() >= 4:
-					var ea: Array = e
-					var off := Vector2(float(ea[0]), float(ea[1]))
-					for _t in turns:
-						off = Vector2(-off.y, off.x)
-					out.append([pos + off, posmod(int(ea[2]) + dir, 16), int(ea[3])])
-		return out
-	var el := 1 if rail_type.begins_with("elevated-") else 0
-	var base := RailPlanner.base_name(rail_type)
-	if base == "legacy-straight-rail":
-		base = "straight-rail"
-	elif base == "legacy-curved-rail":
-		base = "curved-rail-a"
-	var ends_table: Dictionary = RailPlanner.data().get("ends", {})
-	var key := "%s/%d" % [base, dir]
-	var raw: Variant = ends_table.get(key)
-	if raw == null and (base == "straight-rail" or base == "half-diagonal-rail"):
-		raw = ends_table.get("%s/%d" % [base, posmod(dir, 8)])
-	if raw is Array:
-		for e in (raw as Array):
-			if e is Array and (e as Array).size() >= 3:
-				var ea: Array = e
-				out.append([pos + Vector2(float(ea[0]), float(ea[1])), int(ea[2]), el])
-	return out
+	var nat := _native()
+	return nat.call("rail_ends_for", rail_type, dir, pos) if nat != null else []
 
 
 static func _solid_rect(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, eprops: Dictionary) -> Rect2:
@@ -352,12 +302,8 @@ static func _solid_rect(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, epro
 
 
 static func _ramp_blocks_spot(r: WorldMirror.Rec, spos: Vector2, half: Vector2) -> bool:
-	var uphill := CursorOverlay.dir_vector(r.dir)
-	var side := Vector2(-uphill.y, uphill.x)
-	var rel := spos - r.pos
-	var along := absf(rel.dot(uphill))
-	var across := absf(rel.dot(side))
-	return across < 0.7 + half.x and along < 7.95 + half.y
+	var nat := _native()
+	return bool(nat.call("rail_ramp_blocks_spot", r.pos, r.dir, spos, half)) if nat != null else false
 
 
 func _spot_status(world: WorldMirror, spos: Vector2, is_stop: bool, el: int, ghost_mode: bool, eprops: Dictionary = {}) -> int:
@@ -415,307 +361,26 @@ func _spot_status(world: WorldMirror, spos: Vector2, is_stop: bool, el: int, gho
 
 
 func _outline_marks(spots: Array, at: Vector2, is_stop: bool, has_active: bool, active_pos: Vector2, active_el: int) -> Array:
-	var near: Array = []
-	var r_sq := OUTLINE_RADIUS * OUTLINE_RADIUS
-	for sp: Dictionary in spots:
-		if int(sp["status"]) != 0:
-			continue
-		var spos: Vector2 = sp["pos"]
-		var d2 := spos.distance_squared_to(at)
-		if d2 <= r_sq:
-			near.append([d2, spos, int(sp["el"])])
-	var cmp_near := func(a: Array, b: Array) -> bool:
-		return float(a[0]) < float(b[0])
-	near.sort_custom(cmp_near)
-	var half := Vector2(0.9, 0.9) if is_stop else Vector2(0.42, 0.42)
-	var el_y := _elevated_y()
-	var marks: Array = []
-	var seen_tiles := {}
-	for entry in near:
-		if marks.size() >= MAX_OUTLINES:
-			break
-		var spos: Vector2 = entry[1]
-		var sel := int(entry[2])
-		var tile_key := "%d,%d,%d" % [roundi(spos.x * 2.0), roundi(spos.y * 2.0), sel]
-		if seen_tiles.has(tile_key):
-			continue
-		seen_tiles[tile_key] = true
-		var is_active := has_active and sel == active_el and spos.distance_squared_to(active_pos) < 0.04
-		var y := el_y if sel == 1 else 0.0
-		marks.append(CursorOverlay.area(Rect2(spos - half, half * 2.0), SPOT_FILL, SPOT_ACTIVE_EDGE if is_active else SPOT_EDGE, y, true))
-	return marks
+	var nat := _native()
+	return nat.call("rail_outline_marks", spots, at, is_stop, has_active, active_pos, active_el, _elevated_y()) if nat != null else []
 
 
 func _block_marks(world: WorldMirror, real_rails: Array, real_signals: Array, at: Vector2) -> Array:
 	if real_rails.is_empty():
 		return []
-	var rails: Array = []
-	for pair in real_rails:
-		var rec: WorldMirror.Rec = pair[0]
-		var proto: ProtoDB.EntityProto = pair[1]
-		var lim := BLOCK_RADIUS + (8.0 if proto.type == "rail-ramp" else 0.0)
-		if rec.pos.distance_squared_to(at) <= lim * lim:
-			rails.append(pair)
-	if rails.is_empty():
+	var nat := _native()
+	if nat == null:
 		return []
-
-	var signal_lookup := {}  # "x2,y2,el" -> true
-	for sig: WorldMirror.Rec in real_signals:
-		var sel := 1 if sig.extra.has("el") else 0
-		var sk := "%d,%d,%d" % [roundi(sig.pos.x * 2.0), roundi(sig.pos.y * 2.0), sel]
-		signal_lookup[sk] = true
-
-	var signals_table: Dictionary = RailPlanner.data().get("signals", {})
-	var n := rails.size()
-	var rail_ends: Array = []  # per rail index: [[end_pos, edir, el, signaled], ...]
-	var by_joint := {}  # "x2,y2,el" -> [[rail_idx, edir, signaled], ...]
-	var is_complex := []
-	is_complex.resize(n)
-	is_complex.fill(false)
-
-	for i in n:
-		var rec: WorldMirror.Rec = rails[i][0]
-		var proto: ProtoDB.EntityProto = rails[i][1]
-		var ends := _ends_for(proto.type, rec.dir, rec.pos)
-		var info_list: Array = []
-		for e in ends:
-			var epos: Vector2 = e[0]
-			var edir := int(e[1])
-			var el := int(e[2])
-			var has_sig := false
-			var sig_list: Variant = signals_table.get(str(edir), [])
-			if sig_list is Array:
-				for s in (sig_list as Array):
-					if s is Array and (s as Array).size() >= 2:
-						var sa: Array = s
-						var spos := epos + Vector2(float(sa[0]), float(sa[1]))
-						var sk := "%d,%d,%d" % [roundi(spos.x * 2.0), roundi(spos.y * 2.0), el]
-						if signal_lookup.has(sk):
-							has_sig = true
-							break
-			info_list.append([epos, edir, el, has_sig])
-			var jk := "%d,%d,%d" % [roundi(epos.x * 2.0), roundi(epos.y * 2.0), el]
-			if not by_joint.has(jk):
-				by_joint[jk] = []
-			(by_joint[jk] as Array).append([i, edir, has_sig])
-		rail_ends.append(info_list)
-
-	# Build adjacency lists and detect forks/merges.
-	var open_adj: Array = []
-	var sig_adj: Array = []
-	var direct_neighbors: Array = []
-	for i in n:
-		open_adj.append([])
-		sig_adj.append([])
-		direct_neighbors.append({})
-
-	for jk in by_joint:
-		var list: Array = by_joint[jk]
-		var dir_counts := {}
-		for entry in list:
-			var d := int(entry[1])
-			dir_counts[d] = int(dir_counts.get(d, 0)) + 1
-		var fork_here := list.size() > 2
-		if not fork_here:
-			for d in dir_counts:
-				if int(dir_counts[d]) > 1:
-					fork_here = true
-					break
-		if fork_here:
-			for entry in list:
-				is_complex[int(entry[0])] = true
-		for a_idx in list.size():
-			var ea: Array = list[a_idx]
-			var ia := int(ea[0])
-			var da := int(ea[1])
-			var sa := bool(ea[2])
-			for b_idx in range(a_idx + 1, list.size()):
-				var eb: Array = list[b_idx]
-				var ib := int(eb[0])
-				var db := int(eb[1])
-				var sb := bool(eb[2])
-				if posmod(da + 8, 16) != db:
-					continue
-				(direct_neighbors[ia] as Dictionary)[ib] = true
-				(direct_neighbors[ib] as Dictionary)[ia] = true
-				if sa or sb:
-					(sig_adj[ia] as Array).append(ib)
-					(sig_adj[ib] as Array).append(ia)
-				else:
-					(open_adj[ia] as Array).append(ib)
-					(open_adj[ib] as Array).append(ia)
-
-	# Detect crossings / non-connected rails within 3 tiles on another axis.
-	for i in n:
-		var ri: WorldMirror.Rec = rails[i][0]
-		var pi: ProtoDB.EntityProto = rails[i][1]
-		var ri_ramp := pi.type == "rail-ramp"
-		var eli := 1 if pi.type.begins_with("elevated-") else 0
-		for j in range(i + 1, n):
-			var pj: ProtoDB.EntityProto = rails[j][1]
-			var rj_ramp := pj.type == "rail-ramp"
-			var elj := 1 if pj.type.begins_with("elevated-") else 0
-			if not ri_ramp and not rj_ramp and eli != elj:
-				continue
-			var rj: WorldMirror.Rec = rails[j][0]
-			if ri.pos.distance_squared_to(rj.pos) > 9.0:
-				continue
-			if (direct_neighbors[i] as Dictionary).has(j):
-				continue
-			var same_straight := (pi.type == "straight-rail" or pi.type == "legacy-straight-rail") \
-				and (pj.type == "straight-rail" or pj.type == "legacy-straight-rail") and posmod(ri.dir, 8) == posmod(rj.dir, 8)
-			var same_elev_straight := pi.type == "elevated-straight-rail" and pj.type == "elevated-straight-rail" and posmod(ri.dir, 8) == posmod(rj.dir, 8)
-			if not same_straight and not same_elev_straight:
-				is_complex[i] = true
-				is_complex[j] = true
-
-	# BFS connected components on open_adj.
-	var comp_id := []
-	comp_id.resize(n)
-	comp_id.fill(-1)
-	var comp_complex: Array = []
-	var comp_rails: Array = []
-	for i in n:
-		if comp_id[i] >= 0:
-			continue
-		var cid := comp_complex.size()
-		var queue: Array[int] = [i]
-		comp_id[i] = cid
-		var head := 0
-		var cpx := false
-		var members: Array[int] = []
-		while head < queue.size():
-			var cur := queue[head]
-			head += 1
-			members.append(cur)
-			if bool(is_complex[cur]):
-				cpx = true
-			for nb in (open_adj[cur] as Array):
-				var nbi := int(nb)
-				if comp_id[nbi] < 0:
-					comp_id[nbi] = cid
-					queue.append(nbi)
-		comp_complex.append(cpx)
-		comp_rails.append(members)
-
-	# Hybrid: query bridge `rblk` ONLY for components with junctions/crossings, cached per chunk rev.
-	var query_units: Array = []
-	var chunk_set := {}
-	for cid in comp_complex.size():
-		if not bool(comp_complex[cid]):
-			continue
-		for idx in (comp_rails[cid] as Array):
-			var rec: WorldMirror.Rec = rails[int(idx)][0]
-			if rec.unit > 0:
-				query_units.append(rec.unit)
-			for dy in range(-1, 2):
-				for dx in range(-1, 2):
-					var cc := rec.chunk + Vector2i(dx, dy)
-					if world.chunks.has(cc):
-						chunk_set[cc] = true
-
-	var chunk_rev_sig: Array = []
-	if not query_units.is_empty():
-		query_units.sort()
-		var ckeys := chunk_set.keys()
-		var cmp_chunk := func(a: Vector2i, b: Vector2i) -> bool:
-			return a.y < b.y or (a.y == b.y and a.x < b.x)
-		ckeys.sort_custom(cmp_chunk)
-		for cc: Vector2i in ckeys:
-			var cv = world.chunks.get(cc)
-			chunk_rev_sig.append([cc.x, cc.y, int(cv.content_rev) if cv != null else -1])
-
-		var missing: Array = []
-		for u in query_units:
-			var ui := int(u)
-			var cached: Variant = _bridge_cache.get(ui)
-			if cached == null or (cached as Array)[1] != chunk_rev_sig:
-				missing.append(ui)
-
-		if not missing.is_empty():
-			var now := Time.get_ticks_msec()
-			var batch: Array = []
-			if anchors_on:
-				# One answered rail of each cached block id in view first (query_units is sorted).
-				var anchored := {}
-				for u in query_units:
-					if anchored.size() >= MAX_ANCHORS:
-						break
-					var cached_a: Variant = _bridge_cache.get(int(u))
-					if cached_a != null and (cached_a as Array)[1] == chunk_rev_sig:
-						var aid := int((cached_a as Array)[0])
-						if not anchored.has(aid):
-							anchored[aid] = true
-							batch.append(int(u))
-			batch.append_array(missing.slice(0, MAX_QUERY_UNITS - batch.size()))
-			if batch != _last_query_units or chunk_rev_sig != _last_query_rev or (now - _last_query_msec) > QUERY_COOLDOWN_MSEC:
-				for u in batch:
-					_pending_rev[int(u)] = chunk_rev_sig
-				_last_query_units = batch
-				_last_query_rev = chunk_rev_sig
-				_last_query_msec = now
-				Bridge.send({"t": "rblk", "u": batch})
-
-	# Final block key per rail.
-	var block_keys: Array[String] = []
-	for i in n:
-		var cid := int(comp_id[i])
-		var rec: WorldMirror.Rec = rails[i][0]
-		if bool(comp_complex[cid]) and rec.unit > 0 and _bridge_cache.has(rec.unit):
-			var cached: Array = _bridge_cache[rec.unit]
-			if cached[1] == chunk_rev_sig:
-				block_keys.append("b:%d" % int(cached[0]))
-				continue
-		block_keys.append("c:%d" % cid)
-
-	# Graph-color adjacent blocks separated by signals so neighbors get distinct colors.
-	var blk_adj := {}
-	for i in n:
-		var bi := block_keys[i]
-		if not blk_adj.has(bi):
-			blk_adj[bi] = {}
-		for j in (sig_adj[i] as Array):
-			var bj := block_keys[int(j)]
-			if bi != bj:
-				(blk_adj[bi] as Dictionary)[bj] = true
-
-	var blk_color := {}
-	var sorted_blks := blk_adj.keys()
-	sorted_blks.sort()
-	var pal_n := BLOCK_COLORS.size()
-	for bk in sorted_blks:
-		var used := {}
-		for nbk in (blk_adj[bk] as Dictionary):
-			if blk_color.has(nbk):
-				used[int(blk_color[nbk])] = true
-		var pref := posmod(str(bk).hash(), pal_n)
-		var chosen := pref
-		if used.has(pref):
-			for k in pal_n:
-				var try_c := posmod(pref + k, pal_n)
-				if not used.has(try_c):
-					chosen = try_c
-					break
-		blk_color[bk] = chosen
-
-	var el_y := _elevated_y()
-	var marks: Array = []
-	for i in n:
-		var rec: WorldMirror.Rec = rails[i][0]
-		var proto: ProtoDB.EntityProto = rails[i][1]
-		var ends: Array = rail_ends[i]
-		if ends.size() < 2:
-			continue
-		var p0: Vector2 = ends[0][0]
-		var p1: Vector2 = ends[1][0]
-		var y0 := el_y if int(ends[0][2]) == 1 else 0.0
-		var y1 := el_y if int(ends[1][2]) == 1 else 0.0
-		var col: Color = BLOCK_COLORS[int(blk_color.get(block_keys[i], 0))]
-		var base := RailPlanner.base_name(proto.type)
-		if base == "curved-rail-a" or base == "curved-rail-b" or base == "legacy-curved-rail":
-			var ym := (y0 + y1) * 0.5
-			marks.append(CursorOverlay.line(p0, rec.pos, col, 0.42, y0, ym))
-			marks.append(CursorOverlay.line(rec.pos, p1, col, 0.42, ym, y1))
-		else:
-			marks.append(CursorOverlay.line(p0, p1, col, 0.42, y0, y1))
-	return marks
+	var now := Time.get_ticks_msec()
+	var res: Dictionary = nat.call("rail_solve_blocks", world, real_rails, real_signals, at, _elevated_y(),
+		anchors_on, _bridge_cache, _last_query_units, _last_query_rev, _last_query_msec, now)
+	var batch: Array = res.get("send_batch", [])
+	if not batch.is_empty():
+		var sig: Array = res.get("chunk_rev_sig", [])
+		for u in batch:
+			_pending_rev[int(u)] = sig
+		_last_query_units = batch
+		_last_query_rev = sig
+		_last_query_msec = now
+		Bridge.send({"t": "rblk", "u": batch})
+	return res.get("marks", [])

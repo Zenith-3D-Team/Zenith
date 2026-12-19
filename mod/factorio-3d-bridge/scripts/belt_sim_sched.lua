@@ -30,12 +30,78 @@
 local registry = require("scripts.registry")
 local transport = require("scripts.transport")
 local options = require("scripts.belt_sim_options")
+local profile = require("scripts.profile")
+
+local function register_option(name, default)
+  if options.OPTIONS[name] == nil then
+    options.OPTIONS[name] = default
+    options.OPTION_ORDER[#options.OPTION_ORDER + 1] = name
+  end
+  if options.O[name] == nil then
+    options.O[name] = default
+  end
+end
+
+register_option("sched_blocked_sleep", true)
+register_option("opt_034_master", true)
+register_option("drill_sched_034", true)
 
 local floor, ceil = math.floor, math.ceil
 local O = options.O
 
 local M = {}
 local H, BS
+
+local function sched034()
+  return O.opt_034_master ~= false and O.drill_sched_034 == true
+end
+
+local function drop_geom034()
+  return sched034()
+end
+
+local FORECAST_KEYS = {
+  slow = "sched_slow",
+  blocked = "sched_blocked",
+  unblocked = "sched_unblocked",
+  late = "sched_late",
+  lost = "sched_lost",
+}
+
+local function note_sched_count(name, delta)
+  local d = delta or 1
+  if sched034() then
+    local c = BS and BS.counts
+    if c then
+      c[name] = (c[name] or 0) + d
+    end
+  end
+  if profile and profile.note_count and (sched034() or (profile.prof034_on and profile.prof034_on())) then
+    profile.note_count(name, d)
+  end
+end
+
+local function note_sched_max(name, val)
+  if val == nil or val < 0 then
+    return
+  end
+  if sched034() then
+    local c = BS and BS.counts
+    if c and val > (c[name] or 0) then
+      c[name] = val
+    end
+  end
+  if profile and profile.note_max and (sched034() or (profile.prof034_on and profile.prof034_on())) then
+    profile.note_max(name, val)
+  end
+end
+
+local function note_forecast(kind)
+  local key = FORECAST_KEYS[kind]
+  if key then
+    note_sched_count(key, 1)
+  end
+end
 
 local LANE_KEYS = 8
 local SCALE = 16777216 -- 2^24: rate and progress in ss / sv
@@ -166,6 +232,7 @@ function W.serve_raw(st, fn, ...)
 end
 
 function W.remove_src(ctx, e)
+  W.untrack_blocked(ctx, e)
   ctx.src[e.sid] = nil
   local l = e.drop and ctx.srcb[e.drop]
   if l then
@@ -187,23 +254,25 @@ function W.unsub_client(w, ck)
   if not (w and ck) then
     return
   end
-  w.ag[ck] = nil
-  w.actors_bi[ck] = nil
-  w.mach_bi[ck] = nil
-  w.mach_done[ck] = nil
-  w.ldr_list[ck] = nil
-  w.ldr_i[ck] = nil
-  w.ldr_done[ck] = nil
-  for _, sid in ipairs(w.srcl) do
-    local e = w.src[sid]
-    if e and e.clients and e.clients[ck] then
-      e.clients[ck] = nil
-      if next(e.clients) == nil then
-        W.remove_src(w, e)
+  if w.ag then w.ag[ck] = nil end
+  if w.actors_bi then w.actors_bi[ck] = nil end
+  if w.mach_bi then w.mach_bi[ck] = nil end
+  if w.mach_done then w.mach_done[ck] = nil end
+  if w.ldr_list then w.ldr_list[ck] = nil end
+  if w.ldr_i then w.ldr_i[ck] = nil end
+  if w.ldr_done then w.ldr_done[ck] = nil end
+  if w.srcl and w.src then
+    for _, sid in ipairs(w.srcl) do
+      local e = w.src[sid]
+      if e and e.clients and e.clients[ck] then
+        e.clients[ck] = nil
+        if next(e.clients) == nil then
+          W.remove_src(w, e)
+        end
       end
     end
   end
-  if next(w.ag) == nil and next(w.src) == nil and storage.f3d_sched then
+  if (not w.ag or next(w.ag) == nil) and (not w.src or next(w.src) == nil) and storage.f3d_sched then
     storage.f3d_sched[w.si] = nil
   end
 end
@@ -232,6 +301,10 @@ function M.clear_client(b)
     b.srnr, b.src_nr, b.src_rdq, b.src_rdi = nil, nil, nil, nil
     b.src_nrm, b.srnu, b.srnu_n, b.srnu_t = nil, nil, nil, nil
     b.shed, b.shed_low, b.shed_r, b.src_ag, b.src_snd, b.srcbt = nil, nil, nil, nil, nil, nil
+    b.sched_blocked_belt = nil
+    if H.clear_poll_alist then
+      H.clear_poll_alist(b)
+    end
   end
 end
 
@@ -239,6 +312,140 @@ function M.clear_world()
   if storage.f3d_sched then
     storage.f3d_sched = nil
   end
+end
+
+function W.sync_poll_ctx(ctx, e)
+  if not (H.sync_poll_actor and e and e.u) then
+    return
+  end
+  if not ctx.world then
+    H.sync_poll_actor(ctx, e.u)
+    return
+  end
+  for _, ck in ipairs(W.sorted_keys(e.clients)) do
+    local st = W.client_state(ck)
+    if W.is_active(st, ctx.si) and st.bs then
+      H.sync_poll_actor(st.bs, e.u)
+    end
+  end
+end
+
+function W.clear_poll_world(w)
+  if not (w and H.clear_poll_alist) then
+    return
+  end
+  for ck in pairs(w.ag or {}) do
+    local st = W.client_state(ck)
+    if st and st.bs then
+      st.bs.poll_alist = nil
+    end
+  end
+end
+
+function W.blocked_belt_of(e)
+  if e.k == M.KIND_FILL then
+    return e.nb
+  elseif e.k == M.KIND_DRAIN then
+    return e.u
+  end
+  return e.drop
+end
+
+function W.untrack_blocked(ctx, e)
+  if not (e and e.bsleep) then
+    return
+  end
+  local bu = e.bsleep_belt
+  if bu and ctx and ctx.sched_blocked_belt then
+    local sb = ctx.sched_blocked_belt[bu]
+    if sb then
+      sb[e.sid] = nil
+      if next(sb) == nil then
+        ctx.sched_blocked_belt[bu] = nil
+      end
+    end
+  end
+  e.bsleep = nil
+  e.bsleep_belt = nil
+end
+
+function W.wake_blocked_ctx(ctx, belt_u, now)
+  local sb = belt_u and ctx and ctx.sched_blocked_belt and ctx.sched_blocked_belt[belt_u]
+  if not sb then
+    return
+  end
+  local sids = {}
+  for sid in pairs(sb) do
+    sids[#sids + 1] = sid
+  end
+  ctx.sched_blocked_belt[belt_u] = nil
+  table.sort(sids)
+  for i = 1, #sids do
+    local e = ctx.src and ctx.src[sids[i]]
+    if e then
+      e.bsleep = nil
+      e.bsleep_belt = nil
+      if not e.pk and e.s == M.BLOCKED then
+        e.bt = nil
+        if not e.due or e.due > now + 1 then
+          local t = now + 1
+          e.due = t
+          local q = ctx.srq[t]
+          if not q then
+            q = {}
+            ctx.srq[t] = q
+          end
+          q[#q + 1] = e.sid
+        end
+        BS.counts.sched_blocked_wakes = (BS.counts.sched_blocked_wakes or 0) + 1
+      end
+    end
+  end
+end
+
+function W.wake_all_blocked(ctx, now)
+  local sbb = ctx and ctx.sched_blocked_belt
+  if not sbb then
+    return
+  end
+  local belts = W.sorted_keys(sbb)
+  for i = 1, #belts do
+    W.wake_blocked_ctx(ctx, belts[i], now)
+  end
+  ctx.sched_blocked_belt = nil
+end
+
+function M.wake_belt(b, belt_u)
+  if not (on() and O.sched_blocked_sleep and belt_u) then
+    return
+  end
+  local now = game.tick
+  if is_world() then
+    local w = b and b.si and W.world_of(b.si, false)
+    if w then
+      W.wake_blocked_ctx(w, belt_u, now)
+    end
+  elseif b then
+    W.wake_blocked_ctx(b, belt_u, now)
+  end
+end
+
+function M.has_blocked_belt(b, belt_u)
+  if not (on() and O.sched_blocked_sleep and belt_u) then
+    return false
+  end
+  local ctx = is_world() and (b and b.si and W.world_of(b.si, false)) or b
+  local sb = ctx and ctx.sched_blocked_belt and ctx.sched_blocked_belt[belt_u]
+  if not sb then
+    return false
+  end
+  for sid in pairs(sb) do
+    local e = ctx.src and ctx.src[sid]
+    if e and e.s == M.BLOCKED and (e.k == M.KIND_DRILL or e.k == M.KIND_BONUS) then
+      return true
+    end
+  end
+  return false
 end
 
 function W.any_client(w, e, fn)
@@ -268,9 +475,18 @@ function W.belt(w, e, u)
 end
 
 -- Whether this client gets ss / sv / sb: the switch, the client's hello `ss` 1, a binary client of wire version 7+.
+-- Under `sched_observe` off (default), only sent when the client predicts at least one kind (`sp`/`spm`/`spl`)
+-- or `sched_plain_reads` is off, so Belt v1 (`ss=1` without `sp`) pays zero overhead.
+local PRED = { d = "sp", m = "spm", l = "spl" }
 local function sending()
   local c = storage.f3d.client
-  return O.sched_send == true and c ~= nil and c.ss == true and (not transport.binary(1) or transport.binary(7))
+  if not (O.sched_send == true and c ~= nil and c.ss == true and (not transport.binary(1) or transport.binary(7))) then
+    return false
+  end
+  if O.sched_observe or O.sched_plain_reads == false then
+    return true
+  end
+  return c.sp == true or c.spm == true or c.spl == true
 end
 M.sending = sending
 
@@ -280,7 +496,6 @@ M.sending = sending
 -- send no reads of their own (the polls make them). Retiring is per client and per kind, for a client whose hello
 -- says it predicts them: `sp` drills (and their productivity bars), `spm` machine chains, `spl` loaders
 -- (storage.f3d.client, set from the hello: the same on every peer). Off: every client as one that predicts all three.
-local PRED = { d = "sp", m = "spm", l = "spl" }
 local function retires(g)
   if O.sched_plain_reads == false then
     return true
@@ -289,11 +504,10 @@ local function retires(g)
   return c ~= nil and c[PRED[g]] == true
 end
 M.retires = retires
--- Whether a kind's sources are kept for this client at all: it predicts them, or it is sent ss / sv (observing: the
--- schedule's own reads of the drill's progress, the hand or the loader's lanes, nothing told). For a client that
--- neither predicts nor is sent the schedule nothing is armed, so the schedule costs it nothing.
+-- Whether a kind's sources are kept for this client at all: it predicts them, or `sched_observe` is on while sent ss / sv.
+-- For a client that neither predicts nor is observed nothing is armed, so the schedule costs it nothing.
 local function arms(g)
-  return retires(g) or sending()
+  return retires(g) or (O.sched_observe and sending())
 end
 M.arms = arms
 local function group_of(e)
@@ -401,6 +615,33 @@ local function due_at(b, e, t)
   q[#q + 1] = e.sid
 end
 
+function W.enter_blocked_sleep(ctx, e, now, fallback)
+  e.ci_retry = nil
+  if not O.sched_blocked_sleep then
+    due_at(ctx, e, now + fallback)
+    return
+  end
+  local bu = W.blocked_belt_of(e)
+  if e.bsleep and e.bsleep_belt ~= bu then
+    W.untrack_blocked(ctx, e)
+  end
+  if bu then
+    ctx.sched_blocked_belt = ctx.sched_blocked_belt or {}
+    local sb = ctx.sched_blocked_belt[bu]
+    if not sb then
+      sb = {}
+      ctx.sched_blocked_belt[bu] = sb
+    end
+    if not sb[e.sid] then
+      sb[e.sid] = true
+      BS.counts.sched_blocked_sleeps = (BS.counts.sched_blocked_sleeps or 0) + 1
+    end
+    e.bsleep = true
+    e.bsleep_belt = bu
+  end
+  due_at(ctx, e, now + fallback)
+end
+
 local function drill_progress(ent, kind)
   if kind == M.KIND_BONUS then
     return ent.bonus_mining_progress
@@ -497,7 +738,7 @@ function W.actor(w, e)
       e.clients[ck] = nil
     else
       local b_k = st.bs
-      local a = b_k.actors[e.u]
+      local a = b_k.actors and b_k.actors[e.u]
       if not a then
         local sub = e.clients[ck]
         if sub.ss_sent then
@@ -649,7 +890,10 @@ end
 
 -- The drop lane(s) to read: the learned one, or every line of the drop belt. Returns lines, from, to, belt record.
 local function drop_lines(b, e)
-  local rec = e.drop and (b.world and W.belt(b, e, e.drop) or b.belts[e.drop])
+  local rec = nil
+  if e.drop then
+    rec = b.world and W.belt(b, e, e.drop) or (b.belts and b.belts[e.drop])
+  end
   if not (rec and rec[1].valid) then
     return nil
   end
@@ -659,9 +903,13 @@ local function drop_lines(b, e)
     if lines[i] then
       return lines, i, i, rec
     end
-    e.ln, e.lp = nil, nil
+    e.ln, e.lp, e.lp_f, e.lp_spec = nil, nil, nil, nil
   end
   return lines, 1, #lines, rec
+end
+
+local function raw_dc(line)
+  return line.get_detailed_contents()
 end
 
 -- The new item on the drop lanes since the last check (uid above e.ux), the one nearest the put spot. Returns its
@@ -670,10 +918,27 @@ local function find_new(e, lines, i0, i1, late, step)
   local best_i, best_u, best_pos, best_stack, best_d = nil, nil, nil, nil, math.huge
   local top = e.ux or 0
   local cnt, front = 0, -1
+  local newest = O.sched_find_newest
+  local itn = newest and e.itn and e.itn ~= "" and e.itn or nil
+  local use_dc = ((O.det_split and O.det_fullread_opt and O.det_dedup_reads) or sched034()) and H.get_dc and e.drop
   for i = i0, i1 do
     local line = lines[i]
-    local ok, contents = pcall(line.get_detailed_contents)
+    local f = H.fns and H.fns(lines, i)
+    local ok, contents
+    if use_dc then
+      ok, contents = pcall(H.get_dc, e.drop * LANE_KEYS + i, line, f, "schedule")
+    else
+      if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.count_dc_api then
+        H.count_dc_api(e.drop and (e.drop * LANE_KEYS + i) or nil, "schedule")
+      end
+      if f and f[3] then
+        ok, contents = pcall(f[3])
+      else
+        ok, contents = pcall(raw_dc, line)
+      end
+    end
     if ok then
+      if H.mark and e.drop then H.mark(e.drop * LANE_KEYS + i, "schedule", #contents) end
       if i0 == i1 then
         cnt = #contents
         front = contents[1] and floor(contents[1].position * 256 + 0.5) or -1
@@ -682,9 +947,16 @@ local function find_new(e, lines, i0, i1, late, step)
         local u = it.unique_id
         if u > (e.ux or 0) then
           local pos = floor(it.position * 256 + 0.5)
-          local d = e.lp and math.abs(pos + late * step - e.lp) or -u
-          if (not e.lp or d <= 96 + late * step) and d < best_d then
-            best_i, best_u, best_pos, best_stack, best_d = i, u, pos, it.stack, d
+          if newest then
+            local sname = it.stack and it.stack.name
+            if (not itn or sname == itn) and (not best_u or u > best_u) then
+              best_i, best_u, best_pos, best_stack = i, u, pos, it.stack
+            end
+          else
+            local d = e.lp and math.abs(pos + late * step - e.lp) or -u
+            if (not e.lp or d <= 96 + late * step) and d < best_d then
+              best_i, best_u, best_pos, best_stack, best_d = i, u, pos, it.stack, d
+            end
           end
         end
         if u > top then
@@ -697,8 +969,13 @@ local function find_new(e, lines, i0, i1, late, step)
   return best_i, best_u, best_pos, best_stack, cnt, front
 end
 
-local function lane_count(lines, i)
-  local ok, n = pcall(function() return #lines[i] end)
+local function line_len_raw(line)
+  return #line
+end
+
+local function lane_count(lines, i, drop)
+  local ok, n = pcall(line_len_raw, lines[i])
+  if ok and H.mark and drop then H.mark(drop * LANE_KEYS + i, "schedule_count", n) end
   return ok and n or -1
 end
 
@@ -723,6 +1000,7 @@ local function rebase(b, e, p, now, prog, rate, state, rec, why, sv_fn)
   BS.counts.sched_miss = (BS.counts.sched_miss or 0) + 1
   if why then
     BS.counts["sched_miss_" .. why] = (BS.counts["sched_miss_" .. why] or 0) + 1
+    note_forecast(why)
   end
   -- (sched_noread) A miss: this put read (below, as before); two running, or blocked / off: the belt read a while.
   e.ok = 0
@@ -751,6 +1029,9 @@ local function drop_src(b, e, p)
   e.seq = e.seq + 1
   if not b.world then
     send_ss(b, e, p)
+    if H.sync_poll_actor then
+      H.sync_poll_actor(b, e.u)
+    end
   else
     for _, ck in ipairs(W.sorted_keys(e.clients)) do
       local st = W.client_state(ck)
@@ -759,6 +1040,9 @@ local function drop_src(b, e, p)
           if sending() then
             local p_k = H.ensure_payload(st, st.bs)
             send_ss(st.bs, e, p_k)
+          end
+          if H.sync_poll_actor then
+            H.sync_poll_actor(st.bs, e.u)
           end
         end)
       end
@@ -772,6 +1056,7 @@ local function set_drop(b, e, drop)
   if e.drop == drop then
     return
   end
+  W.untrack_blocked(b, e)
   local l = e.drop and b.srcb[e.drop]
   if l then
     l[e.sid] = nil
@@ -780,13 +1065,331 @@ local function set_drop(b, e, drop)
     end
   end
   e.drop, e.ln, e.lp, e.ux = drop or nil, nil, nil, nil
+  e.lp_f, e.lp_spec, e.drop_tgen, e.spec_fb = nil, nil, nil, nil
   if drop then
     b.srcb[drop] = b.srcb[drop] or {}
     b.srcb[drop][e.sid] = true
   end
 end
 
--- (Re)arms a drill's two sources: a progress read now, the second MEASURE ticks on gives the rate.
+local function get_mining_target(e) return e.mining_target end
+local function get_speed_bonus(e) return e.speed_bonus end
+local function get_prod_bonus(e) return e.productivity_bonus end
+local function get_mining_speed(e) return e.prototype.mining_speed end
+local function get_mining_time(t) return t.prototype.mineable_properties.mining_time end
+local function get_drops_full_belt_stacks(e) return e.prototype.drops_full_belt_stacks end
+local function get_force_belt_stack_bonus(e) return e.force.belt_stack_size_bonus end
+
+local function query_insert_spec(belt, drill)
+  local pos = drill.drop_position
+  if not pos then
+    return nil
+  end
+  return belt.get_item_insert_specification(pos, drill.mirroring)
+end
+
+local function probe_can_insert_at(line, pos)
+  return line.can_insert_at(pos)
+end
+
+local function line_front_raw(line, f)
+  if f and f[2] then
+    return f[2](1)
+  end
+  return line.get_item_position(1)
+end
+
+local DRILL_FULL_STACK_PROTO = {}
+local FORCE_DRILL_STACK_BONUS = {}
+
+function W.drill_non_stacking(ent, e)
+  if (e and e.st or 1) > 1 then
+    return false
+  end
+  local ename = ent and ent.name
+  local df = ename and DRILL_FULL_STACK_PROTO[ename] or nil
+  local has_df = df ~= nil
+  if not has_df then
+    local ok_d, raw_df = pcall(get_drops_full_belt_stacks, ent)
+    if ok_d then
+      df = raw_df == true
+      has_df = true
+      if ename then
+        DRILL_FULL_STACK_PROTO[ename] = df
+      end
+    end
+  end
+  if has_df and not df then
+    return true
+  end
+  local f = ent and ent.force
+  local fidx = f and f.index or nil
+  local bonus = fidx and FORCE_DRILL_STACK_BONUS[fidx] or nil
+  if bonus == nil then
+    local ok_b, raw_b = pcall(get_force_belt_stack_bonus, ent)
+    if not ok_b then
+      return true
+    end
+    bonus = type(raw_b) == "number" and raw_b or 0
+    if fidx then
+      FORCE_DRILL_STACK_BONUS[fidx] = bonus
+    end
+  end
+  return bonus == 0
+end
+
+function W.can_probe_blocked(ent, e, lines, i0)
+  if not (sched034() and lines and i0 and lines[i0] and e and e.ln and e.lp) then
+    return false, nil
+  end
+  if not W.drill_non_stacking(ent, e) then
+    return false, nil
+  end
+  local lp_pos = e.lp_f or (e.lp / 256)
+  local ok_ci, can = pcall(probe_can_insert_at, lines[i0], lp_pos)
+  if ok_ci and type(can) == "boolean" then
+    return true, can
+  end
+  return false, nil
+end
+
+function W.resolve_drop_spec(ctx, e, ent, rec, bump_ss)
+  if not (drop_geom034() and e and e.drop and ent and ent.valid) then
+    return false, false
+  end
+  if not rec then
+    rec = ctx.world and W.belt(ctx, e, e.drop) or (ctx.belts and ctx.belts[e.drop])
+  end
+  local belt = rec and rec[1]
+  if not (belt and belt.valid) then
+    return false, false
+  end
+  local ok, li, lp_raw = pcall(query_insert_spec, belt, ent)
+  if not ok or type(li) ~= "number" or type(lp_raw) ~= "number" or li < 1 or li ~= floor(li) or lp_raw < 0 then
+    return false, false
+  end
+  local lines = H.lines_of and H.lines_of(belt, e.drop)
+  if not (lines and lines[li]) then
+    return false, false
+  end
+  local new_ln = e.drop * LANE_KEYS + li
+  local new_lp = floor(lp_raw * 256 + 0.5)
+  local changed = (e.ln ~= new_ln or e.lp ~= new_lp)
+  e.ln = new_ln
+  e.lp = new_lp
+  e.lp_f = lp_raw
+  e.lp_spec = true
+  e.spec_fb = nil
+  if rec._tgen ~= nil then
+    e.drop_tgen = rec._tgen
+  else
+    e.drop_tgen = nil
+  end
+  if bump_ss and changed and e.seq and e.seq > 0 then
+    e.seq = e.seq + 1
+    W.ss_due(ctx, e)
+  end
+  return true, changed
+end
+
+function W.seed_ux(ctx, e, lines, i0, i1)
+  if not lines then
+    return
+  end
+  if not drop_geom034() then
+    find_new(e, lines, i0, i1, 0, lines.v or 8)
+    return
+  end
+  if e.ux ~= nil then
+    return
+  end
+  local step = lines.v or 8
+  for i = i0, i1 do
+    if lane_count(lines, i, e.drop) > 0 then
+      find_new(e, lines, i, i, 0, step)
+    end
+  end
+  e.ux = e.ux or 0
+end
+
+function W.lane_summary(lines, i0, i1, drop)
+  if not (lines and i0 and i1 and i0 == i1 and lines[i0]) then
+    return 0, -1
+  end
+  local n = lane_count(lines, i0, drop)
+  if n <= 0 then
+    return 0, -1
+  end
+  local f = H.fns and H.fns(lines, i0)
+  local ok, p1 = pcall(line_front_raw, lines[i0], f)
+  local front = (ok and type(p1) == "number") and floor(p1 * 256 + 0.5) or -1
+  return n, front
+end
+
+function W.rate_matches(e, arate)
+  if arate == nil then
+    return false
+  end
+  if arate == 0 then
+    return (e.dr_raw == 0 or e.dr_raw == nil) and e.s == M.OFF and (e.rq == nil or e.rq == 0)
+  end
+  if e.dr_raw ~= nil then
+    return e.dr_raw > 0 and math.abs(arate - e.dr_raw) <= 1e-12 and quant(arate) == e.rq
+  end
+  return e.s == M.RUNNING and e.rq ~= nil and e.rq == math.max(1, quant(arate))
+end
+
+function W.can_reuse_drill(ctx, e, ent, drop_u)
+  if not (ent and ent.valid) or e.pk or e.m or e.hold or e.low_power then
+    return false
+  end
+  if (e.drop or nil) ~= (drop_u or nil) then
+    return false
+  end
+  local arate = W.drill_rate(ent, e.k)
+  if not W.rate_matches(e, arate) then
+    return false
+  end
+  local st = status_name(ent)
+  if e.s == M.RUNNING and st == "working" then
+    if e.dr_raw == nil then
+      e.dr_raw = arate
+    end
+    return true
+  elseif e.s == M.OFF and arate == 0 and e.k == M.KIND_BONUS then
+    if e.dr_raw == nil then
+      e.dr_raw = 0
+    end
+    return true
+  elseif e.s == M.BLOCKED and st == "blocked" then
+    if e.dr_raw == nil then
+      e.dr_raw = arate
+    end
+    return true
+  end
+  return false
+end
+
+-- Analytical tick-0 drill mining rate: mining_speed * (1 + speed_bonus) / (mining_time * 60),
+-- scaled by productivity_bonus for KIND_BONUS. Returns nil when mining_target is unset (falls back to MEASURE).
+function W.drill_rate(ent, kind)
+  if not (ent and ent.valid) then
+    return nil
+  end
+  local ok_ms, ms = pcall(get_mining_speed, ent)
+  local ok_mt, mt = pcall(get_mining_target, ent)
+  if not (ok_ms and ms and ms > 0 and ok_mt and mt and mt.valid) then
+    return nil
+  end
+  local ok_tm, mtime = pcall(get_mining_time, mt)
+  if not (ok_tm and mtime and mtime > 0) then
+    return nil
+  end
+  local ok_sb, sb = pcall(get_speed_bonus, ent)
+  local base = ms * (1 + (ok_sb and sb or 0)) / (mtime * 60)
+  if kind == M.KIND_BONUS then
+    local ok_pb, pb = pcall(get_prod_bonus, ent)
+    local pbonus = (ok_pb and pb) or 0
+    return pbonus > 0 and (base * pbonus) or 0
+  end
+  return base
+end
+M.drill_rate = W.drill_rate
+
+function W.init_analytical(ctx, e, ent, v, now, rate)
+  W.untrack_blocked(ctx, e)
+  e.lpr, e.lt = v, now
+  e.m = nil
+  e.ok = 0
+  e.nrn = nil
+  if sched034() then
+    e.hold = nil
+    e.dr_raw = rate
+    e.low_power = nil
+  end
+  if rate == 0 then
+    e.s = M.OFF
+    e.rq = nil
+    e.bo = BACKOFF_MAX
+    e.seq = e.seq + 1
+    W.ss_due(ctx, e)
+    due_at(ctx, e, now + e.bo)
+    return
+  end
+  local st = status_name(ent)
+  if sched034() and st == "low_power" then
+    e.low_power = true
+  end
+  e.rq = math.max(1, quant(rate))
+  e.p0q, e.t0 = quant(v), now
+  e.kk, e.ev, e.lr, e.bo = 0, 0, 0, BACKOFF0
+  if drop_geom034() and not e.spec_fb then
+    W.resolve_drop_spec(ctx, e, ent, nil, false)
+  end
+  e.seq = e.seq + 1
+  W.ss_due(ctx, e)
+  local lines, i0, i1 = drop_lines(ctx, e)
+  if lines then
+    if drop_geom034() then
+      W.seed_ux(ctx, e, lines, i0, i1)
+    else
+      find_new(e, lines, i0, i1, 0, lines.v or 8)
+    end
+  end
+  if st == "blocked" then
+    e.s = M.BLOCKED
+    if sched034() and W.can_probe_blocked(ent, e, lines, i0) then
+      e.bn = -1
+    else
+      e.bn = lines and lane_count(lines, i0, e.drop) or -1
+    end
+    e.bt = now
+    W.enter_blocked_sleep(ctx, e, now, O.sched_blocked_sleep and BLOCKED_SAFETY or 6)
+  elseif st == "off" then
+    e.s = M.OFF
+    due_at(ctx, e, now + e.bo)
+  else
+    e.s = M.RUNNING
+    next_due(ctx, e, now)
+  end
+end
+
+function W.on_research_drill(ctx, e, now)
+  if e.pk then
+    return
+  end
+  local a = ctx.world and W.actor(ctx, e) or (ctx.actors and ctx.actors[e.u])
+  local ent = a and a[1]
+  if not (ent and ent.valid) then
+    return
+  end
+  local arate = W.drill_rate(ent, e.k)
+  if arate ~= nil then
+    if W.rate_matches(e, arate) then
+      if e.dr_raw == nil then
+        e.dr_raw = arate
+      end
+      return
+    end
+    if e.s == M.OFF and arate == 0 and e.dr_raw == 0 then
+      return
+    end
+    local ok, v = pcall(drill_progress, ent, e.k)
+    local prog = ok and v or 0
+    W.init_analytical(ctx, e, ent, prog, now, arate)
+    return
+  end
+  W.untrack_blocked(ctx, e)
+  local ok, v = pcall(drill_progress, ent, e.k)
+  e.lpr, e.lt = ok and v or 0, now
+  e.dr_raw, e.low_power = nil, nil
+  e.m = true
+  e.hold = nil
+  due_at(ctx, e, now + MEASURE)
+end
+
+-- (Re)arms a drill's two sources: uses analytical tick-0 mining rate when mining_target is valid,
+-- falling back to MEASURE warmup when mining_target is unavailable.
 function M.arm(b, unit, a)
   if not on() or not a or not a[4] or not arms("d") then
     return
@@ -803,12 +1406,14 @@ function M.arm(b, unit, a)
       local sid = sid_of(unit, kind)
       local e = w.src[sid]
       local measure = false
+      local fresh = false
       if not e then
         e = { sid = sid, u = unit, k = kind, seq = 0, s = M.OFF, kk = 0, ev = 0, rep = 0, lr = 0, bo = BACKOFF0,
           clients = {} }
         w.src[sid] = e
         w.srcl[#w.srcl + 1] = sid
         measure = true
+        fresh = true
       end
       if not e.clients[ck] then
         e.clients[ck] = { ss_due = true, ss_sent = false, seq = 0, rep = 0 }
@@ -816,19 +1421,39 @@ function M.arm(b, unit, a)
           set_drop(w, e, a[3])
         end
       elseif e.arm_tick ~= now then
-        measure = true
-        set_drop(w, e, a[3] or nil)
+        if sched034() and not fresh and W.can_reuse_drill(w, e, a[1], a[3] or nil) then
+          e.arm_tick = now
+          if drop_geom034() and not e.spec_fb and (not e.ln or not e.lp) then
+            W.resolve_drop_spec(w, e, a[1], nil, true)
+          end
+        else
+          measure = true
+          set_drop(w, e, a[3] or nil)
+        end
       end
       if measure then
         e.arm_tick = now
         local ok, v = pcall(drill_progress, a[1], kind)
-        e.lpr, e.lt = ok and v or 0, now
-        e.m = true
-        e.ok = 0
-        e.nrn = nil
-        due_at(w, e, now + MEASURE)
+        local prog = ok and v or 0
+        local arate = W.drill_rate(a[1], kind)
+        if arate ~= nil then
+          W.init_analytical(w, e, a[1], prog, now, arate)
+        else
+          W.untrack_blocked(w, e)
+          e.lpr, e.lt = prog, now
+          e.m = true
+          e.ok = 0
+          e.nrn = nil
+          if drop_geom034() and not e.spec_fb then
+            W.resolve_drop_spec(w, e, a[1], nil, false)
+          end
+          due_at(w, e, now + MEASURE)
+        end
         BS.counts.sched_arms = (BS.counts.sched_arms or 0) + 1
       end
+    end
+    if H.sync_poll_actor then
+      H.sync_poll_actor(b, unit)
     end
     return
   end
@@ -836,19 +1461,108 @@ function M.arm(b, unit, a)
   for _, kind in ipairs({ M.KIND_DRILL, M.KIND_BONUS }) do
     local sid = sid_of(unit, kind)
     local e = b.src[sid]
+    local fresh = false
     if not e then
       e = { sid = sid, u = unit, k = kind, seq = 0, s = M.OFF, kk = 0, ev = 0, rep = 0, lr = 0, bo = BACKOFF0 }
       b.src[sid] = e
       b.srcl[#b.srcl + 1] = sid
+      fresh = true
     end
-    set_drop(b, e, a[3] or nil)
-    local ok, v = pcall(drill_progress, a[1], kind)
-    e.lpr, e.lt = ok and v or 0, now
-    e.m = true -- measuring
-    e.ok = 0 -- (sched_noread: reads until steady again)
-    e.nrn = nil
-    due_at(b, e, now + MEASURE)
-    BS.counts.sched_arms = (BS.counts.sched_arms or 0) + 1
+    if sched034() and not fresh and W.can_reuse_drill(b, e, a[1], a[3] or nil) then
+      if drop_geom034() and not e.spec_fb then
+        local rec = e.drop and b.belts and b.belts[e.drop]
+        if not e.ln or not e.lp or (rec and rec._tgen ~= nil and e.drop_tgen ~= rec._tgen) then
+          W.resolve_drop_spec(b, e, a[1], rec, true)
+        end
+      end
+    else
+      set_drop(b, e, a[3] or nil)
+      local ok, v = pcall(drill_progress, a[1], kind)
+      local prog = ok and v or 0
+      local arate = W.drill_rate(a[1], kind)
+      if arate ~= nil then
+        W.init_analytical(b, e, a[1], prog, now, arate)
+      else
+        W.untrack_blocked(b, e)
+        e.lpr, e.lt = prog, now
+        e.m = true -- measuring
+        e.ok = 0 -- (sched_noread: reads until steady again)
+        e.nrn = nil
+        if drop_geom034() and not e.spec_fb then
+          W.resolve_drop_spec(b, e, a[1], nil, false)
+        end
+        due_at(b, e, now + MEASURE)
+      end
+      BS.counts.sched_arms = (BS.counts.sched_arms or 0) + 1
+    end
+  end
+  if H.sync_poll_actor then
+    H.sync_poll_actor(b, unit)
+  end
+end
+
+function M.invalidate_drill(b, unit)
+  if not (on() and unit) then
+    return
+  end
+  local now = game.tick
+  local ctx = is_world() and W.world_of(b and b.si, false) or b
+  if not (ctx and ctx.src) then
+    return
+  end
+  for _, kind in ipairs({ M.KIND_DRILL, M.KIND_BONUS }) do
+    local e = ctx.src[sid_of(unit, kind)]
+    if e then
+      local a = ctx.world and W.actor(ctx, e) or (ctx.actors and ctx.actors[unit])
+      local ent = a and a[1]
+      if sched034() then
+        if ent and ent.valid then
+          if a[3] ~= nil and (a[3] or nil) ~= e.drop then
+            set_drop(ctx, e, a[3] or nil)
+          end
+          if drop_geom034() and not e.spec_fb then
+            W.resolve_drop_spec(ctx, e, ent, nil, true)
+          end
+          if not W.can_reuse_drill(ctx, e, ent, e.drop) then
+            W.untrack_blocked(ctx, e)
+            local ok, v = pcall(drill_progress, ent, kind)
+            local prog = ok and v or 0
+            local arate = W.drill_rate(ent, kind)
+            if arate ~= nil then
+              W.init_analytical(ctx, e, ent, prog, now, arate)
+            elseif status_name(ent) == "off" then
+              e.lpr, e.lt = prog, now
+              e.m, e.hold, e.low_power, e.dr_raw = nil, nil, nil, nil
+              e.s = M.OFF
+              e.bo = BACKOFF0
+              e.seq = e.seq + 1
+              W.ss_due(ctx, e)
+              due_at(ctx, e, now + e.bo)
+            else
+              e.lpr, e.lt = prog, now
+              e.dr_raw, e.low_power = nil, nil
+              e.m = true
+              e.hold = nil
+              due_at(ctx, e, now + MEASURE)
+            end
+          end
+        end
+      else
+        W.untrack_blocked(ctx, e)
+        if ent and ent.valid then
+          local ok, v = pcall(drill_progress, ent, kind)
+          local prog = ok and v or 0
+          local arate = W.drill_rate(ent, kind)
+          if arate ~= nil then
+            W.init_analytical(ctx, e, ent, prog, now, arate)
+          else
+            e.lpr, e.lt = prog, now
+            e.m = true
+            due_at(ctx, e, now + MEASURE)
+          end
+        end
+      end
+    end
   end
 end
 
@@ -970,7 +1684,12 @@ function W.on_put(ctx, e, p)
 end
 
 local function check(b, e, p, now, period)
-  local a = b.world and W.actor(b, e) or b.actors[e.u]
+  local a
+  if b.world then
+    a = W.actor(b, e)
+  elseif b.actors then
+    a = b.actors[e.u]
+  end
   local ent = a and a[1]
   if not (a and a[4] and ent and ent.valid) then
     drop_src(b, e, p)
@@ -1000,6 +1719,21 @@ local function check(b, e, p, now, period)
       e.m = nil
       local fresh = e.seq == 0 or e.s ~= M.RUNNING
       e.s = M.RUNNING
+      local st_m = sched034() and status_name(ent) or nil
+      if sched034() then
+        local arate = st_m ~= "low_power" and W.drill_rate(ent, e.k) or nil
+        if arate and arate > 0 then
+          rate = arate
+          e.dr_raw = arate
+          e.low_power = nil
+        else
+          e.dr_raw = nil
+          e.low_power = (st_m == "low_power") or nil
+        end
+        if not e.spec_fb and (not e.ln or not e.lp) then
+          W.resolve_drop_spec(b, e, ent, nil, false)
+        end
+      end
       e.p0q, e.t0, e.rq = quant(prog), now, math.max(1, quant(rate))
       e.kk, e.ev, e.lr, e.bo = 0, 0, 0, BACKOFF0
       e.seq = e.seq + 1
@@ -1008,7 +1742,11 @@ local function check(b, e, p, now, period)
       end
       local lines, i0, i1 = drop_lines(b, e)
       if lines then
-        find_new(e, lines, i0, i1, 0, lines.v or 8)
+        if drop_geom034() then
+          W.seed_ux(b, e, lines, i0, i1)
+        else
+          find_new(e, lines, i0, i1, 0, lines.v or 8)
+        end
       end
       next_due(b, e, now)
       return units
@@ -1023,58 +1761,173 @@ local function check(b, e, p, now, period)
     e.m = nil
     W.nr_back(b, e, now, e.s == M.BLOCKED and "blocked" or "off")
     if e.s == M.BLOCKED then
+      if drop_geom034() and not e.spec_fb and (not e.ln or not e.lp) then
+        W.resolve_drop_spec(b, e, ent, nil, false)
+      end
       local lines, i0 = drop_lines(b, e)
-      e.bn = lines and lane_count(lines, i0) or -1
+      if sched034() and W.can_probe_blocked(ent, e, lines, i0) then
+        e.bn = -1
+      else
+        e.bn = lines and lane_count(lines, i0, e.drop) or -1
+      end
       e.bt = now
-      due_at(b, e, now + math.max(1, period))
+      W.enter_blocked_sleep(b, e, now, O.sched_blocked_sleep and BLOCKED_SAFETY or math.max(1, period))
     else
       e.bo = math.min(BACKOFF_MAX, (e.bo or BACKOFF0))
       due_at(b, e, now + e.bo)
     end
     return units
   end
+  if drop_geom034() and e.drop and not e.spec_fb and (not e.ln or not e.lp) then
+    W.resolve_drop_spec(b, e, ent, nil, true)
+  end
   local lines, i0, i1, drop_rec = drop_lines(b, e)
+  if drop_geom034() and drop_rec and drop_rec._tgen ~= nil and e.drop_tgen ~= drop_rec._tgen and not e.spec_fb then
+    local ok_s, spec_chg = W.resolve_drop_spec(b, e, ent, drop_rec, true)
+    if ok_s and spec_chg then
+      lines, i0, i1, drop_rec = drop_lines(b, e)
+    end
+  end
   local step = lines and lines.v or 8
-  -- Blocked: the lane's count each update; once it changed (or now and then) the drill looked at again.
+  local prog_same = (not sched034() and not O.sched_hold_prog) or (e.lpr ~= nil and prog == e.lpr)
+  -- Blocked: the lane's count each update; once it changed (or progress advanced, or now and then) the drill looked at again.
   if e.s == M.BLOCKED then
-    local n = lines and lane_count(lines, i0) or -1
-    if n == e.bn and now - (e.bt or now) < BLOCKED_SAFETY then
-      BS.counts.sched_blocked_checks = (BS.counts.sched_blocked_checks or 0) + 1
-      due_at(b, e, now + math.max(1, period))
-      return 1
+    W.untrack_blocked(b, e)
+    local blocked_period = O.sched_blocked_sleep and BLOCKED_SAFETY or math.max(1, period)
+    local ok_ci, can = false, nil
+    if sched034() then
+      ok_ci, can = W.can_probe_blocked(ent, e, lines, i0)
+    end
+    local n = -1
+    if ok_ci then
+      if not can and prog_same then
+        if now - (e.bt or now) < BLOCKED_SAFETY then
+          BS.counts.sched_blocked_checks = (BS.counts.sched_blocked_checks or 0) + 1
+          W.enter_blocked_sleep(b, e, now, blocked_period)
+          return 1
+        end
+      end
+    else
+      n = lines and lane_count(lines, i0, e.drop) or -1
+      if n == e.bn and prog_same and now - (e.bt or now) < BLOCKED_SAFETY then
+        BS.counts.sched_blocked_checks = (BS.counts.sched_blocked_checks or 0) + 1
+        W.enter_blocked_sleep(b, e, now, blocked_period)
+        return 1
+      end
     end
     e.bt = now
     local st = status_name(ent)
     if st == "working" or st == "low_power" then
+      local unblock_rate = e.rq and e.rq / SCALE or nil
+      if sched034() then
+        if st == "working" then
+          local arate = W.drill_rate(ent, e.k)
+          if arate == 0 then
+            e.dr_raw = 0
+            e.low_power = nil
+            e.lpr, e.lt = prog, now
+            e.rq = nil
+            e.bo = BACKOFF_MAX
+            rebase(b, e, p, now, prog, nil, M.OFF, { now, 0, 0, -1, 0, -1 }, "off")
+            due_at(b, e, now + e.bo)
+            return units
+          elseif arate and arate > 0 then
+            e.dr_raw = arate
+            e.low_power = nil
+            e.rq = math.max(1, quant(arate))
+            unblock_rate = arate
+          end
+        else
+          e.low_power = true
+        end
+      end
+      local since = 0
+      if sched034() or O.sched_hold_prog then
+        if e.rq and e.rq > 0 then
+          since = math.max(0, ceil(prog / (e.rq / SCALE) - 1e-6) - 2)
+        else
+          since = math.max(1, period)
+        end
+      end
       local bi, bu, bp, bst, cnt, front = nil, nil, nil, nil, 0, -1
       if lines then
-        bi, bu, bp, bst, cnt, front = find_new(e, lines, i0, i1, 0, step)
+        bi, bu, bp, bst, cnt, front = find_new(e, lines, i0, i1, since, step)
         units = units + (i1 - i0 + 1)
       end
       e.lpr, e.lt = prog, now
-      units = units + W.read_put(b, e, p, 1, false, false)
+      units = units + W.read_put(b, e, p, since + 1, false, false)
       if not (e.rq and e.rq > 0) then
         -- (Blocked since it was armed: no rate yet, measured now.)
         e.m = true
         due_at(b, e, now + MEASURE)
         return units
       end
-      rebase(b, e, p, now, prog, e.rq / SCALE, M.RUNNING, { now, bu and 2 or 0, cnt, front, bu or 0, bp or -1 },
+      if sched034() and bu and (not e.ln or not e.lp or e.itn == nil) then
+        if not (e.lp_spec and e.ln == e.drop * LANE_KEYS + bi) then
+          e.ln, e.lp = e.drop * LANE_KEYS + bi, bp
+        end
+        e.itn = bst and bst.name or ""
+        e.st = bst and math.min(4, bst.count) or 1
+      end
+      local since_sv = ((sched034() or O.sched_hold_prog) and bu) and since or 0
+      local bp_out = (bp and since_sv > 0 and noread_on()) and (bp + since_sv * step) or (bp or -1)
+      e.ci_retry = nil
+      rebase(b, e, p, now, prog, unblock_rate, M.RUNNING, { now - since_sv, bu and 2 or 0, cnt, front, bu or 0, bp_out },
         bu and nil or "unblocked")
       if bu then
         BS.counts.sched_held = (BS.counts.sched_held or 0) + 1
+        note_forecast("unblocked")
       end
       next_due(b, e, now)
       return units
     end
+    if sched034() and st == "off" then
+      e.ci_retry = nil
+      e.lpr, e.lt = prog, now
+      e.low_power = nil
+      e.bo = BACKOFF0
+      rebase(b, e, p, now, prog, nil, M.OFF, { now, 0, n >= 0 and n or 0, -1, 0, -1 }, "off")
+      due_at(b, e, now + e.bo)
+      return units
+    end
     e.bn = n
-    due_at(b, e, now + math.max(1, period))
+    if sched034() or O.sched_hold_prog then
+      if e.lpr ~= nil and prog ~= e.lpr then
+        units = units + W.read_put(b, e, p, math.max(1, period), false, false)
+      end
+      e.lpr, e.lt = prog, now
+    end
+    if sched034() and ok_ci and can then
+      local tries = (e.ci_retry or 0) + 1
+      e.ci_retry = tries
+      if tries <= 3 then
+        due_at(b, e, now + 1)
+      else
+        e.ci_retry = nil
+        W.enter_blocked_sleep(b, e, now, blocked_period)
+      end
+    else
+      W.enter_blocked_sleep(b, e, now, blocked_period)
+    end
     return units
   end
-  -- Off: backed off, doubling; progress moving again starts a measure.
+  -- Off: backed off, doubling; progress moving again starts a measure (or analytical recovery under sched034).
   if e.s == M.OFF then
     e.lpr, e.lt = prog, now
     if prog ~= lpr then
+      if sched034() then
+        local st_o = status_name(ent)
+        local arate = (st_o == "working" or st_o == "blocked") and W.drill_rate(ent, e.k) or nil
+        if arate and arate > 0 then
+          W.init_analytical(b, e, ent, prog, now, arate)
+          return units
+        elseif arate == 0 then
+          e.dr_raw = 0
+          e.bo = BACKOFF_MAX
+          due_at(b, e, now + e.bo)
+          return units
+        end
+      end
       e.m = true
       due_at(b, e, now + MEASURE)
     else
@@ -1084,32 +1937,91 @@ local function check(b, e, p, now, period)
     return units
   end
   if not (e.rq and e.rq > 0) then
-    -- (Running without a rate: measured first.)
+    -- (Running without a rate: analytical init when available under sched034, else measured.)
+    if sched034() then
+      local arate = W.drill_rate(ent, e.k)
+      if arate ~= nil and (arate == 0 or status_name(ent) ~= "low_power") then
+        W.init_analytical(b, e, ent, prog, now, arate)
+        return units
+      end
+    end
     e.lpr, e.lt, e.m, e.hold = prog, now, true, nil
     due_at(b, e, now + MEASURE)
     return units
   end
-  -- Held: its put waits for room on the lane; the lane's count each tick, the put found when it comes.
+  -- Held: its put waits for room on the lane; probe via can_insert_at when safe under sched034, else count.
   if e.hold then
-    local n = lines and lane_count(lines, i0) or -1
-    if n == e.bn and now - e.hold < HOLD_TICKS then
-      BS.counts.sched_hold_checks = (BS.counts.sched_hold_checks or 0) + 1
-      due_at(b, e, now + 1)
-      return 1
+    local held = now - e.hold
+    local ok_ci, can = false, nil
+    if sched034() then
+      ok_ci, can = W.can_probe_blocked(ent, e, lines, i0)
     end
-    e.bn = n
-    local st = status_name(ent)
+    local n = -1
+    local st = nil
+    if ok_ci then
+      if not can and prog_same then
+        if held < HOLD_TICKS then
+          if held > 0 and held % 16 == 0 then
+            local st_fb = status_name(ent)
+            if st_fb == "off" then
+              e.hold = nil
+              e.lpr, e.lt = prog, now
+              e.low_power = nil
+              e.bo = BACKOFF0
+              rebase(b, e, p, now, prog, nil, M.OFF, { now, 0, 0, -1, 0, -1 }, "off")
+              due_at(b, e, now + e.bo)
+              return units
+            elseif st_fb ~= "blocked" then
+              st = st_fb
+              can = true
+            end
+          end
+          if not can then
+            BS.counts.sched_hold_checks = (BS.counts.sched_hold_checks or 0) + 1
+            due_at(b, e, now + 1)
+            return 1
+          end
+        end
+      end
+    else
+      n = lines and lane_count(lines, i0, e.drop) or -1
+      if n == e.bn and prog_same and held < HOLD_TICKS then
+        BS.counts.sched_hold_checks = (BS.counts.sched_hold_checks or 0) + 1
+        due_at(b, e, now + 1)
+        return 1
+      end
+      e.bn = n
+    end
+    st = st or status_name(ent)
     if st == "blocked" then
-      if now - e.hold < HOLD_TICKS then
+      if held < HOLD_TICKS then
+        if sched034() or O.sched_hold_prog then
+          if e.lpr ~= nil and prog ~= e.lpr then
+            units = units + W.read_put(b, e, p, math.max(1, period), false, false)
+          end
+          e.lpr, e.lt = prog, now
+        end
         due_at(b, e, now + 1)
         return units
       end
-      -- (Held too long: blocked, the lane's count each update.)
+      -- (Held too long: blocked.)
       e.hold = nil
       e.lpr, e.lt = prog, now
-      rebase(b, e, p, now, prog, nil, M.BLOCKED, { now, 0, n, -1, 0, -1 }, "blocked")
+      if sched034() and ok_ci then
+        e.bn = -1
+      end
+      local cnt_b, front_b = n >= 0 and n or 0, -1
+      rebase(b, e, p, now, prog, nil, M.BLOCKED, { now, 0, cnt_b, front_b, 0, -1 }, "blocked")
       e.bt = now
-      due_at(b, e, now + math.max(1, period))
+      W.enter_blocked_sleep(b, e, now, O.sched_blocked_sleep and BLOCKED_SAFETY or math.max(1, period))
+      return units
+    elseif sched034() and st == "off" then
+      e.hold = nil
+      e.lpr, e.lt = prog, now
+      e.low_power = nil
+      e.bo = BACKOFF0
+      rebase(b, e, p, now, prog, nil, M.OFF, { now, 0, n >= 0 and n or 0, -1, 0, -1 }, "off")
+      due_at(b, e, now + e.bo)
       return units
     end
     local bi, bu, bp, bst, cnt, front = nil, nil, nil, nil, 0, -1
@@ -1117,10 +2029,28 @@ local function check(b, e, p, now, period)
       bi, bu, bp, bst, cnt, front = find_new(e, lines, i0, i1, 0, step)
       units = units + (i1 - i0 + 1)
     end
-    local held = now - e.hold
     e.hold = nil
     e.lpr, e.lt = prog, now
     local rate_h = e.rq / SCALE
+    if sched034() then
+      if st == "working" then
+        local arate = W.drill_rate(ent, e.k)
+        if arate and arate > 0 then
+          rate_h = arate
+          e.dr_raw = arate
+          e.low_power = nil
+        end
+      elseif st == "low_power" then
+        e.low_power = true
+      end
+      if bu and (not e.ln or not e.lp or e.itn == nil) then
+        if not (e.lp_spec and e.ln == e.drop * LANE_KEYS + bi) then
+          e.ln, e.lp = e.drop * LANE_KEYS + bi, bp
+        end
+        e.itn = bst and bst.name or ""
+        e.st = bst and math.min(4, bst.count) or 1
+      end
+    end
     local since = bu and math.max(0, ceil(prog / rate_h - 1e-6) - 2) or 0
     if bu then
       BS.counts.sched_held = (BS.counts.sched_held or 0) + 1
@@ -1170,8 +2100,12 @@ local function check(b, e, p, now, period)
   local rate_s = e.rq / SCALE
   local unwrapped = lpr + dt * rate_s
   local wrapped = prog < unwrapped - 0.5
+  local st_w = nil
+  if O.sched_find_newest and not O.sched_status_lazy and wrapped then
+    st_w = status_name(ent)
+  end
   local bi, bu, bp, bst, cnt, front = nil, nil, nil, nil, 0, -1
-  if lines then
+  if lines and st_w ~= "blocked" and (wrapped or not sched034()) then
     bi, bu, bp, bst, cnt, front = find_new(e, lines, i0, i1, math.max(0, late), step)
     units = units + (i1 - i0 + 1) - 1
   end
@@ -1187,12 +2121,18 @@ local function check(b, e, p, now, period)
     if not e.ln or not e.lp or e.itn == nil then
       -- (The lane, spot and item learned from the first put seen on time.)
       if since == 0 then
-        e.ln, e.lp = e.drop * LANE_KEYS + bi, bp
+        if not (drop_geom034() and e.lp_spec and e.ln == e.drop * LANE_KEYS + bi) then
+          e.ln, e.lp = e.drop * LANE_KEYS + bi, bp
+        end
         e.itn = bst and bst.name or ""
         e.st = bst and math.min(4, bst.count) or 1
         e.seq = e.seq + 1
         W.ss_due(b, e)
       end
+    elseif O.sched_find_newest and not (drop_geom034() and e.lp_spec) and since == 0 and bp < e.lp then
+      e.lp = bp
+      e.seq = e.seq + 1
+      W.ss_due(b, e)
     end
     BS.counts.sched_jit_sum = (BS.counts.sched_jit_sum or 0) + math.abs(jitter)
     if math.abs(jitter) > (BS.counts.sched_jit_max or 0) then
@@ -1254,13 +2194,43 @@ local function check(b, e, p, now, period)
           send_sv(e, p, rec)
         end
       end
+      if sched034() and e.low_power then
+        local st_lp = st_w or status_name(ent)
+        if st_lp == "working" then
+          local arate = W.drill_rate(ent, e.k)
+          if arate and arate > 0 then
+            e.low_power = nil
+            e.dr_raw = arate
+            if not W.rate_matches(e, arate) then
+              e.rq = math.max(1, quant(arate))
+              e.p0q, e.t0, e.kk = quant(prog), now, 0
+              e.seq = e.seq + 1
+              W.ss_due(b, e)
+            end
+          end
+        end
+      end
       -- (grp_sum_sched: the put's lane's group, or the one it leads into, summed up on this tick: belt_sim_group_sum.lua.)
       units = units + W.on_put(b, e, p)
     else
+      local rate_re = rm
+      if sched034() then
+        local st_j = st_w or status_name(ent)
+        if st_j == "low_power" then
+          e.low_power = true
+        else
+          local arate = W.drill_rate(ent, e.k)
+          if arate and arate > 0 then
+            rate_re = arate
+            e.dr_raw = arate
+            e.low_power = nil
+          end
+        end
+      end
       if b.world then
         local bp_raw, bp_nr = bp, (bp and since > 0) and (bp + since * step) or bp
         local rec_base = { at, 0, cnt, front, bu, bp_raw }
-        rebase(b, e, p, now, prog, rm, M.RUNNING, rec_base, jitter > 0 and "late" or "early", function()
+        rebase(b, e, p, now, prog, rate_re, M.RUNNING, rec_base, jitter > 0 and "late" or "early", function()
           if since > 0 and noread_on() then
             return { at, 0, cnt, front, bu, bp_nr }
           end
@@ -1270,18 +2240,61 @@ local function check(b, e, p, now, period)
         if since > 0 and noread_on() then
           bp = bp + since * step
         end
-        rebase(b, e, p, now, prog, rm, M.RUNNING, { at, 0, cnt, front, bu, bp }, jitter > 0 and "late" or "early")
+        rebase(b, e, p, now, prog, rate_re, M.RUNNING, { at, 0, cnt, front, bu, bp }, jitter > 0 and "late" or "early")
       end
     end
     units = units + W.read_put(b, e, p, since + 1, true, nr)
     next_due(b, e, now)
     return units
   end
-  local st = status_name(ent)
+  local st = st_w or status_name(ent)
   if not wrapped then
     local rn = dt > 0 and (prog - lpr) / dt or 0
     e.lpr, e.lt = prog, now
     if rn > 0 and (st == "working" or st == "low_power") then
+      if sched034() then
+        local arate = st == "working" and W.drill_rate(ent, e.k) or nil
+        if st == "working" and arate ~= nil then
+          if arate == 0 then
+            e.dr_raw = 0
+            e.low_power = nil
+            e.rq = nil
+            e.bo = BACKOFF_MAX
+            cnt, front = W.lane_summary(lines, i0, i1, e.drop)
+            rebase(b, e, p, now, prog, nil, M.OFF, { now, 0, cnt, front, 0, -1 }, "off")
+            due_at(b, e, now + e.bo)
+            return units
+          end
+          local disturbed = (not W.rate_matches(e, arate)) or e.low_power
+          e.dr_raw = arate
+          e.low_power = nil
+          if not disturbed then
+            local left = floor((1 - prog) / arate + 1e-6) + 2
+            if left <= 2 and e.lr < LATE_TRIES then
+              e.lr = e.lr + 1
+              due_at(b, e, now + left)
+              return units
+            end
+          end
+          cnt, front = W.lane_summary(lines, i0, i1, e.drop)
+          rebase(b, e, p, now, prog, arate, M.RUNNING, { now, 0, cnt, front, 0, -1 }, "slow")
+          next_due(b, e, now)
+          return units
+        end
+        if st == "low_power" then
+          e.low_power = true
+        end
+        local left = floor((1 - prog) / rn + 1e-6) + 2
+        if left <= 2 and e.lr < LATE_TRIES then
+          e.lr = e.lr + 1
+          due_at(b, e, now + left)
+          return units
+        end
+        cnt, front = W.lane_summary(lines, i0, i1, e.drop)
+        rebase(b, e, p, now, prog, rn, M.RUNNING, { now, 0, cnt, front, 0, -1 }, "slow")
+        next_due(b, e, now)
+        return units
+      end
       local left = floor((1 - prog) / rn + 1e-6) + 2
       if left <= 2 and e.lr < LATE_TRIES then
         -- (Not yet, a tick or two off: looked at again then, nothing told yet.)
@@ -1296,10 +2309,18 @@ local function check(b, e, p, now, period)
     -- Not moving: off (no power, no ore, disabled, no fuel, no productivity), or held.
     local state = st == "blocked" and M.BLOCKED or M.OFF
     e.bo = BACKOFF0
+    if sched034() then
+      e.low_power = nil
+      cnt, front = W.lane_summary(lines, i0, i1, e.drop)
+    end
     rebase(b, e, p, now, prog, nil, state, { now, 0, cnt, front, 0, -1 }, state == M.BLOCKED and "blocked" or "off")
     if state == M.BLOCKED then
-      e.bn, e.bt = lines and lane_count(lines, i0) or -1, now
-      due_at(b, e, now + math.max(1, period))
+      if sched034() and W.can_probe_blocked(ent, e, lines, i0) then
+        e.bn, e.bt = -1, now
+      else
+        e.bn, e.bt = lines and lane_count(lines, i0, e.drop) or -1, now
+      end
+      W.enter_blocked_sleep(b, e, now, O.sched_blocked_sleep and BLOCKED_SAFETY or math.max(1, period))
     else
       due_at(b, e, now + e.bo)
     end
@@ -1308,7 +2329,12 @@ local function check(b, e, p, now, period)
   -- Wrapped and nothing new on the lane: held (its spot taken), or put where it wasn't looked for.
   e.lpr, e.lt = prog, now
   if st == "blocked" then
-    e.hold, e.bn = now, lines and lane_count(lines, i0) or -1
+    e.hold = now
+    if sched034() and W.can_probe_blocked(ent, e, lines, i0) then
+      e.bn = -1
+    else
+      e.bn = lines and lane_count(lines, i0, e.drop) or -1
+    end
     BS.counts.sched_holds = (BS.counts.sched_holds or 0) + 1
     due_at(b, e, now + 1)
     return units
@@ -1320,15 +2346,37 @@ local function check(b, e, p, now, period)
     return units
   end
   -- Gone elsewhere: learned again from every line, the belt read for the client.
-  e.ln, e.lp = nil, nil
+  local old_ln, old_lp = e.ln, e.lp
+  e.ln, e.lp, e.lp_f, e.lp_spec = nil, nil, nil, nil
   local rm = dt > 0 and (prog + 1 - lpr) / dt or rate_s
+  if sched034() then
+    if st == "low_power" then
+      e.low_power = true
+    else
+      local arate = W.drill_rate(ent, e.k)
+      if arate and arate > 0 then
+        rm = arate
+        e.dr_raw = arate
+        e.low_power = nil
+      end
+    end
+  end
   rebase(b, e, p, now, prog, rm > 0 and rm or rate_s, M.RUNNING, { now, 0, cnt, front, 0, -1 }, "lost")
+  if drop_geom034() then
+    local ok_s = W.resolve_drop_spec(b, e, ent, drop_rec, true)
+    if not ok_s or (e.ln == old_ln and e.lp == old_lp) then
+      e.ln, e.lp, e.lp_f, e.lp_spec = nil, nil, nil, nil
+      e.spec_fb = true
+    end
+  end
   units = units + W.read_put(b, e, p, dt, false, false)
   next_due(b, e, now)
   return units
 end
 
--- ================================================================================ machine chains (`/f3d-bs sched_mach`)
+-- ================================================================================ machine chains (`/f3d-bs sched_mach`, Deprecated)
+-- Deprecated: replaced by `mach_anchor` + `belt_sim_anchor.lua` + `belt_sim_hand.lua`. Kept off (`sched_mach=false`)
+-- only as a legacy fallback when `mach_anchor off` is explicitly selected.
 -- (belt-predict P5, bridge half; off by default, needs `sched`.) An inserter between a crafting machine and a belt is a
 -- source of its own: kind 4 puts the machine's products on the belt (machine -> hand -> belt), kind 5 takes from the
 -- belt into the machine (belt -> hand -> machine). Each is checked on the tick its next put or take is due instead of
@@ -1373,7 +2421,7 @@ local SEEK_READS, SEEK_LONG = 400, 3600
 local AMBIG = 1e-9
 
 local function mach_on()
-  return O.sched == true and O.sched_mach == true
+  return O.sched == true and O.sched_mach == true and not O.mach_anchor
 end
 M.mach_on = mach_on
 
@@ -1403,7 +2451,7 @@ local MNR_USERS = 600 -- ticks the belts' user counts are kept before they are c
 
 local function mach_noread_on()
   local c = storage.f3d.client
-  return O.sched_noread == true and c ~= nil and c.sp == true and c.spm == true and O.sched_mach == true and sending()
+  return O.sched_noread == true and c ~= nil and c.sp == true and c.spm == true and mach_on() and sending()
 end
 M.mach_noread_on = mach_noread_on
 
@@ -1416,14 +2464,16 @@ local function mnr_users(b, now)
     return u
   end
   u = {}
-  for _, au in ipairs(list) do
-    local a = b.actors[au]
-    if a and a[1] and a[1].valid then
-      if a[2] then
-        u[a[2]] = (u[a[2]] or 0) + 1
-      end
-      if a[3] and a[3] ~= a[2] then
-        u[a[3]] = (u[a[3]] or 0) + 1
+  if b.actors then
+    for _, au in ipairs(list) do
+      local a = b.actors[au]
+      if a and a[1] and a[1].valid then
+        if a[2] then
+          u[a[2]] = (u[a[2]] or 0) + 1
+        end
+        if a[3] and a[3] ~= a[2] then
+          u[a[3]] = (u[a[3]] or 0) + 1
+        end
       end
     end
   end
@@ -1834,11 +2884,22 @@ function M.mach_has(b, unit)
 end
 
 -- The lane's items as a flat list [uid, pos, line index, item name, ...] (a take's ids on the tick before).
-local function snapshot(lines, i0, i1)
+local function snapshot(lines, i0, i1, e)
   local out = {}
   for i = i0, i1 do
-    local ok, contents = pcall(lines[i].get_detailed_contents)
+    local line = lines[i]
+    local f = H.fns and H.fns(lines, i)
+    local ok, contents
+    if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.get_dc and e.drop then
+      ok, contents = pcall(H.get_dc, e.drop * LANE_KEYS + i, line, f, "schedule_before")
+    else
+      if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.count_dc_api then
+        H.count_dc_api(e.drop and (e.drop * LANE_KEYS + i) or nil, "schedule_before")
+      end
+      ok, contents = pcall(f and f[3] or line.get_detailed_contents)
+    end
     if ok then
+      if H.mark and e.drop then H.mark(e.drop * LANE_KEYS + i, "schedule_before", #contents) end
       for _, it in ipairs(contents) do
         out[#out + 1] = it.unique_id
         out[#out + 1] = floor(it.position * 256 + 0.5)
@@ -1918,12 +2979,23 @@ end
 -- The item a take took: the one id of the snapshot `pre` gone from the lanes now that wasn't at the lane's exit end
 -- (where an item goes on to the next belt). Returns uid, pos, line index, the read lane's count and front (or 0s), and
 -- its item name.
-local function taken_of(pre, lines, i0, i1, step, now_pos)
+local function taken_of(pre, lines, i0, i1, step, now_pos, e)
   local now_ids = {}
   local cnt, front = 0, -1
   for i = i0, i1 do
-    local ok, contents = pcall(lines[i].get_detailed_contents)
+    local line = lines[i]
+    local f = H.fns and H.fns(lines, i)
+    local ok, contents
+    if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.get_dc and e.drop then
+      ok, contents = pcall(H.get_dc, e.drop * LANE_KEYS + i, line, f, "schedule_after")
+    else
+      if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.count_dc_api then
+        H.count_dc_api(e.drop and (e.drop * LANE_KEYS + i) or nil, "schedule_after")
+      end
+      ok, contents = pcall(f and f[3] or line.get_detailed_contents)
+    end
     if ok then
+      if H.mark and e.drop then H.mark(e.drop * LANE_KEYS + i, "schedule_after", #contents) end
       if i0 == i1 then
         cnt = #contents
         front = contents[1] and floor(contents[1].position * 256 + 0.5) or -1
@@ -1964,8 +3036,13 @@ local function to_polling(b, e, p, now, state, why)
   if why then
     count("sm_polled_" .. why)
   end
-  due_at(b, e, now + e.pb)
+  if O.sched_blocked_sleep and e.s == M.BLOCKED then
+    W.enter_blocked_sleep(b, e, now, e.pb)
+  else
+    due_at(b, e, now + e.pb)
+  end
   e.pb = math.min(POLL_BACK_MAX, e.pb * 2)
+  W.sync_poll_ctx(b, e)
 end
 
 -- A miss: counted by cause; seeking the next event (the hand read every tick) to plan from, or after
@@ -2018,7 +3095,7 @@ local function mach_event(b, e, p, now, a, m, prog, te, hit, rec, quiet, held)
       if W.is_active(st, b.si) then
         units = units + W.serve_raw(st, function()
           local b_k = st.bs
-          local a_k = b_k.actors[e.u]
+          local a_k = b_k.actors and b_k.actors[e.u]
           if not a_k then
             return 0
           end
@@ -2160,11 +3237,17 @@ local function mach_event(b, e, p, now, a, m, prog, te, hit, rec, quiet, held)
     e.ph = nil
     due_at(b, e, e.want)
   end
+  W.sync_poll_ctx(b, e)
   return units
 end
 
 local function check_mach(b, e, p, now, period)
-  local a = b.world and W.actor(b, e) or b.actors[e.u]
+  local a
+  if b.world then
+    a = W.actor(b, e)
+  elseif b.actors then
+    a = b.actors[e.u]
+  end
   local ins = a and a[1]
   if not (a and ins and ins.valid and not a[4]) then
     drop_src(b, e, p)
@@ -2212,10 +3295,12 @@ local function check_mach(b, e, p, now, period)
   e.lpr, e.lpf, e.lt = prog, pf, now
   -- Handed back to polling: armed again.
   if e.pol then
+    W.untrack_blocked(b, e)
     local okp, ppc = pcall(ppc_read, m)
     e.ppc = okp and ppc or e.ppc
     e.pol = nil
     mach_measure(b, e, now, m)
+    W.sync_poll_ctx(b, e)
     return units
   end
   -- Measured: seeking the first event, the hand read every tick.
@@ -2296,7 +3381,7 @@ local function check_mach(b, e, p, now, period)
     local h = hand_of(ins)
     if e.ph == 1 then
       e.ph, e.h0 = 2, h
-      e.pre = snapshot(lines, i0, i1)
+      e.pre = snapshot(lines, i0, i1, e)
       units = units + (i1 - i0 + 1)
       due_at(b, e, math.max(now + 1, e.want))
       return units
@@ -2309,7 +3394,7 @@ local function check_mach(b, e, p, now, period)
     end
     if h > 0 then
       local now_pos = {}
-      local tu, tp, ti, cnt, front, tn = taken_of(e.pre, lines, i0, i1, step, now_pos)
+      local tu, tp, ti, cnt, front, tn = taken_of(e.pre, lines, i0, i1, step, now_pos, e)
       units = units + (i1 - i0 + 1)
       if ti > 0 and not e.ln then
         e.ln, e.lp = e.drop * LANE_KEYS + ti, tp
@@ -2347,7 +3432,7 @@ local function check_mach(b, e, p, now, period)
     end
     if e.lr < LATE_TRIES then
       e.lr = e.lr + 1
-      e.h0, e.pre = 0, snapshot(lines, i0, i1)
+      e.h0, e.pre = 0, snapshot(lines, i0, i1, e)
       units = units + (i1 - i0 + 1)
       due_at(b, e, now + 1)
       return units
@@ -2358,7 +3443,7 @@ local function check_mach(b, e, p, now, period)
   end
   -- A put held above the belt (its spot taken): the lane's count every tick, the put found when room comes.
   if e.hold then
-    local n = lines and lane_count(lines, i0) or -1
+    local n = lines and lane_count(lines, i0, e.drop) or -1
     if n == e.bn and now - e.hold < HOLD_TICKS then
       count("sm_hold_checks")
       due_at(b, e, now + 1)
@@ -2425,7 +3510,7 @@ local function check_mach(b, e, p, now, period)
   local h = hand_of(ins)
   local hs = status_of(ins)
   if h > 0 and hs == "waiting_for_space_in_destination" then
-    e.hold, e.bn = now, lines and lane_count(lines, i0) or -1
+    e.hold, e.bn = now, lines and lane_count(lines, i0, e.drop) or -1
     count("sm_holds")
     due_at(b, e, now + 1)
     return units
@@ -2534,8 +3619,16 @@ end
 M.is_ldr = is_ldr
 
 -- A lane's items: list of {uid, pos (1/256), name}, front first as the game lists them.
-local function ldr_items(line)
-  local ok, contents = pcall(line.get_detailed_contents)
+local function ldr_items(line, f, key)
+  local ok, contents
+  if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.get_dc and key then
+    ok, contents = pcall(H.get_dc, key, line, f, "loader")
+  else
+    if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.count_dc_api then
+      H.count_dc_api(key, "loader")
+    end
+    ok, contents = pcall(f and f[3] or line.get_detailed_contents)
+  end
   local out = {}
   if ok then
     for _, it in ipairs(contents) do
@@ -2825,7 +3918,11 @@ local function ldr_to_polling(b, e, now, state, why)
   e.mc = 0
   count("sld_polled")
   count("sld_polled_" .. (why or "misses"))
-  due_at(b, e, now + e.pb)
+  if O.sched_blocked_sleep and e.s == M.BLOCKED then
+    W.enter_blocked_sleep(b, e, now, e.pb)
+  else
+    due_at(b, e, now + e.pb)
+  end
   e.pb = math.min(POLL_BACK_MAX, e.pb * 2)
 end
 
@@ -2918,7 +4015,13 @@ local function ldr_read(b, e, both)
     if not lines[i] then
       return nil
     end
-    out[i] = { ldr_items(lines[i]), nlines and nlines[i] and ldr_items(nlines[i]) or {} }
+    local f = H.fns and H.fns(lines, i)
+    local nf = nlines and nlines[i] and H.fns and H.fns(nlines, i)
+    out[i] = { ldr_items(lines[i], f, e.u * LANE_KEYS + i), nlines and nlines[i] and ldr_items(nlines[i], nf, e.nb * LANE_KEYS + i) or {} }
+    if H.mark then
+      H.mark(e.u * LANE_KEYS + i, "loader", #out[i][1])
+      if nlines and nlines[i] then H.mark(e.nb * LANE_KEYS + i, "loader_next", #out[i][2]) end
+    end
   end
   return out, lines
 end
@@ -3298,6 +4401,7 @@ local function check_ldr(b, e, p, now, period)
   end
   -- Handed back to the watch: armed again (from the record: a flip, a new neighbour).
   if e.pol then
+    W.untrack_blocked(b, e)
     e.pol = nil
     if b.world then
       local pick
@@ -3431,6 +4535,33 @@ function M.loader_seen(b, unit, rec)
   end
 end
 
+function M.belt_added(b, unit, rec)
+  if not (drop_geom034() and b and unit and rec) then
+    return
+  end
+  local ctx = is_world() and W.world_of(b.si, false) or b
+  local list = ctx and ctx.srcb and ctx.srcb[unit]
+  if not list then
+    return
+  end
+  for _, sid in ipairs(W.sorted_keys(list)) do
+    local e = ctx.src and ctx.src[sid]
+    if e and (e.k == M.KIND_DRILL or e.k == M.KIND_BONUS) and not e.spec_fb and (not e.ln or not e.lp) then
+      local a = b.actors and b.actors[e.u]
+      local ent = a and a[1]
+      if ent and ent.valid then
+        local ok_s = W.resolve_drop_spec(ctx, e, ent, rec, true)
+        if ok_s and e.ux == nil then
+          local lines, i0, i1 = drop_lines(ctx, e)
+          if lines then
+            W.seed_ux(ctx, e, lines, i0, i1)
+          end
+        end
+      end
+    end
+  end
+end
+
 -- (sched_shed, on; off: as before) Under load the schedule stands down instead of thrashing. Measured with 8 players
 -- (the governor at the top of its ladder, 40 UPS): the drills' hits fell from 87% to 46%, every miss measured its source
 -- again, and the bridge spent 5-16% more time than with the schedule off. While the governor's pressure
@@ -3444,11 +4575,13 @@ local SHED_CALM, SHED_REARM = 600, 8
 local function shed_start(b, now)
   b.shed, b.shed_low, b.shed_r = now, nil, nil
   b.srq, b.srqc, b.srq_t = {}, {}, now + 1
+  b.sched_blocked_belt = nil
   for _, sid in ipairs(b.srcl) do
     local e = b.src[sid]
     if e then
       e.due = nil
       e.m, e.sk, e.hold, e.ph, e.pre = nil, nil, nil, nil, nil
+      e.bsleep, e.bsleep_belt = nil, nil
       if not e.pk then
         e.seq = e.seq + 1
         e.s = M.OFF
@@ -3456,6 +4589,11 @@ local function shed_start(b, now)
       end
       e.pk = true
     end
+  end
+  if b.world then
+    W.clear_poll_world(b)
+  else
+    b.poll_alist = nil
   end
   count("sched_sheds")
 end
@@ -3472,12 +4610,26 @@ local function shed_resume(b, now)
         e.pol, e.pb = true, POLL_BACK0
         due_at(b, e, now + 1)
       else
-        local a = b.world and W.actor(b, e) or b.actors[e.u]
+        local a
+        if b.world then
+          a = W.actor(b, e)
+        elseif b.actors then
+          a = b.actors[e.u]
+        end
         if not b.world or (a and a[1] and a[1].valid) then
-          local ok, v = pcall(drill_progress, a and a[1], e.k)
-          e.lpr, e.lt = ok and v or 0, now
-          e.m = true
-          due_at(b, e, now + MEASURE)
+          local ent = a and a[1]
+          local ok, v = pcall(drill_progress, ent, e.k)
+          local prog = ok and v or 0
+          local arate = (sched034() and ent and ent.valid) and W.drill_rate(ent, e.k) or nil
+          if arate ~= nil then
+            e.spec_fb = nil
+            W.init_analytical(b, e, ent, prog, now, arate)
+          else
+            e.lpr, e.lt = prog, now
+            e.m = true
+            e.hold, e.low_power = nil, nil
+            due_at(b, e, now + MEASURE)
+          end
         elseif next(e.clients) == nil then
           W.remove_src(b, e)
         else
@@ -3492,14 +4644,19 @@ local function shed_resume(b, now)
 end
 
 local function run_due_queue(ctx, p, now, period)
-  local cap = math.max(1, floor(tonumber(O.sched_cap) or 256))
+  local cap = options.sched_cap(O.sched_cap)
   local carry = ctx.srqc
   local done, units = 0, 0
   local new_carry = {}
+  local max_age = -1
   local function run(sid, t)
     local e = ctx.src[sid]
     if not e or e.due ~= t then
       return
+    end
+    local age = now - t
+    if age > max_age then
+      max_age = age
     end
     if done >= cap then
       new_carry[#new_carry + 1] = sid
@@ -3524,6 +4681,9 @@ local function run_due_queue(ctx, p, now, period)
   ctx.srq_t = now + 1
   ctx.srqc = new_carry
   local c = BS.counts
+  if max_age >= 0 then
+    note_sched_max("age_sched_max", max_age)
+  end
   if done > 0 then
     c.sched_ticks = (c.sched_ticks or 0) + 1
     if done > (c.sched_max_tick or 0) then
@@ -3543,6 +4703,9 @@ function M.tick(b, p, period)
     M.clear_client(b)
     return 0
   end
+  if not b.src and not arms("d") and not arms("m") and not arms("l") then
+    return 0
+  end
   state_of(b)
   local now = game.tick
   local units = 0
@@ -3552,10 +4715,10 @@ function M.tick(b, p, period)
     local pr = g and g.p or 0
     local p_on = math.max(1, floor(tonumber(O.sched_shed_p) or 12))
     if not b.shed then
-      if pr >= p_on then
+      if pr >= p_on or options.sched_solo_shed() then
         shed_start(b, now)
       end
-    elseif pr <= floor(p_on / 2) then
+    elseif pr <= floor(p_on / 2) and not options.sched_solo_shed() then
       b.shed_low = b.shed_low or now
       if now - b.shed_low >= SHED_CALM then
         b.shed, b.shed_low, b.shed_r = nil, nil, 1
@@ -3629,7 +4792,7 @@ function M.tick(b, p, period)
   end
   -- (Switched on with drills listed: armed a few hundred a tick from the actors' list.)
   local bi = b.src_bi
-  if bi then
+  if bi and b.actors then
     local list = b.alist
     local stop = math.min(#list, bi + 255)
     for j = bi, stop do
@@ -3649,7 +4812,7 @@ function M.tick(b, p, period)
       b.srcm_bi = 1
     end
     local mi = b.srcm_bi
-    if mi then
+    if mi and b.actors then
       local list = b.alist
       local stop = math.min(#list, mi + 255)
       for j = mi, stop do
@@ -3684,23 +4847,31 @@ function M.tick(b, p, period)
           -- (A loader: nothing research changes.)
         elseif e and is_mach(e) then
           -- (A chain: measured again, then the next event sought.)
-          local a = b.actors[e.u]
+          local a = b.actors and b.actors[e.u]
           local mm = a and (a[15] == 1 and a[13] or e.mm)
           if mm and mm.valid and not e.m and not e.pol then
             mach_measure(b, e, now, mm)
           end
         elseif e and not e.m then
-          e.lpr, e.lt = nil, now
-          local a = b.actors[e.u]
-          local ok, v = pcall(drill_progress, a and a[1], e.k)
-          e.lpr = ok and v or 0
-          e.m = true
-          due_at(b, e, now + MEASURE)
+          if sched034() then
+            W.on_research_drill(b, e, now)
+          else
+            W.untrack_blocked(b, e)
+            e.lpr, e.lt = nil, now
+            local a = b.actors and b.actors[e.u]
+            local ok, v = pcall(drill_progress, a and a[1], e.k)
+            e.lpr = ok and v or 0
+            e.m = true
+            due_at(b, e, now + MEASURE)
+          end
         end
       end
       BS.counts.sched_research = (BS.counts.sched_research or 0) + 1
     end
     b.src_rn = rn
+  end
+  if not O.sched_blocked_sleep and b.sched_blocked_belt then
+    W.wake_all_blocked(b, now)
   end
   units = units + run_due_queue(b, p, now, period)
   BS.counts.sched_units = (BS.counts.sched_units or 0) + units
@@ -3771,10 +4942,10 @@ function M.tick_world(surface, period)
     local pr = g and g.p or 0
     local p_on = math.max(1, floor(tonumber(O.sched_shed_p) or 12))
     if not w.shed then
-      if pr >= p_on then
+      if pr >= p_on or options.sched_solo_shed() then
         shed_start(w, now)
       end
-    elseif pr <= floor(p_on / 2) then
+    elseif pr <= floor(p_on / 2) and not options.sched_solo_shed() then
       w.shed_low = w.shed_low or now
       if now - w.shed_low >= SHED_CALM then
         w.shed, w.shed_low, w.shed_r = nil, nil, 1
@@ -3879,7 +5050,7 @@ function M.tick_world(surface, period)
         if arms("d") then
           for j = bi, stop do
             local u = list[j]
-            local a = b_k.actors[u]
+            local a = b_k.actors and b_k.actors[u]
             local e = w.src[sid_of(u, M.KIND_DRILL)]
             if a and a[4] and not (e and e.clients[ck]) then
               M.arm(b_k, u, a)
@@ -3909,7 +5080,7 @@ function M.tick_world(surface, period)
             local stop = math.min(#list, mi + 255)
             for j = mi, stop do
               local u = list[j]
-              local a = b_k.actors[u]
+              local a = b_k.actors and b_k.actors[u]
               local ep = w.src[sid_of(u, M.KIND_PUT)]
               local et = w.src[sid_of(u, M.KIND_TAKE)]
               if a and not a[4] and not (ep and ep.clients[ck]) and not (et and et.clients[ck]) then
@@ -3999,19 +5170,27 @@ function M.tick_world(surface, period)
             mach_measure(w, e, now, mm)
           end
         elseif e and not e.m then
-          local a = W.actor(w, e)
-          if a and a[1] and a[1].valid then
-            e.lpr, e.lt = nil, now
-            local ok, v = pcall(drill_progress, a[1], e.k)
-            e.lpr = ok and v or 0
-            e.m = true
-            due_at(w, e, now + MEASURE)
+          if sched034() then
+            W.on_research_drill(w, e, now)
+          else
+            W.untrack_blocked(w, e)
+            local a = W.actor(w, e)
+            if a and a[1] and a[1].valid then
+              e.lpr, e.lt = nil, now
+              local ok, v = pcall(drill_progress, a[1], e.k)
+              e.lpr = ok and v or 0
+              e.m = true
+              due_at(w, e, now + MEASURE)
+            end
           end
         end
       end
       BS.counts.sched_research = (BS.counts.sched_research or 0) + 1
     end
     w.src_rn = rn
+  end
+  if not O.sched_blocked_sleep and w.sched_blocked_belt then
+    W.wake_all_blocked(w, now)
   end
   units = units + run_due_queue(w, nil, now, period)
   -- Compact w.srcl when sparse.
@@ -4206,6 +5385,71 @@ function M.report(b)
       c.sched_nr_shared or 0, c.sched_nr_quiet or 0, c.sched_nr_steady or 0, c.sched_nr_back_miss or 0,
       c.sched_nr_back_held or 0, c.sched_nr_back_blocked or 0, c.sched_nr_back_off or 0, c.sched_nr_sweeps or 0,
       c.sched_nr_swept or 0)
+end
+
+function M.invalidate_mach(ctx, _kind)
+  if not (ctx and ctx.src and ctx.srcl) then
+    return
+  end
+  local now = game and game.tick or 0
+  for _, sid in ipairs(ctx.srcl) do
+    local e = ctx.src[sid]
+    if e and is_mach(e) and not e.m and not e.pol then
+      local a = ctx.world and W.actor(ctx, e) or (ctx.actors and ctx.actors[e.u])
+      local mm = a and (a[15] == 1 and a[13] or e.mm)
+      if mm and mm.valid then
+        mach_measure(ctx, e, now, mm)
+      end
+    end
+  end
+end
+
+function M.sync_research(b, _kind, rn)
+  FORCE_DRILL_STACK_BONUS = {}
+  if b and rn ~= nil then
+    b.src_rn = rn
+  end
+end
+
+function M.sync_world_research(w, kind, rn)
+  FORCE_DRILL_STACK_BONUS = {}
+  if not w then
+    return
+  end
+  if rn ~= nil and rn > 0 and w.src_rn == rn then
+    return
+  end
+  local now = game and game.tick or 0
+  if (kind == "mining_prod" or kind == "belt_stack" or kind == "all") and w.src and w.srcl then
+    for _, sid in ipairs(w.srcl) do
+      local e = w.src[sid]
+      if e and not is_ldr(e) and not is_mach(e) and not e.m then
+        if sched034() then
+          W.on_research_drill(w, e, now)
+        else
+          W.untrack_blocked(w, e)
+          local a = W.actor(w, e)
+          if a and a[1] and a[1].valid then
+            e.lpr, e.lt = nil, now
+            local ok, v = pcall(drill_progress, a[1], e.k)
+            e.lpr = ok and v or 0
+            e.m = true
+            due_at(w, e, now + MEASURE)
+          end
+        end
+      end
+    end
+  end
+  if (kind == "craft_speed" or kind == "all") and w.src and w.srcl then
+    M.invalidate_mach(w, kind)
+  end
+  if rn ~= nil then
+    w.src_rn = rn
+  end
+end
+
+function M.invalidate_force_bonuses()
+  FORCE_DRILL_STACK_BONUS = {}
 end
 
 function M.init(h, bs, s_fn)

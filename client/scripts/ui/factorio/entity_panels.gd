@@ -11,6 +11,7 @@ extends RefCounted
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
+const TrainCamera := preload("res://scripts/ui/factorio/train_camera.gd")
 
 const ARITHMETIC_OPS := ["*", "/", "+", "-", "%", "^", "<<", ">>", "AND", "OR", "XOR"]
 const COMPARATORS := [">", "<", "=", "≥", "≤", "≠"]
@@ -223,7 +224,10 @@ static func _new_wait(t: String, compare := "and") -> Dictionary:
 
 ## The locomotive's camera, as Factorio's train window has: the 3D world seen from above the front
 ## of the train. A second camera in the game's own world, so it shows what the client has loaded
-## around there; machine_screen.gd moves it with the train (meta "train_camera").
+## around there (everything the main view draws; a train outside the client's square shows only
+## Distant Horizon's ground there). Q28: train_camera.gd ("TrainFollow") moves it every frame with
+## the carriage as drawn, a little ahead the way it goes; machine_screen.gd's messages aim it only
+## while there is no drawn carriage (meta "train_camera"; `--train-pip=old`: messages only).
 static func _train_camera(screen, tr: Dictionary) -> Control:
 	var frame := Kit.panel("FDeepFrame")
 	var holder := SubViewportContainer.new()
@@ -245,6 +249,20 @@ static func _train_camera(screen, tr: Dictionary) -> Control:
 	var pos = tr.get("pos")
 	if pos is Array and pos.size() >= 2:
 		aim_train_camera(cam, Vector2(int(pos[0]), int(pos[1])) / 256.0)
+	var follow := TrainCamera.new()
+	if not follow.old:
+		# A 260x190 picture: the main view's upscaler (FSR/DLSS), TAA and MSAA there are wasted work.
+		vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+		vp.scaling_3d_scale = 1.0
+		vp.use_taa = false
+		vp.msaa_3d = Viewport.MSAA_DISABLED
+	follow.name = "TrainFollow"
+	follow.cam = cam
+	follow.unit = int(screen.unit)
+	if pos is Array and pos.size() >= 2:
+		follow.hear(Vector2(int(pos[0]), int(pos[1])) / 256.0)
+	holder.add_child(follow)
+	follow.step(0.0)  # on the drawn carriage now if in the tree, else in its first frame, before it is drawn
 	return frame
 
 

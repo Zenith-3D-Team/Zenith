@@ -401,7 +401,7 @@ func _compare_draw(old: Node3D, new: Node3D, where: String) -> void:
 		elif ao.slot >= 0 and an.slot >= 0 and old._pn_loop:
 			var so: PackedFloat64Array = old._pn.draw_state(ao.slot)
 			var sn: PackedFloat64Array = new._pn.draw_state(an.slot)
-			if so != sn:
+			if var_to_str(so) != var_to_str(sn):  # (unset values are NAN, and Godot 4.8 compares packed arrays by value: NAN != NAN)
 				_show("%s: arm %d draw state %s off, %s on" % [where, unit, so, sn])
 	var pairs: Array = []
 	for i in old._parts.size():

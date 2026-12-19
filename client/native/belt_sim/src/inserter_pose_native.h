@@ -7,20 +7,23 @@
 // wall clock.
 
 #include <godot_cpp/classes/ref_counted.hpp>
+#include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
-#include <godot_cpp/variant/color.hpp>
-#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
+#include <godot_cpp/variant/vector3.hpp>
 
 #include "inserter_swing_core.h"
 
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace godot {
@@ -78,12 +81,27 @@ private:
 		double close = 0.0;
 		double seen_angle = NAN, seen_reach = NAN, moved_at = -INFINITY;
 		int held_was = 0, grabs = 0;
+		int held_item = 0, held_grabs = -1, held_key = 0;
+		int64_t cached_yaw_unit = 0;
+		double cached_yaw_max = -1.0;
+		double cached_yaw_val = 0.0;
 		bool present = false, was_live = false;
 		int8_t reported = -1;
 	};
 	struct Queued {
 		int slot;
 		uint32_t gen;
+	};
+	struct HeldKeyMeta {
+		double pile_step = 0.07;
+		bool turns = false;
+		int dense_idx = 0;
+	};
+	struct HeldBucket {
+		int key = 0;
+		std::vector<Vector3> pos;
+		std::vector<double> yaw;
+		bool active = false;
 	};
 
 	std::vector<Slot> slots;
@@ -93,6 +111,10 @@ private:
 	PackedInt32Array out_items, out_counts;
 	PackedByteArray out_flags;
 	std::vector<int64_t> hidden_chunks; // (frame_check) sorted
+	std::unordered_map<int, int> held_variants; // item_id -> variant_count
+	std::unordered_map<int, HeldKeyMeta> held_keys; // key -> metadata
+	std::vector<HeldBucket> held_buckets;
+	std::vector<int> held_active_idx;
 
 	bool valid(int s) const { return s >= 0 && s < (int)slots.size() && slots[s].used; }
 	double side_at(const Slot &a, int i) const;
@@ -162,6 +184,17 @@ public:
 	// InserterArmsNative's result or null), holding (PackedFloat64Array, 12 an arm: slot, angle, item, grabs, wrist xyz,
 	// grip xyz, gripped, count), moving (PackedInt32Array: slot, 0/1 pairs, the changes), came (slots), left (slots)].
 	Array frame_draw(const PackedFloat64Array &p, const Array &keys);
+
+	// Held-item metadata cache and batch packer for ItemCards.draw(held, held_yaws).
+	void clear_held_variants();
+	void clear_held_keys();
+	void set_held_variant(int item_id, int variant_count);
+	void set_held_key(int key, double pile_step, bool turns);
+	// Packs `hold` (12-stride output of frame_draw) into `held` (key -> Array[Vector3]) and `held_yaws`
+	// (key -> Array[float]). Returns [missing_items: PackedInt32Array, missing_keys: PackedInt32Array]; when either
+	// is non-empty, `held` and `held_yaws` are left untouched so the caller can populate metadata and retry.
+	Array pack_held(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack, double item_drop,
+			double pile_turn, double max_yaw, Dictionary held, Dictionary held_yaws);
 };
 
 } // namespace godot

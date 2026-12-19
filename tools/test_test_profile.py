@@ -23,7 +23,7 @@ PACKAGE = '''
 IN_REPO_ADDONS = {
     "cinematic-shaders": {"path": "addons-src/cinematic-shaders", "default_on": True},
     "immersive-weather": {"path": "addons-src/immersive-weather", "default_on": True},
-    "sprint": {"path": "addons-src/sprint", "default_on": False},
+    "extra-example": {"path": "addons-src/extra-example", "default_on": False},
 }
 BUNDLED = [
     {"repo": "someone/Zenith-Cinematic-Camera", "tag": "", "on": True},
@@ -54,7 +54,7 @@ def make_world(base: pathlib.Path):
     (main / "tools" / "release" / "package.py").write_text(PACKAGE, encoding="utf-8")
     addon(main / "addons-src" / "cinematic-shaders", "cinematic-shaders", "0.6.3")
     addon(main / "addons-src" / "immersive-weather", "immersive-weather", "0.3.5")
-    addon(main / "addons-src" / "sprint", "sprint", "0.1.0")
+    addon(main / "addons-src" / "extra-example", "extra-example", "0.1.0")
     (main / ".gitignore").write_text("models/\nart-src/\n", encoding="utf-8")
     git(main, "init", "-q")
     git(main, "add", "-A")
@@ -98,7 +98,7 @@ def main() -> int:
         check("four add-ons: default_on in-repo + BUNDLED", len(addons) == 4, str(addons))
         check("in-repo add-ons from the checkout under test (the worktree)",
               all(same(a, wt / "addons-src" / n) for a, n in zip(addons[:2], ("cinematic-shaders", "immersive-weather"))), str(addons))
-        check("sprint (default_on False) left out", not any("sprint" in a for a in addons))
+        check("extra-example (default_on False) left out", not any("extra-example" in a for a in addons))
         check("outside add-ons from folders beside the main checkout",
               same(addons[2], base / "Zenith-Cinematic-Camera") and same(addons[3], base / "Terrain-Elevation"), str(addons))
         ids = [(a["id"], a["version"]) for a in p["addons"]]
@@ -443,16 +443,15 @@ def main() -> int:
               and tp.bundled_id("x/Terrain-Elevation") == "terrain-elevation")
         git(main_repo, "worktree", "remove", "--force", str(wt))
 
-    # The real package.py's lists parse (the release stays the only list): every add-on in its own repo now.
+    # The real package.py's lists parse (the release stays the only list).
     in_repo, bundled = tp.release_addons(TOOLS.parent)
     bundled_ids = [tp.bundled_id(e["repo"]) for e in bundled]
-    check("the repo's package.py lists read", in_repo == {} and "cinematic-shaders" in bundled_ids
-          and "terrain-elevation" in bundled_ids, f"{in_repo} {bundled}")
+    check("the repo's package.py lists read", in_repo == {"tooltips": {"path": "addons/tooltips", "default_on": False}}
+          and "cinematic-shaders" in bundled_ids and "terrain-elevation" in bundled_ids, f"{in_repo} {bundled}")
     known = [tp.bundled_id(e["repo"]) for e in tp.known_repos(TOOLS.parent)]
-    check("OTHER_ADDONS known too (sprint)", "sprint" in known and "sprint" not in bundled_ids, str(known))
+    check("OTHER_ADDONS empty at present: known repos are the bundled ones", sorted(known) == sorted(bundled_ids), str(known))
     check("repo_name_for: from the lists and by the convention",
           tp.repo_name_for("terrain-elevation", TOOLS.parent) == "Zenith-3D-Team/Terrain-Elevation"
-          and tp.repo_name_for("sprint", TOOLS.parent) == "Zenith-3D-Team/Zenith-Sprint"
           and tp.repo_name_for("new-thing", TOOLS.parent) == "Zenith-New-Thing")
 
     # The client tests' helper lists the same repos' odd names as package.py (client/tests/addon_sources.gd).
@@ -481,7 +480,7 @@ BUNDLED = [
     {"repo": "Zenith-3D-Team/Terrain-Elevation", "tag": "v0.1.13", "on": True},
 ]
 OTHER_ADDONS = [
-    {"repo": "Zenith-3D-Team/Zenith-Sprint", "tag": "v0.1.0", "on": False},
+    {"repo": "Zenith-3D-Team/Zenith-Extra-Example", "tag": "v0.1.0", "on": False},
 ]
 '''
 
@@ -506,7 +505,7 @@ def new_layout():
                                 ("Zenith-Immersive-Weather", "immersive-weather", "0.3.5"),
                                 ("Zenith-Cinematic-Camera", "cinematic-camera", "0.3.3"),
                                 ("Terrain-Elevation", "terrain-elevation", "0.1.13"),
-                                ("Zenith-Sprint", "sprint", "0.1.0")):
+                                ("Zenith-Extra-Example", "extra-example", "0.1.0")):
             addon(base / name, add_id, v)
         p = tp.resolve("shipped", wt, env={})
         ids = [(a["id"], a["from"]) for a in p["addons"]]
@@ -514,10 +513,10 @@ def new_layout():
               p["complete"] and ids == [(i, "beside the main checkout") for i in
                                         ("cinematic-shaders", "immersive-weather", "cinematic-camera", "terrain-elevation")],
               str(ids) + str(p["missing"]))
-        check("new layout: OTHER_ADDONS (sprint) not in the shipped profile", not any(a["id"] == "sprint" for a in p["addons"]))
+        check("new layout: OTHER_ADDONS (extra-example) not in the shipped profile", not any(a["id"] == "extra-example" for a in p["addons"]))
 
-        folder, how = tp.addon_folder("sprint", wt, env={})
-        check("addon_folder: an OTHER_ADDONS clone found", folder is not None and same(folder, base / "Zenith-Sprint")
+        folder, how = tp.addon_folder("extra-example", wt, env={})
+        check("addon_folder: an OTHER_ADDONS clone found", folder is not None and same(folder, base / "Zenith-Extra-Example")
               and how == "beside the main checkout", f"{folder} {how}")
         fetched = base / "fetched"
         addon(fetched / "cinematic-shaders", "cinematic-shaders", "9.0.0")
@@ -542,7 +541,7 @@ def new_layout():
         got = [(a["version"], a["from"]) for a in p["addons"] if a["id"] == "immersive-weather"]
         check("a missing clone: the checkout's own addons-src/<id> is the fallback", p["complete"] and got == [("0.3.6", "checkout")],
               str(got))
-        folder, _how = tp.addon_folder("sprint", wt, env={tp.ENV_ADDONS_ONLY: "1"})
+        folder, _how = tp.addon_folder("extra-example", wt, env={tp.ENV_ADDONS_ONLY: "1"})
         check("ZENITH_ADDON_ONLY_ENV=1: nothing beside the checkout looked at", folder is None, str(folder))
         r = subprocess.run([sys.executable, str(TOOLS / "test_profile.py"), "--repo", str(wt), "--addon-dir", "nothing-here"],
                            capture_output=True, text=True)

@@ -334,7 +334,7 @@ func _builtin() -> void:
 		and by_id.has(ModelPacks.FACTORIO_ID), "three built-in packs and Factorio's: %s" % [by_id.keys()])
 	var counts: Array = [int(by_id.get("builtin:wube3dp", {}).get("count", 0)), int(by_id.get("builtin:fue5", {}).get("count", 0)),
 		int(by_id.get("builtin:placeholders", {}).get("count", 0))]
-	check(counts == [94, 142, 378], "Wube3DP 94 models, FUE5 142, Placeholders 378 (614): %s" % [counts])
+	check(counts == [94, 142, 417], "Wube3DP 94 models, FUE5 142, Placeholders 417 (653): %s" % [counts])
 	check(by_id.get("builtin:wube3dp", {}).get("title") == "Wube3DP (Adapted)" and by_id.get("builtin:fue5", {}).get("title") == "FUE5 (Adapted)"
 		and by_id.get("builtin:wube3dp", {}).get("short") == "Wube3DP" and by_id.get("builtin:fue5", {}).get("short") == "FUE5"
 		and by_id.get("builtin:placeholders", {}).get("title") == "Placeholders"
@@ -369,6 +369,27 @@ func _builtin() -> void:
 	check(ModelPacks.find("assembling-machine-1", true).begins_with(ModelPacks.BUILTIN_DIR + "wube3dp/"),
 		"--assembler-models=old restores Wube3DP assembling-machine-1 priority")
 	ModelPacks.prefer_builtin_assemblers = true
+	ModelPacks.use(ModelPacks.ordered(ModelPacks.builtin_packs(), [], ["builtin:fue5"]))
+	check(ModelPacks.find("wooden-chest", true).begins_with(ModelPacks.BUILTIN_DIR + "placeholders/"),
+		"with FUE5 off, rebuilt Foundry wooden-chest in Placeholders replaces Wube3DP by default")
+	ModelPacks.prefer_foundry_over_wube3dp = false
+	check(ModelPacks.find("wooden-chest", true).begins_with(ModelPacks.BUILTIN_DIR + "wube3dp/"),
+		"--wube3dp-models=old restores Wube3DP wooden-chest priority")
+	ModelPacks.prefer_foundry_over_wube3dp = true
+	ModelPacks.use(ModelPacks.ordered(ModelPacks.builtin_packs(), [], []))
+	check(ModelPacks.find("wooden-chest", true).begins_with(ModelPacks.BUILTIN_DIR + "fue5/"),
+		"with FUE5 on, FUE5 still wins over Placeholders for wooden-chest")
+	var log_chests := ["active-provider-chest", "passive-provider-chest", "storage-chest", "buffer-chest", "requester-chest"]
+	var chest_is_ph := func(n: String) -> bool:
+		return ModelPacks.find(n, true).begins_with(ModelPacks.BUILTIN_DIR + "placeholders/") and str(ModelPacks.in_use().get(n, {}).get("id", "")) == ModelPacks.LAST_ID
+	check(log_chests.all(chest_is_ph),
+		"with FUE5 on, rebuilt Foundry logistic chests in Placeholders win over FUE5/Wube3DP by default")
+	ModelPacks.prefer_builtin_logistic_chests = false
+	var chest_is_fue5 := func(n: String) -> bool:
+		return ModelPacks.find(n, true).begins_with(ModelPacks.BUILTIN_DIR + "fue5/") and str(ModelPacks.in_use().get(n, {}).get("id", "")) == ModelPacks.FUE5_ID
+	check(log_chests.all(chest_is_fue5),
+		"--logistic-chest-models=old restores FUE5 logistic chest priority")
+	ModelPacks.prefer_builtin_logistic_chests = true
 	ModelLibrary._sources.clear()
 	check(ModelLibrary._source("locomotive") == ModelLibrary.GLTF_SOURCE + ModelPacks.BUILTIN_DIR + "fue5/locomotive.glb"
 		and not ModelPacks.owns(ModelPacks.BUILTIN_DIR + "fue5/locomotive.glb"), "the model library reads the built-in packs, not as a modeller's")
@@ -446,11 +467,15 @@ func _choices() -> void:
 	check(ModelLibrary.entity_models("wooden-chest", "container", {key: "builtin:wube3dp"}) == ["wooden-chest@builtin:wube3dp"]
 		and ModelLibrary.entity_models("transport-belt", "transport-belt", {"s": "l", key: "builtin:wube3dp"}) == ["transport-belt-curve-left@builtin:wube3dp", "transport-belt@builtin:wube3dp"],
 		"a building's models asked of its pack")
-	check(ModelLibrary._source("wooden-chest@builtin:wube3dp").contains("/packs/wube3dp/") and ModelLibrary._source("wooden-chest@builtin:placeholders").contains("/packs/fue5/"),
+	check(ModelLibrary._source("wooden-chest@builtin:wube3dp").contains("/packs/wube3dp/")
+		and ModelLibrary._source("wooden-chest@builtin:placeholders").contains("/packs/placeholders/")
+		and ModelLibrary._source("electric-mining-drill@builtin:placeholders").contains("/packs/fue5/"),
 		"its pack's model, else the usual one")
 	var wube_chest := ModelLibrary.mesh_for_entity("wooden-chest", "container", {key: "builtin:wube3dp"})
 	var usual := ModelLibrary.mesh_for_entity("wooden-chest", "container", {})
-	check(wube_chest != null and usual != null and wube_chest != usual and ModelLibrary.mesh_for("wooden-chest@builtin:placeholders") == usual,
+	var usual_drill := ModelLibrary.mesh_for("electric-mining-drill")
+	check(wube_chest != null and usual != null and wube_chest != usual
+		and ModelLibrary.mesh_for("electric-mining-drill@builtin:placeholders") == usual_drill,
 		"drawn with a mesh of its own; a pack without it shares the usual mesh")
 	check(ModelLibrary._source("fast-transport-belt@builtin:wube3dp") == "" and ModelLibrary._alias_of("fast-transport-belt@builtin:wube3dp") == ""
 		and ModelLibrary._tier_base("fast-transport-belt@builtin:wube3dp") == "transport-belt@builtin:wube3dp",
@@ -621,8 +646,8 @@ func _factorio() -> void:
 	ModelLibrary.choices_changed([])
 	check(not ModelLibrary.draws_sprite("assembling-machine-2") and ModelLibrary.mesh_for("assembling-machine-2") != null
 		and ModelPacks.item_model_path("iron-plate") == ItemModels.DIR + "iron-plate.glb", "Placeholders above Factorio: its assembler and iron plate models")
-	check(ModelLibrary.draws_sprite("stone-furnace") and ModelLibrary.mesh_for("stone-furnace") == null,
-		"an entity no pack in use has a model of (stone-furnace, FUE5/Wube3DP off) falls to Factorio's picture: no model, its card")
+	check(ModelLibrary.draws_sprite("electric-mining-drill") and ModelLibrary.mesh_for("electric-mining-drill") == null,
+		"an entity no pack in use has a model of (electric-mining-drill, FUE5/Wube3DP off) falls to Factorio's picture: no model, its card")
 	ModelPacks.set_choices({"assembling-machine-2": ModelPacks.FACTORIO_ID})
 	ModelLibrary.choices_changed([])
 	check(ModelLibrary.draws_sprite("assembling-machine-2") and ModelLibrary.mesh_for("assembling-machine-2") == null, "Factorio chosen for a family: its picture")
@@ -879,7 +904,7 @@ func _tiles() -> void:
 			and is_equal_approx(gm.b, 1.5) and is_equal_approx(gm.a, 0.75),
 			"grass-1 companion PBR metadata uploaded with normal+roughness flags (5) and strengths: %s" % [gm])
 		if gpbr_idx >= 0:
-			var gppx := TerrainTextures._pbr_images[gpbr_idx].get_pixel(10, 10)
+			var gppx := _layer_pixel(TerrainTextures._pbr_images[gpbr_idx], 10, 10)
 			check(gppx.r > 0.7 and gppx.g > 0.7 and absf(gppx.b - 0.35) < 0.03,
 				"grass-1 PBR normal_flip_x flips R (0.25 -> ~0.75) and B stores roughness ~0.35: %s" % [gppx])
 	check(g_con != null and g_con.layer >= 0 and g_con.material_count == 2 and g_con.material == Vector2i(1, 1),
@@ -899,7 +924,7 @@ func _tiles() -> void:
 		check(spbr_idx >= 0 and int(roundf(sm.g)) == 1, "sand-2 template normal map uploaded with flag 1: %s" % [sm])
 		if spbr_idx >= 0:
 			var dst2: Vector2i = TerrainTextures._slot_px(2, 0)
-			var edge_px := TerrainTextures._pbr_images[spbr_idx].get_pixel(dst2.x + 8, dst2.y)
+			var edge_px := _layer_pixel(TerrainTextures._pbr_images[spbr_idx], dst2.x + 8, dst2.y)
 			check(edge_px.r > 0.4 and edge_px.g > 0.4,
 				"sand-2 _clamp_template_slot_borders replaces 1px black Sobel spike at y=128: %s" % [edge_px])
 
@@ -1162,11 +1187,11 @@ func _items() -> void:
 			missing.append(f)
 	check(held.size() == 198 and int(placeholders["item_count"]) == 198 and missing.is_empty(),
 		"Placeholders' items/ has the 198 item models the old folder had: %d, missing %s" % [held.size(), missing])
-	check(not (placeholders["models"] as Dictionary).has("iron-plate") and int(placeholders["count"]) == 378
+	check(not (placeholders["models"] as Dictionary).has("iron-plate") and int(placeholders["count"]) == 417
 		and int(placeholders.get("decor_count", 0)) == 0
 		and (placeholders["models"] as Dictionary).has("accumulator") and held.has("accumulator")
 		and str(held["accumulator"]) != str(placeholders["models"]["accumulator"]),
-		"its items aren't entity models (378 still; the accumulator entity and item each its own file)")
+		"its items aren't entity models (417 still; the accumulator entity and item each its own file)")
 	check(ModelPacks.builtin_packs().all(func(p: Dictionary) -> bool: return p["id"] == "builtin:placeholders" or (p["items"] as Dictionary).is_empty()),
 		"only Placeholders has item models built in")
 
@@ -1466,6 +1491,7 @@ func _item_pictures() -> void:
 	var dir := ProjectSettings.globalize_path("user://models-pictures")
 	_remove_tree(dir)
 	_write(dir.path_join("Pictured/items/pictured-plate.glb"), _pictured_glb())
+	_write(dir.path_join("Pictured/items/plain-plate.glb"), _plain_item_glb())
 	ModelPacks.configure(dir, ["dir:Pictured"], [])
 	ModelPacks.wait()
 	ModelPacks.set_choices({})
@@ -1481,14 +1507,14 @@ func _item_pictures() -> void:
 	check(own != ItemModels.material() and own.get_shader_parameter("picture") == tex and own.get_shader_parameter("use_picture") == true
 		and is_equal_approx(float(own.get_shader_parameter("exposure")), 1.0) and ItemModels.material_for(mesh) == own,
 		"its material is its own, with its picture, one for the model")
-	var plain := ItemModels.mesh_for("copper-plate")
+	var plain := ItemModels.mesh_for("plain-plate")
 	check(plain != null and ItemModels.picture(plain) == null and ItemModels.material_for(plain) == ItemModels.material()
 		and ItemModels.material().get_shader_parameter("use_picture") != true
 		and ItemModels.material().get_shader_parameter("picture") == null,
-		"Placeholders' items (vertex colours, no picture) keep the one shared material")
+		"untextured items (vertex colours, no picture) keep the one shared material")
 	# Items on belts near, on the ground and in hands (item_cards.gd): each kind's MultiMesh.
 	var protos := ProtoDB.new()
-	protos.item_names = {1: "pictured-plate", 2: "copper-plate"}
+	protos.item_names = {1: "pictured-plate", 2: "plain-plate"}
 	var mats: Array = []
 	for n in 2:
 		var cards := ItemCards.new()
@@ -1603,25 +1629,26 @@ func _pack_shading() -> void:
 		"pack shading: Wube3DP's per-model PBR rules separate baked models from rigged creatures/character and belts")
 	const PH_DIR := "res://assets/models/packs/placeholders/"
 	check(ModelPacks.pbr(PH_DIR + "assembling-machine-2.glb") == saved_ph_pbr
-		and not ModelPacks.pbr(PH_DIR + "burner-mining-drill.glb")
-		and not ModelPacks.pbr(PH_DIR + "burner-mining-drill-east.glb")
+		and ModelPacks.pbr(PH_DIR + "burner-mining-drill.glb") == saved_ph_pbr
+		and ModelPacks.pbr(PH_DIR + "burner-mining-drill-east.glb") == saved_ph_pbr
 		and not ModelPacks.pbr(PH_DIR + "character-mech-armor.glb")
+		and not ModelPacks.pbr(PH_DIR + "big-biter.glb")
 		and ModelPacks.pbr(PH_DIR + "items/pipe.glb") == saved_ph_pbr
-		and not ModelPacks.pbr(PH_DIR + "items/iron-plate.glb")
+		and ModelPacks.pbr(PH_DIR + "items/iron-plate.glb") == saved_ph_pbr
 		and ModelPacks.pbr(PH_DIR + "items/tungsten-plate.glb") == saved_ph_pbr,
-		"pack shading: Placeholders' per-model PBR rules separate baked models from Zenith/rigged and items/")
+		"pack shading: Placeholders' per-model PBR rules separate baked models and items/ from rigged creatures")
 	var saved_packs_ov := ModelPacks.pbr_packs.duplicate()
 	var saved_models_ov := ModelPacks.pbr_models.duplicate()
 	ModelPacks.set_pbr_overrides({ModelPacks.WUBE3DP_ID: true, ModelPacks.LAST_ID: true}, {})
 	check(not ModelPacks.pbr(WUBE_DIR + "big-biter.glb")
 		and not ModelPacks.pbr(WUBE_DIR + "biter-spawner.glb")
 		and not ModelPacks.pbr(PH_DIR + "big-worm-turret.glb")
-		and not ModelPacks.pbr(PH_DIR + "items/iron-plate.glb")
+		and not ModelPacks.pbr(PH_DIR + "character-mech-armor.glb")
 		and ModelPacks.pbr(WUBE_DIR + "wooden-chest.glb") == saved_wube_pbr
 		and ModelPacks.pbr(PH_DIR + "assembling-machine-2.glb") == saved_ph_pbr
 		and ModelPacks.pack_pbr_state(wube_pack) == ("mixed" if saved_wube_pbr else "off")
 		and ModelPacks.pack_pbr_state(ph_pack) == ("mixed" if saved_ph_pbr else "off"),
-		"pack shading: pack-level PBR ON keeps pack.json shading_models Factorio exclusions for untextured creatures and items")
+		"pack shading: pack-level PBR ON keeps pack.json shading_models Factorio exclusions for untextured creatures")
 	ModelPacks.set_pbr_overrides({ModelPacks.WUBE3DP_ID: false}, {})
 	check(not ModelPacks.pbr(WUBE_DIR + "wooden-chest.glb") and ModelPacks.pack_pbr_state(wube_pack) == "off",
 		"pack shading: pack-level PBR OFF disables PBR across the pack")
@@ -1723,6 +1750,16 @@ func _item_kinds_follow() -> void:
 	var epoch := cards.epoch
 	ModelPacks.configure(dir, ["dir:Plates"], [])
 	ModelPacks.wait()
+	cards.draw(at)
+	lanes.call("_follow_models")
+	# --item-lod-worker (S6b, on by default): far lanes draw the pack's plate whole while its LOD1 is searched for on
+	# a job thread, then are made again when it lands (generation bumped once): let it land, as the frames would.
+	for i in 5000:
+		if ItemModels._lod_queue.is_empty() and ItemModels._lod_jobs.is_empty() and not ItemModels._lod_bump:
+			break
+		ItemModels._lod_queue_frame = -1
+		ItemModels.poll_lods()
+		OS.delay_msec(1)
 	cards.draw(at)
 	lanes.call("_follow_models")
 	var b_near: Vector3 = kind_size.call()
@@ -1952,18 +1989,31 @@ func _gate_model() -> void:
 	for name: String in ["gate", "gate-old"]:
 		var doors := 0
 		for p: ModelLibrary.AnimPart in ModelLibrary.parts_for(name):
-			if p.kind == "gate_door":
+			if p.kind == "gate_door" or (name == "gate" and p.kind == "baked"):
 				doors += 1
 		check(doors == 1, "gate: %s has its sinking door part (%d)" % [name, doors])
 	var heights := {}
 	var lit := {}
 	for name: String in ["gate", "gate-old"]:
+		heights[name] = 0.0
+		lit[name] = false
+		if name == "gate":
+			var mesh := ModelLibrary.mesh_for(name)
+			check(mesh != null, "gate: static frame mesh loads")
+			if mesh != null:
+				heights[name] = mesh.get_aabb().end.y
+				for s in mesh.get_surface_count():
+					var mat := mesh.surface_get_material(s) as ShaderMaterial
+					if mat != null:
+						var ag: Variant = mat.get_shader_parameter("activity_glow")
+						var ee: Variant = mat.get_shader_parameter("emission_energy")
+						if (ag != null and bool(ag)) or (ee != null and float(ee) > 0.0):
+							lit[name] = true
+			continue
 		var path := ModelPacks.find_in("builtin:placeholders", name)
 		var doc := GLTFDocument.new()
 		var state := GLTFState.new()
 		check(path != "" and doc.append_from_file(path, state) == OK, "gate: %s reads" % name)
-		heights[name] = 0.0
-		lit[name] = false
 		var meshes := state.get_meshes()
 		for node: GLTFNode in state.get_nodes():
 			if node.resource_name != "body" or node.mesh < 0:
@@ -2076,6 +2126,49 @@ static func _cliff_points(path: String) -> Array:
 		for s in mesh.get_surface_count():
 			for v: Vector3 in mesh.get_surface_arrays(s)[Mesh.ARRAY_VERTEX]:
 				out.append(xf * v)
+	return out
+
+
+static func _plain_item_glb() -> PackedByteArray:
+	var bin := PackedByteArray()
+	bin.resize(78)
+	var at := 0
+	for v in [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]:
+		bin.encode_float(at, v)
+		at += 4
+	for i in [0, 1, 2]:
+		bin.encode_u16(at, i)
+		at += 2
+	while bin.size() % 4 != 0:
+		bin.append(0)
+	var gltf := {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0, "name": "plate"}],
+		"meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}]}],
+		"materials": [{"name": "Plate", "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.4, 0.2, 1.0]}}],
+		"buffers": [{"byteLength": bin.size()}],
+		"bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+			{"buffer": 0, "byteOffset": 36, "byteLength": 36, "target": 34962},
+			{"buffer": 0, "byteOffset": 72, "byteLength": 6, "target": 34963}],
+		"accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, -1], "max": [1, 0, 0]},
+			{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+			{"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"}]}
+	var json := JSON.stringify(gltf).to_utf8_buffer()
+	while json.size() % 4 != 0:
+		json.append(0x20)
+	var out := PackedByteArray()
+	out.resize(12)
+	out.encode_u32(0, 0x46546C67)
+	out.encode_u32(4, 2)
+	out.encode_u32(8, 12 + 8 + json.size() + 8 + bin.size())
+	var head := PackedByteArray()
+	head.resize(8)
+	head.encode_u32(0, json.size())
+	head.encode_u32(4, 0x4E4F534A)
+	out.append_array(head)
+	out.append_array(json)
+	head.encode_u32(0, bin.size())
+	head.encode_u32(4, 0x004E4942)
+	out.append_array(head)
+	out.append_array(bin)
 	return out
 
 

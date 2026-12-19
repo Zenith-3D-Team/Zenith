@@ -18,6 +18,17 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 
 signal close_requested
 ## A place to look at: a planet's name, or a platform's index (planet "").
@@ -107,27 +118,21 @@ func _process(delta: float) -> void:
 
 ## The whole system in view, clear of the frame's panels.
 func _fit() -> void:
-	if model.space_locations.is_empty() or size.x <= 0.0:
+	var res: Dictionary = _nat().space_fit_view(model.space_locations, size, Kit.scale, PLANET_SIZE)
+	if not bool(res.get("valid", false)):
 		return
-	var rect := Rect2(Vector2.ZERO, Vector2.ZERO)
-	for loc in model.space_locations:
-		rect = rect.expand(loc["position"])
-	rect = rect.grow(PLANET_SIZE * 1.5)
-	var area := Rect2(Vector2(Kit.px(290), Kit.px(60)), size - Vector2(Kit.px(290 + 290), Kit.px(60 + 140)))
-	if area.size.x < size.x * 0.3 or area.size.y < size.y * 0.3:
-		area = Rect2(Vector2.ZERO, size)  # a small window: all of it
-	view_scale = minf(area.size.x / maxf(rect.size.x, 1.0), area.size.y / maxf(rect.size.y, 1.0))
-	view_center = rect.get_center() - (area.get_center() - size * 0.5) / view_scale
+	view_scale = float(res["view_scale"])
+	view_center = res["view_center"] as Vector2
 
 
 func to_screen(p: Vector2) -> Vector2:
 	if view_scale <= 0.0:
 		_fit()
-	return size * 0.5 + (p - view_center) * view_scale
+	return _nat().space_to_screen(p, size, view_center, view_scale)
 
 
 func to_map(screen: Vector2) -> Vector2:
-	return view_center + (screen - size * 0.5) / view_scale
+	return _nat().space_to_map(screen, size, view_center, view_scale)
 
 
 func _location(name: String) -> Dictionary:
@@ -138,9 +143,7 @@ func _location(name: String) -> Dictionary:
 
 
 func _radius(loc: Dictionary) -> float:
-	var m := float(loc.get("magnitude", 1.0))
-	var units := PLANET_SIZE * m * (1.0 if loc["type"] == "planet" else 0.7)
-	return maxf(units * view_scale * 0.5, float(Kit.px(10)))
+	return float(_nat().space_planet_radius(loc, view_scale, Kit.scale, PLANET_SIZE))
 
 
 func _texture(path: String) -> Texture2D:
@@ -262,82 +265,36 @@ func _route_ends(i: int) -> Array:
 	if view_scale <= 0.0:
 		_fit()
 	var c: Dictionary = model.space_connections[i]
-	var a := _location(c["from"])
-	var b := _location(c["to"])
-	if a.is_empty() or b.is_empty():
-		return []
-	var pa := to_screen(a["position"])
-	var pb := to_screen(b["position"])
-	var dir := (pb - pa).normalized()
-	return [pa + dir * (_radius(a) + Kit.px(6)), pb - dir * (_radius(b) + Kit.px(6))]
+	var pts: PackedVector2Array = _nat().space_route_ends(_location(c["from"]), _location(c["to"]),
+		size, view_center, view_scale, Kit.scale, PLANET_SIZE)
+	return [pts[0], pts[1]] if pts.size() >= 2 else []
 
 
 ## A distance as Factorio writes it on the space map: every digit, thousands spaced (15 000).
 static func km(n: int) -> String:
-	var digits := str(absi(n))
-	var out := ""
-	while digits.length() > 3:
-		out = " " + digits.right(3) + out
-		digits = digits.left(digits.length() - 3)
-	return ("-" if n < 0 else "") + digits + out
+	return _nat().space_km(n)
 
 
 ## Factorio's words for a route's asteroid danger (its `asteroid_spawn_definitions`, 0..1 here).
 static func danger_text(d: float) -> String:
-	if d < 0.15:
-		return "Low"
-	if d < 0.5:
-		return "Medium"
-	return "High"
+	return _nat().space_danger_text(d)
 
 
 func _dashed(a: Vector2, b: Vector2, col: Color) -> void:
-	var length := a.distance_to(b)
-	if length <= 1.0:
-		return
-	var dir := (b - a) / length
-	var dash := float(Kit.px(8))
-	var gap := float(Kit.px(6))
-	var t := 0.0
-	while t < length:
-		draw_line(a + dir * t, a + dir * minf(t + dash, length), col, maxf(1.0, Kit.px(2)), true)
-		t += dash + gap
+	var pts: PackedVector2Array = _nat().space_dashed_segments(a, b, float(Kit.px(8)), float(Kit.px(6)))
+	if not pts.is_empty():
+		draw_multiline(pts, col, maxf(1.0, Kit.px(2)), true)
 
 
 ## [[screen position, [platform indices], moving], ...]: parked platforms share a spot by their
 ## planet, travelling ones are where they are along their route.
 func _platform_spots() -> Array:
-	var out: Array = []
 	if view_scale <= 0.0:
 		_fit()
 	if platforms == null or not is_instance_valid(platforms) or view_scale <= 0.0:
-		return out
-	var parked := {}
-	var keys: Array = platforms.platforms.keys()
-	keys.sort()
-	for i in keys:
-		var p: Dictionary = platforms.platforms[i]
-		if p.has("to"):
-			var a := _location(str(p.get("from", "")))
-			var b := _location(str(p.get("to", "")))
-			if a.is_empty() or b.is_empty():
-				continue
-			var at := to_screen((a["position"] as Vector2).lerp(b["position"], int(p.get("d", 0)) / 1000.0))
-			out.append([at, [int(i)], true])
-		else:
-			var name := str(p.get("loc", ""))
-			if not parked.has(name):
-				parked[name] = []
-			parked[name].append(int(i))
-	for name in parked:
-		var loc := _location(name)
-		if loc.is_empty():
-			continue
-		# Parked platforms wait at the planet's lower left, outside its picture.
-		var o := 0.625 * TAU
-		var at := to_screen(loc["position"]) + Vector2(sin(o), -cos(o)) * (_radius(loc) + Kit.px(12))
-		out.append([at, parked[name], false])
-	return out
+		return []
+	return _nat().space_platform_spots(platforms.platforms, model.space_locations,
+		size, view_center, view_scale, Kit.scale, PLANET_SIZE)
 
 
 func _draw_platforms(font: Font) -> void:
@@ -373,21 +330,8 @@ func _draw_platforms(font: Font) -> void:
 func pick(pos: Vector2) -> Dictionary:
 	if view_scale <= 0.0:
 		_fit()
-	for spot in _platform_spots():
-		if (spot[0] as Vector2).distance_to(pos) <= Kit.px(16):
-			var list: Array = spot[1]
-			if list.size() > 1 and list.has(selected):
-				var next: int = int(list[(list.find(selected) + 1) % list.size()])
-				return {"platform": next}
-			return {"platform": int(list[0])}
-	for loc in model.space_locations:
-		if to_screen(loc["position"]).distance_to(pos) <= _radius(loc) + Kit.px(4):
-			return {"planet": str(loc["name"])}
-	for i in model.space_connections.size():
-		var ends := _route_ends(i)
-		if not ends.is_empty() and Geometry2D.get_closest_point_to_segment(pos, ends[0], ends[1]).distance_to(pos) <= Kit.px(6):
-			return {"route": i}
-	return {}
+	return _nat().space_pick(pos, _platform_spots(), model.space_locations, model.space_connections,
+		selected, size, view_center, view_scale, Kit.scale, PLANET_SIZE)
 
 
 func _gui_input(event: InputEvent) -> void:
@@ -428,9 +372,9 @@ func _gui_input(event: InputEvent) -> void:
 func zoom_at(at: Vector2, f: float) -> void:
 	if view_scale <= 0.0:
 		return  # not fitted yet (the solar system hasn't come): there is no scale to zoom from
-	var before := to_map(at)
-	view_scale = clampf(view_scale * f, 0.5, 400.0)
-	view_center += before - to_map(at)
+	var z: Dictionary = _nat().space_zoom_at(at, f, size, view_center, view_scale)
+	view_scale = float(z["view_scale"])
+	view_center = z["view_center"] as Vector2
 	queue_redraw()
 
 

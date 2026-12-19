@@ -200,11 +200,59 @@ func _streaming() -> void:
 	var stop_wants := cv._painted_wants(stop_key, [[Transform3D(), Transform3D()], [[stop_rec.call(90, [242, 0, 0]), "train-stop"], [stop_rec.call(91, [242, 0, 0]), "train-stop"]], []])
 	cv._apply(stop_wants[0], {}, null, null)
 	var stop_mmi: MultiMeshInstance3D = cv._nodes.get(stop_key)
-	check(stop_mmi != null and stop_mmi.multimesh.instance_count == 2 and stop_mmi.get_instance_shader_parameter("f3d_paint") == Color8(242, 0, 0)
-		and is_equal_approx(float(stop_mmi.get_instance_shader_parameter("f3d_paint_from")), stop_mesh.get_aabb().end.y * ChunkView.PAINT_FROM),
-		"H21: a train stop's MultiMesh carries its colour, painted over the top of the model")
+	var want_from: float = stop_mesh.get_aabb().end.y * ChunkView.PAINT_FROM if ChunkView.old_train_paint else -1000.0
+	var got_paint: Variant = stop_mmi.get_instance_shader_parameter("f3d_paint") if stop_mmi != null else null
+	check(stop_mmi != null and stop_mmi.multimesh.instance_count == 2
+		and got_paint is Color and (got_paint as Color).is_equal_approx(Color8(242, 0, 0))
+		and is_equal_approx(float(stop_mmi.get_instance_shader_parameter("f3d_paint_from")), want_from),
+		"H21/Q20: a train stop's MultiMesh carries its colour (alpha 1) and paint_from for the active paint mode")
 	cv._drop(stop_key)
 	check(FarChunks.KEEP_TYPES.has("train-stop"), "H21: far chunks keep train stops in their own colours")
+	# P8: turrets (ammo, electric, fluid, artillery) also carry static + turret_head AnimPart f3d_paint
+	# with ochre-mode f3d_paint_from (-2000), stay unmerged in far chunks, and respect --turret-color=off.
+	var head_part := ModelLibrary.AnimPart.new()
+	head_part.kind = "turret_head"
+	head_part.mesh = BoxMesh.new()
+	var turret_mesh := BoxMesh.new()
+	var turret_key := [turret_mesh, Color8(30, 144, 255)]
+	var turret_wants := cv._painted_wants(turret_key, [[Transform3D(), Transform3D()], [[stop_rec.call(92, [30, 144, 255]), "ammo-turret"], [stop_rec.call(93, [30, 144, 255]), "ammo-turret"]], [head_part]])
+	check(turret_wants.size() == 2, "P8: painted turret produces Want entries for both base and turret_head part")
+	if turret_wants.size() == 2:
+		cv._apply(turret_wants[0], {}, null, null)
+		cv._apply(turret_wants[1], {}, null, null)
+		var base_mmi: MultiMeshInstance3D = cv._nodes.get(turret_key)
+		var head_mmi: MultiMeshInstance3D = cv._nodes.get([turret_mesh, Color8(30, 144, 255), 0])
+		var bp: Variant = base_mmi.get_instance_shader_parameter("f3d_paint") if base_mmi != null else null
+		var hp: Variant = head_mmi.get_instance_shader_parameter("f3d_paint") if head_mmi != null else null
+		check(base_mmi != null and head_mmi != null
+			and base_mmi.multimesh.instance_count == 2 and head_mmi.multimesh.instance_count == 2
+			and bp is Color and (bp as Color).is_equal_approx(Color8(30, 144, 255))
+			and hp is Color and (hp as Color).is_equal_approx(Color8(30, 144, 255))
+			and is_equal_approx(float(base_mmi.get_instance_shader_parameter("f3d_paint_from")), -2000.0)
+			and is_equal_approx(float(head_mmi.get_instance_shader_parameter("f3d_paint_from")), -2000.0),
+			"P8: turret base and turret_head AnimPart MultiMeshes receive f3d_paint and ochre f3d_paint_from (-2000)")
+		cv._drop(turret_key)
+		cv._drop([turret_mesh, Color8(30, 144, 255), 0])
+	var bake_mesh := ArrayMesh.new()
+	bake_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, BoxMesh.new().get_mesh_arrays())
+	bake_mesh.set_meta(ModelLods.ARRAYS_META, [])
+	var prev_cv_tc := ChunkView.turret_color
+	var prev_fc_tc := FarChunks.turret_color
+	ChunkView.turret_color = true
+	FarChunks.turret_color = true
+	var all_painted_ok := true
+	for ttype in ["train-stop", "ammo-turret", "electric-turret", "fluid-turret", "artillery-turret"]:
+		if not ChunkView.PAINTED_STATIC_TYPES.has(ttype) or not ChunkView.is_painted_type(ttype):
+			all_painted_ok = false
+	check(all_painted_ok and not FarChunks.merges("ammo-turret", bake_mesh) and not FarChunks.merges("artillery-turret", bake_mesh),
+		"P8: all 4 turret types are painted static types and stay unmerged in far chunks")
+	ChunkView.turret_color = false
+	FarChunks.turret_color = false
+	check(ChunkView.is_painted_type("train-stop") and not ChunkView.is_painted_type("ammo-turret")
+		and FarChunks.merges("ammo-turret", bake_mesh),
+		"P8: --turret-color=off disables turret painting and allows far-chunk merging while keeping train-stop painted")
+	ChunkView.turret_color = prev_cv_tc
+	FarChunks.turret_color = prev_fc_tc
 	cv.set_shadow_tier(ChunkView.SHADOWS_NONE)
 	check(box.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, "a chunk with no shadows to cast turns its own off")
 	cv.set_shadow_tier(ChunkView.SHADOWS_NEAR)
@@ -305,6 +353,8 @@ func _streaming() -> void:
 func _frame_budget() -> void:
 	const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 	var was: bool = FrameBudget.shared
+	var joint_was: bool = FrameBudget.stream_joint
+	FrameBudget.stream_joint = false
 	FrameBudget.shared = false
 	FrameBudget.reset()
 	await get_tree().process_frame
@@ -420,6 +470,7 @@ func _frame_budget() -> void:
 	FrameBudget.test_other_usec = -1
 	FrameBudget.reset()
 	FrameBudget.shared = was
+	FrameBudget.stream_joint = joint_was
 
 
 ## L14: a screenshot zoomed far out loads thousands of chunks, and after it the game was laggy for a long
@@ -557,6 +608,71 @@ func _shot_release() -> void:
 	UpsGovernor.rest_lifted = rest_was
 	g.queue_free()
 	g_old.queue_free()
+	# Fast shot release (--shot-release-fast): 0 _hide_queue frames remaining, 0 _dh_unloading holds,
+	# and immediate decorative sweep + far_chunks/LOD settle.
+	var fast_was: bool = WorldMirror.shot_release_fast
+	var dh_was: bool = WorldMirror.dh_handoff
+	WorldMirror.dh_handoff = true
+	WorldMirror.unload_hide = true
+	for fast_on: bool in [true, false]:
+		WorldMirror.shot_release_fast = fast_on
+		var wf := WorldMirror.new()
+		add_child(wf)
+		wf.view_radius = 1
+		wf.dh_handoff_ready = func(_c: Vector2i) -> bool: return false
+		wf.set_focus(Vector2(16.0, 16.0))
+		var seen_all := func(_c: Vector2i) -> bool: return true
+		wf.set_cover(Rect2i(Vector2i(-12, -12), Vector2i(25, 25)), Vector2i.ZERO, seen_all)
+		for _step in 20:
+			wf._update_subscription(WorldMirror.STREAM_STEP)
+			for c: Vector2i in wf._coming.keys():
+				var cv: ChunkView = wf.chunks[c]
+				if cv.loaded:
+					continue
+				cv.loaded = true
+				cv.revealed = true
+				cv.visible = true
+				cv.tile_ids = PackedInt32Array()
+				cv.tile_ids.resize(WorldMirror.CHUNK * WorldMirror.CHUNK)
+				cv._terrain = MeshInstance3D.new()
+				cv.add_child(cv._terrain)
+			if wf._subscribed.size() >= wf._wanted.size() and wf._coming.is_empty():
+				break
+		wf.clear_cover()
+		wf._update_subscription(0.0)
+		if fast_on:
+			check(wf._hide_queue.is_empty() and wf._dh_unloading.is_empty() and wf.unloaded_drawn() == 0 and not wf.is_shot_releasing(),
+				"L14: fast shot release leaves 0 _hide_queue frames (%d), 0 _dh_unloading holds (%d), and 0 drawn unloaded (%d)" % [
+					wf._hide_queue.size(), wf._dh_unloading.size(), wf.unloaded_drawn()])
+		else:
+			check(not wf._hide_queue.is_empty() and not wf._dh_unloading.is_empty(),
+				"L14: --shot-release-fast=off restores _hide_queue (%d) and _dh_unloading (%d)" % [
+					wf._hide_queue.size(), wf._dh_unloading.size()])
+		wf._dh_unloading.clear()
+		wf._dh_unloading_by_coord.clear()
+		wf._hide_queue.clear()
+		wf.queue_free()
+	var dec := DecorativeLayer.new()
+	var dec_world := WorldMirror.new()
+	add_child(dec_world)
+	add_child(dec)
+	dec.world = dec_world
+	dec_world.chunks[Vector2i.ZERO] = ChunkView.new()
+	var kept_node := Node3D.new()
+	var doomed_node := Node3D.new()
+	dec.add_child(kept_node)
+	dec.add_child(doomed_node)
+	dec._chunks[Vector2i.ZERO] = kept_node
+	dec._chunks[Vector2i(5, 5)] = doomed_node
+	dec._lists[Vector2i.ZERO] = []
+	dec._lists[Vector2i(5, 5)] = []
+	dec.sweep_now()
+	check(kept_node.visible and not doomed_node.visible and (not DecorativeLayer.drop_sliced or dec._drops.has(Vector2i(5, 5))),
+		"L14: decoratives.sweep_now() immediately hides doomed cover clutter and queues drop")
+	dec.queue_free()
+	dec_world.queue_free()
+	WorldMirror.dh_handoff = dh_was
+	WorldMirror.shot_release_fast = fast_was
 	WorldMirror.unload_hide = hide_was
 	FrameBudget.shared = shared_was
 	Bridge.square_subs = sq_was
@@ -611,6 +727,10 @@ func _hotfix_021() -> void:
 
 	# Levels of detail by bands: standing still only the camera's 3x3 chunks are looked at; a little
 	# movement the next ring too; a zoom every chunk; a chunk shown again behind the camera at once.
+	# (its own slice a pass: the shared frame budget grants nothing on a frame slowed by a busy PC)
+	var budget: GDScript = load("res://scripts/world/frame_budget.gd")
+	var shared_was: bool = budget.shared
+	budget.shared = false
 	var lw := WorldMirror.new()
 	add_child(lw)
 	for y in range(-6, 7):
@@ -651,6 +771,7 @@ func _hotfix_021() -> void:
 	lw.chunk_shown(Vector2i(5, 5))
 	lw._update_lod_bands(at + Vector3(1.5, 0.0, 0.0), per_tile * 1.1, -1.0, 0.016)
 	var shown := lw.lod_looked
+	budget.shared = shared_was
 	check(looked_all >= 13 * 13 and still == 9 and moved == 9 + 16 and after == 9 and zoomed >= 13 * 13 and shown == 10,
 		"levels of detail by bands: all %d at first, %d standing, %d a step on, %d after it, %d on a zoom, %d with one shown again"
 		% [looked_all, still, moved, after, zoomed, shown])
@@ -1481,11 +1602,13 @@ func _far_chunks() -> void:
 		r.chunk = c
 		cv.entities[unit] = r
 		w.entities[unit] = r
+		cv.content_rev += 1
 	add.call(1, 1, 1.5)
 	add.call(2, 2, 3.5)
 	add.call(3, 3, 5.5)
 	add.call(4, 4, 9.5)
 	var fc = w.far_chunks
+	fc._no_fade = true
 	var shown := func() -> int: return cv._instances.filter(func(m: MultiMeshInstance3D) -> bool: return m.visible).size()
 	var wait_merged := func() -> void:
 		var until := Time.get_ticks_msec() + 20000
@@ -2055,7 +2178,7 @@ func _budget_fast() -> void:
 
 func _ups_governor() -> void:
 	check(bool(Settings.get_value("graphics", "hold_ups")), "Hold the game at 60 UPS is on by default")
-	check(bool(Settings.get_value("graphics", "server_first")), "Give the server the CPU first is on by default")
+	check(not bool(Settings.get_value("graphics", "server_first")), "Give the server the CPU first is off by default (owner: the client keeps its own priority)")
 	var g = UpsGovernor.new()
 	add_child(g)
 	g.set_process(false)
@@ -2208,7 +2331,7 @@ func _ups_governor() -> void:
 	g_b1.queue_free()
 	g.queued = 500
 	_govern(g, tick, 60.0, 60.0)
-	check(g.budget == UpsGovernor.BUDGET_MAX, "at 60 UPS with work waiting it grows back, to its ceiling: %d" % g.budget)
+	check(g.budget == g._budget_max(), "at 60 UPS with work waiting it grows back, to its ceiling: %d" % g.budget)
 	g.queued = 0
 	_govern(g, tick, 20.0, 60.0)
 	check(g.budget == UpsGovernor.BUDGET_DEFAULT, "and with nothing waiting back to the default: %d" % g.budget)

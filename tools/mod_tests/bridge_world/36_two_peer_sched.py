@@ -88,6 +88,9 @@ def ts_step(hellos):
 
 
 # The first client (with `ss`) and its drills and chains; the second client (no `ss`) joins beside it.
+ts_opt("sched_world off")
+ts_opt("mach_anchor off")
+ts_opt("sched_noread off")
 send({"t": "bye"})
 tick(1)
 take()
@@ -105,8 +108,10 @@ send({"t": "focus", "x": fixed(TX + 2), "y": fixed(TY + 4), "r": 64}, port=ts_po
 send({"t": "bfar", "r": 0, "n": 48, "m": 0}, port=ts_port2)
 ts_both = [(ts_hello1, CLIENT_PORT), (ts_hello2, ts_port2)]
 ts_opt("sched on")
+ts_opt("mach_anchor off")
 ts_opt("sched_mach on")
 ts_opt("sched_send on")
+ts_opt("sched_observe on")
 for _ in range(400):
     ts_step(ts_both)
 ts_msgs = [m for item in F.take_sent().values() for m in protocol.split_datagram(sent_data(item))]  # (both clients' ports)
@@ -260,7 +265,7 @@ g.storage = ts_a.storage
 F.handlers = ts_handlers0
 g.next, g.pairs = ts_raw_next, ts_raw_pairs
 F.on_load()
-for name in ("sched_send", "sched_mach", "sched"):
+for name in ("sched_observe", "sched_send", "sched_mach", "mach_anchor", "sched_world", "sched_noread", "sched"):
     F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": name + " default"}))
 tick(2)
 F.multiplayer = ts_mp_was

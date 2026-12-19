@@ -49,6 +49,8 @@ func _run() -> void:
 	await _zoom()
 	_map_zoom()
 	await _shift_wheel()
+	await get_tree().process_frame
+	await get_tree().process_frame
 	print("HUD QOL FAILS: %d" % fails)
 	TestEnv.clean()
 	get_tree().quit(1 if fails > 0 else 0)
@@ -314,6 +316,9 @@ func _zoom() -> void:
 	world.add_child(rig)
 	rig.set_process(false)
 	_settle(rig, 40)
+	var was_zoom_mode: String = CameraRig.zoom_cursor_mode
+	check(was_zoom_mode == "remote" and not rig.zooms_to_cursor(), "default --zoom-to-cursor=remote keeps zooming on the character")
+	CameraRig.zoom_cursor_mode = "on"
 	var view := get_viewport().get_visible_rect().size
 	var at := view * Vector2(0.75, 0.4)
 	var start_distance: float = rig.distance
@@ -390,7 +395,7 @@ func _zoom() -> void:
 	check(anchor.position.distance_to(a0) > 0.5 and (anchor.position - a0).dot(r0 - a0) > 0.0, "the remote view's point moved towards the mouse")
 	check(r_drift < 0.05 and rig._zoom_shift.length() < 0.001 and Vector2(anchor.position.x, anchor.position.z).distance_to(rig.focus_point()) < 0.01,
 		"the point under the mouse stays (%.3f) and the view is on the remote point" % r_drift)
-	CameraRig.zoom_cursor_mode = "on"
+	CameraRig.zoom_cursor_mode = was_zoom_mode
 	rig.in_remote = false
 	rig.target = body
 	rig.first_person = true

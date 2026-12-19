@@ -10,7 +10,10 @@
 #pragma once
 
 #include <godot_cpp/classes/ref_counted.hpp>
+#include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_int32_array.hpp>
 
 namespace godot {
 
@@ -32,6 +35,17 @@ public:
 	// (the groups' instances, then the tinted ones one group each). Returns {v, c, i, nv, nc, ni, lv, lc,
 	// li, cv, cc, cu, ci}.
 	Dictionary merge(const Array &groups) const;
+
+	// Section grid sampling (replaces lod_mesher.gd sample_grid & distant_horizon.gd _sample_section_grid).
+	// Returns [out_tiles, out_protos, out_flags, chunk_mask].
+	Array sample_grid(int n, int sec_chunks, double cell_tiles, int level, const PackedByteArray &ent_cat,
+			const Array &src, int side) const;
+
+	// Chunk cell block downsampling (replaces lod_data.gd LodChunk.downsample_to loops).
+	// Returns [out_tiles, out_protos, out_flags] (empty Array on invalid arguments).
+	Array downsample(const PackedInt32Array &tiles, const PackedInt32Array &protos,
+			const PackedByteArray &flags, int src_res, int target_res,
+			const PackedByteArray &ent_prio, const PackedByteArray &ent_cat) const;
 };
 
 } // namespace godot

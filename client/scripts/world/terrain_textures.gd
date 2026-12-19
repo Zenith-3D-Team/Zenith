@@ -17,6 +17,7 @@ extends RefCounted
 ## the shaders keep the map colour with procedural detail.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
@@ -70,32 +71,184 @@ const SURFACES := [
 	["space-platform-foundation", 0.85, 0.15], ["foundation", 0.9, 0.08], ["ice-platform", 0.85, 0.12],
 	["ice-smooth", 0.8, 0.15], ["ice", 0.88, 0.1], ["artificial", 0.93, 0.06],
 ]
-## EXPERIMENT (exp/brick-depth): each tile family's depth from its own picture, [name part, depth (tiles,
-## highest to lowest point), brightness / neighbourhood at or under which lowest, at or over which highest];
-## the first part found in the name wins; 0 depth = flat as before.
+## Brightness-based POM depth for every ground surface (stone-path's method: local luminance / mip 3.2
+## neighbourhood luminance -> smoothstep(lo, hi)). [name part, depth (tiles, highest to lowest point),
+## lo, hi]; first substring match wins; 0 depth = flat. Thresholds come from Factorio 2.1 + Space Age
+## tile luminance-ratio distributions (refined/frozen concretes raised from 0.26..0.55 where 96-98% of
+## pixels clamped flat to 1.0).
 const DEPTH := [
-	["refined-hazard-concrete", 0.0, 0.8, 1.0], ["hazard-concrete", 0.0, 0.8, 1.0],
-	["refined-concrete", 0.008, 0.58, 0.66], ["concrete", 0.012, 0.52, 0.60],
+	# Flat exclusions (liquid, void, emissive lava, flat debug tiles).
+	["out-of-map", 0.0, 0.0, 1.0],
+	["empty-space", 0.0, 0.0, 1.0],
+	["tutorial-grid", 0.0, 0.0, 1.0],
+	["lab-", 0.0, 0.0, 1.0],
+	["water", 0.0, 0.0, 1.0],
+	["wetland", 0.0, 0.0, 1.0],
+	["gleba-deep-lake", 0.0, 0.0, 1.0],
+	["oil-ocean", 0.0, 0.0, 1.0],
+	["ammoniacal-ocean", 0.0, 0.0, 1.0],
+	["lava", 0.0, 0.0, 1.0],
+	# Built floors: frozen variants first (brighter icy coats narrow the local ratio).
+	["frozen-refined-hazard-concrete", 0.032, 0.55, 0.88],
+	["frozen-hazard-concrete", 0.036, 0.55, 0.88],
+	["frozen-refined-concrete", 0.032, 0.55, 0.88],
+	["frozen-concrete", 0.036, 0.55, 0.88],
+	["frozen-stone-path", 0.042, 0.54, 0.90],
+	["frozen-foundation", 0.034, 0.36, 0.72],
+	["refined-hazard-concrete", 0.032, 0.55, 0.88],
+	["hazard-concrete", 0.038, 0.42, 0.72],
+	["refined-concrete", 0.032, 0.55, 0.88],
+	["concrete", 0.038, 0.42, 0.72],
+	["stone-path", 0.045, 0.72, 1.02],
+	["space-platform-foundation", 0.038, 0.24, 0.74],
+	["foundation", 0.036, 0.36, 0.72],
+	["ice-platform", 0.022, 0.72, 0.98],
+	["landfill", 0.024, 0.60, 1.02],
+	# Fulgora built ruins & terrain.
+	["fulgoran-paving", 0.038, 0.32, 0.76],
+	["fulgoran-machinery", 0.040, 0.30, 0.76],
+	["fulgoran-conduit", 0.038, 0.34, 0.76],
+	["fulgoran-walls", 0.036, 0.46, 0.88],
+	["fulgoran-rock", 0.028, 0.48, 0.94],
+	["fulgoran-dunes", 0.018, 0.70, 1.02],
+	["fulgoran-dust", 0.012, 0.78, 1.02],
+	["fulgoran-sand", 0.012, 0.84, 1.04],
+	["oil-sand", 0.018, 0.60, 1.00],
+	# Vulcanus volcanic rock & ash (lava excluded above).
+	["volcanic-ash-cracks", 0.032, 0.42, 0.90],
+	["volcanic-ash-flats", 0.012, 0.82, 1.04],
+	["volcanic-ash-soil", 0.014, 0.74, 1.02],
+	["volcanic-ash-dark", 0.016, 0.66, 1.02],
+	["volcanic-ash-light", 0.016, 0.68, 1.02],
+	["volcanic-cracks", 0.034, 0.38, 0.88],
+	["volcanic-folds-flat", 0.026, 0.42, 0.90],
+	["volcanic-folds", 0.034, 0.34, 0.84],
+	["volcanic-jagged-ground", 0.034, 0.38, 0.88],
+	["volcanic-pumice-stones", 0.028, 0.56, 0.94],
+	["volcanic-smooth-stone", 0.022, 0.62, 0.98],
+	["volcanic-soil-dark", 0.012, 0.82, 1.04],
+	["volcanic-soil-light", 0.014, 0.74, 1.02],
+	# Gleba soils, highlands, midlands & lowlands (wetlands excluded above).
+	["artificial-yumako-soil", 0.024, 0.48, 0.90],
+	["artificial-jellynut-soil", 0.024, 0.50, 0.94],
+	["overgrowth-yumako-soil", 0.024, 0.48, 0.90],
+	["overgrowth-jellynut-soil", 0.024, 0.48, 0.92],
+	["natural-yumako-soil", 0.022, 0.52, 0.94],
+	["natural-jellynut-soil", 0.022, 0.50, 0.94],
+	["highland-dark-rock", 0.026, 0.52, 0.96],
+	["highland-yellow-rock", 0.028, 0.48, 0.92],
+	["midland-cracked-lichen", 0.024, 0.56, 0.96],
+	["midland-turquoise-bark", 0.022, 0.58, 0.96],
+	["midland-yellow-crust", 0.022, 0.56, 0.96],
+	["cauliflower-mold", 0.022, 0.56, 0.96],
+	["lowland-", 0.024, 0.50, 0.94],
+	["pit-rock", 0.028, 0.48, 0.96],
+	# Aquilo snow, dust & ice (ice-platform handled above).
+	["brash-ice", 0.030, 0.40, 0.84],
+	["ice-rough", 0.018, 0.78, 1.02],
+	["ice-smooth", 0.012, 0.84, 1.02],
+	["snow-patchy", 0.020, 0.60, 0.98],
+	["snow-crests", 0.018, 0.74, 1.02],
+	["snow-lumpy", 0.016, 0.78, 1.02],
+	["snow-flat", 0.012, 0.82, 1.04],
+	["dust-patchy", 0.028, 0.40, 0.90],
+	["dust-lumpy", 0.022, 0.58, 0.96],
+	["dust-crests", 0.018, 0.66, 0.98],
+	["dust-flat", 0.014, 0.76, 1.02],
+	# Nauvis natural terrain.
+	["nuclear-ground", 0.012, 0.84, 1.04],
+	["grass", 0.018, 0.72, 1.06],
+	["dry-dirt", 0.018, 0.66, 1.04],
+	["dirt", 0.024, 0.62, 1.04],
+	["sand", 0.012, 0.82, 1.06],
+	["red-desert", 0.022, 0.68, 1.06],
+]
+## Gentle brightness-based POM fallback for any other ground tile (e.g. modded planets/floors).
+const DEPTH_DEFAULT := Vector3(0.016, 0.70, 1.04)
+## Built surfaces with sharp 1-2 px plate/slab seams use crisp POM mip sampling (`lod - 0.35`).
+const CRISP_DEPTH_PARTS := [
+	"concrete",
+	"foundation",
+	"fulgoran-paving",
+	"fulgoran-machinery",
+	"fulgoran-conduit",
+	"fulgoran-walls",
+	"ice-platform",
+]
+## --ground-depth=old: previous Nauvis-only DEPTH table (before Space Age / concrete threshold expansion).
+const DEPTH_GROUND_OLD := [
+	["refined-hazard-concrete", 0.028, 0.28, 0.55], ["hazard-concrete", 0.035, 0.26, 0.52],
+	["refined-concrete", 0.028, 0.28, 0.55], ["concrete", 0.035, 0.26, 0.52],
 	["stone-path", 0.045, 0.72, 1.02], ["landfill", 0.012, 0.8, 1.06],
 	["nuclear-ground", 0.0, 0.78, 1.05],
 	["grass", 0.012, 0.8, 1.08], ["dry-dirt", 0.012, 0.76, 1.06], ["dirt", 0.02, 0.76, 1.06],
 	["sand", 0.01, 0.84, 1.08], ["red-desert", 0.018, 0.8, 1.1],
 ]
+## --concrete-pom=old: previous concrete / refined-concrete / hazard-concrete depths and thresholds.
+const DEPTH_OLD := [
+	["refined-hazard-concrete", 0.0, 0.8, 1.0], ["hazard-concrete", 0.0, 0.8, 1.0],
+	["refined-concrete", 0.008, 0.58, 0.66], ["concrete", 0.012, 0.52, 0.60],
+]
+
+
+static func ground_depth_old() -> bool:
+	return Switches.value("--ground-depth") == "old"
+
+
+static func concrete_pom_old() -> bool:
+	return Switches.value("--concrete-pom") == "old"
+
+
+static func _is_concrete_tile(tile_name: String) -> bool:
+	return tile_name.contains("concrete")
+
+
+static func is_crisp_depth_tile(tile_name: String) -> bool:
+	if _is_concrete_tile(tile_name):
+		return not concrete_pom_old()
+	if ground_depth_old():
+		return false
+	for part: String in CRISP_DEPTH_PARTS:
+		if tile_name.contains(part):
+			return true
+	return false
+
+
+## Hazard concrete shares the underlying slab geometry of unpainted concrete; drive its POM from that layer
+## so yellow/black paint stays flush instead of carving black stripes into trenches.
+static func height_source_of(tile_name: String) -> String:
+	if concrete_pom_old():
+		return ""
+	var prefix := "frozen-" if tile_name.begins_with("frozen-") else ""
+	if tile_name.contains("refined-hazard-concrete"):
+		return prefix + "refined-concrete"
+	if tile_name.contains("hazard-concrete"):
+		return prefix + "concrete"
+	return ""
 
 
 ## --tile-depth=<name>:<depth>,<lo>,<hi>;... overrides DEPTH for those exact tile names (for tuning).
 static func depth_of(tile_name: String) -> Vector3:
-	for arg in OS.get_cmdline_user_args():
+	for arg: String in Switches.args():
 		if arg.begins_with("--tile-depth="):
 			for part in arg.get_slice("=", 1).split(";", false):
 				if part.get_slice(":", 0) == tile_name:
 					var v := part.get_slice(":", 1).split(",")
 					if v.size() == 3:
 						return Vector3(float(v[0]), float(v[1]), float(v[2]))
+	if concrete_pom_old():
+		for row in DEPTH_OLD:
+			if tile_name.contains(row[0]):
+				return Vector3(row[1], row[2], row[3])
+	if ground_depth_old():
+		for row in DEPTH_GROUND_OLD:
+			if tile_name.contains(row[0]):
+				return Vector3(row[1], row[2], row[3])
+		return Vector3.ZERO
 	for row in DEPTH:
 		if tile_name.contains(row[0]):
 			return Vector3(row[1], row[2], row[3])
-	return Vector3.ZERO
+	return DEPTH_DEFAULT
 
 
 const NATURAL_SURFACE := Vector2(0.95, 0.05)  # grass, dirt, sand, desert, volcanic rock...
@@ -203,6 +356,10 @@ static var _images: Array[Image] = []
 static var _array: Texture2DArray
 static var _infos := PackedColorArray()
 static var _reflects := PackedFloat32Array()
+static var _depths := PackedVector4Array()
+static var _height_sources := PackedStringArray()
+static var _crisp_depth := PackedByteArray()
+static var _published_layers := {}  # tile name -> layer index assigned in _publish()
 static var _pbr_images: Array[Image] = []
 static var _pbr_metas := PackedColorArray()  # parallel to _images: (pbr_layer or -1, flags, normal_strength, height_strength)
 static var _pbr_array: Texture2DArray
@@ -214,7 +371,21 @@ static var _dirty := false
 ## --native-bc-compress=on (default) or =force, else fall back to uncompressed RGBA8 (--native-bc-compress=off).
 static var _native_compressor: Object = null
 static var _native_checked := false
+static var _comp_mutex := Mutex.new()
+static var _tex_gen_native: RefCounted = null
+static var _tex_gen_mutex := Mutex.new()
 static var _compress := _detect_compress()
+
+
+static func _tex_gen() -> RefCounted:
+	_tex_gen_mutex.lock()
+	if _tex_gen_native == null:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		if ClassDB.class_exists(&"TerrainTexGenNative"):
+			_tex_gen_native = ClassDB.instantiate(&"TerrainTexGenNative")
+	_tex_gen_mutex.unlock()
+	return _tex_gen_native
 
 
 static func _native_bc_mode() -> String:
@@ -228,14 +399,18 @@ static func _native_bc_mode() -> String:
 static func _native_compressor_instance() -> Object:
 	if _native_bc_mode() == "off":
 		return null
+	_comp_mutex.lock()
 	if _native_compressor == null and not _native_checked:
 		if OS.get_thread_caller_id() == OS.get_main_thread_id():
 			_native_checked = true
 			if NativeLibrary.ensure() and ClassDB.class_exists(&"TextureCompressNative"):
 				_native_compressor = ClassDB.instantiate(&"TextureCompressNative")
 		elif ClassDB.class_exists(&"TextureCompressNative"):
+			_native_checked = true
 			_native_compressor = ClassDB.instantiate(&"TextureCompressNative")
-	return _native_compressor
+	var out: Object = _native_compressor
+	_comp_mutex.unlock()
+	return out
 
 
 static func _use_native_bc() -> bool:
@@ -253,11 +428,18 @@ static func _detect_compress() -> int:
 	return 1 if OS.has_feature("editor") else 0
 
 
+## --compress-pbr-textures=off: keep tiles_pbr uncompressed RGBA8 instead of BC3 (DXT5).
+static var compress_pbr := Switches.on("--compress-pbr-textures")
+
+
 static func refresh_compress_mode() -> int:
+	_comp_mutex.lock()
 	_native_checked = false
 	if _native_bc_mode() == "off":
 		_native_compressor = null
+	_comp_mutex.unlock()
 	_compress = _detect_compress()
+	compress_pbr = Switches.on("--compress-pbr-textures")
 	return _compress
 ## --plain-terrain keeps the procedural ground even with an install (for comparisons).
 static var disabled := Switches.has("--plain-terrain")
@@ -330,7 +512,7 @@ static func _reload_all() -> void:
 	if _gfx.is_empty() and _pending.is_empty() and _staged.is_empty() and _images.is_empty() and _array == null and _upload.is_empty():
 		return
 	if not _upload.is_empty():
-		WorkerThreadPool.wait_for_task_completion(int(_upload[0]))
+		JobPool.task_finish(int(_upload[0]), "tex")
 		_upload = []
 	for entry: Array in _pending.values():
 		_abandoned_tasks.append(int(entry[0]))
@@ -340,6 +522,10 @@ static func _reload_all() -> void:
 	_images.clear()
 	_infos = PackedColorArray()
 	_reflects = PackedFloat32Array()
+	_depths = PackedVector4Array()
+	_height_sources = PackedStringArray()
+	_crisp_depth = PackedByteArray()
+	_published_layers.clear()
 	_pbr_images.clear()
 	_pbr_metas = PackedColorArray()
 	_pbr_array = null
@@ -351,6 +537,10 @@ static func _reload_all() -> void:
 	_dirty = false
 	Visuals.set_terrain_param(&"textured", false)
 	Visuals.set_terrain_param(&"has_tile_pbr", false)
+	var zero_depths := PackedVector4Array()
+	zero_depths.resize(MAX_LAYERS)
+	Visuals.set_terrain_param(&"tile_depth", zero_depths)
+	Visuals.set_terrain_param(&"tile_depth_src", zero_depths)
 	Visuals.water_material().set_shader_parameter("textured", false)
 	_changed = true
 	relook = true
@@ -432,7 +622,8 @@ static func lookup(tile_name: String) -> TileGfx:
 			_changed = true
 			return g
 		var holder: Array = [null, null, 0, 1.0, 1.0]
-		_pending[tile_name] = [RtMarks.add_task(_load_pack.bind(g, pack_files, block, spec, comp_req, holder, pack_maps)), g, holder]
+		_pending[tile_name] = [JobPool.task(_load_pack.bind(g, pack_files, block, spec, comp_req, holder, pack_maps), JobPool.FAR, "", null, "tex"), g, holder]
+		_ensure_height_source(tile_name)
 		return null
 	if not rec.is_empty():
 		# The bridge's list (mod_graphics.gd): a mod's tile, read from the mod's own files.
@@ -442,7 +633,8 @@ static func lookup(tile_name: String) -> TileGfx:
 			_changed = true
 			return g
 		var holder: Array = [null, null, 0, 1.0, 1.0]
-		_pending[tile_name] = [RtMarks.add_task(_load_record.bind(g, rec, fp, comp_req, holder, pack_maps, spec)), g, holder]
+		_pending[tile_name] = [JobPool.task(_load_record.bind(g, rec, fp, comp_req, holder, pack_maps, spec), JobPool.FAR, "", null, "tex"), g, holder]
+		_ensure_height_source(tile_name)
 		return null
 	if block != "":
 		g.tint = _tint_of.get(tile_name, Color.WHITE)
@@ -453,8 +645,15 @@ static func lookup(tile_name: String) -> TileGfx:
 		_changed = true
 		return g
 	var holder: Array = [null, null, 0, 1.0, 1.0]
-	_pending[tile_name] = [RtMarks.add_task(_load.bind(g, block, comp_req, holder, pack_maps, spec)), g, holder]
+	_pending[tile_name] = [JobPool.task(_load.bind(g, block, comp_req, holder, pack_maps, spec), JobPool.FAR, "", null, "tex"), g, holder]
+	_ensure_height_source(tile_name)
 	return null
+
+
+static func _ensure_height_source(tile_name: String) -> void:
+	var src := height_source_of(tile_name)
+	if src != "" and src != tile_name and not _gfx.has(src) and not _pending.has(src) and not _staged.has(src):
+		lookup(src)
 
 
 ## Whether a tile is drawn as water: by its collision mask in Factorio's definitions, else by name.
@@ -488,13 +687,17 @@ static func trim(next_surface := -1) -> bool:
 		if _images.size() + _pending.size() + more <= MAX_LAYERS:
 			return false
 	if not _upload.is_empty():
-		WorkerThreadPool.wait_for_task_completion(int(_upload[0]))  # an array of the old layers
+		JobPool.task_finish(int(_upload[0]), "tex")  # an array of the old layers
 		_upload = []
 	_staged.clear()
 	_gfx.clear()
 	_images.clear()
 	_infos = PackedColorArray()
 	_reflects = PackedFloat32Array()
+	_depths = PackedVector4Array()
+	_height_sources = PackedStringArray()
+	_crisp_depth = PackedByteArray()
+	_published_layers.clear()
 	_pbr_images.clear()
 	_pbr_metas = PackedColorArray()
 	_pbr_array = null
@@ -682,9 +885,9 @@ static var _prune_task := -1
 
 static func _prune_tile_cache() -> void:
 	if _prune_task >= 0:
-		if not WorkerThreadPool.is_task_completed(_prune_task):
+		if not JobPool.task_done(_prune_task, "tex"):
 			return  # still pruning: this poll's writes are counted next time
-		WorkerThreadPool.wait_for_task_completion(_prune_task)
+		JobPool.task_finish(_prune_task, "tex")
 		_prune_task = -1
 	_cache_mutex.lock()
 	var writes := _cache_writes
@@ -693,7 +896,7 @@ static func _prune_tile_cache() -> void:
 	if writes <= 0 or not DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(CACHE_DIR)):
 		return
 	if prune_thread:
-		_prune_task = RtMarks.add_task(_prune_now, false, "terrain cache prune")
+		_prune_task = JobPool.task(_prune_now, JobPool.FAR, "terrain cache prune", null, "tex")
 		return
 	_prune_now()
 
@@ -767,7 +970,30 @@ static func _load_pack_image(path: String) -> Image:
 	return img
 
 
-static func _pbr_cache_key(g: TileGfx, maps: Dictionary, spec: Dictionary) -> String:
+static func _use_pbr_compress() -> bool:
+	return compress_pbr and (_use_native_bc() or OS.has_feature("editor"))
+
+
+static func _compress_pbr_image(pbr: Image) -> Image:
+	if pbr == null or pbr.is_empty():
+		return null
+	if _use_native_bc():
+		var comp_obj := _native_compressor_instance()
+		if comp_obj != null:
+			var compressed: Image = comp_obj.call(&"compress_image", pbr, true, true) as Image
+			if compressed != null and not compressed.is_empty():
+				return compressed
+	if OS.has_feature("editor"):
+		var copy := pbr.duplicate() as Image
+		if copy != null and not copy.is_empty():
+			if not copy.has_mipmaps():
+				copy.generate_mipmaps()
+			if copy.compress(Image.COMPRESS_S3TC, Image.COMPRESS_SOURCE_GENERIC) == OK:
+				return copy
+	return null
+
+
+static func _pbr_cache_key(g: TileGfx, maps: Dictionary, spec: Dictionary, comp_req := 0) -> String:
 	var parts := PackedStringArray()
 	for kind: String in ["normal", "height", "roughness"]:
 		var files: Variant = maps.get(kind)
@@ -782,11 +1008,12 @@ static func _pbr_cache_key(g: TileGfx, maps: Dictionary, spec: Dictionary) -> St
 		"size": spec.get("size", []),
 		"sizes": g.sizes,
 		"mat": [g.material.x, g.material.y, g.material_count],
+		"comp": comp_req,
 	}
 	return "%d|pbr|%s|%s|%s" % [CACHE_VERSION, g.name, JSON.stringify(sp), "|".join(parts)]
 
 
-static func _read_pbr_cache(tile_name: String, key: String) -> Array:
+static func _read_pbr_cache(tile_name: String, key: String, comp_req := 0) -> Array:
 	if not disk_cache or key == "":
 		return []
 	var key_hash := key.sha256_text()
@@ -805,15 +1032,18 @@ static func _read_pbr_cache(tile_name: String, key: String) -> Array:
 		return []
 	var w := int(d.get("w", 0))
 	var h := int(d.get("h", 0))
+	var fmt := int(d.get("fmt", Image.FORMAT_RGBA8))
 	var raw_len := int(d.get("raw_len", 0))
 	var raw_data: Variant = d.get("data")
 	if w <= 0 or h <= 0 or raw_len <= 0 or not (raw_data is PackedByteArray):
+		return []
+	if (comp_req == 0 and fmt != Image.FORMAT_RGBA8) or (comp_req != 0 and fmt != Image.FORMAT_DXT5):
 		return []
 	var packed: PackedByteArray = raw_data
 	var bytes: PackedByteArray = packed.decompress(raw_len, FileAccess.COMPRESSION_FASTLZ) if int(d.get("comp", 0)) == 1 else packed
 	if bytes.size() != raw_len:
 		return []
-	var img := Image.create_from_data(w, h, bool(d.get("mip", true)), Image.FORMAT_RGBA8, bytes)
+	var img := Image.create_from_data(w, h, bool(d.get("mip", true)), fmt as Image.Format, bytes)
 	if img == null or img.is_empty():
 		return []
 	return [img, int(d.get("pflags", 0))]
@@ -833,16 +1063,17 @@ static func _write_pbr_cache(tile_name: String, key: String, img: Image, pflags:
 	var raw := img.get_data()
 	var comp := 0
 	var payload := raw
-	var z := raw.compress(FileAccess.COMPRESSION_FASTLZ)
-	if not z.is_empty() and z.size() < raw.size():
-		payload = z
-		comp = 1
+	if img.get_format() == Image.FORMAT_RGBA8:
+		var z := raw.compress(FileAccess.COMPRESSION_FASTLZ)
+		if not z.is_empty() and z.size() < raw.size():
+			payload = z
+			comp = 1
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
 		return
 	var entry := {
 		"v": CACHE_VERSION, "k": key_hash, "pflags": pflags,
-		"w": img.get_width(), "h": img.get_height(), "mip": img.has_mipmaps(),
+		"w": img.get_width(), "h": img.get_height(), "fmt": int(img.get_format()), "mip": img.has_mipmaps(),
 		"comp": comp, "raw_len": raw.size(), "data": payload,
 	}
 	f.store_var(entry, false)
@@ -860,12 +1091,14 @@ static func _write_pbr_cache(tile_name: String, key: String, img: Image, pflags:
 
 
 ## Repacks optional -normal, -height, and -roughness maps into one linear 2048 x 1024 RGBA8
-## companion layer aligned to g's slot layout (RG = XY normal, B = roughness, A = height).
+## (or BC3/DXT5 when --compress-pbr-textures is active) companion layer aligned to g's slot layout
+## (RG = XY normal, B = roughness, A = height).
 static func _build_pbr_layer(g: TileGfx, maps: Dictionary, spec: Dictionary, holder: Array) -> void:
 	if maps.is_empty() or holder.size() < 5:
 		return
-	var pbr_key := _pbr_cache_key(g, maps, spec)
-	var cached := _read_pbr_cache(g.name, pbr_key)
+	var comp_req := 1 if _use_pbr_compress() else 0
+	var pbr_key := _pbr_cache_key(g, maps, spec, comp_req)
+	var cached := _read_pbr_cache(g.name, pbr_key, comp_req)
 	var norm_strength := clampf(float(spec.get("normal_strength", 1.0)), 0.0, 4.0)
 	var height_strength := clampf(float(spec.get("height_strength", 1.0)), 0.0, 4.0)
 	if cached.size() == 2:
@@ -882,33 +1115,26 @@ static func _build_pbr_layer(g: TileGfx, maps: Dictionary, spec: Dictionary, hol
 		return
 	var lw := COLS * PX
 	var lh := ROWS * PX
-	var total := lw * lh * 4
-	var out_bytes := PackedByteArray()
-	out_bytes.resize(total)
 	var n_bytes := n_img.get_data() if n_img != null else PackedByteArray()
 	var h_bytes := h_img.get_data() if h_img != null else PackedByteArray()
 	var r_bytes := r_img.get_data() if r_img != null else PackedByteArray()
 	var flip_x := bool(spec.get("normal_flip_x", false))
 	var flip_y := bool(spec.get("normal_flip_y", false))
-	var has_n := not n_bytes.is_empty()
-	var has_h := not h_bytes.is_empty()
-	var has_r := not r_bytes.is_empty()
-	var o := 0
-	while o < total:
-		if has_n:
-			var nx := n_bytes[o]
-			var ny := n_bytes[o + 1]
-			out_bytes[o] = 255 - nx if flip_x else nx
-			out_bytes[o + 1] = 255 - ny if flip_y else ny
-		else:
-			out_bytes[o] = 128
-			out_bytes[o + 1] = 128
-		out_bytes[o + 2] = r_bytes[o] if has_r else 255
-		out_bytes[o + 3] = h_bytes[o] if has_h else 128
-		o += 4
+	var tg := _tex_gen()
+	var out_bytes: PackedByteArray = tg.call(&"pack_pbr_rgba8", n_bytes, h_bytes, r_bytes, lw, lh, flip_x, flip_y)
+	if out_bytes.is_empty():
+		return
 	var pbr := Image.create_from_data(lw, lh, false, Image.FORMAT_RGBA8, out_bytes)
-	pbr.generate_mipmaps()
-	_write_pbr_cache(g.name, pbr_key, pbr, flags)
+	if comp_req != 0:
+		var comp_pbr := _compress_pbr_image(pbr)
+		if comp_pbr != null:
+			pbr = comp_pbr
+		else:
+			pbr.generate_mipmaps()
+	else:
+		pbr.generate_mipmaps()
+	var actual_comp := 0 if pbr.get_format() == Image.FORMAT_RGBA8 else 1
+	_write_pbr_cache(g.name, _pbr_cache_key(g, maps, spec, actual_comp), pbr, flags)
 	holder[1] = pbr
 	holder[2] = flags
 	holder[3] = norm_strength
@@ -918,12 +1144,7 @@ static func _build_pbr_layer(g: TileGfx, maps: Dictionary, spec: Dictionary, hol
 static func _clamp_template_slot_borders(layer: Image, dst: Vector2i, sw: int, clamp_top: bool, clamp_bottom: bool, clamp_right: bool) -> void:
 	if sw < 4:
 		return
-	if clamp_top:
-		layer.blit_rect(layer, Rect2i(dst.x, dst.y + 1, sw, 1), Vector2i(dst.x, dst.y))
-	if clamp_bottom:
-		layer.blit_rect(layer, Rect2i(dst.x, dst.y + sw - 2, sw, 1), Vector2i(dst.x, dst.y + sw - 1))
-	if clamp_right:
-		layer.blit_rect(layer, Rect2i(dst.x + sw - 2, dst.y, 1, sw), Vector2i(dst.x + sw - 1, dst.y))
+	_tex_gen().call(&"clamp_template_slot_borders", layer, dst.x, dst.y, sw, clamp_top, clamp_bottom, clamp_right)
 
 
 static func _repack_map_into_slots(g: TileGfx, files: Array, spec: Dictionary, is_normal: bool) -> Image:
@@ -951,10 +1172,14 @@ static func _repack_map_into_slots(g: TileGfx, files: Array, spec: Dictionary, i
 				if y + s * PX > sheet.get_height() or cnt <= 0:
 					continue
 				var sw := s * PX
+				var rects := PackedInt32Array()
 				for v in cnt:
 					var dst := _slot_px(s, v)
-					layer.blit_rect(sheet, Rect2i(v * sw, y, sw, sw), dst)
-					if is_normal:
+					rects.append_array([v * sw, y, sw, sw, dst.x, dst.y])
+				_tex_gen().call(&"blit_slots", layer, sheet, rects)
+				if is_normal:
+					for v in cnt:
+						var dst := _slot_px(s, v)
 						_clamp_template_slot_borders(layer, dst, sw, y > 0, s < 4, v == cnt - 1 and cnt * sw < sheet.get_width())
 				any = true
 			if not any:
@@ -1044,8 +1269,11 @@ static func _build_layer_from_pack(g: TileGfx, files: Array, block: String, spec
 			count = mini(count, mini(16, sheet.get_width() / (s * PX)))
 			if y + s * PX > sheet.get_height() or count <= 0:
 				continue
+			var rects := PackedInt32Array()
 			for v in count:
-				layer.blit_rect(sheet, Rect2i(v * s * PX, y, s * PX, s * PX), _slot_px(s, v))
+				var dst := _slot_px(s, v)
+				rects.append_array([v * s * PX, y, s * PX, s * PX, dst.x, dst.y])
+			_tex_gen().call(&"blit_slots", layer, sheet, rects)
 			g.sizes.append([s, opts[0], _cumulative(weights, count), count])
 			any = true
 		if not any:
@@ -1115,13 +1343,7 @@ static func _build_layer_from_pack(g: TileGfx, files: Array, block: String, spec
 ## Repeats a single `(0, 0, bw, bh)` seamless block across the whole layer so mipmaps and filtering
 ## wrap cleanly past the block's edges.
 static func _tile_fill_layer(layer: Image, bw: int, bh: int) -> void:
-	var lw := COLS * PX
-	var lh := ROWS * PX
-	for y in range(0, lh, bh):
-		for x in range(0, lw, bw):
-			if x == 0 and y == 0:
-				continue
-			layer.blit_rect(layer, Rect2i(0, 0, mini(bw, lw - x), mini(bh, lh - y)), Vector2i(x, y))
+	_tex_gen().call(&"tile_fill_layer", layer, bw, bh, COLS, ROWS, PX)
 
 
 ## One layer from the bridge's record (gfx_extract.lua's tile format), as _build_layer does from
@@ -1231,8 +1453,8 @@ static func poll() -> bool:
 	var tp := Time.get_ticks_usec() if Probing.on else 0
 	_sync_packs()
 	for i in range(_abandoned_tasks.size() - 1, -1, -1):
-		if WorkerThreadPool.is_task_completed(_abandoned_tasks[i]):
-			WorkerThreadPool.wait_for_task_completion(_abandoned_tasks[i])
+		if JobPool.task_done(_abandoned_tasks[i], "tex"):
+			JobPool.task_finish(_abandoned_tasks[i], "tex")
 			_abandoned_tasks.remove_at(i)
 	if Probing.on:
 		Probing.add("tt_sync", tp)
@@ -1249,7 +1471,7 @@ static func poll() -> bool:
 	for tile_name in _pending.keys():
 		var entry: Array = _pending[tile_name]
 		var task := int(entry[0])
-		if not WorkerThreadPool.is_task_completed(task):
+		if not JobPool.task_done(task, "tex"):
 			continue
 		_publish(tile_name, task, entry[2] as Array)
 		Probing.count("tt_published")
@@ -1273,10 +1495,10 @@ static func poll() -> bool:
 ## Waits for the pictures still being read (before quitting).
 static func finish_all() -> void:
 	for task in _abandoned_tasks:
-		WorkerThreadPool.wait_for_task_completion(task)
+		JobPool.task_finish(task, "tex")
 	_abandoned_tasks.clear()
 	if _prune_task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_prune_task)
+		JobPool.task_finish(_prune_task, "tex")
 		_prune_task = -1
 	for tile_name in _pending.keys():
 		var entry: Array = _pending[tile_name]
@@ -1285,7 +1507,7 @@ static func finish_all() -> void:
 
 
 static func _publish(tile_name: String, task: int, holder: Array) -> void:
-	WorkerThreadPool.wait_for_task_completion(task)
+	JobPool.task_finish(task, "tex")
 	var g: TileGfx = _pending[tile_name][1]
 	_pending.erase(tile_name)
 	var image: Image = holder[0] if not holder.is_empty() else null
@@ -1297,6 +1519,11 @@ static func _publish(tile_name: String, task: int, holder: Array) -> void:
 		_images.append(image)
 		_infos.append(g.shader_info())
 		_reflects.append(g.reflect)
+		var d := Vector3.ZERO if (g.water and not ground_depth_old()) else depth_of(tile_name)
+		_depths.append(Vector4(d.x, d.y, d.z, float(g.material.x) if g.material_count > 0 else 0.0))
+		_height_sources.append(height_source_of(tile_name))
+		_crisp_depth.append(1 if is_crisp_depth_tile(tile_name) else 0)
+		_published_layers[tile_name] = g.layer
 		var pbr_img: Image = holder[1] if holder.size() >= 2 else null
 		if pbr_img != null:
 			var pbr_idx := _pbr_images.size()
@@ -1308,11 +1535,27 @@ static func _publish(tile_name: String, task: int, holder: Array) -> void:
 		else:
 			_pbr_metas.append(Color(-1.0, 0.0, 1.0, 1.0))
 		_dirty = true
-		if upload_thread:
+		if upload_thread or layer_cap > 0:
 			_staged[tile_name] = g  # known once the array with its layer is in use (commit)
 			return
 	_gfx[tile_name] = g
 	_changed = true
+
+
+## --terrain-layer-cap=<n>|off: how many update_layer calls one commit makes (default 1; off: all at once as
+## before). A commit that waits (wait) always writes everything.
+static var layer_cap: int = _parse_layer_cap()
+
+
+static func _parse_layer_cap() -> int:
+	var v := Switches.value("--terrain-layer-cap", "1")
+	if v == "off":
+		return 0
+	return maxi(1, v.to_int()) if v.is_valid_int() else 1
+
+
+static func _layer_budget(wait: bool) -> int:
+	return -1 if wait or layer_cap <= 0 else layer_cap  # -1: no limit (never counts down to 0)
 
 
 ## Puts newly loaded layers on the GPU: each into its own layer of the array in use (update_layer, here:
@@ -1323,10 +1566,10 @@ static func _publish(tile_name: String, task: int, holder: Array) -> void:
 static func commit(wait := false) -> void:
 	while true:
 		if not _upload.is_empty():
-			if not (wait or WorkerThreadPool.is_task_completed(int(_upload[0]))):
+			if not (wait or JobPool.task_done(int(_upload[0]), "tex")):
 				return
 			var tw := Time.get_ticks_usec() if Probing.on else 0
-			WorkerThreadPool.wait_for_task_completion(int(_upload[0]))
+			JobPool.task_finish(int(_upload[0]), "tex")
 			if Probing.on:
 				Probing.add("tt_c_wait", tw)
 				tw = Time.get_ticks_usec()
@@ -1338,7 +1581,7 @@ static func commit(wait := false) -> void:
 				if Probing.on:
 					Probing.add("tt_c_take", tw)
 					tw = Time.get_ticks_usec()
-				_apply(_upload[2], _upload[3], _upload[6])
+				_apply(_upload[2], _upload[3], _upload[6], _upload[9], _upload[10], _upload[11])
 				if Probing.on:
 					Probing.add("tt_c_apply_new", tw)
 					tw = Time.get_ticks_usec()
@@ -1355,44 +1598,61 @@ static func commit(wait := false) -> void:
 			if not _fit(i):
 				_plain_all()  # (a picture that wouldn't compress after others did: rare)
 				break
+		for i in range(_pbr_uploaded, _pbr_images.size()):
+			if not _fit_pbr(i):
+				_plain_pbr_all()
+				break
 		if Probing.on:
 			Probing.add("tt_c_fit", tf)
 		var need_albedo := rebuild_layers or _room < _images.size() or _uploaded > _images.size()
 		var need_pbr := not _pbr_images.is_empty() and (_pbr_array == null or rebuild_layers or _pbr_room < _pbr_images.size() or _pbr_uploaded > _pbr_images.size())
 		if not need_albedo and not need_pbr:
 			var tu := Time.get_ticks_usec() if Probing.on else 0
-			for i in range(_uploaded, _images.size()):
-				_array.update_layer(_images[i], i)
+			var budget := _layer_budget(wait)
+			while _uploaded < _images.size() and budget != 0:
+				_array.update_layer(_images[_uploaded], _uploaded)
+				_uploaded += 1
 				layers_written += 1
-			_uploaded = _images.size()
-			for i in range(_pbr_uploaded, _pbr_images.size()):
-				_pbr_array.update_layer(_pbr_images[i], i)
-			_pbr_uploaded = _pbr_images.size()
+				budget -= 1
+			while _uploaded >= _images.size() and _pbr_uploaded < _pbr_images.size() and budget != 0:
+				_pbr_array.update_layer(_pbr_images[_pbr_uploaded], _pbr_uploaded)
+				_pbr_uploaded += 1
+				budget -= 1
 			if Probing.on:
 				Probing.add("tt_c_update_layer", tu)
 				tu = Time.get_ticks_usec()
-			_apply(_infos, _reflects, _pbr_metas)
+			if _uploaded < _images.size() or _pbr_uploaded < _pbr_images.size():
+				# --terrain-layer-cap: the rest next frame, from whatever the pictures are then
+				_dirty = true
+				return
+			_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _crisp_depth)
 			if Probing.on:
 				Probing.add("tt_c_apply", tu)
 			_release(_uploaded)
 			return
 		if not need_albedo and need_pbr:
-			for i in range(_uploaded, _images.size()):
-				_array.update_layer(_images[i], i)
+			var budget_b := _layer_budget(wait)
+			while _uploaded < _images.size() and budget_b != 0:
+				_array.update_layer(_images[_uploaded], _uploaded)
+				_uploaded += 1
 				layers_written += 1
-			_uploaded = _images.size()
+				budget_b -= 1
+			if _uploaded < _images.size():
+				_dirty = true
+				return
 			var pbr_layers := _pbr_layers_with_room()
 			if not upload_thread:
 				var parr := Texture2DArray.new()
 				if _make_array(parr, pbr_layers):
 					_take_pbr_array(parr, pbr_layers.size(), _pbr_images.size())
-					_apply(_infos, _reflects, _pbr_metas)
+					_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _crisp_depth)
 				_release(_uploaded)
 				return
 			var holder: Array = [_array, Texture2DArray.new()]
-			_upload = [RtMarks.add_task(_upload_task.bind(holder, [], pbr_layers), false, "terrain pbr layers"),
+			_upload = [JobPool.task(_upload_task.bind(holder, [], pbr_layers), JobPool.FAR, "terrain pbr layers", null, "tex"),
 				holder, _infos.duplicate(), _reflects.duplicate(), _images.size(), _room,
-				_pbr_metas.duplicate(), _pbr_images.size(), pbr_layers.size()]
+				_pbr_metas.duplicate(), _pbr_images.size(), pbr_layers.size(),
+				_depths.duplicate(), _height_sources.duplicate(), _crisp_depth.duplicate()]
 			if not wait:
 				return
 			continue
@@ -1418,7 +1678,8 @@ static func commit(wait := false) -> void:
 					for i in range(_pbr_uploaded, _pbr_images.size()):
 						_pbr_array.update_layer(_pbr_images[i], i)
 					_pbr_uploaded = _pbr_images.size()
-				_apply(_infos, _reflects, _pbr_metas)
+				_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _crisp_depth)
+				_release(_uploaded)
 			return
 		var holder: Array = [Texture2DArray.new(), Texture2DArray.new() if need_pbr else null]
 		if not need_pbr and _pbr_array != null:
@@ -1428,9 +1689,10 @@ static func commit(wait := false) -> void:
 		if Probing.on:
 			Probing.add("tt_c_holder", tl)
 			tl = Time.get_ticks_usec()
-		_upload = [RtMarks.add_task(_upload_task.bind(holder, layers, pbr_layers), false, "terrain layers"),
+		_upload = [JobPool.task(_upload_task.bind(holder, layers, pbr_layers), JobPool.FAR, "terrain layers", null, "tex"),
 			holder, _infos.duplicate(), _reflects.duplicate(), _images.size(), layers.size(),
-			_pbr_metas.duplicate(), _pbr_images.size(), pbr_layers.size() if need_pbr else _pbr_room]
+			_pbr_metas.duplicate(), _pbr_images.size(), pbr_layers.size() if need_pbr else _pbr_room,
+			_depths.duplicate(), _height_sources.duplicate(), _crisp_depth.duplicate()]
 		if Probing.on:
 			Probing.add("tt_c_add_task", tl)
 		if not wait:
@@ -1465,7 +1727,9 @@ static func _make_array(arr: Texture2DArray, images: Array) -> bool:
 
 
 ## The array in use and the layers' table go to the ground's materials.
-static func _apply(layer_infos: PackedColorArray, layer_reflects: PackedFloat32Array, pbr_metas := PackedColorArray()) -> void:
+static func _apply(layer_infos: PackedColorArray, layer_reflects: PackedFloat32Array, pbr_metas := PackedColorArray(),
+		layer_depths := PackedVector4Array(), layer_height_sources := PackedStringArray(),
+		layer_crisp := PackedByteArray()) -> void:
 	# Vectors, not Colors: a Color array would be converted from sRGB on the way in.
 	var infos := PackedVector4Array()
 	infos.resize(MAX_LAYERS)
@@ -1485,11 +1749,25 @@ static func _apply(layer_infos: PackedColorArray, layer_reflects: PackedFloat32A
 	Visuals.set_terrain_param(&"tile_pbr", pbrs)
 	var depths := PackedVector4Array()
 	depths.resize(MAX_LAYERS)
-	for g in _gfx.values():
-		if g != null and g.layer >= 0 and g.layer < MAX_LAYERS:
-			var d := depth_of(g.name)
-			depths[g.layer] = Vector4(d.x, d.y, d.z, float(g.material.x) if g.material_count > 0 else 0.0)
+	var depth_srcs := PackedVector4Array()
+	depth_srcs.resize(MAX_LAYERS)
+	for i in mini(layer_depths.size(), MAX_LAYERS):
+		depths[i] = layer_depths[i]
+		var src_name := layer_height_sources[i] if i < layer_height_sources.size() else ""
+		var crisp := 1.0 if (i < layer_crisp.size() and layer_crisp[i] != 0) else 0.0
+		if src_name != "":
+			var src_layer := int(_published_layers.get(src_name, -1))
+			var pbr_has_h := i < pbr_metas.size() and pbr_metas[i].r >= 0.0 and (int(pbr_metas[i].g) & 2) != 0
+			if pbr_has_h:
+				depth_srcs[i] = Vector4(float(i + 1), crisp, 0.0, 0.0)
+			elif src_layer >= 0 and src_layer < layer_infos.size() and i < layer_infos.size() and layer_infos[i] == layer_infos[src_layer]:
+				depth_srcs[i] = Vector4(float(src_layer + 1), crisp, 0.0, 0.0)
+			else:
+				depth_srcs[i] = Vector4(-1.0, 0.0, 0.0, 0.0)
+		elif crisp > 0.5:
+			depth_srcs[i] = Vector4(float(i + 1), crisp, 0.0, 0.0)
 	Visuals.set_terrain_param(&"tile_depth", depths)
+	Visuals.set_terrain_param(&"tile_depth_src", depth_srcs)
 	var has_pbr := _pbr_array != null and not _pbr_images.is_empty()
 	Visuals.set_terrain_param(&"has_tile_pbr", has_pbr)
 	if has_pbr:
@@ -1504,7 +1782,7 @@ static func _apply(layer_infos: PackedColorArray, layer_reflects: PackedFloat32A
 
 
 static func _pbr_layers_with_room() -> Array[Image]:
-	var step := ARRAY_STEP_PLAIN
+	var step := ARRAY_STEP if (not _pbr_images.is_empty() and _pbr_images[0].is_compressed()) else ARRAY_STEP_PLAIN
 	var room := _pbr_images.size()
 	if not rebuild_layers:
 		room = _pbr_images.size() + step
@@ -1513,6 +1791,42 @@ static func _pbr_layers_with_room() -> Array[Image]:
 	while layers.size() < room:
 		layers.append(_pbr_images[0])
 	return layers
+
+
+static func _fit_pbr(i: int) -> bool:
+	var image: Image = _pbr_images[i]
+	var format := _pbr_images[0].get_format()
+	if image.get_format() == format:
+		return true
+	if _pbr_images[0].is_compressed():
+		if not image.is_compressed():
+			var comp := _compress_pbr_image(image)
+			if comp != null:
+				_pbr_images[i] = comp
+				image = comp
+		return image.get_format() == format
+	if image.is_compressed() or image.get_format() != format:
+		var copy := image.duplicate() as Image
+		if copy == null or copy.is_empty():
+			return false
+		if copy.is_compressed():
+			copy.decompress()
+		copy.convert(format)
+		_pbr_images[i] = copy
+		return copy.get_format() == format
+	return true
+
+
+static func _plain_pbr_all() -> void:
+	for i in _pbr_images.size():
+		var image := _pbr_images[i].duplicate() as Image
+		if image == null or image.is_empty():
+			continue
+		if image.is_compressed():
+			image.decompress()
+		image.convert(Image.FORMAT_RGBA8)
+		_pbr_images[i] = image
+	_pbr_room = 0
 
 
 static func _take_pbr_array(array: Texture2DArray, room: int, n: int) -> void:
@@ -1561,10 +1875,16 @@ static func _fit(i: int) -> bool:
 				_images[i] = comp
 				image = comp
 		return image.get_format() == format
-	if image.is_compressed():
-		image.decompress()
-	image.convert(format)
-	return image.get_format() == format
+	if image.is_compressed() or image.get_format() != format:
+		var copy := image.duplicate() as Image
+		if copy == null or copy.is_empty():
+			return false
+		if copy.is_compressed():
+			copy.decompress()
+		copy.convert(format)
+		_images[i] = copy
+		return copy.get_format() == format
+	return true
 
 
 ## Every layer uncompressed (the pictures read before one that wouldn't compress were), in a new
@@ -1572,10 +1892,14 @@ static func _fit(i: int) -> bool:
 static func _plain_all() -> void:
 	push_warning("Terrain textures: a ground picture couldn't be compressed; all are kept uncompressed")
 	_compress = 0
-	for image in _images:
+	for i in _images.size():
+		var image := _images[i].duplicate() as Image
+		if image == null or image.is_empty():
+			continue
 		if image.is_compressed():
 			image.decompress()
 		image.convert(Image.FORMAT_RGBA8)
+		_images[i] = image
 	_room = 0
 
 
@@ -1730,12 +2054,7 @@ static func _sheet(lua_path: String, tint := Color.WHITE) -> Image:
 	image.convert(Image.FORMAT_RGBA8)
 	if tint != Color.WHITE:
 		# Only copies of water have a tint, and water's sheets are small (512 x 64 to 512 x 256).
-		var data := image.get_data()
-		var k := [tint.r, tint.g, tint.b]
-		for i in data.size():
-			if i % 4 != 3:
-				data[i] = mini(255, int(data[i] * k[i % 4]))
-		image.set_data(image.get_width(), image.get_height(), false, Image.FORMAT_RGBA8, data)
+		_tex_gen().call(&"tint_image_rgb", image, tint)
 	return image
 
 
@@ -1797,8 +2116,11 @@ static func _build_layer(g: TileGfx, block: String) -> Image:
 			count = mini(count, mini(16, sheet.get_width() / (s * PX)))
 			if y + s * PX > sheet.get_height() or count <= 0:
 				continue
+			var rects := PackedInt32Array()
 			for v in count:
-				layer.blit_rect(sheet, Rect2i(v * s * PX, y, s * PX, s * PX), _slot_px(s, v))
+				var dst := _slot_px(s, v)
+				rects.append_array([v * s * PX, y, s * PX, s * PX, dst.x, dst.y])
+			_tex_gen().call(&"blit_slots", layer, sheet, rects)
 			g.sizes.append([s, opts[0], _cumulative(weights, count), count])
 			any = true
 	elif mat == null and main != null:
@@ -1875,11 +2197,7 @@ static func _luma(c: Color) -> float:
 
 ## Average brightness of a picture, from a 64 x 64 grid of its pixels.
 static func _mean_luma(image: Image) -> float:
-	var total := 0.0
-	for j in 64:
-		for i in 64:
-			total += _luma(image.get_pixel(i * image.get_width() / 64, j * image.get_height() / 64))
-	return total / 4096.0
+	return float(_tex_gen().call(&"mean_luma", image))
 
 
 static func _compress_layer_image(layer: Image) -> Image:
@@ -1921,28 +2239,7 @@ static func _finish_layer(layer: Image) -> Image:
 ## Unused slots get copies of used ones, so filtering and mipmaps at the edges of the variants
 ## pull in more of the same ground rather than black.
 static func _fill_empty_slots(layer: Image) -> void:
-	var filled := PackedByteArray()
-	filled.resize(COLS * ROWS)
-	var first := -1
-	for i in COLS * ROWS:
-		if layer.get_pixel((i % COLS) * PX + PX / 2, (i / COLS) * PX + PX / 2).a > 0.5:
-			filled[i] = 1
-			if first < 0:
-				first = i
-	for row in ROWS:
-		for col in COLS:
-			var i := row * COLS + col
-			if filled[i] == 1:
-				continue
-			var src := -1
-			for k in range(1, COLS):
-				if filled[row * COLS + posmod(col - k, COLS)] == 1:
-					src = row * COLS + posmod(col - k, COLS)
-					break
-			if src < 0:
-				src = i - COLS if row > 0 else first
-			layer.blit_rect(layer, Rect2i((src % COLS) * PX, (src / COLS) * PX, PX, PX), Vector2i(col, row) * PX)
-			filled[i] = 1
+	_tex_gen().call(&"fill_empty_slots", layer, COLS, ROWS, PX)
 
 
 static func _slot_px(s: int, v: int) -> Vector2i:

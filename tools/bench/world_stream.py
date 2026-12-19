@@ -64,7 +64,7 @@ def find_godot(given):
     if given:
         return given
     sys.path.insert(0, os.path.join(ROOT, "tools"))
-    import check  # noqa: E402 ($GODOT, PATH, ~/Tools/Godot, winget's: as tools/check.py finds it)
+    import check  # noqa: E402 (Godot 4.8: $GODOT, else our 4.8 build, as tools/check.py finds it)
     g = check.godot_path()
     if g:
         return g

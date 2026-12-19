@@ -37,6 +37,12 @@ var _layer: CanvasLayer
 func _ready() -> void:
 	DirAccess.make_dir_recursive_absolute(out_dir)
 	await get_tree().create_timer(seconds).timeout
+	if Switches.value("--settings-probe-thrash") != "":
+		var tspec := Switches.value("--settings-probe-thrash").split(":")
+		await _thrash(int(tspec[0]), int(tspec[1]) if tspec.size() > 1 else -1)
+		_write("thrash.txt")
+		get_tree().quit()
+		return
 	if Switches.has("--settings-probe-verify"):
 		await _verify()
 		_write("verify.txt")
@@ -589,3 +595,23 @@ func _verify() -> void:
 	_check("after restart interface/alt_mode", ui.alt_mode, "")
 	_check("after restart sound/max_voices", FxSettings.max_voices == 8, str(FxSettings.max_voices))
 	await _shot("after-restart")
+
+
+## --settings-probe-thrash=<n>[:<frames>]: View distance (full) changed n times in a row through the window (2..12, a few frames
+## apart, as a player dragging and letting go of the slider again and again), then the game must still draw frames
+## (a frozen main thread never gets here: the run times out instead). Writes thrash.txt.
+func _thrash(n: int, every := -1) -> void:
+	await _open("Graphics")
+	var name := "graphics-view_radius"
+	var t0 := Time.get_ticks_msec()
+	var vals := [2, 12, 3, 10, 4, 8, 2, 6, 11, 5]
+	for i in n:
+		var v: int = vals[i % vals.size()]
+		if not _set_control(name, v):
+			_check("thrash: view_radius = %d" % v, false, "no control")
+			return
+		await _frames(every if every > 0 else 3 + (i % 5) * 4)
+		if i % 10 == 9:
+			_note("thrash: %d changes, %d ms, view_radius %d" % [i + 1, Time.get_ticks_msec() - t0, int(main.world.view_radius)])
+	await _frames(120)
+	_check("thrash: %d view distance changes, frames still drawn after (%d ms)" % [n, Time.get_ticks_msec() - t0], true, "")

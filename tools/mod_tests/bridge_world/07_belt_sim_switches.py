@@ -397,11 +397,18 @@ check(qd == (None, None), f"drop_put: and its quiet belt's drift checks come eve
 # lanes already waiting; off: at the back, as before.
 def queued_after_drop():
     bs = g.storage.f3d.bs
+    O_tbl = g.package.loaded["scripts.belt_sim_options"].O
+    was_coal = O_tbl.bre_coalesce
+    O_tbl.bre_coalesce = False
+    old_hi, old_lo, old_seq, old_seqn, old_n = bs.breq_hi, bs.breq_lo, bs.bre_seq, bs.bre_seq_n, bs.bre_n
+    bs.breq_hi, bs.breq_lo, bs.bre_seq, bs.bre_seq_n, bs.bre_n = None, None, None, None, None
     bs.breq, bs.breh = lua.table_from([7001, 7002, 7003]), 1
     bs.bre = lua.table_from({7001: True, 7002: True, 7003: True})
     send({"t": "drop", "item": "iron-plate", "x": fixed(43.5), "y": fixed(41.5)})
     q = [int(bs.breq[i]) for i in range(int(bs.breh), len(bs.breq) + 1)]
     bs.breq, bs.breh, bs.bre = None, None, lua.table_from({})
+    bs.breq_hi, bs.breq_lo, bs.bre_seq, bs.bre_seq_n, bs.bre_n = old_hi, old_lo, old_seq, old_seqn, old_n
+    O_tbl.bre_coalesce = was_coal
     return q
 
 
@@ -877,7 +884,7 @@ for b_i, base_id in [(0, 9600), (1, 9610), (2, 9620), (9, 9630), (10, 9640), (11
     F.move_on_belt(ft_belts[b_i], 1, 9500 + b_i, None)
     for s_idx, pos in enumerate((0.1, 0.35, 0.6, 0.85)):
         F.put_on_belt(ft_belts[b_i], 1, "iron-plate", pos, base_id + s_idx)
-g.storage.f3d_bs = lua.table_from({"far_tier": True, "far_ring": 4, "far_units": 200, "ins_driven": False})
+g.storage.f3d_bs = lua.table_from({"far_tier": True, "far_ring": 4, "far_units": 200, "ins_driven": False, "det_split": False})
 bs_mod.reset()
 alive(60)
 take()
@@ -908,9 +915,12 @@ c5 = lua.eval("""function(on)
   local bs = package.loaded["scripts.belt_sim"]
   local b = storage.f3d.bs
   local old_q, old_h, old_bre = b.breq, b.breh, b.bre
+  local old_hi, old_lo, old_seq, old_seqn, old_n = b.breq_hi, b.breq_lo, b.bre_seq, b.bre_seq_n, b.bre_n
   local O = package.loaded["scripts.belt_sim_options"].O
-  local was = O.bre_bump
+  local was, was_coal = O.bre_bump, O.bre_coalesce
   O.bre_bump = on
+  O.bre_coalesce = false
+  b.breq_hi, b.breq_lo, b.bre_seq, b.bre_seq_n, b.bre_n = nil, nil, nil, nil, nil
   b.breq, b.breh, b.bre = {}, 1, {}
   local total = 3000
   for base = 1, total, 100 do
@@ -922,8 +932,9 @@ c5 = lua.eval("""function(on)
   bs.resend({ l = { 100000 + total } })
   out.again_head = b.breq[b.breh]
   out.again_size = #b.breq - b.breh + 1
-  O.bre_bump = was
+  O.bre_bump, O.bre_coalesce = was, was_coal
   b.breq, b.breh, b.bre = old_q, old_h, old_bre
+  b.breq_hi, b.breq_lo, b.bre_seq, b.bre_seq_n, b.bre_n = old_hi, old_lo, old_seq, old_seqn, old_n
   return out
 end""")
 c5_on, c5_off = to_py(c5(True)), to_py(c5(False))
@@ -1249,6 +1260,7 @@ check(8601 in [it[0] for it in woke["sl"].get(int(b_on.unit_number) * 8 + 1, (No
       f"target_spots: the drill's output on its belt is sent at once: {woke['sl'].get(int(b_on.unit_number) * 8 + 1)}")
 # drill_tails (on): a drill whose item ran off its drop belt before the drill's check showed it had put out: the belt
 # its drop belt feeds is read too (off, as before: only the drop belt, where the item no longer is).
+bs_t.option_command("det_split off")
 tails_got = {}
 for flag, uid in (("off", 8603), ("default", 8602)):
     bs_t.option_command("drill_tails " + flag)
@@ -1260,6 +1272,7 @@ for flag, uid in (("off", 8603), ("default", 8602)):
     keep(12)
     got_t = bs_of(drain())
     tails_got[flag] = uid in [it[0] for it in got_t["sl"].get(int(b_on2.unit_number) * 8 + 1, (None, []))[1]]
+bs_t.option_command("det_split default")
 check(tails_got == {"off": False, "default": True},
       f"drill_tails: a drill's item already past its drop belt at the drill's check is read on the next belt (off: not): {tails_got}")
 # A belt replaced under a running drill: the game's drop_target is the old belt, dead until the drill puts again.
@@ -1999,6 +2012,10 @@ check(got_pick is not None and got_pick[0] <= 13 and got_pick[1] >= 0 and got_pi
       f"ins_driven on: a take reads the pickup belt (its lane empty now) and the belt behind it in the next update: "
       f"(ticks, read after the take, items) {got_pick}, the belt behind {got_behind}")
 check(int(bs_i.counts.ins_takes or 0) >= 1, "ins_driven on: the take counted")
+# lane_wake_034 (0.3.3 default) keeps an unchanged lane's quiet streak, but not on an inserter read: the window
+# after a take must watch the lane afresh (a kept streak left it quiet and its changes unsent to v1 clients).
+i_streak = lua.eval(f"function() local r = storage.f3d.bs.lanes[{u_pick} * 8 + 2]; return r and r[7] end")()
+check(i_streak == 0, f"ins_driven on + lane_wake_034: an inserter read restarts the lane's quiet streak ({i_streak})")
 # After the take the pickup belt is watched as before for its window (ins_window updates, or until it settles): the
 # items behind closing up the hole are read as they come ...
 F.put_on_belt(i_line[2], 2, "copper-plate", 0.75, 8907)
@@ -2066,6 +2083,7 @@ for i_ln in range(1, 9):
         F.put_on_belt(m_sp, i_ln, "iron-plate", (0.1 + 0.2 * j_it), 9100 + i_ln * 10 + j_it)
 for e_ in (m_belt_in, m_belt_out, m_asm, m_ins_in, m_ins_out, m_sp, m_sp_out):
     F["raise"]("script_raised_built", lua.table_from({"entity": e_}))
+bs_i.option_command("mach_anchor off")
 send(hello_now)
 send({"t": "focus", "x": fixed(mx + 2), "y": fixed(my), "r": 48})
 send({"t": "bfar", "r": 0, "n": 24, "m": 0})
@@ -2114,6 +2132,7 @@ check(bs_sleep1 > bs_sleep0,
       f"machine_sleep: holding output inserter blocked on destination belt enters belt_sleep ({bs_sleep0} -> {bs_sleep1})")
 F.set_hand(m_ins_out, mx + 2, my, None)
 m_ins_out.status = g.defines.entity_status.working
+bs_i.option_command("mach_anchor default")
 
 # splitter_sleep: dead-end quiet output allows side to sleep / skip redundant ID checks on still outputs.
 bs_i.option_command("splitter_sleep on")
@@ -2167,6 +2186,53 @@ for e_ in (m_belt_in, m_belt_out, m_asm, m_ins_in, m_ins_out, m_sp, m_sp_out):
     if e_.valid:
         e_.destroy()
 send(hello_now)
+tick(1)
+drain()
+
+# P4: headless servers may leave force.is_chunk_charted false while storage.f3d.explored holds the chunk.
+headless_ore = spawn("iron-ore", 100.5, 100.5, amount=777)
+F.charted["3,3"] = None
+if g.storage.f3d.explored is None:
+    g.storage.f3d.explored = lua.table_from({})
+g.storage.f3d.explored["1,3,3"] = True
+send({"t": "rpatch", "q": 66, "x": fixed(100.5), "y": fixed(100.5)})
+tick(4)
+rp_head = {m["q"]: m for m in of_type(take(), "rpatch")}.get(66, {})
+check(rp_head.get("n") == "iron-ore" and rp_head.get("a") == 777 and rp_head.get("c") == 1,
+      f"rpatch uses map.chunk_charted (storage.f3d.explored) when force.is_chunk_charted is false: {rp_head}")
+g.storage.f3d.explored["1,3,3"] = None
+headless_ore.destroy()
+
+# P3 + P4: stamp_of decoupled from zoom resolution, zoom-out fast path, and chart `rc` resource cells.
+set_perf(chart_same=True)
+F.charted["0,0"] = True
+rc_ore = [spawn("iron-ore", 4.5, 4.5, amount=250), spawn("iron-ore", 5.5, 4.5, amount=350)]
+rc_oil = spawn("crude-oil", 18.5, 18.5, amount=450000)
+for re in rc_ore + [rc_oil]:
+    F["raise"]("script_raised_built", lua.table_from({"entity": re}))
+send({"t": "map", "cx1": 0, "cy1": 0, "cx2": 0, "cy2": 0, "res": 2})
+alive(12)
+c_res2 = {m["cx"]: m for m in of_type(take(), "chart")}.get(0, {})
+send({"t": "map", "cx1": 0, "cy1": 0, "cx2": 0, "cy2": 0, "res": 8})
+alive(12)
+c_res8 = {m["cx"]: m for m in of_type(take(), "chart")}.get(0, {})
+send({"t": "map", "cx1": 0, "cy1": 0, "cx2": 0, "cy2": 0, "res": 8, "h": [[0, 0, c_res2.get("st")]]})
+alive(12)
+c_zoom_out = {m["cx"]: m for m in of_type(take(), "chart")}.get(0, {})
+check(c_res2.get("n") == 16 and c_res8.get("n") == 4 and c_res2.get("st") == c_res8.get("st")
+      and "same" in c_zoom_out and c_zoom_out["same"] == c_res2.get("st"),
+      f"stamp decoupled from zoom res; zoom-out sends same: res2={c_res2.get('st')} res8={c_res8.get('st')} zoom_out={c_zoom_out}")
+rc_rows = c_res2.get("rc", [])
+rc_iron = [r for r in rc_rows if r[0] == "iron-ore"]
+rc_crude = [r for r in rc_rows if r[0] == "crude-oil"]
+check(len(rc_iron) == 1 and rc_iron[0][1] == 0 and rc_iron[0][2] == 0 and rc_iron[0][3] == 600 and rc_iron[0][4] == 2
+      and rc_iron[0][5] == 3 and len(rc_iron[0]) == 8
+      and len(rc_crude) == 1 and rc_crude[0][1] == 2 and rc_crude[0][2] == 2 and rc_crude[0][5] == 12
+      and len(rc_crude[0]) == 9 and rc_crude[0][8] == 150,
+      f"chart emits rc resource cells with amount, centroid, radius, and yield%: {rc_rows}")
+for re in rc_ore + [rc_oil]:
+    re.destroy()
+set_perf()
 tick(1)
 drain()
 

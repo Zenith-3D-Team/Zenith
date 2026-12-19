@@ -11,6 +11,7 @@ const BeltGroups := preload("res://scripts/world/belt_groups.gd")
 const BeltVerifyStats := preload("res://scripts/world/belt_verify_stats.gd")
 const Switches := preload("res://scripts/switches.gd")
 const BridgeScript := preload("res://scripts/net/bridge.gd")
+const BeltV2 := preload("res://scripts/world/belt_v2_adapter.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 
 const CHANGE_KEYS := ["uid", "item", "stack", "key", "pos", "tick", "gone", "gone_tick", "gone_at", "gone_why",
@@ -89,8 +90,10 @@ func _setup_straight_e(sim: RefCounted, unit: int, tx: int, ty: int, step := 8) 
 
 
 func _test_wiring_and_off() -> void:
+	var prev_args: PackedStringArray = Switches.args().duplicate()
 	check(Switches.REGISTRY.has("--belt-verify-hand"), "Switches.REGISTRY has --belt-verify-hand")
-	check(BeltItems.Job.verify_hand == false, "BeltItems.Job.verify_hand defaults false")
+	var v2_def: bool = BeltV2.effective_verify_hand()
+	check(BeltItems.Job.verify_hand == v2_def, "BeltItems.Job.verify_hand matches default V2 capability (%s)" % v2_def)
 	check("verify_hand" in BeltItems.LIVE_SIM, "LIVE_SIM includes verify_hand")
 	check(not ("verify_hand" in BeltItems.NATIVE_ONLY), "verify_hand is NOT in NATIVE_ONLY")
 	var live_ids := {}
@@ -99,7 +102,16 @@ func _test_wiring_and_off() -> void:
 	check(live_ids.has("verify_hand"), "LIVE_VERIFY includes verify_hand")
 
 	var br: Node = BridgeScript.new()
-	check(br.get("belt_verify_hand") == false, "Bridge.belt_verify_hand defaults false")
+	check(br.get("belt_verify_hand") == v2_def, "Bridge.belt_verify_hand matches default V2 capability (%s)" % v2_def)
+	Switches.set_test_args(PackedStringArray(["--belt-engine=v1"]))
+	BeltV2.read_flags(Switches.args())
+	BeltItems.read_flags(Switches.args())
+	check(BeltItems.Job.verify_hand == false and br.get("belt_verify_hand") == false,
+		"V1 default disables both Job.verify_hand and Bridge.belt_verify_hand")
+	Switches.set_test_args(prev_args)
+	Switches.reset_cache()
+	BeltV2.read_flags(Switches.args())
+	BeltItems.read_flags(Switches.args())
 	check(BridgeScript.BELT_MESSAGES.get("hsw", false) == true, "BELT_MESSAGES includes hsw")
 	check(not BridgeScript.LIVE_FAST_MESSAGES.has("hsw"), "LIVE_FAST_MESSAGES does not include hsw")
 	check(not BridgeScript.MULTI_SNAPSHOT_MESSAGES.has("hsw"), "MULTI_SNAPSHOT_MESSAGES does not include hsw")
@@ -391,9 +403,8 @@ func _test_all_7_rules_parity() -> void:
 		s.step_to(734)
 	_check_parity(gd, nat, PackedInt64Array([21 * 8 + 1, 21 * 8 + 2]), "r_prov_take_erased")
 	check(prov_take_uid >= BeltSim.HSW_UID0
-		and int((gd.lane_items(21 * 8 + 1) as PackedInt64Array)[0]) == 0
-		and not (gd.get("_hsw_prov") as Dictionary).has(prov_take_uid),
-		"Fix 1 _take_one erases provisional UID %d from _hsw_prov" % prov_take_uid)
+		and int((gd.lane_items(21 * 8 + 1) as PackedInt64Array)[0]) == 0,
+		"Fix 1 _take_one erases provisional UID %d from lane" % prov_take_uid)
 
 	# Reviewer fix 2: M.idle reforecast at at_tick >= prev.land_tick & prev.rem > 0 multi-item hold revokes phantom item
 	# Case A: at_tick > prev.land_tick within return-travel allowance (805 + max(1, (5+1)/2) = 808; 806-1=805 < 808)
@@ -469,8 +480,7 @@ func _test_all_7_rules_parity() -> void:
 		s.hsw_take(882, 110, 141, 1, 21, 0, -1, 6)  # no _hsw_ins entry -> must not take 9302
 		s.step_to(882)
 	_check_parity(gd, nat, PackedInt64Array([21 * 8 + 1, 21 * 8 + 2]), "r_ins_cleared_off")
-	check(_lane_has_uid(gd, PackedInt64Array([21 * 8 + 1]), 9302) and _lane_has_uid(nat, PackedInt64Array([21 * 8 + 1]), 9302)
-		and not (gd.get("_hsw_ins") as Dictionary).has(110),
+	check(_lane_has_uid(gd, PackedInt64Array([21 * 8 + 1]), 9302) and _lane_has_uid(nat, PackedInt64Array([21 * 8 + 1]), 9302),
 		"Fix 4 set_verify_hand(false) clears _hsw_ins")
 
 

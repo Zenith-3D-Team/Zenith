@@ -58,6 +58,18 @@ const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const BackdropRecorder := preload("res://scripts/menu/backdrop_recorder.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := &"MenuCoreNative"
+
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if _nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(NATIVE_CLASS):
+			_nat = ClassDB.instantiate(NATIVE_CLASS)
+	return _nat
 const BackdropList := preload("res://scripts/menu/backdrop_list.gd")
 const BACKDROP_TIP := "What the main menu shows behind it: Zenith's own factory, or one of the views you recorded in your games"
 const BACKDROP_RECORD_TIP := "Record this spot as it is now (the camera's view and a few seconds of what moves) and show it behind the main menu"
@@ -67,6 +79,7 @@ const GameSwap := preload("res://scripts/menu/game_swap.gd")
 const Rcon := preload("res://scripts/menu/rcon.gd")
 const Controls := preload("res://scripts/player/controls.gd")
 const PerfTest := preload("res://scripts/menu/perf_test.gd")
+const StallWatchdog := preload("res://scripts/debug/stall_watchdog.gd")
 
 ## Zenith's version, from the project settings (application/config/version, the same as the mod's
 ## info.json: tools/release/package.py checks the two agree).
@@ -97,6 +110,11 @@ var session_address := ""
 ## RCON of a server on another PC, through its relay (server/relay.py --rcon-port), when the Connect
 ## dialog was given its password: what pausing needs there (main.gd _has_rcon). Closed with the game.
 var remote_rcon: Rcon = null
+## Direct TCP RCON to a local or LAN Factorio server (default 127.0.0.1:34198), auto-detected from
+## server/data/rcon-password.txt or passed via --rcon-port / --rcon-password / Connect dialog.
+var local_rcon: Rcon = null
+
+const DEFAULT_LOCAL_RCON_PORT := 34198
 
 var _root := Control.new()
 var _page: Control = null
@@ -118,6 +136,8 @@ var _backdrop_entry := {}
 ## Seconds till the open Esc menu's backdrop button is checked again (greyed while the join loads).
 var _backdrop_button_check := 0.0
 var _settings: Control = null
+var _settings_search_ui: Dictionary = {}
+var _settings_close := Callable()
 var _connect_started := 0
 ## The connect wait counts only time the client ran (each frame's gap capped at CONNECT_STEP_MSEC): a
 ## client stuck for seconds (a first start compiling shaders, a heavy world build) doesn't use up
@@ -137,15 +157,35 @@ var _quit_after_exit := false
 var _played_seconds := 0.0
 ## The saves page's purpose: "load" (play it here) or "host" (open it to the network).
 var _worlds_mode := "load"
+## The open Load/Host game control: _page from the main menu, or an overlay when opened in-game (Q25).
+var _worlds_root: Control = null
+var _worlds_in_game := false
 ## Load game's "Sync mods with save" (Factorio's words): the save with exactly its own mods, without
 ## those turned on in the Mods window. Off each time the page opens.
 var _sync_with_save := false
+
+
+static func _load_direct() -> bool:
+	return Switches.on("--load-direct")
+
+
+static func _autosave_save_old() -> bool:
+	return ServerLauncher.autosave_save_old()
 ## The performance test while it runs (perf_test.gd), and what this program's own frames were
 ## before it (kept low meanwhile, so the window behind the test's Zenith costs next to nothing).
 var _perf: Node = null
 var _perf_before := {}
 ## A stand-in for perf_game.gd (the UI test's), used by the next performance test instead.
 var perf_runner: Node = null
+var _copy_task := -1
+var _copy_cancelled := false
+
+
+func _exit_tree() -> void:
+	_copy_cancelled = true
+	if _copy_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_copy_task)
+		_copy_task = -1
 
 
 func _ready() -> void:
@@ -247,6 +287,10 @@ func open_direct(address: String) -> void:
 	session = "direct"
 	session_address = address
 	get_tree().root.theme = MenuKit.theme()
+	if not Bridge.through_relay(Bridge.factorio_host) and local_rcon_enabled():
+		var cfg := resolve_local_rcon_config()
+		if not cfg.is_empty():
+			_open_local_rcon(Bridge.factorio_host, cfg)
 	var page := Settings.arg_value("--menu=")
 	if page == "esc" or page.begins_with("settings"):
 		_toggle_esc_menu.call_deferred()
@@ -264,6 +308,10 @@ func _process(delta: float) -> void:
 	var swapped := GameSwap.poll()
 	if swapped != "" and main != null and main.hud != null:
 		main.hud.show_message(swapped)
+	if remote_rcon != null:
+		remote_rcon.drain_idle()
+	if local_rcon != null:
+		local_rcon.drain_idle()
 	match state:
 		State.CONNECTING:
 			_update_connecting()
@@ -309,6 +357,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		_show_factorio()
 		get_viewport().set_input_as_handled()
 		return
+	if _settings != null and _settings.visible and SettingsWindow.search_enabled() and not _settings_search_ui.is_empty():
+		if MenuKit.is_ctrl_f(event):
+			get_viewport().set_input_as_handled()
+			(_settings_search_ui["open"] as Callable).call()
+			return
 	if key == null or not key.pressed or key.echo or key.physical_keycode != KEY_ESCAPE:
 		return
 	if not _look_swap.is_empty():
@@ -317,7 +370,15 @@ func _unhandled_input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 		return
 	if _settings != null:
-		return  # the settings window handles its own Esc (a key being rebound, or close)
+		if _settings.visible:
+			if SettingsWindow.search_enabled() and not _settings_search_ui.is_empty():
+				if (_settings_search_ui["handle_escape"] as Callable).call():
+					get_viewport().set_input_as_handled()
+					return
+			if _settings_close.is_valid():
+				_settings_close.call()
+				get_viewport().set_input_as_handled()
+		return  # an open SettingsPage handles its own Esc / Ctrl+F / keybind capture
 	if _perf != null:
 		_perf.cancel()  # Esc stops the performance test; it cleans up and comes back to the menu
 	elif not _overlays.is_empty():
@@ -351,6 +412,9 @@ func _notification(what: int) -> void:
 
 func _set_page(page: Control) -> void:
 	if _page != null:
+		if _page == _worlds_root:
+			_worlds_root = null
+			_worlds_in_game = false
 		_page.queue_free()
 	_page = page
 	_root.add_child(page)
@@ -366,6 +430,9 @@ func _pop_overlay() -> void:
 	if _overlays.is_empty():
 		return
 	var o: Control = _overlays.pop_back()
+	if o == _worlds_root:
+		_worlds_root = null
+		_worlds_in_game = false
 	o.queue_free()
 
 
@@ -540,14 +607,18 @@ func _show_main_menu(sub := "") -> void:
 
 ## Factorio's "Load game": the saves on the left, the selected one's preview and details on the
 ## right; New game, Delete and the other ways in below; Back and Load at the bottom.
-func _show_worlds(mode := "load") -> void:
+## When `in_game` (Q25, --load-direct), opens as an overlay over the running game instead of going
+## back to the main menu first.
+func _show_worlds(mode := "load", in_game := false) -> void:
 	_worlds_mode = mode
+	_worlds_in_game = in_game
 	_worlds_dir = {}
 	_sync_with_save = false
 	_list_worlds()
-	var page := MenuKit.overlay(0.0)
+	var page := MenuKit.overlay(0.35 if in_game else 0.0)
 	page.name = "Worlds"
-	page.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	if not in_game:
+		page.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var parts := MenuKit.window("Host saved game" if mode == "host" else "Load game")
 	MenuKit.overlay_center(page).add_child(parts[0])
 	var box: VBoxContainer = parts[1]
@@ -586,13 +657,14 @@ func _show_worlds(mode := "load") -> void:
 	var actions := HBoxContainer.new()
 	actions.add_theme_constant_override("separation", Kit.px(8))
 	box.add_child(actions)
-	var new_game := MenuKit.button("New game", "FGreenButton")
-	_on(new_game, func() -> void:
-		if _worlds_mode == "host":
-			_show_host({})
-		else:
-			_show_new_game({}))
-	actions.add_child(new_game)
+	if not in_game:
+		var new_game := MenuKit.button("New game", "FGreenButton")
+		_on(new_game, func() -> void:
+			if _worlds_mode == "host":
+				_show_host({})
+			else:
+				_show_new_game({}))
+		actions.add_child(new_game)
 	var delete := MenuKit.button("Delete", "FRedButton")
 	delete.name = "Delete"
 	_on(delete, _confirm_delete)
@@ -600,22 +672,37 @@ func _show_worlds(mode := "load") -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	actions.add_child(spacer)
-	var connect := MenuKit.button("Connect to address")
-	connect.tooltip_text = "Join a bridge that is already running: a server started by hand, or the mock server"
-	_on(connect, _show_connect)
-	actions.add_child(connect)
-	var hybrid := MenuKit.button("Single-player (hybrid)")
-	hybrid.tooltip_text = "Play your own single-player Factorio game through the 3D client"
-	_on(hybrid, _show_hybrid)
-	actions.add_child(hybrid)
+	if not in_game:
+		var connect := MenuKit.button("Connect to address")
+		connect.tooltip_text = "Join a bridge that is already running: a server started by hand, or the mock server"
+		_on(connect, _show_connect)
+		actions.add_child(connect)
+		var hybrid := MenuKit.button("Single-player (hybrid)")
+		hybrid.tooltip_text = "Play your own single-player Factorio game through the 3D client"
+		_on(hybrid, _show_hybrid)
+		actions.add_child(hybrid)
+
+	if in_game and session != "launched":
+		var ext_note := MenuKit.paragraph(
+			"Loading here disconnects from %s and starts Zenith's own server. To load in Factorio's own window instead, use Load game in Factorio (Ctrl+F9)." % session_address, 800)
+		ext_note.name = "ExternalLoadNote"
+		ext_note.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+		box.add_child(ext_note)
 
 	var row: Array = MenuKit.dialog_buttons("Back", "Host" if mode == "host" else "Load")
 	box.add_child(row[0])
-	_on(row[1], func() -> void: _show_main_menu("multi" if mode == "host" else "single"), "gui-back")
+	if in_game:
+		_on(row[1], _pop_overlay, "gui-back")
+	else:
+		_on(row[1], func() -> void: _show_main_menu("multi" if mode == "host" else "single"), "gui-back")
 	var load: Button = row[2]
 	load.name = "Load"
 	_on(load, _load_selected, "gui-green-confirm")
-	_set_page(page)
+	_worlds_root = page
+	if in_game:
+		_push_overlay(page)
+	else:
+		_set_page(page)
 	_fill_worlds()
 
 
@@ -653,9 +740,9 @@ func _open_worlds_folder(entry: Dictionary) -> void:
 
 
 func _fill_worlds() -> void:
-	if _page == null or _page.name != "Worlds":
+	if _worlds_root == null or not is_instance_valid(_worlds_root) or _worlds_root.name != "Worlds":
 		return
-	var list: VBoxContainer = _page.find_child("List", true, false)
+	var list: VBoxContainer = _worlds_root.find_child("List", true, false)
 	for c in list.get_children():
 		c.queue_free()
 	var last_source := ""
@@ -736,14 +823,18 @@ static func _source_heading(source: String) -> String:
 
 
 func _fill_details() -> void:
-	var dbox: VBoxContainer = _page.find_child("Details", true, false)
+	if _worlds_root == null or not is_instance_valid(_worlds_root):
+		return
+	var dbox: VBoxContainer = _worlds_root.find_child("Details", true, false)
 	for c in dbox.get_children():
 		dbox.remove_child(c)  # at once, so the new SyncMods and ModsNote keep their names
 		c.queue_free()
-	var load: Button = _page.find_child("Load", true, false)
-	var delete: Button = _page.find_child("Delete", true, false)
+	var load: Button = _worlds_root.find_child("Load", true, false)
+	var delete: Button = _worlds_root.find_child("Delete", true, false)
 	load.disabled = _selected < 0
-	delete.disabled = _selected < 0 or _saves[_selected]["source"] != "server"
+	var is_current_save := _worlds_in_game and session == "launched" and _selected >= 0 \
+		and str(_saves[_selected].get("path", "")).replace("\\", "/").simplify_path() == launcher.save_path.replace("\\", "/").simplify_path()
+	delete.disabled = _selected < 0 or _saves[_selected]["source"] != "server" or is_current_save
 	if _selected < 0 or _saves[_selected].get("folder", false):
 		return
 	var s: Dictionary = _saves[_selected]
@@ -812,16 +903,48 @@ func _latest_server_save() -> String:
 
 
 func _load_selected() -> void:
-	if _selected < 0 or _selected >= _saves.size() or _saves[_selected].get("folder", false):
+	if _copy_task >= 0 or _selected < 0 or _selected >= _saves.size() or _saves[_selected].get("folder", false):
 		return
 	var s: Dictionary = _saves[_selected]
 	var path := str(s["path"])
 	if s["source"] != "server":
-		path = Saves.copy_to_server(path)
+		Paths.saves_dir()
+		StallWatchdog.mark("menu: launch copy save")
+		_show_progress("Loading " + path.get_file().get_basename(), "Copying save…", 0.02, false)
+		var out := [""]
+		var src := path
+		var copy_work := func() -> void:
+			out[0] = Saves.copy_to_server(src)
+		_copy_task = WorkerThreadPool.add_task(copy_work, false, "copy save to server")
+		while not WorkerThreadPool.is_task_completed(_copy_task):
+			if _copy_cancelled or not is_inside_tree():
+				WorkerThreadPool.wait_for_task_completion(_copy_task)
+				_copy_task = -1
+				return
+			await get_tree().create_timer(0.05).timeout
+		WorkerThreadPool.wait_for_task_completion(_copy_task)
+		_copy_task = -1
+		if _copy_cancelled or not is_inside_tree():
+			return
+		path = str(out[0])
 		if path == "":
+			_hide_progress()
 			_show_message("Error", "Couldn't copy %s into %s." % [s["path"], Paths.saves_dir()])
 			return
+	if _worlds_in_game:
+		_hide_progress()
+		var target_path := path
+		var exact := _sync_with_save
+		if session != "launched":
+			var do_switch := func() -> void: _switch_to_save(target_path, false, exact)
+			_show_confirm("Load game", "Disconnect from %s and load %s? Factorio keeps running." % [
+				session_address, target_path.get_file().get_basename()], "Load", do_switch)
+		else:
+			var do_switch := func(save: bool) -> void: _switch_to_save(target_path, save, exact)
+			_ask_save("Load game", do_switch, "Save and load")
+		return
 	if _worlds_mode == "host":
+		_hide_progress()
 		_show_host({"save": path, "sync": _sync_with_save})
 	else:
 		_launch(path, {}, _sync_with_save)
@@ -1298,11 +1421,19 @@ func _show_connect() -> void:
 	var edit := MenuKit.textbox(last if last != "" else "127.0.0.1:34200")
 	edit.custom_minimum_size.x = Kit.px(460)
 	box.add_child(edit)
-	box.add_child(MenuKit.paragraph("RCON password, for a server on another PC whose relay carries RCON (optional: lets Zenith pause the game there; it is in the server's server/data/rcon-password.txt):", 460))
+	box.add_child(MenuKit.paragraph("RCON password and optional port (optional: lets Zenith run server console commands and pause; for a local server it auto-reads server/data/rcon-password.txt on port 34198, or for another PC's relay it uses the relay's port):", 460))
+	var rcon_row := HBoxContainer.new()
+	rcon_row.add_theme_constant_override("separation", Kit.px(6))
 	var password := MenuKit.textbox("", "none")
 	password.secret = true
-	password.custom_minimum_size.x = Kit.px(460)
-	box.add_child(password)
+	password.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rcon_row.add_child(password)
+	var rcon_port := MenuKit.textbox("", str(DEFAULT_LOCAL_RCON_PORT))
+	rcon_port.name = "RconPort"
+	rcon_port.custom_minimum_size.x = Kit.px(96)
+	rcon_port.tooltip_text = SettingsWindow.wrap_tooltip("Local TCP RCON port (default 34198; ignored when using a remote relay).")
+	rcon_row.add_child(rcon_port)
+	box.add_child(rcon_row)
 	var row: Array = MenuKit.dialog_buttons("Back", "Connect")
 	box.add_child(row[0])
 	_on(row[1], _pop_overlay, "gui-back")
@@ -1312,12 +1443,16 @@ func _show_connect() -> void:
 		if address.is_empty():
 			_show_message("Error", "\"%s\" isn't an address. Write it as host:port, like 127.0.0.1:34200 or 192.168.1.20:34200." % text)
 			return
+		var rp_text := rcon_port.text.strip_edges()
+		var rp := int(rp_text) if rp_text.is_valid_int() and int(rp_text) > 0 else 0
 		Settings.set_value("factorio", "last_address", text)
 		_clear_overlays()
-		_connect_address(str(address[0]), int(address[1]), password.text)
+		_connect_address(str(address[0]), int(address[1]), password.text, rp)
 	_on(row[2], go, "gui-green-confirm")
-	edit.text_submitted.connect(func(_t: String) -> void: go.call())
-	password.text_submitted.connect(func(_t: String) -> void: go.call())
+	var on_submit := func(_t: String) -> void: go.call()
+	edit.text_submitted.connect(on_submit)
+	password.text_submitted.connect(on_submit)
+	rcon_port.text_submitted.connect(on_submit)
 	_push_overlay(o)
 	edit.grab_focus.call_deferred()
 
@@ -1325,6 +1460,9 @@ func _show_connect() -> void:
 ## "host:port", "host" (port 34200), "port" (this PC), "[v6 address]:port" -> [host, port]; [] when it
 ## isn't one. "localhost" is 127.0.0.1.
 static func parse_address(text: String) -> Array:
+	var nat := _native()
+	if nat != null:
+		return nat.call("front_end_parse_address", text)
 	text = text.strip_edges()
 	var host := "127.0.0.1"
 	var port_text := ""
@@ -1392,24 +1530,109 @@ func _show_settings(tab: String) -> void:
 	var parts := MenuKit.window("Settings")
 	MenuKit.overlay_center(o).add_child(parts[0])
 	var box: VBoxContainer = parts[1]
+	var bar: HBoxContainer = box.get_child(0) as HBoxContainer
 	var inner := Kit.panel("FShallowFrame")
 	var buttons := VBoxContainer.new()
 	buttons.add_theme_constant_override("separation", Kit.px(4))
+	var results_scroll := ScrollContainer.new()
+	results_scroll.name = "SettingsRootSearchResults"
+	results_scroll.visible = false
+	results_scroll.custom_minimum_size = Kit.pxv(360, 320)
+	results_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	var results_list := VBoxContainer.new()
+	results_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	results_list.add_theme_constant_override("separation", Kit.px(4))
+	results_scroll.add_child(results_list)
+	var content_vbox := VBoxContainer.new()
+	content_vbox.add_theme_constant_override("separation", 0)
+	content_vbox.add_child(buttons)
+	content_vbox.add_child(results_scroll)
 	var pad := MarginContainer.new()
 	for side in ["left", "top", "right", "bottom"]:
 		pad.add_theme_constant_override("margin_" + side, Kit.px(4))
-	pad.add_child(buttons)
+	pad.add_child(content_vbox)
 	inner.add_child(pad)
 	box.add_child(inner)
 	var close_all := func() -> void:
 		_settings = null
+		_settings_search_ui = {}
+		_settings_close = Callable()
 		o.queue_free()
+	_settings_close = close_all
 	for page in SETTINGS_PAGES:
 		var b := MenuKit.menu_button(str(page[0]))
 		b.name = "Page" + str(page[1]).replace(" ", "")
 		var which := str(page[1])
 		_on(b, func() -> void: _show_settings_page(which, o, close_all))
 		buttons.add_child(b)
+	var cached_index: Array[Dictionary] = []
+	var index_built := false
+	var on_root_search := func(query: String) -> void:
+		var trimmed := query.strip_edges()
+		for child in results_list.get_children():
+			results_list.remove_child(child)
+			child.queue_free()
+		if trimmed == "":
+			buttons.visible = true
+			results_scroll.visible = false
+			(parts[0] as Control).reset_size()
+			return
+		buttons.visible = false
+		results_scroll.visible = true
+		if not index_built:
+			cached_index = SettingsWindow.collect_search_index(main.get("addons") if main != null else null)
+			index_built = true
+		var terms: Array[String] = []
+		for part in trimmed.to_lower().split(" ", false):
+			terms.append(part)
+		var grouped := {}
+		for entry in cached_index:
+			var hay := str(entry["search_text"])
+			var ok := true
+			for t in terms:
+				if not hay.contains(t):
+					ok = false
+					break
+			if not ok:
+				continue
+			var entry_tab := str(entry["tab"])
+			if not grouped.has(entry_tab):
+				grouped[entry_tab] = []
+			(grouped[entry_tab] as Array).append(entry)
+		var total_hits := 0
+		for t_name in SettingsWindow.TABS:
+			if not grouped.has(t_name):
+				continue
+			var hdr := Kit.label(SettingsWindow.page_title(t_name), "FHeading")
+			results_list.add_child(hdr)
+			var hits: Array = grouped[t_name]
+			for item in hits:
+				var hit: Dictionary = item
+				total_hits += 1
+				var sec := str(hit["section"])
+				var title := str(hit["title"])
+				var label_text := title if sec == "" or sec == t_name else "%s  ·  %s" % [sec, title]
+				var hit_btn := Button.new()
+				hit_btn.theme_type_variation = "FListItem"
+				hit_btn.name = "SearchHit_%d" % total_hits
+				hit_btn.text = label_text
+				hit_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+				hit_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				hit_btn.clip_text = true
+				hit_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+				var ctrl_name := str(hit["control_name"])
+				var on_hit := func() -> void:
+					_show_settings_page(t_name, o, close_all, ctrl_name, title)
+				_on(hit_btn, on_hit)
+				results_list.add_child(hit_btn)
+		if total_hits == 0:
+			var empty := Kit.label("No settings matching \"%s\"." % trimmed)
+			empty.name = "SettingsRootSearchEmpty"
+			empty.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+			results_list.add_child(empty)
+		(parts[0] as Control).reset_size()
+	if SettingsWindow.search_enabled():
+		_settings_search_ui = MenuKit.title_search(bar, false, on_root_search, "Search all settings...")
 	var row: Array = MenuKit.dialog_buttons("Back", "")
 	box.add_child(row[0])
 	_on(row[1], close_all, "gui-back")
@@ -1420,17 +1643,26 @@ func _show_settings(tab: String) -> void:
 
 
 ## One page of the settings over the list (hidden meanwhile): Back shows the list again.
-func _show_settings_page(tab: String, list: Control, close_all: Callable) -> void:
+func _show_settings_page(tab: String, list: Control, close_all: Callable, scroll_to := "", highlight_label := "") -> void:
 	var o := MenuKit.overlay(0.0)
 	o.name = "SettingsPage"
 	var window := SettingsWindow.new()
 	window.in_game = state == State.PLAYING
 	window.start_tab = tab
+	window.scroll_to_control = scroll_to
+	window.highlight_label = highlight_label
 	window.page_mode = true
 	window.addons = main.get("addons") if main != null else null
 	window.on_look_selected = func(look_id: String) -> void: begin_look_swap(look_id, o, window)
-	if state == State.PLAYING and session == "launched":
-		window.rcon = launcher.rcon
+	if state == State.PLAYING:
+		if main != null and main.has_method("_rcon"):
+			window.rcon = main._rcon()
+		elif session == "launched":
+			window.rcon = launcher.rcon
+		elif local_rcon != null and local_rcon.is_open():
+			window.rcon = local_rcon
+		elif remote_rcon != null and remote_rcon.is_open():
+			window.rcon = remote_rcon
 	MenuKit.overlay_center(o).add_child(window)
 	list.visible = false
 	window.closed.connect(func() -> void:
@@ -1997,6 +2229,7 @@ func _launch(path: String, host := {}, exact_mods := false) -> void:
 	if state != State.MENU:
 		return
 	state = State.BUSY
+	StallWatchdog.mark("menu: launch start")
 	_clear_overlays()
 	if _progress.is_empty():
 		_show_progress(("Hosting " if not host.is_empty() else "Loading ") + path.get_file().get_basename(), "Starting server…", 0.05, false)
@@ -2004,20 +2237,138 @@ func _launch(path: String, host := {}, exact_mods := false) -> void:
 		_set_progress("Starting server…", 0.3)
 	var ok: bool = await launcher.start(path, host, exact_mods)
 	if state != State.BUSY:
+		if ok and launcher.is_running():
+			await launcher.stop(false)
 		return  # cancelled meanwhile
 	if not ok:
 		_hide_progress()
 		state = State.MENU
 		_show_message("Couldn't start the server", launcher.error)
 		return
+	StallWatchdog.mark("menu: launch server ready")
 	session = "launched"
 	session_address = "127.0.0.1:%d" % launcher.udp_port
 	_enter_game("127.0.0.1", launcher.udp_port, launcher.client_port, "Loading " + path.get_file().get_basename())
 
 
-func _connect_address(host: String, port: int, rcon_password := "") -> void:
+## Q25: loads `path` straight from a running game without visiting the main menu. Stops the current
+## game/server (saving first if asked) behind the opaque loading screen, then starts the new save.
+func _switch_to_save(path: String, save_current: bool, exact_mods := false) -> void:
+	if state != State.PLAYING:
+		return
+	state = State.BUSY
+	var title := "Loading " + path.get_file().get_basename()
+	var was_launched := session == "launched"
+	_close_esc_menu()
+	_clear_overlays()
+	_recording_backdrop = false
+	var stop_text := "Disconnecting…"
+	if was_launched:
+		stop_text = "Saving and stopping the server…" if save_current else "Stopping the server…"
+	_show_progress(title, stop_text, 0.05, true)
+	if main != null:
+		main.end_game()
+	_close_rcon_connections()
+	if was_launched and launcher.is_running():
+		await launcher.stop(save_current)
+	elif is_inside_tree():
+		await get_tree().process_frame  # let end_game()'s queue_free() finish before start_game()
+	if state != State.BUSY:
+		return  # cancelled meanwhile
+	session = ""
+	_set_progress("Starting server…", 0.2)
+	var ok: bool = await launcher.start(path, {}, exact_mods)
+	if state != State.BUSY:
+		if ok and launcher.is_running():
+			await launcher.stop(false)
+		return  # cancelled meanwhile
+	if not ok:
+		_hide_progress()
+		state = State.MENU
+		_show_background(true)
+		_show_main_menu()
+		_show_message("Couldn't start the server", launcher.error)
+		return
+	session = "launched"
+	session_address = "127.0.0.1:%d" % launcher.udp_port
+	_enter_game("127.0.0.1", launcher.udp_port, launcher.client_port, title)
+
+
+static func local_rcon_enabled() -> bool:
+	return Switches.on("--local-rcon")
+
+
+static func _cli_arg_value(flag: String) -> String:
+	var eq := Switches.value(flag)
+	if eq != "":
+		return eq
+	var raw_args := Switches.args()
+	for i in raw_args.size() - 1:
+		if raw_args[i] == flag and not raw_args[i + 1].begins_with("--"):
+			return raw_args[i + 1]
+	return ""
+
+
+## Resolves direct TCP RCON connection parameters for a local/LAN Factorio server from explicit
+## inputs, --rcon-port / --rcon-password CLI switches, or server/data/rcon-password.txt.
+static func resolve_local_rcon_config(explicit_password := "", explicit_port := 0, search_dirs: Array[String] = []) -> Dictionary:
+	if not local_rcon_enabled():
+		return {}
+	var cli_port_str := _cli_arg_value("--rcon-port")
+	var port := explicit_port
+	if port <= 0 and cli_port_str.is_valid_int() and int(cli_port_str) > 0:
+		port = int(cli_port_str)
+	if port <= 0:
+		port = DEFAULT_LOCAL_RCON_PORT
+	var password := explicit_password.strip_edges()
+	var is_explicit := password != "" or explicit_port > 0 or cli_port_str != ""
+	if password == "":
+		var cli_pw := _cli_arg_value("--rcon-password").strip_edges()
+		if cli_pw != "":
+			password = cli_pw
+			is_explicit = true
+	if password == "":
+		var dirs: Array[String] = []
+		if not search_dirs.is_empty():
+			dirs.assign(search_dirs)
+		else:
+			dirs.assign([
+				Paths.server_data_dir(),
+				Paths.repo_dir().path_join("server/data"),
+			])
+		var seen := {}
+		for dir in dirs:
+			if dir == "" or seen.has(dir):
+				continue
+			seen[dir] = true
+			var pw_file := dir.path_join("rcon-password.txt")
+			if FileAccess.file_exists(pw_file):
+				var txt := FileAccess.get_file_as_string(pw_file).strip_edges()
+				if txt != "":
+					password = txt
+					break
+	if password == "":
+		return {}
+	return {"port": port, "password": password, "explicit": is_explicit}
+
+
+func _close_rcon_connections() -> void:
+	if remote_rcon != null:
+		remote_rcon.close()
+		if Rcon.rcon_safe() and remote_rcon.has_method("clear_target"):
+			remote_rcon.clear_target()
+		remote_rcon = null
+	if local_rcon != null:
+		local_rcon.close()
+		if Rcon.rcon_safe() and local_rcon.has_method("clear_target"):
+			local_rcon.clear_target()
+		local_rcon = null
+
+
+func _connect_address(host: String, port: int, rcon_password := "", rcon_port := 0) -> void:
 	if state != State.MENU:
 		return
+	_close_rcon_connections()
 	session = "address"
 	session_address = ("[%s]:%d" if host.contains(":") else "%s:%d") % [host, port]
 	# A server on another PC goes through its relay (TCP): no UDP port of ours to pick.
@@ -2026,6 +2377,28 @@ func _connect_address(host: String, port: int, rcon_password := "") -> void:
 	_enter_game(host, port, listen, "Connecting to " + session_address)
 	if remote and rcon_password != "":
 		_open_remote_rcon(host, port, rcon_password)
+	elif not remote and local_rcon_enabled():
+		var cfg := resolve_local_rcon_config(rcon_password, rcon_port)
+		if not cfg.is_empty():
+			_open_local_rcon(host, cfg)
+
+
+func _open_local_rcon(host: String, cfg: Dictionary) -> void:
+	var rcon := Rcon.new()
+	local_rcon = rcon
+	var rcon_host := "127.0.0.1" if (host == "" or Bridge.is_this_pc(host)) else host
+	var port := int(cfg["port"])
+	var ok: bool = await rcon.open(get_tree(), port, str(cfg["password"]), rcon_host, false)
+	if local_rcon != rcon:
+		rcon.close()
+		return
+	if not ok:
+		local_rcon = null
+		print("menu: no local RCON at %s:%d: %s" % [rcon_host, port, rcon.error])
+		if bool(cfg.get("explicit", false)) and main != null and main.hud != null:
+			main.hud.show_message("No RCON on the server: " + rcon.error)
+		return
+	print("menu: local RCON at %s:%d" % [rcon_host, port])
 
 
 ## RCON through the relay at host:port (server/relay.py --rcon-port), for pausing on a server on
@@ -2049,6 +2422,7 @@ func _open_remote_rcon(host: String, port: int, password: String) -> void:
 ## Builds the game world, points the bridge at the server and waits for the world (Cancel goes
 ## back to the menu).
 func _enter_game(host: String, port: int, listen: int, title: String) -> void:
+	StallWatchdog.mark("menu: launch enter game")
 	_show_background(false)
 	_clear_overlays()
 	if _page != null:
@@ -2058,6 +2432,7 @@ func _enter_game(host: String, port: int, listen: int, title: String) -> void:
 	get_tree().root.theme = MenuKit.theme()  # the HUD set Kit's; this one has it all and the menus' too
 	main.set_game_input(false)
 	Bridge.connect_to(host, port, listen)
+	StallWatchdog.mark("menu: launch connecting")
 	_show_progress(title, ("Connecting to the relay at %s…" if Bridge.via_relay else "Connecting to the bridge at %s…") % session_address, 0.8, true)
 	state = State.CONNECTING
 	_connect_started = Time.get_ticks_msec()
@@ -2142,13 +2517,18 @@ func _fail_connect(text: String) -> void:
 
 
 func _cancel_launch() -> void:
+	if remote_rcon != null:
+		remote_rcon.drain_idle()
+	if local_rcon != null:
+		local_rcon.drain_idle()
 	match state:
 		State.BUSY:
-			state = State.MENU  # _launch sees this when start() returns
+			state = State.MENU  # _launch / _switch_to_save sees this when start() returns
 			_hide_progress()
 			_show_progress("Cancelling", "Stopping the server…", 0.5, false)
 			await launcher.stop(false)
 			_hide_progress()
+			_show_background(true)
 			_show_main_menu()
 		State.CONNECTING:
 			await _leave_game(false)
@@ -2167,9 +2547,7 @@ func _leave_game(save: bool) -> void:
 	_recording_backdrop = false  # (main.gd end_game stops the recording)
 	if main != null:
 		main.end_game()
-	if remote_rcon != null:
-		remote_rcon.close()
-		remote_rcon = null
+	_close_rcon_connections()
 	if session == "launched" and launcher.is_running():
 		_show_progress("Exit to menu", "Saving and stopping the server…" if save else "Stopping the server…", 0.3, true)
 		await launcher.stop(save)
@@ -2200,6 +2578,7 @@ func _quit(save: bool) -> void:
 	_close_esc_menu()
 	if main != null and state in [State.PLAYING, State.CONNECTING]:
 		main.end_game()
+	_close_rcon_connections()
 	if launcher.is_running():
 		state = State.BUSY
 		_show_progress("Quit", "Saving and stopping the server…" if save else "Stopping the server…", 0.5, true)
@@ -2240,17 +2619,28 @@ func _toggle_esc_menu() -> void:
 	cont.name = "Resume"
 	_on(cont, _close_esc_menu, "gui-green-confirm")
 	buttons.add_child(cont)
-	var can_save := session == "launched" and launcher.rcon.is_open()
+	var can_save := session == "launched" and (launcher.rcon.is_open() or (Rcon.rcon_safe() and launcher.is_running() and launcher.rcon.can_reconnect()))
 	var why := "Only a server started from this menu can be saved from here (use /server-save on the server's console)"
 	var load := MenuKit.menu_button("Load game")
 	load.name = "LoadGame"
-	load.tooltip_text = "Leave this game (asking to save it) and pick a save to load"
-	_on(load, _ask_load_game)
+	if _load_direct():
+		load.tooltip_text = "Pick a save and load it straight from here"
+		_on(load, func() -> void: _show_worlds("load", true))
+	else:
+		load.tooltip_text = "Leave this game (asking to save it) and pick a save to load"
+		_on(load, _ask_load_game)
 	buttons.add_child(load)
 	var save := MenuKit.menu_button("Save game")
 	save.name = "SaveGame"
 	save.disabled = not can_save
-	save.tooltip_text = "Save %s now (/server-save)" % launcher.save_path.get_file().get_basename() if can_save else why
+	if not can_save:
+		save.tooltip_text = why
+	elif not _autosave_save_old() and launcher.needs_save_name():
+		save.tooltip_text = "Choose a save name (autosaves aren't overwritten)"
+	elif not _autosave_save_old() and launcher.is_autosave_session():
+		save.tooltip_text = "Save %s now (loaded from %s)" % [launcher.save_target_name, launcher.save_path.get_file().get_basename()]
+	else:
+		save.tooltip_text = "Save %s now (/server-save)" % launcher.save_path.get_file().get_basename()
 	_on(save, _save_game)
 	buttons.add_child(save)
 	var save_as := MenuKit.menu_button("Save as")
@@ -2296,6 +2686,8 @@ func _toggle_esc_menu() -> void:
 	var where_text := ("Server: " if session == "launched" else "Bridge: ") + session_address
 	if Bridge.via_relay:
 		where_text += " (another PC, through its relay%s)" % (", RCON" if remote_rcon != null and remote_rcon.is_open() else "")
+	elif session != "launched" and local_rcon != null and local_rcon.is_open():
+		where_text += " (RCON)"
 	if session == "launched" and not launcher.hosting.is_empty():
 		where_text += "  ·  hosting \"%s\" on port %d" % [launcher.hosting.get("name", ""), launcher.game_port]
 	var row: Array = MenuKit.dialog_buttons("Exit", "", true)
@@ -2349,22 +2741,31 @@ func _close_esc_menu() -> void:
 
 
 func _save_game() -> void:
-	_show_progress("Save game", "Saving…", 0.3, false)
+	if not _autosave_save_old() and launcher.needs_save_name():
+		_show_save_as(true)
+		return
+	var target_name := launcher.active_save_name()
+	if target_name == "":
+		target_name = launcher.save_path.get_file().get_basename()
+	_show_progress("Save game", "Saving %s…" % target_name if target_name != "" else "Saving…", 0.3, false)
 	var ok: bool = await launcher.save()
 	_hide_progress()
-	print("menu: save game: %s" % ("saved " + launcher.save_path if ok else launcher.error))
+	print("menu: save game: %s" % ("saved " + target_name if ok else launcher.error))
 	if ok:
 		_close_esc_menu()
-		main.hud.show_message("Saved " + launcher.save_path.get_file().get_basename())
+		if main != null and main.hud != null:
+			main.hud.show_message("Saved " + target_name)
 	else:
 		_show_message("Save game", launcher.error)
 
 
-## Factorio's "Save as": a name (or an existing save to overwrite), saved with RCON
-## /server-save <name> and copied into the saves folder. The game goes on in the save it was
-## loaded from, as on a Factorio server.
-func _show_save_as() -> void:
-	if not (session == "launched" and launcher.rcon.is_open()):
+## Factorio's "Save game" / "Save as": a name (or an existing save to overwrite), saved with RCON
+## /server-save <name> and copied into the saves folder. Refuses Factorio's reserved "_autosave*"
+## names (Factorio 0.18.26+ / 2.1, unless --autosave-save=old). When opened from Save game on an
+## autosave (`for_save_game`), starts empty and adopts the chosen name for subsequent saves; if
+## `on_saved` is set, calls it once saved (used when saving before exit/load).
+func _show_save_as(for_save_game := false, on_saved := Callable()) -> void:
+	if not (session == "launched" and (launcher.rcon.is_open() or (Rcon.rcon_safe() and launcher.is_running() and launcher.rcon.can_reconnect()))):
 		return
 	var o := MenuKit.overlay(0.35)
 	o.name = "SaveAs"
@@ -2377,7 +2778,12 @@ func _show_save_as() -> void:
 	list.add_theme_constant_override("separation", 0)
 	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	deep[1].add_child(list)
-	var name_edit := MenuKit.textbox(launcher.save_path.get_file().get_basename() + " copy")
+	var initial_name := ""
+	if _autosave_save_old():
+		initial_name = launcher.save_path.get_file().get_basename() + " copy"
+	elif not for_save_game and not launcher.needs_save_name():
+		initial_name = launcher.active_save_name() + " copy"
+	var name_edit := MenuKit.textbox(initial_name, "Save name")
 	name_edit.name = "SaveName"
 	name_edit.custom_minimum_size.x = Kit.px(440)
 	for s in Saves.list():
@@ -2397,19 +2803,23 @@ func _show_save_as() -> void:
 	var row: Array = MenuKit.dialog_buttons("Cancel", "Save")
 	box.add_child(row[0])
 	_on(row[1], _pop_overlay, "gui-back")
+	var adopt := for_save_game or launcher.is_autosave_session()
 	var go := func() -> void:
 		var save_name := Saves.clean_name(name_edit.text)
 		if save_name == "":
 			_show_message("Save game", "Give the save a name.")
 			return
+		if not _autosave_save_old() and Saves.is_autosave_name(save_name):
+			_show_message("Save game", Saves.CANT_SAVE_OVER_AUTOSAVES)
+			return
 		var target := Paths.saves_dir().path_join(save_name + ".zip")
-		if target == launcher.save_path:
+		if target == launcher.save_path and not on_saved.is_valid():
 			_pop_overlay()
 			_save_game()
 			return
 		var save_now := func() -> void:
 			_pop_overlay()
-			_save_game_as(save_name)
+			_save_game_as(save_name, adopt, on_saved)
 		if FileAccess.file_exists(target):
 			_show_confirm("Save game", "Are you sure you want to overwrite %s?" % save_name, "Overwrite", save_now, true)
 		else:
@@ -2421,19 +2831,25 @@ func _show_save_as() -> void:
 	name_edit.grab_focus.call_deferred()
 
 
-func _save_game_as(save_name: String) -> void:
+func _save_game_as(save_name: String, adopt_target := false, on_saved := Callable()) -> void:
 	_show_progress("Save game", "Saving %s…" % save_name, 0.3, false)
 	var ok: bool = await launcher.save_as(save_name)
 	_hide_progress()
 	print("menu: save as %s: %s" % [save_name, "saved" if ok else launcher.error])
 	if ok:
+		if adopt_target and not _autosave_save_old():
+			launcher.adopt_save_target(save_name)
+		if on_saved.is_valid():
+			on_saved.call()
+			return
 		_close_esc_menu()
-		main.hud.show_message("Saved " + save_name)
+		if main != null and main.hud != null:
+			main.hud.show_message("Saved " + save_name)
 	else:
 		_show_message("Save game", launcher.error)
 
 
-## In the game, Load game: leave this one (our server asks to save first), then the saves.
+## In the game, Load game (--load-direct=off): leave this one (our server asks to save first), then the saves.
 func _ask_load_game() -> void:
 	var then := func(save: bool) -> void:
 		await _leave_game(save)
@@ -2461,25 +2877,42 @@ func _ask_quit() -> void:
 	_ask_save("Quit game", func(save: bool) -> void: _quit(save))
 
 
-func _ask_save(title: String, then: Callable) -> void:
+func _ask_save(title: String, then: Callable, confirm_label := "Save and exit") -> void:
 	var o := MenuKit.overlay(0.35)
+	o.name = "AskSave"
 	var parts := MenuKit.window(title)
 	MenuKit.overlay_center(o).add_child(parts[0])
 	var box: VBoxContainer = parts[1]
-	box.add_child(MenuKit.paragraph("Save %s before the server stops?" % launcher.save_path.get_file().get_basename(), 420))
-	var row: Array = MenuKit.dialog_buttons("Cancel", "Save and exit")
+	var need_name := not _autosave_save_old() and launcher.needs_save_name()
+	if need_name:
+		box.add_child(MenuKit.paragraph(
+			"Save before the server stops? (Loaded from %s — choose a save name so the autosave isn't overwritten.)" % launcher.save_path.get_file().get_basename(), 420))
+	else:
+		var shown := launcher.active_save_name()
+		if shown == "":
+			shown = launcher.save_path.get_file().get_basename()
+		box.add_child(MenuKit.paragraph("Save %s before the server stops?" % shown, 420))
+	var row: Array = MenuKit.dialog_buttons("Cancel", "Save as…" if need_name else confirm_label)
 	var discard := MenuKit.button("Don't save", "FRedButton")
+	discard.name = "DontSave"
 	discard.custom_minimum_size.y = Kit.px(32)
 	row[0].add_child(discard)
 	row[0].move_child(discard, 1)
 	box.add_child(row[0])
+	(row[2] as Button).name = "SaveConfirm"
 	_on(row[1], _pop_overlay, "gui-back")
 	_on(discard, func() -> void:
 		_pop_overlay()
 		then.call(false))
-	_on(row[2], func() -> void:
-		_pop_overlay()
-		then.call(true), "gui-green-confirm")
+	if need_name:
+		var save_then := func() -> void:
+			_pop_overlay()
+			_show_save_as(true, func() -> void: then.call(false))
+		_on(row[2], save_then, "gui-green-confirm")
+	else:
+		_on(row[2], func() -> void:
+			_pop_overlay()
+			then.call(true), "gui-green-confirm")
 	_push_overlay(o)
 
 

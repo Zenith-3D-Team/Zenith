@@ -107,33 +107,45 @@ local function existing(list, present)
   return out
 end
 
+local function sorted_names(tbl)
+  local names = {}
+  for name in pairs(tbl) do
+    names[#names + 1] = name
+  end
+  table.sort(names)
+  return names
+end
+
 local function build()
   local c = {
     entity_ids = {}, entities = {}, tile_ids = {}, tiles = {}, item_ids = {}, items = {},
     present = {}, movers = {},
   }
-  for name, proto in pairs(prototypes.entity) do
+  for _, name in ipairs(sorted_names(prototypes.entity)) do
+    local proto = prototypes.entity[name]
     c.entities[#c.entities + 1] = proto
     c.entity_ids[name] = #c.entities
     c.present[proto.type] = true
   end
-  for name, proto in pairs(prototypes.tile) do
+  for _, name in ipairs(sorted_names(prototypes.tile)) do
+    local proto = prototypes.tile[name]
     c.tiles[#c.tiles + 1] = proto
     c.tile_ids[name] = #c.tiles
   end
-  for name in pairs(prototypes.item) do
+  for _, name in ipairs(sorted_names(prototypes.item)) do
     c.items[#c.items + 1] = name
     c.item_ids[name] = #c.items
   end
   -- Decoratives (grass, flowers, small rocks): only the ones a map can place, by name.
   c.decoratives, c.decorative_ids = {}, {}
   local ok, decoratives = pcall(function() return prototypes.decorative end)
-  for name in pairs(ok and decoratives or {}) do
+  for _, name in ipairs(sorted_names(ok and decoratives or {})) do
     c.decoratives[#c.decoratives + 1] = name
     c.decorative_ids[name] = #c.decoratives
   end
   c.fluids, c.fluid_ids = {}, {}
-  for name, proto in pairs(prototypes.fluid) do
+  for _, name in ipairs(sorted_names(prototypes.fluid)) do
+    local proto = prototypes.fluid[name]
     c.fluids[#c.fluids + 1] = proto
     c.fluid_ids[name] = #c.fluids
   end
@@ -230,6 +242,10 @@ end
 
 function M.item_id(name)
   return get().item_ids[name] or 0
+end
+
+function M.item_name(id)
+  return get().items[id]
 end
 
 function M.mover_types()
@@ -426,15 +442,37 @@ end
 function M.item_records()
   local out = {}
   for id, name in pairs(get().items) do
-    local place = M.place_result(prototypes.item[name])
+    local proto = prototypes.item[name]
+    local place = M.place_result(proto)
+    local rec
     if place and place.name ~= name then
-      out[#out + 1] = { id, name, place.name }
+      rec = { id, name, place.name }
     elseif not place and prototypes.entity[name] then
       -- Named like an entity it doesn't build (the rocket and its projectile, issue #2): "".
-      out[#out + 1] = { id, name, "" }
+      rec = { id, name, "" }
     else
-      out[#out + 1] = { id, name }
+      rec = { id, name }
     end
+    local ok_st, ticks = pcall(function() return proto.get_spoil_ticks() end)
+    if ok_st and type(ticks) == "number" and ticks > 0 then
+      rec[3] = rec[3] or (place and place.name or "")
+      local ok_sr, sr = pcall(function() return proto.spoil_result end)
+      local sr_id = 0
+      if ok_sr and sr and sr.name then
+        sr_id = M.item_id(sr.name) or 0
+      end
+      local ok_tr, tr = pcall(function() return proto.spoil_to_trigger_result end)
+      local trig = (ok_tr and tr ~= nil) and 1 or 0
+      rec[4] = sr_id
+      rec[5] = trig
+      if sr then
+        local ok_nt, nt = pcall(function() return sr.get_spoil_ticks() end)
+        if ok_nt and type(nt) == "number" and nt > 0 then
+          rec[6] = math.floor(nt)
+        end
+      end
+    end
+    out[#out + 1] = rec
   end
   return out
 end

@@ -197,6 +197,49 @@ def test_verify_stream_focus() -> None:
         verify(raised_wrong, "_verify_stream_focus catches wrong-focus coordinates")
 
 
+def test_engine_v2_support() -> None:
+    verify(bss.engine_args("v1", []) == ["--belt-engine=v1"], "engine_args('v1') sets --belt-engine=v1")
+    verify(bss.engine_args("v2", ["--foo"]) == ["--foo", "--belt-engine=v2"], "engine_args('v2') appends --belt-engine=v2")
+    verify(bss.engine_args("v2", ["--belt-engine=v1"]) == ["--belt-engine=v1"], "engine_args preserves explicit override")
+    verify(bss.engine_hello_extra("v1") is None, "engine_hello_extra('v1') is None")
+    hx = bss.engine_hello_extra("v2")
+    verify(isinstance(hx, dict) and hx.get("ef") == 1 and hx.get("sxp") == 1 and hx.get("sp") == 1,
+           f"engine_hello_extra('v2') carries v2 capabilities ({hx})")
+    bad = False
+    try:
+        bss.engine_args("v3", [])
+    except SystemExit:
+        bad = True
+    verify(bad, "engine_args rejects unknown engine")
+
+    with tempfile.TemporaryDirectory() as td:
+        sd = pathlib.Path(td)
+        (sd / "walk.json").write_text(json.dumps({"pass": True, "buckets": {}}), encoding="utf-8")
+        (sd / "stream.jsonl").write_text(
+            '{"t":"bs","k":10,"ef":[1,2],"sx":[3,4],"sp":[5]}\n'
+            '{"t":"ie","k":11,"l":[]}\n',
+            encoding="utf-8",
+        )
+        (sd / "client.out").write_text("info\n[belt-v2] lanes=42 same=100\n", encoding="utf-8")
+        wc = bss.walk_cmd(ROOT, ROOT / "s.zip", (1, 2, 3), {"id": "s1", "at": [0, 0]}, sd, [], engine="v2")
+        verify("--client-arg=--belt-engine=v2" in wc and not any(x.startswith("--replay-arg=") for x in wc),
+               f"walk_cmd forwards --belt-engine=v2 via --client-arg ({wc})")
+        res = bss.evaluate_spot("", ROOT, {"id": "s1", "at": [0, 0]}, sd, ("walk",), [], engine="v2")
+        verify(res["pass"] and res["engine"] == "v2" and res["v2"]["wire_msgs"] == {"ef": 1, "ie": 1, "sp": 1, "sx": 1}
+               and len(res["v2"]["log_lines"]) == 1, f"evaluate_spot records v2 telemetry ({res})")
+        (sd / "replay.out").write_text("drawing: default\ncompared 10 updates\n", encoding="utf-8")
+        res_bad = bss.evaluate_spot("", ROOT, {"id": "s1", "at": [0, 0]}, sd, ("walk",), [], engine="v2")
+        verify(not res_bad["pass"] and not res_bad["aspects"].get("v2_engine", {}).get("pass", True),
+               f"evaluate_spot rejects replay.out missing [belt-v2] ({res_bad})")
+        (sd / "replay.out").write_text("[belt-v2] replay: engine=v2\n[belt-v2] lines 10 same 99.50%\n", encoding="utf-8")
+        res_good = bss.evaluate_spot("", ROOT, {"id": "s1", "at": [0, 0]}, sd, ("walk",), [], engine="v2")
+        verify(res_good["pass"] and "v2_engine" not in res_good["aspects"] and len(res_good["v2"]["log_lines"]) >= 2,
+               f"evaluate_spot accepts replay.out with [belt-v2] ({res_good})")
+        tbl = bss.format_suite_table([res], engine="v2")
+        verify("[engine=v2]" in tbl and "Belt v2 Telemetry:" in tbl and "ef=1" in tbl,
+               f"format_suite_table includes v2 header and telemetry ({tbl})")
+
+
 def main() -> int:
     test_spots_catalog()
     test_vacuums_detector()
@@ -204,6 +247,7 @@ def main() -> int:
     test_load_bucketer()
     test_walk_delegation_reader()
     test_verify_stream_focus()
+    test_engine_v2_support()
     if failures:
         print(f"belt_sim_suite tests: {len(failures)} FAILED")
         return 1

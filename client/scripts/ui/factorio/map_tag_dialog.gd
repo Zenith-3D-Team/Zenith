@@ -22,7 +22,7 @@ var editing := false
 ## lets a tag take any item, fluid or virtual signal; the row has the usual ones, the last slot any other.
 var choose_icon := Callable()
 
-var _title := Label.new()
+var _title: Label = null
 var _delete := Button.new()
 var _icon_buttons: Array = []
 var _custom := Button.new()
@@ -167,6 +167,13 @@ func _on_field_input(event: InputEvent) -> void:
 	if key != null and key.pressed and key.physical_keycode == KEY_ESCAPE:
 		close()
 		text_field.accept_event()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		for n in [text_field, _delete, _custom]:
+			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+				(n as Node).free()
 
 
 func is_open() -> bool:

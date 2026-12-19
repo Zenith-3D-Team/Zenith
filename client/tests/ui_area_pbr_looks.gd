@@ -181,6 +181,14 @@ func _antialiasing_look() -> void:
 	for i in box.item_count:
 		any_grey = any_grey or box.is_item_disabled(i)
 	check(not any_grey, "under Zenith's own look every choice is open")
+	# (a stock Godot faked: Zenith's own engine build has the hook, and its DLSS entry then gives another reason)
+	var Upscalers: GDScript = load("res://scripts/menu/upscalers.gd")
+	var caps_was: Dictionary = Upscalers.fake_caps
+	Upscalers.fake_caps = {"extension": false, "engine_hook": false, "dlss_build": false, "amd_files": false, "renderer": ""}
+	w.queue_free()
+	w = SettingsWindow.new()
+	add_child(w)
+	await get_tree().process_frame
 	# FSR 4 step 3: AMD FSR 4.1, AMD FSR 3.1 and NVIDIA DLSS are in Upscaling, greyed "Not in this build" on stock Godot
 	# (never hidden); Upscaling quality is there, greyed under FSR 1.0 (this section's upscaler).
 	var up := w.find_child("graphics-upscaler", true, false) as OptionButton
@@ -203,6 +211,7 @@ func _antialiasing_look() -> void:
 	check(uq != null and uq.item_count == 6 and uq.disabled, "Upscaling quality is there, greyed under FSR 1.0")
 	check(w.find_child("graphics-dlss_consent", true, false) == null, "no \"NVIDIA updater: allowed\" row before the player's OK")
 	w.queue_free()
+	Upscalers.fake_caps = caps_was
 	await _dlss_prompt()
 	LooksScript.looks.erase(id)
 	LooksScript.order.erase(id)

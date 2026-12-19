@@ -23,7 +23,7 @@ const DRAWN := {
 	"no_ammo": ["ammo-icon-red.png", true], "no_fuel": ["fuel-icon-red.png", true],
 	"unplugged": ["electricity-icon-unplugged.png", true], "no_material": ["no-building-material-icon.png", false],
 	"no_robots": ["not-enough-construction-robots-icon.png", false], "no_repair": ["not-enough-repair-packs-icon.png", false],
-	"train_fuel": ["fuel-icon-red.png", true], "train_path": ["no-path-icon.png", true],
+	"train_fuel": ["fuel-icon-red.png", true], "train_path": ["no-path-icon.png", true], "train_dest_full": ["destination-full-icon.png", false],
 	"collector": ["asteroid-collector-path-blocked-icon.png", true], "launch": ["destination-full-icon.png", true],
 	"platform_storage": ["no-platform-storage-space-icon.png", true],
 	"no_storage": ["no-storage-space-icon.png", true],
@@ -136,8 +136,8 @@ func show_alerts(lists: Dictionary, si: int) -> void:
 	for kind in DRAWN:
 		var xforms: Array = []
 		var at_list: Array = []
-		# A train with no path has its icon from `tr` (show_trains), as Factorio's state icon.
-		var shown_list: Array = [] if kind == "train_path" and train_states_on else lists.get(kind, [])
+		# Trains' no-path and destination-full icons come from `tr` (show_trains), as Factorio's state icons.
+		var shown_list: Array = [] if (kind == "train_path" or kind == "train_dest_full") and train_states_on else lists.get(kind, [])
 		if kind == "no_network" and not network_icon_shown():
 			shown_list = []
 		for e in shown_list:

@@ -100,6 +100,9 @@ const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const PackCheck := preload("res://scripts/world/pack_check.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")  # never through a link
 const Switches := preload("res://scripts/switches.gd")
+const Motion := preload("res://scripts/world/model_motion.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const MODEL_EXTS := ["glb", "gltf"]
 const INFO_FILE := "pack.json"
@@ -260,6 +263,8 @@ static var decor_version := 0
 static var decor_on := arg_on("--pack-decoratives")
 ## Whether 3D decorative models (.glb/.gltf in decoratives/) are used (--decor-models=off; Settings > Graphics sets it).
 static var decor_models_on := arg_on("--decor-models")
+## Ignore pack.json motion overrides with --pack-animations=off.
+static var pack_animations := Switches.on("--pack-animations")
 ## --fue5-pbr=off: draw FUE5 with Factorio shading instead of its pack.json PBR shading.
 static var fue5_pbr := Switches.on("--fue5-pbr")
 ## --wube3dp-pbr=off: draw Wube3DP with Factorio shading instead of its pack.json PBR shading.
@@ -273,6 +278,26 @@ const PREFERRED_PLACEHOLDERS := {
 	"assembling-machine-3": true,
 }
 static var prefer_builtin_assemblers := not Switches.has("--assembler-models=old")
+## Built-in logistic chests prefer rebuilt Placeholders over FUE5/Wube3DP unless --logistic-chest-models=old.
+const PREFERRED_LOGISTIC_CHESTS := {
+	"active-provider-chest": true,
+	"passive-provider-chest": true,
+	"storage-chest": true,
+	"buffer-chest": true,
+	"requester-chest": true,
+}
+static var prefer_builtin_logistic_chests := not Switches.has("--logistic-chest-models=old")
+## Built-in models rebuilt in Placeholders that replace Wube3DP by default (staying below custom packs and FUE5)
+## unless --wube3dp-models=old.
+const PREFERRED_OVER_WUBE3DP := {
+	"wooden-chest": true,
+	"iron-chest": true,
+	"steel-chest": true,
+	"small-electric-pole": true,
+	"stone-furnace": true,
+	"steel-furnace": true,
+}
+static var prefer_foundry_over_wube3dp := not Switches.has("--wube3dp-models=old")
 ## The packs chosen for model families whatever the order (the Model packs window): family -> pack
 ## id. Replaced, never changed in place (read on workers); set_choices().
 static var choices := {}
@@ -293,11 +318,27 @@ static var NUMBERED_PROTOS := _read_numbered_protos()
 static var _builtin: Array = []  # the built-in packs as found once (they don't change while Zenith runs)
 static var _configured := false  # configure() or use() ran (active() starts with the built-in packs otherwise)
 static var _mutex := Mutex.new()
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	_mutex.lock()
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			var inst: Object = ClassDB.instantiate(&"WorldAssetsNative")
+			inst.call(&"set_pack_tables", NUMBERED_PROTOS, _names)
+			_wa_native = inst
+	var out: Object = _wa_native
+	_mutex.unlock()
+	return out
 static var _task := -1
 static var _busy := false  # zips being unpacked, or unpacked and not yet taken in
 static var _finished := true  # the worker has put its results in _results
 static var _results: Array = []
 static var _progress := {}  # a zip's id -> [files unpacked, files in it], while the worker unpacks it
+static var _last_extra := ""
+static var _last_extra_first := false
 ## The Factorio pack's pictures: entity name -> true (replaced, never changed in place: read on
 ## workers). From sprite_projection.json (with an install) and the bridge's graphics list.
 static var _sprites := {}
@@ -308,13 +349,68 @@ static var _projection_read := false
 static var _install_found := false  # a Factorio install was found (when the pictures were last listed)
 
 
+static func _try_update_while_busy(dir: String, order: Array, off: Array, extra: String, extra_first: bool, use_folder: bool) -> bool:
+	if not _busy:
+		return false
+	var has_unpacking := false
+	var cur_by_id := {}
+	for p: Dictionary in packs:
+		cur_by_id[str(p.get("id", ""))] = p
+		if bool(p.get("unpacking", false)):
+			has_unpacking = true
+	if not has_unpacking:
+		return false
+	var next_folder := _norm(dir)
+	var next_models_dir := next_folder if use_folder else ""
+	if next_folder != folder or next_models_dir != models_dir or extra != _last_extra or extra_first != _last_extra_first:
+		return false
+	var candidate: Array = []
+	if extra != "":
+		candidate.append(folder_pack(_norm(extra), extra_first))
+	candidate.append_array(ordered(scan(next_models_dir) + builtin_packs(), order, off))
+	if candidate.size() != cur_by_id.size():
+		return false
+	var reordered: Array = []
+	for np: Dictionary in candidate:
+		var pid := str(np.get("id", ""))
+		if not cur_by_id.has(pid):
+			return false
+		var cp: Dictionary = cur_by_id[pid]
+		if str(cp.get("source", "")) != str(np.get("source", "")) or str(cp.get("cache", "")) != str(np.get("cache", "")):
+			return false
+		if bool(cp.get("replaces", true)) != bool(np.get("replaces", true)):
+			return false
+		var was_on := bool(cp.get("on", false))
+		var now_on := bool(np.get("on", false))
+		if bool(cp.get("unpacking", false)) or bool(cp.get("checking", false)):
+			if not now_on:
+				return false
+		elif not was_on and now_on:
+			if str(np.get("kind", "")) == "zip" and str(np.get("problem", "")) == "":
+				return false
+			if PackCheck.checks(pid):
+				return false
+		reordered.append(cp)
+	for i in candidate.size():
+		var np: Dictionary = candidate[i]
+		var cp: Dictionary = reordered[i]
+		cp["on"] = np["on"]
+	packs = reordered
+	_activate()
+	return true
+
+
 ## Finds the packs in `dir` (the models folder; with `use_folder` false none of them), the built-in
 ## ones and `extra` (--models=), puts them in the saved `order` (ids, top first) with those in `off`
 ## off, and starts unpacking the zips that need it and checking the packs new or changed since their
 ## last check for copies of Factorio's files (_check_job) on a worker.
 static func configure(dir: String, order: Array, off: Array, extra := "", extra_first := false, use_folder := true) -> void:
+	if _try_update_while_busy(dir, order, off, extra, extra_first, use_folder):
+		return
 	wait()
 	_configured = true
+	_last_extra = extra
+	_last_extra_first = extra_first
 	folder = _norm(dir)
 	models_dir = folder if use_folder else ""
 	packs = []
@@ -378,7 +474,7 @@ static func configure(dir: String, order: Array, off: Array, extra := "", extra_
 	_busy = true
 	_finished = false
 	_results = []
-	_task = RtMarks.add_task(_unpack_all.bind(jobs, stale), false, "model packs")
+	_task = JobPool.task(_unpack_all.bind(jobs, stale), JobPool.FAR, "model packs", null, "io")
 
 
 ## Whether a pack can be used as far as the copies check goes, its kept answer taken (refused: its
@@ -771,6 +867,10 @@ static func canonical_id(id: String) -> String:
 ## name, but built-in ones, which go under the rest in BUILTIN's order (an order saved before the
 ## Factorio pack puts it last); every pack is on unless `off` has it.
 static func ordered(found: Array, order: Array, off: Array) -> Array:
+	var n: Object = _native()
+	if n != null:
+		var res: Array = n.call(&"ordered_packs", found, order, off)
+		return res
 	var by_id := {}
 	for p: Dictionary in found:
 		by_id[p["id"]] = p
@@ -909,7 +1009,22 @@ static func active() -> Array:
 ## Returns the built-in Placeholders pack when `file` prefers it over FUE5/Wube3DP and it is active & replacing.
 static func preferred_placeholder_pack(file: String) -> Dictionary:
 	var key := file.to_lower()
-	if not prefer_builtin_assemblers or not PREFERRED_PLACEHOLDERS.has(key):
+	var want_asm := prefer_builtin_assemblers and PREFERRED_PLACEHOLDERS.has(key)
+	var want_log := prefer_builtin_logistic_chests and PREFERRED_LOGISTIC_CHESTS.has(key)
+	if not want_asm and not want_log:
+		return {}
+	var fam := family(key)
+	for p: Dictionary in active():
+		if str(p["id"]) == LAST_ID and bool(p["replaces"]) and (p["models"] as Dictionary).has(key) \
+				and not is_item_disabled(str(p["id"]), fam):
+			return p
+	return {}
+
+
+## Returns the built-in Placeholders pack when `file` should replace Wube3DP (staying below custom packs and FUE5).
+static func preferred_over_wube3dp_pack(file: String) -> Dictionary:
+	var key := file.to_lower()
+	if not prefer_foundry_over_wube3dp or not PREFERRED_OVER_WUBE3DP.has(key):
 		return {}
 	var fam := family(key)
 	for p: Dictionary in active():
@@ -936,6 +1051,10 @@ static func find(file: String, replacing: bool) -> String:
 			return str((pref["models"] as Dictionary).get(key, ""))
 	for p: Dictionary in active():
 		if bool(p["replaces"]) == replacing and not is_item_disabled(str(p["id"]), fam):
+			if replacing and str(p["id"]) == WUBE3DP_ID:
+				var pref_w := preferred_over_wube3dp_pack(key)
+				if not pref_w.is_empty():
+					return str((pref_w["models"] as Dictionary).get(key, ""))
 			var path: String = (p["models"] as Dictionary).get(key, "")
 			if path != "":
 				return path
@@ -956,6 +1075,10 @@ static func find_in(id: String, file: String) -> String:
 static func provides(p: Dictionary, name: String) -> bool:
 	if p.is_empty():
 		return false
+	var n: Object = _native()
+	if n != null:
+		var models_dict: Dictionary = p["models"]
+		return bool(n.call(&"pack_provides", models_dict, name))
 	var models: Dictionary = p["models"]
 	var key := name.to_lower()
 	if models.has(key):
@@ -973,6 +1096,9 @@ static func provides(p: Dictionary, name: String) -> bool:
 ## The name a numbered variant is a variant of (`coal-2` -> `coal`, `rock-big-3` -> `rock-big`), "" for
 ## a name that isn't one (no number at its end, or a prototype of its own: NUMBERED_PROTOS).
 static func variant_base(name: String) -> String:
+	var n: Object = _native()
+	if n != null:
+		return str(n.call(&"variant_base", name))
 	var f := name.to_lower()
 	var slash := f.rfind("/")  # an icon's "<kind>/<name>"
 	var at := f.rfind("-")
@@ -991,6 +1117,10 @@ static func variant_base(name: String) -> String:
 ## is there, then `name-1`, `name-2`... in order; [] for none. Numbered from 1: without `name-1` only
 ## the plain one counts, unless `gaps` (ores' scattered rocks, any of 1 to VARIANT_MAX).
 static func variants_in(names: Dictionary, name: String, gaps := false) -> Array:
+	var n: Object = _native()
+	if n != null:
+		var res: Array = n.call(&"variants_in", names, name, gaps)
+		return res
 	var key := name.to_lower()
 	var out: Array = []
 	if names.has(key):
@@ -1022,6 +1152,9 @@ static func variant_pick(count: int, seed: int) -> int:
 static func alias_name(name: String, aliases: Dictionary) -> String:
 	if aliases.is_empty():
 		return name
+	var n: Object = _native()
+	if n != null:
+		return str(n.call(&"alias_name", name, aliases))
 	var slash := name.rfind("/")
 	var kind := name.substr(0, slash + 1)
 	var bare := name.substr(slash + 1)
@@ -1037,6 +1170,10 @@ static func alias_name(name: String, aliases: Dictionary) -> String:
 static func _aliased(names: Dictionary, aliases: Dictionary) -> Dictionary:
 	if aliases.is_empty():
 		return names
+	var n: Object = _native()
+	if n != null:
+		var res: Dictionary = n.call(&"aliased_map", names, aliases)
+		return res
 	var out := {}
 	for name: String in names:
 		var to := alias_name(name, aliases)
@@ -1262,6 +1399,9 @@ static func set_pbr_overrides(packs_map: Dictionary, models_map: Dictionary) -> 
 ## "inserter-arm-basic-upper" (PREFIX_FAMILIES, PART_FAMILIES). A name without
 ## such a variant is its own family.
 static func family(name: String) -> String:
+	var n: Object = _native()
+	if n != null:
+		return str(n.call(&"pack_family", name))
 	var f := name.to_lower()
 	for prefix: String in PREFIX_FAMILIES:
 		if f.begins_with(prefix):
@@ -1484,6 +1624,30 @@ static func _shading_match(per: Dictionary, f: String) -> String:
 	return ""
 
 
+## Resolve on the main thread before dispatching a GLB job. The owner of the
+## actual asset supplies its motion, including explicit @pack choices and aliases.
+static func animation_profile(path: String, model: String) -> Dictionary:
+	if not pack_animations or path == "":
+		return {}
+	var p := pack_of(path)
+	var info: Dictionary = p.get("info", {})
+	if not info.has("animations"):
+		return {}
+	var profiles: Dictionary = info["animations"]
+	var key := model.get_slice("@", 0).to_lower()
+	var file := path.get_file().get_basename().to_lower()
+	if profiles.has(key):
+		return profiles[key]
+	if profiles.has(file):
+		return profiles[file]
+	while not key.is_empty():
+		var hit := Motion.matching(profiles, key)
+		if not hit.is_empty():
+			return hit
+		key = variant_base(key)
+	return Motion.matching(profiles, file)
+
+
 ## The pack in use a model's file comes from, {} for none.
 static func pack_of(path: String) -> Dictionary:
 	return _pack_at(path, active())
@@ -1522,8 +1686,13 @@ static func in_use() -> Dictionary:
 			for name: String in p["models"]:
 				if choice(name) == p["id"]:
 					out[name] = p
+	var pref_sets: Array = []
 	if prefer_builtin_assemblers:
-		for name: String in PREFERRED_PLACEHOLDERS:
+		pref_sets.append(PREFERRED_PLACEHOLDERS)
+	if prefer_builtin_logistic_chests:
+		pref_sets.append(PREFERRED_LOGISTIC_CHESTS)
+	for pset: Dictionary in pref_sets:
+		for name: String in pset:
 			if out.has(name):
 				continue
 			var pref := preferred_placeholder_pack(name)
@@ -1541,6 +1710,11 @@ static func in_use() -> Dictionary:
 				continue
 			for name: String in p["models"]:
 				if not out.has(name):
+					if replacing and str(p["id"]) == WUBE3DP_ID:
+						var pref_w := preferred_over_wube3dp_pack(name)
+						if not pref_w.is_empty():
+							out[name] = pref_w
+							continue
 					out[name] = p
 	return out
 
@@ -2194,6 +2368,79 @@ static func items_in_use() -> Dictionary:
 	return out
 
 
+## --model-size-cache=off: ModelLibrary asks the file for its size on the main thread, as before.
+static var size_cache_on := Switches.on("--model-size-cache")
+## --model-size-cache-res=off: let ModelLibrary measure built-in res:// model file sizes on the main thread.
+static var size_cache_res := Switches.on("--model-size-cache-res")
+static var _sizes := {}  # model file path -> bytes, filled by a worker (size_poll)
+static var _sizes_mutex := Mutex.new()
+static var _sizes_task := -1
+## What a model file counts as until its size is measured (ModelLibrary.poll: load_bytes / LOAD_JOBS).
+static var unmeasured_bytes := 0
+static var _want_sizes: Array = []  # paths cached_size missed, for the next job
+static var _sizes_for := -1  # `version` the last worker run was started for
+
+
+## The model file's size when a worker has read it already, else -1 (never opens the file).
+static func cached_size(path: String) -> int:
+	_sizes_mutex.lock()
+	var n: int = _sizes.get(path, -1)
+	_sizes_mutex.unlock()
+	if n < 0 and not _want_sizes.has(path):
+		_want_sizes.append(path)
+	return n
+
+
+## Main thread, ModelLibrary.poll(): when the packs changed, one worker job takes the size of every pack
+## model file (the main thread no longer opens a .glb just to measure it).
+static func size_poll() -> void:
+	if not size_cache_on:
+		return
+	if _sizes_task >= 0:
+		if not JobPool.is_done(_sizes_task):
+			return
+		JobPool.finish(_sizes_task)
+		_sizes_task = -1
+	var paths: Array = []
+	_sizes_mutex.lock()
+	if _sizes_for != version and is_ready():
+		_sizes_for = version
+		for list: Array in [_builtin, packs]:
+			for p: Dictionary in list:
+				for key in ["found_models", "found_items"]:
+					var found: Dictionary = p.get(key, {})
+					for name: String in found:
+						var f := str(found[name])
+						if (size_cache_res or not f.begins_with("res://")) and not _sizes.has(f):
+							paths.append(f)
+	# Paths asked for that no pack lists (mod graphics, add-on overrides) go into the next job.
+	for f: String in _want_sizes:
+		if not _sizes.has(f):
+			paths.append(f)
+	_sizes_mutex.unlock()
+	_want_sizes.clear()
+	if paths.is_empty():
+		return
+	# NEAR: the join's model loads are on the same lane, and their sizes are needed first.
+	_sizes_task = JobPool.submit(_read_sizes.bind(paths), JobPool.NEAR, "model sizes")
+
+
+static func _read_sizes(paths: Array) -> void:
+	for f: String in paths:
+		var fa := FileAccess.open(f, FileAccess.READ)
+		var n := fa.get_length() if fa != null else 0
+		_sizes_mutex.lock()
+		_sizes[f] = n
+		_sizes_mutex.unlock()
+
+
+## Quit: the size job waited for.
+static func size_wait() -> void:
+	if _sizes_task >= 0:
+		JobPool.finish(_sizes_task)
+		_sizes_task = -1
+
+
 ## False while zips are being unpacked. On the main thread, once they are, takes them in.
 static func is_ready() -> bool:
 	if not _busy:
@@ -2225,7 +2472,7 @@ static func progress(id: String) -> Array:
 
 
 static func _take_in() -> void:
-	WorkerThreadPool.wait_for_task_completion(_task)
+	JobPool.task_finish(_task, "io")
 	_task = -1
 	_apply()
 	_busy = false
@@ -2389,7 +2636,10 @@ static func _activate() -> void:
 	_mutex.lock()
 	_active = act
 	_names = names
+	var nat: Object = _wa_native
 	_mutex.unlock()
+	if nat != null:
+		nat.call(&"set_known_names", names)
 	version += 1
 	icons_version += 1
 	sounds_version += 1
@@ -3145,6 +3395,9 @@ static func _parse_info(text: String) -> Dictionary:
 	for key in ["name", "short_name", "version", "author", "description", "icon", "icon_image", "credit", "look"]:
 		if data.has(key) and data[key] != null:
 			out[key] = str(data[key])
+	var animations := Motion.parse(data.get("animations"))
+	if not animations.is_empty():
+		out["animations"] = animations
 	# "ore_scatter": false, a pack's numbered ore models left alone (model_library.gd ore_rocks).
 	if data.get("ore_scatter") is bool:
 		out["ore_scatter"] = data["ore_scatter"]

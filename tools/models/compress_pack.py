@@ -18,7 +18,7 @@ The file gains EXT_texture_webp in extensionsUsed and extensionsRequired, and ea
 picture became WebP points at it through EXT_texture_webp's source (its plain "source" removed, as
 the extension's spec has it for a required WebP). Everything else is kept: the JSON's other values
 (written back in the same key order), and every other buffer view's bytes unchanged, at the same
-offset modulo 16. Godot 4.7 reads it (its glTF reader's EXT_texture_webp support and
+offset modulo 16. Godot 4.8 reads it (its glTF reader's EXT_texture_webp support and
 Image.load_webp_from_buffer); Zenith's own picture reader (model_textures.gd) too.
 
 --max-size N (default off): a picture wider or taller than N is first scaled down (Lanczos) to fit N,

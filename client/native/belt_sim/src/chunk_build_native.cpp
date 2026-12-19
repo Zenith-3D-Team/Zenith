@@ -8,7 +8,10 @@
 #include <godot_cpp/variant/transform3d.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 
 using namespace godot;
 
@@ -16,9 +19,11 @@ void ChunkBuildNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("pack_buffer", "xforms", "colors", "custom", "upright"), &ChunkBuildNative::pack_buffer);
 	ClassDB::bind_method(D_METHOD("box_bounds", "box", "xforms"), &ChunkBuildNative::box_bounds);
 	ClassDB::bind_method(D_METHOD("collect_rows", "recs", "from", "to", "ctx", "keep", "merge", "far"), &ChunkBuildNative::collect_rows);
-	ClassDB::bind_method(D_METHOD("shape_base", "rec"), &ChunkBuildNative::shape_base);
-	ClassDB::bind_method(D_METHOD("shape_key", "rec", "count"), &ChunkBuildNative::shape_key);
+	ClassDB::bind_method(D_METHOD("shape_base", "rec", "ore"), &ChunkBuildNative::shape_base, DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("shape_key", "rec", "count", "ore"), &ChunkBuildNative::shape_key, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("tree_xform", "fixed", "pos", "looks", "yaws"), &ChunkBuildNative::tree_xform);
+	ClassDB::bind_method(D_METHOD("walk_ext"), &ChunkBuildNative::walk_ext);
+	ClassDB::bind_method(D_METHOD("stack_tip", "surfaces"), &ChunkBuildNative::stack_tip);
 }
 
 // --walk-shape: a record's shape key, an exact packed int of what picks its model and its transform
@@ -48,7 +53,8 @@ bool shape_int(const Variant &v, int64_t &out) {
 }
 
 // The base key (all but the variant index), -1 when not packable; `seed` set when it has a VARIANT_KEY.
-int64_t shape_base_of(int64_t pid, int64_t dir, const Dictionary &extra, bool &has_zv, int64_t &seed) {
+int64_t shape_base_of(int64_t pid, int64_t dir, const Dictionary &extra, bool &has_zv, int64_t &seed, bool ore = false,
+		bool allow_cb = false, bool allow_col = false) {
 	has_zv = false;
 	seed = 0;
 	if (pid < 0 || pid >= (int64_t(1) << 20) || dir < 0 || dir > 15) {
@@ -70,8 +76,14 @@ int64_t shape_base_of(int64_t pid, int64_t dir, const Dictionary &extra, bool &h
 		// deconstruct / upgrade marks, a stop's name, Alt-mode icons, fluid arrows, lamp and signal hints, and
 		// world.gd's own `pc_mod` (set on every bridge record with `pc`: pipeline_marks.gd reads it, no model
 		// does). Checked before the length test, so a longer ignored key keeps the shape path.
+		if (ore && k == "a") {
+			continue; // --native-walk-ext: an ore tile's amount only sets its height (its own transform, not its shape)
+		}
 		if (k == "q" || k == "w" || k == "r" || k == "g" || k == "d" || k == "up" || k == "n" || k == "ai" || k == "fa"
 				|| k == "fc" || k == "lp" || k == "lc" || k == "sg" || k == "pc_mod") {
+			continue;
+		}
+		if ((allow_cb && k == "cb") || (allow_col && k == "col")) {
 			continue;
 		}
 		if (k.length() < 1 || k.length() > 3) {
@@ -148,7 +160,7 @@ int64_t shape_full(int64_t base, bool has_zv, int64_t seed, int64_t count) {
 }
 } // namespace
 
-int64_t ChunkBuildNative::shape_base(Object *rec) const {
+int64_t ChunkBuildNative::shape_base(Object *rec, bool ore) const {
 	if (rec == nullptr) {
 		return -1;
 	}
@@ -160,10 +172,10 @@ int64_t ChunkBuildNative::shape_base(Object *rec) const {
 	}
 	bool has_zv;
 	int64_t seed;
-	return shape_base_of(pid_v, dir_v, ex_v, has_zv, seed);
+	return shape_base_of(pid_v, dir_v, ex_v, has_zv, seed, ore);
 }
 
-int64_t ChunkBuildNative::shape_key(Object *rec, int64_t count) const {
+int64_t ChunkBuildNative::shape_key(Object *rec, int64_t count, bool ore) const {
 	if (rec == nullptr) {
 		return -1;
 	}
@@ -175,7 +187,7 @@ int64_t ChunkBuildNative::shape_key(Object *rec, int64_t count) const {
 	}
 	bool has_zv;
 	int64_t seed;
-	const int64_t base = shape_base_of(pid_v, dir_v, ex_v, has_zv, seed);
+	const int64_t base = shape_base_of(pid_v, dir_v, ex_v, has_zv, seed, ore);
 	return shape_full(base, has_zv, seed, count);
 }
 
@@ -232,7 +244,184 @@ Transform3D tree_transform(const Vector2i &fixed, const Vector2 &pos, const Vari
 	const real_t sz = (real_t)size;
 	return Transform3D(turn * Basis::from_scale(Vector3(sz, sz, sz)), at);
 }
+
+// The turn Basis(UP, yaw) for a hash's low 16 bits: the table's four values, else made here.
+Basis yaw_turn(int64_t h, const PackedFloat32Array &yaws) {
+	if (yaws.size() == 65536 * 4) {
+		const float *y = yaws.ptr() + (h & 0xffff) * 4;
+		return Basis(y[0], 0, y[1], 0, 1, 0, y[2], 0, y[3]);
+	}
+	return Basis(Vector3(0, 1, 0), (real_t)(double(h & 0xffff) / 65536.0 * Math_TAU));
+}
+
+// --native-walk-ext: chunk_view.gd _model_transform for an ore tile (resource): its own turn and size from the
+// `fixed` hash, taller the richer (`a`, the amount); false when `a` is not a number (GDScript reads it).
+bool ore_transform(const Vector2i &fixed, const Vector2 &pos, const Dictionary &extra, const PackedFloat32Array &yaws, Transform3D &out) {
+	static const Variant k_a("a");
+	double amount = 1000.0;
+	if (extra.has(k_a)) {
+		const Variant a = extra[k_a];
+		if (a.get_type() == Variant::INT) {
+			amount = (double)(int64_t)a;
+		} else if (a.get_type() == Variant::FLOAT) {
+			amount = a;
+		} else {
+			return false;
+		}
+	}
+	const Vector3 at(pos.x, 0.0, pos.y);
+	const int64_t h = (int64_t)Variant(fixed).hash();
+	const double size = 0.9 + 0.2 * double((h >> 16) & 0xff) / 255.0;
+	double height = size;
+	const double am = amount > 1.0 ? amount : 1.0;
+	double q = std::log(am) / std::log(10000.0);
+	q = q < 0.0 ? 0.0 : (q > 1.0 ? 1.0 : q);
+	height *= 0.6 + 0.6 * q;
+	out = Transform3D(yaw_turn(h, yaws) * Basis::from_scale(Vector3((real_t)size, (real_t)height, (real_t)size)), at);
+	return true;
+}
+
+// --native-walk-ext: ModelLibrary.ore_rock_places for a staged ore tile, each rock into `scattered` (rock mesh ->
+// per rank, Array of [Transform3D, rec]) as chunk_view.gd _scatter_ore does. `tab` = [rocks, stage counts,
+// rocks a stage, sizes a stage, spread]. False (nothing written) when the record's `a` isn't a number or the table is odd.
+bool ore_scatter(Object *rec, const Dictionary &extra, const Array &tab, const PackedFloat32Array &yaws, Dictionary &scattered) {
+	static const StringName s_pos("pos"), s_fixed("fixed");
+	static const Variant k_a("a");
+	if (tab.size() < 5 || yaws.size() != 65536 * 4) {
+		return false;
+	}
+	const Variant rocks_v = tab[0], counts_v = tab[1], nr_v = tab[2], sz_v = tab[3], spread_v = tab[4];
+	if (rocks_v.get_type() != Variant::ARRAY || counts_v.get_type() != Variant::ARRAY || nr_v.get_type() != Variant::ARRAY
+			|| sz_v.get_type() != Variant::ARRAY || spread_v.get_type() != Variant::FLOAT) {
+		return false;
+	}
+	const Array rocks = rocks_v, counts = counts_v, nrocks = nr_v, sizes = sz_v;
+	const double spread = spread_v;
+	const Variant pos_v = rec->get(s_pos);
+	const Variant fixed_v = rec->get(s_fixed);
+	if (pos_v.get_type() != Variant::VECTOR2 || fixed_v.get_type() != Variant::VECTOR2I || rocks.is_empty()) {
+		return false;
+	}
+	int64_t amount = 1000;
+	if (extra.has(k_a) && !shape_int(extra[k_a], amount)) {
+		return false;
+	}
+	const int n = (int)counts.size();
+	if (n < 2 || nrocks.size() < n || sizes.size() < n) {
+		return false;
+	}
+	int stage = 0;
+	for (int i = 0; i < n - 1; i++) {
+		if (amount >= (int64_t)counts[i]) {
+			stage = n - 1 - i;
+			break;
+		}
+	}
+	const int64_t count = nrocks[stage];
+	const double grow = sizes[stage];
+	const Vector2 pos = pos_v;
+	const Vector2i fixed = fixed_v;
+	const Vector3 at(pos.x, 0.0, pos.y);
+	for (int64_t k = 0; k < count; k++) {
+		Array ka;
+		ka.push_back(fixed);
+		ka.push_back(k);
+		const int64_t h = (int64_t)Variant(ka).hash();
+		const int64_t variant = (h & 0xff) % (int64_t)rocks.size();
+		const double dx = (double((h >> 8) & 0x3ff) / 1023.0 * 2.0 - 1.0) * spread;
+		const double dz = (double((h >> 18) & 0x3ff) / 1023.0 * 2.0 - 1.0) * spread;
+		Array ka2;
+		ka2.push_back(fixed);
+		ka2.push_back(k);
+		ka2.push_back((int64_t)1);
+		const int64_t h2 = (int64_t)Variant(ka2).hash();
+		const double size = (0.8 + 0.4 * double((h2 >> 16) & 0xff) / 255.0) * grow;
+		const real_t sz = (real_t)size;
+		const Transform3D xf(yaw_turn(h2, yaws) * Basis::from_scale(Vector3(sz, sz, sz)), at + Vector3((real_t)dx, 0.0, (real_t)dz));
+		const Variant rock = rocks[(int)variant];
+		if (!scattered.has(rock)) {
+			scattered[rock] = Array();
+		}
+		Array ranks = scattered[rock];
+		while ((int64_t)ranks.size() <= k) {
+			ranks.push_back(Array());
+		}
+		Array at_rank = ranks[(int)k];
+		Array entry;
+		entry.push_back(xf);
+		entry.push_back(Variant(rec));
+		at_rank.push_back(entry);
+	}
+	return true;
+}
 } // namespace
+
+int64_t ChunkBuildNative::walk_ext() const {
+	return 1;
+}
+
+Vector3 ChunkBuildNative::stack_tip(const Array &p_surfaces) const {
+	double max_y = -std::numeric_limits<double>::infinity();
+	bool any = false;
+	for (int64_t s = 0; s < p_surfaces.size(); ++s) {
+		if (p_surfaces[s].get_type() != Variant::PACKED_VECTOR3_ARRAY) {
+			continue;
+		}
+		PackedVector3Array verts = p_surfaces[s];
+		const int64_t n = verts.size();
+		if (n <= 0) {
+			continue;
+		}
+		any = true;
+		const Vector3 *ptr = verts.ptr();
+		for (int64_t i = 0; i < n; ++i) {
+			const double y = (double)ptr[i].y;
+			if (y > max_y) {
+				max_y = y;
+			}
+		}
+	}
+	if (!any || max_y <= -1e8) {
+		return Vector3(0.0f, -1.0f, 0.0f);
+	}
+	const double thresh = max_y - 0.14;
+	double sum_x = 0.0;
+	double sum_z = 0.0;
+	int64_t count = 0;
+	float seed_x = 0.0f;
+	float seed_z = 0.0f;
+	bool has_seed = false;
+	for (int64_t s = 0; s < p_surfaces.size(); ++s) {
+		if (p_surfaces[s].get_type() != Variant::PACKED_VECTOR3_ARRAY) {
+			continue;
+		}
+		PackedVector3Array verts = p_surfaces[s];
+		const int64_t n = verts.size();
+		const Vector3 *ptr = verts.ptr();
+		for (int64_t i = 0; i < n; ++i) {
+			const Vector3 &v = ptr[i];
+			if ((double)v.y < thresh) {
+				continue;
+			}
+			if (!has_seed) {
+				seed_x = v.x;
+				seed_z = v.z;
+				has_seed = true;
+			}
+			const double dx = (double)v.x - (double)seed_x;
+			const double dz = (double)v.z - (double)seed_z;
+			if (std::sqrt(dx * dx + dz * dz) <= 0.65) {
+				sum_x += (double)v.x;
+				sum_z += (double)v.z;
+				count++;
+			}
+		}
+	}
+	if (count > 0) {
+		return Vector3((real_t)(sum_x / (double)count), (real_t)max_y, (real_t)(sum_z / (double)count));
+	}
+	return Vector3(0.0f, (real_t)max_y, 0.0f);
+}
 
 Transform3D ChunkBuildNative::tree_xform(const Vector2i &fixed, const Vector2 &pos, const Variant &looks, const PackedFloat32Array &yaws) const {
 	return tree_transform(fixed, pos, looks, yaws);
@@ -312,6 +501,7 @@ static const int64_t ROW_SLOW = 2; // cliffs, remnants, staged ores: GDScript
 static const int64_t ROW_SWITCHABLE = 4; // Anim.SWITCHABLE_TYPES
 static const int64_t ROW_PIPE_GROUND = 8; // pipe-to-ground (an open end has covers drawn)
 static const int64_t ROW_DRILL = 16; // mining-drill (wet drills have their own pieces)
+static const int64_t ROW_ORE = 32; // --native-walk-ext: a staged ore drawn as scattered rocks (set with ROW_SLOW, so older walks leave it)
 static const int64_t SWITCHED_OFF = 5; // Anim.SWITCHED_OFF
 
 namespace {
@@ -319,7 +509,16 @@ struct ProtoRow {
 	int64_t flags = ROW_SLOW;
 	Variant type;
 	bool tree = false; // --tree-shape: its type is "tree"
+	bool train_stop = false;
+	bool turret_painted = false;
+	int kind = 0; // --native-walk-ext: 1 a tree, 2 a rock ("simple-entity"), 3 an ore tile ("resource"), else 0
+	Array ore; // ROW_ORE: [rocks, stage counts, rocks a stage, sizes a stage, spread] (chunk_view.gd _ore_table)
 };
+
+inline bool is_painted_turret_type(const String &ty) {
+	return ty == String("ammo-turret") || ty == String("electric-turret")
+			|| ty == String("fluid-turret") || ty == String("artillery-turret");
+}
 // A model's lists on one side, held for the call (the Dictionaries asked once, not per record).
 struct MeshSlot {
 	Array xs;
@@ -350,22 +549,29 @@ Array shape_ring(const Array &g0, const Vector2 &pos) {
 }
 
 // --walk-shape (collect_rows): the record's row from its shape's template, the record cache filled as
-// chunk_view.gd _walk_rec fills it; false (nothing written) when it has none or _walk_rec must see it
-// (cargo, a wet drill, covers, belt ends, an open underground pipe, its model not known warm).
+// chunk_view.gd _walk_rec fills it; false (nothing written) when it has none or _walk_rec must see it.
 bool shape_row(Object *rec, int64_t pid, int64_t flags, const Dictionary &extra, bool bare, int64_t generation,
-		const Dictionary &seen, const Dictionary &shapes, const Dictionary &counts, Array &crow) {
+		const Dictionary &seen, const Dictionary &shapes, const Dictionary &counts, Array &crow,
+		bool extras_ok = false, bool allow_col = false) {
 	static const StringName s_covers("covers"), s_belt_ends("belt_ends"), s_dir("dir"), s_pos("pos"), s_cache_gen("cache_gen"),
 			s_cache_mesh("cache_mesh"), s_cache_parts("cache_parts"), s_cache_xform("cache_xform"), s_cache_is_belt("cache_is_belt"),
 			s_cache_belt_kind("cache_belt_kind"), s_cache_rings("cache_rings"), s_cache_row("cache_row");
-	static const Variant k_cb("cb"), k_fa("fa"), k_pc("pc");
+	static const Variant k_cb("cb"), k_fa("fa"), k_pc("pc"), k_col("col");
 	if (shapes.is_empty()) {
 		return false;
 	}
-	if (!bare && (extra.has(k_cb) || ((flags & ROW_DRILL) && extra.has(k_fa)))) {
+	const bool has_cb_fa = !bare && (extra.has(k_cb) || ((flags & ROW_DRILL) && extra.has(k_fa)));
+	if (has_cb_fa && !extras_ok) {
 		return false;
 	}
+	// --native-walk-ext (extras_ok): a record with covers, belt ends, cb, fa, col, or an open underground-pipe end still
+	// gets its own model's row (extra pieces added by _walk_extras), without writing record cache.
+	bool has_extras = has_cb_fa || (allow_col && !bare && extra.has(k_col));
 	if ((int64_t)rec->get(s_covers) != 0 || (int64_t)rec->get(s_belt_ends) != 0) {
-		return false;
+		if (!extras_ok) {
+			return false;
+		}
+		has_extras = true;
 	}
 	const Variant dir_v = rec->get(s_dir);
 	if (dir_v.get_type() != Variant::INT) {
@@ -375,12 +581,15 @@ bool shape_row(Object *rec, int64_t pid, int64_t flags, const Dictionary &extra,
 	if (flags & ROW_PIPE_GROUND) {
 		const int64_t pc = extra.get(k_pc, 0);
 		if ((pc & (int64_t(1) << ((dir >> 2) & 3))) == 0) {
-			return false;
+			if (!extras_ok) {
+				return false;
+			}
+			has_extras = true;
 		}
 	}
 	bool has_zv;
 	int64_t seed;
-	const int64_t base = shape_base_of(pid, dir, extra, has_zv, seed);
+	const int64_t base = shape_base_of(pid, dir, extra, has_zv, seed, false, extras_ok, allow_col);
 	if (base < 0) {
 		return false;
 	}
@@ -431,6 +640,9 @@ bool shape_row(Object *rec, int64_t pid, int64_t flags, const Dictionary &extra,
 	crow[3] = t[3];
 	crow[4] = t[4];
 	crow[5] = rings;
+	if (has_extras) {
+		return true;
+	}
 	rec->set(s_cache_gen, generation);
 	rec->set(s_cache_mesh, mesh_v);
 	rec->set(s_cache_parts, t[1]);
@@ -442,10 +654,142 @@ bool shape_row(Object *rec, int64_t pid, int64_t flags, const Dictionary &extra,
 	return true;
 }
 
+// ContactShade constants mirrored for C++ --tree-shape contact ring emission (contact_shade.gd).
+static constexpr double CS_MIN_FOOT = 0.12;
+static constexpr double CS_MASK_MARGIN = 0.3;
+static constexpr double CS_TRUNK_MIN_RADIUS = 0.14;
+static constexpr double CS_TRUNK_WORLD_MAX_RADIUS = 0.48;
+
+static Rect2 cs_placed_rect(const Rect2 &r, const Transform3D &xf) {
+	const Vector2 cs[4] = {
+		r.position,
+		Vector2(r.position.x + r.size.x, r.position.y),
+		Vector2(r.position.x, r.position.y + r.size.y),
+		r.position + r.size
+	};
+	real_t lox = std::numeric_limits<real_t>::infinity();
+	real_t loz = std::numeric_limits<real_t>::infinity();
+	real_t hix = -std::numeric_limits<real_t>::infinity();
+	real_t hiz = -std::numeric_limits<real_t>::infinity();
+	for (int i = 0; i < 4; i++) {
+		const Vector3 w = xf.xform(Vector3(cs[i].x, 0.0f, cs[i].y));
+		if (w.x < lox) lox = w.x;
+		if (w.z < loz) loz = w.z;
+		if (w.x > hix) hix = w.x;
+		if (w.z > hiz) hiz = w.z;
+	}
+	return Rect2(lox, loz, hix - lox, hiz - loz);
+}
+
+static void cs_add_box_ring(Array &out, Rect2 r, double corner, double rim, double patch, bool joins) {
+	const real_t gx = (real_t)std::max(0.0, (CS_MIN_FOOT - (double)r.size.x) * 0.5);
+	const real_t gz = (real_t)std::max(0.0, (CS_MIN_FOOT - (double)r.size.y) * 0.5);
+	r = r.grow_individual(gx, gz, gx, gz);
+	const Vector2 c = r.get_center();
+	const double hx = (double)r.size.x * 0.5;
+	const double hz = (double)r.size.y * 0.5;
+	Array entry;
+	entry.resize(8);
+	entry[0] = (double)c.x;
+	entry[1] = (double)c.y;
+	entry[2] = hx;
+	entry[3] = hz;
+	entry[4] = rim;
+	entry[5] = patch;
+	entry[6] = std::min(corner, std::min(hx, hz));
+	entry[7] = joins;
+	out.append(entry);
+}
+
+// Emits ContactShade rings from a ContactShade.tree_template() entry at `xf` (exact parity with ContactShade.collect).
+static void tree_contact_rings(const Array &tpl, const Transform3D &xf, Array &out) {
+	if (tpl.is_empty() || tpl[0].get_type() != Variant::INT) {
+		return;
+	}
+	const int mode = (int)(int64_t)tpl[0];
+	if (mode == 1 && tpl.size() >= 6) {
+		const real_t mcx = (real_t)(double)tpl[1];
+		const real_t mcz = (real_t)(double)tpl[2];
+		const double mr = (double)tpl[3];
+		const double rim = (double)tpl[4];
+		const double patch = (double)tpl[5];
+		const Vector3 wc = xf.xform(Vector3(mcx, 0.0f, mcz));
+		const Vector3 bx = xf.basis.get_column(0);
+		const Vector3 bz = xf.basis.get_column(2);
+		const double sx = std::hypot((double)bx.x, (double)bx.z);
+		const double sz = std::hypot((double)bz.x, (double)bz.z);
+		double sc = 0.5 * (sx + sz);
+		if (sc <= 1e-4) {
+			sc = 1.0;
+		}
+		double wr = mr * sc;
+		if (wr < CS_TRUNK_MIN_RADIUS) wr = CS_TRUNK_MIN_RADIUS;
+		if (wr > CS_TRUNK_WORLD_MAX_RADIUS) wr = CS_TRUNK_WORLD_MAX_RADIUS;
+		Array entry;
+		entry.resize(8);
+		entry[0] = (double)wc.x;
+		entry[1] = (double)wc.z;
+		entry[2] = wr;
+		entry[3] = wr;
+		entry[4] = rim;
+		entry[5] = patch;
+		entry[6] = wr;
+		entry[7] = false;
+		out.append(entry);
+	} else if (mode == 2 && tpl.size() >= 6 && tpl[1].get_type() == Variant::RECT2) {
+		const Rect2 region = tpl[1];
+		const int64_t slot = tpl[2];
+		const double rim = (double)tpl[3];
+		const double patch = (double)tpl[4];
+		const bool joins = (bool)tpl[5];
+		const Vector3 bx = xf.basis.get_column(0);
+		const Vector3 bz = xf.basis.get_column(2);
+		Basis flat_b;
+		flat_b.set_columns(Vector3(bx.x, 0.0f, bx.z), Vector3(0.0f, 1.0f, 0.0f), Vector3(bz.x, 0.0f, bz.z));
+		const Transform3D flat(flat_b, Vector3(xf.origin.x, 0.0f, xf.origin.z));
+		const Vector2 c = region.get_center();
+		const Transform3D quad = flat * Transform3D(Basis::from_scale(Vector3(region.size.x * 0.5f, 1.0f, region.size.y * 0.5f)), Vector3(c.x, 0.0f, c.y));
+		const Rect2 inner = cs_placed_rect(region.grow((real_t)-CS_MASK_MARGIN), flat);
+		const Vector2 ic = inner.get_center();
+		Array entry;
+		entry.resize(11);
+		entry[0] = (double)ic.x;
+		entry[1] = (double)ic.y;
+		entry[2] = (double)inner.size.x * 0.5;
+		entry[3] = (double)inner.size.y * 0.5;
+		entry[4] = rim;
+		entry[5] = patch;
+		entry[6] = 0.0;
+		entry[7] = false;
+		entry[8] = quad;
+		entry[9] = slot;
+		entry[10] = joins;
+		out.append(entry);
+	} else if (mode == 3 && tpl.size() >= 2 && tpl[1].get_type() == Variant::ARRAY) {
+		const Array feet = tpl[1];
+		for (int i = 0; i < (int)feet.size(); i++) {
+			if (feet[i].get_type() != Variant::ARRAY) {
+				continue;
+			}
+			const Array f = feet[i];
+			if (f.size() < 5 || f[0].get_type() != Variant::RECT2) {
+				continue;
+			}
+			const Rect2 r = f[0];
+			cs_add_box_ring(out, cs_placed_rect(r, xf), (double)f[1], (double)f[2], (double)f[3], (bool)f[4]);
+		}
+	} else if (mode == 4 && tpl.size() >= 6 && tpl[1].get_type() == Variant::VECTOR2 && tpl[2].get_type() == Variant::VECTOR2) {
+		const Vector2 bmin = tpl[1];
+		const Vector2 bmax = tpl[2];
+		const Vector2 at(xf.origin.x, xf.origin.z);
+		cs_add_box_ring(out, Rect2(at + bmin, bmax - bmin), 0.08, (double)tpl[3], (double)tpl[4], (bool)tpl[5]);
+	}
+}
+
 // --tree-shape (collect_rows): a tree's row from its shape's tree template ([mesh, parts, NatureLooks' shapes or
-// null]), its own transform made as _model_transform's, no rings, the record cache filled as _walk_rec fills it;
+// null, ore flag, optional contact template]), its own transform made as _model_transform's, the record cache filled as _walk_rec fills it;
 // false (nothing written) when it has none or _walk_rec must see it.
-bool tree_row(Object *rec, int64_t pid, const Dictionary &extra, int64_t generation, const Dictionary &seen,
+bool tree_row(Object *rec, int64_t pid, int kind, const Dictionary &extra, int64_t generation, const Dictionary &seen,
 		const Dictionary &trees, const Dictionary &counts, const PackedFloat32Array &yaws, Array &crow) {
 	static const StringName s_covers("covers"), s_belt_ends("belt_ends"), s_dir("dir"), s_pos("pos"), s_fixed("fixed"),
 			s_cache_gen("cache_gen"), s_cache_mesh("cache_mesh"), s_cache_parts("cache_parts"), s_cache_xform("cache_xform"),
@@ -463,7 +807,7 @@ bool tree_row(Object *rec, int64_t pid, const Dictionary &extra, int64_t generat
 	}
 	bool has_zv;
 	int64_t seed;
-	const int64_t base = shape_base_of(pid, (int64_t)dir_v, extra, has_zv, seed);
+	const int64_t base = shape_base_of(pid, (int64_t)dir_v, extra, has_zv, seed, kind == 3);
 	if (base < 0) {
 		return false;
 	}
@@ -496,9 +840,23 @@ bool tree_row(Object *rec, int64_t pid, const Dictionary &extra, int64_t generat
 	if (pos_v.get_type() != Variant::VECTOR2 || fixed_v.get_type() != Variant::VECTOR2I) {
 		return false;
 	}
-	const Transform3D xf = tree_transform(fixed_v, pos_v, t[2], yaws);
+	Transform3D xf;
+	if (kind == 3) {
+		// an ore tile's template ([mesh, parts, null, 1]): its own turn, size and height from the amount
+		if (t.size() < 4 || t[3].get_type() != Variant::INT || (int64_t)t[3] != 1 || !ore_transform(fixed_v, pos_v, extra, yaws, xf)) {
+			return false;
+		}
+	} else {
+		if (t.size() >= 4 && t[3].get_type() == Variant::INT && (int64_t)t[3] == 1) {
+			return false;
+		}
+		xf = tree_transform(fixed_v, pos_v, t[2], yaws);
+	}
 	static const String no_kind("");
 	Array rings;
+	if (kind != 3 && t.size() >= 5 && t[4].get_type() == Variant::ARRAY) {
+		tree_contact_rings(t[4], xf, rings);
+	}
 	crow.resize(6);
 	crow[0] = mesh_v;
 	crow[1] = t[1];
@@ -529,7 +887,7 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 	}
 	static const StringName s_cache_gen("cache_gen"), s_cache_row("cache_row"), s_proto_id("proto_id"), s_extra("extra"), s_covers("covers"),
 			s_belt_ends("belt_ends"), s_dir("dir"), s_unit("unit"), s_key("key"), s_pos("pos");
-	static const Variant k_gh("gh"), k_tg("tg"), k_hid("hid"), k_cb("cb"), k_fa("fa"), k_pc("pc"), k_r("r"), k_g("g");
+	static const Variant k_gh("gh"), k_tg("tg"), k_hid("hid"), k_cb("cb"), k_fa("fa"), k_pc("pc"), k_r("r"), k_g("g"), k_col("col");
 	const int64_t generation = ctx[0];
 	const Dictionary working = ctx[1];
 	const Dictionary seen = ctx[2];
@@ -545,9 +903,21 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 			&& ctx[10].get_type() == Variant::PACKED_FLOAT32_ARRAY && PackedFloat32Array(ctx[10]).size() == 65536 * 4;
 	const Dictionary tree_shapes = trees_on ? Dictionary(ctx[9]) : Dictionary();
 	const PackedFloat32Array yaws = trees_on ? PackedFloat32Array(ctx[10]) : PackedFloat32Array();
+	// --native-walk-ext: ctx[11] the ore rocks' `scattered` Dictionary, ctx[12] the records' pieces to add (an Array
+	// of [rec, xform, side] for _walk_extras: covers, belt ends, cb, fa, an open underground pipe end); the yaw table ctx[10].
+	const bool ext_on = ctx.size() >= 13 && ctx[10].get_type() == Variant::PACKED_FLOAT32_ARRAY && PackedFloat32Array(ctx[10]).size() == 65536 * 4
+			&& ctx[11].get_type() == Variant::DICTIONARY && ctx[12].get_type() == Variant::ARRAY;
+	const PackedFloat32Array ext_yaws = ext_on ? PackedFloat32Array(ctx[10]) : PackedFloat32Array();
+	Dictionary ext_scattered = ext_on ? Dictionary(ctx[11]) : Dictionary();
+	Array ext_extras = ext_on ? Array(ctx[12]) : Array();
+	const bool use_cache = ctx.size() >= 14 ? bool(ctx[13]) : true;
+	const bool whole = ctx.size() >= 15 ? bool(ctx[14]) : true;
+	const bool filter_merged = ctx.size() >= 16 ? bool(ctx[15]) : false;
+	const bool turret_color = ctx.size() >= 17 ? bool(ctx[16]) : true;
 	int64_t shape_hits = 0;
 	Array sides[2] = { keep, merge };
-	Dictionary by_model[2], recs_by_model[2], parts_by_model[2], switchable[2], belt_kinds[2];
+	Dictionary by_model[2], recs_by_model[2], parts_by_model[2], switchable[2], belt_kinds[2], painted[2];
+	bool has_painted[2] = { false, false };
 	Array rings[2];
 	Vector2 lo[2], hi[2];
 	for (int s = 0; s < 2; s++) {
@@ -559,6 +929,10 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 		rings[s] = sides[s][5];
 		lo[s] = sides[s][6];
 		hi[s] = sides[s][7];
+		if (sides[s].size() >= 9 && sides[s][8].get_type() == Variant::DICTIONARY) {
+			painted[s] = sides[s][8];
+			has_painted[s] = true;
+		}
 	}
 	Dictionary w_off = far[0];
 	Dictionary far_xf = far[1];
@@ -596,6 +970,15 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 				r.flags = a[0];
 				r.type = a[1];
 				r.tree = r.type.get_type() == Variant::STRING && (String)r.type == String("tree");
+				r.train_stop = r.type.get_type() == Variant::STRING && (String)r.type == String("train-stop");
+				if (r.type.get_type() == Variant::STRING) {
+					const String ty = r.type;
+					r.turret_painted = is_painted_turret_type(ty);
+					r.kind = r.tree ? 1 : (ty == String("simple-entity") ? 2 : (ty == String("resource") ? 3 : 0));
+				}
+				if ((r.flags & ROW_ORE) && a.size() >= 3 && a[2].get_type() == Variant::ARRAY) {
+					r.ore = a[2];
+				}
 			}
 			protos.insert(pid, r);
 			row = protos.getptr(pid);
@@ -609,7 +992,23 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 		if (!bare && (extra.has(k_gh) || extra.has(k_tg) || extra.has(k_hid))) {
 			continue; // ghosts (ghosts.gd), a belt the build of an underground pair mines
 		}
+		if ((flags & ROW_ORE) && ext_on) {
+			// --native-walk-ext: a staged ore tile drawn as scattered rocks (every rock's model known warm)
+			if (ore_scatter(rec, extra, row->ore, ext_yaws, ext_scattered)) {
+				if (whole) {
+					far_slow.push_back(Variant(rec)); // (whole: ModelLibrary's far gather reads such a tile's record)
+				}
+				shape_hits++;
+			} else {
+				slow.push_back(i);
+			}
+			continue;
+		}
 		if (flags & ROW_SLOW) {
+			slow.push_back(i);
+			continue;
+		}
+		if (!use_cache) {
 			slow.push_back(i);
 			continue;
 		}
@@ -623,16 +1022,17 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 				have_row = crow.size() >= 6;
 			}
 		}
+		const bool allow_col = ext_on && (row->train_stop || (turret_color && row->turret_painted));
 		if (!have_row && shapes_on && gen_v.get_type() == Variant::INT) {
 			// --walk-shape: a record not in the record cache whose shape a build resolved already (this
 			// generation): its row made from the shape's template, the record cache filled as _walk_rec does.
-			have_row = shape_row(rec, pid, flags, extra, bare, generation, seen, shapes, shape_counts, crow);
+			have_row = shape_row(rec, pid, flags, extra, bare, generation, seen, shapes, shape_counts, crow, ext_on, allow_col);
 			if (have_row) {
 				shape_hits++;
 			}
 		}
-		if (!have_row && trees_on && row->tree && gen_v.get_type() == Variant::INT) {
-			have_row = tree_row(rec, pid, extra, generation, seen, tree_shapes, shape_counts, yaws, crow);
+		if (!have_row && trees_on && (row->tree || (ext_on && row->kind >= 2)) && gen_v.get_type() == Variant::INT) {
+			have_row = tree_row(rec, pid, row->kind, extra, generation, seen, tree_shapes, shape_counts, yaws, crow);
 			if (have_row) {
 				shape_hits++;
 			}
@@ -644,18 +1044,28 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 		}
 		const Variant mesh_v = crow[0];
 		Object *mesh = mesh_v;
-		if (mesh == nullptr || (!bare && (extra.has(k_cb) || ((flags & ROW_DRILL) && extra.has(k_fa))))
-				|| (int64_t)rec->get(s_covers) != 0 || (int64_t)rec->get(s_belt_ends) != 0) {
+		const bool has_cb = !bare && extra.has(k_cb);
+		const bool has_fa = !bare && (flags & ROW_DRILL) && extra.has(k_fa);
+		if (mesh == nullptr || ((has_cb || has_fa) && !ext_on)) {
 			slow.push_back(i);
 			continue;
 		}
+		const Variant col_v = (allow_col && !bare && extra.has(k_col)) ? extra[k_col] : Variant();
+		const bool has_col = (col_v.get_type() == Variant::ARRAY && Array(col_v).size() >= 3);
+		// Pieces on the record (covers, belt ends, an open underground pipe end, cargo bays, wet drills): its own row as any,
+		// the pieces added by _walk_extras (--native-walk-ext), else the whole record left to _walk_rec.
+		const bool with_ends = (int64_t)rec->get(s_belt_ends) != 0;
+		bool extras = with_ends || (int64_t)rec->get(s_covers) != 0 || has_cb || has_fa;
 		if (flags & ROW_PIPE_GROUND) {
 			const int64_t dir = rec->get(s_dir);
 			const int64_t pc = extra.get(k_pc, 0);
 			if ((pc & (int64_t(1) << ((dir >> 2) & 3))) == 0) {
-				slow.push_back(i);
-				continue;
+				extras = true;
 			}
+		}
+		if (extras && !ext_on) {
+			slow.push_back(i);
+			continue;
 		}
 		const Variant rings_v = crow[5];
 		if (rings_v.get_type() != Variant::ARRAY || !seen.has(mesh_v)) {
@@ -671,8 +1081,79 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 			merges = merges_of.call(row->type, mesh_v);
 			merges_memo.insert(mkey, merges);
 		}
-		const int s = merges ? 1 : 0;
+		if (!whole && filter_merged && merges) {
+			continue;
+		}
+		const int s = (whole && merges) ? 1 : 0;
 		const Variant parts_v = crow[1];
+		const Variant xform_v = crow[2];
+		if (has_col) {
+			if (!has_painted[s]) {
+				slow.push_back(i);
+				continue;
+			}
+			const Array col = col_v;
+			const Color paint_col(
+					float(int64_t(col[0])) / 255.0f,
+					float(int64_t(col[1])) / 255.0f,
+					float(int64_t(col[2])) / 255.0f,
+					1.0f);
+			Array paint_key;
+			paint_key.resize(2);
+			paint_key[0] = mesh_v;
+			paint_key[1] = paint_col;
+			Array pent;
+			if (!painted[s].has(paint_key)) {
+				pent.resize(3);
+				pent[0] = Array();
+				pent[1] = Array();
+				pent[2] = parts_v;
+				painted[s][paint_key] = pent;
+			} else {
+				pent = painted[s][paint_key];
+			}
+			Array pxs = pent[0];
+			Array prs = pent[1];
+			pxs.push_back(xform_v);
+			Array pair;
+			pair.resize(2);
+			pair[0] = Variant(rec);
+			pair[1] = row->type;
+			prs.push_back(pair);
+			if (whole && s == 1) {
+				MeshSlot *slot = slots[s].getptr(mesh->get_instance_id());
+				if (slot == nullptr) {
+					MeshSlot m;
+					if (by_model[s].has(mesh_v)) {
+						m.xs = by_model[s][mesh_v];
+						m.rs = recs_by_model[s][mesh_v];
+					}
+					slots[s].insert(mesh->get_instance_id(), m);
+					slot = slots[s].getptr(mesh->get_instance_id());
+				}
+				if (!slot->far_known) {
+					slot->far_known = true;
+					const Variant t = far_type.get(mesh_v, Variant());
+					if (t.get_type() == Variant::NIL) {
+						far_type[mesh_v] = row->type;
+						far_xf[mesh_v] = slot->far_x;
+						far_parts[mesh_v] = parts_v;
+						slot->far_type = row->type;
+						slot->far_parts = parts_v;
+					} else {
+						slot->far_type = t;
+						slot->far_parts = far_parts[mesh_v];
+						slot->far_x = far_xf[mesh_v];
+					}
+				}
+				if (slot->far_type == row->type && slot->far_parts == parts_v) {
+					slot->far_x.push_back(xform_v);
+				} else {
+					far_slow.push_back(Variant(rec));
+				}
+			}
+			continue;
+		}
 		MeshSlot *slot = slots[s].getptr(mesh->get_instance_id());
 		if (slot == nullptr) {
 			MeshSlot m;
@@ -687,7 +1168,6 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 			slots[s].insert(mesh->get_instance_id(), m);
 			slot = slots[s].getptr(mesh->get_instance_id());
 		}
-		const Variant xform_v = crow[2];
 		slot->xs.push_back(xform_v);
 		Array pair;
 		pair.resize(2);
@@ -700,7 +1180,9 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 			if (bare || (!extra.has(k_r) && !extra.has(k_g))) {
 				const Variant unit = rec->get(s_unit);
 				const bool off = (int64_t)working.get(unit, 0) == SWITCHED_OFF;
-				w_off[unit] = off;
+				if (whole) {
+					w_off[unit] = off;
+				}
 				if (off) {
 					switchable[s][key] = true;
 				}
@@ -714,7 +1196,9 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 			lo[s] = lo[s].min(pos);
 			hi[s] = hi[s].max(pos);
 		}
-		if (s == 1) { // DrawLists.far_note: the far gather reads only what merges
+		if (whole && s == 1 && (with_ends || has_cb)) {
+			far_slow.push_back(Variant(rec)); // (cargo pieces and belt ends: far_chunks.gd _gather)
+		} else if (whole && s == 1) { // DrawLists.far_note: the far gather reads only what merges
 			if (!slot->far_known) {
 				slot->far_known = true;
 				const Variant t = far_type.get(mesh_v, Variant());
@@ -735,6 +1219,13 @@ PackedInt32Array ChunkBuildNative::collect_rows(const Array &recs, int from, int
 			} else {
 				far_slow.push_back(Variant(rec));
 			}
+		}
+		if (extras) {
+			Array e;
+			e.push_back(Variant(rec));
+			e.push_back(xform_v);
+			e.push_back((int64_t)s);
+			ext_extras.push_back(e);
 		}
 	}
 	for (int s = 0; s < 2; s++) {
@@ -819,7 +1310,7 @@ int ChunkWalkNative::snapshot(const Array &recs, const Array &ctx, int from, int
 	}
 	static const StringName s_cache_gen("cache_gen"), s_cache_row("cache_row"), s_proto_id("proto_id"), s_extra("extra"), s_covers("covers"),
 			s_belt_ends("belt_ends"), s_dir("dir"), s_pos("pos");
-	static const Variant k_gh("gh"), k_tg("tg"), k_hid("hid"), k_cb("cb"), k_fa("fa"), k_pc("pc");
+	static const Variant k_gh("gh"), k_tg("tg"), k_hid("hid"), k_cb("cb"), k_fa("fa"), k_pc("pc"), k_col("col");
 	const int64_t generation = ctx[0];
 	_generation = generation;
 	Dictionary proto_memo = ctx[3];
@@ -856,6 +1347,8 @@ int ChunkWalkNative::snapshot(const Array &recs, const Array &ctx, int from, int
 				r.flags = a[0];
 				r.type = a[1];
 				r.tree = r.type.get_type() == Variant::STRING && (String)r.type == String("tree");
+				r.train_stop = r.type.get_type() == Variant::STRING && (String)r.type == String("train-stop");
+				r.turret_painted = r.type.get_type() == Variant::STRING && is_painted_turret_type((String)r.type);
 			}
 			protos.insert(pid, r);
 			row = protos.getptr(pid);
@@ -868,6 +1361,10 @@ int ChunkWalkNative::snapshot(const Array &recs, const Array &ctx, int from, int
 		const bool bare = extra.is_empty();
 		if (!bare && (extra.has(k_gh) || extra.has(k_tg) || extra.has(k_hid))) {
 			continue; // ghosts (ghosts.gd), a belt the build of an underground pair mines
+		}
+		if ((row->train_stop || row->turret_painted) && !bare && extra.has(k_col)) {
+			_entries.push_back(std::move(e));
+			continue;
 		}
 		if (flags & ROW_SLOW) {
 			_entries.push_back(std::move(e));

@@ -110,6 +110,7 @@ func _play(fields: Array, origins: Array, times: Dictionary) -> Array:
 
 
 func _run() -> void:
+	GroundHeight.async_grid = false  # (this test times and compares the waiting way; ground_async_test the other)
 	print("building fields...")
 	var fields: Array = []
 	var origins: Array = []

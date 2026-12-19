@@ -11,10 +11,10 @@ config_version=5
 [application]
 
 config/name="Zenith"
-config/version="0.3.2"
+config/version="0.3.3"
 config/description="3D client for a running Factorio game, via the factorio-3d-bridge mod."
 run/main_scene="res://scenes/boot.tscn"
-config/features=PackedStringArray("4.7", "Forward Plus")
+config/features=PackedStringArray("4.8", "Forward Plus")
 config/icon="res://icon.png"
 config/windows_native_icon="res://icon.ico"
 config/project_settings_override="user://engine.cfg"
@@ -55,6 +55,10 @@ f3d_nature_grain={
 "type": "sampler2DArray",
 "value": ""
 }
+f3d_turret_paint={
+"type": "vec3",
+"value": Vector3(1, 0.3564, 0.0545)
+}
 f3d_time={
 "type": "float",
 "value": 0.0
@@ -94,6 +98,14 @@ f3d_wet_rock={
 f3d_organic_surface={
 "type": "float",
 "value": 1.0
+}
+f3d_alu_opt={
+"type": "float",
+"value": 1.0
+}
+f3d_ground_hw={
+"type": "float",
+"value": 0.0
 }
 f3d_wet_metal={
 "type": "float",
@@ -306,6 +318,42 @@ f3d_weather_impulse_bounds={
 f3d_belt_reactive={
 "type": "float",
 "value": 0.0
+}
+f3d_v2_items={
+"type": "sampler2DArray",
+"value": ""
+}
+f3d_v2_blocks={
+"type": "sampler2DArray",
+"value": ""
+}
+f3d_v2_lines={
+"type": "sampler2D",
+"value": ""
+}
+f3d_v2_geo={
+"type": "sampler2D",
+"value": ""
+}
+f3d_v2_far_mask={
+"type": "sampler2D",
+"value": ""
+}
+f3d_v2_far_bounds={
+"type": "vec4",
+"value": Vector4(0, 0, 0, 0)
+}
+f3d_v2_params={
+"type": "vec4",
+"value": Vector4(0, 0, 0, 0)
+}
+f3d_v2_jump={
+"type": "float",
+"value": 0.5
+}
+f3d_v2_fast_fetch={
+"type": "float",
+"value": 1.0
 }
 
 [xr]

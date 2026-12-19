@@ -713,7 +713,9 @@ c.teleport(p, s)""")
 local u = s.create_segmented_unit({{ name = "small-demolisher", position = {{ {x + 36}, {y} }}, extended = true }})
 rcon.print(u and u.unit_number or 0)""")
         unit = int(out) if out.isdigit() else 0
-        seg = [r for m in live_lib.of_type(c.pump(1.0, every=hello), "seg") for r in m["l"] if r[0] == unit]
+        # Silent RCON create_segmented_unit raises no event; event_gate's 120t seg idle sweep catches it.
+        msgs_seg = c.pump(2.3, every=hello, until=lambda m: m.get("t") == "seg" and any(r[0] == unit for r in m.get("l", [])))
+        seg = [r for m in live_lib.of_type(msgs_seg, "seg") for r in m["l"] if r[0] == unit]
         live_lib.report(unit > 0 and bool(seg) and len(seg[-1][2]) >= 8, "vulcanus: a demolisher's segments in `seg` (get_segmented_units, segments)",
                f"unit {out}, {str(seg[-1:])[:300]}")
         lua(f"for _, u in pairs(storage.f3d.puppet.surface.get_segmented_units()) do if u.unit_number == {unit} then u.destroy() end end")

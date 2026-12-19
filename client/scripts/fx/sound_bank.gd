@@ -25,6 +25,8 @@ extends RefCounted
 ## (ModelPacks.sounds_version), the mods found (ModFiles.generation) or the add-ons' files change.
 
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
+const Switches := preload("res://scripts/switches.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 
@@ -447,7 +449,7 @@ static func prepare() -> void:
 	if data_dir() == "":
 		_ready = true
 		return
-	WorkerThreadPool.add_task(_scan, false, "Factorio sound rules")
+	JobPool.fire(_scan, JobPool.FAR, "Factorio sound rules", null, "snd")
 
 
 static func ready() -> bool:
@@ -499,7 +501,7 @@ static func stream_soon(path: String, loop := false) -> AudioStream:
 ## folder or zip): the worker only reads and decodes.
 static func _start_decode(key: String, path: String, loop: bool) -> void:
 	var holder := []
-	var task := WorkerThreadPool.add_task(_decode_into.bind(holder, _places(path), loop), false, "Factorio sound")
+	var task := JobPool.task(_decode_into.bind(holder, _places(path), loop), JobPool.FAR, "Factorio sound", holder, "snd")
 	_decoding[key] = [task, holder, _cache_gen]
 	_running.append(key)
 
@@ -525,9 +527,9 @@ static func _take_decoded() -> void:
 		if job.is_empty():
 			_running.remove_at(i)
 			continue
-		if not WorkerThreadPool.is_task_completed(int(job[0])):
+		if not JobPool.task_done(int(job[0]), "snd"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(int(job[0]))
+		JobPool.task_finish(int(job[0]), "snd")
 		_running.remove_at(i)
 		_decoding.erase(key)
 		var holder: Array = job[1]
@@ -675,10 +677,77 @@ static func working_sound(entity: String) -> Loop:
 		return null
 	if _working.has(entity):
 		return _working[entity]
+	if _parse_jobs.has(entity):
+		_finish_parse(entity, true)  # asked for here and now: the job's result waited for
+		return _working.get(entity)
 	var loop: Loop = null
 	if _entity_ws.has(entity):
 		var at: Array = _entity_ws[entity]
-		loop = _parse_working(at[0], at[1])
+		loop = _parse_locked(at[0], at[1])
+	return _store_working(entity, loop)
+
+
+## --sound-parse-worker=on|off (default on; off = working_sound() parses on the asking thread, as before): a machine's
+## working_sound is parsed out of the install's Lua text (regexes over the prototype's table, 0.1-5 ms an entity, the
+## audit's ~5 s over a session) on Zenith's job threads, and fx.gd's scan plays the loop once it is ready.
+static var parse_worker := Switches.on("--sound-parse-worker")
+## entity -> [job id, holder [Loop or null]] of a parse running on a job thread.
+static var _parse_jobs := {}
+## The regexes' caches (_NUM, _KEYED) are filled lazily: one parse at a time, whichever thread.
+static var _parse_lock := Mutex.new()
+## Parses finished on a worker so far (for tests).
+static var parsed_later := 0
+
+
+## working_sound() for a scan that must not stall: the loop when it is known, else null and a parse started on a job
+## thread (working_pending() says it is on its way; ask again later). The same answer as working_sound() once done.
+static func working_sound_async(entity: String) -> Loop:
+	if not parse_worker:
+		return working_sound(entity)
+	if not _ready:
+		return null
+	if _working.has(entity):
+		return _working[entity]
+	if not _parse_jobs.has(entity):
+		if not _entity_ws.has(entity):
+			return _store_working(entity, null)  # fallback table only: nothing to parse
+		var at: Array = _entity_ws[entity]
+		var holder := [null]
+		var lt: LuaText = at[0]
+		var pos: int = at[1]
+		var fn := func() -> void: holder[0] = _parse_locked(lt, pos)
+		_parse_jobs[entity] = [JobPool.task(fn, JobPool.FAR, "working sound " + entity, holder, "lods"), holder]
+		return null
+	if JobPool.task_done(int((_parse_jobs[entity] as Array)[0]), "lods"):
+		_finish_parse(entity, false)
+		return _working.get(entity)
+	return null
+
+
+## Whether working_sound_async(entity) has a parse still running (its null answer is not "no sound").
+static func working_pending(entity: String) -> bool:
+	return _parse_jobs.has(entity)
+
+
+static func _finish_parse(entity: String, _wait: bool) -> void:
+	var job: Array = _parse_jobs[entity]
+	_parse_jobs.erase(entity)
+	JobPool.task_finish(int(job[0]), "lods")
+	parsed_later += 1
+	_store_working(entity, job[1][0])
+
+
+static func _parse_locked(lt: LuaText, at: int) -> Loop:
+	_parse_lock.lock()
+	var loop := _parse_working(lt, at)
+	_parse_lock.unlock()
+	return loop
+
+
+## A parsed (or missing) loop made ready and remembered: the fallback table, files that exist (main thread: the
+## file lookups' caches are not thread safe).
+static func _store_working(entity: String, parsed: Loop) -> Loop:
+	var loop: Loop = parsed
 	if loop == null and FALLBACK_WORKING.has(entity):
 		var f: Array = FALLBACK_WORKING[entity]
 		loop = Loop.new()
@@ -1179,8 +1248,12 @@ static func _index_music(lt: LuaText) -> void:
 static func clear_cache() -> void:
 	for job: Array in _decoding.values():
 		if not job.is_empty():
-			WorkerThreadPool.wait_for_task_completion(int(job[0]))
+			JobPool.task_finish(int(job[0]), "snd")
 	_decoding.clear()
+	for job: Array in _parse_jobs.values():
+		if not job.is_empty():
+			JobPool.task_finish(int(job[0]), "lods")
+	_parse_jobs.clear()
 	_queued.clear()
 	_running.clear()
 	_streams.clear()

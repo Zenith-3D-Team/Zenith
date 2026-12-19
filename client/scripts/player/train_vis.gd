@@ -48,6 +48,13 @@ var _key: Array = []
 var _chunks: Array = []
 var _revs: Array = []
 var _marks: Array = []
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 ## The marks for a stop held at `stop_pos` facing `stop_dir` (the way trains stop there), `count` stocks.
@@ -102,6 +109,9 @@ static func marks_of(list: Array) -> Array:
 ## The unit vector along a 16-way rail direction as Factorio's rails run: straight, half-diagonal
 ## (1:2), diagonal (north is (0, -1)).
 static func rail_vec(dir: int) -> Vector2:
+	var nat := _nat()
+	if nat != null:
+		return nat.call(&"train_vis_rail_vec", dir)
 	const STEPS := [Vector2(0, -1), Vector2(1, -2), Vector2(1, -1), Vector2(2, -1)]
 	var d := posmod(dir, 16)
 	var v: Vector2 = STEPS[d % 4]
@@ -115,6 +125,53 @@ static func rail_vec(dir: int) -> Vector2:
 static func boxes(world, stop_pos: Vector2, stop_dir: int, count: int, used: Dictionary = {}) -> Array:
 	if count <= 0:
 		return []
+	var el_y := RailBlocks._elevated_y()
+	var nat := _nat()
+	if nat != null:
+		var ea_pos := PackedVector2Array()
+		var ea_dir := PackedInt32Array()
+		var ea_layer := PackedInt32Array()
+		var eb_pos := PackedVector2Array()
+		var eb_dir := PackedInt32Array()
+		var eb_layer := PackedInt32Array()
+		var r_pos := PackedVector2Array()
+		var r_keys := PackedInt64Array()
+		var rad := ceili((PITCH * count + LOOK + 16.0) / 32.0)
+		var c_mid := WorldMirror.chunk_of(stop_pos)
+		for cy in range(c_mid.y - rad, c_mid.y + rad + 1):
+			for cx in range(c_mid.x - rad, c_mid.x + rad + 1):
+				var cv = world.chunks.get(Vector2i(cx, cy))
+				if cv == null:
+					continue
+				for r in cv.entities.values():
+					var rec: WorldMirror.Rec = r
+					var proto: ProtoDB.EntityProto = world.protos.entity(rec.proto_id)
+					if proto == null or not RailBlocks.ALL_RAILS.has(proto.type):
+						continue
+					var ends := RailBlocks._ends_for(proto.type, rec.dir, rec.pos)
+					if ends.size() != 2:
+						continue
+					ea_pos.append(ends[0][0])
+					ea_dir.append(int(ends[0][1]))
+					ea_layer.append(int(ends[0][2]))
+					eb_pos.append(ends[1][0])
+					eb_dir.append(int(ends[1][1]))
+					eb_layer.append(int(ends[1][2]))
+					r_pos.append(rec.pos)
+					r_keys.append(rec.get_instance_id())
+		var res: Dictionary = nat.call(&"train_vis_boxes", ea_pos, ea_dir, ea_layer, eb_pos, eb_dir, eb_layer,
+			r_pos, r_keys, stop_pos, stop_dir, count, el_y)
+		var uc: PackedInt32Array = res.get("used_chunks", PackedInt32Array())
+		for i in range(0, uc.size(), 2):
+			used[Vector2i(uc[i], uc[i + 1])] = true
+		var centres: PackedVector2Array = res.get("centres", PackedVector2Array())
+		var axes: PackedVector2Array = res.get("axes", PackedVector2Array())
+		var ys: PackedFloat32Array = res.get("ys", PackedFloat32Array())
+		var lasts: PackedByteArray = res.get("last", PackedByteArray())
+		var out_nat: Array = []
+		for i in centres.size():
+			out_nat.append({"c": centres[i], "a": axes[i], "y": ys[i], "last": lasts[i] != 0})
+		return out_nat
 	var cache := {}
 	# The stop's rail, beside it, and its end the stop's way: where the train's front stops.
 	var rail_at := stop_pos + CursorOverlay.turn(Vector2(-2.0, 0.0), stop_dir)
@@ -130,7 +187,6 @@ static func boxes(world, stop_pos: Vector2, stop_dir: int, count: int, used: Dic
 			break
 	if cur_key == null:
 		return []
-	var el_y := RailBlocks._elevated_y()
 	var pts := PackedVector2Array([cur_in[0]])
 	var ys := PackedFloat32Array([el_y if int(cur_in[2]) == 1 else 0.0])
 	var need := PITCH * count

@@ -408,6 +408,8 @@ static func _compose_plain(layers: Array, size: int, ppu: float) -> Image:
 ## icons on the card read every icon once). Big pictures (technologies' 256 px) aren't kept.
 ## `--render-reads=old`: none kept.
 static func _texture(image: Image) -> ImageTexture:
+	if image == null or image.is_empty():
+		return null
 	var tex := ImageTexture.create_from_image(image)
 	if keep_images and tex != null and image.get_width() <= 128:
 		tex.set_meta(CPU_IMAGE_META, image)

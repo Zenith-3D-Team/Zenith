@@ -40,7 +40,7 @@ ENTITY_STATS = {
     "lab": {"hp": 150, "energy": 60000, "etype": "electric", "research": 1, "modules": 2, "packs": ["automation-science-pack"], "size": [3, 3]},
     "boiler": {"hp": 200, "energy": 1800000, "etype": "burner", "poll": {"pollution": 30}, "size": [3, 2]},
     "steam-engine": {"hp": 400, "power": 900000, "size": [3, 5]},
-    "gun-turret": {"hp": 400, "hres": 1, "range": 18, "size": [2, 2]},
+    "gun-turret": {"hp": 400, "hres": 1, "range": 18, "size": [2, 2], "tur": {"rate": 10, "cats": ["bullet"]}},
     "stone-wall": {"hp": 350, "hres": 1, "res": [["physical", 3, 20], ["impact", 45, 60]], "size": [1, 1]},
     "small-electric-pole": {"hp": 100, "wire": 7.5, "supply": 5, "size": [1, 1]},
     "small-biter": {"hp": 15, "speed": 12.96, "res": []}, "tree-01": {"hp": 50, "mine": [["item", "wood", 4]], "mtime": 0.55},

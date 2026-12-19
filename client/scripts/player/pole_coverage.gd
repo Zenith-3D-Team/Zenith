@@ -21,6 +21,13 @@ var world: WorldMirror
 var _chunks := {}  # Vector2i -> [ChunkView's instance id, content_rev, [Rect2, ...]]: the window's poles' areas
 var _key := ""
 var _union: Array = []
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 ## A pole of `proto_id` in `quality`: half the side of the square it supplies, 0 when none.
@@ -59,11 +66,25 @@ func around(at: Vector2, eprops: Dictionary) -> Array:
 			# By instance id: a chunk sent again is a new ChunkView whose content_rev starts over.
 			var seen: Array = _chunks.get(at_c, [])
 			if seen.is_empty() or int(seen[0]) != cv.get_instance_id() or int(seen[1]) != int(cv.content_rev):
+				var nat := _nat()
 				var areas: Array = []
-				for r: WorldMirror.Rec in cv.entities.values():
-					var a := area_of(r, eprops)
-					if a.has_area():
-						areas.append(a)
+				if nat != null:
+					var pos_arr := PackedVector2Array()
+					var sup_arr := PackedFloat32Array()
+					for r: WorldMirror.Rec in cv.entities.values():
+						var proto: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
+						if proto == null or proto.type != "electric-pole" or r.extra.has("hid"):
+							continue
+						var s := supply_of(r.proto_id, str(r.extra.get("q", "normal")), eprops)
+						if s > 0.0:
+							pos_arr.append(r.pos)
+							sup_arr.append(s)
+					areas = nat.call(&"pole_coverage_areas", pos_arr, sup_arr)
+				else:
+					for r: WorldMirror.Rec in cv.entities.values():
+						var a := area_of(r, eprops)
+						if a.has_area():
+							areas.append(a)
 				seen = [cv.get_instance_id(), cv.content_rev, areas]
 				fresh = true
 			kept[at_c] = seen

@@ -245,8 +245,9 @@ static func _slot() -> Texture2D:
 	var atlas := GuiAssets.atlas()
 	if atlas != null and atlas.get_height() >= 1010:
 		var image := atlas.get_region(Rect2i(0, 930, 80, 80))
-		image.generate_mipmaps()
-		_slot_texture = ImageTexture.create_from_image(image)
+		if image != null and not image.is_empty():
+			image.generate_mipmaps()
+			_slot_texture = ImageTexture.create_from_image(image)
 	return _slot_texture
 
 
@@ -267,7 +268,7 @@ static func sprite_for(equipment: String) -> Texture2D:
 		var path := dir.path_join(str(c))
 		if FileAccess.file_exists(path):
 			var image := Image.load_from_file(path)
-			if image != null:
+			if image != null and not image.is_empty():
 				image.generate_mipmaps()
 				_sprites[equipment] = ImageTexture.create_from_image(image)
 				break

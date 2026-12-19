@@ -370,15 +370,15 @@ func _model_packs_window() -> void:
 	check(titles.call("Available") == ["zipped"] + ([] if installed else ["Factorio"]) and Settings.get_value("model_packs", "off") == ["zip:zipped.zip"]
 		and ModelPacks.find("wooden-chest", true).begins_with(ModelPacks.BUILTIN_DIR),
 		"a pack taken out is off and its models aren't used: %s %s" % [titles.call("Available"), ModelPacks.find("wooden-chest", true)])
-	# ▲ ▼: Wube3DP over FUE5, and its chest wins.
+	# ▲ ▼: Wube3DP over FUE5, and its electric mining drill wins (wooden-chest uses Foundry Placeholders over Wube3DP).
 	(row_of.call("Selected", "builtin:wube3dp").find_child("up", true, false) as Button).pressed.emit()
-	ModelLibrary._sources.erase("wooden-chest")
+	ModelLibrary._sources.erase("electric-mining-drill")
 	check(titles.call("Selected") == ["Test belts", "Loose models", "Wube3DP (Adapted)", "FUE5 (Adapted)", "Placeholders"] + fac
-		and ModelLibrary._source("wooden-chest").contains("/packs/wube3dp/"),
-		"up moves a pack over the one above, used at once: %s %s" % [titles.call("Selected"), ModelLibrary._source("wooden-chest")])
+		and ModelLibrary._source("electric-mining-drill").contains("/packs/wube3dp/"),
+		"up moves a pack over the one above, used at once: %s %s" % [titles.call("Selected"), ModelLibrary._source("electric-mining-drill")])
 	(row_of.call("Selected", "builtin:wube3dp").find_child("down", true, false) as Button).pressed.emit()
 	check(titles.call("Selected") == ["Test belts", "Loose models", "FUE5 (Adapted)", "Wube3DP (Adapted)", "Placeholders"] + fac
-		and ModelLibrary._source("wooden-chest").contains("/packs/fue5/"), "and down back: %s" % [titles.call("Selected")])
+		and ModelLibrary._source("electric-mining-drill").contains("/packs/fue5/"), "and down back: %s" % [titles.call("Selected")])
 	# Placeholders moves and switches off; Factorio above it draws an assembler 2 as its picture, under it its model.
 	var order_before: Variant = Settings.get_value("model_packs", "order")
 	var off_before: Variant = Settings.get_value("model_packs", "off")
@@ -816,12 +816,12 @@ func _model_packs_window() -> void:
 		var words: Label = card.find_child("words", true, false) as Label if card != null else null
 		return words.text if words != null else ""
 	var cards_whole := true
-	for id: String in ["builtin:wube3dp", "builtin:fue5"]:
+	for id: String in ["builtin:wube3dp", "builtin:fue5", "builtin:placeholders"]:
 		var card: Control = card_of.call(id)
 		cards_whole = (cards_whole and card != null and (card.find_child("image", true, false) != null or card.find_child("picture", true, false) != null)
 			and card.find_child("show-" + id.replace(":", "_"), true, false) is Button and card.find_child("use-" + id.replace(":", "_"), true, false) is Button)
-	check(cards_whole and card_of.call("builtin:placeholders") == null
-		and tag_of.call("builtin:fue5") == "In use (by the order)" and tag_of.call("builtin:wube3dp") == ""
+	check(cards_whole
+		and tag_of.call("builtin:fue5") == "In use (by the order)" and tag_of.call("builtin:wube3dp") == "" and tag_of.call("builtin:placeholders") == ""
 		and (w.find_child("UseOrder", true, false) as Button).disabled,
 		"a card for every pack with a version of it (picture, View, Select), FUE5's in use by the order: %s" % tag_of.call("builtin:fue5"))
 	(w.find_child("use-builtin_wube3dp", true, false) as Button).pressed.emit()
@@ -1643,10 +1643,11 @@ func _model_chooser(hud) -> void:
 	chooser.open(unit, "wooden-chest", "container", w)
 	await get_tree().process_frame
 	var card := func(id: String) -> Node: return chooser.find_child("card-" + id.replace(":", "_"), true, false)
-	check(chooser.visible and card.call("builtin:wube3dp") != null and card.call("builtin:fue5") != null and card.call("builtin:placeholders") == null,
-		"a card for every pack with a wooden chest (FUE5, Wube3DP; Placeholders has none)")
+	check(chooser.visible and card.call("builtin:wube3dp") != null and card.call("builtin:fue5") != null and card.call("builtin:placeholders") != null,
+		"a card for every pack with a wooden chest (FUE5, Wube3DP, Placeholders)")
 	var previews: Array = chooser.find_children("Preview", "", true, false)
-	check(previews.size() == 2 and previews.any(func(p) -> bool: return p.model == "wooden-chest@builtin:wube3dp"), "each card previews its pack's model")
+	check(previews.size() == 3 and previews.any(func(p) -> bool: return p.model == "wooden-chest@builtin:wube3dp")
+		and previews.any(func(p) -> bool: return p.model == "wooden-chest@builtin:placeholders"), "each card previews its pack's model")
 	check(previews.all(func(p) -> bool: return not p.sounding_on() and not p.sound_playing()), "the chooser's small previews stay silent")
 	check((card.call("builtin:fue5").find_child("Marks", true, false) as Label).text.contains("this building"), "the one this building uses is marked")
 	# This one: that building alone, at once.

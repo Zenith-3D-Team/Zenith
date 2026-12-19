@@ -1,0 +1,86 @@
+{
+  "engine": "v2",
+  "sample": "live",
+  "ticks": 300,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "name": "build_remove_straight",
+  "description": "Moving packed yellow line (fed at its back, drained at its front, both lanes); a belt mined mid-line at t=60 (E1) and placed again at t=180 (E2/E3); sampled as the client draws (live)",
+  "belts": [
+    {
+      "id": "main",
+      "from": [
+        0,
+        0
+      ],
+      "to": [
+        11,
+        0
+      ],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "type": "feed",
+      "target": "main[0].L1",
+      "item": "copper",
+      "start": 1,
+      "every": 8
+    },
+    {
+      "type": "feed",
+      "target": "main[0].L2",
+      "item": "iron",
+      "start": 1,
+      "every": 8
+    },
+    {
+      "type": "drain",
+      "target": "main[-1].L1",
+      "max_pos": 40,
+      "start": 1,
+      "every": 8
+    },
+    {
+      "type": "drain",
+      "target": "main[-1].L2",
+      "max_pos": 40,
+      "start": 1,
+      "every": 8
+    },
+    {
+      "type": "mine",
+      "target": "main[6]",
+      "at": 60
+    },
+    {
+      "type": "build",
+      "target": "main[6]",
+      "at": 180,
+      "present": true
+    }
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "max_phantom_moves": 0,
+    "max_rewinds": 0,
+    "max_holes": 0,
+    "max_missing_item_ticks": 0,
+    "max_extra_item_ticks": 0,
+    "max_change_missing": 0,
+    "max_change_extra": 0,
+    "min_sim_exact_pct": 100.0,
+    "min_drawn_near_pct": 100.0,
+    "min_drawn_uid_exact_pct": 100.0
+  }
+}

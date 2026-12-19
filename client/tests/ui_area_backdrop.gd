@@ -588,7 +588,14 @@ func _menu_backdrop_cases() -> void:
 	]
 	outcome.clear()
 	DirAccess.remove_absolute(file)
-	check(rec.record(Vector2(16, 16), camera, {}), "backdrop cut: a recording starts")
+	var cut_cam_node := Camera3D.new()
+	add_child(cut_cam_node)
+	cut_cam_node.projection = Camera3D.PROJECTION_ORTHOGONAL
+	cut_cam_node.size = 64.0
+	cut_cam_node.look_at_from_position(Vector3(16.0, 50.0, 36.0), Vector3(16.0, 0.0, 16.0), Vector3.UP)
+	var cut_camera: Dictionary = BackdropRecorderScript.camera_dict(cut_cam_node)
+	cut_cam_node.queue_free()
+	check(rec.record(Vector2(16, 16), cut_camera, {}), "backdrop cut: a recording starts")
 	_backdrop_feed_with(rec, source, extras)
 	snap = BackdropRecorderScript.read(file)
 	var by_kind := {}

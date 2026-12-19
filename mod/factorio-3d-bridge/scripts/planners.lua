@@ -16,6 +16,8 @@ local tracker = require("scripts.tracker")
 local ui_actions = require("scripts.ui_actions")
 local inventory = require("scripts.inventory")
 local depleted = require("scripts.depleted_drills")
+local perf = require("scripts.perf")
+local registry = require("scripts.registry")
 
 local M = {}
 
@@ -217,8 +219,52 @@ function M.blueprint(cmd)
   end
 end
 
--- {item, x, y, d, q?, m?}: Ctrl+Shift+click, Factorio's super-forced build: a ghost of the held
--- item's entity, and whatever stands in the way (trees, rocks, buildings) marked for
+-- Places a single entity ghost at an already-snapped `position` through a one-entity blueprint
+-- in `mode` (defines.build_mode.forced / superforced), so Factorio natively marks trees, rocks,
+-- plants, cliffs (when cliff_deconstruction_enabled) or buildings (superforced) for
+-- deconstruction and history.place records it for undo (Q5).
+-- Returns ghosts table on blueprint attempt (possibly empty if Factorio refused), or nil + reason
+-- ("uncharted" | "unsupported") if the blueprint path couldn't run.
+function M.place_ghost_mode(c, proto, position, direction, mode, opts)
+  local px = position.x or position[1]
+  local py = position.y or position[2]
+  if not map.check_charted(c, { x = px, y = py }) then
+    return nil, "uncharted"
+  end
+  local stack = history.scratch()
+  stack.set_stack({ name = "blueprint", count = 1 })
+  local e = {
+    entity_number = 1,
+    name = proto.name,
+    position = { x = 0, y = 0 },
+    direction = math.floor(tonumber(direction) or 0) % 16,
+  }
+  if opts then
+    if opts.quality and opts.quality ~= "normal" then
+      e.quality = tostring(opts.quality)
+    end
+    if opts.mirror then
+      e.mirror = true
+    end
+    if opts.underground_type then
+      e.type = opts.underground_type
+    end
+  end
+  local ok_set = pcall(function() stack.set_blueprint_entities({ e }) end)
+  if not (ok_set and stack.valid_for_read and stack.is_blueprint_setup()) then
+    stack.clear()
+    return nil, "unsupported"
+  end
+  local ok_place, ghosts = pcall(history.place, c, stack, { px, py }, 0, mode)
+  stack.clear()
+  if not ok_place or type(ghosts) ~= "table" then
+    return nil, "unsupported"
+  end
+  return ghosts
+end
+
+-- {item, x, y, d, q?, m?, bm?}: Ctrl+Shift+click, Factorio's super-forced build (or forced when
+-- bm = 1): a ghost of the held item's entity, and whatever stands in the way marked for
 -- deconstruction. Built through a one-entity blueprint, which is how the game does it.
 function M.superforced(cmd)
   local c = puppet.get()
@@ -226,28 +272,24 @@ function M.superforced(cmd)
     return
   end
   local item = prototypes.item[tostring(cmd.item or "")]
-  local proto = item and item.place_result
+  local proto = item and registry.place_result(item)
   local fx, fy = tonumber(cmd.x), tonumber(cmd.y)
   if not proto or not fx or not fy then
     return puppet.refuse("That can't be built")
   end
-  local at = { fx / 256, fy / 256 }
-  if not map.check_charted(c, { x = at[1], y = at[2] }) then
+  local mode = defines.build_mode.superforced
+  if tonumber(cmd.bm) == 1 and cmd.sf ~= 1 then
+    mode = defines.build_mode.forced
+  end
+  local ghosts, err = M.place_ghost_mode(c, proto, { x = fx / 256, y = fy / 256 },
+    math.floor(tonumber(cmd.d) or 0) % 16, mode, {
+      quality = cmd.q and tostring(cmd.q) or nil,
+      mirror = cmd.m == 1,
+    })
+  if err == "uncharted" then
     return
   end
-  local stack = history.scratch()
-  stack.set_stack({ name = "blueprint", count = 1 })
-  local e = { entity_number = 1, name = proto.name, position = { x = 0, y = 0 }, direction = math.floor(tonumber(cmd.d) or 0) % 16 }
-  if cmd.q and cmd.q ~= "normal" then
-    e.quality = tostring(cmd.q)
-  end
-  if cmd.m == 1 then
-    e.mirror = true
-  end
-  stack.set_blueprint_entities({ e })
-  local ghosts = history.place(c, stack, at, 0, defines.build_mode.superforced)
-  stack.clear()
-  if #ghosts == 0 then
+  if not ghosts or #ghosts == 0 then
     puppet.refuse("Can't build there")
   end
 end
@@ -274,7 +316,11 @@ function M.decon(cmd)
       return puppet.refuse_any("That isn't a deconstruction planner")
     end
   end
-  local before = cancel and history.marked(puppet.surface(c), spec.area, false) or history.unmarked(puppet.surface(c), spec.area, false)
+  local rich = perf.on("undo_planners_rich") and cmd.nh ~= 1
+  local rich_before = rich and history.decon_snapshot(c, puppet.surface(c), spec.area, cancel) or nil
+  local before = (not rich and cmd.nh ~= 1)
+    and (cancel and history.marked(puppet.surface(c), spec.area, false) or history.unmarked(puppet.surface(c), spec.area, false))
+    or nil
   local ok_tr, trees_only = pcall(function() return stack and stack.trees_and_rocks_only end)
   if stack and depleted.on(stack) and not (ok_tr and trees_only) then
     for _, e in pairs(depleted.drills(stack, puppet.surface(c), spec.area, c.force)) do
@@ -309,7 +355,9 @@ function M.decon(cmd)
     end)
   end
   -- nh: the client's own undo of a building sends this; it isn't an action of its own.
-  if cmd.nh ~= 1 then
+  if rich then
+    history.decon_finish(c, puppet.surface(c), rich_before, cancel)
+  elseif cmd.nh ~= 1 then
     history.marks(c, before, false, cancel)
   end
 end
@@ -349,17 +397,24 @@ function M.upgrade(cmd)
   end
   local cancel = cmd.cancel == 1 or cmd.cancel == true
   local down = cmd.down == 1 and not cancel
-  local before = cancel and history.marked(puppet.surface(c), spec.area, true) or history.unmarked(puppet.surface(c), spec.area, true)
+  local rich = perf.on("undo_planners_rich")
+  local surface = puppet.surface(c)
+  local rich_before = rich and history.upgrade_snapshot(surface, spec.area) or nil
+  local before = (not rich) and (cancel and history.marked(surface, spec.area, true) or history.unmarked(surface, spec.area, true)) or nil
   if cancel then
-    puppet.surface(c).cancel_upgrade_area(spec)
+    surface.cancel_upgrade_area(spec)
   elseif down then
     spec.item = reversed(stack)
-    puppet.surface(c).upgrade_area(spec)
+    surface.upgrade_area(spec)
     spec.item.clear()
   else
-    puppet.surface(c).upgrade_area(spec)
+    surface.upgrade_area(spec)
   end
-  history.marks(c, before, true, cancel)
+  if rich then
+    history.upgrade_finish(c, surface, rich_before, cancel)
+  else
+    history.marks(c, before, true, cancel)
+  end
 end
 
 -- {i}: the planner window's delete button: the blueprint, book or planner at slot `i` (-1 the
@@ -561,6 +616,10 @@ local function import_into(c, i, data)
     puppet.message("Imported, with errors (some of it isn't in this game)")
   end
   depleted.imported(stack, data)
+  -- Its icons (given, or an upgrade planner's targets) are read again: the slot's item and count
+  -- didn't change, so the inventory's planner icon cache wouldn't see it (Q3x).
+  storage.f3d.planner_icons_cache = nil
+  storage.f3d.inv_dirty = true
   if i ~= -1 then
     puppet.send_inventory_now()
   end

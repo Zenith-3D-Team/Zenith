@@ -8,8 +8,9 @@ func _belt_stand_ins() -> void:
 	w.protos.add_entities([[1, "transport-belt", "transport-belt", -0.5, -0.5, 0.5, 0.5, 200, 180, 0, 1, 1],
 		[2, "underground-belt", "underground-belt", -0.5, -0.5, 0.5, 0.5, 200, 180, 0, 1, 1],
 		[3, "splitter", "splitter", -1.0, -0.5, 1.0, 0.5, 200, 180, 0, 1, 1]])
-	# Wube3DP's belts and undergrounds, Placeholders' splitter (drawn slats; FUE5's, above them, are
-	# textured and get no flat stand-in).
+	# Wube3DP's belts and undergrounds, Placeholders' splitter. A textured model gets no flat stand-in (its own
+	# textured levels, model_lods.gd, BeltLods._job_for): FUE5's splitter, and Placeholders' since its parity
+	# models; its full model stays drawn at every zoom (chunk_view.gd _apply_belt_lod with no flat MultiMesh).
 	var kinds := [["transport-belt", "transport-belt", {"s": "s", ModelLibrary.PACK_KEY: "builtin:wube3dp"}, 20], ["transport-belt", "transport-belt", {"s": "l", ModelLibrary.PACK_KEY: "builtin:wube3dp"}, 80],
 		["fast-transport-belt", "transport-belt", {"s": "r", ModelLibrary.PACK_KEY: "builtin:wube3dp"}, 80], ["underground-belt", "underground-belt", {"u": "i", ModelLibrary.PACK_KEY: "builtin:wube3dp"}, 120],
 		["underground-belt", "underground-belt", {"u": "o", ModelLibrary.PACK_KEY: "builtin:wube3dp"}, 120], ["splitter", "splitter", {ModelLibrary.PACK_KEY: "builtin:placeholders"}, 200]]
@@ -24,6 +25,10 @@ func _belt_stand_ins() -> void:
 		var k: Array = kinds[i]
 		var mesh: Mesh = meshes[i]
 		var flat := BeltLods.stand_in(mesh, BeltLods.kind_of(k[1], k[2]))
+		if ModelLods.textured(mesh):
+			check(flat == null and BeltLods.mid_stand_in(mesh, BeltLods.kind_of(k[1], k[2])) == null,
+				"a textured %s %s gets no stand-in (its own textured levels of detail)" % [k[0], k[2]])
+			continue
 		var tris := 0
 		if flat != null:
 			for s in flat.get_surface_count():
@@ -71,10 +76,10 @@ func _belt_stand_ins() -> void:
 			return not (key is Array and key[1] is int) or (cv._nodes[key] as MultiMeshInstance3D).visible)
 	var mid_now := func() -> bool:
 		return not full.visible and mid_mmi != null and mid_mmi.visible and not flat_mmi.visible and cv._nodes.keys().all(func(key) -> bool:
-			return not (key is Array and key[1] is int) or not (cv._nodes[key] as MultiMeshInstance3D).visible)
+			return not (key is Array and key[1] is int) or ModelLods.textured(key[0]) or not (cv._nodes[key] as MultiMeshInstance3D).visible)
 	var flat_now := func() -> bool:
 		return not full.visible and (mid_mmi == null or not mid_mmi.visible) and flat_mmi.visible and cv._nodes.keys().all(func(key) -> bool:
-			return not (key is Array and key[1] is int) or not (cv._nodes[key] as MultiMeshInstance3D).visible)
+			return not (key is Array and key[1] is int) or ModelLods.textured(key[0]) or not (cv._nodes[key] as MultiMeshInstance3D).visible)
 	at.call(60.0)
 	check(not cv.belt_flat and whole.call(), "near the camera (60 px a tile) the belts are drawn whole")
 	if BeltLods.mid_enabled:
@@ -85,7 +90,13 @@ func _belt_stand_ins() -> void:
 	var proxies_off: bool = cv._shadows.values().all(func(m: MultiMeshInstance3D) -> bool: return not m.visible)
 	var flat_casts := flat_mmi.cast_shadow == (GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if cv.shadow_tier == ChunkView.SHADOWS_NONE else GeometryInstance3D.SHADOW_CASTING_SETTING_ON)
 	check(cv.belt_flat and flat_now.call() and flat_casts and proxies_off,
-		"far (10 px a tile) the stand-ins are drawn instead, the splitter's moving parts hidden, the flat belts casting the shadow (the full model's stand-in hidden)")
+		"far (10 px a tile) the stand-ins are drawn instead, their models' moving parts hidden, the flat belts casting the shadow (the full model's stand-in hidden)")
+	var split_mesh := ModelLibrary.mesh_for_entity("splitter", "splitter", {ModelLibrary.PACK_KEY: "builtin:placeholders"}, 0)
+	if ModelLods.textured(split_mesh):
+		var split_full: MultiMeshInstance3D = cv._nodes.get(split_mesh)
+		var split_parts: Array = cv._nodes.keys().filter(func(key) -> bool: return key is Array and key[0] == split_mesh and key[1] is int)
+		check(split_full != null and split_full.visible and split_parts.all(func(key) -> bool: return (cv._nodes[key] as MultiMeshInstance3D).visible),
+			"far, a textured splitter (no stand-in) is still drawn whole, its %d moving parts too" % split_parts.size())
 	at.call(22.0)
 	check(cv.belt_flat and flat_now.call(), "between the two thresholds (22 px) they stay flat")
 	at.call(26.0)
@@ -644,6 +655,7 @@ func _sun_shadow_fit() -> void:
 			var z := -160.0 + (j + 0.5) * 2.0
 			img.set_pixel(i, j, Color(2.0 + 2.0 * sin(x / 9.0) * cos(z / 13.0), 0.0, 0.0))
 	CameraRig.GroundHeight.set_field(img, Vector2(-160, -160), 2.0)
+	CameraRig.GroundHeight.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	var walk := func() -> Array:
 		var said := []
 		var total := 0
@@ -694,8 +706,8 @@ func _sun_shadow_fit() -> void:
 		settle.call(0.0, 50.0, 30.0, true)
 		ortho.append([sun.directional_shadow_mode, sun.directional_shadow_max_distance, sun.directional_shadow_split_1, sun.directional_shadow_split_2, sun.directional_shadow_split_3])
 	SunShadows.old_fit = old_was
-	check(ortho[0][0] == ortho[1][0] and ortho[0][0] == DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS and absf(float(ortho[0][1]) - float(ortho[1][1])) < 1.0,
-		"the orthographic view's shadows are fitted alike by either fit (4 splits, the ladders' reach within a tile): %s" % [ortho])
+	check(ortho[0][0] == ortho[1][0] and ortho[0][0] == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS and absf(float(ortho[0][1]) - float(ortho[1][1])) < 1.0,
+		"the orthographic view's shadows are fitted alike by either fit (1 useful split in 2-split mode, the ladders' reach within a tile): %s" % [ortho])
 	_sun_shadow_ortho(settle, fitter, sun, cam)
 	_sun_shadow_soft(settle, fitter, sun, cam)
 	_sun_shadow_soft_edges(settle, fitter, sun, cam, rig)
@@ -1142,6 +1154,9 @@ func _lod_level_checks(model: Mesh, surfaces: int) -> void:
 		"chunk LOD switch budget stops mid-chunk (%d, partial=%s) and finishes next call (%d, partial=%s)"
 		% [p1_sw, p1_part, p2_sw, p2_part])
 	# Chunks built through _apply cross-fade via CPU-cached instance data (zero mm.buffer readbacks).
+	# This counts the touches of the plain cross-fade; the early-Z twin's own swaps (opaque_early_z_test.gd) are left out.
+	var ofade_was: bool = load("res://scripts/world/opaque_fade.gd").enabled()
+	load("res://scripts/world/opaque_fade.gd").set_enabled(false)
 	var cv3 := ChunkView.new()
 	cv3.coord = Vector2i.ZERO
 	add_child(cv3)
@@ -1189,6 +1204,7 @@ func _lod_level_checks(model: Mesh, surfaces: int) -> void:
 	var off_touches := int(ChunkView.counters.get("lod_mesh_touches", 0))
 	ChunkView.lod_mesh_touch = was_touch
 	Probing.on = probing_was
+	load("res://scripts/world/opaque_fade.gd").set_enabled(ofade_was)
 	check(fade_ok and toggled and xf_ok and cd_ok and xforms_ok and mmi3.multimesh.instance_count == 2
 		and cpu_copies == 1 and buf_readbacks == 0 and mesh_touches == 1
 		and snap_touches == 1 and hidden_touches == 2 and off_touches == 2,
@@ -1506,11 +1522,12 @@ func _performance() -> void:
 	check(mesh.get_surface_count() == surfaces and mesh.surface_get_material(0) is ShaderMaterial,
 		"the assembler keeps its surfaces and materials when given its LODs")
 	await _lod_level_checks(mesh, surfaces)
-	# Settings > Graphics > Merged materials (off by default): one material per model, burner drill's
-	# materials rows of one surface's material; off, a surface per material as before.
+	# Settings > Graphics > Merged materials (off by default): one material per model, the belt's untextured
+	# materials rows of one surface's material; off, a surface per material as before. (A textured model, such
+	# as the Placeholders parity burner drill, keeps a surface per texture: ModelLibrary.Load.combined.)
 	var merged_default: bool = Settings.DEFAULTS["graphics"]["merged_materials"]
 	var am_load := ModelLibrary.Load.new()
-	am_load.path = _own_glb("burner-mining-drill")
+	am_load.path = _own_glb("transport-belt")
 	am_load.combine = true
 	am_load.run()
 	var am2 := ModelLibrary._commit_load(am_load, [])
@@ -1529,7 +1546,7 @@ func _performance() -> void:
 	ModelLibrary.merge_materials = saved_merge
 	check(not merged_default and merge_on and not merge_off and am2.get_surface_count() == 1 and am_rows > 1
 		and (ModelLods.arrays_of(am2, 0)[Mesh.ARRAY_CUSTOM2] as PackedFloat32Array).size() > 0 and am_plain.groups.size() == am_rows,
-		"Merged materials (off by default) makes burner drill one surface, its %d materials rows of one; off, %d surfaces" % [am_rows, am_plain.groups.size()])
+		"Merged materials (off by default) makes the belt one surface, its %d materials rows of one; off, %d surfaces" % [am_rows, am_plain.groups.size()])
 	check(Settings.recommended_merged_materials("NVIDIA GeForce RTX 5080") and not Settings.recommended_merged_materials("NVIDIA GeForce RTX 5060 Laptop GPU")
 		and not Settings.recommended_merged_materials("Intel(R) UHD Graphics") and not Settings.recommended_merged_materials("NVIDIA GeForce RTX 4090", 16.0, 15.0),
 		"Recommended turns merged materials on for a big desktop GPU whose frames the CPU holds up, off otherwise")

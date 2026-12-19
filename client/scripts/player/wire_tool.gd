@@ -36,6 +36,13 @@ var _material := GroundHeight.mark_material(Color.WHITE)
 var _ring_mesh := ImmediateMesh.new()
 var _ring_mi := MeshInstance3D.new()
 var _ring_material := GroundHeight.mark_material(Color.WHITE, true, GroundHeight.AREA_PRIORITY)
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 func _init() -> void:
@@ -136,7 +143,9 @@ func click(tool: String, rec: WorldMirror.Rec, at: Vector2) -> String:
 		cancel()
 		return ""
 	var limit := _limit(a, rec, kind)
-	if limit > 0.0 and a.pos.distance_to(rec.pos) > limit + 0.01 + _slack(a, rec, kind):
+	var nat := _nat()
+	var reach_ok: bool = nat.call(&"wire_reach_ok", a.pos, rec.pos, limit, _slack(a, rec, kind)) if nat != null else (limit <= 0.0 or a.pos.distance_to(rec.pos) <= limit + 0.01 + _slack(a, rec, kind))
+	if not reach_ok:
 		return "Wire can't reach that far"
 	model.wire(kind, from["end"], end_of(rec, at))
 	from = {"rec": rec, "end": end_of(rec, at), "at": _attach(rec, kind)}
@@ -148,9 +157,13 @@ func _sides_differ(rec: WorldMirror.Rec, first: Dictionary, at: Vector2) -> bool
 	var proto: ProtoDB.EntityProto = world.protos.entity(rec.proto_id)
 	if proto == null or not proto.type in ["arithmetic-combinator", "decider-combinator", "selector-combinator"]:
 		return false
+	var first_pos := Vector2(int(first["mx"]), int(first["my"])) / 256.0
+	var nat := _nat()
+	if nat != null:
+		return bool(nat.call(&"wire_sides_differ", first_pos, at, rec.pos, rec.dir))
 	var yaw := -Wire.direction_yaw(rec.dir)
 	var forward := Vector2(sin(yaw), -cos(yaw))
-	var a := (Vector2(int(first["mx"]), int(first["my"])) / 256.0 - rec.pos).dot(forward)
+	var a := (first_pos - rec.pos).dot(forward)
 	var b := (at - rec.pos).dot(forward)
 	return (a > 0.0) != (b > 0.0)
 
@@ -195,6 +208,13 @@ func update(tool: String, hovered: WorldMirror.Rec, at: Vector2, has_ground: boo
 
 ## The wire as a sagging ribbon, crossed so it shows from any side.
 func _span(a: Vector3, b: Vector3, color: Color) -> void:
+	var nat := _nat()
+	if nat != null:
+		var verts: PackedVector3Array = nat.call(&"wire_span_tris", a, b, SAG, 0.035)
+		for v in verts:
+			_mesh.surface_set_color(color)
+			_mesh.surface_add_vertex(v)
+		return
 	var length := a.distance_to(b)
 	var points: Array[Vector3] = []
 	for i in 13:
@@ -215,6 +235,13 @@ func _span(a: Vector3, b: Vector3, color: Color) -> void:
 
 
 func _ring(c: Vector3, r: float, color: Color) -> void:
+	var nat := _nat()
+	if nat != null:
+		var verts: PackedVector3Array = nat.call(&"wire_ring_tris", c, r, 0.06, RING_SEGMENTS)
+		for v in verts:
+			_ring_mesh.surface_set_color(color)
+			_ring_mesh.surface_add_vertex(v)
+		return
 	var w := 0.06
 	for i in RING_SEGMENTS:
 		var a0 := TAU * i / RING_SEGMENTS

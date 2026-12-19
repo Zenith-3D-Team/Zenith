@@ -159,12 +159,14 @@ local function send_info(c, s)
     -- Whether the force may mine with fluid (the "Uranium mining" research's effect): a drill with a fluid input over
     -- uranium ore is refused until then, as the build cursor shows it.
     mwf = get(f, "mining_with_fluid") and 1 or 0,
+    -- Q5: whether the force may deconstruct cliffs (`cliff_deconstruction_enabled`, cliff explosives researched).
+    cde = get(f, "cliff_deconstruction_enabled") and 1 or 0,
   }
   local main = c.get_main_inventory()
   info.slots = main and #main or 0
   local parts = {}
   for _, k in ipairs({ "craft", "mine", "run", "speed", "eqmv", "reach", "build", "rreach", "pick", "loot", "drop",
-      "invb", "eqinv", "trash", "hp", "hpb", "robots", "slots", "mwf" }) do
+      "invb", "eqinv", "trash", "hp", "hpb", "robots", "slots", "mwf", "cde" }) do
     parts[#parts + 1] = info[k]
   end
   local sig = table.concat(parts, ",")

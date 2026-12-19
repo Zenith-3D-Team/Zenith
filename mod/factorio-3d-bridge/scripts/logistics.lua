@@ -12,6 +12,7 @@ local space = require("scripts.space")
 local rate = require("scripts.rate")
 local robots = require("scripts.robots")
 local perf = require("scripts.perf")
+local tracker = require("scripts.tracker")
 
 local M = {}
 
@@ -416,6 +417,8 @@ function M.set_char_color(cmd)
     end)
   end
   M.send_color(c, true)
+  local ok_f, cf = pcall(function() return c.force end)
+  tracker.refresh_turrets(ok_f and cf or nil, okp and p or nil, color)
 end
 
 -- `ccol`: the character's colour as [r, g, b] in 0-255, when it changes.
@@ -1027,6 +1030,17 @@ function M.find_in_network(cmd)
   end)
   trim_list(locs, LNET_MAX_LOCS)
   transport.send_now({ t = "lnet_locs", id = id, si = si, l = locs })
+end
+
+tracker.listeners[#tracker.listeners + 1] = function(entity)
+  local s = storage and storage.f3d
+  if not s then
+    return
+  end
+  if not entity or not entity.valid or entity.type == "roboport" or entity.type == "logistic-container" then
+    s.ln_idle = nil
+    s.ln_tick = nil
+  end
 end
 
 function M.register()

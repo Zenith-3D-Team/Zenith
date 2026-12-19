@@ -43,7 +43,7 @@ def nr_sv(msgs, sid):
     return [r for r in ld_sched_of(msgs)["sv"] if r[0] == sid]
 
 
-for o in ("sched on", "sched_send on", "sched_loader on", "sched_noread on"):
+for o in ("sched_world off", "sched on", "sched_send on", "sched_loader on", "sched_noread on", "sched_observe on"):
     ld_opt(o)
 h = nr_join("lnr1", spl=False)
 fl = Line(LX, LY, fill=True)
@@ -191,7 +191,7 @@ check(nr_diff is None, f"two peers: the loaders' noread state in storage stays i
 g.storage = pa.storage
 g.next, g.pairs = nr_raw_next, nr_raw_pairs
 
-for o in ("sched_noread default", "sched_send default", "sched_loader default", "sched default"):
+for o in ("sched_observe default", "sched_noread default", "sched_send default", "sched_loader default", "sched_world default", "sched default"):
     ld_opt(o)
 send({"t": "bye"})
 tick(2)

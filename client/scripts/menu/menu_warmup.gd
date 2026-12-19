@@ -160,6 +160,9 @@ func progress_fraction() -> float:
 	return 1.0
 
 
+static var eta_rises := OS.get_cmdline_user_args().has("--boot-countdown=old")
+
+
 func eta_sec() -> float:
 	return _eta_sec
 
@@ -170,7 +173,9 @@ func _update_eta() -> void:
 	if elapsed < ETA_MIN_SEC or f <= 0.01:
 		return
 	var target := elapsed * (1.0 - f) / f
-	_eta_sec = target if _eta_sec < 0.0 else lerpf(maxf(0.0, _eta_sec - get_process_delta_time()), target, 0.1)
+	var next := target if _eta_sec < 0.0 else lerpf(maxf(0.0, _eta_sec - get_process_delta_time()), target, 0.1)
+	# Q3x: the time left only counts down (`--boot-countdown=old`: it follows the estimate up, as before).
+	_eta_sec = next if _eta_sec < 0.0 or eta_rises else minf(_eta_sec, next)
 
 
 func _update_status() -> void:

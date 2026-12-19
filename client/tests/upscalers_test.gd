@@ -66,6 +66,8 @@ func _initialize() -> void:
 	_test_consent()
 	_test_extension()
 	_test_upscale_inputs()
+	_test_midplay_watchdog()
+	_test_dlss_fit_scale_and_apply_window_order()
 	Upscalers.fake_caps = {}
 	print("UPSCALERS FAILS: %d" % fails)
 	TestEnv.clean()
@@ -222,8 +224,12 @@ func _test_fallback() -> void:
 	check(Settings.upscaler_in_effect() == "fsr4", "auto picks fsr4 on AMD D3D12")
 	var ortho_was: bool = Settings.camera_orthographic
 	Settings.camera_orthographic = true
+	check(not Settings.ortho_upscaler_fallback(), "default: vendor upscalers stay active in orthographic views")
 	check(Settings.scaling_mode_for(0.67, "fsr4") == Viewport.SCALING_3D_MODE_FSR
-		and Settings.scaling_mode_for(1.0, "fsr4") == Viewport.SCALING_3D_MODE_BILINEAR, "orthographic views: fsr4 falls back as FSR 2.2 does")
+		and Settings.scaling_mode_for(1.0, "fsr4") == Viewport.SCALING_3D_MODE_BILINEAR, "headless (no custom hook): fsr4 falls back as FSR 2.2 does in ortho")
+	Switches.set_test_args(PackedStringArray(["--ortho-upscaler=fallback"]))
+	check(Settings.ortho_upscaler_fallback(), "--ortho-upscaler=fallback enables vendor ortho fallback")
+	Switches.reset_cache()
 	Settings.camera_orthographic = ortho_was
 	# Bilinear / FSR 1 aren't temporal; above 100% nothing is.
 	Settings.set_value("graphics", "upscaler", "fsr1", false)
@@ -420,7 +426,7 @@ func _test_upscale_inputs() -> void:
 	check(bad.is_empty(), "DLSS fit, minimum = optimal over %d output/mode/rounding cases: %d drawn exactly at DLSS's size, the rest one axis on it (%s)" % [total, exact, bad])
 	# A Custom scale between modes: up to DLSS's maximum when its range goes above the optimal; a preset stays at optimal.
 	var custom := DlssHost.drawn_size(Vector2i(1920, 1080), DlssHost.fit(0.8, 2.0 / 3.0, Vector2i(1920, 1080), Vector2i(1280, 720), Vector2i(960, 540), Vector2i(1920, 1080), true))
-	check(custom == Vector2i(1536, 864), "DLSS fit: Custom 80% drawn at 80% within DLSS's range up to its maximum (%s)" % custom)
+	check(custom == Vector2i(1536, 864), "DLSS fit: Custom 80%% drawn at 80%% within DLSS's range up to its maximum (%s)" % custom)
 	var preset := DlssHost.drawn_size(Vector2i(1920, 1080), DlssHost.fit(0.8, 2.0 / 3.0, Vector2i(1920, 1080), Vector2i(1280, 720), Vector2i(960, 540), Vector2i(1920, 1080), false))
 	check(preset == Vector2i(1280, 720), "DLSS fit: a preset stays at DLSS's optimal (%s)" % preset)
 	var no_max := DlssHost.drawn_size(Vector2i(1920, 1080), DlssHost.fit(0.8, 2.0 / 3.0, Vector2i(1920, 1080), Vector2i(1280, 720), Vector2i(960, 540), Vector2i(1280, 720), true))
@@ -460,11 +466,20 @@ func _test_upscale_inputs() -> void:
 		d.call("set_fit_render_size", false)
 		var st: Dictionary = d.call("stats")
 		check(not bool(d.call("get_fill_motion_vectors")) and not bool(st.get("mv_fill", true)) and not bool(st.get("fit_render_size", true)), "native: DLSS's old behaviour behind the switches")
+		check(int(d.call("get_ortho_depth_mode")) == 0, "native: DLSS ortho depth mode defaults to 0 (persp)")
+		d.call("set_ortho_depth_mode", 1)
+		check(int(d.call("get_ortho_depth_mode")) == 1, "native: DLSS ortho depth mode can switch to 1 (raw)")
 	if ClassDB.class_exists(Upscalers.FSR_CLASS):
 		var f: Object = ClassDB.instantiate(Upscalers.FSR_CLASS)
 		check(bool(f.call("get_fill_motion_vectors")) and bool((f.call("stats") as Dictionary).get("mv_fill", false)), "native: AMD FSR fills motion vectors by default")
 		f.call("set_fill_motion_vectors", false)
 		check(not bool(f.call("get_fill_motion_vectors")), "native: AMD FSR's old behaviour behind --upscaler-mv=raw")
+		check(int(f.call("get_ortho_depth_mode")) == 0, "native: AMD FSR ortho depth mode defaults to 0 (persp)")
+		f.call("set_ortho_depth_mode", 1)
+		check(int(f.call("get_ortho_depth_mode")) == 1, "native: AMD FSR ortho depth mode can switch to 1 (raw)")
+	check(Switches.is_known("--ortho-upscaler=fallback") and Switches.is_known("--fsr-ortho-depth=raw")
+		and Switches.is_known("--dlss-ortho-depth=raw") and Switches.is_known("--f7-ortho=per-view"),
+		"ortho upscaler and F7 switches are registered")
 
 
 ## ZenithDlssUpscaler headless: the mode table, the runtime checks (missing files; a manifest that doesn't match),
@@ -606,3 +621,230 @@ func _test_vendor_dir() -> void:
 	var v := Upscalers.vendor_dir()
 	if v != "":
 		check(DirAccess.dir_exists_absolute(v), "the vendor folder found exists (%s)" % v)
+
+
+class _FakeUpscaler:
+	var attached := true
+	var detached := false
+	var data := {"frames": 0, "dispatched": 0, "evaluated": 0, "failures": 0, "create_failed": false, "gave_up": false, "oversized": 0, "problem": ""}
+
+	func is_attached() -> bool:
+		return attached
+
+	func detach() -> void:
+		attached = false
+		detached = true
+
+	func stats() -> Dictionary:
+		return data.duplicate()
+
+	func set_render_scale(_s: float) -> void:
+		pass
+
+
+## Q41: FsrHost & DlssHost keep watching at 30-frame cadence after startup and fall back to FSR 2.2
+## on consecutive mid-play failures or create_failed/gave_up; --upscaler-watchdog=off restores startup-only check.
+func _test_midplay_watchdog() -> void:
+	check(Switches.is_known("--upscaler-watchdog=off"), "--upscaler-watchdog is registered")
+	check(Upscalers.watchdog_enabled(), "upscaler watchdog is enabled by default")
+	var shader_txt := FileAccess.get_file_as_string("res://shaders/look_pass.gdshaderinc")
+	check(shader_txt.contains("isnan") and shader_txt.contains("isinf") and shader_txt.contains("finite_hdr"),
+		"look_pass.gdshaderinc sanitizes NaN and Inf HDR values")
+
+	var fsr_broken_was := FsrHost.broken
+	var fsr_why_was := FsrHost.broken_why
+	var dlss_broken_was := DlssHost.broken
+	var dlss_why_was := DlssHost.broken_why
+	var vp := SubViewport.new()
+	root.add_child(vp)
+
+	# 1. FsrHost: stays active after frame 1 dispatch, tolerates 1 transient check, falls back on 2 consecutive checks.
+	FsrHost.broken = false
+	FsrHost.broken_why = ""
+	var ffake := _FakeUpscaler.new()
+	var fhost: Node = FsrHost.new()
+	fhost.upscaler = ffake
+	fhost._vp = vp
+	fhost.set_process(true)
+	vp.add_child(fhost)
+	ffake.data["frames"] = 30
+	ffake.data["dispatched"] = 30
+	for _i in 30:
+		fhost._process(0.016)
+	check(fhost.is_processing() and not FsrHost.broken and not ffake.detached,
+		"FsrHost keeps watching after first dispatch")
+	ffake.data["frames"] = 60
+	ffake.data["failures"] = 30
+	ffake.data["problem"] = "ffxDispatch failed"
+	for _i in 30:
+		fhost._process(0.016)
+	check(not FsrHost.broken and not ffake.detached, "FsrHost does not fall back on a single failed check")
+	ffake.data["frames"] = 90
+	ffake.data["failures"] = 60
+	for _i in 30:
+		fhost._process(0.016)
+	check(FsrHost.broken and ffake.detached and not fhost.is_processing() and FsrHost.broken_why.contains("ffxDispatch failed"),
+		"FsrHost falls back to FSR 2.2 on consecutive mid-play failures (%s)" % FsrHost.broken_why)
+	fhost.queue_free()
+
+	# FsrHost create_failed mid-play triggers immediate fallback on the 30-frame check.
+	FsrHost.broken = false
+	FsrHost.broken_why = ""
+	var ffake2 := _FakeUpscaler.new()
+	var fhost2: Node = FsrHost.new()
+	fhost2.upscaler = ffake2
+	fhost2._vp = vp
+	fhost2.set_process(true)
+	vp.add_child(fhost2)
+	ffake2.data["frames"] = 30
+	ffake2.data["dispatched"] = 30
+	for _i in 30:
+		fhost2._process(0.016)
+	ffake2.data["frames"] = 60
+	ffake2.data["create_failed"] = true
+	ffake2.data["problem"] = "resize create failed"
+	for _i in 30:
+		fhost2._process(0.016)
+	check(FsrHost.broken and ffake2.detached, "FsrHost falls back when mid-play create_failed triggers")
+	fhost2.queue_free()
+
+	# FsrHost with --upscaler-watchdog=off stops _process() after first dispatch.
+	Switches.set_test_args(PackedStringArray(["--upscaler-watchdog=off"]))
+	FsrHost.broken = false
+	FsrHost.broken_why = ""
+	var ffake_off := _FakeUpscaler.new()
+	var fhost_off: Node = FsrHost.new()
+	fhost_off.upscaler = ffake_off
+	fhost_off._vp = vp
+	fhost_off.set_process(true)
+	vp.add_child(fhost_off)
+	ffake_off.data["frames"] = 30
+	ffake_off.data["dispatched"] = 30
+	for _i in 30:
+		fhost_off._process(0.016)
+	check(not fhost_off.is_processing() and not FsrHost.broken, "--upscaler-watchdog=off stops FsrHost _process() after dispatch")
+	fhost_off.queue_free()
+	Switches.reset_cache()
+
+	# 2. DlssHost: ignores oversized refit skips, falls back on consecutive mid-play evaluate failures.
+	DlssHost.broken = false
+	DlssHost.broken_why = ""
+	var dfake := _FakeUpscaler.new()
+	var dhost: Node = DlssHost.new()
+	dhost.upscaler = dfake
+	dhost._vp = vp
+	dhost.set_process(true)
+	vp.add_child(dhost)
+	dfake.data["frames"] = 30
+	dfake.data["evaluated"] = 30
+	for _i in 30:
+		dhost._process(0.016)
+	check(dhost.is_processing() and not DlssHost.broken, "DlssHost healthy after startup evaluate")
+	dfake.data["frames"] = 60
+	dfake.data["oversized"] = 30
+	for _i in 30:
+		dhost._process(0.016)
+	check(not DlssHost.broken and not dfake.detached, "DlssHost ignores deliberate oversized refit skips")
+	dfake.data["frames"] = 90
+	dfake.data["failures"] = 30
+	dfake.data["problem"] = "slEvaluateFeature failed"
+	for _i in 30:
+		dhost._process(0.016)
+	check(not DlssHost.broken, "DlssHost waits for 2 consecutive failed checks")
+	dfake.data["frames"] = 120
+	dfake.data["failures"] = 60
+	for _i in 30:
+		dhost._process(0.016)
+	check(DlssHost.broken and dfake.detached and not dhost.is_processing() and DlssHost.broken_why.contains("slEvaluateFeature failed"),
+		"DlssHost falls back to FSR 2.2 on consecutive mid-play failures (%s)" % DlssHost.broken_why)
+	dhost.queue_free()
+
+	# DlssHost with --upscaler-watchdog=off ignores mid-play evaluate failures once evaluated > 0.
+	Switches.set_test_args(PackedStringArray(["--upscaler-watchdog=off"]))
+	DlssHost.broken = false
+	DlssHost.broken_why = ""
+	var dfake_off := _FakeUpscaler.new()
+	var dhost_off: Node = DlssHost.new()
+	dhost_off.upscaler = dfake_off
+	dhost_off._vp = vp
+	dhost_off.set_process(true)
+	vp.add_child(dhost_off)
+	dfake_off.data["frames"] = 30
+	dfake_off.data["evaluated"] = 30
+	for _i in 30:
+		dhost_off._process(0.016)
+	dfake_off.data["frames"] = 90
+	dfake_off.data["failures"] = 60
+	for _i in 60:
+		dhost_off._process(0.016)
+	check(not DlssHost.broken and not dfake_off.detached, "--upscaler-watchdog=off ignores post-startup DLSS failures")
+	dhost_off.queue_free()
+	Switches.reset_cache()
+
+	vp.queue_free()
+	FsrHost.broken = fsr_broken_was
+	FsrHost.broken_why = fsr_why_was
+	DlssHost.broken = dlss_broken_was
+	DlssHost.broken_why = dlss_why_was
+
+
+func _test_dlss_fit_scale_and_apply_window_order() -> void:
+	# 1. DlssHost.fit_scale() prioritizes immediate root.size over stale stats.output_size.
+	var vp := SubViewport.new()
+	vp.size = Vector2i(1920, 1080)
+	root.add_child(vp)
+	var host: Node = DlssHost.new()
+	host._vp = vp
+	var fake := _FakeUpscaler.new()
+	var mode_id := 1  # Quality
+	fake.data = {
+		"output_size": Vector2i(1280, 720),
+		"optimal_for": Vector2i(1280, 720),
+		"optimal_mode": mode_id,
+		"optimal_size": Vector2i(854, 480),
+		"min_size": Vector2i(640, 360),
+		"max_size": Vector2i(1280, 720),
+	}
+	host.upscaler = fake
+	host.set_meta(&"dlss_quality", "quality")
+	vp.add_child(host)
+	# Also verify the direct fit arithmetic when optimal_for mismatches root.size (unknown -> falls back to ratio against 1920x1080).
+	var fit_known_mismatch: float = DlssHost.fit(0.67, 0.6667, Vector2i(1920, 1080), Vector2i(), Vector2i(), Vector2i(), false)
+	var fit_stale_small: float = DlssHost.fit(0.67, 0.6667, Vector2i(1920, 1080), Vector2i(854, 480), Vector2i(640, 360), Vector2i(1280, 720), false)
+	check(fit_known_mismatch > 0.65 and fit_stale_small < 0.45,
+		"DlssHost.fit avoids shrinking 1920x1080 to stale 1280x720 optimal_size (%.4f vs %.4f)" % [fit_known_mismatch, fit_stale_small])
+	if ClassDB.class_exists(DlssHost.DLSS_CLASS):
+		var real_mode := int(ClassDB.class_call_static(DlssHost.DLSS_CLASS, "mode_for", "quality", 0.67))
+		var real_ratio := float(ClassDB.class_call_static(DlssHost.DLSS_CLASS, "mode_ratio", real_mode))
+		fake.data["optimal_mode"] = real_mode
+		var s_fit: float = DlssHost.fit_scale(vp, 0.67)
+		var drawn := DlssHost.drawn_size(vp.size, s_fit)
+		check(drawn.x <= roundi(float(vp.size.x) * real_ratio) + 1 and drawn.x > 1000,
+			"DlssHost.fit_scale uses immediate root.size %s instead of stale stats.output_size (fit=%.4f drawn=%s)" % [vp.size, s_fit, drawn])
+	var dh_src := FileAccess.get_file_as_string("res://scripts/menu/dlss_host.gd")
+	var fit_pos := dh_src.find("static func fit_scale(")
+	var fit_body := dh_src.substr(fit_pos, 900) if fit_pos >= 0 else ""
+	check(fit_body.contains("(root as Window).size") and fit_body.contains("(root as SubViewport).size")
+		and fit_body.contains("s.get(\"optimal_for\", Vector2i()) == output"),
+		"DlssHost.fit_scale() prioritizes root.size and requires optimal_for == output")
+	host.queue_free()
+	vp.queue_free()
+
+	# 2. Settings.apply_window() runs _apply_window_mode() BEFORE apply_window_scales/apply_antialiasing,
+	# and _apply_window_mode() writes _cfg directly (non-recursive).
+	var st_src := FileAccess.get_file_as_string("res://scripts/menu/settings.gd")
+	var aw_pos := st_src.find("static func apply_window(")
+	var wm_pos := st_src.find("static func _apply_window_mode(")
+	var aw_body := st_src.substr(aw_pos, wm_pos - aw_pos) if aw_pos >= 0 and wm_pos > aw_pos else ""
+	var wm_end := st_src.find("\nstatic func ", wm_pos + 10)
+	var wm_body := st_src.substr(wm_pos, wm_end - wm_pos) if wm_pos >= 0 and wm_end > wm_pos else ""
+	var idx_mode := aw_body.find("_apply_window_mode()")
+	var idx_scales := aw_body.find("apply_window_scales(root)")
+	var idx_aa := aw_body.find("apply_antialiasing(root)")
+	check(idx_mode >= 0 and idx_scales > idx_mode and idx_aa > idx_scales,
+		"Settings.apply_window() runs _apply_window_mode() before apply_window_scales() and apply_antialiasing() (%d < %d < %d)" % [idx_mode, idx_scales, idx_aa])
+	check(aw_body.count("apply_window_scales(root)") == 1 and aw_body.count("apply_antialiasing(root)") == 1,
+		"Settings.apply_window() applies scales and AA once (no duplicate pre-mode pass)")
+	check(wm_body.contains("_cfg.set_value(\"graphics\", \"resolution\", back)") and wm_body.contains("request_save()")
+		and wm_body.count("set_value(\"graphics\", \"resolution\", back)") == 1,
+		"Settings._apply_window_mode() writes _cfg + request_save() non-recursively")

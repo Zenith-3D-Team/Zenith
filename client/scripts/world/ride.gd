@@ -15,7 +15,6 @@ extends Node3D
 
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Rockets := preload("res://scripts/world/rockets.gd")
-const Visuals := preload("res://scripts/world/visuals.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 
 const BOARD_TIME := 1.2       # seconds to walk into the rocket
@@ -289,15 +288,16 @@ func _rocket(_delta: float) -> void:
 			if avatar != null:
 				avatar.visible = false
 	var ignition := 0.0
+	var profile: Rockets.LaunchProfile = rockets.profile_at(_ground) if rockets != null else Rockets.launch_profile()
 	if _ps == "awaiting_launch":
-		ignition = Rockets.ignition_at(_t)
+		ignition = Rockets.ignition_at(_t, profile)
 	elif _ps != "":
 		ignition = 1.0
 	if rockets != null:
 		rockets.drive(_ground, _height, ignition)  # false until the silo is in the world (a save loading): again next frame
 	# The camera waits while the rocket comes out of its shaft, then rises with it, tilting down to
 	# watch the ground fall away, and the view fades out high up.
-	var base := _height - Visuals.ROCKET_SINK
+	var base := _height - profile.sink
 	_place_anchor(_ground, maxf(2.0, base + 5.0))
 	var up := clampf(base / CLIMB_TILT_BY, 0.0, 1.0)
 	rig.cinematic(lerpf(22.0, 58.0, up), lerpf(55.0, 80.0, up))

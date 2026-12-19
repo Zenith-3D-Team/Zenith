@@ -396,6 +396,7 @@ func _terrain(api, host) -> void:
 		for x in 4:
 			img.set_pixel(x, y, Color(float(x), 0, 0))
 	t.set_heights(img, Vector2(-8, -8), 4.0)
+	GroundHeight.flush()
 	check(t.is_on() and t.area() == Rect2(-8, -8, 16, 16), "terrain: a 4 x 4 field of 4-tile texels covers 16 x 16 tiles: %s" % [t.area()])
 	var late := MeshInstance3D.new()
 	add_child(late)
@@ -416,6 +417,7 @@ func _terrain(api, host) -> void:
 	var told := img.duplicate() as Image
 	told.set_meta(&"lift_range", Vector2(-0.2, 7.3))
 	t.set_heights(told, Vector2(-8, -8), 4.0)
+	GroundHeight.flush()
 	check(GroundHeight.lift_range() == Vector2(-0.5, 7.5) and not GroundHeight.measuring() and late.extra_cull_margin == 7.5,
 		"terrain: a field's own lift_range is taken instead of measuring it: %s" % [GroundHeight.lift_range()])
 	t.clear()
@@ -423,6 +425,7 @@ func _terrain(api, host) -> void:
 	late.queue_free()
 	quad.queue_free()
 	t.set_heights(img, Vector2(-8, -8), 4.0)
+	GroundHeight.flush()
 	host.game_ended()
 	check(not t.is_on(), "terrain: the game's end clears the field")
 	host.game_started()
@@ -486,6 +489,14 @@ func _terrain(api, host) -> void:
 	world2.entities_changed.emit(Vector2i(2, 2))
 	var next_game: Array = t.take_changed_chunks()
 	check(next_game == [Vector2i(2, 2)], "terrain: the next game's changed chunks are heard: %s" % [next_game])
+	check(t.take_cliff_changed_chunks().is_empty(), "terrain: take_cliff_changed_chunks starts empty")
+	world2.cliff_changed.emit(Vector2i(0, 0))
+	world2.cliff_changed.emit(Vector2i(-1, 0))
+	world2.cliff_changed.emit(Vector2i(0, 0))
+	var cliff_chunks: Array = t.take_cliff_changed_chunks()
+	cliff_chunks.sort()
+	check(cliff_chunks == [Vector2i(-1, 0), Vector2i(0, 0)] and t.take_cliff_changed_chunks().is_empty(),
+		"terrain: take_cliff_changed_chunks returns deduplicated chunks and clears: %s" % [cliff_chunks])
 	(host.main as FakeMain).world = null
 	world2.queue_free()
 	world.queue_free()
@@ -1145,17 +1156,7 @@ func _game_link(api, host) -> void:
 	Bridge.capture = null
 	Bridge.connected = was_connected
 	Bridge.link_version = was_link
-	# The sprint pair's add-on (Zenith-Sprint's clone, AddonSources): its addon.json is good, its script loads.
-	var sprint_dir: String = AddonSources.find("sprint")
-	if sprint_dir == "":
-		check(not AddonSources.required(), AddonSources.skip_note("sprint"))
-	else:
-		var sprint: Array = AddonLoader.scan([[sprint_dir, "test"]]).filter(
-			func(s: Dictionary) -> bool: return s["id"] == "sprint")
-		var sprint_script = load(str(sprint[0]["dir"]).path_join("main.gd")) if not sprint.is_empty() and sprint[0]["ok"] else null
-		check(sprint_script is Script and (sprint_script as Script).can_instantiate(),
-			"api.game: the sprint add-on (Zenith-Sprint) is found, asks for 1.7 and its script loads: %s" % [sprint[0].get("problem", "") if not sprint.is_empty() else "not found"])
-	# The sprint add-on's key: a bare Shift can be a control's default. Since QOL E3 Zenith's
+	# A key bound to a bare Shift can be a control's default. Since QOL E3 Zenith's
 	# own "Activate tooltip" is a bare Shift (Factorio's default), so a global one clashes with it and is left
 	# unbound with a note; where the two never both work (an add-on's camera control) Shift is its default.
 	var probe: String = api.keys.add("shift_probe", "Shift alone", ["Shift"])

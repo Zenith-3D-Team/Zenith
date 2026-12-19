@@ -68,6 +68,9 @@ const QUALITY := [
 	["Custom", "custom", -1.0],
 ]
 
+## How many consecutive 30-frame watchdog checks with mid-play failure/stall trigger FSR 2.2 fallback.
+const WATCHDOG_FAIL_STREAK := 2
+
 ## Tests set this to a capability dictionary (see caps()) to fake a PC; empty: this PC's.
 static var fake_caps: Dictionary = {}
 static var _caps: Dictionary = {}
@@ -356,6 +359,42 @@ static func quality_for_scale(scale: float) -> String:
 		if float(q[2]) > 0.0 and absf(float(q[2]) - scale) < 0.005:
 			return str(q[1])
 	return "custom"
+
+
+## Whether the mid-play upscaler watchdog is enabled (--upscaler-watchdog=off restores startup-only check).
+static func watchdog_enabled() -> bool:
+	return Switches.on("--upscaler-watchdog", true)
+
+
+## Evaluates one 30-frame watchdog window on a running vendor upscaler (`dispatched` for FSR, `evaluated` for DLSS).
+## Returns "" if healthy or still starting up, or a failure reason once consecutive mid-play checks fail.
+static func watchdog_step(state: Dictionary, s: Dictionary, done_key: String, label: String, ignore_stall_key := "") -> String:
+	var done := int(s.get(done_key, 0))
+	var hw_frames := int(s.get("frames", 0))
+	var failures := int(s.get("failures", 0))
+	var ignored := int(s.get(ignore_stall_key, 0)) if ignore_stall_key != "" else 0
+	var d_frames := hw_frames - int(state.get("frames", 0))
+	var d_done := done - int(state.get("done", 0))
+	var d_failures := failures - int(state.get("failures", 0))
+	var d_ignored := ignored - int(state.get("ignored", 0))
+	state["frames"] = hw_frames
+	state["done"] = done
+	state["failures"] = failures
+	state["ignored"] = ignored
+	if done <= 0:
+		return ""
+	if d_failures > 0 or (d_frames > 0 and d_done <= 0 and d_ignored <= 0):
+		var streak := int(state.get("streak", 0)) + 1
+		state["streak"] = streak
+		var why := str(s.get("problem", ""))
+		if why == "":
+			why = "stalled (%d frames, 0 %s)" % [d_frames, done_key]
+		print("Upscaling: %s mid-play check #%d/%d failed (%s, stats=%s)" % [label, streak, WATCHDOG_FAIL_STREAK, why, s])
+		if streak >= WATCHDOG_FAIL_STREAK:
+			return "%s stopped (%s)" % [label, why]
+	elif d_done > 0:
+		state["streak"] = 0
+	return ""
 
 
 ## Upscaling quality's menu choices [label, value]: "Native AA (100%)" .. "Ultra Performance (33%)", "Custom".

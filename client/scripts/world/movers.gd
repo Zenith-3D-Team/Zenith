@@ -30,6 +30,7 @@ const Probing := preload("res://scripts/debug/probing.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const VehicleLights := preload("res://scripts/world/vehicle_lights.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Wire := preload("res://scripts/util/wire.gd")
 
 const MISSING_FRAMES := 3
 const FOLLOW_RATE := 15.0
@@ -94,10 +95,39 @@ const CARD_STILL := 0.002
 class Mover:
 	var unit := 0
 	var node: Node3D
-	var target := Vector3.ZERO
-	var yaw_goal := 0.0
-	var oriented := false
-	var last_orient := WireDecode.NO_ORIENTATION
+	var pick_r := -1.0  # pick_ray's bounding sphere radius (its box's half diagonal, grown), -1 not yet known
+	var pick_c := Vector3.ZERO  # that box's centre, in the node's space
+	var pick_kids := -1  # the node's child count when pick_r was measured
+	var pick_frame := -1  # _frame when pick_r was measured
+	var _nat: RefCounted = null
+	var _target := Vector3.ZERO
+	var target: Vector3:
+		get:
+			return _nat.mv_get_target(unit) if _nat != null else _target
+		set(v):
+			_target = v
+			if _nat != null:
+				_nat.mv_set_target(unit, v)
+	var _yaw_goal := 0.0
+	var yaw_goal: float:
+		get:
+			return float(_nat.mv_get_yaw_goal(unit)) if _nat != null else _yaw_goal
+		set(v):
+			_yaw_goal = v
+			if _nat != null:
+				_nat.mv_set_yaw_goal(unit, v)
+	var _oriented := false
+	var oriented: bool:
+		get:
+			return bool(_nat.mv_get_oriented(unit)) if _nat != null else _oriented
+		set(v):
+			_oriented = v
+	var _last_orient := WireDecode.NO_ORIENTATION
+	var last_orient: int:
+		get:
+			return int(_nat.mv_get_last_orient(unit)) if _nat != null else _last_orient
+		set(v):
+			_last_orient = v
 	var missing := 0
 	var enemy := false
 	var robot := false
@@ -107,10 +137,12 @@ class Mover:
 	var type := ""  # its prototype's type
 	var height := 0.0  # Visuals.flying_height of its type
 	var on_rails := false  # rolling stock: drawn at the rails' height under it (elevated, ramps)
+	var painted := false  # whether _paint has applied f3d_paint to this mover's MeshInstance3D(s)
+	var painted_color := Color(1.0, 1.0, 1.0, 0.0)
 	var rail_h := 0.0
 	## Wheels (a car's, a train's axles): [MeshInstance3D, AnimPart, radius, steers, turn].
 	var wheels: Array = []
-	## Front fenders / steering linkages (`anim_steer_front`): [MeshInstance3D, AnimPart].
+	## Front fenders / steering linkages (`anim_steer_front`): [MeshInstance3D, AnimPart, gain, inverse].
 	var steers: Array = []
 	var steer := 0.0
 	## Emissive headlight meshes (`anim_headlight`), lit in sync with VehicleLights.
@@ -128,17 +160,64 @@ class Mover:
 	var light_moved := -1.0e9
 
 	var proto_id := 0
-	var fixed := Vector2i.ZERO  # the latest position as sent, for commands that name the mover
+	var _fixed := Vector2i.ZERO  # the latest position as sent, for commands that name the mover
+	var fixed: Vector2i:
+		get:
+			return _nat.mv_get_fixed(unit) if _nat != null else _fixed
+		set(v):
+			_fixed = v
 	## The last few positions it moved to and their ticks, oldest first (messages can arrive in
 	## bursts). Only changes are kept: Factorio moves robots' (and asteroids') reported position
 	## about every 20 ticks, a tile at a time (2.1.23), though it draws them gliding.
-	var ticks: Array[float] = []
-	var spots: Array[Vector3] = []
+	var _ticks: Array[float] = []
+	var ticks: Array[float]:
+		get:
+			if _nat != null:
+				var out: Array[float] = []
+				for tv in _nat.mv_get_ticks(unit):
+					out.append(float(tv))
+				return out
+			return _ticks
+		set(v):
+			_ticks = v
+	var _spots: Array[Vector3] = []
+	var spots: Array[Vector3]:
+		get:
+			if _nat != null:
+				var out: Array[Vector3] = []
+				for sv in _nat.mv_get_spots(unit):
+					out.append(sv as Vector3)
+				return out
+			return _spots
+		set(v):
+			_spots = v
 	## Ticks between its position changes, measured: 2 for a car, about 20 for a robot.
-	var key_gap := 2.0
-	var lag := -1.0  # ticks behind the clock it is drawn, eased (_process_movers)
-	var from := Vector3.ZERO  # the position before the newest (its direction of travel)
-	var to_tick := -1.0
+	var _key_gap := 2.0
+	var key_gap: float:
+		get:
+			return float(_nat.mv_get_key_gap(unit)) if _nat != null else _key_gap
+		set(v):
+			_key_gap = v
+	var _lag := -1.0  # ticks behind the clock it is drawn, eased (_process_movers)
+	var lag: float:
+		get:
+			return float(_nat.mv_get_lag(unit)) if _nat != null else _lag
+		set(v):
+			_lag = v
+	var _from := Vector3.ZERO  # the position before the newest (its direction of travel)
+	var from: Vector3:
+		get:
+			return _nat.mv_get_from(unit) if _nat != null else _from
+		set(v):
+			_from = v
+	var _to_tick := -1.0
+	var to_tick: float:
+		get:
+			return float(_nat.mv_get_to_tick(unit)) if _nat != null else _to_tick
+		set(v):
+			_to_tick = v
+			if _nat != null:
+				_nat.mv_set_to_tick(unit, v)
 	var fogged := false  # hidden by the remote view where no radar sees
 	## Drawn by creatures.gd; `stagger` spreads far ones' updates over frames (_process_movers).
 	var creature := false
@@ -147,7 +226,12 @@ class Mover:
 	var slot := -1
 	var rec_flags := 0  # its record's flags (BUILDER, ANIMATED, CARGO; HIDDEN is `fogged`)
 	var kind := Vector4.ZERO  # its record's kind values (creatures: gait seed, radians a tile, bob scale)
-	var walked := 0.0  # tiles it walked to its newest position (creatures' gait)
+	var _walked := 0.0  # tiles it walked to its newest position (creatures' gait)
+	var walked: float:
+		get:
+			return float(_nat.mv_get_walked(unit)) if _nat != null else _walked
+		set(v):
+			_walked = v
 	var recorded := false  # its record has been written (it has a position)
 	var cell := Vector2i(1 << 30, 0)  # its cell in _robot_grid (GPU-drawn robots)
 	## A mod's mover without a model: its own Factorio picture on a card (_update_card), or null.
@@ -189,6 +273,15 @@ class Mover:
 
 ## --mover-pick-all: scan GPU-drawn movers too in pick/pick_ray/units_of_type/set_night instead of _node_movers alone.
 static var pick_node_movers := not (Switches.has("--mover-pick-all"))
+## --mover-pick-sphere=off: every vehicle and wagon's pick box built (its meshes' boxes merged) and tested against
+## the mouse's ray every frame, as before. On: a mover whose kept bounding sphere (its pick box's, grown by
+## PICK_SPHERE_GROW and measured again when its children change or every PICK_SPHERE_FRAMES frames) the ray
+## misses is skipped before that; the movers it can hit are tested as before, so the same one is picked.
+static var pick_sphere := Switches.on("--mover-pick-sphere")
+const PICK_SPHERE_GROW := 1.25
+const PICK_SPHERE_FRAMES := 30
+## Movers given the exact box test in pick_ray (tests).
+var pick_box_tests := 0
 
 var protos: ProtoDB:
 	set(value):
@@ -220,8 +313,9 @@ var fog: Node3D = null
 var _movers := {}  # unit -> Mover
 var _sim_movers := {}  # unit -> Mover (simulated worker robots driven by `rb`)
 var _follow_movers := {}  # unit -> Mover (`FOLLOW` targets steered dynamically)
-var _sim_sweep_list: Array = []
-var _sim_sweep_at := 0
+## The simulated robots' grid sweep's own copy of their state (RobotSweepNative, lt-main-trim step 2): told by
+## _sim_put and the set_* calls next to each change of a field it reads.
+var _sweep: RefCounted = _make_sweep()
 ## Entity properties overlay from ui_model.gd (robot flight speeds/energy multipliers).
 var eprops := {}
 var robot_speed_mult := 1.0
@@ -263,6 +357,15 @@ var _robot_grid := {}
 var _fogging := false
 var _fog_list: Array = []  # GPU-drawn movers' units, checked against the fog a slice a frame
 var _fog_at := 0
+## Pool locomotive SpotLight3Ds to nearest LOCO_LIGHT_POOL_MAX active locomotives (--loco-light-pool=off: 2 per train).
+static var loco_light_pool_default := Switches.on("--loco-light-pool")
+var loco_light_pool := loco_light_pool_default
+const LOCO_LIGHT_POOL_MAX := 4
+var _locos := {}  # unit -> Mover
+var _loco_holders := {}  # unit -> Mover currently holding a pooled [left, right] pair
+var _loco_free_pool: Array = []  # Array of [SpotLight3D, SpotLight3D]
+var _loco_cands: Array = []  # reusable sort list for _update_loco_lights
+static var _loco_cmp := func(a: Array, b: Array) -> bool: return float(a[0]) < float(b[0])
 var _beam := 0.0  # how much the headlights show (Avatar.beam of the night)
 var _frame_tick := -1
 ## The game's tick as the client reckons it, run on at the game's measured rate (game_clock.gd).
@@ -304,19 +407,35 @@ const RAILS_WAKE_FRAMES := 121
 var still_skipped := 0
 ## How close to its goal a settled mover's yaw, pitch and steering must be (radians).
 const SETTLE_ANGLE := 0.0001
-## M2: rolling stock's bogie points go to MoversNative.rail_heights in one call a frame, over its copy
-## of world.gd's per-chunk rail index (_rail_grid, copied again whenever world.gd builds a new one);
-## --native-rail-height=off: world.rail_height twice per mover in GDScript, as before. Per layer (tests).
-static var native_rail_default := not Switches.has("--native-rail-height=off")
-var native_rail := native_rail_default
-## M3: the simulated robots' grid sweep takes its slice's positions in one MoversNative.positions call;
-## --native-mover-sweep=off: MoverRecords.position per robot, as before. Per layer (tests).
-static var native_sweep_default := not Switches.has("--native-mover-sweep=off")
-var native_sweep := native_sweep_default
+## P6b: an `mv` message's JSON records unpacked (deltas added) and an `rb` list's units listed by
+## MoversNative.mv_unpack / rb_units in one call; `--native-movers-ingest=off`: the GDScript loops, as before.
+## (`_update` / `_update_sim` keep their GDScript Mover state: only the message walk is native.) Per layer (tests).
+static var native_ingest_default := not Switches.has("--native-movers-ingest=off")
+var native_ingest := native_ingest_default
+var _ing_nat: RefCounted
+var _ing_nat_tried := false
+## P6b: `_update_sim` runs within `sim_usec` a frame (--movers-sim-usec=<n>, 2,000; 0 = no limit); the records of
+## a burst past it wait in _sim_queue, oldest message first, and run in the frames after. A robot not yet
+## updated keeps flying its last leg (_eval_sim_pos_at goes on along it, then holds the leg's end), a new one
+## shows when its record runs (<= a few frames). `--movers-sim-budget=off`: every record at once, as before.
+static var sim_budget_default := not Switches.has("--movers-sim-budget=off")
+static var sim_usec := 2000
+var sim_budget := sim_budget_default
+## No record waits longer than this many frames: a frame runs at least the waiting records / the frames left
+## to the oldest message's limit (the budget grows with the backlog), so sustained overload gives steady frames
+## and robots at most SIM_MAX_AGE frames behind, never a one-frame backlog.
+const SIM_MAX_AGE := 4
+var _sim_queue: Array = []  # [list, next index, k, frame queued, serial] per message
+var _sim_queued := 0  # records waiting in _sim_queue
+var _sim_serial := 0  # the last queued message's number
+var _sim_removed := {}  # unit -> the _sim_serial when `g` removed it: older queued records of it are skipped
+## Records that went to the queue (tests, probes).
+var sim_deferred := 0
 ## How often chunks no train has needed are dropped from the native rail copy (frames).
 const RAIL_PRUNE_FRAMES := 600
 var _rail_nat: RefCounted  # this layer's own MoversNative (it holds the rail copy)
 var _rail_nat_tried := false
+var _mv_nat: RefCounted = null  # this layer's own MoversNative for bulk mv ingest
 var _rail_known := {}  # chunk -> the _rail_grid Dictionary copied into _rail_nat
 var _rail_used := {}  # chunk -> the frame a train last needed it
 var _rail_pruned := 0
@@ -351,11 +470,19 @@ var build_deferred := 0
 ## Off (default): measured, the one growth lands in the `mv` frame (9.4 ms against 5.6) and the doublings
 ## stayed under that frame unloaded (10-37 ms only under load), so the longest frame was not better.
 static var presize_default := Switches.has("--movers-presize=on")
+## --train-paint=old: old multiply tint for rolling stock instead of chroma-masked paint (Q20).
+static var old_train_paint := Switches.value("--train-paint") == "old"
 var presize := presize_default
 var _presized := 0  # how many pending the stores were given room for
 var _refresh_due := false  # robots' batches still to be made again on a new mesh (robots.refresh)
 var _frame_f := -1.0
 var _stale_gap := 60.0
+## Rolling stock unit -> player-set Color from `tr` messages (Q20).
+var _stock_colors: Dictionary = {}
+
+
+func _init() -> void:
+	_mv_nat = MoverRecords.new_store()
 
 
 func _ready() -> void:
@@ -373,6 +500,32 @@ func _ready() -> void:
 	add_child(robot_items)
 	creatures.pose_source = records.state
 	creatures.records = records
+	creatures.stride_changed.connect(_on_stride_changed)
+
+
+## Parses `tr` optional 8th element `cols` into `_stock_colors` and repaints any already-dressed
+## rolling stock whose colour changed (Q20). Routed from `main.gd:_on_message` so preloading
+## `movers.gd` in headless `-s` SceneTree tests never touches the `Bridge` autoload directly.
+func handle_trains(msg: Dictionary) -> void:
+	for r in Wire.array(msg.get("l")):
+		if not (r is Array) or r.size() < 8:
+			continue
+		var raw_units := Wire.array(r[6])
+		var raw_cols := Wire.array(r[7])
+		var n := mini(raw_units.size(), raw_cols.size())
+		for i in n:
+			var unit := int(raw_units[i])
+			var packed := int(raw_cols[i])
+			var had: bool = _stock_colors.has(unit)
+			var col := Color8((packed >> 16) & 255, (packed >> 8) & 255, packed & 255) if packed >= 0 \
+				else Color(1.0, 1.0, 1.0, 0.0)
+			var changed: bool = not had or _stock_colors[unit] != col
+			if changed:
+				_stock_colors[unit] = col
+			var m: Mover = _movers.get(unit)
+			if m != null and m.on_rails and m.card == null and is_instance_valid(m.node) \
+					and (changed or not m.painted or m.painted_color != col):
+				_paint(unit, m)
 
 
 func reset() -> void:
@@ -381,19 +534,28 @@ func reset() -> void:
 	_free_docking()
 	_movers.clear()
 	_sim_movers.clear()
+	_sweep.clear()
+	_sim_queue.clear()
+	_sim_queued = 0
+	_sim_removed.clear()
 	_follow_movers.clear()
-	_sim_sweep_list.clear()
-	_sim_sweep_at = 0
 	_type_counts.clear()
 	_gpu_type_counts.clear()
 	_node_movers.clear()
 	_robot_grid.clear()
 	_fog_list.clear()
+	_locos.clear()
+	_loco_holders.clear()
+	for pair_var in _loco_free_pool:
+		for h: SpotLight3D in (pair_var as Array):
+			if is_instance_valid(h):
+				h.visible = false
 	_seen.clear()
 	_waiting.clear()
 	_lit.clear()
 	_to_dress.clear()
 	_pending.clear()
+	_stock_colors.clear()
 	_presized = 0
 	_refresh_due = false
 	_frame_tick = -1
@@ -409,6 +571,8 @@ func reset() -> void:
 	_rail_used.clear()
 	if _rail_nat != null:
 		_rail_nat.call("clear_rails")
+	if _mv_nat != null:
+		_mv_nat.mv_clear()
 
 
 func count() -> int:
@@ -421,6 +585,11 @@ func _notification(what: int) -> void:
 		for m: Mover in _movers.values():
 			if is_instance_valid(m.node) and not m.node.is_inside_tree():
 				m.node.free()
+		for pair_var in _loco_free_pool:
+			for h: SpotLight3D in (pair_var as Array):
+				if is_instance_valid(h) and not h.is_inside_tree():
+					h.free()
+		_loco_free_pool.clear()
 		_free_docking()
 
 
@@ -441,13 +610,28 @@ func handle(msg: Dictionary) -> void:
 	_frame_f = float(_frame_tick)
 	_stale_gap = maxf(60.0, clock.gap * 4.0)
 	var list = msg.get("l")
-	if WireDecode.packed(list):
+	var packed := WireDecode.packed(list)
+	if not packed and not (list is Array):
+		return
+	var deltas := false if packed else (int(msg.get("z", 0)) == 1)
+	if native_ingest and _mv_nat != null:
+		_ingest_native(list, deltas)
+		_presize_pending()
+		return
+	if packed:
 		_handle_packed(list)
 		return
-	if not (list is Array):
-		return
 	# z = 1: a record's first four numbers are the differences from the record before it.
-	var deltas := int(msg.get("z", 0)) == 1
+	var ing := _unpack_native()
+	if ing != null:
+		var flat: PackedInt64Array = ing.mv_unpack(list, deltas)
+		var fi := 0
+		var fn := flat.size() - 4
+		while fi < fn:
+			_update(flat[fi], flat[fi + 1], flat[fi + 2], flat[fi + 3], flat[fi + 4])
+			fi += 5
+		_presize_pending()
+		return
 	var unit := 0
 	var proto := 0
 	var x := 0
@@ -467,6 +651,50 @@ func handle(msg: Dictionary) -> void:
 				y = int(r[3])
 			_update(unit, proto, x, y, int(r[4]) if r.size() >= 5 else WireDecode.NO_ORIENTATION)
 	_presize_pending()
+
+
+func _ingest_native(list: Variant, deltas: bool) -> void:
+	var tick := _frame_f if _frame_f >= 0.0 else float(_frame_tick)
+	var res: Array = _mv_nat.mv_ingest(list, deltas, puppet_unit, tick, _stale_gap,
+		clock.tick, clock.gap, clock.gap_goal(), clock.ease, GameClock.DELAY_SENDS,
+		TELEPORT, TRAIN_SPEED, STILL_TICKS, GRID, _fogging, records.store())
+	var grid_moves: PackedInt32Array = res[1]
+	if not grid_moves.is_empty():
+		var gi := 0
+		var gn := grid_moves.size()
+		while gi + 2 < gn:
+			var gm: Mover = _movers.get(grid_moves[gi])
+			if gm != null:
+				_move_in_grid(gm, Vector2i(grid_moves[gi + 1], grid_moves[gi + 2]))
+			gi += 3
+	var cr_placed: PackedFloat32Array = res[2]
+	if not cr_placed.is_empty():
+		var ci := 0
+		var cn := cr_placed.size()
+		while ci + 3 < cn:
+			creatures.placed(int(cr_placed[ci]), Vector3(cr_placed[ci + 1], cr_placed[ci + 2], cr_placed[ci + 3]))
+			ci += 4
+	var fog_checks: PackedFloat32Array = res[3]
+	if _fogging and not fog_checks.is_empty():
+		var fi := 0
+		var fn := fog_checks.size()
+		while fi + 2 < fn:
+			var fm: Mover = _movers.get(int(fog_checks[fi]))
+			if fm != null and fm.slot >= 0:
+				var hide: bool = not fog.seen(Vector2(fog_checks[fi + 1], fog_checks[fi + 2]))
+				if hide != fm.fogged:
+					fm.fogged = hide
+					records.set_flag(fm.slot, MoverRecords.HIDDEN, hide)
+					_mv_nat.mv_set_fogged(fm.unit, hide)
+					if fm.bot != null:
+						fm.bot.hidden = hide
+			fi += 3
+	var fallback: PackedInt32Array = res[0]
+	var i := 0
+	var n := fallback.size()
+	while i + 4 < n:
+		_update(fallback[i], fallback[i + 1], fallback[i + 2], fallback[i + 3], fallback[i + 4])
+		i += 5
 
 
 ## A binary frame's movers: whole records of WireDecode.MV_STRIDE numbers, read straight from the packed list.
@@ -498,28 +726,49 @@ func _presize_pending() -> void:
 	Probing.add("mv_presize", t0)
 
 
+func _remove_unseen_mover(unit: int, m: Mover) -> void:
+	creatures.remove(unit)
+	_free(m)
+	_count_type(m.type, -1)
+	_movers.erase(unit)
+	_node_movers.erase(unit)
+	_lit.erase(unit)
+	_waiting.erase(unit)
+	vehicles.detach(unit)
+	if m.robot and RobotItems.WORKER_TYPES.has(m.type):
+		robot_items.mark_dirty()
+
+
 func _end_frame() -> void:
 	if _frame_tick < 0:
 		return
-	for unit in _movers.keys():
-		var m: Mover = _movers[unit]
-		if m.sim:
-			continue
-		if _seen.has(unit):
-			m.missing = 0
-		else:
-			m.missing += 1
-			if m.missing >= MISSING_FRAMES:
-				creatures.remove(unit)
-				_free(m)
-				_count_type(m.type, -1)
-				_movers.erase(unit)
-				_node_movers.erase(unit)
-				_lit.erase(unit)
-				_waiting.erase(unit)
-				vehicles.detach(unit)
-				if m.robot and RobotItems.WORKER_TYPES.has(m.type):
-					robot_items.mark_dirty()
+	if _mv_nat != null:
+		var gone_gpu: PackedInt32Array = _mv_nat.mv_end_frame(MISSING_FRAMES)
+		for unit in gone_gpu:
+			var mg: Mover = _movers.get(unit)
+			if mg != null:
+				_remove_unseen_mover(unit, mg)
+		for unit in _node_movers.keys():
+			var m: Mover = _node_movers.get(unit)
+			if m == null or m.sim:
+				continue
+			if _seen.has(unit):
+				m.missing = 0
+			else:
+				m.missing += 1
+				if m.missing >= MISSING_FRAMES:
+					_remove_unseen_mover(unit, m)
+	else:
+		for unit in _movers.keys():
+			var m: Mover = _movers[unit]
+			if m.sim:
+				continue
+			if _seen.has(unit):
+				m.missing = 0
+			else:
+				m.missing += 1
+				if m.missing >= MISSING_FRAMES:
+					_remove_unseen_mover(unit, m)
 	if not _pending.is_empty():
 		for unit in _pending.keys():
 			if _seen.has(unit):
@@ -539,6 +788,20 @@ func _update(unit: int, proto_id: int, x: int, y: int, orient: int) -> void:
 		return
 	_seen[unit] = true
 	var m: Mover = _movers.get(unit)
+	if m != null and m._nat != null:
+		m._ticks = m.ticks
+		m._spots = m.spots
+		m._target = m.target
+		m._from = m.from
+		m._fixed = m.fixed
+		m._last_orient = m.last_orient
+		m._oriented = m.oriented
+		m._to_tick = m.to_tick
+		m._yaw_goal = m.yaw_goal
+		m._key_gap = m.key_gap
+		m._lag = m.lag
+		m._walked = m.walked
+		m._nat = null
 	var tick := _frame_f if _frame_f >= 0.0 else float(_frame_tick)
 	var stale_gap := _stale_gap if _frame_f >= 0.0 else maxf(60.0, clock.gap * 4.0)
 	if m != null and m.proto_id == proto_id and m.to_tick >= 0.0 and x == m.fixed.x and y == m.fixed.y \
@@ -595,6 +858,7 @@ func _update(unit: int, proto_id: int, x: int, y: int, orient: int) -> void:
 				_to_dress[unit] = true
 				dress_deferred += 1
 			else:
+				m.on_rails = ROLLING_STOCK.has(proto.type)
 				var td := Time.get_ticks_usec()
 				add_child(m.node)
 				_dress(unit, m, proto)
@@ -666,6 +930,8 @@ func _update(unit: int, proto_id: int, x: int, y: int, orient: int) -> void:
 			m.yaw_goal = atan2(-sx, -sz)
 	if m.slot >= 0 and (changed or absf(m.yaw_goal - goal_was) > 0.0001):
 		_write(m, fresh)
+	if m.slot >= 0 and not m.sim:
+		_sync_mv_track(m)
 
 
 ## Writes a GPU-drawn mover's record (mover_records.gd) from its history: its last four positions and
@@ -692,6 +958,7 @@ func _write(m: Mover, fresh: bool) -> void:
 	if fresh and m.oriented:
 		yaw0 = m.yaw_goal
 	m.recorded = true
+	_sweep.set_recorded(m.unit, true)
 	m.lag = l0
 	var flags := m.rec_flags | (MoverRecords.HIDDEN if m.fogged else 0)
 	# The lag eases as _process_movers eases a node mover's: towards two of the clock's gaps or a gap
@@ -715,16 +982,32 @@ func _drawn_now(m: Mover) -> Vector3:
 	return records.position(m.slot)
 
 
-func _place_in_grid(m: Mover) -> void:
-	var cell := Vector2i(floori(m.target.x / GRID), floori(m.target.z / GRID))
+func _sync_mv_track(m: Mover) -> void:
+	if _mv_nat == null or m.slot < 0 or m.sim:
+		return
+	m._nat = null
+	_mv_nat.mv_register(m.unit, m.proto_id, m._fixed.x, m._fixed.y, m._last_orient, m._oriented,
+		m.slot, m.rec_flags, m.height, m.kind, m._to_tick, m._yaw_goal, m._key_gap, m._lag,
+		m._walked, m.fogged, m.recorded, m.bot != null, m.creature, m._ticks, m._spots,
+		m._target, m._from, m.cell.x, m.cell.y)
+	m._nat = _mv_nat
+
+
+func _move_in_grid(m: Mover, cell: Vector2i) -> void:
 	if cell == m.cell:
 		return
 	_leave_grid(m)
 	m.cell = cell
+	_sweep.set_cell(m.unit, cell)
 	var list: Dictionary = _robot_grid.get(cell, {})
 	if list.is_empty():
 		_robot_grid[cell] = list
 	list[m] = true
+
+
+func _place_in_grid(m: Mover) -> void:
+	var t := m.target
+	_move_in_grid(m, Vector2i(floori(t.x / GRID), floori(t.z / GRID)))
 
 
 func _leave_grid(m: Mover) -> void:
@@ -733,13 +1016,17 @@ func _leave_grid(m: Mover) -> void:
 	if old.is_empty():
 		_robot_grid.erase(m.cell)
 	m.cell = Vector2i(1 << 30, 0)
+	_sweep.set_cell(m.unit, m.cell)
 
 
 func _fog_check(m: Mover) -> void:
-	var hide: bool = _fogging and not fog.seen(Vector2(m.target.x, m.target.z))
+	var t := m.target
+	var hide: bool = _fogging and not fog.seen(Vector2(t.x, t.z))
 	if hide != m.fogged:
 		m.fogged = hide
 		records.set_flag(m.slot, MoverRecords.HIDDEN, hide)
+		if m._nat != null:
+			m._nat.mv_set_fogged(m.unit, hide)
 		if m.bot != null:
 			m.bot.hidden = hide
 		_sync_sim_charging(m)
@@ -750,6 +1037,11 @@ func _fog_check(m: Mover) -> void:
 func _fog_records(fogging: bool) -> void:
 	if fogging != _fogging:
 		_fogging = fogging
+		if fogging:  # (the sweep keeps simulated robots' positions to itself until the fog needs them)
+			for m: Mover in _sim_movers.values():
+				var swept: Variant = _sweep.target_of(m.unit)
+				if swept is Vector3:
+					m.target = swept
 		for m: Mover in _movers.values():
 			if m.slot >= 0:
 				_fog_check(m)
@@ -795,6 +1087,15 @@ func set_night(n: float) -> void:
 	if beam == _beam:
 		return
 	_beam = beam
+	if loco_light_pool:
+		for unit in _loco_holders:
+			var hm: Mover = _loco_holders[unit]
+			for h: SpotLight3D in hm.headlights:
+				h.light_energy = 7.0 * _beam
+				h.visible = _beam > 0.01
+		if _beam > 0.01 and _locos.size() > _loco_holders.size():
+			_update_loco_lights()
+		return
 	var src: Dictionary = _node_movers if pick_node_movers else _movers
 	for m in src.values():
 		for h: SpotLight3D in m.headlights:
@@ -807,17 +1108,129 @@ const HEADLIGHT_HEIGHT := 1.4
 const HEADLIGHT_AHEAD := -3.2
 
 
-func _add_headlights(m: Mover) -> void:
-	for side in [-0.6, 0.6]:
-		var h := SpotLight3D.new()
-		h.light_color = Color(1.0, 0.9, 0.9)
-		h.spot_range = 30.0
-		h.spot_angle = 18.0
-		h.spot_attenuation = 0.5
-		h.position = Vector3(side, HEADLIGHT_HEIGHT, HEADLIGHT_AHEAD)
+func _new_headlight(side: float) -> SpotLight3D:
+	var h := SpotLight3D.new()
+	h.light_color = Color(1.0, 0.9, 0.9)
+	h.spot_range = 30.0
+	h.spot_angle = 18.0
+	h.spot_attenuation = 0.5
+	h.position = Vector3(side, HEADLIGHT_HEIGHT, HEADLIGHT_AHEAD)
+	h.rotation.x = deg_to_rad(-6.0)
+	h.light_energy = 7.0 * _beam
+	h.visible = _beam > 0.01
+	return h
+
+
+func _acquire_loco_pair() -> Array:
+	if not _loco_free_pool.is_empty():
+		return _loco_free_pool.pop_back() as Array
+	return [_new_headlight(-0.6), _new_headlight(0.6)]
+
+
+func _attach_headlights(m: Mover, pair: Array) -> void:
+	var sides := [-0.6, 0.6]
+	for idx in 2:
+		var h: SpotLight3D = pair[idx]
+		h.position = Vector3(sides[idx], HEADLIGHT_HEIGHT, HEADLIGHT_AHEAD)
 		h.rotation.x = deg_to_rad(-6.0)
 		h.light_energy = 7.0 * _beam
 		h.visible = _beam > 0.01
+		m.node.add_child(h)
+		m.headlights.append(h)
+	_loco_holders[m.unit] = m
+
+
+func _release_headlights(m: Mover) -> void:
+	if m.headlights.is_empty():
+		_loco_holders.erase(m.unit)
+		return
+	var pair: Array = []
+	for h: SpotLight3D in m.headlights:
+		if is_instance_valid(h):
+			h.visible = false
+			if is_instance_valid(m.node) and h.get_parent() == m.node:
+				m.node.remove_child(h)
+			pair.append(h)
+	m.headlights.clear()
+	_loco_holders.erase(m.unit)
+	if pair.size() == 2:
+		_loco_free_pool.append(pair)
+
+
+func _loco_focus_xz() -> Vector2:
+	if world != null and world.has_method("focus"):
+		var wf: Variant = world.call("focus")
+		if wf is Vector2:
+			return wf as Vector2
+	if creatures.target != null:
+		return Vector2(creatures.target.position.x, creatures.target.position.z)
+	if is_inside_tree() and get_viewport() != null:
+		var cam := get_viewport().get_camera_3d()
+		if cam != null:
+			return Vector2(cam.global_position.x, cam.global_position.z)
+	return Vector2.ZERO
+
+
+func _update_loco_lights() -> void:
+	if not loco_light_pool:
+		return
+	if _beam <= 0.01 or _locos.is_empty():
+		for unit in _loco_holders.keys():
+			var hm: Mover = _loco_holders[unit]
+			for h: SpotLight3D in hm.headlights:
+				if is_instance_valid(h):
+					h.visible = false
+		return
+	if _locos.size() <= LOCO_LIGHT_POOL_MAX:
+		for unit in _locos:
+			var lm: Mover = _locos[unit]
+			var active := is_instance_valid(lm.node) and not lm.fogged
+			if active and lm.headlights.is_empty() and _loco_holders.size() < LOCO_LIGHT_POOL_MAX:
+				_attach_headlights(lm, _acquire_loco_pair())
+				_lift_headlights(lm)
+			elif not active and not lm.headlights.is_empty():
+				_release_headlights(lm)
+			elif active:
+				for h: SpotLight3D in lm.headlights:
+					h.light_energy = 7.0 * _beam
+					h.visible = true
+		return
+	var fxz := _loco_focus_xz()
+	_loco_cands.clear()
+	for unit in _locos:
+		var lm: Mover = _locos[unit]
+		if not is_instance_valid(lm.node) or lm.fogged:
+			continue
+		var d2 := Vector2(lm.node.position.x, lm.node.position.z).distance_squared_to(fxz)
+		_loco_cands.append([d2, lm])
+	_loco_cands.sort_custom(_loco_cmp)
+	var keep_n := mini(_loco_cands.size(), LOCO_LIGHT_POOL_MAX)
+	var want := {}
+	for i in keep_n:
+		var lm: Mover = _loco_cands[i][1]
+		want[lm.unit] = lm
+	for unit in _loco_holders.keys():
+		if not want.has(unit):
+			_release_headlights(_loco_holders[unit] as Mover)
+	for unit in want:
+		var lm: Mover = want[unit]
+		if lm.headlights.is_empty():
+			_attach_headlights(lm, _acquire_loco_pair())
+			_lift_headlights(lm)
+		else:
+			for h: SpotLight3D in lm.headlights:
+				h.light_energy = 7.0 * _beam
+				h.visible = true
+
+
+func _add_headlights(m: Mover) -> void:
+	if loco_light_pool:
+		_locos[m.unit] = m
+		if _loco_holders.size() < LOCO_LIGHT_POOL_MAX:
+			_attach_headlights(m, _acquire_loco_pair())
+		return
+	for side in [-0.6, 0.6]:
+		var h := _new_headlight(side)
 		m.node.add_child(h)
 		m.headlights.append(h)
 
@@ -881,6 +1294,7 @@ func remove(unit: int) -> void:
 		_count_type(m.type, -1)
 		_movers.erase(unit)
 		_sim_movers.erase(unit)
+		_sweep.erase(unit)
 		_follow_movers.erase(unit)
 		_node_movers.erase(unit)
 		_waiting.erase(unit)
@@ -1099,11 +1513,31 @@ func pick_ray(from: Vector3, dir: Vector3, types: Array) -> Array:
 			continue
 		if not is_instance_valid(m.node) or not m.node.is_inside_tree():
 			continue  # dressing put off (--movers-dress-new): global_transform would be identity
-		var box := pick_box(m.node, proto)
 		# All mover shaders lift by GroundHeight while m.node.position.y holds rail_h / flight height
 		# (rolling stock and spidertrons have empty lift_meshes because they lift per-vertex, not rigid).
 		var lift := GroundHeight.at(m.node.position.x, m.node.position.z)
 		var ray_from := from - Vector3(0.0, lift, 0.0)
+		var box: AABB
+		if pick_sphere:
+			var kids := m.node.get_child_count()
+			if m.pick_r < 0.0 or kids != m.pick_kids or _frame - m.pick_frame >= PICK_SPHERE_FRAMES or _frame < m.pick_frame:
+				box = pick_box(m.node, proto)
+				m.pick_c = box.get_center()
+				m.pick_r = box.size.length() * 0.5 * PICK_SPHERE_GROW + 0.25
+				m.pick_kids = kids
+				m.pick_frame = _frame
+			var gt := m.node.global_transform
+			var to_c := gt * m.pick_c - ray_from
+			var r := m.pick_r * maxf(gt.basis.get_scale().x, maxf(gt.basis.get_scale().y, gt.basis.get_scale().z))
+			if to_c.length_squared() > r * r:
+				var along := to_c.dot(ray_dir)
+				if along < 0.0 or (to_c - ray_dir * along).length_squared() > r * r:
+					continue
+			if box.size == Vector3.ZERO:
+				box = pick_box(m.node, proto)
+		else:
+			box = pick_box(m.node, proto)
+		pick_box_tests += 1
 		var inv := m.node.global_transform.affine_inverse()
 		var local_from := inv * ray_from
 		var local_dir := inv.basis * ray_dir
@@ -1210,6 +1644,8 @@ func friendly_near_moving(from: Vector3, max_range: float, lead: float, robots :
 
 ## A mover's speed in tiles a second from its last two positions as sent (0 with fewer, or standing).
 static func speed_of(m: Mover) -> float:
+	if m._nat != null:
+		return float(m._nat.mv_speed_of(m.unit))
 	var n := m.spots.size()
 	if n < 2 or m.ticks.size() < 2:
 		return 0.0
@@ -1225,14 +1661,22 @@ func _process(delta: float) -> void:
 	process_usec = Time.get_ticks_usec() - started
 
 
+## --movers-dress-usec=N and --movers-sim-usec=N (0: no limit), read once.
+static func _read_args() -> void:
+	if _dress_arg_read:
+		return
+	_dress_arg_read = true
+	for a in Switches.args():
+		if a.begins_with("--movers-dress-usec="):
+			dress_usec = maxi(0, int(a.substr(20)))
+		elif a.begins_with("--movers-sim-usec="):
+			sim_usec = maxi(0, int(a.substr(18)))
+
+
 func _process_movers(delta: float) -> void:
 	_frame += 1
 	_dressed_usec = 0
-	if not _dress_arg_read:
-		_dress_arg_read = true
-		for a in Switches.args():
-			if a.begins_with("--movers-dress-usec="):
-				dress_usec = maxi(0, int(a.substr(20)))
+	_read_args()
 	if _model_generation != ModelLibrary.generation:
 		_model_generation = ModelLibrary.generation
 		_refresh_due = true
@@ -1251,6 +1695,8 @@ func _process_movers(delta: float) -> void:
 		var t0 := Time.get_ticks_usec()
 		_refresh_due = not robots.refresh(dress_usec)
 		Probing.add("mv_refresh", t0)
+	if not _sim_queue.is_empty():
+		_drain_sim()
 	if not _pending.is_empty():
 		_build_pending()
 	if not _to_dress.is_empty():
@@ -1259,9 +1705,15 @@ func _process_movers(delta: float) -> void:
 	var t := 1.0 - exp(-delta * FOLLOW_RATE)
 	var drawn := clock.advance(delta)
 	records.frame(clock.tick, clock.rate, 0.0 if MomentHold.on else delta)
+	Probing.add("mvx_records", t0_move)
+	var tq := Time.get_ticks_usec()
 	var fogging: bool = fog != null and fog.hiding()
 	_fog_records(fogging)
+	Probing.add("mvx_fog", tq)
+	tq = Time.get_ticks_usec()
 	_sim_grid_sweep()
+	Probing.add("mvx_sweep", tq)
+	tq = Time.get_ticks_usec()
 	if not _follow_movers.is_empty():
 		_update_follow_movers()
 	if not _docking.is_empty():
@@ -1359,7 +1811,11 @@ func _process_movers(delta: float) -> void:
 			var m := rail_ms[i]
 			var rails_still := _ride_rails_at(m, heights[i * 2], heights[i * 2 + 1], delta, t)
 			_finish_move(m, rail_was[i], rail_yaw[i], rails_still, drawn, now, delta)
+	Probing.add("mvx_loop", tq)
+	tq = Time.get_ticks_usec()
 	_light_vehicles()
+	_update_loco_lights()
+	Probing.add("mvx_lights", tq)
 	Probing.add("mv_move", t0_move)
 	var t0_draw := Time.get_ticks_usec()
 	robots.draw(delta)
@@ -1430,10 +1886,10 @@ static func _bogie_offset(yaw: float) -> Vector2:
 	return Vector2(-sin(yaw), -cos(yaw)) * BOGIE
 
 
-## M2: this layer's MoversNative with rail_heights, or null (--native-rail-height=off, --elevated-trains=old,
+## M2: this layer's MoversNative with rail_heights, or null (--elevated-trains=old,
 ## the class or method missing, or a world without world.gd's _rail_grid, as the tests' stub worlds).
 func _rail_native_ready() -> bool:
-	if not native_rail or ModelLibrary.elevated_old or not world.has_method("_rail_grid"):
+	if ModelLibrary.elevated_old or not world.has_method("_rail_grid"):
 		return false
 	if not _rail_nat_tried:
 		_rail_nat_tried = true
@@ -1516,6 +1972,24 @@ func _unsettle_all() -> void:
 		m.settled = false
 
 
+## A live pack switch can change the gait without changing the mover. The record
+## wraps walked distance by the current stride, so sample both encodings at the
+## same clock tick and offset the new phase to keep the feet in place.
+func _on_stride_changed(unit: int, radians_per_tile: float) -> void:
+	var m: Mover = _movers.get(unit)
+	if m == null or not m.creature or m.slot < 0:
+		return
+	m.kind.y = radians_per_tile
+	if m.recorded:
+		var phase := records.creature_gait(records.state(m.slot)).x
+		_write(m, false)
+		var shifted := records.creature_gait(records.state(m.slot)).x
+		m.kind.x = fposmod(m.kind.x + phase - shifted, TAU)
+		_write(m, false)
+	if _mv_nat != null:
+		_mv_nat.mv_set_slot(unit, m.slot, m.rec_flags, m.kind)
+
+
 ## Re-dresses node movers (vehicles, rolling stock) when active model packs change live in-game.
 func models_changed() -> void:
 	_refresh_due = true
@@ -1547,6 +2021,7 @@ func models_changed() -> void:
 		m.lift_meshes = []
 		m.lift_at = Vector2.INF
 		m.settled = false
+		m.painted = false
 		_waiting[unit] = true
 		if _model_ready(proto):
 			_to_dress[unit] = true
@@ -1609,6 +2084,8 @@ func _dress_some() -> void:
 		_waiting.erase(unit)
 		var td := Time.get_ticks_usec()
 		_dress(unit, m, proto)
+		if m.slot >= 0 and not m.sim:
+			_sync_mv_track(m)
 		if Probing.on and Time.get_ticks_usec() - td > 5000:
 			print("MOVERS slow dress %s (%s): %d ms" % [proto.name, proto.type, (Time.get_ticks_usec() - td) / 1000])
 		done += 1
@@ -1621,6 +2098,7 @@ func _to_record(m: Mover, kind: Vector4, flags: int) -> void:
 	if m.slot < 0:
 		_count_gpu_type(m.type, 1)
 	m.slot = records.alloc()
+	_sweep.set_slot(m.unit, m.slot)
 	m.kind = kind
 	m.rec_flags = flags
 	_node_movers.erase(m.unit)
@@ -1633,26 +2111,44 @@ func _to_record(m: Mover, kind: Vector4, flags: int) -> void:
 		robot_items.mark_dirty()
 
 
-## Rolling stock wears the colour its player gave it (H21), from its record's extra.col.
+## Rolling stock wears the colour its player gave it (H21, Q20), from `tr` cols (`_stock_colors`)
+## with fallback to its static record's extra.col.
 func _paint(unit: int, m: Mover) -> void:
-	if not m.on_rails or world == null or m.card != null:
+	if not m.on_rails or m.card != null or not is_instance_valid(m.node):
 		return
-	var rec = world.entities.get(unit)
-	if rec == null or not (rec.extra is Dictionary) or not rec.extra.has("col"):
-		return
-	var c: Array = rec.extra["col"]
-	var paint := Color(int(c[0]) / 255.0, int(c[1]) / 255.0, int(c[2]) / 255.0)
+	var paint := Color(1.0, 1.0, 1.0, 0.0)
+	if _stock_colors.has(unit):
+		var sc: Variant = _stock_colors[unit]
+		if sc is Color:
+			var c: Color = sc
+			paint = Color(c.r, c.g, c.b, 1.0 if c.a > 0.0 else 0.0)
+	elif world != null:
+		var rec = world.entities.get(unit)
+		if rec != null and rec.extra is Dictionary and rec.extra.has("col"):
+			var arr := Wire.array(rec.extra["col"])
+			if arr.size() >= 3:
+				paint = Color(int(arr[0]) / 255.0, int(arr[1]) / 255.0, int(arr[2]) / 255.0, 1.0)
+	var paint_from := 0.0 if old_train_paint else -1000.0
+	var applied := false
 	for mi in m.node.find_children("*", "MeshInstance3D", true, false):
-		(mi as MeshInstance3D).set_instance_shader_parameter("f3d_paint", paint)
+		var inst := mi as MeshInstance3D
+		inst.set_instance_shader_parameter("f3d_paint", paint)
+		inst.set_instance_shader_parameter("f3d_paint_from", paint_from)
+		applied = true
+	if applied:
+		m.painted = true
+		m.painted_color = paint
 
 
 ## Gives a mover its model: biters and the like go to creatures.gd (their node stays empty), the
 ## rest get the model's mesh and moving parts under their node, or a mod's picture on a card.
 func _dress(unit: int, m: Mover, proto: ProtoDB.EntityProto) -> void:
 	m.settled = false
+	m.on_rails = ROLLING_STOCK.has(proto.type)
 	if m.robot and RobotSwarm.handles(proto.name, proto.type):
 		var tr := Time.get_ticks_usec()
 		m.bot = robots.add(unit, proto.name)
+		_sweep.set_bot(unit, true)
 		if m.node.get_parent() == self:
 			remove_child(m.node)  # nothing under it to draw or move
 		_to_record(m, Vector4(m.bot.phase, 0.0, 0.0, 0.0), robots.flags_for(m.bot))
@@ -1834,7 +2330,25 @@ func _wheels_of(root: Node3D) -> Array:
 	for child in root.get_children():
 		if child.has_meta("wheel"):
 			var part: ModelLibrary.AnimPart = child.get_meta("wheel")
-			out.append([child, part, part.wheel_radius(), part.kind == "wheel_front", 0.0])
+			# Fold the drive into radius and initial angle once. The existing distance
+			# integrator still owns reversals, differential turns and teleport rejection.
+			var radius := part.wheel_radius()
+			var steer := part.kind == "wheel_front"
+			var roll := 0.0
+			var config := part.animation
+			if not config.is_empty():
+				var speed := float(config.get("speed", 1.0))
+				if config.has("period"):
+					radius = VehicleAnim.Anim.PREVIEW_ROLL_SPEED * float(config.period) / TAU
+				radius = radius / speed if speed != 0.0 else INF
+				roll = float(config.get("phase", 0.0)) * TAU
+				if config.get("mode") == "still":
+					radius = INF
+					roll = 0.0
+					steer = false
+				if roll != 0.0:
+					(child as MeshInstance3D).transform = part.turned(roll)
+			out.append([child, part, radius, steer, roll])
 	return out
 
 
@@ -1843,7 +2357,11 @@ func _steers_of(root: Node3D) -> Array:
 	for child in root.get_children():
 		if child.has_meta("steer"):
 			var part: ModelLibrary.AnimPart = child.get_meta("steer")
-			out.append([child, part])
+			var cfg := part.animation
+			if cfg.get("mode") != "still":
+				# The stock steering limit is 0.6 rad. A pack can choose its own linkage throw.
+				var gain := float(cfg.get("speed", 1.0)) * float(cfg.get("angle", 0.6)) / 0.6
+				out.append([child, part, gain, part.pivot.affine_inverse()])
 	return out
 
 
@@ -1885,7 +2403,8 @@ func _roll_wheels(m: Mover, moved: Vector3, turned: float, delta: float) -> void
 		var smi: MeshInstance3D = s[0]
 		var spart: ModelLibrary.AnimPart = s[1]
 		if VehicleAnim.enhanced:
-			smi.transform = spart.pivot * Transform3D(Basis(Vector3.UP, m.steer), Vector3.ZERO) * spart.pivot.affine_inverse()
+			var turn := Basis(spart.axis, m.steer * float(s[2]))
+			smi.transform = spart.pivot * Transform3D(turn, Vector3.ZERO) * s[3]
 		else:
 			smi.transform = Transform3D.IDENTITY
 
@@ -1895,6 +2414,7 @@ func _to_record_slot(m: Mover, slot: int, kind: Vector4) -> void:
 	if m.slot < 0:
 		_count_gpu_type(m.type, 1)
 	m.slot = slot
+	_sweep.set_slot(m.unit, slot)
 	m.kind = kind
 	m.rec_flags = 0
 	_node_movers.erase(m.unit)
@@ -1902,16 +2422,24 @@ func _to_record_slot(m: Mover, slot: int, kind: Vector4) -> void:
 
 
 func _free(m: Mover) -> void:
+	_locos.erase(m.unit)
+	if loco_light_pool:
+		_release_headlights(m)
+	if m._nat != null:
+		m._nat.mv_unregister(m.unit)
+		m._nat = null
 	if m.slot >= 0:
 		_count_gpu_type(m.type, -1)
 		records.release(m.slot)
 		m.slot = -1
+		_sweep.set_slot(m.unit, -1)
 	if m.bot != null:
 		_leave_grid(m)
 	m.node.queue_free()
 	if m.bot != null:
 		robots.remove(m.bot)
 		m.bot = null
+		_sweep.set_bot(m.unit, false)
 	if m.shadow != null:
 		m.shadow.queue_free()
 
@@ -1958,14 +2486,24 @@ func handle_robots(msg: Dictionary) -> void:
 	robot_speed_mult = maxf(float(sm) / 1000.0, 0.001)
 	clock.tick_heard(float(k))
 	var g_list: Variant = msg.get("g")
-	if WireDecode.packed(g_list) or g_list is Array:
-		for u in g_list:
-			_remove_sim(int(u), true)
 	var u_list: Variant = msg.get("u")
 	var stride := WireDecode.RB_STRIDE
+	var has_gone: bool = (WireDecode.packed(g_list) or g_list is Array) and g_list.size() > 0
+	_read_args()
+	if not _sim_queue.is_empty() and snap and part == 1:
+		_drain_sim(true)  # the snapshot's sweep must not be overtaken by older waiting updates
+	if has_gone:
+		for u in g_list:
+			_remove_sim(int(u), true)
+			if not _sim_queue.is_empty():
+				_sim_removed[int(u)] = _sim_serial  # records of it queued before this are skipped
 	var present := {}
+	var ing := _unpack_native()
 	if snap and part == 1:
-		if WireDecode.packed(u_list):
+		if ing != null and (WireDecode.packed(u_list) or u_list is Array):
+			for pu in ing.rb_units(u_list, stride):
+				present[int(pu)] = true
+		elif WireDecode.packed(u_list):
 			var n_packed: int = u_list.size() - stride + 1
 			var i := 0
 			while i < n_packed:
@@ -1981,23 +2519,103 @@ func handle_robots(msg: Dictionary) -> void:
 		for unit in _sim_movers.keys():
 			if not present.has(unit):
 				_remove_sim(int(unit), false)
-	if WireDecode.packed(u_list):
-		var n_u: int = u_list.size() - stride + 1
-		var i := 0
-		while i < n_u:
-			_update_sim(int(u_list[i]), int(u_list[i + 1]), int(u_list[i + 2]),
-				int(u_list[i + 3]), int(u_list[i + 4]), int(u_list[i + 5]), int(u_list[i + 6]),
-				int(u_list[i + 7]), int(u_list[i + 8]), int(u_list[i + 9]), int(u_list[i + 10]), float(k))
-			i += stride
-	elif u_list is Array:
-		var arr_u: Array = u_list
-		var n_a := arr_u.size() - stride + 1
-		var i := 0
-		while i < n_a:
-			_update_sim(int(arr_u[i]), int(arr_u[i + 1]), int(arr_u[i + 2]),
-				int(arr_u[i + 3]), int(arr_u[i + 4]), int(arr_u[i + 5]), int(arr_u[i + 6]),
-				int(arr_u[i + 7]), int(arr_u[i + 8]), int(arr_u[i + 9]), int(arr_u[i + 10]), float(k))
-			i += stride
+	if not (WireDecode.packed(u_list) or u_list is Array):
+		return
+	if not sim_budget or sim_usec <= 0:
+		_run_sim_records(u_list, 0, float(k), 0, 0, 0)
+		return
+	if not _sim_queue.is_empty():
+		# Older records still wait: this message runs behind them (their order is the game's).
+		_queue_sim(u_list, 0, k)
+		return
+	var stop := _run_sim_records(u_list, 0, float(k), Time.get_ticks_usec() + sim_usec, 1, 0)
+	if stop < u_list.size() - stride + 1:
+		_queue_sim(u_list, stop, k)
+
+
+## `rb` records of `list` from index `from`, each through _update_sim, until `until` (a ticks_usec time; 0: no
+## limit) has passed and `min_n` records have run (records skipped as removed count); returns the index where it
+## stopped (past the last record when all ran). `serial` > 0: a queued message's number, its records of units
+## `g` removed since (_sim_removed) are skipped.
+func _run_sim_records(list: Variant, from: int, k: float, until: int, min_n: int, serial: int) -> int:
+	var stride := WireDecode.RB_STRIDE
+	var n: int = list.size() - stride + 1
+	var i := from
+	var done := 0
+	while i < n:
+		var unit := int(list[i])
+		if serial > 0 and int(_sim_removed.get(unit, 0)) >= serial:
+			pass
+		else:
+			_update_sim(unit, int(list[i + 1]), int(list[i + 2]),
+				int(list[i + 3]), int(list[i + 4]), int(list[i + 5]), int(list[i + 6]),
+				int(list[i + 7]), int(list[i + 8]), int(list[i + 9]), int(list[i + 10]), k)
+		i += stride
+		done += 1
+		if until > 0 and i < n and done >= min_n and Time.get_ticks_usec() >= until:
+			break
+	return i
+
+
+@warning_ignore("integer_division")
+func _queue_sim(list: Variant, from: int, k: int) -> void:
+	var recs: int = (list.size() - from) / WireDecode.RB_STRIDE
+	if recs <= 0:
+		return
+	_sim_serial += 1
+	_sim_queue.append([list, from, k, _frame, _sim_serial])
+	_sim_queued += recs
+	sim_deferred += recs
+
+
+## The waiting `rb` records, oldest message first, within sim_usec, and at least the share that keeps the oldest
+## within SIM_MAX_AGE frames (all of them with `all`).
+@warning_ignore("integer_division")
+func _drain_sim(all := false) -> void:
+	if _sim_queue.is_empty():
+		return
+	var t0 := Time.get_ticks_usec()
+	var until := 0 if (all or sim_usec <= 0) else t0 + sim_usec
+	var oldest: Array = _sim_queue[0]
+	var left_frames := maxi(1, SIM_MAX_AGE - (_frame - int(oldest[3])))
+	var must := (_sim_queued + left_frames - 1) / left_frames
+	while not _sim_queue.is_empty():
+		var q: Array = _sim_queue[0]
+		var list: Variant = q[0]
+		var from: int = q[1]
+		var stop := _run_sim_records(list, from, float(q[2]), until, must, int(q[4]))
+		var ran: int = (stop - from) / WireDecode.RB_STRIDE
+		must -= ran
+		_sim_queued = maxi(0, _sim_queued - ran)
+		if stop < list.size() - WireDecode.RB_STRIDE + 1:
+			q[1] = stop
+			break
+		_sim_queue.pop_front()
+		if not _sim_removed.is_empty() and not _sim_queue.is_empty():
+			# Removals older than the new head skip nothing any more (every queued serial is above them).
+			var head_serial := int((_sim_queue[0] as Array)[4])
+			for ru in _sim_removed.keys():
+				if int(_sim_removed[ru]) < head_serial:
+					_sim_removed.erase(ru)
+		if until > 0 and must <= 0 and Time.get_ticks_usec() >= until:
+			break
+	if _sim_queue.is_empty():
+		_sim_queued = 0
+		_sim_removed.clear()
+	Probing.add("mv_sim_drain", t0)
+
+
+## This layer's MoversNative for mv_unpack / rb_units, or null (`--native-movers-ingest=off`, no library).
+func _unpack_native() -> RefCounted:
+	if not native_ingest:
+		return null
+	if not _ing_nat_tried:
+		_ing_nat_tried = true
+		if MoverRecords.NativeLibrary.ensure() and ClassDB.class_exists(&"MoversNative"):
+			var nat: RefCounted = ClassDB.instantiate(&"MoversNative")
+			if nat != null and nat.has_method("mv_unpack") and nat.has_method("rb_units"):
+				_ing_nat = nat
+	return _ing_nat
 
 
 func _remove_sim(unit: int, allow_dock := true) -> void:
@@ -2082,7 +2700,7 @@ func _update_sim(unit: int, proto_id: int, t0: int, sx_i: int, sy_i: int,
 		m.node.rotation.y = m.yaw_goal
 		add_child(m.node)
 		_movers[unit] = m
-		_sim_movers[unit] = m
+		_sim_put(m)
 		_node_movers[unit] = m
 		_count_type(proto.type, 1)
 		if _model_ready(proto):
@@ -2095,6 +2713,9 @@ func _update_sim(unit: int, proto_id: int, t0: int, sx_i: int, sy_i: int,
 		m.type = proto.type
 		m.height = Visuals.flying_height(proto.type)
 		m.proto_id = proto_id
+	if m._nat != null:
+		m._nat.mv_unregister(unit)
+		m._nat = null
 	if state == RB_FOLLOW and (flags & RB_RETURNING) != 0 and _is_self_owner(nx_i) and avatar != null and avatar.vehicle == 0:
 		m.height = Visuals.flying_height(m.type) + avatar.drawn_lift()
 	else:
@@ -2114,13 +2735,14 @@ func _update_sim(unit: int, proto_id: int, t0: int, sx_i: int, sy_i: int,
 	var prev_t0 := m.sim_t0
 
 	m.sim = true
-	_sim_movers[unit] = m
+	_sim_put(m)
 	m.sim_state = state
 	m.sim_flags = flags
 	m.sim_speed = v
 	m.sim_ori = Visuals.orientation_yaw(float(ori_i) / 1000.0)
 	m.fixed = Vector2i(sx_i, sy_i)
 	m.sim_heard_tick = heard_k
+	_sweep.set_heard(unit, heard_k)
 	var follow_t0 := float(t0)
 	if state == RB_FOLLOW:
 		m.sim_follow_unit = nx_i
@@ -2196,6 +2818,7 @@ func _update_sim(unit: int, proto_id: int, t0: int, sx_i: int, sy_i: int,
 	m.sim_err = err
 	m.sim_t_write = now
 	m.target = Vector3(new_pos2.x + err.x, m.height, new_pos2.y + err.y)
+	_sweep.forget_target(m.unit)
 	if m.slot >= 0:
 		_write_sim(m, is_new or rec_snap)
 	else:
@@ -2269,6 +2892,7 @@ func _write_sim(m: Mover, snap_yaw: bool) -> void:
 		m.bot.cargo = has_cargo
 		m.bot.hidden = m.fogged
 	m.recorded = true
+	_sweep.set_recorded(m.unit, true)
 	m.yaw_goal = yaws.y if ((m.sim_flags & RB_HAS_NEXT) != 0 and now >= m.sim_t_arr1 and m.sim_t_arr2 > m.sim_t_arr1 + 1e-4) else yaws.x
 	var bob_phase := m.bot.phase if m.bot != null else 0.0
 	records.write_sim(m.slot, m.sim_start, m.sim_end1, m.sim_end2, m.sim_err,
@@ -2327,64 +2951,43 @@ func _eval_sim_node(m: Mover, at_tick: float, rate_val: float, delta: float, tur
 	return [pos, yaw, speed_tpt * r * delta]
 
 
+## A slice of the simulated robots a frame (RobotSweepNative.sweep, in C++): those quiet too long removed, the
+## recorded ones' grid cells kept up to date from their records (positions as records.batch_positions reads them), and every one checked against the fog while it is
+## on. A robot's target is only brought up to date when its cell changes or the fog needs it (no other reader).
 func _sim_grid_sweep() -> void:
 	if _sim_movers.is_empty():
 		return
-	if _sim_sweep_at >= _sim_sweep_list.size():
-		_sim_sweep_list = _sim_movers.keys()
-		_sim_sweep_at = 0
-	var end := mini(_sim_sweep_at + SIM_GRID_SLICE, _sim_sweep_list.size())
-	var latest := clock.newest
-	var nat: RefCounted = MoverRecords.native() if native_sweep else null
-	if nat != null and nat.has_method("positions"):
-		_sim_grid_sweep_native(nat, end, latest)
-		return
-	for i in range(_sim_sweep_at, end):
-		var unit: int = _sim_sweep_list[i]
-		var m: Mover = _sim_movers.get(unit)
-		if m == null:
-			continue
-		if latest > 0.0 and latest - m.sim_heard_tick > SIM_EXPIRE_TICKS:
-			_remove_sim(unit)
-			continue
-		if m.slot >= 0 and m.recorded:
-			m.target = records.position(m.slot)
-			if m.bot != null:
-				_place_in_grid(m)
-			if _fogging:
-				_fog_check(m)
-	_sim_sweep_at = end
-
-
-## M3: _sim_grid_sweep's slice with its positions from one MoversNative.positions call (MoverRecords.position
-## for each), the grid touched only for robots whose cell changed.
-func _sim_grid_sweep_native(nat: RefCounted, end: int, latest: float) -> void:
-	var ms: Array[Mover] = []
-	var slots := PackedInt32Array()
-	for i in range(_sim_sweep_at, end):
-		var unit: int = _sim_sweep_list[i]
-		var m: Mover = _sim_movers.get(unit)
-		if m == null:
-			continue
-		if latest > 0.0 and latest - m.sim_heard_tick > SIM_EXPIRE_TICKS:
-			_remove_sim(unit)
-			continue
-		if m.slot >= 0 and m.recorded:
-			ms.append(m)
-			slots.push_back(m.slot)
-	_sim_sweep_at = end
-	if ms.is_empty():
-		return
+	var tq := Time.get_ticks_usec()
 	var cl := records.clocks()
-	var at: PackedVector3Array = nat.call("positions", records.data, slots, slots.size(), cl.x, cl.y, records.rate)
-	for j in ms.size():
-		var m := ms[j]
-		var p := at[j]
-		m.target = p
-		if m.bot != null and Vector2i(floori(p.x / GRID), floori(p.z / GRID)) != m.cell:
+	var r: Array = _sweep.sweep(clock.newest, SIM_EXPIRE_TICKS, SIM_GRID_SLICE, GRID, _fogging, records._store,
+		MoverRecords.native(), records._data_cache, cl.x, cl.y, records.rate)
+	Probing.add("mvx_sw_native", tq)
+	tq = Time.get_ticks_usec()
+	for unit: int in r[0]:
+		_remove_sim(unit)
+	var units: PackedInt64Array = r[1]
+	var at: PackedVector3Array = r[2]
+	for j in units.size():
+		var m: Mover = _sim_movers.get(units[j])
+		if m == null:
+			continue
+		m.target = at[j]
+		if m.bot != null:
 			_place_in_grid(m)
 		if _fogging:
 			_fog_check(m)
+	Probing.add("mvx_sw_place", tq)
+
+
+## A unit simulated from now on, told to the sweep's copy with its fields now.
+func _sim_put(m: Mover) -> void:
+	_sim_movers[m.unit] = m
+	_sweep.put(m.unit, m.slot, m.recorded, m.sim_heard_tick, m.bot != null, m.cell)
+
+
+static func _make_sweep() -> RefCounted:
+	MoverRecords.native()  # (loads the native library)
+	return ClassDB.instantiate(&"RobotSweepNative")
 
 
 func _is_self_owner(owner_unit: int) -> bool:
@@ -2500,6 +3103,70 @@ func _start_dock_anim(m: Mover) -> void:
 
 func _step_docking(delta: float) -> void:
 	var dt := maxf(delta, 0.0)
+	var nat := MoverRecords.native()
+	var n := _docking.size()
+	if nat != null and n > 0:
+		var in_buf := PackedFloat32Array()
+		in_buf.resize(n * 13)
+		for idx in n:
+			var d: DockAnim = _docking[idx]
+			var pts := _owner_dock_points(d.owner_unit, d.end_pos)
+			d.hover_pos = pts["hover"] as Vector3
+			d.end_pos = pts["end"] as Vector3
+			var o := idx * 13
+			in_buf[o + 0] = d.elapsed
+			in_buf[o + 1] = d.hover_dur
+			in_buf[o + 2] = d.dive_dur
+			in_buf[o + 3] = d.yaw
+			in_buf[o + 4] = d.start_pos.x
+			in_buf[o + 5] = d.start_pos.y
+			in_buf[o + 6] = d.start_pos.z
+			in_buf[o + 7] = d.hover_pos.x
+			in_buf[o + 8] = d.hover_pos.y
+			in_buf[o + 9] = d.hover_pos.z
+			in_buf[o + 10] = d.end_pos.x
+			in_buf[o + 11] = d.end_pos.y
+			in_buf[o + 12] = d.end_pos.z
+		var out_buf: PackedFloat32Array = nat.step_docking_batch(in_buf, dt, DOCK_ARC_LIFT, DOCK_END_SCALE)
+		var i := n - 1
+		while i >= 0:
+			var d: DockAnim = _docking[i]
+			var o := i * 8
+			if out_buf[o + 0] > 0.5:
+				if vehicles != null and vehicles.sprites != null:
+					vehicles.sprites.emit("sparks", d.end_pos, 0.45, 0.25, Color(0.55, 0.85, 1.0, 0.9))
+				_free_dock_anim(d)
+				_docking.remove_at(i)
+				i -= 1
+				continue
+			d.elapsed = out_buf[o + 1]
+			var pos := Vector3(out_buf[o + 2], out_buf[o + 3], out_buf[o + 4])
+			var scale_val := out_buf[o + 5]
+			var thr_pitch := out_buf[o + 6]
+			d.yaw = out_buf[o + 7]
+			if is_instance_valid(d.node):
+				d.node.position = pos
+				d.node.rotation.y = d.yaw
+				d.node.scale = Vector3.ONE * scale_val
+				for mi in d.thrusters:
+					if is_instance_valid(mi):
+						var part_v: Variant = mi.get_meta("part")
+						if part_v is ModelLibrary.AnimPart:
+							mi.transform = VehicleAnim._pitched(part_v as ModelLibrary.AnimPart, thr_pitch)
+			var lift_v := Vector3(pos.x, 1.0, pos.z)
+			for mi in d.lift_meshes:
+				if is_instance_valid(mi):
+					mi.set_instance_shader_parameter(&"f3d_lift_at", lift_v)
+			if is_instance_valid(d.shadow):
+				if scale_val < 0.12:
+					d.shadow.visible = false
+				else:
+					d.shadow.visible = true
+					d.shadow.position = Vector3(pos.x, 0.02, pos.z) + SHADOW_OFFSET
+					d.shadow.rotation.y = d.yaw
+					d.shadow.scale = Vector3.ONE * scale_val
+			i -= 1
+		return
 	var i := _docking.size() - 1
 	while i >= 0:
 		var d: DockAnim = _docking[i]
@@ -2588,6 +3255,7 @@ func _update_follow_movers() -> void:
 		m.sim_err = Vector2.ZERO
 		m.sim_t_write = now
 		m.target = Vector3(cur2.x, m.height, cur2.y)
+		_sweep.forget_target(m.unit)
 		if m.slot >= 0:
 			_write_sim(m, false)
 		else:

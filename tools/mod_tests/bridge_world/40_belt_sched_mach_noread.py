@@ -103,8 +103,10 @@ class BackTake(TakeChain):
         TakeChain.step(self, now)
 
 
+sm_opt("sched_world off")
 sm_opt("sched on")
 sm_opt("sched_send on")
+sm_opt("mach_anchor off")
 sm_opt("sched_mach on")
 sm_opt("sched_noread on")
 h = mn_join("mn1", spm=False)
@@ -297,7 +299,9 @@ g.next, g.pairs = mn_raw_next, mn_raw_pairs
 mp.rate = 1 / 96
 
 sm_opt("sched_noread default")
+sm_opt("mach_anchor default")
 sm_opt("sched_mach default")
+sm_opt("sched_world default")
 sm_opt("sched_send default")
 sm_opt("sched default")
 tick(2)

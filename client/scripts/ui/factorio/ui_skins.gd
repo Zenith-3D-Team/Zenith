@@ -13,6 +13,7 @@ extends RefCounted
 ## Add-ons or mods can call `register(id, spec)` to add custom UI skins.
 
 const Switches := preload("res://scripts/switches.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 const BUILTIN_ORDER := ["cozy", "cell-shaded", "grim-industrial", "midnight"]
 
@@ -318,23 +319,10 @@ static func is_custom(skin_id: String) -> bool:
 
 ## Resolves effective skin ID from CLI `--ui-skin=`, setting value, and current look's `ui_skin`.
 static func resolve(setting_value: String, look_id := "", look_skin := "") -> String:
-	var cli := Switches.value("--ui-skin", "").strip_edges().to_lower()
-	if cli != "" and cli != "auto" and has_skin(cli):
-		return cli
-	var picked := cli if cli == "auto" else setting_value.strip_edges().to_lower()
-	if picked == "" or picked == "auto":
-		var target := look_skin.strip_edges().to_lower()
-		if target != "" and has_skin(target) and target != "auto":
-			return target
-		var lid := look_id.to_lower()
-		if lid.contains("cozy"):
-			return "cozy"
-		if lid.contains("cell-shaded"):
-			return "cell-shaded"
-		if lid.contains("grim"):
-			return "grim-industrial"
-		return "factorio"
-	return picked if has_skin(picked) else "factorio"
+	var known := BUILTINS.duplicate()
+	for k in _custom:
+		known[k] = true
+	return UiCore.get_instance().ui_skin_resolve(setting_value, look_id, look_skin, Switches.value("--ui-skin", ""), known)
 
 
 static func _spec(skin_id: String) -> Dictionary:
@@ -602,14 +590,12 @@ static func checkbox_icon(skin_id: String, checked: bool, disabled: bool, scale:
 		return _icon_cache[key]
 	var s: Dictionary = _spec(skin_id)
 	var size := maxi(14, _px(16, scale))
-	var img := Image.create(size, size, false, Image.FORMAT_RGBA8)
 	var fill: Color = s["deep_bg"] if not checked else (s["button_disabled_bg"] if disabled else s["check_fill"])
 	var border: Color = s["frame_border"] if disabled else s["check_border"]
 	var r := 2 if skin_id == "cell-shaded" else maxi(2, size / 5)
-	_draw_rounded_rect(img, size, size, r, 2, fill, border)
-	if checked:
-		var tick: Color = s["disabled_text"] if disabled else s["button_text"]
-		_draw_checkmark(img, size, tick)
+	var tick: Color = s["disabled_text"] if disabled else s["button_text"]
+	var data: PackedByteArray = UiCore.get_instance().ui_skin_checkbox_rgba8(size, r, 2, fill, border, checked, tick)
+	var img := Image.create_from_data(size, size, false, Image.FORMAT_RGBA8, data)
 	var tex := ImageTexture.create_from_image(img)
 	_icon_cache[key] = tex
 	return tex
@@ -622,7 +608,6 @@ static func slider_grabber_icon(skin_id: String, state: String, scale: float) ->
 	var s: Dictionary = _spec(skin_id)
 	var w := maxi(12, _px(14, scale))
 	var h := maxi(14, _px(18, scale))
-	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
 	var fill: Color = s["button_bg"]
 	if state == "hover":
 		fill = s["hover_bg"]
@@ -630,7 +615,8 @@ static func slider_grabber_icon(skin_id: String, state: String, scale: float) ->
 		fill = s["button_disabled_bg"]
 	var border: Color = s["frame_border"]
 	var r := 2 if skin_id == "cell-shaded" else maxi(2, mini(w, h) / 3)
-	_draw_rounded_rect(img, w, h, r, 2, fill, border)
+	var data: PackedByteArray = UiCore.get_instance().ui_skin_rounded_rect_rgba8(w, h, r, 2, fill, border)
+	var img := Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, data)
 	var tex := ImageTexture.create_from_image(img)
 	_icon_cache[key] = tex
 	return tex
@@ -673,40 +659,3 @@ static func _rim(color: Color, bw: int, radii: Array) -> StyleBoxFlat:
 
 static func _px(v: int, scale: float) -> int:
 	return roundi(float(v) * scale)
-
-
-static func _draw_rounded_rect(img: Image, w: int, h: int, r: int, bw: int, fill: Color, border: Color) -> void:
-	for y in h:
-		for x in w:
-			var dx := maxf(0.0, maxf(float(r - x), float(x - (w - 1 - r))))
-			var dy := maxf(0.0, maxf(float(r - y), float(y - (h - 1 - r))))
-			var dist := sqrt(dx * dx + dy * dy)
-			if dist > float(r) + 0.5:
-				continue
-			var inside_border := x >= bw and x < w - bw and y >= bw and y < h - bw and dist <= maxf(0.0, float(r - bw)) + 0.25
-			img.set_pixel(x, y, fill if inside_border else border)
-
-
-static func _draw_checkmark(img: Image, size: int, color: Color) -> void:
-	var ax := float(size) * 0.24
-	var ay := float(size) * 0.54
-	var bx := float(size) * 0.44
-	var by := float(size) * 0.74
-	var cx := float(size) * 0.77
-	var cy := float(size) * 0.30
-	var thick := maxf(1.3, float(size) * 0.12)
-	for y in size:
-		for x in size:
-			var d := minf(_seg_dist(Vector2(x, y), Vector2(ax, ay), Vector2(bx, by)),
-				_seg_dist(Vector2(x, y), Vector2(bx, by), Vector2(cx, cy)))
-			if d <= thick:
-				img.set_pixel(x, y, color)
-
-
-static func _seg_dist(p: Vector2, a: Vector2, b: Vector2) -> float:
-	var ab := b - a
-	var denom := ab.length_squared()
-	if denom < 1e-5:
-		return p.distance_to(a)
-	var t := clampf((p - a).dot(ab) / denom, 0.0, 1.0)
-	return p.distance_to(a + ab * t)

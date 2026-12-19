@@ -153,7 +153,7 @@ func _ready() -> void:
 	_write(DISK + "/refcounted/main.gd", "extends RefCounted\n")
 	_write(DISK + "/level-addon/addon.json", JSON.stringify({"id": "level-addon", "name": "Needs 1.1", "version": "1", "api": 1.1, "entry": "main.gd"}))
 	_write(DISK + "/level-addon/main.gd", "extends Node\n")
-	_write(DISK + "/later-addon/addon.json", JSON.stringify({"id": "later-addon", "name": "Needs 1.98", "version": "1", "api": 1.98, "entry": "main.gd"}))
+	_write(DISK + "/later-addon/addon.json", JSON.stringify({"id": "later-addon", "name": "Needs 1.99", "version": "1", "api": 1.99, "entry": "main.gd"}))
 	_write(DISK + "/later-addon/main.gd", "extends Node\n")
 	_write(DISK + "/level17-addon/addon.json", JSON.stringify({"id": "level17-addon", "name": "Needs 1.7", "version": "1", "api": 1.7, "entry": "main.gd"}))
 	_write(DISK + "/level17-addon/main.gd", "extends Node\n")
@@ -212,8 +212,8 @@ func _ready() -> void:
 	AddonLoader.test_folders = kept_folders
 	check(by_id.has("level17-addon") and by_id["level17-addon"]["ok"] and by_id.has("level18-addon") and by_id["level18-addon"]["ok"] and by_id.has("level19-addon") and by_id["level19-addon"]["ok"],
 		"1.9: add-ons asking for API 1.7, 1.8 and 1.9 all load")
-	check(by_id.has("later-addon") and not by_id["later-addon"]["ok"] and str(by_id["later-addon"]["problem"]).contains("needs a newer Zenith (add-on API 1.98; this Zenith has 1.97)"),
-		"1.9: one asking for 1.98 is refused with the newer-Zenith message: " + str(by_id.get("later-addon", {}).get("problem", "")))
+	check(by_id.has("later-addon") and not by_id["later-addon"]["ok"] and str(by_id["later-addon"]["problem"]).contains("needs a newer Zenith (add-on API 1.99; this Zenith has 1.98)"),
+		"1.9: one asking for 1.99 is refused with the newer-Zenith message: " + str(by_id.get("later-addon", {}).get("problem", "")))
 
 	area_api_author._trust(where, by_id)
 	# The add-ons the rest of the test starts, switched on as a player would (new ones are off); dup-two
@@ -262,7 +262,7 @@ func _ready() -> void:
 	check(node != null and node.started == 1 and node.api != null, "the entry script was started with its API")
 	var api = node.api if node != null else null
 	check(api != null and api.version == AddonLoader.API_VERSION and api.id == "test-addon", "the API says its version and the add-on's id")
-	check(api != null and is_equal_approx(api.level, 1.97), "and its level, 1.97")
+	check(api != null and is_equal_approx(api.level, 1.98), "and its level, 1.98")
 	if api != null:
 		# 1.94: a viewpoint announced ahead of a cut, by this add-on's id, let go with release_view.
 		var ViewAhead := preload("res://scripts/world/view_ahead.gd")
@@ -751,10 +751,67 @@ func _ready() -> void:
 		"bundled.json gives a download's add-ons their first state (the camera on, the hills off)")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path("user://bundled-test.json"))
 	await area_shaders._cinematic_shaders(fake)
+	await area_shaders._look_switch_reset()
 	await area_weather_enemies._immersive_weather(fake)
 	await area_weather_enemies._immersive_enemies(fake)
 	await area_api_author._reload_and_errors(fake)
 	await area_api_author._dependencies(fake, where)
 	await area_api_author._fix2_checks(fake)
 	await area_api_author._author_checks(fake)
+	await _test_lifecycle_cleanup(fake, host, api)
 	_finish()
+
+
+func _test_lifecycle_cleanup(fake: FakeMain, host: AddonHost, api) -> void:
+	# 1. AddonTerrain.clear() disconnects entities_changed / cliff_changed and resets watched/cache state.
+	var AddonTerrain := preload("res://scripts/addons/addon_terrain.gd")
+	var AddonCreatures := preload("res://scripts/addons/addon_creatures.gd")
+	var fw := FakeWorld.new()
+	var prev_world = fake.world
+	var prev_game_on: bool = host._game_on
+	fake.world = fw
+	host._game_on = true
+	var ter := AddonTerrain.new(host, api)
+	ter.take_changed_chunks()
+	var ent_conn_pre: bool = fw.entities_changed.is_connected(ter._on_entities_changed)
+	var cliff_conn_pre: bool = fw.cliff_changed.is_connected(ter.mark_cliff_changed)
+	ter.clear()
+	check(ent_conn_pre and cliff_conn_pre
+		and not fw.entities_changed.is_connected(ter._on_entities_changed)
+		and not fw.cliff_changed.is_connected(ter.mark_cliff_changed)
+		and ter._watched == 0 and ter._changed.is_empty() and ter._cliff_changed.is_empty() and ter._read_revs.is_empty(),
+		"AddonTerrain.clear() disconnects entities_changed/cliff_changed and clears watched/cache state")
+	host._game_on = prev_game_on
+	fake.world = prev_world
+	fw.free()
+
+	# 2. AddonCreatures.clear_precut_jobs() / clear_leg_cache()
+	var m_a := BoxMesh.new()
+	var m_b := BoxMesh.new()
+	AddonCreatures._leg_cache["leak-proto-a:0"] = {"src": m_a}
+	AddonCreatures._leg_cache["leak-proto-b:0"] = {"src": m_b}
+	AddonCreatures.clear_leg_cache(m_a)
+	var selective_ok: bool = not AddonCreatures._leg_cache.has("leak-proto-a:0") and AddonCreatures._leg_cache.has("leak-proto-b:0")
+	AddonCreatures.clear_leg_cache()
+	AddonCreatures._precut_jobs["leak-precut"] = [-1, 0, "leak-precut"]
+	AddonCreatures.clear_precut_jobs()
+	check(selective_ok and AddonCreatures._leg_cache.is_empty() and AddonCreatures._precut_jobs.is_empty(),
+		"AddonCreatures.clear_leg_cache() and clear_precut_jobs() clean cached slices & precut jobs")
+
+	# 3. AddonHost teardown disconnects Bridge signals and clears creature caches on exit_tree.
+	var ext_pre := Bridge.ext_received.get_connections().size()
+	var wel_pre := Bridge.welcomed.get_connections().size()
+	var lost_pre := Bridge.connection_lost.get_connections().size()
+	var cue_pre := Bridge.cue_changed.get_connections().size()
+	AddonCreatures._leg_cache["exit-proto:0"] = {"src": m_a}
+	AddonCreatures._precut_jobs["exit-precut"] = [-1, 0, "exit-precut"]
+	host.queue_free()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(not is_instance_valid(host)
+		and Bridge.ext_received.get_connections().size() == ext_pre - 1
+		and Bridge.welcomed.get_connections().size() == wel_pre - 1
+		and Bridge.connection_lost.get_connections().size() == lost_pre - 1
+		and Bridge.cue_changed.get_connections().size() == cue_pre - 1
+		and AddonCreatures._leg_cache.is_empty() and AddonCreatures._precut_jobs.is_empty(),
+		"AddonHost teardown disconnects Bridge signals and clears AddonCreatures caches cleanly")

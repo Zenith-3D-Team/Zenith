@@ -1,6 +1,6 @@
 # Zenith: Roadmap
 
-Where Zenith is going. Priorities adapt as real saves are play-tested and bugs are reported. Published builds are on [Releases](https://github.com/unjustodin/Zenith/releases), and open bugs are in [Issues](https://github.com/unjustodin/Zenith/issues).
+Where Zenith is going. Priorities adapt as real saves are play-tested and bugs are reported. Published builds are on [Releases](https://github.com/Zenith-3D-Team/Zenith/releases), and open bugs are in [Issues](https://github.com/Zenith-3D-Team/Zenith/issues).
 
 ## Six parallel goals to 1.0
 

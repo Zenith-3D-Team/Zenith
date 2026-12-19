@@ -33,6 +33,17 @@ const Settings := preload("res://scripts/menu/settings.gd")
 const AddonRequests := preload("res://scripts/addons/addon_requests.gd")
 const PerfLog := preload("res://scripts/world/perf_log.gd")
 const RenderDistance := preload("res://scripts/world/render_distance.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	return _wa_native
 
 signal changed
 
@@ -95,6 +106,7 @@ const LABELS := {"fullsim": "full-view belt radius share %s", "map": "minimap re
 	"fps": "FPS limit %s", "rate": "updates slowed to level %s"}
 
 const LOW := 57.0  # UPS under this, for HOLD_DOWN seconds, takes a step down
+const LOW_PACE := 58.0  # --governor-call-pace=on: start stepping down sooner to hold 60 UPS
 const HIGH := 59.0  # UPS at or over this (the 10 s reading), for hold_up seconds, takes one back
 const WINDOW := 3.0  # seconds the UPS is measured over for stepping down
 const LONG_WINDOW := 10.0  # and for stepping back up: a 3 s reading at 60 dips under 59.5 now and then
@@ -127,6 +139,7 @@ const BUDGET_DEFAULT := 300
 const BUDGET_FLOOR := 60
 const BUDGET_FLOOR_V2 := 30
 const BUDGET_MAX := 1800
+const BUDGET_MAX_PACE := 600
 ## While a screenshot loads its chunks (photo, full_detail.gd cover) the budget may grow to this, by
 ## the same rule (only while the game holds HIGH and work waits), and is cut the same way: the shot
 ## is a loading screen, the bridge's photo mode gives chunks most of it (photo.lua). Back at
@@ -134,6 +147,7 @@ const BUDGET_MAX := 1800
 const BUDGET_PHOTO_MAX := 2400
 const BUDGET_EVERY := 0.5
 const BUDGET_TIGHT := 58.5
+const BUDGET_TIGHT_PACE := 59.0
 const BUDGET_CUT := 0.7
 const BUDGET_GROW := 1.2
 ## --budget-fast=on|off (on): Lua can't read a clock, so the client times the ticks' arrival. When the ticks that
@@ -145,6 +159,7 @@ const BUDGET_GROW := 1.2
 ## Off: only the slower rule above.
 const BUDGET_FAST_WINDOW := 0.25
 const BUDGET_FAST_UPS := 50.0
+const BUDGET_FAST_UPS_PACE := 55.0
 const BUDGET_FAST_PAUSE := 0.25
 var budget_fast := Settings.arg_value("--budget-fast=") != "off"
 var _fast_samples: Array = []  # [seconds, tick], the last BUDGET_FAST_WINDOW plus a frame
@@ -153,8 +168,13 @@ var fast_cuts := 0  # how many the fast rule made (tests, the F4 log)
 ## The first load (see the top): how much of the belt item distance loaded still counts as one, the
 ## seconds after it before the UPS is judged again, and the budget's floor meanwhile.
 const BIG_LOAD := 0.75
+const BIG_LOAD_MAX_RADIUS := 96.0
 const AFTER_LOAD := 8.0
 const BUDGET_LOAD_FLOOR := 150
+## --governor-call-pace=on|off (on): start pacing calls earlier to hold 60 UPS while running, and stop
+## mid-run walking dips from re-triggering first-load grace once the initial near square has loaded.
+var call_pace := Settings.arg_value("--governor-call-pace=") != "off"
+var _load_done_once := false
 ## The `updates` steps (Moving belt items 3000, 1500: `bfar` m, the belt cap) are skipped: the client
 ## simulates its belts (`bs` in its hello) and the bridge's square ignores the cap (belt_sim.lua
 ## full_area), so they bought nothing and cost PAUSE_DOWN each before `far` shrank the square (measured
@@ -192,6 +212,10 @@ var _active: Array = _empty_active(steps.size())
 
 ## `STEPS` (or `STEPS_V2` when `v2`) in the order they are taken: with `last` the outer belts' steps (`far`, `updates`) after every other.
 static func order(last: bool, v2: bool = false) -> Array:
+	var n: Object = _native()
+	if n != null:
+		var res: Array = n.call(&"governor_order", last, v2, BeltCaps.fullsim)
+		return res
 	var base: Array = STEPS_V2 if v2 else STEPS
 	if BeltCaps.fullsim:
 		base = FULLSIM_STEPS + base
@@ -283,6 +307,7 @@ func reset() -> void:
 	_no_gain_until = -1e9
 	_ups_before = 0.0
 	ups = 0.0
+	_load_done_once = false
 	budget = BUDGET_DEFAULT
 	_budget_sent = -1
 	PerfLog.restore("budget", "budget", "Hold 60 UPS off")
@@ -381,6 +406,7 @@ func _process(delta: float) -> void:
 			_samples.clear()
 			_ready_for = 0.0
 		_budget_sent = -1  # a new session starts at the bridge's default: send ours again
+		_load_done_once = false
 		return
 	var q = Bridge.work_budget.get("q", {})
 	queued = 0
@@ -408,7 +434,8 @@ func feed(tick: int, delta: float) -> void:
 	loading = _big_load()
 	_since_load = 0.0 if loading else _since_load + delta
 	if was_loading and not loading and budget < BUDGET_DEFAULT:
-		if not governor_v2 or ups <= 0.0 or ups >= BUDGET_TIGHT:
+		var tight := BUDGET_TIGHT_PACE if call_pace else BUDGET_TIGHT
+		if not governor_v2 or ups <= 0.0 or ups >= tight:
 			budget = BUDGET_DEFAULT  # (sent by _keep_budget now: it differs from what was sent)
 			_budget_for = BUDGET_EVERY
 	_keep_budget(delta)
@@ -430,7 +457,9 @@ func feed(tick: int, delta: float) -> void:
 		_low_for = 0.0
 		_high_for = 0.0
 		return
-	_low_for = _low_for + delta if ups < LOW else 0.0
+	var low_thresh := LOW_PACE if call_pace else LOW
+	var pin_low := call_pace and level == 0 and budget <= BUDGET_FLOOR and ups < BUDGET_TIGHT_PACE
+	_low_for = _low_for + delta if (ups < low_thresh or pin_low) else 0.0
 	_high_for = _high_for + delta if ups_long >= HIGH else 0.0
 	if _clock < _no_gain_until:
 		if governor_v2:
@@ -518,6 +547,10 @@ func _budget_floor() -> int:
 	return BUDGET_FLOOR_V2 if (governor_v2 and ups > 0.0 and ups < FAR_BELOW) else BUDGET_FLOOR
 
 
+func _budget_max() -> int:
+	return BUDGET_MAX_PACE if call_pace else BUDGET_MAX
+
+
 ## Keeps the work budget to the game's room now, so the next request is already paced to it.
 func _keep_budget(delta: float) -> void:
 	_budget_for += delta
@@ -531,15 +564,15 @@ func _keep_budget(delta: float) -> void:
 		want = int(Settings.arg_value("--bridge-budget="))
 	elif not enabled:
 		want = BUDGET_DEFAULT
-	elif not photo and budget > BUDGET_MAX:
-		want = BUDGET_MAX  # a screenshot's load is over
+	elif not photo and budget > _budget_max():
+		want = _budget_max()  # a screenshot's load is over
 	elif not loading and _since_load < AFTER_LOAD:
 		pass  # (the reading is still the load's)
-	elif ups > 0.0 and ups < BUDGET_TIGHT:
+	elif ups > 0.0 and ups < (BUDGET_TIGHT_PACE if call_pace else BUDGET_TIGHT):
 		var floor_units := mini(budget, BUDGET_LOAD_FLOOR) if loading else _budget_floor()
 		want = maxi(floor_units, int(budget * BUDGET_CUT))
 	elif ups_long >= HIGH:
-		var top := (BUDGET_PHOTO_MAX if photo else BUDGET_MAX) if queued > 0 else BUDGET_DEFAULT
+		var top := (BUDGET_PHOTO_MAX if photo else _budget_max()) if queued > 0 else BUDGET_DEFAULT
 		if budget < top:
 			want = mini(top, int(budget * BUDGET_GROW) + 10)
 		elif budget > top:
@@ -569,37 +602,65 @@ func _fast_cut(tick: int, delta: float) -> void:
 	var ticks := tick - int(first[1])
 	if ticks <= 0:
 		return  # nothing arrived: a save, a pause or a dropped link, not a long tick
-	if float(ticks) / secs >= BUDGET_FAST_UPS:
+	if float(ticks) / secs >= (BUDGET_FAST_UPS_PACE if call_pace else BUDGET_FAST_UPS):
 		return
 	_fast_since = 0.0
 	fast_cuts += 1
-	budget = maxi(floor_units, int(budget * BUDGET_CUT))
+	var cut_to := int(budget * BUDGET_CUT)
+	if call_pace and budget > BUDGET_DEFAULT:
+		cut_to = mini(cut_to, BUDGET_DEFAULT)
+	budget = maxi(floor_units, cut_to)
 	_log_budget()
 	_budget_sent = budget
 	_budget_for = 0.0
 	budget_changed.emit(budget)
 
 
+func _lanes() -> Node:
+	if lanes == null or not is_instance_valid(lanes):
+		lanes = get_node_or_null("../BeltLanes")
+	return lanes
+
+
 ## Whether the bridge is making a first load (see the top).
 func _big_load() -> bool:
 	if loading_probe.is_valid():
 		return bool(loading_probe.call())
-	if lanes == null or not is_instance_valid(lanes):
-		lanes = get_node_or_null("../BeltLanes")
-		if lanes == null:
+	var l := _lanes()
+	if l == null:
+		return false
+	var square: Variant = l.get("covered")
+	var sq_r := (square as Vector3).z if square is Vector3 else -1.0
+	var near := float(l.get("near"))
+	if call_pace:
+		if sq_r <= 0.0:
+			_load_done_once = false
+		var big_r := minf(near * BIG_LOAD, BIG_LOAD_MAX_RADIUS)
+		if near > 0.0 and sq_r >= big_r:
+			_load_done_once = true
 			return false
-	if lanes.get("bridge_loading") != true:
+		if l.get("bridge_loading") != true:
+			if loading:
+				_load_done_once = true
+			return false
+		if _load_done_once:
+			return false
+		if loading:
+			return true
+		return near > 0.0 and sq_r < big_r
+	if l.get("bridge_loading") != true:
 		return false
 	if loading:
 		return true  # (one that started small lasts until `ld` clears)
-	var near := float(lanes.get("near"))
-	var square = lanes.get("covered")
-	return near > 0.0 and square is Vector3 and (square as Vector3).z < near * BIG_LOAD
+	return near > 0.0 and square is Vector3 and sq_r < near * BIG_LOAD
 
 
 ## UPS over the last `window` seconds, or 0 while there aren't that many yet or the ticks stalled
 ## (a save, a pause).
 func _measure(window: float) -> float:
+	var n: Object = _native()
+	if n != null:
+		return float(n.call(&"governor_measure_ups", _samples, _clock, window, governor_v2))
 	var from := _samples.size() - 1  # the newest sample at least `window` old
 	while from > 0 and _clock - float(_samples[from][0]) < window:
 		from -= 1
@@ -642,6 +703,9 @@ func _next_down() -> int:
 
 
 static func limit_with(knob: String, now: float, value: float) -> float:
+	var n: Object = _native()
+	if n != null:
+		return float(n.call(&"governor_limit_with", knob, now, value))
 	if knob == "map" or knob == "rate":
 		return maxf(now, value)
 	if knob == "fps" and now <= 0.0:
@@ -650,10 +714,16 @@ static func limit_with(knob: String, now: float, value: float) -> float:
 
 
 ## The player's own value of a knob.
-static func _player(knob: String) -> float:
+func _player(knob: String) -> float:
 	match knob:
 		"entity": return float(Settings.get_value("graphics", "entity_radius"))
-		"far", "near": return float(Settings.get_value("graphics", "belt_distance"))
+		"far", "near":
+			var saved := int(Settings.get_value("graphics", "belt_distance"))
+			if BeltCaps.is_view_radius():
+				var l := _lanes()
+				if l != null and l.has_method("base_belt_distance"):
+					return float(l.base_belt_distance(saved))
+			return float(saved)
 		"updates": return BeltCaps.cap_wanted(float(Settings.get_value("graphics", "belt_updates")))
 		"view": return float(RenderDistance.from_settings()["real_radius"])
 		"fps": return float(Settings.get_value("graphics", "fps_cap"))

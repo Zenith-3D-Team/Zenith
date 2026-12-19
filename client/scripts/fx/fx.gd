@@ -44,6 +44,13 @@ const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 
 const SCAN_INTERVAL := 0.25
+## --fx-scan-slice=on|off (default on): slices _scan() across frames and pre-culls machine loop candidates per group;
+## off = old single-frame _scan().
+static var scan_slice := Switches.on("--fx-scan-slice")
+## --fx-async-audio=off: disable async ambience/music/warm-up audio decoding and vehicle-only FX filtering.
+static var async_audio := Switches.on("--fx-async-audio")
+const SCAN_SLICE_UNITS := 96
+const SCAN_SLICE_USEC := 350
 ## Machines and vehicles further than this from the listener (tiles) are not considered.
 const HEARING := 40.0
 const SMOKE_RANGE := 45.0
@@ -175,9 +182,32 @@ var vehicle_tracks := VehicleTracks.new()
 var plumes := MachinePlumes.new()
 
 var _tracked := {}  # unit -> Tracked, from mv
+var _tracked_vehicles := {}  # unit -> Tracked, vehicle prototypes only (car/tank/locomotive)
+var _tracked_via_api := 0  # count of units inserted through _track_one()
+var _track_veh_proto := {}  # proto_id -> bool
+var _warm_queue: Array = []  # [[is_prefix, name_or_path], ...] sliced across frames when async_audio is on
 var _gun := "pistol"
 var _night := 0.0
 var _scan_timer := 0.0
+var _sl_active := false
+var _sl_since_commit := 0.0
+var _sl_focus := Vector2.ZERO
+var _sl_units: Array = []
+var _sl_idx := 0
+var _sl_emitters := {}
+var _sl_states := {}
+var _sl_accents := {}
+var _sl_playing := {}
+var _sl_buckets := {}
+var _sl_kept: Array = []
+var _sl_loop_cache := {}
+var _nat: Object = null
+
+
+func _ensure_native() -> Object:
+	if _nat == null:
+		_nat = sfx._ensure_native()
+	return _nat
 var _emitters := {}  # unit -> Emitter
 var _step_timer := 0.0
 var _footfalls := 0
@@ -253,6 +283,10 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
+	var bridge := get_node_or_null("/root/Bridge")
+	if bridge != null and bridge.has_signal("command_sent"):
+		if bridge.command_sent.is_connected(_on_command_sent):
+			bridge.command_sent.disconnect(_on_command_sent)
 	SoundBank.clear_cache()
 
 
@@ -263,12 +297,39 @@ func set_planet(planet: String, space: bool) -> void:
 	plumes.in_space = space
 	if space:
 		plumes.clear()
+		plumes.visible = false
+
+
+func _reset_scan_slice() -> void:
+	_sl_active = false
+	_sl_since_commit = 0.0
+	_sl_units = []
+	_sl_idx = 0
+	_sl_emitters = {}
+	_sl_states = {}
+	_sl_accents = {}
+	_sl_playing = {}
+	_sl_buckets = {}
+	_sl_kept = []
+	_sl_loop_cache = {}
+	_scan_timer = 0.0
+	if _nat != null:
+		_nat.call("fx_scan_clear")
 
 
 func reset() -> void:
+	_reset_scan_slice()
 	_tracked.clear()
+	_tracked_vehicles.clear()
+	_tracked_via_api = 0
+	_track_veh_proto.clear()
+	_warm_queue.clear()
+	_warmed = false
+	if _nat != null:
+		_nat.call("mover_clear")
 	_states.clear()
 	_emitters.clear()
+	_accents.clear()
 	burners.clear()
 	sprites.clear()
 	lightning.clear()
@@ -327,6 +388,8 @@ func handle(msg: Dictionary) -> void:
 			var sel := int(msg.get("sel", 1)) - 1
 			if list is Array and sel >= 0 and sel < list.size() and list[sel] is Array and list[sel].size() > 0:
 				_gun = str(list[sel][0])
+				if combat != null:
+					combat.gun = _gun
 		"eprops":
 			_mining_sounds = mining_sounds_of(msg)
 			_repair_sounds = mining_sounds_of(msg, "rsd")
@@ -364,21 +427,41 @@ func _process(delta: float) -> void:
 	weapons.avatar = avatar
 	weapons.movers = movers
 	weapons.world = world
+	var is_stream := CombatLayer.STREAM_WEAPONS.has(_gun)
+	if combat != null:
+		combat.gun = _gun
 	weapons.hand_stream = avatar.firing and _gun == "flamethrower"
-	weapons.aim = combat.aim if combat != null and combat.aim_mode == 1 else null
+	var stream_aim := is_stream and not CombatLayer.flame_lock_old
+	weapons.aim = combat.aim if combat != null and (combat.aim_mode == 1 or (combat.aim_mode == 0 and stream_aim)) else null
 	if not Bridge.world_ready or MomentHold.on:
 		return  # a screenshot's moment: no new smoke, steps or sounds
 	_update_stamp()
-	_scan_timer += delta
-	if _scan_timer >= SCAN_INTERVAL:
-		_scan(_scan_timer)
-		_scan_timer = 0.0
+	if not scan_slice:
+		if _sl_active:
+			_reset_scan_slice()
+		_scan_timer += delta
+		if _scan_timer >= SCAN_INTERVAL:
+			_scan(_scan_timer)
+			_scan_timer = 0.0
+	else:
+		_scan_step(delta)
 	if VehicleSounds.follow and is_instance_valid(movers):
 		sfx.place_loops(_vehicle_voice_at)
 	if not _warmed:
 		_warmed = true
-		_warm_sounds()
+		if async_audio:
+			_queue_warm_sounds()
+		else:
+			_warm_sounds()
+	if not _warm_queue.is_empty():
+		var tw := Time.get_ticks_usec() if Probing.on else 0
+		_step_warm_sounds()
+		if Probing.on:
+			Probing.add("fx_warm", tw)
+	var ts := Time.get_ticks_usec() if Probing.on else 0
 	_update_steps(delta)
+	if Probing.on:
+		Probing.add("fx_steps", ts)
 	_update_mining(delta)
 	_update_repair(delta)
 	_update_accents(delta)
@@ -389,15 +472,24 @@ func _process(delta: float) -> void:
 	if MachinePlumes.refresh_enabled() and not MachinePlumes.enabled:
 		plumes.clear()  # switched off: no puffs left standing
 	plumes.night = _night
-	plumes.visible = FxSettings.effects_enabled and MachinePlumes.enabled
+	plumes.visible = FxSettings.effects_enabled and MachinePlumes.enabled and not plumes.in_space
 	if FxSettings.effects_enabled:
 		if MachinePlumes.enabled:
+			var tp_pl := Time.get_ticks_usec() if Probing.on else 0
 			var here := sfx.listener_position()
 			plumes.step(world, Vector2(here.x, here.z), delta)
+			if Probing.on:
+				Probing.add("fx_plumes", tp_pl)
+		var tp_em := Time.get_ticks_usec() if Probing.on else 0
 		_update_emitters(delta)
 		if not MachinePlumes.enabled:
 			burners.step(sprites, delta, WIND)
+		if Probing.on:
+			Probing.add("fx_emitters", tp_em)
+		var tp_vf := Time.get_ticks_usec() if Probing.on else 0
 		_update_vehicle_fx(delta)
+		if Probing.on:
+			Probing.add("fx_vehicles", tp_vf)
 	_update_combat_fx(delta)
 
 
@@ -428,7 +520,7 @@ func _scan(elapsed: float) -> void:
 			_machine_sound(unit, r, proto, working, sources)
 			states[unit] = working
 			if working and ACCENT_ANIMS.has(proto.name):
-				var loop := SoundBank.working_sound(proto.name)
+				var loop := SoundBank.working_sound_async(proto.name)
 				if loop != null and not loop.accents.is_empty():
 					var was: Array = _accents.get(unit, [])
 					accents[unit] = [loop, Vector3(r.pos.x, 1.0, r.pos.y), float(was[2]) if was.size() > 2 else 0.0, proto.name]
@@ -445,7 +537,208 @@ func _scan(elapsed: float) -> void:
 	_states = states
 	if Probing.on:
 		Probing.add("fx_machines", tp)
-		tp = Time.get_ticks_usec()
+	_accents = accents
+	_scan_burners_movers_loops(focus, sources, elapsed)
+
+
+## (--fx-scan-slice=on) Multi-frame sliced _scan with top-K per-group pre-cull before building source dicts.
+func _scan_step(delta: float) -> void:
+	_sl_since_commit += delta
+	var t0 := Time.get_ticks_usec()
+	if not _sl_active:
+		_scan_timer += delta
+		if _scan_timer < SCAN_INTERVAL:
+			return
+		_scan_timer = 0.0
+		var tp0 := t0 if Probing.on else 0
+		var here := sfx.listener_position()
+		_sl_focus = Vector2(here.x, here.z)
+		_sl_units = world.working_near(_sl_focus, SMOKE_RANGE)
+		_sl_idx = 0
+		_sl_emitters = {}
+		_sl_states = {}
+		_sl_accents = {}
+		_sl_playing = sfx.active_loop_keys()
+		_sl_buckets = {}
+		_sl_kept = []
+		_sl_loop_cache = {}
+		_sl_active = true
+		var nat := _ensure_native()
+		if nat != null:
+			nat.call("fx_scan_begin", _sl_focus.x, _sl_focus.y, SMOKE_RANGE, HEARING)
+		if Probing.on:
+			Probing.add("fx_machines", tp0)
+		if not _sl_units.is_empty() and Time.get_ticks_usec() - t0 >= SCAN_SLICE_USEC:
+			return
+	var processed := 0
+	if _sl_idx < _sl_units.size():
+		var tp := Time.get_ticks_usec() if Probing.on else 0
+		var protos := world.protos
+		var hear_sq := HEARING * HEARING
+		var nat := _ensure_native()
+		while _sl_idx < _sl_units.size() and processed < SCAN_SLICE_UNITS:
+			if processed > 0 and Time.get_ticks_usec() - t0 >= SCAN_SLICE_USEC:
+				break
+			var unit: Variant = _sl_units[_sl_idx]
+			_sl_idx += 1
+			processed += 1
+			var r: WorldMirror.Rec = world.entities.get(unit)
+			if r == null:
+				continue
+			var working := int(world.working.get(unit, 0)) == 1
+			var off := r.pos - _sl_focus
+			if absf(off.x) > SMOKE_RANGE or absf(off.y) > SMOKE_RANGE:
+				continue
+			var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+			if proto == null or proto.type == "lamp":
+				continue
+			var d2 := off.length_squared()
+			if d2 < hear_sq:
+				if nat != null:
+					var loop := _cached_working_sound(proto.name)
+					if loop != null:
+						if _states.has(unit) and bool(_states[unit]) != working:
+							sfx.play_def(loop.activate if working else loop.deactivate, Vector3(r.pos.x, 1.0, r.pos.y), "Environment")
+						var def: SoundBank.SoundDef = loop.sound if working else loop.idle
+						if def != null and not def.files.is_empty():
+							var limit := loop.max_per_prototype if loop.max_per_prototype > 0 else Sfx.DEFAULT_PER_PROTOTYPE
+							var cap := maxi(limit, Sfx.DEFAULT_PER_PROTOTYPE) + 2
+							nat.call("fx_scan_push_machine", int(unit), r.pos.x, r.pos.y, r.proto_id,
+								working, _sl_playing.has(unit), cap)
+				else:
+					_machine_sound_sliced(unit, r, proto, working, d2)
+				_sl_states[unit] = working
+				if working and ACCENT_ANIMS.has(proto.name):
+					var loop := _cached_working_sound(proto.name)
+					if loop != null and not loop.accents.is_empty():
+						var was: Array = _accents.get(unit, [])
+						_sl_accents[unit] = [loop, Vector3(r.pos.x, 1.0, r.pos.y), float(was[2]) if was.size() > 2 else 0.0, proto.name]
+			if not working:
+				continue
+			if EMITTERS.has(proto.name) and _sl_emitters.size() < MAX_EMITTERS:
+				if MachinePlumes.enabled and proto.name != "thruster":
+					continue
+				var e: Emitter = _emitters.get(unit)
+				if e == null:
+					e = _make_emitter(r, proto)
+				_sl_emitters[unit] = e
+		if Probing.on:
+			Probing.add("fx_machines", tp)
+		if _sl_idx < _sl_units.size():
+			return
+		if processed > 0 and Time.get_ticks_usec() - t0 >= SCAN_SLICE_USEC:
+			return
+	_finish_sliced_scan()
+
+
+func _cached_working_sound(proto_name: String) -> SoundBank.Loop:
+	if _sl_loop_cache.has(proto_name):
+		var v: Variant = _sl_loop_cache[proto_name]
+		return v as SoundBank.Loop if v != null else null
+	var loop := SoundBank.working_sound_async(proto_name)
+	if loop == null and SoundBank.working_pending(proto_name):
+		return null  # still parsing on a job thread: asked again next scan, not remembered as silent
+	_sl_loop_cache[proto_name] = loop
+	return loop
+
+
+func _machine_sound_sliced(unit: Variant, r: WorldMirror.Rec, proto: ProtoDB.EntityProto, working: bool, d2: float) -> void:
+	var loop := _cached_working_sound(proto.name)
+	if loop == null:
+		return
+	if _states.has(unit) and bool(_states[unit]) != working:
+		sfx.play_def(loop.activate if working else loop.deactivate, Vector3(r.pos.x, 1.0, r.pos.y), "Environment")
+	var def: SoundBank.SoundDef = loop.sound if working else loop.idle
+	if def == null or def.files.is_empty():
+		return
+	if _sl_playing.has(unit):
+		_sl_kept.append([unit, r.pos, proto.name, loop, def])
+		return
+	var limit := loop.max_per_prototype if loop.max_per_prototype > 0 else Sfx.DEFAULT_PER_PROTOTYPE
+	var cap := maxi(limit, Sfx.DEFAULT_PER_PROTOTYPE) + 2
+	var bkey := proto.name + ("\t1" if working else "\t0")
+	var arr: Array = _sl_buckets.get(bkey, [])
+	if arr.is_empty():
+		_sl_buckets[bkey] = arr
+	if arr.size() < cap:
+		arr.append([d2, unit, r.pos, proto.name, loop, def])
+	else:
+		var worst_i := 0
+		var worst_d2 := float(arr[0][0])
+		for j in range(1, arr.size()):
+			var dj := float(arr[j][0])
+			if dj > worst_d2:
+				worst_d2 = dj
+				worst_i = j
+		if d2 < worst_d2:
+			arr[worst_i] = [d2, unit, r.pos, proto.name, loop, def]
+
+
+func _append_machine_source(unit: Variant, pos: Vector2, proto_name: String, loop: SoundBank.Loop, def: SoundBank.SoundDef, sources: Array) -> void:
+	var i := int(unit) % def.files.size()
+	sources.append({"key": unit, "pos": Vector3(pos.x, 1.0, pos.y), "path": def.files[i], "volume": def.max_volumes[i],
+		"reach": def.reach, "curve": def.attenuation, "group": proto_name, "per_group": loop.max_per_prototype,
+		"fade_in": loop.fade_in, "fade_out": loop.fade_out})
+
+
+func _finish_sliced_scan() -> void:
+	var tp := Time.get_ticks_usec() if Probing.on else 0
+	var sources: Array = []
+	var nat := _ensure_native()
+	if nat != null:
+		var protos := world.protos
+		for arr_name: String in ["fx_scan_get_kept", "fx_scan_get_bucketed"]:
+			var picked: PackedInt64Array = nat.call(arr_name)
+			for u in picked:
+				var r: WorldMirror.Rec = world.entities.get(u)
+				if r == null:
+					continue
+				var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+				if proto == null:
+					continue
+				var loop := _cached_working_sound(proto.name)
+				if loop == null:
+					continue
+				var working := bool(_sl_states.get(u, false))
+				var def: SoundBank.SoundDef = loop.sound if working else loop.idle
+				if def != null and not def.files.is_empty():
+					_append_machine_source(u, r.pos, proto.name, loop, def, sources)
+	else:
+		for cand: Array in _sl_kept:
+			var u: Variant = cand[0]
+			if world.entities.has(u):
+				_append_machine_source(u, cand[1] as Vector2, str(cand[2]), cand[3] as SoundBank.Loop, cand[4] as SoundBank.SoundDef, sources)
+		for b_v: Variant in _sl_buckets.values():
+			var arr := b_v as Array
+			for cand: Array in arr:
+				var u: Variant = cand[1]
+				if world.entities.has(u):
+					_append_machine_source(u, cand[2] as Vector2, str(cand[3]), cand[4] as SoundBank.Loop, cand[5] as SoundBank.SoundDef, sources)
+	_emitters = _sl_emitters
+	_states = _sl_states
+	_accents = _sl_accents
+	var elapsed := maxf(_sl_since_commit, 0.001)
+	var here := sfx.listener_position()
+	var focus := Vector2(here.x, here.z)
+	_sl_active = false
+	_sl_since_commit = 0.0
+	_sl_units = []
+	_sl_idx = 0
+	_sl_emitters = {}
+	_sl_states = {}
+	_sl_accents = {}
+	_sl_playing = {}
+	_sl_buckets = {}
+	_sl_kept = []
+	_sl_loop_cache = {}
+	if Probing.on:
+		Probing.add("fx_machines", tp)
+	_scan_burners_movers_loops(focus, sources, elapsed)
+
+
+func _scan_burners_movers_loops(focus: Vector2, sources: Array, elapsed: float) -> void:
+	var protos := world.protos
+	var tp := Time.get_ticks_usec() if Probing.on else 0
 	if BurnerFx.near_scan:
 		burners.follow(world)
 	burners.scan(world.entities, world.animator.arm_working, focus, HEARING, sources,
@@ -453,55 +746,115 @@ func _scan(elapsed: float) -> void:
 	if Probing.on:
 		Probing.add("fx_burners", tp)
 		tp = Time.get_ticks_usec()
-	_accents = accents
 	# Vehicles, from their movement since the last scan.
 	var stale := Time.get_ticks_msec() - 1000
 	var biters: Array = []
-	for unit in _tracked.keys():
-		var t: Tracked = _tracked[unit]
-		if t.seen < stale:
-			_tracked.erase(unit)
-			continue
-		t.speed = lerpf(t.speed, t.pos.distance_to(t.scan_pos) / elapsed, 0.6)
-		t.scan_pos = t.pos
-		if t.pos.distance_to(focus) > HEARING:
-			continue
-		var proto: ProtoDB.EntityProto = protos.entity(t.proto_id)
-		if proto == null:
-			continue
-		var vkey := vehicle_sound_key(proto)
-		if not WorldSounds.old and (vkey != "" or proto.type == "spider-vehicle"):
-			_vehicle_cues(t, Vector3(t.pos.x, 1.0, t.pos.y), elapsed)
-		if vkey != "":
-			var spec: Array = VEHICLE_SOUNDS[vkey]
-			var inside: bool = avatar != null and avatar.vehicle == int(unit)
-			var at := Vector3(t.pos.x, 1.0, t.pos.y)
-			var rules := SoundBank.working_sound(proto.name)
-			if not VehicleSounds.old:
-				# Every main_sounds layer by the vehicle's activity, as Factorio (vehicle_sounds.gd); a mod's
-				# vehicle the install doesn't define takes its type's base vehicle's (car, locomotive).
-				if rules == null or rules.layers.is_empty():
-					rules = SoundBank.working_sound(vkey)
-				if rules != null and not rules.layers.is_empty():
-					sources.append_array(VehicleSounds.sources(rules, proto.name, int(unit), at, t.speed, inside))
+	var nat := _ensure_native()
+	if nat != null and not _tracked.is_empty():
+		var active_n := int(nat.call("mover_scan", focus.x, focus.y, HEARING, 24.0, stale, elapsed))
+		var pruned: PackedInt64Array = nat.call("mover_get_pruned")
+		for pu in pruned:
+			var pui := int(pu)
+			_tracked.erase(pui)
+			_tracked_vehicles.erase(pui)
+		if active_n > 0:
+			var m_units: PackedInt64Array = nat.call("mover_get_active_units")
+			var m_protos: PackedInt32Array = nat.call("mover_get_active_protos")
+			var m_data: PackedFloat32Array = nat.call("mover_get_active_data")
+			for mi in active_n:
+				var unit := int(m_units[mi])
+				var pid := int(m_protos[mi])
+				var mx := m_data[mi * 4]
+				var my := m_data[mi * 4 + 1]
+				var mspd := m_data[mi * 4 + 2]
+				var in_biter := m_data[mi * 4 + 3] > 0.5
+				var t: Tracked = _tracked.get(unit)
+				if t != null:
+					t.speed = mspd
+					t.scan_pos = Vector2(mx, my)
+				var proto: ProtoDB.EntityProto = protos.entity(pid)
+				if proto == null:
 					continue
-			var vehicle := {"key": "v%d" % unit, "pos": at, "group": vkey, "reach": 1.0, "own": inside,
-				"per_group": rules.max_per_prototype if rules != null else 0,
-				"fade_in": rules.fade_in if rules != null else 0.13, "fade_out": rules.fade_out if rules != null else 0.33}
-			if t.speed > 0.4:
-				vehicle["path"] = spec[0]
-				vehicle["volume"] = float(spec[2]) * clampf(0.4 + t.speed / 12.0, 0.4, 1.0)
-				sources.append(vehicle)
-			elif inside and spec[1] != "":
-				vehicle["path"] = spec[1]
-				vehicle["volume"] = float(spec[2]) * 0.7
-				sources.append(vehicle)
-		elif ENEMY_TYPES.has(proto.type) and t.pos.distance_to(focus) < 24.0:
-			biters.append([proto.name, t.pos])
-		elif proto.type == "combat-robot":
-			var robot := CombatSounds.robot_loop(proto.name, int(unit), Vector3(t.pos.x, 1.5, t.pos.y))
-			if not robot.is_empty():
-				sources.append(robot)
+				var vkey := vehicle_sound_key(proto)
+				if t != null and not WorldSounds.old and (vkey != "" or proto.type == "spider-vehicle"):
+					_vehicle_cues(t, Vector3(mx, 1.0, my), elapsed)
+				if vkey != "":
+					var spec: Array = VEHICLE_SOUNDS[vkey]
+					var inside: bool = avatar != null and avatar.vehicle == unit
+					var at := Vector3(mx, 1.0, my)
+					var rules := SoundBank.working_sound_async(proto.name)
+					if not VehicleSounds.old:
+						# Every main_sounds layer by the vehicle's activity, as Factorio (vehicle_sounds.gd); a mod's
+						# vehicle the install doesn't define takes its type's base vehicle's (car, locomotive).
+						if rules == null or rules.layers.is_empty():
+							rules = SoundBank.working_sound_async(vkey)
+						if rules != null and not rules.layers.is_empty():
+							sources.append_array(VehicleSounds.sources(rules, proto.name, unit, at, mspd, inside))
+							continue
+					var vehicle := {"key": "v%d" % unit, "pos": at, "group": vkey, "reach": 1.0, "own": inside,
+						"per_group": rules.max_per_prototype if rules != null else 0,
+						"fade_in": rules.fade_in if rules != null else 0.13, "fade_out": rules.fade_out if rules != null else 0.33}
+					if mspd > 0.4:
+						vehicle["path"] = spec[0]
+						vehicle["volume"] = float(spec[2]) * clampf(0.4 + mspd / 12.0, 0.4, 1.0)
+						sources.append(vehicle)
+					elif inside and spec[1] != "":
+						vehicle["path"] = spec[1]
+						vehicle["volume"] = float(spec[2]) * 0.7
+						sources.append(vehicle)
+				elif ENEMY_TYPES.has(proto.type) and in_biter:
+					biters.append([proto.name, Vector2(mx, my)])
+				elif proto.type == "combat-robot":
+					var robot := CombatSounds.robot_loop(proto.name, unit, Vector3(mx, 1.5, my))
+					if not robot.is_empty():
+						sources.append(robot)
+	else:
+		for unit in _tracked.keys():
+			var t: Tracked = _tracked[unit]
+			if t.seen < stale:
+				_tracked.erase(unit)
+				_tracked_vehicles.erase(unit)
+				continue
+			t.speed = lerpf(t.speed, t.pos.distance_to(t.scan_pos) / elapsed, 0.6)
+			t.scan_pos = t.pos
+			if t.pos.distance_to(focus) > HEARING:
+				continue
+			var proto: ProtoDB.EntityProto = protos.entity(t.proto_id)
+			if proto == null:
+				continue
+			var vkey := vehicle_sound_key(proto)
+			if not WorldSounds.old and (vkey != "" or proto.type == "spider-vehicle"):
+				_vehicle_cues(t, Vector3(t.pos.x, 1.0, t.pos.y), elapsed)
+			if vkey != "":
+				var spec: Array = VEHICLE_SOUNDS[vkey]
+				var inside: bool = avatar != null and avatar.vehicle == int(unit)
+				var at := Vector3(t.pos.x, 1.0, t.pos.y)
+				var rules := SoundBank.working_sound_async(proto.name)
+				if not VehicleSounds.old:
+					# Every main_sounds layer by the vehicle's activity, as Factorio (vehicle_sounds.gd); a mod's
+					# vehicle the install doesn't define takes its type's base vehicle's (car, locomotive).
+					if rules == null or rules.layers.is_empty():
+						rules = SoundBank.working_sound_async(vkey)
+					if rules != null and not rules.layers.is_empty():
+						sources.append_array(VehicleSounds.sources(rules, proto.name, int(unit), at, t.speed, inside))
+						continue
+				var vehicle := {"key": "v%d" % unit, "pos": at, "group": vkey, "reach": 1.0, "own": inside,
+					"per_group": rules.max_per_prototype if rules != null else 0,
+					"fade_in": rules.fade_in if rules != null else 0.13, "fade_out": rules.fade_out if rules != null else 0.33}
+				if t.speed > 0.4:
+					vehicle["path"] = spec[0]
+					vehicle["volume"] = float(spec[2]) * clampf(0.4 + t.speed / 12.0, 0.4, 1.0)
+					sources.append(vehicle)
+				elif inside and spec[1] != "":
+					vehicle["path"] = spec[1]
+					vehicle["volume"] = float(spec[2]) * 0.7
+					sources.append(vehicle)
+			elif ENEMY_TYPES.has(proto.type) and t.pos.distance_to(focus) < 24.0:
+				biters.append([proto.name, t.pos])
+			elif proto.type == "combat-robot":
+				var robot := CombatSounds.robot_loop(proto.name, int(unit), Vector3(t.pos.x, 1.5, t.pos.y))
+				if not robot.is_empty():
+					sources.append(robot)
 	if Probing.on:
 		Probing.add("fx_movers", tp)
 		tp = Time.get_ticks_usec()
@@ -514,7 +867,7 @@ func _scan(elapsed: float) -> void:
 ## A machine near the listener: its working loop (or its idle sound while it isn't working), with
 ## its prototype's rules, and its activate/deactivate sound when it just started or stopped.
 func _machine_sound(unit, r: WorldMirror.Rec, proto: ProtoDB.EntityProto, working: bool, sources: Array) -> void:
-	var loop := SoundBank.working_sound(proto.name)
+	var loop := SoundBank.working_sound_async(proto.name)
 	if loop == null:
 		return
 	var at := Vector3(r.pos.x, 1.0, r.pos.y)
@@ -699,9 +1052,21 @@ func _track_one(unit: int, proto: int, x: int, y: int, now: int) -> void:
 		t = Tracked.new()
 		t.scan_pos = pos
 		_tracked[unit] = t
+	_tracked_via_api += 1
 	t.proto_id = proto
 	t.pos = pos
 	t.seen = now
+	var is_veh: Variant = _track_veh_proto.get(proto)
+	if is_veh == null and proto > 0 and world != null and world.protos != null:
+		var vep: ProtoDB.EntityProto = world.protos.entity(proto)
+		if vep != null:
+			is_veh = (vep.name == "car" or vep.name == "tank" or vep.name == "locomotive" or vep.type == "car" or vep.type == "locomotive")
+			_track_veh_proto[proto] = is_veh
+	if is_veh is bool and bool(is_veh):
+		_tracked_vehicles[unit] = t
+	var nat := _ensure_native()
+	if nat != null:
+		nat.call("mover_track", unit, proto, pos.x, pos.y, now)
 
 
 # --- Smoke and steam ------------------------------------------------------------------------------
@@ -792,8 +1157,9 @@ func _update_vehicle_fx(delta: float) -> void:
 	var exhaust_on := new_fx and bool(Settings.get_value("graphics", "vehicle_exhaust"))
 	if not VehicleAnim.enhanced and not VehicleTracks.enabled and not exhaust_on:
 		return
-	for unit in _tracked.keys():
-		var t: Tracked = _tracked[unit]
+	var src_dict: Dictionary = _tracked_vehicles if (async_audio and (_tracked_via_api > 0 or _tracked.is_empty())) else _tracked
+	for unit in src_dict.keys():
+		var t: Tracked = src_dict[unit]
 		if t.pos.distance_to(focus) > HEARING:
 			continue
 		var proto: ProtoDB.EntityProto = world.protos.entity(t.proto_id)
@@ -1083,16 +1449,43 @@ func _pick_ready(prefix: String) -> String:
 
 ## Starts decoding the character's commonest sounds once the world is there, so the first swing
 ## and the first steps aren't lost to decoding.
-func _warm_sounds() -> void:
+func _queue_warm_sounds() -> void:
 	for prefix in MINE_SOUNDS.values():
-		_pick_ready(prefix)
+		_warm_queue.append([true, prefix])
 	# What mining something ends with (_on_del): since M1 a building's only sound, and the first of
 	# each in a session was lost to decoding (seen with --sfx-log: the first furnace mined silent).
 	for path in MINED_SOUNDS:
-		SoundBank.stream_soon(path)
+		_warm_queue.append([false, path])
 	for prefix in ["base/sound/walking/grass", "base/sound/walking/dirt-1", "base/sound/walking/sand",
 			"base/sound/walking/concrete", "core/sound/walking/transport-belt"]:
-		_pick_ready(prefix)
+		_warm_queue.append([true, prefix])
+	if async_audio:
+		for path in ["core/sound/research-completed.ogg", "core/sound/achievement-unlocked.ogg"]:
+			_warm_queue.append([false, path])
+
+
+## Starts decoding the character's commonest sounds once the world is there, so the first swing
+## and the first steps aren't lost to decoding. Direct callers flush `_warm_queue` immediately;
+## _process() uses `_queue_warm_sounds()` + `_step_warm_sounds()` when `async_audio` is on.
+func _warm_sounds() -> void:
+	_queue_warm_sounds()
+	_step_warm_sounds(true)
+
+
+func _step_warm_sounds(force_all := false) -> void:
+	if _warm_queue.is_empty():
+		return
+	var t0 := Time.get_ticks_usec()
+	var done := 0
+	while not _warm_queue.is_empty():
+		if not force_all and async_audio and done > 0 and Time.get_ticks_usec() - t0 >= 400:
+			break
+		var entry: Array = _warm_queue.pop_front()
+		if bool(entry[0]):
+			_pick_ready(str(entry[1]))
+		else:
+			SoundBank.stream_soon(str(entry[1]))
+		done += 1
 
 
 ## [the table's sound prefix ("" for silence), dust colour or null, the prototype's sound (a SoundDef from

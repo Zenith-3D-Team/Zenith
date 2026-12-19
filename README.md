@@ -4,28 +4,28 @@
 
 Play your real Factorio game in 3D, with an angled camera close to your character and a 3D model for every entity.
 
-This isn't a remake. Factorio 2.1 still runs the game, unchanged, as a headless server with no window. A bridge mod streams live game state to a separate Godot 4.7+ 3D client, which renders the world and sends your input back. Saves, research, belts, trains, biters, mods, and Space Age all run natively inside real Factorio.
+This isn't a remake. Factorio 2.1 still runs the game, unchanged, as a headless server with no window. A bridge mod streams live game state to a separate Godot 4.8 3D client, which renders the world and sends your input back. Saves, research, belts, trains, biters, mods, and Space Age all run natively inside real Factorio.
 
 You need your own copy of Factorio 2.1. Space Age is supported but not required.
 
 ## Download
 
-Get a release from the [Releases page](../../releases/latest):
+Get a release from the [Releases page](https://github.com/Zenith-3D-Team/Zenith/releases/latest):
 
-- **`Zenith-<version>-windows.zip`** or **`Zenith-<version>-linux.zip`**: The full client, bundled with the bridge mod and server scripts (`START HERE.txt` inside covers first launch). *(Pre-release `Zenith-0.3.0-dev` builds also include the debug menu and performance benchmark.)*
+- **`Zenith-<version>-windows.zip`** or **`Zenith-<version>-linux.zip`**: The full client, bundled with the bridge mod and server scripts (`START HERE.txt` inside covers first launch). *(Dev builds also include the debug menu and performance benchmark.)*
 - **`factorio-3d-bridge_<version>.zip`**: Standalone bridge mod for dedicated servers or single-player hybrid mode.
-- **Bundled add-ons & packs:** Releases ship with **Cinematic shaders**, **Cinematic camera**, **Immersive Weather** (dynamic sky, rain, puddles, lightning), **Immersive Enemies** (ragdolls, gore, acid), and **Terrain Elevation**, all on by default; each is its own open-source repo in the [Zenith-3D-Team](https://github.com/Zenith-3D-Team) organization ([docs/ADDONS.md](docs/ADDONS.md#zeniths-own-add-ons)), bundled from a pinned release. Builds can also bundle Vasillo's textured PBR **Zenith** model pack (`models/Zenith.zip`).
-- **Vendor upscalers (Windows, `vendor/` beside `Zenith.exe`):** AMD FSR 4.1 / 3.1's libraries come in downloads that include them. **NVIDIA DLSS** files are never shipped: you download `nvngx_dlss.dll` yourself from NVIDIA's [DLSS repository](https://github.com/NVIDIA/DLSS) and put it in `vendor/nvidia/`. DLSS stays off until you say yes in Settings > Graphics > Upscaling, because NVIDIA's graphics driver runs its own updater when DLSS starts ([USER-GUIDE](docs/USER-GUIDE.md)).
+- **Bundled add-ons & packs:** Releases ship with all eight bundled add-ons switched on by default: **Cinematic shaders**, **Cinematic camera**, **Immersive Weather** (dynamic sky, rain, puddles, lightning), **Immersive Enemies** (ragdolls, gore, acid), **Terrain Elevation**, **Cozy shaders**, **Cell Shaded shaders**, and **Grim Industrial** (the extra look add-ons stay inactive until selected under Look); each is its own open-source repo in the [Zenith-3D-Team](https://github.com/Zenith-3D-Team) organization ([docs/ADDONS.md](docs/ADDONS.md#zeniths-own-add-ons)), bundled from a pinned release. Builds can also bundle Vasillo's textured PBR **Zenith** model pack (`models/Zenith.zip`).
+- **Vendor upscalers (Windows, `vendor/` beside `Zenith.exe`):** AMD FSR 4.1 / 3.1's libraries come in downloads that include them. **NVIDIA DLSS** files are never shipped: you download `nvngx_dlss.dll` yourself from NVIDIA's [DLSS repository](https://github.com/NVIDIA/DLSS/releases#release-v310.9.16) and put it in `vendor/nvidia/`. DLSS stays off until you say yes in Settings > Graphics > Upscaling, because NVIDIA's graphics driver runs its own updater when DLSS starts ([USER-GUIDE](docs/USER-GUIDE.md)).
 
 ## What works today
 
 - **Your own saves:** Load any save from the menu; Zenith copies it, starts headless Factorio, and takes over your save's character with its inventory, armour, quickbar, and logistic requests without modifying your original save.
 - **Factorio's interface in 3D:** Inventory, crafting, machine screens, research, map and minimap, blueprints and planners, circuit networks, train schedules, logistics, Factoriopedia, alerts, and tooltips—drawn with Factorio's own UI art and fonts from your install, matching Factorio 2.1 bindings.
 - **Full 3D entity & item coverage:** Over **800 `.glb` files** across built-in **FUE5 (Adapted)**, **Wube3DP (Adapted)**, and **Placeholders** packs (plus 198 3D item meshes, optional Vasillo PBR packs, and Factorio 2D sprite cutouts).
-- **Megabase simulation & scaling:** Client-side belt and worker-robot simulation accelerated by a native C++ GDExtension (`client/native/belt_sim/`), compact binary wire frames (`v1–5`), **Distant Horizon** 2.5D terrain/factory rendering out to 512 chunks, **AMD FSR 2.2**, per-pack PBR shading, and automatic **Hold 60 UPS** throttling.
+- **Megabase simulation & scaling:** Client-side belt and worker-robot simulation accelerated by a native C++ GDExtension (`client/native/belt_sim/`), compact binary wire frames (`v1–10`, negotiated separately from `PROTOCOL = 1`), **Distant Horizon** 2.5D terrain/factory rendering out to 512 chunks, **AMD FSR 4.1 / 3.1 / 2.2** (and optional NVIDIA DLSS), per-pack PBR shading, and automatic **Hold 60 UPS** throttling.
 - **Space Age & multiplayer:** Space platforms, rocket rides, Vulcanus, Fulgora, Gleba, Aquilo, quality, spoilage, local multi-client (`1–8` players), regular Factorio `Ctrl+F9` window handoff, and LAN play via `server/relay.py`.
 
-Press **F6** at any time to snap to Factorio's 2D camera angle for comparison, or **F5** for first-person mode.
+Press **F6** at any time to snap to Factorio's 2D camera angle for comparison, **F7** for orthographic top-down mode, or **F5** for first-person mode.
 
 ## What still needs work
 
@@ -38,8 +38,8 @@ Detailed tracking lives in [STATUS.md](STATUS.md) and [PROGRESS.md](PROGRESS.md)
 
 ## Quick start
 
-- **Players:** [Download a release](../../releases/latest), unzip it, and launch Zenith. See [docs/USER-GUIDE.md](docs/USER-GUIDE.md).
-- **Developers from source:** Import assets once (`godot --headless --audio-driver Dummy --path client --import`), then run `godot --path client` (or press `F5` in Godot 4.7+). Without Factorio, run `python3 tools/mock_server.py` first. See [docs/RUNNING.md](docs/RUNNING.md).
+- **Players:** [Download a release](https://github.com/Zenith-3D-Team/Zenith/releases/latest), unzip it, and launch Zenith. See [docs/USER-GUIDE.md](docs/USER-GUIDE.md).
+- **Developers from source:** Import assets once (`godot --headless --audio-driver Dummy --path client --import`), then run `godot --path client` (or press `F5` in Godot 4.8). Without Factorio, run `python3 tools/mock_server.py` first. See [docs/RUNNING.md](docs/RUNNING.md).
 
 ## Why I made this
 
@@ -98,7 +98,7 @@ Hurricane and Nuke, converted to Zenith's scale and kept under their licence.
 
 ```text
 mod/factorio-3d-bridge/   Factorio 2.1 mod: state streaming, mod graphics (gfx), character control
-client/                   Godot 4.7+ client (GDScript + native C++ GDExtension in client/native/)
+client/                   Godot 4.8 client (GDScript + native C++ GDExtension in client/native/)
 server/                   Headless Factorio launchers (.ps1 / .sh) and LAN TCP relay (relay.py)
 tools/                    Unified test runner (check.py), mock server, live checks, model & release tools
 docs/                     Player guides, protocol spec, switches, asset inventory, plans & trackers

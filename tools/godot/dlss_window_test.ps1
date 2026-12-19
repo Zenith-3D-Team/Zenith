@@ -28,7 +28,7 @@ full capture run Windows' pktmon as administrator alongside (-Pktmon).
 Opens a window for about a minute: run it only when nobody is using the PC. Needs an NVIDIA RTX card, and Windows'
 optional feature "Graphics Tools" for the debug layer (d3d12SDKLayers.dll).
 
-    powershell -ExecutionPolicy Bypass -File tools\godot\dlss_window_test.ps1 -Godot <Godot 4.7.2 editor exe>
+    powershell -ExecutionPolicy Bypass -File tools\godot\dlss_window_test.ps1 -Godot <Godot 4.8 editor exe>
         [-Template <windows_release_x86_64.exe>] [-Streamline <dir>] [-NgxDll <nvngx_dlss.dll>] [-Out <dir>]
         [-Frames 120] [-JitterFlip | -JitterFlipY] [-DirectBarriers] [-Pktmon] [-HeadlessOnly]
 
@@ -55,7 +55,8 @@ $ErrorActionPreference = "Stop"
 
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Main = Split-Path -Parent (git -C $Repo rev-parse --path-format=absolute --git-common-dir)
-if (-not $Template) { $Template = Join-Path $Main "art-src\godot-build\out\4.7.2\windows_release_x86_64.exe" }
+if (-not $Template) { $Template = Join-Path $Main "art-src\godot-build\out\4.8-clang\windows_release_x86_64.exe" }
+if (-not $Godot) { $Godot = Join-Path $Main "art-src\godot-build\out\4.8-clang\godot_editor_x86_64_console.exe" }
 if (-not $Out) { $Out = Join-Path $Main "art-src\dlss-window-test" }
 if (-not $Streamline) { $Streamline = Join-Path $Main "art-src\vendor-runtimes\streamline-built" }
 if (-not $NgxDll) { $NgxDll = Join-Path $Main "art-src\vendor-runtimes\nvidia\nvngx_dlss.dll" }

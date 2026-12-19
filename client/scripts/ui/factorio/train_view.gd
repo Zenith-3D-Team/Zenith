@@ -33,7 +33,10 @@ var cache = null
 var movers = null
 
 var _at := Vector2.ZERO
+## When false (default), shows the 2D map chart view; when true, renders the 3D top-down view when loaded.
+var show_3d := false
 var _placed := false
+var _holder: SubViewportContainer = null
 var _vp: SubViewport
 var _cam: Camera3D
 var _timer := 0.0
@@ -77,6 +80,7 @@ func _make_view() -> void:
 	_vp = SubViewport.new()
 	_cam = Camera3D.new()
 	var holder := SubViewportContainer.new()
+	_holder = holder
 	holder.stretch = true
 	holder.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -127,9 +131,13 @@ func _waiting_for_chart() -> bool:
 
 func _process(delta: float) -> void:
 	var live = _live()
-	if (live != null) != _live_now:
-		_live_now = live != null
+	var use_3d: bool = show_3d and live != null
+	if _holder != null and _holder.visible != use_3d:
+		_holder.visible = use_3d
+	if use_3d != _live_now:
+		_live_now = use_3d
 		_marker.queue_redraw()
+		queue_redraw()
 	if _on_screen():
 		_waited += delta
 		_spinner.visible = _waited < WAIT_AT_MOST and _waiting_for_chart()
@@ -140,8 +148,8 @@ func _process(delta: float) -> void:
 	_timer -= delta
 	if _timer > 0.0 or not _on_screen():
 		return
-	if live == null:
-		# Far away: the chart under the marker, asked for now and then.
+	if not use_3d:
+		# 2D chart view under the marker, asked for now and then.
 		_timer = REFRESH
 		_ask_chart()
 		queue_redraw()

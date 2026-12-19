@@ -19,13 +19,32 @@ local profile = require("scripts.profile")
 local photo = require("scripts.photo")
 local perf = require("scripts.perf")
 
+perf.OPTIONS.walk_stagger = true
+do
+  local seen = false
+  for i = 1, #perf.ORDER do
+    if perf.ORDER[i] == "walk_stagger" then
+      seen = true
+      break
+    end
+  end
+  if not seen then
+    perf.ORDER[#perf.ORDER + 1] = "walk_stagger"
+  end
+end
+
 local M = {}
 
 M.DEFAULT = 300
 M.FLOOR = 50
+M.FLOOR_PACE = 30
 M.CEILING = 20000
 M.TILES_PER_UNIT = 16
 local REPORT_TICKS = 60
+
+local function min_floor()
+  return perf.on("call_pace") and M.FLOOR_PACE or M.FLOOR
+end
 
 -- name -> function() -> how long that queue is now (registered by the modules that own them).
 local queues = {}
@@ -57,7 +76,7 @@ local function eff(b)
   -- (A client still in its handshake keeps its whole budget: a join isn't made slower by the others.)
   if s and s.hs_stage == nil then
     if share and perf.on("mp_budget_split") then
-      lim = math.min(lim, math.max(M.FLOOR, share))
+      lim = math.min(lim, math.max(min_floor(), share))
     end
     if s.gov_budget then
       lim = math.min(lim, s.gov_budget)  -- (the bridge governor's step, gov.lua; read only, no require)
@@ -81,6 +100,16 @@ function M.limit()
   return eff(state())
 end
 
+-- Immediate work-budget pressure level (0-3) under call_pace: 0 when budget >= 161 (healthy 60 UPS),
+-- 1 when <= 160, 2 when <= 90, 3 when <= 45. Returns 0 when call_pace is off.
+function M.pressure()
+  if not perf.on("call_pace") then
+    return 0
+  end
+  local lim = M.limit()
+  return lim <= 45 and 3 or (lim <= 90 and 2 or (lim <= 160 and 1 or 0))
+end
+
 -- Units left this tick. With `job` and `share` (0-1), also no more than that share of the budget
 -- for this job, so one long queue can't starve the others. With `floor_units` and `near_rate` on,
 -- evaluates limit/share against `math.max(b.limit, floor_units)` while `b.used` stays unchanged,
@@ -89,8 +118,10 @@ function M.left(job, share, floor_units)
   local b = state()
   local limit = eff(b)
   if type(floor_units) == "number" and floor_units > 0 and perf.on("near_rate") then
+    local pace = perf.on("call_pace")
+    local bl = math.max(storage.f3d and storage.f3d.rate or 0, storage.f3d and storage.f3d.gov_belts or 0)
     local yield = perf.on("near_rate_yield")
-        and ((math.max(storage.f3d and storage.f3d.rate or 0, storage.f3d and storage.f3d.gov_belts or 0) >= 3) or b.limit <= 100)
+        and (bl >= (pace and 2 or 3) or b.limit <= (pace and 120 or 100))
     if not yield then
       limit = math.max(limit, floor_units)
     end
@@ -106,6 +137,21 @@ end
 -- as the job's first slice this tick while anything is left (so a slice dearer than the whole
 -- budget still moves; that tick goes over by at most that slice, and `wb` counts it).
 function M.can(price, job, share, floor_units)
+  if (job == "map" or job == "lod") and perf.on("walk_stagger") then
+    local bs = storage.f3d and storage.f3d.bs
+    if bs and bs.thin then
+      local left = M.left(job, share, floor_units)
+      local b = state()
+      local rem = (b.cap or 0) - (b.used or 0) - (b.load or 0)
+      if rem <= 0 or price > left then
+        local tick = game and game.tick or 0
+        local want_job = (tick % 2 == 0) and "map" or "lod"
+        if job ~= want_job then
+          return false
+        end
+      end
+    end
+  end
   local left = M.left(job, share, floor_units)
   if price <= left then
     return true
@@ -159,7 +205,7 @@ end
 function M.admit(name, default, force)
   local b = costs()
   local est = M.estimate(name, default)
-  local cap = eff(b) * M.PERIODIC
+  local cap = eff(b) * ((perf.on("budget_periodic_cap") and b.used > 0) and 1 or M.PERIODIC)
   local held = b.used + (b.load or 0)
   -- (A job dearer than a whole tick runs on a tick that holds little else.)
   if not force and held + est > cap and held > cap / 4 then
@@ -207,7 +253,7 @@ function M.finish()
         parts[#parts + 1] = job .. "=" .. n
       end
     end
-    log("f3dunits " .. game.tick .. " " .. b.used .. " " .. table.concat(parts, " "))
+    profile.note("f3dunits " .. game.tick .. " " .. b.used .. " " .. table.concat(parts, " "))
   end
   b.sum = b.sum + b.used
   b.n = b.n + 1
@@ -252,7 +298,7 @@ function M.set(cmd)
   if not u or u ~= u then
     return
   end
-  state().limit = math.max(M.FLOOR, math.min(M.CEILING, math.floor(u)))
+  state().limit = math.max(min_floor(), math.min(M.CEILING, math.floor(u)))
 end
 
 -- Lines for /f3d-status.

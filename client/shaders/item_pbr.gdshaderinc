@@ -40,13 +40,22 @@ vec2 item_pbr_surface(vec2 uv) {
 	return rm;
 }
 
+vec3 _item_unpack_normal(vec2 uv) {
+	vec3 raw_nm = texture(normal_picture, uv).rgb;
+	vec3 nm = raw_nm * 2.0 - 1.0;
+	if (raw_nm.b < 0.001) {
+		nm.z = sqrt(max(0.0, 1.0 - dot(nm.xy, nm.xy)));
+	}
+	return nm;
+}
+
 // The normal map in a cotangent frame from the UVs' screen slopes (the meshes carry no real tangents),
 // its handedness from the slopes themselves, as factorio_material's modeller_tex path.
 vec3 item_pbr_normal(vec3 n_in, vec3 vertex, vec2 uv) {
 	if (!use_normal) {
 		return n_in;
 	}
-	vec3 nm = texture(normal_picture, uv).rgb * 2.0 - 1.0;
+	vec3 nm = _item_unpack_normal(uv);
 	nm.xy *= normal_scale;
 	vec3 n0 = normalize(n_in);
 	vec3 dp1 = dFdx(vertex);
@@ -71,7 +80,7 @@ vec3 item_pbr_normal_scale(vec3 n_in, vec3 vertex, vec2 uv, vec3 t_in, vec3 b_in
 		return n_in;
 	}
 	if (!use_tangent) {
-		vec3 nm = texture(normal_picture, uv).rgb * 2.0 - 1.0;
+		vec3 nm = _item_unpack_normal(uv);
 		nm.xy *= normal_scale * scale_mul;
 		vec3 n0 = normalize(n_in);
 		vec3 dp1 = dFdx(vertex);
@@ -87,7 +96,7 @@ vec3 item_pbr_normal_scale(vec3 n_in, vec3 vertex, vec2 uv, vec3 t_in, vec3 b_in
 		vec3 n = normalize(mat3(t * inv * hand, -b * inv * hand, n0) * nm);
 		return any(isnan(n)) ? n0 : n;
 	}
-	vec3 nm = texture(normal_picture, uv).rgb * 2.0 - 1.0;
+	vec3 nm = _item_unpack_normal(uv);
 	nm.xy *= normal_scale * scale_mul;
 	vec3 n0 = normalize(n_in);
 	vec3 t0 = t_in - n0 * dot(n0, t_in);

@@ -50,6 +50,7 @@ local CHARGE_SLICE = 48
 local ROBOPORT_SCAN_TICKS = 120
 local ROBOPORT_SCAN_MOVE = 16
 local RP_CELL_SIZE = 32
+local RC_CHUNK_SIZE = 32
 local MOD_CACHE_TICKS = 60
 local MAX_CHECKS = 250
 local MIN_CHECKS = 16
@@ -65,7 +66,7 @@ local EMPTY_ORDERS = {}
 
 -- Module-local counters for tests/probes (never in storage).
 M.counts = { rp_scans = 0, strip_scans = 0, near_scans = 0, ch_polls = 0, mod_reads = 0, robot_checks = 0,
-  rc_reads = 0, rc_sends = 0 }
+  rc_reads = 0, rc_sends = 0, cargo_inv_reuses = 0, cargo_tick_reuses = 0, near_dedup_skips = 0, near_dedup_clips = 0 }
 
 -- State bits (lowest 3 bits of flags) and bit flags matching wire protocol / mover_records.gd.
 local STATE_FLY_TARGET = 0
@@ -286,6 +287,7 @@ local function state_of(s)
       rp_x = {},
       rp_y = {},
       rp_grid = {},
+      rc_chunks = {},
       ch_job = nil,
       out_u = {},
       out_g = {},
@@ -444,11 +446,85 @@ local function pop_ready(st)
   return pop_queue(st, st.ready_outer, "ro_head", "ro_tail")
 end
 
+local function rc_chunk_insert(chunks, r)
+  local cx = math.floor(r.px / RC_CHUNK_SIZE)
+  local cy = math.floor(r.py / RC_CHUNK_SIZE)
+  r.rc_cx, r.rc_cy = cx, cy
+  local col = chunks[cx]
+  if not col then
+    col = {}
+    chunks[cx] = col
+  end
+  local cell = col[cy]
+  if not cell then
+    cell = {}
+    col[cy] = cell
+  end
+  cell[r.unit] = r
+end
+
+local function ensure_rc_chunks(st)
+  local chunks = st.rc_chunks
+  if chunks then
+    return chunks
+  end
+  chunks = {}
+  st.rc_chunks = chunks
+  local order = st.order
+  if order then
+    for i = 1, #order do
+      local r = st.tracked[order[i]]
+      if r and r.px and r.py then
+        rc_chunk_insert(chunks, r)
+      end
+    end
+  end
+  return chunks
+end
+
+local function rc_chunk_add(st, r)
+  rc_chunk_insert(ensure_rc_chunks(st), r)
+end
+
+local function rc_chunk_remove(st, r)
+  local cx, cy = r.rc_cx, r.rc_cy
+  if not cx then
+    return
+  end
+  local chunks = st.rc_chunks
+  if not chunks then
+    r.rc_cx, r.rc_cy = nil, nil
+    return
+  end
+  local col = chunks[cx]
+  local cell = col and col[cy]
+  if cell then
+    cell[r.unit] = nil
+    if next(cell) == nil then
+      col[cy] = nil
+      if next(col) == nil then
+        chunks[cx] = nil
+      end
+    end
+  end
+  r.rc_cx, r.rc_cy = nil, nil
+end
+
+local function rc_chunk_move(st, r)
+  local cx = math.floor(r.px / RC_CHUNK_SIZE)
+  local cy = math.floor(r.py / RC_CHUNK_SIZE)
+  if cx ~= r.rc_cx or cy ~= r.rc_cy then
+    rc_chunk_remove(st, r)
+    rc_chunk_add(st, r)
+  end
+end
+
 local function untrack(st, unit, emit_gone)
   local r = st.tracked[unit]
   if not r then
     return
   end
+  rc_chunk_remove(st, r)
   if r.due and st.buckets[r.due] then
     st.buckets[r.due][unit] = nil
   end
@@ -788,14 +864,19 @@ local function scan_roboports(surface, s, st, tick, sched)
   return 4 + math.ceil((#st.roboports + #st.mobile_owners) * 0.2)
 end
 
-local function ingest_found(st, found, tick, view, opt)
+local function ingest_found(st, found, tick, view, opt, share)
   for _, e in pairs(found) do
     if e.valid then
       local unit = e.unit_number
       if unit then
         local existing = st.tracked[unit]
         if existing then
-          existing.seen_sweep = st.sweep
+          if not share or existing.seen_tick ~= tick then
+            existing.seen_sweep = st.sweep
+            if share then
+              existing.seen_tick = tick
+            end
+          end
         else
           local pos = e.position
           if not view or view(pos.x, pos.y) then
@@ -813,6 +894,7 @@ local function ingest_found(st, found, tick, view, opt)
               last_check_tick = tick,
               last_sent = -999,
               seen_sweep = st.sweep,
+              seen_tick = share and tick or nil,
               limbo_locked = false,
               is_new = true,
               sent_state = -1,
@@ -827,6 +909,7 @@ local function ingest_found(st, found, tick, view, opt)
               sent_ori = 0,
             }
             st.tracked[unit] = rec
+            rc_chunk_add(st, rec)
             local n = #st.order + 1
             st.order[n] = unit
             st.order_pos[unit] = n
@@ -839,41 +922,67 @@ local function ingest_found(st, found, tick, view, opt)
   end
 end
 
-local function scan_near(surface, s, st, tick, types, view, opt)
+local function scan_near(surface, s, st, tick, types, view, opt, share)
   if #types == 0 then
-    return
+    return 0, nil
   end
-  M.counts.near_scans = M.counts.near_scans + 1
   local f = s.focus
   local nr = math.min(NEAR_ROBOT_RADIUS, f.r + SCAN_MARGIN)
+  local ny0, ny1 = f.y - nr, f.y + nr
+  if share and st.last_strip_tick == tick and st.last_strip_r and st.last_strip_r >= nr then
+    local sy0, sy1 = st.last_strip_y0, st.last_strip_y1
+    if sy0 <= ny0 and sy1 >= ny1 then
+      M.counts.near_dedup_skips = M.counts.near_dedup_skips + 1
+      return 0, nil
+    elseif sy0 <= ny0 and sy1 > ny0 then
+      ny0 = sy1
+      M.counts.near_dedup_clips = M.counts.near_dedup_clips + 1
+    elseif sy1 >= ny1 and sy0 < ny1 then
+      ny1 = sy0
+      M.counts.near_dedup_clips = M.counts.near_dedup_clips + 1
+    end
+  end
+  M.counts.near_scans = M.counts.near_scans + 1
   local found = surface.find_entities_filtered({
-    area = { { f.x - nr, f.y - nr }, { f.x + nr, f.y + nr } },
+    area = { { f.x - nr, ny0 }, { f.x + nr, ny1 } },
     type = types,
   })
-  ingest_found(st, found, tick, view, opt)
-  return 2 + math.ceil(#found * 0.1)
+  ingest_found(st, found, tick, view, opt, share)
+  return 2 + math.ceil(#found * 0.1), found
 end
 
-local function scan_strip(surface, s, st, tick, types, view, opt)
+local function scan_strip(surface, s, st, tick, types, view, opt, share, reused_found)
   if #types == 0 then
     return 0
   end
-  M.counts.strip_scans = M.counts.strip_scans + 1
   local f = s.focus
   local r = f.r + SCAN_MARGIN
   local y0 = f.y - r
   local h = (2 * r) / SCAN_STRIPS
   local sy0 = y0 + (st.strip - 1) * h
   local sy1 = st.strip == SCAN_STRIPS and (f.y + r) or (sy0 + h)
+  if share then
+    st.last_strip_tick = tick
+    st.last_strip_y0 = sy0
+    st.last_strip_y1 = sy1
+    st.last_strip_r = r
+  end
   local cost = 0
   if not opt and st.strip == 1 then
     cost = scan_roboports(surface, s, st, tick, false) or 0
   end
-  local found = surface.find_entities_filtered({
-    area = { { f.x - r, sy0 }, { f.x + r, sy1 } },
-    type = types,
-  })
-  ingest_found(st, found, tick, view, opt)
+  local found
+  if reused_found then
+    found = reused_found
+    M.counts.near_dedup_skips = M.counts.near_dedup_skips + 1
+  else
+    M.counts.strip_scans = M.counts.strip_scans + 1
+    found = surface.find_entities_filtered({
+      area = { { f.x - r, sy0 }, { f.x + r, sy1 } },
+      type = types,
+    })
+    ingest_found(st, found, tick, view, opt, share)
+  end
   cost = cost + 2 + math.ceil(#found * 0.1)
   if st.strip == SCAN_STRIPS then
     st.strip = 1
@@ -900,35 +1009,108 @@ local function scan_strip(surface, s, st, tick, types, view, opt)
   return cost
 end
 
-local function read_cargo(e, opt)
+local function cargo_inv_of(e, r, share)
+  if share and r then
+    local inv = r.cargo_inv
+    if inv and inv.valid then
+      M.counts.cargo_inv_reuses = M.counts.cargo_inv_reuses + 1
+      return inv
+    end
+    local ok, fetched = pcall(get_cargo_inv, e)
+    if ok and fetched and fetched.valid then
+      r.cargo_inv = fetched
+      return fetched
+    end
+    r.cargo_inv = nil
+    return ok and fetched or nil
+  end
+  if r then
+    r.cargo_inv = nil
+  end
   local ok, inv = pcall(get_cargo_inv, e)
-  if not ok or not inv then
+  return ok and inv or nil
+end
+
+local function read_cargo(e, opt, r, tick, share)
+  if share and r and tick and r.cargo_tick == tick and r.cargo_has ~= nil then
+    M.counts.cargo_tick_reuses = M.counts.cargo_tick_reuses + 1
+    return r.cargo_has
+  end
+  local inv = cargo_inv_of(e, r, share)
+  if not inv then
+    if share and r and tick then
+      r.cargo_tick, r.cargo_has = tick, false
+    end
     return false
   end
+  local has = false
   if opt then
     local oke, empty = pcall(inv_is_empty, inv)
     if oke and type(empty) == "boolean" then
-      return not empty
+      has = not empty
+    else
+      local oks, slot_has = pcall(inv_slot1_valid, inv)
+      has = oks and slot_has or false
     end
+  else
+    local oks, slot_has = pcall(inv_slot1_valid, inv)
+    has = oks and slot_has or false
   end
-  local oks, has = pcall(inv_slot1_valid, inv)
-  return oks and has or false
+  if share and r and tick then
+    r.cargo_tick = tick
+    r.cargo_has = has
+    if not has then
+      r.cargo_detail_tick = tick
+      r.cargo_detail_q = true
+      r.cargo_name, r.cargo_count, r.cargo_q = nil, 0, nil
+    end
+  elseif r then
+    r.cargo_tick, r.cargo_has, r.cargo_detail_tick = nil, nil, nil
+  end
+  return has
 end
 
-local function read_cargo_detail(e, need_q, opt)
-  local ok, inv = pcall(get_cargo_inv, e)
-  if not ok or not inv then
+local function read_cargo_detail(e, need_q, opt, r, tick, share)
+  if share and r and tick and r.cargo_tick == tick then
+    if r.cargo_has == false then
+      M.counts.cargo_tick_reuses = M.counts.cargo_tick_reuses + 1
+      return nil, 0, nil
+    end
+    if r.cargo_detail_tick == tick and (not need_q or r.cargo_detail_q) then
+      M.counts.cargo_tick_reuses = M.counts.cargo_tick_reuses + 1
+      return r.cargo_name, r.cargo_count, r.cargo_q
+    end
+  end
+  local inv = cargo_inv_of(e, r, share)
+  if not inv then
+    if share and r and tick then
+      r.cargo_tick, r.cargo_has, r.cargo_detail_tick, r.cargo_detail_q = tick, false, tick, true
+      r.cargo_name, r.cargo_count, r.cargo_q = nil, 0, nil
+    end
     return nil, 0, nil
   end
   if opt then
     local oke, empty = pcall(inv_is_empty, inv)
     if oke and empty == true then
+      if share and r and tick then
+        r.cargo_tick, r.cargo_has, r.cargo_detail_tick, r.cargo_detail_q = tick, false, tick, true
+        r.cargo_name, r.cargo_count, r.cargo_q = nil, 0, nil
+      end
       return nil, 0, nil
     end
   end
   local okd, name, count, qn = pcall(inv_slot1_detail, inv, need_q)
   if not okd then
-    return nil, 0, nil
+    name, count, qn = nil, 0, nil
+  end
+  if share and r and tick then
+    r.cargo_tick = tick
+    r.cargo_has = name ~= nil and count > 0
+    r.cargo_detail_tick = tick
+    r.cargo_detail_q = need_q
+    r.cargo_name, r.cargo_count, r.cargo_q = name, count, qn
+  elseif r then
+    r.cargo_tick, r.cargo_has, r.cargo_detail_tick = nil, nil, nil
   end
   return name, count, qn
 end
@@ -1227,7 +1409,7 @@ local function emit_robot_state(r, tick, t0, sx, sy, tx, ty, nx, ny, state, has_
   r.last_sent = tick
 end
 
-local function check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u, opt, sched, r_lvl)
+local function check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u, opt, sched, r_lvl, share)
   local e = r.e
   if not e.valid then
     untrack(st, r.unit, true)
@@ -1253,7 +1435,7 @@ local function check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u,
   local want_alt = s.altc ~= nil
   local cargo
   if want_rci or want_alt then
-    local rc_name, rc_count, rc_q = read_cargo_detail(e, want_alt, opt)
+    local rc_name, rc_count, rc_q = read_cargo_detail(e, want_alt, opt, r, tick, share)
     cargo = rc_name ~= nil and rc_count > 0
     local item_id = cargo and registry.item_id(rc_name) or 0
     local count = cargo and rc_count or 0
@@ -1266,7 +1448,7 @@ local function check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u,
     r.rc_count = count
     r.rc_q = qn
   else
-    cargo = read_cargo(e, opt)
+    cargo = read_cargo(e, opt, r, tick, share)
     if r.rc_item_id ~= nil then
       r.rc_item_id = nil
       r.rc_count = nil
@@ -1412,6 +1594,7 @@ local function check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u,
   end
 
   r.px, r.py, r.ori, r.energy = pos.x, pos.y, ori, energy
+  rc_chunk_move(st, r)
   r.last_check_tick = tick
   r.last_o1_sig = o1_sig
   r.is_new = false
@@ -1473,10 +1656,86 @@ local function send_rb(st, out_u, out_g, tick, period, sm, snap_only)
 end
 
 local function cmp_rc_cand(a, b)
-  return a[1] < b[1]
+  if a[1] ~= b[1] then
+    return a[1] < b[1]
+  end
+  return a[2] < b[2]
 end
 
-local function send_rc(st, f, want_rci, want_alt, tick, opt, bud_left)
+local function rc_visit(st, unit, rec, f, r, want_alt, opt, cap, seen, ctx, tick, share)
+  local e = rec.e
+  if not e.valid then
+    return false
+  end
+  local dx = math.abs(rec.px - f.x)
+  local dy = math.abs(rec.py - f.y)
+  if dx > r or dy > r then
+    return false
+  end
+  local same_tick_hit = share and tick and rec.cargo_tick == tick and rec.rc_item_id ~= nil
+    and (not want_alt or rec.cargo_detail_tick == tick)
+  local need_read = not same_tick_hit and (rec.rc_item_id == nil
+    or (want_alt and rec.rc_item_id > 0 and (rec.rc_q == nil or not (seen and seen[unit]))))
+  if same_tick_hit then
+    M.counts.cargo_tick_reuses = M.counts.cargo_tick_reuses + 1
+  end
+  if need_read then
+    if cap and ctx.read >= cap then
+      return true
+    end
+    if seen then
+      seen[unit] = true
+    end
+    ctx.read = ctx.read + 1
+    M.counts.rc_reads = M.counts.rc_reads + 1
+    local name, count, qn = read_cargo_detail(e, want_alt, opt, rec, tick, share)
+    if name and count > 0 then
+      rec.rc_item_id = registry.item_id(name)
+      rec.rc_count = count
+      rec.rc_q = want_alt and ((qn and qn ~= "normal") and qn or "") or nil
+    else
+      rec.rc_item_id = 0
+      rec.rc_count = 0
+      rec.rc_q = want_alt and "" or nil
+    end
+  elseif seen then
+    seen[unit] = true
+  end
+  local item_id = rec.rc_item_id
+  if item_id ~= nil and item_id > 0 then
+    local count = rec.rc_count or 1
+    local qn = (want_alt and rec.rc_q and rec.rc_q ~= "") and rec.rc_q or nil
+    ctx.n_items = ctx.n_items + 1
+    local flat = ctx.flat
+    if ctx.n_items <= MAX_RC_ROBOTS and not ctx.cands then
+      flat[#flat + 1] = unit
+      flat[#flat + 1] = item_id
+      flat[#flat + 1] = count
+      if qn then
+        ctx.any_q = true
+        local qualities = ctx.qualities
+        qualities[#qualities + 1] = unit
+        qualities[#qualities + 1] = qn
+      end
+    else
+      if not ctx.cands then
+        local cands = {}
+        for i = 1, #flat, 3 do
+          local u0 = flat[i]
+          local tr = st.tracked[u0]
+          local md = tr and math.max(math.abs(tr.px - f.x), math.abs(tr.py - f.y)) or r
+          local q0 = (want_alt and tr and tr.rc_q and tr.rc_q ~= "") and tr.rc_q or nil
+          cands[#cands + 1] = { md, u0, flat[i + 1], flat[i + 2], q0 }
+        end
+        ctx.cands = cands
+      end
+      ctx.cands[#ctx.cands + 1] = { math.max(dx, dy), unit, item_id, count, qn }
+    end
+  end
+  return false
+end
+
+local function send_rc(st, f, want_rci, want_alt, tick, opt, bud_left, share)
   local dr_opt = settings and settings.global and settings.global["f3d-detail-radius"]
   local dr = dr_opt and dr_opt.value or f.r
   local r = want_rci and math.min(dr * 2, f.r) or math.min(dr, f.r)
@@ -1500,74 +1759,49 @@ local function send_rc(st, f, want_rci, want_alt, tick, opt, bud_left)
     seen = {}
     st.rc_seen = seen
   end
-  local flat = {}
-  local qualities = {}
-  local any_q = false
-  local read = 0
-  local cands = nil
-  local n_items = 0
-  for unit, rec in pairs(st.tracked) do
-    local e = rec.e
-    if e.valid then
-      local dx = math.abs(rec.px - f.x)
-      local dy = math.abs(rec.py - f.y)
-      if dx <= r and dy <= r then
-        local need_read = rec.rc_item_id == nil
-          or (want_alt and rec.rc_item_id > 0 and (rec.rc_q == nil or not (seen and seen[unit])))
-        if need_read then
-          if cap and read >= cap then
-            st.rc_pending = true
-            return
-          end
-          if seen then
-            seen[unit] = true
-          end
-          read = read + 1
-          M.counts.rc_reads = M.counts.rc_reads + 1
-          local name, count, qn = read_cargo_detail(e, want_alt, opt)
-          if name and count > 0 then
-            rec.rc_item_id = registry.item_id(name)
-            rec.rc_count = count
-            rec.rc_q = want_alt and ((qn and qn ~= "normal") and qn or "") or nil
-          else
-            rec.rc_item_id = 0
-            rec.rc_count = 0
-            rec.rc_q = want_alt and "" or nil
-          end
-        elseif seen then
-          seen[unit] = true
-        end
-        local item_id = rec.rc_item_id
-        if item_id ~= nil and item_id > 0 then
-          local count = rec.rc_count or 1
-          local qn = (want_alt and rec.rc_q and rec.rc_q ~= "") and rec.rc_q or nil
-          n_items = n_items + 1
-          if n_items <= MAX_RC_ROBOTS and not cands then
-            flat[#flat + 1] = unit
-            flat[#flat + 1] = item_id
-            flat[#flat + 1] = count
-            if qn then
-              any_q = true
-              qualities[#qualities + 1] = unit
-              qualities[#qualities + 1] = qn
-            end
-          else
-            if not cands then
-              cands = {}
-              for i = 1, #flat, 3 do
-                local u0 = flat[i]
-                local tr = st.tracked[u0]
-                local md = tr and math.max(math.abs(tr.px - f.x), math.abs(tr.py - f.y)) or r
-                local q0 = (want_alt and tr and tr.rc_q and tr.rc_q ~= "") and tr.rc_q or nil
-                cands[#cands + 1] = { md, u0, flat[i + 1], flat[i + 2], q0 }
+  local ctx = {
+    flat = {},
+    qualities = {},
+    any_q = false,
+    read = 0,
+    cands = nil,
+    n_items = 0,
+  }
+  if perf.on("rc_spatial") then
+    local cx0 = math.floor((f.x - r) / RC_CHUNK_SIZE)
+    local cx1 = math.floor((f.x + r) / RC_CHUNK_SIZE)
+    local cy0 = math.floor((f.y - r) / RC_CHUNK_SIZE)
+    local cy1 = math.floor((f.y + r) / RC_CHUNK_SIZE)
+    local chunks = ensure_rc_chunks(st)
+    for cx = cx0, cx1 do
+      local col = chunks[cx]
+      if col then
+        for cy = cy0, cy1 do
+          local cell = col[cy]
+          if cell then
+            for unit, rec in pairs(cell) do
+              if rc_visit(st, unit, rec, f, r, want_alt, opt, cap, seen, ctx, tick, share) then
+                st.rc_pending = true
+                return
               end
             end
-            cands[#cands + 1] = { math.max(dx, dy), unit, item_id, count, qn }
           end
         end
       end
     end
+  else
+    for unit, rec in pairs(st.tracked) do
+      if rc_visit(st, unit, rec, f, r, want_alt, opt, cap, seen, ctx, tick, share) then
+        st.rc_pending = true
+        return
+      end
+    end
   end
+  local flat = ctx.flat
+  local qualities = ctx.qualities
+  local any_q = ctx.any_q
+  local read = ctx.read
+  local cands = ctx.cands
   st.rc_pending = false
   st.rc_seen = nil
   if cands then
@@ -1661,6 +1895,7 @@ function M.tick()
   local period = rate.period("rb", HEARTBEAT_TICKS)
   local opt = perf.on("robot_opt")
   local sched = opt and perf.on("robot_sched")
+  local share = perf.on("obs_share")
 
   -- Detect surface change or large focus jump -> clean reset & snap.
   if st.last_si ~= surface.index or st.last_fr ~= f.r
@@ -1689,6 +1924,7 @@ function M.tick()
     st.rp_x = {}
     st.rp_y = {}
     st.rp_grid = {}
+    st.rc_chunks = {}
     st.ch_job = nil
     st.gone = {}
     st.rc_sent = false
@@ -1710,7 +1946,9 @@ function M.tick()
     st.need_snap = true
   else
     local moved = st.last_fx and math.max(math.abs(f.x - st.last_fx), math.abs(f.y - st.last_fy)) or 0
-    if moved >= SCAN_MOVE then
+    local pfac = (opt and perf.on("call_pace")) and math.max(rate.factor("mv"), 1 + budget.pressure()) or 1
+    local move_step = (opt and perf.on("call_pace")) and (SCAN_MOVE * pfac) or SCAN_MOVE
+    if moved >= move_step then
       st.last_fx, st.last_fy = f.x, f.y
       st.strip = 1
       st.rc_dirty = true
@@ -1757,11 +1995,16 @@ function M.tick()
   local view = map.view_filter()
   if opt then
     local rp_moved = st.last_rp_fx and math.max(math.abs(f.x - st.last_rp_fx), math.abs(f.y - st.last_rp_fy)) or 0
-    local rp_interval = (sched and st.last_rp_scan_tick and st.last_rp_fr == f.r and rp_moved < ROBOPORT_SCAN_MOVE)
+    local pace = perf.on("call_pace")
+    local rpfac = pace and math.max(1, rate_fac, 1 + budget.pressure()) or math.max(1, rate_fac)
+    local rp_move = pace and (ROBOPORT_SCAN_MOVE * rpfac) or ROBOPORT_SCAN_MOVE
+    local rp_cd = (pace and rpfac > 1) and (30 * rpfac) or 0
+    local rp_move_due = rp_moved >= rp_move and (not st.last_rp_scan_tick or tick - st.last_rp_scan_tick >= rp_cd)
+    local rp_interval = (sched and st.last_rp_scan_tick and st.last_rp_fr == f.r and rp_moved < rp_move)
       and (ROBOPORT_SCAN_TICKS * math.max(1, rate_fac)) or ROBOPORT_SCAN_TICKS
     if (not st.last_rp_scan_tick or st.last_rp_fr ~= f.r
         or tick - st.last_rp_scan_tick >= rp_interval
-        or rp_moved >= ROBOPORT_SCAN_MOVE)
+        or rp_move_due)
         and not (bud_acct and st.last_rp_scan_tick and bud_left <= 0) then
       local c = scan_roboports(surface, s, st, tick, sched) or 0
       if bud_acct then
@@ -1769,19 +2012,34 @@ function M.tick()
       end
     end
   end
-  if st.sweep == 0 or (tick - st.last_scan_tick >= scan_step and not (bud_acct and bud_left <= 0)) then
-    st.last_scan_tick = tick
-    local c = scan_strip(surface, s, st, tick, types, view, opt) or 0
-    if bud_acct then
-      bud_left = math.max(0, bud_left - c)
-    end
-  end
-  if perf.on("near_first") and tick - (st.last_near_scan_tick or -999) >= near_scan
-      and not (bud_acct and st.sweep >= 1 and bud_left <= 0) then
+  local run_strip = st.sweep == 0 or (tick - st.last_scan_tick >= scan_step and not (bud_acct and bud_left <= 0))
+  local run_near = perf.on("near_first") and tick - (st.last_near_scan_tick or -999) >= near_scan
+      and not (bud_acct and st.sweep >= 1 and bud_left <= 0)
+  if share and run_strip and run_near and (f.r + SCAN_MARGIN) <= NEAR_ROBOT_RADIUS then
     st.last_near_scan_tick = tick
-    local c = scan_near(surface, s, st, tick, types, view, opt) or 0
+    local nc, near_found = scan_near(surface, s, st, tick, types, view, opt, true)
     if bud_acct then
-      bud_left = math.max(0, bud_left - c)
+      bud_left = math.max(0, bud_left - (nc or 0))
+    end
+    st.last_scan_tick = tick
+    local sc = scan_strip(surface, s, st, tick, types, view, opt, true, near_found) or 0
+    if bud_acct then
+      bud_left = math.max(0, bud_left - sc)
+    end
+  else
+    if run_strip then
+      st.last_scan_tick = tick
+      local c = scan_strip(surface, s, st, tick, types, view, opt, share) or 0
+      if bud_acct then
+        bud_left = math.max(0, bud_left - c)
+      end
+    end
+    if run_near then
+      st.last_near_scan_tick = tick
+      local c = scan_near(surface, s, st, tick, types, view, opt, share) or 0
+      if bud_acct then
+        bud_left = math.max(0, bud_left - c)
+      end
     end
   end
 
@@ -1920,7 +2178,7 @@ function M.tick()
       end
       n_done = n_done + 1
       M.counts.robot_checks = M.counts.robot_checks + 1
-      check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u, opt, sched, r_lvl)
+      check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u, opt, sched, r_lvl, share)
     end
   else
     local due_units = opt and clear_array(st.due_units) or {}
@@ -1983,7 +2241,7 @@ function M.tick()
         if n_done < max_checks then
           n_done = n_done + 1
           M.counts.robot_checks = M.counts.robot_checks + 1
-          check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u, opt, false, r_lvl)
+          check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u, opt, false, r_lvl, share)
         else
           schedule(st, r, tick + 1, opt)
         end
@@ -2016,7 +2274,7 @@ function M.tick()
     local sync_due = want_rci and not want_alt and (tick - st.last_rc_sync >= RC_SYNC_TICKS)
     if st.rc_pending or not st.rc_sent or mode_changed or (due and (st.rc_dirty or want_alt or sync_due)) then
       st.rc_mode = rc_mode
-      send_rc(st, f, want_rci, want_alt, tick, opt, bud_left)
+      send_rc(st, f, want_rci, want_alt, tick, opt, bud_left, share)
     end
   elseif st.rc_sent then
     st.rc_pending = false

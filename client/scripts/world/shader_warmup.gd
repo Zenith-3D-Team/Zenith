@@ -17,6 +17,7 @@ const Visuals := preload("res://scripts/world/visuals.gd")
 const TerrainMesher := preload("res://scripts/world/terrain_mesher.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
 const Switches := preload("res://scripts/switches.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 
 const WARM_FRAMES := 4
 const STAGED_WARM_FRAMES := 2
@@ -69,6 +70,13 @@ const SPECIAL_MESH_SHADERS := {
 	"water.gdshader": true,
 	"far_merged.gdshader": true,
 	"far_tree_crown.gdshader": true,
+}
+
+## Shadow-only shaders already warmed with exact vertex formats and SHADOWS_ONLY in RenderWarm._setup_shadow_passes().
+const SHADOW_ONLY_SHADERS := {
+	"item_shadow.gdshader": true,
+	"shadow_stand_in.gdshader": true,
+	"shadow_stand_in_leaf.gdshader": true,
 }
 
 enum _ItemKind { SHADER, STANDARD, SPECIAL }
@@ -259,6 +267,28 @@ static func start(parent: Node) -> Node3D:
 
 ## Starts time-sliced shader warm-up under `parent`, returning the node so callers can track progress.
 static func begin_staged(parent: Node, include_all: bool, extra_dirs: Array = [], budget_ms: int = 25) -> Node3D:
+	return _create_staged(parent, collect_paths(include_all, extra_dirs), include_all, budget_ms)
+
+
+## Starts time-sliced warm-up for incremental delta shaders plus already-cached shaders.
+static func begin_staged_delta(parent: Node, delta_paths: PackedStringArray, extra_dirs: Array = [], budget_ms: int = 25) -> Node3D:
+	var seen := {}
+	for p: String in collect_paths(false, extra_dirs):
+		seen[p] = true
+	for raw_p: String in delta_paths:
+		var p := str(raw_p).replace("\\", "/")
+		if p == "" or p.get_file().ends_with("_old.gdshader") and not ResourceLoader.has_cached(p):
+			continue
+		if FileAccess.file_exists(p):
+			seen[p] = true
+	var paths: Array[String] = []
+	for key in seen.keys():
+		paths.append(str(key))
+	paths.sort()
+	return _create_staged(parent, paths, false, budget_ms)
+
+
+static func _create_staged(parent: Node, paths: Array[String], include_all: bool, budget_ms: int) -> Node3D:
 	var node := new()
 	node.name = "ShaderWarmup"
 	node._staged = true
@@ -280,7 +310,7 @@ static func begin_staged(parent: Node, include_all: bool, extra_dirs: Array = []
 	node._shared_box = _box_mesh()
 	var inc_cache := {}
 	var shader_items: Array[_WorkItem] = []
-	for p in collect_paths(include_all, extra_dirs):
+	for p in paths:
 		var info := _estimate_shader_info(p, inc_cache)
 		var w := float(info.get("weight", 1.0))
 		var heavy := bool(info.get("heavy", false))
@@ -432,9 +462,25 @@ func _adopt_left(path: String) -> bool:
 	return false
 
 
+static func _has_render_mode_unshaded(code: String) -> bool:
+	for raw_line in code.split("\n"):
+		var line := raw_line.strip_edges()
+		if line.begins_with("render_mode") and line.contains("unshaded"):
+			return true
+	return false
+
+
+static func _is_plain_only(fname: String, code: String) -> bool:
+	if PLAIN_ONLY_SHADERS.has(fname):
+		return true
+	if code.contains("look_pass.gdshaderinc"):
+		return true
+	return code.contains("hint_screen_texture") and _has_render_mode_unshaded(code)
+
+
 static func _estimate_shader_info(path: String, inc_cache: Dictionary) -> Dictionary:
 	var fname := path.get_file()
-	if SPECIAL_MESH_SHADERS.has(fname):
+	if SPECIAL_MESH_SHADERS.has(fname) or SHADOW_ONLY_SHADERS.has(fname):
 		return {"weight": 0.1, "heavy": false}
 	if not FileAccess.file_exists(path):
 		return {"weight": 1.0, "heavy": false}
@@ -446,7 +492,7 @@ static func _estimate_shader_info(path: String, inc_cache: Dictionary) -> Dictio
 			and not text.contains("shader_type spatial"):
 		return {"weight": 0.1, "heavy": false}
 	var expanded := _expanded_bytes(path, inc_cache, {})
-	var node_factor := 1.0 if PLAIN_ONLY_SHADERS.has(fname) else 3.0
+	var node_factor := 1.0 if _is_plain_only(fname, text) else 3.0
 	var w := maxf(1.0, (float(expanded) / 4096.0) * node_factor)
 	return {"weight": w, "heavy": w >= HEAVY_WEIGHT_THRESHOLD}
 
@@ -538,18 +584,46 @@ func _ready() -> void:
 			var s := load(path) as Shader
 			if s != null and s.get_mode() == Shader.MODE_SPATIAL:
 				shaders.append(s)
+	var box := _box_mesh()
 	var materials: Array[Material] = []
 	for s in shaders:
-		var m := ShaderMaterial.new()
-		m.shader = s
-		materials.append(m)
-	materials.append_array(_standard_materials())
-	var box := _box_mesh()
-	for m in materials:
+		var fname := s.resource_path.get_file()
+		if SHADOW_ONLY_SHADERS.has(fname) or SPECIAL_MESH_SHADERS.has(fname):
+			continue
+		var plain := _is_plain_only(fname, s.code)
+		for variant in warm_variants(s):
+			var m := ShaderMaterial.new()
+			m.shader = variant
+			if plain:
+				var mi := MeshInstance3D.new()
+				mi.mesh = box
+				mi.material_override = m
+				add_child(mi)
+			else:
+				_add_material_nodes(self, m, box)
+			materials.append(m)
+	for m in _standard_materials():
 		_add_material_nodes(self, m, box)
+		materials.append(m)
 	_add_special_meshes(self)
 	warmed_msec = Time.get_ticks_msec() - t0
 	print("Shader warm-up (%s): %d shaders, %d materials set up in %d ms" % [mode, shaders.size(), materials.size(), warmed_msec])
+
+
+## The shaders to warm for a loaded shader file: itself, except for the ones with an opaque variant
+## (--opaque-early-z, opaque_fade.gd): the variant models, movers and robots are drawn with, and the whole one
+## too where something fades (models, far chunks), whose pipelines a cross-fade needs. Movers and robots never
+## fade, so only their variant.
+static func warm_variants(s: Shader) -> Array[Shader]:
+	var out: Array[Shader] = []
+	if s == null or not OpaqueFade.enabled() or not OpaqueFade.VARIANT_PATHS.has(s.resource_path):
+		out.append(s)
+		return out
+	var o := OpaqueFade.opaque(s)
+	out.append(o)
+	if o != s and not s.resource_path.contains("_mover") and not s.resource_path.contains("_robot"):
+		out.append(s)
+	return out
 
 
 static func _box_mesh() -> BoxMesh:
@@ -611,6 +685,18 @@ static func _add_special_meshes(parent_node: Node3D) -> void:
 	var far_crown := MeshInstance3D.new()
 	far_crown.mesh = _far_crown_mesh()
 	parent_node.add_child(far_crown)
+	if OpaqueFade.enabled():
+		# The whole shaders a far chunk's merge fades with (opaque_fade.gd): the same meshes under them.
+		for pair: Array in [[far.mesh, FarChunks.material()], [far_crown.mesh, FarChunks.crown_material()]]:
+			var whole := OpaqueFade.whole((pair[1] as ShaderMaterial).shader)
+			if whole == (pair[1] as ShaderMaterial).shader:
+				continue
+			var wm := ShaderMaterial.new()
+			wm.shader = whole
+			var wi := MeshInstance3D.new()
+			wi.mesh = pair[0]
+			wi.material_override = wm
+			parent_node.add_child(wi)
 
 
 func _request_lookahead() -> void:
@@ -676,19 +762,21 @@ func _process_item(item: _WorkItem) -> Node3D:
 			if not shaders.has(s):
 				shaders.append(s)
 			var fname := item.path.get_file()
-			if SPECIAL_MESH_SHADERS.has(fname):
+			if SPECIAL_MESH_SHADERS.has(fname) or SHADOW_ONLY_SHADERS.has(fname):
 				return null
 			var batch := Node3D.new()
 			add_child(batch)
-			var m := ShaderMaterial.new()
-			m.shader = s
-			if PLAIN_ONLY_SHADERS.has(fname):
-				var mi := MeshInstance3D.new()
-				mi.mesh = _shared_box
-				mi.material_override = m
-				batch.add_child(mi)
-			else:
-				_add_material_nodes(batch, m, _shared_box)
+			var plain := _is_plain_only(fname, s.code)
+			for variant in warm_variants(s):
+				var m := ShaderMaterial.new()
+				m.shader = variant
+				if plain:
+					var mi := MeshInstance3D.new()
+					mi.mesh = _shared_box
+					mi.material_override = m
+					batch.add_child(mi)
+				else:
+					_add_material_nodes(batch, m, _shared_box)
 			return batch
 		_ItemKind.STANDARD:
 			var batch := Node3D.new()
@@ -856,8 +944,12 @@ func _process(_delta: float) -> void:
 ## --warm-ahead's frame: free the shown items whose frames are up, then make arrived shaders' items
 ## hidden ("arrive") or, once all have arrived, show the hidden ones a few a frame ("show").
 func _process_ahead() -> void:
+	var now_msec := Time.get_ticks_msec()
+	var frame_gap_ms := (now_msec - _last_process_msec) if _last_process_msec > 0 else 0
+	_last_process_msec = now_msec
 	var share_rest := 1.0 - AHEAD_ARRIVE_SHARE
 	var still_active: Array[_ActiveBatch] = []
+	var has_active_heavy := false
 	for b in _active_batches:
 		b.frames += 1
 		if b.frames >= b.hold_frames:
@@ -869,6 +961,8 @@ func _process_ahead() -> void:
 			completed_weight += b.weight * share_rest
 		else:
 			still_active.append(b)
+			if b.is_heavy:
+				has_active_heavy = true
 	_active_batches = still_active
 	var frame_start := Time.get_ticks_msec()
 	if warm_phase == "arrive":
@@ -907,13 +1001,35 @@ func _process_ahead() -> void:
 		if _pending.is_empty():
 			warm_phase = "show"
 			_queue_idx = _queue.size()
+			_last_process_msec = Time.get_ticks_msec()
+			_cooldown_frames = 0
+			_breather_streak = 0
+			_had_work_last_frame = false
 			print("Shader warm-up (ahead): %d items arrived, hidden, at %d ms (%d pipelines)" % [
 				_hidden.size(), Time.get_ticks_msec() - _staged_t0, pipelines_compiled()])
 	elif warm_phase == "show":
+		if _safe_mode and _budget_ms > 0:
+			if _had_work_last_frame:
+				if frame_gap_ms >= SAFE_STALL_LONG_MS:
+					_cooldown_frames = maxi(_cooldown_frames, 2)
+				elif frame_gap_ms >= SAFE_STALL_SHORT_MS:
+					_cooldown_frames = maxi(_cooldown_frames, 1)
+			if _cooldown_frames > 0 and _breather_streak < MAX_CONSECUTIVE_BREATHERS:
+				_cooldown_frames -= 1
+				_breather_streak += 1
+				_had_work_last_frame = not _active_batches.is_empty()
+				if _hidden.is_empty():
+					_check_staged_complete()
+				return
+			_breather_streak = 0
 		var per_frame := 1 if background_throttle else AHEAD_REVEAL_PER_FRAME
 		var n := 0
+		var revealed_heavy := false
 		while not _hidden.is_empty() and n < per_frame:
 			if n > 0 and int(Time.get_ticks_msec() - frame_start) >= _budget_ms:
+				break
+			var next_b: _ActiveBatch = _hidden[0]
+			if next_b.is_heavy and (has_active_heavy or revealed_heavy):
 				break
 			var b: _ActiveBatch = _hidden.pop_front()
 			if is_instance_valid(b.node):
@@ -922,6 +1038,11 @@ func _process_ahead() -> void:
 			_active_batches.append(b)
 			shown_count += 1
 			n += 1
+			if b.is_heavy:
+				revealed_heavy = true
+				has_active_heavy = true
+				break
+		_had_work_last_frame = n > 0 or not _active_batches.is_empty()
 	if warm_phase == "show" and _hidden.is_empty():
 		_check_staged_complete()
 

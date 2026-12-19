@@ -55,7 +55,7 @@ def main() -> int:
           "--path" in before and "Dummy" in before and before[before.index("--render-thread") + 1] == "separate", str(before))
     check("source: the profile's arguments and the probe after --", "--models-dir=x" in after and any(x.startswith("--stutter-probe=") and x.endswith("@fast") for x in after))
     check("no capture, dump or screenshots", not any(x.startswith(("--belt-capture", "--belt-draw-dump", "--screenshot")) for x in cmd))
-    check("window view: windowed 1600x900 in the run's settings", wb.settings_lines(a)[:2] == ['window_mode="windowed"', 'resolution="1600x900"'])
+    check("window view: windowed 1920x1080 in the run's settings", wb.settings_lines(a)[:2] == ['window_mode="windowed"', 'resolution="1920x1080"'])
 
     d = wb.parse_args(["--view", "4k-dlss", "--exe", "Z/Zenith.exe"])
     lines = wb.settings_lines(d)
@@ -80,6 +80,35 @@ def main() -> int:
     check("refused: --exe with --profile", refused(["--exe", "Z.exe", "--profile", "bare"]))
     check("refused: two ports", refused(["--ports", "1,2"]))
     check("--client-setting joins the view's lines", wb.settings_lines(wb.parse_args(["--client-setting", "grass_3d=\"off\""]))[-1] == 'grass_3d="off"')
+
+    # Bad --client-setting values: the client refuses the whole file on one (it starts on its defaults), so the
+    # harness quotes a bare word and refuses what would still not load (cfg_check.py).
+    import cfg_check
+
+    def written(*settings):
+        c = pathlib.Path(tempfile.mkdtemp()) / "settings.cfg"
+        argv = []
+        for x in settings:
+            argv += ["--client-setting", x]
+        try:
+            wb.write_settings(c, wb.parse_args(argv))
+        except SystemExit as e:
+            return "refused: %s" % e
+        return c.read_text()
+
+    w = written("shadows=medium", "ssao=true", "render_scale=0.8", 'look="factorio"')
+    check("a bare word is written quoted", 'shadows="medium"' in w and "ssao=true" in w and "render_scale=0.8" in w
+          and 'look="factorio"' in w, w)
+    check("the written file loads", cfg_check.check_text(w) == [], str(cfg_check.check_text(w)))
+    check("refused: an unclosed string", written('look="factorio').startswith("refused:"))
+    check("refused: two words", written("look=factorio look").startswith("refused:"))
+    check("refused: no key=value", written("ssao").startswith("refused:"))
+    check("refused: text after the string", written('look="a"b').startswith("refused:"))
+    check("cfg_check: an unquoted string fails", cfg_check.check_text("[graphics]\nshadows=medium\n") != [])
+    check("cfg_check: Godot literals and a value over lines load", cfg_check.check_text(
+        '[a]\nv=Vector2(1, 2)\nl=[1, "x"]\nd={\n"k": 1\n}\ns=&"n"\nn=-1.5e3\nz=null\n') == [],
+        str(cfg_check.check_text('[a]\nv=Vector2(1, 2)\nl=[1, "x"]\nd={\n"k": 1\n}\ns=&"n"\nn=-1.5e3\nz=null\n')))
+    check("cfg_check: a key before any section fails", cfg_check.check_text("a=1\n") != [])
 
     # The maths.
     check("pct: the probe's ceil(p*n)-th", wb.pct([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9) == 9 and wb.pct([5], 0.99) == 5 and wb.pct([], 0.5) == 0.0)
@@ -162,8 +191,103 @@ def main() -> int:
 
     r = subprocess.run([sys.executable, str(TOOLS / "bench" / "walk_bench.py"), "--help"], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=60)
-    check("--help: --view, --exe, --render-thread, --profile", r.returncode == 0 and all(
-        x in r.stdout for x in ("--view", "--exe", "--render-thread", "--profile", "--camera")), (r.stderr or "")[-300:])
+    check("--help: --view, --exe, --render-thread, --profile, --diagnostic", r.returncode == 0 and all(
+        x in r.stdout for x in ("--view", "--exe", "--render-thread", "--profile", "--camera", "--diagnostic")), (r.stderr or "")[-300:])
+
+    # Workstream 1.1: empty, malformed, non-finite, and incomplete probe rejection.
+    import test_telemetry as _tt
+    recorded_metrics = []
+    orig_record_metrics = _tt.record_metrics
+
+    def _capture_metrics(prefix, values, **kwargs):
+        recorded_metrics.append((prefix, dict(values), dict(kwargs)))
+        return len(values)
+
+    _tt.record_metrics = _capture_metrics
+    try:
+        tdir = pathlib.Path(tempfile.mkdtemp())
+
+        # 1. Empty frames -> INVALID, rc=1, no valid=True metric emitted.
+        d_empty = tdir / "empty"
+        d_empty.mkdir()
+        (d_empty / "probe.json").write_text(json.dumps({"frames": []}), encoding="utf-8")
+        recorded_metrics.clear()
+        rc_empty = wb.finish(wb.parse_args([]), d_empty, {"route": "fast", "client_quit": True, "client_exit_code": 0})
+        s_empty = json.loads((d_empty / "summary.json").read_text(encoding="utf-8"))
+        check("empty frames: rc=1, INVALID, valid=False, no production metric",
+              rc_empty == 1 and s_empty["status"] == "INVALID" and not s_empty["valid"]
+              and "EMPTY_FRAMES" in s_empty["validation"]["reasons"] and not recorded_metrics, str(s_empty))
+
+        # 2. Malformed JSON -> INVALID, rc=1, summary.json keeps diagnostic info.
+        d_bad_json = tdir / "bad_json"
+        d_bad_json.mkdir()
+        (d_bad_json / "probe.json").write_text("{not valid json", encoding="utf-8")
+        rc_bad = wb.finish(wb.parse_args([]), d_bad_json, {"route": "fast", "client_exit_code": 2})
+        s_bad = json.loads((d_bad_json / "summary.json").read_text(encoding="utf-8"))
+        check("malformed probe.json: rc=1, INVALID",
+              rc_bad == 1 and s_bad["status"] == "INVALID" and "MALFORMED_PROBE" in s_bad["validation"]["reasons"], str(s_bad))
+
+        # 3. Non-finite and negative timing values -> INVALID, rc=1, not silently dropped.
+        v_nan = wb.validate_probe({"frames": [frame(10.0, 5.0), frame(float("nan"), 5.0)]}, diagnostic=True)
+        v_neg = wb.validate_probe({"frames": [frame(-1.0, 5.0)]}, diagnostic=True)
+        v_neg_phase = wb.validate_probe({"frames": [frame(10.0, 5.0, {"flush": -2.0})]}, diagnostic=True)
+        check("non-finite and negative timing rejected",
+              not v_nan["valid"] and "NON_FINITE_TIMING" in v_nan["reasons"]
+              and not v_neg["valid"] and "INVALID_TIMING" in v_neg["reasons"]
+              and not v_neg_phase["valid"] and "INVALID_TIMING" in v_neg_phase["reasons"],
+              str((v_nan, v_neg, v_neg_phase)))
+
+        # 4. Incomplete run (client timeout / short duration on full route) -> INVALID.
+        d_inc = tdir / "incomplete"
+        d_inc.mkdir()
+        (d_inc / "probe.json").write_text(json.dumps({"frames": [frame(10.0, 5.0), frame(11.0, 5.0)]}), encoding="utf-8")
+        recorded_metrics.clear()
+        rc_inc = wb.finish(wb.parse_args(["--route", "fast"]), d_inc, {"route": "fast", "client_quit": False})
+        s_inc = json.loads((d_inc / "summary.json").read_text(encoding="utf-8"))
+        check("incomplete fast run: rc=1, INVALID, telemetry valid=False",
+              rc_inc == 1 and s_inc["status"] == "INVALID"
+              and "CLIENT_TIMEOUT" in s_inc["validation"]["reasons"]
+              and "INCOMPLETE_DURATION" in s_inc["validation"]["reasons"]
+              and all(m[2].get("valid") is False for m in recorded_metrics), str(s_inc))
+
+        # 5. Explicit --diagnostic short run -> PASS (diagnostic=True, qualifies_production=False, telemetry valid=False).
+        d_diag = tdir / "diag"
+        d_diag.mkdir()
+        (d_diag / "probe.json").write_text(json.dumps({"frames": [frame(10.0, 5.0), frame(11.0, 5.0)]}), encoding="utf-8")
+        recorded_metrics.clear()
+        rc_diag = wb.finish(wb.parse_args(["--route", "fast", "--diagnostic"]), d_diag, {"route": "fast", "client_quit": True, "client_exit_code": 0})
+        s_diag = json.loads((d_diag / "summary.json").read_text(encoding="utf-8"))
+        check("diagnostic short run: rc=0, diagnostic=True, qualifies_production=False",
+              rc_diag == 0 and s_diag["status"] == "PASS" and s_diag["diagnostic"] is True
+              and s_diag["qualifies_production"] is False
+              and len(recorded_metrics) == 1
+              and recorded_metrics[0][0].startswith("walk_bench.diag.")
+              and recorded_metrics[0][2].get("qualifies_production") is False, str((s_diag, recorded_metrics)))
+
+        # 6. Valid production-like run -> PASS, qualifies_production=True, telemetry valid=True.
+        d_ok = tdir / "valid_short"
+        d_ok.mkdir()
+        short_frames = [frame(10.0, 5.0) for _ in range(600)]  # 6.0 s matches route "short"
+        (d_ok / "probe.json").write_text(json.dumps({"frames": short_frames}), encoding="utf-8")
+        recorded_metrics.clear()
+        rc_ok = wb.finish(wb.parse_args(["--route", "short"]), d_ok, {"route": "short", "client_quit": True, "client_exit_code": 0})
+        s_ok = json.loads((d_ok / "summary.json").read_text(encoding="utf-8"))
+        check("valid run: rc=0, PASS, qualifies_production=True, telemetry valid=True",
+              rc_ok == 0 and s_ok["status"] == "PASS" and s_ok["qualifies_production"] is True
+              and len(recorded_metrics) == 1 and recorded_metrics[0][2].get("valid") is True, str(s_ok))
+
+        # 7. --summarize on empty probe returns exit code 1.
+        r_sum = subprocess.run([sys.executable, str(TOOLS / "bench" / "walk_bench.py"), "--summarize", str(d_empty / "probe.json")],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        check("--summarize empty probe exits 1 with INVALID", r_sum.returncode == 1 and "INVALID" in r_sum.stdout, r_sum.stdout)
+
+        # 8. format_cmd_line quotes Windows paths with spaces cleanly for cmd.txt.
+        quoted = wb.format_cmd_line([r"C:\Program Files\Godot\godot.exe", "--path", r"D:\Games\Factorio 3D\client", "--probe-out", r"D:\Games\Factorio 3D\out\probe.json"])
+        check("format_cmd_line quotes paths with spaces",
+              '"C:\\Program Files\\Godot\\godot.exe"' in quoted and '"D:\\Games\\Factorio 3D\\client"' in quoted, quoted)
+    finally:
+        _tt.record_metrics = orig_record_metrics
+
     print("all passed" if not failures else f"{len(failures)} failed: {', '.join(failures)}")
     return 1 if failures else 0
 

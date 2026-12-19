@@ -207,11 +207,47 @@
 -- net_icons (QOL E: Factorio's "Show missing logistic network icon"): the alerts' pass reads logistic and infinity
 -- chests too, and lists those (and rocket silos) whose status is out_of_logistic_network as `no_network`, for
 -- the client's icon over them (alerts.lua). Off: none read or listed, as before.
+-- pip_movers (Q28): the movers in a client's second small view (focus `pa`: the locomotive window's camera on a
+-- train away from the character) are sent with the focus's (movers.lua with_pip_movers). Off: only the focus
+-- square's, as before (the client's camera there then shows no train).
 -- ghost_info (QOL E4): the hover panel's answer (`hinfo`) for a ghost, or a building with an item request proxy,
 -- has its pending deliveries and pickups (the module requests) and what construction robots are bringing it
 -- now (modules.lua). Off: neither in the answer, as before.
 
+local launch = require("scripts.launch_session")
+
 local M = {}
+
+local F = {}
+M.F = F
+local f_dirty = true
+local f_last_tbl = nil
+local f_last_has_keys = false
+local f_last_order_n = 0
+
+function M.sync()
+  local raw = storage and storage.f3d_perf
+  local n_order = #M.ORDER
+  local has_keys = raw ~= nil and next(raw) ~= nil
+  if not f_dirty and f_last_order_n == n_order then
+    if (raw == nil and f_last_tbl == nil and not f_last_has_keys)
+        or (raw == f_last_tbl and not has_keys and not f_last_has_keys) then
+      return
+    end
+  end
+  for i = 1, n_order do
+    local k = M.ORDER[i]
+    local v = raw and raw[k]
+    if v == nil then
+      v = M.OPTIONS[k]
+    end
+    F[k] = v
+  end
+  f_dirty = false
+  f_last_tbl = raw
+  f_last_has_keys = has_keys
+  f_last_order_n = n_order
+end
 
 M.OPTIONS = { chunk_text = true, far_lanes = true, wire_strips = true, lightning_planets = true, states_near = true,
   requeue_slices = true, records_by_prototype = true, alerts_quiet = true, one_search = true, dec_distance = true,
@@ -228,7 +264,8 @@ M.OPTIONS = { chunk_text = true, far_lanes = true, wire_strips = true, lightning
   splitter_fix = true, paste_any_type = true, st_low_power = true,
   stock_replace = true,
   undo_wires_tiles = true, net_icons = true, ghost_info = true,
-  refresh_dedupe = true, send_once = true, drop_read_now = true }
+  refresh_dedupe = true, send_once = true, drop_read_now = true, pip_movers = true,
+  fast_take_fuel = true, stream_no_lock = true }
 M.ORDER = { "chunk_text", "far_lanes", "wire_strips", "lightning_planets", "states_near", "requeue_slices",
   "records_by_prototype", "alerts_quiet", "one_search", "dec_distance", "chart_same", "status_near", "mined_now",
   "put_lanes", "belts_last", "belt_pickup", "alt_machines", "mined_tell", "research_chain", "zenith_join",
@@ -241,13 +278,19 @@ M.ORDER = { "chunk_text", "far_lanes", "wire_strips", "lightning_planets", "stat
   "budget_account", "spread_bursts", "near_rate_yield", "bs_budget_yield", "robot_sched", "splitter_fix", "paste_any_type",
   "st_low_power",
   "stock_replace", "undo_wires_tiles", "net_icons", "ghost_info",
-  "refresh_dedupe", "send_once" }
+  "refresh_dedupe", "send_once", "pip_movers", "fast_take_fuel", "stream_no_lock" }
 
 -- clip_history (QOL-GAPS B3): Ctrl+C / Ctrl+X keep the last 20 copies, and `clip_cycle` (Shift+mouse wheel while
 -- pasting) steps through them; Alt+B leaves the clipboard alone, and a copy of nothing keeps the last copy. Off: one
 -- clipboard, as before.
 M.OPTIONS.clip_history = true
 M.ORDER[#M.ORDER + 1] = "clip_history"
+-- alt_now (Q list, Alt-mode chest icons): with Alt-mode on, a chest or machine whose contents a known action changed
+-- (a take or put through its window, Ctrl+click, Z, Factorio's own window in hybrid play, a build such as a fast
+-- replace, a removal) is read on the next tick and its `ac` / `am` row sent then (alt_mode.lua M.touch). Off: only
+-- the rounds read them (up to a second or more later), as before.
+M.OPTIONS.alt_now = true
+M.ORDER[#M.ORDER + 1] = "alt_now"
 -- engine_flip (QOL-GAPS B6): H / V flip with 2.1.7's LuaEntity.flip, Factorio's own (an east-facing entity's H turns
 -- it west; undergrounds swap ends). Off: the mirroring toggled (V also turns it half way), as before.
 M.OPTIONS.engine_flip = true
@@ -258,6 +301,59 @@ M.ORDER[#M.ORDER + 1] = "engine_flip"
 -- safety refresh (bfar_safety).
 M.OPTIONS.bfar_rounds = false
 M.ORDER[#M.ORDER + 1] = "bfar_rounds"
+-- pedia_turret (Q3x turret tooltips): a turret's Factoriopedia page (pedia.lua) carries its attack as `tur`
+-- (shots a second, minimum range, ammo categories, an electric/fluid turret's own damage, fluids, manual range),
+-- for the turret lines of the client's item, recipe and hover tooltips. Off: no `tur`, as before.
+M.OPTIONS.pedia_turret = true
+M.ORDER[#M.ORDER + 1] = "pedia_turret"
+-- pedia_dmg_follow (Q3x): an ammo's (or turret's) damage also counts the damage of the projectile, beam or stream
+-- its delivery names (rockets, cannon and artillery shells, the laser beam, the flamethrower stream), one hit's
+-- damage (a beam's repeated hits not counted). Off: only damage in the ammo's own action tables, as before.
+M.OPTIONS.pedia_dmg_follow = true
+M.ORDER[#M.ORDER + 1] = "pedia_dmg_follow"
+-- upgrade_to_icons (Q3x): an upgrade planner with no icons of its own goes in `slots` `ic` with what it
+-- upgrades to (its mappers' targets, up to four), which Factorio draws over the planner. Off: none, as before.
+M.OPTIONS.upgrade_to_icons = true
+M.ORDER[#M.ORDER + 1] = "upgrade_to_icons"
+-- gc_short (the laptop UPS round; with gc_pace): a collector cycle starts once the heap is 1.25 times what is live, not
+-- twice: each cycle's two unpaceable steps (Lua 5.2's atomic step and the finalizers run at its end, 55-87 ms each at
+-- -62,-26) grow with the game objects it finds dead, so shorter cycles make more, smaller spikes (gc_pace.lua). Off:
+-- twice, as before.
+M.OPTIONS.gc_short = true
+M.ORDER[#M.ORDER + 1] = "gc_short"
+-- trace_late (the laptop UPS round; measuring only): `/f3d-profile trace`'s own lines made inside a timed module
+-- (f3dsend, f3ddg, f3dunits) logged at the tick's end, after the times, so a module's time is its own work, not
+-- the trace's writing (a full trace's `transport` ticks over 2 ms 111 -> 34). Off: logged where they are made, as
+-- before. (`transport`'s 10-145 ms spikes are not this: they are one `helpers.send_udp` call of a small datagram
+-- taking that long about every 5 s of wall time, `tr.udp` in a trace; there without RCON polls, the client's
+-- subscription refreshes or minimap, so inside the engine or the OS, not the bridge's Lua or payload.)
+M.OPTIONS.trace_late = true
+M.ORDER[#M.ORDER + 1] = "trace_late"
+-- Fourteenth play-test list (Q1-Q23):
+-- train_any_distance (Q1): locomotive windows open and stay open at any distance (fuel transfers still need reach).
+-- Off: reach or remote+radar coverage required, as before.
+M.OPTIONS.train_any_distance = true
+M.ORDER[#M.ORDER + 1] = "train_any_distance"
+-- forced_ghost (Q5): Shift+click forced ghost build (`bm=1`) marks colliding trees/rocks/plants (and cliffs when
+-- cliff_deconstruction_enabled) for deconstruction. Off: old build_ghost without forced clearing.
+M.OPTIONS.forced_ghost = true
+M.ORDER[#M.ORDER + 1] = "forced_ghost"
+-- cliff_destroy (Q6): send `del` and neighbour `upd` immediately when cliffs are exploded by robots or capsules.
+-- Off: discovered only by count_check / chunk refresh.
+M.OPTIONS.cliff_destroy = true
+M.ORDER[#M.ORDER + 1] = "cliff_destroy"
+-- undo_planners_rich (Q8-Q10): undo handles post-robot upgrades/decons, ghosts, tiles, cancel-reversals, and
+-- manual fast-replace upgrades/downgrades. Off: old history.marks without rich reversal or fast-replace undo.
+M.OPTIONS.undo_planners_rich = true
+M.ORDER[#M.ORDER + 1] = "undo_planners_rich"
+-- loco_forward_drive (Q19): manual train driving accelerates in the facing direction of the occupied locomotive
+-- (inverting riding_state acceleration when in a back_mover). Off: raw accel to riding_state.
+M.OPTIONS.loco_forward_drive = true
+M.ORDER[#M.ORDER + 1] = "loco_forward_drive"
+-- train_hover_all (Q23): hovering any train carriage shows cargo across all wagons, fuel across all locomotives,
+-- and fluids across all fluid wagons. Off: hovered carriage only.
+M.OPTIONS.train_hover_all = true
+M.ORDER[#M.ORDER + 1] = "train_hover_all"
 
 
 -- refresh_dedupe (the streaming round): the belts and pipes beside what was built or removed are read and sent once
@@ -301,8 +397,34 @@ function M.on(name)
   return v
 end
 
+local in_launch = false  -- (a `launch` pair is being set: launch_session.lua keeps its record)
+
 -- `/f3d-perf [name on|off|default]`: sets a switch and says them all. Returns the lines to print.
+-- `/f3d-perf launch <name> on|off|default`: for this session only; `launch reset` puts back what launch pairs
+-- changed (launch_session.lua: Zenith sends the reset at each join, then its launcher's pairs). Switches only.
 function M.command(param)
+  local lrest = launch.match(param)
+  if lrest then
+    if lrest == "reset" then
+      local n = launch.reset("f3d_perf", "f3d_perf_launch")
+      f_dirty = true
+      M.sync()
+      return { "[Zenith] /f3d-perf launch reset: " .. n .. " put back" }
+    end
+    local lname = lrest:match("^([%w_]+)[%s=]+%S+")
+    if lname == nil or M.OPTIONS[lname] == nil then
+      return { "[Zenith] /f3d-perf launch: no switch " .. tostring(lname or lrest) }
+    end
+    in_launch = true
+    local ok, out = pcall(launch.apply, "f3d_perf", "f3d_perf_launch", lname, function()
+      return M.command(lrest)
+    end)
+    in_launch = false
+    if not ok then
+      error(out)
+    end
+    return out
+  end
   local name, value = tostring(param or ""):match("^%s*([%w_]+)[%s=]+(%S+)")  -- (`name value` or `name=value`)
   local out = {}
   if name then
@@ -328,6 +450,11 @@ function M.command(param)
       else
         storage.f3d_perf[name] = value == "on" or value == "1" or value == "true"
       end
+      if not in_launch then
+        launch.forget("f3d_perf_launch", name)
+      end
+      f_dirty = true
+      M.sync()
     else
       out[#out + 1] = "[Zenith] /f3d-perf " .. name .. ": on, off or default"
     end
@@ -399,5 +526,62 @@ M.OPTIONS.gov_solo = false
 M.ORDER[#M.ORDER + 1] = "gov_solo"
 M.NUMBERS.gov_max = { 16, 0, 16 }
 M.NUMBERS.gov_keep = { 3, 0, 9 }
+
+-- turret_color: colour turrets (ammo, electric, fluid, artillery) after the placing player/character
+-- or force (world_chunk.lua, building.lua, logistics.lua); off leaves every turret in its default paint.
+M.OPTIONS.turret_color = true
+M.ORDER[#M.ORDER + 1] = "turret_color"
+
+-- Bridge UPS round (docs/RUNNING.md; each on by default, off restores previous behaviour):
+-- lod_one_search (lod.lua): sample Distant Horizon macro chunks (res >= 8) with one chunk-wide
+-- find_entities_filtered binned into N×N cells in Lua instead of nested N×N cell searches.
+M.OPTIONS.lod_one_search = true
+M.ORDER[#M.ORDER + 1] = "lod_one_search"
+-- rc_spatial (robots.lua): index tracked robots by 32x32 chunk so send_rc scans only chunks within
+-- detail radius instead of walking all st.tracked.
+M.OPTIONS.rc_spatial = true
+M.ORDER[#M.ORDER + 1] = "rc_spatial"
+-- single_pass_states (movers.lua): collect remaining splitter candidates during state_region's single
+-- pass over found_lists instead of running prepare_splitters as a second full pass.
+M.OPTIONS.single_pass_states = true
+M.ORDER[#M.ORDER + 1] = "single_pass_states"
+-- count_backoff (world.lua): back off count_check on quiet chunks (4 -> 8 -> 16 -> 32 ticks when
+-- unchanged, resetting deterministically in storage on chunk edit).
+M.OPTIONS.count_backoff = true
+M.ORDER[#M.ORDER + 1] = "count_backoff"
+-- batch_pack_tight (transport.lua): cap steady-state bulk outbox flushing inside BATCH_BYTES (60000)
+-- with headroom for immediate state and tighten binary dg / separator packing into one datagram.
+M.OPTIONS.batch_pack_tight = true
+M.ORDER[#M.ORDER + 1] = "batch_pack_tight"
+
+-- map_chart_cap (map.lua): cap completed chunk charts per tick (2 idle, 1 while walking or rate >= 1)
+-- and tighten MAP_SHARE from 0.6 to 0.3 while moving so map bursts never stack onto walking ticks.
+M.OPTIONS.map_chart_cap = true
+M.ORDER[#M.ORDER + 1] = "map_chart_cap"
+
+-- budget_periodic_cap (budget.lua): cap periodic job M.admit() against eff(b) when b.used > 0
+-- instead of eff(b) * 1.25 so periodic bursts do not pile 25% over budget onto busy streaming ticks.
+M.OPTIONS.budget_periodic_cap = true
+M.ORDER[#M.ORDER + 1] = "budget_periodic_cap"
+
+-- call_pace (Compatibility, default on): deeper call slowdown across rate, budget, belt_sim, movers,
+-- inserters, robots, world, and solo dg_stride when Hold 60 UPS raises rate/shrinks budget (zero change at rate 0).
+-- Off restores prior cadences, caps, and budget floor.
+M.OPTIONS.call_pace = true
+M.ORDER[#M.ORDER + 1] = "call_pace"
+
+-- 0.3.3 bridge optimizations (default on from 0.3.3, prof_034 is the off-by-default diagnostic; off for a session
+-- with the "Zenith (belt v1)" launch file; opt_034_master=off forces all off):
+M.OPTIONS.opt_034_master = true
+M.ORDER[#M.ORDER + 1] = "opt_034_master"
+for _, k in ipairs({ "prof_034", "obs_cache_034", "lod_opt_034", "map_inval_034", "circuit_ev_034" }) do
+  M.OPTIONS[k] = k ~= "prof_034"
+  M.ORDER[#M.ORDER + 1] = k
+end
+
+-- Master runtime gate for the 0.3.3 /f3d-perf bridge optimizations.
+function M.exp(name)
+  return F.opt_034_master == true and F[name] == true
+end
 
 return M

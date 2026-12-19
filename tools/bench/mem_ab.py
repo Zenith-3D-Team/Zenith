@@ -37,7 +37,9 @@ sys.path.insert(0, str(TOOLS))
 import scratch_server  # noqa: E402
 import test_profile  # noqa: E402
 
-GODOT = os.environ.get("GODOT", "godot")
+import check  # noqa: E402
+
+GODOT = check.godot_path() or "godot"  # Godot 4.8: $GODOT, else our 4.8 build (check.py godot_path)
 ADDONS = ("immersive-enemies", "immersive-weather", "cinematic-shaders")
 MEM_RE = re.compile(r"MEM t=(\d+) static=(\d+) video=(\d+) tex=(\d+) buf=(\d+).*pipes canvas=(\d+) mesh=(\d+) surface=(\d+) draw=(\d+) spec=(\d+)")
 

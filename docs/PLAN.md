@@ -36,8 +36,8 @@ Factorio 2.0.59's `helpers.send_udp` / `recv_udp` (`--enable-lua-udp <port>`) un
 ```mermaid
 flowchart LR
     MOD["<b>Factorio 2.1 Engine (Unchanged)</b><br/>mod: factorio-3d-bridge<br/><br/>data-final-fixes: mod gfx &amp; step sounds<br/>handshake: protos, recipes, eprops, gfx<br/>sliced chunks &amp; Distant Horizon tiles<br/>belt_sim + robots deltas, 256-frame NACK ring<br/>commands -> puppet/player actions"]
-    CL["<b>Zenith 3D Client (Godot 4.7+)</b><br/><br/>Bridge + WireDecodeNative + C++ Belt/Mover Sim<br/>MultiMesh chunks + Distant Horizon 2.5D<br/>FSR 2.2 / LookPass shaders / PBR packs<br/>Add-on Host (API 1.91 + api.game link)<br/>Factorio-matched UI (ui_model.gd)"]
-    MOD == "Binary Wire v1-5 / JSON over UDP :34200<br/>(or TCP :34200 via server/relay.py)" ==> CL
+    CL["<b>Zenith 3D Client (Godot 4.8)</b><br/><br/>Bridge + WireDecodeNative + C++ Belt/Mover Sim<br/>MultiMesh chunks + Distant Horizon 2.5D<br/>FSR 2.2 / LookPass shaders / PBR packs<br/>Add-on Host (API 1.91 + api.game link)<br/>Factorio-matched UI (ui_model.gd)"]
+    MOD == "Binary Wire v1-9 / JSON over UDP :34200<br/>(or TCP :34200 via server/relay.py)" ==> CL
     CL == "Commands &amp; NACK/Resync -> recv_udp" ==> MOD
     GLB[("Model Packs<br/>Zenith.zip, FUE5, Wube3DP, Placeholders")] --> CL
     INST[("Player's Factorio Install<br/>sprites, icons, sounds, fonts, config.ini")] -.-> CL
@@ -50,7 +50,7 @@ flowchart LR
     class GLB,INST data
 ```
 
-**Why Godot 4.7+:** MIT-licensed, clean glTF/PBR workflow, `MultiMeshInstance3D` instancing, native AMD FSR 2.2 support, and GDExtension C++ support (`client/native/belt_sim/`) for hot loops.
+**Why Godot 4.8:** MIT-licensed, clean glTF/PBR workflow, `MultiMeshInstance3D` instancing, native AMD FSR 2.2 support, and GDExtension C++ support (`client/native/belt_sim/`) for hot loops.
 
 **Two play modes:**
 
@@ -71,7 +71,7 @@ flowchart LR
 | Machines & atmosphere | `status`, `is_crafting()`, `crafting_progress`, `daytime`, `darkness` |
 | Character control | `walking_state`, `mining_state`, `build_from_cursor`, `rotate`, `opened` |
 
-Key transport constraints: Factorio UDP listens on `127.0.0.1` (`server/relay.py` handles LAN TCP bridging); packets arrive asynchronously via input actions; batching + Binary Wire `v1–5` (`0xF3`) keep datagrams under `65,507` bytes; reliable sequence numbers (`r`) use a `256`-frame retransmit ring (`nack`) backed by chunk `resync` ([PROTOCOL.md](PROTOCOL.md)).
+Key transport constraints: Factorio UDP listens on `127.0.0.1` (`server/relay.py` handles LAN TCP bridging); packets arrive asynchronously via input actions; batching + Binary Wire `v1–10` (`0xF3`) keep datagrams under `65,507` bytes; reliable sequence numbers (`r`) use a `256`-frame retransmit ring (`nack`) backed by chunk `resync` ([PROTOCOL.md](PROTOCOL.md)).
 
 ---
 
@@ -90,7 +90,7 @@ Public `0.2.1` is out and `0.3.0` is the active dev-channel pre-release:
 
 | Area | Status |
 |---|---|
-| **UDP bridge & binary wire** | Built & live-verified: Binary Wire `v1–5`, `nack` ring, `budget`/`rate` throttling, `server/relay.py` LAN TCP relay |
+| **UDP bridge & binary wire** | Built & live-verified: Binary Wire `v1–10`, `nack` ring, `budget`/`rate` throttling, `server/relay.py` LAN TCP relay |
 | **World & simulation** | Headless + hybrid loops, C++ `BeltSimNative` / `WireDecodeNative` (`11`-module GDExtension), `rb` robot sim, `sx` splitter hints |
 | **Rendering & views** | MultiMesh chunks, GPU shaders, **Distant Horizon** (to `512` chunks), **AMD FSR 2.2**, per-pack PBR shading, fitted sun shadows |
 | **3D models & packs** | **`811` built-in `.glb` files** across `Placeholders` (`575`), `FUE5` (`142`), and `Wube3DP` (`94`), plus `198` 3D items, pack-supplied 3D/2D decoratives, and optional Vasillo PBR `Zenith.zip` |
@@ -142,7 +142,7 @@ flowchart TD
 | Risk | Mitigation |
 |---|---|
 | Lua UPS cost on megabases | Event deltas, focus-radius culling, sliced `budget.lua`, client `rate` governor (`60 UPS` hold), `C++` belt/robot offloading |
-| Packet loss or datagram caps | Binary Wire `v1–5` under `60 KB`, `256`-frame `nack` ring + `resync`, TCP `relay.py` over LAN |
+| Packet loss or datagram caps | Binary Wire `v1–10` under `60 KB`, `256`-frame `nack` ring + `resync`, TCP `relay.py` over LAN |
 | Multiplayer desync | Pure deterministic `storage` updates in ticks/events; input travels via Factorio input actions |
 | Legal / IP boundaries | Never redistribute Factorio assets; load sprites/sounds/fonts from player install at runtime; GPL-3.0 code + upstream NC credits ([CREDITS.md](../CREDITS.md)) |
 
@@ -154,7 +154,7 @@ flowchart TD
 zenith/
 ├── README.md, ARCHITECTURE.md, MODDING.md, STATUS.md, PROGRESS.md
 ├── mod/factorio-3d-bridge/   # Bridge mod (Lua + data-final-fixes mod graphics)
-├── client/                   # Godot 4.7+ client, packs/, native C++ GDExtension (native/)
+├── client/                   # Godot 4.8 client, packs/, native C++ GDExtension (native/)
 ├── addons-src/               # (untracked) local add-on work; Zenith's own add-ons are their own repos
 ├── server/                   # Headless Factorio launchers (.ps1/.sh) + LAN relay (relay.py)
 ├── tools/                    # check.py, mock_server.py, live_check.py, models/, release/

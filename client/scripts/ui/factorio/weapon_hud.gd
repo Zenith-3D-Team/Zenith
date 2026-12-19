@@ -36,6 +36,8 @@ var _energy := ProgressBar.new()
 var _grid: GridContainer
 ## The vehicle whose guns the slots show (0: the character's).
 var shown_vehicle := 0
+var hand_slot: Array = []
+var _last_refresh_sig: Array = []
 
 
 func _ready() -> void:
@@ -87,8 +89,10 @@ func _ready() -> void:
 	_armor = Slot.new()
 	_armor.theme_type_variation = "FSlot"
 	_armor.empty_icon = GuiAssets.core_sprite("icons/mip/empty-armor-slot.png")
+	_armor.slot_role = "armor"
+	_armor.slot_index = 1
 	var on_armour := func(button_index: int, shift: bool) -> void:
-		slot_clicked.emit("armor", 1, button_index, shift, Input.is_key_pressed(KEY_CTRL))
+		slot_clicked.emit("armor", 1, button_index, shift, _armor.ctrl)
 	_armor.clicked.connect(on_armour)
 	armour_row.add_child(_armor)
 
@@ -113,15 +117,17 @@ func _build_slots(n: int) -> void:
 		s.theme_type_variation = "FToolSlot"
 		s.toggle_mode = true
 		s.empty_icon = GuiAssets.core_sprite("icons/mip/empty-gun-slot.png")
+		s.slot_role = "guns"
+		s.slot_index = i + 1
 		var pick := func(button_index: int, shift: bool) -> void:
 			if model.guns_vehicle != 0:
 				# A vehicle's guns stay in it: a click only uses one.
 				if button_index == MOUSE_BUTTON_LEFT and s.item != "":
 					model.select_gun(i + 1)
-			elif button_index == MOUSE_BUTTON_LEFT and s.item != "" and not holding.call():
+			elif button_index == MOUSE_BUTTON_LEFT and s.item != "" and not holding.call() and not shift and not s.ctrl:
 				model.select_gun(i + 1)
 			else:
-				slot_clicked.emit("guns", i + 1, button_index, shift, Input.is_key_pressed(KEY_CTRL))
+				slot_clicked.emit("guns", i + 1, button_index, shift, s.ctrl)
 			refresh.call_deferred()  # the mod's `guns` decides what is selected
 		s.clicked.connect(pick)
 		_grid.add_child(s)
@@ -131,8 +137,10 @@ func _build_slots(n: int) -> void:
 		s.theme_type_variation = "FToolSlot"
 		s.toggle_mode = true
 		s.empty_icon = GuiAssets.core_sprite("icons/mip/empty-ammo-slot.png")
+		s.slot_role = "vammo" if model.guns_vehicle != 0 else "ammo"
+		s.slot_index = i + 1
 		var put := func(button_index: int, shift: bool) -> void:
-			slot_clicked.emit("vammo" if model.guns_vehicle != 0 else "ammo", i + 1, button_index, shift, Input.is_key_pressed(KEY_CTRL))
+			slot_clicked.emit("vammo" if model.guns_vehicle != 0 else "ammo", i + 1, button_index, shift, s.ctrl)
 			refresh.call_deferred()
 		s.clicked.connect(put)
 		_grid.add_child(s)
@@ -159,16 +167,33 @@ func set_health(hp: float, max_hp: float) -> void:
 	_energy.tooltip_text = "Health: %d / %d" % [roundi(hp), roundi(max_hp)]
 
 
+func set_hand_slot(slot: Array) -> void:
+	if slot != hand_slot:
+		hand_slot = slot.duplicate()
+		refresh()
+
+
+func _set_slot_hand(s: Slot, role: String, index: int, stack: Dictionary) -> void:
+	var in_hand: bool = hand_slot.size() >= 2 and hand_slot[0] == role and int(hand_slot[1]) == index and not stack.is_empty()
+	s.set_hand(in_hand, Slot.hand_left_of(hand_slot, stack))
+	s.set_extra(stack)
+
+
 func refresh() -> void:
 	var vehicle := model.guns_vehicle
 	var guns := model.gun_slots("guns") if vehicle != 0 else model.slots_of("guns")
 	var ammo := model.gun_slots("ammo") if vehicle != 0 else model.slots_of("ammo")
+	var armour := model.slots_of("armor")
 	var n := maxi(1, model.guns.size()) if vehicle != 0 else GUN_SLOTS
+	var sig := [vehicle, model.selected_gun, hand_slot, armour, guns, ammo, model.guns] if UiModel.slots_refresh_lean else []
+	if UiModel.slots_refresh_lean and n == _guns.size() and sig == _last_refresh_sig:
+		return
+	_last_refresh_sig = sig.duplicate(true) if UiModel.slots_refresh_lean else []
 	if n != _guns.size():
 		_build_slots(n)
 	shown_vehicle = vehicle
-	var armour := model.slots_of("armor")
 	var a0: Dictionary = armour[0] if armour.size() > 0 else {}
+	_set_slot_hand(_armor, "armor", 1, a0)
 	_armor.set_stack(str(a0.get("item", "")), -1)
 	_armor.set_tip(Kit.pretty(str(a0["item"])) if not a0.is_empty() else "Armour slot",
 		[] if not a0.is_empty() else [["Empty", "", Kit.DISABLED_TEXT]])
@@ -176,7 +201,8 @@ func refresh() -> void:
 		var g: Dictionary = guns[i] if i < guns.size() else {}
 		var a: Dictionary = ammo[i] if i < ammo.size() else {}
 		var selected := i + 1 == model.selected_gun and not g.is_empty()
-		var gs := _guns[i]
+		var gs: Slot = _guns[i]
+		_set_slot_hand(gs, "guns", i + 1, g)
 		gs.set_stack(str(g.get("item", "")), int(g.get("count", 1)) if not g.is_empty() else -1)
 		gs.set_pressed_no_signal(selected)
 		if g.is_empty():
@@ -187,7 +213,9 @@ func refresh() -> void:
 			lines.append([("Ammo: %s × %d" % [Kit.pretty(str(a["item"])), int(a["count"])]) if not a.is_empty() else "No ammo",
 				str(a.get("item", "")), Kit.WHITE if not a.is_empty() else Kit.RED_TEXT])
 			gs.set_tip(Kit.pretty(str(g["item"])), lines)
-		var as_ := _ammo[i]
+		var as_: Slot = _ammo[i]
+		as_.slot_role = "vammo" if vehicle != 0 else "ammo"
+		_set_slot_hand(as_, as_.slot_role, i + 1, a)
 		as_.set_stack(str(a.get("item", "")), int(a.get("count", -1)) if not a.is_empty() else -1)
 		as_.set_pressed_no_signal(selected)
 		# The magazine in use: rounds left of its size (the mod's `guns`), as Factorio's bar and

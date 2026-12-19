@@ -19,7 +19,12 @@
         frame with the recorded delta (Godot's --fixed-fps 60 and Engine.time_scale), the belt draw job applied on
         its recorded frame with its recorded ticks (job lockstep, belt_items.gd; --belt-replay-lockstep=off = as
         live), and what it draws is scored against the RECORDED truth with the live run's table and gates. With the
-        lockstep a replay of an unchanged client gives the same numbers every time (and the live run's). --repeat n
+        lockstep a replay of an unchanged client gives the same numbers every time (and the live run's). --replay-pace
+        fast|recorded (default fast): fast runs the window uncapped and skips the client's hold to the recorded wall pace
+        (--belt-replay-pace=fast), so a replay ends when the PC has drawn it (a 90 s recording in about a minute);
+        recorded = capped at 30 fps and held to the recorded pace as before; without the job lockstep it is recorded.
+        The score is the same either way (the validity gate is the recording's; bs KB/s uses the recording's game
+        seconds, not the replay's wall time). --repeat n
         runs it n times and prints the spread of every number; --compare runs both switch sets (repeat times each)
         and marks the numbers B moved past A's own spread.
     python tools/belt_truth.py --fixtures      the fixtures kept, with their size, UPS and ticks
@@ -585,6 +590,17 @@ def lockstep(fx_dir, client_args):
     return (pathlib.Path(fx_dir) / "stream.bin.jobs").exists() and "--belt-replay-lockstep=off" not in client_args
 
 
+def replay_pace(a, fx_dir, client_args):
+    """The pace this replay runs at: --replay-pace fast (default) only with the job lockstep on (the draw job then runs
+    on the recorded frames and ticks whatever the wall clock does), else recorded, with the reason."""
+    want = getattr(a, "replay_pace", "fast")
+    if want != "fast":
+        return "recorded", ""
+    if not lockstep(fx_dir, client_args):
+        return "recorded", "job lockstep is off (no stream.bin.jobs, or --belt-replay-lockstep=off): fast would change the score"
+    return "fast", ""
+
+
 def _drain_socket(sock, stop, counts):
     while not stop["stop"]:
         try:
@@ -596,16 +612,9 @@ def _drain_socket(sock, stop, counts):
         counts["datagrams"] += 1
 
 
-def replay_once(a, fx_dir, meta, out, client_args, toggles, label=""):
-    import belt_truth_run as R
-    import test_profile
-    out = pathlib.Path(out)
-    out.mkdir(parents=True, exist_ok=True)
-    info = meta["run"]
-    rects = {k: tuple(v) for k, v in (info.get("rects") or {n: r[1] for n, r in T.REGIONS.items()}).items()}
-    stations = info.get("stations", {})
-    ticks = meta.get("ticks", {})
-    cmd_file = out / "client_cmd.txt"
+def _pass_commands(a, meta, out, label, toggles, rects, ticks):
+    """One replay pass's command-file lines (rects, the draw log's on/off and the screenshots on the recorded ticks, the
+    toggles' switches) and its segments."""
     lines = ["rects\t" + ";".join("%g,%g,%g,%g" % r for r in rects.values())]
     shot_ticks = int(a.shot_every * 60)
     for st, (t0, t1) in ticks.items():
@@ -620,10 +629,56 @@ def replay_once(a, fx_dir, meta, out, client_args, toggles, label=""):
         tick = int(first_tick + tg["t"] * 60)
         lines.append("at\t%d\tswitch\t%s=%s" % (tick, tg["name"], tg["value"]))
         segs.append(["s%d %s=%s" % (i + 1, tg["name"], tg["value"]), tick])
-    cmd_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return lines, segs
+
+
+def _log_has(path, key, start=0):
+    """The first line of a draw log from byte `start` that has the key `key` (parsed), else None."""
+    import belt_truth_run as R
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            for line in f.read().decode("utf-8", "replace").splitlines():
+                d = R.log_line_with(line, key)
+                if d is not None:
+                    return d
+    except OSError:
+        pass
+    return None
+
+
+def replay_once(a, fx_dir, meta, out, client_args, toggles, label=""):
+    """One replay in a client of its own (--session per-run, or a side that shares with nobody)."""
+    return replay_session(a, fx_dir, meta, [{"out": out, "label": label, "live": [], "args": client_args}],
+                          client_args, toggles)[0]
+
+
+def replay_session(a, fx_dir, meta, passes, launch_args, toggles, plan_text=""):
+    """Replays the fixture once per pass, in ONE windowed client: passes [{"out", "label", "live", "args"}]. The client
+    starts with `launch_args` (and the recording's); each pass after the first applies its live switches
+    (`switch <id>=on|off|default`) and starts the recording again from its first frame in the same client (the truth
+    commands `newlog` and `restart`: the draw log and sends log of a pass are files of its own, the world is reset by the
+    welcome that comes round again, as a new client's first). A pass of one is a plain replay. Returns each pass's
+    report (the table as `R.analyze` scores it, requests, asks)."""
+    import belt_truth_run as R
+    import test_profile
+    shared = len(passes) > 1
+    out = pathlib.Path(passes[0]["out"])
+    out.mkdir(parents=True, exist_ok=True)
+    info = meta["run"]
+    rects = {k: tuple(v) for k, v in (info.get("rects") or {n: r[1] for n, r in T.REGIONS.items()}).items()}
+    stations = info.get("stations", {})
+    ticks = meta.get("ticks", {})
+    cmd_file = out / "client_cmd.txt"
+    lines0, segs0 = _pass_commands(a, meta, out, passes[0]["label"], toggles, rects, ticks)
+    live0 = ["switch\t%s=%s" % s for s in passes[0].get("live", [])]
+    cmd_file.write_text("\n".join(live0 + lines0) + "\n", encoding="utf-8")
     cfg = out / "settings.cfg"
     frames = read_frames(fx_dir / "stream.bin.frames")
-    cap = replay_cap(a.fps_cap, len(frames))
+    client_args = list(launch_args)
+    pace, pace_why = replay_pace(a, fx_dir, client_args + list(meta.get("client_args", [])))
+    # (fast: the window uncapped unless --fps-cap is given; recorded: replay_cap as before)
+    cap = (a.fps_cap or 0) if pace == "fast" else replay_cap(a.fps_cap, len(frames))
     if (fx_dir / "settings.cfg").exists():
         # (the recording's settings, but this replay's frame cap: what is measured is the recorded frames)
         text = (fx_dir / "settings.cfg").read_text(encoding="utf-8")
@@ -644,7 +699,8 @@ def replay_once(a, fx_dir, meta, out, client_args, toggles, label=""):
             "--belt-truth-rect=%s" % ";".join("%g,%g,%g,%g" % r for r in rects.values()),
             "--belt-truth-cmd=%s" % cmd_file.as_posix(), "--udp-trace=%s" % (out / "udp.jsonl").as_posix(),
             "--belt-replay=%s" % (fx_dir / "stream.bin").as_posix(), "--belt-replay-log=%s" % sends.as_posix(), "--belt-replay-fps=%d" % FIXED_FPS,
-            *meta.get("client_args", []), *client_args]
+            *(["--belt-replay-pace=fast"] if pace == "fast" else []),
+            *R.with_spike_log_args(list(meta.get("client_args", [])) + client_args, out, getattr(a, "spike_log", "on"))]
     (out / "client_cmd_line.txt").write_text(" ".join(args), encoding="utf-8")
     lock = R.WindowLock(owner="tools/belt-fixture", wait=a.lock_wait)
     lock.acquire()
@@ -655,28 +711,65 @@ def replay_once(a, fx_dir, meta, out, client_args, toggles, label=""):
     th = threading.Thread(target=_drain_socket, args=(sock, stop, counts), daemon=True)
     th.start()
     client = None
-    t0 = time.time()
+    walls, sends_of, logs_of, outs_of = [], [], [], []
     limit = max(sum(f[1] for f in frames), len(frames) / max(1, cap or 240)) * 1.5 + a.join_timeout
+    t_session = time.time()
     try:
         client = subprocess.Popen(args, cwd=str(ROOT), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **R.low_priority(a))
-        print("[%s] replay of %s: %d frames (%.0f s recorded), the window capped at %s fps (about %.0f s), below-normal "
-              "priority %s, job lockstep %s" % (
-                  label, meta["name"], len(frames), sum(f[1] for f in frames), cap or "no",
-                  max(sum(f[1] for f in frames), len(frames) / max(1, cap or 240)), "on" if R.low_priority(a) else "off",
+        R.limit_cpus(client, getattr(a, "affinity", 0))
+        print("[%s] replay of %s: %d frames (%.0f s recorded), pace %s%s, the window capped at %s fps (about %.0f s), "
+              "below-normal priority %s, job lockstep %s%s" % (
+                  passes[0]["label"], meta["name"], len(frames), sum(f[1] for f in frames), pace,
+                  (" (fast asked, not used: %s)" % pace_why) if pace_why else "", cap or "no",
+                  max(sum(f[1] for f in frames), len(frames) / max(1, cap or 240)) if pace == "recorded" else 0,
+                  "on" if R.low_priority(a) else "off",
                   "on" if lockstep(fx_dir, client_args + list(meta.get("client_args", []))) else
-                  "OFF (a fixture recorded before stream.bin.jobs, or --belt-replay-lockstep=off: replays vary more)"),
-              flush=True)
-        while True:
-            _, done = read_sends(sends)
-            if done:
-                break
-            if client.poll() is not None:
-                raise SystemExit("FAIL: the client stopped during the replay: see %s" % (out / "client.out"))
-            if time.time() - t0 > limit:
-                raise SystemExit("FAIL: the replay didn't finish in %.0f s" % limit)
+                  "OFF (a fixture recorded before stream.bin.jobs, or --belt-replay-lockstep=off: replays vary more)",
+                  ("; %d passes in this one client (--session shared)" % len(passes)) if shared else ""), flush=True)
+        for k, p in enumerate(passes):
+            pout = pathlib.Path(p["out"])
+            pout.mkdir(parents=True, exist_ok=True)
+            psends = sends if k == 0 else pout / "sends.jsonl"
+            plog = log_file if k == 0 else pout / "client_draw.jsonl"
+            t0 = time.time()
+            if k > 0:
+                lines, segs = _pass_commands(a, meta, pout, p["label"], toggles, rects, ticks)
+                cmds = ["newlog\t%s" % plog.as_posix()] + ["switch\t%s=%s" % s for s in p.get("live", [])] + lines + \
+                       ["restart\t%s" % psends.as_posix()]
+                (pout / "client_cmd.txt").write_text("\n".join(cmds) + "\n", encoding="utf-8")
+                with open(cmd_file, "a", encoding="utf-8") as f:
+                    f.write("\n".join(cmds) + "\n")
+                print("[%s] pass %d of %d: live %s, the recording again from its first frame" % (
+                    p["label"], k + 1, len(passes), " ".join("%s=%s" % s for s in p.get("live", [])) or "(none)"), flush=True)
+                got = None
+                while got is None:
+                    got = _log_has(plog, "restart")
+                    if got is None:
+                        if client.poll() is not None:
+                            raise SystemExit("FAIL: the client stopped before the pass restarted: see %s" % (out / "client.out"))
+                        if time.time() - t0 > 60:
+                            raise SystemExit("FAIL: the client didn't answer `restart` in 60 s")
+                        time.sleep(0.5)
+                if not got.get("restart"):
+                    raise SystemExit("FAIL: the client can't restart the replay (no --belt-replay, or an older client): "
+                                     "run with --session per-run")
+            else:
+                segs = segs0
+            while True:
+                _, done = read_sends(psends)
+                if done:
+                    break
+                if client.poll() is not None:
+                    raise SystemExit("FAIL: the client stopped during the replay: see %s" % (out / "client.out"))
+                if time.time() - t0 > limit:
+                    raise SystemExit("FAIL: the replay didn't finish in %.0f s" % limit)
+                time.sleep(1.0)
             time.sleep(1.0)
-        time.sleep(1.0)
+            walls.append(time.time() - (t_session if k == 0 else t0))
+            sends_of.append(psends)
+            logs_of.append(plog)
+            outs_of.append((pout, segs))
     finally:
         if client is not None and client.poll() is None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(client.pid)], capture_output=True)
@@ -688,29 +781,40 @@ def replay_once(a, fx_dir, meta, out, client_args, toggles, label=""):
         th.join(timeout=2)
         sock.close()
         lock.release()
-    wall = time.time() - t0
-    run = dict(info)
-    run["truth_dir"] = str(fx_dir)
-    # (a replay's own wall clock measures nothing: the gate is the recording's)
-    run["recorded_validity"] = {st: (meta.get("validity") or {}).get(st) or {
-        "ups": None, "fps": None, "why": [], "note": "recorded before the validity gate: unknown, record it again"}
-        for st in stations}
-    run["segments"] = segs
-    run["label"] = label
-    (out / "run.json").write_text(json.dumps(run, indent=1))
-    res = R.analyze(out, a, quiet=True)
-    live_sends, _ = read_sends(fx_dir / "stream.bin.sends.jsonl")
-    rep_sends, done = read_sends(sends)
-    hi = max(rep_sends) if rep_sends else None
-    lo = min(rep_sends) if rep_sends else None
-    res["requests"] = request_table(live_sends, rep_sends, lo, hi)
-    live_asks = read_asks(fx_dir / "stream.bin.sends.jsonl")
-    res["asks"] = ask_differences(live_asks, read_asks(sends))
-    res["asks_checked"] = live_asks is not None
-    res["new_belt_requests"] = new_belt_requests(res["requests"])
-    res["replay"] = {"wall_s": round(wall, 1), "done": done, "socket_datagrams": counts["datagrams"]}
-    (out / "report.json").write_text(json.dumps(res, indent=1, default=str))
-    return res
+    results = []
+    for k, (p, (pout, segs)) in enumerate(zip(passes, outs_of)):
+        run = dict(info)
+        run["truth_dir"] = str(fx_dir)
+        # (a replay's own wall clock measures nothing: the gate is the recording's)
+        run["recorded_validity"] = {st: (meta.get("validity") or {}).get(st) or {
+            "ups": None, "fps": None, "why": [], "note": "recorded before the validity gate: unknown, record it again"}
+            for st in stations}
+        run["segments"] = segs
+        run["label"] = p["label"]
+        run["client_args"] = list(p.get("args", client_args))
+        run["udp_trace"] = str(out / "udp.jsonl")
+        run["godot_log"] = str(out / "godot.log")
+        run["session"] = ({"mode": "shared", "pass": k + 1, "of": len(passes), "first_pass": str(out.name),
+                           "live": [list(s) for s in p.get("live", [])], "client_started_once": True, "plan": plan_text,
+                           "fixture": True} if shared else {"mode": "per-run", "fixture": True})
+        if (out / "spikes.log").exists():
+            run["spike_log"] = str((out / "spikes.log").resolve())
+        (pout / "run.json").write_text(json.dumps(run, indent=1))
+        res = R.analyze(pout, a, quiet=True)
+        live_sends, _ = read_sends(fx_dir / "stream.bin.sends.jsonl")
+        rep_sends, done = read_sends(sends_of[k])
+        hi = max(rep_sends) if rep_sends else None
+        lo = min(rep_sends) if rep_sends else None
+        res["requests"] = request_table(live_sends, rep_sends, lo, hi)
+        live_asks = read_asks(fx_dir / "stream.bin.sends.jsonl")
+        res["asks"] = ask_differences(live_asks, read_asks(sends_of[k]))
+        res["asks_checked"] = live_asks is not None
+        res["new_belt_requests"] = new_belt_requests(res["requests"])
+        res["replay"] = {"pace": pace, "wall_s": round(walls[k], 1), "done": done, "socket_datagrams": counts["datagrams"],
+                         "session": res.get("session")}
+        (pout / "report.json").write_text(json.dumps(res, indent=1, default=str))
+        results.append(res)
+    return results
 
 
 def fixture_main(a):
@@ -733,17 +837,34 @@ def fixture_main(a):
     base = pathlib.Path(a.out) if a.out else runs_dir() / time.strftime("replay-%s-%%Y%%m%%d-%%H%%M%%S" % meta["name"])
     sets = [("A", a.compare[0]), ("B", a.compare[1])] if a.compare else [("", "")]
     import shlex
+    import belt_truth_session as S
+    jobs = [("%s%d" % (lab or "r", i + 1), lab, sw) for lab, sw in sets for i in range(max(1, a.repeat))]
+    mode, why = R.session_mode(a, len(jobs))
+    pl = S.plan([(n, shlex.split(sw)) for n, _, sw in jobs], mode, extra=a.client_arg, hello=False)
+    text = S.describe(pl)
+    if why and mode == "per-run" and getattr(a, "session", "shared") != "per-run":
+        text.append("  (%s: every replay starts its own client)" % why)
+    session_text = "\n".join(text)
+    print(session_text, flush=True)
+    done = {}
+    for g in pl["groups"]:
+        if len(g) == 1 or mode == "per-run":
+            for i in g:
+                n, lab, sw = jobs[i]
+                done[n] = replay_once(a, fx_dir, meta, base / n, shlex.split(sw) + a.client_arg, toggles, n)
+            continue
+        sub = S.plan([(jobs[i][0], shlex.split(jobs[i][2])) for i in g], "shared", extra=a.client_arg, hello=False)
+        passes = [{"out": base / jobs[i][0], "label": jobs[i][0], "live": p["live"],
+                   "args": shlex.split(jobs[i][2]) + a.client_arg} for i, p in zip(g, sub["passes"])]
+        for i, res in zip(g, replay_session(a, fx_dir, meta, passes, sub["common"], toggles, session_text)):
+            done[jobs[i][0]] = res
     reports = {}
-    for lab, sw in sets:
-        reps = []
-        for i in range(max(1, a.repeat)):
-            name = "%s%d" % (lab or "r", i + 1)
-            res = replay_once(a, fx_dir, meta, base / name, shlex.split(sw) + a.client_arg, toggles, name)
-            reps.append(res)
-        reports[lab] = reps
+    for n, lab, sw in jobs:
+        reports.setdefault(lab, []).append(done[n])
     live = json.loads((fx_dir / "live_report.json").read_text())
     print("\n" + "=" * 100)
     print("fixture %s, replayed in a window (no server: the recorded bridge stream, scored against the recorded game)" % meta["name"])
+    print(session_text)
     print(C.gates_text())
     for w in warns:
         print("WARNING: " + w)
@@ -769,6 +890,8 @@ def fixture_main(a):
     for lab, reps in reports.items():
         side = ("%s: " % lab) if lab else ""
         for i, res in enumerate(reps):
+            if res.get("pass") is None or not res.get("valid", True):
+                invalid.append("%sreplay %d: recorded run lagged (UPS < 59 or slow frames > 1%%)" % (side, i + 1))
             for d in res.get("asks") or []:
                 invalid.append("%sreplay %d: %s" % (side, i + 1, d))
             if res.get("new_belt_requests"):
@@ -779,22 +902,35 @@ def fixture_main(a):
             if not res.get("asks_checked"):
                 print("note: %sreplay %d: this fixture's log predates whole hello/bfar sends; what the client asked for "
                       "was not compared (record it again)" % (side, i + 1))
+    cmp_gate = None
+    if a.compare:
+        rep_a, rep_b = reports["A"][-1], reports["B"][-1]
+        cmp_gate = C.compare_regressions(rep_a["rows"], rep_b["rows"],
+                                         valid_a=rep_a.get("valid", True) and not invalid,
+                                         valid_b=rep_b.get("valid", True) and not invalid)
+        print("\n" + C.format_compare_summary(cmp_gate, "A", "B"))
     for d in invalid:
         print("INVALID: " + d)
     if invalid:
-        print("the client asked the bridge for a different stream than the recorded client (hello capabilities or the "
-              "far belt square, bfar): a fixture holds only the recorded stream, so this change can't be judged here; "
-              "run it live (python tools/belt_truth.py --compare ...)")
+        print("*** INVALID FIXTURE RESULT — DO NOT TREAT AS PASS: "
+              "the client asked the bridge for a different stream or the recorded run lagged; judge live "
+              "(python tools/belt_truth.py --compare ...) ***")
     last = reports[sets[-1][0]][-1]
-    if last.get("pass") is None and not invalid:
-        invalid.append("the fixture was recorded from a run that lagged (its UPS or frames): record it again")
-    verdict = "INVALID" if invalid else ("PASS" if last["pass"] else "FAIL")
+    if invalid:
+        verdict = "INVALID"
+    elif cmp_gate is not None:
+        verdict = cmp_gate["status"]
+    else:
+        verdict = "PASS" if last["pass"] else "FAIL"
     print("RESULT: %s (window replay of fixture %s, no Factorio; not in game)" % (verdict, meta["name"]))
-    (base / "summary.json").write_text(json.dumps({"fixture": meta["name"], "warnings": warns, "invalid": invalid,
+    (base / "summary.json").write_text(json.dumps({"fixture": meta["name"], "session": session_text, "warnings": warns, "invalid": invalid,
+                                                   "compare_gate": cmp_gate,
                                                    "reports": {k: [{"rows": r["rows"], "requests": r["requests"],
                                                                     "replay": r["replay"], "asks": r.get("asks")}
                                                                    for r in v] for k, v in reports.items()},
                                                    "live": live["rows"]}, indent=1, default=str))
     if invalid:
         return 2
+    if cmp_gate is not None:
+        return cmp_gate["exit_code"]
     return 0 if last["pass"] else 1

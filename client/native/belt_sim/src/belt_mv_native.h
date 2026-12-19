@@ -188,6 +188,10 @@ public:
 	PackedInt32Array drawn_points(bool is_lattice, int64_t item_id, int n, const PackedFloat32Array &rects) const;
 	int get_moving_count(bool is_lattice, int64_t item_id) const;
 	Array step(float clock, const Vector4 &vrect);
+	// step() in two halves (--belt-mv-async): step_eval plans and evaluates (one thread at a time, nothing else may touch
+	// this object meanwhile), step_finish puts the buffers (main thread) and returns step's updates.
+	void step_eval(float clock, const Vector4 &vrect);
+	Array step_finish();
 	void set_threads(bool on);
 	bool get_threads() const;
 	int get_threaded_steps() const;

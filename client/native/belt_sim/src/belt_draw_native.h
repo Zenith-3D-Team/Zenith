@@ -390,6 +390,9 @@ private:
 public:
 	// (--belt-item-yaw) the library-wide beltn::item_max_yaw: 0 every item faces one way, 0.35 = old.
 	void set_item_max_yaw(double y) { beltn::item_max_yaw = y; }
+	// (--item-lod-band-hyst) the library-wide beltn::band_hyst: 4.0 default, 1.5 = old.
+	void set_band_hyst(double h) { beltn::band_hyst = h < 0.0 ? 0.0 : h; }
+	double get_band_hyst() const { return beltn::band_hyst; }
 
 private:
 	static Arc _arc(const int32_t *m);

@@ -11,6 +11,7 @@ local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
 local screens = require("scripts.screens")
 local perf = require("scripts.perf")
+local alt_mode = require("scripts.alt_mode")
 
 local M = {}
 
@@ -18,7 +19,8 @@ local SLOTS_INTERVAL = 10
 local SAFETY_TICKS = 120
 local QUICKBAR_SIZE = 100 -- 10 pages of 10
 
-M.counts = { fast_skips = 0, full_scans = 0, planner_reads = 0, filter_reads = 0 }
+M.counts = { fast_skips = 0, full_scans = 0, planner_reads = 0, filter_reads = 0,
+  main_inv_hits = 0, main_inv_misses = 0 }
 
 function M.mark_dirty(filter_dirty)
   local s = storage.f3d
@@ -39,14 +41,61 @@ local ROLES = {
   { "trash", "character_trash" },
 }
 
-local function character_inventory(c, role)
-  if role == "main" then
+local inv_handle_cache = setmetatable({}, { __mode = "k" })
+local inv_role_ids = {}
+
+local function role_inv_id(pair_key)
+  local id = inv_role_ids[pair_key]
+  if id ~= nil then
+    return id or nil
+  end
+  local ok, index = pcall(function() return defines.inventory[pair_key] end)
+  id = (ok and index) or false
+  inv_role_ids[pair_key] = id
+  return id or nil
+end
+
+local function main_inventory(c)
+  if not (c and c.valid) then
+    return nil
+  end
+  local s = storage.f3d
+  if not perf.on("obs_share") then
+    if s then
+      inv_handle_cache[s] = nil
+    end
+    M.counts.main_inv_misses = M.counts.main_inv_misses + 1
     return c.get_main_inventory()
+  end
+  local entry = s and inv_handle_cache[s]
+  if entry and entry.c == c and entry.main and entry.main.valid then
+    M.counts.main_inv_hits = M.counts.main_inv_hits + 1
+    return entry.main
+  end
+  M.counts.main_inv_misses = M.counts.main_inv_misses + 1
+  local inv = c.get_main_inventory()
+  if s then
+    if inv and inv.valid then
+      local roles = (entry and entry.c == c and entry.roles) or {}
+      inv_handle_cache[s] = { c = c, main = inv, roles = roles }
+    else
+      inv_handle_cache[s] = nil
+    end
+  end
+  return inv
+end
+
+local function character_inventory(c, role)
+  if not (c and c.valid) then
+    return nil
+  end
+  if role == "main" then
+    return main_inventory(c)
   end
   for _, pair in ipairs(ROLES) do
     if pair[1] == role then
-      local ok, index = pcall(function() return defines.inventory[pair[2]] end)
-      return ok and index and c.get_inventory(index) or nil
+      local index = role_inv_id(pair[2])
+      return index and c.get_inventory(index) or nil
     end
   end
   return nil
@@ -148,6 +197,27 @@ end
 
 local PLANNERS = { blueprint = true, ["blueprint-book"] = true, ["deconstruction-planner"] = true, ["upgrade-planner"] = true }
 
+-- Q3x: an upgrade planner the player gave no icons is drawn by Factorio with what it upgrades to (the
+-- mappers' "to" entities and modules, each once, in mapper order, up to four): [[index, type, name], ...]
+-- as planner_icons' list. Its preview_icons read empty then (checked on 2.1.25), so they come from
+-- get_mapper. `/f3d-perf upgrade_to_icons` off: none, as before.
+function M.upgrade_to_icons(stack)
+  local list, seen = {}, {}
+  local okc, count = pcall(function() return stack.mapper_count end)
+  for j = 1, (okc and type(count) == "number") and count or 0 do
+    local okm, to = pcall(function() return stack.get_mapper(j, "to") end)
+    local name = okm and type(to) == "table" and to.name or nil
+    if type(name) == "string" and not seen[name] then
+      seen[name] = true
+      list[#list + 1] = { #list + 1, to.type == "item" and "item" or "entity", name }
+      if #list >= 4 then
+        break
+      end
+    end
+  end
+  return list
+end
+
 -- The icons the player gave each blueprint, book and planner in the main inventory, which Factorio
 -- draws over the item: [[slot, [[type, name], ...]], ...] in their order, and a signature of them.
 local function planner_icons(inventory)
@@ -164,13 +234,19 @@ local function planner_icons(inventory)
         end
       end
       table.sort(list, function(a, b) return a[1] < b[1] end)
+      local targets = false
+      if #list == 0 and stack.name == "upgrade-planner" and perf.on("upgrade_to_icons") then
+        list = M.upgrade_to_icons(stack)
+        targets = #list > 0
+      end
       if #list > 0 then
         local pairs_ = {}
         for j, l in ipairs(list) do
           pairs_[j] = { l[2], l[3] }
           sig[#sig + 1] = i .. ":" .. l[2] .. ":" .. l[3]
         end
-        out[#out + 1] = { i, pairs_ }
+        -- (a third 1: the upgrade planner's targets, not icons the player gave it)
+        out[#out + 1] = targets and { i, pairs_, 1 } or { i, pairs_ }
       end
     end
   end
@@ -913,7 +989,7 @@ end
 -- Factorio's middle click on a slot.
 function M.set_filter(cmd)
   local c = puppet.get()
-  local main = c and c.get_main_inventory()
+  local main = main_inventory(c)
   local i = math.floor(tonumber(cmd.i) or 0)
   if not (main and i >= 1 and i <= #main) then
     return
@@ -946,7 +1022,7 @@ local function filter_inventory(c, cmd)
   end
   local inv
   if role == "main" then
-    inv = c.get_main_inventory()
+    inv = main_inventory(c)
   elseif cmd.u then
     inv = screens.inventory(role, cmd)
   end
@@ -1140,14 +1216,23 @@ function M.register()
     defines.events.on_player_armor_inventory_changed,
     defines.events.on_player_gun_inventory_changed,
     defines.events.on_player_trash_inventory_changed,
-  }, function()
+  }, function(event)
     M.mark_dirty()
+    if event and event.name == defines.events.on_player_main_inventory_changed then
+      alt_mode.on_player_event(event)
+    end
   end)
+  -- (alt_now) Factorio's own window (hybrid): a chest's Alt-mode icons follow a take, put or fast transfer at once.
+  script.on_event({
+    defines.events.on_player_fast_transferred,
+    defines.events.on_player_cursor_stack_changed,
+  }, alt_mode.on_player_event)
 end
 
 -- After a handshake: everything again for the new client.
 function M.send_initial()
   local s = storage.f3d
+  inv_handle_cache[s] = nil
   s.slots_sig = nil
   s.inv_fast_sig = nil
   s.inv_full_tick = nil
@@ -1165,5 +1250,7 @@ function M.send_initial()
   end
   send_quickbar()
 end
+
+M.character_inventory = character_inventory
 
 return M

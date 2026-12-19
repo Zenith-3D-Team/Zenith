@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Foundry · Zenith model review</title>
+<style>
+:root{color-scheme:dark;--bg:#141616;--panel:#202322;--line:#393c38;--muted:#b1b5af;--gold:#ecb363;--ink:#f4f2e9}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Segoe UI",sans-serif}
+main,header{max-width:1580px;margin:auto;padding:0 3.2vw}
+header,.row,nav,.tabs,footer,.topline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.topline,footer{justify-content:space-between}
+header{padding-block:16px;border-bottom:1px solid var(--line)}
+b,th,h1,h2,h3{font-weight:600}h1,h2,h3,p{margin:0}h1{font-size:clamp(27px,2.25vw,42px);letter-spacing:-1px}
+h2{font-size:22px;letter-spacing:-.4px}h3{font-size:17px}
+.logo{display:inline-block;width:31px;height:25px;background:repeating-linear-gradient(-57deg,var(--gold) 0 5px,transparent 5px 9px)}
+.eyebrow,small,.chip{font:600 12px/1.5 Consolas,monospace;text-transform:uppercase;letter-spacing:1.25px}
+.eyebrow{color:var(--gold)}small,.muted,.note{color:var(--muted)}.note{font-size:13px}
+a{color:var(--gold);text-underline-offset:4px}button,select,textarea{font:inherit;color:inherit;background:#262927;border:1px solid #414540;border-radius:5px;padding:7px 13px;cursor:pointer}
+button:hover,select:hover{border-color:var(--gold)}button.active{background:var(--gold);color:#191c1c;border-color:var(--gold);font-weight:600}
+nav{gap:8px;display:grid;grid-template-columns:repeat(5,1fr);margin:20px 0}
+nav button{display:flex;align-items:center;text-align:left;padding:7px;gap:10px;background:#1d1f1e}
+nav button img{width:60px;height:60px;object-fit:cover;border-radius:2px}
+nav button.active{background:#312a20;color:white}nav small{display:block;font-size:10px}
+.topline{margin:18px 0 12px}.chip{color:#c6dbb7;padding:5px 9px;border:1px solid #4a6142;border-radius:4px;letter-spacing:.3px}
+.grid{display:grid;grid-template-columns:minmax(0,2.25fr) minmax(330px,1fr);gap:18px;align-items:start}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:18px}
+.tabs{gap:6px;margin:0 0 12px}.tabs button{padding:6px 12px;font-size:14px}
+.stage{--cut:48%;position:relative;aspect-ratio:16/9;overflow:hidden;background:#252422;border-radius:6px}
+.stage img,.stage video,.layer{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}
+.stage video{background:#111}.layer{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+.overlay{mix-blend-mode:screen;opacity:.72}.divider{position:absolute;left:var(--cut);height:100%;width:2px;top:0;background:var(--gold);pointer-events:none}
+.divider:after{content:'‹  ›';position:absolute;top:50%;left:1px;transform:translate(-50%,-50%);background:var(--gold);color:#191916;font:700 22px/36px "Segoe UI";border-radius:50%;width:36px;text-align:center}
+input[type=range]{position:absolute;inset:0;margin:0;width:100%;height:100%;opacity:0;cursor:ew-resize}
+.stage:focus-within{outline:2px solid var(--gold)}
+.tag{position:absolute;top:12px;padding:4px 9px;border-radius:3px;background:#111c;font:12px/1.5 Consolas,monospace;letter-spacing:1px}
+.left{left:12px}.right{right:12px;color:var(--gold)}
+#meta{justify-content:space-between;margin:8px 0 16px}.clipTitle{margin-bottom:9px}
+#reference{display:flex;align-items:center;gap:16px;margin:12px 0 6px;padding-block:12px;border-block:1px solid var(--line)}
+#reference img{max-width:130px;max-height:132px}aside p{font-size:14px;color:#d1d2cb;margin:7px 0 12px}aside select{min-width:130px}
+textarea{display:block;width:100%;margin-top:10px;cursor:text;resize:vertical;background:#181a19}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);margin-bottom:14px;gap:8px}
+.stats div{padding:10px 14px;border-left:2px solid #6a654f;background:#1d201e}
+.stats b{display:block;font-size:21px;font-variant-numeric:tabular-nums}.gold{color:var(--gold)}
+.lower{margin:20px 0;display:grid;gap:14px;grid-template-columns:1fr 1fr}.lower>*,.scroll{min-width:0;overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin:12px 0}
+td,th{padding:7px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th{color:var(--muted);font-size:13px}th:first-child,td:first-child{text-align:left}
+td:last-child{color:var(--gold)}tbody tr:hover{background:#ffffff06}
+summary{cursor:pointer;font-size:18px;font-weight:600}details{margin:12px 0}footer{margin:20px 0 36px}
+#queue td:last-child{white-space:normal;min-width:260px;text-align:left;color:var(--muted)}
+#fit{margin-top:20px;scroll-margin-top:12px}#fit p{margin:8px 0}#fit select{max-width:100%}
+#joints{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin:14px 0}
+#joints a{position:relative}#joints img{display:block;width:100%;border-radius:5px}
+#joints a:hover img{outline:1px solid var(--gold)}
+@media(max-width:650px){#joints{grid-template-columns:1fr}}
+@media(max-width:1020px){.grid,.lower{grid-template-columns:1fr}nav button{display:block;font-size:13px}nav img{display:none}}
+@media(max-width:650px){nav{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:1fr 1fr}.stats b{font-size:17px}button{padding:6px 8px}.card{padding:12px}.row{gap:7px}}
+</style></head>
+<body><header><div class="row"><span class="logo"></span><b>ZENITH</b><small id="batchTag"> / &nbsp; Foundry &nbsp; / &nbsp; Batch 001</small></div>
+<div class="row"><a href="../index.html">All batches</a><a href="#fit" id="fitLink" hidden>Pipe fit</a><a href="#summary">Results</a><a href="#queue">Backlog</a><button id="export">Save review notes</button></div></header>
+<main><nav id="machines" aria-label="Models"></nav><div class="topline"><h1 id="title"></h1><div class="row"><small>Zenith 4.8 · Vulkan · Nauvis noon</small><span class="chip" id="saving"></span></div></div>
+<div class="grid"><section>
+<div id="views" class="tabs"></div>
+<div class="stage" id="screen"></div><div class="row note" id="meta"></div>
+<div class="clipTitle eyebrow">Motion studies &nbsp; / &nbsp; 1080p · 60 fps</div><div id="videos" class="tabs"></div>
+<div class="stats" id="stats"></div>
+<div class="note">Factory views use the client's chunk renderer and scripted working states in a staged layout. The other views use Zenith's model preview. No live Factorio session was recorded.</div>
+</section>
+<aside class="card">
+<div class="row" style="justify-content:space-between"><span class="eyebrow" id="rank"></span><select aria-label="Review decision" id="status"><option>Pending</option><option>Approve</option><option>Revise</option><option>Hold</option></select></div>
+<div id="reference"></div><div id="copy"></div><label for="remarks" class="eyebrow">Art direction notes</label><textarea id="remarks" rows="3" placeholder="What would you keep or change?"></textarea>
+<div id="saved" class="note">Decisions stay in this browser. Save a copy to share them.</div></aside></div>
+<section id="fit" class="card" hidden>
+<div class="row" style="justify-content:space-between"><h2>Pipe fit</h2><div class="row">
+<select id="unit" aria-label="Machine"></select>
+<select id="kit" aria-label="Pipe family"></select><select id="shape" aria-label="Connection"></select></div></div>
+<p class="muted" id="fitNote"></p>
+<div id="joints"></div>
+<div class="row"><a id="packLink" download>Matching Foundry pack</a><a id="fitReport" target="_blank">Mesh checks</a>
+<a id="paint" href="Steam-revision.jpg" target="_blank">Steam colour revision</a></div>
+<p class="note">Use one Foundry version at a time and match it to the active pipe pack. Fittings are built into the machine meshes. Switching pipe packs does not resize them automatically.</p>
+</section>
+<div class="lower" id="details"></div>
+<details class="card" open id="summary"><summary>Batch results</summary><div class="scroll" id="totals"></div>
+<p class="note">The baseline is the built-in placeholder for each machine. Other packs can take precedence in normal play. The artist’s electric drill and inserter are excluded. Scores are provisional art judgments. Decisions start pending and can be changed above.</p></details>
+<details class="card"><summary>How the measurements were taken</summary>
+<p>Each test draws 225 machines of one type plus 1,395 belt tiles in nine 32 × 32 chunks on an RTX 5080. The camera spans 98 tiles vertically. The table uses median viewport GPU time over 56 frames after 24 warm-up frames. The shadow estimate subtracts a separate run with shadows off. Other GPU activity and timing noise can affect small differences.</p>
+<p>The clock figure times a shader clock update. Rebinding is a separate forced update of every animation group across nine chunks. Neither figure measures the whole client. Texture bytes include the bound maps with mip levels and baked animation textures, excluding driver overhead. The LOD counts use the client's Medium mesh selection at the stated pixel densities.</p>
+<p>These checks cover model import, rigid motion, materials and rendering. Live production rate changes, factories with a running bridge, multiplayer, and production frame budgets remain unverified.</p>
+<div class="row"><a href="verification.txt">Binary checks</a><a href="validation.json">Mechanics</a><a href="memory.json">Textures</a><a id="plateLink" href="Batch-001.jpg">Comparison sheet</a></div></details>
+<details class="card" id="queue"><summary>Ranked backlog · 51 families</summary>
+<p>Frequency from 6,830 placements across three snapshots counts for 25%. Prominence and quality deficit each count for 20%, mechanical issues and geometry each count for 15%, and reuse counts for 5%. Zero sightings reflect the sample. The first batch also prioritizes your examples and different mechanisms.</p>
+<div class="row"><a href="audit.md">Audit notes</a><a href="inventory.csv">1,684 GLBs</a><a href="backlog.csv">All weights and scores</a></div><div id="ranked" class="scroll"></div></details>
+<footer class="note"><span>Private review · local installation references stay on this computer</span><a href="#machines">Back to models ↑</a></footer>
+</main>
+<script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id), fmt=n=>n.toLocaleString('en-US'), f=n=>n.toFixed(3);
+const views={'split':'Slider','pair':'Side by side','after':'Front','rear':'Rear','top':'Overhead','detail':'Finish','mechanism':'Linkage','wire':'Wire','gameplay':'Distance','factory':'Factory'};
+const clips={'comparison':'Before / after','turntable':'Turntable','working':'Idle to active','mechanism':'Slow motion','factory':'Factory'};
+const categories=['Identity / 25','Mechanics / 20','Materials / 15','Animation / 15','Geometry / 15','Readability / 10'];
+let current=0, mode='split', video=false, notes={};
+const batch=data.batch||'001';
+const key='zenith.foundry.review.'+batch;
+document.title='Foundry · Zenith model review '+batch;
+$('batchTag').innerHTML=' / &nbsp; Foundry &nbsp; / &nbsp; Batch '+batch;
+$('plateLink').href=data.plate||'Batch-'+batch+'.jpg';
+const portUnits=data.port_units||[['pumpjack','Pumpjack'],['steam-engine','Steam engine']];
+$('unit').replaceChildren(...portUnits.map(([v,l])=>new Option(l,v)));
+const fmtDelta=s=>(s>=0?'−'+s.toFixed(1):'+'+(-s).toFixed(1))+'%';
+const kitNames={zenith:'Zenith artist',fue5:'FUE5',placeholders:'Placeholders',cozy:'Cozy'};
+const fitNotes={
+ zenith:'0.90 tile flange, 0.50 tile centre height. The 12 bolts follow the straight pipe. Some elbow faces have the same radius with a 7.5 degree facet offset.',
+ fue5:'0.738 tile face, 0.378 tile centre height. The bevel widens to 0.756 tile.',
+ cozy:'0.54 tile face, 0.38 tile centre height. The horizontal version follows the turned facets.',
+ placeholders:'0.80 tile vertical and 0.68 tile horizontal flange diameters, 0.42 tile centre height. Legacy sleeves overlap. A smaller gasket seats the cut-back underground pipe.'
+};
+const shapeNames={straight:'Straight',window:'Window',elbow:'Elbow R','elbow-reverse':'Elbow L',tee:'Tee','tee-left':'Tee L','tee-right':'Tee R',cross:'Cross',end:'End cap',ground:'Underground',cover:'Unconnected'};
+function options(id,values,labels){
+ const old=$(id).value;
+ $(id).replaceChildren(...values.map(k=>new Option(labels[k],k)));
+ if(values.includes(old))$(id).value=old;
+}
+function joints(){
+ const kit=$('kit').value, m=$('unit').value, cfg=data.pipes[kit];
+ if(!cfg)return;
+ options('shape',cfg.options,shapeNames);
+ const shape=$('shape').value;
+ $('fitNote').textContent=fitNotes[kit]+' '+cfg.count+' connected configurations checked across both machines.';
+ $('joints').innerHTML=['north','east','south','west'].map(dir=>{
+  const path=cfg.base+'/'+m+'-'+dir+'-'+shape+'.png';
+  return '<a href="'+path+'" target="_blank"><img loading="lazy" alt="'+m+' '+dir+' '+shape+'" src="'+path+'"><span class="tag left">'+dir.toUpperCase()+'</span></a>';
+ }).join('');
+ $('packLink').hidden=!cfg.archive;
+ $('packLink').href=cfg.archive||'';
+ $('fitReport').href='ports/'+kit+'.json';
+}
+if(Object.keys(data.pipes).length){
+ $('fit').hidden=$('fitLink').hidden=false;
+ $('paint').hidden=!data.steam_revision;
+ options('kit',Object.keys(data.pipes),kitNames);
+ for(const id of ['unit','shape','kit']) $(id).onchange=joints;
+ joints();
+}
+try {notes=JSON.parse(localStorage.getItem(key)||'{}')} catch {}
+function table(header,rows){return '<table><thead><tr>'+header.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table>'}
+function buttons(target,items,isClip){$(target).innerHTML=Object.entries(items).map(([id,name])=>'<button data-mode="'+id+'" class="'+(mode===id&&video===isClip?'active':'')+'">'+name+'</button>').join('');
+ $(target).querySelectorAll('button').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;video=isClip;display()})}
+function display(){
+ const m=data.models[current], prefix=m.id+'/', s=$('screen');
+ const modelViews=m.has_4dir?{...views,'4dir':'4-Dir HR'}:views;
+ if(!modelViews[mode]&&!video)mode='split';
+ buttons('views',modelViews,false);buttons('videos',clips,true);
+ const file=k=>k==='4dir'?prefix+m.id+'-4dir-compare.jpg':prefix+k+(k==='pair'?'.jpg':'.png');
+ const pic=(k,style='')=>'<img class="'+style+'" src="'+file(k)+'" alt="'+m.title+' '+k+'">';
+ let links=[],help='';
+ if(video){
+  const src=prefix+mode+'.mp4';s.innerHTML='<video autoplay loop controls muted playsinline src="'+src+'"></video>';links=[[src,'Open video']];
+  help=mode==='comparison'?'Original on the left · Foundry on the right':mode==='mechanism'?'40% playback speed':mode==='working'?'One second idle, then nine seconds working':'Zenith renderer · 10 s';
+ }else if(mode==='split'||mode==='wire'){
+  const wire=mode==='wire';
+  s.innerHTML=pic('after')+(wire?pic('wire','overlay'):'')+'<div class="layer">'+pic('before')+(wire?pic('before-wire','overlay'):'')+'</div><span class="tag left">ORIGINAL</span><span class="tag right">FOUNDRY</span><div class="divider"></div><input id="slide" type="range" min="0" max="100" value="48" aria-label="Reveal original">';
+  $('slide').oninput=e=>s.style.setProperty('--cut',e.target.value+'%');s.style.setProperty('--cut','48%');
+  help='Drag to compare · use arrow keys for fine adjustments';links=[[file(wire?'before-wire':'before'),'Original'],[file(wire?'wire':'after'),'Foundry']];
+ }else{s.innerHTML=pic(mode);links=[[file(mode),'Full resolution']];help=mode==='pair'?(m.ref_img?'Original (left) · Foundry (center) · Factorio 2.1 (right)':'Original on the left · Foundry on the right'):mode==='4dir'?'Factorio 2.1 HR vs Foundry 3D · 4 directions (45° ortho)':modelViews[mode]+' · 1920 × 1080'}
+ $('meta').innerHTML='<span>'+help+'</span><span>'+links.map(([url,title])=>'<a target="_blank" href="'+url+'">'+title+'</a>').join(' &nbsp; ')+'</span>';
+}
+function decisions(){
+ $('machines').innerHTML=data.models.map((m,i)=>'<button class="'+(i===current?'active':'')+'"><img alt="" src="'+m.id+'/after.png"><span><small>0'+(i+1)+' · '+(notes[m.id]?.status||'Pending')+'</small>'+m.title+'</span></button>').join('');
+ $('machines').querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{current=i;render()});
+ $('totals').innerHTML=table(['Machine','Score','Original tris','New tris','Diff','GPU ms','Review'],data.models.map(m=>[m.title,m.before.score+' → '+m.after.score,fmt(m.before.tris),fmt(m.after.tris),fmtDelta(m.saving),f(m.before.bench[98].gpu_ms)+' → '+f(m.after.bench[98].gpu_ms),notes[m.id]?.status||'Pending']));
+}
+function render(){
+ const m=data.models[current],a=m.before,b=m.after;
+ decisions();display();
+ if(portUnits.some(([v])=>v===m.id)){$('unit').value=m.id;joints()}
+ $('title').textContent=m.title;$('saving').textContent=fmtDelta(m.saving)+' triangles';
+ $('rank').textContent='Priority '+m.rank+' / 51';$('status').value=notes[m.id]?.status||'Pending';$('remarks').value=notes[m.id]?.text||'';
+ const refFile=m.ref_img||'local-reference.png';
+ $('reference').innerHTML='<a target="_blank" href="'+m.id+'/'+refFile+'"><img alt="Local sprite reference" src="'+m.id+'/'+refFile+'"></a><div><small>Local reference</small><h3>Factorio 2.1</h3><span class="note">'+(m.has_4dir?'<a target="_blank" href="'+m.id+'/'+m.id+'-4dir-compare.jpg">4-direction HR comparison</a>':'First frame · installation only')+'</span></div>';
+ $('copy').innerHTML='<h3>Drive and tooling</h3><p>'+m.desc+'</p><p>'+m.proof+'</p><h3>Surfaces</h3><p>'+m.finish+'</p><h3>Review closely</h3><p>'+m.limit+'</p>';
+ if(data.steam_revision&&m.id==='steam-engine')$('copy').innerHTML+='<p><a target="_blank" href="Steam-revision.jpg">First pass and revised colours</a></p>';
+ $('stats').innerHTML=[['Triangles',fmt(a.tris)+' → '+fmt(b.tris)],['Score / 100',a.score+' → '+b.score],['Loop',m.seconds.toFixed(2)+' s']].map(([k,v])=>'<div><small>'+k+'</small><b>'+v+'</b></div>').join('');
+ const metric=(name,fn)=>[name,fn(a),fn(b)], header=['Measure','Original','Foundry'];
+ const group=(label,rows,foot)=>'<div class="card"><h2>'+label+'</h2>'+table(header,rows)+'<div class="note">'+foot+'</div></div>';
+ $('details').innerHTML=group('Geometry and import',[metric('Triangles',x=>fmt(x.tris)),metric('Vertices',x=>fmt(x.verts)),metric('Surfaces',x=>x.surfaces),metric('Materials',x=>x.materials),metric('Runtime parts',x=>x.parts),metric('Texture payload, KiB',x=>(x.mem.texture_bytes/1024).toFixed(1)),metric('Shadow mesh tris',x=>fmt(x.mem.shadow_base_triangles))],'Embedded 512 × 512 sRGB base colour, linear ORM and tangent-space normals. All imported surfaces retained the maps. <a href="'+m.id+'/after-import.json">Inspect bindings</a>')+
+ group('Art direction',categories.map((c,i)=>metric(c,x=>x.points[i])).concat([metric('Total / 100',x=>x.score)]),'The target is 85. Joint accuracy, visual match and readability are assessed separately. Scores do not imply approval.')+
+ group('225-machine factory',[metric('GPU median, ms',x=>f(x.bench[98].gpu_ms)),metric('GPU p95, ms',x=>f(x.bench[98].gpu_p95_ms)),metric('Shadow cost, ms',x=>f(x.bench[98].gpu_ms-x.bench.no_shadow.gpu_ms)),metric('Visible draws',x=>x.bench[98].draws),metric('Shadow draws',x=>x.bench[98].shadow_draws),metric('Clock update, µs',x=>x.bench[98].clock_us),metric('Rebind all, µs',x=>x.bench.rebind_us)],'<a href="'+m.id+'/bench-builtin-placeholders.png" target="_blank">Original scene</a> &nbsp; <a href="'+m.id+'/bench-arg.png" target="_blank">New scene</a> &nbsp; <a href="'+m.id+'/metrics.json">Timings</a>')+
+ group('Distance and detail',[128,64,32,16,8,4,2].map(n=>metric(n+' px / tile',x=>fmt(x.mem.triangles_by_px_per_tile[n]))),'Triangles per machine at Medium quality. <a href="'+m.id+'/memory.json">View transition thresholds</a>');
+}
+function save(){notes[data.models[current].id]={status:$('status').value,text:$('remarks').value};try{localStorage.setItem(key,JSON.stringify(notes))}catch{$('saved').textContent='Session only. Save review notes before leaving.'}}
+$('status').onchange=()=>{save();decisions()};$('remarks').oninput=save;
+$('export').onclick=()=>{save();const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(notes,null,2)],{type:'application/json'}));a.download='Foundry-'+batch+'-notes.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)};
+$('ranked').innerHTML=table(['#','Family','Score','Seen','Triangles','Finding'],data.backlog.map(q=>[q.rank,q.model,q.priority,q.observed,fmt(Number(q.triangles)),q.note]));
+document.querySelector('a[href="#queue"]').onclick=()=>$('queue').open=true;
+render();
+</script></body></html>

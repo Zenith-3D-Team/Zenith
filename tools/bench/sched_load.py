@@ -7,8 +7,9 @@ the `average-nobuild` profile: the average one's building would take the track's
 
     A  all off (today)            B  sched on            C  sched + sched_mach on
     D  C, the clients saying hello `ss` and sched_send on (the schedule sent to each client)
+    E  v2 sp+ef+cr + cert_reads on
 
-    python tools/bench/sched_load.py [--cases A,B,C,D] [--wires json,binary] [--players 1,2,4,8]
+    python tools/bench/sched_load.py [--cases A,B,C,D,E] [--wires json,binary] [--players 1,2,4,8]
         [--step-seconds 60] [--warmup 20] [--out <dir>] [--extra-drills N]
 
 Per step it keeps what bridge_load.py measures (UPS median, mean and lowest 5 s, the bridge's ms a tick by module,
@@ -39,10 +40,11 @@ import scratch_server  # noqa: E402
 
 PORTS = (36930, 36931, 36932)
 CASES = {
-    "A": (["/f3d-bs sched off", "/f3d-bs sched_send off", "/f3d-bs sched_mach off"], False, "all off (today)"),
-    "B": (["/f3d-bs sched on", "/f3d-bs sched_send off", "/f3d-bs sched_mach off"], False, "sched on"),
-    "C": (["/f3d-bs sched on", "/f3d-bs sched_send off", "/f3d-bs sched_mach on"], False, "sched + sched_mach on"),
-    "D": (["/f3d-bs sched on", "/f3d-bs sched_send on", "/f3d-bs sched_mach on"], True, "C + hello ss, sched_send on"),
+    "A": (["/f3d-bs sched off", "/f3d-bs sched_send off", "/f3d-bs sched_mach off", "/f3d-bs cert_reads off"], None, "all off (today)"),
+    "B": (["/f3d-bs sched on", "/f3d-bs sched_send off", "/f3d-bs sched_mach off", "/f3d-bs cert_reads off"], None, "sched on"),
+    "C": (["/f3d-bs sched on", "/f3d-bs sched_send off", "/f3d-bs sched_mach on", "/f3d-bs cert_reads off"], None, "sched + sched_mach on"),
+    "D": (["/f3d-bs sched on", "/f3d-bs sched_send on", "/f3d-bs sched_mach on", "/f3d-bs cert_reads off"], '{"ss": 1}', "C + hello ss, sched_send on"),
+    "E": (["/f3d-bs sched on", "/f3d-bs sched_send on", "/f3d-bs sched_mach on", "/f3d-bs cert_reads on"], '{"sp":1,"ef":1,"cr":1}', "v2 sp+ef+cr + cert_reads on"),
 }
 MOD = "__factorio-3d-bridge__"
 # Every client's belt state: its port, lanes, sources by kind and state, sources due this tick or later.
@@ -105,18 +107,20 @@ def digest(step):
     if t0 is not None and t1 is not None and t1 > t0:
         out["ticks"] = t1 - t0
         out["per_tick"] = {k: round((c1.get(k, 0) - c0.get(k, 0)) / (t1 - t0), 4) for k in c1
-                           if c1.get(k, 0) != c0.get(k, 0) and (k.startswith("sched") or k.startswith("sm_") or k in (
-                               "checks", "reads", "lanes_read", "sl", "pc", "polls", "actor_polls", "watched", "events"))}
+                           if c1.get(k, 0) != c0.get(k, 0) and (
+                               k.startswith("sched") or k.startswith("sm_") or k.startswith("cert_") or k in (
+                                   "checks", "reads", "lanes_read", "sl", "pc", "polls", "actor_polls", "watched", "events"))}
     try:
         out["sources"] = json.loads(said(step, "rcon_end", "/c " + MOD + " local out") or "[]")
     except ValueError:
         out["sources"] = []
     out["sched_report"] = said(step, "rcon_end", "/f3d-bs sched")[:1500]
+    out["cert_report"] = said(step, "rcon_end", "/f3d-bs cert")[:1500]
     return out
 
 
 def run_case(a, srv, ports, out, wire, case):
-    cmds, ss, _ = CASES[case]
+    cmds, hello_extra, _ = CASES[case]
     for c in cmds + ["/f3d-bs bytes off"]:
         srv.rcon(c, timeout=30)
     folder = out / ("%s-%s" % (wire, case))
@@ -125,11 +129,12 @@ def run_case(a, srv, ports, out, wire, case):
            "--home", "%g,%g" % a.home, "--spread", str(a.spread), "--roam", str(a.roam), "--bfar", str(a.near),
            "--report-ups", "--step-seconds", str(a.step_seconds), "--warmup", str(a.warmup), "--out", str(folder),
            "--step-begin", "/f3d-bs bytes off", "--step-begin", "/f3d-bs bytes on", "--step-begin", "/f3d-bs counts",
-           "--step-end", "/f3d-bs bytes", "--step-end", "/f3d-bs counts", "--step-end", "/f3d-bs sched", "--step-end", CLIENTS]
+           "--step-end", "/f3d-bs bytes", "--step-end", "/f3d-bs counts", "--step-end", "/f3d-bs sched",
+           "--step-end", "/f3d-bs cert", "--step-end", CLIENTS]
     if wire == "json":
         cmd.append("--json")
-    if ss:
-        cmd += ["--hello-extra", '{"ss": 1}']
+    if hello_extra:
+        cmd += ["--hello-extra", hello_extra]
     r = subprocess.run(cmd, capture_output=True, text=True)
     (folder / "stdout.txt").write_text(r.stdout + "\n" + r.stderr[-4000:]) if folder.is_dir() else None
     summary = folder / "summary.json"

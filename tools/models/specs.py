@@ -99,14 +99,15 @@ GROUND_TOLERANCE = 0.02
 # The offshore pump stands on its land tile (the entity's position) and reaches north over the
 # water, past its selection box; the client places it by that position.
 SPECS["offshore-pump"] = {"size": (1.2, 2.0), "budget": MACHINE, "overhang": 0.8, "centre": 0.5}
-SPECS["pipe"] = {"size": (1, 1), "budget": LOGISTICS, "fill": (0.4, 0.9), "overhang": 0.15}
+SPECS["pipe"] = {"size": (1, 1), "budget": LOGISTICS, "fill": (0.4, 0.9), "overhang": 0.15, "lift": 0.05}
 # The pipe kit: one model per Factorio pipe picture, picked from the pipe's neighbours (fluids.py).
 for _shape in ("straight-vertical-single", "straight-vertical", "straight-horizontal", "corner-up-right",
                "corner-up-left", "corner-down-right", "corner-down-left", "t-up", "t-down", "t-left", "t-right",
                "cross", "ending-up", "ending-down", "ending-left", "ending-right",
                "straight-vertical-window", "straight-horizontal-window"):  # Factorio's window pictures
     # North flanges straddle the tile edge, as Factorio draws them (fluids.py).
-    SPECS["pipe-" + _shape] = {"size": (1, 1), "budget": LOGISTICS, "fill": (0.4, 0.4), "base": "pipe", "overhang": 0.15}
+    SPECS["pipe-" + _shape] = {"size": (1, 1), "budget": LOGISTICS, "fill": (0.4, 0.4), "base": "pipe",
+                                "overhang": 0.15, "lift": 0.05}
 # Its ground flange sits north of the middle in the north picture (fluids.py PTG_FACINGS).
 SPECS["pipe-to-ground"] = {"size": (1, 1), "budget": LOGISTICS, "fill": (0.4, 0.6), "overhang": 0.15, "centre": 0.25}
 for _sfx in ("-east", "-south", "-west"):  # its other directions (fluids.py PTG_FACINGS)

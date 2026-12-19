@@ -9,6 +9,9 @@
 #
 # Zenith must have been started once (any way): it writes how to start it to its user folder
 # (launch.json), and that is what Ctrl+F9 starts. The bridge asks on 127.0.0.1:34209.
+#
+# On a hybrid CPU (big and small cores) Factorio's process is put on the big cores (core_split.ps1), Zenith
+# keeps every core. Set the environment variable ZENITH_CORE_SPLIT=off for Windows' own placement as before.
 param([Parameter(ValueFromRemainingArguments = $true)] [string[]] $Command)
 
 $LaunchPort = 34209
@@ -31,6 +34,10 @@ function Join-Args([string[]] $list) {
 
 # A normal window, not the hidden style this script itself may run with.
 $game = Start-Process -FilePath $exe -ArgumentList (Join-Args $rest) -WindowStyle Normal -PassThru
+if ($env:ZENITH_CORE_SPLIT -ne "off") {
+  . (Join-Path $PSScriptRoot "core_split.ps1")
+  $null = Set-ZenithCoreSplit -ProcessId $game.Id -Mode "Auto"
+}
 $listener = New-Object System.Net.Sockets.UdpClient ([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $LaunchPort))
 $listener.Client.ReceiveTimeout = 1000
 $info = Join-Path $env:APPDATA "Godot\app_userdata\Zenith\launch.json"

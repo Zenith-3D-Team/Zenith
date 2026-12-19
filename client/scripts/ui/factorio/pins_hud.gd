@@ -16,6 +16,7 @@ const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Pins := preload("res://scripts/ui/factorio/pins.gd")
 const MapTagDialog := preload("res://scripts/ui/factorio/map_tag_dialog.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 ## pin_center: 240x240 at scale 0.5 (GUI px), the pin's point in its middle; the marker's body
 ## stands above it (for clicks).
@@ -114,30 +115,13 @@ func screen_of(at: Vector2, h := 0.0) -> Array:
 	if cam == null:
 		return []
 	var p := GroundHeight.lift(Vector3(at.x, h, at.y))
-	if cam.is_position_behind(p):
-		var local := cam.global_transform.affine_inverse() * p
-		var d := Vector2(local.x, -local.y)
-		if d.length_squared() < 1e-6:
-			d = Vector2(0, 1)
-		return [size * 0.5 + d.normalized() * 1e6, false]
-	return [to_self * cam.unproject_position(p), true]
+	return UiCore.get_instance().pins_unproject_3d(cam.global_transform, cam.get_camera_projection(), cam.near, to_self, size, p)
 
 
 ## Where an arrow to `p` (off the screen) stands: on the frame `inset` in from the screen's edge
 ## (less on a tiny window), on the line from the middle to it.
 static func edge_point(view: Rect2, p: Vector2, inset: float) -> Vector2:
-	var inner := view.grow(-minf(inset, minf(view.size.x, view.size.y) * 0.45))
-	var c := inner.get_center()
-	var d := p - c
-	if d.length_squared() < 1e-6:
-		return c
-	var half := inner.size * 0.5
-	var t := INF
-	if absf(d.x) > 1e-6:
-		t = minf(t, half.x / absf(d.x))
-	if absf(d.y) > 1e-6:
-		t = minf(t, half.y / absf(d.y))
-	return c + d * minf(t, 1.0)
+	return UiCore.get_instance().pins_edge_point(view, p, inset)
 
 
 func _draw() -> void:
@@ -146,62 +130,72 @@ func _draw() -> void:
 	if ui == null or pins.list.is_empty() or (ui.get("space_map") != null and ui.space_map.is_open()):
 		return
 	var si := shown_surface()
-	var view := Rect2(Vector2.ZERO, size)
 	var me := _character_at(si)
 	var movers = _movers()
-	for pin: Dictionary in pins.list:
-		if si != 0 and int(pin["si"]) != si:
-			continue
-		var at := pins.where(pin, movers)
-		var s := screen_of(at, float(pin["h"]))
-		if s.is_empty():
-			continue
-		var p: Vector2 = s[0]
-		if bool(s[1]) and view.has_point(p):
-			_draw_marker(p, pin)
-		elif bool(pin["av"]):
-			_draw_arrow(view, p, pin, me.distance_to(at) if me != Vector2.INF else -1.0)
-		_drew = true
-
-
-func _draw_marker(p: Vector2, pin: Dictionary) -> void:
+	var map_open: bool = ui.map_open()
+	var cam := get_viewport().get_camera_3d() if (not map_open and is_inside_tree()) else null
+	if not map_open and cam == null:
+		return
+	var resolved := PackedVector2Array()
+	var heights := PackedFloat64Array()
+	var map_pts := PackedVector2Array()
+	var count := pins.list.size()
+	resolved.resize(count)
+	if map_open:
+		map_pts.resize(count)
+		var mv: Control = ui.map_view
+		var mv_xf: Transform2D = mv.get_global_transform_with_canvas()
+		for k in count:
+			var pin: Dictionary = pins.list[k]
+			var at := pins.where(pin, movers)
+			resolved[k] = at
+			map_pts[k] = mv_xf * mv.tiles_to_screen(at)
+	else:
+		heights.resize(count)
+		for k in count:
+			var pin: Dictionary = pins.list[k]
+			var at := pins.where(pin, movers)
+			resolved[k] = at
+			heights[k] = GroundHeight.lift(Vector3(at.x, float(pin["h"]), at.y)).y
+	var to_self := get_global_transform_with_canvas().affine_inverse()
+	var cam_xf := cam.global_transform if cam != null else Transform3D()
+	var cam_proj := cam.get_camera_projection() if cam != null else Projection()
+	var cam_near := cam.near if cam != null else 0.05
+	var packed: Dictionary = UiCore.get_instance().pins_pack_hud(pins.list, si, me != Vector2.INF,
+		me if me != Vector2.INF else Vector2.ZERO, resolved, heights, map_open, map_pts,
+		cam_xf, cam_proj, cam_near, to_self, size, Kit.scale)
+	hits = packed["hits"]
+	_drew = bool(packed["drew"])
+	var marker_tex := GuiAssets.core_sprite("arrows/pin-center.png")
+	var arrow_tex := GuiAssets.core_sprite("arrows/pin-arrow.png")
 	var side := float(Kit.px(MARKER))
-	var tex := GuiAssets.core_sprite("arrows/pin-center.png")
-	if tex != null:
-		draw_texture_rect(tex, Rect2(p - Vector2(side, side) * 0.5, Vector2(side, side)), false)
-	else:
-		var r := float(Kit.px(11))
-		draw_colored_polygon(PackedVector2Array([p, p + Vector2(-r, -r * 2.2), p + Vector2(r, -r * 2.2)]), YELLOW)
-		draw_circle(p + Vector2(0, -r * 2.4), r, YELLOW)
-	var body := Rect2(p + Vector2(BODY.position.x, BODY.position.y) * Kit.scale, BODY.size * Kit.scale)
-	hits.append([int(pin["i"]), body])
-	if str(pin["lbl"]) != "":
-		_text(Vector2(p.x, body.position.y - Kit.px(4)), str(pin["lbl"]))
-
-
-func _draw_arrow(view: Rect2, p: Vector2, pin: Dictionary, distance: float) -> void:
-	var at := edge_point(view, p, float(Kit.px(EDGE)))
-	var d := (p - view.get_center()).normalized()
-	var a := ARROW * Kit.scale
-	draw_set_transform(at, d.angle() + PI * 0.5)
-	var tex := GuiAssets.core_sprite("arrows/pin-arrow.png")
-	if tex != null:
-		draw_texture_rect(tex, Rect2(-a * 0.5, a), false)
-	else:
-		draw_colored_polygon(PackedVector2Array([Vector2(0, -a.y * 0.5), Vector2(a.x * 0.5, 0), Vector2(-a.x * 0.5, 0)]), YELLOW)
-		draw_rect(Rect2(-a.x * 0.2, 0, a.x * 0.4, a.y * 0.5), YELLOW)
-	draw_set_transform(Vector2.ZERO)
-	var reach := maxf(a.x, a.y)
-	hits.append([int(pin["i"]), Rect2(at - Vector2(reach, reach) * 0.5, Vector2(reach, reach))])
-	# The distance (and label) inside the arrow, towards the middle.
-	var text_at := at - d * (reach * 0.5 + Kit.px(14))
-	var lines: Array = []
-	if distance >= 0.0:
-		lines.append(Pins.distance_text(distance))
-	if str(pin["lbl"]) != "":
-		lines.append(str(pin["lbl"]))
-	for i in lines.size():
-		_text(text_at + Vector2(0, Kit.px(16) * (i - (lines.size() - 1) * 0.5) + Kit.px(6)), str(lines[i]))
+	for m: Dictionary in packed["markers"]:
+		var p: Vector2 = m["p"]
+		if marker_tex != null:
+			draw_texture_rect(marker_tex, Rect2(p - Vector2(side, side) * 0.5, Vector2(side, side)), false)
+		else:
+			var r := float(Kit.px(11))
+			draw_colored_polygon(PackedVector2Array([p, p + Vector2(-r, -r * 2.2), p + Vector2(r, -r * 2.2)]), YELLOW)
+			draw_circle(p + Vector2(0, -r * 2.4), r, YELLOW)
+		var lbl := str(m["lbl"])
+		if lbl != "":
+			_text(Vector2(p.x, float(m["lbl_y"])), lbl)
+	for a: Dictionary in packed["arrows"]:
+		var edge_at: Vector2 = a["at"]
+		var sz: Vector2 = a["arrow_sz"]
+		draw_set_transform(edge_at, float(a["angle"]))
+		if arrow_tex != null:
+			draw_texture_rect(arrow_tex, Rect2(-sz * 0.5, sz), false)
+		else:
+			draw_colored_polygon(PackedVector2Array([Vector2(0, -sz.y * 0.5), Vector2(sz.x * 0.5, 0), Vector2(-sz.x * 0.5, 0)]), YELLOW)
+			draw_rect(Rect2(-sz.x * 0.2, 0, sz.x * 0.4, sz.y * 0.5), YELLOW)
+		draw_set_transform(Vector2.ZERO)
+		var text_at: Vector2 = a["text_at"]
+		var lines: PackedStringArray = a["lines"]
+		var step16 := float(a["step16"])
+		var off6 := float(a["off6"])
+		for i in lines.size():
+			_text(text_at + Vector2(0, step16 * (i - (lines.size() - 1) * 0.5) + off6), str(lines[i]))
 
 
 ## A line of text centred on `at` (its baseline), outlined as Factorio's HUD text over the world.

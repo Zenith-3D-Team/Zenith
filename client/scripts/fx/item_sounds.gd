@@ -12,6 +12,7 @@ extends RefCounted
 ## `{filename = ..., volume = ...}` table.
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const Switches := preload("res://scripts/switches.gd")
 
 const GENERIC := "core/sound/inventory-move.ogg"
@@ -41,7 +42,7 @@ static func prepare() -> void:
 	_started = true
 	if SoundBank.data_dir() == "":
 		return
-	WorkerThreadPool.add_task(_scan, false, "Factorio item sounds")
+	JobPool.fire(_scan, JobPool.FAR, "Factorio item sounds", null, "snd")
 
 
 ## [path, volume] of what moving `item` in or out of an inventory sounds like.

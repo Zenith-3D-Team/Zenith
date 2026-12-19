@@ -61,6 +61,18 @@ func clear() -> void:
 	if str(_host.get("_terrain_owner")) == _api.id:
 		GroundHeight.clear()
 		_host.set("_terrain_owner", "")
+	if _watched != 0:
+		if is_instance_id_valid(_watched):
+			var watched_obj: Object = instance_from_id(_watched)
+			if is_instance_valid(watched_obj):
+				if watched_obj.is_connected(&"entities_changed", _on_entities_changed):
+					watched_obj.disconnect(&"entities_changed", _on_entities_changed)
+				if watched_obj.has_signal(&"cliff_changed") and watched_obj.is_connected(&"cliff_changed", mark_cliff_changed):
+					watched_obj.disconnect(&"cliff_changed", mark_cliff_changed)
+		_watched = 0
+	_changed.clear()
+	_cliff_changed.clear()
+	_read_revs.clear()
 
 
 ## Whether a field is shown now, and which square it covers (Rect2 in tiles; empty when off).
@@ -108,6 +120,7 @@ func chunk_kinds(chunk: Vector2i) -> PackedByteArray:
 func cliffs_in_chunk(chunk: Vector2i) -> Array:
 	var out: Array = []
 	var w = _host.game_node("world")
+	_ensure_watched(w)
 	if w == null or not w.chunks.has(chunk):
 		return out
 	var cv = w.chunks[chunk]
@@ -131,10 +144,22 @@ const NOT_BUILDINGS := ["cliff", "tree", "simple-entity", "resource", "fish", "c
 	"infinity-cargo-wagon"]
 
 var _changed := {}  # Vector2i -> true: chunks whose buildings came or changed (take_changed_chunks)
+var _cliff_changed := {}  # Vector2i -> true: chunks whose cliffs changed (Q6, take_cliff_changed_chunks)
 var _read_revs := {}  # Vector2i -> int: ChunkView.content_rev last read or reported
 ## The world whose entities_changed is watched, by instance id: main.gd makes a new one for every
 ## game, so each game's is watched afresh (an id isn't reused, a freed node's address may be).
 var _watched := 0
+
+
+func _ensure_watched(w) -> void:
+	if w != null and w.get_instance_id() != _watched:
+		_watched = w.get_instance_id()
+		_changed = {}  # the last game's chunks
+		_cliff_changed = {}
+		_read_revs = {}
+		w.entities_changed.connect(_on_entities_changed)
+		if w.has_signal("cliff_changed"):
+			w.cliff_changed.connect(mark_cliff_changed)
 
 
 func _remember_rev(chunk: Vector2i, cv) -> void:
@@ -171,11 +196,7 @@ func buildings_in_chunk(chunk: Vector2i) -> Array:
 ## building placed or mined): an add-on reads them again. The first call in a game starts the watch.
 func take_changed_chunks() -> Array:
 	var w = _host.game_node("world")
-	if w != null and w.get_instance_id() != _watched:
-		_watched = w.get_instance_id()
-		_changed = {}  # the last game's chunks
-		_read_revs = {}
-		w.entities_changed.connect(_on_entities_changed)
+	_ensure_watched(w)
 	var out := _changed.keys()
 	_changed = {}
 	for c: Vector2i in out:
@@ -183,6 +204,25 @@ func take_changed_chunks() -> Array:
 			_remember_rev(c, w.chunks[c])
 		else:
 			_read_revs.erase(c)
+	return out
+
+
+## Q6 (`--cliff-terrain-fast`): marks `chunk` as having a cliff added, deleted, or updated so the
+## Terrain Elevation add-on can re-terrace it immediately (also included in `take_changed_chunks`).
+func mark_cliff_changed(chunk: Vector2i) -> void:
+	_cliff_changed[chunk] = true
+	_changed[chunk] = true
+	_read_revs.erase(chunk)
+
+
+## Chunks whose cliffs came, went or changed orientation since the last call (Q6).
+func take_cliff_changed_chunks() -> Array[Vector2i]:
+	var w = _host.game_node("world")
+	_ensure_watched(w)
+	var out: Array[Vector2i] = []
+	for c: Vector2i in _cliff_changed:
+		out.append(c)
+	_cliff_changed = {}
 	return out
 
 

@@ -56,7 +56,14 @@ var pickaxe_shown := false
 var gun_shown := false
 
 var _t := 0.0
-var _run_phase := 0.0
+var _run_phase_buf := 0.0
+var _run_phase := 0.0:
+	get:
+		return float(_native.call(&"get_run_phase")) if _native != null else _run_phase_buf
+	set(v):
+		_run_phase_buf = v
+		if _native != null:
+			_native.call(&"set_run_phase", v)
 ## I21: each foot coming down in the run loop (the phase passing 0 and half way), counted for
 ## fx.gd's footsteps, so they keep the cycle's beat at every speed.
 var footfalls := 0
@@ -67,25 +74,109 @@ var footfalls := 0
 ## came down, and still names the foot that last landed.
 var right_foot := true
 ## Set true on the frame the pickaxe swing crosses MINE_STRIKE (end of downward strike).
-var mine_strike_hit := false
+var _mine_strike_hit_buf := false
+var mine_strike_hit := false:
+	get:
+		return bool(_native.call(&"get_mine_strike_hit")) if _native != null else _mine_strike_hit_buf
+	set(v):
+		_mine_strike_hit_buf = v
+		if _native != null:
+			_native.call(&"set_mine_strike_hit", v)
 var _mine_clock := 0.0
 var _combat := 0.0
-var _fall := 0.0
-var _w := {"run": 0.0, "mine": 0.0, "aim": 0.0, "ready": 0.0}
+var _fall_buf := 0.0
+var _fall := 0.0:
+	get:
+		return float(_native.call(&"get_fall")) if _native != null else _fall_buf
+	set(v):
+		_fall_buf = v
+		if _native != null:
+			_native.call(&"set_fall", v)
+var _w_buf := {"run": 0.0, "mine": 0.0, "aim": 0.0, "ready": 0.0}
+var _w_seen := {"run": 0.0, "mine": 0.0, "aim": 0.0, "ready": 0.0}
+var _w := {"run": 0.0, "mine": 0.0, "aim": 0.0, "ready": 0.0}:
+	get:
+		return _w_buf
+	set(v):
+		_w_buf = v
 var _twist := 0.0
 var _recoil := 0.0
 var _kick := 1.0
 var _kicked := false  # shots come from the bridge (`shot`); before one has, kick on a beat
-var _speed := 0.0  # tiles a second along the facing, smoothed (- backwards)
+var _speed_buf := 0.0  # tiles a second along the facing, smoothed (- backwards)
+var _speed := 0.0:
+	get:
+		return float(_native.call(&"get_speed")) if _native != null else _speed_buf
+	set(v):
+		_speed_buf = v
 var _accel := 0.0
-var _gait := 0.0  # the stride's speed in RUN_SPEEDs, held and shrinking while settling
+var _gait_buf := 0.0  # the stride's speed in RUN_SPEEDs, held and shrinking while settling
+var _gait := 0.0:
+	get:
+		return float(_native.call(&"get_gait")) if _native != null else _gait_buf
+	set(v):
+		_gait_buf = v
+		if _native != null:
+			_native.call(&"set_gait", v)
 var _phase_rate := 0.0  # radians a second of the run loop while running
 var _was_running := false
 var _settle := 0.0  # 1 when a run stops, down to 0 over SETTLE_SECONDS
+var _native: RefCounted = null
+var _last_layer: Array = []
+
+
+func _init() -> void:
+	if ClassDB.class_exists(&"CharacterRigNative"):
+		_native = ClassDB.instantiate(&"CharacterRigNative")
 
 
 ## `distance`: tiles walked this frame (+ forwards, - backwards).
 func step(pose: CharacterPose, delta: float, distance: float) -> void:
+	if _native != null:
+		if pose != _geo_pose:
+			_native.call(&"pose_setup", PackedStringArray(pose.names), pose.parents, pose.heads, pose.tails)
+			_geo_pose = pose
+		if layer != _last_layer:
+			_last_layer = layer.duplicate()
+			var bones := PackedInt32Array()
+			var turns := PackedVector3Array()
+			var weights := PackedFloat32Array()
+			var rep := PackedByteArray()
+			for e: Array in layer:
+				bones.append(int(e[0]))
+				turns.append(e[1] as Vector3)
+				weights.append(float(e[2]))
+				rep.append(1 if bool(e[3]) else 0)
+			_native.call(&"set_pose_layer", bones, turns, weights, rep)
+		if _w_buf["run"] != _w_seen["run"] or _w_buf["mine"] != _w_seen["mine"] \
+				or _w_buf["aim"] != _w_seen["aim"] or _w_buf["ready"] != _w_seen["ready"]:
+			_native.call(&"set_weights", float(_w_buf["run"]), float(_w_buf["mine"]),
+				float(_w_buf["aim"]), float(_w_buf["ready"]))
+		_native.call(&"set_anim_inputs", running, mining, aiming, firing, aim_twist, dead, mech,
+			extra_offset, flying, flight_height, descending)
+		var rows_v: Variant = _native.call(&"anim_step", delta, distance)
+		_w_buf["run"] = float(_native.call(&"get_w_run"))
+		_w_buf["mine"] = float(_native.call(&"get_w_mine"))
+		_w_buf["aim"] = float(_native.call(&"get_w_aim"))
+		_w_buf["ready"] = float(_native.call(&"get_w_ready"))
+		_w_seen["run"] = _w_buf["run"]
+		_w_seen["mine"] = _w_buf["mine"]
+		_w_seen["aim"] = _w_buf["aim"]
+		_w_seen["ready"] = _w_buf["ready"]
+		pickaxe_shown = bool(_native.call(&"get_pickaxe_shown"))
+		gun_shown = bool(_native.call(&"get_gun_shown"))
+		footfalls = int(_native.call(&"get_footfalls"))
+		right_foot = bool(_native.call(&"get_right_foot"))
+		thrust = float(_native.call(&"get_thrust"))
+		air_state = int(_native.call(&"get_air_state"))
+		pose.root_offset = _native.call(&"get_root_offset") as Vector3
+		pose.body_turn = _native.call(&"get_body_turn") as Basis
+		pose.body_pivot = _native.call(&"get_body_pivot") as Vector3
+		if rows_v is Array:
+			var ext_rows: Array[Vector4] = []
+			ext_rows.assign(rows_v)
+			pose._set_external_pose(_native, ext_rows)
+		return
 	_t += delta
 	var dt := maxf(delta, 0.0001)
 	# The speed along the facing, smoothed over about a tenth of a second, and how it changes
@@ -283,7 +374,12 @@ const SETTLE_SECONDS := 0.45
 
 var _geo := {}
 var _geo_pose: CharacterPose = null
-var _duty := 0.2
+var _duty_buf := 0.2
+var _duty := 0.2:
+	get:
+		return float(_native.call(&"get_duty")) if _native != null else _duty_buf
+	set(v):
+		_duty_buf = v
 
 
 ## The legs' lengths and rest angles from the rig (Wube's character and the mech differ).
@@ -308,6 +404,9 @@ func _geometry(pose: CharacterPose) -> Dictionary:
 ## Two-bone IK in the leg's plane: the foot `x` ahead of the hip (tiles) and `y` above it (so
 ## negative). Returns the thigh's and shin's angles from straight down, forward positive.
 static func leg_ik(l1: float, l2: float, x: float, y: float) -> Vector2:
+	var nat := _static_nat()
+	if nat != null:
+		return nat.call(&"leg_ik", l1, l2, x, y)
 	var r := clampf(Vector2(x, y).length(), absf(l1 - l2) + 0.01, (l1 + l2) * 0.999)
 	var alpha := atan2(x, -y)
 	var beta := acos(clampf((l1 * l1 + r * r - l2 * l2) / (2.0 * l1 * r), -1.0, 1.0))
@@ -316,8 +415,22 @@ static func leg_ik(l1: float, l2: float, x: float, y: float) -> Vector2:
 	return Vector2(thigh, thigh - (PI - inner))
 
 
+static var _static_nat_ref: RefCounted = null
+static func _static_nat() -> RefCounted:
+	if _static_nat_ref == null and ClassDB.class_exists(&"CharacterRigNative"):
+		_static_nat_ref = ClassDB.instantiate(&"CharacterRigNative")
+	return _static_nat_ref
+
+
 ## Hermite curve through keys [[s, value], ...] (s rising from 0 to 1).
 static func curve(keys: Array, s: float) -> float:
+	var nat := _static_nat()
+	if nat != null:
+		var pts := PackedVector2Array()
+		pts.resize(keys.size())
+		for idx in keys.size():
+			pts[idx] = Vector2(float(keys[idx][0]), float(keys[idx][1]))
+		return float(nat.call(&"hermite_curve", pts, s))
 	var n := keys.size()
 	var i := 0
 	while i < n - 2 and s > float(keys[i + 1][0]):
@@ -341,6 +454,10 @@ static func curve(keys: Array, s: float) -> float:
 
 ## Tiles a loop at the gait's speed (`_gait`, 1 at RUN_SPEED): Factorio's loop at its own speed.
 func _loop_length() -> float:
+	if _native != null:
+		_native.call(&"set_anim_inputs", running, mining, aiming, firing, aim_twist, dead, mech,
+			extra_offset, flying, flight_height, descending)
+		return float(_native.call(&"get_loop_length"))
 	var base: float = MECH_GAIT["loop"] if mech else PLAIN_GAIT["loop"]
 	var f := maxf(_gait, 0.05)
 	return base * f / clampf(sqrt(f), CADENCE_MIN, CADENCE_MAX)
@@ -519,7 +636,12 @@ const LAND_FROM := 0.55
 ## Output: how hard the feet's thrusters burn (0..1), for the smoke.
 var thrust := 0.0
 var air_state := Air.GROUND
-var _air_t := 0.0
+var _air_t_buf := 0.0
+var _air_t := 0.0:
+	get:
+		return float(_native.call(&"get_air_t")) if _native != null else _air_t_buf
+	set(v):
+		_air_t_buf = v
 ## The body lift let through (0..1): held back for the crouch before the thrust.
 var _lift := 0.0
 
@@ -565,11 +687,15 @@ func _air_step(delta: float) -> void:
 
 ## How far the body is drawn over the ground in flight (tiles): the camera centres on it there.
 func drawn_lift() -> float:
+	if _native != null:
+		return float(_native.call(&"drawn_lift"))
 	return flight_height * _lift
 
 
 ## How much of the air pose shows (0 on the ground, 1 hovering).
 func air_weight() -> float:
+	if _native != null:
+		return float(_native.call(&"air_weight"))
 	match air_state:
 		Air.TAKE_OFF:
 			return smoothstep(0.35, 1.0, _air_t / TAKE_OFF)
@@ -679,6 +805,8 @@ func _mine(pose: CharacterPose, w: float, legs: float) -> void:
 
 ## One shot going off: the gun kicks back, harder for heavy guns (`strength` about 0.5 to 1.6).
 func kick(strength := 1.0) -> void:
+	if _native != null:
+		_native.call(&"anim_kick", strength)
 	_kicked = true
 	_recoil = 1.0
 	_kick = strength

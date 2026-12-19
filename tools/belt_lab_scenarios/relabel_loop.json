@@ -1,0 +1,166 @@
+{
+  "engine": "v2",
+  "sample": "live",
+  "ticks": 180,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "name": "relabel_loop",
+  "description": "(v2-rebuild-frame) A closed packed yellow loop (12 x 5, four curves); at t=90 the game's ids of the top row and the bottom row swap (read on both), so the engine relabels every item there on one tick across the loop, as a re-read after a build or mine does; drawn by the GPU path at a fraction past each tick (--belt-lab-draw=gpu --belt-lab-frac=0.5), the frame straddling the relabel must not draw items between the rows",
+  "belts": [
+    {
+      "id": "top",
+      "from": [
+        1,
+        0
+      ],
+      "to": [
+        10,
+        0
+      ],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    },
+    {
+      "id": "right",
+      "from": [
+        11,
+        1
+      ],
+      "to": [
+        11,
+        3
+      ],
+      "dir": "S",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    },
+    {
+      "id": "bot",
+      "from": [
+        10,
+        4
+      ],
+      "to": [
+        1,
+        4
+      ],
+      "dir": "W",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    },
+    {
+      "id": "left",
+      "from": [
+        0,
+        3
+      ],
+      "to": [
+        0,
+        1
+      ],
+      "dir": "N",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    }
+  ],
+  "curves": [
+    {
+      "id": "c1",
+      "at": [
+        11,
+        0
+      ],
+      "from_dir": "E",
+      "to_dir": "S",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    },
+    {
+      "id": "c2",
+      "at": [
+        11,
+        4
+      ],
+      "from_dir": "S",
+      "to_dir": "W",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    },
+    {
+      "id": "c3",
+      "at": [
+        0,
+        4
+      ],
+      "from_dir": "W",
+      "to_dir": "N",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    },
+    {
+      "id": "c4",
+      "at": [
+        0,
+        0
+      ],
+      "from_dir": "N",
+      "to_dir": "E",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "type": "relabel",
+      "target": "top",
+      "with": "bot",
+      "at": 90
+    }
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "max_phantom_moves": 0,
+    "max_rewinds": 0,
+    "max_holes": 0,
+    "max_missing_item_ticks": 0,
+    "max_extra_item_ticks": 0,
+    "max_change_missing": 0,
+    "max_change_extra": 0,
+    "min_sim_exact_pct": 100.0,
+    "min_drawn_near_pct": 100.0,
+    "min_drawn_uid_exact_pct": 100.0
+  },
+  "switches": [
+    "--belt-lab-draw=gpu",
+    "--belt-lab-frac=0.5"
+  ]
+}

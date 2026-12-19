@@ -33,11 +33,24 @@ const API_VERSION := 1
 ## api.sound.loop / update_loop / stop_loop; 1.9: api.creatures; 1.91: api.world.tick, smooth_tick and cue_tick,
 ## the game's tick for timed scenes; levels are numbers, so the one after 1.9 is 1.91, not 1.10; 1.92: api.cue_changed
 ## and a cue the game sets while running; 1.93: api.native_class; 1.94: api.world.prepare_view, release_view and mark_cut;
-## 1.95: api.creatures.make_ragdoll_part_nodes; 1.96: api.jobs, Zenith's job threads; 1.97: api.fx, machine smoke/steam plumes and drill ground dust). An addon.json may ask for 1.1 to 1.97; 1 means any 1.x.
-const API_LEVEL := 1.97
+## 1.95: api.creatures.make_ragdoll_part_nodes; 1.96: api.jobs, Zenith's job threads; 1.97: api.fx, machine smoke/steam plumes and drill ground dust; 1.98: the native classes the C++-only add-ons need, on every platform:
+## WeatherNative, CinematicCameraNative and TerrainFieldNative with today's methods; and api.ui.set_hover_provider). An addon.json may ask for 1.1 to 1.98; 1 means any 1.x.
+const API_LEVEL := 1.98
 const MANIFEST := "addon.json"
 ## Ids are folder-like names: lower case letters, digits, - and _.
 const ID_CHARS := "abcdefghijklmnopqrstuvwxyz0123456789-_"
+## First-party C++ add-on Node classes permitted via addon.json "native_entry".
+const SAFE_NATIVE_ENTRY_CLASSES := [
+	"ImmersiveEnemiesAddon",
+	"ImmersiveWeatherAddon",
+	"TerrainElevationAddon",
+	"CinematicCameraAddon",
+	"CinematicShadersAddon",
+]
+
+
+static func is_allowed_native_entry(cls: String) -> bool:
+	return cls in SAFE_NATIVE_ENTRY_CLASSES
 
 ## Extra folders to look in before the others (tests); when set, the usual places are skipped.
 static var test_folders: Array = []
@@ -157,8 +170,8 @@ static func compare_versions(a: String, b: String) -> int:
 static func read_zip(zip_path: String, source := "") -> Dictionary:
 	var base := zip_path.get_file().get_basename()
 	var m := {"id": _id_from_zip_name(base), "name": base, "version": "", "api": 0, "entry": "",
-		"description": "", "author": "", "dir": cache_root.path_join(base), "zip": zip_path, "inner": "",
-		"source": source, "ok": false, "problem": ""}
+		"native_entry": "", "description": "", "author": "", "dir": cache_root.path_join(base),
+		"zip": zip_path, "inner": "", "source": source, "ok": false, "problem": ""}
 	var zip := ZIPReader.new()
 	if zip.open(zip_path) != OK:
 		m["problem"] = "the zip can't be read (broken or not a zip)"
@@ -176,7 +189,7 @@ static func read_zip(zip_path: String, source := "") -> Dictionary:
 	m["inner"] = manifest.get_base_dir() + "/" if manifest.contains("/") else ""
 	var text := zip.read_file(manifest).get_string_from_utf8()
 	_fill(m, text)
-	if m["problem"] == "":
+	if m["problem"] == "" and str(m.get("native_entry", "")) == "":
 		var entry := str(m["inner"]) + str(m["entry"])
 		if not files.has(entry):
 			m["problem"] = "its entry script %s is missing from the zip" % str(m["entry"])
@@ -202,7 +215,11 @@ static func unpack(m: Dictionary) -> String:
 		return ""
 	var zip_path := str(m["zip"])
 	var dir := str(m["dir"])
-	var stamp := "%d %d %s" % [FileAccess.get_modified_time(zip_path), FileAccess.get_file_as_bytes(zip_path).size(), str(m["version"])]
+	var zf := FileAccess.open(zip_path, FileAccess.READ)
+	var size: int = zf.get_length() if zf != null else -1
+	if zf != null:
+		zf.close()
+	var stamp := "%d %d %s" % [FileAccess.get_modified_time(zip_path), size, str(m["version"])]
 	var stamp_file := dir.path_join(".zenith-unpacked")
 	if FileAccess.file_exists(stamp_file) and FileAccess.get_file_as_string(stamp_file) == stamp:
 		return ""
@@ -279,7 +296,7 @@ static func _files_under(dir: String, scripts: PackedStringArray, shaders: Packe
 ## ok (bool), problem (why it can't load, "" when it can)}.
 static func read(dir: String, source := "") -> Dictionary:
 	var m := {"id": dir.get_file(), "name": dir.get_file(), "version": "", "api": 0, "entry": "",
-		"description": "", "author": "", "dir": dir, "source": source, "ok": false, "problem": ""}
+		"native_entry": "", "description": "", "author": "", "dir": dir, "source": source, "ok": false, "problem": ""}
 	var text := FileAccess.get_file_as_string(dir.path_join(MANIFEST))
 	_fill(m, text)
 	m["ok"] = m["problem"] == ""
@@ -294,7 +311,7 @@ static func _fill(m: Dictionary, text: String) -> void:
 		m["problem"] = "its addon.json isn't valid JSON"
 		return
 	var j: Dictionary = parsed
-	for key in ["id", "name", "version", "entry", "description", "author"]:
+	for key in ["id", "name", "version", "entry", "native_entry", "description", "author"]:
 		if j.has(key) and j[key] != null:
 			m[key] = str(j[key])
 	m["api"] = float(j.get("api", 0)) if (j.get("api") is float or j.get("api") is int) else 0.0
@@ -317,6 +334,11 @@ static func problem_of(m: Dictionary) -> String:
 	var deps := dependencies_problem(m)
 	if deps != "":
 		return deps
+	var native_entry := str(m.get("native_entry", ""))
+	if native_entry != "":
+		if not is_allowed_native_entry(native_entry):
+			return "its native entry \"%s\" is not an allowed native add-on class" % native_entry
+		return ""
 	var entry := str(m["entry"])
 	if entry == "" or not entry.ends_with(".gd"):
 		return "its addon.json has no entry script (a .gd file)"

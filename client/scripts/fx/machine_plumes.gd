@@ -25,6 +25,8 @@ const ProtoDB := preload("res://scripts/world/protos.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const PLUME_SHADER := preload("res://shaders/machine_plumes.gdshader")
 
@@ -202,6 +204,14 @@ static func _forced() -> int:
 	return -1
 
 
+## `--plumes-sort=native|old` (default native).
+static func _sort_mode_of(v: String) -> int:
+	match v.to_lower():
+		"old", "off":
+			return SORT_OLD
+	return SORT_NATIVE
+
+
 ## Sets `enabled` from the switch, the setting and an add-on's plume style; true when it changed.
 static func refresh_enabled() -> bool:
 	if not _setting_read:
@@ -238,7 +248,18 @@ class EmitterState:
 	var rate := 3.0
 	var ember := 0.4
 	var tint := Color(0.2, 0.2, 0.2, 0.8)
-	var activity := 0.15
+	var _nat: Object = null
+	var _nat_id := -1
+	var _activity := 0.15
+	var activity: float:
+		get:
+			if _nat != null and _nat_id >= 0:
+				return float(_nat.call("emitter_activity", _nat_id))
+			return _activity
+		set(v):
+			_activity = v
+			if _nat != null and _nat_id >= 0:
+				_nat.call("emitter_set_activity", _nat_id, v)
 	var working := true
 	var idle_target := 0.0
 	var due := 0.0
@@ -264,11 +285,46 @@ var _slot_expire := PackedFloat32Array()
 var _sort_timer := 0.0
 var _sort_dirty := false
 var _has_sorted := false
+## Depth sort and upload (--plumes-sort): SORT_NATIVE = PlumeSortNative over the packed slot buffer, one
+## buffer upload; SORT_OLD = every slot, per-instance setters.
+const SORT_OLD := 0
+const SORT_NATIVE := 2
+const SLOT_STRIDE := 20  # MultiMesh buffer floats a slot: 12 transform, 4 colour, 4 custom
+const SORT_GAP_DIRTY := 0.04  # s between re-sorts when only a puff was emitted
+const SORT_GAP_IDLE := 0.25  # s between re-sorts with a still camera and nothing emitted
+static var sort_mode: int = _sort_mode_of(Switches.value("--plumes-sort", ""))
+var _slot_buf := PackedFloat32Array()  # the slots as the MultiMesh's buffer lays them out (not in SORT_OLD)
+var _live := PackedInt32Array()  # slots written and possibly still alive (not in SORT_OLD)
+var _native_sort: Object = null
+var _last_out := PackedFloat32Array()  # the buffer the last sort uploaded (for tests)
 var _last_cam_pos := Vector3(1e9, 1e9, 1e9)
 var _last_cam_fwd := Vector3.FORWARD
 var _emitters := {}  # String key -> EmitterState
+var _dust_emitters: Array[EmitterState] = []
 var _scan_timer := SCAN_INTERVAL  # first step scans immediately
 var _scan_gen := 0
+## --plumes-scan (default new): the slow scan (range over 120 tiles, or every machine) walks short per-chunk lists
+## of the smoke-capable buildings (kept up from the world's entities_changed) in slices of SCAN_BUDGET_USEC a
+## frame, then top-N picks and upserts in slices too, instead of every entity of every chunk in one frame.
+static var scan_new := Switches.value("--plumes-scan", "new") != "old"
+const SCAN_BUDGET_USEC := 800
+var _idx := {}  # Vector2i chunk -> Array of packed chunk data
+var _idx_protos: Object = null
+var _idx_wired: Object = null
+var _sc_active := false
+var _sc_phase := 0  # 0 gathering chunks, 1 upserting
+var _sc_chunks: Array = []
+var _sc_i := 0
+var _sc_focus := Vector2.ZERO
+var _sc_cands: Array = []
+var _sc_cand_map := {}  # unit -> [r, proto, prof, w_on]
+var _sc_seen := {}
+var _sc_unlimited := false
+var _sc_r_sq := 0.0
+var _sc_max_b := 0
+var _sc_working_dict: Dictionary = {}
+var _sc_arm_working: Dictionary = {}
+var _sc_protos: ProtoDB = null
 var _style_rev := -1
 var _base_rev := 0
 var _settings_listening := false
@@ -313,11 +369,24 @@ var _cfg_pol_floor := 0.0
 var _cfg_pol_boost := 0.0
 
 
+func _ensure_native() -> Object:
+	if _native_sort == null and NativeLibrary.ensure() and ClassDB.class_exists(&"PlumeSortNative"):
+		_native_sort = ClassDB.instantiate(&"PlumeSortNative")
+	return _native_sort
+
+
 func _ready() -> void:
+	_ensure_native()
 	_ensure_mesh()
 	if not _settings_listening:
 		_settings_listening = true
 		Settings.listen(_on_setting)
+
+
+func _exit_tree() -> void:
+	if _settings_listening:
+		_settings_listening = false
+		Settings.unlisten(_on_setting)
 
 
 func _on_setting(section: String, key: String) -> void:
@@ -372,10 +441,16 @@ func _zero_slots(from_idx: int, to_idx: int) -> void:
 		_slot_col[i] = dead_col
 		_slot_cus[i] = dead_custom
 		_slot_expire[i] = -1.0
-		if _mm != null:
+		if _mm != null and sort_mode == SORT_OLD:
 			_mm.set_instance_transform(i, dead_xform)
 			_mm.set_instance_color(i, dead_col)
 			_mm.set_instance_custom_data(i, dead_custom)
+	if sort_mode != SORT_OLD:
+		if _slot_buf.size() != _cap * SLOT_STRIDE:
+			_slot_buf.resize(_cap * SLOT_STRIDE)  # new floats are 0: zero basis, colour alpha 0 = dead
+		if from_idx == 0 and to_idx == _cap:
+			_slot_buf.fill(0.0)
+			_live.clear()
 
 
 func _grow_capacity() -> void:
@@ -390,12 +465,43 @@ func _grow_capacity() -> void:
 	_slot_expire.resize(_cap)
 	_mm.instance_count = _cap
 	_mm.visible_instance_count = _cap
-	for i in old_cap:
-		_mm.set_instance_transform(i, _slot_xf[i])
-		_mm.set_instance_color(i, _slot_col[i])
-		_mm.set_instance_custom_data(i, _slot_cus[i])
+	if sort_mode == SORT_OLD:
+		for i in old_cap:
+			_mm.set_instance_transform(i, _slot_xf[i])
+			_mm.set_instance_color(i, _slot_col[i])
+			_mm.set_instance_custom_data(i, _slot_cus[i])
+	# else the next sort uploads the whole buffer once
 	_zero_slots(old_cap, _cap)
 	_sort_dirty = true
+
+
+func _write_slot_raw(puffs: PackedFloat32Array, o: int) -> void:
+	var idx := _write_cursor
+	_write_cursor = (_write_cursor + 1) % _cap
+	_puffs_emitted += 1
+	var bx_vec := Vector3(puffs[o], puffs[o + 4], puffs[o + 8])
+	var vel := Vector3(puffs[o + 1], puffs[o + 5], puffs[o + 9])
+	var bz_vec := Vector3(puffs[o + 2], puffs[o + 6], puffs[o + 10])
+	var birth := Vector3(puffs[o + 3], puffs[o + 7], puffs[o + 11])
+	var xf := Transform3D(bx_vec, vel, bz_vec, birth)
+	var col := Color(puffs[o + 12], puffs[o + 13], puffs[o + 14], puffs[o + 15])
+	var cus := Color(puffs[o + 16], puffs[o + 17], puffs[o + 18], puffs[o + 19])
+	var life := puffs[o + 20]
+	_slot_xf[idx] = xf
+	_slot_col[idx] = col
+	_slot_cus[idx] = cus
+	_slot_expire[idx] = _sim_time + life * 2.65
+	_sort_dirty = true
+	if sort_mode != SORT_OLD:
+		var dst := idx * SLOT_STRIDE
+		for k in SLOT_STRIDE:
+			_slot_buf[dst + k] = puffs[o + k]
+		_live.append(idx)
+		return
+	if _mm != null and not _has_sorted:
+		_mm.set_instance_transform(idx, xf)
+		_mm.set_instance_color(idx, col)
+		_mm.set_instance_custom_data(idx, cus)
 
 
 func _write_slot(xf: Transform3D, col: Color, cus: Color, life: float) -> void:
@@ -407,6 +513,31 @@ func _write_slot(xf: Transform3D, col: Color, cus: Color, life: float) -> void:
 	_slot_cus[idx] = cus
 	_slot_expire[idx] = _sim_time + life * 2.65
 	_sort_dirty = true
+	if sort_mode != SORT_OLD:
+		var o := idx * SLOT_STRIDE
+		var b := xf.basis
+		_slot_buf[o] = b.x.x
+		_slot_buf[o + 1] = b.y.x
+		_slot_buf[o + 2] = b.z.x
+		_slot_buf[o + 3] = xf.origin.x
+		_slot_buf[o + 4] = b.x.y
+		_slot_buf[o + 5] = b.y.y
+		_slot_buf[o + 6] = b.z.y
+		_slot_buf[o + 7] = xf.origin.y
+		_slot_buf[o + 8] = b.x.z
+		_slot_buf[o + 9] = b.y.z
+		_slot_buf[o + 10] = b.z.z
+		_slot_buf[o + 11] = xf.origin.z
+		_slot_buf[o + 12] = col.r
+		_slot_buf[o + 13] = col.g
+		_slot_buf[o + 14] = col.b
+		_slot_buf[o + 15] = col.a
+		_slot_buf[o + 16] = cus.r
+		_slot_buf[o + 17] = cus.g
+		_slot_buf[o + 18] = cus.b
+		_slot_buf[o + 19] = cus.a
+		_live.append(idx)
+		return
 	if _mm != null and not _has_sorted:
 		_mm.set_instance_transform(idx, xf)
 		_mm.set_instance_color(idx, col)
@@ -414,17 +545,23 @@ func _write_slot(xf: Transform3D, col: Color, cus: Color, life: float) -> void:
 
 
 func clear() -> void:
+	if _native_sort != null:
+		_native_sort.call("emitter_clear")
 	_emitters.clear()
+	_dust_emitters.clear()
 	_tops.clear()
 	_proto_cache.clear()
+	_idx.clear()
+	_sc_active = false
 	_turbine_mesh = null
 	_scan_timer = SCAN_INTERVAL
 	_write_cursor = 0
 	_sort_dirty = false
 	_has_sorted = false
+	_live.clear()
 	if _mm != null:
 		_zero_slots(0, _cap)
-		_mm.visible_instance_count = _cap
+		_mm.visible_instance_count = 0 if sort_mode != SORT_OLD else _cap
 
 
 func status_counts() -> Dictionary:
@@ -472,6 +609,8 @@ func _sync_style_if_needed() -> bool:
 		return false
 	_style_rev = want_rev
 	_proto_cache.clear()
+	_idx.clear()
+	_sc_active = false
 	_proto_cache_rev = want_rev
 
 	if PlumeStyle.active and not in_space:
@@ -599,53 +738,94 @@ func step(world: Object, focus: Vector2, delta: float) -> void:
 	_step_ambient_smog(world, focus, delta)
 
 	_scan_timer += delta
-	if style_changed or _scan_timer >= SCAN_INTERVAL:
+	var tp_sc := Time.get_ticks_usec() if Probing.on else 0
+	if scan_new:
+		_scan_pump(world, focus, style_changed)
+	elif style_changed or _scan_timer >= SCAN_INTERVAL:
 		_scan_timer = 0.0
 		_scan(world, focus)
+	if tp_sc > 0:
+		Probing.add("pl_scan", tp_sc)
 
 	if not _emitters.is_empty():
-		var cap_need := 0
-		var to_erase: Array[String] = []
-		for key in _emitters:
-			var e: EmitterState = _emitters[key]
-			var target := 1.0 if e.working else e.idle_target
-			if e.activity < target:
-				e.activity = minf(target, e.activity + delta / maxf(e.ramp_up, 0.05))
-			elif e.activity > target:
-				e.activity = maxf(target, e.activity - delta / maxf(e.wind_down, 0.05))
+		var tp_em := Time.get_ticks_usec() if Probing.on else 0
+		var nat := _ensure_native()
+		if nat != null:
+			var plunge_handles := PackedInt64Array()
+			var plunge_vals := PackedFloat32Array()
+			if not _dust_emitters.is_empty() and _animator != null and _animator.has_method("drill_plunge_factor"):
+				for de: EmitterState in _dust_emitters:
+					if de._nat_id >= 0:
+						plunge_handles.append(de._nat_id)
+						plunge_vals.append(float(_animator.drill_plunge_factor(de.unit, de.proto_name)))
+			var emitted_n := int(nat.call("step_emitters", delta, _sim_time, _cfg_enabled,
+				_cfg_opacity_scale, _cfg_rate_scale, _cfg_drill_dust_scale, plunge_handles, plunge_vals))
+			var erased: PackedStringArray = nat.call("get_erased_keys")
+			for ek in erased:
+				var de_old: Variant = _emitters.get(ek)
+				if de_old != null and (de_old as EmitterState).kind == "dust":
+					_dust_emitters.erase(de_old)
+				_emitters.erase(ek)
+			var cap_need := int(nat.call("get_cap_need"))
+			if cap_need > int(_cap * 0.85) and _cap < MAX_CAP:
+				_grow_capacity()
+			if emitted_n > 0:
+				var puffs: PackedFloat32Array = nat.call("get_emitted_puffs")
+				var hills_on := GroundHeight.is_on()
+				for pi in emitted_n:
+					var po := pi * 21
+					if hills_on and puffs[po + 17] >= 0.85:
+						puffs[po + 7] = GroundHeight.at(puffs[po + 3], puffs[po + 11]) + 0.08
+					_write_slot_raw(puffs, po)
+		else:
+			var cap_need := 0
+			var to_erase: Array[String] = []
+			for key in _emitters:
+				var e: EmitterState = _emitters[key]
+				var target := 1.0 if e.working else e.idle_target
+				if e.activity < target:
+					e.activity = minf(target, e.activity + delta / maxf(e.ramp_up, 0.05))
+				elif e.activity > target:
+					e.activity = maxf(target, e.activity - delta / maxf(e.wind_down, 0.05))
 
-			if not e.working and e.activity <= 0.002:
-				to_erase.append(str(key))
-				continue
+				if not e.working and e.activity <= 0.002:
+					to_erase.append(str(key))
+					continue
 
-			if e.kind == "dust" and (not _cfg_enabled or _cfg_drill_dust_scale <= 0.01):
-				to_erase.append(str(key))
-				continue
-			if e.kind == "smoke" and (not _cfg_enabled or _cfg_opacity_scale <= 0.01):
-				continue
+				if e.kind == "dust" and (not _cfg_enabled or _cfg_drill_dust_scale <= 0.01):
+					to_erase.append(str(key))
+					continue
+				if e.kind == "smoke" and (not _cfg_enabled or _cfg_opacity_scale <= 0.01):
+					continue
 
-			var rate_mult := _cfg_drill_dust_scale if e.kind == "dust" else _cfg_rate_scale
-			var plunge := 1.0
-			if e.kind == "dust" and _animator != null and _animator.has_method("drill_plunge_factor"):
-				plunge = float(_animator.drill_plunge_factor(e.unit, e.proto_name))
-			var act_rate := ((0.30 + 0.70 * e.activity) if e.kind == "smoke" else e.activity) * plunge
-			var eff_rate := e.rate * rate_mult * act_rate
-			if eff_rate <= 0.01:
-				continue
+				var rate_mult := _cfg_drill_dust_scale if e.kind == "dust" else _cfg_rate_scale
+				var plunge := 1.0
+				if e.kind == "dust" and _animator != null and _animator.has_method("drill_plunge_factor"):
+					plunge = float(_animator.drill_plunge_factor(e.unit, e.proto_name))
+				var act_rate := ((0.30 + 0.70 * e.activity) if e.kind == "smoke" else e.activity) * plunge
+				var eff_rate := e.rate * rate_mult * act_rate
+				if eff_rate <= 0.01:
+					continue
 
-			cap_need += int(ceil(eff_rate * e.life))
-			e.due -= delta * eff_rate
-			while e.due <= 0.0:
-				e.due += randf_range(0.82, 1.18)
-				_emit_puff(e)
+				cap_need += int(ceil(eff_rate * e.life))
+				e.due -= delta * eff_rate
+				while e.due <= 0.0:
+					e.due += randf_range(0.82, 1.18)
+					_emit_puff(e)
 
-		for k in to_erase:
-			_emitters.erase(k)
+			for k in to_erase:
+				_emitters.erase(k)
 
-		if cap_need > int(_cap * 0.85) and _cap < MAX_CAP:
-			_grow_capacity()
+			if cap_need > int(_cap * 0.85) and _cap < MAX_CAP:
+				_grow_capacity()
 
+		if tp_em > 0:
+			Probing.add("pl_emit", tp_em)
+
+	var tp_so := Time.get_ticks_usec() if Probing.on else 0
 	_depth_sort_puffs(delta)
+	if tp_so > 0:
+		Probing.add("pl_sort", tp_so)
 
 
 func _depth_sort_puffs(delta: float) -> void:
@@ -660,13 +840,68 @@ func _depth_sort_puffs(delta: float) -> void:
 	_sort_timer += maxf(delta, 0.0)
 	var moved := cam_pos.distance_squared_to(_last_cam_pos) > 0.25
 	var turned := cam_fwd.dot(_last_cam_fwd) < 0.9995
-	if not _sort_dirty and not moved and not turned and _sort_timer < 0.03:
-		return
+	if sort_mode == SORT_OLD:
+		if not _sort_dirty and not moved and not turned and _sort_timer < 0.03:
+			return
+	elif not moved and not turned:
+		# Still camera: puffs only drift, so a re-sort for an emission waits a little, an idle one longer.
+		if _sort_timer < (SORT_GAP_DIRTY if _sort_dirty else SORT_GAP_IDLE):
+			return
+		if not _sort_dirty and _live.is_empty() and _has_sorted:
+			_sort_timer = 0.0
+			return
 	_sort_timer = 0.0
 	_sort_dirty = false
 	_last_cam_pos = cam_pos
 	_last_cam_fwd = cam_fwd
-	_depth_sort_with_camera(cam_pos, cam_fwd)
+	if sort_mode == SORT_OLD:
+		_depth_sort_with_camera(cam_pos, cam_fwd)
+	else:
+		_depth_sort_fast(cam_pos, cam_fwd)
+
+
+## The sort inputs the GDScript and native paths share (see PlumeSortNative.sort).
+func _sort_params(cam_pos: Vector3, cam_fwd: Vector3) -> PackedFloat64Array:
+	var wvec := _active_wind()
+	var wxz := wvec.normalized() if wvec.length_squared() > 1e-6 else Vector2(0.92, 0.39)
+	var ps := PackedFloat64Array()
+	ps.resize(14)
+	ps[0] = cam_pos.x
+	ps[1] = cam_pos.y
+	ps[2] = cam_pos.z
+	ps[3] = cam_fwd.x
+	ps[4] = cam_fwd.y
+	ps[5] = cam_fwd.z
+	ps[6] = wxz.x
+	ps[7] = wxz.y
+	ps[8] = maxf(_cfg_height_scale, 0.25)
+	ps[9] = maxf(_cfg_rise_speed, 0.30)
+	ps[10] = maxf(_cfg_wind_bend, 0.0)
+	ps[11] = 1.45 if _cfg_pol_boost > 0.01 else 1.0
+	ps[12] = _sim_time
+	ps[13] = _cfg_wind_bend
+	return ps
+
+
+## Sorts the live puffs and uploads the MultiMesh buffer once (PlumeSortNative).
+func _depth_sort_fast(cam_pos: Vector3, cam_fwd: Vector3) -> PackedInt32Array:
+	_has_sorted = true
+	var ps := _sort_params(cam_pos, cam_fwd)
+	if _native_sort == null and NativeLibrary.ensure() and ClassDB.class_exists(&"PlumeSortNative"):
+		_native_sort = ClassDB.instantiate(&"PlumeSortNative")
+	if _native_sort == null:
+		return PackedInt32Array()
+	var n := int(_native_sort.call("sort", _slot_buf, _live, ps, _cap))
+	_live = _native_sort.call("get_live")
+	var sorted_idx: PackedInt32Array = _native_sort.call("get_sorted")
+	var out: PackedFloat32Array = _native_sort.call("get_out")
+	_last_out = out
+	if n == 0:
+		_mm.visible_instance_count = 0
+		return PackedInt32Array()
+	RenderingServer.multimesh_set_buffer(_mm.get_rid(), out)
+	_mm.visible_instance_count = n
+	return sorted_idx
 
 
 func _puff_world_pos(xf: Transform3D, cus: Color, wxz: Vector2, h_s: float, spd_s: float, wind_b: float) -> Vector3:
@@ -873,40 +1108,268 @@ func _scan(world: Object, focus: Vector2) -> void:
 				candidates.append([prio, d_sq, u, r, proto, prof, w_on])
 
 	if max_b > 0 and candidates.size() > max_b:
-		candidates.sort_custom(func(a: Array, b: Array) -> bool:
-			if int(a[0]) != int(b[0]):
-				return int(a[0]) > int(b[0])
-			return float(a[1]) < float(b[1])
-		)
-		candidates.resize(max_b)
+		var nat := _ensure_native()
+		if nat != null:
+			var prios := PackedInt32Array()
+			var d_sqs := PackedFloat32Array()
+			prios.resize(candidates.size())
+			d_sqs.resize(candidates.size())
+			for i in candidates.size():
+				var c: Array = candidates[i]
+				prios[i] = int(c[0])
+				d_sqs[i] = float(c[1])
+			var picked_idx: PackedInt32Array = nat.call("scan_select_arrays", prios, d_sqs, max_b)
+			var picked: Array = []
+			picked.resize(picked_idx.size())
+			for k in picked_idx.size():
+				picked[k] = candidates[picked_idx[k]]
+			candidates = picked
+		else:
+			candidates.sort_custom(func(a: Array, b: Array) -> bool:
+				if int(a[0]) != int(b[0]):
+					return int(a[0]) > int(b[0])
+				return float(a[1]) < float(b[1])
+			)
+			candidates.resize(max_b)
 
 	var seen_entities := {}
 	for c: Array in candidates:
-		var u: int = int(c[2])
-		var r: Variant = c[3]
-		var proto: ProtoDB.EntityProto = c[4]
-		var prof: Dictionary = c[5]
-		var w_on: bool = bool(c[6])
-		var sp: Dictionary = prof["smoke"]
-		var dp: Dictionary = prof["dust"]
-
-		if not sp.is_empty():
-			var sk := "s:%d" % u
-			if bool(sp.get("arm", false)) and not w_on:
-				pass  # idle burner inserters do not smolder
-			else:
-				seen_entities[sk] = true
-				_upsert_smoke_emitter(sk, u, r, proto, sp, w_on)
-
-		if not dp.is_empty() and w_on and _cfg_drill_dust_scale > 0.01:
-			var dk := "d:%d" % u
-			seen_entities[dk] = true
-			_upsert_dust_emitter(dk, u, r, proto, dp, world)
+		_upsert_candidate(c, world, seen_entities)
 
 	_mark_unseen_off(seen_entities)
 
 
+func _upsert_candidate(c: Array, world: Object, seen_entities: Dictionary) -> void:
+	var u: int = int(c[2])
+	var r: Variant = c[3]
+	var proto: ProtoDB.EntityProto = c[4]
+	var prof: Dictionary = c[5]
+	var w_on: bool = bool(c[6])
+	var sp: Dictionary = prof["smoke"]
+	var dp: Dictionary = prof["dust"]
+
+	if not sp.is_empty():
+		var sk := "s:%d" % u
+		if bool(sp.get("arm", false)) and not w_on:
+			pass  # idle burner inserters do not smolder
+		else:
+			seen_entities[sk] = true
+			_upsert_smoke_emitter(sk, u, r, proto, sp, w_on)
+
+	if not dp.is_empty() and w_on and _cfg_drill_dust_scale > 0.01:
+		var dk := "d:%d" % u
+		seen_entities[dk] = true
+		_upsert_dust_emitter(dk, u, r, proto, dp, world)
+
+
+## The chunk's smoke-capable records, read once and kept until the world says the chunk's entities changed.
+func _chunk_index(protos: ProtoDB, coord: Vector2i, cv: Variant) -> Array:
+	var got: Variant = _idx.get(coord)
+	if got != null:
+		return got
+	var units := PackedInt32Array()
+	var pos_xy := PackedFloat32Array()
+	var prios := PackedInt32Array()
+	var is_arm := PackedByteArray()
+	var recs: Array = []
+	for rec_v in (cv.entities as Dictionary).values():
+		var r: Variant = rec_v
+		var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+		if proto == null:
+			continue
+		var prof := _proto_profile(proto)
+		var sp: Dictionary = prof["smoke"]
+		var dp: Dictionary = prof["dust"]
+		if sp.is_empty() and dp.is_empty():
+			continue
+		units.append(int(r.unit))
+		pos_xy.append(float(r.pos.x))
+		pos_xy.append(float(r.pos.y))
+		prios.append(maxi(int(sp.get("prio", 0)), int(dp.get("prio", 0))))
+		is_arm.append(1 if bool(sp.get("arm", false)) else 0)
+		recs.append(r)
+	var out: Array = [units, pos_xy, prios, is_arm, recs]
+	_idx[coord] = out
+	return out
+
+
+func _idx_chunk_changed(chunk: Vector2i) -> void:
+	_idx.erase(chunk)
+
+
+func _idx_follow(world: Object, protos: ProtoDB) -> void:
+	if world != _idx_wired:
+		if is_instance_valid(_idx_wired) and _idx_wired.is_connected("entities_changed", _idx_chunk_changed):
+			_idx_wired.disconnect("entities_changed", _idx_chunk_changed)
+		_idx_wired = world
+		_idx.clear()
+		if world.has_signal("entities_changed") and not world.is_connected("entities_changed", _idx_chunk_changed):
+			world.connect("entities_changed", _idx_chunk_changed)
+	if protos != _idx_protos:
+		_idx_protos = protos
+		_idx.clear()
+
+
+## --plumes-scan=new: starts a scan when due and works on it a slice a frame.
+func _scan_pump(world: Object, focus: Vector2, restart: bool) -> void:
+	if restart:
+		_sc_active = false
+	if not _sc_active and (restart or _scan_timer >= SCAN_INTERVAL):
+		_scan_timer = 0.0
+		_scan_begin(world, focus)
+	if _sc_active:
+		_scan_work(world)
+
+
+func _scan_begin(world: Object, focus: Vector2) -> void:
+	var protos: ProtoDB = world.protos
+	var scan_range := _cfg_range
+	var unlimited_range := scan_range >= 320.0
+	var fast: bool = _cfg_only_working and not unlimited_range and scan_range <= 120.0 and (world.working as Dictionary).size() <= 256
+	if protos == null or not _cfg_enabled or fast:
+		_scan(world, focus)  # off, or the fast path (working machines only): already short
+		return
+	_idx_follow(world, protos)
+	_scan_gen += 1
+	_sc_protos = protos
+	_sc_focus = focus
+	_sc_unlimited = unlimited_range
+	_sc_r_sq = scan_range * scan_range
+	_sc_max_b = 5000 if _cfg_max_buildings >= 200 else _cfg_max_buildings
+	_sc_working_dict = world.working
+	var animator: Variant = world.get("animator")
+	_sc_arm_working = animator.arm_working if animator != null and animator.get("arm_working") is Dictionary else {}
+	_sc_chunks = []
+	var chunks: Dictionary = world.chunks
+	if unlimited_range:
+		_sc_chunks = chunks.keys()
+	else:
+		var lo := _chunk_of(focus - Vector2(scan_range, scan_range))
+		var hi := _chunk_of(focus + Vector2(scan_range, scan_range))
+		for cy in range(lo.y, hi.y + 1):
+			for cx in range(lo.x, hi.x + 1):
+				var c := Vector2i(cx, cy)
+				if chunks.has(c):
+					_sc_chunks.append(c)
+	_sc_i = 0
+	_sc_cands = []
+	_sc_seen = {}
+	_sc_phase = 0
+	_sc_active = true
+	var nat := _ensure_native()
+	if nat != null:
+		nat.call("scan_begin", focus.x, focus.y, _sc_r_sq, unlimited_range, _cfg_only_working, _sc_max_b)
+
+
+func _scan_work(world: Object) -> void:
+	var t0 := Time.get_ticks_usec()
+	var nat := _ensure_native()
+	if _sc_phase == 0:
+		var chunks: Dictionary = world.chunks
+		var entities: Dictionary = world.entities
+		var n := _sc_chunks.size()
+		while _sc_i < n:
+			var coord: Vector2i = _sc_chunks[_sc_i]
+			_sc_i += 1
+			var cv: Variant = chunks.get(coord)
+			if cv == null:
+				continue
+			var idx_entry := _chunk_index(_sc_protos, coord, cv)
+			var units: PackedInt32Array = idx_entry[0]
+			var pos_xy: PackedFloat32Array = idx_entry[1]
+			var prios: PackedInt32Array = idx_entry[2]
+			var is_arm: PackedByteArray = idx_entry[3]
+			var recs: Array = idx_entry[4]
+			var m := units.size()
+			if m == 0:
+				continue
+			if nat != null:
+				var wflags := PackedByteArray()
+				wflags.resize(m)
+				for j in m:
+					var u := units[j]
+					if entities.get(u) != recs[j]:
+						wflags[j] = 0
+					elif is_arm[j] != 0:
+						wflags[j] = 1 if _sc_arm_working.has(u) else 2
+					else:
+						wflags[j] = 1 if int(_sc_working_dict.get(u, 0)) == 1 else 2
+				nat.call("scan_push_chunk", units, pos_xy, prios, wflags)
+			else:
+				for j in m:
+					var u := units[j]
+					var r: Variant = recs[j]
+					if entities.get(u) != r:
+						continue
+					var d_sq: float = r.pos.distance_squared_to(_sc_focus)
+					if not _sc_unlimited and d_sq > _sc_r_sq:
+						continue
+					var w_on: bool = _sc_arm_working.has(u) if is_arm[j] != 0 else (int(_sc_working_dict.get(u, 0)) == 1)
+					if _cfg_only_working and not w_on:
+						continue
+					var proto: ProtoDB.EntityProto = _sc_protos.entity(r.proto_id)
+					_sc_cands.append([prios[j], d_sq, u, r, proto, _proto_profile(proto), w_on])
+			if Time.get_ticks_usec() - t0 > SCAN_BUDGET_USEC:
+				return
+		if nat != null:
+			var picked_units: PackedInt32Array = nat.call("scan_select")
+			_sc_cands = []
+			for u in picked_units:
+				_sc_cands.append(u)
+		else:
+			_scan_select()
+		_sc_i = 0
+		_sc_phase = 1
+	var cands := _sc_cands
+	if nat != null:
+		var entities: Dictionary = world.entities
+		while _sc_i < cands.size():
+			var u := int(cands[_sc_i])
+			_sc_i += 1
+			var r: Variant = entities.get(u)
+			if r != null:
+				var proto: ProtoDB.EntityProto = _sc_protos.entity(r.proto_id)
+				if proto != null:
+					var prof := _proto_profile(proto)
+					var sp: Dictionary = prof["smoke"]
+					var w_on: bool = _sc_arm_working.has(u) if bool(sp.get("arm", false)) else (int(_sc_working_dict.get(u, 0)) == 1)
+					_upsert_candidate([0, 0.0, u, r, proto, prof, w_on], world, _sc_seen)
+			if Time.get_ticks_usec() - t0 > SCAN_BUDGET_USEC:
+				return
+	else:
+		while _sc_i < cands.size():
+			_upsert_candidate(cands[_sc_i], world, _sc_seen)
+			_sc_i += 1
+			if Time.get_ticks_usec() - t0 > SCAN_BUDGET_USEC:
+				return
+	_mark_unseen_off(_sc_seen)
+	_sc_cands = []
+	_sc_seen = {}
+	_sc_active = false
+
+
+## The best _sc_max_b candidates (priority first, then nearest), by one native int sort of packed keys
+## (distance in 1/16 square tiles) instead of a lambda compare per pair.
+func _scan_select() -> void:
+	var cands := _sc_cands
+	if _sc_max_b <= 0 or cands.size() <= _sc_max_b:
+		return
+	var keys := PackedInt64Array()
+	keys.resize(cands.size())
+	for i in cands.size():
+		var c: Array = cands[i]
+		var q := mini(int(float(c[1]) * 16.0), 0x7FFFFFFF)
+		keys[i] = ((63 - clampi(int(c[0]), 0, 63)) << 52) | (q << 20) | i
+	keys.sort()
+	var picked: Array = []
+	picked.resize(_sc_max_b)
+	for k in _sc_max_b:
+		picked[k] = cands[int(keys[k] & 0xFFFFF)]
+	_sc_cands = picked
+
+
 func _mark_unseen_off(active_keys: Dictionary) -> void:
+	var nat := _ensure_native()
 	for k in _emitters.keys():
 		if active_keys.has(k):
 			continue
@@ -914,12 +1377,19 @@ func _mark_unseen_off(active_keys: Dictionary) -> void:
 		e.working = false
 		e.idle_target = 0.0
 		if e.kind == "dust":
+			if e._nat_id >= 0 and nat != null:
+				nat.call("emitter_remove", e._nat_id)
+				e._nat_id = -1
+			_dust_emitters.erase(e)
 			# Drill dust stops emitting immediately when drill stops or leaves active list.
 			_emitters.erase(k)
+		elif e._nat_id >= 0 and nat != null:
+			nat.call("emitter_set_off", e._nat_id, 0.0)
 
 
 func _upsert_smoke_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.EntityProto, sp: Dictionary, working: bool) -> void:
 	var e: EmitterState = _emitters.get(key)
+	var nat := _ensure_native()
 	if e == null:
 		e = EmitterState.new()
 		e.key = key
@@ -927,7 +1397,8 @@ func _upsert_smoke_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.En
 		e.proto_name = proto.name
 		e.kind = "smoke"
 		e.due = randf() * 0.5
-		e.activity = 0.15 if working else 0.20
+		e._activity = 0.15 if working else 0.20
+		e._nat = nat
 		_emitters[key] = e
 
 	e.style_kind = float(sp.get("style", STYLE_DARK_COAL))
@@ -962,15 +1433,25 @@ func _upsert_smoke_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.En
 			raw_offsets = [Vector2(tip.x, tip.z)]
 
 	var vents: Array[Vector3] = []
+	var vents_pv3 := PackedVector3Array()
 	for off_v in raw_offsets:
 		var off: Vector2 = off_v as Vector2
-		vents.append(base_xf * Vector3(off.x, local_y, off.y))
+		var wp := base_xf * Vector3(off.x, local_y, off.y)
+		vents.append(wp)
+		vents_pv3.append(wp)
 	e.vents = vents
+	if nat != null:
+		e._nat = nat
+		e._nat_id = int(nat.call("emitter_upsert", e._nat_id, key, unit, 0,
+			e.style_kind, e.spread, e.r0, e.r1, e.life, e.vy, e.radial_kick,
+			e.wind_scale, e.rise_accel, e.swirl_amp, e.rate, e.ember, e.tint,
+			e.working, e.idle_target, e.ramp_up, e.wind_down, vents_pv3))
 
 
 func _upsert_dust_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.EntityProto, dp: Dictionary, world: Object) -> void:
 	var e: EmitterState = _emitters.get(key)
 	var is_new := e == null
+	var nat := _ensure_native()
 	if is_new:
 		e = EmitterState.new()
 		e.key = key
@@ -979,9 +1460,11 @@ func _upsert_dust_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.Ent
 		e.kind = "dust"
 		e.style_kind = STYLE_DRILL_DUST
 		e.due = randf() * 0.25
-		e.activity = 0.35
+		e._activity = 0.35
 		e.tint = _ground_dust_color(world, r.pos, float(dp.get("alpha", 0.68)))
+		e._nat = nat
 		_emitters[key] = e
+		_dust_emitters.append(e)
 
 	e.spread = float(dp.get("spread", 0.55))
 	e.r0 = float(dp.get("r0", 0.28))
@@ -1002,8 +1485,16 @@ func _upsert_dust_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.Ent
 
 	var gy := GroundHeight.at(r.pos.x, r.pos.y)
 	var vents: Array[Vector3] = []
-	vents.append(Vector3(r.pos.x, gy + float(dp.get("y", 0.08)), r.pos.y))
+	var wp := Vector3(r.pos.x, gy + float(dp.get("y", 0.08)), r.pos.y)
+	vents.append(wp)
 	e.vents = vents
+	if nat != null:
+		e._nat = nat
+		var vents_pv3 := PackedVector3Array([wp])
+		e._nat_id = int(nat.call("emitter_upsert", e._nat_id, key, unit, 1,
+			e.style_kind, e.spread, e.r0, e.r1, e.life, e.vy, e.radial_kick,
+			e.wind_scale, e.rise_accel, e.swirl_amp, e.rate, e.ember, e.tint,
+			e.working, e.idle_target, e.ramp_up, e.wind_down, vents_pv3))
 
 
 func _emit_puff(e: EmitterState) -> void:

@@ -12,15 +12,21 @@ extends Node
 signal progress(text: String, fraction: float)
 
 const Paths := preload("res://scripts/menu/paths.gd")
+const Saves := preload("res://scripts/menu/saves.gd")
 const Rcon := preload("res://scripts/menu/rcon.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const MapGen := preload("res://scripts/menu/map_gen.gd")
 const ModChoices := preload("res://scripts/menu/mod_choices.gd")
 const Switches := preload("res://scripts/switches.gd")
+const CoreSplit := preload("res://scripts/menu/core_split.gd")
 
 ## Above the ports the docs use (34197/34198/34200 for run-server.ps1, 34400s for a second game);
 ## Settings → Factorio → First port for servers changes it.
 const PORT_BASE := 34500
+## After a server has ended: how long its folder lock may take to go (stop), and how long a start waits
+## for a lock nobody here holds (it then says another Factorio is using the folder).
+const LOCK_RELEASE_MSEC := 15000
+const LOCK_GRACE_MSEC := 3000
 const PREVIEW_TIMEOUT_MSEC := 120000
 const START_TIMEOUT_MSEC := 180000
 const CREATE_TIMEOUT_MSEC := 300000
@@ -33,6 +39,12 @@ var rcon_port := 0
 ## A free port for the client's own UDP socket.
 var client_port := 0
 var save_path := ""
+## The save name/path Save game and Save-on-exit write to (Q24): for a normal save this is
+## save_path; for an autosave (_autosave*.zip) it is the original save it came from when known,
+## or "" when unknown (Save game then asks for a name instead of overwriting the autosave).
+var save_target_name := ""
+var save_target_path := ""
+var _session_started := 0
 ## The host settings the running server was started with ({} when only this computer can join).
 var hosting := {}
 var error := ""
@@ -41,6 +53,8 @@ var _exe := ""
 var _data := ""
 var _password := ""
 var _stopping := false
+var _bg_task := -1
+var _bg_cancelled := false
 ## A map creation or preview still running (ended with the program).
 var _helper_pid := -1
 ## The small process that ends the server if this program dies without stopping it.
@@ -56,6 +70,13 @@ var server_settings_extra := {}
 ## The last start's mods from the Mods window added to the save's, and those left out with why.
 var added_mods: Array = []
 var left_out_mods: Array = []
+## Factorio on the big cores of a hybrid CPU while the server runs (Settings > Other > Server, --core-split).
+var core_split := CoreSplit.new()
+
+
+func _process(_delta: float) -> void:
+	if Rcon.rcon_safe() and is_running() and not _stopping and rcon != null:
+		rcon.drain_idle()
 
 
 func is_running() -> bool:
@@ -76,7 +97,7 @@ func _data_dir() -> String:
 ## preset name works too). `exchange` is a map exchange string, loaded instead of the settings.
 ## False with `error` on failure.
 func create_map(path: String, settings: Variant, seed_text: String, exchange := "") -> bool:
-	if not _prepare():
+	if not await _prepare():
 		return false
 	if player_mods:
 		write_new_game_mods()
@@ -97,7 +118,16 @@ func create_map(path: String, settings: Variant, seed_text: String, exchange := 
 		if Time.get_ticks_msec() - started_msec > CREATE_TIMEOUT_MSEC:
 			OS.kill(creator)
 			break
+		if not is_inside_tree():
+			OS.kill(creator)
+			_helper_pid = -1
+			return false
 		await get_tree().create_timer(0.2).timeout
+		if not is_inside_tree():
+			if OS.is_process_running(creator):
+				OS.kill(creator)
+			_helper_pid = -1
+			return false
 	var timed_out := Time.get_ticks_msec() - started_msec > CREATE_TIMEOUT_MSEC
 	_helper_pid = -1
 	if not FileAccess.file_exists(path) or FileAccess.get_modified_time(path) < int(started) - 1:
@@ -136,7 +166,7 @@ static func _console_error(text: String) -> String:
 ## Factorio's map preview (--generate-map-preview) for these settings: a PNG of `size` pixels
 ## around the map's centre on `planet`. The image, or null with `error`.
 func generate_preview(settings: Variant, seed_text: String, exchange := "", planet := "nauvis", size := 512) -> Image:
-	if not _prepare():
+	if not await _prepare():
 		return null
 	if player_mods:
 		write_new_game_mods()
@@ -157,7 +187,16 @@ func generate_preview(settings: Variant, seed_text: String, exchange := "", plan
 		if Time.get_ticks_msec() - started_msec > PREVIEW_TIMEOUT_MSEC:
 			OS.kill(maker)
 			break
+		if not is_inside_tree():
+			OS.kill(maker)
+			_helper_pid = -1
+			return null
 		await get_tree().create_timer(0.1).timeout
+		if not is_inside_tree():
+			if OS.is_process_running(maker):
+				OS.kill(maker)
+			_helper_pid = -1
+			return null
 	_helper_pid = -1
 	var image := Image.new()
 	if not FileAccess.file_exists(out) or image.load(out) != OK:
@@ -197,12 +236,17 @@ func _map_args(settings: Variant, seed_text: String, exchange: String, tag: Stri
 func start(path: String, host := {}, exact_mods := false) -> bool:
 	if is_running():
 		await stop(true)
-	if not _prepare():
+	# Windows lets go of Factorio's .lock a moment after the process has ended (a killed one most):
+	# a start right after a stop (Load game from the game) waits for it, not fails on it.
+	if Switches.value("--server-lock-wait", "on") != "off" and not await wait_unlocked(LOCK_GRACE_MSEC):
+		error = "The previous server has stopped but still holds the server folder %s.\nWait a moment and try again, or pick another server data folder in Settings → Factorio." % _data_dir()
+		return false
+	if not await _prepare():
 		return false
 	if not FileAccess.file_exists(path):
 		error = "The save %s doesn't exist." % path
 		return false
-	save_path = path
+	init_save_target(path)
 	added_mods = []
 	left_out_mods = []
 	if player_mods:
@@ -241,6 +285,7 @@ func start(path: String, host := {}, exact_mods := false) -> bool:
 		args.append("--verbose")
 	hosting = host.duplicate()
 	var started := int(Time.get_unix_time_from_system())
+	_session_started = started
 	var started_msec := Time.get_ticks_msec()
 	progress.emit("Starting server…", 0.3)
 	pid = OS.create_process(_exe, args)
@@ -250,9 +295,16 @@ func start(path: String, host := {}, exact_mods := false) -> bool:
 		return false
 	print("menu: server pid %d on %s: UDP %d, game %d, RCON %d" % [pid, path.get_file(), udp_port, game_port, rcon_port])
 	_watch(pid)
+	if core_split.get_parent() == null:
+		add_child(core_split)
+	core_split.apply(pid)  # not waited for: Windows answers while the map loads
 	var loading := false
 	while true:
+		if not is_inside_tree():
+			return false
 		await get_tree().create_timer(0.25).timeout
+		if not is_inside_tree():
+			return false
 		if not is_running():
 			pid = -1
 			error = "The server stopped while starting.\n" + _log_errors(started)
@@ -279,82 +331,270 @@ func start(path: String, host := {}, exact_mods := false) -> bool:
 	return true
 
 
-## Saves now (RCON /server-save). True when the server said it saved.
-func save() -> bool:
-	if not is_running() or not rcon.is_open():
+## True when --autosave-save=old restores overwriting autosaves directly via /server-save and /quit.
+static func autosave_save_old() -> bool:
+	return Switches.value("--autosave-save", "new") == "old"
+
+
+## True when the running save file itself is one of Factorio's reserved autosave files.
+func is_autosave_session() -> bool:
+	return save_path != "" and Saves.is_autosave_name(save_path)
+
+
+## True when Save game must ask for a save name (loaded from an autosave whose origin is unknown).
+func needs_save_name() -> bool:
+	return not autosave_save_old() and is_autosave_session() and save_target_name == ""
+
+
+## The save name Save game writes to ("" when an autosave session still needs a chosen name).
+func active_save_name() -> String:
+	if autosave_save_old() or not is_autosave_session():
+		return save_path.get_file().get_basename()
+	return save_target_name
+
+
+## Sets save_path and resolves the target save for Q24 (original save when known for an autosave).
+func init_save_target(path: String, origin_hint := {}) -> void:
+	save_path = path
+	if not Saves.is_autosave_name(path):
+		save_target_name = path.get_file().get_basename()
+		save_target_path = path
+		return
+	var origin: Dictionary = origin_hint if not origin_hint.is_empty() else Saves.lookup_autosave_origin(path, _data_dir())
+	var origin_name := str(origin.get("name", ""))
+	if origin_name != "" and not Saves.is_autosave_name(origin_name):
+		save_target_name = origin_name
+		save_target_path = _safe_target_path(origin_name, str(origin.get("path", "")))
+	else:
+		save_target_name = ""
+		save_target_path = ""
+
+
+## Adopts a chosen non-autosave name as the session's target (after saving an autosave session).
+func adopt_save_target(target_name: String, target_path := "") -> void:
+	var clean := Saves.clean_name(target_name)
+	if clean == "" or Saves.is_autosave_name(clean):
+		return
+	save_target_name = clean
+	save_target_path = _safe_target_path(clean, target_path)
+
+
+static func _safe_target_path(target_name: String, preferred_path := "") -> String:
+	var saves_root := Paths.saves_dir().replace("\\", "/").simplify_path()
+	var fallback := saves_root.path_join(target_name + ".zip")
+	if preferred_path == "" or Saves.is_autosave_name(preferred_path):
+		return fallback
+	var norm := preferred_path.replace("\\", "/").simplify_path()
+	var root_prefix := saves_root.to_lower() + "/"
+	if norm.to_lower().begins_with(root_prefix):
+		return norm
+	return fallback
+
+
+## Records an autosave just written by this server as originating from the active save (Q24).
+## Headless Factorio writes autosaves beside the running save (save_path's folder); check there
+## first, then Paths.saves_dir() and <data>/saves/.
+func record_autosave(autosave_name: String) -> void:
+	if autosave_name == "" or not Saves.is_autosave_name(autosave_name):
+		return
+	if save_target_name == "" or Saves.is_autosave_name(save_target_name):
+		return
+	var file := autosave_name.trim_suffix(".zip") + ".zip"
+	var dir := _data_dir()
+	var dirs: Array[String] = []
+	if save_path != "":
+		dirs.append(save_path.get_base_dir())
+	dirs.append(Paths.saves_dir())
+	dirs.append(dir.path_join("saves"))
+	for d in dirs:
+		if d == "":
+			continue
+		var candidate := d.path_join(file)
+		if FileAccess.file_exists(candidate):
+			Saves.record_autosave_origin(candidate, save_target_name, save_target_path, dir)
+			return
+
+
+## Scans the running save's folder and <data>/saves for autosaves written during this session and
+## records their origin.
+func record_session_autosaves() -> void:
+	if save_target_name == "" or Saves.is_autosave_name(save_target_name) or _session_started <= 0:
+		return
+	var dir := _data_dir()
+	var dirs: Array[String] = []
+	if save_path != "":
+		dirs.append(save_path.get_base_dir())
+	var data_saves := dir.path_join("saves")
+	if not dirs.has(data_saves):
+		dirs.append(data_saves)
+	for d in dirs:
+		if d == "" or not DirAccess.dir_exists_absolute(d):
+			continue
+		for file in DirAccess.get_files_at(d):
+			if not file.to_lower().ends_with(".zip") or not Saves.is_autosave_name(file):
+				continue
+			var p := d.path_join(file)
+			if FileAccess.get_modified_time(p) >= _session_started - 1:
+				Saves.record_autosave_origin(p, save_target_name, save_target_path, dir)
+
+
+func _run_rcon_retry(command: String, timeout_msec := Rcon.TIMEOUT_MSEC) -> String:
+	if not Rcon.rcon_safe():
+		return await rcon.run(get_tree(), command, timeout_msec)
+	if not await rcon.ensure_open(get_tree()):
+		return ""
+	var reply: String = await rcon.run(get_tree(), command, timeout_msec)
+	if not rcon.last_ok and is_running():
+		if await rcon.ensure_open(get_tree()):
+			reply = await rcon.run(get_tree(), command, timeout_msec)
+	return reply
+
+
+func _ensure_rcon_ready() -> bool:
+	if not is_running():
 		error = "No server to save to"
 		return false
+	if Rcon.rcon_safe():
+		if not await rcon.ensure_open(get_tree()):
+			error = "No server to save to (%s)" % rcon.error
+			return false
+	elif not rcon.is_open():
+		error = "No server to save to"
+		return false
+	return true
+
+
+## Saves now (RCON /server-save). When loaded from an autosave (Q24, unless --autosave-save=old),
+## writes to the original/adopted save via save_as() instead of overwriting the autosave slot.
+func save() -> bool:
+	if not await _ensure_rcon_ready():
+		return false
+	if not autosave_save_old() and is_autosave_session():
+		if save_target_name == "":
+			error = Saves.CANT_SAVE_OVER_AUTOSAVES
+			return false
+		return await save_as(save_target_name, save_target_path)
 	var before := FileAccess.get_modified_time(save_path)
-	var reply: String = await rcon.run(get_tree(), "/server-save")
+	var reply: String = await _run_rcon_retry("/server-save")
 	# The reply comes before the file is written; wait for it (a big map takes a few seconds).
 	var started := Time.get_ticks_msec()
 	while FileAccess.get_modified_time(save_path) == before and Time.get_ticks_msec() - started < 20000:
+		if not is_inside_tree():
+			return false
 		await get_tree().create_timer(0.2).timeout
+		if not is_inside_tree():
+			return false
 	var saved := FileAccess.get_modified_time(save_path) != before
 	if not saved:
-		error = "The server didn't save (%s)" % reply.strip_edges()
+		var reason := reply.strip_edges()
+		if reason == "" and rcon.error != "":
+			reason = rcon.error
+		error = "The server didn't save (%s)" % reason
 	return saved
 
 
 ## Saves a copy under another name: /server-save <name> writes <data>/saves/<name>.zip, which is
-## then copied into the saves folder. The game goes on in its own save. True once copied.
-func save_as(save_name: String) -> bool:
-	if not is_running() or not rcon.is_open():
-		error = "No server to save to"
+## then copied into the saves folder (or `dest_path` when provided). True once copied.
+func save_as(save_name: String, dest_path := "") -> bool:
+	if not await _ensure_rcon_ready():
 		return false
+	if not autosave_save_old() and Saves.is_autosave_name(save_name):
+		error = Saves.CANT_SAVE_OVER_AUTOSAVES
+		return false
+	var target := dest_path if dest_path != "" else Paths.saves_dir().path_join(save_name + ".zip")
 	var written := _data.path_join("saves").path_join(save_name + ".zip")
+	var norm_written := written.replace("\\", "/").simplify_path()
+	var norm_target := target.replace("\\", "/").simplify_path()
+	var norm_save := save_path.replace("\\", "/").simplify_path()
+	if norm_written != norm_target and norm_written != norm_save and FileAccess.file_exists(written):
+		DirAccess.remove_absolute(written)
 	var before := FileAccess.get_modified_time(written) if FileAccess.file_exists(written) else 0
-	var reply: String = await rcon.run(get_tree(), "/server-save " + save_name)
+	var reply: String = await _run_rcon_retry("/server-save " + save_name)
 	var started := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - started < 30000:
 		if FileAccess.file_exists(written) and FileAccess.get_modified_time(written) != before:
 			# The file can appear before Factorio has finished writing it: wait for its size to settle.
 			var size := _file_size(written)
+			if not is_inside_tree():
+				return false
 			await get_tree().create_timer(0.5).timeout
+			if not is_inside_tree():
+				return false
 			if size > 0 and size == _file_size(written):
 				break
+		if not is_inside_tree():
+			return false
 		await get_tree().create_timer(0.2).timeout
+		if not is_inside_tree():
+			return false
 	if not FileAccess.file_exists(written) or FileAccess.get_modified_time(written) == before:
-		error = "The server didn't save (%s)" % reply.strip_edges()
+		var reason := reply.strip_edges()
+		if reason == "" and rcon.error != "":
+			reason = rcon.error
+		error = "The server didn't save (%s)" % reason
 		return false
-	var target := Paths.saves_dir().path_join(save_name + ".zip")
-	if DirAccess.copy_absolute(written, target) != OK:
-		error = "Saved as %s, but couldn't copy it into %s." % [written, Paths.saves_dir()]
-		return false
+	if norm_written != norm_target:
+		DirAccess.make_dir_recursive_absolute(target.get_base_dir())
+		if DirAccess.copy_absolute(written, target) != OK:
+			error = "Saved as %s, but couldn't copy it into %s." % [written, target.get_base_dir()]
+			return false
 	return true
 
 
 ## Stops the server: /quit saves the map first (as Factorio does); without saving, the process is
-## ended. Waits until it has gone.
+## ended. For an autosave session (Q24), saving writes to save_target_name instead of letting /quit
+## overwrite the autosave slot. Waits until it has gone.
 func stop(save_first: bool) -> void:
 	if _stopping:
-		while _stopping:
+		while _stopping and is_inside_tree():
 			await get_tree().process_frame
 		return
 	_stopping = true
+	record_session_autosaves()
 	var was := pid
 	if is_running():
-		if save_first and rcon.is_open():
-			progress.emit("Saving and stopping the server…", 0.5)
-			await rcon.run(get_tree(), "/quit")
-			var started := Time.get_ticks_msec()
-			while is_running() and Time.get_ticks_msec() - started < QUIT_TIMEOUT_MSEC:
-				await get_tree().create_timer(0.1).timeout
+		var can_rcon := rcon.is_open() or (Rcon.rcon_safe() and rcon.can_reconnect())
+		if save_first and can_rcon and is_inside_tree():
+			if not autosave_save_old() and is_autosave_session():
+				if save_target_name != "":
+					progress.emit("Saving %s and stopping the server…" % save_target_name, 0.5)
+					await save_as(save_target_name, save_target_path)
+				# Don't run /quit on an autosave: Factorio's /quit always overwrites --start-server's file.
+			else:
+				progress.emit("Saving and stopping the server…", 0.5)
+				await _run_rcon_retry("/quit")
+				var started := Time.get_ticks_msec()
+				while is_running() and Time.get_ticks_msec() - started < QUIT_TIMEOUT_MSEC:
+					if not is_inside_tree():
+						break
+					await get_tree().create_timer(0.1).timeout
 		if is_running():
 			OS.kill(pid)
 			var started := Time.get_ticks_msec()
 			while is_running() and Time.get_ticks_msec() - started < 5000:
+				if not is_inside_tree():
+					break
 				await get_tree().create_timer(0.1).timeout
 		print("menu: server pid %d %s" % [was, "still running!" if is_running() else "stopped"])
 	rcon.close()
+	if Rcon.rcon_safe():
+		rcon.clear_target()
 	pid = -1
+	_session_started = 0
+	core_split.stop()
 	_end_watch()
+	if was > 0 and Switches.value("--server-lock-wait", "on") != "off" and is_inside_tree():
+		await wait_unlocked(LOCK_RELEASE_MSEC)  # the folder is ours to use again when stop() returns
 	_stopping = false
 
 
 ## The program is ending without going through the menu (--quit-after, a crash in a script):
 ## don't leave a server behind.
 func _exit_tree() -> void:
+	_bg_cancelled = true
+	if _bg_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_bg_task)
+		_bg_task = -1
 	if is_running():
 		print("menu: ending server pid %d as the client exits" % pid)
 	kill_now()
@@ -363,11 +603,27 @@ func _exit_tree() -> void:
 	_end_watch()
 
 
+func _await_bg_task(task: int) -> bool:
+	_bg_task = task
+	while not WorkerThreadPool.is_task_completed(task):
+		if _bg_cancelled or not is_inside_tree():
+			WorkerThreadPool.wait_for_task_completion(task)
+			if _bg_task == task:
+				_bg_task = -1
+			return false
+		await get_tree().create_timer(0.05).timeout
+	WorkerThreadPool.wait_for_task_completion(task)
+	if _bg_task == task:
+		_bg_task = -1
+	return not _bg_cancelled and is_inside_tree()
+
+
 ## Ends the server at once, without waiting (the window is closing).
 func kill_now() -> void:
 	if is_running():
 		OS.kill(pid)
 	pid = -1
+	core_split.stop()
 
 
 ## A crash, a hang ended from the Task Manager or a closed console window skip _exit_tree, which
@@ -460,8 +716,18 @@ func _prepare() -> bool:
 		return false
 	var config := "[path]\nread-data=%s\nwrite-data=%s\n" % [_native(Paths.read_data_dir(_exe)), _native(_data)]
 	_write(_data.path_join("config.ini"), config)
-	error = link_bridge(mods.path_join("factorio-3d-bridge"), Paths.mod_dir(), _data.path_join("mods-replaced"),
-			Switches.value("--server-mod-copy", "move") == "keep")
+	var mod_link := mods.path_join("factorio-3d-bridge")
+	var mod_target := Paths.mod_dir()
+	var mod_aside := _data.path_join("mods-replaced")
+	var keep_copy := Switches.value("--server-mod-copy", "move") == "keep"
+	var link_err := [""]
+	var link_work := func() -> void:
+		link_err[0] = link_bridge(mod_link, mod_target, mod_aside, keep_copy)
+	var link_task := WorkerThreadPool.add_task(link_work, false, "link bridge mod")
+	if not await _await_bg_task(link_task):
+		error = "Cancelled while preparing server."
+		return false
+	error = str(link_err[0])
 	if error != "":
 		return false
 	var password_file := _data.path_join("rcon-password.txt")
@@ -488,7 +754,9 @@ func _sync_mods(save: String, exact := false) -> bool:
 	var mods := _data.path_join("mods")
 	var own := Paths.factorio_mods_dir()
 	if own != "":
-		_link_mods(own, mods)
+		var link_task := WorkerThreadPool.add_task(func() -> void: _link_mods(own, mods), false, "link mods")
+		if not await _await_bg_task(link_task):
+			return false
 	var off := {}
 	for n in ["space-age", "quality", "elevated-rails"] + _folder_mods(mods):
 		off[n] = false
@@ -496,9 +764,8 @@ func _sync_mods(save: String, exact := false) -> bool:
 	var args := _common() + ["--sync-mods", _native(save)]
 	var out: Array = []
 	var task := WorkerThreadPool.add_task(func() -> void: OS.execute(_exe, args, out, true), false, "sync mods")
-	while not WorkerThreadPool.is_task_completed(task):
-		await get_tree().create_timer(0.1).timeout
-	WorkerThreadPool.wait_for_task_completion(task)
+	if not await _await_bg_task(task):
+		return false
 	var text := "\n".join(out)
 	if not text.contains("Mods synced"):
 		var why: Array[String] = []
@@ -609,8 +876,20 @@ static func missing_from_sync(text: String) -> Array[String]:
 ## Links every mod in `from` (zips and folders, not the bridge or the lists) into `to` that isn't
 ## there yet: hard links for zips, junctions for folders (Windows), symlinks elsewhere.
 static func _link_mods(from: String, to: String) -> void:
+	if not DirAccess.dir_exists_absolute(from):
+		return
+	var needs_link := false
+	for entry_name in DirAccess.get_files_at(from) + DirAccess.get_directories_at(from):
+		if entry_name == "mod-list.json" or entry_name == "mod-settings.dat" or entry_name.begins_with("factorio-3d-bridge"):
+			continue
+		var dest := to.path_join(entry_name)
+		if not FileAccess.file_exists(dest) and not DirAccess.dir_exists_absolute(dest):
+			needs_link = true
+			break
+	if not needs_link:
+		return
 	if OS.get_name() == "Windows":
-		var script := "$from = '%s'; $to = '%s'; foreach ($f in Get-ChildItem -LiteralPath $from) { if ($f.Name -in @('mod-list.json', 'mod-settings.dat') -or $f.Name -like 'factorio-3d-bridge*') { continue }; $dest = Join-Path $to $f.Name; if (Test-Path -LiteralPath $dest) { continue }; try { if ($f.PSIsContainer) { New-Item -ItemType Junction -Path $dest -Target $f.FullName -ErrorAction Stop | Out-Null } else { New-Item -ItemType HardLink -Path $dest -Target $f.FullName -ErrorAction Stop | Out-Null } } catch { Copy-Item -LiteralPath $f.FullName -Destination $dest -Recurse } }" % [_native(from).replace("'", "''"), _native(to).replace("'", "''")]
+		var script := "$from = '%s'; $to = '%s'; foreach ($f in Get-ChildItem -LiteralPath $from) { if ($f.Name -in @('mod-list.json', 'mod-settings.dat') -or $f.Name -like 'factorio-3d-bridge*') { continue }; $dest = Join-Path $to $f.Name; if (Test-Path -LiteralPath $dest) { continue }; try { if ($f.PSIsContainer) { New-Item -ItemType Junction -Path $dest -Target $f.FullName -ErrorAction Stop | Out-Null } else { New-Item -ItemType HardLink -Path $dest -Target $f.FullName -ErrorAction Stop | Out-Null } } catch { try { New-Item -ItemType SymbolicLink -Path $dest -Target $f.FullName -ErrorAction Stop | Out-Null } catch { Copy-Item -LiteralPath $f.FullName -Destination $dest -Recurse } } }" % [_native(from).replace("'", "''"), _native(to).replace("'", "''")]
 		var out: Array = []
 		OS.execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], out)
 	else:
@@ -684,6 +963,18 @@ static func _unlink(link: String) -> void:
 		OS.execute("cmd.exe", ["/c", "rmdir", _native(link)], out)
 	else:
 		OS.execute("sh", ["-c", "test -L \"$1\" && rm \"$1\"", "sh", link], out)
+
+
+## Waits until Factorio's `.lock` in the server data folder can be opened again (the server that held it
+## has ended); false when it is still held after `timeout_msec`. Also false at once only after the wait.
+func wait_unlocked(timeout_msec: int) -> bool:
+	_data = _data_dir()
+	var started := Time.get_ticks_msec()
+	while _locked():
+		if Time.get_ticks_msec() - started >= timeout_msec or not is_inside_tree():
+			return false
+		await get_tree().create_timer(0.1).timeout
+	return true
 
 
 ## Factorio holds `.lock` in its write-data folder while it runs; it can't be opened then.

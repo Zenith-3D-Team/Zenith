@@ -1,0 +1,41 @@
+{
+  "name": "tjunction_merge",
+  "description": "Eastbound packed south lane fed by a northbound side-loader onto tile 2 with periodic exit drain",
+  "engine": "v2",
+  "ticks": 180,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "belts": [
+    {
+      "id": "main",
+      "from": [0, 0],
+      "to": [5, 0],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": ["empty", "packed"]
+    },
+    {
+      "id": "side",
+      "from": [2, 3],
+      "to": [2, 1],
+      "dir": "N",
+      "tier": "yellow",
+      "fill": ["packed", "packed"]
+    }
+  ],
+  "events": [
+    { "type": "drain", "target": "main[-1].L2", "start": 16, "end": 128, "every": 16 },
+    { "type": "feed", "target": "main[0].L2", "item": "copper", "start": 16, "end": 128, "every": 16 },
+    { "type": "feed", "target": "side[0]", "item": "copper", "start": 16, "end": 160, "every": 16 }
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "min_v2_lanes": 18,
+    "max_rewinds": 0,
+    "max_y_pop_mm": 2.0
+  }
+}

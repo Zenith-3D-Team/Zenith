@@ -20,6 +20,7 @@ extends Node
 
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const FreeLater := preload("res://scripts/world/free_later.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const MaterialRows := preload("res://scripts/world/material_rows.gd")
@@ -42,7 +43,9 @@ const FarMergeCache := preload("res://scripts/world/far_merge_cache.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const ChunkDiskCache := preload("res://scripts/world/chunk_disk_cache.gd")
 const ZoomLod := preload("res://scripts/world/zoom_lod.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
 const BeltBlur := preload("res://scripts/world/belt_blur.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const LEAF_MEAN := 0.85
 
@@ -99,9 +102,16 @@ const NEAR_FOCUS := 40.0
 ## Entity types left to their own MultiMeshes in far chunks (trees and plants also kept when --far-trees=off).
 const KEEP_TYPES := {"train-stop": true, "resource": true, "fish": true, "unit-spawner": true,
 	"turret": true, "spider-leg": true}
+## Building turret types kept unmerged when --turret-color is on so they keep their player tint (P8).
+const TURRET_TYPES := {"ammo-turret": true, "electric-turret": true, "fluid-turret": true, "artillery-turret": true}
+## --turret-color=off: merge building turrets into far chunks without per-turret player tint (P8).
+static var turret_color := Switches.on("--turret-color")
 static var far_trees := Switches.on("--far-trees")
 ## `--inserter-far-keep=off`: allow inserters to merge into far chunk voxel meshes on High/Ultra LOD.
 static var keep_inserters := not (Switches.has("--inserter-far-keep=off"))
+const FAR_SHADOW_CULL_FRAC := 0.75
+## `--far-shadow-cull=off`: keep merged far chunks casting shadows out to full shadow_distance.
+static var far_shadow_cull := Switches.on("--far-shadow-cull")
 ## How simple each model is merged (tiles): the simplifier's coarsest level within SIMPLIFY_ERROR, then
 ## its vertices clustered in CELL-sized cubes (Bake): about two pixels at MERGE_FROM in a 900-pixel
 ## window. Times the square root of the Level of detail setting's pixels of error (model_lods.gd
@@ -128,7 +138,7 @@ static var gather_mode := _gather_arg()
 
 static func _gather_arg() -> String:
 	var v := Switches.value("--far-gather", "job")
-	return "main" if v == "off" or v == "old" else v
+	return "native" if v == "native" else "job"
 const CELL_COARSE := 0.8
 const COARSE_BELOW_PX := 3.5
 const COARSE_ABOVE_PX := 4.8
@@ -330,434 +340,37 @@ class Bake:
 	var shading := true
 	## What it came out as (far_chunks.gd _bake_key, --far-merge-cache), made once it is done.
 	var key := ""
+	static var _bake_native: Object = null
+	static var _bake_native_mutex := Mutex.new()
+
+	static func _ensure_bake_native() -> Object:
+		_bake_native_mutex.lock()
+		if _bake_native == null:
+			if OS.get_thread_caller_id() == OS.get_main_thread_id():
+				NativeLibrary.ensure()
+			if ClassDB.class_exists(&"FarBakeNative"):
+				_bake_native = ClassDB.instantiate(&"FarBakeNative")
+		var out: Object = _bake_native
+		_bake_native_mutex.unlock()
+		return out
 
 	func run() -> void:
 		var t0 := Time.get_ticks_usec()
-		if not surfaces.is_empty():
-			var all_verts := PackedVector3Array()
-			var all_normals := PackedVector3Array()
-			var all_colors := PackedColorArray()
-			var all_idx := PackedInt32Array()
-			for s: Array in surfaces:
-				_surface(s, all_verts, all_normals, all_colors, all_idx)
-			surfaces = []
-			var idx := all_idx
-			for level: Array in _levels(all_verts, all_normals, all_idx):
-				if float(level[0]) <= simplify_error:
-					idx = level[1]
-			var clustered := _cluster_into(all_verts, all_colors, idx, cell)
-			verts = clustered[0]
-			colors = clustered[1]
-			indices = clustered[2]
-			if not indices.is_empty():
-				var coarse_res := _cluster_into(verts, colors, indices, maxf(cell * 4.0, CELL_COARSE))
-				coarse_verts = coarse_res[0]
-				coarse_colors = coarse_res[1]
-				coarse_indices = coarse_res[2]
-		if not crown_surfaces.is_empty():
-			_bake_crown()
-			crown_surfaces = []
+		var nat: Object = _ensure_bake_native()
+		if nat != null:
+			var r: Dictionary = nat.call("bake", surfaces, crown_surfaces, simplify_error, cell, crown_cell, CELL_COARSE, ModelLods.MIN_TRIANGLES)
+			verts = r["verts"]
+			colors = r["colors"]
+			indices = r["indices"]
+			coarse_verts = r["coarse_verts"]
+			coarse_colors = r["coarse_colors"]
+			coarse_indices = r["coarse_indices"]
+			crown_verts = r["crown_verts"]
+			crown_colors = r["crown_colors"]
+			crown_indices = r["crown_indices"]
+		surfaces = []
+		crown_surfaces = []
 		usec = Time.get_ticks_usec() - t0
-
-	## Clusters `src` vertices by `cluster_cell` and drops degenerate/duplicate triangles -> [verts, colors, indices].
-	static func _cluster_into(src: PackedVector3Array, cols: PackedColorArray, idx: PackedInt32Array, cluster_cell: float) -> Array:
-		var out_verts := PackedVector3Array()
-		var out_colors := PackedColorArray()
-		var out_indices := PackedInt32Array()
-		var map := PackedInt32Array()
-		map.resize(src.size())
-		map.fill(-1)
-		var of_cell := {}
-		var sums := PackedVector3Array()
-		var tints := PackedVector3Array()
-		var alphas := PackedFloat32Array()
-		var counts := PackedInt32Array()
-		for k in idx:
-			if map[k] >= 0:
-				continue
-			var key = Vector3i((src[k] / cluster_cell).floor()) if cluster_cell > 0.0 else k
-			var at: int = of_cell.get(key, -1)
-			if at < 0:
-				at = counts.size()
-				of_cell[key] = at
-				sums.append(Vector3.ZERO)
-				tints.append(Vector3.ZERO)
-				alphas.append(cols[k].a)
-				counts.append(0)
-			map[k] = at
-			sums[at] += src[k]
-			tints[at] += Vector3(cols[k].r, cols[k].g, cols[k].b)
-			counts[at] += 1
-		# Triangles left with area, each once (keeping its winding: both sides of a plate stay).
-		var used := PackedInt32Array()
-		used.resize(counts.size())
-		used.fill(-1)
-		var seen := {}
-		for t in range(0, idx.size() - 2, 3):
-			var a := map[idx[t]]
-			var b := map[idx[t + 1]]
-			var c := map[idx[t + 2]]
-			if a == b or b == c or a == c:
-				continue
-			var key := Vector3i(a, b, c) if a < b and a < c else (Vector3i(b, c, a) if b < c else Vector3i(c, a, b))
-			if seen.has(key):
-				continue
-			seen[key] = true
-			for v in [a, b, c]:
-				if used[v] < 0:
-					used[v] = out_verts.size()
-					var n := float(counts[v])
-					out_verts.append(sums[v] / n)
-					var rgb := tints[v] / n
-					out_colors.append(Color(rgb.x, rgb.y, rgb.z, alphas[v]))
-				out_indices.append(used[v])
-		return [out_verts, out_colors, out_indices]
-
-	## Bakes tree crowns into closed opaque low-poly octahedron puffs (for leaf cards) or clustered
-	## simplified geometry (for solid-leaf crowns like tree-06), storing pc in COLOR.a directly.
-	func _bake_crown() -> void:
-		var cards_by_key := {}
-		var solid_verts := PackedVector3Array()
-		var solid_normals := PackedVector3Array()
-		var solid_colors := PackedColorArray()
-		var solid_idx := PackedInt32Array()
-		for s: Array in crown_surfaces:
-			var sv := PackedVector3Array()
-			var sn := PackedVector3Array()
-			var sc := PackedColorArray()
-			var si := PackedInt32Array()
-			_surface(s, sv, sn, sc, si)
-			var uvs := PackedVector2Array()
-			if s.size() > 7 and s[7] is PackedVector2Array and (s[7] as PackedVector2Array).size() == sv.size():
-				uvs = s[7]
-			var all_core := bool(s[8]) if s.size() > 8 else false
-			var solid_base := solid_verts.size()
-			var used_solid := false
-			for t in range(0, si.size() - 2, 3):
-				var i0 := si[t]
-				var i1 := si[t + 1]
-				var i2 := si[t + 2]
-				if not all_core and uvs.size() == sv.size() and uvs[i0].x >= -0.5:
-					var p0 := sv[i0]
-					var p1 := sv[i1]
-					var p2 := sv[i2]
-					var mid := (p0 + p1 + p2) / 3.0
-					var half := (p1 - p0).length() * 0.35
-					var d1 := uvs[i1] - uvs[i0]
-					var d2 := uvs[i2] - uvs[i0]
-					var det := d1.x * d2.y - d1.y * d2.x
-					if absf(det) > 1e-8:
-						var ax := ((p1 - p0) * d2.y - (p2 - p0) * d1.y) / det
-						var ay := ((p2 - p0) * d1.x - (p1 - p0) * d2.x) / det
-						mid = p0 - ax * (uvs[i0].x - 0.5) - ay * (uvs[i0].y - 0.5)
-						half = 0.5 * ax.length()
-					var rgb := Vector3.ZERO
-					var pc_sum := 0.0
-					for vi in [i0, i1, i2]:
-						var c := sc[vi]
-						rgb += Vector3(c.r * c.r, c.g * c.g, c.b * c.b)
-						pc_sum += float(roundi(c.a * 255.0) & 15) / 15.0
-					var key := Vector3i((mid * 200.0).round())
-					if not cards_by_key.has(key):
-						cards_by_key[key] = [mid, rgb / 3.0, pc_sum / 3.0, half, 1]
-					else:
-						var entry: Array = cards_by_key[key]
-						entry[0] = (entry[0] as Vector3) + mid
-						entry[1] = (entry[1] as Vector3) + rgb / 3.0
-						entry[2] = float(entry[2]) + pc_sum / 3.0
-						entry[3] = float(entry[3]) + half
-						entry[4] = int(entry[4]) + 1
-				else:
-					if not used_solid:
-						solid_verts.append_array(sv)
-						solid_normals.append_array(sn)
-						solid_colors.append_array(sc)
-						used_solid = true
-					solid_idx.append_array([i0 + solid_base, i1 + solid_base, i2 + solid_base])
-		if not cards_by_key.is_empty():
-			var lo := Vector3(INF, INF, INF)
-			var hi := -lo
-			var cards: Array = []
-			for key in cards_by_key:
-				var e: Array = cards_by_key[key]
-				var n := float(e[4])
-				var center := (e[0] as Vector3) / n
-				var col_lin := ((e[1] as Vector3) / n) * LEAF_MEAN
-				cards.append([center, col_lin, float(e[2]) / n, float(e[3]) / n])
-				lo = lo.min(center)
-				hi = hi.max(center)
-			var span := hi - lo
-			var step := maxf(maxf(span.x, maxf(span.y, span.z)) * 0.30, crown_cell)
-			var buckets := {}
-			for card: Array in cards:
-				var ck := Vector3i(((card[0] as Vector3) / step).floor())
-				if not buckets.has(ck):
-					buckets[ck] = []
-				(buckets[ck] as Array).append(card)
-			var kept_keys: Array = []
-			if buckets.size() <= 6:
-				kept_keys = buckets.keys()
-			else:
-				for ck: Vector3i in buckets:
-					if (buckets[ck] as Array).size() >= 4:
-						kept_keys.append(ck)
-				if kept_keys.is_empty():
-					kept_keys = buckets.keys()
-			for ck: Vector3i in kept_keys:
-				var list: Array = buckets[ck]
-				var blo := Vector3(INF, INF, INF)
-				var bhi := -blo
-				var col_sum := Vector3.ZERO
-				var pc_total := 0.0
-				var half_total := 0.0
-				for card: Array in list:
-					var cp: Vector3 = card[0]
-					blo = blo.min(cp)
-					bhi = bhi.max(cp)
-					col_sum += card[1] as Vector3
-					pc_total += float(card[2])
-					half_total += float(card[3])
-				var cnt := float(list.size())
-				var mid := (blo + bhi) * 0.5
-				var pad := maxf((half_total / cnt) * 0.75, 0.35)
-				var rx := (bhi.x - blo.x) * 0.5 + pad
-				var ry := (bhi.y - blo.y) * 0.5 + pad
-				var rz := (bhi.z - blo.z) * 0.5 + pad
-				var yaw := float(((ck.x * 73856093) ^ (ck.y * 19349663) ^ (ck.z * 83492791)) & 255) / 256.0 * 0.7854
-				_emit_puff(mid, rx, ry, rz, yaw, col_sum / cnt, pc_total / cnt)
-		elif not solid_idx.is_empty():
-			var idx := solid_idx
-			for level: Array in _levels(solid_verts, solid_normals, solid_idx):
-				if float(level[0]) <= simplify_error:
-					idx = level[1]
-			var clustered := _cluster_into(solid_verts, solid_colors, idx, maxf(cell, 0.35))
-			crown_verts = clustered[0]
-			var cc: PackedColorArray = clustered[1]
-			for k in cc.size():
-				cc[k].a = float(roundi(cc[k].a * 255.0) & 15) / 15.0
-			crown_colors = cc
-			crown_indices = clustered[2]
-
-	static func _sqrt_color(rgb: Vector3, factor: float, alpha: float) -> Color:
-		return Color(sqrt(clampf(rgb.x * factor, 0.0, 1.0)), sqrt(clampf(rgb.y * factor, 0.0, 1.0)),
-			sqrt(clampf(rgb.z * factor, 0.0, 1.0)), clampf(alpha, 0.0, 1.0))
-
-	func _emit_puff(mid: Vector3, rx: float, ry: float, rz: float, yaw: float, rgb: Vector3, pc: float) -> void:
-		var base := crown_verts.size()
-		var c := cos(yaw)
-		var s := sin(yaw)
-		crown_verts.append_array([
-			mid + Vector3(0.0, ry, 0.0),
-			mid + Vector3(0.0, -ry, 0.0),
-			mid + Vector3(rx * c, 0.0, rx * s),
-			mid + Vector3(-rz * s, 0.0, rz * c),
-			mid + Vector3(-rx * c, 0.0, -rx * s),
-			mid + Vector3(rz * s, 0.0, -rz * c),
-		])
-		var top_col := _sqrt_color(rgb, 1.08, pc)
-		var mid_col := _sqrt_color(rgb, 1.0, pc)
-		var bot_col := _sqrt_color(rgb, 0.78, pc)
-		crown_colors.append_array([top_col, bot_col, mid_col, mid_col, mid_col, mid_col])
-		crown_indices.append_array([
-			base, base + 2, base + 3,
-			base, base + 3, base + 4,
-			base, base + 4, base + 5,
-			base, base + 5, base + 2,
-			base + 1, base + 3, base + 2,
-			base + 1, base + 4, base + 3,
-			base + 1, base + 5, base + 4,
-			base + 1, base + 2, base + 5,
-		])
-
-	## [[error, indices into the model's own vertices], ...], finest first, from Godot's simplifier
-	## over the welded positions; [] for a model too small to bother.
-	static func _levels(src: PackedVector3Array, src_normals: PackedVector3Array, idx: PackedInt32Array) -> Array:
-		if idx.size() / 3 < ModelLods.MIN_TRIANGLES:
-			return []
-		var welded := ModelLods.ModelLodsMath.weld([[src, src_normals, idx]])
-		var wv: PackedVector3Array = welded[0]
-		var wi: PackedInt32Array = welded[1]
-		var remap: PackedInt32Array = welded[2]
-		var owners: Array = []
-		owners.resize(wv.size())
-		for k in remap.size():
-			if owners[remap[k]] == null:
-				owners[remap[k]] = []
-			(owners[remap[k]] as Array).append(k)
-		var sign := ModelLods.ModelLodsMath.winding(src, src_normals, idx)
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = wv
-		arrays[Mesh.ARRAY_NORMAL] = ModelLods.ModelLodsMath.smooth_normals(wv, wi, sign)
-		arrays[Mesh.ARRAY_INDEX] = wi
-		var im := ImporterMesh.new()
-		im.add_surface(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		im.generate_lods(180.0, 180.0, [])
-		var out: Array = []
-		for l in im.get_surface_lod_count(0):
-			var lod := im.get_surface_lod_indices(0, l)
-			var mapped := PackedInt32Array()
-			mapped.resize(lod.size())
-			for t in range(0, lod.size() - 2, 3):
-				var face := (wv[lod[t + 1]] - wv[lod[t]]).cross(wv[lod[t + 2]] - wv[lod[t]]) * sign
-				for k in 3:
-					var choices: Array = owners[lod[t + k]]
-					var best: int = choices[0]
-					if choices.size() > 1:
-						var best_fit := -INF
-						for v: int in choices:
-							var fit := src_normals[v].dot(face)
-							if fit > best_fit:
-								best_fit = fit
-								best = v
-					mapped[t + k] = best
-			out.append([im.get_surface_lod_size(0, l), mapped])
-		out.sort_custom(func(a: Array, b: Array) -> bool: return float(a[0]) < float(b[0]))
-		return out
-
-	## One surface's vertices, normals, colours and indices onto the model's.
-	static func _surface(s: Array, all_verts: PackedVector3Array, all_normals: PackedVector3Array, all_colors: PackedColorArray,
-			all_idx: PackedInt32Array) -> void:
-		var src: PackedVector3Array = s[0]
-		var n := src.size()
-		var base := all_verts.size()
-		all_verts.append_array(src)
-		if s[1] is PackedVector3Array and (s[1] as PackedVector3Array).size() == n:
-			all_normals.append_array(s[1])
-		else:
-			for k in n:
-				all_normals.append(Vector3.UP)
-		var params: Array = s[5]
-		var rows := PackedFloat32Array()
-		if s[6] is PackedFloat32Array and (s[6] as PackedFloat32Array).size() == n:
-			rows = s[6]
-		var last := params.size() - 1
-		if s[4] is PackedInt32Array and not (s[4] as PackedInt32Array).is_empty():
-			var idx: PackedInt32Array = s[4]
-			for t in range(0, idx.size() - 2, 3):
-				# A row left out (see-through light that fades away) drops its triangles.
-				if (params[clampi(int(rows[idx[t]]), 0, last) if not rows.is_empty() else 0] as Dictionary).is_empty():
-					continue
-				all_idx.append(idx[t] + base)
-				all_idx.append(idx[t + 1] + base)
-				all_idx.append(idx[t + 2] + base)
-		else:
-			for k in range(0, n - 2, 3):
-				if (params[clampi(int(rows[k]), 0, last) if not rows.is_empty() else 0] as Dictionary).is_empty():
-					continue
-				all_idx.append(k + base)
-				all_idx.append(k + 1 + base)
-				all_idx.append(k + 2 + base)
-		var vcol := PackedColorArray()
-		if s[2] is PackedColorArray and (s[2] as PackedColorArray).size() == n:
-			vcol = s[2]
-		var c1 := PackedFloat32Array()
-		if s[3] is PackedFloat32Array and (s[3] as PackedFloat32Array).size() == n * 4:
-			c1 = s[3]
-		var row := -1
-		var albedo: Color
-		var tint: Color
-		var part_share := 0.0
-		var tinted := false
-		var desaturate := 0.0
-		var value := 1.0
-		var ao_strength := 1.0
-		var light := 1.0
-		var metallic := 0.0
-		var pbr := false
-		var pbr_light := Looks.TEXTURE_LIGHT
-		var normals := PackedVector3Array()
-		if s[1] is PackedVector3Array and (s[1] as PackedVector3Array).size() == n:
-			normals = s[1]
-		# A textured model (never merged, so one row): each vertex takes its texture's colour round it
-		# (a small copy of it, _texture_colours).
-		var tex: Image = (params[0] as Dictionary).get("tex")
-		var tex_rgb := PackedVector3Array()
-		if tex != null and s.size() > 7 and s[7] is PackedVector2Array and (s[7] as PackedVector2Array).size() == n:
-			tex_rgb = _texture_colours(tex, s[7], s[4] if s[4] is PackedInt32Array and not (s[4] as PackedInt32Array).is_empty() else null)
-		for v in n:
-			var r := clampi(int(rows[v]), 0, last) if not rows.is_empty() else 0
-			if r != row:
-				row = r
-				var p: Dictionary = params[r]
-				if p.is_empty():
-					p = params.filter(func(q: Dictionary) -> bool: return not q.is_empty())[0]  # unused vertices
-				albedo = p["albedo"]
-				tint = p["tint"]
-				part_share = float(p["part_data"]) if bool(p["part_colors"]) else 0.0
-				tinted = float(p["vertex_data"]) > 0.5 and not vcol.is_empty()
-				desaturate = p["desaturate"]
-				value = p["value"]
-				ao_strength = p["ao_strength"]
-				light = p["light"]
-				metallic = p["metallic"]
-				pbr = bool(p.get("pbr", false))
-				pbr_light = p.get("pbr_light", Looks.TEXTURE_LIGHT)
-			var rgb := Vector3(albedo.r, albedo.g, albedo.b)
-			var pc := 0.0
-			if not tex_rgb.is_empty():
-				rgb *= tex_rgb[v]
-				pc = 1.0
-			elif pbr:
-				# A "pbr" pack's material without a picture: its factor as the file says, no part colours.
-				pc = 1.0
-			elif part_share > 0.0 and not c1.is_empty():
-				# Part colours are kept with headroom (rgb / 4, share * 0.25) unless the share is above 0.25.
-				var a := c1[v * 4 + 3]
-				var headroom := a <= 0.2501
-				pc = clampf(a / 0.25 if headroom else a, 0.0, 1.0) * part_share
-				rgb = rgb.lerp(Vector3(c1[v * 4], c1[v * 4 + 1], c1[v * 4 + 2]) * (4.0 if headroom else 1.0), pc)
-			var ao := 1.0
-			if tinted:
-				var c := vcol[v]
-				rgb *= Vector3(c.r, c.g, c.b)
-				ao = c.a
-			rgb *= Vector3(tint.r, tint.g, tint.b)
-			var lum := rgb.dot(Vector3(0.299, 0.587, 0.114))
-			rgb = rgb.lerp(Vector3(lum, lum, lum), desaturate * (1.0 - pc)) * lerpf(value, 1.0, pc)
-			# As the model shader shades it (a strength above 1 is a power: textured models).
-			var shade := pow(ao, ao_strength) if ao_strength > 1.0 else lerpf(1.0, ao, ao_strength)
-			rgb *= lerpf(1.0, shade, 0.65) * light
-			var metal := clampf(metallic * lerpf(1.0, 0.1, pc), 0.0, 1.0)
-			if pbr and pc > 0.0:
-				# A "pbr" pack's picture (the near shader's modeller_tex): no part colour balance in the far
-				# shader (pc 0), the look's texture_light baked in by the way the vertex faces instead.
-				var up := clampf(normals[v].y, 0.0, 1.0) if not normals.is_empty() else 1.0
-				rgb *= lerpf(pbr_light.x, pbr_light.y, up)
-				pc = 0.0
-			var packed := float(roundi(pc * 15.0) + 16 * roundi(metal * 15.0)) / 255.0
-			all_colors.append(Color(sqrt(clampf(rgb.x, 0.0, 1.0)), sqrt(clampf(rgb.y, 0.0, 1.0)), sqrt(clampf(rgb.z, 0.0, 1.0)), packed))
-
-
-	## Each vertex's texture colour (linear) as the faces round it show it: sampled inside each face
-	## using the vertex, half way to the face's middle in UV, and at the middle, averaged. A corner's
-	## own texel lies on its UV island's edge, often in the atlas's padding between islands, and one
-	## texel stood for the whole face a far model draws in a pixel or two.
-	static func _texture_colours(tex: Image, uv: PackedVector2Array, idx: Variant) -> PackedVector3Array:
-		var n := uv.size()
-		var sums := PackedVector3Array()
-		sums.resize(n)
-		var counts := PackedInt32Array()
-		counts.resize(n)
-		var count: int = (idx as PackedInt32Array).size() if idx != null else n
-		for t in range(0, count - 2, 3):
-			var a: int = idx[t] if idx != null else t
-			var b: int = idx[t + 1] if idx != null else t + 1
-			var c: int = idx[t + 2] if idx != null else t + 2
-			var middle := (uv[a] + uv[b] + uv[c]) / 3.0
-			var at_middle := _texel(tex, middle)
-			for v: int in [a, b, c]:
-				sums[v] += (_texel(tex, uv[v].lerp(middle, 0.5)) + at_middle) * 0.5
-				counts[v] += 1
-		for v in n:
-			sums[v] = sums[v] / float(counts[v]) if counts[v] > 0 else _texel(tex, uv[v])
-		return sums
-
-	static func _texel(tex: Image, at: Vector2) -> Vector3:
-		var w := tex.get_width()
-		var h := tex.get_height()
-		var c := tex.get_pixel(posmod(int(floor(at.x * w)), w), posmod(int(floor(at.y * h)), h)).srgb_to_linear()
-		return Vector3(c.r, c.g, c.b)
 
 
 ## A chunk's merged mesh, made on a worker thread: every instance's baked model moved into place.
@@ -779,8 +392,8 @@ class Merge:
 	var keep_arrays := false
 	var arrays: Array = []
 
-	## --native-lod-mesher=off: the GDScript loops below (as before) even when LodMesherNative is loaded.
-	static var native_on := Switches.on("--native-lod-mesher")
+	## --far-aabb-cache=off: hold_mesh asks the mesh for its bounds on the main thread, as before.
+	static var aabb_on := Switches.on("--far-aabb-cache")
 	## 1 when run() made its arrays in C++ (LodMesherNative.merge), else 0.
 	var used_native := 0
 	## On the job pool: run() keeps `groups` and `tinted` (their models), let go on the main thread after
@@ -793,6 +406,9 @@ class Merge:
 	var disk_path := ""
 	var disk_ok := false
 	var vertices := 0
+	## The mesh's bounds, read on the job thread once it is made (--far-aabb-cache): hold_mesh uses them on the main
+	## thread instead of a synchronous get_aabb().
+	var aabb := AABB()
 	## Probe only (night-perf it8): seen finished by _install once, for the meshes-made counts.
 	var probe_seen := false
 
@@ -829,150 +445,16 @@ class Merge:
 				0, [t[1]], t[2]])
 		return out
 
-	static func _hash12(p: Vector2) -> float:
-		var px := fposmod(p.x, 4096.0)
-		var py := fposmod(p.y, 4096.0)
-		var x := fposmod(px * 0.1031, 1.0)
-		var y := fposmod(py * 0.1031, 1.0)
-		var z := x
-		var d := x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33)
-		x += d
-		y += d
-		z += d
-		return fposmod((x + y) * z, 1.0)
-
 	func run() -> void:
 		var t0 := Time.get_ticks_usec()
 		used_native = 0
-		if native_on and ClassDB.class_exists("LodMesherNative"):
+		NativeLibrary.ensure()
+		if ClassDB.class_exists("LodMesherNative"):
 			var nat: Object = ClassDB.instantiate("LodMesherNative")
 			var r: Dictionary = nat.call("merge", _native_groups())
 			used_native = 1
 			_finish(r["v"], r["c"], r["i"], r["nv"], r["nc"], r["ni"], r["lv"], r["lc"], r["li"],
 				r["cv"], r["cc"], r["cu"], r["ci"])
-			if not keep_refs:
-				groups = []
-				tinted = []
-			usec = Time.get_ticks_usec() - t0
-			return
-		var all: Array = []
-		var nf := 0
-		var n_nf := 0
-		var l_nf := 0
-		var c_nf := 0
-		for g: Array in groups:
-			var bake: Bake = g[0]
-			var xforms: Array = g[1]
-			var is_nature: bool = g.size() > 3 and g[3]
-			var is_low: bool = g.size() > 4 and g[4]
-			var bi: PackedInt32Array = bake.coarse_indices if (coarse and not bake.coarse_indices.is_empty()) else bake.indices
-			for xform: Transform3D in xforms:
-				all.append([bake, xform, null, is_nature, is_low])
-			if is_low:
-				l_nf += bi.size() * xforms.size()
-			elif is_nature:
-				n_nf += bi.size() * xforms.size()
-			else:
-				nf += bi.size() * xforms.size()
-			c_nf += bake.crown_indices.size() * xforms.size()
-		for t: Array in tinted:
-			var tbake: Bake = t[0]
-			var tbi: PackedInt32Array = tbake.coarse_indices if (coarse and not tbake.coarse_indices.is_empty()) else tbake.indices
-			all.append(t)
-			nf += tbi.size()
-		var verts := PackedVector3Array()
-		var colors := PackedColorArray()
-		var indices := PackedInt32Array()
-		indices.resize(nf)
-		var wf := 0
-		# Trees' and plants' trunks and the like: the same arrays, in a surface of their own.
-		var n_verts := PackedVector3Array()
-		var n_colors := PackedColorArray()
-		var n_indices := PackedInt32Array()
-		n_indices.resize(n_nf)
-		var n_wf := 0
-		# Cliffs' rock: lifted by the ground without its terraces (low_material), as near.
-		var l_verts := PackedVector3Array()
-		var l_colors := PackedColorArray()
-		var l_indices := PackedInt32Array()
-		l_indices.resize(l_nf)
-		var l_wf := 0
-		var c_verts := PackedVector3Array()
-		var c_colors := PackedColorArray()
-		var c_uvs := PackedVector2Array()
-		var c_indices := PackedInt32Array()
-		c_indices.resize(c_nf)
-		var c_wf := 0
-		for entry: Array in all:
-			var bake: Bake = entry[0]
-			var xform: Transform3D = entry[1]
-			var use_coarse: bool = coarse and not bake.coarse_indices.is_empty()
-			var bv: PackedVector3Array = bake.coarse_verts if use_coarse else bake.verts
-			var bc: PackedColorArray = bake.coarse_colors if use_coarse else bake.colors
-			var bi: PackedInt32Array = bake.coarse_indices if use_coarse else bake.indices
-			if not bi.is_empty() and entry.size() > 4 and entry[4]:
-				var l_base := l_verts.size()
-				l_verts.append_array(xform * bv)
-				l_colors.append_array(bc)
-				for k in bi:
-					l_indices[l_wf] = k + l_base
-					l_wf += 1
-			elif not bi.is_empty():
-				var nat: bool = entry.size() > 3 and entry[3]
-				var tv: PackedVector3Array = n_verts if nat else verts
-				var tc: PackedColorArray = n_colors if nat else colors
-				var ti_: PackedInt32Array = n_indices if nat else indices
-				var base := tv.size()
-				tv.append_array(xform * bv)
-				if entry[2] == null:
-					tc.append_array(bc)
-				else:
-					# Placeholders: the prototype's colour, as a square root as the bake's are.
-					var tint: Color = entry[2]
-					for c in bc:
-						tc.append(Color(c.r * sqrt(tint.r), c.g * sqrt(tint.g), c.b * sqrt(tint.b), c.a))
-				var w := n_wf if nat else wf
-				for k in bi:
-					ti_[w] = k + base
-					w += 1
-				# (assigned back: no matter whether packed arrays copy on assignment)
-				if nat:
-					n_wf = w
-					n_verts = tv
-					n_colors = tc
-					n_indices = ti_
-				else:
-					wf = w
-					verts = tv
-					colors = tc
-					indices = ti_
-			if not bake.crown_indices.is_empty():
-				var c_base := c_verts.size()
-				c_verts.append_array(xform * bake.crown_verts)
-				var ox := xform.origin.x
-				var oz := xform.origin.z
-				var tree_uv := Vector2(ox, oz)
-				if bake.leaf_tints.is_empty():
-					c_colors.append_array(bake.crown_colors)
-				else:
-					var seed := _hash12(tree_uv * 3.17 + Vector2(0.5, 0.5))
-					var ti := clampi(int(fposmod(seed * 13.37 + 0.21, 1.0) * bake.leaf_tints.size()),
-						0, bake.leaf_tints.size() - 1)
-					var lt := bake.leaf_tints[ti]
-					var sr := sqrt(maxf(lt.x, 0.0))
-					var sg := sqrt(maxf(lt.y, 0.0))
-					var sb := sqrt(maxf(lt.z, 0.0))
-					for c in bake.crown_colors:
-						c_colors.append(Color(c.r * sr, c.g * sg, c.b * sb, c.a))
-				var u0 := c_uvs.size()
-				c_uvs.resize(u0 + bake.crown_verts.size())
-				for ui in range(u0, c_uvs.size()):
-					c_uvs[ui] = tree_uv
-				for k in bake.crown_indices:
-					c_indices[c_wf] = k + c_base
-					c_wf += 1
-		_finish(verts, colors, indices, n_verts, n_colors, n_indices, l_verts, l_colors, l_indices,
-			c_verts, c_colors, c_uvs, c_indices)
 		if not keep_refs:
 			groups = []
 			tinted = []
@@ -1030,13 +512,15 @@ class Merge:
 				# Uncompressed: UVs hold full float world (x, z) coordinates for far pollution sampling.
 				mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, c_arrays, [], {}, 0)
 				mesh.surface_set_material(mesh.get_surface_count() - 1, crown_material)
+			if Merge.aabb_on:
+				aabb = mesh.get_aabb()
 			RtMarks.mark(&"fm_made")  # (probe only) the render thread's work on this mesh's surfaces, queued from the job
 
 
 static func material() -> ShaderMaterial:
 	if _material == null:
 		_material = ShaderMaterial.new()
-		_material.shader = MergedShader
+		_material.shader = OpaqueFade.opaque(MergedShader)
 	return _material
 
 
@@ -1044,7 +528,7 @@ static func material() -> ShaderMaterial:
 static func nature_material() -> ShaderMaterial:
 	if _nature_material == null:
 		_nature_material = ShaderMaterial.new()
-		_nature_material.shader = MergedShader
+		_nature_material.shader = OpaqueFade.opaque(MergedShader)
 		_nature_material.set_shader_parameter("nature", true)
 	return _nature_material
 
@@ -1054,7 +538,7 @@ static func nature_material() -> ShaderMaterial:
 static func low_material() -> ShaderMaterial:
 	if _low_material == null:
 		_low_material = ShaderMaterial.new()
-		_low_material.shader = MergedShader
+		_low_material.shader = OpaqueFade.opaque(MergedShader)
 		_low_material.set_shader_parameter("ground_low", true)
 	return _low_material
 
@@ -1068,10 +552,19 @@ static func sits_low(mesh: Mesh) -> bool:
 	return bool(_low[mesh])
 
 
+## Drops cached far-chunk bake/low-ground entries for `mesh` on pack reload.
+static func forget_mesh(mesh: Mesh) -> void:
+	if mesh == null:
+		return
+	_bakes.erase(mesh)
+	_bakeable.erase(mesh)
+	_low.erase(mesh)
+
+
 static func crown_material() -> ShaderMaterial:
 	if _crown_material == null:
 		_crown_material = ShaderMaterial.new()
-		_crown_material.shader = CrownShader
+		_crown_material.shader = OpaqueFade.opaque(CrownShader)
 	return _crown_material
 
 
@@ -1099,6 +592,7 @@ func _exit_tree() -> void:
 	_baking.clear()
 	_merging.clear()
 	_gathers.clear()
+	_collecting.clear()
 
 
 ## Bakes and merges on the job pool (FAR lane) unless --far-gather=main (WorkerThreadPool, as before) or the
@@ -1107,8 +601,6 @@ static var _pool_wide := -1
 
 
 static func _pool_jobs() -> bool:
-	if gather_mode == "main":
-		return false
 	if _pool_wide < 0:
 		_pool_wide = 1 if JobPool.threads() >= 2 else 0
 	return _pool_wide == 1
@@ -1131,9 +623,10 @@ static func _task_finish(id: int) -> void:
 		WorkerThreadPool.wait_for_task_completion(id)
 
 
-## Whether a far chunk's kept lists are expanded in C++ (--far-gather job or native, the class loaded).
+## Whether a far chunk's kept lists are expanded in C++ (FarGatherNative loaded).
 static func gather_native() -> bool:
-	return gather_mode != "main" and ClassDB.class_exists("FarGatherNative")
+	NativeLibrary.ensure()
+	return ClassDB.class_exists("FarGatherNative")
 
 
 # --- Hooks from chunk_view.gd ----------------------------------------------------------------
@@ -1146,6 +639,8 @@ static func skips(cv) -> bool:
 
 static func _kept_type(proto_type: String) -> bool:
 	if KEEP_TYPES.has(proto_type):
+		return true
+	if turret_color and TURRET_TYPES.has(proto_type):
 		return true
 	if not far_trees and (proto_type == "tree" or proto_type == "plant"):
 		return true
@@ -1285,9 +780,11 @@ func _fade_to_merged(cv, node_fresh: bool) -> bool:
 	var gone := ZoomLod.fade_out_value(now)
 	for mmi: MultiMeshInstance3D in mmis:
 		mmi.set_instance_shader_parameter(&"f3d_lod_fade", gone)
+		OpaqueFade.begin(mmi, Callable(cv, &"twin_swap"))  # (drawn with the whole shader while it fades, per instance: --opaque-early-z)
 	var s: State = cv.far
 	if node_fresh:
 		s.node.set_instance_shader_parameter(&"f3d_lod_fade", ZoomLod.fade_in_value(now))
+		OpaqueFade.begin(s.node)
 	_zfades[cv] = [now, FADE_MERGE, mmis]
 	cv.set("merge_fading", true)
 	zfades_started += 1
@@ -1302,8 +799,10 @@ func _fade_from_merged(cv, mmis: Array) -> void:
 	var shown := ZoomLod.fade_in_value(now)
 	for mmi: MultiMeshInstance3D in mmis:
 		mmi.set_instance_shader_parameter(&"f3d_lod_fade", shown)
+		OpaqueFade.begin(mmi, Callable(cv, &"twin_swap"))
 	var s: State = cv.far
 	s.node.set_instance_shader_parameter(&"f3d_lod_fade", ZoomLod.fade_out_value(now))
+	OpaqueFade.begin(s.node)
 	_zfades[cv] = [now, FADE_UNMERGE, mmis]
 	cv.set("merge_fading", true)
 	zfades_started += 1
@@ -1323,6 +822,7 @@ func _fade_out_merged(cv) -> void:
 	var s: State = cv.far
 	var now := BeltBlur.shader_time
 	s.node.set_instance_shader_parameter(&"f3d_lod_fade", ZoomLod.fade_out_value(now))
+	OpaqueFade.begin(s.node)
 	_zfades[cv] = [now, FADE_UNMERGE, []]
 	cv.set("merge_fading", true)
 	zfades_started += 1
@@ -1338,6 +838,7 @@ func _join_fade(cv, mmis: Array) -> bool:
 	var value := ZoomLod.fade_in_value(start) if int((e as Array)[1]) == FADE_UNMERGE else ZoomLod.fade_out_value(start)
 	for m: MultiMeshInstance3D in mmis:
 		m.set_instance_shader_parameter(&"f3d_lod_fade", value)
+		OpaqueFade.begin(m, Callable(cv, &"twin_swap"))
 		((e as Array)[2] as Array).append(m)
 	return true
 
@@ -1355,9 +856,11 @@ func _zfade_end(cv) -> void:
 	for m in (e as Array)[2]:  # untyped: an element may be freed
 		if is_instance_valid(m):
 			(m as MultiMeshInstance3D).set_instance_shader_parameter(&"f3d_lod_fade", 1.0)
+			OpaqueFade.end(m)
 	var s: State = cv.far
 	if s.node != null and is_instance_valid(s.node):
 		s.node.set_instance_shader_parameter(&"f3d_lod_fade", 1.0)
+		OpaqueFade.end(s.node)
 	if int((e as Array)[1]) == FADE_MERGE:
 		if s.far and s.covers and s.full:
 			_hide_full(cv)
@@ -1401,13 +904,51 @@ static func _drop_merged(s: State) -> void:
 	s.triangles = 0
 
 
+static func _past_far_shadow_cull(cv) -> bool:
+	if cv == null:
+		return false
+	var p: Node = cv.get_parent()
+	if p == null:
+		return false
+	var sun_v: Variant = p.get("sun")
+	if not (sun_v is DirectionalLight3D):
+		return false
+	var sun := sun_v as DirectionalLight3D
+	if not sun.shadow_enabled or sun.directional_shadow_max_distance <= 0.0:
+		return false
+	var cutoff := sun.directional_shadow_max_distance * FAR_SHADOW_CULL_FRAC
+	var cv_node := cv as Node
+	if cv_node == null:
+		return false
+	var vp := cv_node.get_viewport()
+	var cam: Camera3D = vp.get_camera_3d() if cv_node.is_inside_tree() and vp != null else null
+	if cam != null:
+		var lo := Vector3(float(cv.coord.x * CHUNK), 0.0, float(cv.coord.y * CHUNK))
+		var d := cam.global_position.distance_to(cam.global_position.clamp(lo, lo + Vector3(CHUNK, 8.0, CHUNK)))
+		return d > cutoff
+	if p.has_method("focus"):
+		var fv: Variant = p.call("focus")
+		if fv is Vector2:
+			var f := fv as Vector2
+			var rect := Rect2(Vector2(cv.coord * CHUNK), Vector2(CHUNK, CHUNK))
+			return f.distance_to(f.clamp(rect.position, rect.end)) > cutoff
+	return false
+
+
+static func effective_cast(cv, cast: GeometryInstance3D.ShadowCastingSetting) -> GeometryInstance3D.ShadowCastingSetting:
+	if far_shadow_cull and cast != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF and _past_far_shadow_cull(cv):
+		return GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return cast
+
+
 ## The shadow casting the chunk's tier gives (chunk_view.gd _apply_shadows): a merged chunk inside the
 ## region whose shadows reach the view casts through its one simplified mesh.
 static func set_cast(cv, cast: GeometryInstance3D.ShadowCastingSetting) -> void:
 	var s: State = cv.far
 	s.cast = cast
-	if s.node != null and s.node.cast_shadow != cast:
-		s.node.cast_shadow = cast
+	var eff := effective_cast(cv, cast)
+	if s.node != null and s.node.cast_shadow != eff:
+		s.node.cast_shadow = eff
 
 
 ## Gathers a far chunk again and merges it.
@@ -1485,8 +1026,13 @@ static func _surface_params(material: Material) -> Dictionary:
 	return p
 
 
+static func _ensure_bake_native() -> Object:
+	return Bake._ensure_bake_native()
+
+
 ## The model's Bake when it is done; else starts it and returns null.
 func _bake_for(mesh: Mesh) -> Bake:
+	_ensure_bake_native()
 	var bake: Bake = _bakes.get(mesh)
 	if bake != null and (bake.shading == Looks.packs_shade or not bake.done):
 		return bake if bake.done else null
@@ -1555,6 +1101,7 @@ func _process(delta: float) -> void:
 	_install()
 	if not _zfades.is_empty():
 		_zfades_tick()
+	_refresh_far_shadow_cull()
 	var spent := Time.get_ticks_usec() - t0
 	main_usec += spent
 	if Probing.on:
@@ -1579,7 +1126,7 @@ static func screen_distances(cam: Camera3D, vp: Viewport, scale := 1.0) -> Vecto
 	if vp != null:
 		size = Vector2((vp as Window).size) if vp is Window else vp.get_visible_rect().size
 	var vp_scale := 1.0
-	if vp != null and vp.scaling_3d_mode != Viewport.SCALING_3D_MODE_FSR2:
+	if vp != null and not Settings.temporal_scaling_mode(vp):
 		vp_scale = vp.scaling_3d_scale
 	var pixels := BeltLods.view_pixels(size, vp_scale, cam.keep_aspect == Camera3D.KEEP_WIDTH)
 	var focal := pixels / maxf(2.0 * tan(deg_to_rad(cam.fov) * 0.5), 0.001)
@@ -1654,6 +1201,7 @@ func reset_decide() -> void:
 	_prev_runs_coarse_full.clear()
 	_pass_todo = []
 	_pass_next = 0
+	_covered.clear()
 	_waiting_dirty = false
 	_waiting_more = false
 	_waiting_last_len = 0
@@ -1684,72 +1232,39 @@ func note_unloaded(cv) -> void:
 	_decide_count = maxi(_decide_count - 1, 0)
 	if cv != null:
 		_decide_queued.erase(cv.coord)
+		_covered.erase(cv.coord)
 		if cv.far.far:
 			_far_count = maxi(_far_count - 1, 0)
 
 
-static func _circle_row_run_3d(cx: float, cy: float, cz: float, y_lo: float, y_hi: float, thresh: float, ry: int) -> Vector2i:
-	var dy := y_lo - cy if cy < y_lo else (cy - y_hi if cy > y_hi else 0.0)
-	var z0 := float(ry * CHUNK)
-	var dz := z0 - cz if cz < z0 else (cz - (z0 + float(CHUNK)) if cz > z0 + float(CHUNK) else 0.0)
-	var r2 := thresh * thresh - dy * dy - dz * dz
-	if r2 < 0.0:
-		return Vector2i(1, 0)
-	var rx := sqrt(r2)
-	return Vector2i(ceili((cx - rx) / float(CHUNK)) - 1, floori((cx + rx) / float(CHUNK)))
-
-
-func _decide_enqueue_span(row: Dictionary, ry: int, x0: int, x1: int) -> void:
-	if x0 > x1 or row.is_empty():
+func _run_annulus_diff(rows: Dictionary, at: Vector3, close_merge: bool, collect: bool) -> void:
+	var nat: Object = _ensure_bake_native()
+	if nat == null:
 		return
-	if x1 - x0 + 1 <= row.size():
-		for x in range(x0, x1 + 1):
-			if row.has(x):
-				var c := Vector2i(x, ry)
-				if not _decide_queued.has(c):
-					_decide_queued[c] = true
-					_pass_todo.append(c)
-	else:
-		for x: int in row:
-			if x >= x0 and x <= x1:
-				var c := Vector2i(x, ry)
-				if not _decide_queued.has(c):
-					_decide_queued[c] = true
-					_pass_todo.append(c)
-
-
-func _diff_circle_runs(rows: Dictionary, prev_runs: Dictionary, cx: float, cy: float, cz: float,
-		y_lo: float, y_hi: float, thresh: float, collect: bool) -> Dictionary:
-	var next_runs := {}
-	for ry: int in rows:
-		var now_run := _circle_row_run_3d(cx, cy, cz, y_lo, y_hi, thresh, ry)
-		next_runs[ry] = now_run
-		if not collect:
-			continue
-		var was_run: Vector2i = prev_runs.get(ry, Vector2i(1, 0))
-		if now_run == was_run:
-			continue
-		var row: Dictionary = rows[ry]
-		var was_empty := was_run.x > was_run.y
-		var now_empty := now_run.x > now_run.y
-		if was_empty:
-			_decide_enqueue_span(row, ry, now_run.x - 1, now_run.y + 1)
-		elif now_empty:
-			_decide_enqueue_span(row, ry, was_run.x - 1, was_run.y + 1)
-		elif was_run.y < now_run.x or now_run.y < was_run.x:
-			_decide_enqueue_span(row, ry, was_run.x - 1, was_run.y + 1)
-			_decide_enqueue_span(row, ry, now_run.x - 1, now_run.y + 1)
-		else:
-			var lo0 := mini(was_run.x, now_run.x) - 1
-			var hi0 := maxi(was_run.x, now_run.x) + 1
-			var lo1 := mini(was_run.y, now_run.y) - 1
-			var hi1 := maxi(was_run.y, now_run.y) + 1
-			if hi0 >= lo1 - 1:
-				_decide_enqueue_span(row, ry, lo0, hi1)
-			else:
-				_decide_enqueue_span(row, ry, lo0, hi0)
-				_decide_enqueue_span(row, ry, lo1, hi1)
-	return next_runs
+	var prev_runs := {
+		"from": _prev_runs_from,
+		"full": _prev_runs_full,
+		"coarse_from": _prev_runs_coarse_from,
+		"coarse_full": _prev_runs_coarse_full,
+		"near": _prev_runs_near,
+		"far_focus": _prev_runs_far_focus,
+	}
+	var res: Dictionary = nat.call("diff_annulus_runs", rows, prev_runs, at, _pass_focus,
+		_pass_from, _pass_full, _pass_coarse_from, _pass_coarse_full,
+		_pass_near_focus, _pass_near_slack, far_coarse, close_merge, collect,
+		world.chunks, _decide_added)
+	var next_runs: Dictionary = res["runs"]
+	_prev_runs_from = next_runs["from"]
+	_prev_runs_full = next_runs["full"]
+	_prev_runs_coarse_from = next_runs["coarse_from"]
+	_prev_runs_coarse_full = next_runs["coarse_full"]
+	_prev_runs_near = next_runs["near"]
+	_prev_runs_far_focus = next_runs["far_focus"]
+	if collect:
+		_pass_todo = res["todo"]
+		_pass_next = 0
+		_decide_queued = res["queued"]
+		_decide_added.clear()
 
 
 ## Which chunks are far: by screen size (MERGE_BELOW_PX / FULL_ABOVE_PX, S9) when a camera is active,
@@ -1845,7 +1360,7 @@ func _decide(delta: float, use_budget := false) -> void:
 			if vp != null:
 				size = Vector2((vp as Window).size) if vp is Window else vp.get_visible_rect().size
 			var scale := 1.0
-			if vp != null and vp.scaling_3d_mode != Viewport.SCALING_3D_MODE_FSR2:
+			if vp != null and not Settings.temporal_scaling_mode(vp):
 				scale = vp.scaling_3d_scale
 			var pixels := BeltLods.view_pixels(size, scale, cam.keep_aspect == Camera3D.KEEP_WIDTH)
 			var px := pixels / maxf(cam.size, 0.001)
@@ -1882,29 +1397,7 @@ func _decide(delta: float, use_budget := false) -> void:
 		and _pass_points.is_empty()
 	if use_rows:
 		_decide_incremental = true
-		_pass_todo = []
-		_pass_next = 0
-		_decide_queued.clear()
-		var rows: Dictionary = world.chunks_by_row()
-		_prev_runs_from = _diff_circle_runs(rows, _prev_runs_from, at.x, at.y, at.z, 0.0, 8.0, _pass_from, true)
-		_prev_runs_full = _diff_circle_runs(rows, _prev_runs_full, at.x, at.y, at.z, 0.0, 8.0, _pass_full, true)
-		if far_coarse:
-			_prev_runs_coarse_from = _diff_circle_runs(rows, _prev_runs_coarse_from, at.x, at.y, at.z, 0.0, 8.0, _pass_coarse_from, true)
-			_prev_runs_coarse_full = _diff_circle_runs(rows, _prev_runs_coarse_full, at.x, at.y, at.z, 0.0, 8.0, _pass_coarse_full, true)
-		else:
-			_prev_runs_coarse_from.clear()
-			_prev_runs_coarse_full.clear()
-		if close_merge:
-			_prev_runs_near.clear()
-			_prev_runs_far_focus.clear()
-		else:
-			_prev_runs_near = _diff_circle_runs(rows, _prev_runs_near, _pass_focus.x, 0.0, _pass_focus.y, 0.0, 0.0, _pass_near_focus, true)
-			_prev_runs_far_focus = _diff_circle_runs(rows, _prev_runs_far_focus, _pass_focus.x, 0.0, _pass_focus.y, 0.0, 0.0, _pass_near_focus + _pass_near_slack, true)
-		for ac: Vector2i in _decide_added:
-			if world.chunks.has(ac) and not _decide_queued.has(ac):
-				_decide_queued[ac] = true
-				_pass_todo.append(ac)
-		_decide_added.clear()
+		_run_annulus_diff(world.chunks_by_row(), at, close_merge, true)
 	else:
 		_decide_incremental = false
 		_far_count = 0
@@ -1919,21 +1412,13 @@ func _decide(delta: float, use_budget := false) -> void:
 		_decide_prev_from = _pass_from
 		_decide_prev_full = _pass_full
 		if _decide_prev_valid:
-			var rows: Dictionary = world.chunks_by_row()
-			_prev_runs_from = _diff_circle_runs(rows, {}, at.x, at.y, at.z, 0.0, 8.0, _pass_from, false)
-			_prev_runs_full = _diff_circle_runs(rows, {}, at.x, at.y, at.z, 0.0, 8.0, _pass_full, false)
-			if far_coarse:
-				_prev_runs_coarse_from = _diff_circle_runs(rows, {}, at.x, at.y, at.z, 0.0, 8.0, _pass_coarse_from, false)
-				_prev_runs_coarse_full = _diff_circle_runs(rows, {}, at.x, at.y, at.z, 0.0, 8.0, _pass_coarse_full, false)
-			else:
-				_prev_runs_coarse_from.clear()
-				_prev_runs_coarse_full.clear()
-			if close_merge:
-				_prev_runs_near.clear()
-				_prev_runs_far_focus.clear()
-			else:
-				_prev_runs_near = _diff_circle_runs(rows, {}, _pass_focus.x, 0.0, _pass_focus.y, 0.0, 0.0, _pass_near_focus, false)
-				_prev_runs_far_focus = _diff_circle_runs(rows, {}, _pass_focus.x, 0.0, _pass_focus.y, 0.0, 0.0, _pass_near_focus + _pass_near_slack, false)
+			_prev_runs_from.clear()
+			_prev_runs_full.clear()
+			_prev_runs_coarse_from.clear()
+			_prev_runs_coarse_full.clear()
+			_prev_runs_near.clear()
+			_prev_runs_far_focus.clear()
+			_run_annulus_diff(world.chunks_by_row(), at, close_merge, false)
 		else:
 			_prev_runs_from.clear()
 			_prev_runs_full.clear()
@@ -1974,6 +1459,9 @@ var _ahead_gen := -1
 var _pass_near_slack := SLACK * 0.5
 var _pass_ortho := false
 var _pass_ortho_far := false
+var _covered := {}  # Vector2i coord -> ChunkView with active merged node
+var _shadow_cull_cam := Vector3.INF
+var _shadow_cull_dist := -1.0
 ## --zoom-lod in an orthographic view: whether its tiles were small enough to merge at the last look (the band).
 var _zoom_ortho_far := false
 ## --zoom-lod: pixels a tile at the character (the camera's distance to it) at the last look.
@@ -1983,61 +1471,44 @@ var _zoom_last := false
 
 func _decide_slice(until_usec := 0, use_budget := false, t0 := 0) -> void:
 	var start_usec := t0 if t0 > 0 else Time.get_ticks_usec()
-	var at := _pass_at
-	var focus := _pass_focus
-	var from := _pass_from
-	var full := _pass_full
 	var stop := mini(_pass_next + DECIDE_SLICE, _pass_todo.size())
 	if _slice_limit >= 0:
 		stop = mini(stop, _slice_limit)
-	var processed := 0
-	while _pass_next < stop:
-		if until_usec > 0 and processed > 0 and (processed & 63) == 0 and Time.get_ticks_usec() >= until_usec:
-			break
-		processed += 1
-		var c: Vector2i = _pass_todo[_pass_next]
-		_pass_next += 1
-		if _decide_incremental:
-			_decide_queued.erase(c)
-		var cv = world.chunks.get(c)
-		if cv == null:
+	var nat: Object = _ensure_bake_native()
+	if nat == null:
+		return
+	var cfg := {
+		"enabled": enabled,
+		"merge_from": merge_from,
+		"from": _pass_from,
+		"full": _pass_full,
+		"coarse_from": _pass_coarse_from,
+		"coarse_full": _pass_coarse_full,
+		"near_focus": _pass_near_focus,
+		"near_slack": _pass_near_slack,
+		"ortho": _pass_ortho,
+		"ortho_far": _pass_ortho_far,
+		"far_coarse": far_coarse,
+		"incremental": _decide_incremental,
+	}
+	var res: Dictionary = nat.call("decide_slice", _pass_todo, _pass_next, stop, world.chunks,
+		_pass_at, _pass_focus, PackedVector3Array(_pass_points), PackedVector2Array(_pass_looks), cfg, until_usec)
+	_pass_next = int(res["next"])
+	if not _decide_incremental:
+		_far_count += int(res["far_add"])
+	var transitions: Array = res["transitions"]
+	for tr: Array in transitions:
+		var cv = tr[0]
+		var s: State = tr[1]
+		var mode: int = int(tr[2])
+		var want_coarse: bool = bool(tr[3])
+		var c: Vector2i = tr[4]
+		if mode == 2:
+			s.coarse = want_coarse
+			if cv.loaded:
+				ask(cv)
 			continue
-		var s: State = cv.far
-		var rect := Rect2(Vector2(c * CHUNK), Vector2(CHUNK, CHUNK))
-		var lo := Vector3(rect.position.x, 0.0, rect.position.y)
-		var d := at.distance_to(at.clamp(lo, lo + Vector3(CHUNK, 8.0, CHUNK)))
-		var far := s.far
-		var near_focus := focus.distance_to(focus.clamp(rect.position, rect.end))
-		for pp: Vector3 in _pass_points:
-			d = minf(d, pp.distance_to(pp.clamp(lo, lo + Vector3(CHUNK, 8.0, CHUNK))))
-		for pl: Vector2 in _pass_looks:
-			near_focus = minf(near_focus, pl.distance_to(pl.clamp(rect.position, rect.end)))
-		if merge_from > 0.0 and merge_from < NEAR_FOCUS:
-			near_focus = INF  # --far-merge-from under NEAR_FOCUS: merged up close, for screenshots
-		if not enabled or near_focus < _pass_near_focus:
-			far = false
-		elif _pass_ortho:
-			far = _pass_ortho_far and near_focus > _pass_near_focus + _pass_near_slack
-		elif d > from and near_focus > _pass_near_focus + _pass_near_slack:
-			far = true
-		elif d < full:
-			far = false
-		if not _decide_incremental and far:
-			_far_count += 1
-		var want_coarse := false
-		if far and far_coarse and not _pass_ortho:
-			if d > _pass_coarse_from:
-				want_coarse = true
-			elif d < _pass_coarse_full:
-				want_coarse = false
-			else:
-				want_coarse = s.coarse
-		if far == s.far:
-			if far and want_coarse != s.coarse:
-				s.coarse = want_coarse
-				if cv.loaded:
-					ask(cv)
-			continue
+		var far := mode == 1
 		if _decide_incremental:
 			_far_count = maxi(_far_count + (1 if far else -1), 0)
 		if not _zfades.is_empty():
@@ -2137,19 +1608,9 @@ func _collect() -> void:
 				s.tinted = []
 				fresh.append([cv, s.serial])
 		_asked.clear()
-		var nearer := func(a: Array, b: Array) -> bool:
-			var va := is_instance_valid(a[0])
-			var vb := is_instance_valid(b[0])
-			if not va or not vb:
-				return va and not vb
-			var sa: State = a[0].far
-			var sb: State = b[0].far
-			var ua := not sa.covers and not sa.full
-			var ub := not sb.covers and not sb.full
-			if ua != ub:
-				return ua
-			return (Vector2(a[0].coord * CHUNK) - focus).length_squared() < (Vector2(b[0].coord * CHUNK) - focus).length_squared()
-		fresh.sort_custom(nearer)
+		var nat: Object = _ensure_bake_native()
+		if nat != null:
+			fresh = nat.call("sort_far_priority", fresh, focus)
 		var has_urgent := fresh.any(func(e: Array) -> bool: return not e[0].far.covers and not e[0].far.full)
 		if has_urgent:
 			var live: Array = []
@@ -2159,7 +1620,8 @@ func _collect() -> void:
 				else:
 					_drop_job(e)
 			_collecting = fresh + live
-			_collecting.sort_custom(nearer)
+			if nat != null:
+				_collecting = nat.call("sort_far_priority", _collecting, focus)
 		else:
 			_collecting.append_array(fresh)
 	var started := Time.get_ticks_usec()
@@ -2202,10 +1664,6 @@ func _collect() -> void:
 				else:
 					entry = [cv, entry[1], JobPool.submit(Callable(job[0], &"run"), JobPool.FAR, "far gather", job[0]), job[0], job[1]]
 					_collecting[0] = entry
-			elif not native and fill_from_lists(cv, s):
-				s.recs = cv.draw_lists.far_slow
-				s.incomplete = s.incomplete or not cv.draw_lists.complete()
-				cv.count("far_from_lists")
 			else:
 				s.recs = cv.entities.values()
 			cv.count("us_far_fill", Time.get_ticks_usec() - tf)
@@ -2356,41 +1814,6 @@ func _current(entry: Array, phase: int) -> bool:
 	return s.far and s.serial == int(entry[1]) and s.phase == phase
 
 
-## The chunk's groups from what its last build kept (chunk_view.gd DrawLists, collect_cache): its records
-## drawn with a model of their own, a model at a time; those it lists in `far_slow` are read one by one
-## after (_gather). False when it has no kept lists or they are out of date: every record read.
-func fill_from_lists(cv, s: State) -> bool:
-	var lists = cv.get("draw_lists")
-	if lists == null or cv.building or world == null:
-		return false
-	# Built again for a change it holds, not yet done (world.gd _dirty true): its records, not the lists.
-	var dirty = world.get("_dirty")
-	if dirty is Dictionary and (dirty as Dictionary).get(cv.coord, false) == true:
-		return false
-	if not cv.lists_valid(world.protos, null):
-		return false
-	for mesh: Mesh in lists.far_xf:
-		var ptype: String = lists.far_type[mesh]
-		if _kept_type(ptype) or not bakeable(mesh):
-			continue
-		var xforms: Array = lists.far_xf[mesh]
-		if s.groups.has(mesh):
-			for x: Transform3D in xforms:
-				_add(s, mesh, x)
-		else:
-			s.groups[mesh] = xforms  # (shared: copied before anything is added to it)
-			s.shared[mesh] = true
-		if ptype == "tree" or ptype == "plant":
-			s.nature[mesh] = true
-		for part: ModelLibrary.AnimPart in lists.far_parts[mesh]:
-			# Parts at rest; lit parts (signal lenses) show only by state.
-			if part.lit or part.mesh == null or not bakeable(part.mesh):
-				continue
-			for x: Transform3D in xforms:
-				_add(s, part.mesh, Transform3D(Basis.IDENTITY, x.origin) if part.upright else x)
-	return true
-
-
 ## One entity into its chunk's groups, as chunk_view.gd build_entities would draw it (merges() true).
 func _gather(cv, s: State, rec) -> void:
 	var protos = world.protos
@@ -2514,19 +1937,9 @@ func _start_merges() -> void:
 				live.append(e)
 		_waiting = live
 	if _waiting.size() > 1 and (changed or list_dirty or _waiting_sort_focus.distance_squared_to(focus) >= 256.0):
-		var merge_cmp := func(a: Array, b: Array) -> bool:
-			var va := is_instance_valid(a[0])
-			var vb := is_instance_valid(b[0])
-			if not va or not vb:
-				return va and not vb
-			var sa: State = a[0].far
-			var sb: State = b[0].far
-			var ua := not sa.covers and not sa.full
-			var ub := not sb.covers and not sb.full
-			if ua != ub:
-				return ua
-			return (Vector2(a[0].coord * CHUNK) - focus).length_squared() < (Vector2(b[0].coord * CHUNK) - focus).length_squared()
-		_waiting.sort_custom(merge_cmp)
+		var nat: Object = _ensure_bake_native()
+		if nat != null:
+			_waiting = nat.call("sort_far_priority", _waiting, focus)
 		_waiting_sort_focus = focus
 	_waiting_dirty = false
 	var i := 0
@@ -2672,6 +2085,27 @@ func _probe_made() -> void:
 			entry[2].count("far_made_kb", int(FarMergeCache.mesh_bytes(m.vertices, m.triangles) / 1024))
 
 
+func _refresh_far_shadow_cull() -> void:
+	if not far_shadow_cull or _covered.is_empty():
+		return
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
+	var sun_v: Variant = world.get("sun") if world != null else null
+	var max_d := (sun_v as DirectionalLight3D).directional_shadow_max_distance if sun_v is DirectionalLight3D else -1.0
+	var cam_pos := cam.global_position if cam != null else Vector3.ZERO
+	if is_equal_approx(max_d, _shadow_cull_dist) and cam_pos.distance_squared_to(_shadow_cull_cam) < 16.0:
+		return
+	_shadow_cull_dist = max_d
+	_shadow_cull_cam = cam_pos
+	for coord in _covered.keys():
+		var cv = _covered[coord]
+		if not is_instance_valid(cv) or cv.far.node == null:
+			_covered.erase(coord)
+			continue
+		var eff := effective_cast(cv, cv.far.cast)
+		if cv.far.node.cast_shadow != eff:
+			cv.far.node.cast_shadow = eff
+
+
 ## A merge (made, read from disk or kept) as the chunk's merged mesh; a made or read one kept (FarMergeCache).
 func _put_in(cv, merge: Merge) -> void:
 	var s: State = cv.far
@@ -2680,15 +2114,20 @@ func _put_in(cv, merge: Merge) -> void:
 	if s.node == null:
 		s.node = MeshInstance3D.new()
 		s.node.name = "Merged"
-		s.node.cast_shadow = s.cast
+		s.node.cast_shadow = effective_cast(cv, s.cast)
 		cv.add_child(s.node)
 		t = _fi(&"fi_node", t)
+	else:
+		var eff_c := effective_cast(cv, s.cast)
+		if s.node.cast_shadow != eff_c:
+			s.node.cast_shadow = eff_c
+	_covered[cv.coord] = cv
 	var node_fresh := not (s.node.visible and s.node.mesh != null)
 	if s.node.mesh != null and s.node.mesh != merge.mesh:
 		FreeLater.resource(s.node.mesh)  # the old merged mesh's buffers go in a later frame's slice (a kept one stays)
 	s.node.mesh = merge.mesh
 	t = _fi(&"fi_mesh", t)
-	GroundHeight.hold_mesh(s.node)  # on hills, room for their lift
+	GroundHeight.hold_mesh(s.node, merge.aabb if Merge.aabb_on else AABB())  # on hills, room for their lift
 	t = _fi(&"fi_hold", t)
 	s.triangles = merge.triangles
 	s.covers = true
@@ -2720,6 +2159,7 @@ func _put_in(cv, merge: Merge) -> void:
 		var e := FarMergeCache.Entry.new()
 		e.key = merge.cache_key
 		e.mesh = merge.mesh
+		e.aabb = merge.aabb
 		e.triangles = merge.triangles
 		e.counts = s.counts
 		e.placeholders = s.placeholders
@@ -2758,7 +2198,7 @@ func _cache_global() -> Array:
 	var protos = world.protos if world != null else null
 	return [ModelLibrary.layout_generation, ModelPacks.version, ModelLods.quality_name, ModelLods.lod_threshold,
 		Looks.packs_shade, far_trees, keep_inserters, far_coarse, SpriteStandins.in_use(),
-		protos.get_instance_id() if protos != null else 0, merge_from, merge_cap, merge_sooner]
+		protos.get_instance_id() if protos != null else 0, merge_from, merge_cap, merge_sooner, turret_color]
 
 
 ## The chunk unchanged since its last merge, that merge still kept: put in again with no gather, bake or merge.
@@ -2781,6 +2221,7 @@ func _ready_from(cv, s: State, e: FarMergeCache.Entry, counts: Dictionary, place
 	var merge := Merge.new()
 	merge.serial = s.serial
 	merge.mesh = e.mesh
+	merge.aabb = e.aabb
 	merge.triangles = e.triangles
 	merge.cache_key = e.key
 	merge.from_cache = true

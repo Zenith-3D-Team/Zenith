@@ -5,7 +5,7 @@
 --   {who = 1}    answered with {client, player_index, unit}: the client, its player, its character
 --   {flood = n}  sends n messages back; how many the bridge took is in linktest.get's `flood`
 --   {big = 1}    sends one over 4 KB; the bridge's answer is in linktest.get's `big`
---   {boom = 1}   fails with an error (what a companion's own bug does to the bridge: live_check --only sprint)
+--   {boom = 1}   fails with an error (what a companion's own bug does to the bridge: a live_check run with it)
 -- remote.call("linktest", "get") returns its counts as JSON, for RCON.
 --
 -- As every such mod must: the event ids come from the bridge in on_init and on_load (they aren't

@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import json
 import math
-import os
 import pathlib
 import shutil
 import subprocess
@@ -117,6 +116,118 @@ rcon.print(f.unit_number)""".replace("\n", " "))
         live_lib.mod_lua(f'for _, e in pairs(storage.f3d.puppet.surface.find_entities_filtered({{ area = {{ {{ {x0 - 30}, {y0 - 30} }}, '
                 f'{{ {x0 + 30}, {y0 + 30} }} }}, name = {{ "steel-furnace", "chemical-plant", "oil-refinery", "assembling-machine-2", "recycler", '
                 f'"assembling-machine-3", "lab", "beacon", "gun-turret", "rocket-turret", "locomotive", "straight-rail" }} }})) do e.destroy() end rcon.print("ok")')
+
+
+def check_alt_now(c, hello):
+    """alt_now (/f3d-perf, Q list): with Alt-mode on, a chest's `ac` row follows a Ctrl+click take, a take through its
+    window and a fast replace (wooden -> iron chest through the client's own build, contents kept) at once, not at the
+    next round. Each is timed from the command to the row (and to the command's own `inv` reply), with the switch on
+    and off; when the old chest's [unit] came (INFO)."""
+    if not live_lib.clean_spot(c, hello, half=10):
+        live_lib.report(False, "alt_now: no clean spot found", live_lib.SPOT_WHY)
+        return
+    hello_now = hello[1]
+    x0, y0 = int(c.me["x"] / 256), int(c.me["y"] / 256)
+    cx, cy = x0 + 2.5, y0 + 0.5
+    wanted = [[x // 32, y // 32] for x in (x0 - 32, x0, x0 + 32) for y in (y0 - 32, y0, y0 + 32)]
+    c.send({"t": "sub", "c": wanted})
+    c.pump(1.0, every=(1.0, hello_now))
+
+    def fx(v):
+        return int(v * 256)
+
+    def chest(name):
+        out = live_lib.mod_lua(f"""
+local c = storage.f3d.puppet local s = c.surface
+for _, e in pairs(s.find_entities_filtered({{ position = {{ {cx}, {cy} }}, radius = 0.6, type = "container" }})) do e.destroy() end
+local e = s.create_entity({{ name = "{name}", position = {{ {cx}, {cy} }}, force = c.force, raise_built = true }})
+e.insert({{ name = "iron-plate", count = 50 }}) e.insert({{ name = "coal", count = 20 }})
+rcon.print(e.unit_number)""".replace("\n", " "))
+        return int(out) if out.isdigit() else 0
+
+    def timed(cmd, unit, until_row):
+        """Seconds from sending `cmd` to its `inv` reply and to the first `ac` row for `unit` that until_row accepts."""
+        t0 = time.time()
+        c.send(cmd)
+        t_inv = t_row = None
+        row = None
+        end = t0 + 6.0
+        while time.time() < end and t_row is None:
+            for m in c.pump(0.05):
+                if m.get("t") == "inv" and t_inv is None:
+                    t_inv = time.time() - t0
+                if m.get("t") == "ac":
+                    for r in m["l"]:
+                        if r[0] == unit and until_row(r) and t_row is None:
+                            t_row, row = time.time() - t0, r
+        return t_inv, t_row, row
+
+    def run(on, g):
+        live_lib.mod_lua(f'storage.f3d_perf = storage.f3d_perf or {{}} storage.f3d_perf.alt_now = {"true" if on else "false"} rcon.print("ok")')
+        unit = chest("wooden-chest")
+        c.send({"t": "altc", "on": 1, "g": g})
+        msgs = c.pump(3.4, every=(1.0, hello_now))  # (not a whole number of rounds: off, the take lands mid-round)
+        first = [r for m in msgs if m.get("t") == "ac" and m.get("g") == g for r in m["l"] if r[0] == unit]
+        res = {"first": first[-1] if first else None}
+        res["fast"] = timed({"t": "fast", "u": unit, "p": c.proto_id("wooden-chest"), "x": fx(cx), "y": fx(cy), "half": 0},
+                            unit, lambda r: len(r) == 1)
+        c.pump(1.5, every=(1.0, hello_now))
+        live_lib.mod_lua(f'local e = storage.f3d.puppet.surface.find_entities_filtered({{ position = {{ {cx}, {cy} }}, radius = 0.6, type = "container" }})[1] '
+                         'e.insert({ name = "stone", count = 10 }) e.insert({ name = "wood", count = 5 }) rcon.print("ok")')
+        c.pump(2.5, every=(1.0, hello_now))
+        c.send({"t": "open", "u": unit, "p": c.proto_id("wooden-chest"), "x": fx(cx), "y": fx(cy)})
+        c.pump(0.5, every=(1.0, hello_now))
+        res["window"] = timed({"t": "take", "u": unit, "inv": "chest", "item": "stone", "n": 10}, unit,
+                              lambda r: len(r) >= 2 and r[1] == "wood")
+        c.send({"t": "close"})
+        c.pump(1.5, every=(1.0, hello_now))
+        live_lib.mod_lua('storage.f3d.puppet.insert({ name = "iron-chest", count = 1 }) rcon.print("ok")')
+        c.pump(0.3)
+        t0 = time.time()
+        c.send({"t": "build", "item": "iron-chest", "x": fx(cx), "y": fx(cy), "d": 0})
+        new_unit = None
+        t_new = t_gone = None
+        new_row = None
+        while time.time() - t0 < 6.0 and (t_new is None or t_gone is None):
+            for m in c.pump(0.05):
+                if m.get("t") == "ac":
+                    for r in m["l"]:
+                        if r == [unit] and t_gone is None:
+                            t_gone = time.time() - t0
+                        elif r[0] != unit and len(r) >= 2 and t_new is None:
+                            new_unit, new_row, t_new = r[0], r, time.time() - t0
+        res["replace"] = (t_new, new_row, t_gone)
+        res["replaced"] = live_lib.mod_lua(f'local e = storage.f3d.puppet.surface.find_entities_filtered({{ position = {{ {cx}, {cy} }}, radius = 0.6, type = "container" }})[1] '
+                                           'rcon.print(e and (e.name .. " " .. e.unit_number) or "none")')
+        c.send({"t": "altc", "on": 0})
+        c.pump(0.5, every=(1.0, hello_now))
+        live_lib.mod_lua(f'for _, e in pairs(storage.f3d.puppet.surface.find_entities_filtered({{ position = {{ {cx}, {cy} }}, radius = 0.6, type = "container" }})) do e.destroy() end '
+                         'storage.f3d_perf.alt_now = nil rcon.print("ok")')
+        return res
+
+    def ms(v):
+        return "none" if v is None else f"{v * 1000:.0f} ms"
+
+    on = run(True, 61)
+    off = run(False, 62)
+    for name, r in (("on", on), ("off", off)):
+        print(f"  alt_now {name}: first {r['first']}; Ctrl+click inv {ms(r['fast'][0])} ac {ms(r['fast'][1])}; "
+              f"window inv {ms(r['window'][0])} ac {ms(r['window'][1])}; replace new {ms(r['replace'][0])} {r['replace'][1]} "
+              f"old gone {ms(r['replace'][2])}; at the spot: {r['replaced']}")
+    live_lib.report(on["first"] and on["first"][1] == "iron-plate", "alt_now: the chest's icons sent with Alt-mode on", str(on["first"]))
+    near = 0.15  # about 9 ticks: the command's own reply, the read on the tick after, the datagram
+    live_lib.report(on["fast"][1] is not None and on["fast"][1] < near,
+                    "alt_now: Ctrl+click emptying a chest clears its Alt-mode icon at once (as the inventory reply)",
+                    f"ac {ms(on['fast'][1])}, inv {ms(on['fast'][0])}; off: ac {ms(off['fast'][1])}")
+    live_lib.report(on["window"][1] is not None and on["window"][1] < near,
+                    "alt_now: a take through the chest's window changes its icons at once",
+                    f"ac {ms(on['window'][1])}, inv {ms(on['window'][0])}; off: ac {ms(off['window'][1])}")
+    live_lib.report(on["replace"][0] is not None and on["replace"][0] < near and on["replaced"].startswith("iron-chest")
+                    and on["window"][2] is not None and on["replace"][1][1:] == on["window"][2][1:],
+                    "alt_now: a fast-replaced chest (wooden -> iron, contents kept) shows its icons at once",
+                    f"{ms(on['replace'][0])} {on['replace'][1]} ({on['replaced']}); off: {ms(off['replace'][0])}")
+    # (Factorio raises no mined event for the replaced chest: its row goes at the round's end, its record at once.)
+    print(f"  INFO alt_now: the replaced chest's [unit] row after {ms(on['replace'][2])} (off: {ms(off['replace'][2])})")
 
 
 def check_alt_machines(c, hello_now, x0, y0):
@@ -1504,10 +1615,11 @@ def client_pipelines(records, eprops, types):
 def client_own_pipelines(records, c):
     """N9: client/tests/pipeline_predict.tscn (the client's pipeline_marks.gd, headless, muted) on these records:
     {unit: pipeline number}, or None without Godot."""
-    import shutil
-    import subprocess
-    import tempfile
-    godot = live_lib.GODOT or os.environ.get("GODOT") or shutil.which("godot") or shutil.which("godot4")
+    import sys
+    if str(live_lib.REPO / "tools") not in sys.path:
+        sys.path.insert(0, str(live_lib.REPO / "tools"))
+    import check  # noqa: E402  (Godot 4.8: $GODOT, else our 4.8 build)
+    godot = live_lib.GODOT or check.godot_path()
     if not godot:
         return None
     client = live_lib.REPO / "client"
@@ -1529,7 +1641,7 @@ def check_pipe_vis(c, hello):
     and a pipe beside the line, which the game joins to it: pipes connect on every side) is built, its chunks' records
     read, and the client's rule is compared with the game's own LuaFluidBox.get_fluid_segment_id for every pipe, pipe to
     ground and tank: the rule in Python (client_pipelines), and the client's own pipeline_marks.gd run on the same
-    records (tests/pipeline_predict.tscn, when Godot is found: --godot, $GODOT or godot on PATH). A pipe without a
+    records (tests/pipeline_predict.tscn, when Godot 4.8 is found: --godot, $GODOT or our 4.8 build). A pipe without a
     segment id (nil, or an error reading it) fails. Printed: whether the boiler's pass-through joins its two pipes into
     one segment (the client stops at machines)."""
     live_lib.clear_enemies()
@@ -1620,7 +1732,7 @@ rcon.print(table.concat(r, ' '))""".replace("\n", " "))
     compare(group, "the client's rule (in Python)")
     own = client_own_pipelines(list(records.values()), c)
     if own is None:
-        print("  INFO N9: Godot not found (--godot, $GODOT, godot on PATH): the client's own pipeline_marks.gd not run")
+        print("  INFO N9: Godot 4.8 not found (--godot, $GODOT, our 4.8 build): the client's own pipeline_marks.gd not run")
     else:
         compare(own, "the client's own pipeline_marks.gd")
     boiler_pipes = [u for u in game if names[u] == "pipe"][-2:]

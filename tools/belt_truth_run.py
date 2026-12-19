@@ -2,6 +2,7 @@
 
     python tools/belt_truth.py [--size 36] [--window 1920x1080] [--fps-cap 120] [--priority below] [--record-s 25] [--settle 12] [--stations A,B]
         [--client-arg=<switch> ...] [--bridge "<name> <value>" ...] [--out <dir>] [--keep-data]
+        [--parallel-import on|off] [--client-early on|off]
     python tools/belt_truth.py --compare "<client switches A>" "<client switches B>"   (two runs, side by side)
     python tools/belt_truth.py --save <copy of a save> --at x,y [--surface nauvis] [--size 36]
     python tools/belt_truth.py --analyze <run dir>     (the report of a kept run again, no window)
@@ -15,12 +16,27 @@ item on every lane in the station's regions every tick, and the client is told t
 seconds (and a burst of frames when a packed row shows a gap). Then both stop, and the comparison
 (tools/belt_truth_compare.py) prints a table per region with a PASS/FAIL; the exit code is 1 on FAIL.
 
+Start-up (each run prints `[phases]` and keeps them in run.json as `phases_s`; measured: the map and track take
+about 4 s, a fresh worktree's import 43 s, the client's boot to its join 14 s, the first view's load 18 s):
+  --parallel-import on (default; off = the client's import after the track is built): a fresh worktree's `godot
+    --import` runs while the scratch server starts and the track builds.
+  --fast-analysis auto (default; on / off): the comparison with numpy (the main checkout's venv), 7-10x faster than pure
+    Python (a 5-station track run: 23 s against 161 s, longer than the run itself); auto = on for the track, off for
+    --save runs, whose rows differ a little with numpy.
+  --lock-hold run (default; each = per run, as before): a --repeat/--compare command keeps the window lock across its runs.
+  --client-early on (off is the default: the client starts after the server and the track are up; on saves 2-6 s but was not shown harmless to packed-row holes): the client starts as
+    the server process does and its boot overlaps the server's start/load (a --save base loads for a while); it joins
+    when it is up. Not used with --bridge options (they must be set before the join) or for --compare/--repeat runs
+    that change nothing of this. Every run still starts a new server and a new client, so each starts cold from the
+    same state: a built track is not kept (it cost 0.2 s) and nothing is reused between runs.
+
 Before any server or window it takes art-src/alt/runs/window.lock (exclusive create, the branch inside; another
 owner's lock is waited for while its processes live, up to --lock-wait s), and deletes it at the end.
 """
 
 import argparse
 import collections
+import copy
 import json
 import os
 import pathlib
@@ -35,6 +51,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import belt_truth_compare as C  # noqa: E402
+import belt_truth_session as S  # noqa: E402
 import belt_truth_track as T  # noqa: E402
 
 C.LONE_REGIONS.update(T.LONE)  # (the Z-drop loop: gated on lone items vanishing)
@@ -68,43 +85,156 @@ LOCK = main_checkout() / "art-src" / "alt" / "runs" / "window.lock"
 
 # --- the shared window lock ------------------------------------------------------------------------------
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _K32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _K32.OpenProcess.restype = wintypes.HANDLE
+    _K32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _K32.WaitForSingleObject.restype = wintypes.DWORD
+    _K32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _K32.GetExitCodeProcess.restype = wintypes.BOOL
+    _K32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _K32.CloseHandle.restype = wintypes.BOOL
+    _WIN_SYNC_QUERY = 0x00101000  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    _WIN_QUERY_LIMITED = 0x1000
+    _WIN_WAIT_TIMEOUT = 0x00000102
+    _WIN_STILL_ACTIVE = 259
+    _WIN_ACCESS_DENIED = 5
+
+
 def pid_alive(pid):
-    r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], capture_output=True, text=True)
-    return str(pid) in r.stdout
+    """Fast check whether process `pid` is currently running."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        h = _K32.OpenProcess(_WIN_SYNC_QUERY, False, pid)
+        if h:
+            try:
+                return _K32.WaitForSingleObject(h, 0) == _WIN_WAIT_TIMEOUT
+            finally:
+                _K32.CloseHandle(h)
+        if ctypes.get_last_error() == _WIN_ACCESS_DENIED:
+            return True
+        h = _K32.OpenProcess(_WIN_QUERY_LIMITED, False, pid)
+        if h:
+            try:
+                code = wintypes.DWORD()
+                return bool(_K32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == _WIN_STILL_ACTIVE
+            finally:
+                _K32.CloseHandle(h)
+        return ctypes.get_last_error() == _WIN_ACCESS_DENIED
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def log_line_with(line, key):
+    """The parsed draw-log line when it has `key` (Godot writes the keys sorted, so `key` is not at the line's start:
+    {"f":0,"restart":true}), else None."""
+    if ('"%s"' % key) not in line:
+        return None
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) and key in d else None
 
 
 class WindowLock:
     """art-src/alt/runs/window.lock: created exclusively, "<branch> pid <n>" inside; a lock whose pid is gone is
     stale and removed; a live one is waited for (polling 10 s), up to `wait` s."""
 
-    def __init__(self, path=LOCK, owner=BRANCH, wait=600.0):
-        self.path, self.owner, self.wait, self.held = pathlib.Path(path), owner, wait, False
+    def __init__(self, path=LOCK, owner=BRANCH, wait=600.0, poll=10.0):
+        self.path, self.owner, self.wait, self.poll, self.held = pathlib.Path(path), owner, wait, poll, False
+
+    def _create_lock(self, payload: bytes, tmp: pathlib.Path) -> bool:
+        """Atomically creates `self.path` with `payload` if absent; returns True when created."""
+        try:
+            os.link(str(tmp), str(self.path))
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            pass
+        try:
+            fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        return True
+
+    def _take_stale(self, text=""):
+        """Removes the lock if it still names only dead pids. The file is first RENAMED to a name of our own, which
+        only one waiter can win (the others get FileNotFoundError); what we hold is then re-read, so a fresh lock that
+        another waiter created in between is put back instead of deleted. True when a stale lock was removed."""
+        mine = self.path.with_name("%s.stale.%d.%s" % (self.path.name, os.getpid(), os.urandom(4).hex()))
+        try:
+            os.replace(str(self.path), str(mine))
+        except OSError:
+            return False  # gone (someone else removed it) or not movable: look again
+        try:
+            moved = mine.read_text(errors="replace")
+        except OSError:
+            moved = ""
+        pids = [int(w) for w in moved.replace("\n", " ").split() if w.isdigit()]
+        if pids and not any(pid_alive(p) for p in pids):
+            mine.unlink(missing_ok=True)
+            print("window lock: stale (%s), removed" % moved.strip(), flush=True)
+            return True
+        try:  # a live (or just-written, still empty) lock: give it back; never overwrite a newer one
+            os.rename(str(mine), str(self.path))
+        except OSError:
+            mine.unlink(missing_ok=True)
+        return False
 
     def acquire(self):
         t0 = time.time()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        while True:
-            try:
-                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, ("%s pid %d\n" % (self.owner, os.getpid())).encode())
-                os.close(fd)
-                self.held = True
-                return
-            except FileExistsError:
-                text = ""
+        payload = ("%s pid %d\n" % (self.owner, os.getpid())).encode()
+        tmp = self.path.with_name(".%s.tmp.%d.%s" % (self.path.name, os.getpid(), os.urandom(4).hex()))
+        tmp.write_bytes(payload)
+        try:
+            while True:
+                if self._create_lock(payload, tmp):
+                    self.held = True
+                    return
                 try:
                     text = self.path.read_text(errors="replace")
+                except FileNotFoundError:
+                    continue  # lock was just released or moved by another waiter
                 except OSError:
-                    pass
+                    if time.time() - t0 > self.wait:
+                        raise SystemExit("window lock unreadable for over %.0f s: try again later" % self.wait)
+                    time.sleep(min(0.002, self.poll))
+                    continue
+                if not text.strip():
+                    if time.time() - t0 > self.wait:
+                        raise SystemExit("window lock held by %r for over %.0f s: try again later" % (text.strip(), self.wait))
+                    time.sleep(min(0.002, self.poll))
+                    continue
                 pids = [int(w) for w in text.replace("\n", " ").split() if w.isdigit()]
                 if pids and not any(pid_alive(p) for p in pids):
-                    print("window lock: stale (%s), removed" % text.strip(), flush=True)
-                    self.path.unlink(missing_ok=True)
+                    if not self._take_stale(text):
+                        time.sleep(min(0.001, self.poll))
                     continue
                 if time.time() - t0 > self.wait:
                     raise SystemExit("window lock held by %r for over %.0f s: try again later" % (text.strip(), self.wait))
                 print("window lock held by %r; waiting" % text.strip(), flush=True)
-                time.sleep(10)
+                time.sleep(self.poll)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def release(self):
         if self.held:
@@ -209,10 +339,11 @@ def apply_client_preset(a, ap):
 # --- repeated live runs (--repeat n): median and range per metric -------------------------------------------------
 
 REPEAT_KEYS = ("drawn_pct", "phantom_pct", "holes", "holes_any", "group_vanish", "split_motion", "backward",
-               "setbacks", "frozen_pct", "untouched_rewrites", "vanish", "first_late", "lag_median", "rewrites_changed_s",
-               "ups_avg", "fps_avg", "fps_low1")
+               "setbacks", "frozen_pct", "untouched_rewrites", "big_drops", "vanish", "first_late", "lag_median",
+               "rewrites_s", "rewrites_changed_s", "ups_avg", "fps_avg", "fps_low1")
 LOWER_BETTER = {"phantom_pct", "holes", "holes_any", "group_vanish", "split_motion", "backward", "setbacks",
-                "frozen_pct", "untouched_rewrites", "vanish", "first_late", "rewrites_changed_s"}
+                "frozen_pct", "untouched_rewrites", "big_drops", "vanish", "first_late", "rewrites_s",
+                "rewrites_changed_s"}
 
 
 def repeat_stats(results):
@@ -267,6 +398,15 @@ def format_repeat(stats, title, other=None):
 
 # --- the run ---------------------------------------------------------------------------------------------
 
+# Wall seconds of each start-up phase of the run in progress (printed and kept in run.json as `phases_s`).
+PHASES = {}
+
+
+def godot_path(given=""):
+    import belt_view_check as bvc
+    return bvc.godot_exe(given)
+
+
 def godot_exe(given=""):
     import belt_view_check as bvc
     exe = bvc.godot_exe(given)
@@ -287,6 +427,7 @@ def ensure_import(exe, client=None):
     r = subprocess.run([exe, "--headless", "--audio-driver", "Dummy", "--path", str(client), "--log-file",
                         str(log.resolve()), "--import"], capture_output=True, text=True, errors="replace")
     print("import done in %.0f s (exit %d)" % (time.time() - t0, r.returncode), flush=True)
+    PHASES["import"] = round(time.time() - t0, 1)
     return True
 
 
@@ -349,6 +490,110 @@ def limit_cpus(proc, n):
         print("could not limit %s to %d CPUs: %s" % (proc, n, e), flush=True)
 
 
+def exit_code_text(rc):
+    """A process's exit code as Windows names it: 0xC0000005 an access violation, 0xC00000FD a stack overflow,
+    0xC0000409 a fail-fast (stack buffer overrun / abort), else the number."""
+    if rc is None:
+        return "none"
+    u = rc & 0xFFFFFFFF
+    names = {0xC0000005: "access violation", 0xC00000FD: "stack overflow", 0xC0000409: "fail-fast",
+             0xC0000374: "heap corruption", 0x80000003: "breakpoint", 0xC000001D: "illegal instruction"}
+    return "%d = 0x%08X%s" % (rc, u, (" " + names[u]) if u in names else "")
+
+
+def split_masks(classes, mode):
+    """(--core-split) {logical CPU: efficiency class} -> (server mask, client mask) or None. On a CPU with cores of
+    more than one class (this laptop: 4 big cores, logical 0-7, class 1; 8 small ones, 8-23, class 0) Windows put
+    Factorio's main thread on a small core beside the client's load: its tick 16.6 ms vs 12.6 ms on the big cores
+    (bus copy, client attached). auto: the server on the highest class's CPUs, the client on the rest; share: the
+    server on the highest class's, the client anywhere; off (or one class only): None, as before."""
+    if mode == "off" or not classes or len(set(classes.values())) < 2:
+        return None
+    top = max(classes.values())
+    big = sum(1 << lp for lp, c in classes.items() if c == top)
+    every = sum(1 << lp for lp in classes)
+    if mode == "share":
+        return big, every
+    return big, every & ~big
+
+
+_CPU_CLASSES = None
+
+
+def cpu_classes():
+    """{logical CPU: efficiency class} from GetSystemCpuSetInformation (Windows, group 0), {} elsewhere or on error."""
+    global _CPU_CLASSES
+    if _CPU_CLASSES is not None:
+        return _CPU_CLASSES
+    _CPU_CLASSES = {}
+    if os.name != "nt":
+        return _CPU_CLASSES
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        n = ctypes.c_ulong(0)
+        k32.GetSystemCpuSetInformation(None, 0, ctypes.byref(n), None, 0)
+        buf = ctypes.create_string_buffer(n.value)
+        if not k32.GetSystemCpuSetInformation(buf, n, ctypes.byref(n), None, 0):
+            return _CPU_CLASSES
+        raw, off = buf.raw, 0
+        while off + 19 <= n.value:
+            size = int.from_bytes(raw[off:off + 4], "little")
+            group = int.from_bytes(raw[off + 12:off + 14], "little")
+            lp, eff = raw[off + 14], raw[off + 18]
+            if group == 0 and lp < 64:
+                _CPU_CLASSES[lp] = eff
+            off += max(size, 1)
+    except Exception as e:  # noqa: BLE001
+        print("could not read the CPU sets: %s" % e, flush=True)
+        _CPU_CLASSES = {}
+    return _CPU_CLASSES
+
+
+def split_cpus(proc, a, role):
+    """(--core-split, unless --affinity is given) the server or the client on its share of the cores."""
+    if proc is None or os.name != "nt" or getattr(a, "affinity", 0):
+        return
+    masks = split_masks(cpu_classes(), getattr(a, "core_split", "share"))
+    if not masks:
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetProcessAffinityMask(int(proc._handle), masks[0 if role == "server" else 1])
+        print("core split (%s): the %s on CPUs %#x" % (getattr(a, "core_split", "share"), role, masks[0 if role == "server" else 1]), flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("could not split the cores for the %s: %s" % (role, e), flush=True)
+
+
+def with_spike_log_args(client_args, out, spike_opt="on"):
+    """Ensure per-run --spike-log / --spike-log-path=<out>/spikes.log in client_args.
+    If caller already passed --spike-log or --spike-log=..., preserve caller's threshold and only add
+    --spike-log-path if not already provided. Otherwise if spike_opt != 'off', add --spike-log (or
+    --spike-log=<ms> if numeric) and --spike-log-path=<resolved out/spikes.log posix>."""
+    args = list(client_args)
+    has_spike = any(a == "--spike-log" or a.startswith("--spike-log=") for a in args)
+    has_path = any(a.startswith("--spike-log-path=") for a in args)
+    opt = str(spike_opt if spike_opt is not None else "on").strip().lower()
+    spike_path = (pathlib.Path(out).resolve() / "spikes.log").as_posix()
+    if has_spike:
+        if not has_path:
+            args.append("--spike-log-path=%s" % spike_path)
+        return args
+    if opt == "off":
+        return args
+    if opt in ("", "on"):
+        args.append("--spike-log")
+    else:
+        try:
+            float(opt)
+            args.append("--spike-log=%s" % opt)
+        except ValueError:
+            args.append("--spike-log")
+    if not has_path:
+        args.append("--spike-log-path=%s" % spike_path)
+    return args
+
+
 class Run:
     def __init__(self, a, out, client_args, bridge_cmds, label=""):
         self.a, self.out, self.client_args, self.bridge_cmds, self.label = a, pathlib.Path(out), client_args, bridge_cmds, label
@@ -359,6 +604,9 @@ class Run:
         self.log_file = self.out / "client_draw.jsonl"
         self.rec_t0 = None
         self.info = {"label": label, "segments": [["s0 (start)", -1]], "client_args": client_args, "bridge": bridge_cmds, "window": a.window, "size": a.size}
+        self.shared = False  # (--session shared: this run goes on through several passes, begin_pass)
+        self.base_info = None
+        self.first_out = self.out
 
     def rc(self, cmd, timeout=60.0):
         return self.server.rcon(cmd, timeout=timeout)
@@ -393,33 +641,195 @@ class Run:
     def start(self):
         import scratch_server as ss
         save = None
+        imp = None
+        if getattr(self.a, "parallel_import", "on") == "on" and not (ROOT / "client" / ".godot" / "imported").exists():
+            # (a fresh worktree: the import runs beside the server's start and the track's build, not after them)
+            exe0 = godot_path(self.a.godot)
+            imp = threading.Thread(target=ensure_import, args=(exe0,), daemon=True)
+            imp.start()
+        self.import_thread = imp
         if self.a.save:
             save = self.out / "save_copy.zip"
             shutil.copyfile(self.a.save, save)
         self.server = ss.ScratchServer(udp_port=PORTS[0], game_port=PORTS[1], rcon_port=PORTS[2], save_path=save,
                                        mod_dir=ROOT / "mod" / "factorio-3d-bridge", keep_data=self.a.keep_data)
         t0 = time.time()
-        self.server.start(wait_timeout=180)
-        lower_process(self.server.proc, self.a)
-        limit_cpus(self.server.proc, getattr(self.a, "affinity", 0))
+        # (--client-early: the client boots while the server loads; only with nothing to wait for before its join:
+        # no --bridge options, no import still running)
+        early = getattr(self.a, "client_early", "on") == "on" and not self.bridge_cmds and imp is None
+        if early:
+            self.server.start(wait_timeout=0)
+            lower_process(self.server.proc, self.a)
+            limit_cpus(self.server.proc, getattr(self.a, "affinity", 0))
+            split_cpus(self.server.proc, self.a, "server")
+            self._launch_client()
+            t_ready = time.time()
+            if not self.server.wait_ready(timeout=180):
+                raise SystemExit("FAIL: the scratch server's RCON didn't come up in 180 s")
+            self.server.timings["rcon_ready_s"] = round(time.time() - t_ready, 1)
+        else:
+            self.server.start(wait_timeout=180)
+        PHASES["server"] = round(time.time() - t0, 1)
+        PHASES.update({"server_" + k: v for k, v in self.server.timings.items()})
+        if not early:
+            lower_process(self.server.proc, self.a)
+            limit_cpus(self.server.proc, getattr(self.a, "affinity", 0))
+            split_cpus(self.server.proc, self.a, "server")
         self.info["server_data"] = "scratch (temp)"
         self.say("server up in %.0f s (Factorio %s)" % (time.time() - t0, self.server.factorio_bin.parent.parent.parent.name))
         self.rc("/sc rcon.print(1)")
         self.rc("/sc rcon.print(1)")
+        t_track = time.time()
+        if early and not self.a.save and "client on port %d" % CLIENT_PORT in self._status():
+            raise SystemExit("FAIL: the client joined before the track was built (--client-early on): run with --client-early off")
         if not self.a.save:
             for c in T.build_commands():
                 self.say("track: " + self.rc(c).strip())
+        PHASES["track"] = round(time.time() - t_track, 1)
         for b in self.bridge_cmds:
             self.say("/f3d-bs %s: %s" % (b, self.rc("/f3d-bs %s" % b).strip()[:200]))
+        for b in getattr(self.a, "bridge_perf", None) or []:
+            self.say("/f3d-perf %s: %s" % (b, self.rc("/f3d-perf %s" % b).strip()[:200]))
         # (a fixture keeps them: what the bridge sent was made under these)
         self.info["bridge_state"] = {"f3d-bs": self.rc("/f3d-bs").strip(), "f3d-perf": self.rc("/f3d-perf").strip()}
         self.info["rects"] = {k: list(v) for k, v in self.rects().items()}
         self.info["fps_cap"] = getattr(self.a, "fps_cap", 0) or 0
         self.info["harness"] = {"recorder": getattr(self.a, "recorder", "on"), "client_log": getattr(self.a, "client_log", "full"),
                                 "priority": getattr(self.a, "priority", "normal"), "truth": "full" if self.delta() == 0 else "delta",
-                                "truth_every": self.every()}
+                                "truth_every": self.every(), "recorder_mode": "lean" if self.lean() else "full",
+                                "recorder_verify": self.verify()}
         if self.a.save:
             self.info["save"] = {"name": pathlib.Path(self.a.save).name, "bytes": pathlib.Path(self.a.save).stat().st_size}
+        if not early:
+            self._launch_client()
+        t1 = self.t_client or time.time()
+        while "client on port %d" % CLIENT_PORT not in self._status():
+            if self.client.poll() is not None:
+                raise SystemExit("FAIL: the client stopped before joining (exit code %s): see %s" % (exit_code_text(self.client.returncode), self.out / "client.out"))
+            if time.time() - t1 > self.a.join_timeout:
+                raise SystemExit("FAIL: the client didn't join in %.0f s" % self.a.join_timeout)
+            time.sleep(1)
+        self.info["joined_s"] = round(time.time() - t1, 1)
+        PHASES["client_join"] = self.info["joined_s"]
+        # (a shared session's later passes: where the session's one udp trace and Godot log are)
+        self.info["udp_trace"] = str(self.out / "udp.jsonl")
+        self.info["godot_log"] = str(self.out / "godot.log")
+        self.base_info = copy.deepcopy(self.info)
+        if getattr(self.a, "bridge_stats", False):
+            # (--bridge-stats: the bridge's module timings on, for /f3d-status after each station.)
+            self.say("bridge stats: %s" % self.rc("/f3d-profile").strip()[:120])
+        self.say("client joined after %.0f s" % (time.time() - t1))
+
+    t_client = None
+
+    def begin_pass(self, out, label, client_args):
+        """(--session shared) The next pass in this client and server: its own folder, report info and draw log (the
+        client's `newlog`: its frame count starts again, the way a new client's does), the recording clock started again."""
+        self.out = pathlib.Path(out)
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.label = label
+        self.info = copy.deepcopy(self.base_info)
+        self.info.update({"label": label, "segments": [["s0 (start)", -1]], "client_args": client_args})
+        self.rec_t0 = None
+        self.log_file = self.out / "client_draw.jsonl"
+        self.cmd("newlog", self.log_file.as_posix())
+
+    def _log_lines(self, pos):
+        """(new position, the complete lines the draw log has past `pos`)."""
+        try:
+            with open(self.log_file, "rb") as f:
+                f.seek(pos)
+                chunk = f.read()
+        except OSError:
+            return pos, []
+        nl = chunk.rfind(b"\n")
+        if nl < 0:
+            return pos, []
+        return pos + nl + 1, chunk[:nl].decode("utf-8", "replace").splitlines()
+
+    def apply_live(self, live):
+        """(--session shared) A pass's live switches `<id>=on|off|default` sent to the client; says what each answered."""
+        if not live:
+            return
+        pos = self.log_file.stat().st_size if self.log_file.exists() else 0
+        for ident, val in live:
+            self.cmd("switch", "%s=%s" % (ident, val))
+        want, got, t0 = len(live), [], time.time()
+        while len(got) < want and time.time() - t0 < 20.0:
+            time.sleep(0.5)
+            pos, lines = self._log_lines(pos)
+            for line in lines:
+                d = log_line_with(line, "switch")
+                if d is not None:
+                    got.append(d)
+        for d in got:
+            self.say("live switch %s: %s" % (d.get("switch"), d.get("did")))
+            if "unknown switch" in str(d.get("did")):
+                raise SystemExit("FAIL: the client doesn't know the live switch %s (belt_items.gd LIVE)" % d.get("switch"))
+        if len(got) < want:
+            self.say("WARNING: %d of %d live switches answered in 20 s" % (len(got), want))
+        self.info["live_switches"] = [list(s) for s in live]
+
+    def rejoin(self):
+        """(--session shared) The client leaves the server and joins it again in this process (the truth command `rejoin`): for
+        switches that change the hello. Waits for the bridge to have dropped and taken the client again and the client to
+        be world-ready (its `ready` answer), then goes on to the station's own wait for the view."""
+        time.sleep(2.0)  # (the switches are taken at the client's next belt job, which a hello built now must have seen)
+        pos = self.log_file.stat().st_size if self.log_file.exists() else 0
+        self.cmd("rejoin")
+        t0, ok = time.time(), None
+        while time.time() - t0 < 30 and ok is None:
+            time.sleep(0.5)
+            pos, lines = self._log_lines(pos)
+            for line in lines:
+                d = log_line_with(line, "rejoin")
+                if d is not None:
+                    ok = bool(d.get("rejoin"))
+        if not ok:
+            raise SystemExit("FAIL: the client couldn't rejoin (%s): run with --session per-run" % ("no answer" if ok is None else "refused"))
+        time.sleep(1.5)
+        t1 = time.time()
+        while "client on port %d" % CLIENT_PORT not in self._status():
+            if time.time() - t1 > 60:
+                raise SystemExit("FAIL: the client didn't join again in 60 s")
+            time.sleep(1)
+        self.say("rejoined the server in %.0f s (same client process)" % (time.time() - t0))
+        self.info["rejoined_s"] = round(time.time() - t0, 1)
+
+    def quiet_gate(self, st):
+        """(--session shared) Before a station's measured window: the client's last 120 frames all inside the validity gate's
+        frame time, twice in a row a second apart, so a switch flip's or a teleport's own stutter isn't in what is measured.
+        Waits at most --quiet-max s, then goes on (the validity gate judges the window itself) and says so."""
+        most = float(getattr(self.a, "quiet_max", 0) or 0)
+        if not self.shared or most <= 0:
+            return None
+        cap = getattr(self.a, "fps_cap", 0) or 0
+        slow_ms = 1000.0 / (cap if cap else 60) * SLOW_FRAME
+        pos = self.log_file.stat().st_size if self.log_file.exists() else 0
+        t0, ok, last = time.time(), 0, None
+        while time.time() - t0 < most:
+            self.cmd("quiet", "%.2f" % slow_ms)
+            time.sleep(1.0)
+            pos, lines = self._log_lines(pos)
+            for line in lines:
+                d = log_line_with(line, "quiet")
+                if d is not None:
+                    last = d.get("quiet")
+            if last and last[0] >= 100 and last[1] == 0:
+                ok += 1
+            else:
+                ok = 0
+            if ok >= 2:
+                self.say("station %s: quiet after %.0f s (no frame over %.1f ms in the last %d; slowest %.1f ms)" % (
+                    st, time.time() - t0, slow_ms, last[0], last[2]))
+                self.info.setdefault("quiet_s", {})[st] = round(time.time() - t0, 1)
+                return True
+        self.say("station %s: not quiet in %.0f s (last: %s); going on, the gate judges the window" % (st, most, last))
+        self.info.setdefault("quiet_s", {})[st] = None
+        return False
+
+    def _launch_client(self):
+        """Settings, profile and the client's process (muted, in a window, its own settings file and logs)."""
         cfg = self.out / "settings.cfg"
         low = profile_choice(self.a) == "bare"
         settings(cfg, self.a.window, low, getattr(self.a, "fps_cap", 0), getattr(self.a, "vsync", "off") == "on")
@@ -431,8 +841,15 @@ class Run:
                              "model choices; kept at full: " + LOW_OVERRIDES) if low             else "shipped (the release's pack, add-ons and default settings)"
         self.say("look: %s; profile: %s" % (self.info["look"], profile["line"]))
         self.cmd_file.write_text("")
+        t_exe = time.time()
+        if self.import_thread is not None:
+            self.import_thread.join()
+            exe = godot_path(self.a.godot)
+        else:
+            exe = godot_exe(self.a.godot)
+        PHASES["import_wait"] = round(time.time() - t_exe, 1)
         rect_arg = ";".join("%g,%g,%g,%g" % r for r in self.rects().values())
-        args = [godot_exe(self.a.godot), "--path", str(ROOT / "client"), "--audio-driver", "Dummy",
+        args = [exe, *getattr(self.a, "godot_arg", []), "--path", str(ROOT / "client"), "--audio-driver", "Dummy",
                 "--log-file", str((self.out / "godot.log").resolve()), "--",
                 "--factorio-port=%d" % PORTS[0], "--port=%d" % CLIENT_PORT, "--settings-file=%s" % cfg,
                 *profile["args"], "--camera=0,85,%.2f,ortho" % (self.a.size / 0.65), "--sky=@0",
@@ -442,23 +859,13 @@ class Run:
                 "--belt-truth-cmd=%s" % self.cmd_file.as_posix(), "--udp-trace=%s" % (self.out / "udp.jsonl").as_posix(),
                 *(["--belt-record=%s" % (self.out / "stream.bin").as_posix()] if self.a.keep_stream else []),
                 *(["--belt-truth-log-items=off"] if getattr(self.a, "client_log", "full") == "frames" else []),
-                *self.client_args]
+                *with_spike_log_args(self.client_args, self.out, getattr(self.a, "spike_log", "on"))]
         (self.out / "client_cmd_line.txt").write_text(" ".join(args), encoding="utf-8")
         self.client = subprocess.Popen(args, cwd=str(ROOT), stdout=open(self.out / "client.out", "w", encoding="utf-8", errors="replace"),
                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **low_priority(self.a))
         limit_cpus(self.client, getattr(self.a, "affinity", 0))
-        t1 = time.time()
-        while "client on port %d" % CLIENT_PORT not in self._status():
-            if self.client.poll() is not None:
-                raise SystemExit("FAIL: the client stopped before joining: see %s" % (self.out / "client.out"))
-            if time.time() - t1 > self.a.join_timeout:
-                raise SystemExit("FAIL: the client didn't join in %.0f s" % self.a.join_timeout)
-            time.sleep(1)
-        self.info["joined_s"] = round(time.time() - t1, 1)
-        if getattr(self.a, "bridge_stats", False):
-            # (--bridge-stats: the bridge's module timings on, for /f3d-status after each station.)
-            self.say("bridge stats: %s" % self.rc("/f3d-profile").strip()[:120])
-        self.say("client joined after %.0f s" % (time.time() - t1))
+        split_cpus(self.client, self.a, "client")
+        self.t_client = time.time()
 
     def _status(self):
         try:
@@ -473,6 +880,15 @@ class Run:
     def delta(self):
         """The recorder's truth format: 1 lists only the lines that changed each tick (cheaper; --truth-format)."""
         return 0 if getattr(self.a, "truth_format", "") == "full" else 1
+
+    def lean(self):
+        """--recorder-mode: 1 = the lean recorder (delta format only: lines that by their count and end items stood or
+        moved by one step are not read, every line read whole every --recorder-verify ticks), 0 = full (every line read
+        every tick, as before)."""
+        return 1 if (getattr(self.a, "recorder_mode", "lean") == "lean" and self.delta()) else 0
+
+    def verify(self):
+        return max(1, int(getattr(self.a, "recorder_verify", T.LEAN_VERIFY) or T.LEAN_VERIFY))
 
     def every(self):
         """--truth-every n: the game's recorder reads the lines every n-th tick (the analysis fills the ticks between,
@@ -508,7 +924,9 @@ class Run:
         # 23 tiles each side a tick, 46.5 UPS)
         return round(half + RECORD_MARGIN + 1.0, 1) if axis == "x" else round(self.a.size / 2.0 + RECORD_MARGIN + 1.0, 1)
 
-    def station(self, st, first):
+    def station(self, st, first, again=False):
+        """again: the first station of a later pass of a shared session (the character comes back from the last station
+        of the one before: as long a wait for the view as the first load's, over as soon as it has loaded)."""
         at = self.a.at_xy if st == "save" else T.STATIONS[st]
         self.teleport(at)
         settle = self.a.settle + (self.a.first_load if first else 0.0)
@@ -516,8 +934,14 @@ class Run:
             self.say("station %s at %s: settling %.0f s" % (st, at, settle))
             time.sleep(settle)
         else:
-            self.wait_loaded(st, at, self.a.settle_min, settle if not first else max(settle, self.a.first_load_max))
+            self.wait_loaded(st, at, self.a.settle_min, settle if not (first or again) else max(settle, self.a.first_load_max))
         self.teleport(at)
+        self.quiet_gate(st)
+        st_lua = getattr(T, "STATION_LUA", {}).get(st)
+        if st_lua:
+            # (station H: the hands' capacity bonuses while it records; a second to take before the recording)
+            self.say(self.rc(T.sc(st_lua[0])).strip())
+            time.sleep(1.0)
         name = "bt_%s" % st
         rec_s = self.a.record_s
         zd = T.ZDROP.get(st)
@@ -527,6 +951,10 @@ class Run:
             for it in zd["items"]:
                 self.rc("/c __factorio-3d-bridge__ local p = %s; if p then p.get_main_inventory().insert({name = %s, "
                         "count = %d}) end" % (PUPPET, json.dumps(it), zd["max"] + 10))
+            if zd.get("pick"):
+                # (station F, v2-own-actions) the character's pickup reach raised so F reaches the loop's right run
+                self.rc("/c __factorio-3d-bridge__ local p = %s; if p then p.character_item_pickup_distance_bonus = %g end"
+                        % (PUPPET, zd.get("pick_bonus", 0.0)))
         todo = [tg for tg in self.a.toggles if not tg.get("done")]
         if todo and first:
             rec_s = max(rec_s, max(tg["t"] for tg in todo) + self.a.after_toggle)
@@ -534,19 +962,23 @@ class Run:
         fscalar = self.follow(st)
         if st == "save":
             rects = "{%g, %g, %g, %g}" % self.rects()["save"]
-            c = T.sc(T.RECORD_LUA % {"rects": rects, "name": name, "ticks": int(rec_s * 60), "delta": self.delta(), "flush": max(1, 60 // self.every()), "lead": T.RECORD_LEAD, "every": self.every(),
-                                                     "follow": fscalar})
+            c = T.sc(T.RECORD_LUA % {"rects": rects, "name": name, "ticks": int(rec_s * 60), "delta": self.delta(), "flush": max(1, 30 // self.every()), "lead": T.RECORD_LEAD, "every": self.every(),
+                                                     "follow": fscalar, "lean": self.lean(), "verify": self.verify()})
             if self.a.save:
                 self.rc(T.sc(T.HELPERS_LUA))
                 self.rc(T.sc(T.TICK_LUA))
+            if self.a.truth_upstream:
+                # (bus round 21) lanes upstream of the region along the belt graph too (belt_truth_track RECORD_LUA)
+                up = [int(v) for v in (self.a.truth_upstream.split(",") + ["1500", "6"])[:3]]
+                self.rc(T.sc("BT.truth_up = {%d, %d, %d}" % tuple(up)))
         else:
             # (the camera's view and a tile round it: every line read each tick costs the game; with +3/+2 station A
             # read 1008 lines a tick and ran at 58.3 UPS, under the validity gate)
             hw, hh = self.a.size * 16.0 / 9.0 / 2.0 + RECORD_MARGIN, self.a.size / 2.0 + RECORD_MARGIN
             xs = (T.WALK[st][0], T.WALK[st][1]) if st in T.WALK else (at[0], at[0])
             cut = (xs[0] - hw, at[1] - hh, xs[1] + hw, at[1] + hh)
-            c = T.record_command(st, rec_s * 60, name, (xs[0] - hw, at[1] - hh, xs[1] + hw, at[1] + hh), self.delta(), 60,
-                                 fscalar, self.every())
+            c = T.record_command(st, rec_s * 60, name, (xs[0] - hw, at[1] - hh, xs[1] + hw, at[1] + hh), self.delta(), 30,
+                                 fscalar, self.every(), self.lean(), self.verify())
         rects = self.rects()
         if st != "save":
             # (the game's lines are read only round the camera's view: the analysis counts game and drawn items only
@@ -592,6 +1024,13 @@ class Run:
         if recorder:
             rec_msg = self.rc(c).strip()
             self.say(rec_msg)
+            if st in getattr(T, "HAND_TRACE", {}):
+                # (the bridge's per-tick hand trace over the recording: tools/inserter_check.py --picks)
+                try:
+                    (self.server.data_dir / "script-output" / "f3d-ih-trace.jsonl").unlink()
+                except OSError:
+                    pass
+                self.say(self.rc("/f3d-ih trace %d %d" % (int(rec_s * 60) + T.RECORD_LEAD + 60, T.HAND_TRACE[st])).strip())
             max_lanes = getattr(self.a, "walk_max_lanes", 0) or 0
             if walking and max_lanes > 0:
                 m = re.search(r"(\d+) active\)", rec_msg) or re.search(r"recording (\d+) lines", rec_msg)
@@ -618,12 +1057,13 @@ class Run:
             self.rec_t0 = t0
         k = 0
         drops, next_drop = 0, t0
+        picking, next_pick = False, t0 + (zd.get("pick_every", 0.0) if zd else 0.0)
         # (the validity gate) the game's tick about every second over the measured window: its UPS, average and lowest
         samples = [[time.time(), self.game_tick()]]
         t_from = samples[0][1] + T.RECORD_LEAD  # (the recorder's first tick: its set-up stall and catch-up left out)
         tick_end = t_from + int(rec_s * 60)
         while True:
-            if time.time() - samples[-1][0] >= 1.0:
+            if time.time() - samples[-1][0] >= getattr(self.a, "tick_poll_s", 1.0):
                 samples.append([time.time(), self.game_tick()])
                 if not recorder and samples[-1][1] >= tick_end:
                     break
@@ -638,17 +1078,30 @@ class Run:
                 self.cmd("zdrop", zd["items"][drops % len(zd["items"])], at[0], at[1])
                 drops += 1
                 next_drop += zd["every"]
+            if zd and zd.get("pick"):
+                # (station F) F held for `pick` s every `pick_every` s through the client's own F path
+                if not picking and time.time() >= next_pick:
+                    self.cmd("fpick", "on")
+                    picking = True
+                elif picking and time.time() >= next_pick + zd["pick"]:
+                    self.cmd("fpick", "off")
+                    picking = False
+                    next_pick += zd["pick_every"]
             try:
-                if recorder and '"done"' in truth.read_text(errors="replace")[-200:]:
+                if recorder and truth_done(truth, getattr(self.a, "truth_done_check", "tail")):
                     break
             except OSError:
                 pass
             if self.client.poll() is not None:
-                raise SystemExit("FAIL: the client stopped during the recording: see %s" % (self.out / "client.out"))
+                raise SystemExit("FAIL: the client stopped during the recording (exit code %s): see %s" % (exit_code_text(self.client.returncode), self.out / "client.out"))
             if time.time() - t0 > rec_s * 4 + 60:
                 raise SystemExit("FAIL: the recording didn't finish (the game far below 60 UPS?)")
             time.sleep(0.5)
         samples.append([time.time(), self.game_tick()])
+        if zd and zd.get("pick"):
+            if picking:
+                self.cmd("fpick", "off")
+            self.rc("/c __factorio-3d-bridge__ local p = %s; if p then p.character_item_pickup_distance_bonus = 0 end" % PUPPET)
         stop["stop"] = True
         if clip is not None:
             try:
@@ -662,6 +1115,14 @@ class Run:
         self.cmd("log", "off")
         if walking:
             self.rc(T.sc("BT.walk = nil rcon.print('stood')"))
+        if st in getattr(T, "HAND_TRACE", {}):
+            self.say(self.rc("/f3d-ih off").strip())
+            try:
+                shutil.copyfile(so / "f3d-ih-trace.jsonl", self.out / ("ih_trace_%s.jsonl" % st))
+            except OSError as e:
+                self.say("hand trace not kept: %s" % e)
+        if st_lua:
+            self.say(self.rc(T.sc(st_lua[1])).strip())
         self.info.setdefault("stations", {})[st] = {"wall_s": round(time.time() - t0, 1), "at": list(at),
                                                     "regions": self.regions(st),
                                                     "game_ups": round(rec_s * 60.0 / max(1e-3, time.time() - t0), 1),
@@ -733,6 +1194,10 @@ class Run:
         tick = self.game_tick()
         if tg["target"] == "bridge":
             did = self.rc("/f3d-bs %s %s" % (tg["name"], tg["value"])).strip()[:200]
+        elif tg["target"] == "rcon":
+            # (v2-build-flicker) "<t>:rcon:<label>=<lua>": Lua in the scratch map's level state (the track's BT helpers),
+            # e.g. a belt mined or built mid-line; its segment is labelled <label>
+            did = self.rc("/sc " + tg["value"]).strip()[:200] or "ran"
         else:
             self.cmd("switch", "%s=%s" % (tg["name"], tg["value"]))
             did = "sent to the client (its answer is in the draw log)"
@@ -820,26 +1285,157 @@ class Run:
                 gone.append(p)
         if (self.out / "stream.bin").exists():
             (self.out / "stream.bin.json").write_text(json.dumps({"rects": self.rects(), "window": self.a.window}))
+        if (self.out / "spikes.log").exists():
+            self.info["spike_log"] = str((self.out / "spikes.log").resolve())
         self.info["left_running"] = gone
         (self.out / "run.json").write_text(json.dumps(self.info, indent=1))
         self.say("client and server stopped%s" % (" (still running: %s)" % gone if gone else ""))
 
 
-def live(a, out, client_args, bridge_cmds, label=""):
-    lock = WindowLock(owner=getattr(a, "lock_id", "") or BRANCH, wait=a.lock_wait)
-    r = Run(a, out, client_args, bridge_cmds, label)
-    lock.acquire()
+HELD_LOCK = [None]  # the lock a --repeat / --compare command holds across its runs (--lock-hold run)
+
+
+_TELEMETRY = [None]
+
+
+def _bt_telemetry_start(a):
     try:
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        import test_telemetry  # noqa: E402
+        if getattr(a, "fixture", None):
+            fx = pathlib.Path(str(a.fixture)).name
+            suite = f"belt_truth.py --fixture {fx}"
+            suite_key = f"belt_truth:fixture:{fx}"
+            steps = [fx]
+        elif getattr(a, "save", None):
+            sv = pathlib.Path(str(a.save)).name
+            suite = f"belt_truth.py --save {sv}"
+            suite_key = "belt_truth:save"
+            n_sides = (2 if getattr(a, "compare", None) else 1) * max(1, int(getattr(a, "repeat", 1) or 1))
+            steps = [f"save:{i + 1}" for i in range(n_sides)]
+        else:
+            sts = [s for s in str(getattr(a, "stations", "") or "").split(",") if s]
+            suite = f"belt_truth.py --stations {','.join(sts)}" if sts else "belt_truth.py"
+            suite_key = "belt_truth:track"
+            n_sides = (2 if getattr(a, "compare", None) else 1) * max(1, int(getattr(a, "repeat", 1) or 1))
+            steps = [f"station:{st}" for _ in range(n_sides) for st in sts] if sts else ["track"]
+        exe = "fixture" if getattr(a, "fixture", None) else ("replay" if getattr(a, "replay", None) else "window")
+        prof = str(getattr(a, "profile", "") or ("bare" if getattr(a, "bare", False) else "shipped"))
+        t = test_telemetry.start_telemetry(suite, suite_key, checks=steps, repo=ROOT, profile=prof, execution=exe)
+        _TELEMETRY[0] = t
+        return t
+    except Exception:
+        return None
+
+
+def _bt_telemetry_step(action, name):
+    t = _TELEMETRY[0]
+    if t is None:
+        return
+    try:
+        if action == "start":
+            t.set_current(name)
+        elif action == "done":
+            t.mark_done(name)
+    except Exception:
+        pass
+
+
+def live(a, out, client_args, bridge_cmds, label=""):
+    held = HELD_LOCK[0] is not None and HELD_LOCK[0].held
+    lock = HELD_LOCK[0] if held else WindowLock(owner=getattr(a, "lock_id", "") or BRANCH, wait=a.lock_wait)
+    r = Run(a, out, client_args, bridge_cmds, label)
+    PHASES.clear()
+    t_lock = time.time()
+    if not held:
+        lock.acquire()
+    PHASES["lock_wait"] = round(time.time() - t_lock, 1)
+    t_run = time.time()
+    try:
+        t_start = time.time()
         r.start()
+        PHASES["start_total"] = round(time.time() - t_start, 1)
         for i, st in enumerate(r.stations()):
+            step_name = "save" if getattr(a, "save", None) else f"station:{st}"
+            _bt_telemetry_step("start", step_name)
+            t_st = time.time()
             r.station(st, i == 0)
+            PHASES["station_" + st] = round(time.time() - t_st, 1)
+            PHASES["settle_" + st] = (r.info.get("loaded_s") or {}).get(st)
+            _bt_telemetry_step("done", step_name)
         time.sleep(1.5)
     finally:
+        t_stop = time.time()
         r.stop()
-        lock.release()
+        PHASES["stop"] = round(time.time() - t_stop, 1)
+        PHASES["run_total"] = round(time.time() - t_run, 1)
+        r.info["phases_s"] = dict(PHASES)
+        (r.out / "run.json").write_text(json.dumps(r.info, indent=1))
+        print("[phases] %s" % json.dumps(PHASES), flush=True)
+        if not held:
+            lock.release()
     import test_profile
     test_profile.require_zenith_in_log(pathlib.Path(out) / "godot.log", getattr(a, "allow_no_zenith_pack", False))
     return out
+
+
+def live_session(a, base, passes, args, bridge_cmds, plan_text=""):
+    """--session shared: the passes [{"name", "label", "live", "args"}] (in order) in ONE scratch server and ONE client: the
+    first pass launches the client with `args`; each pass applies its live switches (`switch <id>=on|off|default`), the character
+    goes back to the first station and the view settles (a quiet gate before each measured window), then the stations are
+    recorded as in a single run, into the pass's own folder. Returns the pass folders in order."""
+    held = HELD_LOCK[0] is not None and HELD_LOCK[0].held
+    lock = HELD_LOCK[0] if held else WindowLock(owner=getattr(a, "lock_id", "") or BRANCH, wait=a.lock_wait)
+    first = passes[0]
+    r = Run(a, base / first["name"], args, bridge_cmds, first["label"])
+    r.shared = True
+    PHASES.clear()
+    t_lock = time.time()
+    if not held:
+        lock.acquire()
+    PHASES["lock_wait"] = round(time.time() - t_lock, 1)
+    t_run = time.time()
+    outs = []
+    try:
+        t_start = time.time()
+        r.start()
+        PHASES["start_total"] = round(time.time() - t_start, 1)
+        for k, p in enumerate(passes):
+            t_pass = time.time()
+            if k > 0:
+                r.begin_pass(base / p["name"], p["label"], p["args"])
+            r.info["client_args"] = p["args"]
+            r.info["session"] = {"mode": "shared", "pass": k + 1, "of": len(passes), "first_pass": first["name"],
+                                 "launch_args": list(args), "live": [list(s) for s in p["live"]],
+                                 "client_started_once": True, "plan": plan_text}
+            r.say("pass %d of %d (shared session)%s" % (k + 1, len(passes), (": live " + " ".join("%s=%s" % s for s in p["live"])) if p["live"] else ""))
+            r.apply_live(p["live"])
+            if p.get("rejoin"):
+                r.rejoin()
+            for i, st in enumerate(r.stations()):
+                step_name = "save" if getattr(a, "save", None) else f"station:{st}"
+                _bt_telemetry_step("start", step_name)
+                t_st = time.time()
+                r.station(st, k == 0 and i == 0, again=(k > 0 and i == 0))
+                PHASES["station_%s_%d" % (st, k + 1)] = round(time.time() - t_st, 1)
+                _bt_telemetry_step("done", step_name)
+            time.sleep(1.5)
+            PHASES["pass_%d" % (k + 1)] = round(time.time() - t_pass, 1)
+            r.info["phases_s"] = dict(PHASES)
+            (r.out / "run.json").write_text(json.dumps(r.info, indent=1))
+            outs.append(r.out)
+    finally:
+        t_stop = time.time()
+        r.stop()
+        PHASES["stop"] = round(time.time() - t_stop, 1)
+        PHASES["run_total"] = round(time.time() - t_run, 1)
+        print("[phases] %s" % json.dumps(PHASES), flush=True)
+        if not held:
+            lock.release()
+    import test_profile
+    test_profile.require_zenith_in_log(base / first["name"] / "godot.log", getattr(a, "allow_no_zenith_pack", False))
+    return outs
 
 
 # --- replay: a recorded stream (--belt-record) into a windowed client, no server ---------------------------
@@ -888,13 +1484,14 @@ def replay(a, out):
         settings(cfg, a.window, profile_choice(a) == "bare", a.fps_cap or 0)
         import test_profile
         profile = test_profile.for_tool(profile_choice(a), ROOT, allow_no_zenith_pack=getattr(a, "allow_no_zenith_pack", False))
-        args = [godot_exe(a.godot), "--path", str(ROOT / "client"), "--audio-driver", "Dummy",
+        args = [godot_exe(a.godot), *getattr(a, "godot_arg", []), "--path", str(ROOT / "client"), "--audio-driver", "Dummy",
                 "--log-file", str((out / "godot.log").resolve()), "--",
                 "--factorio-port=%d" % PORTS[0], "--port=%d" % CLIENT_PORT, "--settings-file=%s" % cfg,
                 *profile["args"], "--camera=0,85,%.2f,ortho" % (a.size / 0.65), "--sky=@0", "--server-first=off",
                 "--belt-truth-log=%s" % log_file.as_posix(),
                 "--belt-truth-rect=%s" % ";".join("%g,%g,%g,%g" % tuple(r) for r in rects.values()),
-                "--belt-truth-cmd=%s" % cmd_file.as_posix(), *a.client_arg]
+                "--belt-truth-cmd=%s" % cmd_file.as_posix(),
+                *with_spike_log_args(a.client_arg, out, getattr(a, "spike_log", "on"))]
         client = subprocess.Popen(args, cwd=str(ROOT), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **low_priority(a))
         print("replay: %d datagrams, %.0f s; waiting for the client's hello" % (len(dgs), (dgs[-1][0] - dgs[0][0]) / 1e6), flush=True)
@@ -944,11 +1541,23 @@ def replay(a, out):
 
 # --- the report ------------------------------------------------------------------------------------------
 
+# (v2-own-actions) stations whose puts and takes are timed against the client's game clock (belt_truth_actions.py):
+# F the client's own Z drops and F picks, Z its Z drops, M inserters' puts and takes, D drills' puts
+ACTION_STATIONS = ("F", "Z", "M", "D")
+
+
 def analyze(out, a=None, quiet=False):
     out = pathlib.Path(out)
     info = json.loads((out / "run.json").read_text()) if (out / "run.json").exists() else {}
     saved = "save" in (info.get("stations") or {})
     frames, rws, shots, switches = C.read_client(out / "client_draw.jsonl", compact=True)
+    clocks = {}
+    if (out / "client_draw.jsonl").exists():
+        try:
+            import belt_truth_actions as BA
+            clocks = BA.read_frame_clocks(out / "client_draw.jsonl")
+        except (OSError, ValueError):
+            clocks = {}
     rects = {"save": T.save_case_rect(tuple(info["stations"]["save"]["at"]), info.get("size", 36))} if saved else \
         {n: r[1] for n, r in T.REGIONS.items()}
     if info.get("rects"):
@@ -988,7 +1597,8 @@ def analyze(out, a=None, quiet=False):
         if st in T.WALK or info["stations"][st].get("walk"):
             for r in rows:
                 r["region"] += " (walking)"
-        kbs = bs_rates(out / "udp.jsonl", an.frames, segs, an.t_lo, an.t_hi)
+        kbs = bs_rates(pathlib.Path(info.get("udp_trace") or (out / "udp.jsonl")), an.frames, segs, an.t_lo, an.t_hi,
+                       per_tick=info.get("recorded_validity") is not None)
         for r in rows:
             r["bs_kb_s"] = kbs.get(r["segment"])
         result["rows"].extend(rows)
@@ -1007,8 +1617,12 @@ def analyze(out, a=None, quiet=False):
             # the same for a live run, and a replay's (recorded deltas) is the recording's whatever its window ran at.
             steps = sorted(b[1] - a[1] for a, b in zip(an.frames, an.frames[1:]) if b[1] > a[1])
             gfps = 60.0 / steps[len(steps) // 2] if steps else fps
-            ev["frame_rate"] = "%.0f fps over %.0f s (wall), %.0f frames a game second (what motion is measured at)" % (
-                fps, secs, gfps)
+            if info.get("recorded_validity") is not None:
+                fps, secs = gfps, len(an.frames) / max(1e-3, gfps)  # (a replay's wall clock measures nothing)
+                ev["frame_rate"] = "%.0f frames a game second (what motion is measured at; a replay's own wall rate not used)" % gfps
+            else:
+                ev["frame_rate"] = "%.0f fps over %.0f s (wall), %.0f frames a game second (what motion is measured at)" % (
+                    fps, secs, gfps)
             notes = []
             for r in rows:
                 r["fps"] = round(fps, 1)
@@ -1029,6 +1643,13 @@ def analyze(out, a=None, quiet=False):
                 ev["unmeasured"] = ("at %.0f frames a game second (every tier needs %d: %s); " % (
                     gfps, C.ALL_TIERS_FPS, "raise --fps-cap or run when the PC is quiet")) + "; ".join(notes)
         ev["validity"] = validity_text(v)
+        dc = C.draw_clock_offset_stats(an.frames, clocks) if clocks else None
+        if dc is not None:
+            ev["v2_draw_clock"] = "t - t2[0] median %.2f ticks, p95 %.2f (v2 %s clock t; + = behind, informational)" % (
+                dc["lag_med"], dc["lag_p95"], "behind" if dc["lag_med"] > 0.05 else "at")
+            for r in rows:
+                r["v2_draw_clock_lag_med"] = dc["lag_med"]
+                r["v2_draw_clock_lag_p95"] = dc["lag_p95"]
         if info["stations"][st].get("clip"):
             ev["clip"] = info["stations"][st]["clip"]
         for r in rows:
@@ -1039,26 +1660,118 @@ def analyze(out, a=None, quiet=False):
             if v["why"]:
                 r["verdict_gates"] = r["verdict"]
                 r["verdict"] = "INVALID: " + "; ".join(v["why"])
-        result["stations"][st] = {"frames": len(an.frames), "ticks": [an.t_lo, an.t_hi], "evidence": ev,
-                                  "holes": sorted(an.holes, key=lambda h: -h["items"])[:10], "validity": v}
+        st_entry = {"frames": len(an.frames), "ticks": [an.t_lo, an.t_hi], "evidence": ev,
+                    "holes": sorted(an.holes, key=lambda h: -h["items"])[:10], "validity": v}
+        if dc is not None:
+            st_entry["v2_draw_clock"] = dc
+            # Kept stationary saves only. Three extra passes are offline diagnostics, never gates.
+            if getattr(a, "analyze", "") and st == "save" and not info["stations"][st].get("walk"):
+                matched = C.matched_bus_diagnostic(an, ticks, clocks)
+                if matched:
+                    st_entry["matched_bus"] = matched
+                    ev["matched_bus"] = ("%d frames, %d item-frames outside the rectangle. "
+                                         "View / rectangle / rectangle at v2 draw tick, gaps %s, holes (2+) %s" % (
+                                             matched["frames"], matched["outside_item_frames"],
+                                             " / ".join(str(matched[k]["gaps"]) for k in ("view", "inner", "draw")),
+                                             " / ".join(str(matched[k]["holes_any"]) for k in ("view", "inner", "draw"))))
+        result["stations"][st] = st_entry
+        if st in ACTION_STATIONS:
+            # (v2-own-actions) how late puts and takes are drawn against the client's game clock, not the drawn tick
+            try:
+                import belt_truth_actions as BA
+                acts = BA.action_lags(lanes, an.ticks, items, an.frames, regions,
+                                      BA.read_frame_clocks(out / "client_draw.jsonl"))
+                result["stations"][st]["actions"] = acts
+                for k, line in enumerate(BA.text(acts)):
+                    ev["actions_%d" % k] = line
+            except (OSError, ValueError, KeyError) as e:
+                ev["actions"] = "not measured: %s" % e
         if not quiet:
             print("\nstation %s: %d frames against ticks %d-%d" % (st, len(an.frames), an.t_lo, an.t_hi))
             print(C.format_table(rows))
             for k, v in ev.items():
                 print("  %s: %s" % (k, v))
     try:
-        prof = [l for l in (out / "godot.log").read_text(errors="replace").splitlines() if l.startswith("[profile]")]
+        prof = [l for l in pathlib.Path(info.get("godot_log") or (out / "godot.log")).read_text(errors="replace").splitlines()
+                if l.startswith("[profile]")]
     except OSError:
         prof = []
     result["client_profile"] = prof[-1] if prof else info.get("profile", "")
     result["look"] = info.get("look", "")
+    result["session"] = info.get("session") or {"mode": "per-run"}
     fails = [r for r in result["rows"] if r["verdict"].startswith("FAIL")]
     result["valid"] = all(not s.get("validity", {}).get("why") for s in result["stations"].values()) and bool(
         result["stations"])
     # (an invalid run gets no PASS or FAIL: None)
     result["pass"] = (not fails and bool(result["rows"])) if result["valid"] else None
+    if (out / "spikes.log").exists():
+        result["spike_log"] = str((out / "spikes.log").resolve())
     (out / "report.json").write_text(json.dumps(result, indent=1, default=str))
+    _record_metrics(out, info, result, saved, a)
     return result
+
+
+METRIC_ROW_KEYS = ("drawn_pct", "strict_pct", "phantom_pct", "holes", "holes_any", "hole_items_max",
+                   "group_vanish", "backward", "setbacks", "frozen_pct", "split_motion", "untouched_rewrites",
+                   "rewrites_s", "big_drops", "gaps", "gaps_min", "gaps_ticks_max", "joint", "bs_kb_s")
+METRIC_GATE_KEYS = ("slow_pct", "ups_avg", "fps_low1")
+
+
+def _record_metrics(out, info, result, saved, a=None):
+    """Publish row verdicts and station timing gates separately. Replays use diagnostic keys only."""
+    try:
+        # A rescore is not another capture. Its checkout may differ from the one that ran the game.
+        if getattr(a, "analyze", None) or getattr(a, "from_run", None):
+            return
+        import test_telemetry
+        args = info.get("client_args") or []
+        eng = "v1" if "--belt-engine=v1" in args else "v2" if "--belt-engine=v2" in args else "default"
+        scene = "save" if saved else "track"
+        fixture = (getattr(a, "fixture", None) or (info.get("session") or {}).get("fixture")
+                   or info.get("truth_dir") or info.get("recorded_validity") is not None)
+        mode = "fixture" if fixture else ("replay" if getattr(a, "replay", None) else "window")
+        live = mode == "window"
+        prefix = "belt_truth." + ("" if live else "diag.%s." % mode) + "%s.%s." % (scene, eng)
+        try:
+            at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((out / "run.json").stat().st_mtime))
+        except OSError:
+            at = None
+        prov = test_telemetry.git_provenance(ROOT)
+        env = {"server": "factorio" if live else mode, "execution": mode, "scene": scene, "engine": eng}
+        how = "belt_truth, %s, %s, %s" % (mode, scene, pathlib.Path(out).name)
+
+        def emit(key, values, status):
+            # The sidecar excludes FAIL from passing metrics even on a well-timed capture.
+            test_telemetry.record_metrics(
+                prefix + key, values, valid=status == "PASS", status=status,
+                qualifies_production=live and status == "PASS", env=env,
+                commit=str(prov.get("commit") or ""), dirty=prov.get("dirty"),
+                branch=str(prov.get("branch") or ""), how=how, at=at,
+            )
+
+        def slug(s):
+            return re.sub(r"[^a-z0-9]+", "_", str(s).lower()).strip("_")
+
+        for r in result.get("rows") or []:
+            if not r.get("game_items"):
+                continue
+            seg = slug(str(r.get("segment") or "").split(" ")[0])
+            key = slug(r.get("region")) + ("." + seg if seg and seg not in ("all", "whole") else "")
+            verdict = str(r.get("verdict") or "")
+            status = "INVALID"
+            if r.get("valid") and verdict.startswith("PASS"):
+                status = "PASS"
+            elif r.get("valid") and verdict.startswith("FAIL"):
+                status = "FAIL"
+            emit(key, {k: r.get(k) for k in METRIC_ROW_KEYS}, status)
+        for st, s in (result.get("stations") or {}).items():
+            v = s.get("validity") or {}
+            u, f = v.get("ups") or {}, v.get("fps") or {}
+            emit("station_" + slug(st),
+                 {"slow_pct": f.get("slow_pct"), "ups_avg": u.get("avg"), "fps_low1": f.get("low1")},
+                 "PASS" if v.get("why") == [] else "INVALID")
+    except Exception:
+        pass
 
 
 # --- the validity gate: a run that lags measures the harness, not the client -------------------------------
@@ -1068,6 +1781,14 @@ def analyze(out, a=None, quiet=False):
 UPS_MIN = 59.0
 SLOW_FRAME = 1.25  # (x the cap's frame time: a frame "under the cap")
 SLOW_SHARE_MAX = 1.0  # % of frames
+
+
+def analyze_timed(out, a):
+    """analyze() with its wall time printed: the comparison between runs is not free (the window lock is released)."""
+    t0 = time.time()
+    res = analyze(out, a, quiet=True)
+    print("[phases] analyze %s: %.1f s" % (pathlib.Path(out).name, time.time() - t0), flush=True)
+    return res
 
 
 def clip_rect(r, cut, inset=0.0):
@@ -1089,6 +1810,18 @@ def view_cut(vr, cut, follow=None):
         else:
             r = clip_rect(r, (cx - follow, -1e9, cx + follow, 1e9), 1.5)
     return list(r) if r else [0.0, 0.0, 0.0, 0.0]
+
+
+def truth_done(truth, how="tail"):
+    """Whether the recorder's truth file ends with its `done` line. tail: only its last 1 MB is read (the
+    file reaches tens of MB and was read whole every 0.5 s, the harness's own load beside the game and client);
+    whole: the whole file read, as before."""
+    if how == "whole":
+        return '"done"' in truth.read_text(errors="replace")[-(1 << 20):]
+    with open(truth, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - (1 << 20)))  # (the done line carries the names table: well past 200 bytes)
+        return b'"done"' in f.read()
 
 
 def ups_stats(samples):
@@ -1159,9 +1892,10 @@ def validity_text(v):
                              " (the recording's)" if v.get("replay") else "")
 
 
-def bs_rates(path, frames, segs, t_lo, t_hi):
+def bs_rates(path, frames, segs, t_lo, t_hi, per_tick=False):
     """KB/s of datagrams carrying `bs` (the client's --udp-trace) per segment, the segments' ticks put on the
-    client's clock by its frames (drawn tick -> msec)."""
+    client's clock by its frames (drawn tick -> msec). per_tick (a replay): the seconds are the segment's game ticks
+    / 60 (the recording's pace), not the replay's wall clock, so the rate doesn't move with --replay-pace."""
     if not path.exists() or not frames:
         return {}
     pts = [(f[1], f[4]) for f in frames if f[4]]
@@ -1188,6 +1922,11 @@ def bs_rates(path, frames, segs, t_lo, t_hi):
             for lab, a, b in bounds:
                 if a <= us < b:
                     tot[lab] += d.get("b", 0)
+    if per_tick:
+        spans = []
+        for i, (lab, t0) in enumerate(segs):
+            spans.append((lab, (segs[i + 1][1] if i + 1 < len(segs) else t_hi) - max(t0, t_lo)))
+        return {lab: tot[lab] / 1024.0 / max(1e-3, n / 60.0) for lab, n in spans}
     return {lab: (tot[lab] / 1024.0 / max(1e-3, (b - a) / 1e6)) for lab, a, b in bounds}
 
 
@@ -1274,6 +2013,13 @@ def parse(argv):
                     "the cap the frames alternated about 5 / 28 ms; on = before)")
     ap.add_argument("--recorder", default="on", choices=("on", "off"), help="the game-side truth recorder (off: the "
                     "harness's own cost measured, UPS and frames only, no table)")
+    ap.add_argument("--recorder-mode", default="lean", choices=("lean", "full"), help="the game-side recorder (delta "
+                    "truth format): lean (default) reads a line only when its item count or its end items say it did more "
+                    "than stand or move by one step (a standing chain of lines on one get_item_position), every line read "
+                    "whole every --recorder-verify ticks; the same truth at about a third of the game's time on the bus; "
+                    "full = every line read every tick, as before. --truth-format full always reads every line")
+    ap.add_argument("--recorder-verify", type=int, default=T.LEAN_VERIFY, help="--recorder-mode lean: ticks between "
+                    "whole reads of each line (staggered), the check that nothing was missed (default %(default)s)")
     ap.add_argument("--client-log", default="full", choices=("full", "frames"), help="the client's truth log: every "
                     "drawn item each frame (full) or frame times only (frames: the log's own cost measured, no table)")
     ap.add_argument("--record-s", type=float, default=12.0, help="game seconds recorded at each station")
@@ -1289,7 +2035,12 @@ def parse(argv):
                     "them, L loops, S splitter + side-loads, U underground, sparse, stop-go, loader line")
     ap.add_argument("--shot-every", type=float, default=4.0)
     ap.add_argument("--client-arg", action="append", default=[], help="a client switch (repeatable)")
+    ap.add_argument("--godot-arg", action="append", default=[], help="an option for Godot itself, before --path "
+                    "(e.g. --godot-arg=--gpu-profile: the render stages' GPU times in the spike log); repeatable")
+    ap.add_argument("--spike-log", default="on", help="per-run client spike log (<out>/spikes.log, 8 MB cap): "
+                    "on (default, 33 ms), off (disabled), or <ms> threshold")
     ap.add_argument("--bridge", action="append", default=[], help='"<name> <value>": /f3d-bs before the client joins')
+    ap.add_argument("--bridge-perf", action="append", default=[], help='"<name> <on|off>": /f3d-perf before the client joins')
     ap.add_argument("--compare", nargs=2, metavar=("A", "B"), help="two runs: client switches A, then B")
     ap.add_argument("--save", default="", help="a COPY of a save instead of the track (copied again); `standard`: the "
                     "standard save, server/saves/Zenith Test Nauvis.zip (Zenith Test.zip where it is missing)")
@@ -1297,10 +2048,14 @@ def parse(argv):
     ap.add_argument("--surface", default="", help="--save: the surface to put the character on (e.g. nauvis)")
     ap.add_argument("--analyze", default="", help="the report of a kept run folder")
     ap.add_argument("--every", type=int, default=1, help="compare every n-th frame (backward steps need 1)")
+    ap.add_argument("--frozen-slack", type=float, default=None, metavar="TICKS", help="also report frz_slack%%: frozen only "
+                    "when the drawn lane stood within TICKS either side (a lane drawn out of step is not frozen there; "
+                    "frz%% and the gate unchanged)")
     ap.add_argument("--gap-reset", action="store_true", help="a frame without game data breaks the frame-to-frame "
                     "chain (backward steps, set-backs, frozen, spread); off: as before, comparable with earlier runs")
     ap.add_argument("--toggle", action="append", default=[], help='"<t s>:<bridge|client>:<name>=<value>": a live switch '
-                    "t s after the first recording starts (repeatable); the report gives a segment each")
+                    "t s after the first recording starts (repeatable); the report gives a segment each; "
+                    '"<t s>:rcon:<label>=<lua>" runs /sc <lua> instead (the track BT helpers: a belt mined or built)')
     ap.add_argument("--after-toggle", type=float, default=15.0, help="s recorded after the last toggle")
     ap.add_argument("--out", default="")
     ap.add_argument("--godot", default="")
@@ -1310,7 +2065,32 @@ def parse(argv):
                     "tools/belt-truth; belt-fixture for --record/--fixture)")
     ap.add_argument("--port-base", type=int, default=None, help="the scratch ports: UDP (bridge) at the base, game +1, "
                     "RCON and the client's UDP +2 (default 36900; 37600 for --record/--fixture)")
+    ap.add_argument("--session", default="shared", choices=("shared", "per-run"), help="shared (default): the runs of a "
+                    "--compare / --repeat command whose client switches differ only in live switches (belt_items.gd LIVE: the "
+                    "debug menu's Simulation switches) share ONE client and, live, one scratch server: each pass flips its "
+                    "switches live, the character goes back to the first station and the view settles, a quiet gate (--quiet-max) "
+                    "holds the measured window back until the frames are inside the validity gate again; --fixture: the "
+                    "recording is played again from its first frame in the same client. Switches that aren't live keep their "
+                    "own session (the reason is printed). per-run = a new client (and server) for every side and repeat, "
+                    "as before. Every report says which was used. Not with --toggle, --keep-stream or --bridge-stats")
+    ap.add_argument("--quiet-max", type=float, default=20.0, help="--session shared, live: s at most to wait after a switch flip "
+                    "or a teleport for the client's last 120 frames to be inside the validity gate's frame time, twice a "
+                    "second apart (0 = no gate); then it goes on and says so")
     ap.add_argument("--keep-data", action="store_true", help="keep the scratch server's data folder")
+    ap.add_argument("--parallel-import", default="on", choices=("on", "off"), help="on: a fresh worktree's client import "
+                    "runs while the scratch server starts and the track builds; off = after them")
+    ap.add_argument("--fast-analysis", default="auto", choices=("auto", "on", "off"), help="the comparison with numpy "
+                    "(the main checkout's venv when this Python has none), 7-10x faster (a 5-station track run: 23 s "
+                    "against 161 s). auto (default): on for the track, off for --save runs (a bus region's frozen %%, "
+                    "holes counted from 1 item and set-backs differ a little there); on = always; off = pure Python as "
+                    "before. The track's rows were equal in 9 of 9 regions but two frozen shares 0.1 apart. Compare only "
+                    "like with like; fixtures always use numpy")
+    ap.add_argument("--lock-hold", default="run", choices=("run", "each"), help="run: a --repeat / --compare command holds "
+                    "the window lock across all its runs; each = takes and releases it per run (another worker's run "
+                    "can slip in between)")
+    ap.add_argument("--client-early", default="off", choices=("on", "off"), help="on: the client starts as the scratch "
+                    "server process does and boots while it loads (not with --bridge options); off = after the server "
+                    "and the track are up")
     ap.add_argument("--bridge-stats", action="store_true", help="/f3d-profile on at the join; /f3d-bs counts at each "
                     "station's start and /f3d-status + counts at its end, to bridge_<station>_*.txt")
     ap.add_argument("--keep-stream", action="store_true", help="the client records every datagram it gets "
@@ -1319,6 +2099,10 @@ def parse(argv):
     # fixtures (tools/belt_truth_fixture.py)
     ap.add_argument("--record", default="", help="record a fixture <name> (art-src/belt-fixtures/<name>): one live run "
                     "kept for replays; presets: bus-stand, bus-walk, bus-splitters, track")
+    ap.add_argument("--replay-pace", choices=("fast", "recorded"), default="fast", help="--fixture: fast (default) = the replay "
+                    "window uncapped and not held to the recording's wall pace, so it ends when the PC has drawn it (needs the "
+                    "job lockstep; without it, recorded); recorded = capped at 30 fps and held to the recorded pace as before. "
+                    "The score doesn't depend on it")
     ap.add_argument("--fixture", default="", help="replay fixture <name> (or folder) into a windowed client with no "
                     "Factorio, scored against its recorded truth. Client changes only: it can't judge a bridge change "
                     "(--bridge refused, a changed mod warned about) or a client change that asks the bridge for another "
@@ -1357,8 +2141,20 @@ def parse(argv):
                     "reads every n-th tick, the ticks between filled in by item (the game's UPS on 4 CPUs: 57.9 -> 60.1 "
                     "at 2, but station A's holes 8 -> 47 -> 127 and backward steps 4 -> 26,948 -> 71,576 at 1/2/4: "
                     "items change lines every tile and are placed a tick off there); 1 = every tick")
+    ap.add_argument("--tick-poll-s", type=float, default=1.0, help="seconds between the game-tick reads over RCON "
+                    "during a recording (the UPS gate's samples; 1.0 as before). Larger: fewer /sc commands into the game, "
+                    "the gate's 'lowest second' then over that stretch")
+    ap.add_argument("--truth-done-check", default="tail", choices=("tail", "whole"), help="how the recording's end is "
+                    "found in the truth file: tail (its last 200 bytes) or whole (the whole file read each 0.5 s, as before)")
+    ap.add_argument("--core-split", default="share", choices=("auto", "share", "off"), help="a CPU with big and small "
+                    "cores: share (default) = the scratch server on the big cores, the client anywhere; auto = the server on the "
+                    "big cores, the client on the rest; off = Windows places both (before). Nothing on a PC with one kind of "
+                    "core or with --affinity")
     ap.add_argument("--affinity", type=int, default=0, help="run the scratch server and the client on this many "
                     "logical CPUs (e.g. 4: the Second PC's threads, on this desktop); 0 = all")
+    ap.add_argument("--truth-upstream", default="", help="--save: also record the lanes upstream of the region along "
+                    "the belt graph: <splitters back>[,<max lines in all, 1500>[,<belts after a reached splitter's outputs, 6>]] "
+                    "(breadth first, nearest first; the region's lines count towards the max)")
     ap.add_argument("--rect", default="", help="--save: the region x0,y0,x1,y1 (default: round --at, --size tall; "
                     "--record: what the camera shows, along the walk)")
     test_profile.add_arguments(ap)
@@ -1368,6 +2164,7 @@ def parse(argv):
         a.window = "1920x1080"
     C.GATE_MODE = a.gate
     C.GAP_RESET = bool(a.gap_reset)
+    C.FROZEN_SLACK = a.frozen_slack
     fixture_work = bool(a.record or a.fixture)
     set_ports(a.port_base if a.port_base is not None else (37600 if fixture_work else 36900))
     a.lock_id = a.lock_id or ("belt-fixture" if fixture_work else BRANCH)
@@ -1387,22 +2184,35 @@ def parse(argv):
     a.toggles = []
     for tg in a.toggle:
         t, target, nv = tg.split(":", 2)
-        if target not in ("bridge", "client"):
-            ap.error("--toggle: the target is bridge or client: %r" % tg)
+        if target not in ("bridge", "client", "rcon"):
+            ap.error("--toggle: the target is bridge, client or rcon: %r" % tg)
         name, _, value = nv.partition("=")
         a.toggles.append({"t": float(t), "target": target, "name": name, "value": value})
     return a
+
+
+def invalid_reasons(res):
+    """Human-readable validity failure reasons across all stations in a run report."""
+    reasons = []
+    for st, s in (res.get("stations") or {}).items():
+        for w in (s.get("validity") or {}).get("why") or ():
+            reasons.append("station %s: %s" % (st, w))
+    return reasons
 
 
 def word(res):
     """PASS, FAIL or INVALID (a run that lagged: no verdict); MEASURED for a --recorder off / --client-log frames run."""
     if not res.get("rows") and res.get("stations") and all("validity" in s for s in res["stations"].values()):
         return "MEASURED (harness cost only, no table: %s)" % ("valid" if res.get("valid") else "INVALID")
-    return "INVALID" if res.get("pass") is None else ("PASS" if res["pass"] else "FAIL")
+    if res.get("valid") is False or res.get("pass") is None:
+        return "INVALID"
+    return "PASS" if res["pass"] else "FAIL"
 
 
 def exit_code(res):
-    return 2 if res.get("pass") is None else (0 if res["pass"] else 1)
+    if res.get("valid") is False or res.get("pass") is None:
+        return 2
+    return 0 if res["pass"] else 1
 
 
 def print_result(res, title=""):
@@ -1411,6 +2221,10 @@ def print_result(res, title=""):
         print(title)
     print("look: %s" % res.get("look", ""))
     print("client: %s" % res.get("client_profile", ""))
+    ses = res.get("session") or {"mode": "per-run"}
+    print("session: %s" % (("shared (pass %s of %s, one client and server started once for the command)" % (
+        ses.get("pass"), ses.get("of"))) if ses.get("mode") == "shared" else "per-run (this run started its own client%s)" % (
+            "" if not ses.get("fixture") else " and the fixture's replay")))
     print(C.gates_text())
     print("Validity: the game's UPS >= %g on average over the measured window and at most %g%% of the client's frames "
           "slower than %gx the cap's frame time; otherwise INVALID (no PASS/FAIL)" % (UPS_MIN, SLOW_SHARE_MAX, SLOW_FRAME))
@@ -1419,7 +2233,11 @@ def print_result(res, title=""):
     for st, s in res["stations"].items():
         for k, v in s["evidence"].items():
             print("  %s %s: %s" % (st, k, v))
-    print("RESULT: %s" % word(res))
+    w = word(res)
+    if w == "INVALID":
+        reasons = invalid_reasons(res)
+        print("*** INVALID RUN — DO NOT TREAT AS PASS (%s) ***" % ("; ".join(reasons) or "validity gate failed"))
+    print("RESULT: %s" % w)
 
 
 def clips_ab(base, a_dirs, b_dirs):
@@ -1436,18 +2254,89 @@ def clips_ab(base, a_dirs, b_dirs):
     return made
 
 
+def session_mode(a, n_passes):
+    """The session mode this command runs in and why (shared only for several passes and none of what a session can't keep)."""
+    if getattr(a, "session", "shared") == "per-run":
+        return "per-run", "--session per-run"
+    if n_passes < 2:
+        return "per-run", "one run"
+    for why, bad in (("--toggle (a toggled switch would carry into the next pass)", a.toggles),
+                     ("--keep-stream (one recording per client)", a.keep_stream),
+                     ("--bridge-stats (the bridge's counters are per run)", getattr(a, "bridge_stats", False)),
+                     ("--client-early on (the client starts before the server's track)", getattr(a, "client_early", "off") == "on")):
+        if bad:
+            return "per-run", why
+    return "shared", ""
+
+
+def run_sides(a, base, jobs):
+    """jobs: [(folder name, label, client switches of that side as one string)] in the order they run. Returns
+    ({name: run folder}, plan): the passes whose switches differ only in live ones share one client and server (a session),
+    the others (and every pass with --session per-run) start their own, as live() always did."""
+    sides = [(n, shlex.split(sw)) for n, _, sw in jobs]
+    mode, why = session_mode(a, len(jobs))
+    pl = S.plan(sides, mode, extra=a.client_arg)
+    pl["why_per_run"] = why
+    text = S.describe(pl)
+    if why and mode == "per-run" and getattr(a, "session", "shared") != "per-run":
+        text.append("  (%s: every run starts its own client)" % why)
+    print("\n".join(text), flush=True)
+    pl["text"] = "\n".join(text)
+    outs = {}
+    for g in pl["groups"]:
+        names = [jobs[i][0] for i in g]
+        if len(g) == 1 or mode == "per-run":
+            for i in g:
+                n, lab, sw = jobs[i]
+                outs[n] = live(a, base / n, shlex.split(sw) + a.client_arg, a.bridge, lab)
+            continue
+        sub = S.plan([sides[i] for i in g], "shared", extra=a.client_arg)
+        passes = []
+        for i, p in zip(g, sub["passes"]):
+            passes.append({"name": jobs[i][0], "label": jobs[i][1], "live": p["live"], "rejoin": p.get("rejoin", False),
+                           "args": shlex.split(jobs[i][2]) + a.client_arg})
+        got = live_session(a, base, passes, sub["common"], a.bridge, pl["text"])
+        for n, o in zip(names, got):
+            outs[n] = o
+    return outs, pl
+
+
+def _median_rows(stats, valid=True):
+    rows = []
+    for (seg, reg), d in stats.items():
+        verdicts = d.get("verdicts") or []
+        if not valid:
+            v = "INVALID"
+        elif any(str(x).startswith("FAIL") for x in verdicts):
+            v = next(str(x) for x in verdicts if str(x).startswith("FAIL"))
+        else:
+            v = str(verdicts[-1]) if verdicts else "NO DATA"
+        rows.append({
+            "segment": seg,
+            "region": reg,
+            "drawn_pct": d["drawn_pct"][0] if "drawn_pct" in d else None,
+            "frozen_pct": d["frozen_pct"][0] if "frozen_pct" in d else None,
+            "rewrites_s": d["rewrites_s"][0] if "rewrites_s" in d else 0.0,
+            "rewrites_changed_s": d["rewrites_changed_s"][0] if "rewrites_changed_s" in d else 0.0,
+            "big_drops": int(round(d["big_drops"][0])) if "big_drops" in d else 0,
+            "verdict": v,
+            "valid": valid,
+        })
+    return rows
+
+
 def compare_repeated(a, base):
     """--compare with --repeat n: A and B run alternately n times each; per row and metric, median [min..max], B
     marked "no change" where its median is inside A's range."""
     reps = {"A": [], "B": []}
     dirs = {"A": [], "B": []}
-    for i in range(a.repeat):
-        for lab, sw in zip(("A", "B"), a.compare):
-            name = "%s%d" % (lab, i + 1)
-            o = live(a, base / name, shlex.split(sw) + a.client_arg, a.bridge, name)
-            dirs[lab].append(name)
-            reps[lab].append(analyze(o, a, quiet=True))
+    jobs = [("%s%d" % (lab, i + 1), "%s%d" % (lab, i + 1), sw) for i in range(a.repeat) for lab, sw in zip(("A", "B"), a.compare)]
+    outs, pl = run_sides(a, base, jobs)
+    for n, lab, sw in jobs:
+        dirs[n[0]].append(n)
+        reps[n[0]].append(analyze_timed(outs[n], a))
     clips_ab(base, dirs["A"], dirs["B"])
+    print("\n" + pl["text"])
     print("\n" + C.gates_text())
     for lab, sw in zip(("A", "B"), a.compare):
         for i, res in enumerate(reps[lab]):
@@ -1457,16 +2346,29 @@ def compare_repeated(a, base):
     sa, sb = repeat_stats(reps["A"]), repeat_stats(reps["B"])
     print("\n" + format_repeat(sa, "A, %d live runs: median [min..max]" % a.repeat))
     print("\n" + format_repeat(sb, "B, %d live runs: median [min..max]; against A's range" % a.repeat, other=sa))
-    valid = all(r["valid"] for v in reps.values() for r in v)
+    valid_a = all(r["valid"] for r in reps["A"])
+    valid_b = all(r["valid"] for r in reps["B"])
+    valid = valid_a and valid_b
+    cmp_res = C.compare_regressions(_median_rows(sa, valid_a), _median_rows(sb, valid_b),
+                                    valid_a=valid_a, valid_b=valid_b)
+    print("\n" + C.format_compare_summary(cmp_res, "A", "B"))
     print("\nA %s, B %s" % ("/".join(word(r) for r in reps["A"]), "/".join(word(r) for r in reps["B"])))
     if not valid:
-        print("INVALID comparison: a run lagged (its UPS or frames): run again on a quiet PC or the Second PC")
+        print("*** INVALID comparison: a run lagged (its UPS or frames); run again on a quiet PC or the Second PC ***")
         return 2
-    return max(exit_code(r) for r in reps["B"])
+    return max(cmp_res["exit_code"], max(exit_code(r) for r in reps["B"]))
 
 
 def main(argv=None):
     a = parse(argv if argv is not None else sys.argv[1:])
+    fast = getattr(a, "fast_analysis", "auto")
+    if fast != "off" and not C.USE_NP and not a.fixtures and not a.replay:
+        # (this Python has no numpy: the same command again with the main checkout's venv, as a fixture does; auto:
+        # not for --save runs, whose rows differ a little, and not where there is no venv)
+        venv = [main_checkout().joinpath(*r) for r in ((".venv", "Scripts", "python.exe"), (".venv", "bin", "python"))]
+        if fast == "on" or (not a.save and any(v.exists() for v in venv)):
+            import belt_truth_fixture as F
+            return F.with_numpy(argv if argv is not None else sys.argv[1:])
     if a.record or a.fixture or a.fixtures:
         import belt_truth_fixture as F
         if not a.fixtures and not C.USE_NP:
@@ -1475,7 +2377,19 @@ def main(argv=None):
             return F.list_fixtures()
         if a.record:
             return F.record(a, {"at": "0,0", "stations": "A,W,L,S,U"})
-        return F.fixture_main(a)
+        tel = _bt_telemetry_start(a)
+        rc = 1
+        try:
+            rc = F.fixture_main(a)
+            return rc
+        finally:
+            if tel is not None:
+                try:
+                    tel.mark_done()
+                    tel.finish(ok=(rc == 0))
+                except Exception:
+                    pass
+                _TELEMETRY[0] = None
     if a.replay:
         base = pathlib.Path(a.out) if a.out else main_checkout() / "art-src" / "alt" / "runs" / "belt-truth" / time.strftime("replay-%Y%m%d-%H%M%S")
         return replay(a, base)
@@ -1483,25 +2397,56 @@ def main(argv=None):
         res = analyze(a.analyze, a, quiet=True)
         print_result(res, "run %s (window)" % a.analyze)
         return exit_code(res)
-    base = pathlib.Path(a.out) if a.out else main_checkout() / "art-src" / "alt" / "runs" / "belt-truth" / time.strftime("run-%Y%m%d-%H%M%S")
+    base = pathlib.Path(a.out).resolve() if a.out else main_checkout() / "art-src" / "alt" / "runs" / "belt-truth" / time.strftime("run-%Y%m%d-%H%M%S")
+    tel = _bt_telemetry_start(a)
+    rc = 1
+    try:
+        if (a.compare or a.repeat > 1) and getattr(a, "lock_hold", "run") == "run":
+            # (the window lock held across all the runs of the command: released between runs, another worker's run took
+            # it for 2 minutes at a time; --lock-hold each = as before)
+            lock = WindowLock(owner=getattr(a, "lock_id", "") or BRANCH, wait=a.lock_wait)
+            t_lock = time.time()
+            lock.acquire()
+            print("[phases] lock wait for the whole command: %.1f s" % (time.time() - t_lock), flush=True)
+            HELD_LOCK[0] = lock
+            try:
+                rc = live_main(a, base)
+            finally:
+                HELD_LOCK[0] = None
+                lock.release()
+        else:
+            rc = live_main(a, base)
+        return rc
+    finally:
+        if tel is not None:
+            try:
+                tel.finish(ok=(rc == 0))
+            except Exception:
+                pass
+            _TELEMETRY[0] = None
+
+
+def live_main(a, base):
     if a.compare and a.repeat > 1:
         return compare_repeated(a, base)
     if a.repeat > 1:
         reps = []
+        jobs = [("r%d" % (i + 1), "r%d" % (i + 1), "") for i in range(a.repeat)]
+        outs, pl = run_sides(a, base, jobs)
         for i in range(a.repeat):
-            o = live(a, base / ("r%d" % (i + 1)), a.client_arg, a.bridge)
-            reps.append(analyze(o, a, quiet=True))
+            o = outs["r%d" % (i + 1)]
+            reps.append(analyze_timed(o, a))
             print_result(reps[-1], "run %s (window, real Factorio), %d of %d" % (o, i + 1, a.repeat))
+        print("\n" + pl["text"])
         print("\n" + format_repeat(repeat_stats(reps), "%d live runs (window, real Factorio): median [min..max]" % a.repeat))
         valid = all(r["valid"] for r in reps)
         print("RESULT: %s" % ("INVALID (a run lagged)" if not valid else "/".join(word(r) for r in reps)))
         return 2 if not valid else max(exit_code(r) for r in reps)
     if a.compare:
-        outs = []
-        for lab, sw in zip(("A", "B"), a.compare):
-            o = live(a, base / lab, shlex.split(sw) + a.client_arg, a.bridge, lab)
-            outs.append(analyze(o, a, quiet=True))
+        got, pl = run_sides(a, base, [("A", "A", a.compare[0]), ("B", "B", a.compare[1])])
+        outs = [analyze_timed(got[n], a) for n in ("A", "B")]
         clips_ab(base, ["A"], ["B"])
+        print("\n" + pl["text"])
         print("\n" + C.gates_text())
         for lab, sw, res in zip(("A", "B"), a.compare, outs):
             print("\n%s: %s (window)" % (lab, sw or "(no switches)"))
@@ -1510,13 +2455,16 @@ def main(argv=None):
             for st, s in res["stations"].items():
                 for k, v in s["evidence"].items():
                     print("  %s %s: %s" % (st, k, v))
+        cmp_res = C.compare_regressions(outs[0]["rows"], outs[1]["rows"],
+                                        valid_a=outs[0]["valid"], valid_b=outs[1]["valid"])
+        print("\n" + C.format_compare_summary(cmp_res, "A", "B"))
         print("\nA %s, B %s" % (word(outs[0]), word(outs[1])))
         if not (outs[0]["valid"] and outs[1]["valid"]):
-            print("INVALID comparison: a side lagged (its UPS or frames, in the validity lines above): its numbers "
-                  "measure the harness, not the change; run again on a quiet PC or the Second PC")
+            print("*** INVALID comparison: a side lagged (its UPS or frames, in the validity lines above): its numbers "
+                  "measure the harness, not the change; run again on a quiet PC or the Second PC ***")
             return 2
-        return exit_code(outs[1])
+        return cmp_res["exit_code"]
     out = live(a, base, a.client_arg, a.bridge)
-    res = analyze(out, a, quiet=True)
+    res = analyze_timed(out, a)
     print_result(res, "run %s (window, real Factorio)" % out)
     return exit_code(res)

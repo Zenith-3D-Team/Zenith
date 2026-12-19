@@ -459,7 +459,7 @@ Array InserterArmsNative::rest_batches(const Array &batches, const Dictionary &l
 		const PackedInt64Array units = batch[1];
 		const PackedFloat32Array rows = batch[2];
 		const PackedFloat32Array params = batch[3];
-		const int stride = mode == 0 ? 6 : (mode == 1 ? 17 : 5);
+		const int stride = mode == 0 ? 6 : (mode == 1 ? 17 : (mode == 3 ? 8 : 5));
 		const int64_t n = units.size();
 		Array entry;
 		if ((int64_t)rows.size() < n * stride) {
@@ -521,6 +521,11 @@ Array InserterArmsNative::rest_batches(const Array &batches, const Dictionary &l
 			caps.resize(5);
 			caps.fill(0);
 			res = rig_arms_impl(inp, caps, params);
+		} else if (mode == 3) {
+			PackedInt32Array caps;
+			caps.resize(6);
+			caps.fill(0);
+			res = basic_arms_impl(inp, caps, params);
 		} else {
 			PackedInt32Array caps;
 			caps.resize(3);

@@ -479,6 +479,7 @@ func _hill_culling() -> void:
 		and ground.custom_aabb == AABB(), "flat: no room for hills on anything")
 	var zeros := Image.create(8, 8, false, Image.FORMAT_RF)
 	G.set_field(zeros, Vector2(-8, -8), 2.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	check(G.is_on() and G.lift_range() == Vector2.ZERO and plain.extra_cull_margin == 0.0 and not G.holding(),
 		"a field without hills grows nothing")
 	# Red the ground up to 4.9 tiles, green (the cliffs' low ground) down to -1.05: rounded out to half tiles.
@@ -487,6 +488,7 @@ func _hill_culling() -> void:
 		for x in 8:
 			hills.set_pixel(x, y, Color(x * 0.7, -0.15 * y, 0.0))
 	G.set_field(hills, Vector2(-8, -8), 2.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	check(G.lift_range() == Vector2(-1.5, 5.0) and is_equal_approx(G.cull_margin(), 5.0) and G.holding(),
 		"the room is the field's own range, both channels, rounded out: %s" % [G.lift_range()])
 	var late := MeshInstance3D.new()
@@ -544,12 +546,14 @@ func _hill_culling() -> void:
 	var taller := hills.duplicate()
 	taller.set_pixel(3, 3, Color(7.2, 0.0, 0.0))
 	G.set_field(taller, Vector2(-8, -8), 2.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	check(G.lift_range() == Vector2(-1.5, 7.5) and plain.extra_cull_margin == 7.5 and late.extra_cull_margin == 9.0
 		and box.custom_aabb == G.grow(flat_box), "a taller field: margins and bounds follow it, a node's own bigger margin stays")
 	# A field the size of Terrain Elevation's is measured on a worker; meanwhile the last range holds.
 	var big := Image.create(300, 300, false, Image.FORMAT_RF)
 	big.fill(Color(2.2, 0.0, 0.0))
 	G.set_field(big, Vector2(-300, -300), 2.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	var still := G.lift_range()
 	var frames := 0
 	while G.lift_range() == still and frames < 120:
@@ -566,6 +570,7 @@ func _hill_culling() -> void:
 	var lower := Image.create(8, 8, false, Image.FORMAT_RF)
 	lower.fill(Color(1.8, 0.0, 0.0))
 	G.set_field(lower, Vector2(-8, -8), 2.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	check(G.lift_range() == Vector2(0.0, 2.5) and not G.walking() and plain.extra_cull_margin == 2.5,
 		"hills a little lower keep their room: %s" % [G.lift_range()])
 	# Much lower: the room is taken back a slice of the main thread a frame (64 nodes a frame here).
@@ -578,6 +583,7 @@ func _hill_culling() -> void:
 	var flatter := Image.create(8, 8, false, Image.FORMAT_RF)
 	flatter.fill(Color(0.3, 0.0, 0.0))
 	G.set_field(flatter, Vector2(-8, -8), 2.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	var spread := 0
 	while G.walking() and spread < 120:
 		await get_tree().process_frame
@@ -620,7 +626,7 @@ func _hills_never_wait(G, big: Image) -> void:
 		G.set_field(big if i % 2 == 0 else tall, Vector2(-300, -300), 2.0)
 	var set_ms := Time.get_ticks_msec() - t0
 	var frames := 0
-	while G.measuring() and frames < 120:
+	while (G.measuring() or G.grid_pending()) and frames < 120:  # (the newest field's grid is applied a few frames on)
 		await get_tree().process_frame
 		frames += 1
 	check(set_ms < 1000 and not G.measuring() and G.lift_range() == Vector2(0.0, 3.5),
@@ -1455,24 +1461,34 @@ func _gpu_anim() -> void:
 	add_child(anim)
 	var dt := 1.0 / 1000.0  # the old per-frame sums at a fine step, so they meet the exact sums
 	# [model, part kind, working from, working until]
-	# Assembling machine 1: the rebuilt Placeholders model is drawn first (its own gears), Wube3DP's with
-	# --assembler-models=old.
-	var am1_gear := "am1_gear_cw" if ModelPacksScript.prefer_builtin_assemblers else "gear_am1_w"
-	var cases := [["burner-mining-drill", "spin_drill", 0.5, 2.5], ["steam-engine", "spin_flywheel", 0.3, 1.6],
-		["assembling-machine-1", am1_gear, 0.2, 2.0], ["oil-refinery", "yoke_refinery", 0.4, 2.2],
+	# Replaced Placeholders models now expose baked working clips; verify those baked parts and
+	# keep GPU shader mode parity coverage via real GLBs plus synthetic parts for migrated kinds.
+	for baked_model: String in ["steam-engine", "assembling-machine-1", "oil-refinery", "recycler", "pumpjack", "offshore-pump", "power-switch"]:
+		var b_swap := _theirs_in_use(baked_model)
+		if b_swap:
+			_ours([baked_model])
+		check(_part_of(baked_model, "baked") != null, "%s has a baked part" % baked_model)
+		if b_swap:
+			_restore_models([baked_model])
+	var cases := [["electric-mining-drill", "spin_drill", 0.5, 2.5], ["steam-engine", "spin_flywheel", 0.3, 1.6],
+		["assembling-machine-1@builtin:wube3dp", "gear_am1_w", 0.2, 2.0], ["oil-refinery", "yoke_refinery", 0.4, 2.2],
 		["recycler", "slide_recycler_panel", 0.5, 1.5], ["pumpjack", "rock_beam", 0.25, 2.0],
 		["offshore-pump", "bob_b", 0.5, 2.5], ["power-switch", "switch", 0.5, 0.8],
 		["rocket-silo", "door_silo_e", 0.2, 3.0], ["rail-signal", "lit_green", 0.5, 2.0]]
+	var migrated_kinds := {"spin_flywheel": true, "yoke_refinery": true, "slide_recycler_panel": true,
+		"rock_beam": true, "bob_b": true, "switch": true}
 	var unit := 9000
 	var swapped: Array[String] = []
 	for case in cases:
 		var part := _part_of(str(case[0]), str(case[1]))
 		# Models replaced by another project's (the FUE5 pack's) may not have our moving parts:
 		# our own model is checked then.
-		if part == null and _theirs_in_use(str(case[0])):
+		if part == null and not str(case[0]).contains("@") and _theirs_in_use(str(case[0])):
 			_ours([case[0]])
 			swapped.append(str(case[0]))
 			part = _part_of(str(case[0]), str(case[1]))
+		if part == null and migrated_kinds.has(str(case[1])):
+			part = _synth_anim_part(str(case[0]), str(case[1]))
 		if part == null:
 			check(false, "%s has a %s part" % [case[0], case[1]])
 			continue
@@ -1571,11 +1587,15 @@ func _gpu_anim() -> void:
 	check(AnimScript.kind_of(glow_group) == AnimScript.KIND_GLOW and glow_worst < 0.02 and glow_peak > 0.95,
 		"a furnace's fire glows in the shader as anim.gd eased it every frame (worst %.4f apart, up to %.2f)" % [glow_worst, glow_peak])
 	# A roboport's door opens when its group next looks and finds a robot near, then the shader
-	# slides it: nothing is written between looks. FUE5's roboport has no doors: ours is checked.
+	# slides it: nothing is written between looks. Foundry Placeholders roboport uses a baked working
+	# clip; verify that clip exists and keep _roboport()'s shader-door logic tested with a synthetic part.
 	var door_swapped := _theirs_in_use("roboport")
 	if door_swapped:
 		_ours(["roboport"])
+	check(_part_of("roboport@builtin:placeholders", "baked") != null, "roboport@builtin:placeholders has a baked part")
 	var door := _part_of("roboport", "door_n")
+	if door == null:
+		door = _synth_anim_part("roboport", "door_n")
 	var robots := FakeRobots.new()
 	anim.movers = robots
 	check(door != null, "the roboport has a door_n part")
@@ -1586,6 +1606,35 @@ func _gpu_anim() -> void:
 	robots.queue_free()
 	anim.queue_free()
 	await _gpu_anim_world()
+
+
+func _synth_anim_part(model: String, kind: String) -> ModelLibrary.AnimPart:
+	var p := ModelLibrary.AnimPart.new()
+	p.model = model
+	p.kind = kind
+	var box := BoxMesh.new()
+	var ref := _part_of("rocket-silo", "door_silo_e")
+	if ref != null and ref.mesh != null and ref.mesh.get_surface_count() > 0:
+		var sm := ref.mesh.surface_get_material(0) as ShaderMaterial
+		if sm != null:
+			box.material = sm.duplicate()
+	p.mesh = box
+	var c: Dictionary = ModelLibrary.CYCLES.get(kind, {})
+	if not c.is_empty():
+		p.axis = c.get("axis", Vector3.ZERO)
+		p.slide = c.get("slide", Vector3.ZERO)
+	elif kind == "spin_flywheel":
+		p.axis = Vector3.RIGHT
+	elif kind == "rock_beam":
+		p.axis = Vector3.RIGHT
+		p.upright = true
+	elif kind == "bob_b":
+		p.slide = Vector3(0.16, 0.0, 0.0)
+	elif kind == "switch":
+		p.axis = Vector3.BACK
+	elif kind == "door_n":
+		p.slide = Vector3(0.0, 0.0, -1.0)
+	return p
 
 
 func _check_roboport_door(anim: AnimScript, door: ModelLibrary.AnimPart) -> void:
@@ -1624,12 +1673,18 @@ func _gpu_anim_world() -> void:
 	rec.pos = Vector2(5.5, 5.5)
 	world.entities[9600] = rec
 	var drill: ModelLibrary.AnimPart = null
-	for p: ModelLibrary.AnimPart in ModelLibrary.parts_for("burner-mining-drill"):
+	for p: ModelLibrary.AnimPart in ModelLibrary.parts_for("electric-mining-drill"):
 		if p.kind == "spin_drill":
 			drill = p
+	if drill == null:
+		check(false, "electric-mining-drill has a spin_drill part")
+		world.queue_free()
+		return
 	var dgroup := _anim_group(drill, 9600, Transform3D(Basis(), Vector3(5.5, 0.0, 5.5)))
 	AnimScript.place(dgroup, world.animator, world.working)
 	cv.anim_groups.append(dgroup)
+	if AnimScript.is_ticked_kind(dgroup.kind):  # (what chunk_view's _add_group does)
+		cv.anim_tick_groups.append(dgroup)
 	world._on_states([9600, 1])
 	var on_custom := dgroup.customs[0]
 	var writes: int = world.animator.writes
@@ -1889,6 +1944,56 @@ static func _shader_glow(c: Color, clock: Vector2) -> float:
 	var dt := maxf((clock.y if floori(flags / 2.0) % 2 == 1 else clock.x) - c.r, 0.0)
 	var goal := 1.0 if floori(flags / 4.0) % 2 == 1 else 0.0
 	return goal + (c.a - goal) * exp(-dt / (AnimScript.GLOW_UP if goal > 0.5 else AnimScript.GLOW_DOWN))
+
+
+## Q6 (`--cliff-terrain-fast`): cliff changes emit `cliff_changed` for chunk `c` and any border
+## neighbour within 8 tiles of the cliff's position, even when the neighbour holds no cliffs of its own.
+func _cliff() -> void:
+	var w := WorldMirror.new()
+	add_child(w)
+	w.protos.add_entities([[10, "cliff", "cliff", -1.5, -1.5, 1.5, 1.5, 200, 180, 0, 1, 1]])
+	for cc: Vector2i in [Vector2i.ZERO, Vector2i(-1, 0), Vector2i(0, -1), Vector2i(-1, -1), Vector2i(1, 0)]:
+		w.chunks[cc] = ChunkView.new()
+	var emitted: Array = []
+	var on_cliff := func(c: Vector2i) -> void:
+		emitted.append(c)
+	w.cliff_changed.connect(on_cliff)
+	var was_fast := WorldMirror.cliff_terrain_fast
+	WorldMirror.cliff_terrain_fast = true
+	# 1. Corner cliff at (2.0, 2.5) in (0, 0): within 8 tiles of west and north edges.
+	var cx := int(round(2.0 * 256.0))
+	var cy := int(round(2.5 * 256.0))
+	w.handle({"t": "add", "e": [0, 10, cx, cy, 0, {"co": "west-to-east"}]})
+	var corner_add := emitted.duplicate()
+	corner_add.sort()
+	var want_corner: Array = [Vector2i(-1, -1), Vector2i(-1, 0), Vector2i(0, -1), Vector2i(0, 0)]
+	check(corner_add == want_corner, "Q6 border add: emits chunk and 3 corner neighbours: %s" % [corner_add])
+	emitted.clear()
+	w.handle({"t": "del", "u": 0, "p": 10, "x": cx, "y": cy})
+	var corner_del := emitted.duplicate()
+	corner_del.sort()
+	check(corner_del == want_corner, "Q6 border del: emits chunk and 3 corner neighbours: %s" % [corner_del])
+	# 2. Interior cliff at (16.0, 16.5) in (0, 0): chunk (0, 0) only.
+	emitted.clear()
+	var mx := int(round(16.0 * 256.0))
+	var my := int(round(16.5 * 256.0))
+	w.handle({"t": "add", "e": [0, 10, mx, my, 0, {"co": "west-to-east"}]})
+	check(emitted == [Vector2i(0, 0)], "Q6 interior add: emits chunk only: %s" % [emitted])
+	# 3. East-border cliff at (30.0, 16.5) in (0, 0): (0, 0) and (1, 0).
+	emitted.clear()
+	var ex := int(round(30.0 * 256.0))
+	var ey := int(round(16.5 * 256.0))
+	w.handle({"t": "add", "e": [0, 10, ex, ey, 0, {"co": "north-to-south"}]})
+	var east_add := emitted.duplicate()
+	east_add.sort()
+	check(east_add == [Vector2i(0, 0), Vector2i(1, 0)], "Q6 east border add: emits (0,0) and (1,0): %s" % [east_add])
+	# 4. --cliff-terrain-fast=off disables cliff_changed emissions.
+	emitted.clear()
+	WorldMirror.cliff_terrain_fast = false
+	w.handle({"t": "del", "u": 0, "p": 10, "x": ex, "y": ey})
+	check(emitted.is_empty(), "Q6 --cliff-terrain-fast=off: emits nothing: %s" % [emitted])
+	WorldMirror.cliff_terrain_fast = was_fast
+	w.queue_free()
 
 ## A lane's meta for a `bs` lm (12 integers): exit (ex, ey) and entry (nx, ny) in tiles, its middle
 ## halfway (a curve's middle is given).

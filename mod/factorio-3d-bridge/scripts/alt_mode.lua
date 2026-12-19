@@ -20,6 +20,8 @@
 -- it. Nothing tells a mod when that changes, so they are read in rounds, only while the client has
 -- Alt-mode on. The same rounds read the modules in machines and the science packs in labs (K1, K2),
 -- which robots and inserters change without an event too.
+-- What the player does to a chest (a take, a put, a fast replace) is read on the next tick instead
+-- (alt_now, M.touch).
 
 local transport = require("scripts.transport")
 local budget = require("scripts.budget")
@@ -591,6 +593,8 @@ end
 -- inv_cache is a module-local read cache only (inventory handles, never decides what goes in storage);
 -- the cached entity list lives in storage (altc.lc_meta.list) so every peer reuses the same one.
 local inv_cache = {}
+local inv_cache_n = 0
+local INV_CACHE_CAP = 4096
 local inv_cache_si, inv_cache_client
 local ALT_RESCAN_TICKS = 180
 local mark_list_dirty
@@ -879,6 +883,7 @@ end
 -- storage list. contents_tick's own module-state checks call clear_inv_cache, which leaves storage be.
 local function clear_inv_cache()
   inv_cache = {}
+  inv_cache_n = 0
 end
 
 local function clear_caches(s)
@@ -890,18 +895,23 @@ local function clear_caches(s)
 end
 
 local function prune_inv_cache()
+  local n = 0
   for _, bucket in pairs(inv_cache) do
     for unit, c in pairs(bucket) do
       if not (c.e and c.e.valid and c.inv and c.inv.valid) then
         bucket[unit] = nil
+      else
+        n = n + 1
       end
     end
   end
+  inv_cache_n = n
 end
 
 local function cached_inv(e, key, getter, arg)
   if not perf.on("gc_lean") then
     inv_cache = {}
+    inv_cache_n = 0
     M.counts.inv_gets = M.counts.inv_gets + 1
     local ok, inv = pcall(getter, e, arg)
     return ok and inv or nil
@@ -920,8 +930,23 @@ local function cached_inv(e, key, getter, arg)
     M.counts.inv_gets = M.counts.inv_gets + 1
     local ok, inv = pcall(getter, e, arg)
     if ok and inv and inv.valid then
+      if c == nil then
+        if inv_cache_n >= INV_CACHE_CAP then
+          prune_inv_cache()
+          if inv_cache_n >= INV_CACHE_CAP then
+            inv_cache = {}
+            inv_cache_n = 0
+            bucket = {}
+            inv_cache[key] = bucket
+          end
+        end
+        inv_cache_n = inv_cache_n + 1
+      end
       bucket[unit] = { e = e, inv = inv }
       return inv
+    end
+    if c ~= nil then
+      inv_cache_n = inv_cache_n - 1
     end
     bucket[unit] = nil
     return ok and inv or nil
@@ -1008,17 +1033,81 @@ for _, t in ipairs(CONTAINER_TYPES) do
   CONTAINER_SET[t] = true
 end
 mark_list_dirty = function(s, e, unit, any_unit)
-  local lc = s and s.altc and s.altc.lc_meta
-  if lc and (CONTAINER_SET[e.type] or SEQUENCE_TYPES[e.type] or STOCK_TYPES[e.type]) then
-    if any_unit or not (unit and lc.units and lc.units[unit]) then
-      lc.dirty = true
-    end
+  local c = s and s.altc
+  if not (c and (CONTAINER_SET[e.type] or SEQUENCE_TYPES[e.type] or STOCK_TYPES[e.type])) then
+    return
   end
+  local lc = c.lc_meta
+  if lc and (any_unit or not (unit and lc.units and lc.units[unit])) then
+    lc.dirty = true
+  end
+  -- (alt_now) An entity built, changed or removed while a round runs: the list that round leaves in storage
+  -- may lack it, so it is not reused (a chest built mid-round lost its icon at the next round's end).
+  if any_unit and c.round and perf.on("alt_now") then
+    c.round.dirty = true
+  end
+end
+
+---------------------------------------------------------------------------------------------
+-- alt_now (`/f3d-perf alt_now`, on): a chest or machine whose contents a known action changed is read on the
+-- next tick instead of at the next round (up to CONTENTS_ROUND ticks, stretched by the update rate, later):
+-- the character's takes and puts through its window (screens.lua's open_entity), Ctrl+click and Z
+-- (ui_actions.lua), Factorio's own fast transfer and inventory changes with a window open (hybrid), and every
+-- entity built, changed or removed (tracker.lua's tell: a fast replace's new chest arrives with the old one's
+-- contents, the old one's icon goes at once). storage.f3d.altc.hot = { {entity, unit}, ... }, hot_u = {unit ->
+-- true}; set from commands and events only, read in on_tick. Off: rounds only, as before.
+local HOT_PER_TICK = 64
+
+function M.touch(e)
+  if not (e and e.valid and perf.on("alt_now")) then
+    return
+  end
+  local s = storage.f3d
+  local c = s and s.altc
+  local unit = e.unit_number
+  if not (c and unit) then
+    return
+  end
+  local t = e.type
+  if not (CONTAINER_SET[t] or SEQUENCE_TYPES[t] or STOCK_TYPES[t]) then
+    return
+  end
+  c.hot_u = c.hot_u or {}
+  if c.hot_u[unit] then
+    return
+  end
+  c.hot_u[unit] = true
+  c.hot = c.hot or {}
+  c.hot[#c.hot + 1] = { e, unit }
+end
+
+-- (alt_now) Factorio's own window (hybrid single-player): its fast transfer names the entity; an inventory change
+-- or the cursor changing while a player has an entity open (a take or put through its window) touches that entity.
+local function opened_entity(p)
+  local o = p.opened
+  if o and o.object_name == "LuaEntity" then
+    return o
+  end
+  return nil
+end
+
+function M.on_player_event(event)
+  if not (storage.f3d and storage.f3d.altc and perf.on("alt_now")) then
+    return
+  end
+  local e = event.entity
+  if not e and event.player_index then
+    local p = game.get_player(event.player_index)
+    local ok, o = pcall(opened_entity, p)
+    e = ok and o or nil
+  end
+  M.touch(e)
 end
 
 function M.on_entity_changed(entity)
   if entity and entity.valid then
     mark_list_dirty(storage.f3d, entity, entity.unit_number, true)
+    M.touch(entity)
   end
 end
 local CONTENTS_SHOWN = 4
@@ -1211,6 +1300,97 @@ local function append_unique(round, found)
   end
 end
 
+-- (alt_now) Whether machine `e`'s icons are read in the rounds now (its name in the round's search).
+local machine_sets = setmetatable({}, { __mode = "k" })
+local function machine_read(e, c)
+  if not perf.on("alt_machines") then
+    return false
+  end
+  local list = present_machine_names(perf.on("alt_ammo_fuel"), c.lf)
+  local set = machine_sets[list]
+  if not set then
+    set = {}
+    for _, name in ipairs(list) do
+      set[name] = true
+    end
+    machine_sets[list] = set
+  end
+  return set[e.name] == true
+end
+
+-- (alt_now) The touched chests and machines (M.touch), read now: a changed one sent as a round would send it, one
+-- gone or out of the client's chunks as [unit] if it had icons. A round under way counts it seen, so its end doesn't
+-- take the icon away again.
+local function hot_tick(s, c)
+  local list = c.hot
+  if not list then
+    return
+  end
+  local n = math.min(#list, HOT_PER_TICK)
+  local out, mout
+  c.msent = c.msent or {}
+  local round = c.round
+  for i = 1, n do
+    local e, unit = list[i][1], list[i][2]
+    c.hot_u[unit] = nil
+    local shown = e.valid and s.subs[chunk_key(e.position)]
+    if shown and CONTAINER_SET[e.type] then
+      budget.spend(CONTENTS_PRICE, "altc")
+      local names = M.contents(e)
+      local sig = names and table.concat(names, ",") or nil
+      if sig and round then
+        round.seen[unit] = true
+      end
+      if sig ~= c.sent[unit] then
+        c.sent[unit] = sig
+        out = out or {}
+        out[#out + 1] = contents_row(unit, names)
+      end
+    elseif shown and machine_read(e, c) then
+      budget.spend(MACHINE_PRICE, "altc")
+      local modules, packs = M.machine_icons(e)
+      local sig
+      if modules and (#modules > 0 or #packs > 0) then
+        sig = items_sig(modules) .. "|" .. items_sig(packs)
+        if round then
+          round.seen[unit] = true
+        end
+      end
+      if sig ~= c.msent[unit] then
+        c.msent[unit] = sig
+        mout = mout or {}
+        mout[#mout + 1] = machine_row(unit, modules or {}, packs or {})
+      end
+    elseif not e.valid then
+      if c.sent[unit] then
+        c.sent[unit] = nil
+        out = out or {}
+        out[#out + 1] = { unit }
+      end
+      if c.msent[unit] then
+        c.msent[unit] = nil
+        mout = mout or {}
+        mout[#mout + 1] = { unit }
+      end
+    end
+  end
+  if n >= #list then
+    c.hot, c.hot_u = nil, nil
+  else
+    local rest = {}
+    for i = n + 1, #list do
+      rest[#rest + 1] = list[i]
+    end
+    c.hot = rest
+  end
+  if out then
+    transport.send_reliable({ t = "ac", g = c.g, l = out })
+  end
+  if mout then
+    transport.send_reliable({ t = "am", g = c.g, l = mout })
+  end
+end
+
 local function contents_tick()
   local s = storage.f3d
   local c = s.altc
@@ -1228,6 +1408,9 @@ local function contents_tick()
   elseif inv_cache_si ~= nil or next(inv_cache) ~= nil then
     clear_inv_cache()
     inv_cache_si, inv_cache_client = nil, nil
+  end
+  if c.hot then
+    hot_tick(s, c)
   end
   local cadence = perf.on("alt_cadence")
   local round = c.round
@@ -1374,7 +1557,7 @@ local function contents_tick()
           units = units,
           client = s.client,
           list = round.list,
-          dirty = false,
+          dirty = round.dirty == true,
         }
         c.lc_meta = meta
       end

@@ -37,7 +37,7 @@ const COMMANDS := {
 	"players": [EITHER, ["p"], "/players [online | count]: the players in the game"],
 	"admins": [EITHER, [], "/admins [online]: the game's admins"],
 	"server-save": [EITHER, [], "/server-save: saves the game on the server"],
-	"whisper": [RCON, ["w"], "/whisper <player> <message>: to one player (from the server)"],
+	"whisper": [EITHER, ["w"], "/whisper <player> <message>: to one player (or from the server over RCON)"],
 	"kick": [RCON, [], "/kick <player> <reason>"],
 	"ban": [RCON, [], "/ban <player> <reason>"],
 	"bans": [RCON, [], "/bans: who is banned"],
@@ -63,8 +63,8 @@ const COMMANDS := {
 	"f3d-profile": [MOD, [], "/f3d-profile [trace]: times each part of the bridge (then /f3d-status)"],
 	"f3d-rate": [MOD, [], "/f3d-rate <0-3>: the bridge sends its costliest updates less often"],
 	"f3d-debug": [MOD, [], "/f3d-debug [daytime <0-1> | freeze [on | off] | speed <x> | pause [on | off] | teleport <x> <y>]: the debug menu's time, speed and spots"],
-	"editor": [GAME, [], "/editor: the map editor"],
-	"screenshot": [GAME, [], "/screenshot [x y zoom]: a screenshot of the game's view"],
+	"editor": [MOD, [], "/editor: the map editor"],
+	"screenshot": [MOD, [], "/screenshot [x y zoom]: a screenshot of the game's view"],
 	"reply": [GAME, ["r"], "/reply <message>: to whoever whispered to you"],
 	"open": [GAME, ["o"], "/open <player>: another player's inventory"],
 	"admin": [GAME, [], "/admin: the player management window"],
@@ -87,7 +87,7 @@ const COLORS := {
 }
 
 const IN_FACTORIO := "%s needs a player in Factorio's own window: press Ctrl+F9 (Show in Factorio) to open this game there and type it in its console"
-const NEEDS_RCON := "%s needs RCON: start the server from this client's menu (it is then the server's console), or press Ctrl+F9 and type it in Factorio"
+const NEEDS_RCON := "%s needs RCON: start the server from this client's menu, connect locally with server/data/rcon-password.txt (--rcon-password / --rcon-port), or press Ctrl+F9 and type it in Factorio"
 
 ## Callable(command: String) -> String, awaitable: the server's console over RCON.
 var rcon := Callable()

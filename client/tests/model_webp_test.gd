@@ -1,6 +1,6 @@
 extends SceneTree
 ## Models whose pictures are WebP (EXT_texture_webp, as tools/models/compress_pack.py writes a shipped
-## pack) load at run time with every texture: Godot 4.7's own glTF reader (GLTFDocument, the
+## pack) load at run time with every texture: Godot 4.8's own glTF reader (GLTFDocument, the
 ## --model-pictures=godot and item_models.gd path) and Zenith's wired reader (model_textures.gd: the
 ## pictures left out of Godot's reader, decoded with Image.load_webp_from_buffer) both give each
 ## material its base colour and normal textures at the picture's size, the lossless ones pixel for
@@ -26,11 +26,14 @@ func check(ok: bool, what: String) -> void:
 func _initialize() -> void:
 	TestEnv.isolate("model-webp-test")
 	ModelTextures.disk_cache = false
+	var was_comp := ModelTextures.compress_textures
 	var base := _pattern(64, 32, false)
 	var normal := _pattern(32, 16, true)
 	var plain := _fixture("webp", base, normal, false)
 	_check_godot_reader(plain, base, normal, "WebP only")
+	ModelTextures.compress_textures = false
 	_check_wired(plain, base, normal, "WebP only")
+	ModelTextures.compress_textures = was_comp
 	_check_strip(plain)
 	ModelTextures.webp_wire = false
 	var old := ModelLibrary.Load.read_model(plain, true)

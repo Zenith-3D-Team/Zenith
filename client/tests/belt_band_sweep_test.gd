@@ -71,7 +71,8 @@ func _pin_lod(items) -> void:
 static func _band_want(uid: int, d: float) -> int:
 	var jit := ItemCards._lod_jitters(D1, D2)
 	var b := BeltLattice.band_for_dist(uid, d, D1, D2, jit, -1)
-	for dd in [-3.0, 3.0]:
+	var margin := ItemCards.band_hyst + 1.5
+	for dd in [-margin, margin]:
 		if BeltLattice.band_for_dist(uid, d + dd, D1, D2, jit, -1) != b:
 			return -1
 	return b
@@ -166,11 +167,9 @@ func _initialize() -> void:
 	var was_gd := BeltItems.State.force_gd
 	var was_sweep := BeltItems.Job.band_sweep
 	var was_mv := Settings.temporal_mv_override
-	var ways: Array = [false]
-	if ClassDB.class_exists(&"BeltLatticeNative") and ClassDB.class_exists(&"BeltDrawNative"):
-		ways.append(true)
-	else:
-		print("belt_band_sweep_test: no native library loaded: C++ drawing skipped")
+	var ways: Array = [true] if ClassDB.class_exists(&"BeltLatticeNative") and ClassDB.class_exists(&"BeltDrawNative") else []
+	if ways.is_empty():
+		print("belt_band_sweep_test: no native library loaded: skipped")
 	for native: bool in ways:
 		var what := "C++" if native else "GDScript"
 		var r := _run(native, true)

@@ -21,15 +21,18 @@ extends RefCounted
 ##   hand.puts hand.takes hand.dedup_had hand.take_none   (from sim.n_hand)
 ##   cert.uncertain_groups cert.uncertain_lanes cert.checks cert.ok cert.drift cert.stale_max cert.lat_max cert.min_score cert.local_ok cert.local_drift   (--belt-verify-exact / --belt-verify-cert / wb.cr)
 ##   split.settled (gauge) split.hints split.verified_ok split.mismatch split.bre (totals)   (--belt-verify-split-quiet)
+##   v2.compared v2.same v2.port v2.shift v2.whole v2.stale v2.checks_differ v2.asked v2.ledger_breaks v2.rebuilds
+##   v2.demoted (totals), v2.lines v2.lanes v2.same_pct (gauges)   (--belt-engine=v2, belt_v2_adapter.gd)
 ## The headline "belt corrections /s" is the sum of the rates of CORRECTIONS below that exist (see docs/SWITCHES.md).
 
 ## Counters whose rate is part of the headline: what changed a drawn item other than the simulation's own stepping.
 const CORRECTIONS := [
 	"read.replaced", "read.asked", "read.rewrites", "read.rewrites_same",
 	"sched.misses", "pred.adopted_moved", "pred.late", "pred.removed", "pred.take_swap_moved", "sum.mismatch", "sum.late",
+	"v2.port", "v2.shift", "v2.whole",
 ]
 ## Group order in the readout; other prefixes follow, sorted.
-const GROUPS := ["pred", "sum", "grp", "read", "hand", "cert", "sched", "split", "net"]
+const GROUPS := ["v2", "pred", "sum", "grp", "read", "hand", "cert", "sched", "split", "net"]
 const WINDOW_MSEC := 5000
 
 static var on := false

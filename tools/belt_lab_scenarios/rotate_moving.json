@@ -1,0 +1,61 @@
+{
+  "engine": "v2",
+  "sample": "live",
+  "ticks": 180,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "name": "rotate_moving",
+  "description": "(v2-underground-relay, rotate) A packed yellow line, moving off its far end (out_edge); its first belt (nothing feeds it) turned with R at t=60 to face south: the same unit, its lanes' geometry turned, its items kept; the engine 6 ticks ahead of the reads as the client's, so the change is captured while the drawn clock is still before t=60 and the belt's items must stay drawn where they were until then; drawn by the GPU path at half a tick past each tick",
+  "belts": [
+    {
+      "id": "a",
+      "from": [
+        0,
+        0
+      ],
+      "to": [
+        11,
+        0
+      ],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ],
+      "out_edge": true
+    }
+  ],
+  "events": [
+    {
+      "type": "rotate",
+      "target": "a[0]",
+      "to_dir": "S",
+      "at": 60
+    }
+  ],
+  "switches": [
+    "--belt-lab-draw=gpu",
+    "--belt-lab-frac=0.5",
+    "--belt-v2-sink-keep=off",
+    "--belt-v2-sink-guess-new=on"
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "max_phantom_moves": 0,
+    "max_rewinds": 0,
+    "max_holes": 0,
+    "max_missing_item_ticks": 0,
+    "max_extra_item_ticks": 0,
+    "max_change_missing": 0,
+    "max_change_extra": 0,
+    "min_sim_exact_pct": 100.0,
+    "min_drawn_near_pct": 100.0,
+    "min_drawn_uid_exact_pct": 100.0
+  },
+  "engine_ahead": 6
+}

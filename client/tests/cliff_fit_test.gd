@@ -113,6 +113,7 @@ func _facing(verts: PackedVector3Array, orientation: String, at: Vector2, up: Ve
 	check(Vector2(face_dir.x, face_dir.z).dot(up) < -0.99, "%s: the piece's face looks away from the high side" % orientation)
 	for d in [2.2, 6.0, 0.0]:
 		GroundHeight.set_field(_field(at, up, d), ORIGIN, STEP)
+		GroundHeight.flush()
 		var top := -INF
 		var top_old := -INF
 		var under := 0.0  # the most any vertex stands under the drawn ground
@@ -164,6 +165,7 @@ func _facing(verts: PackedVector3Array, orientation: String, at: Vector2, up: Ve
 		check(face_top >= min_face, "%s: the face stands clear of the ground in front (%.2f)" % [what, face_top])
 	# --cliff-fit=off: on the low ground at its own height, as before.
 	GroundHeight.set_field(_field(at, up, 2.2), ORIGIN, STEP)
+	GroundHeight.flush()
 	GroundHeight.cliff_fit = false
 	var err := 0.0
 	for v in verts:
@@ -190,6 +192,7 @@ func _corner(verts: PackedVector3Array, orientation: String, at: Vector2, corner
 	var side_of := func(p: Vector2) -> float: return _arc_side(p, corner, high_inside)
 	var d := 2.2
 	GroundHeight.set_field(_field(at, Vector2.ZERO, d, 2, side_of), ORIGIN, STEP)
+	GroundHeight.flush()
 	var under := 0.0
 	var foot_off := 0.0
 	var top := -INF
@@ -228,6 +231,7 @@ func _normals() -> void:
 		var at: Vector2 = fa[1]
 		var up: Vector2 = fa[2]
 		GroundHeight.set_field(_field(at, up, 2.5), ORIGIN, STEP)
+		GroundHeight.flush()
 		var flat := Vector3(-0.01, 1.0, 0.006).normalized()  # _hills' own slope
 		var least_new := 1.0
 		var least_old := 1.0
@@ -253,6 +257,7 @@ func _normals() -> void:
 		for i in SIZE:
 			one.set_pixel(i, j, Color(_hills(ORIGIN + (Vector2(i, j) + Vector2(0.5, 0.5)) * STEP), 0, 0))
 	GroundHeight.set_field(one, ORIGIN, STEP)
+	GroundHeight.flush()
 	var n1 := GroundHeight.normal(3.0, 5.0)
 	check(n1.is_equal_approx(Vector3(-0.01, 1.0, 0.006).normalized()), "a one-channel field: its own slope (%s)" % str(n1))
 	GroundHeight.clear()
@@ -269,6 +274,7 @@ func _images() -> void:
 	# Three channels: kept as they are, green the low ground, blue how near a cliff.
 	var img3 := _field(at, up, 2.2, 3)
 	GroundHeight.set_field(img3, ORIGIN, STEP)
+	GroundHeight.flush()
 	check(GroundHeight._has_low(GroundHeight._image) and GroundHeight._image.get_format() == Image.FORMAT_RGBF,
 		"a three-channel field is kept as it is, its green the low ground")
 	var g := GroundHeight.at3(p.x, p.y)
@@ -285,12 +291,14 @@ func _images() -> void:
 	check(proj.contains("f3d_cliff_fit={") and proj.contains("f3d_cliff_tint={"), "the shaders' cliff globals are declared")
 	# Two channels: as before, no blue.
 	GroundHeight.set_field(_field(at, up, 2.2, 2), ORIGIN, STEP)
+	GroundHeight.flush()
 	var g2 := GroundHeight.at3(p.x, p.y)
 	check(g2.z == 0.0 and absf(g2.x - g.x) < 1e-5 and absf(g2.y - g.y) < 1e-5, "a two-channel field as before, blue 0 (%s)" % str(g2))
 	# One channel: its height for both, and cliffs seated on it as before (nothing to seat in).
 	var one := Image.create(SIZE, SIZE, false, Image.FORMAT_RF)
 	one.fill(Color(1.5, 0, 0))
 	GroundHeight.set_field(one, ORIGIN, STEP)
+	GroundHeight.flush()
 	var g1 := GroundHeight.at3(p.x, p.y)
 	check(is_equal_approx(g1.x, 1.5) and is_equal_approx(g1.y, 1.5) and g1.z == 0.0, "a one-channel field: its height twice, blue 0 (%s)" % str(g1))
 	check(is_equal_approx(GroundHeight.cliff_lift(p.x, 0.7, p.y), 2.2), "a cliff on a one-channel field: ground + height")

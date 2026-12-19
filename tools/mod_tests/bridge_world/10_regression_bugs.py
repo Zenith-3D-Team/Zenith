@@ -761,6 +761,43 @@ check(len(fw_hinfo) == 1 and fw_hinfo[0].get("fl") == [{"fluid": "crude-oil", "a
       f"Item #3: hinfo for fluid-wagon sends live fl boxes: {fw_hinfo}")
 fw_ent.destroy()
 fw_rail.destroy()
+
+# --- P2: hinfo.fseg for pipe/tank/infinity-pipe and connected fluid-bearing machines -------------
+fseg_pipe = spawn("pipe", pp.x + 2.5, pp.y + 4.5, force="player")
+F.set_fluid(fseg_pipe, 1, lua.table_from({"name": "water", "amount": 50.0, "temperature": 15.0}), 100.0)
+F.segments[fseg_pipe] = lua.table_from({"fluid": lua.table_from({"name": "water", "amount": 12400.0, "temperature": 90.0}), "capacity": 25000.0})
+fseg_tank = spawn("storage-tank", pp.x + 5.5, pp.y + 4.5, force="player")
+F.segments[fseg_tank] = lua.table_from({"fluid": lua.table_from({"name": "crude-oil", "amount": 6000.0, "temperature": 25.0}), "capacity": 50000.0})
+fseg_empty = spawn("pipe-to-ground", pp.x + 8.5, pp.y + 4.5, force="player")
+fseg_inf = spawn("infinity-pipe", pp.x + 10.5, pp.y + 4.5, force="player")
+F.set_fluid(fseg_inf, 1, lua.table_from({"name": "steam", "amount": 100.0, "temperature": 165.0}), 100.0)
+fseg_pump = spawn("pump", pp.x + 12.5, pp.y + 4.5, force="player")
+F.set_fluid(fseg_pump, 1, lua.table_from({"name": "water", "amount": 200.0, "temperature": 15.0}), 400.0)
+F.segments[fseg_pump] = lua.table_from({"fluid": lua.table_from({"name": "water", "amount": 12400.0, "temperature": 15.0}), "capacity": 25000.0})
+fseg_dry_boiler = spawn("boiler", pp.x + 15.5, pp.y + 4.5, force="player")
+F.set_fluid(fseg_dry_boiler, 1, lua.table_from({"name": "water", "amount": 50.0, "temperature": 15.0}), 200.0)
+send({"t": "hinfo", "q": 911, **target_of(fseg_pipe)})
+send({"t": "hinfo", "q": 912, **target_of(fseg_tank)})
+send({"t": "hinfo", "q": 913, **target_of(fseg_empty)})
+send({"t": "hinfo", "q": 914, **target_of(fseg_inf)})
+send({"t": "hinfo", "q": 915, **target_of(fseg_pump)})
+send({"t": "hinfo", "q": 916, **target_of(fseg_dry_boiler)})
+tick(4)
+fseg_msgs = {m["q"]: m for m in of_type(take(), "hinfo")}
+check(fseg_msgs.get(911, {}).get("fseg") == ["water", 12400, 25000, 90],
+      f"P2: pipe hinfo.fseg sends full segment + temp: {fseg_msgs.get(911)}")
+check(fseg_msgs.get(912, {}).get("fseg") == ["crude-oil", 6000, 50000, 25],
+      f"P2: storage-tank hinfo.fseg sends segment + temp: {fseg_msgs.get(912)}")
+check(fseg_msgs.get(913, {}).get("fseg") == ["", 0, 100, 15],
+      f"P2: empty pipe-to-ground hinfo.fseg sends empty segment: {fseg_msgs.get(913)}")
+check(fseg_msgs.get(914, {}).get("fseg") == ["steam", 100, 100, 165],
+      f"P2: infinity-pipe hinfo.fseg sends segment + temp: {fseg_msgs.get(914)}")
+check(fseg_msgs.get(915, {}).get("fseg") == ["water", 12400, 25000, 15],
+      f"P2: connected pump hinfo.fseg sends connected segment: {fseg_msgs.get(915)}")
+check("fseg" not in fseg_msgs.get(916, {}),
+      f"P2: unconnected boiler omits hinfo.fseg: {fseg_msgs.get(916)}")
+for e_ in [fseg_pipe, fseg_tank, fseg_empty, fseg_inf, fseg_pump, fseg_dry_boiler]:
+    e_.destroy()
 for i in range(1, 81):
     inv[i].clear()
 

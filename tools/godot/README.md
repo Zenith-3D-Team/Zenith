@@ -1,39 +1,39 @@
-# tools/godot — Zenith's own Godot export template
+# tools/godot — Zenith's own Godot 4.8 export template
 
 Zenith's Windows x86_64 download can be exported with a Godot release template built here from Godot's
 source, instead of the official one. Step 1 of the vendor-upscaler plan (AMD FSR 4, later DLSS) needs this:
 the upscaler hook is a small engine patch, so Windows needs a template we build ourselves. Linux, macOS and
-ARM keep the official templates.
+ARM export with the official Godot 4.8 templates (Zenith runs on Godot 4.8 only).
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\godot\build_template.ps1            # build (or rebuild), clang-cl
-powershell -ExecutionPolicy Bypass -File tools\godot\build_template.ps1 -Compiler msvc   # the MSVC build as before
-python tools\release\package.py --windows-template "<build dir>\out\4.7.2-clang\windows_release_x86_64.exe"
+powershell -ExecutionPolicy Bypass -File tools\godot\build_template.ps1                        # build 4.8, clang-cl
+powershell -ExecutionPolicy Bypass -File tools\godot\build_template.ps1 -Compiler msvc         # the MSVC build as before
+python tools\release\package.py --windows-template "<build dir>\out\4.8-clang\windows_release_x86_64.exe"
 powershell -ExecutionPolicy Bypass -File tools\godot\hook_window_test.ps1 -Godot <editor exe>   # the hook, in a window
 powershell -ExecutionPolicy Bypass -File tools\godot\fsr_window_test.ps1 -Godot <editor exe>    # AMD FSR 3.1, in a window
 ```
 
-- **Pinned source:** Godot `4.7.2-stable`, commit `ed1daf0bf001b61586d9930840f2f1394092c079`, checked
-  before every build; the script refuses to build anything else. Godot's licence is MIT.
-- **Where:** `art-src\godot-build\` of the main checkout (git-ignored; `-BuildDir` to move it): `godot-4.7.2\`
-  (the source and its build objects), `deps\` (Godot's own install scripts' downloads: Mesa NIR, the
-  DirectX 12 Agility SDK and PIX for Direct3D 12, AccessKit, ANGLE), `out\4.7.2-clang\` (clang-cl) or
-  `out\4.7.2\` (MSVC) (the template, `_console.exe`, `BUILD.txt`) and the build log (`build-4.7.2-clang.log` /
-  `build-4.7.2.log`). Both compilers share the source folder; SCons keeps their objects apart (`.llvm` names). Nothing of it is committed.
-- **Patches:** every `*.patch` in [`tools/godot-patches/4.7.2/`](../godot-patches/4.7.2/README.md), applied
+- **Pinned source:** Godot `4.8-stable`, commit `6b1d9928daae3867beddb1110a99468b4b09cf34`, checked before
+  every build; the script refuses to build anything else. Godot's licence is MIT.
+- **Where:** `art-src\godot-build\` of the main checkout (git-ignored; `-BuildDir` to move it):
+  `godot-4.8\` (the source and its build objects), `deps\` (Godot's own install scripts'
+  downloads: Mesa NIR, the DirectX 12 Agility SDK and PIX for Direct3D 12, AccessKit, ANGLE),
+  `out\<version>-clang\` (clang-cl) or `out\<version>\` (MSVC) (the template, `_console.exe`, `BUILD.txt`)
+  and the build log (`build-<version>-clang.log` / `build-<version>.log`). Both compilers share the source
+  folder; SCons keeps their objects apart (`.llvm` names). Nothing of it is committed.
+- **Patches:** every `*.patch` in [`tools/godot-patches/4.8/`](../godot-patches/4.8/README.md), applied
   in name order after the source is put back to the tag: the upscaler hook (custom scaling mode backport,
-  native command-list callbacks, upscaler inputs; step 2). The stock template of step 1 is kept in
-  `out\4.7.2-stock\` for comparisons.
-- **Optional patches (`-Optional 0005[,...]`):** patches in
-  [`tools/godot-patches/4.7.2-optional/`](../godot-patches/4.7.2-optional/README.md) go in only when asked, after
-  the default ones, into an out folder named after their numbers (`out\4.7.2-clang-0005\` for 0005, the render thread taking
-  no low-priority pool tasks), with its own log; `BUILD.txt` names them in its first line, so a package's
+  native command-list callbacks, upscaler inputs; step 2), disabled scene shader variants (`0004`), and
+  null custom-upscaler jitter guard (`0006`).
+- **Optional patches (`-Optional <number>[,...]`):** patches in `tools/godot-patches/4.8-optional/` (none
+  yet) go in only when asked, after the default ones, into an out folder named after their numbers
+  (`out\4.8-clang-<number>\`), with its own log; `BUILD.txt` names them in its first line, so a package's
   `BUILD.json` `template` says so. A run without `-Optional` is unchanged. `-DryRun` prints
   the patch list and out folder and stops before touching the source (`tools/godot/test_build_template.py`). The
   objects are shared, so switching between a default and an optional build recompiles the patched files and relinks.
 - **Build:** SCons from the repo's `.venv`,
   `platform=windows target=template_release arch=x86_64 production=yes d3d12=yes vulkan=yes`,
-  `BUILD_NAME=zenith` (so `--version` says `4.7.2.stable.zenith.ed1daf0bf`), in Visual Studio's `vcvars64.bat`
+  `BUILD_NAME=zenith` (so `--version` says `4.8.stable.zenith.6b1d9928d`), in Visual Studio's `vcvars64.bat`
   environment (found with `vswhere`).
 - **Compiler (`-Compiler clang`, the default):** Visual Studio's clang-cl, lld-link and llvm-lib
   (`VC\Tools\Llvm\x64\bin`, the "C++ Clang Compiler for Windows" component) with `use_llvm=yes lto=thin`, on

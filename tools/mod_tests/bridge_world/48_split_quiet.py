@@ -72,6 +72,7 @@ def sq_scene(on, extra=None, n=1500, pin=None, events=None, opts=("split_verify 
     fresh_world()
     g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
     g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
+    sq_opt("split_learn off")
     sq_opt("split_quiet " + ("on" if on else "off"))
     for o in opts:
         sq_opt(o)
@@ -285,7 +286,7 @@ def sq_pkt(msg, port=CLIENT_PORT):
 send({"t": "bye"})
 tick(1)
 take()
-for o in ("split_quiet on", "split_verify 60", "split_verify_max 480", "split_hold 200"):
+for o in ("split_learn off", "split_quiet on", "split_verify 60", "split_verify_max 480", "split_hold 200"):
     sq_all(lambda o=o: sq_opt(o))
 send({**sq_h1, "w": 0})
 send({"t": "focus", "x": fixed(SQ_X), "y": fixed(SQ_Y), "r": 48})
@@ -368,8 +369,71 @@ g.storage = sq_a.storage
 F.handlers = sq_handlers0
 g.next, g.pairs = sq_raw_next, sq_raw_pairs
 F.on_load()
-for name in ("split_quiet", "split_verify", "split_verify_max", "split_hold"):
+for name in ("split_learn", "split_quiet", "split_verify", "split_verify_max", "split_hold"):
     F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": name + " default"}))
 tick(2)
 F.multiplayer = sq_mp_was
 F.take_sent()
+
+# V2 split_learn checks (default ON): sxp=1 without sq=1 settles ST_TRICKLE (state 5) and ST_PRIO_SAT (state 4),
+# skips 48-tick sq_windows in favor of lightweight checkpoints, catches alternation misses, and wakes on bre.
+fresh_world()
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
+sq_opt("split_learn on")
+sq_opt("split_quiet on")
+sq_opt("split_verify 48")
+sq_opt("split_verify_max 480")
+h_learn = {"t": "hello", "v": 1, "sid": "split-learn", "w": 0, "z": 0, "bl": 1, "bs": 1, "sxp": 1}
+send(h_learn)
+send({"t": "focus", "x": fixed(SQ_X), "y": fixed(SQ_Y), "r": 48})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+QSplit.uid = 47000
+sp_l = QSplit(SQ_X, SQ_Y)
+bsm_l = g.package.loaded["scripts.belt_sim"]
+c_l0 = {k: int(bsm_l.counts[k] or 0) for k in ("sq_windows", "sq_cp_checks", "sq_v_ok", "sq_v_miss", "sq_settled")}
+learn_states = []
+for step in range(420):
+    now = int(g.game.tick) + 1
+    sp_l.step(now)
+    if now % 100 == 0:
+        send({**h_learn, "w": 1})
+    tick(1)
+    F.take_sent()
+    if step in (120, 360):
+        st_v = lua.eval("function(u) local s = storage.f3d.bs.belts[u].sq[1] return {s and s.st or -1, s and s.k or 0, s and s.iv or 0} end")(sp_l.u)
+        learn_states.append([int(st_v[1]), int(st_v[2]), int(st_v[3])])
+check(learn_states[0][0] == 5 and int(bsm_l.counts.sq_windows or 0) == c_l0["sq_windows"]
+      and int(bsm_l.counts.sq_cp_checks or 0) > c_l0["sq_cp_checks"] and learn_states[-1][1] >= 1,
+      f"split_learn ST_TRICKLE settles without sq_windows and runs lightweight checkpoints: states={learn_states}, counts={(int(bsm_l.counts.sq_windows or 0), int(bsm_l.counts.sq_cp_checks or 0))}")
+sp_l.same = True
+for _ in range(520):
+    now = int(g.game.tick) + 1
+    sp_l.step(now)
+    if now % 100 == 0:
+        send({**h_learn, "w": 1})
+    tick(1)
+    F.take_sent()
+check(int(bsm_l.counts.sq_v_miss or 0) > c_l0["sq_v_miss"],
+      f"split_learn ST_TRICKLE catches sp.same miss: miss {c_l0['sq_v_miss']} -> {int(bsm_l.counts.sq_v_miss or 0)}")
+
+# Priority & filter learning into STEADY_PRIO_SAT (state 4) + bre immediate wake to UNCERTAIN (state 6).
+sp_l.same = False
+sp_l.e.splitter_filter = lua.table_from({"name": "iron-plate"})
+F["raise"]("on_entity_settings_pasted", lua.table_from({"source": sp_l.e, "destination": sp_l.e}))
+for _ in range(180):
+    now = int(g.game.tick) + 1
+    sp_l.step(now)
+    if now % 100 == 0:
+        send({**h_learn, "w": 1})
+    tick(1)
+    F.take_sent()
+prio_st = int(lua.eval("function(a1) local s = storage.f3d.bs.belts[a1].sq[1]; return s and s.st or -1 end")(sp_l.u))
+check(prio_st == 4, f"split_learn filter settles into ST_PRIO_SAT (state 4), got {prio_st}")
+send({"t": "bre", "l": [sp_l.u * 8 + 5]})
+tick(1)
+F.take_sent()
+woke_st = int(lua.eval("function(a1) local s = storage.f3d.bs.belts[a1].sq[1]; return s and s.st or -1 end")(sp_l.u))
+check(woke_st == 6, f"split_learn bre wakes ST_PRIO_SAT immediately to ST_UNCERTAIN (6), got {woke_st}")
+for name in ("split_learn", "split_quiet", "split_verify", "split_verify_max", "split_hold"):
+    sq_opt(name + " default")

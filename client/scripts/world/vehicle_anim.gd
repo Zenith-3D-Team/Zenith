@@ -27,8 +27,10 @@ extends Node
 ## Every mover's glowing materials are lit here (f3d_glow), since a single MeshInstance3D has no
 ## INSTANCE_CUSTOM to carry the buildings' working glow.
 
+const Anim := preload("res://scripts/world/anim.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 ## `--vehicle-anim=old`: keep static linear track slide and disable chassis suspension/rumble/fan/recoil rock.
 static var enhanced := not (Switches.has("--vehicle-anim=old"))
@@ -44,8 +46,7 @@ const TANK_CLEATS := 32
 const TANK_CLEAT_START_Y := 0.85
 const TANK_CLEAT_TOP_Z := 0.62
 
-static var _track_segs: Array = []
-static var _track_perim := 0.0
+static var _static_nat: RefCounted = null
 static var _cleat_cache := {}  # Mesh -> ArrayMesh (extracted top Cleat #0)
 
 ## Factorio's spidertron legs (spider_engine.legs, base/prototypes/entity/spidertron.lua, from
@@ -131,6 +132,18 @@ class Leg:
 
 
 class Rig:
+	var bob := ROBOT_BOB
+	var bob_rate := ROBOT_BOB_RATE
+	var bob_walk := BOB_WALK
+	var panel_angle := PI * 0.5
+	var antenna_rise := POD_ANTENNA_RISE
+	var antenna_fraction := 0.3
+	var open_time := POD_OPEN_TIME
+	var open_height := POD_OPEN_HEIGHT
+	var thrust_speed := POD_THRUST_SPEED
+	var pitch_scale := 1.0
+	var roll_scale := 1.0
+	var heave_scale := 1.0
 	var kind := ""
 	var unit := 0
 	var node: Node3D
@@ -145,6 +158,7 @@ class Rig:
 	var travelled := 0.0
 	var spark := 0.0
 	var legs: Array[Leg] = []
+	var native_spider_id := -1
 	var stepping_group := 0
 	var placed := false
 	var knee_at := KNEE_AT
@@ -158,6 +172,8 @@ class Rig:
 	var roll_vel := 0.0
 	var chassis_xf := Transform3D.IDENTITY
 	var fan_angle := 0.0
+	var fan_turns := 0.0
+	var pack_parts: Array = []  # Compiled drives, unique to this rig. See AnimNative.vehicle_step_parts.
 	var left_travel := 0.0
 	var right_travel := 0.0
 	var track_l_mm: MultiMeshInstance3D
@@ -176,8 +192,25 @@ var _rigs := {}  # unit -> Rig
 var _time := 0.0
 var _feet_at := {}  # unit -> time the mod's feet for it last came
 var _legs_heard := -1  # ui_model.gd's legs_heard when they were last looked at
+var _nat: RefCounted = null
 ## The last frame's _process time, microseconds (--robot-probe).
 var process_usec := 0
+
+
+func _init() -> void:
+	_ensure_native()
+
+
+func _ensure_native() -> RefCounted:
+	if _nat == null and NativeLibrary.ensure() and ClassDB.class_exists(&"AnimNative"):
+		_nat = ClassDB.instantiate(&"AnimNative")
+	return _nat
+
+
+static func _ensure_static_native() -> RefCounted:
+	if _static_nat == null and NativeLibrary.ensure() and ClassDB.class_exists(&"AnimNative"):
+		_static_nat = ClassDB.instantiate(&"AnimNative")
+	return _static_nat
 
 
 func _ready() -> void:
@@ -191,6 +224,8 @@ func attach(unit: int, node: Node3D, proto_name: String) -> void:
 	rig.unit = unit
 	rig.node = node
 	rig.kind = RIG_KINDS.get(proto_name, "")
+	if rig.kind in ["construction", "logistic", "pod", "car", "tracks"]:
+		_apply_profile(rig, ModelLibrary.animation_profile(proto_name))
 	rig.last = node.position
 	rig.last_yaw = node.rotation.y
 	rig.phase = float(posmod(unit * 7919, 1000)) / 1000.0 * TAU
@@ -202,6 +237,11 @@ func attach(unit: int, node: Node3D, proto_name: String) -> void:
 		if child.has_meta("part"):
 			var part: ModelLibrary.AnimPart = child.get_meta("part")
 			mi.set_instance_shader_parameter("f3d_glow", 0.0 if part.kind == "headlight" else 1.0)
+			if not part.animation.is_empty():
+				if part.animation.get("mode") == "still" and part.kind in ["tread", "tread_l", "tread_r"]:
+					continue  # Keep the source mesh intact, including nonstandard cleats.
+				if _pack_part(rig, mi, part):
+					continue
 			var list: Array = rig.parts.get(part.kind, [])
 			list.append([mi, part])
 			rig.parts[part.kind] = list
@@ -214,6 +254,10 @@ func attach(unit: int, node: Node3D, proto_name: String) -> void:
 			mi.set_instance_shader_parameter("f3d_glow", 0.0)
 	if rig.kind == "" and proto_name.ends_with("-pentapod") and not proto_name.contains("wriggler"):
 		rig.kind = "spider"  # strafers and stompers
+	if not rig.pack_parts.is_empty():
+		if rig.kind == "":
+			rig.kind = "machine"
+		_nat.vehicle_step_parts(rig.pack_parts, 0.0, 0.0, Transform3D.IDENTITY)
 	if rig.kind == "":
 		return
 	if rig.kind == "spider":
@@ -223,7 +267,81 @@ func attach(unit: int, node: Node3D, proto_name: String) -> void:
 	_rigs[unit] = rig
 
 
+## Read profiles once when attaching a model, leaving the per-frame paths numeric.
+static func _apply_profile(rig: Rig, profile: Dictionary) -> void:
+	match rig.kind:
+		"construction", "logistic":
+			var robot: Dictionary = profile.get("robot", {})
+			rig.bob = float(robot.get("bob", ROBOT_BOB))
+			rig.bob_rate = float(robot.get("bob_rate", ROBOT_BOB_RATE))
+		"pod":
+			var pod: Dictionary = profile.get("pod", {})
+			rig.open_height = float(pod.get("open_height", POD_OPEN_HEIGHT))
+			rig.open_time = float(pod.get("open_time", POD_OPEN_TIME))
+			rig.antenna_rise = float(pod.get("antenna_rise", POD_ANTENNA_RISE))
+			rig.antenna_fraction = float(pod.get("antenna_fraction", 0.3))
+			rig.panel_angle = float(pod.get("panel_angle", PI * 0.5))
+			rig.thrust_speed = float(pod.get("thrust_speed", POD_THRUST_SPEED))
+		"spider":
+			var walker: Dictionary = profile.get("walker", {})
+			rig.bob = float(walker.get("bob_idle", BOB_IDLE))
+			rig.bob_walk = float(walker.get("bob_walk", BOB_WALK))
+			rig.bob_rate = float(walker.get("bob_rate", BOB_RATE))
+			rig.knee_at = float(walker.get("knee_at", rig.knee_at))
+			rig.step_size = float(walker.get("step_size", rig.step_size))
+		"car", "tracks":
+			var chassis: Dictionary = profile.get("chassis", {})
+			rig.pitch_scale = float(chassis.get("pitch", 1.0))
+			rig.roll_scale = float(chassis.get("roll", 1.0))
+			rig.heave_scale = float(chassis.get("heave", 1.0))
+
+
+## Visual attachments only. Preserve the car's speed-driven fan unless an explicit period
+## or reciprocating cycle supplies its own clock. Derive all parameters once on attachment.
+func _pack_part(rig: Rig, mi: MeshInstance3D, part: ModelLibrary.AnimPart) -> bool:
+	var kind := part.kind
+	var custom: bool = part.animation.get("mode") in ["spin", "cycle", "still"]
+	# Never run a second driver on a wheel, track, steering linkage or skin.
+	if kind.begins_with("wheel") or kind in ["tread", "tread_l", "tread_r", "steer_front", "baked"]:
+		return false
+	if not custom and kind != "engine_fan" and kind.get_slice("_", 0) not in [
+			"spin", "fan", "rotor", "propeller", "impeller", "flywheel", "crank", "slide", "piston", "cycle"]:
+		return false
+	if _nat == null or not _nat.has_method(&"vehicle_step_parts"):
+		return false  # older native library
+	var car_fan := rig.kind == "car" and kind == "engine_fan"
+	if car_fan and not enhanced:
+		return false
+	var config := part.animation
+	var mode := str(config.get("mode", "default"))
+	if mode not in ["default", "spin", "cycle", "still"]:
+		return false
+	var cycle: Dictionary = ModelLibrary.CYCLES.get(kind, {})
+	var cycling := mode == "cycle" or (mode == "default" and not cycle.is_empty())
+	var fan := car_fan and not cycling and not config.has("period")
+	var wave := 2
+	var amount := TAU
+	var rate := -1.0 if fan else -Anim._turns(part.model, kind)
+	var phase := float(config.get("phase", cycle.get("phase", 0.0) if cycling else 0.0))
+	if cycling:
+		wave = int(Anim.WAVES.get(config.get("wave", cycle.get("wave", "out")), 0))
+		amount = float(config.get("angle", cycle.get("angle", TAU if wave == 2 else 1.0)))
+		rate = 1.0 / float(config.get("period", cycle.get("period", 1.0)))
+	elif config.has("period"):
+		rate = -1.0 / float(config.period)
+	rate *= float(config.get("speed", 1.0))
+	if mode == "still":
+		rate = 0.0
+		phase = 0.0
+	rig.pack_parts.append([mi.get_instance_id(), part.pivot, part.pivot.affine_inverse(),
+		part.axis.normalized(), part.slide, wave, amount, rate, phase, fan])
+	return true
+
+
 func detach(unit: int) -> void:
+	var rig: Rig = _rigs.get(unit)
+	if rig != null and rig.native_spider_id >= 0 and _nat != null:
+		_nat.spider_remove_rig(rig.native_spider_id)
 	_rigs.erase(unit)
 	_feet_at.erase(unit)
 
@@ -231,6 +349,13 @@ func detach(unit: int) -> void:
 func reset() -> void:
 	_rigs.clear()
 	_feet_at.clear()
+	if _nat != null:
+		_nat.spider_clear_rigs()
+
+
+static func forget_mesh(mesh: Mesh) -> void:
+	if mesh != null:
+		_cleat_cache.erase(mesh)
 
 
 func count() -> int:
@@ -305,6 +430,9 @@ func _animate(delta: float) -> void:
 				_car(rig, moved, turned, delta)
 			"tracks":
 				_tracks(rig, moved, turned, delta)
+		if not rig.pack_parts.is_empty():
+			var mount := rig.body.transform if is_instance_valid(rig.body) else rig.chassis_xf
+			_nat.vehicle_step_parts(rig.pack_parts, delta, rig.fan_turns, mount)
 
 
 ## Current sprung hull offset transform for a rigged vehicle (`car` / `tank`), or IDENTITY.
@@ -341,6 +469,7 @@ func _rig_legs(rig: Rig, proto_name: String) -> void:
 	var legs: Array = table[0]
 	rig.knee_at = float(table[1])
 	rig.step_size = float(table[2]) * scale
+	_apply_profile(rig, ModelLibrary.animation_profile(proto_name))
 	var reach := 0.0
 	for l in legs:
 		reach += (l[1] as Vector2).length() * scale / legs.size()
@@ -382,6 +511,27 @@ func _rig_legs(rig: Rig, proto_name: String) -> void:
 			kept.append(leg)
 	if kept.size() != rig.legs.size():
 		rig.legs = kept
+	var nat := _ensure_native()
+	if nat != null and not rig.legs.is_empty():
+		var hip0s := PackedVector3Array()
+		var knee0s := PackedVector3Array()
+		var foot0s := PackedVector3Array()
+		var rests := PackedVector3Array()
+		var groups := PackedInt32Array()
+		var knee_rises := PackedFloat64Array()
+		var upper_ids := PackedInt64Array()
+		var lower_ids := PackedInt64Array()
+		for leg in rig.legs:
+			hip0s.append(leg.hip0)
+			knee0s.append(leg.knee0)
+			foot0s.append(leg.foot0)
+			rests.append(leg.rest)
+			groups.append(leg.group)
+			knee_rises.append(leg.knee_rise)
+			upper_ids.append(leg.upper.get_instance_id())
+			lower_ids.append(leg.lower.get_instance_id())
+		rig.native_spider_id = nat.spider_add_rig(rig.knee_at, rig.step_size, rig.size,
+			hip0s, knee0s, foot0s, rests, groups, knee_rises, upper_ids, lower_ids)
 
 
 static func _off(a: float, b: float) -> float:
@@ -399,8 +549,8 @@ func _spider(rig: Rig, delta: float) -> void:
 	var walking := clampf(speed / 2.0, 0.0, 1.0)
 	rig.travelled += speed * delta
 	# Bob: slow breathing standing still, a bounce per step walking.
-	rig.phase += delta * TAU * BOB_RATE
-	var bob := lerpf(BOB_IDLE * sin(rig.phase), BOB_WALK * absf(sin(rig.travelled * PI / 1.6)) - BOB_WALK * 0.5, walking)
+	rig.phase += delta * TAU * rig.bob_rate
+	var bob := lerpf(rig.bob * sin(rig.phase), rig.bob_walk * absf(sin(rig.travelled * PI / 1.6)) - rig.bob_walk * 0.5, walking)
 	bob *= sqrt(rig.size)
 	if rig.body != null:
 		rig.body.position.y = bob
@@ -416,124 +566,32 @@ func _spider(rig: Rig, delta: float) -> void:
 	var mod_feet = model.legs.get(rig.unit) if model != null else null
 	var fresh := mod_feet != null and _time - float(_feet_at.get(rig.unit, -INF)) < FEET_STALE \
 		and (mod_feet as PackedVector2Array).size() >= rig.legs.size()
-	if not rig.placed:
-		for leg in rig.legs:
-			leg.foot = _ground(xf * leg.rest)
-			leg.from = leg.foot
-			leg.to = leg.foot
-		rig.placed = true
-	if fresh:
-		var feet: PackedVector2Array = mod_feet
-		for i in rig.legs.size():
-			var at := Vector3(feet[i].x, 0.0, feet[i].y)
-			if at.distance_to(rig.legs[i].to) > 0.05:
-				_step_to(rig.legs[i], at)
-	else:
-		_own_steps(rig, xf)
-	var hip_lift := Vector3(0.0, bob, 0.0)
-	for leg in rig.legs:
-		if leg.step >= 0.0:
-			var span := maxf(leg.from.distance_to(leg.to), 0.01)
-			var time := maxf(span / (STEP_SPEED * sqrt(rig.size)), STEP_MIN_TIME)
-			leg.step = minf(leg.step + delta / time, 1.0)
-			leg.foot = leg.from.lerp(leg.to, leg.step)
-			leg.foot.y = STEP_LIFT * rig.size * minf(span / (1.5 * rig.size), 1.0) * sin(leg.step * PI)
-			if leg.step >= 1.0:
-				leg.step = -1.0
-				leg.foot = leg.to
-		_pose_leg(leg, leg.hip0 + hip_lift, xf.affine_inverse() * leg.foot, rig.knee_at)
-
-
-## A foot starts (or turns, mid-step, towards) a step to `to`.
-func _step_to(leg: Leg, to: Vector3) -> void:
-	to = _ground(to)
-	if leg.step < 0.0:
-		leg.from = leg.foot
-		leg.from.y = 0.0
-		leg.step = 0.0
-	leg.to = to
-
-
-## Legs stepping by themselves: one walking group at a time, each foot back to its ground
-## position (and a little ahead while walking) when it strays too far.
-func _own_steps(rig: Rig, xf: Transform3D) -> void:
-	for leg in rig.legs:
-		if leg.step >= 0.0 and leg.group == rig.stepping_group:
-			return  # a group is still mid-step
-	var moving := Vector2(rig.velocity.x, rig.velocity.z).length() > 0.1
-	var lead := rig.velocity * STEP_LEAD
-	lead.y = 0.0
-	var trigger := rig.step_size if moving else rig.step_size * STEP_TIDY
-	var worst := 0.0
-	var group := 0
-	for leg in rig.legs:
-		var want := xf * leg.rest + lead
-		var d := Vector2(want.x - leg.to.x, want.z - leg.to.z).length()
-		if d > trigger and d > worst and leg.group != rig.stepping_group:
-			worst = d
-			group = leg.group
-	if group == 0:
-		# Only the group that just stepped is out of place: let it go again.
-		for leg in rig.legs:
-			var want := xf * leg.rest + lead
-			if Vector2(want.x - leg.to.x, want.z - leg.to.z).length() > trigger * 1.5:
-				group = leg.group
-				break
-	if group == 0:
-		return
-	rig.stepping_group = group
-	for leg in rig.legs:
-		if leg.group == group:
-			_step_to(leg, xf * leg.rest + lead)
-
-
-static func _ground(p: Vector3) -> Vector3:
-	return Vector3(p.x, 0.0, p.z)
-
-
-## Bends a leg between its hip and foot (node space): the knee `knee_at` of the way out and as
-## high over the higher end as the model's knee stands over its hip; each part stretched along
-## its length as Factorio stretches its leg sprites.
-static func _pose_leg(leg: Leg, hip: Vector3, foot: Vector3, knee_at: float) -> void:
-	var knee := hip.lerp(foot, knee_at)
-	knee.y = maxf(hip.y, foot.y) + leg.knee_rise
-	leg.upper.transform = _segment(leg.hip0, leg.knee0, hip, knee)
-	leg.lower.transform = _segment(leg.knee0, leg.foot0, knee, foot)
-
-
-## The transform taking a part modelled from a0 to b0 onto a1 to b1: turned without twisting
-## about the vertical, stretched along its length.
-static func _segment(a0: Vector3, b0: Vector3, a1: Vector3, b1: Vector3) -> Transform3D:
-	var f0 := _frame(b0 - a0)
-	var f1 := _frame(b1 - a1)
-	var stretch := (b1 - a1).length() / maxf((b0 - a0).length(), 0.001)
-	var basis := f1 * Basis.from_scale(Vector3(1.0, 1.0, stretch)) * f0.transposed()
-	return Transform3D(basis, a1 - basis * a0)
-
-
-## An orthonormal frame whose z is along `d`, x level.
-static func _frame(d: Vector3) -> Basis:
-	var z := d.normalized()
-	var x := Vector3.UP.cross(z)
-	if x.length() < 0.001:
-		x = Vector3.RIGHT
-	x = x.normalized()
-	return Basis(x, z.cross(x), z)
+	var feet_in: PackedVector2Array = mod_feet if fresh else PackedVector2Array()
+	var feet_out: PackedVector3Array = _ensure_native().spider_step_and_ik(rig.native_spider_id,
+		xf, rig.velocity, delta, feet_in, fresh, bob)
+	rig.placed = true
+	for i in mini(rig.legs.size(), feet_out.size()):
+		rig.legs[i].foot = feet_out[i]
 
 
 # --- robots ------------------------------------------------------------------------------------
+
+static func _stopped(pair: Array) -> bool:
+	var part: ModelLibrary.AnimPart = pair[1]
+	return part.animation.get("mode") == "still"
+
 
 func _robot(rig: Rig, delta: float) -> void:
 	var speed := rig.velocity.length()
 	rig.amount = move_toward(rig.amount, clampf(speed / ROBOT_FULL_SPEED, 0.0, 1.0), delta * 3.0)
 	rig.still = rig.still + delta if speed < 0.08 else 0.0
-	rig.phase += delta * TAU * ROBOT_BOB_RATE
-	var lift := Vector3(0.0, ROBOT_BOB * sin(rig.phase), 0.0)
+	rig.phase += delta * TAU * rig.bob_rate
+	var lift := Vector3(0.0, rig.bob * sin(rig.phase), 0.0)
 	if rig.body != null:
 		rig.body.position = lift
 	for pair in rig.parts.get("thrusters", []):
 		var mi: MeshInstance3D = pair[0]
-		mi.transform = Transform3D(Basis.IDENTITY, lift) * _pitched(pair[1], THRUSTER_SWING * rig.amount)
+		mi.transform = Transform3D(Basis.IDENTITY, lift) * _pitched(pair[1], 0.0 if _stopped(pair) else THRUSTER_SWING * rig.amount)
 		mi.set_instance_shader_parameter("f3d_glow", 0.3 + 0.7 * rig.amount)
 	var cargo: bool = model != null and model.robot_cargo.has(rig.unit)
 	for pair in rig.parts.get("lamp_cargo", []):
@@ -548,7 +606,7 @@ func _robot(rig: Rig, delta: float) -> void:
 	for pair in rig.parts.get("arms", []):
 		var mi: MeshInstance3D = pair[0]
 		var reach: float = float(mi.get_meta("reach", 0.0))
-		reach = move_toward(reach, ARMS_REACH if working else 0.0, delta * 3.0)
+		reach = move_toward(reach, ARMS_REACH if working and not _stopped(pair) else 0.0, delta * 3.0)
 		mi.set_meta("reach", reach)
 		mi.transform = Transform3D(Basis.IDENTITY, lift) * _pitched(pair[1], reach)
 	if working and sprites != null:
@@ -589,21 +647,21 @@ func _capture(rig: Rig, delta: float) -> void:
 
 func _pod(rig: Rig, delta: float) -> void:
 	var height := rig.node.position.y
-	rig.amount = move_toward(rig.amount, 1.0 if height > POD_OPEN_HEIGHT else 0.0, delta / POD_OPEN_TIME)
-	# The antenna comes out over the first third, the panels swing out over the rest.
-	var antenna := clampf(rig.amount / 0.3, 0.0, 1.0)
-	var panels := clampf((rig.amount - 0.3) / 0.7, 0.0, 1.0)
+	rig.amount = move_toward(rig.amount, 1.0 if height > rig.open_height else 0.0, delta / rig.open_time)
+	# The antenna clears its guide before the panels swing out.
+	var antenna := clampf(rig.amount / rig.antenna_fraction, 0.0, 1.0)
+	var panels := clampf((rig.amount - rig.antenna_fraction) / (1.0 - rig.antenna_fraction), 0.0, 1.0)
 	for pair in rig.parts.get("antenna", []):
-		(pair[0] as MeshInstance3D).position = Vector3(0.0, POD_ANTENNA_RISE * (antenna - 1.0), 0.0)
+		(pair[0] as MeshInstance3D).position = Vector3(0.0, rig.antenna_rise * (antenna - 1.0), 0.0)
 	for pair in rig.parts.get("panel", []):
 		var mi: MeshInstance3D = pair[0]
 		var part: ModelLibrary.AnimPart = pair[1]
 		var out := Vector3(part.pivot.origin.x, 0.0, part.pivot.origin.z).normalized()
 		var axis := out.cross(Vector3.UP).normalized()
-		var turn := Basis(axis, panels * PI * 0.5)
+		var turn := Basis(axis, panels * rig.panel_angle)
 		mi.transform = part.pivot * Transform3D(part.pivot.basis.inverse() * turn * part.pivot.basis, Vector3.ZERO) \
 			* part.pivot.affine_inverse()
-	var thrust := clampf(absf(rig.velocity.y) / 6.0, 0.0, 1.0) if absf(rig.velocity.y) > POD_THRUST_SPEED else 0.0
+	var thrust := clampf(absf(rig.velocity.y) / 6.0, 0.0, 1.0) if absf(rig.velocity.y) > rig.thrust_speed else 0.0
 	for pair in rig.parts.get("flame", []):
 		var mi: MeshInstance3D = pair[0]
 		mi.visible = thrust > 0.0
@@ -630,8 +688,8 @@ func _car(rig: Rig, moved: Vector3, turned: float, delta: float) -> void:
 	var rumble := (0.0025 + 0.003 * clampf(absf(speed) / 10.0, 0.0, 1.0)) * sin(_time * 42.0 + rig.phase)
 	_step_chassis(rig, accel, lat_accel, delta, 110.0, 13.0, 0.0022, 0.0045, 0.045, 0.055, rumble, 0.36)
 	_apply_chassis(rig)
-	var fan_turns := 1.2 + clampf(absf(speed) * 0.28, 0.0, 3.2)
-	rig.fan_angle = fposmod(rig.fan_angle - delta * fan_turns * TAU, TAU)
+	rig.fan_turns = 1.2 + clampf(absf(speed) * 0.28, 0.0, 3.2)
+	rig.fan_angle = fposmod(rig.fan_angle - delta * rig.fan_turns * TAU, TAU)
 	for pair in rig.parts.get("engine_fan", []):
 		var mi: MeshInstance3D = pair[0]
 		var part: ModelLibrary.AnimPart = pair[1]
@@ -675,21 +733,15 @@ func _tracks(rig: Rig, moved: Vector3, turned: float, delta: float) -> void:
 func _step_chassis(rig: Rig, forward_accel: float, lat_accel: float, delta: float,
 		stiffness: float, damping: float, pitch_gain: float, roll_gain: float,
 		max_pitch: float, max_roll: float, heave: float, pivot_y: float) -> void:
-	var target_pitch := clampf(forward_accel * pitch_gain, -max_pitch, max_pitch)
-	var target_roll := clampf(-lat_accel * roll_gain, -max_roll, max_roll)
-	var steps := maxi(1, ceili(delta / 0.015))
-	var dt := delta / float(steps)
-	for _i in steps:
-		var p_acc := (target_pitch - rig.pitch) * stiffness - rig.pitch_vel * damping
-		var r_acc := (target_roll - rig.roll) * stiffness - rig.roll_vel * damping
-		rig.pitch_vel += p_acc * dt
-		rig.roll_vel += r_acc * dt
-		rig.pitch = clampf(rig.pitch + rig.pitch_vel * dt, -max_pitch * 1.4, max_pitch * 1.4)
-		rig.roll = clampf(rig.roll + rig.roll_vel * dt, -max_roll * 1.4, max_roll * 1.4)
-	var pivot := Vector3(0.0, pivot_y, 0.0)
-	var rot := Basis(Vector3.RIGHT, rig.pitch) * Basis(Vector3.BACK, rig.roll)
-	rig.chassis_xf = Transform3D(Basis.IDENTITY, pivot + Vector3(0.0, heave, 0.0)) \
-		* Transform3D(rot, Vector3.ZERO) * Transform3D(Basis.IDENTITY, -pivot)
+	var res: Array = _ensure_native().vehicle_step_chassis(forward_accel, lat_accel, delta,
+		stiffness, damping, pitch_gain * rig.pitch_scale, roll_gain * rig.roll_scale,
+		max_pitch * rig.pitch_scale, max_roll * rig.roll_scale, heave * rig.heave_scale, pivot_y,
+		rig.pitch, rig.pitch_vel, rig.roll, rig.roll_vel)
+	rig.pitch = float(res[0])
+	rig.pitch_vel = float(res[1])
+	rig.roll = float(res[2])
+	rig.roll_vel = float(res[3])
+	rig.chassis_xf = res[4] as Transform3D
 
 
 func _apply_chassis(rig: Rig) -> void:
@@ -706,10 +758,10 @@ func _attach_tank_tracks(rig: Rig) -> void:
 		for pair in rig.parts.get(key, []):
 			var mi: MeshInstance3D = pair[0]
 			var part: ModelLibrary.AnimPart = pair[1]
-			mi.visible = false
 			var mmi := build_track_mm(part)
 			if mmi == null:
-				continue
+				continue  # Keep a custom mesh visible when no standard top cleat fits.
+			mi.visible = false
 			mmi.name = "TrackCleatsL" if key == "tread_l" else "TrackCleatsR"
 			rig.node.add_child(mmi)
 			if key == "tread_l":
@@ -720,91 +772,13 @@ func _attach_tank_tracks(rig: Rig) -> void:
 				rig.track_r_x = part.pivot.origin.x
 
 
-static func _ensure_track_contour() -> void:
-	if not _track_segs.is_empty():
-		return
-	var c0: Vector3 = TANK_CIRCLES[0]
-	var c1: Vector3 = TANK_CIRCLES[1]
-	var c2: Vector3 = TANK_CIRCLES[2]
-	var top := _ext_tangent(c0, c2)
-	var diag := _ext_tangent(c2, c1)
-	var bot := _ext_tangent(c1, c0)
-	var top_a: Vector2 = top[0]
-	var top_b: Vector2 = top[1]
-	var ang_top: float = top[2]
-	var diag_a: Vector2 = diag[0]
-	var diag_b: Vector2 = diag[1]
-	var ang_diag: float = diag[2]
-	var bot_a: Vector2 = bot[0]
-	var bot_b: Vector2 = bot[1]
-	var ang_bot: float = bot[2]
-	var c1_a1 := ang_bot - TAU if ang_bot > ang_diag else ang_bot
-	var c0_a0 := ang_bot if ang_bot < ang_top else ang_bot - TAU
-	var raw := [
-		["line", Vector2(TANK_CLEAT_START_Y, top_b.y), top_b, ang_top],
-		["arc", c2, ang_top, ang_diag],
-		["line", diag_a, diag_b, ang_diag],
-		["arc", c1, ang_diag, c1_a1],
-		["line", bot_a, bot_b, ang_bot],
-		["arc", c0, c0_a0, ang_top - TAU],
-		["line", top_a, Vector2(TANK_CLEAT_START_Y, top_a.y), ang_top],
-	]
-	_track_perim = 0.0
-	for seg in raw:
-		var seg_arr: Array = seg
-		if str(seg_arr[0]) == "line":
-			var p0: Vector2 = seg_arr[1]
-			var p1: Vector2 = seg_arr[2]
-			var l := p0.distance_to(p1)
-			_track_segs.append(["line", l, p0, p1, float(seg_arr[3])])
-			_track_perim += l
-		else:
-			var c: Vector3 = seg_arr[1]
-			var a0 := float(seg_arr[2])
-			var a1 := float(seg_arr[3])
-			while a1 > a0:
-				a1 -= TAU
-			var l := c.z * (a0 - a1)
-			_track_segs.append(["arc", l, c.x, c.y, c.z, a0, a1])
-			_track_perim += l
-
-
-static func _ext_tangent(a: Vector3, b: Vector3) -> Array:
-	var dy := b.x - a.x
-	var dz := b.y - a.y
-	var d := sqrt(dy * dy + dz * dz)
-	var ang := atan2(dz, dy) + acos(clampf((a.z - b.z) / d, -1.0, 1.0))
-	var nx := cos(ang)
-	var nz := sin(ang)
-	return [Vector2(a.x + a.z * nx, a.y + a.z * nz), Vector2(b.x + b.z * nx, b.y + b.z * nz), ang]
-
-
 static func track_perimeter() -> float:
-	_ensure_track_contour()
-	return _track_perim
+	return _ensure_static_native().track_perimeter()
 
 
 ## Returns Vector3(blender_y_north, blender_z_up, normal_angle_rad) along the CW closed loop.
 static func track_sample(s: float) -> Vector3:
-	_ensure_track_contour()
-	var d := fposmod(s, _track_perim)
-	for i in _track_segs.size():
-		var seg: Array = _track_segs[i]
-		var l := float(seg[1])
-		if d <= l or i == _track_segs.size() - 1:
-			var t := 0.0 if l <= 1e-8 else minf(1.0, d / l)
-			if str(seg[0]) == "line":
-				var p0: Vector2 = seg[2]
-				var p1: Vector2 = seg[3]
-				var p := p0.lerp(p1, t)
-				return Vector3(p.x, p.y, float(seg[4]))
-			var cy := float(seg[2])
-			var cz := float(seg[3])
-			var r := float(seg[4])
-			var ang := lerpf(float(seg[5]), float(seg[6]), t)
-			return Vector3(cy + r * cos(ang), cz + r * sin(ang), ang)
-		d -= l
-	return Vector3(TANK_CLEAT_START_Y, TANK_CLEAT_TOP_Z, PI * 0.5)
+	return _ensure_static_native().track_sample(s)
 
 
 static func extract_top_cleat(part: ModelLibrary.AnimPart) -> ArrayMesh:
@@ -894,6 +868,9 @@ static func build_track_mm(part: ModelLibrary.AnimPart) -> MultiMeshInstance3D:
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.mesh = cleat
 	mm.instance_count = TANK_CLEATS
+	if not part.animation.is_empty():
+		var drive := Vector2(float(part.animation.get("speed", 1.0)), float(part.animation.get("phase", 0.0)))
+		mm.set_meta(&"f3d_track_drive", Vector2.ZERO if part.animation.get("mode") == "still" else drive)
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
 	mmi.set_instance_shader_parameter("f3d_glow", 0.0)
@@ -907,14 +884,6 @@ static func update_track_mm(mmi: MultiMeshInstance3D, track_x: float, travel: fl
 	if mmi == null or mmi.multimesh == null:
 		return
 	var mm := mmi.multimesh
-	var perim := track_perimeter()
-	var n := mm.instance_count
-	var xf0 := Transform3D.IDENTITY
-	for k in n:
-		var sample := track_sample(perim * float(k) / float(n) + travel)
-		var xf := Transform3D(Basis(Vector3.RIGHT, sample.z - PI * 0.5), Vector3(track_x, sample.y, -sample.x))
-		if k == 0:
-			xf0 = xf
-		mm.set_instance_transform(k, xf)
+	var origin0: Vector3 = _ensure_static_native().track_pack_mm(mm, track_x, travel, mm.instance_count)
 	mmi.set_meta("travel", travel)
-	mmi.set_meta("cleat0_origin", xf0.origin)
+	mmi.set_meta("cleat0_origin", origin0)

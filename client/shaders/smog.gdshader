@@ -13,6 +13,8 @@ render_mode unshaded, blend_premul_alpha, depth_draw_never, depth_test_disabled,
 #include "res://shaders/cloud_shadow_sample.gdshaderinc"
 
 uniform sampler2D depth_texture : hint_depth_texture, filter_nearest;
+uniform sampler2D half_depth_tex : filter_nearest, repeat_disable;
+uniform bool use_half_depth = false;
 uniform sampler2D smog_noise : hint_default_white, filter_linear_mipmap, repeat_enable;
 // The Smog setting, 0 to 1 (0.5 by default).
 uniform float strength = 0.5;
@@ -44,6 +46,10 @@ void vertex() {
 vec3 view_point(vec2 uv, float depth, mat4 inv_projection) {
 	vec4 p = inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
 	return p.xyz / p.w;
+}
+
+float sample_scene_depth(vec2 uv) {
+	return use_half_depth ? textureLod(half_depth_tex, uv, 0.0).r : textureLod(depth_texture, uv, 0.0).r;
 }
 
 float smog_ign(vec2 px) {
@@ -96,7 +102,7 @@ void fragment() {
 	vec3 near_v = view_point(SCREEN_UV, 1.0, INV_PROJECTION_MATRIX);
 	vec3 dir = normalize(mat3(INV_VIEW_MATRIX) * (view_point(SCREEN_UV, 0.5, INV_PROJECTION_MATRIX) - near_v));
 	vec3 origin = (INV_VIEW_MATRIX * vec4(near_v, 1.0)).xyz;
-	float depth = texture(depth_texture, SCREEN_UV).r;
+	float depth = sample_scene_depth(SCREEN_UV);
 
 	if (volumetric < 0.5) {
 		vec3 end = origin + dir * far;

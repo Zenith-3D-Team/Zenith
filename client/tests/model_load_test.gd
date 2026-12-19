@@ -28,14 +28,18 @@ var _surfaces_after := 0
 
 func _initialize() -> void:
 	TestEnv.isolate("model-load-test")  # configure() keeps its packs' copies check in user://
-	var names: Array = OS.get_cmdline_user_args()
+	var names: Array = []
+	for arg: String in OS.get_cmdline_user_args():
+		if not arg.begins_with("-"):
+			names.append(arg)
+	var full_run := names.is_empty()
 	if names == ["walls"]:  # the stone walls' layout alone
 		_wall_layout_check()
 		print("MODEL LOAD FAILS: %d" % _fails)
 		TestEnv.clean()
 		quit(1 if _fails > 0 else 0)
 		return
-	if names.is_empty():
+	if full_run:
 		# Every built-in pack's models (model_packs.gd BUILTIN), as <pack>/<name>.
 		for pack: String in ModelLibrary.ModelPacks.BUILTIN:
 			for f in DirAccess.get_files_at(ModelLibrary.ModelPacks.BUILTIN_DIR + pack):
@@ -53,7 +57,7 @@ func _initialize() -> void:
 		_compare(str(name), true)
 		_compare(str(name), false)
 	ModelLibrary.merge_materials = true
-	if OS.get_cmdline_user_args().is_empty():
+	if full_run:
 		_edits_check()
 		_wall_layout_check()
 	_async_check(names)
@@ -433,23 +437,45 @@ func _edits_check() -> void:
 	# splitter repainted (FUE5's, above it, has a model per tier), so both come from that pack.
 	var base := ModelLibrary.mesh_for("splitter@builtin:placeholders")
 	var tier := ModelLibrary.mesh_for("express-splitter@builtin:placeholders")
-	var bm := base.surface_get_material(0) as ShaderMaterial
-	var tm := tier.surface_get_material(0) as ShaderMaterial
-	var paint := _row_named(tm, ModelLibrary.TIER_MATERIAL)
-	if paint < 0 or MaterialRows.rows(bm).size() != MaterialRows.rows(tm).size():
-		_fail("the express splitter's paint isn't a row of its one material (%d rows)" % MaterialRows.rows(tm).size())
+	var paint_surf := -1
+	for s in tier.get_surface_count():
+		var m := tier.surface_get_material(s) as ShaderMaterial
+		if m != null and m.resource_name == ModelLibrary.TIER_MATERIAL:
+			paint_surf = s
+			break
+	if paint_surf < 0 or base.get_surface_count() != tier.get_surface_count():
+		_fail("the express splitter's paint isn't a surface of its model (%d surfaces)" % tier.get_surface_count())
 	else:
+		var bm := base.surface_get_material(paint_surf) as ShaderMaterial
+		var tm := tier.surface_get_material(paint_surf) as ShaderMaterial
 		var colour: Color = ModelLibrary.TIER_TINTS["express-splitter"][1]
-		var lin := colour.srgb_to_linear()
-		var a: Vector4 = _row(tm, paint)[0]
-		var d: Vector4 = _row(tm, paint)[3]
-		if not Vector3(a.x, a.y, a.z).is_equal_approx(Vector3(lin.r, lin.g, lin.b)) or d.x != 0.0:
-			_fail("the express splitter's paint row: albedo %s, part colours %s" % [a, d.x])
-		for r in MaterialRows.rows(tm).size():
-			if r != paint and _row(tm, r) != _row(bm, r):
-				_fail("the express splitter's row %d changed with the paint" % r)
-		if MaterialRows.rows(bm)[paint] == MaterialRows.rows(tm)[paint]:
-			_fail("the tier's paint row is the base's own material, not a copy")
+		var albedo: Color = tm.get_shader_parameter("albedo")
+		if not Vector3(albedo.r, albedo.g, albedo.b).is_equal_approx(Vector3(colour.r, colour.g, colour.b)) or tm.get_shader_parameter("part_colors") != false:
+			_fail("the express splitter's paint surface: albedo %s, part_colors %s" % [albedo, tm.get_shader_parameter("part_colors")])
+		if bm == tm:
+			_fail("the tier's paint surface is the base's own material, not a copy")
+		for s in tier.get_surface_count():
+			if s == paint_surf:
+				continue
+			var sm_tier := tier.surface_get_material(s) as ShaderMaterial
+			if sm_tier != null and sm_tier.resource_name == ModelLibrary.BELT_MATERIAL:
+				continue
+			if sm_tier != base.surface_get_material(s):
+				_fail("the express splitter's surface %d changed with the paint" % s)
+	# Merged-rows tier paint (MaterialRows): Wube3DP's fast underground belt keeps other rows untouched.
+	var ub_base := ModelLibrary.mesh_for("underground-belt-input@builtin:wube3dp")
+	var ub_tier := ModelLibrary.mesh_for("fast-underground-belt-input@builtin:wube3dp")
+	var ub_bm := ub_base.surface_get_material(0) as ShaderMaterial
+	var ub_tm := ub_tier.surface_get_material(0) as ShaderMaterial
+	var ub_paint := _row_named(ub_tm, ModelLibrary.TIER_MATERIAL)
+	if ub_paint < 0 or MaterialRows.rows(ub_bm).size() != MaterialRows.rows(ub_tm).size():
+		_fail("the fast underground belt's paint isn't a row of its one material (%d rows)" % MaterialRows.rows(ub_tm).size())
+	else:
+		for r in MaterialRows.rows(ub_tm).size():
+			if r != ub_paint and _row(ub_tm, r) != _row(ub_bm, r):
+				_fail("the fast underground belt's row %d changed with the paint" % r)
+		if MaterialRows.rows(ub_bm)[ub_paint] == MaterialRows.rows(ub_tm)[ub_paint]:
+			_fail("the fast underground belt's paint row is the base's own material, not a copy")
 	# A belt's moving surface: its row flagged, the speed and chevron the model's (Wube3DP's, drawn slats:
 	# FUE5's, above it, is textured and never merged).
 	var belt := ModelLibrary.mesh_for("fast-transport-belt@builtin:wube3dp").surface_get_material(0) as ShaderMaterial
@@ -469,15 +495,25 @@ func _edits_check() -> void:
 	var pipe := ModelLibrary.mesh_for("infinity-pipe").surface_get_material(0) as ShaderMaterial
 	if pipe.get_shader_parameter("model_tint") != ModelLibrary.WHOLE_TINTS["infinity-pipe"][1]:
 		_fail("the infinity pipe's tint is %s" % pipe.get_shader_parameter("model_tint"))
-	# A remnant: every row burnt (no sprite, no glow, darker), the model's sprite and motion off.
-	var burnt := ModelLibrary._burnt(ModelLibrary.mesh_for("burner-mining-drill@builtin:placeholders").surface_get_material(0)) as ShaderMaterial
+	# A remnant: every surface & row burnt (no sprite, no glow, darker), the model's sprite and motion off.
+	var bmd_mesh := ModelLibrary.mesh_for("burner-mining-drill@builtin:placeholders")
+	var bmd_ok := bmd_mesh != null and bmd_mesh.get_surface_count() > 0
+	for s in (bmd_mesh.get_surface_count() if bmd_mesh != null else 0):
+		var sb := ModelLibrary._burnt(bmd_mesh.surface_get_material(s)) as ShaderMaterial
+		bmd_ok = bmd_ok and sb != null and is_equal_approx(float(sb.get_shader_parameter("value")), 0.45) \
+			and float(sb.get_shader_parameter("emission_energy")) == 0.0 \
+			and sb.get_shader_parameter("activity_glow") == false \
+			and sb.get_shader_parameter("animated") == false
+	if not bmd_ok:
+		_fail("the burner drill's remnant isn't darkened with glow and motion off across all surfaces")
+	var burnt := ModelLibrary._burnt(ModelLibrary.mesh_for("big-biter@builtin:placeholders").surface_get_material(0)) as ShaderMaterial
 	var all_burnt := MaterialRows.rows(burnt).size() > 1
 	for r in MaterialRows.rows(burnt).size():
 		var flags := int((_row(burnt, r)[1] as Vector4).w)
 		var tone: Vector4 = _row(burnt, r)[4]
 		all_burnt = all_burnt and (flags & MaterialRows.FLAG_GLOW) == 0 and is_equal_approx(tone.w, 0.45)
 	if not all_burnt or burnt.get_shader_parameter("activity_glow") != false or burnt.get_shader_parameter("animated") != false:
-		_fail("the burner drill's remnant isn't burnt in every row (%d rows)" % MaterialRows.rows(burnt).size())
+		_fail("the multi-row remnant isn't burnt in every row (%d rows)" % MaterialRows.rows(burnt).size())
 	var tower := ModelLibrary.mesh_for("heating-tower")
 	var tower_burnt := ModelLibrary._burnt(tower.surface_get_material(0)) as ShaderMaterial
 	if not is_equal_approx(float(tower_burnt.get_shader_parameter("value")), 0.45) \
@@ -506,10 +542,10 @@ func _edits_check() -> void:
 			if (cf & MaterialRows.FLAG_ORGANIC_CHITIN) == 0 or (ff & MaterialRows.FLAG_ORGANIC_FLESH) == 0 \
 					or (lf & MaterialRows.FLAG_ORGANIC_FLESH) == 0:
 				_fail("%s organic row flags wrong: chitin=%d flesh=%d leg=%d" % [biter_id, cf, ff, lf])
-	for r in MaterialRows.rows(bm).size():
-		var bf := int((_row(bm, r)[1] as Vector4).w)
+	for r in MaterialRows.rows(ub_bm).size():
+		var bf := int((_row(ub_bm, r)[1] as Vector4).w)
 		if (bf & (MaterialRows.FLAG_ORGANIC_FLESH | MaterialRows.FLAG_ORGANIC_CHITIN)) != 0:
-			_fail("splitter row %d unexpectedly flagged organic (%d)" % [r, bf])
+			_fail("underground-belt row %d unexpectedly flagged organic (%d)" % [r, bf])
 	# S10: dead sprite-projection uniforms and varyings removed from factorio_material.gdshaderinc.
 	var shader_names := {}
 	for u: Dictionary in (belt.shader as Shader).get_shader_uniform_list():
@@ -659,13 +695,13 @@ class _AnimRec:
 	var key := 999
 
 
-## All three assembling machines resolve to rebuilt Placeholders PBR models, expose CYCLES parts with valid
+## All three assembling machines resolve to rebuilt Foundry Placeholders PBR models, expose baked parts with valid
 ## swept custom_aabb, bind PBR maps + status glow, and toggle working state 0 -> 1 via Anim.
 func _assembling_machines_anim_check() -> void:
 	var expected := {
-		"assembling-machine-1": [8, ModelLibrary.ModelPacks.BUILTIN_DIR + "placeholders/assembling-machine-1.glb"],
-		"assembling-machine-2": [9, ModelLibrary.ModelPacks.BUILTIN_DIR + "placeholders/assembling-machine-2.glb"],
-		"assembling-machine-3": [10, ModelLibrary.ModelPacks.BUILTIN_DIR + "placeholders/assembling-machine-3.glb"],
+		"assembling-machine-1": [4, ModelLibrary.ModelPacks.BUILTIN_DIR + "placeholders/assembling-machine-1.glb"],
+		"assembling-machine-2": [5, ModelLibrary.ModelPacks.BUILTIN_DIR + "placeholders/assembling-machine-2.glb"],
+		"assembling-machine-3": [6, ModelLibrary.ModelPacks.BUILTIN_DIR + "placeholders/assembling-machine-3.glb"],
 	}
 	var fake_world := _AnimWorld.new()
 	var fake_chunk := _AnimChunk.new()
@@ -710,8 +746,8 @@ func _assembling_machines_anim_check() -> void:
 		for pi in parts.size():
 			var p: ModelLibrary.AnimPart = parts[pi]
 			Anim.setup_part(p)
-			if p.motion != Anim.MOTION_CYCLE or p.rate <= 0.0:
-				_fail("%s: part %s has motion=%d rate=%.3f (expected MOTION_CYCLE)" % [name, p.kind, p.motion, p.rate])
+			if p.motion != Anim.MOTION_BAKED or p.rate <= 0.0:
+				_fail("%s: part %s has motion=%d rate=%.3f (expected MOTION_BAKED)" % [name, p.kind, p.motion, p.rate])
 			if not (p.mesh is ArrayMesh) or (p.mesh as ArrayMesh).custom_aabb.get_volume() <= 0.0:
 				_fail("%s: part %s missing swept custom_aabb" % [name, p.kind])
 			var mm := MultiMesh.new()
@@ -730,6 +766,8 @@ func _assembling_machines_anim_check() -> void:
 			g.stateful = PackedByteArray([1])
 			g.customs = PackedColorArray([Color.BLACK])
 			fake_chunk.anim_groups.append(g)
+			if Anim.is_ticked_kind(g.kind):
+				fake_chunk.anim_tick_groups.append(g)
 			Anim.place(g, anim, fake_world.working)
 		fake_world.working[999] = 1
 		anim.state_changed(rec)

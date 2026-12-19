@@ -31,6 +31,7 @@ select,label{font-size:14px}
 <body><main>
 <h1>Belt simulation</h1>
 <p class="lead">Factorio keeps the real belts on its server. Zenith keeps its own copy of the belt rules in the client, so items glide smoothly on every frame, and uses the game's messages only to <em>correct</em> that copy.</p>
+<div class="callout">This page documents the current default <strong>v1</strong> simulation. For the redesigned Lines engine (<code>--belt-engine=v2</code>), bridge schedule/edge-flow wire, and completion plan, see <a href="belt-v2.html">Belt v2 (the Lines engine)</a>.</div>
 
 <h2>What it does and why</h2>
 <p>The game sends belt news over a UDP link with a small, uneven delay, far less often than a screen draws. Drawing straight from those messages would make items jump. So the client runs Factorio's belt rules itself (lane speeds, gaps of a quarter tile, side-loads, splitters) in C++ (<code>BeltSimNative</code>, <code>client/native/belt_sim/src/belt_sim_native.cpp</code>), with a GDScript twin (<code>client/scripts/world/belt_sim.gd</code>) that has to give the same answers. The bridge sends the starting state once, then only changes and reads. Anything the game says wins; the simulation fills the gaps between messages.</p>

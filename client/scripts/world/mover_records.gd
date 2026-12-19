@@ -16,8 +16,6 @@ extends RefCounted
 ## state() works out a record on the CPU the same way as the shader, for what still needs a mover's
 ## place (following one, picking, tags, sparks, a creature that starts to attack) and for tests.
 
-const Switches := preload("res://scripts/switches.gd")
-
 const TEXELS := 8  # texels a record
 const ROW := 1024  # texels a row of the texture
 const FLOATS := TEXELS * 4
@@ -46,7 +44,18 @@ const ROBOT_WORK_STILL := 0.3
 const ROBOT_ARMS_REACH := 0.6
 const ROBOT_GRIP_RATE := 4.5
 
-var data := PackedFloat32Array()
+var _data_cache := PackedFloat32Array()
+var data: PackedFloat32Array:
+	get:
+		if _store != null:
+			if _store.rec_is_data_stale():
+				_data_cache = _store.rec_get_data()
+			return _data_cache
+		return _data_cache
+	set(value):
+		_data_cache = value
+		if _store != null:
+			_store.rec_set_data(value)
 ## Per slot: the clock ticks (absolute, float64) of A, B, C, D and of the write, and the epoch it
 ## was written in: what moving it onto another clock needs.
 var _ticks := PackedFloat64Array()
@@ -65,11 +74,25 @@ var rate := 60.0
 var seconds := 0.0
 var _epoch := 0
 var _migrate: Array[int] = []
+var _store: RefCounted = null
 ## Which store's texture the shaders read (a second one is the main menu's background).
 static var _active: WeakRef
 
 
+func _init() -> void:
+	if NativeLibrary.ensure() and ClassDB.class_exists(&"MoversNative"):
+		var inst: RefCounted = ClassDB.instantiate(&"MoversNative")
+		if inst != null and inst.has_method(&"rec_alloc"):
+			_store = inst
+
+
 func alloc() -> int:
+	if _store != null:
+		var slot: int = _store.rec_alloc()
+		live = int(_store.rec_get_live())
+		_rows = int(_store.rec_get_rows())
+		_used = int(_store.rec_get_used())
+		return slot
 	var slot: int
 	if not _free.is_empty():
 		slot = _free.pop_back()
@@ -81,18 +104,26 @@ func alloc() -> int:
 	_live[slot] = 1
 	live += 1
 	# Hidden until its first record is written.
-	data[slot * FLOATS + 12] = float(HIDDEN)
+	_data_cache[slot * FLOATS + 12] = float(HIDDEN)
 	_dirty = true
 	return slot
 
 
 ## Room for `n` more records at once (one growth, one new texture) instead of a doubling at a time.
 func reserve(n: int) -> void:
+	if _store != null:
+		_store.rec_reserve(n)
+		_rows = int(_store.rec_get_rows())
+		return
 	while _used + n - _free.size() > _rows * PER_ROW:
 		_grow()
 
 
 func release(slot: int) -> void:
+	if _store != null:
+		_store.rec_release(slot)
+		live = int(_store.rec_get_live())
+		return
 	if slot < 0 or slot >= _used or _live[slot] == 0:
 		return
 	_live[slot] = 0
@@ -100,13 +131,13 @@ func release(slot: int) -> void:
 	_free.append(slot)
 	# Hidden, so an instance still pointing at it this frame draws nothing.
 	var o := slot * FLOATS + 12
-	data[o] = float(int(data[o]) | HIDDEN)
+	_data_cache[o] = float(int(_data_cache[o]) | HIDDEN)
 	_dirty = true
 
 
 func _grow() -> void:
 	_rows = maxi(8, _rows * 2)
-	data.resize(_rows * ROW * 4)
+	_data_cache.resize(_rows * ROW * 4)
 	_ticks.resize(_rows * PER_ROW * 5)
 	_epochs.resize(_rows * PER_ROW)
 	_live.resize(_rows * PER_ROW)
@@ -133,6 +164,9 @@ func _epoch_of(t: float) -> int:
 func write(slot: int, spots: Array[Vector3], ticks: Array[float], flags: int, height: float, walked: float, loop: float,
 		now: float, lag0: float, gap0: float, gap_goal: float, key_gap: float, ease: float, yaw0: float, yaw_goal: float,
 		c0: float, c1: float, k0: float, k1: float, k2: float, ext: float) -> void:
+	if _store != null:
+		_store.rec_write(slot, spots, ticks, flags, height, walked, loop, now, lag0, gap0, gap_goal, key_gap, ease, yaw0, yaw_goal, c0, c1, k0, k1, k2, ext)
+		return
 	# On the clock frame() last set (a record from just past an epoch's start is still good, and is
 	# moved on with the rest), unless the clock jumped (the first message, a save loaded).
 	if absi(_epoch_of(now) - _epoch) > 1:
@@ -142,7 +176,7 @@ func write(slot: int, spots: Array[Vector3], ticks: Array[float], flags: int, he
 	var base := _base(parity, k)
 	var o := slot * FLOATS
 	var to := slot * 5
-	var d := data
+	var d := _data_cache
 	var n := ticks.size()
 	var first := maxi(0, n - 4)
 	var length := 0.0
@@ -192,6 +226,11 @@ func write_sim(slot: int, start: Vector2, end1: Vector2, end2: Vector2, err: Vec
 		yaw0: float, leg1_yaw: float, leg2_yaw: float, c0: float, c1: float, bob_phase: float,
 		orbit_radius: float, orbit_rate: float, orbit_phase: float, blend_decay: float,
 		hover_still_ticks: float, speed_tpt: float) -> void:
+	if _store != null:
+		_store.rec_write_sim(slot, start, end1, end2, err, t_start, t_arr1, t_arr2, flags, height, now,
+			yaw0, leg1_yaw, leg2_yaw, c0, c1, bob_phase, orbit_radius, orbit_rate, orbit_phase, blend_decay,
+			hover_still_ticks, speed_tpt)
+		return
 	if absi(_epoch_of(now) - _epoch) > 1:
 		_set_epoch(_epoch_of(now))
 	var k := _epoch
@@ -199,7 +238,7 @@ func write_sim(slot: int, start: Vector2, end1: Vector2, end2: Vector2, err: Vec
 	var base := _base(parity, k)
 	var o := slot * FLOATS
 	var to := slot * 5
-	var d := data
+	var d := _data_cache
 	d[o + 0] = start.x
 	d[o + 1] = start.y
 	d[o + 2] = end1.x
@@ -243,19 +282,24 @@ func write_sim(slot: int, start: Vector2, end1: Vector2, end2: Vector2, err: Vec
 
 ## Sets or clears flags (HIDDEN, CARGO) without writing the rest.
 func set_flag(slot: int, flag: int, on: bool) -> void:
+	if _store != null:
+		_store.rec_set_flag(slot, flag, on)
+		return
 	var o := slot * FLOATS + 12
-	var was := int(data[o])
+	var was := int(_data_cache[o])
 	var now := (was | flag) if on else (was & ~flag)
 	if now != was:
-		data[o] = float(now)
+		_data_cache[o] = float(now)
 		_dirty = true
 
 
 ## The clock tick at which a record's mover is drawn at its last point, as its lag is now (absolute).
 func last_tick(slot: int) -> float:
-	if (int(data[slot * FLOATS + 12]) & SIMULATED) != 0:
+	if _store != null:
+		return float(_store.rec_last_tick(slot))
+	if (int(_data_cache[slot * FLOATS + 12]) & SIMULATED) != 0:
 		var end_t := maxf(_ticks[slot * 5 + 1], _ticks[slot * 5 + 2])
-		return end_t - data[slot * FLOATS + 25]
+		return end_t - _data_cache[slot * FLOATS + 25]
 	return _ticks[slot * 5 + 3] + _lag(slot, tick)
 
 
@@ -267,7 +311,7 @@ func _lag(slot: int, t: float) -> float:
 ## The lag `ticks` clock ticks after the record at `o` was written: eased towards what the mover
 ## wants (two of the clock's gaps, or a gap and its own spacing) while the clock's gap eases too.
 func _lag_after(o: int, ticks: float) -> float:
-	var d := data
+	var d := _data_cache
 	var l0: float = d[o + 24]
 	var g0: float = d[o + 25]
 	var gg: float = d[o + 26]
@@ -278,13 +322,17 @@ func _lag_after(o: int, ticks: float) -> float:
 
 ## A mover's lag at clock tick `t` (absolute) as its record has it (movers.gd carries it on).
 func lag_at(slot: int, t: float) -> float:
+	if _store != null:
+		return float(_store.rec_lag_at(slot, t))
 	return _lag(slot, t)
 
 
 ## A mover's facing at clock tick `t` (absolute) as its record has it (as state()["yaw"]).
 func yaw_at(slot: int, t: float) -> float:
+	if _store != null:
+		return float(_store.rec_yaw_at(slot, t))
 	var o := slot * FLOATS
-	var d := data
+	var d := _data_cache
 	var flags := int(d[o + 12])
 	var r := maxf(rate, 1.0)
 	if (flags & SIMULATED) != 0:
@@ -314,6 +362,23 @@ func yaw_at(slot: int, t: float) -> float:
 func frame(clock_tick: float, ticks_a_second: float, delta: float) -> void:
 	tick = clock_tick
 	rate = ticks_a_second
+	if _store != null:
+		var mask: int = _store.rec_frame(clock_tick, ticks_a_second, delta)
+		seconds = float(_store.rec_get_seconds())
+		_epoch = int(_store.rec_get_epoch())
+		if (mask & 4) != 0:
+			_image = null
+		if (mask & 1) != 0:
+			var active: RefCounted = _active.get_ref() if _active != null else null
+			if active != self:
+				_active = weakref(self)
+				if texture != null:
+					RenderingServer.global_shader_parameter_set(&"f3d_movers", texture)
+			var c: Vector2 = _store.rec_clocks()
+			RenderingServer.global_shader_parameter_set(&"f3d_mover_clock", Vector4(c.x, c.y, rate, seconds))
+			if (mask & 2) != 0:
+				_upload()
+		return
 	seconds = fposmod(seconds + delta, IDLE_PERIOD)
 	var k := _epoch_of(maxf(tick, 0.0))
 	if k != _epoch:
@@ -342,6 +407,8 @@ func _set_epoch(k: int) -> void:
 
 ## The two clocks now: the tick since the latest even and odd epoch began.
 func clocks() -> Vector2:
+	if _store != null:
+		return _store.rec_clocks()
 	var k := _epoch
 	return Vector2(tick - _base(0, k), tick - _base(1, k))
 
@@ -359,33 +426,48 @@ func _move_some() -> void:
 		var o := slot * FLOATS
 		var to := slot * 5
 		for i in 4:
-			data[o + 8 + i] = _ticks[to + i] - base
-		data[o + 15] = _ticks[to + 4] - base
-		data[o + 12] = float((int(data[o + 12]) & ~ODD) | (ODD if parity == 1 else 0))
+			_data_cache[o + 8 + i] = _ticks[to + i] - base
+		_data_cache[o + 15] = _ticks[to + 4] - base
+		_data_cache[o + 12] = float((int(_data_cache[o + 12]) & ~ODD) | (ODD if parity == 1 else 0))
 		_epochs[slot] = k
 		_dirty = true
 
 
 func _upload() -> void:
 	_dirty = false
-	var bytes := data.to_byte_array()
-	if _image == null:
-		_image = Image.create_from_data(ROW, _rows, false, Image.FORMAT_RGBAF, bytes)
+	var bytes: PackedByteArray
+	var rows := _rows
+	if _store != null:
+		bytes = _store.rec_upload_bytes()
+		rows = int(_store.rec_get_rows())
+		_rows = rows
+	else:
+		bytes = _data_cache.to_byte_array()
+	if rows <= 0 or bytes.size() != ROW * rows * 16:
+		return
+	# Fresh Image per upload: under a separate render thread the previous frame's texture_2d_update
+	# may still read the prior Image while the next frame uploads.
+	var img := Image.create_from_data(ROW, rows, false, Image.FORMAT_RGBAF, bytes)
+	if img == null or img.is_empty():
+		return
+	_image = img
+	if texture == null or texture.get_width() != ROW or texture.get_height() != rows:
 		# A texture of a new size is a new texture: the shaders' global is pointed at it (rare: the
 		# store doubles when it fills).
-		texture = ImageTexture.create_from_image(_image)
+		texture = ImageTexture.create_from_image(img)
 		RenderingServer.global_shader_parameter_set(&"f3d_movers", texture)
 		_active = weakref(self)
 		return
-	_image.set_data(ROW, _rows, false, Image.FORMAT_RGBAF, bytes)
-	texture.update(_image)
+	texture.update(img)
 
 
 ## A record worked out as the shader does it, at the clock now: {pos, yaw, walked, speed, still,
 ## since, flags, carried (Vector4), kind (Vector4)}. Speeds in tiles a second, times in seconds.
 func state(slot: int) -> Dictionary:
+	if _store != null:
+		return _store.rec_state(slot)
 	var o := slot * FLOATS
-	var d := data
+	var d := _data_cache
 	var flags := int(d[o + 12])
 	if (flags & SIMULATED) != 0:
 		return _state_sim(o, d, flags)
@@ -509,8 +591,10 @@ func _state_sim(o: int, d: PackedFloat32Array, flags: int) -> Dictionary:
 
 ## Only where a record's mover is drawn now (as state()["pos"], with less to do).
 func position(slot: int) -> Vector3:
+	if _store != null:
+		return _store.rec_position(slot)
 	var o := slot * FLOATS
-	var d := data
+	var d := _data_cache
 	var flags := int(d[o + 12])
 	var c := clocks()
 	var now := _f32(c.y if flags & ODD else c.x)
@@ -547,105 +631,61 @@ func position(slot: int) -> Vector3:
 	return Vector3(lerpf(d[o + 4], d[o + 6], f), d[o + 13], lerpf(d[o + 5], d[o + 7], f))
 
 
-## Allocation-free 3x4 transform writer matching mover_state(slot) and state(slot) for native MultiMesh motion vectors.
-func write_xform(slot: int, buf: PackedFloat32Array, bo: int, c_even: float, c_odd: float, inv_rate: float) -> void:
-	var o := slot * FLOATS
-	var d := data
-	var flags := int(d[o + 12])
-	var now := c_odd if (flags & ODD) != 0 else c_even
-	var px: float
-	var pz: float
-	var yaw: float
-	if (flags & SIMULATED) != 0:
-		var since := maxf(now - d[o + 15], 0.0) * inv_rate
-		if (flags & SIM_ORBIT) != 0:
-			var ang: float = d[o + 23] + maxf(now - d[o + 8], 0.0) * d[o + 22]
-			px = d[o + 2] + cos(ang) * d[o + 21]
-			pz = d[o + 3] + sin(ang) * d[o + 21]
-			var sgn := 1.0 if d[o + 22] >= 0.0 else -1.0
-			var tang_yaw := atan2(sin(ang) * sgn, -cos(ang) * sgn)
-			yaw = tang_yaw + wrapf(d[o + 16] - tang_yaw, -PI, PI) * exp(-TURN_RATE * since)
-		elif now < d[o + 9] and d[o + 9] > d[o + 8] + 1e-4:
-			var f := clampf((now - d[o + 8]) / (d[o + 9] - d[o + 8]), 0.0, 1.0)
-			px = lerpf(d[o], d[o + 2], f)
-			pz = lerpf(d[o + 1], d[o + 3], f)
-			yaw = d[o + 14] + wrapf(d[o + 16] - d[o + 14], -PI, PI) * exp(-TURN_RATE * since)
-		elif d[o + 10] > d[o + 9] + 1e-4 and now < d[o + 10]:
-			var f := clampf((now - d[o + 9]) / (d[o + 10] - d[o + 9]), 0.0, 1.0)
-			px = lerpf(d[o + 2], d[o + 4], f)
-			pz = lerpf(d[o + 3], d[o + 5], f)
-			var since2 := maxf(now - maxf(d[o + 15], d[o + 9]), 0.0) * inv_rate
-			yaw = d[o + 17] + wrapf(d[o + 14] - d[o + 17], -PI, PI) * exp(-TURN_RATE * since2)
-		else:
-			var had_leg2: bool = d[o + 10] > d[o + 9] + 1e-4
-			if had_leg2:
-				px = d[o + 4]
-				pz = d[o + 5]
-				var since2 := maxf(now - maxf(d[o + 15], d[o + 9]), 0.0) * inv_rate
-				yaw = d[o + 17] + wrapf(d[o + 14] - d[o + 17], -PI, PI) * exp(-TURN_RATE * since2)
-			else:
-				px = d[o + 2]
-				pz = d[o + 3]
-				yaw = d[o + 14] + wrapf(d[o + 16] - d[o + 14], -PI, PI) * exp(-TURN_RATE * since)
-		var blend := exp(-d[o + 24] * since)
-		px += d[o + 6] * blend
-		pz += d[o + 7] * blend
-	else:
-		var after := maxf(now - d[o + 15], 0.0)
-		var lag := _lag_after(o, after)
-		var drawn := now - lag
-		px = d[o]
-		pz = d[o + 1]
-		if drawn > d[o + 8]:
-			var found := false
-			for i in 3:
-				if drawn <= d[o + 9 + i]:
-					var span2: float = d[o + 9 + i] - d[o + 8 + i]
-					var f2: float = (drawn - d[o + 8 + i]) / span2 if span2 > 1e-4 else 1.0
-					px = lerpf(d[o + i * 2], d[o + i * 2 + 2], f2)
-					pz = lerpf(d[o + i * 2 + 1], d[o + i * 2 + 3], f2)
-					found = true
-					break
-			if not found:
-				var span3: float = d[o + 11] - d[o + 10]
-				if span3 > 1e-4:
-					var f3 := minf((drawn - d[o + 10]) / span3, d[o + 23])
-					px = lerpf(d[o + 4], d[o + 6], f3)
-					pz = lerpf(d[o + 5], d[o + 7], f3)
-				else:
-					px = d[o + 6]
-					pz = d[o + 7]
-		var since3 := after * inv_rate
-		yaw = d[o + 17] + wrapf(d[o + 16] - d[o + 17], -PI, PI) * exp(-TURN_RATE * since3)
-	var py: float = d[o + 13]
-	var c := cos(yaw)
-	var s := sin(yaw)
-	buf[bo] = c
-	buf[bo + 1] = 0.0
-	buf[bo + 2] = s
-	buf[bo + 3] = px
-	buf[bo + 4] = 0.0
-	buf[bo + 5] = 1.0
-	buf[bo + 6] = 0.0
-	buf[bo + 7] = py
-	buf[bo + 8] = -s
-	buf[bo + 9] = 0.0
-	buf[bo + 10] = c
-	buf[bo + 11] = pz
-
-
 static var _f32_buf := PackedFloat32Array([0.0])
 const NativeLibrary := preload("res://scripts/native_library.gd")
-## The native twin of write_xform for a batch (movers_native.cpp); --native-movers=off keeps the script path.
-static var use_native := Switches.on("--native-movers")
 static var _native: RefCounted
 
 
-## The shared MoversNative, or null (the class missing, or --native-movers=off).
+## The shared MoversNative.
 static func native() -> RefCounted:
-	if _native == null and use_native and NativeLibrary.ensure() and ClassDB.class_exists(&"MoversNative"):
+	if _native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"MoversNative"):
 		_native = ClassDB.instantiate(&"MoversNative")
 	return _native
+
+
+static func new_store() -> RefCounted:
+	if NativeLibrary.ensure() and ClassDB.class_exists(&"MoversNative"):
+		var inst: RefCounted = ClassDB.instantiate(&"MoversNative")
+		if inst != null and inst.has_method(&"rec_alloc"):
+			return inst
+	return null
+
+
+func store() -> RefCounted:
+	return _store
+
+
+func flags_of(slot: int) -> int:
+	if _store != null:
+		return int(_store.rec_flags(slot))
+	if slot < 0 or slot * FLOATS + 12 >= _data_cache.size():
+		return 0
+	return int(_data_cache[slot * FLOATS + 12])
+
+
+func batch_any_active(slots: PackedInt32Array, n: int, c_even: float, c_odd: float, inv_rate: float) -> bool:
+	if _store != null:
+		return bool(_store.store_any_active(slots, n, c_even, c_odd, inv_rate))
+	var nat := native()
+	return bool(nat.any_active(_data_cache, slots, n, c_even, c_odd, inv_rate)) if nat != null else true
+
+
+func batch_write_xforms(slots: PackedInt32Array, n: int, buf: PackedFloat32Array, c_even: float, c_odd: float, inv_rate: float, mode: int) -> PackedFloat32Array:
+	if _store != null:
+		return _store.store_write_xforms(slots, n, buf, c_even, c_odd, inv_rate, mode)
+	return native().write_xforms(_data_cache, slots, n, buf, c_even, c_odd, inv_rate, mode)
+
+
+func batch_skipped() -> int:
+	if _store != null:
+		return int(_store.skipped())
+	return int(native().skipped())
+
+
+func batch_positions(slots: PackedInt32Array, n: int, c_even: float, c_odd: float, r: float) -> PackedVector3Array:
+	if _store != null:
+		return _store.store_positions(slots, n, c_even, c_odd, r)
+	return native().positions(_data_cache, slots, n, c_even, c_odd, r)
 
 
 static func _f32(x: float) -> float:
@@ -679,8 +719,10 @@ static func robot_anim(st: Dictionary) -> Vector4:
 ## Fast path for movers.gd _write: computes Vector2(amount, reach) matching robot_anim(state(slot))
 ## without allocating a Dictionary or evaluating yaw/position/walked.
 func robot_carry(slot: int) -> Vector2:
+	if _store != null:
+		return _store.rec_robot_carry(slot)
 	var o := slot * FLOATS
-	var d := data
+	var d := _data_cache
 	var flags := int(d[o + 12])
 	if not (flags & ANIMATED):
 		return Vector2.ZERO

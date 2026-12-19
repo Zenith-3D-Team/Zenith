@@ -1,13 +1,236 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "decor_native.h"
 
+#include <godot_cpp/classes/multi_mesh.hpp>
+#include <godot_cpp/classes/multi_mesh_instance3d.hpp>
+#include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/aabb.hpp>
+#include <godot_cpp/variant/plane.hpp>
+#include <godot_cpp/variant/rect2.hpp>
+#include <godot_cpp/variant/rect2i.hpp>
+#include <godot_cpp/variant/string_name.hpp>
 #include <godot_cpp/variant/vector2.hpp>
+#include <godot_cpp/variant/vector3.hpp>
+#include <godot_cpp/variant/vector4.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 using namespace godot;
+
+namespace {
+
+constexpr int DECOR_CHUNK = 32;
+constexpr double FULL_DISTANCE = 80.0;
+constexpr double HALF_DISTANCE = 136.0;
+constexpr double SHEET_NEAR_DIST = 24.0;
+constexpr double SHEET_MID_DIST = 80.0;
+constexpr double SHEET_HYSTERESIS = 16.0;
+constexpr int SHEET_SIZE_NEAR = 1024;
+constexpr int SHEET_SIZE_MID_COMPRESSED = 512;
+constexpr int SHEET_SIZE_MID_PLAIN = 512;
+constexpr int SHEET_SIZE_FAR = 256;
+constexpr double CULL_STEP = 0.5;
+constexpr double CULL_MARGIN = 0.01;
+constexpr double GH_RANGE_STEP = 0.5;
+constexpr int GH_BLOCK = 32;
+
+inline int floor_div_i(int a, int b) {
+	int q = a / b;
+	return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+
+inline int posmod_i(int64_t a, int b) {
+	int64_t m = a % b;
+	return (int)(m < 0 ? m + b : m);
+}
+
+inline double chunk_distance_d(const Vector2i &c, const Vector2 &at) {
+	const Rect2 area(Vector2((float)(c.x * DECOR_CHUNK), (float)(c.y * DECOR_CHUNK)),
+			Vector2((float)DECOR_CHUNK, (float)DECOR_CHUNK));
+	const Vector2 ctr = area.get_center();
+	const Vector2 half = area.size * 0.5f;
+	const Vector2 near = ctr + (at - ctr).clamp(-half, half);
+	return (double)near.distance_to(at);
+}
+
+inline int sheet_size_for_d(double d, bool at_finite, int current_size, bool compressed) {
+	if (!at_finite) {
+		return SHEET_SIZE_MID_PLAIN;
+	}
+	const int mid = compressed ? SHEET_SIZE_MID_COMPRESSED : SHEET_SIZE_MID_PLAIN;
+	if (current_size <= 0) {
+		if (d <= SHEET_NEAR_DIST) {
+			return SHEET_SIZE_NEAR;
+		}
+		return d <= SHEET_MID_DIST ? mid : SHEET_SIZE_FAR;
+	}
+	if (current_size >= SHEET_SIZE_NEAR) {
+		if (d <= SHEET_NEAR_DIST + SHEET_HYSTERESIS) {
+			return SHEET_SIZE_NEAR;
+		}
+		return d <= SHEET_MID_DIST ? mid : SHEET_SIZE_FAR;
+	}
+	if (current_size > SHEET_SIZE_FAR) {
+		if (d <= SHEET_NEAR_DIST) {
+			return SHEET_SIZE_NEAR;
+		}
+		if (d > SHEET_MID_DIST + SHEET_HYSTERESIS) {
+			return SHEET_SIZE_FAR;
+		}
+		return mid;
+	}
+	if (d <= SHEET_NEAR_DIST) {
+		return SHEET_SIZE_NEAR;
+	}
+	return d <= SHEET_MID_DIST ? mid : SHEET_SIZE_FAR;
+}
+
+inline void cull_due_at(const Vector2i &c, double due, Dictionary &cull_due, Dictionary &cull_buckets) {
+	cull_due[c] = due;
+	const int64_t b = (int64_t)std::floor(due / CULL_STEP);
+	const Variant lv = cull_buckets.get(b, Variant());
+	if (lv.get_type() == Variant::ARRAY) {
+		Array list = lv;
+		list.append(c);
+	} else {
+		Array list;
+		list.append(c);
+		cull_buckets[b] = list;
+	}
+}
+
+struct CullCfg {
+	double distance = 192.0;
+	bool full_detail = false;
+	bool cull_changed = true;
+	bool sheet_enabled = true;
+	bool sheet_compress = false;
+	bool tight_cull = false;
+	bool behind_active = false;
+	double cull_odo = 0.0;
+	StringName sn_hidden;
+	StringName sn_pending_hide;
+};
+
+bool cull_one_impl(const Vector2i &c, Node3D *node, const Vector2 &at, bool reschedule,
+		Dictionary &shares, const Dictionary &sheet_size, Dictionary &bake_dirty,
+		Dictionary &cull_due, Dictionary &cull_buckets, Object *behind_cull, const CullCfg &cfg) {
+	const double d = chunk_distance_d(c, at);
+	if (cfg.cull_changed) {
+		if (reschedule) {
+			double slack = std::abs(d - cfg.distance);
+			if (!cfg.full_detail) {
+				slack = std::min(slack, std::min(std::abs(d - FULL_DISTANCE), std::abs(d - HALF_DISTANCE)));
+			}
+			if (cfg.sheet_enabled && sheet_size.has(c)) {
+				slack = std::min(slack, std::min(
+						std::min(std::abs(d - SHEET_NEAR_DIST), std::abs(d - SHEET_NEAR_DIST - SHEET_HYSTERESIS)),
+						std::min(std::abs(d - SHEET_MID_DIST), std::abs(d - SHEET_MID_DIST - SHEET_HYSTERESIS))));
+			}
+			cull_due_at(c, cfg.cull_odo + std::max(slack - CULL_MARGIN, 0.0), cull_due, cull_buckets);
+		} else {
+			cull_due_at(c, cfg.cull_odo, cull_due, cull_buckets);
+		}
+	}
+
+	const double share = (d > cfg.distance) ? 0.0
+			: ((d <= FULL_DISTANCE || cfg.full_detail) ? 1.0
+					: ((d <= HALF_DISTANCE) ? 0.5 : 0.25));
+
+	bool behind = false;
+	if (cfg.tight_cull && cfg.behind_active && behind_cull != nullptr) {
+		behind = (bool)behind_cull->call(cfg.sn_hidden, c);
+	}
+	const bool vis = share > 0.0 && !behind;
+	node->set_visible(vis);
+
+	if (behind && cfg.cull_changed && behind_cull != nullptr && behind_cull->has_method(cfg.sn_pending_hide)) {
+		if ((bool)behind_cull->call(cfg.sn_pending_hide, c)) {
+			cull_due_at(c, cfg.cull_odo, cull_due, cull_buckets);
+		}
+	}
+
+	if (share > 0.0) {
+		const double prev_share = shares.has(c) ? (double)shares[c] : -1.0;
+		if (prev_share != share) {
+			shares[c] = share;
+			const int32_t child_n = node->get_child_count();
+			for (int32_t ci = 0; ci < child_n; ci++) {
+				MultiMeshInstance3D *mmi = Object::cast_to<MultiMeshInstance3D>(node->get_child(ci));
+				if (mmi != nullptr) {
+					Ref<MultiMesh> mm = mmi->get_multimesh();
+					if (mm.is_valid()) {
+						mm->set_visible_instance_count((int32_t)std::ceil((double)mm->get_instance_count() * share));
+					}
+				}
+			}
+		}
+	}
+
+	if (cfg.sheet_enabled && share > 0.0 && sheet_size.has(c)) {
+		const int cur_sz = (int)(int64_t)sheet_size[c];
+		const int want = sheet_size_for_d(d, at.is_finite(), cur_sz, cfg.sheet_compress);
+		if (want != cur_sz) {
+			bake_dirty[c] = true;
+		}
+	}
+
+	return vis;
+}
+
+inline void fill_mask_box(int32_t *mask_p, const Rect2i &box, const Rect2i &area) {
+	const Rect2i o = box.intersection(area);
+	if (o.size.x <= 0 || o.size.y <= 0) {
+		return;
+	}
+	const uint32_t wmask = (o.size.x >= DECOR_CHUNK) ? 0xFFFFFFFFu : ((1u << o.size.x) - 1u);
+	const uint32_t bits = wmask << (o.position.x - area.position.x);
+	const int y0 = o.position.y - area.position.y;
+	const int y1 = o.get_end().y - area.position.y;
+	for (int y = y0; y < y1; y++) {
+		mask_p[y] = (int32_t)((uint32_t)mask_p[y] | bits);
+	}
+}
+
+inline Rect2i building_footprint(const Vector2 &pos, int dir, const Vector4 &f) {
+	int w = (int)f.x;
+	int h = (int)f.y;
+	Vector2 off(f.z, f.w);
+	switch (posmod_i(dir, 16)) {
+		case 4: {
+			off = Vector2(-off.y, off.x);
+			const int t = w;
+			w = h;
+			h = t;
+			break;
+		}
+		case 8: {
+			off = -off;
+			break;
+		}
+		case 12: {
+			off = Vector2(off.y, -off.x);
+			const int t = w;
+			w = h;
+			h = t;
+			break;
+		}
+		default:
+			break;
+	}
+	const Vector2 centre = pos + off;
+	return Rect2i(
+			(int)std::llround((double)centre.x - (double)w * 0.5),
+			(int)std::llround((double)centre.y - (double)h * 0.5),
+			w, h);
+}
+
+} // namespace
 
 // Godot's hash(Vector2i / Vector3i): murmur3 per component, then fmix32 (core/templates/hashfuncs.h).
 static inline uint32_t rotl(uint32_t x, int r) { return (x << r) | (x >> (32 - r)); }
@@ -39,14 +262,6 @@ static inline uint32_t h3(int x, int y, int z) {
 	h = murmur_one((uint32_t)z, h);
 	return fmix(h);
 }
-static inline int posmod_i(int64_t a, int b) {
-	int64_t m = a % b;
-	return (int)(m < 0 ? m + b : m);
-}
-static inline int floor_div(int a, int b) {
-	int q = a / b;
-	return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
-}
 
 int64_t DecorNative::hash2(int p_x, int p_y) const { return h2(p_x, p_y); }
 int64_t DecorNative::hash3(int p_x, int p_y, int p_z) const { return h3(p_x, p_y, p_z); }
@@ -54,7 +269,6 @@ int64_t DecorNative::hash3(int p_x, int p_y, int p_z) const { return h3(p_x, p_y
 Dictionary DecorNative::place(const PackedInt32Array &p_list, int p_cx, int p_cy, const PackedInt32Array &p_mask, double p_density) const {
 	std::vector<int32_t> ids;
 	std::vector<std::vector<int32_t>> tiles;
-	std::vector<int32_t> slot_of; // linear search is fine: a chunk has few kinds
 	const int32_t *l = p_list.ptr();
 	const int n = p_list.size();
 	const int32_t *mask = p_mask.ptr();
@@ -63,7 +277,7 @@ Dictionary DecorNative::place(const PackedInt32Array &p_list, int p_cx, int p_cy
 	const bool thin = p_density < 1.0;
 	for (int i = 0; i + 3 < n; i += 4) {
 		int id = l[i], lx = l[i + 1], ly = l[i + 2];
-		if (lx >= 0 && lx < CHUNK && ly >= 0 && ly < CHUNK && mask_ok && ((mask[ly] >> lx) & 1) == 1) {
+		if (lx >= 0 && lx < CHUNK && ly >= 0 && ly < CHUNK && mask_ok && (((uint32_t)mask[ly] >> lx) & 1u) == 1u) {
 			continue;
 		}
 		int x = p_cx * CHUNK + lx;
@@ -141,13 +355,13 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 		bm[i] = p_blocks[i];
 	}
 	auto blocked = [&](int x, int y) -> bool {
-		int dx = floor_div(x, CHUNK) - cx;
-		int dy = floor_div(y, CHUNK) - cy;
+		int dx = floor_div_i(x, CHUNK) - cx;
+		int dy = floor_div_i(y, CHUNK) - cy;
 		if (dx < -1 || dx > 1 || dy < -1 || dy > 1) {
 			return false;
 		}
 		const PackedInt32Array &m = bm[(dy + 1) * 3 + (dx + 1)];
-		return m.size() == CHUNK && ((m[posmod_i(y, CHUNK)] >> posmod_i(x, CHUNK)) & 1) == 1;
+		return m.size() == CHUNK && (((uint32_t)m[posmod_i(y, CHUNK)] >> posmod_i(x, CHUNK)) & 1u) == 1u;
 	};
 
 	PackedInt32Array edge_tiles;
@@ -303,9 +517,431 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 	return d;
 }
 
+Dictionary DecorNative::build_mask(int p_cx, int p_cy, const PackedInt32Array &p_tiles, const PackedByteArray &p_floors,
+		const Array &p_recs, const Dictionary &p_foot, const Dictionary &p_silos,
+		const PackedInt32Array &p_spill_in, bool p_rocket_vfx_enhanced) const {
+	PackedInt32Array mask;
+	mask.resize(CHUNK);
+	mask.fill(0);
+	int32_t *mask_p = mask.ptrw();
+
+	const int64_t kinds = p_floors.size();
+	if (p_tiles.size() == CHUNK * CHUNK && kinds > 0 && std::memchr(p_floors.ptr(), 1, (size_t)kinds) != nullptr) {
+		const int32_t *tp = p_tiles.ptr();
+		const uint8_t *fp = p_floors.ptr();
+		for (int y = 0; y < CHUNK; y++) {
+			uint32_t row = 0;
+			const int o = y * CHUNK;
+			for (int x = 0; x < CHUNK; x++) {
+				const int32_t id = tp[o + x];
+				if (id >= 0 && (int64_t)id < kinds && fp[id] == 1) {
+					row |= (1u << x);
+				}
+			}
+			mask_p[y] = (int32_t)row;
+		}
+	}
+
+	const Rect2i area(p_cx * CHUNK, p_cy * CHUNK, CHUNK, CHUNK);
+	std::vector<int32_t> spill_vec;
+	const StringName sn_proto_id("proto_id");
+	const StringName sn_pos("pos");
+	const StringName sn_dir("dir");
+	const int64_t rn = p_recs.size();
+
+	for (int64_t i = 0; i < rn; i++) {
+		const Variant &rv = p_recs[i];
+		if (rv.get_type() != Variant::OBJECT) {
+			continue;
+		}
+		Object *rec = rv;
+		if (rec == nullptr) {
+			continue;
+		}
+		const Variant pid_v = rec->get(sn_proto_id);
+		const Vector2 pos = rec->get(sn_pos);
+		const int dir = (int)(int64_t)rec->get(sn_dir);
+		if (p_rocket_vfx_enhanced && p_silos.has(pid_v)) {
+			const int sx = (int)std::floor((double)pos.x);
+			const int sy = (int)std::floor((double)pos.y);
+			const Rect2i octs[3] = {
+				Rect2i(sx - 2, sy - 4, 5, 8),
+				Rect2i(sx - 3, sy - 3, 7, 6),
+				Rect2i(sx - 4, sy - 2, 9, 4)
+			};
+			for (int k = 0; k < 3; k++) {
+				const Rect2i &oct = octs[k];
+				fill_mask_box(mask_p, oct, area);
+				if (!area.encloses(oct)) {
+					const Vector2i end = oct.get_end();
+					spill_vec.push_back(oct.position.x);
+					spill_vec.push_back(oct.position.y);
+					spill_vec.push_back(end.x);
+					spill_vec.push_back(end.y);
+				}
+			}
+			continue;
+		}
+		const Variant fv = p_foot.get(pid_v, Variant());
+		if (fv.get_type() != Variant::VECTOR4) {
+			continue;
+		}
+		const Rect2i box = building_footprint(pos, dir, (Vector4)fv);
+		fill_mask_box(mask_p, box, area);
+		if (!area.encloses(box)) {
+			const Vector2i end = box.get_end();
+			spill_vec.push_back(box.position.x);
+			spill_vec.push_back(box.position.y);
+			spill_vec.push_back(end.x);
+			spill_vec.push_back(end.y);
+		}
+	}
+
+	const int64_t sn = p_spill_in.size();
+	const int32_t *sp = p_spill_in.ptr();
+	for (int64_t i = 0; i + 3 < sn; i += 4) {
+		fill_mask_box(mask_p, Rect2i(sp[i], sp[i + 1], sp[i + 2] - sp[i], sp[i + 3] - sp[i + 1]), area);
+	}
+
+	PackedInt32Array spill;
+	spill.resize((int64_t)spill_vec.size());
+	if (!spill_vec.empty()) {
+		std::copy(spill_vec.begin(), spill_vec.end(), spill.ptrw());
+	}
+
+	Dictionary out;
+	out["mask"] = mask;
+	out["spill"] = spill;
+	return out;
+}
+
+Dictionary DecorNative::cull_step(const Dictionary &p_chunks, Dictionary p_shares, const Dictionary &p_sheet_size,
+		Dictionary p_bake_dirty, const Dictionary &p_composited, Dictionary p_cull_due,
+		Dictionary p_cull_buckets, const Dictionary &p_state, Object *p_behind_cull) const {
+	const Vector2 at = p_state.get("at", Vector2());
+	const Vector2 culled_at = p_state.get("culled_at", Vector2(INFINITY, INFINITY));
+	const double distance = (double)p_state.get("distance", 192.0);
+	const double culled_distance = (double)p_state.get("culled_distance", -1.0);
+	const bool cull_changed = (bool)p_state.get("cull_changed", true);
+	double cull_odo = (double)p_state.get("cull_odo", 0.0);
+	int64_t cull_next = (int64_t)p_state.get("cull_next", 0);
+	const int cull_behind = (int)(int64_t)p_state.get("cull_behind", -1);
+	const bool behind_active = (bool)p_state.get("behind_active", false);
+
+	CullCfg cfg;
+	cfg.distance = distance;
+	cfg.full_detail = (bool)p_state.get("full_detail", false);
+	cfg.cull_changed = cull_changed;
+	cfg.sheet_enabled = (bool)p_state.get("sheet_enabled", true);
+	cfg.sheet_compress = (bool)p_state.get("sheet_compress", false);
+	cfg.tight_cull = (bool)p_state.get("tight_cull", false);
+	cfg.behind_active = behind_active;
+	cfg.cull_odo = cull_odo;
+	cfg.sn_hidden = StringName("hidden");
+	cfg.sn_pending_hide = StringName("pending_hide");
+
+	Array vis_changed;
+	const bool check_comp = !p_composited.is_empty();
+	int64_t looked = 0;
+	const int behind_i = behind_active ? 1 : 0;
+
+	if (!cull_changed) {
+		const Array keys = p_chunks.keys();
+		const int64_t kn = keys.size();
+		looked = kn;
+		for (int64_t i = 0; i < kn; i++) {
+			const Vector2i c = keys[i];
+			Node3D *node = Object::cast_to<Node3D>(p_chunks[keys[i]]);
+			if (node == nullptr) {
+				continue;
+			}
+			const bool vis = cull_one_impl(c, node, at, true, p_shares, p_sheet_size, p_bake_dirty,
+					p_cull_due, p_cull_buckets, p_behind_cull, cfg);
+			if (check_comp && p_composited.has(c)) {
+				Array pair;
+				pair.resize(2);
+				pair[0] = c;
+				pair[1] = vis;
+				vis_changed.append(pair);
+			}
+		}
+		Dictionary out;
+		out["looked"] = looked;
+		out["culled_at"] = at;
+		out["culled_distance"] = distance;
+		out["cull_odo"] = cull_odo;
+		out["cull_next"] = cull_next;
+		out["cull_behind"] = cull_behind;
+		out["vis_changed"] = vis_changed;
+		return out;
+	}
+
+	const bool full = !culled_at.is_finite() || distance != culled_distance || behind_i != cull_behind;
+	if (culled_at.is_finite()) {
+		cull_odo += (double)at.distance_to(culled_at);
+		cfg.cull_odo = cull_odo;
+	}
+	const int64_t last = (int64_t)std::floor(cull_odo / CULL_STEP);
+
+	if (full) {
+		p_cull_due.clear();
+		p_cull_buckets.clear();
+		cull_next = last;
+		const Array keys = p_chunks.keys();
+		const int64_t kn = keys.size();
+		looked = kn;
+		for (int64_t i = 0; i < kn; i++) {
+			const Vector2i c = keys[i];
+			Node3D *node = Object::cast_to<Node3D>(p_chunks[keys[i]]);
+			if (node == nullptr) {
+				continue;
+			}
+			const bool vis = cull_one_impl(c, node, at, true, p_shares, p_sheet_size, p_bake_dirty,
+					p_cull_due, p_cull_buckets, p_behind_cull, cfg);
+			if (check_comp && p_composited.has(c)) {
+				Array pair;
+				pair.resize(2);
+				pair[0] = c;
+				pair[1] = vis;
+				vis_changed.append(pair);
+			}
+		}
+	} else {
+		std::vector<int64_t> due_buckets;
+		if (last - cull_next + 1 > p_cull_buckets.size()) {
+			const Array bkeys = p_cull_buckets.keys();
+			for (int64_t i = 0; i < bkeys.size(); i++) {
+				const int64_t b = (int64_t)bkeys[i];
+				if (b <= last) {
+					due_buckets.push_back(b);
+				}
+			}
+			std::sort(due_buckets.begin(), due_buckets.end());
+		} else {
+			for (int64_t b = cull_next; b <= last; b++) {
+				due_buckets.push_back(b);
+			}
+		}
+
+		for (int64_t b : due_buckets) {
+			const Variant lv = p_cull_buckets.get(b, Variant());
+			if (lv.get_type() != Variant::ARRAY) {
+				continue;
+			}
+			p_cull_buckets.erase(b);
+			const Array list = lv;
+			const int64_t ln = list.size();
+			Array keep;
+			for (int64_t i = 0; i < ln; i++) {
+				const Vector2i c = list[i];
+				const Variant due_v = p_cull_due.get(c, Variant());
+				if (due_v.get_type() == Variant::NIL) {
+					continue;
+				}
+				const double due = (double)due_v;
+				if ((int64_t)std::floor(due / CULL_STEP) != b) {
+					continue;
+				}
+				const Variant nv = p_chunks.get(c, Variant());
+				Node3D *node = (nv.get_type() == Variant::OBJECT) ? Object::cast_to<Node3D>(nv) : nullptr;
+				if (node == nullptr) {
+					p_cull_due.erase(c);
+					continue;
+				}
+				if (due <= cull_odo) {
+					looked += 1;
+					const bool vis = cull_one_impl(c, node, at, true, p_shares, p_sheet_size, p_bake_dirty,
+							p_cull_due, p_cull_buckets, p_behind_cull, cfg);
+					if (check_comp && p_composited.has(c)) {
+						Array pair;
+						pair.resize(2);
+						pair[0] = c;
+						pair[1] = vis;
+						vis_changed.append(pair);
+					}
+				} else {
+					keep.append(c);
+				}
+			}
+			if (!keep.is_empty()) {
+				const Variant cur_v = p_cull_buckets.get(b, Variant());
+				if (cur_v.get_type() == Variant::ARRAY) {
+					Array into = cur_v;
+					into.append_array(keep);
+				} else {
+					p_cull_buckets[b] = keep;
+				}
+			}
+		}
+		cull_next = last;
+	}
+
+	Dictionary out;
+	out["looked"] = looked;
+	out["culled_at"] = at;
+	out["culled_distance"] = distance;
+	out["cull_odo"] = cull_odo;
+	out["cull_next"] = cull_next;
+	out["cull_behind"] = behind_i;
+	out["vis_changed"] = vis_changed;
+	return out;
+}
+
+bool DecorNative::cull_one(const Vector2i &p_c, Object *p_node, const Vector2 &p_at, const Vector2 &p_culled_at,
+		Dictionary p_shares, const Dictionary &p_sheet_size, Dictionary p_bake_dirty,
+		Dictionary p_cull_due, Dictionary p_cull_buckets, double p_cull_odo,
+		Object *p_behind_cull, const Dictionary &p_cfg) const {
+	Node3D *node = Object::cast_to<Node3D>(p_node);
+	if (node == nullptr) {
+		return false;
+	}
+	CullCfg cfg;
+	cfg.distance = (double)p_cfg.get("distance", 192.0);
+	cfg.full_detail = (bool)p_cfg.get("full_detail", false);
+	cfg.cull_changed = (bool)p_cfg.get("cull_changed", true);
+	cfg.sheet_enabled = (bool)p_cfg.get("sheet_enabled", true);
+	cfg.sheet_compress = (bool)p_cfg.get("sheet_compress", false);
+	cfg.tight_cull = (bool)p_cfg.get("tight_cull", false);
+	cfg.behind_active = (bool)p_cfg.get("behind_active", false);
+	cfg.cull_odo = p_cull_odo;
+	cfg.sn_hidden = StringName("hidden");
+	cfg.sn_pending_hide = StringName("pending_hide");
+	return cull_one_impl(p_c, node, p_at, p_at == p_culled_at, p_shares, p_sheet_size, p_bake_dirty,
+			p_cull_due, p_cull_buckets, p_behind_cull, cfg);
+}
+
+void DecorNative::cull_grass(const Dictionary &p_grass, const Vector2 &p_at, double p_grass_range,
+		const Array &p_planes, Object *p_behind_cull, bool p_tight_cull, const Dictionary &p_gh,
+		double p_margin) const {
+	const Array keys = p_grass.keys();
+	const int64_t kn = keys.size();
+	if (kn <= 0) {
+		return;
+	}
+	std::vector<Plane> planes;
+	planes.reserve((size_t)p_planes.size());
+	for (int64_t i = 0; i < p_planes.size(); i++) {
+		if (p_planes[i].get_type() == Variant::PLANE) {
+			Plane pl = (Plane)p_planes[i];
+			if (p_margin != 0.0) {
+				pl = Plane(pl.normal, pl.d + (real_t)p_margin);
+			}
+			planes.push_back(pl);
+		}
+	}
+
+	const bool gh_on = (bool)p_gh.get("on", false);
+	const bool gh_blocks = (bool)p_gh.get("blocks", false);
+	const Vector2 gh_lift = p_gh.get("lift", Vector2());
+	const Vector2i gh_b0 = p_gh.get("b0", Vector2i());
+	const Vector2i gh_n = p_gh.get("n", Vector2i());
+	const PackedFloat32Array gh_range = p_gh.get("range", PackedFloat32Array());
+	const bool gh_fading = (bool)p_gh.get("fading", false);
+	const bool gh_p_on = (bool)p_gh.get("p_on", false);
+	const Vector2i gh_p_b0 = p_gh.get("p_b0", Vector2i());
+	const Vector2i gh_p_n = p_gh.get("p_n", Vector2i());
+	const PackedFloat32Array gh_p_range = p_gh.get("p_range", PackedFloat32Array());
+	const float *gr_p = gh_range.ptr();
+	const int64_t gr_sz = gh_range.size();
+	const float *pr_p = gh_p_range.ptr();
+	const int64_t pr_sz = gh_p_range.size();
+
+	const StringName sn_hidden("hidden");
+	const double inf_d = std::numeric_limits<double>::infinity();
+
+	for (int64_t i = 0; i < kn; i++) {
+		const Vector2i c = keys[i];
+		Node3D *node = Object::cast_to<Node3D>(p_grass[keys[i]]);
+		if (node == nullptr) {
+			continue;
+		}
+		if (chunk_distance_d(c, p_at) > p_grass_range + p_margin ||
+				(p_tight_cull && p_behind_cull != nullptr && (bool)p_behind_cull->call(sn_hidden, c))) {
+			node->set_visible(false);
+			continue;
+		}
+		if (planes.empty()) {
+			node->set_visible(true);
+			continue;
+		}
+
+		AABB area(Vector3((float)(c.x * CHUNK) - 2.0f, -2.0f, (float)(c.y * CHUNK) - 2.0f),
+				Vector3((float)CHUNK + 4.0f, 6.0f, (float)CHUNK + 4.0f));
+		if (gh_on) {
+			Vector2 r(0.0f, 0.0f);
+			if (!gh_blocks) {
+				r = gh_lift;
+			} else {
+				const int x0 = floor_div_i((int)std::floor((double)area.position.x), GH_BLOCK);
+				const int z0 = floor_div_i((int)std::floor((double)area.position.z), GH_BLOCK);
+				const int x1 = std::max(floor_div_i((int)std::floor((double)area.get_end().x - 0.001), GH_BLOCK), x0);
+				const int z1 = std::max(floor_div_i((int)std::floor((double)area.get_end().z - 0.001), GH_BLOCK), z0);
+				double lo = inf_d;
+				double hi = -inf_d;
+				for (int bz = z0; bz <= z1; bz++) {
+					for (int bx = x0; bx <= x1; bx++) {
+						const int lx = bx - gh_b0.x;
+						const int lz = bz - gh_b0.y;
+						if (lx < 0 || lz < 0 || lx >= gh_n.x || lz >= gh_n.y) {
+							lo = std::min(lo, 0.0);
+							hi = std::max(hi, 0.0);
+						} else {
+							const int64_t k = (int64_t)(lz * gh_n.x + lx) * 2;
+							if (k + 1 < gr_sz) {
+								lo = std::min(lo, (double)gr_p[k]);
+								hi = std::max(hi, (double)gr_p[k + 1]);
+							}
+						}
+						if (gh_fading) {
+							const int plx = bx - gh_p_b0.x;
+							const int plz = bz - gh_p_b0.y;
+							if (!gh_p_on || plx < 0 || plz < 0 || plx >= gh_p_n.x || plz >= gh_p_n.y) {
+								lo = std::min(lo, 0.0);
+								hi = std::max(hi, 0.0);
+							} else {
+								const int64_t kp = (int64_t)(plz * gh_p_n.x + plx) * 2;
+								if (kp + 1 < pr_sz) {
+									lo = std::min(lo, (double)pr_p[kp]);
+									hi = std::max(hi, (double)pr_p[kp + 1]);
+								}
+							}
+						}
+					}
+				}
+				r = Vector2(
+						(float)(std::floor(lo / GH_RANGE_STEP) * GH_RANGE_STEP),
+						(float)(std::ceil(hi / GH_RANGE_STEP) * GH_RANGE_STEP));
+			}
+			if (r.x != 0.0f || r.y != 0.0f) {
+				area.position.y += r.x;
+				area.size.y += r.y - r.x;
+			}
+		}
+
+		bool seen = true;
+		for (const Plane &p : planes) {
+			if (p.is_point_over(area.get_support(-p.normal))) {
+				seen = false;
+				break;
+			}
+		}
+		node->set_visible(seen);
+	}
+}
+
 void DecorNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("place", "list", "cx", "cy", "mask", "density"), &DecorNative::place);
 	ClassDB::bind_method(D_METHOD("fill_group", "tiles", "cfg", "uvs", "sizes", "shifts", "blocks"), &DecorNative::fill_group);
+	ClassDB::bind_method(D_METHOD("build_mask", "cx", "cy", "tiles", "floors", "recs", "foot", "silos", "spill_in", "rocket_vfx_enhanced"),
+			&DecorNative::build_mask);
+	ClassDB::bind_method(D_METHOD("cull_step", "chunks", "shares", "sheet_size", "bake_dirty", "composited",
+								 "cull_due", "cull_buckets", "state", "behind_cull"),
+			&DecorNative::cull_step);
+	ClassDB::bind_method(D_METHOD("cull_one", "c", "node", "at", "culled_at", "shares", "sheet_size", "bake_dirty",
+								 "cull_due", "cull_buckets", "cull_odo", "behind_cull", "cfg"),
+			&DecorNative::cull_one);
+	ClassDB::bind_method(D_METHOD("cull_grass", "grass", "at", "grass_range", "planes", "behind_cull", "tight_cull", "gh", "margin"),
+			&DecorNative::cull_grass, DEFVAL(0.0));
 	ClassDB::bind_method(D_METHOD("hash2", "x", "y"), &DecorNative::hash2);
 	ClassDB::bind_method(D_METHOD("hash3", "x", "y", "z"), &DecorNative::hash3);
 }

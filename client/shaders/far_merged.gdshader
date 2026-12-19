@@ -38,8 +38,10 @@ global uniform vec4 f3d_weather_wet;
 global uniform vec4 f3d_weather_puddle;
 
 void fragment() {
+#ifndef F3D_NO_DISCARD
 	// A far chunk's merge or unmerge cross-fading (zoom_lod.gd): the same 4x4 screen door and timed
-	// f3d_lod_fade values as factorio_material.gdshaderinc. Shadows stay whole.
+	// f3d_lod_fade values as factorio_material.gdshaderinc. Shadows stay whole. (Left out of the opaque
+	// variant, opaque_fade.gd: a shader that can discard has no early-Z; the fade swaps this one in.)
 	if (f3d_lod_fade != 1.0 && !IN_SHADOW_PASS) {
 		float lod_fade = f3d_lod_fade;
 		if (lod_fade >= 10.0) {
@@ -56,6 +58,7 @@ void fragment() {
 			discard;
 		}
 	}
+#endif
 	vec3 col = clamp(COLOR.rgb, 0.0, 1.0);
 	col *= col;
 	float packed = floor(clamp(COLOR.a, 0.0, 1.0) * 255.0 + 0.5);

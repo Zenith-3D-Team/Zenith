@@ -6,6 +6,7 @@
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 
 #include <chrono>
 #include <cmath>
@@ -104,6 +105,66 @@ inline double lattice_turn(i64 who, i64 run) {
 // item_cards.gd lattice_variant (belt_path.gdshaderinc belt_lattice_variant): which of `count` model variants.
 inline i64 lattice_variant(i64 who, i64 run, i64 count) {
 	return count < 2 ? 0 : (i64)((lattice_hash(who, run) >> 8) % (uint32_t)count);
+}
+
+static constexpr double BAND_HYST_OLD = 1.5;
+static constexpr double BAND_HYST = 4.0;
+// Item LOD band hysteresis in tiles (--item-lod-band-hyst=4.0|old|<tiles>; default 4.0, old = 1.5).
+// One value for the whole library, set from GDScript via set_band_hyst().
+inline double band_hyst = BAND_HYST;
+
+inline double band_hash_u32(i64 x) {
+	uint32_t h = (uint32_t)(((uint64_t)x ^ (uint64_t)(x >> 16)) & 0xFFFFFFFFull);
+	h = (uint32_t)((uint64_t)h * 0x45d9f3bu);
+	h = (h ^ (h >> 16)) & 0xFFFFFFFFu;
+	return (double)(h & 0xFFFFu) / 65536.0;
+}
+
+inline int band_for_dist(i64 id, double d, double d1, double d2, const Vector2 &jit, int cur_band) {
+	if (d2 <= 0.0) {
+		return 2;
+	}
+	if (!std::isfinite(d1)) {
+		return 0;
+	}
+	const double hyst = band_hyst;
+	double j = band_hash_u32(id) - 0.5;
+	double t2 = std::isfinite(d2) ? (d2 + j * (double)jit.y) : INFINITY;
+	if (d1 <= 0.0) {
+		if (cur_band < 1) {
+			return d < t2 ? 1 : 2;
+		}
+		if (cur_band == 1) {
+			return (std::isfinite(t2) && d >= t2 + hyst) ? 2 : 1;
+		}
+		return (std::isfinite(t2) && d < t2 - hyst) ? 1 : 2;
+	}
+	double t1 = d1 + j * (double)jit.x;
+	if (cur_band < 0) {
+		return d < t1 ? 0 : (d < t2 ? 1 : 2);
+	}
+	if (cur_band == 0) {
+		if (d < t1 + hyst) {
+			return 0;
+		}
+		return d < t2 ? 1 : 2;
+	}
+	if (cur_band == 1) {
+		if (d < t1 - hyst) {
+			return 0;
+		}
+		if (std::isfinite(t2) && d >= t2 + hyst) {
+			return 2;
+		}
+		return 1;
+	}
+	if (d < t1 - hyst) {
+		return 0;
+	}
+	if (std::isfinite(t2) && d < t2 - hyst) {
+		return 1;
+	}
+	return 2;
 }
 
 template <class P, class T>
@@ -207,11 +268,16 @@ struct Ordered {
 
 // belt_records.gd: the records' pages, the ones written since take_pages() handed to the main thread.
 struct Records {
-	// A page's rows, records and floats, and the pages the array starts with (set_small, before any alloc).
+	// A page's width, rows, records and floats, and the pages the array starts with (set_small / set_layout, before any alloc).
+	int row_w = ROW;
 	int rows = PAGE_ROWS;
 	int per_page = ROW * PAGE_ROWS / TEXELS;
 	int page_floats = ROW * PAGE_ROWS / TEXELS * FLOATS;
 	int start_pages = 1;
+	// (--belt-v2-gpu-layer-cap) the most pages (texture array layers) the device takes, 0 = no limit: past it a page
+	// gets more rows (twice as many each time) so the same slots fit in fewer layers; slot r stays at data[r * FLOATS]
+	int max_layers = 0;
+	int relayouts = 0;
 	std::vector<float> data;
 	int pages = 0;
 	std::vector<int> dirty;  // pages written since take_pages, in order
@@ -221,10 +287,15 @@ struct Records {
 	std::unordered_map<int, std::vector<int>> free;
 
 	void set_small(bool small);
+	void set_layout(int p_rows, int p_start_pages);
+	void set_layout(int p_row_w, int p_rows, int p_start_pages);
+	void set_max_layers(int n);
+	void clear();
 	int alloc(int n);
 	void release(int start, int size);
 	void copy(int from, int to, int n);
 	void grow(int records);
+	void ensure_top(int32_t min_top);
 	void mark(int page);
 	void mark_range(int start, int n);
 	void hide(int r);

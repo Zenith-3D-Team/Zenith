@@ -1,0 +1,75 @@
+{
+  "name": "Foundry Orbital",
+  "version": "0.2.0",
+  "author": "Zenith contributors",
+  "licence": "GPL-3.0",
+  "description": "Matched cargo launch pad and orbital transport. Includes door, elevator, clamp, ascent and exhaust animation settings.",
+  "icon": "rocket-silo",
+  "shading": "pbr",
+  "animations": {
+    "rocket-silo": {
+      "parts": {
+        "door_silo_e": {
+          "slide": [
+            2.75,
+            -0.14,
+            0
+          ]
+        },
+        "door_silo_w": {
+          "slide": [
+            -2.75,
+            -0.14,
+            0
+          ]
+        },
+        "fan_silo": {
+          "mode": "cycle",
+          "axis": [
+            1,
+            0,
+            0
+          ],
+          "period": 1.33,
+          "wave": "spin",
+          "angle": 6.28318530718
+        },
+        "lift_silo": {
+          "slide": [
+            0,
+            0.9,
+            0
+          ],
+          "period": 1.64
+        }
+      },
+      "launch": {
+        "door_time": 3.85,
+        "rise_time": 6.5,
+        "sink": 15.5,
+        "rise_depth": 10.5,
+        "blink_time": 3,
+        "engine_start": 5.5,
+        "ignite_after": 0.8,
+        "lift_after": 8,
+        "elevator_return_time": 3.5,
+        "clamp_engage_time": 1.1,
+        "clamp_release_time": 0.55,
+        "clamp_count": 3,
+        "clamp_angle": 0.35,
+        "clamp_radius": 0.94,
+        "clamp_height": -0.28,
+        "clamp_open_pitch": -1.48,
+        "clamp_closed_pitch": 0.42,
+        "clamp_open_scale": 1,
+        "clamp_closed_scale": 1,
+        "climb_scale": 0.143,
+        "climb_power": 2.42,
+        "shake_scale": 0.7,
+        "plume_scale": 1,
+        "smoke_intensity": 0.2,
+        "clearance": 2
+      }
+    }
+  }
+}

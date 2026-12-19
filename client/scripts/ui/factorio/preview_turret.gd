@@ -17,10 +17,22 @@ extends RefCounted
 ## turret's: folded, facing north (turrets.gd head_transform with no unit).
 
 const Turrets := preload("res://scripts/world/turrets.gd")
+const Anim := preload("res://scripts/world/anim.gd")
 const SpriteFx := preload("res://scripts/fx/sprite_fx.gd")
 const WeaponFx := preload("res://scripts/fx/weapon_fx.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 
 ## The preview's turret, to the turret layer.
 const UNIT := 1
@@ -127,6 +139,7 @@ var _tick := 0
 var _first := true
 ## Reports sent with shots, and shots in them (the tests).
 var shots_sent := 0
+var _clip_group: Anim.Group
 
 
 ## The head of a turret's model (its `turret_head` part), else null.
@@ -134,7 +147,7 @@ static func head_of(model: String) -> ModelLibrary.AnimPart:
 	if model == "":
 		return null
 	for part: ModelLibrary.AnimPart in ModelLibrary.parts_for(model):
-		if part.kind == "turret_head" and part.mesh != null:
+		if (part.kind == "turret_head" or part.bake.has("action_clip")) and part.mesh != null:
 			return part
 	return null
 
@@ -171,6 +184,12 @@ func build(world: Node, holder: Node3D, model: String, play: bool) -> void:
 		_pose_idle()
 		return
 	playing = true
+	if _part.bake.has("action_clip"):
+		_clip_group = Anim.Group.new()
+		_clip_group.part = _part
+		_clip_group.units.append(UNIT)
+		_clip_group.bases.append(Transform3D.IDENTITY)
+		_clip_group.customs.append(Color(0, 0, -1, 1))
 	_fx = Node3D.new()
 	_fx.name = "TurretFx"
 	speaker = Speaker.new()
@@ -238,6 +257,7 @@ func clear() -> void:
 	weapons = null
 	speaker = null
 	_flyers.clear()
+	_clip_group = null
 	if playing:
 		playing = false
 		_pose_idle()
@@ -258,19 +278,32 @@ func process(delta: float) -> void:
 	if not playing or turrets == null or _holder == null or not is_instance_valid(_holder) or not _holder.is_inside_tree():
 		return
 	delta = minf(delta, 0.1)
-	_clock += delta
 	speaker.on = sound_on
 	if not sound_on:
 		speaker.hush()
 	var base := _holder.global_transform
-	var sweep := SWEEP * sin(_clock * TAU / SWEEP_SECONDS)
-	_aim = base.origin + Basis(Vector3.UP, -sweep * TAU) * (_target - base.origin)
-	_report -= delta * 60.0
-	if _report <= 0.0:
-		_report += REPORT_TICKS
-		_send_report(base)
-	var xf := turrets.head_transform(UNIT, _part, base, delta)
-	_pose(xf)
+	var st = turrets.state_of(UNIT)
+	var step: Dictionary = _nat().turret_step_report(_clock, delta, _report, REPORT_TICKS,
+		SWEEP, SWEEP_SECONDS, base, _target, _first, st != null,
+		float(st.yaw) if st != null else 0.0, AIMED, float(_cfg.get("cooldown", 6)), _owed)
+	_clock = float(step["clock"])
+	_aim = step["aim"] as Vector3
+	_report = float(step["report"])
+	_first = bool(step["first"])
+	_owed = float(step["owed"])
+	if bool(step["send_idle"]):
+		turrets.handle_states({"t": "ts", "l": [[UNIT, int(step["yaw_ms"]), 0, 0]]})
+	elif bool(step["send_ts"]):
+		var shots := int(step["shots"])
+		if shots > 0:
+			shots_sent += shots
+		turrets.handle_states({"t": "ts", "l": [[UNIT, int(step["yaw_ms"]), shots, 1, int(step["aim_x256"]), int(step["aim_z256"])]]})
+	if _clip_group != null:
+		_clip_group.bases[0] = base
+		turrets.step_group(_clip_group, delta)
+		_pose(base.affine_inverse() * _clip_group.drawn[0], _clip_group.clip_colors[0])
+	else:
+		_pose(turrets.head_transform(UNIT, _part, base, delta))
 	turrets._process(delta)
 	_shots_fired()
 	_fly(delta)
@@ -278,31 +311,9 @@ func process(delta: float) -> void:
 	sprites._process(delta)
 
 
-## The bridge's `ts` for the turret: first where its idle head points (north of its base), then the
-## line to the target, the shots due since, the target.
-func _send_report(base: Transform3D) -> void:
-	var st = turrets.state_of(UNIT)
-	if _first or st == null:
-		_first = false
-		var idle := fposmod(-base.basis.get_euler().y / TAU, 1.0)
-		turrets.handle_states({"t": "ts", "l": [[UNIT, roundi(idle * 1000.0), 0, 0]]})
-		return
-	var goal := _orientation(_aim - base.origin)
-	var shots := 0
-	if absf(wrapf(goal - st.yaw, -0.5, 0.5)) < AIMED:
-		_owed += REPORT_TICKS / maxf(float(_cfg.get("cooldown", 6)), 1.0)
-		shots = int(_owed)
-		_owed -= shots
-	else:
-		_owed = minf(_owed, 1.0)
-	if shots > 0:
-		shots_sent += shots
-	turrets.handle_states({"t": "ts", "l": [[UNIT, roundi(goal * 1000.0), shots, 1, roundi(_aim.x * 256.0), roundi(_aim.z * 256.0)]]})
-
-
 ## Factorio's orientation (turns clockwise from north) of a direction in the world.
 static func _orientation(d: Vector3) -> float:
-	return fposmod(atan2(d.x, -d.z) / TAU, 1.0)
+	return float(_nat().turret_orientation(d))
 
 
 ## For each shot the layer drew: the bridge's firing cue, and a rocket's or shell's flight.
@@ -325,31 +336,16 @@ func _shots_fired() -> void:
 
 ## The flights a tick at a time, sent as the bridge's `pj` (positions, and those that ended).
 func _fly(_delta: float) -> void:
-	var now := int(_clock * 60.0)
-	if _flyers.is_empty():
-		_tick = now
-		return
-	var ended: Array = []
-	while _tick < now:
-		_tick += 1
-		for f: Array in _flyers.duplicate():
-			f[4] = float(f[4]) + float(f[5])
-			var at: Vector2 = f[2]
-			var to: Vector2 = f[3]
-			if at.distance_to(to) <= float(f[4]):
-				ended.append_array([f[0], roundi(to.x * 256.0), roundi(to.y * 256.0)])
-				_flyers.erase(f)
-			else:
-				f[2] = at.move_toward(to, float(f[4]))
-	var p: Array = []
-	for f: Array in _flyers:
-		var at: Vector2 = f[2]
-		p.append_array([f[0], f[1], roundi(at.x * 256.0), roundi(at.y * 256.0)])
-	weapons.handle({"t": "pj", "k": _tick, "p": p, "e": ended})
+	var had_flyers := not _flyers.is_empty()
+	var res: Dictionary = _nat().turret_step_flyers(_flyers, _tick, _clock)
+	_tick = int(res["tick"])
+	_flyers = res["flyers"] as Array
+	if had_flyers:
+		weapons.handle({"t": "pj", "k": _tick, "p": res["p"] as Array, "e": res["ended"] as Array})
 
 
 ## The head (and any copy drawing it, preview_anim.gd's for a glowing one) at `xf` in the model.
-func _pose(xf: Transform3D) -> void:
+func _pose(xf: Transform3D, color := Color(0, 0, -1, 1)) -> void:
 	if _holder == null or not is_instance_valid(_holder):
 		return
 	for c in _holder.get_children():
@@ -357,11 +353,16 @@ func _pose(xf: Transform3D) -> void:
 		var mmi := c as MultiMeshInstance3D
 		if (mi != null and mi.mesh == _part.mesh) or (mmi != null and mmi.multimesh != null and mmi.multimesh.mesh == _part.mesh):
 			(c as Node3D).transform = xf
+			if mmi != null and _part.bake.has("action_clip"):
+				mmi.multimesh.set_instance_custom_data(0, color)
 
 
 ## An idle turret's head: folded, facing north, as the world draws a turret with no state.
 func _pose_idle() -> void:
 	if _part == null:
+		return
+	if _part.bake.has("action_clip"):
+		_pose(Transform3D.IDENTITY)
 		return
 	var layer := Turrets.new()
 	_pose(layer.head_transform(0, _part, Transform3D.IDENTITY, 0.0))

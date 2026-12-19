@@ -10,6 +10,7 @@ local tracker = require("scripts.tracker")
 local takeover = require("scripts.takeover")
 local as_player = require("scripts.as_player")
 local perf = require("scripts.perf")
+local rate = require("scripts.rate")
 
 local M = {}
 
@@ -588,6 +589,10 @@ function M.reset()
   end
 end
 
+-- Module-local weak entity cache for O(1) unit lookups across repeated hovers/commands.
+-- Never touches `storage`, so multiplayer peers remain bit-for-bit deterministic.
+local target_by_unit = setmetatable({}, { __mode = "v" })
+
 -- Finds the entity the client clicked: by unit number when it has one, otherwise by
 -- prototype and exact position (the same identity the client uses).
 function M.find_target(surface, cmd)
@@ -598,16 +603,45 @@ function M.find_target(surface, cmd)
   local x, y = fx / 256, fy / 256
   local unit = tonumber(cmd.u) or 0
   local name = registry.entity_name(tonumber(cmd.p) or 0)
-  -- With a unit number the match is exact, so search wider: a train or car may have moved on
-  -- from where the client saw it.
-  local r = unit > 0 and 3 or 0.05
-  local found = surface.find_entities_filtered({ area = { { x - r, y - r }, { x + r, y + r } } })
-  for _, e in pairs(found) do
-    if unit > 0 then
+  if unit > 0 then
+    local cached = target_by_unit[unit]
+    if cached and cached.valid and cached.surface == surface and cached.unit_number == unit then
+      return cached
+    end
+    local tight = { area = { { x - 0.25, y - 0.25 }, { x + 0.25, y + 0.25 } } }
+    if name then
+      tight.name = name
+    end
+    local near = surface.find_entities_filtered(tight)
+    for _, e in pairs(near) do
       if e.unit_number == unit then
+        target_by_unit[unit] = e
         return e
       end
-    elseif e.name == name and world.fixed(e.position.x) == fx and world.fixed(e.position.y) == fy then
+    end
+    -- With a unit number the match is exact, so fall back wider: a train or car may have moved on
+    -- from where the client saw it.
+    local found = surface.find_entities_filtered({ area = { { x - 3, y - 3 }, { x + 3, y + 3 } } })
+    for _, e in pairs(found) do
+      if e.unit_number == unit then
+        target_by_unit[unit] = e
+        return e
+      end
+    end
+    if name then
+      local wide = surface.find_entities_filtered({ area = { { x - 12, y - 12 }, { x + 12, y + 12 } }, name = name })
+      for _, e in pairs(wide) do
+        if e.unit_number == unit then
+          target_by_unit[unit] = e
+          return e
+        end
+      end
+    end
+    return nil
+  end
+  local found = surface.find_entities_filtered({ area = { { x - 0.05, y - 0.05 }, { x + 0.05, y + 0.05 } } })
+  for _, e in pairs(found) do
+    if e.name == name and world.fixed(e.position.x) == fx and world.fixed(e.position.y) == fy then
       return e
     end
   end
@@ -1043,6 +1077,9 @@ local function finish_mining_now(c, e, force)
     mark_gi_dirty()
   end
   if removal and not e.valid then
+    if removal.u and storage.f3d and storage.f3d.turret_colors then
+      storage.f3d.turret_colors[removal.u] = nil
+    end
     transport.send_reliable_priority(removal, math.floor(removal.x / 8192), math.floor(removal.y / 8192))
   end
   return true
@@ -1234,7 +1271,7 @@ end
 M.state_extras = {}
 
 -- In a vehicle the position is the vehicle's, which the camera follows.
-local function send_state(c, s)
+local function send_state(c, s, urgent)
   local v = M.vehicle(c)
   local p = (v or c).position
   local msg = {
@@ -1275,6 +1312,10 @@ local function send_state(c, s)
   if v then
     msg.v = v.unit_number or 0
     msg.vs = math.floor(v.speed * 1000 + 0.5)
+    local oko, ori = pcall(function() return v.orientation end)
+    if oko and type(ori) == "number" then
+      msg.vo = math.floor((ori % 1) * 1000 + 0.5) % 1000
+    end
   end
   local hub = M.hub(c)
   if hub then
@@ -1290,7 +1331,7 @@ local function send_state(c, s)
   for _, add in ipairs(M.state_extras) do
     add(c, s, msg)
   end
-  transport.send_now(msg)
+  transport.send_now(msg, urgent)
 end
 
 -- An inventory's contents as [[name, count], ...] in the order they first appear, qualities summed.
@@ -1843,10 +1884,13 @@ function M.tick()
   local me_tick = game.tick
   if s.mp_slot and perf.on("mp_phase") then
     me_tick = me_tick + s.mp_slot + 1
+  elseif perf.on("call_pace") and perf.on("dg_stride") and rate.level() >= 2 then
+    me_tick = me_tick + 1
   end
-  if me_tick % STATE_INTERVAL == 0 or (s.me_now and perf.on("prio_queue")) then
+  local urgent = s.me_now and perf.on("prio_queue")
+  if me_tick % STATE_INTERVAL == 0 or urgent then
     s.me_now = nil
-    send_state(c, s)
+    send_state(c, s, urgent)
   end
   if game.tick % INVENTORY_INTERVAL == 0 then
     send_inventory(c, s)

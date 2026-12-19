@@ -449,7 +449,8 @@ func _compare_draw(old: Node3D, new: Node3D, where: String) -> void:
 				or ao.mode != an.mode:
 			_show("%s: arm %d drawn (%.5f, %.5f, %d, mode %d) off, (%.5f, %.5f, %d, mode %d) on" % [where, unit, ao.angle, ao.reach,
 				ao.item_id, ao.mode, an.angle, an.reach, an.item_id, an.mode])
-		elif ao.slot >= 0 and an.slot >= 0 and old._pn_loop and old._pn.draw_state(ao.slot) != new._pn.draw_state(an.slot):
+		elif ao.slot >= 0 and an.slot >= 0 and old._pn_loop \
+				and var_to_str(old._pn.draw_state(ao.slot)) != var_to_str(new._pn.draw_state(an.slot)):  # (as text: NAN != NAN in Godot 4.8's packed arrays)
 			_show("%s: arm %d draw state %s off, %s on" % [where, unit, old._pn.draw_state(ao.slot), new._pn.draw_state(an.slot)])
 	var pairs: Array = []
 	for i in old._parts.size():

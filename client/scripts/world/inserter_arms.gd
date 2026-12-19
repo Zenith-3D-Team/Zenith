@@ -67,7 +67,8 @@ const Visuals := preload("res://scripts/world/visuals.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
 const Swing := preload("res://scripts/world/inserter_swing.gd")
 const GameClock := preload("res://scripts/world/game_clock.gd")
-const BeltSimConst := preload("res://scripts/world/belt_sim.gd")
+const HAND_TAKEN := 0  # belt_sim.gd HAND_TAKEN
+const HAND_PUT := 3  # belt_sim.gd HAND_PUT
 ## (rest arms) Plain vertex-coloured boxes on the hills: the loose items' shader (no record: belt_base -1).
 const RestShader := preload("res://shaders/item.gdshader")
 const SpriteStandins := preload("res://scripts/world/sprite_standins.gd")
@@ -97,6 +98,7 @@ const FOLLOW_RATE := 30.0
 const STEEL := Color(0.52, 0.52, 0.5)
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
 const ModelRig := preload("res://scripts/world/model_rig.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
@@ -163,12 +165,15 @@ static var handoff := true
 ## than the belt items drawn (GRIP_ABOVE_BELT). Off, as before: the item's base at the grip (a rig) or ITEM_DROP
 ## below the wrist, the pincers closed till they met, so a rig's closed pincers hid the item (owner, K8).
 static var held_grip := true
-## Up to this many items drawn stacked in one inserter hand (matching belt stacks).
-const MAX_HELD_STACK := 4
+## Up to this many items drawn stacked in one inserter hand (a bulk inserter hand of 12; 4 before inserter-pick-one-2).
+const MAX_HELD_STACK := 12
 ## --inserter-hand-stack=on (the default) | off: when an inserter holds more than one item, stack them vertically
 ## in its hand like a belt pile; off draws a single item as before.
 static var hand_stack := true
+## --inserter-items-dress-async=on (the default) | off: budget held-item ItemCards dressing (`defer_dress_budget_usec = 1500`) across frames via ItemCards._process(), preventing 400-500ms main-thread stalls when approaching new item kinds; off restores synchronous unbounded dressing in `_pack_held_native`.
+static var dress_async := Switches.on("--inserter-items-dress-async")
 ## --inserter-rest-arms=on (the default) | off | box: an inserter the bridge sends no hand for draws its
+static var bp_inserter_arms := Switches.on("--bp-inserter-arms")
 ## arm at rest, the hand empty at its pickup (Factorio's idle hand waits there). The bridge sends hands only
 ## within its detail radius of the focus (`f3d-detail-radius`, 24 tiles by default), so past that every
 ## resting 3D inserter draws its active pack's 3D arm model in its static pickup pose via batched per-chunk
@@ -178,6 +183,9 @@ static var hand_stack := true
 ## --inserter-rest-arms=box forces the cheap 3-BoxMesh stick fallback for all 3D resting arms; off draws none.
 static var rest_arms := not (Switches.has("--inserter-rest-arms=off"))
 static var rest_box_fallback := Switches.has("--inserter-rest-arms=box")
+## --inserter-rest-pose=default: an inserter leaving the bridge's live detail radius snaps back to its
+## default pickup pose instead of keeping the last pose it had while live (Q14).
+static var keep_last_pose := Switches.value("--inserter-rest-pose") != "default"
 ## (rel-031-restarms) --rest-arm-shadows=live (the default) | tier: a resting 3D arm casts its shadow wherever a live
 ## arm would (a live arm's MultiMeshes always cast): in every chunk whose shadows can reach the ground in view
 ## (shadow tiers NEAR and FAR) at every Level of detail. `tier`: as before, a resting arm in a FAR chunk casts only on
@@ -197,6 +205,25 @@ static var rest_basic_live := not Switches.has("--rest-arm-basic=stick")
 ## same way) and shows if any of its chunks shows; bounds worked out by Godot from its instances. off (or 1): one per
 ## chunk as before.
 static var rest_region := _rest_region_size()
+## (perf/lt-arm-lod) --arm-lod=on|old (on): Settings > Graphics > Geometry detail (Settings.geometry_detail()) lightens the
+## resting 3D arms on Balanced and Light; Full draws them exactly as before, and so does every level with `old`.
+## Balanced and Light: a resting arm casts its shadow only in a NEAR shadow-tier chunk (the ring round the character); each
+## region's (or chunk's) arm meshes drawn at the ModelLods level its nearest ground's size on screen allows (the view's Level
+## of detail pixels as the chunk models', ARM_LOD_ERR times that: Light coarser), picked again a slice of regions a frame
+## after the LOD point moves ARM_LOD_MOVE tiles or the view's scale changes. Light: in a chunk where a tile is under
+## ARM_STICK_PX pixels every 3D resting arm (a rig's, Wube's pieces, the placeholder) rests as the 3-box stick
+## (REST_UPPER/REST_FORE/REST_HAND, no shadow), never hidden; pictures (the Factorio pack) stay. Live arms are always whole.
+static var arm_lod := not Switches.has("--arm-lod=old")
+## (tests) The Geometry detail used (0 Full, 1 Balanced, 2 Light) instead of reading the setting; -1: the setting.
+static var detail_override := -1
+const ARM_LOD_ERR := [0.0, 1.0, 2.0]  # per Geometry detail: times the view's allowed error (0: no levels)
+const ARM_STICK_PX := 5.0  # (Light) a chunk's arms rest as the stick under this many pixels a tile (counted lines)
+const ARM_STICK_BACK := 1.3  # ... and come back as models over this times it
+const ARM_LOD_KEYS := 24  # regions/chunks looked at a frame in a re-pick round
+const ARM_LOD_MOVE := 2.0  # tiles the LOD point moves before a new round
+const ARM_LOD_SCALE := 0.05  # share the view's error a tile changes by before a new round
+const ARM_LOD_READ := 0.5  # seconds between reads of the setting
+const ARM_LOD_HEIGHT := 12.0  # (chunk_view.gd LOD_HEIGHT) the height distances are measured to
 ## --rest-arms-chunked=off: fall back to rebuilding the single global resting-arms MultiMesh.
 static var rest_arms_chunked := true
 ## --inserter-sprite-arms=on (the default) | off: see the top (an inserter drawn by the Factorio pack).
@@ -207,13 +234,7 @@ static var sprite_arms := true
 ## is a flag, not a search of the queue; a new arm's belt at its pickup (_belt_at) is looked for only among what
 ## stands within a tile. Old: as before. What is drawn is the same either way.
 static var quick_apply := true
-## --inserter-fast-upload=on (the default) | off: bulk upload transforms and colors via
-## RenderingServer.multimesh_set_buffer instead of per-instance set_instance_transform / color.
-static var fast_upload := Switches.on("--inserter-fast-upload")
-## --native-inserters=on (the default) | off: the arms' geometry (every arm's pieces, their transforms written
-## straight into the MultiMesh buffers) worked out by InserterArmsNative (native/belt_sim/src/inserter_arms_native.cpp)
-## when the native library has it; off, or without it: the GDScript below, the same arms.
-static var native_inserters := Switches.on("--native-inserters")
+## --native-inserters and --native-inserter-swing are always enabled (C++ geometry and swing math).
 ## --rest-arms-index=on (the default) | off: each chunk's inserters and belts kept in an index (RestIndex, made by
 ## one walk of the chunk, dropped when its entities change), so a resting arms' rebuild walks only its inserters
 ## and a new arm's belt at its pickup (_belt_at) looks only at the cells round it; the resting arms' 3D and picture
@@ -227,17 +248,9 @@ static var rest_index := not Switches.has("--rest-arms-index=off")
 ## model (live arms left out there): no GDScript loop over its inserters. Off: the index walked and the rows put
 ## in batches in GDScript, a native call a model, as before. The same buffers either way.
 static var rest_job := not Switches.has("--rest-arms-job=off")
-## --native-inserter-swing=on (the default) | off: the plans between two samples (_plan_pair) made by InserterSwingNative
-## (native/belt_sim/src/inserter_swing_core.h, a line-for-line twin of inserter_swing.gd) when the native library has it.
-## Off, or without it: Swing.plan as before. (Only the GDScript pose below uses it: see --native-inserter-pose.)
-static var native_swing := not Switches.has("--native-inserter-swing=off")
-## --native-inserter-pose=on (the default) | off: the live arms' samples, events, plans and pose kept and worked out by
-## InserterPoseNative (native/belt_sim/src/inserter_pose_native.cpp: Arm's samples and events, _add_sample, _backdate,
-## _preplan_some, _plan_pair, _pose_at and _item_from_events), one call a frame for every arm (pose_all), the loop
-## below reading each arm's pose from its arrays. Belt clock only, with the pose from the samples (the default, and
-## --inserter-events=off/items): --inserter-events=on and --inserter-arms-clock=wall keep the GDScript. Off, or without
-## the native class: the GDScript as before, the same poses.
-static var native_pose := not Switches.has("--native-inserter-pose=off")
+## --native-inserter-pose is always enabled (InserterPoseNative); native_pose stays true for callers/tests.
+## --inserter-events=on and --inserter-arms-clock=wall keep their existing paths.
+static var native_pose := true
 ## --native-inserter-loop=on (the default) | off: with the native pose, the rest of the per-arm loop in InserterPoseNative
 ## too (frame_check, frame_draw): which arms' records are there, the pincers' easing, the L4 moving state, the held
 ## item's grabs, every arm's geometry by batch (InserterArmsNative's, the same functions) and the live set's changes,
@@ -245,6 +258,9 @@ static var native_pose := not Switches.has("--native-inserter-pose=off")
 ## item, holding arms, moving told to the animator, arms that came or left). Not with --inserter-arms-trace, the tests'
 ## keep_sprite_xf, or an arm without a native slot (that frame runs the loop below). Off: the loop below every frame.
 static var native_loop := not Switches.has("--native-inserter-loop=off")
+## --inserter-loop-lean=on (the default) | off: the native loop's frame does not copy the pose's flags, angles, reaches,
+## items and counts out of InserterPoseNative (only the GDScript loop below reads them). Off: copied every frame as before.
+static var loop_lean := not Switches.has("--inserter-loop-lean=off")
 const REST_SHADOW_CHUNKS := 32
 const REST_REGION_DEFAULT := 2
 const REST_USEC := 300
@@ -328,10 +344,6 @@ class Arm:
 	var angles := PackedFloat32Array()
 	var reaches := PackedFloat32Array()
 	var items := PackedInt32Array()
-	# Per sample: the angle of the nearest sample at or before it holding something clear of the
-	# ends, and of any sample clear of the ends (NAN none): the sweep's side for a plan from it.
-	var side_out := PackedFloat32Array()
-	var side_any := PackedFloat32Array()
 	var pick: Array = []
 	var drop: Array = []
 	var ends_tried := false
@@ -340,10 +352,6 @@ class Arm:
 	var v := 0.035
 	var side := NAN
 	var last_item := 0
-	var plan_ka := -1.0
-	var plan: Array = []
-	var plan_still_until := -1.0  # the plan's end when it stands still (most arms, most of the time)
-	var plans := {}  # plans made ahead (preplan), by their first sample's tick
 	var bound := false  # its record (base, prototype) known
 	# (quick_apply) What _bind last read: the record, its direction, prototype and pack, and the models' versions.
 	var bound_rec: Object = null
@@ -445,33 +453,13 @@ class Arm:
 			eplan_i -= 1
 		return true
 
-	func add_sample(k: float, a: float, r: float, item: int, clear_of_ends: bool) -> void:
-		last_heard = maxf(last_heard, k)
-		var n := ticks.size()
-		if n > 0 and k <= ticks[n - 1]:
-			return
-		ticks.append(k)
-		angles.append(a)
-		reaches.append(r)
-		items.append(item)
-		side_out.append(a if clear_of_ends and item != 0 else (side_out[n - 1] if n > 0 else NAN))
-		side_any.append(a if clear_of_ends else (side_any[n - 1] if n > 0 else NAN))
-		if item != 0:
-			last_item = item
-		while ticks.size() > 1 and ticks[0] < k - RING_TICKS:
-			plans.erase(ticks[0])
-			ticks.remove_at(0)
-			angles.remove_at(0)
-			reaches.remove_at(0)
-			items.remove_at(0)
-			side_out.remove_at(0)
-			side_any.remove_at(0)
-
 
 var protos: ProtoDB:
 	set(value):
 		protos = value
 		_cards.protos = value
+		_held_packs_ver = -1
+		_held_cards_epoch = -1
 ## The world mirror, for each inserter's position and prototype.
 var world: Node3D
 ## The belt item layer (belt_items.gd), whose drawn tick the arms follow (belt clock); null without.
@@ -510,24 +498,17 @@ var steered := 0  # (handoff, probes) hands steered onto a belt item, frames x a
 ## (--inserter-arms-trace with --inserter-handoff) Each meeting as it comes: {"meet": [inserter, tick, uid,
 ## x, z, why]} (tools/inserter_check.py).
 var trace_meets := true
-var _upload_bufs := {}  # RID -> PackedFloat32Array
-var _scratch_lists := []
-var _scratch_colors: Array[Color] = []
 var _scratch_held := {}
 var _scratch_held_yaws := {}
-var _scratch_model_lists := {}
-var _scratch_rig_lists := {}
-var _scratch_sprite_lists := {}
 var _scratch_live := {}
 const NativeLibrary := preload("res://scripts/native_library.gd")
-## (--native-inserters) The native geometry, null when off or missing; tried once, on the first frame.
-var _native: RefCounted = null
-var _native_tried := false
+static var _static_native: RefCounted = null
+var _native: RefCounted = null  # InserterArmsNative
 var _pn: RefCounted = null  # (--native-inserter-pose) InserterPoseNative
 var _pn_tried := false
 var _pn_loop := false  # (--native-inserter-loop) _pn has frame_check and frame_draw
 var _pn_counts := false  # (_pn has counts() and 5-element pose_one / 12-element hold)
-var _sw: RefCounted = null  # (--native-inserter-swing) InserterSwingNative
+var _sw: RefCounted = null  # InserterSwingNative
 ## (--native-inserter-loop) Arms by native slot, how many arms have one, the arms with meets (handoff steering), the
 ## batch keys ([batch mode, key, prototype, cards, rig] each, by index; "mode:key" -> index), the chunks arms stand in,
 ## sprite arms whose card lift isn't known yet, whether the last frame ran natively, the models' versions it saw, and
@@ -537,6 +518,17 @@ var _slot_count := 0
 var _meet_arms := {}
 var _loop_keys: Array = []
 var _loop_key_index := {}
+var _loop_keys_cache: Array = []
+var _loop_cache_gh := NAN
+var _loop_cache_pack_ver := -1
+var _loop_cache_model_ver := -1
+var _loop_cache_held_grip := true
+var _loop_caps_dirty := false
+var _frame_draw_p := PackedFloat64Array()
+var _held_cards_epoch := -1
+var _held_packs_ver := -1
+var _held_use_models := true
+var _held_loading_keys := {}
 var _loop_chunks := {}  # chunk -> how many bound arms stand in it (_loop_chunk_set)
 var _lift_wait := {}
 var _loop_was := false
@@ -544,7 +536,6 @@ var _loop_pack_ver := -1
 var _loop_model_ver := -1
 var _loop_moving := -1
 var loop_frames := 0  # (tests) frames the native loop ran
-var _sw_tried := false
 ## (tests) Keep each sprite arm's transforms in Arm.sprite_xf with the native path too.
 var keep_sprite_xf := false
 ## One mode's arms of one key (model name or prototype) this frame, for the native batch: its inputs and the
@@ -583,30 +574,30 @@ static func read_flags(args: PackedStringArray) -> void:
 			var v := a.substr(21)
 			rest_arms = v != "off"
 			rest_box_fallback = v == "box"
+		elif a.begins_with("--inserter-rest-pose="):
+			keep_last_pose = a.substr(21) != "default"
 		elif a.begins_with("--rest-arm-shadows="):
 			rest_shadows_live = a.substr(19) != "tier"
 		elif a.begins_with("--rest-arm-basic="):
 			rest_basic_live = a.substr(17) != "stick"
+		elif a.begins_with("--arm-lod="):
+			arm_lod = a.substr(10) != "old"
 		elif a.begins_with("--rest-arms-chunked="):
 			rest_arms_chunked = a.substr(20) != "off"
 		elif a.begins_with("--inserter-sprite-arms="):
 			sprite_arms = a.substr(23) != "off"
 		elif a.begins_with("--ih-apply="):
 			quick_apply = a.substr(11) != "old"
-		elif a.begins_with("--inserter-fast-upload="):
-			fast_upload = a.substr(23) != "off"
-		elif a.begins_with("--native-inserters="):
-			native_inserters = a.substr(19) != "off"
 		elif a.begins_with("--rest-arms-index="):
 			rest_index = a.substr(18) != "off"
 		elif a.begins_with("--rest-arms-job="):
 			rest_job = a.substr(16) != "off"
-		elif a.begins_with("--native-inserter-swing="):
-			native_swing = a.substr(24) != "off"
-		elif a.begins_with("--native-inserter-pose="):
-			native_pose = a.substr(23) != "off"
 		elif a.begins_with("--native-inserter-loop="):
 			native_loop = a.substr(23) != "off"
+		elif a.begins_with("--inserter-loop-lean="):
+			loop_lean = a.substr(21) != "off"
+		elif a.begins_with("--inserter-items-dress-async="):
+			dress_async = a.substr(29) != "off"
 	if handoff and not events:
 		# (The hand-off needs the events: the pose stays the samples', the held item follows the events.)
 		events = true
@@ -642,10 +633,9 @@ func _ready() -> void:
 		if a.begins_with("--inserter-arms-trace="):
 			_trace = FileAccess.open(a.substr(22), FileAccess.WRITE)
 	_cards.name = "HeldItems"
+	_cards.defer_dress_budget_usec = 1500 if dress_async else 0
 	add_child(_cards)
-	_scratch_lists.clear()
 	for p in Part.size():
-		_scratch_lists.append([])
 		var mesh: Mesh
 		if p == Part.TURNTABLE or p == Part.SHOULDER:
 			var cyl := CylinderMesh.new()
@@ -677,12 +667,23 @@ func reset() -> void:
 	_unbound.clear()
 	if _pn != null:
 		_pn.clear()
+		if _pn.has_method("clear_held_keys"):
+			_pn.clear_held_keys()
+			_pn.clear_held_variants()
 	_slot_arms.clear()
 	_slot_count = 0
 	_meet_arms.clear()
 	_lift_wait.clear()
 	_loop_keys.clear()
 	_loop_key_index.clear()
+	_loop_keys_cache.clear()
+	_loop_cache_gh = NAN
+	_loop_cache_pack_ver = -1
+	_loop_cache_model_ver = -1
+	_loop_caps_dirty = false
+	_held_cards_epoch = -1
+	_held_packs_ver = -1
+	_held_loading_keys.clear()
 	_loop_chunks.clear()
 	_loop_was = false
 	_loop_moving = -1
@@ -697,20 +698,15 @@ func reset() -> void:
 	_newest_event = -1.0
 	_swept = -1.0
 	_events_heard = false
-	_upload_bufs.clear()
-	for a in _scratch_lists:
-		(a as Array).clear()
-	_scratch_colors.clear()
 	_scratch_held.clear()
 	_scratch_held_yaws.clear()
-	_scratch_model_lists.clear()
-	_scratch_rig_lists.clear()
-	_scratch_sprite_lists.clear()
 	_scratch_live.clear()
 	_rest.clear()
 	_rest_sprites.clear()
 	_rest_now.clear()
 	_rest_live.clear()
+	_last_pose.clear()
+	_last_pose_chunks.clear()
 	_rest_upload.clear()
 	_rest_chunk_counts.clear()
 	_rest_total_instances = 0
@@ -752,7 +748,7 @@ func count() -> int:
 func _pose_native(from_events := false) -> RefCounted:
 	if not _pn_tried:
 		_pn_tried = true
-		if native_pose and belt_clock and (events_items or not (events or from_events)) and NativeLibrary.ensure() \
+		if belt_clock and (events_items or not (events or from_events)) and NativeLibrary.ensure() \
 				and ClassDB.class_exists("InserterPoseNative"):
 			_pn = ClassDB.instantiate("InserterPoseNative")
 			_pn_loop = _pn.has_method("frame_draw")  # (a library built before --native-inserter-loop: the loop below)
@@ -760,12 +756,22 @@ func _pose_native(from_events := false) -> RefCounted:
 	return _pn
 
 
-## (--native-inserter-swing) InserterSwingNative when it makes the plans, else null.
+static func _get_native() -> RefCounted:
+	if _static_native == null and NativeLibrary.ensure() and ClassDB.class_exists("InserterArmsNative"):
+		_static_native = ClassDB.instantiate("InserterArmsNative")
+	return _static_native
+
+
+func _ensure_native() -> RefCounted:
+	if _native == null:
+		_native = _get_native()
+	return _native
+
+
+## InserterSwingNative when it makes the plans.
 func _swing_native() -> RefCounted:
-	if not _sw_tried:
-		_sw_tried = true
-		if native_swing and NativeLibrary.ensure() and ClassDB.class_exists("InserterSwingNative"):
-			_sw = ClassDB.instantiate("InserterSwingNative")
+	if _sw == null:
+		_sw = Swing._swing()
 	return _sw
 
 
@@ -1010,6 +1016,44 @@ func _drop_arm(unit: int) -> void:
 	var arm: Arm = _arms.get(unit)
 	if arm == null:
 		return
+	if keep_last_pose and arm.bound:
+		var angle := arm.angle
+		var reach := arm.reach
+		var close := arm.close
+		var holding := 1.0 if arm.item_id > 0 else 0.0
+		if _loop_was and arm.slot >= 0 and _pn != null and _pn_loop:
+			var ds: PackedFloat64Array = _pn.draw_state(arm.slot)
+			if ds.size() >= 4:
+				angle = ds[0]
+				reach = ds[1]
+				holding = 1.0 if ds[2] > 0.5 else 0.0
+				close = ds[3]
+		if not is_nan(angle) and not is_nan(reach) and reach > 0.01:
+			var arm_dir := arm.dir
+			if world != null:
+				var rec = world.entities.get(unit)
+				if rec != null:
+					arm_dir = rec.dir
+			_save_last_pose(unit, arm.chunk, angle, reach, close, holding, arm_dir)
+			var idx: RestIndex = _rest_index.get(arm.chunk)
+			if idx != null and idx.rows.has(unit):
+				var row: Array = idx.rows[unit]
+				var inp: PackedFloat32Array = row[4]
+				if inp.size() >= 5:
+					var mode := int(row[0])
+					inp[2] = angle
+					inp[3] = reach
+					if mode == 1:
+						inp[4] = close
+					elif mode == 2:
+						var mm_arr: Array = row[3]
+						var has_closed := mm_arr.size() > ArmPiece.CLOSED and mm_arr[ArmPiece.CLOSED] is Mesh
+						inp[4] = holding if has_closed else 0.0
+					elif mode == 0:
+						inp[4] = holding
+					row[4] = inp
+				idx.grouped_ok = false
+			_rest_now[arm.chunk] = true
 	if arm.slot >= 0 and _pn != null:
 		_pn.remove_arm(arm.slot)
 		if arm.slot < _slot_arms.size():
@@ -1096,13 +1140,7 @@ func _update(unit: int, hand: Vector2, item_id: int, k: int) -> void:
 			_pn.set_pose(arm.slot, arm.angle, arm.reach)
 	_bind(arm, rec)
 	if belt_clock:
-		if arm.slot >= 0:
-			_add_sample(arm, float(k), rel, item_id, true)  # (into the native preplan queue there)
-			return
-		if _add_sample(arm, float(k), rel, item_id) and arm.ticks.size() >= 2 \
-				and not (arm.preplanned if quick_apply else _preplan.has(arm)):
-			arm.preplanned = true
-			_preplan.append(arm)
+		_add_sample(arm, float(k), rel, item_id, true)
 		return
 	arm.item_id = item_id
 	arm.item_count = 1 if item_id > 0 else 0
@@ -1160,13 +1198,8 @@ func _add_sample(arm: Arm, k: float, rel: Vector2, item_id: int, queue := false)
 			return false
 		arm.last_heard = maxf(arm.last_heard, k)
 		return true
-	var n := arm.ticks.size()
-	if n > 0 and k <= arm.ticks[n - 1]:
-		return false
 	var a := rel.angle()
-	var clear := Swing.on_side(a, arm.pick, arm.drop)
-	arm.add_sample(k, a, rel.length(), item_id, clear)
-	if clear:
+	if Swing.on_side(a, arm.pick, arm.drop):
 		arm.side = a
 	return true
 
@@ -1371,109 +1404,6 @@ func _pose_at(arm: Arm, t: float) -> void:
 		return
 	if not events_items and _pose_events(arm, t):
 		return
-	var n := arm.ticks.size()
-	if n == 0:
-		return
-	if t < arm.plan_still_until and t >= arm.plan_ka:
-		if events_items:
-			_item_from_events(arm, t)
-		return  # standing: the pose set when the plan was made holds
-	var pose: Array
-	if t <= arm.ticks[0]:
-		pose = [arm.angles[0], arm.reaches[0], arm.items[0]]
-	else:
-		var i := arm.ticks.bsearch(t, true)  # the first sample at or after t
-		var a := i if i < n and arm.ticks[i] == t else i - 1
-		if a >= n - 1:
-			var still := n >= 2 and Swing.hand_pos(arm.angles[n - 2], arm.reaches[n - 2]).distance_to(
-				Swing.hand_pos(arm.angles[n - 1], arm.reaches[n - 1])) < Swing.STILL
-			pose = Swing.extrapolate(arm.angles[n - 1], arm.reaches[n - 1], arm.items[n - 1], still, arm.pick, arm.drop,
-				arm.omega, arm.v, arm.side, t - arm.ticks[n - 1])
-		else:
-			if arm.plan_ka != arm.ticks[a] or arm.plan.is_empty():
-				arm.plan = arm.plans.get(arm.ticks[a], []) as Array
-				if arm.plan.is_empty():
-					arm.plan = _plan_pair(arm, a)
-				arm.plan_ka = arm.ticks[a]
-				var k0: Array = arm.plan[0]
-				var kn: Array = arm.plan[arm.plan.size() - 1]
-				arm.plan_still_until = kn[0] if arm.plan.size() == 2 and k0[1] == kn[1] and k0[2] == kn[2] and k0[3] == kn[3] else -1.0
-			pose = Swing.at(arm.plan, t)
-	arm.angle = wrapf(pose[0], -PI, PI)
-	arm.reach = pose[1]
-	arm.item_id = pose[2]
-	if events_items:
-		if not _item_from_events(arm, t):
-			arm.item_count = _count_for_sample(arm, t, arm.item_id)
-	else:
-		arm.item_count = 1 if arm.item_id > 0 else 0
-
-
-## (--inserter-events=items) The held item at `t` from the events: what the last event at or before
-## `t` says the hand holds, unless the next pick or drop is an uncertain one (the mod saw it `c` ticks
-## after its check) that may already have happened by `t`: then the samples' own guess stands.
-func _item_from_events(arm: Arm, t: float) -> bool:
-	var n := arm.ev_ticks.size()
-	if n == 0 or t < arm.ev_ticks[0]:
-		return false
-	var i := arm.ev_ticks.bsearch(t, false) - 1
-	if arm.ev_kind[i] == Swing.Ev.GONE:
-		return false
-	var j := i + 1
-	while j < n and arm.ev_kind[j] != Swing.Ev.PICKED and arm.ev_kind[j] != Swing.Ev.DROPPED:
-		j += 1
-	if j < n and arm.ev_c[j] > 0 and t >= arm.ev_ticks[j] - arm.ev_c[j]:
-		return false
-	arm.item_id = arm.ev_item[i] if arm.ev_count[i] > 0 else 0
-	arm.item_count = arm.ev_count[i] if arm.item_id > 0 else 0
-	return true
-
-
-## Fallback held count when _item_from_events deferred to the sample guess (e.g. inside an uncertain window).
-func _count_for_sample(arm: Arm, t: float, sample_item: int) -> int:
-	if sample_item <= 0:
-		return 0
-	var n := arm.ev_ticks.size()
-	if n == 0 or t < arm.ev_ticks[0]:
-		return 1
-	var i := arm.ev_ticks.bsearch(t, false) - 1
-	if arm.ev_kind[i] == Swing.Ev.GONE:
-		return 1
-	if arm.ev_count[i] > 0 and arm.ev_item[i] == sample_item:
-		return arm.ev_count[i]
-	var j := i + 1
-	while j < n and arm.ev_kind[j] != Swing.Ev.PICKED and arm.ev_kind[j] != Swing.Ev.DROPPED:
-		j += 1
-	if j < n and arm.ev_c[j] > 0 and t >= arm.ev_ticks[j] - arm.ev_c[j] and arm.ev_count[j] > 0 and arm.ev_item[j] == sample_item:
-		return arm.ev_count[j]
-	return 1
-
-
-## The plan between samples `a` and `a + 1` (made when the drawn tick reaches them, or ahead by
-## preplan: the inputs are all there once both samples are).
-func _plan_pair(arm: Arm, a: int) -> Array:
-	var side := _side_at(arm, a)
-	var plan: Array
-	var sw := _swing_native()
-	if sw != null:
-		# (--native-inserter-swing) The same plan from InserterSwingNative, 4 numbers a keyframe.
-		var flat: PackedFloat64Array = sw.plan(PackedFloat64Array([arm.ticks[a], arm.angles[a], arm.reaches[a], arm.items[a],
-			arm.ticks[a + 1], arm.angles[a + 1], arm.reaches[a + 1], arm.items[a + 1]]), PackedFloat64Array(arm.pick),
-			PackedFloat64Array(arm.drop), arm.omega, arm.v, side, arm.belt_pick, arm.last_item, Swing.reach_slack)
-		for i in range(0, flat.size(), 4):
-			plan.append([flat[i], flat[i + 1], flat[i + 2], int(flat[i + 3])])
-	else:
-		plan = Swing.plan(arm.ticks[a], arm.angles[a], arm.reaches[a], arm.items[a],
-			arm.ticks[a + 1], arm.angles[a + 1], arm.reaches[a + 1], arm.items[a + 1],
-			arm.pick, arm.drop, arm.omega, arm.v, side, arm.belt_pick, arm.last_item)
-	if is_nan(side) and is_nan(arm.side) and plan.size() >= 2:
-		# Which side the arm sweeps over isn't known until a sample lands on it: the first
-		# half-circle turn's own choice stands until then, so the legs agree.
-		var first: Array = plan[0]
-		var last: Array = plan[plan.size() - 1]
-		if absf(last[1] - first[1]) > Swing.AMBIGUOUS:
-			arm.side = wrapf((first[1] + last[1]) * 0.5, -PI, PI)
-	return plan
 
 
 ## (events) The pose at `t` from the arm's events: true when they say. False before its first event,
@@ -1627,31 +1557,6 @@ func _event_pose(arm: Arm, i: int) -> Array:
 	return [arm.ev_ticks[i], arm.ev_kind[i], arm.ev_count[i], arm.ev_item[i], a, r, arm.ev_code[i]]
 
 
-## Plans made ahead: a few arms a frame of those whose newest pair of samples isn't planned yet.
-func _preplan_some() -> void:
-	var n := mini(_preplan.size(), maxi(PREPLAN_MIN, _preplan.size() / 4))
-	for _i in n:
-		var arm: Arm = _preplan.pop_front()
-		arm.preplanned = false
-		var m := arm.ticks.size()
-		if m < 2 or not arm.ends_tried:
-			continue
-		var ka := arm.ticks[m - 2]
-		if not arm.plans.has(ka):
-			arm.plans[ka] = _plan_pair(arm, m - 2)
-
-
-## The side the arm sweeps over for the plan from sample `a`: the game's hand swings out to the drop
-## and back to the pickup over the same side within a cycle, and the next cycle's side is the same or
-## the other (seen in the owner's save: both, by inserter), so the nearest sample at or before `a`
-## that was holding something clear of the ends says (Arm.side_out); failing one, any sample clear
-## of the ends, else what the arm learnt (NAN until a half-circle turn chose).
-func _side_at(arm: Arm, a: int) -> float:
-	if not is_nan(arm.side_out[a]):
-		return arm.side_out[a]
-	return arm.side_any[a] if not is_nan(arm.side_any[a]) else arm.side
-
-
 func _process(delta: float) -> void:
 	var usec := Time.get_ticks_usec()
 	var t := clampf((Time.get_ticks_msec() - _frame_msec) / (_frame_length * 1000.0), 0.0, 1.0)
@@ -1663,39 +1568,15 @@ func _process(delta: float) -> void:
 		_drawn = belt_tick if belt_tick >= 0.0 else own
 		if _pn != null:
 			_pn.preplan_some(Swing.reach_slack)
-		elif not _preplan.is_empty():
-			_preplan_some()
 		if handoff and belts != null and belts.has_method("take_hands"):
 			_take_meets(belts.take_hands())
-	while _scratch_lists.size() < Part.size():
-		_scratch_lists.append([])
-	for p in Part.size():
-		(_scratch_lists[p] as Array).clear()
-	_scratch_colors.clear()
 	_scratch_held.clear()
 	_scratch_held_yaws.clear()
 	_scratch_live.clear()
-	for arrs in _scratch_model_lists.values():
-		for a in (arrs as Array):
-			(a as Array).clear()
-	for arrs in _scratch_rig_lists.values():
-		for a in (arrs as Array):
-			(a as Array).clear()
-	for arrs in _scratch_sprite_lists.values():
-		for a in (arrs as Array):
-			(a as Array).clear()
-	var lists: Array = _scratch_lists
-	var colors: Array[Color] = _scratch_colors
 	var held: Dictionary = _scratch_held
 	var held_yaws: Dictionary = _scratch_held_yaws
-	var model_lists: Dictionary = _scratch_model_lists
-	var rig_lists: Dictionary = _scratch_rig_lists
-	var sprite_lists: Dictionary = _scratch_sprite_lists
 	var live: Dictionary = _scratch_live
-	if not _native_tried:
-		_native_tried = true
-		if native_inserters and NativeLibrary.ensure() and ClassDB.class_exists("InserterArmsNative"):
-			_native = ClassDB.instantiate("InserterArmsNative")
+	_ensure_native()
 	if _native != null:
 		for m in 4:
 			for b: NBatch in (_nb[m] as Dictionary).values():
@@ -1740,20 +1621,26 @@ func _process(delta: float) -> void:
 	elif not loop_native and _loop_was:
 		sync_arms()
 	_loop_was = loop_native
+	if loop_native:
+		if not _arms.is_empty():
+			_pn.pose_all(_drawn, events_items, Swing.reach_slack)
+		if Probing.on:
+			Probing.add("ia_pose", tp)
+			tp = Time.get_ticks_usec()
+		_process_native_loop(delta, now, animator, bc, check_behind, held, held_yaws)
+		return
 	if _pn != null and belt_clock and _drawn >= 0.0 and not _arms.is_empty():
 		_pn.pose_all(_drawn, events_items, Swing.reach_slack)
-		pose_flags = _pn.flags()
-		pose_angles = _pn.angles()
-		pose_reaches = _pn.reaches()
-		pose_items = _pn.items()
-		if _pn_counts:
-			pose_counts = _pn.counts()
+		if not (loop_native and loop_lean):  # (--inserter-loop-lean: the native loop never reads these copies)
+			pose_flags = _pn.flags()
+			pose_angles = _pn.angles()
+			pose_reaches = _pn.reaches()
+			pose_items = _pn.items()
+			if _pn_counts:
+				pose_counts = _pn.counts()
 	if Probing.on:
 		Probing.add("ia_pose", tp)
 		tp = Time.get_ticks_usec()
-	if loop_native:
-		_process_native_loop(delta, now, animator, bc, check_behind, held, held_yaws)
-		return
 	for unit in _arms:
 		if world != null and not world.entities.has(unit):
 			continue  # mined since the last update, or its chunk not here yet (events)
@@ -1788,12 +1675,11 @@ func _process(delta: float) -> void:
 			arm.path_reach = lerpf(arm.from_reach, arm.to_reach, t)
 			arm.angle = lerp_angle(arm.angle, arm.path_angle, follow)
 			arm.reach = lerpf(arm.reach, arm.path_reach, follow)
-		var wrist: Vector3
 		_gripped = false
 		if not _decide_mode(arm):
 			continue  # its model (or its pieces) still being read: neither base nor arm is drawn yet
 		if _native != null:
-			# (--native-inserters) Batched by mode and key; run once after the loop.
+			# Batched by mode and key; run once after the loop.
 			var slot := -1
 			if arm.item_id > 0:
 				slot = _ord_arms.size()
@@ -1811,24 +1697,6 @@ func _process(delta: float) -> void:
 					_nb_add(2, arm.proto_name, arm, slot)
 				Arm.Mode.BASIC:
 					_nb_add(3, "basic", arm, slot)
-		else:
-			match arm.mode:
-				Arm.Mode.SPRITE:
-					if not sprite_lists.has(arm.model_name):
-						sprite_lists[arm.model_name] = [[], [], []]
-					wrist = _draw_sprite_arm(arm, arm.mode_cards, sprite_lists[arm.model_name])
-				Arm.Mode.RIG:
-					if not rig_lists.has(arm.proto_name):
-						rig_lists[arm.proto_name] = [[], [], [], [], []]
-					arm.close = ease_close(arm.close, arm.item_id > 0, delta)
-					wrist = _draw_rig_arm(arm, arm.mode_rig, rig_lists[arm.proto_name])
-				Arm.Mode.MODEL:
-					if not model_lists.has(arm.proto_name):
-						model_lists[arm.proto_name] = [[], [], []]
-					wrist = _draw_model_arm(arm, model_lists[arm.proto_name])
-				Arm.Mode.BASIC:
-					wrist = _draw_arm(arm, lists)
-					colors.append(arm.color)
 		if world != null:
 			live[unit] = world.entities[unit].chunk
 			if animator != null:
@@ -1838,8 +1706,6 @@ func _process(delta: float) -> void:
 			if arm.item_id > 0:
 				arm.grabs += 1
 				arm.held_key = 0
-		if _native == null and arm.item_id > 0:
-			_hold(arm, unit, wrist, held, held_yaws)
 	if _native != null:
 		if Probing.on:
 			Probing.add("ia_loop", tp)
@@ -1860,40 +1726,6 @@ func _process(delta: float) -> void:
 			_stop_unseen(animator, live)
 		if Probing.on:
 			Probing.add("ia_stop", tp)
-		_frames += 1
-		if _trace != null and not _arms.is_empty():
-			_write_trace(Time.get_ticks_usec() - usec, t)
-		return
-	for p in _parts.size():
-		var mm: MultiMesh = _parts[p].multimesh
-		var per_arm := 2 if p == Part.FINGERS else 1
-		_fill_xforms_colored(mm, lists[p], colors, per_arm, p)
-	for proto_name in _model_parts:
-		var pieces = _model_parts[proto_name]
-		if pieces == null:
-			continue
-		var per_piece: Array = model_lists.get(proto_name, [[], [], []])
-		for p in ArmPiece.size():
-			_fill_xforms((pieces[p] as MultiMeshInstance3D).multimesh, per_piece[p])
-	for proto_name in _rigs:
-		var rig_entry: Variant = _rigs[proto_name]
-		if not (rig_entry is Dictionary):
-			continue
-		var mmis: Array = (rig_entry as Dictionary).get("mmis", [])
-		var per_part: Array = rig_lists.get(proto_name, [[], [], [], [], []])
-		for p in mmis.size():
-			if mmis[p] == null:
-				continue
-			_fill_xforms((mmis[p] as MultiMeshInstance3D).multimesh, per_part[p])
-	for model in _sprite_mmis:
-		var mmis: Array = _sprite_mmis[model]
-		var per_piece: Array = sprite_lists.get(model, [[], [], []])
-		for p in mmis.size():
-			_fill_xforms((mmis[p] as MultiMeshInstance3D).multimesh, per_piece[p])
-	_cards.draw(held, held_yaws)
-	_update_rest(live, delta)
-	if animator != null and not animator.arm_working.is_empty():
-		_stop_unseen(animator, live)
 	_frames += 1
 	if _trace != null and not _arms.is_empty():
 		_write_trace(Time.get_ticks_usec() - usec, t)
@@ -1968,6 +1800,7 @@ func _push_draw(arm: Arm) -> void:
 			k = _loop_keys.size()
 			_loop_key_index[ik] = k
 			_loop_keys.append(e)
+		_loop_caps_dirty = true
 	var p := arm.placed
 	_loop_chunk_set(arm, arm.bound)
 	_pn.set_draw(arm.slot, arm.unit, arm.chunk, arm.bound, m, k, PackedFloat32Array([p.basis.x.x, p.basis.x.y, p.basis.x.z,
@@ -2107,14 +1940,27 @@ func _process_native_loop(delta: float, now: float, animator, bc: Variant, check
 		_steer(arm, _drawn)
 		_pn.set_pose(arm.slot, arm.angle, arm.reach)
 	var gh := _grip_height()
-	var keys := []
-	keys.resize(_loop_keys.size())
-	for k in _loop_keys.size():
-		var e: Array = _loop_keys[k]
-		var m: int = e[0]
-		keys[k] = [m, _batch_caps(m, e[1]), _batch_params(m, e[2], e[3], e[4], gh)]
-	var out: Array = _pn.frame_draw(PackedFloat64Array([now, delta / CLOSE_TIME, 1.0 if animator != null else 0.0, STILL,
-		MOVING_HOLD]), keys)
+	if _loop_caps_dirty or _loop_keys_cache.size() != _loop_keys.size() \
+			or is_nan(_loop_cache_gh) or gh != _loop_cache_gh or pack_ver != _loop_cache_pack_ver \
+			or model_ver != _loop_cache_model_ver or held_grip != _loop_cache_held_grip:
+		_loop_caps_dirty = false
+		_loop_cache_gh = gh
+		_loop_cache_pack_ver = pack_ver
+		_loop_cache_model_ver = model_ver
+		_loop_cache_held_grip = held_grip
+		_loop_keys_cache.resize(_loop_keys.size())
+		for k in _loop_keys.size():
+			var e: Array = _loop_keys[k]
+			var m: int = e[0]
+			_loop_keys_cache[k] = [m, _batch_caps(m, e[1]), _batch_params(m, e[2], e[3], e[4], gh)]
+	if _frame_draw_p.size() != 5:
+		_frame_draw_p.resize(5)
+	_frame_draw_p[0] = now
+	_frame_draw_p[1] = delta / CLOSE_TIME
+	_frame_draw_p[2] = 1.0 if animator != null else 0.0
+	_frame_draw_p[3] = STILL
+	_frame_draw_p[4] = MOVING_HOLD
+	var out: Array = _pn.frame_draw(_frame_draw_p, _loop_keys_cache)
 	if Probing.on:
 		Probing.add("ia_loop", tp)
 		tp = Time.get_ticks_usec()
@@ -2135,20 +1981,7 @@ func _process_native_loop(delta: float, now: float, animator, bc: Variant, check
 			if m == 1:
 				_say_stretched(e[1], e[4], float(r[5]))
 	var hold: PackedFloat64Array = out[1]
-	var stride := 12 if _pn_counts else 11
-	for i in range(0, hold.size(), stride):
-		var arm: Arm = _slot_arms[int(hold[i])]
-		arm.angle = hold[i + 1]
-		arm.item_id = int(hold[i + 2])
-		arm.item_count = int(hold[i + 11]) if stride == 12 else (1 if arm.item_id > 0 else 0)
-		var g := int(hold[i + 3])
-		if g != arm.grabs:
-			arm.grabs = g
-			arm.held_key = 0
-		arm.held_was = arm.item_id
-		_gripped = hold[i + 10] == 1.0
-		_grip_at = Vector3(hold[i + 7], hold[i + 8], hold[i + 9])
-		_hold(arm, arm.unit, Vector3(hold[i + 4], hold[i + 5], hold[i + 6]), held, held_yaws)
+	_pack_held_native(hold, held, held_yaws)
 	_native_fill()
 	if Probing.on:
 		Probing.add("ia_batches", tp)
@@ -2184,6 +2017,49 @@ func _process_native_loop(delta: float, now: float, animator, bc: Variant, check
 		Probing.add("ia_stop", tp)
 	loop_frames += 1
 	_frames += 1
+
+
+## Packs native `frame_draw` held items (`hold`) directly into `held` / `held_yaws` for ItemCards.draw, registering
+## any unseen item variant counts and kind metadata (`pile_step`, `turns`) into InserterPoseNative lazily.
+func _pack_held_native(hold: PackedFloat64Array, held: Dictionary, held_yaws: Dictionary) -> void:
+	if hold.is_empty():
+		return
+	var stride := 12 if _pn_counts else 11
+	var last := hold.size() - stride
+	if last >= 0:
+		_gripped = hold[last + 10] == 1.0
+		_grip_at = Vector3(hold[last + 7], hold[last + 8], hold[last + 9])
+	_cards.begin()
+	var cards_epoch: int = _cards.epoch
+	var cards_models: bool = _cards.use_models
+	var packs_ver: int = ModelLibrary.ModelPacks.version
+	if cards_epoch != _held_cards_epoch or cards_models != _held_use_models:
+		_held_cards_epoch = cards_epoch
+		_pn.clear_held_keys()
+		_held_loading_keys.clear()
+	if packs_ver != _held_packs_ver or cards_models != _held_use_models:
+		_held_packs_ver = packs_ver
+		_held_use_models = cards_models
+		_pn.clear_held_variants()
+	if not _held_loading_keys.is_empty():
+		for k: int in _held_loading_keys.keys():
+			if _cards.dressed(k):
+				_pn.set_held_key(k, _cards.pile_step(k), _cards.turns(k))
+				_held_loading_keys.erase(k)
+	for _pass in 3:
+		var misses: Array = _pn.pack_held(hold, hand_stack, MAX_HELD_STACK, ITEM_DROP, ItemCards.PILE_TURN,
+				ItemCards.max_yaw, held, held_yaws)
+		var miss_items: PackedInt32Array = misses[0]
+		var miss_keys: PackedInt32Array = misses[1]
+		if miss_items.is_empty() and miss_keys.is_empty():
+			break
+		for item_id in miss_items:
+			_pn.set_held_variant(item_id, _cards.variant_count(item_id))
+		for k in miss_keys:
+			_cards.prepare(k)
+			_pn.set_held_key(k, _cards.pile_step(k), _cards.turns(k))
+			if not _cards.dressed(k):
+				_held_loading_keys[k] = true
 
 
 ## What an arm holds, queued for ItemCards.draw: the kind it is drawn as, where it hangs (held_at, with the
@@ -2369,6 +2245,7 @@ func _fill_native(mm: MultiMesh, r: Variant, p: int, stride: int) -> void:
 		buf = (r[0] as Array)[p]
 	if mm.instance_count < count:
 		mm.instance_count = maxi(count, maxi(mm.instance_count * 2, 16))
+		_loop_caps_dirty = true
 	mm.visible_instance_count = count
 	if count == 0:
 		return
@@ -2455,12 +2332,20 @@ var _rest_3d_region_chunks := {}  # (region) Vector2i region -> {Vector2i chunk:
 var _rest_3d_region_size := -1  # (region) the size the keys above were made with
 var rest_3d_region_usec := 0  # (tests, probes) the last regions' upload's time, µs
 var rest_3d_region_uploads := 0  # (tests) region MultiMesh sets put together
+## (--arm-lod) The Geometry detail in use (0 Full, 1 Balanced, 2 Light), read every ARM_LOD_READ s.
+var _arm_detail := 0
+var _arm_detail_wait := 0.0
+var _rest_lod := {}  # (--arm-lod) _rest_3d_key -> {full Mesh -> level drawn (0 the mesh, k ModelLods.levels(mesh)[k - 1])}
+var _rest_lod_asked := {}  # (--arm-lod) Mesh -> true: its levels asked of ModelLods
+var _rest_stick := {}  # (--arm-lod, Light) chunk -> true: its model arms rest as the stick
+var _lod_keys: Array = []  # (--arm-lod) this round's keys: Vector3i(x, y, 0 region key | 1 chunk)
+var _lod_key_at := 0
+var _lod_seen := {}  # (--arm-lod) the round's chunks (kept, cleared each round)
+var _lod_sig: Array = []  # (--arm-lod) [LOD point, error a tile, ModelLods.level_generation, flat] the running round started at
+var _lod_again := false  # (--arm-lod) the view changed since: another round once the running one ends
+var rest_lod_switches := 0  # (tests, probes) region meshes switched to another level
 var _rest_pack_rigs := {}  # model ("proto@pack") -> rig dict or {}
 var _rest_pack_meshes := {}  # model ("proto@pack") -> Array of meshes
-var _rest_scratch_arm: Arm = Arm.new()
-var _rest_rig_lists := [[], [], [], [], []]
-var _rest_model_lists := [[], [], []]
-var _rest_basic_lists := [[], [], [], [], [], []]  # (rest_basic_live) Part -> Array[Transform3D]
 var _rest_basic_meshes := {}  # (rest_basic_live) the live BASIC parts' meshes (_parts) -> Part: drawn 16 floats an instance
 var _rest_basic_seen := true
 var rest_basic_count := 0  # (tests, probes) resting arms drawn as the live placeholder arm (rest_basic_live)
@@ -2480,7 +2365,13 @@ var _rest_pack_ver := -1
 var _rest_model_gen := -1
 var _rest_grip_h := NAN
 var _rest_box_fallback_seen := false
+var _rest_keep_pose_seen := true
 var _rest_hooked := false
+## (Q14) Last live pose kept when an inserter leaves detail range:
+## unit -> [angle: float, reach: float, close: float, holding: float, dir: int].
+var _last_pose := {}
+## Vector2i chunk -> {unit: true}, for cleaning up `_last_pose` when chunks unload or change.
+var _last_pose_chunks := {}
 var _is_inserter := {}  # proto id -> bool
 ## (--rest-arms-index) A chunk's inserters (their records, in the chunk's order) and belts (tile cell ->
 ## PackedFloat32Array of x, y, how near counts (0.6; 1 for a splitter) per belt), made by one walk of its
@@ -2539,6 +2430,7 @@ func _update_rest(live: Dictionary, delta: float, live_kept := false) -> void:
 			for mmi in mmis:
 				(mmi as MultiMeshInstance3D).visible = false
 		return
+	_rest_lod_detail(delta)
 	if not _rest_hooked and world.has_signal("entities_changed"):
 		_rest_hooked = true
 		world.entities_changed.connect(func(c: Vector2i) -> void: _rest_dirty[c] = true)
@@ -2603,12 +2495,15 @@ func _update_rest(live: Dictionary, delta: float, live_kept := false) -> void:
 	if rest_basic_live != _rest_basic_seen:
 		_rest_basic_seen = rest_basic_live
 		dirty_all = true
+	if keep_last_pose != _rest_keep_pose_seen:
+		_rest_keep_pose_seen = keep_last_pose
+		dirty_all = true
 	if dirty_all:
 		Probing.count("arm_rest_all")
 		for c in world.chunks:
 			_rest_dirty[c] = true
 	var at_once := dirty_all or not _rest_now.is_empty()
-	for c: Vector2i in _rest_now.keys():
+	for c: Vector2i in _rest_now.keys():  # (an arm's change between live and resting: never delayed, or it shows twice or not at all)
 		if _rest_chunk(c):
 			_rest_now.erase(c)
 			_rest_dirty.erase(c)
@@ -2643,6 +2538,8 @@ func _update_rest(live: Dictionary, delta: float, live_kept := false) -> void:
 			_put_rest_sprites()
 		else:
 			sprite_rest_count = 0
+	if _arm_detail > 0:
+		_rest_lod_pass()
 	if not _rest_3d_mmis.is_empty():
 		_sync_rest_3d_shadows()
 
@@ -2744,6 +2641,8 @@ func _clear_rest_3d_mmis() -> void:
 	_rest_3d_bufs.clear()
 	_rest_3d_region_chunks.clear()
 	_rest_3d_region_size = -1
+	_rest_lod.clear()
+	_rest_lod_asked.clear()  # (a pack change: the meshes are new)
 	rest_rig_count = 0
 	rest_model_count = 0
 	rest_3d_count = 0
@@ -2765,6 +2664,8 @@ func _rest_3d_cast_shadow(c: Vector2i) -> GeometryInstance3D.ShadowCastingSettin
 	var t := int(tier)
 	if t == 0:
 		return GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if t != 2 and _arm_detail > 0:
+		return GeometryInstance3D.SHADOW_CASTING_SETTING_OFF  # (--arm-lod) Balanced/Light: NEAR chunks only
 	if t == 1:
 		var keep := rest_shadows_live or (_keep_inserter_shadows and (ModelLods.quality_name == "high" or ModelLods.quality_name == "ultra"))
 		if _shadow_small and not keep:
@@ -2882,6 +2783,7 @@ func _flush_rest_3d_chunks() -> void:
 						node.queue_free()
 				_rest_3d_mmis.erase(c)
 				_rest_3d_shadow.erase(c)
+				_rest_lod.erase(c)
 				rest_3d_chunk_uploads += 1
 			continue
 		var vis := not _rest_behind_hidden(c)
@@ -2908,7 +2810,7 @@ func _flush_rest_3d_chunks() -> void:
 				var mm := MultiMesh.new()
 				mm.transform_format = MultiMesh.TRANSFORM_3D
 				mm.use_colors = basic
-				mm.mesh = mesh
+				mm.mesh = _rest_lod_mesh(c, mesh)
 				mmi = MultiMeshInstance3D.new()
 				mmi.name = "Rest3D_%d_%d" % [c.x, c.y]
 				mmi.multimesh = mm
@@ -2917,6 +2819,7 @@ func _flush_rest_3d_chunks() -> void:
 				_rest_3d_root.add_child(mmi)
 				chunk_mmis[mesh] = mmi
 			var cmm := mmi.multimesh
+			_rest_lod_swap(cmm, _rest_lod_mesh(c, mesh))
 			if cmm.instance_count < count or cmm.instance_count > maxi(16, count * 2):
 				cmm.visible_instance_count = 0
 				cmm.instance_count = maxi(16, count + count / 2)
@@ -2945,6 +2848,7 @@ func _rekey_rest_3d() -> void:
 	_rest_3d_mmis.clear()
 	_rest_3d_shadow.clear()
 	_rest_3d_region_chunks.clear()
+	_rest_lod.clear()
 	for c: Vector2i in _rest_3d_bufs:
 		if not _rest_3d_pending.has(c):
 			_rest_3d_pending[c] = _rest_3d_bufs[c]
@@ -2989,6 +2893,7 @@ func _flush_rest_3d_regions() -> void:
 						node.queue_free()
 				_rest_3d_mmis.erase(k)
 				_rest_3d_shadow.erase(k)
+				_rest_lod.erase(k)
 				rest_3d_chunk_uploads += 1
 			continue
 		var parts := {}  # Mesh -> Array of the chunks' PackedFloat32Array
@@ -3035,7 +2940,7 @@ func _flush_rest_3d_regions() -> void:
 				var mm := MultiMesh.new()
 				mm.transform_format = MultiMesh.TRANSFORM_3D
 				mm.use_colors = basic
-				mm.mesh = mesh
+				mm.mesh = _rest_lod_mesh(k, mesh)
 				mmi = MultiMeshInstance3D.new()
 				mmi.name = "Rest3DRegion_%d_%d" % [k.x, k.y]
 				mmi.multimesh = mm
@@ -3044,6 +2949,7 @@ func _flush_rest_3d_regions() -> void:
 				_rest_3d_root.add_child(mmi)
 				chunk_mmis[mesh] = mmi
 			var cmm := mmi.multimesh
+			_rest_lod_swap(cmm, _rest_lod_mesh(k, mesh))
 			if cmm.instance_count < count or cmm.instance_count > maxi(16, count * 2):
 				cmm.visible_instance_count = 0
 				cmm.instance_count = maxi(16, count + count / 2)
@@ -3071,6 +2977,255 @@ func _count_rest_3d() -> void:
 	rest_model_count = models_total
 	rest_basic_count = basic_total
 	rest_3d_count = rigs_total + models_total
+
+
+## (--arm-lod) Geometry detail read (every ARM_LOD_READ s; at once with detail_override); a change resets what the
+## old one made: Full drops every level and stick (those keys uploaded again whole), every key's shadow looked at again.
+func _rest_lod_detail(delta: float) -> void:
+	_arm_detail_wait -= delta
+	var d := _arm_detail
+	if not arm_lod:
+		d = 0
+	elif detail_override >= 0:
+		d = clampi(detail_override, 0, 2)
+	elif _arm_detail_wait <= 0.0:
+		_arm_detail_wait = ARM_LOD_READ
+		d = Settings.geometry_detail()
+	if d == _arm_detail:
+		return
+	_arm_detail = d
+	_rest_3d_shadow.clear()  # (_sync_rest_3d_shadows sets each again)
+	_lod_sig = []
+	_lod_key_at = _lod_keys.size()  # (the running round was the old detail's: a new one at once)
+	if d == 0:
+		for k: Vector2i in _rest_lod.keys():
+			var lv: Dictionary = _rest_lod[k]
+			if lv.values().any(func(v: int) -> bool: return v != 0):
+				_rest_lod_requeue(k)
+		_rest_lod.clear()
+	if d != 2 and not _rest_stick.is_empty():
+		for c: Vector2i in _rest_stick:
+			_rest_dirty[c] = true
+		_rest_stick.clear()
+
+
+## (--arm-lod) The LOD point and the view's error (world.gd _update_lods): [at, error a tile of distance, flat error]
+## or [] with no world measure yet.
+func _rest_lod_view() -> Array:
+	if world == null or not is_instance_valid(world):
+		return []
+	var per_tile: Variant = world.get("lod_per_tile")
+	var flat: Variant = world.get("lod_flat")
+	var at: Variant = world.get("lod_at")
+	if per_tile == null or flat == null or not (at is Vector3):
+		return []
+	if float(per_tile) < 0.0 and float(flat) < 0.0:
+		return []
+	return [at as Vector3, float(per_tile), float(flat)]
+
+
+## (--arm-lod) Distance from the LOD point to the nearest ground of the `size_chunks` square of chunks at `origin`.
+static func _rest_lod_dist(at: Vector3, origin: Vector2i, size_chunks: int) -> float:
+	var span := float(size_chunks * 32)
+	var x0 := float(origin.x * 32)
+	var z0 := float(origin.y * 32)
+	var dx := maxf(maxf(x0 - at.x, at.x - (x0 + span)), 0.0)
+	var dz := maxf(maxf(z0 - at.z, at.z - (z0 + span)), 0.0)
+	var dy := maxf(at.y - ARM_LOD_HEIGHT, 0.0) if at.y > 0.0 else -at.y
+	return sqrt(dx * dx + dy * dy + dz * dz)
+
+
+## (--arm-lod) Tiles of error a key's (region's, or chunk's with regions off) arms may show: as ChunkView.allowed_at
+## at its nearest ground, times ARM_LOD_ERR for the detail. 0 on Full, under full_detail or with no view yet.
+func _rest_lod_allowed(k: Vector2i) -> float:
+	if _arm_detail <= 0 or ModelLods.full_detail:
+		return 0.0
+	var view := _rest_lod_view()
+	if view.is_empty():
+		return 0.0
+	var f: float = ARM_LOD_ERR[_arm_detail]
+	if float(view[2]) >= 0.0:
+		return float(view[2]) * f
+	var n := rest_region if rest_region > 1 else 1
+	return _rest_lod_dist(view[0], k * n, n) * float(view[1]) * f
+
+
+## (--arm-lod, Light) Whether chunk c's 3D arms rest as the stick: a tile there under ARM_STICK_PX pixels (counted
+## lines, the view's own measure without the Level of detail's pixels), back over ARM_STICK_BACK times it. Kept in
+## _rest_stick.
+func _rest_stick_for(c: Vector2i) -> bool:
+	var was := _rest_stick.has(c)
+	var now := false
+	var view := _rest_lod_view() if not ModelLods.full_detail else []
+	if not view.is_empty():
+		var thr := maxf(ModelLods.lod_threshold, 1e-6)
+		var tile_per_px := float(view[2]) / thr if float(view[2]) >= 0.0 else _rest_lod_dist(view[0], c, 1) * float(view[1]) / thr
+		var px := 1.0 / maxf(tile_per_px, 1e-9)
+		now = px < ARM_STICK_PX * (ARM_STICK_BACK if was else 1.0)
+	if now:
+		_rest_stick[c] = true
+	else:
+		_rest_stick.erase(c)
+	return now
+
+
+## (--arm-lod) The mesh key k draws for `mesh`: the mesh itself on Full (or a placeholder part), else its level for k
+## (picked now when k has none yet).
+func _rest_lod_mesh(k: Vector2i, mesh: Mesh) -> Mesh:
+	if _arm_detail <= 0 or _rest_basic_meshes.has(mesh):
+		return mesh
+	var lv: Dictionary = _rest_lod.get(k, {})
+	if not lv.has(mesh):
+		lv[mesh] = _rest_lod_level(mesh, 0, _rest_lod_allowed(k))
+		_rest_lod[k] = lv
+	var level := int(lv[mesh])
+	var levels := ModelLods.levels(mesh)
+	if level <= 0 or level > levels.size():
+		return mesh
+	return levels[level - 1][0]
+
+
+## (--arm-lod) The level for `mesh` from `current` with `allowed` tiles of error (ModelLods.level_for's hysteresis); its
+## levels asked for the first time (a shadow stand-in and levels made on a worker, as the chunk models': under
+## ModelLods.MIN_TRIANGLES a mesh gets none and stays whole).
+func _rest_lod_level(mesh: Mesh, current: int, allowed: float) -> int:
+	if not _rest_lod_asked.has(mesh):
+		_rest_lod_asked[mesh] = true
+		if mesh is ArrayMesh:
+			ModelLods.proxy_for(mesh)
+	var levels := ModelLods.levels(mesh)
+	if levels.is_empty() or allowed <= 0.0:
+		return 0
+	return ModelLods.level_for(levels, current, allowed)
+
+
+## (--arm-lod) A MultiMesh set to draw `to`: emptied first so its buffer is sent again by the caller, not read back.
+static func _rest_lod_swap(mm: MultiMesh, to: Mesh) -> void:
+	if mm.mesh == to:
+		return
+	mm.visible_instance_count = 0
+	mm.instance_count = 0
+	mm.mesh = to
+
+
+## (--arm-lod) Key k uploaded again (its region's kept chunk buffers; per chunk: worked out again).
+func _rest_lod_requeue(k: Vector2i) -> void:
+	if rest_region > 1:
+		var members: Variant = _rest_3d_region_chunks.get(k)
+		if members is Dictionary:
+			for c: Vector2i in members:
+				if _rest_3d_bufs.has(c) and not _rest_3d_pending.has(c):
+					_rest_3d_pending[c] = _rest_3d_bufs[c]
+				_rest_3d_upload[c] = true
+	else:
+		_rest_dirty[k] = true
+	_rest_put = true
+
+
+## (--arm-lod, Balanced/Light) A slice of keys a frame looked at again once the view changed (the LOD point moved
+## ARM_LOD_MOVE tiles, its error a tile ARM_LOD_SCALE, new levels made): each region's meshes' levels, and on Light each
+## chunk's stick. A change during a round waits for it to end (a restart at every move while walking never reached the
+## round's tail), then a new round from the view then. Nothing while the view stands.
+func _rest_lod_pass() -> void:
+	var view := _rest_lod_view()
+	if view.is_empty():
+		return
+	var at: Vector3 = view[0]
+	var p := float(view[2]) if float(view[2]) >= 0.0 else float(view[1])
+	if not _lod_again:
+		if _lod_sig.is_empty():
+			_lod_again = true
+		else:
+			var p0 := float(_lod_sig[1])
+			_lod_again = (_lod_sig[0] as Vector3).distance_to(at) > ARM_LOD_MOVE or absf(p - p0) > absf(p0) * ARM_LOD_SCALE \
+				or int(_lod_sig[2]) != ModelLods.level_generation or bool(_lod_sig[3]) != (float(view[2]) >= 0.0)
+	if _lod_again and _lod_key_at >= _lod_keys.size():
+		_lod_again = false
+		_lod_sig = [at, p, ModelLods.level_generation, float(view[2]) >= 0.0]
+		_lod_keys.clear()
+		for k: Vector2i in _rest_3d_mmis:
+			_lod_keys.append(Vector3i(k.x, k.y, 0))
+		if _arm_detail == 2:
+			_lod_seen.clear()
+			for c: Vector2i in _rest_3d_counts:
+				_lod_seen[c] = true
+			for c: Vector2i in _rest_stick:
+				_lod_seen[c] = true
+			for c: Vector2i in _lod_seen:
+				_lod_keys.append(Vector3i(c.x, c.y, 1))
+		_lod_key_at = 0
+	var end := mini(_lod_key_at + ARM_LOD_KEYS, _lod_keys.size())
+	for i in range(_lod_key_at, end):
+		var e: Vector3i = _lod_keys[i]
+		var k := Vector2i(e.x, e.y)
+		if e.z == 1:
+			if _arm_detail != 2:
+				continue
+			var was := _rest_stick.has(k)
+			if _rest_stick_for(k) != was:
+				_rest_dirty[k] = true
+			continue
+		var chunk_mmis: Variant = _rest_3d_mmis.get(k)
+		if not (chunk_mmis is Dictionary):
+			continue
+		var allowed := _rest_lod_allowed(k)
+		var lv: Dictionary = _rest_lod.get(k, {})
+		var changed := false
+		for mesh_key: Variant in chunk_mmis:
+			var mesh := mesh_key as Mesh
+			if mesh == null or _rest_basic_meshes.has(mesh):
+				continue
+			var cur := int(lv.get(mesh, 0))
+			var level := _rest_lod_level(mesh, cur, allowed)
+			if level != cur or not lv.has(mesh):
+				lv[mesh] = level
+				if level != cur:
+					changed = true
+					rest_lod_switches += 1
+		_rest_lod[k] = lv
+		if changed:
+			_rest_lod_requeue(k)
+	_lod_key_at = end
+
+
+## (--arm-lod; tests, probes) What the resting arms draw now: 3D triangles and instances, MultiMeshes, shadow casters and
+## the triangles they cast, and the stick arms (box MultiMeshes, 12 triangles a box).
+func rest_census() -> Dictionary:
+	var out := {"tris": 0, "instances": 0, "mmis": 0, "casters": 0, "shadow_tris": 0, "stick_arms": rest_count, "stick_tris": 0}
+	for chunk_mmis: Variant in _rest_3d_mmis.values():
+		if not (chunk_mmis is Dictionary):
+			continue
+		for m: Variant in (chunk_mmis as Dictionary).values():
+			var mmi := m as MultiMeshInstance3D
+			if mmi == null or not is_instance_valid(mmi) or mmi.multimesh == null or mmi.multimesh.mesh == null:
+				continue
+			var n := mmi.multimesh.visible_instance_count
+			if n < 0:
+				n = mmi.multimesh.instance_count
+			if n == 0:
+				continue
+			var tris := n * _mesh_tris(mmi.multimesh.mesh)
+			out["tris"] = int(out["tris"]) + tris
+			out["instances"] = int(out["instances"]) + n
+			out["mmis"] = int(out["mmis"]) + 1
+			if mmi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+				out["casters"] = int(out["casters"]) + 1
+				out["shadow_tris"] = int(out["shadow_tris"]) + tris
+	out["stick_tris"] = _rest_total_instances * 12
+	return out
+
+
+static func _mesh_tris(mesh: Mesh) -> int:
+	var am := mesh as ArrayMesh
+	if am == null:
+		return 12 if mesh is BoxMesh else 0
+	var tris := 0
+	for i in am.get_surface_count():
+		var n := am.surface_get_array_index_len(i)
+		if n <= 0:
+			n = am.surface_get_array_len(i)
+		tris += n / 3
+	return tris
 
 
 ## (sprite arms) The resting arms drawn as pictures put together, one MultiMesh per model and picture.
@@ -3204,23 +3359,27 @@ func _rest_native(b: Array, gh: float) -> Array:
 			r = _native.sprite_arms(inp, PackedInt32Array([0, 0, 0]), params)
 		1:
 			r = _native.rig_arms(inp, PackedInt32Array([0, 0, 0, 0, 0]), params)
-		_:
+		2:
 			r = _native.model_arms(inp, PackedInt32Array([0, 0, 0]), params)
+		_:
+			r = _native.basic_arms(inp, PackedInt32Array([0, 0, 0, 0, 0, 0]), params)
 	return _rest_pieces(b, r)
 
 
 ## (--rest-arms-index) The native's params for a batch `b` of one model's resting arms ([mode, proto name, the rig or
 ## the pictures or the meshes, ...]).
 func _rest_params(b: Array, gh: float) -> PackedFloat32Array:
+	var mode: int = int(b[0])
 	var proto_name: String = b[1]
+	if mode == 1:
+		return _rig_params(b[2] as Dictionary, gh)
+	if mode == 3:
+		return _batch_params(3, proto_name, {}, {}, gh)
 	var lengths: Array = ARM_LENGTHS[ARM_FAMILIES.get(proto_name, "basic")]
-	match int(b[0]):
-		0:
-			var w: Array = (b[2] as Dictionary)["widths"]
-			return PackedFloat32Array([gh, MODEL_SHOULDER, lengths[0], lengths[1], lengths[2], CLAW_DEFAULT,
-				SpriteStandins.FACTORIO_PITCH, HAND_TIP, SPRITE_DEPTH, SPRITE_HAND_DEPTH, w[0], w[1], w[2], ITEM_DROP])
-		1:
-			return _rig_params(b[2] as Dictionary, gh)
+	if mode == 0:
+		var w: Array = (b[2] as Dictionary)["widths"]
+		return PackedFloat32Array([gh, MODEL_SHOULDER, lengths[0], lengths[1], lengths[2], CLAW_DEFAULT,
+			SpriteStandins.FACTORIO_PITCH, HAND_TIP, SPRITE_DEPTH, SPRITE_HAND_DEPTH, w[0], w[1], w[2], ITEM_DROP])
 	var stretch: float = lengths[2]
 	return PackedFloat32Array([MODEL_SHOULDER, HAND_HEIGHT, float(lengths[0]) * stretch, float(lengths[1]) * stretch,
 		lengths[0], lengths[1], 1.0 if held_grip else 0.0, gh, _claw.get(proto_name, 1.0), ITEM_DROP])
@@ -3229,7 +3388,8 @@ func _rest_params(b: Array, gh: float) -> PackedFloat32Array:
 ## (--rest-arms-index) The native result `r` of batch `b`'s arms: its pieces, each cut to its count (a rig's stretch
 ## told once).
 func _rest_pieces(b: Array, r: Array) -> Array:
-	if int(b[0]) == 1:
+	var mode := int(b[0])
+	if mode == 1:
 		var proto_name: String = b[1]
 		if float(r[5]) > 1.0 and not _stretched.has(proto_name):
 			_stretched[proto_name] = true
@@ -3238,10 +3398,11 @@ func _rest_pieces(b: Array, r: Array) -> Array:
 				proto_name, float(rl[0]) + float(rl[1]), float(r[5])])
 	var bufs: Array = r[0]
 	var counts: PackedInt32Array = r[1]
+	var stride := 16 if mode == 3 else 12
 	var out: Array = []
 	for p in bufs.size():
 		var buf: PackedFloat32Array = bufs[p]
-		var n := counts[p] * 12
+		var n := counts[p] * stride
 		out.append(buf if buf.size() == n else buf.slice(0, n))
 	return out
 
@@ -3250,6 +3411,7 @@ func _rest_pieces(b: Array, r: Array) -> Array:
 ## waits for its model (to be tried again).
 func _rest_chunk(c: Vector2i) -> bool:
 	var cv = world.chunks.get(c)
+	_prune_last_poses(c, cv)
 	_rest_put = true
 	_rest_upload[c] = true
 	if cv == null:
@@ -3259,23 +3421,22 @@ func _rest_chunk(c: Vector2i) -> bool:
 		_rest_3d_counts.erase(c)
 		_rest_3d_upload[c] = true
 		return true
+	_ensure_native()
 	var buf := PackedFloat32Array()
 	var sprites := {}  # model name -> [PackedFloat32Array per SpritePiece]
-	var mesh_xfs := {}  # Mesh -> Array[Transform3D]
 	var rig_arms := 0
 	var model_arms := 0
 	var basic_arms := 0
-	var basic_bufs := {}  # (rest_basic_live) Mesh -> PackedFloat32Array, 16 floats an instance (transform, colour)
 	var done := true
-	var saved_gripped := _gripped
-	var saved_grip_at := _grip_at
 	# (--rest-arms-index) The chunk's inserters only; their 3D and picture arms batched per model for the native.
 	var indexed := rest_index
 	var index: RestIndex = _index_for(c, cv) if indexed else null
 	var recs: Array = index.inserters if indexed else cv.entities.values()
-	var nat := indexed and _native != null
+	# (--arm-lod, Light) A chunk whose tiles are a few pixels: its 3D arms rest as the stick (posed in GDScript).
+	var stick := _arm_detail == 2 and _rest_stick_for(c)
+	var nat := indexed and _native != null and not stick
 	var job := nat and rest_job  # (--rest-arms-job)
-	var batches := {}  # (nat) "mode:model" -> [mode, proto name, rig/pictures/meshes, inputs]
+	var batches := {}  # "mode:model" -> [mode, proto name, rig/pictures/meshes, inputs]
 	if nat:
 		var stamp := _rest_stamp()
 		if index.stamp != stamp:
@@ -3317,25 +3478,23 @@ func _rest_chunk(c: Vector2i) -> bool:
 					rig_arms += 1
 				elif row[0] == 2:
 					model_arms += 1
+				elif row[0] == 3:
+					basic_arms += 1
 				continue
 		var pack := ModelLibrary.entity_pack(rec.extra)
 		var model := proto.name + ("@" + pack if pack != "" else "")
 		var pictures := _sprite_set_for(model)
 		if not pictures.is_empty():
-			var pick := _rest_pick_job(rec, proto, job)
+			var pose := _rest_pose_for(rec, proto, job)
+			var angle: float = pose[0]
+			var reach: float = pose[1]
+			var holding: float = pose[3]
 			var lift := _platform_lift(proto.name, rec.dir)
-			if nat:
-				_rest_row(index, batches, rec.unit, 0, model, proto.name, pictures, PackedFloat32Array([rec.pos.x, rec.pos.y,
-					pick.angle(), pick.length(), 0.0, 0.0 if is_nan(lift) else lift]))
-				continue
-			if not sprites.has(model):
-				sprites[model] = [PackedFloat32Array(), PackedFloat32Array(), PackedFloat32Array()]
-			var xf := sprite_cards(proto.name, pictures, rec.pos, Vector3(rec.pos.x + pick.x, _grip_height(), rec.pos.y + pick.y),
-				0.0 if is_nan(lift) else lift)
-			_rest_xf(sprites[model][SpritePiece.BASE], xf[0])
-			_rest_xf(sprites[model][SpritePiece.OPEN], xf[1])
+			var row := PackedFloat32Array([rec.pos.x, rec.pos.y, angle, reach, holding,
+				0.0 if is_nan(lift) else lift])
+			_rest_add(index if nat else null, batches, rec.unit, 0, model, proto.name, pictures, row)
 			continue
-		if rest_box_fallback:
+		if rest_box_fallback or stick:
 			var box_rig: Variant = _rest_rig_for(proto.name, pack)
 			if box_rig == null:
 				done = false
@@ -3348,105 +3507,57 @@ func _rest_chunk(c: Vector2i) -> bool:
 			continue
 		if rig is Dictionary and _rig_has_meshes(rig as Dictionary):
 			var rig_dict := rig as Dictionary
-			var pick := _rest_pick_job(rec, proto, job)
-			if nat:
-				var placed := _rest_placed_job(rec, proto, job)
-				var pb := placed.basis
-				_rest_row(index, batches, rec.unit, 1, model, proto.name, rig_dict, PackedFloat32Array([rec.pos.x, rec.pos.y,
-					pick.angle(), pick.length(), 0.0, pb.x.x, pb.x.y, pb.x.z, pb.y.x, pb.y.y, pb.y.z, pb.z.x, pb.z.y, pb.z.z,
-					placed.origin.x, placed.origin.y, placed.origin.z]))
-				rig_arms += 1
-				continue
-			_rest_scratch_arm.proto_name = proto.name
-			_rest_scratch_arm.base = rec.pos
-			_rest_scratch_arm.dir = rec.dir
-			_rest_scratch_arm.angle = pick.angle()
-			_rest_scratch_arm.reach = pick.length()
-			_rest_scratch_arm.close = 0.0
-			_rest_scratch_arm.item_id = 0
-			_rest_scratch_arm.placed = ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, Vector3(rec.pos.x, 0.0, rec.pos.y))
-			for p in ModelRig.Part.size():
-				(_rest_rig_lists[p] as Array).clear()
-			_draw_rig_arm(_rest_scratch_arm, rig_dict, _rest_rig_lists)
-			var meshes: Array = rig_dict["meshes"]
-			for p in mini(meshes.size(), ModelRig.Part.size()):
-				var m: Variant = meshes[p]
-				if not (m is Mesh):
-					continue
-				var part_xfs: Array = _rest_rig_lists[p]
-				if part_xfs.is_empty():
-					continue
-				var mesh := m as Mesh
-				if not mesh_xfs.has(mesh):
-					mesh_xfs[mesh] = []
-				(mesh_xfs[mesh] as Array).append_array(part_xfs)
+			var pose := _rest_pose_for(rec, proto, job)
+			var angle: float = pose[0]
+			var reach: float = pose[1]
+			var close: float = pose[2]
+			var placed := _rest_placed_job(rec, proto, job)
+			var pb := placed.basis
+			var row := PackedFloat32Array([rec.pos.x, rec.pos.y, angle, reach, close, pb.x.x, pb.x.y, pb.x.z,
+				pb.y.x, pb.y.y, pb.y.z, pb.z.x, pb.z.y, pb.z.z, placed.origin.x, placed.origin.y, placed.origin.z])
+			_rest_add(index if nat else null, batches, rec.unit, 1, model, proto.name, rig_dict, row)
 			rig_arms += 1
 			continue
 		var model_meshes := _rest_model_meshes_for(proto.name, pack)
 		if model_meshes.size() >= 2 and model_meshes[ArmPiece.UPPER] is Mesh and model_meshes[ArmPiece.OPEN] is Mesh:
-			var pick := _rest_pick_job(rec, proto, job)
-			if nat:
-				_rest_row(index, batches, rec.unit, 2, model, proto.name, model_meshes, PackedFloat32Array([rec.pos.x, rec.pos.y,
-					pick.angle(), pick.length(), 0.0]))
-				model_arms += 1
-				continue
-			_rest_scratch_arm.proto_name = proto.name
-			_rest_scratch_arm.base = rec.pos
-			_rest_scratch_arm.dir = rec.dir
-			_rest_scratch_arm.angle = pick.angle()
-			_rest_scratch_arm.reach = pick.length()
-			_rest_scratch_arm.close = 0.0
-			_rest_scratch_arm.item_id = 0
-			for p in ArmPiece.size():
-				(_rest_model_lists[p] as Array).clear()
-			_draw_model_arm(_rest_scratch_arm, _rest_model_lists)
-			for p in [ArmPiece.UPPER, ArmPiece.OPEN]:
-				var part_xfs: Array = _rest_model_lists[p]
-				if part_xfs.is_empty():
-					continue
-				var mesh := model_meshes[p] as Mesh
-				if not mesh_xfs.has(mesh):
-					mesh_xfs[mesh] = []
-				(mesh_xfs[mesh] as Array).append_array(part_xfs)
+			var pose := _rest_pose_for(rec, proto, job)
+			var angle: float = pose[0]
+			var reach: float = pose[1]
+			var holding: float = pose[3]
+			var has_closed := model_meshes.size() > ArmPiece.CLOSED and model_meshes[ArmPiece.CLOSED] is Mesh
+			var use_holding := holding if has_closed else 0.0
+			var row := PackedFloat32Array([rec.pos.x, rec.pos.y, angle, reach, use_holding])
+			_rest_add(index if nat else null, batches, rec.unit, 2, model, proto.name, model_meshes, row)
 			model_arms += 1
 			continue
 		if rest_basic_live and _rest_basic_ready():
-			_rest_basic_arm(basic_bufs, rec, proto)
+			var pose := _rest_pose_for(rec, proto, job)
+			var col := proto.color
+			var row := PackedFloat32Array([rec.pos.x, rec.pos.y, float(pose[0]), float(pose[1]), col.r, col.g, col.b, col.a])
+			_rest_add(index if nat else null, batches, rec.unit, 3, "basic", proto.name, _rest_basic_part_meshes(), row)
 			basic_arms += 1
 			continue
 		_rest_arm(buf, rec, proto, rig if rig is Dictionary else {})
-	_gripped = saved_gripped
-	_grip_at = saved_grip_at
 	if fast and index.rows.size() != rows_before:
 		# (--rest-arms-job) An inserter got its row (its model came): grouped again by the full walk.
 		index.grouped_ok = false
 		return _rest_chunk(c)
-	var native_bufs := {}  # (nat) Mesh -> [PackedFloat32Array, ...] the native's transforms for it
+	var native_bufs := {}  # Mesh -> [PackedFloat32Array, ...] the native's transforms for it
 	if fast:
 		rest_job_calls += 1
 		var counts := _rest_job_native(index, sprites, native_bufs)
 		rig_arms += counts.x
 		model_arms += counts.y
+		basic_arms += counts.z
 	elif job:
 		_rest_group(index)
 	if not batches.is_empty():
 		var gh := _grip_height()
 		for key: String in batches:
 			var nb: Array = batches[key]
+			var mode: int = int(nb[0])
 			var pieces := _rest_native(nb, gh)
-			match int(nb[0]):
-				0:
-					sprites[key.substr(2)] = [pieces[SpritePiece.BASE], pieces[SpritePiece.OPEN], PackedFloat32Array()]
-				1:
-					var meshes: Array = (nb[2] as Dictionary)["meshes"]
-					for p in mini(mini(meshes.size(), ModelRig.Part.size()), pieces.size()):
-						if meshes[p] is Mesh and not (pieces[p] as PackedFloat32Array).is_empty():
-							_rest_mesh_buf(native_bufs, meshes[p], pieces[p])
-				_:
-					var model_meshes: Array = nb[2]
-					for p in [ArmPiece.UPPER, ArmPiece.OPEN]:
-						if not (pieces[p] as PackedFloat32Array).is_empty():
-							_rest_mesh_buf(native_bufs, model_meshes[p], pieces[p])
+			_rest_store_pieces(mode, key, nb[2], pieces, sprites, native_bufs)
 	if buf.is_empty():
 		_rest.erase(c)
 	else:
@@ -3455,23 +3566,22 @@ func _rest_chunk(c: Vector2i) -> bool:
 		_rest_sprites.erase(c)
 	else:
 		_rest_sprites[c] = sprites
-	if mesh_xfs.is_empty() and native_bufs.is_empty() and basic_bufs.is_empty():
+	if native_bufs.is_empty():
 		_rest_3d_pending.erase(c)
 		_rest_3d_counts.erase(c)
 		if _rest_3d_mmis.has(c) or _rest_3d_bufs.has(c):
 			_rest_3d_upload[c] = true
 	else:
 		var packed := {}
-		for mesh_key: Variant in mesh_xfs:
-			packed[mesh_key] = _pack_xforms_12(mesh_xfs[mesh_key] as Array)
 		for mesh_key: Variant in native_bufs:
 			var parts: Array = native_bufs[mesh_key]
-			var into: PackedFloat32Array = packed.get(mesh_key, PackedFloat32Array())
-			for part: PackedFloat32Array in parts:
-				into.append_array(part)
-			packed[mesh_key] = into
-		for mesh_key: Variant in basic_bufs:
-			packed[mesh_key] = basic_bufs[mesh_key]
+			if parts.size() == 1:
+				packed[mesh_key] = parts[0]
+			else:
+				var into := PackedFloat32Array()
+				for part: PackedFloat32Array in parts:
+					into.append_array(part)
+				packed[mesh_key] = into
 		_rest_3d_pending[c] = packed
 		_rest_3d_counts[c] = [rig_arms, model_arms, basic_arms]
 		_rest_3d_upload[c] = true
@@ -3482,27 +3592,45 @@ func _rest_chunk(c: Vector2i) -> bool:
 ## _update_rest's "every chunk again"): the packs, the models read, the eprops, the grip's height and the switches.
 func _rest_stamp() -> Array:
 	return [ModelLibrary.ModelPacks.version, _model_ver(), eprops.size(), _grip_height(), rest_box_fallback,
-		sprite_arms, held_grip, _sprite_version]
+		sprite_arms, held_grip, rest_basic_live, _sprite_version, keep_last_pose]
 
 
-## (--rest-arms-index) One resting arm's native inputs `row` kept in the index and put in its batch.
-func _rest_row(index: RestIndex, batches: Dictionary, unit: int, mode: int, model: String, proto_name: String, what: Variant,
-		row: PackedFloat32Array) -> void:
-	var nb := _rest_batch(batches, mode, model, proto_name, what)
-	index.rows[unit] = [mode, model, proto_name, what, row, "%d:%s" % [mode, model]]
-	var inp: PackedFloat32Array = nb[3]
-	inp.append_array(row)
-	nb[3] = inp
-
-
-## (--rest-arms-index) The batch of one model's resting arms of one mode, made when missing.
-static func _rest_batch(batches: Dictionary, mode: int, model: String, proto_name: String, what: Variant) -> Array:
+## Queues one resting arm's native input `row` into `batches` (and records it in `index.rows` when indexed).
+static func _rest_add(index: RestIndex, batches: Dictionary, unit: int, mode: int, model: String, proto_name: String,
+		what: Variant, row: PackedFloat32Array) -> void:
 	var key := "%d:%s" % [mode, model]
 	var nb: Variant = batches.get(key)
 	if nb == null:
 		nb = [mode, proto_name, what, PackedFloat32Array()]
 		batches[key] = nb
-	return nb
+	if index != null:
+		index.rows[unit] = [mode, model, proto_name, what, row, key]
+	var inp: PackedFloat32Array = nb[3]
+	inp.append_array(row)
+	nb[3] = inp
+
+
+## Stores the native piece buffers from a resting arm batch into `sprites` / `native_bufs`.
+static func _rest_store_pieces(mode: int, batch_key: String, what: Variant, pieces: Array, sprites: Dictionary,
+		native_bufs: Dictionary) -> void:
+	match mode:
+		0:
+			sprites[batch_key.substr(2)] = [pieces[SpritePiece.BASE], pieces[SpritePiece.OPEN], PackedFloat32Array()]
+		1:
+			var meshes: Array = (what as Dictionary)["meshes"]
+			for p in mini(mini(meshes.size(), ModelRig.Part.size()), pieces.size()):
+				if meshes[p] is Mesh and not (pieces[p] as PackedFloat32Array).is_empty():
+					_rest_mesh_buf(native_bufs, meshes[p], pieces[p])
+		2:
+			var model_meshes: Array = what
+			for p in [ArmPiece.UPPER, ArmPiece.OPEN]:
+				if not (pieces[p] as PackedFloat32Array).is_empty():
+					_rest_mesh_buf(native_bufs, model_meshes[p], pieces[p])
+		3:
+			var part_meshes: Array = what
+			for p in mini(part_meshes.size(), pieces.size()):
+				if not (pieces[p] as PackedFloat32Array).is_empty():
+					_rest_mesh_buf(native_bufs, part_meshes[p], pieces[p])
 
 
 ## (--rest-arms-job) The index's rows grouped per batch in the chunk's order (index.grouped), the inserters with no
@@ -3538,9 +3666,9 @@ static func _rest_group(index: RestIndex) -> void:
 
 ## (--rest-arms-job) Every grouped batch's resting arms in one InserterArmsNative.rest_batches call (live arms left
 ## out there), their pieces put in `sprites` and `native_bufs` as the batch loop of _rest_chunk does, in the order
-## that loop meets them (a batch's first arm not drawn live). Returns (rig arms, model arms) posed.
-func _rest_job_native(index: RestIndex, sprites: Dictionary, native_bufs: Dictionary) -> Vector2i:
-	var counts := Vector2i.ZERO
+## that loop meets them (a batch's first arm not drawn live). Returns (rig arms, model arms, basic arms) posed.
+func _rest_job_native(index: RestIndex, sprites: Dictionary, native_bufs: Dictionary) -> Vector3i:
+	var counts := Vector3i.ZERO
 	if index.grouped.is_empty():
 		return counts
 	var gh := _grip_height()
@@ -3564,21 +3692,13 @@ func _rest_job_native(index: RestIndex, sprites: Dictionary, native_bufs: Dictio
 		var mode: int = g[1]
 		var b := [mode, g[2], g[3]]
 		var pieces := _rest_pieces(b, entry[0])
-		match mode:
-			0:
-				sprites[(g[0] as String).substr(2)] = [pieces[SpritePiece.BASE], pieces[SpritePiece.OPEN], PackedFloat32Array()]
-			1:
-				counts.x += int(entry[1])
-				var meshes: Array = (g[3] as Dictionary)["meshes"]
-				for p in mini(mini(meshes.size(), ModelRig.Part.size()), pieces.size()):
-					if meshes[p] is Mesh and not (pieces[p] as PackedFloat32Array).is_empty():
-						_rest_mesh_buf(native_bufs, meshes[p], pieces[p])
-			_:
-				counts.y += int(entry[1])
-				var model_meshes: Array = g[3]
-				for p in [ArmPiece.UPPER, ArmPiece.OPEN]:
-					if not (pieces[p] as PackedFloat32Array).is_empty():
-						_rest_mesh_buf(native_bufs, model_meshes[p], pieces[p])
+		if mode == 1:
+			counts.x += int(entry[1])
+		elif mode == 2:
+			counts.y += int(entry[1])
+		elif mode == 3:
+			counts.z += int(entry[1])
+		_rest_store_pieces(mode, g[0] as String, g[3], pieces, sprites, native_bufs)
 	return counts
 
 
@@ -3631,6 +3751,64 @@ func _rest_pick_vec(rec, proto: ProtoDB.EntityProto) -> Vector2:
 	return _turn(pick, rec.dir)
 
 
+## (Q14) Resting pose [angle, reach, close, holding] for `rec`: the last live pose when kept and
+## `rec.dir` still matches, else the default empty-hand pose over its pickup point.
+func _rest_pose_for(rec, proto: ProtoDB.EntityProto, job := false) -> Array:
+	if keep_last_pose and not _last_pose.is_empty():
+		var uid: int = int(rec.get("unit", -1)) if rec is Dictionary else rec.unit
+		var saved: Variant = _last_pose.get(uid)
+		if saved != null:
+			var arr := saved as Array
+			if int(arr[4]) == rec.dir:
+				return arr
+			var chunk: Vector2i = rec.get("chunk", Vector2i.ZERO) if rec is Dictionary else rec.chunk
+			_erase_last_pose(uid, chunk)
+	var pick := _rest_pick_job(rec, proto, job)
+	return [pick.angle(), pick.length(), 0.0, 0.0]
+
+
+func _save_last_pose(unit: int, chunk: Vector2i, angle: float, reach: float, close: float, holding: float, dir: int) -> void:
+	_last_pose[unit] = [angle, reach, close, holding, dir]
+	var set_v: Variant = _last_pose_chunks.get(chunk)
+	if set_v == null:
+		_last_pose_chunks[chunk] = {unit: true}
+	else:
+		(set_v as Dictionary)[unit] = true
+
+
+func _erase_last_pose(unit: int, chunk: Vector2i) -> void:
+	_last_pose.erase(unit)
+	var set_v: Variant = _last_pose_chunks.get(chunk)
+	if set_v is Dictionary:
+		var d := set_v as Dictionary
+		d.erase(unit)
+		if d.is_empty():
+			_last_pose_chunks.erase(chunk)
+
+
+func _prune_last_poses(c: Vector2i, cv) -> void:
+	var set_v: Variant = _last_pose_chunks.get(c)
+	if not (set_v is Dictionary):
+		return
+	var d := set_v as Dictionary
+	if cv == null:
+		for u in d:
+			_last_pose.erase(u)
+		_last_pose_chunks.erase(c)
+		return
+	for u in d.keys():
+		var rec = cv.entities.get(u)
+		var saved: Variant = _last_pose.get(u)
+		if rec == null or saved == null or int((saved as Array)[4]) != rec.dir:
+			_last_pose.erase(u)
+			d.erase(u)
+			var idx: RestIndex = _rest_index.get(c)
+			if idx != null and idx.rows.erase(u):
+				idx.grouped_ok = false
+	if d.is_empty():
+		_last_pose_chunks.erase(c)
+
+
 static func _rig_has_meshes(rig: Dictionary) -> bool:
 	var meshes: Variant = rig.get("meshes")
 	if not (meshes is Array):
@@ -3679,41 +3857,15 @@ func _rest_model_meshes_for(proto_name: String, pack: String) -> Array:
 	return meshes as Array
 
 
-static func _pack_xforms_12(xforms: Array) -> PackedFloat32Array:
-	var buf := PackedFloat32Array()
-	buf.resize(xforms.size() * 12)
-	var o := 0
-	for i in xforms.size():
-		var t: Transform3D = xforms[i]
-		var b := t.basis
-		buf[o] = b.x.x
-		buf[o + 1] = b.y.x
-		buf[o + 2] = b.z.x
-		buf[o + 3] = t.origin.x
-		buf[o + 4] = b.x.y
-		buf[o + 5] = b.y.y
-		buf[o + 6] = b.z.y
-		buf[o + 7] = t.origin.y
-		buf[o + 8] = b.x.z
-		buf[o + 9] = b.y.z
-		buf[o + 10] = b.z.z
-		buf[o + 11] = t.origin.z
-		o += 12
-	return buf
-
-
-static func _rest_xf(buf: PackedFloat32Array, t: Transform3D) -> void:
-	var b := t.basis
-	buf.append_array([b.x.x, b.y.x, b.z.x, t.origin.x, b.x.y, b.y.y, b.z.y, t.origin.y, b.x.z, b.y.z, b.z.z, t.origin.z])
-
-
 ## (rest arms) One inserter's arm at rest into `buf`: from its shoulder (a rig's, or the base's top) through the
-## elbow the IK gives to its grip over the pickup point (eprops `ip`, turned by its direction).
+## elbow the IK gives to its grip over its last live pose (Q14) or default pickup point (eprops `ip`).
 func _rest_arm(buf: PackedFloat32Array, rec, proto: ProtoDB.EntityProto, rig: Dictionary) -> void:
-	var pick := _rest_pick_vec(rec, proto)
-	var turn := Basis(Vector3.UP, -pick.angle())
+	var pose := _rest_pose_for(rec, proto)
+	var angle: float = pose[0]
+	var reach: float = pose[1]
+	var turn := Basis(Vector3.UP, -angle)
 	var out := turn * Vector3.RIGHT
-	var grip_at := Vector3(rec.pos.x, _grip_height(), rec.pos.y) + out * pick.length()
+	var grip_at := Vector3(rec.pos.x, _grip_height(), rec.pos.y) + out * reach
 	var shoulder: Vector3
 	var upper: float
 	var fore: float
@@ -3753,30 +3905,12 @@ func _rest_basic_ready() -> bool:
 	return true
 
 
-## (rest_basic_live) One resting arm with no arm model drawn as its live arm is (_draw_arm, Mode.BASIC) at its pickup,
-## the hand empty: each part's transform and colour (_part_color of the prototype's colour, as _fill_xforms_colored
-## writes them) added to `bufs` under the live part's mesh.
-func _rest_basic_arm(bufs: Dictionary, rec, proto: ProtoDB.EntityProto) -> void:
-	var pick := _rest_pick_vec(rec, proto)
-	_rest_scratch_arm.proto_name = proto.name
-	_rest_scratch_arm.base = rec.pos
-	_rest_scratch_arm.dir = rec.dir
-	_rest_scratch_arm.angle = pick.angle()
-	_rest_scratch_arm.reach = pick.length()
-	_rest_scratch_arm.close = 0.0
-	_rest_scratch_arm.item_id = 0
+func _rest_basic_part_meshes() -> Array:
+	var out: Array = []
+	out.resize(Part.size())
 	for p in Part.size():
-		(_rest_basic_lists[p] as Array).clear()
-	_draw_arm(_rest_scratch_arm, _rest_basic_lists)
-	for p in Part.size():
-		var mesh := (_parts[p] as MultiMeshInstance3D).multimesh.mesh
-		var c := _part_color(p, proto.color)
-		var into: PackedFloat32Array = bufs.get(mesh, PackedFloat32Array())
-		for t: Transform3D in (_rest_basic_lists[p] as Array):
-			var b := t.basis
-			into.append_array([b.x.x, b.y.x, b.z.x, t.origin.x, b.x.y, b.y.y, b.z.y, t.origin.y, b.x.z, b.y.z, b.z.z,
-				t.origin.z, c.r, c.g, c.b, c.a])
-		bufs[mesh] = into
+		out[p] = (_parts[p] as MultiMeshInstance3D).multimesh.mesh
+	return out
 
 
 ## (handoff) The simulation's takes and puts (belt_items.gd take_hands: [why, inserter, tick, uid, x, z]):
@@ -3784,12 +3918,12 @@ func _rest_basic_arm(bufs: Dictionary, rec, proto: ProtoDB.EntityProto) -> void:
 func _take_meets(list: Array) -> void:
 	for h: Array in list:
 		var why := int(h[0])
-		if why != BeltSimConst.HAND_TAKEN and why != BeltSimConst.HAND_PUT:
+		if why != HAND_TAKEN and why != HAND_PUT:
 			continue
 		var arm: Arm = _arms.get(int(h[1]))
 		if arm == null or is_nan(float(h[4])):
 			continue
-		var m := [float(h[2]), int(h[3]), float(h[4]), float(h[5]), why == BeltSimConst.HAND_TAKEN]
+		var m := [float(h[2]), int(h[3]), float(h[4]), float(h[5]), why == HAND_TAKEN]
 		var i := arm.meets.size()
 		while i > 0 and float(arm.meets[i - 1][0]) > m[0]:
 			i -= 1
@@ -3836,7 +3970,7 @@ func _steer(arm: Arm, t: float) -> void:
 ## (--inserter-arms-trace) This frame: {"f": frame, "ms": wall msec, "T": the game tick the arms stand
 ## for (belt clock: the drawn tick; wall clock: where the update interpolation is between the last two
 ## updates' ticks), "B": the belts' drawn tick or -1, "us": the arms' cost this frame, "a": [unit, hand
-## x, hand y (tiles), held item, ...]}.
+## x, hand y (tiles), held item, ...], "c": [unit, held count drawn, ...] (hands holding something)}.
 func _write_trace(usec: int, t: float) -> void:
 	var stands: float
 	if belt_clock:
@@ -3845,12 +3979,15 @@ func _write_trace(usec: int, t: float) -> void:
 		stands = lerpf(float(_prev_frame_tick), float(_frame_tick), t) if _frame_tick >= 0 else -1.0
 	var belt_tick: float = belts.drawn_tick() if belts != null and belts.has_method("drawn_tick") else -1.0
 	var parts := PackedStringArray()
+	var counts := PackedStringArray()
 	for unit in _arms:
 		var arm: Arm = _arms[unit]
 		var hand := arm.base + Swing.hand_pos(arm.angle, arm.reach)
 		parts.append("%d,%.3f,%.3f,%d" % [unit, hand.x, hand.y, arm.item_id])
-	_trace.store_line('{"f":%d,"ms":%d,"T":%.2f,"B":%.2f,"us":%d,"a":[%s]}' % [
-		_frames, Time.get_ticks_msec(), stands, belt_tick, usec, ",".join(parts)])
+		if arm.item_id > 0:
+			counts.append("%d,%d" % [unit, arm.item_count])
+	_trace.store_line('{"f":%d,"ms":%d,"T":%.2f,"B":%.2f,"us":%d,"a":[%s],"c":[%s]}' % [
+		_frames, Time.get_ticks_msec(), stands, belt_tick, usec, ",".join(parts), ",".join(counts)])
 
 
 var _rigs_packs := -1
@@ -3863,7 +4000,6 @@ func _rig_for(proto_name: String):
 		_rigs_packs = ModelLibrary.ModelPacks.version
 	elif _rigs_packs != ModelLibrary.ModelPacks.version:
 		_rigs_packs = ModelLibrary.ModelPacks.version
-		_scratch_rig_lists.clear()
 		for rig_entry: Variant in _rigs.values():
 			if rig_entry is Dictionary:
 				for mmi: Variant in (rig_entry as Dictionary).get("mmis", []):
@@ -3930,77 +4066,26 @@ func held_at(arm: Arm, wrist: Vector3) -> Vector3:
 	return wrist - Vector3(0.0, ITEM_DROP, 0.0)
 
 
-## Adds one arm's rig part transforms to `lists` (indexed by ModelRig.Part); returns where the held
-## item hangs from (as the other arms' wrists). Each part's mesh is relative to its joint in the rest
-## pose, so a part is drawn turned from its rest direction to where the IK puts it, about its joint.
+## Adds one arm's rig part transforms to `lists` (indexed by ModelRig.Part) via InserterArmsNative; returns where
+## the held item hangs from.
 func _draw_rig_arm(arm: Arm, rig: Dictionary, lists: Array) -> Vector3:
-	var turn := Basis(Vector3.UP, -arm.angle)
-	var out := turn * Vector3.RIGHT
-	var across := turn * Vector3.BACK
-	var hinge: Vector3 = rig["hinge"]
-	var pivot_rest: Vector3 = rig["pivot"]
-	var shoulder_rest: Vector3 = rig["shoulder"]
-	var elbow_rest: Vector3 = rig["elbow"]
-	var grip_rest: Vector3 = rig["grip"]
-	var lengths: Array = rig["lengths"]
-	var heads: Array = rig["heads"]
-	# The turntable yaws about its joint, where the base model has it, to face the hand.
-	var table := aim(Vector3.UP, hinge, Vector3.UP, across)
-	var pivot := arm.placed * pivot_rest
-	var shoulder := pivot + table * (shoulder_rest - pivot_rest)
-	var grip := Vector3(arm.base.x, _grip_height(), arm.base.y) + out * arm.reach
-	var upper: float = lengths[0]
-	var fore: float = lengths[1]
-	var stretch := 1.0
-	var need := shoulder.distance_to(grip)
-	if need > (upper + fore) * RIG_REACH:
-		stretch = need / ((upper + fore) * RIG_REACH)
-		if not _stretched.has(arm.proto_name):
-			_stretched[arm.proto_name] = true
-			print("[inserters] %s: the model's arm (%.3f) is shorter than the hand's reach (%.3f): stretched to reach" % [
-				arm.proto_name, upper + fore, need])
-	var elbow := _elbow(shoulder, grip, out, upper * stretch, fore * stretch)
-	var lower_dir := elbow_rest - shoulder_rest
-	var upper_dir := grip_rest - elbow_rest
-	var lower_turn := aim(lower_dir, hinge, elbow - shoulder, across) * along(lower_dir, stretch)
-	var upper_turn := aim(upper_dir, hinge, grip - elbow, across) * along(upper_dir, stretch)
-	if heads[ModelRig.Part.TURNTABLE] != null:
-		lists[ModelRig.Part.TURNTABLE].append(Transform3D(table, pivot))
-	lists[ModelRig.Part.LOWER].append(Transform3D(lower_turn, shoulder))
-	lists[ModelRig.Part.UPPER].append(Transform3D(upper_turn, elbow))
-	var axes: Array = rig["axes"]
-	# (--inserter-grip) Closed onto the held item's sides, not till they meet through it.
-	var angles: Array = rig.get("grip_angles", rig["angles"]) if held_grip else rig["angles"]
-	for p in [ModelRig.Part.PINCER_A, ModelRig.Part.PINCER_B]:
-		if heads[p] == null or angles[p] == null:
-			continue
-		var head: Vector3 = heads[p]
-		var shut := Basis(axes[p] as Vector3, float(angles[p]) * arm.close)
-		lists[p].append(Transform3D(upper_turn * shut, elbow + upper_turn * (head - elbow_rest)))
-	_gripped = held_grip
-	_grip_at = grip
-	return grip + Vector3(0.0, ITEM_DROP, 0.0)
-
-
-## The turn taking a part whose bone points along `rest_dir`, bending about `rest_hinge`, to point
-## along `dir` bending about `hinge` (both frames: bone, hinge made square to it, and their cross).
-static func aim(rest_dir: Vector3, rest_hinge: Vector3, dir: Vector3, hinge: Vector3) -> Basis:
-	return _frame(dir, hinge) * _frame(rest_dir, rest_hinge).inverse()
-
-
-static func _frame(dir: Vector3, hinge: Vector3) -> Basis:
-	var y := dir.normalized()
-	var z := (hinge - y * hinge.dot(y)).normalized()
-	return Basis(y.cross(z), y, z)
-
-
-## A stretch by `s` along `dir` (and none across it).
-static func along(dir: Vector3, s: float) -> Basis:
-	if is_equal_approx(s, 1.0):
-		return Basis.IDENTITY
-	var d := dir.normalized()
-	var k := s - 1.0
-	return Basis(Vector3.RIGHT + d * (d.x * k), Vector3.UP + d * (d.y * k), Vector3.BACK + d * (d.z * k))
+	var nat := _ensure_native()
+	var p := arm.placed
+	var inp := PackedFloat32Array([arm.base.x, arm.base.y, arm.angle, arm.reach, arm.close,
+		p.basis.x.x, p.basis.x.y, p.basis.x.z, p.basis.y.x, p.basis.y.y, p.basis.y.z,
+		p.basis.z.x, p.basis.z.y, p.basis.z.z, p.origin.x, p.origin.y, p.origin.z])
+	var r: Array = nat.rig_arms(inp, PackedInt32Array([0, 0, 0, 0, 0]), _rig_params(rig, _grip_height()))
+	_say_stretched(arm.proto_name, rig, float(r[5]))
+	var bufs: Array = r[0]
+	var counts: PackedInt32Array = r[1]
+	for i in mini(lists.size(), bufs.size()):
+		if counts[i] > 0:
+			(lists[i] as Array).append(_buf_xf(bufs[i], 0))
+	var wr: PackedFloat32Array = r[2]
+	var gr: PackedFloat32Array = r[3]
+	_gripped = bool(r[4])
+	_grip_at = Vector3(gr[0], gr[1], gr[2])
+	return Vector3(wr[0], wr[1], wr[2])
 
 
 ## (sprite arms) Each prototype's pictures, read once: proto name -> {"meshes": [a unit QuadMesh per SpritePiece
@@ -4020,7 +4105,6 @@ func _sprite_set_for(name: String) -> Dictionary:
 	if _sprite_version != ModelLibrary.ModelPacks.version:
 		_sprite_version = ModelLibrary.ModelPacks.version
 		_sprite_known.clear()
-		_scratch_sprite_lists.clear()
 		for list: Dictionary in [_sprite_mmis, _sprite_rest_mmis]:
 			for mmis: Array in list.values():
 				for mmi in mmis:
@@ -4099,74 +4183,6 @@ static func _platform_lift(proto: String, dir: int, force := false) -> float:
 	return (card as QuadMesh).center_offset.z if card is QuadMesh else NAN
 
 
-## (sprite arms) Adds one arm's cards to `lists` (by SpritePiece); returns where the held item hangs from (its
-## grip is set, as Wube's arm's: the item's middle there).
-func _draw_sprite_arm(arm: Arm, pictures: Dictionary, lists: Array) -> Vector3:
-	if is_nan(arm.card_lift):
-		arm.card_lift = _platform_lift(arm.proto_name, arm.dir)
-	var out := Basis(Vector3.UP, -arm.angle) * Vector3.RIGHT
-	var grip := Vector3(arm.base.x, _grip_height(), arm.base.y) + out * arm.reach
-	var hand: int = SpritePiece.CLOSED if arm.item_id > 0 else SpritePiece.OPEN
-	var xf := sprite_cards(arm.proto_name, pictures, arm.base, grip, 0.0 if is_nan(arm.card_lift) else arm.card_lift, hand)
-	lists[SpritePiece.BASE].append(xf[0])
-	lists[hand].append(xf[1])
-	arm.sprite_xf = [xf[0], xf[1], hand]
-	_gripped = true
-	_grip_at = grip
-	return grip + Vector3(0.0, ITEM_DROP, 0.0)
-
-
-## (sprite arms) Factorio's two pictures for an arm on the inserter at `base` (tiles) with its grip at `grip`:
-## [the base piece's Transform3D, the hand's] for unit quads, from the 3D arm's shoulder through its IK elbow to
-## the grip (the claw's picture HAND_TIP on past it), projected along Factorio's camera onto the platform card's
-## plane, each piece the picture's width across and in front of the card by `lift` and SPRITE_DEPTH /
-## SPRITE_HAND_DEPTH (more where a piece would reach under the ground). Its picture's top at the far end.
-static func sprite_cards(proto: String, pictures: Dictionary, base: Vector2, grip: Vector3, lift: float, hand: int = SpritePiece.OPEN) -> Array:
-	var lengths: Array = ARM_LENGTHS[ARM_FAMILIES.get(proto, "basic")]
-	var shoulder := Vector3(base.x, MODEL_SHOULDER, base.y)
-	var flat := grip - shoulder
-	var out := Vector3(flat.x, 0.0, flat.z).normalized() if Vector2(flat.x, flat.z).length() > 0.001 else Vector3.RIGHT
-	var elbow := _elbow(shoulder, grip, out, float(lengths[0]) * float(lengths[2]), float(lengths[1]) * float(lengths[2]) * CLAW_DEFAULT)
-	var pitch := deg_to_rad(SpriteStandins.FACTORIO_PITCH)
-	var up := Vector3(0.0, cos(pitch), -sin(pitch))
-	var facing := Vector3(0.0, sin(pitch), cos(pitch))
-	var centre := Vector3(base.x, 0.0, base.y)
-	var s := _on_card(shoulder, centre, up)
-	var e := _on_card(elbow, centre, up)
-	var g := _on_card(grip, centre, up)
-	var tip := g + (g - e) * (HAND_TIP / (1.0 - HAND_TIP))
-	var widths: Array = pictures["widths"]
-	# (Both pieces kept above the ground: the lowest corner, along the facing, which lifts as it comes forward.)
-	var low := INF
-	for piece: Array in [[s, e, float(widths[SpritePiece.BASE])], [e, tip, float(widths[hand])]]:
-		var across: Vector3 = _across(piece[1] - piece[0], facing) * (float(piece[2]) * 0.5)
-		for end: Vector3 in [piece[0], piece[1]]:
-			low = minf(low, minf((end + across).y, (end - across).y))
-	var d := maxf(lift, (0.02 - low) / sin(pitch))
-	return [_card_xf(s, e, float(widths[SpritePiece.BASE]), facing, d + SPRITE_DEPTH),
-		_card_xf(e, tip, float(widths[hand]), facing, d + SPRITE_HAND_DEPTH)]
-
-
-## A point moved along Factorio's camera onto the card plane through `centre` (the entity's middle on the ground).
-static func _on_card(p: Vector3, centre: Vector3, up: Vector3) -> Vector3:
-	var d := p - centre
-	return centre + Vector3(d.x, 0.0, 0.0) + up * d.dot(up)
-
-
-static func _across(along: Vector3, facing: Vector3) -> Vector3:
-	var a := along.cross(facing)
-	return a.normalized() if a.length() > 1e-5 else Vector3.RIGHT
-
-
-## A unit quad from `a` (its picture's bottom) to `b` (its top), `width` across, facing the camera, `depth` in
-## front of the plane.
-static func _card_xf(a: Vector3, b: Vector3, width: float, facing: Vector3, depth: float) -> Transform3D:
-	var along := b - a
-	if along.length() < 0.01:
-		along = Vector3(0.0, 0.01, 0.0)
-	return Transform3D(Basis(_across(along, facing) * width, along, facing), (a + b) * 0.5 + facing * depth)
-
-
 ## (The model preview, M7) Inserter model `name` (`name@builtin:factorio`, or one the Factorio pack wins for)'s
 ## arm as Factorio's pictures with its hand at `hand` (tiles from its middle, facing north: x east, y south),
 ## `holding` an item: posed_pieces' form ({"pieces": [[QuadMesh, Transform3D], ...], "grip", "gripped", "wrist",
@@ -4178,105 +4194,24 @@ static func sprite_arm_pose(name: String, hand: Vector2, holding: bool, dir := 0
 	var pictures := sprite_set(name, name.ends_with("@" + ModelLibrary.ModelPacks.FACTORIO_ID))
 	if pictures.is_empty():
 		return {}
+	var nat := _get_native()
 	var proto := ModelLibrary.file_of(name)
 	var lift := _platform_lift(proto, dir, true)
-	var grip := Vector3(hand.x, GRIP_HEIGHT, hand.y)
 	var piece: int = SpritePiece.CLOSED if holding else SpritePiece.OPEN
-	var xf := sprite_cards(proto, pictures, Vector2.ZERO, grip, 0.0 if is_nan(lift) else lift, piece)
-	return {"pieces": [[pictures["meshes"][SpritePiece.BASE], xf[0]], [pictures["meshes"][piece], xf[1]]], "grip": grip,
-		"gripped": true, "wrist": grip + Vector3(0.0, ITEM_DROP, 0.0), "turn": Basis(Vector3.UP, -hand.angle()), "cards": true}
-
-
-## Fills a MultiMesh with `xforms`, growing it as needed.
-static func _fill(mm: MultiMesh, xforms: Array) -> void:
-	if mm.instance_count < xforms.size():
-		mm.instance_count = maxi(xforms.size(), mm.instance_count * 2)
-	mm.visible_instance_count = xforms.size()
-	for i in xforms.size():
-		mm.set_instance_transform(i, xforms[i])
-
-
-## Fills a MultiMesh with `xforms`, using fast bulk buffer upload or per-instance fallback.
-func _fill_xforms(mm: MultiMesh, xforms: Array) -> void:
-	if mm.instance_count < xforms.size():
-		mm.instance_count = maxi(xforms.size(), maxi(mm.instance_count * 2, 16))
-	mm.visible_instance_count = xforms.size()
-	if xforms.is_empty():
-		return
-	if not fast_upload:
-		for i in xforms.size():
-			mm.set_instance_transform(i, xforms[i] as Transform3D)
-		return
-	var rid := mm.get_rid()
-	var needed := mm.instance_count * 12
-	var buf: PackedFloat32Array = _upload_bufs.get(rid, PackedFloat32Array())
-	if buf.size() != needed:
-		buf.resize(needed)
-	var o := 0
-	for i in xforms.size():
-		var t: Transform3D = xforms[i]
-		var b := t.basis
-		buf[o] = b.x.x
-		buf[o + 1] = b.y.x
-		buf[o + 2] = b.z.x
-		buf[o + 3] = t.origin.x
-		buf[o + 4] = b.x.y
-		buf[o + 5] = b.y.y
-		buf[o + 6] = b.z.y
-		buf[o + 7] = t.origin.y
-		buf[o + 8] = b.x.z
-		buf[o + 9] = b.y.z
-		buf[o + 10] = b.z.z
-		buf[o + 11] = t.origin.z
-		o += 12
-	_upload_bufs[rid] = buf
-	RenderingServer.multimesh_set_buffer(rid, buf)
-
-
-## Fills a MultiMesh with `xforms` and `colors` (stride 16), using fast bulk buffer upload or fallback.
-func _fill_xforms_colored(mm: MultiMesh, xforms: Array, colors: Array[Color], per_arm: int, part: int = -1) -> void:
-	if mm.instance_count < xforms.size():
-		mm.instance_count = maxi(xforms.size(), maxi(mm.instance_count * 2, 16))
-	mm.visible_instance_count = xforms.size()
-	if xforms.is_empty():
-		return
-	if not fast_upload:
-		for i in xforms.size():
-			var arm_col: Color = colors[i if per_arm == 1 else i >> 1]
-			var c: Color = _part_color(part, arm_col) if part >= 0 else arm_col
-			mm.set_instance_transform(i, xforms[i] as Transform3D)
-			mm.set_instance_color(i, c)
-		return
-	var rid := mm.get_rid()
-	var needed := mm.instance_count * 16
-	var buf: PackedFloat32Array = _upload_bufs.get(rid, PackedFloat32Array())
-	if buf.size() != needed:
-		buf.resize(needed)
-	var o := 0
-	for i in xforms.size():
-		var t: Transform3D = xforms[i]
-		var b := t.basis
-		var arm_col: Color = colors[i if per_arm == 1 else i >> 1]
-		var c: Color = _part_color(part, arm_col) if part >= 0 else arm_col
-		buf[o] = b.x.x
-		buf[o + 1] = b.y.x
-		buf[o + 2] = b.z.x
-		buf[o + 3] = t.origin.x
-		buf[o + 4] = b.x.y
-		buf[o + 5] = b.y.y
-		buf[o + 6] = b.z.y
-		buf[o + 7] = t.origin.y
-		buf[o + 8] = b.x.z
-		buf[o + 9] = b.y.z
-		buf[o + 10] = b.z.z
-		buf[o + 11] = t.origin.z
-		buf[o + 12] = c.r
-		buf[o + 13] = c.g
-		buf[o + 14] = c.b
-		buf[o + 15] = c.a
-		o += 16
-	_upload_bufs[rid] = buf
-	RenderingServer.multimesh_set_buffer(rid, buf)
+	var lengths: Array = ARM_LENGTHS[ARM_FAMILIES.get(proto, "basic")]
+	var w: Array = pictures["widths"]
+	var inp := PackedFloat32Array([0.0, 0.0, hand.angle(), hand.length(), 1.0 if holding else 0.0,
+		0.0 if is_nan(lift) else lift])
+	var params := PackedFloat32Array([GRIP_HEIGHT, MODEL_SHOULDER, lengths[0], lengths[1], lengths[2], CLAW_DEFAULT,
+		SpriteStandins.FACTORIO_PITCH, HAND_TIP, SPRITE_DEPTH, SPRITE_HAND_DEPTH, w[0], w[1], w[2], ITEM_DROP])
+	var r: Array = nat.sprite_arms(inp, PackedInt32Array([0, 0, 0]), params)
+	var bufs: Array = r[0]
+	var wr: PackedFloat32Array = r[2]
+	var gr: PackedFloat32Array = r[3]
+	return {"pieces": [[pictures["meshes"][SpritePiece.BASE], _buf_xf(bufs[SpritePiece.BASE], 0)],
+		[pictures["meshes"][piece], _buf_xf(bufs[piece], 0)]],
+		"grip": Vector3(gr[0], gr[1], gr[2]), "gripped": bool(r[4]),
+		"wrist": Vector3(wr[0], wr[1], wr[2]), "turn": Basis(Vector3.UP, -hand.angle()), "cards": true}
 
 
 ## The arm pieces of an inserter prototype, made on first use; null without the models.
@@ -4285,7 +4220,6 @@ func _pieces_for(proto_name: String):
 	# takes its arm too (ModelPacks.PREFIX_FAMILIES): the pieces are made again from the new models.
 	if _parts_packs != ModelLibrary.ModelPacks.version:
 		_parts_packs = ModelLibrary.ModelPacks.version
-		_scratch_model_lists.clear()
 		for pieces in _model_parts.values():
 			if pieces != null:
 				for mmi in pieces:
@@ -4356,14 +4290,33 @@ static func cycle_of(proto_name: String, x := {}) -> Dictionary:
 	return {"pick": pick, "drop": drop, "omega": speeds[0], "v": speeds[1]}
 
 
+static var _resting_cache := {}  # model name -> Array of [Mesh, Transform3D]
+static var _resting_packs_ver := -1
+static var _resting_model_gen := -1
+
+
 ## (The model preview) Inserter model `name` (`name@pack`)'s arm as the world draws an idle one: the resting
 ## arm's pose (_rest_arm: the hand open over the pickup, at the grip's height). [[mesh, Transform3D in the base
 ## model's space], ...]; [] for a model that isn't an inserter, null while its models are read.
 static func resting_pieces(name: String):
+	if bp_inserter_arms:
+		var pv: int = ModelLibrary.ModelPacks.version
+		var mg: int = ModelLibrary.generation
+		if _resting_packs_ver != pv or _resting_model_gen != mg:
+			_resting_packs_ver = pv
+			_resting_model_gen = mg
+			_resting_cache.clear()
+		if _resting_cache.has(name):
+			return _resting_cache[name]
 	var arms = new_posing()
 	var posed = arms.posed_pieces(name, cycle_of(ModelLibrary.file_of(name))["pick"], 0.0, false)
 	_free_scratch(arms)
-	return posed if posed == null else (posed as Dictionary).get("pieces", [])
+	if posed == null:
+		return null
+	var pieces: Array = (posed as Dictionary).get("pieces", [])
+	if bp_inserter_arms:
+		_resting_cache[name] = pieces
+	return pieces
 
 
 ## A scratch instance for posed_pieces (never in the tree), kept while a preview plays; _free_scratch frees it.
@@ -4423,12 +4376,21 @@ func posed_pieces(name: String, hand: Vector2, close: float, holding: bool, dir 
 				out.append([meshes[p], to_model * t])
 	else:
 		var proto_color: Color = (ARM_TINTS[proto_name][1] as Color) if ARM_TINTS.has(proto_name) else Color.GOLDENROD
-		arm.color = proto_color
-		var lists := []
-		for p in Part.size():
-			lists.append([])
-		wrist = _draw_arm(arm, lists)
-		for p in lists.size():
+		var nat := _ensure_native()
+		var inp := PackedFloat32Array([arm.base.x, arm.base.y, arm.angle, arm.reach,
+			proto_color.r, proto_color.g, proto_color.b, proto_color.a])
+		var r: Array = nat.basic_arms(inp, PackedInt32Array([0, 0, 0, 0, 0, 0]),
+				_batch_params(3, proto_name, {}, {}, _grip_height()))
+		var bufs: Array = r[0]
+		var counts: PackedInt32Array = r[1]
+		var wr: PackedFloat32Array = r[2]
+		_gripped = bool(r[4])
+		wrist = Vector3(wr[0], wr[1], wr[2])
+		for p in mini(Part.size(), bufs.size()):
+			var cnt: int = counts[p]
+			if cnt <= 0:
+				continue
+			var buf: PackedFloat32Array = bufs[p]
 			var mesh: PrimitiveMesh = _box_meshes.get(p)
 			if mesh == null:
 				mesh = CylinderMesh.new() if p == Part.TURNTABLE or p == Part.SHOULDER else BoxMesh.new()
@@ -4439,11 +4401,11 @@ func posed_pieces(name: String, hand: Vector2, close: float, holding: bool, dir 
 				else:
 					(mesh as BoxMesh).size = Vector3.ONE
 				var material := StandardMaterial3D.new()
-				material.albedo_color = _part_color(p, proto_color)
+				material.albedo_color = Color(buf[12], buf[13], buf[14], buf[15])
 				mesh.material = material
 				_box_meshes[p] = mesh
-			for t: Transform3D in lists[p]:
-				out.append([mesh, to_model * t])
+			for j in cnt:
+				out.append([mesh, to_model * _buf_xf(buf, j * 16)])
 	return {"pieces": out, "grip": to_model * _grip_at, "gripped": _gripped, "wrist": to_model * wrist,
 			"turn": to_model.basis * Basis(Vector3.UP, -arm.angle)}
 
@@ -4460,80 +4422,26 @@ static func _free_scratch(arms) -> void:
 	arms.free()
 
 
-## Adds one arm's piece transforms (Wube's models) to `lists` (indexed by ArmPiece); returns
-## the wrist position.
+## Adds one arm's piece transforms (Wube's models) to `lists` (indexed by ArmPiece) via InserterArmsNative;
+## returns the wrist position.
 func _draw_model_arm(arm: Arm, lists: Array) -> Vector3:
-	var lengths: Array = ARM_LENGTHS[ARM_FAMILIES.get(arm.proto_name, "basic")]
-	var stretch: float = lengths[2]
-	var upper: float = lengths[0] * stretch
-	var fore: float = lengths[1] * stretch
-	var turn := Basis(Vector3.UP, -arm.angle)
-	var out := turn * Vector3.RIGHT
-	var shoulder := Vector3(arm.base.x, MODEL_SHOULDER, arm.base.y)
-	var wrist := Vector3(arm.base.x, HAND_HEIGHT, arm.base.y) + out * arm.reach
-	var elbow: Vector3
-	if held_grip:
-		# (--inserter-grip) The claw's middle reaches the hand's place at the grip's height, as a rig's grip does:
-		# the IK to it with the hand as long as that, the wrist on the way.
-		var claw: float = _claw.get(arm.proto_name, 1.0)
-		var g := Vector3(arm.base.x, _grip_height(), arm.base.y) + out * arm.reach
-		elbow = _elbow(shoulder, g, out, upper, fore * claw)
-		wrist = elbow + (g - elbow) / claw
-		_gripped = true
-		_grip_at = g
-	else:
-		elbow = _elbow(shoulder, wrist, out, upper, fore)
-		_gripped = false
-	lists[ArmPiece.UPPER].append(_piece(shoulder, elbow, turn, lengths[0]))
-	var hand := ArmPiece.CLOSED if arm.item_id > 0 else ArmPiece.OPEN
-	lists[hand].append(_piece(elbow, wrist, turn, lengths[1]))
-	return wrist
+	var nat := _ensure_native()
+	var inp := PackedFloat32Array([arm.base.x, arm.base.y, arm.angle, arm.reach, 1.0 if arm.item_id > 0 else 0.0])
+	var r: Array = nat.model_arms(inp, PackedInt32Array([0, 0, 0]),
+			_batch_params(2, arm.proto_name, {}, {}, _grip_height()))
+	var bufs: Array = r[0]
+	var counts: PackedInt32Array = r[1]
+	for i in mini(lists.size(), bufs.size()):
+		if counts[i] > 0:
+			(lists[i] as Array).append(_buf_xf(bufs[i], 0))
+	var wr: PackedFloat32Array = r[2]
+	var gr: PackedFloat32Array = r[3]
+	_gripped = bool(r[4])
+	_grip_at = Vector3(gr[0], gr[1], gr[2])
+	return Vector3(wr[0], wr[1], wr[2])
 
 
-## A model piece (joint at its origin, pointing north, lying flat) from joint a to joint b,
-## stretched from its modelled `length`.
-func _piece(a: Vector3, b: Vector3, turn: Basis, length: float) -> Transform3D:
-	var along := b - a
-	var d := maxf(along.length(), 0.01)
-	var z := -along / d
-	var x := turn * Vector3.BACK
-	var y := z.cross(x).normalized()
-	if y.y < 0.0:
-		y = -y
-	x = y.cross(z).normalized()
-	# The piece lies on y = 0 with its joints about half its thickness up.
-	return Transform3D(Basis(x, y, z * (d / length)), a - y * 0.05)
-
-
-## Adds one arm's part transforms to `lists` (indexed by Part); returns the wrist position.
-func _draw_arm(arm: Arm, lists: Array) -> Vector3:
-	_gripped = false  # (the placeholder's item hangs ITEM_DROP below its wrist, as before)
-	var base_top := Visuals.HEIGHTS.get("inserter", 0.3) as float
-	# Factorio's angle is clockwise from east on screen (y points south); Godot's yaw is
-	# counter-clockwise seen from above, so the arm turns by -angle.
-	var turn := Basis(Vector3.UP, -arm.angle)
-	var out := turn * Vector3.RIGHT  # horizontal, towards the hand
-	var shoulder := Vector3(arm.base.x, SHOULDER_HEIGHT, arm.base.y)
-	var wrist := Vector3(arm.base.x, HAND_HEIGHT, arm.base.y) + out * arm.reach
-	var elbow := _elbow(shoulder, wrist, out, UPPER_ARM, FOREARM)
-
-	var table_y := base_top + TURNTABLE.y * 0.5
-	lists[Part.TURNTABLE].append(Transform3D(turn * Basis.from_scale(TURNTABLE), Vector3(arm.base.x, table_y, arm.base.y)))
-	var post := Vector3(SHOULDER.x, SHOULDER_HEIGHT - base_top, SHOULDER.z)
-	lists[Part.SHOULDER].append(Transform3D(turn * Basis.from_scale(post), Vector3(arm.base.x, (base_top + SHOULDER_HEIGHT) * 0.5 + 0.02, arm.base.y)))
-	lists[Part.UPPER].append(_segment(shoulder, elbow, turn, ARM_THICKNESS * 1.3))
-	lists[Part.FOREARM].append(_segment(elbow, wrist, turn, ARM_THICKNESS))
-	# The hand stays level, across the arm; two fingers hang from its sides.
-	var hand_at := wrist + Vector3(0.0, HAND_SIZE.y * 0.5, 0.0)
-	lists[Part.HAND].append(Transform3D(turn * Basis.from_scale(HAND_SIZE), hand_at))
-	var across := turn * Vector3.BACK
-	for side: float in [-1.0, 1.0]:
-		var finger: Vector3 = wrist + across * (side * (HAND_SIZE.z * 0.5 - FINGER_SIZE.z * 0.5)) - Vector3(0.0, FINGER_SIZE.y * 0.5, 0.0)
-		lists[Part.FINGERS].append(Transform3D(turn * Basis.from_scale(FINGER_SIZE), finger))
-	return wrist
-
-
-## Where the elbow goes: two-bone IK in the arm's vertical plane, bending upwards.
+## Where the elbow goes: two-bone IK in the arm's vertical plane, bending upwards (for _rest_arm box fallback).
 static func _elbow(shoulder: Vector3, wrist: Vector3, out: Vector3, upper: float, fore: float) -> Vector3:
 	var to_wrist := wrist - shoulder
 	var d := clampf(to_wrist.length(), 0.05, upper + fore - 0.001)
@@ -4544,7 +4452,7 @@ static func _elbow(shoulder: Vector3, wrist: Vector3, out: Vector3, upper: float
 	return shoulder + out * (cos(lift) * upper) + Vector3.UP * (sin(lift) * upper)
 
 
-## A box from a to b, `thickness` square, turned with the arm.
+## A box from a to b, `thickness` square, turned with the arm (for _rest_arm box fallback).
 func _segment(a: Vector3, b: Vector3, turn: Basis, thickness: float) -> Transform3D:
 	var along := b - a
 	var length := maxf(along.length(), 0.01)
@@ -4554,16 +4462,3 @@ func _segment(a: Vector3, b: Vector3, turn: Basis, thickness: float) -> Transfor
 	z = x.cross(y)
 	var basis := Basis(x * length, y * thickness, z * thickness)
 	return Transform3D(basis, (a + b) * 0.5)
-
-
-func _part_color(part: int, color: Color) -> Color:
-	match part:
-		Part.TURNTABLE:
-			return color.darkened(0.2)
-		Part.UPPER:
-			return color.darkened(0.1)
-		Part.HAND:
-			return color.darkened(0.35)
-		Part.FINGERS, Part.SHOULDER:
-			return DARK_STEEL
-	return STEEL

@@ -59,3 +59,71 @@ if ok_steps then
 else
   log("[factorio-3d-bridge] step sound list not made: " .. tostring(steps))
 end
+
+-- Opt-in recipe craft completion events (`on_crafted_event`): off by default so baseline runs
+-- perform zero mutations to `data.raw.recipe`. When enabled, sets `raise_on_crafted = true` only
+-- for allowlisted recipes (comma-separated names, or "*" for all recipes during testing) while
+-- preserving any other mod's existing `raise_on_crafted = true` untouched.
+local craft_events = settings and settings.startup and settings.startup["f3d-craft-events"]
+if craft_events and craft_events.value == true then
+  local ok_craft, craft_err = pcall(function()
+    local allow = settings.startup["f3d-craft-events-allowlist"]
+    local spec = (allow and type(allow.value) == "string") and allow.value or ""
+    spec = spec:match("^%s*(.-)%s*$")
+    if spec == "" then
+      log("[factorio-3d-bridge] craft events enabled for 0 recipe(s) (empty allowlist)")
+      return
+    end
+    local recipes = data and data.raw and data.raw.recipe
+    if type(recipes) ~= "table" then
+      log("[factorio-3d-bridge] craft events enabled for 0 recipe(s) (no recipe prototypes)")
+      return
+    end
+    local enabled, preserved = 0, 0
+    if spec == "*" then
+      for _, recipe in pairs(recipes) do
+        if type(recipe) == "table" then
+          if recipe.raise_on_crafted == true then
+            preserved = preserved + 1
+          else
+            recipe.raise_on_crafted = true
+            enabled = enabled + 1
+          end
+        end
+      end
+      log(string.format("[factorio-3d-bridge] craft events enabled for %d recipe(s) (allowlist='*', preserved=%d)",
+        enabled, preserved))
+      return
+    end
+    local allow_names, seen_names, missing = {}, {}, 0
+    for token in spec:gmatch("[^,]+") do
+      local name = token:match("^%s*(.-)%s*$")
+      if name ~= "" and not seen_names[name] then
+        seen_names[name] = true
+        allow_names[#allow_names + 1] = name
+      end
+    end
+    if #allow_names == 0 then
+      log("[factorio-3d-bridge] craft events enabled for 0 recipe(s) (empty allowlist)")
+      return
+    end
+    for i = 1, #allow_names do
+      local recipe = recipes[allow_names[i]]
+      if type(recipe) == "table" then
+        if recipe.raise_on_crafted == true then
+          preserved = preserved + 1
+        else
+          recipe.raise_on_crafted = true
+          enabled = enabled + 1
+        end
+      else
+        missing = missing + 1
+      end
+    end
+    log(string.format("[factorio-3d-bridge] craft events enabled for %d recipe(s) (allowlisted=%d, preserved=%d, missing=%d)",
+      enabled, #allow_names, preserved, missing))
+  end)
+  if not ok_craft then
+    log("[factorio-3d-bridge] craft events setup failed: " .. tostring(craft_err))
+  end
+end

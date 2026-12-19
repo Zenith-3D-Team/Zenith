@@ -19,6 +19,17 @@ const Visuals := preload("res://scripts/world/visuals.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Turrets := preload("res://scripts/world/turrets.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	return _wa_native
 
 ## Game ticks after the send with no entity: the mod answers on its next tick, so by then it was
 ## refused. Also at least this long in real time, for a server that stalls.
@@ -150,6 +161,15 @@ func unpaid(item: String) -> int:
 func unpaid_all() -> Dictionary:
 	if _unpaid_ver == _spends_ver:
 		return _unpaid
+	var n: Object = _native()
+	if n != null and not _spends.is_empty():
+		var items := PackedStringArray()
+		items.resize(_spends.size())
+		for i in _spends.size():
+			items[i] = _spends[i].item
+		_unpaid = n.call(&"predicted_unpaid_counts", items)
+		_unpaid_ver = _spends_ver
+		return _unpaid
 	var out := {}
 	for s in _spends:
 		out[s.item] = int(out.get(s.item, 0)) + 1
@@ -167,6 +187,24 @@ func heard_add(e) -> void:
 		return
 	var id := int(e[1])
 	var at := Vector2(int(e[2]), int(e[3])) / 256.0
+	var n: Object = _native()
+	if n != null:
+		var sz := _spends.size()
+		var pos_arr := PackedVector2Array()
+		var id_arr := PackedInt32Array()
+		var built_arr := PackedByteArray()
+		pos_arr.resize(sz)
+		id_arr.resize(sz)
+		built_arr.resize(sz)
+		for i in sz:
+			var sp := _spends[i]
+			pos_arr[i] = sp.pos
+			id_arr[i] = sp.proto.id
+			built_arr[i] = 1 if sp.built else 0
+		var hit := int(n.call(&"predicted_find_spend_idx", pos_arr, id_arr, built_arr, id, at))
+		if hit >= 0 and hit < sz:
+			_spends[hit].built = true
+		return
 	for s in _spends:
 		if not s.built and s.proto.id == id and s.pos.distance_squared_to(at) < 0.01:
 			s.built = true
@@ -188,6 +226,30 @@ func inventory_heard() -> void:
 ## Builds the game moved on without (refused: none left, in the way) spent nothing; and none is kept
 ## past GIVE_UP_MSEC (an inventory that came back to the same count sends nothing).
 func _check_spends(now: int) -> void:
+	if _spends.is_empty():
+		return
+	var n: Object = _native()
+	if n != null:
+		var sz := _spends.size()
+		var ticks := PackedInt32Array()
+		var msecs := PackedInt32Array()
+		var built := PackedByteArray()
+		ticks.resize(sz)
+		msecs.resize(sz)
+		built.resize(sz)
+		for i in sz:
+			var sp := _spends[i]
+			ticks[i] = sp.tick
+			msecs[i] = sp.msec
+			built[i] = 1 if sp.built else 0
+		var keep: PackedInt32Array = n.call(&"predicted_prune_spends", ticks, msecs, built, Bridge.server_tick, now, REFUSED_TICKS, REFUSED_MSEC, GIVE_UP_MSEC)
+		if keep.size() < sz:
+			var next_spends: Array[Spend] = []
+			for idx_k in keep:
+				next_spends.append(_spends[idx_k])
+			_spends = next_spends
+			_spends_ver += 1
+		return
 	var i := 0
 	while i < _spends.size():
 		var s := _spends[i]

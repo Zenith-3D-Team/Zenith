@@ -32,6 +32,13 @@ var _last_paint := Vector2(INF, INF)
 ## held again after a frame without mining.
 var stroke := randi() % 1000000000
 var _mine_frame := -2
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 func _ready() -> void:
@@ -63,6 +70,13 @@ func resize(steps: int) -> void:
 ## The tile positions under a brush of `n` at `at`: odd sizes centre on the tile, even ones on the
 ## nearest tile corner (the mod's tiles.lua brush()).
 static func brush(at: Vector2, n: int) -> Array[Vector2i]:
+	var nat := _nat()
+	if nat != null:
+		var res: Variant = nat.call(&"tile_brush_coords", at, n)
+		if res is Array:
+			var typed: Array[Vector2i] = []
+			typed.assign(res)
+			return typed
 	var x0: int
 	var y0: int
 	if n % 2 == 1:
@@ -88,7 +102,31 @@ func tile_states(item: String, at: Vector2, ghost_mode: bool) -> Array:
 	var want := str(use[1]) if alt and str(use[1]) != "" else str(use[0])
 	var on: Dictionary = use[2]
 	var reach_from: Vector2 = pi.avatar.ground_position() if pi.avatar != null else at
-	for t in brush(at, size):
+	var coords := brush(at, size)
+	var nat := _nat()
+	if nat != null:
+		var n := coords.size()
+		var ids := PackedInt32Array()
+		var is_want := PackedByteArray()
+		var is_on := PackedByteArray()
+		ids.resize(n)
+		is_want.resize(n)
+		is_on.resize(n)
+		var tnames: Array = protos.tile_names
+		var tcount := tnames.size()
+		for i in n:
+			var t := coords[i]
+			var id: int = pi.world.tile_at(t.x, t.y)
+			ids[i] = id
+			is_want[i] = 1 if (id >= 0 and id < tcount and tnames[id] == want) else 0
+			is_on[i] = 1 if (id >= 0 and on.has(id)) else 0
+		var codes: PackedInt32Array = nat.call(&"tile_brush_eval", at, size, ids, is_want, is_on,
+			reach_from, pi.build_reach() + 1.5, ghost_mode)
+		const STATE_NAMES := ["", "ok", "bad", "ghost"]
+		for i in n:
+			out.append([coords[i], STATE_NAMES[codes[i]]])
+		return out
+	for t in coords:
 		var id: int = pi.world.tile_at(t.x, t.y)
 		var state := "ok"
 		if id >= 0 and id < protos.tile_names.size() and protos.tile_names[id] == want:

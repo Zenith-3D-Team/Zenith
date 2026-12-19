@@ -150,6 +150,7 @@ func _run() -> void:
 	check(WorldSounds.build_choice(asm, true, 2560, 2560, 1500) == null, "the ghost a death leaves plays nothing")
 	check(WorldSounds.build_choice(asm, true, 2816, 2560, 1500) != null, "another place's ghost still plays")
 	check(WorldSounds.build_choice(asm, true, 2560, 2560, 1000 + WorldSounds.DIED_MS + 1) != null, "and one placed there later plays")
+	WorldSounds._died.clear()
 	# Prototypes' own sounds: a plant's build-organic, a tree's tree-mined at its 0.4, a furnace's own turn.
 	var pb: Variant = WorldSounds.build_choice(plant, false, 0, 0, 0)
 	check(what(pb) == "space-age/sound/entity/plants/build-organic" and is_equal_approx(float(pb[2]), 0.5), "a plant's own build_sound: %s" % [pb])

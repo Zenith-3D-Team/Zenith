@@ -21,6 +21,7 @@ const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const LayeredStyle := preload("res://scripts/ui/factorio/layered_style.gd")
 const UiSkins := preload("res://scripts/ui/factorio/ui_skins.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const Switches := preload("res://scripts/switches.gd")
 
@@ -1044,6 +1045,8 @@ static func drag_target(handle: Control) -> Control:
 
 
 static func move_window(target: Control, by: Vector2) -> void:
+	if bool(target.get_meta("no_drag", false)):
+		return  # docked (character_window.gd set_docked_left): stays where it is locked
 	target.set_meta("drag_offset", Vector2(target.get_meta("drag_offset", Vector2.ZERO)) + by)
 	target.offset_left += by.x
 	target.offset_right += by.x
@@ -1230,18 +1233,27 @@ static func tooltip(title: String, lines: Array) -> Control:
 	return frame
 
 
+## key_value_labels' two texts for a "Name: value" line (["Name:", " value"]), or one: the text itself (a heading
+## or a plain line).
+static func key_value_split(text: String) -> PackedStringArray:
+	var cut := text.find(": ")
+	if not text.ends_with(":") and cut > 0 and cut <= 32:
+		return PackedStringArray([text.substr(0, cut + 1), " " + text.substr(cut + 2)])
+	return PackedStringArray([text])
+
+
 ## A tooltip line as Factorio writes it: "Stack size: 100" with the name in bold, a heading
 ## ("Ingredients:") in the caption colour, anything else plain. `color` tints the line.
 static func key_value_labels(text: String, color: Variant = null) -> Array[Label]:
 	var out: Array[Label] = []
-	var cut := text.find(": ")
-	if text.ends_with(":"):
-		out.append(label(text, "FHeading"))
-	elif cut > 0 and cut <= 32:
-		var k := label(text.substr(0, cut + 1))
+	var parts := key_value_split(text)
+	if parts.size() == 2:
+		var k := label(parts[0])
 		k.add_theme_font_override("font", font("bold"))
 		out.append(k)
-		out.append(label(" " + text.substr(cut + 2)))
+		out.append(label(parts[1]))
+	elif text.ends_with(":"):
+		out.append(label(text, "FHeading"))
 	else:
 		out.append(label(text))
 	for l in out:
@@ -1322,7 +1334,7 @@ static func _icon_job_start(name: String) -> void:
 	ItemIcons.prepare_for_threads()
 	var holder := [null]
 	var read := func() -> void: holder[0] = ItemIcons.load_any_uncached(name)
-	_icon_jobs[name] = [WorkerThreadPool.add_task(read, false, "ui icon"), holder, ItemIcons.ModGraphics.generation,
+	_icon_jobs[name] = [JobPool.task(read, JobPool.FAR, "ui icon", holder, "tex"), holder, ItemIcons.ModGraphics.generation,
 		ItemIcons.ModelPacks.icons_version]
 
 
@@ -1333,9 +1345,9 @@ static func poll_icons() -> void:
 		return
 	for name: String in _icon_jobs.keys():
 		var job: Array = _icon_jobs[name]
-		if not WorkerThreadPool.is_task_completed(job[0]):
+		if not JobPool.task_done(job[0], "tex"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(job[0])
+		JobPool.task_finish(job[0], "tex")
 		_icon_jobs.erase(name)
 		if int(job[2]) != ItemIcons.ModGraphics.generation or int(job[3]) != ItemIcons.ModelPacks.icons_version:
 			_icon_job_start(name)  # read under other graphics or packs: stale, read again

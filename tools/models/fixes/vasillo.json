@@ -191,6 +191,18 @@
 				}
 			]
 		},
+		"T1_Assembler": {
+			"note": "Assembling machine 1 (Vasillo's T1_Assembler.zip). Exported centred on the origin (3.05 x 3.05 x 1.91, y 0..1.91) with 29-bone skin (Assembler_T1_Arm, 4 s loop) and emissive Light material, turned 180 degrees from Factorio's sprite (status light NE instead of SW, fan E instead of W): turned 180 degrees and renamed to assembling-machine-1. Assembler material set to Alpha Clip (MASK 0.5; 0.42% alpha below full).",
+			"mask": [
+				"Assembler"
+			],
+			"out": [
+				{
+					"name": "assembling-machine-1",
+					"turn": 180
+				}
+			]
+		},
 		"transport-belt": {
 			"mask": [
 				"Belt_Surface"
@@ -370,7 +382,7 @@
 					"name": "items/advanced-circuit"
 				}
 			],
-			"note": "Items from his 'Items Added' push (dev repo c1270abc): each exported somewhere else (up to 1.9 tiles off), centred on its own box in X and Z, Y kept, into items/."
+			"note": "Items from his 'Items Added' push (dev c1270abc): each exported somewhere else (up to 1.9 tiles off), centred on its own box in X and Z, Y kept, into items/."
 		},
 		"automation-science-pack": {
 			"centre": true,
@@ -581,7 +593,7 @@
 			"metal": 0
 		},
 		"atomic-bomb": {
-			"note": "Items from his 'New items + Walls' push (dev repo e86f60c2): in MODEL_TRANSFER/Items/, centred in X and Z, into items/.",
+			"note": "Items from his 'New items + Walls' push (dev e86f60c2): in MODEL_TRANSFER/Items/, centred in X and Z, into items/.",
 			"centre": true,
 			"out": [
 				{
@@ -670,7 +682,7 @@
 			]
 		},
 		"wall-single": {
-			"note": "Walls from his 'New items + Walls' push (dev repo e86f60c2): 1x1 footprint, height 2.042; single pillar serves stone-wall and stone-wall-pylon, plus gate-connected single walls (buttress shells dropped and gate socket/light from wall-gate-side diff wall-end added).",
+			"note": "Walls from his 'New items + Walls' push (dev e86f60c2): 1x1 footprint, height 2.042; single pillar serves stone-wall and stone-wall-pylon, plus gate-connected single walls (buttress shells dropped and gate socket/light from wall-gate-side diff wall-end added).",
 			"out": [
 				{
 					"name": "stone-wall"

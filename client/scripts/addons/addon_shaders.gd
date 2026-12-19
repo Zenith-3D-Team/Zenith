@@ -16,6 +16,10 @@ extends RefCounted
 
 const Looks := preload("res://scripts/world/looks.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
+const Switches := preload("res://scripts/switches.gd")
+
+## Looks that may apply themselves at start where the player never chose one: the default of a new install.
+const DEFAULT_LOOKS: Array[String] = ["cinematic-shaders/cinematic"]
 
 var _host
 var _api
@@ -53,9 +57,11 @@ func remove_look(id: String) -> void:
 ## Puts a look on, as if the player had picked it in Settings (it is kept for the next start). An
 ## add-on's own look remembers the one it replaced, which comes back when the add-on is switched off.
 func use_look(id: String) -> bool:
-	if not Looks.looks.has(id):
-		return false
+	if not Looks.looks.has(id) or Switches.value("--look") != "":
+		return false  # --look= wins and is never written to the settings
 	var was := str(Settings.get_value("graphics", "look"))
+	if Switches.value("--look-takeover") != "old":
+		return _apply_default(id, was)
 	if _mine(id) and not _mine(was):
 		Settings.set_value("graphics", "look_before", was)
 	Settings.set_value("graphics", "look", id)
@@ -118,12 +124,48 @@ func clear() -> void:
 		_go_back()
 
 
+## Since 0.3.3 use_look only applies a look in DEFAULT_LOOKS (Cinematic's, the default of a new install as
+## in 0.3.1), and only where the player never chose one (`look_chosen`) and the saved look is a built-in
+## one; every other add-on's look is only picked in Settings > Graphics > Look or with --look=
+## (--look-takeover=old: as before 0.3.3). Before that, a 0.3.2 file is put right once: its look was taken
+## over by an add-on at every start (Cozy or Cell Shaded, not in DEFAULT_LOOKS) with the player's own kept in
+## look_before, which comes back; "factorio" there is the default so the look is not marked chosen, anything
+## else is. (A look with an add-on's id the player picked by hand in 0.3.2 can't be told from a takeover and
+## goes back too: one click in Settings to pick it again.) A look the player picked stays, an empty or
+## unknown look_before gives "factorio".
+func _apply_default(id: String, was: String) -> bool:
+	if bool(Settings.get_value("graphics", "look_chosen")):
+		return false
+	if was.contains("/") and not DEFAULT_LOOKS.has(was) and Settings.has_value("graphics", "look_before"):
+		Looks.choices()
+		var before := str(Settings.get_value("graphics", "look_before"))
+		if before.contains("/") or not Looks.looks.has(before):
+			before = "factorio"
+		Settings.set_value("graphics", "look", before)
+		if before != "factorio":
+			Settings.set_value("graphics", "look_chosen", true)
+		if Looks.active != null:
+			Looks.active.use_setting(before)
+		was = before
+		if bool(Settings.get_value("graphics", "look_chosen")):
+			return false
+	if not DEFAULT_LOOKS.has(id) or was.contains("/") or was == id:
+		return false
+	Settings.set_value("graphics", "look_before", was)
+	Settings.set_value("graphics", "look", id)
+	if Looks.active != null:
+		Looks.active.use_setting(id)
+	return true
+
+
 func _mine(id: String) -> bool:
 	return Looks.looks.has(id) and str(Looks.looks[id].get("owner", "")) == _api.id
 
 
 ## The look the player had before this add-on's, back in Settings and on screen.
 func _go_back() -> void:
+	if Switches.value("--look") != "":
+		return  # a --look= run writes nothing to the settings
 	Looks.choices()  # Zenith's own are listed even before a game
 	var back := str(Settings.get_value("graphics", "look_before"))
 	if not Looks.looks.has(back):

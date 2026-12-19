@@ -89,6 +89,8 @@ var remote_follow := Callable()
 ## (unit, map position): start remote driving a locomotive; stop_remote_drive() ends it; unit 0 none.
 var remote_drive := Callable()
 var stop_remote_drive := Callable()
+## Train stop card click: opens that train's locomotive schedule on the remote view map (factorio_ui.gd).
+var train_card_picked := Callable()
 var remote_drive_unit := 0
 ## (unit, prototype name, type): the model chooser for the open building (M8, model_chooser.gd),
 ## from the title bar's Model button.
@@ -445,6 +447,13 @@ func handle(msg: Dictionary) -> void:
 func _follow_train(msg: Dictionary) -> void:
 	var cam = get_meta("train_camera") if has_meta("train_camera") else null
 	var tr = msg.get("tr")
+	if is_instance_valid(cam) and cam is Camera3D:
+		# Q28: the follower moves it every frame from the drawn carriage (train_camera.gd).
+		var follow = (cam as Camera3D).get_parent().get_parent().get_node_or_null("TrainFollow")
+		if follow != null and tr is Dictionary and tr.get("pos") is Array and (tr["pos"] as Array).size() >= 2:
+			follow.hear(Vector2(int(tr["pos"][0]), int(tr["pos"][1])) / 256.0)
+		if follow != null and follow.following():
+			return
 	if is_instance_valid(cam) and cam is Camera3D and tr is Dictionary and tr.get("pos") is Array and (tr["pos"] as Array).size() >= 2:
 		EntityPanels.aim_train_camera(cam, Vector2(int(tr["pos"][0]), int(tr["pos"][1])) / 256.0)
 
@@ -572,9 +581,12 @@ func _fuel_bar() -> ProgressBar:
 ## the time (a moving train's speed and state).
 func _panel_sig(msg: Dictionary) -> String:
 	var tr = msg.get("tr")
-	var train_part = [tr.get("manual"), tr.get("sched"), tr.get("cargo"), tr.get("fuel"), tr.get("fluids"), tr.get("stops"), tr.get("ints")] if tr is Dictionary else null
+	var train_part: Variant = null
 	if tr is Dictionary:
-		train_part.append(tr.get("name"))
+		if proto_type() == "locomotive":
+			train_part = [tr.get("manual"), tr.get("sched"), tr.get("stops"), tr.get("ints"), tr.get("name")]
+		else:
+			train_part = [tr.get("manual"), tr.get("sched"), tr.get("cargo"), tr.get("fuel"), tr.get("fluids"), tr.get("stops"), tr.get("ints"), tr.get("name")]
 	var ins = msg.get("ins")
 	if ins is Dictionary and ins.has("h"):
 		ins = ins.duplicate()
@@ -607,7 +619,13 @@ func _production_sig(msg: Dictionary) -> String:
 
 func _editing() -> bool:
 	var focus: Control = get_viewport().gui_get_focus_owner() if is_inside_tree() else null
-	return focus is LineEdit and is_ancestor_of(focus)
+	if focus is LineEdit and is_ancestor_of(focus):
+		return true
+	for c in find_children("*", "ColorPickerButton", true, false):
+		var pop: PopupPanel = (c as ColorPickerButton).get_popup()
+		if pop != null and pop.visible:
+			return true
+	return false
 
 
 ## `quiet`: no close sound (another entity's window takes its place).
@@ -750,6 +768,8 @@ func _build_screen(kind: String, recipe: String, inv: Dictionary) -> void:
 			var hub_sec: Array = (_last["hub"].get("sec") as Array).duplicate(true) if _last.get("hub") is Dictionary and _last["hub"].get("sec") is Array else []
 			var hub_lc: Dictionary = _last.get("lc") if _last.get("lc") is Dictionary else {}
 			var hub_ctx := SpacePanels.build_status_context(_slot_list("chest"), Wire.array(hub_lc.get("del")), Wire.array(hub_lc.get("pick")))
+			if _last.get("hub") is Dictionary:
+				col.add_child(SpacePanels.hub_request_box(self, _last["hub"]))
 			col.add_child(SpacePanels.sections(self, hub_sec, (_last["hub"].get("dest", []) as Array) if _last.get("hub") is Dictionary else [], true, hub_ctx))
 			if knows_slots("trash"):
 				col.add_child(ProductionPanels.trash_slots(self))
@@ -1250,6 +1270,8 @@ func _recipe_picker(current: String) -> Control:
 		var cmd := {"t": "set_recipe", "u": unit, "recipe": name}
 		if _pick_quality != "normal":
 			cmd["q"] = _pick_quality
+		if model != null and model.has_method("invalidate_hover_info"):
+			model.invalidate_hover_info(unit)
 		Bridge.send(cmd)
 		_rebuild_now()
 	var on_quality := func(q: String) -> void:

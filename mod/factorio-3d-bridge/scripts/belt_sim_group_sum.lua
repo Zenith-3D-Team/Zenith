@@ -43,7 +43,9 @@ local LANE_KEYS = 8
 local MOD = 2147483648 -- 2^31
 local CHECK_UNITS = 2 -- the two-call check of a lane
 local ITEM_UNITS = 4
+local HR_OFF, HR_STANDING, HR_MOVING = 0, 1, 2
 M.STRIDE = 6
+M.HR_OFF, M.HR_STANDING, M.HR_MOVING = HR_OFF, HR_STANDING, HR_MOVING
 
 local function unit_of(key)
   return floor((key - 1) / LANE_KEYS)
@@ -94,6 +96,7 @@ local function cheap(b, key)
     return nil
   end
   local total = f and f[1]() or line.get_item_count()
+  if H.mark then H.mark(key, "summary") end
   if total == 0 then
     return 0, -1
   end
@@ -118,16 +121,30 @@ local function summary(b, keys, a, z, step)
     local line, f = line_of(b, keys[j])
     units = units + 1
     if line then
-      local ok, contents = pcall(f and f[3] or line.get_detailed_contents)
+      local ok, contents
+      if H.get_dc then
+        ok, contents = pcall(H.get_dc, keys[j], line, f, "group_scan")
+      else
+        if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.count_dc_api then
+          H.count_dc_api(keys[j], "group_scan")
+        end
+        ok, contents = pcall(f and f[3] or line.get_detailed_contents)
+      end
       if ok and contents then
         local m = #contents
+        if H.mark then H.mark(keys[j], "group_scan", m) end
         units = units + m * ITEM_UNITS
         if m > 0 then
           -- (No stacks on the lane: its count is its items, no stack read an item; one kind of item, normal: its id
           -- from the lane's totals (belt_sim_read.lua one_kind), no name read an item.)
           local total = f and f[1]() or line.get_item_count()
           local single = total == m
-          local kind = single and H.one_kind and H.one_kind(line, f) or nil
+          local kind
+          if O.det_split and O.det_fullread_opt and O.det_dedup_reads and m == 1 and contents[1] then
+            kind = single and registry.item_id(contents[1].stack.name) or nil
+          else
+            kind = single and H.one_kind and H.one_kind(line, f) or nil
+          end
           for x = 1, m do
             local it = contents[x]
             local st = 1
@@ -205,6 +222,516 @@ function M.formed(g, id)
   end
 end
 
+local function sorted_keys(set)
+  local out = {}
+  if not set then
+    return out
+  end
+  for k in pairs(set) do
+    out[#out + 1] = k
+  end
+  table.sort(out)
+  return out
+end
+
+local function hrun_on(b)
+  if O.hrun_compress ~= true or not (b and b.grp) then
+    return false
+  end
+  local c = storage.f3d and storage.f3d.client
+  return (c ~= nil and c.gh == true) or (H.cert ~= nil and H.cert.on(b))
+end
+
+local function hrun_emit_enabled()
+  local c = storage.f3d and storage.f3d.client
+  return O.hrun_compress == true and c ~= nil and c.gh == true
+    and (not transport.binary(1) or transport.binary(10))
+end
+
+local function emit_gh(p, id, now, hr)
+  if not (p and hr and hrun_emit_enabled()) then
+    return
+  end
+  local l = p.gh
+  if not l then
+    l = {}
+    p.gh = l
+  end
+  local m = #l
+  l[m + 1] = S(id)
+  l[m + 2] = S(now)
+  l[m + 3] = S((hr.state or 0) * 8 + (hr.stack or 0))
+  l[m + 4] = S(hr.kind or 0)
+  l[m + 5] = S(hr.total_n or 0)
+  l[m + 6] = S(hr.front_uid or 0)
+  l[m + 7] = S(hr.front_pos or -1)
+  l[m + 8] = S(hr.back_pos or -1)
+end
+
+local function hrun_front_uid(key, line, f)
+  if H.mark and line then H.mark(key, "run_id") end
+  if not line or #line == 0 then
+    return 0
+  end
+  local ok, contents
+  if H.get_dc then
+    ok, contents = pcall(H.get_dc, key, line, f, "run_id")
+  else
+    if O.det_split and O.det_fullread_opt and O.det_dedup_reads and H.count_dc_api then
+      H.count_dc_api(key, "run_id")
+    end
+    ok, contents = pcall(f and f[3] or line.get_detailed_contents)
+  end
+  if ok and contents and contents[1] then
+    return contents[1].unique_id or 0
+  end
+  return 0
+end
+
+local function is_hrun_lane(b, g, key, want_kind, want_stack, want_step)
+  local ln = g.ln and g.ln[key]
+  if not ln or (ln[1] or 9) > 4 then
+    return false
+  end
+  local lr = b.lanes and b.lanes[key]
+  if not lr then
+    return false
+  end
+  local n = lr[1] or 0
+  if n < 1 then
+    return false
+  end
+  local kind, stack = lr[17], lr[18]
+  if type(kind) ~= "number" or kind <= 0 or type(stack) ~= "number" or stack < 1 or stack > 4 then
+    return false
+  end
+  if want_kind and (kind ~= want_kind or stack ~= want_stack) then
+    return false
+  end
+  if H.spoils_id and H.spoils_id(kind) then
+    return false
+  end
+  local step = ln[2] or 15
+  if want_step and step ~= want_step then
+    return false
+  end
+  local len = lr[9] or ln[8] or 256
+  local p1, pn = lr[2], lr[3]
+  if p1 == nil or pn == nil or p1 < 0 or pn < p1 then
+    return false
+  end
+  local max_gap = 64 + step
+  if p1 > max_gap or (len - pn) > max_gap then
+    return false
+  end
+  if n > 1 and (pn - p1) > max_gap * (n - 1) then
+    return false
+  end
+  return true, kind, stack, step, n, p1, pn, len
+end
+
+local function try_promote_hrun(b, g, id, now, p)
+  local keys = g.mem and g.mem[id]
+  if not (keys and #keys >= 3) then
+    return nil
+  end
+  local f_lr, b_lr = b.lanes[keys[1]], b.lanes[keys[#keys]]
+  if not (f_lr and f_lr[10] and b_lr) then
+    return nil
+  end
+  local want_kind, want_stack, want_step
+  local prev_pn, prev_len
+  local total_n = 0
+  for j = 1, #keys do
+    local ok, kind, stack, step, n, p1, pn, len = is_hrun_lane(b, g, keys[j], want_kind, want_stack, want_step)
+    if not ok then
+      return nil
+    end
+    if j == 1 then
+      want_kind, want_stack, want_step = kind, stack, step
+    elseif (prev_len - prev_pn) + p1 > 64 + want_step then
+      return nil
+    end
+    prev_pn, prev_len = pn, len
+    total_n = total_n + n * stack
+  end
+  local standing = (f_lr[7] or 0) >= 2 and (b_lr[7] or 0) >= 2
+  local state = standing and HR_STANDING or HR_MOVING
+  local hr = {
+    kind = want_kind,
+    stack = want_stack,
+    state = state,
+    total_n = total_n,
+    front_uid = f_lr[10] or 0,
+    front_pos = f_lr[2] or -1,
+    back_uid = b_lr[11] or 0,
+    back_pos = b_lr[3] or -1,
+    step = want_step,
+    v_tick = now + 24,
+    v_iv = 24,
+    sent = false,
+    s_idx = 2,
+  }
+  g.hr = g.hr or {}
+  g.hr[id] = hr
+  BS.counts.hrun_promoted = (BS.counts.hrun_promoted or 0) + 1
+  if p and hrun_emit_enabled() then
+    emit_gh(p, id, now, hr)
+    hr.sent = true
+  end
+  if H.cert and H.cert.on_hrun_change then
+    H.cert.on_hrun_change(b, id, true)
+  end
+  return hr
+end
+
+function M.hrun_active(b, id)
+  local g = b and b.grp
+  local hr = g and g.hr and g.hr[id]
+  return hr ~= nil and (hr.state or 0) > 0
+end
+
+function M.hrun_break(b, id, p, why, unit_hint)
+  local g = b and b.grp
+  local hr = g and g.hr and g.hr[id]
+  if not hr then
+    return 0
+  end
+  if hr.state == 0 and not hr.dirty then
+    return 0
+  end
+  local now = game.tick
+  local was_sent = hr.sent
+  hr.state = HR_OFF
+  hr.dirty = nil
+  hr.v_tick = now + 24
+  hr.v_iv = 24
+  if g.hr_dirty then
+    g.hr_dirty[id] = nil
+  end
+  BS.counts.hrun_breaks = (BS.counts.hrun_breaks or 0) + 1
+  if was_sent then
+    emit_gh(p, id, now, hr)
+    if p then
+      hr.sent = false
+    end
+  end
+  if H.cert and H.cert.on_hrun_break then
+    H.cert.on_hrun_break(b, id)
+  end
+  local units = 0
+  local keys = g.mem and g.mem[id]
+  if keys and #keys > 0 and why ~= "gre" then
+    if H.group_read and H.group_read.on(b) and p then
+      units = units + H.group_read.emit_one(b, id, p)
+    else
+      local read_keys = { keys[1] }
+      if keys[#keys] ~= keys[1] then
+        read_keys[#read_keys + 1] = keys[#keys]
+      end
+      if type(unit_hint) == "number" then
+        for _, k in ipairs(keys) do
+          if unit_of(k) == unit_hint and k ~= keys[1] and k ~= keys[#keys] then
+            read_keys[#read_keys + 1] = k
+          end
+        end
+      end
+      for _, rk in ipairs(read_keys) do
+        local u = unit_of(rk)
+        local li = rk - u * LANE_KEYS
+        local br = b.belts and b.belts[u]
+        local belt = br and br[1]
+        if belt and belt.valid and H.read_lane then
+          local lines = H.lines_of(belt, u)
+          if lines[li] then
+            units = units + H.read_lane(b, belt, u, li, lines, false, p, nil, nil, nil, nil, "hrun")
+          end
+        end
+      end
+    end
+  end
+  return units
+end
+
+local function check_packed_bounds(n, p1, pn, tot, lr, ln, hr, is_back)
+  if not n or n < 1 or tot ~= n * hr.stack then
+    return false
+  end
+  local len = (lr and lr[9]) or (ln and ln[8]) or 256
+  local max_gap = 64 + hr.step
+  if p1 == nil or pn == nil or p1 < 0 or pn < p1 or pn > len then
+    return false
+  end
+  if not is_back and p1 > max_gap then
+    return false
+  end
+  if is_back and (len - pn) > max_gap then
+    return false
+  end
+  if n > 1 and (pn - p1) > max_gap * (n - 1) then
+    return false
+  end
+  return true
+end
+
+-- O(1) boundary + 1-rotating-interior-sentinel verification check for a compressed HRUN group.
+-- Never calls `get_detailed_contents()` on interior tiles `keys[2..L-1]`.
+function M.hrun_check(b, id, p, now, force)
+  local g = b and b.grp
+  local hr = g and g.hr and g.hr[id]
+  local keys = g and g.mem and g.mem[id]
+  if not (hr and (hr.state or 0) > 0 and keys and #keys >= 3) then
+    return false, 0
+  end
+  if hr.dirty then
+    local uh = hr.dirty_u
+    hr.dirty_u = nil
+    local u = M.hrun_break(b, id, p, "event", uh)
+    return false, u
+  end
+  now = now or game.tick
+  if not force and now < (hr.v_tick or 0) then
+    return true, 0
+  end
+
+  local fk, bk = keys[1], keys[#keys]
+  local f_line, f_fn = line_of(b, fk)
+  local b_line, b_fn = line_of(b, bk)
+  if not (f_line and b_line) then
+    return false, M.hrun_break(b, id, p, "gone")
+  end
+
+  local units = 0
+  local n1, p1_1, pn_1, tot1 = H.check_line(f_line, f_fn)
+  if H.mark then H.mark(fk, "run_f", n1) end
+  local k1 = H.one_kind and H.one_kind(f_line, f_fn)
+  units = units + CHECK_UNITS + 1
+  local lr1 = b.lanes[fk]
+  if k1 ~= hr.kind or not check_packed_bounds(n1, p1_1, pn_1, tot1, lr1, g.ln[fk], hr, false) then
+    return false, M.hrun_break(b, id, p, "front")
+  end
+
+  local standing_now = hr.state == HR_STANDING
+  local f_uid = hr.front_uid or 0
+  if standing_now then
+    f_uid = hrun_front_uid(fk, f_line, f_fn)
+    units = units + ITEM_UNITS
+    if p1_1 == hr.front_pos and f_uid ~= (hr.front_uid or 0) then
+      return false, M.hrun_break(b, id, p, "front_uid")
+    end
+  end
+
+  local nL, p1_L, pn_L, totL = H.check_line(b_line, b_fn)
+  if H.mark then H.mark(bk, "run_b", nL) end
+  local kL = H.one_kind and H.one_kind(b_line, b_fn)
+  units = units + CHECK_UNITS + 1
+  local lrL = b.lanes[bk]
+  if kL ~= hr.kind or not check_packed_bounds(nL, p1_L, pn_L, totL, lrL, g.ln[bk], hr, true) then
+    return false, M.hrun_break(b, id, p, "back")
+  end
+
+  -- 1 rotating interior sentinel via `cheap()` (`check_line`) only: ZERO `get_detailed_contents()` calls.
+  local L = #keys
+  local si = (hr.s_idx or 1) + 1
+  if si < 2 or si >= L then
+    si = 2
+  end
+  hr.s_idx = si
+  local sk = keys[si]
+  local s_line, s_fn = line_of(b, sk)
+  if not s_line then
+    return false, M.hrun_break(b, id, p, "sentinel_gone")
+  end
+  local nS, p1_S, pn_S, totS = H.check_line(s_line, s_fn)
+  if H.mark then H.mark(sk, "run_s", nS) end
+  units = units + CHECK_UNITS
+  if not check_packed_bounds(nS, p1_S, pn_S, totS, b.lanes[sk], g.ln[sk], hr, false) then
+    return false, M.hrun_break(b, id, p, "sentinel")
+  end
+
+  local next_st = (standing_now and p1_1 == hr.front_pos and pn_L == hr.back_pos) and HR_STANDING or HR_MOVING
+  hr.state = next_st
+  hr.front_pos = p1_1
+  hr.back_pos = pn_L
+  if standing_now then
+    hr.front_uid = f_uid
+  end
+  if lr1 then
+    lr1[1], lr1[2], lr1[3], lr1[4], lr1[6] = n1, p1_1, pn_1, tot1, now
+  end
+  if lrL then
+    lrL[1], lrL[2], lrL[3], lrL[4], lrL[6] = nL, p1_L, pn_L, totL, now
+  end
+  if b.lanes[sk] then
+    b.lanes[sk][1], b.lanes[sk][2], b.lanes[sk][3], b.lanes[sk][4], b.lanes[sk][6] = nS, p1_S, pn_S, totS, now
+  end
+  local max_iv = math.max(60, floor(tonumber(O.split_verify_max) or 3600))
+  if O.cert_reads then
+    max_iv = math.min(max_iv, math.max(60, floor(tonumber(O.cert_ceil) or 240)))
+  end
+  hr.v_iv = math.min(max_iv, math.max(24, (hr.v_iv or 24) * 2))
+  hr.v_tick = now + hr.v_iv
+  BS.counts.hrun_checks = (BS.counts.hrun_checks or 0) + 1
+  if p and hrun_emit_enabled() then
+    emit_gh(p, id, now, hr)
+    hr.sent = true
+  end
+  return true, units
+end
+
+local function mark_unit_hrun_dirty(b, u, why)
+  local g = b and b.grp
+  if not (g and g.hr and g.gid and u) then
+    return
+  end
+  local base = u * LANE_KEYS
+  for i = 1, LANE_KEYS do
+    local id = g.gid[base + i]
+    local hr = id and g.hr[id]
+    if hr and ((hr.state or 0) > 0 or hr.sent) then
+      hr.state = HR_OFF
+      hr.dirty = why or "event"
+      hr.dirty_u = u
+      hr.v_tick = game.tick + 24
+      g.hr_dirty = g.hr_dirty or {}
+      g.hr_dirty[id] = true
+      if H.cert and H.cert.on_hrun_break then
+        H.cert.on_hrun_break(b, id)
+      end
+    end
+  end
+end
+
+function M.hrun_wake_unit(b, unit, why)
+  mark_unit_hrun_dirty(b, unit, why)
+end
+
+function M.hrun_on_mutated(b, ent, reason)
+  if not (b and b.grp and b.grp.hr and ent and ent.valid) then
+    return
+  end
+  local u = ent.unit_number
+  if u then
+    mark_unit_hrun_dirty(b, u, reason or "event")
+    local rec = b.belts and b.belts[u]
+    if rec then
+      for _, du in ipairs(rec[7] or {}) do
+        mark_unit_hrun_dirty(b, du, reason or "edge")
+      end
+      for _, uu in ipairs(rec[8] or {}) do
+        mark_unit_hrun_dirty(b, uu, reason or "edge")
+      end
+    end
+  end
+end
+
+function M.hrun_mark_bre(b, key)
+  local g = b and b.grp
+  local id = g and g.gid and g.gid[key]
+  if not (id and g.hr and g.hr[id]) then
+    return
+  end
+  local hr = g.hr[id]
+  if (hr.state or 0) > 0 or hr.sent then
+    hr.state = HR_OFF
+    hr.dirty = "bre"
+    hr.dirty_u = unit_of(key)
+    hr.v_tick = game.tick + 24
+    g.hr_dirty = g.hr_dirty or {}
+    g.hr_dirty[id] = true
+    if H.cert and H.cert.on_hrun_break then
+      H.cert.on_hrun_break(b, id)
+    end
+  end
+end
+
+function M.hrun_flush_bre(b, key, p)
+  local g = b and b.grp
+  local id = g and g.gid and g.gid[key]
+  if not (id and g.hr and g.hr[id] and g.hr[id].dirty) then
+    return 0
+  end
+  local u = g.hr[id].dirty_u
+  g.hr[id].dirty_u = nil
+  return M.hrun_break(b, id, p, "bre", u)
+end
+
+function M.hrun_on_gre(b, id, cmd_u)
+  if cmd_u == 1 then
+    return
+  end
+  local g = b and b.grp
+  local hr = g and g.hr and g.hr[id]
+  if hr and ((hr.state or 0) > 0 or hr.sent) then
+    hr.state = HR_OFF
+    hr.dirty = "gre"
+    hr.v_tick = game.tick + 24
+    g.hr_dirty = g.hr_dirty or {}
+    g.hr_dirty[id] = true
+    if H.cert and H.cert.on_hrun_break then
+      H.cert.on_hrun_break(b, id)
+    end
+  end
+end
+
+function M.hrun_flush_gre(b, id, p)
+  local g = b and b.grp
+  local hr = g and g.hr and g.hr[id]
+  if not hr then
+    return
+  end
+  if hr.dirty == "gre" or hr.sent then
+    M.hrun_break(b, id, p, "gre")
+  end
+end
+
+function M.hrun_step(b, p)
+  local g = b and b.grp
+  if not (g and hrun_on(b)) then
+    if g and g.hr and O.hrun_compress ~= true then
+      g.hr = nil
+      g.hr_dirty = nil
+    end
+    return 0
+  end
+  local now = game.tick
+  local units = 0
+  if g.hr_dirty and next(g.hr_dirty) ~= nil then
+    for _, id in ipairs(sorted_keys(g.hr_dirty)) do
+      g.hr_dirty[id] = nil
+      local hr = g.hr and g.hr[id]
+      if hr and hr.dirty then
+        local uh = hr.dirty_u
+        hr.dirty_u = nil
+        units = units + M.hrun_break(b, id, p, hr.dirty, uh)
+      end
+    end
+  end
+  local ring = ring_of(g)
+  local cert_owns = H.cert ~= nil and H.cert.on(b)
+  local budget = math.max(1, floor(tonumber(O.grp_sum_units) or 2000))
+  for i = 1, #ring do
+    local id = ring[i]
+    local keys = g.mem and g.mem[id]
+    if keys and #keys >= 3 then
+      local hr = g.hr and g.hr[id]
+      if hr and (hr.state or 0) > 0 then
+        if p and not hr.sent and hrun_emit_enabled() then
+          emit_gh(p, id, now, hr)
+          hr.sent = true
+        end
+        if not cert_owns and now >= (hr.v_tick or 0) and units < budget then
+          local _, u = M.hrun_check(b, id, p, now, false)
+          units = units + u
+        end
+      elseif not hr or now >= (hr.v_tick or 0) then
+        try_promote_hrun(b, g, id, now, p)
+      end
+    end
+  end
+  return units
+end
+
 -- (belt_sim_group.lua dissolve) A group gone: its checks forgotten (its ring entry goes when next walked).
 function M.dissolved(g, id)
   if g.gsig then
@@ -212,6 +739,12 @@ function M.dissolved(g, id)
     if g.glight then
       g.glight[id] = nil
     end
+  end
+  if g.hr then
+    g.hr[id] = nil
+  end
+  if g.hr_dirty then
+    g.hr_dirty[id] = nil
   end
 end
 
@@ -247,14 +780,18 @@ end
 -- boundary looked at, under grp_sum_units in all. Returns the units spent.
 function M.step(b, p, period)
   local g = b.grp
-  if not (g and on(b)) then
+  if not g then
     return 0
+  end
+  local spent = M.hrun_step(b, p)
+  if not on(b) then
+    return spent
   end
   local now = game.tick
   local ring = ring_of(g)
   local budget = math.max(1, floor(tonumber(O.grp_sum_units) or 2000))
   -- (grp_read: groups the client asked for, read whole on this tick first, under the same units.)
-  local spent = H.group_read and H.group_read.step(b, p, budget) or 0
+  spent = spent + (H.group_read and H.group_read.step(b, p, budget) or 0)
   local c = BS.counts
   -- The beat: at most its share of the ring an update (ring * period / beat + 1), at most half the units.
   -- Paused when `cert_reads` owns exact scheduling (`H.cert.on(b)`): certainty scheduler calls `check_one` directly.
@@ -310,36 +847,41 @@ function M.step(b, p, period)
     else
       seen = seen + 1
       local keys = g.mem[id]
-      local fk, bk = keys[1], keys[#keys]
-      local tf, pf = cheap(b, fk)
-      local tb, pb = tf, pf
-      spent = spent + CHECK_UNITS
-      if bk ~= fk then
-        tb, pb = cheap(b, bk)
+      local hr = g.hr and g.hr[id]
+      if hr and (hr.state or 0) > 0 and now < (hr.v_tick or 0) then
+        i = i + 1
+      else
+        local fk, bk = keys[1], keys[#keys]
+        local tf, pf = cheap(b, fk)
+        local tb, pb = tf, pf
         spent = spent + CHECK_UNITS
-      end
-      c.gs_checks = (c.gs_checks or 0) + 1
-      if tf and tb then
-        local sig = g.gsig[id]
-        if not sig then
-          g.gsig[id] = { tf, pf, tb, pb }
-        elseif sig[1] ~= tf or sig[2] ~= pf or sig[3] ~= tb or sig[4] ~= pb then
-          -- (grp_sum_min: a group summed lightly less than that ago waits, its check left as it was, so the first
-          -- look past the wait sends the state then: a flowing group once in grp_sum_min, a standing one on change.)
-          local last = g.glight[id]
-          if min_gap > 0 and last and now - last < min_gap then
-            c.gs_light_held = (c.gs_light_held or 0) + 1
-          else
-            sig[1], sig[2], sig[3], sig[4] = tf, pf, tb, pb
-            g.glight[id] = now
-            local u = light(b, g, id, p, now)
-            spent = spent + u
-            c.gs_light_units = (c.gs_light_units or 0) + u
-            count("boundary", "gs_light")
+        if bk ~= fk then
+          tb, pb = cheap(b, bk)
+          spent = spent + CHECK_UNITS
+        end
+        c.gs_checks = (c.gs_checks or 0) + 1
+        if tf and tb then
+          local sig = g.gsig[id]
+          if not sig then
+            g.gsig[id] = { tf, pf, tb, pb }
+          elseif sig[1] ~= tf or sig[2] ~= pf or sig[3] ~= tb or sig[4] ~= pb then
+            -- (grp_sum_min: a group summed lightly less than that ago waits, its check left as it was, so the first
+            -- look past the wait sends the state then: a flowing group once in grp_sum_min, a standing one on change.)
+            local last = g.glight[id]
+            if min_gap > 0 and last and now - last < min_gap then
+              c.gs_light_held = (c.gs_light_held or 0) + 1
+            else
+              sig[1], sig[2], sig[3], sig[4] = tf, pf, tb, pb
+              g.glight[id] = now
+              local u = light(b, g, id, p, now)
+              spent = spent + u
+              c.gs_light_units = (c.gs_light_units or 0) + u
+              count("boundary", "gs_light")
+            end
           end
         end
+        i = i + 1
       end
-      i = i + 1
     end
   end
   g.gri = i

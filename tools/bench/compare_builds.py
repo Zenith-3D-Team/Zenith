@@ -49,7 +49,8 @@ import test_profile  # noqa: E402
 from percentile import pct  # noqa: E402
 
 REPO = os.environ.get("ZENITH_RELEASES", "Zenith-3D-Team/Zenith")  # --repo, or this, for a tag's download
-GODOT = os.environ.get("GODOT", "godot")  # for a checkout: Godot 4.4+ on PATH, or $GODOT
+import check  # noqa: E402
+GODOT = check.godot_path() or "godot"  # for a checkout: Godot 4.8 ($GODOT, else our 4.8 build: check.py godot_path)
 SAVE = pathlib.Path(os.environ.get("APPDATA", "")) / "Factorio" / "saves" / "Zenith Test.zip"
 TRACE_AT = 35.0      # seconds after the client starts: joined, the route under way
 TRACE_TICKS = {"laps": 3600, "stand": 1500}

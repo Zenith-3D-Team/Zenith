@@ -255,6 +255,10 @@ func _test_loaded_belts_mid_build() -> void:
 		var kind := BeltLods.kind_of(c[1], c[2])
 		var flat := BeltLods.stand_in(mesh, kind)
 		var mid := BeltLods.mid_stand_in(mesh, kind)
+		if ModelLods.textured(mesh):
+			_check(mid == null and flat == null,
+				"%s (%s): textured model defers to ModelLods (no BeltLods stand-in)" % [c[0], kind])
+			continue
 		var full_tris := _mesh_tris(mesh)
 		var flat_tris := _mesh_tris(flat)
 		if not BeltLods.mid_enabled:
@@ -371,9 +375,10 @@ func _test_chunk_view_integration() -> void:
 	var full_mmi: MultiMeshInstance3D = cv._nodes.get(belt_mesh)
 	var flat_mmi: MultiMeshInstance3D = cv._nodes.get([belt_mesh, BeltLods.FLAT])
 	var mid_mmi: MultiMeshInstance3D = cv._nodes.get([belt_mesh, BeltLods.MID])
-	var parts: Array = cv._nodes.keys().filter(func(k) -> bool: return k is Array and k[1] is int)
-	_check(full_mmi != null and flat_mmi != null and not parts.is_empty(),
-		"ChunkView builds belt full, flat, and %d moving-part MultiMeshes" % parts.size())
+	var belt_parts: Array = cv._nodes.keys().filter(func(k) -> bool: return k is Array and k[0] == belt_mesh and k[1] is int)
+	var split_parts: Array = cv._nodes.keys().filter(func(k) -> bool: return k is Array and k[0] == split_mesh and k[1] is int)
+	_check(full_mmi != null and flat_mmi != null and not split_parts.is_empty(),
+		"ChunkView builds belt full, flat, and %d splitter moving-part MultiMeshes" % split_parts.size())
 	if BeltLods.mid_enabled:
 		_check(mid_mmi != null and cv._mid_mmis.has(mid_mmi) and cv._flat_mmis.has(flat_mmi),
 			"ChunkView registers _mid_mmis and _flat_mmis when mid_enabled=true")
@@ -393,7 +398,7 @@ func _test_chunk_view_integration() -> void:
 		BeltLods.update(w, cam, 1.0)
 
 	var parts_visible := func(want_vis: bool) -> bool:
-		for pk in parts:
+		for pk in belt_parts:
 			var pmmi: MultiMeshInstance3D = cv._nodes[pk]
 			if pmmi.visible != want_vis:
 				return false
@@ -436,6 +441,48 @@ func _test_chunk_view_integration() -> void:
 	cv.set_belt_flat(true)
 	_check(cv.belt_lod == BeltLods.TIER_FLAT and cv.belt_flat and flat_mmi.visible,
 		"set_belt_flat(true) restores Flat tier")
+
+	# Edge guard: ortho hysteresis + keep previous visible belt LOD mesh until async MID/FLAT replacement lands.
+	var saved_edge_guard := BeltLods.edge_guard
+	BeltLods.edge_guard = true
+	_check(BeltLods.lod_at(20.4, BeltLods.TIER_FLAT, true, 1.0) == BeltLods.TIER_FLAT
+		and BeltLods.lod_at(19.6, BeltLods.TIER_MID, true, 1.0) == BeltLods.TIER_MID
+		and BeltLods.lod_at(44.5, BeltLods.TIER_MID, true, 1.0) == BeltLods.TIER_MID
+		and BeltLods.lod_at(43.5, BeltLods.TIER_FULL, true, 1.0) == BeltLods.TIER_FULL
+		and not BeltLods.flat_at(21.5, true, true, 1.0),
+		"edge_guard=true adds ortho +/-1px hysteresis while F6 21.5 px still exits Flat")
+	BeltLods.edge_guard = false
+	_check(BeltLods.lod_at(20.4, BeltLods.TIER_FLAT, true, 1.0) == (BeltLods.TIER_MID if BeltLods.mid_enabled else BeltLods.TIER_FULL)
+		and BeltLods.lod_at(19.6, BeltLods.TIER_MID, true, 1.0) == BeltLods.TIER_FLAT,
+		"edge_guard=false restores legacy zero-hysteresis ortho transitions")
+	BeltLods.edge_guard = true
+
+	# Async replacement guard: if MID/FLAT mesh is still building (0 surfaces), keep previous visible mesh!
+	if BeltLods.mid_enabled and mid_mmi != null and flat_mmi != null:
+		var saved_mid_mesh := mid_mmi.multimesh.mesh
+		var saved_flat_mesh := flat_mmi.multimesh.mesh
+		# Start in FULL, swap MID to an empty unready ArrayMesh (worker still running), request TIER_MID
+		cv.set_belt_lod(BeltLods.TIER_FULL)
+		mid_mmi.multimesh.mesh = ArrayMesh.new()
+		cv.set_belt_lod(BeltLods.TIER_MID)
+		_check(full_mmi.visible and not mid_mmi.visible and not flat_mmi.visible,
+			"edge_guard keeps Full visible while async MID mesh has 0 surfaces")
+		# Worker commits MID mesh -> re-applying LOD swaps cleanly to MID
+		mid_mmi.multimesh.mesh = saved_mid_mesh
+		cv._apply_belt_lod()
+		_check(not full_mmi.visible and mid_mmi.visible and not flat_mmi.visible,
+			"once async MID mesh is installed, ChunkView swaps cleanly to MID")
+		# Now swap FLAT to an empty unready ArrayMesh, request TIER_FLAT -> keeps MID visible (no blink/pop)
+		flat_mmi.multimesh.mesh = ArrayMesh.new()
+		cv.set_belt_lod(BeltLods.TIER_FLAT)
+		_check(not full_mmi.visible and mid_mmi.visible and not flat_mmi.visible,
+			"edge_guard keeps MID visible while async FLAT mesh has 0 surfaces")
+		# Worker commits FLAT mesh -> swaps cleanly to FLAT
+		flat_mmi.multimesh.mesh = saved_flat_mesh
+		cv._apply_belt_lod()
+		_check(not full_mmi.visible and not mid_mmi.visible and flat_mmi.visible,
+			"once async FLAT mesh is installed, ChunkView swaps cleanly to FLAT")
+	BeltLods.edge_guard = saved_edge_guard
 
 	BeltLods.untrack(cv)
 	w.queue_free()

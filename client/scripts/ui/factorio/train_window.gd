@@ -530,10 +530,16 @@ static func _stop_trains(screen, st: Dictionary) -> Control:
 static func _train_card(screen, t: Array) -> Control:
 	var card := Kit.panel("FShallowFrame")
 	card.custom_minimum_size = Kit.pxv(206, 210)
+	card.mouse_filter = Control.MOUSE_FILTER_STOP
+	card.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	var col := EntityPanels.column(4)
-	card.add_child(LogicKit.padded(col, 8, 6))
+	col.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var pad := LogicKit.padded(col, 8, 6)
+	pad.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	card.add_child(pad)
 	var view := TrainView.new()
 	view.name = "View"
+	view.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	view.custom_minimum_size = Kit.pxv(190, 110)
 	var model = screen.get("model")
 	var at := Vector2.ZERO
@@ -554,15 +560,31 @@ static func _train_card(screen, t: Array) -> Control:
 		view.cache = up.get("map_cache") if up != null else null
 	view.visible = known or unit != 0
 	col.add_child(view)
-	col.add_child(Kit.label("Train %d" % int(t[0]), "FHeading"))
+	var title_lbl := Kit.label("Train %d" % int(t[0]), "FHeading")
+	title_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	col.add_child(title_lbl)
 	if TrainsWindow.train_distance_on and t.size() >= 6:
 		# S6: Factorio's words with the stop and the distance left ("Heading to X [N m]").
 		var state := RichText.text_label(TrainsWindow.state_text({"state": str(t[1]), "stop": str(t[5]), "dist": int(t[4])}, true))
 		state.name = "State"
+		state.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		col.add_child(state)
 	else:
-		col.add_child(Kit.label(state_text(str(t[1]))))
+		var state_lbl := Kit.label(state_text(str(t[1])))
+		state_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		col.add_child(state_lbl)
 	if int(t[2]) == 1:
-		col.add_child(LogicKit.grey("Heading here"))
+		var here_lbl := LogicKit.grey("Heading here")
+		here_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		col.add_child(here_lbl)
+	card.tooltip_text = "Click to open Train %d on the map" % int(t[0])
+	var click_unit := unit
+	var click_at := at
+	var on_card := func(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton and ev.pressed and ev.button_index == MOUSE_BUTTON_LEFT and click_unit > 0:
+			var cb: Variant = screen.get("train_card_picked")
+			if cb is Callable and (cb as Callable).is_valid():
+				(cb as Callable).call(click_unit, click_at)
+	card.gui_input.connect(on_card)
 	card.name = "Train%d" % int(t[0])
 	return card

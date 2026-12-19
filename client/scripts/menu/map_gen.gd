@@ -12,6 +12,18 @@ extends RefCounted
 
 const Paths := preload("res://scripts/menu/paths.gd")
 const ModChoices := preload("res://scripts/menu/mod_choices.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := &"MenuCoreNative"
+
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if _nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(NATIVE_CLASS):
+			_nat = ClassDB.instantiate(NATIVE_CLASS)
+	return _nat
 
 ## Autoplace controls in Factorio's order: [name, label, category, planet, richness?]. From
 ## base and space-age prototypes/autoplace-controls.lua and the planets' map_gen_settings.
@@ -107,6 +119,9 @@ static func preset_settings(preset: String, exe := "") -> Dictionary:
 static func from_stored(json: String, exe := "") -> Dictionary:
 	var last = JSON.parse_string(json) if json != "" else null
 	var base := preset_settings(str(last.get("preset", "default")) if last is Dictionary else "default", exe)
+	var nat := _native()
+	if nat != null:
+		return nat.call("map_gen_normalize_stored", base, last)
 	if not last is Dictionary:
 		return base
 	var known: Dictionary = base["gen"]["autoplace_controls"]
@@ -159,6 +174,9 @@ static func enabled_mods() -> Dictionary:
 
 
 static func get_value(settings: Dictionary, path: String, fallback: Variant = null) -> Variant:
+	var nat := _native()
+	if nat != null:
+		return nat.call("map_gen_get_value", settings, path, fallback)
 	var at: Variant = settings
 	for part in path.split("/"):
 		if not at is Dictionary or not (at as Dictionary).has(part):
@@ -168,6 +186,10 @@ static func get_value(settings: Dictionary, path: String, fallback: Variant = nu
 
 
 static func set_value(settings: Dictionary, path: String, value: Variant) -> void:
+	var nat := _native()
+	if nat != null:
+		nat.call("map_gen_set_value", settings, path, value)
+		return
 	var parts := path.split("/")
 	var at: Dictionary = settings
 	for i in parts.size() - 1:
@@ -185,6 +207,9 @@ static func changed_count(settings: Dictionary, exe := "") -> int:
 
 
 static func _diff(a: Variant, b: Variant) -> int:
+	var nat := _native()
+	if nat != null:
+		return int(nat.call("map_gen_diff_count", a, b))
 	if a is Dictionary and b is Dictionary:
 		var n := 0
 		for key in a:
@@ -206,6 +231,9 @@ static func _example(exe: String, file: String) -> Dictionary:
 
 ## The example files explain themselves in "_comment" keys; leave those out.
 static func strip_comments(d: Dictionary) -> Dictionary:
+	var nat := _native()
+	if nat != null:
+		return nat.call("map_gen_strip_comments", d)
 	var out := {}
 	for key in d:
 		if str(key).begins_with("_"):
@@ -215,6 +243,9 @@ static func strip_comments(d: Dictionary) -> Dictionary:
 
 
 static func merged(base: Dictionary, over: Dictionary) -> Dictionary:
+	var nat := _native()
+	if nat != null:
+		return nat.call("map_gen_merged", base, over)
 	var out := base.duplicate(true)
 	for key in over:
 		if over[key] is Dictionary and out.get(key) is Dictionary:
@@ -226,4 +257,7 @@ static func merged(base: Dictionary, over: Dictionary) -> Dictionary:
 
 ## "100%" for a factor; "None" for 0.
 static func percent(v: float) -> String:
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("map_gen_percent", v))
 	return "None" if v <= 0.0 else "%d%%" % roundi(v * 100.0)

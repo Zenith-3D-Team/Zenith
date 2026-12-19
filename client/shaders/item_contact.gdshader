@@ -50,10 +50,13 @@ uniform float anchor_fade_from = 20.0;
 uniform float anchor_fade_to = 32.0;
 // The profile is on-screen (sRGB) darkness; the multiply is in linear light (contact_shade.gdshader).
 uniform float profile_gamma = 2.2;
+// Tilt-invariant pixel scale + outer taper that avoids packed-neighbor double-darkening (--item-contact-decal=old: false).
+uniform bool tilt_invariant = true;
 
 varying flat vec3 base;    // the item's base, world
 varying flat vec3 axes;    // its turn (cos, sin) and scale
 varying flat vec4 rect;    // CUSTOM0
+varying flat float cam_px; // tilt-invariant world tiles per screen pixel at the item
 varying vec3 box_world;
 
 void vertex() {
@@ -64,8 +67,25 @@ void vertex() {
 		o = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 		ax = (MODEL_MATRIX * vec4(1.0, 0.0, 0.0, 0.0)).xyz;
 		if (belt_base >= 0) {
-			// A pile's copy (texel 3 y > 0): its item, under it, has the rim.
-			if (belt_texel(belt_base + INSTANCE_ID, 3, belt_layer_texels()).y > 0.5) {
+			if (belt_tex == 2 && f3d_v2_fast_fetch > 0.5) {
+				vec3 local_v = VERTEX;
+				vec2 cs;
+				int uid20;
+				if (!v2_place_slot_fast(belt_base + INSTANCE_ID, f3d_belt_item_yaw, BELT_PILE_TURN, true, o, cs, uid20)) {
+					hide = true;
+				} else {
+#ifndef BELT_NO_VIEW_CULL
+					if (o.x < f3d_item_view_rect.x || o.x > f3d_item_view_rect.z || o.z < f3d_item_view_rect.y || o.z > f3d_item_view_rect.w) {
+						hide = true;
+					} else
+#endif
+					{
+						ax = vec3(cs.x, 0.0, -cs.y);
+						VERTEX = vec3(ax.x * local_v.x - ax.z * local_v.z, local_v.y, ax.z * local_v.x + ax.x * local_v.z) + o;
+					}
+				}
+			} else if (belt_is_pile_copy(INSTANCE_ID)) {
+				// A pile's copy: its item, under it, has the rim.
 				hide = true;
 			} else {
 				vec3 local_v = VERTEX;
@@ -89,15 +109,17 @@ void vertex() {
 #endif
 		}
 	}
+	float v_cam_px = fade_to;
 	if (!hide) {
+		// Horizontal pixel scale perpendicular to the view ray (tiles per pixel): invariant to camera tilt.
+		vec4 c0 = PROJECTION_MATRIX * VIEW_MATRIX * vec4(o, 1.0);
+		vec4 c1 = PROJECTION_MATRIX * VIEW_MATRIX * vec4(o + INV_VIEW_MATRIX[0].xyz, 1.0);
+		float tile_px = (c0.w > 0.0 && c1.w > 0.0) ? length((c1.xy / c1.w - c0.xy / c0.w) * VIEWPORT_SIZE * 0.5) : 0.0;
+		v_cam_px = tile_px > 1.0e-4 ? (1.0 / tile_px) : fade_to;
 		if (use_anchor) {
 			hide = length(o.xz - anchor_pos.xz) >= anchor_fade_to;
 		} else {
-			// Past fade_to (tiles a pixel across the view; on the ground, which fragment() measures, a pixel is at
-			// least as long) the rim is gone: no box, so a far view of thousands of items runs no pixels for it.
-			vec4 c0 = PROJECTION_MATRIX * VIEW_MATRIX * vec4(o, 1.0);
-			vec4 c1 = PROJECTION_MATRIX * VIEW_MATRIX * vec4(o + INV_VIEW_MATRIX[0].xyz, 1.0);
-			float tile_px = length((c1.xy / c1.w - c0.xy / c0.w) * VIEWPORT_SIZE * 0.5);
+			// Past fade_to (tiles a pixel across the view) the rim is gone: no box, so a far view runs no pixels.
 			hide = c0.w <= 0.0 || c1.w <= 0.0 || tile_px * fade_to < 1.0;
 		}
 	}
@@ -106,6 +128,7 @@ void vertex() {
 		axes = vec3(1.0, 0.0, 1.0);
 		base = vec3(0.0);
 		rect = CUSTOM0;
+		cam_px = fade_to;
 		box_world = vec3(0.0);
 	} else {
 		float s = max(length(ax.xz), 1.0e-4);
@@ -115,14 +138,16 @@ void vertex() {
 		axes = vec3(ax.x / s, -ax.z / s, s);
 		base = vec3(o.x, o.y + h + UV.x * s, o.z);
 		rect = CUSTOM0;
+		cam_px = v_cam_px;
 		box_world = VERTEX;
 	}
 }
 
 void fragment() {
-	// A pixel's size on the ground (from the box, smooth, computed before any discard so quad derivatives
-	// stay valid): used to anti-alias the falloff (`k`), and to fade out by view in camera-led mode.
-	float px = max(length(dFdx(box_world.xz)), length(dFdy(box_world.xz)));
+	// Legacy ground-projected pixel size (computed before any discard so quad derivatives stay valid).
+	float legacy_px = max(length(dFdx(box_world.xz)), length(dFdy(box_world.xz)));
+	// Tilt-invariant pixel scale avoids low-pitch dFdy foreshortening that prematurely faded/blurred rims.
+	float px = tilt_invariant ? cam_px : legacy_px;
 	float fade = 1.0;
 	if (use_anchor) {
 		float ad = length(base.xz - anchor_pos.xz);
@@ -156,11 +181,16 @@ void fragment() {
 	float eff_falloff = min(rim_falloff, reach * 0.55);
 	float k = max(eff_falloff, px * 0.7);
 	float dd = max(d, 0.0);
-	float rim = rim_dark * (eff_falloff / k) * exp(-dd / k) * (1.0 - smoothstep(reach * 0.5, reach, dd));
+	// Taper smoothly from footprint edge (0 -> reach) so packed neighbors overlapping at ~reach/2 halve each
+	// other's blend_mul contribution instead of double-darkening; legacy mode starts tapering at reach * 0.5.
+	float outer_taper = tilt_invariant ? (1.0 - smoothstep(0.0, reach, dd)) : (1.0 - smoothstep(reach * 0.5, reach, dd));
+	float rim = rim_dark * (eff_falloff / k) * exp(-dd / k) * outer_taper;
 	// Inside the footprint: the rim's darkness at the edge, easing to `inner` of it at the middle.
 	float mid = min(half_size.x, half_size.y) * axes.z;
 	rim *= d < 0.0 ? mix(1.0, inner, clamp(-d / max(mid, 0.01), 0.0, 1.0)) : 1.0;
+	float gap_enter = tilt_invariant ? smoothstep(min_gap, min_gap + 0.012, gap) : 1.0;
 	float dark = rim * strength
+		* gap_enter
 		* (1.0 - smoothstep(gap_full, gap_gone, gap))
 		* fade;
 	ALBEDO = vec3(pow(1.0 - clamp(dark, 0.0, 0.38), profile_gamma));

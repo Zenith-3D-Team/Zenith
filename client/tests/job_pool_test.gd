@@ -271,6 +271,20 @@ func _render_safe_checks() -> void:
 		_check(queued and polled and not old_way, "%s's %s jobs go through JobPool.task (kind %s)" % site)
 	var wsrc := (load("res://scripts/world/world.gd") as GDScript).source_code
 	_check(wsrc.contains('ChunkView.build_walk_worker or JobPool.safe("prep")'), "world.gd's chunk prep on the job threads with render-safe")
+	# The pool stops with the scene tree, whatever the main loop: a fire() job (the sound scans) still running at a
+	# test's quit ran its GDScript into the engine's teardown and crashed it (render_cleanup_perf_test on the laptop).
+	if JobPool.native():
+		var stop := Callable(load("res://scripts/world/job_pool.gd"), "quit")
+		_check(root.tree_exiting.is_connected(stop), "the native pool quits when the scene tree ends")
+		JobPool.set_mode("on")
+		JobPool.native()
+		_check(root.tree_exiting.is_connected(stop), "a pool started again is still stopped with the tree (once)")
+		var spins: Array = []
+		JobPool.fire(func() -> void: OS.delay_msec(150); spins.append(1), JobPool.FAR, "job_pool_test fire", null, "snd")
+		OS.delay_msec(20)
+		stop.call()  # as root's tree_exiting does: the running job finished and joined, nothing left
+		_check(spins.size() == 1 and JobPool._pool == null, "the tree's end finished the running fire() job and stopped the pool")
+		JobPool.set_mode("on")
 
 
 func _face_checks(how: String) -> void:

@@ -26,6 +26,16 @@ const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const ViewAhead := preload("res://scripts/world/view_ahead.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _dh_nat: Object = null
+
+
+static func _nat() -> Object:
+	NativeLibrary.ensure()
+	if _dh_nat == null and ClassDB.class_exists(&"DistantHorizonNative"):
+		_dh_nat = ClassDB.instantiate(&"DistantHorizonNative")
+	return _dh_nat
 
 signal chunk_visibility_changed(c: Vector2i, drawn: bool)
 
@@ -230,17 +240,17 @@ func _process(_delta: float) -> void:
 	_cam_back = back
 	_hull = _outline(cam)
 	passes += 1
-	for y: int in _by_row.keys():
-		var run := _run(y)
-		var row: Dictionary = _by_row[y]
-		if _full or not _runs.has(y):
-			for x: int in row:
-				_set_drawn(Vector2i(x, y), row[x], _inside(x, run))
-		else:
-			var was: Vector2i = _runs[y]
-			if was != run:
-				_settle(y, row, was, run)
-		_runs[y] = run
+	var ready_cb: Callable = world.get("dh_handoff_ready") if world.get("dh_handoff_ready") != null else Callable()
+	var dh_handoff := ready_cb.is_valid() and bool(world.get("dh_handoff"))
+	var deltas: Array = _nat().call("cull_scan_rows", _hull, _by_row, _runs, _square, _full, dh_handoff, ready_cb)
+	var show_xy: PackedInt32Array = deltas[0]
+	for si in range(0, show_xy.size(), 2):
+		var sc := Vector2i(show_xy[si], show_xy[si + 1])
+		_set_drawn(sc, _by_row[sc.y][sc.x], true)
+	var hide_xy: PackedInt32Array = deltas[1]
+	for hi in range(0, hide_xy.size(), 2):
+		var hc := Vector2i(hide_xy[hi], hide_xy[hi + 1])
+		_set_drawn(hc, _by_row[hc.y][hc.x], false)
 	_turn_reveal = false
 	_full = false
 	_drain_show()
@@ -250,92 +260,19 @@ func _process(_delta: float) -> void:
 
 ## The view's outline on the ground (x, z in tiles; a closed convex polygon, Geometry2D's).
 func _outline(cam: Camera3D) -> PackedVector2Array:
-	var size := cam.get_viewport().get_visible_rect().size
 	var focus_chunk: Vector2i = world.stream_center()
-	var fc := Vector2(focus_chunk) * CHUNK + Vector2(CHUNK, CHUNK) * 0.5
-	var reach: float = (int(world.loaded_reach()) + 1) * CHUNK * 1.5
-	var far := minf(cam.far, reach + cam.global_position.distance_to(Vector3(fc.x, 0.0, fc.y)) + 64.0)
-	var points := PackedVector2Array()
-	if not ViewPriority.tight_cull:
-		var near := cam.near
-		# The far end moves furthest between two outlines (TURN_DEGREES at `far`): its margin grows with it.
-		var far_margin := maxf(MARGIN, far * sin(deg_to_rad(TURN_DEGREES)) * 1.5 + MOVE)
-		for corner in [Vector2.ZERO, Vector2(size.x, 0.0), Vector2(0.0, size.y), size]:
-			for depth in [near, far]:
-				var p := cam.project_position(corner, depth)
-				var m: float = MARGIN if depth == near else far_margin
-				for d in [Vector2(-m, -m), Vector2(m, -m), Vector2(-m, m), Vector2(m, m)]:
-					points.append(Vector2(p.x, p.z) + d)
-		var keep := (KEEP_RINGS + 1) * CHUNK
-		for d in [Vector2(-keep, -keep), Vector2(keep, -keep), Vector2(-keep, keep), Vector2(keep, keep)]:
-			points.append(fc + d)
-		points.append_array(world.shadow_outline())
-		return Geometry2D.convex_hull(points)
-	var turn_sin := sin(deg_to_rad(TURN_DEGREES))
-	for pair: Array in ViewPriority.ground_slab_points(cam, far, -4.0, 20.0):
-		var pt: Vector2 = pair[0]
-		var t: float = float(pair[1])
-		var m := clampf(t * turn_sin * 1.8 + 10.0, 12.0, MARGIN)
-		if t > 200.0:
-			m = maxf(m, t * turn_sin * 1.5 + MOVE)
-		for d in [Vector2(-m, -m), Vector2(m, -m), Vector2(-m, m), Vector2(m, m)]:
-			points.append(pt + d)
-	var fpos: Vector2 = world.focus() if world.has_method("focus") else fc
-	for d in [Vector2(-CHAR_KEEP_COLLAR, -CHAR_KEEP_COLLAR), Vector2(CHAR_KEEP_COLLAR, -CHAR_KEEP_COLLAR),
-			Vector2(-CHAR_KEEP_COLLAR, CHAR_KEEP_COLLAR), Vector2(CHAR_KEEP_COLLAR, CHAR_KEEP_COLLAR)]:
-		points.append(fpos + d)
-	points.append_array(world.shadow_outline())
-	return Geometry2D.convex_hull(points)
+	var hr: Vector2 = GroundHeight.lift_range()
+	var has_fpos := world.has_method("focus")
+	var fpos: Vector2 = world.focus() if has_fpos else Vector2.ZERO
+	return _nat().call("cull_outline", cam, focus_chunk, int(world.loaded_reach()), ViewPriority.tight_cull,
+		hr.x - 4.0, hr.y + 20.0, fpos, world.shadow_outline(), has_fpos)
 
 
 ## The chunk x run of row `y` inside _hull: Vector2i(first, last), first > last when none.
 func _run(y: int) -> Vector2i:
-	if _hull.size() < 4:
-		return Vector2i(-0x3fffffff, 0x3fffffff)  # no outline yet: everything drawn
-	var y0 := float(y * CHUNK)
-	var y1 := y0 + CHUNK
-	var lo := INF
-	var hi := -INF
-	for i in _hull.size() - 1:
-		var a := _hull[i]
-		var b := _hull[i + 1]
-		if maxf(a.y, b.y) < y0 or minf(a.y, b.y) > y1:
-			continue
-		var xa := a.x
-		var xb := b.x
-		if a.y != b.y:
-			xa = lerpf(a.x, b.x, clampf((y0 - a.y) / (b.y - a.y), 0.0, 1.0))
-			xb = lerpf(a.x, b.x, clampf((y1 - a.y) / (b.y - a.y), 0.0, 1.0))
-		lo = minf(lo, minf(xa, xb))
-		hi = maxf(hi, maxf(xa, xb))
-	if lo > hi:
-		return Vector2i(1, 0)
-	# Chunk x meets [lo, hi] when x * 32 <= hi and x * 32 + 32 >= lo.
-	var run := Vector2i(ceili(lo / CHUNK) - 1, floori(hi / CHUNK))
-	# (unload_fast) Nothing past the square: the chunks kept built there are past the render distance.
-	if _square.size.x > 0:
-		var full := run
-		if y < _square.position.y or y >= _square.end.y:
-			run = Vector2i(1, 0)
-		else:
-			run = Vector2i(maxi(run.x, _square.position.x), mini(run.y, _square.end.x - 1))
-		# A chunk past the square stays drawn until Distant Horizon covers it (as world.gd's _unload holds).
-		var ready: Callable = world.get("dh_handoff_ready") if world.get("dh_handoff_ready") != null else Callable()
-		if ready.is_valid() and bool(world.get("dh_handoff")):
-			var in_row := y >= _square.position.y and y < _square.end.y
-			var sx0 := _square.position.x if in_row else full.y + 1
-			var sx1 := _square.end.x - 1 if in_row else full.y
-			var kept := Vector2i(1, 0)
-			# The chunks of the row's span outside the square (rows are runs: the span from the outermost held one).
-			for x in range(full.x, mini(sx0, full.y + 1)):
-				if not bool(ready.call(Vector2i(x, y))):
-					kept = Vector2i(x, x) if kept.x > kept.y else Vector2i(mini(kept.x, x), maxi(kept.y, x))
-			for x in range(maxi(sx1 + 1, full.x), full.y + 1):
-				if not bool(ready.call(Vector2i(x, y))):
-					kept = Vector2i(x, x) if kept.x > kept.y else Vector2i(mini(kept.x, x), maxi(kept.y, x))
-			if kept.x <= kept.y:
-				run = kept if run.x > run.y else Vector2i(mini(run.x, kept.x), maxi(run.y, kept.y))
-	return run
+	var ready_cb: Callable = world.get("dh_handoff_ready") if world.get("dh_handoff_ready") != null else Callable()
+	var dh_handoff := ready_cb.is_valid() and bool(world.get("dh_handoff"))
+	return _nat().call("cull_run_for_row", _hull, y, _square, dh_handoff, ready_cb)
 
 
 static func _inside(x: int, run: Vector2i) -> bool:
@@ -412,13 +349,9 @@ func _drain_show() -> void:
 	if _to_show.is_empty():
 		return
 	if _show_dirty or _show_order.is_empty():
-		_show_order.clear()
 		var cam_chunk := Vector2i(floori(_cam_at.x / CHUNK), floori(_cam_at.z / CHUNK)) if _cam_at.x != INF else Vector2i.ZERO
-		for c: Vector2i in _to_show:
-			_show_order.append(c)
-		var show_cmp := func(a: Vector2i, b: Vector2i) -> bool:
-			return (a - cam_chunk).length_squared() < (b - cam_chunk).length_squared()
-		_show_order.sort_custom(show_cmp)
+		var sorted_show: Array = _nat().call("sort_chunks_by_dist", _to_show.keys(), cam_chunk, false)
+		_show_order.assign(sorted_show)
 		_show_dirty = false
 	var limit := SHOW_PER_FRAME_TIGHT if ViewPriority.tight_cull else SHOW_PER_FRAME
 	var n := 0
@@ -485,15 +418,7 @@ func _drain_hide() -> void:
 	if unload_fast and slice_hide and order.size() > limit:
 		# Farthest from the camera first (the most of the view's distance gone soonest).
 		var cam_chunk := Vector2i(floori(_cam_at.x / CHUNK), floori(_cam_at.z / CHUNK)) if _cam_at.x != INF else Vector2i.ZERO
-		var keys := PackedInt64Array()
-		keys.resize(order.size())
-		for i in order.size():
-			keys[i] = (int(((order[i] as Vector2i) - cam_chunk).length_squared()) << 20) + i
-		keys.sort()
-		var sorted: Array = []
-		for j in range(keys.size() - 1, -1, -1):
-			sorted.append(order[keys[j] & 0xfffff])
-		order = sorted
+		order = _nat().call("sort_chunks_by_dist", order, cam_chunk, true)
 	for c: Vector2i in order:
 		var cv: Node3D = _to_hide[c]
 		_to_hide.erase(c)

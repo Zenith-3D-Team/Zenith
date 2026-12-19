@@ -11,6 +11,24 @@ extends RefCounted
 ## `--render-reads=old`: read directly whatever the thread model (the old waits).
 
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _probes_nat: RefCounted = null
+
+
+static func probes_native() -> RefCounted:
+	if _probes_nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"DebugProbesNative"):
+			_probes_nat = ClassDB.instantiate(&"DebugProbesNative")
+	return _probes_nat
+
+
+static func new_probes_native() -> RefCounted:
+	NativeLibrary.ensure()
+	if ClassDB.class_exists(&"DebugProbesNative"):
+		return ClassDB.instantiate(&"DebugProbesNative")
+	return null
 
 static var old := Switches.has("--render-reads=old")
 static var _mutex := Mutex.new()
@@ -28,15 +46,26 @@ static func _count_main_read() -> void:
 		main_thread_reads += 1
 
 
+static func _has_separate_render_thread_arg() -> bool:
+	var args: PackedStringArray = OS.get_cmdline_args()
+	for i in args.size():
+		var a: String = args[i]
+		if a == "--render-thread=separate" or a == "--render-thread separate":
+			return true
+		if a == "--render-thread" and i + 1 < args.size() and args[i + 1] == "separate":
+			return true
+	return false
+
+
 ## Whether the renderer runs on its own thread (reads from the main thread wait for it).
-## Asked on the main thread, from what runs: with one thread the renderer's thread is the main one (Godot 4.7
-## RenderingServerDefault sets server_thread = MAIN_ID), with its own thread it isn't, so `--render-thread
-## separate|safe` on the command line counts whatever the project setting or user://engine.cfg says. Off the
-## main thread (no way to ask there), the project setting.
+## Checks thread_model == 2 or `--render-thread separate` / `--render-thread=separate` on the command line,
+## and falls back on the main thread to `not RenderingServer.is_on_render_thread()`.
 static func threaded() -> bool:
+	if int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1)) == 2 or _has_separate_render_thread_arg():
+		return true
 	if OS.get_thread_caller_id() == OS.get_main_thread_id():
 		return not RenderingServer.is_on_render_thread()
-	return int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1)) == 2
+	return false
 
 
 ## The numbers: keys draws, prims, objects, vmem (bytes), view_draws, view_prims, shadow_draws, shadow_prims,
@@ -47,14 +76,16 @@ static func threaded() -> bool:
 static func read(vp: RID = RID(), every := 0.0, force_copy := false) -> Dictionary:
 	if (old and not force_copy) or not threaded():
 		return _read_now(vp)
+	var now := Time.get_ticks_usec()
+	var should_queue := false
 	_mutex.lock()
 	var out := _last.duplicate()
-	var queued := bool(_queued[0])
-	_mutex.unlock()
-	var now := Time.get_ticks_usec()
-	if not queued and now - _asked_usec >= int(every * 1.0e6):
+	if not bool(_queued[0]) and now - _asked_usec >= int(every * 1.0e6):
 		_asked_usec = now
 		_queued[0] = true
+		should_queue = true
+	_mutex.unlock()
+	if should_queue:
 		var last := _last
 		var flag := _queued
 		var mutex := _mutex
@@ -96,15 +127,6 @@ static func _read_now(vp: RID) -> Dictionary:
 ## RENDER_TIMESTAMP marks, render_forward_clustered.cpp) that fall in each; a step in none is "rest" (setup,
 ## sky, GI, the 2D canvas, between viewports; the "screen space" steps, SSAO/SSIL/SSR's, count as post).
 const STAGES := ["shadows", "pre-pass", "opaque", "motion", "transparent", "post", "rest"]
-const STAGE_WORDS := [
-	["shadows", ["shadow"]],
-	["pre-pass", ["pre-pass", "depth pre"]],
-	["opaque", ["opaque pass"]],
-	["motion", ["motion"]],
-	["transparent", ["transparent pass"]],
-	["post", ["tonemap", "fsr", "taa", "resolve", "copy", "merge specular", "sub-surface", "post transparent",
-		"upscal", "dlss", "glow", "dof", "luminance", "screen space"]],
-]
 static var _steps_last: Array = []  # [[{step: gpu ms}, {step: cpu ms}, frame]], shared with the render thread
 static var _steps_queued := [false]
 
@@ -117,12 +139,14 @@ static var _steps_queued := [false]
 static func steps(force_copy := false) -> Array:
 	if (old and not force_copy) or not threaded():
 		return _steps_now()
+	var should_queue := false
 	_mutex.lock()
 	var out: Array = _steps_last[0] if not _steps_last.is_empty() else []
-	var queued := bool(_steps_queued[0])
-	_mutex.unlock()
-	if not queued:
+	if not bool(_steps_queued[0]):
 		_steps_queued[0] = true
+		should_queue = true
+	_mutex.unlock()
+	if should_queue:
 		var last := _steps_last
 		var flag := _steps_queued
 		var mutex := _mutex
@@ -163,26 +187,9 @@ static func _steps_now() -> Array:
 
 ## A step's stage (STAGES).
 static func stage_of(step: String) -> String:
-	var s := step.to_lower()
-	for entry: Array in STAGE_WORDS:
-		for w: String in entry[1]:
-			if s.contains(w):
-				return str(entry[0])
-	return "rest"
+	return probes_native().render_stage_of(step)
 
 
 ## `steps()`'s two tables summed by stage: [[stage, cpu ms, gpu ms]] in STAGES' order, every stage listed.
 static func stages(gpu: Dictionary, cpu: Dictionary) -> Array:
-	var sums := {}
-	for st: String in STAGES:
-		sums[st] = [0.0, 0.0]
-	for step: String in gpu:
-		var pair: Array = sums[stage_of(step)]
-		pair[1] = float(pair[1]) + float(gpu[step])
-	for step: String in cpu:
-		var pair: Array = sums[stage_of(step)]
-		pair[0] = float(pair[0]) + float(cpu[step])
-	var out: Array = []
-	for st: String in STAGES:
-		out.append([st, float(sums[st][0]), float(sums[st][1])])
-	return out
+	return probes_native().render_stages(gpu, cpu)

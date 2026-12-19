@@ -23,6 +23,17 @@ const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const TrainView := preload("res://scripts/ui/factorio/train_view.gd")
 const LoadingSpinner := preload("res://scripts/ui/factorio/loading_spinner.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 
 ## S6: "Heading to X [N m]", the tiles left on the train's path (`dist`), in the cards, the train's window
 ## and the stop's cards; a train at a signal is heading to its stop too (gui-train-state has no signal
@@ -34,6 +45,10 @@ const REMARK := "34,181,255"
 signal close_requested
 ## Look at a train: its position (tiles) on the character's surface.
 signal show_at(at: Vector2)
+## Open a train's locomotive schedule on the 2D map.
+signal open_train(unit: int, at: Vector2)
+## Whether train cards show the 3D top-down camera (false = 2D map view, toggled by the "3D" button).
+var show_3d := false
 
 const REFRESH := 3.0
 ## Seconds to show the loading icon for a list that doesn't come, before saying there are no trains.
@@ -110,6 +125,22 @@ func _ready() -> void:
 	glass.pressed.connect(toggle_search)
 	bar.add_child(glass)
 	bar.move_child(glass, bar.get_child_count() - 2)
+	var btn_3d := Button.new()
+	btn_3d.name = "Toggle3D"
+	btn_3d.text = "3D"
+	btn_3d.toggle_mode = true
+	btn_3d.button_pressed = show_3d
+	btn_3d.theme_type_variation = "FFrameAction"
+	btn_3d.custom_minimum_size = Kit.pxv(34, 24)
+	btn_3d.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	btn_3d.focus_mode = Control.FOCUS_NONE
+	btn_3d.tooltip_text = "Switch train cards between 2D map view and 3D view"
+	var on_3d_toggled := func(on: bool) -> void:
+		show_3d = on
+		_rebuild()
+	btn_3d.toggled.connect(on_3d_toggled)
+	bar.add_child(btn_3d)
+	bar.move_child(btn_3d, bar.get_child_count() - 2)
 	(bar.get_child(bar.get_child_count() - 1) as Button).pressed.connect(func() -> void: close_requested.emit())
 	box.add_child(bar)
 
@@ -283,19 +314,7 @@ static func factorio_lists() -> bool:
 ## ("…" where the mod cut it short), "[Empty]" for an empty schedule, "Manual mode" for a train in
 ## manual mode; "" when the bridge sent no route.
 static func route_text(t: Dictionary) -> String:
-	if bool(t.get("manual", false)):
-		return MANUAL_ROUTE
-	var n := int(t.get("route_n", -1))
-	if n < 0:
-		return ""
-	if n == 0:
-		return EMPTY_ROUTE
-	var names := PackedStringArray()
-	for name in t.get("route", []):
-		names.append(str(name))
-	if n > names.size():
-		names.append("…")
-	return ARROW.join(names)
+	return _nat().trains_route_text(t, MANUAL_ROUTE, EMPTY_ROUTE, ARROW)
 
 
 ## The Trains tab lists routes (O1): Factorio's, when the bridge sends them (one bridge sends every
@@ -352,16 +371,7 @@ func _shown_si() -> int:
 
 ## The trains on the shown surface that match the search.
 func _trains() -> Array:
-	var si := _shown_si()
-	var out: Array = []
-	for t in model.trains_overview:
-		if si != 0 and int(t["si"]) != si and int(t["si"]) != 0:
-			continue
-		if search != "" and not (str(t["stop"]).to_lower().contains(search) or str(t["group"]).to_lower().contains(search)
-				or state_text(t).to_lower().contains(search) or (factorio_lists() and route_text(t).to_lower().contains(search))):
-			continue
-		out.append(t)
-	return out
+	return _nat().trains_filter(model.trains_overview, _shown_si(), search, factorio_lists(), train_distance_on)
 
 
 ## [name, trains] of each station (where trains are or are heading) or group; Factorio's lists
@@ -369,44 +379,18 @@ func _trains() -> Array:
 func _entries(trains: Array) -> Array:
 	if tab == "Stations" and factorio_lists() and model.stations_known:
 		return _station_entries(trains)
-	var counts := {}
-	for t in trains:
-		var n := _key_of(t)
-		if n != "":
-			counts[n] = int(counts.get(n, 0)) + 1
-	if _by_route():
-		# Routes by name; an empty schedule and manual mode after them.
-		var routes := counts.keys().filter(func(n: String) -> bool: return n != EMPTY_ROUTE and n != MANUAL_ROUTE)
-		routes.sort_custom(func(a: String, b: String) -> bool: return RichText.plain(a).naturalnocasecmp_to(RichText.plain(b)) < 0)
-		for last in [EMPTY_ROUTE, MANUAL_ROUTE]:
-			if counts.has(last):
-				routes.append(last)
-		return routes.map(func(n: String) -> Array: return [n, counts[n]])
-	if tab == "Stations":
-		for n in _stop_names():
-			# A station with no train in view is listed only when it matches the search too.
-			if not counts.has(n) and (search == "" or str(n).to_lower().contains(search)):
-				counts[n] = 0
-	var names := counts.keys()
-	names.sort()
-	return names.map(func(n: String) -> Array: return [n, counts[n]])
+	var stops := _stop_names() if tab == "Stations" else []
+	return _nat().trains_group_entries(trains, tab, _by_route(), search, stops,
+		MANUAL_ROUTE, EMPTY_ROUTE, ARROW, RichText.plain)
 
 
 ## The Stations tab from the mod's `tsl` (O2): the stations on the shown surface whose name, or a
 ## shown train's stop, matches the search, as [name, stops].
 func _station_entries(trains: Array) -> Array:
-	_station_info.clear()
-	var si := _shown_si()
-	var heading := {}
-	for t in trains:
-		heading[str(t["stop"])] = true
-	for st in model.stations_overview:
-		var name := str(st["name"])
-		if (si == 0 or int(st["si"]) == si) and (search == "" or name.to_lower().contains(search) or heading.has(name)):
-			_station_info[name] = st
-	var names := _station_info.keys()
-	names.sort_custom(func(a: String, b: String) -> bool: return RichText.plain(a).naturalnocasecmp_to(RichText.plain(b)) < 0)
-	return names.map(func(n: String) -> Array: return [n, int(_station_info[n]["stops"])])
+	var res: Dictionary = _nat().trains_station_entries(trains, model.stations_overview,
+		_shown_si(), search, RichText.plain)
+	_station_info = res["info"] as Dictionary
+	return res["entries"] as Array
 
 
 func _stop_names() -> Array:
@@ -584,11 +568,13 @@ func _card(t: Dictionary) -> Control:
 	p.add_theme_stylebox_override("panel", _card_style(Color8(36, 36, 36)))
 	p.mouse_filter = Control.MOUSE_FILTER_STOP
 	var at: Vector2 = t["position"]
+	var unit: int = int(t["unit"])
 	var here: bool = int(t["si"]) == model.character_si or model.character_si == 0
-	p.tooltip_text = "Click: look at it" if here else "On another surface"
+	p.tooltip_text = "Click: open on map" if here else "On another surface"
 	p.gui_input.connect(func(e: InputEvent) -> void:
 		var mb := e as InputEventMouseButton
 		if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT and here:
+			open_train.emit(unit, at)
 			show_at.emit(at))
 	# Factorio's card (trains_nauvis.png): a square view of the train in a deep frame, under it its
 	# state in a dark box, nothing else. The cargo and carriages are in the tooltip.
@@ -604,6 +590,7 @@ func _card(t: Dictionary) -> Control:
 	preview.custom_minimum_size = Kit.pxv(VIEW, VIEW)
 	preview.cache = get_parent().get("map_cache") if get_parent() != null else null
 	preview.movers = _movers()
+	preview.show_3d = show_3d
 	preview.show_train(int(t["unit"]), at)
 	frame.add_child(preview)
 	v.add_child(frame)
@@ -754,33 +741,4 @@ func _circuit_icon(node_name: String, tip: String, tint: Color) -> Control:
 ## Factorio's state names in its own words (core.cfg [gui-train-state]); `rich`: the distance in
 ## Factorio's remark colour, as rich text.
 static func state_text(t: Dictionary, rich := false) -> String:
-	var state := str(t["state"])
-	var stop := str(t["stop"])
-	match state:
-		"wait_station":
-			return "Waiting at %s" % stop if stop != "" else "Waiting at a station"
-		"on_the_path", "arrive_station":
-			return "Heading to %s%s" % [stop, _distance(t, rich)] if stop != "" else "On the way"
-		"wait_signal", "arrive_signal":
-			if train_distance_on and stop != "":
-				return "Heading to %s%s" % [stop, _distance(t, rich)]
-			return "Waiting at a signal"
-		"no_schedule":
-			return "No schedule"
-		"no_path":
-			return "No path to %s" % stop if stop != "" else "No path"
-		"destination_full":
-			return "Destination full %s" % stop if stop != "" else "Destination full"
-		"manual_control":
-			return "Manually driving"
-		"manual_control_stop":
-			return "Manually stopped"
-	return state.replace("_", " ").capitalize()
-
-
-## heading-to's " [N m]": the tiles left on its path (`dist`, -1 or absent: none).
-static func _distance(t: Dictionary, rich: bool) -> String:
-	var d := int(t.get("dist", -1))
-	if not train_distance_on or d < 0:
-		return ""
-	return " [color=%s][%dm][/color]" % [REMARK, d] if rich else " [%dm]" % d
+	return _nat().trains_state_text(t, train_distance_on, rich, REMARK)

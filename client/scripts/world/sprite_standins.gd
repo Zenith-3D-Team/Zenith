@@ -28,11 +28,28 @@ extends RefCounted
 ## each instance's colour). The still picture is kept once.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const RenderReads := preload("res://scripts/world/render_reads.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := "ModFilesNative"
+
+static var _nat_mutex := Mutex.new()
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if OS.get_thread_caller_id() == OS.get_main_thread_id():
+		NativeLibrary.ensure()
+	_nat_mutex.lock()
+	if _nat == null and ClassDB.class_exists(NATIVE_CLASS):
+		_nat = ClassDB.instantiate(NATIVE_CLASS)
+	var out: RefCounted = _nat
+	_nat_mutex.unlock()
+	return out
 
 const PX := 64.0  # pixels a tile in the composed picture (Factorio's high-resolution 0.5 scale)
 const FACTORIO_PITCH := 48.0  # camera_rig.gd's
@@ -83,6 +100,7 @@ static func in_use() -> bool:
 ## its picture couldn't be read. An entity the list has no picture for shows its icon instead,
 ## standing on its footprint (`size`, in tiles).
 static func card(name: String, direction: int, size := Vector2.ONE, type := "", force := false) -> Mesh:
+	_native()
 	_follow_list()
 	if not force and not ModelPacks.factorio_on():
 		return null
@@ -102,7 +120,7 @@ static func card(name: String, direction: int, size := Vector2.ONE, type := "", 
 		ModFiles.prepare()
 		# Trees and rocks stay still (their frames are variations, not motion).
 		var moves := animate and not STILL_TYPES.has(type)
-		_jobs[key] = [RtMarks.add_task(_compose.bind(key, layers, work if work is Array else [], moves)), _list_generation]
+		_jobs[key] = [JobPool.task(_compose.bind(key, layers, work if work is Array else [], moves), JobPool.FAR, "", null, "tex"), _list_generation]
 	return null
 
 
@@ -143,6 +161,9 @@ static func _index_rec(name: String):
 ## The density a picture's layers are composed at (pixels a tile): the finest any of them has (32 / its
 ## scale), at least PX, at most MAX_DENSITY.
 static func density(layers: Array) -> float:
+	var nat := _native()
+	if nat != null:
+		return float(nat.call("compute_density", layers, PX, MAX_DENSITY))
 	var px := PX
 	for layer in layers:
 		if layer is Array and (layer as Array).size() > 5 and float(layer[5]) > 0.0:
@@ -297,9 +318,9 @@ static func poll() -> bool:
 	_cleared = false
 	for key: String in _jobs.keys():
 		var task: int = _jobs[key][0]
-		if not WorkerThreadPool.is_task_completed(task):
+		if not JobPool.task_done(task, "tex"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(task)
+		JobPool.task_finish(task, "tex")
 		var stale: bool = _jobs[key][1] != _list_generation
 		_jobs.erase(key)
 		_mutex.lock()
@@ -317,6 +338,9 @@ static func poll() -> bool:
 ## The direction key the list has for a 16-way direction (e, s, w only where they differ from n, in
 ## the picture or in what it adds while working).
 static func _dir_key(rec: Dictionary, direction: int) -> String:
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("dir_key", rec, direction))
 	var k: String = DIR_KEYS[posmod(int(round(direction / 4.0)), 4)]
 	return k if rec.has(k) or rec.has("k" + k) else "n"
 
@@ -337,29 +361,38 @@ static func _follow_list() -> bool:
 static func _compose(key: String, layers: Array, work: Array, with_anim: bool) -> void:
 	var t0 := Time.get_ticks_msec()
 	var sheets := {}
+	var nat := _native()
 	var placed: Array = []  # [layer, top-left (px, from the entity's centre), size px, while working]
 	var lo := Vector2(INF, INF)
 	var hi := -Vector2(INF, INF)
-	var fine := density(layers + (work if with_anim else []))
-	var px := fine  # pixels a tile here: less for a picture bigger than MAX_PX, which is scaled to fit
-	for attempt in 2:
-		placed.clear()
-		lo = Vector2(INF, INF)
-		hi = -Vector2(INF, INF)
-		for list in [[layers, false], [work if with_anim else [], true]]:
-			for layer in list[0]:
-				if not layer is Array or (layer as Array).size() < 8:
-					continue
-				var k := float(layer[5]) * px / 32.0  # source pixels to ours: 32 px a tile at scale 1
-				var size := Vector2i(maxi(1, roundi(float(layer[3]) * k)), maxi(1, roundi(float(layer[4]) * k)))
-				var at := Vector2(float(layer[6]), float(layer[7])) * px - Vector2(size) * 0.5
-				placed.append([layer, at, size, list[1]])
-				lo = lo.min(at)
-				hi = hi.max(at + Vector2(size))
-		var extent := maxf(hi.x - lo.x, hi.y - lo.y)
-		if placed.is_empty() or extent <= MAX_PX:
-			break
-		px = fine * MAX_PX / extent
+	var px := PX
+	if nat != null:
+		var plan: Dictionary = nat.call("plan_standin_layers", layers, work if with_anim else [], with_anim, MAX_PX, PX, MAX_DENSITY)
+		placed = plan["placed"]
+		lo = plan["lo"]
+		hi = plan["hi"]
+		px = float(plan["px"])
+	else:
+		var fine := density(layers + (work if with_anim else []))
+		px = fine  # pixels a tile here: less for a picture bigger than MAX_PX, which is scaled to fit
+		for attempt in 2:
+			placed.clear()
+			lo = Vector2(INF, INF)
+			hi = -Vector2(INF, INF)
+			for list in [[layers, false], [work if with_anim else [], true]]:
+				for layer in list[0]:
+					if not layer is Array or (layer as Array).size() < 8:
+						continue
+					var k := float(layer[5]) * px / 32.0  # source pixels to ours: 32 px a tile at scale 1
+					var size := Vector2i(maxi(1, roundi(float(layer[3]) * k)), maxi(1, roundi(float(layer[4]) * k)))
+					var at := Vector2(float(layer[6]), float(layer[7])) * px - Vector2(size) * 0.5
+					placed.append([layer, at, size, list[1]])
+					lo = lo.min(at)
+					hi = hi.max(at + Vector2(size))
+			var extent := maxf(hi.x - lo.x, hi.y - lo.y)
+			if placed.is_empty() or extent <= MAX_PX:
+				break
+			px = fine * MAX_PX / extent
 	var got = null
 	if not placed.is_empty():
 		var w := mini(ceili(hi.x - lo.x), MAX_PX)
@@ -485,6 +518,9 @@ static func _steps(a: Dictionary) -> int:
 
 ## Where frame `g` of a layer's loop lies: [file, x, y].
 static func _frame_src(layer: Array, a: Dictionary, g: int) -> Array:
+	var nat := _native()
+	if nat != null:
+		return nat.call("frame_src", layer, a, g)
 	var steps := (a.q as Array).size() if a.get("q") is Array else maxi(1, int(a.get("f", 1)))
 	var i := posmod(g, _steps(a))
 	match str(a.get("m", "")):
@@ -547,6 +583,9 @@ static func _icon_card(name: String, size: Vector2) -> Mesh:
 ## Factorio's tint: the picture multiplied by it.
 static func _tint(img: Image, t: Array) -> void:
 	var c := Color(float(t[0]), float(t[1]), float(t[2]), float(t[3]) if t.size() > 3 else 1.0)
+	var nat := _native()
+	if nat != null and nat.call("tint_image", img, c):
+		return
 	var data := img.get_data()
 	var k := [c.r, c.g, c.b, c.a]
 	for i in data.size():
@@ -558,15 +597,21 @@ static func _tint(img: Image, t: Array) -> void:
 ## towards the camera along its own facing (which Factorio's view doesn't see) so none of it is
 ## under the ground. Its picture's rows are squashed by sin(pitch), as the ground's are.
 static func _card_mesh(image: Image, centre: Vector2, anim, px: float) -> Mesh:
-	var squash := sin(deg_to_rad(FACTORIO_PITCH))
-	var size := Vector2(image.get_width(), image.get_height()) / px
 	var quad := QuadMesh.new()
-	quad.size = Vector2(size.x, size.y * squash)
-	var offset := Vector2(size.x * 0.5 - centre.x / px, (centre.y / px - size.y * 0.5) * squash)
-	var bottom := offset.y - quad.size.y * 0.5
-	var pitch := deg_to_rad(FACTORIO_PITCH)
-	var lift := maxf(0.0, (0.02 - bottom * cos(pitch)) / sin(pitch))
-	quad.center_offset = Vector3(offset.x, offset.y, lift)
+	var nat := _native()
+	if nat != null:
+		var spec: Dictionary = nat.call("pack_quad_spec", image.get_width(), image.get_height(), centre, px, FACTORIO_PITCH)
+		quad.size = spec["size"]
+		quad.center_offset = spec["center_offset"]
+	else:
+		var squash := sin(deg_to_rad(FACTORIO_PITCH))
+		var size := Vector2(image.get_width(), image.get_height()) / px
+		quad.size = Vector2(size.x, size.y * squash)
+		var offset := Vector2(size.x * 0.5 - centre.x / px, (centre.y / px - size.y * 0.5) * squash)
+		var bottom := offset.y - quad.size.y * 0.5
+		var pitch := deg_to_rad(FACTORIO_PITCH)
+		var lift := maxf(0.0, (0.02 - bottom * cos(pitch)) / sin(pitch))
+		quad.center_offset = Vector3(offset.x, offset.y, lift)
 	var mat := ShaderMaterial.new()
 	mat.shader = CARD_SHADER  # cut out, both sides, lifted onto an add-on's hills
 	mat.set_shader_parameter("picture", ImageTexture.create_from_image(image))
@@ -603,7 +648,7 @@ static func instance_color(running: bool, pos: Vector2) -> Color:
 static func clear() -> void:
 	_unlit.clear()
 	for job in _jobs.values():
-		WorkerThreadPool.wait_for_task_completion(job[0])
+		JobPool.task_finish(job[0], "tex")
 	_jobs.clear()
 	_made.clear()
 	_cards.clear()

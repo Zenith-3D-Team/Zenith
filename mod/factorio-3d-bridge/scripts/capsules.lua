@@ -4,6 +4,8 @@
 -- is the client's), and takes the item when the capsule says so.
 
 local puppet = require("scripts.puppet")
+local tracker = require("scripts.tracker")
+local perf = require("scripts.perf")
 
 local M = {}
 
@@ -73,6 +75,9 @@ function M.throw(cmd)
     local r = action.radius or 1.5
     if c.surface.count_entities_filtered({ type = "cliff", position = target, radius = r + 1, limit = 1 }) == 0 then
       return puppet.refuse_any("No cliff there")
+    end
+    if perf.on("cliff_destroy") then
+      tracker.watch_cliffs_around(c.surface, target, r + 5)
     end
   end
   local used, err = pcall(stack.use_capsule, c, target)

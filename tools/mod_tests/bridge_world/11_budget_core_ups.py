@@ -44,7 +44,7 @@ g.storage.f3d.rate = None
 check(rc_periods == {0: 10, 1: 10, 2: 20, 3: 40},
       f"rate.rc tier 2: periods across levels 0..3 are {{0:10, 1:10, 2:20, 3:40}} (got {rc_periods})")
 
-# 1b. budget.left floor yield under near_rate_yield (on vs off):
+# 1b. budget.left floor yield under near_rate_yield (call_pace off legacy vs call_pace on):
 bud_res = lua.eval("""function()
   local B = package.loaded["scripts.budget"]
   local function probe(perf_tbl, rate_lvl, limit, floor_u)
@@ -54,43 +54,56 @@ bud_res = lua.eval("""function()
     B.begin()
     return B.left("chunks", 0.5, floor_u)
   end
-  local r0_high = probe({ near_rate = true, near_rate_yield = true }, 0, 200, 300)
-  local r2_mid  = probe({ near_rate = true, near_rate_yield = true }, 2, 120, 150)
-  local r3_yield = probe({ near_rate = true, near_rate_yield = true }, 3, 300, 500)
-  local b100_yield = probe({ near_rate = true, near_rate_yield = true }, 0, 100, 150)
-  local b60_yield  = probe({ near_rate = true, near_rate_yield = true }, 0, 60, 150)
-  local off_r3 = probe({ near_rate = true, near_rate_yield = false }, 3, 60, 150)
+  local r0_high = probe({ near_rate = true, near_rate_yield = true, call_pace = false }, 0, 200, 300)
+  local r2_mid  = probe({ near_rate = true, near_rate_yield = true, call_pace = false }, 2, 120, 150)
+  local r3_yield = probe({ near_rate = true, near_rate_yield = true, call_pace = false }, 3, 300, 500)
+  local b100_yield = probe({ near_rate = true, near_rate_yield = true, call_pace = false }, 0, 100, 150)
+  local b60_yield  = probe({ near_rate = true, near_rate_yield = true, call_pace = false }, 0, 60, 150)
+  local off_r3 = probe({ near_rate = true, near_rate_yield = false, call_pace = false }, 3, 60, 150)
+  local pace_r2 = probe({ near_rate = true, near_rate_yield = true, call_pace = true }, 2, 200, 300)
+  local pace_b120 = probe({ near_rate = true, near_rate_yield = true, call_pace = true }, 0, 120, 300)
+  local pace_f30 = probe({ near_rate = true, near_rate_yield = true, call_pace = true }, 0, 30, 150)
+  local legacy_f50 = probe({ near_rate = true, near_rate_yield = true, call_pace = false }, 0, 30, 150)
   storage.f3d.rate = nil
   storage.f3d_perf = nil
-  return { r0_high, r2_mid, r3_yield, b100_yield, b60_yield, off_r3 }
+  return { r0_high, r2_mid, r3_yield, b100_yield, b60_yield, off_r3, pace_r2, pace_b120, pace_f30, legacy_f50 }
 end""")()
 check(int(bud_res[1]) == 150 and int(bud_res[2]) == 75
       and int(bud_res[3]) == 150 and int(bud_res[4]) == 50 and int(bud_res[5]) == 30
-      and int(bud_res[6]) == 75,
-      f"near_rate_yield budget.left: keeps floor at rate<3 & budget>100, yields at rate>=3 or budget<=100, keeps when off: {list(bud_res.values())}")
+      and int(bud_res[6]) == 75
+      and int(bud_res[7]) == 100 and int(bud_res[8]) == 60
+      and int(bud_res[9]) == 15 and int(bud_res[10]) == 25,
+      f"near_rate_yield budget.left (legacy & call_pace): {list(bud_res.values())}")
+check(int(bc_bud.FLOOR_PACE) == 30 and int(bc_bud.FLOOR) == 50,
+      f"budget floors: FLOOR={bc_bud.FLOOR}, FLOOR_PACE={bc_bud.FLOOR_PACE}")
 
-# 1c. rate.period_near and due_near:
+# 1c. rate.period_near and due_near (call_pace off legacy vs call_pace on):
 pn_check = lua.eval("""function()
   local R = package.loaded["scripts.rate"]
-  storage.f3d_perf = { near_rate = true, near_rate_yield = true }
+  storage.f3d_perf = { near_rate = true, near_rate_yield = true, call_pace = false }
   local out = {}
   for lvl = 0, 3 do
     storage.f3d.rate = lvl > 0 and lvl or nil
     out[lvl + 1] = R.period_near("st", 30)
   end
-  storage.f3d_perf = { near_rate = true, near_rate_yield = false }
+  storage.f3d_perf = { near_rate = true, near_rate_yield = false, call_pace = false }
   storage.f3d.rate = 3
   out[5] = R.period_near("st", 30)
+  storage.f3d_perf = { near_rate = true, near_rate_yield = true, call_pace = true }
+  storage.f3d.rate = 1
+  out[6] = R.period_near("st", 30)
+  storage.f3d.rate = 2
+  out[7] = R.period_near("st", 30)
   storage.f3d.rate = nil
   storage.f3d_perf = nil
   return out
 end""")()
-check([int(pn_check[i]) for i in range(1, 6)] == [30, 30, 30, 120, 30],
-      f"near_rate_yield period_near: stays 30 at levels 0-2, yields to 120 at level 3, stays 30 when off: {[int(pn_check[i]) for i in range(1, 6)]}")
+check([int(pn_check[i]) for i in range(1, 8)] == [30, 30, 30, 120, 30, 30, 60],
+      f"near_rate_yield period_near (legacy & call_pace): {[int(pn_check[i]) for i in range(1, 8)]}")
 
 
-def bc_due_near_hits(yield_on, rate_lvl):
-    bc_set_perf(near_rate=True, near_rate_yield=yield_on)
+def bc_due_near_hits(yield_on, rate_lvl, call_pace=False):
+    bc_set_perf(near_rate=True, near_rate_yield=yield_on, call_pace=call_pace)
     bc_rate.reset()
     g.storage.f3d.rate = rate_lvl or None
     hits = 0
@@ -104,11 +117,12 @@ def bc_due_near_hits(yield_on, rate_lvl):
     return hits
 
 
-dn_r2 = bc_due_near_hits(True, 2)
-dn_r3_on = bc_due_near_hits(True, 3)
-dn_r3_off = bc_due_near_hits(False, 3)
-check(dn_r2 == 20 and dn_r3_on == 10 and dn_r3_off == 20,
-      f"near_rate_yield due_near: rate 2 stays crisp ({dn_r2}), rate 3 yields ({dn_r3_on}), off stays crisp ({dn_r3_off})")
+dn_r2 = bc_due_near_hits(True, 2, False)
+dn_r3_on = bc_due_near_hits(True, 3, False)
+dn_r3_off = bc_due_near_hits(False, 3, False)
+dn_r2_pace = bc_due_near_hits(True, 2, True)
+check(dn_r2 == 20 and dn_r3_on == 10 and dn_r3_off == 20 and dn_r2_pace == 10,
+      f"near_rate_yield due_near: legacy r2={dn_r2} r3_on={dn_r3_on} r3_off={dn_r3_off} pace_r2={dn_r2_pace}")
 
 # 1d. world.lua NEAR_CHUNK_FLOOR yields when near_rate_yield=True at budget=60 vs boosts when False:
 bc_chests = [spawn("wooden-chest", 1.5 + (i % 15) * 1.5, 1.5 + (i // 15) * 1.5, force="player") for i in range(120)]
@@ -391,3 +405,144 @@ bc_al.reset()
 bc_rate.reset()
 tick(3)
 take()
+
+# ---------------------------------------------------------------------------
+# 4. map_chart_cap & budget_periodic_cap (hud/walk non-belt spike fixes)
+# ---------------------------------------------------------------------------
+send(bc_keepalive)
+bc_set_perf(map_chart_cap=True, budget_periodic_cap=True, chart_same=False)
+send({"t": "budget", "u": 2000})
+tick(1)
+take()
+
+for mc_dx in range(5):
+    F.charted[f"{50 + mc_dx},50"] = True
+
+# 4a. Idle: 5 queued charted chunks -> at most 2 completed charts on tick 1
+send({"t": "map", "cx1": 50, "cy1": 50, "cx2": 54, "cy2": 50, "res": 2})
+tick(1)
+mc_idle_1 = [m for m in of_type(take(), "chart") if m.get("cy") == 50]
+tick(3)
+mc_idle_rest = [m for m in of_type(take(), "chart") if m.get("cy") == 50]
+check(1 <= len(mc_idle_1) <= 2 and len(mc_idle_1) + len(mc_idle_rest) == 5,
+      f"map_chart_cap idle: <= 2 charts in tick 1 ({len(mc_idle_1)}), all 5 done over ticks ({len(mc_idle_rest)})")
+
+# 4b. Walking (character moved): at most 1 completed chart on tick 1
+bc_char = lua.eval("package.loaded['scripts.puppet'].get()")
+bc_saved_pos = (float(bc_char.position.x), float(bc_char.position.y))
+bc_char.position = lua.eval(f"{{ x = {bc_saved_pos[0] + 2.0}, y = {bc_saved_pos[1]} }}")
+tick(1)
+take()
+send({"t": "map", "cx1": 50, "cy1": 50, "cx2": 54, "cy2": 50, "res": 2})
+tick(1)
+mc_walk_1 = [m for m in of_type(take(), "chart") if m.get("cy") == 50]
+tick(6)
+mc_walk_rest = [m for m in of_type(take(), "chart") if m.get("cy") == 50]
+check(len(mc_walk_1) == 1 and len(mc_walk_1) + len(mc_walk_rest) == 5,
+      f"map_chart_cap walking: 1 chart in tick 1 ({len(mc_walk_1)}), all 5 done ({len(mc_walk_rest)})")
+
+# 4c. map_chart_cap=False: all 5 queued chunks chart in tick 1
+bc_set_perf(map_chart_cap=False, chart_same=False)
+send({"t": "map", "cx1": 50, "cy1": 50, "cx2": 54, "cy2": 50, "res": 2})
+tick(1)
+mc_off_1 = [m for m in of_type(take(), "chart") if m.get("cy") == 50]
+check(len(mc_off_1) == 5, f"map_chart_cap off: all 5 charts complete in tick 1 ({len(mc_off_1)})")
+
+# 4d. budget_periodic_cap: when b.used > 0, M.admit caps against eff(b) instead of eff(b) * 1.25
+bpc_res = lua.eval("""function()
+  local B = package.loaded["scripts.budget"]
+  storage.f3d_perf = { budget_periodic_cap = true }
+  B.begin()
+  local eff = B.limit()
+  B.spend(math.floor(eff * 0.9), "world")
+  local over_busy = B.admit("test_bpc", math.floor(eff * 0.2), false)
+  B.begin()
+  local idle_headroom = B.admit("test_bpc_idle", math.floor(eff * 1.1), false)
+  storage.f3d_perf = { budget_periodic_cap = false }
+  B.begin()
+  B.spend(math.floor(eff * 0.9), "world")
+  local over_off = B.admit("test_bpc_off", math.floor(eff * 0.2), false)
+  storage.f3d_perf = nil
+  return { over_busy, idle_headroom, over_off }
+end""")()
+check(bpc_res[1] is False and bpc_res[2] is True and bpc_res[3] is True,
+      f"budget_periodic_cap: busy={bpc_res[1]}, idle={bpc_res[2]}, off={bpc_res[3]}")
+
+# Restore clean state after section 4
+bc_char.position = lua.eval(f"{{ x = {bc_saved_pos[0]}, y = {bc_saved_pos[1]} }}")
+for mc_dx in range(5):
+    F.charted[f"{50 + mc_dx},50"] = None
+if g.storage.f3d.map:
+    g.storage.f3d.map.queue = lua.eval("{}")
+    g.storage.f3d.map.head = 1
+    g.storage.f3d.map.job = None
+send({"t": "budget", "u": bc_saved_bud})
+bc_set_perf()
+tick(2)
+take()
+
+# ---------------------------------------------------------------------------
+# 5. gc_pace.lua negative-ceiling clamp & budget.lua walk_stagger
+# ---------------------------------------------------------------------------
+gc_clamp_res = lua.eval("""function()
+  local G = package.loaded["scripts.gc_pace"]
+  local orig_cg = collectgarbage
+  local saved_perf = storage.f3d_perf
+  storage.f3d_perf = { gc_pace = true }
+  local phase = 0
+  local fake_kb = 1500
+  collectgarbage = function(op, arg)
+    if op == "count" then
+      return fake_kb
+    elseif op == "step" then
+      if phase == 1 then
+        fake_kb = 1200  -- delta negative -> freed += 300, arms sweep_kb
+        return false
+      elseif phase == 2 then
+        fake_kb = 500   -- now 500 - sweep_kb(300+) < 1024 -> clamp must enforce 1024 KB (1 MB)
+        return true
+      end
+      return true
+    end
+    return 0
+  end
+  G.stop()
+  phase = 0; G.tick(true)  -- stops collector
+  phase = 1; G.tick(true)  -- incomplete step sets sweep_kb
+  phase = 2; G.tick(true)  -- completes cycle with negative raw delta; clamp keeps >= 1024 KB
+  local st_text = G.status()
+  collectgarbage = orig_cg
+  G.stop()
+  storage.f3d_perf = saved_perf
+  return st_text
+end""")()
+check("after a cycle 1 MB" in str(gc_clamp_res),
+      f"gc_pace negative-ceiling clamp: base_kb clamped to 1024 KB (1 MB), status={gc_clamp_res!r}")
+
+stagger_res = lua.eval("""function()
+  local B = package.loaded["scripts.budget"]
+  local b_saved = storage.f3d.bs
+  local p_saved = storage.f3d_perf
+  local t_saved = game.tick
+  storage.f3d.bs = { thin = true, lanes = {} }
+  storage.f3d_perf = { walk_stagger = true, budget_account = true }
+  B.set({ u = 100 })
+  B.begin()
+  B.commit(100, "bi")
+  game.tick = 100
+  local m_even = B.can(10, "map", 0.5)
+  local l_even = B.can(10, "lod", 0.5)
+  game.tick = 101
+  local m_odd = B.can(10, "map", 0.5)
+  local l_odd = B.can(10, "lod", 0.5)
+  storage.f3d_perf = { walk_stagger = false, budget_account = true }
+  local l_off = B.can(10, "lod", 0.5)
+  game.tick = t_saved
+  storage.f3d.bs = b_saved
+  storage.f3d_perf = p_saved
+  B.set({ u = bc_saved_bud })
+  B.begin()
+  return { m_even, l_even, m_odd, l_odd, l_off }
+end""")()
+check(stagger_res[1] is True and stagger_res[2] is False and stagger_res[3] is False and stagger_res[4] is True and stagger_res[5] is True,
+      f"budget walk_stagger alternates map(even)/lod(odd) under bs.thin (got {list(stagger_res.values())})")

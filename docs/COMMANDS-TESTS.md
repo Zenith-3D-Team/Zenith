@@ -8,7 +8,7 @@ Zenith runs Factorio's belt simulation client-side (`client/scripts/world/belt_s
 
 - **Registered native classes (`13`):** `BeltSimNative`, `BeltDrawNative`, `BeltItemsNative`, `BeltLatticeNative`, `BeltMvNative`, `MoversNative`, `InserterArmsNative`, `ChunkBuildNative`, `LodMesherNative`, `DecorNative`, `TerrainFieldNative`, `WireDecodeNative`, and `UdpSocketNative`.
 - **Fallback safety:** Every path falls back cleanly to GDScript (`--belt-sim-native=off`, `--belt-draw-native=off`, `--native-belt-items=off`, `--belt-mv-native=off`, `--native-movers=off`, `--native-inserters=off`, `--native-decor=off`, `--terrain-native=off`, `--native-decode=off`, `--udp-socket=off`). On platforms without a compiled binary, `native_library.gd` skips loading without editor warnings (`client/native/.gdignore` isolates editor discovery).
-- **Prebuilt binaries & CI:** Windows `.dll` (`client/native/bin/`) is committed; Linux `.so` parity is compiled in CI (`.github/workflows/tests.yml`). Both build reproducibly with stripped workspace paths (`/PDBALTPATH:%_PDB%` + `/d1trimfile` on MSVC, `-ffile-prefix-map` on GCC/Linux).
+- **Prebuilt binaries & CI:** every platform's library is committed in `client/native/bin/` and shipped in its download (`tools/release/package.py` stops on a missing or wrong one; `--allow-missing-native` = the old belt_sim.gd-only download): Windows x86_64 `.dll` (MSVC, `build.bat`), and from the same PC with Zig (`build_cross.py`) Linux x86_64 and ARM64 `.so` (glibc 2.28+), the macOS universal `.dylib` (Apple Silicon 11+ and Intel 10.15+, ad-hoc signed) and Windows ARM64 `.dll` (GNU ABI). CI's `ui` job also builds the Linux `.so` with GCC (`.github/workflows/tests.yml`). All built with stripped workspace paths (`/PDBALTPATH:%_PDB%` + `/d1trimfile` on MSVC, `-ffile-prefix-map` on GCC/Clang/Zig).
 
 ### Rebuilding the C++ extension
 
@@ -20,6 +20,22 @@ python -m pip install scons
 client\native\belt_sim\build.bat
 client\native\belt_sim\build.bat godot_cpp=E:\other-worktree\client\native\godot-cpp
 ```
+
+Linux (x86_64, ARM64), macOS (universal) and Windows ARM64, cross-built on the same Windows PC with Zig (no WSL,
+Docker or Mac; `winget install zig.zig`, found on PATH, in `ZIG`, or WinGet's install folder):
+
+```bat
+<main checkout>\.venv\Scripts\python.exe client\native\belt_sim\build_cross.py
+python client\native\belt_sim\build_cross.py --only linux-x86_64,linux-arm64   rem a subset (also -j <n>, --keep-thin)
+```
+
+It builds godot-cpp and belt_sim for each target with `zig cc` / `zig c++` (`client/native/belt_sim/zig_tools/`,
+godot-cpp's `custom_tools`), in the same shared godot-cpp as `build.bat` (objects named per platform and
+architecture, so the Windows ones stay; first build of a target about 10 minutes, then only what changed), joins the
+two macOS architectures into one universal dylib, and checks each library's format and `belt_sim_library_init`
+export (`python tools/release/native_check.py <library>`). These libraries can't be run on this PC: only that
+check and the leak scan say they are right. After any change to `client/native/belt_sim/src/`, rebuild them all
+(`build.bat` and `build_cross.py`) and leak-scan each one (`python tools/release/leak_scan.py --local-paths <library>`).
 
 After modifying `belt_sim.gd` or C++ sources, verify exact GDScript-vs-C++ parity:
 
@@ -93,18 +109,25 @@ Install Python test dependencies once:
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt   # Windows: .venv\Scripts\pip
 ```
 
-Run the unified CI check runner (`tools/check.py`) from repo root—never run raw GUI Godot without `--headless --audio-driver Dummy --log-file <abs-path>` when working alongside an open desktop session:
+Run the unified CI check runner (`tools/check.py`) from repo root—never run raw GUI Godot without `--headless --audio-driver Dummy --log-file <abs-path>` when working alongside an open desktop session. See [TESTING-CHEAT-SHEET.md](TESTING-CHEAT-SHEET.md) for when to use each test style:
 
 ```bash
-python3 tools/check.py                 # fast checks for files changed vs main (--list to preview)
-python3 tools/check.py --ui _sec1,_sec2 # targeted ui_test sections
-python3 tools/check.py --done          # + full ui_test, model_load_test, model_textures_test
-python3 tools/check.py --all fast      # all fast Python/Lua/gdparse/model/code_health checks (~80s)
-python3 tools/check.py --all godot     # headless Godot tests (~2 min)
-python3 tools/check.py --all both      # full CI suite
+python3 tools/check.py --list-areas            # list all 16 system areas (fast/parallel/serial counts)
+python3 tools/check.py --fast -j auto          # fast changed-file checks (parallel-safe first, serial after)
+python3 tools/check.py --downstream -j auto    # changed-file checks + downstream consumer checks
+python3 tools/check.py --area belts --fast -j auto  # targeted system area, skipping >45s slow checks
+python3 tools/check.py --name "belt_g*,*sound*"     # run checks by exact name or glob
+python3 tools/check.py --bridge-only <slice> --fast # targeted test_bridge slice
+python3 tools/check.py --ui _sec1,_sec2        # targeted ui_test sections
+python3 tools/check.py --done -j auto          # + full ui_test, model_load_test, model_textures_test
+python3 tools/check.py --all fast -j auto      # all fast Python/Lua/gdparse/model/code_health checks
+python3 tools/check.py --all godot -j auto     # headless Godot tests (serial phase isolates timing checks)
+python3 tools/check.py --all both -j auto      # full CI suite
 python3 tools/check.py --all godot --no-factorio   # as CI's runners see the PC: no Factorio install, Steam library or
-                                       # Factorio folders (ZENITH_NO_FACTORIO=1, tests only) and a fresh home/APPDATA
+                                               # Factorio folders (ZENITH_NO_FACTORIO=1, tests only) and a fresh home/APPDATA
 ```
+
+Sub-runners also support modular filtering: `python3 tools/mod_tests/test_bridge.py --only <slice>|--area <area>|--list|--timings` and `godot ... -s res://tests/belt_sim_native_test.gd -- --only=<groups>|--list`.
 
 `--all` writes full logs to `art-src/check-logs/` (`--logs <dir>`) and exits non-zero on the first failure. Individual suites include:
 

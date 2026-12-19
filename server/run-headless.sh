@@ -14,6 +14,8 @@
 #   MAP_GEN         map-gen-settings.json to use when creating a new map
 #   MAP_SEED        the map seed when creating a new map (CI pins one, so every run tests the same land)
 #   F3D_KEEP_MOD_COPY=1  keep a copy of the bridge found in data/mods instead of moving it to data/mods-replaced
+#   F3D_CORE_SPLIT=off   on a hybrid CPU (cores of different top speeds) leave Factorio wherever Linux puts it,
+#                        as before; by default it runs on the fastest cores (taskset), Zenith keeps every core
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,8 +77,33 @@ if [[ ! -f "$save" ]]; then
   "$factorio" "${common[@]}" --create "$save" ${MAP_GEN:+--map-gen-settings "$MAP_GEN"} ${MAP_SEED:+--map-gen-seed "$MAP_SEED"}
 fi
 
+# On a hybrid CPU, Factorio on the fastest cores (cpufreq's top speed per CPU): its main thread on a small core
+# beside Zenith's load costs it UPS (the client's core_split.gd, the same rule: the fastest class's CPUs, at least
+# two, only when some CPU's top speed is under 85% of the fastest's).
+split=()
+if [[ "${F3D_CORE_SPLIT:-auto}" != "off" ]] && command -v taskset >/dev/null; then
+  top=0; big=(); small=0
+  declare -A freq=()
+  for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+    [[ -r "$f" ]] || continue
+    n="${f#/sys/devices/system/cpu/cpu}"; n="${n%%/*}"
+    freq[$n]="$(cat "$f")"
+    (( freq[$n] > top )) && top="${freq[$n]}"
+  done
+  for n in "${!freq[@]}"; do
+    if (( freq[$n] * 100 >= top * 85 )); then big+=("$n"); else small=$((small + 1)); fi
+  done
+  if (( small > 0 && ${#big[@]} >= 2 )); then
+    list="$(IFS=,; echo "${big[*]}")"
+    split=(taskset -c "$list")
+    echo "[core-split] applied: Factorio on CPUs $list (F3D_CORE_SPLIT=off: as before)"
+  else
+    echo "[core-split] skipped: not a hybrid CPU"
+  fi
+fi
+
 echo "Starting headless Factorio: 3D client UDP on 127.0.0.1:$udp_port, game port $game_port, RCON $rcon_port"
-exec "$factorio" "${common[@]}" \
+exec ${split[@]+"${split[@]}"} "$factorio" "${common[@]}" \
   --start-server "$save" \
   --server-settings "$here/server-settings.json" \
   --enable-lua-udp "$udp_port" \

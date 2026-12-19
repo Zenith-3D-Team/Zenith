@@ -8,6 +8,16 @@ extends RefCounted
 
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _dh_nat: Object = null
+
+
+static func _nat() -> Object:
+	NativeLibrary.ensure()
+	if _dh_nat == null and ClassDB.class_exists(&"DistantHorizonNative"):
+		_dh_nat = ClassDB.instantiate(&"DistantHorizonNative")
+	return _dh_nat
 
 ## Tiles outside the view's edges a thing still counts as in view: no pop at the screen's edge.
 const MARGIN := 3.0
@@ -83,21 +93,7 @@ static func view_distance_sq(p: Vector3, cam_pos: Vector3, frustum: Array[Plane]
 ## Those that have one (`models`, 1) keep it within `slack` tiles past the cap's edge, so things at
 ## the edge don't flip back and forth. Under the cap every counted one does.
 static func choose(dists: PackedFloat32Array, models: PackedByteArray, cap: int, slack: float) -> PackedByteArray:
-	var want := PackedByteArray()
-	want.resize(dists.size())
-	var order := PackedFloat32Array()
-	for d in dists:
-		if d < INF:
-			order.append(d)
-	var limit := INF
-	if cap < order.size():
-		order.sort()
-		limit = order[maxi(cap - 1, 0)] if cap > 0 else -1.0
-	var keep := limit if limit == INF or limit < 0.0 else pow(sqrt(limit) + slack, 2.0)
-	for i in dists.size():
-		var d := dists[i]
-		want[i] = 1 if d < INF and d <= (keep if models[i] == 1 else limit) else 0
-	return want
+	return _nat().call("view_choose", dists, models, cap, slack)
 
 
 ## Where 3D grass is centred: the character in the normal view; in front of the camera when it
@@ -129,37 +125,11 @@ static func cone_radius(view_radius: int, max_sub_radius: int) -> int:
 
 ## Outward-facing frustum planes for `cam` padded wider than the player's FOV (`pad_deg`, `margin`).
 static func cone_planes(cam: Camera3D, vp_size: Vector2, far_tiles: float, pad_deg := CONE_FOV_PAD_DEG, margin := CONE_MARGIN_TILES) -> Array[Plane]:
-	var aspect := vp_size.x / vp_size.y if vp_size.x > 0.0 and vp_size.y > 0.0 else 16.0 / 9.0
-	var vfov_deg := cam.fov
-	var ortho_h := cam.size
-	if cam.keep_aspect == Camera3D.KEEP_WIDTH and vp_size.x > 0.0 and vp_size.y > 0.0:
-		var r := vp_size.y / vp_size.x
-		vfov_deg = rad_to_deg(2.0 * atan(tan(deg_to_rad(cam.fov) * 0.5) * r))
-		ortho_h = cam.size * r
-	var local: Array[Plane] = []
-	if cam.projection == Camera3D.PROJECTION_ORTHOGONAL:
-		var hy := ortho_h * 0.5 * 1.2 + margin
-		var hx := ortho_h * 0.5 * aspect * 1.2 + margin
-		local = [Plane(Vector3.RIGHT, hx), Plane(Vector3.LEFT, hx), Plane(Vector3.UP, hy), Plane(Vector3.DOWN, hy)]
-	else:
-		var vfov_rad := deg_to_rad(clampf(vfov_deg, 1.0, 175.0))
-		var pad_rad := deg_to_rad(pad_deg)
-		var half_v := minf(vfov_rad * 0.5 + pad_rad, deg_to_rad(86.0))
-		var half_h := minf(atan(tan(vfov_rad * 0.5) * aspect) + pad_rad, deg_to_rad(86.0))
-		var tv := tan(half_v)
-		var th := tan(half_h)
-		local = [
-			Plane(Vector3(1.0, 0.0, th).normalized(), margin),
-			Plane(Vector3(-1.0, 0.0, th).normalized(), margin),
-			Plane(Vector3(0.0, 1.0, tv).normalized(), margin),
-			Plane(Vector3(0.0, -1.0, tv).normalized(), margin),
-		]
-	local.append(Plane(Vector3.BACK, margin - cam.near))
-	local.append(Plane(Vector3.FORWARD, far_tiles + margin))
-	var xf := cam.global_transform * Transform3D(Basis(), Vector3(cam.h_offset, cam.v_offset, 0.0))
 	var out: Array[Plane] = []
-	for p: Plane in local:
-		out.append(xf * p)
+	if cam == null:
+		return out
+	var raw: Array = _nat().call("cone_planes", cam, vp_size, far_tiles, pad_deg, margin)
+	out.assign(raw)
 	return out
 
 
@@ -190,31 +160,14 @@ static func cone_chunk_range_at(c: Vector2i) -> Vector2:
 ## Chunks in `ring_offsets` (sorted nearest first) within `cone_r` that overlap the padded camera cone
 ## or its `±CONE_COLLAR_CHUNKS` lens collar.
 static func cone_chunks(cam: Camera3D, vp_size: Vector2, ring_offsets: Array, cone_r: int, max_subs: int) -> Array:
-	var out: Array = []
 	if cam == null or cone_r < 0 or max_subs <= 0:
-		return out
-	var cam_pos := cam.global_position
-	var cam_chunk := Vector2i(floori(cam_pos.x / 32.0), floori(cam_pos.z / 32.0))
-	var far_tiles := (float(cone_r) + 1.0) * 32.0 + maxf(cam_pos.y, 0.0) * 1.5
-	var planes := cone_planes(cam, vp_size, far_tiles)
+		return []
 	var collar := mini(CONE_COLLAR_CHUNKS, cone_r)
 	var y_range := cone_chunk_range()
-	var per_chunk := GroundHeight.is_on() and GroundHeight.hill_blocks
-	var max_d2 := floori((float(cone_r) + 0.5) * (float(cone_r) + 0.5))
-	for raw_off in ring_offsets:
-		var off: Vector2i = raw_off
-		if off.length_squared() > max_d2:
-			break
-		var c := cam_chunk + off
-		if maxi(absi(off.x), absi(off.y)) <= collar:
-			out.append(c)
-		else:
-			var yr := cone_chunk_range_at(c) if per_chunk else y_range
-			if cone_box_in_view(planes, Vector3(float(c.x) * 32.0, yr.x, float(c.y) * 32.0), Vector3(float(c.x + 1) * 32.0, yr.y, float(c.y + 1) * 32.0)):
-				out.append(c)
-		if out.size() >= max_subs:
-			break
-	return out
+	var per_chunk := GroundHeight.is_on() and GroundHeight.hill_blocks and GroundHeight._blocks() != null and GroundHeight._on
+	return _nat().call("cone_chunks", cam, vp_size, ring_offsets, cone_r, max_subs, collar, y_range, per_chunk,
+		GroundHeight._g_b0, GroundHeight._g_n, GroundHeight._g_range,
+		GroundHeight._fading, GroundHeight._p_on, GroundHeight._p_b0, GroundHeight._p_n, GroundHeight._p_range)
 
 
 ## Live-entity focus anchored smoothly in the near cone ahead of the camera without horizon snaps.
@@ -239,57 +192,18 @@ static func addon_focus_point(cam_xf: Transform3D, entity_radius: float) -> Vect
 ## Returns [Vector2(x, z), depth_t] pairs where camera frustum corner and top/bottom edge rays
 ## pass through the ground vertical slab [y_lo, y_hi], clamped to [cam.near, max_far].
 static func ground_slab_points(cam: Camera3D, max_far: float, y_pad_lo := -4.0, y_pad_hi := 20.0) -> Array:
-	var out: Array = []
 	if cam == null:
-		return out
+		return []
 	var hr: Vector2 = GroundHeight.lift_range()
-	var y_lo: float = hr.x + y_pad_lo
-	var y_hi: float = hr.y + y_pad_hi
-	var size := cam.get_viewport().get_visible_rect().size
-	if size.x <= 0.0 or size.y <= 0.0:
-		size = Vector2(1920.0, 1080.0)
-	var samples: Array[Vector2] = [
-		Vector2.ZERO,
-		Vector2(size.x * 0.5, 0.0),
-		Vector2(size.x, 0.0),
-		Vector2(0.0, size.y),
-		Vector2(size.x * 0.5, size.y),
-		size,
-	]
-	var near := maxf(cam.near, 0.05)
-	var far_lim := maxf(max_far, near)
-	for c: Vector2 in samples:
-		var ro := cam.project_ray_origin(c)
-		var rd := cam.project_ray_normal(c)
-		var t0 := near
-		var t1 := far_lim
-		if rd.y < -1e-4 and ro.y > y_lo:
-			var t_top := near if ro.y <= y_hi else (y_hi - ro.y) / rd.y
-			var t_bot := (y_lo - ro.y) / rd.y
-			t0 = clampf(t_top, near, far_lim)
-			t1 = clampf(t_bot, t0, far_lim)
-		var p0 := ro + rd * t0
-		var p1 := ro + rd * t1
-		out.append([Vector2(p0.x, p0.z), t0])
-		out.append([Vector2(p1.x, p1.z), t1])
-	return out
+	return _nat().call("ground_slab_points", cam, max_far, hr.x + y_pad_lo, hr.y + y_pad_hi)
 
 
 ## Tight 2D XZ ground rectangle enclosing the camera's ground-slab intersection, expanded by `pad`.
 static func ground_view_rect(cam: Camera3D, max_far: float, pad := 0.0, y_pad_lo := -4.0, y_pad_hi := 16.0) -> Rect2:
 	if cam == null:
 		return Rect2()
-	var pts := ground_slab_points(cam, max_far, y_pad_lo, y_pad_hi)
-	if pts.is_empty():
-		return Rect2()
-	var first: Vector2 = pts[0][0]
-	var r := Rect2(first, Vector2.ZERO)
-	for i in range(1, pts.size()):
-		var pt: Vector2 = pts[i][0]
-		r = r.expand(pt)
-	if pad != 0.0:
-		r = r.grow(pad)
-	return r
+	var hr: Vector2 = GroundHeight.lift_range()
+	return _nat().call("ground_view_rect", cam, max_far, pad, hr.x + y_pad_lo, hr.y + y_pad_hi)
 
 
 ## The live inserter radius a view wants (focus `ir`, world.gd --live-inserter-radius=view): margin, step,
@@ -333,3 +247,45 @@ static func live_ir_settle(sent: int, want: int, low_for: float, dt: float) -> A
 	if t >= LIVE_IR_SHRINK_HOLD - 1e-4:
 		return [want, 0.0]
 	return [sent, t]
+
+
+## View-driven belt simulation/icon radius (`--belt-radius=view`, belt_lanes.gd): margin, step, floor,
+## first-person cap (tiles), far ray limit, and shrink hold (seconds).
+const BELT_VIEW_MARGIN := 12.0
+const BELT_VIEW_STEP := 16
+const BELT_VIEW_MIN := 32
+const BELT_VIEW_FIRST_PERSON_MAX := 128
+const BELT_VIEW_FAR := 1000.0
+const BELT_VIEW_SHRINK_HOLD := 1.5
+
+
+## Belt radius for `rect` (ground, tiles) round `focus`, clamped to [BELT_VIEW_MIN, max_r]; -1 for no rect.
+static func belt_radius_for_rect(focus: Vector2, rect: Rect2, max_r: int) -> int:
+	if rect.size.x <= 0.0 and rect.size.y <= 0.0:
+		return -1
+	var d := maxf(maxf(absf(rect.position.x - focus.x), absf(rect.end.x - focus.x)),
+		maxf(absf(rect.position.y - focus.y), absf(rect.end.y - focus.y)))
+	var stepped := int(ceilf((d + BELT_VIEW_MARGIN) / float(BELT_VIEW_STEP))) * BELT_VIEW_STEP
+	return clampi(stepped, BELT_VIEW_MIN, maxi(BELT_VIEW_MIN, max_r))
+
+
+## Belt radius for `cam` round `focus`: calls ground_view_rect() directly (never belt_items._view_rect());
+## -1 with no valid camera or no ground. First person caps to BELT_VIEW_FIRST_PERSON_MAX.
+static func belt_radius(cam: Camera3D, focus: Vector2, max_r: int, first_person := false) -> int:
+	if cam == null or not is_instance_valid(cam) or not cam.is_inside_tree():
+		return -1
+	var cap := mini(max_r, BELT_VIEW_FIRST_PERSON_MAX) if first_person else max_r
+	return belt_radius_for_rect(focus, ground_view_rect(cam, BELT_VIEW_FAR, 0.0, -4.0, 16.0), cap)
+
+
+## Hysteresis on the view-driven belt radius: grows immediately (and snaps on first valid reading), holds
+## `current` while `want` stays smaller for BELT_VIEW_SHRINK_HOLD seconds, keeps `current` if `want < 0`.
+static func belt_radius_settle(current: int, want: int, low_for: float, dt: float) -> Array:
+	if want < 0:
+		return [current, 0.0]
+	if current < 0 or want >= current:
+		return [want, 0.0]
+	var t := low_for + dt
+	if t >= BELT_VIEW_SHRINK_HOLD - 1e-4:
+		return [want, 0.0]
+	return [current, t]

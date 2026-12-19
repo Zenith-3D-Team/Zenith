@@ -28,6 +28,7 @@ extends Node
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
 
 ## Tiles per pixel at the view's middle. At 1080p with the angled view's 35 degree field of view a
 ## camera 10 tiles off is about 0.006, the default 30 tiles about 0.018, the furthest zoom (140)
@@ -59,6 +60,8 @@ const SSAO_KEYS := ["ssao_enabled", "ssao_radius", "ssao_intensity", "ssao_power
 	"ssao_sharpness", "ssao_light_affect", "ssao_ao_channel_affect"]
 ## --ssil-zoom-fade=off: leave SSIL active at every zoom even when SSAO switches off.
 static var ssil_zoom_fade := Switches.on("--ssil-zoom-fade")
+## --ao-deadzone-fix=off: disable clamping SSAO enablement to Settings.SSAO_FADE (140 tiles) on 1440p/4K.
+static var deadzone_fix := Switches.on("--ao-deadzone-fix")
 
 var env: Environment
 var rig = null
@@ -76,14 +79,42 @@ var _ssil_base_on := false
 var _ssil_base_intensity := 0.5
 var _ssil_applied_on := false
 var _ssil_applied_intensity := 0.5
+## Nothing to note with the depth pre-pass on this start; with it off, looked at every NOTE_EVERY frames.
+var _prepass_noted := bool(ProjectSettings.get_setting("rendering/driver/depth_prepass/enable", true))
+var _note_wait := 0
+const NOTE_EVERY := 60
 
 
-func _exit_tree() -> void:
+func release() -> void:
 	if _ssil_tracked and _ssil_env != null:
 		_ssil_env.ssil_enabled = _ssil_base_on
 		_ssil_env.ssil_intensity = _ssil_base_intensity
 		_ssil_tracked = false
 		_ssil_env = null
+
+
+func reset(_look_id := "") -> void:
+	_ssil_tracked = false
+	_ssil_env = null
+	_ssil_base_on = false
+	_ssil_base_intensity = 0.5
+	_ssil_applied_on = false
+	_ssil_applied_intensity = 0.5
+	ssao_on = false
+	ssil_on = false
+	_pushed.clear()
+	_since_push = REPUSH
+	_note_wait = 0
+
+
+func _exit_tree() -> void:
+	release()
+
+
+## A pass over the look (an add-on's, api.shaders.add_pass) reading the scene's normals.
+func _passes_read_normals() -> bool:
+	var Looks = load("res://scripts/world/looks.gd")
+	return Looks.active != null and Looks.passes_read_normals(str(Looks.active.current))
 
 
 func _process(delta: float) -> void:
@@ -114,6 +145,21 @@ func _process(delta: float) -> void:
 		var screen := get_viewport().get_visible_rect().size
 		tiles_per_pixel = view_tiles_per_pixel(cam, Vector2(screen.x, ModelLods.counted_lines(screen.y)))
 		ssao_share = 1.0 - smoothstep(SSAO_FULL, SSAO_GONE, tiles_per_pixel)
+		if deadzone_fix:
+			var cam_dist := view_camera_distance(cam)
+			if cam_dist >= Settings.SSAO_FADE.y:
+				ssao_share = 0.0
+			elif cam_dist > Settings.SSAO_FADE.y - 6.0:
+				ssao_share = minf(ssao_share, 1.0 - smoothstep(Settings.SSAO_FADE.y - 6.0, Settings.SSAO_FADE.y, cam_dist))
+	# SSAO, SSIL or SSR wanted with the depth pre-pass off this start: on again from the next (settings.gd).
+	if not _prepass_noted:
+		_note_wait -= 1
+		if _note_wait <= 0:
+			_note_wait = NOTE_EVERY
+			if env.ssao_enabled or _ssil_base_on or env.ssr_enabled or _passes_read_normals():
+				_prepass_noted = true
+				if Settings.note_prepass_effect():
+					push_warning("Zenith: SSAO, SSIL, SSR or a pass reading normals needs Godot's depth pre-pass, which this start has off; it is on from the next start")
 	var wanted := env.ssao_enabled
 	if not wanted:
 		ssao_on = false
@@ -133,7 +179,7 @@ func _process(delta: float) -> void:
 	var k := snappedf(ssao_share, 0.01)
 	var k_ssil := k if ssil_zoom_fade else 1.0
 	var target_ssil_on := ssil_on
-	var target_ssil_intensity := _ssil_base_intensity * k_ssil
+	var target_ssil_intensity := _ssil_base_intensity * k_ssil if want_ssil else _ssil_base_intensity
 	if env.ssil_enabled != target_ssil_on:
 		env.ssil_enabled = target_ssil_on
 	if not is_equal_approx(env.ssil_intensity, target_ssil_intensity):
@@ -151,6 +197,18 @@ func _process(delta: float) -> void:
 	RenderingServer.environment_set_ssao(env.get_rid(), ssao_on, env.ssao_radius, env.ssao_intensity * k,
 		env.ssao_power, env.ssao_detail, env.ssao_horizon, env.ssao_sharpness, env.ssao_light_affect * k,
 		env.ssao_ao_channel_affect * k)
+
+
+## Real distance (tiles) from `cam` to the ground under the screen's middle, matching Godot's
+## Settings.SSAO_FADE camera distance (NO_GROUND when looking above the ground).
+static func view_camera_distance(cam: Camera3D) -> float:
+	if cam == null:
+		return NO_GROUND
+	var origin := cam.global_position
+	var forward := -cam.global_transform.basis.z
+	if forward.y < -0.02 and origin.y > 0.0:
+		return origin.y / -forward.y
+	return NO_GROUND
 
 
 ## Tiles per pixel where the view looks: orthographic, its size over the screen's height; perspective,

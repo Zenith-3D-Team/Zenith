@@ -21,6 +21,8 @@ extends Node
 ## `--icons-ahead=off`: nothing read ahead, every icon read when first drawn, as before.
 
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
 const Switches := preload("res://scripts/switches.gd")
 ## Loaded, not preloaded: kit.gd preloads gui_assets.gd, which preloads this file.
 const KIT_PATH := "res://scripts/ui/factorio/kit.gd"
@@ -30,6 +32,14 @@ const TECH_IN_FLIGHT := 3
 const ITEM_IN_FLIGHT := 4
 
 static var enabled := not Switches.has("--icons-ahead=off")
+## (lt-main-trim-s5) --icons-ahead-scan=list|old: `list` (default) scans the technologies again only when their list
+## changed (ui_model.gd techs_rev), not on every research_changed: research progress (`rs`, several a second while
+## researching) sent the 277-technology sort and the recipes' item walk again each time (0.55 ms of a slow frame
+## headless); `old` = every research_changed, as before.
+static var scan_old := Switches.has("--icons-ahead-scan=old")
+## Scans run since start (tests and the probe).
+static var tech_scans := 0
+static var item_scans := 0
 ## "technology:<name>" or "any:<name>" -> [task, holder [picture(s)], ModGraphics.generation, ModelPacks.icons_version]
 static var _jobs := {}
 ## Icons read ahead and stored since start (tests and the probe).
@@ -42,7 +52,13 @@ var _tech_queue: Array = []  # technology names still to read
 var _item_queue: Array = []  # item names still to ask Kit for
 var _techs_dirty := false
 var _items_dirty := false
+var _inv_dirty := false
+var _recipes_dirty := false
+var _tech_items_dirty := false
+var _seen_items := {}
 var _stamps := [-1, -1]  # ModGraphics.generation, ModelPacks.icons_version of the last scan
+var _techs_rev: Variant = null  # the model's techs_rev at the last technology scan (null: never, or no techs_rev)
+var _recipes_rev: Variant = null
 
 
 func _init(ui_model: Object = null) -> void:
@@ -55,11 +71,25 @@ func _ready() -> void:
 		set_process(false)
 		return
 	_kit = load(KIT_PATH)
-	model.research_changed.connect(func() -> void: _techs_dirty = true)
-	model.inventory_changed.connect(func() -> void: _items_dirty = true)
-	model.recipes_changed.connect(func() -> void: _items_dirty = true)
+	model.research_changed.connect(_on_research_changed)
+	var on_inv := func() -> void:
+		_inv_dirty = true
+		_items_dirty = true
+	var on_rec := func() -> void:
+		_recipes_dirty = true
+		_items_dirty = true
+	model.inventory_changed.connect(on_inv)
+	model.recipes_changed.connect(on_rec)
 	_techs_dirty = true
 	_items_dirty = true
+	_inv_dirty = true
+	_recipes_dirty = true
+	_tech_items_dirty = true
+
+
+func _on_research_changed() -> void:
+	if scan_old or _techs_rev == null or model.get("techs_rev") != _techs_rev:
+		_techs_dirty = true
 
 
 ## Waits for a technology's read if one is running and stores it (GuiAssets.tech_icon, before it reads the icon
@@ -70,7 +100,7 @@ static func finish(kind: String, name: String) -> void:
 		return
 	var job: Array = _jobs[key]
 	_jobs.erase(key)
-	WorkerThreadPool.wait_for_task_completion(job[0])
+	JobPool.task_finish(job[0], "tex")
 	_store(key, job)
 
 
@@ -97,18 +127,32 @@ func _process(_delta: float) -> void:
 	var stamps := [ItemIcons.ModGraphics.generation, ItemIcons.ModelPacks.icons_version]
 	if stamps != _stamps:
 		_stamps = stamps
+		_seen_items.clear()
+		_item_queue.clear()
+		_recipes_rev = null
 		_techs_dirty = true
 		_items_dirty = true
+		_inv_dirty = true
+		_recipes_dirty = true
+		_tech_items_dirty = true
 	if _techs_dirty:
 		_techs_dirty = false
+		var t0 := Time.get_ticks_usec()
 		_scan_techs()
+		Probing.add("ia_scan_techs", t0)
 	if _items_dirty:
 		_items_dirty = false
+		var t1 := Time.get_ticks_usec()
 		_scan_items()
+		Probing.add("ia_scan_items", t1)
+	var t2 := Time.get_ticks_usec()
 	_pump()
+	Probing.add("ia_pump", t2)
 
 
 func _scan_techs() -> void:
+	tech_scans += 1
+	_techs_rev = model.get("techs_rev")
 	_tech_queue.clear()
 	var techs: Dictionary = model.get("techs")
 	for t in techs:
@@ -119,36 +163,84 @@ func _scan_techs() -> void:
 	var by_order := func(a: String, b: String) -> bool:
 		return str(techs[a].get("order", "")) < str(techs[b].get("order", ""))
 	_tech_queue.sort_custom(by_order)
+	_tech_items_dirty = true
 	_items_dirty = true  # the science packs they cost
 
 
+func _maybe_queue_item(n: String) -> void:
+	if n == "" or _seen_items.has(n):
+		return
+	_seen_items[n] = true
+	if not ItemIcons.any_ready(n) and not _jobs.has("any:" + n):
+		_item_queue.append(n)
+
+
 func _scan_items() -> void:
-	var names := {}
-	for s in model.get("main_slots"):
-		if s is Dictionary and not s.is_empty():
-			names[str(s.get("item", ""))] = true
-	var others: Dictionary = model.get("other_slots")
-	for role in others:
-		for s in others[role]:
+	item_scans += 1
+	if scan_old:
+		var names := {}
+		for s in model.get("main_slots"):
 			if s is Dictionary and not s.is_empty():
 				names[str(s.get("item", ""))] = true
-	for r in model.get("recipes"):
-		if not r is Dictionary:
-			continue
-		names[str(r.get("name", ""))] = true  # a recipe's own icon (crafting_panel.gd _icon_item)
-		var products = r.get("products", [])
-		if products is Array and products.size() == 1 and products[0] is Array and not (products[0] as Array).is_empty():
-			names[str(products[0][0])] = true
-	var techs: Dictionary = model.get("techs")
-	for t in techs:
-		for ing in techs[t].get("ingredients", []):
-			if ing is Array and not ing.is_empty():
-				names[str(ing[0])] = true
-	names.erase("")
-	_item_queue.clear()
-	for n: String in names:
-		if not ItemIcons.any_ready(n) and not _jobs.has("any:" + n):
-			_item_queue.append(n)
+		var others: Dictionary = model.get("other_slots")
+		for role in others:
+			for s in others[role]:
+				if s is Dictionary and not s.is_empty():
+					names[str(s.get("item", ""))] = true
+		for r in model.get("recipes"):
+			if not r is Dictionary:
+				continue
+			names[str(r.get("name", ""))] = true  # a recipe's own icon (crafting_panel.gd _icon_item)
+			var products = r.get("products", [])
+			if products is Array and products.size() == 1 and products[0] is Array and not (products[0] as Array).is_empty():
+				names[str(products[0][0])] = true
+		var techs: Dictionary = model.get("techs")
+		for t in techs:
+			for ing in techs[t].get("ingredients", []):
+				if ing is Array and not ing.is_empty():
+					names[str(ing[0])] = true
+		names.erase("")
+		_item_queue.clear()
+		for n: String in names:
+			if not ItemIcons.any_ready(n) and not _jobs.has("any:" + n):
+				_item_queue.append(n)
+		return
+	var do_inv := _inv_dirty
+	var do_rec := _recipes_dirty
+	var do_tech := _tech_items_dirty
+	_inv_dirty = false
+	_recipes_dirty = false
+	_tech_items_dirty = false
+	var cur_rev: Variant = model.get("recipes_rev")
+	if do_rec and cur_rev != null and cur_rev == _recipes_rev:
+		do_rec = false
+	if not do_inv and not do_rec and not do_tech:
+		return
+	ItemIcons.any_ready("")
+	if do_inv:
+		for s in model.get("main_slots"):
+			if s is Dictionary and not s.is_empty():
+				_maybe_queue_item(str(s.get("item", "")))
+		var others: Dictionary = model.get("other_slots")
+		for role in others:
+			for s in others[role]:
+				if s is Dictionary and not s.is_empty():
+					_maybe_queue_item(str(s.get("item", "")))
+	if do_rec:
+		_recipes_rev = cur_rev
+		for r in model.get("recipes"):
+			if not r is Dictionary:
+				continue
+			_maybe_queue_item(str(r.get("name", "")))
+			var products = r.get("products", [])
+			if products is Array and products.size() == 1 and products[0] is Array and not (products[0] as Array).is_empty():
+				_maybe_queue_item(str(products[0][0]))
+	if do_tech:
+		var techs: Dictionary = model.get("techs")
+		for t in techs:
+			for ing in techs[t].get("ingredients", []):
+				if ing is Array and not ing.is_empty():
+					_maybe_queue_item(str(ing[0]))
 
 
 ## Stores finished reads and starts new ones, technologies first.
@@ -156,8 +248,8 @@ func _pump() -> void:
 	var techs := 0
 	for key: String in _jobs.keys():
 		var job: Array = _jobs[key]
-		if WorkerThreadPool.is_task_completed(job[0]):
-			WorkerThreadPool.wait_for_task_completion(job[0])
+		if JobPool.task_done(job[0], "tex"):
+			JobPool.task_finish(job[0], "tex")
 			_jobs.erase(key)
 			_store(key, job)
 		elif key.begins_with("technology:"):
@@ -184,7 +276,7 @@ func _start(kind: String, name: String) -> void:
 		read = func() -> void: holder[0] = ItemIcons.load_kind_image_uncached("technology", name)
 	else:
 		read = func() -> void: holder[0] = ItemIcons.load_any_images_uncached(name)
-	_jobs[kind + ":" + name] = [WorkerThreadPool.add_task(read, false, "icon ahead"), holder,
+	_jobs[kind + ":" + name] = [JobPool.task(read, JobPool.FAR, "icon ahead", holder, "tex"), holder,
 		ItemIcons.ModGraphics.generation, ItemIcons.ModelPacks.icons_version]
 
 
@@ -193,5 +285,5 @@ func _exit_tree() -> void:
 	_tech_queue.clear()
 	_item_queue.clear()
 	for key: String in _jobs.keys():
-		WorkerThreadPool.wait_for_task_completion((_jobs[key] as Array)[0])
+		JobPool.task_finish((_jobs[key] as Array)[0], "tex")
 	_jobs.clear()

@@ -19,7 +19,10 @@ extends RefCounted
 ## file handle per zip (one isn't safe to share). Zips are read through their own index (_zip_index).
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := "ModFilesNative"
 
 const BUILT_IN := ["core", "base", "space-age", "quality", "elevated-rails", "recycler"]
 
@@ -29,6 +32,8 @@ static var _found := {}  # name -> {version, dir} or {version, zip, root, files}
 static var _scanned := false
 static var _data_dir := ""
 static var _mutex := Mutex.new()
+static var _nat_mutex := Mutex.new()
+static var _nat: RefCounted = null
 static var _readers := {}  # thread id -> {zip path: FileAccess}, the most recent last
 ## How many zips each thread keeps open between reads (_file).
 const ZIPS_OPEN := 6
@@ -37,6 +42,17 @@ const ZIPS_OPEN := 6
 static var _task := -1
 ## Goes up each time a scan finishes (users of the mods' files read them again).
 static var generation := 0
+
+
+static func _native() -> RefCounted:
+	if OS.get_thread_caller_id() == OS.get_main_thread_id():
+		NativeLibrary.ensure()
+	_nat_mutex.lock()
+	if _nat == null and ClassDB.class_exists(NATIVE_CLASS):
+		_nat = ClassDB.instantiate(NATIVE_CLASS)
+	var out: RefCounted = _nat
+	_nat_mutex.unlock()
+	return out
 
 
 static func configure_from_command_line() -> void:
@@ -49,9 +65,10 @@ static func configure_from_command_line() -> void:
 ## The game's active mods and their versions (the welcome's `mods`), so the right copy of each is
 ## read when a mods folder holds several.
 static func set_mods(mods: Dictionary) -> void:
+	_native()
 	poll()
 	if _task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_task)
+		JobPool.task_finish(_task, "io")
 		_task = -1
 	_mutex.lock()
 	var changed := mods.hash() != _mods.hash() or not _scanned
@@ -61,7 +78,7 @@ static func set_mods(mods: Dictionary) -> void:
 		_found = _built_in()
 	_mutex.unlock()
 	if changed:
-		_task = RtMarks.add_task(_scan_locked)
+		_task = JobPool.task(_scan_locked, JobPool.FAR, "", null, "io")
 
 
 ## Whether every mod has been found (no scan running).
@@ -72,8 +89,8 @@ static func is_ready() -> bool:
 
 ## Once a frame (mod_graphics.gd): finishes the scan's task once it is done.
 static func poll() -> void:
-	if _task >= 0 and WorkerThreadPool.is_task_completed(_task):
-		WorkerThreadPool.wait_for_task_completion(_task)
+	if _task >= 0 and JobPool.task_done(_task, "io"):
+		JobPool.task_finish(_task, "io")
 		_task = -1
 
 
@@ -97,6 +114,7 @@ static func missing_mods() -> PackedStringArray:
 
 ## Finds the data folder and every mod, so reads on worker threads only look things up.
 static func prepare() -> void:
+	_native()
 	if _task >= 0:
 		return  # set_mods()'s worker is at it: never wait for it here (the main thread would stall)
 	_mutex.lock()
@@ -132,6 +150,9 @@ static func mods_dirs() -> Array[String]:
 ## "__base__/graphics/x.png" or "base/graphics/x.png" -> ["base", "graphics/x.png"]; ["", path]
 ## for anything else.
 static func split(path: String) -> PackedStringArray:
+	var nat := _native()
+	if nat != null:
+		return nat.call("split_path", path)
 	if path.begins_with("__"):
 		var end := path.find("__/", 2)
 		if end > 2:
@@ -204,6 +225,9 @@ static func files_in(mod: String, dir: String) -> PackedStringArray:
 			for f in DirAccess.get_files_at(full):
 				out.append("__%s__/%s/%s" % [mod, dir, f])
 	elif at.has("zip"):
+		var nat := _native()
+		if nat != null:
+			return nat.call("files_in_zip", at.files, mod, str(at.root), dir)
 		var prefix := str(at.root) + dir.trim_suffix("/") + "/"
 		for f: String in (at.files as Dictionary):
 			if f.begins_with(prefix) and not f.substr(prefix.length()).contains("/") and f.length() > prefix.length():
@@ -271,6 +295,9 @@ static func _consider(found: Dictionary, entry: Dictionary) -> void:
 
 
 static func _newer(a: String, b: String) -> bool:
+	var nat := _native()
+	if nat != null:
+		return bool(nat.call("newer_version", a, b))
 	var pa := a.split(".")
 	var pb := b.split(".")
 	for i in maxi(pa.size(), pb.size()):
@@ -293,10 +320,14 @@ static func _folder_mod(dir: String) -> Dictionary:
 
 static func _zip_mod(path: String) -> Dictionary:
 	var files := _zip_index(path)
+	var nat := _native()
 	var root := ""
-	for f: String in files:
-		if f.ends_with("info.json") and f.count("/") <= 1 and (root == "" or f.length() < root.length() + 9):
-			root = f.substr(0, f.length() - "info.json".length())
+	if nat != null:
+		root = str(nat.call("find_zip_info_root", files))
+	else:
+		for f: String in files:
+			if f.ends_with("info.json") and f.count("/") <= 1 and (root == "" or f.length() < root.length() + 9):
+				root = f.substr(0, f.length() - "info.json".length())
 	if not files.has(root + "info.json"):
 		return {}
 	var info = JSON.parse_string(_zip_read(path, files[root + "info.json"]).get_string_from_utf8())
@@ -309,6 +340,9 @@ static func _zip_mod(path: String) -> Dictionary:
 ## Read once: ZIPReader looks a name up by walking every entry, 2.5 ms a file in Space
 ## Exploration's graphics zips (thousands of files), where this index and a seek take 0.1.
 static func _zip_index(path: String) -> Dictionary:
+	var nat := _native()
+	if nat != null:
+		return nat.call("zip_index", path)
 	var out := {}
 	var f := FileAccess.open(path, FileAccess.READ)
 	if f == null:
@@ -363,6 +397,9 @@ static func _zip_read(path: String, entry: PackedInt64Array) -> PackedByteArray:
 ## once and lets it go, so the player can replace it while Zenith runs (the per-thread handles of
 ## _file stay open). Empty when the entry can't be read; zlib checks a deflated entry's CRC.
 static func zip_entry(f: FileAccess, entry: PackedInt64Array) -> PackedByteArray:
+	var nat := _native()
+	if nat != null:
+		return nat.call("zip_read_entry", f, entry)
 	if entry[3] == 0:
 		return PackedByteArray()
 	f.seek(entry[4])

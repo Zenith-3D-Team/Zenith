@@ -18,6 +18,8 @@ const BeltSim := preload("res://scripts/world/belt_sim.gd")
 const BeltItems := preload("res://scripts/world/belt_items.gd")
 const BeltGroups := preload("res://scripts/world/belt_groups.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const PerfLog := preload("res://scripts/world/perf_log.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 var fails := 0
 var checks := 0
@@ -83,7 +85,16 @@ func _initialize() -> void:
 	_test_square_ticks_seeding()
 	_test_early_promotes_kept_erasing_kept()
 	_test_keep_or_drop_live_lane_drops_kept()
+	_test_v2_far_chunk_visibility()
 	_test_gd_refuses()
+	call_deferred("_run_autoload_tests")  # belt_lanes.gd / world.gd need Bridge after autoload registration.
+
+
+func _run_autoload_tests() -> void:
+	_test_loaded_square_vs_covered_isolation()
+	_test_wires_native_far_mask()
+	_test_adaptive_focus_cadence()
+	_test_shader_compile_smoke()
 	print("belt_walk_handover_test: %d checks, %d failures" % [checks, fails])
 	quit(1 if fails > 0 else 0)
 
@@ -590,3 +601,374 @@ func _test_gd_refuses() -> void:
 	BeltItems.Job.walk_handover = true
 	check(BeltItems.refuse_native_only().is_empty() and BeltItems.Job.walk_handover, "C++ simulation: nothing refused")
 	BeltItems.Job.walk_handover = false
+
+
+class ActiveV2 extends "res://scripts/world/belt_v2_adapter.gd":
+	func v2_count() -> int:
+		return 1
+
+
+func _test_v2_pending_square(bi: BeltItems, far: FakeLanes) -> void:
+	var draw := preload("res://scripts/world/belt_lines_draw.gd").new()
+	var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+	e.call("build", PackedInt64Array([7100, 512, 8, -1, 1, 0]), PackedInt64Array(), 108)
+	draw.async_skip = true
+	draw.first_capture_worker = false
+	draw.follow_clock = false
+	draw.attach(e)
+	bi._v2_draw = draw
+	draw.square_at_tick = bi._v2_handover_square
+	var old := Vector3(-12, 0, 24)
+	var next := Vector3(-6, 0, 24)
+	var ahead := Vector3(0, 0, 24)
+	bi._v2._sq_hist = [[100, old], [106, next], [110, ahead]]
+	var view := Vector4(-1e6, -1e6, 1e6, 1e6)
+	draw._frame_pre(PackedInt64Array(), 101.0, view)
+	bi._v2_sync_handover(101.0)
+	check(far.calls[-1][0].z == 0.0, "v2 first pending frame leaves the existing far icons visible")
+	draw._mark_presented()
+	bi._v2_sync_handover(101.0)
+	check(far.calls[-1][0] == old, "v2 initial far mask matches uploaded frame")
+	draw._frame_pre(PackedInt64Array(), 111.0, view)
+	check(draw.last_drawn == 108.0 and draw._sample_square == next, "v2 resolves near square at the captured sample")
+	bi._v2_sync_handover(111.0)
+	check(far.calls[-1][0] == old, "v2 pending frame must not mask six tiles of far icons before upload")
+	bi._v2._sq_hist = [[110, ahead]]
+	draw._mark_presented()
+	bi._v2_sync_handover(111.0)
+	check(far.calls[-1][0] == next, "v2 upload keeps the submitted square even after history advances")
+	draw.clear()
+	check(draw.presented_square.z < 0.0, "v2 reset forgets the previous far mask")
+	bi._v2_sync_handover(111.0)
+	check(far.calls[-1][0].z == 0.0, "v2 sync after clear must not mask distant icons with stale square before upload")
+	bi._v2_draw = null
+	draw.free()
+
+
+func _test_v2_far_chunk_visibility() -> void:
+	var sim: RefCounted = ClassDB.instantiate("BeltSimNative")
+	var draw: RefCounted = ClassDB.instantiate("BeltDrawNative")
+	var key := 813
+	var c := Vector2i.ZERO
+	var opt := {"base": 0.0, "known": {1: [Vector3.ZERO, false, 0.07, 0]}, "view_all": true, "far_hold": true,
+			"far_built": {}, "fold": 100.0, "square": Vector3(0.0, 0.0, 20.0)}
+	draw.set_sim(sim)
+	sim.set_lane(key, BeltSim.STRAIGHT, 256, 8, Vector2i(2816, 0), Vector2i(2688, 0), Vector2i(2560, 0), 0, 0)
+	draw.set_lane(key, _lane_meta(10, 0))
+	sim.step_to(99)
+	sim.load_lane(key, 100, PackedInt64Array([912, 1, 128, 1]))
+	sim.step_to(101)
+	draw.run_job(sim.take_changes(), opt)
+	sim.drop_lane(key)
+	draw.drop_lane(key)
+	sim.step_to(102)
+	opt.fold = 101.0
+	opt.square = Vector3(0.0, 0.0, 5.0)
+	var pending: Dictionary = draw.run_job(sim.take_changes(), opt)
+	check(pending.held_chunks.has(c) and pending.kept_chunks.has(c), "no mesh yet: keep item and hold chunk")
+	opt.far_built = {c: true}
+	opt.fold = 102.0
+	sim.step_to(103)
+	var built: Dictionary = draw.run_job(sim.take_changes(), opt)
+	check(not built.held_chunks.has(c) and built.kept_chunks.has(c), "built mesh: keep only the unresolved tile")
+	var bi := BeltItems.new()
+	var far := FakeLanes.new()
+	bi.lanes = far
+	bi._v2 = ActiveV2.new()
+	# A previously hidden chunk becomes available, leaves range and returns.
+	for result: Dictionary in [pending, built, pending, built]:
+		bi._kept_chunks = result.kept_chunks
+		bi._ho_last = [opt.square, result.held_chunks, [7]]
+		far.hand_over(opt.square, result.held_chunks, [7])
+		var ready: bool = not result.held_chunks.has(c)
+		for dx in [0, 1, -1, 0]:
+			bi._v2.square = Vector3(dx, 0.0, 5.0)
+			bi._v2_sync_handover(102.0)
+			var last: Array = far.calls[-1]
+			check((not last[1].has(c)) == ready, "v2 shift %d must keep chunk visible=%s despite a missing tile" % [dx, ready])
+			check(last[0] == bi._v2.square and last[2] == [7], "sync updates coverage and retains unknown look")
+	_test_v2_pending_square(bi, far)
+	bi.free()
+	far.free()
+
+
+func _test_loaded_square_vs_covered_isolation() -> void:
+	var BeltLanes: GDScript = load("res://scripts/world/belt_lanes.gd")
+	var lanes: Node3D = BeltLanes.new()
+	root.add_child(lanes)
+	lanes.set_process(false)
+	lanes.sync = true
+	lanes.near = 48
+	lanes.focus = Vector2(5.0, 6.0)
+	check(lanes.loaded_square.z < 0.0 and lanes.covered.z < 0.0,
+		"loaded_square and covered both start unknown (z < 0)")
+
+	# Simulating main.gd:2061 setting loaded_square every frame must not clobber covered/handover.
+	lanes.loaded_square = Vector3(10.0, 20.0, 12.0)
+	check(lanes.covered.z < 0.0, "setting loaded_square leaves covered untouched")
+	check(lanes.hand_over_centre() == lanes.focus and is_equal_approx(lanes.near_edge(), 46.0),
+		"handover boundary ignores loaded_square before hand_over()")
+
+	lanes.hand_over(Vector3(100.0, 200.0, 36.0), {}, [])
+	check(lanes.covered == Vector3(100.0, 200.0, 36.0) and lanes.loaded_square == Vector3(10.0, 20.0, 12.0),
+		"hand_over() mutates covered without touching loaded_square")
+	check(lanes.hand_over_centre() == Vector2(100.0, 200.0) and is_equal_approx(lanes.near_edge(), 36.0),
+		"near_edge and hand_over_centre follow covered exclusively")
+
+	# _auto() must read loaded_square, not covered.
+	var bridge: Node = root.get_node("Bridge")
+	var ready_was: bool = bridge.world_ready
+	var cap_was: float = BeltLanes.auto_cap
+	bridge.world_ready = true
+	lanes.bridge_work = 400.0
+	lanes.covered = Vector3(100.0, 200.0, 48.0)  # non-binding if misread
+	lanes.loaded_square = Vector3(10.0, 20.0, 12.0)  # binding (< near 48)
+	BeltLanes.auto_cap = 6000.0
+	lanes._frames = PackedFloat32Array()
+	lanes._auto_t = 0.0
+	for i in 101:
+		lanes._auto(0.01)
+	check(roundi(BeltLanes.auto_cap) == 7200,
+		"_auto() grows cap when loaded_square binds despite covered==near (got %d)" % roundi(BeltLanes.auto_cap))
+
+	lanes.loaded_square = Vector3(10.0, 20.0, 48.0)  # non-binding (== near)
+	lanes.covered = Vector3(100.0, 200.0, 12.0)  # binding if misread
+	BeltLanes.auto_cap = 6000.0
+	lanes._frames = PackedFloat32Array()
+	lanes._auto_t = 0.0
+	for i in 101:
+		lanes._auto(0.01)
+	check(roundi(BeltLanes.auto_cap) == 6000,
+		"_auto() does not grow cap when loaded_square==near despite covered<near (got %d)" % roundi(BeltLanes.auto_cap))
+
+	# log_square() must also read loaded_square, not covered.
+	lanes._cut_since = -1
+	PerfLog.entries.clear()
+	PerfLog.test_msec = 1000
+	lanes.loaded_square = Vector3(10.0, 20.0, 20.0)
+	lanes.covered = Vector3(100.0, 200.0, 48.0)
+	lanes.log_square()
+	PerfLog.test_msec += BeltLanes.SQUARE_HOLD_MSEC + 1
+	lanes.log_square()
+	check(PerfLog.is_open("square", "square"),
+		"log_square() opens cut entry from loaded_square even when covered==near")
+	lanes.loaded_square = Vector3(10.0, 20.0, 48.0)
+	lanes.covered = Vector3(100.0, 200.0, 20.0)
+	lanes.log_square()
+	check(not PerfLog.is_open("square", "square"),
+		"log_square() restores cut entry from loaded_square even when covered<near")
+
+	# truth_coverage() reports requested/loaded/presented/cut + 20x20 far_rows.
+	lanes.handle({"t": "bfar", "cx": 0, "cy": 0, "l": [128, 128, 4, 1, 0], "c": [1, 0]})
+	lanes.focus = Vector2(0.5, 0.5)
+	var empty_rects: Array[Rect2] = []
+	var tc: Dictionary = lanes.truth_coverage(empty_rects)
+	check(tc.has("requested") and tc.has("loaded") and tc.has("presented") and tc.has("cut") and tc.far_rows.size() == 20,
+		"truth_coverage emits requested/loaded/presented/cut and 20 far_rows")
+	check(tc.loaded == [10.0, 20.0, 48.0] and tc.presented == [100.0, 200.0, 20.0],
+		"truth_coverage distinguishes loaded_square vs presented covered")
+	var ox: int = int(tc.origin[0])
+	var oy: int = int(tc.origin[1])
+	var bit_set := (int(tc.far_rows[0 - oy]) & (1 << (0 - ox))) != 0
+	check(bit_set, "truth_coverage marks built 1-item belt tile in far_rows")
+
+	bridge.world_ready = ready_was
+	BeltLanes.auto_cap = cap_was
+	PerfLog.entries.clear()
+	PerfLog.test_msec = -1
+	lanes.reset()
+	lanes.queue_free()
+
+
+func _test_wires_native_far_mask() -> void:
+	var nat: Object = ClassDB.instantiate(&"WiresNative")
+	check(nat != null, "WiresNative instantiates")
+	if nat == null:
+		return
+
+	# Packed, sparse (count=1), single-lane, empty, negative-coord, and 2x1 straddling splitter + 1x2 loader.
+	var msgs := [
+		[
+			Vector2i(0, 0),
+			PackedInt32Array([
+				1 * 256 + 128, 2 * 256 + 128, 4, 1, 1,   # packed 1x1
+				3 * 256 + 128, 4 * 256 + 128, 4, 1, 0,   # sparse single-lane 1x1
+				5 * 256 + 128, 6 * 256 + 128, 4, 0, 0,   # empty 1x1 (must stay 0)
+				10 * 256 + 128, 20 * 256, 0, 1, 0,       # 1x2 vertical loader at (10.5, 20.0)
+			]),
+			PackedInt32Array([4, 4, 1, 0, 0, 0, 1, 0]),
+			PackedInt32Array(),
+			false,
+		],
+		[
+			Vector2i(-1, -1),
+			PackedInt32Array([
+				-128, -128, 4, 0, 2,                     # (-1, -1) single lane -> local (31, 31)
+				-32 * 256 + 128, -32 * 256 + 128, 4, 2, 0,  # (-32, -32) -> local (0, 0)
+			]),
+			PackedInt32Array([0, 2, 1, 0]),
+			PackedInt32Array(),
+			false,
+		],
+		[
+			Vector2i(1, 0),
+			PackedInt32Array([
+				32 * 256, 5 * 256 + 128, 0, 1, 1,        # 2x1 splitter straddling x=32 (tiles 31,5 and 32,5)
+			]),
+			PackedInt32Array([2, 2]),
+			PackedInt32Array(),
+			false,
+		],
+	]
+	var res: Array = nat.call(&"build_batch", msgs, 0.2, null, {}, {}, 0.234, 0.0, 0.0, false, false)
+	check(res.size() == 3, "build_batch returns 3 chunk entries")
+
+	var m0: PackedByteArray = res[0][5]
+	var sp0: PackedInt32Array = res[0][6]
+	check(m0.size() == 1024 and m0[2 * 32 + 1] == 128 and m0[4 * 32 + 3] == 128 and m0[6 * 32 + 5] == 0,
+		"chunk (0,0) far_tile_mask marks packed & single-lane 1x1 belts as 128 and leaves empty=0")
+	check(sp0 == PackedInt32Array([10 * 256 + 128, 20 * 256]),
+		"chunk (0,0) far_splitters records exact 1/256-tile loader centre: %s" % [sp0])
+
+	var m_neg: PackedByteArray = res[1][5]
+	check(m_neg.size() == 1024 and m_neg[31 * 32 + 31] == 128 and m_neg[0] == 128,
+		"negative chunk (-1,-1) far_tile_mask maps (-1,-1)->(31,31) and (-32,-32)->(0,0)")
+
+	var m_sp: PackedByteArray = res[2][5]
+	var sp_sp: PackedInt32Array = res[2][6]
+	check(m_sp.is_empty() and sp_sp == PackedInt32Array([32 * 256, 5 * 256 + 128]),
+		"splitter-only chunk (1,0) keeps far_tile_mask empty and emits far_splitters")
+
+	var masks := {Vector2i(0, 0): m0, Vector2i(-1, -1): m_neg}
+	var splitters := {Vector2i(0, 0): sp0, Vector2i(1, 0): sp_sp}
+	var vis := {Vector2i(0, 0): true, Vector2i(-1, -1): true, Vector2i(1, 0): true}
+
+	# Case A: sq=(0,0,32) -> far owns straddling splitter at (32.0, 5.5), stamps 255 on BOTH tiles (31,5) and (32,5).
+	var buf_a: PackedByteArray = nat.call(&"compose_far_mask", masks, splitters, vis, {}, Vector3(0.0, 0.0, 32.0), 159.0)
+	check(buf_a.size() == 512 * 512, "compose_far_mask uses 512x512 buffer for sq.z <= 224")
+	check(buf_a[(256 + 2) * 512 + (256 + 1)] == 128 and buf_a[(256 + 4) * 512 + (256 + 3)] == 128 and buf_a[(256 + 6) * 512 + (256 + 5)] == 0,
+		"compose_far_mask blits packed and sparse 1x1 tiles as 128")
+	check(buf_a[255 * 512 + 255] == 128 and buf_a[224 * 512 + 224] == 128,
+		"compose_far_mask blits negative-coord chunk (-1,-1)")
+	check(buf_a[(256 + 5) * 512 + (256 + 31)] == 255 and buf_a[(256 + 5) * 512 + (256 + 32)] == 255,
+		"straddling 2x1 splitter owned by far stamps 255 on both halves (31,5) and (32,5)")
+	check(buf_a[(256 + 19) * 512 + (256 + 10)] == 0 and buf_a[(256 + 20) * 512 + (256 + 10)] == 0,
+		"1x2 loader inside near square stamps 0 on both halves (10,19) and (10,20)")
+
+	# Case B: sq=(0,0,32.5) -> near owns straddling splitter at (32.0, 5.5), stamps 0 on BOTH halves.
+	var buf_b: PackedByteArray = nat.call(&"compose_far_mask", masks, splitters, vis, {}, Vector3(0.0, 0.0, 32.5), 159.0)
+	check(buf_b[(256 + 5) * 512 + (256 + 31)] == 0 and buf_b[(256 + 5) * 512 + (256 + 32)] == 0,
+		"straddling 2x1 splitter owned by near stamps 0 on both halves (31,5) and (32,5)")
+
+	# Case C: held chunk (0,0) is excluded, while (-1,-1) remains visible.
+	var buf_c: PackedByteArray = nat.call(&"compose_far_mask", masks, splitters, vis, {Vector2i(0, 0): true}, Vector3(0.0, 0.0, 32.0), 159.0)
+	check(buf_c[(256 + 2) * 512 + (256 + 1)] == 0 and buf_c[255 * 512 + 255] == 128,
+		"held chunk (0,0) is masked out while non-held (-1,-1) remains")
+
+	# Case D: sq.z > 224 auto-grows buffer to 1024x1024.
+	var buf_d: PackedByteArray = nat.call(&"compose_far_mask", masks, splitters, vis, {}, Vector3(0.0, 0.0, 225.0), 300.0)
+	check(buf_d.size() == 1024 * 1024 and buf_d[(512 + 2) * 1024 + (512 + 1)] == 128,
+		"compose_far_mask auto-grows to 1024x1024 when sq.z > 224")
+
+	# Case E: BeltLanes --belt-v2-far-yield gate passes w=0 when off, w=reach when on.
+	var BeltLanes: GDScript = load("res://scripts/world/belt_lanes.gd")
+	var lanes: Node3D = BeltLanes.new()
+	root.add_child(lanes)
+	lanes.set_process(false)
+	lanes.sync = true
+	lanes.distance = 160
+	lanes.handle({"t": "bfar", "cx": 0, "cy": 0, "l": [128, 128, 4, 1, 0], "c": [1, 0]})
+	var yield_was: bool = BeltLanes.v2_far_yield
+	BeltLanes.v2_far_yield = false
+	lanes.hand_over(Vector3(0.0, 0.0, 24.0), {}, [])
+	var off_bounds: Variant = RenderingServer.global_shader_parameter_get(&"f3d_v2_far_bounds")
+	check(is_zero_approx(lanes._packed_bounds.w) and (off_bounds == null or (off_bounds is Vector4 and is_zero_approx((off_bounds as Vector4).w))),
+		"--belt-v2-far-yield=off forces f3d_v2_far_bounds.w == 0.0")
+	BeltLanes.v2_far_yield = true
+	lanes.hand_over(Vector3(0.0, 0.0, 24.0), {}, [])
+	var on_bounds: Variant = RenderingServer.global_shader_parameter_get(&"f3d_v2_far_bounds")
+	check(is_equal_approx(lanes._packed_bounds.w, 159.0) and lanes._far_image != null and lanes._far_image.get_data()[256 * 512 + 256] == 128 and (on_bounds == null or (on_bounds is Vector4 and is_equal_approx((on_bounds as Vector4).w, 159.0))),
+		"--belt-v2-far-yield=on sets f3d_v2_far_bounds.w == distance - 1.0 and uploads composed mask")
+	BeltLanes.v2_far_yield = yield_was
+	lanes.reset()
+	lanes.queue_free()
+
+
+func _test_adaptive_focus_cadence() -> void:
+	var WorldMirror: GDScript = load("res://scripts/world/world.gd")
+	var bridge: Node = root.get_node("Bridge")
+	var cap_was: Variant = bridge.capture
+	var fast_was: bool = WorldMirror.focus_fast_walk
+	bridge.capture = []
+	var w: Node = WorldMirror.new()
+	w.name = "FocusCadenceTestWorld"
+	root.add_child(w)
+	w.set_process(false)
+	w.surface_index = 1
+	w.view_radius = 2
+
+	# Initial focus send at (0, 0).
+	WorldMirror.focus_fast_walk = true
+	w._focus = Vector2(0.0, 0.0)
+	w._update_focus(0.30)
+	var first_msg: Variant = JSON.parse_string(String(bridge.capture[0])) if bridge.capture.size() == 1 else null
+	check(first_msg is Dictionary and String((first_msg as Dictionary).get("t", "")) == "focus",
+		"adaptive focus: initial focus sends")
+
+	# Stationary / slow (< 3.0 tiles): still uses 0.25 s cadence.
+	bridge.capture.clear()
+	w._focus = Vector2(2.0, 0.0)
+	w._update_focus(0.12)
+	check(bridge.capture.is_empty(), "adaptive focus: < 3 tiles waits past 0.12 s")
+	w._update_focus(0.15)
+	check(bridge.capture.size() == 1, "adaptive focus: < 3 tiles sends by 0.27 s (>= 0.25 s)")
+
+	# Fast walk (>= 3.0 tiles): uses 0.10 s cadence.
+	bridge.capture.clear()
+	w._focus = Vector2(6.0, 0.0)
+	w._update_focus(0.05)
+	check(bridge.capture.is_empty(), "adaptive focus: >= 3 tiles waits at 0.05 s")
+	w._update_focus(0.06)
+	check(bridge.capture.size() == 1, "adaptive focus: >= 3 tiles sends at 0.11 s (>= 0.10 s)")
+
+	# Teleport (>= 16.0 tiles): immediate (0 s).
+	bridge.capture.clear()
+	w._focus = Vector2(30.0, 0.0)
+	w._update_focus(0.0)
+	check(bridge.capture.size() == 1, "adaptive focus: >= 16 tiles teleports immediately (0 s)")
+
+	# --focus-fast-walk=off restores 0.25 s cadence even for large jumps.
+	WorldMirror.focus_fast_walk = false
+	bridge.capture.clear()
+	w._focus = Vector2(100.0, 0.0)
+	w._update_focus(0.15)
+	check(bridge.capture.is_empty(), "--focus-fast-walk=off holds even >= 16 tiles at 0.15 s")
+	w._update_focus(0.12)
+	check(bridge.capture.size() == 1, "--focus-fast-walk=off sends after 0.25 s")
+
+	WorldMirror.focus_fast_walk = fast_was
+	bridge.capture = cap_was
+	w.queue_free()
+
+
+func _test_shader_compile_smoke() -> void:
+	for path: String in [
+		"res://shaders/item.gdshader",
+		"res://shaders/item_own.gdshader",
+		"res://shaders/item_own_blend.gdshader",
+		"res://shaders/item_own_cut.gdshader",
+		"res://shaders/item_card.gdshader",
+		"res://shaders/item_shadow.gdshader",
+		"res://shaders/item_contact.gdshader",
+	]:
+		var sh: Resource = ResourceLoader.load(path)
+		check(sh is Shader and not (sh as Shader).code.is_empty(),
+			"shader loads cleanly in Godot: %s" % path)
+	var v2_inc := FileAccess.get_file_as_string("res://shaders/belt_lines_v2.gdshaderinc")
+	var body_inc := FileAccess.get_file_as_string("res://shaders/item_body.gdshaderinc")
+	var card_sh := FileAccess.get_file_as_string("res://shaders/item_card.gdshader")
+	var shadow_sh := FileAccess.get_file_as_string("res://shaders/item_shadow.gdshader")
+	check(v2_inc.contains("v2_far_owns") and v2_inc.contains("clamp(s - float(i), 0.01, 0.99)"),
+		"belt_lines_v2.gdshaderinc uses piece-interior v2_far_owns")
+	check(body_inc.contains("v2_far_owns") and card_sh.contains("v2_far_owns") and shadow_sh.contains("v2_far_owns"),
+		"item_body, item_card, and item_shadow mirror v2_far_owns on MV/shadow paths")

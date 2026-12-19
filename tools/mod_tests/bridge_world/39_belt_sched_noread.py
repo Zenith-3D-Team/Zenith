@@ -8,6 +8,10 @@
 fresh_world()
 sc_bs = g.package.loaded["scripts.belt_sim"]
 nr_sched = g.package.loaded["scripts.belt_sim_sched"]
+nr_opts = g.package.loaded["scripts.belt_sim_options"]
+check(nr_opts.OPTIONS["sched_noread"] is True and nr_opts.OPTIONS["sched"] is True
+      and nr_opts.OPTIONS["sched_send"] is True and nr_opts.OPTIONS["sched_world"] is True,
+      "sched_noread defaults: sched, sched_send, sched_noread, sched_world all default to true")
 g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
 g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 64})
 drills = []
@@ -49,8 +53,10 @@ def sv_of(msgs, sid):
     return [r for r in sched_of(msgs)["sv"] if r[0] == sid]
 
 
+sc_opt("sched_world off")
 sc_opt("sched on")
 sc_opt("sched_send on")
+sc_opt("sched_observe on")
 h = nr_join("nr1", sp=False)
 d = Drill(NX, NY)
 drills.append(d)
@@ -252,8 +258,10 @@ d.rate = 1 / 120
 # 11. The `/f3d-bs sched` line says it.
 line = str(nr_sched.report(g.storage.f3d.bs))
 check("noread=true" in line and "puts unread=" in line, f"/f3d-bs sched reports noread: {line[-200:]}")
+sc_opt("sched_observe default")
 sc_opt("sched_noread default")
 sc_opt("sched_send default")
+sc_opt("sched_world default")
 sc_opt("sched default")
 tick(2)
 send({"t": "bye"})

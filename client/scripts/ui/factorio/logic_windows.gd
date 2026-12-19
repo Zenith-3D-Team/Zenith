@@ -30,6 +30,9 @@ const BURNER_COLOR := Color8(230, 60, 40)
 const BELT_SLOTS := 8
 ## Kinds and entity types whose fluid boxes Factorio doesn't show as our generic rows.
 const OWN_FLUIDS := ["pump", "storage-tank", "pipe", "pipe-to-ground"]
+## Pure pipe/tank types whose fluid temperature is omitted unless `--pipe-fluid-temp=on`.
+const PIPE_TEMP_TYPES := ["pipe", "pipe-to-ground", "storage-tank", "infinity-pipe"]
+static var pipe_fluid_temp := Switches.on("--pipe-fluid-temp", false)
 ## The entities whose window shows their own contents, the pipeline's and the flush buttons.
 const PIPELINE := {"storage-tank": "Storage tank contents:", "pipe": "Pipe contents:", "pipe-to-ground": "Pipe contents:"}
 ## The vehicle's equipment grid shows beside the inventory while this is on (the grid button
@@ -126,8 +129,10 @@ static func build(screen, kind: String, inv: Dictionary, body: VBoxContainer) ->
 static func sig_extra(screen, msg: Dictionary) -> String:
 	var tr = msg.get("tr")
 	var groups = [tr.get("gc"), tr.get("groups")] if tr is Dictionary else null
-	var temp = msg.get("tc", msg.get("temp")) if entity_type(screen) == "heat-pipe" else null
-	return JSON.stringify([msg.get("veh"), msg.get("art"), msg.get("pl"), groups, temp])
+	var et := entity_type(screen)
+	var temp = msg.get("tc", msg.get("temp")) if et == "heat-pipe" else null
+	var pt: Variant = pipe_fluid_temp if et in PIPE_TEMP_TYPES else null
+	return JSON.stringify([msg.get("veh"), msg.get("art"), msg.get("pl"), groups, temp, pt])
 
 
 ## Whether machine_screen.gd should leave out its generic fluid rows.
@@ -632,8 +637,9 @@ static func _tank(screen, last: Dictionary, body: VBoxContainer) -> void:
 	r.add_child(bars)
 	col.add_child(r)
 	body.add_child(col)
-	body.add_child(_bold_pair("Temperature:", "%d °C" % int(entry[3]) if fluid != "" and entry.size() > 3 else "N/A"))
 	var t := entity_type(screen)
+	if pipe_fluid_temp or not (t in PIPE_TEMP_TYPES):
+		body.add_child(_bold_pair("Temperature:", "%d °C" % int(entry[3]) if fluid != "" and entry.size() > 3 else "N/A"))
 	body.add_child(_flush_row(screen, str(PIPELINE.get(t, "Contents:")), amount, capacity, fluid, 0))
 	var pl = last.get("pl")
 	if pl is Array and (pl as Array).size() >= 3:

@@ -1,0 +1,76 @@
+{
+  "name": "splitter_balancer_loop",
+  "description": "2x2 eastbound splitter routing copper and iron feeds with a mid-run output priority flip at t=80",
+  "engine": "v2",
+  "ticks": 160,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "belts": [
+    {
+      "id": "in_a",
+      "from": [0, 0],
+      "to": [3, 0],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": ["copper", "empty"]
+    },
+    {
+      "id": "in_b",
+      "from": [0, 1],
+      "to": [3, 1],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": ["empty", "iron"]
+    },
+    {
+      "id": "out_a",
+      "from": [5, 0],
+      "to": [7, 0],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": "empty",
+      "out_edge": true
+    },
+    {
+      "id": "out_b",
+      "from": [5, 1],
+      "to": [7, 1],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": "empty",
+      "out_edge": true
+    }
+  ],
+  "splitters": [
+    {
+      "id": "sp1",
+      "at": [4, 0],
+      "dir": "E",
+      "tier": "yellow",
+      "in_prio": "none",
+      "out_prio": "none"
+    }
+  ],
+  "events": [
+    { "type": "feed", "target": "in_a[0].L1", "item": "copper", "start": 8, "end": 152, "every": 8 },
+    { "type": "feed", "target": "in_b[0].L2", "item": "iron", "start": 8, "end": 152, "every": 8 },
+    { "type": "set_priority", "target": "sp1", "at": 80, "out_prio": "left" }
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "min_v2_lanes": 36,
+    "max_phantom_moves": 0,
+    "max_rewinds": 0,
+    "max_holes": 0,
+    "max_missing_item_ticks": 0,
+    "max_extra_item_ticks": 0,
+    "max_y_pop_mm": 2.0,
+    "min_sim_exact_pct": 100.0,
+    "min_drawn_near_pct": 100.0,
+    "min_drawn_uid_exact_pct": 100.0
+  }
+}

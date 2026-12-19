@@ -246,7 +246,8 @@ def run_handshake_and_world(c):
         far_pos = [round(float(fx) * 256), round(float(fy) * 256)]
     except ValueError:
         n_spilled, far_pos, far_count, pickup_distance = "?", None, "?", "?"
-    msgs = c.pump(1.2, every=hello)
+    # Silent RCON spill_item_stack / create_entity raises no Factorio drop event, so event_gate's 300t safety sweep catches it.
+    msgs = c.pump(5.2, every=hello, until=lambda m: m.get("t") == "gi" and len(m.get("l", [])) >= 18)
     gi = live_lib.of_type(msgs, "gi")
     lying = [gi[-1]["l"][i:i + 3] for i in range(0, len(gi[-1]["l"]), 3)] if gi else []
     plates = [r for r in lying if c.items.get(r[0]) == "iron-plate"]

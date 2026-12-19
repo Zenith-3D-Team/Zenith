@@ -11,8 +11,7 @@ const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const NatureLooks := preload("res://scripts/world/nature_looks.gd")
-const Wire := preload("res://scripts/util/wire.gd")
-const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const CHUNK := 32
 
@@ -25,9 +24,6 @@ const CAT_ORE := 5
 const CAT_POLE := 6
 
 const RESOLUTIONS := [2, 4, 8, 16, 32]
-
-## Fallback priority when downsampling without a LodPalette: maps cat_hint (bits 6..7) to rank.
-const _HINT_PRIO := [2, 4, 3, 1]  # 0=auto/other (incl. cliff), 1=building, 2=tree, 3=ore/rail/belt
 
 const _RAIL_PIPE_TYPES := {
 	"straight-rail": true, "half-diagonal-rail": true, "curved-rail-a": true, "curved-rail-b": true,
@@ -143,20 +139,43 @@ class LodChunk extends RefCounted:
 			glow = 1
 		return Vector3i(cat, prio, glow)
 
-	## `--native-lod-decode=off`: a `lod` message's runs decoded by the GDScript below (as before), even
-	## when the C++ library has WireDecodeNative.lod_cells (the default; same cells and refusals,
-	## tests/lod_decode_native_test.gd). On, MessageDecode.prepare decodes them on the parse thread
-	## (`_lod`); without that (`--decode-thread=off`, the LOD cache) from_msg calls it here.
-	static var native_enabled := Switches.on("--native-lod-decode")
 	static var _native: RefCounted = null
+	static var _mesher_nat: RefCounted = null
+	static var _dh_nat: RefCounted = null
+	static var _bake_proto_mutex := Mutex.new()
+	static var _bake_proto_key: Array = []
+	static var _bake_proto_tables: Array = []
 
-	## The C++ decoder, or null (switched off or the extension not loaded). Stateless: one per thread.
+	## The C++ decoder (WireDecodeNative), or null if the extension is not loaded. Stateless: shared under mutex.
 	static func native_decoder() -> RefCounted:
-		if not native_enabled:
-			return null
-		if _native == null and ClassDB.class_exists("WireDecodeNative"):
-			_native = ClassDB.instantiate("WireDecodeNative")
-		return _native
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		_bake_proto_mutex.lock()
+		if _native == null and ClassDB.class_exists(&"WireDecodeNative"):
+			_native = ClassDB.instantiate(&"WireDecodeNative")
+		var nat: RefCounted = _native
+		_bake_proto_mutex.unlock()
+		return nat
+
+	static func _mesher_native() -> RefCounted:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		_bake_proto_mutex.lock()
+		if _mesher_nat == null and ClassDB.class_exists(&"LodMesherNative"):
+			_mesher_nat = ClassDB.instantiate(&"LodMesherNative")
+		var nat: RefCounted = _mesher_nat
+		_bake_proto_mutex.unlock()
+		return nat
+
+	static func _dh_native() -> RefCounted:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		_bake_proto_mutex.lock()
+		if _dh_nat == null and ClassDB.class_exists(&"DistantHorizonNative"):
+			_dh_nat = ClassDB.instantiate(&"DistantHorizonNative")
+		var nat: RefCounted = _dh_nat
+		_bake_proto_mutex.unlock()
+		return nat
 
 	## `_lod` (MessageDecode.prepare) when it is three lists of `total` cells, else [].
 	static func _predecoded(msg: Dictionary, total: int) -> Array:
@@ -173,7 +192,7 @@ class LodChunk extends RefCounted:
 			return []
 		return pre
 
-	## Decodes a JSON/binary `lod` chunk message (`{"cx","cy","res","rv","tl","el"}`).
+	## Decodes a JSON/binary `lod` chunk message (`{"cx","cy","res","rv","tl","el"}`) via WireDecodeNative.lod_cells.
 	static func from_msg(msg: Dictionary) -> LodChunk:
 		var none_v: Variant = msg.get("none", false)
 		if none_v:
@@ -195,7 +214,7 @@ class LodChunk extends RefCounted:
 		if cells.is_empty():
 			var nat := native_decoder()
 			if nat == null:
-				return from_msg_gd(msg)
+				return null
 			cells = nat.lod_cells(msg.get("tl"), msg.get("el"), total)
 			if cells.is_empty():
 				return null
@@ -209,248 +228,134 @@ class LodChunk extends RefCounted:
 		c.flags = cells[2]
 		return c
 
-	## from_msg as it was: the runs decoded in GDScript (`--native-lod-decode=off`, or no extension).
-	static func from_msg_gd(msg: Dictionary) -> LodChunk:
-		var none_v: Variant = msg.get("none", false)
-		if none_v:
-			return null
-		var res_v: Variant = msg.get("res", 0)
-		if not _is_num(res_v):
-			return null
-		var r := int(res_v)
-		if not _valid_res(r):
-			return null
-		var cx_v: Variant = msg.get("cx", 0)
-		var cy_v: Variant = msg.get("cy", 0)
-		var rv_v: Variant = msg.get("rv", 0)
-		if not (_is_num(cx_v) and _is_num(cy_v) and _is_num(rv_v)):
-			return null
-		var tl_raw: Variant = msg.get("tl")
-		var el_raw: Variant = msg.get("el")
-		var tl_list: Variant = tl_raw if (tl_raw is PackedInt32Array or tl_raw is PackedInt64Array) else Wire.array(tl_raw)
-		var el_list: Variant = el_raw if (el_raw is PackedInt32Array or el_raw is PackedInt64Array) else Wire.array(el_raw)
-		var n := CHUNK / r
-		var total := n * n
-		var dec_tiles := _decode_tile_rle(tl_list, total)
-		if dec_tiles.size() != total:
-			return null
-		var dec_ents := _decode_ent_rle(el_list, total)
-		if dec_ents.is_empty():
-			return null
-		var c := LodChunk.new()
-		c.cx = int(cx_v)
-		c.cy = int(cy_v)
-		c.res = r
-		c.rev = int(rv_v)
-		c.tiles = dec_tiles
-		c.protos = dec_ents[0]
-		c.flags = dec_ents[1]
-		return c
+	static func _pack_proto_entries(ent_dict: Dictionary, max_pid: int) -> Array:
+		var n := max_pid + 1
+		var pcat := PackedByteArray()
+		var pprio := PackedByteArray()
+		var pglow := PackedByteArray()
+		var phint := PackedByteArray()
+		var pbox := PackedFloat32Array()
+		pcat.resize(n)
+		pprio.resize(n)
+		pglow.resize(n)
+		phint.resize(n)
+		pbox.resize(n * 4)
+		for pid_v: Variant in ent_dict.keys():
+			var pid := int(pid_v)
+			if pid <= 0 or pid >= n:
+				continue
+			var proto: Variant = ent_dict[pid_v]
+			if proto == null:
+				continue
+			var pname := str(proto.name)
+			var ptype := str(proto.type)
+			var cls := _classify_entity(pname, ptype)
+			if cls.x == CAT_NONE:
+				continue
+			pcat[pid] = cls.x
+			pprio[pid] = cls.y
+			pglow[pid] = cls.z
+			phint[pid] = _cat_hint_for(cls.x)
+			var a: Vector2 = proto.box_min
+			var b: Vector2 = proto.box_max
+			if b.x <= a.x or b.y <= a.y:
+				var ts := Vector2(maxf(float(proto.tile_size.x), 1.0), maxf(float(proto.tile_size.y), 1.0))
+				a = -ts * 0.5
+				b = ts * 0.5
+			pbox[pid * 4 + 0] = a.x
+			pbox[pid * 4 + 1] = a.y
+			pbox[pid * 4 + 2] = b.x
+			pbox[pid * 4 + 3] = b.y
+		return [pcat, pprio, pglow, phint, pbox]
 
-	static func _decode_tile_rle(tl: Variant, total: int) -> PackedInt32Array:
-		var sz := _list_size(tl)
-		if sz <= 0 or sz % 2 != 0:
-			return PackedInt32Array()
-		var out := PackedInt32Array()
-		out.resize(total)
-		var pos := 0
-		var i := 0
-		while i < sz:
-			var tid_v: Variant = tl[i]
-			var cnt_v: Variant = tl[i + 1]
-			if not (_is_num(tid_v) and _is_num(cnt_v)):
-				return PackedInt32Array()
-			var tid_f := float(tid_v)
-			var cnt_f := float(cnt_v)
-			if tid_f < 0.0 or tid_f > 2147483647.0 or cnt_f <= 0.0 or cnt_f > float(total - pos):
-				return PackedInt32Array()
-			var tid := int(tid_f)
-			var cnt := int(cnt_f)
-			for _k in cnt:
-				out[pos] = tid
-				pos += 1
-			i += 2
-		if pos != total:
-			return PackedInt32Array()
-		return out
-
-	static func _decode_ent_rle(el: Variant, total: int) -> Array:
-		var sz := _list_size(el)
-		if sz <= 0 or sz % 3 != 0:
-			return []
-		var out_p := PackedInt32Array()
-		var out_f := PackedByteArray()
-		out_p.resize(total)
-		out_f.resize(total)
-		var pos := 0
-		var i := 0
-		while i < sz:
-			var pid_v: Variant = el[i]
-			var flg_v: Variant = el[i + 1]
-			var cnt_v: Variant = el[i + 2]
-			if not (_is_num(pid_v) and _is_num(flg_v) and _is_num(cnt_v)):
-				return []
-			var pid_f := float(pid_v)
-			var flg_f := float(flg_v)
-			var cnt_f := float(cnt_v)
-			if pid_f < 0.0 or pid_f > 2147483647.0 or flg_f < 0.0 or flg_f > 255.0 or cnt_f <= 0.0 or cnt_f > float(total - pos):
-				return []
-			var pid := int(pid_f)
-			var flg := int(flg_f)
-			var cnt := int(cnt_f)
-			for _k in cnt:
-				out_p[pos] = pid
-				out_f[pos] = flg
-				pos += 1
-			i += 3
-		if pos != total:
-			return []
-		return [out_p, out_f]
-
-	static func _list_size(list: Variant) -> int:
-		if list is Array:
-			return (list as Array).size()
-		if list is PackedInt32Array:
-			return (list as PackedInt32Array).size()
-		if list is PackedInt64Array:
-			return (list as PackedInt64Array).size()
-		return 0
+	static func _bake_proto_tables_for(protos_db: Object, entities: Variant) -> Array:
+		if protos_db == null:
+			return [PackedByteArray(), PackedByteArray(), PackedByteArray(), PackedByteArray(), PackedFloat32Array()]
+		var ents_v: Variant = protos_db.get("entities")
+		if ents_v is Dictionary:
+			var ver_v: Variant = protos_db.get("version")
+			var key := [protos_db.get_instance_id(), int(ver_v) if _is_num(ver_v) else -1]
+			_bake_proto_mutex.lock()
+			if _bake_proto_key == key and not _bake_proto_tables.is_empty():
+				var cached: Array = _bake_proto_tables
+				_bake_proto_mutex.unlock()
+				return cached
+			_bake_proto_mutex.unlock()
+			var ent_dict: Dictionary = ents_v
+			var max_pid := 0
+			for pid_v: Variant in ent_dict.keys():
+				var pid := int(pid_v)
+				if pid > max_pid:
+					max_pid = pid
+			var tables := _pack_proto_entries(ent_dict, max_pid)
+			_bake_proto_mutex.lock()
+			_bake_proto_key = key
+			_bake_proto_tables = tables
+			_bake_proto_mutex.unlock()
+			return tables
+		var mock_dict := {}
+		var max_pid_m := 0
+		if protos_db.has_method("entity") and entities is Dictionary:
+			for rec_v: Variant in (entities as Dictionary).values():
+				if rec_v == null:
+					continue
+				var pid_v: Variant = (rec_v as Object).get("proto_id")
+				if not _is_num(pid_v):
+					continue
+				var pid := int(pid_v)
+				if pid > 0 and not mock_dict.has(pid):
+					var p: Variant = protos_db.call("entity", pid)
+					if p != null:
+						mock_dict[pid] = p
+						if pid > max_pid_m:
+							max_pid_m = pid
+		return _pack_proto_entries(mock_dict, max_pid_m)
 
 	## Downsamples a loaded 32x32 world chunk into a LodChunk at `target_res`.
 	static func bake_from_world_chunk(cx: int, cy: int, rev: int, tile_ids: PackedInt32Array,
 			entities: Dictionary, protos_db: Object, target_res := 2) -> LodChunk:
 		if not _valid_res(target_res) or tile_ids.size() != CHUNK * CHUNK:
 			return null
-		var n := CHUNK / target_res
-		var total := n * n
+		var nat := _dh_native()
+		if nat == null:
+			return null
+		var tbl := _bake_proto_tables_for(protos_db, entities)
+		var arr: Array = nat.call("bake_chunk_dict", cx, cy, target_res, tile_ids, entities,
+			tbl[0], tbl[1], tbl[2], tbl[3], tbl[4])
+		if arr.size() != 3:
+			return null
 		var chunk := LodChunk.new()
 		chunk.cx = cx
 		chunk.cy = cy
 		chunk.res = target_res
 		chunk.rev = rev
-		chunk.tiles.resize(total)
-		chunk.protos.resize(total)
-		chunk.flags.resize(total)
+		chunk.tiles = arr[0]
+		chunk.protos = arr[1]
+		chunk.flags = arr[2]
+		return chunk
 
-		for gy in n:
-			var y0 := gy * target_res
-			for gx in n:
-				var x0 := gx * target_res
-				var counts := {}
-				var best_tid := 0
-				var best_cnt := -1
-				for dy in target_res:
-					var row := (y0 + dy) * CHUNK + x0
-					for dx in target_res:
-						var tid := tile_ids[row + dx]
-						var cnt := int(counts.get(tid, 0)) + 1
-						counts[tid] = cnt
-						if cnt > best_cnt or (cnt == best_cnt and _tile_beats(tid, best_tid)):
-							best_cnt = cnt
-							best_tid = tid
-				chunk.tiles[gy * n + gx] = best_tid
-
-		if entities.is_empty():
-			return chunk
-
-		var cell_area := float(target_res * target_res)
-		var cov_sum := PackedFloat32Array()
-		cov_sum.resize(total)
-		var max_glow := PackedByteArray()
-		max_glow.resize(total)
-		var best_prio := PackedByteArray()
-		best_prio.resize(total)
-		var best_area := PackedFloat32Array()
-		best_area.resize(total)
-		var best_hint := PackedByteArray()
-		best_hint.resize(total)
-		var proto_areas: Array = []
-		proto_areas.resize(total)
-
-		var origin := Vector2(float(cx * CHUNK), float(cy * CHUNK))
-		for rec_v: Variant in entities.values():
-			if rec_v == null:
-				continue
-			var rec: Object = rec_v
-			var extra_v: Variant = rec.get("extra")
-			var extra: Dictionary = extra_v if extra_v is Dictionary else {}
-			if extra.has("gh") or extra.has("tg") or extra.has("hid"):
-				continue
-			var pid_v: Variant = rec.get("proto_id")
-			if not _is_num(pid_v):
-				continue
-			var pid := int(pid_v)
-			if pid <= 0:
-				continue
-			var proto: Variant = protos_db.entity(pid) if protos_db != null and protos_db.has_method("entity") else null
-			if proto == null:
-				continue
-			var pname := str(proto.name)
-			var ptype := str(proto.type)
-			var cls := _classify_entity(pname, ptype)
-			var cat := cls.x
-			if cat == CAT_NONE:
-				continue
-			var prio := cls.y
-			var glow := cls.z
-			var hint := _cat_hint_for(cat)
-
-			var pos_v: Variant = rec.get("pos")
-			var pos: Vector2 = pos_v if pos_v is Vector2 else Vector2.ZERO
-			var dir_v: Variant = rec.get("dir")
-			var dir := int(dir_v) if _is_num(dir_v) else 0
-			var rect := _entity_rect(proto, pos, dir)
-			var local := Rect2(rect.position - origin, rect.size)
-			if local.end.x <= 1e-4 or local.position.x >= float(CHUNK) - 1e-4 \
-					or local.end.y <= 1e-4 or local.position.y >= float(CHUNK) - 1e-4:
-				continue
-			var gx0 := clampi(floori((local.position.x + 1e-4) / float(target_res)), 0, n - 1)
-			var gx1 := clampi(floori((local.end.x - 1e-4) / float(target_res)), 0, n - 1)
-			var gy0 := clampi(floori((local.position.y + 1e-4) / float(target_res)), 0, n - 1)
-			var gy1 := clampi(floori((local.end.y - 1e-4) / float(target_res)), 0, n - 1)
-			for gy in range(gy0, gy1 + 1):
-				var cy0 := float(gy * target_res)
-				var cy1 := cy0 + float(target_res)
-				var oy := maxf(0.0, minf(local.end.y, cy1) - maxf(local.position.y, cy0))
-				if oy <= 0.0:
-					continue
-				for gx in range(gx0, gx1 + 1):
-					var cx0 := float(gx * target_res)
-					var cx1 := cx0 + float(target_res)
-					var ox := maxf(0.0, minf(local.end.x, cx1) - maxf(local.position.x, cx0))
-					var overlap := ox * oy
-					if overlap <= 0.0:
-						continue
-					var idx := gy * n + gx
-					cov_sum[idx] += overlap
-					if glow > max_glow[idx]:
-						max_glow[idx] = glow
-					if proto_areas[idx] == null:
-						proto_areas[idx] = {}
-					var map: Dictionary = proto_areas[idx]
-					var acc_area: float = float(map.get(pid, 0.0)) + overlap
-					map[pid] = acc_area
-					var cur_pid := chunk.protos[idx]
-					var cur_prio := best_prio[idx]
-					var cur_area := best_area[idx]
-					var wins := prio > cur_prio
-					if not wins and prio == cur_prio:
-						if pid == cur_pid:
-							best_area[idx] = acc_area
-						elif acc_area > cur_area + 1e-4 or (absf(acc_area - cur_area) <= 1e-4 and (cur_pid == 0 or pid < cur_pid)):
-							wins = true
-					if wins:
-						chunk.protos[idx] = pid
-						best_prio[idx] = prio
-						best_area[idx] = acc_area
-						best_hint[idx] = hint
-
-		for idx in total:
-			if chunk.protos[idx] == 0:
-				continue
-			var frac := clampf(cov_sum[idx] / cell_area, 0.0, 1.0)
-			var density := clampi(roundi(frac * 15.0), 1, 15)
-			chunk.flags[idx] = (density & 0x0F) | ((max_glow[idx] & 0x03) << 4) | ((best_hint[idx] & 0x03) << 6)
+	## Downsamples a loaded 32x32 world chunk from pre-packed entity arrays (`DistantHorizon._dispatch_bake_job`).
+	static func bake_from_world_chunk_packed(cx: int, cy: int, rev: int, tile_ids: PackedInt32Array,
+			ent_pids: PackedInt32Array, ent_pos: PackedVector2Array, ent_dirs: PackedInt32Array,
+			protos_db: Object, target_res := 2) -> LodChunk:
+		if not _valid_res(target_res) or tile_ids.size() != CHUNK * CHUNK:
+			return null
+		var nat := _dh_native()
+		if nat == null:
+			return null
+		var tbl := _bake_proto_tables_for(protos_db, null)
+		var arr: Array = nat.call("bake_chunk_packed", cx, cy, target_res, tile_ids,
+			ent_pids, ent_pos, ent_dirs, tbl[0], tbl[1], tbl[2], tbl[3], tbl[4])
+		if arr.size() != 3:
+			return null
+		var chunk := LodChunk.new()
+		chunk.cx = cx
+		chunk.cy = cy
+		chunk.res = target_res
+		chunk.rev = rev
+		chunk.tiles = arr[0]
+		chunk.protos = arr[1]
+		chunk.flags = arr[2]
 		return chunk
 
 	static func _tile_beats(a: int, b: int) -> bool:
@@ -481,7 +386,7 @@ class LodChunk extends RefCounted:
 				qb = Vector2(b.y, -a.x)
 		return Rect2(pos + qa, qb - qa)
 
-	## Downsamples this chunk to a coarser `target_res` (returns `self` if equal, `null` if invalid/finer).
+	## Downsamples this chunk to a coarser `target_res` via LodMesherNative.downsample (returns `self` if equal, `null` if invalid/finer).
 	func downsample_to(target_res: int, palette: LodPalette = null) -> LodChunk:
 		if not _valid_res(target_res) or not _valid_res(res):
 			return null
@@ -493,85 +398,22 @@ class LodChunk extends RefCounted:
 		var expected := src_n * src_n
 		if tiles.size() != expected or protos.size() != expected or flags.size() != expected:
 			return null
-		var k := target_res / res
-		var dst_n := CHUNK / target_res
-		var total := dst_n * dst_n
+		var nat := _mesher_native()
+		if nat == null:
+			return null
+		var ep: PackedByteArray = palette.ent_prio if palette != null else PackedByteArray()
+		var ec: PackedByteArray = palette.ent_cat if palette != null else PackedByteArray()
+		var arr: Array = nat.call("downsample", tiles, protos, flags, res, target_res, ep, ec)
+		if arr.size() != 3:
+			return null
 		var out := LodChunk.new()
 		out.cx = cx
 		out.cy = cy
 		out.res = target_res
 		out.rev = rev
-		out.tiles.resize(total)
-		out.protos.resize(total)
-		out.flags.resize(total)
-		var sub_count := float(k * k)
-
-		for gy in dst_n:
-			var sy0 := gy * k
-			for gx in dst_n:
-				var sx0 := gx * k
-				var tile_counts := {}
-				var best_tid := 0
-				var best_tcnt := -1
-				var proto_scores := {}  # pid -> [prio, sum_density, count, hint]
-				var best_pid := 0
-				var best_prio := -1
-				var best_sum_d := -1
-				var best_pcnt := -1
-				var best_hint := 0
-				var max_glow := 0
-				var sum_density := 0
-
-				for dy in k:
-					var row := (sy0 + dy) * src_n + sx0
-					for dx in k:
-						var sidx := row + dx
-						var tid := tiles[sidx]
-						var tcnt := int(tile_counts.get(tid, 0)) + 1
-						tile_counts[tid] = tcnt
-						if tcnt > best_tcnt or (tcnt == best_tcnt and _tile_beats(tid, best_tid)):
-							best_tcnt = tcnt
-							best_tid = tid
-
-						var pid := protos[sidx]
-						if pid <= 0:
-							continue
-						var f := int(flags[sidx])
-						var dens := maxi(f & 0x0F, 1)
-						var glow := (f >> 4) & 0x03
-						var hint := (f >> 6) & 0x03
-						sum_density += dens
-						if glow > max_glow:
-							max_glow = glow
-						var prio := int(_HINT_PRIO[hint])
-						if palette != null and pid < palette.ent_prio.size():
-							prio = int(palette.ent_prio[pid])
-							hint = _cat_hint_for(int(palette.ent_cat[pid]))
-						var entry: Array = proto_scores.get(pid, [prio, 0, 0, hint])
-						entry[1] = int(entry[1]) + dens
-						entry[2] = int(entry[2]) + 1
-						proto_scores[pid] = entry
-						var p_sum := int(entry[1])
-						var p_cnt := int(entry[2])
-						var wins := prio > best_prio
-						if not wins and prio == best_prio:
-							if p_sum > best_sum_d:
-								wins = true
-							elif p_sum == best_sum_d and (p_cnt > best_pcnt or (p_cnt == best_pcnt and (best_pid == 0 or pid < best_pid))):
-								wins = true
-						if wins:
-							best_pid = pid
-							best_prio = prio
-							best_sum_d = p_sum
-							best_pcnt = p_cnt
-							best_hint = int(entry[3])
-
-				var didx := gy * dst_n + gx
-				out.tiles[didx] = best_tid
-				if best_pid > 0:
-					out.protos[didx] = best_pid
-					var avg_dens := clampi(roundi(float(sum_density) / sub_count), 1, 15)
-					out.flags[didx] = (avg_dens & 0x0F) | ((max_glow & 0x03) << 4) | ((best_hint & 0x03) << 6)
+		out.tiles = arr[0]
+		out.protos = arr[1]
+		out.flags = arr[2]
 		return out
 
 	func encode_tile_rle() -> PackedInt32Array:

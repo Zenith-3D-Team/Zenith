@@ -187,7 +187,10 @@ func _predictions(hud: Hud) -> void:
 	m.counts = had_counts
 	m.has_slots = had_slots
 	input.free()
-	pred.queue_free()
+	if pred.get_parent() != null:
+		pred.get_parent().remove_child(pred)
+	pred.free()
+	_free_world(world)
 
 
 ## L2 (the owner's playtest, 7:52: a belt drag with 6 in hand showed about 17, the game refused 11):
@@ -545,7 +548,10 @@ func _underground_clear(hud: Hud) -> void:
 	m.has_slots = had_slots
 	m.eprops = had_eprops
 	input.free()
-	pred.queue_free()
+	if pred.get_parent() != null:
+		pred.get_parent().remove_child(pred)
+	pred.free()
+	_free_world(world)
 
 
 func _build_spend(hud: Hud) -> void:
@@ -643,8 +649,11 @@ func _build_spend(hud: Hud) -> void:
 	# Over the same chest already standing there the game turns it: nothing spent.
 	reset.call(3)
 	world._add([unit[0] + 60, 1, 25 * 256 + 128, 4 * 256 + 128, 0])
+	var prev_dir: int = input.build_dir
+	input.build_dir = 4
 	input.drag.begin("wooden-chest", chest, Vector2(25.5, 4.5), false)
 	input.drag.end()
+	input.build_dir = prev_dir
 	check(input.drag.sent.size() == 1 and pred.unpaid("wooden-chest") == 0, "L2: building over the same building (the game turns it) spends nothing")
 	# The count at the cursor counts down with what was sent (factorio_ui.gd cursor_count).
 	reset.call(6)
@@ -706,7 +715,10 @@ func _build_spend(hud: Hud) -> void:
 	m.counts = had_counts
 	m.has_slots = had_slots
 	input.free()
-	pred.queue_free()
+	if pred.get_parent() != null:
+		pred.get_parent().remove_child(pred)
+	pred.free()
+	_free_world(world)
 
 
 ## K21: a building Factorio can't turn (a furnace, a chest), turned with R in the build cursor,
@@ -921,7 +933,10 @@ func _turned_previews(hud: Hud) -> void:
 	m.counts = had_counts
 	m.has_slots = had_slots
 	input.free()
-	pred.queue_free()
+	if pred.get_parent() != null:
+		pred.get_parent().remove_child(pred)
+	pred.free()
+	_free_world(world)
 
 
 ## Factorio's marks in the world: the build cursor's model ghost (its model, end and way, red where
@@ -1002,17 +1017,19 @@ func _world_marks(hud: Hud) -> void:
 		"a crusher facing south looks like facing north, west like east: a model per picture, unturned")
 	check(ModelLibrary.turn_dir("assembling-machine", 12, {}, "foundry") == 0, "a foundry looks the same every way round")
 	# The burner drill's stand never turns in Factorio: a model per direction, drawn unturned, with
-	# its auger, gears and rod moving while it works.
+	# its auger, gears and rod moving while it works: since the Placeholders parity models, one baked
+	# animation (the model's own clip, anim.gd MOTION_BAKED_*) moves them all.
 	var drill_kinds := {}
 	for part: ModelLibrary.AnimPart in ModelLibrary.parts_for_entity("burner-mining-drill", "mining-drill", {}, 4):
-		drill_kinds[part.kind] = true
+		if part.kind != "baked" or not part.bake.is_empty():
+			drill_kinds[part.kind] = true
 	check(ModelLibrary.model_name("burner-mining-drill", "mining-drill", {}, 4) == "burner-mining-drill-east"
 		and ModelLibrary.model_name("burner-mining-drill", "mining-drill", {}, 12) == "burner-mining-drill-west"
 		and ModelLibrary.model_name("burner-mining-drill", "mining-drill", {}, 0) == "burner-mining-drill"
 		and ModelLibrary.turn_dir("mining-drill", 8, {}, "burner-mining-drill") == 0
 		and ModelLibrary.mesh_for_entity("burner-mining-drill", "mining-drill", {}, 8) != ModelLibrary.mesh_for("burner-mining-drill")
-		and drill_kinds.has("spin_drill") and drill_kinds.has("gear_bmd_ns") and drill_kinds.has("gear_bmd_r_ew")
-		and drill_kinds.has("slide_bmd_rod"),
+		and (drill_kinds.has("baked") or (drill_kinds.has("spin_drill") and drill_kinds.has("gear_bmd_ns")
+			and drill_kinds.has("gear_bmd_r_ew") and drill_kinds.has("slide_bmd_rod"))),
 		"the burner drill: a model per direction, unturned, its auger, gears and rod moving: %s" % [drill_kinds.keys()])
 	# Steam power: Factorio renders each direction on its own, so Zenith's own models are one per
 	# direction, unturned; the steam engine has one per axis, its east-west flywheel turning about
@@ -1022,9 +1039,9 @@ func _world_marks(hud: Hud) -> void:
 	var engine_kinds := {}
 	for part: ModelLibrary.AnimPart in ModelLibrary.parts_for_entity("steam-engine", "generator", {}, 12):
 		engine_kinds[part.kind] = part.axis
-	var pump_slides := []
+	var pump_kinds := {}
 	for part: ModelLibrary.AnimPart in ModelLibrary.parts_for_entity("offshore-pump", "offshore-pump", {}, 4):
-		pump_slides.append(part.slide)
+		pump_kinds[part.kind] = true
 	check(ModelLibrary.model_name("boiler", "boiler", {}, 8) == "boiler-south"
 		and ModelLibrary.model_name("steam-engine", "generator", {}, 8) == "steam-engine"
 		and ModelLibrary.model_name("steam-engine", "generator", {}, 12) == "steam-engine-east"
@@ -1032,9 +1049,9 @@ func _world_marks(hud: Hud) -> void:
 		and ModelLibrary.turn_dir("offshore-pump", 4, {}, "offshore-pump") == 0
 		and ModelLibrary.mesh_for_entity("boiler", "boiler", {}, 4) != ModelLibrary.mesh_for("boiler")
 		and ModelLibrary.mesh_for_entity("burner-generator", "burner-generator", {}, 4) == ModelLibrary.mesh_for("steam-engine-east")
-		and engine_kinds.get("spin_flywheel_ns", Vector3.ZERO) == Vector3.BACK
-		and pump_slides.size() == 2 and pump_slides[0] == Vector3(0.16, 0.0, 0.0),
-		"steam power: a model per direction, unturned, flywheel and pistons moving their way: %s %s" % [engine_kinds, pump_slides])
+		and engine_kinds.has("baked")
+		and pump_kinds.has("baked"),
+		"steam power: a model per direction, unturned, baked working clips in Placeholders: %s %s" % [engine_kinds, pump_kinds])
 	_restore_models(steam_models)
 	# FUE5's pack (above Placeholders) has one pipe-to-ground, turned to each direction (single_model):
 	# its above-ground end reaches the tile edge the entity faces, as Factorio's pipe connection does.
@@ -1115,7 +1132,7 @@ func _world_marks(hud: Hud) -> void:
 		"cargo bays: a ghost is framed to its 4x4, joined to the hub and other ghosts, built bays unmoved: %s %s" % [lone_ghost, by_hub])
 	cw._remove(6)
 	check(ghost_cells.call(-6.0, -2.0)[0] == ["cargo-bay-corner-nw"], "cargo bays: a ghost taken away opens its neighbour ghost's side")
-	cw.free()
+	_free_world(cw)
 	# Records leaving with their chunk (unloaded, or resent without them) leave the tables kept
 	# beside `entities`, so nothing seen once stays there for good. A bay's area stays while its
 	# chunk is away (the bay next door keeps its frame) and goes when the chunk comes back without it.
@@ -1187,15 +1204,15 @@ func _world_marks(hud: Hud) -> void:
 	for dir in [0, 4, 8, 12]:
 		var jack := {}
 		for part: ModelLibrary.AnimPart in ModelLibrary.parts_for_entity("pumpjack", "mining-drill", {}, dir):
-			jack[part.kind] = part.upright
+			jack[part.kind] = true
 		var plant := ModelLibrary.mesh_for_entity("chemical-plant", "assembling-machine", {}, dir)
-		facing_ok = facing_ok and jack.get("rock_beam", false) and jack.get("spin_crank", false) and jack.has("still") \
+		facing_ok = facing_ok and jack.has("baked") \
 			and ModelLibrary.glows(plant) and ModelLibrary.turn_dir("mining-drill", dir, {}, "pumpjack") == 0 \
 			and ModelLibrary.turn_dir("assembling-machine", dir, {}, "chemical-plant") == 0
 	check(facing_ok and ModelLibrary.model_name("pumpjack", "mining-drill", {}, 8) == "pumpjack-south"
 		and ModelLibrary.model_name("chemical-plant", "assembling-machine", {}, 4) == "chemical-plant-east"
 		and ModelLibrary.mesh_for_entity("chemical-plant", "assembling-machine", {}, 12) != ModelLibrary.mesh_for("chemical-plant"),
-		"the pumpjack and chemical plant: a model per direction, unturned, beam, crank and light moving in each")
+		"the pumpjack and chemical plant: a model per direction, unturned, baked animation and glow in each")
 	_restore_models(facing_models)
 	world._add([51, 6, 20 * 256, 20 * 256 + 128, 0])
 	check(input._blocked(belt, Vector2(20.5, 20.5), Vector2i.ONE), "something in the way blocks the build (the ghost turns red)")
@@ -1237,6 +1254,47 @@ func _world_marks(hud: Hud) -> void:
 		and links.hovered_lines(Vector2(10, 10), 25.0, 501, null) == [[Vector2(10, 10), Vector2(55, 10)]]
 		and links.hovered_lines(Vector2(10, 10), 25.0, 501, []).is_empty(),
 		"roboport links: the held one's to its neighbours and theirs to each other, a hovered one's from the game (H14): %s" % [held_links])
+	# Hovering a placed roboport shows only its coverage radius (and selection brackets), not connection lines,
+	# in both full-network and --roboport-coverage=own modes.
+	var prev_hover_info: Dictionary = m.hover_info
+	var prev_cov_own: bool = RoboportLinksScript.coverage_own
+	var hover_input := PlayerInput.new()
+	hover_input.world = world
+	hover_input.hud = hud
+	add_child(hover_input)
+	hover_input.set_process(false)
+	hover_input.set_process_unhandled_input(false)
+	hover_input.roboport_links._ports[Vector2i(0, 0)] = [[Vector2(10, 10), 4, 501]]
+	hover_input.roboport_links._ports[Vector2i(1, 0)] = [[Vector2(55, 10), 4, 502]]
+	hover_input.roboport_links.version += 1
+	var hover_rp := WorldMirror.Rec.new()
+	hover_rp.unit = 501
+	hover_rp.proto_id = 4
+	hover_rp.pos = Vector2(10, 10)
+	hover_input.hovered = hover_rp
+	m.hover_info = {"u": 501, "rn": [Vector2(55, 10)]}
+	RoboportLinksScript.coverage_own = false
+	hover_input._hl_cache_valid = false
+	hover_input._update_highlights()
+	var full_top_verts: int = (hover_input._overlay._mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() if hover_input._overlay._mesh.get_surface_count() > 0 else 0
+	var full_has_areas: bool = hover_input._overlay._areas.visible
+	RoboportLinksScript.coverage_own = true
+	hover_input._hl_cache_valid = false
+	hover_input._update_highlights()
+	var own_top_verts: int = (hover_input._overlay._mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() if hover_input._overlay._mesh.get_surface_count() > 0 else 0
+	var own_has_areas: bool = hover_input._overlay._areas.visible
+	var brackets_only := CursorOverlay.new()
+	brackets_only.show_marks([CursorOverlay.brackets(Vector2(10, 10), Vector2(2, 2))])
+	var expected_bracket_verts: int = (brackets_only._mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	brackets_only.free()
+	check(full_has_areas and own_has_areas and full_top_verts == expected_bracket_verts and own_top_verts == expected_bracket_verts,
+		"hovering a roboport shows radius areas without link lines (full verts=%d, own verts=%d, brackets=%d)"
+		% [full_top_verts, own_top_verts, expected_bracket_verts])
+	RoboportLinksScript.coverage_own = prev_cov_own
+	m.hover_info = prev_hover_info
+	hover_input.roboport_links.clear()
+	hover_input.roboport_links.world = null
+	hover_input.free()
 	const GroundHeightWM := preload("res://scripts/world/ground_height.gd")
 	const MarkShaderWM := preload("res://shaders/ground_mark.gdshader")
 	const OverlayShaderWM := preload("res://shaders/ground_overlay.gdshader")
@@ -1274,6 +1332,7 @@ func _world_marks(hud: Hud) -> void:
 	var hill_img := Image.create(32, 32, false, Image.FORMAT_RF)
 	hill_img.fill(Color(2.0, 0.0, 0.0))
 	GroundHeightWM.set_field(hill_img, Vector2(-64, -64), 2.0)
+	GroundHeightWM.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	var robo_area := [CursorOverlay.area(Rect2(-45, -45, 110, 110), CursorOverlay.LOGISTIC_FILL, CursorOverlay.LOGISTIC_EDGE)]
 	overlay.show_marks(robo_area)
 	var hill_verts: PackedVector3Array = overlay._areas.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
@@ -1313,7 +1372,7 @@ func _world_marks(hud: Hud) -> void:
 	aw.handle({"t": "add", "e": [126, 8, 40 * 256, 5 * 256, 0, {"ai": ["recipe", "copper-cable"]}]})
 	aw.handle({"t": "chunk", "cx": 1, "cy": 0, "tiles": [], "parts": 1})
 	check((aw.chunks[Vector2i(1, 0)] as ChunkView).alt.is_empty(), "a chunk sent again starts with no icons until its records come")
-	aw.queue_free()
+	_free_world(aw)
 
 	# --- Alt-mode arrows (issue #9 part 2): Factorio's inserter, pump and machine arrows ---------------
 	var ins_x := {"ip": [0, -1], "id": [0, 1.2]}
@@ -1382,7 +1441,7 @@ func _world_marks(hud: Hud) -> void:
 			m.eprops.erase(k)
 	layer.queue_free()
 	acam.queue_free()
-	arw.queue_free()
+	_free_world(arw)
 
 	# --- clicking a train anywhere on it -------------------------------------------------------------
 	var movers := MoverLayer.new()
@@ -1629,6 +1688,72 @@ func _blueprint_preview(hud: Hud) -> void:
 	world.entities_changed.emit(Vector2i.ZERO)
 	settled = await settle.call()
 	check(settled and not bp.is_bad(3) and bp.is_bad(0), "K11: the lamp mined: the inserter no longer red")
+
+	# K11 inserter arms: resting_pieces() caches per ModelPacks.version + ModelLibrary.generation,
+	# batching N inserters into 1 MultiMesh per piece (instance_count == N), and 2D BlueprintPicture arm draw.
+	var InserterArmsScript := preload("res://scripts/world/inserter_arms.gd")
+	var BlueprintPictureScript := preload("res://scripts/ui/factorio/blueprint_picture.gd")
+	var SpriteProjectionScript := preload("res://scripts/world/sprite_projection.gd")
+	var bp_arms_was: bool = InserterArmsScript.bp_inserter_arms
+	InserterArmsScript.bp_inserter_arms = true
+	var rest1: Variant = InserterArmsScript.resting_pieces("inserter")
+	var rest2: Variant = InserterArmsScript.resting_pieces("inserter")
+	check(rest1 is Array and not (rest1 as Array).is_empty() and rest2 is Array and (rest1 as Array)[0][0] == (rest2 as Array)[0][0],
+		"K11: InserterArms.resting_pieces('inserter') returns non-empty cached arm pieces (%d pieces)" % (rest1 as Array).size())
+	var batch_n := 4
+	var ins_ents: Array = []
+	for k in batch_n:
+		ins_ents.append({"entity_number": k + 1, "name": "inserter", "position": {"x": k * 2 + 0.5, "y": 0.5}, "direction": 4})
+	pl.held_record = {"blueprint": {"item": "blueprint", "entities": ins_ents}}
+	settled = await settle.call()
+	items = bp.shown_items()
+	var arm_piece_counts: Array = []
+	if settled and items.size() == batch_n and items[0].size() > 5:
+		for pair: Array in (items[0][5] as Array):
+			var arm_mm: MultiMesh = bp.multimesh_of(pair[0])
+			arm_piece_counts.append(arm_mm.instance_count if arm_mm != null else -1)
+	check(settled and items.size() == batch_n and not arm_piece_counts.is_empty()
+		and arm_piece_counts.all(func(cnt: int) -> bool: return cnt == batch_n),
+		"K11: %d blueprint inserters share 1 MultiMesh per arm piece (instance_count == %d): %s" % [batch_n, batch_n, arm_piece_counts])
+	# 2D BlueprintPicture arm overlay draw check.
+	var pic := BlueprintPictureScript.new()
+	pic.protos = world.protos
+	pic.record = {"blueprint": {"item": "blueprint", "entities": [{"entity_number": 1, "name": "inserter", "position": {"x": 0.5, "y": 0.5}, "direction": 4}]}}
+	add_child(pic)
+	var had_hands: Variant = BlueprintPictureScript._inserter_hands.get("inserter")
+	var had_flat: Variant = SpriteProjectionScript._flat_cache.get("inserter")
+	var had_hands_key: bool = BlueprintPictureScript._inserter_hands.has("inserter")
+	var had_flat_key: bool = SpriteProjectionScript._flat_cache.has("inserter")
+	if ItemIcons.factorio_data_dir() == "":
+		var dummy_img := Image.create(32, 64, false, Image.FORMAT_RGBA8)
+		var dummy_tex := ImageTexture.create_from_image(dummy_img)
+		BlueprintPictureScript._inserter_hands["inserter"] = {"base": dummy_tex, "open": dummy_tex}
+		var sheet := SpriteProjectionScript.SpriteSheet.new()
+		sheet.texture = dummy_tex
+		sheet.cells = 1
+		sheet.atlas_size = Vector2(32, 64)
+		sheet.anchors = PackedVector2Array([Vector2(16, 32)])
+		SpriteProjectionScript._flat_cache["inserter"] = sheet
+	var arm_segs_on := [0]
+	var sprite_ok := [false]
+	var on_pic_draw := func() -> void:
+		arm_segs_on[0] = BlueprintPictureScript._draw_inserter_arm(pic, "inserter", 4, Vector2(64, 64), 24.0, Color.WHITE)
+		sprite_ok[0] = BlueprintPictureScript.draw_sprite(pic, "inserter", 4, Vector2(64, 64), 24.0, Color.WHITE)
+	pic.draw.connect(on_pic_draw)
+	pic.queue_redraw()
+	await get_tree().process_frame
+	check(sprite_ok[0] and arm_segs_on[0] == 2,
+		"K11: 2D BlueprintPicture draws inserter platform + 2 resting arm sprites (base + open): %d segments" % arm_segs_on[0])
+	if not had_hands_key:
+		BlueprintPictureScript._inserter_hands.erase("inserter")
+	else:
+		BlueprintPictureScript._inserter_hands["inserter"] = had_hands
+	if not had_flat_key:
+		SpriteProjectionScript._flat_cache.erase("inserter")
+	else:
+		SpriteProjectionScript._flat_cache["inserter"] = had_flat
+	pic.queue_free()
+	InserterArmsScript.bp_inserter_arms = bp_arms_was
 
 	# A big blueprint: 4,000 entities laid out a slice a frame; then a tile's move only checks them.
 	var ents: Array = []
@@ -2098,6 +2223,7 @@ func _wall_drag(hud: Hud) -> void:
 	check(capped_count == 1 + DragBuildScript.MAX_STEPS_PER_FRAME and final_path.size() == 11 and final_path[-1] == Vector2i(50, 5),
 		"#1: MAX_STEPS_PER_FRAME caps steps per frame (%d) and end() flushes queued path (%d): %s" % [capped_count, final_path.size(), final_path])
 	input.free()
+	_free_world(world)
 	sent()
 
 
@@ -2287,6 +2413,9 @@ func _build_tools(hud: Hud) -> void:
 	input.joypads_for_test = was_pads
 	Settings.set_value("interface", "vehicle_driving_mode", was_dm, false)
 	hud.ui.end_remote_view()
+	if hud.ui._remote_anchor != null and is_instance_valid(hud.ui._remote_anchor):
+		hud.ui._remote_anchor.queue_free()
+		hud.ui._remote_anchor = null
 	hud.ui.player = old_ui_player
 	input.rig = old_rd_rig
 	rd_player.queue_free()
@@ -2544,7 +2673,7 @@ func _build_tools(hud: Hud) -> void:
 	var iotext := "|".join(PackedStringArray(_texts(einfo._lines)))
 	check(iotext.contains("Ingredients:") and iotext.contains("Products:") and iotext.contains("2.5/s") and iotext.contains("1.25/s")
 		and iotext.contains("60/s") and iotext.find("Ingredients:") < iotext.find("Products:")
-		and iotext.find("Products:") < iotext.find("Health"),
+		and iotext.find("Products:") < (iotext.find("Health") if EntityInfoScript.full_tooltip else iotext.find("Beacons:")),
 		"J15: hovering a machine shows its ingredients and products a second: %s" % iotext)
 	check(EntityInfoScript.rate_text(2000) == "2/s" and EntityInfoScript.rate_text(750) == "0.75/s" and EntityInfoScript.rate_text(1500) == "1.5/s"
 		and EntityInfoScript.rate_text(4) == "<0.01/s" and EntityInfoScript.rate_text(16667) == "16.67/s",
@@ -3562,6 +3691,7 @@ func _build_tools(hud: Hud) -> void:
 	var h_img := Image.create(4, 4, false, Image.FORMAT_RF)
 	h_img.fill(Color(4.0, 0.0, 0.0, 1.0))
 	GroundHeightScript.set_field(h_img, Vector2(0.0, 0.0), 8.0)
+	GroundHeightScript.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	var hit_hill: Array = pm3.pick_ray(Vector3(10.5, 4.5, 16.0), Vector3(0.0, 0.0, -1.0), PlayerInput.HOVER_MOVERS)
 	var hit_flat: Array = pm3.pick_ray(Vector3(10.5, 0.5, 16.0), Vector3(0.0, 0.0, -1.0), PlayerInput.HOVER_MOVERS)
 	GroundHeightScript.clear()
@@ -3847,16 +3977,20 @@ func _build_tools(hud: Hud) -> void:
 	var no_fast_belt: bool = not input.should_click_open_held(p_fbelt, r_belt)
 	var no_fast_chest: bool = not input.should_click_open_held(p_ichest, r_chest)
 	var no_ghost: bool = not input.should_click_open_held(p_wchest, r_ghost)
-	var open_same_dir_belt: bool = input.should_click_open_held(p_belt, r_belt)
+	var no_same_dir_belt: bool = not input.should_click_open_held(p_belt, r_belt)
+	var was_coh_same: bool = PlayerInput.click_open_held_same
+	PlayerInput.click_open_held_same = true
+	var open_same_dir_belt_old: bool = input.should_click_open_held(p_belt, r_belt)
+	PlayerInput.click_open_held_same = was_coh_same
 	input.build_dir = 4
 	var no_rot_belt: bool = not input.should_click_open_held(p_belt, r_belt)
 	input.build_dir = 0
 	input.cursor_quality = "rare"
 	var no_qual_upgrade: bool = not input.should_click_open_held(p_wchest, r_chest)
 	input.cursor_quality = "normal"
-	check(open_other and no_fast_belt and no_fast_chest and no_ghost and open_same_dir_belt and no_rot_belt and no_qual_upgrade,
-		"Item #6: should_click_open_held opens real openable (%s,%s) and yields to fast-replace (%s,%s), ghost (%s), dir-rotate (%s), quality upgrade (%s)" % [
-			open_other, open_same_dir_belt, no_fast_belt, no_fast_chest, no_ghost, no_rot_belt, no_qual_upgrade])
+	check(open_other and no_fast_belt and no_fast_chest and no_ghost and no_same_dir_belt and open_same_dir_belt_old and no_rot_belt and no_qual_upgrade,
+		"Item #6/Q12: should_click_open_held opens other (%s), yields to same (%s; old=%s), fast-replace (%s,%s), ghost (%s), dir-rotate (%s), quality upgrade (%s)" % [
+			open_other, no_same_dir_belt, open_same_dir_belt_old, no_fast_belt, no_fast_chest, no_ghost, no_rot_belt, no_qual_upgrade])
 	# Verify _try_click_open_held honors Shift/Ctrl and --click-open-held=off.
 	var was_coh: bool = PlayerInput.click_open_held
 	PlayerInput.click_open_held = true

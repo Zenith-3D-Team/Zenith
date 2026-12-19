@@ -39,6 +39,61 @@ func _initialize() -> void:
 	quit(0 if fails == 0 else 1)
 
 
+func _pack_12(xforms: Array) -> PackedFloat32Array:
+	var buf := PackedFloat32Array()
+	buf.resize(xforms.size() * 12)
+	var o := 0
+	for i in xforms.size():
+		var t: Transform3D = xforms[i]
+		var b := t.basis
+		buf[o] = b.x.x
+		buf[o + 1] = b.y.x
+		buf[o + 2] = b.z.x
+		buf[o + 3] = t.origin.x
+		buf[o + 4] = b.x.y
+		buf[o + 5] = b.y.y
+		buf[o + 6] = b.z.y
+		buf[o + 7] = t.origin.y
+		buf[o + 8] = b.x.z
+		buf[o + 9] = b.y.z
+		buf[o + 10] = b.z.z
+		buf[o + 11] = t.origin.z
+		o += 12
+	return buf
+
+
+func _pack_16(xforms: Array, colors: Array[Color]) -> PackedFloat32Array:
+	var buf := PackedFloat32Array()
+	buf.resize(xforms.size() * 16)
+	var o := 0
+	for i in xforms.size():
+		var t: Transform3D = xforms[i]
+		var b := t.basis
+		var c: Color = colors[i]
+		buf[o] = b.x.x
+		buf[o + 1] = b.y.x
+		buf[o + 2] = b.z.x
+		buf[o + 3] = t.origin.x
+		buf[o + 4] = b.x.y
+		buf[o + 5] = b.y.y
+		buf[o + 6] = b.z.y
+		buf[o + 7] = t.origin.y
+		buf[o + 8] = b.x.z
+		buf[o + 9] = b.y.z
+		buf[o + 10] = b.z.z
+		buf[o + 11] = t.origin.z
+		buf[o + 12] = c.r
+		buf[o + 13] = c.g
+		buf[o + 14] = c.b
+		buf[o + 15] = c.a
+		o += 16
+	return buf
+
+
+func _native_result(buf: PackedFloat32Array, count: int) -> Array:
+	return [[buf], PackedInt32Array([count])]
+
+
 func _test_stride_12_upload() -> void:
 	var arms := InserterArmsScript.new()
 	var mm := MultiMesh.new()
@@ -46,16 +101,11 @@ func _test_stride_12_upload() -> void:
 	mm.use_colors = false
 	mm.mesh = BoxMesh.new()
 
-	var mm_fallback := MultiMesh.new()
-	mm_fallback.transform_format = MultiMesh.TRANSFORM_3D
-	mm_fallback.use_colors = false
-	mm_fallback.mesh = BoxMesh.new()
-
-	# 1. Empty upload
-	arms.fast_upload = true
-	arms._fill_xforms(mm, [])
+	# 1. Empty upload (null result and 0 count)
+	arms._fill_native(mm, null, 0, 12)
 	check(mm.instance_count == 0, "stride 12: empty upload leaves count 0")
 	check(mm.visible_instance_count == 0, "stride 12: empty upload visible count 0")
+	check(not arms._loop_caps_dirty, "stride 12: empty upload does not dirty caps")
 
 	# 2. Initial upload of 5 transforms with non-identity rotations
 	var xforms_5: Array = []
@@ -66,10 +116,11 @@ func _test_stride_12_upload() -> void:
 		var origin := Vector3(float(i) * 2.5, float(i) * 0.75 + 1.0, float(i) * -1.5)
 		xforms_5.append(Transform3D(basis, origin))
 
-	arms.fast_upload = true
-	arms._fill_xforms(mm, xforms_5)
+	arms._fill_native(mm, _native_result(_pack_12(xforms_5), 5), 0, 12)
 	check(mm.instance_count == 16, "stride 12: initial 5 transforms grow to min 16 (got %d)" % mm.instance_count)
 	check(mm.visible_instance_count == 5, "stride 12: visible count is 5")
+	check(arms._loop_caps_dirty, "stride 12: growing MultiMesh sets _loop_caps_dirty")
+	arms._loop_caps_dirty = false
 
 	var buf: PackedFloat32Array = mm.buffer
 	check(buf.size() == 16 * 12, "stride 12: buffer size == instance_count * 12 (192, got %d)" % buf.size())
@@ -84,12 +135,6 @@ func _test_stride_12_upload() -> void:
 			break
 	check(match_5, "stride 12: all 5 reconstructed transforms match exactly")
 
-	# Fallback parity check
-	arms.fast_upload = false
-	arms._fill_xforms(mm_fallback, xforms_5)
-	check(mm_fallback.instance_count == mm.instance_count, "stride 12: fallback capacity matches fast_upload (%d vs %d)" % [mm_fallback.instance_count, mm.instance_count])
-	check(mm_fallback.visible_instance_count == mm.visible_instance_count, "stride 12: fallback visible count matches (%d vs %d)" % [mm_fallback.visible_instance_count, mm.visible_instance_count])
-
 	# 3. Growth to 25 transforms
 	var xforms_25: Array = []
 	for i in 25:
@@ -97,10 +142,11 @@ func _test_stride_12_upload() -> void:
 		var origin := Vector3(float(i), float(i) * 0.5, float(-i))
 		xforms_25.append(Transform3D(basis, origin))
 
-	arms.fast_upload = true
-	arms._fill_xforms(mm, xforms_25)
+	arms._fill_native(mm, _native_result(_pack_12(xforms_25), 25), 0, 12)
 	check(mm.instance_count == 32, "stride 12: 25 transforms grow to 32 (got %d)" % mm.instance_count)
 	check(mm.visible_instance_count == 25, "stride 12: visible count is 25")
+	check(arms._loop_caps_dirty, "stride 12: second resize sets _loop_caps_dirty")
+	arms._loop_caps_dirty = false
 
 	buf = mm.buffer
 	check(buf.size() == 32 * 12, "stride 12: grown buffer size == 32 * 12 (384, got %d)" % buf.size())
@@ -114,17 +160,19 @@ func _test_stride_12_upload() -> void:
 	check(match_25, "stride 12: all 25 grown transforms match exactly")
 
 	# 4. Shrinking to 0
-	arms._fill_xforms(mm, [])
+	arms._fill_native(mm, _native_result(PackedFloat32Array(), 0), 0, 12)
 	check(mm.instance_count == 32, "stride 12: shrinking to 0 preserves capacity 32")
 	check(mm.visible_instance_count == 0, "stride 12: shrinking to 0 sets visible count to 0")
+	check(not arms._loop_caps_dirty, "stride 12: shrinking without resize keeps _loop_caps_dirty false")
 
 	# 5. Re-growing to 8 transforms (partial visible_instance_count)
 	var xforms_8: Array = []
 	for i in 8:
 		xforms_8.append(Transform3D(Basis(Vector3.FORWARD, float(i)), Vector3(float(i), 0.0, 0.0)))
-	arms._fill_xforms(mm, xforms_8)
+	arms._fill_native(mm, _native_result(_pack_12(xforms_8), 8), 0, 12)
 	check(mm.instance_count == 32, "stride 12: 8 transforms reuses capacity 32")
 	check(mm.visible_instance_count == 8, "stride 12: partial visible count is 8")
+	check(not arms._loop_caps_dirty, "stride 12: reusing capacity keeps _loop_caps_dirty false")
 
 	buf = mm.buffer
 	var match_8 := true
@@ -147,18 +195,12 @@ func _test_stride_16_upload() -> void:
 	mm.use_colors = true
 	mm.mesh = BoxMesh.new()
 
-	var mm_fallback := MultiMesh.new()
-	mm_fallback.transform_format = MultiMesh.TRANSFORM_3D
-	mm_fallback.use_colors = true
-	mm_fallback.mesh = BoxMesh.new()
-
 	# 1. Empty upload
-	arms.fast_upload = true
-	arms._fill_xforms_colored(mm, [], [], 1)
+	arms._fill_native(mm, null, 0, 16)
 	check(mm.instance_count == 0, "stride 16: empty upload count 0")
 	check(mm.visible_instance_count == 0, "stride 16: empty upload visible 0")
 
-	# 2. 4 transforms, per_arm = 1, part = Part.UPPER
+	# 2. 4 transforms + colors
 	var xforms_4: Array = []
 	var colors_4: Array[Color] = [
 		Color(0.2, 0.4, 0.6, 1.0),
@@ -171,8 +213,7 @@ func _test_stride_16_upload() -> void:
 		var origin := Vector3(float(i + 1) * 3.0, 1.0, float(i + 1) * 2.0)
 		xforms_4.append(Transform3D(basis, origin))
 
-	arms.fast_upload = true
-	arms._fill_xforms_colored(mm, xforms_4, colors_4, 1, InserterArmsScript.Part.UPPER)
+	arms._fill_native(mm, _native_result(_pack_16(xforms_4, colors_4), 4), 0, 16)
 	check(mm.instance_count == 16, "stride 16: 4 instances allocate min 16 capacity (got %d)" % mm.instance_count)
 	check(mm.visible_instance_count == 4, "stride 16: visible count is 4")
 
@@ -186,52 +227,15 @@ func _test_stride_16_upload() -> void:
 		var actual_xf := _unpack_xf(buf, i * 16)
 		if not actual_xf.is_equal_approx(expected_xf):
 			match_4_xf = false
-		var expected_col: Color = arms._part_color(InserterArmsScript.Part.UPPER, colors_4[i])
-		var actual_col := _unpack_color(buf, i * 16)
-		if not actual_col.is_equal_approx(expected_col):
-			match_4_col = false
-			print("Color mismatch at %d: expected %s, got %s" % [i, expected_col, actual_col])
-	check(match_4_xf, "stride 16: all 4 transforms match")
-	check(match_4_col, "stride 16: all 4 colors match _part_color (raw RGBA floats)")
-
-	# Fallback parity
-	arms.fast_upload = false
-	arms._fill_xforms_colored(mm_fallback, xforms_4, colors_4, 1, InserterArmsScript.Part.UPPER)
-	check(mm_fallback.instance_count == mm.instance_count, "stride 16: fallback capacity matches (%d vs %d)" % [mm_fallback.instance_count, mm.instance_count])
-	check(mm_fallback.visible_instance_count == mm.visible_instance_count, "stride 16: fallback visible count matches (%d vs %d)" % [mm_fallback.visible_instance_count, mm.visible_instance_count])
-
-	# 3. 6 transforms with per_arm = 2 (fingers: 3 arms x 2 fingers)
-	var xforms_6: Array = []
-	var colors_3: Array[Color] = [Color.RED, Color.GREEN, Color.BLUE]
-	for i in 6:
-		xforms_6.append(Transform3D(Basis.IDENTITY, Vector3(float(i), 0.0, 0.0)))
-
-	arms.fast_upload = true
-	arms._fill_xforms_colored(mm, xforms_6, colors_3, 2, InserterArmsScript.Part.FINGERS)
-	check(mm.visible_instance_count == 6, "stride 16: 6 fingers visible")
-	buf = mm.buffer
-	var match_fingers := true
-	for i in 6:
-		var expected_col: Color = arms._part_color(InserterArmsScript.Part.FINGERS, colors_3[i >> 1])
-		var actual_col := _unpack_color(buf, i * 16)
-		if not actual_col.is_equal_approx(expected_col):
-			match_fingers = false
-			break
-	check(match_fingers, "stride 16: per_arm = 2 indexes colors with i >> 1")
-
-	# 4. Direct color without part tint (part = -1)
-	arms._fill_xforms_colored(mm, xforms_4, colors_4, 1, -1)
-	buf = mm.buffer
-	var match_raw := true
-	for i in 4:
 		var actual_col := _unpack_color(buf, i * 16)
 		if not actual_col.is_equal_approx(colors_4[i]):
-			match_raw = false
-			break
-	check(match_raw, "stride 16: part = -1 uploads colors directly without tint")
+			match_4_col = false
+			print("Color mismatch at %d: expected %s, got %s" % [i, colors_4[i], actual_col])
+	check(match_4_xf, "stride 16: all 4 transforms match")
+	check(match_4_col, "stride 16: all 4 colors match (raw RGBA floats)")
 
-	# 5. Shrinking to 0
-	arms._fill_xforms_colored(mm, [], colors_4, 1)
+	# 3. Shrinking to 0
+	arms._fill_native(mm, null, 0, 16)
 	check(mm.visible_instance_count == 0, "stride 16: shrinking to 0 sets visible 0")
 
 	arms._cards.free()
@@ -300,11 +304,13 @@ func _test_dispatch_caching_and_scratch() -> void:
 	check(arm.mode_model_ver == new_gen and new_gen > current_gen, "arm dispatch re-evaluated on generation bump (arm %d, now %d, before %d)" % [arm.mode_model_ver, new_gen, current_gen])
 
 	# Test reset()
+	arms._loop_keys_cache = [[3, PackedInt32Array([0]), PackedFloat32Array([1.0])]]
+	arms._held_loading_keys[42] = true
 	arms.reset()
-	check(arms._upload_bufs.is_empty(), "reset() clears _upload_bufs")
+	check(arms._loop_keys_cache.is_empty(), "reset() clears _loop_keys_cache")
+	check(arms._held_loading_keys.is_empty(), "reset() clears _held_loading_keys")
 	check(arms._arms.is_empty(), "reset() clears _arms")
 	check(arms._scratch_held.is_empty(), "reset() clears _scratch_held")
-	check(arms._scratch_model_lists.is_empty(), "reset() clears _scratch_model_lists")
 
 	arms._cards.free()
 	arms.free()

@@ -13,6 +13,7 @@ extends RefCounted
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 ## Factorio's named colours (the chat's player colours).
 const COLORS := {
@@ -26,98 +27,18 @@ const ICON_TAGS := ["item", "fluid", "entity", "recipe", "technology", "virtual-
 	"quality", "item-group", "achievement", "space-platform", "armor", "special-item", "img"]
 const GPS_COLOR := Color(0.55, 0.85, 1.0)
 
-static var _tag := RegEx.create_from_string("\\[(/?)([a-z][a-z\\-\\.]*)(?:=([^\\]]*))?\\]")
-
 
 ## Tokens: {"t": "text", "s", "color" (Color or null), "font" ("" / "bold" / "semibold")},
 ## {"t": "icon", "kind", "name", "quality"}, {"t": "gps", "at": Vector2, "surface"},
 ## {"t": "train", "id"}, {"t": "train-stop", "id"}.
 static func parse(text: String) -> Array:
-	var out: Array = []
-	var colors: Array = []
-	var fonts: Array = []
-	var at := 0
-	for m in _tag.search_all(text):
-		var closing := m.get_string(1) == "/"
-		var tag := m.get_string(2)
-		var value := m.get_string(3)
-		var token = null
-		var push = null  # [stack, value] to push after the text before the tag
-		var pop: Array = []  # the stack to pop after it
-		var known := true
-		if (closing and (tag == "color" or tag == "font")) or tag == ".color" or tag == ".font":
-			pop = colors if tag.ends_with("color") else fonts
-		elif closing:
-			known = false
-		elif tag == "color":
-			var c = color_of(value)
-			known = c != null
-			push = [colors, c]
-		elif tag == "font":
-			push = [fonts, "bold" if value.contains("bold") else "semibold" if value.contains("semibold") else ""]
-		elif tag == "gps":
-			var parts := value.split(",")
-			known = parts.size() >= 2 and parts[0].strip_edges().is_valid_float() and parts[1].strip_edges().is_valid_float()
-			if known:
-				token = {"t": "gps", "at": Vector2(float(parts[0]), float(parts[1])), "surface": parts[2].strip_edges() if parts.size() > 2 else ""}
-		elif tag == "train" or tag == "train-stop":
-			known = value.strip_edges().is_valid_int()
-			if known:
-				token = {"t": tag, "id": int(value)}
-		elif ICON_TAGS.has(tag):
-			var name := value
-			var quality := ""
-			var comma := value.find(",")
-			if comma >= 0:
-				name = value.substr(0, comma)
-				var rest := value.substr(comma + 1)
-				if rest.begins_with("quality="):
-					quality = rest.substr(8)
-			var kind := tag
-			if tag == "img":
-				var slash := name.find("/")
-				kind = name.substr(0, slash) if slash > 0 else "item"
-				name = name.substr(slash + 1) if slash > 0 else name
-			known = name != ""
-			if known:
-				token = {"t": "icon", "kind": kind, "name": name, "quality": quality}
-		else:
-			known = false
-		if not known:
-			continue
-		if m.get_start() > at:
-			out.append(_text(text.substr(at, m.get_start() - at), colors, fonts))
-		if token != null:
-			out.append(token)
-		if push != null:
-			(push[0] as Array).append(push[1])
-		if not pop.is_empty():
-			pop.pop_back()
-		at = m.get_end()
-	if at < text.length():
-		out.append(_text(text.substr(at), colors, fonts))
-	return out
-
-
-static func _text(s: String, colors: Array, fonts: Array) -> Dictionary:
-	return {"t": "text", "s": s, "color": colors.back() if not colors.is_empty() else null, "font": fonts.back() if not fonts.is_empty() else ""}
+	return UiCore.get_instance().rich_parse(text)
 
 
 ## A [color=…] value: a name, "r,g,b" (0-1, or 0-255 when any is over 1) or "#rrggbb"; null when it
 ## isn't one.
-static func color_of(value: String):
-	value = value.strip_edges()
-	if COLORS.has(value):
-		return COLORS[value]
-	if value.begins_with("#") and Color.html_is_valid(value):
-		return Color.html(value)
-	var parts := value.split(",")
-	if parts.size() >= 3 and parts[0].strip_edges().is_valid_float():
-		var c := Vector3(float(parts[0]), float(parts[1]), float(parts[2]))
-		if c.x > 1.0 or c.y > 1.0 or c.z > 1.0:
-			c /= 255.0
-		return Color(c.x, c.y, c.z)
-	return null
+static func color_of(value: String) -> Variant:
+	return UiCore.get_instance().rich_color_of(value)
 
 
 ## The icon a rich text tag (or Factoriopedia) shows for a kind of thing; null without one.
@@ -147,14 +68,11 @@ static func icon(kind: String, name: String) -> Texture2D:
 
 ## The text without tags: icons by their names in brackets, as plain text shows them.
 static func plain(text: String) -> String:
-	var out := ""
-	for tok in parse(text):
-		out += plain_token(tok)
-	return out
+	return UiCore.get_instance().rich_plain(text, Kit.pretty)
 
 
 static func has_tags(text: String) -> bool:
-	return text.contains("[") and not parse(text).all(func(tok) -> bool: return tok["t"] == "text" and tok["color"] == null and tok["font"] == "")
+	return UiCore.get_instance().rich_has_tags(text)
 
 
 ## Appends the text to a RichTextLabel (its own bbcode off): coloured runs, fonts, icons the size
@@ -303,14 +221,8 @@ static func decorate_button(b: Button, text: String) -> void:
 
 
 ## A "gps:x,y,surface" meta from fill: [position (tiles), surface name], or [] for anything else.
-static func gps_of(meta) -> Array:
-	var s := str(meta)
-	if not s.begins_with("gps:"):
-		return []
-	var p := s.substr(4).split(",")
-	if p.size() < 2:
-		return []
-	return [Vector2(float(p[0]), float(p[1])), p[2] if p.size() > 2 else ""]
+static func gps_of(meta: Variant) -> Array:
+	return UiCore.get_instance().rich_gps_of(meta)
 
 
 ## Draws the text on a CanvasItem from `pos` (the baseline's left end), icons the font's height;

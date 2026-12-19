@@ -9,6 +9,7 @@ extends SceneTree
 
 const ItemCards := preload("res://scripts/world/item_cards.gd")
 const ContactShade := preload("res://scripts/world/contact_shade.gd")
+const Switches := preload("res://scripts/switches.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 
 var fails := 0
@@ -22,6 +23,8 @@ func check(ok: bool, what: String) -> void:
 
 func _init() -> void:
 	TestEnv.isolate("item-contact-test")
+	# Explicitly select mesh mode: the default (sscs) uses Godot 4.8's contact shadows, not the mesh decal.
+	Switches.set_test_args(PackedStringArray(["--item-contact=mesh"]))
 	# The shader parses (Godot's own front end, headless), with what item_cards.gd and the debug menu set.
 	var names := ItemCards.ContactShader.get_shader_uniform_list().map(func(u: Dictionary) -> String: return str(u["name"]))
 	for n in ["on", "rim_dark", "rim_falloff", "reach", "gap_gone", "fade_from", "fade_to", "belt_paths"]:
@@ -77,6 +80,13 @@ func _init() -> void:
 	var o := off._kind(7)
 	check(o.multimesh.mesh.get_surface_count() == 1 and o.material_override != null, "--belt-item-contact=off: the look alone")
 	ItemCards.contact_allowed = true
+	Switches.set_test_args(PackedStringArray(["--item-contact=off"]))
+	var ic_off := ItemCards.new()
+	ic_off.contact = true
+	root.add_child(ic_off)
+	var ico := ic_off._kind(7)
+	check(ico.multimesh.mesh.get_surface_count() == 1 and ico.material_override != null, "--item-contact=off: the look alone")
+	Switches.set_test_args(PackedStringArray(["--item-contact=mesh"]))
 
 	# Settings > Graphics > Contact shading, and the debug menu's sliders.
 	ContactShade.enabled = false
@@ -113,6 +123,7 @@ func _init() -> void:
 		"item_contact.gdshader discards out-of-gap fragments before exp()/pow()")
 
 	print("item_contact_test: %s" % ("PASS" if fails == 0 else "%d FAILED" % fails))
+	Switches.reset_cache()
 	TestEnv.clean()
 	quit(1 if fails > 0 else 0)
 

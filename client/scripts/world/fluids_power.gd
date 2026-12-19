@@ -1,8 +1,8 @@
 extends Node3D
 ## Fluids and power from the mod: what is in each fluid box near the camera (`fl`) and which
 ## machines are short of power (`pw`), shown the way Factorio shows them: a blinking red
-## lightning icon over a machine with no power, a level window on storage tanks in the fluid's
-## colour, and a line under the cursor naming the hovered entity's fluid and amount. Low power
+## lightning icon over a machine with no power, and a level window on storage tanks in the fluid's
+## colour (when enabled). Cursor fluid/heat tooltips live in the optional Tooltips add-on. Low power
 ## has no icon, as in Factorio (a brownout only slows machines; the entity info says "Low power"):
 ## drawing one put lightning over machines Factorio shows as fine. Machines no pole reaches get
 ## Factorio's unplugged icon from the alerts (alert_icons.gd). Wires between poles are wires.gd.
@@ -15,12 +15,17 @@ const ModelLods := preload("res://scripts/world/model_lods.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const InterfaceState := preload("res://scripts/ui/interface_state.gd")
+const AddonUi := preload("res://scripts/addons/addon_ui.gd")
+const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 ## The red no-power alert, depth tested like alert_icons.gd's (no flicker, hidden behind buildings).
 const IconShader := preload("res://shaders/billboard_icon_cut.gdshader")
 const PipeFluidShader := preload("res://shaders/pipe_fluid.gdshader")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _shared_native: Variant = null
 
 ## Off unless --tank-window=on: the level window on storage tanks (the owner asked for it gone).
 static var tank_windows := Switches.has("--tank-window=on")
@@ -31,6 +36,22 @@ static var pipe_fluids := Switches.on("--pipe-fluids")
 ## those instead of every fluid box in view, and a complete `fl` that changes no such unit's first box
 ## (fluid, amount, capacity) draws nothing again. The same windows either way.
 static var windows_index := Switches.value("--fluid-windows-index", "on") != "off"
+## Off in the base game (cursor fluid/heat tooltips are part of the optional Tooltips add-on only).
+## Opt-in compatibility overrides via `--fluid-cursor-label`: `styled` (Factorio-styled icon + network
+## tooltip) or `old` (raw unstyled text label from `fl`).
+static var cursor_label_styled := Switches.value("--fluid-cursor-label").to_lower() == "styled"
+static var cursor_label_old := Switches.value("--fluid-cursor-label").to_lower() == "old"
+static var hover_run_rate := Switches.on("--hover-rate")
+const HOVER_RUN_REBUILD_MSEC := 100
+var _cursor_seen_unit := 0
+var _cursor_rebuilt_msec := -1000000
+
+const FLUID_PIPE_TYPES := ["pipe", "pipe-to-ground", "storage-tank", "infinity-pipe"]
+const FLUID_SEGMENT_TYPES := ["pipe", "pipe-to-ground", "storage-tank", "infinity-pipe", "pump", "offshore-pump",
+	"boiler", "generator", "assembling-machine", "furnace", "mining-drill", "fluid-turret", "reactor",
+	"fusion-reactor", "fusion-generator", "thruster", "valve"]
+const CURSOR_FONT_SIZE := 17
+const CURSOR_ICON_SIZE := 24
 
 const NO_POWER := 0
 ## Low power: no icon (Factorio draws none), but the entity info's status and dimmer lamps.
@@ -49,6 +70,8 @@ const WINDOW_MIDDLE := 0.5
 var world: WorldMirror
 ## The player input, for the hovered entity (`hovered`).
 var input: Node
+## The UI model (`hinfo.fseg` and `ask_hover_info`), set by main.gd or found via `input.hud.ui.model`.
+var model: Variant = null
 ## unit -> [{"box", "fluid", "amount", "capacity", "temperature"}, ...]
 var fluids := {}
 ## unit -> 0 (no power), 1 (low power) or 2 (not connected); machines with enough power aren't listed.
@@ -70,6 +93,12 @@ var _pipe_fluids: MultiMeshInstance3D
 var _pipe_cavities := {}  # [Mesh, horizontal] -> {"cy", "r", "half_len"}
 var _wired_world: WorldMirror
 var _label := Label.new()
+var _tooltip_layer: CanvasLayer = null
+var _tooltip_panel: PanelContainer = null
+var _tooltip_box: VBoxContainer = null
+var _tooltip_sig := ""
+var _hover_revision := -1
+var _custom_cursor: Control
 var _visuals_dirty := false
 var _icons_dirty := false
 var _windows_dirty := false
@@ -88,6 +117,19 @@ var _pipe_xforms := {}
 var _model_generation := -1
 
 static var _core_textures := {}  # path under data/ -> Texture2D or null
+var _native: Variant = null
+
+
+static func _ensure_shared_native() -> Variant:
+	if _shared_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"EnvironmentNative"):
+		_shared_native = ClassDB.instantiate(&"EnvironmentNative")
+	return _shared_native
+
+
+func _ensure_native() -> Variant:
+	if _native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"EnvironmentNative"):
+		_native = ClassDB.instantiate(&"EnvironmentNative")
+	return _native
 
 
 func _ready() -> void:
@@ -114,13 +156,14 @@ func _ready() -> void:
 	pipe_mat.shader = Looks.shader_for(PipeFluidShader)
 	_pipe_fluids = _multimesh(_pipe_fluid_mesh(), pipe_mat, true, true)
 
-	var layer := CanvasLayer.new()
-	add_child(layer)
+	_tooltip_layer = CanvasLayer.new()
+	add_child(_tooltip_layer)
 	_label.add_theme_color_override("font_color", Color(1.0, 0.9, 0.7))
 	_label.add_theme_color_override("font_outline_color", Color.BLACK)
 	_label.add_theme_constant_override("outline_size", 4)
 	_label.visible = false
-	layer.add_child(_label)
+	_tooltip_layer.add_child(_label)
+	_ensure_tooltip_ui()
 
 
 func _exit_tree() -> void:
@@ -237,20 +280,12 @@ func _index_all() -> void:
 ## (windows_index) Whether a complete `fl` changes what a window shows: a windowable unit gained or lost
 ## its boxes, or its first box's fluid, amount or capacity moved (all _update_windows reads of `fl`).
 func _fl_changes_windows(before: Dictionary, after: Dictionary) -> bool:
+	var units := PackedInt32Array()
 	for c in _win_units:
 		for unit in _win_units[c]:
-			var a: Variant = before.get(unit)
-			var b: Variant = after.get(unit)
-			if a == null and b == null:
-				continue
-			if a == null or b == null:
-				return true
-			var ba: Dictionary = (a as Array)[0]
-			var bb: Dictionary = (b as Array)[0]
-			if int(ba["amount"]) != int(bb["amount"]) or int(ba["capacity"]) != int(bb["capacity"]) \
-					or str(ba["fluid"]) != str(bb["fluid"]):
-				return true
-	return false
+			units.append(int(unit))
+	var nat: Variant = _ensure_native()
+	return bool(nat.fp_fl_windows_changed(units, before, after))
 
 
 ## True when the machine has no power or isn't connected (low power counts as powered, dimly).
@@ -310,7 +345,7 @@ func handle(msg: Dictionary) -> void:
 	_incoming[t] = {}
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	InterfaceState.follow(_icons)
 	if world == null:
 		return
@@ -339,7 +374,7 @@ func _process(_delta: float) -> void:
 	if _windows_dirty:
 		_windows_dirty = false
 		_update_windows()
-	_update_label()
+	_update_label(delta)
 
 
 ## Icons sit just above the machine, like Factorio's alerts over the entity; only for no power.
@@ -347,18 +382,23 @@ func _update_icons() -> void:
 	icon_rebuilds += 1
 	_icon_chunks.clear()
 	var list: Array[Transform3D] = []
+	var pos_arr := PackedVector2Array()
+	var tops_arr := PackedFloat32Array()
 	for unit in unpowered:
 		var rec: WorldMirror.Rec = world.entities.get(unit)
 		if rec == null or int(unpowered[unit]) != NO_POWER:
 			continue
 		_icon_chunks[rec.chunk] = true
 		var top := entity_top(rec)
+		pos_arr.append(rec.pos)
+		tops_arr.append(top)
 		list.append(Transform3D(Basis.from_scale(Vector3.ONE * ICON_SIZE), Vector3(rec.pos.x, top + 0.25 + ICON_SIZE * 0.5, rec.pos.y)))
 	icon_spots = list
 	var mm := _icons.multimesh
 	mm.instance_count = list.size()
-	for i in list.size():
-		mm.set_instance_transform(i, list[i])
+	if list.size() > 0:
+		var nat: Variant = _ensure_native()
+		mm.buffer = nat.fp_pack_no_power_icons(pos_arr, tops_arr, ICON_SIZE)
 
 
 ## How many no-power icons are drawn (tests).
@@ -379,6 +419,13 @@ func _update_windows() -> void:
 	_window_chunks.clear()
 	var xforms: Array[Transform3D] = []
 	var colors: Array[Color] = []
+	var tank_pos := PackedVector2Array()
+	var tank_tops := PackedFloat32Array()
+	var tank_faces := PackedFloat32Array()
+	var tank_ghs := PackedFloat32Array()
+	var tank_amounts := PackedFloat32Array()
+	var tank_caps := PackedFloat32Array()
+	var tank_cols := PackedColorArray()
 	var pipe_xforms: Array[Transform3D] = []
 	var pipe_colors: Array[Color] = []
 	var pipe_custom: Array[Color] = []
@@ -397,7 +444,8 @@ func _update_windows() -> void:
 					continue
 				var box: Dictionary = (boxes as Array)[0]
 				if int(_kind_of.get(rec.proto_id, 0)) != 2:
-					_window_of(rec, box, want_pipes, xforms, colors, pipe_xforms, pipe_colors, pipe_custom)
+					_window_of(rec, box, want_pipes, tank_pos, tank_tops, tank_faces, tank_ghs,
+						tank_amounts, tank_caps, tank_cols, pipe_xforms, pipe_colors, pipe_custom)
 					continue
 				if not want_pipes:
 					continue
@@ -415,14 +463,26 @@ func _update_windows() -> void:
 			var rec: WorldMirror.Rec = world.entities.get(unit)
 			if rec == null:
 				continue
-			_window_of(rec, (fluids[unit] as Array)[0], want_pipes, xforms, colors, pipe_xforms, pipe_colors, pipe_custom)
+			_window_of(rec, (fluids[unit] as Array)[0], want_pipes, tank_pos, tank_tops, tank_faces, tank_ghs,
+				tank_amounts, tank_caps, tank_cols, pipe_xforms, pipe_colors, pipe_custom)
+	if not tank_pos.is_empty():
+		var nat: Variant = _ensure_native()
+		var packed: Array = nat.fp_pack_tank_windows(tank_pos, tank_tops, tank_faces, tank_ghs,
+			tank_amounts, tank_caps, tank_cols, WINDOW_SIZE.x, WINDOW_SIZE.y, WINDOW_MIDDLE)
+		var px: Array = packed[0] as Array
+		var pc: PackedColorArray = packed[1] as PackedColorArray
+		xforms.assign(px)
+		for i in pc.size():
+			colors.append(pc[i])
 	_draw_windows(xforms, colors, pipe_xforms, pipe_colors, pipe_custom)
 
 
 ## One fluid box's window (`box` the unit's first): a tank's level, or a windowed straight pipe's column,
 ## into the arrays _draw_windows draws.
-func _window_of(rec: WorldMirror.Rec, box: Dictionary, want_pipes: bool, xforms: Array[Transform3D],
-		colors: Array[Color], pipe_xforms: Array[Transform3D], pipe_colors: Array[Color], pipe_custom: Array[Color]) -> void:
+func _window_of(rec: WorldMirror.Rec, box: Dictionary, want_pipes: bool, tank_pos: PackedVector2Array,
+		tank_tops: PackedFloat32Array, tank_faces: PackedFloat32Array, tank_ghs: PackedFloat32Array,
+		tank_amounts: PackedFloat32Array, tank_caps: PackedFloat32Array, tank_cols: PackedColorArray,
+		pipe_xforms: Array[Transform3D], pipe_colors: Array[Color], pipe_custom: Array[Color]) -> void:
 	var proto: ProtoDB.EntityProto = world.protos.entity(rec.proto_id)
 	if proto == null:
 		return
@@ -430,21 +490,15 @@ func _window_of(rec: WorldMirror.Rec, box: Dictionary, want_pipes: bool, xforms:
 		if not tank_windows:
 			return
 		_window_chunks[rec.chunk] = true
-		var fill := clampf(float(box["amount"]) / maxf(float(box["capacity"]), 1.0), 0.0, 1.0)
 		var top := entity_top(rec)
 		var face := _south_face(rec, proto)
-		var middle := top * WINDOW_MIDDLE
-		var size := Vector2(WINDOW_SIZE.x, minf(WINDOW_SIZE.y, top * 0.6))
-		# Over an add-on's hills (ground_height.gd), as the tank's model is lifted in its shader.
-		var at := Vector3(rec.pos.x, middle + GroundHeight.at(rec.pos.x, face), face)
-		xforms.append(Transform3D(Basis.from_scale(Vector3(size.x + 0.08, size.y + 0.08, 0.03)), at))
-		colors.append(Color(0.08, 0.09, 0.1))
-		if fill > 0.0:
-			var h := size.y * fill
-			var fluid_color: Color = world.protos.fluid_colors.get(str(box["fluid"]), Color(0.3, 0.5, 0.8))
-			xforms.append(Transform3D(Basis.from_scale(Vector3(size.x, h, 0.03)), at + Vector3(0.0, (h - size.y) * 0.5, 0.012)))
-			# Dark fluids (crude oil) stay dark but still read against the black glass.
-			colors.append(fluid_color.lerp(Color.WHITE, 0.08))
+		tank_pos.append(rec.pos)
+		tank_tops.append(top)
+		tank_faces.append(face)
+		tank_ghs.append(GroundHeight.at(rec.pos.x, face))
+		tank_amounts.append(float(box["amount"]))
+		tank_caps.append(float(box["capacity"]))
+		tank_cols.append(world.protos.fluid_colors.get(str(box["fluid"]), Color(0.3, 0.5, 0.8)) as Color)
 	elif want_pipes and proto.type == "pipe" and rec.extra.has("pw"):
 		_window_chunks[rec.chunk] = true
 		var at: Variant = _pipe_xform(rec, proto)
@@ -508,57 +562,13 @@ func _draw_windows(xforms: Array[Transform3D], colors: Array[Color], pipe_xforms
 ## Unit horizontal Z-axis cylinder (radius 1, z in [-0.5, +0.5], 24 segments) with closed end caps,
 ## clockwise front-face winding for Godot cull_back.
 static func _pipe_fluid_mesh() -> ArrayMesh:
-	const SEGS := 24
-	var verts := PackedVector3Array()
-	var norms := PackedVector3Array()
-	var idx := PackedInt32Array()
-	for i in SEGS + 1:
-		var a := float(i) * TAU / float(SEGS)
-		var c := cos(a)
-		var s := sin(a)
-		verts.append(Vector3(c, s, -0.5))
-		norms.append(Vector3(c, s, 0.0))
-		verts.append(Vector3(c, s, 0.5))
-		norms.append(Vector3(c, s, 0.0))
-	for i in SEGS:
-		var b := i * 2
-		idx.append(b)
-		idx.append(b + 1)
-		idx.append(b + 3)
-		idx.append(b)
-		idx.append(b + 3)
-		idx.append(b + 2)
-	var f_center := verts.size()
-	verts.append(Vector3(0.0, 0.0, 0.5))
-	norms.append(Vector3(0.0, 0.0, 1.0))
-	for i in SEGS:
-		var a := float(i) * TAU / float(SEGS)
-		verts.append(Vector3(cos(a), sin(a), 0.5))
-		norms.append(Vector3(0.0, 0.0, 1.0))
-	for i in SEGS:
-		var curr := f_center + 1 + i
-		var nxt := f_center + 1 + ((i + 1) % SEGS)
-		idx.append(f_center)
-		idx.append(nxt)
-		idx.append(curr)
-	var b_center := verts.size()
-	verts.append(Vector3(0.0, 0.0, -0.5))
-	norms.append(Vector3(0.0, 0.0, -1.0))
-	for i in SEGS:
-		var a := float(i) * TAU / float(SEGS)
-		verts.append(Vector3(cos(a), sin(a), -0.5))
-		norms.append(Vector3(0.0, 0.0, -1.0))
-	for i in SEGS:
-		var curr := b_center + 1 + i
-		var nxt := b_center + 1 + ((i + 1) % SEGS)
-		idx.append(b_center)
-		idx.append(curr)
-		idx.append(nxt)
+	var nat: Variant = _ensure_shared_native()
+	var parts: Array = nat.fp_build_pipe_fluid_mesh()
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = verts
-	arrays[Mesh.ARRAY_NORMAL] = norms
-	arrays[Mesh.ARRAY_INDEX] = idx
+	arrays[Mesh.ARRAY_VERTEX] = parts[0]
+	arrays[Mesh.ARRAY_NORMAL] = parts[1]
+	arrays[Mesh.ARRAY_INDEX] = parts[2]
 	var out := ArrayMesh.new()
 	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	return out
@@ -583,46 +593,16 @@ func _pipe_cavity(mesh: Mesh, horizontal: bool) -> Dictionary:
 	if _pipe_cavities.has(key):
 		return _pipe_cavities[key]
 	var kept: Variant = mesh.get_meta(ModelLods.ARRAYS_META) if mesh.has_meta(ModelLods.ARRAYS_META) else null
-	var any_glass := false
-	var axis_min := INF
-	var axis_max := -INF
-	var cross_min := INF
-	var cross_max := -INF
-	var y_min := INF
-	var y_max := -INF
+	var glass_verts: Array = []
 	for s in mesh.get_surface_count():
 		if not _is_glass_material(mesh.surface_get_material(s)):
 			continue
 		var arrays: Array = kept[s] if kept is Array and s < (kept as Array).size() and (kept as Array)[s] is Array else mesh.surface_get_arrays(s)
 		var v_var: Variant = arrays[Mesh.ARRAY_VERTEX] if arrays.size() > Mesh.ARRAY_VERTEX else null
-		if not (v_var is PackedVector3Array):
-			continue
-		for v: Vector3 in (v_var as PackedVector3Array):
-			any_glass = true
-			var along := v.x if horizontal else v.z
-			var across := v.z if horizontal else v.x
-			axis_min = minf(axis_min, along)
-			axis_max = maxf(axis_max, along)
-			cross_min = minf(cross_min, across)
-			cross_max = maxf(cross_max, across)
-			y_min = minf(y_min, v.y)
-			y_max = maxf(y_max, v.y)
-	var out: Dictionary
-	var aabb := mesh.get_aabb()
-	var half_len := 0.36
-	if any_glass:
-		var win_half := maxf(absf(axis_min), absf(axis_max))
-		half_len = clampf(win_half + 0.07, 0.25, 0.42)
-		var w := 0.5 * (cross_max - cross_min)
-		var h := y_max - y_min
-		if h > 0.02 and w > 0.05:
-			var r := clampf((w * w + h * h) / (2.0 * h), 0.12, 0.46)
-			var cy := clampf(y_max - r, r, 1.2)
-			out = {"cy": cy, "r": maxf(r - 0.018, 0.08), "half_len": half_len}
-	if out.is_empty():
-		var cross_size := aabb.size.z if horizontal else aabb.size.x
-		var r_box := clampf(minf(cross_size, aabb.size.y) * 0.36, 0.10, 0.42)
-		out = {"cy": maxf(aabb.get_center().y, r_box), "r": r_box, "half_len": half_len}
+		if v_var is PackedVector3Array:
+			glass_verts.append(v_var)
+	var nat: Variant = _ensure_native()
+	var out: Dictionary = nat.fp_compute_pipe_cavity(glass_verts, horizontal, mesh.get_aabb())
 	_pipe_cavities[key] = out
 	return out
 
@@ -635,33 +615,292 @@ func _south_face(rec: WorldMirror.Rec, proto: ProtoDB.EntityProto) -> float:
 	return rect.end.y - rect.size.y * (1.0 - Visuals.SHRINK) * 0.5 + 0.02
 
 
-## The hovered entity's fluid and power, by the cursor, like the lines in Factorio's entity info.
-func _update_label() -> void:
-	var rec: WorldMirror.Rec = input.get("hovered") if input != null else null
-	if rec == null or rec.unit == 0:
-		_label.visible = false
+func _ensure_tooltip_ui() -> void:
+	if _tooltip_panel != null:
 		return
-	var lines: PackedStringArray = []
-	for box in fluids.get(rec.unit, []):
-		var line := "%s: %s / %s" % [LocaleNames.item(str(box["fluid"])), _amount(int(box["amount"])), _amount(int(box["capacity"]))]
-		if int(box["temperature"]) != 15:
-			line += " at %d °C" % int(box["temperature"])
-		lines.append(line)
-	if heat.has(rec.unit):
-		lines.append("Temperature: %d °C" % int(heat[rec.unit]))
-	# Power is the entity info's status line, as in Factorio (entity_info.gd), not this one.
-	if lines.is_empty():
-		_label.visible = false
-		return
-	_label.text = "\n".join(lines)
-	_label.position = get_viewport().get_mouse_position() + Vector2(18, 18)
-	_label.visible = true
+	if _tooltip_layer == null:
+		_tooltip_layer = CanvasLayer.new()
+		add_child(_tooltip_layer)
+	_tooltip_panel = PanelContainer.new()
+	_tooltip_panel.name = "FluidCursorTooltip"
+	_tooltip_panel.theme = Kit.theme()
+	_tooltip_panel.theme_type_variation = "FTooltip"
+	_tooltip_panel.add_theme_stylebox_override("panel", Kit.style_with_margins("tooltip", 8, 5, 8, 5))
+	_tooltip_panel.texture_filter = Kit.FILTER
+	_tooltip_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_tooltip_panel.visible = false
+	_tooltip_box = VBoxContainer.new()
+	_tooltip_box.add_theme_constant_override("separation", Kit.px(3))
+	_tooltip_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_tooltip_box.visible = false
+	_tooltip_panel.add_child(_tooltip_box)
+	_tooltip_layer.add_child(_tooltip_panel)
 
 
-## Like Factorio's fluid amounts: 180, 1.5k, 25k.
+func _ui_model() -> Variant:
+	if model != null:
+		return model
+	if input == null:
+		return null
+	var hud: Variant = input.get("hud")
+	if hud == null:
+		return null
+	var ui: Variant = hud.get("ui")
+	return ui.get("model") if ui != null else null
+
+
+func _wants_hinfo(rec: WorldMirror.Rec, ptype: String) -> bool:
+	if fluids.has(rec.unit):
+		return true
+	var provider: Node = AddonUi.hover_provider
+	if _custom_cursor != null and is_instance_valid(provider):
+		var wanted: bool = provider.call("wants_hinfo", ptype) if provider.has_method("wants_hinfo") else provider.handles_entity(ptype, {})
+		if wanted:
+			return true
+	return ptype in FLUID_SEGMENT_TYPES
+
+
+func _fl_rows_for(unit: int) -> Array:
+	var out: Array = []
+	for box in fluids.get(unit, []):
+		var fname := str(box.get("fluid", ""))
+		if fname == "":
+			continue
+		out.append({
+			"fluid": fname,
+			"amount": int(box.get("amount", 0)),
+			"capacity": int(box.get("capacity", 0)),
+			"temp": int(box.get("temperature", 15)),
+		})
+	return out
+
+
+func _hide_cursor_tooltip() -> void:
+	_label.visible = false
+	if _tooltip_panel != null:
+		_tooltip_panel.visible = false
+
+
+func _rebuild_tooltip(fluid_rows: Array, heat_temp: Variant) -> void:
+	for c in _tooltip_box.get_children():
+		_tooltip_box.remove_child(c)
+		c.queue_free()
+	var font := Kit.font("semibold")
+	var font_sz := Kit.px(CURSOR_FONT_SIZE)
+	var icon_sz := Kit.pxv(CURSOR_ICON_SIZE, CURSOR_ICON_SIZE)
+	for entry in fluid_rows:
+		var fd: Dictionary = entry
+		var fname := str(fd["fluid"])
+		var amt := int(fd["amount"])
+		var cap := int(fd["capacity"])
+		var temp := int(fd["temp"])
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", Kit.px(6))
+		row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var icon := TextureRect.new()
+		Kit.icon_into(icon, fname)
+		icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		icon.custom_minimum_size = icon_sz
+		icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		icon.texture_filter = Kit.ICON_FILTER
+		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		row.add_child(icon)
+		var txt := "%s / %s" % [_amount(amt), _amount(cap)] if cap > 0 else _amount(amt)
+		if temp != 15:
+			txt += " (%d °C)" % temp
+		var lbl := Kit.label(txt)
+		lbl.add_theme_font_override("font", font)
+		lbl.add_theme_font_size_override("font_size", font_sz)
+		lbl.add_theme_color_override("font_color", Kit.WHITE)
+		lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		row.add_child(lbl)
+		_tooltip_box.add_child(row)
+	if heat_temp != null:
+		var hlbl := Kit.label("Temperature: %d °C" % int(heat_temp))
+		hlbl.add_theme_font_override("font", font)
+		hlbl.add_theme_font_size_override("font_size", font_sz)
+		hlbl.add_theme_color_override("font_color", Kit.WHITE)
+		hlbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		_tooltip_box.add_child(hlbl)
+
+
+## Currently hovered static entity or mover (trains/vehicles), matching EntityInfo.
+func _hovered_rec() -> WorldMirror.Rec:
+	if input == null:
+		return null
+	if input.has_method("_selected_entity"):
+		return input.call("_selected_entity")
+	return input.get("hovered")
+
+
+## The hovered entity's cursor tooltip host for an active `AddonUi.hover_provider` (the optional
+## Tooltips add-on). Hidden in the base game unless `--fluid-cursor-label=styled` or `=old` is set.
+func _update_label(delta := 0.0) -> void:
+	var rec: WorldMirror.Rec = _hovered_rec()
+	if rec == null or InterfaceState.hidden():
+		_cursor_seen_unit = 0
+		_hide_cursor_tooltip()
+		return
+	var proto: ProtoDB.EntityProto = world.protos.entity(rec.proto_id) if world != null and world.protos != null else null
+	var ptype := proto.type if proto != null else ""
+	var eff_unit: int = rec.unit
+	if eff_unit == 0:
+		if ptype != "resource":
+			_cursor_seen_unit = 0
+			_hide_cursor_tooltip()
+			return
+		eff_unit = -1 - (absi(rec.fixed.x * 73856093 ^ rec.fixed.y * 19349663) % 1000000000)
+	var mouse := get_viewport().get_mouse_position() if get_viewport() != null else Vector2.ZERO
+	var fast: bool = input != null and input.get("hover_fast") == true
+	var running: bool = input != null and input.get("hover_running") == true
+	var now := Time.get_ticks_msec()
+	if not cursor_label_old:
+		if fast and eff_unit != _cursor_seen_unit:
+			if _tooltip_panel != null and _tooltip_panel.visible:
+				_tooltip_panel.visible = false
+			return
+		if running and hover_run_rate and eff_unit != _cursor_seen_unit and now - _cursor_rebuilt_msec < HOVER_RUN_REBUILD_MSEC:
+			if _tooltip_panel != null and _tooltip_panel.visible and _custom_cursor != null and _custom_cursor.has_method("reposition"):
+				_custom_cursor.reposition(self, mouse)
+			return
+	if cursor_label_old:
+		if _tooltip_panel != null:
+			_tooltip_panel.visible = false
+		if rec.unit == 0:
+			_label.visible = false
+			return
+		var lines: PackedStringArray = []
+		for box in fluids.get(rec.unit, []):
+			var line := "%s: %s / %s" % [LocaleNames.item(str(box["fluid"])), _amount(int(box["amount"])), _amount(int(box["capacity"]))]
+			if int(box["temperature"]) != 15:
+				line += " at %d °C" % int(box["temperature"])
+			lines.append(line)
+		if heat.has(rec.unit):
+			lines.append("Temperature: %d °C" % int(heat[rec.unit]))
+		# Power is the entity info's status line, as in Factorio (entity_info.gd), not this one.
+		if lines.is_empty():
+			_label.visible = false
+			return
+		_label.text = "\n".join(lines)
+		_label.position = mouse + Vector2(18, 18)
+		_label.visible = true
+		return
+
+	_label.visible = false
+	_ensure_tooltip_ui()
+	if _hover_revision != AddonUi.hover_revision:
+		_hover_revision = AddonUi.hover_revision
+		if is_instance_valid(_custom_cursor):
+			_tooltip_panel.remove_child(_custom_cursor)
+			_custom_cursor.queue_free()
+		_custom_cursor = null
+		_tooltip_box.visible = false
+		_tooltip_panel.scale = Vector2.ONE
+		_tooltip_sig = ""
+		if is_instance_valid(AddonUi.hover_provider):
+			_custom_cursor = AddonUi.hover_provider.create_cursor()
+			if _custom_cursor != null:
+				_tooltip_panel.add_child(_custom_cursor)
+	if _custom_cursor == null and not cursor_label_styled:
+		_hide_cursor_tooltip()
+		return
+	Kit.poll_icons()
+	var m: Variant = _ui_model()
+	if m != null and _wants_hinfo(rec, ptype):
+		if m.has_method("ask_hover_info_ex"):
+			m.ask_hover_info_ex(eff_unit, rec.proto_id, rec.fixed, running, rec.extra.hash())
+		else:
+			m.ask_hover_info(eff_unit, rec.proto_id, rec.fixed)
+	var hinfo_var: Variant = m.get("hover_info") if m != null else null
+	var hinfo: Dictionary = hinfo_var if hinfo_var is Dictionary else {}
+	var has_hinfo := int(hinfo.get("u", 0)) == eff_unit
+	var fluid_rows: Array = []
+	if rec.unit == 0:
+		pass
+	elif has_hinfo and hinfo.get("fseg") is Array and (hinfo["fseg"] as Array).size() >= 3:
+		var fseg: Array = hinfo["fseg"]
+		var fname := str(fseg[0])
+		if fname != "":
+			fluid_rows.append({
+				"fluid": fname,
+				"amount": int(fseg[1]),
+				"capacity": int(fseg[2]),
+				"temp": int(fseg[3]) if fseg.size() >= 4 else 15,
+			})
+		elif not (ptype in FLUID_PIPE_TYPES):
+			fluid_rows = _fl_rows_for(rec.unit)
+	elif has_hinfo and hinfo.get("fl") is Array and not (hinfo["fl"] as Array).is_empty():
+		for box in hinfo["fl"]:
+			if box is Dictionary:
+				var bd: Dictionary = box
+				var fname := str(bd.get("fluid", ""))
+				if fname != "":
+					fluid_rows.append({
+						"fluid": fname,
+						"amount": int(bd.get("amount", 0)),
+						"capacity": int(bd.get("capacity", 0)),
+						"temp": int(bd.get("temperature", 15)),
+					})
+	else:
+		fluid_rows = _fl_rows_for(rec.unit)
+
+	var heat_temp: Variant = heat[rec.unit] if rec.unit != 0 and heat.has(rec.unit) else null
+	if _custom_cursor != null and not cursor_label_styled:
+		if _custom_cursor.present_hover(self, hinfo if has_hinfo else {}, fluid_rows, heat_temp, mouse, delta):
+			if eff_unit != _cursor_seen_unit:
+				_cursor_seen_unit = eff_unit
+				_cursor_rebuilt_msec = now
+			return
+		if _custom_cursor.visible:
+			_custom_cursor.hide()
+			_tooltip_panel.scale = Vector2.ONE
+			_tooltip_sig = ""
+		_tooltip_panel.visible = false
+		return
+	if _custom_cursor != null and _custom_cursor.visible:
+		_custom_cursor.hide()
+		_tooltip_panel.scale = Vector2.ONE
+		_tooltip_sig = ""
+	if fluid_rows.is_empty() and heat_temp == null:
+		_tooltip_panel.visible = false
+		return
+	_tooltip_box.visible = true
+
+	var sig_parts := PackedStringArray()
+	for entry in fluid_rows:
+		var fd: Dictionary = entry
+		sig_parts.append("%s|%d|%d|%d" % [str(fd["fluid"]), int(fd["amount"]), int(fd["capacity"]), int(fd["temp"])])
+	if heat_temp != null:
+		sig_parts.append("H|%d" % int(heat_temp))
+	sig_parts.append("S|%d" % Kit.px(100))
+	var sig := ";".join(sig_parts)
+	if sig != _tooltip_sig:
+		_tooltip_sig = sig
+		_rebuild_tooltip(fluid_rows, heat_temp)
+		_tooltip_panel.reset_size()
+	var pos := mouse + Vector2(Kit.px(18), Kit.px(18))
+	var vp := get_viewport()
+	if vp != null:
+		var vp_size := vp.get_visible_rect().size
+		var tip_size := _tooltip_panel.get_combined_minimum_size()
+		if vp_size.x > 0 and tip_size.x > 0:
+			pos.x = minf(pos.x, maxf(0.0, vp_size.x - tip_size.x - Kit.px(4)))
+		if vp_size.y > 0 and tip_size.y > 0:
+			pos.y = minf(pos.y, maxf(0.0, vp_size.y - tip_size.y - Kit.px(4)))
+	_tooltip_panel.position = pos
+	_tooltip_panel.visible = true
+	if eff_unit != _cursor_seen_unit:
+		_cursor_seen_unit = eff_unit
+		_cursor_rebuilt_msec = now
+
+
+## Like Factorio's fluid amounts: 180, 1.5k, 12.4k, 25k, 1.2M.
 static func _amount(n: int) -> String:
 	if n < 1000:
 		return str(n)
+	if n >= 1000000:
+		return ("%.1f" % (n / 1000000.0)).trim_suffix(".0") + "M"
 	return ("%.1f" % (n / 1000.0)).trim_suffix(".0") + "k"
 
 

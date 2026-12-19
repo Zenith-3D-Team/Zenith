@@ -71,6 +71,44 @@ class Base(unittest.TestCase):
 
 
 class TestCompare(Base):
+    def test_frozen_uses_elapsed_interval(self):
+        # Four plates at rest on one tile, then moving, then stopped.
+        # The drawn positions are held constant over each pair.
+        def truth(shift):
+            return [(1, 1000 + i, 0.95 - 0.25 * i - shift) for i in range(4)]
+
+        self.ticks = {100: truth(0), 101: truth(0), 102: truth(0.0625), 103: truth(0.0625), 104: truth(0.0625)}
+        drawn = world(self.ticks[100], self.lanes)
+        for t, expected in [(100.0, None), (101.0, 100.0), (100.5, 100.0), (101.5, 100.0)]:
+            frames = [(0, t, None, drawn, 0), (1, t + 1, None, drawn, 16)]
+            self.assertEqual(self.run_an(frames).table()[0]["frozen_pct"], expected, t)
+
+    def test_matched_bus_edge_and_clock(self):
+        self.rects["packed-straight"] = (2, -1, 8, 1)
+        frames = self.frames(lambda f, t, d: [p for p in d if 1.5 < p[0] < 8.5])
+        an = self.run_an(frames)
+        before = an.table()[0].copy()
+        self.assertIsNone(C.matched_bus_diagnostic(an, self.ticks, {}))
+        clocks = {f: (None, t) for f, t, *_ in frames}
+        clocks[0], clocks[1] = (None, None), (None, 99)
+        result = C.matched_bus_diagnostic(an, self.ticks, clocks)
+        self.assertEqual(result["frames"], len(an.frames) - 2)
+        self.assertGreater(result["outside_item_frames"], 0)
+        self.assertGreater(result["view"]["holes_any"], 0)
+        self.assertEqual(result["inner"]["holes_any"], 0)
+        self.assertEqual(result["inner"], result["draw"])
+        self.assertEqual(an.table()[0], before)
+
+    def test_matched_bus_uses_draw_tick(self):
+        # A sparse group moves a tile within eight ticks. A full, uniform line would look identical.
+        self.ticks = {t: row[:4] for t, row in self.ticks.items()}
+        frames = [(f, t + 8, v, d[:4], ms) for f, t, v, d, ms in self.frames()]
+        an = self.run_an(frames)
+        clocks = {f: (None, t - 8) for f, t, *_ in frames}
+        result = C.matched_bus_diagnostic(an, self.ticks, clocks)
+        self.assertEqual(result["draw"]["holes_any"], 0)
+        self.assertGreater(result["inner"]["holes_any"], 0)
+
     def test_chains(self):
         self.assertEqual(len(set(self.lanes.chain.values())), 1)
         self.assertAlmostEqual(self.lanes.offset[5], 4.0)
@@ -157,6 +195,24 @@ class TestCompare(Base):
         self.assertGreater(row["backward"], 0)
         self.assertIn("backward", row["verdict"])
 
+    def test_truth_gaps_not_backward(self):
+        """(round 10) Items the truth lacks on alternate ticks (a walk's window edge) are drawn exactly: no backward
+        steps. Before, their game step was 0, so their drawn motion was paired with the item ahead (BELT_TRUTH_GAME_STEP=zero)."""
+        holey = {t: [r for r in rows if not (r[0] >= 6 and t % 2 == 1)] for t, rows in self.ticks.items()}
+        saved_ticks, saved_mode = self.ticks, C.GAME_STEP_UNKNOWN
+        try:
+            self.ticks = holey
+            # a frame every 1.1 ticks: 0.1375 tile between two frames, a little over half the 0.25 gap
+            frames = [(f, 100 + f * 1.1, [-100, -100, 100, 100], world(game_rows(100 + f * 1.1), self.lanes), f * 18)
+                      for f in range(54)]
+            row = self.run_an(frames).table()[0]
+            self.assertEqual(row["backward"], 0)
+            C.GAME_STEP_UNKNOWN = "zero"
+            old = self.run_an(frames).table()[0]
+        finally:
+            self.ticks, C.GAME_STEP_UNKNOWN = saved_ticks, saved_mode
+        self.assertGreater(old["backward"], 0)
+
     def test_gap_keeps_chain(self):
         """(gem-fix) A frame with no game data (ticks 120-121 missing) doesn't break the frame-to-frame chain by
         default (as before G0): a stretch drawn back right after the gap is a backward step; --gap-reset breaks it."""
@@ -241,6 +297,21 @@ class TestCompare(Base):
         self.assertEqual(row["untouched_rewrites"], 1)
         self.assertIn("rewrites changed untouched", row["verdict"])
 
+    def test_rewrites_v2_causes(self):
+        """The Lines engine's rewrite entries (causes 17 fate, 19 relabel, ...) reach the report by cause and result:
+        a relabel alone (result 1) is not a changing rewrite; a fate that changed an untouched lane is."""
+        flat = [120, 103 * 8 + 1, 19, 1, 1, 1, 1001, 10, 1002, 10,
+                121, 103 * 8 + 1, 17, 0, 1, 1, 1001, 10, 1001, 20,
+                122, 103 * 8 + 1, 18, 1, 0, 0]
+        rws = C.parse_rewrites(flat)
+        self.assertEqual([r["cause"] for r in rws], [19, 17, 18])
+        row = self.run_an(self.frames(), rws).table()[0]
+        by = row["rewrites_by_cause"]
+        self.assertEqual(by.get("v2 relabel / same after"), 1)
+        self.assertEqual(by.get("v2 fate / changed"), 1)
+        self.assertEqual(by.get("v2 hold / same after"), 1)
+        self.assertEqual(row["untouched_rewrites"], 1)
+
     def test_read_files(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d)
@@ -250,6 +321,16 @@ class TestCompare(Base):
             ticks, items, names = C.read_truth(p / "t.jsonl")
             self.assertEqual(ticks[5], [(1, 7, 0.0), (1, 8, 0.25)])
             self.assertEqual(items[8], ("copper-plate", 4))
+            with open(p / "tc.jsonl", "w") as f:
+                f.write(json.dumps({"chains": [[1, 2]]}) + "\n")
+                f.write(json.dumps({"t": 5, "d": 1, "l": [1, 1, 7, 64, 2, 1, 8, 32], "u": [7, 1, 1, 8, 2, 4]}) + "\n")
+                f.write(json.dumps({"t": 6, "d": 1, "l": [1, -3, 1, 1, -16], "u": []}) + "\n")
+                f.write(json.dumps({"done": 6, "names": ["iron-plate", "copper-plate"], "chains": 1}) + "\n")
+            for cmp_flag in ((False, True) if C.USE_NP else (False,)):
+                t_c, it_c, nm_c = C.read_truth(p / "tc.jsonl", compact=cmp_flag)
+                self.assertEqual(nm_c, ["iron-plate", "copper-plate"])
+                self.assertEqual(it_c[7], ("iron-plate", 1))
+                self.assertEqual(it_c[8], ("copper-plate", 4))
             with open(p / "c.jsonl", "w") as f:
                 f.write(json.dumps({"hello": 1}) + "\n")
                 f.write(json.dumps({"f": 3, "t": 5.5, "c": 1, "vr": [0, 0, 1, 1], "k": [["iron-plate", 1, 1, [256, 64]], ["copper-plate", 0, 0, [0, 0]]]}) + "\n")
@@ -259,6 +340,17 @@ class TestCompare(Base):
             self.assertEqual(frames[0][3], [(1.0, 0.25, "iron-plate", 1)])
             self.assertEqual(len(rws), 1)
             self.assertEqual(shots, [(3, "x.png")])
+            # (round 14) v2's rewrites in the side file: raw int64 [offset, count]
+            import struct
+            with open(str(p / "c.jsonl") + ".rw.bin", "wb") as f:
+                f.write(struct.pack("<12q", 5, 9, 1, 1, 0, 0, 6, 10, 2, 1, 0, 0))
+            with open(p / "c.jsonl", "a") as f:
+                f.write(json.dumps({"f": 4, "rwb": [0, 6], "t": 6.0}) + "\n")
+                f.write(json.dumps({"f": 5, "rwb": [6, 6], "t": 7.0}) + "\n")
+            frames, rws, shots, sw = C.read_client(p / "c.jsonl")
+            self.assertEqual(len(rws), 3)
+            self.assertEqual(rws[1], C.parse_rewrites([5, 9, 1, 1, 0, 0], 4)[0])
+            self.assertEqual(rws[2], C.parse_rewrites([6, 10, 2, 1, 0, 0], 5)[0])
 
     def test_game_at_interpolates(self):
         g = C.game_at(self.ticks, 120.5)
@@ -522,6 +614,206 @@ class TestComparePure(TestCompare):
 
     def tearDown(self):
         C.USE_NP = self._np
+
+
+class TestFrozenSlack(unittest.TestCase):
+    """(v2-bus-holes, --frozen-slack) frz_slack% counts a frozen frame only when the drawn lane stood within the slack
+    either side: a stop-go lane drawn 4 ticks late is frozen on its burst frames by frz% but not by frz_slack%;
+    one drawn standing throughout is frozen by both."""
+
+    def _an(self, late):
+        an = C.Analysis.__new__(C.Analysis)
+        an._frz_events = []
+        an._frz_dmove = {}
+        tl = []
+        for t in range(0, 200):
+            game_moves = (t % 20) < 4
+            if late is None:
+                drawn_moves = False
+            else:
+                drawn_moves = ((t - late) % 20) < 4
+            tl.append((float(t), drawn_moves))
+            if game_moves:
+                an._frz_events.append(("s0", "save", 7, float(t), 10, not drawn_moves))
+        an._frz_dmove[("s0", 7)] = tl
+        return an
+
+    def test_out_of_step_not_frozen(self):
+        old = C.FROZEN_SLACK
+        try:
+            C.FROZEN_SLACK = 6.0
+            an = self._an(4)
+            self.assertEqual(an.frozen_slack("s0", "save"), 0.0)
+            an = self._an(None)
+            self.assertEqual(an.frozen_slack("s0", "save"), 100.0)
+            C.FROZEN_SLACK = None
+            self.assertIsNone(an.frozen_slack("s0", "save"))
+        finally:
+            C.FROZEN_SLACK = old
+
+
+class TestHiddenUndergroundAndGates(unittest.TestCase):
+    """Task 1 & Task 3 regression tests: 482-line hidden underground IndexError, big_drops, and --compare gates."""
+
+    def test_hidden_underground_past_end_482(self):
+        """bt_save_lanes.json with 482 lines where 481-482 are underground lines 3-4 (skipped by Lanes) must not crash."""
+        meta = lanes_meta()
+        lines = list(meta["lines"])
+        # Pad lines 11..480 as regular transport belts outside x=[0..10], and 481-482 as underground hidden lanes (li=3,4).
+        for j in range(N_LINES + 1, 481):
+            x0 = 100.0 + float(j)
+            pts = [round((x0 + 1.0) * 256), round(0.25 * 256), round(x0 * 256), round(0.25 * 256)]
+            lines.append([j, 1000 + j, 1, 1, 1.0, SPEED, "transport-belt", "turbo-transport-belt", pts])
+        for j, li in ((481, 3), (482, 4)):
+            pts = [round(50.0 * 256), round(0.25 * 256), round(49.0 * 256), round(0.25 * 256)]
+            lines.append([j, 2000, li, 1, 1.0, SPEED, "underground-belt", "turbo-underground-belt", pts])
+        lanes = C.Lanes({"lines": lines}, ["packed-straight"])
+        self.assertEqual(lanes.max_j, 482)
+        self.assertEqual(max(lanes.lines), 480)
+
+        ticks = {}
+        for t in range(100, 125):
+            # Include truth items on visible lines 1..10 AND hidden underground lines 481 & 482!
+            rows = list(game_rows(t)) + [(481, 9001, 0.5), (482, 9002, 0.5)]
+            ticks[t] = rows
+        items = {1000 + n: ("iron-plate", 1) for n in range(N_LINES * 4)}
+        items[9001] = ("iron-plate", 1)
+        items[9002] = ("iron-plate", 1)
+        rects = {"packed-straight": (0, -1, 10, 1)}
+        frames = [(f, float(100 + f / 4.0), [-100, -100, 100, 100], world(game_rows(100 + f / 4.0), lanes), f * 4)
+                  for f in range(96)]
+
+        saved = C.USE_NP
+        try:
+            for use_np in ([True, False] if C.np is not None else [False]):
+                C.USE_NP = use_np
+                an = C.Analysis(lanes, ticks, items, frames, [], rects, ["packed-straight"],
+                                packed=["packed-straight"], settle_s=0.0).run()
+                row = an.table()[0]
+                self.assertEqual(row["verdict"], "PASS (ideal)")
+                self.assertAlmostEqual(row["drawn_pct"], 100.0)
+            if C.np is not None:
+                C.USE_NP = True
+                tr = C.TickRows()
+                import numpy as np
+                for t, row_list in ticks.items():
+                    tr.put(t,
+                           np.array([r[0] for r in row_list], dtype=np.int32),
+                           np.array([r[1] for r in row_list], dtype=np.int64),
+                           np.array([r[2] for r in row_list], dtype=np.float32))
+                an_c = C.Analysis(lanes, tr, items, frames, [], rects, ["packed-straight"],
+                                  packed=["packed-straight"], settle_s=0.0).run()
+                self.assertEqual(an_c.table()[0]["verdict"], "PASS (ideal)")
+        finally:
+            C.USE_NP = saved
+
+    def test_big_drops_gate(self):
+        """A changing rewrite dropping >= 3 items to [] triggers big_drops and FAILS the new gate."""
+        lanes = C.Lanes(lanes_meta(), ["packed-straight"])
+        ticks = {t: game_rows(t) for t in range(100, 125)}
+        items = {1000 + n: ("iron-plate", 1) for n in range(N_LINES * 4)}
+        rects = {"packed-straight": (0, -1, 10, 1)}
+        frames = [(f, float(100 + f / 4.0), [-100, -100, 100, 100], world(game_rows(100 + f / 4.0), lanes), f * 4)
+                  for f in range(96)]
+        # Wipe of 3 items -> [] on line 3 (key 103*8 + 1)
+        flat_wipe = [110, 103 * 8 + 1, 13, 0, 3, 0, 1001, 10, 1002, 74, 1003, 138]
+        rws_wipe = C.parse_rewrites(flat_wipe)
+        # Small drop of 2 items -> [] does not count as big_drop
+        flat_small = [110, 103 * 8 + 1, 13, 0, 2, 0, 1001, 10, 1002, 74]
+        rws_small = C.parse_rewrites(flat_small)
+
+        row_wipe = C.Analysis(lanes, ticks, items, frames, rws_wipe, rects, ["packed-straight"],
+                              packed=["packed-straight"], settle_s=0.0).run().table()[0]
+        self.assertEqual(row_wipe["big_drops"], 1)
+        self.assertTrue(row_wipe["verdict"].startswith("FAIL"))
+        self.assertIn("big-drop lane wipes", row_wipe["verdict"])
+        self.assertIn("bdrop", C.format_table([row_wipe]))
+
+        row_small = C.Analysis(lanes, ticks, items, frames, rws_small, rects, ["packed-straight"],
+                               packed=["packed-straight"], settle_s=0.0).run().table()[0]
+        self.assertEqual(row_small["big_drops"], 0)
+
+    def test_compare_regression_gate_and_invalid(self):
+        """compare_regressions catches Station U rw/s + frz% + PASS->FAIL, big_drops, and refuses INVALID runs."""
+        row_a_u = {"segment": "s0", "region": "loader-line", "drawn_pct": 100.0, "frozen_pct": 0.0,
+                   "rewrites_s": 12.7, "big_drops": 0, "verdict": "PASS (ideal)", "valid": True}
+        row_a_a = {"segment": "s0", "region": "packed-straight", "drawn_pct": 100.0, "frozen_pct": 0.0,
+                   "rewrites_s": 0.2, "big_drops": 0, "verdict": "PASS (ideal)", "valid": True}
+        row_b_u = {"segment": "s0", "region": "loader-line", "drawn_pct": 98.2, "frozen_pct": 12.4,
+                   "rewrites_s": 138.9, "big_drops": 0, "verdict": "FAIL: 12.40% of moving items drawn frozen", "valid": True}
+        row_b_a = {"segment": "s0", "region": "packed-straight", "drawn_pct": 100.0, "frozen_pct": 0.0,
+                   "rewrites_s": 0.1, "big_drops": 0, "verdict": "PASS (ideal)", "valid": True}
+
+        cmp_u = C.compare_regressions([row_a_a, row_a_u], [row_b_a, row_b_u], valid_a=True, valid_b=True)
+        self.assertEqual(cmp_u["status"], "FAIL (REGRESSION)")
+        self.assertEqual(cmp_u["exit_code"], 1)
+        joined = "\n".join(cmp_u["regressions"])
+        self.assertIn("PASS -> FAIL", joined)
+        self.assertIn("rw/s 12.7 -> 138.9", joined)
+        self.assertIn("frz% 0.0 -> 12.4", joined)
+        summary = C.format_compare_summary(cmp_u)
+        self.assertIn("COMPARE VERDICT: FAIL (REGRESSION)", summary)
+
+        # Big-drop regression alone fails even if drawn% is 100
+        row_b_bd = dict(row_a_a, big_drops=2)
+        cmp_bd = C.compare_regressions([row_a_a], [row_b_bd])
+        self.assertEqual(cmp_bd["status"], "FAIL (REGRESSION)")
+        self.assertEqual(cmp_bd["exit_code"], 1)
+
+        # INVALID run returns exit_code=2, status=INVALID, pass=None, never PASS
+        row_b_inv = dict(row_a_a, valid=False, verdict="INVALID: UPS 57.5 < 59", verdict_gates="PASS (ideal)")
+        cmp_inv = C.compare_regressions([row_a_a], [row_b_inv], valid_a=True, valid_b=False)
+        self.assertEqual(cmp_inv["status"], "INVALID")
+        self.assertIsNone(cmp_inv["pass"])
+        self.assertEqual(cmp_inv["exit_code"], 2)
+        inv_txt = C.format_compare_summary(cmp_inv)
+        self.assertIn("COMPARE VERDICT: INVALID", inv_txt)
+        self.assertNotIn("COMPARE VERDICT: PASS", inv_txt)
+
+        # Verify belt_truth_run.word / exit_code / invalid_reasons on an invalid run
+        import belt_truth_run as R
+        res_inv = {"valid": False, "pass": None, "rows": [row_b_inv],
+                   "stations": {"A": {"validity": {"why": ["UPS 57.5 < 59"]}}}}
+        self.assertEqual(R.word(res_inv), "INVALID")
+        self.assertEqual(R.exit_code(res_inv), 2)
+        self.assertEqual(R.invalid_reasons(res_inv), ["station A: UPS 57.5 < 59"])
+
+        # Clean valid A -> B improvement passes
+        cmp_ok = C.compare_regressions([row_a_a, row_a_u], [row_b_a, dict(row_a_u, rewrites_s=5.0)])
+        self.assertEqual(cmp_ok["status"], "PASS")
+        self.assertEqual(cmp_ok["exit_code"], 0)
+
+    def test_v2_draw_clock_telemetry_informational(self):
+        """draw_clock_offset_stats surfaces (t - t2[0]) median/p95 strictly info-only without altering scoring."""
+        import belt_truth_actions as BA
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "client_draw.jsonl"
+            lines = [
+                {"f": 1, "t": 105.0, "g": 120.0, "t2": [100.0, 112], "vr": [0, 0, 1, 1], "k": []},
+                {"f": 2, "t": 106.0, "g": 121.0, "t2": [100.5, 112], "vr": [0, 0, 1, 1], "k": []},
+                {"f": 3, "t": 107.0, "g": 122.0, "t2": [101.0, 112], "vr": [0, 0, 1, 1], "k": []},
+            ]
+            p.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+            clocks = BA.read_frame_clocks(p)
+            frames = [(1, 105.0, [0, 0, 1, 1], [], 10), (2, 106.0, [0, 0, 1, 1], [], 26), (3, 107.0, [0, 0, 1, 1], [], 42)]
+            dc = C.draw_clock_offset_stats(frames, clocks)
+            self.assertEqual(dc, {"lag_med": 5.5, "lag_p95": 6.0, "n": 3})
+            self.assertIsNone(C.draw_clock_offset_stats(frames, {1: (None, None)}))
+            # v1/v2 pass/fail gates stay unchanged when informational keys exist on rows.
+            fail_row = {"segment": "s0", "region": "sparse", "game_items": 100, "drawn_pct": 0.0, "strict_pct": 0.0,
+                        "phantom_pct": 100.0, "lattice_pct": 0.0,
+                        "holes": 2, "holes_any": 2, "hole_items_max": 29, "hole_tiles_max": 28.25, "hole_ticks_max": 717,
+                        "backward": 0, "setbacks": 0, "spread_max": 0.0, "untouched_rewrites": 0, "big_drops": 0,
+                        "lag_median": None, "lag_p95": None, "rewrites_s": 0.0, "rewrites_changed_s": 0.0,
+                        "bs_kb_s": None, "ups_avg": 60.0, "ups_min": 59.0, "fps_avg": 60.0, "fps_low1": 59.0,
+                        "verdict": "FAIL: drawn 0.00% < 99%", "valid": True,
+                        "v2_draw_clock_lag_med": dc["lag_med"], "v2_draw_clock_lag_p95": dc["lag_p95"]}
+            pass_row = dict(fail_row, drawn_pct=100.0, strict_pct=100.0, phantom_pct=0.0, holes=0, holes_any=0,
+                            verdict="PASS (ideal)")
+            self.assertEqual(C.compare_regressions([fail_row], [fail_row])["status"], "FAIL")
+            self.assertEqual(C.compare_regressions([pass_row], [pass_row])["status"], "PASS")
+            self.assertTrue(C.verdict(fail_row, C.GATES["other"]).startswith("FAIL"))
+            self.assertIn("PASS (ideal)", C.format_table([pass_row]))
 
 
 if __name__ == "__main__":

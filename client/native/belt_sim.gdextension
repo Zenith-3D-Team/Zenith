@@ -1,12 +1,20 @@
 ; BeltSimNative (native/belt_sim/src): belt_sim.gd in C++, used by belt_items.gd when the library is
 ; there, else belt_items.gd keeps belt_sim.gd. Loaded by scripts/native_library.gd, not by Godot at
 ; start-up (this folder's .gdignore), so a platform without its library logs no errors.
+; Windows x86_64 is built with MSVC (belt_sim/build.bat), the others with Zig (belt_sim/build_cross.py);
+; macOS's is one universal dylib (Apple Silicon and Intel), as Godot's macOS template.
 [configuration]
 entry_symbol = "belt_sim_library_init"
-compatibility_minimum = "4.7"
+compatibility_minimum = "4.8"
 
 [libraries]
 windows.debug.x86_64 = "res://native/bin/belt_sim.windows.template_release.x86_64.dll"
 windows.release.x86_64 = "res://native/bin/belt_sim.windows.template_release.x86_64.dll"
+windows.debug.arm64 = "res://native/bin/belt_sim.windows.template_release.arm64.dll"
+windows.release.arm64 = "res://native/bin/belt_sim.windows.template_release.arm64.dll"
 linux.debug.x86_64 = "res://native/bin/libbelt_sim.linux.template_release.x86_64.so"
 linux.release.x86_64 = "res://native/bin/libbelt_sim.linux.template_release.x86_64.so"
+linux.debug.arm64 = "res://native/bin/libbelt_sim.linux.template_release.arm64.so"
+linux.release.arm64 = "res://native/bin/libbelt_sim.linux.template_release.arm64.so"
+macos.debug = "res://native/bin/libbelt_sim.macos.template_release.universal.dylib"
+macos.release = "res://native/bin/libbelt_sim.macos.template_release.universal.dylib"

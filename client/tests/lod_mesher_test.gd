@@ -742,6 +742,7 @@ func _test_controller_pipeline(pal: TestPalette) -> void:
 	var h_img := Image.create(8, 8, false, Image.FORMAT_RF)
 	h_img.fill(Color(5.0, 0.0, 0.0, 1.0))
 	GroundHeight.set_field(h_img, Vector2(-64.0, -64.0), 32.0)
+	GroundHeight.flush()
 	dh.set_chunk(_make_land_chunk(0, 0))
 	for _f in 30:
 		dh.update(cam, Color(0.7, 0.8, 0.88), 0.5, false)
@@ -750,7 +751,30 @@ func _test_controller_pipeline(pal: TestPalette) -> void:
 		await process_frame
 	for child in dh.get_children():
 		if child is MeshInstance3D and child.name == "LOD_0_0_0":
-			check((child as MeshInstance3D).custom_aabb.size.y >= 4.9, "GroundHeight grows section custom_aabb vertically")
+			var mi := child as MeshInstance3D
+			var flat_aabb := mi.mesh.get_aabb()
+			check(mi.custom_aabb.position.y >= flat_aabb.position.y + 4.9
+				and mi.custom_aabb.end.y >= flat_aabb.end.y + 4.9,
+				"GroundHeight shifts section custom_aabb vertically for uniform hill (%s)" % str(mi.custom_aabb))
+	# Varying 0..5 field across LOD_0_0_0 grows vertical size (not just origin shift)
+	var h_var := Image.create(8, 8, false, Image.FORMAT_RF)
+	for py in 8:
+		for px in 8:
+			h_var.set_pixel(px, py, Color(5.0 if px >= 4 else 0.0, 0.0, 0.0, 1.0))
+	GroundHeight.set_field(h_var, Vector2(-64.0, -64.0), 32.0)
+	GroundHeight.flush()
+	dh.set_chunk(_make_land_chunk(0, 0))
+	for _f in 30:
+		dh.update(cam, Color(0.7, 0.8, 0.88), 0.5, false)
+		if int(dh.stats()["building"]) == 0 and int(dh.stats()["dirty"]) == 0:
+			break
+		await process_frame
+	for child in dh.get_children():
+		if child is MeshInstance3D and child.name == "LOD_0_0_0":
+			var mi := child as MeshInstance3D
+			var flat_aabb := mi.mesh.get_aabb()
+			check(mi.custom_aabb.size.y >= flat_aabb.size.y + 4.9,
+				"GroundHeight grows section custom_aabb vertically across varying heights (%s)" % str(mi.custom_aabb))
 	GroundHeight.clear()
 
 	# Smooth loaded-chunk mask fade: first frame fades instead of popping, full fade hides LOD 0 section, unload shows immediately
@@ -841,6 +865,7 @@ func _test_controller_pipeline(pal: TestPalette) -> void:
 	dh.handle({"t": "lod", "si": 1, "cx": 41, "cy": 0, "none": 1})
 	check(dh._missing_chunks.has(Vector2i(41, 0)), "lod none:1 records missing chunk")
 	dh.handle({"t": "lodr", "si": 1, "l": [2, 0, 4]})
+	dh._drain_pending_invalidations()
 	check(dh._mem_chunks.has(Vector2i(40, 0)) and dh._stale_chunks.has(Vector2i(40, 0)),
 		"lodr revision bump preserves _mem_chunks stand-in and marks chunk stale")
 
@@ -1025,6 +1050,8 @@ func _test_end_to_end_persistence_and_protocol() -> void:
 	var sec00_pre: Variant = dh2._sections.get(Vector3i(0, 0, 0))
 	var sec00_node_pre: Variant = sec00_pre.node if sec00_pre != null else null
 	dh2.handle({"t": "lodr", "si": 1, "q": 2, "l": [0, 0, 6]})
+	dh2._drain_pending_invalidations()
+	dh2._cache.wait_write()
 	check(not FileAccess.file_exists(sdir.path_join("r_0_0.zlod")) and FileAccess.file_exists(sdir.path_join("r_2_0.zlod")),
 		"e2e: lodr invalidation deletes stale r_0_0.zlod and keeps valid r_2_0.zlod")
 	check(dh2._mem_chunks.has(Vector2i(0, 0)) and dh2._stale_chunks.has(Vector2i(0, 0)) and dh2._mem_chunks.has(Vector2i(32, 0)),

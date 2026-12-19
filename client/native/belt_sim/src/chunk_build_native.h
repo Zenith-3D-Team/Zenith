@@ -45,14 +45,18 @@ public:
 			const Array &merge, const Array &far) const;
 	// --walk-shape: a record's shape key without its variant index (proto id, dir and the extra values that pick its
 	// model), or -1 when it can't be packed exactly or has an extra key that may change its model.
-	int64_t shape_base(Object *rec) const;
+	int64_t shape_base(Object *rec, bool ore = false) const;
 	// The full shape key: shape_base with the variant index `count` variants give its VARIANT_KEY seed, or -1.
-	int64_t shape_key(Object *rec, int64_t count) const;
+	int64_t shape_key(Object *rec, int64_t count, bool ore = false) const;
 	// --tree-shape (night-perf iteration 4): a tree's transform as chunk_view.gd _model_transform makes it from its
 	// `fixed` (hash) and `pos`: NatureLooks.placed with `looks` ([cum PackedFloat32Array, shapes]), else (null) the
 	// plain yaw and size; its turn from `yaws` (chunk_view.gd yaw_table, the engine's sin/cos) when it holds 65,536 x 4.
 	// collect_rows takes ctx[9] (shape key -> [mesh, parts, looks or null]) and ctx[10] (the yaw table) for trees.
 	Transform3D tree_xform(const Vector2i &fixed, const Vector2 &pos, const Variant &looks, const PackedFloat32Array &yaws) const;
+	// --native-walk-ext: 1 when this library's collect_rows takes rocks, ore tiles (plain and scattered), and the
+	// records with covers or belt ends (ctx[11] the ore rocks' `scattered`, ctx[12] the pieces still to add).
+	int64_t walk_ext() const;
+	Vector3 stack_tip(const Array &p_surfaces) const;
 
 
 protected:

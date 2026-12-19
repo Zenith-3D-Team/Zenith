@@ -1,5 +1,5 @@
 # --- G1c: walk_far_fix & walk_load_prio (/f3d-bs) ------------------------------------------------------------
-# Bridge Fix C2 (walk_far_fix, default off): an unloaded chunk inside `sq` keeps `far.done[key]` only when
+# Bridge Fix C2 (walk_far_fix, default on): an unloaded chunk inside `sq` keeps `far.done[key]` only when
 # `far.sent[key]` is already non-nil; otherwise `far.done[key] = nil` so when `sq` shrinks or moves away,
 # the chunk is queued immediately for `bfar` instead of being skipped for `bfar_safety`.
 # Bridge Fix C3 (walk_load_prio, default off; only for a client whose hello says `wlp`): refreshes `b.thin` /
@@ -15,10 +15,12 @@ def _set_bs_opt(cmd):
     return lua.eval('function(c) return package.loaded["scripts.belt_sim"].option_command(c) end')(cmd)
 
 
-# Default-OFF checks.
+# Default checks.
 _opt_init = lua.eval('package.loaded["scripts.belt_sim_options"]')
-check(_opt_init.OPTIONS.walk_far_fix is False, "walk_far_fix defaults to false")
+check(_opt_init.OPTIONS.walk_far_fix is True, "walk_far_fix defaults to true")
 check(_opt_init.OPTIONS.walk_load_prio is False, "walk_load_prio defaults to false")
+check(int(_opt_init.OPTIONS.walk_lead) == 0, "walk_lead defaults to 0")
+check(int(_opt_init.OPTIONS.walk_scan_finds) == 2, "walk_scan_finds defaults to 2")
 
 # (The steady queue's place before and after a tick: the segment's kind, its index and cursor, and the round's start.)
 _WP_POS = """function()
@@ -64,6 +66,10 @@ def _wp_norm(m):
             out.append([sl[i], sl[i + 1], n] + [[sl[i + 3 + j * 4], sl[i + 5 + j * 4], sl[i + 6 + j * 4]] for j in range(n)])
             i += 3 + n * 4
         m["sl"] = out
+    pf = m.get("pf")
+    if isinstance(pf, list):
+        # (`pf` hashes depend on registry item ids assigned per fresh_world().)
+        m["pf"] = [0 if i % 5 == 4 else v for i, v in enumerate(pf)]
     return json.dumps(m, sort_keys=True)
 
 
@@ -77,7 +83,11 @@ def _run_walk_prio(prio_on, wlp=True, log=None):
     _set_bs_opt("far_tier off")
     _set_bs_opt("quiet_pc off")
     _set_bs_opt("extra_spread off")
+    _set_bs_opt("det_tail_opt off")
     _bs_mod.pc_every = 1  # Ensure queue_drift emits `pc` checks every round.
+    # walk_load_prio alone: call_pace (default on) caps the walk floor by budget pressure at budget 50
+    # (belt_sim_options.walk_load_cap, pinned in slice 13), which would mask the on/off difference here.
+    g.storage.f3d_perf = lua.table_from({"call_pace": False})
 
     # Packed run near focus (-40.5, 0.5) so `pc` and `bre` -> `read_runs` have steady sweep work.
     near_belts = []
@@ -184,6 +194,7 @@ def _run_walk_prio(prio_on, wlp=True, log=None):
     pc_walk = int(_bs_mod.counts.pc) - c_pc0
     _bs_mod.load_cap = None
     _bs_mod.pc_every = 32
+    _set_bs_opt("det_tail_opt default")
     return {
         "saw_mid": saw_mid,
         "thin_mid": thin_mid,
@@ -316,3 +327,35 @@ check(wff_off["done_inside"] is not None and (1, 0) not in wff_off["got_bfar"],
 check(wff_on["done_inside"] is None and (1, 0) in wff_on["got_bfar"],
       f"walk_far_fix=on: unsent chunk inside sq kept far.done nil and received bfar promptly ({wff_on})")
 print(f"  walk_far_fix off={wff_off} on={wff_on}")
+
+
+# 3. walk_lead and walk_scan_finds options toggle cleanly and sustained focus motion shifts lead forward.
+fresh_world()
+_wl_opts = lua.eval('package.loaded["scripts.belt_sim_options"]')
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 2})
+res_wl = str(_set_bs_opt("walk_lead 8")[1])
+check("walk_lead 8 (set)" in res_wl, f"walk_lead accepts valid integer ({res_wl[:120]})")
+check(int(_wl_opts.O.walk_lead) == 8, f"walk_lead updated to 8 ({_wl_opts.O.walk_lead})")
+res_ws = str(_set_bs_opt("walk_scan_finds 4")[1])
+check("walk_scan_finds 4 (set)" in res_ws, f"walk_scan_finds accepts valid integer ({res_ws[:120]})")
+check(int(_wl_opts.O.walk_scan_finds) == 4, f"walk_scan_finds updated to 4 ({_wl_opts.O.walk_scan_finds})")
+res_wld = str(_set_bs_opt("walk_lead default")[1])
+check("walk_lead 0" in res_wld and int(_wl_opts.O.walk_lead) == 0, f"walk_lead default is 0 ({_wl_opts.O.walk_lead})")
+res_wsd = str(_set_bs_opt("walk_scan_finds default")[1])
+check("walk_scan_finds 2" in res_wsd and int(_wl_opts.O.walk_scan_finds) == 2, f"walk_scan_finds default is 2 ({_wl_opts.O.walk_scan_finds})")
+_set_bs_opt("walk_lead 12")
+_set_bs_opt("walk_scan_finds 6")
+
+send({"t": "hello", "v": 1, "sid": "wl", "w": 1, "z": 1, "bl": 1, "bs": 1})
+send({"t": "bfar", "r": 0, "n": 64, "m": 0})
+send({"t": "focus", "x": fixed(0.0), "y": fixed(0.0), "r": 64})
+tick(2)
+take()
+for step_x in (2, 4, 6, 8, 10, 12):
+    send({"t": "focus", "x": fixed(float(step_x)), "y": fixed(0.0), "r": 64})
+    tick(1)
+    take()
+wl_bs = g.storage.f3d.bs
+wl_fx = wl_bs and ((wl_bs.scanning and wl_bs.scanning.fx) or (wl_bs.scan and wl_bs.scan.fx))
+check(wl_bs is not None and int(wl_bs.move_ticks or 0) >= 3 and int(wl_fx or 0) > 12,
+      f"walk_lead shifts scan focus ahead on sustained movement (fx={wl_fx}, move_ticks={wl_bs and wl_bs.move_ticks})")

@@ -126,17 +126,15 @@ func _run() -> void:
 
 	_per_chunk(far, cvs)
 	var by_mode := {}
-	for mode: String in ["main", "native", "job"]:
-		by_mode[mode] = await _collect_all(w, far, cvs, mode)
 	for mode: String in ["native", "job"]:
-		check(by_mode[mode] == by_mode["main"], "_collect with --far-gather=%s gives the GDScript's groups (%d chunks)" % [mode, cvs.size()])
+		by_mode[mode] = await _collect_all(w, far, cvs, mode)
+	check(by_mode["job"] == by_mode["native"], "_collect with --far-gather=job matches --far-gather=native (%d chunks)" % cvs.size())
 	_parked(far, cvs)
 	_synthetic()
 	var meshes := {}
-	for mode: String in ["main", "job", "native"]:
+	for mode: String in ["job", "native"]:
 		meshes[mode] = await _pipeline(w, far, cvs, mode)
-	for mode: String in ["native", "job"]:
-		check(meshes[mode] == meshes["main"], "merged meshes with --far-gather=%s byte-equal to main's" % mode)
+	check(meshes["job"] == meshes["native"], "merged meshes with --far-gather=job byte-equal to native's")
 	FarChunks.gather_mode = "job"
 	print("far_gather_job_test: %d checks, %d failed" % [_checks, _fails])
 	print("FAR_GATHER_JOB_TEST %s" % ("PASS" if _fails == 0 else "FAIL"))
@@ -165,7 +163,38 @@ static func _state_bytes(s: FarChunks.State) -> Array:
 	return [_groups_bytes(s.groups), tinted, nature]
 
 
-## 1: per chunk, the GDScript against FarGatherNative put in before and after the slow records; times.
+## Reference fill_from_lists spec in GDScript for verifying FarGatherNative on busy chunks.
+static func _ref_fill_from_lists(far: FarChunks, cv: ChunkView, s: FarChunks.State) -> bool:
+	var lists = cv.get("draw_lists")
+	if lists == null or cv.building or far.world == null:
+		return false
+	var dirty = far.world.get("_dirty")
+	if dirty is Dictionary and (dirty as Dictionary).get(cv.coord, false) == true:
+		return false
+	if not cv.lists_valid(far.world.protos, null):
+		return false
+	for mesh: Mesh in lists.far_xf:
+		var ptype: String = lists.far_type[mesh]
+		if FarChunks._kept_type(ptype) or not FarChunks.bakeable(mesh):
+			continue
+		var xforms: Array = lists.far_xf[mesh]
+		if s.groups.has(mesh):
+			for x: Transform3D in xforms:
+				FarChunks._add(s, mesh, x)
+		else:
+			s.groups[mesh] = xforms
+			s.shared[mesh] = true
+		if ptype == "tree" or ptype == "plant":
+			s.nature[mesh] = true
+		for part: ModelLibrary.AnimPart in lists.far_parts[mesh]:
+			if part.lit or part.mesh == null or not FarChunks.bakeable(part.mesh):
+				continue
+			for x: Transform3D in xforms:
+				FarChunks._add(s, part.mesh, Transform3D(Basis.IDENTITY, x.origin) if part.upright else x)
+	return true
+
+
+## 1: per chunk, the GDScript reference against FarGatherNative put in before and after the slow records; times.
 func _per_chunk(far: FarChunks, cvs: Array) -> void:
 	var t_gd := 0
 	var t_job_main := 0
@@ -180,7 +209,7 @@ func _per_chunk(far: FarChunks, cvs: Array) -> void:
 		for cv: ChunkView in cvs:
 			var ref := FarChunks.State.new()
 			var t0 := Time.get_ticks_usec()
-			var ok := far.fill_from_lists(cv, ref)
+			var ok := _ref_fill_from_lists(far, cv, ref)
 			for rec in (cv.draw_lists.far_slow if ok else cv.entities.values()):
 				far._gather(cv, ref, rec)
 			t_gd += Time.get_ticks_usec() - t0
@@ -325,7 +354,7 @@ func _parked(far: FarChunks, cvs: Array) -> void:
 	FarChunks.gather_mode = "job"
 	var cv: ChunkView = cvs[0]
 	var ref := FarChunks.State.new()
-	var ok := far.fill_from_lists(cv, ref)
+	var ok := _ref_fill_from_lists(far, cv, ref)
 	for rec in (cv.draw_lists.far_slow if ok else cv.entities.values()):
 		far._gather(cv, ref, rec)
 	var before := JobPool.pending()

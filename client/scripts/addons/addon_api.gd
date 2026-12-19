@@ -45,7 +45,9 @@ const AddonCreatures := preload("res://scripts/addons/addon_creatures.gd")
 const AddonJobs := preload("res://scripts/addons/addon_jobs.gd")
 const AddonFx := preload("res://scripts/addons/addon_fx.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
-const NATIVE_CLASSES := ["BiterRagdollNative", "BiterGoreNative", "AcidGooNative", "BiterAnimNative"]
+const SAFE_NATIVE_CLASSES := ["BiterRagdollNative", "BiterGoreNative", "AcidGooNative", "BiterAnimNative", "WeatherNative", "CinematicCameraNative"]
+const NATIVE_CLASSES := SAFE_NATIVE_CLASSES
+const SAFE_NATIVE_ENTRY_CLASSES := AddonLoader.SAFE_NATIVE_ENTRY_CLASSES
 
 ## A game started (the world is being received) or ended (back to the menu).
 signal game_started
@@ -58,7 +60,7 @@ signal cue_changed(tick: int)
 var version := AddonLoader.API_VERSION
 ## The add-on API with its additions within the version (1.1: settings, view.keep_drawing; 1.2:
 ## terrain; 1.3: shaders; 1.6: world.hold_chunks, view.full_detail, view.screenshot; 1.7: character,
-## camera.mode, game, addons, sound; 1.8: weather; 1.9: creatures; 1.91: world.tick, smooth_tick, cue_tick; 1.92: cue_changed, a cue set by the game; 1.93: native_class; 1.94: world.prepare_view, release_view, mark_cut; 1.95: creatures.make_ragdoll_part_nodes; 1.96: jobs; 1.97: fx). Check it before using a newer call to keep working on a Zenith with 1.0:
+## camera.mode, game, addons, sound; 1.8: weather; 1.9: creatures; 1.91: world.tick, smooth_tick, cue_tick; 1.92: cue_changed, a cue set by the game; 1.93: native_class; 1.94: world.prepare_view, release_view, mark_cut; 1.95: creatures.make_ragdoll_part_nodes; 1.96: jobs; 1.97: fx; 1.98: ui.set_hover_provider). Check it before using a newer call to keep working on a Zenith with 1.0:
 ## `if api.get("level") != null and api.level >= 1.1`.
 var level := AddonLoader.API_LEVEL
 ## Zenith's own version, for messages.
@@ -183,13 +185,21 @@ func _let_go() -> void:
 
 
 ## (1.93) An instance of one of Zenith's native (C++) classes, for an add-on's hot loops: only
-## `BiterRagdollNative`, `BiterGoreNative`, `AcidGooNative` and `BiterAnimNative` are given out; null for any other
-## name, for a class this Zenith's library lacks, where the library is not there (Linux, macOS, ARM64) or
-## `--enemies-native=off`. Main thread only. The add-on keeps its own GDScript for null.
+## SAFE_NATIVE_CLASSES are given out; null for any other name, where the library can't load, or (all but WeatherNative)
+## with `--enemies-native=off`. Main thread only. An add-on with no GDScript of its own asks for API 1.98 (Zenith 0.3.3,
+## which has the library on every platform); one that runs on older Zeniths keeps its GDScript for null.
+static func is_allowed_native_class(cls: String) -> bool:
+	return cls in SAFE_NATIVE_CLASSES
+
+
+static func is_allowed_native_entry(cls: String) -> bool:
+	return AddonLoader.is_allowed_native_entry(cls)
+
+
 func native_class(cls: String) -> Object:
-	if cls not in NATIVE_CLASSES:
+	if not is_allowed_native_class(cls):
 		return null
-	if "--enemies-native=off" in OS.get_cmdline_user_args():
+	if cls != "WeatherNative" and "--enemies-native=off" in OS.get_cmdline_user_args():
 		return null
 	if not NativeLibrary.ensure() or not ClassDB.class_exists(cls):
 		return null

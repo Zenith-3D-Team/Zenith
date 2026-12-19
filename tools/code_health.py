@@ -1530,6 +1530,30 @@ def print_terminal_report(report: dict[str, Any], baseline: dict[str, Any] | Non
                 f"fail {cl['recent_fail_pct']}%, flaky {cl['recent_flaky_pct']}%  |  "
                 f"ui_test full: med {cl['ui_test_median_s']}s, max {cl['ui_test_max_s']}s / 300s watchdog"
             )
+    re_rep = report.get("rule_enforcement")
+    if re_rep:
+        print("\n--- Rule Enforcement (non-scoring) ---")
+        if re_rep.get("available"):
+            counts = ", ".join(f"{k}={v}" for k, v in sorted((re_rep.get("by_rule") or {}).items()) if v) or "none"
+            print(
+                f"  Total violations: {re_rep['total_violations']}  |  "
+                f"Failing (net-new vs {re_rep.get('baseline_label', 'none')}): {re_rep['failing_violations']}  |  "
+                f"Active: {counts}"
+            )
+        else:
+            print(f"  unavailable ({re_rep.get('error', 'missing')})")
+    fv_rep = report.get("formal_verification")
+    if fv_rep:
+        print("\n--- Formal Verification Drift (non-scoring) ---")
+        if fv_rep.get("available"):
+            drifted = fv_rep.get("drifted") or []
+            print(
+                f"  Drift status: {fv_rep['drift_status']}  |  "
+                f"Verifiers tracked: {fv_rep['verifier_count']}  |  "
+                f"Drifted: {', '.join(drifted) if drifted else 'none'}"
+            )
+        else:
+            print(f"  unavailable ({fv_rep.get('error', 'missing')})")
     print()
 
 
@@ -1792,6 +1816,69 @@ renderSim();
 # CLI
 # ---------------------------------------------------------------------------
 
+def _collect_rule_enforcement(root: pathlib.Path, compare_rev: str | None = None) -> dict[str, Any]:
+    """Run tools/rule_enforcer.py (non-scoring) and return a compact summary."""
+    mod_path = root / "tools" / "rule_enforcer.py"
+    if not mod_path.is_file():
+        return {"available": False, "error": "tools/rule_enforcer.py not found"}
+    try:
+        spec = importlib.util.spec_from_file_location("_zenith_rule_enforcer", mod_path)
+        if spec is None or spec.loader is None:
+            return {"available": False, "error": "cannot load rule_enforcer"}
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        violations = mod.run_rules(root)
+        by_rule = mod.counts_by_rule(violations)
+        failing = violations
+        baseline_label = "strict"
+        if compare_rev:
+            base_viols = mod._extract_git_rev_violations(root, compare_rev, mod.ALL_RULES)
+            failing, _suppressed = mod.diff_against_baseline(
+                violations, [v.normalized_key() for v in base_viols]
+            )
+            baseline_label = compare_rev
+        return {
+            "available": True,
+            "total_violations": len(violations),
+            "failing_violations": len(failing),
+            "baseline_label": baseline_label,
+            "by_rule": by_rule,
+        }
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+
+
+def _collect_formal_drift(root: pathlib.Path) -> dict[str, Any]:
+    """Run tools/formal/registry.py covered-file drift check (non-scoring)."""
+    reg_path = root / "tools" / "formal" / "registry.py"
+    manifest_path = root / "tools" / "formal" / "manifest.json"
+    if not reg_path.is_file() or not manifest_path.is_file():
+        return {"available": False, "error": "tools/formal/registry.py or manifest.json not found"}
+    try:
+        formal_dir = str(reg_path.parent)
+        if formal_dir not in sys.path:
+            sys.path.insert(0, formal_dir)
+        spec = importlib.util.spec_from_file_location("_zenith_formal_registry", reg_path)
+        if spec is None or spec.loader is None:
+            return {"available": False, "error": "cannot load formal/registry.py"}
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        manifest = mod.load_manifest(manifest_path)
+        drift = mod.detect_drift(manifest, root)
+        drifted = sorted({v for vs in drift.get("affected_verifiers", {}).values() for v in vs})
+        return {
+            "available": True,
+            "drift_status": drift.get("status", "UNKNOWN"),
+            "sync_commit": drift.get("sync_commit", ""),
+            "verifier_count": len(manifest.get("verifiers", {})),
+            "drifted": drifted,
+        }
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rev", help="score a git revision instead of the current working tree")
@@ -1803,6 +1890,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--html", nargs="?", const="__DEFAULT__", help="write standalone HTML dashboard")
     ap.add_argument("--json", action="store_true", help="print full JSON report to stdout")
     ap.add_argument("--no-local", action="store_true", help="skip local git worktree / check-log telemetry")
+    ap.add_argument("--rules", action="store_true", help="attach non-scoring rule_enforcer.py violation summary")
+    ap.add_argument("--formal-drift", action="store_true", help="attach non-scoring formal verification drift summary")
     ap.add_argument("--min-score", type=float, help="exit 1 if deterministic score is below this threshold")
     args = ap.parse_args(argv)
 
@@ -1822,6 +1911,11 @@ def main(argv: list[str] | None = None) -> int:
             if snap.get("commit") != report.get("commit") or report.get("dirty"):
                 baseline = snap
                 break
+
+    if args.rules and not args.rev:
+        report["rule_enforcement"] = _collect_rule_enforcement(REPO, compare_rev=args.compare)
+    if args.formal_drift and not args.rev:
+        report["formal_verification"] = _collect_formal_drift(REPO)
 
     snapshots = load_history(hist_path)
     if args.record:

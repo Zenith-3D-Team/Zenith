@@ -11,6 +11,12 @@ extends Control
 ## get none. Only the log's new bytes are read, every POLL_MSEC; shown at least MIN_SHOW_MSEC so a
 ## small map's quick save is seen; given up after STUCK_MSEC without "Saving finished".
 ## Off with --autosave-indicator=off.
+##
+## The log is read on a job thread (job_pool.gd, FAR lane): opening the server's log, a file another process
+## is writing, took 0.4-3.7 ms alone and 7-18 ms in a walk on the laptop (stutter probe, --probe-deep), four
+## times a second. main.gd's log_spec says which log; the job opens it, reads what is new and, for a local
+## server, checks every LOCAL_CHECK_MSEC whose log it is; the main thread only takes the lines.
+## `--autosave-poll=main`: read on the main thread every poll, as before.
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Switches := preload("res://scripts/switches.gd")
@@ -23,11 +29,24 @@ const STUCK_MSEC := 10 * 60 * 1000
 const TEXT := "Saving the map"
 ## How much of a local server's log head is read to see whose it is (its "Program arguments" line).
 const HEAD_BYTES := 4096
+## How often the job looks again whose log a local server's is.
+const LOCAL_CHECK_MSEC := 5000
+const JobPool := preload("res://scripts/world/job_pool.gd")
+
+## --autosave-poll=main: the log read on the main thread (poll()), as before.
+static var on_job := not Switches.has("--autosave-poll=main")
 
 static var enabled := Switches.on("--autosave-indicator")
 
+## Fired when a watched server autosave finishes ("Saving finished") with its name (`_autosave1`).
+signal autosave_finished(autosave_name: String)
+
 ## -> String: the server log to watch, "" for none (main.gd: the menu's server's, or a local one's).
 var log_path := Callable()
+## -> String, for the job: a log's path, "local|<port>|<log path>" (local_spec()) for a local server's log if
+## its head names that bridge port, or "" for none (main.gd's _server_log_spec, resolved on the main thread).
+## Unset: log_path, called on the main thread.
+var log_spec := Callable()
 ## The server is autosaving now (as the log says).
 var saving := false
 ## The save it writes (`_autosave1`).
@@ -41,6 +60,45 @@ var _partial := ""
 var _since := 0
 var _hide_at := 0
 var _next_poll := 0
+var _read := LogRead.new()
+var _job := -1
+
+
+## One read of the log on a job thread. Main sets `spec`, `offset` and `now` and leaves it alone until the
+## job is done; the job sets `path`, `length` and `text` (the bytes from `offset`, when the log has more).
+class LogRead extends RefCounted:
+	var spec := ""
+	var offset := -1
+	var now := 0
+	var path := ""
+	var length := -1
+	var text := ""
+	var _local_key := ""
+	var _local_path := ""
+	var _local_at := -1000000
+	var names_port := Callable()  # log_names_port (a static func: only the file, no Settings or Paths)
+
+	func run() -> void:
+		path = spec
+		if spec.begins_with("local|"):
+			if spec != _local_key or now - _local_at >= LOCAL_CHECK_MSEC:
+				_local_key = spec
+				_local_at = now
+				var parts := spec.split("|", true, 2)
+				var named := parts.size() == 3 and names_port.is_valid() and bool(names_port.call(parts[2], int(parts[1])))
+				_local_path = parts[2] if named else ""
+			path = _local_path
+		length = -1
+		text = ""
+		if path == "":
+			return
+		var f := FileAccess.open(path, FileAccess.READ)
+		if f == null:
+			return
+		length = f.get_length()
+		if offset >= 0 and length > offset:
+			f.seek(offset)
+			text = f.get_buffer(length - offset).get_string_from_utf8()
 
 
 func _init() -> void:
@@ -61,6 +119,7 @@ func _init() -> void:
 	_box.add_child(_label)
 	add_child(_box)
 	_box.visible = false
+	_read.names_port = Callable(get_script(), &"log_names_port")
 
 
 func _ready() -> void:
@@ -72,7 +131,56 @@ func _process(_delta: float) -> void:
 	if now < _next_poll:
 		return
 	_next_poll = now + POLL_MSEC
-	poll(now)
+	if on_job:
+		poll_job(now)
+	else:
+		poll(now)
+
+
+## A read still running is let go, not waited for (a stalled open would hold the exit): the job holds `_read`
+## (submit's hold), so it finishes on its own.
+func _exit_tree() -> void:
+	if _job >= 0:
+		JobPool.release(_job)
+		_job = -1
+
+
+## The job way: takes the last read if it is done, and starts the next. A read still running is left for the
+## next poll (the box waits a poll, at most 0.25 s, never the frame).
+func poll_job(now: int) -> void:
+	if _job >= 0:
+		if not JobPool.is_done(_job):
+			return
+		JobPool.wait(_job)
+		_job = -1
+		_take(_read.path, _read.length, _read.text, now)
+	var spec := str(log_spec.call()) if log_spec.is_valid() else (str(log_path.call()) if log_path.is_valid() else "")
+	_read.spec = spec
+	_read.offset = _offset if _read.path == _path else -1
+	_read.now = now
+	_job = JobPool.submit(Callable(_read, &"run"), JobPool.FAR, "autosave log", _read)
+
+
+## A read's result: `p` the log ("" none), `n` its length (-1 unreadable), `text` its bytes from _offset.
+func _take(p: String, n: int, text: String, now: int) -> void:
+	if p != _path:
+		_path = p
+		_offset = -1
+		_partial = ""
+		saving = false
+	if p != "" and n >= 0:
+		if _offset < 0 or n < _offset:
+			_offset = n
+		elif n > _offset:
+			var all := _partial + text
+			_offset = n
+			var cut := all.rfind("\n")
+			_partial = all.substr(cut + 1) if cut >= 0 else all
+			if cut >= 0:
+				feed(all.substr(0, cut), now)
+	if saving and now - _since > STUCK_MSEC:
+		saving = false
+	_box.visible = saving or now < _hide_at
 
 
 ## Reads what the log has added since the last poll and shows or hides the box.
@@ -104,13 +212,17 @@ func poll(now: int) -> void:
 
 ## Takes whole log lines: an autosave starting or finishing.
 func feed(text: String, now: int) -> void:
+	var was_saving := saving
 	var state := scan(text, saving, save_name)
-	if int(state[2]) > 0:
+	var begun := int(state[2])
+	if begun > 0:
 		_since = now
 		_hide_at = now + MIN_SHOW_MSEC  # a quick save is still seen
 	saving = bool(state[0])
 	save_name = str(state[1])
 	_label.text = TEXT
+	if (was_saving or begun > 0) and not saving and save_name != "" and text.contains("Saving finished"):
+		autosave_finished.emit(save_name)
 
 
 ## [saving, save name, autosaves begun] after these log lines, from `was` and `name`: "Saving to _autosave<n> ..."
@@ -135,7 +247,16 @@ static func scan(text: String, was: bool, name: String) -> Array:
 	return [on, n, begun]
 
 
+## The job's spec for a local server's log: "local|<port>|<data dir>/factorio-current.log", "" for a server
+## on another PC. Main thread only (data_dir from Paths.server_data_dir()).
+static func local_spec(host: String, port: int, data_dir: String) -> String:
+	if host != "127.0.0.1" and host != "localhost" and host != "::1":
+		return ""
+	return "local|%d|%s" % [port, data_dir.path_join("factorio-current.log")]
+
+
 ## A local server's log when it is the one on `port` (its arguments name `--enable-lua-udp <port>`), else "".
+## Main thread only (Paths.server_data_dir()): --autosave-poll=main's way.
 static func local_log_for(host: String, port: int) -> String:
 	if host != "127.0.0.1" and host != "localhost" and host != "::1":
 		return ""

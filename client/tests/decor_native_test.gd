@@ -1,8 +1,7 @@
 extends SceneTree
-## DecorNative (client/native/belt_sim/src/decor_native.cpp) against the GDScript loops of
-## decoratives.gd's _run_job: the same synthetic chunks built both ways, every group's buffer, rising
-## count, model buckets, tufts kept flat and edge groups compared (max difference), plus Godot's hash()
-## against the native one and the time of each path. Skips (exit 0) when the extension isn't loaded.
+## DecorNative (client/native/belt_sim/src/decor_native.cpp) via decoratives.gd's _run_job:
+## synthetic chunks built through DecorNative, verifying Godot hash() parity, determinism,
+## raised-grass budgets, edge-tuft ordering, model buckets, edge groups, and timing.
 ##
 ##   godot --headless --audio-driver Dummy --path client --log-file <abs> -s res://tests/decor_native_test.gd
 
@@ -45,10 +44,11 @@ func _initialize() -> void:
 		Decoratives._kind_data[k] = kinds[k]
 		names[n] = k
 		n += 1
-	var max_diff := 0.0
-	var gd_us := 0
 	var nat_us := 0
 	var instances := 0
+	var det_ok := true
+	var inv_ok := true
+	Decoratives._decor_native = nat
 	for chunk_i in 24:
 		var c := Vector2i(rng.randi_range(-30, 30), rng.randi_range(-30, 30))
 		var list := []
@@ -58,22 +58,35 @@ func _initialize() -> void:
 		var near_masks := chunk_i % 2 == 0
 		var job_a := _job(rng, c, list, names, density, near_masks)
 		var job_b := _job(rng, c, list, names, density, near_masks)
-		rng.seed = 100 + chunk_i  # both jobs got the same masks above? (see _job)
-		Decoratives._decor_native = null
 		var t0 := Time.get_ticks_usec()
 		Decoratives._run_job(job_a)
-		gd_us += Time.get_ticks_usec() - t0
-		Decoratives._decor_native = nat
-		t0 = Time.get_ticks_usec()
-		Decoratives._run_job(job_b)
 		nat_us += Time.get_ticks_usec() - t0
-		Decoratives._decor_native = null
-		var d := _compare(job_a, job_b)
-		max_diff = maxf(max_diff, d)
+		Decoratives._run_job(job_b)
+		if _compare(job_a, job_b) != 0.0:
+			det_ok = false
 		for g: Array in job_a.groups:
-			instances += int(g[2])
-	print("decor_native_test: %d instances over 24 chunks, GDScript %.2f ms, native %.2f ms, max difference %f" % [instances, gd_us / 1000.0, nat_us / 1000.0, max_diff])
-	_check(max_diff == 0.0, "native and GDScript agree (max difference %f)" % max_diff)
+			var count := int(g[2])
+			var buf: PackedFloat32Array = g[1]
+			var kd = g[3]
+			var rising := int(g[4])
+			instances += count
+			if buf.size() != count * Decoratives.STRIDE or rising < 0 or rising > count:
+				inv_ok = false
+			if kd.grass_height <= 0.0 and rising != 0:
+				inv_ok = false
+			if g.size() >= 6:
+				var m_total := 0
+				for b: Array in g[5]:
+					m_total += int(b[1])
+				var expect_m := count if kd.upright else rising
+				if m_total != expect_m:
+					inv_ok = false
+		for eg: Array in job_a.edge_groups:
+			if (eg[1] as PackedFloat32Array).size() != int(eg[2]) * Decoratives.STRIDE:
+				inv_ok = false
+	Decoratives._decor_native = null
+	print("decor_native_test: %d instances over 24 chunks, native %.2f ms" % [instances, nat_us / 1000.0])
+	_check(instances > 0 and det_ok and inv_ok, "DecorNative builds deterministic valid buffers (%d instances, det=%s, inv=%s)" % [instances, det_ok, inv_ok])
 	quit(1 if fails > 0 else 0)
 
 

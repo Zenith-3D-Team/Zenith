@@ -54,6 +54,7 @@ var _pieces := {}
 static var _piece_tiles := {}
 var _last_c := Vector2i(1 << 30, 1 << 30)
 var _last_grid := PackedByteArray()
+var _nat_rev := 1
 
 
 func _init(w = null) -> void:
@@ -76,12 +77,21 @@ func begin() -> void:
 		for dy in range(-1, 2):
 			for dx in range(-1, 2):
 				_merged.erase(c + Vector2i(dx, dy))
+	if not stale.is_empty():
+		_nat_rev += 1
 	if not stale.is_empty() or _pieces.size() > MAX_PIECES:
 		_pieces.clear()
 	if _grids.size() > MAX_GRIDS:
 		_grids.clear()
 		_merged.clear()
+		_nat_rev += 1
 	_last_c = Vector2i(1 << 30, 1 << 30)
+
+
+## Pushes cached chunk grids to RailPlannerNative when owner or revision changed.
+func sync_native(nat: Object) -> void:
+	if int(nat.call("obstacles_owner")) != get_instance_id() or int(nat.call("obstacles_rev")) != _nat_rev:
+		nat.call("set_obstacles", _merged, get_instance_id(), _nat_rev)
 
 
 ## Whether something stands on this tile: an entity in the way, water, or empty space.

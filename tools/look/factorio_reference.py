@@ -35,7 +35,9 @@ import safe_delete  # noqa: E402
 
 EXE = pathlib.Path(factorio_install.exe())
 WORK = ROOT / "art-src" / "look"
-GODOT = os.environ.get("GODOT", "godot")  # Godot 4.4+ on PATH, or $GODOT
+import check  # noqa: E402
+
+GODOT = check.godot_path() or "godot"  # Godot 4.8: $GODOT, else our 4.8 build (check.py godot_path)
 PORTS = (36420, 36421, 36422, 36424)
 SIZE = (1600, 900)
 # Noon, then Factorio's dusk (control.lua takes the same).

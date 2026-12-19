@@ -12,14 +12,31 @@ extends RefCounted
 ## `--pipe-insides=off` leaves models untouched (docs/RUNNING.md).
 
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 static var enabled := Switches.on("--pipe-insides")
 const META := &"f3d_pipe_insides"
 const WELD := 0.0005
+static var _wa_mutex := Mutex.new()
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	_wa_mutex.lock()
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	var out: Object = _wa_native
+	_wa_mutex.unlock()
+	return out
 
 
 ## Whether a model of this file name is a windowed, capped, or wet-drill pipe piece to check.
 static func wanted(file_name: String) -> bool:
+	var n: Object = _native()
+	if n != null:
+		return bool(n.call(&"pipe_insides_wanted", file_name, enabled))
 	if not enabled:
 		return false
 	if file_name == "electric-mining-drill-wet" or file_name.ends_with("-mining-drill-wet"):
@@ -101,6 +118,9 @@ static func _wants_inside(keys: Array) -> bool:
 ## has paired opposite faces or an inward-facing inner cylinder wall inside `glass_box`. Returns the
 ## number of back-face triangles added (0 if skipped).
 static func add(arrays: Array, glass_box := AABB()) -> int:
+	var n: Object = _native()
+	if n != null:
+		return int(n.call(&"pipe_insides_add", arrays, glass_box))
 	var v_var: Variant = arrays[Mesh.ARRAY_VERTEX]
 	if not (v_var is PackedVector3Array):
 		return 0

@@ -32,6 +32,9 @@ public:
 	~MotionFill();
 
 	godot::RID reactive_mask() const { return reactive; } // Valid after process() filled it this frame.
+	godot::RID remapped_depth() const { return remap_ortho_depth ? remapped_depth_ : godot::RID(); } // R32F, valid after process() when remap_ortho_depth is true.
+	bool write_reactive = true; // false: the pass skips the reactive-mask store (DLSS reads none; `--upscaler-look-fix=off` keeps it).
+	bool remap_ortho_depth = false; // true: remap linear reversed-Z ortho depth to equivalent reversed-Z perspective depth in the same compute pass.
 	float reactive_max = 0.9f; // The mask's ceiling; Godot's FSR 2.2 clamps to 0.9 (FFX_FSR2_OPTION_GODOT_REACTIVE_MASK_CLAMP).
 	int64_t passes() const { return passes_.load(); }
 	std::string problem() const;
@@ -43,9 +46,12 @@ private:
 	godot::RID shader, pipeline, sampler;
 	godot::RID reactive, set_color; // R8, render size: the colour buffer's alpha (Godot's reactive mask), clamped to 0.9.
 	godot::RID texture; // R16G16 float, render size: what the upscaler gets.
+	godot::RID remapped_depth_; // R32 float, render size: allocated lazily only when remap_ortho_depth is true.
+	godot::RID dummy_depth; // 1x1 R32 float: bound to depth_out when remap_ortho_depth is false (zero full-res VRAM cost).
 	int32_t tex_w = 0, tex_h = 0;
+	int32_t remapped_w = 0, remapped_h = 0;
 	godot::RID uniform_set;
-	godot::RID set_depth, set_velocity, set_texture; // What uniform_set was made with.
+	godot::RID set_depth, set_velocity, set_texture, set_depth_out; // What uniform_set was made with.
 	bool failed = false; // The shader, pipeline, sampler, texture or uniform set couldn't be made: raw velocity until release().
 
 	std::atomic<int64_t> passes_{ 0 };

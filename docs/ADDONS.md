@@ -15,7 +15,7 @@ flowchart LR
 ```
 
 - **Security model:** Add-ons execute normal GDScript with your OS user permissions (files, processes, network). New third-party add-ons always start **off** until explicitly enabled in the **Add-ons** menu. Model/icon/tile packs are pure asset data and cannot execute code.
-- **Simulation separation:** Add-ons cannot mutate Factorio's world directly. Gameplay changes must pair your add-on with a Factorio mod and exchange messages through `api.game` (see [Zenith-Sprint](https://github.com/Zenith-3D-Team/Zenith-Sprint), a worked add-on and mod pair, and the other add-ons in [Zenith's own add-ons](#zeniths-own-add-ons)).
+- **Simulation separation:** Add-ons cannot mutate Factorio's world directly. Gameplay changes must pair your add-on with a Factorio mod and exchange messages through `api.game` (see "Messages to your Factorio mod" below).
 - **Worked camera/recording reference:** [Zenith-Cinematic-Camera](https://github.com/Zenith-3D-Team/Zenith-Cinematic-Camera) demonstrates free camera, paths, and async `SubViewport` recording (`UPDATE_ONCE` + `RenderingDevice.texture_get_data_async` + worker AVI encoding).
 
 ## Installing an add-on
@@ -41,11 +41,10 @@ release tag (the release's zip asset) and switched on as listed there; `OTHER_AD
 | Repo | Add-on id | Pinned | In downloads |
 |---|---|---|---|
 | [Zenith-Cinematic-Shaders](https://github.com/Zenith-3D-Team/Zenith-Cinematic-Shaders) | `cinematic-shaders` | `v0.6.3` | on |
-| [Zenith-Immersive-Enemies](https://github.com/Zenith-3D-Team/Zenith-Immersive-Enemies) | `immersive-enemies` | `v0.1.3` | on |
-| [Zenith-Immersive-Weather](https://github.com/Zenith-3D-Team/Zenith-Immersive-Weather) | `immersive-weather` | `v0.3.5` | on (its sounds CC BY 4.0, credited in its repo) |
-| [Zenith-Cinematic-Camera](https://github.com/Zenith-3D-Team/Zenith-Cinematic-Camera) | `cinematic-camera` | `v0.3.3` | on |
-| [Terrain-Elevation](https://github.com/Zenith-3D-Team/Terrain-Elevation) | `terrain-elevation` | `v0.1.13` | on |
-| [Zenith-Sprint](https://github.com/Zenith-3D-Team/Zenith-Sprint) | `sprint` (+ Factorio mod `zenith-sprint`) | `v0.1.0` | no |
+| [Zenith-Immersive-Enemies](https://github.com/Zenith-3D-Team/Zenith-Immersive-Enemies) | `immersive-enemies` | `v0.1.4` | on |
+| [Zenith-Immersive-Weather](https://github.com/Zenith-3D-Team/Zenith-Immersive-Weather) | `immersive-weather` | `v0.3.6` | on (its sounds CC BY 4.0, credited in its repo) |
+| [Zenith-Cinematic-Camera](https://github.com/Zenith-3D-Team/Zenith-Cinematic-Camera) | `cinematic-camera` | `v0.3.4` | on |
+| [Terrain-Elevation](https://github.com/Zenith-3D-Team/Terrain-Elevation) | `terrain-elevation` | `v0.1.14` | on |
 | [Zenith-Cozy-Shaders](https://github.com/Zenith-3D-Team/Zenith-Cozy-Shaders), [Zenith-Cell-Shaded-Shaders](https://github.com/Zenith-3D-Team/Zenith-Cell-Shaded-Shaders), [Zenith-Grim-Industrial](https://github.com/Zenith-3D-Team/Zenith-Grim-Industrial) | `cozy-shaders`, `cell-shaded-shaders`, `grim-industrial` | `v0.7.0`, `v0.1.0`, `v0.1.0` | not yet |
 
 The id is the repo's name in lower case without `Zenith-`.
@@ -64,7 +63,7 @@ The id is the repo's name in lower case without `Zenith-`.
   `addons-src/<id>` (`tools/test_profile.py`, `client/tests/addon_sources.gd`;
   `python tools/test_profile.py --addon-dir <id>` prints the one found). A test whose add-on is missing
   prints `SKIP: add-on <id> not found ...` and skips that part.
-- **CI** has no clones: `python tools/fetch_addons.py <dir> [--also sprint]` fetches the pinned release zips
+- **CI** has no clones: `python tools/fetch_addons.py <dir> [--also ID]` fetches the pinned release zips
   into `<dir>/<id>/` and prints `ZENITH_ADDON_DIRS=<dir>` (`.github/workflows/tests.yml` does so before the
   Godot tests); with `ZENITH_REQUIRE_ADDONS=1` a missing add-on fails
   its test instead of skipping, and `ZENITH_ADDON_ONLY_ENV=1` looks in `ZENITH_ADDON_DIRS` alone (a run as
@@ -90,7 +89,7 @@ Zip `my-addon/` (`my-addon_<version>.zip`) containing `addon.json`, `main.gd`, a
 |---|---|
 | `id` | Lowercase `a-z`, `0-9`, `-`, `_` (`:` forbidden). Keys actions, `api.storage` folder, and node names. |
 | `name`, `version`, `description`, `author` | Displayed in the Add-ons menu, Mods window, and Settings → Controls. |
-| `api` | Minimum required API level (`1`, `1.1`..`1.9`, or `1.91`..`1.97`; note numeric levels: `1.91` follows `1.9`). Zenith refuses add-ons requiring a newer level. |
+| `api` | Minimum required API level (`1`, `1.1`..`1.9`, or `1.91`..`1.98`; note numeric levels: `1.91` follows `1.9`). Zenith refuses add-ons requiring a newer level. |
 | `entry` | Path to the entry `.gd` script inside the add-on folder. |
 | `dependencies` | *(1.7)* Optional array of required/optional/incompatible add-ons and `mod:<name>` Factorio mods. |
 
@@ -166,7 +165,7 @@ A few GDScript notes:
 | `api.id`, `api.name`, `api.addon_version`, `api.dir` | From your `addon.json`, and the add-on's folder |
 | `api.in_game()` | A game is on |
 | `api.game_started`, `api.game_ended` | Signals |
-| `api.native_class(name)` *(1.93)* | An instance of one of Zenith's native C++ classes for an add-on's hot loops (`BiterRagdollNative`, `BiterGoreNative`, `AcidGooNative`, `BiterAnimNative`; any other name gives null); null too where the native library is missing (Linux, macOS, ARM64) or with `--enemies-native=off`: keep your GDScript for null |
+| `api.native_class(name)` *(1.93)* | An instance of one of Zenith's native C++ classes for an add-on's hot loops (`BiterRagdollNative`, `BiterGoreNative`, `AcidGooNative`, `BiterAnimNative`, `WeatherNative`, `CinematicCameraNative`; any other name gives null); null too where the native library can't load or (all but `WeatherNative`) with `--enemies-native=off`. Ask for API 1.98 to rely on them (Zenith 0.3.3 has the library on every platform); an add-on for older Zeniths keeps its GDScript for null |
 | `api.cue_changed(tick)` *(1.92)* | Signal: the game set a filmed scene's cue (a mod's `remote.call("zenith", "set_cue", tick)`), `-1` when it cleared it |
 | `api.note(text)` | A line in Zenith's log, marked with the add-on's id |
 | `api.load_script(path)` | One of the add-on's own scripts, by its path in its folder |
@@ -548,11 +547,12 @@ icons, effects), and the mouse's ground point and the camera follow. The
 | `native()` *(0.2.3)* | Zenith's C++ for a height field's hot loops (a `TerrainFieldNative`), or `null` where the native library isn't (Linux, macOS, ARM64; `--terrain-native=off`). Ask `has_method("native")` first. Stateless: one object serves any number of worker threads. Its methods are the Terrain Elevation add-on's `scripts/heights.gd` stages and give the same floats as that GDScript (Godot's own `FastNoiseLite` for the noise): `hills(h, size, origin, step, seed, height, hill_size, detail, i0, i1, j0, j1)`, `cliffs(size, origin, step, cliffs, seat, trace, cliff_height)` → `[raise, near]` (11 floats a cliff: position, high side, line kind, line points), `water_distance(size, origin, step, wet)`, `base(hills, raise, water, size, step, shore, edge, with_cliffs)` → `[ground, full, lift]`, `pads(f, size, origin, step, pads, margin)` (`PackedVector2Array` of position, half size pairs), `interleave(full, ground, tint, channels)`; `version()` is 1. Main thread only (the library loads on it) |
 | `clear()` | Flat again (only your own field). Done for you when the add-on is switched off or the game ends |
 | `is_on()`, `area()` | A field is drawn; the square it covers (`Rect2`, tiles) |
-| `height_at(x, z)` | The height drawn under a point |
+| `height_at(x, z)` | The height drawn under a point. After `set_heights` the new field shows 2-3 frames late (Zenith builds its block grid on a worker, sends the texture one frame and flips to it the next; `--gh-async-grid=off` = at once): `is_on()` and `height_at()` keep answering for the field before until then. Do not edit the `Image` after passing it, it is read again when the field is applied |
 | `chunk_kinds(chunk)` | A drawn chunk's 32 x 32 tiles as kinds (0 land, 1 water, 2 empty space), row by row from its north-west corner; empty when not loaded. A loop on the main thread: a few chunks a frame |
 | `cliffs_in_chunk(chunk)` | Its cliffs: `[{position, orientation}]`, Factorio's orientation (`"west-to-east"`: from the middle of one edge of the 4 x 4 cell to another, the high ground on its left) |
 | `buildings_in_chunk(chunk)` | Its buildings, for levelling the ground under them: `[[centre, half size], ...]` (Vector2 tiles; a building turned east or west has its sides swapped). Not trees, rocks, ore, cliffs, units, ghosts or vehicles (cars, tanks, spidertrons, rolling stock) |
 | `take_changed_chunks()` | The chunks whose buildings came, went or changed since the last call (a chunk loaded late, a building placed or mined); the first call starts watching |
+| `take_cliff_changed_chunks()` | The chunks whose cliffs came, went or changed orientation since the last call (including adjacent border chunks within 8 tiles of a changed cliff's chunk edge, so cliff terraces rebuild at once); the first call starts watching |
 
 ### Looks and shaders: `api.shaders` *(1.3)*
 
@@ -568,12 +568,14 @@ whichever look is on. Drawn only: nothing here changes the game. The
 |---|---|
 | `add_look(id, look)` | Adds a look (or replaces your own of that id). Name it `"<your id>/<name>"`. False when the id is someone else's |
 | `remove_look(id)` | Takes one of yours away (the Factorio look comes back if it was on) |
-| `use_look(id)` | Puts a look on, as if picked in Settings (kept for the next start). Your own look remembers the one it replaced, which comes back when your add-on is switched off |
+| `use_look(id)` | Puts a look on, as if picked in Settings (kept for the next start). Your own look remembers the one it replaced, which comes back when your add-on is switched off. **Since 0.3.3 it changes the look only for Cinematic shaders' look** (`DEFAULT_LOOKS`, the default of a new install as in 0.3.1; and only where the player never picked a look); for any other add-on it does nothing and returns false, so your looks added with `add_look` are only picked in Settings > Graphics > Look (ignore the return value). A look the player picked stays and `--look=` always wins; `--look-takeover=old` = as before |
 | `current_look()`, `looks()` | The look in use; every look as `[[name, id], ...]` |
 | `add_pass(shader, params = {}, order = 0)` | A pass over every look, in every game until removed: a `Shader` or a path (relative: in your folder). Its id, or 0 when it isn't a spatial shader |
 | `set_parameter(pass_id, name, value)` | One of your passes' uniforms; with id 0, of every pass of the look in use (when it is yours) |
 | `remove_pass(pass_id)` | |
 | `sun()` *(1.5)* | The sun now: `{elevation (degrees), height (its sine), twilight (0-1, what the look asked for), morning, direction (towards the sun), color, ambient, fog}`; empty without a game |
+
+Migration note: a 0.3.2 settings file whose look Cell Shaded or Cozy took over is put back to its `look_before` by the first `use_look` call of any running add-on, once. With every add-on that calls `use_look` switched off (for example Cinematic shaders off and no other look add-on running), nothing runs that migration, so the file keeps the taken-over look until the player picks one in Settings > Graphics > Look.
 
 Everything goes when the add-on is switched off. A look is a Dictionary; every key is optional:
 
@@ -787,6 +789,12 @@ func _process(_delta: float) -> void:
 		_job = -1
 ```
 
+### Hover tooltips (1.98)
+
+Call `api.ui.set_hover_provider(self)` from `addon_start`. One active provider owns both surfaces. Registration returns false if another add-on owns them. Re-register to refresh the current hover after a settings change. Pass null to release it. The host also releases it on stop.
+
+On the UI thread, `handles_entity(kind, info)` selects a replacement panel (and optional `wants_hinfo(kind)` requests live hover info even when only cursor tooltips are active). `draw_entity(panel, stats, info, owners, power, working, health)` supplies its rows. `create_cursor()` returns a Control or null. Its `present_hover(source, info, rows, heat, mouse, delta)` returns true when it handles the cursor, false to hide the cursor tooltip (unless `--fluid-cursor-label=styled` is set). The host owns the cursor control. Treat hover reports as read-only. See `addons/tooltips/` for the complete example covering all Factorio 2.1 + Space Age machine types. In source checkouts `addons/tooltips/` (`tooltips`, API 1.98) appears automatically in **Add-ons > Tooltips**, and release builds bundle it as `tooltips_0.1.0.zip` (disabled by default in `addons/bundled.json`) via `IN_REPO_ADDONS` in `tools/release/package.py`.
+
 ### Machine plumes & drill dust: `api.fx` *(1.97)*
 
 Client-only overrides for Zenith's GPU-simulated rising machine smoke, white steam, and ground-level drill mining dust (`client/scripts/fx/machine_plumes.gd`, `client/scripts/fx/plume_style.gd`). Single-owner (the last add-on to call `set_plumes` wins), ignored on space platforms, and cleared automatically when your add-on stops or the game ends. Heat exchangers, steam turbines, and steam engines keep clean white steam (`steam_tint`), while boilers, burner inserters, burner mining drills, and heavy combustion stacks use `coal_*` / `industrial_*` tints, and drills emit ground dust while active.
@@ -835,16 +843,16 @@ dictionaries. Store a `Vector3` as `[x, y, z]`.
 The one way an add-on changes the game: pair it with a small Factorio mod and talk to it through
 `api.game`. The mod, which Factorio gives to every player in the game, makes the change, so everyone
 has the same rule and the game stays in step. Zenith only carries the messages and never looks inside
-them. [Zenith-Sprint](https://github.com/Zenith-3D-Team/Zenith-Sprint) is a worked pair: hold Shift and the mod
-`zenith-sprint` makes the character run faster.
+them. A typical pair: the add-on sends "boost on" while a key is held, and the mod gives the character a
+speed bonus until that message stops coming.
 
-A **channel** is your Factorio mod's name, optionally followed by `/` and a topic: `zenith-sprint`,
-`zenith-sprint/state`. The mod part is a Factorio mod name (letters, digits, `-` and `_`); the whole
+A **channel** is your Factorio mod's name, optionally followed by `/` and a topic: `my-mod`,
+`my-mod/state`. The mod part is a Factorio mod name (letters, digits, `-` and `_`); the whole
 at most 128 bytes, and not the bridge's own `factorio-3d-bridge`. Name your channels after your own
 mod: Zenith can't check who answers on one.
 
 **Messages are best-effort.** They go as single datagrams, at once and unacknowledged, so one can be
-lost. Send the state you want ("sprint on"), repeat it while it holds, and let the mod time it out;
+lost. Send the state you want ("boost on"), repeat it while it holds, and let the mod time it out;
 don't send changes that only make sense in order. Each message is at most 4 KB (its whole JSON line).
 
 ### `api.game` *(1.7)*

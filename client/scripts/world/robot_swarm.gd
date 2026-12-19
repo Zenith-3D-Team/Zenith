@@ -15,6 +15,7 @@ extends Node3D
 
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const VehicleAnim := preload("res://scripts/world/vehicle_anim.gd")
 const MoverRecords := preload("res://scripts/world/mover_records.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
@@ -55,7 +56,11 @@ class Bot:
 	var slot := 0  # its instance in the batch
 	var record := -1  # its record (mover_records.gd)
 	var phase := 0.0  # its bob's (in its record)
-	var hidden := false  # movers.gd: the remote view's fog hides it (no sparks)
+	var hidden := false:  # movers.gd: the remote view's fog hides it (no sparks)
+		set(value):
+			hidden = value
+			if batch != null and slot < batch.hidden_flags.size():
+				batch.hidden_flags[slot] = 1 if value else 0
 	var cargo := false
 	var spark := 0.0
 	var charging := false
@@ -65,12 +70,17 @@ class Bot:
 class Batch:
 	var name := ""
 	var kind := ""  # KINDS, or "" (a body only)
+	var grip := CARGO_GRIP_ANGLE
 	var source: Mesh  # the model's body as ModelLibrary had it (rebuilt when that changes)
 	var parts: Array[MultiMeshInstance3D] = []
 	var shadows: Array[MultiMeshInstance3D] = []
 	var bots: Array[Bot] = []
 	## M3: each bot's record by its slot, kept as bots are added, placed and removed (bots[i].record).
 	var slots := PackedInt32Array()
+	var hidden_flags := PackedByteArray()
+	var charging_flags := PackedByteArray()
+	var spark_timers := PackedFloat32Array()
+	var charge_timers := PackedFloat32Array()
 	var capacity := 0
 	var buffer := PackedFloat32Array()
 	var dirty := false
@@ -92,9 +102,6 @@ static var mv_skip_idle := Switches.on("--mv-skip-idle")
 ## --mm-bounds=engine: the MultiMesh's own box left unset, as before; Godot then works its bounds out over
 ## every instance of its capacity at each buffer upload (perf-render R6). The node's box culls either way.
 static var mm_own_bounds := not Switches.has("--mm-bounds=engine")
-## M3 (--native-mover-sweep=off: each frame's record list rebuilt from the bots and the idle check in
-## GDScript, as before): the batch's kept slots go to write_xforms and MoversNative.any_active.
-static var native_sweep := not Switches.has("--native-mover-sweep=off")
 ## --robot-charge-sparks=off disables electric arcs and spark bursts on charging worker robots.
 static var charge_sparks_default := Switches.on("--robot-charge-sparks")
 var charge_sparks_enabled := charge_sparks_default
@@ -128,6 +135,10 @@ func add(unit: int, proto_name: String) -> Bot:
 	bot.cargo = _cargo().has(unit)
 	batch.bots.append(bot)
 	batch.slots.push_back(bot.record)
+	batch.hidden_flags.push_back(1 if bot.hidden else 0)
+	batch.charging_flags.push_back(1 if bot.charging else 0)
+	batch.spark_timers.push_back(bot.spark)
+	batch.charge_timers.push_back(bot.charge_fx)
 	return bot
 
 
@@ -198,6 +209,9 @@ func set_charging(bot: Bot, on: bool) -> void:
 	var batch := bot.batch
 	if batch != null:
 		batch.charging_count = maxi(0, batch.charging_count + (1 if on else -1))
+		if bot.slot < batch.charging_flags.size():
+			batch.charging_flags[bot.slot] = 1 if on else 0
+			batch.charge_timers[bot.slot] = bot.charge_fx
 
 
 func remove(bot: Bot) -> void:
@@ -210,10 +224,20 @@ func remove(bot: Bot) -> void:
 	var last: Bot = batch.bots[batch.bots.size() - 1]
 	batch.bots[bot.slot] = last
 	last.slot = bot.slot
-	batch.bots.resize(batch.bots.size() - 1)
+	var new_size := batch.bots.size() - 1
+	batch.bots.resize(new_size)
 	if last.slot < batch.slots.size():
 		batch.slots[last.slot] = last.record
-	batch.slots.resize(batch.bots.size())
+	batch.slots.resize(new_size)
+	if last.slot < batch.hidden_flags.size():
+		batch.hidden_flags[last.slot] = 1 if last.hidden else 0
+		batch.charging_flags[last.slot] = 1 if last.charging else 0
+		batch.spark_timers[last.slot] = batch.spark_timers[new_size]
+		batch.charge_timers[last.slot] = batch.charge_timers[new_size]
+	batch.hidden_flags.resize(new_size)
+	batch.charging_flags.resize(new_size)
+	batch.spark_timers.resize(new_size)
+	batch.charge_timers.resize(new_size)
 	if last != bot:
 		_write_instance(batch, last.slot, last.record)
 	batch.dirty = true
@@ -229,6 +253,10 @@ func clear() -> void:
 			bot.batch = null
 		batch.bots.clear()
 		batch.slots.clear()
+		batch.hidden_flags.clear()
+		batch.charging_flags.clear()
+		batch.spark_timers.clear()
+		batch.charge_timers.clear()
 		batch.charging_count = 0
 	_batches.clear()
 	_mv_active = false
@@ -288,6 +316,11 @@ func refresh(usec := 0) -> bool:
 		var fresh := _make_batch(name)
 		fresh.bots = bots
 		fresh.slots = batch.slots
+		fresh.hidden_flags = batch.hidden_flags
+		fresh.charging_flags = batch.charging_flags
+		fresh.spark_timers = batch.spark_timers
+		fresh.charge_timers = batch.charge_timers
+		fresh.charging_count = batch.charging_count
 		for bot in bots:
 			bot.batch = fresh
 		_grow(fresh, bots.size())
@@ -328,12 +361,9 @@ func _draw(delta: float) -> void:
 		if n > batch.capacity:
 			_grow(batch, n)
 		if want_mv and n > 0:
-			var nat := MoverRecords.native()
-			var kept := native_sweep and nat != null and batch.slots.size() == n and nat.has_method("any_active")
 			var active_now := true
 			if mv_skip_idle:
-				active_now = nat.call("any_active", records.data, batch.slots, n, c_even, c_odd, inv_rate) if kept \
-						else _any_bot_active(batch, c_even, c_odd, inv_rate)
+				active_now = records.batch_any_active(batch.slots, n, c_even, c_odd, inv_rate)
 			var need_mv := not mv_skip_idle or not _mv_active or batch.dirty or batch.mv_settle > 0 or active_now
 			if need_mv:
 				if active_now:
@@ -342,32 +372,20 @@ func _draw(delta: float) -> void:
 					batch.mv_settle = maxi(batch.mv_settle, 1)
 				else:
 					batch.mv_settle -= 1
-				if nat != null:
-					var slots := batch.slots
-					if not kept:
-						slots = PackedInt32Array()
-						slots.resize(n)
-						for i in n:
-							slots[i] = (batch.bots[i] as Bot).record
-					batch.buffer = nat.write_xforms(records.data, slots, n, batch.buffer, c_even, c_odd, inv_rate, 0)
-					if nat.skipped() > 0:
-						for i in n:
-							if slots[i] < 0:
-								_write_instance(batch, i, slots[i])
-				else:
+				batch.buffer = records.batch_write_xforms(batch.slots, n, batch.buffer, c_even, c_odd, inv_rate, 0)
+				if records.batch_skipped() > 0:
 					for i in n:
-						var bot: Bot = batch.bots[i]
-						if bot.record >= 0:
-							records.write_xform(bot.record, batch.buffer, i * STRIDE, c_even, c_odd, inv_rate)
-							batch.buffer[i * STRIDE + 12] = float(bot.record)
-							batch.buffer[i * STRIDE + 13] = 1.0
-						else:
-							_write_instance(batch, i, bot.record)
+						if batch.slots[i] < 0:
+							_write_instance(batch, i, batch.slots[i])
 				batch.dirty = true
 		elif _mv_active and not want_mv and n > 0:
 			batch.mv_settle = 0
-			for i in n:
-				_write_instance(batch, i, batch.bots[i].record)
+			var nat := MoverRecords.native()
+			if nat != null:
+				batch.buffer = nat.robot_write_identity(batch.slots, n, batch.buffer)
+			else:
+				for i in n:
+					_write_instance(batch, i, batch.bots[i].record)
 			batch.dirty = true
 		if batch.dirty:
 			batch.dirty = false
@@ -390,7 +408,7 @@ func _draw(delta: float) -> void:
 			var end := mini(batch.sweep + CARGO_SLICE, n)
 			for i in range(batch.sweep, end):
 				var bot: Bot = batch.bots[i]
-				if bot.record >= 0 and (int(records.data[bot.record * MoverRecords.FLOATS + 12]) & MoverRecords.SIMULATED) != 0:
+				if bot.record >= 0 and (records.flags_of(bot.record) & MoverRecords.SIMULATED) != 0:
 					continue
 				var has := cargo.has(bot.unit)
 				if has != bot.cargo:
@@ -405,59 +423,28 @@ func _draw(delta: float) -> void:
 	_mv_active = want_mv
 
 
-## Construction robots standing still for VehicleAnim.WORK_STILL work: sparks fly from their nozzle
-## now and then, as vehicle_anim.gd threw them. A robot stands once the clock is past its record's
-## last point (robots are drawn stopping there until the next comes).
-func _any_bot_active(batch: Batch, c_even: float, c_odd: float, inv_rate: float) -> bool:
-	for bot in batch.bots:
-		if _slot_active(records, bot.record, c_even, c_odd, inv_rate):
-			return true
-	return false
-
-
-static func _slot_active(recs: MoverRecords, slot: int, c_even: float, c_odd: float, inv_rate: float) -> bool:
-	if slot < 0:
-		return false
-	var d := recs.data
-	var o := slot * MoverRecords.FLOATS
-	if o + 28 >= d.size():
-		return true
-	var flags := int(d[o + 12])
-	var now := c_odd if (flags & MoverRecords.ODD) != 0 else c_even
-	var after := maxf(now - d[o + 15], 0.0)
-	if after < 2.0:
-		return true
-	if (flags & MoverRecords.SIMULATED) != 0:
-		if (flags & MoverRecords.SIM_ORBIT) != 0:
-			return true
-		if now < maxf(d[o + 9], d[o + 10]):
-			return true
-		var since := after * inv_rate
-		if absf(d[o + 6]) + absf(d[o + 7]) > 1e-4 and exp(-d[o + 24] * since) > 1e-4:
-			return true
-		var had_leg2 := d[o + 10] > d[o + 9] + 1e-4
-		var since_yaw := maxf(now - maxf(d[o + 15], d[o + 9]), 0.0) * inv_rate if had_leg2 else since
-		var yaw_from := d[o + 14] if had_leg2 else d[o + 16]
-		var yaw_to := d[o + 17] if had_leg2 else d[o + 14]
-		return absf(wrapf(yaw_from - yaw_to, -PI, PI)) * exp(-MoverRecords.TURN_RATE * since_yaw) > 1e-4
-	var since3 := after * inv_rate
-	if absf(wrapf(d[o + 16] - d[o + 17], -PI, PI)) * exp(-MoverRecords.TURN_RATE * since3) > 1e-4:
-		return true
-	var l0: float = d[o + 24]
-	var g0: float = d[o + 25]
-	var gg: float = d[o + 26]
-	var gap := move_toward(g0, gg, after * (d[o + 28] if gg > g0 else 1.0))
-	var want := maxf(2.0 * gap, d[o + 27] + gap)
-	var lag := minf(l0 + 0.5 * after, want) if want >= l0 else maxf(l0 - after, want)
-	var drawn := now - lag
-	var span3: float = d[o + 11] - d[o + 10]
-	var end_drawn: float = d[o + 10] + d[o + 23] * span3 if span3 > 1e-4 else d[o + 11]
-	return drawn < end_drawn
-
-
 func _sparks(batch: Batch, step: float) -> void:
 	var sprites: Node = vehicles.get("sprites") if vehicles != null else null
 	if sprites == null:
+		return
+	var n := batch.bots.size()
+	if n <= 0:
+		return
+	var nat := MoverRecords.native()
+	var store := records.store()
+	if nat != null:
+		var inv_rate := 1.0 / maxf(records.rate, 1.0)
+		var fallback_data := PackedFloat32Array() if store != null else records.data
+		var res: Array = nat.robot_step_sparks(store, fallback_data, batch.slots, batch.hidden_flags, batch.spark_timers,
+			n, step, VehicleAnim.SPARK_EVERY, VehicleAnim.WORK_STILL, records.tick, inv_rate, randi() | 1)
+		batch.spark_timers = res[0]
+		var emitted: PackedFloat32Array = res[1]
+		var m := emitted.size()
+		var idx := 0
+		while idx + 3 < m:
+			var at := Vector3(emitted[idx], emitted[idx + 1], emitted[idx + 2])
+			sprites.call("emit", "sparks", at, 0.45, 0.35)
+			idx += 4
 		return
 	var rate := maxf(records.rate, 1.0)
 	var d := records.data
@@ -513,6 +500,21 @@ func _charge_sparks(batch: Batch, step: float) -> void:
 	var sprites: Node = vehicles.get("sprites") if vehicles != null else null
 	if sprites == null:
 		return
+	var n := batch.bots.size()
+	var nat := MoverRecords.native()
+	var store := records.store()
+	if nat != null and n > 0:
+		var fallback_data := PackedFloat32Array() if store != null else records.data
+		var res: Array = nat.robot_step_charge_sparks(store, fallback_data, batch.slots, batch.charging_flags,
+			batch.hidden_flags, batch.charge_timers, n, step, CHARGE_SPARK_EVERY, randi() | 1)
+		batch.charge_timers = res[0]
+		var emitted: PackedFloat32Array = res[1]
+		var m := emitted.size()
+		var idx := 0
+		while idx + 2 < m:
+			emit_charge_sparks(sprites, Vector3(emitted[idx], emitted[idx + 1], emitted[idx + 2]))
+			idx += 3
+		return
 	for bot: Bot in batch.bots:
 		if not bot.charging or bot.hidden or bot.record < 0:
 			continue
@@ -554,19 +556,22 @@ func _make_batch(proto_name: String) -> Batch:
 	batch.source = ModelLibrary.mesh_for(proto_name)
 	if batch.source == null:
 		return batch
+	var motion: Dictionary = ModelLibrary.animation_profile(proto_name).get("robot", {})
+	batch.grip = float(motion.get("grip", CARGO_GRIP_ANGLE))
 	var meshes: Array = [[batch.source, 0, Transform3D.IDENTITY]]
 	for part: ModelLibrary.AnimPart in ModelLibrary.parts_for(proto_name):
-		meshes.append([part.mesh, int(PART_CODES.get(part.kind, 0)), part.pivot])
+		var code := 0 if part.animation.get("mode") == "still" else int(PART_CODES.get(part.kind, 0))
+		meshes.append([part.mesh, code, part.pivot])
 	for entry in meshes:
 		var mesh: Mesh = entry[0]
 		if mesh == null:
 			continue
 		var code := int(entry[1])
 		var pivot: Transform3D = entry[2]
-		var grip_a := CARGO_GRIP_ANGLE if (cargo_grip_enabled and batch.kind == "logistic" and code == 1) else 0.0
+		var grip_a := batch.grip if (cargo_grip_enabled and batch.kind == "logistic" and code == 1) else 0.0
 		var grip_h := _hinge_radius(mesh, pivot.origin) if (batch.kind == "logistic" and code == 1) else 0.28
 		var t0 := Time.get_ticks_usec()
-		var robot_mesh := _robot_mesh(mesh, code, pivot, batch.kind != "", grip_a, grip_h)
+		var robot_mesh := _robot_mesh(mesh, code, pivot, batch.kind != "", grip_a, grip_h, motion)
 		Probing.add("rb_mesh", t0)
 		t0 = Time.get_ticks_usec()
 		batch.parts.append(_instance(robot_mesh, null))
@@ -576,7 +581,6 @@ func _make_batch(proto_name: String) -> Batch:
 
 
 func _apply_cargo_grip() -> void:
-	var grip_val := CARGO_GRIP_ANGLE if cargo_grip_enabled else 0.0
 	for batch: Batch in _batches.values():
 		if batch.kind != "logistic":
 			continue
@@ -587,7 +591,7 @@ func _apply_cargo_grip() -> void:
 			for s in mm.mesh.get_surface_count():
 				var mat := mm.mesh.surface_get_material(s) as ShaderMaterial
 				if mat != null and int(mat.get_shader_parameter("robot_part")) == 1:
-					mat.set_shader_parameter("robot_grip", grip_val)
+					mat.set_shader_parameter("robot_grip", batch.grip if cargo_grip_enabled else 0.0)
 
 
 static func _hinge_radius(mesh: Mesh, pivot: Vector3) -> float:
@@ -630,7 +634,8 @@ func _instance(mesh: Mesh, material: Material) -> MultiMeshInstance3D:
 ## A copy of a part's mesh whose model materials use the robot shader, told which part it is.
 ## Built from the CPU arrays and copied materials: duplicate() reads both back from the
 ## RenderingServer, which waits for the render thread when it runs on its own.
-static func _robot_mesh(mesh: Mesh, code: int, pivot: Transform3D, bobs: bool, grip_angle := 0.0, grip_hinge := 0.28) -> Mesh:
+static func _robot_mesh(mesh: Mesh, code: int, pivot: Transform3D, bobs: bool, grip_angle := 0.0, grip_hinge := 0.28,
+		motion: Dictionary = {}) -> Mesh:
 	var out := ArrayMesh.new()
 	var source := mesh as ArrayMesh
 	for i in mesh.get_surface_count():
@@ -647,24 +652,24 @@ static func _robot_mesh(mesh: Mesh, code: int, pivot: Transform3D, bobs: bool, g
 		var material := out.surface_get_material(i) as ShaderMaterial
 		var alpha := material != null and material.shader == ModelLibrary.FactorioAlphaShader
 		var copy: ShaderMaterial
-		if material != null and (alpha or material.shader == ModelLibrary.FactorioShader):
+		if material != null and (alpha or OpaqueFade.base_of(material.shader) == ModelLibrary.FactorioShader):
 			copy = ModelLods.copy_material(material)
 		else:
 			# Every part must read the robot's record to be drawn where it is: a material of another
 			# kind becomes a plain one of the robot shader in its colour.
 			copy = ShaderMaterial.new()
-			copy.shader = RobotShader
+			copy.shader = OpaqueFade.opaque(RobotShader)
 			var plain := out.surface_get_material(i) as BaseMaterial3D
 			copy.set_shader_parameter("albedo", plain.albedo_color if plain != null else Color(0.5, 0.5, 0.5))
 			copy.set_shader_parameter("vertex_data", 0.0)
 			copy.set_shader_parameter("edge_data", 0.0)
 			copy.set_shader_parameter("view_data", 0.0)
-		copy.shader = RobotAlphaShader if alpha else RobotShader
+		copy.shader = RobotAlphaShader if alpha else OpaqueFade.opaque(RobotShader)  # (nothing fades a robot)
 		copy.set_shader_parameter("robot_part", code)
 		copy.set_shader_parameter("robot_pivot", pivot.origin)
 		copy.set_shader_parameter("robot_axis", pivot.basis.x.normalized())
-		copy.set_shader_parameter("robot_bob", VehicleAnim.ROBOT_BOB if bobs else 0.0)
-		copy.set_shader_parameter("robot_bob_rate", VehicleAnim.ROBOT_BOB_RATE)
+		copy.set_shader_parameter("robot_bob", float(motion.get("bob", VehicleAnim.ROBOT_BOB)) if bobs else 0.0)
+		copy.set_shader_parameter("robot_bob_rate", float(motion.get("bob_rate", VehicleAnim.ROBOT_BOB_RATE)))
 		copy.set_shader_parameter("robot_grip", grip_angle)
 		copy.set_shader_parameter("robot_grip_hinge", grip_hinge)
 		out.surface_set_material(i, copy)

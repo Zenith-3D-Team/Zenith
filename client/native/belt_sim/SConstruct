@@ -80,11 +80,17 @@ if env["platform"] == "windows" and not env.get("use_mingw"):
 	def _trim(r):
 		return "/d1trimfile:" + r + ("\\\\" if " " in r else "\\")
 	env.Append(CCFLAGS=[_trim(cpp_root)])
-elif env["platform"] == "linux":
-	# Trim host paths from __FILE__ / debug info so built .so files do not carry runner paths.
+else:
+	# GCC/Clang (Linux CI, build_cross.py's zig for Linux, macOS and Windows ARM64): trim host paths from
+	# __FILE__ / debug info so built libraries do not carry where they were built. As with MSVC, only the
+	# folder holding godot-cpp on env (the same from every worktree), the worktree's own on lib_env below.
 	native_root = os.path.abspath(os.path.join(Dir("#").abspath, ".."))
-	trim_roots = {native_root, os.path.dirname(os.path.abspath(godot_cpp))}
-	env.Append(CCFLAGS=["-ffile-prefix-map=" + r.rstrip("/") + "/=" for r in sorted(trim_roots)])
+	cpp_root = os.path.dirname(os.path.abspath(godot_cpp))
+
+	def _prefix_map(r):
+		return "-ffile-prefix-map=" + r.rstrip("/\\") + os.sep + "="
+
+	env.Append(CCFLAGS=[_prefix_map(cpp_root)])
 # (A clone for our own flags: changing env itself would rebuild all of godot-cpp.) Symbols in a .pdb
 # beside the DLL (git-ignored), for crash backtraces. /PDBALTPATH:%_PDB% records the .pdb's file name
 # alone in the DLL, not the full path it was linked at (debuggers look beside the DLL first).
@@ -95,6 +101,7 @@ lib_env.Append(CPPPATH=["src/"])
 if env["platform"] == "windows" and not env.get("use_mingw"):
 	lib_env.Append(CCFLAGS=[_trim(r) for r in sorted({native_root, cpp_root} - {cpp_root})] + ["/Zi", "/FS"], LINKFLAGS=["/DEBUG", "/PDBALTPATH:%_PDB%", "/OPT:REF", "/OPT:ICF", "/MAP"])
 else:
+	lib_env.Append(CCFLAGS=[_prefix_map(native_root)])
 	# GCC/Clang may fuse a*b+c into one FMA (x86-64-v3, ARM), rounding once where MSVC and GDScript round
 	# twice: the parity tests (native against GDScript) want the same floats on every platform.
 	lib_env.Append(CCFLAGS=["-ffp-contract=off"])

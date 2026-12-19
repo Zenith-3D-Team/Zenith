@@ -35,6 +35,21 @@ const PerfLog := preload("res://scripts/world/perf_log.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat: Object = _init_nat()
+
+
+static func _init_nat() -> Object:
+	if not ClassDB.class_exists(&"WiresNative"):
+		NativeLibrary.ensure()
+	return ClassDB.instantiate(&"WiresNative") if ClassDB.class_exists(&"WiresNative") else null
+
+
+static func _native() -> Object:
+	if _nat == null and ClassDB.class_exists(&"WiresNative"):
+		_nat = ClassDB.instantiate(&"WiresNative")
+	return _nat
 
 ## Before the mod says which square it read (an older mod), lane icons start this far inside the
 ## distance round the focus, so there is no gap.
@@ -58,6 +73,8 @@ const LAYER_STEP := 0.006
 ## (`lanes`).
 ## --belt-lane-vcull=off: keep near/far lane culling in the fragment shader only instead of discarding in vertex().
 static var belt_lane_vcull := Switches.on("--belt-lane-vcull")
+## (--belt-v2-far-yield=on|off, default on): near V2 shaders yield tiles owned by live far belt icons.
+static var v2_far_yield := Switches.on("--belt-v2-far-yield", true)
 ## --far-belt-3d-dist=<tiles|all>: distance from hand_over_centre() within which far belt chunks draw
 ## 3D item models instead of flat icons ("all" keeps 3D models at every distance).
 static var _far_3d_cli := false
@@ -88,6 +105,23 @@ static func _far_3d_dist_arg() -> float:
 
 var protos: ProtoDB
 var world: WorldMirror
+## --belt-radius=view (default) drives the belt radius from the camera's ground view; =manual uses the
+## Settings -> Graphics -> Belt item distance slider as before.
+static var belt_radius_mode := Switches.value("--belt-radius", "view")
+
+
+static func is_view_radius() -> bool:
+	return belt_radius_mode != "manual"
+
+
+const VIEW_INTERVAL := 0.25
+# Session override from the Belt V2 debug page. -1 follows launch settings, 0 follows camera.
+var debug_radius := -1
+var camera_enabled := true
+var view_target := -1
+var _view_timer := 0.0
+var _view_low_for := 0.0
+var _view_init := 48
 ## Tiles from the focus; 0 draws nothing. Sent to the mod when it changes or after a (re)connect.
 var distance := 160
 ## --far-belt-items=view (default): belts past the Belt item distance, out to the farthest real chunk the
@@ -313,7 +347,8 @@ var _cut_since := -1
 
 
 func log_square() -> void:
-	var cut := not bridge_loading and covered.z >= 0.0 and near > 0 and covered.z < float(near) - 0.5
+	var sq := _budget_square()
+	var cut := not bridge_loading and sq.z >= 0.0 and near > 0 and sq.z < float(near) - 0.5
 	if not cut:
 		_cut_since = -1
 		if PerfLog.is_open("square", "square"):
@@ -323,11 +358,11 @@ func log_square() -> void:
 		_cut_since = PerfLog.now()
 	if PerfLog.now() - _cut_since < SQUARE_HOLD_MSEC:
 		return
-	var side := str(roundi(covered.z))
+	var side := str(roundi(sq.z))
 	if not PerfLog.is_open("square", "square"):
 		PerfLog.note("square", "square", "the bridge's belt square %s tiles", str(near), side,
 			"the bridge's belt work over its share of the budget", false)
-	elif covered.z < float(PerfLog.find_open("square", "square")["to"]):
+	elif sq.z < float(PerfLog.find_open("square", "square")["to"]):
 		PerfLog.lower("square", "square", side)
 
 
@@ -354,10 +389,14 @@ var smooth := true
 const SMOOTH_UNITS := 10000000
 var _sent_smooth := -1
 var focus := Vector2.ZERO
-## The square belt_items.gd's items were read round (its covered()): lane icons start at its edge,
-## so the two hand over where the items stop, not round the camera, which runs ahead of them while
-## panning (G16). z < 0 (not known) falls back to `near` round `focus`.
+## The square most recently loaded/simulated by the bridge (for Automatic cap budgeting and cut logging).
+var loaded_square := Vector3(0.0, 0.0, -1.0)
+## The presented handover square set by hand_over() (lane icons start at its edge; z < 0 falls back to `near` round `focus`).
 var covered := Vector3(0.0, 0.0, -1.0)
+
+
+func _budget_square() -> Vector3:
+	return loaded_square if loaded_square.z >= 0.0 else covered
 ## Make each message's icons at once on the main thread (tests).
 var sync := false
 
@@ -376,6 +415,7 @@ var _steps := {}  # item id -> its model's pile step (its height), once its mode
 var _variants := {}  # item id -> how many variants its model has (2 or more), learnt with its step
 var _models := false  # models() when the chunks were last made: a change makes them all again
 var _models_gen := 0  # ItemModels.current_generation() when they were: a change makes them again too
+var _lod_gen := 0  # ItemModels.lod_generation when they were (--item-lod-redress: landed LOD1s make them again too)
 var _lod2_mode := ItemModels.lod2_mode
 var _chunk_3d := {}  # Vector2i -> bool: whether the built chunk uses 3D models instead of icons
 var _last_3d_focus := Vector2(INF, INF)
@@ -402,12 +442,35 @@ var _raw := {}  # (far_static) Vector2i -> [l, c, h] as the bridge (or the disk 
 var _local := {}
 var _ask := {}  # (far_static) chunks to ask the bridge for again (`bfr`)
 var _ask_msec := 0
+var _ask_sent_msec := {}  # Vector2i -> [msec, chunk_rev] last requested via boundary bfr
 const ASK_MSEC := 1000
+const ASK_CHUNK_MSEC := 3000
 const ASK_MAX := 256
+## Chunks that received an authoritative `bfar` since subscribe/reset (even if empty), preventing stale
+## disk-cache resurrection when `bfar` arrives before `world.chunks[c]`.
+var _bfar_seen := {}
+## Chunks whose authoritative `bfar` arrived before `world.chunks[c]` (chunk_rev == 0), pending disk-cache write.
+var _cache_pending := {}
+var _orphan_msec := {}  # Vector2i -> msec first seen absent from world.chunks (bounded orphan prune)
+var _prune_msec := 0
+const PRUNE_MSEC := 2000
+const ORPHAN_MSEC := 5000
+var _ho_prev_sq := Vector3(0.0, 0.0, -1.0)
 var _done: Array = []  # [chunk, buffers by item] from finished jobs, still to be made into nodes
 ## The tiles of each made chunk's belts that have an icon (Job.belt_tiles), what belt_items.gd's
 ## hand-over waits for (--far-handover=hold). A list is replaced, never changed, so jobs may share it.
 var _drawn_belts := {}  # Vector2i -> PackedInt64Array
+# Hardened replacement coverage follows the applied mesh, never a queued snapshot.
+const MASK_SMALL := 512
+const MASK_LARGE := 1024
+const MASK_GROW_RADIUS := 224.0
+var _packed_far := {}  # Vector2i -> PackedByteArray (32x32 R8, 128 per 1x1 icon-bearing belt tile)
+var _far_splitters := {}  # Vector2i -> PackedInt32Array (flat [fx, fy, ...] in 1/256 tile)
+var _packed_dirty := false
+var _packed_bounds := Vector4.ZERO
+var _far_mask_size := 0
+var _far_texture: ImageTexture
+var _far_image: Image
 var _job: Job = null
 var _task := -1
 var _icons_wanted := {}  # item id -> name: icons for the next IconJob
@@ -433,28 +496,28 @@ class Job:
 	var variants := {}
 	## Each lane's distance from its belt's centre line: the belt's pack's (belt_lane_inset.gd), else Factorio's.
 	var lane := LANE
+	var curve_blend := 0.0
+	var max_yaw := 0.0
 	var proxy_lod2 := false
 	var results: Array = []  # [chunk, {item id: PackedFloat32Array of TRANSFORM_3D + custom instances}, steps]
+	static var _jnat: Object = null
+
+	static func _job_native() -> Object:
+		if _jnat == null and ClassDB.class_exists(&"WiresNative"):
+			_jnat = ClassDB.instantiate(&"WiresNative")
+		return _jnat
 
 	func run() -> void:
-		for m: Array in msgs:
-			var use_3d := bool(m[4]) if m.size() > 4 else true
-			var use_steps := use_3d or proxy_lod2
-			var built := build(m[1], m[2], height, m[3], steps if use_steps else null, curves,
-				variants if (use_3d and far_variants) else {}, lane)
-			results.append([m[0], built, steps if use_steps else null, use_3d, belt_tiles(m[1])])
+		var nat := _job_native()
+		if nat == null or msgs.is_empty():
+			return
+		results = nat.call(&"build_batch", msgs, height, steps, curves, variants, lane, curve_blend, max_yaw, far_variants, proxy_lod2)
 
 	## The tiles of `l`'s belts with an item on either lane (what the far icons cover), sorted keys as
 	## belt_items.gd Job.tile_key packs them (BeltDrawNative's _chunk_key).
 	static func belt_tiles(l) -> PackedInt64Array:
-		var out := PackedInt64Array()
-		for i in range(0, l.size() - 4, 5):
-			if int(l[i + 3]) != 0 or int(l[i + 4]) != 0:
-				var x := floori(int(l[i]) / 256.0)
-				var y := floori(int(l[i + 1]) / 256.0)
-				out.append(((x & 0xffffffff) << 32) ^ (y & 0xffffffff))
-		out.sort()
-		return out
+		var nat := _job_native()
+		return nat.call(&"belt_tiles", l) if nat != null else PackedInt64Array()
 
 	## The seed of a far icon's turn (ItemCards.turn_for): its belt's centre (1/256 tile, as `l`), its
 	## lane and its place on it, so it stays put while the lane's icons do.
@@ -468,66 +531,10 @@ class Job:
 	## from a binary frame (wire_decode.gd).
 	static func build(l, counts, height: float, piles = [], steps = null, curves := {}, variants := {},
 			lane_off := LANE) -> Dictionary:
-		var by_item := {}  # item id -> PackedFloat32Array
-		var row := 0
-		for i in range(0, l.size() - 4, 5):
-			var at := Vector2(int(l[i]), int(l[i + 1])) / 256.0
-			var a := -Wire.direction_yaw(int(l[i + 2]))
-			var right := Vector2(cos(a), sin(a))
-			var ahead := Vector2(sin(a), -cos(a))
-			var turn_way := int(curves.get(Vector2i(int(l[i]), int(l[i + 1])), 0))
-			for lane in 2:
-				var item := int(l[i + 3 + lane])
-				if item == 0:
-					continue
-				var n := 1
-				if row * 2 + lane < counts.size():
-					n = clampi(int(counts[row * 2 + lane]), 1, 4)
-				var high := 1
-				if row * 2 + lane < piles.size():
-					high = clampi(int(piles[row * 2 + lane]), 1, 4)
-				var step := PILE
-				if steps != null and (steps as Dictionary).has(item):
-					step = float(steps[item])
-				var nv := int(variants.get(item, 0))
-				var buf: PackedFloat32Array = by_item.get(item, PackedFloat32Array()) if nv < 2 else PackedFloat32Array()
-				var o := buf.size()
-				buf.resize(o + n * high * STRIDE)
-				var side := at + right * (lane_off if lane == 1 else -lane_off)
-				for j in n:
-					# Spread evenly along the belt, as items ride; lying flat and upright, as Factorio's.
-					var p := side + ahead * ((j + 0.5) / n - 0.5)
-					if turn_way != 0:
-						p = curve_point(at, (int(l[i + 2]) >> 2) & 3, turn_way, lane, (j + 0.5) / n, lane_off)
-					# Turned as every item is (ItemCards.turn_for), icons and models alike, a pile's
-					# copies more; seeded by its place (bfar sends no unique ids).
-					var place := slot_seed(int(l[i]), int(l[i + 1]), lane, j)
-					for h in high:
-						var k := o + (j * high + h) * STRIDE
-						var a2 := ItemCards.turn_for(place, h)
-						var c := cos(a2)
-						var sn := sin(a2)
-						buf[k] = c
-						buf[k + 2] = sn
-						buf[k + 3] = p.x
-						buf[k + 5] = 1.0
-						buf[k + 7] = height + LAYER_STEP * (j % 2) + step * h
-						buf[k + 8] = -sn
-						buf[k + 10] = c
-						buf[k + 11] = p.y
-						# The belt's centre, which decides whether the icon or the belt's real items show.
-						buf[k + 12] = at.x
-						buf[k + 13] = at.y
-					if nv >= 2:
-						# Its variant by its place too (its kind's buffer gets the slot's copies).
-						var key := item + ItemCards.lattice_variant(place, 0, nv) * ItemCards.VARIANT_STEP
-						var vb: PackedFloat32Array = by_item.get(key, PackedFloat32Array())
-						vb.append_array(buf.slice(o + j * high * STRIDE, o + (j + 1) * high * STRIDE))
-						by_item[key] = vb
-				if nv < 2:
-					by_item[item] = buf
-			row += 1
-		return by_item
+		var nat := _job_native()
+		if nat == null:
+			return {}
+		return nat.call(&"build_lanes", l, counts, height, piles, steps, curves, variants, lane_off, LaneInset.curve_blend(), ItemCards.max_yaw)
 
 	## A point `f` (0 to 1) along a curve's lane: a quarter circle about the curve's inner corner,
 	## from the edge items come in at (as belt_paths.gd's arc pieces). d: the way the belt faces (0-3
@@ -626,9 +633,12 @@ func _on_behind_visibility(c: Vector2i, drawn: bool) -> void:
 	var node: Node3D = _chunks.get(c)
 	if node != null:
 		node.visible = not _held.has(c) and (drawn or not _behind_hidden(c))
+		if _packed_far.has(c) or _far_splitters.has(c):
+			_packed_dirty = true
 
 
 func _ready() -> void:
+	visibility_changed.connect(_sync_far_mask)
 	_watch_behind()
 	for a in Switches.args():
 		if a.begins_with("--belt-lanes-dump="):
@@ -640,6 +650,7 @@ func _ready() -> void:
 	_material(0)
 	_model_material(0)
 	_models_gen = ItemModels.current_generation()
+	_lod_gen = ItemModels.lod_generation
 	if world != null:
 		world.entities_changed.connect(func(c: Vector2i) -> void:
 			if not world.chunks.has(c):
@@ -647,8 +658,15 @@ func _ready() -> void:
 				_latest.erase(c)
 				_raw.erase(c)
 				_local.erase(c)
+				_bfar_seen.erase(c)
+				_cache_pending.erase(c)
+				_ask.erase(c)
+				_ask_sent_msec.erase(c)
+				_held.erase(c)
+				_orphan_msec.erase(c)
 				_drop(c)
 				return
+			_orphan_msec.erase(c)
 			if far_static:
 				_entities_changed(c)
 			if not _chunks.has(c) and not _pending.has(c) and _latest.has(c):
@@ -656,11 +674,13 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
+	_clear_far_mask()
 	_finish()
 	_finish_icons()
 
 
 func reset() -> void:
+	_clear_far_mask()
 	_finish()
 	_finish_icons()
 	_icons_wanted.clear()
@@ -669,12 +689,22 @@ func reset() -> void:
 	_raw.clear()
 	_local.clear()
 	_ask.clear()
+	_ask_sent_msec.clear()
+	_bfar_seen.clear()
+	_cache_pending.clear()
+	_orphan_msec.clear()
+	_held.clear()
+	_unknown.clear()
+	_drawn_belts.clear()
+	_params_key.clear()
+	_ho_prev_sq = Vector3(0.0, 0.0, -1.0)
 	_done.clear()
 	for c in _chunks.keys():
 		_drop(c)
 	_chunk_3d.clear()
 	_last_3d_focus = Vector2(INF, INF)
 	covered = Vector3(0.0, 0.0, -1.0)
+	loaded_square = Vector3(0.0, 0.0, -1.0)
 	_cut_since = -1
 	bridge_work = -1.0
 	bridge_loading = false
@@ -687,6 +717,41 @@ func reset() -> void:
 	_fs_over = 0
 	_fs_under = 0
 	fs_last = {}
+	view_target = -1
+	_view_timer = 0.0
+	_view_low_for = 0.0
+
+
+## Base belt distance (tiles) before UPS governor limits: view-driven target in `view` mode (ignoring
+## saved 0), else `fallback_setting` in `manual` mode.
+func base_belt_distance(fallback_setting: int) -> int:
+	if debug_radius > 0:
+		return debug_radius
+	if debug_radius < 0 and (not camera_enabled or not is_view_radius()):
+		return fallback_setting
+	return view_target if view_target >= 0 else _view_init
+
+
+## Steps the view-driven belt radius at VIEW_INTERVAL (immediately on the first valid camera); skipped
+## while the 2D or space map is open. Returns true when `view_target` changed.
+func step_view_radius(delta: float, cam: Camera3D, focus_at: Vector2, view_chunks: int, first_person: bool, map_open: bool) -> bool:
+	if map_open or debug_radius > 0 or (debug_radius < 0 and (not camera_enabled or not is_view_radius())):
+		return false
+	if view_target >= 0:
+		_view_timer += delta
+		if _view_timer < VIEW_INTERVAL:
+			return false
+	var waited := _view_timer if view_target >= 0 else delta
+	_view_timer = 0.0
+	var max_r := maxi(ViewPriority.BELT_VIEW_MIN, view_chunks * 32)
+	var want := ViewPriority.belt_radius(cam, focus_at, max_r, first_person)
+	var settled := ViewPriority.belt_radius_settle(view_target, want, _view_low_for, waited)
+	var next := int(settled[0])
+	_view_low_for = float(settled[1])
+	if next == view_target:
+		return false
+	view_target = next
+	return true
 
 
 func _process(_delta: float) -> void:
@@ -755,7 +820,13 @@ func _process(_delta: float) -> void:
 	# queues the material's uniforms to be sent again), while the square moves once an update.
 	if [hand_over_centre(), near_edge(), distance, far_3d_dist, ItemCards.lod_blend, ItemModels.lod2_mode, _materials.size(), _model_materials.size(), _lod2_model_materials.size(), _own_models.size()] != _params_key:
 		_set_params()
+	if _packed_dirty:
+		_sync_far_mask()
 	Probing.add("bl_params", tp)
+	var now_pm := Time.get_ticks_msec()
+	if now_pm - _prune_msec >= PRUNE_MSEC:
+		_prune_msec = now_pm
+		_prune_orphans(now_pm)
 	if _dump != null and Time.get_ticks_usec() - _dump_cam_usec >= DUMP_CAM_USEC:
 		_dump_cam_usec = Time.get_ticks_usec()
 		_dump_cam()
@@ -788,7 +859,8 @@ func _auto(delta: float) -> void:
 	# And it grows only while it is what stops the reading (the mod's square, bi fr, inside the belt
 	# item distance): in an empty stretch it grew to 48,000 for nothing, and the first busy belts after
 	# it were read 100,000 units at once (a 673 ms tick on Zenith Test).
-	var binding := covered.z < 0.0 or covered.z < float(near) - 0.5
+	var sq := _budget_square()
+	var binding := sq.z < 0.0 or sq.z < float(near) - 0.5
 	var why := ""
 	if slow > budget * 1.05 or (ups > 0.0 and ups < 57.0) or bridge_work > AUTO_WORK * 1.25:
 		auto_cap = maxf(auto_cap * 0.8, AUTO_MIN)
@@ -875,13 +947,25 @@ func _rebuild_chunk_sync(c: Vector2i) -> void:
 						var nv := ItemModels.variant_count(name)
 						if nv >= 2:
 							_variants[item] = nv
+	var nat := _native()
+	var mask: PackedByteArray = nat.call(&"far_tile_mask", c, m[0]) if nat != null else PackedByteArray()
+	var splitters: PackedInt32Array = nat.call(&"far_splitters", m[0]) if nat != null else PackedInt32Array()
 	_make(c, Job.build(m[0], m[1], _belt_height(), m[2] if m.size() > 2 else [],
-		_steps if use_steps else null, curves, _variants if (use_3d and far_belt_variants) else {}, _lane), use_3d)
+		_steps if use_steps else null, curves, _variants if (use_3d and far_belt_variants) else {}, _lane),
+		use_3d, Job.belt_tiles(m[0]), mask, splitters)
 
 
 ## Applies live debug-menu changes to far belt item settings.
 func apply_debug_far_settings(dist_changed := false, rebuild_all := false) -> void:
 	if rebuild_all:
+		for m: ShaderMaterial in _model_materials.values():
+			_mat_sent.erase(m)
+		for m: ShaderMaterial in _lod2_model_materials.values():
+			_mat_sent.erase(m)
+		for pair_v: Variant in _own_models.values():
+			var pair: Array = pair_v
+			for om: ShaderMaterial in ItemModels.surface_materials(pair[1]):
+				_mat_sent.erase(om)
 		_model_materials.clear()
 		_lod2_model_materials.clear()
 		_own_models.clear()
@@ -932,20 +1016,25 @@ func _want_chunk_3d(c: Vector2i) -> bool:
 func _follow_models() -> void:
 	var gen := ItemModels.current_generation() if ItemModels.kinds_follow else _models_gen
 	var mode := ItemModels.lod2_mode
-	if _models == models() and _models_gen == gen and _lod2_mode == mode:
+	var lod_gen := ItemModels.lod_generation if ItemModels.kinds_follow else _lod_gen
+	if _models == models() and _models_gen == gen and _lod2_mode == mode and _lod_gen == lod_gen:
 		return
 	_models = models()
 	_models_gen = gen
+	_lod_gen = lod_gen
 	_lod2_mode = mode
 	_last_3d_focus = hand_over_centre()
 	_steps.clear()  # (a pile's step is its model's height: read again from the new one)
 	_variants.clear()
+	var nat := _native()
 	for c in _latest:
 		if sync:
 			var m: Array = _latest[c]
 			var use_3d := _want_chunk_3d(c)
 			var use_steps := use_3d or (_models and ItemModels.item_geom_lod and _lod2_mode == "proxy")
-			_make(c, Job.build(m[0], m[1], _belt_height(), m[2] if m.size() > 2 else [], _steps if use_steps else null, {}, {}, _lane), use_3d)
+			var mask: PackedByteArray = nat.call(&"far_tile_mask", c, m[0]) if nat != null else PackedByteArray()
+			var splitters: PackedInt32Array = nat.call(&"far_splitters", m[0]) if nat != null else PackedInt32Array()
+			_make(c, Job.build(m[0], m[1], _belt_height(), m[2] if m.size() > 2 else [], _steps if use_steps else null, {}, {}, _lane), use_3d, Job.belt_tiles(m[0]), mask, splitters)
 		else:
 			_pending[c] = _latest[c]
 
@@ -1014,7 +1103,57 @@ func _sync_mat_params(m: ShaderMaterial, target_shader: Shader, centre: Vector2,
 	_mat_sent[m] = [centre, near_val, far_val, vcull_val, fade_on, f0, f1]
 
 
+func _clear_far_mask() -> void:
+	if _far_texture != null or _packed_bounds != Vector4.ZERO:
+		RenderingServer.global_shader_parameter_set(&"f3d_v2_far_bounds", Vector4.ZERO)
+		RenderingServer.global_shader_parameter_set(&"f3d_v2_far_mask", null)
+	_packed_bounds = Vector4.ZERO
+	_far_mask_size = 0
+	_far_texture = null
+	_far_image = null
+	_packed_far.clear()
+	_far_splitters.clear()
+	_packed_dirty = false
+
+
+func _sync_far_mask() -> void:
+	var nat := _native()
+	var reach := float(distance) - 1.0  # leave room for far fragment culling
+	var has_any := not _packed_far.is_empty() or not _far_splitters.is_empty()
+	var enabled := v2_far_yield and nat != null and covered.z >= 0.0 and reach > covered.z and has_any and is_inside_tree() and is_visible_in_tree()
+	var bounds := Vector4(covered.x, covered.y, covered.z, reach) if enabled else Vector4.ZERO
+	if bounds == _packed_bounds and not _packed_dirty:
+		return
+	var centre := Vector2i(floori(bounds.x / 32.0), floori(bounds.y / 32.0))
+	var old := Vector2i(floori(_packed_bounds.x / 32.0), floori(_packed_bounds.y / 32.0))
+	var want_size := MASK_LARGE if bounds.z > MASK_GROW_RADIUS else MASK_SMALL
+	var need_tex := enabled and (
+		_packed_dirty or centre != old or _packed_bounds.w <= 0.0
+		or want_size != _far_mask_size
+		or (bounds != _packed_bounds and not _far_splitters.is_empty())
+	)
+	if need_tex:
+		var buf: PackedByteArray = nat.call(&"compose_far_mask", _packed_far, _far_splitters, _chunks, _held, covered, reach)
+		if buf.size() != want_size * want_size:
+			return
+		var img: Image = Image.create_from_data(want_size, want_size, false, Image.FORMAT_R8, buf)
+		if img == null or img.is_empty():
+			return
+		if _far_texture == null or _far_mask_size != want_size:
+			_far_texture = ImageTexture.create_from_image(img)
+			_far_mask_size = want_size
+			RenderingServer.global_shader_parameter_set(&"f3d_v2_far_mask", _far_texture)
+		else:
+			_far_texture.update(img)
+		_far_image = img
+	if bounds != _packed_bounds:
+		RenderingServer.global_shader_parameter_set(&"f3d_v2_far_bounds", bounds)
+		_packed_bounds = bounds
+	_packed_dirty = false
+
+
 func _set_params() -> void:
+	_sync_far_mask()
 	var centre := hand_over_centre()
 	var edge := near_edge()
 	_params_key = [centre, edge, distance, far_3d_dist, ItemCards.lod_blend, ItemModels.lod2_mode, _materials.size(), _model_materials.size(), _lod2_model_materials.size(), _own_models.size()]
@@ -1046,6 +1185,179 @@ func _set_params() -> void:
 			_sync_mat_params(m, target, centre, near_val, far_val, belt_lane_vcull, false, false, 0.0, 0.0)
 
 
+func _chunk_boundary_dist(c: Vector2i, centre: Vector2, edge: float) -> float:
+	var cx := float(c.x) * 32.0 + 16.0
+	var cy := float(c.y) * 32.0 + 16.0
+	return absf(maxf(absf(cx - centre.x), absf(cy - centre.y)) - edge)
+
+
+func _is_boundary_chunk(c: Vector2i, centre: Vector2, edge: float) -> bool:
+	var x0 := float(c.x * 32)
+	var y0 := float(c.y * 32)
+	var near_x := maxf(x0 - centre.x, maxf(0.0, centre.x - (x0 + 32.0)))
+	var near_y := maxf(y0 - centre.y, maxf(0.0, centre.y - (y0 + 32.0)))
+	var far_x := maxf(absf(x0 - centre.x), absf(x0 + 32.0 - centre.x))
+	var far_y := maxf(absf(y0 - centre.y), absf(y0 + 32.0 - centre.y))
+	var min_d := maxf(near_x, near_y)
+	var max_d := maxf(far_x, far_y)
+	return max_d >= edge - 2.0 and min_d <= edge + 32.0
+
+
+## Applies up to `limit` already-built boundary chunks from `_done` (capped at <= 1 ms) right before
+## `covered` moves past them, avoiding multi-frame empty strips when moving across the handover edge.
+func _flush_boundary_done(centre: Vector2, edge: float, limit := 4) -> void:
+	if _done.is_empty():
+		return
+	var start_us := Time.get_ticks_usec()
+	var applied := 0
+	var idx := 0
+	while idx < _done.size() and applied < limit:
+		if applied > 0 and Time.get_ticks_usec() - start_us >= 1000:
+			break
+		var r: Array = _done[idx]
+		var c: Vector2i = r[0]
+		if world != null and not world.chunks.has(c):
+			_done.remove_at(idx)
+			continue
+		if not _is_boundary_chunk(c, centre, edge):
+			idx += 1
+			continue
+		var by_item: Dictionary = r[1]
+		var use_3d := (bool(r[3]) if r.size() > 3 else _models) and _models
+		var use_proxy := (not use_3d) and _models and ItemModels.item_geom_lod and ItemModels.lod2_mode == "proxy"
+		var ready_now := true
+		var relay := false
+		for key in by_item:
+			var item := ItemCards.item_of(int(key))
+			if (use_3d or use_proxy) and _models and protos != null:
+				var iname := protos.item_name(item)
+				if not ItemModels.ready(iname):
+					ready_now = false
+				elif not _steps.has(item):
+					var mesh := ItemModels.mesh_for(iname)
+					if mesh != null:
+						_steps[item] = clampf(mesh.get_aabb().size.y, 0.03, 0.2)
+						var nv := ItemModels.variant_count(iname)
+						if nv >= 2:
+							_variants[item] = nv
+				if _steps.has(item) and (r.size() < 3 or r[2] == null or not (r[2] as Dictionary).has(item)):
+					relay = true
+			if not _materials.has(item):
+				var iname2 := protos.item_name(int(item)) if protos != null else ""
+				if iname2 == "" or ItemIcons.is_cached(iname2):
+					_material(int(item))
+				else:
+					ready_now = false
+					if _icon_job == null or not _icon_job.names.has(item):
+						_icons_wanted[item] = iname2
+		if not ready_now:
+			idx += 1
+			continue
+		_done.remove_at(idx)
+		if relay:
+			if _latest.has(c):
+				_pending[c] = _latest[c]
+			continue
+		_make(c, by_item, use_3d,
+			r[4] if r.size() > 4 else PackedInt64Array(),
+			r[5] if r.size() > 5 else PackedByteArray(),
+			r[6] if r.size() > 6 else PackedInt32Array())
+		applied += 1
+
+
+## Ensures chunks along the exposed handover perimeter are warmed from `_latest`, disk cache, or a
+## rate-limited `bfr` when the near square moves or shrinks (preventing blank strips after eviction/reversal).
+func _check_exposed_boundary(square: Vector3) -> void:
+	if world == null or square.z < 0.0 or distance <= 0:
+		return
+	var moved := _ho_prev_sq.z < 0.0 \
+		or Vector2(square.x, square.y).distance_squared_to(Vector2(_ho_prev_sq.x, _ho_prev_sq.y)) >= 4.0 \
+		or square.z < _ho_prev_sq.z - 0.5
+	if not moved:
+		return
+	_ho_prev_sq = square
+	var edge := square.z
+	var min_cx := floori((square.x - edge - 32.0) / 32.0)
+	var max_cx := floori((square.x + edge + 32.0) / 32.0)
+	var min_cy := floori((square.y - edge - 32.0) / 32.0)
+	var max_cy := floori((square.y + edge + 32.0) / 32.0)
+	var in_min_cx := floori((square.x - maxf(0.0, edge - 32.0)) / 32.0)
+	var in_max_cx := floori((square.x + maxf(0.0, edge - 32.0)) / 32.0)
+	var in_min_cy := floori((square.y - maxf(0.0, edge - 32.0)) / 32.0)
+	var in_max_cy := floori((square.y + maxf(0.0, edge - 32.0)) / 32.0)
+	var now_msec := Time.get_ticks_msec()
+	for cy in range(min_cy, max_cy + 1):
+		for cx in range(min_cx, max_cx + 1):
+			if edge > 64.0 and cx > in_min_cx and cx < in_max_cx and cy > in_min_cy and cy < in_max_cy:
+				continue
+			var c := Vector2i(cx, cy)
+			if not world.chunks.has(c) or _chunks.has(c) or _pending.has(c):
+				continue
+			if _latest.has(c):
+				_pending[c] = _latest[c]
+				continue
+			if not far_static or _bfar_seen.has(c) or _raw.has(c) or _local.has(c) or _held.has(c):
+				continue
+			var cv: Object = world.chunks[c]
+			var ents_v: Variant = cv.get("entities") if cv != null else null
+			if not (ents_v is Dictionary) or (ents_v as Dictionary).is_empty():
+				continue
+			var rv := world.chunk_rev(c)
+			var kept: Array = world.far_cache_get(c)
+			if rv != 0 and kept.size() >= 4 and int(kept[0]) == rv:
+				_raw[c] = [kept[1], kept[2], kept[3]]
+				_compose(c, false)
+			else:
+				var prev_ask: Variant = _ask_sent_msec.get(c)
+				var already_same_rev := prev_ask is Array and int((prev_ask as Array)[1]) == rv and rv != 0
+				var cool := not (prev_ask is Array) or now_msec - int((prev_ask as Array)[0]) >= ASK_CHUNK_MSEC
+				if not already_same_rev and cool:
+					_ask[c] = true
+					_ask_sent_msec[c] = [now_msec, rv]
+
+
+## Prunes orphaned chunk snapshots/caches that arrived after chunk unsubscribe and never loaded in world.chunks.
+## Chunks present in `world.chunks` stay alive even while shader-discarded behind the near square.
+func _prune_orphans(now_msec: int) -> void:
+	if world == null:
+		return
+	var total := _raw.size() + _latest.size() + _local.size() + _bfar_seen.size() + _cache_pending.size() + _ask_sent_msec.size()
+	if total <= 64 and _orphan_msec.is_empty():
+		return
+	var centre := hand_over_centre()
+	var max_d := maxf(float(distance), 128.0) + 96.0
+	var seen_unloaded := {}
+	for d: Dictionary in [_raw, _latest, _local, _bfar_seen, _cache_pending, _ask_sent_msec]:
+		for ck: Variant in d.keys():
+			var c: Vector2i = ck
+			if not world.chunks.has(c):
+				seen_unloaded[c] = true
+	for c: Vector2i in _orphan_msec.keys():
+		if world.chunks.has(c) or not seen_unloaded.has(c):
+			_orphan_msec.erase(c)
+	for c: Vector2i in seen_unloaded:
+		var cx := float(c.x) * 32.0 + 16.0
+		var cy := float(c.y) * 32.0 + 16.0
+		var far_out := maxf(absf(cx - centre.x), absf(cy - centre.y)) > max_d
+		if not far_out:
+			if not _orphan_msec.has(c):
+				_orphan_msec[c] = now_msec
+				continue
+			if now_msec - int(_orphan_msec[c]) < ORPHAN_MSEC:
+				continue
+		_pending.erase(c)
+		_latest.erase(c)
+		_raw.erase(c)
+		_local.erase(c)
+		_bfar_seen.erase(c)
+		_cache_pending.erase(c)
+		_ask.erase(c)
+		_ask_sent_msec.erase(c)
+		_held.erase(c)
+		_orphan_msec.erase(c)
+		_drop(c)
+
+
 ## Called by belt_items.gd in the frame its job's result is drawn: the square its items cover,
 ## the chunks where items still wait for their icons, and the kinds it doesn't draw yet.
 func hand_over(square: Vector3, held: Dictionary, unknown: Array) -> void:
@@ -1053,6 +1365,8 @@ func hand_over(square: Vector3, held: Dictionary, unknown: Array) -> void:
 	log_square()
 	var was := _held
 	_held = held
+	if was != held:
+		_packed_dirty = true
 	for c in was:
 		if not held.has(c) and _chunks.has(c):
 			(_chunks[c] as Node3D).visible = not _behind_hidden(c)
@@ -1062,6 +1376,9 @@ func hand_over(square: Vector3, held: Dictionary, unknown: Array) -> void:
 	_unknown = {}
 	for item in unknown:
 		_unknown[int(item)] = true
+	if square.z >= 0.0:
+		_flush_boundary_done(hand_over_centre(), near_edge())
+		_check_exposed_boundary(square)
 	_set_params()
 
 
@@ -1080,6 +1397,45 @@ func tiles_for(chunks: Dictionary) -> Dictionary:
 		if _chunks.has(c):
 			out[c] = _drawn_belts.get(c, PackedInt64Array())
 	return out
+
+
+## Recovery item log. Uses the same sorted tile keys as the actual handoff.
+## Each row bit x marks an icon-bearing belt at origin + (x, row) in a visible
+## chunk, BEFORE the shader cut [cx, cy, near, far]. No GPU readback.
+func truth_coverage(rects: Array[Rect2]) -> Dictionary:
+	var at := focus
+	if not rects.is_empty() and rects[0].size.x <= 20.0 and rects[0].size.y <= 20.0:
+		at = rects[0].get_center()
+	var origin := Vector2i(at.floor()) - Vector2i(10, 10)
+	var last := origin + Vector2i(19, 19)
+	var rows := PackedInt32Array()
+	rows.resize(20)
+	for cy in range(origin.y >> 5, (last.y >> 5) + 1):
+		for cx in range(origin.x >> 5, (last.x >> 5) + 1):
+			var c := Vector2i(cx, cy)
+			var chunk: Node3D = _chunks.get(c)
+			if chunk == null or not chunk.is_visible_in_tree():
+				continue
+			var tiles: PackedInt64Array = _drawn_belts.get(c, PackedInt64Array())
+			if tiles.is_empty():
+				continue
+			for y in range(maxi(origin.y, cy * 32), mini(last.y + 1, cy * 32 + 32)):
+				for x in range(maxi(origin.x, cx * 32), mini(last.x + 1, cx * 32 + 32)):
+					var key := ((x & 0xffffffff) << 32) ^ (y & 0xffffffff)
+					var index := tiles.bsearch(key)
+					if index < tiles.size() and tiles[index] == key:
+						rows[y - origin.y] |= 1 << (x - origin.x)
+	var centre := hand_over_centre()
+	return {
+		"u": Time.get_ticks_usec(),
+		"requested": [focus.x, focus.y, _sent_near],
+		"loaded": [loaded_square.x, loaded_square.y, loaded_square.z],
+		"presented": [covered.x, covered.y, covered.z],
+		"cut": [centre.x, centre.y, near_edge(), distance],
+		"unknown": _unknown.size(),
+		"origin": [origin.x, origin.y],
+		"far_rows": Array(rows),
+	}
 
 
 ## Where lane icons start: belts whose centre is this far or further from hand_over_centre() in x or
@@ -1109,9 +1465,11 @@ static func _list(v: Variant) -> Variant:
 
 func handle(msg: Dictionary) -> void:
 	var c := Vector2i(int(msg.get("cx", 0)), int(msg.get("cy", 0)))
-	var l = _list(msg.get("l"))
-	var counts = _list(msg.get("c"))
-	var piles = _list(msg.get("h"))
+	var l: Variant = _list(msg.get("l"))
+	var counts: Variant = _list(msg.get("c"))
+	var piles: Variant = _list(msg.get("h"))
+	_bfar_seen[c] = true
+	_ask.erase(c)
 	if not far_static:
 		_set_chunk(c, l, counts, piles)
 		return
@@ -1119,13 +1477,23 @@ func handle(msg: Dictionary) -> void:
 		_raw.erase(c)
 	else:
 		_raw[c] = [l, counts, piles]
-	# (The bridge's read is newer than the lanes the simulation handed over on the belts it names.)
-	var loc: Dictionary = _local.get(c, {})
-	if not loc.is_empty():
-		for i in range(0, l.size() - 4, 5):
-			loc.erase(Vector2i(int(l[i]), int(l[i + 1])))
-		if loc.is_empty():
-			_local.erase(c)
+	# In standard static mode (not fullsim), the bridge's `bfar` reads every belt in chunk `c`, so it
+	# supersedes all local handover entries (including belts that became empty and are omitted from `l`).
+	# In fullsim mode, `far_read` skips belts strictly inside `covered`, so preserve only strictly-inside entries.
+	if not fullsim:
+		_local.erase(c)
+	else:
+		var loc: Dictionary = _local.get(c, {})
+		if not loc.is_empty():
+			for i in range(0, l.size() - 4, 5):
+				loc.erase(Vector2i(int(l[i]), int(l[i + 1])))
+			if not loc.is_empty():
+				var inner := maxf(0.0, covered.z - 1.0)
+				for pos: Vector2i in loc.keys():
+					if covered.z < 0.0 or maxf(absf(float(pos.x) / 256.0 - covered.x), absf(float(pos.y) / 256.0 - covered.y)) >= inner:
+						loc.erase(pos)
+			if loc.is_empty():
+				_local.erase(c)
 	_compose(c)
 
 
@@ -1144,7 +1512,19 @@ func _entities_changed(c: Vector2i) -> void:
 			_local.erase(c)
 		if gone:
 			_compose(c)
-	if not _raw.has(c) and not _local.has(c) and not _latest.has(c):
+	if _cache_pending.has(c):
+		var rv_p := world.chunk_rev(c)
+		if rv_p != 0:
+			_cache_pending.erase(c)
+			if _latest.has(c):
+				var cur_m: Array = _latest[c]
+				var cur_l: Variant = cur_m[0]
+				var cur_c: Variant = cur_m[1]
+				var cur_h: Variant = cur_m[2] if cur_m.size() > 2 else PackedInt32Array()
+				world.far_cache_put(c, [] if cur_l.is_empty() else [rv_p, PackedInt32Array(cur_l), PackedInt32Array(cur_c), PackedInt32Array(cur_h)])
+			else:
+				world.far_cache_put(c, [])
+	if not _bfar_seen.has(c) and not _raw.has(c) and not _local.has(c) and not _latest.has(c):
 		var rv := world.chunk_rev(c)
 		var kept: Array = world.far_cache_get(c)
 		if rv != 0 and kept.size() >= 4 and int(kept[0]) == rv:
@@ -1163,115 +1543,23 @@ static var snap_fast := Switches.value("--far-snap-fast", "on") != "off"
 func take_snapshots(snap: PackedInt64Array) -> void:
 	if not far_static or world == null:
 		return
-	var touched := {}
-	var set_now := {}  # (a splitter's two lines feed one slot: an empty one doesn't clear the other's item)
+	var nat := _native()
+	if nat == null:
+		return
 	var tp := Time.get_ticks_usec()
-	var t_raw := 0
-	var near_of := {}  # (snap_fast) chunk -> its and its neighbours' entities, in _rec_near's order
-	for i in range(0, snap.size() - 6, 7):
-		var key := int(snap[i])
-		var kind := int(snap[i + 1])
-		var c := Vector2i(floori(snap[i + 2] / 8192.0), floori(snap[i + 3] / 8192.0))
-		var item := int(snap[i + 4])
-		var line := key & 7
-		var unit := key >> 3
-		var slot := -1
-		if kind == 6:
-			slot = 0 if line == 5 or line == 7 or line == 3 else (1 if line == 6 or line == 8 or line == 4 else -1)
-		elif line == 1 or line == 2:
-			slot = line - 1
-		if slot < 0:
-			continue
-		var rec: WorldMirror.Rec = null
-		if snap_fast:
-			if item < 0:
-				_ask[c] = true
-				continue
-			var near: Variant = near_of.get(c)
-			if near == null:
-				near = _near_entities(c)
-				near_of[c] = near
-			for ents: Dictionary in near:
-				var r = ents.get(unit)
-				if r != null:
-					rec = r
-					break
-		else:
-			rec = _rec_near(c, unit)
-		if item < 0 or rec == null:
-			_ask[c] = true
-			continue
-		var cc := rec.chunk
-		var loc: Dictionary = _local.get(cc, {})
-		_local[cc] = loc
-		var e: Array = loc.get(rec.fixed, [])
-		if e.is_empty():
-			var tr := Time.get_ticks_usec() if Probing.on else 0
-			e = _raw_entry(cc, rec.fixed)
-			if Probing.on:
-				t_raw += Time.get_ticks_usec() - tr
-			if e.is_empty():
-				e = [rec.fixed.x, rec.fixed.y, rec.dir, 0, 0, 0, 0, 1, 1, unit]
-			e[9] = unit
-			loc[rec.fixed] = e
-		var sk := Vector3i(rec.fixed.x, rec.fixed.y, slot)
-		if item == 0 and set_now.has(sk):
-			continue
-		if item != 0:
-			set_now[sk] = true
-		e[2] = rec.dir
-		e[3 + slot] = item
-		e[5 + slot] = int(snap[i + 5]) if item != 0 else 0
-		e[7 + slot] = int(snap[i + 6]) if item != 0 else 1
-		touched[cc] = true
+	var composed: Dictionary = nat.call(&"take_snapshots", snap, world.chunks, _raw, _local, _ask, snap_fast)
 	Probing.add("bl_snap_loop", tp)
-	if Probing.on:
-		Probing.prof["bl_snap_raw"] = int(Probing.prof.get("bl_snap_raw", 0)) + t_raw
 	tp = Time.get_ticks_usec()
-	for cc: Vector2i in touched:
-		_compose(cc)
+	for cc: Vector2i in composed:
+		var arr: Array = composed[cc]
+		var l: PackedInt32Array = arr[0]
+		var counts: PackedInt32Array = arr[1]
+		var piles: PackedInt32Array = arr[2]
+		_set_chunk(cc, l, counts, piles)
+		var rv := world.chunk_rev(cc)
+		if rv != 0:
+			world.far_cache_put(cc, [] if l.is_empty() else [rv, l, counts, piles])
 	Probing.add("bl_snap_compose", tp)
-
-
-## (snap_fast) The entities of chunk `c` and the loaded chunks beside it, in _rec_near's order.
-func _near_entities(c: Vector2i) -> Array:
-	var out: Array = []
-	for dy: int in [0, -1, 1]:
-		for dx: int in [0, -1, 1]:
-			var cv = world.chunks.get(c + Vector2i(dx, dy))
-			if cv != null:
-				out.append(cv.entities)
-	return out
-
-
-## The record of belt `unit` in chunk `c` or one beside it (a splitter's lane can lie over a chunk's edge).
-func _rec_near(c: Vector2i, unit: int) -> WorldMirror.Rec:
-	for dy: int in [0, -1, 1]:
-		for dx: int in [0, -1, 1]:
-			var cv = world.chunks.get(c + Vector2i(dx, dy))
-			if cv != null:
-				var r = cv.entities.get(unit)
-				if r != null:
-					return r
-	return null
-
-
-## The bridge's entry for the belt at `pos` in chunk `c` ([x, y, dir, a, b, na, nb, ha, hb, unit 0]), [] none.
-func _raw_entry(c: Vector2i, pos: Vector2i) -> Array:
-	var raw: Array = _raw.get(c, [])
-	if raw.is_empty():
-		return []
-	var l = raw[0]
-	var cs = raw[1]
-	var hs = raw[2]
-	var has_h: bool = hs.size() == cs.size() and not hs.is_empty()
-	for i in range(0, l.size() - 4, 5):
-		if int(l[i]) == pos.x and int(l[i + 1]) == pos.y:
-			var j := (i / 5) * 2
-			return [pos.x, pos.y, int(l[i + 2]), int(l[i + 3]), int(l[i + 4]),
-				int(cs[j]) if j < cs.size() else 1, int(cs[j + 1]) if j + 1 < cs.size() else 1,
-				int(hs[j]) if has_h else 1, int(hs[j + 1]) if has_h else 1, 0]
-	return []
 
 
 ## (far_static) A chunk's icons: the bridge's lanes but where the simulation handed lanes over since, those; kept
@@ -1279,44 +1567,24 @@ func _raw_entry(c: Vector2i, pos: Vector2i) -> Array:
 func _compose(c: Vector2i, store := true) -> void:
 	var raw: Array = _raw.get(c, [])
 	var loc: Dictionary = _local.get(c, {})
-	var l = raw[0] if not raw.is_empty() else PackedInt32Array()
-	var counts = raw[1] if not raw.is_empty() else PackedInt32Array()
-	var piles = raw[2] if not raw.is_empty() else PackedInt32Array()
+	var l: Variant = raw[0] if not raw.is_empty() else PackedInt32Array()
+	var counts: Variant = raw[1] if not raw.is_empty() else PackedInt32Array()
+	var piles: Variant = raw[2] if not raw.is_empty() else PackedInt32Array()
 	if not loc.is_empty():
-		var nl := PackedInt32Array()
-		var nc := PackedInt32Array()
-		var nh := PackedInt32Array()
-		var stacked := false
-		var has_h: bool = piles.size() == counts.size() and not piles.is_empty()
-		for i in range(0, l.size() - 4, 5):
-			if loc.has(Vector2i(int(l[i]), int(l[i + 1]))):
-				continue
-			var j := (i / 5) * 2
-			for k in 5:
-				nl.append(int(l[i + k]))
-			nc.append(int(counts[j]) if j < counts.size() else 1)
-			nc.append(int(counts[j + 1]) if j + 1 < counts.size() else 1)
-			nh.append(int(piles[j]) if has_h else 1)
-			nh.append(int(piles[j + 1]) if has_h else 1)
-			stacked = stacked or (has_h and (int(piles[j]) > 1 or int(piles[j + 1]) > 1))
-		for e: Array in loc.values():
-			if int(e[3]) == 0 and int(e[4]) == 0:
-				continue
-			for k in 5:
-				nl.append(int(e[k]))
-			nc.append(int(e[5]))
-			nc.append(int(e[6]))
-			nh.append(int(e[7]))
-			nh.append(int(e[8]))
-			stacked = stacked or int(e[7]) > 1 or int(e[8]) > 1
-		l = nl
-		counts = nc
-		piles = nh if stacked else PackedInt32Array()
+		var nat := _native()
+		if nat != null:
+			var arr: Array = nat.call(&"compose_chunk", raw, loc)
+			l = arr[0]
+			counts = arr[1]
+			piles = arr[2]
 	_set_chunk(c, l, counts, piles)
 	if store and world != null:
 		var rv := world.chunk_rev(c)
 		if rv != 0:
 			world.far_cache_put(c, [] if l.is_empty() else [rv, PackedInt32Array(l), PackedInt32Array(counts), PackedInt32Array(piles)])
+			_cache_pending.erase(c)
+		else:
+			_cache_pending[c] = true
 
 
 ## A chunk's lanes to draw (`bfar`'s l, c, h).
@@ -1327,7 +1595,10 @@ func _set_chunk(c: Vector2i, l, counts, piles) -> void:
 		_latest[c] = [l, counts, piles]
 	if sync:
 		var use_3d := _want_chunk_3d(c)
-		_make(c, Job.build(l, counts, _belt_height(), piles, null, {}, {}, _lane), use_3d, Job.belt_tiles(l))
+		var nat := _native()
+		var mask: PackedByteArray = nat.call(&"far_tile_mask", c, l) if nat != null else PackedByteArray()
+		var splitters: PackedInt32Array = nat.call(&"far_splitters", l) if nat != null else PackedInt32Array()
+		_make(c, Job.build(l, counts, _belt_height(), piles, null, {}, {}, _lane), use_3d, Job.belt_tiles(l), mask, splitters)
 		return
 	_pending[c] = [l, counts, piles]
 
@@ -1353,6 +1624,8 @@ func _start() -> void:
 	var job := Job.new()
 	job.height = _belt_height()
 	job.lane = _lane
+	job.curve_blend = LaneInset.curve_blend()
+	job.max_yaw = ItemCards.max_yaw
 	job.proxy_lod2 = _models and ItemModels.item_geom_lod and ItemModels.lod2_mode == "proxy"
 	if _models:
 		job.steps = _steps.duplicate()
@@ -1360,8 +1633,16 @@ func _start() -> void:
 	# The chunks' curves are read here on the main thread (every entity of each chunk): a job takes
 	# what fits START_USEC (at least one chunk), the rest the next job. --belt-lanes-start-sliced=off: all.
 	var t0 := Time.get_ticks_usec()
+	var keys: Array = _pending.keys()
+	if start_sliced and keys.size() > 1:
+		var centre := hand_over_centre()
+		var edge := near_edge()
+		var sort_fn := func(a: Vector2i, b: Vector2i) -> bool:
+			return _chunk_boundary_dist(a, centre, edge) < _chunk_boundary_dist(b, centre, edge)
+		keys.sort_custom(sort_fn)
 	var took: Array = []
-	for c in _pending:
+	for ck: Variant in keys:
+		var c: Vector2i = ck
 		if start_sliced and not took.is_empty() and Time.get_ticks_usec() - t0 > START_USEC:
 			break
 		var m: Array = _pending[c]
@@ -1387,14 +1668,28 @@ func _curves_of(c: Vector2i, out: Dictionary) -> void:
 			out[Vector2i(roundi(r.pos.x * 256.0), roundi(r.pos.y * 256.0))] = 1 if shape == "r" else -1
 
 
-## Waits for the running job and queues what it made.
+## Waits for the running job and queues what it made (deduplicating superseded entries for the same chunk).
 func _finish() -> void:
 	if _task < 0:
 		return
 	JobPool.task_finish(_task, "lanes")
 	_task = -1
-	_done.append_array(_job.results)
+	var results: Array = _job.results
 	_job = null
+	if _done.is_empty():
+		_done.append_array(results)
+		return
+	var idx_by_c := {}
+	for i in _done.size():
+		idx_by_c[(_done[i] as Array)[0]] = i
+	for res_v: Variant in results:
+		var res: Array = res_v
+		var c: Vector2i = res[0]
+		if idx_by_c.has(c):
+			_done[int(idx_by_c[c])] = res
+		else:
+			idx_by_c[c] = _done.size()
+			_done.append(res)
 
 
 func _start_icons() -> void:
@@ -1416,17 +1711,21 @@ func _finish_icons() -> void:
 	_icon_job = null
 
 
-## Makes finished chunks' nodes for up to `usec`, at least one chunk. A chunk with an item whose
-## icon isn't loaded yet waits for IconJob (later chunks wait behind it, so a newer message for the
-## same chunk can't be overtaken).
+## Makes finished chunks' nodes for up to `usec`, at least one chunk. Since `_finish()` deduplicates `_done`
+## per chunk, chunks waiting on IconJob do not head-of-line block ready chunks at the handover boundary.
 func _apply_some(usec: int) -> void:
 	var start := Time.get_ticks_usec()
 	var made := 0
-	while not _done.is_empty():
+	var idx := 0
+	while idx < _done.size():
 		# Not one more chunk's icons than fit (its typical cost, FrameBudget.item_est; --budget-predict=off: the clock alone).
 		if not FrameBudget.fits(start, usec, made, FrameBudget.item_est(&"lanes")):
 			return
-		var r: Array = _done[0]
+		var r: Array = _done[idx]
+		var rc: Vector2i = r[0]
+		if world != null and not world.chunks.has(rc):
+			_done.remove_at(idx)
+			continue
 		var by_item: Dictionary = r[1]
 		var use_3d := (bool(r[3]) if r.size() > 3 else _models) and _models
 		var use_proxy := (not use_3d) and _models and ItemModels.item_geom_lod and ItemModels.lod2_mode == "proxy"
@@ -1456,14 +1755,18 @@ func _apply_some(usec: int) -> void:
 					if _icon_job == null or not _icon_job.names.has(item):
 						_icons_wanted[item] = name
 		if missing:
-			return
-		_done.pop_front()
+			idx += 1
+			continue
+		_done.remove_at(idx)
 		if relay:
-			if _latest.has(r[0]):
-				_pending[r[0]] = _latest[r[0]]
+			if _latest.has(rc):
+				_pending[rc] = _latest[rc]
 			continue
 		var tm := Time.get_ticks_usec()
-		_make(r[0], by_item, use_3d, r[4] if r.size() > 4 else PackedInt64Array())
+		_make(rc, by_item, use_3d,
+			r[4] if r.size() > 4 else PackedInt64Array(),
+			r[5] if r.size() > 5 else PackedByteArray(),
+			r[6] if r.size() > 6 else PackedInt32Array())
 		FrameBudget.note_item(&"lanes", Time.get_ticks_usec() - tm)
 		made += 1
 		var spent := Time.get_ticks_usec() - start
@@ -1472,7 +1775,8 @@ func _apply_some(usec: int) -> void:
 			return
 
 
-func _make(c: Vector2i, by_item: Dictionary, use_3d := true, belts := PackedInt64Array()) -> void:
+func _make(c: Vector2i, by_item: Dictionary, use_3d := true, belts := PackedInt64Array(),
+		packed := PackedByteArray(), splitters := PackedInt32Array()) -> void:
 	var had := _chunks.has(c)
 	_drop(c, false)
 	if by_item.is_empty() or (world != null and not world.chunks.has(c)):
@@ -1480,6 +1784,12 @@ func _make(c: Vector2i, by_item: Dictionary, use_3d := true, belts := PackedInt6
 			chunks_ver += 1
 		return
 	_drawn_belts[c] = belts
+	if packed.size() == 1024:
+		_packed_far[c] = packed
+		_packed_dirty = true
+	if splitters.size() >= 2:
+		_far_splitters[c] = splitters
+		_packed_dirty = true
 	_chunk_3d[c] = use_3d and _models
 	var use_proxy := (not use_3d) and _models and ItemModels.item_geom_lod and ItemModels.lod2_mode == "proxy"
 	var node := Node3D.new()
@@ -1499,7 +1809,7 @@ func _make(c: Vector2i, by_item: Dictionary, use_3d := true, belts := PackedInt6
 			if use_proxy:
 				drawn = ItemModels.lod2_mesh(model)
 			elif ItemModels.item_geom_lod:
-				drawn = ItemModels.lod_mesh(model)
+				drawn = ItemModels.lod_mesh_soon(model)
 			elif ItemModels.has_own(model) and ItemModels.item_lod and ItemModels.needs_lod(model):
 				drawn = ItemModels.simple_mesh(model)
 			else:
@@ -1545,6 +1855,10 @@ func icons_in(c: Vector2i) -> int:
 func _drop(c: Vector2i, count := true) -> void:
 	_chunk_3d.erase(c)
 	_drawn_belts.erase(c)
+	if _packed_far.erase(c):
+		_packed_dirty = true
+	if _far_splitters.erase(c):
+		_packed_dirty = true
 	var node: Node3D = _chunks.get(c)
 	if node != null:
 		FreeLater.node(node)

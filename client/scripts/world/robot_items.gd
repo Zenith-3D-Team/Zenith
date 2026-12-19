@@ -14,6 +14,8 @@ const MoverRecords := preload("res://scripts/world/mover_records.gd")
 const RobotSwarm := preload("res://scripts/world/robot_swarm.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const WORKER_TYPES := {"logistic-robot": true, "construction-robot": true}
 const STRIDE := ItemCards.STRIDE
@@ -26,6 +28,12 @@ const LOD_COUNT_1_MAX_PX := 95.0
 const DROP_DURATION := 0.28
 const DROP_END_Y := 0.45
 const MAX_DROPS := 128
+## `--robot-items-cull` (off = before: every kind one box over all robots +64, kinds kept for good):
+## each kind's MultiMesh box fits its own instances (padded by KIND_PAD, refreshed every
+## BOUNDS_REFRESH frames and every frame a drop is shrinking), and a kind unused for FREE_AFTER frames is freed.
+const KIND_PAD := 12.0
+const BOUNDS_REFRESH := 12
+const FREE_AFTER := 1800
 const DROP_SPIN_RAD := 1.2
 
 
@@ -37,6 +45,9 @@ class Batch:
 	var count := 0
 	var cap := 0
 	var uploaded := false
+	var bounds := AABB()
+	var bounds_age := 0
+	var idle := 0
 
 
 class Drop:
@@ -58,6 +69,10 @@ var ui_model = null
 var view_led: bool = false
 var char_focus := Vector2.ZERO
 var mv_skip_idle: bool = Switches.on("--mv-skip-idle")
+var cull: bool = Switches.on("--robot-items-cull")
+## --robot-items-dress-async=off: dress newly seen carried item kinds synchronously during _rebuild_batches.
+static var dress_async := Switches.on("--robot-items-dress-async")
+var free_after: int = FREE_AFTER
 var enabled: bool = true:
 	set(value):
 		if enabled == value:
@@ -89,6 +104,11 @@ var _bounds := AABB(Vector3(-64.0, -32.0, -64.0), Vector3(128.0, 256.0, 128.0))
 var _drops: Array[Drop] = []
 var _tracked_cargo: Dictionary = {}
 var _dropped_units: Dictionary = {}
+## _tracked_cargo's units and record slots in its order, and 1 for each not let go yet (MoversNative checks them every frame).
+var _tracked_units := PackedInt64Array()
+var _tracked_slots := PackedInt32Array()
+var _tracked_live := PackedByteArray()
+var _movers_native: RefCounted = null
 
 
 func _ready() -> void:
@@ -105,6 +125,7 @@ func _ensure_cards() -> ItemCards:
 	_cards.split_bands = false
 	_cards.contact = false
 	_cards.casts_shadow = false
+	_cards.defer_dress_budget_usec = 1500 if dress_async else 0
 	add_child(_cards)
 	return _cards
 
@@ -177,6 +198,7 @@ func reset() -> void:
 	_drops.clear()
 	_tracked_cargo.clear()
 	_dropped_units.clear()
+	_clear_tracked_packed()
 	_lib_gen = -1
 	_lod_count_tier = 0
 	_lod_active_count = -1
@@ -191,9 +213,12 @@ func draw(delta: float, movers_dict: Dictionary) -> void:
 		return
 	if records == null or protos == null:
 		return
+	var tp := Time.get_ticks_usec()
 	var cards := _ensure_cards()
 	cards.protos = protos
 	cards.begin()
+	Probing.add("ri_begin", tp)
+	tp = Time.get_ticks_usec()
 	if _epoch != cards.epoch:
 		_epoch = cards.epoch
 		_dressed_seen.clear()
@@ -216,13 +241,20 @@ func draw(delta: float, movers_dict: Dictionary) -> void:
 		_dirty = true
 	var drops_by_id := _group_drops()
 	var updated_ids: Dictionary = {}
+	Probing.add("ri_pre", tp)
+	tp = Time.get_ticks_usec()
 	if _dirty:
 		_rebuild_batches(movers_dict, cur_rev, cards, drops_by_id, updated_ids)
+		Probing.add("ri_rebuild", tp)
 	elif not _active_ids.is_empty():
 		_update_active_batches(cards, drops_by_id, updated_ids)
+		Probing.add("ri_update", tp)
+	tp = Time.get_ticks_usec()
 	_sync_drops(cards, drops_by_id, updated_ids)
 	if not _active_ids.is_empty() or not _drop_active_ids.is_empty():
 		_update_lods(cards)
+	_sweep_idle(cards)
+	Probing.add("ri_lods", tp)
 
 
 func _hide_all_batches() -> void:
@@ -237,6 +269,7 @@ func _hide_all_batches() -> void:
 	_drops.clear()
 	_tracked_cargo.clear()
 	_dropped_units.clear()
+	_clear_tracked_packed()
 	_all_count = 0
 	_mv_settle = 0
 	_lod_active_count = 0
@@ -338,42 +371,19 @@ func _anchor_for(proto_name: String) -> Dictionary:
 
 
 func _any_active(c_even: float, c_odd: float, inv_rate: float) -> bool:
-	var nat := MoverRecords.native()
-	if nat != null and nat.has_method("any_active"):
-		return bool(nat.call("any_active", records.data, _all_slots, _all_count, c_even, c_odd, inv_rate))
-	for i in _all_count:
-		if RobotSwarm._slot_active(records, _all_slots[i], c_even, c_odd, inv_rate):
-			return true
-	return false
+	return records.batch_any_active(_all_slots, _all_count, c_even, c_odd, inv_rate)
 
 
 func _write_batch_xforms(slots_arr: PackedInt32Array, cnt: int, buf: PackedFloat32Array,
 		c_even: float, c_odd: float, inv_rate: float) -> PackedFloat32Array:
-	var nat := MoverRecords.native()
-	if nat != null:
-		return nat.write_xforms(records.data, slots_arr, cnt, buf, c_even, c_odd, inv_rate, 0)
-	for i in cnt:
-		var sl := slots_arr[i]
-		records.write_xform(sl, buf, i * STRIDE, c_even, c_odd, inv_rate)
-		buf[i * STRIDE + 12] = float(sl)
-		buf[i * STRIDE + 13] = 1.0
-	return buf
+	return records.batch_write_xforms(slots_arr, cnt, buf, c_even, c_odd, inv_rate, 0)
 
 
-func _sim_leg2_dropped(slot: int, c_even: float, c_odd: float) -> bool:
-	if slot < 0:
-		return false
-	var o := slot * MoverRecords.FLOATS
-	var d := records.data
-	if o + 15 >= d.size():
-		return false
-	var flags := int(d[o + 12])
-	if (flags & MoverRecords.SIMULATED) == 0 or (flags & MoverRecords.CARGO) == 0 or (flags & MoverRecords.SIM_NEXT_CARGO) != 0:
-		return false
-	if d[o + 9] <= d[o + 8] + 1e-4:
-		return false
-	var now := c_odd if (flags & MoverRecords.ODD) != 0 else c_even
-	return now >= d[o + 9]
+## (lt-main-trim) _tracked_cargo's packed copies emptied.
+func _clear_tracked_packed() -> void:
+	_tracked_units.resize(0)
+	_tracked_slots.resize(0)
+	_tracked_live.resize(0)
 
 
 func _step_drops(delta: float) -> void:
@@ -409,6 +419,29 @@ func _batch_for(item_id: int) -> Batch:
 	return b
 
 
+func _pack_drops_args(drop_list: Array) -> Array:
+	var n := drop_list.size()
+	var ages := PackedFloat32Array()
+	var starts := PackedVector3Array()
+	var end_ys := PackedFloat32Array()
+	var yaws := PackedFloat32Array()
+	var scales := PackedFloat32Array()
+	if n > 0:
+		ages.resize(n)
+		starts.resize(n)
+		end_ys.resize(n)
+		yaws.resize(n)
+		scales.resize(n)
+		for i in n:
+			var d: Drop = drop_list[i] as Drop
+			ages[i] = d.age
+			starts[i] = d.start_pos
+			end_ys[i] = d.end_y
+			yaws[i] = d.yaw
+			scales[i] = d.base_scale
+	return [ages, starts, end_ys, yaws, scales]
+
+
 func _write_drops_into_batch(b: Batch, drop_list: Array) -> void:
 	var drop_cnt := drop_list.size()
 	var total := b.count + drop_cnt
@@ -418,6 +451,13 @@ func _write_drops_into_batch(b: Batch, drop_list: Array) -> void:
 		b.yz.resize(b.cap)
 		b.kp.resize(b.cap)
 		b.buf.resize(b.cap * STRIDE)
+	if drop_cnt <= 0:
+		return
+	var nat := MoverRecords.native()
+	var args := _pack_drops_args(drop_list)
+	if nat != null:
+		b.buf = nat.pack_robot_item_drops(b.buf, b.count, args[0], args[1], args[2], args[3], args[4], DROP_DURATION, DROP_SPIN_RAD)
+		return
 	for i in drop_cnt:
 		var d: Drop = drop_list[i] as Drop
 		var t := clampf(d.age / DROP_DURATION, 0.0, 1.0)
@@ -452,6 +492,7 @@ func _rebuild_batches(movers_dict: Dictionary, cur_rev: int, cards: ItemCards, d
 	var cargo_map := _current_cargo_map()
 	var prev_tracked := _tracked_cargo.duplicate()
 	var new_tracked: Dictionary = {}
+	_clear_tracked_packed()
 	for b_v in _batches.values():
 		(b_v as Batch).count = 0
 	_all_count = 0
@@ -502,6 +543,9 @@ func _rebuild_batches(movers_dict: Dictionary, cur_rev: int, cards: ItemCards, d
 			_all_count += 1
 			added += 1
 			var slot_i := int(m.slot)
+			if not new_tracked.has(m.unit):
+				_tracked_units.push_back(int(m.unit))
+				_tracked_slots.push_back(slot_i)
 			new_tracked[m.unit] = {"item_id": item_id, "slot": slot_i, "grip_y": grip_y, "scale": item_scale}
 			var rpos := records.position(slot_i)
 			min_p = min_p.min(rpos)
@@ -524,6 +568,12 @@ func _rebuild_batches(movers_dict: Dictionary, cur_rev: int, cards: ItemCards, d
 		if not new_tracked.has(du):
 			_dropped_units.erase(du)
 	_tracked_cargo = new_tracked
+	_tracked_live.resize(_tracked_units.size())
+	_tracked_live.fill(1)
+	if not _dropped_units.is_empty():
+		for i in _tracked_units.size():
+			if _dropped_units.has(_tracked_units[i]):
+				_tracked_live[i] = 0
 	if not _drops.is_empty():
 		drops_by_id.clear()
 		for d: Drop in _drops:
@@ -553,17 +603,31 @@ func _rebuild_batches(movers_dict: Dictionary, cur_rev: int, cards: ItemCards, d
 			continue
 		_active_ids.append(item_id)
 		cards.prepare(item_id)
-		b.buf = _write_batch_xforms(b.slots, cnt, b.buf, c_even, c_odd, inv_rate)
-		for i in cnt:
-			var o := i * STRIDE
-			b.buf[o + 14] = b.yz[i]
-			b.buf[o + 15] = b.kp[i]
-		b.uploaded = true
 		var drop_list: Array = drops_by_id.get(item_id, [])
 		var total_vis := cnt + drop_list.size()
-		if not drop_list.is_empty():
-			_write_drops_into_batch(b, drop_list)
-		cards.put_robot_items(item_id, b.buf, total_vis, b.cap, _bounds, true)
+		if total_vis > b.cap:
+			b.cap = maxi(total_vis + BATCH_SLACK, 8)
+			b.slots.resize(b.cap)
+			b.yz.resize(b.cap)
+			b.kp.resize(b.cap)
+			b.buf.resize(b.cap * STRIDE)
+		var nat := MoverRecords.native()
+		var store := records.store()
+		if nat != null:
+			var dargs := _pack_drops_args(drop_list)
+			var fallback_data := PackedFloat32Array() if store != null else records.data
+			b.buf = nat.pack_robot_items_batch(store, fallback_data, b.slots, cnt, b.yz, b.kp, true, b.buf,
+				c_even, c_odd, inv_rate, dargs[0], dargs[1], dargs[2], dargs[3], dargs[4], DROP_DURATION, DROP_SPIN_RAD)
+		else:
+			b.buf = _write_batch_xforms(b.slots, cnt, b.buf, c_even, c_odd, inv_rate)
+			for i in cnt:
+				var o := i * STRIDE
+				b.buf[o + 14] = b.yz[i]
+				b.buf[o + 15] = b.kp[i]
+			if not drop_list.is_empty():
+				_write_drops_into_batch(b, drop_list)
+		b.uploaded = true
+		cards.put_robot_items(item_id, b.buf, total_vis, b.cap, _kind_bounds(b, total_vis, true), true)
 		updated_ids[item_id] = true
 	for old_id in prev_active:
 		if not _active_ids.has(old_id) and not drops_by_id.has(old_id):
@@ -576,18 +640,31 @@ func _update_active_batches(cards: ItemCards, drops_by_id: Dictionary, updated_i
 	var c_odd := MoverRecords._f32(clk.y)
 	var inv_rate := 1.0 / maxf(records.rate, 1.0)
 	var any_new_drop := false
-	for u_v in _tracked_cargo.keys():
+	var store := records.store()
+	var let_go := PackedInt32Array()
+	if not _tracked_slots.is_empty():
+		if store != null:
+			let_go = store.store_find_sim_leg2_dropped(_tracked_slots, _tracked_slots.size(), c_even, c_odd)
+		else:
+			if _movers_native == null:
+				_movers_native = ClassDB.instantiate(&"MoversNative") if NativeLibrary.ensure() else null
+			if _movers_native != null:
+				let_go = _movers_native.cargo_dropped(records.data, _tracked_slots, _tracked_live, c_even, c_odd)
+	for i in let_go:
+		if _tracked_live[i] == 0:
+			continue
+		_tracked_live[i] = 0
+		var u_v: int = _tracked_units[i]
 		if _dropped_units.has(u_v):
 			continue
 		var entry := _tracked_cargo[u_v] as Dictionary
 		var e_slot := int(entry["slot"])
-		if _sim_leg2_dropped(e_slot, c_even, c_odd):
-			_dropped_units[u_v] = true
-			var sp := records.position(e_slot) + Vector3(0.0, float(entry["grip_y"]), 0.0)
-			var sy := records.yaw_at(e_slot, records.tick)
-			var iid := int(entry["item_id"])
-			spawn_drop(iid, sp, float(entry["scale"]), sy)
-			any_new_drop = true
+		_dropped_units[u_v] = true
+		var sp := records.position(e_slot) + Vector3(0.0, float(entry["grip_y"]), 0.0)
+		var sy := records.yaw_at(e_slot, records.tick)
+		var iid := int(entry["item_id"])
+		spawn_drop(iid, sp, float(entry["scale"]), sy)
+		any_new_drop = true
 	if any_new_drop:
 		drops_by_id.clear()
 		for d: Drop in _drops:
@@ -609,13 +686,82 @@ func _update_active_batches(cards: ItemCards, drops_by_id: Dictionary, updated_i
 		var cnt := b.count
 		if cnt <= 0:
 			continue
-		b.buf = _write_batch_xforms(b.slots, cnt, b.buf, c_even, c_odd, inv_rate)
 		var drop_list: Array = drops_by_id.get(item_id, [])
 		var total_vis := cnt + drop_list.size()
-		if not drop_list.is_empty():
-			_write_drops_into_batch(b, drop_list)
-		cards.put_robot_items(item_id, b.buf, total_vis, b.cap, _bounds, true)
+		if total_vis > b.cap:
+			b.cap = maxi(total_vis + BATCH_SLACK, 8)
+			b.slots.resize(b.cap)
+			b.yz.resize(b.cap)
+			b.kp.resize(b.cap)
+			b.buf.resize(b.cap * STRIDE)
+		var nat := MoverRecords.native()
+		if nat != null:
+			var dargs := _pack_drops_args(drop_list)
+			var fallback_data := PackedFloat32Array() if store != null else records.data
+			b.buf = nat.pack_robot_items_batch(store, fallback_data, b.slots, cnt, b.yz, b.kp, false, b.buf,
+				c_even, c_odd, inv_rate, dargs[0], dargs[1], dargs[2], dargs[3], dargs[4], DROP_DURATION, DROP_SPIN_RAD)
+		else:
+			b.buf = _write_batch_xforms(b.slots, cnt, b.buf, c_even, c_odd, inv_rate)
+			if not drop_list.is_empty():
+				_write_drops_into_batch(b, drop_list)
+		cards.put_robot_items(item_id, b.buf, total_vis, b.cap, _kind_bounds(b, total_vis, not drop_list.is_empty()), true)
 		updated_ids[item_id] = true
+
+
+## The box a kind's MultiMesh is culled by: with `cull`, fitted to its instances' positions in `b.buf`
+## (padded, recomputed every BOUNDS_REFRESH frames or when `force`), so a kind off screen is not drawn;
+## without it the one box over every robot.
+func _kind_bounds(b: Batch, total: int, force: bool) -> AABB:
+	if not cull:
+		return _bounds
+	b.bounds_age += 1
+	if not force and b.bounds_age < BOUNDS_REFRESH and b.bounds.has_volume():
+		return b.bounds
+	b.bounds_age = 0
+	if total <= 0:
+		return b.bounds if b.bounds.has_volume() else _bounds
+	var nat := MoverRecords.native()
+	if nat != null and nat.has_method(&"robot_batch_bounds"):
+		var ab: AABB = nat.robot_batch_bounds(b.buf, total, KIND_PAD)
+		if ab.has_volume():
+			b.bounds = ab
+			return b.bounds
+		return b.bounds if b.bounds.has_volume() else _bounds
+	var buf := b.buf
+	var lo := Vector3(INF, INF, INF)
+	var hi := Vector3(-INF, -INF, -INF)
+	for i in mini(total, buf.size() / STRIDE):
+		var o := i * STRIDE
+		var x := buf[o + 3]
+		var y := buf[o + 7]
+		var z := buf[o + 11]
+		lo = Vector3(minf(lo.x, x), minf(lo.y, y), minf(lo.z, z))
+		hi = Vector3(maxf(hi.x, x), maxf(hi.y, y), maxf(hi.z, z))
+	if lo.x > hi.x:
+		return b.bounds if b.bounds.has_volume() else _bounds
+	b.bounds = AABB(Vector3(lo.x - KIND_PAD, lo.y - 4.0, lo.z - KIND_PAD),
+		Vector3(hi.x - lo.x + KIND_PAD * 2.0, hi.y - lo.y + 12.0, hi.z - lo.z + KIND_PAD * 2.0))
+	return b.bounds
+
+
+## Frees kinds nothing has carried for `free_after` frames (their MultiMeshInstance3Ds), when `cull`.
+func _sweep_idle(cards: ItemCards) -> void:
+	if not cull:
+		return
+	var gone: Array[int] = []
+	for id_v in _batches.keys():
+		var item_id := int(id_v)
+		var b := _batches[id_v] as Batch
+		if b.count > 0 or _drop_active_ids.has(item_id):
+			b.idle = 0
+			continue
+		b.idle += 1
+		if b.idle >= free_after:
+			gone.append(item_id)
+	for item_id in gone:
+		cards.free_robot_kind(item_id)
+		_batches.erase(item_id)
+		_dressed_seen.erase(item_id)
 
 
 func _sync_drops(cards: ItemCards, drops_by_id: Dictionary, updated_ids: Dictionary) -> void:
@@ -629,12 +775,12 @@ func _sync_drops(cards: ItemCards, drops_by_id: Dictionary, updated_ids: Diction
 			var b := _batch_for(item_id)
 			cards.prepare(item_id)
 			_write_drops_into_batch(b, drop_list)
-			cards.put_robot_items(item_id, b.buf, b.count + drop_list.size(), b.cap, _bounds, true)
+			cards.put_robot_items(item_id, b.buf, b.count + drop_list.size(), b.cap, _kind_bounds(b, b.count + drop_list.size(), true), true)
 	for old_id in prev_drops:
 		if not drops_by_id.has(old_id) and not updated_ids.has(old_id):
 			var b := _batches.get(old_id) as Batch
 			if b != null and b.count > 0:
-				cards.put_robot_items(old_id, b.buf, b.count, b.cap, _bounds, true)
+				cards.put_robot_items(old_id, b.buf, b.count, b.cap, _kind_bounds(b, b.count, true), true)
 			else:
 				cards.hide_robot_kind(old_id)
 

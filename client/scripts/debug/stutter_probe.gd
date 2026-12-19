@@ -13,6 +13,7 @@ const Settings := preload("res://scripts/menu/settings.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const NatureLooks := preload("res://scripts/world/nature_looks.gd")
 const Switches := preload("res://scripts/switches.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const WARMUP := 15.0
 ## --probe-warmup=<s>: a longer warm-up (a big save at long distances takes a while to load); with
@@ -50,6 +51,7 @@ const ROUTES := {
 		[4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35],
 		[4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35], [4, 0.35], [12, 0.35]],
 	"stand": [[-1, 30.0]],  # stands where it joined: the steady cost of a busy view
+	"stand12": [[-1, 12.0]],  # a short stand that fits inside one belt_truth save run (about 19 s)
 	# Walks 8 s south into the mock's --busy factory, then stands 25 s (with --camera=0,50,140: the furthest
 	# default zoom over a busy base, zoom_lod.gd; --probe-unload --probe-unload-walk count what is drawn).
 	"busystand": [[8, 8.0], [-1, 25.0]],
@@ -321,6 +323,10 @@ const PIPELINE_MONITORS := {"pl_canvas": Performance.PIPELINE_COMPILATIONS_CANVA
 	"pl_surface": Performance.PIPELINE_COMPILATIONS_SURFACE, "pl_draw": Performance.PIPELINE_COMPILATIONS_DRAW,
 	"pl_spec": Performance.PIPELINE_COMPILATIONS_SPECIALIZATION}
 var _pipelines_before := {}
+const MAX_DIAG_SCAN_NODES := 3000
+const MAX_DIAG_HINTS := 8
+var _seen_pipe_sigs := {}
+var _pipe_spike_events := 0
 var _probing_prof := {}
 var _shots := 0
 var _nodes := 0
@@ -333,6 +339,7 @@ var _settled_at := -1.0
 var _belt_done_at := -1.0
 var _drawn_at := -1.0
 var _stay := Switches.has("--probe-stay")
+var _main_script: Script = null
 
 
 func _ready() -> void:
@@ -355,19 +362,85 @@ func _ready() -> void:
 				list.append_array([v, "base"])
 		_variant_list = list
 	add_child(_start)
-	RenderingServer.frame_pre_draw.connect(func() -> void: _pre_usec = Time.get_ticks_usec())
-	get_tree().process_frame.connect(func() -> void: _pf_usec = Time.get_ticks_usec())
-	get_tree().physics_frame.connect(func() -> void:
-		if _phys_usec <= _end_usec:
-			_phys_usec = Time.get_ticks_usec())
-	RenderingServer.frame_post_draw.connect(func() -> void: _post_usec = Time.get_ticks_usec())
+	RenderingServer.frame_pre_draw.connect(_on_frame_pre_draw)
+	get_tree().process_frame.connect(_on_process_frame)
+	get_tree().physics_frame.connect(_on_physics_frame)
+	RenderingServer.frame_post_draw.connect(_on_frame_post_draw)
 	if _rt_copy and Switches.on("--probe-rt-marks", false):
 		# Render-thread marks (rt_marks.gd): where that thread's time goes, for its stalls. Asked for only: they
 		# cost the walk ~1 ms of p99 (night-perf iteration 9), so the usual probe runs stay comparable.
 		RtMarks.on = true
-		RenderingServer.frame_pre_draw.connect(func() -> void: RtMarks.draw_queued())
-		get_tree().process_frame.connect(func() -> void: RtMarks.frame_started())
+		RenderingServer.frame_pre_draw.connect(_on_rt_frame_pre_draw)
+		get_tree().process_frame.connect(_on_rt_process_frame)
 	_add_marks.call_deferred()
+
+
+func _on_frame_pre_draw() -> void:
+	_pre_usec = Time.get_ticks_usec()
+
+
+func _on_process_frame() -> void:
+	_pf_usec = Time.get_ticks_usec()
+
+
+func _on_physics_frame() -> void:
+	if _phys_usec <= _end_usec:
+		_phys_usec = Time.get_ticks_usec()
+
+
+func _on_frame_post_draw() -> void:
+	_post_usec = Time.get_ticks_usec()
+
+
+func _on_rt_frame_pre_draw() -> void:
+	RtMarks.draw_queued()
+
+
+func _on_rt_process_frame() -> void:
+	RtMarks.frame_started()
+
+
+func _on_deep_physics_frame() -> void:
+	if _obj_phys == 0:
+		_obj_phys = int(Performance.get_monitor(Performance.OBJECT_COUNT))
+
+
+func _on_deep_process_frame() -> void:
+	var n := int(Performance.get_monitor(Performance.OBJECT_COUNT))
+	_obj_phys_delta = n - _obj_phys if _obj_phys != 0 else 0
+	_obj_tail_delta = (_obj_phys if _obj_phys != 0 else n) - _obj_end
+	_obj_phys = 0
+
+
+func _exit_tree() -> void:
+	if RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
+		RenderingServer.frame_pre_draw.disconnect(_on_frame_pre_draw)
+	if RenderingServer.frame_pre_draw.is_connected(_on_rt_frame_pre_draw):
+		RenderingServer.frame_pre_draw.disconnect(_on_rt_frame_pre_draw)
+	if RenderingServer.frame_post_draw.is_connected(_on_frame_post_draw):
+		RenderingServer.frame_post_draw.disconnect(_on_frame_post_draw)
+	var tree := get_tree()
+	if tree != null:
+		if tree.process_frame.is_connected(_on_process_frame):
+			tree.process_frame.disconnect(_on_process_frame)
+		if tree.process_frame.is_connected(_on_rt_process_frame):
+			tree.process_frame.disconnect(_on_rt_process_frame)
+		if tree.process_frame.is_connected(_on_deep_process_frame):
+			tree.process_frame.disconnect(_on_deep_process_frame)
+		if tree.physics_frame.is_connected(_on_physics_frame):
+			tree.physics_frame.disconnect(_on_physics_frame)
+		if tree.physics_frame.is_connected(_on_deep_physics_frame):
+			tree.physics_frame.disconnect(_on_deep_physics_frame)
+	for e: Array in _marks:
+		var mark: Node = e[0] as Node
+		if mark != null and is_instance_valid(mark):
+			var parent := mark.get_parent()
+			if parent != null and is_instance_valid(parent):
+				if parent.has_meta("deep_mark"):
+					parent.remove_meta("deep_mark")
+				parent.remove_child.call_deferred(mark)
+			mark.queue_free()
+	_marks.clear()
 
 
 ## --probe-deep (R&D, run-spikes): a mark as the first (internal) child of every scripted node with a
@@ -413,14 +486,8 @@ func _add_marks() -> void:
 	var game: Node = world.get_parent()
 	if _deep:
 		_deep_scan()
-		get_tree().physics_frame.connect(func() -> void:
-			if _obj_phys == 0:
-				_obj_phys = int(Performance.get_monitor(Performance.OBJECT_COUNT)))
-		get_tree().process_frame.connect(func() -> void:
-			var n := int(Performance.get_monitor(Performance.OBJECT_COUNT))
-			_obj_phys_delta = n - _obj_phys if _obj_phys != 0 else 0
-			_obj_tail_delta = (_obj_phys if _obj_phys != 0 else n) - _obj_end
-			_obj_phys = 0)
+		get_tree().physics_frame.connect(_on_deep_physics_frame)
+		get_tree().process_frame.connect(_on_deep_process_frame)
 	for parent in ([] if _deep else [game.get_parent(), game]):
 		for child in parent.get_children():
 			if child is FrameStart:
@@ -547,6 +614,9 @@ func _process(delta: float) -> void:
 	for k in ["pipes_draw", "pipes_spec", "pipes_mesh"]:
 		if c[k] != _before[k]:
 			phases[k] = c[k] - _before[k]
+	var d_pipelines: int = int(c.get("pipelines", 0)) - int(_before.get("pipelines", 0))
+	if d_pipelines > 0:
+		_pipeline_spike_diag(d_pipelines, phases)
 	for k in ["tex_mem", "buf_mem"]:
 		if absi(c[k] - _before[k]) >= 1 << 20:  # 1 MB
 			phases[k] = snappedf((c[k] - _before[k]) / 1048576.0, 0.1)
@@ -724,24 +794,11 @@ func _fly_leg(rig, code: int, first: bool, f: float, delta: float) -> void:
 		_fly_yaw_from = _fly_yaw
 		if code == FLY_BLEND:
 			_fly_blend_from = _fly_eye
-	var dir := Vector3(cos(_fly_yaw), 0.0, sin(_fly_yaw))
-	match code:
-		FLY_LEG:
-			_fly_eye += dir * fly_speed * delta
-		FLY_CLIMB:
-			_fly_eye.y = lerpf(_fly_from.y, FLY_TOP, f)
-		FLY_DESCEND:
-			_fly_eye.y = lerpf(_fly_from.y, FLY_HEIGHT, f)
-		FLY_LOOK:
-			_fly_yaw = _fly_yaw_from + PI * f
-		FLY_BLEND:
-			# Eased as smootherstep (its fastest is 1.875 times the mean speed, as the add-on's blend).
-			_fly_eye = _fly_from + dir * BLEND_TILES * (f * f * f * (f * (f * 6.0 - 15.0) + 10.0))
-		FLY_GLIDE:
-			_fly_eye = _fly_from.lerp(_fly_blend_from, smoothstep(0.0, 1.0, f))
-		FLY_CUT:
-			if first:
-				_fly_eye += dir * CUT_TILES
+	if code != FLY_HOLD:
+		var pose: Dictionary = RenderStats.probes_native().fly_step_pose(code, f, delta, fly_speed,
+			_fly_eye, _fly_from, _fly_blend_from, _fly_yaw, _fly_yaw_from)
+		_fly_eye = pose.get("eye", _fly_eye) as Vector3
+		_fly_yaw = float(pose.get("yaw", _fly_yaw))
 	var look := Vector3(cos(_fly_yaw), 0.0, sin(_fly_yaw)) * cos(deg_to_rad(FLY_PITCH)) + Vector3.DOWN * sin(deg_to_rad(FLY_PITCH))
 	var xf := Transform3D(Basis.looking_at(look, Vector3.UP), _fly_eye)
 	rig.camera.global_transform = xf
@@ -845,15 +902,7 @@ func _pass_times_copy() -> Array:
 	if got.size() < 2 or is_same(got, _steps_seen):
 		return []
 	_steps_seen = got
-	var out := [{}, {}]
-	for side in 2:
-		var into: Dictionary = out[side]
-		for step: String in (got[side] as Dictionary):
-			var name := step
-			if name.begins_with("vp_"):
-				name = name.get_slice("_", 0) + "_" + name.get_slice("_", 1)
-			into[name] = snappedf(float(into.get(name, 0.0)) + float(got[side][step]), 0.001)
-	return out
+	return RenderStats.probes_native().fold_render_steps(got)
 
 
 ## What the run's engine ran with (walk_bench.py keeps it in its summary): the rendering driver and method, the
@@ -968,10 +1017,13 @@ func _phases() -> Dictionary:
 		for k in queues:
 			out["q_" + str(k)] = queues[k]
 	# A --screenshot saved this frame (main.gd): its GPU read-back and PNG are the harness's, not the game's.
-	const Main := preload("res://scripts/main.gd")
-	if Main.screenshots != _shots:
-		_shots = Main.screenshots
-		out["shot"] = 1
+	if _main_script == null:
+		_main_script = load("res://scripts/main.gd") as Script
+	if _main_script != null:
+		var shots := int(_main_script.get(&"screenshots"))
+		if shots != _shots:
+			_shots = shots
+			out["shot"] = 1
 	out["q_messages"] = Bridge.waiting_count()
 	out["q_messages_ms"] = Bridge.waiting_msec()  # how long the oldest of them has waited
 	out["q_undrawn"] = world.undrawn()
@@ -1171,12 +1223,10 @@ func _drawn_census() -> Dictionary:
 				stack.append([ch, t])
 			elif not (ch is CanvasItem) and not (ch is CanvasLayer):
 				stack.append([ch, tag])
-	var top: Array = by.keys().map(func(k) -> Array: return [int(by[k]), str(k)])
-	top.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0])
-	var tri_top: Array = tri_by.keys().map(func(k) -> Array: return [int(tri_by[k]), str(k)])
-	tri_top.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0])
-	var cast_top: Array = cast_by.keys().map(func(k) -> Array: return [int(cast_by[k]), str(k)])
-	cast_top.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0])
+	var nat := RenderStats.probes_native()
+	var top: Array = nat.sort_top_counts(by, 6)
+	var tri_top: Array = nat.sort_top_counts(tri_by, 8)
+	var cast_top: Array = nat.sort_top_counts(cast_by, 8)
 	var cast_total := 0
 	for k in cast_by:
 		cast_total += int(cast_by[k])
@@ -1186,23 +1236,18 @@ func _drawn_census() -> Dictionary:
 	var dc_total := 0
 	for k in dc_by:
 		dc_total += int(dc_by[k])
-	var dc_top: Array = dc_by.keys().map(func(k) -> Array: return [int(dc_by[k]), str(k)])
-	dc_top.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0])
+	var dc_top: Array = nat.sort_top_counts(dc_by, 10)
 	var zs: Dictionary = world.far_chunks.zoom_state() if world.far_chunks != null and world.far_chunks.has_method("zoom_state") else {}
-	return {"c_zoom": zs, "c_by_cam": world.lod_by_camera, "c_cam_d": snappedf(ViewPriority.camera_zoom_distance(cam, f), 0.1),
+	return {"c_zoom": zs, "c_fade": OpaqueFade.stats(), "c_by_cam": world.lod_by_camera, "c_cam_d": snappedf(ViewPriority.camera_zoom_distance(cam, f), 0.1),
 		"c_in_tris": tri_total, "c_in_dc": dc_total, "c_lines": get_viewport().get_visible_rect().size.y,
-		"c_in_dc_by": dc_top.slice(0, 10), "c_cast_tris": cast_total, "c_cast_by": cast_top.slice(0, 8), "c_in": in_inst, "c_out": out_inst, "c_out_nodes": out_nodes, "c_far": far_inst, "c_out_by": top.slice(0, 6), "c_in_tris_by": tri_top.slice(0, 8)}
+		"c_in_dc_by": dc_top, "c_cast_tris": cast_total, "c_cast_by": cast_top, "c_in": in_inst, "c_out": out_inst, "c_out_nodes": out_nodes, "c_far": far_inst, "c_out_by": top, "c_in_tris_by": tri_top}
 
 
 var _tris_cache := {}
 
 
 static func _digitless(n: String) -> String:
-	var out := ""
-	for ch in n:
-		if not (ch >= "0" and ch <= "9") and ch != "-" and ch != "_" and ch != "@":
-			out += ch
-	return out.left(24)
+	return RenderStats.probes_native().digitless(n)
 
 
 ## Triangles in `mesh`'s surfaces (its full detail), cached by the mesh.
@@ -1261,19 +1306,7 @@ func _step_variant(delta: float) -> void:
 
 ## Each render step's GPU time, median over these frames (--gpu-profile; {} without it): steps over 0.05 ms.
 func _step_medians(frames: Array) -> Dictionary:
-	var by := {}
-	for r: Array in frames:
-		if r.size() > 21 and r[21] is Dictionary:
-			for k in r[21]:
-				if not by.has(k):
-					by[k] = []
-				(by[k] as Array).append(float(r[21][k]))
-	var out := {}
-	for k in by:
-		var m := pct(by[k], 0.5)
-		if m > 0.05:
-			out[k] = snappedf(m, 0.01)
-	return out
+	return RenderStats.probes_native().step_medians(frames)
 
 
 ## The models in the loaded chunks by triangles drawn at full detail (instances x triangles).
@@ -1705,139 +1738,36 @@ var SEGMENT_MIN_MS := 0.005 if Switches.has("--probe-fine") else 0.1
 
 
 func _segments() -> Dictionary:
-	var order := _marks.filter(func(e: Array) -> bool: return is_instance_valid(e[0]) and (e[0] as FrameStart).at >= _start.at)
-	order.sort_custom(func(a: Array, b: Array) -> bool: return (a[0] as FrameStart).at < (b[0] as FrameStart).at)
-	var out := {}
-	var last := _start.at
-	var label := "before"
-	for entry in order:
-		var mark: FrameStart = entry[0]
-		var ms := (mark.at - last) / 1000.0
-		if ms > SEGMENT_MIN_MS:
-			var key: String = label if label == "before" and not _deep else str(entry[1])
-			out[key] = snappedf(float(out.get(key, 0.0)) + ms, 0.01 if SEGMENT_MIN_MS < 0.1 else 0.1)
-		label = ""
-		last = mark.at
-	return out
+	var raw: Array = []
+	for e: Array in _marks:
+		if is_instance_valid(e[0]):
+			var mark: FrameStart = e[0]
+			if mark.at >= _start.at:
+				raw.append([mark.at, str(e[1])])
+	return RenderStats.probes_native().segments_from_marks(raw, _start.at, SEGMENT_MIN_MS, _deep)
 
 
 static func pct(a: Array, p: float) -> float:
-	if a.is_empty():
-		return 0.0
-	var s := a.duplicate()
-	s.sort()
-	return s[clampi(int(ceil(p * s.size())) - 1, 0, s.size() - 1)]
+	return RenderStats.probes_native().pct(a, p)
 
 
 ## The summary of a run's frames (also used by the UI test on made-up frames).
 static func summarize(frames: Array) -> Dictionary:
-	var ms: Array = frames.map(func(r: Array) -> float: return r[0])
-	var over16 := 0
-	var over33 := 0
-	var over50 := 0
-	var totals := [0.0, 0.0, 0.0, 0.0, 0.0]
-	var slow_totals := [0.0, 0.0, 0.0, 0.0, 0.0]
-	for r: Array in frames:
-		for k in 5:
-			totals[k] += r[k + 1]
-		if r[0] > 16.7:
-			over16 += 1
-		if r[0] > 33.0:
-			over33 += 1
-			for k in 5:
-				slow_totals[k] += r[k + 1]
-		if r[0] > 50.0:
-			over50 += 1
-	var segments := {}
-	for r: Array in frames:
-		if r[0] > 33.0 and r.size() > 14:
-			for k in (r[14] as Dictionary):
-				segments[k] = snappedf(float(segments.get(k, 0.0)) + float(r[14][k]), 0.1)
-	var worst := frames.duplicate()
-	worst.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0])
-	var col := func(k: int) -> Array: return frames.filter(func(r: Array) -> bool: return r.size() > k and float(r[k]) >= 0.0).map(func(r: Array) -> float: return float(r[k]))
-	return {"frames": frames.size(), "p50": pct(ms, 0.5), "p99": pct(ms, 0.99), "worst": pct(ms, 1.0),
-		"over16": over16, "over33": over33, "over50": over50,
-		"render_cpu_p50": snappedf(pct(col.call(6), 0.5), 0.01), "gpu_p50": snappedf(pct(col.call(7), 0.5), 0.01),
-		"gpu_p99": snappedf(pct(col.call(7), 0.99), 0.01), "process_p50": snappedf(pct(col.call(12), 0.5), 0.01),
-		"process_p99": snappedf(pct(col.call(12), 0.99), 0.01), "draw_calls_p50": pct(col.call(16), 0.5),
-		"primitives_p50": pct(col.call(17), 0.5),
-		"main_ms_total": {"models": totals[0], "lods": totals[1], "rebuild": totals[2], "terrain": totals[3], "handle": totals[4]},
-		"main_ms_in_frames_over_33": {"models": slow_totals[0], "lods": slow_totals[1], "rebuild": slow_totals[2], "terrain": slow_totals[3], "handle": slow_totals[4]},
-		"segments_in_frames_over_33": segments, "worst_frames": worst.slice(0, 15)}
+	return RenderStats.probes_native().summarize_frames(frames)
 
 
 ## Every 5 seconds of the run: frame and script times, draw calls and the most of each thing alive,
 ## so a fight's cost shows as it builds up and after.
 static func _print_windows(frames: Array) -> void:
-	var t := 0.0
-	var window: Array = []
-	for r: Array in frames:
-		window.append(r)
-		t += float(r[0]) / 1000.0
-		if t < 5.0 and r != frames.back():
-			continue
-		var most := {}
-		for w: Array in window:
-			if w.size() > 18:
-				for k: String in (w[18] as Dictionary):
-					if k.begins_with("ms_"):
-						most[k] = float(most.get(k, 0.0)) + float(w[18][k]) / window.size()  # the mean
-					elif typeof(w[18][k]) == TYPE_INT or typeof(w[18][k]) == TYPE_FLOAT:  # (the census walk's lists left out)
-						most[k] = maxi(int(most.get(k, 0)), int(w[18][k]))
-		for k: String in most.keys():
-			if k.begins_with("ms_"):
-				most[k] = snappedf(most[k], 0.01)
-		var segs := {}
-		for w: Array in window:
-			if w.size() > 14:
-				for k in (w[14] as Dictionary):
-					segs[k] = float(segs.get(k, 0.0)) + float(w[14][k]) / window.size()
-		for k in segs.keys():
-			segs[k] = snappedf(segs[k], 0.01)
-			if segs[k] < 0.2:
-				segs.erase(k)
-		var s := summarize(window)
-		print("WINDOW %3d frames | p50 %5.1f p99 %5.1f ms | process p50 %5.2f | gpu p50 %5.2f | draws %d | prims %d | most %s | mean ms by subtree %s" % [
-			window.size(), s["p50"], s["p99"], s["process_p50"], s["gpu_p50"], s["draw_calls_p50"], s["primitives_p50"], JSON.stringify(most), JSON.stringify(segs)])
-		window = []
-		t = 0.0
+	for line: String in RenderStats.probes_native().format_windows(frames):
+		print(line)
 
 
 ## Route "shot": each second after the shot ended, its frames, the worst, those over 50 ms, the chunks
 ## still being let go at its end and the world's parts that took most of it (w_ keys, ms).
 static func _print_seconds(frames: Array) -> void:
-	var t := 0.0
-	var second: Array = []
-	var n := 0
-	for r: Array in frames:
-		second.append(r)
-		t += float(r[0]) / 1000.0
-		if t < 1.0 and r != frames.back():
-			continue
-		n += 1
-		var parts := {}
-		var worst := 0.0
-		var over50 := 0
-		for w: Array in second:
-			worst = maxf(worst, float(w[0]))
-			if float(w[0]) > 50.0:
-				over50 += 1
-			if w.size() > 19 and w[19] is Dictionary:
-				for k: String in (w[19] as Dictionary):
-					if k.begins_with("w_") or k in ["flush", "draw", "pre_process", "after_process", "ap_deferred", "ap_delete_timers_draw", "ap_physics"]:
-						parts[k] = snappedf(float(parts.get(k, 0.0)) + float(w[19][k]), 0.01)
-		var top: Array = parts.keys()
-		top.sort_custom(func(a: String, b: String) -> bool: return float(parts[a]) > float(parts[b]))
-		var shown := {}
-		for k: String in top.slice(0, 6):
-			shown[k] = parts[k]
-		var last: Dictionary = second.back()[19] if second.back().size() > 19 and second.back()[19] is Dictionary else {}
-		print("AFTER SHOT second %2d: frames %3d | worst %6.1f ms | over 50 ms %d | still to free %s chunks (%s drawn, %s nodes), %s records | most %s" % [
-			n, second.size(), worst, over50, str(last.get("q_free", "?")), str(last.get("q_free_drawn", "?")), str(last.get("q_free_drawn_nodes", "?")),
-			str(last.get("q_free_records", "?")), JSON.stringify(shown)])
-		second = []
-		t = 0.0
+	for line: String in RenderStats.probes_native().format_seconds(frames):
+		print(line)
 
 
 func _finish() -> void:
@@ -1854,22 +1784,18 @@ func _finish() -> void:
 		phases["shot"] = summarize(_shot_frames)
 		_print_seconds(_frames)
 	var lat: Array = world.drawn_latency
-	var lat_ms: Array = lat.map(func(r: Array) -> float: return float(r[0]))
-	var near_ms: Array = lat.filter(func(r: Array) -> bool: return r.size() > 2 and float(r[2]) >= 0.0).map(func(r: Array) -> float: return float(r[2]))
+	var lstats: Dictionary = RenderStats.probes_native().compute_latency_stats(lat, _load_frames, _frames)
 	print("STUTTER chunks drawn while walking %d: wanted to drawn p50 %.0f p99 %.0f worst %.0f ms; came within 2 chunks of the focus still not drawn %d, from then: p50 %.0f p99 %.0f worst %.0f ms; still not drawn at the end %d; overruns %s" % [
-		lat_ms.size(), pct(lat_ms, 0.5), pct(lat_ms, 0.99), pct(lat_ms, 1.0), near_ms.size(), pct(near_ms, 0.5), pct(near_ms, 0.99), pct(near_ms, 1.0),
+		int(lstats.get("lat_n", 0)), float(lstats.get("lat_p50", 0.0)), float(lstats.get("lat_p99", 0.0)), float(lstats.get("lat_worst", 0.0)),
+		int(lstats.get("near_n", 0)), float(lstats.get("near_p50", 0.0)), float(lstats.get("near_p99", 0.0)), float(lstats.get("near_worst", 0.0)),
 		world.undrawn(), JSON.stringify(preload("res://scripts/world/frame_budget.gd").overruns)])
 	# The bridge's queue (bridge.gd _drain): messages read but not handled yet, and how long the oldest
 	# of them had waited, each frame; and the frames whose slice was raised for it (--message-catchup).
 	for phase in ["load", "walk"]:
-		var counts: Array = []
-		var ages: Array = []
-		for r: Array in (_load_frames if phase == "load" else _frames):
-			if r.size() > 19 and r[19] is Dictionary:
-				counts.append(float((r[19] as Dictionary).get("q_messages", 0)))
-				ages.append(float((r[19] as Dictionary).get("q_messages_ms", 0)))
+		var ms_stats: Dictionary = lstats.get("load_msg" if phase == "load" else "walk_msg", {})
 		print("STUTTER messages waiting %s: p50 %.0f p99 %.0f most %.0f; the oldest had waited p50 %.0f p99 %.0f most %.0f ms" % [
-			phase, pct(counts, 0.5), pct(counts, 0.99), pct(counts, 1.0), pct(ages, 0.5), pct(ages, 0.99), pct(ages, 1.0)])
+			phase, float(ms_stats.get("c50", 0.0)), float(ms_stats.get("c99", 0.0)), float(ms_stats.get("cmax", 0.0)),
+			float(ms_stats.get("a50", 0.0)), float(ms_stats.get("a99", 0.0)), float(ms_stats.get("amax", 0.0))])
 	print("STUTTER messages caught up (their whole slice for having waited over %d ms) in %d frames (--message-catchup %s)" % [
 		Bridge.catchup_usec / 1000, int(preload("res://scripts/world/frame_budget.gd").catchups.get(&"messages", 0)), "on" if Bridge.message_catchup else "off"])
 	var bi: Node = world.get_parent().get_node_or_null("BeltItems")
@@ -1923,3 +1849,125 @@ func _finish() -> void:
 		return
 	preload("res://scripts/menu/exit_guard.gd").arm()
 	get_tree().quit()
+
+
+static func _pipe_format_tag(fmt: int) -> String:
+	var tag := ""
+	if fmt & Mesh.ARRAY_FORMAT_VERTEX:
+		tag += "V"
+	if fmt & Mesh.ARRAY_FORMAT_NORMAL:
+		tag += "N"
+	if fmt & Mesh.ARRAY_FORMAT_TANGENT:
+		tag += "T"
+	if fmt & Mesh.ARRAY_FORMAT_COLOR:
+		tag += "C"
+	if fmt & Mesh.ARRAY_FORMAT_TEX_UV:
+		tag += "U"
+	if fmt & Mesh.ARRAY_FORMAT_TEX_UV2:
+		tag += "U2"
+	if fmt & (0xFFF << Mesh.ARRAY_FORMAT_CUSTOM_BASE):
+		tag += "+CS"
+	if fmt & Mesh.ARRAY_FORMAT_INDEX:
+		tag += "+I"
+	if fmt & Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES:
+		tag += "+COMP"
+	return tag if tag != "" else "fmt0"
+
+
+static func _pipe_mat_label(mat: Material) -> String:
+	if mat == null:
+		return "default"
+	if mat is ShaderMaterial:
+		var sh: Shader = (mat as ShaderMaterial).shader
+		if sh == null:
+			return "ShaderMaterial(null)"
+		if sh.resource_path != "":
+			return sh.resource_path.get_file()
+		if sh.resource_name != "":
+			return sh.resource_name
+		return "dyn#%d" % sh.get_instance_id()
+	return mat.get_class()
+
+
+static func _pipe_shadow_tag(cs: GeometryInstance3D.ShadowCastingSetting) -> String:
+	if cs == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+		return "sh0"
+	if cs == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
+		return "shO"
+	if cs == GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED:
+		return "sh2"
+	return "sh1"
+
+
+## Collects scene-side shader/material/vertex-format diagnostics ONLY on frames where `pipelines > 0`
+## (zero work and zero allocations when `dp <= 0`, zero RenderingServer sync reads).
+func _pipeline_spike_diag(dp: int, phases: Dictionary, root_override: Node = null) -> void:
+	_pipe_spike_events += 1
+	const PipelineWarm := preload("res://scripts/world/pipeline_warm.gd")
+	const RenderWarm := preload("res://scripts/world/render_warm.gd")
+	var pw_state: Dictionary = PipelineWarm.debug_state()
+	var scan_root: Node = root_override
+	if scan_root == null and world != null and is_instance_valid(world):
+		scan_root = world.get_parent() if world.get_parent() != null else world
+	var belt_tex := 0
+	var new_hints: Array = []
+	var scanned := 0
+	if scan_root != null and is_instance_valid(scan_root):
+		var bi: Node = scan_root.get_node_or_null("BeltItems")
+		if bi != null:
+			var cards: Variant = bi.get("cards")
+			if cards != null:
+				var rt: Variant = cards.get("record_tex")
+				if rt != null:
+					belt_tex = int(rt)
+		var stack: Array[Node] = [scan_root]
+		while not stack.is_empty() and scanned < MAX_DIAG_SCAN_NODES:
+			var cur: Node = stack.pop_back()
+			if not is_instance_valid(cur):
+				continue
+			if cur is Node3D and not (cur as Node3D).visible:
+				continue
+			scanned += 1
+			if cur is GeometryInstance3D:
+				var gi := cur as GeometryInstance3D
+				var is_mm := gi is MultiMeshInstance3D
+				var mm: MultiMesh = (gi as MultiMeshInstance3D).multimesh if is_mm else null
+				var mesh: Mesh = mm.mesh if mm != null else ((gi as MeshInstance3D).mesh if gi is MeshInstance3D else null)
+				if mesh != null:
+					var sh_tag := _pipe_shadow_tag(gi.cast_shadow)
+					var mode_tag := ("mm" + ("c" if mm != null and mm.use_colors else "")) if is_mm else "mi"
+					var parent_name: String = str(gi.get_parent().name) if gi.get_parent() != null else ""
+					var ctx := ("|v2" if belt_tex == 2 and parent_name.begins_with("Belt") else "")
+					var surf_cap := mini(mesh.get_surface_count(), 6)
+					for si in surf_cap:
+						var mat: Material = gi.material_override if gi.material_override != null else mesh.surface_get_material(si)
+						var fmt: int = (mesh as ArrayMesh).surface_get_format(si) if mesh is ArrayMesh else 0
+						var sig := "%s|%s|%s|%s%s" % [_pipe_mat_label(mat), _pipe_format_tag(fmt), sh_tag, mode_tag, ctx]
+						if not _seen_pipe_sigs.has(sig):
+							_seen_pipe_sigs[sig] = true
+							if new_hints.size() < MAX_DIAG_HINTS:
+								new_hints.append("%s(%s)" % [sig, parent_name])
+			var children: Array[Node] = cur.get_children()
+			for i in children.size():
+				stack.append(children[i])
+	var diag := {
+		"delta": dp,
+		"event": _pipe_spike_events,
+		"pl_draw": int(phases.get("pl_draw", 0)),
+		"pl_surface": int(phases.get("pl_surface", 0)),
+		"pl_spec": int(phases.get("pl_spec", 0)),
+		"pl_mesh": int(phases.get("pl_mesh", 0)),
+		"pl_canvas": int(phases.get("pl_canvas", 0)),
+		"rw_done": RenderWarm.done,
+		"rw_finished": RenderWarm.finished,
+		"pw": pw_state,
+		"belt_tex": belt_tex,
+		"new_sigs": new_hints,
+		"scanned": scanned,
+		"total_sigs": _seen_pipe_sigs.size(),
+	}
+	phases["pso_diag"] = diag
+	print("STUTTER pso +%d (draw=%d surf=%d spec=%d mesh=%d) | rw=%s/%s pw=%d/%d ex=%d | new=%s" % [
+		dp, int(diag["pl_draw"]), int(diag["pl_surface"]), int(diag["pl_spec"]), int(diag["pl_mesh"]),
+		str(RenderWarm.done), str(RenderWarm.finished), int(pw_state.get("pending", 0)),
+		int(pw_state.get("models_held", 0)), int(pw_state.get("extras_waiting", 0)), JSON.stringify(new_hints)])

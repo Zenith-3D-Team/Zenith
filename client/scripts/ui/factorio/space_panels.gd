@@ -100,6 +100,15 @@ static func provide_box(screen, h: Dictionary) -> Control:
 	return c
 
 
+## The hub's "Request missing materials for construction" box (top of Requests from planets).
+static func hub_request_box(screen, h: Dictionary) -> Control:
+	var unit: int = screen.unit
+	var reqc := func(on: bool) -> void: Bridge.send({"t": "set_hub", "u": unit, "reqc": 1 if on else 0})
+	var c := EntityPanels.checkbox("Request missing materials for construction", int(h.get("reqc", 1)) == 1, reqc)
+	c.tooltip_text = "Automatically request missing ghost construction materials from planets."
+	return c
+
+
 ## A landing pad's circuit settings (Factorio puts them in its circuit connection panel).
 static func pad_circuit(screen, p: Dictionary) -> Control:
 	var box := EntityPanels.column(6)
@@ -680,7 +689,21 @@ static func quality_row(qualities: Array, current: String, on_pick: Callable) ->
 
 # --- silo, landing pad, collector, effects ---------------------------------------------------
 
-## gui.rk: {parts, need, st, auto, to: [[platform, name, state], ...]}.
+static func _has_starter_pack(screen) -> bool:
+	if screen == null or not (screen._last is Dictionary):
+		return false
+	var inv: Dictionary = screen._last.get("inv", {}) if screen._last.get("inv") is Dictionary else {}
+	for entry in Wire.array(inv.get("rocket")):
+		if entry is Array and entry.size() >= 2 and str(entry[0]) == "space-platform-starter-pack" and int(entry[1]) > 0:
+			return true
+	var slots: Dictionary = screen._last.get("slots", {}) if screen._last.get("slots") is Dictionary else {}
+	for entry in Wire.array(slots.get("rocket")):
+		if entry is Array and entry.size() >= 2 and str(entry[0]) == "space-platform-starter-pack" and int(entry[1]) > 0:
+			return true
+	return false
+
+
+## gui.rk: {parts, need, st, auto, sp?, to: [[platform, name, state], ...]}.
 static func silo(screen, rk: Dictionary) -> Control:
 	var box := EntityPanels.column(6)
 	var parts := int(rk.get("parts", 0))
@@ -694,11 +717,25 @@ static func silo(screen, rk: Dictionary) -> Control:
 	var unit: int = screen.unit
 	var auto := func(on: bool) -> void: Bridge.send({"t": "set_silo", "u": unit, "auto": 1 if on else 0})
 	box.add_child(EntityPanels.checkbox("Send to orbit automatically", int(rk.get("auto", 0)) == 1, auto))
+	var tr := func(on: bool) -> void: Bridge.send({"t": "set_silo", "u": unit, "tr": 1 if on else 0})
+	var tr_box := EntityPanels.checkbox("Automatic requests from space platforms", int(rk.get("tr", 0)) == 1, tr)
+	tr_box.tooltip_text = "Automatically request items from the logistic network for space platforms in orbit."
+	box.add_child(tr_box)
+	var ready := st == "rocket_ready"
+	var has_starter := int(rk.get("sp", 0)) == 1 or _has_starter_pack(screen)
+	var build := EntityPanels.button("Build new space platform",
+		func() -> void: Bridge.send({"t": "plat_new", "u": unit}), 200)
+	build.name = "BuildPlatform"
+	build.theme_type_variation = "FGreenButton"
+	build.disabled = not (ready and has_starter)
+	build.tooltip_text = ("Create a new space platform over this planet and launch its starter pack"
+		if ready and has_starter else ("The rocket isn't ready" if has_starter
+		else "Put a space platform starter pack in the rocket inventory"))
+	box.add_child(build)
 	var to := Wire.array(rk.get("to"))
 	box.add_child(EntityPanels.heading("Launch to"))
 	if to.is_empty():
 		box.add_child(_dim("No platform in orbit here"))
-	var ready := st == "rocket_ready"
 	for t in to:
 		if not (t is Array and t.size() >= 3):
 			continue

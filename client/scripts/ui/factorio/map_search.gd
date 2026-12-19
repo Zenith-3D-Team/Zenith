@@ -22,6 +22,7 @@ const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const Switches := preload("res://scripts/switches.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 static var on := Switches.on("--map-search")
 
@@ -55,7 +56,7 @@ var _si := 0
 
 ## The text sent (lower case, trimmed).
 static func clean(text: String) -> String:
-	return text.strip_edges().to_lower().substr(0, MAX_TEXT)
+	return UiCore.get_instance().map_search_clean(text)
 
 
 ## Asks the bridge for what `text` finds on surface `si` (0: the character's), and matches the tags now.
@@ -93,35 +94,7 @@ func take(msg: Dictionary, tags: Array, centre: Vector2) -> bool:
 	if int(msg.get("q", -1)) != _q or _text == "":
 		return false
 	searching = false
-	_found = []
-	for r in _array(msg.get("p")):
-		if r is Array and r.size() >= 5:
-			var boxes := PackedVector3Array()
-			var flat: Array = _array(r[4])
-			for i in range(0, flat.size() - 2, 3):
-				boxes.append(Vector3(float(flat[i]) / 2.0, float(flat[i + 1]) / 2.0, float(flat[i + 2])))
-			var name := str(r[0])
-			_found.append({"kind": "p", "name": name, "label": Kit.recipe_name(name), "at": Vector2(int(r[1]), int(r[2])) / 256.0,
-				"n": int(r[3]), "boxes": boxes, "edges": PackedVector2Array(), "cells": [], "tag": {}})
-	for r in _array(msg.get("res")):
-		if r is Array and r.size() >= 5:
-			var cells: Array = []
-			var keys := {}
-			var flat: Array = _array(r[4])
-			for i in range(0, flat.size() - 2, 3):
-				var cy := int(flat[i])
-				var cx := int(flat[i + 1])
-				for k in int(flat[i + 2]):
-					keys[Vector2i(cx + k, cy)] = true
-				cells.append(Rect2(Vector2(cx, cy) * CELL, Vector2(int(flat[i + 2]), 1) * CELL))
-			var name := str(r[0])
-			_found.append({"kind": "res", "name": name, "label": Kit.entity_name(name), "at": Vector2(int(r[1]), int(r[2])) / 256.0,
-				"n": int(r[3]), "boxes": PackedVector3Array(), "edges": cell_edges(keys), "cells": cells, "tag": {}})
-	for r in _array(msg.get("st")):
-		if r is Array and r.size() >= 3:
-			var at := Vector2(int(r[1]), int(r[2])) / 256.0
-			_found.append({"kind": "st", "name": "train-stop", "label": RichText.plain(str(r[0])), "at": at, "n": 1,
-				"boxes": PackedVector3Array([Vector3(at.x, at.y, 2.0)]), "edges": PackedVector2Array(), "cells": [], "tag": {}})
+	_found = UiCore.get_instance().map_search_unpack_found(msg, Kit.recipe_name, Kit.entity_name, RichText.plain)
 	_build(tags, centre)
 	return true
 
@@ -134,78 +107,19 @@ func retag(tags: Array, centre: Vector2) -> void:
 
 ## The tags the text finds (its text, or its icon's name).
 static func tags_matching(tags: Array, needle: String) -> Array:
-	var out: Array = []
-	for tag in tags:
-		var hay := (str(tag.get("text", "")) + " " + Kit.pretty(str(tag.get("icon_name", "")))).to_lower()
-		if needle == "" or hay.contains(needle):
-			out.append(tag)
-	return out
+	return UiCore.get_instance().map_search_tags_matching(tags, needle, Kit.pretty)
 
 
 func _build(tags: Array, centre: Vector2) -> void:
 	var picked: Dictionary = results[selected] if selected >= 0 and selected < results.size() else {}
-	var production: Array = []
-	var others: Array = []
-	var stops: Array = []
-	for r in _found:
-		var copy: Dictionary = r.duplicate()
-		match str(r["kind"]):
-			"p":
-				production.append(copy)
-			"st":
-				stops.append(copy)
-			_:
-				others.append(copy)
-	var tag_rows: Array = []
-	for tag in tags_matching(tags, _text):
-		var at: Vector2 = tag["position"]
-		var group := _group_under(production, at)
-		if not group.is_empty():
-			if str(group["tag"].get("text", "")) == "" and str(tag.get("text", "")) != "":
-				group["tag"] = tag
-				group["label"] = RichText.plain(str(tag["text"]))
-			continue
-		var label := RichText.plain(str(tag.get("text", "")))
-		tag_rows.append({"kind": "tag", "name": str(tag.get("icon_name", "")), "label": label if label != "" else Kit.pretty(str(tag.get("icon_name", ""))),
-			"at": at, "n": 1, "boxes": PackedVector3Array(), "edges": PackedVector2Array(), "cells": [], "tag": tag})
-	var nearest := func(a: Dictionary, b: Dictionary) -> bool:
-		return (a["at"] as Vector2).distance_squared_to(centre) < (b["at"] as Vector2).distance_squared_to(centre)
-	for list: Array in [production, others, tag_rows, stops]:
-		list.sort_custom(nearest)
-	results = production + others + tag_rows + stops
-	selected = -1
-	if not picked.is_empty():
-		for i in results.size():
-			if results[i]["kind"] == picked["kind"] and results[i]["at"] == picked["at"]:
-				selected = i
-
-
-## The production group whose machines cover a point (2 tiles round them), or {}.
-static func _group_under(groups: Array, at: Vector2) -> Dictionary:
-	for g in groups:
-		for b: Vector3 in g["boxes"]:
-			if absf(at.x - b.x) <= b.z / 2.0 + 2.0 and absf(at.y - b.y) <= b.z / 2.0 + 2.0:
-				return g
-	return {}
+	var built: Dictionary = UiCore.get_instance().map_search_build(_found, tags, _text, centre, picked, Kit.pretty, RichText.plain)
+	results = built["results"]
+	selected = int(built["selected"])
 
 
 ## The sides of a set of cells (Vector2i keys) that no other cell of the set shares, as segment pairs (tiles).
 static func cell_edges(keys: Dictionary) -> PackedVector2Array:
-	var out := PackedVector2Array()
-	for c: Vector2i in keys:
-		var x0 := float(c.x * CELL)
-		var y0 := float(c.y * CELL)
-		var x1 := x0 + CELL
-		var y1 := y0 + CELL
-		if not keys.has(c + Vector2i.UP):
-			out.append_array([Vector2(x0, y0), Vector2(x1, y0)])
-		if not keys.has(c + Vector2i.DOWN):
-			out.append_array([Vector2(x0, y1), Vector2(x1, y1)])
-		if not keys.has(c + Vector2i.LEFT):
-			out.append_array([Vector2(x0, y0), Vector2(x0, y1)])
-		if not keys.has(c + Vector2i.RIGHT):
-			out.append_array([Vector2(x1, y0), Vector2(x1, y1)])
-	return out
+	return UiCore.get_instance().map_search_cell_edges(keys, CELL)
 
 
 ## A result's icon: the recipe's, the resource's, the tag's or a train stop's.

@@ -25,6 +25,7 @@ local alt_mode = require("scripts.alt_mode")
 local belt_switch = require("scripts.belt_switch")
 local belt_sim = require("scripts.belt_sim")
 local tracker = require("scripts.tracker")
+local perf = require("scripts.perf")
 
 local M = {}
 
@@ -416,9 +417,9 @@ local function send_state(c, e, sc)
   if not ghost then
     msg.status = status_name(e)
   end
-  -- Opened from the remote view out of reach (`far`): items can't move, modules are requested
-  -- instead (`mrq`, each module slot's requested module or "").
-  if sc.remote and not puppet.can_reach(c, e) then
+  -- Opened out of reach (`far`, remote view or locomotive opened anywhere / driven away): items
+  -- can't move, modules are requested instead (`mrq`, each module slot's requested module or "").
+  if not puppet.can_reach(c, e) then
     msg.far = 1
   end
   if slots.modules then
@@ -493,8 +494,20 @@ local function send_state(c, e, sc)
   transport.send_now(msg)
 end
 
--- Whether a screen opened from the remote view may stay open out of reach (radars cover it).
+-- Q1 (`/f3d-perf train_any_distance`): locomotives and train stops open and stay open at any
+-- distance on the same force (schedule/mode/color/stop settings work anywhere; fuel transfers
+-- still require reach).
+local function any_distance_ok(c, e)
+  return perf.on("train_any_distance") and e ~= nil and e.valid
+    and (e.type == "locomotive" or e.type == "train-stop") and e.force == c.force
+end
+
+-- Whether a screen opened from the remote view may stay open out of reach (radars cover it),
+-- or a locomotive under train_any_distance.
 local function remote_ok(c, sc)
+  if any_distance_ok(c, sc.entity) then
+    return true
+  end
   return sc.remote and map.covered(sc.entity.surface, c.force, sc.entity.position)
 end
 
@@ -524,6 +537,9 @@ local function open_entity(cmd, items)
     end
   end
   sc.due = game.tick -- show the result on the next tick
+  if items then
+    alt_mode.touch(sc.entity) -- (alt_now) its Alt-mode icons follow on the next tick too
+  end
   return c, sc.entity, kind_of(sc.entity)
 end
 
@@ -569,6 +585,7 @@ function M.refresh()
   local sc = storage.f3d.screen
   if sc then
     sc.due = game.tick
+    alt_mode.touch(sc.entity) -- (alt_now)
   end
 end
 
@@ -608,6 +625,15 @@ function M.open(cmd)
     surface = game.get_surface(math.floor(tonumber(cmd.si))) or surface
   end
   local e = puppet.find_target(surface, cmd)
+  if not (e and e.valid and e.unit_number) and perf.on("train_any_distance") then
+    local u = tonumber(cmd.u)
+    if u and u > 0 then
+      local ok_u, by_u = pcall(game.get_entity_by_unit_number, math.floor(u))
+      if ok_u and by_u and by_u.valid and (by_u.type == "locomotive" or by_u.type == "train-stop") and by_u.force == c.force then
+        e = by_u
+      end
+    end
+  end
   if not (e and e.valid and e.unit_number) then
     return puppet.refuse_any("Nothing to open there")
   end
@@ -627,13 +653,17 @@ function M.open(cmd)
   if ghost then
     remote = true
   elseif not puppet.can_reach(c, e) then
-    if cmd.rv then
-      map.watch_radars(e.surface)  -- from the command, so the same on every peer
+    if any_distance_ok(c, e) then
+      remote = true
+    else
+      if cmd.rv then
+        map.watch_radars(e.surface)  -- from the command, so the same on every peer
+      end
+      if not (cmd.rv and map.covered(e.surface, c.force, e.position)) then
+        return puppet.refuse(cmd.rv and "Not in radar or roboport coverage" or "Out of reach")
+      end
+      remote = true
     end
-    if not (cmd.rv and map.covered(e.surface, c.force, e.position)) then
-      return puppet.refuse(cmd.rv and "Not in radar or roboport coverage" or "Out of reach")
-    end
-    remote = true
   end
   local kind = kind_of(e)
   -- (A machine with fluid boxes has a screen even with no inventory: a boiler run on fluid,

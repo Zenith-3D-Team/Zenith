@@ -8,6 +8,18 @@ extends RefCounted
 
 const Settings := preload("res://scripts/menu/settings.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := &"MenuCoreNative"
+
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if _nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(NATIVE_CLASS):
+			_nat = ClassDB.instantiate(NATIVE_CLASS)
+	return _nat
 
 const EXE := "bin/x64/factorio.exe"
 
@@ -193,9 +205,14 @@ static func factorio_write_dirs() -> Array[String]:
 		var install := exe.get_base_dir().path_join("../..").simplify_path()
 		var cfg := install.path_join("config-path.cfg")
 		if FileAccess.file_exists(cfg):
-			for line in FileAccess.get_file_as_string(cfg).split("\n"):
-				if line.strip_edges() == "use-system-read-write-data-directories=false":
+			var nat := _native()
+			if nat != null:
+				if bool(nat.call("paths_parse_config_path_cfg", FileAccess.get_file_as_string(cfg))):
 					dirs.append(install)
+			else:
+				for line in FileAccess.get_file_as_string(cfg).split("\n"):
+					if line.strip_edges() == "use-system-read-write-data-directories=false":
+						dirs.append(install)
 	var saves := factorio_saves_dir()
 	if saves != "":
 		dirs.append(saves.get_base_dir())
@@ -293,6 +310,9 @@ static func _search_factorio_exe() -> String:
 ## The install's data folder (read-data in config.ini) for a factorio.exe: bin/x64/../../data, or
 ## on macOS factorio.app/Contents/MacOS/../data.
 static func read_data_dir(exe: String) -> String:
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("paths_read_data_dir", exe))
 	var bin := exe.get_base_dir()
 	if bin.ends_with("Contents/MacOS"):
 		return bin.path_join("../data").simplify_path()
@@ -321,6 +341,9 @@ static func _exe_in(path: String) -> String:
 
 
 static func _absolute(path: String) -> String:
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("paths_absolute", path, repo_dir()))
 	path = path.strip_edges().replace("\\", "/")
 	if path.is_relative_path():
 		path = repo_dir().path_join(path)

@@ -14,6 +14,8 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const BpString := preload("res://scripts/ui/factorio/bp_string.gd")
 const SpriteProjection := preload("res://scripts/world/sprite_projection.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const InserterArms := preload("res://scripts/world/inserter_arms.gd")
+const ModFiles := preload("res://scripts/world/mod_files.gd")
 ## Belts have no sheet in sprite_projection.json: their own animation sheet's first frames (rows
 ## east, west, north, south; a 128 px frame is 2 tiles).
 const BELT_SHEETS := {"transport-belt": "base", "fast-transport-belt": "base", "express-transport-belt": "base",
@@ -33,6 +35,7 @@ var protos  # proto_db.gd: footprints and colours (optional)
 var source := Callable()
 
 static var _belts := {}  # name -> ImageTexture (four frames, east west north south) or null
+static var _inserter_hands := {}  # name -> {"base": Texture2D, "open": Texture2D} or null
 
 
 func _init() -> void:
@@ -180,7 +183,61 @@ static func draw_sprite(on: CanvasItem, entity: String, d: int, at: Vector2, k: 
 	var ratio: float = k / float(p.px_per_tile)
 	var anchor: Vector2 = p.anchors[cell]
 	on.draw_texture_rect_region(p.texture, Rect2(at - (anchor - src.position) * ratio, slot * ratio), src, tint)
+	if InserterArms.bp_inserter_arms:
+		_draw_inserter_arm(on, entity, d, at, k, tint)
 	return true
+
+
+static func _inserter_hand_textures(entity: String):
+	if _inserter_hands.has(entity):
+		return _inserter_hands[entity]
+	var loaded := {}
+	for piece: String in ["base", "open"]:
+		var image: Image = null
+		for mod: String in InserterArms.SPRITE_MODS:
+			image = ModFiles.load_image("__%s__/graphics/entity/%s/%s-hand-%s.png" % [mod, entity, entity, piece])
+			if image != null:
+				break
+		if image == null:
+			_inserter_hands[entity] = null
+			return null
+		loaded[piece] = ImageTexture.create_from_image(image)
+	_inserter_hands[entity] = loaded
+	return loaded
+
+
+static func _draw_inserter_arm(on: CanvasItem, entity: String, d: int, at: Vector2, k: float, tint: Color) -> int:
+	var hands = _inserter_hand_textures(entity)
+	if not (hands is Dictionary):
+		return 0
+	var pick: Vector2 = InserterArms.cycle_of(entity)["pick"]
+	var hand_2d: Vector2 = InserterArms._turn(pick, d)
+	var shoulder := Vector3(0.0, InserterArms.MODEL_SHOULDER, 0.0)
+	var grip := Vector3(hand_2d.x, InserterArms.GRIP_HEIGHT, hand_2d.y)
+	var out := Vector3(hand_2d.x, 0.0, hand_2d.y).normalized() if hand_2d.length() > 0.001 else Vector3.RIGHT
+	var family: String = InserterArms.ARM_FAMILIES.get(entity, "basic")
+	var lengths: Array = InserterArms.ARM_LENGTHS[family]
+	var upper_len: float = float(lengths[0]) * float(lengths[2])
+	var fore_len: float = float(lengths[1]) * float(lengths[2]) * InserterArms.CLAW_DEFAULT
+	var elbow := InserterArms._elbow(shoulder, grip, out, upper_len, fore_len)
+	var proj := func(v: Vector3) -> Vector2: return at + Vector2(v.x, v.z - v.y * 0.65) * k
+	var p_shoulder: Vector2 = proj.call(shoulder)
+	var p_elbow: Vector2 = proj.call(elbow)
+	var p_grip: Vector2 = proj.call(grip)
+	var p_tip: Vector2 = p_grip + (p_grip - p_elbow) * (InserterArms.HAND_TIP / (1.0 - InserterArms.HAND_TIP))
+	var drawn := 0
+	for seg_info: Array in [[hands["base"], p_shoulder, p_elbow], [hands["open"], p_elbow, p_tip]]:
+		var tex: Texture2D = seg_info[0]
+		var a: Vector2 = seg_info[1]
+		var b: Vector2 = seg_info[2]
+		var seg := b - a
+		var seg_len := maxf(seg.length(), 1.0)
+		var seg_w: float = float(tex.get_width()) * InserterArms.SPRITE_SCALE * k / 32.0
+		on.draw_set_transform(a, seg.angle() + PI * 0.5, Vector2.ONE)
+		on.draw_texture_rect(tex, Rect2(-seg_w * 0.5, -seg_len, seg_w, seg_len), false, tint)
+		drawn += 1
+	on.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	return drawn
 
 
 static func belt(entity: String) -> Texture2D:

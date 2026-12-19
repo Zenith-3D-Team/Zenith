@@ -8,6 +8,8 @@
 // `f3d_belt_lattice` (belt_tex 1), each slot sliding a gap a period (texel 3: z 1, w the period in
 // ticks; the drawn clock taken modulo it), and every other item whose place falls in a cell of those
 // lanes' mask (`f3d_belt_mask`, 4 cells a tile, wrapping) isn't drawn.
+#include "res://shaders/belt_lines_v2.gdshaderinc"
+
 instance uniform int belt_base = -1;
 instance uniform int belt_tex = 0;
 // A packed lane's kind drawn as one of its item's model variants (item_cards.gd put_records): of `belt_variants`
@@ -79,6 +81,13 @@ vec4 belt_texel(int r, int k, int per) {
 	return texelFetch(f3d_belt_records, ivec3(within % 1024, within / 1024, layer), 0);
 }
 
+bool belt_is_pile_copy(int id) {
+	if (belt_tex == 2) {
+		return v2_item_texel(belt_base + id, 3).x > 8.0;
+	}
+	return belt_texel(belt_base + id, 3, belt_layer_texels()).y > 0.5;
+}
+
 // Moves a vertex (world coordinates; a belt item's instance is unmoved) where its item is drawn now,
 // turned, and its normal (plus optional tangent/binormal basis) with it; not drawn: nowhere (also from the tick in an item's texel 3 w on). A pile's copy (texel 3: k > 0) is drawn from
 // its item's record, k pile steps higher, with its own turn (its texel 2: every copy turns, cards and
@@ -90,6 +99,32 @@ vec4 belt_texel(int r, int k, int per) {
 void _belt_place_xf(inout vec3 vertex, inout vec3 normal, inout vec3 tangent, inout vec3 binormal, out float lod_jitter, int id, bool has_basis, bool want_jitter) {
 	lod_jitter = 0.0;
 	if (belt_base < 0) {
+		return;
+	}
+	if (belt_tex == 2) {
+		vec3 at;
+		vec2 cs;
+		int uid20;
+		if (!v2_place_slot(belt_base + id, f3d_belt_item_yaw, BELT_PILE_TURN, at, cs, uid20)) {
+			vertex = vec3(0.0);
+			return;
+		}
+#ifndef BELT_NO_VIEW_CULL
+		if (at.x < f3d_item_view_rect.x || at.x > f3d_item_view_rect.z || at.z < f3d_item_view_rect.y || at.z > f3d_item_view_rect.w) {
+			vertex = vec3(0.0);
+			return;
+		}
+#endif
+		if (want_jitter) {
+			uint lh = belt_lattice_hash(uid20, 17.0);
+			lod_jitter = float((lh >> 16u) & 65535u) / 32767.5 - 1.0;
+		}
+		vertex = vec3(cs.x * vertex.x + cs.y * vertex.z, vertex.y, -cs.y * vertex.x + cs.x * vertex.z) + at;
+		normal = vec3(cs.x * normal.x + cs.y * normal.z, normal.y, -cs.y * normal.x + cs.x * normal.z);
+		if (has_basis) {
+			tangent = vec3(cs.x * tangent.x + cs.y * tangent.z, tangent.y, -cs.y * tangent.x + cs.x * tangent.z);
+			binormal = vec3(cs.x * binormal.x + cs.y * binormal.z, binormal.y, -cs.y * binormal.x + cs.x * binormal.z);
+		}
 		return;
 	}
 	int r = belt_base + id;

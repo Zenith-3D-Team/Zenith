@@ -2,8 +2,10 @@
 items/ folder go into Zenith.zip under the same names. Builds nothing else and runs no Godot.
     python tools/release/test_package.py
 """
+import contextlib
 import io
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -181,7 +183,9 @@ def test_build_manifest_and_version_validation():
         (ext / "main.gd").write_text("extends Node\n", encoding="utf-8")
         ns = type("Args", (), {"no_addons": False, "channel": "dev", "addon": [f"{ext}:off"]})()
         real_bundled = package.BUNDLED
+        real_in_repo = package.IN_REPO_ADDONS
         package.BUNDLED = [{"repo": "Zenith-3D-Team/Zenith-Untagged", "tag": "", "on": True}]
+        package.IN_REPO_ADDONS = {}
         try:
             gathered = package.gather_addons(ns)
             check(len(gathered) == 1 and gathered[0]["source"] == "local:my-addon" and gathered[0]["on"] is False,
@@ -196,6 +200,7 @@ def test_build_manifest_and_version_validation():
             check(pub_failed, "gather_addons on public channel refuses untagged BUNDLED entries")
         finally:
             package.BUNDLED = real_bundled
+            package.IN_REPO_ADDONS = real_in_repo
 
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
@@ -387,20 +392,72 @@ def test_native_libraries():
         bin_dir, out = tmp / "bin", tmp / "out"
         bin_dir.mkdir()
         out.mkdir()
-        got = package.copy_native_libraries(out, bin_dir)
+        got = package.copy_native_libraries(out, bin_dir, allow_missing=True)
         check(got == {"belt_sim": False, "upscalers": False} and not any(out.iterdir()),
-              "no DLLs: nothing copied beside the program (as before)")
+              "no libraries, --allow-missing-native: nothing copied beside the program (as before)")
+        stopped = ""
+        try:
+            package.copy_native_libraries(out, bin_dir)
+        except SystemExit as e:
+            stopped = str(e)
+        check("--allow-missing-native" in stopped and "build.bat" in stopped and not any(out.iterdir()),
+              "no belt_sim library: the build stops and says how to build it or skip it")
         (bin_dir / package.UPSCALERS_DLL).write_bytes(b"dll")
-        got = package.copy_native_libraries(out, bin_dir)
+        got = package.copy_native_libraries(out, bin_dir, allow_missing=True)
         check(got == {"belt_sim": False, "upscalers": True}
               and sorted(p.name for p in out.iterdir()) == sorted(["upscalers.gdextension", package.UPSCALERS_DLL]),
               "the upscalers DLL and its .gdextension go beside the program")
-        (bin_dir / package.NATIVE_DLL).write_bytes(b"dll")
-        got = package.copy_native_libraries(out, bin_dir)
-        check(got == {"belt_sim": True, "upscalers": True} and (out / "belt_sim.gdextension").is_file()
-              and (out / package.NATIVE_DLL).is_file(), "belt_sim's too, both lines")
-        check("upscalers.windows.template_release.x86_64.dll" in package.UPSCALERS_CONFIG.read_text(encoding="utf-8"),
-              "upscalers.gdextension names the DLL package.py copies")
+        check(set(package.NATIVE_LIBS) == set(package.PRESETS), "a native library named for every platform package.py builds")
+        config = package.NATIVE_CONFIG.read_text(encoding="utf-8")
+        for platform, (name, archs) in package.NATIVE_LIBS.items():
+            check(f'"res://native/bin/{name}"' in config, f"belt_sim.gdextension names {platform}'s {name}")
+            real = package.NATIVE_BIN / name
+            if not real.is_file():
+                check(False, f"{name} committed in client/native/bin (build_cross.py / build.bat)")
+                continue
+            shutil.copy2(real, bin_dir / name)
+            dest_root = tmp / ("out-" + platform)
+            dest_root.mkdir()
+            got = package.copy_native_libraries(dest_root, bin_dir, platform=platform)
+            dest = dest_root / package.NATIVE_DEST.get(platform, "")
+            want = {"belt_sim.gdextension", name} | ({"upscalers.gdextension", package.UPSCALERS_DLL}
+                                                    if platform == "windows" else set())
+            check(got["belt_sim"] and got["upscalers"] == (platform == "windows")
+                  and {p.name for p in dest.iterdir()} == want,
+                  f"{platform}: the .gdextension and {name} beside the program"
+                  + (f" ({package.NATIVE_DEST[platform]})" if platform in package.NATIVE_DEST else "")
+                  + (", and the upscalers" if platform == "windows" else ", no upscalers"))
+            check(package.native_library_problem(bin_dir / name, archs) == "",
+                  f"{name}: {'/'.join(archs)}, exports belt_sim_library_init")
+        # A wrong file under a platform's name stops it.
+        linux, linux_arm = package.NATIVE_LIBS["linux"][0], package.NATIVE_LIBS["linux-arm64"]
+        if (bin_dir / linux).is_file():
+            shutil.copy2(bin_dir / linux, bin_dir / linux_arm[0])
+            check("holds x86_64, not arm64" in package.native_library_problem(bin_dir / linux_arm[0], linux_arm[1]),
+                  "an x86_64 library under linux-arm64's name is refused")
+        (bin_dir / linux).write_bytes(b"not a library")
+        check("is not a library" in package.native_library_problem(bin_dir / linux, ("x86_64",)),
+              "a file that isn't a library is refused")
+        mac, mac_archs = package.NATIVE_LIBS["macos"]
+        if (package.NATIVE_BIN / mac).is_file():
+            check(sorted(i["arch"] for i in package.native_check.read(package.NATIVE_BIN / mac)) == ["arm64", "x86_64"]
+                  and all(i["signed"] for i in package.native_check.read(package.NATIVE_BIN / mac)
+                          if i["arch"] == "arm64"),
+                  "macOS's dylib is universal and its arm64 slice is signed (ad-hoc)")
+        # package() stops before Godot's export when the platform's library is missing.
+        saved, package.NATIVE_BIN = package.NATIVE_BIN, tmp / "empty-bin"
+        exported = []
+        saved_export, package.export = package.export, lambda *a, **k: exported.append(a)
+        try:
+            stopped = ""
+            try:
+                package.package("no-godot", "linux", "0.0.0")
+            except SystemExit as e:
+                stopped = str(e)
+            check("--allow-missing-native" in stopped and not exported,
+                  "package() for linux without its library stops before exporting")
+        finally:
+            package.NATIVE_BIN, package.export = saved, saved_export
         empty = tmp / "empty"
         empty.mkdir()
         for template, vendor, should_fail in (("t.exe", None, True), (None, "v", True), ("t.exe", "v", True), (None, None, False)):
@@ -419,8 +476,8 @@ def test_native_libraries():
         exe = tdir / "windows_release_x86_64.exe"
         exe.write_bytes(b"x")
         check(package.template_label(str(exe)) == "our build: windows_release_x86_64.exe", "our build without BUILD.txt: its name")
-        (tdir / "BUILD.txt").write_text("﻿Godot 4.7.2-stable (abc), BUILD_NAME zenith\nplatform=windows\n", encoding="utf-8")
-        check(package.template_label(str(exe)) == "our build: Godot 4.7.2-stable (abc), BUILD_NAME zenith",
+        (tdir / "BUILD.txt").write_text("﻿Godot 4.8-stable (abc), BUILD_NAME zenith\nplatform=windows\n", encoding="utf-8")
+        check(package.template_label(str(exe)) == "our build: Godot 4.8-stable (abc), BUILD_NAME zenith",
               f"our build: BUILD.txt's first line ({package.template_label(str(exe))})")
         check([package.vendor_label(None), package.vendor_label("v"), package.vendor_label("v", True)] == ["none", "amd", "amd+nvidia"],
               "BUILD.json vendor: none / amd / amd+nvidia")
@@ -428,6 +485,143 @@ def test_native_libraries():
         check(m["template"] == "official" and m["vendor"] == "amd" and list(m)[:4] == ["version", "channel", "template", "vendor"],
               "build_manifest records template and vendor")
         check(package.build_manifest("0.3.1", "public", [])["vendor"] == "none", "build_manifest defaults: vendor none")
+
+
+def test_godot_48_only():
+    """Every platform exports with Godot 4.8: an older editor, or a missing 4.8 template, stops the build
+    before any export, naming the export_templates/4.8.stable folder it expected (never an older one)."""
+    check_mod = package._check_module()
+    check(package.template_folder_name("4.8.stable.zenith.6b1d9928d") == "4.8.stable",
+          "our 4.8 build's --version -> export_templates/4.8.stable")
+    check(package.template_folder_name("4.8.stable.official.6b1d9928d") == "4.8.stable", "official 4.8 -> 4.8.stable")
+    check(check_mod.is_godot_series("4.8.stable.zenith.6b1d9928d") and not check_mod.is_godot_series("4.7.2.stable.official.x")
+          and not check_mod.is_godot_series("4.80.stable"), "is_godot_series: 4.8 only")
+    real_version = check_mod.godot_version
+    with tempfile.TemporaryDirectory() as tmp:
+        editor = pathlib.Path(tmp) / "godot_editor.exe"
+        editor.write_bytes(b"x")
+        (editor.parent / "_sc_").write_text("")  # self-contained: templates beside the editor
+        folder = editor.parent / "editor_data" / "export_templates" / "4.8.stable"
+        folder.mkdir(parents=True)
+        (folder / "windows_release_x86_64.exe").write_bytes(b"x")
+        old = folder.parent / "4.7.2.stable"
+        old.mkdir()
+        (old / "linux_release.x86_64").write_bytes(b"x")
+        try:
+            check_mod.godot_version = lambda exe: "4.8.stable.zenith.6b1d9928d"
+            check(package.require_godot_48(str(editor), ["windows"]) == "4.8.stable.zenith.6b1d9928d",
+                  "Windows with its 4.8 template: fine")
+            try:
+                package.require_godot_48(str(editor), ["windows", "linux"])
+                check(False, "a missing 4.8 Linux template stops the build")
+            except SystemExit as exc:
+                check("linux_release.x86_64" in str(exc) and str(folder) in str(exc) and "4.7" not in str(exc),
+                      "a missing 4.8 Linux template stops the build, naming 4.8.stable (not the 4.7.2 one beside it)")
+            (folder / "windows_release_x86_64.exe").unlink()
+            package.require_godot_48(str(editor), ["windows"], "own_template.exe")
+            check(True, "--windows-template stands in for the Windows template")
+            check_mod.godot_version = lambda exe: "4.7.2.stable.official.ed1daf0bf"
+            try:
+                package.require_godot_48(str(editor), ["windows"], "own_template.exe")
+                check(False, "a 4.7 editor stops the build")
+            except SystemExit as exc:
+                check("4.8 only" in str(exc), "a 4.7 editor stops the build")
+        finally:
+            check_mod.godot_version = real_version
+    try:
+        package.require_godot_48(None, ["windows"])
+        check(False, "no Godot stops the build")
+    except SystemExit as exc:
+        check("Godot 4.8 not found" in str(exc), "no Godot: the 4.8 not-found message")
+
+
+def test_v1_launcher():
+    """Belt v2 and the 0.3.3 bridge optimizations are the default from 0.3.3: every download has a second launch
+    file beside the program that starts it the old way, with -- --belt-engine=v1 and the 0.3.3 bridge optimizations
+    off for that run only (--bridge-session=on: the next normal start puts the save's own switches, or the
+    defaults, back), extra arguments passed on, executable in the zip on Linux and macOS."""
+    opts = ('--belt-engine=v1 "--bridge-bs=opt_034_master=off,cert_sched_034=off,split_evid_034=off,lane_wake_034=off,'
+            'scan_retain_034=off,anchor_034=off,anchor_chest_034=off,craft_events_034=off,hand_geom_034=off,'
+            'drill_sched_034=off" '
+            '"--bridge-perf=opt_034_master=off,obs_cache_034=off,lod_opt_034=off,map_inval_034=off,circuit_ev_034=off" '
+            '--bridge-session=on --dh-narrow-inval=off')
+    check(package.V1_ARGS_TEXT == opts, f"v1 launcher arguments: {package.V1_ARGS_TEXT}")
+    check(not hasattr(package, "V2_LAUNCHER") and not hasattr(package, "v2_launcher"),
+          "no experimental belt v2 launch file any more (v2 is the default)")
+    want = {"windows": ("Zenith (belt v1).cmd", f'"%~dp0Zenith.exe" -- {opts} %*'),
+            "windows-arm64": ("Zenith (belt v1).cmd", f'"%~dp0Zenith.exe" -- {opts} %*'),
+            "linux": ("Zenith (belt v1).sh", f'exec "$(dirname "$0")/Zenith.x86_64" -- {opts} "$@"'),
+            "linux-arm64": ("Zenith (belt v1).sh", f'exec "$(dirname "$0")/Zenith.arm64" -- {opts} "$@"'),
+            "macos": ("Zenith (belt v1).command",
+                      f'exec open "$(dirname "$0")/Zenith.app" --args -- {opts} "$@"')}
+    check(set(want) == set(package.PRESETS), "a v1 launcher expected for every platform package.py builds")
+    # Every name the launcher sends is a switch the bridge and client know, taking the word "off".
+    scripts = package.ROOT / "mod" / "factorio-3d-bridge" / "scripts"
+    bs_src = "".join((scripts / n).read_text(encoding="utf-8")
+                     for n in ("belt_sim_options.lua", "belt_sim_sched.lua", "belt_sim_scan.lua"))
+    perf_src = (scripts / "perf.lua").read_text(encoding="utf-8")
+    for k in package.V1_BRIDGE_BS:
+        check(f'"{k}"' in bs_src, f"v1 launcher: /f3d-bs {k} is a bridge switch")
+    for k in package.V1_BRIDGE_PERF:
+        check(f'"{k}"' in perf_src, f"v1 launcher: /f3d-perf {k} is a bridge switch")
+    switches = (package.ROOT / "client" / "scripts" / "switches.gd").read_text(encoding="utf-8")
+    for flag in ("--belt-engine", "--bridge-bs", "--bridge-perf", "--bridge-session", "--dh-narrow-inval"):
+        check(f'"{flag}": true' in switches, f"v1 launcher: {flag} is a registered client switch")
+    for platform, (name, line) in want.items():
+        got_name, data = package.v1_launcher(platform, package.PRESETS[platform][1])
+        text = data.decode("ascii")
+        check(got_name == name, f"{platform}: v1 launcher named {name} ({got_name})")
+        check(line in text, f"{platform}: v1 launcher starts the program with -- --belt-engine=v1 and passes arguments on")
+        if platform.startswith("windows"):
+            check(text.startswith("@echo off\r\n") and text.count("\n") == text.count("\r\n")
+                  and 'start "" ' in text, f"{platform}: .cmd with CRLF lines, started with start so no console stays")
+        else:
+            check(text.startswith("#!/bin/sh\n") and "\r" not in text, f"{platform}: shell script with LF lines")
+            check(got_name.endswith(package.EXECUTABLE), f"{platform}: {got_name} made executable in the zip")
+    # A whole package() run, Godot's export faked: the launcher in the folder and the zip, START HERE names it.
+    version = "0.0.0-v1launcher-test"
+    saved = package.export, package.export_with_etc2
+
+    def fake_export(godot, preset, out_exe, headless=True):
+        out_exe.parent.mkdir(parents=True, exist_ok=True)
+        if out_exe.suffix == ".zip":
+            with zipfile.ZipFile(out_exe, "w") as z:
+                z.writestr("Zenith.app/Contents/MacOS/Zenith", b"app")
+        else:
+            out_exe.write_bytes(b"exe")
+    package.export = package.export_with_etc2 = fake_export
+    made = []
+    try:
+        for platform in ("windows", "linux", "macos"):
+            name = want[platform][0]
+            with contextlib.redirect_stdout(io.StringIO()):
+                package.package("no-godot", platform, version, allow_missing_native=True)
+            folder = package.ROOT / "dist" / (f"Zenith-{version}-{platform}"
+                                              + ("-unsupported" if platform in package.UNSUPPORTED else ""))
+            made.append(folder)
+            out = folder.parent / (folder.name + ".zip")
+            made.append(out)
+            check((folder / name).is_file(), f"package() {platform}: {name} beside the program")
+            start = (folder / "START HERE.txt").read_text(encoding="utf-8")
+            check(name in start and "--belt-engine=v1" in start and "Belt V2, its new default engine" in start
+                  and "more belt\nwork is planned before 0.4.0" in start,
+                  f"package() {platform}: START HERE.txt says belt v2 is the default and names {name}")
+            check("applies only while Zenith\nis started with this launch file" in start and "experimental" not in start,
+                  f"package() {platform}: START HERE.txt says the v1 launch file lasts only while it runs")
+            with zipfile.ZipFile(out) as z:
+                info = z.getinfo(f"{folder.name}/{name}")
+                mode = (info.external_attr >> 16) & 0o777
+                check(z.read(info) == package.v1_launcher(platform, package.PRESETS[platform][1])[1],
+                      f"package() {platform}: the zip holds {name} as written")
+                if platform != "windows":
+                    check(mode == 0o755 and info.create_system == 3, f"package() {platform}: {name} executable (0755) in the zip")
+    finally:
+        package.export, package.export_with_etc2 = saved
+        for m in made:
+            if m.is_dir():
+                shutil.rmtree(m)
+            elif m.exists():
+                m.unlink()
 
 
 NVIDIA_FILES = ["vendor/nvidia/" + n for n in ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt", "license.txt")]
@@ -568,11 +762,11 @@ def test_fetch_vendor_runtimes():
             f.AMD_FILES, f.AMD_ARCHIVE_SHA256 = old
 
 
-# The downloads' add-ons as before the move to the Zenith-3D-Team repos (0.3.1: five, all on; Sprint not in them),
+# The downloads' add-ons as before the move to the Zenith-3D-Team repos (0.3.1: five, all on),
 # and since 0.3.2's respin the three look add-ons, all on (owner: every add-on on in the release).
-EXPECTED_BUNDLED = [("cinematic-shaders", "v0.6.3", True), ("immersive-enemies", "v0.1.3", True),
-                    ("immersive-weather", "v0.3.5", True), ("cinematic-camera", "v0.3.3", True),
-                    ("terrain-elevation", "v0.1.13", True), ("cozy-shaders", "v0.7.0", True),
+EXPECTED_BUNDLED = [("cinematic-shaders", "v0.6.3", True), ("immersive-enemies", "v0.1.4", True),
+                    ("immersive-weather", "v0.3.6", True), ("cinematic-camera", "v0.3.4", True),
+                    ("terrain-elevation", "v0.1.14", True), ("cozy-shaders", "v0.7.0", True),
                     ("cell-shaded-shaders", "v0.1.0", True), ("grim-industrial", "v0.1.0", True)]
 
 
@@ -582,13 +776,14 @@ def test_org_addons():
     check(all(e["repo"].startswith("Zenith-3D-Team/") for e in package.BUNDLED + package.OTHER_ADDONS),
           "every add-on repo is in the Zenith-3D-Team organization")
     check(all(e["tag"].startswith("v") for e in package.BUNDLED + package.OTHER_ADDONS), "every add-on repo has a pinned tag")
-    check(package.IN_REPO_ADDONS == {}, "no in-repo add-ons left (each has its own repo)")
+    check(package.IN_REPO_ADDONS == {"tooltips": {"path": "addons/tooltips", "default_on": False}},
+          f"IN_REPO_ADDONS packages optional in-repo tooltips add-on off by default ({package.IN_REPO_ADDONS})")
     others = {package.bundled_id(e["repo"]) for e in package.OTHER_ADDONS}
-    check(others == {"sprint"} and
-          not others & {i for i, _, _ in EXPECTED_BUNDLED}, f"OTHER_ADDONS: known, not bundled ({sorted(others)})")
+    check(others == set() and
+          not others & {i for i, _, _ in EXPECTED_BUNDLED}, f"OTHER_ADDONS: empty at present ({sorted(others)})")
     check(package.bundled_id("Zenith-3D-Team/Terrain-Elevation") == "terrain-elevation"
           and package.bundled_id("Zenith-3D-Team/Zenith-Cinematic-Camera") == "cinematic-camera", "bundled_id")
-    moved = ["addons-src/" + i for i in ("cinematic-shaders", "immersive-enemies", "immersive-weather", "sprint")]
+    moved = ["addons-src/" + i for i in ("cinematic-shaders", "immersive-enemies", "immersive-weather")]
     tracked = subprocess.run(["git", "-C", str(package.ROOT), "ls-files", "--", *moved],
                              capture_output=True, text=True).stdout.strip()
     check(tracked == "", "the add-ons that have their own repo are not tracked in addons-src/ any more")
@@ -610,11 +805,34 @@ def test_org_addons():
         finally:
             package.fetch_addon = real_fetch
         ids = [a["id"] for a in plan]
+        tt_plan = [a for a in plan if a["id"] == "tooltips"]
         check(ids.count("cinematic-shaders") == 1 and plan[-1]["version"] == "9.9.9" and plan[-1]["on"] is False
-              and len(plan) == len(EXPECTED_BUNDLED), f"addons_plan: --addon replaces the bundled one ({plan})")
-        check(all(a["source"].startswith("github:Zenith-3D-Team/") for a in plan[:-1]), "addons_plan: pinned sources")
+              and len(plan) == len(EXPECTED_BUNDLED) + len(package.IN_REPO_ADDONS),
+              f"addons_plan: --addon replaces the bundled one and includes IN_REPO_ADDONS ({plan})")
+        check(all(a["source"].startswith("github:Zenith-3D-Team/") for a in plan[:len(EXPECTED_BUNDLED) - 1]),
+              "addons_plan: pinned sources")
+        check(len(tt_plan) == 1 and tt_plan[0]["source"] == "local:addons/tooltips"
+              and tt_plan[0]["on"] is False and tt_plan[0]["checked"] is True,
+              f"addons_plan: optional tooltips bundled off ({tt_plan})")
         unchecked = [a for a in plan if not a["checked"]]
         print(f"  addons_plan: {len(plan) - len(unchecked)} of {len(plan)} checked against a local clone")
+
+    # gather_addons zips IN_REPO_ADDONS (tooltips) off by default, allows --addon override, and respects --no-addons.
+    real_bundled = package.BUNDLED
+    package.BUNDLED = []
+    try:
+        g_def = package.gather_addons(type("Args", (), {"no_addons": False, "channel": "public", "addon": []})())
+        check(len(g_def) == 1 and g_def[0]["id"] == "tooltips" and g_def[0]["filename"] == "tooltips_0.1.0.zip"
+              and g_def[0]["source"] == "local:addons/tooltips" and g_def[0]["on"] is False,
+              f"gather_addons packages IN_REPO_ADDONS tooltips off by default ({g_def})")
+        tt_ovr = package.ROOT / "addons" / "tooltips"
+        g_ovr = package.gather_addons(type("Args", (), {"no_addons": False, "channel": "public", "addon": [f"{tt_ovr}:on"]})())
+        check(len(g_ovr) == 1 and g_ovr[0]["id"] == "tooltips" and g_ovr[0]["on"] is True,
+              f"gather_addons --addon tooltips:on overrides default_on without duplicating ({g_ovr})")
+        g_none = package.gather_addons(type("Args", (), {"no_addons": True, "channel": "public", "addon": []})())
+        check(g_none == [], f"gather_addons --no-addons omits IN_REPO_ADDONS ({g_none})")
+    finally:
+        package.BUNDLED = real_bundled
 
 
 def test_fetch_addons():
@@ -647,11 +865,18 @@ def test_fetch_addons():
         before = len(calls)
         again = fetch_addons.fetch(out, fetcher=fake)
         check(len(calls) == before and all(w.endswith("(kept)") for _, _, w in again), "fetch_addons: a fetched version is kept")
-        fetch_addons.fetch(out, fetcher=fake, also=["sprint"])
-        check((out / "sprint" / "addon.json").is_file(), "fetch_addons --also sprint: that one of OTHER_ADDONS")
-        fetch_addons.fetch(out, include_other=True, fetcher=fake)
-        check(all((out / package.bundled_id(e["repo"]) / "addon.json").is_file() for e in package.OTHER_ADDONS),
-              "fetch_addons --all: every OTHER_ADDONS one too")
+        # OTHER_ADDONS is empty at present: inject a made-up entry so the code path stays tested.
+        real_other = package.OTHER_ADDONS
+        package.OTHER_ADDONS = [{"repo": "Zenith-3D-Team/Zenith-Extra-Example", "tag": "v0.1.0", "on": False}]
+        try:
+            fetch_addons.fetch(out, fetcher=fake, also=["extra-example"])
+            check((out / "extra-example" / "addon.json").is_file(), "fetch_addons --also extra-example: that one of OTHER_ADDONS")
+            shutil.rmtree(out / "extra-example")
+            fetch_addons.fetch(out, include_other=True, fetcher=fake)
+            check(all((out / package.bundled_id(e["repo"]) / "addon.json").is_file() for e in package.OTHER_ADDONS),
+                  "fetch_addons --all: every OTHER_ADDONS one too")
+        finally:
+            package.OTHER_ADDONS = real_other
 
 
 if __name__ == "__main__":
@@ -668,6 +893,8 @@ if __name__ == "__main__":
     test_copy_vendor_runtimes()
     test_fetch_vendor_runtimes()
     test_native_libraries()
+    test_godot_48_only()
+    test_v1_launcher()
     test_nvidia_vendor_rules()
     test_copy_nvidia_runtimes()
     test_default_pack_matches_owner_zip()

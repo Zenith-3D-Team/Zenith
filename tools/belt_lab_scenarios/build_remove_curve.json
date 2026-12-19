@@ -1,0 +1,119 @@
+{
+  "engine": "v2",
+  "sample": "live",
+  "ticks": 300,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "name": "build_remove_curve",
+  "description": "Moving packed line round a right curve; the belt just before the curve mined at t=60 and placed again at t=180; live sampling",
+  "belts": [
+    {
+      "id": "a",
+      "from": [
+        0,
+        0
+      ],
+      "to": [
+        5,
+        0
+      ],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    },
+    {
+      "id": "b",
+      "from": [
+        6,
+        1
+      ],
+      "to": [
+        6,
+        6
+      ],
+      "dir": "S",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    }
+  ],
+  "curves": [
+    {
+      "id": "cv",
+      "at": [
+        6,
+        0
+      ],
+      "from_dir": "E",
+      "to_dir": "S",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "type": "feed",
+      "target": "a[0].L1",
+      "item": "copper",
+      "start": 1,
+      "every": 8
+    },
+    {
+      "type": "feed",
+      "target": "a[0].L2",
+      "item": "iron",
+      "start": 1,
+      "every": 8
+    },
+    {
+      "type": "drain",
+      "target": "b[-1].L1",
+      "max_pos": 40,
+      "start": 1,
+      "every": 8
+    },
+    {
+      "type": "drain",
+      "target": "b[-1].L2",
+      "max_pos": 40,
+      "start": 1,
+      "every": 8
+    },
+    {
+      "type": "mine",
+      "target": "a[5]",
+      "at": 60
+    },
+    {
+      "type": "build",
+      "target": "a[5]",
+      "at": 180,
+      "present": true
+    }
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "max_phantom_moves": 0,
+    "max_rewinds": 0,
+    "max_holes": 0,
+    "max_missing_item_ticks": 0,
+    "max_extra_item_ticks": 0,
+    "max_change_missing": 0,
+    "max_change_extra": 0,
+    "min_sim_exact_pct": 100.0,
+    "min_drawn_near_pct": 100.0,
+    "min_drawn_uid_exact_pct": 100.0
+  }
+}

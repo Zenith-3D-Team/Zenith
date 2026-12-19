@@ -57,11 +57,23 @@ func _run() -> void:
 	_test_retire_lookup()
 	_test_sequence()
 	_test_sub_scan()
+	_test_dh_cache_slice_invalidation()
+	_test_narrow_inval_default()
 	for n: Variant in _free_nodes:
 		if is_instance_valid(n):
 			(n as Node).free()
 	print("dh_sections_test: %s" % ("PASS" if fails == 0 else "FAILS %d" % fails))
 	quit(0 if fails == 0 else 1)
+
+
+## --dh-narrow-inval is on by default from 0.3.3 (the belt v1 launch file turns it off for its run).
+func _test_narrow_inval_default() -> void:
+	var dh := _new_dh()
+	check(bool(dh.get("narrow_inval")), "--dh-narrow-inval on by default")
+	var ov_off: Dictionary = DistantHorizon.cli_override(PackedStringArray(["--dh-narrow-inval=off"]))
+	check(ov_off.has("narrow_inval") and not bool(ov_off["narrow_inval"]), "--dh-narrow-inval=off turns it off")
+	var ov_none: Dictionary = DistantHorizon.cli_override(PackedStringArray())
+	check(not ov_none.has("narrow_inval"), "no --dh-narrow-inval flag: no override (the default stands)")
 
 
 func _node(vis := true) -> MeshInstance3D:
@@ -484,3 +496,73 @@ func _test_sub_scan() -> void:
 	_drain(n2[0], n2[1], false, -1)
 	var us_new := Time.get_ticks_usec() - t0
 	print("dh_sections_test: want scan drain (18 sections) old %d µs, new %d µs" % [us_old, us_new])
+
+
+## (--dh-cache-slice=on|off) lodr queueing (1 region/frame drain) + direct 16x16 erase parity vs legacy O(N) scan.
+func _test_dh_cache_slice_invalidation() -> void:
+	var was_slice: bool = DistantHorizon.cache_slice
+	var populate := func(dh: Node3D) -> void:
+		for rx in 4:
+			var r := Vector2i(rx, 0)
+			dh._known_region_revs[r] = 1
+			dh._cached_region_revs[r] = 1
+			for dy in [0, 7, 15]:
+				for dx in [0, 8, 15]:
+					var c := Vector2i(rx * 16 + dx, dy)
+					dh._mem_chunks[c] = true
+					dh._requested_chunks[c] = 100
+					dh._missing_chunks[c] = true
+					dh._in_flight[c] = 100
+					dh._baked_sig[c] = Vector3i(1, 0, 0)
+		# Outside-region chunk that must remain untouched
+		var keep := Vector2i(99, 99)
+		dh._mem_chunks[keep] = true
+		dh._requested_chunks[keep] = 100
+		dh._missing_chunks[keep] = true
+		dh._in_flight[keep] = 100
+		dh._baked_sig[keep] = Vector3i(1, 0, 0)
+
+	var lodr_msg := {"t": "lodr", "l": [0, 0, 2, 1, 0, 2, 2, 0, 2, 3, 0, 1]}
+
+	DistantHorizon.cache_slice = false
+	var dh_old := _new_dh()
+	populate.call(dh_old)
+	dh_old.handle(lodr_msg)
+	check(dh_old._pending_invalidations.is_empty(), "dh_cache_slice=off: invalidates immediately without queueing")
+
+	DistantHorizon.cache_slice = true
+	var dh_new := _new_dh()
+	populate.call(dh_new)
+	dh_new.handle(lodr_msg)
+	check(dh_new._pending_invalidations.size() == 3, "dh_cache_slice=on: queued 3 changed regions (%d)" % dh_new._pending_invalidations.size())
+	check(dh_new._stale_chunks.is_empty(), "dh_cache_slice=on: nothing invalidated before drain")
+	# Duplicate lodr with newer rev updates queued entry in place
+	dh_new.handle({"t": "lodr", "l": [1, 0, 3]})
+	check(dh_new._pending_invalidations.size() == 3, "dh_cache_slice=on: duplicate region updates in place")
+	DistantHorizon.cache_slice = false
+	dh_old.handle({"t": "lodr", "l": [1, 0, 3]})
+	DistantHorizon.cache_slice = true
+	# Drain 1 region per frame
+	dh_new._drain_pending_invalidations()
+	check(dh_new._pending_invalidations.size() == 2, "dh_cache_slice=on: 1 region drained per call (2 left)")
+	dh_new._drain_pending_invalidations()
+	check(dh_new._pending_invalidations.size() == 1, "dh_cache_slice=on: 1 region drained per call (1 left)")
+	dh_new._drain_pending_invalidations()
+	check(dh_new._pending_invalidations.is_empty(), "dh_cache_slice=on: queue empty after 3 drains")
+
+	check(dh_new._stale_chunks == dh_old._stale_chunks, "dh_cache_slice parity: _stale_chunks match")
+	check(dh_new._requested_chunks == dh_old._requested_chunks, "dh_cache_slice parity: _requested_chunks match")
+	check(dh_new._missing_chunks == dh_old._missing_chunks, "dh_cache_slice parity: _missing_chunks match")
+	check(dh_new._in_flight == dh_old._in_flight, "dh_cache_slice parity: _in_flight match")
+	check(dh_new._baked_sig == dh_old._baked_sig, "dh_cache_slice parity: _baked_sig match")
+	check(dh_new._cached_region_revs == dh_old._cached_region_revs, "dh_cache_slice parity: _cached_region_revs match")
+	check(dh_new._requested_chunks.has(Vector2i(99, 99)), "dh_cache_slice parity: outside chunk untouched")
+
+	# _clear_sections() clears pending invalidations
+	dh_new.handle({"t": "lodr", "l": [3, 0, 9]})
+	check(dh_new._pending_invalidations.size() == 1, "dh_cache_slice: queued before _clear_sections")
+	dh_new._clear_sections()
+	check(dh_new._pending_invalidations.is_empty(), "dh_cache_slice: _clear_sections clears pending invalidations")
+
+	DistantHorizon.cache_slice = was_slice
+	print("dh_sections_test: --dh-cache-slice invalidation parity checked")

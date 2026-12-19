@@ -15,11 +15,13 @@ local M = {}
 local MAX_QUEUED = 32
 local SHARE = 0.6
 
--- kind -> {handler, price in units}; filled by session.lua.
+-- kind -> {handler, price in units, opts?}; filled by session.lua.
+-- opts: { max_same = N (cap queued requests of this kind, dropping oldest), front = true (insert at head),
+--         urgent = true (evict non-urgent when full; allow 1/tick even if budget is spent) }.
 local kinds = {}
 
-function M.add(name, handler, price)
-  kinds[name] = { handler, price }
+function M.add(name, handler, price, opts)
+  kinds[name] = { handler, price, opts }
 end
 
 local function queue()
@@ -47,6 +49,22 @@ end
 function M.handler(name)
   return function(msg)
     local q = queue()
+    local kind = kinds[name]
+    local opts = kind and kind[3]
+    if opts and opts.max_same then
+      local n_same, oldest = 0, nil
+      for i = 1, #q do
+        if q[i][1] == name then
+          n_same = n_same + 1
+          if not oldest then
+            oldest = i
+          end
+        end
+      end
+      if n_same >= opts.max_same and oldest then
+        table.remove(q, oldest)
+      end
+    end
     for i, entry in ipairs(q) do
       if entry[1] == name and same(entry[2], msg) then
         q[i] = { name, msg }
@@ -54,9 +72,23 @@ function M.handler(name)
       end
     end
     if #q >= MAX_QUEUED then
-      table.remove(q, 1)
+      local evict = 1
+      if opts and opts.urgent then
+        for i = 1, #q do
+          local ek = kinds[q[i][1]]
+          if not (ek and ek[3] and ek[3].urgent) then
+            evict = i
+            break
+          end
+        end
+      end
+      table.remove(q, evict)
     end
-    q[#q + 1] = { name, msg }
+    if opts and opts.front then
+      table.insert(q, 1, { name, msg })
+    else
+      q[#q + 1] = { name, msg }
+    end
   end
 end
 
@@ -78,12 +110,20 @@ function M.tick()
   if not q or #q == 0 then
     return
   end
+  local urgent_ran = false
   while #q > 0 do
     local entry = q[1]
     local kind = kinds[entry[1]]
     local price = kind and kind[2] or 1
+    local is_urgent = kind and kind[3] and kind[3].urgent
     if not budget.can(price, "reqs", SHARE) then
-      return
+      if is_urgent and not urgent_ran then
+        urgent_ran = true
+      else
+        return
+      end
+    elseif is_urgent then
+      urgent_ran = true
     end
     table.remove(q, 1)
     budget.spend(price, "reqs")

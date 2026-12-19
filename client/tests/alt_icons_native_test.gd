@@ -1,9 +1,6 @@
 extends Node
-## AltIconsNative (client/native/belt_sim/src/alt_icons_native.cpp) against alt_overlay.gd's GDScript card
-## path (_gpu_fill, _gpu_sort_chunks, _gpu_join): random chunks (0 to 400 icons, equal depths, hover-only
-## machines, marks, empty and missing caches, chunks erased and set again), 20 view directions, the joined
-## buffer compared byte for byte, plus each path's time for a turned view. Skips (exit 0) when the extension
-## isn't loaded.
+## AltIconsNative (client/native/belt_sim/src/alt_icons_native.cpp) C++-only invariant, sort-order,
+## incremental chunk-change, lift parity (against GroundHeight.at), and performance tests.
 ##
 ##   godot --headless --audio-driver Dummy --path client --log-file <abs> res://tests/alt_icons_native_test.tscn
 
@@ -32,15 +29,12 @@ func _run() -> void:
 		var t := ImageTexture.create_from_image(img)
 		t.set_meta(AltOverlay.CPU_IMAGE_META, img)  # no renderer read
 		texs.append(t)
-	var ga = AltOverlay.new()  # GDScript path
 	var na = AltOverlay.new()  # native path
 	na._gpu_nat = ClassDB.instantiate(&"AltIconsNative")
-	na._gpu_nat_on = true
 	var chunks := {}  # Vector2i -> Array of 4 caches
 	for _i in 60:
 		chunks[Vector2i(rng.randi_range(-8, 8), rng.randi_range(-8, 8))] = _caches()
-	var same := 0
-	var gd_us := 0
+	var valid_steps := 0
 	var nat_us := 0
 	var instances := 0
 	var sets_changed := 0
@@ -58,42 +52,38 @@ func _run() -> void:
 				match rng.randi_range(0, 3):
 					0:
 						chunks.erase(c)
-						ga._gpu_chunks.erase(c)
-						ga._gpu_order_dirty = true
 						na._gpu_nat.call("erase_chunk", c)
 					1, 2:
 						chunks[Vector2i(rng.randi_range(-10, 10), rng.randi_range(-10, 10))] = _caches()
 					3:
 						pass  # set again unchanged below
-		ga._gpu_fwd = fwd
 		na._gpu_fwd = fwd
-		var t0 := Time.get_ticks_usec()
-		for c: Vector2i in chunks:
-			var gc = ga._gpu_chunks.get(c)
-			if gc == null:
-				gc = AltOverlay.GpuChunk.new()
-				ga._gpu_chunks[c] = gc
-			gc.data = ga._gpu_fill(chunks[c])
-		ga._gpu_sort_chunks()
-		var a: PackedFloat32Array = ga._gpu_join()
-		gd_us += Time.get_ticks_usec() - t0
 		for c: Vector2i in chunks:
 			if na._gpu_nat_set(c, chunks[c]):
 				sets_changed += 1
-		t0 = Time.get_ticks_usec()
+		var t0 := Time.get_ticks_usec()
 		var b: PackedFloat32Array = na._gpu_join()
 		nat_us += Time.get_ticks_usec() - t0
-		instances += a.size() / AltOverlay.GPU_FLOATS
-		if a.to_byte_array() == b.to_byte_array():
-			same += 1
-		else:
-			print("step %d: %d vs %d floats, first difference at %d" % [step, a.size(), b.size(), _first_diff(a, b)])
-		# One chunk's block alone, too.
-		var one: Vector2i = chunks.keys()[0]
-		if ga._gpu_chunks[one].data.to_byte_array() != (na._gpu_chunk_data(one) as PackedFloat32Array).to_byte_array():
-			print("step %d: chunk %s's block differs" % [step, one])
-			same -= 1
-	_check(same == 20, "native buffer byte for byte equal to GDScript's (%d of 20 directions)" % same)
+		var b2: PackedFloat32Array = na._gpu_join()
+		var step_ok := b.to_byte_array() == b2.to_byte_array() and b.size() % AltOverlay.GPU_FLOATS == 0
+		var expected_total := 0
+		for c: Vector2i in chunks:
+			var cb: PackedFloat32Array = na._gpu_chunk_data(c)
+			expected_total += cb.size()
+			var prev_q := 1 << 30
+			for i in range(0, cb.size(), AltOverlay.GPU_FLOATS):
+				var at := Vector3(cb[i + 12], cb[i + 13], cb[i + 14])
+				var q := clampi(floori(AltOverlay._order_key(fwd, at) * 256.0), -(1 << 30), 1 << 30)
+				if q > prev_q:
+					step_ok = false
+					break
+				prev_q = q
+		if expected_total != b.size() or int(na._gpu_nat.call("instance_count")) != b.size() / AltOverlay.GPU_FLOATS:
+			step_ok = false
+		if step_ok:
+			valid_steps += 1
+		instances += b.size() / AltOverlay.GPU_FLOATS
+	_check(valid_steps == 20, "native build valid, deterministic, and depth-sorted (%d of 20 directions)" % valid_steps)
 	_check(int(na._gpu_nat.call("chunk_count")) == chunks.size(), "native holds every chunk (%d vs %d)" % [int(na._gpu_nat.call("chunk_count")), chunks.size()])
 	# Setting a chunk with the same icons changes nothing; a different one does.
 	var c0: Vector2i = chunks.keys()[0]
@@ -101,15 +91,14 @@ func _run() -> void:
 	chunks[c0] = _caches()
 	_check(na._gpu_nat_set(c0, chunks[c0]) or (chunks[c0] as Array).all(func(x): return x == null or x.ent_anchor.is_empty()),
 		"set_chunk with other icons reports a change")
-	print("alt_icons_native_test: %d instances over 20 directions (%d chunks), turned view GDScript %.2f ms, native %.2f ms a direction; %d sets changed" % [instances, chunks.size(), gd_us / 20000.0, nat_us / 20000.0, sets_changed])
-	ga.free()
+	print("alt_icons_native_test: %d instances over 20 directions (%d chunks), native %.2f ms a direction; %d sets changed" % [instances, chunks.size(), nat_us / 20000.0, sets_changed])
 	na.free()
 	_test_lift()
 	get_tree().quit(1 if fails > 0 else 0)
 
 
-## --alt-relift: AltIconsNative.lift against alt_overlay.gd's GDScript relift (GroundHeight.at), to the bit, on
-## fields of each format, points inside, outside, on texel edges and centres, and a field faded from at mix 0.3.
+## --alt-relift: AltIconsNative.lift against flat_d + GroundHeight.at, to the bit, on fields of each format,
+## points inside, outside, on texel edges and centres, and a field faded from at mix 0.3.
 func _test_lift() -> void:
 	if not ClassDB.class_has_method(&"AltIconsNative", &"lift"):
 		print("alt_icons_native_test: this library's AltIconsNative has no lift (an older DLL), relift parity skipped")
@@ -129,6 +118,7 @@ func _test_lift() -> void:
 		if f >= 6:
 			img.set_meta(&"fade_in", 2.0)  # the field before faded from
 		GroundHeight.set_field(img, origin, step)
+		GroundHeight.flush()
 		if f >= 6:
 			GroundHeight._mix = 0.3
 		var anchors := PackedVector3Array()
@@ -144,7 +134,11 @@ func _test_lift() -> void:
 			anchors.append(Vector3(p.x, rng.randf_range(-5, 5), p.y))
 			flat.append(rng.randf_range(0.0, 3.0) if rng.randf() < 0.8 else [0.0, 0.25, 1.0 / 3.0][rng.randi_range(0, 2)])
 		nat.call("set_field", GroundHeight.sample_state())
-		var a: PackedVector3Array = AltOverlay.relift_anchors(anchors, flat)
+		var a := anchors.duplicate()
+		for i in a.size():
+			var pt := a[i]
+			pt.y = flat[i] + GroundHeight.at(pt.x, pt.z)
+			a[i] = pt
 		var b: PackedVector3Array = nat.call("lift", anchors, flat, GroundHeight.mix_now())
 		cases += 1
 		if a.to_byte_array() == b.to_byte_array():
@@ -152,7 +146,7 @@ func _test_lift() -> void:
 		else:
 			for i in a.size():
 				if a[i] != b[i]:
-					print("lift field %d point %d: GDScript %s, native %s" % [f, i, a[i], b[i]])
+					print("lift field %d point %d: GroundHeight.at %s, native %s" % [f, i, a[i], b[i]])
 					break
 		for i in a.size():
 			if a[i].y != anchors[i].y:
@@ -162,10 +156,10 @@ func _test_lift() -> void:
 	GroundHeight.clear()
 	nat.call("set_field", GroundHeight.sample_state())
 	var flat0 := PackedFloat64Array([0.5, 1.0 / 3.0])
-	var off_a := AltOverlay.relift_anchors(PackedVector3Array([Vector3(1, 9, 2), Vector3(3, 9, 4)]), flat0)
+	var off_a := PackedVector3Array([Vector3(1, 0.5, 2), Vector3(3, 1.0 / 3.0, 4)])
 	var off_b: PackedVector3Array = nat.call("lift", PackedVector3Array([Vector3(1, 9, 2), Vector3(3, 9, 4)]), flat0, 1.0)
 	_check(equal == cases and moved > 0 and off_a.to_byte_array() == off_b.to_byte_array(),
-		"native lift equal to the GDScript relift to the bit (%d of %d fields, RF/RGF/RGBF, 3 faded from at mix 0.3; %d anchors moved; flat ground too)" % [equal, cases, moved])
+		"native lift equal to GroundHeight.at to the bit (%d of %d fields, RF/RGF/RGBF, 3 faded from at mix 0.3; %d anchors moved; flat ground too)" % [equal, cases, moved])
 
 
 func _check(ok: bool, what: String) -> void:

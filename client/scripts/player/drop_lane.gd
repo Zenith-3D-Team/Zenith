@@ -22,15 +22,27 @@ const SHIFT := 0.25
 const TIE := 1.0 / 512.0
 ## Belts a tie is between two lanes of (a splitter's and a loader's lanes are their own).
 const STRAIGHT := ["transport-belt", "underground-belt", "linked-belt"]
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 ## Where it drops (map tiles), from its `eprops` overlay `x` at `pos` facing `dir`; INF for none.
 ## `mirrored` mirrors a drill's drop across its facing.
 static func drop_at(type: String, x: Dictionary, pos: Vector2, dir: int, mirrored: bool) -> Vector2:
+	var nat := _nat()
 	if type == "inserter" and x.has("id"):
+		if nat != null:
+			return nat.call(&"drop_lane_drop_at", 0, CursorOverlay._vec(x["id"]), pos, dir, false)
 		return pos + CursorOverlay.turn(CursorOverlay._vec(x["id"]), dir)
 	if type == "mining-drill" and x.has("vp") and CursorOverlay._vec(x["vp"]) != Vector2.ZERO:
 		var v := CursorOverlay._vec(x["vp"])
+		if nat != null:
+			return nat.call(&"drop_lane_drop_at", 1, v, pos, dir, mirrored)
 		if mirrored:
 			v.x = -v.x
 		return pos + CursorOverlay.turn(v, dir)
@@ -42,6 +54,18 @@ static func drop_at(type: String, x: Dictionary, pos: Vector2, dir: int, mirrore
 static func shift(world, drop: Vector2, mirrored: bool) -> Vector2:
 	if world == null or drop == Vector2.INF:
 		return Vector2.ZERO
+	var nat := _nat()
+	if nat != null:
+		var belt_pos := PackedVector2Array()
+		var belt_dir := PackedInt32Array()
+		for r in world.recs_at(drop):
+			var proto = world.protos.entity(r.proto_id)
+			if proto != null and STRAIGHT.has(proto.type) and str(r.extra.get("s", "s")) == "s":
+				belt_pos.append(r.pos)
+				belt_dir.append(r.dir)
+		if belt_pos.is_empty():
+			return Vector2.ZERO
+		return nat.call(&"drop_lane_shift", drop, belt_pos, belt_dir, mirrored)
 	for r in world.recs_at(drop):
 		var proto = world.protos.entity(r.proto_id)
 		if proto == null or not STRAIGHT.has(proto.type) or str(r.extra.get("s", "s")) != "s":

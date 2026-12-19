@@ -4,7 +4,7 @@ How Zenith's pieces fit together for anyone reading or forking the codebase. Set
 
 ## System overview
 
-Factorio stays the authoritative simulation. Mods have no access to Factorio's 2D renderer, so Factorio runs headless (or windowed in hybrid mode) while the `factorio-3d-bridge` Lua mod exchanges state and commands with a standalone Godot 4.7+ client over Factorio 2.x's local UDP API (`helpers.send_udp` / `recv_udp`, `--enable-lua-udp`).
+Factorio stays the authoritative simulation. Mods have no access to Factorio's 2D renderer, so Factorio runs headless (or windowed in hybrid mode) while the `factorio-3d-bridge` Lua mod exchanges state and commands with a standalone Godot 4.8 client over Factorio 2.x's local UDP API (`helpers.send_udp` / `recv_udp`, `--enable-lua-udp`).
 
 ```mermaid
 flowchart TB
@@ -13,9 +13,9 @@ flowchart TB
         SIM["Simulation (unchanged)<br/>entities, rails, saves, other mods"] <--> MOD["factorio-3d-bridge mod (Lua)<br/>data-final-fixes + control + scripts/"]
     end
 
-    MOD <== "Binary Wire v1-5 (0xF3) or JSON over UDP :34200<br/>(or TCP :34200 via optional server/relay.py)" ==> NET
+    MOD <== "Binary Wire v1-9 (0xF3) or JSON over UDP :34200<br/>(or TCP :34200 via optional server/relay.py)" ==> NET
 
-    subgraph C["Zenith client (Godot 4.7+)"]
+    subgraph C["Zenith client (Godot 4.8)"]
         direction TB
         INPUT["Player Input & Switches<br/>(player/*.gd, switches.gd)"] --> NET["Bridge + WireDecodeNative<br/>(net/bridge.gd, native/belt_sim)"]
         NET --> WORLD["World Mirror + C++ Belt/Robot Sim<br/>(world/*.gd, Distant Horizon 2.5D)"]
@@ -48,21 +48,21 @@ flowchart TB
 
 ## Wire protocol & recovery
 
-Payloads run over localhost UDP (or LAN TCP frames `ZRL1`/`ZRC1` via `server/relay.py`). Positions use signed integers in **`1/256` tile**; batches combine messages up to `60 KB` (`b: 1`), tracked with datagram counters (`dq: 1`). Binary frames (`0xF3`, wire `v1–5`) pack hot streams (`mv`, `bs`, `bfar`, `chunk`, `ents`, `st`, `ih`, `rb`, and `sx` splitter hints) in little-endian binary to avoid JSON text overhead. Protocol changes must stay in lockstep across five places: mod, client, `tools/mock_server.py`, `tools/protocol.py`, and [docs/PROTOCOL.md](docs/PROTOCOL.md).
+Payloads run over localhost UDP (or LAN TCP frames `ZRL1`/`ZRC1` via `server/relay.py`). Positions use signed integers in **`1/256` tile**; batches combine messages up to `60 KB` (`b: 1`), tracked with datagram counters (`dq: 1`). Binary frames (`0xF3`, wire `v1–10`, negotiated independently of `PROTOCOL = 1`) pack hot streams (`mv`, `bs`, `bfar`, `chunk`, `ents`, `st`, `ih`, `rb`, and `sx` splitter hints) in little-endian binary to avoid JSON text overhead. Protocol changes must stay in lockstep across five places: mod, client, `tools/mock_server.py`, `tools/protocol.py`, and [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ```mermaid
 sequenceDiagram
     participant C as Client (Bridge)
     participant M as Bridge Mod (Lua)
 
-    C->>M: hello (v:1, sid, bin:5, b:1, dq:1)
-    M->>C: welcome (bin:5), protos, eprops, steps, gfx, ready
+    C->>M: hello (v:1, sid, bin:9, b:1, dq:1)
+    M->>C: welcome (bin:9), protos, eprops, steps, gfx, ready
     C->>M: sub / lod_sub (nearest chunks + horizon), focus
     M->>C: chunk + ents (binary v3, reliable r), lod_chunk
 
     loop Every tick
         M->>C: add / upd / del / died (reliable r)
-        M->>C: bs / bfar / rb / mv / ih / st (binary v1-5 immediate)
+        M->>C: bs / bfar / rb / mv / ih / st (binary v1-9 immediate)
     end
 
     C->>M: walk, build, rotate, open, craft, ext (commands)
@@ -111,14 +111,14 @@ Run [tools/check.py](tools/check.py) to run only checks matching modified files 
 
 | Check | What it verifies | Environment |
 |---|---|---|
-| `tools/mod_tests/test_bridge.py` + `--binary` | Split bridge suites (`01..09`) in Lua 5.2 against strict `fake_factorio.lua` (JSON + Binary v1–5) | Python, `lupa` |
+| `tools/mod_tests/test_bridge.py` + `--binary` | Split bridge suites (`01..09`) in Lua 5.2 against strict `fake_factorio.lua` (JSON + Binary v1–9) | Python, `lupa` |
 | `tools/mod_tests/test_{fuzz,binary,data_stage}.py` | Packet fuzzing, binary vs JSON parity, mod `gfx` data stage | Python, `lupa` |
 | `tools/test_{mock_server,mock_fuzz,relay,events,protocol_sync}.py` | Mock UDP server, fuzzing, TCP relay reconnects, protocol & table sync | Python |
 | `tools/test_{check,code_health,safe_delete}.py` + `gdparse` | `check.py` area map & `SECTION_ORDER`, code health metrics, Windows junction-safe deletes, GDScript parse | Python, `gdtoolkit` |
 | `tools/models/check.py` + `tools/release/leak_scan.py` | `.glb` footprints, origins, poly budgets; zero leaked credentials or local paths | Python |
-| `client/tests/ui_test.tscn`, `addon_test.tscn`, `switches_test.gd` | Split UI suites (`16` area modules), add-on API `1.91` (`4` area modules), CLI `Switches` registry | Godot 4.7+ |
-| `client/tests/belt_sim_native_test.gd`, `wire_decode_native_test.gd` | Step-for-step C++ GDExtension parity vs GDScript | Godot 4.7+ |
-| `client/tests/{model_load,mod_files,model_packs,decor,vr}_test` | Model worker loads, mod file indexing, pack layering, decoratives, VR panel | Godot 4.7+ |
+| `client/tests/ui_test.tscn`, `addon_test.tscn`, `switches_test.gd` | Split UI suites (`16` area modules), add-on API `1.91` (`4` area modules), CLI `Switches` registry | Godot 4.8 |
+| `client/tests/belt_sim_native_test.gd`, `wire_decode_native_test.gd` | Step-for-step C++ GDExtension parity vs GDScript | Godot 4.8 |
+| `client/tests/{model_load,mod_files,model_packs,decor,vr}_test` | Model worker loads, mod file indexing, pack layering, decoratives, VR panel | Godot 4.8 |
 | `tools/live_check.py` + `tools/busy_base.py --big --measure` | Modular live suite (`tools/live/*.py`) & UPS perf budget against real Factorio headless | Running Factorio 2.1 |
 
 ## Adding a feature

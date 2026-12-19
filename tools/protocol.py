@@ -7,13 +7,14 @@ two can't drift apart. `problems(msg)` returns a list of strings; empty means va
 RELIABLE = {"cmdr", "welcome", "protos", "tprotos", "iprotos", "fprotos", "ready", "chunk", "ents", "add", "upd", "del", "aiu", "tiles", "st", "inv", "recipes",
             "guns", "slots", "qb", "rdet", "craftable", "techs", "rdone", "clog", "surface", "eprops", "surfs", "planet",
             "bp", "bp_ok", "bpl", "hist", "quals", "iuse", "pidx", "dprotos", "dec", "ccol", "kept", "ac", "am", "steps", "cue",
-            "phist", "plock"}
+            "phist", "plock", "clip"}
 HSW_WIDTH = 11
-IMMEDIATE = {"me", "mv", "bi", "ih", "ie", "gi", "sky", "msg", "gui", "hp", "tf", "ts", "afx", "atk", "died", "cq", "rs", "fl", "pw", "ht", "chart", "tags", "tr", "ln", "rc", "rb", "plat",
-             "ai", "clip", "chat", "stats", "trl", "tra", "tsl", "tpath", "seg", "lt", "legs", "cp", "pg", "sp", "fz", "rk", "pst", "bf",
+EF_WIDTH = 4
+IMMEDIATE = {"btrace", "me", "mv", "bi", "ih", "ie", "gi", "sky", "msg", "gui", "hp", "tf", "ts", "afx", "atk", "died", "cq", "rs", "fl", "pw", "ht", "chart", "tags", "tr", "ln", "rc", "rb", "plat",
+             "ai", "chat", "stats", "trl", "tra", "tsl", "tpath", "seg", "lt", "legs", "cp", "pg", "sp", "fz", "rk", "pst", "bf",
              "eq", "cinfo", "dead", "pl", "plp", "ach", "bq", "smap", "al", "pedia", "lnets", "lnet", "lnet_locs", "bonus", "perms", "spd", "unghost", "pick", "hinfo", "terr", "mtr", "mrp", "lpad", "cov", "bfar", "raise", "pj", "gf", "shot", "en", "acol", "wb", "gfx", "mgui", "bs", "dg", "pol",
              "mnd", "pku", "rpatch", "ext", "pols", "lodm", "lodr", "lod", "ui_sfx", "rblk",
-             "msearch", "pinp", "vsnd", "hsw", "rd"}
+             "msearch", "pinp", "vsnd", "hsw", "rd", "ef"}
 CLIENT = {
     "alt", "altc", "bfar", "bfr", "blueprint", "bonuses", "bp_del", "bp_get", "bp_lib", "bp_page", "bp_rec", "bp_set",
     "bre", "gre", "budget", "build", "bye", "cancel_craft", "chat", "close", "cmd", "copy", "couple", "craft", "decon", "drive",
@@ -49,7 +50,7 @@ PRIORITIES = {"left", "none", "right"}
 PLANNER_ITEMS = {"", "blueprint", "blueprint-book", "deconstruction-planner", "upgrade-planner"}
 RECORD_TYPES = {"blueprint", "blueprint-book", "deconstruction-planner", "upgrade-planner"}
 STATS_KINDS = {"item", "fluid", "kill", "electric", "build", "pollution"}
-ALERT_KINDS = {"destroyed", "attack", "fire", "no_ammo", "no_material", "no_robots", "no_repair", "train_fuel", "train_path",
+ALERT_KINDS = {"destroyed", "attack", "fire", "no_ammo", "no_material", "no_robots", "no_repair", "train_fuel", "train_dest_full", "train_path",
                "platform_path", "platform_storage", "collector", "launch", "pipeline", "unplugged", "no_fuel", "output_full",
                "depleted", "no_storage", "no_roboport_storage", "no_network"}
 QUALITY_COMPARATORS = {"=", "≠", "!=", "<", "≤", "<=", ">", "≥", ">="}
@@ -89,12 +90,13 @@ def doc_problems(path=None):
 # starts with k u32 (and r u32 with flag bit 0), then the kind's scalar fields, then its blocks: width u8 (4 or
 # 8), count u32, `count` signed numbers of `width` bytes.
 WIRE_MAGIC = 0xF3
-WIRE_VERSION = 8  # 1: mv; 2: bs and bfar too; 3: chunk, ents, st and ih too; 4: rb too; 5: bs's crossing hints (sx, a block
+WIRE_VERSION = 10  # 1: mv; 2: bs and bfar too; 3: chunk, ents, st and ih too; 4: rb too; 5: bs's crossing hints (sx, a block
 # after qu's text in a part that has some); 6: bs's lane groups (lg, a block after sx's, which a part with groups always
 # has, maybe empty); 7: bs's sources' schedule (ss, sv, sb: three blocks after lg's, which a part with them always has,
 # maybe empty); 8: bs's lane groups' summaries (gs, a block after sb's, which a part with them always has: sx's to sb's
 # maybe empty), and whole group reads (gr, a block after gs's, which a part with them always has: sx's to gs's maybe
-# empty) (a datagram's second byte: the version its client was answered)
+# empty); 9: bs's item spoil ticks (sp, a block after gr's, maybe empty); 10: bs's piece fingerprints (pf, a block after
+# sp's, [unit, line, tick, total, mid_pos, hash] joined to stride-5 [key, tick, total, mid_pos, hash]) (a datagram's second byte: the version answered)
 SX_STRIDE = 7  # a bs crossing hint: unit, side, tick, out0, out1, in0, in1
 # The sources' schedule (belt_sim_sched.lua): ss [id, kind, lane key, line pos, item id, stack, rate, prog0, t0, seq,
 # state]; sv [id, seq, tick, hit, lane count, front pos, new uid, its pos, state, prog0, t0, rate]; sb [id, seq].
@@ -106,6 +108,12 @@ GS_STRIDE = 6
 # A whole group read (belt_sim_group_read.lua), a lane a record: [gid, tick, lanes, seq, key, n, (uid, item, pos,
 # stack) x n].
 GR_HEAD = 6
+# A piece fingerprint (belt_sim_watch.lua, wire version 10): [key, tick, total, mid_pos, hash] in JSON
+# (binary splits key into (unit, line), stride 6).
+PF_STRIDE = 5
+# Homogeneous full-belt run state (belt_sim_group_sum.lua, optional wire v10 trailing block when hello gh=1):
+# [gid, tick, state*8+stack, kind, total_n, front_uid, front_pos, back_pos].
+GH_STRIDE = 8
 KIND_JSON, KIND_DG, KIND_MV, KIND_BS, KIND_BFAR = 0, 1, 16, 17, 18
 KIND_CHUNK, KIND_ENTS, KIND_ST, KIND_IH, KIND_RB = 19, 20, 21, 22, 23
 ENT_STRIDE = 5  # an `ents` record's numbers: unit, prototype id, x, y, direction (its extras in the JSON tail)
@@ -188,6 +196,26 @@ def _bs_join(field, flat):
     return out
 
 
+def _bs_split_pf(flat):
+    """A bs pf list in JSON's layout (stride 5) with lane keys split into (unit, line) (stride 6)."""
+    out = []
+    for i in range(0, len(flat) - PF_STRIDE + 1, PF_STRIDE):
+        out += lane_pair(flat[i]) + list(flat[i + 1:i + PF_STRIDE])
+    return out
+
+
+def _bs_join_pf(flat):
+    """A bs pf binary block (stride 6) back to JSON's stride-5 layout."""
+    wide = PF_STRIDE + 1
+    if len(flat) % wide:
+        raise ValueError(f"bs pf: {len(flat)} numbers, not records of {wide}")
+    out = []
+    for i in range(0, len(flat), wide):
+        out.append(lane_key(flat[i], flat[i + 1]))
+        out.extend(flat[i + 2:i + wide])
+    return out
+
+
 def _bs_body(msg, width=None, version=WIRE_VERSION):
     import struct
     blocks = [_bs_split(f, msg.get(f) or []) for f in BS_FIELDS]
@@ -198,8 +226,11 @@ def _bs_body(msg, width=None, version=WIRE_VERSION):
     sched = [list(msg.get(f) or []) if version >= 7 else [] for f in SCHED_FIELDS]
     gs = list(msg.get("gs") or []) if version >= 8 else []
     gr = list(msg.get("gr") or []) if version >= 8 else []
+    sp = list(msg.get("sp") or []) if version >= 9 else []
+    pf = _bs_split_pf(msg.get("pf") or []) if version >= 10 else []
+    gh = [int(v) for v in (msg.get("gh") or [])] if version >= 10 else []
     if width is None:
-        width = 4 if all(-2 ** 31 <= v < 2 ** 31 for b in blocks + [uids, sx, lg, gs, gr] + sched for v in b) else 8
+        width = 4 if all(-2 ** 31 <= v < 2 ** 31 for b in blocks + [uids, sx, lg, gs, gr, sp, pf, gh] + sched for v in b) else 8
     code = "i" if width == 4 else "q"
     body = struct.pack("<IIIIIiiII", msg["k"], msg["part"], msg["parts"], msg.get("p", 0), msg.get("w", 0),
                        msg.get("fx", 0), msg.get("fy", 0), msg.get("fr", 0), msg.get("ld", 0))
@@ -207,7 +238,7 @@ def _bs_body(msg, width=None, version=WIRE_VERSION):
         body += struct.pack(f"<BI{len(b)}{code}", width, len(b), *b)
     text = ",".join(names).encode()
     body += struct.pack("<I", len(text)) + text
-    any_sched = any(sched) or bool(gs) or bool(gr)
+    any_sched = any(sched) or bool(gs) or bool(gr) or bool(sp) or bool(pf) or bool(gh)
     if sx or lg or any_sched:
         body += struct.pack(f"<BI{len(sx)}{code}", width, len(sx), *sx)
     if lg or any_sched:
@@ -215,10 +246,16 @@ def _bs_body(msg, width=None, version=WIRE_VERSION):
     if any_sched:
         for b in sched:
             body += struct.pack(f"<BI{len(b)}{code}", width, len(b), *b)
-    if gs or gr:
+    if gs or gr or sp or pf or gh:
         body += struct.pack(f"<BI{len(gs)}{code}", width, len(gs), *gs)
-    if gr:
+    if gr or sp or pf or gh:
         body += struct.pack(f"<BI{len(gr)}{code}", width, len(gr), *gr)
+    if sp or pf or gh:
+        body += struct.pack(f"<BI{len(sp)}{code}", width, len(sp), *sp)
+    if pf or gh:
+        body += struct.pack(f"<BI{len(pf)}{code}", width, len(pf), *pf)
+    if gh:
+        body += struct.pack(f"<BI{len(gh)}{code}", width, len(gh), *gh)
     return body
 
 
@@ -466,6 +503,24 @@ def _decode_bs(data, at, end, flags, version=WIRE_VERSION):
                         raise ValueError("bs gr: not records [gid, tick, lanes, seq, key, n, items x 4n]")
                     if flat:
                         msg["gr"] = flat
+                if q != end and version >= 9:
+                    flat, q = _read_block(data, q, end)
+                    if len(flat) % 2:
+                        raise ValueError("bs sp: not pairs [uid, spoil_tick]")
+                    if flat:
+                        msg["sp"] = flat
+                if q != end and version >= 10:
+                    flat, q = _read_block(data, q, end)
+                    if len(flat) % (PF_STRIDE + 1):
+                        raise ValueError("bs pf: not records of 6 [unit, line, tick, total, mid_pos, hash]")
+                    if flat:
+                        msg["pf"] = _bs_join_pf(flat)
+                    if q != end:
+                        flat, q = _read_block(data, q, end)
+                        if len(flat) % GH_STRIDE:
+                            raise ValueError("bs gh: not records of 8 [gid, tick, state_stack, kind, total_n, front_uid, front_pos, back_pos]")
+                        if flat:
+                            msg["gh"] = flat
                 if q != end:
                     raise ValueError("bs: the schedule's (and summaries') blocks don't end the frame")
     names = data[p:text_end].decode("utf-8").split(",") if n else []
@@ -657,7 +712,7 @@ def bs_problems(msg):
         return out
     if not (1 <= msg["part"] <= msg["parts"]) or msg["p"] < 1 or msg["w"] < 0 or msg["fr"] < 0:
         out.append(f"bs: part 1..parts, p >= 1, w >= 0, fr >= 0: {msg['part']} {msg['parts']} {msg['p']} {msg['w']} {msg['fr']}")
-    for k in ("lm", "sl", "qu", "pc", "pu", "ew", "dl", "of", "sx", "lg", "ss", "sv", "sb", "gs", "gr"):
+    for k in ("lm", "sl", "qu", "pc", "pu", "ew", "dl", "of", "sx", "lg", "ss", "sv", "sb", "gs", "gr", "sp", "pf", "gh"):
         if k in msg and not _list(msg[k]):
             out.append(f"bs: {k} must be a list")
     if out:
@@ -670,8 +725,11 @@ def bs_problems(msg):
             key, kind, length, step = lm[i:i + 4]
             nxt = lm[i + 11]
             # (next: 0 by geometry, > 0 that lane, -1 leads out of what is sent, < -1 leads out into -next.)
-            if key <= 0 or not 1 <= kind <= 8 or length <= 0 or step < 0 or lm[i + 10] < 0 or nxt == key or nxt == -key:
-                out.append(f"bs: lm lane {lm[i:i + 12]!r}: key > 0, kind 1-8, length > 0, step >= 0, extra >= 0, next not itself")
+            # Complex splitter quality/comparator filter sentinel emits negative extra in -9..-1 for kinds 5, 6.
+            extra = lm[i + 10]
+            bad_extra = extra < 0 and not (kind in (5, 6) and -9 <= extra <= -1)
+            if key <= 0 or not 1 <= kind <= 8 or length <= 0 or step < 0 or bad_extra or nxt == key or nxt == -key:
+                out.append(f"bs: lm lane {lm[i:i + 12]!r}: key > 0, kind 1-8, length > 0, step >= 0, valid extra, next not itself")
                 break
     sl = _items(msg.get("sl", []))
     if not all(_int(v) for v in sl):
@@ -748,6 +806,32 @@ def bs_problems(msg):
         why = gr_problem(_items(msg["gr"]))
         if why:
             out.append(f"bs: gr (belt_sim_group_read.lua): {why}"[:200])
+    if "sp" in msg:
+        sp = _items(msg["sp"])
+        if len(sp) % 2 or not all(_int(v) for v in sp) or not all(u > 0 and t > 0 for u, t in zip(sp[0::2], sp[1::2])):
+            out.append(f"bs: sp must be [unique id (>0), spoil_tick (>0), ...]: {sp!r}"[:200])
+    if "pf" in msg:
+        pf = _items(msg["pf"])
+        if len(pf) % PF_STRIDE or not all(_int(v) for v in pf):
+            out.append("bs: pf must be flat groups of 5 integers")
+        else:
+            for i in range(0, len(pf), PF_STRIDE):
+                key, tick, total, mid_pos, h = pf[i:i + PF_STRIDE]
+                if key <= 0 or tick < 0 or total < -1 or mid_pos < -1 or not 0 <= h < 2 ** 31:
+                    out.append(f"bs: pf {pf[i:i + PF_STRIDE]!r}: key > 0, tick >= 0, total >= -1, mid_pos >= -1, 0 <= hash < 2^31")
+                    break
+    if "gh" in msg:
+        gh = _items(msg["gh"])
+        if len(gh) % GH_STRIDE or not all(_int(v) for v in gh):
+            out.append("bs: gh must be flat groups of 8 integers")
+        else:
+            for i in range(0, len(gh), GH_STRIDE):
+                gid, tick, ss_val, kind, total_n, front_uid, front_pos, back_pos = gh[i:i + GH_STRIDE]
+                state, stack = ss_val // 8, ss_val % 8
+                if not (gid > 0 and tick >= 0 and 0 <= state <= 2 and 0 <= stack <= 4
+                        and kind >= 0 and total_n >= 0 and front_uid >= 0 and front_pos >= -1 and back_pos >= -1):
+                    out.append(f"bs: gh {gh[i:i + GH_STRIDE]!r}: bad homogeneous run record")
+                    break
     return out
 
 
@@ -1007,6 +1091,9 @@ def eprops_overlay_problems(x):
         elif k == "fg":
             # fast_replaceable_group (build cursor: what a held entity replaces).
             ok = isinstance(v, str) and v != ""
+        elif k == "pb":
+            # Q18: items_to_place_this[1].name when different from proto.name (e.g. curved/elevated rails -> "rail").
+            ok = isinstance(v, str) and v != ""
         elif k == "cb":
             # collision_box [x1, y1, x2, y2] from its centre facing north, when not its selection box.
             ok = isinstance(v, list) and len(v) == 4 and all(_num(n) for n in v) and v[2] > v[0] and v[3] > v[1]
@@ -1102,6 +1189,20 @@ def pedia_problems(msg):
     for k in ("prod_detail", "mine_detail"):
         if k in d and not (_list(d[k]) and all(isinstance(a, list) and len(a) == 3 and all(_num(v) for v in a) for a in _items(d[k]))):
             out.append(f"pedia: {k} must be [[probability, lowest, highest], ...]: {d[k]!r}")
+    tur = d.get("tur")
+    if tur is not None:
+        if not isinstance(tur, dict):
+            out.append(f"pedia: tur must be an object: {tur!r}")
+        else:
+            for k in ("rate", "minr", "mrange", "dmod"):
+                if k in tur and not _num(tur[k]):
+                    out.append(f"pedia: tur.{k} must be a number: {tur[k]!r}")
+            if "cats" in tur and not _strs(tur["cats"]):
+                out.append(f"pedia: tur.cats must be a list of names: {tur['cats']!r}")
+            for k in ("dmg", "fluids"):
+                if k in tur and not (_list(tur[k]) and all(isinstance(a, list) and len(a) == 2 and isinstance(a[0], str)
+                                                             and _num(a[1]) for a in _items(tur[k]))):
+                    out.append(f"pedia: tur.{k} must be [[name, number], ...]: {tur[k]!r}")
     if "hres" in d and d["hres"] != 1:
         out.append(f"pedia: hres is 1 or left out: {d['hres']!r}")
     for k in ("stack", "fuel", "hp", "energy", "power", "craft", "time", "modules", "level"):
@@ -1949,6 +2050,10 @@ def client_problems(msg):
         l = msg.get("l")
         if not (isinstance(l, list) and len(l) <= 512 and all(_int(v) and v > 0 for v in l)):
             out.append(f"bre: l must be up to 512 positive integer lane keys: {l!r}")
+        if "lv" in msg:
+            lv = msg["lv"]
+            if not (_list(lv) and len(_items(lv)) == len(_items(l)) and all(_int(v) and 1 <= v <= 5 for v in _items(lv))):
+                out.append(f"bre: lv must match l length with integers 1..5: {lv!r}")
     elif t == "gre":
         l = msg.get("l")
         if not (isinstance(l, list) and 1 <= len(l) <= 32 and all(_int(v) and v > 8 for v in l)):
@@ -1958,6 +2063,10 @@ def client_problems(msg):
     elif t == "focus":
         if "ir" in msg and not (_int(msg["ir"]) and 0 <= msg["ir"] <= 128):
             out.append(f"focus: ir is the live inserter radius, a whole number of tiles 0..128: {msg['ir']!r}")
+        if "pa" in msg:
+            pa = msg["pa"]
+            if not (isinstance(pa, list) and len(pa) == 3 and _int(pa[0]) and _int(pa[1]) and _int(pa[2]) and 8 <= pa[2] <= 64):
+                out.append(f"focus: pa is [x, y, r], the second view's middle (fixed) and half side (tiles 8..64): {pa!r}")
     elif t in ("train_temp", "train_add_stop"):
         # A click from the map or the train's camera: a position (train_temp's rail, train_add_stop's
         # x, y) and r, all fixed; train_add_stop by name (station) instead, with the new record's waits.
@@ -2068,12 +2177,16 @@ def problems(msg):
         need("l", check=_list)
         width = DICTIONARY_WIDTH[t]
         for rec in _items(msg.get("l")):
-            # An item record may add the name of the entity it builds when that differs.
-            widths = (2, 3) if t == "iprotos" else (width,)
+            # An item record may add the entity it builds and, for spoiling items, [res_id, trigger(, next_ticks)].
+            widths = (2, 3, 5, 6) if t == "iprotos" else (width,)
             if not isinstance(rec, list) or len(rec) not in widths:
                 out.append(f"{t}: record must have {width} values: {rec!r}")
-            elif t == "iprotos" and len(rec) == 3 and not isinstance(rec[2], str):
+            elif t == "iprotos" and len(rec) >= 3 and not isinstance(rec[2], str):
                 out.append(f"iprotos: the third value is the entity it builds: {rec!r}")
+            elif t == "iprotos" and len(rec) >= 5 and not (_int(rec[3]) and rec[3] >= 0 and rec[4] in (0, 1)):
+                out.append(f"iprotos: spoil fields 4..5 must be result_id >= 0 and trigger 0/1: {rec!r}")
+            elif t == "iprotos" and len(rec) == 6 and not (_int(rec[5]) and rec[5] > 0):
+                out.append(f"iprotos: sixth value (next spoil ticks) must be positive integer: {rec!r}")
             elif not (_int(rec[0]) and isinstance(rec[1], str)):
                 out.append(f"{t}: record must start with id and name: {rec!r}")
             elif t == "protos" and not (isinstance(rec[2], str) and all(_num(v) for v in rec[3:7]) and all(_int(v) for v in rec[7:12])):
@@ -2218,6 +2331,29 @@ def problems(msg):
                 if not (1 <= r[0] <= 5) or r[1] <= 0 or r[2] < 0 or r[4] < 0 or r[6] < 0 or r[8] < 0 or r[9] < -1:
                     out.append(f"hsw: bad record: {r!r}")
                     break
+        if "bs" in msg:
+            bs = msg.get("bs")
+            if not _list(bs) or len(_items(bs)) % 2 or not all(_int(v) for v in _items(bs)):
+                out.append(f"hsw: bs must be flat pairs of integers: {bs!r}")
+            else:
+                b_items = _items(bs)
+                for i in range(0, len(b_items), 2):
+                    if b_items[i] <= 0 or not (1 <= b_items[i + 1] <= 16):
+                        out.append(f"hsw: bad bs pair: {b_items[i:i + 2]!r}")
+                        break
+    elif t == "ef":
+        # (edge_flow, belt_sim_edge.lua) Runs of the lanes leading out of the square: flat groups of EF_WIDTH integers
+        # [lane key, start tick, distance (1/256 tile; -1 open, -2 handed back), ticks]; delta-coded for a `z` client.
+        need("k", "part", "parts")
+        l = msg.get("l")
+        if not _list(l) or len(_items(l)) % EF_WIDTH or not all(_int(v) for v in _items(l)):
+            out.append(f"ef: l must be flat groups of {EF_WIDTH} integers")
+        elif msg.get("z", 0) != 1:
+            for i in range(0, len(_items(l)), EF_WIDTH):
+                r = _items(l)[i:i + EF_WIDTH]
+                if r[0] <= 0 or r[1] < 0 or r[2] < -2 or r[3] < 0 or (r[2] != -2 and r[3] < 1):
+                    out.append(f"ef: bad record: {r!r}")
+                    break
     elif t in ("bi", "ih", "ie", "gi", "fl", "pw", "ht"):
         need("part", "parts")
         l = msg.get("l")
@@ -2232,6 +2368,9 @@ def problems(msg):
             out.append(f"ie: n (the ticks the events cover) must be a positive integer: {msg.get('n')!r}")
         elif t == "ie" and msg.get("z", 0) != 1 and any(not (1 <= v <= 6) for v in _items(l)[::9]):
             out.append(f"ie: each record's kind must be 1-6: {_items(l)[:9]!r}")
+        elif t == "ie" and "sp" in msg and (
+                not _list(msg["sp"]) or len(_items(msg["sp"])) % 2 or not all(_int(v) and v > 0 for v in _items(msg["sp"]))):
+            out.append(f"ie: sp must be [unique id (>0), spoil_tick (>0), ...]: {msg['sp']!r}")
         elif t == "bi" and any(k in msg for k in ("fx", "fy", "fr")) and not (
                 all(_int(msg.get(k)) for k in ("fx", "fy", "fr")) and msg["fr"] >= 0):
             out.append(f"bi: fx, fy (1/256 tile) and fr (tiles, >= 0) come together, as integers: {msg.get('fx')!r} {msg.get('fy')!r} {msg.get('fr')!r}")
@@ -2249,6 +2388,55 @@ def problems(msg):
             out.append(f"bi: st must be [unique id, stack size (2-4), ...] as integers: {msg['st']!r}")
         elif t == "pw" and not all(v in (0, 1, 2) for v in _items(l)[1::2]):
             out.append(f"pw: states must be 0 (no power), 1 (low power) or 2 (not connected): {l!r}")
+    elif t == "btrace":
+        if not all(_int(msg.get(k)) for k in ("part", "parts", "lost", "missing")) or not (
+                1 <= msg["part"] <= msg["parts"] <= 40 and min(msg["lost"], msg["missing"]) >= 0):
+            out.append("btrace: invalid part or omission counters")
+        totals = msg.get("totals", {})
+        if totals != [] and (not isinstance(totals, dict) or any(
+                not isinstance(key, str) or not _int(n) or n < 0 for key, n in totals.items())):
+            out.append("btrace: invalid per-trigger totals")
+        rows = msg.get("rows")
+        if not _num(msg.get("sp")) or not _list(rows) or len(_items(rows)) > 40:
+            out.append("btrace: missing game speed or invalid row count")
+        elif any(not isinstance(row, list) or len(row) != 10 or not isinstance(row[1], str)
+                 or not all(_int(v) for v in row[:1] + row[2:]) for row in _items(rows)):
+            out.append("btrace: expected lane, trigger, count, kind and six coordinates")
+        if "fr_meta" in msg:
+            fm = msg["fr_meta"]
+            if fm != []:
+                if not isinstance(fm, dict):
+                    out.append("btrace: fr_meta must be a dict or empty list")
+                else:
+                    bc = fm.get("by_cause")
+                    if bc is not None and bc != []:
+                        if not isinstance(bc, dict) or any(
+                                not isinstance(ck, str) or not isinstance(cv, list) or len(cv) != 8
+                                or not all(_num(x) for x in cv) for ck, cv in bc.items()):
+                            out.append("btrace: invalid fr_meta.by_cause")
+                    for fk in ("dc_total", "dc_reused", "dup_suppressed", "reads_avoided"):
+                        if fk in fm and not (_int(fm[fk]) and fm[fk] >= 0):
+                            out.append(f"btrace: invalid fr_meta.{fk}")
+                    ch = fm.get("chains")
+                    if ch is not None and ch != []:
+                        if not isinstance(ch, dict) or any(
+                                not isinstance(ck, str) or not isinstance(cv, str) for ck, cv in ch.items()):
+                            out.append("btrace: invalid fr_meta.chains")
+        if "sp_bridge" in msg:
+            sb = msg["sp_bridge"]
+            if sb != []:
+                if not isinstance(sb, dict):
+                    out.append("btrace: sp_bridge must be a dict or empty list")
+                else:
+                    if "checks_avoided" in sb and not (_int(sb["checks_avoided"]) and sb["checks_avoided"] >= 0):
+                        out.append("btrace: invalid sp_bridge.checks_avoided")
+                    bu = sb.get("by_unit")
+                    if bu is not None and bu != []:
+                        if not isinstance(bu, dict) or any(
+                                not isinstance(uk, str) or not isinstance(uv, list) or len(uv) != 2
+                                or not (_int(uv[0]) and uv[0] >= 0) or not isinstance(uv[1], str)
+                                for uk, uv in bu.items()):
+                            out.append("btrace: invalid sp_bridge.by_unit")
     elif t == "bs":
         out += bs_problems(msg)
     elif t == "en":
@@ -2290,6 +2478,8 @@ def problems(msg):
             out.append(f"me: sh must be 0 or 1: {msg['sh']!r}")
         if "a" in msg and not (_int(msg["a"]) and 0 <= msg["a"] < 1000):
             out.append(f"me: a must be thousandths of a turn: {msg['a']!r}")
+        if "vo" in msg and not (_int(msg["vo"]) and 0 <= msg["vo"] < 1000):
+            out.append(f"me: vo must be thousandths of a turn: {msg['vo']!r}")
         if ("sd" in msg) != ("msd" in msg):
             out.append(f"me: sd (shield) and msd (most shield) come together: {msg!r}")
         elif "sd" in msg:
@@ -2320,6 +2510,8 @@ def problems(msg):
              "trash", "hp", "hpb", "robots", "slots")
         if "mwf" in msg and msg["mwf"] not in (0, 1):
             out.append(f"cinfo: mwf must be 0 or 1: {msg['mwf']!r}")
+        if "cde" in msg and msg["cde"] not in (0, 1):
+            out.append(f"cinfo: cde must be 0 or 1: {msg['cde']!r}")
     elif t == "dead":
         need("left")
         if ("x" in msg) != ("y" in msg):
@@ -2497,6 +2689,19 @@ def problems(msg):
                         out.append(f"chart: ov chain signal state must be 0-3: {r!r}")
                     if r[0] == "s" and len(r) == 5 and r[4] not in (0, 1, 2):
                         out.append(f"chart: ov stop state must be 0 (normal), 1 (disabled) or 2 (full): {r!r}")
+        rc = msg.get("rc")
+        if rc is not None:
+            if not isinstance(rc, list):
+                out.append(f"chart: rc must be a list: {rc!r}")
+            else:
+                for r in rc:
+                    if not (isinstance(r, list) and len(r) in (8, 9) and isinstance(r[0], str) and r[0]
+                            and _int(r[1]) and _int(r[2]) and _int(r[3]) and r[3] >= 0
+                            and _int(r[4]) and r[4] >= 1 and _int(r[5]) and r[5] >= 1
+                            and _int(r[6]) and _int(r[7])
+                            and (len(r) == 8 or (_int(r[8]) and r[8] >= 0))):
+                        out.append(f"chart: rc entries must be [name, cx8, cy8, a, c, r, fx, fy, y?]: {r!r}")
+                        break
     elif t == "planet":
         need("name", check=lambda v: isinstance(v, str))
         props = msg.get("props")
@@ -2641,10 +2846,12 @@ def problems(msg):
     elif t == "tr":
         need("l", check=_list)
         for rec in _items(msg.get("l")):
-            if not (isinstance(rec, list) and len(rec) == 7 and _int(rec[0]) and isinstance(rec[1], str) and rec[2] in (0, 1)
+            if not (isinstance(rec, list) and len(rec) in (7, 8) and _int(rec[0]) and isinstance(rec[1], str) and rec[2] in (0, 1)
                     and _int(rec[3]) and _int(rec[4]) and isinstance(rec[5], str) and _list(rec[6])
-                    and all(_int(u) for u in _items(rec[6]))):
-                out.append(f"tr: entry must be [id, state, manual 0/1, speed, station unit, destination, [units]]: {rec!r}")
+                    and all(_int(u) for u in _items(rec[6]))
+                    and (len(rec) == 7 or (_list(rec[7]) and len(_items(rec[7])) == len(_items(rec[6]))
+                                           and all(_int(c) and -1 <= c <= 0xFFFFFF for c in _items(rec[7]))))):
+                out.append(f"tr: entry must be [id, state, manual 0/1, speed, station unit, destination, [units], [cols]?]: {rec!r}")
     elif t == "spd":
         need("l", check=_list)
         for rec in _items(msg.get("l")):
@@ -2709,6 +2916,10 @@ def problems(msg):
         need("q")
         if "u" in msg:
             need("u", "p", "x", "y")
+        if "cars" in msg:
+            cars = msg["cars"]
+            if not (isinstance(cars, list) and len(cars) % 5 == 0 and len(cars) <= 5 * 32 and all(_int(v) for v in cars)):
+                out.append("pick cars: want 5 ints a carriage (x, y, orientation, length, width), at most 32 carriages")
     elif t == "rpatch":
         need("q")
         if "n" in msg:
@@ -2747,6 +2958,13 @@ def problems(msg):
             out.append(f"hinfo: pl is [extent, limit] in tiles (L11): {msg!r}")
         if "ox" in msg and msg["ox"] != 1:
             out.append(f"hinfo: ox is 1 for an overextended pipeline: {msg!r}")
+        if "fseg" in msg:
+            fseg = msg["fseg"]
+            if not (_list(fseg) and len(fseg) == 4 and isinstance(fseg[0], str)
+                    and _int(fseg[1]) and fseg[1] >= 0
+                    and _int(fseg[2]) and fseg[2] >= 0
+                    and _int(fseg[3])):
+                out.append(f"hinfo: fseg is [fluid_or_empty, amount, capacity, temperature]: {msg!r}")
         if "ra" in msg and not (_int(msg["ra"]) and msg["ra"] >= 0):
             out.append(f"hinfo: ra is a resource's amount: {msg!r}")
         if "eff" in msg and not (isinstance(msg["eff"], dict) and all(k in ("sp", "pr", "co", "po", "q") and _int(v) for k, v in msg["eff"].items())):
@@ -2774,6 +2992,36 @@ def problems(msg):
                 out.append(f"hinfo: {k} must be thousandths: {msg!r}")
         if "ps" in msg and not (_int(msg["ps"]) and msg["ps"] >= 0 and "pr" in msg):
             out.append(f"hinfo: ps (thousandths of a craft a second, with pr) must be whole and not negative: {msg!r}")
+        for k in ("reason", "last"):
+            if k in msg and not (isinstance(msg[k], str) and msg[k]):
+                out.append(f"hinfo: {k} must be a nonempty string: {msg!r}")
+        if "rawq" in msg and not (_int(msg["rawq"]) and msg["rawq"] < 0):
+            out.append(f"hinfo: rawq must be a negative integer: {msg!r}")
+        if "pollution" in msg and not _int(msg["pollution"]):
+            out.append(f"hinfo: pollution must be thousandths per minute: {msg!r}")
+        for k in ("finished", "hp", "kills"):
+            if k in msg and not (_int(msg[k]) and msg[k] >= 0):
+                out.append(f"hinfo: {k} must be a nonnegative integer: {msg!r}")
+        for k in ("cs", "ms", "maxhp"):
+            if k in msg and not (_int(msg[k]) and msg[k] > 0):
+                out.append(f"hinfo: {k} must be a positive integer: {msg!r}")
+        if "pw" in msg:
+            pw = msg["pw"]
+            if not (isinstance(pw, dict) and pw and set(pw) <= {"out", "max", "e", "b", "in", "sol"}
+                    and all(_num(v) and v >= 0 for v in pw.values())):
+                out.append(f"hinfo: pw is {{out?, max?, e?, b?, in?, sol?}} of nonnegative numbers: {msg!r}")
+        if "temp" in msg:
+            temp = msg["temp"]
+            if not (_list(temp) and len(temp) in (2, 3) and _int(temp[0]) and _int(temp[1]) and temp[1] >= 0
+                    and (len(temp) == 2 or (_int(temp[2]) and temp[2] >= 0))):
+                out.append(f"hinfo: temp is [current, max, min_work?] integers with max >= 0: {msg!r}")
+        if "held" in msg:
+            held = msg["held"]
+            if not (_list(held) and len(held) in (2, 3) and isinstance(held[0], str) and held[0] != ""
+                    and _int(held[1]) and held[1] > 0 and (len(held) == 2 or isinstance(held[2], str))):
+                out.append(f"hinfo: held is [item, count, quality?]: {msg!r}")
+        if "st" in msg and msg["st"] not in ("working", "full", "power", "idle"):
+            out.append(f"hinfo: st must be working, full, power or idle: {msg!r}")
         if "io" in msg:
             io = msg["io"]
             rows = lambda k: _items(io.get(k, [])) if isinstance(io, dict) else []
@@ -2788,9 +3036,10 @@ def problems(msg):
                 and _num(b.get("amount")) and b["amount"] >= 0
                 and _num(b.get("capacity")) and b["capacity"] >= 0
                 and ("temperature" not in b or _num(b["temperature"]))
+                and ("role" not in b or b["role"] in ("input", "output"))
                 for b in _items(fl)
             )):
-                out.append(f"hinfo: fl is [{{fluid, amount, capacity, temperature?}}, ...]: {msg!r}")
+                out.append(f"hinfo: fl is [{{fluid, amount, capacity, temperature?, role?}}, ...]: {msg!r}")
         if "ln" in msg:
             ln = msg["ln"]
             if not (isinstance(ln, dict) and _int(ln.get("id")) and ln["id"] >= 0
@@ -2809,6 +3058,26 @@ def problems(msg):
                     _list(it) and len(it) in (2, 3) and isinstance(it[0], str) and it[0] != "" and _int(it[1]) and it[1] > 0
                     and (len(it) == 2 or isinstance(it[2], str)) for it in _items(msg[k]))):
                 out.append(f"hinfo: {k} is [[item, count, quality?], ...]: {msg!r}")
+        for k in ("dr", "nb", "pflow", "lc_id"):
+            if k in msg and not (_int(msg[k]) and msg[k] >= 0):
+                out.append(f"hinfo: {k} must be a nonnegative integer: {msg!r}")
+        for k in ("recq", "pf", "hi", "lt", "sig", "lbl"):
+            if k in msg and not (isinstance(msg[k], str) and msg[k]):
+                out.append(f"hinfo: {k} must be a nonempty string: {msg!r}")
+        if "bay" in msg and not isinstance(msg["bay"], str):
+            out.append(f"hinfo: bay must be a string (empty when disconnected): {msg!r}")
+        for k in ("rk", "md", "ag", "ac", "en", "ins", "ts", "plat", "rad", "tur", "mine", "cb", "lp", "sw", "dp", "spk"):
+            if k in msg and not isinstance(msg[k], dict):
+                out.append(f"hinfo: {k} must be an object: {msg!r}")
+        if "slots" in msg and not (_list(msg["slots"]) and len(msg["slots"]) in (2, 3) and all(_int(v) and v >= 0 for v in msg["slots"])):
+            out.append(f"hinfo: slots is [used, usable, total?]: {msg!r}")
+        if "la" in msg and not (_list(msg["la"]) and len(msg["la"]) == 2 and all(_int(v) and v >= 0 for v in msg["la"])):
+            out.append(f"hinfo: la is [range, eff_x1000]: {msg!r}")
+        if "ug" in msg and not (_list(msg["ug"]) and len(msg["ug"]) in (1, 3) and all(_int(v) and v >= 0 for v in msg["ug"])):
+            out.append(f"hinfo: ug is [connected, dist?, max?]: {msg!r}")
+        if "ip" in msg and not (_list(msg["ip"]) and len(msg["ip"]) == 4 and isinstance(msg["ip"][0], str)
+                and _int(msg["ip"][1]) and _int(msg["ip"][2]) and isinstance(msg["ip"][3], str)):
+            out.append(f"hinfo: ip is [fluid, pct, temp, mode]: {msg!r}")
     elif t == "cmdr":
         need("id")
         need("l", check=_list)
@@ -2855,6 +3124,17 @@ def problems(msg):
                 out.append(f"mtr: cov is [cx, cy, d, ...] as integers: {msg.get('cov')!r}")
         if "all" in msg and (msg["all"] != 1 or "cov" not in msg):
             out.append(f"mtr: all is 1, in the part with cov: {msg!r}")
+        if "lp" in msg:
+            ids = _items(msg.get("lp"))
+            if not _list(msg.get("lp")) or not all(_int(v) and v >= 0 for v in ids) or len(ids) * 6 != len(cars):
+                out.append(f"mtr: lp is one entity prototype id per carriage of l: {msg.get('lp')!r}")
+        if "v" in msg:
+            vs = _items(msg.get("v"))
+            if not _list(msg.get("v")) or len(vs) % 6 or not all(_int(v) for v in vs):
+                out.append(f"mtr: v is [x, y, orientation, length, width, prototype id, ...] as integers: {vs[:12]!r}")
+            elif any(not (0 <= vs[i + 2] < 1000 and vs[i + 3] > 0 and vs[i + 4] > 0 and vs[i + 5] >= 0)
+                     for i in range(0, len(vs), 6)):
+                out.append(f"mtr: v orientation 0-999, sizes above 0, prototype id 0 or more: {vs[:12]!r}")
     elif t == "mrp":
         need("si", "q", "part", "last")
         need("l", check=_list)
@@ -2957,10 +3237,10 @@ def problems(msg):
                                   for f in _items(fl))):
             out.append(f"slots: fl must be [[slot, item], ...]: {fl!r}")
         ic = msg.get("ic", [])
-        if not (_list(ic) and all(isinstance(e, list) and len(e) == 2 and _int(e[0]) and e[0] >= 1 and _list(e[1])
+        if not (_list(ic) and all(isinstance(e, list) and (len(e) == 2 or (len(e) == 3 and e[2] == 1)) and _int(e[0]) and e[0] >= 1 and _list(e[1])
                                   and all(isinstance(i, list) and len(i) == 2 and all(isinstance(v, str) for v in i) for i in _items(e[1]))
                                   for e in _items(ic))):
-            out.append(f"slots: ic must be [[slot, [[type, name], ...]], ...]: {ic!r}")
+            out.append(f"slots: ic must be [[slot, [[type, name], ...](, 1)], ...]: {ic!r}")
     elif t == "qb":
         need("p", "sel")
         need("held", check=lambda v: isinstance(v, str))

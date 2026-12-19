@@ -20,6 +20,7 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const WireDecode := preload("res://scripts/net/wire_decode.gd")
 const FlashShader := preload("res://shaders/update_flash.gdshader")
 const Wire := preload("res://scripts/util/wire.gd")
+const RenderStats := preload("res://scripts/debug/render_stats.gd")
 
 const FADE := 1.0
 const LIFT := 0.06
@@ -314,12 +315,6 @@ func _fresh(id: String, spot) -> bool:
 	return true
 
 
-static func _xf(cx: float, cz: float, w: float, d: float, a: float) -> Transform3D:
-	var ca := cos(a)
-	var sa := sin(a)
-	return Transform3D(Basis(Vector3(ca * w, 0.0, sa * w), Vector3.UP, Vector3(-sa * d, 0.0, ca * d)), Vector3(cx, LIFT, cz))
-
-
 func _drain(l: Layer, t: float) -> void:
 	var n := mini(l.queue.size() / 6, WRITES_PER_FRAME)
 	if n == 0:
@@ -329,19 +324,12 @@ func _drain(l: Layer, t: float) -> void:
 			l.next = 0
 			l.mm.visible_instance_count = 0
 		return
-	var q := l.queue
-	for j in n:
-		var o := j * 6
-		var i := l.next
-		l.mm.set_instance_transform(i, _xf(q[o], q[o + 1], q[o + 2], q[o + 3], q[o + 4]))
-		l.mm.set_instance_custom_data(i, Color(t, q[o + 2], q[o + 3], q[o + 5]))
-		for k in 6:
-			l.mirror[i * 7 + k] = q[o + k]
-		l.mirror[i * 7 + 6] = t
-		l.next = (i + 1) % CAP
-		l.used = mini(l.used + 1, CAP)
-	l.queue = q.slice(n * 6)
-	l.mm.visible_instance_count = l.used
+	var res: Dictionary = RenderStats.probes_native().update_drain_layer(
+		l.mm, l.queue, l.mirror, l.used, l.next, t, LIFT, CAP, WRITES_PER_FRAME)
+	l.used = int(res.get("used", l.used))
+	l.next = int(res.get("next", l.next))
+	l.queue = res.get("queue", PackedFloat32Array()) as PackedFloat32Array
+	l.mirror = res.get("mirror", l.mirror) as PackedFloat32Array
 	l.last = t
 
 
@@ -352,38 +340,12 @@ func _set_still(id: String, out: PackedFloat32Array) -> void:
 	if l == null:
 		return
 	var n := out.size() / 11
-	var buf := PackedFloat32Array()
-	buf.resize(n * 20)
-	for i in n:
-		var o := i * 11
-		var b := i * 20
-		var w := out[o + 2]
-		var d := out[o + 3]
-		var ca := cos(out[o + 4])
-		var sa := sin(out[o + 4])
-		buf[b] = ca * w
-		buf[b + 2] = -sa * d
-		buf[b + 3] = out[o]
-		buf[b + 5] = 1.0
-		buf[b + 7] = LIFT
-		buf[b + 8] = sa * w
-		buf[b + 10] = ca * d
-		buf[b + 11] = out[o + 1]
-		for k in 4:
-			buf[b + 12 + k] = out[o + 6 + k]
-		buf[b + 16] = out[o + 10]
-		buf[b + 17] = w
-		buf[b + 18] = d
-		buf[b + 19] = out[o + 5]
+	var buf: PackedFloat32Array = RenderStats.probes_native().update_build_still_buffer(out, LIFT)
 	l.mm.instance_count = n
 	if n > 0:
 		l.mm.buffer = buf
 	l.mirror = out
 	l.last = _now()
-
-
-static func _still(out: PackedFloat32Array, c: Vector2, size: Vector2, angle: float, line: float, col: Color, born: float) -> void:
-	out.append_array(PackedFloat32Array([c.x, c.y, size.x, size.y, angle, line, col.r, col.g, col.b, col.a, born]))
 
 
 ## An entity's selection box from its prototype, turned by its direction (16-way): [centre, size, angle].
@@ -404,10 +366,7 @@ func _footprint(proto_id: int, pos: Vector2, dir: int, dir_known := true) -> Arr
 ## boiler, a pump): a north-facing one stands on a tile's middle across where its width is odd, on a
 ## tile's edge where it is even; turned a quarter it is the other way round. 0 when that can't tell.
 static func guess_dir(tile_size: Vector2i, pos: Vector2) -> int:
-	if (tile_size.x & 1) == (tile_size.y & 1):
-		return 0
-	var centred := absf(fposmod(pos.x, 1.0) - 0.5) < 0.25
-	return 0 if centred == ((tile_size.x & 1) == 1) else 4
+	return RenderStats.probes_native().update_guess_dir(tile_size, pos)
 
 
 func _entity(id: String, proto_id: int, pos: Vector2, dir: int, dir_known := true) -> void:
@@ -463,30 +422,14 @@ func _strip(id: String, a: Vector2, b: Vector2) -> void:
 	_rect(id, (a + b) * 0.5, Vector2(maxf(d.length(), 0.1), LANE_W), atan2(d.y, d.x), 0.0)
 
 
-static func _still_lane(out: PackedFloat32Array, g: Array, col: Color, born: float, width := LANE_W) -> void:
-	var p0 := Vector2(float(g[0]), float(g[1]))
-	var pm := Vector2(float(g[2]), float(g[3]))
-	var p1 := Vector2(float(g[4]), float(g[5]))
-	var parts := [[p0, pm], [pm, p1]] if pm.distance_to((p0 + p1) * 0.5) > 0.05 else [[p0, p1]]
-	for s in parts:
-		var a: Vector2 = s[0]
-		var b: Vector2 = s[1]
-		var d := b - a
-		_still(out, (a + b) * 0.5, Vector2(maxf(d.length(), 0.1), width), atan2(d.y, d.x), 0.0, col, born)
-
-
 ## Where line position `pos` (1/256, 0 the exit end) is on a lane: along its two halves.
 static func lane_point(g: Array, pos: int) -> Vector2:
-	var p0 := Vector2(float(g[0]), float(g[1]))
-	var pm := Vector2(float(g[2]), float(g[3]))
-	var p1 := Vector2(float(g[4]), float(g[5]))
-	var f := clampf(float(pos) / maxf(float(g[6]), 1.0), 0.0, 1.0)
-	return p0.lerp(pm, f * 2.0) if f < 0.5 else pm.lerp(p1, f * 2.0 - 1.0)
+	return RenderStats.probes_native().update_lane_point(g, pos)
 
 
 ## A lane's place from its meta (belt_items.gd State.lanes: kind, length, step, x0, y0, xm, ym, x1, y1).
 static func geo_of_meta(m: PackedInt32Array) -> Array:
-	return [m[3] / 256.0, m[4] / 256.0, m[5] / 256.0, m[6] / 256.0, m[7] / 256.0, m[8] / 256.0, float(m[1])]
+	return RenderStats.probes_native().update_geo_of_meta(m)
 
 
 ## Lane flashes waiting for their lane: from `lanes` (belt_items.gd's, read in its debug tap) when it has
@@ -832,7 +775,7 @@ func sample_lanes(st) -> void:
 		n[mode] += 1
 		var col: Color = LANE_COLORS[mode]
 		col.a = 0.55
-		_still_lane(out, g, col, -1.0)
+		out = RenderStats.probes_native().update_append_still_lane(out, g, col, -1.0, LANE_W)
 	var cov := Vector3(0.0, 0.0, -1.0)
 	var far := {}
 	if belt_lanes != null and is_instance_valid(belt_lanes):
@@ -849,7 +792,7 @@ func sample_lanes(st) -> void:
 		var f := _footprint(r.proto_id, pos, r.dir)
 		var col: Color = LANE_COLORS[mode]
 		col.a = 0.4
-		_still(out, f[0], (f[1] as Vector2) * 0.8, f[2], 0.0, col, -1.0)
+		out = RenderStats.probes_native().update_append_still(out, f[0], (f[1] as Vector2) * 0.8, f[2], 0.0, col, -1.0)
 	stats["lanes"] = n
 	_set_still("lanes", out)
 
@@ -925,13 +868,13 @@ func sample_frozen(st) -> void:
 			held += 1
 		var g := geo_of_meta(lanes[key])
 		var col: Color = FROZEN_COLORS["stands"]
-		_still_lane(out, g, col if long else Color(col, 0.55), -2.0 if long else -1.0, LANE_W * 2.0)
+		out = RenderStats.probes_native().update_append_still_lane(out, g, col if long else Color(col, 0.55), -2.0 if long else -1.0, LANE_W * 2.0)
 	for key in _held.keys():
 		if not still.has(key):
 			_held.erase(key)
 	var slides: PackedInt64Array = res[1]
 	for key in slides:
-		_still_lane(out, geo_of_meta(lanes[key]), FROZEN_COLORS["slides"], -1.0, LANE_W * 2.0)
+		out = RenderStats.probes_native().update_append_still_lane(out, geo_of_meta(lanes[key]), FROZEN_COLORS["slides"], -1.0, LANE_W * 2.0)
 	stats["frozen"] = [stands.size(), held, slides.size()]
 	_set_still("frozen", out)
 
@@ -940,20 +883,7 @@ func sample_frozen(st) -> void:
 ## not drawn), `fronts` belt_sim.gd lane_fronts' three numbers a lane (front position, -1 none; speed; items).
 ## [standing while the simulation moves them, sliding while they stand], each PackedInt64Array of keys.
 static func lattice_against_sim(keys: PackedInt64Array, lattice_v: PackedInt32Array, fronts: PackedInt32Array) -> Array:
-	var stands := PackedInt64Array()
-	var slides := PackedInt64Array()
-	for q in keys.size():
-		if q >= lattice_v.size() or fronts.size() < q * 3 + 3:
-			break
-		var lv := lattice_v[q]
-		if lv < 0 or fronts[q * 3] < 0:
-			continue
-		var sv := fronts[q * 3 + 1]
-		if lv == 0 and sv > 0:
-			stands.append(keys[q])
-		elif lv > 0 and sv == 0:
-			slides.append(keys[q])
-	return [stands, slides]
+	return RenderStats.probes_native().update_lattice_against_sim(keys, lattice_v, fronts)
 
 
 ## The subscription (world.gd subscription()): its square, the chunks still to come in the order asked for,
@@ -975,7 +905,8 @@ func _subscription() -> void:
 	var out := PackedFloat32Array()
 	var mid := Vector2(centre) * 32.0 + Vector2(16.0, 16.0)
 	var side := (radius * 2 + 1) * 32.0
-	_still(out, mid, Vector2(side, side), 0.0, 0.8, col, -1.0)
+	var nat := RenderStats.probes_native()
+	out = nat.update_append_still(out, mid, Vector2(side, side), 0.0, 0.8, col, -1.0)
 	var to_come := 0
 	var shown := 0
 	for c: Vector2i in list:
@@ -987,13 +918,13 @@ func _subscription() -> void:
 			continue
 		var a := lerpf(0.45, 0.06, float(shown) / SUB_SHOWN)
 		var at := Vector2(c) * 32.0 + Vector2(16.0, 16.0)
-		_still(out, at, Vector2(30.0, 30.0), 0.0, 0.0, Color(col, a), -1.0)
+		out = nat.update_append_still(out, at, Vector2(30.0, 30.0), 0.0, 0.0, Color(col, a), -1.0)
 		if coming.has(c):
-			_still(out, at, Vector2(30.0, 30.0), 0.0, 0.5, Color(col, 0.9), -1.0)
+			out = nat.update_append_still(out, at, Vector2(30.0, 30.0), 0.0, 0.5, Color(col, 0.9), -1.0)
 		shown += 1
 	if f != Vector2i.ZERO:
 		var d := Vector2(f).normalized() * radius * 32.0
-		_still(out, mid + d * 0.5, Vector2(maxf(d.length(), 1.0), 1.5), atan2(d.y, d.x), 0.0, Color(col, 0.8), -1.0)
+		out = nat.update_append_still(out, mid + d * 0.5, Vector2(maxf(d.length(), 1.0), 1.5), atan2(d.y, d.x), 0.0, Color(col, 0.8), -1.0)
 	stats["sub"] = [list.size(), coming.size(), to_come]
 	_set_still("sub", out)
 
@@ -1109,19 +1040,7 @@ func _update_legend() -> void:
 
 ## A legend row's text: a kind's name and its updates a second, or a state's counts.
 func legend_line(id: String, part := "") -> String:
-	match id:
-		"lanes":
-			var n: Dictionary = stats.get("lanes", {})
-			return "%s: %d" % [LANE_NAMES[part], int(n.get(part, 0))]
-		"frozen":
-			var f: Array = stats.get("frozen", [0, 0, 0])
-			if part == "stands":
-				return "Lattice standing, simulation moving: %d (%d for over %.1f s)" % [f[0], f[1], HELD_SEC]
-			return "Lattice sliding, simulation standing: %d" % f[2]
-		"sub":
-			var s: Array = stats.get("sub", [0, 0, 0])
-			return "Subscription: %d chunks asked, %d on their way, %d still to come" % [s[0], s[1], s[2]]
-	return "%s  %d/s" % [name_of(id), rate_of(id)]
+	return RenderStats.probes_native().update_legend_line(id, part, stats, _counts, LANE_NAMES, HELD_SEC, name_of(id), rate_of(id))
 
 
 ## The legend as text (tests).

@@ -50,7 +50,8 @@ MINIMISE = ("Add-Type -Name W -Namespace Z -MemberDefinition '[DllImport(\"user3
 
 def client_cmd(args, log, profile, settings=None):
     """The hybrid runs' client: this checkout, its profile's arguments (test_profile.for_tool), a fresh settings file."""
-    godot = os.environ.get("GODOT", "godot")
+    import check  # noqa: E402  (Godot 4.8: $GODOT, else our 4.8 build)
+    godot = check.godot_path() or "godot"
     own = ([f"--settings-file={pathlib.Path(settings).as_posix()}"] if settings else []) + list(profile["args"])
     # --log-file: the run folder's own log, not the player's user://logs/
     return [godot, "--audio-driver", "Dummy", "--path", str(ROOT / "client"), "--log-file", str(log), "--"] + own + args

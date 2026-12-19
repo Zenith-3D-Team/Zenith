@@ -10,6 +10,9 @@ local puppet = require("scripts.puppet")
 local map = require("scripts.map")
 local space = require("scripts.space")
 local perf = require("scripts.perf")
+local history = require("scripts.history")
+local planners = require("scripts.planners")
+local world_chunk = require("scripts.world_chunk")
 
 local M = {}
 
@@ -562,26 +565,122 @@ local function destroy_colliding_ghosts(surface, proto, position, direction, for
   end
 end
 
+local CHEST_TYPES = { container = true, ["logistic-container"] = true }
+local function upgrade_compatible(t1, t2)
+  return t1 == t2 or (CHEST_TYPES[t1] and CHEST_TYPES[t2])
+end
+
+-- Snapshots force-owned entities in `olds` that differ in prototype or quality from `(proto, quality)`
+-- so Q10 can record a fast-replace upgrade/downgrade undo entry if they are replaced.
+local function fast_replace_snaps_from(olds, proto, quality, force)
+  if not perf.on("undo_planners_rich") then
+    return nil
+  end
+  local snaps = {}
+  for _, old in ipairs(olds or {}) do
+    if old.valid and old.force == force and old.type ~= "entity-ghost" then
+      local oq = quality_name(old)
+      if old.name ~= proto.name or oq ~= quality then
+        snaps[#snaps + 1] = {
+          e = old,
+          name = old.name,
+          type = old.type,
+          quality = oq,
+          position = { x = old.position.x, y = old.position.y },
+        }
+      end
+    end
+  end
+  return #snaps > 0 and snaps or nil
+end
+
+local function record_fast_replace(c, surface, snaps, new_e, stroke)
+  if not (snaps and new_e and new_e.valid and perf.on("undo_planners_rich")) then
+    return
+  end
+  local nq = quality_name(new_e)
+  local np = new_e.position
+  local recs = {}
+  for _, s in ipairs(snaps) do
+    if not s.e.valid and upgrade_compatible(s.type, new_e.type)
+        and math.abs(s.position.x - np.x) < 0.1 and math.abs(s.position.y - np.y) < 0.1
+        and (s.name ~= new_e.name or s.quality ~= nq) then
+      recs[#recs + 1] = {
+        e = new_e,
+        from = { name = s.name, quality = s.quality },
+        to = { name = new_e.name, quality = nq },
+        position = { x = np.x, y = np.y },
+        surface = surface.index,
+        nm = new_e.name,
+      }
+    end
+  end
+  if #recs > 0 then
+    history.fast_replace(c, recs, stroke)
+  end
+end
+
 -- A ghost of the entity for robots to build (Shift+click, or a pipette with none in the
--- inventory), like a player's; no reach limit and no item needed. Super-forced (Ctrl+Shift+click)
--- marks what stands in the way for deconstruction and puts the ghost there anyway, as 2.x does.
-local function build_ghost(c, proto, position, direction, mirror, super)
+-- inventory), like a player's; no reach limit and no item needed. Forced (`bm = 1`, Q5) marks
+-- colliding trees, rocks, plants and — when cliff_deconstruction_enabled — cliffs for
+-- deconstruction; super-forced (`bm = 2` / `sf = 1`) marks buildings too.
+local NATURAL_OBSTACLES = { tree = true, ["simple-entity"] = true, plant = true }
+local NON_BLOCKING_TYPES = { resource = true, ["entity-ghost"] = true, ["tile-ghost"] = true, character = true, ["item-entity"] = true, corpse = true }
+local function build_ghost(c, proto, position, direction, mirror, super, ghost_quality, bm)
   local surface = puppet.surface(c)
-  if ghost_at(surface, proto, position) or same_entity(surface, proto, position) then
+  ghost_quality = ghost_quality or "normal"
+  local existing_ghost = ghost_at(surface, proto, position)
+  if existing_ghost and quality_name(existing_ghost) == ghost_quality then
+    return
+  end
+  local existing_same = same_entity(surface, proto, position)
+  if not (bm == 2 or super) and existing_same and quality_name(existing_same) == ghost_quality
+      and (existing_same.direction == direction or not proto.supports_direction) then
     return
   end
   if not map.check_charted(c, position) then
     return
+  end
+  local utype = proto.type == "underground-belt" and underground_type(surface, proto, position, direction) or nil
+  local forced_on = perf.on("forced_ghost")
+  if forced_on then
+    local mode = nil
+    if bm == 2 or super then
+      mode = defines.build_mode.superforced
+    elseif bm == 1 then
+      mode = defines.build_mode.forced
+    end
+    if mode ~= nil then
+      local ghosts, err = planners.place_ghost_mode(c, proto, position, direction, mode, {
+        quality = ghost_quality,
+        mirror = mirror,
+        underground_type = utype,
+      })
+      if ghosts ~= nil then
+        if #ghosts == 0 then
+          puppet.refuse(refusal(surface, proto, position, c.force))
+        end
+        return
+      end
+      if err == "uncharted" then
+        return
+      end
+      -- Prototype couldn't be placed via a blueprint: fall through to the direct fallback below.
+    end
   end
   local spec = { name = "entity-ghost", inner_name = proto.name, position = position, direction = direction,
     force = c.force, raise_built = true }
   if mirror then
     spec.mirror = true
   end
-  if proto.type == "underground-belt" then
-    spec.type = underground_type(surface, proto, position, direction)
+  if utype then
+    spec.type = utype
   end
-  if super and not can_place(surface, proto, position, direction, c.force, defines.build_check_type.manual_ghost) then
+  if ghost_quality ~= "normal" then
+    spec.quality = ghost_quality
+  end
+  if (super or (forced_on and bm == 2))
+      and not can_place(surface, proto, position, direction, c.force, defines.build_check_type.manual_ghost) then
     local w, h = proto.tile_width or 0, proto.tile_height or 0
     if direction == defines.direction.east or direction == defines.direction.west then
       w, h = h, w
@@ -596,6 +695,67 @@ local function build_ghost(c, proto, position, direction, mirror, super)
     if surface.create_entity(spec) then
       return
     end
+  elseif forced_on and bm == 1
+      and not can_place(surface, proto, position, direction, c.force, defines.build_check_type.manual_ghost) then
+    local ok_cde, cde = pcall(function() return c.force.cliff_deconstruction_enabled end)
+    local cliff_ok = ok_cde and cde == true
+    local w, h = proto.tile_width or 0, proto.tile_height or 0
+    if direction == defines.direction.east or direction == defines.direction.west then
+      w, h = h, w
+    end
+    if w > 0 and h > 0 then
+      local area = { { position.x - w / 2 + 0.1, position.y - h / 2 + 0.1 },
+        { position.x + w / 2 - 0.1, position.y + h / 2 - 0.1 } }
+      local to_mark = {}
+      local blocked_by_other = false
+      for _, e in pairs(surface.find_entities_filtered({ area = area })) do
+        if e.valid then
+          if NATURAL_OBSTACLES[e.type] then
+            to_mark[#to_mark + 1] = e
+          elseif e.type == "cliff" then
+            if cliff_ok then
+              to_mark[#to_mark + 1] = e
+            else
+              return puppet.refuse(refusal(surface, proto, position, c.force))
+            end
+          elseif not NON_BLOCKING_TYPES[e.type] then
+            blocked_by_other = true
+            break
+          end
+        end
+      end
+      if not blocked_by_other and #to_mark > 0 then
+        local tile_blocked = false
+        local ok_cm, cm = pcall(function() return proto.collision_mask and proto.collision_mask.layers end)
+        if ok_cm and type(cm) == "table" and cm.water_tile then
+          local tx1, ty1 = math.floor(area[1][1]), math.floor(area[1][2])
+          local tx2, ty2 = math.floor(area[2][1]), math.floor(area[2][2])
+          for ty = ty1, ty2 do
+            for tx = tx1, tx2 do
+              local ok_gt, tile = pcall(function() return surface.get_tile(tx, ty) end)
+              if ok_gt and tile and tile.valid then
+                local ok_tc, tcm = pcall(function() return tile.prototype.collision_mask and tile.prototype.collision_mask.layers end)
+                if ok_tc and type(tcm) == "table" and tcm.water_tile then
+                  tile_blocked = true
+                  break
+                end
+              end
+            end
+            if tile_blocked then
+              break
+            end
+          end
+        end
+        if not tile_blocked then
+          for _, e in ipairs(to_mark) do
+            pcall(function() e.order_deconstruction(c.force) end)
+          end
+          if surface.create_entity(spec) then
+            return
+          end
+        end
+      end
+    end
   end
   if not can_place(surface, proto, position, direction, c.force, defines.build_check_type.manual) then
     return puppet.refuse(refusal(surface, proto, position, c.force))
@@ -606,9 +766,33 @@ local function build_ghost(c, proto, position, direction, mirror, super)
   end
 end
 
+local function stamp_turret_color(entity, c)
+  if not (entity and entity.valid and world_chunk.TURRET_TYPES[entity.type]) or not perf.on("turret_color") then
+    return
+  end
+  local ok_u, u = pcall(function() return entity.last_user end)
+  if ok_u and u then
+    return
+  end
+  local ok_un, unit = pcall(function() return entity.unit_number end)
+  local ok_col, col = pcall(function() return c.color end)
+  if not (ok_un and unit and ok_col and col) then
+    return
+  end
+  local s = storage.f3d
+  s.turret_colors = s.turret_colors or {}
+  s.turret_colors[unit] = { r = col.r or 0, g = col.g or 0, b = col.b or 0, a = col.a or 1 }
+  -- If events_enqueue was off, script_raised_built / script_raised_revive already serialized
+  -- before create_entity / revive returned; emit an update now with the stamped colour.
+  if not perf.on("events_enqueue") then
+    tracker.changed(entity)
+  end
+end
+
 -- {item, x, y (fixed cursor position), d, q? (quality), ghost? (1: a ghost), sf? (1: super-forced
--- ghost), m? (1: flipped), hs? (the main inventory slot the client's hand holds it from: that stack
--- pays, L7)}: places one of the item's entity.
+-- ghost), bm? (0 normal, 1 forced, 2 super-forced), st? (drag stroke id), m? (1: flipped),
+-- hs? (the main inventory slot the client's hand holds it from: that stack pays, L7)}: places one
+-- of the item's entity.
 function M.build(cmd)
   local c = puppet.get()
   if not c then
@@ -646,6 +830,7 @@ function M.build(cmd)
       if distance(c.position, old.position) > c.build_distance + REACH_SLACK then
         return puppet.message("Out of reach")
       end
+      local old_snaps = fast_replace_snaps_from({ old }, proto, quality, c.force)
       local spec = { name = proto.name, position = old.position, orientation = old.orientation, force = c.force,
         fast_replace = true, character = c, raise_built = true }
       if quality ~= "normal" then
@@ -656,6 +841,7 @@ function M.build(cmd)
         return puppet.message("Can't place that there")
       end
       puppet.take_held(inventory, cmd.hs, item_name, 1, quality)
+      record_fast_replace(c, surface, old_snaps, made, cmd.st)
       return
     end
     position, direction = on_rail(surface, { x = fx / 256, y = fy / 256 }, direction)
@@ -670,7 +856,10 @@ function M.build(cmd)
     end
   end
   if cmd.ghost == 1 then
-    return build_ghost(c, proto, position, direction, cmd.m == 1, cmd.sf == 1)
+    local ghost_quality = (cmd.q and tostring(cmd.q))
+      or (inventory and puppet.held_quality and puppet.held_quality(inventory, cmd.hs, item_name))
+      or "normal"
+    return build_ghost(c, proto, position, direction, cmd.m == 1, cmd.sf == 1, ghost_quality, tonumber(cmd.bm))
   end
   if distance(c.position, position) > c.build_distance + REACH_SLACK then
     return puppet.refuse("Out of reach")
@@ -680,9 +869,16 @@ function M.build(cmd)
   -- mods and applies its own rules (fast-replace, ghosts, undergrounds); see as_player.lua.
   local same_first = same_entity(surface, proto, position)
   if not (same_first and quality_name(same_first) == quality) and not ROLLING_STOCK[proto.type] then
+    local ap_snaps = fast_replace_snaps_from(replaced_entities(surface, proto, position, w, h), proto, quality, c.force)
     local built = as_player.build(c, item_name, quality, position, direction, cmd.m == 1, surface, held)
     if built ~= nil then
-      if not built then
+      if built then
+        local built_ent = same_entity(surface, proto, position)
+        stamp_turret_color(built_ent, c)
+        if ap_snaps then
+          record_fast_replace(c, surface, ap_snaps, built_ent, cmd.st)
+        end
+      else
         puppet.refuse(refusal(surface, proto, position, c.force))
       end
       return
@@ -695,6 +891,7 @@ function M.build(cmd)
     local removal = tracker.removal_message(ghost)
     local ok, collided, revived = pcall(function() return ghost.revive({ raise_revive = true }) end)
     if ok and revived then
+      stamp_turret_color(revived, c)
       if removal then
         transport.send_reliable_priority(removal, math.floor(position.x / 32), math.floor(position.y / 32))
       end
@@ -735,12 +932,14 @@ function M.build(cmd)
   -- stands there (2.1), but create_entity without fast_replace then builds nothing.
   local entity
   local upgrade = false
+  local fr_snaps = nil
   if #olds > 0 and surface.can_fast_replace({ name = proto.name, position = position, direction = build_dir, force = c.force }) then
     -- Fast-replace without a player: the old entities' items are ours to hand back, and their
     -- removal ours to report (the game raises no destroy event for them).
+    fr_snaps = fast_replace_snaps_from(olds, proto, quality, c.force)
     local gone = {}
     for i, old in ipairs(olds) do
-      gone[i] = { old = old, removal = tracker.removal_message(old), quality = quality_name(old),
+      gone[i] = { old = old, unit = old.unit_number, removal = tracker.removal_message(old), quality = quality_name(old),
         products = old.prototype.mineable_properties.products or {} }
       upgrade = upgrade or UNDERGROUND[old.type] == true
     end
@@ -758,6 +957,9 @@ function M.build(cmd)
     if entity then
       for _, g in ipairs(gone) do
         if not g.old.valid then
+          if g.unit and storage.f3d.turret_colors then
+            storage.f3d.turret_colors[g.unit] = nil
+          end
           if g.removal then
             transport.send_reliable_priority(g.removal, math.floor(g.removal.x / 8192), math.floor(g.removal.y / 8192))
           end
@@ -786,7 +988,9 @@ function M.build(cmd)
   if not entity then
     return puppet.refuse("Can't place that there")
   end
+  stamp_turret_color(entity, c)
   puppet.take_held(inventory, cmd.hs, item_name, 1, quality)
+  record_fast_replace(c, surface, fr_snaps, entity, cmd.st)
   clear_between(c, entity, upgrade)
 end
 

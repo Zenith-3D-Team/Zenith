@@ -6,7 +6,7 @@ config_version=5
 
 config/name="Zenith DLSS test"
 run/main_scene="res://dlss_test.tscn"
-config/features=PackedStringArray("4.7")
+config/features=PackedStringArray("4.8")
 
 [audio]
 

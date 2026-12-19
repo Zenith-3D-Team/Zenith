@@ -26,6 +26,13 @@ var _ok_mat := GroundHeight.mark_material(Color(1.0, 1.0, 1.0, 0.55), false, Gro
 var _bad_mat := GroundHeight.mark_material(Color(1.0, 0.3, 0.25, 0.6), false, GroundHeight.AREA_PRIORITY)
 ## msec before which nothing is thrown: the cooldown holds across clicks, not only while held.
 var _next_msec := 0
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 func _ready() -> void:
@@ -46,6 +53,9 @@ func in_range(item: String, at: Vector2) -> bool:
 	if use.is_empty() or pi.avatar == null or str(use[0]) == "use-on-self":
 		return true
 	var r := float(use[1])
+	var nat := _nat()
+	if nat != null:
+		return bool(nat.call(&"capsule_in_range", pi.avatar.ground_position() as Vector2, at, r, false))
 	return r <= 0.0 or (pi.avatar.ground_position() as Vector2).distance_to(at) <= r + 0.5
 
 
@@ -66,6 +76,12 @@ func update_preview(item: String, has_ground: bool, ground: Vector2) -> void:
 
 func _ring(c: Vector2, r: float) -> void:
 	var y := 0.05 if GroundHeight.is_on() else 0.02
+	var nat := _nat()
+	if nat != null:
+		var verts: PackedVector3Array = nat.call(&"capsule_ring_verts", c, r, y, SEGMENTS)
+		for v in verts:
+			_mesh.surface_add_vertex(v)
+		return
 	for i in SEGMENTS:
 		var a := TAU * i / SEGMENTS
 		var b := TAU * (i + 1) / SEGMENTS

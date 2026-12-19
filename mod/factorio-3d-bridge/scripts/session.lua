@@ -71,6 +71,13 @@ local mod_owners = require("scripts.mod_owners")
 local M = {}
 
 M.PROTOCOL = 1
+M.counts = {
+  surface_retired = 0,
+  surface_clear_retires = 0,
+  surface_delete_retires = 0,
+  surface_player_hints = 0,
+  surface_player_transitions = 0,
+}
 
 local TIMEOUT = 600          -- drop the client after 10 s without a hello
 local MAX_EXTRA = 7          -- clients beyond the first, on a server
@@ -228,6 +235,7 @@ local HANDSHAKE_STAGES = {
     planets.send_initial()
     equipment.send_initial()
     players.send_initial()
+    ui_actions.send_initial_clip()
     mod_gui.reset() -- the new client gets every mod window on mod_gui's next round
     s.plat_sent = nil -- platforms.tick sends the panel's data within a second
   end },
@@ -354,14 +362,30 @@ function M.first_state()
   return first or storage.f3d
 end
 
-belt_sim.set_session(M.first_state, M.serve)
+local each_depth = 0
 
--- Runs fn(...) for the first client's state (connected or not, as before), then for each other
--- client's.
-function M.each_client(fn, ...)
+-- True while M.each_client is fanning out to every client state.
+function M.in_each_client()
+  return each_depth > 0
+end
+
+belt_sim.set_session(M.first_state, M.serve, M.in_each_client)
+
+local function each_client_body(fn, ...)
   fn(...)
   for _, state in pairs(extras()) do
     M.serve(state, fn, ...)
+  end
+end
+
+-- Runs fn(...) for the first client's state (connected or not, as before), then for each other
+-- client's. Decrements depth even if a client callback errors so nesting never gets stuck.
+function M.each_client(fn, ...)
+  each_depth = each_depth + 1
+  local ok, err = pcall(each_client_body, fn, ...)
+  each_depth = each_depth - 1
+  if not ok then
+    error(err, 0)
   end
 end
 
@@ -572,8 +596,14 @@ local function drop_client()
   pollution.reset()
   world.clear()
   transport.reset()
+  belt_items.far_reset()
+  movers.reset()
+  robots.reset()
   -- (The belt simulation's loaded belts and lanes: not kept in the save for a client that left.)
   belt_sim.drop()
+  s.working, s.st_at, s.st_in, s.split_sig, s.lamp_col, s.lamp_ao = {}, nil, nil, nil, nil, nil
+  s.wire_sigs, s.wire_at, s.wire_in = {}, nil, nil
+  s.hs_stage = nil
   s.belt_refresh = {}
   s.pipe_refresh = {}
   s.evq = nil
@@ -625,6 +655,7 @@ function M.on_configuration_changed(data)
     M.each_client(start_clean)
     storage.f3d_extra = {}
   end
+  storage.f3d_cd_sigs = nil
 end
 
 ---------------------------------------------------------------------------------------------
@@ -673,7 +704,7 @@ function handlers.hello(msg, port)
       dq = msg.dq == 1, lv = msg.lv == 1, dd = decorative_distance(msg.dd), pn = player_name(msg.pn),
       bin = binary_version(msg.bin), lod = msg.lod == 1 or msg.lod == true, lg = msg.lg == 1, sxp = msg.sxp == 1, ss = msg.ss == 1,
       gs = msg.gs == 1, gr = msg.gr == 1, vl = msg.vl == 1, sp = msg.sp == 1, spm = msg.spm == 1, spl = msg.spl == 1,
-      wlp = msg.wlp == 1, hp = msg.hp == 1, sq = msg.sq == 1, cr = msg.cr == 1 }
+      wlp = msg.wlp == 1, hp = msg.hp == 1, sq = msg.sq == 1, cr = msg.cr == 1, ef = msg.ef == 1, gh = msg.gh == 1 }
     if not rate.held() then
       s.rate = nil -- a new client starts at full rate; it sends `rate` if it wants another
     end
@@ -728,6 +759,10 @@ function handlers.hello(msg, port)
   s.client.sq = msg.sq == 1
   -- And with `cr` 1 it uses certainty-scored exact verification reads (`belt_sim_cert.lua`, `/f3d-bs cert_reads`).
   s.client.cr = msg.cr == 1
+  -- And with `ef` 1 the runs of the lanes leading out of its square (`ef`; belt_sim_edge.lua, `/f3d-bs edge_flow`).
+  s.client.ef = msg.ef == 1
+  -- And with `gh` 1 compressed homogeneous full belt runs (`bs.gh`; belt_sim_group_sum.lua, `/f3d-bs hrun_compress`).
+  s.client.gh = msg.gh == 1
   -- Worker robot flight simulation (robots.lua `rb`) and carried-item streaming (`rci`).
   s.client.rb = msg.rb == 1
   s.client.rci = msg.rci == 1
@@ -802,6 +837,21 @@ function handlers.sub(msg)
   end
 end
 
+-- `pa`, optional (Q28): [x, y, r], the second small view a client draws (the locomotive window's camera):
+-- its middle (fixed, on the map) and half side in tiles (8..64). Movers there are sent too (movers.lua,
+-- /f3d-perf pip_movers); its chunks come in the client's own `sub`. Anything else is no area.
+M.PIP_MAX = 64
+function M.pip_area(pa)
+  if type(pa) ~= "table" then
+    return nil
+  end
+  local x, y, r = world.fixed_in(pa[1]), world.fixed_in(pa[2]), tonumber(pa[3])
+  if not (x and y and r and r == r) then
+    return nil
+  end
+  return { x = x / 256, y = y / 256, r = math.max(8, math.min(math.floor(r), M.PIP_MAX)) }
+end
+
 function handlers.focus(msg)
   local s = storage.f3d
   -- On the map and finite: every tick's searches round the focus use them (world.fixed_in).
@@ -821,6 +871,7 @@ function handlers.focus(msg)
       r = math.max(8, math.min(r or 32, max_r)),
       vr = vr and math.max(12, math.min(math.floor(vr + 0.5), 96)) or nil,
       ir = ir,
+      pa = M.pip_area(msg.pa),
     }
   end
   -- rv = 1: the 3D remote view, which shows moving things only where radars see (map.view_filter).
@@ -875,7 +926,14 @@ handlers.pickup = puppet.pickup
 handlers.pickup_stop = puppet.pickup_stop
 handlers.repair = repair.cmd
 handlers.build = function(cmd)
-  if cmd.sf == 1 then
+  local bm = tonumber(cmd.bm)
+  if not perf.on("forced_ghost") then
+    if cmd.sf == 1 then
+      return planners.superforced(cmd)
+    end
+    return building.build(cmd)
+  end
+  if (cmd.sf == 1 or bm == 2) and cmd.ghost ~= 1 then
     return planners.superforced(cmd)
   end
   return building.build(cmd)
@@ -1002,7 +1060,7 @@ for _, t in ipairs({ "mine", "pickup", "shoot", "drop", "fast", "wire", "wire_cl
 end
 local REMOTE_OK = {}
 for _, t in ipairs({ "build", "blueprint", "decon", "upgrade", "rotate", "undo", "redo", "paste_settings",
-                     "flip", "copy", "paste", "tile", "tile_mine", "rails", "unghost", "modreq", "rblk" }) do
+                     "flip", "copy", "paste", "clip_cycle", "tile", "tile_mine", "rails", "unghost", "modreq", "rblk" }) do
   REMOTE_OK[t] = true
 end
 local GHOST_ONLY = { build = true, tile = true, rails = true }
@@ -1094,7 +1152,7 @@ handlers.cmd = console.run
 handlers.mpress = mod_gui.press
 handlers.mset = mod_gui.set
 handlers.modreq = modules.request
-requests.add("hinfo", modules.hover, 50)
+requests.add("hinfo", modules.hover, 15, { max_same = 8, front = true, urgent = true })
 handlers.hinfo = requests.handler("hinfo")
 -- L6: the resource patch under the mouse on the map (a patch's tiles are read at once: priced as a big job).
 requests.add("rpatch", resource_patch.answer, 400)
@@ -1232,9 +1290,24 @@ local function add_client(msg, port)
   end
   local c = parked[sid]
   parked[sid], at[sid] = nil, nil
+  local base_lod_revs = storage.f3d and storage.f3d.lod_revs
+  local copied_lod_revs
+  if base_lod_revs then
+    copied_lod_revs = {}
+    for si, tbl in pairs(base_lod_revs) do
+      local copy_t = {}
+      for rk, rev in pairs(tbl) do
+        copy_t[rk] = rev
+      end
+      copied_lod_revs[si] = copy_t
+    end
+  end
   extras()[port] = state
   M.serve(state, function()
     M.init_storage()
+    if copied_lod_revs then
+      storage.f3d.lod_revs = copied_lod_revs
+    end
     if c and c.valid then
       state.puppet = c
     end
@@ -1481,9 +1554,15 @@ function M.ih_command(cmd)
 end
 
 function M.profile_command(cmd)
-  local n = tostring(cmd.parameter or ""):match("^%s*trace%s*(%d*)")
+  local param = tostring(cmd.parameter or "")
+  if param:match("^%s*reset%s*$") then
+    profile.reset()
+    M.reply(cmd, { "[Zenith] profile window reset at tick " .. tostring(game.tick) })
+    return
+  end
+  local n, only = param:match("^%s*trace%s*(%d*)%s*(%S*)")
   if n then
-    local ticks = profile.trace(n ~= "" and n or 600)
+    local ticks = profile.trace(n ~= "" and n or 600, only)
     M.reply(cmd, { "[Zenith] tracing each module's time for " .. ticks .. " ticks into the log (f3dtrace lines)" })
     return
   end
@@ -1491,6 +1570,355 @@ function M.profile_command(cmd)
   M.reply(cmd, { on and "[Zenith] profiling on: /f3d-status shows each module's time per tick after 10 s"
     or "[Zenith] profiling off" })
 end
+
+local SURFACE_OUTBOX_MSG = { chunk = true, ents = true, dec = true, kept = true }
+
+local function read_entity_surface_index(e)
+  return e.surface.index
+end
+
+local function evq_item_si(it)
+  if type(it) ~= "table" then
+    return nil
+  end
+  if it.si ~= nil then
+    return it.si
+  end
+  if it.e and it.e.valid then
+    local ok, esi = pcall(read_entity_surface_index, it.e)
+    if ok and esi ~= nil then
+      return esi
+    end
+  end
+  if type(it.key) == "string" then
+    local parsed = tonumber(it.key:match("^(%d+):"))
+    if parsed then
+      return parsed
+    end
+  end
+  return nil
+end
+
+local function outbox_msg_rs(msg)
+  if type(msg) ~= "table" then
+    return nil
+  end
+  if msg.rs ~= nil then
+    return msg.rs
+  end
+  if type(msg.__text) == "string" then
+    local parsed = msg.__text:match(',"rs":(%d+)')
+    if parsed then
+      return tonumber(parsed)
+    end
+  end
+  if msg.__si ~= nil then
+    return msg.__si
+  end
+  return nil
+end
+
+local function retire_outbox_for_surface(s, si)
+  local head = s.outbox_head or 1
+  local tail = s.outbox_tail or 0
+  local kept_ckeys = {}
+  local dropped_ckeys = {}
+  if s.outbox and head <= tail then
+    local last_marker = nil
+    for i = head, tail do
+      local msg = s.outbox[i]
+      if type(msg) == "table" and (msg.t == "surface" or msg.t == "welcome") then
+        last_marker = i
+      end
+    end
+    local cur_si = last_marker == nil and s.surface_index or nil
+    local ckey_si = {}
+    local kept_msgs = {}
+    local dropped_any = false
+    for i = head, tail do
+      local msg = s.outbox[i]
+      if msg ~= nil then
+        local t = type(msg) == "table" and msg.t or nil
+        if t == "surface" or t == "welcome" then
+          cur_si = msg.si or (i == last_marker and s.surface_index or nil)
+          ckey_si = {}
+          kept_msgs[#kept_msgs + 1] = msg
+        elseif SURFACE_OUTBOX_MSG[t] then
+          local ckey = msg.__ckey
+          local rs = outbox_msg_rs(msg)
+          local msg_si = rs or (ckey and ckey_si[ckey]) or cur_si
+          if t == "chunk" and ckey and rs ~= nil then
+            ckey_si[ckey] = rs
+          end
+          if msg_si == si then
+            dropped_any = true
+            if ckey then
+              dropped_ckeys[ckey] = true
+              msg.__ckey = nil
+              if s.outbox_chunks then
+                local n = (s.outbox_chunks[ckey] or 0) - 1
+                s.outbox_chunks[ckey] = n > 0 and n or nil
+              end
+            end
+          else
+            if ckey then
+              kept_ckeys[ckey] = true
+            end
+            kept_msgs[#kept_msgs + 1] = msg
+          end
+        else
+          if type(msg) == "table" and msg.__ckey then
+            kept_ckeys[msg.__ckey] = true
+          end
+          kept_msgs[#kept_msgs + 1] = msg
+        end
+      end
+    end
+    if dropped_any then
+      s.outbox = kept_msgs
+      s.outbox_head = 1
+      s.outbox_tail = #kept_msgs
+    end
+  end
+  for ckey in pairs(dropped_ckeys) do
+    if not kept_ckeys[ckey] and s.outbox_chunk_wait then
+      s.outbox_chunk_wait[ckey] = nil
+    end
+  end
+  if s.surface_index == si then
+    if s.outbox_chunks then
+      local drop_chunks = {}
+      for ckey in pairs(s.outbox_chunks) do
+        if not kept_ckeys[ckey] then
+          drop_chunks[#drop_chunks + 1] = ckey
+        end
+      end
+      for i = 1, #drop_chunks do
+        s.outbox_chunks[drop_chunks[i]] = nil
+      end
+    end
+    if s.outbox_chunk_wait then
+      local drop_wait = {}
+      for ckey in pairs(s.outbox_chunk_wait) do
+        if not kept_ckeys[ckey] then
+          drop_wait[#drop_wait + 1] = ckey
+        end
+      end
+      for i = 1, #drop_wait do
+        s.outbox_chunk_wait[drop_wait[i]] = nil
+      end
+    end
+  end
+end
+
+local function retire_refresh_array(list, si)
+  if type(list) ~= "table" then
+    return list
+  end
+  local kept = {}
+  for i = 1, #list do
+    local at = list[i]
+    if type(at) ~= "table" or at.surface ~= si then
+      kept[#kept + 1] = at
+    end
+  end
+  return kept
+end
+
+-- Purges pending per-client streaming/refresh state targeting `si` on `on_surface_cleared`
+-- or `on_surface_deleted` without disturbing other surfaces or unrelated clients.
+function M.retire_surface_state(s, si, is_delete)
+  if not (s and si) then
+    return false
+  end
+  if s.surface_index == si then
+    s.subs, s.queue, s.queued = {}, {}, {}
+    if s.dec_dirty then s.dec_dirty = {} end
+    if s.rank then s.rank = {} end
+    if s.have then s.have = {} end
+    if s.order then s.order = {} end
+    if s.counted then s.counted = {} end
+    if s.sent then s.sent = {} end
+    if s.working then s.working = {} end
+    if s.wire_sigs then s.wire_sigs = {} end
+    s.sub_o, s.sub_r, s.sub_rows, s.sub_n, s.sub_f = nil, nil, nil, nil, nil
+    s.refresh_cursor, s.snap, s.count_cursor, s.rq = nil, nil, nil, nil
+    s.count_bo, s.count_iv, s.count_next, s.count_qstreak = nil, nil, nil, nil
+    s.dec_held, s.dec_sent, s.dec_queue, s.dec_queued, s.dec_next_tick = nil, nil, nil, nil, nil
+    s.st_at, s.st_in, s.split_sig, s.lamp_col, s.lamp_ao = nil, nil, nil, nil, nil
+    s.wire_at, s.wire_in, s.gi_scan_tick, s.tr_idle, s.tr_active_tick = nil, nil, nil, nil, nil
+    s.alt = nil
+  end
+  if s.kept then
+    local q = s.kept
+    local kept = {}
+    for i = (q.h or 1), #q do
+      local e = q[i]
+      if type(e) == "table" and e[4] ~= si then
+        kept[#kept + 1] = e
+      end
+    end
+    s.kept = #kept > 0 and kept or nil
+  end
+  retire_outbox_for_surface(s, si)
+  if s.belt_refresh then
+    s.belt_refresh = retire_refresh_array(s.belt_refresh, si)
+  end
+  if s.pipe_refresh then
+    s.pipe_refresh = retire_refresh_array(s.pipe_refresh, si)
+  end
+  if s.cliff_refresh then
+    s.cliff_refresh = retire_refresh_array(s.cliff_refresh, si)
+  end
+  if s.evq then
+    local q = s.evq
+    local kept = {}
+    local new_pend = {}
+    for i = 1, #(q.list or {}) do
+      local it = q.list[i]
+      if type(it) == "table" and not it.done then
+        local it_si = evq_item_si(it)
+        local dead_invalid = it_si == nil and not (it.e and it.e.valid) and (s.surface_index == si or is_delete == true)
+        if it_si ~= si and not dead_invalid then
+          kept[#kept + 1] = it
+          if it.key ~= nil then
+            new_pend[it.key] = it
+          end
+        end
+      end
+    end
+    if s.surface_index == si then
+      q.sa, q.sa_u = nil, nil
+    end
+    if #kept == 0 and not q.sa and not q.sa_u then
+      s.evq = nil
+    else
+      q.list = kept
+      q.pend = new_pend
+    end
+  end
+  if s.scan_chunk_idx and s.scan_chunk_idx.si == si then
+    s.scan_chunk_idx = nil
+  end
+  if s.bs and s.bs.si == si then
+    local prev = storage.f3d
+    storage.f3d = s
+    belt_sim.drop()
+    storage.f3d = prev
+  end
+  if storage and storage.f3d_sched and storage.f3d_sched[si] ~= nil then
+    storage.f3d_sched[si] = nil
+  end
+  if is_delete and s.view_si == si then
+    s.view_si, s.view_at, s.view_from = nil, nil, nil
+  end
+  M.counts.surface_retired = M.counts.surface_retired + 1
+  if is_delete then
+    M.counts.surface_delete_retires = M.counts.surface_delete_retires + 1
+  else
+    M.counts.surface_clear_retires = M.counts.surface_clear_retires + 1
+  end
+  return true
+end
+
+local function read_define_event(name)
+  return defines.events[name]
+end
+
+local function retire_current_surface(si, is_delete)
+  M.retire_surface_state(storage and storage.f3d, si, is_delete)
+end
+
+function M.on_surface_event(event, is_delete)
+  local si = event and event.surface_index
+  if not si then
+    return
+  end
+  if is_delete == nil then
+    local ok_sd, id_sd = pcall(read_define_event, "on_surface_deleted")
+    is_delete = ok_sd and id_sd ~= nil and event.name == id_sd
+  end
+  if M.in_each_client() then
+    retire_current_surface(si, is_delete)
+  else
+    M.each_client(retire_current_surface, si, is_delete)
+  end
+end
+
+local function player_surface_hint_current(pid)
+  local s = storage and storage.f3d
+  if not (s and s.client) or M.handshaking() or s.view_si ~= nil or s.held_for then
+    return
+  end
+  local c = puppet.get()
+  if not (c and c.valid) then
+    return
+  end
+  local unit = c.unit_number or 0
+  if unit == 0 or unit ~= s.puppet_unit then
+    return
+  end
+  local po = puppet.player_of(c)
+  local associated = (po ~= nil and po.valid and po.index == pid)
+    or (s.player_index ~= nil and s.player_index == pid and (po == nil or (po.valid and po.index == pid)))
+    or (s.character ~= nil and s.character == c and s.owner_index == pid)
+  if not associated then
+    return
+  end
+  local target_surf = world.surface()
+  if not (target_surf and target_surf.index ~= s.surface_index) then
+    return
+  end
+  M.counts.surface_player_hints = M.counts.surface_player_hints + 1
+  M.counts.surface_player_transitions = M.counts.surface_player_transitions + 1
+  M.change_surface(c)
+end
+
+function M.on_player_changed_surface(event)
+  if not (perf.exp("map_inval_034") or perf.exp("circuit_ev_034")) then
+    return
+  end
+  local pid = event and event.player_index
+  if not pid then
+    return
+  end
+  if M.in_each_client() then
+    player_surface_hint_current(pid)
+  else
+    M.each_client(player_surface_hint_current, pid)
+  end
+end
+
+local hooked_surface_events = {}
+
+local function hook_surface_event(ev_name, fn)
+  if not (script and script.on_event and defines and defines.events) then
+    return
+  end
+  local ok_ev, ev_id = pcall(read_define_event, ev_name)
+  if not (ok_ev and ev_id) then
+    return
+  end
+  local before = script.get_event_handler and script.get_event_handler(ev_id) or nil
+  if hooked_surface_events[ev_id] and before ~= nil then
+    return
+  end
+  hooked_surface_events[ev_id] = true
+  script.on_event(ev_id, function(event)
+    if before then
+      before(event)
+    end
+    fn(event)
+  end)
+end
+
+function M.register_events()
+  hook_surface_event("on_surface_cleared", function(event) M.on_surface_event(event, false) end)
+  hook_surface_event("on_surface_deleted", function(event) M.on_surface_event(event, true) end)
+  hook_surface_event("on_player_changed_surface", M.on_player_changed_surface)
+end
+
+M.register_events()
 
 console.extra["f3d-status"] = M.status_command
 console.extra["f3d-selftest"] = M.selftest_command

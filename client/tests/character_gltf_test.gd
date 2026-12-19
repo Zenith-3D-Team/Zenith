@@ -41,6 +41,12 @@ func _extract_character_pack(dest_root: String) -> String:
 	var files := zr.get_files()
 	var wanted := ["pack.json", "character/character.glb", "character/character-pickaxe.glb",
 		"character/character-pistol.glb", "character/char_level_0_Mask.png", "character/level_1_mask.png"]
+	for extra in ["armour_mask", "light_mask", "power_mask", "power_base", "power_suit_mask", "power_suit_base"]:
+		var path := "character/%s.png" % extra
+		if files.has(path):
+			wanted.append(path)
+	if files.has("character/Armour_Mask.webp"):
+		wanted.append("character/Armour_Mask.webp")
 	var found := 0
 	for wf in wanted:
 		if not files.has(wf):
@@ -97,7 +103,7 @@ func _run() -> void:
 			"AnimationPlayer has core character clips")
 		check(gltf._masked_mats.size() >= 2, "Base and armor color-mask ShaderMaterials bound (%d)" % gltf._masked_mats.size())
 		check(gltf._light_mats.size() >= 1, "Headlamp light ShaderMaterial bound")
-		check(gltf._armor_meshes.size() == 1 and not gltf._armor_meshes[0].visible, "level_1_armour hidden by default")
+		check(not gltf._armor_meshes.is_empty() and gltf._armor_meshes.all(func(mi): return not mi.visible), "level_1_armour hidden by default")
 
 		gltf.set_armor_visible(true)
 		check(gltf._armor_meshes[0].visible, "level_1_armour visible when armor equipped")
@@ -106,8 +112,43 @@ func _run() -> void:
 
 		var col := Color(0.2, 0.6, 1.0, 1.0)
 		gltf.set_char_color(col)
-		var mat_col: Color = gltf._masked_mats[0].get_shader_parameter("char_color")
-		check(mat_col.is_equal_approx(col), "set_char_color updates ShaderMaterial char_color uniform")
+		for mat: ShaderMaterial in gltf._masked_mats:
+			var mat_col: Color = mat.get_shader_parameter("char_color")
+			check(mat_col.is_equal_approx(col), "%s follows player colour" % mat.resource_name)
+		for light: ShaderMaterial in gltf._light_mats:
+			check(light not in gltf._masked_mats, "Headlamp stays independent of player colour")
+		var masks := {}
+		for layer: MeshInstance3D in gltf._armor_meshes:
+			if not layer.name.to_lower().begins_with("zenith_level_"):
+				continue
+			var mat := layer.get_active_material(0) as ShaderMaterial
+			check(mat in gltf._masked_mats and mat.get_shader_parameter("use_mask_tex"),
+				"%s uses a player paint mask" % layer.name)
+			var tex := mat.get_shader_parameter("mask_tex") as Texture2D
+			check(tex != null, "Shell has a paint mask")
+			masks[layer.name.to_lower()] = tex
+		if FileAccess.file_exists(pack_dir.path_join("character/Armour_Mask.webp")):
+			check(masks.size() == 2, "Artist armour mask covers both wearable shells")
+			var source := Image.load_from_file(pack_dir.path_join("character/Armour_Mask.webp"))
+			for tex: Texture2D in masks.values():
+				check(tex != null and tex.get_image().get_data() == source.get_data(), "Artist coverage retained")
+		if masks.size() == 2:
+			var separate := FileAccess.file_exists(pack_dir.path_join("character/light_mask.png"))
+			check((masks.values()[0] != masks.values()[1]) == separate, "Optional light mask or shared fallback")
+		if FileAccess.file_exists(pack_dir.path_join("character/power_mask.png")):
+			check(not gltf._power_variants.is_empty(), "Power shell variant registered")
+		if FileAccess.file_exists(pack_dir.path_join("character/power_suit_base.png")):
+			check(gltf._power_variants.size() >= 2, "Power shell and suit textures registered")
+		for equipment: String in ["power-armor", "heavy-armor", "power-armor-mk2", "light-armor"]:
+			gltf.set_armor_visible(true, equipment)
+			var powered := equipment.begins_with("power-")
+			for variant: Dictionary in gltf._power_variants:
+				var expected: Texture2D = variant.powered if powered else variant.regular
+				check(variant.mat.get_shader_parameter("mask_tex") == expected, equipment + " mask")
+				var changed: bool = powered and variant.alternate != null
+				var base: Texture2D = variant.alternate if changed else variant.original
+				check(variant.mat.get_shader_parameter("albedo_tex") == base, equipment + " texture")
+		gltf.set_armor_visible(false)
 
 		# Idle -> holstered
 		gltf.step(0.016, 0.0)
@@ -184,6 +225,22 @@ func _run() -> void:
 	check(av._gltf != null and av._rig == null, "Avatar uses CharacterGltf when pack provides rigged character")
 	check(av.frame_of("back") is Transform3D and av.frame_of("head_top") is Transform3D,
 		"Avatar.frame_of works with CharacterGltf")
+	if av._gltf != null and av._gltf._armor_meshes.size() == 3:
+		for item in ["light-armor", "heavy-armor", "modular-armor", "power-armor", "power-armor-mk2", ""]:
+			var tint := Color(0.1, 0.8, 0.9) if item == "light-armor" else Color(0.9, 0.1, 0.25)
+			av.set_char_color(tint)
+			av.set_armor(item)
+			for layer in av._gltf._armor_meshes:
+				var expected: bool = item != ""
+				if layer.name == &"zenith_level_2_armour":
+					expected = item == "light-armor"
+				elif layer.name == &"zenith_level_3_armour":
+					expected = item != "" and item != "light-armor"
+				if expected and layer.name.to_lower().begins_with("zenith_level_"):
+					var mat := layer.get_active_material(0) as ShaderMaterial
+					var actual: Color = mat.get_shader_parameter("char_color")
+					check(actual.is_equal_approx(tint), "%s inherits current tint when equipped" % item)
+				check(layer.visible == expected, "%s visibility for %s" % [layer.name, item])
 	av.set_armor("light-armor")
 	check(av._gltf != null and av._gltf._armor_meshes[0].visible, "Avatar light-armor shows level_1_armour")
 	av.set_armor("heavy-armor")

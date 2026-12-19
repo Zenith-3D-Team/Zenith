@@ -16,7 +16,22 @@ extends RefCounted
 ## frame costs nothing more. Zenith's own belts, Wube's and FUE5's are closed: nothing is found there.
 ## --belt-caps=off leaves the holes (docs/RUNNING.md).
 
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
+
+static var _native_inst: RefCounted = null
+static var _native_mutex := Mutex.new()
+
+
+static func _nat() -> RefCounted:
+	_native_mutex.lock()
+	if _native_inst == null:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		if ClassDB.class_exists(&"ModelAssetsNative"):
+			_native_inst = ClassDB.instantiate(&"ModelAssetsNative")
+	_native_mutex.unlock()
+	return _native_inst
 
 ## On unless --belt-caps=off.
 static var enabled := Switches.on("--belt-caps")
@@ -46,185 +61,18 @@ static func wanted(name: String) -> bool:
 ## Caps every small flat hole in `arrays` (a surface's, changed in place: vertices and triangles added
 ## at the end). Returns how many holes were capped. `log` gets a line per boundary loop found (tests).
 static func cap(arrays: Array, log = null) -> int:
-	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-	var count := verts.size()
-	if count < 3:
+	var nat := _nat()
+	if nat == null:
 		return 0
-	var idx: PackedInt32Array
-	if arrays[Mesh.ARRAY_INDEX] is PackedInt32Array and not (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).is_empty():
-		idx = arrays[Mesh.ARRAY_INDEX]
-	else:
-		idx = PackedInt32Array(range(count))
-	# Weld by position.
-	var weld := PackedInt32Array()
-	weld.resize(count)
-	var at := {}
-	var corner := PackedVector3Array()
-	for v in count:
-		var p := verts[v]
-		var key := Vector3i(roundi(p.x / WELD), roundi(p.y / WELD), roundi(p.z / WELD))
-		var w: Variant = at.get(key)
-		if w == null:
-			w = corner.size()
-			at[key] = w
-			corner.append(p)
-		weld[v] = int(w)
-	# Each undirected edge's uses; its first directed use (from, to, the triangle's vertex at `from`).
-	var uses := {}
-	var first := {}
-	for t in range(0, idx.size() - 2, 3):
-		for k in 3:
-			var va := idx[t + k]
-			var vb := idx[t + (k + 1) % 3]
-			var a := weld[va]
-			var b := weld[vb]
-			if a == b:
-				continue
-			var e := Vector2i(mini(a, b), maxi(a, b))
-			uses[e] = int(uses.get(e, 0)) + 1
-			if not first.has(e):
-				first[e] = [a, b, va, vb, t]
-	# A cap goes round its hole against the boundary edges: an edge a -> b of the plate is b -> a in it.
-	var next := {}  # welded b -> [a, vertex at b, vertex at a, triangle]
-	var forked := {}
-	for e: Vector2i in uses:
-		if int(uses[e]) != 1:
-			continue
-		var f: Array = first[e]
-		var b: int = f[1]
-		if next.has(b):
-			forked[b] = true
-		next[b] = [f[0], f[3], f[2], f[4]]
-	if next.is_empty():
-		return 0
-	var n: Variant = arrays[Mesh.ARRAY_NORMAL]
-	var normals: PackedVector3Array = n if n is PackedVector3Array and (n as PackedVector3Array).size() == count else PackedVector3Array()
-	var seen := {}
-	var caps: Array = []  # [corners' source vertices, the cap's normal]
-	for start: int in next:
-		if seen.has(start):
-			continue
-		var loop: Array[int] = []
-		var src: Array[int] = []
-		var tris: Array[int] = []
-		var cur := start
-		var closed := false
-		while loop.size() <= MAX_CORNERS + 1:
-			if seen.has(cur) or forked.has(cur) or not next.has(cur):
-				closed = cur == start and not loop.is_empty()
-				break
-			seen[cur] = true
-			var step: Array = next[cur]
-			loop.append(cur)
-			src.append(int(step[1]))
-			tris.append(int(step[3]))
-			cur = int(step[0])
-		if log is Array:
-			(log as Array).append(_describe(corner, loop, closed))
-		if not closed or loop.size() < 3 or loop.size() > MAX_CORNERS:
-			continue
-		var normal := _loop_normal(corner, loop)
-		if normal == Vector3.ZERO or absf(normal.y) >= UPRIGHT or not _small_flat(corner, loop, normal):
-			continue
-		var stands := true
-		# The way the plate's own normals face against its winding (Godot's front faces wind clockwise,
-		# so normally the opposite of the right-hand rule's): the cap's is made to face the same way.
-		var facing := 0.0
-		var worst := 0.0
-		for t in tris:
-			var fn := (verts[idx[t + 1]] - verts[idx[t]]).cross(verts[idx[t + 2]] - verts[idx[t]])
-			if fn.length_squared() < 1e-14:
-				continue
-			worst = maxf(worst, absf(fn.normalized().dot(normal)))
-			if absf(fn.normalized().dot(normal)) >= ACROSS:
-				stands = false
-			if not normals.is_empty():
-				facing += fn.normalized().dot(normals[idx[t]] + normals[idx[t + 1]] + normals[idx[t + 2]])
-		if log is Array:
-			(log as Array).append("   normal %s, faces across: %s (%.3f)" % [normal, stands, worst])
-		if stands:
-			caps.append([src, normal * (1.0 if facing > 0.0 else -1.0)])
-	if caps.is_empty():
-		return 0
-	_append(arrays, idx, caps, count)
-	return caps.size()
-
-
-## The loop's plane normal (Newell's), by the right-hand rule round the loop as it winds.
-static func _loop_normal(corner: PackedVector3Array, loop: Array[int]) -> Vector3:
-	var s := Vector3.ZERO
-	for i in loop.size():
-		var p := corner[loop[i]]
-		var q := corner[loop[(i + 1) % loop.size()]]
-		s += Vector3((p.y - q.y) * (p.z + q.z), (p.z - q.z) * (p.x + q.x), (p.x - q.x) * (p.y + q.y))
-	return s.normalized() if s.length_squared() > 1e-14 else Vector3.ZERO
-
-
-static func _describe(corner: PackedVector3Array, loop: Array[int], closed: bool) -> String:
-	var lo := corner[loop[0]]
-	var hi := lo
-	for w in loop:
-		lo = lo.min(corner[w])
-		hi = hi.max(corner[w])
-	return "loop of %d%s, from %s to %s" % [loop.size(), "" if closed else " (open)", lo, hi]
-
-
-static func _small_flat(corner: PackedVector3Array, loop: Array[int], normal: Vector3) -> bool:
-	var lo := corner[loop[0]]
-	var hi := lo
-	var mid := Vector3.ZERO
-	for w in loop:
-		lo = lo.min(corner[w])
-		hi = hi.max(corner[w])
-		mid += corner[w]
-	mid /= float(loop.size())
-	var size := hi - lo
-	if maxf(size.x, maxf(size.y, size.z)) > MAX_SIZE:
-		return false
-	for w in loop:
-		if absf((corner[w] - mid).dot(normal)) > FLAT:
-			return false
-	return true
-
-
-## The caps' vertices (copies of the plate's corners, the cap's normal and tangent) and fans of
-## triangles added to `arrays`.
-static func _append(arrays: Array, idx: PackedInt32Array, caps: Array, count: int) -> void:
-	var order := PackedInt32Array()
-	var new_normals := PackedVector3Array()
-	var out_idx := idx.duplicate()
-	for c: Array in caps:
-		var src: Array[int] = c[0]
-		var base := count + order.size()
-		for v in src:
-			order.append(v)
-			new_normals.append(c[1])
-		for i in range(1, src.size() - 1):
-			out_idx.append(base)
-			out_idx.append(base + i)
-			out_idx.append(base + i + 1)
-	for type in Mesh.ARRAY_MAX:
-		var data: Variant = arrays[type]
-		if type == Mesh.ARRAY_INDEX or data == null:
-			continue
-		var per: int = data.size() / count
-		var grown: Variant = data.duplicate()
-		for i in order.size():
-			for k in per:
-				grown.append(data[order[i] * per + k])
-		arrays[type] = grown
-	if arrays[Mesh.ARRAY_NORMAL] is PackedVector3Array:
-		var nn: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
-		for i in order.size():
-			nn[count + i] = new_normals[i]
-		arrays[Mesh.ARRAY_NORMAL] = nn
-	if arrays[Mesh.ARRAY_TANGENT] is PackedFloat32Array:
-		var tn: PackedFloat32Array = arrays[Mesh.ARRAY_TANGENT]
-		for i in order.size():
-			var nrm := new_normals[i]
-			var tan := nrm.cross(Vector3.UP if absf(nrm.y) < 0.9 else Vector3.RIGHT).normalized()
-			for k in 3:
-				tn[(count + i) * 4 + k] = tan[k]
-			tn[(count + i) * 4 + 3] = 1.0
-		arrays[Mesh.ARRAY_TANGENT] = tn
-	arrays[Mesh.ARRAY_INDEX] = out_idx
+	var collect_log := log is Array
+	var res: Dictionary = nat.call(&"belt_cap_arrays", arrays, collect_log)
+	if collect_log and res.has("log"):
+		var lines: PackedStringArray = res["log"]
+		for line in lines:
+			(log as Array).append(line)
+	var cnt := int(res.get("count", 0))
+	if cnt > 0 and res.has("arrays"):
+		var out_arrays: Array = res["arrays"]
+		for i in mini(arrays.size(), out_arrays.size()):
+			arrays[i] = out_arrays[i]
+	return cnt

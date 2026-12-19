@@ -89,13 +89,10 @@ func check(cond: bool, what: String) -> void:
 
 func _initialize() -> void:
 	print("--- Running inserter_rest_look_test ---")
-	Arms.native_inserters = false
 	Arms.native_pose = false
 	Arms.native_loop = false
-	Arms.native_swing = false
 	Arms.native_ingest = false
 	Arms.native_ingest2 = false
-	Arms.fast_upload = true
 	Arms.belt_clock = true
 	Arms.handoff = true
 	Arms.events = true
@@ -146,7 +143,6 @@ func _arms(world: StubWorld, protos: ProtoDB, rig: Dictionary, pictures: Diction
 	arms.world = world
 	var ends := {"x": {"ip": [0, -1], "id": [0, 1.2], "rs": 0.014, "es": 0.035}}
 	arms.eprops = {1: ends, 2: ends, 3: ends, 4: ends}
-	arms._native_tried = true
 	var ver := ModelLibrary.ModelPacks.version
 	arms._rigs_packs = ver
 	arms._parts_packs = ver
@@ -225,7 +221,7 @@ func _live_draws(arms: Arms) -> Dictionary:
 		if n <= 0:
 			continue
 		var stride := 16 if mm.use_colors else 12
-		var buf: PackedFloat32Array = arms._upload_bufs.get(mm.get_rid(), PackedFloat32Array())
+		var buf: PackedFloat32Array = mm.buffer
 		out[mm.mesh] = [mmi, buf.slice(0, n * stride), stride]
 	return out
 

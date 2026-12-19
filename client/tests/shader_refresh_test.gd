@@ -42,6 +42,8 @@ func _reset_overrides() -> void:
 	ShaderRefresh.engine_override = "eng-A"
 	ShaderRefresh.cache_cap_override = -1
 	ShaderRefresh.variants_override = "15,xr0"
+	ShaderRefresh.hashes_file_override = ""
+	ShaderRefresh.reset_cache()
 
 
 func _make_link(at: String, to: String) -> bool:
@@ -78,6 +80,7 @@ func _initialize() -> void:
 	_test_shader_variants(base)
 	_test_addon_shader_hash_and_dirs(base)
 	_test_export_hash_parity(base)
+	_test_delta_cache_enabled_and_nul(base)
 
 	_reset_overrides()
 	_check(SafeDelete.remove_tree_checked(base), "cleanup removes test temp directory")
@@ -751,3 +754,84 @@ func _test_export_hash_parity(base: String) -> void:
 	var stamp := ShaderRefresh.build_stamp()
 	_check(stamp.contains(" " + export_hash + " "), "source build_stamp contains exact export shader hash")
 	_check(base != "", "temp base valid")
+
+
+func _test_delta_cache_enabled_and_nul(base: String) -> void:
+	# 1. Incremental delta compilation via ShaderRefresh.changed_shader_paths()
+	_reset_overrides()
+	var delta_dir := base.path_join("delta")
+	var build_file := delta_dir.path_join("build-stamp.txt")
+	var cache_shader := delta_dir.path_join("shader_cache")
+	var addon_root := delta_dir.path_join("addons")
+	var sh_a := addon_root.path_join("delta_a/shaders/a.gdshader")
+	var sh_b := addon_root.path_join("delta_a/shaders/b.gdshader")
+	_write_text(addon_root.path_join("delta_a/addon.json"), "{\"id\":\"delta-a\"}\n")
+	_write_text(sh_a, "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(0.1); }\n")
+	_write_text(sh_b, "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(0.2); }\n")
+	DirAccess.make_dir_recursive_absolute(cache_shader)
+	ShaderRefresh.headless_override = 0
+	ShaderRefresh.build_file_override = build_file
+	ShaderRefresh.cache_dirs_override = [cache_shader]
+	ShaderRefresh.addon_roots_override = [addon_root]
+	ShaderRefresh.driver_override = "d3d12"
+	ShaderRefresh.engine_override = "eng-A"
+	ShaderRefresh.variants_override = "15,xr0"
+	ShaderRefresh.user_args_override = PackedStringArray()
+	ShaderRefresh.mark_warmed()
+	_check(not ShaderRefresh.needs_compile() and ShaderRefresh.changed_shader_paths().is_empty(),
+		"changed_shader_paths() is empty immediately after mark_warmed()")
+	_write_text(sh_a, "shader_type spatial;\nvoid fragment() { ALBEDO = vec3(0.9); }\n")
+	_check(ShaderRefresh.needs_compile() and ShaderRefresh.is_incremental_compile(),
+		"editing one shader triggers incremental compile")
+	var delta_paths := ShaderRefresh.changed_shader_paths()
+	_check(delta_paths.size() == 1 and delta_paths[0].ends_with("a.gdshader"),
+		"changed_shader_paths() returns only modified shader (%s)" % [delta_paths])
+	ShaderRefresh.user_args_override = PackedStringArray(["--shader-delta-warm=off"])
+	_check(not ShaderRefresh.is_incremental_compile() and ShaderRefresh.changed_shader_paths().size() > 2,
+		"--shader-delta-warm=off falls back to full warmable shader list")
+
+	# 2. ShaderRefresh.reset_cache() clears memoized stamp and add-on shader dirs
+	_reset_overrides()
+	ShaderRefresh.headless_override = 0
+	var _s := ShaderRefresh.build_stamp()
+	var _d := ShaderRefresh.addon_shader_dirs()
+	_check(ShaderRefresh._has_cached_stamp and ShaderRefresh._has_cached_addon_dirs,
+		"ShaderRefresh populates process-lifetime caches when overrides are clear")
+	ShaderRefresh.reset_cache()
+	_check(not ShaderRefresh._has_cached_stamp and ShaderRefresh._cached_stamp == ""
+		and not ShaderRefresh._has_cached_addon_dirs and ShaderRefresh._cached_addon_dirs.is_empty(),
+		"ShaderRefresh.reset_cache() clears cached stamp and add-on shader dirs")
+
+	# 3. Enabled-only add-on filtering
+	var filt_dir := base.path_join("filter_addons")
+	var en_dir := filt_dir.path_join("en_fx")
+	var dis_dir := filt_dir.path_join("dis_fx")
+	_write_text(en_dir.path_join("addon.json"), "{\"id\":\"en-fx\"}\n")
+	_write_text(en_dir.path_join("shaders/on.gdshader"), "shader_type spatial;\n")
+	_write_text(dis_dir.path_join("addon.json"), "{\"id\":\"dis-fx\"}\n")
+	_write_text(dis_dir.path_join("shaders/off.gdshader"), "shader_type spatial;\n")
+	var cfg_path := base.path_join("filter_settings.cfg")
+	var cfg := ConfigFile.new()
+	cfg.set_value("addons", "en-fx", true)
+	cfg.set_value("addons", "dis-fx", false)
+	var bundled := ShaderRefresh._read_bundled_defaults()
+	for bid: Variant in bundled.keys():
+		cfg.set_value("addons", str(bid), false)
+	cfg.save(cfg_path)
+	ShaderRefresh.user_args_override = PackedStringArray(["--settings-file=" + cfg_path, "--addons-default=off"])
+	var saved_map := ShaderRefresh._read_addon_settings()
+	_check(ShaderRefresh._addon_dir_enabled(en_dir, saved_map, {}, false)
+		and not ShaderRefresh._addon_dir_enabled(dis_dir, saved_map, {}, true),
+		"enabled-only add-on filtering respects saved settings map")
+	var dirs_filtered := ShaderRefresh.addon_shader_dirs()
+	var has_disabled := false
+	for d_path: String in dirs_filtered:
+		for bid: Variant in bundled.keys():
+			if d_path.contains(str(bid)):
+				has_disabled = true
+	_check(not has_disabled, "addon_shader_dirs() excludes add-ons disabled in settings (%s)" % [dirs_filtered])
+
+	# 4. addons_window.gd contains zero NUL / \u0000
+	var aw_src := FileAccess.get_file_as_string("res://scripts/menu/addons_window.gd")
+	_check(aw_src != "" and not aw_src.contains("\\u0000") and aw_src.to_utf8_buffer().find(0) < 0,
+		"addons_window.gd source contains zero NUL / \\u0000")

@@ -4,9 +4,10 @@ extends RefCounted
 ## bridge round-trips. Force-dependent pages (`recipe`, `technology`) are never saved to disk.
 
 const Switches := preload("res://scripts/switches.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 const CACHE_DIR := "user://pedia-cache"
-const VERSION := 2  # 2: entity pages' `hres` (recipe-tooltip)
+const VERSION := 4  # 3: entity pages' energy-source pollution (`poll`); 4: turrets' `tur`, projectile damage
 const KEEP := 12
 const SAVE_DELAY_MSEC := 3000
 ## Matches mod/factorio-3d-bridge/scripts/pedia.lua FORCE_PAGES: depends on force research state.
@@ -17,7 +18,7 @@ static var enabled := Switches.on("--pedia-cache")
 
 ## Whether a Factoriopedia entry kind is pure prototype data safe to persist across sessions.
 static func is_cacheable_kind(kind: String) -> bool:
-	return kind != "" and not FORCE_KINDS.has(kind)
+	return UiCore.get_instance().pedia_is_cacheable_kind(kind)
 
 
 static func cache_path(fp: String) -> String:
@@ -36,42 +37,14 @@ static func load_for(fp: String) -> Dictionary:
 		return {}
 	var raw: Variant = f.get_var(false)
 	f.close()
-	if not (raw is Dictionary):
-		return {}
-	var d := raw as Dictionary
-	if int(d.get("v", 0)) != VERSION or str(d.get("fp", "")) != fp:
-		return {}
-	var raw_groups: Variant = d.get("groups")
-	var raw_index: Variant = d.get("index")
-	var raw_pages: Variant = d.get("pages")
-	var groups: Array = raw_groups if raw_groups is Array else []
-	var index: Array = raw_index if raw_index is Array else []
-	var kept_pages := {}
-	if raw_pages is Dictionary:
-		for k in raw_pages as Dictionary:
-			var key := str(k)
-			var kind := key.get_slice("/", 0)
-			if not is_cacheable_kind(kind):
-				continue
-			var entry: Variant = (raw_pages as Dictionary)[k]
-			if entry is Dictionary and bool((entry as Dictionary).get("found", false)):
-				kept_pages[key] = entry
-	return {"groups": groups, "index": index, "pages": kept_pages}
+	return UiCore.get_instance().pedia_validate_payload(raw, VERSION, fp)
 
 
 ## Atomically writes Factoriopedia's groups, index, and static pages for `fp`, pruning old caches.
 static func save_for(fp: String, groups: Array, index: Array, pages: Dictionary) -> void:
 	if not enabled or fp == "":
 		return
-	var kept := {}
-	for k in pages:
-		var key := str(k)
-		var kind := key.get_slice("/", 0)
-		if not is_cacheable_kind(kind):
-			continue
-		var entry: Variant = pages[k]
-		if entry is Dictionary and bool((entry as Dictionary).get("found", false)):
-			kept[key] = entry
+	var kept: Dictionary = UiCore.get_instance().pedia_filter_pages(pages)
 	if index.is_empty() and kept.is_empty():
 		return
 	var abs_dir := ProjectSettings.globalize_path(CACHE_DIR)

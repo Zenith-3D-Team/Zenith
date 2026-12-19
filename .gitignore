@@ -20,6 +20,11 @@ docs/tracker/usage.json
 # The native belt simulation's build: godot-cpp (downloaded, docs/RUNNING.md) and SCons' leftovers
 client/native/godot-cpp/
 client/native/belt_sim/**/*.obj
+client/native/belt_sim/**/*.o
+client/native/belt_sim/**/__pycache__/
+# build_cross.py's per-architecture macOS dylibs (--keep-thin); the universal one is committed
+client/native/bin/libbelt_sim.macos.template_release.arm64.dylib
+client/native/bin/libbelt_sim.macos.template_release.x86_64.dylib
 client/native/belt_sim/.sconsign*.dblite
 client/native/upscalers/**/*.obj
 client/native/upscalers/.sconsign*.dblite

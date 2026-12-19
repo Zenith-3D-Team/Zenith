@@ -1,0 +1,437 @@
+{
+  "name": "Foundry",
+  "version": "0.2.0",
+  "author": "Zenith contributors",
+  "licence": "GPL-3.0",
+  "description": "Industrial machines with constrained transmissions, full pipe ports, packed PBR finishes and pack animation profiles.",
+  "icon": "pumpjack",
+  "shading": "pbr",
+  "animations": {
+    "assembling-machine-2": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 0.8,
+          "speed": 1.0
+        }
+      }
+    },
+    "assembling-machine-3": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 0.6,
+          "speed": 1.0
+        }
+      }
+    },
+    "chemical-plant*": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.4,
+          "speed": 1.0
+        }
+      }
+    },
+    "oil-refinery": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.4,
+          "speed": 1.0
+        }
+      }
+    },
+    "lab": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 3.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "foundry": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 6.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "electromagnetic-plant": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 3.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "boiler*": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.4,
+          "speed": 1.0
+        }
+      }
+    },
+    "heat-exchanger": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.4,
+          "speed": 1.0
+        }
+      }
+    },
+    "steam-turbine": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "pump": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 1.2,
+          "speed": 1.0
+        }
+      }
+    },
+    "radar": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 4.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "nuclear-reactor": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "accumulator": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 1.6,
+          "speed": 1.0
+        }
+      }
+    },
+    "solar-panel": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "medium-electric-pole": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 1.6,
+          "speed": 1.0
+        }
+      }
+    },
+    "big-electric-pole": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 1.6,
+          "speed": 1.0
+        }
+      }
+    },
+    "substation": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "beacon": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.4,
+          "speed": 1.0
+        }
+      }
+    },
+    "roboport": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 3.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "storage-tank": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.4,
+          "speed": 1.0
+        }
+      }
+    },
+    "offshore-pump*": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 1.6,
+          "speed": 1.0
+        }
+      }
+    },
+    "arithmetic-combinator": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0,
+          "always": true,
+          "scatter": true
+        }
+      }
+    },
+    "decider-combinator": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0,
+          "always": true,
+          "scatter": true
+        }
+      }
+    },
+    "constant-combinator": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0,
+          "always": true,
+          "scatter": true
+        }
+      }
+    },
+    "programmable-speaker": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0,
+          "always": true,
+          "scatter": true
+        }
+      }
+    },
+    "crusher*": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 1.6,
+          "speed": 1.0
+        }
+      }
+    },
+    "recycler": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 1.2,
+          "speed": 1.0
+        }
+      }
+    },
+    "big-mining-drill": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "cryogenic-plant": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 3.2,
+          "speed": 1.0
+        }
+      }
+    },
+    "biochamber": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.4,
+          "speed": 1.0
+        }
+      }
+    },
+    "agricultural-tower": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 16.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "biolab": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.667,
+          "speed": 1.0
+        }
+      }
+    },
+    "space-platform-hub": {
+      "nodes": {
+        "HubUpperLid": "lid_hub_upper",
+        "HubLowerLidNE": "lid_hub_lower_ne",
+        "HubLowerLidSW": "lid_hub_lower_sw"
+      },
+      "parts": {
+        "lid_hub_upper": {
+          "mode": "hatch",
+          "axis": [
+            -0.707107,
+            0.0,
+            -0.707107
+          ],
+          "angle": 1.6,
+          "types": [
+            "cargo-pod"
+          ],
+          "reach": 5.0,
+          "time": 0.35
+        },
+        "lid_hub_lower_ne": {
+          "mode": "hatch",
+          "axis": [
+            0.707107,
+            0.0,
+            0.707107
+          ],
+          "angle": 1.2,
+          "types": [
+            "cargo-pod"
+          ],
+          "reach": 5.0,
+          "time": 0.35
+        },
+        "lid_hub_lower_sw": {
+          "mode": "hatch",
+          "axis": [
+            -0.707107,
+            0.0,
+            -0.707107
+          ],
+          "angle": 1.2,
+          "types": [
+            "cargo-pod"
+          ],
+          "reach": 5.0,
+          "time": 0.35
+        }
+      }
+    },
+    "cargo-bay": {
+      "nodes": {
+        "BayHatch": "hatch_bay"
+      },
+      "parts": {
+        "hatch_bay": {
+          "mode": "hatch",
+          "slide": [
+            1.2,
+            0.0,
+            0.0
+          ],
+          "types": [
+            "cargo-pod"
+          ],
+          "reach": 3.0,
+          "time": 0.7
+        }
+      }
+    },
+    "fusion-reactor": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.4,
+          "speed": 1.0
+        }
+      }
+    },
+    "fusion-generator": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0
+        }
+      }
+    },
+    "cargo-landing-pad": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 4.0,
+          "speed": 1.0,
+          "always": true
+        }
+      }
+    },
+    "selector-combinator": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0,
+          "always": true,
+          "scatter": true
+        }
+      }
+    },
+    "power-switch": {
+      "clip": "working",
+      "parts": {
+        "baked": {
+          "period": 2.0,
+          "speed": 1.0,
+          "always": true,
+          "scatter": true
+        }
+      }
+    }
+  }
+}

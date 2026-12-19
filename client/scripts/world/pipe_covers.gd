@@ -24,6 +24,17 @@ const RenderReads := preload("res://scripts/world/render_reads.gd")
 const PipeInsides := preload("res://scripts/world/pipe_insides.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	return _wa_native
 
 ## On unless --pipe-covers=off.
 static var enabled := Switches.on("--pipe-covers")
@@ -54,6 +65,10 @@ static var _covers := {}
 ## [[offset from the centre facing north (tiles), way (16-way direction its pipe leaves by)], ...], each
 ## with its index in fb (the bit in a record's `covers`): [[offset, way, index], ...].
 static func ports(fb: Variant, type: String, fa: int) -> Array:
+	var n: Object = _native()
+	if n != null:
+		var res: Array = n.call(&"pipe_cover_ports", fb, type, fa)
+		return res
 	var out: Array = []
 	if not (fb is Array):
 		return out
@@ -130,6 +145,34 @@ static func model_for(pack: Dictionary) -> String:
 static func cap_from(ending: Mesh, straight: Mesh) -> ArrayMesh:
 	if ending == null or straight == null:
 		return null
+	var nat: Object = _native()
+	if nat != null:
+		var end_surfs: Array = []
+		for s in ending.get_surface_count():
+			end_surfs.append(_arrays(ending, s))
+		var str_surfs: Array = []
+		for s in straight.get_surface_count():
+			str_surfs.append(_arrays(straight, s))
+		var doubled_hint := int(ending.get_meta(PipeInsides.META, 0)) > 0 and int(straight.get_meta(PipeInsides.META, 0)) == 0
+		var extracted: Array = nat.call(&"pipe_cover_extract_cap", end_surfs, str_surfs, doubled_hint, flush_edge, CAP_EDGE_Z)
+		if extracted.is_empty():
+			return _procedural_cap(ending)
+		var out_nat := ArrayMesh.new()
+		var cpu_nat: Array = []
+		for item: Variant in extracted:
+			var pair: Array = item
+			var s_idx := int(pair[0])
+			var arr: Array = pair[1]
+			var fmt: int = ending.surface_get_format(s_idx)
+			var flg: int = fmt & (Mesh.ARRAY_FLAG_USE_2D_VERTICES | Mesh.ARRAY_FLAG_USE_8_BONE_WEIGHTS)
+			for sh in [Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT, Mesh.ARRAY_FORMAT_CUSTOM1_SHIFT,
+					Mesh.ARRAY_FORMAT_CUSTOM2_SHIFT, Mesh.ARRAY_FORMAT_CUSTOM3_SHIFT]:
+				flg |= fmt & (Mesh.ARRAY_FORMAT_CUSTOM_MASK << sh)
+			out_nat.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr, [], {}, flg)
+			out_nat.surface_set_material(out_nat.get_surface_count() - 1, ending.surface_get_material(s_idx))
+			cpu_nat.append(arr)
+		out_nat.set_meta(ModelLods.ARRAYS_META, cpu_nat)
+		return out_nat
 	var known := {}
 	var straight_dir_set := {}
 	var straight_has_rev := false
@@ -660,6 +703,10 @@ static func ghost_cap_pieces(proto_type: String, fb: Variant, extra: Dictionary,
 ## Where a record's covers go: one transform a set bit of `covers`, in the space its model is drawn in
 ## (`base`: the model's transform, facing as the entity does).
 static func places(port_list: Array, covers: int, base: Transform3D) -> Array:
+	var n: Object = _native()
+	if n != null:
+		var res: Array = n.call(&"pipe_cover_places", port_list, covers, base)
+		return res
 	var out: Array = []
 	for port: Array in port_list:
 		if covers & (1 << int(port[2])) == 0:

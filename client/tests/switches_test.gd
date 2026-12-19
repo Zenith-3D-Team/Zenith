@@ -14,6 +14,17 @@ const BridgeBsLaunch := preload("res://scripts/net/bridge_bs_launch.gd")
 var _fails := 0
 
 
+## Stands in for ui_model.gd: records the console commands a launch helper sends.
+class FakeModel:
+	extends RefCounted
+	signal command_reply(id: int, msg: Dictionary)
+	var sent: Array = []
+
+	func command(text: String) -> int:
+		sent.append(text)
+		return sent.size()
+
+
 func _check(cond: bool, what: String) -> void:
 	print(("ok   " if cond else "FAIL ") + what)
 	if not cond:
@@ -50,6 +61,55 @@ func _initialize() -> void:
 	var bs := BridgeBsLaunch.parse("sched=on, sched_send=on,bad,x=%,=on,a=b=c")
 	_check(bs == [["sched", "on"], ["sched_send", "on"]], "--bridge-bs parses key=value pairs and skips bad ones: %s" % [bs])
 	_check(BridgeBsLaunch.parse("").is_empty() and not BridgeBsLaunch.new("").active(), "--bridge-bs empty sends nothing")
+	var bs_default := BridgeBsLaunch.new("sched=on")
+	_check(bs_default.active() and bs_default.command_word() == "f3d-bs", "--bridge-bs sends /f3d-bs")
+	var perf_launch := BridgeBsLaunch.new("obs_cache_034=on,lod_opt_034=on", "--bridge-perf", "f3d-perf")
+	_check(perf_launch.active() and perf_launch.command_word() == "f3d-perf", "--bridge-perf sends /f3d-perf")
+	_check(Switches.REGISTRY.has("--bridge-perf"), "--bridge-perf is a registered switch")
+	Switches.set_test_args(PackedStringArray(["--bridge-perf=map_inval_034=on", "--bridge-bs=anchor_034=on"]))
+	var perf_from_args := BridgeBsLaunch.new("", "--bridge-perf", "f3d-perf")
+	var bs_from_args := BridgeBsLaunch.new()
+	Switches.reset_cache()
+	_check(perf_from_args._pairs == [["map_inval_034", "on"]] and bs_from_args._pairs == [["anchor_034", "on"]],
+		"--bridge-perf and --bridge-bs each read their own flag: %s %s" % [perf_from_args._pairs, bs_from_args._pairs])
+	var fake := FakeModel.new()
+	perf_launch.update(fake, true)
+	bs_default.update(fake, true)
+	perf_launch.update(fake, true)  # once per join
+	_check(fake.sent == ["/f3d-perf launch reset", "/f3d-perf obs_cache_034 on", "/f3d-perf lod_opt_034 on",
+		"/f3d-bs launch reset", "/f3d-bs sched on"],
+		"--bridge-perf sends /f3d-perf pairs, --bridge-bs /f3d-bs, each after the launch reset, once per join: %s" % [fake.sent])
+	# A normal start (no pairs, no --bridge-session): only the launch reset, once per join, again after a new welcome.
+	Switches.set_test_args(PackedStringArray([]))
+	var normal_bs := BridgeBsLaunch.new()
+	var normal_perf := BridgeBsLaunch.new("", "--bridge-perf", "f3d-perf")
+	Switches.reset_cache()
+	var fake_normal := FakeModel.new()
+	normal_bs.update(fake_normal, false)  # world not ready: nothing yet
+	for i in 2:
+		normal_bs.update(fake_normal, true)
+		normal_perf.update(fake_normal, true)
+	_check(not normal_bs.session() and fake_normal.sent == ["/f3d-bs launch reset", "/f3d-perf launch reset"],
+		"normal start sends only the launch reset, once per join: %s" % [fake_normal.sent])
+	normal_bs.on_welcome()
+	normal_bs.update(fake_normal, true)
+	_check(fake_normal.sent.size() == 3 and fake_normal.sent[2] == "/f3d-bs launch reset", "a new join sends the reset again")
+	# The belt v1 launch file (--bridge-session=on): the reset, then the pairs (the 0.3.3 optimizations off) as
+	# launch pairs, once per join.
+	Switches.set_test_args(PackedStringArray(["--belt-engine=v1", "--bridge-session=on",
+		"--bridge-bs=opt_034_master=off,anchor_034=off", "--bridge-perf=obs_cache_034=off", "--dh-narrow-inval=off"]))
+	var v1_bs := BridgeBsLaunch.new()
+	var v1_perf := BridgeBsLaunch.new("", "--bridge-perf", "f3d-perf")
+	Switches.reset_cache()
+	var fake_v1 := FakeModel.new()
+	for i in 2:
+		v1_bs.update(fake_v1, true)
+		v1_perf.update(fake_v1, true)
+	_check(v1_bs.session() and v1_perf.session() and fake_v1.sent == ["/f3d-bs launch reset",
+		"/f3d-bs launch opt_034_master off", "/f3d-bs launch anchor_034 off", "/f3d-perf launch reset",
+		"/f3d-perf launch obs_cache_034 off"],
+		"v1 launch file start sends the reset then launch pairs, once per join: %s" % [fake_v1.sent])
+	_check(Switches.REGISTRY.has("--bridge-session"), "--bridge-session is a registered switch")
 	var files: Array[String] = []
 	_collect_gd_files("res://scripts", files)
 	_check(files.size() > 50, "scanned res://scripts/ (%d .gd files)" % files.size())
@@ -80,7 +140,7 @@ func _initialize() -> void:
 	# The add-ons' own switches (their clones, outside res://; the four once in addons-src/): each is known, so a
 	# run with one logs no "unknown CLI flag" line (main.gd warns before any add-on starts). Skipped without them.
 	var addon_files: Array[String] = []
-	for add_id: String in ["cinematic-shaders", "immersive-enemies", "immersive-weather", "sprint"]:
+	for add_id: String in ["cinematic-shaders", "immersive-enemies", "immersive-weather"]:
 		var addon_dir: String = AddonSources.find(add_id)
 		if addon_dir == "":
 			print(AddonSources.skip_note(add_id))

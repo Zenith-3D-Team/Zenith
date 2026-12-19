@@ -12,7 +12,11 @@ extends SceneTree
 const TestEnv := preload("res://tests/test_env.gd")
 const ChunkView := preload("res://scripts/world/chunk_view.gd")
 const BurnerFx := preload("res://scripts/fx/burner_fx.gd")
+const SoundBank := preload("res://scripts/fx/sound_bank.gd")
+const Sfx := preload("res://scripts/fx/sfx.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
+const SoundFixtures := preload("res://tests/sound_fixtures.gd")
+const MachinePlumes := preload("res://scripts/fx/machine_plumes.gd")
 
 ## The busy world: CHUNKS x CHUNKS chunks round the origin, each with these.
 const CHUNKS := 15
@@ -118,6 +122,9 @@ func _run() -> void:
 	await _fluids(w, fl, tanks, plain)
 	await _burners(w, inserters, burner_units)
 	await _fx_scan(w, inserters)
+	await _fx_scan_slice_test(w)
+	await _fx_scan_slice_plumes_test(w)
+	await _sfx_loop_stagger_test()
 	w.queue_free()
 	await process_frame
 	print("fluids_burner_scan_test: %s (%d failures)" % ["ok" if _fails == 0 else "FAIL", _fails])
@@ -328,3 +335,269 @@ func _fx_scan(w, inserters: Dictionary) -> void:
 	await process_frame
 	BurnerFx._burners.erase(mesh)
 	BurnerFx.near_scan = was
+
+
+## (--fx-scan-slice=on|off) Multi-frame slicing, top-K per-group pre-cull, KEEP_BONUS parity, and mid-slice removal/reset.
+func _fx_scan_slice_test(w) -> void:
+	var was_slice: bool = FxScript.scan_slice
+	var was_stagger: bool = Sfx.loop_stagger
+	var was_ready: bool = SoundBank._ready
+	Sfx.loop_stagger = false  # test single-scan cold 3-voice selection parity first
+	var had_asm: bool = SoundBank._working.has("assembling-machine-2")
+	var old_asm: Variant = SoundBank._working.get("assembling-machine-2")
+	var test_path := "test/fx-scan-slice-asm2.ogg"
+	var stream_key := "%s|1" % test_path
+	var dummy_wav := AudioStreamWAV.new()
+	SoundBank._ready = true
+	SoundBank._streams[stream_key] = dummy_wav
+	var synth_loop := SoundBank.Loop.new()
+	synth_loop.sound = SoundBank.SoundDef.single(test_path, 0.5)
+	synth_loop.sound.reach = 1.0
+	synth_loop.max_per_prototype = 3
+	SoundBank._working["assembling-machine-2"] = synth_loop
+
+	var fx_old = FxScript.new()
+	fx_old.world = w
+	root.add_child(fx_old)
+	var fx_new = FxScript.new()
+	fx_new.world = w
+	root.add_child(fx_new)
+	await process_frame
+
+	# 1. Parity on cold scan (old single-frame vs sliced multi-frame)
+	FxScript.scan_slice = false
+	fx_old._scan(0.25)
+
+	FxScript.scan_slice = true
+	var slices := 0
+	fx_new._scan_step(0.25)
+	slices += 1
+	while fx_new._sl_active and slices < 64:
+		fx_new._scan_step(0.016)
+		slices += 1
+	_check(not fx_new._sl_active and slices >= 2,
+		"fx-scan-slice: busy world sliced across multiple frames (%d slices)" % slices)
+	_check(fx_new._states == fx_old._states and fx_old._states.size() > 50,
+		"fx-scan-slice: _states parity (%d vs %d)" % [fx_new._states.size(), fx_old._states.size()])
+	_check(fx_new._emitters.keys() == fx_old._emitters.keys(),
+		"fx-scan-slice: _emitters parity")
+	var keys_old: Dictionary = fx_old.sfx.active_loop_keys()
+	var keys_new: Dictionary = fx_new.sfx.active_loop_keys()
+	_check(keys_old.size() == 3 and keys_new == keys_old,
+		"fx-scan-slice: top-K pre-cull selects identical active loops (%s vs %s)" % [keys_new.keys(), keys_old.keys()])
+
+	# 2. KEEP_BONUS preservation: seed a currently-playing loop outside the nearest K and verify sliced scan preserves it
+	var near_units: Array = w.working_near(Vector2.ZERO, 40.0)
+	var far_unit := -1
+	for u in near_units:
+		var r = w.entities.get(u)
+		if r == null:
+			continue
+		var d: float = (r.pos as Vector2).length()
+		if d > 15.0 and d < 22.0 and not keys_old.has(u):
+			far_unit = int(u)
+			break
+	if far_unit >= 0:
+		# Place far_unit into voice 0 of both fx_old and fx_new as currently playing
+		for fx_inst in [fx_old, fx_new]:
+			var v0 = fx_inst.sfx._loops[0]
+			v0.key = far_unit
+			v0.path = test_path
+			v0.wanted = true
+			v0.volume = 0.5
+		FxScript.scan_slice = false
+		fx_old._scan(0.25)
+		FxScript.scan_slice = true
+		fx_new._scan_step(0.25)
+		var s2 := 1
+		while fx_new._sl_active and s2 < 64:
+			fx_new._scan_step(0.016)
+			s2 += 1
+		_check(fx_new.sfx.active_loop_keys() == fx_old.sfx.active_loop_keys(),
+			"fx-scan-slice: KEEP_BONUS hysteresis matches old (%s vs %s)" % [
+				fx_new.sfx.active_loop_keys().keys(), fx_old.sfx.active_loop_keys().keys()])
+
+	# 3. Entity vanishing mid-slice + reset() mid-slice safety
+	FxScript.scan_slice = true
+	fx_new._scan_step(0.25)
+	_check(fx_new._sl_active, "fx-scan-slice: scan active after first slice")
+	var gone_u: Variant = fx_new._sl_units[fx_new._sl_units.size() - 1]
+	var saved_rec: Variant = w.entities.get(gone_u)
+	w.entities.erase(gone_u)
+	var s3 := 0
+	while fx_new._sl_active and s3 < 64:
+		fx_new._scan_step(0.016)
+		s3 += 1
+	_check(not fx_new._sl_active and not fx_new._states.has(gone_u),
+		"fx-scan-slice: entity deleted mid-slice skipped cleanly")
+	if saved_rec != null:
+		w.entities[gone_u] = saved_rec
+
+	fx_new._scan_step(0.25)
+	_check(fx_new._sl_active, "fx-scan-slice: active before reset()")
+	fx_new.reset()
+	_check(not fx_new._sl_active and fx_new._sl_units.is_empty(),
+		"fx-scan-slice: reset() clears mid-flight slice state")
+
+	fx_old.burners.follow(null)
+	fx_new.burners.follow(null)
+	fx_old.queue_free()
+	fx_new.queue_free()
+	await process_frame
+	SoundBank._streams.erase(stream_key)
+	if had_asm:
+		SoundBank._working["assembling-machine-2"] = old_asm
+	else:
+		SoundBank._working.erase("assembling-machine-2")
+	SoundBank._ready = was_ready
+	Sfx.loop_stagger = was_stagger
+	FxScript.scan_slice = was_slice
+
+
+## Regression: with MachinePlumes.enabled = true, sliced _scan_step() must skip non-thruster legacy CPU emitters
+## while keeping thrusters, matching _scan().
+func _fx_scan_slice_plumes_test(w) -> void:
+	var was_slice: bool = FxScript.scan_slice
+	var was_plumes: bool = MachinePlumes.enabled
+	w.protos.add_entities([
+		[6, "stone-furnace", "furnace", -1.0, -1.0, 1.0, 1.0, 150, 150, 150, 2, 2],
+		[7, "thruster", "thruster", -1.5, -2.0, 1.5, 2.0, 150, 150, 200, 3, 4],
+	])
+	var u_furn := _next()
+	var u_thru := _next()
+	var c0 := Vector2i(0, 0)
+	if not w._stated.has(c0):
+		w._stated[c0] = {}
+	w._add([u_furn, 6, 3 * 256 + 128, 3 * 256 + 128, 0])
+	w._add([u_thru, 7, 6 * 256 + 128, 3 * 256 + 128, 0])
+	w.working[u_furn] = 1
+	w.working[u_thru] = 1
+	w._stated[c0][u_furn] = true
+	w._stated[c0][u_thru] = true
+
+	var fx_old = FxScript.new()
+	fx_old.world = w
+	root.add_child(fx_old)
+	var fx_new = FxScript.new()
+	fx_new.world = w
+	root.add_child(fx_new)
+	await process_frame
+
+	# With MachinePlumes.enabled = true: non-thruster emitter skipped, thruster kept (both _scan and _scan_step).
+	MachinePlumes.enabled = true
+	FxScript.scan_slice = false
+	fx_old._scan(0.25)
+	FxScript.scan_slice = true
+	fx_new._scan_step(0.25)
+	var slices := 1
+	while fx_new._sl_active and slices < 64:
+		fx_new._scan_step(0.016)
+		slices += 1
+	_check(not fx_new._sl_active, "fx-scan-slice plumes=on: sliced scan completed")
+	_check(not fx_old._emitters.has(u_furn) and fx_old._emitters.has(u_thru),
+		"fx-scan plumes=on: _scan() skips stone-furnace emitter and keeps thruster")
+	_check(not fx_new._emitters.has(u_furn) and fx_new._emitters.has(u_thru),
+		"fx-scan-slice plumes=on: _scan_step() skips stone-furnace emitter and keeps thruster")
+	_check(fx_new._emitters.keys() == fx_old._emitters.keys(),
+		"fx-scan-slice plumes=on: _emitters parity with _scan()")
+
+	# With MachinePlumes.enabled = false: both legacy emitters spawned in both paths.
+	MachinePlumes.enabled = false
+	FxScript.scan_slice = false
+	fx_old._scan(0.25)
+	FxScript.scan_slice = true
+	fx_new._scan_step(0.25)
+	slices = 1
+	while fx_new._sl_active and slices < 64:
+		fx_new._scan_step(0.016)
+		slices += 1
+	_check(fx_new._emitters.has(u_furn) and fx_new._emitters.has(u_thru),
+		"fx-scan-slice plumes=off: _scan_step() spawns both stone-furnace and thruster emitters")
+	_check(fx_new._emitters.keys() == fx_old._emitters.keys(),
+		"fx-scan-slice plumes=off: _emitters parity with _scan()")
+
+	fx_old.burners.follow(null)
+	fx_new.burners.follow(null)
+	fx_old.queue_free()
+	fx_new.queue_free()
+	await process_frame
+	w.entities.erase(u_furn)
+	w.entities.erase(u_thru)
+	w.working.erase(u_furn)
+	w.working.erase(u_thru)
+	w._stated[c0].erase(u_furn)
+	w._stated[c0].erase(u_thru)
+	MachinePlumes.enabled = was_plumes
+	FxScript.scan_slice = was_slice
+
+
+## (--sfx-loop-stagger=on|off) Starts <= 1 new loop voice per set_loops() call, Ogg starts at 0.0 (no seek),
+## WAV keeps random offset, active voices update/stop immediately, off restores multi-start.
+func _sfx_loop_stagger_test() -> void:
+	var was_stagger: bool = Sfx.loop_stagger
+	var ogg_path := "test/stagger-loop.ogg"
+	var wav_path := "test/stagger-loop.wav"
+	var ogg_key := "%s|1" % ogg_path
+	var wav_key := "%s|1" % wav_path
+	var ogg_stream := AudioStreamOggVorbis.load_from_buffer(SoundFixtures.bytes(SoundFixtures.LONG))
+	_check(ogg_stream != null, "sfx-loop-stagger: loaded valid Ogg Vorbis test fixture")
+	if ogg_stream != null:
+		ogg_stream.loop = true
+	var wav_stream := AudioStreamWAV.new()
+	wav_stream.format = AudioStreamWAV.FORMAT_8_BITS
+	wav_stream.mix_rate = 8000
+	var pcm := PackedByteArray()
+	pcm.resize(8000)  # 1.0 s WAV so random offset > 0.0 is possible
+	wav_stream.data = pcm
+	SoundBank._streams[ogg_key] = ogg_stream
+	SoundBank._streams[wav_key] = wav_stream
+
+	var sfx := Sfx.new()
+	root.add_child(sfx)
+	await process_frame
+	sfx.set_listener(Vector2.ZERO, null, 30.0)
+
+	var ogg_sources := [
+		{"key": 101, "pos": Vector3(1, 1, 0), "path": ogg_path, "volume": 0.6, "reach": 1.0, "group": "asm", "per_group": 4},
+		{"key": 102, "pos": Vector3(2, 1, 0), "path": ogg_path, "volume": 0.6, "reach": 1.0, "group": "asm", "per_group": 4},
+		{"key": 103, "pos": Vector3(3, 1, 0), "path": ogg_path, "volume": 0.6, "reach": 1.0, "group": "asm", "per_group": 4},
+	]
+	Sfx.loop_stagger = true
+	sfx.set_loops(ogg_sources)
+	_check(sfx.active_loop_keys().size() == 1, "sfx-loop-stagger=on: call 1 starts 1 voice (%d)" % sfx.active_loop_keys().size())
+	sfx.set_loops(ogg_sources)
+	_check(sfx.active_loop_keys().size() == 2, "sfx-loop-stagger=on: call 2 starts 2nd voice (%d)" % sfx.active_loop_keys().size())
+	sfx.set_loops(ogg_sources)
+	_check(sfx.active_loop_keys().size() == 3, "sfx-loop-stagger=on: call 3 starts 3rd voice (%d)" % sfx.active_loop_keys().size())
+	var all_zero := true
+	for v in sfx._loops:
+		if v.key != null and v.wanted:
+			all_zero = all_zero and is_zero_approx(float(v.start_offset))
+	_check(all_zero, "sfx-loop-stagger=on: AudioStreamOggVorbis voices start at offset 0.0")
+
+	# Stopping unwanted voices and updating active voice position still happen immediately in 1 call
+	var moved := [{"key": 101, "pos": Vector3(4, 1, 0), "path": ogg_path, "volume": 0.8, "reach": 1.0, "group": "asm", "per_group": 4}]
+	sfx.set_loops(moved)
+	_check(sfx.active_loop_keys().keys() == [101], "sfx-loop-stagger=on: unwanted voices stop immediately on 1 call")
+
+	# AudioStreamWAV keeps random offset even when loop_stagger=on
+	sfx.set_loops([])
+	var saw_nonzero_wav := false
+	for i in 8:
+		sfx.set_loops([{"key": 200 + i, "pos": Vector3(1, 1, 0), "path": wav_path, "volume": 0.6, "reach": 1.0, "group": "w", "per_group": 8}])
+		for v in sfx._loops:
+			if v.key != null and v.wanted and float(v.start_offset) > 0.001:
+				saw_nonzero_wav = true
+	_check(saw_nonzero_wav, "sfx-loop-stagger=on: AudioStreamWAV keeps O(1) random start offset")
+
+	# --sfx-loop-stagger=off restores starting all 3 voices in a single call
+	sfx.stop_all()
+	Sfx.loop_stagger = false
+	sfx.set_loops(ogg_sources)
+	_check(sfx.active_loop_keys().size() == 3, "sfx-loop-stagger=off: starts all 3 voices in 1 call (%d)" % sfx.active_loop_keys().size())
+
+	sfx.queue_free()
+	await process_frame
+	SoundBank._streams.erase(ogg_key)
+	SoundBank._streams.erase(wav_key)
+	Sfx.loop_stagger = was_stagger

@@ -38,6 +38,11 @@ end
 -- Types whose colour the player sets (the client tints their paint with it).
 local PAINTED = { locomotive = true, ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true,
   ["train-stop"] = true, ["character-corpse"] = true }
+local TURRET_TYPES = {
+  ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true, ["artillery-turret"] = true,
+}
+M.TURRET_TYPES = TURRET_TYPES
+M.TURRET_TYPE_LIST = { "ammo-turret", "electric-turret", "fluid-turret", "artillery-turret" }
 
 -- Lightweight lamp colour hint for chunk snapshots (same encoding as movers.lua's `lc`),
 -- returning 0xRRGGBB or -1 for Factorio's plain white.
@@ -272,6 +277,29 @@ local function all_extras(entity, has_unit)
 end
 
 -- What a record carries beyond its id, place and direction; painted things add their colour.
+local function turret_color(entity)
+  local ok_u, u = pcall(function() return entity.last_user end)
+  if ok_u and u then
+    local ok_uc, uc = pcall(function() return u.color end)
+    if ok_uc and uc then
+      return uc
+    end
+  end
+  local s = storage.f3d
+  local ok_un, unit = pcall(function() return entity.unit_number end)
+  if ok_un and unit and s and s.turret_colors and s.turret_colors[unit] then
+    return s.turret_colors[unit]
+  end
+  local ok_f, f = pcall(function() return entity.force end)
+  if ok_f and f then
+    local ok_fc, fc = pcall(function() return f.color end)
+    if ok_fc and fc then
+      return fc
+    end
+  end
+  return nil
+end
+
 local function extra(entity, t)
   local x = extra_of_type(entity, t)
   if PAINTED[t] then
@@ -281,6 +309,12 @@ local function extra(entity, t)
       return entity.color or (t == "train-stop" and entity.prototype.color) or nil
     end)
     if ok and c then
+      x = x or {}
+      x.col = entity_ui.color_out(c)
+    end
+  elseif TURRET_TYPES[t] and perf.on("turret_color") then
+    local c = turret_color(entity)
+    if c then
       x = x or {}
       x.col = entity_ui.color_out(c)
     end

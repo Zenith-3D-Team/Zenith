@@ -153,7 +153,7 @@ These are small, used every session, and mostly client-only:
 7. **T1**: couple and uncouple.
 8. **H1**: the autosave indicator.
 
-Status: all eight are built on `qol/batch1` (see [PROGRESS.md](../PROGRESS.md#qol-batch1)), each behind a switch, tested headless; none is checked against Factorio 2.1 yet.
+Status: all eight are built on `qol/batch1` (see [PROGRESS.md](progress/archive-0.3.x.md#qol-batch1)), each behind a switch, tested headless; none is checked against Factorio 2.1 yet.
 
 ## A second batch
 

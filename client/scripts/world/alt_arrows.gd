@@ -29,6 +29,7 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 const DropLane := preload("res://scripts/player/drop_lane.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 ## [sprite under core/graphics, size in tiles] for the three kinds: Factorio's utility sprites
 ## indication_arrow (64 px at scale 0.5) and fluid_indication_arrow(_both_ways) (48 px at 0.5).
@@ -97,6 +98,7 @@ var _icon_sigs := {}  # fluid -> Array
 var _layer_lists: Array = [[], [], []]
 var _by_fluid_lists := {}  # fluid -> Array
 var _wired_world: WorldMirror = null
+var _nat: Object = null
 var _settings_key := ""
 var _settings_timer := 0.0
 ## Arrows drawn (tests).
@@ -194,6 +196,13 @@ func refresh(camera: Camera3D) -> void:
 	_refill(camera, changed)
 
 
+func _ensure_nat() -> bool:
+	if _nat == null:
+		if NativeLibrary.ensure() and ClassDB.class_exists(&"AltIconsNative"):
+			_nat = ClassDB.instantiate(&"AltIconsNative")
+	return _nat != null
+
+
 ## Works out the dirty chunks' arrows, `budget_usec` µs' worth (at least one; all when negative);
 ## whether any changed.
 func _work_dirty(budget_usec: int) -> bool:
@@ -202,6 +211,8 @@ func _work_dirty(budget_usec: int) -> bool:
 		_all_dirty = false
 		_chunk_arrows.clear()
 		_chunk_vers.clear()
+		if _nat != null:
+			_nat.call("arrows_clear")
 		_dirty.clear()
 		_shown_key = ""
 		_last_shown.clear()
@@ -228,16 +239,21 @@ func _work_dirty(budget_usec: int) -> bool:
 		return changed
 	var t0 := Time.get_ticks_usec()
 	var done: Array = []
+	var has_nat := _ensure_nat()
 	for c in _dirty:
 		_chunk_arrows.erase(c)
 		_chunk_vers.erase(c)
 		var cv = world.chunks.get(c)
-		if cv != null:
-			var arrows := chunk_arrows(cv)
-			if not arrows.is_empty():
-				_chunk_arrows[c] = arrows
-				_chunk_vers[c] = _next_chunk_ver
-				_next_chunk_ver += 1
+		var arrows: Array = chunk_arrows(cv) if cv != null else []
+		if not arrows.is_empty():
+			var ver := _next_chunk_ver
+			_next_chunk_ver += 1
+			_chunk_arrows[c] = arrows
+			_chunk_vers[c] = ver
+			if has_nat:
+				_nat.call("arrows_set_chunk", c, ver, [arrows[0], arrows[1], arrows[2]], arrows[3])
+		elif has_nat:
+			_nat.call("arrows_erase_chunk", c)
 		changed = true
 		done.append(c)
 		if budget_usec >= 0 and Time.get_ticks_usec() - t0 > budget_usec:
@@ -324,6 +340,65 @@ func _refill(camera: Camera3D, changed: bool) -> void:
 	var swap := _last_shown
 	_last_shown = _shown_chunks
 	_shown_chunks = swap
+	if _ensure_nat():
+		var shown_xy := PackedInt32Array()
+		shown_xy.resize(_last_shown.size() * 2)
+		for i in _last_shown.size():
+			shown_xy[i * 2] = _last_shown[i].x
+			shown_xy[i * 2 + 1] = _last_shown[i].y
+		drawn = 0
+		for kind in _layers.size():
+			var mmi: MultiMeshInstance3D = _layers[kind]
+			var mm := mmi.multimesh
+			var res: Array = _nat.call("arrows_build_kind", kind, shown_xy, mm.instance_count)
+			var n := int(res[1])
+			if bool(res[0]):
+				if n == 0:
+					mm.visible_instance_count = 0
+					mmi.visible = false
+				else:
+					var cap := int(res[3])
+					if mm.instance_count != cap:
+						mm.instance_count = cap
+					mm.buffer = res[2]
+					mm.visible_instance_count = n
+					mmi.visible = true
+				layer_uploads += 1
+			else:
+				mmi.visible = maxi(mm.visible_instance_count, 0) > 0
+			drawn += n
+		for c: Vector2i in _last_shown:
+			var icons: Dictionary = _chunk_arrows[c][ICON]
+			for fluid in icons:
+				if not (icons[fluid] as Array).is_empty() and not _icon_layers.has(fluid):
+					_icon_layers[fluid] = _icon_layer(str(fluid))
+					_icon_bufs[fluid] = PackedFloat32Array()
+		var fluid_caps := {}
+		for fluid in _icon_layers:
+			fluid_caps[fluid] = (_icon_layers[fluid] as MultiMeshInstance3D).multimesh.instance_count
+		var fres: Dictionary = _nat.call("arrows_build_fluids", shown_xy, fluid_caps)
+		icons_drawn = 0
+		for fluid in _icon_layers:
+			var mmi: MultiMeshInstance3D = _icon_layers[fluid]
+			var mm := mmi.multimesh
+			var entry: Array = fres.get(fluid, [false, 0])
+			var n := int(entry[1])
+			if bool(entry[0]):
+				if n == 0:
+					mm.visible_instance_count = 0
+					mmi.visible = false
+				else:
+					var cap := int(entry[3])
+					if mm.instance_count != cap:
+						mm.instance_count = cap
+					mm.buffer = entry[2]
+					mm.visible_instance_count = n
+					mmi.visible = true
+				layer_uploads += 1
+			else:
+				mmi.visible = maxi(mm.visible_instance_count, 0) > 0
+			icons_drawn += n
+		return
 	drawn = 0
 	for kind in _layers.size():
 		var sig: Array = []

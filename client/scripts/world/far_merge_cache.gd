@@ -16,6 +16,7 @@ extends RefCounted
 const Switches := preload("res://scripts/switches.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
+const FreeLater := preload("res://scripts/world/free_later.gd")
 const LodCache := preload("res://scripts/world/lod_cache.gd")
 
 const MAGIC := "ZFMC"
@@ -48,6 +49,10 @@ static func _mb_arg(prefix: String, fallback: int) -> int:
 	return _int_arg(prefix, fallback) * 1024 * 1024
 
 
+## --cache-free-later=off: evicted meshes are dropped on the spot, as before.
+static var free_later_on := Switches.on("--cache-free-later")
+
+
 static func on() -> bool:
 	return mode == "memory" or mode == "disk"
 
@@ -64,6 +69,7 @@ class Entry:
 	var counts := {}
 	var placeholders := false
 	var bytes := 0
+	var aabb := AABB()
 
 
 var _mem := {}  # key -> Entry, least recently used first
@@ -94,6 +100,9 @@ func check_global(g: Array) -> void:
 
 
 func clear() -> void:
+	if free_later_on:
+		for k: String in _mem:
+			FreeLater.resource((_mem[k] as Entry).mesh)
 	_mem.clear()
 	bytes = 0
 
@@ -125,9 +134,18 @@ func put(e: Entry) -> void:
 	_mem[e.key] = e
 	bytes += e.bytes
 	while not _mem.is_empty() and (_mem.size() > max_count or bytes > max_bytes):
-		var oldest: String = _mem.keys()[0]
-		bytes -= (_mem[oldest] as Entry).bytes
-		_mem.erase(oldest)  # (its mesh lives on while a chunk still draws it)
+		var oldest := ""
+		if free_later_on:
+			for k: String in _mem:  # the first key: O(1), not a copy of all of them
+				oldest = k
+				break
+		else:
+			oldest = _mem.keys()[0]
+		var old: Entry = _mem[oldest]
+		bytes -= old.bytes
+		_mem.erase(oldest)
+		if free_later_on:
+			FreeLater.resource(old.mesh)  # its buffers go in a later frame's slice (the mesh lives on while a chunk still draws it)
 		evicted += 1
 
 

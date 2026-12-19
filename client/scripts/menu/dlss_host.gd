@@ -15,7 +15,8 @@ extends Node
 ## from NVIDIA's (window-test fallback); --dlss-barriers=direct hands Godot's enhanced-barrier layouts over as
 ## states instead of the COMMON bridge; --upscaler-mv=raw hands Godot's velocity buffer over as it is (its unwritten
 ## (-1, -1) pixels not filled in, motion_fill.h); --dlss-fit=off draws at the render scale as asked even above DLSS's
-## size for the mode (DLSS drew black while upscaling, perhaps for that: fit_scale()).
+## size for the mode (DLSS drew black while upscaling, perhaps for that: fit_scale()); --dlss-ortho-depth=persp|raw
+## selects orthographic depth handling (default persp).
 
 const Upscalers := preload("res://scripts/menu/upscalers.gd")
 const Switches := preload("res://scripts/switches.gd")
@@ -43,6 +44,7 @@ static var _hosts: Dictionary = {}
 var upscaler: Object = null
 var _vp: Viewport = null
 var _frames := 0
+var _watch := {}
 ## The render scale Settings asked for (before fit_scale()).
 var _asked := 1.0
 ## The window's size last seen, and frames left to refit every frame after it changed (DLSS's output follows a frame
@@ -142,7 +144,11 @@ static func fit_scale(root: Viewport, scale: float) -> float:
 	var ratio := float(ClassDB.class_call_static(DLSS_CLASS, "mode_ratio", mode))
 	var s := stats(root)
 	var output: Vector2i = s.get("output_size", Vector2i())
-	var known: bool = int(s.get("optimal_mode", -1)) == mode and s.get("optimal_for", Vector2i()) == output
+	if root is Window and (root as Window).size.x >= 32 and (root as Window).size.y >= 32:
+		output = (root as Window).size
+	elif root is SubViewport and (root as SubViewport).size.x >= 32 and (root as SubViewport).size.y >= 32:
+		output = (root as SubViewport).size
+	var known: bool = output.x >= 32 and output.y >= 32 and int(s.get("optimal_mode", -1)) == mode and s.get("optimal_for", Vector2i()) == output
 	var none := Vector2i()
 	return fit(scale, ratio, output, s.get("optimal_size", none) if known else none,
 		s.get("min_size", none) if known else none, s.get("max_size", none) if known else none, quality == "custom")
@@ -265,14 +271,21 @@ func _use(vp: Viewport, scale: float) -> bool:
 	upscaler.call("set_jitter_sign", 1 if jitter == "flip" else (2 if jitter == "flip-y" else 0))
 	upscaler.call("set_barrier_mode", 1 if Switches.value("--dlss-barriers") == "direct" else 0)
 	upscaler.call("set_fill_motion_vectors", Switches.value("--upscaler-mv") != "raw")
+	if upscaler.has_method("set_skip_reactive"):
+		upscaler.call("set_skip_reactive", Switches.on("--upscaler-look-fix", true))
+	if upscaler.has_method("set_ortho_depth_mode"):
+		upscaler.call("set_ortho_depth_mode", 1 if Switches.value("--dlss-ortho-depth") == "raw" else 0)
 	upscaler.call("set_fit_render_size", Switches.value("--dlss-fit") != "off")
 	if not bool(upscaler.call("is_attached")):
 		if vp == null or not bool(upscaler.call("attach", vp, nvidia_dir())):
 			_fail("NVIDIA DLSS couldn't attach to the window (%s)" % runtime_problem())
 			return false
 		_frames = 0
+		_watch.clear()
 		print("Upscaling: NVIDIA DLSS through the engine hook (Zenith's Streamline and NVIDIA's DLSS %s from %s)"
 			% [str(ClassDB.class_call_static(DLSS_CLASS, "dlss_file_version", nvidia_dir())), nvidia_dir()])
+	else:
+		_watch["streak"] = 0
 	_asked = scale
 	_vp = vp
 	upscaler.call("set_render_scale", fit_scale(vp, scale))
@@ -288,6 +301,7 @@ func _stop(next_mode := Viewport.SCALING_3D_MODE_BILINEAR) -> void:
 		if _vp != null and is_instance_valid(_vp) and int(_vp.scaling_3d_mode) == SCALING_3D_MODE_CUSTOM:
 			_vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR if int(next_mode) == SCALING_3D_MODE_CUSTOM else next_mode
 		upscaler.call("detach")
+	_watch.clear()
 	set_process(false)
 
 
@@ -298,8 +312,18 @@ func _fail(why: String) -> void:
 		print("Upscaling: %s: FSR 2.2 this run" % why)
 
 
-## Gives up (FSR 2.2 for the run) when Streamline couldn't start or nothing has been evaluated for a while; keeps
-## the render scale fitted to DLSS's exact sizes once it has said them (and after a resize or a mode change).
+func _fallback(why: String, s: Dictionary) -> void:
+	print("Upscaling: %s fallback stats=%s" % [why, s])
+	_fail(why)
+	_stop(Viewport.SCALING_3D_MODE_FSR2)
+	var settings: GDScript = load("res://scripts/menu/settings.gd")
+	if _vp is Window:
+		settings.apply_window_scales(_vp as Window)
+
+
+## Gives up (FSR 2.2 for the run) when Streamline couldn't start, nothing has been evaluated at startup, or
+## mid-play evaluate stalls/fails across consecutive 30-frame checks (--upscaler-watchdog=off: startup only);
+## keeps the render scale fitted to DLSS's exact sizes once it has said them (and after a resize or a mode change).
 func _process(_delta: float) -> void:
 	if upscaler == null or not bool(upscaler.call("is_attached")):
 		set_process(false)
@@ -315,15 +339,23 @@ func _process(_delta: float) -> void:
 		_refit()
 	if _frames % 30 != 0:
 		return
-	var s: Dictionary = upscaler.call("stats")
+	var raw: Variant = upscaler.call("stats")
+	var s: Dictionary = raw if raw is Dictionary else {}
 	var evaluated := int(s.get("evaluated", 0))
-	if bool(s.get("gave_up", false)) or (evaluated == 0 and _frames >= GIVE_UP_FRAMES and int(s.get("frames", 0)) > 0):
-		_fail("NVIDIA DLSS stopped (%s)" % str(s.get("problem", "nothing drawn")))
-		_stop()
-		var settings: GDScript = load("res://scripts/menu/settings.gd")
-		if _vp is Window:
-			settings.apply_window_scales(_vp as Window)
+	var active_frames := int(s.get("frames", 0)) - int(s.get("skipped_tiny", 0))
+	if bool(s.get("gave_up", false)) or (evaluated == 0 and _frames >= GIVE_UP_FRAMES and active_frames > 0):
+		_fallback("NVIDIA DLSS stopped (%s)" % str(s.get("problem", "nothing drawn")), s)
 		return
+	if Upscalers.watchdog_enabled():
+		var watch_s := s
+		var tiny := int(s.get("skipped_tiny", 0))
+		if tiny > 0:
+			watch_s = s.duplicate()
+			watch_s["oversized"] = int(s.get("oversized", 0)) + tiny
+		var mid_why := Upscalers.watchdog_step(_watch, watch_s, "evaluated", "NVIDIA DLSS", "oversized")
+		if mid_why != "":
+			_fallback(mid_why, s)
+			return
 	_refit()
 
 

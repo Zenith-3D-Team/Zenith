@@ -12,8 +12,14 @@ local pedia = require("scripts.pedia")
 local planners = require("scripts.planners")
 local budget = require("scripts.budget")
 local perf = require("scripts.perf")
+local change_detect = require("scripts.change_detect")
 
 local M = {}
+
+local function cev034()
+  local f = perf.F
+  return f ~= nil and f.opt_034_master == true and f.circuit_ev_034 == true
+end
 
 local STATUS_INTERVAL = 60
 local TECHS_PER_MESSAGE = 40
@@ -333,24 +339,192 @@ local function note_finished(tech)
   s.research_status_due = true
 end
 
--- Research finished or was undone: the tree, and what can be hand-crafted, need sending again.
-function M.on_research_changed(event)
-  storage.f3d.techs_dirty = true
-  -- (belt_sim_sched.lua: every drill's rate and productivity measured again at the next tick.)
-  storage.f3d_research_n = (storage.f3d_research_n or 0) + 1
-  crafting.invalidate()
-  local tech = event.research
-  if event.name == defines.events.on_research_finished and tech and storage.f3d.client
-      and tech.force.name == force().name then
-    note_finished(tech)
+local function event_force(event)
+  if not event then
+    return nil
+  end
+  local f = event.force
+  if f then
+    return f
+  end
+  local r = event.research
+  if type(r) == "table" or (r ~= nil and type(r) ~= "string") then
+    return read(r, "force")
+  end
+  return nil
+end
+
+local function same_force(ev_force, my_force)
+  if not ev_force or not my_force then
+    return true
+  end
+  return ev_force == my_force or ev_force.name == my_force.name
+end
+
+-- Wakes belt simulation and records the narrowed research effect category in storage.
+function M.on_effect_wake(kind, ev_force, tech)
+  if storage then
+    storage.f3d_research_kind = kind
+    storage.f3d_research_force = ev_force and ev_force.name or nil
+  end
+  local bs = package.loaded["scripts.belt_sim"]
+  -- Labs change state on every research change, even one whose effects classify as "none".
+  if bs and bs.on_research_labs then
+    bs.on_research_labs()
+  end
+  if kind == nil or kind == "none" then
+    return
+  end
+  if storage and not (storage.f3d and storage.f3d.extra) then
+    storage.f3d_research_n = (storage.f3d_research_n or 0) + 1
+  end
+  if bs then
+    if bs.on_research_effect then
+      bs.on_research_effect(kind, ev_force, tech)
+    elseif bs.on_world_mutated then
+      bs.on_world_mutated(nil, "research")
+    end
   end
 end
 
+-- Research finished or was undone: the tree, and what can be hand-crafted, need sending again.
+function M.on_research_changed(event)
+  if not cev034() then
+    storage.f3d.techs_dirty = true
+    -- (belt_sim_sched.lua: every drill's rate and productivity measured again at the next tick.)
+    if not (storage.f3d and storage.f3d.extra) then
+      storage.f3d_research_n = (storage.f3d_research_n or 0) + 1
+    end
+    crafting.invalidate()
+    local tech = event.research
+    if event.name == defines.events.on_research_finished and tech and storage.f3d.client
+        and tech.force.name == force().name then
+      note_finished(tech)
+    end
+    return
+  end
+  local my_force = force()
+  local ev_force = event_force(event)
+  if not same_force(ev_force, my_force) then
+    return
+  end
+  local s = storage and storage.f3d or nil
+  if s then
+    s.techs_dirty = true
+    s.research_status_due = true
+  end
+  crafting.invalidate()
+  local tech = event and event.research or nil
+  if event and event.name == defines.events.on_research_finished and tech and s and s.client then
+    note_finished(tech)
+  end
+  local ev_kind = (event and event.name == defines.events.on_research_reversed) and "reversed" or "finished"
+  local kind = change_detect.classify_research(tech, ev_kind)
+  M.on_effect_wake(kind, ev_force or my_force, tech)
+end
+
+local function on_research_queue_changed(event)
+  if not cev034() then
+    return
+  end
+  local my_force = force()
+  if not same_force(event_force(event), my_force) then
+    return
+  end
+  if storage and storage.f3d then
+    storage.f3d.research_status_due = true
+  end
+  -- A started research wakes idle labs (legacy: mut_bs(nil, "research") woke every anchor).
+  local bs = package.loaded["scripts.belt_sim"]
+  if bs and bs.on_research_labs then
+    bs.on_research_labs()
+  end
+end
+
+local function on_research_cancelled(event)
+  if not cev034() then
+    return
+  end
+  local my_force = force()
+  local ev_force = event_force(event)
+  if not same_force(ev_force, my_force) then
+    return
+  end
+  if storage and storage.f3d then
+    storage.f3d.techs_dirty = true
+    storage.f3d.research_status_due = true
+  end
+  local kind = change_detect.classify_research(nil, "research_cancelled")
+  M.on_effect_wake(kind, ev_force or my_force, nil)
+end
+
+local function make_reset_handler(reset_kind)
+  return function(event)
+    if not cev034() then
+      return
+    end
+    local my_force = force()
+    local ev_force = event_force(event)
+    if not same_force(ev_force, my_force) then
+      return
+    end
+    if storage and storage.f3d then
+      storage.f3d.techs_dirty = true
+      storage.f3d.research_status_due = true
+    end
+    crafting.invalidate()
+    local kind = change_detect.classify_research(nil, reset_kind)
+    M.on_effect_wake(kind, ev_force or my_force, nil)
+  end
+end
+
+local hooked_events = {}
+local function hook_event(id, fn)
+  if not id then
+    return
+  end
+  local cur = script.get_event_handler and script.get_event_handler(id) or nil
+  if cur and cur == hooked_events[id] then
+    return
+  end
+  local before = cur
+  local function wrapper(event)
+    if before then
+      before(event)
+    end
+    fn(event)
+  end
+  hooked_events[id] = wrapper
+  script.on_event(id, wrapper)
+end
+
 function M.register()
-  script.on_event({
-    defines.events.on_research_finished,
-    defines.events.on_research_reversed,
-  }, M.on_research_changed)
+  hook_event(defines.events.on_research_finished, M.on_research_changed)
+  hook_event(defines.events.on_research_reversed, M.on_research_changed)
+  local ok_rs, id_rs = pcall(function() return defines.events.on_research_started end)
+  if ok_rs and id_rs then
+    hook_event(id_rs, on_research_queue_changed)
+  end
+  local ok_rc, id_rc = pcall(function() return defines.events.on_research_cancelled end)
+  if ok_rc and id_rc then
+    hook_event(id_rc, on_research_cancelled)
+  end
+  local ok_rq, id_rq = pcall(function() return defines.events.on_research_queued end)
+  if ok_rq and id_rq then
+    hook_event(id_rq, on_research_queue_changed)
+  end
+  local ok_rm, id_rm = pcall(function() return defines.events.on_research_moved end)
+  if ok_rm and id_rm then
+    hook_event(id_rm, on_research_queue_changed)
+  end
+  local ok_fr, id_fr = pcall(function() return defines.events.on_force_reset end)
+  if ok_fr and id_fr then
+    hook_event(id_fr, make_reset_handler("force_reset"))
+  end
+  local ok_tr, id_tr = pcall(function() return defines.events.on_technology_effects_reset end)
+  if ok_tr and id_tr then
+    hook_event(id_tr, make_reset_handler("technology_effects_reset"))
+  end
 end
 
 function M.tick()
@@ -376,7 +550,14 @@ function M.tick()
       planners.send_initial()
     end
   elseif (game.tick + 37) % STATUS_INTERVAL == 0 then
-    send_status()
+    if not cev034() then
+      send_status()
+    else
+      local f = force()
+      if f and f.current_research ~= nil then
+        send_status()
+      end
+    end
   end
 end
 

@@ -12,6 +12,7 @@ extends RefCounted
 
 const BpString := preload("res://scripts/ui/factorio/bp_string.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 ## A string goes to the mod in parts of this many characters (a datagram holds 64 KB).
 const PART := 8000
@@ -60,10 +61,7 @@ func handle(msg: Dictionary) -> bool:
 				cb.call({}, "", {"i": int(msg.get("i", 0)), "item": str(msg.get("item", ""))})
 			stack_written.emit(q, int(msg.get("i", 0)), str(msg.get("item", "")), int(msg.get("new", 0)) == 1)
 		"bpl":
-			var list: Array = []
-			for r in Wire.array(msg.get("l")):
-				if r is Array and r.size() >= 4:
-					list.append([int(r[0]), str(r[1]), str(r[2]), Wire.array(r[3])])
+			var list: Array = UiCore.get_instance().planner_parse_bpl(msg.get("l"))
 			if str(msg.get("src", "")) == "player":
 				player_library = list
 				player_name = str(msg.get("who", ""))
@@ -81,10 +79,7 @@ func handle(msg: Dictionary) -> bool:
 				_last_what = what
 				history_added.emit(h, what)
 		"quals":
-			qualities = []
-			for r in Wire.array(msg.get("l")):
-				if r is Array and r.size() >= 3:
-					qualities.append([str(r[0]), int(r[1]), int(r[2]) == 1])
+			qualities = UiCore.get_instance().planner_parse_quals(msg.get("l"))
 			qualities_changed.emit()
 		_:
 			return false
@@ -100,11 +95,7 @@ func _on_part(msg: Dictionary) -> void:
 		return
 	_parts.erase(q)
 	_asked.erase(q)
-	var keys := got.keys()
-	keys.sort()
-	var text := ""
-	for k in keys:
-		text += str(got[k])
+	var text: String = UiCore.get_instance().planner_join_parts(got)
 	var record := BpString.decode(text) if text != "" else {}
 	if not record.is_empty() and BpString.version_of(record) != 0:
 		version = BpString.version_of(record)
@@ -172,10 +163,11 @@ func write(slot: int, record: Variant, callback := Callable()) -> int:
 		Bridge.send({"t": "bp_set", "q": q, "i": slot, "s": text})
 		return q
 	_next_upload += 1
-	var n := ceili(text.length() / float(PART))
+	var parts: PackedStringArray = UiCore.get_instance().planner_split_parts(text, PART)
+	var n := parts.size()
 	for k in n:
 		Bridge.send({"t": "bp_set", "q": q, "i": slot, "id": _next_upload, "part": k + 1, "parts": n,
-			"d": text.substr(k * PART, PART)})
+			"d": parts[k]})
 	return q
 
 
@@ -203,13 +195,7 @@ func redo(h: int) -> void:
 
 ## The qualities the force has, in order: [name, ...] (at least "normal").
 func unlocked_qualities() -> Array:
-	var out: Array = []
-	for q in qualities:
-		if q[2]:
-			out.append(q[0])
-	if out.is_empty():
-		out.append("normal")
-	return out
+	return UiCore.get_instance().planner_unlocked_qualities(qualities)
 
 
 ## A new empty record of a kind, stamped with the game's version when one is known.

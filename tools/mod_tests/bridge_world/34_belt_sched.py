@@ -9,7 +9,14 @@
 fresh_world()
 sc_bs = g.package.loaded["scripts.belt_sim"]
 sc_mod = g.package.loaded["scripts.belt_sim_sched"]
+sc_opts = g.package.loaded["scripts.belt_sim_options"]
 ST = g.defines.entity_status
+
+check(sc_opts.OPTIONS["sched"] is True and sc_opts.OPTIONS["sched_send"] is True
+      and sc_opts.OPTIONS["sched_noread"] is True and sc_opts.OPTIONS["sched_observe"] is False
+      and sc_opts.OPTIONS["sched_status_lazy"] is True and sc_opts.OPTIONS["sched_world"] is True
+      and sc_opts.OPTIONS["sched_mach"] is False,
+      "sched defaults: sched/sched_send/sched_noread/sched_status_lazy/sched_world=true, sched_observe/sched_mach=false")
 
 
 def sc_opt(param):
@@ -120,16 +127,24 @@ drills.append(d1)
 run(60, hello)
 take()
 
-# 1. Off (the default): the drill polled as before, no schedule kept or sent.
+# 1. Off: the drill polled as before, no schedule kept or sent. (sched_world off to test per-client b.src.)
+sc_opt("sched_world off")
+sc_opt("sched off")
+sc_opt("sched_send off")
+sc_opt("sched_noread off")
+tick(2)
+take()
 c0 = counts()
 run(240, hello)
 off_msgs = take()
 check(g.storage.f3d.bs.src is None and not any(sched_of(off_msgs).values()) and counts()["sched_polls_skipped"] == c0["sched_polls_skipped"],
-      f"sched off (the default): nothing kept or sent, the drill polled: {counts()}")
+      f"sched off: nothing kept or sent, the drill polled: {counts()}")
 check(len(sl_uids(off_msgs) & {u for _, u in d1.puts}) >= 1, "sched off: the drill's puts reach the client in sl as before")
 
 # 2. On, a steady drill: one arm, then one check a put, every one a hit; its puts still reach the client in sl.
 sc_opt("sched on")
+sc_opt("sched_send off")
+sc_opt("sched_noread off")
 c0 = counts()
 puts0 = len(d1.puts)
 run(1200, hello)
@@ -152,6 +167,7 @@ check(c1["sched_watch_skipped"] > c0["sched_watch_skipped"], "sched: the drop be
 
 # 3. sched_send: ss with the lane, sv on the 1st, 2nd, 4th ... events, the beat.
 sc_opt("sched_send on")
+sc_opt("sched_noread off")
 send({"t": "bye"})
 tick(2)
 take()
@@ -251,11 +267,24 @@ check(c1["sched_carry"] > c0["sched_carry"] and c1["sched_hit"] - c0["sched_hit"
 sc_opt("sched_cap default")
 
 # 8. Research finished: every source measured again.
+# (Legacy: the tick re-measures every source on a research_n bump, sched_research. circuit_ev_034 off, the "Zenith
+# (belt v1)" launch file's setting. With it on (0.3.3 default) the research is classified and drills/machines are
+# invalidated by kind (apply_research_effect): checked after, and per kind in slice 72 Case 4b.)
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "circuit_ev_034 off"}))
 c0 = counts()
 F["raise"]("on_research_finished", lua.table_from({"research": None, "by_script": True}))
 run(60, hello)
 check(counts()["sched_checks"] > c0["sched_checks"] and int(sc_bs.counts.sched_research or 0) >= 1,
       "sched: research finished re-arms the sources (measured again)")
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "circuit_ev_034 default"}))
+c0 = counts()
+F["raise"]("on_research_finished", lua.table_from({"research": None, "by_script": True}))
+run(60, hello)
+rs_seen = lua.eval("function() local b = storage.f3d.bs; local rn = storage.f3d_research_n or 0; "
+                   "return rn > 0 and b.effect_rn == rn and b.src_rn == rn end")()
+check(g.storage.f3d_research_kind == "all" and bool(rs_seen) and counts()["sched_checks"] > c0["sched_checks"],
+      f"sched + circuit_ev_034: an unknown research (kind {g.storage.f3d_research_kind}) reaches the sources "
+      f"(effect_rn/src_rn stamped {rs_seen}) and they are checked again")
 
 # 8b. Ore run out (status no_minable_resources, progress standing): off, backed off; the drill mined: its sources gone.
 dz = Drill(SX + 40, SY)
@@ -365,6 +394,270 @@ check(dp_puts >= 38 and dp_miss <= 4 and all_hits + dp_held >= all_puts - 6,
       f"sched: a drill with productivity: both bars' puts predicted, one miss at most a read both wrap on (its puts {dp_puts}; "
       f"all puts {all_puts}, hits {all_hits}, held {dp_held}, misses {dp_miss})")
 
+# 8e-8g test the legacy drill scheduler (drop lane/position learned from where the first item appears, find_new):
+# drill_sched_034 off, the "Zenith (belt v1)" launch file's setting. With it on (0.3.3 default) a drill's drop spot
+# comes from the game's insert-position query and holds/blocks use can_insert_at: covered by slice 72 Case 3a/3b
+# (lp from the query, hold without a dropped item -> sched_lost, can_insert_at false keeps BLOCKED, freed spot wakes).
+sc_opt("drill_sched_034 off")
+# 8e. sched_hold_prog: e.hold and M.BLOCKED on a full n == 4 lane where lane count stays 4 while mining_progress moves.
+src_extra_lua = lua.eval("function(u, k) local b = storage.f3d.bs; local e = b and b.src and b.src[u * 8 + k]; "
+                         "if not e then return nil end; return {e.s, e.hold or 0, e.ux or 0, e.lp or -1, e.bn or -1, e.ev or 0} end")
+
+
+def src_extra(u, k):
+    t = src_extra_lua(u, k)
+    return [t[i] for i in range(1, 7)] if t else None
+
+
+def clear_lane(belt, line):
+    contents = belt.get_transport_line(line).get_detailed_contents()
+    uids = [int(contents[i].unique_id) for i in range(1, len(contents) + 1)]
+    for u in uids:
+        F.take_from_belt(belt, line, u)
+
+
+def pack_lane_to(belt, line, count, base_pos=0.05, step_pos=0.10):
+    clear_lane(belt, line)
+    placed = []
+    for k in range(count):
+        Drill.uid += 1
+        F.put_on_belt(belt, line, "iron-ore", base_pos + k * step_pos, Drill.uid)
+        placed.append(Drill.uid)
+    return placed
+
+
+for hold_prog_on in (True, False):
+    sc_opt("sched_status_lazy off")
+    sc_opt("sched_hold_prog " + ("on" if hold_prog_on else "off"))
+    dh = Drill(SX + 16, SY + 16 + (0 if hold_prog_on else 6), rate=1 / 40, pos=0.44)
+    drills.append(dh)
+    dh_u = int(dh.e.unit_number)
+    dh_sid = dh_u * 8 + 1
+    run(160, hello)
+    take()
+    s0 = src_of(dh_u, 1)
+    check(s0 is not None and s0[0] == 0 and s0[3] > 0,
+          f"sched_hold_prog={hold_prog_on}: drill armed and running: {s0}")
+    # Enter e.hold with lane packed to n == 4 (all positions < dh.pos = 0.44 so belt stays front-first sorted)
+    while not dh.pending:
+        run(1, hello)
+    dh.mode = "blocked"
+    packed = pack_lane_to(dh.belt, dh.line, 4)
+    run(4, hello)
+    take()
+    ex = src_extra(dh_u, 1)
+    check(ex is not None and ex[1] > 0 and ex[4] == 4,
+          f"sched_hold_prog={hold_prog_on}: entered e.hold with bn=4: {ex}")
+    # Drop one new item while removing one old item so lane count stays 4 and mining_progress advances
+    F.take_from_belt(dh.belt, dh.line, packed[0])
+    dh.mode = "working"
+    puts_before = len(dh.puts)
+    run(10, hello)
+    msgs = take()
+    dropped_uid = dh.puts[puts_before][1]
+    ex_after = src_extra(dh_u, 1)
+    sv_uids = {r[6] for r in sched_of(msgs)["sv"] if r[0] == dh_sid}
+    if hold_prog_on:
+        check(ex_after is not None and ex_after[1] == 0 and (dropped_uid in sv_uids or dropped_uid in sl_uids(msgs)),
+              f"sched_hold_prog=on: e.hold wakes on progress with n==4 (ex={ex_after}, uid={dropped_uid}, sv={sv_uids})")
+    else:
+        check(ex_after is not None and ex_after[1] > 0 and dropped_uid not in sv_uids,
+              f"sched_hold_prog=off: e.hold stays asleep with n==4 (ex={ex_after}, sv={sv_uids})")
+    # Now enter M.BLOCKED with n == 4 (hold for > HOLD_TICKS = 60)
+    while not dh.pending:
+        run(1, hello)
+    dh.mode = "blocked"
+    packed2 = pack_lane_to(dh.belt, dh.line, 4)
+    run(75, hello)
+    take()
+    ex_b = src_extra(dh_u, 1)
+    check(ex_b is not None and ex_b[0] == 1 and ex_b[4] == 4,
+          f"sched_hold_prog={hold_prog_on}: transitioned to M.BLOCKED with bn=4: {ex_b}")
+    F.take_from_belt(dh.belt, dh.line, packed2[0])
+    dh.mode = "working"
+    puts_before2 = len(dh.puts)
+    run(14, hello)
+    msgs2 = take()
+    dropped_uid2 = dh.puts[puts_before2][1]
+    ex_b2 = src_extra(dh_u, 1)
+    sv_uids2 = {r[6] for r in sched_of(msgs2)["sv"] if r[0] == dh_sid}
+    if hold_prog_on:
+        check(ex_b2 is not None and ex_b2[0] == 0 and (dropped_uid2 in sv_uids2 or dropped_uid2 in sl_uids(msgs2)),
+              f"sched_hold_prog=on: M.BLOCKED wakes on progress with n==4 (ex={ex_b2}, uid={dropped_uid2}, sv={sv_uids2})")
+    else:
+        check(ex_b2 is not None and ex_b2[0] == 1 and dropped_uid2 not in sv_uids2,
+              f"sched_hold_prog=off: M.BLOCKED stays asleep with n==4 (ex={ex_b2}, sv={sv_uids2})")
+    drills.remove(dh)
+    F["raise"]("script_raised_destroy", lua.table_from({"entity": dh.e}))
+    dh.e.destroy()
+sc_opt("sched_hold_prog default")
+sc_opt("sched_status_lazy default")
+
+# 8f. sched_find_newest in find_new(): passing item at e.lp (d = 0) + pushed-back drop (d > 96), same-kind and mixed-kind.
+def wait_pow2_put(drill, unit, base_pos):
+    """Advance normal puts at base_pos until the next put's ev+1 is a power of 2 <= 16 (so sv is emitted)."""
+    drill.pos = base_pos
+    for _ in range(20):
+        ev_n = src_extra(unit, 1)[5]
+        nxt = ev_n + 1
+        if nxt <= 16 and (nxt & (nxt - 1)) == 0:
+            break
+        while not drill.pending:
+            run(1, hello)
+        clear_lane(drill.belt, drill.line)
+        run(10, hello)
+        take()
+    while not drill.pending:
+        run(1, hello)
+
+
+for find_newest_on in (True, False):
+    sc_opt("sched_status_lazy off")
+    sc_opt("sched_find_newest " + ("on" if find_newest_on else "off"))
+    df = Drill(SX + 26, SY + 16 + (0 if find_newest_on else 6), rate=1 / 40, pos=0.25)
+    drills.append(df)
+    df_u = int(df.e.unit_number)
+    df_sid = df_u * 8 + 1
+    run(160, hello)
+    take()
+    ex0 = src_extra(df_u, 1)
+    check(ex0 is not None and ex0[0] == 0 and ex0[3] == 64,
+          f"sched_find_newest={find_newest_on}: drill learned lp=64: {ex0}")
+    # Case 1: same-kind iron-ore passing at lp (0.25, d=0, older uid) while drill drops pushed back at 0.70 (pos=179, d=115 > 96)
+    wait_pow2_put(df, df_u, 0.25)
+    clear_lane(df.belt, df.line)
+    Drill.uid += 1
+    u_pass = Drill.uid
+    F.put_on_belt(df.belt, df.line, "iron-ore", 0.25, u_pass)
+    df.pos = 0.70
+    puts_b = len(df.puts)
+    run(10, hello)
+    msgs = take()
+    u_drill = df.puts[puts_b][1]
+    picked = [r[6] for r in sched_of(msgs)["sv"] if r[0] == df_sid]
+    if find_newest_on:
+        check(u_drill in picked and u_pass not in picked,
+              f"sched_find_newest=on same-kind: picked newest pushed-back drop {u_drill} over passing {u_pass} ({picked})")
+    else:
+        check(u_pass in picked and u_drill not in picked,
+              f"sched_find_newest=off same-kind: reproduced passing pick {u_pass} over {u_drill} ({picked})")
+    # Case 2: mixed-kind copper-plate at lp (0.25, d=0, HIGHER uid) + drill's iron-ore at 0.70 (d=115 > 96)
+    wait_pow2_put(df, df_u, 0.25)
+    clear_lane(df.belt, df.line)
+    u_copper = Drill.uid + 100
+    F.put_on_belt(df.belt, df.line, "copper-plate", 0.25, u_copper)
+    df.pos = 0.70
+    puts_b2 = len(df.puts)
+    run(10, hello)
+    msgs2 = take()
+    u_drill2 = df.puts[puts_b2][1]
+    Drill.uid = max(Drill.uid, u_copper)
+    picked2 = [r[6] for r in sched_of(msgs2)["sv"] if r[0] == df_sid]
+    if find_newest_on:
+        check(u_drill2 in picked2 and u_copper not in picked2,
+              f"sched_find_newest=on mixed-kind: filtered by itn, picked iron-ore {u_drill2} over higher-uid copper {u_copper} ({picked2})")
+    else:
+        check(u_copper in picked2 and u_drill2 not in picked2,
+              f"sched_find_newest=off mixed-kind: reproduced copper pick {u_copper} over {u_drill2} ({picked2})")
+    # Case 3: no passing item, only pushed-back iron-ore at 0.70 (d=115 > 96) -> off misses completely, on hits
+    wait_pow2_put(df, df_u, 0.25)
+    clear_lane(df.belt, df.line)
+    df.pos = 0.70
+    puts_b3 = len(df.puts)
+    run(10, hello)
+    msgs3 = take()
+    u_drill3 = df.puts[puts_b3][1]
+    picked3 = [r[6] for r in sched_of(msgs3)["sv"] if r[0] == df_sid]
+    if find_newest_on:
+        check(u_drill3 in picked3,
+              f"sched_find_newest=on d>96: hit pushed-back drop {u_drill3} ({picked3})")
+    else:
+        check(u_drill3 not in picked3,
+              f"sched_find_newest=off d>96: reproduced d>96 miss for {u_drill3} ({picked3})")
+    drills.remove(df)
+    F["raise"]("script_raised_destroy", lua.table_from({"entity": df.e}))
+    df.e.destroy()
+
+# 8g. sched_find_newest wrapped + blocked: passing u > e.ux item while waiting_for_space_in_destination.
+for find_newest_on in (True, False):
+    sc_opt("sched_status_lazy off")
+    sc_opt("sched_find_newest " + ("on" if find_newest_on else "off"))
+    dw = Drill(SX + 36, SY + 16 + (0 if find_newest_on else 6), rate=1 / 40, pos=0.44)
+    drills.append(dw)
+    dw_u = int(dw.e.unit_number)
+    dw_sid = dw_u * 8 + 1
+    run(160, hello)
+    take()
+    wait_pow2_put(dw, dw_u, 0.44)
+    dw.mode = "blocked"
+    clear_lane(dw.belt, dw.line)
+    ux_before = src_extra(dw_u, 1)[2]
+    Drill.uid += 1
+    u_pass_w = Drill.uid
+    F.put_on_belt(dw.belt, dw.line, "iron-ore", 0.44, u_pass_w)
+    run(10, hello)
+    msgs_w = take()
+    ex_w = src_extra(dw_u, 1)
+    sv_w = [r for r in sched_of(msgs_w)["sv"] if r[0] == dw_sid]
+    if find_newest_on:
+        check(ex_w is not None and ex_w[1] > 0 and ex_w[2] == ux_before and all(r[6] != u_pass_w for r in sv_w),
+              f"sched_find_newest=on wrapped+blocked: entered e.hold without false hit or ux bump (ex={ex_w}, ux0={ux_before}, sv={sv_w})")
+    else:
+        check(ex_w is not None and ex_w[1] == 0 and ex_w[2] >= u_pass_w and any(r[6] == u_pass_w for r in sv_w),
+              f"sched_find_newest=off wrapped+blocked: reproduced false hit on passing item (ex={ex_w}, sv={sv_w})")
+    drills.remove(dw)
+    F["raise"]("script_raised_destroy", lua.table_from({"entity": dw.e}))
+    dw.e.destroy()
+sc_opt("sched_find_newest default")
+sc_opt("sched_status_lazy default")
+sc_opt("drill_sched_034 default")
+
+# 8h. sched_status_lazy (default on): steady hits defer ent.status until `not bu` (zero .status reads on steady wrapped hits),
+# while Belt v1 (`ss=1` without `sp`/`spm`/`spl`) pays zero schedule overhead under sched_observe=false.
+slz_d = Drill(SX + 42, SY + 16, rate=1 / 40, pos=0.25)
+drills.append(slz_d)
+run(160, hello)
+take()
+slz_reads = lua.eval("""
+function(d_u)
+  local raw_e = storage.f3d.bs.actors[d_u][1]
+  local mt = getmetatable(raw_e)
+  local n = 0
+  local wrap = setmetatable({}, {
+    __index = function(_, k)
+      if k == "status" then n = n + 1 end
+      return raw_e[k]
+    end,
+    __newindex = function(_, k, v) raw_e[k] = v end,
+  })
+  storage.f3d.bs.actors[d_u][1] = wrap
+  return function(reset)
+    local cur = n
+    if reset then n = 0 end
+    return cur
+  end, function()
+    storage.f3d.bs.actors[d_u][1] = raw_e
+  end
+end
+""")
+slz_cnt, slz_restore = slz_reads(int(slz_d.e.unit_number))
+sc_opt("sched_status_lazy on")
+slz_cnt(True)
+run(180, hello)
+take()
+lazy_status_reads = slz_cnt(True)
+sc_opt("sched_status_lazy off")
+run(180, hello)
+take()
+eager_status_reads = slz_cnt(True)
+slz_restore()
+sc_opt("sched_status_lazy default")
+check(lazy_status_reads == 0 and eager_status_reads >= 3,
+      f"sched_status_lazy: steady hits skip ent.status reads (lazy={lazy_status_reads} vs eager={eager_status_reads})")
+drills.remove(slz_d)
+F["raise"]("script_raised_destroy", lua.table_from({"entity": slz_d.e}))
+slz_d.e.destroy()
+
 # 9. Two clients: each its own schedule; the second without `ss` gets none.
 PORT2 = CLIENT_PORT + 21
 hello2 = {"t": "hello", "v": 1, "sid": "sched-b", "w": 0, "z": 1, "bl": 1, "bs": 1, "sp": 1, "spm": 1, "spl": 1}
@@ -433,5 +726,7 @@ g.next, g.pairs = sc_raw_next, sc_raw_pairs
 sc_opt("sched off")
 tick(2)
 check(g.storage.f3d.bs.src is None, "sched off: the schedule dropped at the next tick")
+sc_opt("sched_noread default")
 sc_opt("sched_send default")
+sc_opt("sched_world default")
 sc_opt("sched default")

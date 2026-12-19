@@ -93,6 +93,22 @@ function M.ask(cmd)
         gre_seen[id] = true
         H.cert.on_gre(b, id, cmd.u)
       end
+      if H.group_sum and H.group_sum.hrun_on_gre and not gre_seen["hr" .. id] then
+        gre_seen["hr" .. id] = true
+        H.group_sum.hrun_on_gre(b, id, cmd.u)
+      end
+      if H.splitq and H.splitq.wake_side and g.mem[id] then
+        local keys = g.mem[id]
+        local fk, bk = keys[1], keys[#keys]
+        if fk and g.nx[fk] and g.nx[fk] > 0 then
+          H.splitq.wake_side(b, floor((g.nx[fk] - 1) / LANE_KEYS), nil, nil, "gre")
+        end
+        if bk and g.fd[bk] then
+          for upk in pairs(g.fd[bk]) do
+            H.splitq.wake_side(b, floor((upk - 1) / LANE_KEYS), nil, nil, "gre")
+          end
+        end
+      end
       if not set[id] then
         if #q >= M.GRQ_KEEP then
           count("gr_full")
@@ -174,8 +190,16 @@ local function line_of(b, key)
   return line, H.fns(lines, i)
 end
 
+local function get_q_name(st)
+  return st.quality.name
+end
+
+local function get_spoil_tick(st)
+  return st.spoil_tick
+end
+
 -- One lane's `gr` record into `out` (and its items' quality into qu). Returns the units.
-local function read_into(b, out, qu, gid, now, total, seq, key)
+local function read_into(b, out, qu, sp, gid, now, total, seq, key, p)
   local m0 = #out
   out[m0 + 1], out[m0 + 2], out[m0 + 3], out[m0 + 4], out[m0 + 5] = S(gid), S(now), S(total), S(seq), S(key)
   local at = m0 + 6
@@ -185,15 +209,41 @@ local function read_into(b, out, qu, gid, now, total, seq, key)
   if not line then
     return 1
   end
-  local ok, contents = pcall(f and f[3] or line.get_detailed_contents)
+  local dedup_on = O.det_split and O.det_fullread_opt and O.det_dedup_reads
+  local ok, contents
+  if H.get_dc then
+    ok, contents = pcall(H.get_dc, key, line, f, "group_read")
+  else
+    if dedup_on and H.count_dc_api then
+      H.count_dc_api(key, "group_read")
+    end
+    ok, contents = pcall(f and f[3] or line.get_detailed_contents)
+  end
   if not (ok and contents) then
     return 1
   end
   local n = #contents
+  if H.mark then H.mark(key, "group_read", n) end
+  local total_items = 0
+  local kind = nil
+  local same_id, same_stack = nil, nil
   if n > 0 then
-    local total_items = f and f[1]() or line.get_item_count()
+    total_items = f and f[1]() or line.get_item_count()
     local single = total_items == n
-    local kind = single and H.one_kind and H.one_kind(line, f) or nil
+    if dedup_on and n == 1 and contents[1] then
+      if single then
+        local st1 = contents[1].stack
+        local okq, q = pcall(get_q_name, st1)
+        if not okq or q == nil or q == "normal" then
+          kind = registry.item_id(st1.name)
+        end
+      end
+    else
+      kind = single and H.one_kind and H.one_kind(line, f) or nil
+    end
+    if kind and H.spoils_id and H.spoils_id(kind) then
+      kind = nil
+    end
     local one = kind and S(kind)
     local s1 = S(1)
     for x = 1, n do
@@ -203,18 +253,78 @@ local function read_into(b, out, qu, gid, now, total, seq, key)
       else
         local st = it.stack
         local c = st.count
-        out[m + 1], out[m + 2], out[m + 3], out[m + 4] = S(it.unique_id), S(registry.item_id(st.name)),
+        local id = registry.item_id(st.name)
+        out[m + 1], out[m + 2], out[m + 3], out[m + 4] = S(it.unique_id), S(id),
           S(fixed(it.position)), S(c > 4 and 4 or c)
-        local okq, q = pcall(function() return st.quality.name end)
-        if okq and q and q ~= "normal" and qu then
-          qu[#qu + 1] = S(it.unique_id)
-          qu[#qu + 1] = q
+        local special = false
+        local okq, q = pcall(get_q_name, st)
+        if okq and q and q ~= "normal" then
+          special = true
+          if qu then
+            qu[#qu + 1] = S(it.unique_id)
+            qu[#qu + 1] = q
+          end
+        end
+        if H.spoils_name and H.spoils_name(st.name) then
+          special = true
+          if sp then
+            local oksp, spt = pcall(get_spoil_tick, st)
+            if oksp and type(spt) == "number" and spt > 0 then
+              sp[#sp + 1] = S(it.unique_id)
+              sp[#sp + 1] = S(spt)
+            end
+          end
+        end
+        if dedup_on then
+          if special then
+            same_id, same_stack = false, false
+          else
+            if same_id == nil then
+              same_id = id
+            elseif same_id and same_id ~= id then
+              same_id = false
+            end
+            if same_stack == nil then
+              same_stack = (c >= 1 and c <= 4) and c or false
+            elseif same_stack and same_stack ~= c then
+              same_stack = false
+            end
+          end
         end
       end
       m = m + 4
     end
   end
   out[at] = S(n)
+  if dedup_on then
+    local lr = b.lanes[key]
+    if not lr then
+      lr = {}
+      b.lanes[key] = lr
+    end
+    local p1 = n > 0 and fixed(contents[1].position) or -1
+    local pn = n > 0 and fixed(contents[n].position) or -1
+    lr[1], lr[2], lr[3], lr[4], lr[5] = n, p1, pn, total_items, now
+    lr[10] = n > 0 and contents[1].unique_id or nil
+    lr[11] = n > 0 and contents[n].unique_id or nil
+    local u = unit_of(key)
+    lr._topo = H.cur_topo_of and H.cur_topo_of(b, b.belts and b.belts[u]) or (b.topo_gen or 0)
+    if n == 0 then
+      lr[17], lr[18] = false, false
+    elseif kind then
+      lr[17], lr[18] = kind, 1
+    else
+      lr[17] = same_id or false
+      lr[18] = (same_id and same_stack) or false
+    end
+    if p then
+      p.sent[key] = now
+      if p.sent_sl then
+        p.sent_sl[key] = now
+      end
+    end
+    count("det_gr_sent")
+  end
   return 1 + n * ITEM_UNITS
 end
 
@@ -226,7 +336,7 @@ local function emit_group(b, p, g, id, now)
       keys[#keys + 1] = k
     end
   end
-  local out, qu = nil, nil
+  local out, qu, sp = nil, nil, nil
   if p then
     out = p.gr
     if not out then
@@ -234,12 +344,13 @@ local function emit_group(b, p, g, id, now)
       p.gr = out
     end
     qu = p.qu
+    sp = p.sp
   else
     out = {}
   end
   local u = 0
   for seq, key in ipairs(keys) do
-    u = u + read_into(b, out, qu, id, now, #keys, seq - 1, key)
+    u = u + read_into(b, out, qu, sp, id, now, #keys, seq - 1, key, p)
   end
   count("gr_served")
   count("gr_lanes", #keys)
@@ -292,6 +403,9 @@ function M.step(b, p, budget)
       local u = emit_group(b, p, g, id, now)
       if H.cert then
         H.cert.on_gr_served(b, id)
+      end
+      if H.group_sum and H.group_sum.hrun_flush_gre then
+        H.group_sum.hrun_flush_gre(b, id, p)
       end
       spent = spent + u
       served = served + 1

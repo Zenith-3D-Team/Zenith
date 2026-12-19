@@ -36,6 +36,7 @@ def bs_of(msgs):
 
 bs_mod = lua.eval('package.loaded["scripts.belt_sim"]')
 bs_mod.option_command("ins_driven off")
+bs_mod.option_command("det_split off")
 bx, by = 300.5, 300.5
 sb1 = spawn("transport-belt", bx, by, force="player", direction=4)
 sb2 = spawn("transport-belt", bx + 1, by, force="player", direction=4)
@@ -792,13 +793,24 @@ def bs_spacing(level, ticks):
 
 bs_mod.pc_every = 1  # (a drift check every update, so a quiet world still sends one)
 own = {level: bs_spacing(level, 150) for level in (1, 2, 3)}
-check(own[1] == ({6}, {6}) and own[2] == ({6}, {6}) and own[3] == ({6}, {6}),
-      f"bs own_rate, period_max 6: updates every 6 ticks at rate 1, 2 and 3, p saying so: {own}")
+check(own[1] == ({6}, {6}) and own[2] == ({12}, {12}) and own[3] == ({18}, {18}),
+      f"bs own_rate (call_pace on), period_max 6: updates every 6/12/18 ticks at rate 1/2/3, p saying so: {own}")
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "period_max 0"}))
 own = {level: bs_spacing(level, 150) for level in (2, 3)}
-check(own[2] == ({6}, {6}) and own[3] == ({12}, {12}),
-      f"bs period_max 0: the job's own max, every 6 ticks at rate 2 and every 12 at 3: {own}")
+check(own[2] == ({12}, {12}) and own[3] == ({24}, {24}),
+      f"bs period_max 0 (call_pace on): every 12 ticks at rate 2 and every 24 at 3: {own}")
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "period_max default"}))
+tick(4)  # (the two spacings above are 560 ticks: the checks below keep their tick phase, 6 apart)
+g.storage.f3d_perf = lua.table_from({"call_pace": False})
+own_legacy = {level: bs_spacing(level, 150) for level in (1, 2, 3)}
+check(own_legacy[1] == ({6}, {6}) and own_legacy[2] == ({6}, {6}) and own_legacy[3] == ({6}, {6}),
+      f"bs own_rate (call_pace off), period_max 6: updates every 6 ticks at rate 1, 2 and 3, p saying so: {own_legacy}")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "period_max 0"}))
+own_legacy = {level: bs_spacing(level, 150) for level in (2, 3)}
+check(own_legacy[2] == ({6}, {6}) and own_legacy[3] == ({12}, {12}),
+      f"bs period_max 0 (call_pace off): the job's own max, every 6 ticks at rate 2 and every 12 at 3: {own_legacy}")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "period_max default"}))
+g.storage.f3d_perf = None
 tick(4)  # (the two spacings above are 560 ticks: the checks below keep their tick phase, 6 apart)
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "own_rate off"}))
 old_rate = {level: bs_spacing(level, 150) for level in (1, 3)}
@@ -1544,11 +1556,149 @@ moved_w2 = int(bs_mod.counts.scan_moved)
 take()
 check(moved_w1 == moved_w0 and moved_w2 == moved_w0 + 1,
       f"scan_step_wide (on): no new scan for 6 tiles (qx+4 -> qx+10) at 96, one for 13 (qx+4 -> qx+17): {moved_w0} {moved_w1} {moved_w2}")
+# bfar.n shrink/grow: shrinking `n` prunes outer belts (dl) and shrinks covered()[2]; growing `n` reloads them.
+send({"t": "focus", "x": fixed(qx), "y": fixed(qy), "r": 64})
+send({"t": "bfar", "r": 0, "n": 40, "m": 0})
+for _ in range(90):
+    alive(1)
+    c_now = to_py(lua.eval('function() return package.loaded["scripts.belt_sim"].covered() end')())
+    if g.storage.f3d.bs.scanning is None and c_now and c_now[2] == 40:
+        break
+take()
+lone_u = int(lone.unit_number)
+q0_u = int(q_belts[0].unit_number)
+check(g.storage.f3d.bs.belts[lone_u] is not None and g.storage.f3d.bs.belts[q0_u] is not None,
+      "bfar.n shrink/grow: both inner q_belts[0] and outer lone (20 tiles) loaded at n=40")
+send({"t": "bfar", "r": 0, "n": 16, "m": 0})
+shrunk_dl = []
+for _ in range(90):
+    alive(1)
+    shrunk_dl += bs_of(take())["dl"]
+    c_now = to_py(lua.eval('function() return package.loaded["scripts.belt_sim"].covered() end')())
+    if g.storage.f3d.bs.scanning is None and g.storage.f3d.bs.prune is None and g.storage.f3d.bs.drop_q is None and c_now and c_now[2] == 16:
+        break
+cover_shrunk = to_py(lua.eval('function() return package.loaded["scripts.belt_sim"].covered() end')())
+check(lone_u * 8 + 1 in shrunk_dl and g.storage.f3d.bs.belts[lone_u] is None and g.storage.f3d.bs.belts[q0_u] is not None
+      and cover_shrunk and cover_shrunk[2] == 16,
+      f"bfar.n shrink to 16: prunes outer lone (dl), keeps inner q_belts[0], covered={cover_shrunk}")
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+grown = {"lm": {}, "sl": {}}
+for _ in range(90):
+    alive(1)
+    part = bs_of(take())
+    grown["lm"].update(part["lm"])
+    grown["sl"].update(part["sl"])
+    c_now = to_py(lua.eval('function() return package.loaded["scripts.belt_sim"].covered() end')())
+    if g.storage.f3d.bs.scanning is None and c_now and c_now[2] == 48 and lone_u * 8 + 1 in grown["sl"]:
+        break
+cover_grown = to_py(lua.eval('function() return package.loaded["scripts.belt_sim"].covered() end')())
+check(lone_u * 8 + 1 in grown["lm"] and [it[0] for it in grown["sl"].get(lone_u * 8 + 1, (0, []))[1]] == [9301]
+      and g.storage.f3d.bs.belts[lone_u] is not None and cover_grown and cover_grown[2] == 48,
+      f"bfar.n grow to 48: reloads outer lone with its item 9301, covered={cover_grown}")
 send({"t": "bfar", "r": 0})
 for e in q_belts + q_ins + [q_split, lone]:
     if e.valid:
         e.destroy()
 bs_mod.option_command("ins_driven default")
+bs_mod.option_command("det_split default")
 alive(6)
+take()
+
+# `inserters.lua` placed_on fixes (without fresh_world(), preserving shared lua runtime for slice 07):
+#   1) fast/turbo downstream belt_neighbours.outputs[1] lookup when drop position sits near exit edge onto next belt;
+#   2) stack-inserter stack growth on the same UID (`1 -> 4`) emits an updated `PLACED` record (`pl[-1][7] == 4`);
+#   3) `anchor_put_ir=false` default keeps `put_told` within `f3d-detail-radius`.
+pl_prev_rad = int(g.settings["global"]["f3d-detail-radius"]["value"])
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 24})
+PLX, PLY = 820.5, 820.5
+send({"t": "hello", "v": 1, "sid": "s1", "w": 1, "z": 1, "bl": 1, "bs": 1, "ie": 2, "ho": 1})
+send({"t": "focus", "x": fixed(PLX), "y": fixed(PLY), "r": 64})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+tick(6)
+take()
+
+# Case 1: item moves onto linked downstream belt b_next during unc=5 drop
+pl_b1 = spawn("transport-belt", PLX, PLY + 1, force="player", direction=4)
+pl_b2 = spawn("transport-belt", PLX + 1, PLY + 1, force="player", direction=4)
+F.link_belts(pl_b1, pl_b2)
+pl_ins_fast = spawn("fast-inserter", PLX, PLY, force="player")
+pl_ins_fast.drop_target = pl_b1
+pl_ins_fast.drop_position = lua.table_from({"x": PLX + 0.4, "y": PLY + 1 + 0.234})
+F.set_hand(pl_ins_fast, PLX, PLY - 1, "iron-plate")
+for ent in (pl_b1, pl_b2, pl_ins_fast):
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+tick(12)
+take()
+# Move hand for 5 ticks to represent high-speed drop reaching exit edge onto pl_b2
+F.put_on_belt(pl_b2, 2, "iron-plate", 0.08, 88001, None, None, 1)
+for dt in range(1, 5):
+    F.set_hand(pl_ins_fast, PLX + 0.4, PLY + 0.6 + 0.1 * dt, "iron-plate")
+    tick(1)
+F.set_hand(pl_ins_fast, PLX + 0.4, PLY + 1 + 0.234, None)
+tick(8)
+pl_down = placed_records(take(), int(pl_ins_fast.unit_number))
+check(bool(pl_down) and pl_down[-1][5] == 88001 and pl_down[-1][8] == int(pl_b2.unit_number),
+      f"ie placed downstream neighbor: finds item 88001 on belt_neighbours.outputs[1] pl_b2 ({pl_down})")
+
+# Case 2: stack-inserter stack growth on same UID (`1 -> 4`) emits updated `PLACED`
+pl_sb = spawn("transport-belt", PLX + 4, PLY + 1, force="player", direction=4)
+pl_st = spawn("stack-inserter", PLX + 4, PLY, force="player")
+pl_st.belt_stack_size_override = 4
+pl_st.drop_target = pl_sb
+pl_st.drop_position = lua.table_from({"x": PLX + 4, "y": PLY + 1 + 0.234})
+F.set_hand(pl_st, PLX + 4, PLY - 1, "iron-plate", 1)
+for ent in (pl_sb, pl_st):
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+tick(12)
+take()
+F.put_on_belt(pl_sb, 2, "iron-plate", 0.5, 88002, None, None, 1)
+F.set_hand(pl_st, PLX + 4, PLY + 1 + 0.234, None, 0)
+tick(8)
+pl_stack1 = placed_records(take(), int(pl_st.unit_number))
+# Stack inserter picks more and stacks onto existing belt UID 88002 -> stack=4
+F.set_hand(pl_st, PLX + 4, PLY - 1, "iron-plate", 3)
+tick(12)
+take()
+F.move_on_belt(pl_sb, 2, 88002, None)
+F.put_on_belt(pl_sb, 2, "iron-plate", 0.5, 88002, None, None, 4)
+F.set_hand(pl_st, PLX + 4, PLY + 1 + 0.234, None, 0)
+tick(8)
+pl_stack4 = placed_records(take(), int(pl_st.unit_number))
+check(bool(pl_stack1) and pl_stack1[-1][5] == 88002 and pl_stack1[-1][7] == 1
+      and bool(pl_stack4) and pl_stack4[-1][5] == 88002 and pl_stack4[-1][7] == 4,
+      f"ie placed stack growth: same uid 88002 emits PLACED for stack 1 then 4 ({pl_stack1}, {pl_stack4})")
+
+# Case 3: default `anchor_put_ir=false` keeps `put_told` within detail radius (24t) even with sp+ef hello
+pl_opts = g.package.loaded["scripts.belt_sim_options"]
+pl_bs = g.package.loaded["scripts.belt_sim"]
+pl_far_b = spawn("transport-belt", PLX + 36, PLY + 1, force="player", direction=4)
+pl_far_ins = spawn("fast-inserter", PLX + 36, PLY, force="player")
+pl_far_ins.drop_target = pl_far_b
+pl_far_ins.drop_position = lua.table_from({"x": PLX + 36, "y": PLY + 1 + 0.234})
+F.set_hand(pl_far_ins, PLX + 36, PLY - 1, "iron-plate", 1)
+for ent in (pl_far_b, pl_far_ins):
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+send({"t": "hello", "v": 1, "sid": "s1", "w": 1, "z": 1, "bl": 1, "bs": 1, "sp": 1, "ef": 1, "ie": 2, "ho": 1})
+tick(12)
+take()
+told_before = int(pl_bs.counts.ins_told or 0)
+F.put_on_belt(pl_far_b, 2, "iron-plate", 0.5, 88003, None, None, 1)
+F.set_hand(pl_far_ins, PLX + 36, PLY + 1 + 0.234, None, 0)
+tick(8)
+take()
+told_after = int(pl_bs.counts.ins_told or 0)
+check(pl_opts.OPTIONS["anchor_put_ir"] is False and told_after == told_before,
+      f"anchor_put_ir=false default keeps put_told inside detail radius=24 (told {told_before}->{told_after})")
+
+# Restore clean state for slice 07
+for ent in (pl_b1, pl_b2, pl_ins_fast, pl_sb, pl_st, pl_far_b, pl_far_ins):
+    if ent.valid:
+        ent.destroy()
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": pl_prev_rad})
+send({"t": "hello", "v": 1, "sid": "s1", "w": 1, "z": 1, "bl": 1, "bs": 1})
+send({"t": "focus", "x": fixed(0), "y": fixed(0), "r": 120})
+send({"t": "bfar", "r": 0})
+tick(6)
+take()
 take()
 

@@ -20,8 +20,640 @@ local O = options.O
 local ins_driven = options.ins_driven
 local UNITS_PER_BUDGET_UNIT = options.UNITS_PER_BUDGET_UNIT
 
+if options.OPTIONS.scan_chunk_idx == nil then
+  options.OPTIONS.scan_chunk_idx = true
+  options.OPTION_ORDER[#options.OPTION_ORDER + 1] = "scan_chunk_idx"
+end
+if options.OPTIONS.scan_retain_034 == nil then
+  options.OPTIONS.scan_retain_034 = true
+  options.OPTION_ORDER[#options.OPTION_ORDER + 1] = "scan_retain_034"
+end
+
+local function scan034()
+  return O.opt_034_master ~= false and O.scan_retain_034 == true
+end
+
+local function note_count(key, delta)
+  if delta and delta ~= 0 and profile.note_count then
+    profile.note_count(key, delta)
+  end
+end
+
+local function note_max(key, val)
+  if val and profile.note_max then
+    profile.note_max(key, val)
+  end
+end
+
 local M, H
 local mod = {}
+local IDX = {}
+
+do
+  local INDEXED_TYPE_LIST = {
+    "transport-belt", "underground-belt", "splitter", "lane-splitter", "loader", "loader-1x1", "linked-belt",
+    "inserter", "mining-drill",
+    "furnace", "assembling-machine",
+    "container", "logistic-container", "infinity-container", "linked-chest",
+  }
+  local ACTOR_TYPES = { inserter = true, ["mining-drill"] = true }
+  local MACHINE_TYPES = { furnace = true, ["assembling-machine"] = true }
+  local CHEST_TYPES = {
+    container = true, ["logistic-container"] = true, ["infinity-container"] = true, ["linked-chest"] = true,
+  }
+  local cached_types = nil
+  local hooked_events = {}
+
+  local function sort_belt_rec(a, b2)
+    return a[2] < b2[2]
+  end
+
+  function IDX.enabled()
+    if O.scan_chunk_idx == nil then
+      options.read_options()
+    end
+    return O.scan_chunk_idx == true
+  end
+
+  function IDX.category_of(t)
+    if H and H.BELTISH and H.BELTISH[t] then
+      return "belts"
+    elseif ACTOR_TYPES[t] then
+      return "actors"
+    elseif MACHINE_TYPES[t] then
+      return "machines"
+    elseif CHEST_TYPES[t] then
+      return "chests"
+    end
+    return nil
+  end
+
+  function IDX.indexed_types()
+    if cached_types then
+      return cached_types
+    end
+    local present = {}
+    for _, proto in pairs(prototypes.entity) do
+      present[proto.type] = true
+    end
+    local out = {}
+    for i = 1, #INDEXED_TYPE_LIST do
+      local t = INDEXED_TYPE_LIST[i]
+      if present[t] then
+        out[#out + 1] = t
+      end
+    end
+    cached_types = out
+    return out
+  end
+
+  function IDX.ensure(s, surface)
+    if not (s and surface) then
+      return nil
+    end
+    local idx = s.scan_chunk_idx
+    local si = surface.index
+    if idx and idx.si == si and type(idx.chunks) == "table" and type(idx.ent_chunk) == "table"
+        and type(idx.active_chunks) == "table" and type(idx.dirty_since_scan) == "table" then
+      return idx
+    end
+    idx = {
+      si = si,
+      chunks = {},
+      ent_chunk = {},
+      active_chunks = {},
+      dirty_since_scan = {},
+      bc_populated = false,
+    }
+    s.scan_chunk_idx = idx
+    if M and M.counts then
+      M.counts.idx_rebuilds = (M.counts.idx_rebuilds or 0) + 1
+    end
+    return idx
+  end
+
+  function IDX.sync_bc_reset(b, idx)
+    if idx.bc_populated and (not b or not b.bc or next(b.bc) == nil) then
+      idx.chunks = {}
+      idx.ent_chunk = {}
+      idx.active_chunks = {}
+      idx.dirty_since_scan = {}
+      idx.bc_populated = false
+      idx.rescan_only_tracked = false
+    end
+  end
+
+  function IDX.drop_chunk(idx, ck)
+    local chunk = idx.chunks[ck]
+    if not chunk then
+      return
+    end
+    for u in pairs(chunk.belts) do
+      local cur = idx.ent_chunk[u]
+      if cur and cur.ck == ck then
+        idx.ent_chunk[u] = nil
+      end
+    end
+    for u in pairs(chunk.actors) do
+      local cur = idx.ent_chunk[u]
+      if cur and cur.ck == ck then
+        idx.ent_chunk[u] = nil
+      end
+    end
+    for u in pairs(chunk.machines) do
+      local cur = idx.ent_chunk[u]
+      if cur and cur.ck == ck then
+        idx.ent_chunk[u] = nil
+      end
+    end
+    for u in pairs(chunk.chests) do
+      local cur = idx.ent_chunk[u]
+      if cur and cur.ck == ck then
+        idx.ent_chunk[u] = nil
+      end
+    end
+    idx.chunks[ck] = nil
+  end
+
+  function IDX.sync_b_bc(b, idx, chunk, key)
+    if not b then
+      return chunk.belt_list
+    end
+    b.bc = b.bc or {}
+    local list = b.bc[key]
+    if list and not chunk.bc_stale then
+      list.tick = game.tick
+      list.seen = game.tick
+      idx.bc_populated = true
+      return list
+    end
+    local bl = chunk.belt_list
+    list = { tick = game.tick, seen = game.tick }
+    for i = 1, #bl do
+      list[i] = bl[i]
+    end
+    b.bc[key] = list
+    chunk.bc_stale = nil
+    idx.bc_populated = true
+    return list
+  end
+
+  function IDX.rebuild_belt_list(idx, chunk, key)
+    if not chunk.dirty then
+      return chunk.belt_list
+    end
+    local list = {}
+    local stale = nil
+    for u, rec in pairs(chunk.belts) do
+      local ent = rec[1]
+      if ent and ent.valid then
+        local p = ent.position
+        if floor(p.x / 32) == chunk.cx and floor(p.y / 32) == chunk.cy then
+          rec[3], rec[4] = p.x, p.y
+          list[#list + 1] = rec
+        else
+          stale = stale or {}
+          stale[#stale + 1] = u
+        end
+      else
+        stale = stale or {}
+        stale[#stale + 1] = u
+      end
+    end
+    if stale then
+      for i = 1, #stale do
+        local u = stale[i]
+        chunk.belts[u] = nil
+        if idx.ent_chunk[u] and idx.ent_chunk[u].ck == key then
+          idx.ent_chunk[u] = nil
+        end
+      end
+    end
+    if #list > 1 then
+      table.sort(list, sort_belt_rec)
+    end
+    chunk.belt_list = list
+    chunk.dirty = false
+    chunk.bc_stale = true
+    chunk.tick = game.tick
+    return list
+  end
+
+  function IDX.index_chunk(idx, surface, cx, cy)
+    local key = H.chunk_key(cx * 32, cy * 32)
+    if idx.chunks[key] then
+      IDX.drop_chunk(idx, key)
+    end
+    local chunk = {
+      cx = cx,
+      cy = cy,
+      tick = game.tick,
+      seen = game.tick,
+      belts = {},
+      actors = {},
+      machines = {},
+      chests = {},
+      belt_list = {},
+      dirty = false,
+      bc_stale = true,
+    }
+    local x0, y0 = cx * 32, cy * 32
+    local types = IDX.indexed_types()
+    local units = H.FIND_UNITS
+    if #types > 0 then
+      local found = surface.find_entities_filtered({ area = { { x0, y0 }, { x0 + 32, y0 + 32 } }, type = types })
+      local belt_list = chunk.belt_list
+      for _, ent in pairs(found) do
+        if ent.valid then
+          local u = ent.unit_number
+          local q = u and ent.position
+          if u and q and q.x >= x0 and q.x < x0 + 32 and q.y >= y0 and q.y < y0 + 32 then
+            local cat = IDX.category_of(ent.type)
+            if cat then
+              if cat == "belts" then
+                local rec = { ent, u, q.x, q.y }
+                chunk.belts[u] = rec
+                belt_list[#belt_list + 1] = rec
+              else
+                chunk[cat][u] = ent
+              end
+              idx.ent_chunk[u] = { ck = key, cat = cat }
+              units = units + 1
+            end
+          end
+        end
+      end
+      if #belt_list > 1 then
+        table.sort(belt_list, sort_belt_rec)
+      end
+    end
+    idx.chunks[key] = chunk
+    if M and M.counts then
+      M.counts.idx_misses = (M.counts.idx_misses or 0) + 1
+    end
+    return chunk, units
+  end
+
+  local function prune_invalid_cat(idx, chunk, key, cat)
+    local tbl = chunk[cat]
+    local stale = nil
+    for u, ent in pairs(tbl) do
+      if not (ent and ent.valid) then
+        stale = stale or {}
+        stale[#stale + 1] = u
+      end
+    end
+    if stale then
+      for i = 1, #stale do
+        local u = stale[i]
+        tbl[u] = nil
+        if idx.ent_chunk[u] and idx.ent_chunk[u].ck == key then
+          idx.ent_chunk[u] = nil
+        end
+      end
+    end
+  end
+
+  local function prune_fast_replaced_belts(idx, chunk, key, b, entity, u)
+    local removed = false
+    if b and b.at and H.tile_key then
+      local box = entity.bounding_box
+      for tx = floor(box.left_top.x), ceil(box.right_bottom.x) - 1 do
+        for ty = floor(box.left_top.y), ceil(box.right_bottom.y) - 1 do
+          local v = b.at[H.tile_key(tx, ty)]
+          if v and v ~= u and chunk.belts[v] and not (chunk.belts[v][1] and chunk.belts[v][1].valid) then
+            chunk.belts[v] = nil
+            if idx.ent_chunk[v] and idx.ent_chunk[v].ck == key then
+              idx.ent_chunk[v] = nil
+            end
+            removed = true
+          end
+        end
+      end
+    else
+      local stale = nil
+      for v, rec in pairs(chunk.belts) do
+        if v ~= u and not (rec[1] and rec[1].valid) then
+          stale = stale or {}
+          stale[#stale + 1] = v
+        end
+      end
+      if stale then
+        for i = 1, #stale do
+          local v = stale[i]
+          chunk.belts[v] = nil
+          if idx.ent_chunk[v] and idx.ent_chunk[v].ck == key then
+            idx.ent_chunk[v] = nil
+          end
+        end
+        removed = true
+      end
+    end
+    if removed then
+      chunk.dirty = true
+      chunk.bc_stale = true
+    end
+  end
+
+  local function read_pickup(e) return e.pickup_target end
+  local function read_drop(e) return e.drop_target end
+
+  local function mark_dirty_chunk(idx, ck)
+    idx.dirty_since_scan[ck] = game.tick
+  end
+
+  local function check_actor_targets(idx, b, entity)
+    local surface = entity.surface
+    local cands = {}
+    for _, getter in ipairs({ read_pickup, read_drop }) do
+      local ok, tgt = pcall(getter, entity)
+      if ok and tgt and tgt.valid then
+        cands[#cands + 1] = tgt
+      end
+    end
+    if H and H.spot_belt then
+      if entity.type == "inserter" then
+        local sp = H.spot_belt(surface, entity, false)
+        if sp then cands[#cands + 1] = sp end
+      end
+      local sd = H.spot_belt(surface, entity, true)
+      if sd then cands[#cands + 1] = sd end
+    end
+    for i = 1, #cands do
+      local tgt = cands[i]
+      if tgt and tgt.valid and tgt.unit_number and H.BELTISH[tgt.type] then
+        local tu = tgt.unit_number
+        if not idx.ent_chunk[tu] then
+          local tp = tgt.position
+          local tcx, tcy = floor(tp.x / 32), floor(tp.y / 32)
+          local tck = H.chunk_key(tcx * 32, tcy * 32)
+          if idx.chunks[tck] then
+            -- Unhandled mutation detected: belt appeared in an indexed chunk without an event.
+            if M and M.counts then
+              M.counts.idx_fallbacks = (M.counts.idx_fallbacks or 0) + 1
+            end
+            IDX.index_chunk(idx, surface, tcx, tcy)
+            mark_dirty_chunk(idx, tck)
+            if b then
+              IDX.sync_b_bc(b, idx, idx.chunks[tck], tck)
+              if not b.rescan then
+                idx.rescan_only_tracked = true
+                idx.rescan_tick = game.tick
+              end
+              b.rescan = true
+            end
+          end
+        end
+      end
+    end
+  end
+
+  function IDX.on_touched(entity)
+    if not IDX.enabled() then
+      return
+    end
+    local s = storage.f3d
+    if not s then
+      return
+    end
+    local idx = s.scan_chunk_idx
+    if not idx then
+      return
+    end
+    if not (entity and entity.valid) then
+      return
+    end
+    local u = entity.unit_number
+    local cat = u and IDX.category_of(entity.type)
+    if not cat or entity.surface.index ~= idx.si then
+      return
+    end
+    local p = entity.position
+    local cx, cy = floor(p.x / 32), floor(p.y / 32)
+    local ck = H.chunk_key(cx * 32, cy * 32)
+    local prev = idx.ent_chunk[u]
+    if prev and prev.ck ~= ck then
+      local ochunk = idx.chunks[prev.ck]
+      if ochunk then
+        ochunk[prev.cat][u] = nil
+        if prev.cat == "belts" then
+          ochunk.dirty = true
+          ochunk.bc_stale = true
+          idx.dirty_since_scan[prev.ck] = game.tick
+        end
+      end
+      idx.ent_chunk[u] = nil
+      prev = nil
+    end
+    local chunk = idx.chunks[ck]
+    local b = s.bs
+    if chunk then
+      if not prev then
+        if cat == "belts" then
+          if next(chunk.belts) == nil and chunk.tick < game.tick then
+            chunk.needs_reindex = true
+          else
+            prune_fast_replaced_belts(idx, chunk, ck, b, entity, u)
+          end
+        else
+          prune_invalid_cat(idx, chunk, ck, cat)
+        end
+      end
+      if cat == "belts" then
+        chunk.belts[u] = { entity, u, p.x, p.y }
+        chunk.dirty = true
+        chunk.bc_stale = true
+        idx.dirty_since_scan[ck] = game.tick
+      else
+        chunk[cat][u] = entity
+      end
+      idx.ent_chunk[u] = { ck = ck, cat = cat }
+    end
+    if cat == "actors" then
+      check_actor_targets(idx, b, entity)
+    end
+  end
+
+  function IDX.on_removed(entity)
+    if not IDX.enabled() then
+      return
+    end
+    local s = storage.f3d
+    local idx = s and s.scan_chunk_idx
+    if not (idx and entity and entity.valid) then
+      return
+    end
+    local u = entity.unit_number
+    if not u or entity.surface.index ~= idx.si then
+      return
+    end
+    local prev = idx.ent_chunk[u]
+    if prev then
+      local chunk = idx.chunks[prev.ck]
+      if chunk then
+        chunk[prev.cat][u] = nil
+        if prev.cat == "belts" then
+          chunk.dirty = true
+          chunk.bc_stale = true
+          idx.dirty_since_scan[prev.ck] = game.tick
+        end
+      end
+      idx.ent_chunk[u] = nil
+    else
+      local cat = IDX.category_of(entity.type)
+      if cat then
+        local p = entity.position
+        local ck = H.chunk_key(floor(p.x / 32) * 32, floor(p.y / 32) * 32)
+        local chunk = idx.chunks[ck]
+        if chunk then
+          chunk[cat][u] = nil
+          if cat == "belts" then
+            chunk.dirty = true
+            chunk.bc_stale = true
+            idx.dirty_since_scan[ck] = game.tick
+          end
+        end
+      end
+    end
+  end
+
+  function IDX.on_chunk_generated(event)
+    if not IDX.enabled() then
+      return
+    end
+    local s = storage.f3d
+    local idx = s and s.scan_chunk_idx
+    if not idx then
+      return
+    end
+    local surface = event.surface or (event.surface_index and game.get_surface(event.surface_index))
+    local pos = event.position
+    if not (surface and pos and surface.index == idx.si) then
+      return
+    end
+    local cx = pos.x or pos[1]
+    local cy = pos.y or pos[2]
+    if not (cx and cy) then
+      return
+    end
+    local ck = H.chunk_key(cx * 32, cy * 32)
+    local b = s.bs
+    local in_sq = idx.active_chunks[ck]
+    if not in_sq and b and b.scan then
+      local sc = b.scan
+      in_sq = cx >= floor((sc.fx - sc.r) / 32) and cx <= floor((sc.fx + sc.r) / 32)
+          and cy >= floor((sc.fy - sc.r) / 32) and cy <= floor((sc.fy + sc.r) / 32)
+    end
+    if idx.chunks[ck] then
+      IDX.drop_chunk(idx, ck)
+    end
+    if b and b.bc then
+      b.bc[ck] = nil
+    end
+    if in_sq then
+      idx.dirty_since_scan[ck] = game.tick
+      if b then
+        if not b.rescan then
+          idx.rescan_only_tracked = true
+          idx.rescan_tick = game.tick
+        end
+        b.rescan = true
+      end
+    end
+  end
+
+  function IDX.on_chunk_deleted(event)
+    if not IDX.enabled() then
+      return
+    end
+    local s = storage.f3d
+    local idx = s and s.scan_chunk_idx
+    if not idx or event.surface_index ~= idx.si or type(event.positions) ~= "table" then
+      return
+    end
+    local b = s.bs
+    local need_rescan = false
+    for _, pos in pairs(event.positions) do
+      local cx = pos.x or pos[1]
+      local cy = pos.y or pos[2]
+      if cx and cy then
+        local ck = H.chunk_key(cx * 32, cy * 32)
+        local was_active = idx.active_chunks[ck]
+        if idx.chunks[ck] then
+          IDX.drop_chunk(idx, ck)
+        end
+        idx.active_chunks[ck] = nil
+        if b and b.bc then
+          b.bc[ck] = nil
+        end
+        if was_active then
+          idx.dirty_since_scan[ck] = game.tick
+          need_rescan = true
+        end
+      end
+    end
+    if need_rescan and b then
+      if not b.rescan then
+        idx.rescan_only_tracked = true
+        idx.rescan_tick = game.tick
+      end
+      b.rescan = true
+    end
+  end
+
+  function IDX.on_surface_gone(event)
+    if not IDX.enabled() then
+      return
+    end
+    local s = storage.f3d
+    local idx = s and s.scan_chunk_idx
+    if idx and event and event.surface_index == idx.si then
+      s.scan_chunk_idx = nil
+    end
+  end
+
+  function IDX.on_upgraded(event)
+    if event and event.entity then
+      IDX.on_touched(event.entity)
+    end
+  end
+
+  local function hook_event(id, fn)
+    if not id then
+      return
+    end
+    local cur = script.get_event_handler(id)
+    if cur and cur == hooked_events[id] then
+      return
+    end
+    local before = cur
+    local function wrapper(event)
+      if before then
+        before(event)
+      end
+      fn(event)
+    end
+    hooked_events[id] = wrapper
+    script.on_event(id, wrapper)
+  end
+
+  function IDX.register_chunk_events()
+    hook_event(defines.events.on_chunk_generated, IDX.on_chunk_generated)
+    hook_event(defines.events.on_chunk_deleted, IDX.on_chunk_deleted)
+    local ok_sd, id_sd = pcall(function() return defines.events.on_surface_deleted end)
+    if ok_sd and id_sd then
+      hook_event(id_sd, IDX.on_surface_gone)
+    end
+    local ok_sc, id_sc = pcall(function() return defines.events.on_surface_cleared end)
+    if ok_sc and id_sc then
+      hook_event(id_sc, IDX.on_surface_gone)
+    end
+    local ok_up, id_up = pcall(function() return defines.events.on_entity_upgraded end)
+    if ok_up and id_up then
+      hook_event(id_up, IDX.on_upgraded)
+    end
+  end
+end
 
 -- (Full-view) How far a chunk's nearest tile is from (fx, fy), max(|dx|, |dy|).
 local function chunk_dist(cx, cy, fx, fy)
@@ -31,7 +663,70 @@ local function chunk_dist(cx, cy, fx, fy)
   return math.max(dx, dy)
 end
 
-local function chunk_belts(b, surface, cx, cy)
+local function chunk_belts(b, surface, cx, cy, periodic)
+  if O.scan_chunk_idx then
+    local idx = IDX.ensure(storage.f3d, surface)
+    IDX.sync_bc_reset(b, idx)
+    local key = H.chunk_key(cx * 32, cy * 32)
+    local chunk = idx.chunks[key]
+    local units = 0
+    local expired = false
+    if periodic and chunk and not chunk.needs_reindex then
+      local every = H.CHUNK_REFRESH
+      if H.fsr then
+        local f = storage.f3d.focus
+        if chunk_dist(cx, cy, f.x, f.y) >= options.draw_radius() then
+          every = every * H.FS_REFRESH
+        end
+      end
+      expired = game.tick - (chunk.tick or 0) >= every + key % every
+    end
+    if not chunk or expired then
+      chunk, units = IDX.index_chunk(idx, surface, cx, cy)
+    elseif chunk.needs_reindex then
+      chunk, units = IDX.index_chunk(idx, surface, cx, cy)
+      if M and M.counts then
+        M.counts.idx_fallbacks = (M.counts.idx_fallbacks or 0) + 1
+      end
+    else
+      if chunk.dirty then
+        IDX.rebuild_belt_list(idx, chunk, key)
+      elseif scan034() then
+        local nb = #chunk.belt_list
+        if M and M.counts then
+          M.counts.idx_hits = (M.counts.idx_hits or 0) + 1
+          if nb > 0 then
+            M.counts.scan_retain_skips = (M.counts.scan_retain_skips or 0) + nb
+          end
+        end
+        if nb > 0 then
+          note_count("scan_retain_skips", nb)
+        end
+      else
+        local stale = false
+        for i = 1, #chunk.belt_list do
+          local rec = chunk.belt_list[i]
+          local ent = rec[1]
+          if not (ent and ent.valid) or floor(ent.position.x / 32) ~= cx or floor(ent.position.y / 32) ~= cy then
+            stale = true
+            break
+          end
+        end
+        if stale then
+          -- Unhandled mutation detected: clean fallback re-index of this chunk.
+          if M and M.counts then
+            M.counts.idx_fallbacks = (M.counts.idx_fallbacks or 0) + 1
+          end
+          chunk, units = IDX.index_chunk(idx, surface, cx, cy)
+        elseif M and M.counts then
+          M.counts.idx_hits = (M.counts.idx_hits or 0) + 1
+        end
+      end
+      chunk.seen = game.tick
+    end
+    local list = IDX.sync_b_bc(b, idx, chunk, key)
+    return list, units
+  end
   b.bc = b.bc or {}
   local key = H.chunk_key(cx * 32, cy * 32)
   local list = b.bc[key]
@@ -44,9 +739,10 @@ local function chunk_belts(b, surface, cx, cy)
     end
   end
   if list and game.tick - list.tick < every + key % every then
+    list.seen = game.tick
     return list, 0
   end
-  list = { tick = game.tick }
+  list = { tick = game.tick, seen = game.tick }
   local types = registry.belt_types()
   local units = H.FIND_UNITS
   if #types > 0 then
@@ -63,29 +759,39 @@ local function chunk_belts(b, surface, cx, cy)
   return list, units
 end
 
+local function get_ug_neighbour(belt)
+  return belt.underground_belt_neighbour
+end
+
+local function get_belt_neighbours(belt)
+  return belt.belt_neighbours
+end
+
 -- What an actor's check reads: an inserter's hand (how many it holds), a drill's mining progress and
 -- its productivity bonus's (they go round when it drops what it mined).
 local function touched(entity)
+  IDX.on_touched(entity)
   local s = storage.f3d
   local b = s and s.bs
   if not (b and entity and entity.valid) then
     return
   end
   local t = entity.type
-  if not (H.BELTISH[t] or t == "inserter" or t == "mining-drill") then
+  local is_mach = (t == "assembling-machine" or t == "furnace")
+  if not (H.BELTISH[t] or t == "inserter" or t == "mining-drill" or is_mach) then
     return
   end
   local p = entity.position
   b.dirty = b.dirty or {}
   b.dirty[#b.dirty + 1] = { entity.surface.index, p.x, p.y, entity.unit_number or 0, H.BELTISH[t] or false }
-  -- (built_now) The belt itself, for the next tick: {entity, unit number, x, y, an underground's other end as it
-  -- is now (a removed one's partner is unpaired by then; a new exit's entrance has new hidden lines)}. Kept
-  -- whatever the switch says (it is read at a tick's start, module-local): the round drops the list when it is off.
   local u = entity.unit_number
+  if is_mach and u and H.anchor then
+    H.anchor.on_touched(b, u)
+  end
   if H.BELTISH[t] and u then
     local partner
     if t == "underground-belt" then
-      local ok, o = pcall(function() return entity.underground_belt_neighbour end)
+      local ok, o = pcall(get_ug_neighbour, entity)
       if ok and o and o.valid and o.unit_number then
         partner = o
       end
@@ -95,10 +801,25 @@ local function touched(entity)
   end
 end
 tracker.listeners[#tracker.listeners + 1] = touched
+tracker.remove_listeners[#tracker.remove_listeners + 1] = IDX.on_removed
 
 -- The dirty places (from on_tick): chunk lists and targets round them forgotten, and loaded belts
 -- near them marked to be worked out again and sent again (lm and sl). A scan follows.
 local function forget_touched(b)
+  local s = storage.f3d
+  local idx = nil
+  if O.scan_chunk_idx then
+    idx = IDX.ensure(s, world.surface())
+    if idx then
+      IDX.sync_bc_reset(b, idx)
+      if b and b.scan and not b.scanning and not idx.bc_populated and next(idx.chunks) == nil then
+        -- Lazy migration rebuild when an existing save had no scan_chunk_idx in storage.f3d.
+        b.rescan = true
+      end
+    end
+  elseif s and s.scan_chunk_idx ~= nil then
+    s.scan_chunk_idx = nil
+  end
   local dirty = b.dirty
   if not dirty then
     return 0
@@ -122,7 +843,56 @@ local function forget_touched(b)
     local at = dirty[i]
     if at[1] == si then
       local x, y = at[2], at[3]
-      if b.bc then
+      if idx then
+        local au = at[4]
+        if au and au > 0 and idx.ent_chunk[au] then
+          local ec = idx.ent_chunk[au]
+          local och = idx.chunks[ec.ck]
+          local oent = och and (ec.cat == "belts" and (och.belts[au] and och.belts[au][1]) or och[ec.cat][au])
+          if oent and not oent.valid then
+            if ec.cat == "belts" then
+              och.belts[au] = nil
+              och.dirty = true
+              och.bc_stale = true
+              idx.dirty_since_scan[ec.ck] = game.tick
+            else
+              och[ec.cat][au] = nil
+            end
+            idx.ent_chunk[au] = nil
+          elseif at[5] and ec.cat ~= "belts" then
+            -- retry_targets detected an un-evented belt near this actor: re-index chunks within REACH.
+            if M and M.counts then
+              M.counts.idx_fallbacks = (M.counts.idx_fallbacks or 0) + 1
+            end
+            local surf = world.surface()
+            for rcx = floor((x - H.REACH) / 32), floor((x + H.REACH) / 32) do
+              for rcy = floor((y - H.REACH) / 32), floor((y + H.REACH) / 32) do
+                local rck = H.chunk_key(rcx * 32, rcy * 32)
+                if idx.chunks[rck] then
+                  local rch = IDX.index_chunk(idx, surf, rcx, rcy)
+                  IDX.sync_b_bc(b, idx, rch, rck)
+                  idx.dirty_since_scan[rck] = game.tick
+                end
+              end
+            end
+          end
+        end
+        for cx = floor((x - 2) / 32), floor((x + 2) / 32) do
+          for cy = floor((y - 2) / 32), floor((y + 2) / 32) do
+            local ck = H.chunk_key(cx * 32, cy * 32)
+            local chunk = idx.chunks[ck]
+            if chunk then
+              if chunk.needs_reindex then
+                chunk = IDX.index_chunk(idx, world.surface(), cx, cy)
+                IDX.sync_b_bc(b, idx, chunk, ck)
+              elseif chunk.dirty then
+                IDX.rebuild_belt_list(idx, chunk, ck)
+                IDX.sync_b_bc(b, idx, chunk, ck)
+              end
+            end
+          end
+        end
+      elseif b.bc then
         for cx = floor((x - 2) / 32), floor((x + 2) / 32) do
           for cy = floor((y - 2) / 32), floor((y + 2) / 32) do
             b.bc[H.chunk_key(cx * 32, cy * 32)] = nil
@@ -132,24 +902,95 @@ local function forget_touched(b)
       if b.bt then
         for cx = floor((x - H.REACH) / 32), floor((x + H.REACH) / 32) do
           for cy = floor((y - H.REACH) / 32), floor((y + H.REACH) / 32) do
-            b.bt[H.chunk_key(cx * 32, cy * 32)] = nil
+            local ck = H.chunk_key(cx * 32, cy * 32)
+            local old_t = b.bt[ck]
+            if old_t and old_t.a and b.actors and H.drop_actor then
+              for _, au in ipairs(old_t.a) do
+                local a = b.actors[au]
+                if a and not (a[1] and a[1].valid) then
+                  H.drop_actor(b, au, true)
+                end
+              end
+            end
+            b.bt[ck] = nil
           end
         end
       end
       local types = registry.belt_types()
       if #types > 0 then
         local r = H.REACH + 1.5
-        local found = world.surface().find_entities_filtered({ area = { { x - r, y - r }, { x + r, y + r } }, type = types })
-        units = units + H.FIND_UNITS + #found
-        for _, belt in pairs(found) do
-          local u = belt.unit_number
-          if u and b.belts[u] then
-            b.reload[#b.reload + 1] = u
+        local used_idx = false
+        if idx then
+          local cx0, cx1 = floor((x - r) / 32), floor((x + r) / 32)
+          local cy0, cy1 = floor((y - r) / 32), floor((y + r) / 32)
+          local all_ok = true
+          for cx = cx0, cx1 do
+            for cy = cy0, cy1 do
+              if not idx.chunks[H.chunk_key(cx * 32, cy * 32)] then
+                all_ok = false
+                break
+              end
+            end
+            if not all_ok then
+              break
+            end
+          end
+          if all_ok then
+            used_idx = true
+            for cx = cx0, cx1 do
+              for cy = cy0, cy1 do
+                local ck = H.chunk_key(cx * 32, cy * 32)
+                local chunk = idx.chunks[ck]
+                if chunk.needs_reindex then
+                  chunk = IDX.index_chunk(idx, world.surface(), cx, cy)
+                  IDX.sync_b_bc(b, idx, chunk, ck)
+                elseif chunk.dirty then
+                  IDX.rebuild_belt_list(idx, chunk, ck)
+                  IDX.sync_b_bc(b, idx, chunk, ck)
+                end
+                local bl = chunk.belt_list
+                units = units + 1
+                for j = 1, #bl do
+                  local rec = bl[j]
+                  local u = rec[2]
+                  if b.belts[u] then
+                    local bx, by = rec[3], rec[4]
+                    if bx >= x - r - 1.5 and bx <= x + r + 1.5 and by >= y - r - 1.5 and by <= y + r + 1.5 then
+                      local ent = rec[1]
+                      if ent.valid then
+                        local box = ent.bounding_box
+                        if box.right_bottom.x >= x - r and box.left_top.x <= x + r
+                            and box.right_bottom.y >= y - r and box.left_top.y <= y + r then
+                          b.reload[#b.reload + 1] = u
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+        if not used_idx then
+          local found = world.surface().find_entities_filtered({ area = { { x - r, y - r }, { x + r, y + r } }, type = types })
+          units = units + H.FIND_UNITS + #found
+          for _, belt in pairs(found) do
+            local u = belt.unit_number
+            if u and b.belts[u] then
+              b.reload[#b.reload + 1] = u
+            end
           end
         end
       end
       -- (A belt built or removed changes the scan; an inserter or drill only its neighbours' records.)
       if at[5] then
+        if idx then
+          if not b.rescan then
+            idx.rescan_only_tracked = true
+            idx.rescan_tick = game.tick
+          end
+          idx.dirty_since_scan[H.chunk_key(floor(x / 32) * 32, floor(y / 32) * 32)] = game.tick
+        end
         b.rescan = true
       end
     end
@@ -160,8 +1001,11 @@ end
 ---------------------------------------------------------------------------------------------
 -- Lanes: their kind and meta, the cheap check, the full read.
 
-local function new_scan(f, r)
+local function new_scan(f, r, delta_old)
   local sc = { fx = f.x, fy = f.y, r = r, tick = game.tick, chunks = {}, ci = 1, by = {}, top = -1 }
+  if delta_old then
+    sc.delta_old = delta_old
+  end
   if options.trace_on() then
     sc.near, sc.tkey = options.near_now(), options.trace_key()
   end
@@ -173,13 +1017,13 @@ end
 local function neighbours_of(belt)
   local ins, outs = {}, {}
   if belt.type == "underground-belt" then
-    local ok, other = pcall(function() return belt.underground_belt_neighbour end)
+    local ok, other = pcall(get_ug_neighbour, belt)
     if ok and other and other.valid and other.unit_number then
       local list = belt.belt_to_ground_type == "input" and outs or ins
       list[#list + 1] = other.unit_number
     end
   end
-  local ok, nb = pcall(function() return belt.belt_neighbours end)
+  local ok, nb = pcall(get_belt_neighbours, belt)
   if ok and nb then
     for _, e in pairs(nb.inputs or {}) do
       if e.valid and e.unit_number then
@@ -352,6 +1196,343 @@ local function flatten_step(b, sc, limit)
   return spent, true
 end
 
+local function sort_scan_chunks(list, fx, fy)
+  local fcx, fcy = fx / 32.0 - 0.5, fy / 32.0 - 0.5
+  table.sort(list, function(a, b2)
+    local da = (a[1] - fcx) * (a[1] - fcx) + (a[2] - fcy) * (a[2] - fcy)
+    local db = (b2[1] - fcx) * (b2[1] - fcx) + (b2[2] - fcy) * (b2[2] - fcy)
+    if da ~= db then
+      return da < db
+    end
+    if a[1] ~= b2[1] then
+      return a[1] < b2[1]
+    end
+    return a[2] < b2[2]
+  end)
+end
+
+local function update_active_chunks(idx, new_active)
+  if not idx then
+    return
+  end
+  for key in pairs(new_active) do
+    if not idx.active_chunks[key] then
+      M.counts.idx_added = (M.counts.idx_added or 0) + 1
+    end
+  end
+  for key in pairs(idx.active_chunks) do
+    if not new_active[key] then
+      M.counts.idx_dropped = (M.counts.idx_dropped or 0) + 1
+    end
+  end
+  idx.active_chunks = new_active
+end
+
+-- Classifies new-scan chunks against old_sc's indexed chunk grid so clean interior and border
+-- chunks are retained by chunk key without re-searching or copying old_sc.ents synchronously.
+local function delta_retain_chunks(b, sc, old_sc, idx, fsc, new_active)
+  local subs = H.fsr and O.fs_subs and storage.f3d.subs
+  local draw = subs and options.draw_radius()
+  local kept = subs and b.fsc or {}
+  local ofx, ofy, r = old_sc.fx, old_sc.fy, sc.r
+  local ocx0, ocx1 = floor((ofx - r) / 32), floor((ofx + r) / 32)
+  local ocy0, ocy1 = floor((ofy - r) / 32), floor((ofy + r) / 32)
+  local bc = b.bc
+  local list, retain = {}, {}
+  local retain_chunks, retain_skips = 0, 0
+  local now = game.tick
+  for cx = floor((sc.fx - r) / 32), floor((sc.fx + r) / 32) do
+    for cy = floor((sc.fy - r) / 32), floor((sc.fy + r) / 32) do
+      local key = H.chunk_key(cx * 32, cy * 32)
+      local dist = subs and chunk_dist(cx, cy, sc.fx, sc.fy) or nil
+      local want = not subs or dist < draw or subs[cx .. "," .. cy] or kept[key]
+      if not want then
+        M.counts.fs_unsubbed = (M.counts.fs_unsubbed or 0) + 1
+      else
+        if new_active then
+          new_active[key] = true
+        end
+        if subs and dist >= draw then
+          fsc[key] = true
+        end
+        local bcl = bc and bc[key] or nil
+        local ch = idx and idx.chunks[key] or nil
+        local can_retain = bcl ~= nil
+            and cx >= ocx0 and cx <= ocx1 and cy >= ocy0 and cy <= ocy1
+            and (not subs or chunk_dist(cx, cy, ofx, ofy) < draw or (old_sc.fsc and old_sc.fsc[key]))
+            and (not idx or (ch ~= nil and not ch.needs_reindex and not ch.dirty
+                and not ch.bc_stale and (idx.dirty_since_scan[key] or -1) < old_sc.tick))
+        if not can_retain then
+          list[#list + 1] = { cx, cy }
+        elseif #(ch and ch.belt_list or bcl) == 0 then
+          retain_chunks = retain_chunks + 1
+          retain_skips = retain_skips + 1
+          bcl.seen = now
+          if ch then
+            ch.seen = now
+          end
+        else
+          retain_chunks = retain_chunks + 1
+          local full_in = cx * 32 > sc.fx - r and (cx + 1) * 32 <= sc.fx + r
+              and cy * 32 > sc.fy - r and (cy + 1) * 32 <= sc.fy + r
+          retain[#retain + 1] = { cx, cy, key, full_in }
+        end
+      end
+    end
+  end
+  if retain_chunks > 0 then
+    M.counts.scan_retain_chunks = (M.counts.scan_retain_chunks or 0) + retain_chunks
+    note_count("scan_retain_chunks", retain_chunks)
+  end
+  if retain_skips > 0 then
+    M.counts.scan_retain_skips = (M.counts.scan_retain_skips or 0) + retain_skips
+    note_count("scan_retain_skips", retain_skips)
+  end
+  return list, retain
+end
+
+local function build_scan_chunks(b, sc)
+  local subs = H.fsr and O.fs_subs and storage.f3d.subs
+  local draw = subs and options.draw_radius()
+  local kept = subs and b.fsc or {}
+  local fsc = subs and {} or nil
+  local list = {}
+  local idx = O.scan_chunk_idx and IDX.ensure(storage.f3d, world.surface()) or nil
+  if idx then
+    IDX.sync_bc_reset(b, idx)
+  end
+  local old_sc = sc.delta_old
+  local idx_tracked_delta = false
+  local opt034 = scan034()
+  if idx and O.scan_delta and not old_sc and idx.rescan_only_tracked and not (opt034 and sc.periodic)
+      and b.scan and b.scan.ents and b.scan.r == sc.r and not sc.near and not b.scan.near
+      and not map.view_filter(true) and math.abs(sc.fx - b.scan.fx) < sc.r and math.abs(sc.fy - b.scan.fy) < sc.r then
+    old_sc = b.scan
+    idx_tracked_delta = true
+  end
+  if idx then
+    idx.rescan_only_tracked = false
+  end
+  local use_delta = O.scan_delta and old_sc and old_sc.ents and old_sc.r == sc.r and not sc.near and not old_sc.near
+      and (not b.rescan or idx_tracked_delta) and not map.view_filter(true)
+      and not (opt034 and sc.periodic)
+      and ((math.abs(sc.fx - old_sc.fx) <= 32 and math.abs(sc.fy - old_sc.fy) <= 32)
+        or (idx and math.abs(sc.fx - old_sc.fx) < sc.r and math.abs(sc.fy - old_sc.fy) < sc.r))
+  local new_active = idx and {} or nil
+  if use_delta then
+    if opt034 then
+      local retain
+      list, retain = delta_retain_chunks(b, sc, old_sc, idx, fsc, new_active)
+      update_active_chunks(idx, new_active)
+      sc.delta_old = nil
+      sort_scan_chunks(list, sc.fx, sc.fy)
+      if #retain > 1 then
+        sort_scan_chunks(retain, sc.fx, sc.fy)
+      end
+      sc.list = list
+      sc.retain = retain
+      sc.ri = 1
+      sc.rbi = 1
+      sc.rc_belts = nil
+      sc.fsc = fsc
+      M.counts.scan_delta = (M.counts.scan_delta or 0) + 1
+      M.counts.scan_delta_chunks = (M.counts.scan_delta_chunks or 0) + #list
+      return
+    end
+    local ofx, ofy, r = old_sc.fx, old_sc.fy, sc.r
+    local perim = {}
+    local bc = b.bc
+    for cx = floor((sc.fx - r) / 32), floor((sc.fx + r) / 32) do
+      for cy = floor((sc.fy - r) / 32), floor((sc.fy + r) / 32) do
+        local key = H.chunk_key(cx * 32, cy * 32)
+        local want = not subs or chunk_dist(cx, cy, sc.fx, sc.fy) < draw or subs[cx .. "," .. cy] or kept[key]
+        if want then
+          if new_active then
+            new_active[key] = true
+          end
+          if subs and chunk_dist(cx, cy, sc.fx, sc.fy) >= draw then
+            fsc[key] = true
+          end
+          local in_old = cx * 32 > ofx - r and (cx + 1) * 32 <= ofx + r and cy * 32 > ofy - r and (cy + 1) * 32 <= ofy + r
+          local had_old = not subs or chunk_dist(cx, cy, ofx, ofy) < draw or (old_sc.fsc and old_sc.fsc[key])
+          local idx_clean = not idx or (idx.chunks[key] ~= nil and not idx.chunks[key].needs_reindex
+              and (idx.dirty_since_scan[key] or -1) < old_sc.tick)
+          if not (in_old and had_old and idx_clean and bc and bc[key]) then
+            list[#list + 1] = { cx, cy }
+            perim[key] = true
+          end
+        else
+          M.counts.fs_unsubbed = (M.counts.fs_unsubbed or 0) + 1
+        end
+      end
+    end
+    for j = 1, old_sc.n or 0 do
+      local e, u, bx, by = old_sc.ents[j], old_sc.units[j], old_sc.xs[j], old_sc.ys[j]
+      if e and e.valid then
+        local cx, cy = floor(bx / 32), floor(by / 32)
+        local ck = H.chunk_key(cx * 32, cy * 32)
+        if not perim[ck] and (not subs or chunk_dist(cx, cy, sc.fx, sc.fy) < draw or (fsc and fsc[ck])) then
+          local dx, dy = bx - sc.fx, by - sc.fy
+          local ring = floor(math.max(dx < 0 and -dx or dx, dy < 0 and -dy or dy))
+          if ring < r then
+            local bucket = sc.by[ring]
+            if not bucket then
+              bucket = {}
+              sc.by[ring] = bucket
+              if ring > sc.top then
+                sc.top = ring
+              end
+            end
+            bucket[#bucket + 1] = { e, u, bx, by }
+          end
+        end
+      end
+    end
+    update_active_chunks(idx, new_active)
+    sc.delta_old = nil
+    sort_scan_chunks(list, sc.fx, sc.fy)
+    sc.list = list
+    sc.fsc = fsc
+    M.counts.scan_delta = (M.counts.scan_delta or 0) + 1
+    M.counts.scan_delta_chunks = (M.counts.scan_delta_chunks or 0) + #list
+    return
+  end
+  sc.delta_old = nil
+  for cx = floor((sc.fx - sc.r) / 32), floor((sc.fx + sc.r) / 32) do
+    for cy = floor((sc.fy - sc.r) / 32), floor((sc.fy + sc.r) / 32) do
+      local key = (subs or new_active) and H.chunk_key(cx * 32, cy * 32) or nil
+      if not subs or chunk_dist(cx, cy, sc.fx, sc.fy) < draw then
+        list[#list + 1] = { cx, cy }
+        if new_active then
+          new_active[key] = true
+        end
+      else
+        if subs[cx .. "," .. cy] or kept[key] then
+          list[#list + 1] = { cx, cy }
+          fsc[key] = true
+          if new_active then
+            new_active[key] = true
+          end
+        else
+          M.counts.fs_unsubbed = (M.counts.fs_unsubbed or 0) + 1
+        end
+      end
+    end
+  end
+  update_active_chunks(idx, new_active)
+  sort_scan_chunks(list, sc.fx, sc.fy)
+  sc.list = list
+  sc.fsc = fsc
+end
+
+-- Resolves the cached belt list for a retained chunk, rebuilding via IDX if dirtied mid-scan.
+local function resolve_retain_belts(b, sc, idx, surface, rc, finds_left)
+  local key = rc[3]
+  if idx then
+    local ch = idx.chunks[key]
+    if not ch or ch.needs_reindex then
+      if finds_left <= 0 then
+        return nil, 0, 0, true
+      end
+      local belts, cu = chunk_belts(b, surface, rc[1], rc[2], sc.periodic)
+      return belts, (cu > 0 and cu or 1), (cu > 0 and 1 or 0), false
+    end
+    if ch.dirty then
+      IDX.rebuild_belt_list(idx, ch, key)
+    end
+    ch.seen = game.tick
+    return IDX.sync_b_bc(b, idx, ch, key), 1, 0, false
+  end
+  local belts = b.bc and b.bc[key] or nil
+  if not belts then
+    if finds_left <= 0 then
+      return nil, 0, 0, true
+    end
+    local cu
+    belts, cu = chunk_belts(b, surface, rc[1], rc[2], sc.periodic)
+    return belts, cu + H.FIND_UNITS, (cu > 0 and 1 or 0), false
+  end
+  belts.seen = game.tick
+  return belts, 1, 0, false
+end
+
+-- Buckets retained clean chunks into sc.by rings incrementally under scan_step's budget.
+local function retain_step(b, sc, surface, budget_left, finds_left, seen)
+  local retain = sc.retain
+  if not retain or (sc.ri or 1) > #retain or budget_left <= 0 then
+    return 0, 0
+  end
+  local idx = O.scan_chunk_idx and IDX.ensure(storage.f3d, surface) or nil
+  local has_idx = idx ~= nil
+  local fx, fy, sr = sc.fx, sc.fy, sc.r
+  local by = sc.by
+  local spent, finds = 0, 0
+  local visits, skips = 0, 0
+  local ri, rbi = sc.ri or 1, sc.rbi or 1
+  local nret = #retain
+  while ri <= nret and spent < budget_left do
+    local rc = retain[ri]
+    local belts = sc.rc_belts
+    if not belts then
+      local cu, cf, pause
+      belts, cu, cf, pause = resolve_retain_belts(b, sc, idx, surface, rc, finds_left - finds)
+      spent = spent + cu
+      finds = finds + cf
+      if pause then
+        break
+      end
+      sc.rc_belts = belts
+      rbi = 1
+    end
+    local m = #belts
+    local full_in = rc[4] and not seen
+    while rbi <= m and spent < budget_left do
+      local last = math.min(m, rbi + 63)
+      for x = rbi, last do
+        local e = belts[x]
+        if has_idx or (e[1] and e[1].valid) then
+          local bx, byp = e[3], e[4]
+          local dx, dy = bx - fx, byp - fy
+          local ring = floor(math.max(dx < 0 and -dx or dx, dy < 0 and -dy or dy))
+          if (full_in or ring < sr) and (not seen or seen(bx, byp)) then
+            local bucket = by[ring]
+            if not bucket then
+              bucket = {}
+              by[ring] = bucket
+              if ring > sc.top then
+                sc.top = ring
+              end
+            end
+            bucket[#bucket + 1] = e
+          end
+        end
+      end
+      local batch_n = last - rbi + 1
+      visits = visits + batch_n
+      if has_idx then
+        skips = skips + batch_n
+      end
+      spent = spent + batch_n * H.SCAN_UNITS
+      rbi = last + 1
+    end
+    if rbi > m then
+      sc.rc_belts = nil
+      ri = ri + 1
+      rbi = 1
+    end
+  end
+  sc.ri, sc.rbi = ri, rbi
+  if visits > 0 then
+    M.counts.scan_retain_visits = (M.counts.scan_retain_visits or 0) + visits
+    note_count("scan_retain_visits", visits)
+  end
+  if skips > 0 then
+    M.counts.scan_retain_skips = (M.counts.scan_retain_skips or 0) + skips
+    note_count("scan_retain_skips", skips)
+  end
+  return spent, finds
+end
+
 -- Scans up to `limit` units: returns the units spent and whether it finished. Once a scan has been
 -- taken, at most SCAN_FINDS a tick of its chunks are searched afresh (chunk_belts' lists expire
 -- together, CHUNK_REFRESH after a load: a scan again then found 10-20 chunks on one tick, 30-85 ms
@@ -359,43 +1540,36 @@ end
 local function scan_step(b, sc, limit)
   local surface = world.surface()
   local spent = 0
-  local finds, most = 0, b.scan and H.SCAN_FINDS or math.huge
+  local walk_finds = options.walk_finds_cap(math.max(H.SCAN_FINDS, floor(tonumber(O.walk_scan_finds) or 2)))
+  local most = not b.scan and math.huge or (options.walk_finds_cap(2) == 1 and 1 or (sc.lead_moved and walk_finds or H.SCAN_FINDS))
+  if O.scan_chunk_idx then
+    local idx = IDX.ensure(storage.f3d, surface)
+    IDX.sync_bc_reset(b, idx)
+    if b.scan and idx and idx.bc_populated then
+      most = math.max(most, 8)
+    end
+  end
+  local finds = 0
   if not sc.list then
     -- The chunks the square touches. (Full-view, fs_subs: past the draw window only the chunks the client
     -- subscribes, and those taken so by the scan before while they stay in the square: sc.fsc, bs.fsc.)
-    local list = {}
-    local subs = H.fsr and O.fs_subs and storage.f3d.subs
-    local draw = subs and options.draw_radius()
-    local kept = subs and b.fsc or {}
-    local fsc = subs and {} or nil
-    for cx = floor((sc.fx - sc.r) / 32), floor((sc.fx + sc.r) / 32) do
-      for cy = floor((sc.fy - sc.r) / 32), floor((sc.fy + sc.r) / 32) do
-        if not subs or chunk_dist(cx, cy, sc.fx, sc.fy) < draw then
-          list[#list + 1] = { cx, cy }
-        else
-          local key = H.chunk_key(cx * 32, cy * 32)
-          if subs[cx .. "," .. cy] or kept[key] then
-            list[#list + 1] = { cx, cy }
-            fsc[key] = true
-          else
-            M.counts.fs_unsubbed = (M.counts.fs_unsubbed or 0) + 1
-          end
-        end
-      end
-    end
-    sc.list = list
-    sc.fsc = fsc
+    build_scan_chunks(b, sc)
   end
   -- (The remote view's filter as the game is now, not its module-local cache: what is read goes in
   -- storage.)
   local seen = map.view_filter(true)
   -- (scan_incremental: a belt put in its ring priced at 0.75 units, about what it costs live; SCAN_UNITS before.)
   local per_belt = O.scan_incremental and 0.75 or H.SCAN_UNITS
+  local idx_on = O.scan_chunk_idx
   while spent < limit and sc.ci <= #sc.list do
     local c = sc.list[sc.ci]
     sc.ci = sc.ci + 1
-    local belts, u = chunk_belts(b, surface, c[1], c[2])
-    spent = spent + u + H.FIND_UNITS
+    local belts, u = chunk_belts(b, surface, c[1], c[2], sc.periodic)
+    if idx_on then
+      spent = spent + (u > 0 and u or 1)
+    else
+      spent = spent + u + H.FIND_UNITS
+    end
     if u > 0 then
       finds = finds + 1
     end
@@ -419,7 +1593,12 @@ local function scan_step(b, sc, limit)
       break
     end
   end
-  if sc.ci <= #sc.list then
+  if sc.retain and sc.ri <= #sc.retain and spent < limit then
+    local rs, rf = retain_step(b, sc, surface, limit - spent, most - finds, seen)
+    spent = spent + rs
+    finds = finds + rf
+  end
+  if sc.ci <= #sc.list or (sc.retain and sc.ri <= #sc.retain) then
     return spent, false
   end
   if O.scan_incremental and not sc.flat_waited then
@@ -467,11 +1646,37 @@ local function scan_step(b, sc, limit)
       return spent, false
     end
   end
-  sc.list = nil
+  sc.list, sc.retain, sc.ri, sc.rbi, sc.rc_belts = nil, nil, nil, nil, nil
   return spent, true
 end
 
 -- Slices take_scan() belt drops and chunk/actor cache pruning across ticks (take_slice).
+
+local function prune_orphan_machines(b)
+  if not b.machines then
+    return
+  end
+  local used = {}
+  for _, u in ipairs(b.alist or {}) do
+    local a = b.actors and b.actors[u]
+    if a and a[14] then
+      used[a[14]] = true
+    end
+  end
+  local mdrop = {}
+  for ou in pairs(b.machines) do
+    if not used[ou] then
+      mdrop[#mdrop + 1] = ou
+    end
+  end
+  for i = 1, #mdrop do
+    local ou = mdrop[i]
+    b.machines[ou] = nil
+    if H.inv_cache then
+      H.inv_cache[ou] = nil
+    end
+  end
+end
 
 local function prune_step(b, p)
   local did = false
@@ -498,9 +1703,17 @@ local function prune_step(b, p)
     local budget_n = H.PRUNE
     if pr.bc and pr.bci <= #pr.bc then
       local stop = math.min(#pr.bc, pr.bci + budget_n - 1)
+      local idx = O.scan_chunk_idx and storage.f3d and storage.f3d.scan_chunk_idx or nil
       if b.bc then
+        local guard_active = scan034() and idx ~= nil
         for i = pr.bci, stop do
-          b.bc[pr.bc[i]] = nil
+          local ck = pr.bc[i]
+          if not (guard_active and idx.active_chunks[ck]) then
+            b.bc[ck] = nil
+            if idx and not idx.active_chunks[ck] then
+              IDX.drop_chunk(idx, ck)
+            end
+          end
         end
       end
       budget_n = budget_n - (stop - pr.bci + 1)
@@ -527,22 +1740,52 @@ local function prune_step(b, p)
       pr.rti = stop + 1
     end
     if budget_n > 0 and pr.ac and pr.aci <= #pr.ac then
-      local live = {}
-      for _, t in pairs(b.bt or {}) do
-        for _, u in ipairs(t.a or {}) do
-          live[u] = true
+      local opt034 = scan034()
+      local live
+      if opt034 then
+        local aver = b.aver or 0
+        if not pr.live or pr.live_aver ~= aver then
+          live = {}
+          for _, t in pairs(b.bt or {}) do
+            for _, u in ipairs(t.a or {}) do
+              live[u] = true
+            end
+          end
+          pr.live = live
+        else
+          live = pr.live
+        end
+      else
+        live = {}
+        for _, t in pairs(b.bt or {}) do
+          for _, u in ipairs(t.a or {}) do
+            live[u] = true
+          end
         end
       end
       local stop = math.min(#pr.ac, pr.aci + budget_n - 1)
       for i = pr.aci, stop do
         local u = pr.ac[i]
         if not live[u] then
-          b.actors[u] = nil
-          b.aver = (b.aver or 0) + 1
+          if H.drop_actor then
+            H.drop_actor(b, u, false)
+          else
+            if b.actors[u] and H.unindex_actor_belt then
+              H.unindex_actor_belt(b, u, b.actors[u])
+            end
+            b.actors[u] = nil
+            if H.anchor then H.anchor.drop_actor(b, u) end
+            b.aver = (b.aver or 0) + 1
+          end
         end
+      end
+      if opt034 then
+        pr.live_aver = b.aver or 0
       end
       pr.aci = stop + 1
       if pr.aci > #pr.ac then
+        pr.live = nil
+        pr.live_aver = nil
         local list, seen = {}, {}
         for _, u in ipairs(b.alist) do
           if b.actors[u] then
@@ -550,6 +1793,8 @@ local function prune_step(b, p)
           end
         end
         b.alist, b.aseen = list, seen
+        prune_orphan_machines(b)
+        if H.anchor then H.anchor.prune_orphans(b) end
       end
     end
     if (not pr.bc or pr.bci > #pr.bc) and (not pr.bt or pr.bti > #pr.bt)
@@ -619,14 +1864,35 @@ local function scan_cap_edge(b, sc, c)
   return keep
 end
 
-local function prune_scan_caches(b, sc, margin, drop, p, c)
+local function prune_scan_caches(b, sc, margin, ttl_pad, cttl, drop, p, c)
   local sel = sc.sel
   local pad = ceil(margin / 32)
   local cx0, cx1 = floor((sc.fx - sc.r) / 32) - 1 - pad, floor((sc.fx + sc.r) / 32) + 1 + pad
   local cy0, cy1 = floor((sc.fy - sc.r) / 32) - 1 - pad, floor((sc.fy + sc.r) / 32) + 1 + pad
+  local cpad = cttl > 0 and math.max(pad, ceil((margin + math.max(ttl_pad, 64)) / 32)) or ceil((margin + ttl_pad) / 32)
+  local ccx0, ccx1 = floor((sc.fx - sc.r) / 32) - 1 - cpad, floor((sc.fx + sc.r) / 32) + 1 + cpad
+  local ccy0, ccy1 = floor((sc.fy - sc.r) / 32) - 1 - cpad, floor((sc.fy + sc.r) / 32) + 1 + cpad
   local function outside(key)
     local cx, cy = floor(key / 65536) - 32768, key % 65536 - 32768
     return cx < cx0 or cx > cx1 or cy < cy0 or cy > cy1
+  end
+  local function cache_drop(key, entry)
+    if not outside(key) then
+      return false
+    end
+    local cx, cy = floor(key / 65536) - 32768, key % 65536 - 32768
+    if cx >= ccx0 and cx <= ccx1 and cy >= ccy0 and cy <= ccy1 then
+      if ttl_pad > 0 then
+        return false
+      end
+      if cttl > 0 and entry then
+        local seen = entry.seen or entry.tick
+        if seen and sc.tick - seen < cttl then
+          return false
+        end
+      end
+    end
+    return true
   end
   if not O.take_slice then
     b.drop_q, b.drop_i, b.prune = nil, nil, nil
@@ -634,16 +1900,20 @@ local function prune_scan_caches(b, sc, margin, drop, p, c)
       H.drop_belt(b, unit, p)
     end
     if b.bc then
-      for key in pairs(b.bc) do
-        if outside(key) then
+      local idx = O.scan_chunk_idx and storage.f3d and storage.f3d.scan_chunk_idx or nil
+      for key, list in pairs(b.bc) do
+        if cache_drop(key, list) then
           b.bc[key] = nil
+          if idx and not idx.active_chunks[key] then
+            IDX.drop_chunk(idx, key)
+          end
         end
       end
     end
     if b.bt then
       local gone, kept = {}, {}
       for key, t in pairs(b.bt) do
-        if outside(key) then
+        if cache_drop(key, t) then
           b.bt[key] = nil
           for _, u in ipairs(t.a or {}) do
             gone[#gone + 1] = u
@@ -657,8 +1927,16 @@ local function prune_scan_caches(b, sc, margin, drop, p, c)
       local pruned = false
       for _, u in ipairs(gone) do
         if not kept[u] then
-          b.actors[u] = nil
-          b.aver = (b.aver or 0) + 1
+          if H.drop_actor then
+            H.drop_actor(b, u, false)
+          else
+            if b.actors[u] and H.unindex_actor_belt then
+              H.unindex_actor_belt(b, u, b.actors[u])
+            end
+            b.actors[u] = nil
+            if H.anchor then H.anchor.drop_actor(b, u) end
+            b.aver = (b.aver or 0) + 1
+          end
           pruned = true
         end
       end
@@ -681,6 +1959,8 @@ local function prune_scan_caches(b, sc, margin, drop, p, c)
           end
         end
         b.alist, b.aseen = list, seen
+        prune_orphan_machines(b)
+        if H.anchor then H.anchor.prune_orphans(b) end
       end
     end
     b.scan, b.load_i, b.load_total = sc, 1, 0
@@ -690,8 +1970,8 @@ local function prune_scan_caches(b, sc, margin, drop, p, c)
   b.drop_i = #drop > 0 and 1 or nil
   local bc_drop, bt_drop, rt_drop, ac_drop = {}, {}, {}, {}
   if b.bc then
-    for key in pairs(b.bc) do
-      if outside(key) then
+    for key, list in pairs(b.bc) do
+      if cache_drop(key, list) then
         bc_drop[#bc_drop + 1] = key
       end
     end
@@ -700,7 +1980,7 @@ local function prune_scan_caches(b, sc, margin, drop, p, c)
   if b.bt then
     local gone, kept = {}, {}
     for key, t in pairs(b.bt) do
-      if outside(key) then
+      if cache_drop(key, t) then
         bt_drop[#bt_drop + 1] = key
         for _, u in ipairs(t.a or {}) do
           gone[#gone + 1] = u
@@ -772,31 +2052,74 @@ local function take_scan(b, sc, p)
   tt = profile.start()
   local old_sc = b.scan
   -- (scan_incremental: the scan this one replaces, its arrays filled again by the next one's flatten_step.)
-  b.spare = O.scan_incremental and old_sc ~= sc and old_sc or nil
-  local margin = 0
+  if O.scan_incremental and old_sc and old_sc ~= sc then
+    old_sc.ents = {}
+    b.spare = old_sc
+  else
+    b.spare = nil
+  end
+  local margin, ttl, ttl_pad, cttl = 0, 0, 0, 0
   if not sc.sel and keep >= sc.r and not b.cut and not (old_sc and sc.r < old_sc.r) then
     margin = math.max(0, floor(tonumber(O.drop_margin) or 0))
+    ttl = math.max(0, floor(tonumber(O.drop_ttl) or 0))
+    ttl_pad = ttl > 0 and math.max(0, floor(tonumber(O.drop_ttl_margin) or 0)) or 0
+    cttl = math.max(0, floor(tonumber(O.cache_ttl) or 0))
   end
   local drop = {}
   local sel = sc.sel
   -- (built_now: a belt loaded on its event after this scan began isn't in it; the scan asked for then finds it.
   -- Those loaded before it began were seen by it: forgotten here.)
   local direct = b.direct
+  local out_at = b.out_at
   for unit, rec in pairs(b.belts) do
     local j = inside[unit]
     if not j and direct and (direct[unit] or -1) >= sc.tick then
       M.counts.direct_kept = (M.counts.direct_kept or 0) + 1
+      if out_at then
+        out_at[unit] = nil
+      end
     elseif j then
       if sc.rings[j] >= keep or (sel and not sel[unit]) then
         drop[#drop + 1] = unit
+        if out_at then
+          out_at[unit] = nil
+        end
+      elseif out_at then
+        out_at[unit] = nil
       end
     else
       local dx, dy = rec[2] - sc.fx, rec[3] - sc.fy
       local dist = math.max(dx < 0 and -dx or dx, dy < 0 and -dy or dy)
-      if margin <= 0 or dist < sc.r or dist >= sc.r + margin then
+      if margin > 0 and dist >= sc.r and dist < sc.r + margin then
+        if out_at then
+          out_at[unit] = nil
+        end
+      elseif ttl > 0 and ttl_pad > 0 and dist >= sc.r + margin and dist < sc.r + margin + ttl_pad then
+        if not out_at then
+          out_at = {}
+          b.out_at = out_at
+        end
+        local since = out_at[unit]
+        if not since then
+          out_at[unit] = sc.tick
+          M.counts.ttl_kept = (M.counts.ttl_kept or 0) + 1
+        elseif sc.tick - since < ttl then
+          M.counts.ttl_kept = (M.counts.ttl_kept or 0) + 1
+        else
+          out_at[unit] = nil
+          drop[#drop + 1] = unit
+          M.counts.ttl_expired = (M.counts.ttl_expired or 0) + 1
+        end
+      else
+        if out_at then
+          out_at[unit] = nil
+        end
         drop[#drop + 1] = unit
       end
     end
+  end
+  if out_at and next(out_at) == nil then
+    b.out_at = nil
   end
   if direct then
     local left = false
@@ -818,24 +2141,44 @@ local function take_scan(b, sc, p)
   -- and the actors those listed are forgotten: they only grew as the focus moved, every actor checked
   -- every update. (A chunk either side too: a neighbour's targets are looked up where it stands.
   -- Found again when the square comes back. Order-free: the same whatever pairs gives.)
-  prune_scan_caches(b, sc, margin, drop, p, c)
+  prune_scan_caches(b, sc, margin, ttl_pad, cttl, drop, p, c)
+  if O.scan_chunk_idx and storage.f3d and storage.f3d.scan_chunk_idx then
+    local dss = storage.f3d.scan_chunk_idx.dirty_since_scan
+    if dss then
+      local keep = {}
+      for ck, t in pairs(dss) do
+        if type(t) == "number" and t >= sc.tick then
+          keep[ck] = t
+        end
+      end
+      storage.f3d.scan_chunk_idx.dirty_since_scan = keep
+    end
+  end
   profile.stop("bsc.rest", tt)
   b.wver = (b.wver or 0) + 1
   b.wlver = (b.wlver or 0) + 1
   M.counts.scans = M.counts.scans + 1
+  local scan_age = math.max(0, game.tick - (sc.tick or game.tick))
+  note_max("age_scan_max", scan_age)
+  if scan034() and scan_age > (M.counts.age_scan_max or 0) then
+    M.counts.age_scan_max = scan_age
+  end
   return #drop
 end
 
 -- The unit numbers of the belts a belt feeds (an underground entrance's exit too).
 local function outputs_of(belt)
   local outs = {}
+  local ug_other, ug_checked = nil, false
   if belt.type == "underground-belt" and belt.belt_to_ground_type == "input" then
-    local ok, other = pcall(function() return belt.underground_belt_neighbour end)
+    ug_checked = true
+    local ok, other = pcall(get_ug_neighbour, belt)
     if ok and other and other.valid and other.unit_number then
+      ug_other = other
       outs[#outs + 1] = other.unit_number
     end
   end
-  local ok, nb = pcall(function() return belt.belt_neighbours end)
+  local ok, nb = pcall(get_belt_neighbours, belt)
   if ok and nb then
     for _, e in pairs(nb.outputs or {}) do
       if e.valid and e.unit_number then
@@ -843,7 +2186,7 @@ local function outputs_of(belt)
       end
     end
   end
-  return outs
+  return outs, (ok and nb or false), ug_other, ug_checked
 end
 
 -- Loads the scan's belt j0 after the unloaded belts of the scan it leads into, and those after the
@@ -854,27 +2197,35 @@ end
 -- and whether j0 was loaded.
 local function load_chain(b, sc, j0, stop, limit, p)
   local spent = 0
-  local order, seen = {}, { [j0] = true }
+  local order, seen, pre_map = {}, { [j0] = true }, {}
   local stack = { { j0 } }
+  local node_cap = math.max(8, floor((limit or 0) / math.max(1, H.TARGET_UNITS)))
+  local nodes = 0
   while #stack > 0 do
     local top = stack[#stack]
     if not top[2] then
       local kids = {}
       top[2], top[3] = kids, 1
-      local belt = sc.ents[top[1]]
+      local tj = top[1]
+      local belt = sc.ents[tj]
       if belt.valid then
+        nodes = nodes + 1
         spent = spent + H.TARGET_UNITS
-        for _, u in ipairs(outputs_of(belt)) do
-          local j = sc.idx and sc.idx[u]
-          if j and not seen[j] and not b.belts[u] and sc.rings[j] < stop and sc.ents[j].valid and (not sc.sel or sc.sel[u]) then
-            seen[j] = true
-            kids[#kids + 1] = j
+        local outs, nb_res, ug_other, ug_checked = outputs_of(belt)
+        pre_map[tj] = { nb = nb_res, ug = ug_other or false, ug_checked = ug_checked }
+        if nodes < node_cap then
+          for _, u in ipairs(outs) do
+            local j = sc.idx and sc.idx[u]
+            if j and not seen[j] and not b.belts[u] and sc.rings[j] < stop and sc.ents[j].valid and (not sc.sel or sc.sel[u]) then
+              seen[j] = true
+              kids[#kids + 1] = j
+            end
           end
         end
       end
     end
     local kids = top[2]
-    if top[3] <= #kids then
+    if top[3] <= #kids and nodes < node_cap then
       stack[#stack + 1] = { kids[top[3]] }
       top[3] = top[3] + 1
     else
@@ -889,7 +2240,7 @@ local function load_chain(b, sc, j0, stop, limit, p)
     local unit = sc.units[j]
     local belt = sc.ents[j]
     if not b.belts[unit] and belt.valid then
-      spent = spent + H.load_belt(b, belt, unit, sc.xs[j], sc.ys[j], p)
+      spent = spent + H.load_belt(b, belt, unit, sc.xs[j], sc.ys[j], p, pre_map[j])
     end
   end
   return spent, true
@@ -1034,10 +2385,13 @@ local function load_limit_now(b)
   local floor_u = math.min(H.LOAD_MIN, math.max(H.LOAD_FLOOR, head))
   local limit = math.max(floor_u, share)
   if b.thin then
-    local walk = floor(tonumber(O.walk_load) or 0)
+    local walk, floor_cap = options.walk_load_cap(O.walk_load)
     local fr_now = tonumber(b.thin_fr)
     local view_near = H.walk_prio and H.walk_prio() and math.max(H.VIEW_NEAR, options.draw_radius()) or H.VIEW_NEAR
     local near_floor = (fr_now and fr_now < 44) and walk or ((fr_now and fr_now < view_near) and math.min(walk, H.VIEW_LOAD_FLOOR) or H.LOAD_FLOOR)
+    if floor_cap then
+      near_floor = math.min(near_floor, floor_cap)
+    end
     local walk_cap = walk > 0 and math.min(walk, math.max(near_floor, head)) or 0
     return math.max(limit, walk_cap)
   end
@@ -1049,8 +2403,19 @@ end
 
 -- (Tests.)
 
+-- Safely clears a client state's scan_chunk_idx on disconnect or drop.
+local function drop_idx(s)
+  local target = s or (storage and storage.f3d)
+  if type(target) == "table" and target.scan_chunk_idx ~= nil then
+    target.scan_chunk_idx = nil
+  end
+end
+mod.drop_idx = drop_idx
+
 function mod.init(m, h)
   M, H = m, h
+  M.drop_idx = drop_idx
+  H.drop_idx = drop_idx
   H.DROP_MIN, H.DROP_MAX, H.PRUNE, H.EDGE_MIN, H.EDGE_MAX, H.LOAD_FLOOR = 32, 128, 64, 200, 1200, 200
   H.VIEW_NEAR, H.VIEW_LOAD_FLOOR = 56, 800
   H.MAX_DIRTY_PER_TICK = 24
@@ -1074,6 +2439,23 @@ function mod.init(m, h)
   H.take_scan = take_scan
   H.touched = touched
   H.trace_step = trace_step
+  if tracker.register and not tracker._f3d_scan_idx_wrapped then
+    local orig_reg = tracker.register
+    tracker._f3d_scan_idx_wrapped = true
+    tracker.register = function(...)
+      orig_reg(...)
+      IDX.register_chunk_events()
+    end
+  end
+  local lod_mod = require("scripts.lod")
+  if lod_mod and lod_mod.register and not lod_mod._f3d_scan_idx_wrapped then
+    local orig_lod_reg = lod_mod.register
+    lod_mod._f3d_scan_idx_wrapped = true
+    lod_mod.register = function(...)
+      orig_lod_reg(...)
+      IDX.register_chunk_events()
+    end
+  end
 end
 
 return mod

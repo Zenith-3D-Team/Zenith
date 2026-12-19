@@ -71,6 +71,7 @@ const WireTool := preload("res://scripts/player/wire_tool.gd")
 const GhostShader := preload("res://shaders/ghost.gdshader")
 const BpString := preload("res://scripts/ui/factorio/bp_string.gd")
 const TileBrush := preload("res://scripts/player/tile_brush.gd")
+const GameCursor := preload("res://scripts/ui/factorio/game_cursor.gd")
 const RailPlanner := preload("res://scripts/player/rail_planner.gd")
 const BeltTruthLog := preload("res://scripts/world/belt_truth_log.gd")
 const RailBlocks := preload("res://scripts/player/rail_blocks.gd")
@@ -170,7 +171,12 @@ static var cursor_icon_world := not (Switches.has("--cursor-icon-world=old"))
 ## --mover-pick-3d=off: old mover hover priority (only when ground has no openable non-belt entity).
 static var mover_pick_3d := not (Switches.has("--mover-pick-3d=off"))
 ## --click-open-held=off: plain LMB with a placeable entity over an openable building/mover builds instead of opening.
+## --click-open-held=same: old 0.3.2 behaviour (clicking an entity with the same entity in hand also opens it).
 static var click_open_held := Switches.on("--click-open-held")
+static var click_open_held_same := Switches.value("--click-open-held").to_lower() == "same"
+## Q18: Q pipette reads `eprops` `x.pb` (`items_to_place_this[1].name`) and falls back to rail planners for
+## rail types; `--pipette-placeable-by=off` keeps the old name/item_places-only lookup.
+static var pipette_placeable_by := Switches.on("--pipette-placeable-by")
 ## R1, R2: R turns the hovered locomotive or wagon round, and J / K couple and uncouple the hovered one
 ## (on foot, or riding something else), as Factorio's keys do with selected rolling stock.
 ## --stock-keys=off: R over rolling stock does nothing, and J / K work only on the train ridden (T1).
@@ -252,7 +258,7 @@ const STOCK_RAILS := {"straight-rail": true, "legacy-straight-rail": true}
 const RAIL_SEARCH := 3.0
 ## The line over the quickbar while a tool is held (a constant: it was a dictionary made every frame).
 const TOOL_HINTS := {"copy": "Drag to copy · Right click: cancel", "cut": "Drag to cut · Right click: cancel",
-	"paste": "Click to paste · R: rotate · Right click: cancel", "blueprint": "Drag to make a blueprint · Right click: cancel",
+	"paste": "Click to paste · R: rotate · Shift+wheel: history · Right click: cancel", "blueprint": "Drag to make a blueprint · Right click: cancel",
 	"decon": "Drag to deconstruct · Shift: cancel deconstruction",
 	"red-wire": "Click two entities to connect them (again: disconnect) · Right click: let go",
 	"green-wire": "Click two entities to connect them (again: disconnect) · Right click: let go",
@@ -334,6 +340,8 @@ var _pickup_timer := 0.0
 ## F held (a `pickup` sent since it was last let go): its release sends `pickup_stop`, so the bridge picks no more
 ## (it kept a pickup 30 ticks after the last one, picking on for up to half a second); `--pickup-stop=off` as before.
 var _pickup_held := false
+## (tools/belt_truth.py, testing only: --belt-truth-cmd's `fpick on|off`) F held by the test, as the key holds it.
+var _truth_picking := false
 var pickup_stop := Switches.on("--pickup-stop")
 ## F read with exactly its modifiers, as shooting and dropping are: Ctrl+F (search) and Alt+F (the personal
 ## roboport) held don't pick up, as in Factorio. `--pickup-exact=off`: any modifier held too, as before.
@@ -374,6 +382,8 @@ var _last_hover_usec := 0
 ## about ten times a second (entity_info.gd RUN_REBUILD_MSEC, --hover-rate=off).
 const HOVER_RUN_SPEED := 3.0
 var _last_hover_focus := Vector2.INF
+var hover_fast := false
+var hover_running := false
 var _paste_target_key: Variant = null
 ## The blueprint window's "Select new contents": the blueprint tool's area goes into this
 ## blueprint (a main slot, -1 the library one) instead of a new one; 0 none.
@@ -422,6 +432,20 @@ var tile_brush := TileBrush.new()
 var rail_planner := RailPlanner.new()
 var capsule_aim := CapsuleAim.new()
 var drag := DragBuild.new()
+var _tools_nat: RefCounted = null
+static var _tools_static_nat: RefCounted = null
+
+
+func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
+
+
+static func _static_nat() -> RefCounted:
+	if _tools_static_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_static_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_static_nat
 
 
 ## Registers the input actions (controls.gd) with their default keys. Call once before the scene
@@ -432,6 +456,7 @@ static func define_actions() -> void:
 
 func _ready() -> void:
 	BeltTruthLog.drop_hook = _truth_drop
+	BeltTruthLog.pick_hook = _truth_pick
 	for box in [_ghost, _drag_box]:
 		box.mesh = Visuals.box_mesh()
 		box.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -459,10 +484,12 @@ func _ready() -> void:
 	bp_preview.replace_groups = REPLACE_GROUPS
 	bp_preview.xprops = func(p: ProtoDB.EntityProto) -> Dictionary: return _xprops(p)
 	bp_preview.refused = func(proto_id: int) -> bool: return hud.ui.model.cant_build_reason(proto_id) != ""
+	bp_preview.ui_model = hud.ui.model
 	world.add_child(bp_preview)
 	hud.ui.model.clipboard_changed.connect(func() -> void: _clip_version += 1)
 	roboport_links = RoboportLinks.new(world)
 	roboport_links.radius_of = _logistic_radius
+	roboport_links.construction_radius_of = _construction_radius
 	wire_tool.world = world
 	wire_tool.wires = wires
 	wire_tool.model = hud.ui.model
@@ -472,6 +499,8 @@ func _ready() -> void:
 		world.add_child(tool)
 	drag.pi = self
 	hud.ui.player = self
+	if hud.ui.map_view != null:
+		hud.ui.map_view.player = self
 	for arg in Switches.args():
 		if arg.begins_with("--open="):
 			var what := arg.get_slice("=", 1)
@@ -683,24 +712,26 @@ func _silo_near() -> WorldMirror.Rec:
 
 func _mouse_button(mb: InputEventMouseButton) -> void:
 	match mb.button_index:
-		MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN:
+		MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_WHEEL_LEFT, MOUSE_BUTTON_WHEEL_RIGHT:
 			if not mb.pressed:
 				return
-			var up := mb.button_index == MOUSE_BUTTON_WHEEL_UP
-			if mb.shift_pressed and not mb.ctrl_pressed and hud.ui.shift_wheel_leaks(up):
+			var horiz := mb.button_index == MOUSE_BUTTON_WHEEL_LEFT or mb.button_index == MOUSE_BUTTON_WHEEL_RIGHT
+			if horiz and not mb.shift_pressed:
 				return
-			if not mb.ctrl_pressed and not mb.shift_pressed and hud.ui.scroll_help(-1 if up else 1):
+			var up := mb.button_index == MOUSE_BUTTON_WHEEL_UP or mb.button_index == MOUSE_BUTTON_WHEEL_LEFT
+			if not horiz and mb.shift_pressed and not mb.ctrl_pressed and hud.ui.shift_wheel_leaks(up):
+				return
+			if not horiz and not mb.ctrl_pressed and not mb.shift_pressed and hud.ui.scroll_help(-1 if up else 1):
 				return  # the wheel over the help (F1) scrolls it when it doesn't fit
-			# Factorio: Ctrl+wheel the held item's quality, Shift+wheel a held book's pages.
-			if mb.ctrl_pressed and cursor_item != "":
+			# Factorio: Shift+wheel cycles clipboard history while pasting (even if Ctrl is still held right
+			# after Ctrl+V), Shift+wheel a held book's pages, Ctrl+wheel the held item's quality.
+			if mb.shift_pressed and handle_shift_wheel(up):
+				pass
+			elif not horiz and mb.ctrl_pressed and cursor_item != "":
 				cycle_quality(1 if up else -1)
-			elif mb.shift_pressed and cursor_item == "blueprint-book":
-				_cycle_book(-1 if up else 1)
-			elif mb.shift_pressed and not mb.ctrl_pressed and cursor_tool == "paste" and clipboard_history:
-				cycle_clipboard(1 if up else -1)  # Factorio: Next clipboard Shift+wheel up, Previous down
 			elif mb.shift_pressed and hud.ui.entity_info != null and hud.ui.entity_info.scroll(-1 if up else 1):
 				pass  # Factorio's scroll-tooltip-up/-down: the entity tooltip that doesn't fit (QOL E3)
-			else:
+			elif not horiz:
 				rig.zoom(0.9 if up else 1.1, mb.position)  # about the mouse with M8's setting on (camera_rig.gd)
 		MOUSE_BUTTON_RIGHT:
 			if not mb.pressed:
@@ -976,6 +1007,7 @@ func _process(delta: float) -> void:
 	world._prof("in_highlights", t0)  # (--stutter-probe: Input's 12-53 ms frames, client-cpu.md 8)
 	wire_tool.update(cursor_tool, hovered, ground, has_ground)
 	hud.ui.cursor.over_world_too = true if cursor_icon_world else not (_ghost.visible or _ghost_model.visible)
+	_update_ghost_mark()
 	if _rail_from != Vector2.INF and Bridge.world_ready and cursor_item != "" and rail_planner.click(cursor_item, _rail_from, false):
 		_rail_from = Vector2.INF
 	if _open_name_on_start != "" and Bridge.world_ready:
@@ -1054,19 +1086,33 @@ func _update_ground() -> void:
 	_last_hover_usec = now_usec
 	var cam_dir := rig.camera.global_basis.z if rig != null and rig.camera != null else Vector3.ZERO
 	var hover_fast := false
-	if dt_s > 0.0005 and dt_s < 0.25:
-		if _last_cam_dir != Vector3.ZERO and cam_dir != Vector3.ZERO:
-			if cam_dir.angle_to(_last_cam_dir) / dt_s > HOVER_FAST_TURN:
-				hover_fast = true
-		if not hover_fast and rig != null and not rig.aims_center() and _last_hover_screen.is_finite():
-			if screen.distance_to(_last_hover_screen) / dt_s > HOVER_FAST_MOUSE:
-				hover_fast = true
+	var focus_now: Vector2 = world.focus() if world != null else Vector2.INF
+	var running := false
+	var vp := get_viewport()
+	var dpi_s := 1080.0 / maxf(1080.0, vp.get_visible_rect().size.y) if vp != null else 1.0
+	var screen_norm := screen * dpi_s
+	var last_screen_norm := _last_hover_screen * dpi_s if _last_hover_screen.is_finite() else Vector2.INF
+	var nat := _nat()
+	if nat != null:
+		var flags: int = int(nat.call(&"hover_motion_fast", dt_s, cam_dir, _last_cam_dir, screen_norm,
+			last_screen_norm, focus_now, _last_hover_focus, rig != null and rig.aims_center()))
+		hover_fast = (flags & 1) != 0
+		running = (flags & 2) != 0
+	else:
+		if dt_s > 0.0005 and dt_s < 0.25:
+			if _last_cam_dir != Vector3.ZERO and cam_dir != Vector3.ZERO:
+				if cam_dir.angle_to(_last_cam_dir) / dt_s > HOVER_FAST_TURN:
+					hover_fast = true
+			if not hover_fast and rig != null and not rig.aims_center() and last_screen_norm.is_finite():
+				if screen_norm.distance_to(last_screen_norm) / dt_s > HOVER_FAST_MOUSE:
+					hover_fast = true
+		running = dt_s > 0.0005 and dt_s < 0.25 and _last_hover_focus.is_finite() and focus_now.is_finite() \
+			and focus_now.distance_to(_last_hover_focus) / dt_s > HOVER_RUN_SPEED
 	_last_cam_dir = cam_dir
 	_last_hover_screen = screen if rig != null and not rig.aims_center() else Vector2.INF
-	var focus_now: Vector2 = world.focus() if world != null else Vector2.INF
-	var running := dt_s > 0.0005 and dt_s < 0.25 and _last_hover_focus.is_finite() and focus_now.is_finite() \
-		and focus_now.distance_to(_last_hover_focus) / dt_s > HOVER_RUN_SPEED
 	_last_hover_focus = focus_now
+	self.hover_fast = hover_fast
+	self.hover_running = running
 	hud.ui.set_selected(_selected_entity(), hover_fast, running)
 	world._prof("in_panel", t0)
 
@@ -1129,9 +1175,12 @@ func build_point() -> Vector2:
 		return ground
 	var proto: ProtoDB.EntityProto = world.protos.placed_entity(cursor_item) if cursor_item != "" else null
 	var size := Vector2i.ONE if proto == null else proto.tile_size
+	var at: Vector3 = _aim[2]
+	var nat := _nat()
+	if nat != null:
+		return nat.call(&"build_point_offset", at, n, size, build_dir, ground)
 	if build_dir == 4 or build_dir == 12:
 		size = Vector2i(size.y, size.x)
-	var at: Vector3 = _aim[2]
 	var half := (size.x if absf(n.x) > 0.5 else size.y) * 0.5
 	return Vector2(at.x, at.z) + Vector2(n.x, n.z) * half
 
@@ -1195,7 +1244,12 @@ func _update_walk(delta: float) -> void:
 		input = _stick()
 	var dir := -1
 	var turn := -1
-	if input.length() > 0.2:
+	var nat := _nat()
+	if nat != null:
+		var dt_enc: PackedInt32Array = nat.call(&"walk_input_encode", input, rig.ground_right(), rig.ground_forward())
+		dir = dt_enc[0]
+		turn = dt_enc[1]
+	elif input.length() > 0.2:
 		var world_dir := rig.ground_right() * input.x + rig.ground_forward() * input.y
 		var angle := atan2(world_dir.x, -world_dir.z)  # clockwise from north
 		dir = posmod(int(round(angle / (TAU / 8.0))), 8) * 2
@@ -1521,7 +1575,7 @@ func _mark_for_deconstruction(target: WorldMirror.Rec) -> void:
 ## is let go, until F is pressed again; Ctrl pressed while F is held doesn't stop it either.
 func _update_pickup(delta: float) -> void:
 	_pickup_timer -= delta
-	var held := Input.is_action_pressed("pick_up", pickup_exact) and not hud.ui.typing()
+	var held := (Input.is_action_pressed("pick_up", pickup_exact) and not hud.ui.typing()) or _truth_picking
 	if held and _pickup_timer <= 0.0:
 		Bridge.send({"t": "pickup"})
 		_pickup_timer = REPEAT
@@ -1558,13 +1612,16 @@ func _drop_at(item: String, at: Vector2, held: bool) -> void:
 	var hs: int = hud.ui.build_slot() if held else 0
 	if hs > 0:
 		cmd["hs"] = hs
+		var hr: String = hud.ui.held_role()
+		if hr != "" and hr != "main":
+			cmd["hr"] = hr
 	Bridge.send(cmd)
 	hud.ui.item_dropped(item, at)  # W4: Factorio's drop_item sound
 	var flight := -1
 	if zdrop_anim:
 		var secs := 0.0
 		if belt_items != null:
-			secs = belt_items.drop_flight_seconds()
+			secs = belt_items.drop_flight_seconds(at)
 			if belt_items.drop_flyer == null:
 				belt_items.drop_flyer = hud.ui.flying
 		flight = hud.ui.drop_flight(item, at, secs)
@@ -1581,6 +1638,15 @@ func _truth_drop(item: String, x: float, y: float) -> String:
 		return "no world"
 	_drop_at(item, Vector2(x, y), false)
 	return "dropped"
+
+
+## (tools/belt_truth.py, testing only: --belt-truth-cmd's `fpick on|off`, belt_truth_log.gd's pick_hook) F held or let go
+## through the key's own path (_update_pickup: the bridge's `pickup` every REPEAT while held, `pickup_stop` on letting go).
+func _truth_pick(on: bool) -> String:
+	if world == null or hud == null:
+		return "no world"
+	_truth_picking = on
+	return "held" if on else "let go"
 
 
 ## Like Factorio: Space shoots at enemies near the character (the game picks the target), Shift+Space
@@ -1967,7 +2033,13 @@ func _world_pipette() -> Dictionary:
 			return {}
 		# Factorio's smart pipette picks the entity's own quality (a ghost's too).
 		var quality := str(hovered.extra.get("q", "normal"))
-		return {"item": item, "q": quality if quality != "" else "normal", "dir": hovered.dir}
+		var dir := hovered.dir
+		var proto: ProtoDB.EntityProto = world.protos.entity(hovered.proto_id)
+		if proto != null and proto.type == "entity-ghost" and hovered.extra.has("gh"):
+			proto = world.protos.entity(int(hovered.extra["gh"]))
+		if proto != null and RAIL_TYPES.has(proto.type):
+			dir = posmod(dir - dir % 2, 16)
+		return {"item": item, "q": quality if quality != "" else "normal", "dir": dir}
 	# Issue #13: a train, wagon or vehicle under the mouse is picked too, turned its way.
 	var vehicle := _mineable_mover_under_mouse()
 	if vehicle.is_empty():
@@ -2006,6 +2078,9 @@ func item_for(r: WorldMirror.Rec) -> String:
 
 ## The 16-way direction nearest a mover's yaw (Visuals.orientation_yaw's inverse).
 static func yaw_direction(yaw: float) -> int:
+	var nat := _static_nat()
+	if nat != null:
+		return int(nat.call(&"yaw_direction", yaw))
 	return posmod(roundi(-yaw / TAU * 16.0), 16)
 
 
@@ -2018,6 +2093,20 @@ func item_for_proto(proto: ProtoDB.EntityProto) -> String:
 	for item in world.protos.item_places:
 		if world.protos.item_places[item] == proto.name:
 			return str(item)
+	if pipette_placeable_by:
+		var pb := str(_xprops(proto).get("pb", ""))
+		if pb != "" and (world.protos.item_ids.has(pb) or world.protos.item_names.values().has(pb)):
+			return pb
+		if RAIL_TYPES.has(proto.type):
+			if hud != null and hud.ui != null and hud.ui.model != null:
+				for item_name in hud.ui.model.item_uses:
+					var u: Variant = hud.ui.model.item_uses[item_name]
+					if u is Dictionary and (u as Dictionary).has("r"):
+						var rname := str(item_name)
+						if world.protos.item_ids.has(rname) or world.protos.item_names.values().has(rname):
+							return rname
+			if world.protos.item_ids.has("rail") or world.protos.item_names.values().has("rail"):
+				return "rail"
 	return ""
 
 
@@ -2070,6 +2159,8 @@ func _fast_transfer(half: bool) -> void:
 	elif _fast_putting != putting:
 		return  # the held stack ran out on the way: Factorio's drag doesn't start taking then
 	_fast_target = target["key"]
+	if int(target.get("u", 0)) > 0 and hud != null and hud.ui != null and hud.ui.model != null and hud.ui.model.has_method("invalidate_hover_info"):
+		hud.ui.model.invalidate_hover_info(int(target["u"]))
 	var cmd := {"t": "fast", "u": target["u"], "p": target["p"], "x": target["x"], "y": target["y"], "half": 1 if half else 0}
 	if putting:
 		cmd["item"] = cursor_item
@@ -2083,6 +2174,9 @@ func _fast_transfer(half: bool) -> void:
 		var hs: int = hud.ui.build_slot()
 		if hs > 0:
 			cmd["hs"] = hs
+			var hr: String = hud.ui.held_role()
+			if hr != "" and hr != "main":
+				cmd["hr"] = hr
 	Bridge.send(cmd)
 	# The answer (the inventory changing) plays Factorio's sound and flies the items (I3, I4), and
 	# an emptied hand drops the selection (I1): factorio_ui.gd.
@@ -2173,6 +2267,8 @@ func _paste_settings(target: WorldMirror.Rec, is_drag := false) -> void:
 		"u": target.unit, "p": target.proto_id, "x": target.fixed.x, "y": target.fixed.y}
 	if is_drag:
 		cmd["drag"] = 1
+	if target.unit > 0 and hud != null and hud.ui != null and hud.ui.model != null and hud.ui.model.has_method("invalidate_hover_info"):
+		hud.ui.model.invalidate_hover_info(target.unit)
 	Bridge.send(cmd)
 
 
@@ -2293,10 +2389,22 @@ func _blueprint_key(event: InputEvent) -> bool:
 	return false
 
 
+## Q11: Shift+wheel for clipboard history or a held blueprint book (shared by world input and map_view).
+func handle_shift_wheel(up: bool) -> bool:
+	if cursor_tool == "paste" and clipboard_history:
+		cycle_clipboard(1 if up else -1)  # Factorio: Next clipboard Shift+wheel up, Previous down
+		return true
+	if cursor_item == "blueprint-book":
+		_cycle_book(-1 if up else 1)
+		return true
+	return false
+
+
 ## B3: while pasting, the next (1: the copy made after this one) or previous (-1: the one before) of the
 ## bridge's last copies comes into the clipboard; its `clip` redraws what is pasted.
 func cycle_clipboard(step: int) -> void:
 	Bridge.send({"t": "clip_cycle", "s": 1 if step > 0 else -1})
+	ActionSounds.play("cycle_blueprint_book")
 
 
 func _remember(a: Dictionary) -> void:
@@ -2366,12 +2474,18 @@ func _openable(r: WorldMirror.Rec) -> bool:
 func effective_build_dir(proto: ProtoDB.EntityProto, _ghost_mode: bool) -> int:
 	if proto == null:
 		return 0
-	if RailBlocks.is_rail_attachment(proto.type):
-		return build_dir
-	if NON_ROTATABLE_TYPES.has(proto.type):
-		return 0
+	var is_att := RailBlocks.is_rail_attachment(proto.type)
+	var non_rot := NON_ROTATABLE_TYPES.has(proto.type)
 	var x := _xprops(proto)
 	var vt := VisualTurns.eligible(proto, x)
+	var nat := _nat()
+	if nat != null:
+		var tkind := 1 if proto.type == "storage-tank" else (2 if proto.type == "straight-rail" else (3 if (proto.type == "assembling-machine" or proto.type == "furnace") else 0))
+		return int(nat.call(&"effective_build_dir", tkind, build_dir, is_att, non_rot, vt, x.has("fo")))
+	if is_att:
+		return build_dir
+	if non_rot:
+		return 0
 	if (proto.type == "assembling-machine" or proto.type == "furnace") and not vt and x.has("fo"):
 		return 0
 	if proto.type == "storage-tank":
@@ -2459,6 +2573,9 @@ func should_click_open_held(held_proto: ProtoDB.EntityProto, target: WorldMirror
 		return false
 	if not _openable(target):
 		return false
+	# Q12: clicking a building with the same building in hand does not open it (lets a drag start on it).
+	if held_proto.id == target_proto.id and not click_open_held_same:
+		return false
 	var held_x := _xprops(held_proto)
 	var target_x := _xprops(target_proto)
 	var held_fg := str(held_x.get("fg", ""))
@@ -2513,6 +2630,8 @@ func _try_click_open_held(mb: InputEventMouseButton) -> bool:
 		var r := rig.ray(_aim_screen())
 		var m := _nearer_than_aim(movers.pick_ray(r[0], r[1], OPENABLE_MOVERS))
 		if not m.is_empty():
+			if held_proto.id == int(m[1]) and not click_open_held_same:
+				return false
 			var at: Vector2i = m[2]
 			_request_open(int(m[0]), {"t": "open", "u": int(m[0]), "p": int(m[1]), "x": at.x, "y": at.y})
 			return true
@@ -2625,6 +2744,129 @@ func _open(r: WorldMirror.Rec) -> void:
 	_request_open(r.unit, {"t": "open", "u": r.unit, "p": r.proto_id, "x": r.fixed.x, "y": r.fixed.y})
 
 
+func _highlight_chunk_revs(nat: RefCounted, pos: Vector2, radius_chunks: int) -> void:
+	var c := WorldMirror.chunk_of(pos)
+	nat.call(&"highlight_hash_int", world.entity_count())
+	for dy in range(-radius_chunks, radius_chunks + 1):
+		for dx in range(-radius_chunks, radius_chunks + 1):
+			var cv = world.chunks.get(c + Vector2i(dx, dy))
+			nat.call(&"highlight_hash_int", int(cv.content_rev) if cv != null else -1)
+
+
+func _highlight_cache_hit(nat: RefCounted, placed: ProtoDB.EntityProto, ghost_mode: bool, ground_item: Array) -> bool:
+	nat.call(&"highlight_hash_reset")
+	if hovered != null:
+		nat.call(&"highlight_hash_int", 1)
+		nat.call(&"highlight_hash_str", str(hovered.key))
+		nat.call(&"highlight_hash_int", hovered.unit)
+		nat.call(&"highlight_hash_int", hovered.proto_id)
+		nat.call(&"highlight_hash_vec2", hovered.pos)
+		nat.call(&"highlight_hash_int", hovered.dir)
+		nat.call(&"highlight_hash_int", hovered.extra.hash())
+		var h_proto: ProtoDB.EntityProto = world.protos.entity(hovered.proto_id)
+		if h_proto != null:
+			var h_shown: ProtoDB.EntityProto = world.protos.entity(int(hovered.extra["gh"])) \
+				if h_proto.type == "entity-ghost" and hovered.extra.has("gh") else h_proto
+			if h_shown != null and h_shown.type == "roboport":
+				nat.call(&"highlight_hash_int", 1)
+				if h_proto.type == "roboport":
+					var info: Dictionary = hud.ui.model.hover_info
+					if int(info.get("u", 0)) == hovered.unit:
+						var rn: Variant = info.get("rn")
+						if rn is Array:
+							nat.call(&"highlight_hash_int", (rn as Array).size())
+							for gp_v in (rn as Array):
+								if gp_v is Vector2:
+									nat.call(&"highlight_hash_vec2", gp_v as Vector2)
+						else:
+							nat.call(&"highlight_hash_int", -2)
+					else:
+						nat.call(&"highlight_hash_int", -1)
+				else:
+					nat.call(&"highlight_hash_int", -3)
+				nat.call(&"highlight_hash_int", roboport_links.version if roboport_links != null else 0)
+				nat.call(&"highlight_hash_int", (1 if RoboportLinks.coverage_own else 0)
+					| (2 if RoboportLinks.coverage_edge else 0)
+					| (4 if RoboportLinks.coverage_edge_thin else 0))
+			elif h_proto.type == "electric-pole":
+				nat.call(&"highlight_hash_int", 2)
+				nat.call(&"highlight_hash_int", hud.ui.model.eprops.size())
+			elif DropLane.enabled and (h_proto.type == "inserter" or h_proto.type == "mining-drill" or h_proto.type == "entity-ghost"):
+				nat.call(&"highlight_hash_int", 3)
+				_highlight_chunk_revs(nat, hovered.pos, 1)
+			else:
+				nat.call(&"highlight_hash_int", 0)
+		else:
+			nat.call(&"highlight_hash_int", 0)
+	else:
+		nat.call(&"highlight_hash_int", 0)
+	if not hovered_mover.is_empty():
+		nat.call(&"highlight_hash_int", 1)
+		nat.call(&"highlight_hash_int", int(hovered_mover[0]))
+		nat.call(&"highlight_hash_vec2", hovered_mover[3] as Vector2)
+		nat.call(&"highlight_hash_vec2", hovered_mover[4] as Vector2)
+		nat.call(&"highlight_hash_float", float(hovered_mover[5]))
+		nat.call(&"highlight_hash_float", hovered_mover_lift())
+	else:
+		nat.call(&"highlight_hash_int", 0)
+	if not ground_item.is_empty():
+		nat.call(&"highlight_hash_int", 1)
+		var gpos: Vector2i = ground_item[0]
+		nat.call(&"highlight_hash_int", gpos.x)
+		nat.call(&"highlight_hash_int", gpos.y)
+		nat.call(&"highlight_hash_int", int(ground_item[1]))
+	else:
+		nat.call(&"highlight_hash_int", 0)
+	if placed != null and has_ground:
+		nat.call(&"highlight_hash_int", 1)
+		var at := build_point()
+		var eff_dir := effective_build_dir(placed, ghost_mode)
+		var size := placed.tile_size
+		if eff_dir == 4 or eff_dir == 12:
+			size = Vector2i(size.y, size.x)
+		var pos := Vector2(_snap(at.x, size.x), _snap(at.y, size.y))
+		if placed.type == "straight-rail":
+			pos = Vector2(floorf(at.x / 2.0) * 2.0 + 1.0, floorf(at.y / 2.0) * 2.0 + 1.0)
+		var on_rails := ROLLING_STOCK.has(placed.type)
+		var is_rail_att := RailBlocks.is_rail_attachment(placed.type)
+		var pos_key: Vector2 = Vector2(floorf(at.x * 4.0), floorf(at.y * 4.0)) if (on_rails or is_rail_att) else pos
+		var in_reach := _in_reach(pos, size) if not on_rails else _in_reach(at, size)
+		var rad := 2 if placed.type == "electric-pole" else 1
+		var av_tile := Vector2i(floori(avatar.position.x), floori(avatar.position.z)) if (on_rails and avatar != null) else Vector2i.ZERO
+		nat.call(&"highlight_hash_int", placed.id)
+		nat.call(&"highlight_hash_vec2", pos_key)
+		nat.call(&"highlight_hash_int", eff_dir)
+		nat.call(&"highlight_hash_int", 1 if build_mirror else 0)
+		nat.call(&"highlight_hash_int", 1 if ghost_mode else 0)
+		nat.call(&"highlight_hash_int", 1 if hud.ui.can_build_from_hand() else 0)
+		nat.call(&"highlight_hash_int", 1 if items_left(cursor_item) > 0 else 0)
+		nat.call(&"highlight_hash_int", 1 if in_reach else 0)
+		nat.call(&"highlight_hash_int", av_tile.x)
+		nat.call(&"highlight_hash_int", av_tile.y)
+		nat.call(&"highlight_hash_int", 1 if hud.ui.model.mines_with_fluid() else 0)
+		nat.call(&"highlight_hash_str", str(hud.ui.model.cant_build_reason(placed.id)))
+		_highlight_chunk_revs(nat, pos, rad)
+		nat.call(&"highlight_hash_int", _sent_unders().size())
+		nat.call(&"highlight_hash_int", roboport_links.version if placed.type == "roboport" and roboport_links != null else 0)
+		if is_rail_att:
+			nat.call(&"highlight_hash_int", rail_blocks.version)
+			nat.call(&"highlight_hash_int", 1 if bool(Settings.get_value("interface", "rail_block_vis")) else 0)
+			nat.call(&"highlight_hash_int", int(Settings.get_value("interface", "train_vis_length")))
+			for rev_v in train_vis.chunk_revs(world):
+				nat.call(&"highlight_hash_int", int(rev_v))
+		else:
+			nat.call(&"highlight_hash_int", 0)
+	else:
+		nat.call(&"highlight_hash_int", 0)
+	nat.call(&"highlight_hash_int", 1 if has_ground else 0)
+	nat.call(&"highlight_hash_str", cursor_item)
+	nat.call(&"highlight_hash_str", cursor_tool)
+	nat.call(&"highlight_hash_str", cursor_quality)
+	nat.call(&"highlight_hash_int", GroundHeight.version())
+	nat.call(&"highlight_hash_int", hud.ui.model.eprops.size())
+	return bool(nat.call(&"highlight_hash_commit"))
+
+
 func _highlight_chunk_sig(pos: Vector2, radius_chunks: int) -> Array[int]:
 	var c := WorldMirror.chunk_of(pos)
 	var revs: Array[int] = [world.entity_count()]
@@ -2642,11 +2884,17 @@ func _highlight_cache_key(placed: ProtoDB.EntityProto, ghost_mode: bool, ground_
 		var h_proto: ProtoDB.EntityProto = world.protos.entity(hovered.proto_id)
 		var rn_sig: Variant = null
 		if h_proto != null:
-			if h_proto.type == "roboport":
-				var info: Dictionary = hud.ui.model.hover_info
-				if int(info.get("u", 0)) == hovered.unit:
-					rn_sig = info.get("rn")
-				hover_chunk_sig = world.entity_count()
+			var h_shown: ProtoDB.EntityProto = world.protos.entity(int(hovered.extra["gh"])) \
+				if h_proto.type == "entity-ghost" and hovered.extra.has("gh") else h_proto
+			if h_shown != null and h_shown.type == "roboport":
+				if h_proto.type == "roboport":
+					var info: Dictionary = hud.ui.model.hover_info
+					if int(info.get("u", 0)) == hovered.unit:
+						rn_sig = info.get("rn")
+				hover_chunk_sig = [
+					roboport_links.version if roboport_links != null else 0,
+					RoboportLinks.coverage_own, RoboportLinks.coverage_edge, RoboportLinks.coverage_edge_thin,
+				]
 			elif h_proto.type == "electric-pole":
 				hover_chunk_sig = hud.ui.model.eprops.size()
 			elif DropLane.enabled and (h_proto.type == "inserter" or h_proto.type == "mining-drill" or h_proto.type == "entity-ghost"):
@@ -2672,11 +2920,15 @@ func _highlight_cache_key(placed: ProtoDB.EntityProto, ghost_mode: bool, ground_
 		var in_reach := _in_reach(pos, size) if not on_rails else _in_reach(at, size)
 		var rad := 2 if placed.type == "electric-pole" else 1
 		var av_tile := Vector2i(floori(avatar.position.x), floori(avatar.position.z)) if (on_rails and avatar != null) else Vector2i.ZERO
+		var shift_held := Input.is_key_pressed(KEY_SHIFT)
+		var ctrl_held := Input.is_key_pressed(KEY_CTRL)
+		var build_mode := 2 if (shift_held and ctrl_held) else (1 if (shift_held and DragBuild.shift_ghost_decon) else 0)
 		placed_sig = [
-			placed.id, pos_key, eff_dir, build_mirror, ghost_mode,
+			placed.id, pos_key, eff_dir, build_mirror, ghost_mode, build_mode, _can_decon_cliffs(),
 			hud.ui.can_build_from_hand(), items_left(cursor_item) > 0, in_reach, av_tile,
 			hud.ui.model.mines_with_fluid(), hud.ui.model.cant_build_reason(placed.id),
 			_highlight_chunk_sig(pos, rad), _sent_unders().size(),
+			roboport_links.version if placed.type == "roboport" and roboport_links != null else 0,
 			rail_blocks.version if is_rail_att else 0,
 			[Settings.get_value("interface", "rail_block_vis"), Settings.get_value("interface", "train_vis_length"),
 				train_vis.chunk_revs(world)] if is_rail_att else 0,
@@ -2686,6 +2938,23 @@ func _highlight_cache_key(placed: ProtoDB.EntityProto, ghost_mode: bool, ground_
 		cursor_item, cursor_tool, cursor_quality,
 		GroundHeight.version(), hud.ui.model.eprops.size(),
 	]
+
+
+## Q3x: Factorio's ghost cursor marker by the pointer while a held building or tile would be placed as a
+## ghost (cursor_stack.gd ghost_mark_for); none for tools, blueprints and the rail planner's path.
+func _update_ghost_mark() -> void:
+	var c = hud.ui.cursor
+	if c == null:
+		return
+	var mark := ""
+	if cursor_tool == "" and cursor_item != "" and has_ground:
+		var builds := world.protos.placed_entity(cursor_item) != null
+		var tile := not builds and not tile_brush.use_of(cursor_item).is_empty()
+		mark = c.ghost_mark_for(builds, tile, Input.is_key_pressed(KEY_SHIFT), Input.is_key_pressed(KEY_CTRL),
+			hud.count_of(cursor_item), hud.ui.remote)
+	c.ghost_mark = mark
+	# Factorio's selection-tool pointer (the cross) while a selection tool is held over the world.
+	GameCursor.set_selection(selection_kind() != "" and not c.over_gui)
 
 
 func _update_highlights() -> void:
@@ -2703,17 +2972,29 @@ func _update_highlights() -> void:
 		and cursor_item != "blueprint" and cursor_item != "blueprint-book" \
 		and tile_brush.use_of(held).is_empty() and capsule_aim.use_of(held).is_empty() \
 		and rail_planner.use_of(held).is_empty() and rail_planner.anchor.is_empty()
+	var nat := _nat()
 	if cache_eligible:
-		var key := _highlight_cache_key(placed, ghost_mode, ground_item)
-		if _hl_cache_valid and key == _hl_cache_key:
-			highlight_cache_hits += 1
-			pipeline_vis.update(hovered, placed, hud.ui.alt_mode, ground if has_ground else null, hud.ui.model.eprops,
-				hud.ui.model.hover_info, hud.ui.model.alerts)
-			return
-		_hl_cache_valid = true
-		_hl_cache_key = key
+		var hit: bool = _highlight_cache_hit(nat, placed, ghost_mode, ground_item) if nat != null else false
+		if nat != null:
+			if hit:
+				highlight_cache_hits += 1
+				pipeline_vis.update(hovered, placed, hud.ui.alt_mode, ground if has_ground else null, hud.ui.model.eprops,
+					hud.ui.model.hover_info, hud.ui.model.alerts)
+				return
+			_hl_cache_valid = true
+		else:
+			var key := _highlight_cache_key(placed, ghost_mode, ground_item)
+			if _hl_cache_valid and key == _hl_cache_key:
+				highlight_cache_hits += 1
+				pipeline_vis.update(hovered, placed, hud.ui.alt_mode, ground if has_ground else null, hud.ui.model.eprops,
+					hud.ui.model.hover_info, hud.ui.model.alerts)
+				return
+			_hl_cache_valid = true
+			_hl_cache_key = key
 	else:
 		_hl_cache_valid = false
+		if nat != null:
+			nat.call(&"highlight_hash_invalidate")
 	highlight_rebuilds += 1
 	_ghost.visible = false
 	_ghost_model.visible = false
@@ -2728,9 +3009,10 @@ func _update_highlights() -> void:
 			var fc = hovered.extra.get("fc")
 			var ghost_proto: ProtoDB.EntityProto = world.protos.entity(int(hovered.extra["gh"])) \
 				if proto.type == "entity-ghost" and hovered.extra.has("gh") else null
-			marks = hover_marks(proto, hovered.pos, hovered.dir, fc if fc is Array else [], ghost_proto)
-			# B6: the drop arrow on the lane a tie goes to (drop_lane.gd), the record's `mi` when flipped.
 			var shown_proto: ProtoDB.EntityProto = ghost_proto if ghost_proto != null else proto
+			var full_robo := shown_proto.type == "roboport" and roboport_links != null and not RoboportLinks.coverage_own
+			marks = hover_marks(proto, hovered.pos, hovered.dir, fc if fc is Array else [], ghost_proto, full_robo)
+			# B6: the drop arrow on the lane a tie goes to (drop_lane.gd), the record's `mi` when flipped.
 			DropLane.apply(marks, world, shown_proto.type, hud.ui.model.eprops.get(shown_proto.id, {}).get("x", {}),
 				hovered.pos, hovered.dir, hovered.extra.has("mi"))
 			# J4: a pole hovered shows the area it supplies (one held shows every pole's, below).
@@ -2738,11 +3020,12 @@ func _update_highlights() -> void:
 			var supplied := pole_cover.area_of(hovered, hud.ui.model.eprops)
 			if supplied.has_area():
 				marks.append(CursorOverlay.cover([supplied]))
-			if proto.type == "roboport" and roboport_links != null:
+			if shown_proto.type == "roboport" and roboport_links != null and full_robo:
 				var info: Dictionary = hud.ui.model.hover_info
-				var said = info.get("rn") if int(info.get("u", 0)) == hovered.unit else null
-				for l in roboport_links.hovered_lines(hovered.pos, _logistic_radius(proto.id), hovered.unit, said):
-					marks.append(CursorOverlay.line(l[0], l[1]))
+				var said = info.get("rn") if proto.type == "roboport" and int(info.get("u", 0)) == hovered.unit else null
+				var net: Dictionary = roboport_links.hover_network(hovered.unit if proto.type == "roboport" else 0,
+					hovered.pos, _logistic_radius(shown_proto.id), said, _construction_radius(shown_proto.id))
+				marks.append_array(net["marks"])
 	elif not hovered_mover.is_empty():
 		marks.append(CursorOverlay.brackets(hovered_mover[3], hovered_mover[4], float(hovered_mover[5]), CursorOverlay.SELECTION, hovered_mover_lift()))
 	# An item lying on the ground is selected over ore, as in Factorio (J18): its brackets instead.
@@ -2825,19 +3108,28 @@ func _update_highlights() -> void:
 			_build_refusal = ResourceHints.mining_refusal(world, hud.ui.model.eprops, proto, pos, hud.ui.model.mines_with_fluid())
 		marks.append_array(ResourceHints.drill_marks(world, hud.ui.model.eprops, proto, pos))
 		# L2: red, none left, once the builds sent have used up what the inventory shown still holds.
-		var place_ok := (not rail_snap_bad) if is_rail_att else (on_rails or not _blocked(proto, pos, size, true))
+		var shift_held := Input.is_key_pressed(KEY_SHIFT)
+		var ctrl_held := Input.is_key_pressed(KEY_CTRL)
+		var build_mode := 2 if (shift_held and ctrl_held) else (1 if (shift_held and DragBuild.shift_ghost_decon) else 0)
+		var place_ok := (not rail_snap_bad) if is_rail_att else (on_rails or not _blocked(proto, pos, size, true, build_mode))
 		var ok := (ghost_mode or (hud.ui.can_build_from_hand() and _in_reach(pos, size) and items_left(cursor_item) > 0)) \
 			and place_ok and _build_refusal == ""
 		show_build_ghost(proto, pos, ok, ghost_mode, dir, snap_el)
 		var x: Dictionary = hud.ui.model.eprops.get(proto.id, {}).get("x", {})
-		marks.append_array(CursorOverlay.marks_for(proto.type, x, pos, dir, true))
+		var full_robo_held := proto.type == "roboport" and roboport_links != null and not RoboportLinks.coverage_own
+		marks.append_array(CursorOverlay.marks_for(proto.type, x, pos, dir, true, [], full_robo_held))
 		DropLane.apply(marks, world, proto.type, x, pos, dir, build_mirror)  # B6: flipped with H / V
 		if UndergroundPairs.is_underground(proto.type):
 			# J24: the connection to the piece it would join and the furthest it may go; red past that.
 			# M2: a real build over a plain run of belts marks those it mines.
 			marks.append_array(UndergroundPairs.held_marks(world, proto, pos, dir, _under_reach(proto), not ghost_mode, _sent_unders()))
 		if proto.type == "roboport" and roboport_links != null:
-			for l in roboport_links.held_lines(pos, _logistic_radius(proto.id)):
+			var held_lr := _logistic_radius(proto.id)
+			if full_robo_held:
+				var held_cr := _construction_radius(proto.id)
+				var ports: Array = roboport_links.all_ports_near(pos, roboport_links.reach)
+				marks.append_array(roboport_links.coverage_marks(ports, [pos, held_lr, held_cr, 0]))
+			for l in roboport_links.held_lines(pos, held_lr):
 				marks.append(CursorOverlay.line(l[0], l[1]))
 		if TurretRanges.is_turret(proto.type):
 			_tr_held = proto.id
@@ -2851,6 +3143,8 @@ func _update_highlights() -> void:
 	_overlay.show_marks(marks)
 	if placed != null and has_ground and not _ghost.visible and not _ghost_model.visible:
 		_hl_cache_valid = false
+		if nat != null:
+			nat.call(&"highlight_hash_invalidate")
 	# N9: the hovered pipeline, and with a fluid entity held in Alt-mode every one round the cursor.
 	pipeline_vis.update(hovered, placed, hud.ui.alt_mode, ground if has_ground else null, hud.ui.model.eprops,
 		hud.ui.model.hover_info, hud.ui.model.alerts)
@@ -2881,6 +3175,17 @@ func _update_turret_ranges() -> void:
 ## A roboport prototype's logistic radius (tiles) from its `eprops` overlay.
 func _logistic_radius(proto_id: int) -> float:
 	return float(hud.ui.model.eprops.get(proto_id, {}).get("x", {}).get("lr", 25.0))
+
+
+## A roboport prototype's construction radius (tiles) from its `eprops` overlay.
+func _construction_radius(proto_id: int) -> float:
+	return float(hud.ui.model.eprops.get(proto_id, {}).get("x", {}).get("cr", 55.0))
+
+
+## Q5: whether the player's force has researched cliff deconstruction (`cinfo` `cde`).
+func _can_decon_cliffs() -> bool:
+	return hud != null and hud.ui != null and hud.ui.model != null \
+		and int(hud.ui.model.character_info.get("cde", 0)) != 0
 
 
 ## The held item's entity where it would go: its model (or its picture card, a mod's building as the
@@ -2940,12 +3245,12 @@ func _ghost_piece(i: int) -> MeshInstance3D:
 ## What hovering over an entity shows, like Factorio: its selection box's corners, and from its
 ## `eprops` overlay an inserter's pickup and drop arrows, a roboport's logistic and construction
 ## areas, a mining drill's area and output, fluid connections.
-func hover_marks(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, fc: Array = [], ghost_proto: ProtoDB.EntityProto = null) -> Array:
+func hover_marks(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, fc: Array = [], ghost_proto: ProtoDB.EntityProto = null, skip_roboport_area := false) -> Array:
 	var target_proto: ProtoDB.EntityProto = ghost_proto if ghost_proto != null else proto
 	var rect := WorldMirror.selection_rect(target_proto, pos, dir)
 	var marks: Array = [CursorOverlay.brackets(rect.get_center(), rect.size * 0.5)]
 	var x: Dictionary = hud.ui.model.eprops.get(target_proto.id, {}).get("x", {})
-	marks.append_array(CursorOverlay.marks_for(target_proto.type, x, pos, dir, false, fc))
+	marks.append_array(CursorOverlay.marks_for(target_proto.type, x, pos, dir, false, fc, skip_roboport_area))
 	return marks
 
 
@@ -3011,25 +3316,46 @@ func _update_reach(proto: ProtoDB.EntityProto, pos: Vector2) -> void:
 		var center := WorldMirror.chunk_of(pos)
 		# A wire needs both poles' reach: the shorter of the two (a big pole next to a small one
 		# connects at the small one's), and a new pole takes the nearest five.
-		var near: Array = []
-		for dy in range(-1, 2):
-			for dx in range(-1, 2):
-				var cv = world.chunks.get(center + Vector2i(dx, dy))
-				if cv == null:
-					continue
-				for r in cv.entities.values():
-					var other: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
-					if other == null or other.type != "electric-pole":
+		var nat := _nat()
+		if nat != null:
+			var pole_pos := PackedVector2Array()
+			var pole_wires := PackedFloat32Array()
+			for dy in range(-1, 2):
+				for dx in range(-1, 2):
+					var cv = world.chunks.get(center + Vector2i(dx, dy))
+					if cv == null:
 						continue
-					var reach := minf(wire, float(hud.ui.model.eprops.get(r.proto_id, {}).get("wire", wire)))
-					var dist: float = r.pos.distance_to(pos)
-					if dist <= reach:
-						near.append([dist, r.pos])
-		near.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
-		for n in near.slice(0, 5):
-			_reach_mesh.surface_add_vertex(Vector3(pos.x, 2.0, pos.y))
-			_reach_mesh.surface_add_vertex(Vector3(n[1].x, 2.0, n[1].y))
-			lines += 1
+					for r in cv.entities.values():
+						var other: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
+						if other == null or other.type != "electric-pole":
+							continue
+						pole_pos.append(r.pos)
+						pole_wires.append(float(hud.ui.model.eprops.get(r.proto_id, {}).get("wire", wire)))
+			var top_poles: PackedVector2Array = nat.call(&"nearest_poles", pole_pos, pole_wires, pos, wire, 5)
+			for np in top_poles:
+				_reach_mesh.surface_add_vertex(Vector3(pos.x, 2.0, pos.y))
+				_reach_mesh.surface_add_vertex(Vector3(np.x, 2.0, np.y))
+				lines += 1
+		else:
+			var near: Array = []
+			for dy in range(-1, 2):
+				for dx in range(-1, 2):
+					var cv = world.chunks.get(center + Vector2i(dx, dy))
+					if cv == null:
+						continue
+					for r in cv.entities.values():
+						var other: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
+						if other == null or other.type != "electric-pole":
+							continue
+						var reach := minf(wire, float(hud.ui.model.eprops.get(r.proto_id, {}).get("wire", wire)))
+						var dist: float = r.pos.distance_to(pos)
+						if dist <= reach:
+							near.append([dist, r.pos])
+			near.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
+			for n in near.slice(0, 5):
+				_reach_mesh.surface_add_vertex(Vector3(pos.x, 2.0, pos.y))
+				_reach_mesh.surface_add_vertex(Vector3(n[1].x, 2.0, n[1].y))
+				lines += 1
 		if lines == 0:  # an empty surface isn't allowed
 			_reach_mesh.surface_add_vertex(Vector3(pos.x, 2.0, pos.y))
 			_reach_mesh.surface_add_vertex(Vector3(pos.x, 2.0, pos.y))
@@ -3168,6 +3494,9 @@ func downgraded_by(r: Rect2) -> Array:
 ## Whether a selection area takes an entity with this selection box: the two overlap, or the area is
 ## a point (a click) inside the box.
 static func selection_touches(box: Rect2, area: Rect2) -> bool:
+	var nat := _static_nat()
+	if nat != null:
+		return bool(nat.call(&"selection_touches", box, area))
 	return box.intersects(area.grow(0.01))
 
 
@@ -3274,6 +3603,9 @@ func _paste_centre_at(at: Vector2, first: Dictionary, turn: int) -> Vector2:
 	if proto == null:
 		return Vector2(roundf(at.x), roundf(at.y))
 	var offset: Vector2 = first["at"]
+	var nat := _nat()
+	if nat != null:
+		return nat.call(&"paste_centre_at", at, offset, proto.tile_size, int(first["d"]), turn)
 	for t in turn:
 		offset = Vector2(-offset.y, offset.x)
 	var size := proto.tile_size
@@ -3295,6 +3627,9 @@ func _in_reach(pos: Vector2, size: Vector2i) -> bool:
 	if avatar == null:
 		return true
 	var c := avatar.ground_position()
+	var nat := _nat()
+	if nat != null:
+		return bool(nat.call(&"in_reach", c, pos, size, build_reach()))
 	var half := Vector2(size) * 0.5
 	var d := Vector2(maxf(0.0, absf(c.x - pos.x) - half.x), maxf(0.0, absf(c.y - pos.y) - half.y))
 	return d.length() <= build_reach()
@@ -3339,8 +3674,13 @@ func _xprops(proto: ProtoDB.EntityProto) -> Dictionary:
 ## A collision box (`cb`: four numbers from the centre facing north) of a prototype, or its selection box.
 func _solid_rect(proto: ProtoDB.EntityProto, pos: Vector2, dir: int) -> Rect2:
 	var cb = _xprops(proto).get("cb")
+	var nat := _nat()
 	if cb is Array and cb.size() == 4:
+		if nat != null:
+			return nat.call(&"box_rect", Vector2(float(cb[0]), float(cb[1])), Vector2(float(cb[2]), float(cb[3])), pos, dir)
 		return WorldMirror.box_rect(Vector2(float(cb[0]), float(cb[1])), Vector2(float(cb[2]), float(cb[3])), pos, dir)
+	if nat != null:
+		return nat.call(&"selection_rect", proto.box_min, proto.box_max, pos, dir)
 	return WorldMirror.selection_rect(proto, pos, dir)
 
 
@@ -3351,24 +3691,44 @@ func _solid_rect(proto: ProtoDB.EntityProto, pos: Vector2, dir: int) -> Rect2:
 ## What is in the way is its collision box, not its selection box: a tree's crown, or a belt's tile, is
 ## not solid (a chest stands a tile from a tree Factorio shows red under), and water stops an entity whose
 ## collision mask holds it (a chest on a lake).
-func _blocked(proto: ProtoDB.EntityProto, pos: Vector2, size: Vector2i, replacing := false) -> bool:
+func _blocked(proto: ProtoDB.EntityProto, pos: Vector2, size: Vector2i, replacing := false, mode := 0) -> bool:
 	var held_x := _xprops(proto)
-	var area := Rect2(pos - Vector2(size) * 0.5, Vector2(size)).grow(-0.05)
 	var cb = held_x.get("cb")
-	if cb is Array and cb.size() == 4:
-		var half := Vector2(float(cb[2]) - float(cb[0]), float(cb[3]) - float(cb[1])) * 0.5
-		if (size.x != proto.tile_size.x or size.y != proto.tile_size.y) and size.x == proto.tile_size.y:
-			half = Vector2(half.y, half.x)
-		area = Rect2(pos - half, half * 2.0).grow(-0.01)
+	var has_held_cb := cb is Array and (cb as Array).size() == 4
+	var nat := _nat()
+	var area: Rect2
+	if nat != null:
+		var hmin := Vector2(float(cb[0]), float(cb[1])) if has_held_cb else Vector2.ZERO
+		var hmax := Vector2(float(cb[2]), float(cb[3])) if has_held_cb else Vector2.ZERO
+		area = nat.call(&"held_build_area", pos, size, proto.tile_size, has_held_cb, hmin, hmax)
+	else:
+		area = Rect2(pos - Vector2(size) * 0.5, Vector2(size)).grow(-0.05)
+		if has_held_cb:
+			var half := Vector2(float(cb[2]) - float(cb[0]), float(cb[3]) - float(cb[1])) * 0.5
+			if (size.x != proto.tile_size.x or size.y != proto.tile_size.y) and size.x == proto.tile_size.y:
+				half = Vector2(half.y, half.x)
+			area = Rect2(pos - half, half * 2.0).grow(-0.01)
 	if area.size.x <= 0.0 or area.size.y <= 0.0:
 		return false
 	if held_x.has("wb") and not held_x.has("tb") and _on_water(area):
 		return true
+	if mode >= 2:
+		return false
+	var decon_cliffs := mode == 1 and _can_decon_cliffs()
 	var fg := str(held_x.get("fg", ""))
 	var group := str(REPLACE_GROUPS.get(proto.type, "")) if replacing and fg == "" else ""
+	var cand_pos := PackedVector2Array()
+	var cand_dir := PackedInt32Array()
+	var cand_has_cb := PackedByteArray()
+	var cand_cb_min := PackedVector2Array()
+	var cand_cb_max := PackedVector2Array()
+	var cand_sel_min := PackedVector2Array()
+	var cand_sel_max := PackedVector2Array()
 	for r: WorldMirror.Rec in world.entities_overlapping(area):
 		var other: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
 		if other == null or other.type in ["resource", "entity-ghost", "tile-ghost"]:
+			continue
+		if mode == 1 and (other.type in ["tree", "simple-entity", "plant"] or (decon_cliffs and other.type == "cliff")):
 			continue
 		if fg != "":
 			# The game's own rule (fast_replaceable_group): the same group, and the same size where it
@@ -3389,9 +3749,23 @@ func _blocked(proto: ProtoDB.EntityProto, pos: Vector2, size: Vector2i, replacin
 				continue
 		if proto.type.contains("rail") and other.type == proto.type:
 			continue
-		var other_rect := _solid_rect(other, r.pos, r.dir)
-		if other_rect.size.x > 0.0 and other_rect.size.y > 0.0 and other_rect.intersects(area):
-			return true
+		if nat != null:
+			var ocb = _xprops(other).get("cb")
+			var ohas_cb := ocb is Array and (ocb as Array).size() == 4
+			cand_pos.append(r.pos)
+			cand_dir.append(r.dir)
+			cand_has_cb.append(1 if ohas_cb else 0)
+			cand_cb_min.append(Vector2(float(ocb[0]), float(ocb[1])) if ohas_cb else Vector2.ZERO)
+			cand_cb_max.append(Vector2(float(ocb[2]), float(ocb[3])) if ohas_cb else Vector2.ZERO)
+			cand_sel_min.append(other.box_min)
+			cand_sel_max.append(other.box_max)
+		else:
+			var other_rect := _solid_rect(other, r.pos, r.dir)
+			if other_rect.size.x > 0.0 and other_rect.size.y > 0.0 and other_rect.intersects(area):
+				return true
+	if nat != null and not cand_pos.is_empty():
+		return bool(nat.call(&"check_rects_intersect", area, cand_pos, cand_dir, cand_has_cb,
+			cand_cb_min, cand_cb_max, cand_sel_min, cand_sel_max))
 	return false
 
 
@@ -3409,9 +3783,27 @@ func _on_water(area: Rect2) -> bool:
 ## straight rail within RAIL_SEARCH tiles of `at`, facing along it (`dir` picks which way along).
 ## [position, direction], or [] with no rail there.
 func rolling_stock_spot(at: Vector2, dir: int) -> Array:
+	var nat := _nat()
+	var center := WorldMirror.chunk_of(at)
+	if nat != null:
+		var rpos := PackedVector2Array()
+		var rdir := PackedInt32Array()
+		for dy in range(-1, 2):
+			for dx in range(-1, 2):
+				var cv = world.chunks.get(center + Vector2i(dx, dy))
+				if cv == null:
+					continue
+				for r in cv.entities.values():
+					var other: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
+					if other != null and STOCK_RAILS.has(other.type):
+						rpos.append(r.pos)
+						rdir.append(r.dir)
+		var spot: PackedFloat64Array = nat.call(&"rolling_stock_spot", rpos, rdir, at, dir, RAIL_SEARCH)
+		if spot[0] > 0.5:
+			return [Vector2(spot[1], spot[2]), int(spot[3])]
+		return []
 	var best: WorldMirror.Rec = null
 	var best_d := RAIL_SEARCH
-	var center := WorldMirror.chunk_of(at)
 	for dy in range(-1, 2):
 		for dx in range(-1, 2):
 			var cv = world.chunks.get(center + Vector2i(dx, dy))
@@ -3492,6 +3884,9 @@ func _tile_is(id: int, kind: String) -> bool:
 ## the centre in the middle of a tile; even, on the tile transition; create_entity in real 2.1.24
 ## snaps a splitter the same in every direction, J9).
 static func _snap(v: float, size: int) -> float:
+	var nat := _static_nat()
+	if nat != null:
+		return float(nat.call(&"snap_coord", v, size))
 	if size % 2 == 1:
 		return floorf(v) + 0.5
 	return floorf(v + 0.5)
@@ -3508,6 +3903,9 @@ static var wire_floor := not (Switches.has("--build-wire=truncate"))
 
 
 static func wire(v: float) -> int:
+	var nat := _static_nat()
+	if nat != null:
+		return int(nat.call(&"wire_coord", v, wire_floor))
 	return floori(v * 256.0) if wire_floor else int(v * 256.0)
 
 
@@ -3533,3 +3931,13 @@ func hold(item: String, slot := 0) -> void:
 func hold_tool(tool: String) -> void:
 	hold(str(TOOLS.get(tool, "")))
 	cursor_tool = tool
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		for n in [pole_cover, turret_ranges, pipeline_vis, wire_tool, spider_remote, rail_blocks, train_vis, _ghost_model, _overlay, bp_preview, tile_brush, rail_planner, capsule_aim, drag]:
+			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+				(n as Node).free()
+		for piece in _ghost_pieces:
+			if is_instance_valid(piece) and piece is Node and (piece as Node).get_parent() == null:
+				(piece as Node).free()

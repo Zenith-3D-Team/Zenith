@@ -1197,8 +1197,27 @@ def check_vehicle_items(c, hello):
                        f"position = {{ {ents[name][1]}, {ents[name][2]} }}, radius = 0.5 }})) do "
                        "if e.unit_number == " + str(u) + " then n = e.get_fuel_inventory().get_item_count('wood') end end rcon.print(n)")
         # (A burner may have taken one into its fire meanwhile: the drill burns with nothing to mine.)
-        live_lib.report(left in ("4", "5") and main("wood") == w0, f"N2: Ctrl+click on a {name} with an empty hand leaves its fuel",
-               f"fuel 5 -> {left}, main wood {w0} -> {main('wood')}, {texts}")
+        if name == "burner-inserter":
+            live_lib.report(left == "0" and main("wood") == w0 + 5,
+                   "N2/Q48: Ctrl+click on a burner-inserter with an empty hand takes its fuel when fast_take_fuel is on",
+                   f"fuel 5 -> {left}, main wood {w0} -> {main('wood')}, {texts}")
+            live_lib.rcon.run("/f3d-perf fast_take_fuel off")
+            live_lib.mod_lua(f"for _, e in pairs(storage.f3d.puppet.surface.find_entities_filtered({{ name = 'burner-inserter', "
+                             f"position = {{ {ents[name][1]}, {ents[name][2]} }}, radius = 0.5 }})) do "
+                             "if e.unit_number == " + str(u) + " then e.get_fuel_inventory().insert({ name = 'wood', count = 5 }) end end")
+            w1 = main("wood")
+            msgs_off = fast(name)
+            texts_off = [m["text"] for m in live_lib.of_type(msgs_off, "msg")]
+            left_off = live_lib.mod_lua(f"local n = -1 for _, e in pairs(storage.f3d.puppet.surface.find_entities_filtered({{ name = '{name}', "
+                                        f"position = {{ {ents[name][1]}, {ents[name][2]} }}, radius = 0.5 }})) do "
+                                        "if e.unit_number == " + str(u) + " then n = e.get_fuel_inventory().get_item_count('wood') end end rcon.print(n)")
+            live_lib.rcon.run("/f3d-perf fast_take_fuel default")
+            live_lib.report(left_off in ("4", "5") and main("wood") == w1,
+                   "N2: Ctrl+click on a burner-inserter with an empty hand leaves its fuel when fast_take_fuel is off",
+                   f"fuel 5 -> {left_off}, main wood {w1} -> {main('wood')}, {texts_off}")
+        else:
+            live_lib.report(left in ("4", "5") and main("wood") == w0, f"N2: Ctrl+click on a {name} with an empty hand leaves its fuel",
+                   f"fuel 5 -> {left}, main wood {w0} -> {main('wood')}, {texts}")
     # A lab's packs and a gun turret's ammo are taken, as before the fuel fix (Factorio's wiki only says "takes
     # anything the entity has"; whether Factorio does for these is the owner's to try).
     holders = [("lab", x + 5, y + 10.5, "lab_input", "automation-science-pack"),
@@ -1395,6 +1414,98 @@ def check_vehicle_items(c, hello):
         live_lib.watch_around(c, hello, bx, by)
 
 
+def _check_craft_hover(c, hello, unit, ax, ay):
+    """Reuse the test assembler at normal speed after its beacon is removed."""
+    def read(q, setup):
+        result = live_lib.mod_lua(
+            f'local a = storage.f3d.puppet.surface.find_entity("assembling-machine-2", {{ {ax}, {ay} }}) '
+            f'if a and a.unit_number == {unit} then {setup} local r = a.get_recipe() rcon.print(r and r.name or "none") end')
+        c.pump(0.3, every=hello)  # let Factorio recalculate status after the recipe changes
+        c.send({"t": "hinfo", "q": q, "u": unit, "p": 0, "x": round(ax * 256), "y": round(ay * 256)})
+        msgs = live_lib.of_type(c.pump(0.8, every=hello), "hinfo")
+        answer = next((m for m in msgs if m.get("q") == q and m.get("u") == unit), {})
+        return answer, f"setup {result}, hinfo {answer}"
+
+    def recipe(h, name, inputs, ms):
+        io = h.get("io", {})
+        return (h.get("cs") == 750 and h.get("ms") == ms and "pr" in h
+                and sorted((kind, item) for kind, item, _ in io.get("i", [])) == sorted(inputs)
+                and [(kind, item) for kind, item, _ in io.get("o", [])] == [("item", name)])
+
+    # Five solid fuel is too little for one craft, keeping all three stocks stable.
+    fuel, detail = read(13, 'a.set_recipe("rocket-fuel") a.insert({name="solid-fuel", count=5}) '
+                            'a.insert_fluid({name="light-oil", amount=20}) '
+                            'a.get_output_inventory().insert({name="rocket-fuel", count=2})')
+    stock = {(role, item[0]): item[1] for role, items in fuel.get("inv", []) for item in items}
+    live_lib.report(recipe(fuel, "rocket-fuel", [("item", "solid-fuel"), ("fluid", "light-oil")], 20000)
+                    and stock.get(("input", "solid-fuel")) == 5 and stock.get(("output", "rocket-fuel")) == 2
+                    and any(b.get("fluid") == "light-oil" and b.get("amount") == 20 and b.get("capacity", 0) >= 20
+                            and b.get("role") == "input"
+                            for b in fuel.get("fl", [])),
+                    "hinfo: rocket fuel, local inputs, two stored products and 20 s per craft at 0.75x", detail)
+    running, detail = read(14, 'a.clear_items_inside() a.insert({name="solid-fuel", count=10})')
+    live_lib.report(running.get("st") == "working" and 0 < running.get("pr", 0) < 1000,
+                    "hinfo: crafting progress moves when supplied", detail)
+    refinery, detail = read(15, 'a.clear_items_inside() a.set_recipe("oil-refinery")')
+    materials = ["electronic-circuit", "iron-gear-wheel", "pipe", "steel-plate", "stone-brick"]
+    live_lib.report(recipe(refinery, "oil-refinery", [("item", item) for item in materials], 10667)
+                    and refinery.get("st") == "idle",
+                    "hinfo: oil refinery, five inputs and 10667 ms per craft at 0.75x", detail)
+
+
+def _check_machine_detail(c, hello, x, y):
+    """Use the old beacon's spot for a five-input assembler with a shortage and one stored product."""
+    enabled = live_lib.mod_lua('rcon.print(tostring(storage.f3d.puppet.force.recipes["power-armor-mk2"].enabled))')
+    unit = 0
+    try:
+        setup = live_lib.mod_lua(f"""
+local p = storage.f3d.puppet
+local a = p.surface.create_entity({{name="assembling-machine-3", position={{{x}, {y}}}, force=p.force, raise_built=true}})
+if not a then return end
+p.force.recipes["power-armor-mk2"].enabled = true
+a.set_recipe("power-armor-mk2")
+a.get_module_inventory().insert({{name="speed-module-3", count=4}})
+local inv = a.get_inventory(defines.inventory.crafter_input or defines.inventory.assembling_machine_input)
+for i, n in ipairs({{120, 80, 60, 89, 114}}) do inv.insert({{name=a.get_recipe().ingredients[i].name, count=n}}) end
+a.get_output_inventory().insert({{name="power-armor-mk2", count=1}})
+a.products_finished = 2
+a.health = a.max_health - 1
+if game.players[1] then a.last_user = game.players[1] end
+rcon.print(a.unit_number .. " " .. (a.last_user and "player" or "none") .. " " .. (script.active_mods.quality and "quality" or "base"))
+""")
+        parts = setup.split()
+        if len(parts) != 3 or not parts[0].isdigit():
+            live_lib.report(False, "hinfo: built the detailed machine hover fixture", setup)
+            return
+        unit = int(parts[0])
+        c.pump(0.8, every=hello)
+        c.send({"t": "hinfo", "q": 16, "u": unit, "p": 0, "x": round(x * 256), "y": round(y * 256)})
+        replies = live_lib.of_type(c.pump(0.8, every=hello), "hinfo")
+        h = next((m for m in replies if m.get("q") == 16 and m.get("u") == unit), {})
+        user = h.pop("last", None)  # Never include player names in check output.
+        last_ok = (isinstance(user, str) and bool(user)) if parts[1] == "player" else user is None
+        el, eff, io = (h.get(k, {}) for k in ("el", "eff", "io"))
+        # get_contents() can return the modules first. Match stock by item, never by row index.
+        stock = {(role, item[0]): item[1] for role, items in h.get("inv", []) for item in items}
+        live_lib.report(h.get("reason") == "item_ingredient_shortage" and h.get("finished") == 2 and last_ok
+                        and h.get("hp") == 399 and h.get("maxhp") == 400
+                        and [stock.get(("input", v[1])) for v in io.get("i", [])] == [120, 80, 60, 89, 114]
+                        and stock.get(("output", "power-armor-mk2")) == 1,
+                        "hinfo: shortage, last user, damaged health and finished count independent of inventory", str(h))
+        live_lib.report(h.get("cs") == 3750 and h.get("ms") == 6667
+                        and eff.get("sp") == 2000 and eff.get("co") == 2800
+                        and (parts[2] != "quality" or h.get("rawq") == -100)
+                        and h.get("pollution") == 7600 and el.get("mx") == 1437500 and el.get("mn") == 12500
+                        and [v[2] for v in io.get("i", [])] == [9000, 6000, 4500, 15000, 15000]
+                        and io.get("o") == [["item", "power-armor-mk2", 150]],
+                        "hinfo: assembler 3 module effects, emissions, power and five recipe rates", str(h))
+    finally:
+        if unit:
+            live_lib.destroy_units([unit])
+        if enabled == "false":
+            live_lib.mod_lua('storage.f3d.puppet.force.recipes["power-armor-mk2"].enabled=false')
+
+
 def check_map_info(c, hello):
     """The map and hover information (G12, G20): `hinfo` for a powered beacon with two speed modules
     and the assembler it reaches (LuaEntity.effects, get_module_inventory, get_beacons,
@@ -1429,9 +1540,24 @@ rcon.print(asm.unit_number .. " " .. asm.position.x .. " " .. asm.position.y .. 
     ma, mb = hi.get(11, {}), hi.get(12, {})
     live_lib.report(ma.get("b") == 1 and ma.get("eff", {}).get("sp", 0) > 0 and ma.get("eff", {}).get("co", 0) > 0,
            "hinfo: an assembler reached by a beacon: the beacon count and its effects (G12)", str(ma))
+    timing = live_lib.mod_lua(
+        f'local a = storage.f3d.puppet.surface.find_entity("assembling-machine-2", {{ {ax}, {ay} }}) '
+        'local s = a.crafting_speed rcon.print(math.floor(1000*s+0.5) .. " " .. math.floor(1000*a.get_recipe().energy/s+0.5))')
+    live_lib.report(ma.get("cs", 0) > 750 and timing == f"{ma.get('cs')} {ma.get('ms')}",
+                    "hinfo: speed and duration include the powered beacon", f"game {timing}, hinfo {ma}")
     live_lib.report(mb.get("m") == [["speed-module", 2]] and mb.get("n") == 1 and mb.get("de") == 1500 and mb.get("eff", {}).get("sp", 0) > 0,
            "hinfo: the beacon's modules, the machines it reaches, its effectivity and what it hands on (G12)", str(mb))
-    live_lib.destroy_units([int(au), int(bu), int(pu)])
+    live_lib.destroy_units([int(bu)])
+    was_enabled = live_lib.mod_lua('rcon.print(tostring(storage.f3d.puppet.force.recipes["rocket-fuel"].enabled))')
+    try:
+        if was_enabled == "false":
+            live_lib.mod_lua('storage.f3d.puppet.force.recipes["rocket-fuel"].enabled=true')
+        _check_craft_hover(c, hello, int(au), ax, ay)
+        _check_machine_detail(c, hello, bx, by)
+    finally:
+        live_lib.destroy_units([int(au), int(pu)])
+        if was_enabled == "false":
+            live_lib.mod_lua('storage.f3d.puppet.force.recipes["rocket-fuel"].enabled=false')
     live_lib.mod_lua('package.loaded["__factorio-3d-bridge__/scripts/planets.lua"].territories_soon()')
     msgs = c.pump(1.5, every=hello)
     terr = live_lib.of_type(msgs, "terr")

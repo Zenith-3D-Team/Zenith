@@ -188,6 +188,35 @@ check(st.state == shooting.shooting_selected and st.position.y == 1.0, "shoot m=
 tick(40)
 check(puppet.shooting_state.state == shooting.not_shooting, "shooting stops when the client stops repeating it")
 
+# P7: stream weapons (flamethrower) never lock onto enemies on m=0: clear selected and set shooting_selected.
+gun_slots[2].name = "flamethrower"
+gun_slots[2].count = 1
+ammo_slots[2].name = "flamethrower-ammo"
+ammo_slots[2].count = 10
+ammo_slots[2].ammo = 100
+puppet.selected_gun_index = 2
+puppet.selected = biter
+send({"t": "shoot", "m": 0, "x": -2 * 256, "y": 5 * 256})
+tick(2)
+st = puppet.shooting_state
+check(st.state == shooting.shooting_selected and st.position.x == -2.0 and st.position.y == 5.0 and puppet.selected is None,
+      "P7: flamethrower shoot m=0 clears selected and uses shooting_selected at cursor ground point")
+g.storage.f3d_perf = lua.table_from({"stream_no_lock": False})
+puppet.selected = biter
+send({"t": "shoot", "m": 0, "x": -2 * 256, "y": 5 * 256})
+tick(2)
+check(puppet.shooting_state.state == shooting.shooting_enemies,
+      "P7: /f3d-perf stream_no_lock off restores shooting_enemies for stream weapons")
+g.storage.f3d_perf = None
+tick(40)
+puppet.selected_gun_index = 1
+gun_slots[2].name = None
+gun_slots[2].count = None
+ammo_slots[2].name = None
+ammo_slots[2].count = None
+ammo_slots[2].ammo = None
+puppet.selected = None
+
 # --- enemies notice the player-less character (enemy_sight.lua, /f3d-perf enemy_sight) ----------------------
 # A nest's idle biters ignored a character with no player in 2.1.24 until it shot; a real player's woke them.
 # Every 30 ticks (phase 17), as measured for a real player's: a sleeping unit within its own prototype's vision

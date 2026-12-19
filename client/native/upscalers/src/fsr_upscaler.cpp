@@ -8,6 +8,7 @@
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/math.hpp>
+#include <godot_cpp/core/object.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -47,9 +49,9 @@
 
 using namespace godot;
 
-// The patched engine's values (tools/godot-patches/4.7.2): Viewport's custom scaling mode (0001) and
-// RenderingDevice's callback resource usages (0002).
-static const int SCALING_3D_MODE_CUSTOM = 6;
+// The patched engine's values (tools/godot-patches/4.8): Viewport's custom scaling mode (0001,
+// resolved dynamically via zenith_custom_scaling_mode()) and RenderingDevice's callback resource usages (0002).
+extern int zenith_custom_scaling_mode();
 static const int USAGE_TEXTURE_SAMPLE = 13;
 static const int USAGE_STORAGE_IMAGE_READ_WRITE = 15;
 
@@ -197,10 +199,12 @@ struct ZenithFsrUpscaler::State {
 	uint32_t ctx_flags = 0;
 	std::string ctx_version; // "4.1" or "3.1" asked for.
 	bool ctx_driver = false;
-	bool create_failed = false; // The last create failed for these sizes and settings: don't retry each frame.
+	std::atomic<bool> create_failed{ false }; // The last create failed for these sizes and settings: don't retry each frame.
 	int64_t frame = 0; // Native callbacks run.
+	bool prev_orthogonal = false; // Render thread only: forces a history reset on perspective <-> ortho toggle.
+	bool has_prev_orthogonal = false;
 
-	std::atomic<int64_t> frames{ 0 }, dispatched{ 0 }, failures{ 0 }, creates{ 0 }, destroys{ 0 }, resets{ 0 };
+	std::atomic<int64_t> frames{ 0 }, dispatched{ 0 }, failures{ 0 }, creates{ 0 }, destroys{ 0 }, resets{ 0 }, skipped_tiny{ 0 };
 	std::atomic<uint32_t> api{ 0 }, barrier_model{ 0 };
 	std::atomic<int32_t> last_error{ 0 };
 	std::atomic<int64_t> render_w{ 0 }, render_h{ 0 }, output_w{ 0 }, output_h{ 0 };
@@ -709,6 +713,8 @@ void ZenithFsrUpscaler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_barrier_mode"), &ZenithFsrUpscaler::get_barrier_mode);
 	ClassDB::bind_method(D_METHOD("set_fill_motion_vectors", "on"), &ZenithFsrUpscaler::set_fill_motion_vectors);
 	ClassDB::bind_method(D_METHOD("get_fill_motion_vectors"), &ZenithFsrUpscaler::get_fill_motion_vectors);
+	ClassDB::bind_method(D_METHOD("set_ortho_depth_mode", "mode"), &ZenithFsrUpscaler::set_ortho_depth_mode);
+	ClassDB::bind_method(D_METHOD("get_ortho_depth_mode"), &ZenithFsrUpscaler::get_ortho_depth_mode);
 	ClassDB::bind_method(D_METHOD("set_render_scale", "scale"), &ZenithFsrUpscaler::set_render_scale);
 	ClassDB::bind_method(D_METHOD("stats"), &ZenithFsrUpscaler::stats);
 }
@@ -761,15 +767,27 @@ bool ZenithFsrUpscaler::available() {
 }
 
 void ZenithFsrUpscaler::set_version(const String &p_version) {
-	version = p_version.begins_with("4") ? "4.1" : "3.1";
+	const bool v4 = p_version.begins_with("4");
+	std::lock_guard<std::mutex> lock(cfg_mx_);
+	version = v4 ? "4.1" : "3.1";
+	std::snprintf(version_cstr, sizeof(version_cstr), "%s", v4 ? "4.1" : "3.1");
 }
 
 void ZenithFsrUpscaler::set_sharpness(float p_sharpness) {
+	std::lock_guard<std::mutex> lock(cfg_mx_);
 	sharpness = p_sharpness < 0.0f ? 0.0f : (p_sharpness > 1.0f ? 1.0f : p_sharpness);
 }
 
 void ZenithFsrUpscaler::set_render_scale(float p_scale) {
-	if (!upscaler.is_valid() || p_scale <= 0.0f) {
+	if (p_scale <= 0.0f) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		render_scale = p_scale;
+		has_render_scale = true;
+	}
+	if (!upscaler.is_valid()) {
 		return;
 	}
 	// AMD's own phase count (ffxQueryDescUpscaleGetJitterPhaseCount): 8 x (display / render) squared.
@@ -789,10 +807,18 @@ bool ZenithFsrUpscaler::attach(Viewport *p_viewport, const String &amd_dir) {
 	ERR_FAIL_COND_V(!upscaler.is_valid(), false);
 	state = new State;
 	rs->call("viewport_upscaler_set_requires_motion_vectors", upscaler, true);
-	set_render_scale(float(p_viewport->get_scaling_3d_scale()));
+	float init_scale = float(p_viewport->get_scaling_3d_scale());
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		if (has_render_scale) {
+			init_scale = render_scale;
+		}
+	}
+	set_render_scale(init_scale);
 	rs->call("viewport_upscaler_set_render_callback", upscaler, callable_mp(this, &ZenithFsrUpscaler::_render));
 	viewport = p_viewport->get_viewport_rid();
-	p_viewport->set("scaling_3d_mode", SCALING_3D_MODE_CUSTOM);
+	viewport_obj_id = uint64_t(p_viewport->get_instance_id());
+	p_viewport->set("scaling_3d_mode", zenith_custom_scaling_mode());
 	rs->call("viewport_set_scaling_3d_custom_upscaler", viewport, upscaler);
 	return true;
 }
@@ -803,13 +829,22 @@ void ZenithFsrUpscaler::detach() {
 	}
 	RenderingServer *rs = RenderingServer::get_singleton();
 	if (rs) {
-		if (viewport.is_valid()) {
+		Viewport *vp = viewport_obj_id ? Object::cast_to<Viewport>(ObjectDB::get_instance(ObjectID(viewport_obj_id))) : nullptr;
+		if (vp && int(vp->get("scaling_3d_mode")) == zenith_custom_scaling_mode()) {
+			vp->set("scaling_3d_mode", int(Viewport::SCALING_3D_MODE_BILINEAR));
+		}
+		if (vp && viewport.is_valid()) {
 			rs->call("viewport_set_scaling_3d_custom_upscaler", viewport, RID());
 		}
 		rs->free_rid(upscaler);
 	}
 	upscaler = RID();
 	viewport = RID();
+	viewport_obj_id = 0;
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		has_render_scale = false;
+	}
 	_release_state();
 }
 
@@ -824,6 +859,9 @@ void ZenithFsrUpscaler::_release_state() {
 		rs->force_sync();
 	}
 	state->fill.release();
+	if (rs) {
+		rs->force_sync();
+	}
 #ifdef ZENITH_FSR
 	free_retired(state, true);
 	if (state->context) {
@@ -849,6 +887,31 @@ void ZenithFsrUpscaler::_render(Object *p_render_data) {
 	ERR_FAIL_NULL(s);
 	s->frames++;
 	ERR_FAIL_NULL(p_render_data);
+	char cfg_version[8] = {};
+	float cfg_sharpness = 0.575f;
+	bool cfg_driver_version = false;
+	bool cfg_debug_checking = false;
+	bool cfg_auto_exposure = true;
+	int cfg_experiment = 0;
+	bool cfg_reactive = true;
+	float cfg_reactive_max = 0.5f;
+	int cfg_barrier_mode = 0;
+	bool cfg_fill_mv = true;
+	int cfg_ortho_depth_mode = 0;
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		std::memcpy(cfg_version, version_cstr, sizeof(cfg_version));
+		cfg_sharpness = sharpness;
+		cfg_driver_version = driver_version;
+		cfg_debug_checking = debug_checking;
+		cfg_auto_exposure = auto_exposure;
+		cfg_experiment = experiment;
+		cfg_reactive = reactive;
+		cfg_reactive_max = reactive_max;
+		cfg_barrier_mode = barrier_mode;
+		cfg_fill_mv = fill_motion_vectors;
+		cfg_ortho_depth_mode = ortho_depth_mode;
+	}
 	Dictionary in = p_render_data->call("get_upscale_inputs");
 	RID color = in.get("color", RID());
 	RID depth = in.get("depth", RID());
@@ -859,41 +922,51 @@ void ZenithFsrUpscaler::_render(Object *p_render_data) {
 		s->failures++;
 		return;
 	}
-	if (bool(in.get("orthogonal", false))) {
-		// Zenith falls back to FSR 1 / bilinear for orthographic views before it gets here (Settings).
-		s->failures++;
-		return;
-	}
 	Vector2i render_size = in.get("render_size", Vector2i());
 	Vector2i output_size = in.get("output_size", Vector2i());
+	if (render_size.x < 32 || render_size.y < 32 || output_size.x < 32 || output_size.y < 32) {
+		s->skipped_tiny++;
+		return;
+	}
+	const bool orthogonal = bool(in.get("orthogonal", false));
 	Vector2 jitter = in.get("jitter", Vector2());
 	FrameParams *p = new FrameParams{};
 	p->state = s;
 	p->jitter_x = float(jitter.x);
 	p->jitter_y = float(jitter.y);
-	p->render_w = uint32_t(render_size.x > 0 ? render_size.x : 1);
-	p->render_h = uint32_t(render_size.y > 0 ? render_size.y : 1);
-	p->output_w = uint32_t(output_size.x > 0 ? output_size.x : 1);
-	p->output_h = uint32_t(output_size.y > 0 ? output_size.y : 1);
+	p->render_w = uint32_t(render_size.x);
+	p->render_h = uint32_t(render_size.y);
+	p->output_w = uint32_t(output_size.x);
+	p->output_h = uint32_t(output_size.y);
 	p->reset = bool(in.get("reset", false));
+	if (s->has_prev_orthogonal && s->prev_orthogonal != orthogonal) {
+		p->reset = true;
+	}
+	s->prev_orthogonal = orthogonal;
+	s->has_prev_orthogonal = true;
 	p->z_near = float(in.get("z_near", 0.05));
 	p->z_far = float(in.get("z_far", 4000.0));
-	p->fovy = float(Math::deg_to_rad(double(in.get("fovy", 60.0))));
+	// Godot's Projection::get_fov() on an ortho matrix returns 175+ deg when zoomed out: use a sane fixed FOV.
+	p->fovy = orthogonal ? float(Math::deg_to_rad(35.0)) : float(Math::deg_to_rad(double(in.get("fovy", 60.0))));
 	// Godot hands its own FSR 2.2 seconds here; AMD's API wants milliseconds.
 	p->delta_ms = float(double(in.get("delta_time", 1.0 / 60.0)) * 1000.0);
-	p->sharpness = sharpness;
-	CharString v = version.utf8();
-	snprintf(p->version, sizeof(p->version), "%s", v.get_data());
-	p->driver_version = driver_version;
-	p->debug_checking = debug_checking;
-	p->auto_exposure = auto_exposure;
-	p->experiment = experiment;
-	p->reactive = reactive;
-	p->barrier_mode = barrier_mode;
+	p->sharpness = cfg_sharpness;
+	std::memcpy(p->version, cfg_version, sizeof(p->version));
+	p->driver_version = cfg_driver_version;
+	p->debug_checking = cfg_debug_checking;
+	p->auto_exposure = cfg_auto_exposure;
+	p->experiment = cfg_experiment;
+	p->reactive = cfg_reactive;
+	p->barrier_mode = cfg_barrier_mode;
 	// Godot's unwritten motion vectors filled in (a compute pass recorded here, before the dispatch reads it).
-	s->fill.reactive_max = reactive_max;
+	// In ortho mode with ortho_depth_mode == 0, the same pass remaps linear reversed-Z ortho depth to equivalent
+	// reversed-Z perspective depth so FSR's hyperbolic GetViewSpaceDepth recovers exact view-space Z.
+	const bool remap_depth = orthogonal && (cfg_ortho_depth_mode == 0);
+	s->fill.reactive_max = cfg_reactive_max;
+	s->fill.remap_ortho_depth = remap_depth;
 	const RID filled = s->fill.process(rd, in);
-	const RID motion = fill_motion_vectors ? filled : velocity;
+	const RID motion = cfg_fill_mv ? filled : velocity;
+	const RID depth_tex = (remap_depth && s->fill.remapped_depth().is_valid()) ? s->fill.remapped_depth() : depth;
 	const RID reactive_mask = s->fill.reactive_mask();
 	if (!reactive_mask.is_valid()) {
 		delete p;
@@ -904,7 +977,7 @@ void ZenithFsrUpscaler::_render(Object *p_render_data) {
 	PackedInt32Array usages;
 	textures.push_back(color);
 	usages.push_back(USAGE_TEXTURE_SAMPLE);
-	textures.push_back(depth);
+	textures.push_back(depth_tex);
 	usages.push_back(USAGE_TEXTURE_SAMPLE);
 	textures.push_back(motion);
 	usages.push_back(USAGE_TEXTURE_SAMPLE);
@@ -921,12 +994,20 @@ void ZenithFsrUpscaler::_render(Object *p_render_data) {
 
 Dictionary ZenithFsrUpscaler::stats() const {
 	Dictionary d;
-	d["version_asked"] = version;
-	d["mv_fill"] = fill_motion_vectors;
+	String cfg_version;
+	bool cfg_fill_mv = true;
+	{
+		std::lock_guard<std::mutex> lock(cfg_mx_);
+		cfg_version = version;
+		cfg_fill_mv = fill_motion_vectors;
+	}
+	d["version_asked"] = cfg_version;
+	d["mv_fill"] = cfg_fill_mv;
 	if (!state) {
 		d["frames"] = 0;
 		d["dispatched"] = 0;
 		d["failures"] = 0;
+		d["skipped_tiny"] = 0;
 		return d;
 	}
 	const State &k = *state;
@@ -936,10 +1017,11 @@ Dictionary ZenithFsrUpscaler::stats() const {
 	d["creates"] = k.creates.load();
 	d["destroys"] = k.destroys.load();
 	d["resets"] = k.resets.load();
+	d["skipped_tiny"] = k.skipped_tiny.load();
 	d["api"] = int64_t(k.api.load());
 	d["barrier_model"] = int64_t(k.barrier_model.load());
 	d["last_error"] = int64_t(k.last_error.load());
-	d["create_failed"] = k.create_failed;
+	d["create_failed"] = k.create_failed.load();
 	d["mv_fill_passes"] = state->fill.passes();
 	d["mv_fill_problem"] = String::utf8(state->fill.problem().c_str());
 	{

@@ -19,6 +19,11 @@ sp_hello2 = {"t": "hello", "v": 1, "sid": "sp-b", "w": 1, "z": 1, "bl": 1, "bs":
 sp_two = False
 g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
 g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
+# Legacy sx_packed responsiveness test expects 6-tick step_watch & 6-tick sxp_side (`sxp_stand_sleep/skip/split_learn/pflow off`; tested on & off in 58_belt_v2_perf_r2.py, 61_split_hrun_cert.py, and 67_pflow_shadow_and_skip.py).
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sxp_stand_sleep off"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sxp_stand_skip off"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "split_learn off"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "pflow off"}))
 
 
 def sp_rows(msgs, unit):
@@ -205,6 +210,7 @@ sp_tick(30)
 # /f3d-bs sxp_fix (default false): when sx_units budget is exhausted during an urgent round (beat),
 # sxp_fix off drops held fronts to 0,0 and resets st[si]; sxp_fix on preserves prior held fronts & streak.
 check(not bool(sp_opts.OPTIONS.sxp_fix), f"sxp_fix: off by default: {sp_opts.OPTIONS.sxp_fix}")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sxp_fix off"}))
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sx_beat 12"}))
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sx_units 0"}))
 drop_rows = sp_tick(30)
@@ -245,6 +251,63 @@ check(all(r[3] >= 0 and r[4] >= 0 for r in fr_u)
       and (st_u is None or (int(st_u[8]) >= 0 and int(st_u[9]) >= 0)),
       f"sxp_fix on: freshly spawned splitter under 0 sx_units never emits -1 (rows={fr_u})")
 
+# /f3d-bs sxp_fine <n> (default 0): a splitter whose rows hold a front is checked again every n ticks between the round's
+# checks, so a crossing's row is sent within n ticks (the update is 6): off = at most an update, none of the extra checks.
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sxp_fix default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sx_beat default"}))
+check(int(sp_opts.OPTIONS.sxp_fine) == 0, f"sxp_fine: off by default: {sp_opts.OPTIONS.sxp_fine}")
+# (Legacy lane looks: lane_wake_034 off, the "Zenith (belt v1)" launch file's setting. With it on, an input lane that
+# stood keeps its quiet streak and is looked at on its backoff or woken by its outputs: the default run below.)
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "lane_wake_034 off"}))
+sp_tick(60)
+sp_lags = {}
+sp_next_id = [34000]
+for fine in (0, 2):
+    F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": f"sxp_fine {fine}"}))
+    n0 = int(sp_bs.counts.sxp_fine or 0)
+    lags = []
+    for wait in (0, 1, 2, 3, 4, 5):
+        sp_tick(6 + wait)
+        front = int(g.storage.f3d.bs.sxp[su * 2][1])
+        t0 = int(g.game.tick)
+        F.move_on_belt(sp, 1, front, None)
+        sp_next_id[0] += 1
+        F.put_on_belt(sp, 1, "iron-plate", 0.75, sp_next_id[0])
+        got = [r for r in sp_rows(sp_tick(8), su) if r[0] == 0 and r[3] != front]
+        if got:
+            lags.append(got[0][1] - t0)
+    sp_lags[fine] = (lags, int(sp_bs.counts.sxp_fine or 0) - n0)
+check(sp_lags[0][1] == 0 and sp_lags[2][1] > 0, f"sxp_fine: the extra checks run only when on: {sp_lags}")
+check(sp_lags[2][0] and max(sp_lags[2][0]) <= 3 and max(sp_lags[2][0]) <= max(sp_lags[0][0] or [99]),
+      f"sxp_fine 2: a crossing's row within 3 ticks (off: up to an update): {sp_lags}")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sxp_fine default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "lane_wake_034 default"}))
+# lane_wake_034 on (0.3.3 default): a lane that stood is looked at by its count and woken by its neighbours' changes, not
+# re-read in full on a timer. A crossing whose count is unchanged (front gone, a new item at the back, nothing else moving:
+# only this fake world does that, in the game the output it crosses onto changes too) is not re-read; one that changes the
+# input's count has its row sent within the quiet backoff (4 x 12 ticks) and an update.
+sp_tick(30)
+lw_lags = []
+for wait in (0, 1, 2):
+    sp_tick(6 + wait)
+    front = int(g.storage.f3d.bs.sxp[su * 2][1])
+    t0 = int(g.game.tick)
+    F.move_on_belt(sp, 1, front, None)
+    lag = None
+    for _ in range(60):
+        got = [r for r in sp_rows(sp_tick(1), su) if r[0] == 0 and r[3] != front]
+        if got:
+            lag = got[0][1] - t0
+            break
+    lw_lags.append(lag)
+    sp_next_id[0] += 1
+    F.put_on_belt(sp, 1, "iron-plate", 0.75, sp_next_id[0])
+    sp_tick(60)
+check(all(x is not None and x <= 54 for x in lw_lags),
+      f"lane_wake_034 on: a crossing that changes the input's count has its row sent within 54 ticks: {lw_lags}")
+
+for opt_name in ("sxp_stand_sleep", "sxp_stand_skip", "split_learn", "pflow"):
+    F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": opt_name + " default"}))
 g.storage.f3d_bs = None
 sp_opts.read_options()
 sp_bs.reset()

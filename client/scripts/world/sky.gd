@@ -20,6 +20,7 @@ extends Node3D
 ## planet's sky (and holds the time of day), for screenshots against the mock.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const SKY_SHADER := preload("res://shaders/planet_sky.gdshader")
 const SHADOW_SHADER := preload("res://shaders/cloud_shadows.gdshader")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
@@ -667,7 +668,7 @@ func _load_noise() -> void:
 			var shape_path := data.path_join("core/graphics/clouds-noise.png")
 			var detail_path := data.path_join("core/graphics/clouds-detail-noise.png")
 			if FileAccess.file_exists(shape_path) and FileAccess.file_exists(detail_path):
-				RtMarks.add_task(_load_images.bind(shape_path, detail_path), false, "cloud noise")
+				JobPool.fire(_load_images.bind(shape_path, detail_path), JobPool.FAR, "cloud noise", null, "tex")
 	_set_noise()
 
 

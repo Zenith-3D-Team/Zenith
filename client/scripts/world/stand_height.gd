@@ -28,7 +28,17 @@ const BELTS := {"transport-belt": true, "underground-belt": true, "splitter": tr
 ## Tiles over the ground at `point` (x east, y south), over the `types` there (WALK_ON's by default); 0
 ## without a world or its pick index.
 static func at(world, point: Vector2, types: Dictionary = WALK_ON) -> float:
-	if world == null or not world.has_method("recs_at"):
+	if world == null:
+		return 0.0
+	var store: Variant = world.get(&"_store")
+	if store != null and store.entity_count() > 0:
+		if types == WALK_ON:
+			AimPick.sync_heights(world)
+			return float(store.stand_height_at(point.x, point.y, 0))
+		if types == BELTS:
+			AimPick.sync_heights(world)
+			return float(store.stand_height_at(point.x, point.y, 1))
+	if not world.has_method("recs_at"):
 		return 0.0
 	var best := 0.0
 	for r in world.recs_at(point):

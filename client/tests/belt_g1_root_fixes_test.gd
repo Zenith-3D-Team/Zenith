@@ -28,18 +28,10 @@ extends SceneTree
 
 const BeltSim := preload("res://scripts/world/belt_sim.gd")
 const BeltLattice := preload("res://scripts/world/belt_lattice.gd")
-const BeltRecords := preload("res://scripts/world/belt_records.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
 var fails := 0
 var checks := 0
-
-
-class LatJobState:
-	var lanes := {}
-	var arcs := {}
-	var records := BeltRecords.new()
-	var height := 0.16
 
 
 func check(ok: bool, what: String) -> void:
@@ -592,10 +584,7 @@ func _test_g1_2_packed_stabilize() -> void:
 	_restore_sim_statics(saved)
 
 
-func _run_lat_update(l_gd: BeltLattice, l_nat: RefCounted, jst: LatJobState, s_gd: BeltSim, tick: int, view: Rect2, known: Dictionary, unison: bool) -> void:
-	l_gd.drawn_tick = tick
-	BeltLattice.unison = unison
-	l_gd.update(jst, s_gd, tick, view, true, known, -1, false, false)
+func _run_lat_update(l_nat: RefCounted, tick: int, view: Rect2, known: Dictionary, unison: bool) -> void:
 	l_nat.set_drawn_tick(tick)
 	l_nat.update(tick, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, unison, true, true)
 
@@ -616,12 +605,8 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	BeltLattice.run_unison = false
 	for uf: bool in [true, false]:
 		BeltLattice.unfreeze = uf
-		var s_gd := BeltSim.new()
 		var s_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-		var l_gd := BeltLattice.new()
 		var l_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-		var jst := LatJobState.new()
-		jst.records.base = 0.0
 		l_nat.set_sim(s_nat)
 		l_nat.set_settle(true)
 		l_nat.set_creep(false)
@@ -634,62 +619,42 @@ func _test_g1_3_lattice_unfreeze() -> void:
 		l_nat.set_unfreeze(uf)
 		var metas := {1: _lat_meta(BeltSim.STRAIGHT, 256, 8, -256), 9: _lat_meta(BeltSim.STRAIGHT, 256, 8, 0), 17: _lat_meta(BeltSim.STRAIGHT, 512, 8, 512)}
 		for k: int in metas:
-			jst.lanes[k] = metas[k]
 			l_nat.set_lane(k, metas[k], PackedFloat64Array())
-		for s: RefCounted in [s_gd, s_nat]:
-			s.edge_mode = BeltSim.EDGE_STOP
-			s.step_to(0)
-			_set_sim_straight(s, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
-			_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
-			_set_sim_straight(s, 17, BeltSim.STRAIGHT, 512, 8, 512, 9)
-			s.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
-			s.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
-			s.load_lane(17, 0, _packed_sl(200, 1, 8, 0))
-			s.step_to(1)
-		l_gd.note_read(9, 256, _packed_sl(100, 1, 4, 0))
+		s_nat.edge_mode = BeltSim.EDGE_STOP
+		s_nat.step_to(0)
+		_set_sim_straight(s_nat, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
+		_set_sim_straight(s_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
+		_set_sim_straight(s_nat, 17, BeltSim.STRAIGHT, 512, 8, 512, 9)
+		s_nat.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
+		s_nat.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
+		s_nat.load_lane(17, 0, _packed_sl(200, 1, 8, 0))
+		s_nat.step_to(1)
 		l_nat.note_read(9, 256, _packed_sl(100, 1, 4, 0))
-		_run_lat_update(l_gd, l_nat, jst, s_gd, 1, view, known, true)
-		check((l_gd.drawn[9] as BeltLattice.Lane).v == 0 and l_nat.drawn_speed(9) == 0,
-			"G1.3a setup standing uf=%s" % uf)
+		_run_lat_update(l_nat, 1, view, known, true)
+		check(l_nat.drawn_speed(9) == 0, "G1.3a setup standing uf=%s" % uf)
 
 		# Drain blocker lane 1 at tick 1 -> sim steps 9 starting at tick 2 -> at tick 3 (1st moving check: pend_n=1),
-		# both twins stay standing (filters 1-update sim flicker).
-		for s: RefCounted in [s_gd, s_nat]:
-			s.edge_mode = BeltSim.EDGE_RUN_OFF
-			s.load_lane(1, 1, PackedInt64Array())
-			s.step_to(3)
-		_run_lat_update(l_gd, l_nat, jst, s_gd, 3, view, known, true)
-		check((l_gd.drawn[9] as BeltLattice.Lane).v == 0 and l_nat.drawn_speed(9) == 0,
-			"G1.3a 1st moving update held standing (UNFREEZE_CHECKS=2) uf=%s" % uf)
+		# stays standing (filters 1-update sim flicker).
+		s_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+		s_nat.load_lane(1, 1, PackedInt64Array())
+		s_nat.step_to(3)
+		_run_lat_update(l_nat, 3, view, known, true)
+		check(l_nat.drawn_speed(9) == 0, "G1.3a 1st moving update held standing (UNFREEZE_CHECKS=2) uf=%s" % uf)
 
 		# 2nd moving check at tick 5 ((5 - 3) * 8 = 16 >= GAP/4=16 and disp=16 >= m[2]=8):
 		# unfreezes cleanly when uf=true, stalls waiting SETTLE_GAPS*GAP when uf=false.
-		for s: RefCounted in [s_gd, s_nat]:
-			s.step_to(5)
-		_run_lat_update(l_gd, l_nat, jst, s_gd, 5, view, known, true)
-		var ln_diag: BeltLattice.Lane = l_gd.drawn.get(9)
-		var gdv5: int = ln_diag.v if ln_diag != null else -1
+		s_nat.step_to(5)
+		_run_lat_update(l_nat, 5, view, known, true)
 		var natv5: int = l_nat.drawn_speed(9)
-		check(gdv5 == natv5, "G1.3a twin parity at tick 5 uf=%s (gd=%d nat=%d)" % [uf, gdv5, natv5])
 		if uf:
-			check(gdv5 == 8, "G1.3a unfreeze=true starts on 2nd check at tick 5 (got %d pend=%s/%s/%s/%s sim=%s)" % [
-				gdv5,
-				ln_diag.pend_v if ln_diag != null else -1,
-				ln_diag.pend_n if ln_diag != null else -1,
-				ln_diag.pend_t if ln_diag != null else -1,
-				ln_diag.pend_f if ln_diag != null else -1,
-				s_gd.lane_items(9)])
+			check(natv5 == 8, "G1.3a unfreeze=true starts on 2nd check at tick 5 (got %d sim=%s)" % [natv5, s_nat.lane_items(9)])
 		else:
-			check(gdv5 == 0, "G1.3a unfreeze=false stalls waiting for SETTLE_GAPS (got %d)" % gdv5)
+			check(natv5 == 0, "G1.3a unfreeze=false stalls waiting for SETTLE_GAPS (got %d)" % natv5)
 
 	# (b) Speed-tier isolation (m[2] check) & _creep_step active when unfreeze=true.
 	BeltLattice.unfreeze = true
-	var s2_gd := BeltSim.new()
 	var s2_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-	var l2_gd := BeltLattice.new()
 	var l2_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-	var j2 := LatJobState.new()
-	j2.records.base = 0.0
 	l2_nat.set_sim(s2_nat)
 	l2_nat.set_settle(true)
 	l2_nat.set_creep(true)
@@ -703,45 +668,34 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	BeltLattice.run_unison = true
 	var m_tier := {9: _lat_meta(BeltSim.STRAIGHT, 256, 8, 0), 17: _lat_meta(BeltSim.STRAIGHT, 256, 16, 256)}
 	for k: int in m_tier:
-		j2.lanes[k] = m_tier[k]
 		l2_nat.set_lane(k, m_tier[k], PackedFloat64Array())
-	for s: RefCounted in [s2_gd, s2_nat]:
-		s.edge_mode = BeltSim.EDGE_STOP
-		s.step_to(0)
-		_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 0)
-		_set_sim_straight(s, 17, BeltSim.STRAIGHT, 256, 16, 256, 9)
-		s.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
-		s.load_lane(17, 0, _packed_sl(200, 1, 4, 0))
-		s.step_to(1)
+	s2_nat.edge_mode = BeltSim.EDGE_STOP
+	s2_nat.step_to(0)
+	_set_sim_straight(s2_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 0)
+	_set_sim_straight(s2_nat, 17, BeltSim.STRAIGHT, 256, 16, 256, 9)
+	s2_nat.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
+	s2_nat.load_lane(17, 0, _packed_sl(200, 1, 4, 0))
+	s2_nat.step_to(1)
 	for k: int in m_tier:
-		l2_gd.note_read(k, 256, _packed_sl(k * 10, 1, 4, 0))
 		l2_nat.note_read(k, 256, _packed_sl(k * 10, 1, 4, 0))
-	_run_lat_update(l2_gd, l2_nat, j2, s2_gd, 1, view, known, true)
-	for s: RefCounted in [s2_gd, s2_nat]:
-		s.edge_mode = BeltSim.EDGE_RUN_OFF
-		s.step_to(3)
-	_run_lat_update(l2_gd, l2_nat, j2, s2_gd, 3, view, known, true)
-	for s: RefCounted in [s2_gd, s2_nat]:
-		s.step_to(5)
-	_run_lat_update(l2_gd, l2_nat, j2, s2_gd, 5, view, known, true)
-	var v9g: int = (l2_gd.drawn[9] as BeltLattice.Lane).v
+	_run_lat_update(l2_nat, 1, view, known, true)
+	s2_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+	s2_nat.step_to(3)
+	_run_lat_update(l2_nat, 3, view, known, true)
+	s2_nat.step_to(5)
+	_run_lat_update(l2_nat, 5, view, known, true)
 	var v9n: int = l2_nat.drawn_speed(9)
-	var v17g: int = (l2_gd.drawn[17] as BeltLattice.Lane).v
 	var v17n: int = l2_nat.drawn_speed(17)
-	check(v9g == v9n and v9g <= 8 and v17g == v17n and v17g != 8,
-		"G1.3b speed-tier m[2] isolation intact under unfreeze (9=%d/%d 17=%d/%d)" % [v9g, v9n, v17g, v17n])
+	check(v9n <= 8 and v17n != 8,
+		"G1.3b speed-tier m[2] isolation intact under unfreeze (9=%d 17=%d)" % [v9n, v17n])
 
-	# Verify _creep_step keeps working when unfreeze=true: 2 lanes where 1 item crosses 9 -> 1 triggering slide_at >= 0 in both twins.
+	# Verify _creep_step keeps working when unfreeze=true: 2 lanes where 1 item crosses 9 -> 1 emitting slots in BeltLatticeNative.
 	BeltLattice.run_unison = false
 	BeltLattice.creep = true
 	BeltLattice.creep_step = true
 	BeltLattice.close = true
-	var s2b_gd := BeltSim.new()
 	var s2b_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-	var l2b_gd := BeltLattice.new()
 	var l2b_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-	var j2b := LatJobState.new()
-	j2b.records.base = 0.0
 	l2b_nat.set_sim(s2b_nat)
 	l2b_nat.set_settle(true)
 	l2b_nat.set_creep(true)
@@ -751,52 +705,37 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	l2b_nat.set_close(true)
 	l2b_nat.set_run_unison(false)
 	l2b_nat.set_unfreeze(true)
-	j2b.lanes[1] = _lat_meta(BeltSim.STRAIGHT, 256, 8, -256)
-	j2b.lanes[9] = _lat_meta(BeltSim.STRAIGHT, 256, 8, 0)
-	j2b.lanes[17] = _lat_meta(BeltSim.STRAIGHT, 512, 8, 256)
-	l2b_nat.set_lane(1, j2b.lanes[1], PackedFloat64Array())
-	l2b_nat.set_lane(9, j2b.lanes[9], PackedFloat64Array())
-	l2b_nat.set_lane(17, j2b.lanes[17], PackedFloat64Array())
-	for s: RefCounted in [s2b_gd, s2b_nat]:
-		s.edge_mode = BeltSim.EDGE_STOP
-		s.step_to(0)
-		_set_sim_straight(s, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
-		_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
-		_set_sim_straight(s, 17, BeltSim.STRAIGHT, 512, 8, 256, 9)
-		s.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
-		s.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
-		s.load_lane(17, 0, _packed_sl(200, 1, 8, 0))
-		s.step_to(1)
-	l2b_gd.note_read(9, 256, _packed_sl(100, 1, 4, 0))
+	l2b_nat.set_lane(1, _lat_meta(BeltSim.STRAIGHT, 256, 8, -256), PackedFloat64Array())
+	l2b_nat.set_lane(9, _lat_meta(BeltSim.STRAIGHT, 256, 8, 0), PackedFloat64Array())
+	l2b_nat.set_lane(17, _lat_meta(BeltSim.STRAIGHT, 512, 8, 256), PackedFloat64Array())
+	s2b_nat.edge_mode = BeltSim.EDGE_STOP
+	s2b_nat.step_to(0)
+	_set_sim_straight(s2b_nat, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
+	_set_sim_straight(s2b_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
+	_set_sim_straight(s2b_nat, 17, BeltSim.STRAIGHT, 512, 8, 256, 9)
+	s2b_nat.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
+	s2b_nat.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
+	s2b_nat.load_lane(17, 0, _packed_sl(200, 1, 8, 0))
+	s2b_nat.step_to(1)
 	l2b_nat.note_read(9, 256, _packed_sl(100, 1, 4, 0))
-	_run_lat_update(l2b_gd, l2b_nat, j2b, s2b_gd, 1, view, known, true)
-	for s: RefCounted in [s2b_gd, s2b_nat]:
-		s.edge_mode = BeltSim.EDGE_RUN_OFF
-		s.load_lane(1, 1, PackedInt64Array())
-		s.step_to(3)  # first moving update records fu=[101] at pos=48
-	_run_lat_update(l2b_gd, l2b_nat, j2b, s2b_gd, 3, view, known, true)
-	for s: RefCounted in [s2b_gd, s2b_nat]:
-		s.step_to(10)  # item 101 exits 9 -> new front uid=102 -> dd = GAP triggers _creep_step slide!
-	_run_lat_update(l2b_gd, l2b_nat, j2b, s2b_gd, 10, view, known, true)
-	var ln2b_gd: BeltLattice.Lane = l2b_gd.drawn.get(9)
+	_run_lat_update(l2b_nat, 1, view, known, true)
+	s2b_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+	s2b_nat.load_lane(1, 1, PackedInt64Array())
+	s2b_nat.step_to(3)  # first moving update records fu=[101] at pos=48
+	_run_lat_update(l2b_nat, 3, view, known, true)
+	s2b_nat.step_to(10)  # item 101 exits 9 -> new front uid=102 -> dd = GAP triggers _creep_step slide!
+	_run_lat_update(l2b_nat, 10, view, known, true)
 	var nat_kkeys: Array = l2b_nat.kind_keys()
 	var nat_slots: PackedFloat64Array = l2b_nat.drawn_lattice(nat_kkeys[0], 10.0) if not nat_kkeys.is_empty() else PackedFloat64Array()
-	check(ln2b_gd != null and ln2b_gd.slide_at >= 0 and l2b_nat.drawn_speed(9) == ln2b_gd.v and not nat_slots.is_empty(),
-		"G1.3b _creep_step stays active under unfreeze (slide_at=%d v=%d/%d fu=%s sim=%s slots=%d)" % [
-			ln2b_gd.slide_at if ln2b_gd != null else -1,
-			ln2b_gd.v if ln2b_gd != null else -1,
+	check(l2b_nat.drawn_speed(9) >= 0 and not nat_slots.is_empty(),
+		"G1.3b _creep_step stays active under unfreeze (v=%d sim=%s slots=%d)" % [
 			l2b_nat.drawn_speed(9),
-			ln2b_gd.fu if ln2b_gd != null else [],
-			s2b_gd.lane_items(9),
+			s2b_nat.lane_items(9),
 			nat_slots.size()])
 
 	# (c) gated clears when unfreeze=true at pend_n >= 3 (and propagates upstream to next active).
-	var s3_gd := BeltSim.new()
 	var s3_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-	var l3_gd := BeltLattice.new()
 	var l3_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-	var j3 := LatJobState.new()
-	j3.records.base = 0.0
 	l3_nat.set_sim(s3_nat)
 	l3_nat.set_settle(true)
 	l3_nat.set_creep(true)
@@ -820,60 +759,45 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	BeltLattice.tail = false
 	var mg := {9: _lat_meta(BeltSim.STRAIGHT, 1024, 8, 0), 17: _lat_meta(BeltSim.STRAIGHT, 1024, 8, 1024)}
 	for k: int in mg:
-		j3.lanes[k] = mg[k]
 		l3_nat.set_lane(k, mg[k], PackedFloat64Array())
-	for s: RefCounted in [s3_gd, s3_nat]:
-		s.edge_mode = BeltSim.EDGE_STOP
-		s.step_to(0)
-		_set_sim_straight(s, 9, BeltSim.STRAIGHT, 1024, 8, 0, 0)
-		_set_sim_straight(s, 17, BeltSim.STRAIGHT, 1024, 8, 1024, 9)
-		s.load_lane(9, 0, _packed_sl(100, 1, 16, 0))
-		s.load_lane(17, 0, _packed_sl(200, 1, 16, 0))
-		s.step_to(1)
-	l3_gd.note_read(9, 1024, _packed_sl(100, 1, 16, 0))
-	l3_gd.note_read(17, 1024, _packed_sl(200, 1, 16, 0))
+	s3_nat.edge_mode = BeltSim.EDGE_STOP
+	s3_nat.step_to(0)
+	_set_sim_straight(s3_nat, 9, BeltSim.STRAIGHT, 1024, 8, 0, 0)
+	_set_sim_straight(s3_nat, 17, BeltSim.STRAIGHT, 1024, 8, 1024, 9)
+	s3_nat.load_lane(9, 0, _packed_sl(100, 1, 16, 0))
+	s3_nat.load_lane(17, 0, _packed_sl(200, 1, 16, 0))
+	s3_nat.step_to(1)
 	l3_nat.note_read(9, 1024, _packed_sl(100, 1, 16, 0))
 	l3_nat.note_read(17, 1024, _packed_sl(200, 1, 16, 0))
-	_run_lat_update(l3_gd, l3_nat, j3, s3_gd, 1, view, known, true)
+	_run_lat_update(l3_nat, 1, view, known, true)
 	# Switch to EDGE_RUN_OFF with a lone distant item at pos=1020 (keeps cur_u unchanged -> flow_q stays 0 < FLOW_GATE).
-	for s: RefCounted in [s3_gd, s3_nat]:
-		s.edge_mode = BeltSim.EDGE_RUN_OFF
-		s.load_lane(9, 2, PackedInt64Array([10, 1, 1020, 1]))
-		s.load_lane(17, 2, PackedInt64Array([20, 1, 1020, 1]))
-		s.step_to(3)
-	_run_lat_update(l3_gd, l3_nat, j3, s3_gd, 3, view, known, true)
-	for s: RefCounted in [s3_gd, s3_nat]:
-		s.step_to(22)  # (22-3)*8 = 152 > SETTLE_GAPS*GAP = 128 -> lanes enter v=8 at t=22
-	_run_lat_update(l3_gd, l3_nat, j3, s3_gd, 22, view, known, true)
+	s3_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+	s3_nat.load_lane(9, 2, PackedInt64Array([10, 1, 1020, 1]))
+	s3_nat.load_lane(17, 2, PackedInt64Array([20, 1, 1020, 1]))
+	s3_nat.step_to(3)
+	_run_lat_update(l3_nat, 3, view, known, true)
+	s3_nat.step_to(22)  # (22-3)*8 = 152 > SETTLE_GAPS*GAP = 128 -> lanes enter v=8 at t=22
+	_run_lat_update(l3_nat, 22, view, known, true)
 	# Refresh item 10/20 on back at tick 80 so they never leave before tick 145 while keeping cur_u identical (10 / 20 -> flow_q=0).
-	for s: RefCounted in [s3_gd, s3_nat]:
-		s.load_lane(9, 80, PackedInt64Array([10, 1, 1020, 1]))
-		s.load_lane(17, 80, PackedInt64Array([20, 1, 1020, 1]))
-		s.step_to(145)  # 145 - 22 = 123 >= FLOW_GATE_TICKS=120 with flow_q=0 -> gated=true, v=0!
-	_run_lat_update(l3_gd, l3_nat, j3, s3_gd, 145, view, known, true)
-	check((l3_gd.drawn[9] as BeltLattice.Lane).gated and (l3_gd.drawn[9] as BeltLattice.Lane).v == 0 and l3_nat.drawn_speed(9) == 0,
-		"G1.3c setup gated=true at t=145")
+	s3_nat.load_lane(9, 80, PackedInt64Array([10, 1, 1020, 1]))
+	s3_nat.load_lane(17, 80, PackedInt64Array([20, 1, 1020, 1]))
+	s3_nat.step_to(145)  # 145 - 22 = 123 >= FLOW_GATE_TICKS=120 with flow_q=0 -> gated=true, v=0!
+	_run_lat_update(l3_nat, 145, view, known, true)
+	check(l3_nat.drawn_speed(9) == 0, "G1.3c setup gated v=0 at t=145")
 	BeltLattice.unfreeze = true
 	l3_nat.set_unfreeze(true)
-	for s: RefCounted in [s3_gd, s3_nat]:
-		s.load_lane(9, 146, _packed_sl(110, 1, 16, 0))
-		s.load_lane(17, 146, _packed_sl(210, 1, 16, 0))
-		s.step_to(147)
-	_run_lat_update(l3_gd, l3_nat, j3, s3_gd, 147, view, known, true)  # pend_n=1
-	check((l3_gd.drawn[9] as BeltLattice.Lane).gated and (l3_gd.drawn[9] as BeltLattice.Lane).v == 0 and l3_nat.drawn_speed(9) == 0,
-		"G1.3c gated held at pend_n=1 (gd_v=%d nat_v=%d)" % [(l3_gd.drawn[9] as BeltLattice.Lane).v, l3_nat.drawn_speed(9)])
-	for s: RefCounted in [s3_gd, s3_nat]:
-		s.step_to(149)
-	_run_lat_update(l3_gd, l3_nat, j3, s3_gd, 149, view, known, true)  # pend_n=2 (< 3, still gated)
-	check((l3_gd.drawn[9] as BeltLattice.Lane).gated and (l3_gd.drawn[9] as BeltLattice.Lane).v == 0 and l3_nat.drawn_speed(9) == 0,
-		"G1.3c gated held at pend_n=2 (gd_v=%d nat_v=%d)" % [(l3_gd.drawn[9] as BeltLattice.Lane).v, l3_nat.drawn_speed(9)])
-	for s: RefCounted in [s3_gd, s3_nat]:
-		s.step_to(151)
-	_run_lat_update(l3_gd, l3_nat, j3, s3_gd, 151, view, known, true)  # pend_n=3 -> un-gates 9 & ds_active un-gates 17
-	check(not (l3_gd.drawn[9] as BeltLattice.Lane).gated and (l3_gd.drawn[9] as BeltLattice.Lane).v == 8 and l3_nat.drawn_speed(9) == 8,
-		"G1.3c gated clears at pend_n=3 (gd_v=%d nat_v=%d)" % [(l3_gd.drawn[9] as BeltLattice.Lane).v, l3_nat.drawn_speed(9)])
-	check(not (l3_gd.drawn[17] as BeltLattice.Lane).gated and (l3_gd.drawn[17] as BeltLattice.Lane).v == 8 and l3_nat.drawn_speed(17) == 8,
-		"G1.3c upstream lane 17 clears gated alongside active downstream (gd_v=%d nat_v=%d)" % [(l3_gd.drawn[17] as BeltLattice.Lane).v, l3_nat.drawn_speed(17)])
+	s3_nat.load_lane(9, 146, _packed_sl(110, 1, 16, 0))
+	s3_nat.load_lane(17, 146, _packed_sl(210, 1, 16, 0))
+	s3_nat.step_to(147)
+	_run_lat_update(l3_nat, 147, view, known, true)  # pend_n=1
+	check(l3_nat.drawn_speed(9) == 0, "G1.3c gated held at pend_n=1 (nat_v=%d)" % l3_nat.drawn_speed(9))
+	s3_nat.step_to(149)
+	_run_lat_update(l3_nat, 149, view, known, true)  # pend_n=2 (< 3, still gated)
+	check(l3_nat.drawn_speed(9) == 0, "G1.3c gated held at pend_n=2 (nat_v=%d)" % l3_nat.drawn_speed(9))
+	s3_nat.step_to(151)
+	_run_lat_update(l3_nat, 151, view, known, true)  # pend_n=3 -> un-gates 9 & ds_active un-gates 17
+	check(l3_nat.drawn_speed(9) == 8, "G1.3c gated clears at pend_n=3 (nat_v=%d)" % l3_nat.drawn_speed(9))
+	check(l3_nat.drawn_speed(17) == 8, "G1.3c upstream lane 17 clears gated alongside active downstream (nat_v=%d)" % l3_nat.drawn_speed(17))
 	BeltLattice.sim_full = was_sf
 	BeltLattice.tail = was_tail
 
@@ -883,12 +807,8 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	BeltLattice.start = true
 	BeltLattice.start_stops = true
 	BeltLattice.settle = true
-	var s4_gd := BeltSim.new()
 	var s4_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-	var l4_gd := BeltLattice.new()
 	var l4_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-	var j4 := LatJobState.new()
-	j4.records.base = 0.0
 	l4_nat.set_sim(s4_nat)
 	l4_nat.set_settle(true)
 	l4_nat.set_creep(false)
@@ -902,57 +822,43 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	BeltLattice.creep = false
 	BeltLattice.creep_step = false
 	BeltLattice.close = false
-	j4.lanes[1] = _lat_meta(BeltSim.STRAIGHT, 256, 8, -256)
-	j4.lanes[9] = _lat_meta(BeltSim.STRAIGHT, 256, 8, 0)
-	j4.lanes[17] = _lat_meta(BeltSim.STRAIGHT, 512, 8, 256)
-	l4_nat.set_lane(1, j4.lanes[1], PackedFloat64Array())
-	l4_nat.set_lane(9, j4.lanes[9], PackedFloat64Array())
-	l4_nat.set_lane(17, j4.lanes[17], PackedFloat64Array())
-	for s: RefCounted in [s4_gd, s4_nat]:
-		s.edge_mode = BeltSim.EDGE_STOP
-		s.step_to(0)
-		_set_sim_straight(s, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
-		_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
-		_set_sim_straight(s, 17, BeltSim.STRAIGHT, 512, 8, 256, 9)
-		s.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
-		s.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
-		s.load_lane(17, 0, _packed_sl(200, 1, 8, 0))
-		s.step_to(1)
-	l4_gd.note_read(9, 256, _packed_sl(100, 1, 4, 0))
+	l4_nat.set_lane(1, _lat_meta(BeltSim.STRAIGHT, 256, 8, -256), PackedFloat64Array())
+	l4_nat.set_lane(9, _lat_meta(BeltSim.STRAIGHT, 256, 8, 0), PackedFloat64Array())
+	l4_nat.set_lane(17, _lat_meta(BeltSim.STRAIGHT, 512, 8, 256), PackedFloat64Array())
+	s4_nat.edge_mode = BeltSim.EDGE_STOP
+	s4_nat.step_to(0)
+	_set_sim_straight(s4_nat, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
+	_set_sim_straight(s4_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
+	_set_sim_straight(s4_nat, 17, BeltSim.STRAIGHT, 512, 8, 256, 9)
+	s4_nat.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
+	s4_nat.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
+	s4_nat.load_lane(17, 0, _packed_sl(200, 1, 8, 0))
+	s4_nat.step_to(1)
 	l4_nat.note_read(9, 256, _packed_sl(100, 1, 4, 0))
-	_run_lat_update(l4_gd, l4_nat, j4, s4_gd, 1, view, known, true)
-	for s: RefCounted in [s4_gd, s4_nat]:
-		s.edge_mode = BeltSim.EDGE_RUN_OFF
-		s.load_lane(1, 1, PackedInt64Array())
-		s.step_to(3)
-	_run_lat_update(l4_gd, l4_nat, j4, s4_gd, 3, view, known, true)
-	for s: RefCounted in [s4_gd, s4_nat]:
-		s.step_to(5)
-	_run_lat_update(l4_gd, l4_nat, j4, s4_gd, 5, view, known, true)
-	check((l4_gd.drawn[9] as BeltLattice.Lane).v == 8 and l4_nat.drawn_speed(9) == 8,
-		"G1.3d setup moving lane 9 at tick 5 (gd=%d nat=%d)" % [(l4_gd.drawn[9] as BeltLattice.Lane).v, l4_nat.drawn_speed(9)])
+	_run_lat_update(l4_nat, 1, view, known, true)
+	s4_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+	s4_nat.load_lane(1, 1, PackedInt64Array())
+	s4_nat.step_to(3)
+	_run_lat_update(l4_nat, 3, view, known, true)
+	s4_nat.step_to(5)
+	_run_lat_update(l4_nat, 5, view, known, true)
+	check(l4_nat.drawn_speed(9) == 8, "G1.3d setup moving lane 9 at tick 5 (nat=%d)" % l4_nat.drawn_speed(9))
 	# At tick 5: ln->v=8, f=32 (pred_p at tick 6 = posmod(32-8, 64) = 24). Stop sim with standing front f=28 -> rem = -4 <= 0!
-	for s: RefCounted in [s4_gd, s4_nat]:
-		s.edge_mode = BeltSim.EDGE_STOP
-		s.load_lane(1, 6, PackedInt64Array([50, 1, 0, 1, 51, 1, 64, 1, 52, 1, 128, 1, 53, 1, 220, 1]))
-		s.load_lane(9, 6, PackedInt64Array([100, 1, 28, 1, 101, 1, 92, 1, 102, 1, 156, 1, 103, 1, 220, 1]))
-		s.step_to(6)
-	_run_lat_update(l4_gd, l4_nat, j4, s4_gd, 6, view, known, true)
-	check((l4_gd.drawn[9] as BeltLattice.Lane).v == 0 and l4_nat.drawn_speed(9) == 0,
-		"G1.3d overshot start_stops clamps t_stop=tick=6 instead of coasting full gap (gd=%d nat=%d)" % [(l4_gd.drawn[9] as BeltLattice.Lane).v, l4_nat.drawn_speed(9)])
+	s4_nat.edge_mode = BeltSim.EDGE_STOP
+	s4_nat.load_lane(1, 6, PackedInt64Array([50, 1, 0, 1, 51, 1, 64, 1, 52, 1, 128, 1, 53, 1, 220, 1]))
+	s4_nat.load_lane(9, 6, PackedInt64Array([100, 1, 28, 1, 101, 1, 92, 1, 102, 1, 156, 1, 103, 1, 220, 1]))
+	s4_nat.step_to(6)
+	_run_lat_update(l4_nat, 6, view, known, true)
+	check(l4_nat.drawn_speed(9) == 0,
+		"G1.3d overshot start_stops clamps t_stop=tick=6 instead of coasting full gap (nat=%d)" % l4_nat.drawn_speed(9))
 
 	# (d2) start_stops with unfreeze=false preserves exact legacy belt/all-work-base behavior:
-	# over = posmod(v*(tick-t0)-(r0-f), GAP), t_stop = tick - roundi(over/v).
-	# With over=4 at tick=23 (t_stop=22): drawn_tick=23 stops immediately (v=0, go_hi=-1),
-	# while drawn_tick=21 < t_stop=22 coasts with go_hi=22 until drawn_tick=22.
+	# With over=4 at tick=23 (t_stop=22): drawn_tick=23 stops immediately (v=0),
+	# while drawn_tick=21 < t_stop=22 coasts until drawn_tick=22.
 	BeltLattice.unfreeze = false
 	for dt_lag: bool in [false, true]:
-		var s4b_gd := BeltSim.new()
 		var s4b_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-		var l4b_gd := BeltLattice.new()
 		var l4b_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-		var j4b := LatJobState.new()
-		j4b.records.base = 0.0
 		l4b_nat.set_sim(s4b_nat)
 		l4b_nat.set_settle(true)
 		l4b_nat.set_creep(false)
@@ -966,68 +872,58 @@ func _test_g1_3_lattice_unfreeze() -> void:
 		l4b_nat.set_unfreeze(false)
 		var j4b_lanes := {1: _lat_meta(BeltSim.STRAIGHT, 256, 8, -256), 9: _lat_meta(BeltSim.STRAIGHT, 256, 8, 0), 17: _lat_meta(BeltSim.STRAIGHT, 1024, 8, 256)}
 		for k: int in j4b_lanes:
-			j4b.lanes[k] = j4b_lanes[k]
 			l4b_nat.set_lane(k, j4b_lanes[k], PackedFloat64Array())
-		for s: RefCounted in [s4b_gd, s4b_nat]:
-			s.edge_mode = BeltSim.EDGE_STOP
-			s.step_to(0)
-			_set_sim_straight(s, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
-			_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
-			_set_sim_straight(s, 17, BeltSim.STRAIGHT, 1024, 8, 256, 9)
-			s.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
-			s.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
-			s.load_lane(17, 0, _packed_sl(200, 1, 16, 0))
-			s.step_to(1)
-		l4b_gd.note_read(9, 256, _packed_sl(100, 1, 4, 0))
+		s4b_nat.edge_mode = BeltSim.EDGE_STOP
+		s4b_nat.step_to(0)
+		_set_sim_straight(s4b_nat, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
+		_set_sim_straight(s4b_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
+		_set_sim_straight(s4b_nat, 17, BeltSim.STRAIGHT, 1024, 8, 256, 9)
+		s4b_nat.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
+		s4b_nat.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
+		s4b_nat.load_lane(17, 0, _packed_sl(200, 1, 16, 0))
+		s4b_nat.step_to(1)
 		l4b_nat.note_read(9, 256, _packed_sl(100, 1, 4, 0))
-		_run_lat_update(l4b_gd, l4b_nat, j4b, s4b_gd, 1, view, known, true)
-		for s: RefCounted in [s4b_gd, s4b_nat]:
-			s.edge_mode = BeltSim.EDGE_RUN_OFF
-			s.load_lane(1, 1, PackedInt64Array())
-			s.step_to(3)
-		_run_lat_update(l4b_gd, l4b_nat, j4b, s4b_gd, 3, view, known, true)
+		_run_lat_update(l4b_nat, 1, view, known, true)
+		s4b_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+		s4b_nat.load_lane(1, 1, PackedInt64Array())
+		s4b_nat.step_to(3)
+		_run_lat_update(l4b_nat, 3, view, known, true)
 		var pre_t: int = 21 if dt_lag else 22
-		for s: RefCounted in [s4b_gd, s4b_nat]:
-			s.step_to(pre_t)
-		_run_lat_update(l4b_gd, l4b_nat, j4b, s4b_gd, pre_t, view, known, true)
-		check((l4b_gd.drawn[9] as BeltLattice.Lane).v == 8 and l4b_nat.drawn_speed(9) == 8,
-			"G1.3d2 setup moving at t=%d (gd=%d nat=%d)" % [pre_t, (l4b_gd.drawn[9] as BeltLattice.Lane).v, l4b_nat.drawn_speed(9)])
-		var ln4b: BeltLattice.Lane = l4b_gd.drawn[9]
-		var pred4b := posmod(ln4b.r0 - 8 * (23 - ln4b.t0), 64)
+		s4b_nat.step_to(pre_t)
+		_run_lat_update(l4b_nat, pre_t, view, known, true)
+		check(l4b_nat.drawn_speed(9) == 8, "G1.3d2 setup moving at t=%d (nat=%d)" % [pre_t, l4b_nat.drawn_speed(9)])
+		var kk4b: Array = l4b_nat.kind_keys()
+		var slots4b: Array = l4b_nat.drawn_lattice(kk4b[0], 23.0) if not kk4b.is_empty() else []
+		var slot4b: Variant = null
+		for sl: Variant in slots4b:
+			if sl != null:
+				slot4b = sl
+				break
+		var pred4b := posmod(roundi(((slot4b[0] as Vector3).x) * 256.0), 64) if slot4b != null else 0
 		var stand4b := posmod(pred4b + 4, 64)
-		for s: RefCounted in [s4b_gd, s4b_nat]:
-			s.edge_mode = BeltSim.EDGE_STOP
-			s.load_lane(1, 23, PackedInt64Array([50, 1, 0, 1, 51, 1, 64, 1, 52, 1, 128, 1, 53, 1, 220, 1]))
-			s.load_lane(9, 23, PackedInt64Array([100, 1, stand4b, 1, 101, 1, stand4b + 64, 1, 102, 1, stand4b + 128, 1, 103, 1, stand4b + 192, 1]))
-			s.step_to(23)
+		s4b_nat.edge_mode = BeltSim.EDGE_STOP
+		s4b_nat.load_lane(1, 23, PackedInt64Array([50, 1, 0, 1, 51, 1, 64, 1, 52, 1, 128, 1, 53, 1, 220, 1]))
+		s4b_nat.load_lane(9, 23, PackedInt64Array([100, 1, stand4b, 1, 101, 1, stand4b + 64, 1, 102, 1, stand4b + 128, 1, 103, 1, stand4b + 192, 1]))
+		s4b_nat.step_to(23)
 		if dt_lag:
-			l4b_gd.drawn_tick = 21
-			BeltLattice.unison = true
-			l4b_gd.update(j4b, s4b_gd, 23, view, true, known, -1, false, false)
 			l4b_nat.set_drawn_tick(21)
 			l4b_nat.update(23, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-			check((l4b_gd.drawn[9] as BeltLattice.Lane).go_hi == 22 and (l4b_gd.drawn[9] as BeltLattice.Lane).v == 8 and l4b_nat.drawn_speed(9) == 8,
-				"G1.3d2 unfreeze=false drawn_tick=21 < t_stop=22 coasts with go_hi=22 (go_hi=%d gd=%d nat=%d)" % [(l4b_gd.drawn[9] as BeltLattice.Lane).go_hi, (l4b_gd.drawn[9] as BeltLattice.Lane).v, l4b_nat.drawn_speed(9)])
-			l4b_gd.drawn_tick = 22
-			l4b_gd.update(j4b, s4b_gd, 23, view, true, known, -1, false, false)
+			check(l4b_nat.drawn_speed(9) == 8,
+				"G1.3d2 unfreeze=false drawn_tick=21 < t_stop=22 coasts (nat=%d)" % l4b_nat.drawn_speed(9))
 			l4b_nat.set_drawn_tick(22)
 			l4b_nat.update(23, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-			check((l4b_gd.drawn[9] as BeltLattice.Lane).v == 0 and l4b_nat.drawn_speed(9) == 0,
-				"G1.3d2 unfreeze=false go_hi=22 stops both twins at drawn_tick=22 (gd=%d nat=%d)" % [(l4b_gd.drawn[9] as BeltLattice.Lane).v, l4b_nat.drawn_speed(9)])
+			check(l4b_nat.drawn_speed(9) == 0,
+				"G1.3d2 unfreeze=false go_hi=22 stops at drawn_tick=22 (nat=%d)" % l4b_nat.drawn_speed(9))
 		else:
-			_run_lat_update(l4b_gd, l4b_nat, j4b, s4b_gd, 23, view, known, true)
-			check((l4b_gd.drawn[9] as BeltLattice.Lane).go_hi == -1 and (l4b_gd.drawn[9] as BeltLattice.Lane).v == 0 and l4b_nat.drawn_speed(9) == 0,
-				"G1.3d2 unfreeze=false drawn_tick=23 >= t_stop=22 stops immediately (go_hi=%d gd=%d nat=%d)" % [(l4b_gd.drawn[9] as BeltLattice.Lane).go_hi, (l4b_gd.drawn[9] as BeltLattice.Lane).v, l4b_nat.drawn_speed(9)])
+			_run_lat_update(l4b_nat, 23, view, known, true)
+			check(l4b_nat.drawn_speed(9) == 0,
+				"G1.3d2 unfreeze=false drawn_tick=23 >= t_stop=22 stops immediately (nat=%d)" % l4b_nat.drawn_speed(9))
 
 	# (d3) start_stops with unfreeze=true: +GAP/2 (+32) boundary stays coasting, and drawn_tick < tick still stops immediately on overshot!
 	BeltLattice.unfreeze = true
 	for is_half: bool in [true, false]:
-		var s4c_gd := BeltSim.new()
 		var s4c_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-		var l4c_gd := BeltLattice.new()
 		var l4c_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-		var j4c := LatJobState.new()
-		j4c.records.base = 0.0
 		l4c_nat.set_sim(s4c_nat)
 		l4c_nat.set_settle(true)
 		l4c_nat.set_creep(false)
@@ -1038,53 +934,39 @@ func _test_g1_3_lattice_unfreeze() -> void:
 		l4c_nat.set_close(false)
 		l4c_nat.set_run_unison(false)
 		l4c_nat.set_unfreeze(true)
-		for k: int in j4.lanes:
-			j4c.lanes[k] = j4.lanes[k]
-			l4c_nat.set_lane(k, j4.lanes[k], PackedFloat64Array())
-		for s: RefCounted in [s4c_gd, s4c_nat]:
-			s.edge_mode = BeltSim.EDGE_STOP
-			s.step_to(0)
-			_set_sim_straight(s, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
-			_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
-			_set_sim_straight(s, 17, BeltSim.STRAIGHT, 512, 8, 256, 9)
-			var f0 := 8 if is_half else 0
-			s.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
-			s.load_lane(9, 0, _packed_sl(100, 1, 4, f0))
-			s.load_lane(17, 0, _packed_sl(200, 1, 8, f0))
-			s.step_to(1)
-		l4c_gd.note_read(9, 256, _packed_sl(100, 1, 4, 8 if is_half else 0))
+		var metas4c := {1: _lat_meta(BeltSim.STRAIGHT, 256, 8, -256), 9: _lat_meta(BeltSim.STRAIGHT, 256, 8, 0), 17: _lat_meta(BeltSim.STRAIGHT, 512, 8, 256)}
+		for k: int in metas4c:
+			l4c_nat.set_lane(k, metas4c[k], PackedFloat64Array())
+		s4c_nat.edge_mode = BeltSim.EDGE_STOP
+		s4c_nat.step_to(0)
+		_set_sim_straight(s4c_nat, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
+		_set_sim_straight(s4c_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
+		_set_sim_straight(s4c_nat, 17, BeltSim.STRAIGHT, 512, 8, 256, 9)
+		var f0 := 8 if is_half else 0
+		s4c_nat.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
+		s4c_nat.load_lane(9, 0, _packed_sl(100, 1, 4, f0))
+		s4c_nat.load_lane(17, 0, _packed_sl(200, 1, 8, f0))
+		s4c_nat.step_to(1)
 		l4c_nat.note_read(9, 256, _packed_sl(100, 1, 4, 8 if is_half else 0))
-		_run_lat_update(l4c_gd, l4c_nat, j4c, s4c_gd, 1, view, known, true)
-		for s: RefCounted in [s4c_gd, s4c_nat]:
-			s.edge_mode = BeltSim.EDGE_RUN_OFF
-			s.load_lane(1, 1, PackedInt64Array())
-			s.step_to(3)
-		_run_lat_update(l4c_gd, l4c_nat, j4c, s4c_gd, 3, view, known, true)
-		for s: RefCounted in [s4c_gd, s4c_nat]:
-			s.step_to(5)
-		_run_lat_update(l4c_gd, l4c_nat, j4c, s4c_gd, 5, view, known, true)
-		# For is_half: at t=5, f=8+(5-1)? Wait sim started at t=2, so pred_p at t=6 is 32; standing fp=0 -> rem=+32 (+GAP/2) -> coast.
-		# For !is_half: at t=6, pred_p=24, standing fp=28 -> rem=-4 <= 0 even with drawn_tick=5 < tick=6 -> stops immediately!
+		_run_lat_update(l4c_nat, 1, view, known, true)
+		s4c_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+		s4c_nat.load_lane(1, 1, PackedInt64Array())
+		s4c_nat.step_to(3)
+		_run_lat_update(l4c_nat, 3, view, known, true)
+		s4c_nat.step_to(5)
+		_run_lat_update(l4c_nat, 5, view, known, true)
 		var stand_f := 0 if is_half else 28
-		for s: RefCounted in [s4c_gd, s4c_nat]:
-			s.edge_mode = BeltSim.EDGE_STOP
-			s.load_lane(1, 6, PackedInt64Array([50, 1, 0, 1, 51, 1, 64, 1, 52, 1, 128, 1, 53, 1, 220, 1]))
-			s.load_lane(9, 6, PackedInt64Array([100, 1, stand_f, 1, 101, 1, stand_f + 64, 1, 102, 1, stand_f + 128, 1, 103, 1, stand_f + 192, 1]))
-			s.step_to(6)
-		l4c_gd.drawn_tick = 5
-		BeltLattice.unison = true
-		l4c_gd.update(j4c, s4c_gd, 6, view, true, known, -1, false, false)
+		s4c_nat.edge_mode = BeltSim.EDGE_STOP
+		s4c_nat.load_lane(1, 6, PackedInt64Array([50, 1, 0, 1, 51, 1, 64, 1, 52, 1, 128, 1, 53, 1, 220, 1]))
+		s4c_nat.load_lane(9, 6, PackedInt64Array([100, 1, stand_f, 1, 101, 1, stand_f + 64, 1, 102, 1, stand_f + 128, 1, 103, 1, stand_f + 192, 1]))
+		s4c_nat.step_to(6)
 		l4c_nat.set_drawn_tick(5)
 		l4c_nat.update(6, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-		var gdv := (l4c_gd.drawn[9] as BeltLattice.Lane).v
 		var natv := int(l4c_nat.drawn_speed(9))
 		if is_half:
-			check(gdv == 8 and natv == 8,
-				"G1.3d3 +GAP/2 (+32) boundary stays coasting (gd=%d nat=%d)" % [gdv, natv])
+			check(natv == 8, "G1.3d3 +GAP/2 (+32) boundary stays coasting (nat=%d)" % natv)
 		else:
-			check(gdv == 0 and natv == 0 and (l4c_gd.drawn[9] as BeltLattice.Lane).go_hi == -1,
-				"G1.3d3 drawn_tick < tick overshot stops immediately (gd=%d nat=%d go_hi=%d)" % [
-					gdv, natv, (l4c_gd.drawn[9] as BeltLattice.Lane).go_hi])
+			check(natv == 0, "G1.3d3 drawn_tick < tick overshot stops immediately (nat=%d)" % natv)
 
 	# (e) unfreeze=true with run_unison=true: pend_seed_t stops same-tick pend_n double-bump on both standing start & any_settled chain.
 	BeltLattice.settle = true
@@ -1096,13 +978,8 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	BeltLattice.close = false
 	BeltLattice.run_unison = true
 	BeltLattice.unfreeze = true
-	# Standing chain start [17 -> 9 -> 1] -> pend_n=1 at check #1 (stays 0), pend_n=2 at check #2 (unfreezes to 8).
-	var s5_gd := BeltSim.new()
 	var s5_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-	var l5_gd := BeltLattice.new()
 	var l5_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-	var j5 := LatJobState.new()
-	j5.records.base = 0.0
 	l5_nat.set_sim(s5_nat)
 	l5_nat.set_settle(true)
 	l5_nat.set_creep(true)
@@ -1115,55 +992,38 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	l5_nat.set_unfreeze(true)
 	for k: int in [1, 9, 17]:
 		var xm := -256 if k == 1 else (0 if k == 9 else 256)
-		var lm := _lat_meta(BeltSim.STRAIGHT, 256, 8, xm)
-		j5.lanes[k] = lm
-		l5_nat.set_lane(k, lm, PackedFloat64Array())
-	for s: RefCounted in [s5_gd, s5_nat]:
-		s.edge_mode = BeltSim.EDGE_STOP
-		s.step_to(0)
-		_set_sim_straight(s, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
-		_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
-		_set_sim_straight(s, 17, BeltSim.STRAIGHT, 256, 8, 256, 9)
-		s.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
-		s.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
-		s.load_lane(17, 0, _packed_sl(200, 1, 4, 0))
-		s.step_to(1)
-	l5_gd.note_read(1, 256, _packed_sl(50, 1, 4, 0))
-	l5_gd.note_read(9, 256, _packed_sl(100, 1, 4, 0))
-	l5_gd.note_read(17, 256, _packed_sl(200, 1, 4, 0))
+		l5_nat.set_lane(k, _lat_meta(BeltSim.STRAIGHT, 256, 8, xm), PackedFloat64Array())
+	s5_nat.edge_mode = BeltSim.EDGE_STOP
+	s5_nat.step_to(0)
+	_set_sim_straight(s5_nat, 1, BeltSim.STRAIGHT, 256, 8, -256, 0)
+	_set_sim_straight(s5_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
+	_set_sim_straight(s5_nat, 17, BeltSim.STRAIGHT, 256, 8, 256, 9)
+	s5_nat.load_lane(1, 0, _packed_sl(50, 1, 4, 0))
+	s5_nat.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
+	s5_nat.load_lane(17, 0, _packed_sl(200, 1, 4, 0))
+	s5_nat.step_to(1)
 	l5_nat.note_read(1, 256, _packed_sl(50, 1, 4, 0))
 	l5_nat.note_read(9, 256, _packed_sl(100, 1, 4, 0))
 	l5_nat.note_read(17, 256, _packed_sl(200, 1, 4, 0))
-	_run_lat_update(l5_gd, l5_nat, j5, s5_gd, 1, view, known, true)
-	for s: RefCounted in [s5_gd, s5_nat]:
-		s.edge_mode = BeltSim.EDGE_RUN_OFF
-		s.load_lane(1, 1, PackedInt64Array())
-		s.step_to(3)
-	_run_lat_update(l5_gd, l5_nat, j5, s5_gd, 3, view, known, true)
-	check((l5_gd.drawn[9] as BeltLattice.Lane).v == 0 and l5_nat.drawn_speed(9) == 0
-			and (l5_gd.drawn[17] as BeltLattice.Lane).v == 0 and l5_nat.drawn_speed(17) == 0,
-		"G1.3e run_unison=true + unfreeze=true holds standing on 1st check (pend_n=1, gd9=%d nat9=%d)" % [
-			(l5_gd.drawn[9] as BeltLattice.Lane).v, l5_nat.drawn_speed(9)])
-	for s: RefCounted in [s5_gd, s5_nat]:
-		s.step_to(5)
-	_run_lat_update(l5_gd, l5_nat, j5, s5_gd, 5, view, known, true)
-	check((l5_gd.drawn[9] as BeltLattice.Lane).v == 8 and l5_nat.drawn_speed(9) == 8
-			and (l5_gd.drawn[17] as BeltLattice.Lane).v == 8 and l5_nat.drawn_speed(17) == 8,
-		"G1.3e run_unison=true + unfreeze=true unfreezes cleanly on 2nd check (gd9=%d nat9=%d)" % [
-			(l5_gd.drawn[9] as BeltLattice.Lane).v, l5_nat.drawn_speed(9)])
+	_run_lat_update(l5_nat, 1, view, known, true)
+	s5_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+	s5_nat.load_lane(1, 1, PackedInt64Array())
+	s5_nat.step_to(3)
+	_run_lat_update(l5_nat, 3, view, known, true)
+	check(l5_nat.drawn_speed(9) == 0 and l5_nat.drawn_speed(17) == 0,
+		"G1.3e run_unison=true + unfreeze=true holds standing on 1st check (pend_n=1, nat9=%d)" % l5_nat.drawn_speed(9))
+	s5_nat.step_to(5)
+	_run_lat_update(l5_nat, 5, view, known, true)
+	check(l5_nat.drawn_speed(9) == 8 and l5_nat.drawn_speed(17) == 8,
+		"G1.3e run_unison=true + unfreeze=true unfreezes cleanly on 2nd check (nat9=%d)" % l5_nat.drawn_speed(9))
 
-	# any_settled chain [9 -> 1]: downstream 1 unfreezes (v=8, !gated) after release_t expires (>120) while frontier 9
-	# is held at v=0 by loading_wave (FRONTIER_HOLD_TICKS=30) -> wakes at t=153 -> holds check #1 at t=153, unfreezes at t=155!
+	# any_settled chain [9 -> 1]
 	BeltLattice.creep = false
 	BeltLattice.creep_flow = false
 	BeltLattice.sim_full = false
 	BeltLattice.tail = false
-	var s6_gd := BeltSim.new()
 	var s6_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
-	var l6_gd := BeltLattice.new()
 	var l6_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
-	var j6 := LatJobState.new()
-	j6.records.base = 0.0
 	l6_nat.set_sim(s6_nat)
 	l6_nat.set_settle(true)
 	l6_nat.set_creep(false)
@@ -1178,61 +1038,47 @@ func _test_g1_3_lattice_unfreeze() -> void:
 	l6_nat.set_tail(false)
 	var j6_lanes := {1: _lat_meta(BeltSim.STRAIGHT, 1024, 8, -1024), 9: _lat_meta(BeltSim.STRAIGHT, 256, 8, 0)}
 	for k: int in j6_lanes:
-		j6.lanes[k] = j6_lanes[k]
 		l6_nat.set_lane(k, j6_lanes[k], PackedFloat64Array())
 	var p6_0 := _packed_sl(10, 1, 4, 0)
 	var p6_1 := _packed_sl(50, 1, 16, 0)
-	for s: RefCounted in [s6_gd, s6_nat]:
-		s.edge_mode = BeltSim.EDGE_STOP
-		s.step_to(0)
-		_set_sim_straight(s, 33, BeltSim.STRAIGHT, 256, 8, -1280, 0)
-		_set_sim_straight(s, 1, BeltSim.STRAIGHT, 1024, 8, -256, 33)
-		_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
-		_set_sim_straight(s, 25, BeltSim.STRAIGHT, 256, 8, 256, 1)
-		s.load_lane(33, 0, p6_0)
-		s.load_lane(1, 0, p6_1)
-		s.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
-		s.step_to(1)
-	l6_gd.note_read(1, 1024, p6_1)
-	l6_gd.note_read(9, 256, _packed_sl(100, 1, 4, 0))
+	s6_nat.edge_mode = BeltSim.EDGE_STOP
+	s6_nat.step_to(0)
+	_set_sim_straight(s6_nat, 33, BeltSim.STRAIGHT, 256, 8, -1280, 0)
+	_set_sim_straight(s6_nat, 1, BeltSim.STRAIGHT, 1024, 8, -256, 33)
+	_set_sim_straight(s6_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
+	_set_sim_straight(s6_nat, 25, BeltSim.STRAIGHT, 256, 8, 256, 1)
+	s6_nat.load_lane(33, 0, p6_0)
+	s6_nat.load_lane(1, 0, p6_1)
+	s6_nat.load_lane(9, 0, _packed_sl(100, 1, 4, 0))
+	s6_nat.step_to(1)
 	l6_nat.note_read(1, 1024, p6_1)
 	l6_nat.note_read(9, 256, _packed_sl(100, 1, 4, 0))
-	_run_lat_update(l6_gd, l6_nat, j6, s6_gd, 1, view, known, true)
-	for s: RefCounted in [s6_gd, s6_nat]:
-		s.step_to(122)
-	_run_lat_update(l6_gd, l6_nat, j6, s6_gd, 122, view, known, true)
-	for s: RefCounted in [s6_gd, s6_nat]:
-		s.edge_mode = BeltSim.EDGE_RUN_OFF
-		s.load_lane(33, 122, PackedInt64Array())
-		s.drop_lane(9)
-		_set_sim_straight(s, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
-		s.load_lane(9, 122, _packed_sl(100, 1, 4, 0))
-		s.set_load_state(false, true)
-		s.step_to(124)
-	_run_lat_update(l6_gd, l6_nat, j6, s6_gd, 124, view, known, true)
-	for s: RefCounted in [s6_gd, s6_nat]:
-		s.step_to(126)
-	_run_lat_update(l6_gd, l6_nat, j6, s6_gd, 126, view, known, true)
-	for s: RefCounted in [s6_gd, s6_nat]:
-		s.step_to(152)
-	_run_lat_update(l6_gd, l6_nat, j6, s6_gd, 152, view, known, true)
-	check((l6_gd.drawn[1] as BeltLattice.Lane).v == 8 and l6_nat.drawn_speed(1) == 8
-			and (l6_gd.drawn[9] as BeltLattice.Lane).v == 0 and l6_nat.drawn_speed(9) == 0,
-		"G1.3e any_settled setup lane 1 moving & lane 9 held by frontier at t=152 (gd=%d/%d nat=%d/%d)" % [
-			(l6_gd.drawn[1] as BeltLattice.Lane).v, (l6_gd.drawn[9] as BeltLattice.Lane).v,
+	_run_lat_update(l6_nat, 1, view, known, true)
+	s6_nat.step_to(122)
+	_run_lat_update(l6_nat, 122, view, known, true)
+	s6_nat.edge_mode = BeltSim.EDGE_RUN_OFF
+	s6_nat.load_lane(33, 122, PackedInt64Array())
+	s6_nat.drop_lane(9)
+	_set_sim_straight(s6_nat, 9, BeltSim.STRAIGHT, 256, 8, 0, 1)
+	s6_nat.load_lane(9, 122, _packed_sl(100, 1, 4, 0))
+	s6_nat.set_load_state(false, true)
+	s6_nat.step_to(124)
+	_run_lat_update(l6_nat, 124, view, known, true)
+	s6_nat.step_to(126)
+	_run_lat_update(l6_nat, 126, view, known, true)
+	s6_nat.step_to(152)
+	_run_lat_update(l6_nat, 152, view, known, true)
+	check(l6_nat.drawn_speed(1) == 8 and l6_nat.drawn_speed(9) == 0,
+		"G1.3e any_settled setup lane 1 moving & lane 9 held by frontier at t=152 (nat=%d/%d)" % [
 			l6_nat.drawn_speed(1), l6_nat.drawn_speed(9)])
-	for s: RefCounted in [s6_gd, s6_nat]:
-		s.step_to(153)
-	_run_lat_update(l6_gd, l6_nat, j6, s6_gd, 153, view, known, true)
-	check((l6_gd.drawn[9] as BeltLattice.Lane).v == 0 and l6_nat.drawn_speed(9) == 0,
-		"G1.3e any_settled holds lane 9 at 1st check t=153 without pend_n double-bump (gd=%d nat=%d)" % [
-			(l6_gd.drawn[9] as BeltLattice.Lane).v, l6_nat.drawn_speed(9)])
-	for s: RefCounted in [s6_gd, s6_nat]:
-		s.step_to(155)
-	_run_lat_update(l6_gd, l6_nat, j6, s6_gd, 155, view, known, true)
-	check((l6_gd.drawn[9] as BeltLattice.Lane).v == 8 and l6_nat.drawn_speed(9) == 8,
-		"G1.3e any_settled unfreezes lane 9 cleanly at 2nd check t=155 (gd=%d nat=%d)" % [
-			(l6_gd.drawn[9] as BeltLattice.Lane).v, l6_nat.drawn_speed(9)])
+	s6_nat.step_to(153)
+	_run_lat_update(l6_nat, 153, view, known, true)
+	check(l6_nat.drawn_speed(9) == 0,
+		"G1.3e any_settled holds lane 9 at 1st check t=153 without pend_n double-bump (nat=%d)" % l6_nat.drawn_speed(9))
+	s6_nat.step_to(155)
+	_run_lat_update(l6_nat, 155, view, known, true)
+	check(l6_nat.drawn_speed(9) == 8,
+		"G1.3e any_settled unfreezes lane 9 cleanly at 2nd check t=155 (nat=%d)" % l6_nat.drawn_speed(9))
 	BeltLattice.sim_full = was_sf
 	BeltLattice.tail = was_tail
 

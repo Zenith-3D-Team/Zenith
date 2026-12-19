@@ -12,6 +12,7 @@
 
 rs_perf = g.package.loaded["scripts.perf"]
 rs_rb = g.package.loaded["scripts.robots"]
+OT = g.defines.robot_order_type
 
 rs_saved_focus = (int(g.storage.f3d.focus.x), int(g.storage.f3d.focus.y), int(g.storage.f3d.focus.r))
 rs_saved_bud = int(g.storage.f3d.bud.limit)

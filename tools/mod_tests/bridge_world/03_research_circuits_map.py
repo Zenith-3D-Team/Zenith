@@ -644,6 +644,9 @@ tick(31)
 ic = [m.get("ic") for m in of_type(take(), "slots")]
 check(ic and [spare, [["item", "iron-plate"], ["virtual", "signal-A"]]] in (ic[-1] or []),
       f"slots carries a book's icons in their order (ic): {ic[-1:]}")
+# Q3x: an upgrade planner with no icons of its own is drawn with what it upgrades to, marked 1.
+check(ic and [slot["upgrade-planner"], [["entity", "fast-transport-belt"]], 1] in (ic[-1] or []),
+      f"slots carries an icon-less upgrade planner's targets (ic, marked 1): {ic[-1:]}")
 send({"t": "bp_del", "i": spare})
 send({"t": "bp_del", "i": slot["wood"]})
 tick(1)
@@ -1184,10 +1187,18 @@ check(max(used) <= 400, f"no tick of the snapshot over the budget: {max(used)}")
 send({"t": "sub", "c": old_subs})
 for e in dense:
     e.destroy()
-for u, want in ((5, 50), (10 ** 9, 20000), ("x", 20000), (500, 500)):
+for u, want in ((5, 30), (10 ** 9, 20000), ("x", 20000)):
     send({"t": "budget", "u": u})
     tick(1)
-    check(g.storage.f3d.bud.limit == want, f"budget {u!r} -> {want}: {g.storage.f3d.bud.limit}")
+    check(g.storage.f3d.bud.limit == want, f"budget (call_pace on) {u!r} -> {want}: {g.storage.f3d.bud.limit}")
+g.storage.f3d_perf = lua.table_from({"call_pace": False})
+send({"t": "budget", "u": 5})
+tick(1)
+check(g.storage.f3d.bud.limit == 50, f"budget (call_pace off) 5 -> 50: {g.storage.f3d.bud.limit}")
+g.storage.f3d_perf = None
+send({"t": "budget", "u": 500})
+tick(1)
+check(g.storage.f3d.bud.limit == 500, f"budget 500 -> 500: {g.storage.f3d.bud.limit}")
 tick(60)
 wb = of_type(take(), "wb")
 check(wb and wb[-1]["b"] == 500 and wb[-1]["n"] == 60 and {"chunks", "map", "reqs", "radars", "techs"} <= set(wb[-1]["q"]),
@@ -1312,6 +1323,8 @@ take()
 
 # D5: a chart is kept while its chunk looks the same, and made again once something is built there.
 keep = spawn("stone-wall", 28.5, 28.5, force="player")
+F["raise"]("script_raised_built", lua.table_from({"entity": keep}))
+take()
 send({"t": "map", "cx1": 0, "cy1": 0, "cx2": 0, "cy2": 0, "res": 2})
 tick(2)
 take()
@@ -2103,7 +2116,7 @@ td.path_end_stop = stop
 td.speed = 0.25
 tick(31)  # trains are looked at once every 30 ticks, on a phase of their own
 tr = [r for m in of_type(take(), "tr") for r in m["l"] if r[0] == train.id]
-check(tr and tr[-1] == [train.id, "wait_station", 0, 250, stop.unit_number, "Iron", [loco2.unit_number, wagon.unit_number]],
+check(tr and tr[-1] == [train.id, "wait_station", 0, 250, stop.unit_number, "Iron", [loco2.unit_number, wagon.unit_number], [-1, -1]],
       f"tr: a train's state, speed, stop, destination and carriages: {tr[-1:]}")
 
 # D11: the map draws trains live; the client asks with `mtr` while a map is open.
@@ -2117,6 +2130,28 @@ check(mtr and mtr[-1]["parts"] == 1 and len(cars) == 12 and cars[0] == fixed(px 
 send({"t": "mtr"})
 tick(1)
 check(not of_type(take(), "mtr"), "mtr: asks closer together than a third of a second are ignored")
+# Map vehicles: each carriage's prototype id (`lp`, its minimap_representation) and the other vehicles
+# the map sees (`v`: cars, tanks, spidertrons) with their place, turn, size and prototype id.
+lp = mtr[-1].get("lp") if mtr else None
+check(isinstance(lp, list) and len(lp) == 2 and lp[0] > 0 and lp[1] > 0 and lp[0] != lp[1],
+      f"mtr: lp is the locomotive's and the wagon's prototype ids: {lp!r}")
+map_car = spawn("car", px - 5, py + 4, force="player")
+map_car.orientation = 0.25
+F["raise"]("script_raised_built", lua.table_from({"entity": map_car}))
+enemy_car = spawn("car", px - 9, py + 4, force="enemy")
+F["raise"]("script_raised_built", lua.table_from({"entity": enemy_car}))
+tick(25)
+send({"t": "mtr"})
+tick(1)
+mv = of_type(take(), "mtr")
+vs = mv[-1].get("v") if mv else None
+rows = [vs[i:i + 6] for i in range(0, len(vs), 6)] if isinstance(vs, list) and len(vs) % 6 == 0 else []
+mine = [r for r in rows if r[0] == fixed(px - 5) and r[1] == fixed(py + 4)]
+check(mine and mine[0][2] == 250 and mine[0][3] > 0 and mine[0][4] > 0 and mine[0][5] > 0 and mine[0][5] not in lp
+      and not [r for r in rows if r[0] == fixed(px - 9)],
+      f"mtr: v has the force's car near the character (place, turn, size, prototype id), not another force's: {vs!r}")
+map_car.destroy()
+enemy_car.destroy()
 # D12: only what radars (or the character) see: a train far away shows once a radar covers it, and
 # the first part lists the working radars (cov) so the map dims the rest.
 far_loco = spawn("locomotive", px + 400, py + 1, force="player")

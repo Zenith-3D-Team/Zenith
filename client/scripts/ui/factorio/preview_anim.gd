@@ -33,10 +33,21 @@ extends RefCounted
 const Anim := preload("res://scripts/world/anim.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const InserterArms := preload("res://scripts/world/inserter_arms.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 const Swing := preload("res://scripts/world/inserter_swing.gd")
 const ItemModels := preload("res://scripts/world/item_models.gd")
 const SpriteStandins := preload("res://scripts/world/sprite_standins.gd")
 const VehicleAnim := preload("res://scripts/world/vehicle_anim.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 ## The ticks the hand stands at each end, the item taken (or let go) ARM_TAKE ticks after it arrives.
 const ARM_WAIT := 12.0
 const ARM_TAKE := 2.0
@@ -60,6 +71,11 @@ var _working := {UNIT: 1}
 var _rest := {}  # a copy at rest -> its custom data
 var _tracks: Array = []  # [[MultiMeshInstance3D, track_x], ...] for tank treads
 var _track_travel := 0.0
+## Simulate the missing proximity events for pack-configured doors. All doors
+## start together and the longest stroke decides when to reverse the group.
+var _doors: Array[Anim.Group] = []
+var _stroke := 0.0
+var _opening := true
 ## The baked parts timed in place while playing (the preview's own MultiMeshInstance3D).
 var in_place: Array[MultiMeshInstance3D] = []
 ## (An inserter) Whether its hand is moving now (inserter_arms.gd _moving's rule: drawn turning or reaching,
@@ -75,11 +91,14 @@ var _arm_model := ""
 ## (A picture's arm) The 16-way direction its picture faces.
 var arm_dir := 0
 var _arm_posing = null  # an InserterArms out of the tree (new_posing)
-var _arm_keys: Array = []  # one cycle's keyframes (inserter_swing.gd)
+var _arm_swing: RefCounted = null  # InserterSwingNative
+var _arm_keys := PackedFloat64Array()  # one cycle's keyframes (4 floats each)
 var _arm_cycle := 1.0  # its length, ticks
 var _arm_tick := 0.0  # into the cycle
 var _arm_clock := 0.0  # ticks played (_moving's clock)
-var _arm_seen = null  # InserterArms.Arm: the pose drawn last, for _moving
+var _arm_seen_angle := NAN  # the pose drawn last, for arm_moving
+var _arm_seen_reach := NAN
+var _arm_moved_at := -INF
 var _rest_hand := Vector2.ZERO
 var _held: MeshInstance3D = null
 ## (A rail or chain signal) The states its lamps go through playing (st: 1 green, 2 yellow, 3 red, 4 blue)
@@ -96,6 +115,8 @@ var _signal_t := 0.0
 static func can_play(holder: Node3D, model: String) -> bool:
 	for part: ModelLibrary.AnimPart in ModelLibrary.parts_for(model):
 		Anim.setup_part(part)
+		if part.animation.get("mode") == "still":
+			continue
 		if part.mesh != null and (part.motion > Anim.MOTION_NONE \
 				or (VehicleAnim.enhanced and (part.kind == "tread_l" or part.kind == "tread_r"))):
 			return true
@@ -115,7 +136,7 @@ static func _baked_part(n: Node) -> ModelLibrary.AnimPart:
 	if not (n is MultiMeshInstance3D) or not n.has_meta("anim_part"):
 		return null
 	var part: ModelLibrary.AnimPart = n.get_meta("anim_part")
-	if part == null:
+	if part == null or part.animation.get("mode") == "still":
 		return null
 	Anim.setup_part(part)
 	return part if part.motion > Anim.MOTION_NONE else null
@@ -169,7 +190,7 @@ func build(holder: Node3D, model: String, play: bool) -> void:
 		var baked := _baked_part(c)
 		if baked != null:
 			parts.erase((c as MultiMeshInstance3D).multimesh.mesh)
-			if play:
+			if play and not baked.bake.has("action_clip"):
 				_time_in_place(c as MultiMeshInstance3D, baked)
 			continue
 		var mi := c as MeshInstance3D
@@ -177,6 +198,8 @@ func build(holder: Node3D, model: String, play: bool) -> void:
 			continue
 		var part: ModelLibrary.AnimPart = parts.get(mi.mesh)
 		parts.erase(mi.mesh)
+		if part != null and part.animation.get("mode") == "still":
+			continue
 		if play and VehicleAnim.enhanced and part != null and (part.kind == "tread_l" or part.kind == "tread_r"):
 			var tmm := VehicleAnim.build_track_mm(part)
 			if tmm != null:
@@ -223,6 +246,9 @@ func clear() -> void:
 	_rest.clear()
 	_tracks.clear()
 	_track_travel = 0.0
+	_doors.clear()
+	_stroke = 0.0
+	_opening = true
 	_hidden.clear()
 	if _anim != null:
 		_anim.free()  # a Node out of the tree: its last reference going doesn't free it
@@ -246,18 +272,23 @@ func process(holder: Node3D, delta: float) -> void:
 	if _tick(holder) or changed:
 		for g in groups:
 			Anim.place(g, _anim, _working)
+	if not _doors.is_empty():
+		var opening := fmod(_own_time, 2.0 * _stroke) < _stroke
+		if opening != _opening:
+			_opening = opening
+			for door in _doors:
+				_anim._set_open(door, 0, KEY, opening)
 
 
 ## (A rail or chain signal, playing) The cycle `delta` seconds on; whether its state changed (its
 ## lamps then written again, as the world's are when `st` changes).
 func _signal_cycle(delta: float) -> bool:
-	if signal_cycle.is_empty() or not playing:
+	var res: Dictionary = _nat().anim_signal_step(_signal_t, delta, SIGNAL_HOLD,
+		PackedInt32Array(signal_cycle), int(_working.get(UNIT, 0)), playing)
+	_signal_t = float(res["t"])
+	if not bool(res["changed"]):
 		return false
-	_signal_t = fmod(_signal_t + delta, SIGNAL_HOLD * signal_cycle.size())
-	var state: int = signal_cycle[int(_signal_t / SIGNAL_HOLD) % signal_cycle.size()]
-	if state == int(_working[UNIT]):
-		return false
-	_working[UNIT] = state
+	_working[UNIT] = int(res["state"])
 	return true
 
 
@@ -318,6 +349,11 @@ func _group(mm: MultiMesh, part: ModelLibrary.AnimPart) -> Anim.Group:
 	g.stateful.append(Anim.STATE_REPORTED)
 	g.customs.append(Color(0.0, 0.0, 0.0, 1.0))
 	Anim.place(g, _anim, _working)
+	if playing and part != null and not part.animation.is_empty() and part.rate > 0.0 \
+			and g.kind in [Anim.KIND_HATCH, Anim.KIND_ROBOPORT, Anim.KIND_GATE]:
+		_doors.append(g)
+		_stroke = maxf(_stroke, part.phase / part.rate + 0.35)
+		_anim._set_open(g, 0, KEY, true)
 	return g
 
 
@@ -350,6 +386,8 @@ func _start_arm(holder: Node3D, model: String) -> void:
 		return
 	_arm_model = model
 	_arm_posing = InserterArms.new_posing()
+	if _arm_swing == null and NativeLibrary.ensure() and ClassDB.class_exists("InserterSwingNative"):
+		_arm_swing = ClassDB.instantiate("InserterSwingNative")
 	var proto := ModelLibrary.file_of(model)
 	var cycle := InserterArms.cycle_of(proto, _eprops(holder, proto))
 	var pick: Vector2 = InserterArms._turn(cycle["pick"], arm_dir)
@@ -360,20 +398,21 @@ func _start_arm(holder: Node3D, model: String) -> void:
 	var ap := pick.angle()
 	var rp := pick.length()
 	# Round by the east (the sweep's side): a half turn either way is the same.
-	var ad := ap + Swing.delta(ap, drop.angle(), 0.0)
+	var ad := ap + float(_arm_swing.delta(ap, drop.angle(), 0.0, Swing.AMBIGUOUS))
 	var rd := drop.length()
-	var travel := float(maxi(1, Swing.travel_ticks(ad - ap, rd - rp, omega, v)))
+	var travel := float(maxi(1, int(_arm_swing.travel_ticks(ad - ap, rd - rp, omega, v, true, true))))
 	var there := ARM_WAIT + travel
 	var back := there + ARM_WAIT
 	_arm_cycle = back + travel
-	_arm_keys = [[0.0, ap, rp, 0], [ARM_TAKE, ap, rp, 1], [ARM_WAIT, ap, rp, 1]]
-	_arm_keys.append_array(Swing.leg(ARM_WAIT, ap, rp, there, ad, rd, 1, omega, v, true))
-	_arm_keys.append([there + ARM_TAKE, ad, rd, 0])
-	_arm_keys.append([back, ad, rd, 0])
-	_arm_keys.append_array(Swing.leg(back, ad, rd, _arm_cycle, ap, rp, 0, omega, v, true))
+	_arm_keys = PackedFloat64Array([0.0, ap, rp, 0.0, ARM_TAKE, ap, rp, 1.0, ARM_WAIT, ap, rp, 1.0])
+	_arm_keys.append_array(_arm_swing.leg(ARM_WAIT, ap, rp, there, ad, rd, 1, omega, v, true, -1))
+	_arm_keys.append_array(PackedFloat64Array([there + ARM_TAKE, ad, rd, 0.0, back, ad, rd, 0.0]))
+	_arm_keys.append_array(_arm_swing.leg(back, ad, rd, _arm_cycle, ap, rp, 0, omega, v, true, -1))
 	_arm_tick = 0.0
 	_arm_clock = 0.0
-	_arm_seen = InserterArms.Arm.new()
+	_arm_seen_angle = NAN
+	_arm_seen_reach = NAN
+	_arm_moved_at = -INF
 	hand = pick
 	close = 0.0
 	holding = false
@@ -392,18 +431,23 @@ func _start_arm(holder: Node3D, model: String) -> void:
 func _swing_arm(delta: float) -> void:
 	if _arm_posing == null:
 		return
-	var ticks := delta * 60.0
-	_arm_clock += ticks
-	_arm_tick = fmod(_arm_tick + ticks, _arm_cycle)
-	var pose := Swing.at(_arm_keys, _arm_tick)
-	hand = Swing.hand_pos(pose[0], pose[1])
+	var next_tick := fmod(_arm_tick + delta * 60.0, _arm_cycle)
+	var pose: PackedFloat64Array = _arm_swing.at(_arm_keys, next_tick)
+	hand = _arm_swing.hand_pos(pose[0], pose[1])
 	holding = int(pose[2]) != 0
-	close = InserterArms.ease_close(close, holding, delta)
+	var res: Dictionary = _nat().anim_arm_step(_arm_clock, _arm_tick, delta, _arm_cycle,
+		pose[0], pose[1], holding, close, InserterArms.CLOSE_TIME,
+		_arm_seen_angle, _arm_seen_reach, _arm_moved_at,
+		InserterArms.STILL, InserterArms.MOVING_HOLD, arm_moving)
+	_arm_clock = float(res["clock"])
+	_arm_tick = float(res["tick"])
+	close = float(res["close"])
 	_pose_arm()
-	_arm_seen.angle = wrapf(pose[0], -PI, PI)
-	_arm_seen.reach = pose[1]
-	var moving: bool = InserterArms._moving(_arm_seen, _arm_clock)
-	if moving != arm_moving:
+	_arm_seen_angle = float(res["seen_angle"])
+	_arm_seen_reach = float(res["seen_reach"])
+	_arm_moved_at = float(res["moved_at"])
+	var moving := bool(res["moving"])
+	if bool(res["moving_changed"]):
 		arm_moving = moving
 		if _anim != null:
 			_anim.arm_moving({"unit": UNIT}, moving)

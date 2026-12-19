@@ -45,6 +45,13 @@ var follows := {}
 ## unit -> its colour (the lines are drawn in it).
 var colors := {}
 var _last_query := 0
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 func _init() -> void:
@@ -78,6 +85,25 @@ func _on_message(msg: Dictionary) -> void:
 static func spiders_in(movers, rect: Rect2) -> Array:
 	var out: Array = []
 	if movers == null:
+		return out
+	var nat := _nat()
+	if nat != null:
+		var pos_arr := PackedVector2Array()
+		var half_arr := PackedVector2Array()
+		var unit_arr := PackedInt32Array()
+		for unit in movers._movers:
+			var m = movers._movers[unit]
+			var proto = movers.protos.entity(m.proto_id) if movers.protos != null else null
+			if proto == null or proto.type != "spider-vehicle":
+				continue
+			pos_arr.append(Vector2(m.node.position.x, m.node.position.z))
+			half_arr.append(proto.size() * 0.5)
+			unit_arr.append(int(unit))
+		if unit_arr.is_empty():
+			return out
+		var hits: PackedInt32Array = nat.call(&"spiders_in_rect", pos_arr, half_arr, unit_arr, rect)
+		for u in hits:
+			out.append(u)
 		return out
 	for unit in movers._movers:
 		var m = movers._movers[unit]
@@ -137,6 +163,16 @@ func go(to: Vector2, shift: bool, target := 0) -> String:
 ## The queue's waypoint (1-based) a queued click at `to` is on, not the last of its spidertron's
 ## queue (a patrol needs two), or 0. Each spidertron of a formation has its own: the nearest counts.
 func patrol_from(to: Vector2) -> int:
+	var nat := _nat()
+	if nat != null and not selected.is_empty():
+		var pts := PackedVector2Array()
+		var counts := PackedInt32Array()
+		for u in selected:
+			var points: Array = waypoints.get(u, [])
+			counts.append(points.size())
+			for p in points:
+				pts.append(p as Vector2)
+		return int(nat.call(&"spider_patrol_from", pts, counts, to, PATROL_SNAP))
 	var best := 0
 	var best_d := PATROL_SNAP * PATROL_SNAP
 	for u in selected:

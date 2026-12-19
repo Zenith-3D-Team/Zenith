@@ -169,6 +169,7 @@ helpers.write_file("%(name)s_belts.json", helpers.table_to_json({belts = belts, 
 helpers.write_file("%(name)s_truth.jsonl", "", false)
 local from, to = rec.from, rec.to
 local buf = {}
+local buf_bytes = 0
 local frac = 0
 script.on_nth_tick(1, function()
   local t = game.tick
@@ -191,10 +192,13 @@ script.on_nth_tick(1, function()
       end
     end
   end
-  buf[#buf + 1] = '{"t":' .. t .. ',"l":[' .. table.concat(row, ",") .. ']}'
-  if #buf >= 60 or t == to then
+  local ln_str = '{"t":' .. t .. ',"l":[' .. table.concat(row, ",") .. ']}'
+  buf[#buf + 1] = ln_str
+  buf_bytes = buf_bytes + #ln_str + 1
+  if #buf >= 12 or buf_bytes >= 65536 or t == to then
     helpers.write_file("%(name)s_truth.jsonl", table.concat(buf, "\n") .. "\n", true)
     buf = {}
+    buf_bytes = 0
   end
   if t == to then
     helpers.write_file("%(name)s_truth.jsonl", '{"done":' .. t .. ',"frac":' .. frac .. '}\n', true)

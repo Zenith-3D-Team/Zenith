@@ -21,6 +21,8 @@ const Controls := preload("res://scripts/player/controls.gd")
 const Switches := preload("res://scripts/switches.gd")
 
 static var music_keys := Switches.on("--music-keys")
+## --fx-async-audio=off: decode ambience, music, and FX streams synchronously on the main thread.
+static var async_audio := Switches.on("--fx-async-audio")
 ## How many tracks back "Play the previous music track" goes (Factorio's keyboard bindings page: "Up to 5
 ## previous tracks are remembered").
 const MUSIC_HISTORY := 5
@@ -54,6 +56,18 @@ var music_paused := false
 ## The planet's tracks ([file, volume, ..., weight]) and a track's stream (tests put their own).
 var tracks_for := func(planet: String) -> Array: return SoundBank.music_for(planet)
 var stream_for := func(path: String) -> AudioStream: return SoundBank.stream(path)
+var _default_stream_for: Callable
+var _pending_loops: Array = []
+var _pending_oneshot: Array = []
+var _pending_music: Array = []
+
+
+func _init() -> void:
+	_default_stream_for = stream_for
+
+
+func _using_async_audio() -> bool:
+	return async_audio and stream_for == _default_stream_for
 
 
 func _ready() -> void:
@@ -80,6 +94,9 @@ func set_planet(planet: String, space := false) -> void:
 
 
 func stop() -> void:
+	_pending_loops.clear()
+	_pending_oneshot.clear()
+	_pending_music.clear()
 	for b: Array in _base:
 		(b[0] as AudioStreamPlayer).stop()
 		(b[0] as AudioStreamPlayer).stream = null
@@ -109,26 +126,23 @@ func _build() -> void:
 		return
 	for b: Array in _amb.get("base", []):
 		var def: SoundBank.SoundDef = b[0]
-		var p := _loop_player(def, "Ambient")
+		var p := _loop_player(def, "Ambient", "base", float(b[1]))
 		if p != null:
 			_base.append([p, def, float(b[1])])
 	_wind_def = _amb.get("wind")
 	if _wind_def != null:
-		_wind = _loop_player(_wind_def)
+		_wind = _loop_player(_wind_def, "Wind", "wind", 0.0)
 	for s: Array in _amb.get("semi", []):
 		var def: SoundBank.SoundDef = s[0]
-		var loop: AudioStreamPlayer = null
+		var idx := _semi.size()
+		_semi.append([def, float(s[1]), float(s[2]), s[3], randf_range(2.0, maxf(3.0, float(s[1]))), null, float(s[4])])
 		if float(s[1]) <= 0.0:
-			loop = _loop_player(def)  # no delay: it plays all the time (Gleba's rain)
-		_semi.append([def, float(s[1]), float(s[2]), s[3], randf_range(2.0, maxf(3.0, float(s[1]))), loop, float(s[4])])
+			var loop := _loop_player(def, "Wind", "semi", idx)  # no delay: it plays all the time (Gleba's rain)
+			if loop != null:
+				_semi[idx][5] = loop
 
 
-func _loop_player(def: SoundBank.SoundDef, bus := "Wind") -> AudioStreamPlayer:
-	if def == null or def.files.is_empty():
-		return null
-	var stream := SoundBank.stream(def.files[0], true)
-	if stream == null:
-		return null
+func _start_loop_player(stream: AudioStream, bus: String) -> AudioStreamPlayer:
 	var p := AudioStreamPlayer.new()
 	p.bus = bus
 	p.stream = stream
@@ -138,9 +152,68 @@ func _loop_player(def: SoundBank.SoundDef, bus := "Wind") -> AudioStreamPlayer:
 	return p
 
 
+func _loop_player(def: SoundBank.SoundDef, bus := "Wind", kind := "", extra: Variant = 0.0) -> AudioStreamPlayer:
+	if def == null or def.files.is_empty():
+		return null
+	if _using_async_audio():
+		var astream := SoundBank.stream_soon(def.files[0], true)
+		if astream == null:
+			if kind != "":
+				_pending_loops.append([def, bus, kind, extra])
+			return null
+		return _start_loop_player(astream, bus)
+	var stream := SoundBank.stream(def.files[0], true)
+	if stream == null:
+		return null
+	return _start_loop_player(stream, bus)
+
+
+func _poll_pending_audio() -> void:
+	if not _pending_loops.is_empty():
+		for i in range(_pending_loops.size() - 1, -1, -1):
+			var item: Array = _pending_loops[i]
+			var def: SoundBank.SoundDef = item[0]
+			var stream := SoundBank.stream_soon(def.files[0], true)
+			if stream == null:
+				continue
+			_pending_loops.remove_at(i)
+			var p := _start_loop_player(stream, str(item[1]))
+			var kind := str(item[2])
+			if kind == "base":
+				_base.append([p, def, float(item[3])])
+			elif kind == "wind":
+				_wind = p
+			elif kind == "semi":
+				var idx := int(item[3])
+				if idx >= 0 and idx < _semi.size():
+					_semi[idx][5] = p
+	if not _pending_oneshot.is_empty():
+		if _oneshot.playing:
+			_pending_oneshot.clear()
+		else:
+			var stream := SoundBank.stream_soon(str(_pending_oneshot[0]))
+			if stream != null:
+				_oneshot.stream = stream
+				_oneshot.volume_db = linear_to_db(float(_pending_oneshot[1]))
+				_oneshot.pitch_scale = float(_pending_oneshot[2])
+				_pending_oneshot.clear()
+				_oneshot.play()
+	if not _pending_music.is_empty():
+		if not _music_on() or _music.playing:
+			_pending_music.clear()
+		else:
+			var t: Array = _pending_music[0]
+			var back := bool(_pending_music[1])
+			var stream := SoundBank.stream_soon(str(t[0]))
+			if stream != null:
+				_pending_music.clear()
+				_start_track(t, stream, back)
+
+
 func _process(delta: float) -> void:
 	if _pending and SoundBank.ready():
 		_build()
+	_poll_pending_audio()
 	_fade = minf(1.0, _fade + delta / FADE)
 	# Wind when zoomed out, the ambience close up; Factorio's cosine crossfade over its zoom.
 	var cross: Array = _amb.get("crossfade", [])
@@ -169,12 +242,22 @@ func _process(delta: float) -> void:
 		if gain <= 0.01 or _oneshot.playing:
 			continue
 		var i := def.pick()
-		var stream := SoundBank.stream(def.files[i])
-		if stream != null:
-			_oneshot.stream = stream
-			_oneshot.volume_db = linear_to_db(maxf(def.volume_of(i) * gain, 0.0001))
-			_oneshot.pitch_scale = def.speed()
-			_oneshot.play()
+		if _using_async_audio():
+			var astream := SoundBank.stream_soon(def.files[i])
+			if astream == null:
+				_pending_oneshot = [def.files[i], maxf(def.volume_of(i) * gain, 0.0001), def.speed()]
+			else:
+				_oneshot.stream = astream
+				_oneshot.volume_db = linear_to_db(maxf(def.volume_of(i) * gain, 0.0001))
+				_oneshot.pitch_scale = def.speed()
+				_oneshot.play()
+		else:
+			var stream := SoundBank.stream(def.files[i])
+			if stream != null:
+				_oneshot.stream = stream
+				_oneshot.volume_db = linear_to_db(maxf(def.volume_of(i) * gain, 0.0001))
+				_oneshot.pitch_scale = def.speed()
+				_oneshot.play()
 	_update_music(delta)
 
 
@@ -199,7 +282,7 @@ func _zoom_gain(fade) -> float:
 
 ## The planet's music, one track at a time with a pause between, when the music volume is above 0.
 func _update_music(delta: float) -> void:
-	if FxSettings.volumes["music"] <= 0.0 or _music.playing or _pending or (_planet == "" and not _space) or music_paused:
+	if FxSettings.volumes["music"] <= 0.0 or _music.playing or _pending or not _pending_music.is_empty() or (_planet == "" and not _space) or music_paused:
 		return
 	_music_wait -= delta
 	if _music_wait > 0.0:
@@ -229,9 +312,19 @@ func _pick_track() -> Array:
 func _play_track(t: Array, back := false) -> bool:
 	if t.is_empty():
 		return false
+	if _using_async_audio():
+		var astream := SoundBank.stream_soon(str(t[0]))
+		if astream == null:
+			_pending_music = [t, back]
+			return true
+		return _start_track(t, astream, back)
 	var stream: AudioStream = stream_for.call(str(t[0]))
 	if stream == null:
 		return false
+	return _start_track(t, stream, back)
+
+
+func _start_track(t: Array, stream: AudioStream, back := false) -> bool:
 	if not back and not _last_entry.is_empty() and _last_track != str(t[0]):
 		_played.append(_last_entry)
 		while _played.size() > MUSIC_HISTORY:

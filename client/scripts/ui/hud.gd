@@ -18,6 +18,17 @@ const DamageOverlay := preload("res://scripts/ui/damage_overlay.gd")
 const NightVisionOverlay := preload("res://scripts/ui/night_vision_overlay.gd")
 const Controls := preload("res://scripts/player/controls.gd")
 const ControlsInfo := preload("res://scripts/menu/controls_info.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 
 ## Short names for keys in the help (OS.get_keycode_string's are long).
 const KEY_SHORT := {"QuoteLeft": "`", "Comma": ",", "Period": ".", "Slash": "/", "PageUp": "PgUp", "PageDown": "PgDn",
@@ -34,10 +45,10 @@ var status := Label.new()
 var cursor_label := Label.new()
 var help := RichTextLabel.new()
 var _help_queued := false
-var mining_bar := ProgressBar.new()
-var health_bar := ProgressBar.new()
-var shield_bar := ProgressBar.new()
-var energy_bar := ProgressBar.new()
+var mining_bar: ProgressBar = null
+var health_bar: ProgressBar = null
+var shield_bar: ProgressBar = null
+var energy_bar: ProgressBar = null
 var damage := DamageOverlay.new()
 ## The green edge of night vision (main.gd sets its level with set_night_vision).
 var night_edge := NightVisionOverlay.new()
@@ -156,12 +167,14 @@ func _on_setting(section: String, key: String) -> void:
 func refresh_help() -> void:
 	_help_queued = false
 	var sections := help_sections()
-	var bbcode := _bbcode(sections, false)
+	var fmt: Dictionary = _nat().hud_format_help(sections, _action_keys(sections),
+		Kit.KEY_TEXT.to_html(false), Kit.CAPTION.to_html(false))
+	var bbcode := str(fmt["full_bbcode"])
 	if str(help.get_meta("full_bbcode", "")) == bbcode:
 		return  # as fitted already (the fit may show the scrolling one)
-	help.set_meta("full_text", help_text(sections))
+	help.set_meta("full_text", str(fmt["text"]))
 	help.set_meta("full_bbcode", bbcode)
-	help.set_meta("scroll_bbcode", _bbcode(sections, true))
+	help.set_meta("scroll_bbcode", str(fmt["scroll_bbcode"]))
 	help.text = bbcode
 
 
@@ -299,122 +312,57 @@ static func _addon_sections() -> Array:
 ## An add-on's label for Settings → Controls without its explanation in brackets, lower case after
 ## the key as the rest of the help ("Free camera on/off (also ends any shot)": "free camera on/off").
 static func _short_label(label: String) -> String:
-	var cut := label.find(" (")
-	var s := label.substr(0, cut) if cut > 0 else label
-	if s.length() > 1 and s[1] == s[1].to_lower():  # not an acronym ("UI scale")
-		s = s[0].to_lower() + s.substr(1)
-	return s
+	return _nat().hud_short_label(label)
 
 
-## The keys of an item as shown, "" when none of its actions has a key.
-static func _item_keys(item: Dictionary) -> String:
-	if item.has("k"):
-		return str(item["k"])
-	var actions: Array = item["a"]
-	if item.get("r", false) and _in_a_row(actions):
-		return _range(str(actions[0]), str(actions[-1]))
-	var keys: Array = []
-	for a in actions:
-		for k in (_all_keys(str(a)) if item.get("all", false) else [_key(str(a))]):
-			if k != "" and not keys.has(k):
-				keys.append(k)
-	return str(item.get("j", " / ")).join(keys)
+static func _action_keys(sections: Array) -> Dictionary:
+	var out := {}
+	for section in sections:
+		for item: Dictionary in section[1]:
+			for a in item.get("a", []):
+				var act := str(a)
+				if not out.has(act):
+					out[act] = Controls.keys_text(act)
+	return out
 
 
 ## Every action the help names (the UI test checks each bound one is there).
 static func help_actions(sections: Array = []) -> Array:
-	var out: Array = []
-	for section in (sections if not sections.is_empty() else help_sections()):
-		for item: Dictionary in section[1]:
-			for a in item.get("a", []):
-				if not out.has(a):
-					out.append(a)
-	return out
+	var s := sections if not sections.is_empty() else help_sections()
+	var fmt: Dictionary = _nat().hud_format_help(s, {}, Kit.KEY_TEXT.to_html(false), Kit.CAPTION.to_html(false))
+	return fmt["actions"] as Array
 
 
 ## The help as plain text: a heading per line, then "keys: what · keys: what"; an item without keys
 ## is left out, and so is a heading with nothing under it.
 static func help_text(sections: Array = []) -> String:
-	var lines: Array = []
-	for section in (sections if not sections.is_empty() else help_sections()):
-		var parts: Array = []
-		for item: Dictionary in section[1]:
-			var keys := _item_keys(item)
-			if keys != "":
-				parts.append(("%s: %s" % [keys, item["w"]]) if str(item["w"]) != "" else keys + ":")
-		if parts.is_empty():
-			continue
-		if str(section[0]) != "":
-			lines.append(str(section[0]))
-		lines.append(" · ".join(parts))
-	return "\n".join(lines)
+	var s := sections if not sections.is_empty() else help_sections()
+	var fmt: Dictionary = _nat().hud_format_help(s, _action_keys(s), Kit.KEY_TEXT.to_html(false), Kit.CAPTION.to_html(false))
+	return str(fmt["text"])
 
 
-## The same in Factorio's colours: headings bold in its caption colour, keys in its hints' blue.
-## `scrolls`: the first line also says the wheel scrolls it.
-static func _bbcode(sections: Array, scrolls: bool) -> String:
-	var lines: Array = []
-	var key_color := Kit.KEY_TEXT.to_html(false)
-	for section in sections:
-		var parts: Array = []
-		for item: Dictionary in section[1]:
-			var keys := _item_keys(item)
-			if keys == "":
-				continue
-			var what := str(item["w"])
-			parts.append("[color=#%s]%s[/color]%s" % [key_color, _escape(keys), (": " + _escape(what)) if what != "" else ":"])
-		if parts.is_empty():
-			continue
-		if str(section[0]) == "" and scrolls:
-			parts.append("[color=#%s]Wheel here[/color]: scroll" % key_color)
-		if str(section[0]) != "":
-			lines.append("[b][color=#%s]%s[/color][/b]" % [Kit.CAPTION.to_html(false), _escape(str(section[0]))])
-		lines.append(" · ".join(parts))
-	return "\n".join(lines)
-
-
-static func _escape(s: String) -> String:
-	return s.replace("[", "[lb]")
-
-
-## The first key bound to an action, short ("" when none): the last part of "Ctrl+Comma" shortened.
 static func _key(action: String) -> String:
 	return _short(Controls.keys_text(action).get_slice(" / ", 0))
 
 
-## Both keys bound to an action (the primary and the alternative), short.
-static func _all_keys(action: String) -> Array:
-	return Array(Controls.keys_text(action).split(" / ", false)).map(func(k: String) -> String: return _short(k))
-
-
 static func _short(k: String) -> String:
-	var plus := k.rfind("+")
-	var last := k.substr(plus + 1)
-	return k.substr(0, plus + 1) + str(KEY_SHORT.get(last, last))
+	return _nat().hud_short_key(k)
 
 
 ## The ten quickbar actions are on 1, 2, ... 9, 0 with the same modifiers (as by default): then the
 ## help writes "1-0"; rebound otherwise, it lists their keys.
 static func _in_a_row(actions: Array) -> bool:
-	var first := _key(str(actions[0]))
-	var prefix := first.substr(0, first.rfind("+") + 1)
-	for i in actions.size():
-		if _key(str(actions[i])) != prefix + str((i + 1) % 10):
-			return false
-	return true
+	var keys := PackedStringArray()
+	for a in actions:
+		keys.append(_short(Controls.keys_text(str(a)).get_slice(" / ", 0)))
+	return bool(_nat().hud_in_a_row(keys))
 
 
 ## Two actions' first keys as a range: "1-0", "Shift+1-0" when they share their modifiers.
 static func _range(first: String, last: String) -> String:
-	var a := _key(first)
-	var b := _key(last)
-	if a == "" or b == "":
-		return a + b
-	var pa := a.rfind("+")
-	var pb := b.rfind("+")
-	if pa >= 0 and pa == pb and a.substr(0, pa) == b.substr(0, pb):
-		return a + "-" + b.substr(pb + 1)
-	return a + "-" + b
+	var a := _short(Controls.keys_text(first).get_slice(" / ", 0))
+	var b := _short(Controls.keys_text(last).get_slice(" / ", 0))
+	return _nat().hud_range_text(a, b)
 
 
 ## night vision's 0..1 (main.gd): the screen's edge and the icon over the shortcut bar follow it.
@@ -484,25 +432,25 @@ func set_health(hp: int, max_hp: int) -> void:
 	damage.set_health(hp, max_hp)
 	if _power_bar_middle():
 		ui.weapons.set_health(hp, max_hp)  # legacy bar beside the armour slot
-	health_bar.max_value = maxi(1, max_hp)
-	health_bar.value = hp
-	health_bar.visible = hp > 0 and hp < max_hp
-	health_bar.tooltip_text = "Health: %d / %d" % [hp, max_hp]
-	var f := clampf(float(hp) / maxi(1, max_hp), 0.0, 1.0)
-	if absf(f - _health_color) > 0.02:
-		_health_color = f
-		var c: Color = HEALTH_COLORS[0].lerp(HEALTH_COLORS[1], f * 2.0) if f < 0.5 else HEALTH_COLORS[1].lerp(HEALTH_COLORS[2], f * 2.0 - 1.0)
-		health_bar.add_theme_stylebox_override("fill", Kit.bar_style(Color(snappedf(c.r, 0.05), snappedf(c.g, 0.05), snappedf(c.b, 0.05))))
+	var st: Dictionary = _nat().hud_health_state(hp, max_hp, _health_color)
+	health_bar.max_value = int(st["max_value"])
+	health_bar.value = int(st["value"])
+	health_bar.visible = bool(st["visible"])
+	health_bar.tooltip_text = str(st["tooltip"])
+	if bool(st["update_color"]):
+		_health_color = float(st["frac"])
+		health_bar.add_theme_stylebox_override("fill", Kit.bar_style(st["color"] as Color))
 
 
 ## The armour's shield (`me.sd`, `me.msd`; max 0 without shields), shown over the health bar
 ## while it isn't full. Shield lost counts as damage taken for the red flash.
 func set_shield(shield: int, max_shield: int) -> void:
 	damage.set_shield(shield, max_shield)
-	shield_bar.visible = max_shield > 0 and shield < max_shield
-	shield_bar.max_value = maxi(1, max_shield)
-	shield_bar.value = shield
-	shield_bar.tooltip_text = "Shield: %d / %d" % [shield, max_shield]
+	var st: Dictionary = _nat().hud_shield_state(shield, max_shield)
+	shield_bar.visible = bool(st["visible"])
+	shield_bar.max_value = int(st["max_value"])
+	shield_bar.value = int(st["value"])
+	shield_bar.tooltip_text = str(st["tooltip"])
 
 
 ## The armour's batteries (`eq` bat / mbat), shown beside the bottom-left armour slot
@@ -512,10 +460,11 @@ func _show_energy() -> void:
 	var full := float(g.get("max_battery", 0))
 	var now := float(g.get("battery", 0))
 	if _power_bar_middle():
-		energy_bar.visible = full > 0.0 and now < full * 0.999
-		energy_bar.max_value = maxf(1.0, full)
-		energy_bar.value = now
-		energy_bar.tooltip_text = "Energy: %d%%" % roundi(now * 100.0 / maxf(1.0, full))
+		var st: Dictionary = _nat().hud_energy_state(now, full)
+		energy_bar.visible = bool(st["visible"])
+		energy_bar.max_value = float(st["max_value"])
+		energy_bar.value = float(st["value"])
+		energy_bar.tooltip_text = str(st["tooltip"])
 	else:
 		energy_bar.visible = false
 		ui.weapons.set_energy(now, full)

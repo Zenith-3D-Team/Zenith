@@ -37,6 +37,7 @@ local world = require("scripts.world")
 local puppet = require("scripts.puppet")
 local tracker = require("scripts.tracker")
 local perf = require("scripts.perf")
+local obs_cache = require("scripts.obs_cache")
 local rate = require("scripts.rate")
 local registry = require("scripts.registry")
 local fluids_power = require("scripts.fluids_power")
@@ -47,7 +48,8 @@ local budget = require("scripts.budget")
 local M = {}
 
 -- Module-local counters for tests/probes (never in storage).
-M.counts = { chunk_scans = 0, spot_scans = 0, inv_gets = 0, empty_skips = 0, budget_yields = 0 }
+M.counts = { chunk_scans = 0, spot_scans = 0, inv_gets = 0, empty_skips = 0, budget_yields = 0,
+  pick_cache_hits = 0, pick_cache_misses = 0 }
 
 local SEND_INTERVAL = 60
 local SCAN_STEP = 40         -- the small scans (repair packs, trains, platforms), one each this often
@@ -81,6 +83,8 @@ local present_types    -- filters out types this game hasn't got (find_entities_
 local repair_items
 -- (gc_lean) Cached LuaInventory handles (inv_id -> unit -> {e, inv}) and module-local pcall/sort helpers.
 local inv_cache = {}
+local inv_cache_n = 0
+local INV_CACHE_CAP = 4096
 
 local function find_nets(surface, pos, f) return surface.find_logistic_networks_by_construction_area(pos, f) end
 local function proto_get_supply_area(proto) return proto.get_supply_area_distance() end
@@ -103,14 +107,39 @@ local function inv_contents(inv) return inv.get_contents() end
 local function define_inv(name) return defines.inventory[name] end
 local function item_stack_size(name) return prototypes.item[name].stack_size end
 
-local function cached_inv(e, inv_id)
+local function prune_inv_cache()
+  if perf.on("obs_share") then
+    obs_cache.prune_invs()
+  end
+  local n = 0
+  for _, bucket in pairs(inv_cache) do
+    for unit, c in pairs(bucket) do
+      if not (c.e and c.e.valid and c.inv and c.inv.valid) then
+        bucket[unit] = nil
+      else
+        n = n + 1
+      end
+    end
+  end
+  inv_cache_n = n
+end
+
+local function cached_inv(e, inv_id, unit)
   if not perf.on("gc_lean") then
     inv_cache = {}
+    inv_cache_n = 0
     M.counts.inv_gets = M.counts.inv_gets + 1
     local ok, inv = pcall(get_entity_inv, e, inv_id)
     return ok and inv or nil
   end
-  local unit = e.unit_number
+  if perf.on("obs_share") then
+    local inv, missed = obs_cache.inv(e, inv_id, unit)
+    if missed then
+      M.counts.inv_gets = M.counts.inv_gets + 1
+    end
+    return inv
+  end
+  unit = unit or e.unit_number
   if unit then
     local bucket = inv_cache[inv_id]
     if not bucket then
@@ -124,8 +153,23 @@ local function cached_inv(e, inv_id)
     M.counts.inv_gets = M.counts.inv_gets + 1
     local ok, inv = pcall(get_entity_inv, e, inv_id)
     if ok and inv and inv.valid then
+      if c == nil then
+        if inv_cache_n >= INV_CACHE_CAP then
+          prune_inv_cache()
+          if inv_cache_n >= INV_CACHE_CAP then
+            inv_cache = {}
+            inv_cache_n = 0
+            bucket = {}
+            inv_cache[inv_id] = bucket
+          end
+        end
+        inv_cache_n = inv_cache_n + 1
+      end
       bucket[unit] = { e = e, inv = inv }
       return inv
+    end
+    if c ~= nil then
+      inv_cache_n = inv_cache_n - 1
     end
     bucket[unit] = nil
     return ok and inv or nil
@@ -133,16 +177,6 @@ local function cached_inv(e, inv_id)
   M.counts.inv_gets = M.counts.inv_gets + 1
   local ok, inv = pcall(get_entity_inv, e, inv_id)
   return ok and inv or nil
-end
-
-local function prune_inv_cache()
-  for _, bucket in pairs(inv_cache) do
-    for unit, c in pairs(bucket) do
-      if not (c.e and c.e.valid and c.inv and c.inv.valid) then
-        bucket[unit] = nil
-      end
-    end
-  end
 end
 
 local function force()
@@ -158,10 +192,12 @@ local function state()
 end
 
 -- [x, y, surface index, name (a ghost's: what it will build), unit, subject?]
-local function entry(e, extra)
-  local p = e.position
-  local name = e.type == "entity-ghost" and e.ghost_name or e.name
-  local rec = { world.fixed(p.x), world.fixed(p.y), e.surface.index, name, e.unit_number or 0 }
+local function entry(e, extra, unit)
+  local etype = e.type
+  local u = unit or e.unit_number
+  local px, py = obs_cache.pos_xy(e, u)
+  local name = etype == "entity-ghost" and e.ghost_name or e.name
+  local rec = { world.fixed(px), world.fixed(py), e.surface.index, name, u or 0 }
   if extra then
     rec[6] = extra
   end
@@ -174,7 +210,7 @@ local function still_there(list)
   local out = {}
   for _, rec in ipairs(list) do
     local e = subjects[rec]
-    if e == nil or e.valid then
+    if e == nil or obs_cache.valid(e) then
       out[#out + 1] = rec
     end
   end
@@ -353,37 +389,38 @@ local function check_ghost(g, found)
 end
 
 -- What one entity of the pass adds; returns its cost in the per-tick budget.
-local function check_entity(e, found)
-  if e.type == "ammo-turret" then
-    local inv = cached_inv(e, defines.inventory.turret_ammo)
+local function check_entity(e, found, unit)
+  local etype = e.type
+  if etype == "ammo-turret" then
+    local inv = cached_inv(e, defines.inventory.turret_ammo, unit)
     if inv then
       local ok, empty = pcall(inv_is_empty, inv)
       if ok and empty then
         M.counts.empty_skips = M.counts.empty_skips + 1
-        table.insert(found.no_ammo, entry(e))
+        table.insert(found.no_ammo, entry(e, nil, unit))
       elseif not ok and inv.is_empty() then
-        table.insert(found.no_ammo, entry(e))
+        table.insert(found.no_ammo, entry(e, nil, unit))
       end
     end
     return 1
-  elseif e.type == "entity-ghost" then
+  elseif etype == "entity-ghost" then
     check_ghost(e, found)
     return 4
   end
-  local name = status_name(e.status)
+  local name = status_name(obs_cache.status(e, unit))
   local kind = name and STATUS_KINDS[name]
   if kind == "no_power" then
-    kind = not e.electric_network_id and "unplugged" or nil
+    kind = not obs_cache.electric_network_id(e, unit) and "unplugged" or nil
   elseif kind == "no_network" and not perf.on("net_icons") then
     kind = nil
   end
-  if e.type == "rocket-silo" and (name == "waiting_for_space_in_destination" or name == "not_connected_to_hub_or_pad") then
+  if etype == "rocket-silo" and (name == "waiting_for_space_in_destination" or name == "not_connected_to_hub_or_pad") then
     kind = "launch"
-  elseif e.type == "asteroid-collector" and (name == "full_output" or name == "waiting_for_space_in_destination") then
+  elseif etype == "asteroid-collector" and (name == "full_output" or name == "waiting_for_space_in_destination") then
     kind = "collector"
   end
   if kind then
-    table.insert(found[kind], entry(e, name))
+    table.insert(found[kind], entry(e, name, unit))
   end
   return 1
 end
@@ -523,7 +560,7 @@ fluids_power.listeners[#fluids_power.listeners + 1] = function(si, f, r, unplugg
     local set = {}
     local list = kind == "unplugged" and unplugged or (near_on(kind) and warn and warn[kind]) or {}
     for _, e in ipairs(list) do
-      if e.valid and e.unit_number and e.force and e.force.name == fname then
+      if obs_cache.valid(e) and e.unit_number and e.force and e.force.name == fname then
         set[e.unit_number] = e
       end
     end
@@ -591,9 +628,9 @@ function M.items_moved()
 end
 
 -- Which near kind an entity is now (nil: none). A turret by its ammo inventory, as the pass reads it.
-local function near_kind(e)
+local function near_kind(e, unit)
   if e.type == "ammo-turret" then
-    local inv = cached_inv(e, defines.inventory.turret_ammo)
+    local inv = cached_inv(e, defines.inventory.turret_ammo, unit)
     if not inv then
       return nil
     end
@@ -607,13 +644,13 @@ local function near_kind(e)
     end
     return inv.is_empty() and "no_ammo" or nil
   end
-  local status = e.status
+  local status = obs_cache.status(e, unit)
   local name = status_name(status)
   if name == "no_fuel" then
     return "no_fuel"
   elseif name == "no_minable_resources" then
     return "depleted"
-  elseif fluids_power.power_state(e, status) == 2 then
+  elseif fluids_power.power_state(e, status, unit) == 2 then
     return "unplugged"
   end
   return nil
@@ -662,10 +699,10 @@ local function look_at_spots()
         local found = surface.find_entities_filtered({ area = { { spot.x - d, spot.y - d }, { spot.x + d, spot.y + d } },
           type = types, force = f })
         for _, e in pairs(found) do
-          local p = e.position
           local unit = e.unit_number
-          if unit and inside_near(near, near.si, world.fixed(p.x), world.fixed(p.y)) then
-            local now = near_kind(e)
+          local px, py = obs_cache.pos_xy(e, unit)
+          if unit and inside_near(near, near.si, world.fixed(px), world.fixed(py)) then
+            local now = near_kind(e, unit)
             for kind, field in pairs(NEAR) do
               if near_on(kind) then
                 local want = now == kind and e or nil
@@ -687,7 +724,7 @@ local function look_at_spots()
   end
   for _, field in pairs(NEAR) do
     for unit, e in pairs(near[field]) do
-      if not e.valid then -- mined or destroyed: its icon goes now
+      if not obs_cache.valid(e) then -- mined or destroyed: its icon goes now
         near[field][unit] = nil
         changed = true
       end
@@ -828,7 +865,8 @@ end
 
 -- One entity of the pass (not seen yet this pass): what it costs.
 local function pass_entity(e, f)
-  local key = e.unit_number or key_of(e)
+  local u = e.unit_number
+  local key = u or key_of(e)
   if pass.seen[key] then
     return 0
   end
@@ -845,11 +883,11 @@ local function pass_entity(e, f)
   elseif e.type == "entity-ghost" then
     pass.ghosts = pass.ghosts + 1
     if pass.ghosts <= GHOSTS_MAX then
-      return check_entity(e, pass.found)
+      return check_entity(e, pass.found, u)
     end
     return 0
   end
-  return check_entity(e, pass.found)
+  return check_entity(e, pass.found, u)
 end
 
 local function step_pass(now)
@@ -887,7 +925,7 @@ local function step_pass(now)
         while f_at <= #left.found and cost < entity_cap do
           local e = left.found[f_at]
           f_at = f_at + 1
-          if e.valid then
+          if obs_cache.valid(e) then
             cost = cost + pass_entity(e, f)
           end
         end
@@ -988,49 +1026,54 @@ local function scan_repair()
   scans.no_repair = out
 end
 
-local function out_of_fuel(train)
-  local any = false
+local function loco_out_of_fuel(loco)
+  if not (loco and loco.valid) then
+    return false
+  end
+  local burner = loco.burner
+  if not burner then
+    return false
+  end
+  if burner.remaining_burning_fuel > 0 then
+    return false
+  end
+  local inv = burner.inventory
+  if inv then
+    local ok, empty = pcall(inv_is_empty, inv)
+    if (ok and not empty) or (not ok and not inv.is_empty()) then
+      return false
+    end
+  end
+  return true
+end
+
+local function check_train(train, fuel, path, dest_full)
   for _, list in pairs({ train.locomotives.front_movers or {}, train.locomotives.back_movers or {} }) do
     for _, loco in pairs(list) do
-      any = true
-      local burner = loco.burner
-      if not burner then
-        return false
-      end
-      local inv = burner.inventory
-      if burner.remaining_burning_fuel > 0 then
-        return false
-      end
-      if inv then
-        local ok, empty = pcall(inv_is_empty, inv)
-        if (ok and not empty) or (not ok and not inv.is_empty()) then
-          return false
-        end
+      if loco_out_of_fuel(loco) then
+        fuel[#fuel + 1] = entry(loco, train.id)
       end
     end
   end
-  return any
-end
-
-local function check_train(train, fuel, path)
   local front = train.front_stock
   if front and front.valid then
-    if not train.manual_mode and out_of_fuel(train) then
-      fuel[#fuel + 1] = entry(front, train.id)
-    elseif train.state == defines.train_state.no_path then
+    if train.state == defines.train_state.no_path then
       path[#path + 1] = entry(front, train.id)
+    elseif train.state == defines.train_state.destination_full then
+      dest_full[#dest_full + 1] = entry(front, train.id)
     end
   end
 end
 
 local function scan_trains_all()
-  local fuel, path = {}, {}
+  local fuel, path, dest_full = {}, {}, {}
   local trains = game.train_manager.get_trains({ force = force() })
   for _, train in pairs(trains) do
-    check_train(train, fuel, path)
+    check_train(train, fuel, path, dest_full)
   end
   scans.train_fuel = fuel
   scans.train_path = path
+  scans.train_dest_full = dest_full
 end
 
 -- map_trains_slice (perf.lua): the trains' scan takes the list at its turn and reads TRAINS_PER_TICK of them a
@@ -1046,7 +1089,7 @@ local function scan_trains()
     return scan_trains_all()
   end
   if not train_scan then
-    train_scan = { list = game.train_manager.get_trains({ force = force() }), i = 1, fuel = {}, path = {} }
+    train_scan = { list = game.train_manager.get_trains({ force = force() }), i = 1, fuel = {}, path = {}, dest_full = {} }
   end
 end
 
@@ -1071,7 +1114,7 @@ local function step_train_scan(t)
   while i <= last do
     local train = list[i]
     if train.valid then
-      check_train(train, job.fuel, job.path)
+      check_train(train, job.fuel, job.path, job.dest_full)
     end
     i = i + 1
   end
@@ -1079,6 +1122,7 @@ local function step_train_scan(t)
   if i > #list then
     scans.train_fuel = job.fuel
     scans.train_path = job.path
+    scans.train_dest_full = job.dest_full
     train_scan = nil
   end
 end
@@ -1261,7 +1305,7 @@ local SCANS_NOW = { scan_repair, scan_trains_all, scan_platforms, scan_logistics
 
 -- The order of Factorio's alert bar, then the machine warnings.
 local ORDER = { "destroyed", "attack", "fire", "no_ammo", "no_material", "no_robots", "no_repair", "no_storage",
-  "train_fuel", "train_path", "platform_path", "platform_storage", "collector", "no_roboport_storage", "launch",
+  "train_fuel", "train_path", "train_dest_full", "platform_path", "platform_storage", "collector", "no_roboport_storage", "launch",
   "pipeline", "unplugged", "no_fuel", "output_full", "depleted", "no_network" }
 
 local function from_events(al, kind)
@@ -1289,12 +1333,12 @@ local function near_list(kind)
       out[#out + 1] = rec
     end
   end
-  for _, e in pairs(near[NEAR[kind]] or {}) do
-    if e.valid then
+  for unit, e in pairs(near[NEAR[kind]] or {}) do
+    if obs_cache.valid(e) then
       if kind == "unplugged" then
-        out[#out + 1] = entry(e, status_name(e.status))
+        out[#out + 1] = entry(e, status_name(obs_cache.status(e, unit)), unit)
       else
-        out[#out + 1] = entry(e, NEAR_EXTRA[kind])
+        out[#out + 1] = entry(e, NEAR_EXTRA[kind], unit)
       end
     end
   end
@@ -1448,7 +1492,10 @@ end
 -- A client's picks of the scans' long lists (client state -> kind -> {list, si, fx, fy, near box, count, shown}),
 -- kept while the list (a new one each scan), the focus, the surface and the near square are the same and every
 -- shown entity is still there. Weak keys: a client's state that went takes its picks along. Only what is sent.
+-- With obs_share on, picks tolerate < 16-tile focus movement (`PICK_MOVE_THRESH`) and share across clients on the same tick.
+local PICK_MOVE_THRESH = 16 * 256
 local picks = setmetatable({}, { __mode = "k" })
+local shared_picks = {}
 
 local function same_near(a, b)
   if a == nil or b == nil then
@@ -1467,8 +1514,23 @@ local function shown_there(shown)
   return true
 end
 
+local function pick_matches(c, list, si, fx, fy, near, share_on)
+  if not (c and c.list == list and c.si == si and same_near(c.near, near)) then
+    return false
+  end
+  if share_on then
+    if math.abs(fx - c.fx) >= PICK_MOVE_THRESH or math.abs(fy - c.fy) >= PICK_MOVE_THRESH then
+      return false
+    end
+  elseif c.fx ~= fx or c.fy ~= fy then
+    return false
+  end
+  return shown_there(c.shown)
+end
+
 -- A scan list's {count, shown}, from the cache when it still holds (near: the square to leave out, or nil).
 local function pick_cached(kind, list, si, fx, fy, near)
+  local share_on = perf.on("obs_share")
   local s = storage.f3d
   local mine = picks[s]
   if not mine then
@@ -1476,15 +1538,28 @@ local function pick_cached(kind, list, si, fx, fy, near)
     picks[s] = mine
   end
   local c = mine[kind]
-  if c and c.list == list and c.si == si and c.fx == fx and c.fy == fy and same_near(c.near, near)
-      and shown_there(c.shown) then
+  if pick_matches(c, list, si, fx, fy, near, share_on) then
+    M.counts.pick_cache_hits = M.counts.pick_cache_hits + 1
     return c.count, c.shown
   end
+  if share_on then
+    local sc = shared_picks[kind]
+    if sc and sc.tick == game.tick and pick_matches(sc, list, si, fx, fy, near, true) then
+      mine[kind] = sc
+      M.counts.pick_cache_hits = M.counts.pick_cache_hits + 1
+      return sc.count, sc.shown
+    end
+  end
+  M.counts.pick_cache_misses = M.counts.pick_cache_misses + 1
   local tp = profile.start()
   local count, shown = pick_lazy(list, si, fx, fy, near)
   profile.stop("alerts.pick", tp)
   local box = near and { si = near.si, x0 = near.x0, y0 = near.y0, x1 = near.x1, y1 = near.y1 } or nil
-  mine[kind] = { list = list, si = si, fx = fx, fy = fy, near = box, count = count, shown = shown }
+  local entry_c = { list = list, si = si, fx = fx, fy = fy, near = box, count = count, shown = shown, tick = game.tick }
+  mine[kind] = entry_c
+  if share_on then
+    shared_picks[kind] = entry_c
+  end
   return count, shown
 end
 
@@ -1514,12 +1589,12 @@ local function message_topk()
       end
       -- The last read's machines inside the square (a few): with the cached ones, picked again.
       local inside = {}
-      for _, e in pairs(near and near[NEAR[kind]] or {}) do
-        if e.valid then
+      for unit, e in pairs(near and near[NEAR[kind]] or {}) do
+        if obs_cache.valid(e) then
           if kind == "unplugged" then
-            inside[#inside + 1] = entry(e, status_name(e.status))
+            inside[#inside + 1] = entry(e, status_name(obs_cache.status(e, unit)), unit)
           else
-            inside[#inside + 1] = entry(e, NEAR_EXTRA[kind])
+            inside[#inside + 1] = entry(e, NEAR_EXTRA[kind], unit)
           end
         end
       end
@@ -1622,6 +1697,10 @@ end
 function M.reset()
   scans = {}
   inv_cache = {}
+  inv_cache_n = 0
+  picks = setmetatable({}, { __mode = "k" })
+  shared_picks = {}
+  obs_cache.reset()
   train_scan = nil
   train_scan_at = -1
   pass = nil

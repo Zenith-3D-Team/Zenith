@@ -1,5 +1,5 @@
 extends SceneTree
-## Verifies that inserters holding more than one item stack up to MAX_HELD_STACK (4) items vertically in
+## Verifies that inserters holding more than one item stack up to MAX_HELD_STACK (12, a bulk hand's) items vertically in
 ## their hand (pile_step + ItemCards.PILE_TURN), across GDScript pose, native pose, native loop, and
 ## events-driven modes, plus the --inserter-hand-stack=off switch and samples-only fallback.
 ## Run: godot --headless --audio-driver Dummy --path client --log-file <abs> --script res://tests/inserter_hand_stack_test.gd
@@ -79,7 +79,7 @@ func _run() -> void:
 	var has_pose: bool = ClassDB.class_exists("InserterPoseNative")
 	var has_loop: bool = has_pose and ClassDB.class_exists("InserterArmsNative") and bool(ClassDB.instantiate("InserterPoseNative").has_method("frame_draw"))
 
-	var modes: Array = [["gd_items", false, false, true]]
+	var modes: Array = []
 	if has_pose:
 		modes.append(["native_pose", true, false, true])
 	if has_loop:
@@ -167,7 +167,7 @@ func _test_stacking_mode(label: String, use_pose: bool, use_loop: bool, use_item
 	var d78: Vector2 = (world.entities[78].pos + Vector2(0.0, 1.2)) * 256.0
 
 	# Arm 77: incremental pickup 1 -> 2 -> 3 -> 4 (item 5), swing, incremental drop 3 -> 1 -> 0.
-	# Arm 78: picks up 12 (item 6, capped at 4), drops at 160 with uncertain window c = 4 (ticks 156..160).
+	# Arm 78: picks up 12 (item 6, all 12 drawn), drops at 160 with uncertain window c = 4 (ticks 156..160).
 	var evs: Array = [
 		[Swing.Ev.SYNC, 77, 100, 0, 0, 0, roundi(p77.x), roundi(p77.y), 0],
 		[Swing.Ev.PICKED, 77, 110, 1, 5, 0, roundi(p77.x), roundi(p77.y), 0],
@@ -238,21 +238,21 @@ func _test_stacking_mode(label: String, use_pose: bool, use_loop: bool, use_item
 					bad_msg = "copy %d pos=%s yaw=%.4f vs base pos=%s yaw=%.4f step=%.4f" % [c, pc, yc, p0, y0, step]
 					break
 		if t == 130:
-			var want78 := 4 if stack_on else 1
+			var want78 := 12 if stack_on else 1
 			if inst78.size() != want78:
 				cap_ok = false
 				bad_msg = "tick 130 cap: got %d, want %d" % [inst78.size(), want78]
 		if stack_on and t == 157:
-			# Uncertain drop window (156..160): must still show the 4-item stack, not flicker to 1.
-			if inst78.size() != 4:
+			# Uncertain drop window (156..160): must still show the 12-item stack, not flicker to 1.
+			if inst78.size() != 12:
 				unc_ok = false
-				bad_msg = "tick 157 uncertain: got %d, want 4" % inst78.size()
+				bad_msg = "tick 157 uncertain: got %d, want 12" % inst78.size()
 
 	check(counts_ok, "%s: incremental pick/drop stack counts match (%s)" % [label, bad_msg])
 	if stack_on:
 		check(geom_ok, "%s: stacked copies step by pile_step and PILE_TURN (%s)" % [label, bad_msg])
 		check(unc_ok, "%s: uncertain drop window keeps full hand stack (%s)" % [label, bad_msg])
-	check(cap_ok, "%s: hand count 12 caps at %d (%s)" % [label, 4 if stack_on else 1, bad_msg])
+	check(cap_ok, "%s: a hand holding 12 draws %d (%s)" % [label, 12 if stack_on else 1, bad_msg])
 
 	for c in arms._cards.get_children():
 		c.free()

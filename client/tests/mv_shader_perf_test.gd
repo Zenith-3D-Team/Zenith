@@ -182,13 +182,13 @@ func _test_shaders_compile_and_no_inverse() -> void:
 		"factorio_material.gdshaderinc uses ground_up_in() with zero inverse() calls")
 
 
-func _run_belt_mv_partial_case(use_nat: bool, partial_on: bool, tag: String) -> void:
+func _run_belt_mv_partial_case(partial_on: bool, tag: String) -> void:
 	var orig_partial := BeltMv.partial_sync
 	var orig_band := BeltMv.max_band
 	BeltMv.partial_sync = partial_on
 	BeltMv.max_band = 1
 
-	var mv := BeltMv.new(use_nat)
+	var mv := BeltMv.new()
 	var cards := SpyItemCards.new()
 	var lat_cards := SpyItemCards.new()
 	cards.mv_mode = true
@@ -326,15 +326,13 @@ func _test_belt_mv_partial_sync() -> void:
 	check(not Switches.on("--belt-mv-partial"), "Switches.on('--belt-mv-partial') respects =off")
 	Switches.reset_cache()
 
-	_run_belt_mv_partial_case(true, true, "native-on")
-	_run_belt_mv_partial_case(false, true, "gd-on")
-	_run_belt_mv_partial_case(true, false, "native-off")
-	_run_belt_mv_partial_case(false, false, "gd-off")
+	_run_belt_mv_partial_case(true, "native-on")
+	_run_belt_mv_partial_case(false, "native-off")
 	# --belt-mv-change-flag=off: the native path hashes buffers again; the same checks hold.
 	var orig_flag := BeltMv.change_flag
 	BeltMv.change_flag = false
-	_run_belt_mv_partial_case(true, true, "native-on-hashing")
-	_run_belt_mv_partial_case(true, false, "native-off-hashing")
+	_run_belt_mv_partial_case(true, "native-on-hashing")
+	_run_belt_mv_partial_case(false, "native-off-hashing")
 	BeltMv.change_flag = orig_flag
 
 

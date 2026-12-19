@@ -17,6 +17,7 @@ extends Node3D
 ## blocked. --rail-avoid=off: Ctrl does nothing to the path and a Ctrl+click is the fast transfer.
 
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const RailObstacles := preload("res://scripts/player/rail_obstacles.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
@@ -63,6 +64,7 @@ const MODE_AVOID := 1
 
 static var _data := {}
 static var avoid_on := Switches.on("--rail-avoid")
+static var _native_planner: Object = null
 
 ## player_input (world, hud, avatar); untyped to keep the scripts apart.
 var pi: Node
@@ -219,110 +221,32 @@ static func anchor_dir(a: Dictionary, goal: Vector2) -> int:
 	return dir if Vector2(sin(ang), -cos(ang)).dot(to) >= 0.0 else posmod(dir + 8, 16)
 
 
+static func _native() -> Object:
+	if _native_planner == null and NativeLibrary.ensure() and ClassDB.class_exists(&"RailPlannerNative"):
+		var nat: Object = ClassDB.instantiate(&"RailPlannerNative")
+		var d := data()
+		if not d.is_empty():
+			nat.call("set_extensions", d)
+		_native_planner = nat
+	return _native_planner
+
+
 ## The cheapest path of pieces from an end (position, direction it points along, layer) to within
-## a tile of the goal, by A* over Factorio's extensions; [] if none within the search budget.
+## a tile of the goal, by A* over Factorio's extensions (RailPlannerNative); [] if none within the search budget.
 ## With `avoid` (rail_obstacles.gd) a ground path takes no piece over a blocked tile (elevated rails
 ## pass over the ground's entities, cliffs and water).
 static func find_path(start: Vector2i, dir: int, layer: int, goal: Vector2, avoid = null) -> Array:
-	var ext: Dictionary = data().get("ext", {})
-	if ext.is_empty():
-		return []
-	var prefix := "elevated-" if layer == 1 else ""
-	if Vector2(start).distance_to(goal) > MAX_REACH:
+	var nat := _native()
+	if nat == null or not bool(nat.call("has_extensions")):
 		return []
 	if layer == 1:
 		avoid = null
-	var budget := MAX_EXPANSIONS
-	var weight := 1.0
-	if avoid != null:
-		# The cursor on an obstacle: no piece can end there clear of it.
-		if avoid.blocked(Vector2i(floori(goal.x), floori(goal.y))):
-			return []
-		budget = AVOID_EXPANSIONS
-		weight = AVOID_WEIGHT
-	var heap: Array = []  # binary heap of [f, g, pos, dir] by f
-	_push(heap, [Vector2(start).distance_to(goal) * weight, 0.0, start, dir])
-	var came := {}  # state key -> [prev key, piece]
-	var best_g := {_key(start, dir): 0.0}
-	var expansions := 0
-	while not heap.is_empty() and expansions < budget:
-		var cur: Array = _pop(heap)
-		var pos: Vector2i = cur[2]
-		var d: int = cur[3]
-		var g: float = cur[1]
-		var k := _key(pos, d)
-		if g > float(best_g.get(k, INF)) + 0.001:
-			continue
-		if Vector2(pos).distance_to(goal) <= 1.2 and pos != start:
-			return _unwind(came, k)
-		expansions += 1
-		var options: Array = ext.get(str(d), [])
-		for i in options.size():
-			var e: Array = options[i]
-			if avoid != null and avoid.piece_blocked(pos, d, i, e):
-				continue
-			var name := str(e[0])
-			var npos := pos + Vector2i(int(e[5]), int(e[6]))
-			var nd := int(e[4])
-			var step := Vector2(npos - pos).length()
-			if name.begins_with("curved"):
-				step += 0.6  # Factorio's planner keeps straight where it can
-			var ng := g + step
-			var nk := _key(npos, nd)
-			if ng < float(best_g.get(nk, INF)):
-				best_g[nk] = ng
-				came[nk] = [k, {"name": prefix + name, "pos": pos + Vector2i(int(e[2]), int(e[3])), "dir": int(e[1]),
-					"end": [npos, nd], "ext": [pos, d, i]}]
-				_push(heap, [ng + Vector2(npos).distance_to(goal) * weight, ng, npos, nd])
-	return []
-
-
-static func _push(heap: Array, item: Array) -> void:
-	heap.append(item)
-	var i := heap.size() - 1
-	while i > 0:
-		var parent := (i - 1) / 2
-		if heap[parent][0] <= item[0]:
-			break
-		heap[i] = heap[parent]
-		i = parent
-	heap[i] = item
-
-
-static func _pop(heap: Array) -> Array:
-	var top: Array = heap[0]
-	var last: Array = heap.pop_back()
-	if heap.is_empty():
-		return top
-	var i := 0
-	var n := heap.size()
-	while true:
-		var c := i * 2 + 1
-		if c >= n:
-			break
-		if c + 1 < n and heap[c + 1][0] < heap[c][0]:
-			c += 1
-		if heap[c][0] >= last[0]:
-			break
-		heap[i] = heap[c]
-		i = c
-	heap[i] = last
-	return top
-
-
-static func _key(p: Vector2i, d: int) -> String:
-	return "%d,%d,%d" % [p.x, p.y, d]
-
-
-static func _unwind(came: Dictionary, k: String) -> Array:
-	var out: Array = []
-	while came.has(k):
-		var step: Array = came[k]
-		out.push_front(step[1])
-		k = step[0]
-		if out.size() > MAX_PIECES:
-			return []
-	return out
+	var use_obstacles := avoid != null
+	var budget := AVOID_EXPANSIONS if use_obstacles else MAX_EXPANSIONS
+	var weight := AVOID_WEIGHT if use_obstacles else 1.0
+	if use_obstacles and avoid is Object and (avoid as Object).has_method("sync_native"):
+		avoid.sync_native(nat)
+	return nat.call("find_path", start, dir, layer, goal, budget, weight, avoid, use_obstacles)
 
 
 ## Supports for an elevated path: one at a rail end every SUPPORT_STEP tiles, the first after

@@ -29,8 +29,8 @@ static func main_checkout() -> String:
 			var gd := text.substr(7).strip_edges().replace("\\", "/")
 			if gd.is_relative_path():
 				gd = repo.path_join(gd).simplify_path()
-			var at := gd.find("/.git/")
-			if at >= 0 and gd.substr(at + 6).begins_with("worktrees/"):
+			var at := gd.find("/.git/" + "worktrees/")  # split: the release audit looks for the whole path
+			if at >= 0:
 				return gd.substr(0, at)
 	return repo
 

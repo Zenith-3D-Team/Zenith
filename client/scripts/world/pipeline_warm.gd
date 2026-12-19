@@ -23,35 +23,56 @@ const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
-const HOLD_MSEC := 300
+const HOLD_MSEC := 1000
+## Bounded ceiling so headless or stalled renderers never hold chunks/loading screens indefinitely.
+const MAX_HOLD_MSEC := 3000
+## Quiet window after any pipeline compilation monitor bump before releasing cold entries.
+const PIPE_SETTLE_MSEC := 180
 const WARM_FRAMES := 3
 ## Where the warming instances stand: far under the world, so no camera or shadow split meets them.
 const FAR := Vector3(0.0, -20000.0, 0.0)
 const SAVE_DIR := "user://seen-models"
 const SAVE_EVERY_MSEC := 60000
-## Levels and stand-ins looked at for new pipelines at most this often (level_generation moves
-## dozens of times a second while joining).
-const EXTRAS_MSEC := 250
 
 static var enabled := true
 static var hold_msec := HOLD_MSEC
 static var _args_read := false
+## --pipeline-warm-async-flush=off: write user://seen-models/<save>.json synchronously on the main thread.
+static var async_flush := Switches.on("--pipeline-warm-async-flush")
+static var _flush_job := -1
+static var _flush_holder: Array = []
 
 static var _root: Node3D
 static var _known := {}  # key -> true: its pipelines compiled (been in the scene long enough)
-static var _pending := {}  # key -> [MultiMeshInstance3D, process frame, msec] while they compile
+static var _pending := {}  # key -> [MultiMeshInstance3D, process frame, msec, rt_seq] while they compile
+static var _blocking_pending := {}  # key -> true for near-spawn blocking warmups (model_ready / mesh_ready)
 static var _users := {}  # MultiMeshInstance3D -> how many keys still wait on it
-static var _ready := {}  # Mesh -> true: every surface (and moving part) of the mesh is warm
+static var _ready := {}  # Mesh -> true: every surface (and moving part + ready extras) of the mesh is warm
 static var _models := {}  # of those, the models chunks draw (their levels and stand-ins warmed too)
 static var _extras := {}  # model Mesh -> [levels warmed, stand-in warmed]
+static var _extras_wait := {}  # model Mesh -> true while waiting on ModelLods levels or proxy warmup
+static var _whole_done := {}  # Mesh -> true: its fade variants (opaque_fade.gd) asked to be warmed
+static var _whole_mats := {}  # a whole Shader -> the material the warming instance wears
 static var _extras_gen := -1
-static var _extras_msec := 0
+static var _extras_proxy_gen := -1
+static var _extras_dirty := false
+## Async render-thread fence so entries aren't released while RT / driver PSO compilation is still running.
+static var _rt_mu := Mutex.new()
+static var _rt_seq_sent := 0
+static var _rt_seq_done := 0
+static var _rt_in_flight := false
+static var _last_pipe_total := -1
+static var _last_pipe_change_msec := 0
 ## Goes up whenever pipelines became ready (world.gd draws the chunks that left models out again).
 static var generation := 0
-## For probes and the UI test: warming instances made, and models left out for it.
+## For probes and tests: warming instances made, models left out, extras queued, ceiling releases.
 static var instances_made := 0
 static var models_held := 0
+static var extras_waited := 0
+static var ceiling_releases := 0
 
 ## This save's models: the save id, model name -> true, whether the list changed since written.
 static var _save_id := ""
@@ -96,12 +117,26 @@ static func attach(parent: Node3D) -> void:
 	for key in _pending:
 		_known[key] = true
 	_pending.clear()
+	_blocking_pending.clear()
 	_users.clear()
+	_extras_gen = -1
+	_extras_proxy_gen = -1
+	_extras_dirty = not _extras_wait.is_empty()
+	_last_pipe_total = _pipeline_monitor_total()
+	_last_pipe_change_msec = 0
 
 
-## Whether a chunk may draw this entity's model now: its own surfaces and its moving parts' have
-## pipelines already (or long enough to have compiled them). Starts warming them if not. Notes the
-## model as seen on this save either way.
+static func _track_model(mesh: Mesh) -> void:
+	if mesh == null:
+		return
+	if not _models.has(mesh):
+		_models[mesh] = true
+		_extras_wait[mesh] = true
+		_extras_dirty = true
+
+
+## Whether a chunk may draw this entity's model now: its own surfaces, moving parts, and any
+## ready ModelLods levels/shadow stand-ins have finished compiling. Starts warming them if not.
 static func model_ready(mesh: Mesh, proto_name: String, proto_type: String, extra: Dictionary, dir: int) -> bool:
 	if mesh == null or _seen_mesh.has(mesh):
 		return true
@@ -116,18 +151,29 @@ static func model_ready(mesh: Mesh, proto_name: String, proto_type: String, extr
 		return true
 	if not _ready.has(mesh):
 		var parts := ModelLibrary.parts_for_entity(proto_name, proto_type, extra, dir)
-		var warm := _mesh_ready(mesh, null)
+		var warm := _mesh_ready(mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, true)
+		_track_model(mesh)
+		if not ModelLods.full_detail and _root != null and is_instance_valid(_root):
+			ModelLods.proxy_for(mesh)
 		for part in parts:
-			if part.mesh != null and not _mesh_ready(part.mesh, null):
+			if part.mesh != null:
+				if not _mesh_ready(part.mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, true):
+					warm = false
+				_track_model(part.mesh)
+				if ModelLods.part_has_levels(part) and _root != null and is_instance_valid(_root):
+					ModelLods.proxy_for(part.mesh)
+		if not _warm_extras_for(mesh):
+			warm = false
+		for part in parts:
+			if part.mesh != null and not _warm_extras_for(part.mesh):
 				warm = false
 		if not warm:
 			models_held += 1
 			return false
 		_ready[mesh] = true
-		_models[mesh] = true
-		for part in parts:
-			if part.mesh != null:
-				_models[part.mesh] = true
+	elif not _warm_extras_for(mesh):
+		models_held += 1
+		return false
 	_seen_mesh[mesh] = true
 	return true
 
@@ -138,7 +184,7 @@ static func mesh_ready(mesh: Mesh) -> bool:
 		return true
 	if not _args_read:
 		_read_args()
-	if not enabled or _mesh_ready(mesh, null):
+	if not enabled or _mesh_ready(mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, true):
 		_ready[mesh] = true
 		return true
 	models_held += 1
@@ -147,32 +193,70 @@ static func mesh_ready(mesh: Mesh) -> bool:
 
 ## Whether a mesh's surfaces (drawn with `override`, or their own materials) are warm; starts the ones
 ## that aren't.
-static func _mesh_ready(mesh: Mesh, override: Material) -> bool:
+static func _mesh_ready(mesh: Mesh, override: Material,
+		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON,
+		blocking := false) -> bool:
 	if _root == null or not is_instance_valid(_root):
 		return true  # no world to warm in (tests): nothing waits
+	if not _whole_done.has(mesh):
+		_whole_done[mesh] = true
+		_warm_whole(mesh)
 	var missing: Array[String] = []
 	for i in mesh.get_surface_count():
-		var key := _key(mesh, i, override)
+		var key := _key(mesh, i, override, cast_shadow)
 		if not _known.has(key) and not missing.has(key):
 			missing.append(key)
 	if missing.is_empty():
 		return true
 	var mmi: MultiMeshInstance3D = null
 	for key in missing:
+		if blocking:
+			_blocking_pending[key] = true
 		if _pending.has(key):
 			continue
 		if mmi == null:
-			mmi = _instance(mesh, override)
-		_pending[key] = [mmi, Engine.get_process_frames(), Time.get_ticks_msec()]
+			mmi = _instance(mesh, override, cast_shadow)
+		_pending[key] = [mmi, Engine.get_process_frames(), Time.get_ticks_msec(), -1]
 		_users[mmi] = int(_users.get(mmi, 0)) + 1
 	return false
 
 
+## The whole shaders (with the cross-fade's discard) of a mesh's opaque-variant surfaces, warmed too (--opaque-early-z):
+## a model's materials wear them while it fades (opaque_fade.gd), so their pipelines are made before the first fade
+## rather than inside it. Nothing waits for these (the draw they serve is a 0.3 s cross-fade).
+static func _warm_whole(mesh: Mesh) -> void:
+	if not OpaqueFade.enabled():
+		return
+	var by_shader := {}  # whole Shader -> [its surfaces' keys not warm yet]
+	for i in mesh.get_surface_count():
+		var m := mesh.surface_get_material(i) as ShaderMaterial
+		if m == null or m.shader == null or not OpaqueFade.has_define(m.shader):
+			continue
+		var whole := OpaqueFade.whole(m.shader)
+		var key := "w%d:%s" % [whole.get_instance_id(), ("f%d" % (mesh as ArrayMesh).surface_get_format(i)) if mesh is ArrayMesh else ("m%d" % mesh.get_instance_id())]
+		if _known.has(key) or _pending.has(key):
+			continue
+		if not by_shader.has(whole):
+			by_shader[whole] = []
+		(by_shader[whole] as Array).append(key)
+	for whole: Shader in by_shader:
+		var mat: ShaderMaterial = _whole_mats.get(whole)
+		if mat == null:
+			mat = ShaderMaterial.new()
+			mat.shader = whole
+			_whole_mats[whole] = mat
+		var mmi := _instance(mesh, mat)
+		for key: String in by_shader[whole]:
+			_pending[key] = [mmi, Engine.get_process_frames(), Time.get_ticks_msec(), -1]
+			_users[mmi] = int(_users.get(mmi, 0)) + 1
+
+
 ## What a surface's pipelines depend on: its shader (a ShaderMaterial's; another material counts as
-## its own) and next passes, and its vertex format.
-static func _key(mesh: Mesh, i: int, override: Material) -> String:
+## its own) and next passes, its vertex format, and shadows-only casting mode.
+static func _key(mesh: Mesh, i: int, override: Material,
+		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON) -> String:
 	var m: Material = override if override != null else mesh.surface_get_material(i)
-	var key := ""
+	var key := "s:" if cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY else ""
 	var depth := 0
 	while m != null and depth < 4:
 		var who: Object = m
@@ -188,7 +272,8 @@ static func _key(mesh: Mesh, i: int, override: Material) -> String:
 	return key
 
 
-static func _instance(mesh: Mesh, override: Material) -> MultiMeshInstance3D:
+static func _instance(mesh: Mesh, override: Material,
+		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON) -> MultiMeshInstance3D:
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_custom_data = true
@@ -198,6 +283,7 @@ static func _instance(mesh: Mesh, override: Material) -> MultiMeshInstance3D:
 	mm.set_instance_custom_data(0, Color(0.0, 0.0, 0.0, 0.0))
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
+	mmi.cast_shadow = cast_shadow
 	if override != null:
 		mmi.material_override = override
 	_root.add_child(mmi)
@@ -205,18 +291,92 @@ static func _instance(mesh: Mesh, override: Material) -> MultiMeshInstance3D:
 	return mmi
 
 
-## Once a frame (world.gd): pipelines given long enough count as compiled, their instances go; the
-## models' levels and stand-ins made since are warmed. True when some became ready.
+static func _on_rt_fence(seq: int) -> void:
+	_rt_mu.lock()
+	if seq > _rt_seq_done:
+		_rt_seq_done = seq
+	_rt_in_flight = false
+	_rt_mu.unlock()
+
+
+static func _rt_done_seq() -> int:
+	_rt_mu.lock()
+	var done := _rt_seq_done
+	_rt_mu.unlock()
+	return done
+
+
+static func _request_rt_fence() -> int:
+	_rt_mu.lock()
+	if not _rt_in_flight:
+		_rt_seq_sent += 1
+		_rt_in_flight = true
+		var seq := _rt_seq_sent
+		_rt_mu.unlock()
+		RenderingServer.call_on_render_thread(_on_rt_fence.bind(seq))
+		return seq
+	var seq := _rt_seq_sent
+	_rt_mu.unlock()
+	return seq
+
+
+static func _pipeline_monitor_total() -> int:
+	return (int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_CANVAS))
+		+ int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_MESH))
+		+ int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_SURFACE))
+		+ int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_DRAW))
+		+ int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_SPECIALIZATION)))
+
+
+static func _sample_pipelines(now: int) -> void:
+	var total := _pipeline_monitor_total()
+	if _last_pipe_total >= 0 and total > _last_pipe_total:
+		_last_pipe_change_msec = now
+	_last_pipe_total = total
+
+
+static func _safety_ceiling() -> int:
+	if hold_msec < HOLD_MSEC:
+		return clampi(maxi(hold_msec * 3, hold_msec + 150), hold_msec, MAX_HOLD_MSEC)
+	return maxi(hold_msec, MAX_HOLD_MSEC)
+
+
+## Once a frame (world.gd): drains newly ready ModelLods extras immediately, then releases pending
+## pipelines only after WARM_FRAMES, hold_msec, render-thread fence and compile quiet (bounded by
+## _safety_ceiling so headless or stalled renderers never hang). True when some became ready.
 static func poll() -> bool:
+	_poll_flush()
+	if enabled and (_extras_dirty or ModelLods.level_generation != _extras_gen or ModelLods.generation != _extras_proxy_gen):
+		_extras_gen = ModelLods.level_generation
+		_extras_proxy_gen = ModelLods.generation
+		_extras_dirty = false
+		var t_px := Time.get_ticks_usec()
+		_warm_extras()
+		Probing.add("pw_extras", t_px)
 	var changed := false
 	if not _pending.is_empty():
 		var frame := Engine.get_process_frames()
 		var now := Time.get_ticks_msec()
+		_sample_pipelines(now)
+		var ceiling := _safety_ceiling()
+		var pipes_settling := _last_pipe_change_msec > 0 and now - _last_pipe_change_msec < PIPE_SETTLE_MSEC
+		var rt_done := _rt_done_seq()
 		for key: String in _pending.keys():
 			var entry: Array = _pending[key]
-			if frame - int(entry[1]) < WARM_FRAMES or now - int(entry[2]) < hold_msec:
-				continue
+			var elapsed := now - int(entry[2])
+			var hit_ceiling := elapsed >= ceiling
+			if not hit_ceiling:
+				if frame - int(entry[1]) < WARM_FRAMES or elapsed < hold_msec:
+					continue
+				if int(entry[3]) < 0:
+					entry[3] = _request_rt_fence()
+					rt_done = _rt_done_seq()
+				if rt_done < int(entry[3]) or pipes_settling:
+					continue
+			else:
+				ceiling_releases += 1
 			_pending.erase(key)
+			_blocking_pending.erase(key)
 			_known[key] = true
 			changed = true
 			var mmi: MultiMeshInstance3D = entry[0]
@@ -227,12 +387,6 @@ static func poll() -> bool:
 				_users.erase(mmi)
 				if is_instance_valid(mmi):
 					mmi.queue_free()
-	if enabled and (ModelLods.level_generation != _extras_gen) and Time.get_ticks_msec() - _extras_msec >= EXTRAS_MSEC:
-		_extras_gen = ModelLods.level_generation
-		_extras_msec = Time.get_ticks_msec()
-		var t_px := Time.get_ticks_usec()
-		_warm_extras()
-		Probing.add("pw_extras", t_px)
 	var asked := 0
 	while not _preload.is_empty() and asked < 32 and ModelLibrary.pending_count() < ModelLibrary.load_jobs + 2:
 		var pre_name: String = _preload.pop_back()
@@ -244,30 +398,61 @@ static func poll() -> bool:
 		_warm_preloaded()
 		Probing.add("pw_preloaded", t_pp)
 	if Time.get_ticks_msec() - _saved_msec > SAVE_EVERY_MSEC:
-		flush()
+		if async_flush:
+			flush_async()
+		else:
+			flush()
 	if changed:
 		generation += 1
+		if not _extras_wait.is_empty():
+			_extras_dirty = true
 	return changed
 
 
-## The ready models' levels of detail and shadow stand-ins, made on workers since: warmed (nothing
-## waits for them; their pipelines are mostly the models' own, met already).
-static func _warm_extras() -> void:
-	for mesh: Mesh in _models:
-		var done: Array = _extras.get(mesh, [0, false])
-		var levels := ModelLods.levels(mesh)
-		if levels.size() > int(done[0]):
-			for level: Array in levels:
-				_mesh_ready(level[0], null)
+## Queues ready ModelLods levels and shadow stand-in for `mesh`. Returns true once all currently
+## available extras have finished warming (no pending entry still compiling).
+static func _warm_extras_for(mesh: Mesh) -> bool:
+	if not enabled or mesh == null or _root == null or not is_instance_valid(_root):
+		return true
+	var done: Array = _extras.get(mesh, [0, false])
+	var all_warm := true
+	var levels := ModelLods.levels(mesh)
+	if levels.size() > int(done[0]) or int(done[0]) > 0:
+		for level: Array in levels:
+			var lm: Mesh = level[0] as Mesh
+			if lm != null and not _mesh_ready(lm, null):
+				all_warm = false
+		if all_warm and not levels.is_empty():
 			done[0] = levels.size()
-		if not bool(done[1]):
-			var proxy := ModelLods.proxy_for(mesh)
-			if proxy == null:
+	var proxy_submitted := bool(done[1])
+	if not proxy_submitted and not ModelLods.full_detail:
+		var proxy := ModelLods.proxy_for(mesh)
+		if proxy == null:
+			done[1] = true
+		elif ModelLods.is_ready(proxy):
+			if proxy.get_surface_count() > 0:
+				if not _mesh_ready(proxy, null, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY):
+					all_warm = false
+				else:
+					done[1] = true
+			else:
 				done[1] = true
-			elif ModelLods.is_ready(proxy) and proxy.get_surface_count() > 0:
-				_mesh_ready(proxy, null)
-				done[1] = true
-		_extras[mesh] = done
+	_extras[mesh] = done
+	if not all_warm:
+		extras_waited += 1
+	return all_warm
+
+
+## The tracked models' levels of detail and shadow stand-ins, warmed as soon as ModelLods finishes
+## them (listening to both level_generation and proxy generation).
+static func _warm_extras() -> void:
+	var targets: Array = _extras_wait.keys() if not _extras_wait.is_empty() else _models.keys()
+	for mesh: Mesh in targets:
+		var warm := _warm_extras_for(mesh)
+		var done: Array = _extras.get(mesh, [0, false])
+		var levels_done := not ModelLods.levels(mesh).is_empty() or ModelLods.full_detail
+		if warm and bool(done[1]) and levels_done:
+			_extras_wait.erase(mesh)
 
 
 ## Warms pipelines of save-preloaded models once their workers finish, before the player reaches them.
@@ -283,11 +468,17 @@ static func _warm_preloaded() -> void:
 			var mesh := ModelLibrary.mesh_for(n)
 			if mesh != null:
 				_mesh_ready(mesh, null)
-				_models[mesh] = true
+				_track_model(mesh)
+				if not ModelLods.full_detail:
+					ModelLods.proxy_for(mesh)
+				_warm_extras_for(mesh)
 				for part in ModelLibrary.parts_for(n):
 					if part.mesh != null:
 						_mesh_ready(part.mesh, null)
-						_models[part.mesh] = true
+						_track_model(part.mesh)
+						if ModelLods.part_has_levels(part):
+							ModelLods.proxy_for(part.mesh)
+						_warm_extras_for(part.mesh)
 		else:
 			_preload_warm_i += 1
 
@@ -295,6 +486,32 @@ static func _warm_preloaded() -> void:
 ## Pipelines still being given their time.
 static func pending_count() -> int:
 	return _pending.size()
+
+
+## Blocking near-spawn pipelines (requested via model_ready() / mesh_ready()) still compiling.
+static func blocking_pending_count() -> int:
+	return _blocking_pending.size()
+
+
+## Snapshot for diagnostics/probes when `pipelines > 0` hits (zero allocation when idle).
+static func debug_state() -> Dictionary:
+	_rt_mu.lock()
+	var sent := _rt_seq_sent
+	var done := _rt_seq_done
+	var in_flight := _rt_in_flight
+	_rt_mu.unlock()
+	return {
+		"pending": _pending.size(),
+		"models_held": models_held,
+		"instances_made": instances_made,
+		"extras_waiting": _extras_wait.size(),
+		"extras_waited": extras_waited,
+		"rt_sent": sent,
+		"rt_done": done,
+		"rt_in_flight": in_flight,
+		"ceiling_releases": ceiling_releases,
+		"hold_msec": hold_msec,
+	}
 
 
 # --- each save's models -------------------------------------------------------------------------
@@ -312,6 +529,7 @@ static func _path(save_id: String) -> String:
 ## The welcome: this save's models from its list, read on workers from now on (poll) while the
 ## join's loading screen is up.
 static func on_welcome(save_id: String) -> void:
+	wait_flush()
 	if not _args_read:
 		_read_args()
 	if save_id == _save_id:
@@ -338,17 +556,61 @@ static func on_welcome(save_id: String) -> void:
 	_preload.reverse()  # (taken from the back: in the list's order)
 
 
-## Writes this save's list if it changed (also every SAVE_EVERY_MSEC, and when the world goes).
-static func flush() -> void:
+static func _poll_flush() -> void:
+	if _flush_job < 0:
+		return
+	if not JobPool.task_done(_flush_job, "io"):
+		return
+	JobPool.task_finish(_flush_job, "io")
+	_flush_job = -1
+	_flush_holder.clear()
+
+
+static func wait_flush() -> void:
+	if _flush_job < 0:
+		return
+	JobPool.task_finish(_flush_job, "io")
+	_flush_job = -1
+	_flush_holder.clear()
+
+
+static func _write_seen_file(abs_dir: String, abs_path: String, names: Array) -> void:
+	DirAccess.make_dir_recursive_absolute(abs_dir)
+	names.sort()
+	var tmp := "%s.tmp.%d" % [abs_path, OS.get_process_id()]
+	var file := FileAccess.open(tmp, FileAccess.WRITE)
+	if file == null:
+		return
+	file.store_string(JSON.stringify(names))
+	file.close()
+	var err := DirAccess.rename_absolute(tmp, abs_path)
+	if err != OK:
+		DirAccess.remove_absolute(tmp)
+
+
+static func flush_async() -> void:
+	_poll_flush()
+	if _flush_job >= 0:
+		return
 	_saved_msec = Time.get_ticks_msec()
 	if not _seen_dirty or _save_id == "":
 		return
 	_seen_dirty = false
-	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(SAVE_DIR))
-	var file := FileAccess.open(_path(_save_id), FileAccess.WRITE)
-	if file == null:
-		return
 	var names: Array = _seen.keys()
-	names.sort()
-	file.store_string(JSON.stringify(names))
-	file.close()
+	var abs_dir := ProjectSettings.globalize_path(SAVE_DIR)
+	var abs_path := ProjectSettings.globalize_path(_path(_save_id))
+	var holder := [names]
+	_flush_holder = holder
+	var work := func() -> void:
+		_write_seen_file(abs_dir, abs_path, names)
+	_flush_job = JobPool.task(work, JobPool.FAR, "seen models flush", holder, "io")
+
+
+## Writes this save's list if it changed (also every SAVE_EVERY_MSEC, and when the world goes).
+static func flush() -> void:
+	wait_flush()
+	_saved_msec = Time.get_ticks_msec()
+	if not _seen_dirty or _save_id == "":
+		return
+	_seen_dirty = false
+	_write_seen_file(ProjectSettings.globalize_path(SAVE_DIR), ProjectSettings.globalize_path(_path(_save_id)), _seen.keys())

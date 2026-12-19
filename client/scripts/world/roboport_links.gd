@@ -7,14 +7,59 @@ extends RefCounted
 ## for every roboport in the game). Roboports are kept per chunk as the world's chunks change.
 
 const WorldMirror := preload("res://scripts/world/world.gd")
+const Switches := preload("res://scripts/switches.gd")
+const CursorOverlay := preload("res://scripts/player/cursor_overlay.gd")
+
+## Q2/Q3: `--roboport-coverage=own` keeps the old single-roboport coverage area instead of
+## drawing the hovered network's unioned coverage or all nearby roboports while placing.
+static var coverage_own := Switches.value("--roboport-coverage") == "own"
+## Q2/Q3: the union's border (Factorio outlines the network's logistic and construction areas as
+## well as tinting them); `--roboport-coverage-edge=off` = the tint alone, as before; `thin` /
+## `own` = the old 0.2-tile border at the fill plane (`AREA_LIFT` / `AREA_PRIORITY`).
+static var coverage_edge := Switches.value("--roboport-coverage-edge", "on") != "off"
+static var coverage_edge_thin := _is_thin_edge(Switches.value("--roboport-coverage-edge", "on"))
+## The border's width (tiles): widened for zoomed-out readability (`thin`/`own` keeps 0.2).
+const COVERAGE_EDGE_W := 0.35
+const COVERAGE_EDGE_W_THIN := 0.2
+
+
+static func _is_thin_edge(mode: String) -> bool:
+	return mode == "thin" or mode == "own"
+
+
+## Re-reads `--roboport-coverage-edge` from `Switches` (used by headless tests).
+static func refresh_switches() -> void:
+	var mode := Switches.value("--roboport-coverage-edge", "on")
+	coverage_edge = mode != "off"
+	coverage_edge_thin = _is_thin_edge(mode)
 
 var world: WorldMirror
 ## The held roboport's links are looked for this far from it (tiles).
 var reach := 160.0
 ## proto id -> logistic radius (tiles), for roboport prototypes; set by the owner from `eprops`.
 var radius_of := func(_proto_id: int) -> float: return 25.0
+## proto id -> construction radius (tiles), for roboport prototypes; set by the owner from `eprops`.
+var construction_radius_of: Callable = func(_proto_id: int) -> float: return 55.0
+## Incremented whenever `_ports` changes, so highlight caches refresh immediately.
+var version: int = 0
 
 var _ports := {}  # chunk -> [[position (tiles), proto id, unit], ...]
+var _proto_ids := {}  # unique roboport proto_id -> true
+var _flat_pos := PackedVector2Array()
+var _flat_lr := PackedFloat32Array()
+var _flat_cr := PackedFloat32Array()
+var _flat_units := PackedInt32Array()
+var _flat_version := -1
+var _flat_port_count := -1
+var _flat_radii_sig := ""
+
+var _net_cache := {}  # unit -> {"marks": Array, "line_marks": Array, "tile_buckets": Dictionary}
+var _cache_gen := 0
+var _cache_version := -1
+var _cache_port_count := -1
+var _cache_radii_sig := ""
+var _cache_edge := true
+var _cache_edge_thin := false
 
 
 func _init(w: WorldMirror) -> void:
@@ -25,10 +70,26 @@ func _init(w: WorldMirror) -> void:
 			_on_entities_changed(c)
 
 
+func clear() -> void:
+	_ports.clear()
+	_proto_ids.clear()
+	_flat_pos = PackedVector2Array()
+	_flat_lr = PackedFloat32Array()
+	_flat_cr = PackedFloat32Array()
+	_flat_units = PackedInt32Array()
+	_flat_version = -1
+	_flat_port_count = -1
+	_flat_radii_sig = ""
+	_net_cache.clear()
+	_cache_gen += 1
+	version += 1
+
+
 func _on_entities_changed(c: Vector2i) -> void:
 	var cv = world.chunks.get(c)
 	if cv == null:
-		_ports.erase(c)
+		if _ports.erase(c):
+			version += 1
 		return
 	var list: Array = []
 	for rec in cv.entities.values():
@@ -36,10 +97,13 @@ func _on_entities_changed(c: Vector2i) -> void:
 		var proto = world.protos.entity(rec.proto_id)
 		if proto != null and proto.type == "roboport":
 			list.append([rec.pos, rec.proto_id, rec.unit])
+			_proto_ids[rec.proto_id] = true
 	if list.is_empty():
-		_ports.erase(c)
+		if _ports.erase(c):
+			version += 1
 	else:
 		_ports[c] = list
+		version += 1
 
 
 ## Whether roboports at `a` and `b` with logistic radii `ra` and `rb` are linked: their squares meet.
@@ -59,6 +123,254 @@ func near(at: Vector2, distance: float) -> Array:
 				if (p[0] as Vector2).distance_to(at) <= distance:
 					out.append([p[0], float(radius_of.call(int(p[1]))), int(p[2])])
 	return out
+
+
+## Q3: every roboport in `_ports` within `distance` of `at`: [[pos, lr, cr, unit], ...].
+func all_ports_near(at: Vector2, distance := -1.0) -> Array:
+	var dist := reach if distance < 0.0 else distance
+	var out: Array = []
+	var lo := Vector2i(floori((at.x - dist) / WorldMirror.CHUNK), floori((at.y - dist) / WorldMirror.CHUNK))
+	var hi := Vector2i(floori((at.x + dist) / WorldMirror.CHUNK), floori((at.y + dist) / WorldMirror.CHUNK))
+	for cx in range(lo.x, hi.x + 1):
+		for cy in range(lo.y, hi.y + 1):
+			for p in _ports.get(Vector2i(cx, cy), []):
+				var ppos: Vector2 = p[0]
+				if ppos.distance_to(at) <= dist:
+					var pid := int(p[1])
+					out.append([ppos, float(radius_of.call(pid)), float(construction_radius_of.call(pid)), int(p[2])])
+	return out
+
+
+func _total_port_count() -> int:
+	var n := 0
+	for list in _ports.values():
+		n += (list as Array).size()
+	return n
+
+
+func _radii_signature() -> String:
+	if _proto_ids.is_empty():
+		return "0:%.3f:%.3f" % [float(radius_of.call(0)), float(construction_radius_of.call(0))]
+	var parts := PackedStringArray()
+	var keys := _proto_ids.keys()
+	keys.sort()
+	for pid_v in keys:
+		var pid := int(pid_v)
+		parts.append("%d:%.3f:%.3f" % [pid, float(radius_of.call(pid)), float(construction_radius_of.call(pid))])
+	return "|".join(parts)
+
+
+func _ensure_flat() -> void:
+	var count := _total_port_count()
+	var rsig := _radii_signature()
+	if _flat_version == version and _flat_port_count == count and _flat_radii_sig == rsig:
+		return
+	_flat_version = version
+	_flat_port_count = count
+	_flat_radii_sig = rsig
+	var pos := PackedVector2Array()
+	var lr := PackedFloat32Array()
+	var cr := PackedFloat32Array()
+	var units := PackedInt32Array()
+	pos.resize(count)
+	lr.resize(count)
+	cr.resize(count)
+	units.resize(count)
+	var proto_lr := {}
+	var proto_cr := {}
+	var idx := 0
+	for list in _ports.values():
+		for p in (list as Array):
+			var pid := int(p[1])
+			if not proto_lr.has(pid):
+				_proto_ids[pid] = true
+				proto_lr[pid] = float(radius_of.call(pid))
+				proto_cr[pid] = float(construction_radius_of.call(pid))
+			pos[idx] = p[0]
+			lr[idx] = float(proto_lr[pid])
+			cr[idx] = float(proto_cr[pid])
+			units[idx] = int(p[2])
+			idx += 1
+	_flat_pos = pos
+	_flat_lr = lr
+	_flat_cr = cr
+	_flat_units = units
+
+
+func _ensure_cache_fresh() -> void:
+	var count := _total_port_count()
+	var rsig := _radii_signature()
+	if _cache_version == version and _cache_port_count == count and _cache_radii_sig == rsig \
+			and _cache_edge == coverage_edge and _cache_edge_thin == coverage_edge_thin:
+		return
+	_net_cache.clear()
+	_cache_gen += 1
+	_cache_version = version
+	_cache_port_count = count
+	_cache_radii_sig = rsig
+	_cache_edge = coverage_edge
+	_cache_edge_thin = coverage_edge_thin
+
+
+static func _to_packed_vec2(from_game: Variant) -> PackedVector2Array:
+	var out := PackedVector2Array()
+	if not (from_game is Array):
+		return out
+	for v in (from_game as Array):
+		if v is Vector2:
+			out.append(v as Vector2)
+	return out
+
+
+static func _tile_buckets_for(positions: PackedVector2Array) -> Dictionary:
+	var buckets := {}
+	for p in positions:
+		var cell := Vector2i(roundi(p.x), roundi(p.y))
+		var arr: Array = buckets.get(cell, [])
+		if arr.is_empty():
+			buckets[cell] = arr
+		arr.append(p)
+	return buckets
+
+
+static func _has_port_near(buckets: Dictionary, gp: Vector2) -> bool:
+	var base := Vector2i(roundi(gp.x), roundi(gp.y))
+	for dx in range(-1, 2):
+		for dy in range(-1, 2):
+			var arr: Variant = buckets.get(base + Vector2i(dx, dy))
+			if arr is Array:
+				for p: Vector2 in (arr as Array):
+					if p.distance_squared_to(gp) < 0.25:
+						return true
+	return false
+
+
+func _coverage_marks_from_packed(pos_arr: PackedVector2Array, lr_arr: PackedFloat32Array, cr_arr: PackedFloat32Array,
+		cache_tag := "") -> Array:
+	var w := COVERAGE_EDGE_W_THIN if coverage_edge_thin else COVERAGE_EDGE_W
+	var cov: Dictionary = CursorOverlay._native().call("roboport_coverage", pos_arr, lr_arr, cr_arr, coverage_edge, w)
+	var con_only: Array = cov.get("con_only", [])
+	var log_union: Array = cov.get("log_union", [])
+	var out: Array = []
+	if not con_only.is_empty():
+		out.append(CursorOverlay.cover(con_only, CursorOverlay.CONSTRUCTION_FILL, false,
+			cache_tag + ":con" if cache_tag != "" else ""))
+	if not log_union.is_empty():
+		out.append(CursorOverlay.cover(log_union, CursorOverlay.LOGISTIC_FILL, false,
+			cache_tag + ":log" if cache_tag != "" else ""))
+	if coverage_edge:
+		var raised := not coverage_edge_thin
+		var con_edge: Array = cov.get("con_edge", [])
+		if not con_edge.is_empty():
+			out.append(CursorOverlay.cover(con_edge, CursorOverlay.CONSTRUCTION_EDGE, raised,
+				cache_tag + ":con_e" if cache_tag != "" else ""))
+		var log_edge: Array = cov.get("log_edge", [])
+		if not log_edge.is_empty():
+			out.append(CursorOverlay.cover(log_edge, CursorOverlay.LOGISTIC_EDGE, raised,
+				cache_tag + ":log_e" if cache_tag != "" else ""))
+	return out
+
+
+## Q2: cached component lookup + coverage/link marks for a hovered roboport or ghost.
+## Returns {"marks": Array, "line_marks": Array}.
+func hover_network(unit: int, at: Vector2, lr: float, from_game: Variant = [], cr := -1.0) -> Dictionary:
+	_ensure_cache_fresh()
+	if unit > 0 and _net_cache.has(unit):
+		var entry: Dictionary = _net_cache[unit]
+		if from_game is Array and not (from_game as Array).is_empty():
+			var buckets: Dictionary = entry["tile_buckets"]
+			var extra_lines: Array = []
+			for gp_v in (from_game as Array):
+				if gp_v is Vector2:
+					var gp: Vector2 = gp_v
+					if not _has_port_near(buckets, gp):
+						extra_lines.append(CursorOverlay.line(at, gp))
+			if not extra_lines.is_empty():
+				var combined: Array = (entry["line_marks"] as Array).duplicate()
+				combined.append_array(extra_lines)
+				return {"marks": entry["marks"], "line_marks": combined}
+		return entry
+
+	_ensure_flat()
+	var default_cr := float(construction_radius_of.call(0))
+	var res: Dictionary = CursorOverlay._native().call("roboport_network",
+		_flat_pos, _flat_lr, _flat_cr, _flat_units,
+		unit, at, lr, cr, default_cr, _to_packed_vec2(from_game))
+	var port_pos: PackedVector2Array = res["port_pos"]
+	var port_lr: PackedFloat32Array = res["port_lr"]
+	var port_cr: PackedFloat32Array = res["port_cr"]
+	var port_units: PackedInt32Array = res["port_units"]
+	var line_pts: PackedVector2Array = res["line_pts"]
+	var tag := "rp:%d:%d" % [_cache_gen, unit] if unit > 0 else "rp:%d:0:%d:%d" % [_cache_gen, roundi(at.x * 256.0), roundi(at.y * 256.0)]
+	var marks := _coverage_marks_from_packed(port_pos, port_lr, port_cr, tag)
+	var line_marks: Array = []
+	var ln := line_pts.size()
+	for i in range(0, ln, 2):
+		line_marks.append(CursorOverlay.line(line_pts[i], line_pts[i + 1]))
+	var built := {"marks": marks, "line_marks": line_marks, "tile_buckets": _tile_buckets_for(port_pos)}
+	if unit > 0:
+		for pu in port_units:
+			if pu > 0:
+				_net_cache[pu] = built
+	return built
+
+
+## Q2: BFS over `_ports` starting from the hovered roboport (plus any matching ports at `from_game`
+## `rn` positions), expanding along `linked()`. Returns {"ports": [[pos, lr, cr, unit], ...],
+## "lines": [[posA, posB], ...]} with deduplicated links across the whole logistic network.
+func network_of(unit: int, at: Vector2, lr: float, from_game: Variant = [], cr := -1.0) -> Dictionary:
+	_ensure_flat()
+	var default_cr := float(construction_radius_of.call(0))
+	var res: Dictionary = CursorOverlay._native().call("roboport_network",
+		_flat_pos, _flat_lr, _flat_cr, _flat_units,
+		unit, at, lr, cr, default_cr, _to_packed_vec2(from_game))
+	var port_pos: PackedVector2Array = res["port_pos"]
+	var port_lr: PackedFloat32Array = res["port_lr"]
+	var port_cr: PackedFloat32Array = res["port_cr"]
+	var port_units: PackedInt32Array = res["port_units"]
+	var line_pts: PackedVector2Array = res["line_pts"]
+	var ports: Array = []
+	ports.resize(port_pos.size())
+	for i in port_pos.size():
+		ports[i] = [port_pos[i], float(port_lr[i]), float(port_cr[i]), int(port_units[i])]
+	var lines: Array = []
+	var ln := line_pts.size()
+	for i in range(0, ln, 2):
+		lines.append([line_pts[i], line_pts[i + 1]])
+	return {"ports": ports, "lines": lines}
+
+
+## Q2/Q3: non-overlapping construction (green) and logistic (orange) coverage marks for `ports`
+## (each `[pos, lr, cr, unit]`) plus optional `extra_port` (the held roboport). Logistic coverage
+## is subtracted from construction coverage so green fill never muddies orange fill; each union's
+## border on top (`coverage_edge`).
+func coverage_marks(ports: Array, extra_port: Array = []) -> Array:
+	var count := ports.size() + (0 if extra_port.is_empty() else 1)
+	var pos_arr := PackedVector2Array()
+	var lr_arr := PackedFloat32Array()
+	var cr_arr := PackedFloat32Array()
+	pos_arr.resize(count)
+	lr_arr.resize(count)
+	cr_arr.resize(count)
+	var idx := 0
+	for entry in ports:
+		if not (entry is Array) or (entry as Array).size() < 3:
+			continue
+		var p: Array = entry
+		pos_arr[idx] = p[0]
+		lr_arr[idx] = float(p[1])
+		cr_arr[idx] = float(p[2])
+		idx += 1
+	if not extra_port.is_empty() and extra_port.size() >= 3:
+		pos_arr[idx] = extra_port[0]
+		lr_arr[idx] = float(extra_port[1])
+		cr_arr[idx] = float(extra_port[2])
+		idx += 1
+	if idx < count:
+		pos_arr.resize(idx)
+		lr_arr.resize(idx)
+		cr_arr.resize(idx)
+	return _coverage_marks_from_packed(pos_arr, lr_arr, cr_arr)
 
 
 ## The lines Factorio shows while a roboport of logistic radius `radius` is held at `at`: every link

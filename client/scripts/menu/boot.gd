@@ -78,6 +78,11 @@ var _eta_ewma_rate := 0.0
 var _eta_last_weight := 0.0
 var _eta_last_sample_msec := 0
 var _eta_last_tick_msec := 0
+## Q3x: what the screen last showed, so the time left and the shaders left only ever count down
+## (`--boot-countdown=old`: the estimate and phase counts as they come, as before).
+var _eta_shown := -1.0
+var _left_shown := -1
+var _countdown := true
 
 var _boot_cam: Camera3D = null
 var _boot_sun: DirectionalLight3D = null
@@ -138,6 +143,17 @@ static func is_safe_compile_for(user_args: PackedStringArray) -> bool:
 	return compile_mode_for(user_args) == "safe"
 
 
+static func delta_warm_on_for(user_args: PackedStringArray) -> bool:
+	var on := true
+	for a in user_args:
+		if a == "--shader-delta-warm":
+			on = true
+		elif a.begins_with("--shader-delta-warm="):
+			var v := a.substr(20).to_lower()
+			on = v != "off" and v != "false" and v != "0"
+	return on
+
+
 static func format_duration(seconds: float, is_eta: bool = false) -> String:
 	if is_eta:
 		if seconds < 0.0:
@@ -190,7 +206,10 @@ func _ready() -> void:
 	var user_args := OS.get_cmdline_user_args()
 	_safe_compile = is_safe_compile_for(user_args)
 	_skip_allowed = skip_allowed_for(user_args)
-	_will_cold_compile = not ("--warm-shaders=off" in user_args) and (ShaderRefresh.needs_compile() or ("--warm-shaders=all" in user_args))
+	var warm_all_flag := "--warm-shaders=all" in user_args
+	var needs := ShaderRefresh.needs_compile()
+	var incremental := delta_warm_on_for(user_args) and not warm_all_flag and needs and ShaderRefresh.is_incremental_compile()
+	_will_cold_compile = not ("--warm-shaders=off" in user_args) and ((needs and not incremental) or warm_all_flag)
 	_apply_boot_fps_cap()
 	if _safe_compile and _will_cold_compile and (DisplayServer.get_name() != "headless" or priority_runner_override.is_valid()):
 		_begin_lower_priority()
@@ -539,6 +558,32 @@ func _cancel_priority_job() -> void:
 	_priority_job = {}
 
 
+## Q3x: warm-up steps as one count [done, total]: a shader each, or with warm-ahead's two phases a
+## shader's arrival and then its items shown (2 a shader), so the count only rises.
+static func warm_steps(phase: String, done: int, arrived: int, shown: int, total: int) -> Vector2i:
+	match phase:
+		"arrive":
+			return Vector2i(mini(arrived, total), 2 * total)
+		"show":
+			return Vector2i(total + mini(shown, total), 2 * total)
+	return Vector2i(done, total)
+
+
+## How many left to show: what is left now, but never more than was shown before (prev < 0: none yet).
+## A total that grows (new work found) doesn't send the count back up.
+static func left_down(prev: int, done: int, total: int) -> int:
+	var left := maxi(0, total - done)
+	return left if prev < 0 else mini(prev, left)
+
+
+## The time left to show: the estimate, but never above what was shown (prev < 0: none yet; est < 0:
+## no estimate this frame, the last one stays).
+static func eta_down(prev: float, est: float) -> float:
+	if est < 0.0:
+		return prev
+	return est if prev < 0.0 else minf(prev, est)
+
+
 func _update_shader_eta(now_msec: int, done_c: int, completed_w: float, total_w: float) -> float:
 	if _warm_start_msec <= 0:
 		_warm_start_msec = now_msec
@@ -635,11 +680,15 @@ func _step_warm_shaders() -> void:
 		_shader_warm_started = true
 		var mode_val: Variant = _shader_warmup_script.get(&"mode") if _shader_warmup_script != null else "loaded"
 		var warmup_mode: String = str(mode_val) if mode_val != null else "loaded"
-		_cold_compile = ShaderRefresh.needs_compile()
-		if warmup_mode == "off" or (warmup_mode == "cold" and not _cold_compile):
+		var needs := ShaderRefresh.needs_compile()
+		if warmup_mode == "off" or (warmup_mode == "cold" and not needs):
 			_state = State.WARM_RENDER
 			return
 		var addon_dirs: Array[String] = ShaderRefresh.addon_shader_dirs()
+		var user_args := OS.get_cmdline_user_args()
+		var incremental := delta_warm_on_for(user_args) and warmup_mode != "all" and needs and ShaderRefresh.is_incremental_compile()
+		var delta_paths := ShaderRefresh.changed_shader_paths() if incremental else PackedStringArray()
+		_cold_compile = needs and not incremental
 		var warm_all: bool = _cold_compile or warmup_mode == "all"
 		_warm_all = warm_all
 		_addon_dirs = addon_dirs
@@ -648,8 +697,11 @@ func _step_warm_shaders() -> void:
 		_apply_boot_fps_cap()
 		_update_safety_label()
 		var budget: int = 16 if (warm_all and _safe_compile) else (35 if warm_all else 50)
-		if _shader_warmup_script != null and _shader_warmup_script.has_method(&"begin_staged"):
-			_shader_warm = _shader_warmup_script.call(&"begin_staged", _warm_holder, warm_all, addon_dirs, budget) as Node3D
+		if _shader_warmup_script != null:
+			if incremental and _shader_warmup_script.has_method(&"begin_staged_delta"):
+				_shader_warm = _shader_warmup_script.call(&"begin_staged_delta", _warm_holder, delta_paths, addon_dirs, budget) as Node3D
+			elif _shader_warmup_script.has_method(&"begin_staged"):
+				_shader_warm = _shader_warmup_script.call(&"begin_staged", _warm_holder, warm_all, addon_dirs, budget) as Node3D
 		if _shader_warm == null:
 			_state = State.WARM_RENDER
 			return
@@ -657,6 +709,9 @@ func _step_warm_shaders() -> void:
 			_shader_warm.set(&"background_throttle", true)
 		_warm_start_msec = Time.get_ticks_msec()
 		_eta_sec = -1.0
+		_eta_shown = -1.0
+		_left_shown = -1
+		_countdown = not OS.get_cmdline_user_args().has("--boot-countdown=old")
 		_eta_ewma_rate = 0.0
 		_eta_last_weight = 0.0
 		_eta_last_sample_msec = _warm_start_msec
@@ -685,14 +740,27 @@ func _step_warm_shaders() -> void:
 	var status_txt := "%s (%d / %d)" % [verb, done_c, raw_total]
 	# --warm-ahead: every shader asked for at once; counted as they arrive, then as their items are shown.
 	var ahead_phase: String = str(_shader_warm.get(&"warm_phase")) if _shader_warm.get(&"warm_phase") != null else ""
-	if ahead_phase == "arrive":
-		status_txt = "%s (%d / %d)" % [verb, int(_shader_warm.get(&"arrived_count")), raw_total]
-	elif ahead_phase == "show":
-		status_txt = "Building pipelines… (%d / %d)" % [int(_shader_warm.get(&"shown_count")), raw_total]
+	var arrived: int = int(_shader_warm.get(&"arrived_count")) if ahead_phase != "" else 0
+	var shown: int = int(_shader_warm.get(&"shown_count")) if ahead_phase != "" else 0
+	if not _countdown:
+		if ahead_phase == "arrive":
+			status_txt = "%s (%d / %d)" % [verb, arrived, raw_total]
+		elif ahead_phase == "show":
+			status_txt = "Building pipelines… (%d / %d)" % [shown, raw_total]
+	else:
+		# One count over both of warm-ahead's phases (each shader arrives, then its items are shown), so
+		# the count doesn't start again at 0 for the second; and never more left than the screen said.
+		var steps := warm_steps(ahead_phase, done_c, arrived, shown, raw_total)
+		_left_shown = left_down(_left_shown, steps.x, steps.y)
+		var phase_verb := "Building pipelines…" if ahead_phase == "show" else verb
+		status_txt = "%s (%d / %d)" % [phase_verb, maxi(0, steps.y - _left_shown), steps.y]
 	var label_shown := cur_label if cur_label != "" else "Preparing…"
 	var sub_txt := "%s  •  %d pipelines" % [label_shown, pipes]
-	var eta_done := done_c if ahead_phase == "" else maxi(done_c, int(_shader_warm.get(&"arrived_count")))
+	var eta_done := done_c if ahead_phase == "" else maxi(done_c, arrived)
 	var eta := _update_shader_eta(Time.get_ticks_msec(), eta_done, completed_w, total_w)
+	if _countdown:
+		_eta_shown = eta_down(_eta_shown, eta)
+		eta = _eta_shown
 	var time_txt := "Time: %s  •  ETA: %s" % [format_duration(_elapsed_sec()), format_duration(eta, true)]
 	_set_progress(frac, status_txt, sub_txt, time_txt)
 	StallWatchdog.mark("boot: shader " + (cur_label if cur_label != "" else "init"))
@@ -742,7 +810,10 @@ func _step_warm_render() -> void:
 		var prev_tick := _eta_last_tick_msec if _eta_last_tick_msec > 0 else now_msec
 		var tick_dt := clampf(float(now_msec - prev_tick) / 1000.0, 0.0, 2.0)
 		_eta_last_tick_msec = now_msec
-		_eta_sec = maxf(0.5, _eta_sec - tick_dt)
+		# (Q3x: on from what the shader phase last showed, never above it.)
+		_eta_sec = maxf(0.5, (minf(_eta_sec, _eta_shown) if _countdown and _eta_shown >= 0.0 else _eta_sec) - tick_dt)
+		if _countdown:
+			_eta_shown = _eta_sec
 	var eta_txt := format_duration(_eta_sec, true) if _eta_sec >= 0.0 else "finishing…"
 	_set_progress(frac, "Preparing renderer…", label_shown, "Time: %s  •  ETA: %s" % [format_duration(_elapsed_sec()), eta_txt])
 	StallWatchdog.mark("boot: render " + label_shown)
@@ -856,7 +927,7 @@ func _update_skip_ui() -> void:
 		_skip_btn.visible = _skip_allowed
 		_skip_btn.disabled = not can_skip or (_skip_warning != null and _skip_warning.visible)
 	if _skip_wait_btn != null and _skip_warning != null and _skip_warning.visible:
-		_skip_wait_btn.text = skip_wait_text(_eta_sec)
+		_skip_wait_btn.text = skip_wait_text(_eta_shown if _countdown and _eta_shown >= 0.0 else _eta_sec)
 
 
 ## "Wait (ETA ~2m 10s)", or "Wait" alone while there's no estimate yet.

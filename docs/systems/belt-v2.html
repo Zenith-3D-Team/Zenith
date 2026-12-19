@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Belt v2 (the Lines engine)</title>
+<meta name="zenith-doc" content="group=Belts; order=3; summary=How Belt v2 (the Lines engine) works end to end: bridge scheduling and edge flow, C++ block simulation, lock-free GPU tables, and the performance-first plan to finish it.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
+p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button,.controls select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover,.controls button.sel{border-color:var(--accent)}
+.controls button.sel{background:var(--code);font-weight:600}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}
+.tag{display:inline-block;font-size:12px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.tag.done{border-color:var(--ok);color:var(--ok)}.tag.run{border-color:var(--accent);color:var(--accent)}.tag.next{border-color:var(--accent2);color:var(--accent2)}.tag.warn{border-color:var(--warn);color:var(--warn)}
+.sw{font-size:13px}.sw td:first-child{min-width:14em}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--muted)}svg .h{font-weight:600}
+.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.box.a{stroke:var(--accent)}.box.b{stroke:var(--accent2)}.box.ok{stroke:var(--ok)}.box.w{stroke:var(--warn)}
+.ar{stroke:var(--muted);stroke-width:1.5;fill:none}.ar.dash{stroke-dasharray:4 4}
+.stat{font:13px ui-monospace,Consolas,monospace;color:var(--muted)}
+select,label{font-size:14px}
+.controls button,.controls select,.controls input{min-height:32px}
+.fig canvas.w{min-width:640px}.fig svg.w{min-width:760px}
+@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary{min-height:34px}}
+</style></head>
+<body><main>
+<h1>Belt v2 (the Lines engine)</h1>
+<p class="lead">Zenith's redesigned belt pipeline groups whole belt runs into lines, moves packed items as single blocks in C++, feeds the shader lock-free GPU tables without a lattice, and uses bridge schedules and edge-flow runs so the server sends far less.</p>
+
+<div class="callout">
+<strong>Current default (<code>feat/0.3.3-v2-unified</code>):</strong> <code>--belt-engine=v2</code> was made the default on the unified branch (0.3.3 ships with <code>--belt-engine=v1</code> as the default again and v2 as the Experimental opt-in, started by the release zip's <code>Zenith (experimental belt v2)</code> launch file) (with <code>--belt-engine=v1</code> kept intact until owner play-test and explicit removal sign-off per <code>docs/belt-v2/V1-REMOVAL-MANIFEST.md</code>). Belt v2 simulates 100% of belt topologies with zero v1 fallback (including native <code>lane-splitter</code>, <code>linked-belt</code>, <code>Piece::stopped</code> circuit/Aquilo stops, and client-predicted spoilage on binary <code>WIRE_VERSION = 9</code>).
+</div>
+
+<h2>Why v2 exists: v1 vs v2</h2>
+<p>In <a href="belt-sim.html">Belt simulation (v1)</a> and <a href="belt-draw.html">Drawing belt items (v1)</a>, each half-belt lane is simulated separately, packed lines are handed off to a separate lattice renderer, and the bridge polls watched lanes every few ticks. On dense buses that splits motion into per-item work, invites phase drift between simulation and lattice, and keeps the Lua bridge busy.</p>
+<div class="tablewrap"><table>
+<tr><th>Part</th><th>Belt v1 (<code>--belt-engine=v1</code> switch)</th><th>Belt v2 (default)</th></tr>
+<tr><td>Simulation unit</td><td>Individual <code>LuaTransportLine</code> lanes and per-item updates</td><td>Stitched <b>Lines</b> of straight/curved/underground pieces; same-motion neighbours grouped into one <b>Block</b></td></tr>
+<tr><td>CPU cost on full belts</td><td>Touches every item in a moving lane every tick</td><td>Moves or stops a full packed line by updating one block position</td></tr>
+<tr><td>Splitters &amp; side-loads</td><td>Guessed locally and corrected by frequent <code>sl</code>/<code>sx</code> reads</td><td><code>END_SPLIT</code> / <code>END_SIDE</code> rules in C++ with 32-tick rewind, <code>Fate</code>, and <code>Hold</code> corrections</td></tr>
+<tr><td>Drawing path</td><td>Three separate systems (<code>BeltDrawNative</code> records + <code>BeltLatticeNative</code> + far icons)</td><td>Direct GPU evaluation from 4 layered tables (<code>f3d_v2_*</code>) via quad-buffered lock-free snapshots (<code>snap_pool_[4]</code>)</td></tr>
+<tr><td>Bridge traffic</td><td>Watched lanes polled every 6 ticks; dense bus hits budget limits</td><td>Source schedules (<code>ss</code>/<code>sv</code>/<code>sb</code> + <code>sched_noread</code>), edge-flow runs (<code>ef</code>), and planned view radius &amp; machine anchors</td></tr>
+</table></div>
+
+<h2>End-to-end architecture</h2>
+<figure class="fig">
+<svg class="w" viewBox="0 0 1060 310" role="img" aria-label="Belt v2 data flow from Factorio through the bridge mod to the C++ Lines engine and GPU tables">
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+
+<rect class="box a" x="10" y="25" width="150" height="120" rx="8"/>
+<text class="h" x="85" y="48" text-anchor="middle">Factorio 2.1</text>
+<text class="m" x="85" y="70" text-anchor="middle">LuaTransportLine</text>
+<text class="m" x="85" y="88" text-anchor="middle">1/256 tile truth</text>
+<text class="m" x="85" y="106" text-anchor="middle">splitters, inserters,</text>
+<text class="m" x="85" y="122" text-anchor="middle">drills, loaders</text>
+
+<rect class="box a" x="190" y="15" width="230" height="185" rx="8"/>
+<text class="h" x="305" y="38" text-anchor="middle">Bridge mod (Lua)</text>
+<text class="m" x="305" y="60" text-anchor="middle">belt_sim.lua: square, meta lm, sl</text>
+<text class="m" x="305" y="80" text-anchor="middle">belt_sim_sched.lua: ss/sv/sb</text>
+<text class="m" x="305" y="100" text-anchor="middle">belt_sim_edge.lua: ef edge runs</text>
+<text class="m" x="305" y="120" text-anchor="middle">inserters.lua: ie pick/drop events</text>
+<text class="m" x="305" y="140" text-anchor="middle">belt_sim_cert.lua: cert_reads (M4)</text>
+<text class="m" x="305" y="164" text-anchor="middle">Wave 1 perf first: sched_noread,</text>
+<text class="m" x="305" y="180" text-anchor="middle">view radius (P3), machine anchor (P4)</text>
+
+<rect class="box b" x="455" y="15" width="275" height="225" rx="8"/>
+<text class="h" x="592" y="38" text-anchor="middle">Client: Adapter + C++ Worker</text>
+<text class="m" x="592" y="60" text-anchor="middle">belt_v2_adapter.gd: network router</text>
+<text class="m" x="592" y="80" text-anchor="middle">(zero v1 fallback)</text>
+<text class="m" x="592" y="104" text-anchor="middle">BeltLinesNative / lines_v2.cpp:</text>
+<text class="m" x="592" y="122" text-anchor="middle">Lines, Pieces, Blocks, Spoil (v9)</text>
+<text class="m" x="592" y="140" text-anchor="middle">32-tick rewind + Fate/Hold rules</text>
+<text class="m" x="592" y="158" text-anchor="middle">own F/Z (pick-now, drop-now)</text>
+<text class="m" x="592" y="176" text-anchor="middle">gone-ghost, linked/lane-splitter</text>
+<text class="m" x="592" y="200" text-anchor="middle">async worker thread: non-blocking</text>
+<text class="m" x="592" y="218" text-anchor="middle">ef-hold-obs (0.27-0.62 ms/s)</text>
+
+<rect class="box b" x="765" y="15" width="280" height="225" rx="8"/>
+<text class="h" x="905" y="38" text-anchor="middle">Lock-Free GPU Draw</text>
+<text class="m" x="905" y="60" text-anchor="middle">belt_lines_draw_gpu.cpp:</text>
+<text class="m" x="905" y="78" text-anchor="middle">quad-buffered EvalSnap / GeoSnap</text>
+<text class="m" x="905" y="102" text-anchor="middle">Global GPU tables (RGBA32F):</text>
+<text class="m" x="905" y="120" text-anchor="middle">f3d_v2_items &amp; f3d_v2_blocks</text>
+<text class="m" x="905" y="138" text-anchor="middle">f3d_v2_lines &amp; f3d_v2_geo</text>
+<text class="m" x="905" y="162" text-anchor="middle">belt_lines_v2.gdshaderinc:</text>
+<text class="m" x="905" y="180" text-anchor="middle">evaluates items in vertex shader</text>
+<text class="m" x="905" y="204" text-anchor="middle">Wave 2 GPU cuts shipped:</text>
+<text class="m" x="905" y="220" text-anchor="middle">p99 frame -26% to -42% vs 0.3.2</text>
+
+<path class="ar" d="M160 85H190" marker-end="url(#h)"/>
+<path class="ar" d="M420 95H455" marker-end="url(#h)"/>
+<path class="ar" d="M730 115H765" marker-end="url(#h)"/>
+<path class="ar dash" d="M592 240V278H305V200" marker-end="url(#h)"/>
+<text class="m" x="450" y="294" text-anchor="middle">client asks bre / bfar / focus radius back to bridge</text>
+</svg>
+<figcaption>Data flows left to right across four decoupled stages: Factorio's Lua state, the bridge mod's filtered wire, the C++ worker simulation, and lock-free GPU tables.</figcaption>
+</figure>
+
+<h2>Performance first: why the bridge goes first</h2>
+<p>Before tuning shaders or client polish, the fastest way to reach 60 UPS / 60 fps on the laptop is cutting what the Lua bridge reads and sends every tick. Every unit saved on the bridge helps both sides at once: it keeps Factorio at 60 UPS without governor throttling, and it shrinks the <code>bs</code> datagrams that both the client main thread and the v2 worker must decode.</p>
+<ul>
+<li><strong>Source schedule (<code>sched</code>, <code>sched_send</code>, <code>sched_noread</code>):</strong> <code>belt_sim_sched.lua</code> measures a mining drill's progress rate in <code>2^24</code> fixed point (<code>ss</code>/<code>sv</code>/<code>sb</code>) and predicts its future puts. With <code>sched_noread</code> on, steady drop belts are no longer polled or re-sent in <code>sl</code>; the client simulates the put and adopts the game's item id from the lightweight <code>sv</code> confirmation.</li>
+<li><strong>Edge flow (<code>edge_flow</code>, <code>edge_flow_dead</code>, on by default):</strong> Lanes leaving the simulated square stop and go in 2–4 tick bursts driven by downstream machines outside the square. <code>belt_sim_edge.lua</code> samples those exit fronts and sends compact <code>ef</code> runs <code>[lane_key, start_tick, distance, ticks]</code> (<code>-1</code> for an open run flushed at <code>edge_flow_open</code> = 1 tick, <code>-2</code> to hand back to wall checks <code>ew</code>). Above governor pressure <code>EDGE_P = 6</code>, edge-flow sampling shuts off cleanly to protect UPS.</li>
+<li><strong>View-driven belt radius (Phase 3):</strong> <code>--belt-radius=view|manual</code> computes the simulation rectangle from <code>ground_view_rect</code> directly, capping first-person view at 128 and holding shrinks 1.5 s to avoid off-screen belt reads.</li>
+<li><strong>Machine anchor (Phase 4):</strong> <code>belt_sim_anchor.lua</code> (<code>mach_anchor</code>, <code>anchor_cap=256</code>, <code>anchor_no_win</code>) groups assembling-machine and furnace inserters by machine output so busy factories don't burn Lua work checking every inserter-fed belt.</li>
+<li><strong>Certainty checks (<code>cert_reads</code>, M4):</strong> Deterministic unit-capped grouped checks (<code>belt_sim_cert.lua</code> <code>s.grp_i</code>) scaled cleanly from 1 to 8 players (<code>60.0 UPS</code> at 1–4p; <code>57.4–58.8 UPS</code> at 8p under <code>sched_load.py</code>).</li>
+</ul>
+
+<h2>How the C++ Lines engine works</h2>
+<p><code>BeltLinesNative</code> (<code>client/native/belt_sim/src/lines_v2.h</code> / <code>lines_v2.cpp</code>) runs on its own worker thread, keeping Factorio's exact <code>1/256</code>-tile integer arithmetic and <code>GAP = 64</code> spacing.</p>
+<ul>
+<li><strong>Lines, pieces, and blocks:</strong> Straight belts, curves, and underground belts that hand straight into one another form one <code>Line</code>. Adjacent items moving together share one <code>Block</code> with one offset. A full line moving or standing updates a single block coordinate instead of shifting hundreds of items; blocks only split where movement remainders diverge and merge again after the step.</li>
+<li><strong>Junctions and 32-tick rewind:</strong> Splitters (<code>END_SPLIT</code>) and side-loads (<code>END_SIDE</code>) apply Factorio's measured rules (<code>--belt-v2-in-prio=game</code>). Wire disagreements inject a <code>Fate</code> ("item X takes output h / not before tick T") or <code>Hold</code> ("front item held in [from, until]") into a 32-tick rewind window and replay only the affected closure.</li>
+<li><strong>Topology &amp; player actions:</strong> Incremental patching (<code>--belt-v2-patch=on</code>) updates only changed pieces; <code>--belt-v2-gone-ghost=on</code> holds items across underground/mined-belt patch windows; <code>--inserter-pick=one</code> matches single-item hand picks; <code>--belt-v2-pick-now</code> and <code>--belt-v2-drop-now</code> show the player's own <code>F</code> pickups and <code>Z</code> drops immediately.</li>
+<li><strong>The edge-flow scheduling trade-off &amp; fix:</strong> Making the main thread wait synchronously on every <code>ef</code> update removed station E joint gaps (0/0 holes), but blocked the main thread 117–158 ms/s on the bus (~31 fps). Queue-priority experiments (<code>fix/v2-ef-prio</code>) failed replays. Holding the next <code>observe_wire_async</code> in <code>_held</code> while <code>ef_pending_ &gt; 0</code> (<code>--belt-v2-ef-hold-obs=on</code>, default) delivers <strong>0/0 holes and 100.00% drawn</strong> on Station E with <code>0.27–0.62 ms/s</code> total wait on async worker mode.</li>
+<li><strong>Space Age &amp; zero v1 fallback (M5):</strong> Unified <code>Piece::stopped</code> (circuit control + Aquilo <code>freeze_watch</code>), client spoilage stepping (<code>WIRE_VERSION = 9</code> sparse <code>bs.sp</code> / <code>ie.sp</code>), native <code>lane-splitter</code>, and native <code>linked-belt</code> remove the remaining v1 network fallback triggers.</li>
+</ul>
+
+<h2>How GPU drawing works (and the render-thread cost)</h2>
+<p>Instead of maintaining a separate packed lattice on the CPU, <code>BeltLinesDrawNative</code> (<code>belt_lines_draw_gpu.cpp</code>) publishes quad-buffered immutable snapshots (<code>snap_pool_[4]</code>, <code>--belt-v2-gpu-snap=on</code>) so the render path never blocks on simulation locks, with exact float32 parity (<code>gpu_eval_slot()</code>) and active smoothing (<code>--belt-v2-gpu-smooth=exact</code>).</p>
+<div class="tablewrap"><table>
+<tr><th>Global shader uniform</th><th>Type &amp; layout</th><th>What it holds</th></tr>
+<tr><td><code>f3d_v2_items</code></td><td><code>Texture2DArray</code> (<code>RGBA32F</code>, 128 slots/layer, 4 texels/slot)</td><td>Up to 4 time-ranged block references per item slot + uid/lift/yaw, or pile copy offsets</td></tr>
+<tr><td><code>f3d_v2_blocks</code></td><td><code>Texture2DArray</code> (<code>RGBA32F</code>, 64 blocks/layer, 4 texels/block)</td><td>Line index + up to 4 motion keyframes <code>(t_rel, place, velocity)</code></td></tr>
+<tr><td><code>f3d_v2_lines</code></td><td><code>Texture2D</code> (width 1024, 1 texel/line)</td><td><code>[first_piece, piece_count, length, drawn]</code></td></tr>
+<tr><td><code>f3d_v2_geo</code></td><td><code>Texture2D</code> (width 1024)</td><td>Piece descriptors (including hidden underground flag <code>+1024</code>) + packed polyline points</td></tr>
+</table></div>
+<p><strong>What <code>perf/v2-gpu-upload</code> proved:</strong> On the bus, v2's render thread runs ~0.6 ms slower at p50 (7.79 vs 7.23 ms) and ~2.5–3.0 ms slower at p99 (12.61 vs 9.61 ms) than v1, keeping laptop bus runs over the 20.8 ms frame budget. Testing <code>--belt-v2-gpu-skip-same</code> showed ~43 MB/s of dirty-page uploads have zero correlation with render-thread frame time (0 B frames: 7.97 ms p50; 2–4 MB frames: 7.57 ms p50). Wave 2 therefore targets shader evaluation, shadow passes, and instance counts via <code>--gpu-profile</code> rather than texture upload caching.</p>
+
+<h2>Interactive: v1 vs v2 work per tick</h2>
+<div class="fig">
+<div class="controls">
+<label>Engine:
+<select id="v2_mode">
+<option value="v2" selected>Belt v2 (Lines + Blocks + Bridge Sched/EF)</option>
+<option value="v1">Belt v1 (Per-lane + Lattice + Polling)</option>
+</select></label>
+<label>Base density:
+<select id="v2_load">
+<option value="bus" selected>Main bus (packed + splitters)</option>
+<option value="sparse">Sparse outpost</option>
+</select></label>
+<button id="v2_play">Pause</button>
+<button id="v2_step">Step</button>
+<span class="stat" id="v2_stat"></span>
+</div>
+<canvas class="w" id="v2_cv" width="980" height="220"></canvas>
+<figcaption>Schematic comparison of how items on a packed line feeding a splitter and leaving the simulated square are updated and communicated each tick in v1 vs v2.</figcaption>
+</div>
+
+<h2>Visual roadmap, grouped workflow, &amp; effort ratings</h2>
+<p>To finish Belt v2 quickly without getting bottlenecked by <code>winq</code> window runs or tiny one-off reviews, the remaining work is organized into <strong>three performance-first waves</strong>:</p>
+<div class="callout">
+<strong>Modified workflow rules:</strong>
+<ol>
+<li><strong>Bridge performance first (Wave 1):</strong> Optimize Lua bridge cost and wire volume before client polish, keeping the server solidly at 60 UPS.</li>
+<li><strong>Headless-first coding:</strong> Implement and prove logic against <code>check.py</code>, Belt Lab, and replay harnesses first; reserve window runs for final wave verification.</li>
+<li><strong>Grouped Testing &amp; Reviewing:</strong> Instead of running a full tester + reviewer cycle on every micro-branch, merge wave slices into a wave integration branch and run <strong>one combined <code>zenith-tester</code> gate + one combined <code>zenith-reviewer</code> pass per wave</strong>.</li>
+</ol>
+</div>
+
+<figure class="fig">
+<svg class="w" viewBox="0 0 1040 240" role="img" aria-label="Visual Belt v2 completion roadmap showing Done, In Flight, Waves 1 to 3, and Post-Gate">
+<defs><marker id="a2" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+
+<rect class="box ok" x="10" y="30" width="165" height="150" rx="8"/>
+<text class="h" x="92" y="54" text-anchor="middle">Done on rel/0.3.3</text>
+<text class="m" x="92" y="76" text-anchor="middle">M1 + M2 Core &amp; GPU</text>
+<text class="m" x="92" y="94" text-anchor="middle">Underground ghosts</text>
+<text class="m" x="92" y="112" text-anchor="middle">Own F/Z &amp; pick-one</text>
+<text class="m" x="92" y="130" text-anchor="middle">Edge flow (async)</text>
+<text class="m" x="92" y="148" text-anchor="middle">Load stall / DH prune</text>
+<text class="m" x="92" y="166" text-anchor="middle">Upload ruled out</text>
+
+<rect class="box ok" x="195" y="30" width="155" height="150" rx="8"/>
+<text class="h" x="272" y="54" text-anchor="middle">Wave 1: Bridge</text>
+<text class="m" x="272" y="76" text-anchor="middle">1A Bridge perf cuts</text>
+<text class="m" x="272" y="94" text-anchor="middle">1B View radius (P3)</text>
+<text class="m" x="272" y="112" text-anchor="middle">1C Mach anchor (P4)</text>
+<text class="m" x="272" y="130" text-anchor="middle">even-tick ef flush</text>
+<text class="m" x="272" y="156" text-anchor="middle">[Merged &amp; Done]</text>
+
+<rect class="box ok" x="370" y="30" width="155" height="150" rx="8"/>
+<text class="h" x="447" y="54" text-anchor="middle">Wave 2: Render+EF</text>
+<text class="m" x="447" y="76" text-anchor="middle">2A GPU fast/close/tight</text>
+<text class="m" x="447" y="94" text-anchor="middle">2B ef-hold-obs (0h E)</text>
+<text class="m" x="447" y="112" text-anchor="middle">3A rotate_moving PASS</text>
+<text class="m" x="447" y="130" text-anchor="middle">render-thread separate</text>
+<text class="m" x="447" y="156" text-anchor="middle">[Merged &amp; Done]</text>
+
+<rect class="box ok" x="545" y="30" width="155" height="150" rx="8"/>
+<text class="h" x="622" y="54" text-anchor="middle">M4+M5+v2 Default</text>
+<text class="m" x="622" y="76" text-anchor="middle">M4 8p cert_reads</text>
+<text class="m" x="622" y="94" text-anchor="middle">M5 Space Age + v9</text>
+<text class="m" x="622" y="112" text-anchor="middle">--belt-engine=v2 def</text>
+<text class="m" x="622" y="130" text-anchor="middle">V1 removal manifest</text>
+<text class="m" x="622" y="156" text-anchor="middle">[Approved &amp; Bench'd]</text>
+
+<rect class="box w" x="720" y="30" width="150" height="150" rx="8"/>
+<text class="h" x="795" y="54" text-anchor="middle">Desktop + 3-VALID</text>
+<text class="m" x="795" y="78" text-anchor="middle">Desktop DLL build</text>
+<text class="m" x="795" y="96" text-anchor="middle">belt/v2-hand-takes</text>
+<text class="m" x="795" y="114" text-anchor="middle">3x VALID bus gate</text>
+<text class="m" x="795" y="132" text-anchor="middle">(laptop 56.7-58.8 UPS)</text>
+<text class="m" x="795" y="158" text-anchor="middle">[Needs Merge/Desktop]</text>
+
+<rect class="box a" x="890" y="30" width="140" height="150" rx="8"/>
+<text class="h" x="960" y="54" text-anchor="middle">M6: V1 Removal</text>
+<text class="m" x="960" y="78" text-anchor="middle">Owner play-test</text>
+<text class="m" x="960" y="96" text-anchor="middle">of rel/0.3.3 (v2)</text>
+<text class="m" x="960" y="114" text-anchor="middle">Phases 1-5 of</text>
+<text class="m" x="960" y="132" text-anchor="middle">V1-REMOVAL-MANIFEST</text>
+<text class="m" x="960" y="156" text-anchor="middle">[Needs Owner Yes]</text>
+
+<path class="ar" d="M175 105H195" marker-end="url(#a2)"/>
+<path class="ar" d="M350 105H370" marker-end="url(#a2)"/>
+<path class="ar" d="M525 105H545" marker-end="url(#a2)"/>
+<path class="ar" d="M700 105H720" marker-end="url(#a2)"/>
+<path class="ar" d="M870 105H890" marker-end="url(#a2)"/>
+<text class="m" x="520" y="216" text-anchor="middle">Unified branch feat/0.3.3-v2-unified complete &amp; reviewed; awaiting desktop DLL rebuild, desktop 3-VALID bus gate, &amp; owner approval to delete v1</text>
+</svg>
+</figure>
+
+<div class="tablewrap"><table>
+<tr><th>Stage / Wave</th><th>Scope</th><th>Status</th><th>Difficulty</th><th>Length</th><th>Verified Gate / Result</th></tr>
+<tr><td>Groundwork &amp; M1</td><td>G1–G7 rules, C++ lines/blocks engine, v2 adapter, behind <code>--belt-engine=v2</code></td><td><span class="tag done">Done</span></td><td>5 / 5</td><td>~12–15d</td><td>Merged to <code>main</code> / <code>rel/0.3.3</code></td></tr>
+<tr><td>M2 Core, GPU, &amp; Fixes</td><td>Splitters/side-loads, GPU tables + lock-free <code>snap_pool_[4]</code>, bus frozen, underground relay, pick-one, own F/Z, edge flow, load-stall/DH-prune, upload ruled out</td><td><span class="tag done">Done</span></td><td>4.5 / 5</td><td>~14–16d</td><td>Merged into <code>rel/0.3.3</code></td></tr>
+<tr><td>Held / Superseded</td><td><code>fix/v2-ef-prio</code> (worker priority retries failed replays; superseded by <code>ef-hold-obs</code>) &amp; <code>belt/v2-hand-takes</code> (held on desktop gates, excluded from unified branch)</td><td><span class="tag warn">Held</span></td><td>3 / 5</td><td>—</td><td><code>fix/v2-ef-prio</code> dropped; <code>hand-takes</code> waits for desktop</td></tr>
+<tr><td><strong>Wave 1: Bridge Perf First</strong></td><td>1A safe <code>sched</code>/<code>noread</code> defaults, even-tick <code>ef</code> flush, determinism fix; 1B Phase 3 view-driven radius; 1C Phase 4 machine anchor</td><td><span class="tag done">Done</span></td><td>3.5 / 5</td><td>Done</td><td>Combined tester + <code>zenith-reviewer</code> Approved</td></tr>
+<tr><td><strong>Wave 2 &amp; 3A: Render, EF &amp; Turn</strong></td><td>2A GPU fast-fetch/close-variants/tight-bounds/param-dedup/compact; 2B <code>--belt-v2-ef-hold-obs=on</code> (default); 3A <code>rotate_moving</code> fix (<code>--main-cores=big</code> kept off due to <code>core_split</code> <code>0xff</code> collision)</td><td><span class="tag done">Done</span></td><td>4 / 5</td><td>Done</td><td>Station E 2/2 VALID <strong>100.00% drawn, 0/0 holes</strong>; <code>rotate_moving</code> PASS (0/0/0)</td></tr>
+<tr><td><strong>Bridge Perf R2 &amp; M4 (8p MP)</strong></td><td>R2 (<code>sxp_stand_skip</code>, <code>sxp_stand_sleep</code>, <code>bre_run_v2</code>, <code>tail_lean</code>) made opt-in after Station E / Bus bisect; M4 <code>cert_reads</code> unit cap + 8-player MP bench</td><td><span class="tag done">Done</span></td><td>3 / 5</td><td>Done</td><td><code>test_bridge</code> 842,728 (bin) PASS; M4 1–4p <code>60.0 UPS</code>, 8p <code>57.4–58.8 UPS</code></td></tr>
+<tr><td><strong>M5: Space Age &amp; Zero Fallback</strong></td><td>Unified <code>Piece::stopped</code> (Aquilo <code>freeze_watch</code>), client spoilage (<code>WIRE_VERSION = 9</code>, sparse <code>bs.sp</code>/<code>ie.sp</code>), native <code>lane-splitter</code> &amp; <code>linked-belt</code></td><td><span class="tag done">Done</span></td><td>4 / 5</td><td>Done</td><td>9/9 Godot suites PASS; <code>test_protocol_sync</code> 163 handlers; <code>test_binary</code> &amp; fuzz PASS</td></tr>
+<tr><td><strong>V2 Default Flip &amp; Prep</strong></td><td><code>--belt-engine=v2</code> default (<code>--belt-engine=v1</code> kept), <code>bridge.gd</code> hello negotiation, pre-removal decoupling, and audited <code>docs/belt-v2/V1-REMOVAL-MANIFEST.md</code></td><td><span class="tag done">Done</span></td><td>2.5 / 5</td><td>Done</td><td>Delta review Approved; <code>0.3.2</code> vs <code>0.3.3</code> p99 <strong>-26% to -42%</strong></td></tr>
+<tr><td><strong>Final Gate &amp; M6 V1 Deletion</strong></td><td>Rebuild shipped release DLL on desktop, desktop 3&times; VALID <code>prove.sh</code> bus runs, merge/test <code>hand-takes</code> if desired, owner play-test, execute Phases 1–5 of <code>V1-REMOVAL-MANIFEST.md</code></td><td><span class="tag next">Next</span></td><td>2 / 5</td><td>~0.5–1d</td><td>Waits on desktop DLL + owner approval</td></tr>
+</table></div>
+
+<h2>Verified benchmark results (<code>feat/0.3.3-v2-unified</code>)</h2>
+<div class="tablewrap"><table>
+<tr><th>Check / Scenario</th><th>Measured Result</th><th>Notes</th></tr>
+<tr><td><strong><code>0.3.2</code> vs <code>0.3.3 (v2 default)</code> — Running laps</strong> (<code>compare_builds.py</code>, median of 2, <code>shipped</code> profile)</td><td>Frame p50 <strong>40.5 &rarr; 34.7 ms (-14%)</strong>, slowest 1% <strong>122.9 &rarr; 70.7 ms (-42%)</strong>, bridge avg 8.9 &rarr; 8.2 ms (-8%), bridge &gt;16.7 ms <strong>284 &rarr; 193 (-32%)</strong>, belt reads <strong>5.1 &rarr; 4.0 ms (-22%)</strong></td><td>Earlier 3-run pass showed frame p50 -11% (39.0&rarr;34.7 ms), p99 -32% (109.2&rarr;74.2 ms), belt reads -31%</td></tr>
+<tr><td><strong><code>0.3.2</code> vs <code>0.3.3 (v2 default)</code> — Standing at bus</strong> (median of 2, <code>shipped</code> profile)</td><td>Frame p50 <strong>38.0 &rarr; 32.9 ms (-14%)</strong>, slowest 1% <strong>81.3 &rarr; 60.5 ms (-26%)</strong>, &gt;33 ms frames <strong>543 &rarr; 434 (-20%)</strong>, belt reads <strong>4.5 &rarr; 3.9 ms (-15%)</strong></td><td>Earlier 3-run pass: p50 -10%, p99 -35%, bridge avg -12%, belt reads -23%</td></tr>
+<tr><td><strong>Live Station E</strong> (2 runs, default <code>--belt-engine=v2</code>, <code>--render-thread separate</code>)</td><td><strong>2/2 VALID PASS:</strong> <code>100.00%</code> drawn (99.7% strict), <code>0/0</code> holes, <code>0</code> gaps, <code>0</code> gvan, <code>0</code> splt, <code>60.0 UPS</code>, <code>60.0 fps</code>, <code>0.00%</code> &gt;20.8 ms, <code>v2_ef_wait</code> 0.27–0.28 ms/s</td><td>R2 bisect proved opt-in defaults fixed the <code>edge-out</code> joint regression cleanly</td></tr>
+<tr><td><strong>Live Bus (Station A, <code>ZT.zip</code>, 90 s)</strong> (3 runs on laptop)</td><td><code>98.97–99.06%</code> drawn, <code>58–64</code> gated holes, <code>123–212</code> splt, <code>115.8–126.9</code> bsKB/s, <code>v2_ef_wait</code> 0.59–0.62 ms/s; <strong>0/3 VALID</strong> on laptop CPU budget (<code>56.7–58.8 UPS</code>, <code>1.33–25.60%</code> &gt;20.8 ms)</td><td>Desktop hardware + shipped release build target the 3/3 VALID <code>&ge;59 UPS</code> gate</td></tr>
+<tr><td><strong>M4 8-Player MP Load</strong> (<code>sched_load.py</code> binary wire)</td><td>1–4 players: <strong>60.0 UPS</strong> across Cases A/C/D/E (3.99–9.56 ms bridge); 8 players: <code>57.4–58.8 UPS</code> (12.56–14.38 ms)</td><td>Case E unit-capped <code>s.grp_i</code> checked 31.1/tick at 8p</td></tr>
+</table></div>
+
+<h2>Switches, key numbers, and where to look</h2>
+<div class="tablewrap"><table class="sw">
+<tr><th>Switch / Command</th><th>Default &amp; purpose</th></tr>
+<tr><td><code>--belt-engine=v2|v1</code></td><td><code>v2</code> (default). Uses the Lines engine and GPU v2 drawing; <code>v1</code> keeps the legacy simulator active until manifest cleanup.</td></tr>
+<tr><td><code>--belt-radius=view|manual</code></td><td><code>view</code>. Drives simulation square size directly from the ground view rect (first-person cap 128).</td></tr>
+<tr><td><code>--belt-v2-ef-hold-obs=on|off</code></td><td><code>on</code>. Holds the next wire observe while <code>ef</code> updates are pending, achieving 0/0 Station E holes asynchronously.</td></tr>
+<tr><td><code>--belt-v2-stopped=v2|v1</code>, <code>--belt-v2-spoil</code>, <code>--belt-v2-lane-splitter</code>, <code>--belt-v2-linked-belt</code></td><td>All default <code>v2</code>/<code>on</code>. Enables zero-fallback Space Age and special belt simulation in C++ (<code>WIRE_VERSION = 9</code>).</td></tr>
+<tr><td><code>--belt-v2-draw=gpu|cpu</code></td><td><code>gpu</code>. Evaluates item transforms in <code>belt_lines_v2.gdshaderinc</code> from the 4 global tables.</td></tr>
+<tr><td><code>--belt-v2-gpu-snap=on|off</code></td><td><code>on</code>. Uses quad-buffered lock-free <code>EvalSnap</code>/<code>GeoSnap</code> snapshots.</td></tr>
+<tr><td><code>--belt-v2-gpu-smooth=exact|analytic</code></td><td><code>exact</code>. Runs exact active smoothing state on GPU snapshot tables.</td></tr>
+<tr><td><code>--belt-v2-gpu-layer-cap=on|off</code></td><td><code>on</code>. Caps <code>f3d_v2_items</code> / <code>f3d_v2_blocks</code> at <code>LIMIT_MAX_TEXTURE_ARRAY_LAYERS</code>.</td></tr>
+<tr><td><code>--belt-v2-edge-flow=on|off</code></td><td><code>on</code> (client hello <code>ef</code> + bridge <code>edge_flow</code> / <code>edge_flow_dead</code>). Tracks downstream exit bursts.</td></tr>
+<tr><td><code>--belt-v2-edge-flow-sched=async|sync</code></td><td><code>async</code>. <code>sync</code> removes station E gaps but stalls the bus 117–158 ms/s; Wave 2 replaces the stall with tick-ordered non-blocking intake.</td></tr>
+<tr><td><code>--belt-v2-in-prio=game|old</code></td><td><code>game</code>. Matches Factorio 2.1 mid-run splitter input-priority rules.</td></tr>
+<tr><td><code>--belt-v2-gone-ghost</code> / <code>--belt-v2-turn-ghost</code></td><td><code>on</code> / <code>off</code>. Keeps items visible across underground/mined-belt patch ticks.</td></tr>
+<tr><td><code>--belt-v2-pick-now</code> / <code>--belt-v2-drop-now</code></td><td><code>on</code> / <code>on</code>. Shows player <code>F</code> pickups and <code>Z</code> drops immediately on v2.</td></tr>
+<tr><td><code>--inserter-pick=one|all</code></td><td><code>one</code>. Splits bulk inserter hands into one item per pick tick.</td></tr>
+<tr><td><code>/f3d-bs sched</code>, <code>sched_send</code>, <code>sched_noread</code></td><td>Bridge source schedule for drills/sources; <code>prove.sh</code> enables all three for bus gate runs.</td></tr>
+</table></div>
+<ul>
+<li><strong>C++ engine &amp; GPU tables:</strong> <code>client/native/belt_sim/src/lines_v2.h</code>, <code>lines_v2.cpp</code>, <code>lines_v2_wire.cpp</code>, <code>belt_lines_native.cpp</code>, <code>belt_lines_draw_gpu.cpp</code>.</li>
+<li><strong>Godot client &amp; shader:</strong> <code>client/scripts/world/belt_v2_adapter.gd</code>, <code>belt_lines_draw.gd</code>, <code>belt_lines_v2_gpu.gd</code>, <code>client/shaders/belt_lines_v2.gdshaderinc</code>.</li>
+<li><strong>Bridge mod:</strong> <code>mod/factorio-3d-bridge/scripts/belt_sim.lua</code>, <code>belt_sim_sched.lua</code>, <code>belt_sim_edge.lua</code>, <code>belt_sim_cert.lua</code>.</li>
+<li><strong>Removal manifest &amp; live plan:</strong> <code>docs/belt-v2/V1-REMOVAL-MANIFEST.md</code>, <code>docs/BELT-SIM-PLAN.md</code>, <code>docs/belt-v2/G1.md</code>–<code>G7.md</code>, <code>docs/tracker/plans/belt-v2.json</code>.</li>
+</ul>
+
+<script>
+(function(){
+var cv=document.getElementById('v2_cv'),cx=cv.getContext('2d'),play=true,tick=0;
+function col(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function step(){tick++;draw()}
+function draw(){
+ var w=cv.width,h=cv.height,mode=document.getElementById('v2_mode').value,load=document.getElementById('v2_load').value;
+ cx.clearRect(0,0,w,h);cx.font='13px system-ui,sans-serif';
+ var nItems=load==='bus'?16:5;
+ cx.fillStyle=col('--muted');
+ cx.fillText(mode==='v2'?'v2: 1 Line / 1 Block updates together (O(1) on packed runs) + compact sv/ef deltas':'v1: updates each item & lattice separately + frequent watched lane polls',20,24);
+ cx.strokeStyle=col('--line');cx.lineWidth=14;cx.beginPath();cx.moveTo(40,86);cx.lineTo(540,86);cx.stroke();
+ cx.beginPath();cx.moveTo(540,86);cx.lineTo(740,56);cx.stroke();
+ cx.beginPath();cx.moveTo(540,86);cx.lineTo(740,116);cx.stroke();
+ cx.fillStyle=col('--panel');cx.strokeStyle=col(mode==='v2'?'--accent2':'--accent');cx.lineWidth=2;
+ cx.fillRect(520,58,34,56);cx.strokeRect(520,58,34,56);
+ cx.fillStyle=col('--fg');cx.fillText('SPL',524,90);
+ cx.strokeStyle=col('--warn');cx.setLineDash([4,4]);cx.beginPath();cx.moveTo(740,32);cx.lineTo(740,140);cx.stroke();cx.setLineDash([]);
+ cx.fillStyle=col('--warn');cx.fillText('square edge',748,46);
+ var off=(tick*8)%40;
+ for(var i=0;i<nItems;i++){
+  var x=60+i*28+(mode==='v2'?off*0.5:off*0.5);
+  if(x>510)x-=450;
+  cx.fillStyle=col(mode==='v2'?'--accent2':'--accent');
+  cx.beginPath();cx.arc(x,86,7,0,Math.PI*2);cx.fill();
+ }
+ if(mode==='v2'){
+  cx.strokeStyle=col('--ok');cx.lineWidth=2;cx.strokeRect(48,68,462,36);
+  cx.fillStyle=col('--ok');cx.fillText('1 Block (offset shifts once/tick)',54,60);
+  cx.fillText('ef run [key, t, dist, ticks] at edge',748,88);
+ }else{
+  cx.fillStyle=col('--warn');cx.fillText(nItems+' per-item updates + lattice phase sync',54,60);
+  cx.fillText('ew / full sl polls across edge',748,88);
+ }
+ var bw=240,bx=40,by=170;
+ var cpuPct=mode==='v2'?(load==='bus'?0.28:0.14):(load==='bus'?0.82:0.32);
+ var netPct=mode==='v2'?(load==='bus'?0.30:0.12):(load==='bus'?0.88:0.35);
+ function bar(x,y,label,p,c){
+  cx.fillStyle=col('--muted');cx.fillText(label,x,y-6);
+  cx.fillStyle=col('--code');cx.fillRect(x,y,bw,14);
+  cx.fillStyle=col(c);cx.fillRect(x,y,bw*p,14);
+ }
+ bar(bx,by,'Sim + Lattice CPU work',cpuPct,mode==='v2'?'--ok':'--warn');
+ bar(bx+300,by,'Bridge polls & wire traffic',netPct,mode==='v2'?'--ok':'--warn');
+ bar(bx+600,by,'Target GPU frame budget (Wave 2)',mode==='v2'?0.68:0.56,mode==='v2'?'--accent':'--accent2');
+ document.getElementById('v2_stat').textContent='tick '+tick+' | '+(mode==='v2'?'1 block op, lock-free GPU tables':'N item ops + lattice + full reads');
+}
+document.getElementById('v2_mode').onchange=draw;
+document.getElementById('v2_load').onchange=draw;
+document.getElementById('v2_step').onclick=step;
+document.getElementById('v2_play').onclick=function(){play=!play;this.textContent=play?'Pause':'Play'};
+setInterval(function(){if(play)step()},150);
+draw();
+})();
+</script>
+</main></body></html>

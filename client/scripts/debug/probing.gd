@@ -35,6 +35,12 @@ static var slowest_message: Array = ["", 0]
 static func note_message(t: String, usec: int) -> void:
 	if on and usec > int(slowest_message[1]):
 		slowest_message = [t, usec]
+	if on and per_message:
+		prof["msg_" + t] = int(prof.get("msg_" + t, 0)) + usec
+
+
+## (--spike-log-all) Each message type's handling time summed into `prof` as msg_<type> too.
+static var per_message := false
 
 
 ## The calling thread's CPU time in µs (user + kernel; JobPoolNative.thread_cpu_usec), or -1 without the native

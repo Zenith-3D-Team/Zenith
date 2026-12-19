@@ -37,11 +37,16 @@ extends Node3D
 ## only when one comes, goes or sinks, so cells out of view (or out of a shadow split) cost nothing.
 ## Creature models get view LODs (model_lods.gd): the same vertices, so the shader's limbs still bend.
 
+## Only emitted when changing a loaded pack changes a registered walker's stride.
+signal stride_changed(unit: int, radians_per_tile: float)
+
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const CreatureModels := preload("res://scripts/world/creature_models.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const MoverRecords := preload("res://scripts/world/mover_records.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
@@ -165,6 +170,7 @@ class Layer:
 	var cell := Vector2i.ZERO
 	var mover := false  # its mesh is the model's copy with the mover shader
 	var walkers: Array[Creature] = []
+	var slots := PackedInt32Array()  # cached c.slot for walkers, kept in sync on _walk/_unwalk/clear
 	var buffer := PackedFloat32Array()  # the walkers' instances, as many as the MultiMesh holds
 	var posed := PackedFloat32Array()  # this frame's
 	var low := Vector3.INF  # the posed ones' origins' bounds this frame
@@ -269,6 +275,7 @@ var _overrides := {}  # unit -> Dictionary {pitch, roll, yaw_offset, offset, gai
 var _wounds := {}  # unit -> float (packed negative INSTANCE_CUSTOM.b; absent/0 when healthy)
 var _model_gen := -1
 var _source_meshes := {}  # model name -> Mesh last seen from ModelLibrary.mesh_for
+var _strides := LOOP_DISTANCE.duplicate()  # resolved once per model, shared by GPU and posed walks
 
 
 func clear() -> void:
@@ -277,6 +284,7 @@ func clear() -> void:
 	for cells: Dictionary in _layers.values():
 		for layer: Layer in cells.values():
 			layer.walkers.clear()
+			layer.slots.clear()
 			layer.dirty = true
 	_creatures.clear()
 	_posed.clear()
@@ -303,6 +311,8 @@ func corpse_count() -> int:
 ## Draws prototype `name` until removed: walking from record `slot` on the GPU (movers.gd writes it;
 ## gait() said it can), or with slot -1 at `node` (kept up to date by movers.gd), posed here.
 func add(unit: int, name: String, node: Node3D, slot := -1) -> void:
+	if slot < 0 and not _source_meshes.has(name) and ModelLibrary.ready(name):
+		_bind_source(name, ModelLibrary.mesh_for(name))
 	var c := Creature.new()
 	c.name = name
 	c.unit = unit
@@ -323,7 +333,7 @@ func add(unit: int, name: String, node: Node3D, slot := -1) -> void:
 func gait(name: String) -> Vector2:
 	if _mover_mesh(name) == null:
 		return Vector2.ZERO
-	return Vector2(TAU / float(LOOP_DISTANCE.get(name, DEFAULT_LOOP)), _scale_of(name))
+	return Vector2(TAU / float(_strides.get(name, DEFAULT_LOOP)), _scale_of(name))
 
 
 ## A walking creature's newest position (movers.gd, as its record is written): its instance moves to
@@ -359,6 +369,7 @@ func _walk(c: Creature) -> void:
 	c.walker = layer
 	c.index = layer.walkers.size()
 	layer.walkers.append(c)
+	layer.slots.push_back(c.slot)
 	_ensure(layer, layer.walkers.size())
 	var b := layer.buffer
 	var o := c.index * 16
@@ -394,10 +405,12 @@ func _unwalk(c: Creature) -> void:
 		var other: Creature = layer.walkers[last]
 		layer.walkers[c.index] = other
 		other.index = c.index
+		layer.slots[c.index] = other.slot
 		var b := layer.buffer
 		for k in 16:
 			b[c.index * 16 + k] = b[last * 16 + k]
 	layer.walkers.resize(last)
+	layer.slots.resize(last)
 	layer.dirty = true
 	layer.mv_settle = maxi(layer.mv_settle, 1)
 	c.walker = null
@@ -447,7 +460,7 @@ func _mover_mesh(model: String) -> ArrayMesh:
 	if not pose_source.is_valid() or not ModelLibrary.ready(model):
 		return null
 	var mesh := ModelLibrary.mesh_for(model) as ArrayMesh
-	_source_meshes[model] = mesh
+	_bind_source(model, mesh)
 	var base := CreatureModels.base_model(model)
 	var out: ArrayMesh = null
 	if mesh != null and CreatureModels.rig(model if base == "" else base).get("mode", "") == "walk":
@@ -456,7 +469,7 @@ func _mover_mesh(model: String) -> ArrayMesh:
 		for i in mesh.get_surface_count():
 			var material := mesh.surface_get_material(i) as ShaderMaterial
 			var alpha := material != null and material.shader == ModelLibrary.FactorioAlphaShader
-			if material == null or not (alpha or material.shader == ModelLibrary.FactorioShader) \
+			if material == null or not (alpha or OpaqueFade.base_of(material.shader) == ModelLibrary.FactorioShader) \
 					or mesh.surface_get_primitive_type(i) != Mesh.PRIMITIVE_TRIANGLES:
 				out = null
 				break
@@ -466,7 +479,7 @@ func _mover_mesh(model: String) -> ArrayMesh:
 			kept.append(arrays)
 			out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, mesh.surface_get_format(i) & ModelLods.CUSTOM_FORMATS)
 			var copy := ModelLods.copy_material(material)
-			copy.shader = MoverAlphaShader if alpha else MoverShader
+			copy.shader = MoverAlphaShader if alpha else OpaqueFade.opaque(MoverShader)  # (nothing fades a mover)
 			out.surface_set_material(i, copy)
 			out.surface_set_name(i, mesh.surface_get_name(i))
 		if out != null:
@@ -985,24 +998,69 @@ func _build_cell(cell: CorpseCell, key: Vector2i) -> void:
 	var puddles: Array[PackedFloat32Array] = []
 	puddles.resize(PUDDLE_VARIATIONS)
 	var waiting := false
-	for corpse: Corpse in cell.corpses:
-		var has_mesh := corpse.model != ""
-		if has_mesh and not _has_model(corpse.model):
-			waiting = waiting or not _missing.has(corpse.model)
-			continue
-		waiting = waiting or (puddles_coming and corpse.puddle >= 0)
-		var xf := corpse.xform
-		var sink := clampf((_clock - corpse.born - corpse.life) / CORPSE_SINK, 0.0, 1.0)
-		xf.origin.y -= sink * 0.6
-		if has_mesh:
-			if not by_model.has(corpse.model):
-				by_model[corpse.model] = PackedFloat32Array()
-			_append_instance(by_model[corpse.model], xf, 0.0, 0.0)
-		if corpse.puddle >= 0 and corpse.puddle < _puddle_meshes.size() and sink < 1.0:
-			var at := corpse.xform.origin
-			var k := corpse.size * (1.0 - sink)
-			var lift := _puddle_lift(at)
-			puddles[corpse.puddle].append_array([k, 0.0, 0.0, at.x, 0.0, 1.0, 0.0, lift, 0.0, 0.0, k, at.z])
+	var nat := MoverRecords.native()
+	if nat != null:
+		var model_names: Array[String] = []
+		var model_to_idx := {}
+		var xf_arr: Array = []
+		var born_arr := PackedFloat32Array()
+		var life_arr := PackedFloat32Array()
+		var midx_arr := PackedInt32Array()
+		var pidx_arr := PackedInt32Array()
+		var size_arr := PackedFloat32Array()
+		var lift_arr := PackedFloat32Array()
+		for corpse: Corpse in cell.corpses:
+			var has_mesh := corpse.model != ""
+			if has_mesh and not _has_model(corpse.model):
+				waiting = waiting or not _missing.has(corpse.model)
+				continue
+			waiting = waiting or (puddles_coming and corpse.puddle >= 0)
+			var mi := -1
+			if has_mesh:
+				var mv: Variant = model_to_idx.get(corpse.model)
+				if mv == null:
+					mi = model_names.size()
+					model_names.append(corpse.model)
+					model_to_idx[corpse.model] = mi
+				else:
+					mi = int(mv)
+			var pi := corpse.puddle if (corpse.puddle >= 0 and corpse.puddle < _puddle_meshes.size()) else -1
+			xf_arr.append(corpse.xform)
+			born_arr.push_back(corpse.born)
+			life_arr.push_back(corpse.life)
+			midx_arr.push_back(mi)
+			pidx_arr.push_back(pi)
+			size_arr.push_back(corpse.size)
+			lift_arr.push_back(_puddle_lift(corpse.xform.origin) if pi >= 0 else 0.0)
+		if not xf_arr.is_empty():
+			var packed: Array = nat.creature_pack_corpses_and_puddles(xf_arr, born_arr, life_arr, midx_arr, pidx_arr, size_arr, lift_arr, model_names.size(), PUDDLE_VARIATIONS, _clock, CORPSE_SINK)
+			var mbufs: Array = packed[0]
+			var pbufs: Array = packed[1]
+			for mi in model_names.size():
+				var mb: PackedFloat32Array = mbufs[mi]
+				if not mb.is_empty():
+					by_model[model_names[mi]] = mb
+			for pv in PUDDLE_VARIATIONS:
+				puddles[pv] = pbufs[pv]
+	else:
+		for corpse: Corpse in cell.corpses:
+			var has_mesh := corpse.model != ""
+			if has_mesh and not _has_model(corpse.model):
+				waiting = waiting or not _missing.has(corpse.model)
+				continue
+			waiting = waiting or (puddles_coming and corpse.puddle >= 0)
+			var xf := corpse.xform
+			var sink := clampf((_clock - corpse.born - corpse.life) / CORPSE_SINK, 0.0, 1.0)
+			xf.origin.y -= sink * 0.6
+			if has_mesh:
+				if not by_model.has(corpse.model):
+					by_model[corpse.model] = PackedFloat32Array()
+				_append_instance(by_model[corpse.model], xf, 0.0, 0.0)
+			if corpse.puddle >= 0 and corpse.puddle < _puddle_meshes.size() and sink < 1.0:
+				var at := corpse.xform.origin
+				var k := corpse.size * (1.0 - sink)
+				var lift := _puddle_lift(at)
+				puddles[corpse.puddle].append_array([k, 0.0, 0.0, at.x, 0.0, 1.0, 0.0, lift, 0.0, 0.0, k, at.z])
 	cell.dirty = waiting  # a model still being made on a worker thread: built again next frame
 	var bounds := AABB(Vector3(key.x * CORPSE_CELL - 4.0, -1.0, key.y * CORPSE_CELL - 4.0), Vector3(CORPSE_CELL + 8.0, 6.0, CORPSE_CELL + 8.0))
 	for model in cell.layers:
@@ -1057,8 +1115,12 @@ static func _fill(mm: MultiMesh, b: PackedFloat32Array, stride: int) -> void:
 		return
 	var full := b
 	if mm.instance_count > n:
-		full = b.duplicate()
-		full.resize(mm.instance_count * stride)
+		var nat := MoverRecords.native()
+		if nat != null:
+			full = nat.pad_mm_buffer(b, mm.instance_count, stride)
+		else:
+			full = b.duplicate()
+			full.resize(mm.instance_count * stride)
 	mm.buffer = full
 	mm.visible_instance_count = n
 
@@ -1101,7 +1163,7 @@ func _step(c: Creature, delta: float, focus: Vector3, reported: bool) -> bool:
 	c.last = pos
 	var speed := moved / maxf(delta, 0.0001)
 	c.speed = lerpf(c.speed, speed, 1.0 - exp(-delta * 10.0))
-	var loop: float = LOOP_DISTANCE.get(c.name, DEFAULT_LOOP)
+	var loop: float = _strides.get(c.name, DEFAULT_LOOP)
 	c.phase = fposmod(c.phase + (moved / loop * gait_mul + IDLE_LOOPS * delta) * TAU, TAU)
 	c.still = c.still + delta if c.speed < STILL_SPEED else 0.0
 	var family := "spitter" if c.name.contains("spitter") else "biter"
@@ -1221,11 +1283,11 @@ func _poll_puddles() -> bool:
 	if _puddle_task == -2:
 		return false
 	if _puddle_task == -1:
-		_puddle_task = RtMarks.add_task(_load_puddles.bind(ItemIcons.factorio_data_dir(), _puddle_images), false, "blood puddles")
+		_puddle_task = JobPool.task(_load_puddles.bind(ItemIcons.factorio_data_dir(), _puddle_images), JobPool.FAR, "blood puddles", null, "tex")
 		return true
-	if not WorkerThreadPool.is_task_completed(_puddle_task):
+	if not JobPool.task_done(_puddle_task, "tex"):
 		return true
-	WorkerThreadPool.wait_for_task_completion(_puddle_task)
+	JobPool.task_finish(_puddle_task, "tex")
 	_puddle_task = -2
 	for image: Image in _puddle_images:
 		# The textures themselves are made here: made on the worker, with the renderer on its
@@ -1260,7 +1322,7 @@ static func _load_puddles(data_dir: String, out: Array) -> void:
 
 func _exit_tree() -> void:
 	if _puddle_task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_puddle_task)
+		JobPool.task_finish(_puddle_task, "tex")
 		_puddle_task = -2
 
 
@@ -1299,6 +1361,11 @@ func _posed_body(xf: Transform3D, pose_model: String, amount: float, k: float) -
 	var fall := _fall(pose_model)
 	if fall.is_empty() or amount <= 0.0:
 		return xf
+	var nat := MoverRecords.native()
+	if nat != null:
+		var pose_key := str(fall.get("_key", ""))
+		if pose_key != "":
+			return nat.creature_posed_body(xf, pose_key, amount, k)
 	var at: Vector3 = fall["at"] * k
 	var to: Vector3 = fall["to"] * k
 	var turn := Basis(Quaternion.IDENTITY.slerp(fall["turn"], amount)).scaled(Vector3.ONE * lerpf(1.0, fall["scale"], amount))
@@ -1342,15 +1409,20 @@ func _fall(corpse: String) -> Dictionary:
 		var text := FileAccess.get_file_as_string(POSES_PATH)
 		var parsed = JSON.parse_string(text) if text != "" else null
 		if parsed is Dictionary:
+			var nat := MoverRecords.native()
 			for key in parsed:
 				var e: Dictionary = parsed[key]
 				var a: Array = e.get("at", [0, 0, 0])
 				var b: Array = e.get("to", [0, 0, 0])
 				var q: Array = e.get("turn", [0, 0, 0, 1])
-				_falls[key] = {"at": Vector3(float(a[0]), float(a[1]), float(a[2])),
-					"to": Vector3(float(b[0]), float(b[1]), float(b[2])),
-					"turn": Quaternion(float(q[0]), float(q[1]), float(q[2]), float(q[3])).normalized(),
-					"scale": float(e.get("scale", 1.0))}
+				var at_v := Vector3(float(a[0]), float(a[1]), float(a[2]))
+				var to_v := Vector3(float(b[0]), float(b[1]), float(b[2]))
+				var turn_q := Quaternion(float(q[0]), float(q[1]), float(q[2]), float(q[3])).normalized()
+				var sc_f := float(e.get("scale", 1.0))
+				var key_s := str(key)
+				_falls[key] = {"at": at_v, "to": to_v, "turn": turn_q, "scale": sc_f, "_key": key_s}
+				if nat != null:
+					nat.register_creature_pose(key_s, at_v, to_v, turn_q, sc_f)
 	# Asked every frame for every biting, spitting or dying creature: each name looked up once.
 	var known: Variant = _fall_names.get(corpse)
 	if known != null:
@@ -1512,7 +1584,7 @@ func _new_layer(model: String) -> MultiMeshInstance3D:
 		mesh = ModelLibrary.mesh_for(model)
 		mark_rigid(mesh)  # drawn by its instance transform: lifted whole by its origin
 	if not _source_meshes.has(model):
-		_source_meshes[model] = ModelLibrary.mesh_for(model)
+		_bind_source(model, ModelLibrary.mesh_for(model))
 	ModelLods.request_view_lods(mesh as ArrayMesh)
 	mm.mesh = ModelLods.lod_copy(mesh) if ModelLods.lod_copy(mesh) != null else mesh
 	mmi.multimesh = mm
@@ -1520,18 +1592,30 @@ func _new_layer(model: String) -> MultiMeshInstance3D:
 	return mmi
 
 
+func _bind_source(model: String, mesh: Mesh) -> void:
+	_source_meshes[model] = mesh
+	var stride := float(LOOP_DISTANCE.get(model, DEFAULT_LOOP))
+	if mesh != null and mesh.has_meta(CreatureModels.STRIDE_META):
+		stride = float(mesh.get_meta(CreatureModels.STRIDE_META))
+	_strides[model] = stride
+
+
 ## Reloads any creature or corpse layer whose underlying ModelLibrary mesh changed (e.g. a model
 ## pack switch or add-on transient pack override).
 func _refresh_models() -> void:
 	_model_gen = ModelLibrary.generation
 	_missing.clear()
+	var changed_strides := {}
 	for model: String in _source_meshes.keys():
 		if not ModelLibrary.ready(model):
 			continue
 		var fresh := ModelLibrary.mesh_for(model)
 		if fresh == _source_meshes[model]:
 			continue
-		_source_meshes[model] = fresh
+		var before := float(_strides.get(model, DEFAULT_LOOP))
+		_bind_source(model, fresh)
+		if before != float(_strides[model]):
+			changed_strides[model] = TAU / float(_strides[model])
 		_mover_meshes.erase(model)
 		var mover_mesh := _mover_mesh(model)
 		var active_mesh: Mesh = mover_mesh if mover_mesh != null else fresh
@@ -1553,6 +1637,12 @@ func _refresh_models() -> void:
 			for cell: CorpseCell in _cells.values():
 				if cell.layers.has(model):
 					(cell.layers[model] as MultiMeshInstance3D).multimesh.mesh = cmesh
+	# Update stored GPU coefficients once on a pack change, including walkers
+	# temporarily posed here. No actor scan on ordinary model loads.
+	if not changed_strides.is_empty():
+		for c: Creature in _creatures.values():
+			if c.slot >= 0 and changed_strides.has(c.name):
+				stride_changed.emit(c.unit, float(changed_strides[c.name]))
 
 
 ## Swaps a layer to its mesh's copy with view LODs once that is made (ModelLods.request_view_lods);
@@ -1619,8 +1709,8 @@ func _flush(focus: Vector3, delta := 0.0) -> void:
 			_ensure(layer, total)
 			var mv_busy := false
 			if want_mv and walkers > 0:
-				var active_now := _any_walker_active(layer, c_even, c_odd, inv_rate) if mv_skip_idle else true
-				var need_mv := not mv_skip_idle or not _mv_active or layer.dirty or layer.mv_settle > 0 or active_now
+				var active_now: bool = records.batch_any_active(layer.slots, walkers, c_even, c_odd, inv_rate) if mv_skip_idle else true
+				var need_mv: bool = not mv_skip_idle or not _mv_active or layer.dirty or layer.mv_settle > 0 or active_now
 				if need_mv:
 					if active_now:
 						layer.mv_settle = 2
@@ -1628,53 +1718,46 @@ func _flush(focus: Vector3, delta := 0.0) -> void:
 						layer.mv_settle = maxi(layer.mv_settle, 1)
 					else:
 						layer.mv_settle -= 1
-					var nat := MoverRecords.native()
-					if nat != null:
-						var slots := PackedInt32Array()
-						slots.resize(walkers)
-						for i in walkers:
-							slots[i] = (layer.walkers[i] as Creature).slot
-						layer.buffer = nat.write_xforms(records.data, slots, walkers, layer.buffer, c_even, c_odd, inv_rate, 1)
-					else:
-						var wb := layer.buffer
-						for i in walkers:
-							var w: Creature = layer.walkers[i]
-							var wo := i * 16
-							records.write_xform(w.slot, wb, wo, c_even, c_odd, inv_rate)
-							wb[wo + 12] = 0.0
-							wb[wo + 13] = 1.0
-							wb[wo + 14] = float(w.slot + 1)
-							wb[wo + 15] = 1.0
+					layer.buffer = records.batch_write_xforms(layer.slots, walkers, layer.buffer, c_even, c_odd, inv_rate, 1)
 					layer.dirty = true
 				mv_busy = not mv_skip_idle or layer.mv_settle > 0 or active_now
 			elif _mv_active and not want_mv and walkers > 0:
 				layer.mv_settle = 0
-				var wb := layer.buffer
-				var centre := (Vector2(layer.cell) + Vector2(0.5, 0.5)) * LIVE_CELL
-				for i in walkers:
-					var w: Creature = layer.walkers[i]
-					var wo := i * 16
-					wb[wo] = 1.0
-					wb[wo + 1] = 0.0
-					wb[wo + 2] = 0.0
-					wb[wo + 3] = centre.x
-					wb[wo + 4] = 0.0
-					wb[wo + 5] = 1.0
-					wb[wo + 6] = 0.0
-					wb[wo + 7] = 0.0
-					wb[wo + 8] = 0.0
-					wb[wo + 9] = 0.0
-					wb[wo + 10] = 1.0
-					wb[wo + 11] = centre.y
-					wb[wo + 12] = 0.0
-					wb[wo + 13] = 0.0
-					wb[wo + 14] = float(w.slot + 1)
-					wb[wo + 15] = 1.0
+				var nat := MoverRecords.native()
+				if nat != null:
+					layer.buffer = nat.pack_creature_walkers_identity(layer.slots, walkers, cell.x, cell.y, LIVE_CELL, layer.buffer)
+				else:
+					var wb := layer.buffer
+					var centre := (Vector2(layer.cell) + Vector2(0.5, 0.5)) * LIVE_CELL
+					for i in walkers:
+						var w: Creature = layer.walkers[i]
+						var wo := i * 16
+						wb[wo] = 1.0
+						wb[wo + 1] = 0.0
+						wb[wo + 2] = 0.0
+						wb[wo + 3] = centre.x
+						wb[wo + 4] = 0.0
+						wb[wo + 5] = 1.0
+						wb[wo + 6] = 0.0
+						wb[wo + 7] = 0.0
+						wb[wo + 8] = 0.0
+						wb[wo + 9] = 0.0
+						wb[wo + 10] = 1.0
+						wb[wo + 11] = centre.y
+						wb[wo + 12] = 0.0
+						wb[wo + 13] = 0.0
+						wb[wo + 14] = float(w.slot + 1)
+						wb[wo + 15] = 1.0
 				layer.dirty = true
 			if posed > 0:
-				var b := layer.buffer.slice(0, walkers * 16)
-				b.append_array(layer.posed)
-				b.resize(mm.instance_count * 16)
+				var nat := MoverRecords.native()
+				var b: PackedFloat32Array
+				if nat != null:
+					b = nat.combine_creature_layer_buf(layer.buffer, walkers, layer.posed, mm.instance_count)
+				else:
+					b = layer.buffer.slice(0, walkers * 16)
+					b.append_array(layer.posed)
+					b.resize(mm.instance_count * 16)
 				RenderingServer.multimesh_set_buffer(mm.get_rid(), b)
 				mv_uploads += 1
 				layer.dirty = false
@@ -1719,35 +1802,3 @@ func _flush(focus: Vector3, delta := 0.0) -> void:
 		var layers: Dictionary = g[0]
 		(layers[g[1]] as Layer).mmi.queue_free()
 		layers.erase(g[1])
-
-
-func _any_walker_active(layer: Layer, c_even: float, c_odd: float, inv_rate: float) -> bool:
-	var d := records.data
-	var d_size := d.size()
-	for w in layer.walkers:
-		var slot: int = w.slot
-		if slot < 0:
-			continue
-		var o := slot * MoverRecords.FLOATS
-		if o + 28 >= d_size:
-			return true
-		var flags := int(d[o + 12])
-		var now := c_odd if (flags & MoverRecords.ODD) != 0 else c_even
-		var after := maxf(now - d[o + 15], 0.0)
-		if after < 2.0:
-			return true
-		var since3 := after * inv_rate
-		if absf(wrapf(d[o + 16] - d[o + 17], -PI, PI)) * exp(-MoverRecords.TURN_RATE * since3) > 1e-4:
-			return true
-		var l0: float = d[o + 24]
-		var g0: float = d[o + 25]
-		var gg: float = d[o + 26]
-		var gap := move_toward(g0, gg, after * (d[o + 28] if gg > g0 else 1.0))
-		var want := maxf(2.0 * gap, d[o + 27] + gap)
-		var lag := minf(l0 + 0.5 * after, want) if want >= l0 else maxf(l0 - after, want)
-		var drawn := now - lag
-		var span3: float = d[o + 11] - d[o + 10]
-		var end_drawn: float = d[o + 10] + d[o + 23] * span3 if span3 > 1e-4 else d[o + 11]
-		if drawn < end_drawn:
-			return true
-	return false

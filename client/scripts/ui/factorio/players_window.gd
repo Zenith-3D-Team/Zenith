@@ -7,17 +7,32 @@ extends Control
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
+const Switches := preload("res://scripts/switches.gd")
 
 ## Factorio counts a player as away after 5 minutes without input.
 const AFK_TICKS := 5 * 60 * 60
+
+## --players-window-lazy=on|off: defer rebuilding the hidden players GridContainer until the window is opened.
+static var lazy_refresh := true
 
 var model: UiModel
 
 var _title: Label
 var _table := GridContainer.new()
+var _dirty := false
+
+
+static func read_flags(args: PackedStringArray) -> void:
+	lazy_refresh = true
+	for a in args:
+		if a == "--players-window-lazy=off":
+			lazy_refresh = false
+		elif a == "--players-window-lazy=on":
+			lazy_refresh = true
 
 
 func _ready() -> void:
+	read_flags(Switches.args())
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	visible = false
@@ -56,9 +71,18 @@ func toggle() -> void:
 		_refresh()
 
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED and visible and _dirty:
+		_refresh()
+
+
 func _refresh() -> void:
 	if model == null or not is_inside_tree():
 		return
+	if lazy_refresh and not visible:
+		_dirty = true
+		return
+	_dirty = false
 	for c in _table.get_children():
 		_table.remove_child(c)
 		c.queue_free()

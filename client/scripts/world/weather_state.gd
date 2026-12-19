@@ -282,8 +282,10 @@ static func push_globals(space := false) -> void:
 				min_z = minf(min_z, z - max_r)
 				max_x = maxf(max_x, x + max_r)
 				max_z = maxf(max_z, z + max_r)
-			_imp_image.set_data(MAX_IMPULSES, 2, false, Image.FORMAT_RGBAF, _imp_data.to_byte_array())
-			_imp_tex.update(_imp_image)
+			var imp_img := Image.create_from_data(MAX_IMPULSES, 2, false, Image.FORMAT_RGBAF, _imp_data.to_byte_array())
+			if imp_img != null and not imp_img.is_empty():
+				_imp_image = imp_img
+				_imp_tex.update(imp_img)
 			imp_info = Vector4(float(live), _imp_clock, _imp_strength, 1.0)
 			imp_bounds = Vector4(min_x, min_z, max_x, max_z)
 			_imp_was_active = true

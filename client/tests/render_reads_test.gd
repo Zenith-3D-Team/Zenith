@@ -74,7 +74,10 @@ func _initialize() -> void:
 	RenderReads.old = false
 
 	var st := ChunkView.LodState.new()
-	check(st.paint == Color.WHITE and st.paint_from == 0.0, "LodState keeps the paint for the cross-fade (none at first)")
+	check(st.paint == Color(1.0, 1.0, 1.0, 0.0) and st.paint_from == -1000.0 and st.paint.a == 0.0,
+		"LodState keeps the paint for the cross-fade (none at first)")
+	st.paint = Color(1.0, 1.0, 1.0, 1.0)
+	check(st.paint.a > 0.0, "LodState painted alpha > 0 distinguishes white paint from unpainted")
 	check(ChunkView.lod_no_readback, "the cross-fade copies the kept paint by default")
 
 	check(RenderStats.steps().is_empty(), "render stages: none headless")

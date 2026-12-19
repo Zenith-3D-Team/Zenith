@@ -80,6 +80,9 @@ F.take_sent()
 
 # --- sched_seek_lean -----------------------------------------------------------------------------------------------
 sl_opt("sched on")
+sl_opt("sched_world off")
+sl_opt("sched_noread off")
+sl_opt("mach_anchor off")
 sl_opt("sched_mach on")
 sl_opt("sched_send on")
 r0, i0 = sl_c("sm_seek_reads"), sl_c("sm_idle")
@@ -157,7 +160,7 @@ sl_run(300)
 check(sl_c("sched_checks") - c0 > 10 and lua.eval("storage.f3d.bs.shed") is None,
       f"sched_shed off: as before, checks go on at pressure 14 ({sl_c('sched_checks') - c0} in 300 ticks)")
 sl_pin[0] = None
-for name in ("sched_shed", "sched_send", "sched_mach", "sched"):
+for name in ("sched_shed", "sched_send", "sched_mach", "mach_anchor", "sched_world", "sched_noread", "sched"):
     sl_opt(name + " default")
 send({"t": "bye"}, port=sl_port2)
 lua.execute("storage.f3d_gov = nil")

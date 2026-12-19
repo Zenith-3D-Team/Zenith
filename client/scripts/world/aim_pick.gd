@@ -16,6 +16,11 @@ const ChunkView := preload("res://scripts/world/chunk_view.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const Switches := preload("res://scripts/switches.gd")
+
+## Reusable physics raycast objects for Godot 4.8's zero-alloc `intersect_ray_into`.
+static var _ray_query: PhysicsRayQueryParameters3D = null
+static var _ray_result: RefCounted = null
 
 ## Things that lie under everything else (ore, tile ghosts) are this high, so what stands on them is
 ## met first; a remnant is the building flattened (model_library.gd REMNANT_SQUASH).
@@ -26,6 +31,41 @@ const TIE := 0.01
 
 ## Prototype name -> its model's top (tiles), once its model is in.
 static var _heights := {}
+static var _synced_store_id := 0
+static var _synced_cache_n := -1
+static var _synced_proto_ver := -1
+
+
+## Mirrors any newly cached model heights into WorldStoreNative so C++ pick_ray and stand_height_at
+## use exact model AABB tops.
+static func sync_heights(world: WorldMirror) -> void:
+	if world == null or world._store == null:
+		return
+	world._sync_protos()
+	var sid: int = world._store.get_instance_id()
+	var cache_n: int = ModelLibrary._cache.size()
+	var pver: int = world.protos.version
+	if sid == _synced_store_id and cache_n == _synced_cache_n and pver == _synced_proto_ver:
+		return
+	_synced_store_id = sid
+	_synced_cache_n = cache_n
+	_synced_proto_ver = pver
+	for p: ProtoDB.EntityProto in world.protos.entities.values():
+		if p == null or ModelLibrary.hidden(p.name):
+			continue
+		if p.type == "resource" or p.type == "tile-ghost" or ModelLibrary.REMNANT_TYPES.has(p.type):
+			continue
+		var h := -1.0
+		var known: Variant = _heights.get(p.name)
+		if known != null:
+			h = float(known)
+		else:
+			var mesh: Mesh = ModelLibrary._cache.get(p.name)
+			if mesh != null:
+				h = maxf(mesh.get_aabb().end.y, FLAT)
+				_heights[p.name] = h
+		if h >= 0.0:
+			world._store.set_proto_height(p.id, h)
 
 
 ## The entity the ray from `from` along `dir` meets first within `limit` tiles of it:
@@ -35,75 +75,17 @@ static var _heights := {}
 static func pick(world: WorldMirror, from: Vector3, dir: Vector3, limit: float) -> Array:
 	if world == null or limit <= 0.0:
 		return []
-	dir = dir.normalized()
-	var cell_size := WorldMirror.PICK_CELL
-	var reach := world._pick_reach()
-	var o := Vector2(from.x, from.z)
-	var flat := Vector2(dir.x, dir.z)
-	var cell := Vector2i(floori(o.x / cell_size), floori(o.y / cell_size))
-	var step := Vector2i(1 if flat.x > 0.0 else -1, 1 if flat.y > 0.0 else -1)
-	# Amanatides and Woo: where (in distance along the ray) its ground track crosses the next column
-	# and row of squares, and how far apart they are.
-	var t_next := Vector2(INF, INF)
-	var t_delta := Vector2(INF, INF)
-	if absf(flat.x) > 1e-6:
-		t_delta.x = cell_size / absf(flat.x)
-		t_next.x = ((cell.x + (1 if flat.x > 0.0 else 0)) * cell_size - o.x) / flat.x
-	if absf(flat.y) > 1e-6:
-		t_delta.y = cell_size / absf(flat.y)
-		t_next.y = ((cell.y + (1 if flat.y > 0.0 else 0)) * cell_size - o.y) / flat.y
-	var best: Array = []
-	var best_t := limit
-	var best_area := INF
-	var seen := {}
-	var t_cell := 0.0
-	var cells := 0
-	var max_cells := int(limit * flat.length() / cell_size) * 2 + 4
-	while t_cell <= best_t + TIE and cells < max_cells:
-		cells += 1
-		var centre := (Vector2(cell) + Vector2(0.5, 0.5)) * cell_size
-		var home := WorldMirror.chunk_of(centre)
-		# As pick(): a neighbour's entities reach the square only if it is within `reach` of that chunk.
-		var local := centre - Vector2(home * WorldMirror.CHUNK)
-		var far := WorldMirror.CHUNK - reach
-		for dy in range(-1 if local.y < reach else 0, (1 if local.y > far else 0) + 1):
-			for dx in range(-1 if local.x < reach else 0, (1 if local.x > far else 0) + 1):
-				var cv: ChunkView = world.chunks.get(home + Vector2i(dx, dy))
-				if cv == null:
-					continue
-				for entry: Array in world._pick_grid(cv).get(cell, []):
-					var r: WorldMirror.Rec = entry[0]
-					var id := r.get_instance_id()
-					if seen.has(id):
-						continue
-					seen[id] = true
-					var rect: Rect2 = entry[1]
-					if rect.size.x < 0.01 or rect.size.y < 0.01 or r.extra.has("hid"):
-						continue
-					var top := height_of(world, r)
-					if top <= 0.0:
-						continue
-					var base := GroundHeight.at(r.pos.x, r.pos.y)
-					var hit := ray_box(from, dir, Vector3(rect.position.x, base, rect.position.y),
-						Vector3(rect.end.x, base + top, rect.end.y))
-					if hit.is_empty():
-						continue
-					var t: float = hit[0]
-					var area := float(entry[2])
-					var better := t <= limit if best.is_empty() else (t < best_t - TIE or (t <= best_t + TIE and area < best_area))
-					if better:
-						best_t = t
-						best_area = area
-						best = [r, t, from + dir * t, hit[1], rect]
-		if t_next.x < t_next.y:
-			t_cell = t_next.x
-			t_next.x += t_delta.x
-			cell.x += step.x
-		else:
-			t_cell = t_next.y
-			t_next.y += t_delta.y
-			cell.y += step.y
-	return best
+	if world._store != null and world._store.entity_count() > 0:
+		sync_heights(world)
+		var gh_cb := Callable(GroundHeight, &"at") if GroundHeight.is_on() else Callable()
+		var hit: Array = world._store.pick_ray(from, dir, limit, gh_cb)
+		if hit.is_empty():
+			return []
+		var rec: WorldMirror.Rec = world._rec_from_store_id(int(hit[0]))
+		if rec == null:
+			return []
+		return [rec, hit[1], hit[2], hit[3], hit[4]]
+	return []
 
 
 ## How tall an entity is drawn (tiles above the ground under it): its model's top once the model is
@@ -163,3 +145,58 @@ static func ray_box(from: Vector3, dir: Vector3, lo: Vector3, hi: Vector3) -> Ar
 	if t0 < 0.0:
 		return []
 	return [t0, normal]
+
+
+## True when Godot 4.8's zero-alloc `intersect_ray_into` is used (`--raycast-into`, not `=off`).
+static func raycast_into_active() -> bool:
+	return Switches.on("--raycast-into")
+
+
+static func _ensure_ray_query() -> PhysicsRayQueryParameters3D:
+	if _ray_query == null:
+		_ray_query = PhysicsRayQueryParameters3D.new()
+	return _ray_query
+
+
+static func _ensure_ray_result() -> RefCounted:
+	if _ray_result == null:
+		_ray_result = ClassDB.instantiate(&"PhysicsIntersectRayResult3D") as RefCounted
+	return _ray_result
+
+
+## Zero-allocation physics raycast into caller-owned `out` Dictionary (Godot 4.8's `intersect_ray_into`),
+## or `intersect_ray` as before with `--raycast-into=off`.
+static func physics_raycast_into(space_state: Object, from: Vector3, to: Vector3, out: Dictionary, collision_mask: int = 0xFFFFFFFF, exclude: Array[RID] = []) -> bool:
+	out.clear()
+	if space_state == null:
+		return false
+	var q := _ensure_ray_query()
+	q.from = from
+	q.to = to
+	q.collision_mask = collision_mask
+	q.exclude = exclude
+	if raycast_into_active():
+		var res := _ensure_ray_result()
+		var hit: bool = bool(space_state.call(&"intersect_ray_into", q, res))
+		if not hit:
+			return false
+		out["position"] = res.get(&"position")
+		out["normal"] = res.get(&"normal")
+		out["collider_id"] = int(res.get(&"collider_id"))
+		out["collider"] = res.get(&"collider")
+		out["rid"] = res.get(&"collider_rid")
+		out["shape"] = int(res.get(&"collider_shape"))
+		out["face_index"] = int(res.get(&"collider_face_index"))
+		return true
+	var fallback_res: Variant = space_state.call(&"intersect_ray", q)
+	if fallback_res is Dictionary and not (fallback_res as Dictionary).is_empty():
+		out.merge(fallback_res as Dictionary, true)
+		return true
+	return false
+
+
+## Convenience physics raycast returning a Dictionary (or `{}` on miss).
+static func physics_raycast(space_state: Object, from: Vector3, to: Vector3, collision_mask: int = 0xFFFFFFFF, exclude: Array[RID] = []) -> Dictionary:
+	var out: Dictionary = {}
+	physics_raycast_into(space_state, from, to, out, collision_mask, exclude)
+	return out

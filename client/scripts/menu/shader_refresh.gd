@@ -65,6 +65,7 @@ const Switches := preload("res://scripts/switches.gd")
 const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
 
 const BUILD_FILE := "user://build-stamp.txt"
+const HASHES_FILE := "user://shader-hashes.json"
 const BAKED_HASH_FILE := "res://data/shader_stamp.txt"
 const CACHE_DIRS := ["user://shader_cache", "user://vulkan", "user://d3d12"]
 ## Past this the caches are deleted with the next new stamp (about 600 MB; a full warm-up writes ~150-250 MB).
@@ -72,6 +73,7 @@ const CACHE_CAP_BYTES := 600 * 1024 * 1024
 
 ## Test overrides (leave at defaults in normal runs).
 static var build_file_override := ""
+static var hashes_file_override := ""
 static var cache_dirs_override: Array[String] = []
 static var user_args_override: Variant = null
 static var headless_override := -1
@@ -86,6 +88,23 @@ static var variants_override := ""
 
 ## The restarted process this one waits for (0: none).
 static var child_pid := 0
+
+static var _cached_stamp := ""
+static var _has_cached_stamp := false
+static var _cached_addon_dirs: Array[String] = []
+static var _has_cached_addon_dirs := false
+
+
+## Clears process-lifetime memoized stamp and add-on shader directories (for unit tests).
+static func reset_cache() -> void:
+	_cached_stamp = ""
+	_has_cached_stamp = false
+	_cached_addon_dirs = []
+	_has_cached_addon_dirs = false
+
+
+static func _can_use_cache() -> bool:
+	return addon_roots_override == null and user_args_override == null and template_override == -1 and baked_hash_file_override == ""
 
 
 ## Called early during startup (boot.gd / main.gd). True when a new process was started: this one
@@ -146,6 +165,9 @@ static func restart_if_new_build() -> bool:
 			failed.append(d)
 	if failed.is_empty():
 		_write_build_file(build_file, stamp, 0, "", engine)
+		var hf := _globalize(_hashes_file())
+		if FileAccess.file_exists(hf):
+			DirAccess.remove_absolute(hf)
 	else:
 		printerr("[shader-refresh] couldn't delete cache dir(s) (%s); keeping old stamp so next start retries" % ", ".join(failed))
 	var args := OS.get_cmdline_args()
@@ -254,7 +276,68 @@ static func mark_warmed() -> void:
 		return
 	if _has_user_arg("--shader-refresh-clean-failed"):
 		return
-	_write_build_file(_build_file(), build_stamp(), 1, current_driver(), engine_id(), variants_id())
+	var drv := current_driver()
+	var eng := engine_id()
+	var vars := variants_id()
+	_write_build_file(_build_file(), build_stamp(), 1, drv, eng, vars)
+	var hashes := _compute_shader_hashes(_all_warmable_shader_paths())
+	_write_hashes_file(_hashes_file(), hashes, drv, eng, vars)
+
+
+## True when only an incremental delta of changed shaders needs compiling (caches kept, engine/driver/variants match).
+static func is_incremental_compile() -> bool:
+	if not needs_compile():
+		return false
+	var delta_arg := _arg_value("--shader-delta-warm=").to_lower()
+	if delta_arg == "off" or delta_arg == "false" or delta_arg == "0":
+		return false
+	var refresh_arg := _shader_refresh_arg()
+	if refresh_arg == "clean" or refresh_arg == "force" or refresh_arg == "build":
+		return false
+	if _warm_shaders_arg() == "all":
+		return false
+	if not DirAccess.dir_exists_absolute(_shader_cache_dir()):
+		return false
+	var build_info: Dictionary = _read_build_file(_build_file())
+	if str(build_info.get("stamp", "")) == "":
+		return false
+	var drv := current_driver()
+	var eng := engine_id()
+	var vars := variants_id()
+	var had_eng := str(build_info.get("engine", ""))
+	if had_eng != "" and had_eng != eng:
+		return false
+	if str(build_info.get("driver", "")) != drv:
+		return false
+	if variants_need_warm(str(build_info.get("variants", "")), vars):
+		return false
+	var stored := _read_hashes_file(_hashes_file())
+	if stored.is_empty() or not (stored.get("shaders") is Dictionary):
+		return false
+	if str(stored.get("engine", "")) != eng:
+		return false
+	if str(stored.get("driver", "")) != drv:
+		return false
+	if str(stored.get("variants", "")) != vars:
+		return false
+	return true
+
+
+## Shader paths to compile: empty when warm, only changed/new shaders on incremental compile, or full set on cold/full.
+static func changed_shader_paths() -> PackedStringArray:
+	if not needs_compile() and _warm_shaders_arg() != "all":
+		return PackedStringArray()
+	var all_paths := _all_warmable_shader_paths()
+	if not is_incremental_compile():
+		return all_paths
+	var stored := _read_hashes_file(_hashes_file())
+	var prev: Dictionary = stored.get("shaders", {})
+	var cur := _compute_shader_hashes(all_paths)
+	var changed := PackedStringArray()
+	for p: String in all_paths:
+		if not prev.has(p) or str(prev[p]) != str(cur.get(p, "")):
+			changed.append(p)
+	return changed
 
 
 ## The shader versions this start compiles: "<disabled scene-variant flags>,xr<0|1>" from ProjectSettings
@@ -342,6 +425,8 @@ static func _cache_cap() -> int:
 
 ## Returns the build stamp string (see header).
 static func build_stamp() -> String:
+	if _has_cached_stamp and _can_use_cache():
+		return _cached_stamp
 	var godot_ver: String = str(Engine.get_version_info().get("string", ""))
 	var parts: Array[String] = []
 	if _shader_refresh_arg() == "build":
@@ -362,7 +447,11 @@ static func build_stamp() -> String:
 		else:
 			parts.append(source_shader_hash())
 	parts.append("addons:" + addon_shader_hash())
-	return " ".join(parts)
+	var stamp := " ".join(parts)
+	if _can_use_cache():
+		_cached_stamp = stamp
+		_has_cached_stamp = true
+	return stamp
 
 
 ## Deterministic MD5 hex over sorted .gdshader and .gdshaderinc files under `root` (shared with export).
@@ -385,6 +474,8 @@ static func addon_shader_hash(extra_dirs: Array = []) -> String:
 
 ## Returns existing add-on directories containing .gdshader files (deduplicated, sorted).
 static func addon_shader_dirs() -> Array[String]:
+	if _has_cached_addon_dirs and _can_use_cache():
+		return _cached_addon_dirs.duplicate()
 	var entries := _collect_addon_shader_entries([])
 	var seen := {}
 	var dirs: Array[String] = []
@@ -397,6 +488,9 @@ static func addon_shader_dirs() -> Array[String]:
 			seen[dir] = true
 			dirs.append(dir)
 	dirs.sort()
+	if _can_use_cache():
+		_cached_addon_dirs = dirs.duplicate()
+		_has_cached_addon_dirs = true
 	return dirs
 
 
@@ -434,17 +528,55 @@ static func _addon_roots(extra_dirs: Array = []) -> Array[String]:
 		if given != "":
 			for part in given.split(",", false):
 				raw.append(part.strip_edges())
-		raw.append("user://addons")
-		raw.append("user://addons-cache")
-		if _is_template():
-			var exe_dir := OS.get_executable_path().get_base_dir()
-			raw.append(exe_dir.path_join("addons"))
-			if OS.get_name() == "macOS" and exe_dir.ends_with(".app/Contents/MacOS"):
-				raw.append(exe_dir.path_join("../../..").simplify_path().path_join("addons"))
-		else:
-			var repo := ProjectSettings.globalize_path("res://").trim_suffix("/").get_base_dir()
-			raw.append(repo.path_join("addons"))
-			raw.append(repo.path_join("addons-src"))
+		if not _has_user_arg("--no-addons"):
+			var saved_map := _read_addon_settings()
+			var bundled_map := _read_bundled_defaults()
+			var default_on := _arg_value("--addons-default=") == "on"
+			var containers: Array[String] = []
+			containers.append("user://addons")
+			if _is_template():
+				var exe_dir := OS.get_executable_path().get_base_dir()
+				containers.append(exe_dir.path_join("addons"))
+				if OS.get_name() == "macOS" and exe_dir.ends_with(".app/Contents/MacOS"):
+					containers.append(exe_dir.path_join("../../..").simplify_path().path_join("addons"))
+			else:
+				var repo := ProjectSettings.globalize_path("res://").trim_suffix("/").get_base_dir()
+				containers.append(repo.path_join("addons"))
+				containers.append(repo.path_join("addons-src"))
+			var norm_containers: Array[String] = []
+			for c in containers:
+				var nc := _normalize_dir(c)
+				if nc != "" and DirAccess.dir_exists_absolute(nc) and not norm_containers.has(nc):
+					norm_containers.append(nc)
+			for nc in norm_containers:
+				if FileAccess.file_exists(nc.path_join("addon.json")):
+					if _addon_dir_enabled(nc, saved_map, bundled_map, default_on):
+						raw.append(nc)
+				else:
+					var subs := DirAccess.get_directories_at(nc)
+					subs.sort()
+					for sub in subs:
+						if sub.begins_with("."):
+							continue
+						var sub_dir := nc.path_join(sub)
+						if FileAccess.file_exists(sub_dir.path_join("addon.json")):
+							if _addon_dir_enabled(sub_dir, saved_map, bundled_map, default_on):
+								raw.append(sub_dir)
+			var cache_dir := _normalize_dir("user://addons-cache")
+			if cache_dir != "" and DirAccess.dir_exists_absolute(cache_dir):
+				var cache_subs := DirAccess.get_directories_at(cache_dir)
+				cache_subs.sort()
+				if not cache_subs.is_empty():
+					var zip_ids := _live_zip_addon_ids(norm_containers, given)
+					for sub in cache_subs:
+						if sub.begins_with("."):
+							continue
+						var sub_dir := cache_dir.path_join(sub)
+						if not FileAccess.file_exists(sub_dir.path_join("addon.json")):
+							continue
+						var id := _read_addon_id(sub_dir)
+						if id != "" and zip_ids.has(id) and _is_addon_enabled(id, saved_map, bundled_map, default_on):
+							raw.append(sub_dir)
 	for d in extra_dirs:
 		raw.append(str(d))
 	var seen := {}
@@ -455,6 +587,112 @@ static func _addon_roots(extra_dirs: Array = []) -> Array[String]:
 			seen[p] = true
 			out.append(p)
 	return out
+
+
+static func _read_addon_settings() -> Dictionary:
+	var out := {}
+	var path := _arg_value("--settings-file=")
+	if path == "":
+		path = "user://settings.cfg"
+	var cfg := ConfigFile.new()
+	if cfg.load(path) != OK or not cfg.has_section("addons"):
+		return out
+	for key in cfg.get_section_keys("addons"):
+		out[str(key)] = bool(cfg.get_value("addons", key, false))
+	return out
+
+
+static func _read_bundled_defaults() -> Dictionary:
+	var path := ""
+	if _is_template():
+		var exe_dir := OS.get_executable_path().get_base_dir()
+		path = exe_dir.path_join("addons/bundled.json")
+		if not FileAccess.file_exists(path) and OS.get_name() == "macOS" and exe_dir.ends_with(".app/Contents/MacOS"):
+			path = exe_dir.path_join("../../..").simplify_path().path_join("addons/bundled.json")
+	else:
+		var repo := ProjectSettings.globalize_path("res://").trim_suffix("/").get_base_dir()
+		path = repo.path_join("addons/bundled.json")
+	if path == "" or not FileAccess.file_exists(path):
+		return {}
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
+	return parsed if parsed is Dictionary else {}
+
+
+static func _read_addon_id(dir: String) -> String:
+	var manifest := dir.path_join("addon.json")
+	if not FileAccess.file_exists(manifest):
+		return dir.get_file()
+	var json := JSON.new()
+	var text := FileAccess.get_file_as_string(manifest)
+	if text != "" and json.parse(text) == OK and json.data is Dictionary:
+		var d: Dictionary = json.data
+		var id := str(d.get("id", ""))
+		if id != "":
+			return id
+	return dir.get_file()
+
+
+static func _is_addon_enabled(id: String, saved_map: Dictionary, bundled_map: Dictionary, default_on: bool) -> bool:
+	if saved_map.has(id):
+		return bool(saved_map[id])
+	if bundled_map.has(id):
+		return bool(bundled_map[id])
+	return default_on
+
+
+static func _addon_dir_enabled(dir: String, saved_map: Dictionary, bundled_map: Dictionary, default_on: bool) -> bool:
+	var id := _read_addon_id(dir)
+	if id == "":
+		return false
+	return _is_addon_enabled(id, saved_map, bundled_map, default_on)
+
+
+static func _live_zip_addon_ids(containers: Array[String], given: String) -> Dictionary:
+	var ids := {}
+	var dirs := containers.duplicate()
+	if given != "":
+		for part in given.split(",", false):
+			var p := _normalize_dir(part)
+			if p != "":
+				if p.to_lower().ends_with(".zip") and FileAccess.file_exists(p):
+					var zid := _read_zip_addon_id(p)
+					if zid != "":
+						ids[zid] = true
+				elif not dirs.has(p) and DirAccess.dir_exists_absolute(p):
+					dirs.append(p)
+	for d in dirs:
+		for f in DirAccess.get_files_at(d):
+			if f.to_lower().ends_with(".zip"):
+				var zid := _read_zip_addon_id(d.path_join(f))
+				if zid != "":
+					ids[zid] = true
+	return ids
+
+
+static func _read_zip_addon_id(zip_path: String) -> String:
+	var zip := ZIPReader.new()
+	if zip.open(zip_path) == OK:
+		var files := zip.get_files()
+		var manifest := ""
+		for f in files:
+			if f == "addon.json" or (f.get_file() == "addon.json" and f.count("/") == 1):
+				if manifest == "" or f.length() < manifest.length():
+					manifest = f
+		if manifest != "":
+			var text := zip.read_file(manifest).get_string_from_utf8()
+			var json := JSON.new()
+			if text != "" and json.parse(text) == OK and json.data is Dictionary:
+				var d: Dictionary = json.data
+				var id := str(d.get("id", ""))
+				if id != "":
+					zip.close()
+					return id
+		zip.close()
+	var base := zip_path.get_file().get_basename()
+	var cut := base.rfind("_")
+	if cut > 0 and base.substr(cut + 1).replace(".", "").is_valid_int():
+		return base.left(cut)
+	return base
 
 
 static func _normalize_dir(path: String) -> String:
@@ -566,6 +804,135 @@ static func _write_build_file(path: String, stamp: String, warmed: int, driver :
 		if variants != "":
 			text += "variants=%s\n" % variants
 		f.store_string(text)
+		f.close()
+
+
+static func _hashes_file() -> String:
+	if hashes_file_override != "":
+		return hashes_file_override
+	if build_file_override != "":
+		return build_file_override.get_base_dir().path_join("shader-hashes.json")
+	return HASHES_FILE
+
+
+static func _all_warmable_shader_paths() -> PackedStringArray:
+	var seen := {}
+	_collect_gdshaders("res://shaders", false, seen)
+	for raw_dir in addon_shader_dirs():
+		var d := str(raw_dir).replace("\\", "/")
+		if d.ends_with("/") and not d.ends_with("://"):
+			d = d.trim_suffix("/")
+		if d != "" and DirAccess.dir_exists_absolute(d):
+			_collect_gdshaders(d, true, seen)
+	var keys: Array[String] = []
+	for k in seen.keys():
+		keys.append(str(k))
+	keys.sort()
+	var out := PackedStringArray()
+	for k in keys:
+		out.append(k)
+	return out
+
+
+static func _collect_gdshaders(dir: String, recursive: bool, seen: Dictionary) -> void:
+	for f in DirAccess.get_files_at(dir):
+		var fname: String = f.trim_suffix(".remap")
+		if not fname.ends_with(".gdshader"):
+			continue
+		var path := dir.path_join(fname)
+		if fname.ends_with("_old.gdshader") and not ResourceLoader.has_cached(path):
+			continue
+		seen[path] = true
+	if recursive:
+		for sub in DirAccess.get_directories_at(dir):
+			if not sub.begins_with("."):
+				_collect_gdshaders(dir.path_join(sub), true, seen)
+
+
+static func _normalize_shader_path(path: String) -> String:
+	var p := path.replace("\\", "/")
+	if p.begins_with("res://"):
+		return "res://" + p.substr(6).simplify_path().trim_prefix("/")
+	if p.begins_with("user://"):
+		return "user://" + p.substr(7).simplify_path().trim_prefix("/")
+	return p.simplify_path()
+
+
+static func _expanded_shader_md5(path: String, inc_cache: Dictionary, visiting: Dictionary) -> String:
+	var norm := _normalize_shader_path(path)
+	if visiting.has(norm):
+		return ""
+	if inc_cache.has(norm):
+		return str(inc_cache[norm])
+	if not FileAccess.file_exists(norm):
+		inc_cache[norm] = "missing"
+		return "missing"
+	visiting[norm] = true
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_MD5)
+	var bytes := FileAccess.get_file_as_bytes(norm)
+	if not bytes.is_empty():
+		ctx.update(bytes)
+	var text := FileAccess.get_file_as_string(norm)
+	var base_dir := norm.get_base_dir()
+	var seen_inc := {}
+	for raw_line in text.split("\n"):
+		var line := raw_line.strip_edges()
+		if not line.begins_with("#include"):
+			continue
+		var q1 := line.find("\"")
+		if q1 < 0:
+			continue
+		var q2 := line.find("\"", q1 + 1)
+		if q2 <= q1 + 1:
+			continue
+		var inc := line.substr(q1 + 1, q2 - q1 - 1).strip_edges()
+		if inc == "":
+			continue
+		if not inc.begins_with("res://") and not inc.begins_with("user://") and not inc.is_absolute_path():
+			inc = base_dir.path_join(inc)
+		inc = _normalize_shader_path(inc)
+		if seen_inc.has(inc):
+			continue
+		seen_inc[inc] = true
+		ctx.update(("#inc:" + inc + ":" + _expanded_shader_md5(inc, inc_cache, visiting)).to_utf8_buffer())
+	visiting.erase(norm)
+	var digest := ctx.finish().hex_encode()
+	inc_cache[norm] = digest
+	return digest
+
+
+static func _compute_shader_hashes(paths: PackedStringArray) -> Dictionary:
+	var inc_cache := {}
+	var out := {}
+	for p: String in paths:
+		out[p] = _expanded_shader_md5(p, inc_cache, {})
+	return out
+
+
+static func _read_hashes_file(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {}
+	var json := JSON.new()
+	var text := FileAccess.get_file_as_string(path)
+	if text == "" or json.parse(text) != OK or not (json.data is Dictionary):
+		return {}
+	return json.data as Dictionary
+
+
+static func _write_hashes_file(path: String, shaders_map: Dictionary, driver: String, engine: String, variants: String) -> void:
+	var parent := _globalize(path).get_base_dir()
+	if parent != "" and not parent.ends_with("://") and not DirAccess.dir_exists_absolute(parent):
+		DirAccess.make_dir_recursive_absolute(parent)
+	var payload := {
+		"engine": engine,
+		"driver": driver,
+		"variants": variants,
+		"shaders": shaders_map,
+	}
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f != null:
+		f.store_string(JSON.stringify(payload))
 		f.close()
 
 

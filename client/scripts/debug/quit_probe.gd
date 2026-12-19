@@ -5,6 +5,7 @@ extends Node
 
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 var main: Node
 var seconds := 30.0
@@ -26,7 +27,7 @@ func _process(delta: float) -> void:
 	var models := 0
 	for name in ModelLibrary._job_order:
 		var entry: Array = ModelLibrary._jobs[name]
-		if int(entry[0]) >= 0 and not WorkerThreadPool.is_task_completed(entry[0]):
+		if int(entry[0]) >= 0 and not JobPool.is_done(int(entry[0])):
 			models += 1
 	var decor := 0
 	var decoratives = main.get("decoratives")

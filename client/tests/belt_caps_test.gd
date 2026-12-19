@@ -180,8 +180,7 @@ func _belt_files(dir: String) -> PackedStringArray:
 func _model_caps() -> void:
 	var was_cap := ItemCards.model_cap
 	var was_cap_near := BeltLattice.model_cap_near
-	var lat := BeltLattice.new()
-	lat.model_cap_near = true
+	BeltLattice.model_cap_near = true
 	check(BeltLattice._look_key(-2) == -2 and BeltLattice._look_key(5 + 2 * ItemCards.BAND_STEP) == 5,
 		"_look_key strips distance band while preserving icon keys")
 	var k := ItemCards.band_key(5 + 2 * ItemCards.VARIANT_STEP, 2)
@@ -191,9 +190,10 @@ func _model_caps() -> void:
 		and BeltLattice.band_for_dist(7, 40.0, 28.0, 56.0, Vector2.ZERO, -1) == 1
 		and BeltLattice.band_for_dist(7, 70.0, 28.0, 56.0, Vector2.ZERO, -1) == 2,
 		"band_for_dist separates near/mid/far tiers accurately")
-	check(BeltLattice.band_for_dist(7, 29.0, 28.0, 56.0, Vector2.ZERO, 0) == 0
-		and BeltLattice.band_for_dist(7, 30.0, 28.0, 56.0, Vector2.ZERO, 0) == 1,
-		"band_for_dist applies BAND_HYST=1.5 hysteresis at band 0->1 boundary")
+	check(BeltLattice.band_for_dist(7, 28.0 + ItemCards.band_hyst - 0.5, 28.0, 56.0, Vector2.ZERO, 0) == 0
+		and BeltLattice.band_for_dist(7, 28.0 + ItemCards.band_hyst + 0.5, 28.0, 56.0, Vector2.ZERO, 0) == 1
+		and is_equal_approx(ItemCards.BAND_HYST_OLD, 1.5),
+		"band_for_dist applies ItemCards.band_hyst hysteresis at band 0->1 boundary")
 	BeltLattice.model_cap_near = was_cap_near
 	ItemCards.model_cap = was_cap
 

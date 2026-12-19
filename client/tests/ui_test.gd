@@ -51,6 +51,8 @@ const SECTION_ORDER: PackedStringArray = [
 	"_minimap_alerts",
 	"_map_pings_players",
 	"_map_search_browse",
+	"_map_disk_cache_resources",
+	"_zoom_out_map",
 	"_pins_spiders",
 	"_play",
 	"_parity",
@@ -63,6 +65,7 @@ const SECTION_ORDER: PackedStringArray = [
 	"_modded_planets",
 	"_world_marks",
 	"_oil_and_pipelines",
+	"_pipe_hover_tooltip",
 	"_pipeline_vis",
 	"_pipeline_vis_edges",
 	"_predictions",
@@ -106,6 +109,7 @@ const SECTION_ORDER: PackedStringArray = [
 	"_light_env_window",
 	"_perf_test",
 	"_layout",
+	"_fps_ups",
 	"_map_title",
 	"_help",
 	"_icons",
@@ -161,6 +165,7 @@ const SECTION_ORDER: PackedStringArray = [
 	"_budget_fast",
 	"_perf_warning",
 	"_terrain",
+	"_cliff",
 	"_hill_culling",
 	"_lamps",
 	"_signal_lights",
@@ -239,6 +244,7 @@ const SECTION_ORDER: PackedStringArray = [
 	"_belt_removed",
 	"_belt_drop_square",
 	"_belt_hide_clear",
+	"_view_belt_radius",
 	"_twelfth_list",
 	"_model_packs_window",
 	"_vehicle_guns",
@@ -412,6 +418,14 @@ func _run_only(names: PackedStringArray, values: Dictionary) -> void:
 				call_args.append(values[a])
 			await owner_node.callv(section, call_args)
 	_nothing_left_behind()
+	for v_key: String in ["player", "hud"]:
+		var node_v: Variant = values.get(v_key)
+		if node_v is Node and is_instance_valid(node_v):
+			var n := node_v as Node
+			if n.get_parent() != null:
+				n.get_parent().remove_child(n)
+			n.free()
+	await get_tree().process_frame
 	print("FAILS: %d" % fails)
 	get_tree().quit(1 if fails else 0)
 
@@ -550,6 +564,8 @@ func _ready() -> void:
 	await area_map_menus._minimap_alerts(ui)
 	await area_map_menus._map_pings_players(ui, hud)
 	await area_map_menus._map_search_browse(ui)
+	await area_map_menus._map_disk_cache_resources(ui)
+	await area_map_menus._zoom_out_map(ui)
 	await area_map_menus._pins_spiders(ui, hud)
 	m.handle({"t": "tr", "l": [[4, "wait_station", 0, -150, 900, "Iron", [700, 701]]]})
 	check(m.trains.has(4) and m.trains[4]["speed"] == -0.15 and m.trains[4]["dest"] == "Iron" and m.train_of_unit.get(701) == 4, "tr message")
@@ -593,6 +609,7 @@ func _ready() -> void:
 	await area_parity._modded_planets(hud)
 	await area_build._world_marks(hud)
 	area_pipes_ores._oil_and_pipelines(hud)
+	area_pipes_ores._pipe_hover_tooltip(hud)
 	await area_pipes_ores._pipeline_vis(hud)
 	await area_pipes_ores._pipeline_vis_edges()
 	await area_build._predictions(hud)
@@ -769,6 +786,7 @@ func _ready() -> void:
 	area_belts._belt_removed()
 	area_belts._belt_drop_square()
 	area_belts._belt_hide_clear()
+	area_belts._view_belt_radius()
 	await area_packs._twelfth_list(hud)
 	await area_packs._model_packs_window()
 	await area_play._vehicle_guns(hud)
@@ -782,6 +800,15 @@ func _ready() -> void:
 	if DisplayServer.get_name() != "headless" and OS.get_cmdline_user_args().size() > 0 and OS.get_cmdline_user_args()[-1].ends_with(".png"):
 		await area_hud._picture(hud, player)
 	_nothing_left_behind()
+	if is_instance_valid(player):
+		if player.get_parent() != null:
+			player.get_parent().remove_child(player)
+		player.free()
+	if is_instance_valid(hud):
+		if hud.get_parent() != null:
+			hud.get_parent().remove_child(hud)
+		hud.free()
+	await get_tree().process_frame
 	print("FAILS: %d" % fails)
 	get_tree().quit(1 if fails else 0)
 

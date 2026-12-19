@@ -2,7 +2,7 @@ extends Control
 ## Zenith's debug menu, opened only by its key (Settings > Controls > Miscellaneous > Debug menu,
 ## Ctrl+F12): out of players' way, and only in dev builds (Settings.dev_tools(): the dev
 ## downloads and a checkout); a public download has no key for it and it never opens, so its
-## overlays and probes can't be switched on there either. Eight tabs in Factorio's style:
+## overlays and probes can't be switched on there either. Nine tabs in Factorio's style:
 ## - Time: the time of day (a slider and Dawn / Noon / Sunset / Night), freezing the day/night
 ##   cycle, the game's speed and pausing. They change the game, through the bridge's /f3d-debug
 ##   (console.lua), with the console's rule: in a multiplayer game only an admin's (or the server's
@@ -33,6 +33,7 @@ extends Control
 ##   over the look each frame (looks.gd light_tune) until its Reset.
 ## - Render: viewport debug draw modes, live layer visibility toggles, 3D item LOD overrides,
 ##   lattice variants mode, far belt 3D distance, render feature toggles, and Reset all render overrides.
+## - Belt V2: runtime switches, per-tick lane events, one-tick-per-second playback.
 ## - Bridge: quick /f3d-* commands, update rate holds, arbitrary console commands, PerfLog viewer,
 ##   debug snapshot copy, user:// folder shortcuts, and output viewer.
 ## Esc cancels a running benchmark, then closes the report, then the menu.
@@ -46,6 +47,7 @@ const DebugOverlay := preload("res://scripts/debug/debug_overlay.gd")
 const RenderStats := preload("res://scripts/debug/render_stats.gd")
 const ChunkGrid := preload("res://scripts/debug/chunk_grid.gd")
 const UpdateOverlay := preload("res://scripts/debug/update_overlay.gd")
+const BeltLogicViewer := preload("res://scripts/debug/belt_logic_viewer.gd")
 const BeltVerifyStats := preload("res://scripts/world/belt_verify_stats.gd")
 const RobotProbe := preload("res://scripts/debug/robot_probe.gd")
 const FlickerProbe := preload("res://scripts/debug/flicker_probe.gd")
@@ -69,7 +71,7 @@ const ContactShade := preload("res://scripts/world/contact_shade.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 
-const TABS := ["Time", "Benchmarks", "Tests", "Updates", "Simulation", "Lighting", "Render", "Bridge"]
+const TABS := ["Time", "Benchmarks", "Tests", "Updates", "Simulation", "Lighting", "Render", "Bridge", "Belt V2"]
 ## Factorio's day: 0 is noon, dusk 0.25, evening (darkest from) 0.45, morning 0.55, dawn 0.75.
 const DAY_PRESETS := [["Dawn", 0.65], ["Noon", 0.0], ["Sunset", 0.35], ["Night", 0.5]]
 const SPEEDS := [0.25, 0.5, 1.0, 2.0, 4.0]
@@ -109,6 +111,8 @@ const TESTS := [
 var model: UiModel
 ## main.gd, for the benchmarks and the tests that need the world (set by main.gd; null in the UI test).
 var main
+## chat_window.gd, whose `console` routes bridge/RCON commands typed in the Bridge tab.
+var chat = null
 
 var _root: Control  # the window's holder (centred, dragged by the title)
 var _frame: PanelContainer
@@ -166,6 +170,7 @@ var _probe: Node
 var _fx_demo: Node
 ## The update overlays (update_overlay.gd), made with the first kind switched on, freed with the last.
 var _updates: UpdateOverlay = null
+var _logic: BeltLogicViewer
 var _update_boxes := {}  # kind id -> CheckBox
 var _updates_note: Label
 ## The Lighting tab's sliders: key -> [HSlider, value Label].
@@ -208,6 +213,8 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	theme = MenuKit.theme()  # the menus' text boxes, check boxes and sliders, in Factorio's look
+	_logic = BeltLogicViewer.new()
+	add_child(_logic)
 	_root = CenterContainer.new()
 	_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -228,7 +235,7 @@ func _ready() -> void:
 		b.theme_type_variation = "FTab"
 		b.toggle_mode = true
 		b.focus_mode = Control.FOCUS_NONE
-		b.custom_minimum_size = Kit.pxv(90, 32)
+		b.custom_minimum_size = Kit.pxv(79, 32)
 		b.add_theme_font_override("font", Kit.font("bold"))
 		var index := i
 		b.pressed.connect(func() -> void:
@@ -249,7 +256,7 @@ func _ready() -> void:
 	scroll.add_child(pad)
 	var pages := VBoxContainer.new()
 	pad.add_child(pages)
-	for page in [_time_page(), _bench_page(), _tests_page(), _updates_page(), _sim_page(), _light_page(), _render_page(), _bridge_page()]:
+	for page in [_time_page(), _bench_page(), _tests_page(), _updates_page(), _sim_page(), _light_page(), _render_page(), _bridge_page(), _logic.setup(self)]:
 		page.visible = false
 		pages.add_child(page)
 		_pages.append(page)
@@ -282,12 +289,15 @@ func open(on: bool) -> void:
 	if on and not Settings.dev_tools():
 		return
 	_frame.visible = on
+	_logic.menu_changed()
 	if on:
 		_refresh = 0.0
 		_tab_refresh = 0.0
 		_ask("/f3d-debug", "state")
 		_show_bench_lasts()
 		_sync_updates()
+		if current_tab() == "Simulation":
+			_logic.ask_state(false)
 		_sync_pos_label()
 		_sync_render()
 		if _toggles.has("perfwarn"):  # the setting may have changed in Settings since
@@ -319,6 +329,8 @@ func _open_tab(index: int) -> void:
 		_sync_light()
 	if TABS[index] == "Simulation":
 		_sync_sim()
+		if is_open():
+			_logic.ask_state(false)
 	if TABS[index] == "Render":
 		_sync_render()
 	if TABS[index] == "Tests":
@@ -420,6 +432,13 @@ func _time_page() -> Control:
 
 	page.add_child(Kit.label("Game speed", "FHeading"))
 	var speeds := HBoxContainer.new()
+	var tick_speed := MenuKit.button("1/60×")
+	tick_speed.name = "SpeedOneTick"
+	tick_speed.custom_minimum_size.x = Kit.px(72)
+	tick_speed.tooltip_text = "One Factorio tick per second. Choose 1× to resume normal speed."
+	tick_speed.pressed.connect(func(): _ask("/f3d-debug speed 1/60", "speed"))
+	speeds.add_child(tick_speed)
+	_game_controls.append(tick_speed)
 	speeds.add_theme_constant_override("separation", Kit.px(8))
 	for s in SPEEDS:
 		var b := MenuKit.button("%sx" % _num(s))
@@ -513,18 +532,17 @@ func paused_here() -> bool:
 
 ## "13:30" for a time of day (0 is noon).
 static func clock_text(daytime: float) -> String:
-	var minutes := int(round(fposmod(daytime * 24.0 + 12.0, 24.0) * 60.0)) % (24 * 60)
-	return "%02d:%02d" % [minutes / 60, minutes % 60]
+	return RenderStats.probes_native().clock_text(daytime)
 
 
 ## The slider runs as a clock, 0 midnight to 1 the next midnight; Factorio's daytime from noon. The
 ## same half-day turn both ways.
 static func slider_of(daytime: float) -> float:
-	return fposmod(daytime + 0.5, 1.0)
+	return RenderStats.probes_native().slider_of(daytime)
 
 
 static func daytime_of(slider: float) -> float:
-	return fposmod(slider + 0.5, 1.0)
+	return RenderStats.probes_native().daytime_of(slider)
 
 
 ## Why no answer came in ANSWER_MSEC, from what the link shows. Answers are read as their datagram
@@ -540,7 +558,7 @@ func no_answer_why() -> String:
 
 
 static func _num(v: float) -> String:
-	return str(snappedf(v, 0.001)).trim_suffix(".0")
+	return RenderStats.probes_native().menu_num_str(v)
 
 
 # --- talking to the bridge ---------------------------------------------------------------------
@@ -597,6 +615,7 @@ func _on_reply(id: int, msg: Dictionary) -> void:
 		return
 	if msg.get("dbg") is Dictionary:
 		_state = msg["dbg"]
+		_logic.speed_reply(float(_state.get("sp", 1.0)))
 		_why = ""
 		_apply()
 	if what in ["selftest", "status"]:
@@ -648,7 +667,7 @@ func _apply() -> void:
 		_clock.text = clock_text(dt) + ("  (always day here)" if int(_state.get("ad", 0)) == 1 else "")
 	_freeze.set_pressed_no_signal(int(_state.get("fz", 0)) == 1)
 	var paused := int(_state.get("pa", 0)) == 1
-	_speed_label.text = "Now %sx%s, on %s" % [_num(float(_state.get("sp", 1.0))), ", paused" if paused else "", str(_state.get("s", "?"))]
+	_speed_label.text = "Now %sx%s, on %s" % ["1/60" if absf(float(_state.get("sp", 1.0)) - 1.0/60.0) < 0.00001 else _num(float(_state.get("sp", 1.0))), ", paused" if paused else "", str(_state.get("s", "?"))]
 	_pause.text = "Resume the game" if paused or _paused_here else "Pause the game"
 
 
@@ -864,83 +883,26 @@ func show_report(report: Dictionary) -> void:
 
 
 static func _value(r: Dictionary, key: String) -> String:
-	if not r.has(key):
-		return "-"
-	var v = r[key]
-	if (v is float or v is int) and float(v) < 0.0:
-		return "-"
-	if key == "primitives_p50":
-		return DebugOverlay._big(int(v))
-	if v is float:
-		# (Counts read back from the last run's JSON are floats: 12, not 12.0.)
-		return str(int(v)) if v == floorf(v) and absf(v) < 1e9 else str(snappedf(v, 0.01))
-	return str(v)
+	return RenderStats.probes_native().report_value(r, key)
 
 
 static func _change(r: Dictionary, prev: Dictionary, key: String) -> String:
-	if not (r.get(key) is float or r.get(key) is int) or not (prev.get(key) is float or prev.get(key) is int):
-		return ""
-	var a := float(prev[key])
-	var b := float(r[key])
-	if a < 0.0 or b < 0.0:
-		return ""
-	if absf(a) < 0.0001:
-		return "+%s" % str(snappedf(b - a, 0.01)) if b > a else ("%s" % str(snappedf(b - a, 0.01)) if b < a else "same")
-	var pct := (b - a) / absf(a) * 100.0
-	return "%+.1f%%" % pct if absf(pct) >= 0.05 else "same"
+	return RenderStats.probes_native().report_change(r, prev, key)
 
 
 ## 1 when this run is better than the previous by more than 2%, -1 worse, 0 about the same.
 static func _better(r: Dictionary, prev: Dictionary, key: String, lower_better: bool) -> int:
-	if prev.is_empty() or not (r.get(key) is float or r.get(key) is int) or not (prev.get(key) is float or prev.get(key) is int):
-		return 0
-	var a := float(prev[key])
-	var b := float(r[key])
-	if a < 0.0 or b < 0.0 or absf(b - a) <= maxf(absf(a) * 0.02, 0.0001):
-		return 0
-	return 1 if (b < a) == lower_better else -1
+	return RenderStats.probes_native().report_better(r, prev, key, lower_better)
 
 
 ## What was running, in a line or two: the version, the preset and the settings that weigh most.
 static func setup_text(report: Dictionary) -> String:
-	var s: Dictionary = report.get("setup", {}) if report.get("setup") is Dictionary else {}
-	var lines := ["Zenith %s, graphics preset %s, look %s, %s at render scale %s; shadows %s, level of detail %s, view %s chunks, entities %s tiles; vsync %s, fps cap %s, Hold 60 UPS %s" % [
-		s.get("version", "?"), s.get("preset", "?"), s.get("look", "?"), s.get("resolution", "?"), s.get("render_scale", "?"),
-		s.get("shadows", "?"), s.get("lod", "?"), s.get("view_radius", "?"), s.get("entity_radius", "?"),
-		"on" if s.get("vsync", false) else "off", s.get("fps_cap", 0) if int(s.get("fps_cap", 0)) > 0 else "none",
-		"on" if s.get("hold_60_ups", false) else "off"]]
-	if bool(s.get("render_thread", false)):
-		lines.append("GPU and render CPU times not measured: the renderer runs on a thread of its own")
-	if report.get("bridge_modules") is Array:
-		var parts: Array = []
-		for m in report["bridge_modules"]:
-			parts.append("%s %s" % [m[0], m[1]])
-		lines.append("Bridge by module (ms a tick): " + ", ".join(PackedStringArray(parts)))
-	if str(report.get("bridge_note", "")) != "":
-		lines.append("Bridge per tick: " + str(report["bridge_note"]))
-	if report.has("budget"):
-		lines.append("Bridge " + str(report["budget"]))
-	if report.has("walked"):
-		lines.append("The character ran %s tiles" % report["walked"])
-	if report.get("previous") is Dictionary:
-		lines.append("Previous run: %s" % report["previous"].get("when", "?"))
-	return "\n".join(PackedStringArray(lines))
+	return RenderStats.probes_native().setup_text(report)
 
 
 ## The report as text, for the clipboard and the file.
 static func report_text(report: Dictionary) -> String:
-	var prev: Dictionary = report.get("previous", {}) if report.get("previous") is Dictionary else {}
-	var lines := ["Zenith benchmark: %s (%s s, %s)" % [report.get("name", "?"), report.get("seconds", "?"), report.get("when", "")], ""]
-	for r in REPORT_ROWS:
-		if not report.has(r[0]):
-			continue
-		var line := "%-28s %12s" % [r[1], _value(report, str(r[0]))]
-		if not prev.is_empty():
-			line += "   previous %10s  %s" % [_value(prev, str(r[0])), _change(report, prev, str(r[0]))]
-		lines.append(line)
-	lines.append("")
-	lines.append(setup_text(report))
-	return "\n".join(PackedStringArray(lines))
+	return RenderStats.probes_native().report_text(report, REPORT_ROWS)
 
 
 ## Writes the report shown as text and JSON into REPORT_DIR; returns the text file's full path.
@@ -1161,9 +1123,13 @@ func set_toggle(id: String, on: bool) -> void:
 			_overlay.main = main
 			var ms := DebugOverlay.spike_arg_ms()
 			_overlay.spike_ms = ms if ms > 0.0 else DebugOverlay.SPIKE_DEFAULT_MS
+			_overlay.spike_path = DebugOverlay.spike_arg_path()
+			_overlay.spike_all_path = DebugOverlay.spike_all_arg()
+			_overlay.spike_all_skip = DebugOverlay.spike_all_skip_arg()
+			_overlay.spike_all_slow_ms = DebugOverlay.spike_all_slow_arg()
 			_overlay.spike_log = on
 			if on:
-				_show_result("Spike log: frames over %.0f ms to %s" % [_overlay.spike_ms, ProjectSettings.globalize_path(DebugOverlay.SPIKE_PATH)])
+				_show_result("Spike log: frames over %.0f ms to %s" % [_overlay.spike_ms, ProjectSettings.globalize_path(_overlay.spike_path)])
 		"chunks":
 			if on and main != null and main.world != null:
 				if _grid == null:
@@ -1225,18 +1191,12 @@ func teleport(spot: String) -> void:
 func teleport_to(x_str: String, y_str: String) -> bool:
 	if not Settings.dev_tools() or _state.is_empty() or _why != "":
 		return false
-	var xs := x_str.strip_edges()
-	var ys := y_str.strip_edges()
-	if not xs.is_valid_float() or not ys.is_valid_float():
-		_show_result("Teleport: enter numeric x and y coordinates")
-		return false
-	var tx := float(xs)
-	var ty := float(ys)
-	if not is_finite(tx) or not is_finite(ty) or absf(tx) > 1e6 or absf(ty) > 1e6:
-		_show_result("Teleport: coordinates must be finite and within +-1,000,000")
+	var parsed: Dictionary = RenderStats.probes_native().parse_teleport_coords(x_str, y_str)
+	if not bool(parsed.get("ok", false)):
+		_show_result(str(parsed.get("error", "")))
 		return false
 	_back = Vector2(float(_state.get("x", 0)), float(_state.get("y", 0))) / 256.0
-	_ask("/f3d-debug teleport %.1f %.1f" % [tx, ty], "teleport")
+	_ask(str(parsed.get("cmd", "")), "teleport")
 	return true
 
 
@@ -1340,14 +1300,15 @@ func run_scene_audit() -> String:
 		if cards != null and cards.get("lod_tier") != null:
 			near_lod_str = "LOD%d (%s)" % [int(cards.get("lod_tier")), str(ItemCards.lod_mode)]
 	var far_str := "all" if BeltLanes.far_3d_dist < 0.0 else "%.0f tiles" % BeltLanes.far_3d_dist
-	var lines := PackedStringArray([
-		"Scene render audit:",
-		"MultiMeshes: %d total, %d visible (%d instances)" % [mmi_nodes, vis_mmis, vis_instances],
-		"Shadow casters: %d visible (%d instances) | shadows-only: %d (%d instances)" % [shadow_mmis, shadow_instances, shadows_only_mmis, shadows_only_instances],
-		"Contact rings: %d nodes (%d visible instances) | Baked AO materials: %d / %d" % [contact_nodes, contact_instances, baked_ao_mats, mats_seen.size()],
-		"Item LOD: forced=%s, belt=%s, far 3D=%s, lattice=%s" % [forced_str, near_lod_str, far_str, ItemCards.lattice_variants_mode],
-	])
-	var summary := "\n".join(lines)
+	var summary: String = RenderStats.probes_native().format_scene_audit({
+		"mmi_nodes": mmi_nodes, "vis_mmis": vis_mmis, "vis_instances": vis_instances,
+		"shadow_mmis": shadow_mmis, "shadow_instances": shadow_instances,
+		"shadows_only_mmis": shadows_only_mmis, "shadows_only_instances": shadows_only_instances,
+		"contact_nodes": contact_nodes, "contact_instances": contact_instances,
+		"baked_ao_mats": baked_ao_mats, "mats_seen": mats_seen.size(),
+		"forced_str": forced_str, "near_lod_str": near_lod_str,
+		"far_str": far_str, "lattice_mode": ItemCards.lattice_variants_mode,
+	})
 	print(summary)
 	return summary
 
@@ -1487,6 +1448,9 @@ func _sync_updates() -> void:
 func _sim_page() -> Control:
 	var page := VBoxContainer.new()
 	page.name = "SimulationPage"
+	var inspect := MenuKit.button("Belt V2    ·    Inspect active logic and lane checks   ›")
+	inspect.pressed.connect(func(): _open_tab(TABS.find("Belt V2")))
+	page.add_child(inspect)
 	page.add_theme_constant_override("separation", Kit.px(6))
 	var about := MenuKit.paragraph("The belt items' fixes, to switch off and compare while playing. A change takes effect at the next belt job (a fraction of a second) and isn't saved: the next start takes the command line's again. Not here, as they need a restart: take before read and take on the read's tick (the simulation queues takes and reads for them), the lattice and its creep (lanes keep their motion), the C++ twins (--belt-sim-native, --belt-draw-native).", 660)
 	about.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
@@ -1515,9 +1479,8 @@ func _sim_page() -> Control:
 	return page
 
 
-## (belt-all) The bridge's own belt-verification switches (`/f3d-bs <key> on|off`; all off by default, global, live):
-## [key, label, what it does]. Sent through the Bridge tab's command path when ticked; the bridge's state isn't read
-## back, the boxes show what was last sent from here. grp_sum / grp_read: the Bridge summaries box above.
+## (belt-all) The bridge's own belt-verification switches (`/f3d-bs <key> on|off`, global, live):
+## [key, label, what it does]. The viewer syncs these from the live bridge when this page opens.
 const BS_VERIFY := [
 	["grp", "Bridge lane groups", "The bridge walks its lanes into groups and sends them (bs lg) to a client saying lg (/f3d-bs grp); needed by the summaries, group reads and Lines as groups."],
 	["sched", "Bridge schedule", "The bridge keeps drills' (and with the two below, machine chains' and loaders') puts on a schedule and checks them instead of watching their belts (/f3d-bs sched)."],
@@ -1560,8 +1523,7 @@ func _bs_verify_rows(page: Control) -> void:
 
 
 ## (belt-predict P6) The bridge's side of the group summaries: `/f3d-bs grp on` + `grp_sum on` (or `grp_sum off`) sent
-## through the Bridge tab's command path when ticked. The bridge's own state isn't read back: the box shows what was
-## last sent from here.
+## through the Bridge tab's command path when ticked.
 func _bridge_toggle_row(page: Control, title: String, node_name: String, what_text: String, flip: Callable) -> void:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", Kit.px(10))
@@ -1581,7 +1543,7 @@ func _bridge_toggle_row(page: Control, title: String, node_name: String, what_te
 
 
 ## Adds the bridge's group summaries checkbox: turning it on also asks the bridge to form groups (`grp on`),
-## because `grp_sum` only summarises groups once `grp` has made them. Shows what was last sent from here.
+## because `grp_sum` only summarises groups once `grp` has made them.
 func _grp_sum_row(page: Control) -> void:
 	var what_text := "The bridge makes its lane groups' summaries and answers whole group reads (/f3d-bs grp on, grp_sum on and grp_read on; off: grp_sum and grp_read off). Needs the Group summaries box (and Ask whole groups) for the hello. Sent as a command now; the box shows what was sent from here, not the bridge's state."
 	var flip := func(on: bool) -> void:
@@ -1592,7 +1554,7 @@ func _grp_sum_row(page: Control) -> void:
 	_bridge_toggle_row(page, "Bridge summaries", "Sim_grp_sum", what_text, flip)
 
 
-## Adds the bridge's certainty-reads checkbox (`/f3d-bs cert_reads on|off`). Shows what was last sent from here.
+## Adds the bridge's certainty-reads checkbox (`/f3d-bs cert_reads on|off`).
 func _cert_reads_row(page: Control) -> void:
 	var what_text := "The bridge replaces blind polling (`pc`, `beat_of`, `line_rereads`, tails, settle) with spare-budget lowest-certainty exact reads + hard ceiling (/f3d-bs cert_reads on|off) for clients whose hello says `cr=1` (Certainty verify reads)."
 	var flip := func(on: bool) -> void:
@@ -1699,7 +1661,7 @@ func _fullsim_row(page: Control, sl_name: String, label: String, lo: float, hi: 
 
 
 static func _fs_fmt(v: float) -> String:
-	return str(int(v)) if is_equal_approx(v, roundf(v)) else "%.2f" % v
+	return RenderStats.probes_native().fs_fmt(v)
 
 
 func _fullsim_value_label(key: String, v: float) -> void:
@@ -1964,15 +1926,12 @@ func reset_light(key: String) -> void:
 
 ## The tab's text: every number now (an override or its default), for the log.
 func light_text() -> String:
-	var parts: PackedStringArray = []
-	for l: Array in LIGHT:
-		parts.append("%s=%.3f" % [l[0], float(Looks.pbr_tune.get(l[0], l[5]))])
-	parts.append("pbr_directional=%d" % (1 if float(Looks.pbr_tune.get("pbr_directional", 1.0)) > 0.5 else 0))
+	var live_vals := {}
 	for t: Array in LIVE_TOGGLES:
-		parts.append("%s=%d" % [t[0], 1 if live_value(t[0]) > 0.5 else 0])
+		live_vals[str(t[0])] = live_value(str(t[0]))
 	for l: Array in LIVE:
-		parts.append("%s=%.3f" % [l[0], live_value(l[0])])
-	return "light: " + " ".join(parts)
+		live_vals[str(l[0])] = live_value(str(l[0]))
+	return RenderStats.probes_native().light_text(LIGHT, Looks.pbr_tune, LIVE_TOGGLES, LIVE, live_vals)
 
 
 func copy_light() -> String:
@@ -1991,7 +1950,7 @@ func _sync_light() -> void:
 			continue
 		var v := float(Looks.pbr_tune.get(key, l[5]))
 		(pair[0] as HSlider).set_value_no_signal(v)
-		(pair[1] as Label).text = "%.2f (%s%.2f)" % [v, "default " if not Looks.pbr_tune.has(key) else "was ", float(l[5])]
+		(pair[1] as Label).text = RenderStats.probes_native().light_slider_label(v, float(l[5]), Looks.pbr_tune.has(key))
 	if _light_flat != null:
 		_light_flat.set_pressed_no_signal(float(Looks.pbr_tune.get("pbr_directional", 1.0)) > 0.5)
 
@@ -2164,7 +2123,7 @@ func _sync_live() -> void:
 		var pair: Array = _live_sliders[key]
 		var v := live_value(key)
 		(pair[0] as HSlider).set_value_no_signal(v)
-		(pair[1] as Label).text = "%.2f (%s%.2f)" % [v, "was " if Looks.light_tune.has(key) else "now ", float(_live_was.get(key, v))]
+		(pair[1] as Label).text = RenderStats.probes_native().live_slider_label(v, float(_live_was.get(key, v)), Looks.light_tune.has(key))
 	for key in _live_boxes:
 		(_live_boxes[key] as CheckBox).set_pressed_no_signal(live_value(key) > 0.5)
 
@@ -2997,48 +2956,76 @@ func send_bridge_cmd(text: String) -> bool:
 		return false
 	if _bridge_out != null:
 		_bridge_out.text = "Asking the bridge..."
+	if chat != null and chat.get("console") != null:
+		_run_bridge_console_cmd(cmd)
+		return true
 	_ask(cmd, "bridge")
 	return true
 
 
+func _run_bridge_console_cmd(cmd: String) -> void:
+	var con = chat.get("console")
+	if con == null:
+		_ask(cmd, "bridge")
+		return
+	var reply: String = await con.run(cmd)
+	if not is_instance_valid(self) or _bridge_out == null:
+		return
+	_bridge_out.text = reply if reply != "" else "(ok)"
+
+
 func snapshot_text() -> String:
-	var ver := str(ProjectSettings.get_setting("application/config/version", "?"))
-	var fps := Engine.get_frames_per_second()
 	var rs := RenderStats.read()
-	var draws := int(rs.get("draws", 0))
-	var tris := int(rs.get("prims", 0))
-	var objs := int(rs.get("objects", 0))
-	var vmem := float(rs.get("vmem", 0)) / 1048576.0
-	var lines := PackedStringArray([
-		"Zenith %s (%s, %s)" % [ver, OS.get_name(), RenderingServer.get_video_adapter_name()],
-		"Bridge: connected=%s ready=%s mod=%s save=%s tick=%d newest=%d rate=%d relay=%s" % [
-			str(Bridge.connected), str(Bridge.world_ready),
-			Bridge.mod_version if Bridge.mod_version != "" else "-",
-			Bridge.save_id if Bridge.save_id != "" else "-",
-			Bridge.server_tick, Bridge.newest_tick, Bridge.update_rate, str(Bridge.via_relay)],
-	])
 	var stats: Dictionary = Bridge.stats
 	var loss: Dictionary = Bridge.loss
-	lines.append("Net: packets=%d bytes=%d gaps=%d resyncs=%d full=%d dg=%d lost=%d unnumbered=%d" % [
-		int(stats.get("packets", 0)), int(stats.get("bytes", 0)), int(stats.get("gaps", 0)),
-		int(stats.get("resyncs", 0)), int(stats.get("full_resyncs", 0)),
-		int(loss.get("datagrams", 0)), int(loss.get("lost", 0)), int(loss.get("unnumbered", 0))])
-	var wb: Dictionary = Bridge.work_budget
-	if not wb.is_empty():
-		lines.append("Budget: b=%s avg=%s max=%s over=%s q=%s" % [
-			str(wb.get("b", "?")), str(wb.get("avg", "?")), str(wb.get("max", "?")),
-			str(wb.get("over", "?")), str(wb.get("q", "?"))])
 	var pos := _current_pos()
-	if bool(pos.get("ok", false)):
-		lines.append("Pos: %.1f, %.1f (%s)" % [float(pos["x"]), float(pos["y"]), str(pos.get("s", ""))])
-	lines.append("Render: %d fps (%.1f ms) | draws=%d tris=%s objects=%d vmem=%.0f MB" % [
-		int(fps), 1000.0 / maxf(fps, 1.0), draws, DebugOverlay._big(tris), objs, vmem])
 	var forced := ItemCards.forced_lod_tier
-	var far_str := "all" if BeltLanes.far_3d_dist < 0.0 else "%.0f" % BeltLanes.far_3d_dist
-	lines.append("Render opts: forced_lod=%s item_models=%s geom_lod=%s shadow_proxy=%s far_3d=%s far_pbr=%s far_var=%s lattice=%s stand_ins=%s far_coarse=%s" % [
-		"auto" if forced < 0 else str(forced), str(ItemCards.use_models), str(ItemModels.item_geom_lod),
-		str(ItemCards.shadow_proxy_enabled), far_str, str(BeltLanes.far_item_pbr_full),
-		str(BeltLanes.far_belt_variants), ItemCards.lattice_variants_mode, str(BeltLods.enabled), str(FarChunks.far_coarse)])
+	var data := {
+		"version": str(ProjectSettings.get_setting("application/config/version", "?")),
+		"os": OS.get_name(),
+		"adapter": RenderingServer.get_video_adapter_name(),
+		"connected": str(Bridge.connected),
+		"world_ready": str(Bridge.world_ready),
+		"mod_version": Bridge.mod_version if Bridge.mod_version != "" else "-",
+		"save_id": Bridge.save_id if Bridge.save_id != "" else "-",
+		"server_tick": Bridge.server_tick,
+		"newest_tick": Bridge.newest_tick,
+		"update_rate": Bridge.update_rate,
+		"via_relay": str(Bridge.via_relay),
+		"packets": int(stats.get("packets", 0)),
+		"bytes": int(stats.get("bytes", 0)),
+		"gaps": int(stats.get("gaps", 0)),
+		"resyncs": int(stats.get("resyncs", 0)),
+		"full_resyncs": int(stats.get("full_resyncs", 0)),
+		"datagrams": int(loss.get("datagrams", 0)),
+		"lost": int(loss.get("lost", 0)),
+		"unnumbered": int(loss.get("unnumbered", 0)),
+		"wb": Bridge.work_budget,
+		"pos_ok": bool(pos.get("ok", false)),
+		"pos_x": float(pos.get("x", 0.0)),
+		"pos_y": float(pos.get("y", 0.0)),
+		"pos_s": str(pos.get("s", "")),
+		"fps": Engine.get_frames_per_second(),
+		"draws": int(rs.get("draws", 0)),
+		"tris": int(rs.get("prims", 0)),
+		"objects": int(rs.get("objects", 0)),
+		"vmem_mb": float(rs.get("vmem", 0)) / 1048576.0,
+		"forced_lod": "auto" if forced < 0 else str(forced),
+		"item_models": str(ItemCards.use_models),
+		"geom_lod": str(ItemModels.item_geom_lod),
+		"shadow_proxy": str(ItemCards.shadow_proxy_enabled),
+		"far_3d": "all" if BeltLanes.far_3d_dist < 0.0 else "%.0f" % BeltLanes.far_3d_dist,
+		"far_pbr": str(BeltLanes.far_item_pbr_full),
+		"far_var": str(BeltLanes.far_belt_variants),
+		"lattice": ItemCards.lattice_variants_mode,
+		"stand_ins": str(BeltLods.enabled),
+		"far_coarse": str(FarChunks.far_coarse),
+		"has_world": false,
+		"profiler_text": str(_overlay.call("profiler_text")) if (_overlay != null and _overlay.has_method("profiler_text")) else "",
+		"light_text": light_text(),
+		"perf_holds": PerfLog.text(),
+		"perf_count": PerfLog.entries.size(),
+	}
 	if main != null:
 		var w = main.get("world")
 		if w != null and w.has_method("loaded_chunk_count") and w.get("chunks") is Dictionary:
@@ -3047,27 +3034,18 @@ func snapshot_text() -> String:
 			if fc != null and fc.has_method("census"):
 				var c: Array = fc.census()
 				fc_str += " merged=%d(%s tris)" % [int(c[0]), DebugOverlay._big(int(c[1]))]
-			lines.append("World: chunks=%d/%d entities=%d %s" % [
-				int(w.loaded_chunk_count()), (w.get("chunks") as Dictionary).size(),
-				int(w.entity_count()) if w.has_method("entity_count") else 0, fc_str])
+			data["has_world"] = true
+			data["loaded_chunks"] = int(w.loaded_chunk_count())
+			data["total_chunks"] = (w.get("chunks") as Dictionary).size()
+			data["entities"] = int(w.entity_count()) if w.has_method("entity_count") else 0
+			data["fc_str"] = fc_str
 		var bi = main.get("belt_items")
 		var gi = main.get("ground_items")
 		var mv = main.get("movers")
-		lines.append("Counts: belt_items=%s ground_items=%s movers=%s" % [
-			str(bi.count()) if bi != null and bi.has_method("count") else "-",
-			str(gi.count()) if gi != null and gi.has_method("count") else "-",
-			str(mv.count()) if mv != null and mv.has_method("count") else "-"])
-	if _overlay != null and _overlay.has_method("profiler_text"):
-		var pt := str(_overlay.call("profiler_text"))
-		if pt != "":
-			lines.append("Profiler:\n" + pt)
-	lines.append(light_text())
-	var holds := PerfLog.text()
-	if holds != "":
-		lines.append("PerfLog (%d):\n%s" % [PerfLog.entries.size(), holds])
-	else:
-		lines.append("PerfLog: none")
-	return "\n".join(lines)
+		data["belt_items_cnt"] = str(bi.count()) if bi != null and bi.has_method("count") else "-"
+		data["ground_items_cnt"] = str(gi.count()) if gi != null and gi.has_method("count") else "-"
+		data["movers_cnt"] = str(mv.count()) if mv != null and mv.has_method("count") else "-"
+	return RenderStats.probes_native().format_snapshot(data)
 
 
 func copy_snapshot() -> String:

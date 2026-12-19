@@ -11,7 +11,7 @@ sw_opts = g.package.loaded["scripts.belt_sim_options"]
 sw_sched = g.package.loaded["scripts.belt_sim_sched"]
 ST = SM_ST = g.defines.entity_status
 
-check(sw_opts.OPTIONS["sched_world"] is False, "sched_world: defaults to false")
+check(sw_opts.OPTIONS["sched_world"] is True, "sched_world: defaults to true")
 
 g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
 g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 64})
@@ -70,9 +70,12 @@ def sw_setup_scene(sched_world, client_hellos, ticks=480):
     g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 64})
     F.multiplayer = True
     sw_opt("sched on")
+    sw_opt("mach_anchor off")
     sw_opt("sched_mach on")
     sw_opt("sched_loader on")
     sw_opt("sched_send on")
+    sw_opt("sched_noread off")
+    sw_opt("sched_observe on")
     sw_opt("sched_world " + ("on" if sched_world else "off"))
 
     uid = 95000
@@ -381,6 +384,7 @@ send({"t": "focus", "x": fixed(SW_X + 2), "y": fixed(SW_Y + 2), "r": 64}, port=s
 send({"t": "bfar", "r": 0, "n": 48, "m": 0}, port=sw_tp2)
 
 sw_tp_opt("sched on")
+sw_tp_opt("mach_anchor off")
 sw_tp_opt("sched_mach on")
 sw_tp_opt("sched_loader on")
 sw_tp_opt("sched_send on")
@@ -498,7 +502,7 @@ g.storage = sw_a.storage
 F.handlers = sw_handlers0
 g.next, g.pairs = sw_raw_next, sw_raw_pairs
 F.on_load()
-for name in ("sched_world", "sched_send", "sched_loader", "sched_mach", "sched"):
+for name in ("sched_world", "sched_observe", "sched_noread", "sched_send", "sched_loader", "sched_mach", "mach_anchor", "sched"):
     F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": name + " default"}))
 tick(2)
 F.multiplayer = sw_mp_was

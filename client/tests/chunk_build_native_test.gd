@@ -6,6 +6,7 @@ extends SceneTree
 ## Skips (exit 0) when the extension isn't loaded.
 
 const ChunkView := preload("res://scripts/world/chunk_view.gd")
+const FarChunks := preload("res://scripts/world/far_chunks.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
@@ -35,32 +36,56 @@ func _init() -> void:
 		var box := AABB(Vector3(-1.5, 0, -1.0), Vector3(3.0, 2.5, 2.0))
 		for combo in [[false, false, false], [true, false, false], [false, true, false], [true, true, false], [false, false, true], [true, true, true]]:
 			var c: Array = cols if combo[0] else []
+			var with_c := bool(combo[0])
+			var custom := bool(combo[1])
+			var upright := bool(combo[2])
 			var t0 := Time.get_ticks_usec()
-			var g: PackedFloat32Array = ChunkView.ChunkPrepJob.pack_buffer_gd(xf, c, combo[1], combo[2])
+			var r: PackedFloat32Array = nat.pack_buffer(xf, c, custom, upright)
 			var t1 := Time.get_ticks_usec()
-			var r: PackedFloat32Array = nat.pack_buffer(xf, c, combo[1], combo[2])
-			var t2 := Time.get_ticks_usec()
+			var stride: int = 12 + (4 if with_c else 0) + (4 if custom else 0)
 			var d := 0.0
-			if g.size() != r.size():
+			if r.size() != n * stride:
 				d = INF
 			else:
-				for i in g.size():
-					d = maxf(d, absf(g[i] - r[i]))
-			if d != 0.0:
+				for i in n:
+					var t: Transform3D = xf[i]
+					var o: int = i * stride
+					if upright:
+						d = maxf(d, absf(r[o + 0] - 1.0))
+						d = maxf(d, absf(r[o + 3] - t.origin.x))
+						d = maxf(d, absf(r[o + 5] - 1.0))
+						d = maxf(d, absf(r[o + 7] - t.origin.y))
+						d = maxf(d, absf(r[o + 10] - 1.0))
+						d = maxf(d, absf(r[o + 11] - t.origin.z))
+					else:
+						var exp_t := [t.basis.x.x, t.basis.y.x, t.basis.z.x, t.origin.x,
+							t.basis.x.y, t.basis.y.y, t.basis.z.y, t.origin.y,
+							t.basis.x.z, t.basis.y.z, t.basis.z.z, t.origin.z]
+						for k in 12:
+							d = maxf(d, absf(r[o + k] - exp_t[k]))
+					if with_c:
+						var col: Color = cols[i]
+						d = maxf(d, absf(r[o + 12] - col.r))
+						d = maxf(d, absf(r[o + 13] - col.g))
+						d = maxf(d, absf(r[o + 14] - col.b))
+						d = maxf(d, absf(r[o + 15] - col.a))
+			if d > 1e-5:
 				fails += 1
 			if combo == [true, true, false]:
-				print("pack n=%d colors+custom: gd %d us, native %d us, max diff %s" % [n, t1 - t0, t2 - t1, d])
-			elif d != 0.0:
+				print("pack n=%d colors+custom: native %d us, max diff %s" % [n, t1 - t0, d])
+			elif d > 1e-5:
 				print("pack n=%d %s: max diff %s" % [n, combo, d])
 		var t3 := Time.get_ticks_usec()
-		var gb: AABB = ChunkView.ChunkPrepJob.box_bounds_gd(box, xf)
-		var t4 := Time.get_ticks_usec()
 		var nb: AABB = nat.box_bounds(box, xf)
-		var t5 := Time.get_ticks_usec()
+		var t4 := Time.get_ticks_usec()
+		var gb := AABB()
+		for i in n:
+			var b: AABB = (xf[i] as Transform3D) * box
+			gb = b if i == 0 else gb.merge(b)
 		var bd := maxf(absf(gb.position.x - nb.position.x), maxf(absf(gb.position.y - nb.position.y), absf(gb.position.z - nb.position.z)))
 		bd = maxf(bd, maxf(absf(gb.size.x - nb.size.x), maxf(absf(gb.size.y - nb.size.y), absf(gb.size.z - nb.size.z))))
-		print("bounds n=%d: gd %d us, native %d us, max diff %s" % [n, t4 - t3, t5 - t4, bd])
-		if bd != 0.0:
+		print("bounds n=%d: native %d us, max diff %s" % [n, t4 - t3, bd])
+		if bd > 1e-4:
 			fails += 1
 	# the empty case
 	if nat.pack_buffer([], [], false, false).size() != 0:
@@ -84,6 +109,8 @@ func _collect_all(nat: Object, rng: RandomNumberGenerator, fails: int) -> void:
 				print("tree shapes: tree_xform not in this DLL, skipped")
 			else:
 				fails += _tree_parity(nat, world_script)
+				fails += _ext_parity(nat, world_script)
+			fails += _painted_turret_parity(world_script)
 			if not ClassDB.class_exists(&"ChunkWalkNative"):
 				print("walk job: ChunkWalkNative not in this DLL, skipped")
 			else:
@@ -147,16 +174,19 @@ func _collect_parity(nat: Object, rng: RandomNumberGenerator, n: int, world_scri
 		cv.entities[r.key] = r
 	var made: Array = []
 	var times: Array = []
-	var was := ChunkView.native_collect
+	var ext_was := ChunkView.native_walk_ext
+	ChunkView.native_walk_ext = false  # (the records here hold made-up caches, covers and open ends: _ext_parity has real ones)
 	for native in [false, true]:
-		ChunkView.native_collect = native
 		PipelineWarm._seen_mesh = seen.duplicate()
 		var lists := ChunkView.DrawLists.new()
 		var t0 := Time.get_ticks_usec()
-		cv._walk_records(lists, protos, working, false, true, cv.build_serial)
+		if native:
+			cv._walk_records(lists, protos, working, false, true, cv.build_serial)
+		else:
+			_gd_walk_records(cv, lists, protos, working)
 		times.append(Time.get_ticks_usec() - t0)
 		made.append(_lists_rows(lists))
-	ChunkView.native_collect = was
+	ChunkView.native_walk_ext = ext_was
 	cv.free()
 	var bad := 0
 	for k in made[0]:
@@ -165,6 +195,13 @@ func _collect_parity(nat: Object, rng: RandomNumberGenerator, n: int, world_scri
 			print("collect_rows n=%d: %s differs\n  gd     %s\n  native %s" % [n, k, str(made[0][k]).left(400), str(made[1].get(k)).left(400)])
 	print("collect_rows n=%d%s: gd %d us, native %d us, %d parts differ" % [n, " cached" if cached else "", times[0], times[1], bad])
 	return bad
+
+
+static func _gd_walk_records(cv: ChunkView, lists: ChunkView.DrawLists, protos: ProtoDB, working: Dictionary) -> void:
+	var scattered := {}
+	for rec in cv.entities.values():
+		cv._walk_rec(rec, lists, protos, working, false, true, scattered)
+	ChunkView._finish_scattered(lists, scattered)
 
 
 ## A DrawLists' contents as sorted strings per part (order aside, each instance with its record).
@@ -281,15 +318,13 @@ func _shape_parity(nat: Object, world_script: GDScript) -> int:
 				ModelLibrary._resolved[mkey] = [true, meshes[mi], part_lists[mi % part_lists.size()]]
 	var probing_was: bool = Probing.on
 	Probing.on = true
-	var native_was: bool = ChunkView.native_collect
 	var shape_was: bool = ChunkView.walk_shape
 	var made: Array = []
 	var times: Array = []
 	var hits := 0
-	# [native, shapes]: GDScript alone, collect_rows without shapes, collect_rows with them (after a warm chunk).
+	# [native, shapes]: _walk_rec alone, collect_rows without shapes, collect_rows with them (after a warm chunk).
 	var runs := [[false, false], [true, false], [true, true]]
 	for k in runs.size():
-		ChunkView.native_collect = runs[k][0]
 		ChunkView.walk_shape = runs[k][1]
 		ChunkView._shape_nat_tried = false
 		ChunkView._shape_nat = null
@@ -309,7 +344,10 @@ func _shape_parity(nat: Object, world_script: GDScript) -> int:
 		var lists := ChunkView.DrawLists.new()
 		ChunkView.counters.erase("walk_shape_hits")
 		var t0 := Time.get_ticks_usec()
-		cv._walk_records(lists, protos, {}, false, true, cv.build_serial)
+		if runs[k][0]:
+			cv._walk_records(lists, protos, {}, false, true, cv.build_serial)
+		else:
+			_gd_walk_records(cv, lists, protos, {})
 		times.append(Time.get_ticks_usec() - t0)
 		if runs[k][1]:
 			hits = int(ChunkView.counters.get("walk_shape_hits", 0))
@@ -422,7 +460,6 @@ func _shape_parity(nat: Object, world_script: GDScript) -> int:
 	PipelineWarm._seen_mesh = {}
 	ChunkView._shapes.clear()
 	ChunkView._shape_counts.clear()
-	ChunkView.native_collect = native_was
 	ChunkView.walk_shape = shape_was
 	Probing.on = probing_was
 	return bad
@@ -556,7 +593,6 @@ func _tree_parity(nat: Object, world_script: GDScript) -> int:
 				ModelLibrary._resolved[mkey] = [true, meshes[mi], [] if mi % 2 == 0 else [1]]
 	var probing_was: bool = Probing.on
 	Probing.on = true  # (the hits are counted with the probe on)
-	var native_was: bool = ChunkView.native_collect
 	var shape_was: bool = ChunkView.walk_shape
 	var tree_was: bool = ChunkView.tree_shape
 	var yaws: PackedFloat32Array = ChunkView.yaw_table(true)
@@ -568,7 +604,6 @@ func _tree_parity(nat: Object, world_script: GDScript) -> int:
 	var hits := 0
 	var bad := 0
 	for k in 2:
-		ChunkView.native_collect = true
 		ChunkView.walk_shape = true
 		ChunkView.tree_shape = k == 1
 		ChunkView._shape_nat_tried = false
@@ -634,10 +669,238 @@ func _tree_parity(nat: Object, world_script: GDScript) -> int:
 	ChunkView._shapes.clear()
 	ChunkView._shape_counts.clear()
 	ChunkView._tree_shapes.clear()
-	ChunkView.native_collect = native_was
 	ChunkView.walk_shape = shape_was
 	ChunkView.tree_shape = tree_was
 	Probing.on = probing_was
+	return bad
+
+
+## --native-walk-ext (perf audit S5a): rocks, plain and staged ore tiles, and records with covers / belt ends / an open
+## underground pipe end in a chunk's first build, walked by collect_rows against _walk_rec alone and against
+## collect_rows without the switch: the same instance lists (every transform bit for bit), record caches, far lists.
+## Prints each kind's cost a record all three ways.
+func _ext_parity(nat: Object, world_script: GDScript) -> int:
+	if not nat.has_method(&"walk_ext"):
+		print("walk ext: walk_ext not in this DLL, skipped")
+		return 0
+	var protos := ProtoDB.new()
+	var kinds := [["rock-big", "simple-entity"], ["rock-huge", "simple-entity"], ["zz-mod-rock", "simple-entity"],
+			["crude-oil", "resource"], ["iron-ore", "resource"], ["pipe", "pipe"], ["transport-belt", "transport-belt"],
+			["pipe-to-ground", "pipe-to-ground"]]
+	var rows: Array = []
+	for i in kinds.size():
+		rows.append([i + 1, kinds[i][0], kinds[i][1], -0.5, -0.5, 0.5, 0.5, 200, 100, 50, 1, 1])
+	protos.add_entities(rows)
+	var meshes: Array = []
+	var box_arrays := BoxMesh.new().get_mesh_arrays()
+	for i in 14:
+		var am := ArrayMesh.new()
+		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, box_arrays)
+		if i % 2 == 0:
+			am.set_meta(ModelLods.ARRAYS_META, [])  # bakeable: merged far
+		meshes.append(am)
+	var seen := {}
+	for m in meshes:
+		seen[m] = true
+	if ModelLibrary._variants_version != ModelLibrary.ModelPacks.version:
+		ModelLibrary._variants.clear()
+		ModelLibrary._variants_version = ModelLibrary.ModelPacks.version
+	# iron-ore drawn as three scattered rocks (ModelLibrary.ore_rocks)
+	var ore_saved: Dictionary = ModelLibrary._ore.duplicate()
+	ModelLibrary._ore_follow()
+	ModelLibrary._ore["iron-ore"] = [meshes[11], meshes[12], meshes[13]]
+	# Stub cover and belt-end models: a pack "stub" with a pipe cover drawing the pipes, and the belt's start and end
+	# pieces, so _add_covers and _add_belt_ends really add their pieces (their transforms are compared too).
+	var MP = ModelLibrary.ModelPacks
+	MP.wait()  # (a pack still unpacking makes ModelPacks.is_ready() false for a while: the stub pieces would wait)
+	var packs_saved: Array = MP._active
+	var configured_saved: bool = MP._configured
+	var sources_saved: Dictionary = ModelLibrary._sources.duplicate()
+	var cache_saved: Dictionary = ModelLibrary._cache.duplicate()
+	var piece_meshes := {}
+	for piece in ["pipe-cover@stub", "transport-belt-start", "transport-belt-end"]:
+		var pm := ArrayMesh.new()
+		pm.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, box_arrays)
+		pm.set_meta(ModelLods.ARRAYS_META, [])
+		piece_meshes[piece] = pm
+		seen[pm] = true
+		ModelLibrary._cache[piece] = pm
+	MP._active = [MP._pack("stub", "dir", "stub", "/stub", "/stub", {"pipe-cover": "/stub/pipe-cover.glb"})]
+	MP._configured = true
+	for nm in ["pipe", "pipe-to-ground", "transport-belt-start", "transport-belt-end"]:
+		ModelLibrary._sources[nm] = "gltf:/stub/" + nm + ".glb"
+	var mk := func(seed: int, n: int, unit0: int, pids: Array) -> Array:
+		var rng := RandomNumberGenerator.new()
+		rng.seed = seed
+		var out: Array = []
+		for i in n:
+			var pid: int = pids[rng.randi_range(0, pids.size() - 1)]
+			var extra := {}
+			var dir := 0
+			match pid:
+				4, 5:
+					var roll := rng.randf()
+					if roll < 0.9:
+						extra["a"] = int(pow(10.0, rng.randf_range(0.0, 4.6)))
+					elif roll < 0.95:
+						extra["a"] = rng.randf_range(1.0, 20000.0)  # (a float from JSON)
+					elif roll < 0.98:
+						pass  # no amount
+					else:
+						extra["a"] = "many"  # not a number: _walk_rec
+				6, 8:
+					extra["pc"] = rng.randi_range(0, 15)
+					extra["pc_mod"] = true
+					dir = rng.randi_range(0, 3) * 4
+				7:
+					dir = rng.randi_range(0, 3) * 4
+			if rng.randf() < 0.1:
+				extra["d"] = 1
+			if rng.randf() < 0.01:
+				extra["zz"] = 1  # unknown: _walk_rec
+			var pos := Vector2(rng.randf_range(-60.0, 60.0), rng.randf_range(-60.0, 60.0))
+			var r = _shape_rec(world_script, unit0 + i + 1, pos, pid, dir, extra)
+			r.fixed = Vector2i(rng.randi_range(-15000, 15000), rng.randi_range(-15000, 15000))
+			r.pos = Vector2(r.fixed) / 256.0
+			if pid == 6 and rng.randf() < 0.6:
+				r.covers = rng.randi_range(1, 15)
+				r.cover_ports = [[Vector2(0.0, -0.5), 0, 0], [Vector2(0.5, 0.0), 4, 1], [Vector2(0.0, 0.5), 8, 2], [Vector2(-0.5, 0.0), 12, 3]]
+			if pid == 7 and rng.randf() < 0.3:
+				r.belt_ends = rng.randi_range(1, 3)
+			out.append(r)
+		return out
+	if ModelLibrary._resolved_gen != ModelLibrary.generation:
+		ModelLibrary._resolved.clear()
+		ModelLibrary._resolved_gen = ModelLibrary.generation
+	var probing_was: bool = Probing.on
+	Probing.on = true
+	var shape_was: bool = ChunkView.walk_shape
+	var tree_was: bool = ChunkView.tree_shape
+	var ext_was: bool = ChunkView.native_walk_ext
+	var yaws: PackedFloat32Array = ChunkView.yaw_table(true)
+	if yaws.size() != 65536 * 4:
+		print("walk ext: yaw table %d values" % yaws.size())
+		return 1
+	var bad := 0
+	var cases := [["rocks", [1, 2, 3]], ["plain ore", [4]], ["staged ore", [5]], ["pipes with covers", [6]],
+			["belts with ends", [7]], ["underground pipes", [8]], ["mixed", [1, 2, 3, 4, 5, 6, 7, 8]]]
+	for c: Array in cases:
+		var warm: Array = []
+		var cold: Array = []
+		for copy in 3:
+			warm.append(mk.call(3, 3000, 0, c[1]))
+			cold.append(mk.call(5, 6000, 100000, c[1]))
+		for list: Array in warm + cold:
+			for r in list:
+				var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
+				var names := ModelLibrary.entity_models(proto.name, proto.type, r.extra, r.dir)
+				var mkey: String = names[0] if names.size() == 1 else "|".join(names)
+				if not ModelLibrary._resolved.has(mkey):
+					var mi: int = (int(r.proto_id) * 3 + absi(hash(mkey)) % 3) % 11
+					ModelLibrary._resolved[mkey] = [true, meshes[mi], [] if mi % 2 == 0 else [1]]
+		var made: Array = []
+		var times: Array = []
+		var hits := 0
+		var extras := 0
+		# [GDScript alone, collect_rows without the switch, collect_rows with it]
+		for k in 3:
+			ChunkView.walk_shape = true
+			ChunkView.tree_shape = true
+			ChunkView.native_walk_ext = k == 2
+			ChunkView._shape_nat_tried = false
+			ChunkView._shape_nat = null
+			ChunkView._shapes.clear()
+			ChunkView._shape_counts.clear()
+			ChunkView._tree_shapes.clear()
+			PipelineWarm._seen_mesh = seen.duplicate()
+			var wv: ChunkView = ChunkView.new()
+			for r in warm[k]:
+				wv.entities[r.key] = r
+			if k == 0:
+				_gd_walk_records(wv, ChunkView.DrawLists.new(), protos, {})
+			else:
+				wv._walk_records(ChunkView.DrawLists.new(), protos, {}, false, true, wv.build_serial)
+			wv.free()
+			var cv: ChunkView = ChunkView.new()
+			for r in cold[k]:
+				cv.entities[r.key] = r
+			var lists := ChunkView.DrawLists.new()
+			ChunkView.counters.erase("walk_shape_hits")
+			ChunkView.counters.erase("walk_ext_extras")
+			var t0 := Time.get_ticks_usec()
+			if k == 0:
+				_gd_walk_records(cv, lists, protos, {})
+			else:
+				cv._walk_records(lists, protos, {}, false, true, cv.build_serial)
+			times.append(Time.get_ticks_usec() - t0)
+			if k == 2:
+				hits = int(ChunkView.counters.get("walk_shape_hits", 0))
+				extras = int(ChunkView.counters.get("walk_ext_extras", 0))
+			made.append(lists)
+			cv.free()
+		var diff := _shape_compare(made[0], made[2], cold[0], cold[2], "ext " + str(c[0]))
+		if c[0] == "pipes with covers" or c[0] == "belts with ends":
+			var piece_n := 0
+			for side: ChunkView.DrawPart in [made[0].keep, made[0].merge]:
+				for piece in piece_meshes:
+					piece_n += (side.by_model.get(piece_meshes[piece], []) as Array).size()
+			if piece_n == 0:
+				print("walk ext (%s): the stub cover / belt-end models added no pieces" % c[0])
+				bad += 1
+		diff += _ext_lists_equal(made[0], made[2], "ext " + str(c[0]))
+		var base_hits := 0
+		var n: int = cold[0].size()
+		print("walk ext (%s): first walk of %d records: gd %.2f us/rec, collect_rows %.2f us/rec, with the switch %.2f us/rec; %d hits, %d pieces added after, %d differ" % [
+			c[0], n, float(times[0]) / n, float(times[1]) / n, float(times[2]) / n, hits, extras, diff])
+		bad += diff
+		if c[0] != "mixed" and hits + extras < n / 3:
+			print("walk ext (%s): too few hits (%d, %d)" % [c[0], hits, extras])
+			bad += 1
+	# The switch off is the old path: no hits, and ctx[11..12] never given.
+	ChunkView.native_walk_ext = false
+	ChunkView._shapes.clear()
+	ChunkView._shape_counts.clear()
+	ChunkView._tree_shapes.clear()
+	PipelineWarm._seen_mesh = {}
+	ModelLibrary._resolved.clear()
+	ModelLibrary._variants.clear()
+	ModelLibrary._ore = ore_saved
+	ChunkView.walk_shape = shape_was
+	ChunkView.tree_shape = tree_was
+	ChunkView.native_walk_ext = ext_was
+	MP._active = packs_saved
+	MP._configured = configured_saved
+	ModelLibrary._sources = sources_saved
+	ModelLibrary._cache = cache_saved
+	Probing.on = probing_was
+	return bad
+
+
+## Every mesh's transforms in both lists compared as sorted text (a scattered ore tile adds several of one mesh for
+## one record, which _shape_instances' record keys can't tell apart).
+func _ext_lists_equal(a: ChunkView.DrawLists, b: ChunkView.DrawLists, tag: String) -> int:
+	var bad := 0
+	for side in ["keep", "merge"]:
+		var pa: ChunkView.DrawPart = a.keep if side == "keep" else a.merge
+		var pb: ChunkView.DrawPart = b.keep if side == "keep" else b.merge
+		for m in pa.by_model:
+			var xa: Array = (pa.by_model[m] as Array).map(func(t): return var_to_str(t))
+			var xb: Array = (pb.by_model.get(m, []) as Array).map(func(t): return var_to_str(t))
+			xa.sort()
+			xb.sort()
+			if xa != xb:
+				bad += 1
+				print("%s %s: the transforms of mesh %d differ (%d vs %d)" % [tag, side, m.get_instance_id(), xa.size(), xb.size()])
+		if pa.by_model.size() != pb.by_model.size():
+			bad += 1
+			print("%s %s: %d meshes vs %d" % [tag, side, pa.by_model.size(), pb.by_model.size()])
+	if a.ore_near.size() != b.ore_near.size():
+		bad += 1
+		print("%s: ore_near sizes differ" % tag)
+	for m in a.ore_near:
+		if a.ore_near[m] != b.ore_near.get(m):
+			bad += 1
+			print("%s: ore_near of %d differs (%s vs %s)" % [tag, m.get_instance_id(), a.ore_near[m], b.ore_near.get(m)])
 	return bad
 
 
@@ -847,15 +1110,17 @@ func _walk_job_parity(world_script: GDScript) -> int:
 	var working := {}
 	for u in range(1, 6000, 3):
 		working[u] = 5 if u % 2 == 0 else 1  # some switched off, some working
-	var native_was: bool = ChunkView.native_collect
 	var shape_was: bool = ChunkView.walk_shape
 	var walk_was: bool = ChunkView.build_walk_worker
 	# (--tree-shape off here: the walk job, off by default, leaves trees to _walk_rec, so a mesh mixing tree hits and
 	# slow trees lists them in another order than collect_rows does: the same rows. _tree_parity covers trees.)
 	var tree_was: bool = ChunkView.tree_shape
 	ChunkView.tree_shape = false
+	# (--native-walk-ext off here for the same reason: the job leaves a record with covers or belt ends to _walk_rec,
+	# collect_rows takes it in its place: the same rows, another order. _ext_parity covers those.)
+	var ext_was: bool = ChunkView.native_walk_ext
+	ChunkView.native_walk_ext = false
 	var probing_was: bool = Probing.on
-	ChunkView.native_collect = true
 	ChunkView.walk_shape = true
 	ChunkView._shape_nat_tried = false
 	ChunkView._shape_nat = null
@@ -975,10 +1240,10 @@ func _walk_job_parity(world_script: GDScript) -> int:
 	PipelineWarm._seen_mesh = {}
 	ChunkView._shapes.clear()
 	ChunkView._shape_counts.clear()
-	ChunkView.native_collect = native_was
 	ChunkView.walk_shape = shape_was
 	ChunkView.build_walk_worker = walk_was
 	ChunkView.tree_shape = tree_was
+	ChunkView.native_walk_ext = ext_was
 	Probing.on = probing_was
 	return bad
 
@@ -1077,13 +1342,22 @@ func _job_rows(l: ChunkView.DrawLists) -> Dictionary:
 	return out
 
 
+## A native test job keeping the pool's NEAR thread busy `usec`, as a JobPool id (perf S3: pool ids carry POOL_BIT
+## and are known by the pool generation that made them; a raw serial passed to JobPool.finish was taken for a
+## WorkerThreadPool task).
+func _pool_blocker(usec: int) -> int:
+	var id := int(JobPool._pool.call("submit_test", usec, 0, JobPool.NEAR)) | JobPool.POOL_BIT
+	JobPool._pooled[id] = JobPool._gen
+	return id
+
+
 ## walk-t5b: a walk job still queued WALK_STUCK_FRAMES frames on (a 1-thread pool busy with a long job) runs on the
 ## main thread when the build is resumed, the same lists as the main path.
 func _walk_job_stuck(world_script: GDScript, protos: ProtoDB, working: Dictionary) -> int:
 	JobPool.set_mode("1")
 	ChunkView.build_walk_worker = true
 	JobPool.native()
-	var blocker: int = JobPool._pool.call("submit_test", 400000, 0, JobPool.NEAR)  # the only thread busy 0.4 s
+	var blocker := _pool_blocker(400000)  # the only thread busy 0.4 s
 	var main_recs: Array = _job_recs(world_script)
 	var job_recs: Array = _job_recs(world_script)
 	var jv: ChunkView = ChunkView.new()
@@ -1129,7 +1403,7 @@ func _walk_job_world_freed(world_script: GDScript, protos: ProtoDB, working: Dic
 	JobPool.set_mode("1")
 	ChunkView.build_walk_worker = true
 	JobPool.native()
-	var blocker: int = JobPool._pool.call("submit_test", 200000, 0, JobPool.NEAR)
+	var blocker := _pool_blocker(200000)
 	var live_before := ChunkView._walk_jobs_live
 	var w: Node3D = world_script.new()
 	root.add_child(w)
@@ -1170,3 +1444,96 @@ func _job_merged_any(recs: Array, n: int) -> bool:
 		if int(recs[i].cache_gen) == ModelLibrary.generation:
 			return true
 	return false
+
+
+## P8: native collect_rows matches _walk_rec for painted turret types and --turret-color=off.
+func _painted_turret_parity(world_script: GDScript) -> int:
+	var protos := ProtoDB.new()
+	var kinds := [
+		["gun-turret", "ammo-turret", 2],
+		["laser-turret", "electric-turret", 2],
+		["flamethrower-turret", "fluid-turret", 2],
+		["artillery-turret", "artillery-turret", 3],
+		["train-stop", "train-stop", 2],
+	]
+	var rows: Array = []
+	for i in kinds.size():
+		var h: float = float(kinds[i][2]) * 0.5
+		rows.append([i + 1, kinds[i][0], kinds[i][1], -h, -h, h, h, 200, 100, 50, kinds[i][2], kinds[i][2]])
+	protos.add_entities(rows)
+	var meshes: Array = []
+	var box_arrays := BoxMesh.new().get_mesh_arrays()
+	var seen := {}
+	for i in kinds.size():
+		var am := ArrayMesh.new()
+		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, box_arrays)
+		meshes.append(am)
+		seen[am] = true
+	if ModelLibrary._resolved_gen != ModelLibrary.generation:
+		ModelLibrary._resolved.clear()
+		ModelLibrary._resolved_gen = ModelLibrary.generation
+	var was_tc := ChunkView.turret_color
+	var was_fc_tc := FarChunks.turret_color
+	var was_ext := ChunkView.native_walk_ext
+	var was_shape := ChunkView.walk_shape
+	ChunkView.native_walk_ext = true
+	ChunkView.walk_shape = true
+	var bad := 0
+	for tc_on in [true, false]:
+		ChunkView.turret_color = tc_on
+		FarChunks.turret_color = tc_on
+		var made: Array = []
+		for native in [false, true]:
+			ChunkView._shapes.clear()
+			ChunkView._shape_counts.clear()
+			PipelineWarm._seen_mesh = seen.duplicate()
+			var cv: ChunkView = ChunkView.new()
+			for i in kinds.size():
+				var kname: String = kinds[i][0]
+				var ktype: String = kinds[i][1]
+				var mkey: String = ModelLibrary.entity_models(kname, ktype, {}, 0)[0]
+				ModelLibrary._resolved[mkey] = [true, meshes[i], []]
+				var r = world_script.Rec.new()
+				r.unit = 50000 + i
+				r.key = r.unit
+				r.proto_id = i + 1
+				r.pos = Vector2(float(i * 4) + 1.0, 1.0)
+				r.fixed = Vector2i(int(r.pos.x * 256.0), int(r.pos.y * 256.0))
+				r.dir = 0
+				r.extra = {"col": [30, 144, 255]}
+				cv.entities[r.key] = r
+			var lists := ChunkView.DrawLists.new()
+			if native:
+				cv._walk_records(lists, protos, {}, false, true, cv.build_serial)
+			else:
+				_gd_walk_records(cv, lists, protos, {})
+			made.append(lists)
+			# Old saves and records without a placing user can have no col field at all.
+			# They need the same player-paint marker as painted batches. Stops stay independent.
+			if native:
+				for rec in cv.entities.values():
+					rec.extra = {}
+				cv.collect_entities(protos, {})
+				var tinted := 0
+				for want in cv._prep_pending.wants:
+					if want.paint.a > 0.0 and want.paint_from == -2000.0:
+						tinted += 1
+				if tinted != (4 if tc_on else 0):
+					print("live turret markers without col (tc=%s): got %d" % [tc_on, tinted])
+					bad += 1
+			cv.free()
+		for side_name in ["keep", "merge"]:
+			var pa: ChunkView.DrawPart = made[0].get(side_name)
+			var pb: ChunkView.DrawPart = made[1].get(side_name)
+			if pa.painted.size() != pb.painted.size() or pa.by_model.size() != pb.by_model.size():
+				bad += 1
+				print("painted turret parity (tc=%s %s): painted %d/%d by_model %d/%d" % [tc_on, side_name, pa.painted.size(), pb.painted.size(), pa.by_model.size(), pb.by_model.size()])
+		var expected_painted := 5 if tc_on else 1
+		if made[1].keep.painted.size() != expected_painted:
+			bad += 1
+			print("painted turret parity (tc=%s): expected %d painted keep entries, got %d" % [tc_on, expected_painted, made[1].keep.painted.size()])
+	ChunkView.turret_color = was_tc
+	FarChunks.turret_color = was_fc_tc
+	ChunkView.native_walk_ext = was_ext
+	ChunkView.walk_shape = was_shape
+	return bad

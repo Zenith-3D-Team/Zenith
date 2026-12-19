@@ -246,3 +246,31 @@ tick(2)
 F.multiplayer = was_mp
 g.storage.f3d_bs = None
 take()
+
+# Homogeneous lane metadata (`rec[17]`, `rec[18]`): single-kind stacked (stack=3) vs mixed stack sizes (false).
+fresh_world()
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 64})
+send({"t": "hello", "v": 1, "sid": "grp-homog", "w": 0, "z": 1, "bl": 1, "bs": 1, "lg": 1})
+send({"t": "focus", "x": fixed(GX), "y": fixed(GY), "r": 64})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+hb_stack = east(GX, GY)
+hb_mix = east(GX + 1, GY)
+for ent in (hb_stack, hb_mix):
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+for k in range(4):
+    F.put_on_belt(hb_stack, 1, "iron-plate", 0.125 + 0.25 * k, 33800 + k, None, None, 3)
+F.put_on_belt(hb_mix, 1, "iron-plate", 0.125, 33810, None, None, 2)
+F.put_on_belt(hb_mix, 1, "iron-plate", 0.375, 33811, None, None, 4)
+tick(18)
+take()
+homog_res = lua.eval("""function(u1, u2)
+  local b = storage.f3d.bs
+  local r1, r2 = b.lanes[u1*8+1], b.lanes[u2*8+1]
+  return { r1 and r1[17] or false, r1 and r1[18] or false, r2 and r2[17] or false, r2 and r2[18] or false }
+end""")(int(hb_stack.unit_number), int(hb_mix.unit_number))
+check(int(homog_res[1]) > 0 and int(homog_res[2]) == 3 and int(homog_res[3]) > 0 and homog_res[4] is False,
+      f"rec[17]/rec[18] classify uniform stack=3 vs mixed stack=[2,4]: {list(homog_res.values())}")
+send({"t": "bye"})
+tick(2)
+take()

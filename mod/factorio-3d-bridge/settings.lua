@@ -131,4 +131,19 @@ data:extend({
     default_value = true,
     order = "z",
   },
+  {
+    type = "bool-setting",
+    name = "f3d-craft-events",
+    setting_type = "startup",
+    default_value = false,
+    order = "a",
+  },
+  {
+    type = "string-setting",
+    name = "f3d-craft-events-allowlist",
+    setting_type = "startup",
+    default_value = "",
+    allow_blank = true,
+    order = "b",
+  },
 })

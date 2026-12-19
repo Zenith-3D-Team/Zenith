@@ -86,6 +86,7 @@ func _run() -> void:
 	var diff_us := Time.get_ticks_usec() - t0
 	t0 = Time.get_ticks_usec()
 	GroundHeight.set_field(field0, ORIGIN, STEP)
+	GroundHeight.flush()
 	var set_us := Time.get_ticks_usec() - t0
 	print("block grid: build %.2f ms, diff %.3f ms (%d blocks)" % [build_us / 1000.0, diff_us / 1000.0, (grid["hash"] as PackedInt64Array).size()])
 	await process_frame
@@ -120,6 +121,7 @@ func _run() -> void:
 	var reholds := GroundHeight.block_reholds
 	var moved := ORIGIN + Vector2(64.0, 0.0)
 	GroundHeight.set_field(_field(moved), moved, STEP)
+	GroundHeight.flush()
 	await process_frame
 	await process_frame
 	check(GroundHeight.version() != v_all and GroundHeight.version_in(mid) == v_mid,
@@ -141,6 +143,7 @@ func _run() -> void:
 	var img := _field(moved, 3.0, bump_at)
 	img.set_meta(&"fade_in", 0.3)
 	GroundHeight.set_field(img, moved, STEP)
+	GroundHeight.flush()
 	var seen := {}
 	var fade_misses := 0
 	var frames := 0
@@ -188,6 +191,7 @@ func _run() -> void:
 	GroundHeight.cull_box(cliff, cliff_box)
 	GroundHeight.cull_box(plain, cliff_box)
 	GroundHeight.set_field(_terrace_field(), ORIGIN, STEP)
+	GroundHeight.flush()
 	for i in 4:
 		await process_frame
 	var cliff_misses := _cliff_misses(cliff)
@@ -218,6 +222,7 @@ func _run() -> void:
 	await process_frame
 	check(GroundHeight.version_in(mid) != v_end and n0.custom_aabb == AABB(Vector3.ZERO, Vector3(32.0, 1.0, 32.0)),
 		"flat again: versions step, boxes back to flat")
+	_test_sampler(lib, field0)
 	holder.queue_free()
 	await process_frame
 	print("ground_blocks_test: %d failures" % fails)
@@ -234,12 +239,14 @@ func _slice_parity(nodes: Dictionary, origin: Vector2) -> void:
 	for sliced: bool in [false, true]:
 		GroundHeight.blocks_slice = sliced
 		GroundHeight.set_field(_field(origin), origin, STEP)
+		GroundHeight.flush()
 		await _drain()
 		var reholds := GroundHeight.block_reholds
 		var v0 := GroundHeight._ver_count
 		# Two pads, one taller than the field's range so far (the nodes' room grows).
 		var img := _field(origin, 6.0, Vector2(-100.0, 20.0))
 		GroundHeight.set_field(img, origin, STEP)
+		GroundHeight.flush()
 		in_frame[sliced] = [GroundHeight.block_reholds - reholds, GroundHeight.reholding()]
 		await _drain()
 		var boxes := {}
@@ -297,6 +304,109 @@ func _cliff_misses(n: MeshInstance3D) -> int:
 				if h > box.end.y + 0.001 or h < box.position.y - 0.001:
 					misses += 1
 	return misses
+
+
+## Parity + benchmark for GroundBlocksNative.set_field/clear_field/sample_at/sample_at3/sample_batch
+## across RF (1-ch), RGF (2-ch), and RGBF (3-ch), inside/edge/outside, and fade mixes.
+func _test_sampler(lib: Object, field_rgbf: Image) -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 9001
+	var sz := Vector2i(32, 32)
+	var origin := Vector2(-32.0, -32.0)
+	var step := 2.0
+	var prev_origin := Vector2(-28.0, -36.0)
+	var prev_step := 2.0
+	var img_rf := Image.create(sz.x, sz.y, false, Image.FORMAT_RF)
+	var img_rgf := Image.create(sz.x, sz.y, false, Image.FORMAT_RGF)
+	var img_rgbf := Image.create(sz.x, sz.y, false, Image.FORMAT_RGBF)
+	var prev_img := Image.create(sz.x, sz.y, false, Image.FORMAT_RGBF)
+	for j in sz.y:
+		for i in sz.x:
+			var g := _h(origin.x + (i + 0.5) * step, origin.y + (j + 0.5) * step)
+			var pg := _h(prev_origin.x + (i + 0.5) * prev_step, prev_origin.y + (j + 0.5) * prev_step, 1.5, Vector2.ZERO)
+			img_rf.set_pixel(i, j, Color(g.x, 0.0, 0.0))
+			img_rgf.set_pixel(i, j, Color(g.x, g.y, 0.0))
+			img_rgbf.set_pixel(i, j, Color(g.x, g.y, g.z))
+			prev_img.set_pixel(i, j, Color(pg.x, pg.y, pg.z))
+
+	var pts := PackedFloat32Array()
+	for _k in 400:
+		pts.append(origin.x + rng.randf_range(-4.0, sz.x * step + 4.0))
+		pts.append(origin.y + rng.randf_range(-4.0, sz.y * step + 4.0))
+	# Exact boundary points (gx = -0.5, gx = size.x - 0.5, just outside)
+	pts.append_array(PackedFloat32Array([
+		origin.x, origin.y,
+		origin.x + sz.x * step, origin.y + sz.y * step,
+		origin.x - 0.001, origin.y,
+		origin.x + sz.x * step + 0.001, origin.y,
+	]))
+
+	var n_pts := pts.size() / 2
+	var parity_fails := 0
+	for ch_idx in 3:
+		var img: Image = [img_rf, img_rgf, img_rgbf][ch_idx]
+		var ch := ch_idx + 1
+		for use_prev in [false, true]:
+			lib.call(&"set_field", true, img.get_data(), ch, origin, step, sz,
+				prev_img.get_data() if use_prev else PackedByteArray(), 3 if use_prev else 1,
+				prev_origin, prev_step, sz if use_prev else Vector2i.ZERO)
+			for mix: float in [0.0, 0.35, 1.0]:
+				var batch: PackedFloat32Array = lib.call(&"sample_batch", pts, mix)
+				if batch.size() != n_pts:
+					parity_fails += 1
+					continue
+				for pi in n_pts:
+					var x := pts[pi * 2]
+					var z := pts[pi * 2 + 1]
+					var ref_h := GroundHeight._at_in(img, origin, step, sz, x, z, 0)
+					var ref_g := Vector3(
+						ref_h,
+						GroundHeight._at_in(img, origin, step, sz, x, z, 1),
+						GroundHeight._at_in(img, origin, step, sz, x, z, 2))
+					if mix < 1.0:
+						var p_h := GroundHeight._at_in(prev_img, prev_origin, prev_step, sz, x, z, 0) if use_prev else 0.0
+						ref_h = lerpf(p_h, ref_h, mix)
+						var p_g := Vector3(
+							GroundHeight._at_in(prev_img, prev_origin, prev_step, sz, x, z, 0),
+							GroundHeight._at_in(prev_img, prev_origin, prev_step, sz, x, z, 1),
+							GroundHeight._at_in(prev_img, prev_origin, prev_step, sz, x, z, 2)) if use_prev else Vector3.ZERO
+						ref_g = p_g.lerp(ref_g, mix)
+					var got_h := float(lib.call(&"sample_at", x, z, mix))
+					var got_g: Vector3 = lib.call(&"sample_at3", x, z, mix)
+					var ref_f32 := PackedFloat32Array([ref_h])[0]
+					if var_to_bytes(got_h) != var_to_bytes(ref_h) or var_to_bytes(got_g) != var_to_bytes(ref_g) \
+							or var_to_bytes(batch[pi]) != var_to_bytes(ref_f32):
+						parity_fails += 1
+	check(parity_fails == 0, "GroundBlocksNative sample_at/sample_at3/sample_batch bit-equal to _at_in across RF/RGF/RGBF & fades (%d diffs)" % parity_fails)
+
+	# clear_field resets to 0
+	lib.call(&"clear_field")
+	check(float(lib.call(&"sample_at", 0.0, 0.0, 1.0)) == 0.0 and (lib.call(&"sample_at3", 0.0, 0.0, 1.0) as Vector3) == Vector3.ZERO,
+		"GroundBlocksNative clear_field resets sample_at/sample_at3 to 0")
+
+	# Benchmark: 10,000 samples (GDScript _at_in vs GroundHeight.at / sample_at vs sample_batch)
+	var b_pts := PackedFloat32Array()
+	b_pts.resize(20000)
+	for i in 10000:
+		b_pts[i * 2] = ORIGIN.x + rng.randf() * (SIZE * STEP)
+		b_pts[i * 2 + 1] = ORIGIN.y + rng.randf() * (SIZE * STEP)
+	lib.call(&"set_field", true, field_rgbf.get_data(), 3, ORIGIN, STEP, Vector2i(SIZE, SIZE),
+		PackedByteArray(), 1, Vector2.ZERO, 1.0, Vector2i.ZERO)
+	var t0 := Time.get_ticks_usec()
+	for i in 10000:
+		GroundHeight._at_in(field_rgbf, ORIGIN, STEP, Vector2i(SIZE, SIZE), b_pts[i * 2], b_pts[i * 2 + 1])
+	var us_gd := Time.get_ticks_usec() - t0
+	t0 = Time.get_ticks_usec()
+	for i in 10000:
+		lib.call(&"sample_at", b_pts[i * 2], b_pts[i * 2 + 1], 1.0)
+	var us_nat := Time.get_ticks_usec() - t0
+	t0 = Time.get_ticks_usec()
+	lib.call(&"sample_batch", b_pts, 1.0)
+	var us_batch := Time.get_ticks_usec() - t0
+	lib.call(&"clear_field")
+	print("GroundBlocksNative sampler bench (10k pts): GD _at_in %d us, native sample_at %d us, sample_batch %d us" % [
+		us_gd, us_nat, us_batch])
+
 
 
 ## [misses, mean growth, p50 growth, max growth] over `nodes`, `per` random points each.

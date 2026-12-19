@@ -34,6 +34,8 @@ extends RefCounted
 
 const Switches := preload("res://scripts/switches.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 ## --tree-shadow-decimate=off: keep all non-core leaf cards in tree shadow stand-ins (50% decimation off).
 static var tree_shadow_decimate: bool:
@@ -47,6 +49,18 @@ static var tree_impostor: bool:
 		return Job.impostor
 	set(v):
 		Job.impostor = v
+## --tree-hull-lod=off: disable low-poly lit crown_hull impostor LOD tier past ~80-100 px screen height.
+static var tree_hull_lod: bool:
+	get:
+		return Job.hull_lod
+	set(v):
+		Job.hull_lod = v
+## --shadow-proxy-lod1=off: keep 0%-decimated welded LOD 0 as shadow stand-in base index buffer.
+static var shadow_proxy_lod1: bool:
+	get:
+		return Job.proxy_lod1
+	set(v):
+		Job.proxy_lod1 = v
 ## Surfaces smaller than this keep their own shadow and get no LODs: they would save next to nothing.
 const MIN_TRIANGLES := 200
 ## Jobs at once (terrain meshing shares the worker pool).
@@ -211,6 +225,7 @@ class Job:
 	var surface_lods: Array = []
 	## The model's levels, coarser in turn: [error in tiles, [per surface: its arrays, compacted]].
 	var levels: Array = []
+	var hull_level: Array = []
 	var levels_done := false
 	## A model with its own textures: its surfaces simplified with their UVs (see the header).
 	var textured := false
@@ -222,6 +237,8 @@ class Job:
 	var crown: Dictionary = {}
 	var crown_vertices := PackedVector3Array()
 	var crown_uvs := PackedVector2Array()
+	var hull_vertices := PackedVector3Array()
+	var hull_uvs := PackedVector2Array()
 	## A tree with leaf cards: its view levels drop whole cards instead of welding them (tree_levels).
 	var tree_cards := false
 	## True once run() finished (poll uses this to dispatch run_levels even when surface_lods are all empty).
@@ -236,14 +253,19 @@ class Job:
 		var crown_input: Array = []
 		for i in surfaces.size():
 			if crown.has(i):
-				if Job.impostor:
+				if Job.impostor or Job.hull_lod:
 					crown_input.append([surfaces[i][4], bool(crown[i])])
-				else:
+				if not Job.impostor:
 					crown_arrays(surfaces[i][4], bool(crown[i]), crown_vertices, crown_uvs)
 			else:
 				wood.append(surfaces[i])
-		if Job.impostor and not crown_input.is_empty():
-			crown_hull(crown_input, crown_vertices, crown_uvs)
+		if not crown_input.is_empty():
+			if Job.impostor:
+				crown_hull(crown_input, crown_vertices, crown_uvs)
+				hull_vertices = crown_vertices
+				hull_uvs = crown_uvs
+			elif Job.hull_lod:
+				crown_hull(crown_input, hull_vertices, hull_uvs)
 		if wood.is_empty():
 			proxy_done = true
 			return
@@ -257,16 +279,30 @@ class Job:
 		normals = ModelLodsMath.smooth_normals(vertices, indices, sign)
 		var simplified := ModelLodsMath.simplify(vertices, normals, indices)
 		indices = simplified[0]
+		var raw_lods: Dictionary = simplified[1]
 		if tree_cards and Job.impostor:
 			var wood_parts := Parts.new(vertices, indices)
-			var wood_lods: Dictionary = simplified[1]
 			var best_err := -1.0
-			for sz in wood_lods:
+			for sz in raw_lods:
 				var err := float(sz)
-				if err <= TREE_SHADOW_WOOD_ERR and err > best_err and wood_parts.kept_by(wood_lods[sz], err):
+				if err <= TREE_SHADOW_WOOD_ERR and err > best_err and wood_parts.kept_by(raw_lods[sz], err):
 					best_err = err
-					indices = wood_lods[sz]
-		lods = simplified[1] if proxy_lods else {}
+					indices = raw_lods[sz]
+		elif Job.proxy_lod1 and not raw_lods.is_empty():
+			var best_sz := INF
+			for sz in raw_lods:
+				var fsz := float(sz)
+				var lod_idx: PackedInt32Array = raw_lods[sz]
+				if lod_idx.size() >= 3 and lod_idx.size() < indices.size() and fsz < best_sz:
+					best_sz = fsz
+					indices = lod_idx
+			if best_sz < INF:
+				var kept_lods := {}
+				for sz in raw_lods:
+					if float(sz) > best_sz:
+						kept_lods[sz] = raw_lods[sz]
+				raw_lods = kept_lods
+		lods = raw_lods if proxy_lods else {}
 		if not view_lods:
 			proxy_done = true
 			return
@@ -292,6 +328,8 @@ class Job:
 	func run_levels() -> void:
 		if tree_cards:
 			levels = ModelLodsMath.tree_levels(surfaces, surface_lods, crown)
+			if Job.hull_lod and not levels.is_empty() and hull_vertices.size() >= 3:
+				hull_level = ModelLodsMath.tree_hull_level(surfaces, surface_lods, crown, hull_vertices, hull_uvs)
 		else:
 			levels = ModelLodsMath.levels(surfaces, surface_lods, textured, density_lod)
 		levels_done = true
@@ -304,6 +342,8 @@ class Job:
 	static var heavy := Switches.on("--heavy-lods")
 	static var decimate_cards := Switches.on("--tree-shadow-decimate")
 	static var impostor := Switches.on("--tree-impostor")
+	static var hull_lod := Switches.on("--tree-hull-lod")
+	static var proxy_lod1 := Switches.on("--shadow-proxy-lod1")
 	static var quad_shadows := Switches.has("--tree-shadow-shape=old")
 
 	## Solid low-poly crown shadow hull for a tree (when --tree-impostor is on, default): replaces
@@ -311,176 +351,9 @@ class Job:
 	## (~24-48 tris total) using shadow_stand_in_leaf.gdshader (opaque, no discard, keeping per-tree
 	## pollution crown-dropping via UV = Vector2(seed, kind)).
 	static func crown_hull(crown_surfaces: Array, out_v: PackedVector3Array, out_uv: PackedVector2Array) -> void:
-		var card_map := {}  # Vector3i key -> [mid_sum, half_sum, count, seed]
-		var solid_items: Array = []  # [center, half, seed] for solid leaves (kind 2)
-		var core_lo := Vector3(INF, INF, INF)
-		var core_hi := -core_lo
-		var core_count := 0
-		var core_seed := 0.37
-		for entry: Array in crown_surfaces:
-			var arrays: Array = entry[0]
-			var all_core := bool(entry[1])
-			var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-			var uvs := PackedVector2Array()
-			if arrays[Mesh.ARRAY_TEX_UV] != null:
-				uvs = arrays[Mesh.ARRAY_TEX_UV]
-			var seeds := PackedVector2Array()
-			if arrays[Mesh.ARRAY_TEX_UV2] != null:
-				seeds = arrays[Mesh.ARRAY_TEX_UV2]
-			var index := PackedInt32Array()
-			if arrays[Mesh.ARRAY_INDEX] != null:
-				index = arrays[Mesh.ARRAY_INDEX]
-			else:
-				index.resize(verts.size())
-				for i in verts.size():
-					index[i] = i
-			for t in range(0, index.size() - 2, 3):
-				var i0 := index[t]
-				var i1 := index[t + 1]
-				var i2 := index[t + 2]
-				var kind := 1 if all_core else 0
-				if not all_core and uvs.size() == verts.size():
-					var u0: float = uvs[i0].x
-					kind = 2 if u0 < -1.5 else (1 if u0 < -0.5 else 0)
-				var seed: float = seeds[i0].y if seeds.size() == verts.size() else 0.0
-				var p0 := verts[i0]
-				var p1 := verts[i1]
-				var p2 := verts[i2]
-				if kind == 1:
-					core_lo = core_lo.min(p0).min(p1).min(p2)
-					core_hi = core_hi.max(p0).max(p1).max(p2)
-					if core_count == 0 and absf(seed) > 1e-5:
-						core_seed = seed
-					core_count += 1
-				elif kind == 2:
-					var mid := (p0 + p1 + p2) / 3.0
-					var half := maxf((p1 - p0).length(), maxf((p2 - p0).length(), (p2 - p1).length())) * 0.35
-					solid_items.append([mid, half, seed])
-				else:
-					var mid := (p0 + p1 + p2) / 3.0
-					var half := maxf((p1 - p0).length(), (p2 - p0).length()) * 0.35
-					if uvs.size() == verts.size():
-						var uv0 := uvs[i0]
-						var d1 := uvs[i1] - uv0
-						var d2 := uvs[i2] - uv0
-						var det := d1.x * d2.y - d1.y * d2.x
-						if absf(det) > 1e-8:
-							var ax := ((p1 - p0) * d2.y - (p2 - p0) * d1.y) / det
-							var ay := ((p2 - p0) * d1.x - (p1 - p0) * d2.x) / det
-							mid = p0 - ax * (uv0.x - 0.5) - ay * (uv0.y - 0.5)
-							half = 0.5 * ax.length()
-					var key := Vector3i((mid * 200.0).round())
-					if not card_map.has(key):
-						card_map[key] = [mid, half, 1, seed]
-					else:
-						var g: Array = card_map[key]
-						g[0] = (g[0] as Vector3) + mid
-						g[1] = float(g[1]) + half
-						g[2] = int(g[2]) + 1
-		if not card_map.is_empty():
-			var cards: Array = []
-			for key in card_map:
-				var g: Array = card_map[key]
-				var cnt := float(g[2])
-				cards.append([(g[0] as Vector3) / cnt, float(g[1]) / cnt, float(g[3])])
-			var target := 8 if cards.size() >= 24 else (6 if cards.size() >= 14 else (4 if cards.size() >= 6 else (2 if cards.size() >= 3 else 1)))
-			_cluster_and_emit_puffs(cards, target, 0.45, 0.10, 0.0, out_v, out_uv)
-		if core_count > 0:
-			var cmid := (core_lo + core_hi) * 0.5
-			var crx := maxf((core_hi.x - core_lo.x) * 0.5, 0.12)
-			var cry := maxf((core_hi.y - core_lo.y) * 0.5, 0.12)
-			var crz := maxf((core_hi.z - core_lo.z) * 0.5, 0.12)
-			_emit_octahedron(cmid, crx, cry, crz, 0.3927, core_seed, 1.0, out_v, out_uv)
-		if not solid_items.is_empty():
-			var starget := 8 if solid_items.size() >= 24 else (6 if solid_items.size() >= 14 else (4 if solid_items.size() >= 6 else (2 if solid_items.size() >= 3 else 1)))
-			_cluster_and_emit_puffs(solid_items, starget, 0.50, 0.10, 2.0, out_v, out_uv)
-
-	## Splits `items` ([center, half, seed]) along their widest bounding axis into up to `target`
-	## compact spatial clusters and emits one closed 8-triangle octahedron puff per cluster.
-	static func _cluster_and_emit_puffs(items: Array, target: int, pad_scale: float, min_pad: float, kind: float, out_v: PackedVector3Array, out_uv: PackedVector2Array) -> void:
-		var clusters: Array = [items]
-		while clusters.size() < target:
-			var best_idx := -1
-			var best_span := 0.0
-			var best_axis := 0
-			var best_mid := 0.0
-			for ci in clusters.size():
-				var cl: Array = clusters[ci]
-				if cl.size() < 2:
-					continue
-				var lo := Vector3(INF, INF, INF)
-				var hi := -lo
-				for item: Array in cl:
-					var c: Vector3 = item[0]
-					lo = lo.min(c)
-					hi = hi.max(c)
-				var sz := hi - lo
-				var axis := sz.max_axis_index()
-				var span := sz[axis]
-				if span > best_span:
-					best_span = span
-					best_idx = ci
-					best_axis = axis
-					best_mid = (lo[axis] + hi[axis]) * 0.5
-			if best_idx < 0:
-				break
-			var src: Array = clusters[best_idx]
-			var left: Array = []
-			var right: Array = []
-			for item: Array in src:
-				var c: Vector3 = item[0]
-				if c[best_axis] <= best_mid:
-					left.append(item)
-				else:
-					right.append(item)
-			if left.is_empty() or right.is_empty():
-				var half_n := src.size() / 2
-				left = src.slice(0, half_n)
-				right = src.slice(half_n)
-			clusters[best_idx] = left
-			clusters.append(right)
-		for ci in clusters.size():
-			var cl: Array = clusters[ci]
-			var blo := Vector3(INF, INF, INF)
-			var bhi := -blo
-			var half_sum := 0.0
-			var puff_seed := 0.0
-			for item: Array in cl:
-				var c: Vector3 = item[0]
-				blo = blo.min(c)
-				bhi = bhi.max(c)
-				half_sum += float(item[1])
-				if absf(puff_seed) < 1e-5 and absf(float(item[2])) > 1e-5:
-					puff_seed = float(item[2])
-			if absf(puff_seed) < 1e-5:
-				puff_seed = float(ci + 1) * 0.197
-			var avg_half := half_sum / float(cl.size())
-			var pad := maxf(avg_half * pad_scale, min_pad)
-			var rx := maxf((bhi.x - blo.x) * 0.5 + pad, min_pad)
-			var ry := maxf((bhi.y - blo.y) * 0.5 + pad, min_pad)
-			var rz := maxf((bhi.z - blo.z) * 0.5 + pad, min_pad)
-			_emit_octahedron((blo + bhi) * 0.5, rx, ry, rz, float(ci) * 0.3927, puff_seed, kind, out_v, out_uv)
-
-	## Emits a closed 8-triangle octahedron (clockwise outward winding for Godot front faces).
-	static func _emit_octahedron(mid: Vector3, rx: float, ry: float, rz: float, yaw: float, seed: float, kind: float, out_v: PackedVector3Array, out_uv: PackedVector2Array) -> void:
-		var c := cos(yaw)
-		var s := sin(yaw)
-		var corners: Array[Vector3] = [
-			mid + Vector3(0.0, ry, 0.0),
-			mid + Vector3(0.0, -ry, 0.0),
-			mid + Vector3(rx * c, 0.0, rx * s),
-			mid + Vector3(-rz * s, 0.0, rz * c),
-			mid + Vector3(-rx * c, 0.0, -rx * s),
-			mid + Vector3(rz * s, 0.0, -rz * c),
-		]
-		var faces: PackedInt32Array = PackedInt32Array([
-			0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 2,
-			1, 3, 2, 1, 4, 3, 1, 5, 4, 1, 2, 5,
-		])
-		var uv := Vector2(seed, kind)
-		for idx_i in faces:
-			out_v.append(corners[idx_i])
-			out_uv.append(uv)
+		var res: Dictionary = ModelLodsMath._nat().build_crown_hull(crown_surfaces)
+		out_v.append_array(res["v"] as PackedVector3Array)
+		out_uv.append_array(res["uv"] as PackedVector2Array)
 
 	## A crown surface's triangles for its shadow stand-in (Job.run, on a worker): their positions, a
 	## card's corners drawn in to an irregular rounded polygon (or quad with `--tree-shadow-shape=old`),
@@ -488,147 +361,40 @@ class Job:
 	## 1 a crown's core (UV -1, or a surface whose material says leaf_core: `all_core`), 2 solid leaves
 	## (UV -2: tree-06's strands).
 	static func crown_arrays(arrays: Array, all_core: bool, out_v: PackedVector3Array, out_uv: PackedVector2Array) -> void:
-		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-		var uvs := PackedVector2Array()
-		if arrays[Mesh.ARRAY_TEX_UV] != null:
-			uvs = arrays[Mesh.ARRAY_TEX_UV]
-		var seeds := PackedVector2Array()
-		if arrays[Mesh.ARRAY_TEX_UV2] != null:
-			seeds = arrays[Mesh.ARRAY_TEX_UV2]
-		var index := PackedInt32Array()
-		if arrays[Mesh.ARRAY_INDEX] != null:
-			index = arrays[Mesh.ARRAY_INDEX]
-		else:
-			for i in verts.size():
-				index.append(i)
-		var card_tri := 0
-		var scale := CARD_SHADOW_DECIMATED if decimate_cards else CARD_SHADOW
-		for t in range(0, index.size() - 2, 3):
-			var k := [index[t], index[t + 1], index[t + 2]]
-			var kind := 1.0 if all_core else 0.0
-			if not all_core and uvs.size() == verts.size():
-				var u0: float = uvs[k[0]].x
-				kind = 2.0 if u0 < -1.5 else (1.0 if u0 < -0.5 else 0.0)
-			var card_id := 0
-			var tri_in_card := 0
-			if kind == 0.0:
-				card_id = card_tri / 2
-				tri_in_card = card_tri & 1
-				card_tri += 1
-				if decimate_cards and (card_id & 1) == 1:
-					continue
-			var seed: float = seeds[k[0]].y if seeds.size() == verts.size() else 0.0
-			var p := [verts[k[0]], verts[k[1]], verts[k[2]]]
-			if kind == 0.0 and uvs.size() == verts.size():
-				# The card's middle from the triangle's map of UV to position (p = middle + (u - 0.5) X + (v - 0.5) Y).
-				var e1: Vector3 = p[1] - p[0]
-				var e2: Vector3 = p[2] - p[0]
-				var d1: Vector2 = uvs[k[1]] - uvs[k[0]]
-				var d2: Vector2 = uvs[k[2]] - uvs[k[0]]
-				var det := d1.x * d2.y - d1.y * d2.x
-				if absf(det) > 1e-8:
-					var ax := (e1 * d2.y - e2 * d1.y) / det
-					var ay := (e2 * d1.x - e1 * d2.x) / det
-					var uv0: Vector2 = uvs[k[0]]
-					var middle: Vector3 = p[0] - ax * (uv0.x - 0.5) - ay * (uv0.y - 0.5)
-					if not quad_shadows:
-						if tri_in_card == 1:
-							continue
-						var sides := 6 + ((card_id + int(floor(seed * 31.0))) & 1)
-						var theta0 := fposmod(seed * 13.37 + float(card_id) * 0.7, TAU)
-						var sign_det := 1.0 if det > 0.0 else -1.0
-						var pts: Array[Vector3] = []
-						pts.resize(sides)
-						for i in sides:
-							var ang := theta0 + float(i) * (TAU / float(sides)) * sign_det
-							var h := fposmod(sin((seed + float(card_id) * 0.13) * 91.7 + float(i) * 37.3) * 43758.5453, 1.0)
-							var rad := (0.42 + 0.07 * h) * scale
-							pts[i] = middle + ax * (cos(ang) * rad) + ay * (sin(ang) * rad)
-						var uv_pair := Vector2(seed, kind)
-						for i in range(1, sides - 1):
-							out_v.append(pts[0])
-							out_v.append(pts[i])
-							out_v.append(pts[i + 1])
-							out_uv.append(uv_pair)
-							out_uv.append(uv_pair)
-							out_uv.append(uv_pair)
-						continue
-					for c in 3:
-						p[c] = middle + (p[c] - middle) * scale
-			for c in 3:
-				out_v.append(p[c])
-				out_uv.append(Vector2(seed, kind))
+		var res: Dictionary = ModelLodsMath._nat().build_crown_arrays(arrays, all_core, decimate_cards, quad_shadows)
+		out_v.append_array(res["v"] as PackedVector3Array)
+		out_uv.append_array(res["uv"] as PackedVector2Array)
 
 
 ## The arithmetic, apart so the jobs above read plainly. Static: it runs on worker threads.
 class ModelLodsMath:
+	static var _native_mutex := Mutex.new()
+	static var _native: RefCounted = null
+
+	static func _nat() -> RefCounted:
+		if _native == null:
+			_native_mutex.lock()
+			if _native == null:
+				NativeLibrary.ensure()
+				if ClassDB.class_exists("ModelLodNative"):
+					_native = ClassDB.instantiate("ModelLodNative")
+			_native_mutex.unlock()
+		return _native
+
 	## [welded vertices, indices into them, original vertex -> welded] for surfaces of
 	## [vertices, normals, indices or null]. `rows` (a merged surface's material row per vertex,
 	## material_rows.gd) keeps vertices of different materials apart, so simplifying moves no
 	## material's border into another's, as when each material was a surface of its own.
 	static func weld(surfaces: Array, rows: Variant = null) -> Array:
-		var weld_of := {}
-		var verts := PackedVector3Array()
-		var idx := PackedInt32Array()
-		var remap := PackedInt32Array()
-		var by_row := rows is PackedFloat32Array and not (rows as PackedFloat32Array).is_empty()
-		for s in surfaces:
-			var src: PackedVector3Array = s[0]
-			var local := PackedInt32Array()
-			local.resize(src.size())
-			for k in src.size():
-				var key: Variant = Vector3i((src[k] * 1024.0).round())
-				if by_row:
-					var at3: Vector3i = key
-					key = Vector4i(at3.x, at3.y, at3.z, int(rows[k]))
-				var at: int = weld_of.get(key, -1)
-				if at < 0:
-					at = verts.size()
-					weld_of[key] = at
-					verts.append(src[k])
-				local[k] = at
-			remap.append_array(local)
-			if s[2] == null:
-				for k in src.size():
-					idx.append(local[k])
-			else:
-				for k in (s[2] as PackedInt32Array):
-					idx.append(local[k])
-		return [verts, idx, remap]
+		return _nat().weld_positions(surfaces, rows)
 
 	## +1 when a triangle's (b - a) x (c - a) points the way its vertices' normals do, -1 when
 	## against them (Godot's front faces wind clockwise, so imported models give -1).
 	static func winding(verts: PackedVector3Array, normals, idx) -> float:
-		if not (normals is PackedVector3Array) or (normals as PackedVector3Array).size() != verts.size():
-			return -1.0
-		var n: PackedVector3Array = normals
-		var count := (idx as PackedInt32Array).size() if idx != null else verts.size()
-		var total := 0.0
-		for t in range(0, mini(count, 3000) - 2, 3):
-			var a := t
-			var b := t + 1
-			var c := t + 2
-			if idx != null:
-				a = idx[t]
-				b = idx[t + 1]
-				c = idx[t + 2]
-			total += (verts[b] - verts[a]).cross(verts[c] - verts[a]).dot(n[a] + n[b] + n[c])
-		return 1.0 if total >= 0.0 else -1.0
+		return float(_nat().winding(verts, normals, idx))
 
 	static func smooth_normals(verts: PackedVector3Array, idx: PackedInt32Array, sign := -1.0) -> PackedVector3Array:
-		var sums: Array[Vector3] = []
-		sums.resize(verts.size())
-		sums.fill(Vector3.ZERO)
-		for t in range(0, idx.size() - 2, 3):
-			var a := verts[idx[t]]
-			var face := (verts[idx[t + 1]] - a).cross(verts[idx[t + 2]] - a) * sign
-			for k in 3:
-				sums[idx[t + k]] += face
-		var out := PackedVector3Array()
-		out.resize(verts.size())
-		for i in verts.size():
-			out[i] = sums[i].normalized() if sums[i].length_squared() > 0.0 else Vector3.UP
-		return out
+		return _nat().smooth_normals(verts, idx, sign)
 
 	## [indices, {LOD size: indices}] from Godot's simplifier.
 	static func simplify(verts: PackedVector3Array, normals: PackedVector3Array, idx: PackedInt32Array) -> Array:
@@ -658,38 +424,16 @@ class ModelLodsMath:
 		var welded := weld([[src, src_normals, src_idx]], rows)
 		var verts: PackedVector3Array = welded[0]
 		var remap: PackedInt32Array = welded[2]
-		# Each welded vertex's own vertices, to pick from.
-		var owners: Array = []
-		owners.resize(verts.size())
-		for k in remap.size():
-			if owners[remap[k]] == null:
-				owners[remap[k]] = []
-			(owners[remap[k]] as Array).append(k)
 		var sign := winding(src, src_normals, src_idx)
 		var simplified := simplify(verts, smooth_normals(verts, welded[1], sign), welded[1])
 		var out := {}
-		var has_normals := src_normals is PackedVector3Array and (src_normals as PackedVector3Array).size() == src.size()
 		var parts := Parts.new(verts, welded[1])
+		var nat := _nat()
 		for size in simplified[1]:
 			var lod: PackedInt32Array = simplified[1][size]
 			if not parts.kept_by(lod, float(size)):
 				continue
-			var mapped := PackedInt32Array()
-			mapped.resize(lod.size())
-			for t in range(0, lod.size() - 2, 3):
-				var face := (verts[lod[t + 1]] - verts[lod[t]]).cross(verts[lod[t + 2]] - verts[lod[t]]) * sign
-				for k in 3:
-					var choices: Array = owners[lod[t + k]]
-					var best: int = choices[0]
-					if has_normals and choices.size() > 1:
-						var best_fit := -INF
-						for v: int in choices:
-							var fit: float = (src_normals as PackedVector3Array)[v].dot(face)
-							if fit > best_fit:
-								best_fit = fit
-								best = v
-					mapped[t + k] = best
-			out[size] = mapped
+			out[size] = nat.remap_simplified_vertices(verts, src_normals, remap, lod, sign)
 		return out
 
 	## A textured surface's LODs, {LOD size: indices into its own vertices}: Godot's simplifier on the
@@ -709,23 +453,13 @@ class ModelLodsMath:
 			var lod := im.get_surface_lod_indices(0, l)
 			if lod.size() < maxi(least, 3):
 				continue
-			var as_welded := PackedInt32Array()
-			as_welded.resize(lod.size())
-			for k in lod.size():
-				as_welded[k] = remap[lod[k]]
 			var size := im.get_surface_lod_size(0, l)
-			if parts.kept_by(as_welded, size):
+			if parts.kept_by(lod, size, remap):
 				out[size] = lod
 		return out
 
 	static func _surface_area(surfaces: Array, indices: Array) -> float:
-		var area := 0.0
-		for i in surfaces.size():
-			var v: PackedVector3Array = surfaces[i][0]
-			var idx: PackedInt32Array = indices[i]
-			for t in range(0, idx.size() - 2, 3):
-				area += (v[idx[t + 1]] - v[idx[t]]).cross(v[idx[t + 2]] - v[idx[t]]).length() * 0.5
-		return area
+		return float(_nat().surface_area(surfaces, indices))
 
 	static func _best_clean_size(surface: Array, lods: Dictionary, full_count: int, first_floor: int, own_limit: float) -> float:
 		var best := INF
@@ -919,140 +653,82 @@ class ModelLodsMath:
 	## `indices` without the faces fights() finds lying wholly under another facing the same way in
 	## their plane: the one over them already draws there, and two there z-fight.
 	static func without_covered(surfaces: Array, indices: Array) -> Array:
-		var covered: Dictionary = fights(surfaces, indices)[2]
-		if covered.is_empty():
-			return indices
-		var out: Array = []
-		for i in indices.size():
-			var idx: PackedInt32Array = indices[i]
-			var drop: Dictionary = covered.get(i, {})
-			if drop.is_empty():
-				out.append(idx)
-				continue
-			var kept := PackedInt32Array()
-			for t in range(0, idx.size() - 2, 3):
-				if not drop.has(t):
-					kept.append_array([idx[t], idx[t + 1], idx[t + 2]])
-			out.append(kept)
-		return out
+		return _nat().without_covered(surfaces, indices)
 
 	## [square tiles of faces overlapping others in their plane (within COPLANAR_EPS, facing either
 	## way), {surface index: true} for the surfaces those faces are on, {surface index: {first index
 	## of a face: true}} for faces wholly under another facing the same way] for these surfaces drawn
 	## with these indices. Faces are bucketed by plane, so only faces in one plane are compared.
 	static func fights(surfaces: Array, indices: Array) -> Array:
-		var buckets := {}
-		var tris: Array = []  # [a, b, c, normal, area, surface, first index, facing flipped]
-		for i in surfaces.size():
-			var v: PackedVector3Array = surfaces[i][0]
-			var idx: PackedInt32Array = indices[i]
-			for t in range(0, idx.size() - 2, 3):
-				var a := v[idx[t]]
-				var b := v[idx[t + 1]]
-				var c := v[idx[t + 2]]
-				var n := (b - a).cross(c - a)
-				var area := n.length() * 0.5
-				if area < 1e-6:
-					continue
-				n = n.normalized()
-				# One orientation per plane: a back face fights the front one it lies on too.
-				var flipped := n.x < -1e-6 or (absf(n.x) <= 1e-6 and (n.y < -1e-6 or (absf(n.y) <= 1e-6 and n.z < 0.0)))
-				if flipped:
-					n = -n
-				var key := Vector4i(roundi(n.x * 50.0), roundi(n.y * 50.0), roundi(n.z * 50.0), roundi(n.dot(a) / COPLANAR_EPS))
-				if not buckets.has(key):
-					buckets[key] = []
-				(buckets[key] as Array).append(tris.size())
-				tris.append([a, b, c, n, area, i, t, flipped])
-		var total := 0.0
-		var on := {}
-		var covered := {}
-		for key: Vector4i in buckets:
-			var here: Array = buckets[key]
-			var next: Variant = buckets.get(Vector4i(key.x, key.y, key.z, key.w + 1))
-			var cand: Array = here + (next as Array) if next != null else here
-			if cand.size() < 2:
-				continue
-			# A big flat face cut into many triangles shares no area among them: the pairs looked at
-			# are capped.
-			for p in mini(here.size(), 256):
-				var ti: Array = tris[here[p]]
-				for q in range(p + 1, mini(cand.size(), 256)):
-					var tj: Array = tris[cand[q]]
-					if absf((tj[3] as Vector3).dot(tj[0]) - (ti[3] as Vector3).dot(ti[0])) >= COPLANAR_EPS:
-						continue
-					if _overlap(ti, tj):
-						total += minf(ti[4], tj[4])
-						on[ti[5]] = true
-						on[tj[5]] = true
-						if ti[7] == tj[7]:
-							var small: Array = ti if float(ti[4]) <= float(tj[4]) else tj
-							var big: Array = tj if small == ti else ti
-							if not _is_covered(covered, big) and _within(small, big):
-								if not covered.has(small[5]):
-									covered[small[5]] = {}
-								covered[small[5]][small[6]] = true
-		return [total, on, covered]
-
-	static func _is_covered(covered: Dictionary, t: Array) -> bool:
-		return covered.has(t[5]) and (covered[t[5]] as Dictionary).has(t[6])
-
-	## Whether face `a` lies wholly inside face `b` (its corners, pulled in a little, and middle).
-	static func _within(a: Array, b: Array) -> bool:
-		var centre: Vector3 = ((a[0] as Vector3) + (a[1] as Vector3) + (a[2] as Vector3)) / 3.0
-		for k in 4:
-			var p: Vector3 = centre if k == 3 else (a[k] as Vector3) * 0.9 + centre * 0.1
-			if not _inside(p, b[0], b[1], b[2]):
-				return false
-		return true
-
-	## Whether two faces in one plane overlap (not just touch): a point well inside one is inside the other.
-	static func _overlap(ti: Array, tj: Array) -> bool:
-		for pair in [[ti, tj], [tj, ti]]:
-			var a: Array = pair[0]
-			var b: Array = pair[1]
-			var centre: Vector3 = ((a[0] as Vector3) + (a[1] as Vector3) + (a[2] as Vector3)) / 3.0
-			for k in 4:
-				var p: Vector3 = centre if k == 3 else (a[k] as Vector3) * 0.6 + centre * 0.4
-				if _inside(p, b[0], b[1], b[2]):
-					return true
-		return false
-
-	static func _inside(p: Vector3, a: Vector3, b: Vector3, c: Vector3) -> bool:
-		var v0 := c - a
-		var v1 := b - a
-		var v2 := p - a
-		var d00 := v0.dot(v0)
-		var d01 := v0.dot(v1)
-		var d11 := v1.dot(v1)
-		var den := d00 * d11 - d01 * d01
-		if absf(den) < 1e-14:
-			return false
-		var u := (d11 * v0.dot(v2) - d01 * v1.dot(v2)) / den
-		var w := (d00 * v1.dot(v2) - d01 * v0.dot(v2)) / den
-		return u > 0.02 and w > 0.02 and u + w < 0.98
+		return _nat().fights(surfaces, indices)
 
 	## A surface's arrays with only the vertices `idx` uses, `idx` renumbered to them: a level's own
 	## small vertex buffer rather than the whole model's again.
 	static func compact(arrays: Array, idx: PackedInt32Array) -> Array:
-		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-		var count := verts.size()
-		var new_of := PackedInt32Array()
-		new_of.resize(count)
-		new_of.fill(-1)
-		var used := PackedInt32Array()
-		var out_idx := PackedInt32Array()
-		out_idx.resize(idx.size())
-		for k in idx.size():
-			var v := idx[k]
-			if new_of[v] < 0:
-				new_of[v] = used.size()
-				used.append(v)
-			out_idx[k] = new_of[v]
-		var out := []
-		out.resize(Mesh.ARRAY_MAX)
-		_copy_attributes(arrays, count, used, out)
-		out[Mesh.ARRAY_INDEX] = out_idx
+		return _nat().compact_surface(arrays, idx)
+
+	## Card-level view LODs for trees (ModelLods.TREE_LOD_TIERS): keep every Nth whole card
+	## sorted round horizontal layers of the crown and scale surviving cards about their own
+	## centres so lighting stays steady while triangle count drops across distance bands.
+	static func tree_levels(surfaces: Array, per_surface: Array, crown: Dictionary) -> Array:
+		var lo := Vector3(INF, INF, INF)
+		var hi := -lo
+		for s: Array in surfaces:
+			for p: Vector3 in (s[0] as PackedVector3Array):
+				lo = lo.min(p)
+				hi = hi.max(p)
+		if lo.x > hi.x:
+			return []
+		var longest := maxf((hi - lo)[(hi - lo).max_axis_index()], 0.0)
+		if longest <= 0.0:
+			return []
+		var nat := _nat()
+		var parsed := {}
+		var base_cards := 0
+		for i in surfaces.size():
+			if crown.has(i) and not bool(crown[i]):
+				var p := _parse_cards(surfaces[i], nat)
+				parsed[i] = p
+				base_cards += ((p[0] as Dictionary)["centers"] as PackedVector3Array).size()
+		if base_cards < TREE_MIN_CARDS * 2:
+			return []
+		var prev_cards := base_cards
+		var out: Array = []
+		var tiers: Array = TREE_LOD_TIERS if Job.impostor else LEGACY_TREE_LOD_TIERS
+		for tier: Array in tiers:
+			var step := int(tier[0])
+			var scale := float(tier[1])
+			var error := longest / float(tier[2])
+			var pixel := longest / float(tier[3])
+			var part_err := longest * float(tier[4])
+			var picks := {}
+			var kept_total := 0
+			for i in parsed:
+				var cards_d: Dictionary = (parsed[i] as Array)[0]
+				var card_count := (cards_d["centers"] as PackedVector3Array).size()
+				var kept: PackedInt32Array = nat.pick_tree_cards(card_count, step, TREE_MIN_CARDS)
+				picks[i] = kept
+				kept_total += kept.size()
+			if kept_total >= prev_cards:
+				continue
+			var arrays: Array = []
+			for i in surfaces.size():
+				var s: Array = surfaces[i]
+				if parsed.has(i):
+					var p: Array = parsed[i]
+					var cards_d: Dictionary = p[0]
+					var non_card: PackedInt32Array = p[1]
+					var core_lods: Dictionary = p[2]
+					var core_idx := non_card if core_lods.is_empty() else _coarsest_within(core_lods, non_card, part_err)
+					arrays.append(nat.build_tree_card_surface(s[4] as Array, cards_d["centers"], cards_d["starts"],
+						cards_d["tris"], picks[i] as PackedInt32Array, scale, core_idx))
+				else:
+					var full := _indices_of(s)
+					var slods: Dictionary = per_surface[i] if i < per_surface.size() else {}
+					var chosen := full if slods.is_empty() else _coarsest_within(slods, full, part_err)
+					arrays.append(compact(s[4] as Array, chosen))
+			out.append([error, arrays, pixel])
+			prev_cards = kept_total
 		return out
 
 	static func _copy_attributes(arrays: Array, count: int, used: PackedInt32Array, out: Array) -> void:
@@ -1073,10 +749,13 @@ class ModelLodsMath:
 					dst[j * stride + s] = src[from + s]
 			out[a] = dst
 
-	## Card-level view LODs for trees (ModelLods.TREE_LOD_TIERS): keep every Nth whole card
-	## sorted round horizontal layers of the crown and scale surviving cards about their own
-	## centres so lighting stays steady while triangle count drops across distance bands.
-	static func tree_levels(surfaces: Array, per_surface: Array, crown: Dictionary) -> Array:
+	## Low-poly lit cluster-hull impostor LOD tier for tree crowns past ~80-100 px screen height
+	## (E15, --tree-hull-lod=off), reusing Job.crown_hull geometry with solid leaf UVs (-2, -2)
+	## so factorio_material_leaf shades lit puffs without leaf_cut alpha-test discard.
+	static func tree_hull_level(surfaces: Array, per_surface: Array, crown: Dictionary,
+			hull_verts: PackedVector3Array, hull_uvs: PackedVector2Array) -> Array:
+		if hull_verts.size() < 3:
+			return []
 		var lo := Vector3(INF, INF, INF)
 		var hi := -lo
 		for s: Array in surfaces:
@@ -1088,49 +767,91 @@ class ModelLodsMath:
 		var longest := maxf((hi - lo)[(hi - lo).max_axis_index()], 0.0)
 		if longest <= 0.0:
 			return []
-		var parsed := {}
-		var base_cards := 0
+		var error := longest / 48.0
+		var pixel := longest / 95.0
+		var part_err := longest * 0.55
+		var arrays: Array = []
+		var used_hull := false
 		for i in surfaces.size():
+			var s: Array = surfaces[i]
 			if crown.has(i) and not bool(crown[i]):
-				var p := _parse_cards(surfaces[i])
-				parsed[i] = p
-				base_cards += (p[0] as Array).size()
-		if base_cards < TREE_MIN_CARDS * 2:
-			return []
-		var prev_cards := base_cards
-		var out: Array = []
-		var tiers: Array = TREE_LOD_TIERS if Job.impostor else LEGACY_TREE_LOD_TIERS
-		for tier: Array in tiers:
-			var step := int(tier[0])
-			var scale := float(tier[1])
-			var error := longest / float(tier[2])
-			var pixel := longest / float(tier[3])
-			var part_err := longest * float(tier[4])
-			var picks := {}
-			var kept_total := 0
-			for i in parsed:
-				var cards: Array = (parsed[i] as Array)[0]
-				var kept := _pick_cards(cards, step)
-				picks[i] = kept
-				kept_total += kept.size()
-			if kept_total >= prev_cards:
-				continue
-			var arrays: Array = []
-			for i in surfaces.size():
-				var s: Array = surfaces[i]
-				if parsed.has(i):
-					var p: Array = parsed[i]
-					var non_card: PackedInt32Array = p[1]
-					var core_lods: Dictionary = p[2]
-					var core_idx := non_card if core_lods.is_empty() else _coarsest_within(core_lods, non_card, part_err)
-					arrays.append(_build_card_surface(s[4] as Array, picks[i] as Array, scale, core_idx))
+				if not used_hull:
+					used_hull = true
+					arrays.append(_build_hull_crown_surface(s[4] as Array, hull_verts, hull_uvs))
 				else:
-					var full := _indices_of(s)
-					var slods: Dictionary = per_surface[i] if i < per_surface.size() else {}
-					var chosen := full if slods.is_empty() else _coarsest_within(slods, full, part_err)
-					arrays.append(compact(s[4] as Array, chosen))
-			out.append([error, arrays, pixel])
-			prev_cards = kept_total
+					var degenerated := PackedInt32Array([0, 0, 0]) if (s[0] as PackedVector3Array).size() > 0 else PackedInt32Array()
+					arrays.append(compact(s[4] as Array, degenerated))
+			else:
+				var full := _indices_of(s)
+				var slods: Dictionary = per_surface[i] if i < per_surface.size() else {}
+				var chosen := full if slods.is_empty() else _coarsest_within(slods, full, part_err)
+				arrays.append(compact(s[4] as Array, chosen))
+		return [error, arrays, pixel]
+
+	static func _build_hull_crown_surface(src_arr: Array, hull_verts: PackedVector3Array, hull_uvs: PackedVector2Array) -> Array:
+		var n := hull_verts.size()
+		var src_verts: PackedVector3Array = src_arr[Mesh.ARRAY_VERTEX]
+		var src_count := src_verts.size()
+		var src_uvs: Variant = src_arr[Mesh.ARRAY_TEX_UV]
+		var sample_v := 0
+		if src_uvs is PackedVector2Array and (src_uvs as PackedVector2Array).size() == src_count:
+			var suv := src_uvs as PackedVector2Array
+			for k in src_count:
+				if suv[k].x >= -0.5:
+					sample_v = k
+					break
+		var norms := PackedVector3Array()
+		norms.resize(n)
+		for t in range(0, n - 2, 3):
+			var p0 := hull_verts[t]
+			var p1 := hull_verts[t + 1]
+			var p2 := hull_verts[t + 2]
+			var nrm := (p2 - p0).cross(p1 - p0)
+			nrm = nrm.normalized() if nrm.length_squared() > 1e-12 else Vector3.UP
+			norms[t] = nrm
+			norms[t + 1] = nrm
+			norms[t + 2] = nrm
+		var uvs := PackedVector2Array()
+		uvs.resize(n)
+		var uv2s := PackedVector2Array()
+		var has_uv2 := src_arr[Mesh.ARRAY_TEX_UV2] is PackedVector2Array and not (src_arr[Mesh.ARRAY_TEX_UV2] as PackedVector2Array).is_empty()
+		if has_uv2:
+			uv2s.resize(n)
+		var idx := PackedInt32Array()
+		idx.resize(n)
+		for k in n:
+			var kind := hull_uvs[k].y if k < hull_uvs.size() else 0.0
+			uvs[k] = Vector2(-1.0, -1.0) if (kind > 0.5 and kind < 1.5) else Vector2(-2.0, -2.0)
+			if has_uv2:
+				uv2s[k] = Vector2(0.0, hull_uvs[k].x if k < hull_uvs.size() else 0.5)
+			idx[k] = k
+		var out := []
+		out.resize(Mesh.ARRAY_MAX)
+		out[Mesh.ARRAY_VERTEX] = hull_verts
+		out[Mesh.ARRAY_NORMAL] = norms
+		out[Mesh.ARRAY_TEX_UV] = uvs
+		if has_uv2:
+			out[Mesh.ARRAY_TEX_UV2] = uv2s
+		var src_cols: Variant = src_arr[Mesh.ARRAY_COLOR]
+		if src_cols is PackedColorArray and (src_cols as PackedColorArray).size() == src_count and src_count > 0:
+			var scols := src_cols as PackedColorArray
+			var sum_c := Color(0.0, 0.0, 0.0, 0.0)
+			var cnt := 0
+			var suv_ok := src_uvs is PackedVector2Array and (src_uvs as PackedVector2Array).size() == src_count
+			for k in src_count:
+				if not suv_ok or (src_uvs as PackedVector2Array)[k].x >= -0.5:
+					sum_c += scols[k]
+					cnt += 1
+			var avg := (sum_c / float(cnt)) if cnt > 0 else scols[sample_v]
+			var cols := PackedColorArray()
+			cols.resize(n)
+			cols.fill(avg)
+			out[Mesh.ARRAY_COLOR] = cols
+		var used := PackedInt32Array()
+		used.resize(n)
+		used.fill(sample_v)
+		_copy_attributes(src_arr, src_count, used, out)
+		out[Mesh.ARRAY_INDEX] = idx
 		return out
 
 	static func _coarsest_within(lods: Dictionary, fallback: PackedInt32Array, max_err: float) -> PackedInt32Array:
@@ -1143,122 +864,15 @@ class ModelLodsMath:
 				chosen = lods[size]
 		return chosen
 
-	static func _parse_cards(s: Array) -> Array:
+	static func _parse_cards(s: Array, nat: RefCounted) -> Array:
 		var arrays: Array = s[4]
 		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-		var n := verts.size()
-		var uvs := PackedVector2Array()
-		var uv_src: Variant = arrays[Mesh.ARRAY_TEX_UV]
-		if uv_src is PackedVector2Array:
-			uvs = uv_src
 		var index := _indices_of(s)
-		var groups := {}
-		var non_card := PackedInt32Array()
-		for t in range(0, index.size() - 2, 3):
-			var i0 := index[t]
-			var i1 := index[t + 1]
-			var i2 := index[t + 2]
-			if uvs.size() == n and uvs[i0].x < -0.5:
-				non_card.append_array([i0, i1, i2])
-				continue
-			var p0 := verts[i0]
-			var p1 := verts[i1]
-			var p2 := verts[i2]
-			var mid := (p0 + p1 + p2) / 3.0
-			if uvs.size() == n:
-				var uv0 := uvs[i0]
-				var d1 := uvs[i1] - uv0
-				var d2 := uvs[i2] - uv0
-				var det := d1.x * d2.y - d1.y * d2.x
-				if absf(det) > 1e-8:
-					var ax := ((p1 - p0) * d2.y - (p2 - p0) * d1.y) / det
-					var ay := ((p2 - p0) * d1.x - (p1 - p0) * d2.x) / det
-					mid = p0 - ax * (uv0.x - 0.5) - ay * (uv0.y - 0.5)
-			var key := Vector3i((mid * 200.0).round())
-			if not groups.has(key):
-				groups[key] = [mid, 1, [i0, i1, i2]]
-			else:
-				var g: Array = groups[key]
-				g[0] = (g[0] as Vector3) + mid
-				g[1] = int(g[1]) + 1
-				(g[2] as Array).append_array([i0, i1, i2])
-		var ymin := INF
-		for key in groups:
-			var g: Array = groups[key]
-			var c := (g[0] as Vector3) / float(g[1])
-			g[0] = c
-			ymin = minf(ymin, c.y)
-		var cards: Array = []
-		for key in groups:
-			var g: Array = groups[key]
-			var c: Vector3 = g[0]
-			cards.append([c, PackedInt32Array(g[2] as Array), int(floor((c.y - ymin) / 0.6)), atan2(c.z, c.x)])
-		cards.sort_custom(_card_less)
+		var parsed: Dictionary = nat.parse_tree_cards(arrays, index)
+		var non_card: PackedInt32Array = parsed["non_card"]
 		var core_min := 100 if Job.impostor else MIN_TRIANGLES
 		var core_lods := surface_lods(verts, s[1], non_card, s[3], null, -1.0, core_min) if non_card.size() / 3 >= core_min else {}
-		return [cards, non_card, core_lods]
-
-	static func _card_less(a: Array, b: Array) -> bool:
-		var la := int(a[2])
-		var lb := int(b[2])
-		if la != lb:
-			return la < lb
-		var aa := float(a[3])
-		var ab := float(b[3])
-		if aa != ab:
-			return aa < ab
-		var ca: Vector3 = a[0]
-		var cb: Vector3 = b[0]
-		if ca.y != cb.y:
-			return ca.y < cb.y
-		if ca.x != cb.x:
-			return ca.x < cb.x
-		return ca.z < cb.z
-
-	static func _pick_cards(cards: Array, step: int) -> Array:
-		if cards.size() <= TREE_MIN_CARDS or step <= 1:
-			return cards
-		var kept: Array = []
-		for k in cards.size():
-			if k % step == 0:
-				kept.append(cards[k])
-		if kept.size() >= TREE_MIN_CARDS:
-			return kept
-		kept = []
-		for j in TREE_MIN_CARDS:
-			kept.append(cards[int(j * cards.size() / TREE_MIN_CARDS)])
-		return kept
-
-	static func _build_card_surface(arrays: Array, kept: Array, scale: float, core_idx: PackedInt32Array) -> Array:
-		var src_verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-		var count := src_verts.size()
-		var used := PackedInt32Array()
-		var out_pos := PackedVector3Array()
-		var out_idx := PackedInt32Array()
-		for card: Array in kept:
-			var center: Vector3 = card[0]
-			var tri_idx: PackedInt32Array = card[1]
-			var local_map := {}
-			for orig in tri_idx:
-				if not local_map.has(orig):
-					local_map[orig] = used.size()
-					used.append(orig)
-					out_pos.append(center + (src_verts[orig] - center) * scale)
-				out_idx.append(int(local_map[orig]))
-		if not core_idx.is_empty():
-			var core_map := {}
-			for orig in core_idx:
-				if not core_map.has(orig):
-					core_map[orig] = used.size()
-					used.append(orig)
-					out_pos.append(src_verts[orig])
-				out_idx.append(int(core_map[orig]))
-		var out := []
-		out.resize(Mesh.ARRAY_MAX)
-		out[Mesh.ARRAY_VERTEX] = out_pos
-		_copy_attributes(arrays, count, used, out)
-		out[Mesh.ARRAY_INDEX] = out_idx
-		return out
+		return [parsed, non_card, core_lods]
 
 
 ## A surface's connected parts (welded), to check a simplification keeps its shape: every part long
@@ -1272,76 +886,15 @@ class Parts:
 
 	func _init(v: PackedVector3Array, idx: PackedInt32Array) -> void:
 		verts = v
-		var up := PackedInt32Array()
-		up.resize(v.size())
-		for k in v.size():
-			up[k] = k
-		for t in range(0, idx.size() - 2, 3):
-			for k in 2:
-				var a := _root(up, idx[t + k])
-				var b := _root(up, idx[t + k + 1])
-				if a != b:
-					up[maxi(a, b)] = mini(a, b)
-		part_of.resize(v.size())
-		part_of.fill(-1)
-		var used := PackedByteArray()
-		used.resize(v.size())
-		for k in idx:
-			used[k] = 1
-		var first := true
-		for k in v.size():
-			if used[k] == 0:
-				continue
-			var r := _root(up, k)
-			if part_of[r] < 0:
-				part_of[r] = boxes.size()
-				boxes.append(AABB(v[k], Vector3.ZERO))
-			part_of[k] = part_of[r]
-			boxes[part_of[k]] = boxes[part_of[k]].expand(v[k])
-			whole = AABB(v[k], Vector3.ZERO) if first else whole.expand(v[k])
-			first = false
+		var res: Dictionary = ModelLodsMath._nat().analyze_parts(v, idx)
+		part_of = res["part_of"]
+		boxes.assign(res["boxes"] as Array)
+		whole = res["whole"]
 
-	static func _root(up: PackedInt32Array, k: int) -> int:
-		while up[k] != k:
-			up[k] = up[up[k]]
-			k = up[k]
-		return k
-
-	## Whether `lod` (welded indices) keeps every part at least KEEP_PARTS times `error` long, with
-	## each such part's bounds and the whole surface's within BOUNDS_SLACK times `error`.
-	func kept_by(lod: PackedInt32Array, error: float) -> bool:
-		var kept: Array[AABB] = []
-		kept.resize(boxes.size())
-		var seen := PackedByteArray()
-		seen.resize(boxes.size())
-		var all := AABB()
-		var first := true
-		for k in lod:
-			var p := part_of[k]
-			if p < 0:
-				continue
-			if seen[p] == 0:
-				seen[p] = 1
-				kept[p] = AABB(verts[k], Vector3.ZERO)
-			else:
-				kept[p] = kept[p].expand(verts[k])
-			all = AABB(verts[k], Vector3.ZERO) if first else all.expand(verts[k])
-			first = false
-		var slack := BOUNDS_SLACK * error
-		if first or not _close(all, whole, slack):
-			return false
-		for p in boxes.size():
-			var box := boxes[p]
-			if maxf(box.size.x, maxf(box.size.y, box.size.z)) < KEEP_PARTS * error:
-				continue
-			if seen[p] == 0 or not _close(kept[p], box, slack):
-				return false
-		return true
-
-	static func _close(a: AABB, b: AABB, slack: float) -> bool:
-		var d1 := (a.position - b.position).abs()
-		var d2 := (a.end - b.end).abs()
-		return maxf(d1.x, maxf(d1.y, d1.z)) <= slack and maxf(d2.x, maxf(d2.y, d2.z)) <= slack
+	## Whether `lod` (welded indices, or mapped via `remap`) keeps every part at least KEEP_PARTS
+	## times `error` long, with each such part's bounds and the whole surface's within BOUNDS_SLACK times `error`.
+	func kept_by(lod: PackedInt32Array, error: float, remap := PackedInt32Array()) -> bool:
+		return bool(ModelLodsMath._nat().parts_kept_by(verts, part_of, boxes, whole, lod, error, remap))
 
 
 static var _proxies := {}  # Mesh -> ArrayMesh (empty until its job is done), or null: none
@@ -1539,6 +1092,7 @@ static func part_has_levels(part) -> bool:
 static func request_view_lods(mesh: ArrayMesh) -> void:
 	if mesh == null or not view_lods or _view_only.has(mesh):
 		return
+	ModelLodsMath._nat()
 	_view_only[mesh] = true
 	var job := Job.new()
 	job.proxy = false
@@ -1639,6 +1193,7 @@ static func _has_cards(sm: ShaderMaterial) -> bool:
 static func _job_for(mesh: ArrayMesh) -> Job:
 	if mesh == null:
 		return null
+	ModelLodsMath._nat()
 	var job := Job.new()
 	job.view_lods = view_lods
 	job.textured = textured(mesh)
@@ -1682,6 +1237,7 @@ static var _finish_arg_read := false
 
 ## Starts waiting jobs and shows finished ones. True when some proxy became ready.
 static func poll() -> bool:
+	ModelLodsMath._nat()
 	var t0 := Time.get_ticks_usec()
 	if not _finish_arg_read:
 		_finish_arg_read = true
@@ -1730,7 +1286,7 @@ static func poll() -> bool:
 				_lod_copies[entry[3]] = copy
 			kind += "+copy"
 		elif job.levels_done:
-			_make_levels(entry[3] as ArrayMesh, job.levels)
+			_make_levels(entry[3] as ArrayMesh, job.levels, job.hull_level)
 			kind += "+levels"
 		elif (job.tree_cards and job.view_lods) or job.surface_lods.any(func(l: Dictionary) -> bool: return not l.is_empty()):
 			_queue.append([job, null, entry[3]])
@@ -1744,6 +1300,8 @@ static func poll() -> bool:
 		var queued: Job = next[0]
 		var step := queued.run_levels if queued.proxy_done and queued.proxy else queued.run
 		_running.append([JobPool.task(step, JobPool.FAR, "model lods", queued, "lods"), next[0], next[1], next[2]])
+	if not _make_pending.is_empty():
+		_pump_levels(t0)
 	if done:
 		generation += 1
 	main_usec += Time.get_ticks_usec() - t0
@@ -1753,30 +1311,82 @@ static func poll() -> bool:
 ## The model's levels as meshes of their own (the model itself is left as it is: rebuilding a mesh
 ## in place while it is drawn stalled the renderer), each with the model's bounds, so a chunk's
 ## culling doesn't change with its level.
-static func _make_levels(mesh: ArrayMesh, made: Array) -> void:
+static func _make_levels(mesh: ArrayMesh, made: Array, hull_level := []) -> void:
 	if mesh == null or made.is_empty():
 		return
+	var use_levels := made
+	if Job.hull_lod and not hull_level.is_empty():
+		use_levels = made.duplicate()
+		if use_levels.size() >= 4:
+			use_levels[3] = hull_level
+		else:
+			use_levels.append(hull_level)
 	var out: Array = []
 	var scale := heavy_scale(mesh)
 	var box := mesh.get_aabb()
 	# A moving part's bounds over its whole motion (anim.gd setup_part, a baked part's bones).
 	if mesh.custom_aabb.has_volume():
 		box = mesh.custom_aabb
-	for level: Array in made:
-		var per_surface: Array = level[1]
-		if per_surface.size() != mesh.get_surface_count():
+	for level: Array in use_levels:
+		if (level[1] as Array).size() != mesh.get_surface_count():
 			return
+	if make_slice:
+		_make_pending.append([mesh, use_levels, 0, out, box, scale])
+		return
+	for level: Array in use_levels:
+		var per_surface: Array = level[1]
 		var lod := ArrayMesh.new()
 		for i in per_surface.size():
 			lod.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, per_surface[i], [], {}, mesh.surface_get_format(i) & CUSTOM_FORMATS)
 			lod.surface_set_material(i, mesh.surface_get_material(i))
 			lod.surface_set_name(i, mesh.surface_get_name(i))
 		lod.custom_aabb = box
+		if OpaqueFade.enabled():
+			lod.set_meta(ARRAYS_META, per_surface)  # (the fade's twin mesh is built from it, opaque_fade.gd)
 		lod.resource_name = mesh.resource_name
 		out.append([lod, float(level[0]), float(level[2]) if level.size() > 2 else 0.0, scale])
 	_levels[mesh] = out
 	level_generation += 1
 	lod_models += 1
+
+
+## --lods-make-slice=off: _make_levels makes every level in the poll that finished the job, as before.
+static var make_slice := Switches.on("--lods-make-slice")
+static var _make_pending: Array = []  # [mesh, made, next level index, out so far, box, scale]
+
+
+## Levels waiting to be made, one level at a time within `finish_usec` a frame (at least one).
+static func _pump_levels(t0 := -1) -> void:
+	if t0 < 0:
+		t0 = Time.get_ticks_usec()
+	var made_one := false
+	while not _make_pending.is_empty():
+		var job: Array = _make_pending[0]
+		var mesh: ArrayMesh = job[0]
+		var made: Array = job[1]
+		var i: int = job[2]
+		if i >= made.size():
+			_make_pending.pop_front()
+			_levels[mesh] = job[3]
+			level_generation += 1
+			lod_models += 1
+			continue
+		if made_one and finish_usec > 0 and Time.get_ticks_usec() - t0 > finish_usec:
+			return
+		var level: Array = made[i]
+		var per_surface: Array = level[1]
+		var lod := ArrayMesh.new()
+		for s in per_surface.size():
+			lod.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, per_surface[s], [], {}, mesh.surface_get_format(s) & CUSTOM_FORMATS)
+			lod.surface_set_material(s, mesh.surface_get_material(s))
+			lod.surface_set_name(s, mesh.surface_get_name(s))
+		lod.custom_aabb = job[4]
+		if OpaqueFade.enabled():
+			lod.set_meta(ARRAYS_META, per_surface)
+		lod.resource_name = mesh.resource_name
+		(job[3] as Array).append([lod, float(level[0]), float(level[2]) if level.size() > 2 else 0.0, job[5]])
+		job[2] = i + 1
+		made_one = true
 
 
 ## A new mesh with `mesh`'s surfaces and these LODs (null when none were made), keeping the CPU
@@ -1799,7 +1409,7 @@ static func _copy_with_lods(mesh: ArrayMesh, per_surface: Array) -> ArrayMesh:
 
 
 static func busy() -> bool:
-	return not _queue.is_empty() or not _running.is_empty()
+	return not _queue.is_empty() or not _running.is_empty() or not _make_pending.is_empty()
 
 
 ## Waits for the jobs on worker threads (a world leaving the tree, or the game quitting). What they
@@ -1809,6 +1419,33 @@ static func finish_all() -> void:
 		if int(entry[0]) >= 0:
 			JobPool.task_finish(entry[0], "lods")
 			entry[0] = -1
+
+
+## Drops cached proxies, view LOD copies, levels, and queued/pending LOD work for `mesh`.
+static func forget_mesh(mesh: Mesh) -> void:
+	if mesh == null:
+		return
+	for i in range(_running.size() - 1, -1, -1):
+		var entry: Array = _running[i]
+		if entry[3] == mesh:
+			if int(entry[0]) >= 0:
+				JobPool.task_finish(int(entry[0]), "lods")
+			_running.remove_at(i)
+	for i in range(_queue.size() - 1, -1, -1):
+		if (_queue[i] as Array)[2] == mesh:
+			_queue.remove_at(i)
+	for i in range(_make_pending.size() - 1, -1, -1):
+		if (_make_pending[i] as Array)[0] == mesh:
+			_make_pending.remove_at(i)
+	var proxy: Variant = _proxies.get(mesh)
+	if proxy is ArrayMesh:
+		_ready.erase(proxy)
+		_crown_proxies.erase(proxy)
+	_proxies.erase(mesh)
+	_view_only.erase(mesh)
+	_lod_copies.erase(mesh)
+	_levels.erase(mesh)
+	_part_textured.erase(mesh)
 
 
 ## Settings > Graphics > Level of detail (and optional custom LOD falloff distance in tiles).

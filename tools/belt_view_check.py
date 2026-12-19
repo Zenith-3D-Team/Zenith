@@ -72,7 +72,6 @@ Live runs take about 4 GB for the server: --lock <file> waits for that file to b
 import argparse
 import bisect
 import collections
-import glob
 import hashlib
 import json
 import math
@@ -1442,16 +1441,13 @@ def lane_map(truth, view, at, size, cam, path, px=SHOT_PX):
 def godot_exe(given):
     if given:
         return given
-    found = os.environ.get("GODOT") or shutil.which("godot")
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    import check  # noqa: E402  ($GODOT, else our 4.8 build, else a 4.8 elsewhere)
+    found = check.godot_path()
     if found:
         return found
-    builds = sorted(glob.glob(os.path.expanduser("~/Tools/Godot/Godot_*_console.exe")))
-    if builds:
-        return builds[-1]
-    hits = glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\GodotEngine*\**\Godot_v4.7.2-stable_win64_console.exe"), recursive=True)
-    if hits:
-        return hits[-1]
-    raise SystemExit("Godot 4.7.2 not found: pass --godot")
+    raise SystemExit(check.GODOT_MISSING + " (or pass --godot)")
 
 
 def replay(godot, wt, stream, truth, out, log, every_tick=True, extra=()):
@@ -1709,10 +1705,17 @@ def puppet_surface(wt, port):
 
 def settings_file(path, mode, hold60="on", extra=()):
     """The client's settings: Belt updates Automatic (-1) or Unlimited (0); Hold the game at 60 UPS; `extra`
-    more [graphics] lines (--client-setting key=value, e.g. grass_3d="off")."""
-    more = "".join("%s\n" % e for e in extra)
+    more [graphics] lines (--client-setting key=value, e.g. grass_3d="off"; a bare word is quoted, grass_3d=off ->
+    grass_3d="off"). Exits naming the line when a value would still not load: the client would refuse the whole
+    file and start on its defaults (cfg_check.py)."""
+    import cfg_check
+    try:
+        more = "".join("%s\n" % cfg_check.setting_line(e) for e in extra)
+    except ValueError as e:
+        raise SystemExit("--client-setting %s" % e)
     path.write_text("[graphics]\n\nbelt_updates=%d\nhold_ups=%s\n%s\n[meta]\n\nbelt_auto=true\n"
                     % (-1 if mode == "automatic" else 0, "true" if hold60 == "on" else "false", more))
+    cfg_check.require_valid(path)
 
 
 def serve_file(ports):

@@ -190,7 +190,7 @@ func _process(_delta: float) -> void:
 	if _alerts_blinked():
 		_redraw = true
 	var player: Vector2 = me[0]
-	if _redraw or at.distance_squared_to(_drawn_at) * scale * scale > 0.04 or absf(float(me[1]) - _drawn_heading) > 0.02 \
+	if _redraw or at.distance_squared_to(_drawn_at) * scale * scale > 0.04 or absf(angle_difference(float(me[1]), _drawn_heading)) > 0.02 \
 			or player.distance_squared_to(_drawn_player) * scale * scale > 0.04:
 		_redraw = false
 		_drawn_at = at

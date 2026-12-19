@@ -14,7 +14,24 @@ extends RefCounted
 ## swaps the new ones in on the main thread.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := "ModFilesNative"
+
+static var _nat_mutex := Mutex.new()
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if OS.get_thread_caller_id() == OS.get_main_thread_id():
+		NativeLibrary.ensure()
+	_nat_mutex.lock()
+	if _nat == null and ClassDB.class_exists(NATIVE_CLASS):
+		_nat = ClassDB.instantiate(NATIVE_CLASS)
+	var out: RefCounted = _nat
+	_nat_mutex.unlock()
+	return out
 
 const CACHE_DIR := "user://mod-graphics"
 const RETRY_MSEC := 2500
@@ -56,6 +73,7 @@ static var _ready_list = null  # [fp, merged] whole, waiting for mod_files.gd to
 
 ## The welcome: the game's mods, and the list to use. `send` sends a command to the bridge.
 static func on_welcome(msg: Dictionary, send: Callable) -> void:
+	_native()
 	var mods = msg.get("mods")
 	ModFiles.set_mods(mods if mods is Dictionary else {})
 	_send = send
@@ -81,7 +99,7 @@ static func on_welcome(msg: Dictionary, send: Callable) -> void:
 	var path := _cache_path(fp)
 	if FileAccess.file_exists(path):
 		# Read and parsed on a worker thread (a big modpack's list is megabytes).
-		_load_task = RtMarks.add_task(_read_cache.bind(path, fp))
+		_load_task = JobPool.task(_read_cache.bind(path, fp), JobPool.FAR, "", null, "io")
 	else:
 		_ask(true)
 
@@ -97,7 +115,7 @@ static func on_part(msg: Dictionary) -> void:
 	_parts[part] = d
 	if _parts.size() == _total and _merge_task < 0:
 		print("Mod graphics: graphics list from the bridge: %d parts in %d ms" % [_total, Time.get_ticks_msec() - _started_msec])
-		_merge_task = RtMarks.add_task(_merge_and_save.bind(_want, _parts.values(), ModFiles.active_mods().duplicate()))
+		_merge_task = JobPool.task(_merge_and_save.bind(_want, _parts.values(), ModFiles.active_mods().duplicate()), JobPool.FAR, "", null, "io")
 
 
 ## On a worker thread: the parts as one list, kept in the cache, handed to poll().
@@ -117,8 +135,8 @@ static func poll() -> void:
 		_ready_list = null
 		if l[0] == _want:
 			_apply(l[0], l[1])
-	if _merge_task >= 0 and WorkerThreadPool.is_task_completed(_merge_task):
-		WorkerThreadPool.wait_for_task_completion(_merge_task)
+	if _merge_task >= 0 and JobPool.task_done(_merge_task, "io"):
+		JobPool.task_finish(_merge_task, "io")
 		_merge_task = -1
 		_loaded_mutex.lock()
 		var merged = _merged
@@ -128,9 +146,9 @@ static func poll() -> void:
 			_apply_soon(merged[0], merged[1])
 		elif _want != "" and _want != fingerprint and _total > 0 and _parts.size() == _total:
 			# Another list's merge ran meanwhile: this one's parts are all in, merged now.
-			_merge_task = RtMarks.add_task(_merge_and_save.bind(_want, _parts.values(), ModFiles.active_mods().duplicate()))
-	if _load_task >= 0 and WorkerThreadPool.is_task_completed(_load_task):
-		WorkerThreadPool.wait_for_task_completion(_load_task)
+			_merge_task = JobPool.task(_merge_and_save.bind(_want, _parts.values(), ModFiles.active_mods().duplicate()), JobPool.FAR, "", null, "io")
+	if _load_task >= 0 and JobPool.task_done(_load_task, "io"):
+		JobPool.task_finish(_load_task, "io")
 		_load_task = -1
 		_loaded_mutex.lock()
 		var got = _loaded
@@ -174,12 +192,14 @@ static func sprite_texture(name: String) -> Texture2D:
 			if not _sheets.has(file):
 				_sheets[file] = ModFiles.load_image(file)
 			var sheet: Image = _sheets[file]
-			if sheet == null:
+			if sheet == null or sheet.is_empty():
 				continue
 			var rect := Rect2i(int(l[1]), int(l[2]), int(l[3]), int(l[4])).intersection(Rect2i(Vector2i.ZERO, sheet.get_size()))
 			if rect.size.x <= 0 or rect.size.y <= 0:
 				continue
 			var part := sheet.get_region(rect)
+			if part == null or part.is_empty():
+				continue
 			part.convert(Image.FORMAT_RGBA8)
 			if out == null:
 				out = part
@@ -187,7 +207,7 @@ static func sprite_texture(name: String) -> Texture2D:
 				if part.get_size() != out.get_size():
 					part.resize(out.get_width(), out.get_height())
 				out.blend_rect(part, Rect2i(Vector2i.ZERO, part.get_size()), Vector2i.ZERO)
-		if out != null:
+		if out != null and not out.is_empty():
 			out.generate_mipmaps()
 			tex = ImageTexture.create_from_image(out)
 	_sprite_textures[name] = tex
@@ -236,6 +256,9 @@ static func _ask(all: bool) -> void:
 
 
 static func _merge(parts: Array) -> Dictionary:
+	var nat := _native()
+	if nat != null:
+		return nat.call("merge_graphics_parts", parts)
 	var out := {"icons": {}, "tiles": {}, "decor": {}, "ents": {}, "sprites": {}}
 	for d: Dictionary in parts:
 		for sec in d:

@@ -81,7 +81,7 @@ int wmain(int argc, wchar_t **argv) {
 	pref.numFeaturesToLoad = 1;
 	pref.applicationId = 0;
 	pref.engine = sl::EngineType::eCustom;
-	pref.engineVersion = "4.7.2";
+	pref.engineVersion = "4.8";
 	pref.projectId = "3b835fc5-7679-42e6-b254-3a2ffe82bfb6";
 	pref.renderAPI = sl::RenderAPI::eD3D12;
 	const sl::Result init = sl_init(pref, sl::kSDKVersion);

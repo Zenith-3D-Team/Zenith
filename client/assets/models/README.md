@@ -18,7 +18,7 @@ Vasillo; everything below this section is the full reference.
    - An optional `pack.json` in it gives the pack's `name`, `author`, `licence` and `description`.
 4. **Turn it on:** main menu or Esc menu, then Model packs. Move your pack to Selected, at the top.
    Changes apply at once.
-5. **Moving parts:** glTF skeletons and animations are not used.
+5. **Moving parts** can use rigid nodes or baked glTF clips. See [pack animation settings](../../../docs/PACK-ANIMATIONS.md).
    - Give each part that moves its own node named `anim_<kind>`, with the node's origin on the axis
      it turns about. For example, `anim_spin_fan` turns while the machine works.
    - The kinds are listed in "Moving parts" below.
@@ -58,10 +58,10 @@ Conventions (see `docs/PLAN.md` §4):
   the default camera, like Factorio's sprites.
 - The footprint matches the entity's selection box, with a small inset so neighbours read as
   separate (belts and walls run edge to edge so lines of them join up).
-- Models are flattened into a single mesh for instanced drawing, so glTF skeletons and
-  animations are ignored. Parts that move are separate nodes named `anim_*` with their pivot
-  as the node origin; the client draws and moves them itself (see "Moving parts" below).
-  Creatures and the character bend in the vertex shader instead (see "Creatures").
+- Static geometry is flattened for instancing. Rigid parts can use `anim_*` nodes or a
+  `nodes` mapping in the manifest. Place the origin at the pivot. Zenith can also bake glTF
+  actions for machine playback. See [animation profiles](../../../docs/PACK-ANIMATIONS.md)
+  for clip selection, custom cycles and the separate rigged character controls.
 
 ## Textures
 

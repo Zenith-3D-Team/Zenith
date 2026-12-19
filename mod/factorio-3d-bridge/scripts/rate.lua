@@ -45,6 +45,7 @@ local M = {}
 
 M.MAX_LEVEL = 3
 local EASE_TICKS = 120
+local EASE_TICKS_PACE = 60
 
 -- tier: the level a job first slows down at. max: its longest period, in ticks. phase: the tick
 -- (modulo its period) a stretched job runs on; odd, so off the 30th and 60th ticks where
@@ -136,12 +137,39 @@ end
 -- (belts_last, perf.lua) Belt jobs that slow last whatever their place above: the far belt lanes' rounds at level 3,
 -- as `bs` (the owner: belt logic is the last thing culled for performance). Off: their tier above.
 local BELT_TIERS = { lanes = 3 }
+local PACE_JOBS = {
+  bs = { tier = 2, max = 24 },
+  fp = { tier = 2 },
+  tr = { tier = 2 },
+  ts = { tier = 2 },
+  ih = { tier = 2 },
+  gi = { tier = 2 },
+  rb = { tier = 2, max = 80 },
+  pol = { tier = 2 },
+}
+
 local function tier_of(name)
   local t = BELT_TIERS[name]
   if t and perf.on("belts_last") then
     return t
   end
+  local pj = perf.on("call_pace") and PACE_JOBS[name]
+  if pj and pj.tier then
+    return pj.tier
+  end
   return JOBS[name].tier
+end
+
+local function max_of(name)
+  local pj = perf.on("call_pace") and PACE_JOBS[name]
+  if pj and pj.max then
+    return pj.max
+  end
+  return JOBS[name].max
+end
+
+local function near_yields()
+  return perf.on("near_rate_yield") and M.level() >= (perf.on("call_pace") and 2 or 3)
 end
 
 local function factor_at(name, level)
@@ -161,13 +189,13 @@ end
 -- (or twice its interval, as it always did). `cap`: the caller's own longest period in ticks (belt_sim.lua's
 -- period_max switch for `bs`), never under the interval; nil or 0, the job's max.
 local function period_at(name, interval, level, double, cap)
-  local job = JOBS[name]
+  local max_p = max_of(name)
   local p = interval
   if factor_at(name, level) > 1 then
-    p = math.max(interval, math.min(interval * factor_at(name, level), job.max))
+    p = math.max(interval, math.min(interval * factor_at(name, level), max_p))
   end
   if double then
-    p = math.max(p, math.min(p * 2, math.max(job.max, interval * 2)))
+    p = math.max(p, math.min(p * 2, math.max(max_p, interval * 2)))
   end
   if cap and cap > 0 then
     p = math.max(interval, math.min(p, cap))
@@ -184,7 +212,7 @@ end
 -- Near-bubble counterpart to `M.period`: stays at level 0 (factor 1) while `near_rate` is on,
 -- except when `near_rate_yield` is on and rate >= 3 (yields to `M.period` under severe UPS loss).
 function M.period_near(name, interval, double, cap)
-  if perf.on("near_rate") and not (perf.on("near_rate_yield") and M.level() >= 3) then
+  if perf.on("near_rate") and not near_yields() then
     return period_at(name, interval, 0, double, cap)
   end
   return M.period(name, interval, double, cap)
@@ -208,8 +236,9 @@ local function due_at(name, interval, double, cap, near)
   local level = near and 0 or M.level_of(s)
   local now, p = on_ticks(name, interval, level, double, cap)
   local t = game.tick
+  local ease_ticks = perf.on("call_pace") and EASE_TICKS_PACE or EASE_TICKS
   if not near and not now and JOBS[name].ease and s.rate_at and (s.rate_from or 0) < level
-      and t < s.rate_at + EASE_TICKS then
+      and t < s.rate_at + ease_ticks then
     now = on_ticks(name, interval, s.rate_from or 0, double, cap)
   end
   local job = JOBS[name]
@@ -248,7 +277,7 @@ end
 -- `budget.admit`) while `near_rate` is on; delegates to `M.due` when off or when
 -- `near_rate_yield` is on and rate >= 3.
 function M.due_near(name, interval, double, cap)
-  if perf.on("near_rate") and not (perf.on("near_rate_yield") and M.level() >= 3) then
+  if perf.on("near_rate") and not near_yields() then
     return due_at(name, interval, double, cap, true)
   end
   return M.due(name, interval, double, cap)

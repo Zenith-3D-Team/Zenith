@@ -23,16 +23,37 @@
 -- in storage (storage.f3d.ih_trace: an admin's command, so the same on every peer).
 
 local registry = require("scripts.registry")
+local spoilage = require("scripts.spoilage")
 local transport = require("scripts.transport")
 local world = require("scripts.world")
 local map = require("scripts.map")
 local rate = require("scripts.rate")
 local perf = require("scripts.perf")
+local obs_cache = require("scripts.obs_cache")
 local tracker = require("scripts.tracker")
 local belt_sim = require("scripts.belt_sim")
+local bs_options = require("scripts.belt_sim_options")
 local budget = require("scripts.budget")
+local ok_cd, cd_mod = pcall(require, "scripts.change_detect")
+local change_detect = ok_cd and type(cd_mod) == "table" and cd_mod or nil
 
 local M = {}
+
+local function obs034()
+  local f = perf.F
+  return f ~= nil and f.opt_034_master == true and f.obs_cache_034 == true
+end
+
+local last_bs_opt_tick = -1
+local function hand_geom034()
+  local now = game and game.tick or 0
+  if last_bs_opt_tick ~= now or bs_options.O.opt_034_master == nil then
+    last_bs_opt_tick = now
+    bs_options.read_options()
+  end
+  local o = bs_options.O
+  return o.opt_034_master ~= false and o.hand_geom_034 == true
+end
 
 local HANDS_PER_MESSAGE = 300
 local EVENTS_PER_MESSAGE = 400
@@ -100,12 +121,14 @@ M.options = O
 
 -- What has been read and sent since loading: /f3d-ih says, and tests read them.
 M.counts = { checks = 0, ticks = 0, events = 0, sends = 0, bytes = 0, searches = 0, syncs = 0, probes = 0, carried = 0,
-  look_slices = 0, line_gets = 0, look_skips = 0 }
+  look_slices = 0, line_gets = 0, look_skips = 0, place_geom_skips = 0 }
 
 -- --- module state (see the top: nothing in storage) ----------------------------------------------
 
 local S = {}            -- unit -> the hand's state (below)
 local chunks = {}       -- surface index .. ":" .. chunk key -> {tick, list = {{entity, unit, x, y}, ...}}
+local chunks_n = 0
+local CHUNKS_CAP = 4096
 local dirty = {}        -- chunk keys to search again (something built or removed there)
 local due = {}          -- tick -> units to check then
 local events = {}       -- pending {tick, record} (sent O.repeat times over O.every-tick messages)
@@ -119,12 +142,14 @@ local last_heartbeat = 0
 local status_codes      -- defines.entity_status value -> code
 -- (gc_lean) Cached drop belt LuaTransportLine handles and reusable scratch arrays.
 local belt_lines = {}   -- belt unit -> { e = belt, lines = { line1, ... } }
+local belt_lines_n = 0
+local BELT_LINES_CAP = 4096
 local ih_flat = {}
 local placed_found = {}
 
 -- (place_new) uids a PLACED record was already told as -> the tick; cleared by reset().
 local CLAIM_TICKS = 120
-local claimed, claimed_prune = {}, 0
+local claimed, claimed_cnt, claimed_prune = {}, {}, 0
 
 local function clear_trailing(t, from)
   for i = #t, from, -1 do
@@ -163,19 +188,19 @@ local function save_state()
     per_client[key] = b
   end
   b.S, b.due, b.events, b.inside, b.order, b.square, b.look_job = S, due, events, inside, order, square, look_job
-  b.client_seen, b.events_were, b.last_heartbeat, b.claimed, b.claimed_prune =
-    client_seen, events_were, last_heartbeat, claimed, claimed_prune
+  b.client_seen, b.events_were, b.last_heartbeat, b.claimed, b.claimed_cnt, b.claimed_prune =
+    client_seen, events_were, last_heartbeat, claimed, claimed_cnt, claimed_prune
 end
 
 local function load_state(key)
   local b = per_client[key]
   if b then
     S, due, events, inside, order, square, look_job = b.S, b.due, b.events, b.inside, b.order, b.square, b.look_job
-    client_seen, events_were, last_heartbeat, claimed, claimed_prune =
-      b.client_seen, b.events_were, b.last_heartbeat, b.claimed, b.claimed_prune
+    client_seen, events_were, last_heartbeat, claimed, claimed_cnt, claimed_prune =
+      b.client_seen, b.events_were, b.last_heartbeat, b.claimed, b.claimed_cnt or {}, b.claimed_prune
   else
     S, due, events, inside, order, square, look_job = {}, {}, {}, {}, {}, nil, nil
-    client_seen, events_were, last_heartbeat, claimed, claimed_prune = nil, false, 0, {}, 0
+    client_seen, events_were, last_heartbeat, claimed, claimed_cnt, claimed_prune = nil, false, 0, {}, {}, 0
   end
   loaded_for = key
 end
@@ -192,17 +217,23 @@ end
 
 local function reset()
   S, due, events, inside, order, square, look_job = {}, {}, {}, {}, {}, nil, nil
-  claimed, claimed_prune = {}, 0
+  claimed, claimed_cnt, claimed_prune = {}, {}, 0
   -- (The shared cache is kept per client: it holds no client's state, and clearing it made every
   -- other client search again.)
   if not perf.on("ins_per_client") then
     chunks, dirty, belt_lines = {}, {}, {}
+    chunks_n, belt_lines_n = 0, 0
   end
 end
 -- (Tests, and any caller outside: the served client's hands and the cache, as before.)
 function M.reset()
   reset()
+  obs_cache.reset()
+  if belt_sim and belt_sim.hand and belt_sim.hand.invalidate_geometry then
+    belt_sim.hand.invalidate_geometry()
+  end
   chunks, dirty, belt_lines = {}, {}, {}
+  chunks_n, belt_lines_n = 0, 0
 end
 
 -- Everything forgotten, every client's hands and the cache (/f3d-ih reset and its options).
@@ -211,7 +242,12 @@ local function reset_all()
     per_client[key] = nil
   end
   loaded_for = nil
+  obs_cache.reset()
+  if belt_sim and belt_sim.hand and belt_sim.hand.invalidate_geometry then
+    belt_sim.hand.invalidate_geometry()
+  end
   chunks, dirty, belt_lines = {}, {}, {}
+  chunks_n, belt_lines_n = 0, 0
   reset()
   client_seen, events_were, last_heartbeat = nil, false, 0
   use_client()
@@ -273,9 +309,27 @@ local function chunk_list(surface, cx, cy, now)
   for _, e in pairs(found) do
     local u = e.unit_number
     if u then
-      local p = e.position
-      list[#list + 1] = { e, u, p.x, p.y }
+      local px, py = obs_cache.pos_xy(e, u)
+      list[#list + 1] = { e, u, px, py }
     end
+  end
+  if c == nil then
+    if chunks_n >= CHUNKS_CAP then
+      local kept = 0
+      for k, entry in pairs(chunks) do
+        if dirty[k] or now - entry.tick >= CHUNK_REFRESH then
+          chunks[k] = nil
+        else
+          kept = kept + 1
+        end
+      end
+      chunks_n = kept
+      if chunks_n >= CHUNKS_CAP then
+        chunks = {}
+        chunks_n = 0
+      end
+    end
+    chunks_n = chunks_n + 1
   end
   chunks[key] = { tick = now, list = list }
   return list
@@ -285,6 +339,42 @@ local schedule
 
 -- tracker.listeners: an inserter or belt built or removed (the listener runs while it is still valid):
 -- its chunk is searched again, and nearby inserters recheck targets immediately when a belt changes.
+local function invalidate_belt_geom(si, unit)
+  if unit ~= nil and belt_lines[unit] ~= nil then
+    belt_lines[unit] = nil
+    belt_lines_n = math.max(0, belt_lines_n - 1)
+  elseif unit == nil then
+    belt_lines = {}
+    belt_lines_n = 0
+  end
+  if hand_geom034() and belt_sim and belt_sim.hand and belt_sim.hand.invalidate_geometry then
+    belt_sim.hand.invalidate_geometry(si, unit)
+  end
+end
+
+function M.invalidate_geometry(surface_index, unit)
+  invalidate_belt_geom(surface_index, unit)
+  if unit == nil then
+    return
+  end
+  if loaded_for and perf.on("ins_per_client") then
+    if S[unit] then
+      S[unit].recheck = true
+    end
+    for _, b in pairs(per_client) do
+      if b.S and b.S[unit] then
+        b.S[unit].recheck = true
+      end
+    end
+  elseif S[unit] then
+    S[unit].recheck = true
+  end
+end
+
+if change_detect and change_detect.register_geom_listener then
+  change_detect.register_geom_listener(M.invalidate_geometry)
+end
+
 local function touched_one(entity)
   if entity.type == "inserter" then
     local p = entity.position
@@ -309,6 +399,9 @@ local function touched_one(entity)
             if st and math.abs(entry[3] - px) <= 3.5 and math.abs(entry[4] - py) <= 3.5 then
               st.recheck = true
               st.target_dirty = true
+              if st.du and st.du ~= 0 then
+                invalidate_belt_geom(si, st.du)
+              end
               if st.next and st.next > now + 1 then
                 schedule(st, now + 1)
               end
@@ -322,6 +415,10 @@ end
 local function touched(entity)
   if not (entity and entity.valid) then
     return
+  end
+  local u = entity.unit_number
+  if u and (entity.type == "inserter" or BELTISH[entity.type]) then
+    invalidate_belt_geom(entity.surface.index, u)
   end
   -- (ins_per_client) Every client's hands near it, not only the client in the locals.
   if not (loaded_for and perf.on("ins_per_client")) then
@@ -360,7 +457,7 @@ schedule = function(st, tick)
 end
 
 local function belt_unit(target)
-  if target and target.valid and BELTISH[target.type] then
+  if target and obs_cache.valid(target) and BELTISH[target.type] then
     return target.unit_number or 0, true
   end
   return 0, false
@@ -411,14 +508,14 @@ local function read_targets(e, st)
     pu = belt_unit(e.pickup_target)
     local dt = e.drop_target
     du = belt_unit(dt)
-    if perf.on("gc_lean") and dt and dt.valid and BELTISH[dt.type] then
+    if perf.on("gc_lean") and dt and obs_cache.valid(dt) and BELTISH[dt.type] then
       st.drop_ent = dt
     else
       st.drop_ent = nil
     end
   elseif perf.on("gc_lean") and du and du ~= 0 then
     local dt = e.drop_target
-    st.drop_ent = (dt and dt.valid and BELTISH[dt.type]) and dt or nil
+    st.drop_ent = (dt and obs_cache.valid(dt) and BELTISH[dt.type]) and dt or nil
   else
     st.drop_ent = nil
   end
@@ -439,6 +536,25 @@ local function cmp_placed_desc(a, b)
   return a[1] > b[1]
 end
 
+local function cmp_placed_fresh(a, b)
+  if a[5] ~= b[5] then
+    return a[5] < b[5]
+  end
+  return a[1] > b[1]
+end
+
+local function get_belt_neighbours(e)
+  return e.belt_neighbours
+end
+
+local function get_mirroring(e)
+  return e.mirroring
+end
+
+local function get_belt_shape(e)
+  return e.belt_shape
+end
+
 -- What a hand reaches for: its ends (from pickup_position / drop_position), speeds at its quality,
 -- whether each end is a belt (belt_sim's actors know their belts; else the targets are read) and
 -- its hand's size. Read once when the hand is found and again at each resync (a belt built later).
@@ -447,6 +563,8 @@ local function describe(st)
   -- (Each read on its own: a modded inserter without one still gets the others; a failed one
   -- keeps the base inserter's numbers.)
   pcall(read_positions, e, st)
+  local okm, mirror = pcall(get_mirroring, e)
+  st.mirroring = (okm and mirror == true) or false
   pcall(read_speeds, e, st)
   pcall(read_targets, e, st)
   local okc, cap = pcall(read_pickup_cap, e)
@@ -497,6 +615,9 @@ local function finish_look(now_inside, new_order, visited, now)
   -- (Dirty chunks outside the square: searched afresh when they come in.)
   for key in pairs(dirty) do
     if not visited or not visited[key] then
+      if chunks[key] ~= nil then
+        chunks_n = chunks_n - 1
+      end
       chunks[key] = nil
       dirty[key] = nil
     end
@@ -517,7 +638,10 @@ local function look_due(surface, fx, fy, r, now)
       end
       return true
     end
-    if dx < 4 and dy < 4 and now - square.tick < SQUARE_TICKS then
+    local mv_fac = (perf.on("call_pace") and rate.level() > 0) and rate.factor("mv") or 1
+    local move_step = 4 * mv_fac
+    local sq_wait = SQUARE_TICKS * mv_fac
+    if dx < move_step and dy < move_step and now - square.tick < sq_wait then
       M.counts.look_skips = M.counts.look_skips + 1
       return false
     end
@@ -544,7 +668,7 @@ local function look_over(surface, f, r, now)
         for _, entry in ipairs(chunk_list(surface, cx, cy, now)) do
           entries = entries + 1
           local x, y = entry[3], entry[4]
-          if math.abs(x - fx) <= r and math.abs(y - fy) <= r and (not seen or seen(x, y)) and entry[1].valid then
+          if math.abs(x - fx) <= r and math.abs(y - fy) <= r and (not seen or seen(x, y)) and obs_cache.valid(entry[1]) then
             local u = entry[2]
             now_inside[u] = true
             new_order[#new_order + 1] = u
@@ -587,8 +711,15 @@ local function look_over(surface, f, r, now)
   local job = look_job
   local seen = map.view_filter()
   local left = budget.left()
-  local unit_cap = math.max(LOOK_MIN_UNITS, math.min(LOOK_MAX_UNITS, math.floor(math.max(0, left))))
-  local search_cap = left <= 0 and 1 or LOOK_MAX_SEARCHES
+  local pace = perf.on("call_pace")
+  local rl = rate.level()
+  if pace and rl >= 2 and left <= 0 then
+    return 0
+  end
+  local min_u = (pace and rl > 0) and (rl >= 3 and 8 or (rl == 2 and 12 or 20)) or LOOK_MIN_UNITS
+  local max_s = (pace and rl > 0) and (rl >= 2 and 1 or 2) or LOOK_MAX_SEARCHES
+  local unit_cap = math.max(min_u, math.min(LOOK_MAX_UNITS, math.floor(math.max(0, left))))
+  local search_cap = left <= 0 and 1 or max_s
   local spent, searches = 0, 0
   while job.ci <= #job.list and spent < unit_cap do
     if not job.cur then
@@ -616,7 +747,7 @@ local function look_over(surface, f, r, now)
       end
       job.ei = job.ei + 1
       local x, y = entry[3], entry[4]
-      if math.abs(x - job.fx) <= job.r and math.abs(y - job.fy) <= job.r and (not seen or seen(x, y)) and entry[1].valid then
+      if math.abs(x - job.fx) <= job.r and math.abs(y - job.fy) <= job.r and (not seen or seen(x, y)) and obs_cache.valid(entry[1]) then
         if not job.seen_u[u] then
           job.seen_u[u] = true
           job.now_inside[u] = true
@@ -659,8 +790,8 @@ local function hand_fixed(e)
   return world.fixed(p.x), world.fixed(p.y), p.x, p.y
 end
 
-local function emit(st, kind, now, a, b, c, hx, hy, belt)
-  events[#events + 1] = { now, { kind, st.u, now, a, b, c, hx or 0, hy or 0, belt or 0 } }
+local function emit(st, kind, now, a, b, c, hx, hy, belt, spoil_tick)
+  events[#events + 1] = { now, { kind, st.u, now, a, b, c, hx or 0, hy or 0, belt or 0 }, spoil_tick }
   M.counts.events = M.counts.events + 1
   local tr = storage.f3d.ih_trace
   if tr then
@@ -676,6 +807,7 @@ end
 local function belt_line_handles(belt, unit)
   if not perf.on("gc_lean") then
     belt_lines = {}
+    belt_lines_n = 0
     local lines = {}
     for i = 1, belt.get_max_transport_line_index() do
       lines[i] = belt.get_transport_line(i)
@@ -688,16 +820,38 @@ local function belt_line_handles(belt, unit)
     return c.lines
   end
   if game.tick % 300 == 0 and next(belt_lines) ~= nil then
+    local kept = 0
     for u, entry in pairs(belt_lines) do
       if not (entry.e and entry.e.valid) then
         belt_lines[u] = nil
+      else
+        kept = kept + 1
       end
+    end
+    belt_lines_n = kept
+  end
+  if c == nil and belt_lines_n >= BELT_LINES_CAP then
+    local kept = 0
+    for u, entry in pairs(belt_lines) do
+      if not (entry.e and entry.e.valid) then
+        belt_lines[u] = nil
+      else
+        kept = kept + 1
+      end
+    end
+    belt_lines_n = kept
+    if belt_lines_n >= BELT_LINES_CAP then
+      belt_lines = {}
+      belt_lines_n = 0
     end
   end
   local lines = {}
   for i = 1, belt.get_max_transport_line_index() do
     lines[i] = belt.get_transport_line(i)
     M.counts.line_gets = M.counts.line_gets + 1
+  end
+  if belt_lines[unit] == nil then
+    belt_lines_n = belt_lines_n + 1
   end
   belt_lines[unit] = { e = belt, lines = lines }
   return lines
@@ -707,8 +861,168 @@ end
 -- not on the belt at this hand's last put there (st.drop_seen: a dropped item is new by definition), nearest the
 -- hand's drop point first, newest id first among equals; with none of those, as before (the newest near it).
 -- (CLAIM_TICKS and `claimed` are declared above reset(), which clears them.)
-local function placed_on(belt, st, now, px, py, n)
-  if not (belt and belt.valid and BELTISH[belt.type]) then
+local function belt_short_or_curved(belt, unit, lines, bs)
+  for i = 1, #lines do
+    local ln = lines[i]
+    if ln and ln.valid and ln.line_length < 0.75 then
+      return true
+    end
+  end
+  local rec = bs and bs.belts and bs.belts[unit]
+  local sh = rec and rec[26]
+  if sh == nil and belt.type == "transport-belt" then
+    local ok_s, s = pcall(get_belt_shape, belt)
+    sh = ok_s and s or false
+  end
+  return type(sh) == "string" and sh ~= "" and sh ~= "straight"
+end
+
+local function read_line_placed(si, unit, i, line, now, use_obs)
+  if use_obs and si and unit then
+    local mgen = obs_cache.mutation_gen(si, unit)
+    local obs = obs_cache.get_line_obs(si, unit, i, now, mgen)
+    if obs and obs.dc and line.valid and #line == obs.n then
+      return obs.dc, obs
+    end
+    local dc = line.get_detailed_contents()
+    obs = { dc = dc, n = #dc }
+    obs_cache.put_line_obs(si, unit, i, now, mgen, obs)
+    return dc, obs
+  end
+  return line.get_detailed_contents(), nil
+end
+
+local scan_ctx = {}
+
+local function scan_line_items(line, i, dc, obs, ctx)
+  local pos_cache = obs and obs.pos
+  local px, py, near = ctx.px, ctx.py, ctx.near
+  local new_only, seen, now_seen = ctx.new_only, ctx.seen, ctx.now_seen
+  local found, fresh = ctx.found, ctx.fresh
+  local fn, avail = ctx.fn, ctx.avail
+  for idx, it in pairs(dc) do
+    local stack = it.stack
+    local valid_stack = stack ~= nil and stack.valid_for_read
+    local cnt = valid_stack and stack.count or 1
+    local g
+    if pos_cache then
+      g = pos_cache[idx]
+      if not g then
+        g = line.get_line_item_position(it.position)
+        pos_cache[idx] = g
+      end
+    else
+      g = line.get_line_item_position(it.position)
+      if obs then
+        pos_cache = {}
+        obs.pos = pos_cache
+        pos_cache[idx] = g
+      end
+    end
+    if now_seen then
+      now_seen[it.unique_id] = cnt
+    end
+    if g and (near == nil or (math.abs(g.x - px) <= near and math.abs(g.y - py) <= near)) then
+      local prev_claim = new_only and (claimed_cnt[it.unique_id] or 0) or 0
+      if not new_only or cnt > prev_claim then
+        local prev_seen = seen and (seen[it.unique_id] or 0) or 0
+        local f = { it.unique_id, i, it.position, stack, math.abs(g.x - px) + math.abs(g.y - py), cnt, prev_claim }
+        fn = fn + 1
+        found[fn] = f
+        if new_only and cnt > math.max(prev_seen, prev_claim) then
+          fresh[#fresh + 1] = f
+          avail = avail + math.max(1, cnt - prev_claim)
+        elseif not new_only or not seen then
+          avail = avail + math.max(1, cnt - prev_claim)
+        end
+      end
+    end
+  end
+  ctx.fn, ctx.avail = fn, avail
+end
+
+local function emit_placed_from(belt, unit, st, now, px, py, limit, near, new_only, seen, now_seen)
+  local found = (perf.on("gc_lean") and not new_only and not now_seen) and placed_found or {}
+  local fresh = new_only and {} or nil
+  local ctx = scan_ctx
+  ctx.px, ctx.py, ctx.near = px, py, near
+  ctx.new_only, ctx.seen, ctx.now_seen = new_only, seen, now_seen
+  ctx.found, ctx.fresh, ctx.fn, ctx.avail = found, fresh, 0, 0
+  local lines = belt_line_handles(belt, unit)
+  local use_obs = obs034()
+  local si = use_obs and ((square and square.si) or (belt.surface and belt.surface.index)) or nil
+  local bs = storage.f3d and storage.f3d.bs
+  local pred_li = nil
+  local hand_mod = belt_sim and belt_sim.hand
+  if near ~= nil and hand_geom034() and hand_mod and hand_mod.drop_spec then
+    pred_li = hand_mod.drop_spec(bs, belt, unit, st.dpx or px, st.dpy or py, st.mirroring == true)
+  end
+  local done = false
+  if pred_li and lines[pred_li] and lines[pred_li].valid then
+    local dc, obs = read_line_placed(si, unit, pred_li, lines[pred_li], now, use_obs)
+    scan_line_items(lines[pred_li], pred_li, dc, obs, ctx)
+    if ctx.avail >= limit and not belt_short_or_curved(belt, unit, lines, bs) then
+      done = true
+      if #lines > 1 then
+        M.counts.place_geom_skips = M.counts.place_geom_skips + 1
+      end
+    end
+  end
+  if not done then
+    for i, line in ipairs(lines) do
+      if i ~= pred_li and line and line.valid then
+        local dc, obs = read_line_placed(si, unit, i, line, now, use_obs)
+        scan_line_items(line, i, dc, obs, ctx)
+      end
+    end
+  end
+  local fn = ctx.fn
+  ctx.found, ctx.fresh, ctx.seen, ctx.now_seen = nil, nil, nil, nil
+  if found == placed_found then
+    clear_trailing(found, fn + 1)
+  end
+  if now_seen then
+    st.drop_unit, st.drop_seen = unit, now_seen
+  end
+  if fresh and #fresh > 0 and seen then
+    table.sort(fresh, cmp_placed_fresh)
+    found = fresh
+    M.counts.place_new = (M.counts.place_new or 0) + 1
+  else
+    if fresh and #fresh > 0 then
+      found = fresh
+    end
+    table.sort(found, cmp_placed_desc)
+  end
+  local got = 0
+  for _, f in ipairs(found) do
+    if got >= limit then
+      break
+    end
+    local stack = f[4]
+    local valid_stack = stack ~= nil and stack.valid_for_read
+    local cnt = f[6]
+    local spt = nil
+    if valid_stack and spoilage.spoils(stack.name) then
+      local oksp, tick = pcall(function() return stack.spoil_tick end)
+      if oksp and type(tick) == "number" and tick > 0 then
+        spt = tick
+      end
+    end
+    -- (The record's hand x, y carry the item and its stack.)
+    emit(st, PLACED, now, unit * 8 + f[2], world.fixed(f[3]), f[1], valid_stack and registry.item_id(stack.name) or 0,
+      cnt, unit, spt)
+    if new_only then
+      claimed[f[1]] = now
+      claimed_cnt[f[1]] = cnt
+    end
+    got = got + math.max(1, cnt - f[7])
+  end
+  return got
+end
+
+local function placed_on(belt, st, now, px, py, n, unc)
+  if not (belt and obs_cache.valid(belt) and BELTISH[belt.type]) then
     return 0
   end
   local unit = belt.unit_number
@@ -721,86 +1035,35 @@ local function placed_on(belt, st, now, px, py, n)
     for uid, t in pairs(claimed) do
       if now - t > CLAIM_TICKS then
         claimed[uid] = nil
+        claimed_cnt[uid] = nil
       end
     end
   end
   local seen = new_only and st.u ~= 0 and st.drop_unit == unit and st.drop_seen or nil
   local now_seen = new_only and st.u ~= 0 and {} or nil
-  -- (gc_lean: the found list reused when place_new is off; place_new keeps its own lists.)
-  local found = (perf.on("gc_lean") and not new_only) and placed_found or {}
-  local fresh = new_only and {} or nil
-  local fn = 0
-  local lines = belt_line_handles(belt, unit)
-  for i, line in ipairs(lines) do
-    if line and line.valid then
-      for _, it in pairs(line.get_detailed_contents()) do
-        local g = line.get_line_item_position(it.position)
-        if now_seen then
-          now_seen[it.unique_id] = true
-        end
-        if g and math.abs(g.x - px) <= PLACE_NEAR and math.abs(g.y - py) <= PLACE_NEAR then
-          if not (new_only and claimed[it.unique_id]) then
-            local f = { it.unique_id, i, it.position, it.stack, math.abs(g.x - px) + math.abs(g.y - py) }
-            fn = fn + 1
-            found[fn] = f
-            if new_only and not (seen and seen[it.unique_id]) then
-              fresh[#fresh + 1] = f
-            end
-          end
-        end
-      end
+  local near = PLACE_NEAR + math.min(1.5, math.max(0, unc or 0) * 0.15 + ((n or 1) > 1 and 0.4 or 0))
+  local got = emit_placed_from(belt, unit, st, now, px, py, n, near, new_only, seen, now_seen)
+  if got < n then
+    local ok_nb, nb = pcall(get_belt_neighbours, belt)
+    local out1 = ok_nb and nb and nb.outputs and nb.outputs[1]
+    local out_u = out1 and obs_cache.valid(out1) and BELTISH[out1.type] and out1.unit_number
+    if out_u then
+      got = got + emit_placed_from(out1, out_u, st, now, px, py, n - got, nil, new_only, nil, nil)
     end
-  end
-  if found == placed_found then
-    clear_trailing(found, fn + 1)
-  end
-  if now_seen then
-    st.drop_unit, st.drop_seen = unit, now_seen
-  end
-  if fresh and #fresh > 0 and seen then
-    table.sort(fresh, function(a, b)
-      if a[5] ~= b[5] then
-        return a[5] < b[5]
-      end
-      return a[1] > b[1]
-    end)
-    found = fresh
-    M.counts.place_new = (M.counts.place_new or 0) + 1
-  else
-    if fresh and #fresh > 0 then
-      found = fresh
-    end
-    table.sort(found, cmp_placed_desc)
-  end
-  local got = 0
-  for _, f in ipairs(found) do
-    if got >= n then
-      break
-    end
-    local stack = f[4]
-    local valid_stack = stack ~= nil and stack.valid_for_read
-    local cnt = valid_stack and stack.count or 1
-    -- (The record's hand x, y carry the item and its stack.)
-    emit(st, PLACED, now, unit * 8 + f[2], world.fixed(f[3]), f[1], valid_stack and registry.item_id(stack.name) or 0,
-      cnt, unit)
-    if new_only then
-      claimed[f[1]] = now
-    end
-    got = got + math.max(cnt, 1)
   end
   return got
 end
 
-local function placed(st, now, px, py, n)
+local function placed(st, now, px, py, n, unc)
   if perf.on("gc_lean") then
     local dt = st.drop_ent
-    if not (dt and dt.valid) then
+    if not (dt and obs_cache.valid(dt)) then
       dt = st.e.drop_target
-      st.drop_ent = (dt and dt.valid and BELTISH[dt.type]) and dt or nil
+      st.drop_ent = (dt and obs_cache.valid(dt) and BELTISH[dt.type]) and dt or nil
     end
-    placed_on(dt, st, now, px, py, n)
+    placed_on(dt, st, now, px, py, n, unc)
   else
-    placed_on(st.e.drop_target, st, now, px, py, n)
+    placed_on(st.e.drop_target, st, now, px, py, n, unc)
   end
 end
 
@@ -955,7 +1218,7 @@ end
 
 local function check(st, now)
   local e = st.e
-  if not e.valid then
+  if not obs_cache.valid(e) then
     S[st.u] = nil
     inside[st.u] = nil
     emit(st, GONE, now, 0, 0, 0)
@@ -970,7 +1233,7 @@ local function check(st, now)
   elseif cnt == 0 then
     item = 0
   end
-  local code = code_of(e.status)
+  local code = code_of(obs_cache.status(e, st.u))
   local was, was_code, was_item = st.cnt, st.st, st.item
   local unc = (st.pred == now or now - st.last <= 1) and 0 or now - st.last - 1
   if st.recheck then
@@ -1006,7 +1269,7 @@ local function check(st, now)
     emit(st, DROPPED, now, cnt, was_item, unc, hx, hy, st.du)
     local client = storage.f3d.client
     if st.du ~= 0 and client and client.ho then
-      pcall(placed, st, now, px, py, was - cnt)
+      pcall(placed, st, now, px, py, was - cnt, unc)
     end
   end
   if code ~= was_code and was >= 0 then
@@ -1086,7 +1349,7 @@ local function collect()
   local n = 0
   for _, u in ipairs(order) do
     local st = S[u]
-    if st and st.e.valid then
+    if st and obs_cache.valid(st.e) then
       local p = st.e.held_stack_position
       local stack = st.e.held_stack
       flat[n + 1] = u
@@ -1135,12 +1398,17 @@ end
 local function send_events(now, window)
   local keep = {}
   local flat = {}
+  local sp = {}
   for _, ev in ipairs(events) do
     if ev[1] > now - window then
       keep[#keep + 1] = ev
       local rec = ev[2]
       for i = 1, EVENT_WIDTH do
         flat[#flat + 1] = rec[i]
+      end
+      if ev[3] and ev[3] > 0 then
+        sp[#sp + 1] = rec[6]
+        sp[#sp + 1] = ev[3]
       end
     end
   end
@@ -1149,7 +1417,11 @@ local function send_events(now, window)
     return 0
   end
   last_heartbeat = now
-  local bytes = transport.send_groups("ie", flat, EVENT_WIDTH, EVENTS_PER_MESSAGE, ',"n":' .. window .. ',"p":' .. O.every) or 0
+  local extra = ',"n":' .. window .. ',"p":' .. O.every
+  if #sp > 0 then
+    extra = extra .. ',"sp":[' .. table.concat(sp, ",") .. ']'
+  end
+  local bytes = transport.send_groups("ie", flat, EVENT_WIDTH, EVENTS_PER_MESSAGE, extra) or 0
   M.counts.sends = M.counts.sends + 1
   M.counts.bytes = M.counts.bytes + bytes
   return bytes
@@ -1179,6 +1451,9 @@ function M.put_by_hand(belt, x, y)
   end
   if not (belt and belt.valid) then
     return 0
+  end
+  if obs034() then
+    obs_cache.invalidate_entity(belt)
   end
   local now = game.tick
   local ok, got = pcall(placed_on, belt, DROP_HAND, now, x, y, 1)
@@ -1215,10 +1490,6 @@ end
 
 local function num(v)
   return math.floor((v or 0) * 1000 + 0.5) / 1000
-end
-
-local function get_mirroring(e)
-  return e.mirroring
 end
 
 local function read_proto_speeds(proto, q)
@@ -1450,8 +1721,12 @@ function M.tick()
   if list then
     local check_cap = O.budget
     if bud_acct then
-      local rate_cap = math.max(1, math.floor(O.budget / rate.factor("ih")))
-      local min_cap = math.min(rate_cap, rate.level() >= 3 and 8 or 16)
+      local pace = perf.on("call_pace")
+      local rl = rate.level()
+      local ih_fac = pace and math.max(rate.factor("ih"), rl == 1 and 1.5 or 1) or rate.factor("ih")
+      local rate_cap = math.max(1, math.floor(O.budget / ih_fac))
+      local floor_cap = pace and (rl >= 3 and 4 or (rl >= 2 and 8 or 16)) or (rl >= 3 and 8 or 16)
+      local min_cap = math.min(rate_cap, floor_cap)
       local bud_left = math.max(0, budget.left() - look_spent)
       local bud_cap = math.max(min_cap, math.floor(bud_left))
       check_cap = math.min(rate_cap, bud_cap)

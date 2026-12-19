@@ -44,6 +44,7 @@ func _initialize() -> void:
 	_check_staged_state_machine()
 	_check_warm_shaders_modes()
 	_check_skip_flow()
+	_check_pipeline_warm_and_addons_source()
 
 	var packed := ResourceLoader.load("res://scenes/boot.tscn") as PackedScene
 	_check(packed != null, "boot.tscn loads as PackedScene")
@@ -932,6 +933,61 @@ func _check_skip_handoff_done() -> void:
 	if _handoff_temp != "":
 		SafeDelete.remove_tree_checked(_handoff_temp)
 		_handoff_temp = ""
+
+
+func _check_pipeline_warm_and_addons_source() -> void:
+	var PipelineWarm := load("res://scripts/world/pipeline_warm.gd") as Script
+	_check(PipelineWarm != null, "PipelineWarm loads cleanly")
+	if PipelineWarm != null:
+		PipelineWarm.call(&"_read_args")
+		var was_enabled := bool(PipelineWarm.get(&"enabled"))
+		var was_hold := int(PipelineWarm.get(&"hold_msec"))
+		var known_was: Dictionary = (PipelineWarm.get(&"_known") as Dictionary).duplicate()
+		var ready_was: Dictionary = (PipelineWarm.get(&"_ready") as Dictionary).duplicate()
+		var models_was: Dictionary = (PipelineWarm.get(&"_models") as Dictionary).duplicate()
+		var extras_was: Dictionary = (PipelineWarm.get(&"_extras") as Dictionary).duplicate()
+		var wait_was: Dictionary = (PipelineWarm.get(&"_extras_wait") as Dictionary).duplicate()
+		var seen_was: Dictionary = (PipelineWarm.get(&"_seen_mesh") as Dictionary).duplicate()
+		var pw_holder := Node3D.new()
+		root.add_child(pw_holder)
+		(PipelineWarm.get(&"_known") as Dictionary).clear()
+		(PipelineWarm.get(&"_ready") as Dictionary).clear()
+		(PipelineWarm.get(&"_models") as Dictionary).clear()
+		(PipelineWarm.get(&"_extras") as Dictionary).clear()
+		(PipelineWarm.get(&"_extras_wait") as Dictionary).clear()
+		(PipelineWarm.get(&"_seen_mesh") as Dictionary).clear()
+		PipelineWarm.set(&"enabled", true)
+		PipelineWarm.set(&"hold_msec", 1000)
+		PipelineWarm.call(&"attach", pw_holder)
+		_check(int(PipelineWarm.call(&"blocking_pending_count")) == 0,
+			"PipelineWarm.blocking_pending_count() starts at 0")
+		var box_block := BoxMesh.new()
+		var box_bg := BoxMesh.new()
+		PipelineWarm.call(&"mesh_ready", box_block)
+		_check(int(PipelineWarm.call(&"blocking_pending_count")) == 1 and int(PipelineWarm.call(&"pending_count")) == 1,
+			"PipelineWarm.mesh_ready() increments blocking_pending_count() to 1")
+		PipelineWarm.call(&"_mesh_ready", box_bg, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, false)
+		_check(int(PipelineWarm.call(&"pending_count")) == 2 and int(PipelineWarm.call(&"blocking_pending_count")) == 1,
+			"non-blocking _mesh_ready() does not inflate blocking_pending_count()")
+		PipelineWarm.call(&"attach", pw_holder)
+		_check(int(PipelineWarm.call(&"blocking_pending_count")) == 0,
+			"PipelineWarm.attach() clears blocking_pending_count() to 0")
+		pw_holder.free()
+		PipelineWarm.set(&"_known", known_was)
+		PipelineWarm.set(&"_ready", ready_was)
+		PipelineWarm.set(&"_models", models_was)
+		PipelineWarm.set(&"_extras", extras_was)
+		PipelineWarm.set(&"_extras_wait", wait_was)
+		PipelineWarm.set(&"_seen_mesh", seen_was)
+		PipelineWarm.set(&"enabled", was_enabled)
+		PipelineWarm.set(&"hold_msec", was_hold)
+
+	ShaderRefresh.reset_cache()
+	_check(not ShaderRefresh._has_cached_stamp and not ShaderRefresh._has_cached_addon_dirs,
+		"ShaderRefresh.reset_cache() clears boot test caches")
+	var aw_src := FileAccess.get_file_as_string("res://scripts/menu/addons_window.gd")
+	_check(aw_src != "" and not aw_src.contains("\\u0000") and aw_src.to_utf8_buffer().find(0) < 0,
+		"addons_window.gd contains zero NUL / \\u0000")
 
 
 func _finish() -> void:

@@ -6,7 +6,7 @@
 #   ./quickstart.sh mock        no Factorio needed: the mock world and the client
 #   ./quickstart.sh test        run every test (bridge, mock, GDScript parse, UI)
 #
-# Godot is found as $GODOT, `godot` on PATH, or winget's install on Windows. The mock and the
+# Godot 4.8 is found as $GODOT, `godot` on PATH, or winget's 4.8 install on Windows. The mock and the
 # tests use the venv in .venv (python -m venv .venv, then pip install lupa "gdtoolkit==4.*").
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -17,9 +17,9 @@ find_godot() {
 	if command -v godot >/dev/null 2>&1; then command -v godot; return; fi
 	local winget="${LOCALAPPDATA:-}/Microsoft/WinGet/Packages"
 	local found
-	found=$(ls -d "$winget"/GodotEngine.GodotEngine_*/Godot_v4*_win64${console}.exe 2>/dev/null | sort | tail -n 1 || true)
+	found=$(ls -d "$winget"/GodotEngine.GodotEngine_*/Godot_v4.8*_win64${console}.exe 2>/dev/null | sort | tail -n 1 || true)
 	if [ -n "$found" ]; then echo "$found"; return; fi
-	echo "Godot 4.4+ not found: install it or set GODOT=/path/to/godot" >&2
+	echo "Godot 4.8 not found: install it or set GODOT=/path/to/godot" >&2
 	exit 1
 }
 

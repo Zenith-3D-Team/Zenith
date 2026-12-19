@@ -1052,10 +1052,11 @@ Dictionary BeltLatticeNative::update(i64 tick, const Rect2 &view, bool view_all,
 		uint32_t bits = send_all ? 0xFFFFu : mask_dirty_bits;
 		mask_dirty_bits = 0;
 		for (i64 ti = 0; ti < MASK_TILES; ti++) {
-			if ((bits & (1u << ti)) != 0) {
+			if ((bits & (1u << ti)) != 0 && mask_tiles[ti].is_valid()) {
+				Ref<Image> tile_copy = mask_tiles[ti]->duplicate();
 				Array e;
 				e.push_back(ti);
-				e.push_back(mask_tiles[ti]);
+				e.push_back(tile_copy);
 				dirty_tiles.push_back(e);
 			}
 		}
@@ -2561,6 +2562,8 @@ void BeltLatticeNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_drawn_tick", "t"), &BeltLatticeNative::set_drawn_tick);
 	ClassDB::bind_method(D_METHOD("set_item_turns", "on"), &BeltLatticeNative::set_item_turns);
 	ClassDB::bind_method(D_METHOD("set_item_max_yaw", "yaw"), &BeltLatticeNative::set_item_max_yaw);
+	ClassDB::bind_method(D_METHOD("set_band_hyst", "hyst"), &BeltLatticeNative::set_band_hyst);
+	ClassDB::bind_method(D_METHOD("get_band_hyst"), &BeltLatticeNative::get_band_hyst);
 	ClassDB::bind_method(D_METHOD("set_turn_id", "on"), &BeltLatticeNative::set_turn_id);
 	ClassDB::bind_method(D_METHOD("set_edge_shut", "on"), &BeltLatticeNative::set_edge_shut);
 	ClassDB::bind_method(D_METHOD("set_mask_tiled", "on"), &BeltLatticeNative::set_mask_tiled);

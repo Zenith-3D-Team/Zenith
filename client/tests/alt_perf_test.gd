@@ -215,6 +215,7 @@ func _test_alt_overlay_cache_and_idle() -> void:
 	var hill := Image.create(16, 16, false, Image.FORMAT_RF)
 	hill.fill(Color(5.0, 0, 0))
 	GroundHeight.set_field(hill, Vector2(-8, -8), 2.0)
+	GroundHeight.flush()
 	AltOverlay.use_cache = false
 	overlay._layers_key = []
 	overlay.collect()
@@ -398,18 +399,10 @@ func _test_alt_overlay_incremental() -> void:
 	get_window().size = Vector2i(1280, 720)
 	AltOverlay._read_args()
 	AltOverlay.use_cache = true
-	var prev_native := AltOverlay.native
 	for mode in ["gpu", "cpu"]:
-		AltOverlay.native = false
 		await _inc_parity_run(mode)
-	# --alt-native: the overlay under test sorts and packs in C++, the reference in GDScript.
-	if _native_ready():
-		inc_native = true
-		await _inc_parity_run("gpu")
-		inc_native = false
-	else:
-		print("alt_perf_test: AltIconsNative not loaded, --alt-native parity skipped")
-	AltOverlay.native = prev_native
+	for mode in ["gpu", "cpu"]:
+		await _inc_take_and_replace(mode)
 	await _inc_on_change_only()
 	await _inc_no_blink()
 	await _inc_relift_counts()
@@ -586,7 +579,6 @@ func _inc_snapshot(ov, mode: String) -> Array:
 	return out
 
 
-var inc_native := false  # the overlay under test with --alt-native (the reference without)
 ## The switches perf wave 4 adds, as the overlay under test has them (the `off` overlay has them off).
 var inc_relift := true
 
@@ -626,20 +618,18 @@ static func _native_ready() -> bool:
 
 func _inc_compare(sc: IncScene, mode: String) -> Array:
 	AltOverlay.incremental = true
-	AltOverlay.native = inc_native
 	_w4_switches(true)
 	_inc_settle(sc.inc, mode)
 	var a := _inc_snapshot(sc.inc, mode)
 	var a_exact := _exact_sig(sc.inc, mode)
-	if inc_native:
-		check(sc.inc._gpu_nat_on, "alt_overlay incremental: the overlay under test uses AltIconsNative")
+	if mode == "gpu":
+		check(sc.inc._gpu_nat != null, "alt_overlay incremental: the overlay under test uses AltIconsNative")
 	_w4_switches(false)
 	_inc_settle(sc.off, mode)
 	var c_exact := _exact_sig(sc.off, mode)
 	_w4_switches(true)
 	if a_exact != c_exact:
 		a.append("differs to the byte from the switches off (%d vs %d rows)" % [a_exact.size(), c_exact.size()])
-	AltOverlay.native = false
 	AltOverlay.incremental = false
 	sc.ref._clear_caches()
 	sc.ref._gpu_global_key = []
@@ -647,6 +637,50 @@ func _inc_compare(sc: IncScene, mode: String) -> Array:
 	var b := _inc_snapshot(sc.ref, mode)
 	AltOverlay.incremental = true
 	return [a, b]
+
+
+## alt_now (bridge): a chest's `ac` row now comes the tick after a take or a fast replace, so for a replaced chest
+## before its record (the bridge queues records, events_enqueue) and with the old chest's [unit]. The chunk's icons
+## follow each step and match a whole-map build: emptied at once, the new chest's icons once its record lands.
+func _inc_take_and_replace(mode: String) -> void:
+	AltOverlay.icons_mode = mode
+	AltOverlay.incremental = true
+	var sc := _inc_scene(2)
+	var w = sc.w
+	Bridge.set_alt_contents(true)
+	var send := func(msg: Dictionary) -> void:
+		if msg.has("g"):
+			msg["g"] = Bridge.alt_contents
+		w.handle(msg)
+		Bridge.message_received.emit(msg)
+	var c := Vector2i(1, 1)
+	var at := [(32 + 10) * 256 + 128, (32 + 10) * 256 + 128]
+	w._add([200, 3, at[0], at[1], 0])
+	w._add([201, 3, at[0] + 4 * 256, at[1], 0])
+	w.entities_changed.emit(c)
+	send.call({"t": "ac", "g": 0, "l": [[200, "iron-plate", ["coal"]], [201, "stone"]]})
+	var r0: Array = _inc_compare(sc, mode)
+	var n0 := int(r0[0][1])
+	# A take empties chest 201: its icon goes with the row alone (no record changes).
+	send.call({"t": "ac", "g": 0, "l": [[201]]})
+	var r1: Array = _inc_compare(sc, mode)
+	# A fast replace: the new chest's row and the old one's [unit] come before the new record.
+	send.call({"t": "ac", "g": 0, "l": [[300, "copper-plate", ["wood"]], [200]]})
+	var r2: Array = _inc_compare(sc, mode)
+	w._remove(200)
+	w._add([300, 3, at[0], at[1], 0])
+	w.entities_changed.emit(c)
+	var r3: Array = _inc_compare(sc, mode)
+	check(n0 > 0 and r0[0] == r0[1] and int(r1[0][1]) < n0 and r1[0] == r1[1],
+		"alt_overlay incremental (%s): a chest emptied by `ac` [unit] loses its icon at once (%d -> %d icons, as a whole-map build)"
+		% [mode, n0, int(r1[0][1])])
+	check(r2[0] == r2[1] and int(r2[0][1]) < int(r1[0][1]),
+		"alt_overlay incremental (%s): the replaced chest's [unit] takes its icons away before the new record (%d icons)"
+		% [mode, int(r2[0][1])])
+	check(r3[0] == r3[1] and int(r3[0][1]) == int(r1[0][1]),
+		"alt_overlay incremental (%s): the new chest's icons, sent before its record, show once it lands (%d icons, %d before)"
+		% [mode, int(r3[0][1]), int(r1[0][1])])
+	_inc_free(sc)
 
 
 func _inc_parity_run(mode: String) -> void:
@@ -716,7 +750,7 @@ func _inc_parity_run(mode: String) -> void:
 	var ok := 0
 	var bad: Array = []
 	check(first[0] == first[1] and int(first[0][1]) > 0,
-		"alt_overlay incremental (%s%s): first sync matches a whole-map build (%d vs %d icons)" % [mode, " native" if inc_native else "", int(first[0][1]), int(first[1][1])])
+		"alt_overlay incremental (%s): first sync matches a whole-map build (%d vs %d icons)" % [mode, int(first[0][1]), int(first[1][1])])
 	var kinds_seen := {}
 	for step in 200:
 		var ev := rng.randi_range(0, 17)
@@ -858,12 +892,14 @@ func _inc_parity_run(mode: String) -> void:
 						var dc: Array = loaded.call()
 						w.entities_changed.emit(dc[rng.randi_range(0, dc.size() - 1)])
 					GroundHeight.set_field(last_hill[0], last_hill[1], last_hill[2])
+					GroundHeight.flush()
 				elif hk == 4 and GroundHeight.fading():
 					# The fade a step on: its mix moved, version() with it.
 					GroundHeight._fade_from -= int(GroundHeight._fade_usec * rng.randf_range(0.25, 0.4))
 					GroundHeight._fade_on()
 				elif hk == 5:
 					GroundHeight.set_field(last_hill[0], last_hill[1], last_hill[2])  # the same field again
+					GroundHeight.flush()
 				else:
 					GroundHeight.clear()
 			13:  # the wagon moved
@@ -912,8 +948,8 @@ func _inc_parity_run(mode: String) -> void:
 		elif bad.size() < 3:
 			bad.append("step %d event %d: %d vs %d icons" % [step, ev, int(res[0][1]), int(res[1][1])])
 	check(bad.is_empty() and kinds_seen.size() == 18,
-		"alt_overlay incremental (%s%s): %d of 200 seeded events match a whole-map build (event kinds %d of 18) %s"
-		% [mode, " native" if inc_native else "", ok, kinds_seen.size(), str(bad)])
+		"alt_overlay incremental (%s): %d of 200 seeded events match a whole-map build (event kinds %d of 18) %s"
+		% [mode, ok, kinds_seen.size(), str(bad)])
 	GroundHeight.clear()
 	_inc_free(sc)
 
@@ -969,6 +1005,7 @@ func _inc_no_blink() -> void:
 	var hill := Image.create(16, 16, false, Image.FORMAT_RF)
 	hill.fill(Color(1.5, 0, 0))
 	GroundHeight.set_field(hill, Vector2(500, 500), 2.0)  # far off: no icon moves
+	GroundHeight.flush()
 	_inc_settle(ov, "cpu")
 	var settled: int = ov.drawn
 	var report := PackedStringArray()
@@ -1068,66 +1105,63 @@ func _inc_on_change_only() -> void:
 	_inc_free(sc)
 
 
-## --alt-relift on the 144-chunk base, the card's path (GDScript, then native when loaded): a new field builds no
+## --alt-relift on the 144-chunk base, the card's path (AltIconsNative): a new field builds no
 ## chunk again (each cache lifted), the same field again sends nothing, and the buffer equals --alt-relift=off's.
 func _inc_relift_counts() -> void:
 	AltOverlay.icons_mode = "gpu"
 	AltOverlay.incremental = true
-	var prev_native := AltOverlay.native
-	var natives := [false, true] if _native_ready() else [false]
-	for nat: bool in natives:
-		AltOverlay.native = nat
-		AltOverlay.relift = true
-		var sc := _inc_scene(12)
-		var ov = sc.inc
-		_inc_populate(sc)
-		await get_tree().process_frame
-		_inc_settle(ov, "gpu")
-		AltOverlay.relift = false
-		_inc_settle(sc.off, "gpu")
-		AltOverlay.relift = true
-		var hill := Image.create(96, 96, false, Image.FORMAT_RGF)
-		var rng := RandomNumberGenerator.new()
-		rng.seed = 7
-		for hy in 96:
-			for hx in 96:
-				hill.set_pixel(hx, hy, Color(rng.randf_range(0.0, 3.0), rng.randf_range(0.0, 2.0), 0, 1))
-		var b0: int = ov.chunk_builds
-		var u0: int = ov.gpu_uploads
-		var l0: int = ov.relifts
-		GroundHeight.set_field(hill, Vector2(-8, -8), 4.0)
-		var t0 := Time.get_ticks_usec()
-		_inc_settle(ov, "gpu")
-		var on_ms := (Time.get_ticks_usec() - t0) / 1000.0
-		var new_builds: int = ov.chunk_builds - b0
-		var new_uploads: int = ov.gpu_uploads - u0
-		var lifted: int = ov.relifts - l0
-		AltOverlay.relift = false
-		var ob0: int = sc.off.chunk_builds
-		t0 = Time.get_ticks_usec()
-		_inc_settle(sc.off, "gpu")
-		var off_ms := (Time.get_ticks_usec() - t0) / 1000.0
-		var off_builds: int = sc.off.chunk_builds - ob0
-		var b := _exact_sig(sc.off, "gpu")
-		AltOverlay.relift = true
-		var a := _exact_sig(ov, "gpu")
-		var b1: int = ov.chunk_builds
-		var u1: int = ov.gpu_uploads
-		GroundHeight.set_field(hill, Vector2(-8, -8), 4.0)  # the same field again
-		t0 = Time.get_ticks_usec()
-		_inc_settle(ov, "gpu")
-		var same_ms := (Time.get_ticks_usec() - t0) / 1000.0
-		var same_builds: int = ov.chunk_builds - b1
-		var same_uploads: int = ov.gpu_uploads - u1
-		var a2 := _exact_sig(ov, "gpu")
-		print("alt_overlay relift (%s): a new field on 144 chunks settled in %.1f ms (%d caches lifted), --alt-relift=off %.1f ms (%d chunk builds); the same field again %.1f ms"
-			% ["native" if nat else "GDScript", on_ms, lifted, off_ms, off_builds, same_ms])
-		check(new_builds == 0 and new_uploads >= 1 and lifted > 0 and same_builds == 0 and same_uploads == 0 and a == b and a2 == a and a.size() > 0,
-			"alt_overlay relift (%s): a new field -> %d chunk builds, %d uploads, %d caches lifted; the same field again -> %d builds %d uploads; buffer equal to --alt-relift=off's: %s (%d instances)"
-			% ["native" if nat else "GDScript", new_builds, new_uploads, lifted, same_builds, same_uploads, a == b, a.size()])
-		GroundHeight.clear()
-		_inc_free(sc)
-	AltOverlay.native = prev_native
+	AltOverlay.relift = true
+	var sc := _inc_scene(12)
+	var ov = sc.inc
+	_inc_populate(sc)
+	await get_tree().process_frame
+	_inc_settle(ov, "gpu")
+	AltOverlay.relift = false
+	_inc_settle(sc.off, "gpu")
+	AltOverlay.relift = true
+	var hill := Image.create(96, 96, false, Image.FORMAT_RGF)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 7
+	for hy in 96:
+		for hx in 96:
+			hill.set_pixel(hx, hy, Color(rng.randf_range(0.0, 3.0), rng.randf_range(0.0, 2.0), 0, 1))
+	var b0: int = ov.chunk_builds
+	var u0: int = ov.gpu_uploads
+	var l0: int = ov.relifts
+	GroundHeight.set_field(hill, Vector2(-8, -8), 4.0)
+	GroundHeight.flush()
+	var t0 := Time.get_ticks_usec()
+	_inc_settle(ov, "gpu")
+	var on_ms := (Time.get_ticks_usec() - t0) / 1000.0
+	var new_builds: int = ov.chunk_builds - b0
+	var new_uploads: int = ov.gpu_uploads - u0
+	var lifted: int = ov.relifts - l0
+	AltOverlay.relift = false
+	var ob0: int = sc.off.chunk_builds
+	t0 = Time.get_ticks_usec()
+	_inc_settle(sc.off, "gpu")
+	var off_ms := (Time.get_ticks_usec() - t0) / 1000.0
+	var off_builds: int = sc.off.chunk_builds - ob0
+	var b := _exact_sig(sc.off, "gpu")
+	AltOverlay.relift = true
+	var a := _exact_sig(ov, "gpu")
+	var b1: int = ov.chunk_builds
+	var u1: int = ov.gpu_uploads
+	GroundHeight.set_field(hill, Vector2(-8, -8), 4.0)  # the same field again
+	GroundHeight.flush()
+	t0 = Time.get_ticks_usec()
+	_inc_settle(ov, "gpu")
+	var same_ms := (Time.get_ticks_usec() - t0) / 1000.0
+	var same_builds: int = ov.chunk_builds - b1
+	var same_uploads: int = ov.gpu_uploads - u1
+	var a2 := _exact_sig(ov, "gpu")
+	print("alt_overlay relift (native): a new field on 144 chunks settled in %.1f ms (%d caches lifted), --alt-relift=off %.1f ms (%d chunk builds); the same field again %.1f ms"
+		% [on_ms, lifted, off_ms, off_builds, same_ms])
+	check(new_builds == 0 and new_uploads >= 1 and lifted > 0 and same_builds == 0 and same_uploads == 0 and a == b and a2 == a and a.size() > 0,
+		"alt_overlay relift (native): a new field -> %d chunk builds, %d uploads, %d caches lifted; the same field again -> %d builds %d uploads; buffer equal to --alt-relift=off's: %s (%d instances)"
+		% [new_builds, new_uploads, lifted, same_builds, same_uploads, a == b, a.size()])
+	GroundHeight.clear()
+	_inc_free(sc)
 
 
 ## --alt-quiet-builds on the 144-chunk base, the card's path: chunks' signals with no record changed build and send

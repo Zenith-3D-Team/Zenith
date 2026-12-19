@@ -54,6 +54,7 @@ between (M2: a plain run, a side-loaded one kept, pipes-to-ground over pipes, th
 a script's own create_entity{fast_replace, character} does to the run; `--only vehitems` vehicles (N2: Ctrl+click into a
 car, tank, spidertron, locomotive and cargo wagon and out of them; N3: the vehicle's `guns`, `gun` and `vammo` while
 driving, and a printed line on whether `shoot` fires the vehicle's gun; N4: `repair` on a car and a cargo wagon);
+`--only altnow` Alt-mode chest icons right after a take or a fast replace (alt_now, on and off);
 `--only eprops` what Alt-mode and hover draw for inserters, splitters,
 undergrounds and pipes-to-ground as a join gets it (eprops' parts each under the datagram limit, all in, the arrows' vectors and reaches, a
 splitter's extra.spr; alt-broken); `--only pipeend` the pipes and belts beside what the bridge's character mines (no event raised) sent again with
@@ -77,9 +78,8 @@ server's mods: an echo there and back, `who` naming this client's character, the
 message over 4 KB, a bad channel dropped, a second client answered alone and its coming and going raised. Run it
 twice, the server restarted on the saved game in between (`/server-save`, then run-server.ps1 -Save), so the second
 run checks the mod's on_load path: the bridge's event ids made again on loading.
-`--only sprint` the Sprint add-on's Factorio mod (mod/zenith-sprint in the Zenith-Sprint clone, with the fixture mod above, both in
-the server's mods) played as the add-on would: on, held, off, the 90-tick time-out, a client dropping mid-sprint, another
-mod's change to the running speed surviving; then garbage `ext`, a stranger's port and an `ext` before the welcome.
+`--only linkextra` the link's robustness with the same fixture mod: garbage `ext`, a stranger's port, an `ext` before the
+welcome, a companion's failing handler and the ten-errors close.
 """
 
 from __future__ import annotations
@@ -113,6 +113,7 @@ from live.building_and_planners import (  # noqa: E402
     bp_reply,
     bp_string,
     check_alt,
+    check_alt_now,
     check_alt_machines,
     check_alt_stock,
     check_belt_switch,
@@ -219,7 +220,7 @@ from live.world_and_multi import (  # noqa: E402
     check_multi,
     check_remnants,
     check_save,
-    check_sprint,
+    check_link_extra,
     check_steps,
     handshake_msgs,
     link_get,
@@ -236,13 +237,13 @@ def parse_args():
     parser.add_argument("--factorio-port", type=int, default=FACTORIO_PORT, help="the server's --enable-lua-udp port")
     parser.add_argument("--client-port", type=int, default=CLIENT_PORT, help="the port this binds, as the client would")
     parser.add_argument("--rcon-port", type=int, default=rcon.PORT)
-    parser.add_argument("--godot", help="the Godot binary for pipevis's run of the client's own rule (default: $GODOT, godot on PATH)")
+    parser.add_argument("--godot", help="the Godot 4.8 binary for pipevis's run of the client's own rule (default: $GODOT, else our 4.8 build)")
     parser.add_argument("--rcon-password", help="default: server/data/rcon-password.txt")
     parser.add_argument("--second-client-port", type=int, default=0, help="the two-client check's second client (default: the client port + 1)")
     parser.add_argument("--server-log", help="the server's factorio-current.log, for the barrier check (default: server/data's, "
                                              "when it is this server's)")
     parser.add_argument("--only", choices=["platforms", "planets", "space", "ride", "collectors", "ui", "input", "cliffs", "save", "gear", "planners", "circuits", "build", "buildrules", "info",
-                                           "alerts", "multi", "remnants", "machines", "logic", "vehicles", "hud", "turrets", "weapons", "enemies", "console", "remote", "walk", "pickup", "states", "repair", "mapinfo", "triggers", "minevehicles", "alt", "asplayer", "modgfx", "beltswitch", "barrier", "research", "join", "underclear", "vehitems", "pipeend", "pipevis", "link", "sprint", "steps", "enemysight", "enemysightfix", "invdiff", "infodiff", "infodiff", "craftdiff", "plannerdiff", "logidiff", "traindiff", "trainui", "combdiff", "circdiff", "resdiff", "eprops"], help="run just these checks after the handshake")
+                                           "alerts", "multi", "remnants", "machines", "logic", "vehicles", "hud", "turrets", "weapons", "enemies", "console", "remote", "walk", "pickup", "states", "repair", "mapinfo", "triggers", "minevehicles", "alt", "altnow", "asplayer", "modgfx", "beltswitch", "barrier", "research", "join", "underclear", "vehitems", "pipeend", "pipevis", "link", "linkextra", "steps", "enemysight", "enemysightfix", "invdiff", "infodiff", "infodiff", "craftdiff", "plannerdiff", "logidiff", "traindiff", "trainui", "combdiff", "circdiff", "resdiff", "eprops"], help="run just these checks after the handshake")
     parser.add_argument("--binary", action="store_true", help="every hello asks for binary frames (bin): the checks read "
                         "them as the client does (protocol.py), and the end says how many datagrams came binary")
     args = parser.parse_args()
@@ -257,16 +258,38 @@ def parse_args():
     return args
 
 
+_TELEMETRY = [None]
+
+
 def _finish(c=None):
     if c is not None:
         report(not c.invalid, "every message passes tools/protocol.py", str(c.invalid[:3]))
     report_step_errors()
     print(f"\n{live_lib.results.count(True)} passed, {live_lib.results.count(False)} failed")
-    sys.exit(0 if all(live_lib.results) else 1)
+    ok = bool(all(live_lib.results))
+    tel = _TELEMETRY[0]
+    if tel is not None:
+        try:
+            tel.finish(ok=ok)
+        except Exception:
+            pass
+        _TELEMETRY[0] = None
+    sys.exit(0 if ok else 1)
 
 
 def main():
     args = parse_args()
+    try:
+        import test_telemetry  # noqa: E402
+        sec = args.only or "all"
+        bin_tag = ":binary" if args.binary else ""
+        suite = f"live_check.py --only {args.only}" if args.only else "live_check.py"
+        if args.binary:
+            suite += " --binary"
+        steps = [args.only] if args.only else ["handshake_and_world", "rcon_and_tail"]
+        _TELEMETRY[0] = test_telemetry.start_telemetry(suite, f"live_check:{sec}{bin_tag}", checks=steps)
+    except Exception:
+        _TELEMETRY[0] = None
     print("RCON:", rcon.run("/f3d-status").replace("\n", " | "))
     # The first /c in a save only warns that it disables achievements; get that out of the way.
     rcon.run("/c rcon.print('ok')")
@@ -294,7 +317,7 @@ def main():
         "space": check_space,
         "ride": check_ride,
         "collectors": check_collectors,
-        "sprint": check_sprint,
+        "linkextra": check_link_extra,
         "console": lambda cl, h: check_console(cl, h, cheat=True),
         "cliffs": check_cliffs,
         "save": check_save,
@@ -317,6 +340,7 @@ def main():
         "triggers": check_triggers,
         "minevehicles": check_mine_vehicles,
         "alt": check_alt,
+        "altnow": check_alt_now,
         "beltswitch": check_belt_switch,
         "asplayer": check_as_player,
         "barrier": check_barrier,
@@ -352,12 +376,37 @@ def main():
         if handshake(c):
             hello = (1.0, {"t": "hello", "v": 1, "sid": c.sid, "w": 1})
             c.pump(1.0, every=hello)
+            if _TELEMETRY[0] is not None:
+                try:
+                    _TELEMETRY[0].set_current(args.only)
+                except Exception:
+                    pass
             only_checks[args.only](c, hello)
+            if _TELEMETRY[0] is not None:
+                try:
+                    _TELEMETRY[0].mark_done(args.only)
+                except Exception:
+                    pass
             _finish(c)
         _finish()
 
+    if _TELEMETRY[0] is not None:
+        try:
+            _TELEMETRY[0].set_current("handshake_and_world")
+        except Exception:
+            pass
     hello = core_suite.run_handshake_and_world(c)
+    if _TELEMETRY[0] is not None:
+        try:
+            _TELEMETRY[0].mark_done("handshake_and_world", current="rcon_and_tail")
+        except Exception:
+            pass
     core_suite.run_rcon_and_tail(c, hello)
+    if _TELEMETRY[0] is not None:
+        try:
+            _TELEMETRY[0].mark_done("rcon_and_tail")
+        except Exception:
+            pass
     _finish()
 
 

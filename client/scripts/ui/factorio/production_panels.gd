@@ -30,6 +30,17 @@ const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const CraftingPanel := preload("res://scripts/ui/factorio/crafting_panel.gd")
 const Controls := preload("res://scripts/player/controls.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 
 ## A lab's research box after a research finished with none started since: Factorio's "<name> finished.
 ## Press T." (core.cfg's research-finished) with that technology's icon and a full bar, where ours said
@@ -267,26 +278,18 @@ class _PreviewView:
 
 	func _fit_camera() -> void:
 		var box := _merged_box()
-		var centre := box.get_center()
-		var dir_to_eye := Vector3(0.0, 25.0, 30.0).normalized()
-		var eye_offset := dir_to_eye * maxf(box.size.length() * 2.0 + 10.0, 39.0)
-		var look := Basis.looking_at(-dir_to_eye, Vector3.UP)
-		var span_x := 0.0
-		var span_y := 0.0
-		for i in 8:
-			var rel := box.get_endpoint(i) - centre
-			span_x = maxf(span_x, absf(look.x.dot(rel)) * 2.0)
-			span_y = maxf(span_y, absf(look.y.dot(rel)) * 2.0)
-		var aspect := 400.0 / float(PREVIEW_HEIGHT)
-		if vp.size.y > 0 and vp.size.x > 0:
-			aspect = float(vp.size.x) / float(vp.size.y)
-		var fit := maxf(span_y, span_x / aspect)
-		var min_fit := maxf(maxf(footprint.y, box.size.z) * 0.64 + maxf(box.size.y, 0.5) * 0.77, footprint.x / aspect)
-		cam.size = maxf(PREVIEW_HEIGHT / PREVIEW_TILE, maxf(fit, min_fit) * 1.15)
-		cam.near = 0.1
-		cam.far = eye_offset.length() + box.size.length() + 50.0
-		cam.transform = Transform3D(look, centre + eye_offset)
-		sun.directional_shadow_max_distance = eye_offset.length() + box.size.length() * 2.0 + 10.0
+		var res: Dictionary = FactorioUiNative_fit(box)
+		cam.size = float(res["cam_size"])
+		cam.near = float(res["cam_near"])
+		cam.far = float(res["cam_far"])
+		cam.transform = res["cam_transform"] as Transform3D
+		sun.directional_shadow_max_distance = float(res["shadow_dist"])
+
+	func FactorioUiNative_fit(box: AABB) -> Dictionary:
+		NativeLibrary.ensure()
+		return ClassDB.instantiate(&"FactorioUiNative").prod_fit_preview_camera(box, Vector2(vp.size), footprint, PREVIEW_HEIGHT, PREVIEW_TILE) if _nat_preview == null else _nat_preview.prod_fit_preview_camera(box, Vector2(vp.size), footprint, PREVIEW_HEIGHT, PREVIEW_TILE)
+
+	var _nat_preview: RefCounted = null
 
 	func build_pieces() -> void:
 		apart_version = GroundHeight.version()
@@ -507,33 +510,16 @@ static func recipe_row(recipe: String, fixed: bool, on_gear: Callable) -> Contro
 
 ## Total of `name` in the machine's `role` (items) or its fluid boxes (fluids).
 static func _have(screen, role: String, type: String, name: String) -> float:
-	if type == "fluid":
-		var total := 0.0
-		var fb = screen._last.get("fb")
-		if fb is Array:
-			for b in fb:
-				if b is Array and b.size() >= 2 and str(b[0]) == name:
-					total += float(b[1])
-		return total
-	var n := 0
-	for st in screen._slot_list(role):
-		if st is Dictionary and str(st.get("item", "")) == name:
-			n += int(st["count"])
-	return n
+	var slots: Array = [] if type == "fluid" else screen._slot_list(role)
+	var fb: Variant = screen._last.get("fb")
+	var fluid_boxes: Array = fb as Array if fb is Array else []
+	return float(_nat().prod_have_amount(slots, fluid_boxes, type, name))
 
 
 ## The slot (1-based) of `role` that holds `name`, else the first empty one, else 0.
 static func _slot_of(screen, role: String, name: String) -> int:
-	if not screen.knows_slots(role):
-		return 0
-	var list: Array = screen._slot_list(role)
-	for i in list.size():
-		if str(list[i].get("item", "")) == name:
-			return i + 1
-	for i in list.size():
-		if (list[i] as Dictionary).is_empty():
-			return i + 1
-	return 0
+	var slots: Array = screen._slot_list(role) if screen.knows_slots(role) else []
+	return int(_nat().prod_slot_of(screen.knows_slots(role), slots, name))
 
 
 ## One ingredient or product of the recipe as a slot: what the machine holds of it (a ghost when
@@ -574,7 +560,7 @@ static func _hover_lights(screen, s: Slot, key: String, items: Array) -> void:
 
 
 static func _num(v: float) -> String:
-	return str(roundi(v)) if is_equal_approx(v, roundf(v)) else ("%.2f" % v).rstrip("0").rstrip(".")
+	return _nat().prod_format_num(v)
 
 
 ## The middle of a production row: the progress bar with %, and the purple productivity bar under
@@ -941,12 +927,7 @@ static func rocket_capacity(rw: Array) -> Control:
 
 ## Factorio's weights: "0 g", "250 kg", "1 ton".
 static func _weight_text(grams: float) -> String:
-	if grams >= 1000000.0:
-		var t := grams / 1000000.0
-		return "%s ton" % _num(snappedf(t, 0.01))
-	if grams >= 1000.0:
-		return "%s kg" % _num(snappedf(grams / 1000.0, 0.1))
-	return "%d g" % roundi(grams)
+	return _nat().prod_weight_text(grams)
 
 
 ## A heading with the logistic network dot at the right (green: in a network, red: not).
@@ -1222,19 +1203,9 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 0)
 	# [recipe, group, group order, subgroup key, order], sorted like Factorio's grid.
-	var rows: Array = []
-	for i in recipes.size():
-		var g: Array = groups[i] if i < groups.size() and groups[i] is Array and (groups[i] as Array).size() >= 4 else ["", "", "", ""]
-		rows.append([str(recipes[i]), str(g[0]), str(g[1]), str(g[2]), str(g[3])])
-	rows.sort_custom(func(a, b) -> bool:
-		for k in [2, 1, 3, 4, 0]:
-			if a[k] != b[k]:
-				return a[k] < b[k]
-		return false)
-	var group_names: Array = []
-	for r in rows:
-		if not group_names.has(r[1]):
-			group_names.append(r[1])
+	var sorted_res: Dictionary = _nat().prod_sort_recipes(recipes, groups)
+	var rows: Array = sorted_res["rows"] as Array
+	var group_names: Array = sorted_res["group_names"] as Array
 	if not group_names.has(group):
 		group = ""
 		for r in rows:
@@ -1297,21 +1268,14 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 		for child in grid.get_children():
 			grid.remove_child(child)
 			child.queue_free()
-		query = query.strip_edges().to_lower()
+		var items: Array = _nat().prod_filter_recipes(rows, query, group, group_names.size(), Kit.COLUMNS, Kit.recipe_name)
 		var cells := 0
-		var sub := ""
-		for r in rows:
-			if query != "":
-				if not (Kit.recipe_name(str(r[0])).to_lower().contains(query) or str(r[0]).contains(query)):
-					continue
-			elif group_names.size() > 1 and r[1] != group:
+		for entry in items:
+			var name: String = str(entry)
+			if name == "":
+				grid.add_child(Kit.empty_cell())
+				cells += 1
 				continue
-			if cells > 0 and r[3] != sub and cells % Kit.COLUMNS != 0 and query == "":
-				while cells % Kit.COLUMNS != 0:
-					grid.add_child(Kit.empty_cell())
-					cells += 1
-			sub = r[3]
-			var name: String = r[0]
 			var s := Slot.new()
 			s.theme_type_variation = "FSlotButton"
 			s.toggle_mode = true
@@ -1346,6 +1310,7 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 	# clears it, then hides it.
 	var search := MenuKit.textbox(str(screen.get_meta("chooser_search", "")), "Search recipes (Esc: clear)")
 	search.name = "ChooserSearch"
+	search.focus_mode = Control.FOCUS_CLICK
 	search.visible = search.text != ""
 	var on_text := func(t: String) -> void:
 		screen.set_meta("chooser_search", t)

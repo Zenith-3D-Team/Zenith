@@ -14,9 +14,11 @@
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 using namespace godot;
@@ -640,6 +642,10 @@ void Mesher::trees(const std::vector<uint8_t> &cats) {
 void LodMesherNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("build", "p"), &LodMesherNative::build);
 	ClassDB::bind_method(D_METHOD("merge", "groups"), &LodMesherNative::merge);
+	ClassDB::bind_method(D_METHOD("sample_grid", "n", "sec_chunks", "cell_tiles", "level", "ent_cat", "src", "side"),
+			&LodMesherNative::sample_grid);
+	ClassDB::bind_method(D_METHOD("downsample", "tiles", "protos", "flags", "src_res", "target_res", "ent_prio", "ent_cat"),
+			&LodMesherNative::downsample);
 }
 
 Dictionary LodMesherNative::build(const Dictionary &p) const {
@@ -926,5 +932,502 @@ Dictionary LodMesherNative::merge(const Array &groups) const {
 	out["nv"] = a_nv; out["nc"] = a_nc; out["ni"] = a_ni;
 	out["lv"] = a_lv; out["lc"] = a_lc; out["li"] = a_li;
 	out["cv"] = a_cv; out["cc"] = a_cc; out["cu"] = a_cu; out["ci"] = a_ci;
+	return out;
+}
+
+namespace {
+
+int cat_priority(const uint8_t *ec, int64_t ec_size, int32_t pid) {
+	if (pid <= 0 || pid >= ec_size) {
+		return 0;
+	}
+	switch ((int)ec[pid]) {
+		case CAT_BUILDING:
+		case CAT_CLIFF:
+			return 4;
+		case CAT_TREE:
+			return 3;
+		case CAT_LOW:
+			return 2;
+		case CAT_ORE:
+			return 1;
+		default:
+			return 0;
+	}
+}
+
+int cat_hint_for(int cat) {
+	if (cat == CAT_BUILDING) {
+		return 1;
+	}
+	if (cat == CAT_TREE) {
+		return 2;
+	}
+	if (cat == CAT_LOW || cat == CAT_ORE || cat == CAT_POLE) {
+		return 3;
+	}
+	return 0;
+}
+
+bool tile_beats(int32_t a, int32_t b) {
+	if (b <= 0 && a > 0) {
+		return true;
+	}
+	if (a <= 0 && b > 0) {
+		return false;
+	}
+	return a < b;
+}
+
+bool valid_lod_res(int r) {
+	return r == 2 || r == 4 || r == 8 || r == 16 || r == 32;
+}
+
+struct TileCount {
+	int32_t tid;
+	int32_t cnt;
+};
+
+struct MajorityTile {
+	int32_t first_tile = -1;
+	int32_t first_count = 0;
+	bool uniform = true;
+	int32_t best_tile = -1;
+	int32_t best_cnt = 0;
+	std::vector<TileCount> counts;
+	std::unordered_map<int32_t, int32_t> big;
+	bool use_big = false;
+
+	void reset() {
+		first_tile = -1;
+		first_count = 0;
+		uniform = true;
+		best_tile = -1;
+		best_cnt = 0;
+		use_big = false;
+		counts.clear();
+		if (!big.empty()) {
+			big.clear();
+		}
+	}
+
+	void add(int32_t tid) {
+		if (tid < 0) {
+			return;
+		}
+		if (uniform) {
+			if (first_tile < 0) {
+				first_tile = tid;
+				first_count = 1;
+				best_tile = tid;
+				best_cnt = 1;
+				return;
+			}
+			if (tid == first_tile) {
+				first_count += 1;
+				best_cnt = first_count;
+				return;
+			}
+			uniform = false;
+			counts.push_back({ first_tile, first_count });
+		}
+		int32_t cnt = 0;
+		if (!use_big) {
+			for (TileCount &tc : counts) {
+				if (tc.tid == tid) {
+					tc.cnt += 1;
+					cnt = tc.cnt;
+					break;
+				}
+			}
+			if (cnt == 0) {
+				if (counts.size() < 24) {
+					counts.push_back({ tid, 1 });
+					cnt = 1;
+				} else {
+					use_big = true;
+					for (const TileCount &tc : counts) {
+						big[tc.tid] = tc.cnt;
+					}
+					counts.clear();
+					cnt = ++big[tid];
+				}
+			}
+		} else {
+			cnt = ++big[tid];
+		}
+		if (best_tile < 0) {
+			best_tile = tid;
+			best_cnt = cnt;
+			return;
+		}
+		if (cnt > best_cnt) {
+			best_tile = tid;
+			best_cnt = cnt;
+		} else if (cnt == best_cnt) {
+			if (best_tile <= 0 && tid > 0) {
+				best_tile = tid;
+				best_cnt = cnt;
+			} else if ((tid > 0 || best_tile <= 0) && tid < best_tile) {
+				best_tile = tid;
+				best_cnt = cnt;
+			}
+		}
+	}
+};
+
+struct DownsampleProto {
+	int32_t pid;
+	int prio;
+	int sum_d;
+	int cnt;
+	int hint;
+};
+
+} // namespace
+
+Array LodMesherNative::sample_grid(int n, int sec_chunks, double cell_tiles, int level,
+		const PackedByteArray &ent_cat, const Array &src, int side) const {
+	Array result;
+	if (n <= 0) {
+		result.append(PackedInt32Array());
+		result.append(PackedInt32Array());
+		result.append(PackedByteArray());
+		result.append((int64_t)0);
+		return result;
+	}
+	const int64_t total = (int64_t)n * n;
+	PackedInt32Array out_tiles;
+	out_tiles.resize(total);
+	out_tiles.fill(-1);
+	PackedInt32Array out_protos;
+	out_protos.resize(total);
+	std::memset(out_protos.ptrw(), 0, (size_t)total * sizeof(int32_t));
+	PackedByteArray out_flags;
+	out_flags.resize(total);
+	std::memset(out_flags.ptrw(), 0, (size_t)total);
+
+	int32_t *ot = out_tiles.ptrw();
+	int32_t *op = out_protos.ptrw();
+	uint8_t *of = out_flags.ptrw();
+	const uint8_t *ec = ent_cat.ptr();
+	const int64_t ec_size = ent_cat.size();
+	const int64_t src_size = src.size();
+	int64_t chunk_mask = 0;
+
+	constexpr int CHUNK = 32;
+	MajorityTile maj;
+
+	if (cell_tiles <= (double)CHUNK) {
+		const int cells_per_chunk = std::max(1, (int)std::llround((double)CHUNK / cell_tiles));
+		for (int cy_off = 0; cy_off < sec_chunks; cy_off++) {
+			for (int cx_off = 0; cx_off < sec_chunks; cx_off++) {
+				if (cx_off >= side || cy_off >= side) {
+					continue;
+				}
+				const int64_t slot = (int64_t)cy_off * side + cx_off;
+				if (slot < 0 || slot >= src_size || src[slot].get_type() != Variant::ARRAY) {
+					continue;
+				}
+				const Array row = src[slot];
+				if (row.size() < 3) {
+					continue;
+				}
+				const PackedInt32Array ctiles = row[0];
+				const PackedInt32Array cprotos = row[1];
+				const PackedByteArray cflags = row[2];
+				const int64_t ctiles_sz = ctiles.size();
+				const int src_side = (int)std::llround(std::sqrt((double)ctiles_sz));
+				if (src_side <= 0) {
+					continue;
+				}
+				const int32_t *ctp = ctiles.ptr();
+				const int32_t *cpp = cprotos.ptr();
+				const uint8_t *cfp = cflags.ptr();
+				const int64_t cprotos_sz = cprotos.size();
+				const int64_t cflags_sz = cflags.size();
+				if (level == 0) {
+					chunk_mask |= (int64_t)1 << (cy_off * 4 + cx_off);
+				}
+				if (src_side <= cells_per_chunk) {
+					for (int ly = 0; ly < cells_per_chunk; ly++) {
+						const int sy_src = std::min(src_side - 1, (ly * src_side) / cells_per_chunk);
+						const int64_t dst_row = ((int64_t)cy_off * cells_per_chunk + ly) * n + (int64_t)cx_off * cells_per_chunk;
+						const int64_t src_row = (int64_t)sy_src * src_side;
+						for (int lx = 0; lx < cells_per_chunk; lx++) {
+							const int64_t si = src_row + std::min(src_side - 1, (lx * src_side) / cells_per_chunk);
+							const int64_t di = dst_row + lx;
+							if (di < 0 || di >= total || si < 0 || si >= ctiles_sz) {
+								continue;
+							}
+							ot[di] = ctp[si];
+							if (si < cprotos_sz) {
+								op[di] = cpp[si];
+							}
+							if (si < cflags_sz) {
+								of[di] = cfp[si];
+							}
+						}
+					}
+				} else {
+					const int block = std::max(1, src_side / cells_per_chunk);
+					for (int ly = 0; ly < cells_per_chunk; ly++) {
+						const int64_t dst_row = ((int64_t)cy_off * cells_per_chunk + ly) * n + (int64_t)cx_off * cells_per_chunk;
+						const int y_start = ly * block;
+						const int y_end = std::min(src_side, y_start + block);
+						for (int lx = 0; lx < cells_per_chunk; lx++) {
+							const int64_t di = dst_row + lx;
+							if (di < 0 || di >= total) {
+								continue;
+							}
+							maj.reset();
+							int32_t best_pid = 0;
+							int best_prio = -1;
+							uint8_t best_flag = 0;
+							const int x_start = lx * block;
+							const int x_end = std::min(src_side, x_start + block);
+							for (int by = y_start; by < y_end; by++) {
+								const int64_t row_off = (int64_t)by * src_side;
+								for (int bx = x_start; bx < x_end; bx++) {
+									const int64_t si = row_off + bx;
+									if (si >= ctiles_sz) {
+										continue;
+									}
+									maj.add(ctp[si]);
+									if (si < cprotos_sz) {
+										const int32_t pid = cpp[si];
+										if (pid > 0) {
+											const int prio = cat_priority(ec, ec_size, pid);
+											if (prio > best_prio) {
+												best_prio = prio;
+												best_pid = pid;
+												best_flag = (si < cflags_sz) ? cfp[si] : (uint8_t)15;
+											}
+										}
+									}
+								}
+							}
+							ot[di] = maj.best_tile;
+							op[di] = best_pid;
+							of[di] = best_flag;
+						}
+					}
+				}
+			}
+		}
+	} else {
+		const int chunks_per_cell = std::max(1, (int)std::llround(cell_tiles / (double)CHUNK));
+		for (int gy = 0; gy < n; gy++) {
+			for (int gx = 0; gx < n; gx++) {
+				const int64_t di = (int64_t)gy * n + gx;
+				maj.reset();
+				int32_t best_pid = 0;
+				int best_prio = -1;
+				uint8_t best_flag = 0;
+				for (int dy = 0; dy < chunks_per_cell; dy++) {
+					const int oy = gy * chunks_per_cell + dy;
+					if (oy >= side) {
+						continue;
+					}
+					for (int dx = 0; dx < chunks_per_cell; dx++) {
+						const int ox = gx * chunks_per_cell + dx;
+						if (ox >= side) {
+							continue;
+						}
+						const int64_t slot = (int64_t)oy * side + ox;
+						if (slot < 0 || slot >= src_size || src[slot].get_type() != Variant::ARRAY) {
+							continue;
+						}
+						const Array row = src[slot];
+						if (row.size() < 3) {
+							continue;
+						}
+						const PackedInt32Array ctiles = row[0];
+						const PackedInt32Array cprotos = row[1];
+						const PackedByteArray cflags = row[2];
+						const int64_t csize = ctiles.size();
+						const int64_t step = std::max<int64_t>(1, csize / 16);
+						const int32_t *ctp = ctiles.ptr();
+						const int32_t *cpp = cprotos.ptr();
+						const uint8_t *cfp = cflags.ptr();
+						const int64_t cprotos_sz = cprotos.size();
+						const int64_t cflags_sz = cflags.size();
+						for (int64_t si = 0; si < csize; si += step) {
+							maj.add(ctp[si]);
+							if (si < cprotos_sz) {
+								const int32_t pid = cpp[si];
+								if (pid > 0) {
+									const int prio = cat_priority(ec, ec_size, pid);
+									if (prio > best_prio) {
+										best_prio = prio;
+										best_pid = pid;
+										best_flag = (si < cflags_sz) ? cfp[si] : (uint8_t)15;
+									}
+								}
+							}
+						}
+					}
+				}
+				ot[di] = maj.best_tile;
+				op[di] = best_pid;
+				of[di] = best_flag;
+			}
+		}
+	}
+
+	result.append(out_tiles);
+	result.append(out_protos);
+	result.append(out_flags);
+	result.append(chunk_mask);
+	return result;
+}
+
+Array LodMesherNative::downsample(const PackedInt32Array &tiles, const PackedInt32Array &protos,
+		const PackedByteArray &flags, int src_res, int target_res,
+		const PackedByteArray &ent_prio, const PackedByteArray &ent_cat) const {
+	Array out;
+	if (!valid_lod_res(src_res) || !valid_lod_res(target_res) || target_res <= src_res) {
+		return out;
+	}
+	constexpr int CHUNK = 32;
+	const int src_n = CHUNK / src_res;
+	const int64_t expected = (int64_t)src_n * src_n;
+	if (tiles.size() != expected || protos.size() != expected || flags.size() != expected) {
+		return out;
+	}
+	const int k = target_res / src_res;
+	const int dst_n = CHUNK / target_res;
+	const int64_t total = (int64_t)dst_n * dst_n;
+	const double sub_count = (double)(k * k);
+
+	PackedInt32Array out_tiles;
+	out_tiles.resize(total);
+	PackedInt32Array out_protos;
+	out_protos.resize(total);
+	std::memset(out_protos.ptrw(), 0, (size_t)total * sizeof(int32_t));
+	PackedByteArray out_flags;
+	out_flags.resize(total);
+	std::memset(out_flags.ptrw(), 0, (size_t)total);
+
+	const int32_t *tp = tiles.ptr();
+	const int32_t *pp = protos.ptr();
+	const uint8_t *fp = flags.ptr();
+	const uint8_t *ep_p = ent_prio.ptr();
+	const int64_t ep_sz = ent_prio.size();
+	const uint8_t *ec_p = ent_cat.ptr();
+	const int64_t ec_sz = ent_cat.size();
+
+	int32_t *ot = out_tiles.ptrw();
+	int32_t *op = out_protos.ptrw();
+	uint8_t *of = out_flags.ptrw();
+
+	static constexpr int HINT_PRIO[4] = { 2, 4, 3, 1 };
+	std::vector<TileCount> tcounts;
+	std::vector<DownsampleProto> pscores;
+	tcounts.reserve((size_t)(k * k));
+	pscores.reserve((size_t)(k * k));
+
+	for (int gy = 0; gy < dst_n; gy++) {
+		const int sy0 = gy * k;
+		for (int gx = 0; gx < dst_n; gx++) {
+			const int sx0 = gx * k;
+			tcounts.clear();
+			pscores.clear();
+			int32_t best_tid = 0;
+			int32_t best_tcnt = -1;
+			int32_t best_pid = 0;
+			int best_prio = -1;
+			int best_sum_d = -1;
+			int best_pcnt = -1;
+			int best_hint = 0;
+			int max_glow = 0;
+			int sum_density = 0;
+
+			for (int dy = 0; dy < k; dy++) {
+				const int64_t row = (int64_t)(sy0 + dy) * src_n + sx0;
+				for (int dx = 0; dx < k; dx++) {
+					const int64_t sidx = row + dx;
+					const int32_t tid = tp[sidx];
+					int32_t tcnt = 0;
+					for (TileCount &tc : tcounts) {
+						if (tc.tid == tid) {
+							tc.cnt += 1;
+							tcnt = tc.cnt;
+							break;
+						}
+					}
+					if (tcnt == 0) {
+						tcounts.push_back({ tid, 1 });
+						tcnt = 1;
+					}
+					if (tcnt > best_tcnt || (tcnt == best_tcnt && tile_beats(tid, best_tid))) {
+						best_tcnt = tcnt;
+						best_tid = tid;
+					}
+
+					const int32_t pid = pp[sidx];
+					if (pid <= 0) {
+						continue;
+					}
+					const int f = (int)fp[sidx];
+					const int dens = std::max(f & 0x0F, 1);
+					const int glow = (f >> 4) & 0x03;
+					int hint = (f >> 6) & 0x03;
+					sum_density += dens;
+					if (glow > max_glow) {
+						max_glow = glow;
+					}
+					int prio = HINT_PRIO[hint];
+					if (pid < ep_sz) {
+						prio = (int)ep_p[pid];
+						hint = cat_hint_for(pid < ec_sz ? (int)ec_p[pid] : 0);
+					}
+					DownsampleProto *entry = nullptr;
+					for (DownsampleProto &ps : pscores) {
+						if (ps.pid == pid) {
+							entry = &ps;
+							break;
+						}
+					}
+					if (entry == nullptr) {
+						pscores.push_back({ pid, prio, dens, 1, hint });
+						entry = &pscores.back();
+					} else {
+						entry->sum_d += dens;
+						entry->cnt += 1;
+					}
+					const int p_sum = entry->sum_d;
+					const int p_cnt = entry->cnt;
+					bool wins = prio > best_prio;
+					if (!wins && prio == best_prio) {
+						if (p_sum > best_sum_d) {
+							wins = true;
+						} else if (p_sum == best_sum_d && (p_cnt > best_pcnt || (p_cnt == best_pcnt && (best_pid == 0 || pid < best_pid)))) {
+							wins = true;
+						}
+					}
+					if (wins) {
+						best_pid = pid;
+						best_prio = prio;
+						best_sum_d = p_sum;
+						best_pcnt = p_cnt;
+						best_hint = entry->hint;
+					}
+				}
+			}
+
+			const int64_t didx = (int64_t)gy * dst_n + gx;
+			ot[didx] = best_tid;
+			if (best_pid > 0) {
+				op[didx] = best_pid;
+				const int avg_dens = clampi_((int)std::llround((double)sum_density / sub_count), 1, 15);
+				of[didx] = (uint8_t)((avg_dens & 0x0F) | ((max_glow & 0x03) << 4) | ((best_hint & 0x03) << 6));
+			}
+		}
+	}
+
+	out.append(out_tiles);
+	out.append(out_protos);
+	out.append(out_flags);
 	return out;
 }

@@ -12,6 +12,7 @@ const IconShader := preload("res://shaders/billboard_icon_cut.gdshader")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const InterfaceState := preload("res://scripts/ui/interface_state.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const ENTITY_ICON := 0.42
 const ITEM_ICON := 0.2
@@ -50,6 +51,7 @@ var _item_timer := 0.0
 var _last_drawn_tick := -999999.0
 var _last_bq_size := -1
 var _wired_world: WorldMirror = null
+static var _nat: Object = null
 var entity_uploads := 0  # (tests) static entity MultiMesh uploads
 var item_uploads := 0  # (tests) belt-item MultiMesh upload passes
 
@@ -132,6 +134,13 @@ func _layer(quality: String, into := _layers) -> MultiMeshInstance3D:
 	return mmi
 
 
+static func _nat_inst() -> Object:
+	if _nat == null:
+		if NativeLibrary.ensure() and ClassDB.class_exists(&"AltIconsNative"):
+			_nat = ClassDB.instantiate(&"AltIconsNative")
+	return _nat
+
+
 func _gather_entities(budget_usec := -1) -> void:
 	if not sliced:
 		budget_usec = -1
@@ -163,9 +172,10 @@ func _gather_entities(budget_usec := -1) -> void:
 			if rec.dir == 4 or rec.dir == 12:
 				half = Vector2(half.y, half.x)
 			var at := Vector3(rec.pos.x - half.x + ENTITY_ICON * 0.6, 0.35, rec.pos.y + half.y - ENTITY_ICON * 0.6)
-			var list: Array = marks.get(str(q), [])
+			var qs := str(q)
+			var list: PackedVector3Array = marks.get(qs, PackedVector3Array())
 			list.append(at)
-			marks[str(q)] = list
+			marks[qs] = list
 		if not marks.is_empty():
 			_chunk_marks[c] = marks
 	if done.size() >= _dirty_chunks.size():
@@ -176,14 +186,14 @@ func _gather_entities(budget_usec := -1) -> void:
 	_entity_marks.clear()
 	for c in _chunk_marks:
 		for q in _chunk_marks[c]:
-			var list: Array = _entity_marks.get(q, [])
+			var list: PackedVector3Array = _entity_marks.get(q, PackedVector3Array())
 			list.append_array(_chunk_marks[c][q])
 			_entity_marks[q] = list
 	_entities_dirty = true
 
 
-static func _upload_points_buf(mmi: MultiMeshInstance3D, points: Array, scale_s: float, bufs: Dictionary, key: String) -> void:
-	var count := points.size()
+static func _upload_points_buf(mmi: MultiMeshInstance3D, points: Variant, scale_s: float, bufs: Dictionary, key: String) -> void:
+	var count: int = points.size()
 	var mm := mmi.multimesh
 	if count == 0:
 		mm.visible_instance_count = 0
@@ -191,22 +201,30 @@ static func _upload_points_buf(mmi: MultiMeshInstance3D, points: Array, scale_s:
 	if mm.instance_count < count:
 		mm.instance_count = maxi(count, mm.instance_count * 2)
 	var cap := mm.instance_count
-	var buf: PackedFloat32Array = bufs.get(key, PackedFloat32Array())
+	var nat := _nat_inst()
+	if nat != null:
+		var buf: PackedFloat32Array = nat.call("pack_points_mm", points, scale_s, cap) if points is PackedVector3Array \
+			else nat.call("pack_points_arr_mm", points, scale_s, cap)
+		mm.buffer = buf
+		bufs[key] = buf
+		mm.visible_instance_count = count
+		return
+	var gbuf: PackedFloat32Array = bufs.get(key, PackedFloat32Array())
 	bufs.erase(key)
 	var need := cap * 12
-	if buf.size() != need:
-		buf.resize(need)
+	if gbuf.size() != need:
+		gbuf.resize(need)
 	for i in count:
 		var p: Vector3 = points[i]
 		var o := i * 12
-		buf[o] = scale_s
-		buf[o + 3] = p.x
-		buf[o + 5] = scale_s
-		buf[o + 7] = p.y
-		buf[o + 10] = scale_s
-		buf[o + 11] = p.z
-	mm.buffer = buf
-	bufs[key] = buf
+		gbuf[o] = scale_s
+		gbuf[o + 3] = p.x
+		gbuf[o + 5] = scale_s
+		gbuf[o + 7] = p.y
+		gbuf[o + 10] = scale_s
+		gbuf[o + 11] = p.z
+	mm.buffer = gbuf
+	bufs[key] = gbuf
 	mm.visible_instance_count = count
 
 
@@ -299,7 +317,7 @@ func _process(delta: float) -> void:
 			if not _entity_marks.has(q):
 				(_layers[q] as MultiMeshInstance3D).multimesh.visible_instance_count = 0
 		for q in _entity_marks:
-			var list: Array = _entity_marks[q]
+			var list: Variant = _entity_marks[q]
 			var qs := str(q)
 			if opt_enabled:
 				_upload_points_buf(_layer(qs, _layers), list, ENTITY_ICON, _entity_bufs, qs)
@@ -354,25 +372,26 @@ func _process(delta: float) -> void:
 	_last_bq_size = bq_size
 	_items_fresh = true
 	for q in _item_marks:
-		(_item_marks[q] as Array).clear()
+		var old_pts: PackedVector3Array = _item_marks[q]
+		old_pts.resize(0)
+		_item_marks[q] = old_pts
 	var any_items := false
 	for uid in bq:
 		var p = belt_items.position_of(int(uid))
 		if p == null:
 			continue
 		var qs := str(bq[uid])
-		var list: Array = _item_marks.get(qs, [])
-		if list.is_empty() and not _item_marks.has(qs):
-			_item_marks[qs] = list
+		var list: PackedVector3Array = _item_marks.get(qs, PackedVector3Array())
 		list.append((p as Vector3) + Vector3(-0.12, 0.18, 0.12))
+		_item_marks[qs] = list
 		any_items = true
 	_had_item_marks = any_items
 	for q in _item_layers:
-		var arr: Array = _item_marks.get(q, [])
+		var arr: PackedVector3Array = _item_marks.get(q, PackedVector3Array())
 		if arr.is_empty():
 			(_item_layers[q] as MultiMeshInstance3D).multimesh.visible_instance_count = 0
 	for q in _item_marks:
-		var arr: Array = _item_marks[q]
+		var arr: PackedVector3Array = _item_marks[q]
 		if arr.is_empty():
 			continue
 		var qs := str(q)

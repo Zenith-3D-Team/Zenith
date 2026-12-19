@@ -30,6 +30,7 @@ const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const CraftingPanel := preload("res://scripts/ui/factorio/crafting_panel.gd")
 const Switches := preload("res://scripts/switches.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 signal close_requested
 
@@ -417,12 +418,7 @@ func _sorted_techs() -> Array:
 	var rev := "%d:%d" % [model.techs_rev, model.techs.size()]
 	if not list_old and rev == _sorted_key:
 		return _sorted_cache
-	var names: Array = model.techs.keys()
-	var before := func(a, b) -> bool:
-		var oa := str(model.techs[a]["order"])
-		var ob := str(model.techs[b]["order"])
-		return oa < ob if oa != ob else str(a) < str(b)
-	names.sort_custom(before)
+	var names: Array = Array(UiCore.get_instance().research_sorted_techs(model.techs))
 	if not list_old:
 		_sorted_cache = names
 		_sorted_key = rev
@@ -460,31 +456,7 @@ func _queued() -> Array:
 ## its own (prerequisites by order, then name): what the bridge queues before it (L12, research.lua).
 ## Prerequisites the window doesn't have (hidden ones) are left to the bridge.
 func missing_prerequisites(tech: String) -> Array:
-	var have := {}
-	for q in _queued():
-		have[q] = true
-	var out: Array = []
-	_add_missing(tech, have, out)
-	return out
-
-
-func _add_missing(tech: String, have: Dictionary, out: Array) -> void:
-	var info: Dictionary = model.techs.get(tech, {})
-	var pres: Array = []
-	for p in info.get("prerequisites", []):
-		if model.techs.has(str(p)):
-			pres.append(str(p))
-	var before := func(a, b) -> bool:
-		var oa := str(model.techs[a]["order"])
-		var ob := str(model.techs[b]["order"])
-		return oa < ob if oa != ob else str(a) < str(b)
-	pres.sort_custom(before)
-	for p: String in pres:
-		if have.has(p) or int(model.techs[p]["state"]) == 2:
-			continue
-		have[p] = true
-		_add_missing(p, have, out)
-		out.append(p)
+	return Array(UiCore.get_instance().research_missing_prerequisites(model.techs, tech, PackedStringArray(_queued())))
 
 
 ## Why Start research / Add to queue can't take `tech` ("" when it can), as Factorio's technology screen
@@ -507,38 +479,10 @@ func queue_refusal(tech: String) -> String:
 ## red). A trigger technology itself is never queued, so it stays red; with --research-chain=off nothing
 ## not yet available can be queued, so nothing is orange.
 func slot_state(tech: String) -> int:
-	var info: Dictionary = model.techs.get(tech, {})
-	var state := int(info.get("state", 1))
-	if state != 0 or not research_chain or str(info.get("trigger", "")) != "":
-		return state
-	if orange_factorio:
-		var queued := _queued()
-		for p in info.get("prerequisites", []):
-			if model.techs.has(str(p)) and int(model.techs[str(p)]["state"]) != 2 and not queued.has(str(p)):
-				return 0
-		return TechSlot.CONDITIONAL
-	return 0 if _chain_blocked(tech) else TechSlot.CONDITIONAL
-
-
-## Whether a prerequisite of `tech` still to be researched, or one of theirs, is a trigger technology: what
-## queue_refusal finds among missing_prerequisites. Queued ones are walked through too (Factorio's queue
-## holds only technologies whose own prerequisites are researched or queued, never a trigger one, so it
-## comes out the same) and the answer depends on the technologies alone, as the list's key does.
-## Prerequisites the window doesn't have are left to the bridge, as there.
-func _chain_blocked(tech: String) -> bool:
-	if _blocked.has(tech):
-		return _blocked[tech]
-	_blocked[tech] = false  # a loop, which Factorio refuses to load, ends here
-	var out := false
-	for p in model.techs.get(tech, {}).get("prerequisites", []):
-		var pre: Dictionary = model.techs.get(str(p), {})
-		if pre.is_empty() or int(pre["state"]) == 2:
-			continue
-		if str(pre.get("trigger", "")) != "" or _chain_blocked(str(p)):
-			out = true
-			break
-	_blocked[tech] = out
-	return out
+	if research_chain and not orange_factorio and _blocked.is_empty() and not model.techs.is_empty():
+		_blocked = UiCore.get_instance().research_chain_blocked_map(model.techs)
+	return UiCore.get_instance().research_slot_state(model.techs, tech, research_chain, orange_factorio,
+		PackedStringArray(_queued()) if orange_factorio else PackedStringArray(), _blocked)
 
 
 func _refresh_tree() -> void:
@@ -589,13 +533,7 @@ func _list_key() -> String:
 
 ## Factorio's list: available first, then not available yet, then researched, each by order.
 func _list_order() -> Array:
-	var out: Array = []
-	var sorted := _sorted_techs()
-	for state in [1, 0, 2]:
-		for t in sorted:
-			if int(model.techs[t]["state"]) == state and _shown(t):
-				out.append(t)
-	return out
+	return Array(UiCore.get_instance().research_list_order(model.techs, PackedStringArray(_sorted_techs()), essential_only, selected))
 
 
 func _build_list() -> void:
@@ -714,188 +652,40 @@ func _build_tree() -> void:
 		_tree.lines = []
 		_tree.queue_redraw()
 		return
-	# How far above the selected one each prerequisite sits (the longest chain).
-	var up := {selected: 0}
-	var todo: Array = [selected]
-	while not todo.is_empty():
-		var t: String = todo.pop_front()
-		for p in model.techs[t]["prerequisites"]:
-			var pn := str(p)
-			if not model.techs.has(pn) or not _shown(pn):
-				continue
-			var d := int(up[t]) + 1
-			if int(up.get(pn, -1)) < d:
-				up[pn] = d
-				todo.append(pn)
-	var rows := {}
-	for t in up:
-		var r := -int(up[t])
-		if not rows.has(r):
-			rows[r] = []
-		rows[r].append(t)
-	var below: Array = []
-	for t in required_by(selected):
-		if _shown(t) and not up.has(t):
-			below.append(t)
-	if not below.is_empty():
-		rows[1] = below
 	var cell := Kit.pxv(CARD.x, CARD.y)
 	var big := Kit.pxv(BIG_CARD.x, BIG_CARD.y)
 	var gap := Kit.pxv(GAP.x, GAP.y)
-	var keys: Array = rows.keys()
-	keys.sort()
-	# Order each row above by the mean place of what it leads to, from the selected one upwards.
-	var x_of := {selected: 0.0}
-	for r in range(-1, int(keys[0]) - 1, -1):
-		if not rows.has(r):
-			continue
-		var list: Array = rows[r]
-		var mean := {}
-		for t in list:
-			var xs: Array = []
-			for other in x_of:
-				if (model.techs[other]["prerequisites"] as Array).has(t):
-					xs.append(float(x_of[other]))
-			mean[t] = 0.0 if xs.is_empty() else xs.reduce(func(a, b): return a + b, 0.0) / xs.size()
-		list.sort_custom(func(a, b) -> bool: return float(mean[a]) < float(mean[b]) if float(mean[a]) != float(mean[b]) else str(model.techs[a]["order"]) < str(model.techs[b]["order"]))
-		for i in list.size():
-			x_of[list[i]] = i - (list.size() - 1) * 0.5
-	var widest := 1
-	for r in keys:
-		widest = maxi(widest, (rows[r] as Array).size())
 	var margin := Kit.pxv(48, 40)
 	var view := _tree_scroll.size if _tree_scroll.size.x > 0.0 else Kit.pxv(1300, 900)
-	var width := maxf(margin.x * 2.0 + widest * (cell.x + gap.x) + big.x, view.x)
-	var pos := {}
-	var row_of := {}
-	var row_span := {}  # row -> [top, bottom]
-	var y := margin.y
-	for r in keys:
-		var list: Array = rows[r]
-		var h := big.y if int(r) == 0 else cell.y
-		var row_w := 0.0
-		for t in list:
-			row_w += (big.x if t == selected else cell.x) + gap.x
-		row_w -= gap.x
-		var x := (width - row_w) * 0.5
-		for t in list:
-			var sz := big if t == selected else cell
-			var at := Vector2(x, y + (h - sz.y) * 0.5)
-			pos[t] = Rect2(at, sz)
-			row_of[t] = int(r)
-			var s := _tech_slot(t)
-			if t == selected:
-				s.custom_minimum_size = sz
-				s.big = true
-			s.position = at
-			s.size = sz
-			_tree.add_child(s)
-			_tree_slots[t] = s
-			x += sz.x + gap.x
-		row_span[int(r)] = [y, y + h]
-		y += h + gap.y
-	_tree.lines = _route(pos, row_of, row_span, keys)
-	_tree.custom_minimum_size = Vector2(width, maxf(y + margin.y - gap.y, view.y))
+	var layout: Dictionary = UiCore.get_instance().research_build_tree_layout(model.techs,
+		PackedStringArray(_sorted_techs()), selected, essential_only, cell, big, gap, margin, view, Kit.scale)
+	if bool(layout.get("empty", true)):
+		_tree.custom_minimum_size = Kit.pxv(300, 60)
+		_tree.lines = []
+		_tree.queue_redraw()
+		return
+	for item: Dictionary in layout["placed"]:
+		var t := str(item["t"])
+		var rect: Rect2 = item["rect"]
+		var s := _tech_slot(t)
+		if bool(item["big"]):
+			s.custom_minimum_size = rect.size
+			s.big = true
+		s.position = rect.position
+		s.size = rect.size
+		_tree.add_child(s)
+		_tree_slots[t] = s
+	var lines: Array = []
+	for pts in layout["lines"]:
+		lines.append([pts, TreeView.LINE])
+	_tree.lines = lines
+	_tree.custom_minimum_size = layout["min_size"]
 	_tree.queue_redraw()
-
-
-## Factorio's lines: out of the bottom of a prerequisite (several spread along it), along a lane of
-## the gap under its row, down a free channel between the slots of the rows in between, along a lane
-## of the gap over the technology that needs it and into its top (several spread along it).
-func _route(pos: Dictionary, row_of: Dictionary, row_span: Dictionary, keys: Array) -> Array:
-	var edges: Array = []  # [from, to]
-	for t in pos:
-		for p in model.techs[t]["prerequisites"]:
-			if pos.has(str(p)) and int(row_of[str(p)]) < int(row_of[t]):
-				edges.append([str(p), t])
-	var outs := {}
-	var ins := {}
-	for e in edges:
-		if not outs.has(e[0]):
-			outs[e[0]] = []
-		outs[e[0]].append(e)
-		if not ins.has(e[1]):
-			ins[e[1]] = []
-		ins[e[1]].append(e)
-	var cx := func(t) -> float: return (pos[t] as Rect2).get_center().x
-	var spread := func(rect: Rect2, i: int, n: int) -> float:
-		if n <= 1:
-			return roundf(rect.get_center().x)
-		var room := minf(rect.size.x - Kit.px(16), Kit.px(12) * (n - 1))
-		return roundf(rect.get_center().x - room * 0.5 + room * i / (n - 1))
-	var exit_x := {}
-	var entry_x := {}
-	for t in outs:
-		var list: Array = outs[t]
-		list.sort_custom(func(a, b) -> bool: return float(cx.call(a[1])) < float(cx.call(b[1])))
-		for i in list.size():
-			exit_x[list[i]] = spread.call(pos[t], i, list.size())
-	for t in ins:
-		var list: Array = ins[t]
-		list.sort_custom(func(a, b) -> bool: return float(cx.call(a[0])) < float(cx.call(b[0])))
-		for i in list.size():
-			entry_x[list[i]] = spread.call(pos[t], i, list.size())
-	var lane_count := {}  # gap above row r -> lanes used
-	var lane := func(r: int) -> float:
-		var top: float = float(row_span[r - 1][1]) if row_span.has(r - 1) else float(row_span[r][0]) - Kit.px(GAP.y)
-		var bottom: float = float(row_span[r][0])
-		var room := maxi(1, int((bottom - top - Kit.px(LANE) * 2) / Kit.px(LANE)) + 1)
-		var k := int(lane_count.get(r, 0))
-		lane_count[r] = k + 1
-		return roundf(top + Kit.px(LANE) + Kit.px(LANE) * (k % room)) + 0.5
-	var used_channels: Array = []
-	var out: Array = []
-	for e in edges:
-		var a: Rect2 = pos[e[0]]
-		var b: Rect2 = pos[e[1]]
-		var ra := int(row_of[e[0]])
-		var rb := int(row_of[e[1]])
-		var x0: float = float(exit_x[e]) + 0.5
-		var x1: float = float(entry_x[e]) + 0.5
-		var pts := PackedVector2Array([Vector2(x0, a.end.y)])
-		if rb == ra + 1:
-			var ly: float = lane.call(rb)
-			pts.append_array([Vector2(x0, ly), Vector2(x1, ly), Vector2(x1, b.position.y)])
-		else:
-			var y1: float = lane.call(ra + 1)
-			var y2: float = lane.call(rb)
-			var channel := _channel(x1, pos, row_of, ra, rb, used_channels)
-			used_channels.append([channel, ra, rb])
-			pts.append_array([Vector2(x0, y1), Vector2(channel, y1), Vector2(channel, y2), Vector2(x1, y2), Vector2(x1, b.position.y)])
-		out.append([pts, TreeView.LINE])
-	return out
-
-
-## An x near `want` that passes no slot of the rows strictly between ra and rb, nor another long
-## line over the same rows.
-func _channel(want: float, pos: Dictionary, row_of: Dictionary, ra: int, rb: int, used: Array) -> float:
-	var step := float(maxi(2, Kit.px(LANE)))
-	for k in 400:
-		var x := want + (ceilf(k / 2.0) * step * (1.0 if k % 2 == 1 else -1.0))
-		var free := true
-		for t in pos:
-			var r := int(row_of[t])
-			if r > ra and r < rb and (pos[t] as Rect2).grow(Kit.px(1)).has_point(Vector2(x, (pos[t] as Rect2).get_center().y)):
-				free = false
-				break
-		if free:
-			for u in used:
-				if absf(float(u[0]) - x) < step * 0.5 and not (int(u[2]) <= ra or int(u[1]) >= rb):
-					free = false
-					break
-		if free:
-			return roundf(x) + 0.5
-	return want
 
 
 ## The search finds a technology by its name or by what it unlocks.
 func _matches(t: String, query: String) -> bool:
-	if title_of(t).to_lower().contains(query) or t.contains(query):
-		return true
-	for e in model.techs[t].get("effects", []):
-		if e is Array and e.size() >= 2 and str(e[0]) == "unlock-recipe" and Kit.recipe_name(str(e[1])).to_lower().contains(query):
-			return true
-	return false
+	return UiCore.get_instance().research_matches(model.techs, t, query, title_of(t), Kit.recipe_name)
 
 
 ## A technology's name; infinite and levelled ones by the level they are at ("Mining productivity 7").
@@ -908,11 +698,7 @@ func title_of(t: String) -> String:
 
 ## The technologies that need this one.
 func required_by(t: String) -> Array:
-	var out: Array = []
-	for other in _sorted_techs():
-		if (model.techs[other]["prerequisites"] as Array).has(t):
-			out.append(other)
-	return out
+	return Array(UiCore.get_instance().research_required_by(model.techs, PackedStringArray(_sorted_techs()), t))
 
 
 func _tech_slot(t: String) -> TechSlot:

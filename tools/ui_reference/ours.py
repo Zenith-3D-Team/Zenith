@@ -13,7 +13,6 @@ your install, so these pictures stay out of git too.
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -24,9 +23,11 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 from capture import main_checkout  # noqa: E402
 
-# $GODOT, as the other tools (models/review.py, bench/compare_builds.py); then winget's copy; then PATH.
-_WINGET = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/WinGet/Packages/GodotEngine.GodotEngine_Microsoft.Winget.Source_8wekyb3d8bbwe/Godot_v4.7.2-stable_win64_console.exe"
-GODOT = Path(os.environ.get("GODOT") or (_WINGET if _WINGET.exists() else shutil.which("godot") or _WINGET))
+# Godot 4.8 as the other tools find it: $GODOT, else our 4.8 build (tools/check.py godot_path).
+sys.path.insert(0, str(HERE.parent))
+import check  # noqa: E402
+
+GODOT = Path(check.godot_path() or "godot")
 
 # reference name -> the client's options that show the same thing ([] = just the game and HUD).
 # Entity windows open the nearest entity of that prototype (--open=<name>); the mock has a

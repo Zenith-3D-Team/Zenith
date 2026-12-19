@@ -29,6 +29,15 @@ void vertex() {
 			VERTEX = vec3(ax.x * local_v.x - ax.z * local_v.z, local_v.y, ax.z * local_v.x + ax.x * local_v.z) + o;
 			VERTEX.y += ground_h(o.xz);
 		}
+	} else if (belt_base == -2) {
+		vec3 o = MODEL_MATRIX[3].xyz;
+		float d2 = dot(o - shadow_cam, o - shadow_cam);
+		if (f3d_belt_clock < INSTANCE_CUSTOM.w || v2_far_owns(o.xz)
+				|| (shadow_max_sq > 0.0 && d2 > shadow_max_sq)) {
+			VERTEX = vec3(0.0);
+		} else {
+			VERTEX.y += ground_h(VERTEX.xz);
+		}
 	} else {
 		VERTEX.y += ground_h(VERTEX.xz);
 	}

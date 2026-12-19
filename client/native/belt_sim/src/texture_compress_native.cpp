@@ -344,10 +344,16 @@ void compress_bc3_alpha_block(const uint8_t blk_a[16], uint8_t out[8]) {
 	}
 }
 
-void compress_level(const uint8_t *rgba, int w, int h, bool alpha, uint8_t *dst) {
+enum FormatMode {
+	MODE_BC1 = 0,
+	MODE_BC3 = 1,
+	MODE_BC5 = 2,
+};
+
+void compress_level(const uint8_t *rgba, int w, int h, FormatMode mode, uint8_t *dst) {
 	const int bx_count = (w + 3) >> 2;
 	const int by_count = (h + 3) >> 2;
-	const int block_bytes = alpha ? 16 : 8;
+	const int block_bytes = (mode == MODE_BC1) ? 8 : 16;
 
 	uint8_t blk_r[16];
 	uint8_t blk_g[16];
@@ -373,9 +379,12 @@ void compress_level(const uint8_t *rgba, int w, int h, bool alpha, uint8_t *dst)
 				}
 			}
 			uint8_t *out = dst + (static_cast<int64_t>(by) * bx_count + bx) * block_bytes;
-			if (alpha) {
+			if (mode == MODE_BC3) {
 				compress_bc3_alpha_block(blk_a, out);
 				compress_bc1_block(blk_r, blk_g, blk_b, out + 8);
+			} else if (mode == MODE_BC5) {
+				compress_bc3_alpha_block(blk_r, out);
+				compress_bc3_alpha_block(blk_g, out + 8);
 			} else {
 				compress_bc1_block(blk_r, blk_g, blk_b, out);
 			}
@@ -445,7 +454,7 @@ int64_t calc_expected_rgba_bytes(int w, int h, bool mipmaps) {
 }
 
 PackedByteArray compress_rgba_impl(const uint8_t *rgba_data, int64_t data_size, int w, int h,
-		bool alpha, bool input_has_mips, bool generate_mipmaps) {
+		FormatMode mode, bool input_has_mips, bool generate_mipmaps) {
 	PackedByteArray out;
 	if (w <= 0 || h <= 0 || rgba_data == nullptr) {
 		return out;
@@ -459,11 +468,12 @@ PackedByteArray compress_rgba_impl(const uint8_t *rgba_data, int64_t data_size, 
 		return out;
 	}
 
-	const int64_t out_bytes = calc_expected_bc_bytes(w, h, alpha, out_mips);
+	const bool two_block = (mode != MODE_BC1);
+	const int64_t out_bytes = calc_expected_bc_bytes(w, h, two_block, out_mips);
 	out.resize(out_bytes);
 	uint8_t *dst = out.ptrw();
 
-	const int block_bytes = alpha ? 16 : 8;
+	const int block_bytes = two_block ? 16 : 8;
 	int mw = w;
 	int mh = h;
 	int64_t dst_off = 0;
@@ -471,7 +481,7 @@ PackedByteArray compress_rgba_impl(const uint8_t *rgba_data, int64_t data_size, 
 	if (input_has_mips) {
 		int64_t src_off = 0;
 		while (true) {
-			compress_level(rgba_data + src_off, mw, mh, alpha, dst + dst_off);
+			compress_level(rgba_data + src_off, mw, mh, mode, dst + dst_off);
 			const int64_t bx = (mw + 3) >> 2;
 			const int64_t by = (mh + 3) >> 2;
 			dst_off += bx * by * block_bytes;
@@ -485,7 +495,7 @@ PackedByteArray compress_rgba_impl(const uint8_t *rgba_data, int64_t data_size, 
 		return out;
 	}
 
-	compress_level(rgba_data, mw, mh, alpha, dst);
+	compress_level(rgba_data, mw, mh, mode, dst);
 	if (!generate_mipmaps || (mw == 1 && mh == 1)) {
 		return out;
 	}
@@ -501,7 +511,7 @@ PackedByteArray compress_rgba_impl(const uint8_t *rgba_data, int64_t data_size, 
 		std::vector<uint8_t> &next_buf = (cur == buf_a.data()) ? buf_b : buf_a;
 		next_buf.resize(static_cast<size_t>(nw) * nh * 4);
 		downsample_box_2x2(cur, mw, mh, next_buf.data(), nw, nh);
-		compress_level(next_buf.data(), nw, nh, alpha, dst + dst_off);
+		compress_level(next_buf.data(), nw, nh, mode, dst + dst_off);
 		dst_off += ((static_cast<int64_t>(nw) + 3) >> 2) * ((static_cast<int64_t>(nh) + 3) >> 2) * block_bytes;
 		cur = next_buf.data();
 		mw = nw;
@@ -510,50 +520,68 @@ PackedByteArray compress_rgba_impl(const uint8_t *rgba_data, int64_t data_size, 
 	return out;
 }
 
-} // namespace
-
-PackedByteArray TextureCompressNative::compress_bc1(const PackedByteArray &p_rgba_bytes, int p_width, int p_height,
-		bool p_generate_mipmaps) const {
-	return compress_rgba_impl(p_rgba_bytes.ptr(), p_rgba_bytes.size(), p_width, p_height, false, false, p_generate_mipmaps);
-}
-
-PackedByteArray TextureCompressNative::compress_bc3(const PackedByteArray &p_rgba_bytes, int p_width, int p_height,
-		bool p_generate_mipmaps) const {
-	return compress_rgba_impl(p_rgba_bytes.ptr(), p_rgba_bytes.size(), p_width, p_height, true, false, p_generate_mipmaps);
-}
-
-Ref<Image> TextureCompressNative::compress_image(const Ref<Image> &p_img, bool p_alpha, bool p_generate_mipmaps) const {
+Ref<Image> normalize_to_rgba8(const Ref<Image> &p_img) {
 	if (p_img.is_null() || p_img->is_empty()) {
 		return Ref<Image>();
 	}
-	Ref<Image> src = p_img;
-	if (src->is_compressed() || src->get_format() != Image::FORMAT_RGBA8) {
-		Ref<Image> copy = src->duplicate();
-		if (copy.is_null() || copy->is_empty()) {
-			return Ref<Image>();
-		}
-		if (copy->is_compressed()) {
-			if (copy->decompress() != OK) {
-				return Ref<Image>();
-			}
-		}
-		if (copy->get_format() != Image::FORMAT_RGBA8) {
-			copy->convert(Image::FORMAT_RGBA8);
-		}
-		src = copy;
+	if (!p_img->is_compressed() && p_img->get_format() == Image::FORMAT_RGBA8) {
+		return p_img;
 	}
+	Ref<Image> copy = p_img->duplicate();
+	if (copy.is_null() || copy->is_empty()) {
+		return Ref<Image>();
+	}
+	if (copy->is_compressed() && copy->decompress() != OK) {
+		return Ref<Image>();
+	}
+	if (copy->get_format() != Image::FORMAT_RGBA8) {
+		copy->convert(Image::FORMAT_RGBA8);
+	}
+	return copy;
+}
 
+Ref<Image> compress_image_mode(const Ref<Image> &p_img, FormatMode p_mode, Image::Format p_out_fmt,
+		bool p_generate_mipmaps) {
+	Ref<Image> src = normalize_to_rgba8(p_img);
+	if (src.is_null()) {
+		return Ref<Image>();
+	}
 	const int w = src->get_width();
 	const int h = src->get_height();
 	const bool has_mips = src->has_mipmaps();
 	const PackedByteArray rgba = src->get_data();
 	const PackedByteArray compressed = compress_rgba_impl(
-			rgba.ptr(), rgba.size(), w, h, p_alpha, has_mips, p_generate_mipmaps);
+			rgba.ptr(), rgba.size(), w, h, p_mode, has_mips, p_generate_mipmaps);
 	if (compressed.is_empty()) {
 		return Ref<Image>();
 	}
-	const Image::Format fmt = p_alpha ? Image::FORMAT_DXT5 : Image::FORMAT_DXT1;
-	return Image::create_from_data(w, h, has_mips || p_generate_mipmaps, fmt, compressed);
+	return Image::create_from_data(w, h, has_mips || p_generate_mipmaps, p_out_fmt, compressed);
+}
+
+} // namespace
+
+PackedByteArray TextureCompressNative::compress_bc1(const PackedByteArray &p_rgba_bytes, int p_width, int p_height,
+		bool p_generate_mipmaps) const {
+	return compress_rgba_impl(p_rgba_bytes.ptr(), p_rgba_bytes.size(), p_width, p_height, MODE_BC1, false, p_generate_mipmaps);
+}
+
+PackedByteArray TextureCompressNative::compress_bc3(const PackedByteArray &p_rgba_bytes, int p_width, int p_height,
+		bool p_generate_mipmaps) const {
+	return compress_rgba_impl(p_rgba_bytes.ptr(), p_rgba_bytes.size(), p_width, p_height, MODE_BC3, false, p_generate_mipmaps);
+}
+
+PackedByteArray TextureCompressNative::compress_bc5(const PackedByteArray &p_rgba_bytes, int p_width, int p_height,
+		bool p_generate_mipmaps) const {
+	return compress_rgba_impl(p_rgba_bytes.ptr(), p_rgba_bytes.size(), p_width, p_height, MODE_BC5, false, p_generate_mipmaps);
+}
+
+Ref<Image> TextureCompressNative::compress_image(const Ref<Image> &p_img, bool p_alpha, bool p_generate_mipmaps) const {
+	return compress_image_mode(p_img, p_alpha ? MODE_BC3 : MODE_BC1,
+			p_alpha ? Image::FORMAT_DXT5 : Image::FORMAT_DXT1, p_generate_mipmaps);
+}
+
+Ref<Image> TextureCompressNative::compress_image_bc5(const Ref<Image> &p_img, bool p_generate_mipmaps) const {
+	return compress_image_mode(p_img, MODE_BC5, Image::FORMAT_RGTC_RG, p_generate_mipmaps);
 }
 
 int64_t TextureCompressNative::expected_size(int p_width, int p_height, bool p_alpha, bool p_mipmaps) const {
@@ -566,8 +594,12 @@ void TextureCompressNative::_bind_methods() {
 			&TextureCompressNative::compress_bc1, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("compress_bc3", "rgba_bytes", "width", "height", "generate_mipmaps"),
 			&TextureCompressNative::compress_bc3, DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("compress_bc5", "rgba_bytes", "width", "height", "generate_mipmaps"),
+			&TextureCompressNative::compress_bc5, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("compress_image", "img", "alpha", "generate_mipmaps"),
 			&TextureCompressNative::compress_image, DEFVAL(false), DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("compress_image_bc5", "img", "generate_mipmaps"),
+			&TextureCompressNative::compress_image_bc5, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("expected_size", "width", "height", "alpha", "mipmaps"),
 			&TextureCompressNative::expected_size, DEFVAL(false), DEFVAL(true));
 }

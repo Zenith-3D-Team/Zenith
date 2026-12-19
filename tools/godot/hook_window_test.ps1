@@ -14,7 +14,7 @@ Opens a window for about half a minute: run it only when nobody is using the PC.
 feature "Graphics Tools" for the debug layer (d3d12SDKLayers.dll); without it Godot can't start D3D12 with
 --gpu-validation and the test says so.
 
-    powershell -ExecutionPolicy Bypass -File tools\godot\hook_window_test.ps1 -Godot <Godot 4.7.2 editor exe>
+    powershell -ExecutionPolicy Bypass -File tools\godot\hook_window_test.ps1 -Godot <Godot 4.8 editor exe>
         [-Template <windows_release_x86_64.exe>] [-Out <dir>] [-Frames 120] [-HeadlessOnly]
 
 Exit 0 when every check passed; the result is <Out>\result.json, the log <Out>\godot.log, the pictures
@@ -32,7 +32,8 @@ $ErrorActionPreference = "Stop"
 
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Main = Split-Path -Parent (git -C $Repo rev-parse --path-format=absolute --git-common-dir)
-if (-not $Template) { $Template = Join-Path $Main "art-src\godot-build\out\4.7.2\windows_release_x86_64.exe" }
+if (-not $Template) { $Template = Join-Path $Main "art-src\godot-build\out\4.8-clang\windows_release_x86_64.exe" }
+if (-not $Godot) { $Godot = Join-Path $Main "art-src\godot-build\out\4.8-clang\godot_editor_x86_64_console.exe" }
 if (-not $Out) { $Out = Join-Path $Main "art-src\hook-window-test" }
 $Dll = Join-Path $Repo "client\native\bin\upscalers.windows.template_release.x86_64.dll"
 foreach ($f in @($Godot, $Template, $Dll)) {

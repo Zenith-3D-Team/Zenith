@@ -777,7 +777,7 @@ func _noon_rig() -> void:
 	e.background_mode = Environment.BG_SKY
 	var s := DirectionalLight3D.new()
 	add_child(s)
-	var was_active: Node = Looks.active
+	var was_active: Node = Looks.active if is_instance_valid(Looks.active) else null
 	var lk := Looks.new()
 	add_child(lk)
 	lk.attach(e, s)
@@ -810,7 +810,7 @@ func _noon_rig() -> void:
 		"noon rig: put on an environment outside a game, its sky's cubemap is the lighting environment (the background its own)")
 	s2.free()
 	lk.queue_free()
-	Looks.active = was_active
+	Looks.active = was_active if (was_active != null and is_instance_valid(was_active) and not was_active.is_queued_for_deletion()) else null
 	s.queue_free()
 	sky_node.queue_free()
 
@@ -827,7 +827,7 @@ func _fill_light() -> void:
 	var e := Environment.new()
 	var s := DirectionalLight3D.new()
 	add_child(s)
-	var was_active: Node = Looks.active
+	var was_active: Node = Looks.active if is_instance_valid(Looks.active) else null
 	var lk := Looks.new()
 	add_child(lk)
 	lk.attach(e, s)
@@ -852,7 +852,7 @@ func _fill_light() -> void:
 	lk.apply(0.0, 0.0, "nauvis", false)
 	check(not f.visible, "fill light: none with --fill-light=off")
 	lk.queue_free()
-	Looks.active = was_active
+	Looks.active = was_active if (was_active != null and is_instance_valid(was_active) and not was_active.is_queued_for_deletion()) else null
 	s.queue_free()
 
 
@@ -872,7 +872,7 @@ func _light_zero(look_id: String) -> void:
 	e.background_mode = Environment.BG_SKY
 	var s := DirectionalLight3D.new()
 	add_child(s)
-	var was_active: Node = Looks.active
+	var was_active: Node = Looks.active if is_instance_valid(Looks.active) else null
 	var was_tune := Looks.light_tune
 	var lk := Looks.new()
 	add_child(lk)
@@ -914,7 +914,7 @@ func _light_zero(look_id: String) -> void:
 		and lk.sky_put == Vector2.ONE, "light zero (%s): let go, the fog's light (%.2f) and the fill (%.2f) are the look's again" % [look_id, fog0, fill0])
 	Looks.light_tune = was_tune
 	lk.queue_free()
-	Looks.active = was_active
+	Looks.active = was_active if (was_active != null and is_instance_valid(was_active) and not was_active.is_queued_for_deletion()) else null
 	s.queue_free()
 	sky_node.queue_free()
 	await get_tree().process_frame
@@ -936,7 +936,7 @@ func _light_env(look_id: String) -> void:
 	e.ambient_light_color = Color(0.75, 0.78, 0.82)
 	var s := DirectionalLight3D.new()
 	add_child(s)
-	var was_active: Node = Looks.active
+	var was_active: Node = Looks.active if is_instance_valid(Looks.active) else null
 	var lk := Looks.new()
 	add_child(lk)
 	lk.attach(e, s)
@@ -1067,7 +1067,7 @@ func _light_env(look_id: String) -> void:
 		"light env: --light-env=shader leaves the constant ambient, the drawn sky and the look's 0.2.2 ambient (%.3f)" % e.ambient_light_energy)
 	remove_child(lk)
 	lk.free()
-	Looks.active = was_active
+	Looks.active = was_active if (was_active != null and is_instance_valid(was_active) and not was_active.is_queued_for_deletion()) else null
 	s.queue_free()
 	sky_node.queue_free()
 	await get_tree().process_frame
@@ -1107,7 +1107,7 @@ func _light_env(look_id: String) -> void:
 	remove_child(lk3)
 	lk3.free()
 	s3.queue_free()
-	Looks.active = was_active
+	Looks.active = was_active if (was_active != null and is_instance_valid(was_active) and not was_active.is_queued_for_deletion()) else null
 	# Looks.shader_for returns the base shader by default, and compiles #define SHADER_LIGHT_ENV under --light-env=shader.
 	var ModelLib := preload("res://scripts/world/model_library.gd")
 	var base_sh: Shader = ModelLib.FactorioShader
@@ -1512,6 +1512,313 @@ func _shaders(api) -> void:
 		"shaders: switched off, the add-on's look and passes go and the Factorio look comes back")
 	looks.queue_free()
 	sun.queue_free()
+
+
+func _q42_test_looks() -> Dictionary:
+	var pass_std := Shader.new()
+	pass_std.code = "shader_type spatial;\n#include \"res://shaders/look_pass.gdshaderinc\"\nvoid fragment() {\n\tALBEDO = scene_color(SCREEN_UV);\n}\n"
+	var pass_norm := Shader.new()
+	pass_norm.code = "shader_type spatial;\n#define LOOK_PASS_NORMALS\n#include \"res://shaders/look_pass.gdshaderinc\"\nvoid fragment() {\n\tvec4 nr = scene_normal_roughness(SCREEN_UV);\n\tALBEDO = scene_color(SCREEN_UV) * (0.5 + 0.5 * nr.a);\n}\n"
+	return {
+		"test-q42/cinematic": {
+			"tonemap": Environment.TONE_MAPPER_ACES,
+			"exposure": 1.05,
+			"white": 6.0,
+			"sun_energy": 1.5,
+			"ambient_energy": 0.28,
+			"sky_mix": 0.45,
+			"ao_direct": 0.0,
+			"roughness_min": 0.42,
+			"texture_metal": 0.1,
+			"pbr_metal": 1.0,
+			"fill_light": 0.0,
+			"sun_specular": 1.0,
+			"environment": {
+				"glow_enabled": true,
+				"glow_intensity": 0.4,
+				"fog_enabled": true,
+				"fog_density": 0.002,
+				"ssao_enabled": true,
+				"ssao_light_affect": 0.15,
+				"ssao_radius": 1.7,
+				"ssao_intensity": 2.45,
+				"ssao_power": 2.0,
+				"ssil_enabled": true,
+				"ssil_intensity": 0.35,
+			},
+			"passes": [{"shader": pass_std, "params": {}}],
+		},
+		"test-q42/cell-shaded": {
+			"tonemap": Environment.TONE_MAPPER_LINEAR,
+			"exposure": 1.0,
+			"sun_energy": 1.1,
+			"ambient_energy": 0.7,
+			"sky_mix": 0.0,
+			"ao_direct": 1.0,
+			"roughness_min": 0.0,
+			"texture_metal": 0.1,
+			"pbr_metal": 1.0,
+			"fill_light": 0.0,
+			"sun_specular": 0.5,
+			"environment": {
+				"glow_enabled": false,
+				"fog_enabled": false,
+				"ssao_enabled": true,
+				"ssao_light_affect": 0.0,
+				"ssil_enabled": false,
+			},
+			"passes": [{"shader": pass_norm, "params": {}}],
+		},
+	}
+
+
+func _q42_make_rig(start_look: String) -> Dictionary:
+	var AoZoomScript := preload("res://scripts/world/ao_zoom.gd")
+	var sky_node := PlanetSky.new()
+	add_child(sky_node)
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	var sky := Sky.new()
+	sky.sky_material = sky_node.sky_material
+	sky.process_mode = Sky.PROCESS_MODE_INCREMENTAL
+	env.sky = sky
+	var sun := DirectionalLight3D.new()
+	add_child(sun)
+	var lk := Looks.new()
+	add_child(lk)
+	lk.attach(env, sun)
+	var ao: Node = AoZoomScript.new()
+	ao.env = env
+	ao.process_priority = 100
+	add_child(ao)
+	lk.look_releasing.connect(ao.release)
+	lk.look_changed.connect(ao.reset)
+	lk.use(start_look, true)
+	return {"sky": sky_node, "env": env, "sun": sun, "looks": lk, "ao": ao}
+
+
+func _q42_step_rig(rig: Dictionary, frames: int) -> void:
+	var sky_node: Node = rig["sky"]
+	var env: Environment = rig["env"]
+	var sun: DirectionalLight3D = rig["sun"]
+	var lk: Node = rig["looks"]
+	for _i in range(frames):
+		sky_node.apply(env, sun, 0.0, 0.0, 0.016, false)
+		lk.apply(0.0, 0.0, "nauvis", false, sky_node.state)
+		await get_tree().process_frame
+
+
+func _q42_snapshot(rig: Dictionary) -> Dictionary:
+	var env: Environment = rig["env"]
+	var lk: Node = rig["looks"]
+	var ao: Node = rig["ao"]
+	var fill: DirectionalLight3D = lk.fill_light
+	var g := func(param: StringName) -> Variant:
+		return RenderingServer.global_shader_parameter_get(param)
+	return {
+		"tonemap_mode": env.tonemap_mode,
+		"tonemap_exposure": env.tonemap_exposure,
+		"tonemap_white": env.tonemap_white,
+		"ambient_source": env.ambient_light_source,
+		"ambient_color": env.ambient_light_color,
+		"ambient_energy": env.ambient_light_energy,
+		"ambient_sky_contrib": env.ambient_light_sky_contribution,
+		"reflected_source": env.reflected_light_source,
+		"glow_enabled": env.glow_enabled,
+		"fog_enabled": env.fog_enabled,
+		"ssao_enabled": env.ssao_enabled,
+		"ssao_light_affect": env.ssao_light_affect,
+		"ssil_enabled": env.ssil_enabled,
+		"ssil_intensity": env.ssil_intensity,
+		"color_correction": env.adjustment_color_correction,
+		"fill_visible": fill.visible if fill != null else false,
+		"fill_energy": fill.light_energy if fill != null else 0.0,
+		"fill_light_put": lk.fill_light_put,
+		"ao_ssao_on": ao.ssao_on,
+		"ao_ssil_on": ao.ssil_on,
+		"ao_share": ao.ssao_share,
+		"ao_ssil_tracked": ao._ssil_tracked,
+		"ao_ssil_base_on": ao._ssil_base_on,
+		"ao_ssil_base_intensity": ao._ssil_base_intensity,
+		"ao_pushed_size": ao._pushed.size(),
+		"sky_process_mode": env.sky.process_mode,
+		"look_sky_mix": lk._look_sky_mix,
+		"pbr_put": lk.pbr_put.duplicate(),
+		"rough_put": lk.rough_put,
+		"fill_put": lk.fill_put,
+		"ao_direct_put": lk.ao_direct_put,
+		"sky_put": lk.sky_put,
+		"g_pbr_metal": g.call(&"f3d_look_pbr_metal"),
+		"g_tex_metal": g.call(&"f3d_look_texture_metal"),
+		"g_rough_min": g.call(&"f3d_look_roughness_min"),
+		"g_rough_pbr": g.call(&"f3d_look_roughness_min_pbr"),
+		"g_ao_direct": g.call(&"f3d_look_ao_direct"),
+		"g_model_fill": g.call(&"f3d_look_model_fill"),
+		"g_pbr_env": g.call(&"f3d_pbr_env"),
+		"g_pbr_light": g.call(&"f3d_pbr_light"),
+	}
+
+
+func _q42_snapshots_match(a: Dictionary, b: Dictionary) -> Array:
+	var diffs: Array = []
+	for key in a.keys():
+		var va: Variant = a[key]
+		var vb: Variant = b.get(key)
+		if va == null and vb == null:
+			continue
+		if typeof(va) == TYPE_FLOAT or typeof(vb) == TYPE_FLOAT:
+			if typeof(va) != typeof(vb) or not is_equal_approx(float(va), float(vb)):
+				diffs.append("%s: %s vs %s" % [key, va, vb])
+		elif va is Color and vb is Color:
+			if not (va as Color).is_equal_approx(vb as Color):
+				diffs.append("%s: %s vs %s" % [key, va, vb])
+		elif va is Vector2 and vb is Vector2:
+			if not (va as Vector2).is_equal_approx(vb as Vector2):
+				diffs.append("%s: %s vs %s" % [key, va, vb])
+		elif va is Vector4 and vb is Vector4:
+			if not (va as Vector4).is_equal_approx(vb as Vector4):
+				diffs.append("%s: %s vs %s" % [key, va, vb])
+		elif va is Dictionary and vb is Dictionary:
+			var d_diffs := _q42_snapshots_match(va as Dictionary, vb as Dictionary)
+			for dd: String in d_diffs:
+				diffs.append("%s.%s" % [key, dd])
+		elif va != vb:
+			diffs.append("%s: %s vs %s" % [key, va, vb])
+	return diffs
+
+
+func _q42_free_rig(rig: Dictionary) -> void:
+	for k in ["ao", "looks", "sun", "sky"]:
+		var n: Node = rig.get(k)
+		if n != null and is_instance_valid(n):
+			if n.get_parent() != null:
+				n.get_parent().remove_child(n)
+			n.queue_free()
+
+
+func _look_switch_reset() -> void:
+	var SwitchesScript := preload("res://scripts/switches.gd")
+	var was_active: Node = Looks.active if is_instance_valid(Looks.active) else null
+	var was_look_pref: Variant = Settings.get_value("graphics", "look")
+	var was_reset_flag: bool = Looks.look_switch_reset
+	var test_looks := _q42_test_looks()
+	for id: String in test_looks.keys():
+		Looks.looks[id] = test_looks[id]
+	# Switch registration & --look-switch-reset=off parsing.
+	SwitchesScript.set_test_args(PackedStringArray(["--look-switch-reset=off"]))
+	var switch_off := not SwitchesScript.on("--look-switch-reset")
+	SwitchesScript.set_test_args(PackedStringArray())
+	var switch_default := SwitchesScript.on("--look-switch-reset")
+	check(switch_default and switch_off,
+		"look switch reset: --look-switch-reset is on by default and off with =off (%s, %s)" % [switch_default, switch_off])
+	var AoZoomScript := preload("res://scripts/world/ao_zoom.gd")
+	var tiles_per_px_per_tile := 2.0 * tan(deg_to_rad(17.5)) / float(max(get_viewport().get_visible_rect().size.y, 1))
+	var close_d := AoZoomScript.SSAO_FULL * 0.5 / tiles_per_px_per_tile
+	var far_d := AoZoomScript.SSAO_GONE * 2.0 / tiles_per_px_per_tile
+	var cam := Camera3D.new()
+	cam.fov = 35.0
+	add_child(cam)
+	cam.look_at_from_position(Vector3(0, sin(deg_to_rad(50.0)) * close_d, cos(deg_to_rad(50.0)) * close_d), Vector3.ZERO)
+	cam.make_current()
+	# Reference fresh boots for each look.
+	var ref_cell := _q42_make_rig("test-q42/cell-shaded")
+	await _q42_step_rig(ref_cell, 4)
+	var snap_cell_boot := _q42_snapshot(ref_cell)
+	_q42_free_rig(ref_cell)
+	var ref_cin := _q42_make_rig("test-q42/cinematic")
+	await _q42_step_rig(ref_cin, 4)
+	var snap_cin_boot := _q42_snapshot(ref_cin)
+	_q42_free_rig(ref_cin)
+	# Switch Cinematic -> Cell-Shaded and verify immediate invariants + settled parity.
+	var rig := _q42_make_rig("test-q42/cinematic")
+	await _q42_step_rig(rig, 4)
+	var lk: Node = rig["looks"]
+	var env: Environment = rig["env"]
+	var ao: Node = rig["ao"]
+	lk._env_cache["stale"] = true
+	lk.use("test-q42/cell-shaded")
+	var cache_cleared: bool = not lk._env_cache.has("stale")
+	var rebake_started: bool = env.sky.process_mode == Sky.PROCESS_MODE_QUALITY
+	var ao_cleared: bool = not ao._ssil_tracked and ao._pushed.is_empty()
+	var live_passes: Array = lk.get_children().filter(func(n: Node) -> bool: return n is MeshInstance3D)
+	check(cache_cleared and rebake_started and ao_cleared and live_passes.size() == 1,
+		"look switch reset: use() clears _env_cache, triggers QUALITY sky rebake, resets ao_zoom, and detaches old passes immediately (%s, %s, %s, passes=%d)"
+		% [cache_cleared, rebake_started, ao_cleared, live_passes.size()])
+	await _q42_step_rig(rig, 4)
+	var rebake_finished: bool = env.sky.process_mode == Sky.PROCESS_MODE_INCREMENTAL
+	var cell_diffs := _q42_snapshots_match(snap_cell_boot, _q42_snapshot(rig))
+	check(rebake_finished and cell_diffs.is_empty(),
+		"look switch reset: Cinematic -> Cell-Shaded rebakes to INCREMENTAL and matches fresh boot (%s)" % [cell_diffs])
+	# Steady apply() does not flip-flop env.ambient_light_source or reflected_light_source.
+	var sky_node: Node = rig["sky"]
+	var sun: DirectionalLight3D = rig["sun"]
+	sky_node.apply(env, sun, 0.0, 0.0, 0.016, false)
+	var before_src := env.ambient_light_source
+	var before_ref := env.reflected_light_source
+	var before_contrib := env.ambient_light_sky_contribution
+	lk.apply(0.0, 0.0, "nauvis", false, sky_node.state)
+	check(before_src == Environment.AMBIENT_SOURCE_SKY and env.ambient_light_source == Environment.AMBIENT_SOURCE_SKY
+		and before_ref == Environment.REFLECTION_SOURCE_SKY and env.reflected_light_source == Environment.REFLECTION_SOURCE_SKY
+		and is_equal_approx(before_contrib, 1.0) and is_equal_approx(env.ambient_light_sky_contribution, 1.0),
+		"look switch reset: steady apply() keeps env sky ambient/reflected source without per-frame flip-flop")
+	# lift() + settle() clears _env_cache and restores exact state.
+	lk._env_cache["stale_lift"] = true
+	lk.lift()
+	var lift_cleared: bool = lk._env_cache.is_empty()
+	ao.reset()
+	lk.settle("test-q42/cell-shaded")
+	await _q42_step_rig(rig, 4)
+	var settle_diffs := _q42_snapshots_match(snap_cell_boot, _q42_snapshot(rig))
+	check(lift_cleared and settle_diffs.is_empty(),
+		"look switch reset: lift() + settle() clears _env_cache and settles in exact Cell-Shaded state (%s)" % [settle_diffs])
+	# Switch back Cell-Shaded -> Cinematic.
+	lk.use("test-q42/cinematic")
+	await _q42_step_rig(rig, 4)
+	var back_diffs := _q42_snapshots_match(snap_cin_boot, _q42_snapshot(rig))
+	check(back_diffs.is_empty(),
+		"look switch reset: Cell-Shaded -> Cinematic matches fresh Cinematic boot (%s)" % [back_diffs])
+	# Switch Factorio -> Cell-Shaded.
+	lk.use("factorio")
+	await _q42_step_rig(rig, 4)
+	lk.use("test-q42/cell-shaded")
+	await _q42_step_rig(rig, 4)
+	var fac_cell_diffs := _q42_snapshots_match(snap_cell_boot, _q42_snapshot(rig))
+	check(fac_cell_diffs.is_empty(),
+		"look switch reset: Factorio -> Cell-Shaded matches fresh Cell-Shaded boot (%s)" % [fac_cell_diffs])
+	# Zoomed-out switch from SSIL look -> non-SSIL -> SSIL restores base SSIL intensity cleanly.
+	lk.use("test-q42/cinematic")
+	cam.look_at_from_position(Vector3(0, sin(deg_to_rad(50.0)) * far_d, cos(deg_to_rad(50.0)) * far_d), Vector3.ZERO)
+	await _q42_step_rig(rig, 4)
+	lk.use("test-q42/cell-shaded")
+	cam.look_at_from_position(Vector3(0, sin(deg_to_rad(50.0)) * close_d, cos(deg_to_rad(50.0)) * close_d), Vector3.ZERO)
+	await _q42_step_rig(rig, 4)
+	var far_switch_diffs := _q42_snapshots_match(snap_cell_boot, _q42_snapshot(rig))
+	check(far_switch_diffs.is_empty(),
+		"look switch reset: zoomed-out Cinematic -> zoomed-in Cell-Shaded restores clean SSIL/SSAO state (%s)" % [far_switch_diffs])
+	# Settings.depth_prepass_wanted() tracks LOOK_PASS_NORMALS across look switches.
+	var was_ssao_pref: Variant = Settings.get_value("graphics", "ssao")
+	Settings.set_value("graphics", "ssao", false)
+	Settings.set_value("graphics", "look", "factorio")
+	var pre_fac: bool = Settings.depth_prepass_wanted()
+	Settings.set_value("graphics", "look", "test-q42/cell-shaded")
+	var pre_cell: bool = Settings.depth_prepass_wanted()
+	Settings.set_value("graphics", "ssao", was_ssao_pref)
+	check(not pre_fac and Looks.passes_read_normals("test-q42/cell-shaded") and pre_cell,
+		"look switch reset: Settings.depth_prepass_wanted() turns on when switching to a LOOK_PASS_NORMALS look (%s -> %s)" % [pre_fac, pre_cell])
+	# Legacy switch --look-switch-reset=off keeps old behavior (no forced REALTIME rebake on use()).
+	Looks.look_switch_reset = false
+	env.sky.process_mode = Sky.PROCESS_MODE_INCREMENTAL
+	lk.use("test-q42/cinematic")
+	var legacy_no_rebake: bool = env.sky.process_mode == Sky.PROCESS_MODE_INCREMENTAL
+	Looks.look_switch_reset = was_reset_flag
+	check(legacy_no_rebake, "look switch reset: --look-switch-reset=off keeps legacy non-rebaking path")
+	_q42_free_rig(rig)
+	cam.queue_free()
+	for id: String in test_looks.keys():
+		Looks.looks.erase(id)
+	Settings.set_value("graphics", "look", was_look_pref)
+	Looks.active = was_active if (was_active != null and is_instance_valid(was_active) and not was_active.is_queued_for_deletion()) else null
+	await get_tree().process_frame
 
 
 ## api.terrain (1.2): the height field (set, read between texels, its square, cleared, and only by

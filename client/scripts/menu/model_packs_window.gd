@@ -53,6 +53,18 @@ const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const PackCheck := preload("res://scripts/world/pack_check.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const PipeCovers := preload("res://scripts/world/pipe_covers.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := &"MenuCoreNative"
+
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if _nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(NATIVE_CLASS):
+			_nat = ClassDB.instantiate(NATIVE_CLASS)
+	return _nat
 
 ## world.gd while a game runs (its drawn chunks are built again on a change), else null.
 var world = null
@@ -1339,12 +1351,16 @@ func _fill_items_tab(pack: Dictionary, filter: String) -> void:
 		else:
 			_grid_note("Use the pack to see its items (a zip is unpacked first)." if later else "No items in this pack.")
 		return
+	var nat := _native()
 	var names: Array = []
-	for entry: Dictionary in list:
-		var item := str(entry["name"])
-		var label := Kit.pretty(item)
-		if filter == "" or item.contains(filter) or label.to_lower().contains(filter):
-			names.append(item)
+	if nat != null:
+		names = nat.call("packs_filter_items", list, filter)
+	else:
+		for entry: Dictionary in list:
+			var item := str(entry["name"])
+			var label := Kit.pretty(item)
+			if filter == "" or item.contains(filter) or label.to_lower().contains(filter):
+				names.append(item)
 	if names.is_empty():
 		_grid_note("No items in this pack match.")
 		return
@@ -1480,10 +1496,14 @@ func _fill_icons_tab(pack: Dictionary, filter: String) -> void:
 			_grid_note("Use the pack to see its icons (a zip is unpacked first)." if int(pack.get("icon_count", 0)) > 0
 				else "No icons in this pack.")
 		return
+	var nat := _native()
 	var names: Array = []
-	for key: String in keys:
-		if filter == "" or key.contains(filter) or icon_label(key).to_lower().contains(filter):
-			names.append(key)
+	if nat != null:
+		names = nat.call("packs_filter_keys", keys, filter, true)
+	else:
+		for key: String in keys:
+			if filter == "" or key.contains(filter) or icon_label(key).to_lower().contains(filter):
+				names.append(key)
 	if names.is_empty():
 		_grid_note("No icons in this pack match.")
 		return
@@ -2876,6 +2896,9 @@ static func sprite_variants(name: String) -> Array:
 ## of each, its most natural turn), after the family's own model (a wall's is its lone pillar, a
 ## pipe's a straight).
 static func picker_variants(fam: String, names: Array) -> Array:
+	var nat := _native()
+	if nat != null:
+		return nat.call("packs_picker_variants", fam, names)
 	var shapes := connection_shapes(fam, names)
 	if not shapes.is_empty():
 		var out: Array = [fam] if names.has(fam) else []
@@ -2897,6 +2920,9 @@ const CONNECTION_SHAPES := {
 
 ## The shapes (file name endings) kept for a connection kit's family, [] for any other family.
 static func connection_shapes(fam: String, names: Array) -> Array:
+	var nat := _native()
+	if nat != null:
+		return nat.call("packs_connection_shapes", fam, names)
 	for cross: String in CONNECTION_SHAPES:
 		if names.has(fam + "-" + cross):
 			return CONNECTION_SHAPES[cross].map(func(s: Array) -> String: return str(s[0]))
@@ -3045,6 +3071,9 @@ func step_variant(by: int) -> void:
 ## A variant's readable name from what its file name adds to the family's: "Curve left", "Start
 ## piece", "Arm (hand)"; the family's own model "Main model".
 static func variant_label(fam: String, name: String) -> String:
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("packs_variant_label", fam, name))
 	if name.contains("|"):  # a Factorio picture's direction
 		return ["North", "East", "South", "West"][posmod(int(name.get_slice("|", 1)) / 4, 4)]
 	if name == fam:
@@ -3336,6 +3365,9 @@ func _preview_credit() -> Control:
 ## (a licence that is a "©" line gives "© <author>", "· used with permission" when it says so; a long
 ## licence is left to the pack's row), else nothing.
 static func credit_line(p: Dictionary) -> String:
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("packs_credit_line", p))
 	var info: Dictionary = p.get("info", {})
 	var credit := str(info.get("credit", "")).strip_edges()
 	if credit != "":

@@ -21,9 +21,11 @@ extends RefCounted
 ## the shader's own leaves.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
 const MaterialRows := preload("res://scripts/world/material_rows.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const LeafShader := preload("res://shaders/factorio_material_leaf.gdshader")
 const Switches := preload("res://scripts/switches.gd")
 const DATA := "res://data/nature_looks.json"
@@ -69,12 +71,26 @@ static var _grain := {}
 static var _grain_texture: Texture2DArray = null
 static var _grain_job: Array = []  # [task id, holder] while the layers are made
 static var _grain_failed := false
+static var _tex_gen_native: RefCounted = null
+static var _tex_gen_mutex := Mutex.new()
+
+
+static func _tex_gen() -> RefCounted:
+	_tex_gen_mutex.lock()
+	if _tex_gen_native == null:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		if ClassDB.class_exists(&"TerrainTexGenNative"):
+			_tex_gen_native = ClassDB.instantiate(&"TerrainTexGenNative")
+	_tex_gen_mutex.unlock()
+	return _tex_gen_native
 
 
 static func _load() -> void:
 	if _read:
 		return
 	_read = true
+	NativeLibrary.ensure()
 	for a in Switches.args():
 		if a == "--nature-looks=off":
 			enabled = false
@@ -244,7 +260,7 @@ static func prepare(mesh: Mesh, name: String) -> void:
 		ModFiles.prepare()
 		var holder: Array = [null]
 		var job := func() -> void: holder[0] = atlas(leaves)
-		_jobs[file] = [RtMarks.add_task(job, false, "leaf atlas " + file.get_file()), holder, leaves]
+		_jobs[file] = [JobPool.task(job, JobPool.FAR, "leaf atlas " + file.get_file(), null, "tex"), holder, leaves]
 	var list: Array = _waiting.get(file, [])
 	list.append_array(cards)
 	_waiting[file] = list
@@ -258,9 +274,9 @@ static func poll() -> void:
 		return
 	for file: String in _jobs.keys():
 		var job: Array = _jobs[file]
-		if not WorkerThreadPool.is_task_completed(job[0]):
+		if not JobPool.task_done(job[0], "tex"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(job[0])
+		JobPool.task_finish(job[0], "tex")
 		_jobs.erase(file)
 		var image: Image = (job[1] as Array)[0]
 		if image == null:
@@ -276,11 +292,11 @@ static func poll() -> void:
 ## Waits for the atlases still being made (a world leaving the tree, or the game quitting).
 static func finish_all() -> void:
 	for file: String in _jobs.keys():
-		WorkerThreadPool.wait_for_task_completion((_jobs[file] as Array)[0])
+		JobPool.task_finish((_jobs[file] as Array)[0], "tex")
 	_jobs.clear()
 	_waiting.clear()
 	if not _grain_job.is_empty():
-		WorkerThreadPool.wait_for_task_completion(_grain_job[0])
+		JobPool.task_finish(_grain_job[0], "tex")
 		_grain_job = []
 
 
@@ -310,13 +326,13 @@ static func _give_grain(mesh: ArrayMesh) -> void:
 		var layers: Array = _grain.get("layers", [])
 		var size := int(_grain.get("size", 64))
 		var job := func() -> void: holder[0] = grain_layers(layers, size)
-		_grain_job = [RtMarks.add_task(job, false, "nature grain"), holder]
+		_grain_job = [JobPool.task(job, JobPool.FAR, "nature grain", null, "tex"), holder]
 
 
 static func _poll_grain() -> void:
-	if _grain_job.is_empty() or not WorkerThreadPool.is_task_completed(_grain_job[0]):
+	if _grain_job.is_empty() or not JobPool.task_done(_grain_job[0], "tex"):
 		return
-	WorkerThreadPool.wait_for_task_completion(_grain_job[0])
+	JobPool.task_finish(_grain_job[0], "tex")
 	var made = (_grain_job[1] as Array)[0]
 	_grain_job = []
 	if not made is Array or (made as Array).is_empty():
@@ -421,6 +437,9 @@ static func grain_layers(layers: Array, size: int, pictures := {}) -> Array:
 		var cached := _read_image_cache(cache_path, cache_hash)
 		if cached.size() == layers.size() and not cached.is_empty():
 			return cached
+	var tg := _tex_gen()
+	if tg == null:
+		return []
 	var out: Array = []
 	for layer: Dictionary in layers:
 		var file := str(layer.get("file", ""))
@@ -429,64 +448,14 @@ static func grain_layers(layers: Array, size: int, pictures := {}) -> Array:
 			src = ModFiles.load_image(file)
 		if src == null:
 			return []
-		src = src.duplicate()
-		src.convert(Image.FORMAT_RGBA8)
 		var rect: Array = layer.get("rect", [0, 0, 1, 1])
 		var x0 := int(rect[0])
 		var y0 := int(rect[1])
 		var w := maxi(int(rect[2]), 1)
 		var h := maxi(int(rect[3]), 1)
-		var data := src.get_data()
-		var sw := src.get_width()
-		var sh := src.get_height()
-		var lin := PackedFloat32Array()
-		lin.resize(w * h * 4)
-		var mean := Vector3.ZERO
-		for y in h:
-			for x in w:
-				var o := (clampi(y0 + y, 0, sh - 1) * sw + clampi(x0 + x, 0, sw - 1)) * 4
-				var c := Color8(data[o], data[o + 1], data[o + 2]).srgb_to_linear()
-				var k := (y * w + x) * 4
-				lin[k] = c.r
-				lin[k + 1] = c.g
-				lin[k + 2] = c.b
-				mean += Vector3(c.r, c.g, c.b)
-		mean /= float(w * h)
-		mean = mean.max(Vector3(1e-4, 1e-4, 1e-4))
-		for t in w * h:
-			lin[t * 4] = pow(lin[t * 4] / mean.x, CONTRAST)
-			lin[t * 4 + 1] = pow(lin[t * 4 + 1] / mean.y, CONTRAST)
-			lin[t * 4 + 2] = pow(lin[t * 4 + 2] / mean.z, CONTRAST)
-		var local := lin.duplicate()
-		for _pass in 2:
-			_box(local, w, h, GRAIN_BLUR, true)
-			_box(local, w, h, GRAIN_BLUR, false)
-		var ratio := PackedFloat32Array()
-		ratio.resize(size * size * 3)
-		var lum := 0.0
-		for y in size:
-			var my := y % (2 * h)
-			my = my if my < h else 2 * h - 1 - my
-			for x in size:
-				var mx := x % (2 * w)
-				mx = mx if mx < w else 2 * w - 1 - mx
-				var k := (my * w + mx) * 4
-				var l := maxf(0.2126 * local[k] + 0.7152 * local[k + 1] + 0.0722 * local[k + 2], 0.05)
-				var t := (y * size + x) * 3
-				ratio[t] = lin[k] / l
-				ratio[t + 1] = lin[k + 1] / l
-				ratio[t + 2] = lin[k + 2] / l
-				lum += 0.2126 * ratio[t] + 0.7152 * ratio[t + 1] + 0.0722 * ratio[t + 2]
-		var scale := 0.5 / maxf(lum / float(size * size), 1e-3)
-		var bytes := PackedByteArray()
-		bytes.resize(size * size * 4)
-		for t in size * size:
-			bytes[t * 4] = clampi(roundi(ratio[t * 3] * scale * 255.0), 0, 255)
-			bytes[t * 4 + 1] = clampi(roundi(ratio[t * 3 + 1] * scale * 255.0), 0, 255)
-			bytes[t * 4 + 2] = clampi(roundi(ratio[t * 3 + 2] * scale * 255.0), 0, 255)
-			bytes[t * 4 + 3] = 255
-		var im := Image.create_from_data(size, size, false, Image.FORMAT_RGBA8, bytes)
-		im.generate_mipmaps()
+		var im: Image = tg.call(&"build_grain_layer", src, x0, y0, w, h, size, GRAIN_BLUR, CONTRAST) as Image
+		if im == null or im.is_empty():
+			return []
 		out.append(im)
 	if cache_hash != "" and out.size() == layers.size() and not out.is_empty():
 		_write_image_cache(cache_path, cache_hash, out)
@@ -519,114 +488,25 @@ static func atlas(leaves: Dictionary, picture: Image = null) -> Image:
 		var cached := _read_image_cache(cache_path, cache_hash)
 		if cached.size() == 1:
 			return cached[0]
+	var tg := _tex_gen()
+	if tg == null:
+		return null
 	var src := picture if picture != null else ModFiles.load_image(str(leaves.get("file", "")))
 	if src == null:
 		return null
-	src = src.duplicate() if picture != null else src
-	src.convert(Image.FORMAT_RGBA8)
 	var patch := int(leaves.get("patch", 36))
-	var r := patch / 2
 	var mean_a: Array = leaves.get("mean", [1.0, 1.0, 1.0])
 	var mean := Vector3(maxf(float(mean_a[0]), 1e-4), maxf(float(mean_a[1]), 1e-4), maxf(float(mean_a[2]), 1e-4))
 	var centres: Array = leaves.get("patches", [])
 	if centres.is_empty():
 		return null
-	var w := src.get_width()
-	var hgt := src.get_height()
-	var data := src.get_data()
-	var n := patch * patch
-	var size := ATLAS_CELLS * patch
-	var rgb := PackedFloat32Array()  # the atlas's ratios, 3 a texel
-	rgb.resize(size * size * 3)
-	var alpha := PackedFloat32Array()
-	alpha.resize(size * size)
-	var lum_sum := 0.0
-	var kept := 0
-	for i in ATLAS_CELLS * ATLAS_CELLS:
-		var c: Array = centres[i % centres.size()]
-		var x0 := int(c[0]) - r
-		var y0 := int(c[1]) - r
-		# [ratio r, g, b, leaf] per texel, and its blurred copy weighted by the leaves.
-		var px := PackedFloat32Array()
-		px.resize(n * 4)
-		var weighted := PackedFloat32Array()
-		weighted.resize(n * 4)
-		for y in patch:
-			for x in patch:
-				var sx := clampi(x0 + x, 0, w - 1)
-				var sy := clampi(y0 + y, 0, hgt - 1)
-				var o := (sy * w + sx) * 4
-				var col := Color8(data[o], data[o + 1], data[o + 2]).srgb_to_linear()
-				var leaf := 1.0 if data[o + 3] / 255.0 > LEAF_ALPHA else 0.0
-				var k := (y * patch + x) * 4
-				px[k] = pow(col.r / mean.x, CONTRAST)
-				px[k + 1] = pow(col.g / mean.y, CONTRAST)
-				px[k + 2] = pow(col.b / mean.z, CONTRAST)
-				px[k + 3] = leaf
-				weighted[k] = px[k] * leaf
-				weighted[k + 1] = px[k + 1] * leaf
-				weighted[k + 2] = px[k + 2] * leaf
-				weighted[k + 3] = leaf
-		for _pass in 2:
-			_box(weighted, patch, patch, BLUR, true)
-			_box(weighted, patch, patch, BLUR, false)
-		var gx := (i % ATLAS_CELLS) * patch
-		var gy := (i / ATLAS_CELLS) * patch
-		for y in patch:
-			for x in patch:
-				var k := (y * patch + x) * 4
-				var cover := maxf(weighted[k + 3], 1e-3)
-				var local := maxf((0.2126 * weighted[k] + 0.7152 * weighted[k + 1] + 0.0722 * weighted[k + 2]) / cover, 0.05)
-				var cr := px[k] / local
-				var cg := px[k + 1] / local
-				var cb := px[k + 2] / local
-				var b := clampf(0.2126 * cr + 0.7152 * cg + 0.0722 * cb, 0.0, 2.0) * 0.5
-				var dx := (x + 0.5 - r) / r
-				var dy := (y + 0.5 - r) / r
-				var edge := clampf((0.92 - sqrt(dx * dx + dy * dy) + EDGE * (b - 0.5)) * 10.0, 0.0, 1.0)
-				var a := px[k + 3] * edge
-				var t := (gy + y) * size + gx + x
-				rgb[t * 3] = cr
-				rgb[t * 3 + 1] = cg
-				rgb[t * 3 + 2] = cb
-				alpha[t] = a
-				if a >= 0.5:
-					lum_sum += 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
-					kept += 1
-	# A mean of 1 over the leaves kept, halved for 8 bits (the shader doubles it).
-	var scale := 0.5 / maxf(lum_sum / maxi(kept, 1), 1e-3)
-	var bytes := PackedByteArray()
-	bytes.resize(size * size * 4)
-	for t in size * size:
-		bytes[t * 4] = clampi(roundi(rgb[t * 3] * scale * 255.0), 0, 255)
-		bytes[t * 4 + 1] = clampi(roundi(rgb[t * 3 + 1] * scale * 255.0), 0, 255)
-		bytes[t * 4 + 2] = clampi(roundi(rgb[t * 3 + 2] * scale * 255.0), 0, 255)
-		bytes[t * 4 + 3] = clampi(roundi(alpha[t] * 255.0), 0, 255)
-	var out := Image.create_from_data(size, size, false, Image.FORMAT_RGBA8, bytes)
-	out.generate_mipmaps()
+	var centres_xy := PackedInt32Array()
+	centres_xy.resize(centres.size() * 2)
+	for i in centres.size():
+		var c: Array = centres[i]
+		centres_xy[i * 2] = int(c[0])
+		centres_xy[i * 2 + 1] = int(c[1])
+	var out: Image = tg.call(&"build_leaf_atlas", src, patch, ATLAS_CELLS, centres_xy, mean, LEAF_ALPHA, BLUR, EDGE, CONTRAST) as Image
 	if cache_hash != "" and out != null and not out.is_empty():
 		_write_image_cache(cache_path, cache_hash, [out])
 	return out
-
-
-## A box blur of `r` texels either way along the rows (or columns) of a w x h picture, 4 values a
-## texel, the edges clamped (as numpy's edge padding), in place.
-static func _box(v: PackedFloat32Array, w: int, h: int, r: int, rows: bool) -> void:
-	var lines := h if rows else w
-	var n := w if rows else h
-	var line := PackedFloat32Array()
-	line.resize(n * 4)
-	var inv := 1.0 / float(2 * r + 1)
-	for j in lines:
-		for i in n:
-			var k := ((j * w + i) if rows else (i * w + j)) * 4
-			for ch in 4:
-				line[i * 4 + ch] = v[k + ch]
-		for ch in 4:
-			var s := 0.0
-			for d in range(-r, r + 1):
-				s += line[clampi(d, 0, n - 1) * 4 + ch]
-			for i in n:
-				var k := ((j * w + i) if rows else (i * w + j)) * 4
-				v[k + ch] = s * inv
-				s += line[clampi(i + r + 1, 0, n - 1) * 4 + ch] - line[clampi(i - r, 0, n - 1) * 4 + ch]

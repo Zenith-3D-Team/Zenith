@@ -15,6 +15,26 @@ const Sfx := preload("res://scripts/fx/sfx.gd")
 var kit = Kit
 var menu_kit = MenuKit
 
+## API 1.98. Only one add-on at a time replaces an entity panel or cursor.
+## Bump the revision when settings change so stationary hovers refresh too.
+static var hover_provider: Node
+static var hover_revision := 0
+var _hover_owner: Node
+
+
+func set_hover_provider(provider: Node) -> bool:
+	if is_instance_valid(hover_provider) and hover_provider != _hover_owner:
+		return false
+	if provider != null:
+		for method in ["handles_entity", "draw_entity", "create_cursor"]:
+			if not provider.has_method(method):
+				return false
+	_hover_owner = provider
+	hover_provider = provider
+	hover_revision += 1
+	return true
+
+
 var _host
 var _api
 var _windows: Array = []  # PanelContainer frames
@@ -192,6 +212,8 @@ static func _num(v: float, step: float) -> String:
 
 
 func _close_all() -> void:
+	if is_instance_valid(_hover_owner):
+		set_hover_provider(null)
 	for w in _windows:
 		if is_instance_valid(w):
 			w.queue_free()

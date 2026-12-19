@@ -197,3 +197,117 @@ def fresh_world(freeplay=True, multiplayer=True):
     F.on_init()
     expected_r = 1
 
+
+# Shared stateless helpers used across multiple bridge_world slices so slices calling fresh_world()
+# can run standalone via --only / --area without requiring earlier setup slices first.
+PORT_B = CLIENT_PORT + 1
+
+
+def take_by_port():
+    """Everything sent, by port; reliable numbering checked per client."""
+    by, seq = {}, {}
+    for item in F.take_sent().values():
+        port, data = item[1], sent_data(item)
+        for msg in protocol.split_datagram(data):
+            for problem in protocol.problems(msg):
+                check(False, f"protocol: {problem}")
+            if "r" in msg:
+                if msg["t"] == "welcome":
+                    seq[port] = msg["r"]
+                elif port in seq:
+                    check(msg["r"] == seq[port], f"reliable gap on port {port}: {msg['r']} after {seq[port] - 1}")
+                seq[port] = msg["r"] + 1
+            by.setdefault(port, []).append(msg)
+    return by
+
+
+def target_of(e):
+    eid_fn = g.package.loaded["scripts.registry"].entity_id
+    return {"u": e.unit_number, "p": int(eid_fn(e.name)), "x": fixed(e.position.x), "y": fixed(e.position.y)}
+
+
+def open_cmd(entity):
+    eid_fn = g.package.loaded["scripts.registry"].entity_id
+    p = entity.position
+    return {"t": "open", "u": entity.unit_number, "p": int(eid_fn(entity.name)),
+            "x": int(p.x * 256 + 0.5), "y": int(p.y * 256 + 0.5)}
+
+
+def guis(msgs, entity=None):
+    return [m for m in of_type(msgs, "gui") if entity is None or m["u"] == entity.unit_number]
+
+
+def texts(msgs):
+    return [m["text"] for m in of_type(msgs, "msg")]
+
+
+def steps_of(msgs):
+    """The whole `steps` list from its parts: (parts, sounds, {key: [records]}, u)."""
+    parts = of_type(msgs, "steps")
+    sounds, lists, u, nv = [], {k: [] for k in ("tl", "el", "dl", "al")}, None, None
+    for m in parts:
+        sounds += m.get("s", [])
+        for k in lists:
+            lists[k] += m.get(k, [])
+        if "u" in m:
+            u = m["u"]
+        if "nv" in m:
+            nv = m["nv"]
+    return parts, sounds, lists, u, nv
+
+
+def bs_of(msgs):
+    """{lm: {key: [11 numbers]}, sl: {key: (tick, [[uid, item, pos, stack], ...])}, pc: {key: [tick, n,
+    front, back]}, dl, of, qu, heads: [(k, fx, fy, fr)]} over the bs messages in msgs."""
+    out = {"lm": {}, "sl": {}, "pc": {}, "pu": {}, "ew": {}, "sh": {}, "dl": [], "of": [], "qu": [], "sx": [], "heads": []}
+    for m in of_type(msgs, "bs"):
+        out["heads"].append((m["k"], m["fx"], m["fy"], m["fr"]))
+        lm = m.get("lm", [])
+        for i in range(0, len(lm), 12):
+            out["lm"][lm[i]] = lm[i + 1:i + 12]
+        sl, i = m.get("sl", []), 0
+        while i < len(sl):
+            n = sl[i + 2]
+            out["sl"][sl[i]] = (sl[i + 1], [sl[i + 3 + 4 * j:i + 7 + 4 * j] for j in range(n)])
+            i += 3 + 4 * n
+        pc = m.get("pc", [])
+        for i in range(0, len(pc), 4):
+            out["pc"][pc[i]] = pc[i + 1:i + 4]
+        pu = m.get("pu", [])
+        for i in range(0, len(pu), 2):
+            out["pu"].setdefault(pu[i], []).append(pu[i + 1])
+        ew = m.get("ew", [])
+        for i in range(0, len(ew), 2):
+            out["ew"].setdefault(ew[i], []).append(ew[i + 1])
+        sh = m.get("sh", [])
+        for i in range(0, len(sh), 5):
+            out["sh"].setdefault(sh[i], []).append(sh[i + 1:i + 5])
+        sx = m.get("sx", [])
+        for i in range(0, len(sx), 3):
+            out["sx"].append(sx[i:i + 3])
+        for k in ("dl", "of", "qu"):
+            out[k] += m.get(k, [])
+    return out
+
+
+def set_perf(**switches):
+    g.storage.f3d_perf = lua.table_from(switches) if switches else None
+
+
+hello_now = {"t": "hello", "v": 1, "sid": "s1", "w": 1, "b": 1}
+
+
+def say(**flags):
+    """Keep sending a hello (a client unheard for 600 ticks is dropped)."""
+    global hello_now
+    hello_now = dict({"t": "hello", "v": 1, "sid": "s1", "w": 1}, **flags)
+    send(hello_now)
+
+
+def alive(n=1):
+    for _ in range(n):
+        if int(g.game.tick) % 100 == 0:
+            send(hello_now)
+        tick(1)
+
+

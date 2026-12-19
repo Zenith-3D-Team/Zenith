@@ -258,117 +258,68 @@ func _test_lattice_anti_blink() -> void:
 	for ab: bool in [true, false]:
 		BeltLattice.anti_blink = ab
 		BeltSim.splitter_fix = true
-		var sim_gd := BeltSim.new()
-		sim_gd.edge_mode = BeltSim.EDGE_STOP
-		var lat_gd := BeltLattice.new()
-		var jst := LatJobState.new()
-		jst.records.base = 0.0
-		jst.lanes[9] = meta9
-		jst.lanes[17] = meta17
-		var sim_nat: RefCounted = ClassDB.instantiate("BeltSimNative") if has_nat else null
-		var lat_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative") if has_nat else null
-		if has_nat:
-			sim_nat.edge_mode = BeltSim.EDGE_STOP
-			lat_nat.set_sim(sim_nat)
-			lat_nat.set_anti_blink(ab)
-			lat_nat.set_lane(9, meta9, PackedFloat64Array())
-			lat_nat.set_lane(17, meta17, PackedFloat64Array())
-		for sim: RefCounted in ([sim_gd, sim_nat] if has_nat else [sim_gd]):
-			sim.step_to(0)
-			sim.set_lane(9, BeltSim.STRAIGHT, 256, 8, Vector2i(256, 256), Vector2i(384, 256), Vector2i(512, 256), 0, 0)
-			sim.set_lane(17, BeltSim.STRAIGHT, 256, 8, Vector2i(512, 256), Vector2i(640, 256), Vector2i(768, 256), 0, 0)
-			sim.load_lane(9, 0, sl_full)
-			sim.load_lane(17, 0, sl_full17)
-			sim.step_to(1)
-		lat_gd.note_read(9, 256, sl_full)
-		lat_gd.note_read(17, 256, sl_full17)
-		lat_gd.drawn_tick = 1
-		lat_gd.update(jst, sim_gd, 1, view, true, known, -1, false, false)
-		if has_nat:
-			lat_nat.note_read(9, 256, sl_full)
-			lat_nat.note_read(17, 256, sl_full17)
-			lat_nat.set_drawn_tick(1)
-			lat_nat.update(1, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-		check(lat_gd.drawn.has(9) and lat_gd.drawn.has(17), "lattice anti_blink setup drawn 9 & 17 (ab=%s)" % ab)
-		if has_nat:
-			check(lat_nat.drawn_speed(9) >= 0 and lat_nat.drawn_speed(17) >= 0, "native lattice setup drawn 9 & 17 (ab=%s)" % ab)
+		if not has_nat:
+			continue
+		var sim_nat: RefCounted = ClassDB.instantiate("BeltSimNative")
+		var lat_nat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
+		sim_nat.edge_mode = BeltSim.EDGE_STOP
+		lat_nat.set_sim(sim_nat)
+		lat_nat.set_anti_blink(ab)
+		lat_nat.set_lane(9, meta9, PackedFloat64Array())
+		lat_nat.set_lane(17, meta17, PackedFloat64Array())
+		sim_nat.step_to(0)
+		sim_nat.set_lane(9, BeltSim.STRAIGHT, 256, 8, Vector2i(256, 256), Vector2i(384, 256), Vector2i(512, 256), 0, 0)
+		sim_nat.set_lane(17, BeltSim.STRAIGHT, 256, 8, Vector2i(512, 256), Vector2i(640, 256), Vector2i(768, 256), 0, 0)
+		sim_nat.load_lane(9, 0, sl_full)
+		sim_nat.load_lane(17, 0, sl_full17)
+		sim_nat.step_to(1)
+		lat_nat.note_read(9, 256, sl_full)
+		lat_nat.note_read(17, 256, sl_full17)
+		lat_nat.set_drawn_tick(1)
+		lat_nat.update(1, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+		check(lat_nat.drawn_speed(9) >= 0 and lat_nat.drawn_speed(17) >= 0, "native lattice setup drawn 9 & 17 (ab=%s)" % ab)
 
 		# 1. note_check K=2 hysteresis on lane 9: 1st short pc miss keeps 9 drawn when ab=true; full pc resets.
-		lat_gd.note_check(9, 256, 3, 0, 192)
-		lat_gd.update(jst, sim_gd, 2, view, true, known, -1, false, false)
-		if has_nat:
-			lat_nat.note_check(9, 256, 3, 0, 192)
-			lat_nat.update(2, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+		lat_nat.note_check(9, 256, 3, 0, 192)
+		lat_nat.update(2, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
 		if ab:
-			check(lat_gd.drawn.has(9), "note_check K=2: 1st short pc miss keeps lane 9 drawn")
-			if has_nat:
-				check(lat_nat.drawn_speed(9) >= 0, "native note_check K=2: 1st short pc miss keeps lane 9 drawn")
+			check(lat_nat.drawn_speed(9) >= 0, "native note_check K=2: 1st short pc miss keeps lane 9 drawn")
 			# Full pc resets streak
-			lat_gd.note_check(9, 256, 4, 0, 192)
-			lat_gd.note_check(9, 256, 3, 0, 192)
-			lat_gd.update(jst, sim_gd, 3, view, true, known, -1, false, false)
-			check(lat_gd.drawn.has(9), "note_check K=2: full pc reset streak so 1st short miss after still keeps 9 drawn")
-			if has_nat:
-				lat_nat.note_check(9, 256, 4, 0, 192)
-				lat_nat.note_check(9, 256, 3, 0, 192)
-				lat_nat.update(3, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-				check(lat_nat.drawn_speed(9) >= 0, "native note_check K=2: full pc reset parity")
+			lat_nat.note_check(9, 256, 4, 0, 192)
+			lat_nat.note_check(9, 256, 3, 0, 192)
+			lat_nat.update(3, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lat_nat.drawn_speed(9) >= 0, "native note_check K=2: full pc reset streak so 1st short miss after still keeps 9 drawn")
 			# 2nd consecutive short miss clears e.full and drops 9
-			lat_gd.note_check(9, 256, 3, 0, 192)
-			lat_gd.update(jst, sim_gd, 4, view, true, known, -1, false, false)
-			check(not lat_gd.drawn.has(9), "note_check K=2: 2nd consecutive short pc drops lane 9")
-			if has_nat:
-				lat_nat.note_check(9, 256, 3, 0, 192)
-				lat_nat.update(4, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-				check(lat_nat.drawn_speed(9) < 0, "native note_check K=2: 2nd consecutive short pc drops lane 9")
+			lat_nat.note_check(9, 256, 3, 0, 192)
+			lat_nat.update(4, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lat_nat.drawn_speed(9) < 0, "native note_check K=2: 2nd consecutive short pc drops lane 9")
 		else:
-			check(not lat_gd.drawn.has(9), "note_check anti_blink=off: 1st short pc drops lane 9")
-			if has_nat:
-				check(lat_nat.drawn_speed(9) < 0, "native note_check anti_blink=off: 1st short pc drops lane 9")
+			check(lat_nat.drawn_speed(9) < 0, "native note_check anti_blink=off: 1st short pc drops lane 9")
 
 		# Empty pc (count == 0) drops immediately even with anti_blink=true
 		if ab:
-			lat_gd.note_read(9, 256, sl_full)
-			lat_gd.update(jst, sim_gd, 5, view, true, known, -1, false, false)
-			check(lat_gd.drawn.has(9), "empty pc setup: lane 9 redrawn")
-			lat_gd.note_check(9, 256, 0, -1, -1)
-			lat_gd.update(jst, sim_gd, 6, view, true, known, -1, false, false)
-			check(not lat_gd.drawn.has(9), "empty pc (count==0) drops immediately even with anti_blink=true")
-			if has_nat:
-				lat_nat.note_read(9, 256, sl_full)
-				lat_nat.update(5, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-				lat_nat.note_check(9, 256, 0, -1, -1)
-				lat_nat.update(6, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-				check(lat_nat.drawn_speed(9) < 0, "native empty pc (count==0) drops immediately")
+			lat_nat.note_read(9, 256, sl_full)
+			lat_nat.update(5, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lat_nat.drawn_speed(9) >= 0, "native empty pc setup: lane 9 redrawn")
+			lat_nat.note_check(9, 256, 0, -1, -1)
+			lat_nat.update(6, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lat_nat.drawn_speed(9) < 0, "native empty pc (count==0) drops immediately even with anti_blink=true")
 
 		# 2. Held-mask hysteresis when !has via fed_gone while _obs_front(17) >= 0
-		for sim: RefCounted in ([sim_gd, sim_nat] if has_nat else [sim_gd]):
-			for u: int in [201, 202, 203, 204]:
-				sim.take_item(u, true)
-			sim.step_to(7)
-		lat_gd.feed_gone(17, 7)
-		lat_gd.drawn_tick = 7
-		lat_gd.update(jst, sim_gd, 7, view, true, known, -1, false, false)
-		if has_nat:
-			lat_nat.feed_gone(17, 7)
-			lat_nat.set_drawn_tick(7)
-			lat_nat.update(7, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+		for u: int in [201, 202, 203, 204]:
+			sim_nat.take_item(u, true)
+		sim_nat.step_to(7)
+		lat_nat.feed_gone(17, 7)
+		lat_nat.set_drawn_tick(7)
+		lat_nat.update(7, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
 		if ab:
-			check(lat_gd.drawn.has(17), "held-mask hysteresis: !has via fed_gone holds lane 17 while obs >= 0")
-			if has_nat:
-				check(lat_nat.drawn_speed(17) >= 0, "native held-mask hysteresis: !has holds lane 17 while obs >= 0")
+			check(lat_nat.drawn_speed(17) >= 0, "native held-mask hysteresis: !has holds lane 17 while obs >= 0")
 			# Confirm empty pc clears obs < 0 and evicts lane 17
-			lat_gd.note_check(17, 256, 0, -1, -1)
-			lat_gd.update(jst, sim_gd, 8, view, true, known, -1, false, false)
-			check(not lat_gd.drawn.has(17), "held-mask hysteresis: empty pc (obs=-1) allows eviction")
-			if has_nat:
-				lat_nat.note_check(17, 256, 0, -1, -1)
-				lat_nat.update(8, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-				check(lat_nat.drawn_speed(17) < 0, "native held-mask hysteresis: empty pc (obs=-1) allows eviction")
+			lat_nat.note_check(17, 256, 0, -1, -1)
+			lat_nat.update(8, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lat_nat.drawn_speed(17) < 0, "native held-mask hysteresis: empty pc (obs=-1) allows eviction")
 		else:
-			check(not lat_gd.drawn.has(17), "held-mask anti_blink=off: !has via fed_gone evicts immediately")
-			if has_nat:
-				check(lat_nat.drawn_speed(17) < 0, "native held-mask anti_blink=off: evicts immediately")
+			check(lat_nat.drawn_speed(17) < 0, "native held-mask anti_blink=off: evicts immediately")
 		# 3. Post-splitter seam healing: SPLIT_OUT 1-item transit, SPLIT_MISS_K=3 on sl, SPLIT_GAP_SLACK, and post_sp_2 tail hold.
 		var seam_sims := _make_sims(true)
 		_setup_splitter(seam_sims)
@@ -407,77 +358,44 @@ func _test_lattice_anti_blink() -> void:
 			check(t_post2_rel == t_post2_rel_nat, "lane_tails post_sp_2 release parity: %s vs %s" % [t_post2_rel, t_post2_rel_nat])
 
 		if ab:
-			var lgd := BeltLattice.new()
-			var ljst := LatJobState.new()
-			ljst.records.base = 0.0
 			var m85 := PackedInt32Array([BeltSim.SPLIT_OUT, 128, 8, 0, 256, 64, 256, 128, 256])
 			var m105 := PackedInt32Array([BeltSim.STRAIGHT, 256, 8, -256, 256, -128, 256, 0, 256])
-			ljst.lanes[85] = m85
-			ljst.lanes[105] = m105
 			var sl85_full := PackedInt64Array([801, 1, 13, 1, 802, 1, 77, 1])
 			var sl105_full := PackedInt64Array([803, 1, 13, 1, 804, 1, 77, 1, 805, 1, 141, 1, 806, 1, 205, 1])
-			var s_gd: RefCounted = seam_sims[0]
-			var lnat: RefCounted = ClassDB.instantiate("BeltLatticeNative") if has_nat else null
-			var s_nat: RefCounted = seam_sims[1] if seam_sims.size() > 1 else null
-			if has_nat:
-				lnat.set_sim(s_nat)
-				lnat.set_anti_blink(true)
-				lnat.set_lane(85, m85, PackedFloat64Array())
-				lnat.set_lane(105, m105, PackedFloat64Array())
-				lnat.note_read(85, 128, sl85_full)
-				lnat.note_read(105, 256, sl105_full)
-				lnat.set_drawn_tick(11)
-				lnat.update(11, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-			lgd.note_read(85, 128, sl85_full)
-			lgd.note_read(105, 256, sl105_full)
-			lgd.drawn_tick = 11
-			lgd.update(ljst, s_gd, 11, view, true, known, -1, false, false)
-			check(lgd.drawn.has(85) and lgd.drawn.has(105), "seam setup drawn 85 (SPLIT_OUT) & 105 (post_sp_1)")
-			if has_nat:
-				check(lnat.drawn_speed(85) >= 0 and lnat.drawn_speed(105) >= 0, "native seam setup drawn 85 & 105")
+			var lnat: RefCounted = ClassDB.instantiate("BeltLatticeNative")
+			var s_nat: RefCounted = seam_sims[1] if seam_sims.size() > 1 else seam_sims[0]
+			lnat.set_sim(s_nat)
+			lnat.set_anti_blink(true)
+			lnat.set_lane(85, m85, PackedFloat64Array())
+			lnat.set_lane(105, m105, PackedFloat64Array())
+			lnat.note_read(85, 128, sl85_full)
+			lnat.note_read(105, 256, sl105_full)
+			lnat.set_drawn_tick(11)
+			lnat.update(11, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lnat.drawn_speed(85) >= 0 and lnat.drawn_speed(105) >= 0, "native seam setup drawn 85 (SPLIT_OUT) & 105 (post_sp_1)")
 			# SPLIT_OUT 1-item transit (n=1, front=50 <= 78) preserves full=true across consecutive updates
 			var sl85_one := PackedInt64Array([802, 1, 50, 1])
-			lgd.note_read(85, 128, sl85_one)
-			lgd.update(ljst, s_gd, 12, view, true, known, -1, false, false)
-			if has_nat:
-				lnat.note_read(85, 128, sl85_one)
-				lnat.update(12, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-			check(lgd.drawn.has(85) and (not has_nat or lnat.drawn_speed(85) >= 0),
-				"SPLIT_OUT 1-item transit (n=1, front<=78) preserves lattice")
+			lnat.note_read(85, 128, sl85_one)
+			lnat.update(12, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lnat.drawn_speed(85) >= 0, "SPLIT_OUT 1-item transit (n=1, front<=78) preserves lattice")
 			# post_sp_1 with SPLIT_GAP_SLACK (gap=72 <= 74) stays full on note_read
 			var sl105_slack := PackedInt64Array([803, 1, 13, 1, 804, 1, 77, 1, 805, 1, 149, 1, 806, 1, 213, 1])
-			lgd.note_read(105, 256, sl105_slack)
-			lgd.update(ljst, s_gd, 13, view, true, known, -1, false, false)
-			if has_nat:
-				lnat.note_read(105, 256, sl105_slack)
-				lnat.update(13, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-			check(lgd.drawn.has(105) and (not has_nat or lnat.drawn_speed(105) >= 0),
-				"post_sp_1 SPLIT_GAP_SLACK (72<=74) stays full on sl")
+			lnat.note_read(105, 256, sl105_slack)
+			lnat.update(13, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lnat.drawn_speed(105) >= 0, "post_sp_1 SPLIT_GAP_SLACK (72<=74) stays full on sl")
 			# SPLIT_MISS_K=3 on short sl (n=2): 1st and 2nd short sl keep 105 drawn, 3rd drops 105
 			var sl105_short := PackedInt64Array([803, 1, 13, 1, 804, 1, 77, 1])
 			for miss_step in [14, 15]:
-				lgd.note_read(105, 256, sl105_short)
-				lgd.update(ljst, s_gd, miss_step, view, true, known, -1, false, false)
-				if has_nat:
-					lnat.note_read(105, 256, sl105_short)
-					lnat.update(miss_step, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-				check(lgd.drawn.has(105) and (not has_nat or lnat.drawn_speed(105) >= 0),
-					"SPLIT_MISS_K=3 keeps post_sp_1 on short sl #%d" % (miss_step - 13))
-			lgd.note_read(105, 256, sl105_short)
-			lgd.update(ljst, s_gd, 16, view, true, known, -1, false, false)
-			if has_nat:
 				lnat.note_read(105, 256, sl105_short)
-				lnat.update(16, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-			check(not lgd.drawn.has(105) and (not has_nat or lnat.drawn_speed(105) < 0),
-				"SPLIT_MISS_K=3 drops post_sp_1 on 3rd consecutive short sl")
+				lnat.update(miss_step, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+				check(lnat.drawn_speed(105) >= 0, "SPLIT_MISS_K=3 keeps post_sp_1 on short sl #%d" % (miss_step - 13))
+			lnat.note_read(105, 256, sl105_short)
+			lnat.update(16, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lnat.drawn_speed(105) < 0, "SPLIT_MISS_K=3 drops post_sp_1 on 3rd consecutive short sl")
 			# Empty sl (n=0) still drops SPLIT_OUT immediately
-			lgd.note_read(85, 128, PackedInt64Array())
-			lgd.update(ljst, s_gd, 17, view, true, known, -1, false, false)
-			if has_nat:
-				lnat.note_read(85, 128, PackedInt64Array())
-				lnat.update(17, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
-			check(not lgd.drawn.has(85) and (not has_nat or lnat.drawn_speed(85) < 0),
-				"empty sl (n=0) drops SPLIT_OUT immediately")
+			lnat.note_read(85, 128, PackedInt64Array())
+			lnat.update(17, view, true, known, -1, false, false, 0.0, 0.16, true, true, true, true, true, true)
+			check(lnat.drawn_speed(85) < 0, "empty sl (n=0) drops SPLIT_OUT immediately")
 	BeltLattice.anti_blink = true
 
 
@@ -502,7 +420,7 @@ func _test_urgent_bre_wake_and_skip_to() -> void:
 	check(tc["mismatch"] == PackedInt64Array([9, 11]) and tc["mismatch_n"] == PackedInt32Array([2, 1]),
 		"check_lane mismatch_n encodes 2 for sim==0 and 1 for non-empty mismatch: %s" % [tc["mismatch_n"]])
 
-	# Compare GDScript Job._ask_mismatches vs BeltDrawNative._ask_mismatches
+	# BeltDrawNative._ask_mismatches urgent bre check
 	BeltItems.Job.lat_no_bre = true
 	BeltItems.Job.ask_view = true
 	for ab: bool in [true, false]:
@@ -516,19 +434,6 @@ func _test_urgent_bre_wake_and_skip_to() -> void:
 			"mismatch": PackedInt64Array([9, 11]),
 			"mismatch_n": PackedInt32Array([2, 1]),
 		}
-		var job := BeltItems.Job.new()
-		job.state = BeltItems.State.new()
-		job.view_all = true
-		job.now_msec = 5000
-		job.state.lat[9] = true
-		job.state.lat[11] = true
-		job._ask_mismatches(ch)
-		if ab:
-			check(job.resend.has(9) and not job.resend.has(11),
-				"GDScript urgent bre (ab=true): sim==0 lane 9 asked, non-empty lane 11 suppressed: %s" % [job.resend])
-		else:
-			check(not job.resend.has(9) and not job.resend.has(11),
-				"GDScript urgent bre (ab=false): both suppressed by lat_no_bre: %s" % [job.resend])
 
 		if ClassDB.class_exists("BeltDrawNative") and ClassDB.class_exists("BeltSimNative"):
 			BeltItems.State.force_gd = false
@@ -546,8 +451,6 @@ func _test_urgent_bre_wake_and_skip_to() -> void:
 			else:
 				check(not nj.resend.has(9) and not nj.resend.has(11),
 					"BeltDrawNative urgent bre (ab=false): both suppressed by lat_no_bre: %s" % [nj.resend])
-			check(PackedInt64Array(nj.resend) == PackedInt64Array(job.resend),
-				"GDScript vs BeltDrawNative urgent bre parity (ab=%s): %s vs %s" % [ab, job.resend, nj.resend])
 
 	# 2. skip_to priority ordering: near splitter -> near unmasked -> near masked -> distant
 	BeltItems.Job.anti_blink = true

@@ -76,6 +76,17 @@ const SpriteFx := preload("res://scripts/fx/sprite_fx.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const RenderReads := preload("res://scripts/world/render_reads.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 ## Meta on a drawn piece: the seed point _pin_seeds gave it last (asking the renderer for the instance
 ## parameter waits for the render thread, every frame while a preview is open).
 const PIN_META := &"f3d_seed_pin"
@@ -766,23 +777,23 @@ func pan_by(pixels: Vector2) -> void:
 	if h <= 0.0:
 		return
 	user_moved = true
-	var per_pixel := 2.0 * _fit_dist * zoom * tan(deg_to_rad(_camera.fov * 0.5)) / h
-	pan += Vector2(-pixels.x, pixels.y) * per_pixel
+	pan = _nat().preview_pan_delta(pixels, pan, h, _fit_dist, zoom, _camera.fov)
 	_place(_fit_centre, _fit_dist * zoom, _fit_radius)
 
 
 ## Turns the model by a drag of `pixels`: across spins it round the middle, up and down tilts the camera.
 func orbit(pixels: Vector2) -> void:
 	user_moved = true
-	_spin.rotate_y(deg_to_rad(pixels.x * DRAG_DEGREES))
-	tilt = clampf(tilt + pixels.y * DRAG_DEGREES, TILT_MIN, TILT_MAX)
+	var step: Dictionary = _nat().preview_orbit_step(pixels, tilt, DRAG_DEGREES, TILT_MIN, TILT_MAX)
+	_spin.rotate_y(float(step["spin_y_rad"]))
+	tilt = float(step["tilt"])
 	_place(_fit_centre, _fit_dist * zoom, _fit_radius)
 
 
 ## Zooms in (factor under 1) or out, within ZOOM_MIN and ZOOM_MAX of the fitted distance.
 func zoom_by(factor: float) -> void:
 	user_moved = true
-	zoom = clampf(zoom * factor, ZOOM_MIN, ZOOM_MAX)
+	zoom = float(_nat().preview_zoom_step(zoom, factor, ZOOM_MIN, ZOOM_MAX))
 	_place(_fit_centre, _fit_dist * zoom, _fit_radius)
 
 
@@ -849,11 +860,17 @@ func _try() -> void:
 	body.name = "Body"
 	body.mesh = mesh
 	_holder.add_child(body)
+	var painted_turret := Switches.on("--turret-color") and PreviewTurret.can_play(model)
+	if painted_turret:
+		body.set_instance_shader_parameter(&"f3d_paint_from", -2000.0)
 	# The moving parts (a drill's head, a radar's dish) are meshes of their own, at rest in model space.
 	for part: ModelLibrary.AnimPart in ModelLibrary.parts_for(model):
 		if part.mesh == null or part.lit:
 			continue
-		_holder.add_child(part_node(part.mesh, Transform3D.IDENTITY, part))
+		var moving := part_node(part.mesh, Transform3D.IDENTITY, part)
+		if painted_turret:
+			moving.set_instance_shader_parameter(&"f3d_paint_from", -2000.0)
+		_holder.add_child(moving)
 	for p: Array in pieces:
 		var end_piece := part_node(p[0], p[1], p[2] if p.size() > 2 else null)
 		end_piece.name = "BeltEnd%d" % _holder.get_child_count()
@@ -990,53 +1007,28 @@ func _frame() -> void:
 	if shown_mesh == null:
 		return
 	var box := model_box()
-	var mid := box.get_center()
-	_holder.position = Vector3(-mid.x, 0.0, -mid.z)
-	var centre := Vector3(0.0, mid.y, 0.0)
-	var radius := maxf(box.size.length() * 0.5, 0.15)
-	var half_v := deg_to_rad(_camera.fov * 0.5)
-	var size := Vector2(viewport.size)
-	var aspect := size.x / size.y if size.y > 0.0 else 1.0
-	var half := minf(half_v, atan(tan(half_v) * aspect))
-	var dist := radius / sin(half) * 1.05
-	var panned := pan  # fitted unpanned, the pan put back after
-	pan = Vector2.ZERO
-	_place(centre, dist, radius)
-	if is_inside_tree() and size.x > 0.0 and size.y > 0.0:
-		# A picture held still is fitted as it stands; a model as it turns.
-		var samples := 1 if model.begins_with(SPRITE_PREFIX) else TURN_SAMPLES
-		for i in 3:
-			var took := 0.0  # the share of the picture the turning box takes, from its middle out
-			for k in samples:
-				var r := box_on_screen(k * TAU / samples)
-				var reach := Vector2(maxf(size.x * 0.5 - r.position.x, r.end.x - size.x * 0.5) / (size.x * 0.5),
-					maxf(size.y * 0.5 - r.position.y, r.end.y - size.y * 0.5) / (size.y * 0.5))
-				took = maxf(took, maxf(reach.x, reach.y))
-			if took <= 0.0:
-				break
-			# Nearer or further so it takes FILL of the picture: sizes on screen go as 1 / distance
-			# (near enough once the camera is a few radii away; a second pass finishes it).
-			dist = maxf(dist * took / FILL, radius * 1.2)
-			_place(centre, dist, radius)
-	if model.begins_with(SPRITE_PREFIX) and is_inside_tree() and size.y > 0.0:
-		# No larger than PICTURE_ZOOM of the preview's pixels a picture pixel: a tile is `px` picture pixels.
+	var is_spr := model.begins_with(SPRITE_PREFIX)
+	var px_per_tile := 0.0
+	if is_spr and is_inside_tree() and viewport.size.y > 0:
 		var pic := SpriteStandins.picture(str(shown_sprite()[0]), int(shown_sprite()[1]))
-		var px: float = pic.get("px_per_tile", 0.0)
-		if px > 0.0:
-			# Screen pixels a tile at distance d: size.y / (2 d tan(half_v)).
-			dist = maxf(dist, size.y / (2.0 * tan(half_v) * PICTURE_ZOOM * px))
-			_place(centre, dist, radius)
-	_fit_centre = centre
-	_fit_dist = dist
-	_fit_radius = radius
-	pan = panned
-	if tilt != TILT or zoom != 1.0 or pan != Vector2.ZERO:
-		_place(centre, dist * zoom, radius)
-	_ground.position.y = minf(box.position.y, 0.0) - 0.01
+		px_per_tile = float(pic.get("px_per_tile", 0.0))
+	var vp_sz := Vector2(viewport.size) if is_inside_tree() else Vector2.ZERO
+	var res: Dictionary = _nat().preview_frame_math(box, _camera.fov, vp_sz, tilt, TILT,
+		pan, PAN_LIMIT, zoom, FILL, TURN_SAMPLES, is_spr, px_per_tile, PICTURE_ZOOM, _world.transform)
+	_holder.position = res["holder_pos"] as Vector3
+	_fit_centre = res["centre"] as Vector3
+	_fit_dist = float(res["dist"])
+	_fit_radius = float(res["radius"])
+	pan = res["pan"] as Vector2
+	_camera.transform = res["cam_transform"] as Transform3D
+	_camera.near = float(res["cam_near"])
+	_camera.far = float(res["cam_far"])
+	_sun.directional_shadow_max_distance = float(res["shadow_dist"])
+	_ground.position.y = float(res["ground_y"])
 	# The shadow fades out round the model, past where a model this size casts one.
 	var floor_material := _ground.material_override as ShaderMaterial
-	floor_material.set_shader_parameter("fade_from", radius * 1.5)
-	floor_material.set_shader_parameter("fade_to", radius * 4.0)
+	floor_material.set_shader_parameter("fade_from", float(res["fade_from"]))
+	floor_material.set_shader_parameter("fade_to", float(res["fade_to"]))
 	if not is_picture():
 		_pin_seeds()
 	if not _needs_live_render():
@@ -1061,34 +1053,22 @@ func _pin_seeds() -> void:
 
 
 func _place(centre: Vector3, dist: float, radius: float) -> void:
-	var up := deg_to_rad(tilt)
-	var eye := centre + Vector3(0.0, sin(up), cos(up)) * dist
-	var look := Basis.looking_at(centre - eye, Vector3.UP)
-	# The pan slides camera and target together across the picture, so the model's middle sits at
-	# -pan from the picture's middle at depth `dist`: kept within PAN_LIMIT of the half-picture.
-	var half_y := dist * tan(deg_to_rad(_camera.fov * 0.5))
-	var vs := Vector2(viewport.size)
-	var half_x := half_y * (vs.x / vs.y if vs.y > 0.0 else 1.0)
-	pan = Vector2(clampf(pan.x, -half_x * PAN_LIMIT, half_x * PAN_LIMIT), clampf(pan.y, -half_y * PAN_LIMIT, half_y * PAN_LIMIT))
-	eye += look.x * pan.x + look.y * pan.y
-	_camera.transform = Transform3D(look, eye)
-	_camera.near = maxf(dist - radius * 1.5, 0.05)
-	_camera.far = dist + radius * 2.0 + 50.0
+	var placed: Dictionary = _nat().preview_place_camera(centre, dist, radius, tilt, _camera.fov,
+		Vector2(viewport.size), pan, PAN_LIMIT)
+	pan = placed["pan"] as Vector2
+	_camera.transform = placed["cam_transform"] as Transform3D
+	_camera.near = float(placed["cam_near"])
+	_camera.far = float(placed["cam_far"])
 	# One shadow map over the model and the floor round it: fine texels that hold still as it turns.
-	_sun.directional_shadow_max_distance = dist + radius * 3.0
+	_sun.directional_shadow_max_distance = float(placed["shadow_dist"])
 	if not _needs_live_render() and (shown_mesh != null or model != ""):
 		_wake_render(2)
 
 
 ## Where the model's box lands in the picture at turn `angle`, in its pixels.
 func box_on_screen(angle: float) -> Rect2:
-	var box := model_box()
-	var turn := _world.transform * Transform3D(Basis(Vector3.UP, angle), Vector3.ZERO) * Transform3D(Basis.IDENTITY, _holder.position)
-	var r := Rect2()
-	for i in 8:
-		var at := _camera.unproject_position(turn * box.get_endpoint(i))
-		r = Rect2(at, Vector2.ZERO) if i == 0 else r.expand(at)
-	return r
+	return _nat().preview_box_on_screen(model_box(), _world.transform, _holder.position, angle,
+		_world.transform * _camera.transform, _camera.fov, Vector2(viewport.size))
 
 
 ## Whether every corner of the model's box is inside the picture at turn `angle` (the tests).

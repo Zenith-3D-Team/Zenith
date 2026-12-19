@@ -30,9 +30,9 @@ import specs  # noqa: E402
 import factorio_install  # noqa: E402
 import packs  # noqa: E402
 
-GODOT = os.environ.get("GODOT", os.path.expandvars(
-    r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\GodotEngine.GodotEngine_Microsoft.Winget.Source_8wekyb3d8bbwe"
-    r"\Godot_v4.7.2-stable_win64.exe"))
+import check  # noqa: E402
+
+GODOT = check.godot_path() or "godot"  # Godot 4.8: $GODOT, else our 4.8 build (check.py godot_path)
 # The owner's review folder is in the main checkout (shared by every worktree).
 # A session worktree (three folders below the main checkout) finds it three levels up.
 _MAIN = REPO.split(os.sep + ".claude" + os.sep + "worktrees" + os.sep)[0]

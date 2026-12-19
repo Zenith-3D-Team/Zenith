@@ -13,6 +13,18 @@ extends RefCounted
 ## them from here: a loaded save keeps its own (Space Exploration refuses Space Age, say).
 
 const Paths := preload("res://scripts/menu/paths.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := &"MenuCoreNative"
+
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if _nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(NATIVE_CLASS):
+			_nat = ClassDB.instantiate(NATIVE_CLASS)
+	return _nat
 
 const FILE := "zenith-mods.json"
 const BRIDGE := "factorio-3d-bridge"
@@ -31,8 +43,14 @@ static func path(data_dir := "") -> String:
 ## last save's mods and DLC aren't taken for the player's; a list only the Mods window wrote counts
 ## as it is.
 static func states(data_dir := "") -> Dictionary:
-	var out := {}
 	var file := path(data_dir)
+	var nat := _native()
+	if nat != null:
+		var z_json := FileAccess.get_file_as_string(file) if FileAccess.file_exists(file) else ""
+		var m_file := (data_dir if data_dir != "" else Paths.server_data_dir()).path_join("mods/mod-list.json")
+		var m_json := FileAccess.get_file_as_string(m_file) if (z_json == "" and FileAccess.file_exists(m_file)) else ""
+		return nat.call("mod_parse_states", z_json, m_json)
+	var out := {}
 	if FileAccess.file_exists(file):
 		for m in _entries(file):
 			out[str(m.get("name", ""))] = bool(m.get("enabled", false))
@@ -117,6 +135,16 @@ static func folder(mods_dir: String) -> Dictionary:
 	var out := {}
 	if not DirAccess.dir_exists_absolute(mods_dir):
 		return out
+	var nat := _native()
+	if nat != null:
+		var files := DirAccess.get_files_at(mods_dir)
+		var dirs := DirAccess.get_directories_at(mods_dir)
+		var dir_infos := {}
+		for d in dirs:
+			var info := info_at(mods_dir.path_join(d))
+			if not info.is_empty():
+				dir_infos[d] = info
+		return nat.call("mod_scan_folder_names", files, dirs, dir_infos, mods_dir)
 	var re := RegEx.create_from_string("^(.+)_(\\d+\\.\\d+\\.\\d+)(\\.zip)?$")
 	for f in DirAccess.get_files_at(mods_dir):
 		var m := re.search(f)
@@ -142,6 +170,9 @@ static func _put(out: Dictionary, name: String, version: String, at: String) -> 
 
 ## The highest of a mod's versions ("1.10.0" over "1.9.3").
 static func highest(versions: Array) -> String:
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("mod_highest_version", versions))
 	var best := ""
 	for v in versions:
 		if best == "" or newer(str(v), best):
@@ -150,6 +181,9 @@ static func highest(versions: Array) -> String:
 
 
 static func newer(a: String, b: String) -> bool:
+	var nat := _native()
+	if nat != null:
+		return bool(nat.call("mod_newer_version", a, b))
 	var pa := a.split(".")
 	var pb := b.split(".")
 	for i in maxi(pa.size(), pb.size()):
@@ -195,6 +229,9 @@ static func dependencies(info: Dictionary) -> Array:
 	var deps = info.get("dependencies", [])
 	if not deps is Array:
 		return out
+	var nat := _native()
+	if nat != null:
+		return nat.call("mod_parse_dependencies", deps)
 	var re := RegEx.create_from_string("^\\s*(!|\\?|\\(\\?\\)|~|\\+)?\\s*(.+?)\\s*(?:(?:<=|>=|=|<|>)\\s*\\S+)?\\s*$")
 	for d in deps:
 		var m := re.search(str(d))
@@ -220,6 +257,17 @@ static func add_to(running: Dictionary, wanted: Array, mods_dir: String) -> Dict
 				v = highest(versions.keys())
 			infos[name] = info_of(str(versions[v])) if v != "" else {}
 		return infos[name]
+	var nat := _native()
+	if nat != null:
+		for name in have:
+			info.call(str(name))
+		for name in running:
+			info.call(str(name))
+		var res: Dictionary = nat.call("mod_resolve_add_to", running, wanted, have, infos)
+		var res_added: Array = res.get("added", [])
+		for n in res_added:
+			running[str(n)] = ""
+		return {"added": res_added, "left_out": res.get("left_out", [])}
 	var added: Array = []
 	var left_out: Array = []
 	for want in wanted:

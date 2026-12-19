@@ -13,12 +13,24 @@ extends Button
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 
 ## crafting_queue_slot's pie_progress_color.
 const PIE_COLOR := Color(0.98, 0.66, 0.22, 0.5)
 const HIGHLIGHT_MS := 1000.0
 
 static var slot_flash := not Switches.has("--inv-slot-flash=off")
+static var slots_refresh_lean := Switches.on("--slots-refresh-lean")
 var highlight_until := 0
 ## I2 (Factorio 2.1.8, "Hovering fixed item slot highlights items in inventory"): lit, steadily (not
 ## the new-item flash), while the mouse is over a slot the machine fixes to this item (an assembler's
@@ -145,10 +157,11 @@ func set_stack(new_item: String, new_count: int, is_ghost := false) -> void:
 ## Quality, freshness and a blueprint's icons from a slot dictionary ({"item", "count",
 ## "quality"?, "freshness"?, "icons"?}).
 func set_extra(stack: Dictionary) -> void:
-	var q := str(stack.get("quality", ""))
-	var f := float(stack.get("freshness", -1.0))
-	var d := float(stack.get("durability", -1.0))
-	var i: Array = stack.get("icons", []) if stack.get("icons") is Array else []
+	var parsed: Dictionary = _nat().slot_parse_extra(stack)
+	var q: String = str(parsed["quality"])
+	var f: float = float(parsed["freshness"])
+	var d: float = float(parsed["durability"])
+	var i: Array = parsed["icons"]
 	if q != quality or not is_equal_approx(f, freshness) or not is_equal_approx(d, durability) or i != record_icons:
 		quality = q
 		freshness = f
@@ -168,26 +181,18 @@ static func quality_icon(q: String) -> Texture2D:
 
 ## Tooltip lines for a stack's quality and freshness, as Factorio's item tooltip shows them.
 static func extra_lines(stack: Dictionary) -> Array:
-	var lines: Array = []
-	var q := str(stack.get("quality", ""))
-	if q != "" and q != "normal":
-		lines.append(["Quality: %s" % q.capitalize(), "", QUALITY_COLORS.get(q, Kit.DISABLED_TEXT)])
-	if stack.has("freshness"):
-		lines.append(["Freshness: %d%%" % roundi(float(stack["freshness"]) * 100.0), "", freshness_color(float(stack["freshness"]))])
-	return lines
+	return _nat().slot_extra_lines(stack, Kit.DISABLED_TEXT)
 
 
 ## Green while fresh, through yellow, to red about to spoil.
 static func freshness_color(f: float) -> Color:
-	return Color(0.9, 0.2, 0.15).lerp(Color(1.0, 0.85, 0.2), clampf(f * 2.0, 0.0, 1.0)) if f < 0.5 		else Color(1.0, 0.85, 0.2).lerp(Color(0.35, 0.85, 0.3), clampf(f * 2.0 - 1.0, 0.0, 1.0))
+	return _nat().slot_freshness_color(f)
 
 
 ## What stays in a slot whose stack is in the cursor (hand_slot: [role, index, n picked up, 0: all]):
 ## -1 when the whole stack was taken.
 static func hand_left_of(hand_slot: Array, stack: Dictionary) -> int:
-	var n := int(hand_slot[2]) if hand_slot.size() >= 3 else 0
-	var have := int(stack.get("count", 0))
-	return have - n if n > 0 and n < have else -1
+	return int(_nat().slot_hand_left_of(hand_slot, stack))
 
 
 ## `left` >= 0: only part was picked up and that many stay in the slot (drawn as a normal stack).
@@ -215,6 +220,8 @@ func set_logistic_state(new_max: int, tint: Color, cmp := "") -> void:
 
 
 func set_tip(title: String, lines: Array = []) -> void:
+	if slots_refresh_lean and title == tip_title and lines == tip_lines:
+		return
 	tip_title = title
 	tip_lines = lines
 	tooltip_text = title  # non-empty, so Godot asks _make_custom_tooltip
@@ -302,17 +309,9 @@ func _draw() -> void:
 ## Up to four icons over an item's picture `rect`: one alone at most of its size, more in a 2 x 2
 ## square, as Factorio draws a blueprint's or book's icons.
 static func draw_record_icons(on: CanvasItem, icons: Array, rect: Rect2, modulate := Color.WHITE) -> void:
-	var n := mini(icons.size(), 4)
-	if n == 0:
-		return
-	var cell := rect.size.x * (0.875 if n == 1 else 0.4375)
-	var origin := rect.position + (rect.size - Vector2(cell, cell) * (1.0 if n == 1 else 2.0)) * 0.5
-	for i in n:
-		var icon = icons[i]
-		var name := str(icon[1]) if icon is Array and icon.size() >= 2 else ""
-		if name != "":
-			var at := origin + Vector2(i % 2, i / 2) * cell if n > 1 else origin
-			on.draw_texture_rect(Kit.item_icon(name), Rect2(at, Vector2(cell, cell)), false, modulate)
+	for draw_item in _nat().slot_record_icon_draws(icons, rect):
+		var d: Dictionary = draw_item
+		on.draw_texture_rect(Kit.item_icon(str(d["name"])), d["rect"] as Rect2, false, modulate)
 
 
 ## The part done, clockwise from the top, as Factorio's crafting queue shows it.
@@ -329,17 +328,7 @@ func _draw_pie(done: float) -> void:
 ## side. Worked out exactly, so the edge sweeps evenly (points clamped to the square wobbled at the
 ## corners from frame to frame).
 static func pie_points(rect: Rect2, done: float) -> PackedVector2Array:
-	var c := rect.get_center()
-	var half := rect.size * 0.5
-	var end := TAU * clampf(done, 0.0, 0.9999)
-	var points := PackedVector2Array([c, c + Vector2(0, -half.y)])
-	for corner in [Vector2(half.x, -half.y), half, Vector2(-half.x, half.y), -half]:
-		if fposmod(atan2(corner.x, -corner.y), TAU) < end:
-			points.append(c + corner)
-	var along := Vector2(sin(end), -cos(end))
-	var reach := minf(half.x / maxf(absf(along.x), 0.0001), half.y / maxf(absf(along.y), 0.0001))
-	points.append(c + along * reach)
-	return points
+	return _nat().slot_pie_points(rect, done)
 
 
 func _make_custom_tooltip(_for_text: String) -> Object:

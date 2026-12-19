@@ -1,5 +1,5 @@
 // ZenithHookUpscaler: the do-nothing upscaler that proves the engine hook (FSR 4 plan, step 2). It uses Zenith's
-// Godot patches (tools/godot-patches/4.7.2): the custom scaling mode (0001), the native command-list callback
+// Godot patches (tools/godot-patches/4.8): the custom scaling mode (0001), the native command-list callback
 // (0002) and the upscaler's inputs (0003). Each frame it copies the 3D picture into the upscaled texture with a
 // plain D3D12 CopyTextureRegion recorded into Godot's own command list: the whole picture at render scale 1.0,
 // the top-left corner of the output below it. No vendor code; AMD FSR and DLSS later take its place.

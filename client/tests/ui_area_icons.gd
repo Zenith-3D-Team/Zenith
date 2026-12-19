@@ -65,12 +65,14 @@ func _planet_spin() -> void:
 	spin.heard(6000.0, [["vulcanus", 5400, 25000, 0], ["nauvis", 25200, 50000, 0]])
 	check(absf(spin.turns("vulcanus") - 0.25) < 1e-5 and absf(spin.turns("nauvis") - 0.5) < 1e-5,
 		"a planet's turn is its surface's daytime: %.5f %.5f" % [spin.turns("vulcanus"), spin.turns("nauvis")])
-	# The drawn clock settles about a frame ahead of the game (game_clock.gd): a second to settle, then
-	# one game second at 60 UPS measured.
-	for i in 60:
-		spin.advance(1.0 / 60.0)
-	spin.heard(6060.0, [["vulcanus", 5400, int(round((0.25 + 60.0 / 5400.0) * 100000.0)), 0],
-		["nauvis", 25200, int(round((0.5 + 60.0 / 25200.0) * 100000.0)), 0]])
+	# The drawn clock settles about a frame ahead of the game (game_clock.gd, 0.75/s smooth steer):
+	# four seconds to settle, then one game second at 60 UPS measured.
+	for s in 4:
+		for i in 60:
+			spin.advance(1.0 / 60.0)
+		var tk := 60.0 * (s + 1)
+		spin.heard(6000.0 + tk, [["vulcanus", 5400, int(round((0.25 + tk / 5400.0) * 100000.0)), 0],
+			["nauvis", 25200, int(round((0.5 + tk / 25200.0) * 100000.0)), 0]])
 	var v0 := spin.angle("vulcanus")
 	var n0 := spin.angle("nauvis")
 	for i in 60:
@@ -80,21 +82,21 @@ func _planet_spin() -> void:
 	check(absf(v_deg - 360.0 / 90.0) < 0.01 and absf(n_deg - 360.0 / 420.0) < 0.01,
 		"a game second turns Vulcanus 360 degrees / 90 s and Nauvis 360 / 420 s: %.4f %.4f" % [v_deg, n_deg])
 	# An update 0.01 turn ahead of the drawn planet: no jump, then eased onto the game's.
-	var at := 0.25 + 120.0 / 5400.0 + 0.01
+	var at := 0.25 + 300.0 / 5400.0 + 0.01
 	var before := spin.turns("vulcanus")
-	spin.heard(6120.0, [["vulcanus", 5400, int(round(at * 100000.0)), 0]])
+	spin.heard(6300.0, [["vulcanus", 5400, int(round(at * 100000.0)), 0]])
 	var no_jump := absf(spin.turns("vulcanus") - before) < 1e-4
 	for s in 4:
 		for i in 60:
 			spin.advance(1.0 / 60.0)
-		spin.heard(6180.0 + 60.0 * s, [["vulcanus", 5400, int(round((at + (60.0 + 60.0 * s) / 5400.0) * 100000.0)), 0]])
+		spin.heard(6360.0 + 60.0 * s, [["vulcanus", 5400, int(round((at + (60.0 + 60.0 * s) / 5400.0) * 100000.0)), 0]])
 	var want := fposmod(at + 240.0 / 5400.0, 1.0)
 	# Within a couple of ticks (the drawn clock's frame ahead): 0.01 turn would be 54.
 	check(no_jump and absf(spin.turns("vulcanus") - want) < 5e-4,
 		"phase-locked to the daytime: an update eased in without a jump: %.5f, want %.5f" % [spin.turns("vulcanus"), want])
 	for i in 60:
 		spin.advance(1.0 / 60.0)
-	spin.heard(6420.0, [["vulcanus", 5400, 80000, 0]])
+	spin.heard(6600.0, [["vulcanus", 5400, 80000, 0]])
 	check(absf(spin.turns("vulcanus") - 0.8) < 5e-4, "a jump in the time of day is taken at once: %.4f" % spin.turns("vulcanus"))
 	# Paused: no updates, the clock holds at its limit and the planet with it.
 	for i in 240:
@@ -226,6 +228,7 @@ func _icons(hud: Hud) -> void:
 	hill.fill(Color(6.0, 0, 0))
 	var GroundHeightT := preload("res://scripts/world/ground_height.gd")
 	GroundHeightT.set_field(hill, Vector2(-8, -8), 2.0)
+	GroundHeightT.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	alt_collect(overlay)
 	var hill_icon: Rect2 = (overlay._icons.values()[0] as Array)[0]
 	var lifted: float = fp_rig.camera.unproject_position(Vector3(5.5, 6.0, 5.5)).y - fp_rig.camera.unproject_position(Vector3(5.5, 0.0, 5.5)).y
@@ -556,15 +559,24 @@ func _icons(hud: Hud) -> void:
 		piled_ok = piled_ok and absf(float(piled_ys[j]) - (0.2 + 0.07 * j)) < 0.002
 	check(piled_ok,
 		"bfar h: a lane of stacks of 4 is two piles of four icons, each a step higher in one place: %s" % [piled_ys])
-	# Far icon piles are messy as models' are, the icon under them turned too (ItemCards.turn_for: a
-	# lone icon had stood square beside turned ones, owner), each copy above PILE_TURN more.
+	# Far icon piles turn by ItemCards.turn_for (aligned default: base 0.0, each copy PILE_TURN more;
+	# --belt-item-yaw=old: turned base too, each copy PILE_TURN more).
 	var far_seed: int = BeltLanesScript.Job.slot_seed(100 * 256, 40 * 256, 0, 0)
 	var far_cs: Array = []
-	var far_turn_ok: bool = absf(ItemCardsScript.turn_for(far_seed)) > 0.0001
+	var far_turn_ok := true
 	for j in range(0, 4):
 		var want_a := ItemCardsScript.turn_for(far_seed, j)
 		far_cs.append(snappedf(piled_buf[j * stride], 0.0001))
 		far_turn_ok = far_turn_ok and absf(piled_buf[j * stride] - cos(want_a)) < 0.0001 and absf(piled_buf[j * stride + 2] - sin(want_a)) < 0.0001
+	var yaw_was: float = ItemCardsScript.max_yaw
+	ItemCardsScript.max_yaw = ItemCardsScript.MAX_YAW
+	var piled_turned: Dictionary = BeltLanesScript.Job.build([100 * 256, 40 * 256, 4, 1, 2], [2, 1], 0.2, [4, 1])
+	var piled_tbuf: PackedFloat32Array = piled_turned.get(1, PackedFloat32Array())
+	far_turn_ok = far_turn_ok and absf(ItemCardsScript.turn_for(far_seed)) > 0.0001 and piled_tbuf.size() >= stride * 4
+	for j in range(0, 4):
+		var want_a := ItemCardsScript.turn_for(far_seed, j)
+		far_turn_ok = far_turn_ok and absf(piled_tbuf[j * stride] - cos(want_a)) < 0.0001 and absf(piled_tbuf[j * stride + 2] - sin(want_a)) < 0.0001
+	ItemCardsScript.max_yaw = yaw_was
 	check(far_turn_ok, "bfar h: an icon pile turns by ItemCards.turn_for, the icon under it too, each copy PILE_TURN more: %s" % [far_cs])
 	# G16: lane icons start where the items drawn now were read (bi fx, fy, fr), not round the camera,
 	# which runs ahead while panning; at any Belt items in full distance; exactly there, no overlap.
@@ -598,6 +610,7 @@ func _icons(hud: Hud) -> void:
 	# Moving belt items' Automatic keeps the bridge's reading within its share of the server's tick:
 	# each update says what it took (bs w over p ticks), and with frames and the game to spare the cap
 	# grows a fifth only while that would still fit AUTO_WORK units a tick; a quarter over shrinks it.
+	var _v1_belts_0: Array = _v1_belt_begin()
 	var work_items = BeltItemsScript.new()
 	add_child(work_items)
 	work_items._sync = true
@@ -704,6 +717,7 @@ func _icons(hud: Hud) -> void:
 		"hand-over: an item on a dropped lane stays until its chunk's icons exist (%d, held %s, icons made hidden %s), then both swap in one job's frame" % [kept_n, held_now, hidden_built])
 	ho_items.queue_free()
 	ho_lanes.queue_free()
+	_v1_belt_end(_v1_belts_0)
 	# The old two belt settings: Belt items far away becomes the Belt item distance, Belt items in
 	# full goes (Belt updates decides how far items move).
 	var belt_path_was: String = Settings.path
@@ -836,6 +850,7 @@ func _icons(hud: Hud) -> void:
 	# Belt items' simulation runs on a worker thread: the same items and records as on the main thread,
 	# and a dropped lane's items go.
 	var layers: Array = []
+	var _v1_belts_1: Array = _v1_belt_begin()
 	for sync in [false, true]:
 		var bil = BeltItemsScript.new()
 		add_child(bil)
@@ -867,6 +882,7 @@ func _icons(hud: Hud) -> void:
 			await get_tree().process_frame
 		layers.append(bil.count())
 		bil.queue_free()
+	_v1_belt_end(_v1_belts_1)
 	check(layers[0][0] == 300 and layers[0][1] == 3 and layers[1] == 290,
 		"bs on a worker thread: 300 items in 3 kinds, a dropped line's 10 go (%s)" % [layers])
 	check(layers[0][2] != null and layers[2][2] != null and (layers[0][2] as Vector3).is_equal_approx(layers[2][2]) and layers[3] == 290,
@@ -1033,6 +1049,8 @@ func _icons(hud: Hud) -> void:
 	# By default, 2D/3D auto-swap on zoom is off and the top-bar button switches between 2D map and 3D view,
 	# preserving the viewed surface even after Factorio sends the character's surface back.
 	var map_auto_was = Settings.get_value("camera", "map_auto_swap")
+	var zoom_args_were := Switches.args()
+	Switches.set_test_args(PackedStringArray(["--zoom-out-map=off"]))  # as before the 3D bar to the map (_zoom_out_map)
 	var char_si_was: int = ui.model.character_si
 	var charts_was: Dictionary = ui.model.map_charts.duplicate()
 	var tags_was: Array = ui.model.map_tags.duplicate()
@@ -1115,6 +1133,7 @@ func _icons(hud: Hud) -> void:
 		cam_rig.zoom(1.1)
 	var alert_stays: bool = ui.remote and is_equal_approx(cam_rig._distance_goal, cam_rig.max_distance)
 	ui.end_remote_view()
+	Switches.set_test_args(zoom_args_were)
 	check(is_equal_approx(handoff, 320.0) and is_equal_approx(map_reached, 320.0) and map_reached > cam_rig.max_distance
 		and out_steps > 1 and out_steps < 200 and back_on_map and alert_stays,
 		"issue #4: with auto-swap on, the map's remote view zooms out to the setting's distance (%d tiles, past Furthest zoom), then the map comes back on the same surface at its closest zoom" % int(map_reached))
@@ -1133,8 +1152,29 @@ func _icons(hud: Hud) -> void:
 		"Projection setting: orthographic when chosen, F6 always orthographic, back to the setting after; no O key")
 	Settings.set_value("camera", "orthographic", ortho_was)
 	cam_rig.apply_settings()
-	# Owner's H17: the map's remote view has a projection of its own, and F7 switches the one in use.
+	# Global F7 orthographic mode stays on from remote view back to normal view until pressed again.
 	var map_ortho_was = Settings.get_value("camera", "map_orthographic")
+	var fp_ortho_was = Settings.get_value("camera", "first_person_orthographic")
+	Settings.set_value("camera", "map_orthographic", false)
+	Settings.set_value("camera", "orthographic", false)
+	Settings.set_value("camera", "first_person_orthographic", false)
+	cam_rig.apply_settings()
+	ui._zoom_into_world(Vector2(40, 12))
+	cam_rig._process(0.0)
+	var g_map_said: String = cam_rig.toggle_projection()
+	cam_rig._process(0.0)
+	var g_map_ortho: bool = cam_rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL
+	ui.end_remote_view()
+	cam_rig._process(0.0)
+	var g_stays_ortho: bool = not cam_rig.in_remote and cam_rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL
+	var g_off_said: String = cam_rig.toggle_projection()
+	cam_rig._process(0.0)
+	var g_back_persp: bool = cam_rig.camera.projection == Camera3D.PROJECTION_PERSPECTIVE
+	check(g_map_said == "Orthographic view: on" and g_map_ortho and g_stays_ortho
+		and g_off_said == "Orthographic view: off" and g_back_persp,
+		"Global F7: toggling ortho in remote view stays ortho after leaving remote until F7 is pressed again")
+	# Owner's H17 (--f7-ortho=per-view): the map's remote view has a projection of its own, and F7 switches the one in use.
+	CameraRig.f7_global = false
 	Settings.set_value("camera", "map_orthographic", false)
 	Settings.set_value("camera", "orthographic", false)
 	cam_rig.apply_settings()
@@ -1150,10 +1190,12 @@ func _icons(hud: Hud) -> void:
 	var h17_normal_said: String = cam_rig.toggle_projection()
 	var normal_f7: bool = cam_rig.orthographic and bool(Settings.get_value("camera", "orthographic"))
 	cam_rig.toggle_projection()
+	CameraRig.f7_global = true
 	check(map_persp and map_f7 and h17_map_said.begins_with("Map view") and normal_back and normal_f7 and h17_normal_said.begins_with("Normal view")
 		and Controls.LIST.any(func(a: Array) -> bool: return a[0] == "toggle_projection" and a[1] == [KEY_F7]),
-		"H17: the map's view keeps its own projection, F7 switches the one in use (map, then normal) and saves it")
+		"H17 (--f7-ortho=per-view): the map's view keeps its own projection, F7 switches the one in use (map, then normal) and saves it")
 	Settings.set_value("camera", "map_orthographic", map_ortho_was)
+	Settings.set_value("camera", "first_person_orthographic", fp_ortho_was)
 	Settings.set_value("camera", "orthographic", ortho_was)
 	cam_rig.apply_settings()
 	# Owner's H19: Settings > Camera > Furthest zoom sets how far the wheel zooms out.
@@ -1860,7 +1902,7 @@ func _gpu_movers() -> void:
 		custom = Color(b[o + 12], b[o + 13], b[o + 14], b[o + 15])
 		origin = Vector3(b[o + 3], b[o + 7], b[o + 11])
 		var mat := (layer.mmi.multimesh.mesh as Mesh).surface_get_material(0) as ShaderMaterial
-		shader_ok = mat != null and mat.shader == preload("res://shaders/factorio_material_mover.gdshader")
+		shader_ok = mat != null and preload("res://scripts/world/opaque_fade.gd").base_of(mat.shader) == preload("res://shaders/factorio_material_mover.gdshader")
 	var biter_at = biters.position_of(920)
 	check(walker != null and walker.slot >= 0 and int(custom.b) == walker.slot + 1 and origin.is_equal_approx(Vector3(48, 0, 16))
 		and shader_ok and biter_at != null and (biter_at as Vector3).x > 40.5,
@@ -1931,7 +1973,7 @@ func _robot_swarm() -> void:
 	for mmi in parts:
 		if mmi.material_override == null:
 			var mat := mmi.multimesh.mesh.surface_get_material(0) as ShaderMaterial
-			shader_ok = shader_ok and mat != null and mat.shader == preload("res://shaders/factorio_material_robot.gdshader")
+			shader_ok = shader_ok and mat != null and preload("res://scripts/world/opaque_fade.gd").base_of(mat.shader) == preload("res://shaders/factorio_material_robot.gdshader")
 	check(shader_ok, "robots' parts use the robot shader, their shadows the drop-shadow material")
 	var at := func(unit: int) -> Array: return swarm.drawn(layer._movers[unit].bot)
 	var flying: Array = at.call(1000)

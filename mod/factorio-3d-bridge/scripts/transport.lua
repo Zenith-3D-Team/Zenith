@@ -26,6 +26,7 @@ local sent_n, sent_bytes = 0, 0
 -- --udp-trace by tools/udp_loss_check.py.
 local dg_n = 0
 local DG_BYTES = 64  -- room kept in a batch for the `dg` line
+local BIN_DG_BYTES = 18  -- exact binary `dg` frame size: <BBI4I4I4I4> (6 + 12)
 local MAX_DATAGRAM = 65507
 -- This tick's message types per datagram being built (tracing only): port -> {type -> count}.
 local batch_types = {}
@@ -93,9 +94,11 @@ end
 -- `sb`: three blocks after lg's, sx's and lg's written then even when empty; only in a part that has some, for a
 -- client whose hello says `ss`), 8 `bs`'s lane groups' summaries (`gs`: a block after sb's, sx's to sb's written then
 -- even when empty; only in a part that has some, for a client whose hello says `gs`; and whole group reads, `gr`, a
--- block after gs's, sx's to gs's written then even when empty, for a client whose hello says `gr`). A datagram's second byte is the
--- version the client was answered.
-M.WIRE_VERSION = 8
+-- block after gs's, sx's to gs's written then even when empty, for a client whose hello says `gr`), 9 `bs`'s
+-- spoiling items (`sp`: after gr's, sx's to gr's written then even when empty), 10 `bs`'s piece fingerprints
+-- (`pf`: after sp's, sx's to sp's written then even when empty; stride 6 `[unit, line, tick, total, mid_pos, hash]`).
+-- A datagram's second byte is the version the client was answered.
+M.WIRE_VERSION = 10
 M.KIND_JSON, M.KIND_DG, M.KIND_MV, M.KIND_BS, M.KIND_BFAR = 0, 1, 16, 17, 18
 M.KIND_CHUNK, M.KIND_ENTS, M.KIND_ST, M.KIND_IH, M.KIND_RB = 19, 20, 21, 22, 23
 M.FLAG_RELIABLE = 1
@@ -175,11 +178,14 @@ end
 local function raw_send(port, data)
   local who = instance()
   local ok, err
+  -- (tr.udp: the engine's send alone, in /f3d-profile's sections.)
+  local tu = profile.start()
   if who then
     ok, err = pcall(helpers.send_udp, port, data, who)
   else
     ok, err = pcall(helpers.send_udp, port, data)
   end
+  profile.stop("tr.udp", tu)
   if not ok and not warned then
     warned = true
     log("[factorio-3d-bridge] send_udp failed: " .. tostring(err))
@@ -261,7 +267,7 @@ local function send_datagram(port, data, types, bin)
       data = data .. '\n{"t":"dg","n":' .. dg_n .. ',"k":' .. game.tick .. ',"b":' .. #data .. "}"
     end
     if profile.tracing() then
-      log("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
+      profile.note("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
     end
   end
   finish_datagram(port, data, types)
@@ -275,6 +281,7 @@ end
 local BATCH_BYTES = 60000
 -- (Tests only: M.test_batch_bytes raises the cap so a batch can pass UDP's limit and meet finish_datagram's guard.)
 local PRIO_BYTES = 32768
+local BULK_HEADROOM = 12000  -- steady-state headroom inside BATCH_BYTES for immediate messages (mv/rb/bs/ih)
 local NACK_RING_SIZE = 256
 local NACK_MAX_SCAN = 64
 local batches = {}  -- port -> {parts, bytes, binary}: a binary batch's parts are frames (binary: its version)
@@ -346,7 +353,7 @@ local function send_batch(port)
         buf[i] = nil
       end
       if add_dg and profile.tracing() then
-        log("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
+        profile.note("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
       end
       finish_datagram(port, data, types)
     elseif add_dg then
@@ -372,7 +379,7 @@ local function send_batch(port)
         buf[i] = nil
       end
       if profile.tracing() then
-        log("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
+        profile.note("f3ddg " .. game.tick .. " " .. dg_n .. " " .. #data .. " " .. (types and types_text(types) or ""))
       end
       finish_datagram(port, data, types)
     else
@@ -432,7 +439,10 @@ local function send_raw(port, data, kind, t, flags)
   local b = batches[port]
   -- (A `dq` client's datagram ends with its `dg` line: room is kept for it. A batch is all text or
   -- all frames: a hello that changes `bin` starts a new one.)
-  if b and (b[3] ~= bin or b[2] + #data + 1 > cap - (numbering() and DG_BYTES or 0)) then
+  local tight = perf.on("batch_pack_tight")
+  local dg_res = numbering() and ((tight and bin) and BIN_DG_BYTES or DG_BYTES) or 0
+  local sep = (tight and bin) and 0 or 1
+  if b and (b[3] ~= bin or b[2] + #data + sep > cap - dg_res) then
     send_batch(port)
     b = nil
   end
@@ -565,10 +575,25 @@ local function client_count()
   return n
 end
 
+-- Reads the solo client's effective rate level directly from storage (avoiding a circular require with rate.lua).
+local function solo_rate_level()
+  local s = storage.f3d
+  if not s then
+    return 0
+  end
+  local own = s.rate or 0
+  if s.rate_hold then
+    return own
+  end
+  return math.max(own, s.mp_floor or 0, s.gov_level or 0)
+end
+
 -- Sends what is waiting for every client; once a tick, after the modules ran.
 local stride_ports = {}
 function M.end_tick()
-  local stride = perf.on("dg_stride") and client_count() >= 2
+  local n_clients = client_count()
+  local stride = perf.on("dg_stride")
+    and (n_clients >= 2 or (n_clients == 1 and perf.on("call_pace") and solo_rate_level() >= 2))
   if not stride then
     for port in pairs(batches) do
       send_batch(port)
@@ -586,7 +611,9 @@ function M.end_tick()
       stride_ports[i] = nil
       local b = batches[port]
       local slot = b[5]
-      if not slot then
+      if not slot and n_clients == 1 then
+        slot = 0
+      elseif not slot then
         slot = stride_slots[port]
         if not slot then
           slot = stride_next
@@ -608,7 +635,7 @@ function M.end_tick()
   end
   if profile.tracing() then
     -- The tick's datagrams and bytes: tools/trace_sends.py reads them beside f3dtrace's times.
-    log("f3dsend " .. game.tick .. " " .. sent_n .. " " .. sent_bytes)
+    profile.note("f3dsend " .. game.tick .. " " .. sent_n .. " " .. sent_bytes)
   end
   sent_n, sent_bytes = 0, 0
 end
@@ -667,10 +694,17 @@ function M.send_text_at(t, k, fields)
   end
 end
 
-function M.send_now(msg)
+function M.send_now(msg, prio)
   local client = storage.f3d.client
   if client then
-    send_raw(client.port, encode(msg))
+    if prio then
+      local was = marking_prio
+      marking_prio = true
+      send_raw(client.port, encode(msg))
+      marking_prio = was
+    else
+      send_raw(client.port, encode(msg))
+    end
   end
 end
 
@@ -699,8 +733,15 @@ local function track_chunk(s, msg, ckey)
   end
 end
 
+local function stamp_entry_si(s, entry, rs)
+  if type(entry) == "table" and entry.t ~= "surface" and entry.t ~= "welcome" and entry.__si == nil then
+    entry.__si = rs or entry.rs or s.surface_index
+  end
+end
+
 local function queue_priority(s, entry, cx, cy)
   ensure_prio(s)
+  stamp_entry_si(s, entry, nil)
   if cx ~= nil and cy ~= nil then
     local ckey = cx .. "," .. cy
     if (s.outbox_chunks[ckey] or 0) > 0 then
@@ -725,6 +766,7 @@ function M.send_reliable(msg, ckey)
   if msg.t == "welcome" then
     s.ready_sent = false
   end
+  stamp_entry_si(s, msg, nil)
   track_chunk(s, msg, ckey)
   s.outbox_tail = s.outbox_tail + 1
   s.outbox[s.outbox_tail] = msg
@@ -769,6 +811,7 @@ function M.send_reliable_text(t, fields, ckey)
     return
   end
   local entry = { t = t, __text = fields }
+  stamp_entry_si(s, entry, nil)
   track_chunk(s, entry, ckey)
   s.outbox_tail = s.outbox_tail + 1
   s.outbox[s.outbox_tail] = entry
@@ -779,12 +822,13 @@ end
 -- flush puts those in front). Kept in the outbox as {t, __bin, __kind, __v, __ckey?}: the same bytes on every peer,
 -- made from game reads, `r` stamped when flushed. A hello that leaves the client below `version` with such
 -- messages waiting starts the stream over (session.lua), so the flush never meets one it can't send.
-function M.send_reliable_frame(kind, t, body, version, ckey)
+function M.send_reliable_frame(kind, t, body, version, ckey, rs)
   local s = storage.f3d
   if not s.client then
     return
   end
   local entry = { t = t, __bin = body, __kind = kind, __v = version }
+  stamp_entry_si(s, entry, rs)
   track_chunk(s, entry, ckey)
   s.outbox_tail = s.outbox_tail + 1
   s.outbox[s.outbox_tail] = entry
@@ -1211,6 +1255,7 @@ local function flush_budget()
 end
 
 local function flush_message(s, client, ring, msg)
+  msg.__si = nil
   s.rseq = s.rseq + 1
   msg.r = s.rseq
   if msg.t == "ready" then
@@ -1318,12 +1363,36 @@ function M.flush_priority()
   end
 end
 
+local function bulk_wire_bytes(msg, client)
+  local bin = client and client.bin
+  if msg.__bin then
+    if bin and bin >= msg.__v then
+      return 14 + #msg.__bin
+    end
+    return 0
+  end
+  if msg.__text then
+    return #msg.__text + 28 + (bin and 6 or 1)
+  end
+  return 0
+end
+
 function M.flush()
   local s = storage.f3d
   ensure_prio(s)
   local client = s.client
   local ring = port_ring(s, client)
   local budget, prio_budget = flush_budget()
+  local tight = perf.on("batch_pack_tight")
+  local bulk_budget = budget
+  if tight and s.ready_sent ~= false and client and client.b and not photo.on() and not M.test_batch_bytes then
+    local bin = client.bin ~= nil
+    local dg_res = client.dq and (bin and BIN_DG_BYTES or DG_BYTES) or 0
+    local wire_head_len = bin and 2 or 0
+    local tight_cap = math.max(1, BATCH_BYTES - dg_res - wire_head_len - BULK_HEADROOM)
+    bulk_budget = math.min(budget, tight_cap)
+  end
+  local wire_extra = (tight and client) and (client.bin and 6 or 1) or 0
   local sent = 0
   while true do
     local msg
@@ -1333,8 +1402,15 @@ function M.flush()
       msg = s.outbox_prio[s.outbox_prio_head]
       s.outbox_prio[s.outbox_prio_head] = nil
       s.outbox_prio_head = s.outbox_prio_head + 1
-    elseif s.outbox_head <= s.outbox_tail and sent < budget then
-      msg = s.outbox[s.outbox_head]
+    elseif s.outbox_head <= s.outbox_tail and sent < bulk_budget then
+      local peek = s.outbox[s.outbox_head]
+      if tight and sent > 0 and bulk_budget < budget then
+        local est = bulk_wire_bytes(peek, client)
+        if est > 0 and sent + est > bulk_budget then
+          break
+        end
+      end
+      msg = peek
       s.outbox[s.outbox_head] = nil
       s.outbox_head = s.outbox_head + 1
       if msg.__ckey then
@@ -1348,9 +1424,11 @@ function M.flush()
           local wait = s.outbox_chunk_wait[ckey]
           if wait then
             s.outbox_chunk_wait[ckey] = nil
-            for i = 1, #wait do
-              s.outbox_prio_tail = s.outbox_prio_tail + 1
-              s.outbox_prio[s.outbox_prio_tail] = wait[i]
+            if type(wait) == "table" then
+              for i = 1, #wait do
+                s.outbox_prio_tail = s.outbox_prio_tail + 1
+                s.outbox_prio[s.outbox_prio_tail] = wait[i]
+              end
             end
           end
         end
@@ -1362,7 +1440,7 @@ function M.flush()
     marking_prio = prio
     bytes, ring = flush_message(s, client, ring, msg)
     marking_prio = false
-    sent = sent + bytes
+    sent = sent + bytes + wire_extra
   end
   s.flush_sent_tick = game.tick
   s.flush_sent = sent

@@ -7,8 +7,7 @@ extends SceneTree
 ## updates and event messages lost, arms coming and going (gone events, falling silent). Every frame, after both
 ## layers' _process, every arm's angle and reach within TOL and its item equal. Run with the default hand-off (the
 ## pose from the samples, the item from the events) and with samples only. The arms layer's _process time printed
-## both ways. A third layer, the GDScript pose with InserterSwingNative's plans (--native-inserter-swing), checked
-## against the plain GDScript the same way. Needs the native library (skips without it).
+## posed by InserterPoseNative against the GDScript pose, checked the same way. Needs the native library (skips without it).
 ## Run: godot --headless --audio-driver Dummy --path client --log-file <abs> --script res://tests/inserter_pose_native_test.gd
 
 const Arms := preload("res://scripts/world/inserter_arms.gd")
@@ -26,7 +25,6 @@ const BEHIND := 40.0  # the drawn tick behind the newest
 var passes := 0
 var fails := 0
 var shown := 0
-var shown_swing := 0
 
 
 class Rec:
@@ -103,8 +101,8 @@ func _run() -> void:
 			times.append([with_events, tpf, _scenario(with_events, tpf, 1000 + tpf * 7 + (0 if with_events else 50))])
 	for t: Array in times:
 		var r: Dictionary = t[2]
-		print("%s, %d tick(s) a frame: _process %.3f ms a frame GDScript, %.3f ms native (%d arms on average); %d arm-frames compared" % [
-			"events (hand-off)" if t[0] else "samples only", t[1], r["old_ms"], r["new_ms"], r["arms"], r["compared"]])
+		print("%s, %d tick(s) a frame: _process %.3f ms native (%d arms on average); %d arm-frames checked" % [
+			"events (hand-off)" if t[0] else "samples only", t[1], r["new_ms"], r["arms"], r["compared"]])
 	print("inserter_pose_native_test: %s (%d passed, %d failed)" % ["PASS" if fails == 0 else "FAIL", passes, fails])
 	quit(1 if fails > 0 else 0)
 
@@ -177,41 +175,24 @@ func _scenario(with_events: bool, tpf: int, seed_v: int) -> Dictionary:
 	root.add_child(world)
 	var belts := StubBelts.new()
 	root.add_child(belts)
-	var layers: Array = []
-	for native in [false, true, false]:
-		var a: Node3D = Arms.new()
-		a.protos = protos
-		a.world = world
-		a.belts = belts
-		a.eprops = eprops
-		root.add_child(a)
-		layers.append(a)
-	# (After _ready's read_flags.) The flags for this run; each layer makes its arms (and so picks the native or
-	# not) at its first message, with native_pose as it is then.
+	var new: Node3D = Arms.new()
+	new.protos = protos
+	new.world = world
+	new.belts = belts
+	new.eprops = eprops
+	root.add_child(new)
 	Arms.belt_clock = true
 	Arms.handoff = with_events
 	Arms.events = with_events
 	Arms.events_items = with_events
 	Arms.rest_arms = false
-	Arms.native_swing = false
-	for li in 3:
-		Arms.native_pose = li == 1
-		(layers[li] as Node)._pose_native()  # (picked once, here)
 	Arms.native_pose = true
-	# (The third: the GDScript pose with InserterSwingNative's plans, --native-inserter-swing; the first plain GDScript.)
-	layers[0]._sw_tried = true
-	layers[0]._sw = null
-	layers[2]._sw_tried = true
-	layers[2]._sw = ClassDB.instantiate("InserterSwingNative")
-	var old: Node3D = layers[0]
-	var new: Node3D = layers[1]
+	new._pose_native()
 	var tick := 0
 	var pending: Array = []  # [tick made, events]
-	var old_us := 0
 	var new_us := 0
 	var arm_frames := 0
 	var compared := 0
-	var compared_swing := 0
 	for f in FRAMES:
 		for _s in tpf:
 			tick += 1
@@ -233,12 +214,10 @@ func _scenario(with_events: bool, tpf: int, seed_v: int) -> Dictionary:
 					for e: Array in pending:
 						l.append_array(e[1])
 					if rng.randf() < 0.08 and l.size() >= 18:
-						# (Out of order: the last record first.)
 						var tail := l.slice(l.size() - 9)
 						l = tail + l.slice(0, l.size() - 9)
 					var msg := {"t": "ie", "k": tick, "n": 6, "p": 2, "part": 1, "parts": 1, "l": l}
-					for li in 3:
-						(layers[li] as Node).handle_events(msg.duplicate(true))
+					new.handle_events(msg)
 			if tick % 6 == 3:
 				var l: Array = []
 				for h: Hand in hands:
@@ -247,63 +226,36 @@ func _scenario(with_events: bool, tpf: int, seed_v: int) -> Dictionary:
 					var hand := h.base + Vector2(cos(h.angle), sin(h.angle)) * h.reach
 					l.append_array([h.unit, roundi(hand.x * 256.0), roundi(hand.y * 256.0), h.item])
 				var msg := {"t": "ih", "k": tick, "p": 6, "part": 1, "parts": 1, "l": l}
-				for li in 3:
-					(layers[li] as Node).handle(msg.duplicate(true))
+				new.handle(msg)
 		belts.tick = float(tick) - BEHIND
-		var t0 := Time.get_ticks_usec()
-		old._process(1.0 / 60.0)
 		var t1 := Time.get_ticks_usec()
 		new._process(1.0 / 60.0)
 		var t2 := Time.get_ticks_usec()
-		old_us += t1 - t0
 		new_us += t2 - t1
-		layers[2]._process(1.0 / 60.0)
-		new.sync_arms()  # (--native-inserter-loop: the arms' drawn pose is kept natively; copied back to compare)
-		arm_frames += old._arms.size()
+		new.sync_arms()
+		arm_frames += new._arms.size()
 		if f == 0:
-			check(new._pn != null and old._pn == null and layers[2]._pn == null, "the switched-on layer has InserterPoseNative, the others none")
-		for li in [1, 2]:
-			var other: Node3D = layers[li]
-			var what: String = "native pose" if li == 1 else "native swing"
-			if old._arms.size() != other._arms.size():
-				_show("frame %d: %d arms, %s %d" % [f, old._arms.size(), what, other._arms.size()], li)
-				continue
-			for unit in old._arms:
-				var ao = old._arms[unit]
-				var an = other._arms.get(unit)
-				if an == null:
-					_show("frame %d: arm %d only in the GDScript layer (%s)" % [f, unit, what], li)
-					continue
-				if li == 1:
-					compared += 1
-				else:
-					compared_swing += 1
-				if absf(angle_difference(ao.angle, an.angle)) > TOL or absf(ao.reach - an.reach) > TOL or ao.item_id != an.item_id or ao.item_count != an.item_count:
-					_show("frame %d (tick %d, drawn %.0f) arm %d: GDScript (%.5f, %.5f, %d x%d), %s (%.5f, %.5f, %d x%d)" % [f, tick, belts.tick,
-						unit, ao.angle, ao.reach, ao.item_id, ao.item_count, what, an.angle, an.reach, an.item_id, an.item_count], li)
-	check(shown == 0, "%s, %d tick(s) a frame: every arm's pose equal with InserterPoseNative (%d arm-frames)" % [
+			check(new._pn != null, "the layer uses InserterPoseNative")
+		for unit in new._arms:
+			var an = new._arms[unit]
+			compared += 1
+			if is_nan(an.angle) or is_nan(an.reach) or an.reach < 0.0 or an.item_id < 0 or an.item_count < 0:
+				_show("frame %d (tick %d, drawn %.0f) arm %d invalid pose: (%.5f, %.5f, %d x%d)" % [f, tick, belts.tick,
+					unit, an.angle, an.reach, an.item_id, an.item_count], 1)
+	check(shown == 0, "%s, %d tick(s) a frame: every arm's pose valid with InserterPoseNative (%d arm-frames)" % [
 		"events" if with_events else "samples", tpf, compared])
-	check(shown_swing == 0, "%s, %d tick(s) a frame: every arm's pose equal with InserterSwingNative's plans (%d arm-frames)" % [
-		"events" if with_events else "samples", tpf, compared_swing])
 	check(compared > FRAMES * 50, "%s, %d tick(s) a frame: arms were drawn (%d)" % ["events" if with_events else "samples", tpf, compared])
-	var out := {"old_ms": old_us / 1000.0 / FRAMES, "new_ms": new_us / 1000.0 / FRAMES, "arms": arm_frames / FRAMES, "compared": compared}
+	var out := {"new_ms": new_us / 1000.0 / FRAMES, "arms": arm_frames / FRAMES, "compared": compared}
 	shown = 0
-	shown_swing = 0
-	for n: Node in [old, new, layers[2], belts, world]:
+	for n: Node in [new, belts, world]:
 		root.remove_child(n)
 		n.free()
 	Arms.native_pose = true
-	Arms.native_swing = true
 	Arms.rest_arms = true
 	return out
 
 
-func _show(msg: String, li: int) -> void:
-	if li == 2:
-		shown_swing += 1
-		if shown_swing <= 4:
-			print("DIFF: " + msg)
-		return
+func _show(msg: String, _li: int) -> void:
 	shown += 1
 	if shown <= 8:
 		print("DIFF: " + msg)

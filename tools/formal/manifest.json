@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "sync_commit": "3d4fa93157e799141f4b48f2e01e556cc5957416",
+  "verifiers": {
+    "belt_v2": {
+      "priority": 1,
+      "module": "tools.formal.verify_belt_v2",
+      "layers": [
+        "ABSTRACT_MODEL",
+        "STRUCTURAL_SOURCE_CHECK",
+        "PRODUCTION_DIFFERENTIAL"
+      ],
+      "covered_files": [
+        "client/native/belt_sim/src/lines_v2_wire.cpp",
+        "docs/decisions/FAILED-APPROACHES.md"
+      ],
+      "properties": [
+        "unread_piece_occupancy_conservation",
+        "uid_uniqueness_and_ownership",
+        "reconciliation_idempotence",
+        "sparse_read_non_wipe",
+        "cross_piece_identity_safety",
+        "relabel_rollback_consistency",
+        "underground_span_conservation"
+      ],
+      "bounds": {
+        "quick": {
+          "max_states": 1200,
+          "max_depth": 6,
+          "episodes": 25,
+          "steps": 20
+        },
+        "deep": {
+          "max_states": 6000,
+          "max_depth": 10,
+          "episodes": 60,
+          "steps": 40
+        }
+      }
+    },
+    "protocol_sync": {
+      "priority": 2,
+      "module": "tools.formal.verify_protocol_sync",
+      "layers": [
+        "ABSTRACT_MODEL",
+        "STRUCTURAL_SOURCE_CHECK",
+        "PRODUCTION_DIFFERENTIAL"
+      ],
+      "covered_files": [
+        "mod/factorio-3d-bridge/scripts/session.lua",
+        "mod/factorio-3d-bridge/scripts/barrier.lua",
+        "client/scripts/net/bridge.gd",
+        "tools/protocol.py",
+        "tools/mock_server.py",
+        "docs/PROTOCOL.md"
+      ],
+      "properties": [
+        "protocol_mismatch_never_ready",
+        "serve_restores_primary_context",
+        "resync_preserves_keep_view_h25",
+        "duplicate_hello_idempotent",
+        "barrier_tick_monotonic",
+        "timeout_clears_session"
+      ],
+      "bounds": {
+        "quick": {
+          "max_states": 800,
+          "max_depth": 8
+        },
+        "deep": {
+          "max_states": 2000,
+          "max_depth": 12
+        }
+      }
+    },
+    "render_staging": {
+      "priority": 3,
+      "module": "tools.formal.verify_render_staging",
+      "layers": [
+        "ABSTRACT_MODEL",
+        "STRUCTURAL_SOURCE_CHECK",
+        "PRODUCTION_DIFFERENTIAL"
+      ],
+      "covered_files": [
+        "client/native/belt_sim/src/belt_lines_draw_gpu.cpp",
+        "client/native/belt_sim/src/belt_lines_draw_native.cpp",
+        "client/native/belt_sim/src/belt_lines_draw_native.h",
+        "tools/render_sync_check.py"
+      ],
+      "properties": [
+        "staged_image_immutable_after_publish",
+        "no_main_thread_rs_readback",
+        "rid_freed_only_on_render_thread_and_valid",
+        "lock_hierarchy_acyclic"
+      ],
+      "bounds": {
+        "quick": {
+          "max_states": 800,
+          "max_depth": 8
+        },
+        "deep": {
+          "max_states": 2500,
+          "max_depth": 12
+        }
+      }
+    }
+  }
+}

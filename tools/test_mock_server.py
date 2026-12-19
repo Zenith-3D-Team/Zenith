@@ -1195,6 +1195,23 @@ hi_io = hi.get(7, {}).get("io", {})
 hi_recipe = game.machines.get(find_ent("assembling-machine-1", 8.5, -2.5)[0], {}).get("recipe")
 check(hi_io.get("o", [[None, None]])[0][:2] == ["item", hi_recipe] and hi_io.get("i") and all(r[2] > 0 for r in hi_io["i"] + hi_io["o"]),
       f"hinfo: an assembler's ingredients and products a second (J15): {hi_io} ({hi_recipe})")
+check(hi[7].get("cs") == 500 and hi[7].get("ms") == 1000 and "ms" not in hi[6],
+      f"hinfo: speed and duration follow the mock's craft clock: {hi}")
+# The mock gallery's fluid recipes use local boxes, including empty outputs.
+refinery = game.add(mock_server.Entity(game._unit(), "oil-refinery", -30.5, 35.5))
+game.machines[refinery.unit] = {"recipe": "advanced-oil-processing", "status": "full_output", "inv": {},
+                                "fb": [["water", 22, 40, 15], ["heavy-oil", 0, 100, 25]],
+                                "finished": 7, "last": "Engineer", "hp": 325, "maxhp": 350,
+                                "rawq": -100, "pollution": 7600}
+wet = game.hover_info({"u": refinery.unit, "q": 91})
+check([wet.get(k) for k in ("reason", "finished", "last", "hp", "maxhp", "rawq", "pollution")]
+      == ["full_output", 7, "Engineer", 325, 350, -100, 7600],
+      f"hinfo: detailed machine fields are independent of fluid and output counts: {wet}")
+check(wet.get("st") == "full" and wet.get("io", {}).get("i", [[]])[0][:2] == ["fluid", "water"]
+      and wet.get("fl") == [{"fluid": "water", "amount": 22, "capacity": 40, "temperature": 15, "role": "input"},
+                           {"fluid": "heavy-oil", "amount": 0, "capacity": 100, "temperature": 25, "role": "output"}],
+      f"hinfo: typed fluid recipe, blocked output, local storage by role: {wet}")
+game.remove(refinery)
 game.remove(hb)
 rp = game.add(mock_server.Entity(game._unit(), "roboport", 60.0, -6.0))
 send({"t": "hinfo", "q": 8, "u": game.roboport.unit, "p": 0, "x": 0, "y": 0})
@@ -2689,11 +2706,50 @@ m_cur = [m for m in of_type(take(), "bp_ok") if m.get("q") == 814]
 check(len(m_cur) == 1 and m_cur[0].get("i") == -1 and m_cur[0].get("item") == "blueprint" and bool(game.lib_cursor),
       f"mock bp_get i=-2 to=-1 copies clipboard into lib_cursor: {m_cur}")
 
+hover_packet = {"t": "hinfo", "k": 1, "q": 1, "u": 1, "cs": 750, "ms": 10667, "st": "working",
+                "reason": "working", "finished": 0, "last": "Engineer", "hp": 390, "maxhp": 400, "rawq": -100, "pollution": 7600,
+                "fl": [{"fluid": "water", "amount": 0, "capacity": 40, "role": "input"}]}
+check(not protocol.problems(hover_packet), "hinfo: compact crafter fields are valid with a dry input")
+for bad in ({"cs": -1}, {"cs": True}, {"ms": 0}, {"ms": 2.5}, {"st": "stopped"},
+            {"reason": ""}, {"last": 32}, {"finished": -1}, {"finished": 1.5}, {"hp": False}, {"maxhp": 0},
+            {"rawq": 25}, {"rawq": -0.1}, {"pollution": "7.6"},
+            {"fl": [dict(hover_packet["fl"][0], role="both")]}):
+    check(bool(protocol.problems({**hover_packet, **bad})), f"hinfo rejects malformed hover metadata: {bad}")
 check(protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "fl": [{"fluid": "water", "amount": 500, "capacity": 50000, "temperature": 15}]}) == [],
       "protocol accepts valid hinfo.fl fluid-wagon boxes")
 fl_bad = protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "fl": [{"fluid": "", "amount": -1, "capacity": 10}]})
 check(any("hinfo: fl" in p for p in fl_bad),
       f"protocol rejects invalid hinfo.fl entries: {fl_bad}")
+check(protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "fseg": ["water", 12400, 25000, 15]}) == [],
+      "protocol accepts valid hinfo.fseg")
+check(protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "fseg": ["", 0, 100, 15]}) == [],
+      "protocol accepts empty hinfo.fseg")
+for extra in ({"pw": {"out": 600000, "max": 900000}}, {"pw": {"e": 2500000, "b": 5000000}},
+              {"temp": [672, 1000]}, {"kills": 12}, {"held": ["iron-plate", 2, "rare"]}):
+    check(protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, **extra}) == [],
+          f"protocol accepts machine hinfo field {extra}")
+for bad_extra in ({"pw": {}}, {"pw": {"out": -1}}, {"pw": {"unknown": 1}}, {"temp": [500]}, {"temp": [500, -1]},
+                  {"kills": -1}, {"held": ["", 1]}, {"held": ["iron-plate", 0]}):
+    check(bool(protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, **bad_extra})),
+          f"protocol rejects malformed machine hinfo field {bad_extra}")
+for mname in ("lab", "boiler", "steam-engine", "gun-turret", "inserter"):
+    ent = game.add(mock_server.Entity(game._unit(), mname, 90.0, 90.0))
+    take()
+    send({"t": "hinfo", "q": 102, "u": ent.unit, "p": 0, "x": 0, "y": 0})
+    step(1)
+    mhs = [m for m in of_type(take(), "hinfo") if m.get("q") == 102]
+    check(len(mhs) == 1 and not protocol.problems(mhs[0]), f"mock server produces valid hinfo for {mname}: {mhs}")
+    game.remove(ent)
+fseg_bad = protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "fseg": ["water", -1, 100, 15]})
+check(any("hinfo: fseg" in p for p in fseg_bad),
+      f"protocol rejects invalid hinfo.fseg: {fseg_bad}")
+p0 = pipes[0]
+take()
+send({"t": "hinfo", "q": 99, "u": p0[0], "p": p0[1], "x": p0[2], "y": p0[3]})
+step(1)
+hp0 = [m for m in of_type(take(), "hinfo") if m.get("q") == 99]
+check(len(hp0) == 1 and hp0[0].get("fseg") == ["water", 550, 600, 15],
+      f"mock server hinfo.fseg sums connected water pipe+boiler network (550/600): {hp0}")
 
 # The bridge governor's `ups` report (gov.lua) and `gv` in wb: the mock stores the report and, with --gov-pressure, tells it.
 check(not protocol.client_problems({"t": "ups", "u": 583, "ul": 591, "ld": 0, "h": 1})

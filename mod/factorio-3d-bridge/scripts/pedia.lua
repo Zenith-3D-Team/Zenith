@@ -10,6 +10,7 @@
 
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
+local perf = require("scripts.perf")
 
 local M = {}
 
@@ -393,31 +394,85 @@ local function names_of(list)
   return out
 end
 
+local function entity_pollution(e, src, usage)
+  local raw = {}
+  local passive = get(e, "emissions_per_second")
+  if type(passive) == "table" then
+    for k, v in pairs(passive) do
+      if type(v) == "number" and v ~= 0 then
+        raw[k] = (raw[k] or 0) + v * 60
+      end
+    end
+  end
+  if src and type(usage) == "number" and usage > 0 then
+    local per_j = get(src, "emissions_per_joule")
+    if type(per_j) == "table" then
+      for k, v in pairs(per_j) do
+        if type(v) == "number" and v ~= 0 then
+          raw[k] = (raw[k] or 0) + v * usage * 3600
+        end
+      end
+    end
+  end
+  local out = {}
+  for k, v in pairs(raw) do
+    local r = round(v, 4)
+    if r and r ~= 0 then
+      out[k] = r
+    end
+  end
+  return next(out) and out or nil
+end
+
 local function energy_source(e)
-  if get(e, "electric_energy_source_prototype") then
-    local src = get(e, "electric_energy_source_prototype")
-    return "electric", src and round((get(src, "drain") or 0) * 60, 1)
-  elseif get(e, "burner_prototype") then
-    return "burner"
-  elseif get(e, "heat_energy_source_prototype") then
-    return "heat"
-  elseif get(e, "fluid_energy_source_prototype") then
-    return "fluid"
-  elseif get(e, "void_energy_source_prototype") then
-    return "void"
+  local src = get(e, "electric_energy_source_prototype")
+  if src then
+    return "electric", round((get(src, "drain") or 0) * 60, 1), src
+  end
+  src = get(e, "burner_prototype")
+  if src then
+    return "burner", nil, src
+  end
+  src = get(e, "heat_energy_source_prototype")
+  if src then
+    return "heat", nil, src
+  end
+  src = get(e, "fluid_energy_source_prototype")
+  if src then
+    return "fluid", nil, src
+  end
+  src = get(e, "void_energy_source_prototype")
+  if src then
+    return "void", nil, src
   end
   return nil
 end
 
 -- {damage type = amount} from the "damage" effects in an ammo's action, found by walking the action
--- tables (the damage of a projectile named by the ammo lives in that projectile, which isn't read).
+-- tables. A delivery that names an entity (a projectile or artillery shell, a beam, a stream) carries
+-- its damage in that entity's attack results, which Factorio's tooltips count: with `pedia_dmg_follow`
+-- (on) those are followed too (rockets, cannon and artillery shells, the laser turret's beam, the
+-- flamethrower's stream; off = the ammo's own tables only, as before). Damage is a hit's, as the wiki
+-- lists it (a beam's repeated hits and repeat counts not multiplied). Effects with show_in_tooltip
+-- false are left out.
+local DELIVERY_ENTITY = { "projectile", "beam", "stream" }
 local function damage_in(node, out, depth)
-  if type(node) ~= "table" or depth > 8 then
+  if type(node) ~= "table" or depth > 24 then
     return
   end
-  if node.type == "damage" and type(node.damage) == "table" and node.damage.amount then
+  if node.type == "damage" and type(node.damage) == "table" and node.damage.amount and node.show_in_tooltip ~= false then
     local t = node.damage.type or "physical"
     out[t] = (out[t] or 0) + node.damage.amount
+  end
+  if type(node.type) == "string" and perf.on("pedia_dmg_follow") then
+    for _, key in ipairs(DELIVERY_ENTITY) do
+      local ename = node[key]
+      local e = type(ename) == "string" and get(prototypes.entity, ename) or nil
+      if e then
+        damage_in(get(e, "attack_result"), out, depth + 1)
+        damage_in(get(e, "final_attack_result"), out, depth + 1)
+      end
+    end
   end
   for _, v in pairs(node) do
     if type(v) == "table" then
@@ -426,9 +481,8 @@ local function damage_in(node, out, depth)
   end
 end
 
--- [[damage type, amount], ...] sorted by type, nil without any.
-local function ammo_damage(p)
-  local at = call(p, "get_ammo_type") or get(p, "ammo_type")
+-- [[damage type, amount], ...] sorted by type, nil without any (an AmmoType's action).
+local function damage_list(at)
   local sum = {}
   damage_in(type(at) == "table" and at.action or nil, sum, 0)
   local out = {}
@@ -437,6 +491,58 @@ local function ammo_damage(p)
   end
   table.sort(out, function(x, y) return x[1] < y[1] end)
   return #out > 0 and out or nil
+end
+
+local function ammo_damage(p)
+  return damage_list(call(p, "get_ammo_type") or get(p, "ammo_type"))
+end
+
+-- A turret's attack as Factorio's turret tooltips list it (`tur` on its entity page): shots a second,
+-- minimum range, the ammo categories an ammo/artillery turret takes, the damage of an electric or fluid
+-- turret's own shot, a fluid turret's fluids with their damage multipliers, a damage modifier other
+-- than 1, an artillery turret's manual range; nil for anything else (`pedia_turret` off = none).
+local TURRET_TYPES = { ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true,
+  ["artillery-turret"] = true, turret = true }
+local function turret_attack(e, etype)
+  if not TURRET_TYPES[etype] or not perf.on("pedia_turret") then
+    return nil
+  end
+  local ap = get(e, "attack_parameters")
+  if type(ap) ~= "table" then
+    return nil
+  end
+  local t = {}
+  if type(ap.cooldown) == "number" and ap.cooldown > 0 then
+    t.rate = round(60 / ap.cooldown, 2)
+  end
+  if type(ap.min_range) == "number" and ap.min_range > 0 then
+    t.minr = round(ap.min_range, 2)
+  end
+  if type(ap.range) == "number" and ap.range > 0 then
+    t.range = round(ap.range, 2)
+  end
+  if etype == "electric-turret" or etype == "fluid-turret" then
+    t.dmg = damage_list(ap.ammo_type)
+  elseif type(ap.ammo_categories) == "table" and #ap.ammo_categories > 0 then
+    t.cats = ap.ammo_categories
+  end
+  if type(ap.damage_modifier) == "number" and math.abs(ap.damage_modifier - 1) > 1e-6 then
+    t.dmod = round(ap.damage_modifier, 3)
+  end
+  if type(ap.fluids) == "table" and #ap.fluids > 0 then
+    local fl = {}
+    for _, f in ipairs(ap.fluids) do
+      if type(f) == "table" and type(f.type) == "string" then
+        fl[#fl + 1] = { f.type, round(f.damage_modifier or 1, 3) }
+      end
+    end
+    t.fluids = #fl > 0 and fl or nil
+  end
+  local manual = etype == "artillery-turret" and get(e, "manual_range_modifier") or nil
+  if type(manual) == "number" and manual > 0 and t.range then
+    t.mrange = round(t.range * manual, 2)
+  end
+  return next(t) and t or nil
 end
 
 local function item_page(name, p, d)
@@ -545,16 +651,14 @@ function M.entity_page(name, e, d)
   local hp = call(e, "get_max_health") or get(e, "max_health")
   d.hp = hp and hp > 0 and round(hp, 1) or nil
   d.res = resistances(e)
-  -- Whether Factorio's tooltips list the health and resistances (hres = 1): the prototype's
-  -- hide_resistances (EntityWithHealthPrototype, true unless the data turns it off, as the base
-  -- game's walls, gates and turrets do); by type where the runtime doesn't give it.
+  -- Whether Factorio's tooltips list the health and resistances (hres = 1): explicit
+  -- hide_resistances == false, or a military/combat type (walls, gates, turrets, vehicles,
+  -- character), since EntityWithHealthPrototype.hide_resistances defaults to true in 2.1.
   local hide = get(e, "hide_resistances")
-  if hide == nil then
-    hide = not MILITARY_TYPES[d.type or ""]
-  end
-  d.hres = (d.hp and not hide) and 1 or nil
+  local show_res = hide == false or MILITARY_TYPES[d.type or ""] == true
+  d.hres = (d.hp and show_res) and 1 or nil
   d.size = { get(e, "tile_width"), get(e, "tile_height") }
-  local energy, drain = energy_source(e)
+  local energy, drain, src = energy_source(e)
   d.etype = energy
   d.drain = drain and drain > 0 and drain or nil
   local usage = call(e, "get_max_energy_usage") or get(e, "energy_usage") or 0
@@ -565,7 +669,7 @@ function M.entity_page(name, e, d)
   if power > 0 then
     d.power = round(power * 60, 1)
   end
-  d.poll = pollution(get(e, "emissions_per_second"), 60)
+  d.poll = entity_pollution(e, src, usage)
   local speed = call(e, "get_crafting_speed")
   if speed and speed > 0 then
     d.craft = round(speed, 3)
@@ -646,7 +750,33 @@ function M.entity_page(name, e, d)
   local attack = get(e, "attack_parameters")
   local range = get(e, "turret_range") or (d.type == "unit" and type(attack) == "table" and attack.range or nil)
   d.range = range and range > 0 and range or nil
+  local tur = turret_attack(e, d.type)
+  if tur then
+    -- An artillery turret has no turret_range: its range is the attack's.
+    d.range = d.range or tur.range
+    tur.range = nil
+    d.tur = next(tur) and tur or nil
+  end
   local under = get(e, "max_underground_distance")
+  if d.type == "thruster" then
+    local tmin = get(e, "min_performance")
+    local tmax = get(e, "max_performance")
+    if type(tmin) == "table" and tmin.fluid_volume then
+      d.th_min = { round(tmin.fluid_volume, 3), round((tmin.fluid_usage or 0) * 60, 2), round(tmin.effectivity or 0, 3) }
+    end
+    if type(tmax) == "table" and tmax.fluid_volume then
+      d.th_max = { round(tmax.fluid_volume, 3), round((tmax.fluid_usage or 0) * 60, 2), round(tmax.effectivity or 0, 3) }
+    end
+  elseif d.type == "lightning-attractor" then
+    local lr = call(e, "get_range") or get(e, "range")
+    local le = get(e, "efficiency")
+    if type(lr) == "number" and lr > 0 then
+      d.lrange = round(lr, 1)
+    end
+    if type(le) == "number" and le > 0 then
+      d.leff = round(le, 3)
+    end
+  end
   d.under = under and under > 0 and under or nil
   -- "chest" is also the fuel slots' index (a locomotive's 3 are not storage), so only a container's.
   local trunks = { car = "car_trunk", ["cargo-wagon"] = "cargo_wagon", ["spider-vehicle"] = "spider_trunk", container = "chest",

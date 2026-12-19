@@ -24,6 +24,16 @@ const SolidMaskedShader := preload("res://shaders/lod_solid_masked.gdshader")
 const WaterShader := preload("res://shaders/lod_water.gdshader")
 const WaterMaskedShader := preload("res://shaders/lod_water_masked.gdshader")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _dh_nat: Object = null
+
+
+static func _nat() -> Object:
+	NativeLibrary.ensure()
+	if _dh_nat == null and ClassDB.class_exists(&"DistantHorizonNative"):
+		_dh_nat = ClassDB.instantiate(&"DistantHorizonNative")
+	return _dh_nat
 
 const CHUNK := 32
 const MASK_SIZE := 128
@@ -59,17 +69,23 @@ const LOD_SUB_BATCH := 64
 const LOD_SUB_BATCH_COARSE := 256
 const LAYOUT_HYSTERESIS := 8
 const CACHE_FLUSH_INTERVAL := 10.0
+const CACHE_FLUSH_RETRY_INTERVAL := 0.35
 const MASK_UPDATE_INTERVAL := 0.08
 const MASK_FADE_SECONDS := 0.30
 static var seam_fade := Switches.on("--dh-seam-fade")
 static var handoff_guard := Switches.on("--dh-handoff")
+## --dh-cache-slice=off: old single-frame flush_dirty_async and lodr invalidation.
+static var cache_slice := Switches.on("--dh-cache-slice")
 const MASK_GRACE_FRAMES := 2
 const HANDOFF_URGENT_TTL_MSEC := 5000
 const TAKEOVER_READY_KEEP_FRAMES := 120
 const PALETTE_POLL_INTERVAL := 3.0
 const MAP_REFRESH_INTERVAL := 15.0
 const MAP_IDLE_REFRESH_INTERVAL := 60.0
+const MAP_IDLE_REFRESH_NARROW_INTERVAL := 180.0
 const REVS_REFRESH_INTERVAL := 20.0
+const IN_FLIGHT_RX_MSEC := 2000
+const IN_FLIGHT_RX_NARROW_MSEC := 5000
 const SCHEDULE_BUDGET_USEC := 1500
 ## The palette refresh (not --dh-palette=old): main-thread time a frame for checking sections against
 ## the colours that changed, and how long the sorted list of sections to build is reused before the
@@ -197,10 +213,13 @@ var _far_pol_ver := -1
 
 var _sub_timer := 0.0
 var _flush_timer := 0.0
+var _flush_more := false
+var _pending_invalidations: Array = []  # Array of [rx, ry, rev] drained 1/frame (--dh-cache-slice)
 var _sub_q := 0
 var _handshake_sent := false
 var _map_timer := 0.0
 var _revs_timer := 0.0
+var _revs_cursor := 0
 var _was_streaming := false
 var _last_want_msec := 0
 var _last_lod_rx_msec := 0
@@ -218,6 +237,7 @@ var map_old := false
 ## --dh-sub-scan=old: the want scan looks up the cache and the charted map chunk by chunk and checks its
 ## budget only between sections, as before; new (default): _collect_want_batch_rows.
 var sub_scan_old := Switches.value("--dh-sub-scan", "new").to_lower() in ["old", "off"]
+var narrow_inval := Switches.on("--dh-narrow-inval", true)
 var sub_scan_budget_usec := SUB_SCAN_ROW_BUDGET_USEC
 var sub_scan_old_budget_usec := SUB_SCAN_BUDGET_USEC
 var _scan_resume := {}  # Vector2i(missing_only, fixed_res) -> Vector3i section key the budget stopped at
@@ -301,12 +321,18 @@ class BakeJob:
 	var gen := 0
 	var tile_ids := PackedInt32Array()
 	var entities := {}
+	var ent_pids := PackedInt32Array()
+	var ent_pos := PackedVector2Array()
+	var ent_dirs := PackedInt32Array()
 	var protos: Object = null
 	var target_res := 4
 	var result: Object = null
 
 	func run() -> void:
-		result = LodData.LodChunk.bake_from_world_chunk(cx, cy, rev, tile_ids, entities, protos, target_res)
+		if not ent_pids.is_empty() or entities.is_empty():
+			result = LodData.LodChunk.bake_from_world_chunk_packed(cx, cy, rev, tile_ids, ent_pids, ent_pos, ent_dirs, protos, target_res)
+		else:
+			result = LodData.LodChunk.bake_from_world_chunk(cx, cy, rev, tile_ids, entities, protos, target_res)
 
 
 func _init() -> void:
@@ -361,6 +387,8 @@ static func cli_override(args: PackedStringArray = Switches.args()) -> Dictionar
 			out["sample_worker"] = true
 		elif arg == "--dh-map=old":
 			out["map_old"] = true
+		elif arg == "--dh-narrow-inval" or arg.begins_with("--dh-narrow-inval="):
+			out["narrow_inval"] = Switches.on_in(args, "--dh-narrow-inval", true)
 	return out
 
 
@@ -384,6 +412,8 @@ func apply_cli_overrides(args: PackedStringArray = Switches.args()) -> void:
 		sample_worker = bool(ov["sample_worker"])
 	if ov.has("map_old"):
 		map_old = bool(ov["map_old"])
+	if ov.has("narrow_inval"):
+		narrow_inval = bool(ov["narrow_inval"])
 
 
 ## Returns non-overlapping, gap-free LOD 0..4 sections partitioning [-radius_chunks .. +radius_chunks]
@@ -391,61 +421,7 @@ func apply_cli_overrides(args: PackedStringArray = Switches.args()) -> void:
 ## rings join strictly along section edges.
 static func ring_sections(center_chunk: Vector2i, p_radius_chunks: int, inner_chunks: int = 0,
 		quality_name: String = "medium", dropoff_name: String = "balanced") -> Array:
-	if p_radius_chunks <= 0:
-		return []
-	var q_key := quality_name if QUALITY_CELL_TILES.has(quality_name) else "medium"
-	var d_key := dropoff_name if RING_REACH_PRESETS.has(dropoff_name) else "balanced"
-	var cell_list: Array = QUALITY_CELL_TILES[q_key]
-	var reach_list: Array = RING_REACH_PRESETS[d_key]
-	var tier_list: Array = QUALITY_DETAIL_TIERS[q_key]
-
-	var r0 := mini(maxi(int(reach_list[0]), inner_chunks), p_radius_chunks)
-	var r1 := mini(maxi(int(reach_list[1]), r0), p_radius_chunks)
-	var r2 := mini(maxi(int(reach_list[2]), r1), p_radius_chunks)
-	var r3 := mini(maxi(int(reach_list[3]), r2), p_radius_chunks)
-	var r4 := p_radius_chunks
-	var reaches := [r0, r1, r2, r3, r4]
-
-	var last_level := 0
-	for l in range(1, 5):
-		if int(reaches[l]) > int(reaches[l - 1]):
-			last_level = l
-
-	var out: Array = []
-	var prev_cover := Rect2i()
-	for l in range(0, last_level + 1):
-		var sec := int(SECTION_CHUNKS[l])
-		var align := int(SECTION_CHUNKS[l + 1]) if l < last_level else sec
-		var reach := int(reaches[l])
-		var raw := Rect2i(center_chunk.x - reach, center_chunk.y - reach, reach * 2 + 1, reach * 2 + 1)
-		if l > 0:
-			raw = raw.merge(prev_cover)
-		var cover := _snap_rect(raw, align)
-		var ct := float(cell_list[l])
-		var gn := roundi(float(sec * CHUNK) / ct)
-		var dt := int(tier_list[l])
-		var sx0 := floori(float(cover.position.x) / float(sec))
-		var sx1 := floori(float(cover.end.x) / float(sec))
-		var sy0 := floori(float(cover.position.y) / float(sec))
-		var sy1 := floori(float(cover.end.y) / float(sec))
-		for sy in range(sy0, sy1):
-			for sx in range(sx0, sx1):
-				var cr := Rect2i(sx * sec, sy * sec, sec, sec)
-				if l > 0 and prev_cover.encloses(cr):
-					continue
-				out.append({
-					"key": Vector3i(l, sx, sy),
-					"level": l,
-					"sx": sx,
-					"sy": sy,
-					"sec_chunks": sec,
-					"cell_tiles": ct,
-					"grid_n": gn,
-					"detail_tier": dt,
-					"chunk_rect": cr,
-				})
-		prev_cover = cover
-	return out
+	return _nat().call("ring_sections", center_chunk, p_radius_chunks, inner_chunks, quality_name, dropoff_name)
 
 
 static func _snap_rect(r: Rect2i, step: int) -> Rect2i:
@@ -496,11 +472,14 @@ func reset_surface(surface_index: int, protos: Object = null, model_bakes := {})
 	_map_parts_total = 0
 	_known_region_revs.clear()
 	_cached_region_revs.clear()
+	_pending_invalidations.clear()
+	_flush_more = false
 	_handshake_sent = false
 	_was_streaming = false
 	_prefer_far_batch = false
 	_map_timer = 0.0
 	_revs_timer = 0.0
+	_revs_cursor = 0
 	_last_want_msec = 0
 	_last_lod_rx_msec = 0
 	_cache_configured = false
@@ -527,8 +506,11 @@ func ensure_palette_and_cache(protos: Object, model_bakes := {}) -> void:
 	if _cache_configured or protos == null:
 		return
 	_protos_db = protos
+	var tp := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: dh_first_* parts, the join's first call)
 	_build_palette(protos, model_bakes)
+	tp = _dh_prof("dh_first_pal", tp)
 	_configure_cache_from_palette()
+	tp = _dh_prof("dh_first_cache", tp)
 	for k in _sections:
 		var st: SectionState = _sections[k]
 		if _populated_sections.has(k):
@@ -545,8 +527,8 @@ func refresh_palette_if_needed(protos: Object, model_bakes: Dictionary, dt: floa
 	if not (_palette is LodData.LodPalette):
 		return
 	if _pal_task >= 0:
-		if WorkerThreadPool.is_task_completed(_pal_task):
-			WorkerThreadPool.wait_for_task_completion(_pal_task)
+		if JobPool.task_done(_pal_task, "world"):
+			JobPool.task_finish(_pal_task, "world")
 			_pal_task = -1
 			_apply_palette_job()
 		return
@@ -574,7 +556,7 @@ func refresh_palette_if_needed(protos: Object, model_bakes: Dictionary, dt: floa
 	_pal_job.old = _palette
 	_pal_tex_gen = TerrainTextures.generation
 	_pal_bakes_n = model_bakes.size()
-	_pal_task = RtMarks.add_task(Callable(_pal_job, "run"), false, "DH palette")
+	_pal_task = JobPool.task(Callable(_pal_job, "run"), JobPool.FAR, "DH palette", _pal_job, "world")
 	Probing.add("dh_palette", t0)
 	if Probing.on:
 		print("DH palette snapshot %.1f ms, building on a worker (%s)" % [(Time.get_ticks_usec() - t0) / 1000.0, why])
@@ -661,13 +643,7 @@ func _recheck_palette_sections(budget_usec := PALETTE_RECHECK_USEC) -> void:
 
 ## Whether a section's grid holds any of the tile or entity ids (native scans).
 static func section_uses(tiles: PackedInt32Array, protos: PackedInt32Array, tile_ids: PackedInt32Array, ent_ids: PackedInt32Array) -> bool:
-	for id in tile_ids:
-		if tiles.has(id):
-			return true
-	for id in ent_ids:
-		if protos.has(id):
-			return true
-	return false
+	return bool(_nat().call("section_uses", tiles, protos, tile_ids, ent_ids))
 
 
 func set_palette(p: Object) -> void:
@@ -734,6 +710,8 @@ func set_chunk_loaded(c: Vector2i, loaded: bool, instant := false, defer_frames 
 		_takeover_ready_frame.erase(c)
 		var had_fade := _mask_levels.erase(c)
 		if _loaded_chunks.erase(c) or had_fade:
+			if narrow_inval:
+				_requested_chunks.erase(c)
 			_mask_dirty = true
 			_mask_force_upload = true
 			_lod0_vis_dirty = true
@@ -988,34 +966,17 @@ func bake_world_chunk(cx: int, cy: int, rev: int, tile_ids: PackedInt32Array,
 func _dispatch_bake_job(cx: int, cy: int, rev: int, tiles_copy: PackedInt32Array,
 		ent_values: Array, protos: Object, gen: int) -> void:
 	var c := Vector2i(cx, cy)
-	var snap_ents := {}
-	var idx := 0
-	for rec_v: Variant in ent_values:
-		if not (rec_v is Object):
-			continue
-		var rec: Object = rec_v
-		var extra_v: Variant = rec.get("extra")
-		if extra_v is Dictionary:
-			var ed: Dictionary = extra_v
-			if ed.has("gh") or ed.has("tg") or ed.has("hid"):
-				continue
-		var br := BakeRec.new()
-		var pid_v: Variant = rec.get("proto_id")
-		br.proto_id = int(pid_v) if (pid_v is int or pid_v is float) else 0
-		var pos_v: Variant = rec.get("pos")
-		br.pos = pos_v if pos_v is Vector2 else Vector2.ZERO
-		var dir_v: Variant = rec.get("dir")
-		br.dir = int(dir_v) if (dir_v is int or dir_v is float) else 0
-		snap_ents[idx] = br
-		idx += 1
-
+	LodData.LodChunk._bake_proto_tables_for(protos, null)
+	var packed: Array = _nat().call("pack_bake_entities", ent_values)
 	var job := BakeJob.new()
 	job.cx = cx
 	job.cy = cy
 	job.rev = rev
 	job.gen = gen
 	job.tile_ids = tiles_copy
-	job.entities = snap_ents
+	job.ent_pids = packed[0]
+	job.ent_pos = packed[1]
+	job.ent_dirs = packed[2]
 	job.protos = protos
 	job.target_res = _base_res_for_quality()
 	_pending_bakes[c] = true
@@ -1125,10 +1086,12 @@ func handle(msg: Dictionary) -> void:
 			var r := Vector2i(rx, ry)
 			var prev := int(_known_region_revs.get(r, _cached_region_revs.get(r, -1)))
 			_known_region_revs[r] = rev
-			if prev >= 0 and rev != prev:
-				_invalidate_region(rx, ry, rev)
-			elif _cached_region_revs.has(r) and int(_cached_region_revs[r]) != rev:
-				_invalidate_region(rx, ry, rev)
+			var changed := (prev >= 0 and rev != prev) or (_cached_region_revs.has(r) and int(_cached_region_revs[r]) != rev)
+			if changed:
+				if cache_slice:
+					_queue_invalidation(rx, ry, rev)
+				else:
+					_invalidate_region(rx, ry, rev)
 			i += 3
 	elif t == "lod":
 		_last_lod_rx_msec = Time.get_ticks_msec()
@@ -1235,6 +1198,9 @@ func update(cam: Camera3D, p_horizon_color: Color, p_night_level: float, p_is_sp
 			var regs_on: Variant = _cache.poll_reads()
 			if regs_on is Array and not (regs_on as Array).is_empty():
 				_on_cache_regions_loaded(regs_on as Array)
+	if not _pending_invalidations.is_empty():
+		_drain_pending_invalidations()
+		tp = _dh_prof("dh_inval", tp)
 	_ensure_materials()
 	_sync_water_tint()
 
@@ -1290,7 +1256,8 @@ func update(cam: Camera3D, p_horizon_color: Color, p_night_level: float, p_is_sp
 		tp = _dh_prof("dh_lod_sub", tp)
 
 	_flush_timer += dt
-	if _flush_timer >= CACHE_FLUSH_INTERVAL:
+	var flush_due := CACHE_FLUSH_RETRY_INTERVAL if (cache_slice and _flush_more) else CACHE_FLUSH_INTERVAL
+	if _flush_timer >= flush_due:
 		_flush_timer = 0.0
 		_flush_cache_async()
 
@@ -1332,7 +1299,7 @@ func stats() -> Dictionary:
 
 func finish_all() -> void:
 	if _pal_task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_pal_task)
+		JobPool.task_finish(_pal_task, "world")
 		_pal_task = -1
 		_pal_job = null
 	_pal_recheck.clear()
@@ -1373,13 +1340,19 @@ func _configure_cache_from_palette() -> void:
 	if _save_id != "" and _cache != null and _cache.has_method("configure"):
 		_cache.configure(_save_id, _surface_index, ph)
 		_cache_configured = true
-		if _cache.has_method("prune_disk"):
+		var tc := Time.get_ticks_usec() if Probing.on else 0
+		if _cache.has_method("prune_disk_start"):
+			_cache.prune_disk_start()
+		elif _cache.has_method("prune_disk"):
 			_cache.prune_disk()
+		tc = _dh_prof("dh_cc_prune", tc)
 		if _cache.has_method("region_revs"):
 			var revs_v: Variant = _cache.region_revs()
+			tc = _dh_prof("dh_cc_revs", tc)
 			if revs_v is Dictionary:
 				_cached_region_revs = (revs_v as Dictionary).duplicate()
 				_mark_cached_regions_populated()
+				tc = _dh_prof("dh_cc_mark", tc)
 
 
 func _mark_cached_regions_populated() -> void:
@@ -1478,11 +1451,30 @@ func _flush_cache() -> void:
 
 func _flush_cache_async() -> void:
 	if _cache == null:
+		_flush_more = false
 		return
 	if _cache.has_method("flush_dirty_async"):
 		_cache.flush_dirty_async()
+		_flush_more = cache_slice and _cache.has_method("has_pending_flush") and bool(_cache.has_pending_flush())
 	elif _cache.has_method("flush_dirty"):
 		_cache.flush_dirty()
+		_flush_more = false
+
+
+func _queue_invalidation(rx: int, ry: int, new_rev: int) -> void:
+	for entry_v: Variant in _pending_invalidations:
+		var entry := entry_v as Array
+		if int(entry[0]) == rx and int(entry[1]) == ry:
+			entry[2] = new_rev
+			return
+	_pending_invalidations.append([rx, ry, new_rev])
+
+
+func _drain_pending_invalidations() -> void:
+	if _pending_invalidations.is_empty():
+		return
+	var item: Array = _pending_invalidations.pop_front()
+	_invalidate_region(int(item[0]), int(item[1]), int(item[2]))
 
 
 func _invalidate_region(rx: int, ry: int, new_rev: int) -> void:
@@ -1502,14 +1494,20 @@ func _invalidate_region(rx: int, ry: int, new_rev: int) -> void:
 					_mem_chunks[c] = cached_ch
 			if _mem_chunks.has(c):
 				_stale_chunks[c] = true
+			if cache_slice:
+				_requested_chunks.erase(c)
+				_missing_chunks.erase(c)
+				_in_flight.erase(c)
+				_baked_sig.erase(c)
 	if _cache != null and _cache.has_method("invalidate_region"):
 		_cache.invalidate_region(rx, ry, new_rev)
-	for d: Dictionary in [_requested_chunks, _missing_chunks, _in_flight, _baked_sig]:
-		for c_v: Variant in d.keys():
-			if c_v is Vector2i:
-				var c := c_v as Vector2i
-				if c.x >= x0 and c.x < x1 and c.y >= y0 and c.y < y1:
-					d.erase(c)
+	if not cache_slice:
+		for d: Dictionary in [_requested_chunks, _missing_chunks, _in_flight, _baked_sig]:
+			for c_v: Variant in d.keys():
+				if c_v is Vector2i:
+					var c := c_v as Vector2i
+					if c.x >= x0 and c.x < x1 and c.y >= y0 and c.y < y1:
+						d.erase(c)
 	for l in 5:
 		var sec := int(SECTION_CHUNKS[l])
 		var sx0 := floori(float(x0) / float(sec))
@@ -1662,14 +1660,15 @@ func _update_mask(cam_chunk: Vector2i, dt: float = 0.0) -> void:
 	_mask_dirty = false
 	_mask_force_upload = false
 	_mask_upload_timer = 0.0
-	_mask_image.fill(Color.BLACK)
-	var bounds := Rect2i(Vector2i.ZERO, Vector2i(MASK_SIZE, MASK_SIZE))
-	for c: Vector2i in _loaded_chunks:
-		var local := c - _mask_origin
-		if bounds.has_point(local):
-			var lvl := clampf(float(_mask_levels.get(c, 1.0)), 0.0, 1.0)
-			_mask_image.set_pixelv(local, Color(lvl, 0.0, 0.0, 1.0))
-	_mask_texture.update(_mask_image.duplicate() as Image)
+	var bytes: PackedByteArray = _nat().call("fill_mask_bytes", _mask_origin, MASK_SIZE, _loaded_chunks, _mask_levels)
+	if bytes.size() != MASK_SIZE * MASK_SIZE:
+		return
+	# Fresh Image per upload so a separate render thread never reads an Image mutated in place.
+	var img := Image.create_from_data(MASK_SIZE, MASK_SIZE, false, Image.FORMAT_R8, bytes)
+	if img == null or img.is_empty():
+		return
+	_mask_image = img
+	_mask_texture.update(img)
 	if _mask_origin != _mask_origin_sent:
 		_mask_origin_sent = _mask_origin
 		var origin_v := Vector2(_mask_origin)
@@ -1712,58 +1711,55 @@ func _sync_sections(cam_chunk: Vector2i) -> void:
 	_layout_dropoff = dropoff
 	_layout_detail_lod = detail_lod_enabled
 
-	var desired := ring_sections(cam_chunk, radius_chunks, eff_inner, quality, dropoff)
-	var keep := {}
-	for spec: Dictionary in desired:
-		var k: Vector3i = spec["key"]
-		keep[k] = true
-		var new_dt := int(spec["detail_tier"]) if detail_lod_enabled else LodMesher.DETAIL_FULL
-		if _sections.has(k):
-			var st: SectionState = _sections[k]
-			var new_ct := float(spec["cell_tiles"])
-			if not is_equal_approx(st.cell_tiles, new_ct) or st.detail_tier != new_dt:
-				st.cell_tiles = new_ct
-				st.grid_n = int(spec["grid_n"])
-				st.detail_tier = new_dt
-				st.dirty = true
-				_has_dirty_sections = true
-				st.complete = false
-				st.scan_row = 0
-				st.needs_missing_scan = true
-				st.next_sub_msec = 0
-				_bump_serial(st)
-		else:
-			var st := SectionState.new()
-			st.key = k
-			st.level = int(spec["level"])
-			st.sx = int(spec["sx"])
-			st.sy = int(spec["sy"])
-			st.sec_chunks = int(spec["sec_chunks"])
-			st.cell_tiles = float(spec["cell_tiles"])
-			st.grid_n = int(spec["grid_n"])
-			st.detail_tier = new_dt
-			st.dirty = true
-			_has_dirty_sections = true
-			st.has_data = _populated_sections.has(k)
-			_bump_serial(st)
-			_sections[k] = st
-
-	for k in _sections.keys():
-		if not keep.has(k):
-			var st: SectionState = _sections[k]
-			_bump_serial(st)
-			if st.node != null and is_instance_valid(st.node):
-				st.node.position.y = -0.02
-				st.node.visible = true
-				_retire_add({
-					"node": st.node,
-					"rect": Rect2i(st.sx * st.sec_chunks, st.sy * st.sec_chunks, st.sec_chunks, st.sec_chunks),
-					"level": st.level,
-					"chunk_mask": st.built_chunk_mask,
-					"key": st.key,
-				})
-				st.node = null
-			_sections.erase(k)
+	var diff: Array = _nat().call("sync_sections_diff", cam_chunk, radius_chunks, eff_inner, quality, dropoff,
+		detail_lod_enabled, _sections, _populated_sections)
+	var to_add: Array = diff[0]
+	var to_upd: Array = diff[1]
+	var to_rem: Array = diff[2]
+	for u: Array in to_upd:
+		var st: SectionState = u[0]
+		st.cell_tiles = float(u[1])
+		st.grid_n = int(u[2])
+		st.detail_tier = int(u[3])
+		st.dirty = true
+		_has_dirty_sections = true
+		st.complete = false
+		st.scan_row = 0
+		st.needs_missing_scan = true
+		st.next_sub_msec = 0
+		_bump_serial(st)
+	for a: Array in to_add:
+		var st := SectionState.new()
+		var k: Vector3i = a[0]
+		st.key = k
+		st.level = int(a[1])
+		st.sx = int(a[2])
+		st.sy = int(a[3])
+		st.sec_chunks = int(a[4])
+		st.cell_tiles = float(a[5])
+		st.grid_n = int(a[6])
+		st.detail_tier = int(a[7])
+		st.dirty = true
+		_has_dirty_sections = true
+		st.has_data = bool(a[8])
+		_bump_serial(st)
+		_sections[k] = st
+	for r: Array in to_rem:
+		var k: Vector3i = r[0]
+		var st: SectionState = r[1]
+		_bump_serial(st)
+		if st.node != null and is_instance_valid(st.node):
+			st.node.position.y = -0.02
+			st.node.visible = true
+			_retire_add({
+				"node": st.node,
+				"rect": Rect2i(st.sx * st.sec_chunks, st.sy * st.sec_chunks, st.sec_chunks, st.sec_chunks),
+				"level": st.level,
+				"chunk_mask": st.built_chunk_mask,
+				"key": st.key,
+			})
+			st.node = null
+		_sections.erase(k)
 	_lod0_vis_dirty = true
 	_vis_full = true
 	_has_dirty_sections = true
@@ -1810,38 +1806,12 @@ static func _section_blocks(st: SectionState) -> bool:
 
 ## The old scan (--dh-retire-index=off): every section's rect tested against the retiree's.
 func _retiree_ready_scan(rect: Rect2i) -> bool:
-	for k in _sections:
-		var st: SectionState = _sections[k]
-		var srect := Rect2i(st.sx * st.sec_chunks, st.sy * st.sec_chunks, st.sec_chunks, st.sec_chunks)
-		if not srect.intersects(rect):
-			continue
-		if _section_blocks(st):
-			return false
-	return true
+	return bool(_nat().call("retiree_ready_scan", rect, _sections))
 
 
 ## The indexed lookup: the sections over `entry`'s rect at each level by key, the last blocker first.
 func _retiree_ready_indexed(entry: Dictionary) -> bool:
-	var blk: Variant = entry.get("blk")
-	if blk != null:
-		var bst := _sections.get(blk) as SectionState
-		if bst != null and _section_blocks(bst):
-			return false
-	var rect: Rect2i = entry["rect"]
-	for l in 5:
-		var sec := int(SECTION_CHUNKS[l])
-		var sx0 := floori(float(rect.position.x) / float(sec))
-		var sx1 := floori(float(rect.end.x - 1) / float(sec))
-		var sy0 := floori(float(rect.position.y) / float(sec))
-		var sy1 := floori(float(rect.end.y - 1) / float(sec))
-		for sy in range(sy0, sy1 + 1):
-			for sx in range(sx0, sx1 + 1):
-				var st := _sections.get(Vector3i(l, sx, sy)) as SectionState
-				if st != null and _section_blocks(st):
-					entry["blk"] = st.key
-					return false
-	entry.erase("blk")
-	return true
+	return bool(_nat().call("retiree_ready_indexed", entry, _sections))
 
 
 func _gc_retiring() -> void:
@@ -1866,31 +1836,12 @@ func _update_lod0_visibility() -> void:
 	if not _lod0_vis_dirty:
 		return
 	_lod0_vis_dirty = false
-	# (An empty _vis_keys with the flag set: someone asked without naming a section, the whole pass.)
-	if vis_incremental and not _vis_full and not _vis_keys.is_empty():
-		for k: Vector3i in _vis_keys:
-			var stk := _sections.get(k) as SectionState
-			if stk != null and stk.node != null:
-				_set_lod0_visible(stk)
-		_vis_keys.clear()
-		return
-	_vis_full = false
+	var was_inc := vis_incremental and not _vis_full and not _vis_keys.is_empty()
+	_nat().call("lod0_visibility_scan", _sections, _loaded_chunks, _mask_levels,
+		_vis_keys.keys() if was_inc else [], vis_incremental, _vis_full)
 	_vis_keys.clear()
-	if _loaded_chunks.is_empty():
-		for k in _sections:
-			var st: SectionState = _sections[k]
-			if st.node != null and not st.node.visible:
-				st.node.visible = true
-		return
-	for k in _sections:
-		var st: SectionState = _sections[k]
-		if st.node == null:
-			continue
-		if st.level != 0:
-			if not st.node.visible:
-				st.node.visible = true
-			continue
-		_set_lod0_visible(st)
+	if not was_inc:
+		_vis_full = false
 
 
 ## A level-0 section's node hidden while all its chunks are loaded and done fading in.
@@ -1945,7 +1896,7 @@ func _poll_and_install_meshes(run_gc := true) -> void:
 			_has_dirty_sections = true
 		var ti := Time.get_ticks_usec()
 		if job.serial != st.serial:
-			if (st.node == null or not is_instance_valid(st.node)) and job.mesh != null and job.tri_count > 0:
+			if (st.node == null or not is_instance_valid(st.node)) and job.tri_count > 0:
 				_install_section_mesh(st, job)
 				FrameBudget.note_item(&"lod_install", Time.get_ticks_usec() - ti)
 			continue
@@ -1963,6 +1914,8 @@ func _poll_and_install_meshes(run_gc := true) -> void:
 
 
 func _install_section_mesh(st: SectionState, job: LodMesher) -> void:
+	if job.tri_count > 0:
+		job.finish_mesh()
 	if job.mesh == null or job.tri_count <= 0:
 		st.built_empty = true
 		st.built_chunk_mask = job.chunk_mask
@@ -2013,52 +1966,15 @@ func _schedule_section_builds(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 		if not _sched_list.is_empty() and now_ms - _sched_msec < SCHED_RESORT_MSEC and _handoff_urgent.size() == _sched_urgent_n:
 			_dispatch_sections(_sched_list)
 			return
-	var any_building_dirty := false
-	for k in _sections:
-		var st: SectionState = _sections[k]
-		if not st.dirty or not st.has_data:
-			continue
-		if st.building:
-			any_building_dirty = true
-			continue
-		var span := float(st.sec_chunks * CHUNK)
-		var cx := (float(st.sx) + 0.5) * span
-		var cz := (float(st.sy) + 0.5) * span
-		var center3 := Vector3(cx, 0.0, cz)
-		var dsq := cam_pos.distance_squared_to(center3)
-		var in_view := true
-		if not frustum.is_empty():
-			var bound := span * 0.75 + 16.0
-			for pl: Plane in frustum:
-				if pl.distance_to(center3) > bound:
-					in_view = false
-					break
-		st.dist_sq = dsq
-		st.in_frustum = in_view
-		candidates.append(st)
+	var scan: Array = _nat().call("schedule_scan", _sections, cam_pos, frustum, _handoff_urgent)
+	candidates = scan[0]
+	var any_building_dirty := bool(scan[1])
 
 	if candidates.is_empty():
 		if not any_building_dirty:
 			_has_dirty_sections = false
 		return
 
-	var urgent_sections := {}
-	for uc: Vector2i in _handoff_urgent:
-		for l in 5:
-			var usec := int(SECTION_CHUNKS[l])
-			urgent_sections[Vector3i(l, floori(float(uc.x) / float(usec)), floori(float(uc.y) / float(usec)))] = true
-
-	var cmp := func(a: SectionState, b: SectionState) -> bool:
-		var ua := urgent_sections.has(a.key)
-		var ub := urgent_sections.has(b.key)
-		if ua != ub:
-			return ua
-		if a.in_frustum != b.in_frustum:
-			return a.in_frustum
-		if a.level != b.level:
-			return a.level < b.level
-		return a.dist_sq < b.dist_sq
-	candidates.sort_custom(cmp)
 	if not palette_old:
 		_sched_list = candidates
 		_sched_msec = now_ms
@@ -2110,30 +2026,27 @@ func _dispatch_sections(candidates: Array) -> void:
 		dispatched += 1
 
 
+func _gather_src(st: SectionState) -> Array:
+	var side := st.sec_chunks
+	if st.cell_tiles > float(CHUNK):
+		side = maxi(side, st.grid_n * maxi(1, roundi(st.cell_tiles / float(CHUNK))))
+	return _nat().call("gather_section_src", _mem_chunks, _cache, st.sx * st.sec_chunks, st.sy * st.sec_chunks, side)
+
+
 ## (--dh-sample-worker) The section's chunk rows for its job to sample on the worker (LodMesher.sample_grid):
 ## the same chunks _sample_section_grid reads (_get_chunk, main-thread state), their arrays taken here and
 ## shared by reference, not copied: safe only because a stored LodChunk is never edited in place (lod_data.gd
 ## builds new ones), so the main thread may replace a chunk but must never write into one the worker reads.
 func _gather_section_rows(st: SectionState, job: LodMesher) -> void:
-	var side := st.sec_chunks
-	if st.cell_tiles > float(CHUNK):
-		side = maxi(side, st.grid_n * maxi(1, roundi(st.cell_tiles / float(CHUNK))))
-	var src: Array = []
-	src.resize(side * side)
-	var cx0 := st.sx * st.sec_chunks
-	var cy0 := st.sy * st.sec_chunks
-	var any := false
-	for oy in side:
-		for ox in side:
-			var chunk: Variant = _get_chunk(cx0 + ox, cy0 + oy)
-			if chunk == null:
-				continue
-			src[oy * side + ox] = [chunk.tiles, chunk.protos, chunk.flags]
-			any = true
+	var g := _gather_src(st)
+	var src: Array = g[0]
+	var side := int(g[1])
+	var any := bool(g[2])
 	job.sample_side = side
 	job.sample_sec_chunks = st.sec_chunks
 	job.sample_level = st.level
 	if any:
+		LodMesher._native()
 		job.sample_src = src
 	else:
 		# No chunk: the empty grid sample_grid would make, without a worker pass.
@@ -2154,185 +2067,12 @@ func _note_sampled_grid(job: LodMesher) -> void:
 	st.grid_pending = false
 
 
-static func _pick_majority_tile(tcounts: Dictionary, best_tile: int, tid: int) -> int:
-	if tid < 0:
-		return best_tile
-	var cnt := int(tcounts.get(tid, 0)) + 1
-	tcounts[tid] = cnt
-	if best_tile < 0:
-		return tid
-	var best_cnt := int(tcounts.get(best_tile, 0))
-	if cnt > best_cnt:
-		return tid
-	if cnt == best_cnt:
-		if best_tile <= 0 and tid > 0:
-			return tid
-		if (tid > 0 or best_tile <= 0) and tid < best_tile:
-			return tid
-	return best_tile
-
-
 func _sample_section_grid(st: SectionState) -> Array:
-	var n := st.grid_n
-	var total := n * n
-	var out_tiles := PackedInt32Array()
-	out_tiles.resize(total)
-	out_tiles.fill(-1)
-	var out_protos := PackedInt32Array()
-	out_protos.resize(total)
-	var out_flags := PackedByteArray()
-	out_flags.resize(total)
-
-	var cx0 := st.sx * st.sec_chunks
-	var cy0 := st.sy * st.sec_chunks
+	var g := _gather_src(st)
+	if not bool(g[2]):
+		return LodMesher.sample_grid(st.grid_n, st.sec_chunks, st.cell_tiles, st.level, PackedByteArray(), [], 0)
 	var ent_cat: PackedByteArray = _palette.ent_cat if _palette != null else PackedByteArray()
-	var chunk_mask := 0
-
-	if st.cell_tiles <= float(CHUNK):
-		var cells_per_chunk := maxi(1, roundi(float(CHUNK) / st.cell_tiles))
-		for cy_off in st.sec_chunks:
-			for cx_off in st.sec_chunks:
-				var chunk: Variant = _get_chunk(cx0 + cx_off, cy0 + cy_off)
-				if chunk == null:
-					continue
-				var ctiles: PackedInt32Array = chunk.tiles
-				var cprotos: PackedInt32Array = chunk.protos
-				var cflags: PackedByteArray = chunk.flags
-				var src_side := roundi(sqrt(float(ctiles.size())))
-				if src_side <= 0:
-					continue
-				if st.level == 0:
-					chunk_mask |= 1 << (cy_off * 4 + cx_off)
-				if src_side <= cells_per_chunk:
-					for ly in cells_per_chunk:
-						var sy_src := mini(src_side - 1, (ly * src_side) / cells_per_chunk)
-						var dst_row := (cy_off * cells_per_chunk + ly) * n + cx_off * cells_per_chunk
-						var src_row := sy_src * src_side
-						for lx in cells_per_chunk:
-							var si := src_row + mini(src_side - 1, (lx * src_side) / cells_per_chunk)
-							var di := dst_row + lx
-							out_tiles[di] = ctiles[si]
-							if si < cprotos.size():
-								out_protos[di] = cprotos[si]
-							if si < cflags.size():
-								out_flags[di] = cflags[si]
-				else:
-					var block := maxi(1, src_side / cells_per_chunk)
-					var tcounts := {}
-					for ly in cells_per_chunk:
-						var dst_row := (cy_off * cells_per_chunk + ly) * n + cx_off * cells_per_chunk
-						for lx in cells_per_chunk:
-							var di := dst_row + lx
-							var first_tile := -1
-							var first_count := 0
-							var uniform := true
-							var best_tile := -1
-							var best_pid := 0
-							var best_prio := -1
-							var best_flag := 0
-							var y_start := ly * block
-							var x_start := lx * block
-							for by in range(y_start, mini(src_side, y_start + block)):
-								for bx in range(x_start, mini(src_side, x_start + block)):
-									var si := by * src_side + bx
-									var tid := ctiles[si]
-									if tid >= 0:
-										if uniform:
-											if first_tile < 0:
-												first_tile = tid
-												first_count = 1
-												best_tile = tid
-											elif tid == first_tile:
-												first_count += 1
-											else:
-												uniform = false
-												tcounts.clear()
-												tcounts[first_tile] = first_count
-												best_tile = _pick_majority_tile(tcounts, best_tile, tid)
-										else:
-											best_tile = _pick_majority_tile(tcounts, best_tile, tid)
-									if si < cprotos.size():
-										var pid := cprotos[si]
-										if pid > 0:
-											var prio := _cat_priority(ent_cat, pid)
-											if prio > best_prio:
-												best_prio = prio
-												best_pid = pid
-												best_flag = cflags[si] if si < cflags.size() else 15
-							out_tiles[di] = best_tile
-							out_protos[di] = best_pid
-							out_flags[di] = best_flag
-	else:
-		var chunks_per_cell := maxi(1, roundi(st.cell_tiles / float(CHUNK)))
-		var tcounts := {}
-		for gy in n:
-			for gx in n:
-				var di := gy * n + gx
-				var first_tile := -1
-				var first_count := 0
-				var uniform := true
-				var best_tile := -1
-				var best_pid := 0
-				var best_prio := -1
-				var best_flag := 0
-				for dy in chunks_per_cell:
-					for dx in chunks_per_cell:
-						var chunk: Variant = _get_chunk(cx0 + gx * chunks_per_cell + dx, cy0 + gy * chunks_per_cell + dy)
-						if chunk == null:
-							continue
-						var ctiles: PackedInt32Array = chunk.tiles
-						var cprotos: PackedInt32Array = chunk.protos
-						var cflags: PackedByteArray = chunk.flags
-						var csize := ctiles.size()
-						var step := maxi(1, csize / 16)
-						var si := 0
-						while si < csize:
-							var tid := ctiles[si]
-							if tid >= 0:
-								if uniform:
-									if first_tile < 0:
-										first_tile = tid
-										first_count = 1
-										best_tile = tid
-									elif tid == first_tile:
-										first_count += 1
-									else:
-										uniform = false
-										tcounts.clear()
-										tcounts[first_tile] = first_count
-										best_tile = _pick_majority_tile(tcounts, best_tile, tid)
-								else:
-									best_tile = _pick_majority_tile(tcounts, best_tile, tid)
-							if si < cprotos.size():
-								var pid := cprotos[si]
-								if pid > 0:
-									var prio := _cat_priority(ent_cat, pid)
-									if prio > best_prio:
-										best_prio = prio
-										best_pid = pid
-										best_flag = cflags[si] if si < cflags.size() else 15
-							si += step
-				out_tiles[di] = best_tile
-				out_protos[di] = best_pid
-				out_flags[di] = best_flag
-
-	return [out_tiles, out_protos, out_flags, chunk_mask]
-
-
-static func _cat_priority(ent_cat: PackedByteArray, pid: int) -> int:
-	if pid <= 0 or pid >= ent_cat.size():
-		return 0
-	var c := ent_cat[pid]
-	match c:
-		LodMesher.CAT_BUILDING, LodMesher.CAT_CLIFF:
-			return 4
-		LodMesher.CAT_TREE:
-			return 3
-		LodMesher.CAT_LOW:
-			return 2
-		LodMesher.CAT_ORE:
-			return 1
-	return 0
+	return LodMesher.sample_grid(st.grid_n, st.sec_chunks, st.cell_tiles, st.level, ent_cat, g[0], int(g[1]))
 
 
 func _get_chunk(cx: int, cy: int) -> Variant:
@@ -2398,6 +2138,44 @@ func _send_stop() -> void:
 		bridge.send({"t": "lod_sub", "act": "stop"})
 
 
+func _build_revs_batch(rev_source: Dictionary, limit: int = 512) -> Array:
+	if rev_source.is_empty():
+		return []
+	var rg: Array = []
+	if not narrow_inval:
+		for r_v: Variant in rev_source:
+			if r_v is Vector2i:
+				var r := r_v as Vector2i
+				rg.append([r.x, r.y, int(rev_source[r])])
+				if rg.size() >= limit:
+					break
+		return rg
+	var n: int = rev_source.size()
+	var start: int = _revs_cursor % n
+	var idx: int = 0
+	for r_v: Variant in rev_source:
+		if idx < start:
+			idx += 1
+			continue
+		if r_v is Vector2i:
+			var r := r_v as Vector2i
+			rg.append([r.x, r.y, int(rev_source[r])])
+		idx += 1
+		if rg.size() >= limit:
+			break
+	if rg.size() < limit and start > 0:
+		idx = 0
+		for r_v: Variant in rev_source:
+			if idx >= start or rg.size() >= limit:
+				break
+			if r_v is Vector2i:
+				var r := r_v as Vector2i
+				rg.append([r.x, r.y, int(rev_source[r])])
+			idx += 1
+	_revs_cursor = (start + mini(limit, n)) % n
+	return rg
+
+
 func _send_map_handshake(bridge: Node) -> void:
 	_sub_q += 1
 	var cmd := {"t": "lod_sub", "q": _sub_q, "act": "map"}
@@ -2405,13 +2183,7 @@ func _send_map_handshake(bridge: Node) -> void:
 		cmd["si"] = _surface_index
 	bridge.send(cmd)
 	if not _cached_region_revs.is_empty():
-		var rg: Array = []
-		for r_v: Variant in _cached_region_revs:
-			if r_v is Vector2i:
-				var r := r_v as Vector2i
-				rg.append([r.x, r.y, int(_cached_region_revs[r])])
-				if rg.size() >= 512:
-					break
+		var rg: Array = _build_revs_batch(_cached_region_revs, 512)
 		if not rg.is_empty():
 			var r_cmd := {"t": "lod_sub", "q": _sub_q, "act": "revs", "rg": rg}
 			if _surface_index >= 1:
@@ -2467,53 +2239,17 @@ func section_charted(k: Vector3i) -> bool:
 
 ## Half-open runs [x0, x1, ...] sorted: whether x is in one (binary search).
 static func runs_have(runs: PackedInt32Array, x: int) -> bool:
-	var lo := 0
-	var hi := runs.size() / 2 - 1
-	while lo <= hi:
-		var mid := (lo + hi) >> 1
-		if x < runs[mid * 2]:
-			hi = mid - 1
-		elif x >= runs[mid * 2 + 1]:
-			lo = mid + 1
-		else:
-			return true
-	return false
+	return bool(_nat().call("runs_have", runs, x))
 
 
 ## Whether any run meets [a, b).
 static func runs_meet(runs: PackedInt32Array, a: int, b: int) -> bool:
-	var lo := 0
-	var hi := runs.size() / 2 - 1
-	var first := runs.size() / 2  # the first run ending after a
-	while lo <= hi:
-		var mid := (lo + hi) >> 1
-		if runs[mid * 2 + 1] > a:
-			first = mid
-			hi = mid - 1
-		else:
-			lo = mid + 1
-	return first < runs.size() / 2 and runs[first * 2] < b
+	return bool(_nat().call("runs_meet", runs, a, b))
 
 
 ## [x0, x1) minus the runs: the parts of it not in them, as runs.
 static func runs_subtract(x0: int, x1: int, runs: PackedInt32Array) -> PackedInt32Array:
-	var out := PackedInt32Array()
-	var at := x0
-	for i in range(0, runs.size(), 2):
-		var a := runs[i]
-		var b := runs[i + 1]
-		if b <= at:
-			continue
-		if a >= x1:
-			break
-		if a > at:
-			out.append_array([at, a])
-		at = maxi(at, b)
-		if at >= x1:
-			break
-	if at < x1:
-		out.append_array([at, x1])
-	return out
+	return _nat().call("runs_subtract", x0, x1, runs)
 
 
 ## One `lodm` part's rows, kept as runs (a row may go on in the next part).
@@ -2579,30 +2315,7 @@ func _flag_sections_in_run(cy: int, x0: int, x1: int) -> void:
 
 ## Runs sorted and merged where they touch.
 static func _normalized_runs(runs: PackedInt32Array) -> PackedInt32Array:
-	var sorted := true
-	for i in range(2, runs.size(), 2):
-		if runs[i] < runs[i - 1]:
-			sorted = false
-			break
-	if sorted:
-		var touching := false
-		for i in range(2, runs.size(), 2):
-			if runs[i] == runs[i - 1]:
-				touching = true
-				break
-		if not touching:
-			return runs
-	var pairs: Array[Vector2i] = []
-	for i in range(0, runs.size(), 2):
-		pairs.append(Vector2i(runs[i], runs[i + 1]))
-	pairs.sort()
-	var out := PackedInt32Array()
-	for p in pairs:
-		if not out.is_empty() and p.x <= out[out.size() - 1]:
-			out[out.size() - 1] = maxi(out[out.size() - 1], p.y)
-		else:
-			out.append_array([p.x, p.y])
-	return out
+	return _nat().call("normalized_runs", runs)
 
 
 func _rebuild_charted_sections() -> void:
@@ -2625,274 +2338,20 @@ func _rebuild_charted_sections() -> void:
 
 
 func _collect_want_batch(bucket: Array, missing_only: bool, fixed_res: int, now: int) -> Array:
-	if sub_scan_old:
-		return _collect_want_batch_old(bucket, missing_only, fixed_res, now)
-	return _collect_want_batch_rows(bucket, missing_only, fixed_res, now)
-
-
-## (--dh-sub-scan, default) _collect_want_batch_old's picks and flags, with the cache checks and has_method
-## out of the chunk loop, each pending cache region looked up once a call, the charted row fetched once a
-## chunk row, and the budget (SUB_SCAN_ROW_BUDGET_USEC) checked every block row: a section it stops inside
-## keeps its place and what it found (SectionState.scan_*) and goes on from there next time.
-func _collect_want_batch_rows(bucket: Array, missing_only: bool, fixed_res: int, now: int) -> Array:
-	var chosen_res := fixed_res
-	var batch: Array = []
-	var batch_limit := LOD_SUB_BATCH_COARSE if (fixed_res >= 16) else LOD_SUB_BATCH
-	var scan_t0 := Time.get_ticks_usec()
-	var sections_scanned := 0
 	var cache_on := (LodCache.async_io and _cache != null and _cache_configured and not _cached_region_revs.is_empty()
 			and _cache.has_method("is_region_loaded") and _cache.has_method("request_region"))
 	var cache_get := _cache != null and _cache.has_method("get_chunk")
-	var region_pending := {}  # Vector2i -> bool, this call
-	var rows: Array = []
-	# The last call of this kind its budget stopped: this one starts at that section, round to the rest,
-	# so the sections past the budget get their turn (the old scan restarted at the first every time).
-	var call_key := Vector2i(1 if missing_only else 0, fixed_res)
-	var n_bucket := bucket.size()
-	var start := 0
-	var resume_v: Variant = _scan_resume.get(call_key)
-	if resume_v != null:
-		_scan_resume.erase(call_key)
-		for i in n_bucket:
-			if (bucket[i][5] as SectionState).key == resume_v:
-				start = i
-				break
-
-	for bi in n_bucket:
-		var entry: Array = bucket[(start + bi) % n_bucket]
-		if batch.size() >= batch_limit:
-			break
-		if sections_scanned > 0 and Time.get_ticks_usec() - scan_t0 >= sub_scan_budget_usec:
-			_scan_resume[call_key] = (entry[5] as SectionState).key
-			break
-		var st: SectionState = entry[5]
-		if missing_only and not st.needs_missing_scan:
-			continue
-		var target_res := int(entry[3])
-		var req_res := fixed_res if fixed_res > 0 else target_res
-		if not missing_only and chosen_res >= 0 and target_res != chosen_res:
-			continue
-
-		sections_scanned += 1
-		var cx0 := st.sx * st.sec_chunks
-		var cy0 := st.sy * st.sec_chunks
-		var step := _section_cell_step(st)
-		var mode := Vector3i(1 if missing_only else 0, req_res, target_res)
-		var flags := 0
-		var cooldown_skipped := 0
-		var added_from_st := 0
-		var row0 := 0
-		if st.scan_row > 0 and st.scan_mode == mode:
-			row0 = st.scan_row
-			flags = st.scan_flags
-			cooldown_skipped = st.scan_cooldown
-			added_from_st = st.scan_added
-		st.scan_row = 0
-		var stopped := false
-
-		var cy_off := row0
-		while cy_off < st.sec_chunks:
-			if cy_off > row0 and Time.get_ticks_usec() - scan_t0 >= sub_scan_budget_usec:
-				st.scan_row = cy_off
-				st.scan_mode = mode
-				st.scan_flags = flags
-				st.scan_cooldown = cooldown_skipped
-				st.scan_added = added_from_st
-				_scan_resume[call_key] = st.key
-				stopped = true
-				break
-			if _charted_known and not map_old:
-				rows.resize(step)
-				for dy in step:
-					rows[dy] = _charted_rows.get(cy0 + cy_off + dy)
-			for cx_off in range(0, st.sec_chunks, step):
-				var block_has_any := false
-				var block_satisfied := false
-				var block_pending_cache := false
-				var pick := Vector2i(0x7fffffff, 0)
-				for dy in step:
-					var row_v: Variant = rows[dy] if _charted_known and not map_old else null
-					for dx in step:
-						var c := Vector2i(cx0 + cx_off + dx, cy0 + cy_off + dy)
-						if _missing_chunks.has(c):
-							continue
-						if _charted_known:
-							if map_old:
-								if not _charted.has(c):
-									continue
-							elif not _charted_extra.has(c) and (row_v == null or not runs_have(row_v as PackedInt32Array, c.x)):
-								continue
-						if cache_on:
-							var r := LodCache.region_of(c.x, c.y)
-							if _cached_region_revs.has(r):
-								var pv: Variant = region_pending.get(r)
-								if pv == null:
-									pv = false
-									if not _cache.is_region_loaded(r.x, r.y):
-										_cache.request_region(r.x, r.y)
-										pv = not _cache.is_region_loaded(r.x, r.y)
-									region_pending[r] = pv
-								if bool(pv):
-									block_pending_cache = true
-									flags |= SCAN_PENDING_CACHE
-									continue
-						var existing: Variant = _mem_chunks.get(c)
-						if existing == null and cache_get:
-							existing = _cache.get_chunk(c.x, c.y)
-							if existing != null:
-								_mem_chunks[c] = existing
-						if existing != null:
-							block_has_any = true
-							if not _stale_chunks.has(c) and int(existing.res) <= target_res:
-								block_satisfied = true
-								break
-							if pick.x == 0x7fffffff or _stale_chunks.has(c):
-								pick = c
-						elif pick.x == 0x7fffffff:
-							pick = c
-					if block_satisfied:
-						break
-				if block_satisfied:
-					continue
-				if block_pending_cache:
-					flags |= SCAN_UNSATISFIED
-					continue
-				if pick.x == 0x7fffffff:
-					continue
-				flags |= SCAN_UNSATISFIED
-				if not block_has_any:
-					flags |= SCAN_MISSING_NULL
-				if missing_only and block_has_any:
-					continue
-				if batch.size() >= batch_limit:
-					flags |= SCAN_BATCH_CAP
-					continue
-				var last_req := int(_requested_chunks.get(pick, -100000))
-				if now - last_req < 10000:
-					cooldown_skipped += 1
-					continue
-				if chosen_res < 0:
-					chosen_res = req_res
-					batch_limit = LOD_SUB_BATCH_COARSE if chosen_res >= 16 else LOD_SUB_BATCH
-				_requested_chunks[pick] = now
-				_in_flight[pick] = now
-				batch.append([pick.x, pick.y])
-				added_from_st += 1
-			cy_off += step
-
-		if stopped:
-			break
-		var all_satisfied := (flags & SCAN_UNSATISFIED) == 0
-		var any_pending_cache := (flags & SCAN_PENDING_CACHE) != 0
-		if all_satisfied and not any_pending_cache and _charted_known:
-			st.complete = true
-			st.needs_missing_scan = false
-		elif (missing_only and not any_pending_cache and (flags & SCAN_BATCH_CAP) == 0
-				and (flags & SCAN_MISSING_NULL) == 0 and _charted_known):
-			st.needs_missing_scan = false
-		if not missing_only and added_from_st == 0 and cooldown_skipped > 0 and batch.size() < batch_limit:
-			st.next_sub_msec = now + 2000
-
-	return [chosen_res, batch]
-
-
-## The want scan as before (--dh-sub-scan=old).
-func _collect_want_batch_old(bucket: Array, missing_only: bool, fixed_res: int, now: int) -> Array:
-	var chosen_res := fixed_res
-	var batch: Array = []
-	var batch_limit := LOD_SUB_BATCH_COARSE if (fixed_res >= 16) else LOD_SUB_BATCH
-	var scan_t0 := Time.get_ticks_usec()
-	var sections_scanned := 0
-
-	for entry: Array in bucket:
-		if batch.size() >= batch_limit:
-			break
-		if sections_scanned > 0 and Time.get_ticks_usec() - scan_t0 >= sub_scan_old_budget_usec:
-			break
-		var st: SectionState = entry[5]
-		if missing_only and not st.needs_missing_scan:
-			continue
-		var target_res := int(entry[3])
-		var req_res := fixed_res if fixed_res > 0 else target_res
-		if not missing_only and chosen_res >= 0 and target_res != chosen_res:
-			continue
-
-		sections_scanned += 1
-		var cx0 := st.sx * st.sec_chunks
-		var cy0 := st.sy * st.sec_chunks
-		var step := _section_cell_step(st)
-		var all_satisfied := true
-		var any_missing_null := false
-		var any_pending_cache := false
-		var cooldown_skipped := 0
-		var added_from_st := 0
-		var hit_batch_cap := false
-
-		for cy_off in range(0, st.sec_chunks, step):
-			for cx_off in range(0, st.sec_chunks, step):
-				var block_has_any := false
-				var block_satisfied := false
-				var block_pending_cache := false
-				var pick := Vector2i(0x7fffffff, 0)
-				for dy in step:
-					for dx in step:
-						var c := Vector2i(cx0 + cx_off + dx, cy0 + cy_off + dy)
-						if _missing_chunks.has(c):
-							continue
-						if _charted_known and not is_charted(c):
-							continue
-						if _is_cache_region_pending(c):
-							block_pending_cache = true
-							any_pending_cache = true
-							continue
-						var existing: Variant = _get_chunk(c.x, c.y)
-						if existing != null:
-							block_has_any = true
-							if not _stale_chunks.has(c) and int(existing.res) <= target_res:
-								block_satisfied = true
-								break
-							if pick.x == 0x7fffffff or _stale_chunks.has(c):
-								pick = c
-						elif pick.x == 0x7fffffff:
-							pick = c
-					if block_satisfied:
-						break
-				if block_satisfied:
-					continue
-				if block_pending_cache:
-					all_satisfied = false
-					continue
-				if pick.x == 0x7fffffff:
-					continue
-				all_satisfied = false
-				if not block_has_any:
-					any_missing_null = true
-				if missing_only and block_has_any:
-					continue
-				if batch.size() >= batch_limit:
-					hit_batch_cap = true
-					continue
-				var last_req := int(_requested_chunks.get(pick, -100000))
-				if now - last_req < 10000:
-					cooldown_skipped += 1
-					continue
-				if chosen_res < 0:
-					chosen_res = req_res
-					batch_limit = LOD_SUB_BATCH_COARSE if chosen_res >= 16 else LOD_SUB_BATCH
-				_requested_chunks[pick] = now
-				_in_flight[pick] = now
-				batch.append([pick.x, pick.y])
-				added_from_st += 1
-
-		if all_satisfied and not any_pending_cache and _charted_known:
-			st.complete = true
-			st.needs_missing_scan = false
-		elif missing_only and not any_pending_cache and not hit_batch_cap and not any_missing_null and _charted_known:
-			st.needs_missing_scan = false
-		if not missing_only and added_from_st == 0 and cooldown_skipped > 0 and batch.size() < batch_limit:
-			st.next_sub_msec = now + 2000
-
-	return [chosen_res, batch]
+	var budget := sub_scan_old_budget_usec if sub_scan_old else sub_scan_budget_usec
+	var nat := _nat()
+	if narrow_inval and nat.has_method("collect_want_batch_narrow"):
+		return nat.call("collect_want_batch_narrow", bucket, missing_only, fixed_res, now, sub_scan_old, budget,
+			_scan_resume, map_old, _charted_known, _charted, _charted_rows, _charted_extra,
+			_missing_chunks, _stale_chunks, _requested_chunks, _in_flight, _mem_chunks,
+			_cache, cache_on, cache_get, _cached_region_revs, _loaded_chunks)
+	return nat.call("collect_want_batch", bucket, missing_only, fixed_res, now, sub_scan_old, budget,
+		_scan_resume, map_old, _charted_known, _charted, _charted_rows, _charted_extra,
+		_missing_chunks, _stale_chunks, _requested_chunks, _in_flight, _mem_chunks,
+		_cache, cache_on, cache_get, _cached_region_revs)
 
 
 func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
@@ -2903,12 +2362,14 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 		_send_map_handshake(bridge)
 		return
 
+	var now := Time.get_ticks_msec()
 	var map_in_flight := _map_parts_total > 0 and _map_parts_seen < _map_parts_total
 	if not _charted_known and map_in_flight:
 		return
 	if not map_in_flight:
 		_map_timer += LOD_SUB_INTERVAL
-		var map_wait := MAP_IDLE_REFRESH_INTERVAL if _charted_known else MAP_REFRESH_INTERVAL
+		var idle_wait: float = MAP_IDLE_REFRESH_NARROW_INTERVAL if narrow_inval else MAP_IDLE_REFRESH_INTERVAL
+		var map_wait := idle_wait if _charted_known else MAP_REFRESH_INTERVAL
 		if _map_timer >= map_wait:
 			_map_timer = 0.0
 			_sub_q += 1
@@ -2922,67 +2383,30 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 		_revs_timer = 0.0
 		var rev_source := _known_region_revs if not _known_region_revs.is_empty() else _cached_region_revs
 		if not rev_source.is_empty():
-			var rg: Array = []
-			for r_v: Variant in rev_source:
-				if r_v is Vector2i:
-					var r := r_v as Vector2i
-					rg.append([r.x, r.y, int(rev_source[r])])
-					if rg.size() >= 512:
-						break
+			var rg: Array = _build_revs_batch(rev_source, 512)
 			if not rg.is_empty():
 				var revs_cmd := {"t": "lod_sub", "q": _sub_q, "act": "revs", "rg": rg}
 				if _surface_index >= 1:
 					revs_cmd["si"] = _surface_index
 				bridge.send(revs_cmd)
 
-	var now := Time.get_ticks_msec()
 	for fc_v: Variant in _in_flight.keys():
 		if now - int(_in_flight[fc_v]) >= 10000:
 			_in_flight.erase(fc_v)
+	var rx_timeout_msec: int = IN_FLIGHT_RX_NARROW_MSEC if narrow_inval else IN_FLIGHT_RX_MSEC
 	if not _in_flight.is_empty():
-		if now - _last_lod_rx_msec < 2000 and now - _last_want_msec < 45000:
+		if now - _last_lod_rx_msec < rx_timeout_msec and now - _last_want_msec < 45000:
 			return
 		_in_flight.clear()
 
-	var outer_missing: Array = []
-	var near_missing: Array = []
-	var all_entries: Array = []
-	for k in _sections:
-		var st: SectionState = _sections[k]
-		if st.complete or st.next_sub_msec > now:
-			continue
-		if _charted_known and not section_charted(k):
-			st.complete = true
-			st.needs_missing_scan = false
-			continue
-		var span := float(st.sec_chunks * CHUNK)
-		var center3 := Vector3((float(st.sx) + 0.5) * span, 0.0, (float(st.sy) + 0.5) * span)
-		var in_view := true
-		if not frustum.is_empty():
-			var bound := span * 0.75 + 16.0
-			for pl: Plane in frustum:
-				if pl.distance_to(center3) > bound:
-					in_view = false
-					break
-		var has_node := st.node != null and is_instance_valid(st.node)
-		var target_res := _snap_res(st.cell_tiles)
-		var row := [in_view, has_node, st.level, target_res, cam_pos.distance_squared_to(center3), st]
-		all_entries.append(row)
-		if st.needs_missing_scan:
-			if target_res >= 32:
-				outer_missing.append(row)
-			else:
-				near_missing.append(row)
+	var sub_prep: Array = _nat().call("drive_lod_sub_prepare", _sections, cam_pos, frustum, now,
+		_charted_known, map_old, _charted_sections, _charted_rows, _charted_sec_cache)
+	var outer_missing: Array = sub_prep[0]
+	var near_missing: Array = sub_prep[1]
+	var all_entries: Array = sub_prep[2]
 
 	if all_entries.is_empty():
 		return
-
-	var cmp_pass1 := func(a: Array, b: Array) -> bool:
-		if bool(a[0]) != bool(b[0]):
-			return bool(a[0])
-		if bool(a[1]) != bool(b[1]):
-			return not bool(a[1])
-		return float(a[4]) < float(b[4])
 
 	var chosen_res := -1
 	var batch: Array = []
@@ -2992,7 +2416,6 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 	var second_res := 16 if _prefer_far_batch else 32
 
 	if not first_bucket.is_empty():
-		first_bucket.sort_custom(cmp_pass1)
 		var res1 := _collect_want_batch(first_bucket, true, first_res, now)
 		if not (res1[1] as Array).is_empty():
 			chosen_res = int(res1[0])
@@ -3000,7 +2423,6 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 			_prefer_far_batch = not _prefer_far_batch
 
 	if batch.is_empty() and not second_bucket.is_empty():
-		second_bucket.sort_custom(cmp_pass1)
 		var res2 := _collect_want_batch(second_bucket, true, second_res, now)
 		if not (res2[1] as Array).is_empty():
 			chosen_res = int(res2[0])
@@ -3008,13 +2430,6 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 			_prefer_far_batch = not _prefer_far_batch
 
 	if batch.is_empty():
-		var cmp_pass2 := func(a: Array, b: Array) -> bool:
-			if bool(a[0]) != bool(b[0]):
-				return bool(a[0])
-			if int(a[2]) != int(b[2]):
-				return int(a[2]) < int(b[2])
-			return float(a[4]) < float(b[4])
-		all_entries.sort_custom(cmp_pass2)
 		var res_ref := _collect_want_batch(all_entries, false, -1, now)
 		chosen_res = int(res_ref[0])
 		batch = res_ref[1]
@@ -3027,7 +2442,7 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 
 
 func _send_lod_want(bridge: Node, target_res: int, batch: Array) -> void:
-	if bridge == null or not bridge.has_method("send"):
+	if bridge == null or not bridge.has_method("send") or batch.is_empty():
 		return
 	var cmd := {"t": "lod_sub", "q": _sub_q, "act": "want", "res": target_res, "c": batch}
 	if _surface_index >= 1:
@@ -3049,6 +2464,8 @@ func _clear_sections() -> void:
 		if st.node != null and is_instance_valid(st.node):
 			st.node.queue_free()
 	_sections.clear()
+	_pending_invalidations.clear()
+	_flush_more = false
 	_lod0_vis_dirty = true
 	_vis_full = true
 

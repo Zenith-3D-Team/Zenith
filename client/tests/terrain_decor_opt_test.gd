@@ -59,10 +59,14 @@ func _job(textured: bool, coarse := false) -> TerrainMesher:
 
 func _test_shore_split() -> void:
 	var was: bool = TerrainMesher.shore_split
+	var was_old: bool = TerrainMesher.shore_bank_old
 	TerrainMesher.shore_split = true
+	TerrainMesher.shore_bank_old = false
 	var job := _job(true)
-	# Per coast row (two coasts): the land tile with water beside it, the shelf under it, the shelf over the water: 3 quads.
-	check(job.shore.has_faces() and job.shore.verts.size() == 2 * SIZE * 3 * 4, "the coast has 3 quads a row in shore (%d verts)" % job.shore.verts.size())
+	var wet_verts := (TerrainMesher.SHORE_SUBDIV + 1) * (TerrainMesher.SHORE_SUBDIV + 1)
+	# Per coast row (two coasts): subdivided wet land tile, subdivided shelf under it, 1-quad shelf over water.
+	check(job.shore.has_faces() and job.shore.verts.size() == 2 * SIZE * (wet_verts * 2 + 4),
+		"the coast has top + under + over quads in shore (%d verts)" % job.shore.verts.size())
 	check(job.land.has_faces() and job.land.verts.size() == (WATER_FROM - 2) * SIZE * 4, "the interior land (columns 1-14) stays in land (%d verts)" % job.land.verts.size())
 	check(job.water.has_faces(), "water is its own surface")
 	var interior_ok := true
@@ -85,7 +89,7 @@ func _test_shore_split() -> void:
 			top += 1
 		else:
 			coast_ok = false
-	check(coast_ok and under == 2 * SIZE * 4 and over == 2 * SIZE * 4 and top == 2 * SIZE * 4,
+	check(coast_ok and under == 2 * SIZE * wet_verts and over == 2 * SIZE * 4 and top == 2 * SIZE * wet_verts,
 		"shore holds the wet land tile (%d), the shelf under land (%d) and over water (%d) verts" % [top, under, over])
 	# Without the textures (the Factorio install) no tile is wet: no coast, banks only.
 	var plain := _job(false)
@@ -97,6 +101,7 @@ func _test_shore_split() -> void:
 	check(old.land.verts.size() == job.land.verts.size() + job.shore.verts.size(),
 		"--terrain-opt=old: land holds interior + coast (%d = %d + %d)" % [old.land.verts.size(), job.land.verts.size(), job.shore.verts.size()])
 	TerrainMesher.shore_split = was
+	TerrainMesher.shore_bank_old = was_old
 
 
 func _test_terrain_params() -> void:

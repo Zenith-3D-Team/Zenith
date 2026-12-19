@@ -98,6 +98,7 @@ var _armor_summary := VBoxContainer.new()
 var _vehicle_frame := Kit.panel("FFrame")
 var _vehicle_summary := VBoxContainer.new()
 var _row: HBoxContainer
+var _docked_left := false
 ## The panel joined right of the inventory in place of crafting (an opened item's window), and
 ## the window's title over the inventory half; null when none.
 var side: Control = null
@@ -112,13 +113,44 @@ var _center := CenterContainer.new()
 ## How much of the screen's bottom the HUD takes (factorio_ui.gd's layout sets it every frame); the
 ## window keeps out of it while there is room.
 func set_bottom_room(px: float) -> void:
-	if _row == null:
+	if _row == null or _docked_left:
 		return
 	var room := clampf(px, 0.0, maxf(0.0, size.y - _row.get_combined_minimum_size().y))
 	# Plus how far the player dragged the window down (Kit.make_drag_handle moves it by its offsets).
 	var bottom := -room + Vector2(_center.get_meta("drag_offset", Vector2.ZERO)).y
 	if not is_equal_approx(_center.offset_bottom, bottom):
 		_center.offset_bottom = bottom
+
+
+## Docks the open window to the left edge under the Remote View title bar (Factorio's locomotive
+## schedule over the map) or restores normal centred layout.
+func set_docked_left(on: bool, top_px: float = 0.0) -> void:
+	var want_left := float(Kit.px(6))
+	var want_top := top_px + Kit.px(6)
+	if _docked_left == on and (not on or (is_equal_approx(_center.offset_left, want_left) and is_equal_approx(_center.offset_top, want_top))):
+		return
+	_docked_left = on
+	_center.set_meta("no_drag", on)
+	_center.use_top_left = false
+	if on:
+		_center.anchor_left = 0.0
+		_center.anchor_top = 0.0
+		_center.anchor_right = 0.0
+		_center.anchor_bottom = 0.0
+		_center.grow_horizontal = Control.GROW_DIRECTION_END
+		_center.grow_vertical = Control.GROW_DIRECTION_END
+		_center.offset_left = want_left
+		_center.offset_top = want_top
+		_center.offset_right = want_left
+		_center.offset_bottom = want_top
+	else:
+		_center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		var d: Vector2 = _center.get_meta("drag_offset", Vector2.ZERO)
+		if d != Vector2.ZERO:
+			_center.offset_left = d.x
+			_center.offset_top = d.y
+			_center.offset_right = d.x
+			_center.offset_bottom = d.y
 
 
 func _ready() -> void:
@@ -1081,3 +1113,10 @@ class Stripes extends Control:
 			draw_rect(Rect2(inset, y + Kit.px(10), size.x - 2.0 * inset, Kit.px(3)), Color(0, 0, 0, 0.1))
 			draw_rect(Rect2(inset, y + Kit.px(29), size.x - 2.0 * inset, Kit.px(1)), Color(1, 1, 1, 0.025))
 			y += row
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		for n in [_armor_frame, _vehicle_frame, _char_frame, _crafting_frame, _logistics, _logistics_scroll, _logistics_tab, _logistics_page, _tabs_row, _trash_box, _trash_grid, _info, _armor_summary, _vehicle_summary, _center, _inv_heading]:
+			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+				(n as Node).free()

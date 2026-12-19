@@ -15,6 +15,7 @@ const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const GLOBAL_TEX := &"f3d_ground"
 const GLOBAL_RECT := &"f3d_ground_rect"
@@ -26,6 +27,7 @@ const GLOBAL_FLIP := &"f3d_ground_flip"  # 1: the field shown is in f3d_ground_p
 const GLOBAL_CLIFF_FIT := &"f3d_cliff_fit"
 const GLOBAL_CLIFF_TINT := &"f3d_cliff_tint"
 const GLOBAL_CLIFF_NORMAL := &"f3d_cliff_normal"
+const GLOBAL_HW := &"f3d_ground_hw"  # 1: the shaders read the fields with the texture unit's bilinear filter (--ground-hw-filter)
 ## How much the ground near a cliff turns to its scree's colour, at the most (terrain_common.gdshaderinc).
 const CLIFF_TINT := 0.55
 ## Where a cliff's terrace is looked for round a point (terrace_near): 8 points this far out, in tiles.
@@ -56,9 +58,14 @@ const META_OWN := &"f3d_own_margin"  # the node's own margin under it
 ## Render priority for ground-level area showcases: over flat decoratives (-128..-33), under
 ## raised grass (-31..-2), contact shadows (-1), building glass (0) and ghosts (1..2).
 const AREA_PRIORITY := -32
+## Render priority for raised perimeter borders (roboport coverage edges): over fills and raised
+## grass, still depth-tested under opaque buildings/models and below building glass (0).
+const AREA_EDGE_PRIORITY := -1
 
 static var _image: Image
 static var _texture: ImageTexture
+static var _floats := PackedFloat32Array()
+static var _channels := 1
 static var _origin := Vector2.ZERO  # world x, z of the grid's first texel's corner
 static var _step := 1.0  # tiles per texel
 static var _size := Vector2i.ZERO
@@ -87,6 +94,8 @@ static var _walk_at := 0
 ## f3d_ground_mix), and so does at(). version() moves on a few times during a fade.
 static var _prev_image: Image
 static var _prev_texture: ImageTexture
+static var _prev_floats := PackedFloat32Array()
+static var _prev_channels := 1
 static var _prev_origin := Vector2.ZERO
 static var _prev_step := 0.0
 static var _prev_size := Vector2i.ZERO
@@ -204,8 +213,21 @@ static func set_field(heights: Image, origin: Vector2, tiles_per_texel: float) -
 	if format != Image.FORMAT_RF and format != Image.FORMAT_RGF and format != Image.FORMAT_RGBF:
 		heights = heights.duplicate()
 		heights.convert(Image.FORMAT_RF)
+	if async_grid and set_mode != "old":
+		if _async_submit(heights, origin, tiles_per_texel, given, fade):
+			return
+	_async_drop()  # (a field still being built is older than this one)
+	_apply_field(heights, origin, tiles_per_texel, given, fade, null)
+
+
+## The field made shown: textures, globals, grid, range. `preset`: the block grid already built (async), else it is
+## built here (a job waited for; the old way's on this thread).
+static func _apply_field(heights: Image, origin: Vector2, tiles_per_texel: float, given: Variant, fade: float, preset: Variant, pre := -1) -> void:
 	var low_ground := _has_low(heights)
 	var size := Vector2i(heights.get_width(), heights.get_height())
+	var format := heights.get_format()
+	var channels := 3 if format == Image.FORMAT_RGBF else (2 if format == Image.FORMAT_RGF else 1)
+	var floats := heights.get_data().to_float32_array()
 	var new_way := set_mode != "old"
 	if not new_way and _flip:
 		_unflip()  # (tests switch ways: the old way knows the field in f3d_ground only)
@@ -213,7 +235,9 @@ static func set_field(heights: Image, origin: Vector2, tiles_per_texel: float) -
 	var grid := {}
 	var job := -1
 	var job_out := [null]
-	if new_way:
+	if new_way and preset is Dictionary:
+		grid = preset
+	elif new_way:
 		job = _start_grid(heights, origin, maxf(tiles_per_texel, 0.001), size, job_out)
 	else:
 		grid = _build_grid(heights, origin, maxf(tiles_per_texel, 0.001), size)
@@ -230,23 +254,30 @@ static func set_field(heights: Image, origin: Vector2, tiles_per_texel: float) -
 	tp = Time.get_ticks_usec()
 	var reused := false
 	if new_way:
-		_upload(heights, _flip != into_other)
-	else:
-		reused = (_texture != null and _texture.get_width() == size.x and _texture.get_height() == size.y
-			and _texture.get_format() == heights.get_format())
-		if reused:
-			_texture.update(heights)
-			uploads += 1
+		if pre >= 0:  # the texture was sent a frame ago (_pre_upload): only the flip is left
+			_upload(heights, pre == 1, true)
 		else:
-			_texture = ImageTexture.create_from_image(heights)
+			_upload(heights, _flip != into_other)
+	else:
+		var img := heights.duplicate() as Image
+		if img != null and not img.is_empty():
+			reused = (_texture != null and _texture.get_width() == size.x and _texture.get_height() == size.y
+				and _texture.get_format() == img.get_format())
+			if reused:
+				_texture.update(img)
+			else:
+				_texture = ImageTexture.create_from_image(img)
 			uploads += 1
 	Probing.add("gh_tex", tp)
 	tp = Time.get_ticks_usec()
 	_image = heights
+	_floats = floats
+	_channels = channels
 	_size = size
 	_origin = origin
 	_step = maxf(tiles_per_texel, 0.001)
 	_on = true
+	_sync_sampler()
 	if not new_way and (not reused or (fade > 0.0 and swap_old)):  # (swap_old: a fade swaps the textures)
 		RenderingServer.global_shader_parameter_set(GLOBAL_TEX, _texture)
 	RenderingServer.global_shader_parameter_set(GLOBAL_RECT, Vector4(_origin.x, _origin.y, _step, 1.0 if low_ground else 0.0))
@@ -266,8 +297,134 @@ static func set_field(heights: Image, origin: Vector2, tiles_per_texel: float) -
 	Probing.add("gh_range", tp)
 
 
+## --gh-async-grid=off: the main thread waits for the block grid's job inside set_field (`w_gh_wait`, 12.8-21.9 ms
+## in the audit's p99 spikes), as before. On: set_field submits the grid and returns; the previous field (heights,
+## texture, grid) stays shown until the job is done, then everything of the new field is applied in one go
+## (_gh_poll, a frame or a few later). One job at a time; while it runs a newer field waits (the latest only).
+static var async_grid := Switches.on("--gh-async-grid")
+static var _pend := {}  # the field whose grid is being built: heights, origin, tpt, given, fade, job, out
+static var _queued := {}  # the newest field set meanwhile (same keys without job/out)
+static var _gh_polling := false
+## The finished grid's field sent into the texture slot not shown in one frame and flipped in the next (the spike
+## split in two); false: all in the frame the grid is done.
+static var pre_upload := true
+## Fields applied after a wait (tests).
+static var async_applied := 0
+
+
+## Starts the grid's job for the field; false when it can't (no library, no grid wanted): the caller applies at once.
+static func _async_submit(heights: Image, origin: Vector2, tiles_per_texel: float, given: Variant, fade: float) -> bool:
+	var field := {"heights": heights, "origin": origin, "tpt": tiles_per_texel, "given": given, "fade": fade}
+	if not _pend.is_empty():
+		_queued = field
+		return true
+	var out := [null]
+	var size := Vector2i(heights.get_width(), heights.get_height())
+	var job := _start_grid(heights, origin, maxf(tiles_per_texel, 0.001), size, out)
+	if job < 0:
+		return false
+	field["job"] = job
+	field["out"] = out
+	_pend = field
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree != null and not _gh_polling:
+		_gh_polling = true
+		tree.process_frame.connect(_gh_poll)
+	return true
+
+
+## Once a frame while a grid is built: the finished field applied (its grid, textures and range together).
+static func _gh_poll() -> void:
+	if not _pend.is_empty():
+		if _pend.has("staged"):  # frame N+1: the flip, globals, grid and range together
+			_gh_finish()
+		elif JobPool.is_done(int(_pend["job"])):
+			# frame N: the grid is in; the texture goes into the slot not shown (the 7 MB upload), unless the
+			# field can't (a fade running, no slot of its size yet), then all of it now.
+			JobPool.finish(int(_pend["job"]))
+			var out: Array = _pend["out"]
+			var grid: Variant = out[0]
+			_pend["grid"] = grid if grid is Dictionary else {}
+			var tp := Time.get_ticks_usec()
+			var heights: Image = _pend["heights"]
+			if pre_upload and not _fading and _on and _image != null and _texture != null:
+				var into_b := not _flip
+				var tex := _slot_b if into_b else _slot_a
+				if (tex != null and tex.get_width() == heights.get_width() and tex.get_height() == heights.get_height()
+						and tex.get_format() == heights.get_format()):
+					_send(heights, into_b)
+					_pend["staged"] = 1 if into_b else 0
+					Probing.add("gh_async_pre", tp)
+			if not _pend.has("staged"):
+				_gh_finish()
+	if _pend.is_empty():
+		_gh_polling = false
+		var tree := Engine.get_main_loop() as SceneTree
+		if tree != null and tree.process_frame.is_connected(_gh_poll):
+			tree.process_frame.disconnect(_gh_poll)
+
+
+## Applies the pending field (its job done) at once and starts the next one waiting.
+static func _gh_finish() -> void:
+	var f := _pend
+	_pend = {}
+	var tp := Time.get_ticks_usec()
+	_apply_field(f["heights"], f["origin"], float(f["tpt"]), f["given"], float(f["fade"]), f["grid"], int(f.get("staged", -1)))
+	Probing.add("gh_async_apply", tp)
+	async_applied += 1
+	if not _queued.is_empty():
+		var q := _queued
+		_queued = {}
+		if not _async_submit(q["heights"], q["origin"], float(q["tpt"]), q["given"], float(q["fade"])):
+			_apply_field(q["heights"], q["origin"], float(q["tpt"]), q["given"], float(q["fade"]), null)
+
+
+## Finishes every pending field now (waits for the grid job): for callers and tests that read the heights right
+## after set_field. A no-op when nothing is pending.
+static func flush() -> void:
+	var guard := 0
+	while not _pend.is_empty() and guard < 8:
+		guard += 1
+		if not _pend.has("staged"):
+			JobPool.finish(int(_pend["job"]))
+			var out: Array = _pend["out"]
+			_pend["grid"] = out[0] if out[0] is Dictionary else {}
+		_gh_finish()
+
+
+## A field still being built is dropped (clear): its job let go, nothing applied.
+static func _async_drop() -> void:
+	if not _pend.is_empty() and not _pend.has("staged"):
+		JobPool.release(int(_pend["job"]))
+	_pend = {}
+	_queued = {}
+
+
+## Whether a field's grid is still being built (tests).
+static func grid_pending() -> bool:
+	return not _pend.is_empty()
+
+
+## Whether the shaders read the field with the texture unit's bilinear filter (--ground-hw-filter, on by
+## default): one textureLod instead of four texelFetch calls and a manual mix, the same sum within the
+## filter's 1/256 weight steps. Only for fields of one or two 32-bit float channels (RF, RGF): a three-channel
+## float picture (RGBF, an add-on's cliff-near channel) isn't filterable on every GPU, and a field fading in
+## counts with the one it fades from.
+static var hw_filter := not Switches.has("--ground-hw-filter=off")
+
+
+static func hw_filter_ok() -> bool:
+	if not hw_filter:
+		return false
+	for image: Image in [_image, _prev_image]:
+		if image != null and image.get_format() != Image.FORMAT_RF and image.get_format() != Image.FORMAT_RGF:
+			return false
+	return true
+
+
 ## The cliff switches into the shaders' globals (set_field does it; tests after changing them).
 static func apply_cliff_switches() -> void:
+	RenderingServer.global_shader_parameter_set(GLOBAL_HW, 1.0 if hw_filter_ok() else 0.0)
 	RenderingServer.global_shader_parameter_set(GLOBAL_CLIFF_FIT, 1.0 if cliff_fit else 0.0)
 	RenderingServer.global_shader_parameter_set(GLOBAL_CLIFF_TINT, (CLIFF_TINT if cliff_scree_ragged else -CLIFF_TINT) if cliff_tint else 0.0)
 	RenderingServer.global_shader_parameter_set(GLOBAL_CLIFF_NORMAL, 1.0 if cliff_normal else 0.0)
@@ -283,24 +440,39 @@ static var _flip := false
 
 ## `image` into slot b (`into_b`) or a, which then holds the field shown (_texture); the other slot's texture is
 ## the faded-from one (_prev_texture). One upload.
-static func _upload(image: Image, into_b: bool) -> void:
+static func _upload(image: Image, into_b: bool, sent := false) -> void:
 	var tex := _slot_b if into_b else _slot_a
-	if (tex != null and tex.get_width() == image.get_width() and tex.get_height() == image.get_height()
-			and tex.get_format() == image.get_format()):
-		tex.update(image)
+	if sent:
+		pass  # (_pre_upload did it)
 	else:
-		tex = ImageTexture.create_from_image(image)
+		tex = _send(image, into_b)
+	_texture = tex
+	_prev_texture = _slot_a if into_b else _slot_b
+	if into_b != _flip:
+		_flip = into_b
+		RenderingServer.global_shader_parameter_set(GLOBAL_FLIP, 1.0 if _flip else 0.0)
+
+
+## `image` sent into slot b (`into_b`) or a: updated in place, or made again when the size or format changed.
+static func _send(image: Image, into_b: bool) -> ImageTexture:
+	var tex := _slot_b if into_b else _slot_a
+	if image == null or image.is_empty():
+		return tex
+	var img := image.duplicate() as Image
+	if img == null or img.is_empty():
+		return tex
+	if (tex != null and tex.get_width() == img.get_width() and tex.get_height() == img.get_height()
+			and tex.get_format() == img.get_format()):
+		tex.update(img)
+	else:
+		tex = ImageTexture.create_from_image(img)
 		if into_b:
 			_slot_b = tex
 		else:
 			_slot_a = tex
 		RenderingServer.global_shader_parameter_set(GLOBAL_PREV if into_b else GLOBAL_TEX, tex)
 	uploads += 1
-	_texture = tex
-	_prev_texture = _slot_a if into_b else _slot_b
-	if into_b != _flip:
-		_flip = into_b
-		RenderingServer.global_shader_parameter_set(GLOBAL_FLIP, 1.0 if _flip else 0.0)
+	return tex
 
 
 ## Back to the field shown in f3d_ground (the old way's textures made again at the next field).
@@ -339,8 +511,12 @@ static func _has_low(image: Image) -> bool:
 static func clear() -> void:
 	if _fading:
 		_end_fade()
+	_async_drop()
 	_on = false
 	_image = null
+	_floats = PackedFloat32Array()
+	_channels = 1
+	_sync_sampler()
 	_field += 1  # a measuring still running is for a field gone
 	RenderingServer.global_shader_parameter_set(GLOBAL_ON, 0.0)
 	_set_range(0.0, 0.0)
@@ -357,6 +533,8 @@ static func _begin_fade(seconds: float) -> void:
 		# --ground-set (new): the field shown stays where it is and is faded from; set_field puts the new one
 		# into the other texture and flips f3d_ground_flip. No copy, no global texture set again.
 		_prev_image = _image
+		_prev_floats = _floats
+		_prev_channels = _channels
 		_prev_origin = _origin
 		_prev_step = _step
 		_prev_size = _size
@@ -365,15 +543,19 @@ static func _begin_fade(seconds: float) -> void:
 	elif _on and _image != null and _texture != null and not swap_old:
 		# The field shown now is faded from: copied into the faded-from texture (bound once), the new
 		# one updated into the texture shown (set_field), neither global set again.
-		if (_prev_texture != null and _prev_texture.get_width() == _image.get_width()
-				and _prev_texture.get_height() == _image.get_height() and _prev_texture.get_format() == _image.get_format()):
-			_prev_texture.update(_image)
-			uploads += 1
-		else:
-			_prev_texture = ImageTexture.create_from_image(_image)
-			uploads += 1
-			RenderingServer.global_shader_parameter_set(GLOBAL_PREV, _prev_texture)
+		var prev_img := _image.duplicate() as Image
+		if prev_img != null and not prev_img.is_empty():
+			if (_prev_texture != null and _prev_texture.get_width() == prev_img.get_width()
+					and _prev_texture.get_height() == prev_img.get_height() and _prev_texture.get_format() == prev_img.get_format()):
+				_prev_texture.update(prev_img)
+				uploads += 1
+			else:
+				_prev_texture = ImageTexture.create_from_image(prev_img)
+				uploads += 1
+				RenderingServer.global_shader_parameter_set(GLOBAL_PREV, _prev_texture)
 		_prev_image = _image
+		_prev_floats = _floats
+		_prev_channels = _channels
 		_prev_origin = _origin
 		_prev_step = _step
 		_prev_size = _size
@@ -385,6 +567,8 @@ static func _begin_fade(seconds: float) -> void:
 		var spare := _prev_texture
 		_prev_texture = _texture
 		_prev_image = _image
+		_prev_floats = _floats
+		_prev_channels = _channels
 		_prev_origin = _origin
 		_prev_step = _step
 		_prev_size = _size
@@ -394,6 +578,8 @@ static func _begin_fade(seconds: float) -> void:
 			_prev_step, 1.0 if _has_low(_prev_image) else 0.0))
 	else:
 		_prev_image = null
+		_prev_floats = PackedFloat32Array()
+		_prev_channels = 1
 		_prev_step = 0.0
 		RenderingServer.global_shader_parameter_set(GLOBAL_PREV_RECT, Vector4(0.0, 0.0, 0.0, 0.0))
 	# A fade begun while one runs jumps from its mix to the field coming in: the blocks it changed step now
@@ -415,6 +601,7 @@ static func _begin_fade(seconds: float) -> void:
 		var tree := Engine.get_main_loop() as SceneTree
 		if tree != null and not tree.process_frame.is_connected(_fade_on):
 			tree.process_frame.connect(_fade_on)
+	_sync_sampler()
 
 
 ## Once a frame while fading: how far the new field has come.
@@ -439,7 +626,10 @@ static func _end_fade() -> void:
 	_fading = false
 	_mix = 1.0
 	_prev_image = null
+	_prev_floats = PackedFloat32Array()
+	_prev_channels = 1
 	_prev_step = 0.0
+	_sync_sampler()
 	RenderingServer.global_shader_parameter_set(GLOBAL_MIX, 1.0)
 	RenderingServer.global_shader_parameter_set(GLOBAL_PREV_RECT, Vector4(0.0, 0.0, 0.0, 0.0))
 	_field += 1
@@ -527,9 +717,10 @@ static func holding() -> bool:
 
 ## A MeshInstance3D's bounds from its mesh, grown by the hills (cull_box); its own again while flat.
 ## Called when its mesh changes.
-static func hold_mesh(node: MeshInstance3D) -> void:
+## `known` is the mesh's bounds when the caller has them from a worker (no synchronous get_aabb on the main thread).
+static func hold_mesh(node: MeshInstance3D, known := AABB()) -> void:
 	if holding() and node.mesh != null:
-		cull_box(node, node.mesh.get_aabb())
+		cull_box(node, known if known.size != Vector3.ZERO else node.mesh.get_aabb())
 	else:
 		cull_box(node, AABB())
 
@@ -703,7 +894,7 @@ static func _measure(heights: Image, given: Variant = null) -> void:
 	# High priority: a few milliseconds of work, not queued behind the long low-priority jobs (models,
 	# terrain, clutter, the add-on's own heights) that share the pool's few low-priority threads.
 	_measured_field = _field
-	_tasks.append([RtMarks.add_task(job, true, "Ground height range"), out, _field])
+	_tasks.append([JobPool.task(job, JobPool.NEAR, "Ground height range", out, "world"), out, _field])
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree != null and not _polling:
 		_polling = true
@@ -714,9 +905,9 @@ static func _measure(heights: Image, given: Variant = null) -> void:
 static func _poll() -> void:
 	for i in range(_tasks.size() - 1, -1, -1):
 		var entry: Array = _tasks[i]
-		if not WorkerThreadPool.is_task_completed(entry[0]):
+		if not JobPool.task_done(entry[0], "world"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(entry[0])  # done: frees it at once
+		JobPool.task_finish(entry[0], "world")  # done: frees it at once
 		_tasks.remove_at(i)
 		if int(entry[2]) == _measured_field and _on:
 			_use_range(float(entry[1][0]), float(entry[1][1]))
@@ -838,9 +1029,31 @@ static func _blocks_range(x0: int, z0: int, x1: int, z1: int) -> Vector2:
 static func _blocks() -> Object:
 	if not _blocks_looked:
 		_blocks_looked = true
+		NativeLibrary.ensure()
 		if ClassDB.class_exists(&"GroundBlocksNative"):
 			_blocks_lib = ClassDB.instantiate(&"GroundBlocksNative")
 	return _blocks_lib
+
+
+static func _channels_of(image: Image) -> int:
+	if image == null:
+		return 1
+	var fmt := image.get_format()
+	return 3 if fmt == Image.FORMAT_RGBF else (2 if fmt == Image.FORMAT_RGF else 1)
+
+
+static func _sync_sampler() -> void:
+	var lib := _blocks()
+	if lib == null:
+		return
+	if not _on or _image == null:
+		lib.call(&"clear_field")
+		return
+	var has_prev := _prev_image != null
+	lib.call(&"set_field", true, _image.get_data(), _channels_of(_image), _origin, _step, _size,
+		_prev_image.get_data() if has_prev else PackedByteArray(),
+		_channels_of(_prev_image) if has_prev else 1,
+		_prev_origin, _prev_step, _prev_size)
 
 
 ## Whether nodes are held over their own blocks now.
@@ -1159,11 +1372,14 @@ static func tile_step() -> float:
 
 ## The height under a world point (x east, z south), in tiles. The same sum as the shaders'.
 static func at(x: float, z: float) -> float:
-	if not _on or _image == null:
+	if not _on or _floats.is_empty():
 		return 0.0
-	var h := _at_in(_image, _origin, _step, _size, x, z)
+	var lib := _blocks()
+	if lib != null:
+		return float(lib.call(&"sample_at", x, z, _mix))
+	var h := _at_in_floats(_floats, _channels, _origin, _step, _size, x, z)
 	if _mix < 1.0:
-		var p := _at_in(_prev_image, _prev_origin, _prev_step, _prev_size, x, z) if _prev_image != null else 0.0
+		var p := _at_in_floats(_prev_floats, _prev_channels, _prev_origin, _prev_step, _prev_size, x, z) if not _prev_floats.is_empty() else 0.0
 		h = lerpf(p, h, _mix)
 	return h
 
@@ -1188,16 +1404,15 @@ static func mix_now() -> float:
 ## ground without its cliffs' terraces, how near a cliff 0-1). A field of one channel gives its
 ## height twice; one of one or two channels 0 for the third.
 static func at3(x: float, z: float) -> Vector3:
-	if not _on or _image == null:
+	if not _on or _floats.is_empty():
 		return Vector3.ZERO
-	var g := Vector3(_at_in(_image, _origin, _step, _size, x, z, 0), _at_in(_image, _origin, _step, _size, x, z, 1),
-		_at_in(_image, _origin, _step, _size, x, z, 2))
+	var lib := _blocks()
+	if lib != null:
+		var g_nat: Vector3 = lib.call(&"sample_at3", x, z, _mix)
+		return g_nat
+	var g := _at3_in_floats(_floats, _channels, _origin, _step, _size, x, z)
 	if _mix < 1.0:
-		var p := Vector3.ZERO
-		if _prev_image != null:
-			p = Vector3(_at_in(_prev_image, _prev_origin, _prev_step, _prev_size, x, z, 0),
-				_at_in(_prev_image, _prev_origin, _prev_step, _prev_size, x, z, 1),
-				_at_in(_prev_image, _prev_origin, _prev_step, _prev_size, x, z, 2))
+		var p := _at3_in_floats(_prev_floats, _prev_channels, _prev_origin, _prev_step, _prev_size, x, z) if not _prev_floats.is_empty() else Vector3.ZERO
 		g = p.lerp(g, _mix)
 	return g
 
@@ -1271,6 +1486,18 @@ static func cliff_near(x: float, z: float) -> float:
 ## One channel (0 red, 1 green, 2 blue) under a point, bilinear: green is red where the image has
 ## none, blue 0 where it has none.
 static func _at_in(image: Image, origin: Vector2, step: float, size: Vector2i, x: float, z: float, channel := 0) -> float:
+	if image == null or image.is_empty():
+		return 0.0
+	var fmt := image.get_format()
+	var ch := 3 if fmt == Image.FORMAT_RGBF else (2 if fmt == Image.FORMAT_RGF else 1)
+	return _at_in_floats(image.get_data().to_float32_array(), ch, origin, step, size, x, z, channel)
+
+
+static func _at_in_floats(floats: PackedFloat32Array, channels: int, origin: Vector2, step: float, size: Vector2i, x: float, z: float, channel := 0) -> float:
+	if floats.is_empty() or size.x <= 0 or size.y <= 0:
+		return 0.0
+	if channel == 2 and channels < 3:
+		return 0.0
 	# Texel centres sit at origin + (i + 0.5) * step.
 	var gx := (x - origin.x) / step - 0.5
 	var gz := (z - origin.y) / step - 0.5
@@ -1284,15 +1511,39 @@ static func _at_in(image: Image, origin: Vector2, step: float, size: Vector2i, x
 	var x1 := clampi(ix + 1, 0, size.x - 1)
 	var z0 := clampi(iz, 0, size.y - 1)
 	var z1 := clampi(iz + 1, 0, size.y - 1)
-	if channel == 0 or (channel == 1 and not _has_low(image)):
-		var a := lerpf(image.get_pixel(x0, z0).r, image.get_pixel(x1, z0).r, fx)
-		var b := lerpf(image.get_pixel(x0, z1).r, image.get_pixel(x1, z1).r, fx)
-		return lerpf(a, b, fz)
-	if channel == 2 and image.get_format() != Image.FORMAT_RGBF:
-		return 0.0
-	var a2 := lerpf(image.get_pixel(x0, z0)[channel], image.get_pixel(x1, z0)[channel], fx)
-	var b2 := lerpf(image.get_pixel(x0, z1)[channel], image.get_pixel(x1, z1)[channel], fx)
-	return lerpf(a2, b2, fz)
+	var c := 0 if (channel == 0 or (channel == 1 and channels < 2)) else channel
+	var p00 := (z0 * size.x + x0) * channels + c
+	var p10 := (z0 * size.x + x1) * channels + c
+	var p01 := (z1 * size.x + x0) * channels + c
+	var p11 := (z1 * size.x + x1) * channels + c
+	var a := lerpf(floats[p00], floats[p10], fx)
+	var b := lerpf(floats[p01], floats[p11], fx)
+	return lerpf(a, b, fz)
+
+
+static func _at3_in_floats(floats: PackedFloat32Array, channels: int, origin: Vector2, step: float, size: Vector2i, x: float, z: float) -> Vector3:
+	if floats.is_empty() or size.x <= 0 or size.y <= 0:
+		return Vector3.ZERO
+	var gx := (x - origin.x) / step - 0.5
+	var gz := (z - origin.y) / step - 0.5
+	if gx < -0.5 or gz < -0.5 or gx > size.x - 0.5 or gz > size.y - 0.5:
+		return Vector3.ZERO
+	var ix := floori(gx)
+	var iz := floori(gz)
+	var fx := gx - ix
+	var fz := gz - iz
+	var x0 := clampi(ix, 0, size.x - 1)
+	var x1 := clampi(ix + 1, 0, size.x - 1)
+	var z0 := clampi(iz, 0, size.y - 1)
+	var z1 := clampi(iz + 1, 0, size.y - 1)
+	var i00 := (z0 * size.x + x0) * channels
+	var i10 := (z0 * size.x + x1) * channels
+	var i01 := (z1 * size.x + x0) * channels
+	var i11 := (z1 * size.x + x1) * channels
+	var r := lerpf(lerpf(floats[i00], floats[i10], fx), lerpf(floats[i01], floats[i11], fx), fz)
+	var g := r if channels < 2 else lerpf(lerpf(floats[i00 + 1], floats[i10 + 1], fx), lerpf(floats[i01 + 1], floats[i11 + 1], fx), fz)
+	var b := 0.0 if channels < 3 else lerpf(lerpf(floats[i00 + 2], floats[i10 + 2], fx), lerpf(floats[i01 + 2], floats[i11 + 2], fx), fz)
+	return Vector3(r, g, b)
 
 
 ## A point lifted onto the ground: its y plus the height under it.

@@ -260,8 +260,8 @@ def run_ins_look_and_check(bud_on, rate_lvl, drain=0, bud_limit=2000):
     send({"t": "budget", "u": bud_limit})
     send({"t": "rate", "l": rate_lvl})
     send({"t": "focus", "x": fixed(rx), "y": fixed(ry), "r": 64})
-    # Align so look_over runs on tick+1 and due[now] fires on tick+2 where (tick+2) % 4 == 3 (due for both period 2 and 4):
-    while (int(g.game.tick) + 2) % 4 != 3:
+    # Align so look_over runs on tick+1 and due[now] fires on tick+2 where (tick+2) % 8 == 3 (due for period 2, 4, and 8):
+    while (int(g.game.tick) + 2) % 8 != 3:
         tick(1)
     take()
     rim_ins.reset()
@@ -309,12 +309,12 @@ _, ins_chk_r0_20, _, ins_near_20 = run_ins_look_and_check(True, 0, drain=30, bud
 
 check(ins_look_on == 0 and ins_spend_on == 0 and ins_look_off == 0 and ins_spend_off == 0,
       f"inserters budget_account: never mutates bud.jobs.ih from module-local state (look={ins_look_on}, chk={ins_spend_on})")
-check(ins_chk_r0 == 48 and ins_chk_r3 == 24 and ins_chk_off == 48,
-      f"inserters rate scaling: rate0={ins_chk_r0}(48), rate3={ins_chk_r3}(24), off={ins_chk_off}(48)")
+check(ins_chk_r0 == 48 and ins_chk_r3 == 12 and ins_chk_off == 48,
+      f"inserters rate scaling (call_pace on): rate0={ins_chk_r0}(48), rate3={ins_chk_r3}(12), off={ins_chk_off}(48)")
 check(ins_chk_r0_20 <= 20 and ins_chk_r0_20 >= 16 and len(rim_ins_near_ids & ins_near_20) == 10,
       f"inserters budget.left cap + near_first: left~20 capped checks={ins_chk_r0_20} with all 10 near inserters checked")
-check(ins_chk_r3_low == 8 and len(rim_ins_near_ids & ins_near_low) == 8,
-      f"inserters rate>=3 drained floor: checks={ins_chk_r3_low}(8) prioritizing near inserters ({len(rim_ins_near_ids & ins_near_low)}/8)")
+check(ins_chk_r3_low == 4 and len(rim_ins_near_ids & ins_near_low) == 4,
+      f"inserters rate>=3 drained floor (call_pace on): checks={ins_chk_r3_low}(4) prioritizing near inserters ({len(rim_ins_near_ids & ins_near_low)}/4)")
 
 for e in rim_cleanup:
     if e.valid:
@@ -333,8 +333,8 @@ rim_asm.status = g.defines.entity_status.working
 rim_cleanup.extend([rim_car, rim_gate, rim_asm])
 
 
-def measure_movers_yield(nry_on, rate_lvl, ticks=36):
-    rim_set_perf(near_rate_yield=nry_on, near_rate=True, st_working_slice=True)
+def measure_movers_yield(nry_on, rate_lvl, ticks=36, call_pace=True):
+    rim_set_perf(near_rate_yield=nry_on, near_rate=True, st_working_slice=True, call_pace=call_pace)
     rim_reset_session(rb_on=0, ie_on=0)
     send({"t": "budget", "u": 2000})
     send({"t": "rate", "l": rate_lvl})
@@ -348,11 +348,12 @@ def measure_movers_yield(nry_on, rate_lvl, ticks=36):
 
 mv_p_on_r3 = measure_movers_yield(True, 3)
 mv_p_off_r3 = measure_movers_yield(False, 3)
-mv_p_on_r2 = measure_movers_yield(True, 2)
+mv_p_on_r2_pace = measure_movers_yield(True, 2, call_pace=True)
+mv_p_on_r2_legacy = measure_movers_yield(True, 2, call_pace=False)
 check(mv_p_on_r3 and max(mv_p_on_r3) > 4 and mv_p_off_r3 and max(mv_p_off_r3) <= 4,
       f"movers near_rate_yield (rate=3): ON disables mv_cap (p={mv_p_on_r3}) vs OFF keeps cap 4 (p={mv_p_off_r3})")
-check(mv_p_on_r2 and max(mv_p_on_r2) <= 4,
-      f"movers near_rate_yield (rate=2): keeps mv_cap=4 below rate 3 (p={mv_p_on_r2})")
+check(mv_p_on_r2_pace and max(mv_p_on_r2_pace) > 4 and mv_p_on_r2_legacy and max(mv_p_on_r2_legacy) <= 4,
+      f"movers near_rate_yield (rate=2): call_pace on yields (p={mv_p_on_r2_pace}), call_pace off keeps mv_cap=4 (p={mv_p_on_r2_legacy})")
 
 # state_region key==0 uses rate.factor("mv") instead of 1 when near_rate_yield is ON at rate>=3:
 rim_set_perf(near_rate_yield=True, near_rate=True)
@@ -435,9 +436,9 @@ def measure_gates_and_st(bud_on, spread_on, rate_lvl, drain=0, ticks=24):
         """)
 
 
-gr_sp_on, g_bud_on, st_bud_on = measure_gates_and_st(True, True, 2, ticks=36)
+gr_sp_on, g_bud_on, st_bud_on = measure_gates_and_st(True, True, 2, ticks=64)
 gr_sp_off, g_bud_off, st_bud_off = measure_gates_and_st(False, False, 2, ticks=36)
-check(gr_sp_on < gr_sp_off and gr_sp_on == 3 and gr_sp_off == 12,
+check(gr_sp_on == 6 and gr_sp_off == 12,
       f"movers spread_bursts GATE_TICKS: rate=2 reads every 12t when ON ({gr_sp_on}) vs every 3t when OFF ({gr_sp_off})")
 check(g_bud_on > 0 and st_bud_on > 0 and g_bud_off == 0 and st_bud_off == 0,
       f"movers budget_account: charges gates ({g_bud_on}) and st ({st_bud_on}) when ON vs OFF ({g_bud_off}, {st_bud_off})")

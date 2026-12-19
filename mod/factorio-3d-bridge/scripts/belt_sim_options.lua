@@ -6,6 +6,7 @@ local perf = require("scripts.perf")
 local mp = require("scripts.mp")
 local rate = require("scripts.rate")
 local write = require("scripts.belt_sim_write")
+local launch = require("scripts.launch_session")
 
 local M = {}
 
@@ -28,7 +29,7 @@ M.OPTIONS = { feed_edges = true, full_area = true, inputs_first = true, line_rer
   area = "square", trace_near = 48, trace_hops = 200, trace_down = 8, checkpoints = false, crossings = "hints",
   own_rate = true, period_max = 6, drift_watched = false, walk_load = 1200, walk_near = 96, send_cap = 30000,
   extra_spread = true, quiet_first = true, watch_nosort = true, scan_step = true, scan_step_wide = true,
-  scan_step_min = 12, drop_margin = 16, take_slice = true, load_budget = true, edge_budget = true,
+  scan_step_min = 12, scan_step_near = 0, drop_margin = 16, take_slice = true, load_budget = true, edge_budget = true,
   far_load_cap = true, two_call = true,
   far_tier = false, far_ring = 96, far_units = 1200, target_spots = true, drill_tails = true, built_now = true,
   lane_next = true, near_spool = true,
@@ -39,20 +40,39 @@ M.OPTIONS = { feed_edges = true, full_area = true, inputs_first = true, line_rer
   step_dc = true, spool_clients = true,
   fs_bands = true, fs_near = 64, fs_band = 48, fs_growth = 2, fs_max = 3600, fs_tails_band = 2, fs_squeeze_max = 8,
   fs_cap = 200000, fs_parts = 4, fs_reload_far = 64, fs_subs = true, grp = false, sx_packed = true, sx_beat = 300, sx_units = 3000,
-  sched = false, sched_send = false, sched_cap = 256, sched_verify_max = 16, grp_beat = 300,
+  -- Belt v2 scheduling defaults (E1): drills scheduled on shared world state; `sched_mach` Deprecated (replaced by `mach_anchor`).
+  sched = true, sched_send = true, sched_cap = 256, sched_verify_max = 16, grp_beat = 300,
   grp_sum = false, grp_sum_sched = false, grp_sum_units = 2000, sched_mach = false,
   grp_sum_min = 60, grp_read = false, sched_loader = false,
-  grp_nopc = false, grp_norun = false, sched_noread = false,
-  sched_seek_lean = true, sched_shed = true, sched_shed_p = 12, sched_plain_reads = true, sched_world = false,
-  put_log = false, walk_far_fix = false, walk_load_prio = false,
-  hand_puts = false, hand_takes = true, hand_verify = 600, hand_p = 6,
+  grp_nopc = false, grp_norun = false, sched_noread = true,
+  sched_seek_lean = true, sched_shed = true, sched_shed_p = 12, sched_plain_reads = true, sched_world = true,
+  sched_hold_prog = true, sched_find_newest = true, sched_observe = false, sched_status_lazy = true,
+  put_log = false, walk_far_fix = true, walk_load_prio = false,
+  hand_puts = true, hand_takes = true, hand_verify = 600, hand_p = 6,
   split_quiet = false, split_quiet_packed = true, split_teach = 2, split_verify = 300, split_verify_max = 3600, split_hold = 1800, split_p = 6,
-  sxp_fix = false,
-  cert_reads = false, cert_ceil = 900, cert_p = 6, cert_confirm = 20, cert_high = 850, cert_units = 60, cert_reserve = 40 }
+  sxp_fix = false, sxp_fine = 0, sxp_fine_units = 600,
+  cert_reads = true, cert_ceil = 48, cert_p = 6, cert_confirm = 20, cert_high = 850, cert_units = 60, cert_reserve = 40,
+  edge_flow = true, edge_flow_cap = 512, edge_flow_open = 1, edge_flow_dead = true,  -- edge flow on by default (owner)
+  edge_flow_lean = true, edge_flow_late = 300, edge_flow_flush_even = true, edge_watch_lean = true, edge_next_dirty = true,
+  ins_eager = false, event_lean = false,
+  mach_anchor = true, anchor_cap = 256, anchor_swing_sleep = true, anchor_pnet = true, anchor_no_win = true, anchor_put_ir = false,
+  sxp_stand_skip = false, sxp_stand_sleep = false, bre_run_v2 = true, tail_lean = true,
+  pace = true, freeze_watch = true, walk_lead = 0, walk_scan_finds = 2,
+  drop_ttl = 0, drop_ttl_margin = 0, cache_ttl = 0, scan_tick_cap = 0, reload_cap = 0, pf_verify = true,
+  scan_delta = true, tick_dc = true, geom_cache = true, warm_from_bs = true, bre_single_lane = true, split_learn = true,
+  hrun_compress = true, cert_v2 = true,
+  det_split = true, det_adaptive_verify = true, det_backpressure = true, det_equiv_flow = true,
+  det_fullread_opt = true, det_graduated_verify = true, det_dedup_reads = true, det_watched_opt = true,
+  det_tail_opt = true, det_ins_opt = false, det_audit_cap = 16,
+  opt_034_master = true, cert_sched_034 = true, split_evid_034 = true, lane_wake_034 = true,
+  scan_retain_034 = true, anchor_034 = true, anchor_chest_034 = true,
+  craft_events_034 = true, craft_events_count_only = false, hand_geom_034 = true, drill_sched_034 = true,
+  settled_packed_noread = true, anchor_retry_backoff = true, skip_flow_loader_guard = true,
+  split_pulse_audit = true, edge_heartbeat = true }
 M.OPTION_ORDER = { "feed_edges", "full_area", "inputs_first", "line_rereads", "bound", "actor_backoff", "drift_far",
   "bre_cap", "quiet_backoff", "pc_ids", "hold_inputs", "area", "trace_near", "trace_hops", "trace_down",
   "checkpoints", "crossings", "own_rate", "period_max", "drift_watched", "walk_load", "walk_near", "send_cap",
-  "extra_spread", "quiet_first", "watch_nosort", "scan_step", "scan_step_wide", "scan_step_min", "drop_margin",
+  "extra_spread", "quiet_first", "watch_nosort", "scan_step", "scan_step_wide", "scan_step_min", "scan_step_near", "drop_margin",
   "take_slice", "load_budget", "edge_budget", "far_load_cap", "two_call", "far_tier", "far_ring",
   "far_units", "target_spots", "drill_tails", "built_now", "lane_next", "near_spool", "ins_driven", "ins_ho",
   "ins_window", "quiet_pc", "quiet_pc_max", "two_call_full", "settled_flow_only", "watch_lean", "scan_incremental",
@@ -64,11 +84,28 @@ M.OPTION_ORDER = { "feed_edges", "full_area", "inputs_first", "line_rereads", "b
   "grp_sum", "grp_sum_sched", "grp_sum_units", "sched_mach",
   "grp_sum_min", "grp_read", "sched_loader",
   "grp_nopc", "grp_norun", "sched_noread",
-  "sched_seek_lean", "sched_shed", "sched_shed_p", "sched_plain_reads", "sched_world", "put_log", "walk_far_fix",
+  "sched_seek_lean", "sched_shed", "sched_shed_p", "sched_plain_reads", "sched_world",
+  "sched_hold_prog", "sched_find_newest", "sched_observe", "sched_status_lazy", "put_log", "walk_far_fix",
   "walk_load_prio", "hand_puts", "hand_takes", "hand_verify", "hand_p",
   "split_quiet", "split_quiet_packed", "split_teach", "split_verify", "split_verify_max", "split_hold", "split_p",
-  "sxp_fix",
-  "cert_reads", "cert_ceil", "cert_p", "cert_confirm", "cert_high", "cert_units", "cert_reserve" }
+  "sxp_fix", "sxp_fine", "sxp_fine_units",
+  "cert_reads", "cert_ceil", "cert_p", "cert_confirm", "cert_high", "cert_units", "cert_reserve",
+  "edge_flow", "edge_flow_cap", "edge_flow_open", "edge_flow_dead",
+  "edge_flow_lean", "edge_flow_late", "edge_flow_flush_even", "edge_watch_lean", "edge_next_dirty",
+  "ins_eager", "event_lean",
+  "mach_anchor", "anchor_cap", "anchor_swing_sleep", "anchor_pnet", "anchor_no_win", "anchor_put_ir",
+  "sxp_stand_skip", "sxp_stand_sleep", "bre_run_v2", "tail_lean",
+  "pace", "freeze_watch", "walk_lead", "walk_scan_finds",
+  "drop_ttl", "drop_ttl_margin", "cache_ttl", "scan_tick_cap", "reload_cap", "pf_verify",
+  "scan_delta", "tick_dc", "geom_cache", "warm_from_bs", "bre_single_lane", "split_learn", "hrun_compress", "cert_v2",
+  "det_split", "det_adaptive_verify", "det_backpressure", "det_equiv_flow",
+  "det_fullread_opt", "det_graduated_verify", "det_dedup_reads", "det_watched_opt",
+  "det_tail_opt", "det_ins_opt", "det_audit_cap",
+  "opt_034_master", "cert_sched_034", "split_evid_034", "lane_wake_034",
+  "scan_retain_034", "anchor_034", "anchor_chest_034",
+  "craft_events_034", "craft_events_count_only", "hand_geom_034", "drill_sched_034",
+  "settled_packed_noread", "anchor_retry_backoff", "skip_flow_loader_guard",
+  "split_pulse_audit", "edge_heartbeat" }
 -- The values a word switch takes.
 M.OPTION_VALUES = { area = { square = true, trace = true }, crossings = { sim = true, game = true, hints = true } }
 -- Numbers allowed past the usual 100000 (`/f3d-bs`).
@@ -78,20 +115,64 @@ local O = {}
 M.O = O
 write.O = O -- belt_sim_write.lua reads the switches through this (it can't require this module back)
 
+local EMPTY_T = {}
+local defaults_loaded = false
+local opt_dirty = true
+local last_tbl = nil
+local last_has_keys = false
+local last_order_n = 0
+
+function M.mark_dirty()
+  opt_dirty = true
+end
+
 function M.read_options()
-  local set = storage.f3d_bs or {}
-  for _, k in ipairs(M.OPTION_ORDER) do
+  local raw = storage and storage.f3d_bs
+  local n_order = #M.OPTION_ORDER
+  local has_keys = raw ~= nil and next(raw) ~= nil
+  if not opt_dirty and defaults_loaded and last_order_n == n_order then
+    if raw == nil and last_tbl == nil and not last_has_keys then
+      return
+    end
+    if raw == last_tbl and not has_keys and not last_has_keys then
+      return
+    end
+  end
+  local set = raw or EMPTY_T
+  for i = 1, n_order do
+    local k = M.OPTION_ORDER[i]
     local v = set[k]
     if v == nil then
       v = M.OPTIONS[k]
     end
     O[k] = v
   end
+  defaults_loaded = true
+  opt_dirty = false
+  last_tbl = raw
+  last_has_keys = has_keys
+  last_order_n = n_order
 end
 
 -- (ins_driven) Whether inserters' belts are read on their hands' takes and puts: it needs the actors' checks.
 function M.ins_driven()
   return O.ins_driven and O.inputs_first and not O.checkpoints
+end
+
+-- Master toggle for deterministic splitter & Phase 10 full-read elimination (OFF = exact legacy fallback).
+function M.det_on()
+  return O.det_split == true
+end
+
+-- Master toggle for Phase 10 full-read elimination (requires det_split on).
+function M.det_fr_on()
+  return O.det_split == true and O.det_fullread_opt == true
+end
+
+-- Master runtime gate for the 0.3.3 bridge optimizations (default on from 0.3.3; off for a session with the
+-- "Zenith (belt v1)" launch file; opt_034_master=off forces all off).
+function M.exp(name)
+  return O.opt_034_master == true and O[name] == true
 end
 
 -- Numbers a part holds under the send_cap in force (O is read at each tick's start).
@@ -115,7 +196,8 @@ local BYTES_GLOBAL = { "read", "pc", "pc_watched", "pc_quiet", "far_checks", "br
   "built_units", "actors", "acted", "mach_checks", "r_drill", "r_tail", "r_settle", "r_edges", "sx_sides", "sx_hinted",
   "sx_packed", "ins_takes", "ins_puts",
   "cert_checks", "cert_ok", "cert_drift", "cert_ceil", "cert_gov_skip", "cert_pc_skip", "cert_run_skip",
-  "cert_settle_skip", "cert_tail_skip" }
+  "cert_settle_skip", "cert_tail_skip",
+  "det_reads_avoided", "det_dup_suppressed", "det_dc_reused", "det_sp_checks_avoided" }
 
 local function rate_list(t, secs, scale, fmt)
   local keys, total = {}, 0
@@ -140,7 +222,7 @@ end
 function M.bytes_command(word, bs)
   local BY = write.bytes
   if word == "on" then
-    BY.on, BY.t0, BY.per = true, game.tick, {}
+    BY.on, BY.t0, BY.per, BY.causes = true, game.tick, {}, {}
     BY.base = {}
     for _, k in ipairs(BYTES_GLOBAL) do
       BY.base[k] = bs.counts[k] or 0
@@ -182,14 +264,53 @@ function M.bytes_command(word, bs)
       g[#g + 1] = k .. "=" .. string.format("%.1f", d / secs)
     end
   end
-  out[#out + 1] = string.format("[Zenith] bs bytes all clients over %.1f s, a second: %s%s", secs, table.concat(g, " "),
+  local line = string.format("[Zenith] bs bytes all clients over %.1f s, a second: %s%s", secs, table.concat(g, " "),
     BY.on and "" or " (off)")
+  if BY.causes and write.CAUSE_KEYS then
+    local cp = {}
+    for _, ck in ipairs(write.CAUSE_KEYS) do
+      local cv = BY.causes[ck]
+      if cv and cv > 0 then
+        cp[#cp + 1] = ck .. "=" .. tostring(cv)
+      end
+    end
+    if #cp > 0 then
+      line = line .. "; causes: " .. table.concat(cp, " ")
+    end
+  end
+  out[#out + 1] = line
   return out
 end
 
 -- `/f3d-bs [name value]`: sets a switch (on/off, a number for bound, `default` for its default) and
 -- says them all. Returns the lines to print.
+local in_launch = false  -- (a `launch` pair is being set: launch_session.lua keeps its record)
+
 function M.option_command(param, bs)
+  -- (`/f3d-bs launch <name> <value>`: set for this session only (launch_session.lua); `launch reset` puts back what
+  -- the launch pairs changed. Zenith sends the reset at each join, then its launcher's pairs.)
+  local lrest = launch.match(param)
+  if lrest then
+    if lrest == "reset" then
+      local n = launch.reset("f3d_bs", "f3d_bs_launch")
+      opt_dirty = true
+      M.read_options()
+      return { "[Zenith] /f3d-bs launch reset: " .. n .. " put back" }
+    end
+    local lname = lrest:match("^([%w_]+)%s+%S+")
+    if lname == nil or M.OPTIONS[lname] == nil then
+      return { "[Zenith] /f3d-bs launch: no switch " .. tostring(lname or lrest) }
+    end
+    in_launch = true
+    local ok, out = pcall(launch.apply, "f3d_bs", "f3d_bs_launch", lname, function()
+      return M.option_command(lrest, bs)
+    end)
+    in_launch = false
+    if not ok then
+      error(out)
+    end
+    return out
+  end
   -- (`/f3d-bs counts`: what has been read and checked since loading, bs.counts, for measuring.)
   if tostring(param or ""):match("^%s*counts%s*$") then
     local keys = {}
@@ -254,6 +375,10 @@ function M.option_command(param, bs)
     M.read_options()
     return { bs.cert.report(storage.f3d and storage.f3d.bs) }
   end
+  if tostring(param or ""):match("^%s*anchor%s*$") then
+    M.read_options()
+    return { bs.anchor.report(storage.f3d and storage.f3d.bs) }
+  end
   local name, value = tostring(param or ""):match("^%s*([%w_]+)%s+(%S+)")
   local out = {}
   if name then
@@ -293,17 +418,26 @@ function M.option_command(param, bs)
       if value and (v ~= nil or value == "default") then
         storage.f3d_bs = storage.f3d_bs or {}
         storage.f3d_bs[name] = v
+        opt_dirty = true
+        if not in_launch then
+          launch.forget("f3d_bs_launch", name)
+        end
       end
     end
   end
   M.read_options()
   local parts = {}
+  local raw_bs = storage.f3d_bs or EMPTY_T
   for _, k in ipairs(M.OPTION_ORDER) do
     local v = O[k]
     parts[#parts + 1] = k .. " " .. (v == true and "on" or v == false and "off" or tostring(v))
-      .. ((storage.f3d_bs or {})[k] == nil and "" or " (set)")
+      .. (raw_bs[k] == nil and "" or " (set)")
   end
   out[#out + 1] = "[Zenith] belt simulation switches: " .. table.concat(parts, ", ")
+  local rev = package.loaded["scripts.recipe_events"]
+  if O.craft_events_034 == true and rev and rev.enabled and not rev.enabled() then
+    out[#out + 1] = "[Zenith] note: craft_events_034 is on, but startup setting f3d-craft-events is off"
+  end
   return out
 end
 
@@ -401,7 +535,27 @@ function M.effective_far_tier()
   if perf.on("bs_budget_yield") then
     local r = mp.belt_level()
     local fix = perf.on("splitter_fix")
-    if fix then
+    if perf.on("call_pace") then
+      r = M.pace_level()
+      if fix then
+        local sr = M.screen_ring()
+        if r >= 3 then
+          return true, math.min(sr, 28), 120
+        elseif r == 2 then
+          return true, math.min(sr, 36), 280
+        elseif r >= 1 then
+          return true, math.max(sr, 56), 500
+        end
+      else
+        if r >= 3 then
+          return true, 28, 120
+        elseif r == 2 then
+          return true, 36, 280
+        elseif r >= 1 then
+          return true, 56, 500
+        end
+      end
+    elseif fix then
       local sr = M.screen_ring()
       if r >= 3 then
         return true, sr, 250
@@ -517,9 +671,20 @@ function M.bound_units(bound_override)
   if share <= 0 then
     return math.huge
   end
-  if perf.on("bs_budget_yield") and mp.belt_level() >= 3 then
-    local floor_u = math.max(400, floor(budget.FLOOR * share * UNITS_PER_BUDGET_UNIT))
-    return math.max(floor_u, floor(budget.limit() * share * UNITS_PER_BUDGET_UNIT))
+  if perf.on("bs_budget_yield") then
+    local r = mp.belt_level()
+    if perf.on("call_pace") then
+      if r >= 3 then
+        local floor_u = math.max(240, floor(budget.FLOOR_PACE * share * UNITS_PER_BUDGET_UNIT))
+        return math.max(floor_u, floor(budget.limit() * share * UNITS_PER_BUDGET_UNIT * 0.75))
+      elseif r == 2 then
+        local floor_u = math.max(400, floor(budget.FLOOR * share * UNITS_PER_BUDGET_UNIT))
+        return math.max(floor_u, floor(budget.limit() * share * UNITS_PER_BUDGET_UNIT))
+      end
+    elseif r >= 3 then
+      local floor_u = math.max(400, floor(budget.FLOOR * share * UNITS_PER_BUDGET_UNIT))
+      return math.max(floor_u, floor(budget.limit() * share * UNITS_PER_BUDGET_UNIT))
+    end
   end
   -- (A share of the budget, but never of less than its default: Hold 60 UPS shrinks the budget while
   -- the game runs slow, which cut the square to 16 tiles on Zenith Test at 57-59 UPS; the update rate
@@ -594,13 +759,151 @@ end
 -- The longest period the updates are stretched to (period_max), for their own job only.
 function M.rate_cap()
   if O.own_rate then
-    if perf.on("bs_budget_yield") and mp.belt_level() >= 3
-        and (budget.limit() <= 60 or (storage.f3d and storage.f3d.gov_belts == 3)) and (not storage.f3d_bs or storage.f3d_bs.period_max == nil) then
-      return 12
+    if perf.on("bs_budget_yield") and (not storage.f3d_bs or storage.f3d_bs.period_max == nil) then
+      local r = mp.belt_level()
+      if perf.on("call_pace") then
+        if r >= 3 then
+          return (budget.limit() <= 90 or (storage.f3d and storage.f3d.gov_belts == 3)) and 24 or 18
+        elseif r == 2 then
+          return 12
+        end
+        return floor(tonumber(O.period_max) or 0)
+      end
+      if r >= 3 and (budget.limit() <= 60 or (storage.f3d and storage.f3d.gov_belts == 3)) then
+        return 12
+      end
     end
     return floor(tonumber(O.period_max) or 0)
   end
   return nil
+end
+
+-- Centralized call_pace helpers so belt_sim_*.lua modules stay well under Lua 5.2's local-variable cap.
+function M.pace_level()
+  local r = mp.belt_level()
+  if not perf.on("call_pace") or not perf.on("bs_budget_yield") then
+    return r
+  end
+  local bp = budget.pressure()
+  return bp > r and bp or r
+end
+
+function M.extra_scale()
+  if not perf.on("call_pace") then
+    return 1
+  end
+  local r = M.pace_level()
+  if r >= 3 then
+    return 0.15
+  elseif r == 2 then
+    return 0.30
+  elseif r == 1 then
+    return 0.60
+  end
+  return 1
+end
+
+function M.edge_shed()
+  return perf.on("call_pace") and M.pace_level() >= 2
+end
+
+function M.edge_cap(raw_cap)
+  local cap = floor(tonumber(raw_cap) or 0)
+  if perf.on("call_pace") and M.pace_level() >= 1 then
+    return cap > 0 and math.min(cap, 128) or 128
+  end
+  return cap
+end
+
+function M.anchor_cap(raw_cap)
+  local cap = math.max(1, floor(tonumber(raw_cap) or 256))
+  if not perf.on("call_pace") then
+    return cap
+  end
+  local r = M.pace_level()
+  if r >= 3 then
+    return math.min(cap, budget.limit() <= 60 and 16 or 24)
+  elseif r == 2 then
+    return math.min(cap, budget.limit() <= 90 and 32 or 64)
+  elseif r == 1 then
+    return math.min(cap, 128)
+  end
+  return cap
+end
+
+function M.pnet_poll_mult()
+  return perf.on("call_pace") and (1 + M.pace_level()) or 1
+end
+
+function M.actq_cap()
+  if not perf.on("call_pace") then
+    return nil
+  end
+  local r = M.pace_level()
+  if r >= 3 then
+    return 24
+  elseif r == 2 then
+    return 64
+  elseif r == 1 then
+    return 128
+  end
+  return nil
+end
+
+function M.sched_cap(raw_cap)
+  local cap = math.max(1, floor(tonumber(raw_cap) or 256))
+  if not perf.on("call_pace") then
+    return cap
+  end
+  local r = M.pace_level()
+  if r >= 3 then
+    return math.min(cap, 24)
+  elseif r == 2 then
+    return math.min(cap, 64)
+  elseif r == 1 then
+    return math.min(cap, 128)
+  end
+  return cap
+end
+
+function M.sched_solo_shed()
+  return perf.on("call_pace") and mp.count() <= 1 and mp.belt_level() >= 3 and budget.limit() <= 40
+end
+
+function M.walk_load_cap(raw_walk)
+  local walk = floor(tonumber(raw_walk) or 0)
+  if walk <= 0 or not perf.on("call_pace") then
+    return walk, nil
+  end
+  local r = M.pace_level()
+  if r >= 3 then
+    return math.min(walk, 150), 80
+  elseif r == 2 then
+    return math.min(walk, 280), 140
+  elseif r == 1 then
+    return math.min(walk, 500), 250
+  end
+  return walk, nil
+end
+
+function M.scan_cap(raw_limit)
+  if not perf.on("call_pace") then
+    return raw_limit
+  end
+  local r = M.pace_level()
+  if r >= 2 then
+    return math.min(raw_limit, 128)
+  elseif r == 1 then
+    return math.min(raw_limit, 256)
+  end
+  return raw_limit
+end
+
+function M.walk_finds_cap(raw_finds)
+  if perf.on("call_pace") and M.pace_level() >= 2 then
+    return 1
+  end
+  return raw_finds
 end
 
 return M

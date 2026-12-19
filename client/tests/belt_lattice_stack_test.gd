@@ -177,11 +177,9 @@ func _initialize() -> void:
 	var was_stack := BeltLattice.stack_sim
 	var was_mv := Settings.temporal_mv_override
 	var nat_ok := ClassDB.class_exists(&"BeltLatticeNative") and ClassDB.class_exists(&"BeltDrawNative")
-	var ways: Array = [false]
-	if nat_ok:
-		ways.append(true)
-	else:
-		print("belt_lattice_stack_test: no native library loaded: C++ drawing skipped")
+	var ways: Array = [true] if nat_ok else []
+	if not nat_ok:
+		print("belt_lattice_stack_test: no native library loaded: skipped")
 	for native: bool in ways:
 		for mv: bool in [false, true]:
 			var what := "%s, %s" % ["C++" if native else "GDScript", "motion vectors" if mv else "records"]

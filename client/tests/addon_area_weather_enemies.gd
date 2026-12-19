@@ -615,6 +615,7 @@ func _immersive_weather_storms(host, node: Node, _sfx: Node, fake) -> void:
 	var h_img := Image.create(16, 16, false, Image.FORMAT_RF)
 	h_img.fill(Color(4.5, 0.0, 0.0, 1.0))
 	node.api.terrain.set_heights(h_img, Vector2(-128.0, -128.0), 16.0)
+	load("res://scripts/world/ground_height.gd").flush()
 	lfx.clear()
 	st.set_value("lightning_enabled", true, false)
 	st.set_value("lightning_bolts_enabled", true, false)
@@ -1464,8 +1465,8 @@ func _immersive_enemies(fake) -> void:
 	var m := host.find("immersive-enemies")
 	var node: Node = m.get("node")
 	check(node != null and str(m.get("id", "")) == "immersive-enemies"
-		and is_equal_approx(float(m.get("api", 0.0)), 1.9),
-		"immersive enemies: manifest (api 1.9) loads and starts cleanly: " + str(m.get("error", m.get("problem", ""))))
+		and is_equal_approx(float(m.get("api", 0.0)), 1.98),
+		"immersive enemies: manifest (api 1.98) loads and starts cleanly: " + str(m.get("error", m.get("problem", ""))))
 	if node == null:
 		Settings.reset_value("addons", "immersive-enemies")
 		host.queue_free()
@@ -1490,10 +1491,6 @@ func _immersive_enemies(fake) -> void:
 	# all-at-once path (0.1.2 would spread the third onwards over frames; tests/enemies_burst_probe.gd).
 	check(bool(node.burst_spread), "immersive enemies: spreads death bursts over frames by default (0.1.2)")
 	node.burst_spread = false
-	# These checks read the GDScript loops' arrays (_droplets, _gibs, _globs, _pools); the C++ ones are
-	# held by their own tests (biter_gore_native_test, acid_goo_native_test, biter_ragdoll_native_test).
-	for sys: Object in [node._ragdoll, node._gore, node._acid]:
-		sys.use_native = false
 	check(cr.on_died_hook.is_valid() and fake_fx.on_damaged_hook.is_valid()
 		and fake_weapons.on_stream_hook.is_valid() and fake_weapons.on_ground_hook.is_valid()
 		and cr._anim_enabled,
@@ -1673,11 +1670,13 @@ func _immersive_enemies(fake) -> void:
 			var gm: ShaderMaterial = gn.get_surface_override_material(0) as ShaderMaterial
 			if gm != null:
 				min_part_blood = minf(min_part_blood, float(gm.get_shader_parameter("rig_blood")))
+	var drop_cnt: int = int(node._gore._nat.call("droplet_count")) if node._gore._nat != null else 0
+	var gib_cnt: int = int(node._gore._nat.call("gib_count")) if node._gore._nat != null else 0
 	check(split_parts.has("head") and split_parts.has("thorax") and split_parts.has("abdomen")
 		and split_parts.size() == 3 and grenade_legs >= 3 and grenade_legs <= 5
-		and min_part_blood >= 0.85 and node._gore._droplets.size() > 0 and node._gore._gibs.size() > 0,
+		and min_part_blood >= 0.85 and drop_cnt > 0 and gib_cnt > 0,
 		"immersive enemies: grenade splits body into head/thorax/abdomen + %d legs with min_blood=%.2f (parts %s, %d droplets, %d gibs)"
-		% [grenade_legs, min_part_blood, split_parts.keys(), node._gore._droplets.size(), node._gore._gibs.size()])
+		% [grenade_legs, min_part_blood, split_parts.keys(), drop_cnt, gib_cnt])
 
 	# 4) Spitter, worm & spawner support:
 	# Spitter grenade split -> 3 parts + 4..6 detached legs.
@@ -1853,7 +1852,6 @@ func _immersive_enemies(fake) -> void:
 		and str(ModelLib.addon_pack_overrides.get("biter-spawner", "")) == "builtin:placeholders",
 		"immersive enemies: toggling use_reworked_biters back on restores builtin:placeholders overrides")
 
-	node._acid.use_native = false  # a settings change above re-applied the add-on setting (native on)
 	# Slimy swamp-green acid goo: intercept spitter & worm acid streams and ground pools, ignore flamethrower & fire-flame.
 	fake_weapons.handle({
 		"t": "pj", "k": 10,
@@ -1864,18 +1862,20 @@ func _immersive_enemies(fake) -> void:
 		],
 		"e": [], "b": [], "x": [],
 	})
+	var acid_sz0: PackedInt32Array = node._acid._n.call("sizes")
 	var acid_streams_intercepted: bool = (
 		fake_weapons._streams.has(6001) and fake_weapons._streams[6001].custom
 		and fake_weapons._streams.has(6002) and fake_weapons._streams[6002].custom
 		and fake_weapons._streams.has(6003) and not fake_weapons._streams[6003].custom
-		and node._acid._globs.size() >= 6
+		and acid_sz0[0] >= 6
 	)
 	var peak_drops := 0
 	var peak_rings := 0
 	for _astep in 10:
 		node._process(0.05)
-		peak_drops = maxi(peak_drops, node._acid._drops.size())
-		peak_rings = maxi(peak_rings, node._acid._rings.size())
+		var asz: PackedInt32Array = node._acid._n.call("sizes")
+		peak_drops = maxi(peak_drops, asz[1])
+		peak_rings = maxi(peak_rings, asz[2])
 	check(acid_streams_intercepted and peak_drops > 0 and peak_rings > 0,
 		"immersive enemies: spitter & worm acid streams spawn 3D slime globs, splashes (peak=%d), and rings (peak=%d) while leaving flamethrowers untouched" % [peak_drops, peak_rings])
 
@@ -1892,14 +1892,14 @@ func _immersive_enemies(fake) -> void:
 		fake_weapons._ground.has(7001) and fake_weapons._ground[7001].custom
 		and fake_weapons._ground.has(7002) and fake_weapons._ground[7002].custom
 		and fake_weapons._ground.has(7003) and not fake_weapons._ground[7003].custom and fake_weapons._ground[7003].fire
-		and node._acid._pools.has(7001) and node._acid._pools.has(7002)
+		and bool(node._acid._n.call("has_pool", 7001)) and bool(node._acid._n.call("has_pool", 7002))
 		and node._acid._pools_mm.visible_instance_count >= 2
 	)
 	# Remove acid pools from gf while keeping fire-flame -> pools fade out and clear cleanly.
 	fake_weapons.handle({"t": "gf", "l": [7003, "fire-flame", 10 * 256, 10 * 256, 300]})
 	for _pstep in 16:
 		node._process(0.05)
-	var acid_pools_cleared: bool = not node._acid._pools.has(7001) and not node._acid._pools.has(7002) and node._acid._pools_mm.visible_instance_count == 0
+	var acid_pools_cleared: bool = not bool(node._acid._n.call("has_pool", 7001)) and not bool(node._acid._n.call("has_pool", 7002)) and node._acid._pools_mm.visible_instance_count == 0
 	check(acid_pools_intercepted and acid_pools_cleared,
 		"immersive enemies: acid splash pools spawn custom swamp-green shader pools (fire-flame ignored) and fade cleanly")
 
@@ -1907,8 +1907,9 @@ func _immersive_enemies(fake) -> void:
 	fake_weapons.handle({"t": "gf", "l": [7005, "acid-splash-fire-spitter-big", 24 * 256, 12 * 256, 300]})
 	node.api.settings.set_value("acid_goo", false)
 	fake_weapons.handle({"t": "gf", "l": [7004, "acid-splash-fire-spitter-small", 18 * 256, 14 * 256, 300]})
+	var clr_sz: PackedInt32Array = node._acid._n.call("sizes")
 	var fallback_no_fire: bool = (
-		node._acid._pools.is_empty() and node._acid._globs.is_empty()
+		clr_sz[4] == 0 and clr_sz[0] == 0
 		and fake_weapons._ground.has(7004)
 		and not fake_weapons._ground[7004].custom
 		and not fake_weapons._ground[7004].fire
@@ -1917,8 +1918,6 @@ func _immersive_enemies(fake) -> void:
 		"immersive enemies: disabling acid_goo clears pools/globs and keeps vanilla acid pools free of fire smoke/glow")
 	node.api.settings.set_value("acid_goo", true)
 	node.burst_spread = false
-	for sys: Object in [node._ragdoll, node._gore, node._acid]:
-		sys.use_native = false
 
 	# 5) Gleba support: wrigglers, strafers, stompers, gleba-spawner, and stomper acid goo.
 	var gleba_meshes_ready := true
@@ -1937,15 +1936,18 @@ func _immersive_enemies(fake) -> void:
 	wrig_node.position = Vector3(16.0, 0.0, 20.0)
 	add_child(wrig_node)
 	cr.add(2001, "big-wriggler-pentapod", wrig_node, -1)
-	var drops_before_wrig: int = node._gore._droplets.size()
+	var drops_before_wrig: int = int(node._gore._nat.call("droplet_count"))
 	fake_fx.on_damaged_hook.call({"unit": 2001, "name": "big-wriggler-pentapod", "pos": wrig_node.position,
 		"cause_pos": Vector3(12.0, 0.0, 20.0), "damage_type": "physical", "fx": "blood",
 		"dmg": 180, "hp": 820, "src": "piercing-rounds-magazine"})
 	node._process(0.05)
 	var wrig_drop_green := false
-	if node._gore._droplets.size() > drops_before_wrig:
-		var wd_col: Color = (node._gore._droplets.back() as Dictionary)["color"] as Color
-		wrig_drop_green = wd_col.g > wd_col.r and wd_col.g > wd_col.b
+	var drop_vis_n: int = int(node._gore._nat.call("droplet_visible"))
+	if drop_vis_n > drops_before_wrig and drop_vis_n > 0:
+		var dbuf: PackedFloat32Array = node._gore._nat.call("droplet_buffer")
+		var d_off: int = (drop_vis_n - 1) * 16
+		if dbuf.size() >= d_off + 15:
+			wrig_drop_green = dbuf[d_off + 13] > dbuf[d_off + 12] and dbuf[d_off + 13] > dbuf[d_off + 14]
 	var wrig_ov: bool = cr._overrides.has(2001)
 	var wrig_wnd: bool = cr._wounds.has(2001)
 	var wrig_anim_ok: bool = wrig_ov and wrig_wnd and wrig_drop_green
@@ -2077,7 +2079,6 @@ func _immersive_enemies(fake) -> void:
 		"immersive enemies: gleba-spawner clears live wounds and spawns crater + %d chunks + %d popped egg sacs" % [gs_chunks, gs_sacs])
 
 	# Stomper acid goo streams & ground pools intercepted with tier scaling.
-	node._acid.use_native = false
 	node._acid.clear()
 	fake_weapons.handle({
 		"t": "pj", "k": 20,
@@ -2087,18 +2088,19 @@ func _immersive_enemies(fake) -> void:
 		],
 		"e": [], "b": [], "x": [],
 	})
+	var stomper_sz: PackedInt32Array = node._acid._n.call("sizes")
 	var stomper_stream_ok: bool = (
 		fake_weapons._streams.has(8001) and fake_weapons._streams[8001].custom
 		and fake_weapons._streams.has(8002) and fake_weapons._streams[8002].custom
-		and node._acid._globs.size() >= 2
-		and float((node._acid._globs[-1] as Dictionary)["tier_scale"]) > float((node._acid._globs[0] as Dictionary)["tier_scale"])
+		and stomper_sz[0] >= 2
+		and node._acid._tier_scale("big-acid-stream-stomper") > node._acid._tier_scale("small-acid-stream-stomper")
 	)
 	fake_weapons.handle({
 		"t": "gf",
 		"l": [8003, "big-acid-splash-fire-stomper", 24 * 256, 20 * 256, 300],
 	})
 	node._process(0.05)
-	check(stomper_stream_ok and fake_weapons._ground.has(8003) and fake_weapons._ground[8003].custom and node._acid._pools.has(8003),
+	check(stomper_stream_ok and fake_weapons._ground.has(8003) and fake_weapons._ground[8003].custom and bool(node._acid._n.call("has_pool", 8003)),
 		"immersive enemies: stomper acid streams and ground pools intercepted with tier scaling")
 	node._acid.clear()
 	wrig_node.queue_free()

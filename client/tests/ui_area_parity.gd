@@ -718,9 +718,16 @@ func _parity(hud: Hud, player: Node) -> void:
 		"Alt-mode on asks the mod for no icons (they come with the records, #9), only the chests' contents (altc, J6)")
 	ui.set_alt_mode(false)
 	ui.set_alt_mode(true)
-	check(Bridge.alt_contents > alt_turn, "J6: each turning on of Alt-mode is a new one for the chests' contents")
+	check(Bridge.alt_contents == alt_turn, "fast Alt toggle preserves Bridge.alt_contents within the debounce window")
 	ui.set_alt_mode(false)
-	check(not ui.alt_overlay.on and Bridge.alt_contents == 0, "and goes off")
+	Bridge._process(Bridge.ALTC_OFF_DEBOUNCE_SEC + 0.1)
+	check(not ui.alt_overlay.on and Bridge.alt_contents == 0, "and goes off after the debounce expires")
+	ui.set_alt_mode(true)
+	check(Bridge.alt_contents > alt_turn, "J6: turning Alt-mode on after altc cleared gets a new turn for the chests' contents")
+	ui.set_alt_mode(false)
+	Bridge.flush_alt_contents()
+	check(not ui.alt_overlay.on and Bridge.alt_contents == 0, "and flush_alt_contents clears it immediately")
+	Settings.flush_save()
 	# Settings > Interface > Alt-mode switches it in the game too (it only saved the setting before).
 	Settings.set_value("interface", "alt_mode", true)
 	check(ui.alt_mode and ui.alt_overlay.on, "the Alt-mode setting turns Alt-mode on in the game")
@@ -1069,6 +1076,10 @@ func _parity(hud: Hud, player: Node) -> void:
 	(tw.find_child("Train1", true, false) as Control).gui_input.emit(card_click)
 	tw.show_at.disconnect(catch_look)
 	check(look_at == [Vector2(10, 10)], "clicking a train's card looks at it: %s" % [look_at])
+	check(ui.map_view.is_open() and ui.screen.unit == 700, "clicking a train's card opens the 2D map and requests its locomotive screen")
+	ui.open_map(false)
+	screen.request(900, {"t": "open", "u": 900, "p": 1, "x": 0, "y": 0})
+	sent()
 	tw.open(true)
 	m.handle({"t": "trl", "part": 1, "parts": 1, "l": []})
 	await get_tree().process_frame
@@ -2054,17 +2065,30 @@ func _space(hud: Hud, player: Node) -> void:
 	if auto != null:
 		auto.button_pressed = true
 	check(sent_one("set_silo").get("auto") == 1, "automatic launches")
+	var tr_cb := _find_checkbox(screen, "Automatic requests from space platforms")
+	check(tr_cb != null and not tr_cb.button_pressed, "Automatic requests from space platforms checkbox shown")
+	if tr_cb != null:
+		tr_cb.button_pressed = true
+	check(sent_one("set_silo").get("tr") == 1, "automatic requests from space platforms toggles set_silo.tr")
 	var launch := _find_button(screen, "Launch")
 	check(launch != null and not launch.disabled, "Launch, with the rocket ready")
 	if launch != null:
 		launch.pressed.emit()
 	check(sent_one("silo_launch").get("to") == 2, "launches to the platform waiting for its starter pack")
+	var build_plat := _find_button(screen, "Build new space platform")
+	check(build_plat != null and not build_plat.disabled, "Build new space platform enabled when rocket ready with starter pack")
+	if build_plat != null:
+		build_plat.pressed.emit()
+	var plat_cmd := sent_one("plat_new")
+	check(int(plat_cmd.get("u", 0)) == 601, "Build new space platform sends plat_new with silo unit: %s" % [plat_cmd])
 	var no_ride := _find_button(screen, "Ride")
 	check(no_ride != null and no_ride.disabled, "no ride to a platform still waiting for its starter pack (#10)")
 	screen.handle({"t": "gui", "u": 601, "p": 0, "kind": "silo", "inv": {"input": [], "rocket": []},
 		"slots": {"input": [0, 0, 0], "rocket": [0, 0]}, "status": "working",
-		"rk": {"parts": 50, "need": 50, "st": "rocket_ready", "auto": 0, "to": [[3, "Orbiter", "waiting_at_station"]]}})
+		"rk": {"parts": 50, "need": 50, "st": "rocket_ready", "auto": 0, "sp": 0, "to": [[3, "Orbiter", "waiting_at_station"]]}})
 	await get_tree().process_frame
+	var no_build := _find_button(screen, "Build new space platform")
+	check(no_build != null and no_build.disabled, "Build new space platform disabled without a starter pack in rocket")
 	var ride_button := _find_button(screen, "Ride")
 	check(ride_button != null and not ride_button.disabled, "Ride, with the rocket ready and a platform with a hub in orbit (#10)")
 	if ride_button != null:
@@ -2327,7 +2351,7 @@ func _space(hud: Hud, player: Node) -> void:
 	sky_main.free()
 	for loc in ["nauvis", "vulcanus"]:
 		if MainScript._planet_tasks.has(loc):
-			WorkerThreadPool.wait_for_task_completion(int(MainScript._planet_tasks[loc]))
+			JobPool.task_finish(int(MainScript._planet_tasks[loc]), "world")
 			MainScript._planet_tasks.erase(loc)
 		MainScript._planet_lock.lock()
 		MainScript._planet_images.erase(loc)
@@ -2683,11 +2707,15 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 	await get_tree().process_frame
 	auto = screen.find_child("AutoTargeting", true, false) as CheckBox
 	check(auto != null and not auto.button_pressed, "an artillery wagon: Auto targeting over its shells")
-	# Storage tank and pipe: the contents, the pipeline and the flush buttons.
+	# Storage tank and pipe: the contents, the pipeline and the flush buttons (temperature omitted unless --pipe-fluid-temp=on).
+	var pft_was: bool = LogicWindows.pipe_fluid_temp
+	LogicWindows.pipe_fluid_temp = false
 	gui.call("other", {"p": 16, "fb": [["crude-oil", 25000, 25000, 25]], "pl": ["crude-oil", 106100, 106100]})
 	await get_tree().process_frame
-	check(_texts(screen).has("Storage tank contents:") and _texts(screen).has("Pipeline contents:") and _texts(screen).has("106100 of 106100"),
-		"a storage tank: its contents and the pipeline's")
+	var tank_texts := _texts(screen)
+	check(tank_texts.has("Storage tank contents:") and tank_texts.has("Pipeline contents:") and tank_texts.has("106100 of 106100")
+		and not tank_texts.has("Temperature:") and not tank_texts.has("25 °C"),
+		"a storage tank: its contents and the pipeline's (fluid temp hidden by default)")
 	var flush_pipe = screen.find_child("Flush1", true, false)
 	var flush_button = flush_pipe.find_child("FlushButton", true, false) as Button if flush_pipe != null else null
 	if flush_button != null:
@@ -2697,8 +2725,19 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 	await get_tree().process_frame
 	var empty_flush = screen.find_child("Flush0", true, false)
 	var empty_button = empty_flush.find_child("FlushButton", true, false) as Button if empty_flush != null else null
-	check(_texts(screen).has("No fluid") and _texts(screen).has("N/A") and _texts(screen).has("0.00 of 100") and _texts(screen).has("Pipe contents:")
-		and empty_button != null and empty_button.disabled, "an empty pipe: No fluid, N/A, 0.00 of 100, its flush button greyed")
+	var pipe_texts := _texts(screen)
+	check(pipe_texts.has("No fluid") and not pipe_texts.has("Temperature:") and not pipe_texts.has("N/A") and pipe_texts.has("0.00 of 100") and pipe_texts.has("Pipe contents:")
+		and empty_button != null and empty_button.disabled, "an empty pipe: No fluid, 0.00 of 100, its flush button greyed (temp hidden by default)")
+	LogicWindows.pipe_fluid_temp = true
+	gui.call("other", {"p": 16, "fb": [["crude-oil", 25000, 25000, 25]], "pl": ["crude-oil", 106100, 106100]})
+	await get_tree().process_frame
+	var tank_on_texts := _texts(screen)
+	gui.call("other", {"p": 32, "fb": [["", 0, 100, 0]], "pl": ["", 0, 4800]})
+	await get_tree().process_frame
+	var pipe_on_texts := _texts(screen)
+	LogicWindows.pipe_fluid_temp = pft_was
+	check(tank_on_texts.has("Temperature:") and tank_on_texts.has("25 °C") and pipe_on_texts.has("Temperature:") and pipe_on_texts.has("N/A"),
+		"--pipe-fluid-temp=on shows Temperature on storage-tank and pipe windows")
 	gui.call("other", {"p": 33, "temp": 656, "tc": 65613, "tmax": 1000})
 	await get_tree().process_frame
 	check(_texts(screen).has("Temperature: 656.13 °C"), "a heat pipe: its temperature in the red bar")
@@ -3179,7 +3218,8 @@ func _wires(hud: Hud) -> void:
 	input.world = world
 	check(input._openable(e[64]), "a wired lamp opens (anything on a circuit network does)")
 	input.free()
-	tool.queue_free()
+	tool.free()
+	_free_world(world)
 
 
 ## Phases 1-4 Logistics Network & Logistic Requests parity: character logistics tab, spidertron,

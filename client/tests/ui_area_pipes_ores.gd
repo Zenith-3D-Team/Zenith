@@ -344,6 +344,7 @@ func _oil_and_pipelines(hud: Hud) -> void:
 	input._overlay.free()  # (not in the tree: not freed with it)
 	input.pipeline_vis.free()
 	input.free()
+	_free_world(world)
 
 
 ## The owner's FUE5 pipe left open where its run now ended: a pipe mined out of the middle of a run (the bridge's
@@ -373,6 +374,7 @@ func _pipe_end() -> void:
 			if old:
 				check(shapes[1] == "pipe-straight-horizontal" and shapes[2] == "pipe-straight-horizontal",
 					"--pipe-end=old (%s): the pipes beside a mined one stay straights until the bridge says: %s" % [via, shapes])
+				_free_world(world)
 				continue
 			check(shapes == ["pipe-ending-right", "pipe-ending-left", "pipe-ending-right", "pipe-ending-left"],
 				"a pipe mined from a run (%s): the pipes beside it are the run's ending pieces at once: %s" % [via, shapes])
@@ -382,7 +384,7 @@ func _pipe_end() -> void:
 			world.handle({"t": "upd", "e": [501, 43, 4 * 256 + 128, 6 * 256 + 128, 0, {"pc": 10}]})
 			check(ModelLibrary.model_name("pipe", "pipe", (world.entities[501] as WorldMirror.Rec).extra) == "pipe-straight-horizontal",
 				"and the bridge's `upd` of a neighbour is taken as it says (%s)" % via)
-			world.free()
+			_free_world(world)
 	WorldMirror.pipe_end_now = true
 	# The owner's second picture: a T whose branch was mined stayed a T, its mouth open. A T, a cross and a corner,
 	# each losing the north arm (the bridge's connections), and a pipe whose pipe-to-ground was mined.
@@ -406,7 +408,7 @@ func _pipe_end() -> void:
 			var shape := ModelLibrary.model_name("pipe", "pipe", (world.entities[600] as WorldMirror.Rec).extra)
 			check(shape == str(c[3] if old else c[2]), "%sa %s losing its north arm to mining is drawn %s: %s"
 				% ["--pipe-end=old: " if old else "", name, c[3] if old else c[2], shape])
-			world.free()
+			_free_world(world)
 		var w2 := WorldMirror.new()
 		w2.protos.add_entities([[43, "pipe", "pipe", -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1],
 			[46, "pipe-to-ground", "pipe-to-ground", -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1]])
@@ -417,7 +419,7 @@ func _pipe_end() -> void:
 		var lone := ModelLibrary.model_name("pipe", "pipe", (w2.entities[701] as WorldMirror.Rec).extra)
 		check(lone == ("pipe-ending-left" if old else "pipe-straight-vertical-single"),
 			"%sa pipe whose pipe-to-ground was mined: %s" % ["--pipe-end=old: " if old else "", lone])
-		w2.free()
+		_free_world(w2)
 	WorldMirror.pipe_end_now = true
 	# Walls and heat pipes: the bridge sends no connections for them (no `wc`, no `pc`: heat pipes have no fluid
 	# box), so the client works out their shapes from their neighbours and again on a removal; the same holds.
@@ -439,7 +441,7 @@ func _pipe_end() -> void:
 	check(before == ["stone-wall-e", "heat-pipe-ending-right"]
 		and after == ["stone-wall-pylon", "stone-wall-pylon", "heat-pipe-straight-vertical-single", "heat-pipe-straight-vertical-single"],
 		"a wall and a heat pipe mined from a run of three leave their neighbours lone pieces: %s -> %s" % [before, after])
-	w3.free()
+	_free_world(w3)
 	for piece in ["stone-wall-e", "stone-wall-w", "stone-wall-pylon", "heat-pipe-ending-left", "heat-pipe-straight-horizontal",
 			"pipe-straight-horizontal", "pipe-t-down", "pipe-straight-vertical-single"]:
 		check(ModelLibrary.ModelPacks.find_in("builtin:fue5", piece) != "", "FUE5 has %s" % piece)
@@ -786,7 +788,8 @@ func _ore_scatter() -> void:
 		"--ore-scatter=off: one model a tile, no rocks: %d for 3 tiles" % total.call(off))
 	ModelLibrary.ore_scatter = "auto"
 	# Whose ore it is (ModelPacks.provides, the one rule): Placeholders above the rocks' pack draws its own
-	# iron ore, no rocks; the rocks' pack chosen for iron ore (its card's Select) scatters them again.
+	# iron ore (its own iron-ore-1..3 rocks since the parity models), none of the rocks' pack's; the rocks' pack
+	# chosen for iron ore (its card's Select) scatters its rocks again.
 	var MP = ModelLibrary.ModelPacks
 	MP.configure(ore_dir, ["builtin:placeholders", "dir:Rocks", "dir:Big", "dir:Asks"], [])
 	MP.wait()
@@ -807,9 +810,11 @@ func _ore_scatter() -> void:
 	var under: ChunkView = build.call(61, [100, 1000, 5000])
 	made.append(under)
 	check(str(ModelLibrary.drawing_pack("iron-ore", "resource", {"a": 1000}).get("id", "")) == "builtin:placeholders"
-		and placeholder_rocks is Array and (placeholder_rocks as Array).is_empty()
-		and total.call(under) == 3 and not under.waiting_models,
-		"Placeholders above the rocks' pack: its iron ore, one model a tile: %d for 3 tiles" % total.call(under))
+		and placeholder_rocks is Array and (placeholder_rocks as Array).size() == 3
+		and not (placeholder_rocks as Array).any(func(m: Mesh) -> bool: return (rocks as Array).has(m))
+		and total.call(under) == 17 and not under.waiting_models
+		and _drawn(under).keys().all(func(m: Mesh) -> bool: return (placeholder_rocks as Array).has(m)),
+		"Placeholders above the rocks' pack: its own 3 iron ore rocks, none of the rocks' pack's: %d for 3 tiles" % total.call(under))
 	MP.set_choices({"iron-ore": "dir:Rocks"})
 	ModelLibrary.choices_changed(["iron-ore"])
 	var again_rocks: Variant = null
@@ -1586,6 +1591,7 @@ func _pipeline_vis(hud: Hud) -> void:
 	check(vis.shown.is_empty() and vis._segs.all(func(s): return not s.mesh.visible), "--pipeline-vis=off: nothing drawn, as before")
 	PipelineMarks.on = true
 	vis.free()
+	_free_world(world)
 
 	# Alt-mode: a pipeline whose far end's chunk loads later is found again once, not a second time over
 	# itself from the new pipes (its marks drawn twice).
@@ -1610,6 +1616,7 @@ func _pipeline_vis(hud: Hud) -> void:
 		"N9: Alt-mode, the far chunk loading later: one pipeline of 8, drawn once (%d then %d shown, %d holding it, %d drawn)"
 		% [first_n, visd.shown.size(), holding.size(), drawn.size()])
 	visd.free()
+	_free_world(wd)
 
 	# A 4,000-pipe pipeline (of 4,500) found a slice a frame within its budget.
 	var long := WorldMirror.new()
@@ -1635,6 +1642,7 @@ func _pipeline_vis(hud: Hud) -> void:
 		"N9: a 4,500-pipe pipeline is found to its cap of 4,000 over %d frames, at most %d µs a frame (slice %d)" % [frames, worst, slice])
 	big.free()
 	fp.free()
+	_free_world(long)
 
 
 ## N9, the testing agent's cases: chunk borders (loaded, not loaded yet, a pipe to ground pair across
@@ -1691,6 +1699,7 @@ func _pipeline_vis_edges() -> void:
 		check(before == 4 and after == 8,
 			"N9 edges (%s): a pipeline whose far end's chunk loads later is found again with it: %d then %d (8 wanted)" % [variant, before, after])
 		vis.free()
+		_free_world(w2)
 
 	# A pipe to ground pair across the border: (30, 8) facing west, (35, 8) facing east, a pipe either side.
 	var w3: WorldMirror = new_world.call([Vector2i(0, 0), Vector2i(1, 0)])
@@ -1716,6 +1725,7 @@ func _pipeline_vis_edges() -> void:
 	var a3: int = vis3.shown[0].flood.units.size() if vis3.shown.size() == 1 else -1
 	check(b3 == 2 and a3 == 4, "N9 edges: a pipe to ground's partner in a chunk that loads later joins once it comes: %d then %d" % [b3, a3])
 	vis3.free()
+	_free_world(w3b)
 
 	# Pipelines side by side: rows y 12 and 14 (a tile apart), and rows y 16 and 17 touching, which the
 	# bridge's `pc` (east and west only) says aren't joined; and two pipes to ground side by side.
@@ -1765,6 +1775,7 @@ func _pipeline_vis_edges() -> void:
 		and not PipelineMarks.held_shows(w6.protos.entity(65), eprops),
 		"N9 edges: heat pipes aren't fluid pipelines: not joined (%s), not shown hovered (%d) nor held in Alt-mode" % [units_of.call(f6), heat_hover])
 	vis6.free()
+	_free_world(w6)
 
 	# The red clears once the alert goes (and the hover's `ox` with it).
 	var vis7 := PipelineMarks.new()
@@ -1797,6 +1808,8 @@ func _pipeline_vis_edges() -> void:
 		and vis7.shown[0].mesh.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF,
 		"N9 edges: the marks lie flat %.2f over the ground in the hills' overlay shader (ground_lift), no shadow" % aabb.position.y)
 	vis7.free()
+	_free_world(w3)
+	_free_world(w)
 
 	# A quick hover between two pipelines: each found once, only the hovered one drawn, no new meshes or
 	# finding while nothing changes.
@@ -1846,6 +1859,7 @@ func _pipeline_vis_edges() -> void:
 	check(part_way and moved and vis9.shown.size() == 1 and vis9.shown[0].flood.units.size() == PipelineMarks.CAP,
 		"N9 edges: a pipeline half found is dropped when the hover moves on (%s, %s) and found whole on coming back (%d frames)" % [part_way, moved, frames])
 	vis9.free()
+	_free_world(wl)
 
 	# Alt-mode's steady cost with nothing changing, round the cursor's 25 chunks: rows of pipelines of 10
 	# pipes, 2 a row, `rows` rows a chunk (2, 8 and 16: 100, 400 and 800 pipelines; 1,000 to 8,000 pipes).
@@ -1880,6 +1894,7 @@ func _pipeline_vis_edges() -> void:
 		print("N9 edges: Alt-mode over %d pipes in %d pipelines: found in %d frames, then %d µs a frame with nothing changing"
 			% [want_n * 10, want_n, frames_a, steady])
 		visa.free()
+		_free_world(wa)
 	check(steady_by.keys().all(func(n): return steady_by[n][0] == n and steady_by[n][2] < 1000),
 		"N9 edges: Alt-mode with 100, 400 and 800 pipelines round the cursor shows them all, then costs under 1 ms a frame while nothing changes ([shown, frames, µs]: %s)"
 		% [steady_by])
@@ -1905,6 +1920,8 @@ func _pipeline_vis_edges() -> void:
 		and states[str([false, false])] == [0, 0],
 		"N9 edges: only the held setting on: none hovered, all held; only the selected one: hovered, none held; both off: none (%s)" % [states])
 	vis10.free()
+	_free_world(w4)
+	_free_world(w5)
 
 	# A pipe mined out of the middle splits the pipeline in two; the cache follows.
 	var w11: WorldMirror = new_world.call([Vector2i(0, 0)])
@@ -1922,6 +1939,7 @@ func _pipeline_vis_edges() -> void:
 	check(whole == 9 and west == [800, 801, 802, 803] and east == [805, 806, 807, 808] and vis11._segs.all(func(s): return not s.flood.units.has(804)),
 		"N9 edges: a pipe mined from the middle splits the pipeline: %d, then %s and %s" % [whole, west, east])
 	vis11.free()
+	_free_world(w11)
 
 	# Review 1: a chunk the running search read changes before it finishes: what it shows is the new state.
 	var wr: WorldMirror = new_world.call([])
@@ -1959,6 +1977,7 @@ func _pipeline_vis_edges() -> void:
 		and m1 - m2 > 400000,
 		"N9 review: a 4,000-entity pipeline found takes %.2f MB, %.2f MB of it let go once its mesh is made; its entities, units and chunks kept"
 		% [(m1 - m0) / 1048576.0, (m1 - m2) / 1048576.0])
+	_free_world(wr)
 
 	# Review 3: a pipeline over the cap, held in Alt-mode, is found once in parts and not again while nothing changes.
 	var wc: WorldMirror = new_world.call([])
@@ -1987,6 +2006,7 @@ func _pipeline_vis_edges() -> void:
 		"N9 review: 120 pipes over a cap of 50 in Alt-mode: found once in %d parts covering %d, none found again over 10 changing frames (%d made)"
 		% [parts_then, covered.size(), vc.made_count])
 	vc.free()
+	_free_world(wc)
 
 	# Review 4: a search dropped unfinished gives back the entities it ran over to the pipeline that had them.
 	var wo: WorldMirror = new_world.call([Vector2i(0, 0)])
@@ -2009,6 +2029,7 @@ func _pipeline_vis_edges() -> void:
 	check(taken and back and vo.shown.size() == 1 and vo.shown[0] == seg_o and vo.made_count == made_o,
 		"N9 review: a dropped search's entities go back to the pipeline that held them (%s, %s), shown again without a new search" % [taken, back])
 	vo.free()
+	_free_world(wo)
 
 	# Batch 2 #4: Alt-mode wide pipe range (world.view_radius vs RADIUS=2, --alt-pipe-range=old).
 	var wr_w: WorldMirror = new_world.call([Vector2i(0, 0), Vector2i(3, 0)])
@@ -2029,7 +2050,7 @@ func _pipeline_vis_edges() -> void:
 		"B2#4: --alt-pipe-range=old clamps Alt-mode pipes to RADIUS=2 chunk window (%d pipes)" % narrow_pipes.size())
 	PipelineMarks.wide_range = was_wide
 	wr_vis.free()
-	wr_w.free()
+	_free_world(wr_w)
 
 
 func _pipe_fluid_icons() -> void:
@@ -2186,6 +2207,224 @@ func _repair_pack(hud: Hud) -> void:
 	slot.free()
 	input.free()
 	holder.queue_free()
+	_free_world(world)
+
+
+func _pipe_hover_tooltip(hud: Hud) -> void:
+	var m: UiModel = hud.ui.model
+	var had_hinfo: Dictionary = m.hover_info.duplicate(true)
+	var was_hinfo_pending: bool = m._hinfo_pending
+	var was_hinfo_unit: int = m._hinfo_unit
+	var was_hinfo_msec: int = m._hinfo_msec
+	m._hinfo_pending = false
+	m._hinfo_unit = 0
+	m._hinfo_msec = -100000
+	var was_old := FluidsPowerScript.cursor_label_old
+	var was_styled := FluidsPowerScript.cursor_label_styled
+	FluidsPowerScript.cursor_label_old = false
+	FluidsPowerScript.cursor_label_styled = false
+
+	var holder := Node3D.new()
+	hud.get_tree().root.add_child(holder)
+	var world := WorldMirror.new()
+	world.protos.add_entities([
+		[71, "pipe", "pipe", -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1],
+		[72, "storage-tank", "storage-tank", -1.5, -1.5, 1.5, 1.5, 120, 120, 120, 3, 3],
+		[73, "pipe-to-ground", "pipe-to-ground", -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1],
+		[74, "infinity-pipe", "infinity-pipe", -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1],
+		[75, "pump", "pump", -0.5, -1.0, 0.5, 1.0, 120, 120, 120, 1, 2],
+		[76, "boiler", "boiler", -1.0, -1.5, 1.0, 1.5, 120, 120, 120, 2, 3],
+		[77, "steam-engine", "generator", -1.5, -2.5, 1.5, 2.5, 120, 120, 120, 3, 5],
+	])
+	world.chunks[Vector2i.ZERO] = ChunkView.new()
+	world._add([701, 71, 2 * 256 + 128, 2 * 256 + 128, 0])
+	world._add([702, 72, 5 * 256 + 128, 2 * 256 + 128, 0])
+	world._add([703, 73, 8 * 256 + 128, 2 * 256 + 128, 0])
+	world._add([704, 74, 10 * 256 + 128, 2 * 256 + 128, 0])
+	world._add([705, 75, 12 * 256 + 128, 2 * 256 + 128, 0])
+	world._add([706, 76, 15 * 256 + 128, 2 * 256 + 128, 0])
+	world._add([707, 77, 18 * 256 + 128, 2 * 256 + 128, 0])
+
+	var fp := FluidsPowerScript.new()
+	fp.name = "FluidsPower"
+	fp.world = world
+	fp.model = m
+	holder.add_child(fp)
+	var input := PlayerInput.new()
+	input.world = world
+	input.hud = hud
+	fp.input = input
+	fp.fluids = {
+		701: [{"box": 1, "fluid": "water", "amount": 80, "capacity": 100, "temperature": 15}],
+		702: [{"box": 1, "fluid": "water", "amount": 200, "capacity": 25000, "temperature": 15}],
+	}
+
+	var pipe_rec: WorldMirror.Rec = world.entities.get(701)
+	var tank_rec: WorldMirror.Rec = world.entities.get(702)
+	var ug_rec: WorldMirror.Rec = world.entities.get(703)
+	var inf_rec: WorldMirror.Rec = world.entities.get(704)
+	var pump_rec: WorldMirror.Rec = world.entities.get(705)
+
+	# 0. Base game has no floating fluid/heat cursor tooltip (belongs to the optional Tooltips add-on).
+	m.hover_info = {}
+	fp.heat[701] = 500
+	input.hovered = pipe_rec
+	sent()
+	fp._update_label()
+	check((fp._tooltip_panel == null or not fp._tooltip_panel.visible) and not fp._label.visible and sent().is_empty(),
+		"P2: base game keeps fluid/heat cursor tooltip hidden when Tooltips add-on and --fluid-cursor-label are off")
+	fp.heat.erase(701)
+
+	# 1. With --fluid-cursor-label=styled, before hinfo arrives, cursor tooltip falls back to fl stream with icon + formatted amount (no fluid name text).
+	FluidsPowerScript.cursor_label_styled = true
+	m.hover_info = {}
+	input.hovered = pipe_rec
+	sent()
+	fp._update_label()
+	var ask_pipe := sent_one("hinfo")
+	check(int(ask_pipe.get("u", 0)) == 701, "P2: hovering pipe asks hinfo (%s)" % [ask_pipe])
+	var tip_panel: PanelContainer = fp._tooltip_panel
+	var tip_box: VBoxContainer = fp._tooltip_box
+	var row0 := tip_box.get_child(0) as HBoxContainer if tip_box != null and tip_box.get_child_count() > 0 else null
+	var icon0 := row0.get_child(0) as TextureRect if row0 != null and row0.get_child_count() > 0 else null
+	var lbl0 := row0.get_child(1) as Label if row0 != null and row0.get_child_count() > 1 else null
+	check(tip_panel != null and tip_panel.visible and not fp._label.visible
+		and icon0 != null and str(icon0.get_meta(Kit.ICON_META, "")) == "water"
+		and lbl0 != null and lbl0.text == "80 / 100" and not lbl0.text.contains("Water")
+		and lbl0.get_theme_font_size("font_size") == Kit.px(FluidsPowerScript.CURSOR_FONT_SIZE),
+		"P2: cursor tooltip falls back to fl with fluid icon, crisp font, no text name: %s" % [lbl0.text if lbl0 != null else ""])
+
+	# 2. UiModel parses hinfo.fseg, and cursor tooltip switches to full network contents (12.4k / 25k).
+	input.hovered = tank_rec
+	m._hinfo_pending = false
+	sent()
+	fp._update_label()
+	var ask_tank_tip := sent_one("hinfo")
+	m.handle({"t": "hinfo", "q": int(ask_tank_tip.get("q", 0)), "u": 702, "pl": [5, 320], "fseg": ["water", 12400, 25000, 15]})
+	check(m.hover_info.get("fseg") == ["water", 12400, 25000, 15], "P2: UiModel parses hinfo.fseg: %s" % [m.hover_info])
+	fp._update_label()
+	row0 = tip_box.get_child(0) as HBoxContainer
+	icon0 = row0.get_child(0) as TextureRect
+	lbl0 = row0.get_child(1) as Label
+	check(tip_panel.visible and str(icon0.get_meta(Kit.ICON_META, "")) == "water"
+		and lbl0.text == "12.4k / 25k" and not lbl0.text.contains("Water"),
+		"P2: tank cursor tooltip shows full network fseg (12.4k / 25k) with icon instead of single-box 200: %s" % lbl0.text)
+
+	# 3. Temperature != 15 and connected machine (pump).
+	input.hovered = pump_rec
+	m._hinfo_pending = false
+	sent()
+	fp._update_label()
+	var ask_pump_tip := sent_one("hinfo")
+	m.handle({"t": "hinfo", "q": int(ask_pump_tip.get("q", 0)), "u": 705, "fseg": ["steam", 450, 1000, 165]})
+	fp._update_label()
+	row0 = tip_box.get_child(0) as HBoxContainer
+	icon0 = row0.get_child(0) as TextureRect
+	lbl0 = row0.get_child(1) as Label
+	check(tip_panel.visible and str(icon0.get_meta(Kit.ICON_META, "")) == "steam"
+		and lbl0.text == "450 / 1k (165 °C)",
+		"P2: connected pump cursor tooltip shows fluid icon, network total and temp: %s" % lbl0.text)
+
+	# 4. Empty pipe-to-ground hides cursor tooltip.
+	input.hovered = ug_rec
+	m._hinfo_pending = false
+	sent()
+	fp._update_label()
+	var ask_ug_tip := sent_one("hinfo")
+	m.handle({"t": "hinfo", "q": int(ask_ug_tip.get("q", 0)), "u": 703, "pl": [1, 320], "fseg": ["", 0, 100, 15]})
+	fp._update_label()
+	check(not tip_panel.visible and not fp._label.visible, "P2: empty pipe hides cursor tooltip")
+
+	# 5. --fluid-cursor-label=old restores legacy raw Label.
+	FluidsPowerScript.cursor_label_styled = false
+	FluidsPowerScript.cursor_label_old = true
+	input.hovered = pipe_rec
+	fp._update_label()
+	check(not tip_panel.visible and fp._label.visible and fp._label.text == "Water: 80 / 100",
+		"P2: --fluid-cursor-label=old restores legacy raw label: %s" % fp._label.text)
+	FluidsPowerScript.cursor_label_old = false
+
+	# 6. entity_info shows full network contents with fluid icon for PIPE_TYPES.
+	var einfo = hud.ui.entity_info
+	var einfo_player = einfo.player
+	einfo.player = input
+	sent()
+	einfo.show_entity(tank_rec)
+	var ask_tank := sent_one("hinfo")
+	m.handle({"t": "hinfo", "q": int(ask_tank.get("q", 0)), "u": 702, "pl": [5, 320], "fseg": ["water", 12400, 25000, 15]})
+	einfo.show_entity(tank_rec)
+	var ttext := "|".join(PackedStringArray(_texts(einfo._lines))).replace(":| ", ": ")
+	var has_water_icon := false
+	for child in einfo._lines.get_children():
+		if child is HBoxContainer and child.get_child_count() > 0 and child.get_child(0) is TextureRect:
+			if str(child.get_child(0).get_meta(Kit.ICON_META, "")) == "water":
+				has_water_icon = true
+	check(ttext.contains("Water: 12.4k / 25k") and has_water_icon,
+		"P2: entity_info shows storage-tank network contents with fluid icon: %s" % ttext)
+
+	einfo.show_entity(inf_rec)
+	var ask_inf := sent_one("hinfo")
+	m.handle({"t": "hinfo", "q": int(ask_inf.get("q", 0)), "u": 704, "pl": [1, 320], "fseg": ["", 0, 100, 15]})
+	einfo.show_entity(inf_rec)
+	var itext := "|".join(PackedStringArray(_texts(einfo._lines))).replace(":| ", ": ")
+	check(itext.contains("Fluid: Empty (0 / 100)"),
+		"P2: entity_info shows empty infinity-pipe capacity: %s" % itext)
+
+	# 7. --pipe-fluid-temp: pipe/tank/underground/infinity-pipe omit (%d °C) by default while
+	# thermal/steam entities (boiler, generator) keep showing it; =on shows it everywhere.
+	var EntityInfoScript := preload("res://scripts/ui/factorio/entity_info.gd")
+	var pft_was: bool = EntityInfoScript.pipe_fluid_temp
+	EntityInfoScript.pipe_fluid_temp = false
+	var boiler_rec: WorldMirror.Rec = world.entities.get(706)
+	var gen_rec: WorldMirror.Rec = world.entities.get(707)
+	var pipe_hidden_ok := true
+	for prec: WorldMirror.Rec in [pipe_rec, tank_rec, ug_rec, inf_rec]:
+		m._hinfo_pending = false
+		m.invalidate_hover_info(prec.unit)
+		sent()
+		einfo.show_entity(prec)
+		var ask_p := sent_one("hinfo")
+		m.handle({"t": "hinfo", "q": int(ask_p.get("q", 0)), "u": prec.unit, "pl": [2, 320], "fseg": ["steam", 450, 1000, 165]})
+		einfo.show_entity(prec)
+		var pt := "|".join(PackedStringArray(_texts(einfo._lines))).replace(":| ", ": ")
+		pipe_hidden_ok = pipe_hidden_ok and pt.contains("Steam: 450 / 1k") and not pt.contains("165 °C")
+	var thermal_kept_ok := true
+	for trec: WorldMirror.Rec in [boiler_rec, gen_rec]:
+		m._hinfo_pending = false
+		sent()
+		einfo.show_entity(trec)
+		var ask_t := sent_one("hinfo")
+		m.handle({"t": "hinfo", "q": int(ask_t.get("q", 0)), "u": trec.unit, "fseg": ["steam", 450, 1000, 165]})
+		einfo.show_entity(trec)
+		var tt := "|".join(PackedStringArray(_texts(einfo._lines))).replace(":| ", ": ")
+		thermal_kept_ok = thermal_kept_ok and tt.contains("Steam: 450 / 1k (165 °C)")
+	EntityInfoScript.pipe_fluid_temp = true
+	m._hinfo_pending = false
+	m.invalidate_hover_info(tank_rec.unit)
+	sent()
+	einfo.show_entity(tank_rec)
+	var ask_on := sent_one("hinfo")
+	m.handle({"t": "hinfo", "q": int(ask_on.get("q", 0)), "u": 702, "pl": [5, 320], "fseg": ["steam", 450, 1000, 165]})
+	einfo.show_entity(tank_rec)
+	var on_text := "|".join(PackedStringArray(_texts(einfo._lines))).replace(":| ", ": ")
+	EntityInfoScript.pipe_fluid_temp = pft_was
+	check(pipe_hidden_ok and thermal_kept_ok and on_text.contains("Steam: 450 / 1k (165 °C)"),
+		"--pipe-fluid-temp: pipe/tank hides temp by default (%s), boiler/generator keep it (%s), =on shows it (%s)"
+		% [pipe_hidden_ok, thermal_kept_ok, on_text])
+
+	einfo.player = einfo_player
+	einfo.show_entity(null)
+	m.invalidate_hover_info(0)
+	m.hover_info = had_hinfo
+	m._hinfo_pending = was_hinfo_pending
+	m._hinfo_unit = was_hinfo_unit
+	m._hinfo_msec = was_hinfo_msec
+	FluidsPowerScript.cursor_label_styled = was_styled
+	FluidsPowerScript.cursor_label_old = was_old
+	sent()
+	input.free()
+	holder.queue_free()
+	_free_world(world)
 
 
 ## `ih` (inserter hands) took about 0.9 ms a message, most of it _bind looking each arm's model placement up for

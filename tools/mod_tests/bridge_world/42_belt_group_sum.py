@@ -317,6 +317,40 @@ for _ in range(12):
     tick(6)
     tail += gs_of(take())
 check(not tail, f"grp_sum off: no more gs: {tail[:2]}")
+
+# HRUN quick check inside group_sum: 4-belt packed homogeneous group emits `gh` only when hello says gh=1.
+fresh_world()
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 64})
+gs_opt("grp on")
+gs_opt("hrun_compress on")
+hr_h = {"t": "hello", "v": 1, "sid": "gs-hrun", "w": 0, "z": 1, "bl": 1, "bs": 1, "lg": 1, "gh": 0}
+send(hr_h)
+tick(2)
+take()
+send({**hr_h, "w": 1})
+send({"t": "focus", "x": fixed(GX), "y": fixed(GY), "r": 64})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+hr_bus = [spawn("transport-belt", GX + k, GY, force="player", direction=4) for k in range(4)]
+for a, b in zip(hr_bus, hr_bus[1:]):
+    F.link_belts(a, b)
+for k, ent in enumerate(hr_bus):
+    for j in range(4):
+        F.put_on_belt(ent, 1, "iron-plate", 0.125 + 0.25 * j, 42800 + k * 4 + j)
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+tick(30)
+no_gh = [m.get("gh") for m in of_type(take(), "bs") if m.get("gh")]
+check(not no_gh, f"hrun_compress: no gh emitted when hello lacks gh=1: {no_gh[:2]}")
+send({**hr_h, "w": 1, "gh": 1})
+hr_msgs = []
+for _ in range(8):
+    tick(6)
+    hr_msgs += of_type(take(), "bs")
+gh_rows = [m["gh"] for m in hr_msgs if m.get("gh")]
+check(len(gh_rows) >= 1 and gh_rows[0][2] // 8 > 0 and gh_rows[0][2] % 8 == 1,
+      f"hrun_compress: emits gh when hello has gh=1: {gh_rows[:2]}")
+
+gs_opt("hrun_compress default")
 gs_opt("grp_beat default")
 gs_opt("grp off")
 send({"t": "bye"})

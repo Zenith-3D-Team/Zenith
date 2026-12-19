@@ -18,6 +18,7 @@ const LampLights := preload("res://scripts/world/lamp_lights.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const ADD_SHADER := preload("res://shaders/fx_sprite_add.gdshader")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 
 const RADIUS := 40.0
@@ -78,13 +79,40 @@ var _base_radius := RADIUS
 var _base_max_lights := MAX_LIGHTS
 var _full_detail := false
 var _far_glows: Array = []  # [[Vector2 xz, Color, energy, range], ...] for lamp_lights' 2D lightmap
-## entity key -> [rec, MACHINES entry, level 0-1, seed, prototype name, the hills' height under its
-## light, GroundHeight.version() it was read at, GroundHeight.version_at() it was read at]
-var _shown := {}
-var _chunk_machines := {}  # chunk Vector2i -> Array of [unit, rec, MACHINES entry, seed, proto_name]
+var _wg_units := PackedInt32Array()
+var _wg_unit_set := {}  # unit -> true
+var _wg_chunks: Array[Vector2i] = []
+var _wg_pos := PackedVector2Array()
+var _wg_dirs := PackedInt32Array()
+var _wg_offsets := PackedVector3Array()
+var _wg_sheet_idx := PackedInt32Array()
+var _wg_card_w := PackedFloat32Array()
+var _wg_col := PackedColorArray()
+var _wg_energy := PackedFloat32Array()
+var _wg_flicker := PackedFloat32Array()
+var _wg_seeds := PackedFloat32Array()
+var _wg_levels := PackedFloat32Array()
+var _wg_gh := PackedFloat32Array()
+var _wg_gh_ver := PackedInt32Array()
+var _wg_gh_subver := PackedInt32Array()
+var _wg_on := PackedByteArray()
+var _wg_hidden := PackedByteArray()
+var _sheet_mmis: Array[MultiMeshInstance3D] = []
+var _sheet_index := {}  # sheet name -> int index
+var _sheet_aspect := PackedFloat32Array()
+var _sheet_frames := PackedInt32Array()
+var _sheet_fps := PackedFloat32Array()
+var _native: Variant = null
+var _chunk_machines := {}  # chunk Vector2i -> Array of [unit, rec, sheet_idx, offset, card_w, col, energy, flicker, seed]
 var _proto_machine := {}  # proto_id -> [MACHINES entry, proto_name] or []
 var _timer := 0.0
 var _clock := 0.0
+
+
+func _ensure_native() -> Variant:
+	if _native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"LightCullNative"):
+		_native = ClassDB.instantiate(&"LightCullNative")
+	return _native
 
 
 func _on_entities_changed(c: Vector2i) -> void:
@@ -118,7 +146,16 @@ func _ready() -> void:
 		if mm_own_bounds:
 			mm.custom_aabb = mmi.custom_aabb
 		add_child(mmi)
-		_sheets[name] = [mmi, float(spec[2]) / float(spec[1]), int(spec[3]), float(spec[5])]
+		var sidx := _sheet_mmis.size()
+		_sheet_index[name] = sidx
+		_sheet_mmis.append(mmi)
+		var asp := float(spec[2]) / float(spec[1])
+		var frms := int(spec[3])
+		var fps := float(spec[5])
+		_sheet_aspect.append(asp)
+		_sheet_frames.append(frms)
+		_sheet_fps.append(fps)
+		_sheets[name] = [mmi, asp, frms, fps]
 	_add_lights(MAX_LIGHTS)
 	if world != null and world.has_signal("entities_changed"):
 		world.entities_changed.connect(_on_entities_changed)
@@ -195,14 +232,29 @@ func set_full_detail(on: bool) -> void:
 ## Forgets the machines shown (main.gd: a new session or another surface), so the old surface's
 ## fires don't fade out over the new one.
 func reset() -> void:
-	_shown.clear()
+	_wg_units.resize(0)
+	_wg_unit_set.clear()
+	_wg_chunks.clear()
+	_wg_pos.resize(0)
+	_wg_dirs.resize(0)
+	_wg_offsets.resize(0)
+	_wg_sheet_idx.resize(0)
+	_wg_card_w.resize(0)
+	_wg_col.resize(0)
+	_wg_energy.resize(0)
+	_wg_flicker.resize(0)
+	_wg_seeds.resize(0)
+	_wg_levels.resize(0)
+	_wg_gh.resize(0)
+	_wg_gh_ver.resize(0)
+	_wg_gh_subver.resize(0)
 	_far_glows.clear()
 	_chunk_machines.clear()
 	_proto_machine.clear()
 
 
 func count() -> int:
-	return _shown.size()
+	return _wg_units.size()
 
 
 func _process(delta: float) -> void:
@@ -215,7 +267,8 @@ func _process(delta: float) -> void:
 	if _timer >= REFRESH:
 		_timer = 0.0
 		_refresh()
-	if _shown.is_empty():
+	var n := _wg_units.size()
+	if n == 0:
 		for sheet in _sheets:
 			var mm_empty: MultiMesh = (_sheets[sheet][0] as MultiMeshInstance3D).multimesh
 			if mm_empty.visible_instance_count != 0:
@@ -226,121 +279,129 @@ func _process(delta: float) -> void:
 		_far_glows.clear()
 		return
 	var focus: Vector2 = world.focus()
-	var buffers := {}
-	var lit: Array = []
 	var hills := GroundHeight.version()
 	var bc: Variant = world.get("behind_cull")
 	var check_behind: bool = ViewPriority.tight_cull and not _full_detail and bc != null and is_instance_valid(bc) and bc.is_active()
-	for key in _shown.keys():
-		var s: Array = _shown[key]
-		var on: bool = int(world.working.get(s[0].unit, 0)) == 1 and world.entities.has(key)
-		var level: float = move_toward(float(s[2]), 1.0 if on else 0.0, delta / (FADE_IN if on else FADE_OUT))
-		s[2] = level
-		if level <= 0.0 and not on:
-			_shown.erase(key)
-			continue
-		var entry: Array = s[1]
-		var rec = s[0]
-		if check_behind and bc.hidden(rec.chunk):
-			continue
-		var turn := Basis(Vector3.UP, Wire.direction_yaw(rec.dir))
-		var offset: Vector3 = entry[1]
-		if FACING_SPOTS.has(s[4]):
-			offset = FACING_SPOTS[s[4]][(int(rec.dir) >> 2) % 4]
-		var at := Vector3(rec.pos.x, 0.0, rec.pos.y) + turn * offset
-		var seed: float = s[3]
-		var flicker := 1.0 - float(entry[5]) * (0.5 + 0.5 * sin(_clock * 13.0 + seed * 40.0) * sin(_clock * 7.3 + seed * 17.0))
-		var sheet := str(entry[0])
-		if sheet != "" and _sheets.has(sheet):
-			var info: Array = _sheets[sheet]
-			if not buffers.has(sheet):
-				buffers[sheet] = PackedFloat32Array()
-			var w: float = entry[2]
-			var h: float = w * float(info[1])
-			var frame := fmod(_clock * float(info[3]) + seed * 97.0, float(info[2]))
-			# The fire's foot sits in the mouth: the card's centre half its height up.
-			var c := at + Vector3(0.0, h * 0.3, 0.0)
-			var a := level * flicker
-			# Packed arrays are values: append to it, then put it back.
-			var buf: PackedFloat32Array = buffers[sheet]
-			buf.append_array([w, 0.0, 0.0, c.x, 0.0, h, 0.0, c.y, 0.0, 0.0, 1.0, c.z,
-				1.0, 1.0, 1.0, a, frame, 0.0, 0.0, 0.0])
-			buffers[sheet] = buf
-		var energy: float = float(entry[4]) * level
-		if sheet == "":
-			energy *= 0.6 + 0.4 * sin((_clock / LAB_LOOP + seed) * TAU)
-		else:
-			energy *= flicker
-		if int(s[6]) != hills:
-			# Read again only where the heights changed (--ground-version=field: on every field, as before).
-			var rv := GroundHeight.version_at(at.x, at.z)
-			if rv != int(s[7]):
-				s[5] = GroundHeight.at(at.x, at.z)
-				s[7] = rv
-			s[6] = hills
-		var lp := at + Vector3(0.0, float(s[5]), 0.0)
-		lit.append([Vector2(at.x, at.z).distance_squared_to(focus), lp, entry[3], energy, true])
-	for sheet in _sheets:
-		var mmi := _sheets[sheet][0] as MultiMeshInstance3D
-		var mm := mmi.multimesh
-		var buf: PackedFloat32Array = buffers.get(sheet, PackedFloat32Array())
-		var n := buf.size() / 20
-		if mm.instance_count < n:
-			mm.instance_count = maxi(n * 2, 16)
-		if n > 0:
-			buf.resize(mm.instance_count * 20)
-			mm.buffer = buf
-		mm.visible_instance_count = n
-		mmi.visible = n > 0
+	var work_map: Dictionary = world.working
+	var ents: Dictionary = world.entities
+	if _wg_on.size() != n:
+		_wg_on.resize(n)
+		_wg_hidden.resize(n)
+	for i in n:
+		var u := _wg_units[i]
+		_wg_on[i] = 1 if (int(work_map.get(u, 0)) == 1 and ents.has(u)) else 0
+		var hid: bool = check_behind and bool(bc.hidden(_wg_chunks[i]))
+		_wg_hidden[i] = 1 if hid else 0
+		if not hid and _wg_gh_ver[i] != hills:
+			var yaw := Wire.direction_yaw(_wg_dirs[i])
+			var off := _wg_offsets[i]
+			var cy := cos(yaw)
+			var sy := sin(yaw)
+			var wx := _wg_pos[i].x + cy * off.x + sy * off.z
+			var wz := _wg_pos[i].y - sy * off.x + cy * off.z
+			var rv := GroundHeight.version_at(wx, wz)
+			if rv != _wg_gh_subver[i]:
+				_wg_gh[i] = GroundHeight.at(wx, wz)
+				_wg_gh_subver[i] = rv
+			_wg_gh_ver[i] = hills
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
-	if not legacy_lights and not _full_detail and cam != null:
-		var fctx := LampLights.frustum_context(cam)
-		var keep_r2 := 36.0 if ViewPriority.tight_cull else 256.0
-		if not fctx.is_empty():
-			for item in lit:
-				var e: Array = item
-				e[4] = float(e[0]) <= keep_r2 or LampLights.in_frustum(fctx, e[1] as Vector3, 6.0)
-	var sort_glows := func(x: Array, y: Array) -> bool:
-		var vx := bool(x[4])
-		var vy := bool(y[4])
-		if vx != vy:
-			return vx
-		return float(x[0]) < float(y[0])
-	lit.sort_custom(sort_glows)
+	var use_frustum := not legacy_lights and not _full_detail and cam != null
+	var fctx := LampLights.frustum_context(cam) if use_frustum else {}
+	var fpacked: PackedFloat32Array = fctx.get("packed", PackedFloat32Array()) if not fctx.is_empty() else PackedFloat32Array()
+	var keep_r2 := 36.0 if ViewPriority.tight_cull else 256.0
 	var eff_r := _effective_radius()
-	var cut_d := eff_r
-	if not legacy_lights and not _full_detail and lit.size() > max_lights and max_lights > 0:
-		if bool((lit[max_lights - 1] as Array)[4]) and bool((lit[max_lights] as Array)[4]):
-			cut_d = minf(eff_r, maxf(sqrt(float((lit[max_lights - 1] as Array)[0])), 16.0))
-	_far_glows.clear()
-	var real_used := 0
-	for i in lit.size():
-		var item: Array = lit[i]
-		var pos := item[1] as Vector3
-		var col := item[2] as Color
-		var energy := float(item[3])
-		var rw := 0.0
-		if i < max_lights and i < _lights.size() and (not ViewPriority.tight_cull or _full_detail or legacy_lights or bool(item[4])):
-			if _full_detail or legacy_lights:
-				rw = 1.0
-			else:
-				var d := sqrt(float(item[0]))
-				rw = LampLights.smooth_fade(cut_d * (1.0 - FADE_FRAC), cut_d, d)
-			var light := _lights[i]
-			if rw > 0.01:
-				light.visible = true
-				light.position = pos + Vector3(0.0, 0.3, 0.25)
-				light.light_color = col
-				light.light_energy = energy * rw
-				real_used = i + 1
-			else:
-				light.visible = false
-				rw = 0.0
-		var fw := 1.0 - rw
-		if fw > 0.02 and not legacy_lights and not _full_detail:
-			_far_glows.append([Vector2(pos.x, pos.z), col, energy * fw, FAR_SPLAT_RANGE])
-	for i in range(real_used, _lights.size()):
+	var mm_caps := PackedInt32Array()
+	mm_caps.resize(_sheet_mmis.size())
+	for s in _sheet_mmis.size():
+		mm_caps[s] = _sheet_mmis[s].multimesh.instance_count
+	var nat: Variant = _ensure_native()
+	var params := PackedFloat64Array([
+		delta, _clock, focus.x, focus.y, eff_r, keep_r2,
+		FADE_IN, FADE_OUT, LAB_LOOP, FADE_FRAC, FAR_SPLAT_RANGE,
+		float(max_lights),
+		1.0 if _full_detail else 0.0,
+		1.0 if legacy_lights else 0.0,
+		1.0 if ViewPriority.tight_cull else 0.0,
+		1.0 if (use_frustum and not fpacked.is_empty()) else 0.0,
+	])
+	nat.step_working_glow(_wg_on, _wg_hidden, _wg_dirs, _wg_pos, _wg_offsets, _wg_sheet_idx,
+		_wg_card_w, _wg_col, _wg_energy, _wg_flicker, _wg_seeds, _wg_levels, _wg_gh,
+		_sheet_aspect, _sheet_frames, _sheet_fps, mm_caps, params, fpacked)
+	var alive_idx: PackedInt32Array = nat.get_wg_alive_indices()
+	var alive_lvl: PackedFloat32Array = nat.get_wg_alive_levels()
+	var alive_n := alive_idx.size()
+	if alive_n != n:
+		for i in n:
+			_wg_unit_set.erase(_wg_units[i])
+		var new_chunks: Array[Vector2i] = []
+		new_chunks.resize(alive_n)
+		for k in alive_n:
+			var src := alive_idx[k]
+			_wg_units[k] = _wg_units[src]
+			_wg_unit_set[_wg_units[k]] = true
+			new_chunks[k] = _wg_chunks[src]
+			_wg_pos[k] = _wg_pos[src]
+			_wg_dirs[k] = _wg_dirs[src]
+			_wg_offsets[k] = _wg_offsets[src]
+			_wg_sheet_idx[k] = _wg_sheet_idx[src]
+			_wg_card_w[k] = _wg_card_w[src]
+			_wg_col[k] = _wg_col[src]
+			_wg_energy[k] = _wg_energy[src]
+			_wg_flicker[k] = _wg_flicker[src]
+			_wg_seeds[k] = _wg_seeds[src]
+			_wg_gh[k] = _wg_gh[src]
+			_wg_gh_ver[k] = _wg_gh_ver[src]
+			_wg_gh_subver[k] = _wg_gh_subver[src]
+		_wg_chunks = new_chunks
+		_wg_units.resize(alive_n)
+		_wg_pos.resize(alive_n)
+		_wg_dirs.resize(alive_n)
+		_wg_offsets.resize(alive_n)
+		_wg_sheet_idx.resize(alive_n)
+		_wg_card_w.resize(alive_n)
+		_wg_col.resize(alive_n)
+		_wg_energy.resize(alive_n)
+		_wg_flicker.resize(alive_n)
+		_wg_seeds.resize(alive_n)
+		_wg_levels.resize(alive_n)
+		_wg_gh.resize(alive_n)
+		_wg_gh_ver.resize(alive_n)
+		_wg_gh_subver.resize(alive_n)
+	for k in alive_n:
+		_wg_levels[k] = alive_lvl[k]
+	for s in _sheet_mmis.size():
+		var mmi := _sheet_mmis[s]
+		var mm := mmi.multimesh
+		var cnt: int = int(nat.get_wg_sheet_count(s))
+		var cap_want: int = int(nat.get_wg_sheet_cap(s))
+		if mm.instance_count < cap_want:
+			mm.instance_count = cap_want
+		if cnt > 0:
+			mm.buffer = nat.get_wg_sheet_buf(s)
+		mm.visible_instance_count = cnt
+		mmi.visible = cnt > 0
+	var lv: PackedByteArray = nat.get_light_visible()
+	var lp_arr: PackedVector3Array = nat.get_light_pos()
+	var lc_arr: PackedColorArray = nat.get_light_col()
+	var le_arr: PackedFloat32Array = nat.get_light_energy()
+	var slot_n := mini(_lights.size(), lv.size())
+	for i in slot_n:
+		var light := _lights[i]
+		if lv[i] == 0:
+			light.visible = false
+			continue
+		light.visible = true
+		light.position = lp_arr[i]
+		light.light_color = lc_arr[i]
+		light.light_energy = le_arr[i]
+	for i in range(slot_n, _lights.size()):
 		_lights[i].visible = false
+	_far_glows.clear()
+	var fp_arr: PackedVector2Array = nat.get_wg_far_pos()
+	var fc_arr: PackedColorArray = nat.get_wg_far_col()
+	var fe_arr: PackedFloat32Array = nat.get_wg_far_energy()
+	for i in fp_arr.size():
+		_far_glows.append([fp_arr[i], fc_arr[i], fe_arr[i], FAR_SPLAT_RANGE])
 
 
 ## Which working machines of these kinds are near the focus.
@@ -373,26 +434,85 @@ func _refresh() -> void:
 							spec = [MACHINES[proto.name], proto.name]
 						_proto_machine[pid] = spec
 					if not spec.is_empty():
-						found.append([rec.unit, rec, spec[0], fposmod(rec.pos.x * 0.37 + rec.pos.y * 0.71, 1.0), spec[1]])
+						var entry: Array = spec[0]
+						var pname: String = str(spec[1])
+						var offset: Vector3 = entry[1]
+						if FACING_SPOTS.has(pname):
+							offset = FACING_SPOTS[pname][(int(rec.dir) >> 2) % 4]
+						var sname := str(entry[0])
+						var sidx: int = int(_sheet_index.get(sname, -1)) if sname != "" else -1
+						found.append([rec.unit, rec, sidx, offset, float(entry[2]), entry[3] as Color,
+							float(entry[4]), float(entry[5]), fposmod(rec.pos.x * 0.37 + rec.pos.y * 0.71, 1.0)])
 				_chunk_machines[c] = found
 				list = found
 			for item_var in list as Array:
 				var item: Array = item_var
 				var unit := int(item[0])
-				if int(world.working.get(unit, 0)) != 1 or _shown.has(unit):
+				if int(world.working.get(unit, 0)) != 1 or _wg_unit_set.has(unit):
 					continue
 				var rec = item[1]
 				if not world.entities.has(unit) or rec.pos.distance_squared_to(focus) > r2:
 					continue
-				_shown[unit] = [rec, item[2], 0.0, float(item[3]), item[4], 0.0, -1, -1]
+				_wg_unit_set[unit] = true
+				_wg_units.append(unit)
+				_wg_chunks.append(rec.chunk)
+				_wg_pos.append(rec.pos)
+				_wg_dirs.append(rec.dir)
+				_wg_offsets.append(item[3] as Vector3)
+				_wg_sheet_idx.append(int(item[2]))
+				_wg_card_w.append(float(item[4]))
+				_wg_col.append(item[5] as Color)
+				_wg_energy.append(float(item[6]))
+				_wg_flicker.append(float(item[7]))
+				_wg_seeds.append(float(item[8]))
+				_wg_levels.append(0.0)
+				_wg_gh.append(0.0)
+				_wg_gh_ver.append(-1)
+				_wg_gh_subver.append(-1)
 	if _chunk_machines.size() > world.chunks.size() + 64:
 		for c_old in _chunk_machines.keys():
 			if not world.chunks.has(c_old):
 				_chunk_machines.erase(c_old)
 	var drop_r2 := (radius + 8.0) * (radius + 8.0)
-	for key in _shown.keys():
-		if (_shown[key][0].pos as Vector2).distance_squared_to(focus) > drop_r2:
-			_shown.erase(key)
+	var keep := 0
+	var cur_n := _wg_units.size()
+	for i in cur_n:
+		if _wg_pos[i].distance_squared_to(focus) <= drop_r2:
+			if keep != i:
+				_wg_units[keep] = _wg_units[i]
+				_wg_chunks[keep] = _wg_chunks[i]
+				_wg_pos[keep] = _wg_pos[i]
+				_wg_dirs[keep] = _wg_dirs[i]
+				_wg_offsets[keep] = _wg_offsets[i]
+				_wg_sheet_idx[keep] = _wg_sheet_idx[i]
+				_wg_card_w[keep] = _wg_card_w[i]
+				_wg_col[keep] = _wg_col[i]
+				_wg_energy[keep] = _wg_energy[i]
+				_wg_flicker[keep] = _wg_flicker[i]
+				_wg_seeds[keep] = _wg_seeds[i]
+				_wg_levels[keep] = _wg_levels[i]
+				_wg_gh[keep] = _wg_gh[i]
+				_wg_gh_ver[keep] = _wg_gh_ver[i]
+				_wg_gh_subver[keep] = _wg_gh_subver[i]
+			keep += 1
+		else:
+			_wg_unit_set.erase(_wg_units[i])
+	if keep != cur_n:
+		_wg_units.resize(keep)
+		_wg_chunks.resize(keep)
+		_wg_pos.resize(keep)
+		_wg_dirs.resize(keep)
+		_wg_offsets.resize(keep)
+		_wg_sheet_idx.resize(keep)
+		_wg_card_w.resize(keep)
+		_wg_col.resize(keep)
+		_wg_energy.resize(keep)
+		_wg_flicker.resize(keep)
+		_wg_seeds.resize(keep)
+		_wg_levels.resize(keep)
+		_wg_gh.resize(keep)
+		_wg_gh_ver.resize(keep)
+		_wg_gh_subver.resize(keep)
 
 
 static func _load(file: String) -> Texture2D:

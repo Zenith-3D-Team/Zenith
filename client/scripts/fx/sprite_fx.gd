@@ -6,10 +6,10 @@ extends Node3D
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
 const MIX_SHADER := preload("res://shaders/fx_sprite.gdshader")
 const ADD_SHADER := preload("res://shaders/fx_sprite_add.gdshader")
-static var _EMPTY_BUF := PackedFloat32Array()
 
 ## `--fx-opt=off`: keeps the legacy FIFO pool overwrite and per-frame MomentHold buffer updates.
 static var fx_opt := Switches.on("--fx-opt")
@@ -45,27 +45,145 @@ const SHEETS := {
 
 
 class Card:
-	var pos := Vector3.ZERO
-	var vel := Vector3.ZERO
-	var age := 0.0
-	var life := 1.0
-	var size0 := 1.0
-	var size1 := 1.0
-	var spin := 0.0
-	var spin_rate := 0.0
-	var color := Color.WHITE
-	var frame := 0.0  # first frame; cyclic sheets play on from it at `fps`
-	var fps := 15.0
-	var rise := 0.0  # upward acceleration (smoke) or gravity when negative
-	var drag := 0.0
-	var angle := 0.0  # on the ground (decals)
+	const _VEC_POS := 0
+	const _VEC_VEL := 1
+	const _F_AGE := 0
+	const _F_LIFE := 1
+	const _F_SIZE0 := 2
+	const _F_SIZE1 := 3
+	const _F_SPIN := 4
+	const _F_SPIN_RATE := 5
+	const _F_FRAME := 6
+	const _F_FPS := 7
+	const _F_RISE := 8
+	const _F_DRAG := 9
+	const _F_ANGLE := 10
+
+	var _nat: RefCounted = null
+	var _pool_id := -1
+	var _handle := -1
+	var _pos := Vector3.ZERO
+	var _vel := Vector3.ZERO
+	var _age := 0.0
+	var _life := 1.0
+	var _size0 := 1.0
+	var _size1 := 1.0
+	var _spin := 0.0
+	var _spin_rate := 0.0
+	var _color := Color.WHITE
+	var _frame := 0.0
+	var _fps := 15.0
+	var _rise := 0.0
+	var _drag := 0.0
+	var _angle := 0.0
+
+	var pos: Vector3:
+		get:
+			return _nat.get_v3(_pool_id, _handle, _VEC_POS, _pos) if _nat != null else _pos
+		set(v):
+			_pos = v
+			if _nat != null:
+				_nat.set_v3(_pool_id, _handle, _VEC_POS, v)
+	var vel: Vector3:
+		get:
+			return _nat.get_v3(_pool_id, _handle, _VEC_VEL, _vel) if _nat != null else _vel
+		set(v):
+			_vel = v
+			if _nat != null:
+				_nat.set_v3(_pool_id, _handle, _VEC_VEL, v)
+	var age: float:
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_AGE, _life) if _nat != null else _age
+		set(v):
+			_age = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_AGE, v)
+	var life: float:
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_LIFE, _life) if _nat != null else _life
+		set(v):
+			_life = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_LIFE, v)
+	var size0: float:
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_SIZE0, _size0) if _nat != null else _size0
+		set(v):
+			_size0 = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_SIZE0, v)
+	var size1: float:
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_SIZE1, _size1) if _nat != null else _size1
+		set(v):
+			_size1 = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_SIZE1, v)
+	var spin: float:
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_SPIN, _spin) if _nat != null else _spin
+		set(v):
+			_spin = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_SPIN, v)
+	var spin_rate: float:
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_SPIN_RATE, _spin_rate) if _nat != null else _spin_rate
+		set(v):
+			_spin_rate = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_SPIN_RATE, v)
+	var color: Color:
+		get:
+			return _nat.get_col(_pool_id, _handle, _color) if _nat != null else _color
+		set(v):
+			_color = v
+			if _nat != null:
+				_nat.set_col(_pool_id, _handle, v)
+	var frame: float:  # first frame; cyclic sheets play on from it at `fps`
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_FRAME, _frame) if _nat != null else _frame
+		set(v):
+			_frame = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_FRAME, v)
+	var fps: float:
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_FPS, _fps) if _nat != null else _fps
+		set(v):
+			_fps = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_FPS, v)
+	var rise: float:  # upward acceleration (smoke) or gravity when negative
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_RISE, _rise) if _nat != null else _rise
+		set(v):
+			_rise = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_RISE, v)
+	var drag: float:
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_DRAG, _drag) if _nat != null else _drag
+		set(v):
+			_drag = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_DRAG, v)
+	var angle: float:  # on the ground (decals)
+		get:
+			return _nat.get_f(_pool_id, _handle, _F_ANGLE, _angle) if _nat != null else _angle
+		set(v):
+			_angle = v
+			if _nat != null:
+				_nat.set_f(_pool_id, _handle, _F_ANGLE, v)
 
 
 class Pool:
+	var id := -1
+	var nat: RefCounted = null
 	var mmi := MultiMeshInstance3D.new()
 	var mm := MultiMesh.new()
+	var mm_rid := RID()
 	var material := ShaderMaterial.new()
-	var cards: Array[Card] = []
 	var frames := 1
 	var aspect := 1.0
 	var cyclic := false
@@ -75,22 +193,36 @@ class Pool:
 	var fade_in := 0.0
 	var fade_out := 0.3
 	var glow := false  # draws itself lit: not dimmed at night (Factorio's draw_as_glow)
-	var buffer := PackedFloat32Array()
 	var shown := 0  # cards drawn after the last _step
 	var brightness := -1.0  # the material's brightness as last set
-	var cursor := 0  # O(1) ring overwrite cursor when at capacity
-	var dirty := false
+	var cards: Array:
+		get:
+			var arr: Array = []
+			if nat != null and id >= 0:
+				arr.resize(nat.pool_count(id))
+			return arr
+	var buffer: PackedFloat32Array:
+		get:
+			return nat.pool_buffer(id) if nat != null and id >= 0 else PackedFloat32Array()
 
 
 var _pools := {}  # name -> Pool
 var _pool_list: Array[Pool] = []
-var _dirty := false
+var _nat: RefCounted = null
 var _quad: QuadMesh
 ## 0 by day, 1 at night: smoke dims with the light, flashes don't.
 var night := 0.0
 
 
+func _ensure_native() -> void:
+	if _nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists("SpriteFxNative"):
+			_nat = ClassDB.instantiate("SpriteFxNative")
+
+
 func _ready() -> void:
+	_ensure_native()
 	_quad = QuadMesh.new()
 	_quad.size = Vector2.ONE
 	for name in SHEETS:
@@ -117,6 +249,7 @@ func _ready() -> void:
 
 
 func _configure_pool(pool: Pool, texture: Texture2D, grid: Vector2, node_name: String) -> void:
+	_ensure_native()
 	if _quad == null:
 		_quad = QuadMesh.new()
 		_quad.size = Vector2.ONE
@@ -132,15 +265,13 @@ func _configure_pool(pool: Pool, texture: Texture2D, grid: Vector2, node_name: S
 	pool.mm.mesh = _quad
 	pool.mm.instance_count = pool.capacity
 	pool.mm.visible_instance_count = 0
+	pool.mm_rid = pool.mm.get_rid()
 	pool.mmi.multimesh = pool.mm
 	pool.mmi.material_override = pool.material
 	pool.mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	pool.mmi.name = node_name
-	pool.buffer.resize(pool.capacity * 20)
-	pool.buffer.fill(0.0)
-	var one_idx := 6 if pool.flat else 10
-	for k in pool.capacity:
-		pool.buffer[k * 20 + one_idx] = 1.0
+	pool.nat = _nat
+	pool.id = _nat.add_pool(pool.capacity, pool.aspect, pool.frames, pool.cyclic, pool.flat, pool.fade_in, pool.fade_out)
 	add_child(pool.mmi)
 
 
@@ -151,29 +282,21 @@ func emit(sheet: String, pos: Vector3, width: float, life: float, color := Color
 	var pool: Pool = _pools.get(sheet)
 	if pool == null:
 		return null
+	var init_frame := float(randi() % pool.frames) if pool.cyclic else 0.0
+	var clamped_life := maxf(life, 0.01)
+	var handle: int = _nat.emit(pool.id, pos, width, clamped_life, color, init_frame, fx_opt)
+	if handle < 0:
+		return null
 	var c := Card.new()
-	c.pos = pos
-	c.size0 = width
-	c.size1 = width
-	c.life = maxf(life, 0.01)
-	c.color = color
-	if pool.cyclic:
-		c.frame = randi() % pool.frames
-	var cards: Array[Card] = pool.cards
-	if cards.size() >= pool.capacity:
-		if fx_opt:
-			if pool.cursor >= cards.size():
-				pool.cursor = 0
-			cards[pool.cursor] = c
-			pool.cursor += 1
-			if pool.cursor >= pool.capacity:
-				pool.cursor = 0
-		else:
-			cards.pop_front()
-			cards.append(c)
-	else:
-		cards.append(c)
-	pool.dirty = true
+	c._nat = _nat
+	c._pool_id = pool.id
+	c._handle = handle
+	c._pos = pos
+	c._size0 = width
+	c._size1 = width
+	c._life = clamped_life
+	c._color = color
+	c._frame = init_frame
 	return c
 
 
@@ -205,8 +328,11 @@ func has_pool(sheet: String) -> bool:
 
 ## Takes a card out at once (a projectile that hit, a fire that went out).
 func kill(card: Card) -> void:
-	card.age = card.life
-	_dirty = true
+	if card == null:
+		return
+	if card._nat != null:
+		card._nat.kill(card._pool_id, card._handle)
+	card._age = card._life
 
 
 func frame_count(sheet: String) -> int:
@@ -215,20 +341,16 @@ func frame_count(sheet: String) -> int:
 
 
 func count() -> int:
-	var n := 0
-	for pool in _pool_list:
-		n += pool.cards.size()
-	return n
+	return _nat.count() if _nat != null else 0
 
 
 func clear() -> void:
+	if _nat != null:
+		_nat.clear()
 	for pool in _pool_list:
-		pool.cards.clear()
-		pool.cursor = 0
-		pool.dirty = false
-		pool.mm.visible_instance_count = 0
-		pool.shown = 0
-	_dirty = false
+		if pool.shown != 0:
+			pool.mm.visible_instance_count = 0
+			pool.shown = 0
 
 
 ## The last frame's _process time, microseconds (--stutter-probe).
@@ -237,129 +359,22 @@ var process_usec := 0
 
 func _process(delta: float) -> void:
 	var t0 := Time.get_ticks_usec()
+	_ensure_native()
 	var brightness := lerpf(1.0, 0.3, night)
 	var held := MomentHold.on
 	var step_delta := 0.0 if held else delta
+	var opt := fx_opt
+	var nat := _nat
 	for pool in _pool_list:
 		# Set only when it changes: each set queues the material's uniforms to be sent again.
 		if not pool.additive and not pool.glow and pool.brightness != brightness:
 			pool.brightness = brightness
 			pool.material.set_shader_parameter("brightness", brightness)
-		if held and fx_opt and not _dirty and not pool.dirty:
-			continue
-		if pool.cards.is_empty() and pool.shown == 0:
-			pool.dirty = false
-			continue
-		_step(pool, step_delta)  # a screenshot's moment: effects hold where they are
-		pool.dirty = false
-	_dirty = false
+		var n: int = nat.step_pool(pool.id, step_delta, pool.mm_rid, held, opt)
+		if n != pool.shown:
+			pool.mm.visible_instance_count = n
+			pool.shown = n
 	process_usec = Time.get_ticks_usec() - t0
-
-
-func _step(pool: Pool, delta: float) -> void:
-	var cards: Array[Card] = pool.cards
-	var n := cards.size()
-	if n == 0:
-		if pool.shown != 0:
-			pool.mm.visible_instance_count = 0
-			pool.shown = 0
-		return
-	var aspect := pool.aspect
-	var cyclic := pool.cyclic
-	var flat := pool.flat
-	var fade_in := pool.fade_in
-	var fade_in_cut := fade_in if fade_in > 0.0 else -1.0
-	var inv_fade_in := 1.0 / fade_in if fade_in > 0.0 else 0.0
-	var fade_out := pool.fade_out
-	var fade_out_start := 1.0 - fade_out if fade_out > 0.0 else 2.0
-	var inv_fade_out := 1.0 / fade_out if fade_out > 0.0 else 0.0
-	var frames_f := float(pool.frames)
-	var max_frame := frames_f - 1.0
-	var move := delta > 0.0
-	var buf := pool.buffer
-	pool.buffer = _EMPTY_BUF
-	var i := 0
-	var o := 0
-	while i < n:
-		var c: Card = cards[i]
-		var age := c.age + delta
-		var life := c.life
-		if age >= life:
-			c.age = age
-			n -= 1
-			if i < n:
-				cards[i] = cards[n]
-			cards.pop_back()
-			continue
-		c.age = age
-		var pos := c.pos
-		var spin := c.spin
-		if move:
-			var vel := c.vel
-			var rise := c.rise
-			var drag := c.drag
-			if rise != 0.0 or drag > 0.0:
-				if rise != 0.0:
-					vel.y += rise * delta
-				if drag > 0.0:
-					vel *= maxf(0.0, 1.0 - drag * delta)
-				c.vel = vel
-			if vel != Vector3.ZERO:
-				pos += vel * delta
-				c.pos = pos
-			var sr := c.spin_rate
-			if sr != 0.0:
-				spin += sr * delta
-				c.spin = spin
-		var t := age / life
-		var w := lerpf(c.size0, c.size1, t)
-		var h := w * aspect
-		var col := c.color
-		var a := col.a
-		if t < fade_in_cut:
-			a *= t * inv_fade_in
-		if t > fade_out_start:
-			a *= (1.0 - t) * inv_fade_out
-		var frame: float
-		if cyclic:
-			frame = fmod(c.frame + age * c.fps, frames_f)
-		elif flat:
-			frame = c.frame
-		else:
-			frame = minf(max_frame, t * frames_f)
-		if flat:
-			var ang := c.angle
-			var cs := cos(ang)
-			var sn := sin(ang)
-			buf[o] = cs * w
-			buf[o + 1] = -sn * h
-			buf[o + 3] = pos.x
-			buf[o + 7] = pos.y
-			buf[o + 8] = -sn * w
-			buf[o + 9] = -cs * h
-			buf[o + 11] = pos.z
-		else:
-			buf[o] = w
-			buf[o + 3] = pos.x
-			buf[o + 5] = h
-			buf[o + 7] = pos.y
-			buf[o + 11] = pos.z
-		buf[o + 12] = col.r
-		buf[o + 13] = col.g
-		buf[o + 14] = col.b
-		buf[o + 15] = a
-		buf[o + 16] = frame
-		buf[o + 18] = spin
-		i += 1
-		o += 20
-	pool.buffer = buf
-	if n > 0:
-		pool.mm.buffer = buf
-		pool.mm.visible_instance_count = n
-		pool.shown = n
-	elif pool.shown != 0:
-		pool.mm.visible_instance_count = 0
-		pool.shown = 0
 
 
 static func _load_sheet(file: String) -> Texture2D:

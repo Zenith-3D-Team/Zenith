@@ -10,6 +10,8 @@ render_mode unshaded, depth_draw_never, depth_test_disabled, cull_disabled, fog_
 
 uniform sampler2D depth_texture : hint_depth_texture, filter_nearest;
 uniform sampler2D seen_texture : filter_nearest, repeat_disable;
+uniform sampler2D noise_tex : hint_default_white, filter_linear_mipmap, repeat_enable;
+uniform bool use_noise_tex = true;
 // The chunk at the texture's first texel, and the texture's size in chunks.
 uniform vec2 origin_chunk = vec2(0.0);
 uniform float size = 256.0;
@@ -17,6 +19,9 @@ uniform float size = 256.0;
 uniform float edge = 10.0;
 uniform vec3 fog_dark : source_color = vec3(0.010, 0.011, 0.014);
 uniform vec3 fog_light : source_color = vec3(0.060, 0.062, 0.070);
+// True (default): discard sky pixels above the horizon and feather cleanly at the horizon so
+// undiscovered/unseen fog covers ground only and never paints the sky black (Q13; --uncharted-fog=old: false).
+uniform bool clip_sky = true;
 
 void vertex() {
 	POSITION = vec4(VERTEX.xy, 1.0, 1.0);
@@ -66,16 +71,21 @@ void fragment() {
 	// depth: 1 is the near plane; 0.5 stays finite for a perspective camera too.
 	vec3 near_v = view_point(SCREEN_UV, 1.0, INV_PROJECTION_MATRIX);
 	vec3 dir = mat3(INV_VIEW_MATRIX) * (view_point(SCREEN_UV, 0.5, INV_PROJECTION_MATRIX) - near_v);
+	vec3 rdir = normalize(dir);
 	vec3 origin = (INV_VIEW_MATRIX * vec4(near_v, 1.0)).xyz;
 	// Where the ray meets the ground (y = 0). The fog's pattern lies there, so it doesn't trace the
 	// outlines of what stands under it. Above the horizon: far beyond anything a radar sees.
-	bool ground = dir.y < -1e-6;
-	vec2 floor_tile = ground ? (origin + dir * (-origin.y / dir.y)).xz : origin.xz + normalize(dir.xz + vec2(1e-6)) * 1e5;
+	bool ground = rdir.y < -1e-6;
 	// Whatever is drawn here decides whether it is seen (a tall machine in a seen chunk stays in view
 	// in front of the fog); where nothing is (the sky, or a chunk hidden under the fog), the ground.
 	float depth = texture(depth_texture, SCREEN_UV).r;
+	bool has_geometry = depth > 0.0;
+	if (clip_sky && !has_geometry && !ground) {
+		discard;
+	}
+	vec2 floor_tile = ground ? (origin + dir * (-origin.y / dir.y)).xz : origin.xz + normalize(dir.xz + vec2(1e-6)) * 1e5;
 	vec2 tile = floor_tile;
-	if (depth > 0.0) {
+	if (has_geometry) {
 		tile = (INV_VIEW_MATRIX * vec4(view_point(SCREEN_UV, depth, INV_PROJECTION_MATRIX), 1.0)).xz;
 		ground = true;
 	}
@@ -96,10 +106,24 @@ void fragment() {
 		}
 	}
 	vec2 drift = vec2(TIME * 0.35, TIME * 0.12);
-	float n = fbm(floor_tile / 22.0 + drift / 22.0);
+	float n;
+	float m;
+	if (use_noise_tex) {
+		// Tileable FBM noise texture replacing 8-octave ALU fbm when --volumetrics-halfres is on.
+		vec2 p_n = (floor_tile + drift) * (1.0 / 176.0);
+		vec2 d_m = floor_tile - drift * (22.0 / 15.0) + vec2(360.0, 117.0);
+		vec2 p_m = vec2(d_m.x * 0.8 + d_m.y * 0.6, -d_m.x * 0.6 + d_m.y * 0.8) * (1.0 / 72.0);
+		n = texture(noise_tex, p_n).r;
+		m = texture(noise_tex, p_m).r;
+	} else {
+		n = fbm(floor_tile / 22.0 + drift / 22.0);
+		m = fbm(floor_tile / 9.0 - drift / 15.0 + vec2(40.0, 13.0));
+	}
 	// Ragged border: the noise pushes the fog's edge in and out by a few tiles, never into coverage.
 	float a = smoothstep(0.0, edge, dist - (n - 0.5) * edge * 0.8);
-	float m = fbm(floor_tile / 9.0 - drift / 15.0 + vec2(40.0, 13.0));
+	if (clip_sky && !has_geometry) {
+		a *= smoothstep(0.0, 0.004, -rdir.y);
+	}
 	ALBEDO = mix(fog_dark, fog_light, smoothstep(0.25, 0.85, n * 0.6 + m * 0.4));
 	ALPHA = a;
 }

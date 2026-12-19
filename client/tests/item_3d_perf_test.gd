@@ -48,6 +48,10 @@ func _run() -> void:
 	# Kinds are dressed and checked in the same frame here: models read at once (--item-models-later is spikes_b_test's).
 	var was_later := ItemModels.later
 	ItemModels.later = false
+	# The LOD swaps are checked the frame they are asked for: LOD1 searched on the asking thread, as before
+	# --item-lod-worker (on by default: lod_mesh_soon answers the LOD0 mesh until the job thread's search lands).
+	var was_lod_worker := ItemModels.lod_worker
+	ItemModels.lod_worker = false
 	var was_lat_mode := ItemCards.lattice_variants_mode
 	var was_lod_mode := ItemCards.lod_mode
 	var was_lod_blend := ItemCards.lod_blend
@@ -82,6 +86,7 @@ func _run() -> void:
 	ItemModels.glass_blend = was_glass
 	ItemModels.variants_on = was_variants_on
 	ItemModels.later = was_later
+	ItemModels.lod_worker = was_lod_worker
 	ItemCards.lattice_variants_mode = was_lat_mode
 	ItemCards.lod_mode = was_lod_mode
 	ItemCards.lod_blend = was_lod_blend
@@ -601,6 +606,8 @@ func _test_step2_lattice_variants(var_dir: String) -> void:
 	cards.put_records(2, 16, 12, 16, bounds)
 
 	var step := ItemCards.VARIANT_STEP
+	# The contact box is the mesh mode's; Godot 4.8's screen-space contact shadows (its default) take its place.
+	var boxes := 1 if ItemCards.mesh_contact_active() else 0
 	for item_id in [1, 2]:
 		var mmi0: MultiMeshInstance3D = cards._kinds.get(item_id)
 		var mmi1: MultiMeshInstance3D = cards._kinds.get(item_id + step)
@@ -612,8 +619,8 @@ func _test_step2_lattice_variants(var_dir: String) -> void:
 			var sc1 := mmi1.multimesh.mesh.get_surface_count()
 			var sc2 := mmi2.multimesh.mesh.get_surface_count()
 			var cmat0 := mmi0.multimesh.mesh.surface_get_material(sc0 - 1) as ShaderMaterial
-			check(cmat0 != null and cmat0.shader == ItemCards.ContactShader,
-				"Step 2: item %d v=0 has contact box surface (%d surfaces)" % [item_id, sc0])
+			check((cmat0 != null and cmat0.shader == ItemCards.ContactShader) == (boxes == 1),
+				"Step 2: item %d v=0 has %d contact box surface (%d surfaces)" % [item_id, boxes, sc0])
 			var v1_has_contact := false
 			for s in sc1:
 				var sm := mmi1.multimesh.mesh.surface_get_material(s) as ShaderMaterial
@@ -624,7 +631,7 @@ func _test_step2_lattice_variants(var_dir: String) -> void:
 				var sm := mmi2.multimesh.mesh.surface_get_material(s) as ShaderMaterial
 				if sm != null and sm.shader == ItemCards.ContactShader:
 					v2_has_contact = true
-			check(not v1_has_contact and not v2_has_contact and sc0 == sc1 + 1 and sc0 == sc2 + 1,
+			check(not v1_has_contact and not v2_has_contact and sc0 == sc1 + boxes and sc0 == sc2 + boxes,
 				"Step 2: item %d v=1,2 have NO contact box surface (%d vs %d, %d)" % [item_id, sc0, sc1, sc2])
 			check(int(mmi0.get_instance_shader_parameter("belt_variants")) == 3
 				and int(mmi0.get_instance_shader_parameter("belt_variant")) == 0

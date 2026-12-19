@@ -23,8 +23,21 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Controls := preload("res://scripts/player/controls.gd")
 const Upscalers := preload("res://scripts/menu/upscalers.gd")
 const DlssHost := preload("res://scripts/menu/dlss_host.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const NATIVE_CLASS := &"MenuCoreNative"
+
+static var _nat: RefCounted = null
+
+
+static func _native() -> RefCounted:
+	if _nat == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(NATIVE_CLASS):
+			_nat = ClassDB.instantiate(NATIVE_CLASS)
+	return _nat
 const FsrHost := preload("res://scripts/menu/fsr_host.gd")
 const Switches := preload("res://scripts/switches.gd")
+const GameCursor := preload("res://scripts/ui/factorio/game_cursor.gd")
 
 const PATH := "user://settings.cfg"
 ## [meta]: set once add-ons found under an earlier Zenith were kept on (addon_loader.gd _migrate_once).
@@ -57,7 +70,7 @@ const DEFAULTS := {
 		"fps_cap": 0,  # 0: unlimited
 		"render_scale": 0.8,
 		# 3D upscaler (scaling_mode_for; --upscaler=bilinear|fsr1|fsr2|fsr3|fsr4|dlss|auto): "bilinear", "fsr1" (FSR 1.0,
-		# spatial, works with MSAA/SMAA) or "fsr2" (AMD FSR 2.2, temporal: Godot 4.7's Viewport.SCALING_3D_MODE_FSR2,
+		# spatial, works with MSAA/SMAA) or "fsr2" (AMD FSR 2.2, temporal: Godot's Viewport.SCALING_3D_MODE_FSR2,
 		# replaces TAA/MSAA/SMAA while it is on); "fsr4" (AMD FSR 4.1, Radeon RX 6000+), "fsr3" (AMD FSR 3.1, any GPU), "dlss" (NVIDIA
 		# DLSS) and "auto" need a vendor runtime this build doesn't have yet (upscalers.gd): FSR 2.2 runs instead.
 		"upscaler": "fsr2",
@@ -77,6 +90,9 @@ const DEFAULTS := {
 		# "classic" (Zenith's look before 0.1.4), or an add-on's look
 		"look": "factorio",
 		"look_before": "factorio",  # what an add-on's look replaced, back when the add-on goes
+		# True once the player picked a look in Settings, or the 0.3.2 takeover was put back once
+		# (add-ons' use_look never changes the look without --look-takeover=old)
+		"look_chosen": false,
 		# Packs' own shading (looks.gd pack_shading, model_packs.gd shading()): "pack" (each pack as its pack.json
 		# says: a "pbr" pack's textured models drawn as their files say) or "factorio" (Factorio's everywhere, as
 		# before 0.2.2; --pack-shading=factorio)
@@ -120,9 +136,16 @@ const DEFAULTS := {
 		# (SSAO_FADE) has hidden it by 140 tiles from the camera, so between there and the switch, at
 		# 1440p and 4K, it is still paid for where none of it shows.
 		"ssao": true,
+		# A game had SSAO, SSIL or SSR on that the settings and looks don't explain while Godot's depth pre-pass
+		# was off: the look and add-ons then (prepass_signature()), which keep it on until they change
+		# (depth_prepass_wanted). "" none.
+		"depth_prepass_needed": "",
 		# The dark rim on the ground round each building's foot that Factorio's sprites have
 		# (contact_shade.gd): one MultiMesh per chunk, on in every preset.
 		"contact_shading": true,
+		# Geometry detail (geometry_detail()): "full" as before, "balanced" or "light" for laptops and older
+		# GPUs (lighter far inserter arms, contact rims and belt items; each piece has its own switch).
+		"geometry_detail": "full",
 		# Godot's renderer on a thread of its own: walking the Zenith Test bus 58 -> 63-73 FPS (stutter-live),
 		# once nothing reads the renderer every frame (render_stats.gd, item_models.gd's CPU arrays, Alt-mode's
 		# icons kept on the CPU); quitting waits for the workers and a drawn frame, exit_guard.gd ends a stuck
@@ -147,15 +170,17 @@ const DEFAULTS := {
 		# far as belt_updates allows (the most items and lanes the server reads an update), and past
 		# that each lane as icons of what it carries (owner: one distance and a cap, not two distances).
 		"belt_distance": 128,
+		"belt_camera": true,
 		"belt_updates": -1,  # -1: Automatic (belt_lanes.gd follows the room there is); 0: Unlimited, every item within belt_distance moves
 		"belt_smooth": true,  # belt items read in one tick, every update (smooth on curves) rather than spread over ticks
 		"decorative_distance": 192,  # tiles out to which ground clutter is drawn, thinner far away (B9)
 		# While the game runs under 60 UPS, ask the bridge for less (distances, minimap refreshes,
 		# frame rate) below these settings, and give it back when it recovers (ups_governor.gd)
 		"hold_ups": true,
-		# With the server on this PC, the client's process runs at below-normal priority, so Factorio's
-		# tick gets a core first when all are busy (main.gd _apply_priority; --server-first=off)
-		"server_first": true,
+		# With the server on this PC, lower the client's process priority so Factorio's tick gets a core
+		# first when all are busy (main.gd _apply_priority). Off by default (owner): lowered, the client
+		# starved while Factorio loaded (fix/load-stall); turned off once in older files (_server_first_off_once)
+		"server_first": false,
 		"item_icons": true,  # Factorio's icons on items on belts and on the ground
 		"item_models_max": 20500,  # Items in 3D: the most belt items drawn as models, nearest first; 0 icons only; ITEM_MODELS_ALL every one
 		"robot_items_3d": true,  # Carried items held by flying logistic and construction robots (robot_items.gd)
@@ -223,6 +248,7 @@ const DEFAULTS := {
 		"alerts": true,  # alert icons over the shortcut bar
 		"night_vision_indicator": true,  # the equipment's icon over the shortcut bar while night vision is on (night_vision_icon.gd; --night-vision-fx=off)
 		"night_vision_edge": true,  # a green vignette at the screen's edges while it is on (night_vision_overlay.gd)
+		"show_fps_ups": false,  # Factorio's show-fps text "FPS/UPS = 60.0/60.0" left of the top right corner (fps_ups.gd)
 		"perf_warning": true,  # the warning icon top left while settings are held back for UPS (perf_warning.gd; --perf-warning=off)
 		"smart_belt_building": true,  # Factorio's: dragged belts jump obstacles with undergrounds
 		# Factorio's "Lock belt building to straight line": on, belts drag along the held belt's line as
@@ -303,6 +329,10 @@ const DEFAULTS := {
 		"autosave_interval": 10,  # minutes, 0: never (server-settings.json)
 		"autosave_slots": 5,
 		"verbose_logging": false,
+		# a server the menu starts on a hybrid CPU: Factorio on the big cores, Zenith anywhere (core_split.gd;
+		# "off": wherever the OS puts it, as before; --core-split=auto|off for one run)
+		"core_split": "auto",
+		"core_split_notice": true,  # the notice when the split is undone or fails ("Don't show again" clears it)
 		# the keys set in Factorio's own controls (its config.ini) are Zenith's defaults (issue #14)
 		"use_factorio_keys": true,
 		# Zenith 0.2.2's keys (issue #26): its old built-in defaults, and only the keys changed in Factorio
@@ -363,19 +393,30 @@ static func sync_engine_overrides() -> void:
 	load_settings()
 	if path != PATH or DisplayServer.get_name() == "headless":
 		return
+	var seen := str(get_value("graphics", DEPTH_PREPASS_NEEDED))
+	if seen != "" and seen != prepass_signature():
+		set_value("graphics", DEPTH_PREPASS_NEEDED, "")  # the look or add-ons changed since
+	var why := depth_prepass_reason()
+	print("[depth-prepass] this start %s; next start %s" % ["on" if bool(ProjectSettings.get_setting(DEPTH_PREPASS, true)) else "off",
+		("on: " + why) if why != "" else "off: nothing needs it (no SSAO, SSIL or SSR)"])
+	var once := ssao_arg(OS.get_cmdline_user_args())
+	if once != "":
+		print("[depth-prepass] --ssao=%s is for this run only: the next start follows the saved setting%s" % [once,
+			" (SSAO draws nothing this run: the pre-pass is off)" if once == "on" and not bool(ProjectSettings.get_setting(DEPTH_PREPASS, true)) else ""])
 	var want := THREAD_SEPARATE if bool(get_value("graphics", "render_thread")) else THREAD_SAFE
 	var has_threads_arg := arg_value("--worker-threads=") != ""
 	var want_threads := worker_threads_cap()
 	if int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", THREAD_SAFE)) != want \
 			or str(ProjectSettings.get_setting("rendering/rendering_device/driver.windows", "")) != renderer() \
 			or (not has_threads_arg and int(ProjectSettings.get_setting("threading/worker_pool/max_threads", -1)) != want_threads) \
-			or shader_variants_stock() != shader_variants_stock_now():
+			or shader_variants_stock() != shader_variants_stock_now() \
+			or bool(ProjectSettings.get_setting(DEPTH_PREPASS, true)) != depth_prepass_wanted():
 		write_engine_overrides()
 
 
 ## Project settings that choose which of Godot's shader versions are compiled. Zenith's (project.godot): no VR
 ## (two-eye) versions (`--xr-mode on` turns them on for a VR run by itself) and, on Zenith's Godot
-## (tools/godot-patches/4.7.2/0004), no lightmap/VoxelGI/GI-bake/SDFGI versions. `--shader-variants=all` writes
+## (tools/godot-patches/4.8/0004), no lightmap/VoxelGI/GI-bake/SDFGI versions. `--shader-variants=all` writes
 ## Godot's stock values into ENGINE_OVERRIDES for the next start (the old way: every version compiled).
 const XR_SHADERS := "xr/shaders/enabled"
 const DISABLED_SCENE_VARIANTS := "rendering/shader_compiler/disabled_scene_variants"
@@ -403,6 +444,9 @@ static func worker_threads_cap(cores: int = -1) -> int:
 	if cores <= 0:
 		cores = OS.get_processor_count()
 	var raw := arg_value("--worker-threads=").strip_edges().to_lower()
+	var nat := _native()
+	if nat != null:
+		return int(nat.call("settings_worker_threads_cap", cores, raw))
 	if raw == "all" or raw == "-1":
 		return -1
 	if raw.is_valid_int():
@@ -418,6 +462,82 @@ static func renderer() -> String:
 	return r if RENDERERS.has(r) else str(RENDERERS[0])
 
 
+## Godot's depth pre-pass (laptop perf N1). Without it the GPU saves about 3.5 ms a frame on the laptop's
+## walk (the pre-pass 4.2 ms, the opaque pass 1 ms more), but Godot then runs no SSAO, SSIL or SSR at all,
+## since they read the normals the pre-pass writes. So it is off (from the next start: Godot reads it once)
+## only while nothing wants those: Ambient occlusion off (Settings, or `--ssao=off`, the Low and Medium
+## presets; a run's `--ssao=` counts for that run only and is never written) and a look that turns none of them on. An add-on's look counts as wanting them, and once a game
+## has had any of them on with the pre-pass off (an add-on setting its own environment) DEPTH_PREPASS_NEEDED
+## keeps it on while the look and add-ons stay as they were then; changing either clears it. An add-on's update or
+## its own settings (its own SSAO switch, say) don't clear it: it stays on, the safe side, until the look or the
+## add-ons switched change. Each start
+## logs why (`[depth-prepass]`). `--depth-prepass=on`: always on, as before.
+const DEPTH_PREPASS := "rendering/driver/depth_prepass/enable"
+const DEPTH_PREPASS_NEEDED := "depth_prepass_needed"
+const PREPASS_EFFECTS := ["ssao_enabled", "ssil_enabled", "ssr_enabled"]
+
+
+## Whether the next start should have Godot's depth pre-pass (see DEPTH_PREPASS).
+static func depth_prepass_wanted() -> bool:
+	return depth_prepass_reason() != ""
+
+
+## Why the next start has Godot's depth pre-pass ("" when nothing needs it), for the log and the test.
+static func depth_prepass_reason() -> String:
+	if arg_value("--depth-prepass=").strip_edges().to_lower() == "on":
+		return "--depth-prepass=on"
+	var seen := str(get_value("graphics", DEPTH_PREPASS_NEEDED))
+	if seen != "" and seen == prepass_signature():
+		return "a game with this look and these add-ons had SSAO, SSIL or SSR on ([graphics] %s; cleared when the look or add-ons change)" % DEPTH_PREPASS_NEEDED
+	var looks_script = load("res://scripts/world/looks.gd")
+	looks_script._builtins()
+	var id := str(get_value("graphics", "look"))
+	var spec: Dictionary = (looks_script.looks as Dictionary).get(id, {})
+	if spec.is_empty() or str(spec.get("owner", "")) != "":
+		return "the look '%s' is an add-on's (it may use SSAO, SSIL or SSR)" % id
+	var look_env: Dictionary = spec.get("environment", {})
+	for key in PREPASS_EFFECTS:
+		if look_env.has(key) and bool(look_env[key]):
+			return "the look '%s' turns on %s" % [id, str(key).trim_suffix("_enabled").to_upper()]
+	if looks_script.passes_read_normals(id):
+		return "the look '%s' or a pass over it reads the scene's normals" % id
+	if look_env.has("ssao_enabled"):
+		return ""  # the look's own Ambient occlusion, off
+	# The saved setting only: a run's `--ssao=` is for that run and never written (sync_engine_overrides logs it).
+	if bool(get_value("graphics", "ssao")):
+		return "Ambient occlusion is on"
+	return ""
+
+
+## The look and the add-ons as switched (the Add-ons menu's saved choices): DEPTH_PREPASS_NEEDED holds
+## while these are as they were.
+static func prepass_signature() -> String:
+	load_settings()
+	var parts: Array[String] = ["look=" + str(get_value("graphics", "look"))]
+	if _cfg.has_section("addons"):
+		var keys := Array(_cfg.get_section_keys("addons"))
+		keys.sort()
+		for k in keys:
+			parts.append("%s=%s" % [k, str(_cfg.get_value("addons", k))])
+	return ";".join(parts)
+
+
+## A game's environment has SSAO, SSIL or SSR on (ao_zoom.gd): with the pre-pass off this start they draw
+## nothing, so it is on from the next start (kept in DEPTH_PREPASS_NEEDED while the look and add-ons stay, when
+## the settings and looks don't explain it). True when the pre-pass is off this start.
+static func note_prepass_effect() -> bool:
+	if bool(ProjectSettings.get_setting(DEPTH_PREPASS, true)) or str(get_value("graphics", DEPTH_PREPASS_NEEDED)) == prepass_signature():
+		return false
+	# Ambient occlusion turned on in this game already writes the pre-pass on for the next start; only what
+	# the settings and looks don't explain (an add-on's own environment) is kept, while look and add-ons stay.
+	# A run's `--ssao=on` explains SSAO for that run only, so nothing is kept for it.
+	if not depth_prepass_wanted() and ssao_arg(OS.get_cmdline_user_args()) != "on":
+		set_value("graphics", DEPTH_PREPASS_NEEDED, prepass_signature())
+	if path == PATH:
+		write_engine_overrides()
+	return true
+
+
 ## Writes ENGINE_OVERRIDES from the settings; Godot reads it at the next start.
 static func write_engine_overrides() -> void:
 	engine_overrides(shader_variants_stock()).save(ENGINE_OVERRIDES)
@@ -430,6 +550,7 @@ static func engine_overrides(stock_variants: bool) -> ConfigFile:
 	cfg.set_value("rendering", "driver/threads/thread_model", THREAD_SEPARATE if bool(get_value("graphics", "render_thread")) else THREAD_SAFE)
 	cfg.set_value("rendering", "rendering_device/driver.windows", renderer())
 	cfg.set_value("threading", "worker_pool/max_threads", worker_threads_cap())
+	cfg.set_value("rendering", "driver/depth_prepass/enable", depth_prepass_wanted())
 	if stock_variants:
 		cfg.set_value("xr", "shaders/enabled", true)
 		cfg.set_value("rendering", "shader_compiler/disabled_scene_variants", 0)
@@ -445,16 +566,16 @@ static func engine_overrides(stock_variants: bool) -> ConfigFile:
 const PRESETS := {
 	"low": {"shadows": "low", "ssao": false, "lod_quality": "low", "view_radius": 5, "entity_radius": 96,
 		"belt_updates": 2000, "belt_distance": 64, "decorative_distance": 96, "decorative_density": 0.5, "grass_3d": "off",
-		"clouds": false, "contact_shading": true, "god_rays": 0.0},
+		"clouds": false, "contact_shading": true, "god_rays": 0.0, "geometry_detail": "light"},
 	"medium": {"shadows": "medium", "ssao": false, "lod_quality": "medium", "view_radius": 7, "entity_radius": 128,
 		"belt_updates": 4000, "belt_distance": 96, "decorative_distance": 128, "decorative_density": 0.75, "grass_3d": "short",
-		"clouds": true, "contact_shading": true, "god_rays": 0.25},
+		"clouds": true, "contact_shading": true, "god_rays": 0.25, "geometry_detail": "balanced"},
 	"high": {"shadows": "high", "ssao": true, "lod_quality": "medium", "view_radius": 4, "entity_radius": 128,
 		"belt_updates": -1, "belt_distance": 128, "decorative_distance": 192, "decorative_density": 1.0, "grass_3d": "normal",
-		"clouds": true, "contact_shading": true, "god_rays": 0.5},
+		"clouds": true, "contact_shading": true, "god_rays": 0.5, "geometry_detail": "full"},
 	"ultra": {"shadows": "ultra", "ssao": true, "lod_quality": "ultra", "view_radius": 14, "entity_radius": 256,
 		"belt_updates": -1, "belt_distance": 320, "decorative_distance": 256, "decorative_density": 1.0, "grass_3d": "far",
-		"clouds": true, "contact_shading": true, "god_rays": 0.5},
+		"clouds": true, "contact_shading": true, "god_rays": 0.5, "geometry_detail": "full"},
 }
 
 
@@ -472,6 +593,9 @@ static func apply_preset(preset: String) -> void:
 ## `ups`: the game's ticks a second; 0 when not measured), one preset lower for every way it falls
 ## short of a steady 60: the aim is 60 UPS and 60 FPS, not the most detail.
 static func recommended_preset(cores: int, adapter: String, fps := 0.0, ups := 0.0, now := "") -> String:
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("settings_recommended_preset", cores, adapter, fps, ups, now))
 	var order := ["low", "medium", "high", "ultra"]
 	var name := adapter.to_lower()
 	var integrated := name.contains("intel") or name.contains("uhd") or name.contains("iris") 		or (name.contains("radeon") and not name.contains("rx")) or name.contains("vega") or name.contains("llvmpipe")
@@ -508,6 +632,9 @@ static func apply_merged_materials() -> void:
 ## (the GPU has room for the table reads), and, when a game was measured, a frame the GPU isn't
 ## holding up (`gpu_ms` the GPU's share of `frame_ms`; 0: not measured).
 static func recommended_merged_materials(adapter: String, frame_ms := 0.0, gpu_ms := 0.0) -> bool:
+	var nat := _native()
+	if nat != null:
+		return bool(nat.call("settings_recommended_merged_materials", adapter, frame_ms, gpu_ms))
 	var name := adapter.to_lower()
 	var big := name.contains("rtx 40") or name.contains("rtx 50") or name.contains("rx 7") or name.contains("rx 9")
 	if not big or name.contains("laptop"):
@@ -515,17 +642,72 @@ static func recommended_merged_materials(adapter: String, frame_ms := 0.0, gpu_m
 	return frame_ms <= 0.0 or gpu_ms < frame_ms * 0.7
 
 
-## The preset the graphics settings match now, or "custom".
+## The preset the graphics settings match now, or "custom". A file from before Geometry detail (no
+## geometry_detail in it) keeps its preset: the key counts only once the file has it.
 static func preset_now() -> String:
+	load_settings()
+	var has_detail := _cfg.has_section_key("graphics", "geometry_detail")
 	for preset in PRESETS:
 		var values: Dictionary = PRESETS[preset]
 		var same := true
 		for key in values:
+			if key == "geometry_detail" and not has_detail:
+				continue
 			var now: Variant = get_value("graphics", key)
 			same = same and (is_equal_approx(float(now), float(values[key])) if values[key] is float else now == values[key])
 		if same:
 			return preset
 	return "custom"
+
+
+## Settings > Graphics > Geometry detail (laptop perf): 0 Full (as before), 1 Balanced, 2 Light.
+## `--geometry-detail=full|balanced|light` wins for one run (never written). What each level changes is
+## its piece's own (inserter arms, contact rims, belt items), each with a switch back to the old way.
+const GEOMETRY_DETAILS := ["full", "balanced", "light"]
+
+
+static func geometry_detail() -> int:
+	var raw := arg_value("--geometry-detail=").strip_edges().to_lower()
+	if not GEOMETRY_DETAILS.has(raw):
+		raw = str(get_value("graphics", "geometry_detail")).to_lower()
+	return maxi(GEOMETRY_DETAILS.find(raw), 0)
+
+
+## The Geometry detail Settings > Graphics > Recommended picks: Balanced on a light GPU (light_gpu()), or when a
+## measured game's GPU took over 15 ms on its slowest tenth of frames (`gpu_p90_ms`, 0 = not measured); never
+## more than the preset's own (`preset`).
+static func recommended_geometry_detail(adapter: String, preset: String, gpu_p90_ms := 0.0) -> String:
+	var own := str((PRESETS.get(preset, {}) as Dictionary).get("geometry_detail", "full"))
+	var pick := "balanced" if light_gpu(adapter) or gpu_p90_ms > 15.0 else "full"
+	return GEOMETRY_DETAILS[maxi(GEOMETRY_DETAILS.find(own), GEOMETRY_DETAILS.find(pick))]
+
+
+## A GPU Geometry detail's Recommended treats as light, by its adapter name: laptop GPUs (Laptop, Max-Q,
+## Mobile), NVIDIA's GTX (9xx-16xx and older) and GT cards, integrated graphics (Intel UHD/Iris/HD, Intel Arc
+## Graphics with no model number, AMD Radeon Graphics / Vega / a Radeon ...M), AMD's older R5/R7/R9/HD cards and
+## software renderers. Discrete RTX, Radeon RX and Intel Arc A/B cards are not.
+static func light_gpu(adapter: String) -> bool:
+	var n := adapter.to_lower().replace("(r)", "").replace("(tm)", "")
+	if n.contains("llvmpipe") or n.contains("swiftshader") or n.contains("basic render"):
+		return true
+	if n.contains("laptop") or n.contains("max-q") or n.contains("mobile"):
+		return true
+	var re := RegEx.new()
+	re.compile("\\bgtx\\b|\\bgt +\\d")  # every GTX (16xx and older) and GT 7xx-10xx
+	if re.search(n) != null:
+		return true
+	if n.contains("intel"):
+		re.compile("\\barc\\b.*\\b[ab]\\d{3}")  # Arc A380 / B580: discrete
+		return re.search(n) == null
+	if n.contains("radeon") or n.contains("amd"):
+		if n.contains("vega"):
+			return true
+		re.compile("\\brx\\b")
+		if re.search(n) != null:
+			return false  # Radeon RX: discrete
+		re.compile("\\b(r5|r7|r9|hd)\\b|\\d{3}m\\b|radeon +graphics")
+		return re.search(n) != null
+	return false
 
 
 ## Directional shadow atlas size per quality (sun_shadows.gd QUALITY sets it in a game; the menu's
@@ -637,10 +819,11 @@ static func load_settings() -> void:
 	var grass := _grass_preset_once()
 	var dual := _dual_distance_once()
 	var wind := _wind_volume_once()
+	var srv := _server_first_off_once()
 	if fresh:
 		# Add-ons are off until switched on; a new file has none to keep on (addon_loader.gd _migrate_once).
 		_cfg.set_value("meta", ADDONS_OFF_BY_DEFAULT, true)
-	if _migrate() or renamed or reset or belt_auto or still_cards or full_res or real_res or grass or dual or wind or not existed:
+	if _migrate() or renamed or reset or belt_auto or still_cards or full_res or real_res or grass or dual or wind or srv or not existed:
 		_cfg.save(path)
 
 
@@ -776,6 +959,16 @@ static func _wind_volume_once() -> bool:
 	return true
 
 
+## Once: "Give the server the CPU first" off (owner: the client keeps its own priority while the
+## server loads; lowered it starved, fix/load-stall). The player can tick it again in Settings > Graphics.
+static func _server_first_off_once() -> bool:
+	if bool(_cfg.get_value("meta", "server_first_off", false)):
+		return false
+	_cfg.set_value("meta", "server_first_off", true)
+	_cfg.set_value("graphics", "server_first", false)
+	return true
+
+
 ## Unified Render distance mode used a single `view_radius` (up to 512) with `distant_horizon_manual = false`.
 ## Once, when migrating back to separate View distance (full) and Distant horizon sliders:
 ## switch `distant_horizon_manual` to true, and if `view_radius` exceeds VIEW_RADIUS_MAX, preserve the outer
@@ -900,18 +1093,87 @@ static func reload_factorio_settings() -> void:
 					_notify(section, key)
 
 
+## Hot interface toggles whose disk writes are debounced when `--alt-toggle-fast` is on.
+const DEBOUNCED_SAVE_KEYS := {
+	"interface": {
+		"alt_mode": true,
+		"show_help": true,
+		"debug_overlay": true,
+		"entity_info": true,
+		"alerts": true,
+		"shortcut_bar": true,
+		"research_progress": true,
+		"show_fps_ups": true,
+		"perf_warning": true,
+		"night_vision_indicator": true,
+		"night_vision_edge": true,
+		"auto_sort_inventory": true,
+		"auto_sort_containers": true,
+		"hidden_shortcuts": true,
+	},
+}
+const SAVE_DEBOUNCE_SEC := 1.0
+static var _save_pending := false
+static var _save_seq := 0
+static var disk_saves := 0
+static var _ssao_quality_applied := false
+static var ssao_quality_calls := 0
+
+
+## True unless `--alt-toggle-fast=off` restores synchronous hot-toggle saving and full-apply paths.
+static func alt_toggle_fast() -> bool:
+	return not Switches.has("--alt-toggle-fast=off")
+
+
+static func _save_now() -> void:
+	_save_pending = false
+	_save_seq += 1
+	if _cfg != null and path != "":
+		_cfg.save(path)
+		disk_saves += 1
+
+
+## Schedules a debounced disk write for hot toggles (flushed on quit or flush_save()).
+static func request_save(delay := SAVE_DEBOUNCE_SEC) -> void:
+	_save_pending = true
+	_save_seq += 1
+	var seq := _save_seq
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree == null:
+		_save_now()
+		return
+	var on_timeout := func() -> void:
+		if _save_pending and _save_seq == seq:
+			load_settings()
+			_save_now()
+	tree.create_timer(delay, true, false, true).timeout.connect(on_timeout)
+
+
+## Writes any pending debounced settings save immediately.
+static func flush_save() -> void:
+	if _save_pending:
+		load_settings()
+		_save_now()
+
+
 ## Changes a setting, writes the file (unless `persist` is false: a slider being dragged) and
 ## tells the listeners.
 static func set_value(section: String, key: String, value: Variant, persist := true) -> void:
 	load_settings()
 	_cfg.set_value(section, key, value)
 	if persist:
-		_cfg.save(path)
+		if alt_toggle_fast() and (DEBOUNCED_SAVE_KEYS.get(section, {}) as Dictionary).has(key):
+			request_save()
+		else:
+			_save_now()
 	if section == "interface" and key == "tooltip_delay":
 		apply_interface()
 	if section == "graphics" and key == "item_models_max":
 		apply_item_look()
 	if section == "graphics" and (key == "render_thread" or key == "renderer") and persist:
+		write_engine_overrides()
+	# Ambient occlusion and the look decide the depth pre-pass (depth_prepass_wanted), from the next start.
+	if ((section == "graphics" and (key == "ssao" or key == "look")) or section == "addons") and persist and path == PATH:
 		write_engine_overrides()
 	if section == "factorio" and key == Controls.OLD_KEYS_SETTING and not _default_keys.is_empty():
 		apply_old_defaults()
@@ -955,7 +1217,7 @@ static func _held_changed(section: String, keys: Array) -> void:
 
 static func save() -> void:
 	load_settings()
-	_cfg.save(path)
+	_save_now()
 
 
 static func has_value(section: String, key: String) -> bool:
@@ -968,7 +1230,7 @@ static func reset_value(section: String, key: String) -> void:
 	load_settings()
 	if _cfg.has_section_key(section, key):
 		_cfg.erase_section_key(section, key)
-		_cfg.save(path)
+		_save_now()
 	_notify(section, key)
 
 
@@ -1040,6 +1302,9 @@ const VIEW_RADIUS_DEAREST := 20
 
 
 static func models_cap(value: Variant) -> int:
+	var nat := _native()
+	if nat != null:
+		return int(nat.call("settings_models_cap", value, ITEM_MODELS_ALL))
 	var v := int(value)
 	return -1 if v >= ITEM_MODELS_ALL else maxi(v, 0)
 
@@ -1088,6 +1353,7 @@ static func chosen_ui_scale() -> float:
 static func apply_ui_scale(root: Window) -> void:
 	if root == null or DisplayServer.get_name() == "headless":
 		return
+	GameCursor.apply(wanted_ui_scale())  # Q3x: Factorio's own pointer, at this scale
 	var factor := wanted_ui_scale() / Kit.scale
 	if not is_equal_approx(root.content_scale_factor, factor):
 		root.content_scale_factor = factor
@@ -1246,6 +1512,11 @@ static func apply_antialiasing(root: Window) -> void:
 		sync_temporal_uniforms(root)
 		return
 	var aa := antialiasing_in_effect()
+	if aa == "off" and camera_orthographic and fsr2_fixes_enabled() and temporal_upscaler_wanted():
+		# Anti-aliasing is greyed out while a temporal upscaler is selected; when stock FSR 2.2
+		# (or --ortho-upscaler=fallback) falls back in ortho, use clean SMAA instead of zero AA
+		# (screen_space_aa_for still yields to a look's TAA when taa_on() is true).
+		aa = "smaa"
 	var msaa: int = MSAA.get(aa, Viewport.MSAA_DISABLED)
 	if root.msaa_3d != msaa:
 		root.msaa_3d = msaa as Viewport.MSAA
@@ -1263,8 +1534,8 @@ static func apply_antialiasing(root: Window) -> void:
 ## active when MSAA and TAA are off and screen-space AA (FXAA/SMAA) is enabled, so edges are
 ## smoothed before Cinematic's sharpening, contrast, aberration and film grain run.
 static func look_pre_aa_for(vp: Viewport) -> float:
-	if vp == null or vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2:
-		return 0.0  # FSR 2.2 resolves the edges itself
+	if vp == null or temporal_scaling_mode(vp):
+		return 0.0  # FSR 2.2 (or AMD FSR 3.1/4.1, DLSS) resolves the edges itself
 	if vp.msaa_3d != Viewport.MSAA_DISABLED or vp.use_taa:
 		return 0.0
 	if vp.screen_space_aa == Viewport.SCREEN_SPACE_AA_FXAA:
@@ -1272,6 +1543,28 @@ static func look_pre_aa_for(vp: Viewport) -> float:
 	if vp.screen_space_aa == Viewport.SCREEN_SPACE_AA_SMAA:
 		return 0.75
 	return 0.0
+
+
+## `--upscaler-look-fix=off`: AMD FSR 3.1/4.1 and DLSS (the engine's custom scaling mode) are not treated like
+## FSR 2.2 by the pre-upscale anti-aliasing choices, and DLSS gets the belt reactive mask (all as before).
+static var upscaler_look_fix := Switches.on("--upscaler-look-fix", true)
+
+
+## Whether `vp` is drawn by a temporal upscaler's scaling mode: FSR 2.2, or (`--upscaler-look-fix`) the custom
+## mode AMD FSR 3.1/4.1 and DLSS draw in. Those anti-alias themselves: no SMAA/TAA/pre-AA before them.
+static func temporal_scaling_mode(vp: Viewport) -> bool:
+	return vp != null and temporal_mode_value(int(vp.scaling_3d_mode))
+
+
+static func temporal_mode_value(mode: int) -> bool:
+	if mode == int(Viewport.SCALING_3D_MODE_FSR2):
+		return true
+	return upscaler_look_fix and mode == FsrHost.SCALING_3D_MODE_CUSTOM
+
+
+## Whether NVIDIA DLSS draws `vp` now (it reads no reactive mask, so none is written for it).
+static func dlss_drawing(vp: Viewport) -> bool:
+	return upscaler_look_fix and vp != null and int(vp.scaling_3d_mode) == DlssHost.SCALING_3D_MODE_CUSTOM and DlssHost.running(vp)
 
 
 ## `--msaa-with-smaa=on`: restore stacking SMAA on top of active MSAA (2x/4x/8x).
@@ -1300,8 +1593,8 @@ static var _smaa_held := false
 static func follow_taa(vp: Viewport) -> void:
 	if vp == null:
 		return
-	if vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2:
-		# FSR 2.2 replaces TAA and SMAA: nothing to follow while it is on.
+	if temporal_scaling_mode(vp):
+		# FSR 2.2 (and AMD FSR 3.1/4.1, DLSS) replace TAA and SMAA: nothing to follow while it is on.
 		vp.use_taa = false
 		vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
 		var fsr_looks = load("res://scripts/world/looks.gd")
@@ -1325,6 +1618,9 @@ static func follow_taa(vp: Viewport) -> void:
 
 ## A Resolution setting ("1920x1080") as a size; (0, 0) for none or one too small to use.
 static func parse_resolution(res: String) -> Vector2i:
+	var nat := _native()
+	if nat != null:
+		return Vector2i(nat.call("settings_parse_resolution", res))
 	if res.contains("x"):
 		var wanted := Vector2i(int(res.get_slice("x", 0)), int(res.get_slice("x", 1)))
 		if wanted.x >= 320 and wanted.y >= 240:
@@ -1338,6 +1634,9 @@ static func parse_resolution(res: String) -> Vector2i:
 ## shows a little more the other way. Never above 1: a size past the monitor (a saved one, after
 ## moving to a smaller screen) is the monitor's own; Game render scaling is there to go beyond it.
 static func resolution_ratio(res: String, monitor: Vector2i) -> float:
+	var nat := _native()
+	if nat != null:
+		return float(nat.call("settings_resolution_ratio", res, monitor))
 	var wanted := parse_resolution(res)
 	if wanted == Vector2i.ZERO or monitor.x <= 0 or monitor.y <= 0:
 		return 1.0
@@ -1346,6 +1645,9 @@ static func resolution_ratio(res: String, monitor: Vector2i) -> float:
 
 ## The 3D scale for Game render scaling and a resolution_ratio(): they multiply. 0.1 is Godot's floor.
 static func render_scale_for(render_scale: float, ratio: float) -> float:
+	var nat := _native()
+	if nat != null:
+		return float(nat.call("settings_render_scale_for", render_scale, ratio))
 	return clampf(clampf(render_scale, 0.25, 2.0) * ratio, 0.1, 2.0)
 
 
@@ -1364,7 +1666,7 @@ static func upscaler_choice() -> String:
 	return Upscalers.normalize(arg)
 
 
-## The upscaler in use: "bilinear", "fsr1", "fsr2" (AMD FSR 2.2, Godot 4.7's SCALING_3D_MODE_FSR2), or "fsr4" / "fsr3" /
+## The upscaler in use: "bilinear", "fsr1", "fsr2" (AMD FSR 2.2, Godot's SCALING_3D_MODE_FSR2), or "fsr4" / "fsr3" /
 ## "dlss" once a build can run them. Automatic is picked here (Upscalers.auto_pick), and a vendor upscaler this
 ## PC or build can't run draws with FSR 2.2 for the run (FSR 4.1 or DLSS: FSR 3.1
 ## when that can run), the saved choice kept (said once in the log).
@@ -1404,6 +1706,12 @@ static func fsr_sharpness_value() -> float:
 ## suppression, and orthographic camera fallback) are enabled (`--fsr2-fixes=old` rolls back).
 static func fsr2_fixes_enabled() -> bool:
 	return not has_arg("--fsr2-fixes=old")
+
+
+## `--ortho-upscaler=fallback`: force DLSS and AMD FSR 3.1/4.1 to fall back to FSR 1.0/Bilinear in
+## orthographic views just like stock FSR 2.2 (default false: DLSS and AMD FSR 3.1/4.1 stay active).
+static func ortho_upscaler_fallback() -> bool:
+	return Switches.value("--ortho-upscaler") == "fallback"
 
 
 ## Test/CLI overrides for temporal motion vectors and belt reactive mask (-1 auto, 0 off, 1 on).
@@ -1453,7 +1761,14 @@ static func belt_reactive_mask_enabled() -> bool:
 
 ## Whether the FSR 2.2 belt-surface reactive mask is active for `vp` now.
 static func belt_reactive_mask_active(vp: Viewport = null) -> bool:
+	if dlss_drawing(vp if vp != null else _main_viewport()):
+		return false  # DLSS reads no reactive mask
 	return belt_reactive_mask_enabled() and (belt_reactive_override == 1 or _read_reactive_arg() == 1 or fsr2_active(vp))
+
+
+static func _main_viewport() -> Viewport:
+	var tree := Engine.get_main_loop() as SceneTree
+	return tree.root if tree != null else null
 
 
 ## Syncs the global belt reactive uniform and ModelLibrary's reactive `next_pass` attachment.
@@ -1473,17 +1788,23 @@ static var camera_orthographic := false
 static func set_camera_orthographic(ortho: bool, root: Window = null) -> void:
 	if camera_orthographic == ortho:
 		return
+	var scale_3d := render_scale_for(float(get_value("graphics", "render_scale")), full_screen_ratio())
+	var prev_mode := scaling_mode_for(scale_3d)
 	camera_orthographic = ortho
-	if root != null:
-		apply_window_scales(root)
+	if root == null or DisplayServer.get_name() == "headless":
+		return
+	var next_mode := scaling_mode_for(scale_3d)
+	if prev_mode == next_mode and root.scaling_3d_mode == next_mode:
+		return
+	apply_window_scales(root)
 
 
 ## Upscaler for 3D render scaling: FSR 1 when drawing below native resolution (sharper than bilinear,
 ## works with MSAA and needs no motion vectors), plain bilinear at or above 1.0 (or with
-## --upscaler=bilinear), and FSR 2.2 (temporal, from motion vectors: sharper than FSR 1 but replaces
-## TAA/MSAA, and it can't draw above native) at 1.0 and below. Orthographic views temporarily fall
-## back to FSR 1 / bilinear because FSR 2.2 depth clip/reprojection assume perspective. `upscaler` ""
-## is upscaler_in_effect().
+## --upscaler=bilinear), and temporal upscalers at 1.0 and below. Stock FSR 2.2 temporarily falls
+## back to FSR 1 / bilinear in orthographic views (unless --fsr2-fixes=old), while NVIDIA DLSS and
+## AMD FSR 3.1/4.1 stay active in orthographic views unless --ortho-upscaler=fallback is set.
+## `upscaler` "" is upscaler_in_effect().
 static func scaling_mode_for(scale_3d: float, upscaler := "") -> Viewport.Scaling3DMode:
 	if upscaler == "":
 		upscaler = upscaler_in_effect()
@@ -1491,18 +1812,19 @@ static func scaling_mode_for(scale_3d: float, upscaler := "") -> Viewport.Scalin
 		"bilinear":
 			return Viewport.SCALING_3D_MODE_BILINEAR
 		"fsr2", "fsr4", "fsr3", "dlss":
-			# fsr4/fsr3/dlss only get here once a build runs them. AMD FSR (FsrHost.can_run) and NVIDIA DLSS
-			# (DlssHost.can_run, only with the player's OK for NVIDIA's updater) draw in the engine hook's own (custom)
-			# mode when they can run this run; otherwise they take FSR 2.2's slot. Orthographic views keep FSR 2.2's
-			# fallback.
-			if camera_orthographic and fsr2_fixes_enabled():
-				return Viewport.SCALING_3D_MODE_FSR if scale_3d < 0.999 else Viewport.SCALING_3D_MODE_BILINEAR
 			if scale_3d > 1.001:
 				return Viewport.SCALING_3D_MODE_BILINEAR
-			if upscaler == "dlss" and DlssHost.can_run():
-				return DlssHost.SCALING_3D_MODE_CUSTOM as Viewport.Scaling3DMode
-			if (upscaler == "fsr4" or upscaler == "fsr3") and FsrHost.can_run():
-				return FsrHost.SCALING_3D_MODE_CUSTOM as Viewport.Scaling3DMode
+			# AMD FSR 3.1/4.1 and NVIDIA DLSS run natively in orthographic views too unless
+			# --ortho-upscaler=fallback is set; stock FSR 2.2 (and unavailable vendor fallback)
+			# still falls back in orthographic views when fsr2_fixes_enabled().
+			var ortho_fall := camera_orthographic and fsr2_fixes_enabled()
+			if not ortho_upscaler_fallback() or not ortho_fall:
+				if upscaler == "dlss" and DlssHost.can_run():
+					return DlssHost.SCALING_3D_MODE_CUSTOM as Viewport.Scaling3DMode
+				if (upscaler == "fsr4" or upscaler == "fsr3") and FsrHost.can_run():
+					return FsrHost.SCALING_3D_MODE_CUSTOM as Viewport.Scaling3DMode
+			if ortho_fall:
+				return Viewport.SCALING_3D_MODE_FSR if scale_3d < 0.999 else Viewport.SCALING_3D_MODE_BILINEAR
 			return Viewport.SCALING_3D_MODE_FSR2
 	return Viewport.SCALING_3D_MODE_FSR if scale_3d < 0.999 else Viewport.SCALING_3D_MODE_BILINEAR
 
@@ -1578,13 +1900,13 @@ static func apply_window_scales(root: Window) -> void:
 		FsrHost.stop(root, mode)
 	if vendor == "dlss":
 		if not DlssHost.use(root, scale_3d):
-			mode = Viewport.SCALING_3D_MODE_FSR2
+			mode = scaling_mode_for(scale_3d, "fsr2")
 		else:
 			# At most the DLSS mode's own render size (a larger one draws black, DlssHost.fit_scale).
 			scale_3d = DlssHost.fit_scale(root, scale_3d)
 	elif vendor != "":
 		if not FsrHost.use(root, vendor, scale_3d, float(get_value("graphics", "upscaler_sharpness"))):
-			mode = Viewport.SCALING_3D_MODE_FSR2
+			mode = scaling_mode_for(scale_3d, "fsr2")
 	vendor_upscaler_running = FsrHost.running(root) or DlssHost.running(root)
 	if root.scaling_3d_mode != mode:
 		root.scaling_3d_mode = mode
@@ -1614,6 +1936,9 @@ static func chosen_screen() -> int:
 ## own (the row is greyed: full screen uses the monitor's resolution, as in Factorio). With
 ## --fullscreen-resolution=old full screen offers the monitor's own and the common sizes it can scale up from.
 static func resolution_choices(monitor: Vector2i, full_screen: bool, current := "") -> Array:
+	var nat := _native()
+	if nat != null:
+		return nat.call("settings_resolution_choices", monitor, full_screen, old_resolution(), default_window_size(), RESOLUTIONS, current)
 	if full_screen and not old_resolution():
 		return [["%d × %d" % [monitor.x, monitor.y], "%dx%d" % [monitor.x, monitor.y]]]
 	var own := default_window_size()
@@ -1678,22 +2003,10 @@ static func follow_window_size() -> void:
 	# size_changed, Settings' window shows the row again), and a drag sends many.
 	_cfg.set_value("graphics", "resolution", value)
 	if not _save_pending:
-		_save_pending = true
-		var tree := Engine.get_main_loop() as SceneTree
-		if tree == null:
-			_save_followed()
-		else:
-			tree.create_timer(0.5, true, false, true).timeout.connect(_save_followed)
+		request_save(0.5)
 
 
-static var _save_pending := false
 static var _watched: Dictionary = {}
-
-
-static func _save_followed() -> void:
-	_save_pending = false
-	if _cfg != null and path != "":
-		_cfg.save(path)
 
 
 ## follow_window_size() on every change of root's size (once per window; apply_window).
@@ -1714,6 +2027,9 @@ const WINDOWED_BACK_KEY := "windowed_resolution"
 ## A window at `default_size` is "" (Default); full screen keeps `was` ("" too) only when nothing is kept yet
 ## (`has_stash`), so another monitor's size never replaces the window's.
 static func followed(was: String, size: Vector2i, windowed: bool, default_size: Vector2i, has_stash: bool) -> Dictionary:
+	var nat := _native()
+	if nat != null:
+		return nat.call("settings_followed", was, size, windowed, default_size, has_stash)
 	var value := "%dx%d" % [size.x, size.y]
 	if windowed and size == default_size:
 		value = ""
@@ -1736,6 +2052,9 @@ static func render_size_note(output: Vector2i, scale: float, who := "") -> Strin
 	if output.x <= 0 or output.y <= 0 or scale <= 0.0:
 		return ""
 	var drawn := DlssHost.drawn_size(output, scale)
+	var nat := _native()
+	if nat != null:
+		return str(nat.call("settings_render_size_note", output, drawn, who))
 	var pct := roundi(100.0 * float(drawn.y) / float(output.y))
 	return "%s %d × %d (%d%%)" % [(who + " draws") if who != "" else "Draws", drawn.x, drawn.y, pct]
 
@@ -1767,8 +2086,6 @@ static func apply_window(root: Window) -> void:
 		return
 	Engine.max_fps = fps_limit()
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if bool(get_value("graphics", "vsync")) else DisplayServer.VSYNC_DISABLED)
-	apply_window_scales(root)
-	apply_antialiasing(root)
 	# --borderless: a window without a frame, for screenshot runs that shouldn't look like the game opening.
 	if has_arg("--borderless"):
 		# Dropping the frame keeps the outer rectangle, which would grow the picture by the frame's
@@ -1779,6 +2096,7 @@ static func apply_window(root: Window) -> void:
 	if not has_arg("--screenshot="):
 		_apply_window_mode()
 	apply_window_scales(root)
+	apply_antialiasing(root)
 	watch_window_size(root)
 
 
@@ -1808,7 +2126,8 @@ static func _apply_window_mode() -> void:
 					if has_stash:
 						_cfg.erase_section_key("meta", WINDOWED_BACK_KEY)
 					wanted = parse_resolution(back)
-					set_value("graphics", "resolution", back)
+					_cfg.set_value("graphics", "resolution", back)
+					request_save()
 				# A size as large as the screen's room (the monitor's, or a maximised window's): maximised.
 				if wanted != Vector2i.ZERO and (wanted.x >= area.size.x or wanted.y >= area.size.y):
 					if mode_was != DisplayServer.WINDOW_MODE_MAXIMIZED:
@@ -1874,11 +2193,18 @@ static func apply_ssao(env: Environment, on: Variant = null) -> void:
 	if on == null:
 		var arg := ssao_arg(OS.get_cmdline_user_args())
 		on = (arg == "on") if arg != "" else bool(get_value("graphics", "ssao"))
-	env.ssao_enabled = bool(on)
+	var want_on := bool(on)
+	if env.ssao_enabled != want_on:
+		env.ssao_enabled = want_on
 	for key in SSAO_FACTORIO:
-		env.set(key, SSAO_FACTORIO[key])
-	RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_MEDIUM, true, 0.5, 2, SSAO_FADE.x, SSAO_FADE.y)
-	RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_MEDIUM, true, 0.5, 2, SSAO_FADE.x, SSAO_FADE.y)
+		var want_val := float(SSAO_FACTORIO[key])
+		if not is_equal_approx(float(env.get(key)), want_val):
+			env.set(key, SSAO_FACTORIO[key])
+	if not _ssao_quality_applied:
+		_ssao_quality_applied = true
+		ssao_quality_calls += 1
+		RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_MEDIUM, true, 0.5, 2, SSAO_FADE.x, SSAO_FADE.y)
+		RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_MEDIUM, true, 0.5, 2, SSAO_FADE.x, SSAO_FADE.y)
 
 
 ## The shadow atlas for a quality; "off" turns the sun's shadows off (main.gd).

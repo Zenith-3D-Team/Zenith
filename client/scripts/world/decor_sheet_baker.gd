@@ -9,10 +9,30 @@ const JobPool := preload("res://scripts/world/job_pool.gd")
 const SHADER_BAKE := preload("res://shaders/decorative_bake.gdshader")
 const SHADER_UNPREMUL := preload("res://shaders/decorative_sheet_unpremul.gdshader")
 const RenderReads := preload("res://scripts/world/render_reads.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const Switches := preload("res://scripts/switches.gd")
+
+static var _wa_mutex := Mutex.new()
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	_wa_mutex.lock()
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	var out: Object = _wa_native
+	_wa_mutex.unlock()
+	return out
 
 const CHUNK := 32
+const DEFAULT_VIEWPORT_SIZE := 1024
 const IDLE_SHRINK_SEC := 10.0
 const READBACK_TIMEOUT_FRAMES := 180
+
+## --decor-baker-pool=off: restore per-bake MultiMeshInstance3D alloc/free and 4 <-> 1024 idle shrink.
+static var baker_pool := Switches.on("--decor-baker-pool")
 
 const STATE_IDLE := 0
 const STATE_WAIT_BAKE := 1
@@ -50,6 +70,7 @@ class PostJob:
 var _bake_vp: SubViewport
 var _bake_cam: Camera3D
 var _bake_root: Node3D
+var _mmi_pool: Array[MultiMeshInstance3D] = []
 var _unpremul_vp: SubViewport
 var _unpremul_rect: ColorRect
 var _unpremul_mat: ShaderMaterial
@@ -83,7 +104,7 @@ var _warned_timeout := false
 ## smallest size; start_bake resizes them. `--render-reads=old`: made at the first bake, as before.
 func _ready() -> void:
 	if not RenderReads.old and gpu_available():
-		_ensure_viewports(4)
+		_ensure_viewports(DEFAULT_VIEWPORT_SIZE if baker_pool else 4)
 
 
 static func gpu_available() -> bool:
@@ -119,6 +140,7 @@ func start_bake(c: Vector2i, gen: int, size: int, sources: Array, compress: bool
 	_clear_bake_root()
 	_bake_cam.position = Vector3(c.x * CHUNK + CHUNK * 0.5, 10.0, c.y * CHUNK + CHUNK * 0.5)
 	var bounds := AABB(Vector3(c.x * CHUNK - 16.0, -4.0, c.y * CHUNK - 16.0), Vector3(CHUNK + 32.0, 8.0, CHUNK + 32.0))
+	var used := 0
 	for src in sources:
 		if not (src is Array) or src.size() < 4:
 			continue
@@ -128,19 +150,47 @@ func start_bake(c: Vector2i, gen: int, size: int, sources: Array, compress: bool
 		var count := int(src[3])
 		if mesh == null or mat == null or count <= 0:
 			continue
-		var mm := MultiMesh.new()
-		mm.transform_format = MultiMesh.TRANSFORM_3D
-		mm.use_custom_data = true
-		mm.mesh = mesh
-		mm.instance_count = count
-		mm.buffer = buf
-		var mmi := MultiMeshInstance3D.new()
-		mmi.multimesh = mm
-		mmi.material_override = mat
-		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		mmi.custom_aabb = bounds
-		mmi.ignore_occlusion_culling = true
-		_bake_root.add_child(mmi)
+		if baker_pool:
+			var mmi: MultiMeshInstance3D
+			if used < _mmi_pool.size() and is_instance_valid(_mmi_pool[used]):
+				mmi = _mmi_pool[used]
+			else:
+				var pmm := MultiMesh.new()
+				pmm.transform_format = MultiMesh.TRANSFORM_3D
+				pmm.use_custom_data = true
+				mmi = MultiMeshInstance3D.new()
+				mmi.multimesh = pmm
+				mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				mmi.ignore_occlusion_culling = true
+				_bake_root.add_child(mmi)
+				if used < _mmi_pool.size():
+					_mmi_pool[used] = mmi
+				else:
+					_mmi_pool.append(mmi)
+			var mm := mmi.multimesh
+			if mm.instance_count > 0 and mm.mesh != mesh:
+				mm.instance_count = 0
+			mm.mesh = mesh
+			mm.instance_count = count
+			mm.buffer = buf
+			mmi.material_override = mat
+			mmi.custom_aabb = bounds
+			mmi.visible = true
+			used += 1
+		else:
+			var mm := MultiMesh.new()
+			mm.transform_format = MultiMesh.TRANSFORM_3D
+			mm.use_custom_data = true
+			mm.mesh = mesh
+			mm.instance_count = count
+			mm.buffer = buf
+			var mmi := MultiMeshInstance3D.new()
+			mmi.multimesh = mm
+			mmi.material_override = mat
+			mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			mmi.custom_aabb = bounds
+			mmi.ignore_occlusion_culling = true
+			_bake_root.add_child(mmi)
 	_active_chunk = c
 	_active_gen = gen
 	_active_size = size
@@ -222,7 +272,7 @@ func step(delta: float, on_finished: Callable) -> void:
 					on_finished.call(_active_chunk, _active_gen, _active_size, null, true)
 					_state = STATE_IDLE
 		STATE_IDLE:
-			if _post_jobs.is_empty() and _cur_size > 4:
+			if not baker_pool and _post_jobs.is_empty() and _cur_size > 4:
 				_idle_sec += delta
 				if _idle_sec >= IDLE_SHRINK_SEC:
 					_ensure_viewports(4)
@@ -263,7 +313,14 @@ static func post_process(job: PostJob) -> void:
 		job.empty = true
 		return
 	var data := job.bytes
-	if job.bgra:
+	var n: Object = _native()
+	if n != null:
+		var checked: Dictionary = n.call(&"decor_bgra_to_rgba_and_check", job.bytes, job.width, job.height, job.bgra)
+		if bool(checked.get("empty", true)):
+			job.empty = true
+			return
+		data = checked.get("data", job.bytes)
+	elif job.bgra:
 		data = job.bytes.duplicate()
 		for i in range(0, expected, 4):
 			var tmp := data[i]
@@ -397,6 +454,16 @@ func _ensure_viewports(size: int) -> void:
 
 func _clear_bake_root() -> void:
 	if _bake_root == null:
+		return
+	if baker_pool:
+		for mmi: MultiMeshInstance3D in _mmi_pool:
+			if not is_instance_valid(mmi):
+				continue
+			mmi.visible = false
+			mmi.material_override = null
+			if mmi.multimesh != null:
+				mmi.multimesh.instance_count = 0
+				mmi.multimesh.mesh = null
 		return
 	for child: Node in _bake_root.get_children():
 		_bake_root.remove_child(child)

@@ -32,6 +32,7 @@ const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const ScheduleEditor := preload("res://scripts/ui/factorio/schedule_editor.gd")
 const ScheduleDialogs := preload("res://scripts/ui/factorio/schedule_dialogs.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const MachineScreen := preload("res://scripts/ui/factorio/machine_screen.gd")
 const ProductionPanels := preload("res://scripts/ui/factorio/production_panels.gd")
@@ -63,6 +64,7 @@ const FluidsPowerScript := preload("res://scripts/world/fluids_power.gd")
 const InterfaceStateScript := preload("res://scripts/ui/interface_state.gd")
 const RoboportLinksScript := preload("res://scripts/world/roboport_links.gd")
 const BeltItemsScript := preload("res://scripts/world/belt_items.gd")
+const BeltV2Script := preload("res://scripts/world/belt_v2_adapter.gd")
 const PickUpScript := preload("res://scripts/world/pick_up.gd")
 const BeltSimScript := preload("res://scripts/world/belt_sim.gd")
 const BeltSimTwins := preload("res://tests/belt_sim_native_test.gd")
@@ -235,7 +237,7 @@ func alt_collect(overlay) -> void:
 		if (overlay.get("_icon_wait") as Dictionary).is_empty():
 			return
 		for job: Array in Kit._icon_jobs.values():
-			while not WorkerThreadPool.is_task_completed(job[0]):
+			while not JobPool.task_done(job[0], "tex"):  # (perf S3: the reads are JobPool jobs of kind "tex")
 				OS.delay_usec(200)
 		overlay._poll_icons_later()
 		overlay.collect()
@@ -570,3 +572,43 @@ func _find_recipe_slot(ui, recipe: String) -> Node:
 			return n
 		stack.append_array(n.get_children())
 	return null
+
+
+func _v1_belt_begin() -> Array:
+	var prev_args: PackedStringArray = Switches.args().duplicate()
+	var prev_v2: bool = BeltV2Script.engine_v2
+	var v1_args := prev_args.duplicate()
+	v1_args.append("--belt-engine=v1")
+	Switches.set_test_args(v1_args)
+	BeltV2Script.engine_v2 = false
+	return [prev_args, prev_v2]
+
+
+func _v1_belt_end(saved: Array) -> void:
+	var prev_args: PackedStringArray = saved[0]
+	Switches.set_test_args(prev_args)
+	BeltV2Script.read_flags(prev_args)
+	BeltV2Script.engine_v2 = bool(saved[1])
+
+
+func _free_world(w: Node) -> void:
+	if w == null or not is_instance_valid(w):
+		return
+	var orphans: Array[Node] = []
+	if w is WorldMirror:
+		var wm := w as WorldMirror
+		for cv: Variant in wm.chunks.values():
+			if cv is Node and is_instance_valid(cv) and (cv as Node).get_parent() == null:
+				orphans.append(cv as Node)
+		for u: Variant in wm._unloaded:
+			if u is Node and is_instance_valid(u) and (u as Node).get_parent() == null and not orphans.has(u):
+				orphans.append(u as Node)
+		for dcv_v: Variant in wm._dh_unloading.keys():
+			if dcv_v is Node and is_instance_valid(dcv_v) and (dcv_v as Node).get_parent() == null and not orphans.has(dcv_v):
+				orphans.append(dcv_v as Node)
+	if w.get_parent() != null:
+		w.get_parent().remove_child(w)
+	w.free()
+	for o: Node in orphans:
+		if is_instance_valid(o):
+			o.free()

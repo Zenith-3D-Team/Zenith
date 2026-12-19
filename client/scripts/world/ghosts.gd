@@ -27,6 +27,15 @@ const GhostDepthShader := preload("res://shaders/ghost_depth.gdshader")
 const IconShader := preload("res://shaders/billboard_icon.gdshader")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _shared_native: Variant = null
+
+
+static func _ensure_native() -> Variant:
+	if _shared_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"EnvironmentNative"):
+		_shared_native = ClassDB.instantiate(&"EnvironmentNative")
+	return _shared_native
 
 ## --ghost-lod=off: keep full-detail meshes for far entity ghosts instead of using coarse LODs.
 static var ghost_lod := Switches.on("--ghost-lod")
@@ -233,52 +242,21 @@ static func skinned_part_mesh(part: ModelLibrary.AnimPart) -> Mesh:
 	if _baked_meshes.has(key):
 		return _baked_meshes[key]
 	var out := ArrayMesh.new()
+	var nat: Variant = _ensure_native()
 	for s in part.mesh.get_surface_count():
 		var arrays := RenderReads.arrays(part.mesh, s).duplicate()  # the CPU copy: no renderer read
-		var verts: PackedVector3Array = (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).duplicate()
-		var norms: PackedVector3Array = (arrays[Mesh.ARRAY_NORMAL] as PackedVector3Array).duplicate() if arrays[Mesh.ARRAY_NORMAL] != null else PackedVector3Array()
-		var tangs: PackedFloat32Array = (arrays[Mesh.ARRAY_TANGENT] as PackedFloat32Array).duplicate() if arrays[Mesh.ARRAY_TANGENT] != null else PackedFloat32Array()
+		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
+		var norms: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL] if arrays[Mesh.ARRAY_NORMAL] != null else PackedVector3Array()
+		var tangs: PackedFloat32Array = arrays[Mesh.ARRAY_TANGENT] if arrays[Mesh.ARRAY_TANGENT] != null else PackedFloat32Array()
 		var skin: PackedFloat32Array = arrays[Mesh.ARRAY_CUSTOM3] if arrays[Mesh.ARRAY_CUSTOM3] != null else PackedFloat32Array()
 		var has_norms := norms.size() == verts.size()
 		var has_tangs := tangs.size() == verts.size() * 4
-		for v in verts.size():
-			var m := Transform3D(Basis(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO), Vector3.ZERO)
-			var total := 0.0
-			for k in 4:
-				if v * 4 + k >= skin.size():
-					break
-				var code := skin[v * 4 + k]
-				var w := fposmod(code, 1.0) / 0.999
-				if w <= 0.0:
-					continue
-				var j := int(floor(code))
-				var r0 := image.get_pixel(j * 3, 0)
-				var r1 := image.get_pixel(j * 3 + 1, 0)
-				var r2 := image.get_pixel(j * 3 + 2, 0)
-				m.basis.x += w * Vector3(r0.r, r1.r, r2.r)
-				m.basis.y += w * Vector3(r0.g, r1.g, r2.g)
-				m.basis.z += w * Vector3(r0.b, r1.b, r2.b)
-				m.origin += w * Vector3(r0.a, r1.a, r2.a)
-				total += w
-			if total > 0.0:
-				verts[v] = (m * verts[v]) / total
-				if has_norms:
-					var n := (m.basis * norms[v]) / total
-					if n.length_squared() > 1e-10:
-						norms[v] = n.normalized()
-				if has_tangs:
-					var tb := v * 4
-					var tv := (m.basis * Vector3(tangs[tb], tangs[tb + 1], tangs[tb + 2])) / total
-					if tv.length_squared() > 1e-10:
-						tv = tv.normalized()
-						tangs[tb] = tv.x
-						tangs[tb + 1] = tv.y
-						tangs[tb + 2] = tv.z
-		arrays[Mesh.ARRAY_VERTEX] = verts
+		var skinned: Array = nat.ghost_skin_surface(verts, norms, tangs, skin, image)
+		arrays[Mesh.ARRAY_VERTEX] = skinned[0]
 		if has_norms:
-			arrays[Mesh.ARRAY_NORMAL] = norms
+			arrays[Mesh.ARRAY_NORMAL] = skinned[1]
 		if has_tangs:
-			arrays[Mesh.ARRAY_TANGENT] = tangs
+			arrays[Mesh.ARRAY_TANGENT] = skinned[2]
 		var format: int = part.mesh.surface_get_format(s)
 		var flags: int = format & (Mesh.ARRAY_FLAG_USE_2D_VERTICES | Mesh.ARRAY_FLAG_USE_8_BONE_WEIGHTS)
 		for shift in [Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT, Mesh.ARRAY_FORMAT_CUSTOM1_SHIFT,
@@ -380,7 +358,7 @@ static func ghost_pieces(proto_name: String, proto_type: String, extra: Dictiona
 		var arm_name := proto_name + (resolved.substr(at) if at >= 0 else "")
 		var arm: Variant = InserterArms.resting_pieces(arm_name)
 		if arm is Array:
-			var arm_base := Transform3D(Basis(Vector3.UP, Wire.direction_yaw(dir)) * flip, Vector3(pos.x, 0.0, pos.y))
+			var arm_base := base_xf if InserterArms.bp_inserter_arms else Transform3D(Basis(Vector3.UP, Wire.direction_yaw(dir)) * flip, Vector3(pos.x, 0.0, pos.y))
 			for p: Array in (arm as Array):
 				out.append([p[0], arm_base * (p[1] as Transform3D)])
 	if WorldMirror.CAPPED_TYPES.has(proto_type):
@@ -530,8 +508,10 @@ static func _add(parent: Node3D, mesh: Mesh, xforms: Array, material: Material) 
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.mesh = mesh
 	mm.instance_count = xforms.size()
-	for i in xforms.size():
-		mm.set_instance_transform(i, xforms[i])
+	var nat: Variant = _ensure_native()
+	var typed_xf: Array[Transform3D] = []
+	typed_xf.assign(xforms)
+	mm.buffer = nat.ghost_pack_xforms(typed_xf)
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
 	mmi.material_override = material

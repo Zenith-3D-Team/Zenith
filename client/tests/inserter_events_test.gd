@@ -699,6 +699,8 @@ func _burner_glow(rig: Dictionary) -> void:
 	group.customs.append(Anim.custom_for(rec, 1.0))
 	Anim.place(group, anim, {})
 	cv.anim_groups.append(group)
+	if Anim.is_ticked_kind(group.kind):  # (what chunk_view's _add_group does)
+		cv.anim_tick_groups.append(group)
 	var glowing := func() -> bool:
 		var flags := floori(-group.customs[0].b - 1.0)
 		return flags & 4 != 0

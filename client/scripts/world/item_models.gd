@@ -33,6 +33,7 @@ const ModelTextures := preload("res://scripts/world/model_textures.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const Looks := preload("res://scripts/world/looks.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
 const RenderReads := preload("res://scripts/world/render_reads.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
@@ -108,6 +109,19 @@ const ARRAYS_META := &"f3d_arrays"
 const IMAGE_META := &"f3d_cpu_image"
 ## `--render-reads=old`: item models read their surfaces and pictures from the renderer each time, as before.
 static var cpu_arrays := not Switches.has("--render-reads=old")
+static var _wa_mutex := Mutex.new()
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	_wa_mutex.lock()
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	var out: Object = _wa_native
+	_wa_mutex.unlock()
+	return out
 
 
 ## Every surface's arrays of `mesh`, from its CPU copy (ARRAYS_META), read from the renderer and kept the first
@@ -246,6 +260,7 @@ static func mesh_for(item: String, variant := 0) -> Mesh:
 	_cache[key] = mesh
 	_paths[key] = path
 	_pbrs[key] = ModelPacks.pbr(path) if path != "" else false
+	lod_ahead(mesh)
 	return mesh
 
 
@@ -283,6 +298,7 @@ static func _follow_packs() -> void:
 ## otherwise: called every frame by every ItemCards owner and by belt_lanes.gd, unless kinds_follow
 ## is off).
 static func current_generation() -> int:
+	poll_lods()
 	if _packs_version != ModelPacks.version:
 		_follow_packs()
 	return generation
@@ -1162,6 +1178,10 @@ static func _merge_for_lod(base: Mesh, orig: Mesh, tex: Texture2D) -> Array:
 
 
 static func _compact_lod_arrays(arrays: Array, idx: PackedInt32Array) -> Array:
+	var n: Object = _native()
+	if n != null:
+		var res: Array = n.call(&"compact_lod_arrays", arrays, idx)
+		return res
 	var verts := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
 	var count := verts.size()
 	var new_of := PackedInt32Array()
@@ -1211,14 +1231,19 @@ static func _compact_lod_arrays(arrays: Array, idx: PackedInt32Array) -> Array:
 	return out
 
 
-static func _bake_uv_colors(arrays: Array, tex: Texture2D) -> PackedColorArray:
+static func _bake_uv_colors(arrays: Array, tex: Texture2D, pre: Array = []) -> PackedColorArray:
+	# `pre`: [Image, mean colour] read beforehand (the LOD1 search on a job thread touches no texture).
+	var mean: Color = pre[1] if pre.size() == 2 else _mean_texture_color(tex)
+	var img: Image = pre[0] if pre.size() == 2 else _readable_image(tex)
+	var n: Object = _native()
+	if n != null:
+		var res: PackedColorArray = n.call(&"bake_uv_colors", arrays, img, mean)
+		return res
 	var v_arr := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
 	var uv_arr := arrays[Mesh.ARRAY_TEX_UV] as PackedVector2Array
 	var idx := arrays[Mesh.ARRAY_INDEX] as PackedInt32Array
 	var cols: Variant = arrays[Mesh.ARRAY_COLOR]
 	var verts_count := v_arr.size()
-	var mean := _mean_texture_color(tex)
-	var img := _readable_image(tex)
 	var has_img := img != null and not img.is_empty()
 	var has_cols := cols is PackedColorArray and (cols as PackedColorArray).size() == verts_count
 	var src_cols := cols as PackedColorArray if has_cols else PackedColorArray()
@@ -1265,6 +1290,10 @@ static func _bake_uv_colors(arrays: Array, tex: Texture2D) -> PackedColorArray:
 
 
 static func _weld_for_lod(arrays: Array, cols_override: PackedColorArray, split_normals := true) -> Array:
+	var nat: Object = _native()
+	if nat != null:
+		var res: Array = nat.call(&"weld_for_lod", arrays, cols_override, split_normals)
+		return res
 	var verts := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
 	var norms := arrays[Mesh.ARRAY_NORMAL] as PackedVector3Array
 	var idx := arrays[Mesh.ARRAY_INDEX] as PackedInt32Array
@@ -1435,19 +1464,208 @@ static func lod_mesh(mesh: Mesh) -> Mesh:
 		return simple_mesh(mesh) if needs_lod(mesh) else mesh
 	if mesh.has_meta(LOD1_META):
 		return mesh.get_meta(LOD1_META) as Mesh
+	if _lod_jobs.has(mesh.get_instance_id()):
+		var waited := _lod_wait(mesh)
+		if waited != null:
+			return waited
+	var was_pending := _lod_queue.has(mesh)
+	_lod_queue.erase(mesh)
+	if _lod_wanted.erase(mesh.get_instance_id()):
+		_lod_bump = true
+		was_pending = true
+	var ctx := _lod_prep(mesh, false)
+	if ctx.has("result"):
+		return ctx["result"] as Mesh
+	var out := _lod_apply(mesh, ctx, _lod_search(ctx))
+	if was_pending:
+		_lod_landed(mesh.get_instance_id())
+	return out
+
+
+## --item-lod-worker=on|off (default on; off = lod_mesh() works everything out on the asking thread, as before): the
+## search for an item's LOD1 (ImporterMesh.generate_lods at up to three angles, welded decimation, the baked picture
+## colours: the audit's 11-40 ms main-thread frames) runs on Zenith's job threads, started by lod_ahead() when the
+## model is read, its result put on the mesh by the main thread (lod_mesh / poll_lods). The preparation (merged
+## arrays, picture) and the finishing (the mesh made, the box fallback) stay on the main thread.
+static var lod_worker := Switches.on("--item-lod-worker")
+## mesh instance id -> [job id, holder [search result], ctx, mesh] of an LOD1 search running on a job thread.
+static var _lod_jobs := {}
+## LOD1 searches finished on a worker so far (for tests).
+static var lods_later := 0
+
+
+## Meshes waiting for their search to be started (one a frame: the preparation is main-thread work).
+static var _lod_queue: Array = []
+static var _lod_queue_frame := -1
+## An LOD1 a lod_mesh_soon() caller was waiting for landed: `generation` is bumped once at the end of poll_lods().
+static var _lod_bump := false
+
+
+## Queues mesh's LOD1 search for a job thread (a no-op with --item-lod-worker=off or with an LOD1 already);
+## poll_lods() starts one a frame, lod_mesh(mesh) later waits for the search or finds it applied.
+static func lod_ahead(mesh: Mesh) -> void:
+	if not lod_worker or not item_geom_lod or mesh == null or mesh.has_meta(LOD1_META):
+		return
+	if not _lod_queue.has(mesh) and not _lod_jobs.has(mesh.get_instance_id()):
+		_lod_queue.append(mesh)
+
+
+static func _lod_start(mesh: Mesh) -> void:
+	if mesh.has_meta(LOD1_META) or _lod_jobs.has(mesh.get_instance_id()):
+		return
+	var ctx := _lod_prep(mesh, true)
+	if ctx.has("result"):
+		return
+	var holder := [null]
+	var fn := func() -> void: holder[0] = _lod_search(ctx)
+	_lod_jobs[mesh.get_instance_id()] = [JobPool.task(fn, JobPool.FAR, "item lod", [holder, ctx], "lods"), holder, ctx, mesh]
+
+
+## Starts one queued search a frame and puts the finished searches' LOD1s on their meshes (main thread; cheap when
+## nothing is queued or running).
+static func poll_lods() -> void:
+	if _lod_jobs.is_empty() and _lod_queue.is_empty() and not _lod_bump:
+		return
+	var frame := Engine.get_process_frames()
+	if frame == _lod_queue_frame:
+		return
+	_lod_queue_frame = frame
+	if not _lod_queue.is_empty():
+		_lod_start(_lod_queue.pop_front())
+	for id: int in _lod_jobs.keys():
+		var job: Array = _lod_jobs[id]
+		if JobPool.task_done(int(job[0]), "lods"):
+			_lod_done(id)
+	if _lod_bump and _lod_queue.is_empty() and _lod_jobs.is_empty():
+		_lod_bump = false
+		if lod_redress:
+			lod_generation += 1  # (--item-lod-redress) one bump for a whole burst: users re-dress what waited for it
+		else:
+			generation += 1  # one rebuild for a whole burst of landed LOD1s, like a pack change
+
+
+static func _lod_done(id: int) -> Mesh:
+	var job: Array = _lod_jobs[id]
+	_lod_jobs.erase(id)
+	JobPool.task_finish(int(job[0]), "lods")
+	lods_later += 1
+	var mesh: Mesh = job[3]
+	_lod_landed(id)
+	if mesh.has_meta(LOD1_META):
+		return mesh.get_meta(LOD1_META) as Mesh
+	var out := _lod_apply(mesh, job[2], job[1][0])
+	if _lod_wanted.erase(id):
+		_lod_bump = true
+	return out
+
+
+## lod_mesh() asked for a mesh whose search is queued or running: a search no job thread has taken is dropped and
+## worked out here (null: the caller does it inline); a running one is waited for (JobPool.task_finish, which on
+## WorkerThreadPool waits for the task too, so none is left behind).
+static func _lod_wait(mesh: Mesh) -> Mesh:
+	var id := mesh.get_instance_id()
+	var job: Array = _lod_jobs[id]
+	if not JobPool.task_done(int(job[0]), "lods") and not JobPool.started(int(job[0])) and JobPool.cancel(int(job[0])):
+		_lod_jobs.erase(id)
+		if _lod_wanted.erase(id):
+			_lod_bump = true  # the inline search below puts the LOD1 on the mesh: its soon-callers pick it up
+		return null
+	return _lod_done(id)
+
+
+## lod_mesh() for a caller that must not stall (belt lanes, item cards): the LOD1 when it is there, else `mesh`
+## itself (drawn whole for a few frames) with the search queued; the caller's caches are made again when it lands
+## (`generation` bumped once a poll, only for meshes asked for here). The same answer as lod_mesh() once done.
+static func lod_mesh_soon(mesh: Mesh) -> Mesh:
+	if mesh == null or not lod_worker or not item_geom_lod:
+		return lod_mesh(mesh)
+	if mesh.has_meta(LOD1_META):
+		return mesh.get_meta(LOD1_META) as Mesh
+	_lod_wanted[mesh.get_instance_id()] = true
+	lod_ahead(mesh)
+	return mesh
+
+
+## Whether mesh's LOD1 is queued or being searched for (lod_material_for then answers the plain material, uncached).
+static func lod_pending(mesh: Mesh) -> bool:
+	return mesh != null and not mesh.has_meta(LOD1_META) and (_lod_queue.has(mesh) or _lod_jobs.has(mesh.get_instance_id()))
+
+
+## Instance ids of meshes lod_mesh_soon answered without an LOD1: their users' caches are redone when it lands.
+static var _lod_wanted := {}
+
+
+## --item-lod-redress=on|off (default on; off = a burst of landed LOD1s bumps `generation`, as before). Off, every
+## ItemCards owner made every kind again (reset(): the MultiMeshes and their buffers dropped), so the belt job after it
+## wrote every item's slot again: 0.5-1.9 s on its thread, the main thread waiting 180-580 ms for it in BeltItems
+## (w_bi_wait), once a burst, a few times a minute while new items come into view (4-thread PC, shipped profile).
+## On: the burst bumps `lod_generation` instead; ItemCards re-dresses in place only the kinds it dressed while their
+## model's LOD1 was being searched for (lod_landed_after), keeping their buffers; belt_lanes.gd makes its chunks
+## again as before (it follows both generations).
+static var lod_redress := Switches.on("--item-lod-redress")
+## Bumped once a burst of landed LOD1s is in (with --item-lod-redress).
+static var lod_generation := 0
+## [the lod_generation it lands in, mesh instance id] for each pending mesh whose LOD1 was put on it.
+static var _lod_landed_log: Array = []
+
+
+static func _lod_landed(mesh_id: int) -> void:
+	if lod_redress:
+		if _lod_landed_log.size() > 256 and (_lod_landed_log.size() & 63) == 0:
+			var pruned: Array = []
+			for e: Array in _lod_landed_log:
+				if is_instance_id_valid(int(e[1])):
+					pruned.append(e)
+			if pruned.size() > 1024:
+				pruned = pruned.slice(pruned.size() - 1024)
+			_lod_landed_log = pruned
+		_lod_landed_log.append([lod_generation + 1, mesh_id])
+		_lod_bump = true  # (kinds dressed while it was pending wait for it, asked for with lod_mesh_soon or not)
+
+
+## Instance ids (keys) of the meshes whose LOD1 landed in a lod_generation after `seen`, up to the current one.
+static func lod_landed_after(seen: int) -> Dictionary:
+	var out := {}
+	for e: Array in _lod_landed_log:
+		if int(e[0]) > seen and int(e[0]) <= lod_generation:
+			out[int(e[1])] = true
+	return out
+
+
+## Everything of lod_mesh() before the search, on the asking thread. A {"result": mesh} when there is nothing to
+## search (the mesh kept on `mesh` already), else the search's inputs. `worker`: the picture and its mean colour read
+## here, so the search touches no texture.
+static func _lod_prep(mesh: Mesh, worker: bool) -> Dictionary:
 	var base := simple_mesh(mesh) if needs_lod(mesh) else mesh
 	var orig_tris := _mesh_tri_count(base)
 	if orig_tris <= LOD1_MIN_TRIS:
 		mesh.set_meta(LOD1_META, base)
-		return base
+		return {"result": base}
 	var tex := lod_picture(mesh) if base == mesh else null
 	var src_arrays := _merge_for_lod(base, mesh, tex)
 	if src_arrays.is_empty():
 		mesh.set_meta(LOD1_META, base)
-		return base
+		return {"result": base}
 	var has_uv := src_arrays[Mesh.ARRAY_TEX_UV] != null
-	var cap_tris := mini(LOD1_MAX_TRIS, maxi(LOD1_TARGET_TRIS, int(orig_tris * 0.35)))
-	var max_keep_tris := int(orig_tris * 0.80)
+	var ctx := {
+		"base": base, "orig_tris": orig_tris, "tex": tex, "src_arrays": src_arrays, "has_uv": has_uv,
+		"cap_tris": mini(LOD1_MAX_TRIS, maxi(LOD1_TARGET_TRIS, int(orig_tris * 0.35))),
+		"max_keep_tris": int(orig_tris * 0.80), "pre": [],
+	}
+	if worker and has_uv and tex != null:
+		ctx["pre"] = [_readable_image(tex), _mean_texture_color(tex)]
+	return ctx
+
+
+## The search itself: pure arithmetic on `ctx`'s arrays (and ImporterMesh / SurfaceTool of its own), no mesh or
+## texture of the scene touched, so it can run on a job thread. {"idx", "tris", "arrays", "dropped_uv"}.
+static func _lod_search(ctx: Dictionary) -> Dictionary:
+	var orig_tris: int = ctx["orig_tris"]
+	var src_arrays: Array = ctx["src_arrays"]
+	var has_uv: bool = ctx["has_uv"]
+	var tex: Texture2D = ctx["tex"]
+	var cap_tris: int = ctx["cap_tris"]
+	var max_keep_tris: int = ctx["max_keep_tris"]
 	var target_idx := PackedInt32Array()
 	var target_tris := 0
 	var best_idx := PackedInt32Array()
@@ -1479,7 +1697,7 @@ static func lod_mesh(mesh: Mesh) -> Mesh:
 	if chosen_idx.is_empty() or chosen_tris > uv_accept_cap:
 		var baked_cols := PackedColorArray()
 		if has_uv and tex != null:
-			baked_cols = _bake_uv_colors(src_arrays, tex)
+			baked_cols = _bake_uv_colors(src_arrays, tex, ctx["pre"])
 		var res := _decimate_welded(src_arrays, baked_cols, orig_tris, cap_tris, max_keep_tris, true)
 		if res.is_empty() or int(res[1]) > LOD1_MAX_TRIS:
 			var res_smooth := _decimate_welded(src_arrays, baked_cols, orig_tris, cap_tris, max_keep_tris, false)
@@ -1494,14 +1712,21 @@ static func lod_mesh(mesh: Mesh) -> Mesh:
 				chosen_idx = w_idx
 				chosen_tris = w_tris
 				dropped_uv = has_uv
-	if chosen_idx.is_empty() or chosen_tris > LOD1_HARD_CAP_TRIS:
+	return {"idx": chosen_idx, "tris": chosen_tris, "arrays": use_arrays, "dropped_uv": dropped_uv}
+
+
+## What lod_mesh() does after the search, on the main thread: the LOD1 mesh made and kept on `mesh`.
+static func _lod_apply(mesh: Mesh, ctx: Dictionary, found: Dictionary) -> Mesh:
+	var base: Mesh = ctx["base"]
+	var chosen_idx: PackedInt32Array = found["idx"]
+	if chosen_idx.is_empty() or int(found["tris"]) > LOD1_HARD_CAP_TRIS:
 		var box_mesh := _lod_box_mesh(base, mesh)
 		mesh.set_meta(LOD1_META, box_mesh)
 		return box_mesh
-	var compacted := _compact_lod_arrays(use_arrays, chosen_idx)
+	var compacted := _compact_lod_arrays(found["arrays"], chosen_idx)
 	var out := ArrayMesh.new()
 	_add(out, compacted)
-	if dropped_uv:
+	if bool(found["dropped_uv"]):
 		out.set_meta(LOD1_NO_UV_META, true)
 		out.set_meta(SIMPLE_FLAG_META, true)
 	elif is_simple(base):
@@ -1559,6 +1784,8 @@ static func lod_material_for(mesh: Mesh) -> ShaderMaterial:
 		return material()
 	if mesh.has_meta(LOD1_MAT_META):
 		return mesh.get_meta(LOD1_MAT_META) as ShaderMaterial
+	if lod_pending(mesh):
+		return material_for(mesh)  # not kept: made again once the LOD1 is there
 	var lod := lod_mesh(mesh)
 	var arrays := _peek(lod, 0) if lod != null and lod.get_surface_count() > 0 else []
 	var has_uv := arrays.size() > Mesh.ARRAY_TEX_UV and arrays[Mesh.ARRAY_TEX_UV] != null \
@@ -1926,6 +2153,14 @@ static func _ready_key(item: String, v: int) -> bool:
 ## wait for the main thread's rendering server to sync (a frame), so it is synced while waiting: a plain
 ## wait_for_task_completion here would never return.
 static func wait_all() -> void:
+	_lod_queue.clear()
+	_lod_wanted.clear()
+	for id: int in _lod_jobs.keys():
+		var job: Array = _lod_jobs[id]
+		var task := int(job[0])
+		if JobPool.task_done(task, "lods") or JobPool.started(task) or not JobPool.cancel(task):
+			JobPool.task_finish(task, "lods")
+	_lod_jobs.clear()
 	# Each with its result's holder (_hold_off), kept till every wait is done: dropped here, outside the pool's lock.
 	var waits: Array = []
 	for key: String in _jobs.keys():
@@ -1978,6 +2213,7 @@ static func _finish_job(key: String) -> void:
 	if path != str(job[2]) or (ModelPacks.pbr(path) if path != "" else false) != bool(job[3]):
 		return
 	_cache[key] = job[1][0]
+	lod_ahead(job[1][0])
 	_paths[key] = path
 	_pbrs[key] = bool(job[3])
 	reads_later += 1

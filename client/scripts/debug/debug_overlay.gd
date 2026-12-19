@@ -43,6 +43,11 @@ const COUNT_EVERY := 0.5
 const SPIKE_PATH := "user://debug/spikes.log"
 const SPIKE_DEFAULT_MS := 33.0
 const SPIKE_MAX_BYTES := 8 * 1024 * 1024  # the log stops (one last line says so) past this
+## `--spike-log-rotate=off`: the cap counts the whole file, earlier sessions' lines too (appended), as before. On
+## (default): a log already over half the cap is moved to `<name>.1.log` (replacing the last one) when the log opens,
+## and the cap counts only this session's bytes, so a session's join is always kept whole.
+static var spike_rotate := Switches.on("--spike-log-rotate")
+var _spike_base := 0  # (the file's length when this session opened it)
 ## `--spike-render=off`: no render stages or draw calls on a spike line, the draw bucket as before.
 static var spike_render := Switches.on("--spike-render")
 ## `--spike-cam=off`: no camera, pipelines or CPU part on a spike line, no priority header (cam-spike F0).
@@ -109,11 +114,11 @@ var spike_log := false:
 		_sync_measure()
 		_update()
 var spike_ms := SPIKE_DEFAULT_MS
+var spike_path := SPIKE_PATH
 ## Lines written since the log was switched on (tests).
 var spike_lines := 0
 
-var _times := PackedFloat32Array()
-var _at := 0
+var _nat: RefCounted = null
 var _last_usec := 0
 var _plot := Control.new()
 var _text := Label.new()
@@ -151,11 +156,41 @@ var _spike_scripts := {}  # its marks: label -> usec
 var _spike_nodes := 0
 var _spike_before := {}  # the counters at the last frame's start
 var _probing_was_on := false
+## --spike-log-all[=<path>] (measuring only, off by default): every frame's marks and timed parts summed
+## over the run and written as a table (ms a frame, share of the scripts) to `spike_all_path`, rewritten every
+## SPIKE_ALL_EVERY s and when the log stops; the spike line itself names only the top 5.
+var spike_all_path := ""
+var _all_frames := 0
+var _all_frame_us := 0
+var _all_scripts_us := 0
+var _all_marks := {}  # label -> µs summed
+var _all_parts := {}  # "pt.<key>" / "world.<key>" / "*.us_*" -> µs summed
+var _all_counts := {}  # other counter deltas summed
+var _all_written := 0
+## --spike-log-all-skip=<s>: the sums start over once, this long after the log opened (the join's loading left out).
+var spike_all_skip := 0.0
+var _all_skipped := false
+## --spike-log-all-slow=<ms> (12 when not given): the frames whose scripts took this long or longer are summed
+## again on their own (the slow frames' table under the averages: what the slow frames spend their time on).
+var spike_all_slow_ms := 12.0
+var _slow_frames := 0
+var _slow_frame_us := 0
+var _slow_scripts_us := 0
+var _slow_marks := {}
+var _slow_parts := {}
+var _slow_counts := {}
+const SPIKE_ALL_EVERY := 10.0
+
+
+func _probes() -> RefCounted:
+	if _nat == null:
+		_nat = RenderStats.new_probes_native()
+	return _nat
 
 
 func _ready() -> void:
 	layer = 115
-	_times.resize(FRAMES)
+	_probes().ring_reset(FRAMES)
 	_plot.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_plot.position = Kit.pxv(12, 260)
 	_plot.size = Kit.pxv(360, 120)
@@ -355,6 +390,12 @@ func _setup_proc_marks() -> void:
 
 	# 4b. each add-on's node under the add-on host: its own bucket ("addon <id>")
 	_mark_addons()
+	# 4c. (--spike-log-all) the children of the busiest nodes too, a few levels down ("Hud>root>ui>Minimap")
+	if spike_all_path != "":
+		for parent: Node in parents:
+			for child: Node in parent.get_children():
+				if SPIKE_ALL_INSIDE.has(str(child.name)):
+					_mark_inside(child, str(child.name) + ">", int(SPIKE_ALL_INSIDE[str(child.name)]))
 
 	# 5. "World" before and "Animator" after Animator in main.world
 	if main.world != null and is_instance_valid(main.world):
@@ -429,39 +470,45 @@ func _proc_mark_hit(label: String) -> void:
 	if label != "__end__":
 		_proc_frame[label] = int(_proc_frame.get(label, 0)) + elapsed_usec
 	else:
-		var total_usec: int = 0
-		for k in _proc_frame:
-			var u: int = int(_proc_frame[k])
-			total_usec += u
-			var bucket_ms: float = float(u) / 1000.0
-			if not _proc_ema.has(k):
-				_proc_ema[k] = bucket_ms
-			else:
-				_proc_ema[k] = lerpf(float(_proc_ema[k]), bucket_ms, 0.15)
-		for k in _proc_ema.keys():
-			if not _proc_frame.has(k):
-				_proc_ema[k] = lerpf(float(_proc_ema[k]), 0.0, 0.15)
-		var total_ms: float = float(total_usec) / 1000.0
-		_note_peak(total_ms, now)
+		var res: Dictionary = _probes().proc_end_frame(_proc_frame, _proc_ema, _proc_total_ms,
+			_proc_has_sample, _proc_peak_ms, _proc_peak_cur, _proc_peak_at, now)
+		var total_ms := float(res.get("total_ms", 0.0))
+		_proc_total_ms = total_ms
+		_proc_has_sample = bool(res.get("has_sample", true))
+		_proc_peak_ms = float(res.get("peak_ms", 0.0))
+		_proc_peak_cur = float(res.get("peak_cur", 0.0))
+		_proc_peak_at = int(res.get("peak_at", 0))
 		if spike_log:
 			_spike_end = now
 			_spike_scripts = _proc_frame.duplicate()
 			(func() -> void: _spike_deferred = Time.get_ticks_usec()).call_deferred()
-		if not _proc_has_sample:
-			_proc_total_ms = total_ms
-			_proc_has_sample = true
-		else:
-			_proc_total_ms = lerpf(_proc_total_ms, total_ms, 0.15)
 
 
-## The scripts' slowest frame, a whole second at a time (Godot's own "process" peak is the main
-## thread's whole frame: scripts, deferred calls and the renderer's draw).
-func _note_peak(total_ms: float, now: int) -> void:
-	_proc_peak_cur = maxf(_proc_peak_cur, total_ms)
-	if now - _proc_peak_at >= 1000000:
-		_proc_peak_ms = _proc_peak_cur
-		_proc_peak_cur = 0.0
-		_proc_peak_at = now
+## --spike-log-all: nodes whose children get marks of their own, and how many levels down.
+const SPIKE_ALL_INSIDE := {"Hud": 4, "Fx": 2, "Movers": 2, "Input": 2, "Avatar": 2}
+
+
+## Marks after each process-priority-0 child of `node` (its subtree's time, less marks inside it), and one before the
+## first labelled "<prefix>(own)" (the node's own _process); `depth` levels down.
+func _mark_inside(node: Node, prefix: String, depth: int) -> void:
+	if depth <= 0 or node.get_child_count() == 0 or node is _ProcMark:
+		return
+	var kids: Array[Node] = []
+	for c: Node in node.get_children():
+		if not (c is _ProcMark):
+			kids.append(c)
+	if kids.is_empty() or kids.size() > 200:
+		return
+	var own := _create_mark(prefix + "(own)", 0)
+	node.add_child(own)
+	node.move_child(own, kids[0].get_index())
+	_proc_marks.append(own)
+	for c: Node in kids:
+		_mark_inside(c, prefix + str(c.name) + ">", depth - 1)
+		var m := _create_mark(prefix + str(c.name), 0)
+		node.add_child(m)
+		node.move_child(m, c.get_index() + 1)
+		_proc_marks.append(m)
 
 
 ## Marks for children of main and the game added since the marks were set up (added later in the
@@ -512,32 +559,36 @@ func _mark_addons() -> void:
 ## An add-on's id from its node's name (addon_host.gd: "Addon_" + id with "-" as "_"): "terrain_elevation"
 ## back to "terrain-elevation" (ids are lower-case words joined by "-").
 static func addon_id_of(node_name: String) -> String:
-	return node_name.trim_prefix(ADDON_NODE_PREFIX).replace("_", "-")
+	return RenderStats.probes_native().addon_id_of(node_name)
 
 
 # --- The spike log ------------------------------------------------------------------------------
 
 ## The threshold from --spike-log=<ms> (33 ms for --spike-log alone), or -1 when it isn't given.
 static func spike_arg_ms(args: PackedStringArray = Switches.args()) -> float:
-	for a: String in args:
-		if a == "--spike-log":
-			return SPIKE_DEFAULT_MS
-		if a.begins_with("--spike-log="):
-			var v := a.get_slice("=", 1)
-			return clampf(float(v), 1.0, 10000.0) if v.is_valid_float() else SPIKE_DEFAULT_MS
-	return -1.0
+	return RenderStats.probes_native().spike_arg_ms(args, SPIKE_DEFAULT_MS)
+
+
+## Custom path from --spike-log-path=<path>, or SPIKE_PATH when omitted/empty.
+static func spike_arg_path(args: PackedStringArray = Switches.args()) -> String:
+	return RenderStats.probes_native().spike_arg_path(args, SPIKE_PATH)
 
 
 func _spike_open() -> void:
-	DirAccess.make_dir_recursive_absolute(SPIKE_PATH.get_base_dir())
-	if FileAccess.file_exists(SPIKE_PATH):
-		_spike_file = FileAccess.open(SPIKE_PATH, FileAccess.READ_WRITE)
+	var path := spike_path if spike_path != "" else SPIKE_PATH
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path).get_base_dir())
+	if spike_rotate:
+		spike_rotate_file(path, SPIKE_MAX_BYTES / 2)
+	if FileAccess.file_exists(path):
+		_spike_file = FileAccess.open(path, FileAccess.READ_WRITE)
 		if _spike_file != null:
 			_spike_file.seek_end()
 	else:
-		_spike_file = FileAccess.open(SPIKE_PATH, FileAccess.WRITE)
+		_spike_file = FileAccess.open(path, FileAccess.WRITE)
+	_spike_base = _spike_file.get_length() if _spike_file != null and spike_rotate else 0
 	_probing_was_on = Probing.on
 	Probing.on = true
+	Probing.per_message = spike_all_path != ""
 	_spike_started = Time.get_ticks_usec()
 	_spike_prev_start = 0
 	_spike_before = _spike_counters()
@@ -562,15 +613,31 @@ func _spike_open() -> void:
 
 ## The spike log's second line: what the render part and the buckets mean on this thread model.
 static func spike_header(threaded: bool, has_rd: bool) -> String:
-	var out := "# render: draw calls view/shadow, the viewport's measured cpu/gpu ms"
-	out += ", stages cpu/gpu ms (the last frame the GPU finished)" if has_rd else ""
-	out += " (stages need Godot started with --gpu-profile)" if has_rd else " (no renderer here: none)"
-	if threaded:
-		out += "; render thread on: no draw bucket, \"wait for renderer\" is the main thread waiting for the render thread's last frame"
-	return out
+	return RenderStats.probes_native().spike_header(threaded, has_rd)
+
+
+## (--spike-log-rotate) Moves a log over `keep` bytes to `<path without .log>.1.log`, replacing an older one; true if
+## moved.
+static func spike_rotate_file(path: String, keep: int) -> bool:
+	if not FileAccess.file_exists(path):
+		return false
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return false
+	var n := f.get_length()
+	f.close()
+	if n <= keep:
+		return false
+	var abs_path := ProjectSettings.globalize_path(path)
+	var old_path := abs_path.get_basename() + ".1." + abs_path.get_extension()
+	if FileAccess.file_exists(old_path):
+		DirAccess.remove_absolute(old_path)
+	return DirAccess.rename_absolute(abs_path, old_path) == OK
 
 
 func _spike_close() -> void:
+	if spike_all_path != "":
+		_all_write()
 	if RenderingServer.frame_pre_draw.is_connected(_on_pre_draw):
 		RenderingServer.frame_pre_draw.disconnect(_on_pre_draw)
 		RenderingServer.frame_post_draw.disconnect(_on_post_draw)
@@ -579,6 +646,7 @@ func _spike_close() -> void:
 		_spike_file.close()
 		_spike_file = null
 	Probing.on = _probing_was_on
+	Probing.per_message = false
 
 
 func _on_pre_draw() -> void:
@@ -592,7 +660,7 @@ func _on_post_draw() -> void:
 func _spike_write(line: String) -> void:
 	if _spike_file == null:
 		return
-	if _spike_file.get_length() > SPIKE_MAX_BYTES:
+	if _spike_file.get_length() - _spike_base > SPIKE_MAX_BYTES:
 		_spike_file.store_line("# spike log full (%d MB): stopped" % (SPIKE_MAX_BYTES >> 20))
 		_spike_file.close()
 		_spike_file = null
@@ -622,6 +690,8 @@ func _spike_frame_start(now: int) -> void:
 		rs = RenderStats.read(get_viewport().get_viewport_rid() if get_viewport() != null else RID())
 		steps = RenderStats.steps()
 	var cam_part := _spike_cam_part(now - prev) if spike_cam and prev > 0 else ""
+	if spike_all_path != "" and prev > 0 and _spike_end > prev:
+		_all_add(now - prev, _spike_end - prev, _spike_scripts, _spike_deltas(_spike_before, after))
 	if prev > 0 and _spike_end > prev and float(now - prev) >= spike_ms * 1000.0:
 		spike_lines += 1
 		var render := ""
@@ -638,6 +708,134 @@ func _spike_frame_start(now: int) -> void:
 	Probing.slowest_message = ["", 0]
 
 
+## --spike-log-all's path (empty when not given; `--spike-log-all` alone: user://debug/spikes-all.txt).
+static func spike_all_arg(args: PackedStringArray = Switches.args()) -> String:
+	for a: String in args:
+		if a == "--spike-log-all":
+			return "user://debug/spikes-all.txt"
+		if a.begins_with("--spike-log-all="):
+			var p := a.substr(16).strip_edges()
+			return p if p != "" else "user://debug/spikes-all.txt"
+	return ""
+
+
+## --spike-log-all-skip=<s> (0 when not given).
+static func spike_all_skip_arg(args: PackedStringArray = Switches.args()) -> float:
+	for a: String in args:
+		if a.begins_with("--spike-log-all-skip="):
+			return maxf(0.0, float(a.get_slice("=", 1)))
+	return 0.0
+
+
+## --spike-log-all-slow=<ms> (12 when not given).
+static func spike_all_slow_arg(args: PackedStringArray = Switches.args()) -> float:
+	for a: String in args:
+		if a.begins_with("--spike-log-all-slow="):
+			return maxf(0.1, float(a.get_slice("=", 1)))
+	return 12.0
+
+
+## One frame into --spike-log-all's sums (`frame_us` start to start, `scripts_us` start to the scripts' end).
+func _all_add(frame_us: int, scripts_us: int, scripts: Dictionary, deltas: Dictionary) -> void:
+	if not _all_skipped and spike_all_skip > 0.0 and Time.get_ticks_usec() - _spike_started >= int(spike_all_skip * 1000000.0):
+		_all_skipped = true
+		spike_all_reset()
+	_all_frames += 1
+	_all_frame_us += frame_us
+	_all_scripts_us += scripts_us
+	var slow := scripts_us >= int(spike_all_slow_ms * 1000.0)
+	if slow:
+		_slow_frames += 1
+		_slow_frame_us += frame_us
+		_slow_scripts_us += scripts_us
+	for k in scripts:
+		_all_marks[k] = int(_all_marks.get(k, 0)) + int(scripts[k])
+		if slow:
+			_slow_marks[k] = int(_slow_marks.get(k, 0)) + int(scripts[k])
+	for k: String in deltas:
+		var v := int(deltas[k])
+		var part := k.begins_with("pt.") or k.begins_with("world.") or k.get_slice(".", 1).begins_with("us_")
+		if part:
+			_all_parts[k] = int(_all_parts.get(k, 0)) + v
+		else:
+			_all_counts[k] = int(_all_counts.get(k, 0)) + v
+		if slow:
+			if part:
+				_slow_parts[k] = int(_slow_parts.get(k, 0)) + v
+			else:
+				_slow_counts[k] = int(_slow_counts.get(k, 0)) + v
+	var now := Time.get_ticks_usec()
+	if now - _all_written >= int(SPIKE_ALL_EVERY * 1000000.0):
+		_all_written = now
+		_all_write()
+
+
+## Forgets the sums (a measuring tool's settle time over: `/spike-all-reset` in the belt truth commands or a test).
+func spike_all_reset() -> void:
+	_all_frames = 0
+	_all_frame_us = 0
+	_all_scripts_us = 0
+	_all_marks.clear()
+	_all_parts.clear()
+	_all_counts.clear()
+	_slow_frames = 0
+	_slow_frame_us = 0
+	_slow_scripts_us = 0
+	_slow_marks.clear()
+	_slow_parts.clear()
+	_slow_counts.clear()
+
+
+func _all_write() -> void:
+	if spike_all_path == "":
+		return
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(spike_all_path).get_base_dir())
+	var f := FileAccess.open(spike_all_path, FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_string(spike_all_text(_all_frames, _all_frame_us, _all_scripts_us, _all_marks, _all_parts, _all_counts))
+	f.store_string("\n# slow frames: scripts %.1f ms or more: %d of %d frames (%.2f%%); ms per slow frame below\n" % [
+		spike_all_slow_ms, _slow_frames, _all_frames, 100.0 * _slow_frames / maxf(1.0, _all_frames)])
+	var slow := spike_all_text(_slow_frames, _slow_frame_us, _slow_scripts_us, _slow_marks, _slow_parts, _slow_counts)
+	f.store_string(slow.replace("\nmark\t", "\nslow-mark\t").replace("\npart\t", "\nslow-part\t"))
+	f.close()
+
+
+## The summary's text (static for the tests): per mark and per part ms a frame and share of the scripts' time,
+## slowest first; counts a second. Parts are timed inside marks (a part's time is also in its mark's).
+static func spike_all_text(frames: int, frame_us: int, scripts_us: int, marks: Dictionary, parts: Dictionary,
+		counts: Dictionary) -> String:
+	var n := maxi(1, frames)
+	var secs := maxf(0.001, frame_us / 1000000.0)
+	var out := "# spike-log-all: %d frames, %.1f s, frame %.3f ms, scripts %.3f ms a frame\n" % [frames, secs,
+		frame_us / 1000.0 / n, scripts_us / 1000.0 / n]
+	var lines: Array = []
+	for k in marks:
+		lines.append([str(k), int(marks[k])])
+	lines.sort_custom(func(x: Array, y: Array) -> bool: return int(x[1]) > int(y[1]))
+	out += "# marks (system buckets): ms/frame, share of scripts\n"
+	var sum := 0
+	for l: Array in lines:
+		sum += int(l[1])
+		out += "mark\t%s\t%.3f\t%.1f%%\n" % [l[0], int(l[1]) / 1000.0 / n, 100.0 * int(l[1]) / maxf(1.0, scripts_us)]
+	out += "mark\t(sum)\t%.3f\t%.1f%%\n" % [sum / 1000.0 / n, 100.0 * sum / maxf(1.0, scripts_us)]
+	var pl: Array = []
+	for k in parts:
+		pl.append([str(k), int(parts[k])])
+	pl.sort_custom(func(x: Array, y: Array) -> bool: return int(x[1]) > int(y[1]))
+	out += "# parts (timed inside the marks): ms/frame, share of scripts\n"
+	for l: Array in pl:
+		out += "part\t%s\t%.3f\t%.1f%%\n" % [l[0], int(l[1]) / 1000.0 / n, 100.0 * int(l[1]) / maxf(1.0, scripts_us)]
+	var cl: Array = []
+	for k in counts:
+		cl.append([str(k), int(counts[k])])
+	cl.sort_custom(func(x: Array, y: Array) -> bool: return int(x[1]) > int(y[1]))
+	out += "# counts: per second\n"
+	for l: Array in cl:
+		out += "count\t%s\t%.1f\n" % [l[0], int(l[1]) / secs]
+	return out
+
+
 ## [deferred calls and frees, draw, the rest] in µs after the scripts ended (`end`); draw -1 when the
 ## renderer didn't draw (headless: the frees are then in the rest). `threaded` (the render thread on, the
 ## spike log's render part on): [deferred calls and frees, wait for renderer, the rest]: the draw runs on the
@@ -645,14 +843,7 @@ func _spike_frame_start(now: int) -> void:
 ## the main thread waits for the render thread's last frame (RenderingServer.sync); the wait is -1 when
 ## nothing was drawn (headless).
 static func spike_split(end: int, deferred: int, pre: int, post: int, now: int, threaded := false) -> Array:
-	var deferred_end := deferred if deferred > end and deferred <= now else end
-	if threaded:
-		if pre >= deferred_end and pre > end and pre <= now:
-			return [deferred_end - end, pre - deferred_end, now - pre]
-		return [deferred_end - end, -1, now - deferred_end]
-	if pre > end and post > pre and post <= now:
-		return [pre - end, post - pre, now - post]
-	return [deferred_end - end, -1, now - deferred_end]
+	return RenderStats.probes_native().spike_split(end, deferred, pre, post, now, threaded)
 
 
 const ViewAhead := preload("res://scripts/world/view_ahead.gd")
@@ -715,37 +906,17 @@ func _spike_cam_part(frame_us: int) -> String:
 ## thread's CPU time over the frame (-1 without the native library; Windows counts it in scheduler ticks, about
 ## 15.6 ms, so a single frame's is coarse: 0 of a 113 ms frame is the thread stood still, 16 of 20 is working).
 static func spike_cam_text(mode: String, speed: float, cut: bool, pipelines: int, cpu_ms: float, wall_ms: float) -> String:
-	var out := "cam %s %s%s" % [mode, "-" if speed < 0.0 else "%.0f" % speed, " cut" if cut else ""]
-	out += ", pipelines %d" % pipelines
-	if cpu_ms >= 0.0:
-		out += ", cpu %.1f of %.1f ms" % [cpu_ms, wall_ms]
-	return out
+	return RenderStats.probes_native().spike_cam_text(mode, speed, cut, pipelines, cpu_ms, wall_ms)
 
 
 ## A spike line's render part: `rs` RenderStats.read()'s numbers, `stages` RenderStats.stages() (empty
 ## without --gpu-profile).
 static func spike_render_part(rs: Dictionary, stages: Array) -> String:
-	var out := "render draws %d/%d" % [int(rs.get("view_draws", 0)), int(rs.get("shadow_draws", 0))]
-	if rs.has("cpu_ms") or rs.has("gpu_ms"):
-		out += ", viewport %.1f/%.1f" % [float(rs.get("cpu_ms", 0.0)), float(rs.get("gpu_ms", 0.0))]
-	if not stages.is_empty():
-		var parts := PackedStringArray()
-		for st: Array in stages:
-			parts.append("%s %.1f/%.1f" % [st[0], float(st[1]), float(st[2])])
-		out += ", stages " + ", ".join(parts)
-	return out
+	return RenderStats.probes_native().spike_render_part(rs, stages)
 
 
 func _spike_deltas(a: Dictionary, b: Dictionary) -> Dictionary:
-	var out := {}
-	for group in b:
-		var da: Dictionary = a.get(group, {})
-		var db: Dictionary = b[group]
-		for k in db:
-			var d := int(db[k]) - int(da.get(k, 0))
-			if d != 0:
-				out["%s.%s" % [group, k]] = d
-	return out
+	return _probes().spike_deltas(a, b)
 
 
 ## One spike's line (static for the tests): times in µs, `scripts` label -> µs, `deltas` the
@@ -754,82 +925,12 @@ func _spike_deltas(a: Dictionary, b: Dictionary) -> Dictionary:
 ## counts ("" for none).
 static func spike_line(frame_us: int, scripts_us: int, split: Array, scripts: Dictionary, deltas: Dictionary,
 		nodes: int, at_s: float, threaded := false, render := "", cam := "") -> String:
-	var parts := PackedStringArray()
-	parts.append("t %.1fs frame %.1f ms: scripts %.1f, deferred+frees %.1f, %s %s, rest %.1f" % [at_s,
-		frame_us / 1000.0, scripts_us / 1000.0, int(split[0]) / 1000.0, "wait for renderer" if threaded else "draw",
-		"-" if int(split[1]) < 0 else "%.1f" % (int(split[1]) / 1000.0), int(split[2]) / 1000.0])
-	var top: Array = []
-	var by_addon: Array = []
-	var addons_us := 0
-	for k in scripts:
-		var key := str(k)
-		if key.begins_with(ADDON_MARK):
-			by_addon.append([key.trim_prefix(ADDON_MARK), int(scripts[k])])
-			addons_us += int(scripts[k])
-		elif key == ADDON_HOST_NAME:
-			addons_us += int(scripts[k])
-		else:
-			top.append([key, int(scripts[k])])
-	if addons_us > 0 or scripts.has(ADDON_HOST_NAME):
-		top.append([ADDON_HOST_NAME, addons_us])  # the whole bucket, as before the split
-	top.sort_custom(func(x: Array, y: Array) -> bool: return int(x[1]) > int(y[1]))
-	var tops := PackedStringArray()
-	for i in mini(5, top.size()):
-		tops.append("%s %.1f" % [top[i][0], int(top[i][1]) / 1000.0])
-	if not tops.is_empty():
-		parts.append("top " + ", ".join(tops))
-	by_addon.sort_custom(func(x: Array, y: Array) -> bool: return int(x[1]) > int(y[1]))
-	var adds := PackedStringArray()
-	for i in mini(3, by_addon.size()):
-		if int(by_addon[i][1]) >= 100:
-			adds.append("%s %.1f" % [by_addon[i][0], int(by_addon[i][1]) / 1000.0])
-	if not adds.is_empty():
-		parts.append("addons " + ", ".join(adds))
-	var counts := PackedStringArray()
-	var times: Array = []
-	for k: String in deltas:
-		var v := int(deltas[k])
-		if k.begins_with("pt.") or k.begins_with("world.") or k.get_slice(".", 1).begins_with("us_"):
-			if v >= 1000:
-				times.append([k.get_slice(".", 1), v])
-		else:
-			counts.append("%s %d" % [k.get_slice(".", 1), v])
-	times.sort_custom(func(x: Array, y: Array) -> bool: return int(x[1]) > int(y[1]))
-	var ts := PackedStringArray()
-	for i in mini(6, times.size()):
-		ts.append("%s %.1f" % [times[i][0], int(times[i][1]) / 1000.0])
-	if not ts.is_empty():
-		parts.append("parts " + ", ".join(ts))
-	counts.sort()
-	counts.append("nodes %+d" % nodes)
-	parts.append("counts " + ", ".join(counts))
-	var msg := Probing.slowest_message
-	if msg[0] != "":
-		parts.append("slowest message %s %.1f" % [msg[0], int(msg[1]) / 1000.0])
-	if render != "":
-		parts.append(render)
-	if cam != "":
-		parts.append(cam)
-	return " | ".join(parts)
+	return RenderStats.probes_native().spike_line(frame_us, scripts_us, split, scripts, deltas,
+		nodes, at_s, threaded, render, cam, Probing.slowest_message)
 
 
 func _top_scripts_line() -> String:
-	var items: Array = []
-	for k in _proc_ema:
-		var ms: float = float(_proc_ema[k])
-		if ms >= 0.05:
-			items.append([str(k), ms])
-	if items.is_empty():
-		return ""
-	items.sort_custom(func(a: Array, b: Array) -> bool:
-		return float(a[1]) > float(b[1])
-	)
-	var count: int = mini(5, items.size())
-	var parts := PackedStringArray()
-	for i in count:
-		var entry: Array = items[i]
-		parts.append("%s %.1f" % [str(entry[0]), float(entry[1])])
-	return "Top scripts (ms): " + " | ".join(parts)
+	return _probes().top_scripts_line(_proc_ema)
 
 
 func _update() -> void:
@@ -855,8 +956,7 @@ func _process(delta: float) -> void:
 		_mark_new_children()
 	var now := Time.get_ticks_usec()
 	if _last_usec > 0:
-		_times[_at] = (now - _last_usec) / 1000.0
-		_at = (_at + 1) % FRAMES
+		_probes().ring_push((now - _last_usec) / 1000.0)
 	_last_usec = now
 	if graph:
 		_plot.queue_redraw()
@@ -876,21 +976,14 @@ func _draw_graph() -> void:
 	for line in [[16.7, Color(0.49, 0.77, 0.42, 0.8)], [33.3, Color(0.95, 0.6, 0.18, 0.8)]]:
 		var y := size.y * (1.0 - float(line[0]) / SCALE_MS)
 		_plot.draw_line(Vector2(0, y), Vector2(size.x, y), line[1], 1.0)
-	var points := PackedVector2Array()
-	var sorted := PackedFloat32Array()
-	for i in FRAMES:
-		var ms := _times[(_at + i) % FRAMES]
-		if ms <= 0.0:
-			continue
-		sorted.append(ms)
-		points.append(Vector2(size.x * i / float(FRAMES - 1), size.y * (1.0 - minf(ms, SCALE_MS) / SCALE_MS)))
+	var plot: Dictionary = _probes().ring_plot_data(size.x, size.y, SCALE_MS)
+	var points: PackedVector2Array = plot.get("points", PackedVector2Array())
 	if points.size() > 1:
 		_plot.draw_polyline(points, Color(1.0, 0.9, 0.75), 1.5)
-	if sorted.is_empty():
+	if not bool(plot.get("has_data", false)):
 		return
-	sorted.sort()
 	var font := Kit.font("semibold")
-	var text := "frame p50 %.1f  p99 %.1f  worst %.1f ms" % [sorted[sorted.size() / 2], sorted[mini(sorted.size() - 1, int(sorted.size() * 0.99))], sorted[-1]]
+	var text := str(plot.get("text", ""))
 	_plot.draw_string(font, Vector2(Kit.px(6), Kit.px(16)), text, HORIZONTAL_ALIGNMENT_LEFT, -1, Kit.px(13), Color(1, 1, 1))
 
 
@@ -1053,8 +1146,4 @@ static func _prop_bool(obj: Object, prop: String, fallback := false) -> bool:
 
 
 static func _big(n: int) -> String:
-	if n >= 1000000:
-		return "%.2f M" % (n / 1000000.0)
-	if n >= 1000:
-		return "%.1f k" % (n / 1000.0)
-	return str(n)
+	return RenderStats.probes_native().format_big(n)

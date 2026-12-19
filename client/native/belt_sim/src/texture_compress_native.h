@@ -34,9 +34,18 @@ public:
 	PackedByteArray compress_bc3(const PackedByteArray &p_rgba_bytes, int p_width, int p_height,
 			bool p_generate_mipmaps = true) const;
 
+	// Compresses RGBA8 base image bytes (width * height * 4) to BC5 / RGTC_RG (16 bytes per 4x4 block:
+	// two BC4 channels for R and G). When generate_mipmaps is true, builds 2x2 box-filtered mip levels
+	// down to 1x1 into a contiguous buffer matching Godot's Image.FORMAT_RGTC_RG layout.
+	PackedByteArray compress_bc5(const PackedByteArray &p_rgba_bytes, int p_width, int p_height,
+			bool p_generate_mipmaps = true) const;
+
 	// Compresses an Image to Image.FORMAT_DXT1 (alpha=false) or Image.FORMAT_DXT5 (alpha=true).
 	// Preserves existing mipmaps if present, or generates box-filtered mipmaps if generate_mipmaps is true.
 	Ref<Image> compress_image(const Ref<Image> &p_img, bool p_alpha = false, bool p_generate_mipmaps = true) const;
+
+	// Compresses an Image to Image.FORMAT_RGTC_RG (BC5, R and G channels).
+	Ref<Image> compress_image_bc5(const Ref<Image> &p_img, bool p_generate_mipmaps = true) const;
 
 	// Expected byte count for a DXT1 (alpha=false) or DXT5 (alpha=true) texture (with or without mipmaps).
 	int64_t expected_size(int p_width, int p_height, bool p_alpha = false, bool p_mipmaps = true) const;

@@ -39,6 +39,7 @@ uniform vec3 sky_tint : source_color = vec3(0.50, 0.62, 0.72);
 
 varying vec2 world_xz;
 varying float world_y;
+varying vec3 hill_normal;
 
 #ifdef LOD_MASKED
 float lod_mask_level(vec2 xz) {
@@ -108,6 +109,7 @@ void vertex() {
 	}
 	world_xz = world_pre.xz;
 	world_y = (MODEL_MATRIX * vec4(local_v, 1.0)).y;
+	hill_normal = (vkind == 3) ? ground_n(world_pre.xz) : vec3(0.0, 1.0, 0.0);
 	// A cliff's block (kind 4) seated as the near cliff models are (ground_lift_cliff): its foot on the low
 	// ground, its top at the near rock's, never under the high ground. Lifted by the terraced ground it
 	// stood a whole block over the plateau's edge. --cliff-fit=off: by the ground, as before.
@@ -155,7 +157,7 @@ void fragment() {
 	NORMAL = dot(n, VIEW) < 0.0 ? -n : n;
 	float up = clamp((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).y, 0.0, 1.0);
 	if (kind == 3 && up > 0.5) {
-		vec3 gn = ground_n(world_xz);
+		vec3 gn = normalize(hill_normal);
 		NORMAL = normalize((VIEW_MATRIX * vec4(gn, 0.0)).xyz);
 		up = clamp(gn.y, 0.0, 1.0);
 	}

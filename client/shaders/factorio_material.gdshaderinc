@@ -213,10 +213,16 @@ uniform bool activity_glow = false;
 // Movers are single MeshInstance3Ds with no INSTANCE_CUSTOM: vehicle_anim.gd sets their glow
 // here instead (0 to 1; below 0, INSTANCE_CUSTOM.a as for buildings).
 instance uniform float f3d_glow = -1.0;
-// The colour a player painted a train or stop (movers.gd sets it; white leaves the model as it is).
+// The colour a player painted a train or stop (movers.gd / chunk_view.gd set it; white leaves the model as it is).
+// A vec3 as before Q20: the vec4 + emission-texture branch stalled world builds in a window (rel/0.3.3 bisect).
 instance uniform vec3 f3d_paint : source_color = vec3(1.0);
-// Painted from this height in the model up (Factorio paints only a train stop's top).
+// > -500: legacy multiply tint from this height up (--train-paint=old); -1500..-500: chroma-masked red recolor (Q20);
+// <= -1500: ochre/orange turret armor recolor (P8).
 instance uniform float f3d_paint_from = -1000.0;
+// Shared across every turret batch. Linear RGB, like the character shader's source_color.
+global uniform vec3 f3d_turret_paint;
+uniform bool use_turret_mask = false;
+uniform sampler2D turret_mask : hint_default_black, filter_linear_mipmap_anisotropic, repeat_enable;
 // A level of detail cross-fading with the one before (chunk_view.gd update_lods): 1 drawn whole;
 // 0-1 fading in, drawn where the screen-door pattern is under it; 2-3 fading out, drawn where it
 // isn't under the value less 2. The two levels of a switch take the same value, so together they
@@ -671,6 +677,8 @@ global uniform float f3d_look_texture_metal;
 // (--pack-shading=factorio, Settings > Graphics > Advanced). And the look's balance on a "pbr" pack's
 // pictures (looks.gd "texture_light": sides, tops; (1, 1) as Godot's material draws them).
 global uniform float f3d_pack_shading;
+// 1: the weathering noise is only worked out where a weight reads it (--material-alu-opt=off: 0, always).
+global uniform float f3d_alu_opt;
 global uniform vec2 f3d_look_texture_light;
 // The share of a "pbr" pack's metal drawn (looks.gd "pbr_metal", 1 by default since pbr-standard step 3, with the
 // neutral reflection, pbr_env.gdshaderinc, to reflect; --pbr-metal=0.1 is 0.2.2's).
@@ -729,6 +737,7 @@ varying vec2 anim_pos_xz;
 // frame, 3 texels a bone and a row a frame; each vertex's four bones and weights in CUSTOM3.
 uniform sampler2D bake_tex : filter_nearest;
 uniform int bake_frames = 0;
+uniform int bake_fixed_joints = 0;
 // A bone whose axes turn further than acos(bake_snap) between two frames is shown at the nearer one, not
 // mixed (model_skin.gd SNAP, shown()); -2 always mixes (--baked-anim=old).
 uniform float bake_snap = 0.866;
@@ -1258,6 +1267,12 @@ void vertex() {
 	// Machines' moving parts, also after the sprite was projected from the rest pose.
 	if ((anim_mode == 8 || anim_mode == 9) && timed) {
 		anim_baked(VERTEX, NORMAL, INSTANCE_CUSTOM, CUSTOM3);
+		// Cancel the CPU instance turn on the rigid lift assembly only.
+		if (bake_fixed_joints != 0 && (bake_fixed_joints & (1 << int(CUSTOM3.x))) != 0) {
+			vec3 up_axis = vec3(0.0, 1.0, 0.0);
+			VERTEX = rig_turn(VERTEX, up_axis, -INSTANCE_CUSTOM.r);
+			NORMAL = rig_turn(NORMAL, up_axis, -INSTANCE_CUSTOM.r);
+		}
 		world_y = (MODEL_MATRIX * vec4(VERTEX, 1.0)).y;
 	} else if (anim_mode > 0 && timed) {
 		anim_vertex(VERTEX, NORMAL, INSTANCE_CUSTOM);
@@ -1373,6 +1388,10 @@ void fragment() {
 	vec3 obj_dx = dFdx(obj_pos);
 	vec3 obj_dy = dFdy(obj_pos);
 #endif
+#ifndef F3D_NO_DISCARD
+	// Left out of the opaque variant (opaque_fade.gd, --opaque-early-z): a shader that can discard loses
+	// early-Z, the depth pre-pass and the shadow fast paths, so a material only wears this while a level
+	// of it cross-fades or a silo door clips (opaque_fade.gd swaps its shader for the whole that has it).
 	// A level of detail cross-fading (f3d_lod_fade): a 4x4 Bayer screen door. Shadows stay whole
 	// (the level fading out casts none).
 	// Values past 10 are a timed fade (zoom_lod.gd: a far chunk's merge or unmerge): 10 + the start on
@@ -1396,6 +1415,7 @@ void fragment() {
 	if (anim_clip_center.z > 0.0 && length(anim_pos_xz - anim_clip_center.xy) > anim_clip_center.z) {
 		discard;
 	}
+#endif
 #ifdef LEAF_CUT
 	float leaf_shade = 1.0;
 	vec3 leaf_rgb = vec3(1.0);
@@ -1457,9 +1477,11 @@ void fragment() {
 #else
 	vec3 p = obj_pos + vec3(inst_seed * 37.0, 0.0, inst_seed * 53.0) + part * 11.0;
 
-	float patches = fbm3d(p * 2.3, pixel * 2.3);
-	float fine = vnoise3_fading(p * 23.0, pixel * 23.0);
-	float mid = vnoise3(p * 7.0 + 5.0);
+	// Worked out below, once this fragment's weathering is known (--material-alu-opt): a textured "pbr"
+	// model carries its own wear and has all of it at zero, and needs none of these.
+	float patches = 0.5;
+	float fine = 0.5;
+	float mid = 0.5;
 #endif
 	// This fragment's material: the uniforms, or its row of the model's table (material_rows).
 	vec4 m_albedo = albedo;
@@ -1696,19 +1718,75 @@ void fragment() {
 			}
 		}
 	}
+	bool cw_detail = cliff_wall && !merged;
+	float cw_h = 0.5;
+	float cw_top_w = 0.0;
+	if (cw_detail) {
+		vec3 cp = p;
+		cw_top_w = smoothstep(0.45, 0.82, abs(n.y));
+		float cw_strata = vnoise3_fading(vec3(cp.x * 0.75, cp.y * 4.2, cp.z * 0.75), pixel * 4.2);
+		float cw_rfbm = fbm3d(cp * 2.6 + 4.1, pixel * 2.6);
+		float cw_peb = vnoise3_fading(cp * 9.5 + 11.7, pixel * 9.5);
+		float cw_fiss = smoothstep(0.62, 0.88, abs(vnoise3_fading(vec3(cp.x * 2.2, cp.y * 0.55, cp.z * 2.2) + 9.3, pixel * 2.2) - 0.5) * 2.0);
+		float cw_slab = vnoise3_fading(cp * 1.8 + 2.7, pixel * 1.8);
+		float cw_side_h = clamp(0.48 * cw_strata + 0.34 * cw_rfbm + 0.18 * cw_peb - 0.32 * cw_fiss, 0.0, 1.0);
+		float cw_top_h = clamp(0.44 * cw_slab + 0.32 * cw_peb + 0.24 * cw_rfbm - 0.22 * cw_fiss * 0.65, 0.0, 1.0);
+		cw_h = mix(cw_side_h, cw_top_h, cw_top_w);
+		float cw_mod = mix(0.68, 1.18, cw_h);
+		col *= cw_mod;
+	}
+	if (!IN_SHADOW_PASS) {
+		vec3 cw_dpdx = dFdx(VERTEX);
+		vec3 cw_dpdy = dFdy(VERTEX);
+		float cw_dhdx = dFdx(cw_h);
+		float cw_dhdy = dFdy(cw_h);
+		if (cw_detail) {
+			vec3 surf_n = normalize(NORMAL);
+			vec3 r1 = cross(cw_dpdy, surf_n);
+			vec3 r2 = cross(surf_n, cw_dpdx);
+			float det = dot(cw_dpdx, r1);
+			if (abs(det) > 1e-8) {
+				vec3 grad = f3d_finite((cw_dhdx * r1 + cw_dhdy * r2) / det, vec3(0.0));
+				float bump_k = mix(0.055, 0.042, cw_top_w);
+				vec3 delta = grad * bump_k;
+				float dlen = length(delta);
+				if (dlen > 0.55) {
+					delta *= 0.55 / dlen;
+				}
+				NORMAL = normalize(surf_n - delta);
+			}
+		}
+	}
 #endif
 	vec4 wear = mix(vec4(1.0), m_wear, pc);
+#ifndef LEAF_CUT
+	// The weathering noise (40 hash13 calls): each of its readers below is multiplied by a weight that is
+	// zero for a textured model (OWN_LOOK) and for most emissive parts; with none of them on it is the same
+	// 0.5 whatever it is, so it isn't worked out. `f3d_alu_opt` 0 (--material-alu-opt=off): always.
+	bool noise_needed = f3d_alu_opt < 0.5 || m_grain != 0.0 || org_detail || belt_chevron.a > 0.0
+		|| (wear.x != 0.0 && (m_rust.a != 0.0 || m_streaks != 0.0))
+		|| (wear.y != 0.0 && m_edge.a != 0.0)
+		|| (wear.z != 0.0 && m_grime.a != 0.0)
+		|| (wear.w != 0.0 && m_dust.a != 0.0);
+	if (noise_needed) {
+		patches = fbm3d(p * 2.3, pixel * 2.3);
+		fine = vnoise3_fading(p * 23.0, pixel * 23.0);
+		mid = vnoise3(p * 7.0 + 5.0);
+	}
+#endif
 	// Part colours are the sprite's paint as it looks, metal and all: drawn mostly as diffuse paint
 	// (as the projected sprite is), or the sky's reflection would grey them.
 	// Little specular either: the sun's highlight on tops and domes read as a lighter colour.
 	float paint = mp ? 0.0 : pc;
 	float rough = mix(m_rough, 0.85, paint);
 	float metal = m_metal * mix(1.0, 0.1, paint);
+	float authored_metal = 1.0;
 	if (mp) {
 		metal = m_metal * f3d_look_pbr_metal;
 	}
 	if (use_orm_tex && !merged) {
 		vec3 orm = orm_nearest ? texture(orm_tex_nearest, tuv).rgb : texture(orm_tex, tuv).rgb;
+		authored_metal = orm.b;
 		rough = roughness * orm.g;
 		metal = metallic * orm.b * (mp ? f3d_look_pbr_metal : f3d_look_texture_metal);
 	}
@@ -1723,7 +1801,11 @@ void fragment() {
 		}
 	}
 	if (use_normal_tex && !merged) {
-		vec3 nm = texture(normal_tex, tuv).rgb * 2.0 - 1.0;
+		vec3 raw_nm = texture(normal_tex, tuv).rgb;
+		vec3 nm = raw_nm * 2.0 - 1.0;
+		if (raw_nm.b < 0.001) {
+			nm.z = sqrt(max(0.0, 1.0 - dot(nm.xy, nm.xy)));
+		}
 		nm.xy *= normal_scale;
 		// Cotangent frame from the UVs' screen slopes (no tangents needed); glTF's V runs down the
 		// picture while its green points up it, hence the bitangent's sign.
@@ -1874,6 +1956,9 @@ void fragment() {
 		float org_rough = m_organic == 2 ? mix(0.80, 0.60, var_k) : mix(0.90, 0.74, var_k);
 		rough = mix(org_rough, max(rough, org_rough), grime_amount * 0.5);
 	}
+	if (cw_detail) {
+		rough = mix(0.84, 0.98, 1.0 - cw_h * 0.65);
+	}
 
 	col *= belt_shade;
 	col = mix(col, belt_chevron.rgb * (0.9 + 0.2 * fine), chevron);
@@ -1885,7 +1970,42 @@ void fragment() {
 	// reads about as Factorio's sprites shade theirs.
 	float shade = m_ao > 1.0 ? pow(ao, m_ao) : mix(1.0, ao, m_ao);
 	ALBEDO = col * mix(1.0, shade, 0.65);
-	ALBEDO *= mix(vec3(1.0), f3d_paint * 1.4, 0.6 * step(dot(f3d_paint, vec3(1.0)), 2.99) * step(f3d_paint_from, obj_pos.y));
+	bool turret_paint = f3d_paint_from <= -1500.0;
+	if (turret_paint || dot(f3d_paint, vec3(1.0)) < 2.99) {
+		if (f3d_paint_from > -500.0) {
+			ALBEDO *= mix(vec3(1.0), f3d_paint * 1.4, 0.6 * step(f3d_paint_from, obj_pos.y));
+		} else {
+			// Glowing sub-materials keep their colour; whole-surface materials with an emission
+			// texture (locomotives, stops) are still painted on their red body (their bright
+			// emission pixels keep their glow via EMISSION below, with no extra texture read here).
+			bool f3d_emissive = !(use_emission_tex && !merged) && (m_glow || m_paint_glow || dot(m_emission, vec3(1.0)) > 0.01);
+			if (!f3d_emissive) {
+				float f3d_cmax = max(ALBEDO.r, max(ALBEDO.g, ALBEDO.b));
+				if (turret_paint && use_turret_mask) {
+					// Artist mask is linear coverage. Keep baked dirt and wear in the original albedo.
+					ALBEDO *= mix(vec3(1.0), f3d_turret_paint, texture(turret_mask, UV).r);
+				} else if (turret_paint) {
+					// Turrets bake player-tint armor as warm ochre/orange (linear r > g > b):
+					// match (r - b) / max(cmax, 0.02) while excluding green/yellow-green and steel grey.
+					float f3d_ochre_dom = (ALBEDO.r - ALBEDO.b) / max(f3d_cmax, 0.02);
+					float f3d_hue = smoothstep(0.05, 0.30, (ALBEDO.r - ALBEDO.g) / max(ALBEDO.r - ALBEDO.b, 0.0001));
+					float f3d_ochre_mask = smoothstep(0.24, 0.44, f3d_ochre_dom) * smoothstep(0.015, 0.05, ALBEDO.r) * step(ALBEDO.g, ALBEDO.r) * f3d_hue;
+					float f3d_turret_lum = clamp(ALBEDO.r / 0.35, 0.0, 1.6);
+					ALBEDO = mix(ALBEDO, f3d_turret_paint * f3d_turret_lum, f3d_ochre_mask);
+					// Zenith's white painted plates share a surface with polished steel. Gate on
+					// the unscaled metallic map so the chosen lighting preset never tints the hardware.
+					float white = min(part_rgb.r, min(part_rgb.g, part_rgb.b));
+					float white_mask = smoothstep(0.28, 0.62, white) * (1.0 - smoothstep(0.15, 0.80, authored_metal));
+					ALBEDO *= mix(vec3(1.0), f3d_turret_paint, white_mask);
+				} else {
+					float f3d_red_dom = (ALBEDO.r - max(ALBEDO.g, ALBEDO.b)) / max(f3d_cmax, 0.02);
+					float f3d_red_mask = smoothstep(0.32, 0.58, f3d_red_dom) * smoothstep(0.015, 0.05, ALBEDO.r);
+					float f3d_paint_lum = clamp(ALBEDO.r / 0.55, 0.0, 1.6);
+					ALBEDO = mix(ALBEDO, f3d_paint * f3d_paint_lum, f3d_red_mask);
+				}
+			}
+		}
+	}
 #ifdef LEAF_CUT
 	ALBEDO *= leaf_shade * leaf_rgb * leaf_tint;
 	// Polluted trees as Factorio draws them: first greyed, then the grey-brown of dead leaves.

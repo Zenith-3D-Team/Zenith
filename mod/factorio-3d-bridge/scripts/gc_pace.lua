@@ -22,8 +22,18 @@ local M = {}
 -- its sweep as far less work than it is (one step of 500 KB freed 50 MB of dead tables, 10-26 ms). The values
 -- are module-local (`/c` can try others: measuring).
 local T = { pause = 2, mult = 2, floor_kb = 256, burst = 3, step = 8, free = 2, free_min = 1024, most = 4000,
-  sweep_calls = 0, sweep_free = 4 }
+  sweep_calls = 0, sweep_free = 4, pause_short = 1.25 }
 M.T = T
+-- (gc_short, `/f3d-perf gc_short`, on; control.lua sets it each tick: a cycle starts once the heap is T.pause_short
+-- times what is live, not T.pause. Two ticks of each cycle cannot be paced: its atomic step (Lua 5.2 marks what is left
+-- in one step, with every object to be finalized) and its last (every finalizer still pending runs in the call that ends
+-- the cycle). Both grow with the game objects the cycle found dead (the bridge reads them by the thousand: a belt's items
+-- are LuaItemStacks), so with the heap let double they took 55-87 ms each at -62,-26 (the laptop UPS round). Shorter
+-- cycles find fewer each: more, smaller spikes; the live heap marked more often. Off: T.pause, as before.)
+M.short = false
+local function pause_now()
+  return M.short and T.pause_short or T.pause
+end
 local EMA = 0.1
 -- The heap past AHEAD times what cycles' ends left it (about what is live): the tick's budgets
 -- double, and again for each further AHEAD (it fell behind).
@@ -108,7 +118,7 @@ function M.tick(on)
   end
   -- (T.pause > 0: the next cycle waits till the heap is that many times what is live.)
   if waiting then
-    if kb < (base_kb or 0) * T.pause then
+    if kb < (base_kb or 0) * pause_now() then
       last_kb = kb
       return
     end
@@ -117,7 +127,7 @@ function M.tick(on)
   local work_max = math.max(T.floor_kb, math.min(grown, rate * T.burst)) * T.mult
   local free_max = math.max(T.free_min, rate * T.free)
   local over = base_kb and kb / base_kb or 1
-  local ahead = math.max(AHEAD, T.pause * 1.25)
+  local ahead = math.max(AHEAD, pause_now() * 1.25)
   while over > ahead do
     work_max, free_max, over = work_max * 2, free_max * 2, over / AHEAD
   end
@@ -149,14 +159,16 @@ function M.tick(on)
     end
   end
   M.counts.steps = M.counts.steps + n
+  -- (Tracing only: this tick's steps for the f3dgc line, control.lua.)
+  M.last_n, M.last_freed, M.last_done, M.last_sweep = n, freed, done, sweep_kb ~= nil
   M.counts.kb = M.counts.kb + work
   M.counts.freed = M.counts.freed + freed
   if done then
     M.counts.cycles = M.counts.cycles + 1
     -- (What is live: the heap now less what was made while it swept, none of which this cycle could free.)
-    local now = collectgarbage("count") - (sweep_kb or 0)
+    local now = math.max(1024, collectgarbage("count") - (sweep_kb or 0))
     sweep_kb = nil
-    waiting = T.pause > 0
+    waiting = pause_now() > 0
     -- (Down at once, up a quarter of the way a cycle: the live data grows as the square loads.)
     if not base_kb or now < base_kb then
       base_kb = now

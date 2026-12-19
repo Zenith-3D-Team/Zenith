@@ -58,6 +58,7 @@ func _run() -> void:
 	_test_replay_kinds()
 	_test_requeue_while_running()
 	_test_drain_head_again()
+	_test_bridge_lod_cap()
 
 	Bridge.capture = cap_was
 	TestEnv.clean()
@@ -1082,3 +1083,93 @@ func _test_drain_head_again() -> void:
 			check(first == ["same"], "drain head again off: the kept entries wait for the next drain, as before (%s)" % [first])
 		check(order == ["same", "R1", "R2"], "drain head again %s: everything handled once, in order (%s)" % [mode, order])
 		b.queue_free()
+
+
+## (--bridge-lod-cap=on|off) Caps unreliable "lod" messages to LOD_CAP_PER_FRAME (4) per frame when world_ready
+## without blocking non-"lod" messages behind them; off / replay_on / not world_ready drain uncapped; disconnect clears queue.
+func _test_bridge_lod_cap() -> void:
+	FrameBudget.reset()
+	var b: Node = _make_bridge()
+	b.lod_cap = true
+	var got_lod: Array = []
+	var got_other: Array = []
+	var on_msg := func(m: Dictionary) -> void:
+		var t := str(m.get("t", ""))
+		if t == "lod":
+			got_lod.append(int(m.get("cx", -1)))
+		else:
+			got_other.append(t)
+	b.message_received.connect(on_msg)
+
+	# Queue 10 "lod" messages followed by non-"lod" ("al", "sky", "bs")
+	var batch: Array = []
+	for i in 10:
+		batch.append({"t": "lod", "si": 1, "cx": i, "cy": 0, "none": 1})
+	batch.append({"t": "al", "k": 100})
+	batch.append({"t": "bs", "k": 100, "part": 1, "parts": 1})
+	b._route(batch, PackedInt32Array(), Time.get_ticks_usec())
+	FrameBudget.test_next_frame()
+	b._drain()
+	check(got_lod == [0, 1, 2, 3], "bridge-lod-cap=on: frame 1 drains 4 lods in FIFO order (%s)" % [got_lod])
+	check("al" in got_other and "bs" in got_other, "bridge-lod-cap=on: non-lod messages never blocked by lod cap (%s)" % [got_other])
+	check(b.waiting_count() == 6, "bridge-lod-cap=on: 6 lods remain queued (%d)" % b.waiting_count())
+
+	FrameBudget.test_next_frame()
+	b._drain()
+	check(got_lod == [0, 1, 2, 3, 4, 5, 6, 7], "bridge-lod-cap=on: frame 2 drains next 4 lods (%s)" % [got_lod])
+	FrameBudget.test_next_frame()
+	b._drain()
+	check(got_lod == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] and b.waiting_count() == 0,
+		"bridge-lod-cap=on: frame 3 drains remaining 2 lods (%s)" % [got_lod])
+
+	# Also works when "lod" arrives via _waiting (_queue path) with non-"lod" behind it
+	got_lod.clear()
+	got_other.clear()
+	var lines: Array = []
+	for i in 6:
+		lines.append(JSON.stringify({"t": "lod", "si": 1, "cx": 50 + i, "cy": 0, "none": 1}))
+	lines.append(JSON.stringify({"t": "sky", "n": 100}))
+	b._queue("\n".join(lines).to_utf8_buffer())
+	FrameBudget.test_next_frame()
+	b._drain()
+	check(got_lod == [50, 51, 52, 53] and got_other == ["sky"],
+		"bridge-lod-cap=on (_queue path): drains 4 lods + trailing sky without head-of-line block (%s, %s)" % [got_lod, got_other])
+	# disconnect_from clears deferred _lod_waiting
+	b.disconnect_from()
+	check(b.waiting_count() == 0 and b._lod_waiting.is_empty(),
+		"bridge-lod-cap: disconnect_from() clears _lod_waiting")
+	b.queue_free()
+
+	# --bridge-lod-cap=off drains all 10 lods in 1 frame
+	var b_off: Node = _make_bridge()
+	b_off.lod_cap = false
+	var got_off: Array = []
+	var on_off := func(m: Dictionary) -> void:
+		if str(m.get("t", "")) == "lod":
+			got_off.append(int(m.get("cx", -1)))
+	b_off.message_received.connect(on_off)
+	var batch2: Array = []
+	for i in 10:
+		batch2.append({"t": "lod", "si": 1, "cx": i, "cy": 0, "none": 1})
+	b_off._route(batch2, PackedInt32Array(), Time.get_ticks_usec())
+	FrameBudget.test_next_frame()
+	b_off._drain()
+	check(got_off.size() == 10 and b_off.waiting_count() == 0,
+		"bridge-lod-cap=off: drains all 10 lods in 1 frame (got %d)" % got_off.size())
+	b_off.queue_free()
+
+	# replay_on bypasses lod_cap so replays drain same-frame
+	var b_rep: Node = _make_bridge()
+	b_rep.lod_cap = true
+	b_rep.replay_on = true
+	var got_rep: Array = []
+	var on_rep := func(m: Dictionary) -> void:
+		if str(m.get("t", "")) == "lod":
+			got_rep.append(int(m.get("cx", -1)))
+	b_rep.message_received.connect(on_rep)
+	b_rep._route(batch2, PackedInt32Array(), Time.get_ticks_usec())
+	FrameBudget.test_next_frame()
+	b_rep._drain()
+	check(got_rep.size() == 10 and b_rep.waiting_count() == 0,
+		"bridge-lod-cap (replay_on): drains all 10 lods same-frame (got %d)" % got_rep.size())
+	b_rep.queue_free()

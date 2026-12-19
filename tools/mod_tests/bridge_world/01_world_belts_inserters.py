@@ -1121,8 +1121,8 @@ def spacing(msgs, t):
     return {b - a for a, b in zip(ks, ks[1:])}, ks
 
 
-# Uncapped cadence with near_rate off: mv slows 2 -> 4 -> 8 -> 16 across levels 0..3.
-g.storage.f3d_perf = lua.table_from({"near_rate": False})
+# Uncapped cadence with near_rate and call_pace off: mv slows 2 -> 4 -> 8 -> 16 across levels 0..3.
+g.storage.f3d_perf = lua.table_from({"near_rate": False, "call_pace": False})
 expected = {0: {"bi": 6, "mv": 2, "ih": 6}, 1: {"bi": 12, "mv": 4, "ih": 6},
             2: {"bi": 24, "mv": 8, "ih": 6}, 3: {"bi": 48, "mv": 16, "ih": 12}}
 seen_ticks = {}
@@ -1181,24 +1181,38 @@ g.storage.f3d_perf = None
 send({"t": "rate", "l": 0})
 tick(120)
 take()
+# Legacy rate.period table (call_pace off):
+g.storage.f3d_perf = lua.table_from({"call_pace": False})
+periods_legacy = {}
+for level in range(4):
+    g.storage.f3d.rate = level or None
+    periods_legacy[level] = {job: rate.period(job, every) for job, every in
+                             (("st", 30), ("wires", 30), ("en", 10), ("seg", 2), ("life", 60), ("fp", 60), ("tr", 30), ("ts", 6), ("gi", 30), ("rc", 10))}
+g.storage.f3d.rate = None
+check(periods_legacy[0] == {"st": 30, "wires": 30, "en": 10, "seg": 2, "life": 60, "fp": 60, "tr": 30, "ts": 6, "gi": 30, "rc": 10}
+      and periods_legacy[1] == periods_legacy[0]
+      and periods_legacy[2] == dict(periods_legacy[0], st=60, wires=60, en=20, seg=4, life=120, rc=20)
+      and periods_legacy[3] == {"st": 120, "wires": 120, "en": 40, "seg": 8, "life": 240, "fp": 120, "tr": 60, "ts": 12, "gi": 60, "rc": 40},
+      f"rate (call_pace off): tier 2 jobs slow from level 2, tier 3 from level 3, each up to its longest: {periods_legacy}")
+bs_periods_legacy = []
+for level in range(4):
+    g.storage.f3d.rate = level or None
+    bs_periods_legacy.append(rate.period("bs", 6))
+g.storage.f3d.rate = None
+check(bs_periods_legacy == [6, 6, 6, 12], f"rate (call_pace off): bs keeps 6-tick updates at levels 1-2 and goes to 12 at 3: {bs_periods_legacy}")
+g.storage.f3d_perf = None
+# Default call_pace on: tier-3 jobs (including bs, fp, tr, ts, gi, rb, ih) step up to tier 2, and rb.max grows past 20.
 periods = {}
 for level in range(4):
     g.storage.f3d.rate = level or None
     periods[level] = {job: rate.period(job, every) for job, every in
-                      (("st", 30), ("wires", 30), ("en", 10), ("seg", 2), ("life", 60), ("fp", 60), ("tr", 30), ("ts", 6), ("gi", 30), ("rc", 10))}
-check(periods[0] == {"st": 30, "wires": 30, "en": 10, "seg": 2, "life": 60, "fp": 60, "tr": 30, "ts": 6, "gi": 30, "rc": 10}
+                      (("bs", 6), ("fp", 60), ("tr", 30), ("ts", 6), ("gi", 30), ("rb", 20), ("ih", 6))}
+g.storage.f3d.rate = None
+check(periods[0] == {"bs": 6, "fp": 60, "tr": 30, "ts": 6, "gi": 30, "rb": 20, "ih": 6}
       and periods[1] == periods[0]
-      and periods[2] == dict(periods[0], st=60, wires=60, en=20, seg=4, life=120, rc=20)
-      and periods[3] == {"st": 120, "wires": 120, "en": 40, "seg": 8, "life": 240, "fp": 120, "tr": 60, "ts": 12, "gi": 60, "rc": 40},
-      f"rate: tier 2 jobs slow from level 2, tier 3 from level 3, each up to its longest: {periods}")
-g.storage.f3d.rate = None
-# The belt simulation's own job: its updates are reads of the input spots, so they slow last and little.
-bs_periods = []
-for level in range(4):
-    g.storage.f3d.rate = level or None
-    bs_periods.append(rate.period("bs", 6))
-g.storage.f3d.rate = None
-check(bs_periods == [6, 6, 6, 12], f"rate: the belt simulation's job (bs) keeps 6-tick updates at levels 1-2 and goes to 12 at 3: {bs_periods}")
+      and periods[2] == {"bs": 12, "fp": 120, "tr": 60, "ts": 12, "gi": 60, "rb": 40, "ih": 12}
+      and periods[3] == {"bs": 24, "fp": 240, "tr": 120, "ts": 24, "gi": 120, "rb": 80, "ih": 24},
+      f"rate (call_pace on): bs/fp/tr/ts/gi/rb/ih slow from level 2 to their paced maxima: {periods}")
 # Far belt lanes: rounds start less often and read fewer belts a tick, only at level 3 (perf.lua belts_last);
 # off, from level 1 as before.
 lane_factors, lane_factors_off = [], []

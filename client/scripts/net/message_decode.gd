@@ -8,80 +8,52 @@ extends RefCounted
 ## A message whose fields aren't what they should be (the fuzz tests send anything) is left as it
 ## came, and its handler reads it the old way. `--decode-thread=off`: everything on the main thread.
 
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
 
+const NATIVE_CLASS := "WireDecodeNative"
 const CHUNK := 32
 
 static var enabled := Switches.on("--decode-thread")
 ## `--native-lod-decode=off`: `lod` left to the main thread's GDScript (lod_data.gd); the parse thread's own
 ## WireDecodeNative (stateless, so not shared with the main thread's).
 static var lod_native_enabled := Switches.on("--native-lod-decode")
-static var _lod_native: RefCounted = null
+## `--native-msg-decode=off`: a chart's pixels and a chunk's tile runs by the GDScript loops below, not
+## WireDecodeNative.chart_pixels / tiles_from_runs (stateless: the parse thread and the main thread share one).
+static var msg_native_enabled := Switches.on("--native-msg-decode")
+static var _native_mutex := Mutex.new()
+static var _native: RefCounted = null
+
+
+## Makes the shared WireDecodeNative (main thread: bridge.gd calls it before its threads start).
+static func warm() -> void:
+	_nat()
+
+
+static func _nat() -> RefCounted:
+	if _native == null:
+		_native_mutex.lock()
+		if _native == null:
+			NativeLibrary.ensure()
+			if ClassDB.class_exists(NATIVE_CLASS):
+				_native = ClassDB.instantiate(NATIVE_CLASS)
+		_native_mutex.unlock()
+	return _native
+
+
+## The shared WireDecodeNative for chart_pixels / tiles_from_runs, or null when --native-msg-decode=off.
+static func _msg_decoder() -> RefCounted:
+	if not msg_native_enabled:
+		return null
+	return _nat()
 
 
 ## A datagram's text. The mod's JSON is ASCII but for names and text players typed (UTF-8), so ASCII
 ## is taken as it is. Anything can write to the client's port, and Godot's UTF-8 decoding prints an
-## error for every byte that isn't valid (10-30 ms each on Windows): a 250-byte packet of noise took
-## a second or more, and bridge_fuzz_test.gd ran past its time limit. Other packets are checked
-## here first and their invalid bytes read as "?", as quietly as the rest.
+## error for every byte that isn't valid (10-30 ms each on Windows): invalid bytes read as "?",
+## handled in C++ by WireDecodeNative.packet_text.
 static func packet_text(packet: PackedByteArray) -> String:
-	var ascii := packet.get_string_from_ascii()
-	# get_string_from_ascii stops at a NUL and maps each byte over 127 to one character of two
-	# UTF-8 bytes: the same length and size means plain ASCII.
-	if ascii.length() == packet.size() and ascii.to_utf8_buffer().size() == packet.size():
-		return ascii
-	return utf8_cleaned(packet).get_string_from_utf8()
-
-
-## `packet` with each byte that doesn't belong to a valid UTF-8 sequence (RFC 3629: no overlong
-## forms, surrogates or code points past U+10FFFF) replaced by "?"; `packet` itself when all are valid.
-static func utf8_cleaned(packet: PackedByteArray) -> PackedByteArray:
-	var out := packet
-	var copied := false
-	var n := packet.size()
-	var i := 0
-	while i < n:
-		var b: int = packet[i]
-		if b < 0x80:
-			i += 1
-			continue
-		# The bytes that follow a lead byte, and the range its first follower must be in.
-		var need := 0
-		var lo := 0x80
-		var hi := 0xBF
-		if b >= 0xC2 and b <= 0xDF:
-			need = 1
-		elif b == 0xE0:
-			need = 2
-			lo = 0xA0
-		elif b >= 0xE1 and b <= 0xEF:
-			need = 2
-			if b == 0xED:
-				hi = 0x9F
-		elif b == 0xF0:
-			need = 3
-			lo = 0x90
-		elif b >= 0xF1 and b <= 0xF3:
-			need = 3
-		elif b == 0xF4:
-			need = 3
-			hi = 0x8F
-		var ok := need > 0 and i + need < n
-		if ok:
-			for k in need:
-				var c: int = packet[i + 1 + k]
-				if c < (lo if k == 0 else 0x80) or c > (hi if k == 0 else 0xBF):
-					ok = false
-					break
-		if ok:
-			i += need + 1
-			continue
-		if not copied:
-			out = packet.duplicate()
-			copied = true
-		out[i] = 0x3F
-		i += 1
-	return out
+	return _nat().packet_text(packet)
 
 
 ## On the parsing thread, for each message read.
@@ -109,12 +81,11 @@ static func _lod(msg: Dictionary) -> void:
 	var r := int(res_v)
 	if not (r == 2 or r == 4 or r == 8 or r == 16 or r == 32):
 		return
-	if _lod_native == null:
-		if not ClassDB.class_exists("WireDecodeNative"):
-			return
-		_lod_native = ClassDB.instantiate("WireDecodeNative")
+	var nat := _nat()
+	if nat == null:
+		return
 	var n := CHUNK / r
-	var cells: Array = _lod_native.lod_cells(msg.get("tl"), msg.get("el"), n * n)
+	var cells: Array = nat.lod_cells(msg.get("tl"), msg.get("el"), n * n)
 	if not cells.is_empty():
 		msg["_lod"] = cells
 
@@ -130,21 +101,24 @@ static func _chart(msg: Dictionary) -> void:
 	if not (_num(n_v) and pal_v is Array and px_v is Array):
 		return
 	var n := int(n_v)
-	var px: Array = px_v
-	if n <= 0 or n > 1024 or px.size() != n * n:
+	var data: PackedByteArray = _nat().chart_rgb(n, pal_v, px_v)
+	if data.is_empty():
 		return
-	for v in px:
-		if not _num(v):
-			return
-	for c in pal_v:
-		if c is Array and (c as Array).size() >= 3 and not (_num(c[0]) and _num(c[1]) and _num(c[2])):
-			return
-	msg["_img"] = chart_image(n, pal_v, px)
+	msg["_img"] = Image.create_from_data(n, n, false, Image.FORMAT_RGB8, data)
 	msg.erase("px")  # (freed here, not on the main thread)
 
 
 ## A chart's pixels: palette indexes into [r, g, b] rows (0-255), unknown ones black.
 static func chart_image(n: int, pal: Array, px: Array) -> Image:
+	var nat := _msg_decoder()
+	if nat != null and n > 0 and n <= 4096:
+		var bytes: PackedByteArray = nat.chart_pixels(n, pal, px)
+		return Image.create_from_data(n, n, false, Image.FORMAT_RGB8, bytes)
+	return chart_image_gd(n, pal, px)
+
+
+## chart_image as it was (`--native-msg-decode=off`).
+static func chart_image_gd(n: int, pal: Array, px: Array) -> Image:
 	var colours := PackedByteArray()
 	colours.resize(pal.size() * 3)
 	var known := PackedByteArray()
@@ -168,23 +142,22 @@ static func chart_image(n: int, pal: Array, px: Array) -> Image:
 
 
 static func _chunk(msg: Dictionary) -> void:
-	var rle_v: Variant = msg.get("tiles")
-	# (A binary frame's runs come packed, wire_decode.gd: whole numbers already.)
-	if rle_v is PackedInt32Array or rle_v is PackedInt64Array:
-		msg["_tiles"] = tiles_from_runs(rle_v)
-		return
-	if not (rle_v is Array):
-		return
-	var rle: Array = rle_v
-	for v in rle:
-		if not _num(v):
-			return
-	msg["_tiles"] = tiles_from_runs(rle)
+	var ids: PackedInt32Array = _nat().tiles_from_runs(msg.get("tiles"), CHUNK)
+	if not ids.is_empty():
+		msg["_tiles"] = ids
 
 
 ## A chunk's tiles from their runs ([id, count, id, count...], an Array or a packed list), as chunk_view.gd
 ## set_tiles_rle reads them: CHUNK x CHUNK ids, those the runs don't reach 0.
 static func tiles_from_runs(rle: Variant) -> PackedInt32Array:
+	var nat := _msg_decoder()
+	if nat != null:
+		return nat.tiles_from_runs(rle, CHUNK)
+	return tiles_from_runs_gd(rle)
+
+
+## tiles_from_runs as it was (`--native-msg-decode=off`).
+static func tiles_from_runs_gd(rle: Variant) -> PackedInt32Array:
 	var ids := PackedInt32Array()
 	ids.resize(CHUNK * CHUNK)
 	var i := 0

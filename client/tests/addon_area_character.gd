@@ -579,6 +579,7 @@ func _character_lift(api, host, fake, rig) -> void:
 	var img := Image.create(4, 4, false, Image.FORMAT_RF)
 	img.fill(Color(3, 0, 0))
 	api.terrain.set_heights(img, Vector2(-8, -8), 4.0)
+	GroundHeight.flush()
 	me.snap_to(Vector2(0, 0))
 	api.character.set_lift(1.0, Vector3.ZERO, true)
 	draw.call()
@@ -587,6 +588,7 @@ func _character_lift(api, host, fake, rig) -> void:
 		for x in 4:
 			img.set_pixel(x, y, Color(float(x), 0, 0))
 	api.terrain.set_heights(img, Vector2(-8, -8), 4.0)
+	GroundHeight.flush()
 	api.character.set_lift(1.0, Vector3(1, 0, 0), true)
 	draw.call()
 	var slope := [me._lantern.global_position, GroundHeight.at(1, 0), GroundHeight.at(0, 0)]
@@ -693,6 +695,7 @@ func _character_attach(api, host, fake, rig) -> void:
 	var img := Image.create(4, 4, false, Image.FORMAT_RF)
 	img.fill(Color(3, 0, 0))
 	api.terrain.set_heights(img, Vector2(-8, -8), 4.0)
+	load("res://scripts/world/ground_height.gd").flush()
 	me.snap_to(Vector2(0, 0))
 	draw.call()
 	var on_hill := gun.global_position.y

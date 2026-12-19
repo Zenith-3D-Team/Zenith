@@ -48,17 +48,36 @@ local function stop_name(stop)
   return stop and stop.valid and stop.backer_name or ""
 end
 
+-- Packs a Factorio Color table into 0xRRGGBB (handling both 0..1 floats and 0..255 ints, matching
+-- entity_ui.color_out), or -1 when nil/invalid.
+local function pack_color(c)
+  if type(c) ~= "table" then
+    return -1
+  end
+  local r, g, b = tonumber(c.r or c[1]), tonumber(c.g or c[2]), tonumber(c.b or c[3])
+  if not (r and g and b) then
+    return -1
+  end
+  local scale = (r > 1 or g > 1 or b > 1) and 1 or 255
+  local ri = math.max(0, math.min(255, math.floor(r * scale + 0.5)))
+  local gi = math.max(0, math.min(255, math.floor(g * scale + 0.5)))
+  local bi = math.max(0, math.min(255, math.floor(b * scale + 0.5)))
+  return ri * 65536 + gi * 256 + bi
+end
+
 -- [id, state, manual 0/1, speed (thousandths of a tile per tick, negative backwards),
---  unit of the stop it is at or 0, name of the stop it is heading for or "", [carriage units]]
+--  unit of the stop it is at or 0, name of the stop it is heading for or "", [carriage units], [cols]?]
 local function train_record(train)
-  local units = {}
+  local units, cols = {}, {}
   for _, carriage in pairs(train.carriages) do
     units[#units + 1] = carriage.unit_number
+    local ok, col = pcall(function() return carriage.color end)
+    cols[#cols + 1] = (ok and col) and pack_color(col) or -1
   end
   local station = train.station
   return {
     train.id, state_name(train), train.manual_mode and 1 or 0, math.floor(train.speed * 1000 + 0.5),
-    station and station.unit_number or 0, stop_name(train.path_end_stop), units,
+    station and station.unit_number or 0, stop_name(train.path_end_stop), units, cols,
   }
 end
 
@@ -1373,6 +1392,18 @@ end
 
 ---------------------------------------------------------------------------------------------
 
+-- Q20: request an immediate `tr` send on the next tick (e.g. rolling stock recoloured or
+-- copy_color_from_train_stop) instead of waiting up to INTERVAL ticks.
+function M.mark_dirty()
+  local s = storage.f3d
+  if s then
+    s.trains_dirty = true
+    s.trains_now = true
+    s.tr_idle = nil
+    s.tr_active_tick = game.tick
+  end
+end
+
 function M.register()
   script.on_event(defines.events.on_entity_renamed, function(event)
     tracker.changed(event.entity)
@@ -1396,6 +1427,7 @@ function M.register()
       end
     end
   end
+  tracker.on_stock_recoloured = M.mark_dirty
 end
 
 function M.tick()
@@ -1412,10 +1444,12 @@ function M.tick()
       and game.tick - (s.tr_active_tick or game.tick) >= IDLE_DELAY then
     interval = IDLE_INTERVAL
   end
-  if not rate.due("tr", interval) then
+  local urgent = s.trains_now == true
+  if not urgent and not rate.due("tr", interval) then
     return
   end
   s.trains_dirty = nil
+  s.trains_now = nil
   local f = s.focus
   local types = registry.rolling_stock_types()
   if #types == 0 then

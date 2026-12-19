@@ -232,6 +232,7 @@ func _lamps() -> void:
 	var hill := Image.create(16, 16, false, Image.FORMAT_RF)
 	hill.fill(Color(3.0, 0.0, 0.0))
 	G.set_field(hill, Vector2(-8, -8), 2.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	lamps._process(LampLights.REFRESH)
 	var ground := G.at(5.5, 6.5)
 	var hill_glow: Vector3 = lamps._spots[0]
@@ -574,6 +575,7 @@ func _signal_lights() -> void:
 	var hill := Image.create(16, 16, false, Image.FORMAT_RF)
 	hill.fill(Color(3.0, 0.0, 0.0))
 	G.set_field(hill, Vector2(-8, -8), 2.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	sigs._process(SignalLights.REFRESH)
 	var lifted_glow_y := sigs._spots[0].y
 	var lifted_light_y := sigs._lights[0].position.y
@@ -682,6 +684,7 @@ func _vehicle_lights() -> void:
 	var hill := Image.create(32, 32, false, Image.FORMAT_RF)
 	hill.fill(Color(3.0, 0.0, 0.0))
 	G.set_field(hill, Vector2(-64, -64), 4.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	cars._process(1.0 / 60.0)
 	check(is_equal_approx(a.position.y, float(a.get_meta("height")) + 3.0), "N1: on a 3-tile hill the cones stand 3 tiles higher (%.2f)" % a.position.y)
 	G.clear()
@@ -722,6 +725,7 @@ func _vehicle_lights() -> void:
 
 
 func _vehicle_fx_checks(holder: Node3D) -> void:
+	const MachinePlumes := preload("res://scripts/fx/machine_plumes.gd")
 	var w := WorldMirror.new()
 	w.pick_build_usec = 1 << 40
 	w.protos.add_tiles([[1, "dirt-1", 120, 90, 60], [2, "concrete", 120, 120, 120]])
@@ -747,20 +751,33 @@ func _vehicle_fx_checks(holder: Node3D) -> void:
 	fx._tracked[961] = t
 	var smoke_pool = fx.sprites._pools["smoke"]
 	var dust_pool = fx.sprites._pools["dust"]
-	smoke_pool.cards.clear()
-	dust_pool.cards.clear()
+	var was_plumes := MachinePlumes.enabled
+	MachinePlumes.enabled = true
+	fx.sprites.clear()
+	fx._update_vehicle_fx(1.0)
+	check(fx.plumes._puffs_emitted > 0 and dust_pool.cards.size() > 0,
+		"vehicle fx: driving on dirt emits GPU exhaust (%d) and terrain dust (%d)" % [fx.plumes._puffs_emitted, dust_pool.cards.size()])
+	var puffs_before: int = fx.plumes._puffs_emitted
+	fx.sprites.clear()
+	t.pos = Vector2(5.5, 5.5)
+	fx._update_vehicle_fx(1.0)
+	check(fx.plumes._puffs_emitted > puffs_before and dust_pool.cards.is_empty(),
+		"vehicle fx: driving on concrete emits GPU exhaust (%d) and skips dust (%d)" % [fx.plumes._puffs_emitted - puffs_before, dust_pool.cards.size()])
+	MachinePlumes.enabled = false
+	fx.sprites.clear()
+	t.pos = Vector2(2.5, 2.5)
 	fx._update_vehicle_fx(1.0)
 	check(smoke_pool.cards.size() > 0 and dust_pool.cards.size() > 0,
-		"vehicle fx: driving on dirt emits exhaust smoke (%d) and terrain dust (%d)" % [smoke_pool.cards.size(), dust_pool.cards.size()])
-	smoke_pool.cards.clear()
-	dust_pool.cards.clear()
+		"vehicle fx (--machine-plumes=old): driving on dirt emits legacy smoke (%d) and terrain dust (%d)" % [smoke_pool.cards.size(), dust_pool.cards.size()])
+	fx.sprites.clear()
 	t.pos = Vector2(5.5, 5.5)
 	fx._update_vehicle_fx(1.0)
 	check(smoke_pool.cards.size() > 0 and dust_pool.cards.is_empty(),
-		"vehicle fx: driving on concrete emits exhaust (%d) and skips dust (%d)" % [smoke_pool.cards.size(), dust_pool.cards.size()])
+		"vehicle fx (--machine-plumes=old): driving on concrete emits legacy smoke (%d) and skips dust (%d)" % [smoke_pool.cards.size(), dust_pool.cards.size()])
+	MachinePlumes.enabled = was_plumes
 	cv.free()
 	w.free()
-	for n in [fx.sfx, fx.weapons, fx.lightning, fx]:
+	for n in [fx.sfx, fx.weapons, fx.lightning, fx.flame_sound, fx.vehicle_tracks, fx.plumes, fx]:
 		n.free()
 
 
@@ -783,6 +800,7 @@ func _hill_lights() -> void:
 	hill.fill(Color(HILL, 0.0, 0.0))
 	var version_flat := G.version()
 	G.set_field(hill, Vector2(-64, -64), 4.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	check(G.version() != version_flat and is_equal_approx(G.at(5.5, 6.5), HILL), "hills: a new field counts as a new version (%d -> %d)" % [version_flat, G.version()])
 	# The character's lantern and flashlight.
 	var me := Avatar.new()
@@ -977,6 +995,8 @@ func _f6_projection() -> void:
 		rig._process(1.0 / 60.0)
 		return rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL
 	var before := [rig._yaw_goal, rig.pitch_degrees, rig._distance_goal]
+	# Legacy per-view F7 mode (--f7-ortho=per-view).
+	CameraRig.f7_global = false
 	rig.toggle_factorio_view()
 	var f6: bool = ortho_shown.call() and rig.in_factorio_view()
 	rig.zoom(1.1)
@@ -1039,7 +1059,145 @@ func _f6_projection() -> void:
 		"L1: --f6-leave=old: zoomed out of Factorio's view it stays orthographic, F7's first press changes nothing on screen (%s)" % old_said)
 	rig.toggle_factorio_view()
 	rig.toggle_factorio_view()
+	# Global F7 orthographic mode (default): stays on across orbit, tilt, wheel zoom, F6, remote, and first-person until F7 again.
+	CameraRig.f7_global = true
+	var map_ortho_was = Settings.get_value("camera", "map_orthographic")
+	var fp_ortho_was = Settings.get_value("camera", "first_person_orthographic")
+	Settings.set_value("camera", "orthographic", false)
+	Settings.set_value("camera", "map_orthographic", false)
+	Settings.set_value("camera", "first_person_orthographic", false)
+	rig.apply_settings()
+	var g_on: String = rig.toggle_projection()
+	var g_angled: bool = ortho_shown.call() and rig.orthographic and rig.remote_orthographic and rig.first_person_orthographic
+	rig.rotate_free(20.0)
+	rig.tilt(-40.0)
+	rig.zoom(0.8)
+	rig.zoom(1.25)
+	var g_moved: bool = ortho_shown.call()
+	rig.toggle_factorio_view()
+	rig.rotate_free(5.0)
+	var g_f6_left: bool = ortho_shown.call()
+	rig.toggle_factorio_view()
+	rig.toggle_factorio_view()
+	var g_f6_back: bool = ortho_shown.call()
+	rig.in_remote = true
+	var g_remote: bool = ortho_shown.call()
+	rig.in_remote = false
+	rig.toggle_first_person()
+	var fp_sz0 := rig.camera.size
+	rig.zoom(0.8)
+	rig._process(0.5)
+	var fp_sz_in := rig.camera.size
+	var g_fp: bool = ortho_shown.call() and fp_sz_in < fp_sz0
+	rig.toggle_first_person()
+	var g_after_fp: bool = ortho_shown.call()
+	# F7 ortho enforces ORTHO_MIN_PITCH (20°) across tilt, _process, toggle, remote, and --camera=.
+	var omp_was: float = CameraRig.ortho_min_pitch
+	var ortho_clamp_ok := is_equal_approx(CameraRig.ORTHO_MIN_PITCH, 20.0) and is_equal_approx(CameraRig.ortho_min_pitch, 20.0)
+	rig.tilt(-100.0)
+	ortho_clamp_ok = ortho_clamp_ok and is_equal_approx(rig.pitch_degrees, 20.0)
+	rig.pitch_degrees = 2.0
+	rig._process(0.1)
+	ortho_clamp_ok = ortho_clamp_ok and is_equal_approx(rig.pitch_degrees, 20.0)
+	# Switching from perspective at 5° into ortho (F7 or remote) clamps pitch to 20°.
+	rig.toggle_projection()
+	rig.tilt(-100.0)
+	var persp_low_ok: bool = is_equal_approx(rig.pitch_degrees, CameraRig.min_pitch)
+	rig.toggle_projection()
+	ortho_clamp_ok = ortho_clamp_ok and persp_low_ok and is_equal_approx(rig.pitch_degrees, 20.0)
+	rig.configure_from(PackedStringArray(["--camera=45,5,30,ortho"]))
+	ortho_clamp_ok = ortho_clamp_ok and is_equal_approx(rig.pitch_degrees, 20.0)
+	# --ortho-min-pitch=off restores min_pitch (2°) and low-tilt flat-ground near-plane pullback.
+	CameraRig.ortho_min_pitch = 0.0
+	rig.pitch_degrees = 2.0
+	rig._process(0.1)
+	var g_back_ok: bool = is_equal_approx(rig.pitch_degrees, 2.0) and rig._ground_back > 0.0
+	const Sw := preload("res://scripts/switches.gd")
+	Sw.set_test_args(PackedStringArray(["--ortho-min-pitch=off"]))
+	var arg_off: bool = is_equal_approx(CameraRig._ortho_min_pitch_arg(), 0.0)
+	Sw.set_test_args(PackedStringArray(["--ortho-min-pitch=32"]))
+	var arg_custom: bool = is_equal_approx(CameraRig._ortho_min_pitch_arg(), 32.0)
+	Sw.set_test_args(PackedStringArray(["--ortho-min-pitch=-5"]))
+	var arg_lo: bool = is_equal_approx(CameraRig._ortho_min_pitch_arg(), CameraRig.MIN_PITCH)
+	Sw.set_test_args(PackedStringArray(["--ortho-min-pitch=95"]))
+	var arg_hi: bool = is_equal_approx(CameraRig._ortho_min_pitch_arg(), CameraRig.MAX_PITCH)
+	Sw.set_test_args(PackedStringArray(["--ortho-min-pitch=bad"]))
+	var arg_bad: bool = is_equal_approx(CameraRig._ortho_min_pitch_arg(), CameraRig.ORTHO_MIN_PITCH)
+	Sw.set_test_args(PackedStringArray(["--ortho-shadow-cascades=on", "--pipe-fluid-temp=on"]))
+	var arg_flags: bool = Sw.on("--ortho-shadow-cascades", false) and Sw.on("--pipe-fluid-temp", false)
+	Sw.reset_cache()
+	ortho_clamp_ok = ortho_clamp_ok and arg_off and arg_custom and arg_lo and arg_hi and arg_bad and arg_flags
+	CameraRig.ortho_min_pitch = omp_was
+	# Steady ortho frame keeps camera.size consistent.
+	var sz_before := rig.camera.size
+	rig._distance_goal = rig.distance
+	rig._process(0.0)
+	var g_sz_steady: bool = is_equal_approx(rig.camera.size, sz_before)
+	var g_off: String = rig.toggle_projection()
+	var g_off_ok: bool = not ortho_shown.call() and not rig.orthographic and not rig.remote_orthographic and not rig.first_person_orthographic
+	check(g_on == "Orthographic view: on" and g_angled and g_moved and g_f6_left and g_f6_back
+		and g_remote and g_fp and g_after_fp and ortho_clamp_ok and g_back_ok and g_sz_steady and g_off == "Orthographic view: off" and g_off_ok,
+		"Global F7 ortho stays on across orbit/tilt/zoom/F6/remote/first-person, clamps downward pitch at 20° (off restores 2° pullback), and turns off on second F7")
+	# F7 ortho sun shadow seam regression: 1 useful split without blend_splits so no cascade seam or
+	# fade band bisects the F7 ortho viewport; switching back to perspective restores spec blend/fade.
+	var sun := DirectionalLight3D.new()
+	sun.shadow_enabled = true
+	sun.rotation_degrees = Vector3(-60.0, -30.0, 0.0)
+	vp.add_child(sun)
+	var fitter := SunShadows.new()
+	fitter.sun = sun
+	vp.add_child(fitter)
+	var casc_was: bool = SunShadows.ortho_cascades
+	var shadow_seam_ok := true
+	var shadow_fail_info := ""
+	for q: String in ["medium", "high", "ultra"]:
+		fitter.apply_quality(q)
+		for pitch: float in [20.0, 35.0, 50.0]:
+			for dist: float in [30.0, 80.0]:
+				rig._ground_back = 0.0
+				rig.configure_from(PackedStringArray(["--camera=45,%.1f,%.1f,ortho" % [pitch, dist]]))
+				rig._centre_now()
+				rig._process(0.1)
+				fitter._fit(false)
+				var split1_end := rig.camera.near + sun.directional_shadow_split_1 * (rig.camera.far - rig.camera.near)
+				var tx := SunShadows.texels_per_tile(rig.camera, sun, fitter.atlas)
+				var one_ok: bool = sun.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS \
+					and not sun.directional_shadow_blend_splits \
+					and is_equal_approx(sun.directional_shadow_fade_start, 0.95) \
+					and split1_end >= minf(fitter.view_depths.y, SunShadows.cap_for(fitter.spec, fitter.distance_cap)) - 0.1 \
+					and tx > 5.0
+				if not one_ok and shadow_fail_info == "":
+					shadow_fail_info = "%s p=%.0f d=%.0f mode=%d blend=%s fade=%.2f split1=%.1f vd=%s tx=%.1f" % [
+						q, pitch, dist, sun.directional_shadow_mode, sun.directional_shadow_blend_splits,
+						sun.directional_shadow_fade_start, split1_end, fitter.view_depths, tx]
+				shadow_seam_ok = shadow_seam_ok and one_ok
+	fitter.apply_quality("ultra")
+	rig.configure_from(PackedStringArray(["--camera=45,50,30"]))
+	rig._centre_now()
+	rig._process(0.1)
+	fitter._fit(false)
+	var persp_restored := fitter._ortho_set.is_empty() and sun.directional_shadow_blend_splits and is_equal_approx(sun.directional_shadow_fade_start, 0.8)
+	rig.configure_from(PackedStringArray(["--camera=45,50,30,ortho"]))
+	rig._centre_now()
+	rig._process(0.1)
+	fitter._fit(false)
+	var ortho_reapplied := sun.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS and not sun.directional_shadow_blend_splits
+	SunShadows.ortho_cascades = true
+	fitter._fit(true)
+	var casc_on_ok := sun.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS and sun.directional_shadow_blend_splits
+	fitter.apply_quality("low")
+	fitter._fit(true)
+	var low_no_casc_ok := sun.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS and not sun.directional_shadow_blend_splits
+	SunShadows.ortho_cascades = casc_was
+	fitter.queue_free()
+	sun.queue_free()
+	check(shadow_seam_ok and persp_restored and ortho_reapplied and casc_on_ok and low_no_casc_ok,
+		"F7 ortho shadows use 1 useful split without blend_splits or mid-screen seams, restore spec on perspective, and honor --ortho-shadow-cascades=on (%s %s %s %s %s; %s)"
+		% [shadow_seam_ok, persp_restored, ortho_reapplied, casc_on_ok, low_no_casc_ok, shadow_fail_info])
+	Settings.set_value("camera", "map_orthographic", map_ortho_was)
+	Settings.set_value("camera", "first_person_orthographic", fp_ortho_was)
 	Settings.set_value("camera", "orthographic", ortho_was)
+	rig.apply_settings()
 	vp.queue_free()
 
 
@@ -1079,6 +1237,7 @@ func _camera_focus() -> void:
 			for i in 128:
 				img.set_pixel(i, j, Color(float(h.call(-64.0 + i + 0.5, -64.0 + j + 0.5)), 0.0, 0.0))
 		CameraRig.GroundHeight.set_field(img, Vector2(-64, -64), 1.0)
+		CameraRig.GroundHeight.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	# The 1.7-tile character's middle on the hills (`lift` more up, flying): how far off the screen's
 	# centre (a share of its height), and how far the camera is over the ground under it.
 	var off_centre := func(lift: float) -> float:
@@ -1287,10 +1446,17 @@ func _contact_shade() -> void:
 	var leg_feet := CS.feet_of(legs)
 	check(leg_feet.size() == 4 and leg_feet.all(func(f: Array) -> bool: return (f[0] as Rect2).size.x < 0.3),
 		"contact: legs standing apart are a foot each: %d" % leg_feet.size())
-	check(CS.style_for("straight-rail", "straight-rail").is_empty() and CS.style_for("tree-01", "tree").is_empty()
+	var was_nature: bool = CS.nature_enabled
+	CS.nature_enabled = true
+	var tree_on: Array = CS.style_for("tree-01", "tree")
+	CS.nature_enabled = false
+	var tree_off: Array = CS.style_for("tree-01", "tree")
+	CS.nature_enabled = was_nature
+	check(CS.style_for("straight-rail", "straight-rail").is_empty() and CS.style_for("iron-ore", "resource").is_empty()
+		and not tree_on.is_empty() and tree_off.is_empty()
 		and CS.style_for("stone-wall", "wall").size() == 3 and CS.style_for("pipe", "pipe").size() == 3
 		and float(CS.style_for("pipe", "pipe")[0]) < 1.0,
-		"contact: none under rails and trees, a light joined band under walls and pipes")
+		"contact: none under rails/ores (and trees with --contact-shade-nature=off), soft trunk under trees when on, light joined band under walls and pipes")
 	var belt_style := CS.style_for("transport-belt", "transport-belt")
 	check(belt_style.size() == 3 and float(belt_style[0]) < 1.0 and bool(belt_style[2]) and CS.style_for("fast-splitter", "splitter").size() == 3,
 		"contact: a lighter band along belts and splitters, joined along a run: %s" % [belt_style])
@@ -2092,11 +2258,11 @@ func _post_hotfix() -> void:
 	add_child(pol2)
 	pol2.configure("ui-pol-save", 1, pol_dir)
 	pol2.handle({"t": "pol", "w": 1, "cx": 0, "cy": 0, "md": 60, "l": [3000]})
-	var snap_live: bool = pol2._shown.has(Vector2i(0, 0)) and float(pol2._shown[Vector2i(0, 0)].x) > 0.5
+	var snap_live: bool = pol2.shown_level(Vector2i(0, 0)) != null and float(pol2.shown_level(Vector2i(0, 0)).x) > 0.5
 	pol2.ingest_chart_pollution(Vector2i(10, 0), 2500.0)
-	var snap_chart: bool = pol2._shown.has(Vector2i(10, 0))
+	var snap_chart: bool = pol2.shown_level(Vector2i(10, 0)) != null
 	pol2.handle_sparse({"t": "pols", "si": 1, "md": 60, "l": [200, 0, 3500]})
-	var snap_sparse: bool = pol2._shown.has(Vector2i(200, 0))
+	var snap_sparse: bool = pol2.shown_level(Vector2i(200, 0)) != null
 	pol2.update(Vector2.ZERO, 0.0, 0.016)
 	var ftex: ImageTexture = pol2.far_texture()
 	var frect: Vector4 = pol2.far_rect()
@@ -2105,7 +2271,7 @@ func _post_hotfix() -> void:
 	var fy := floori(float(0 - pol2._far_origin.y) / float(PollutionScript.FAR_CELL_CHUNKS))
 	var far_px: float = fimg.get_pixel(fx, fy).r if (fx >= 0 and fx < PollutionScript.FAR_SIZE and fy >= 0 and fy < PollutionScript.FAR_SIZE) else 0.0
 	pol2.handle({"t": "pol", "w": 1, "cx": 0, "cy": 0, "md": 60, "l": [0]})
-	var existing_eases: bool = pol2._shown.has(Vector2i(0, 0))
+	var existing_eases: bool = pol2.shown_level(Vector2i(0, 0)) != null
 	check(snap_live and snap_chart and snap_sparse and existing_eases and frect.w > 0.5
 		and ftex != null and ftex.get_width() == 256 and ftex.get_height() == 256
 		and fimg.get_format() == Image.FORMAT_R8 and far_px > 0.5,
@@ -2116,12 +2282,12 @@ func _post_hotfix() -> void:
 	var pol3: Node3D = PollutionScript.new()
 	add_child(pol3)
 	pol3.configure("ui-pol-save", 1, pol_dir)
-	var disk_restored: bool = pol3._shown.has(Vector2i(0, 0)) and pol3._shown.has(Vector2i(200, 0)) and float(pol3.far_rect().w) > 0.5
+	var disk_restored: bool = pol3.shown_level(Vector2i(0, 0)) != null and pol3.shown_level(Vector2i(200, 0)) != null and float(pol3.far_rect().w) > 0.5
 	var pol4: Node3D = PollutionScript.new()
 	pol4.set_cache_enabled(false)
 	add_child(pol4)
 	pol4.configure("ui-pol-save", 1, pol_dir)
-	var off_skips_disk: bool = not pol4._shown.has(Vector2i(0, 0)) and not pol4._shown.has(Vector2i(200, 0))
+	var off_skips_disk: bool = not pol4.shown_level(Vector2i(0, 0)) != null and not pol4.shown_level(Vector2i(200, 0)) != null
 	check(disk_restored and off_skips_disk,
 		"pollution: Zstd disk cache restores near+far chunks on configure() and --smog-cache=off skips disk load (%s %s)" % [disk_restored, off_skips_disk])
 	remove_child(pol2)

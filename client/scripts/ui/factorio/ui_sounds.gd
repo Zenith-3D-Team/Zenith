@@ -27,6 +27,7 @@ extends Node
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const Switches := preload("res://scripts/switches.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 const FILE := "core/prototypes/style.lua"
 ## Zenith's theme type variations (kit.gd, menu_kit.gd) -> Factorio's style.
@@ -69,10 +70,6 @@ static var _flush_queued := false
 static var _players := {}  # watch(): player index -> connected
 static var _players_seen := false
 static var _watched: WeakRef = null  # watch()'s model
-
-static var _FILE_RE := RegEx.create_from_string("\"__([a-z0-9-]+)__/([^\"]+\\.(?:ogg|wav))\"")
-static var _VOL_RE := RegEx.create_from_string("volume\\s*=\\s*([0-9.]+)")
-static var _STR_KEY := {}
 
 
 ## Starts the clicks for every control under `root` (the Factorio UI, the menus). Again for the same
@@ -180,33 +177,7 @@ static func uninstall() -> void:
 
 ## The file's text -> style name -> {"type", "parent", "click"?, "opened"?} ("click" {} = none). Tests too.
 static func parse(text: String) -> Dictionary:
-	var out := {}
-	var lt := SoundBank.LuaText.new(_without_comments(text), FILE)
-	var at := lt.text.find("\"gui-style\"")
-	if at < 0:
-		return out
-	var open := lt.enclosing(at)
-	if open < 0:
-		return out
-	for child: Array in lt.children(open):
-		var name := str(child[1])
-		if name == "":
-			continue
-		var s_open := int(child[0])
-		var own := lt.top_level(s_open)
-		var entry := {"type": _str_value(own, "type"), "parent": _str_value(own, "parent")}
-		var subs := lt.children(s_open)
-		var click: Variant = _sound_value(lt, own, subs, "left_click_sound")
-		if click == null:
-			# A switch's or slider's sound is its button sub-style's (style.lua's switch_style, slider_style).
-			click = _nested_sound(lt, subs, "left_click_sound")
-		if click != null:
-			entry["click"] = click
-		var opened: Variant = _sound_value(lt, own, subs, "opened_sound")
-		if opened != null:
-			entry["opened"] = opened
-		out[name] = entry
-	return out
+	return UiCore.get_instance().ui_sounds_parse_lua(text)
 
 
 # --- the hook --------------------------------------------------------------------------------
@@ -441,61 +412,3 @@ static func _ensure() -> void:
 		print("ui_sounds: no %s in the install: no GUI clicks" % FILE)
 		return
 	_styles = parse(FileAccess.get_file_as_string(path))
-
-
-## `key = "x"` among a table's own keys, or "".
-static func _str_value(own: String, key: String) -> String:
-	if not _STR_KEY.has(key):
-		_STR_KEY[key] = RegEx.create_from_string("(?:^|[^a-z_])" + key + "\\s*=\\s*\"([^\"]*)\"")
-	var m: RegExMatch = (_STR_KEY[key] as RegEx).search(own)
-	return m.get_string(1) if m != null else ""
-
-
-## A sound key among a table's own: a file string, a table (`{filename, volume}`, `{{...}}`, `{}` none);
-## null when the key isn't there.
-static func _sound_value(lt, own: String, subs: Array, key: String) -> Variant:
-	var s := _str_value(own, key)
-	if s != "":
-		var m := _FILE_RE.search("\"" + s + "\"")
-		return {"path": "%s/%s" % [m.get_string(1), m.get_string(2)], "volume": 1.0} if m != null else {}
-	for c: Array in subs:
-		if str(c[1]) == key:
-			var body: String = lt.body(int(c[0]))
-			var f := _FILE_RE.search(body)
-			if f == null:
-				return {}
-			var v := _VOL_RE.search(body)
-			return {"path": "%s/%s" % [f.get_string(1), f.get_string(2)], "volume": float(v.get_string(1)) if v != null else 1.0}
-	return null
-
-
-## The first button sub-style's sound (a switch's `button`, a slider's `button`), or null.
-static func _nested_sound(lt, subs: Array, key: String) -> Variant:
-	for c: Array in subs:
-		if not str(c[1]).ends_with("button"):
-			continue  # graphical sets, labels...: the button sub-styles only
-		var open := int(c[0])
-		var own: String = lt.top_level(open)
-		if not own.contains("_style\""):
-			continue
-		var s = _sound_value(lt, own, lt.children(open), key)
-		if s != null:
-			return s
-	return null
-
-
-## Lua comments blanked (a brace in one would unbalance the tables), strings kept.
-static func _without_comments(text: String) -> String:
-	if not text.contains("--"):
-		return text
-	var lines := text.split("\n")
-	for i in lines.size():
-		var l := lines[i]
-		var at := l.find("--")
-		if at < 0:
-			continue
-		# a "--" inside a string stays (count the quotes before it)
-		if l.substr(0, at).count("\"") % 2 == 1:
-			continue
-		lines[i] = l.substr(0, at)
-	return "\n".join(lines)

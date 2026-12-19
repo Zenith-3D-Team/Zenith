@@ -37,6 +37,8 @@ const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const Ambience := preload("res://scripts/fx/ambience.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const UtilitySounds := preload("res://scripts/fx/utility_sounds.gd")
 const UiSounds := preload("res://scripts/ui/factorio/ui_sounds.gd")
 
@@ -79,6 +81,10 @@ const POOL_MIN_LOOPS := 8
 ## How long a sound waits for its file's decode before it is given up, and how many may wait.
 const PENDING_MSEC := 300
 const PENDING_MAX := 48
+## --fx-async-audio: UI event chimes (such as research_completed) decode off-thread via SoundBank.stream_soon().
+static var async_flat := Switches.on("--fx-async-audio")
+const PENDING_FLAT_MSEC := 2500
+const PENDING_FLAT_MAX := 16
 ## Same file within REPEAT_MSEC closer than this (tiles) is a double with the pool on.
 const REPEAT_SPOT := 1.0
 ## Categories where a new sound takes the oldest one's voice when they're all busy (I21: a step
@@ -156,6 +162,9 @@ static var addon_sounds := Switches.on("--addon-sounds")
 static var combat_limits := not Switches.has("--combat-sound-limit=old")
 ## --sound-pool=old: the sound system's voices as before the pool (POOL_VOICES above).
 static var pool := not Switches.has("--sound-pool=old")
+## --sfx-loop-stagger=on|off (default on): starts at most 1 new working-loop voice per set_loops() call
+## and starts AudioStreamOggVorbis loops at 0.0 (avoiding synchronous main-thread Ogg seek); off = old multi-start random seek.
+static var loop_stagger := Switches.on("--sfx-loop-stagger")
 ## What became of each one-shot asked for, by bus: {bus: {asked, played, far, repeat, agg, thin, quieter,
 ## undecoded, waited, novoice, stolen, near, near_<what>}} ("near": heard at half volume or more;
 ## near_agg, near_novoice... what became of those), and of the working loops under "Loops" (asked:
@@ -178,6 +187,7 @@ class LoopVoice:
 	var fade_out := 0.33
 	var pitch := 1.0  # the source's "pitch" (a vehicle layer following its activity), 1 for the rest
 	var wanted := false
+	var start_offset := 0.0
 	# Spatial sound: where the scan last put its source, when, and its speed since (tiles a second).
 	var src := Vector3.ZERO
 	var seen_msec := 0
@@ -185,6 +195,7 @@ class LoopVoice:
 
 
 class Shot:
+	var idx := 0
 	var player: AudioStreamPlayer3D
 	var path := ""
 	var key := ""  # the sound definition, for aggregation
@@ -233,6 +244,8 @@ var _next_addon_loop := 1
 var _zoom_height := 0.0
 ## Spatial sound as applied to the players now (FxSettings.spatial is what was asked for).
 var _spatial_on := false
+## SfxNative: hearing math, batch voice stepping, loop scoring, voice pool selection, and playing-shot scan.
+var _shot_players: Array = []  # _shots' players, in order (SfxNative.playing)
 var _hear_focus := Vector3.ZERO  # spatial: the point looked at, which the scans go round
 var _listener_vel := Vector3.ZERO
 var _listener_last := Vector3.ZERO
@@ -241,6 +254,7 @@ var _last_played := {}  # path -> msec
 var _last_spot := {}  # path -> where it last played (the pool's repeat check)
 var _agg_victim: Shot = null  # _aggregate's: the voice a nearer sound of the same kind takes
 var _pending: Array = []  # [msec, path, def, pos, volume, speed, bus, own]: waiting for a decode
+var _pending_flat: Array = []  # [msec, path, volume, bus]: UI event sounds waiting for a decode
 var _log_timer := 0.0
 var _counts := {}  # what played since the last log line, by path
 ## --sfx-log measurements over each 5 s: the most voices at once, the loudest peaks (dB) on the
@@ -254,6 +268,48 @@ var _stat_peak_amb := -200.0
 var _stat_dups := 0
 var _stat_same := 0
 var _stat_dropped := 0
+var _nat: Object = null
+var _shot_playing := PackedByteArray()
+var _shot_bus_ids := PackedInt32Array()
+var _shot_priorities := PackedInt32Array()
+var _shot_owns := PackedByteArray()
+var _shot_started := PackedInt64Array()
+var _shot_lengths := PackedFloat32Array()
+var _shot_volumes := PackedFloat32Array()
+var _shot_reaches := PackedFloat32Array()
+var _shot_curves := PackedInt32Array()
+var _shot_key_hashes := PackedInt64Array()
+var _shot_pos := PackedVector3Array()
+var _pool_budgets_arr := PackedInt32Array()
+
+const _BUS_IDS := {"Walking": 0, "Effects": 1, "Weapons": 2, "Explosions": 3, "Enemies": 4, "Environment": 5}
+
+
+func _ensure_native() -> Object:
+	if _nat == null and NativeLibrary.ensure() and ClassDB.class_exists(&"SfxNative"):
+		_nat = ClassDB.instantiate(&"SfxNative")
+	return _nat
+
+
+static func _bus_id(bus: String) -> int:
+	return int(_BUS_IDS.get(bus, 1))
+
+
+static func _curve_id(curve: String) -> int:
+	match curve:
+		"":
+			return 0
+		"none":
+			return 1
+		"exponential":
+			return 2
+		"logarithmic":
+			return 3
+		"cosine":
+			return 4
+		"S-curve":
+			return 5
+	return 0
 
 
 ## A click or other window sound: "gui-click", "gui-tab", "inventory-move"... (Factorio's
@@ -266,6 +322,24 @@ static func play_ui(sound: String, volume := 1.0, kind := "", bus := "UI") -> vo
 	if instance != null and is_instance_valid(instance):
 		var path := sound if sound.ends_with(".ogg") else "core/sound/%s.ogg" % sound
 		instance.play_flat(path, volume, kind if kind != "" else "ui/" + path.get_file().get_basename(), bus)
+
+
+## Async variant of play_ui() for non-urgent event chimes (such as research-completed): when
+## --fx-async-audio is on and no add-on override intercepts the kind, decodes off-thread via
+## SoundBank.stream_soon() instead of stalling the main thread.
+static func play_ui_async(sound: String, volume := 1.0, kind := "", bus := "UI") -> void:
+	if not async_flat:
+		play_ui(sound, volume, kind, bus)
+		return
+	if UiSounds.takes(sound):
+		return
+	if instance != null and is_instance_valid(instance):
+		var path := sound if sound.ends_with(".ogg") else "core/sound/%s.ogg" % sound
+		var resolved_kind := kind if kind != "" else "ui/" + path.get_file().get_basename()
+		if instance.has_method("play_flat_async"):
+			instance.play_flat_async(path, volume, resolved_kind, bus)
+		else:
+			instance.play_flat(path, volume, resolved_kind, bus)
 
 
 ## One of Factorio's utility sounds by its name ("entity_settings_pasted" or "entity-settings-pasted";
@@ -340,6 +414,7 @@ static func _update_kinds_on() -> void:
 
 func _ready() -> void:
 	instance = self
+	_ensure_native()
 	FxSettings.load_settings()
 	SoundBank.prepare()
 	add_child(listener)
@@ -349,10 +424,33 @@ func _ready() -> void:
 		v.player = _player_3d()
 		v.player.bus = "Environment"  # Factorio: machines and vehicles
 		_loops.append(v)
-	for i in POOL_VOICES if pool else ONE_SHOT_VOICES:
+	var shot_count := POOL_VOICES if pool else ONE_SHOT_VOICES
+	_shot_playing.resize(shot_count)
+	_shot_bus_ids.resize(shot_count)
+	_shot_priorities.resize(shot_count)
+	_shot_owns.resize(shot_count)
+	_shot_started.resize(shot_count)
+	_shot_lengths.resize(shot_count)
+	_shot_volumes.resize(shot_count)
+	_shot_reaches.resize(shot_count)
+	_shot_curves.resize(shot_count)
+	_shot_key_hashes.resize(shot_count)
+	_shot_pos.resize(shot_count)
+	_pool_budgets_arr.resize(6)
+	for bname in _BUS_IDS:
+		var bid := int(_BUS_IDS[bname])
+		_pool_budgets_arr[bid] = int(POOL_BUDGETS.get(bname, POOL_BUDGETS["Effects"]))
+	for i in shot_count:
 		var s := Shot.new()
+		s.idx = i
 		s.player = _player_3d()
 		_shots.append(s)
+		_shot_players.append(s.player)
+		_shot_bus_ids[i] = 1
+		_shot_priorities[i] = 127
+		_shot_lengths[i] = 1.0
+		_shot_volumes[i] = 1.0
+		_shot_reaches[i] = 1.0
 	for i in UI_VOICES:
 		var p := AudioStreamPlayer.new()
 		p.bus = "UI"
@@ -439,40 +537,16 @@ func _ear() -> Transform3D:
 ## How loud a sound at `pos` is heard, 0 to 1: Factorio's fade over the audible distance, or with
 ## spatial sound spatial_gain.
 func distance_gain(pos: Vector3, reach := 1.0, curve := "") -> float:
-	if _spatial_on:
-		return spatial_gain(pos, reach, curve)
-	var here := listener_position()
-	var flat := Vector2(pos.x - here.x, pos.z - here.z).length()
-	var d := sqrt(flat * flat + _zoom_height * _zoom_height)
-	var x := d / (AUDIBLE_DISTANCE * maxf(reach, 0.05))
-	if x >= 1.0:
-		return 0.0
-	match curve:
-		"none":
-			return 1.0
-		"exponential":
-			return pow(1.0 - x, 3.0)
-		"logarithmic":
-			return 1.0 - log(1.0 + 9.0 * x) / log(10.0)
-		"cosine":
-			return 0.5 + 0.5 * cos(PI * x)
-		"S-curve":
-			return 1.0 - smoothstep(0.0, 1.0, x)
-	return pow(1.0 - x, 1.5)
+	var ear := _ear().origin
+	return float(_ensure_native().gain(pos, ear, ear, _spatial_on, _zoom_height, reach, curve))
 
 
 ## Spatial sound's loudness at `pos`, 0 to 1: full within SPATIAL_REF tiles (more for a sound that
 ## carries further), then 1/distance from the listener's ears, faded to nothing at SPATIAL_RANGE
 ## times the audible distance. A sound with no fade ("none") stays whole within that range.
 func spatial_gain(pos: Vector3, reach := 1.0, curve := "") -> float:
-	var r := maxf(reach, 0.05)
-	var d := _ear().origin.distance_to(pos)
-	var x := d / (AUDIBLE_DISTANCE * SPATIAL_RANGE * r)
-	if x >= 1.0:
-		return 0.0
-	if curve == "none":
-		return 1.0
-	return minf(1.0, SPATIAL_REF * sqrt(r) / maxf(d, 0.001)) * (1.0 - smoothstep(0.6, 1.0, x))
+	var ear := _ear().origin
+	return float(_ensure_native().gain(pos, ear, ear, true, _zoom_height, reach, curve))
 
 
 ## Spatial sound's high-frequency loss for a player heard at `heard` (its volume_db, linear): air
@@ -480,22 +554,12 @@ func spatial_gain(pos: Vector3, reach := 1.0, curve := "") -> float:
 ## (1 - min(1, heard)) * attenuation_filter_db with attenuation off, so the filter's dB is set to give
 ## the wanted loss at this loudness.
 func _shape(p: AudioStreamPlayer3D, heard: float) -> void:
-	var ear := _ear()
-	var to := p.global_position - ear.origin
-	var d := to.length()
-	var loss := minf(AIR_MAX_DB, d * AIR_DB_PER_TILE)
-	if d > 0.5:
-		loss += REAR_DB * maxf(0.0, (ear.basis.inverse() * (to / d)).z)
-	p.attenuation_filter_db = clampf(-loss / maxf(1.0 - minf(heard, 1.0), 0.05), -80.0, 0.0)
+	p.attenuation_filter_db = float(_ensure_native().filter_db(p.global_position, _ear(), heard))
 
 
 ## Doppler pitch for a source moving at `vel` (tiles a second) heard by the moving listener.
 func doppler(pos: Vector3, vel: Vector3) -> float:
-	var to := pos - _ear().origin
-	if to.length() < 0.5:
-		return 1.0
-	var apart := (vel - _listener_vel).dot(to.normalized())  # > 0: moving apart
-	return clampf(SPEED_OF_SOUND / maxf(SPEED_OF_SOUND + apart, 1.0), DOPPLER_MIN, DOPPLER_MAX)
+	return float(_ensure_native().doppler(pos, vel, _ear().origin, _listener_vel))
 
 
 ## Applies the asked-for spatial setting to every 3D player when it changed.
@@ -826,6 +890,19 @@ func _play(path: String, def: SoundBank.SoundDef, pos: Vector3, volume: float, s
 	s.player.pitch_scale = speed
 	s.player.bus = bus
 	s.player.play()
+	var si := s.idx
+	if si >= 0 and si < _shot_playing.size():
+		_shot_playing[si] = 1
+		_shot_bus_ids[si] = _bus_id(bus)
+		_shot_priorities[si] = def.priority
+		_shot_owns[si] = 1 if own else 0
+		_shot_started[si] = now
+		_shot_lengths[si] = s.length
+		_shot_volumes[si] = volume
+		_shot_reaches[si] = def.reach
+		_shot_curves[si] = _curve_id(def.attenuation)
+		_shot_key_hashes[si] = hash(def.key)
+		_shot_pos[si] = pos
 	_played += 1
 	_note(path, pos)
 	return true
@@ -844,19 +921,30 @@ func _repeat(path: String, pos: Vector3, now: int) -> bool:
 
 ## Sounds that waited for their file's decode: played once it is ready, given up after PENDING_MSEC.
 func _retry_pending() -> void:
-	if _pending.is_empty():
+	if _pending.is_empty() and _pending_flat.is_empty():
 		return
 	var now := Time.get_ticks_msec()
-	var keep: Array = []
-	for p: Array in _pending:
-		var path: String = p[1]
-		if SoundBank.stream_soon(path) != null:
-			_play(path, p[2], p[3], float(p[4]), float(p[5]), str(p[6]), null, bool(p[7]), true)
-		elif now - int(p[0]) < PENDING_MSEC:
-			keep.append(p)
-		else:
-			_count(str(p[6]), "undecoded", distance_gain(p[3], p[2].reach, p[2].attenuation) >= 0.5)
-	_pending = keep
+	if not _pending.is_empty():
+		var keep: Array = []
+		for p: Array in _pending:
+			var path: String = p[1]
+			if SoundBank.stream_soon(path) != null:
+				_play(path, p[2], p[3], float(p[4]), float(p[5]), str(p[6]), null, bool(p[7]), true)
+			elif now - int(p[0]) < PENDING_MSEC:
+				keep.append(p)
+			else:
+				_count(str(p[6]), "undecoded", distance_gain(p[3], p[2].reach, p[2].attenuation) >= 0.5)
+		_pending = keep
+	if not _pending_flat.is_empty():
+		var keep_flat: Array = []
+		for entry: Array in _pending_flat:
+			var fpath := str(entry[1])
+			var fstream := SoundBank.stream_soon(fpath)
+			if fstream != null:
+				_flat(fpath, float(entry[2]), str(entry[3]), fstream)
+			elif now - int(entry[0]) < PENDING_FLAT_MSEC:
+				keep_flat.append(entry)
+		_pending_flat = keep_flat
 
 
 static func _count(bus: String, what: String, near: bool, n := 1) -> void:
@@ -873,6 +961,17 @@ static func reset_counts() -> void:
 	counts.clear()
 
 
+func _sync_shot_playing() -> void:
+	_shot_playing.fill(0)
+	var nat := _ensure_native()
+	if nat != null:
+		for i: int in nat.playing(_shot_players):
+			_shot_playing[i] = 1
+	else:
+		for i in _shots.size():
+			_shot_playing[i] = 1 if (_shots[i] as Shot).player.playing else 0
+
+
 ## Factorio's aggregation: the volume factor for one more of `def` now (0: don't play it).
 ## With the pool, `loudness` (>= 0: the new sound as heard) lets a nearer one take the place of the
 ## quietest counted one when `remove` would drop it (_agg_victim), so near beats far: ten turrets'
@@ -880,6 +979,19 @@ static func reset_counts() -> void:
 func _aggregate(def: SoundBank.SoundDef, now: int, loudness := -1.0) -> float:
 	if def.max_count <= 0:
 		return 1.0
+	var nat := _ensure_native()
+	if nat != null:
+		_sync_shot_playing()
+		var res: PackedFloat32Array = nat.call("check_aggregate", hash(def.key), def.max_count,
+			def.count_already_playing, def.progress_threshold, def.remove, def.volume_reduction_rate,
+			loudness, now, _shot_playing, _shot_key_hashes, _shot_owns, _shot_started, _shot_lengths,
+			_shot_volumes, _shot_reaches, _shot_curves, _shot_pos, _ear(), listener_position(),
+			_zoom_height, _spatial_on)
+		if res.size() >= 2:
+			var vidx := int(res[1])
+			if vidx >= 0 and vidx < _shots.size():
+				_agg_victim = _shots[vidx]
+			return float(res[0])
 	var n := 0
 	var quietest: Shot = null
 	var quietest_now := 0.0
@@ -921,6 +1033,14 @@ func _combat_aggregate(path: String, now: int, key := "") -> float:
 ## A voice from the pool (POOL_VOICES) for a sound of `bus`, `priority` and `loudness` (as heard now),
 ## by the rules at POOL_BUDGETS; null when it doesn't get one.
 func _pool_voice(bus: String, priority: int, loudness: float, own: bool, now: int) -> Shot:
+	var nat := _ensure_native()
+	if nat != null:
+		_sync_shot_playing()
+		var vidx := int(nat.call("select_pool_voice", _bus_id(bus), priority, loudness, own, now,
+			_shot_playing, _shot_bus_ids, _shot_priorities, _shot_owns, _shot_started, _shot_lengths,
+			_shot_volumes, _shot_reaches, _shot_curves, _shot_pos, _pool_budgets_arr, 0,
+			_ear(), listener_position(), _zoom_height, _spatial_on))
+		return _shots[vidx] if vidx >= 0 and vidx < _shots.size() else null
 	var budget: int = POOL_BUDGETS.get(bus, POOL_BUDGETS["Effects"])
 	var used := {}
 	var free: Shot = null
@@ -984,6 +1104,14 @@ func _heard_now(s: Shot, now: int) -> float:
 ## of the category (or of all) if the new sound outranks it, else null.
 func _shot_voice(bus: String, priority: int, loudness: float) -> Shot:
 	var limit: int = (COMBAT_LIMITS if combat_limits else CATEGORY_LIMITS).get(bus, ONE_SHOT_VOICES)
+	var nat := _ensure_native()
+	if nat != null:
+		_sync_shot_playing()
+		var vidx := int(nat.call("select_shot_voice", _bus_id(bus), priority, loudness,
+			_shot_playing, _shot_bus_ids, _shot_priorities, _shot_started,
+			_shot_volumes, _shot_reaches, _shot_curves, _shot_pos, limit, bus in NEWEST_WINS,
+			_ear(), listener_position(), _zoom_height, _spatial_on))
+		return _shots[vidx] if vidx >= 0 and vidx < _shots.size() else null
 	var in_bus := 0
 	var oldest_bus: Shot = null
 	var weakest_bus: Shot = null
@@ -1098,6 +1226,17 @@ func play_flat(path: String, volume := 1.0, kind := "", bus := "UI") -> void:
 		_flat(path, volume, bus)
 
 
+func play_flat_async(path: String, volume := 1.0, kind := "", bus := "UI") -> void:
+	if not async_flat or (kind != "" and _kinds_on and not kind_entry(kind).is_empty()):
+		play_flat(path, volume, kind, bus)
+		return
+	var s := SoundBank.stream_soon(path)
+	if s != null:
+		_flat(path, volume, bus, s)
+	elif _pending_flat.size() < PENDING_FLAT_MAX:
+		_pending_flat.append([Time.get_ticks_msec(), path, volume, bus])
+
+
 func _flat(path: String, volume: float, bus := "UI", given: AudioStream = null) -> bool:
 	var stream := given if given != null else SoundBank.stream(path)
 	if stream == null:
@@ -1122,39 +1261,99 @@ func _flat(path: String, volume: float, bus := "UI", given: AudioStream = null) 
 ## max_sounds_per_prototype, 0: default), fade_in, fade_out (seconds), own (optional: the player's
 ## own vehicle)}. The loudest get the voices, at most per_group of each group; voices that lose their
 ## source fade out. With the pool the player's own come first, whatever plays louder.
+## Currently wanted working-loop source keys (for fx.gd sliced pre-cull KEEP_BONUS parity).
+func active_loop_keys() -> Dictionary:
+	var out := {}
+	for v: LoopVoice in _loops:
+		if v.key != null and v.wanted:
+			out[v.key] = true
+	return out
+
+
 func set_loops(sources: Array) -> void:
 	var playing := {}
 	for v: LoopVoice in _loops:
 		if v.key != null and v.wanted:
 			playing[v.key] = true
-	var scored: Array = []
-	for s: Dictionary in sources:
-		var g := distance_gain(s["pos"], float(s.get("reach", 1.0)), str(s.get("curve", "")))
-		if g <= 0.0:
-			continue
-		var loudness := float(s["volume"]) * g * (KEEP_BONUS if playing.has(s["key"]) else 1.0)
-		if pool and bool(s.get("own", false)):
-			loudness += 1000.0
-		scored.append([loudness, s])
-	scored.sort_custom(func(a, b): return a[0] > b[0])
-	_count("Loops", "asked", false, scored.size())
 	var chosen := {}
-	var per_group := {}
-	for entry in scored:
-		if chosen.size() >= _loops.size():
-			_count("Loops", "novoice", false)
-			continue
-		var s: Dictionary = entry[1]
-		var group := str(s.get("group", s["path"]))
-		var limit := int(s.get("per_group", 0))
-		if limit <= 0:
-			limit = DEFAULT_PER_PROTOTYPE
-		var n: int = per_group.get(group, 0)
-		if n >= limit and not (pool and bool(s.get("own", false))):
-			_count("Loops", "cut", false)
-			continue
-		per_group[group] = n + 1
-		chosen[s["key"]] = s
+	var nat := _ensure_native()
+	if nat != null and not sources.is_empty():
+		var sn := sources.size()
+		var pos_arr := PackedVector3Array()
+		var vol_arr := PackedFloat32Array()
+		var reach_arr := PackedFloat32Array()
+		var curve_arr := PackedInt32Array()
+		var gid_arr := PackedInt32Array()
+		var glim_arr := PackedInt32Array()
+		var play_arr := PackedByteArray()
+		var own_arr := PackedByteArray()
+		pos_arr.resize(sn)
+		vol_arr.resize(sn)
+		reach_arr.resize(sn)
+		curve_arr.resize(sn)
+		gid_arr.resize(sn)
+		glim_arr.resize(sn)
+		play_arr.resize(sn)
+		own_arr.resize(sn)
+		var gmap := {}
+		var next_gid := 1
+		for i in sn:
+			var s: Dictionary = sources[i]
+			pos_arr[i] = s["pos"]
+			vol_arr[i] = float(s["volume"])
+			reach_arr[i] = float(s.get("reach", 1.0))
+			curve_arr[i] = _curve_id(str(s.get("curve", "")))
+			var gname := str(s.get("group", s["path"]))
+			var gid := int(gmap.get(gname, 0))
+			if gid == 0:
+				gid = next_gid
+				next_gid += 1
+				gmap[gname] = gid
+			gid_arr[i] = gid
+			glim_arr[i] = int(s.get("per_group", 0))
+			play_arr[i] = 1 if playing.has(s["key"]) else 0
+			own_arr[i] = 1 if bool(s.get("own", false)) else 0
+		var sel: PackedInt32Array = nat.call("score_and_select_loops", pos_arr, vol_arr, reach_arr,
+			curve_arr, gid_arr, glim_arr, play_arr, own_arr, _ear(), listener_position(),
+			_zoom_height, _spatial_on, pool, _loops.size())
+		if sel.size() >= 3:
+			if sel[0] > 0:
+				_count("Loops", "asked", false, sel[0])
+			if sel[1] > 0:
+				_count("Loops", "novoice", false, sel[1])
+			if sel[2] > 0:
+				_count("Loops", "cut", false, sel[2])
+			for k in range(3, sel.size()):
+				var s: Dictionary = sources[sel[k]]
+				chosen[s["key"]] = s
+	else:
+		var scored: Array = []
+		for s: Dictionary in sources:
+			var g := distance_gain(s["pos"], float(s.get("reach", 1.0)), str(s.get("curve", "")))
+			if g <= 0.0:
+				continue
+			var loudness := float(s["volume"]) * g * (KEEP_BONUS if playing.has(s["key"]) else 1.0)
+			if pool and bool(s.get("own", false)):
+				loudness += 1000.0
+			scored.append([loudness, s])
+		scored.sort_custom(func(a, b): return a[0] > b[0])
+		_count("Loops", "asked", false, scored.size())
+		var per_group := {}
+		for entry in scored:
+			if chosen.size() >= _loops.size():
+				_count("Loops", "novoice", false)
+				continue
+			var s: Dictionary = entry[1]
+			var group := str(s.get("group", s["path"]))
+			var limit := int(s.get("per_group", 0))
+			if limit <= 0:
+				limit = DEFAULT_PER_PROTOTYPE
+			var n: int = per_group.get(group, 0)
+			if n >= limit and not (pool and bool(s.get("own", false))):
+				_count("Loops", "cut", false)
+				continue
+			per_group[group] = n + 1
+			chosen[s["key"]] = s
 	for v: LoopVoice in _loops:
 		v.wanted = v.key != null and chosen.has(v.key) and chosen[v.key]["path"] == v.path
 		if v.wanted:
@@ -1167,7 +1366,10 @@ func set_loops(sources: Array) -> void:
 			v.pitch = float(s.get("pitch", 1.0))
 			v.player.pitch_scale = v.pitch
 			chosen.erase(v.key)
+	var started_new := 0
 	for key in chosen:
+		if loop_stagger and started_new >= 1:
+			break
 		var s: Dictionary = chosen[key]
 		var voice := _free_voice()
 		if voice == null:
@@ -1197,8 +1399,12 @@ func set_loops(sources: Array) -> void:
 		voice.seen_msec = Time.get_ticks_msec()
 		voice.vel = Vector3.ZERO
 		voice.player.volume_db = -80.0
-		# Start somewhere in the loop, so a row of machines doesn't play in unison.
-		voice.player.play(randf() * maxf(0.0, stream.get_length() - 0.1))
+		# (--sfx-loop-stagger) AudioStreamOggVorbis seeks synchronously on main thread; staggering 1/call at 0.0
+		# desynchronizes identical machines naturally without Ogg decode spikes. WAV keeps O(1) random offset.
+		var offset := _loop_offset(stream)
+		voice.start_offset = offset
+		voice.player.play(offset)
+		started_new += 1
 		_note(voice.path + " (loop)", s["pos"])
 	var held := 0
 	for v: LoopVoice in _loops:
@@ -1218,6 +1424,14 @@ func _seen(v: LoopVoice, pos: Vector3) -> void:
 	v.src = pos
 	v.seen_msec = now
 	v.player.global_position = pos
+
+
+## Where a working loop starts (set_loops, one new voice a call, so the stagger de-phases identical machines): 0.0 for an Ogg stream (--sfx-loop-stagger: Ogg seeks synchronously on the main thread, and a
+## start at 0.0 needs none), a random point for WAV (an O(1) offset); every loop random with the switch off.
+static func _loop_offset(stream: AudioStream) -> float:
+	if loop_stagger and stream is AudioStreamOggVorbis:
+		return 0.0
+	return randf() * maxf(0.0, stream.get_length() - 0.1)
 
 
 func _free_voice() -> LoopVoice:
@@ -1269,6 +1483,7 @@ func stop_all() -> void:
 	for s: Shot in _shots:
 		s.player.stop()
 	_pending.clear()
+	_pending_flat.clear()
 	for id in _addon_loops.keys():
 		_free_addon_loop(_addon_loops[id])
 	_addon_loops.clear()
@@ -1276,37 +1491,105 @@ func stop_all() -> void:
 
 
 func _process(delta: float) -> void:
+	var tq := Time.get_ticks_usec()
 	if not listeners.is_empty():
 		refresh_hearing()
+	Probing.add("sfx_hearing", tq)
+	tq = Time.get_ticks_usec()
 	_retry_pending()
 	_sync_spatial()
 	if _spatial_on:
 		_track_listener(delta)
+	Probing.add("sfx_misc", tq)
+	tq = Time.get_ticks_usec()
 	var now := Time.get_ticks_msec()
-	for v: LoopVoice in _loops:
-		if v.key == null:
-			continue
-		if v.wanted:
-			v.gain = minf(1.0, v.gain + delta / v.fade_in)
-		else:
-			v.gain -= delta / v.fade_out
-			if v.gain <= 0.0:
-				v.player.stop()
-				v.key = null
-				continue
-		if _spatial_on and v.vel != Vector3.ZERO:
-			v.player.global_position = v.src + v.vel * minf((now - v.seen_msec) / 1000.0, 0.5)
-		var heard := v.gain * v.volume * distance_gain(v.player.global_position, v.reach, v.curve)
-		v.player.volume_db = linear_to_db(maxf(heard, 0.0001))
-		if _spatial_on:
-			_shape(v.player, heard)
-			v.player.pitch_scale = doppler(v.player.global_position, v.vel)
+	var nat := _ensure_native()
+	var ear := _ear()
+	var here := ear.origin
+	var ln := _loops.size()
+	if ln > 0:
+		var l_act := PackedByteArray()
+		var l_want := PackedByteArray()
+		var l_gain := PackedFloat64Array()
+		var l_vol := PackedFloat64Array()
+		var l_fin := PackedFloat64Array()
+		var l_fout := PackedFloat64Array()
+		var l_reach := PackedFloat64Array()
+		var l_curve := PackedInt32Array()
+		var l_src := PackedVector3Array()
+		var l_vel := PackedVector3Array()
+		var l_seen := PackedInt64Array()
+		var l_pos := PackedVector3Array()
+		l_act.resize(ln)
+		l_want.resize(ln)
+		l_gain.resize(ln)
+		l_vol.resize(ln)
+		l_fin.resize(ln)
+		l_fout.resize(ln)
+		l_reach.resize(ln)
+		l_curve.resize(ln)
+		l_src.resize(ln)
+		l_vel.resize(ln)
+		l_seen.resize(ln)
+		l_pos.resize(ln)
+		var any_loop := false
+		for i in ln:
+			var v: LoopVoice = _loops[i]
+			if v.key != null:
+				any_loop = true
+				l_act[i] = 1
+				l_want[i] = 1 if v.wanted else 0
+				l_gain[i] = v.gain
+				l_vol[i] = v.volume
+				l_fin[i] = v.fade_in
+				l_fout[i] = v.fade_out
+				l_reach[i] = v.reach
+				l_curve[i] = _curve_id(v.curve)
+				l_src[i] = v.src
+				l_vel[i] = v.vel
+				l_seen[i] = v.seen_msec
+				l_pos[i] = v.player.global_position
+		if any_loop:
+			var lout: PackedFloat64Array = nat.call("step_loops", delta, now, ear, here, _listener_vel,
+				_zoom_height, _spatial_on, l_act, l_want, l_gain, l_vol, l_fin, l_fout,
+				l_reach, l_curve, l_src, l_vel, l_seen, l_pos)
+			for i in ln:
+				var v: LoopVoice = _loops[i]
+				if v.key == null:
+					continue
+				var o := i * 7
+				var ng := lout[o]
+				if ng < 0.0:
+					v.player.stop()
+					v.key = null
+					continue
+				v.gain = ng
+				if _spatial_on and v.vel != Vector3.ZERO:
+					v.player.global_position = Vector3(lout[o + 1], lout[o + 2], lout[o + 3])
+				v.player.volume_db = lout[o + 4]
+				if _spatial_on:
+					v.player.attenuation_filter_db = lout[o + 5]
+					v.player.pitch_scale = lout[o + 6]
+	Probing.add("sfx_loops", tq)
+	Probing.count("sfx_loop_voices", _loops.size())
+	tq = Time.get_ticks_usec()
 	# One-shots follow the listener too (the view moves while an explosion rings out).
-	for s: Shot in _shots:
-		if s.player.playing:
-			s.player.volume_db = linear_to_db(maxf(_heard(s), 0.0001))
+	var playing_shots: PackedInt32Array = nat.playing(_shot_players)
+	if not playing_shots.is_empty():
+		_shot_playing.fill(0)
+		for i: int in playing_shots:
+			_shot_playing[i] = 1
+			_shot_pos[i] = (_shots[i] as Shot).player.global_position
+		var sout: PackedFloat32Array = nat.call("step_shots", ear, here, _zoom_height, _spatial_on,
+			_shot_playing, _shot_pos, _shot_volumes, _shot_reaches, _shot_curves)
+		for i: int in playing_shots:
+			var s: Shot = _shots[i]
+			s.player.volume_db = sout[i * 2]
 			if _spatial_on:
-				_shape(s.player, _heard(s))
+				s.player.attenuation_filter_db = sout[i * 2 + 1]
+	Probing.add("sfx_shots", tq)
+	Probing.count("sfx_shot_voices", _shots.size())
+	tq = Time.get_ticks_usec()
 	for id in _addon_loops.keys():
 		var l: AddonLoop = _addon_loops[id]
 		if l.player == null or not is_instance_valid(l.player):
@@ -1332,6 +1615,7 @@ func _process(delta: float) -> void:
 		if _spatial_on and l.positional:
 			_shape(l.player, heard_loop)
 		l.player.set("pitch_scale", l.pitch)
+	Probing.add("sfx_addon", tq)
 	if FxSettings.log_sounds:
 		_measure()
 		_log_timer += delta

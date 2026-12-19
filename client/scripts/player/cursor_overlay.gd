@@ -11,6 +11,7 @@ extends MeshInstance3D
 
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 
@@ -35,22 +36,40 @@ const LIFT := 0.06
 ## higher on curved Terrain Elevation hills, subdivided up to HILL_MAX_CELLS per side on hills.
 const AREA_LIFT := 0.02
 const AREA_HILL_LIFT := 0.04
+const AREA_EDGE_LIFT := 0.035
+const AREA_EDGE_HILL_LIFT := 0.055
 const HILL_MAX_CELLS := 32
 const BELT_TYPES := ["transport-belt", "underground-belt", "splitter", "lane-splitter", "loader", "loader-1x1", "linked-belt"]
 ## A fluid's icon at a connection (tiles across), on the connection's own tile just inside the machine's edge.
 const FLUID_ICON := 0.55
 ## L10: on unless --fluid-icons=off (docs/RUNNING.md).
 static var fluid_icons := Switches.on("--fluid-icons")
+static var _highlight_native: Object = null
 
 var _mesh := ImmediateMesh.new()
 ## Ground-level area marks ("area" and "cover"), depth-tested under models at AREA_PRIORITY.
 var _areas := MeshInstance3D.new()
-var _areas_mesh := ImmediateMesh.new()
+var _areas_mesh := ArrayMesh.new()
 var _last_area_marks: Array = []
-var _last_hills_ver := -2
+var _last_hills_sig := -2
+var _last_area_ck := ""
+## Raised ground-level perimeter borders ("cover" with "edge": true), over fills and grass, under models.
+var _area_edges := MeshInstance3D.new()
+var _area_edges_mesh := ArrayMesh.new()
+var _last_edge_marks: Array = []
+var _last_edge_hills_sig := -2
+var _last_edge_ck := ""
+var _mesh_array_cache := {}
 ## Pictures drawn flat (fluid icons): a pool of quads, one material a picture.
 var _icon_quads: Array[MeshInstance3D] = []
 var _icon_materials := {}
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and NativeLibrary.ensure() and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 func _init() -> void:
@@ -59,6 +78,11 @@ func _init() -> void:
 	_areas.material_override = GroundHeight.mark_material(Color.WHITE, true, GroundHeight.AREA_PRIORITY)
 	_areas.visible = false
 	add_child(_areas)
+	_area_edges.mesh = _area_edges_mesh
+	_area_edges.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_area_edges.material_override = GroundHeight.mark_material(Color.WHITE, true, GroundHeight.AREA_EDGE_PRIORITY)
+	_area_edges.visible = false
+	add_child(_area_edges)
 
 
 func _ready() -> void:
@@ -104,56 +128,33 @@ static func area(rect: Rect2, fill: Color, edge: Color, y := 0.0, over := false)
 
 
 ## Areas filled in one colour and no edge, `rects` not overlapping (union_rects), so where several
-## meet the tint doesn't stack: poles' supply areas.
-static func cover(rects: Array, fill := SUPPLY) -> Dictionary:
-	return {"k": "cover", "rects": rects, "c": fill}
+## meet the tint doesn't stack: poles' supply areas and roboport coverage fills/borders. Pass
+## `edge = true` for perimeter borders raised above fills and grass.
+static func cover(rects: Array, fill := SUPPLY, edge := false, cache_key := "") -> Dictionary:
+	var m := {"k": "cover", "rects": rects, "c": fill}
+	if edge:
+		m["edge"] = true
+	if cache_key != "":
+		m["ck"] = cache_key
+	return m
 
 
-## The union of rectangles as rectangles that don't overlap: the bands between their top and bottom
-## edges, each band's spans merged, a span carried down while the next band has the same one.
+static func _native() -> Object:
+	if _highlight_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"HighlightNative"):
+		_highlight_native = ClassDB.instantiate(&"HighlightNative")
+	return _highlight_native
+
+
+## The union of rectangles as rectangles that don't overlap (HighlightNative).
 static func union_rects(rects: Array) -> Array:
-	var ys := {}
-	for r: Rect2 in rects:
-		ys[r.position.y] = true
-		ys[r.end.y] = true
-	var edges: Array = ys.keys()
-	edges.sort()
-	var by_top := rects.duplicate()
-	by_top.sort_custom(func(a: Rect2, b: Rect2) -> bool: return a.position.y < b.position.y)
-	var out: Array = []
-	var open := {}  # span (Vector2 x0, x1) of the band above -> its rectangle's index in `out`
-	var active: Array = []
-	var next := 0
-	for i in range(edges.size() - 1):
-		var y0: float = edges[i]
-		var y1: float = edges[i + 1]
-		while next < by_top.size() and (by_top[next] as Rect2).position.y <= y0:
-			active.append(by_top[next])
-			next += 1
-		var spans: Array = []
-		var still: Array = []
-		for r: Rect2 in active:
-			if r.end.y > y0:
-				still.append(r)
-				spans.append(Vector2(r.position.x, r.end.x))
-		active = still
-		var now := {}
-		for s: Vector2 in _merged(spans):
-			if open.has(s):
-				var k: int = open[s]
-				var grown: Rect2 = out[k]
-				grown.size.y = y1 - grown.position.y
-				out[k] = grown
-				now[s] = k
-			else:
-				now[s] = out.size()
-				out.append(Rect2(s.x, y0, s.y - s.x, y1 - y0))
-		open = now
-	return out
+	return _native().call("union_rects", rects)
 
 
 ## `r` less what `cut` covers, as rectangles that don't overlap.
 static func minus(r: Rect2, cut: Array) -> Array:
+	var nat := _nat()
+	if nat != null:
+		return nat.call(&"minus_rects", r, cut)
 	var clipped: Array = []
 	for c: Rect2 in cut:
 		var i := r.intersection(c)
@@ -183,6 +184,12 @@ static func minus(r: Rect2, cut: Array) -> Array:
 		if x < r.end.x:
 			out.append(Rect2(x, y0, r.end.x - x, y1 - y0))
 	return out
+
+
+## The border of the union of `rects` as strips `w` tiles wide just inside it, not overlapping
+## (HighlightNative.outline_rects): Factorio's outline round a network's logistic or construction area.
+static func outline_rects(rects: Array, w: float) -> Array:
+	return _native().call("outline_rects", rects, w)
 
 
 ## Spans (Vector2 x0, x1) sorted and joined where they touch or overlap.
@@ -222,7 +229,7 @@ static func brackets(centre: Vector2, half: Vector2, yaw := 0.0, color := SELECT
 ## The marks for an entity of `type` at `pos` facing `dir`, from its `eprops` overlay `x`; with
 ## `placing`, also what only shows while it is being placed (a belt's way). `fc`: the record's live fluid
 ## connections with their fluids (L10, world frame), drawn in place of the prototype's.
-static func marks_for(type: String, x: Dictionary, pos: Vector2, dir: int, placing: bool, fc: Array = []) -> Array:
+static func marks_for(type: String, x: Dictionary, pos: Vector2, dir: int, placing: bool, fc: Array = [], skip_roboport_area := false) -> Array:
 	var out: Array = []
 	if placing and BELT_TYPES.has(type):
 		out.append(arrow(pos, dir_vector(dir)))
@@ -232,7 +239,7 @@ static func marks_for(type: String, x: Dictionary, pos: Vector2, dir: int, placi
 		var flow := drop - pick
 		out.append(arrow(pos + pick, flow))
 		out.append(arrow(pos + drop, flow))
-	if x.has("lr"):
+	if x.has("lr") and not skip_roboport_area:
 		var c := float(x.get("cr", 0.0))
 		if c > 0.0:
 			out.append(area(Rect2(pos - Vector2(c, c), Vector2(c, c) * 2.0), CONSTRUCTION_FILL, CONSTRUCTION_EDGE))
@@ -297,6 +304,7 @@ func show_marks(marks: Array) -> void:
 		_clear_areas()
 		return
 	var area_marks: Array = []
+	var edge_marks: Array = []
 	var top_areas: Array = []
 	var top_marks: Array = []
 	for m: Dictionary in marks:
@@ -308,7 +316,10 @@ func show_marks(marks: Array) -> void:
 			else:
 				area_marks.append(m)
 		elif kind == "cover":
-			area_marks.append(m)
+			if bool(m.get("edge", false)):
+				edge_marks.append(m)
+			else:
+				area_marks.append(m)
 		elif kind != "icon":
 			top_marks.append(m)
 	_mesh.clear_surfaces()
@@ -344,63 +355,83 @@ func show_marks(marks: Array) -> void:
 				"unbuilt":
 					_unbuilt(m["at"], m["dir"], m["c"], m["ca"], bool(m.get("arrow", true)))
 		_mesh.surface_end()
-	_show_areas(area_marks)
+	_show_areas(area_marks, edge_marks)
 
 
 func _clear_areas() -> void:
 	_areas_mesh.clear_surfaces()
 	_areas.visible = false
 	_last_area_marks = []
-	_last_hills_ver = -2
+	_last_hills_sig = -2
+	_last_area_ck = ""
+	_area_edges_mesh.clear_surfaces()
+	_area_edges.visible = false
+	_last_edge_marks = []
+	_last_edge_hills_sig = -2
+	_last_edge_ck = ""
 
 
-func _show_areas(area_marks: Array) -> void:
-	if area_marks.is_empty():
+func _show_areas(area_marks: Array, edge_marks: Array = []) -> void:
+	if area_marks.is_empty() and edge_marks.is_empty():
 		_clear_areas()
 		return
 	var hills_on := GroundHeight.is_on()
-	var hills_ver := GroundHeight.version() if hills_on else -1
-	if hills_ver == _last_hills_ver and area_marks == _last_area_marks:
-		_areas.visible = _areas_mesh.get_surface_count() > 0
-		return
-	_areas_mesh.clear_surfaces()
-	var has_any := false
-	for m: Dictionary in area_marks:
-		var k := str(m["k"])
-		if k == "area":
-			if (m["rect"] as Rect2).has_area():
-				has_any = true
-				break
-		elif k == "cover":
-			for r: Rect2 in m["rects"]:
-				if r.has_area():
-					has_any = true
-					break
-			if has_any:
-				break
-	if has_any:
-		var lift := AREA_HILL_LIFT if hills_on else AREA_LIFT
-		_areas_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
-		for m: Dictionary in area_marks:
-			var k := str(m["k"])
-			if k == "area":
-				var r: Rect2 = m["rect"]
-				if r.has_area():
-					var fill: Color = m["fill"]
-					var edge: Color = m["edge"]
-					_area_rect(r, fill, lift, hills_on)
-					var w := clampf(r.size.x * 0.004, 0.06, 0.2)
-					_area_frame(r, w, edge, lift, hills_on)
-			elif k == "cover":
-				var col: Color = m["c"]
-				var rects: Array = m["rects"]
-				for r: Rect2 in rects:
-					if r.has_area():
-						_area_rect(r, col, lift, hills_on)
-		_areas_mesh.surface_end()
-	_areas.visible = _areas_mesh.get_surface_count() > 0
-	_last_hills_ver = hills_ver
-	_last_area_marks = _copy_area_marks(area_marks)
+	var step := GroundHeight.tile_step() if hills_on else 1.0
+	var hills_sig := (100000 + roundi(step * 100.0)) if hills_on else -1
+	var area_state := _sync_area_layer(_areas, _areas_mesh, area_marks,
+		AREA_HILL_LIFT if hills_on else AREA_LIFT, hills_on, hills_sig, step, _last_hills_sig, _last_area_marks, _last_area_ck)
+	_last_hills_sig = int(area_state[0])
+	_last_area_marks = area_state[1]
+	_last_area_ck = str(area_state[2])
+	var edge_state := _sync_area_layer(_area_edges, _area_edges_mesh, edge_marks,
+		AREA_EDGE_HILL_LIFT if hills_on else AREA_EDGE_LIFT, hills_on, hills_sig, step, _last_edge_hills_sig, _last_edge_marks, _last_edge_ck)
+	_last_edge_hills_sig = int(edge_state[0])
+	_last_edge_marks = edge_state[1]
+	_last_edge_ck = str(edge_state[2])
+
+
+static func _marks_cache_key(marks: Array) -> String:
+	if marks.is_empty():
+		return ""
+	var parts := PackedStringArray()
+	for m: Dictionary in marks:
+		var ck := str(m.get("ck", ""))
+		if ck == "":
+			return ""
+		parts.append(ck)
+	return "|".join(parts)
+
+
+## Updates one ground mark mesh layer (`_areas` or `_area_edges`), skipping rebuilds when unchanged.
+func _sync_area_layer(target: MeshInstance3D, target_mesh: ArrayMesh, marks: Array, lift: float,
+		hills_on: bool, hills_sig: int, step: float, last_sig: int, last_marks: Array, last_ck: String) -> Array:
+	if marks.is_empty():
+		target_mesh.clear_surfaces()
+		target.visible = false
+		return [-2, [], ""]
+	var ck := _marks_cache_key(marks)
+	if hills_sig == last_sig:
+		if ck != "" and ck == last_ck:
+			target.visible = target_mesh.get_surface_count() > 0
+			return [last_sig, last_marks, last_ck]
+		if ck == "" and last_ck == "" and marks == last_marks:
+			target.visible = target_mesh.get_surface_count() > 0
+			return [last_sig, last_marks, ""]
+	var cache_k := [ck, lift, hills_on, step]
+	var arrays: Array
+	if ck != "" and _mesh_array_cache.has(cache_k):
+		arrays = _mesh_array_cache[cache_k]
+	else:
+		arrays = _native().call("build_area_mesh", marks, lift, hills_on, step)
+		if ck != "":
+			if _mesh_array_cache.size() >= 16:
+				_mesh_array_cache.clear()
+			_mesh_array_cache[cache_k] = arrays
+	target_mesh.clear_surfaces()
+	if not arrays.is_empty():
+		target_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	target.visible = target_mesh.get_surface_count() > 0
+	return [hills_sig, [] if ck != "" else _copy_area_marks(marks), ck]
 
 
 static func _copy_area_marks(marks: Array) -> Array:
@@ -448,10 +479,6 @@ func _show_icons(marks: Array) -> void:
 		_icon_quads[j].visible = false
 
 
-func _area_rect(r: Rect2, color: Color, lift: float, hills_on: bool) -> void:
-	_area_rect_on(_areas_mesh, r, color, lift, hills_on)
-
-
 static func _area_rect_on(target: ImmediateMesh, r: Rect2, color: Color, lift: float, hills_on: bool) -> void:
 	if not r.has_area():
 		return
@@ -471,10 +498,6 @@ static func _area_rect_on(target: ImmediateMesh, r: Rect2, color: Color, lift: f
 			var x0 := r.position.x + dx * float(ix)
 			var x1 := r.end.x if ix == nx - 1 else r.position.x + dx * float(ix + 1)
 			_quad_on(target, Vector2(x0, y0), Vector2(x1, y0), Vector2(x1, y1), Vector2(x0, y1), color, lift)
-
-
-func _area_frame(r: Rect2, w: float, color: Color, lift: float, hills_on: bool) -> void:
-	_area_frame_on(_areas_mesh, r, w, color, lift, hills_on)
 
 
 static func _area_frame_on(target: ImmediateMesh, r: Rect2, w: float, color: Color, lift: float, hills_on: bool) -> void:

@@ -71,6 +71,7 @@ class EntityProto:
 
 
 var version := 0
+var _store: Object = null
 var entities := {}  # id -> EntityProto
 var entities_by_name := {}  # name -> EntityProto
 var tile_colors := PackedColorArray()
@@ -80,6 +81,8 @@ var tile_is_water := PackedByteArray()
 var _water_list := -1  # the graphics list (ModGraphics.generation) tile_is_water was worked out with
 var item_names := {}  # id -> name
 var item_ids := {}  # name -> id
+var item_spoil := {}  # item id -> [result_id, trigger_01, next_spoil_ticks]
+var items_version := 0
 var fluid_names := {}  # id -> name
 var fluid_colors := {}  # name -> Color
 var item_places := {}  # item name -> the entity it builds, when that has another name (rail); "" none
@@ -91,18 +94,36 @@ const NEVER_PLACED := {"projectile": true, "artillery-projectile": true, "explos
 	"character-corpse": true, "speech-bubble": true, "flying-text": true, "highlight-box": true, "resource": true}
 
 
+func bind_store(store: Object) -> void:
+	_store = store
+	if _store != null:
+		sync_store(_store)
+
+
+func sync_store(store: Object) -> void:
+	if store == null:
+		return
+	store.clear_protos()
+	for p: EntityProto in entities.values():
+		store.set_entity_proto(p.id, p.name, p.type, p.flags, p.box_min, p.box_max, p.tile_size)
+
+
 func clear() -> void:
 	version += 1
 	entities.clear()
 	entities_by_name.clear()
 	item_names.clear()
 	item_ids.clear()
+	item_spoil.clear()
+	items_version += 1
 	fluid_names.clear()
 	fluid_colors.clear()
 	item_places.clear()
 	tile_colors = PackedColorArray()
 	tile_names = PackedStringArray()
 	tile_is_water = PackedByteArray()
+	if _store != null:
+		_store.clear_protos()
 
 
 ## [id, name, type, x1, y1, x2, y2, r, g, b, tile_width, tile_height]
@@ -122,6 +143,8 @@ func add_entities(list: Array) -> void:
 		p.tile_size = Vector2i(int(rec[10]), int(rec[11]))
 		entities[p.id] = p
 		entities_by_name[p.name] = p
+	if _store != null:
+		_store.set_entity_protos(list)
 
 
 ## [id, name, r, g, b]
@@ -174,14 +197,19 @@ static func _terrain() -> GDScript:
 	return load("res://scripts/world/terrain_textures.gd")
 
 
-## [id, name] or [id, name, the entity it builds]
+## [id, name] or [id, name, the entity it builds] or spoiling 5/6-tuple
 func add_items(list: Array) -> void:
+	items_version += 1
 	for rec in list:
 		if rec is Array and rec.size() >= 2:
-			item_names[int(rec[0])] = str(rec[1])
-			item_ids[str(rec[1])] = int(rec[0])
+			var id := int(rec[0])
+			var nm := str(rec[1])
+			item_names[id] = nm
+			item_ids[nm] = id
 			if rec.size() >= 3:
-				item_places[str(rec[1])] = str(rec[2])
+				item_places[nm] = str(rec[2])
+			if rec.size() >= 5:
+				item_spoil[id] = [int(rec[3]), int(rec[4]), int(rec[5]) if rec.size() >= 6 else 0]
 
 
 ## The entity an item builds, or null.

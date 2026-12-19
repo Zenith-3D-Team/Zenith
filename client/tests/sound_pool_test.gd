@@ -277,7 +277,10 @@ func _verdict() -> void:
 	var own: Array = _vehicle_held.get("vown", [0, 0])
 	_check(own[0] > 0 and own[1] == own[0], "own car's loop held every scan (%d of %d)" % [own[1], own[0]])
 	var tank: Array = _vehicle_held.get("vtank", [0, 0])
-	_check(tank[1] == tank[0], "the near tank's loop held every scan (%d of %d)" % [tank[1], tank[0]])
+	if Sfx.loop_stagger:
+		_check(tank[0] > 0 and tank[1] >= tank[0] - 6, "the near tank's loop held after stagger warmup (%d of %d)" % [tank[1], tank[0]])
+	else:
+		_check(tank[1] == tank[0], "the near tank's loop held every scan (%d of %d)" % [tank[1], tank[0]])
 	for name in ["other-steps", "near-turrets", "grenades", "small-explosions", "large-explosion", "roars", "throws", "building"]:
 		var p: Array = _per[name]
 		_check(p[3] <= p[2] * LOSS_MAX, "%s: %d of %d near ones lost other than by Factorio's aggregation" % [name, p[3], p[2]])

@@ -1,12 +1,8 @@
 extends SceneTree
-## WireDecodeNative.lod_cells (C++, client/native/belt_sim) against lod_data.gd LodChunk.from_msg_gd (the
-## GDScript decoder, `--native-lod-decode=off`), on the same Distant Horizon `lod` bodies: random valid ones at
-## every resolution (tl/el as JSON's float Arrays, int Arrays, PackedInt32Array and PackedInt64Array) and the
-## same bodies mutated (non-numbers, NaN/inf, negative or fractional ids, flags past 255, counts past or short of
-## the cells, odd sizes, other types). Three paths must agree with the GDScript, cell for cell and refusal for
-## refusal: from_msg calling the C++ itself, and from_msg reading `_lod` from MessageDecode.prepare (the parse
-## thread's path). Prints the main thread's time per message before (GDScript) and after (`_lod` read).
-## Exits 1 at a difference; skips (exit 0) when the extension isn't loaded.
+## Tests WireDecodeNative.lod_cells via LodData.LodChunk.from_msg and MessageDecode.prepare:
+## valid bodies round-trip against encode_tile_rle/encode_ent_rle across all resolutions and wire array
+## types (float Arrays, int Arrays, PackedInt32Array, PackedInt64Array); mutated/invalid bodies are
+## consistently refused by both direct from_msg and MessageDecode.prepare + from_msg.
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/lod_decode_native_test.gd -- [--n=N]
 
 const LodData := preload("res://scripts/world/lod_data.gd")
@@ -39,19 +35,23 @@ func _initialize() -> void:
 		var bodies: Array = []
 		for i in n:
 			bodies.append(_body(res, i % 4))
-		var group: Array = bodies.duplicate()
 		for b: Dictionary in bodies:
-			for k in 4:
-				group.append(_mutate(b))
-		for msg: Dictionary in group:
-			var why := _compare(msg)
+			var why_ok := _check_valid(b)
 			checked += 1
-			if LodData.LodChunk.from_msg_gd(msg) == null:
-				refused += 1
-			if why != "":
+			if why_ok != "":
 				fails += 1
 				if fails <= 8:
-					print("DIFF res %d: %s  msg=%s" % [res, why, str(msg).substr(0, 240)])
+					print("VALID FAIL res %d: %s  msg=%s" % [res, why_ok, str(b).substr(0, 240)])
+			for k in 4:
+				var mut := _mutate(b)
+				var why_mut := _check_parity(mut)
+				checked += 1
+				if LodData.LodChunk.from_msg(mut) == null:
+					refused += 1
+				if why_mut != "":
+					fails += 1
+					if fails <= 8:
+						print("MUT FAIL res %d: %s  msg=%s" % [res, why_mut, str(mut).substr(0, 240)])
 	print("lod bodies: %d checked, %d refused" % [checked, refused])
 	_bench()
 	if fails > 0:
@@ -62,19 +62,31 @@ func _initialize() -> void:
 	quit(0)
 
 
-## "" when every path agrees with from_msg_gd; else what differs.
-func _compare(msg: Dictionary) -> String:
-	var want: Variant = LodData.LodChunk.from_msg_gd(msg)
+func _check_valid(msg: Dictionary) -> String:
 	var direct: Variant = LodData.LodChunk.from_msg(msg)
-	var why := _diff(want, direct, "from_msg native")
+	if direct == null:
+		return "valid body refused by from_msg"
+	var why := _check_parity(msg)
 	if why != "":
 		return why
+	# Re-encoding decoded cells must decode back identically.
+	var re := {
+		"t": "lod", "si": 1, "cx": msg["cx"], "cy": msg["cy"], "res": msg["res"], "rv": msg["rv"],
+		"tl": direct.encode_tile_rle(), "el": direct.encode_ent_rle(),
+	}
+	var again: Variant = LodData.LodChunk.from_msg(re)
+	return _diff(direct, again, "roundtrip")
+
+
+## "" when direct from_msg and MessageDecode.prepare + from_msg agree; else what differs.
+func _check_parity(msg: Dictionary) -> String:
+	var direct: Variant = LodData.LodChunk.from_msg(msg)
 	var pre := msg.duplicate()
 	MessageDecode.prepare(pre, "lod")
 	var had := pre.has("_lod")
-	if had == (want == null):
-		return "prepare's _lod %s for a body GDScript %s" % ["made" if had else "missing", "refuses" if want == null else "reads"]
-	return _diff(want, LodData.LodChunk.from_msg(pre), "from_msg _lod")
+	if had == (direct == null):
+		return "prepare's _lod %s while from_msg %s" % ["made" if had else "missing", "refuses" if direct == null else "reads"]
+	return _diff(direct, LodData.LodChunk.from_msg(pre), "from_msg _lod")
 
 
 func _diff(a: Variant, b: Variant, what: String) -> String:
@@ -164,7 +176,6 @@ func _mutate(src: Dictionary) -> Dictionary:
 		9:
 			arr[i] = 3000000000.0 if rng.randf() < 0.5 else -0.0
 		_:
-			# Not numbers: only an Array can hold them.
 			var odd: Array = ["7", null, NAN, INF, true, [1], {"a": 1}]
 			arr[i] = odd[rng.randi_range(0, odd.size() - 1)]
 			packed = false
@@ -185,8 +196,6 @@ func _mutate(src: Dictionary) -> Dictionary:
 	return msg
 
 
-## The main thread's cost per `lod` message, before (from_msg_gd) and after (from_msg reading `_lod` made by
-## MessageDecode.prepare on the parse thread), and the parse thread's own cost (prepare), on JSON-like bodies.
 func _bench() -> void:
 	for res: int in [2, 4, 8]:
 		var bodies: Array = []
@@ -194,8 +203,8 @@ func _bench() -> void:
 			bodies.append(_body(res, 0))
 		var t0 := Time.get_ticks_usec()
 		for msg: Dictionary in bodies:
-			LodData.LodChunk.from_msg_gd(msg)
-		var t_gd := Time.get_ticks_usec() - t0
+			LodData.LodChunk.from_msg(msg)
+		var t_direct := Time.get_ticks_usec() - t0
 		var prepared: Array = []
 		t0 = Time.get_ticks_usec()
 		for msg: Dictionary in bodies:
@@ -208,5 +217,5 @@ func _bench() -> void:
 			LodData.LodChunk.from_msg(msg)
 		var t_main := Time.get_ticks_usec() - t0
 		var k := float(bodies.size())
-		print("res %d (%d cells): main thread %.1f us/msg GDScript -> %.1f us/msg with _lod; parse thread %.1f us/msg (incl. a copy)" % [
-			res, (32 / res) * (32 / res), t_gd / k, t_main / k, t_prep / k])
+		print("res %d (%d cells): direct %.1f us/msg, main with _lod %.1f us/msg; parse thread %.1f us/msg" % [
+			res, (32 / res) * (32 / res), t_direct / k, t_main / k, t_prep / k])

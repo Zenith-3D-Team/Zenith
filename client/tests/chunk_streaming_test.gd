@@ -61,6 +61,7 @@ func _run() -> void:
 	await _test_moving_stutter_fixes()
 	await _test_unload_fast()
 	await _test_terrain_finish_predict()
+	_test_forget_and_sliced_staged_commit()
 
 	Bridge.capture = cap_was
 	TestEnv.clean()
@@ -487,10 +488,11 @@ func _test_ents_slice() -> void:
 	var wo := _ents_world()
 	var ho := _ents_hydrate(wo, n)
 	var state_o := _ents_state(wo)
-	var expect_calls := 1 + ceili(n / float(WorldMirror.ENTS_SLICE))
+	var slice_sz := WorldMirror.ents_slice_size()
+	var expect_calls := 1 + ceili(n / float(slice_sz))
 	print("ents slice: sliced %d calls (most %d records a step), off %d calls (%d records)" % [hs[0], hs[1], ho[0], ho[1]])
-	check(int(hs[0]) == expect_calls and int(hs[1]) <= WorldMirror.ENTS_SLICE and bool(hs[2]),
-		"ents slice: a 1,000-record cached chunk replays <= %d records a step (%d calls, most %d a step)" % [WorldMirror.ENTS_SLICE, hs[0], hs[1]])
+	check(int(hs[0]) == expect_calls and int(hs[1]) <= slice_sz and bool(hs[2]),
+		"ents slice: a 1,000-record cached chunk replays <= %d records a step (%d calls, most %d a step)" % [slice_sz, hs[0], hs[1]])
 	check(int(ho[0]) == 2 and int(ho[1]) == n, "--ents-slice=off: the whole message in one step (%d calls)" % ho[0])
 	check((state_s[0] as Array).size() == n and state_s == state_o,
 		"ents slice: records, covers, extras (pc, pw, wc), pipes/belts/walls, ports and the dirty set as unsliced (%d records)" % (state_s[0] as Array).size())
@@ -525,15 +527,18 @@ func _test_ents_slice() -> void:
 	var ww := _ents_world()
 	ww.handle(live_msgs[0])
 	ww.handle(live_msgs[1])
-	check(first == WorldMirror.ENTS_SLICE and queued == expect_calls - 2,
+	check(first == slice_sz and queued == expect_calls - 2,
 		"ents slice live: %d records at once, %d slices queued in front" % [first, queued])
 	check(_ents_state(wl) == _ents_state(ww) and cvl.parts_got.has(1), "ents slice live: ends as the whole message does")
 	wl.queue_free()
 	ww.queue_free()
 	# _xi_cursors as _add_packed's own cursor, also with xi repeated or out of order.
+	var tight_was := WorldMirror.ents_slice_tight
+	WorldMirror.ents_slice_tight = false
 	var odd := {"e": PackedInt32Array(), "xi": PackedInt32Array([3, 70, 70, 200, 130]), "xe": [{}, {}, {}, {}, {}]}
 	var cur := WorldMirror._xi_cursors(odd, 300)
 	check(cur == PackedInt32Array([0, 1, 2, 2, 2]), "ents slice: xi cursors stop at a repeated or behind index (%s)" % [cur])
+	WorldMirror.ents_slice_tight = tight_was
 	# _pack_cache_entry: parts joined with append_array vs record by record, on random entries.
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 5
@@ -2039,3 +2044,117 @@ func _test_terrain_finish_predict() -> void:
 	WorldMirror.terrain_finish_predict = switch_was
 	w.queue_free()
 	await get_tree().process_frame
+
+
+func _test_forget_and_sliced_staged_commit() -> void:
+	# 1. Staged commit slicing (double_buffer_refresh + --staged-commit-slice) matches sync exact state
+	var db_was := WorldMirror.double_buffer_refresh
+	var slice_was := WorldMirror.staged_commit_slice
+	var ents_was := WorldMirror.ents_slice
+	var head_was: Array = Bridge._replay_head
+	var at_was: int = Bridge._replay_at
+	var drain_was: bool = Bridge._draining
+	WorldMirror.double_buffer_refresh = true
+	WorldMirror.ents_slice = true
+
+	var old_recs := _ents_records(320, 41)
+	var new_recs := _ents_records(260, 77)
+	var delta_add := {"t": "add", "e": [999001, 4, (ENTS_C.x * 32 + 1) * 256 + 128, (ENTS_C.y * 32 + 1) * 256 + 128, 0]}
+
+	# Baseline sync (--staged-commit-slice=off)
+	WorldMirror.staged_commit_slice = false
+	var w_sync := _ents_world()
+	for m: Dictionary in _ents_msgs(old_recs, 1):
+		w_sync.handle(m)
+	w_sync.handle({"t": "chunk", "cx": ENTS_C.x, "cy": ENTS_C.y, "rs": 1, "rv": 2, "n": 1, "parts": 2, "tiles": [0, 1024]})
+	w_sync.handle({"t": "ents", "cx": ENTS_C.x, "cy": ENTS_C.y, "part": 1, "parts": 2, "e": new_recs[0], "xi": new_recs[1], "xe": new_recs[2]})
+	w_sync.handle(delta_add)
+	w_sync.handle({"t": "ents", "cx": ENTS_C.x, "cy": ENTS_C.y, "part": 2, "parts": 2, "e": PackedInt32Array()})
+	var sync_state := _ents_state(w_sync)
+	w_sync.queue_free()
+
+	# Sliced staged commit (--staged-commit-slice=on, Bridge._draining = true)
+	Bridge._replay_head = []
+	Bridge._replay_at = 0
+	WorldMirror.staged_commit_slice = true
+	var w_slice := _ents_world()
+	for m: Dictionary in _ents_msgs(old_recs, 1):
+		w_slice.handle(m)
+	var cvs: ChunkView = w_slice.chunks.get(ENTS_C)
+	# Also benchmark _forget on 1,500 records while tables are sparse
+	var t_fg0 := Time.get_ticks_usec()
+	for idx in 1500:
+		var r_tmp := WorldMirror.Rec.new()
+		r_tmp.unit = 500000 + idx
+		r_tmp.key = r_tmp.unit
+		r_tmp.proto_id = 4 if (idx % 2 == 0) else 2
+		r_tmp.fixed = Vector2i((idx % 32) * 256, ((idx / 32) % 32) * 256)
+		r_tmp.pos = Vector2(r_tmp.fixed) / 256.0
+		r_tmp.chunk = ENTS_C
+		w_slice._forget(r_tmp.key, r_tmp)
+	var forget_us := Time.get_ticks_usec() - t_fg0
+	print("BENCH forget_1500=%.2fms" % (forget_us / 1000.0))
+
+	w_slice.handle({"t": "chunk", "cx": ENTS_C.x, "cy": ENTS_C.y, "rs": 1, "rv": 2, "n": 1, "parts": 2, "tiles": [0, 1024]})
+	w_slice.handle({"t": "ents", "cx": ENTS_C.x, "cy": ENTS_C.y, "part": 1, "parts": 2, "e": new_recs[0], "xi": new_recs[1], "xe": new_recs[2]})
+	w_slice.handle(delta_add)
+	Bridge._draining = true
+	w_slice.handle({"t": "ents", "cx": ENTS_C.x, "cy": ENTS_C.y, "part": 2, "parts": 2, "e": PackedInt32Array()})
+	Bridge._draining = drain_was
+
+	var queued_slices: int = Bridge._replay_head.size() - Bridge._replay_at
+	var mid_committing := w_slice._committing_snap.has(ENTS_C)
+	var mid_left_old := cvs.entities.size()
+	check(mid_committing and queued_slices >= 5 and mid_left_old == 321 - WorldMirror.STAGED_FORGET_SLICE,
+		"staged commit slices forget/ents onto Bridge queue (left_old=%d queued=%d committing=%s)" % [mid_left_old, queued_slices, str(mid_committing)])
+
+	# Mid-commit chunk readiness check stays false
+	check(not w_slice._drawn(ENTS_C) and not w_slice.chunk_is_visually_ready(ENTS_C),
+		"chunk stays unready while sliced staged commit runs")
+
+	while Bridge._replay_at < Bridge._replay_head.size():
+		var rp = Bridge._replay_head[Bridge._replay_at]
+		Bridge._replay_at += 1
+		rp.run()
+	Bridge._replay_head = head_was
+	Bridge._replay_at = at_was
+
+	check(not w_slice._committing_snap.has(ENTS_C), "staged commit clears _committing_snap after finish slice")
+	check(_ents_state(w_slice) == sync_state and cvs.entities.has(999001),
+		"sliced staged commit matches synchronous state and preserves live deltas")
+	w_slice.queue_free()
+
+	# Mid-commit unit > 0 `del` after _staged_forget_range erased the key must not resurrect from snapshot,
+	# and starting a sliced staged commit must cancel stale _dirty/_partial state upfront.
+	Bridge._replay_head = []
+	Bridge._replay_at = 0
+	var w_del := _ents_world()
+	for m: Dictionary in _ents_msgs(old_recs, 1):
+		w_del.handle(m)
+	var cvs_del: ChunkView = w_del.chunks.get(ENTS_C)
+	w_del._dirty[ENTS_C] = true
+	w_del._partial[ENTS_C] = "apply"
+	cvs_del.building = true
+	var serial_before: int = cvs_del.build_serial
+	w_del.handle({"t": "chunk", "cx": ENTS_C.x, "cy": ENTS_C.y, "rs": 1, "rv": 3, "n": 1, "parts": 2, "tiles": [0, 1024]})
+	w_del.handle({"t": "ents", "cx": ENTS_C.x, "cy": ENTS_C.y, "part": 1, "parts": 2, "e": new_recs[0], "xi": new_recs[1], "xe": new_recs[2]})
+	Bridge._draining = true
+	w_del.handle({"t": "ents", "cx": ENTS_C.x, "cy": ENTS_C.y, "part": 2, "parts": 2, "e": PackedInt32Array()})
+	Bridge._draining = drain_was
+	check(not w_del._dirty.has(ENTS_C) and not w_del._partial.has(ENTS_C) and not cvs_del.building and cvs_del.build_serial == serial_before + 1,
+		"sliced staged commit cancels stale chunk build upfront")
+	check(not w_del.entities.has(10000), "key 10000 forgotten in first forget slice")
+	w_del.handle({"t": "del", "u": 10000})
+	while Bridge._replay_at < Bridge._replay_head.size():
+		var rp2 = Bridge._replay_head[Bridge._replay_at]
+		Bridge._replay_at += 1
+		rp2.run()
+	Bridge._replay_head = head_was
+	Bridge._replay_at = at_was
+	check(not w_del.entities.has(10000) and not cvs_del.entities.has(10000),
+		"live unit > 0 del after _staged_forget_range is not resurrected by snapshot")
+	w_del.queue_free()
+
+	WorldMirror.double_buffer_refresh = db_was
+	WorldMirror.staged_commit_slice = slice_was
+	WorldMirror.ents_slice = ents_was

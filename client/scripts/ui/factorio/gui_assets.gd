@@ -139,11 +139,12 @@ static func status_dot(color: String) -> Texture2D:
 	var path := dir.path_join("core/graphics/status.png")
 	if FileAccess.file_exists(path):
 		var image := Image.load_from_file(path)
-		if image != null and image.get_width() >= (i + 1) * 32:
+		if image != null and not image.is_empty() and image.get_width() >= (i + 1) * 32:
 			image.convert(Image.FORMAT_RGBA8)
 			image = image.get_region(Rect2i(i * 32, 0, 32, 32))
-			image.generate_mipmaps()
-			texture = ImageTexture.create_from_image(image)
+			if not image.is_empty():
+				image.generate_mipmaps()
+				texture = ImageTexture.create_from_image(image)
 	_sprites[key] = texture
 	return texture
 
@@ -160,11 +161,12 @@ static func core_region(path: String, region: Rect2i) -> Texture2D:
 	var file := dir.path_join("core/graphics").path_join(path)
 	if FileAccess.file_exists(file):
 		var image := Image.load_from_file(file)
-		if image != null and Rect2i(Vector2i.ZERO, image.get_size()).encloses(region):
+		if image != null and not image.is_empty() and region.size.x > 0 and region.size.y > 0 and Rect2i(Vector2i.ZERO, image.get_size()).encloses(region):
 			image.convert(Image.FORMAT_RGBA8)
 			image = image.get_region(region)
-			image.generate_mipmaps()
-			texture = ImageTexture.create_from_image(image)
+			if not image.is_empty():
+				image.generate_mipmaps()
+				texture = ImageTexture.create_from_image(image)
 	_sprites[key] = texture
 	return texture
 
@@ -232,18 +234,19 @@ static func _sprite(path: String) -> Texture2D:
 	var texture: Texture2D = null
 	if FileAccess.file_exists(path):
 		var image := Image.load_from_file(path)
-		if image != null:
+		if image != null and not image.is_empty():
 			image.convert(Image.FORMAT_RGBA8)
 			var h := image.get_height()
-			if image.get_width() > h:
+			if h > 0 and image.get_width() > h:
 				image = image.get_region(Rect2i(0, 0, h, h))
 			# The see-through pixels' colour is black in Factorio's files: averaged into the smaller
 			# mipmaps it gave every icon a dark, smeared rim when drawn small. (Icons only: the
 			# big sheets aren't drawn shrunk.)
 			if h <= 256:
 				image.fix_alpha_edges()
-			image.generate_mipmaps()
-			texture = ImageTexture.create_from_image(image)
+			if not image.is_empty():
+				image.generate_mipmaps()
+				texture = ImageTexture.create_from_image(image)
 	_sprites[path] = texture
 	return texture
 

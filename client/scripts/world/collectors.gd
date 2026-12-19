@@ -21,6 +21,7 @@ const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Rockets := preload("res://scripts/world/rockets.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const CATCH_RADIUS := 7.5
 const CATCH_OFFSET := 5.0
@@ -49,6 +50,7 @@ enum { IDLE, REACH, BACK }
 
 
 class Arm:
+	var arm_id := -1
 	var state := IDLE
 	var head := Vector3.ZERO      # world
 	var target = null             # the chunk (ui_model.asteroid_chunks entry) it reaches for
@@ -60,16 +62,6 @@ class Arm:
 	var carry_vel := Vector2.ZERO
 	var open := 0.0               # fingers, 0 closed to 1 open
 	var tangent := Vector3.FORWARD  # the head's heading, world
-	# --collector-cache: the curve in model space for `key_*` and the parts' transforms worked out from it
-	var key_base := Transform3D()
-	var key_head := Vector3.INF
-	var key_open := -1.0
-	var p_head := Vector3.ZERO
-	var p_len := 0.0
-	var p_c1 := Vector3.ZERO
-	var p_c2 := Vector3.ZERO
-	var p_tangent := Vector3.FORWARD
-	var parts := {}  # AnimPart -> Transform3D
 
 
 class Collector:
@@ -96,6 +88,17 @@ var _chunk_meshes := {}  # chunk name -> Mesh
 var _extra := {}
 var _extra_frame := -1
 var _last_list_msec := 0  # when the chunk list before this one arrived
+var _nat: RefCounted = null
+
+
+func _init() -> void:
+	_ensure_native()
+
+
+func _ensure_native() -> RefCounted:
+	if _nat == null and NativeLibrary.ensure() and ClassDB.class_exists(&"AnimNative"):
+		_nat = ClassDB.instantiate(&"AnimNative")
+	return _nat
 
 
 func _ready() -> void:
@@ -108,6 +111,8 @@ func reset() -> void:
 		for h in c.held:
 			(h as Node).queue_free()
 	_collectors.clear()
+	if _ensure_native() != null:
+		_nat.collector_clear_arms()
 	for e in _extra.values():
 		(e["mm"] as MultiMesh).visible_instance_count = 0
 
@@ -133,6 +138,47 @@ func handle(msg: Dictionary) -> void:
 	for g in Wire.array(msg.get("g")):
 		if g is Array and g.size() >= 4:
 			_caught(int(g[0]), str(g[1]), Vector2(int(g[2]), int(g[3])) / 256.0)
+
+
+## Batch step & MultiMesh transform packing for an entire collector part group (called by anim.gd).
+func step_group(group, delta: float) -> void:
+	var n: int = group.keys.size()
+	if n == 0:
+		return
+	var part: ModelLibrary.AnimPart = group.part
+	var pk := _part_kind_id(part)
+	var frame := Engine.get_process_frames()
+	if frame != _extra_frame:
+		_flush_extra()
+		_extra_frame = frame
+	var arm_ids := PackedInt32Array()
+	arm_ids.resize(n)
+	var heads := PackedVector3Array()
+	heads.resize(n)
+	var opens := PackedFloat64Array()
+	opens.resize(n)
+	var arm0_list: Array = []
+	arm0_list.resize(n)
+	for i in n:
+		var unit := int(group.units[i])
+		var base: Transform3D = group.bases[i]
+		var c := _collector(unit)
+		c.base = base
+		if c.frame != frame:
+			c.frame = frame
+			_step(c, delta)
+		var a0: Arm = c.list[0]
+		arm0_list[i] = a0
+		arm_ids[i] = a0.arm_id
+		heads[i] = a0.head
+		opens[i] = a0.open
+		for j in range(1, mini(c.arms, c.list.size())):
+			_queue_extra(part, base * _arm_transform(c, c.list[j], part), group.customs[i])
+	var mm_rid: MultiMesh = group.mm
+	var tans: PackedVector3Array = _ensure_native().collector_pack_group(arm_ids, group.bases, heads,
+		opens, group.drawn, mm_rid, int(pk[0]), int(pk[1]), part.pivot, part.pivot.affine_inverse(), cache_on)
+	for i in mini(n, tans.size()):
+		(arm0_list[i] as Arm).tangent = tans[i]
 
 
 ## A part of a collector's arm, turned to where the first arm has it now (model space, after
@@ -197,8 +243,11 @@ func _forget(unit: int) -> void:
 	var c: Collector = _collectors.get(unit)
 	if c == null:
 		return
+	var nat := _ensure_native()
 	for a: Arm in c.list:
 		_unhold(a)
+		if nat != null and a.arm_id >= 0:
+			nat.collector_remove_arm(a.arm_id)
 	for h in c.held:
 		(h as Node).queue_free()
 	_collectors.erase(unit)
@@ -213,9 +262,11 @@ func _forward(c: Collector) -> Vector3:
 
 
 func _step(c: Collector, delta: float) -> void:
+	var nat := _ensure_native()
 	var rest := _rest(c)
 	while c.list.size() < c.arms:
 		var a := Arm.new()
+		a.arm_id = nat.collector_add_arm()
 		a.head = rest
 		a.tangent = _forward(c)
 		c.list.append(a)
@@ -226,7 +277,6 @@ func _step(c: Collector, delta: float) -> void:
 		add_child(mi)
 		c.held.append(mi)
 	var moving := c.moving if c.known else (world != null and int(world.working.get(c.unit, 0)) == 1)
-	var step := c.speed * delta
 	for i in c.list.size():
 		var a: Arm = c.list[i]
 		if i >= c.arms:
@@ -238,21 +288,17 @@ func _step(c: Collector, delta: float) -> void:
 			a.target = null
 		if moving and a.state == IDLE:
 			_pick(c, a)
-		# Switched off, an arm on its way home still gets there; it picks nothing new.
-		if moving or (c.folded and c.known and a.state == BACK):
-			match a.state:
-				REACH:
-					var goal := _goal(a)
-					var fast := step * (CATCH_UP if a.fixed_at != Vector2.INF else 1.0)
-					a.head = a.head.move_toward(goal, fast)
-					if a.head.distance_to(goal) <= HEAD_RADIUS * 0.5 or (a.fixed_at == Vector2.INF and a.head.distance_to(goal) <= HEAD_RADIUS):
-						_grab(a, goal)
-				BACK:
-					a.head = a.head.move_toward(rest, step)
-					if a.head.distance_to(rest) < 0.01:
-						a.state = IDLE
-						a.carry = ""
-		a.open = move_toward(a.open, 1.0 if a.state == REACH else 0.0, delta * (3.0 if a.state == REACH else 6.0))
+		var goal := _goal(a) if a.state == REACH else rest
+		var has_fixed := a.fixed_at != Vector2.INF
+		var sr: Array = nat.collector_step_arm_motion(a.state, a.head, goal, rest, a.open,
+			c.speed, delta, has_fixed, moving, c.folded and c.known, HEAD_RADIUS)
+		a.state = int(sr[0])
+		a.head = sr[1]
+		a.open = float(sr[2])
+		if bool(sr[3]):
+			_grab(a, goal)
+		if bool(sr[4]):
+			a.carry = ""
 		var held: MeshInstance3D = c.held[i]
 		held.visible = a.carry != ""
 		if held.visible:
@@ -405,147 +451,24 @@ func _since_chunks() -> float:
 
 # --- drawing ----------------------------------------------------------------------------------
 
+static func _part_kind_id(part: ModelLibrary.AnimPart) -> Array:
+	var kind := part.kind
+	if kind == "reach_collector_head":
+		return [0, 0]
+	if kind.begins_with("reach_collector_claw_"):
+		return [1 if kind.ends_with("_l") else 2, 0]
+	if kind.begins_with(LINK_PREFIX):
+		return [3, kind.unicode_at(kind.length() - 1) - "a".unicode_at(0)]
+	return [-1, 0]
+
+
 ## The part's transform for arm `a` (model space).
 func _arm_transform(c: Collector, a: Arm, part: ModelLibrary.AnimPart) -> Transform3D:
-	if not cache_on:
-		return _arm_transform_old(c, a, part)
-	if a.key_head != a.head or a.key_open != a.open or a.key_base != c.base:
-		a.key_head = a.head
-		a.key_open = a.open
-		a.key_base = c.base
-		a.parts.clear()
-		_arm_pose(c, a)
-	var got: Variant = a.parts.get(part)
-	if got != null:
-		return got
-	var xf := _part_from_pose(a, part)
-	a.parts[part] = xf
-	return xf
-
-
-## Arm `a`'s curve in model space (the same sums as _arm_transform_old), and its head's heading (world).
-func _arm_pose(c: Collector, a: Arm) -> void:
-	var inv := c.base.affine_inverse()
-	var head := inv * a.head
-	var span := head - HEAD_REST
-	var length := span.length()
-	var fwd := Vector3.FORWARD
-	var tangent := fwd
-	var c2 := head
-	if length > 0.05:
-		c2 = head - span.normalized() * length * 0.25
-		tangent = (head - c2).normalized()
-		if tangent.length() < 0.5:
-			tangent = span.normalized()
-	a.tangent = (c.base.basis * tangent).normalized()
-	a.p_head = head
-	a.p_len = length
-	a.p_c1 = HEAD_REST + fwd * length * 0.35
-	a.p_c2 = c2
-	a.p_tangent = tangent
-
-
-## A part's transform from the arm's pose (_arm_pose), as _arm_transform_old works it out.
-func _part_from_pose(a: Arm, part: ModelLibrary.AnimPart) -> Transform3D:
-	var head := a.p_head
-	var length := a.p_len
-	var tangent := a.p_tangent
-	var rest := HEAD_REST
-	var kind := part.kind
-	if kind == "reach_collector_head":
-		if length < 0.01:
-			return Transform3D.IDENTITY
-		return Transform3D(_facing(tangent), head) * part.pivot.affine_inverse()
-	if kind.begins_with("reach_collector_claw_"):
-		var side := 1.0 if kind.ends_with("_l") else -1.0
-		var offset := part.pivot.origin - HEAD_REST
-		var turn := Transform3D(Basis(Vector3.UP, side * a.open * CLAW_OPEN), offset)
-		var pivot_inv := part.pivot.affine_inverse()
-		if length < 0.01 and a.open == 0.0:
-			return Transform3D.IDENTITY
-		return Transform3D(_facing(tangent), head) * turn * pivot_inv
-	if kind.begins_with(LINK_PREFIX):
-		var index := kind.unicode_at(kind.length() - 1) - "a".unicode_at(0)
-		var pitch := LINK_PITCH
-		if length > LINKS * LINK_PITCH:
-			pitch = length / LINKS
-		var shown := mini(LINKS, int(ceil(length / pitch)))
-		if index >= shown or length < 0.3:
-			return Transform3D.IDENTITY
-		var t := clampf(1.0 - (index + 0.5) * pitch / length, 0.0, 1.0)
-		var at := _bezier(rest, a.p_c1, a.p_c2, head, t)
-		var dir := _bezier_tangent(rest, a.p_c1, a.p_c2, head, t)
-		var stretch := clampf(pitch / LINK_PITCH, 1.0, LINK_STRETCH)
-		var basis := _facing(dir) * Basis.from_scale(Vector3(1.0, 1.0, stretch))
-		return Transform3D(basis, at) * part.pivot.affine_inverse()
-	return Transform3D.IDENTITY
-
-
-## The part's transform for arm `a` (model space), worked out from scratch (`--collector-cache=off`).
-func _arm_transform_old(c: Collector, a: Arm, part: ModelLibrary.AnimPart) -> Transform3D:
-	var inv := c.base.affine_inverse()
-	var head := inv * a.head
-	var rest := HEAD_REST
-	var span := head - rest
-	var length := span.length()
-	var fwd := Vector3.FORWARD
-	var tangent := fwd
-	var c1 := rest + fwd * length * 0.35
-	var c2 := head
-	if length > 0.05:
-		c2 = head - span.normalized() * length * 0.25
-		tangent = (head - c2).normalized()
-		if tangent.length() < 0.5:
-			tangent = span.normalized()
-	a.tangent = (c.base.basis * tangent).normalized()
-	var kind := part.kind
-	if kind == "reach_collector_head":
-		if length < 0.01:
-			return Transform3D.IDENTITY
-		return Transform3D(_facing(tangent), head) * part.pivot.affine_inverse()
-	if kind.begins_with("reach_collector_claw_"):
-		var side := 1.0 if kind.ends_with("_l") else -1.0
-		var offset := part.pivot.origin - HEAD_REST
-		var turn := Transform3D(Basis(Vector3.UP, side * a.open * CLAW_OPEN), offset)
-		var pivot_inv := part.pivot.affine_inverse()
-		if length < 0.01 and a.open == 0.0:
-			return Transform3D.IDENTITY
-		return Transform3D(_facing(tangent), head) * turn * pivot_inv
-	if kind.begins_with(LINK_PREFIX):
-		var index := kind.unicode_at(kind.length() - 1) - "a".unicode_at(0)
-		var pitch := LINK_PITCH
-		if length > LINKS * LINK_PITCH:
-			pitch = length / LINKS
-		var shown := mini(LINKS, int(ceil(length / pitch)))
-		if index >= shown or length < 0.3:
-			return Transform3D.IDENTITY
-		# Link 0 sits just behind the head, the others along the curve back to the intake.
-		var t := clampf(1.0 - (index + 0.5) * pitch / length, 0.0, 1.0)
-		var at := _bezier(rest, c1, c2, head, t)
-		var dir := _bezier_tangent(rest, c1, c2, head, t)
-		var stretch := clampf(pitch / LINK_PITCH, 1.0, LINK_STRETCH)
-		var basis := _facing(dir) * Basis.from_scale(Vector3(1.0, 1.0, stretch))
-		return Transform3D(basis, at) * part.pivot.affine_inverse()
-	return Transform3D.IDENTITY
-
-
-static func _facing(dir: Vector3) -> Basis:
-	if dir.length() < 0.001:
-		return Basis.IDENTITY
-	var d := dir.normalized()
-	var up := Vector3.UP if absf(d.y) < 0.99 else Vector3.BACK
-	return Basis.looking_at(d, up)
-
-
-static func _bezier(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: float) -> Vector3:
-	var u := 1.0 - t
-	return p0 * u * u * u + p1 * 3.0 * u * u * t + p2 * 3.0 * u * t * t + p3 * t * t * t
-
-
-static func _bezier_tangent(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: float) -> Vector3:
-	var u := 1.0 - t
-	var d := (p1 - p0) * 3.0 * u * u + (p2 - p1) * 6.0 * u * t + (p3 - p2) * 3.0 * t * t
-	return d if d.length() > 0.0001 else p3 - p0
+	var nat := _ensure_native()
+	var pk := _part_kind_id(part)
+	a.tangent = nat.collector_arm_update_pose(a.arm_id, c.base, a.head, a.open, cache_on)
+	return nat.collector_arm_part_xform(a.arm_id, c.base, a.head, a.open,
+		int(pk[0]), int(pk[1]), part.pivot, part.pivot.affine_inverse(), cache_on)
 
 
 func _chunk_mesh(name: String) -> Mesh:
@@ -580,6 +503,7 @@ func _queue_extra(part: ModelLibrary.AnimPart, xf: Transform3D, custom: Color) -
 
 
 func _flush_extra() -> void:
+	var nat := _ensure_native()
 	for e in _extra.values():
 		var mm: MultiMesh = e["mm"]
 		var xf: Array = e["xf"]
@@ -591,16 +515,7 @@ func _flush_extra() -> void:
 			last.clear()
 			last_custom.clear()
 		var n := xf.size()
-		if not cache_on:
-			for i in n:
-				mm.set_instance_transform(i, xf[i])
-				mm.set_instance_custom_data(i, custom[i])
-		else:
-			for i in n:
-				if i >= last.size() or last[i] != xf[i]:
-					mm.set_instance_transform(i, xf[i])
-				if i >= last_custom.size() or last_custom[i] != custom[i]:
-					mm.set_instance_custom_data(i, custom[i])
+		nat.collector_flush_extra(mm, xf, custom, last, last_custom, cache_on)
 		if mm.visible_instance_count != n:
 			mm.visible_instance_count = n
 		# This frame's lists become the last ones; the old last ones are emptied for the next frame.

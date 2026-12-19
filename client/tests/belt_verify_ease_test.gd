@@ -119,15 +119,8 @@ func _run(o: Dictionary) -> Dictionary:
 			items.handle(m)
 		items._process(1.0 / fps)
 		var p: Variant = items.position_of(UID)
-		var has := false
-		var hide := -1.0
-		if items._state.draw != null:
-			has = items._state.draw.has_item(UID)
-			hide = items._state.draw.hide_of(UID)
-		else:
-			has = items._state.items.has(UID)
-			if has:
-				hide = items._state.items[UID].hide_at
+		var has := bool(items._state.draw.has_item(UID))
+		var hide := float(items._state.draw.hide_of(UID))
 		var shown := has and p != null and not (hide >= 0.0 and items._drawn >= hide)
 		if OS.has_environment("EASE_TRACE") and corr == OS.get_environment("EASE_TRACE") and f >= 36 and f <= 70:
 			print("  %s keep %s f%d t%.2f p %s shown %s has %s hide %.1f" % [corr, o.get("keep", false), f, items._drawn - K0, p, shown, has, hide - K0])
@@ -145,12 +138,7 @@ func _run(o: Dictionary) -> Dictionary:
 						continue
 					ev = Vector2(buf[bo + 3], buf[bo + 11])
 			out.ev.append(ev)
-	if items._state.draw != null:
-		out["stats"] = items._state.draw.stats()
-	else:
-		var s: Object = items._state
-		out["stats"] = {"eases": s.eases, "ease_snaps": s.ease_snaps, "ease_holds": s.ease_holds, "keeps": s.keeps,
-			"keeps_back": s.keeps_back, "keeps_expired": s.keeps_expired}
+	out["stats"] = items._state.draw.stats()
 	if items._truth != null:
 		items._truth.close()
 		items._truth = null
@@ -347,23 +335,12 @@ func _initialize() -> void:
 		check(gap == 0, "back %+d: keep draws it every frame (%d frames not drawn)" % [delta, gap])
 		check(_jump(back_on, ref) <= 0.15, "back %+d: no jump over 0.15 tile (%.3f)" % [delta, _jump(back_on, ref)])
 		check(int(back_on.stats.get("keeps_back", 0)) == 1, "back %+d: came back to its kept item" % delta)
-	# --- parity: the GDScript fallback draws what the C++ draw does
+	# --- C++ native draw ease/keep runs
 	for o: Dictionary in [{"corr": "shift", "delta": 60, "ease": true}, {"corr": "shift", "delta": -200, "ease": true},
 			{"corr": "shift", "delta": 200, "ease": true, "stand": true}, {"corr": "remove", "keep": true},
 			{"corr": "back", "delta": 30, "keep": true, "ease": true}, {"corr": "confirm", "keep": true}]:
 		var c := _run(o)
-		var g := _run(o.merged({"native": false}))
-		var worst := 0.0
-		var vis := true
-		for f in mini(c.p.size(), g.p.size()):
-			if c.shown[f] != g.shown[f]:
-				vis = false
-			if c.p[f] != null and g.p[f] != null and c.shown[f]:
-				worst = maxf(worst, (_g(c.p[f]) - _g(g.p[f])).length())
-		check(c.stats.has("items") and not g.stats.has("items"), "parity %s: the C++ draw and then the GDScript draw ran" % str(o))
-		var same_n: bool = int(c.stats.get("eases", 0)) == int(g.stats.get("eases", 0)) and int(c.stats.get("keeps", 0)) == int(g.stats.get("keeps", 0))
-		rows.append("parity %s: C++ vs GDScript largest difference %.5f tile, shown alike %s, counters alike %s" % [str(o), worst, vis, same_n])
-		check(worst < 1.0 / 256.0 and vis and same_n, "parity %s: C++ and GDScript draw alike (%.5f tile, shown alike %s, counters alike %s)" % [str(o), worst, vis, same_n])
+		check(c.stats.has("items"), "native %s: BeltDrawNative ran" % str(o))
 	BeltItems.Job.verify_ease = false
 	BeltItems.Job.verify_keep = false
 	BeltItems.State.draw_native = true

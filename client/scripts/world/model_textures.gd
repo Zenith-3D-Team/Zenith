@@ -39,7 +39,22 @@ extends RefCounted
 ## emission picture black on every pixel (BLACK_META) is no glow either.
 
 const BeltReturn := preload("res://scripts/world/belt_return.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
+
+static var _native_inst: RefCounted = null
+static var _native_mutex := Mutex.new()
+
+
+static func _nat() -> RefCounted:
+	_native_mutex.lock()
+	if _native_inst == null:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		if ClassDB.class_exists(&"ModelAssetsNative"):
+			_native_inst = ClassDB.instantiate(&"ModelAssetsNative")
+	_native_mutex.unlock()
+	return _native_inst
 
 ## Meta on a Texture2D: a SMALL x SMALL Image of it (RGBA8, sRGB as stored).
 const SMALL_META := &"f3d_small"
@@ -85,6 +100,11 @@ static var own_pictures := not (Switches.has("--model-pictures=godot"))
 ## stored), mipmapped as the renderer takes it, with its small copy and its counts; up to CACHE_BYTES,
 ## the oldest going first (prune_cache).
 static var disk_cache := Switches.on("--tex-cache")
+## --compress-model-textures=off: keep smooth model pictures uncompressed RGBA8/RGB8 instead of BC1/BC3/BC5.
+static var compress_textures := Switches.on("--compress-model-textures")
+static var _native_compressor: Object = null
+static var _native_checked := false
+static var _comp_mutex := Mutex.new()
 const CACHE_DIR := "user://tex-cache"
 const CACHE_PREFIX := "model-"
 const CACHE_VERSION := 1
@@ -153,21 +173,23 @@ static func prepare(path: String, state: GLTFState, modeller := false, glb := {}
 			var base := materials[i] as BaseMaterial3D
 			if base != null and base.emission_enabled and not _emits(factors[i]):
 				base.emission_enabled = false
-	var done := {}  # original texture -> mipmapped one
+	var done := {}  # [original texture, is_normal] -> mipmapped one
 	for m in materials:
 		var base := m as BaseMaterial3D
 		if base == null:
 			continue
-		for param in [BaseMaterial3D.TEXTURE_ALBEDO, BaseMaterial3D.TEXTURE_ROUGHNESS, BaseMaterial3D.TEXTURE_METALLIC,
+		for param: int in [BaseMaterial3D.TEXTURE_ALBEDO, BaseMaterial3D.TEXTURE_ROUGHNESS, BaseMaterial3D.TEXTURE_METALLIC,
 				BaseMaterial3D.TEXTURE_EMISSION, BaseMaterial3D.TEXTURE_NORMAL, BaseMaterial3D.TEXTURE_AMBIENT_OCCLUSION]:
 			var tex := base.get_texture(param)
 			if tex == null or (param == BaseMaterial3D.TEXTURE_EMISSION and not base.emission_enabled):
 				continue
 			if wired:
 				continue  # made already (_wire)
-			if not done.has(tex):
-				done[tex] = _mipmapped(tex, state, images, nearest)
-			base.set_texture(param, done[tex])
+			var is_normal: bool = param == BaseMaterial3D.TEXTURE_NORMAL
+			var done_key: Array = [tex, is_normal]
+			if not done.has(done_key):
+				done[done_key] = _mipmapped(tex, state, images, nearest, is_normal)
+			base.set_texture(param, done[done_key])
 		if emission_strict and base.emission_enabled and base.emission_texture != null \
 				and bool(base.emission_texture.get_meta(BLACK_META, false)):
 			base.emission_enabled = false
@@ -189,21 +211,7 @@ static func read_glb(path: String) -> Dictionary:
 
 
 static func parse_glb(bytes: PackedByteArray) -> Dictionary:
-	if bytes.size() < 20 or bytes.decode_u32(0) != 0x46546C67:
-		return {}
-	var json_len := bytes.decode_u32(12)
-	if 20 + json_len > bytes.size():
-		return {}
-	var doc = JSON.parse_string(bytes.slice(20, 20 + json_len).get_string_from_utf8())
-	if not doc is Dictionary:
-		return {}
-	var at := 20 + json_len
-	var bin_at := -1
-	var bin_len := 0
-	if at + 8 <= bytes.size():
-		bin_len = mini(bytes.decode_u32(at), bytes.size() - at - 8)
-		bin_at = at + 8
-	return {"bytes": bytes, "doc": doc, "bin_at": bin_at, "bin_len": bin_len}
+	return _nat().call(&"tex_parse_glb", bytes) as Dictionary
 
 
 ## A 1 x 1 PNG as a data URI: what strip_pictures gives Godot's reader in place of each picture. Made
@@ -281,35 +289,14 @@ static func strip_pictures(glb: Dictionary) -> PackedByteArray:
 ## of them, and no extension makes textures of its own: its materials can be wired from the JSON
 ## (_wire) with the pictures left out of Godot's reader (strip_pictures).
 static func can_wire(glb: Dictionary) -> bool:
-	if glb.is_empty() or int(glb["bin_at"]) < 0:
+	if glb.is_empty():
 		return false
-	var doc: Dictionary = glb["doc"]
-	for e in doc.get("extensionsUsed", []):
-		if str(e) in PICTURE_EXTENSIONS or (str(e) == WEBP_EXT and not webp_wire):
-			return false
-	var pictures: Array = doc.get("images", [])
-	var mimes := ["image/png", "image/jpeg", "image/webp"] if webp_wire else ["image/png", "image/jpeg"]
-	for pic in pictures:
-		if not pic is Dictionary or not (pic as Dictionary).has("bufferView") \
-				or not str((pic as Dictionary).get("mimeType", "")) in mimes:
-			return false
-	for t in doc.get("textures", []):
-		var src := tex_source(t)
-		if src < 0 or src >= pictures.size():
-			return false
-	return true
+	return bool(_nat().call(&"tex_can_wire", glb["doc"], int(glb["bin_at"]), webp_wire))
 
 
 ## The picture a glTF texture shows: EXT_texture_webp's source first, else its plain source; -1 none.
 static func tex_source(t: Variant) -> int:
-	if not t is Dictionary:
-		return -1
-	var exts: Variant = (t as Dictionary).get("extensions")
-	if exts is Dictionary and (exts as Dictionary).get(WEBP_EXT) is Dictionary:
-		var webp: Dictionary = (exts as Dictionary)[WEBP_EXT]
-		if webp.has("source"):
-			return int(webp["source"])
-	return int((t as Dictionary).get("source", -1))
+	return int(_nat().call(&"tex_source", t))
 
 
 ## Puts on each material of a state read without its pictures the textures its JSON names, made as
@@ -337,15 +324,17 @@ static func _wire(state: GLTFState, glb: Dictionary) -> bool:
 			if ti < 0 or ti >= textures.size():
 				continue
 			var src := tex_source(textures[ti])
-			if not made.has(src):
+			var is_normal := BaseMaterial3D.TEXTURE_NORMAL in (slot[1] as Array)
+			var made_key := "%d:%d" % [src, 1 if is_normal else 0]
+			if not made.has(made_key):
 				if not images.has(src):
 					return false
-				var tex := _made(images[src], nearest.has(src))
+				var tex := _made(images[src], nearest.has(src), is_normal)
 				if tex == null:
 					return false
-				made[src] = tex
+				made[made_key] = tex
 			for param: int in slot[1]:
-				base.set_texture(param, made[src])
+				base.set_texture(param, made[made_key])
 	return true
 
 
@@ -411,57 +400,41 @@ static func opaque_share(tex: Texture2D) -> float:
 ## (_mipmapped). Without `with_pictures`, only the JSON is read.
 ## `glb`: the file read already (read_glb), else it is read here.
 static func _images(path: String, nearest: Dictionary, factors: Array, with_pictures := true, glb := {}) -> Dictionary:
-	var out := {}
 	var doc: Variant = null
 	var bin := PackedByteArray()
 	var bin_at := 0
 	if not glb.is_empty():
 		doc = glb["doc"]
-		for m in (doc as Dictionary).get("materials", []):
-			factors.append((m as Dictionary).get("emissiveFactor") if m is Dictionary else null)
-		if not with_pictures:
-			return out
-		if int(glb["bin_at"]) >= 0:
-			bin = glb["bytes"]
-			bin_at = int(glb["bin_at"])
+		if with_pictures:
+			if int(glb["bin_at"]) >= 0:
+				bin = glb["bytes"]
+				bin_at = int(glb["bin_at"])
+			else:
+				bin_at = -1
 	else:
 		var f := FileAccess.open(path, FileAccess.READ)
 		if f == null or f.get_32() != 0x46546C67:
-			return out
+			return {}
 		f.get_32()
 		f.get_32()
 		var json_len := f.get_32()
 		f.get_32()
 		doc = JSON.parse_string(f.get_buffer(json_len).get_string_from_utf8())
 		if not doc is Dictionary:
-			return out
-		for m in doc.get("materials", []):
-			factors.append((m as Dictionary).get("emissiveFactor") if m is Dictionary else null)
-		if not with_pictures:
-			return out
-		if f.get_position() + 8 <= f.get_length():
-			var bin_len := f.get_32()
-			f.get_32()
-			bin = f.get_buffer(bin_len)
-	var samplers: Array = doc.get("samplers", [])
-	for t in doc.get("textures", []):
-		if tex_source(t) < 0 or not (t as Dictionary).has("sampler"):
-			continue
-		var si := int(t["sampler"])
-		if si >= 0 and si < samplers.size() and samplers[si] is Dictionary:
-			var mag := int((samplers[si] as Dictionary).get("magFilter", 0))
-			if mag == GL_NEAREST or mag == GL_NEAREST_MIPMAP_NEAREST or mag == GL_NEAREST_MIPMAP_LINEAR:
-				nearest[tex_source(t)] = true
-	var views: Array = doc.get("bufferViews", [])
-	var pictures: Array = doc.get("images", [])
-	for src in pictures.size():
-		var pic: Dictionary = pictures[src]
-		if not pic.has("bufferView"):
-			continue
-		var view: Dictionary = views[int(pic["bufferView"])]
-		var start := bin_at + int(view.get("byteOffset", 0))
-		out[src] = [bin.slice(start, start + int(view["byteLength"])), str(pic.get("mimeType", ""))]
-	return out
+			return {}
+		if with_pictures:
+			if f.get_position() + 8 <= f.get_length():
+				var bin_len := f.get_32()
+				f.get_32()
+				bin = f.get_buffer(bin_len)
+			else:
+				bin_at = -1
+	var res: Dictionary = _nat().call(&"tex_extract_glb_images", doc, bin, bin_at, with_pictures)
+	var n_dict: Dictionary = res["nearest"]
+	for k in n_dict:
+		nearest[k] = true
+	factors.append_array(res["factors"] as Array)
+	return res["images"] as Dictionary
 
 
 static func _decode(pic: Array) -> Image:
@@ -478,7 +451,7 @@ static func _decode(pic: Array) -> Image:
 	return img if err == OK else null
 
 
-static func _mipmapped(tex: Texture2D, state: GLTFState, images: Dictionary, nearest: Dictionary) -> Texture2D:
+static func _mipmapped(tex: Texture2D, state: GLTFState, images: Dictionary, nearest: Dictionary, is_normal := false) -> Texture2D:
 	# GLTFState keeps the file's images in its order: this texture's index there is the file's.
 	var src := -1
 	var made := state.get_images()
@@ -487,13 +460,13 @@ static func _mipmapped(tex: Texture2D, state: GLTFState, images: Dictionary, nea
 			src = i
 	if src < 0:
 		return tex
-	var out := _made(images[src], nearest.has(src))
+	var out := _made(images[src], nearest.has(src), is_normal)
 	return out if out != null else tex
 
 
 ## The mipmapped texture of a picture ([its bytes as stored, its mime type]): one made before (share),
 ## else from the disk cache, else decoded; null when it can't be decoded.
-static func _made(pic: Array, crisp: bool) -> Texture2D:
+static func _made(pic: Array, crisp: bool, is_normal := false) -> Texture2D:
 	var bytes: PackedByteArray = pic[0]
 	var file_key := ""
 	var digest := ""
@@ -502,42 +475,145 @@ static func _made(pic: Array, crisp: bool) -> Texture2D:
 		ctx.start(HashingContext.HASH_MD5)
 		ctx.update(bytes)
 		digest = ctx.finish().hex_encode()
+	var norm_tag := " n" if is_normal else ""
 	if share:
-		file_key = "%s %d %s" % [digest, bytes.size(), crisp]
+		file_key = "%s %d %s%s" % [digest, bytes.size(), crisp, norm_tag]
 		var known := _find(file_key)
 		if known != null:
 			return known
 	if disk_cache:
-		var cached := _read_cache(digest, bytes.size(), crisp)
+		var cached := _read_cache(digest, bytes.size(), crisp, is_normal)
 		if cached != null:
 			return _keep_first(cached, file_key, file_key)
 	var img := _decode(pic)
-	if img == null:
+	if img == null or img.is_empty():
 		return null
 	if img.get_format() != Image.FORMAT_RGBA8 and img.get_format() != Image.FORMAT_RGB8:
 		img.convert(Image.FORMAT_RGBA8)
 	var pixel_key := ""
 	if share:
 		# The same picture written to another file with other bytes (another exporter's PNG settings).
-		pixel_key = "px %d %d %dx%d %d %s" % [hash(img.get_data()), img.get_data().size(), img.get_width(), img.get_height(),
-			img.get_format(), crisp]
+		pixel_key = "px %d %d %dx%d %d %s%s" % [hash(img.get_data()), img.get_data().size(), img.get_width(), img.get_height(),
+			img.get_format(), crisp, norm_tag]
 		var known := _find(pixel_key)
 		if known != null:
 			_keep(file_key, known)
 			return known
 	var counts := _pixel_counts(img)
-	var small := img.duplicate() as Image
-	small.convert(Image.FORMAT_RGBA8)
-	small.resize(SMALL, SMALL, Image.INTERPOLATE_BILINEAR)
-	img.generate_mipmaps()
+	var small: Image = _nat().call(&"tex_make_small_rgba8", img, SMALL) as Image
+	if small == null or small.is_empty():
+		return null
+	var want_comp := compress_textures and not crisp and img.get_width() >= 4 and img.get_height() >= 4
+	if want_comp:
+		var comp_img := _compress_model_image(img, float(counts[0]) < 1.0, is_normal)
+		if comp_img != null:
+			img = comp_img
+		else:
+			img.generate_mipmaps()
+	else:
+		img.generate_mipmaps()
 	if disk_cache:
-		_write_cache(digest, bytes.size(), crisp, img, small, counts)
+		_write_cache(digest, bytes.size(), crisp, img, small, counts, is_normal)
 	return _keep_first(_texture(img, small, counts, crisp), pixel_key, file_key)
+
+
+static func refresh_compress_mode() -> bool:
+	_comp_mutex.lock()
+	_native_checked = false
+	if _native_bc_mode() == "off":
+		_native_compressor = null
+	_comp_mutex.unlock()
+	compress_textures = Switches.on("--compress-model-textures")
+	return compress_textures
+
+
+static func _native_bc_mode() -> String:
+	if not Switches.on("--native-bc-compress"):
+		return "off"
+	if Switches.has("--native-bc-compress=force"):
+		return "force"
+	return "on"
+
+
+static func _native_compressor_instance() -> Object:
+	if _native_bc_mode() == "off":
+		return null
+	_comp_mutex.lock()
+	if _native_compressor == null and not _native_checked:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			_native_checked = true
+			if NativeLibrary.ensure() and ClassDB.class_exists(&"TextureCompressNative"):
+				_native_compressor = ClassDB.instantiate(&"TextureCompressNative")
+		elif ClassDB.class_exists(&"TextureCompressNative"):
+			_native_checked = true
+			_native_compressor = ClassDB.instantiate(&"TextureCompressNative")
+	var out: Object = _native_compressor
+	_comp_mutex.unlock()
+	return out
+
+
+static func _use_native_bc() -> bool:
+	var mode := _native_bc_mode()
+	if mode == "off":
+		return false
+	if mode == "force":
+		return _native_compressor_instance() != null
+	return not OS.has_feature("editor") and _native_compressor_instance() != null
+
+
+static func _compress_model_image(img: Image, has_alpha: bool, is_normal := false) -> Image:
+	if img == null or img.is_empty():
+		return null
+	if is_normal:
+		if _use_native_bc():
+			var comp_obj := _native_compressor_instance()
+			if comp_obj != null:
+				var compressed: Image = comp_obj.call(&"compress_image_bc5", img, not img.has_mipmaps()) as Image
+				if compressed != null and not compressed.is_empty():
+					return compressed
+		if OS.has_feature("editor"):
+			var copy := img.duplicate() as Image
+			if copy != null and not copy.is_empty():
+				if copy.get_format() != Image.FORMAT_RG8:
+					copy.convert(Image.FORMAT_RG8)
+				if not copy.has_mipmaps():
+					copy.generate_mipmaps()
+				if copy.compress(Image.COMPRESS_S3TC, Image.COMPRESS_SOURCE_NORMAL) == OK and copy.get_format() == Image.FORMAT_RGTC_RG:
+					return copy
+			if _native_bc_mode() != "off":
+				var comp_obj := _native_compressor_instance()
+				if comp_obj != null:
+					var compressed: Image = comp_obj.call(&"compress_image_bc5", img, not img.has_mipmaps()) as Image
+					if compressed != null and not compressed.is_empty():
+						return compressed
+		return null
+	if _use_native_bc():
+		var comp_obj := _native_compressor_instance()
+		if comp_obj != null:
+			var compressed: Image = comp_obj.call(&"compress_image", img, has_alpha, not img.has_mipmaps()) as Image
+			if compressed != null and not compressed.is_empty():
+				return compressed
+	if OS.has_feature("editor"):
+		var copy := img.duplicate() as Image
+		if copy != null and not copy.is_empty():
+			if not has_alpha and copy.get_format() != Image.FORMAT_RGB8:
+				copy.convert(Image.FORMAT_RGB8)
+			elif has_alpha and copy.get_format() != Image.FORMAT_RGBA8:
+				copy.convert(Image.FORMAT_RGBA8)
+			if not copy.has_mipmaps():
+				copy.generate_mipmaps()
+			if copy.compress(Image.COMPRESS_S3TC, Image.COMPRESS_SOURCE_GENERIC) == OK:
+				return copy
+	return null
 
 
 ## A texture of a mipmapped picture, with its metas.
 static func _texture(img: Image, small: Image, counts: Array, crisp: bool) -> Texture2D:
+	if img == null or img.is_empty():
+		return null
 	var out := ImageTexture.create_from_image(img)
+	if out == null:
+		return null
 	out.set_meta(SMALL_META, small)
 	out.set_meta(OPAQUE_META, float(counts[0]) >= 1.0)
 	out.set_meta(OPAQUE_SHARE_META, counts[0])
@@ -565,13 +641,14 @@ static func _keep_first(out: Texture2D, key: String, file_key: String) -> Textur
 	return out
 
 
-static func _cache_path(digest: String, size: int, crisp: bool) -> String:
-	return CACHE_DIR.path_join("%s%s-%d%s.bin" % [CACHE_PREFIX, digest, size, "-n" if crisp else ""])
+static func _cache_path(digest: String, size: int, crisp: bool, is_normal := false) -> String:
+	var suffix := "%s%s" % ["-n" if crisp else "", "-norm" if is_normal else ""]
+	return CACHE_DIR.path_join("%s%s-%d%s.bin" % [CACHE_PREFIX, digest, size, suffix])
 
 
 ## A picture made before, read from the disk cache (null: not there, or not as this version writes).
-static func _read_cache(digest: String, size: int, crisp: bool) -> Texture2D:
-	var path := _cache_path(digest, size, crisp)
+static func _read_cache(digest: String, size: int, crisp: bool, is_normal := false) -> Texture2D:
+	var path := _cache_path(digest, size, crisp, is_normal)
 	if not FileAccess.file_exists(path):
 		return null
 	var f := FileAccess.open(path, FileAccess.READ)
@@ -600,9 +677,23 @@ static func _read_cache(digest: String, size: int, crisp: bool) -> Texture2D:
 	var w := int(d.get("w", 0))
 	var h := int(d.get("h", 0))
 	var fmt := int(d.get("fmt", -1))
-	if bytes.size() != raw_len or w <= 0 or h <= 0 or (fmt != Image.FORMAT_RGBA8 and fmt != Image.FORMAT_RGB8) \
-			or (small_data as PackedByteArray).size() != SMALL * SMALL * 4 \
-			or _mip_bytes(w, h, 4 if fmt == Image.FORMAT_RGBA8 else 3) != raw_len:
+	var is_bc5 := fmt == Image.FORMAT_RGTC_RG
+	var is_bc := fmt == Image.FORMAT_DXT1 or fmt == Image.FORMAT_DXT5 or is_bc5
+	var is_raw := fmt == Image.FORMAT_RGBA8 or fmt == Image.FORMAT_RGB8
+	if not is_bc and not is_raw:
+		return null
+	var want_comp := compress_textures and not crisp and w >= 4 and h >= 4 and (_use_native_bc() or OS.has_feature("editor"))
+	if want_comp and is_raw:
+		return null
+	if not compress_textures and is_bc:
+		return null
+	if is_normal and want_comp and not is_bc5:
+		return null
+	if not is_normal and is_bc5:
+		return null
+	var expected_len := _dxt_bytes(w, h, fmt == Image.FORMAT_DXT5 or is_bc5) if is_bc else _mip_bytes(w, h, 4 if fmt == Image.FORMAT_RGBA8 else 3)
+	if bytes.size() != raw_len or w <= 0 or h <= 0 or (small_data as PackedByteArray).size() != SMALL * SMALL * 4 \
+			or expected_len != raw_len:
 		return null
 	var img := Image.create_from_data(w, h, true, fmt as Image.Format, bytes)
 	var small := Image.create_from_data(SMALL, SMALL, false, Image.FORMAT_RGBA8, small_data)
@@ -616,9 +707,14 @@ static func _read_cache(digest: String, size: int, crisp: bool) -> Texture2D:
 
 ## The bytes of a picture with all its mipmaps, `bpp` bytes a pixel.
 static func _mip_bytes(w: int, h: int, bpp: int) -> int:
+	return int(_nat().call(&"tex_mip_bytes", w, h, bpp))
+
+
+static func _dxt_bytes(w: int, h: int, two_block: bool) -> int:
 	var total := 0
+	var block_bytes := 16 if two_block else 8
 	while true:
-		total += w * h * bpp
+		total += ((w + 3) >> 2) * ((h + 3) >> 2) * block_bytes
 		if w == 1 and h == 1:
 			return total
 		w = maxi(w >> 1, 1)
@@ -627,16 +723,19 @@ static func _mip_bytes(w: int, h: int, bpp: int) -> int:
 
 
 ## Keeps a picture made here in the disk cache (written whole under another name, then renamed).
-static func _write_cache(digest: String, size: int, crisp: bool, img: Image, small: Image, counts: Array) -> void:
+static func _write_cache(digest: String, size: int, crisp: bool, img: Image, small: Image, counts: Array, is_normal := false) -> void:
 	_lock.lock()
 	if not _cache_dir_made:
 		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(CACHE_DIR))
 		_cache_dir_made = true
 	_lock.unlock()
-	var path := _cache_path(digest, size, crisp)
+	var path := _cache_path(digest, size, crisp, is_normal)
 	var raw := img.get_data()
-	var payload := raw.compress(FileAccess.COMPRESSION_FASTLZ)
-	var z := not payload.is_empty() and payload.size() < raw.size()
+	var payload := PackedByteArray()
+	var z := false
+	if img.get_format() == Image.FORMAT_RGBA8 or img.get_format() == Image.FORMAT_RGB8:
+		payload = raw.compress(FileAccess.COMPRESSION_FASTLZ)
+		z = not payload.is_empty() and payload.size() < raw.size()
 	if not z:
 		payload = raw
 	var tmp := "%s.tmp.%d" % [path, OS.get_thread_caller_id()]
@@ -688,20 +787,9 @@ static func prune_cache(limit := CACHE_BYTES) -> void:
 
 
 ## [the share of pixels with alpha 255 (0-1), whether red, green and blue are 0 on every pixel] of an
-## RGBA8 or RGB8 picture, counted natively: a byte count of 255 in RGBA less that in its RGB copy is the
-## alpha bytes at 255.
+## RGBA8 or RGB8 picture, counted natively in a single pass.
 static func _pixel_counts(img: Image) -> Array:
-	var pixels := img.get_width() * img.get_height()
-	if pixels <= 0:
-		return [1.0, false]
-	if img.get_format() != Image.FORMAT_RGBA8:
-		var data := img.get_data()
-		return [1.0, data.count(0) == data.size()]
-	var rgb := img.duplicate() as Image
-	rgb.convert(Image.FORMAT_RGB8)
-	var rgb_data := rgb.get_data()
-	var opaque := img.get_data().count(255) - rgb_data.count(255)
-	return [clampf(float(opaque) / pixels, 0.0, 1.0), rgb_data.count(0) == rgb_data.size()]
+	return _nat().call(&"tex_pixel_counts", img) as Array
 
 
 static func _find(key: String) -> Texture2D:

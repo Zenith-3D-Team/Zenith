@@ -100,6 +100,22 @@ function Format-CfgValue {
   return '"' + $escaped + '"'
 }
 
+# Every value line of a written settings file as Godot's ConfigFile reads it: one bad value (an unquoted string)
+# makes the client refuse the whole file and start on its defaults, so a run would measure the wrong settings.
+# tools/cfg_check.py is the full check; this one covers the values Format-CfgValue writes.
+function Assert-CfgText {
+  param([string]$Text, [string]$What)
+  $n = 0
+  foreach ($line in ($Text -split "`r?`n")) {
+    $n++
+    $t = $line.Trim()
+    if ($t -eq "" -or $t.StartsWith(";") -or $t -match '^\[[^\[\]]+\]$') { continue }
+    if ($t -notmatch '^[A-Za-z0-9_./-]+=(true|false|null|[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?|"([^"\\]|\\.)*")$') {
+      throw "$What line ${n}: '$t' would not load in the client (it would start on its defaults)"
+    }
+  }
+}
+
 function Format-InvNum {
   param($Val, [int]$Decimals = 2)
   if ($null -eq $Val) { return "" }
@@ -340,11 +356,20 @@ function Resolve-ZenithBuild {
       if (-not (Test-Path $GodotExe)) { throw "Specified -Godot not found: $GodotExe" }
       $clientExe = (Resolve-Path $GodotExe).Path
     } else {
-      $cmd = Get-Command godot -ErrorAction SilentlyContinue
-      if ($null -eq $cmd) {
-        throw "Zenith $Version is a source checkout ($buildDir); pass -Godot <path-to-godot.exe>."
+      # Godot 4.8 only: $env:GODOT, else our 4.8 build in the main checkout's art-src, else godot on PATH.
+      $commonDir = (& git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir 2>$null)
+      $own = if ($commonDir) { Join-Path (Split-Path $commonDir -Parent) "art-src\godot-build\out\4.8-clang\godot_editor_x86_64_console.exe" } else { "" }
+      if ($env:GODOT) {
+        $clientExe = $env:GODOT
+      } elseif ($own -and (Test-Path $own)) {
+        $clientExe = $own
+      } else {
+        $cmd = Get-Command godot -ErrorAction SilentlyContinue
+        if ($null -eq $cmd) {
+          throw "Zenith $Version is a source checkout ($buildDir); pass -Godot <path-to-Godot-4.8.exe>."
+        }
+        $clientExe = $cmd.Source
       }
-      $clientExe = $cmd.Source
     }
   } else {
     throw "Directory is neither a packaged Zenith build (Zenith.exe) nor a checkout (client\project.godot): $buildDir"
@@ -1061,7 +1086,9 @@ if ($DryRun) {
   foreach ($v in $Versions) {
     foreach ($lk in $Looks) {
       Write-Host "[$v | high | $lk | mode=$Mode]"
-      Write-Host (Build-TestSettingsText -Version $v -Preset "high" -Look $lk -BenchMode $Mode -TargetResolution $Resolution -UseAltMode:$AltMode.IsPresent)
+      $sample = Build-TestSettingsText -Version $v -Preset "high" -Look $lk -BenchMode $Mode -TargetResolution $Resolution -UseAltMode:$AltMode.IsPresent
+      Assert-CfgText -Text $sample -What "sample"
+      Write-Host $sample
     }
   }
   Write-Host "--- Test order ($($plan.Count) tests) ---"
@@ -1146,7 +1173,9 @@ for ($i = 0; $i -lt $plan.Count; $i++) {
   foreach ($f in @($probeJson, $godotLog, $stdoutLog, $stderrLog)) {
     if (Test-Path $f) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }
   }
-  Write-Utf8NoBom -Path $settingsFile -Content (Build-TestSettingsText -Version $v -Preset $pr -Look $lk -BenchMode $Mode -TargetResolution $Resolution -UseAltMode:$AltMode.IsPresent)
+  $settingsText = Build-TestSettingsText -Version $v -Preset $pr -Look $lk -BenchMode $Mode -TargetResolution $Resolution -UseAltMode:$AltMode.IsPresent
+  Assert-CfgText -Text $settingsText -What $settingsFile
+  Write-Utf8NoBom -Path $settingsFile -Content $settingsText
 
   $isolatedAppData = Join-Path (Join-Path $modeDir "appdata") $v
   $zenithUser = Join-Path $isolatedAppData "Godot\app_userdata\Zenith"

@@ -52,10 +52,12 @@ const SILO_RISING := 3
 const SILO_UP := 4
 const SILO_CLOSING := 5
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 ## Entity types the mod reports working states for (ANIMATED_TYPES in the mod's registry.lua).
 ## Others (turrets, chests) count as always working for their glow.
@@ -251,6 +253,7 @@ class Group:
 	var woundable := false  # true for worms (rig_mode == 4) and spawners (rig_mode == 2)
 	var epoch := -1  # the clock epoch all its instances were last written on
 	var look := 0.0  # near-checked groups: seconds to the next look (each group on its own beat)
+	var clip_colors: Array[Color] = []  # shared with the native batch, avoids render-thread readback
 	var drawn: Array[Transform3D] = []  # turret heads, collectors' arms: each instance's transform as last set
 	var _index := {}  # entity key -> instance index, or an Array of them (indices_of)
 	var _buf := PackedFloat32Array()
@@ -262,6 +265,12 @@ class Group:
 	var _p_always := false
 	var _p_roller := false
 	var _p_scatter := false
+	var _p_lit_mask := 0
+	## Resolved at placement so proximity checks don't look up the pack.
+	var silo_door := false
+	var reach := 0.0
+	var types: Array = []  # native movers.pick type filter
+	var state_key := ""
 
 	## The instances of an entity in this group (cargo bays' pieces put one entity in several).
 	func indices_of(key) -> Array:
@@ -284,6 +293,7 @@ class Group:
 ## An entity's state. Its parts' motion and its glow: what they ease towards (`on`, `glowing`),
 ## and where they were when that last changed (`at`), which the shader works on from.
 class State:
+	var _key: Variant = null
 	var started := false  # the motion and glow below are set
 	var always := false  # parts that move whether or not it works (ALWAYS_ON, ALWAYS_MOVING)
 	var rollers: State  # a splitter's rollers: its belts always run, its gears only as items pass
@@ -362,6 +372,9 @@ var _sweep_wounds: Array = []
 var _sweep_wound_groups: Array = []
 var _sweep_stage := 0
 ## `--anim-sweep=old`: the whole cleanup in one frame every CLEANUP_INTERVAL.
+## --anim-tick-groups=on (the default) | off: _process walks each chunk's anim_tick_groups (the kinds it ticks) instead of
+## every group of anim_groups and skipping the rest.
+static var tick_groups := not Switches.has("--anim-tick-groups=off")
 static var sweep_old := Switches.value("--anim-sweep") == "old"
 ## _write's per-part answers kept on the group (Group._p_*), night-perf iteration 3: a new chunk's group
 ## asked them for every instance (string searches on the model's name); `--anim-write-hoist=off` = before.
@@ -383,11 +396,22 @@ var _heat_units := {}
 ## unit -> packed negative INSTANCE_CUSTOM.b, and unit -> Array of [WeakRef(Group), instance_idx].
 var _wounds := {}
 var _wound_groups := {}
+var _nat: RefCounted = null
 
 ## Group.stateful: the entity's glow and parts follow `st` (world.working), or its hand (arm_working).
 const STATE_REPORTED := 1
 const STATE_ARM := 2
 const STATE_HEAT := 3
+
+
+func _init() -> void:
+	_ensure_native()
+
+
+func _ensure_native() -> RefCounted:
+	if _nat == null and NativeLibrary.ensure() and ClassDB.class_exists(&"AnimNative"):
+		_nat = ClassDB.instantiate(&"AnimNative")
+	return _nat
 
 
 func _ready() -> void:
@@ -474,6 +498,8 @@ func reset() -> void:
 	_heat_units.clear()
 	_wounds.clear()
 	_wound_groups.clear()
+	if _ensure_native() != null:
+		_nat.anim_reset()
 
 
 ## Sets live bloodiness (0..1) and bullet-hit count (0..8) on a living static creature `unit`
@@ -488,6 +514,8 @@ func set_unit_wounds(unit: int, blood: float, hits: int) -> void:
 	else:
 		packed = -(1.0 + float(h) * 2.0 + b)
 		_wounds[unit] = packed
+	if _ensure_native() != null:
+		_nat.anim_set_wound(unit, packed)
 	_apply_wound_to_groups(unit, packed)
 
 
@@ -497,6 +525,8 @@ func clear_wounds() -> void:
 		return
 	var units: Array = _wounds.keys()
 	_wounds.clear()
+	if _ensure_native() != null:
+		_nat.anim_clear_wounds()
 	for unit_var in units:
 		_apply_wound_to_groups(int(unit_var), 0.0)
 
@@ -556,6 +586,15 @@ func now() -> float:
 	return _time
 
 
+## A wildcard may match both rigid pieces and skinned meshes. They use mutually
+## exclusive shader paths, so an incompatible mode keeps the original driver.
+static func _mode(part: ModelLibrary.AnimPart) -> String:
+	var mode := str(part.animation.get("mode", "default"))
+	if part.kind == "baked":
+		return "default" if mode == "spin" or mode == "cycle" else mode
+	return "default" if mode == "baked" else mode
+
+
 ## What this node does with a group (KIND_*).
 static func kind_of(group: Group) -> int:
 	var part := group.part
@@ -566,6 +605,20 @@ static func kind_of(group: Group) -> int:
 			return KIND_STILL
 		return KIND_GLOW
 	var kind := part.kind
+	if kind == "baked" and part.bake.has("action_clip") and _mode(part) != "still":
+		return KIND_TURRET
+	match _mode(part):
+		"still":
+			# Skinned parts need the shader to apply their bind pose even when stopped.
+			return KIND_TIMED if kind == "baked" else KIND_STILL
+		"spin", "cycle", "baked":
+			return KIND_TIMED
+		"hatch":
+			if kind == "gate_door" or part.model.get_slice("@", 0) == "gate":
+				return KIND_GATE
+			if ROBOPORT_KINDS.has(kind):
+				return KIND_ROBOPORT
+			return KIND_SWITCH if kind == "switch" else KIND_HATCH
 	if kind == "turret_head":
 		return KIND_TURRET
 	if kind == "headlight":
@@ -600,6 +653,8 @@ static func setup_part(part: ModelLibrary.AnimPart) -> void:
 	if part == null or part.motion >= 0:
 		return
 	var kind := part.kind
+	var config := part.animation
+	var mode := _mode(part)
 	var motion := MOTION_NONE
 	var wave := 0
 	var amount := 1.0
@@ -610,24 +665,28 @@ static func setup_part(part: ModelLibrary.AnimPart) -> void:
 	var fake := Group.new()
 	fake.part = part
 	match kind_of(fake):
+		KIND_TURRET:
+			# The batch writes the exact normalized frame to INSTANCE_CUSTOM.g.
+			if kind == "baked":
+				motion = MOTION_BAKED_LINEAR
 		KIND_TIMED:
 			if kind == "baked":
 				# One loop of the action a second at full speed is 1 / its length.
 				motion = MOTION_BAKED
 				part.rate = 1.0 / maxf(float(part.bake.get("duration", 1.0)), 0.01)
-			elif ModelLibrary.CYCLES.has(kind):
-				var c: Dictionary = ModelLibrary.CYCLES[kind]
+			elif mode == "cycle" or (mode == "default" and ModelLibrary.CYCLES.has(kind)):
+				var c: Dictionary = ModelLibrary.CYCLES.get(kind, {})
 				motion = MOTION_CYCLE
 				part.rate = 1.0 / float(c.get("period", 1.0))
 				part.phase = float(c.get("phase", 0.0))
-				wave = int(WAVES.get(c.get("wave", "out"), 0))
-				amount = float(c.get("angle", 1.0))
+				wave = int(WAVES.get(config.get("wave", c.get("wave", "out")), 0))
+				amount = float(config.get("angle", c.get("angle", TAU if wave == 2 else 1.0)))
 				range_lo = -amount if wave == 1 else 0.0
 				range_hi = amount
-			elif kind.begins_with("rock_"):
+			elif mode == "default" and kind.begins_with("rock_"):
 				motion = MOTION_ROCK
 				part.rate = -_turns(part.model, ROCK_DRIVER)
-				amount = ROCK_AMPLITUDE
+				amount = float(config.get("angle", ROCK_AMPLITUDE))
 				range_lo = -amount
 				range_hi = amount
 			elif kind.begins_with("wheel"):
@@ -636,7 +695,7 @@ static func setup_part(part: ModelLibrary.AnimPart) -> void:
 				motion = MOTION_SPIN
 				part.rate = -PREVIEW_ROLL_SPEED / (TAU * part.wheel_radius())
 				range_hi = TAU
-			elif BOB_PHASE.has(kind):
+			elif mode == "default" and BOB_PHASE.has(kind):
 				motion = MOTION_BOB
 				part.rate = float(BOB_SPEEDS.get(part.model, 1.0))
 				part.phase = float(BOB_PHASE[kind]) / TAU
@@ -646,14 +705,21 @@ static func setup_part(part: ModelLibrary.AnimPart) -> void:
 				motion = MOTION_SPIN
 				part.rate = -_turns(part.model, kind)
 				range_hi = TAU
+			if config.has("period"):
+				part.rate = signf(part.rate) / float(config.period)
+			part.rate *= float(config.get("speed", 1.0))
+			part.phase = float(config.get("phase", part.phase))
+			if mode == "still":
+				part.rate = 0.0
+				part.phase = 0.0
 		KIND_LIT:
 			motion = MOTION_LIT
 		KIND_SWITCH:
 			motion = MOTION_LINEAR
 			speed = SWITCH_SPEED
 		KIND_HATCH:
-			var h: Dictionary = ModelLibrary.HATCHES[kind]
-			motion = MOTION_LINEAR
+			var h := _hatch_defaults(part)
+			motion = MOTION_BAKED_LINEAR if kind == "baked" else MOTION_LINEAR
 			speed = 1.0 / float(h.get("time", 1.0))
 			amount = float(h.get("angle", 1.0))
 		KIND_ROBOPORT:
@@ -664,12 +730,25 @@ static func setup_part(part: ModelLibrary.AnimPart) -> void:
 			motion = MOTION_BAKED_LINEAR if kind == "baked" else MOTION_LINEAR
 			speed = GATE_SPEED
 	if motion == MOTION_LINEAR or motion == MOTION_FADE or motion == MOTION_BAKED_LINEAR:
+		amount = float(config.get("angle", amount))
+		if motion != MOTION_FADE:
+			open = float(config.get("open", open))
+		if config.has("time"):
+			speed = open / float(config.time)
+		speed *= absf(float(config.get("speed", 1.0)))
 		part.rate = speed
 		part.phase = open
 		range_hi = open * amount if motion == MOTION_LINEAR else 0.0
 	part.motion = motion
 	if motion == MOTION_NONE or part.mesh == null:
 		return
+	_shader_for_part(part, wave, amount, speed, open)
+	_part_bounds(part, minf(range_lo, range_hi), maxf(range_lo, range_hi), wave)
+
+
+static func _shader_for_part(part: ModelLibrary.AnimPart, wave: int, amount: float, speed: float, open: float) -> void:
+	var kind := part.kind
+	var motion := part.motion
 	var axis := part.axis.normalized() if part.axis != Vector3.ZERO else Vector3.UP
 	for i in part.mesh.get_surface_count():
 		var m := part.mesh.surface_get_material(i) as ShaderMaterial
@@ -681,6 +760,7 @@ static func setup_part(part: ModelLibrary.AnimPart) -> void:
 		if motion == MOTION_BAKED or motion == MOTION_BAKED_LINEAR:
 			m.set_shader_parameter("bake_tex", part.bake["tex"])
 			m.set_shader_parameter("bake_frames", int(part.bake["frames"]))
+			m.set_shader_parameter("bake_fixed_joints", int(part.bake.get("fixed_joints", 0)))
 			m.set_shader_parameter("bake_snap", float(part.bake.get("snap", -2.0)))
 		m.set_shader_parameter("anim_amount", amount)
 		m.set_shader_parameter("anim_slide", part.slide)
@@ -689,22 +769,48 @@ static func setup_part(part: ModelLibrary.AnimPart) -> void:
 		m.set_shader_parameter("anim_unpivot", Projection(part.pivot.affine_inverse()))
 		m.set_shader_parameter("anim_speed", speed)
 		m.set_shader_parameter("anim_open", open)
-		m.set_shader_parameter("anim_flicker", FLICKER.has(kind))
+		m.set_shader_parameter("anim_flicker", bool(part.animation.get("flicker", FLICKER.has(kind))))
 		m.set_shader_parameter("anim_strike", kind == "lit_strike")
-		if ModelLibrary.rocket_vfx_enhanced and kind.begins_with("door_silo"):
-			var hole := ModelLibrary.silo_hole_spec(part.model if part.model != "" else "rocket-silo")
+		if ModelLibrary.rocket_vfx_enhanced and _silo_door(part):
+			var hole := part.silo_hole
+			if hole.z <= 0.0:
+				hole = ModelLibrary.silo_hole_spec(part.model if part.model != "" else "rocket-silo")
 			m.set_shader_parameter("anim_clip_center", Vector3(hole.x, hole.y, hole.z + 0.06))
+			OpaqueFade.pin(m)  # the hole is a discard: this material keeps the whole shader (--opaque-early-z)
 		else:
 			m.set_shader_parameter("anim_clip_center", Vector3.ZERO)
-	var aabb_lo := minf(range_lo, range_hi)
-	var aabb_hi := maxf(range_lo, range_hi)
+
+
+static func _part_bounds(part: ModelLibrary.AnimPart, aabb_lo: float, aabb_hi: float, wave: int) -> void:
 	if aabb_hi > aabb_lo and part.mesh is ArrayMesh:
 		var rest := part.mesh.get_aabb()
 		var box := rest
-		var steps := 16 if motion == MOTION_SPIN or wave == 2 else 8
+		var steps := 16 if part.motion == MOTION_SPIN or wave == 2 else 8
+		var margin := 0.05
+		if part.slide != Vector3.ZERO:
+			steps = 1  # endpoints bound every point of a straight stroke
+		elif not part.animation.is_empty():
+			# Even a long arm between samples stays inside this arc-to-chord margin.
+			if aabb_hi - aabb_lo >= TAU:
+				aabb_lo = 0.0
+				aabb_hi = TAU
+			var local := part.pivot.affine_inverse() * rest
+			var radius := local.position.abs().max(local.end.abs()).length()
+			var scale := part.pivot.basis.transposed()
+			radius *= maxf(scale.x.length(), maxf(scale.y.length(), scale.z.length()))
+			margin = maxf(margin, radius * (1.0 - cos((aabb_hi - aabb_lo) * 0.5 / steps)))
 		for s in steps + 1:
 			box = box.merge(part.turned(lerpf(aabb_lo, aabb_hi, float(s) / steps)) * rest)
-		(part.mesh as ArrayMesh).custom_aabb = box.grow(0.05)
+		(part.mesh as ArrayMesh).custom_aabb = box.grow(margin)
+
+
+static func _silo_door(part: ModelLibrary.AnimPart) -> bool:
+	return ModelLibrary.is_silo_door(part)
+
+
+static func _hatch_defaults(part: ModelLibrary.AnimPart) -> Dictionary:
+	var fallback := "door_silo_e" if _silo_door(part) else "hatch_bay"
+	return ModelLibrary.HATCHES.get(part.kind, ModelLibrary.HATCHES[fallback])
 
 
 ## Belts and loaders always run (their surfaces always scroll): a modeller's baked animation (its
@@ -772,8 +878,25 @@ static func place_into_buffer(group: Group, anim: Node, working: Dictionary, buf
 static func place(group: Group, anim: Node, working: Dictionary) -> void:
 	setup_part(group.part)
 	group.kind = kind_of(group)
+	if group.kind == KIND_TURRET and group.part.bake.has("action_clip"):
+		# A baked rig still uses the CPU for yaw. Its shader needs the timed
+		# layout (phase in green, negative blue) even on the first idle draw.
+		group.customs.fill(Color(0, 0, -1, 1))
+		group.clip_colors.clear()
+	group.state_key = _state_key(group.part)
+	if group.kind == KIND_HATCH:
+		var h := _hatch_defaults(group.part)
+		group.silo_door = _silo_door(group.part)
+		group.reach = float(group.part.animation.get("reach", h.reach))
+		group.types = group.part.animation.get("types", h.types)
+	elif group.kind == KIND_ROBOPORT:
+		var reach := HATCH_NEAR if group.part.kind.begins_with("hatch_") else ROBOT_NEAR
+		group.reach = float(group.part.animation.get("reach", reach))
 	group.woundable = _is_woundable(group)
 	group.look = randf() * TURRET_LOOK  # a new chunk's groups look on different frames
+	if anim != null:
+		anim._place(group, working)
+		return
 	if group.part != null and group.part.upright:
 		if group._stride > 0:
 			for i in group.bases.size():
@@ -781,9 +904,6 @@ static func place(group: Group, anim: Node, working: Dictionary) -> void:
 		else:
 			for i in group.bases.size():
 				group.mm.set_instance_transform(i, group.bases[i])
-	if anim != null:
-		anim._place(group, working)
-		return
 	# Nothing moves them: at rest, lit parts hidden (custom_for's data, as parts turned on the CPU read it).
 	for i in group.keys.size():
 		if group.part != null and group.part.lit:
@@ -796,6 +916,86 @@ static func place(group: Group, anim: Node, working: Dictionary) -> void:
 			_write_buf_custom(group, i, group.customs[i])
 		else:
 			group.mm.set_instance_custom_data(i, group.customs[i])
+
+
+static func _lit_mask_of(part: ModelLibrary.AnimPart) -> int:
+	if part == null or not LIT_STATES.has(part.kind):
+		return 0
+	var mask := 0
+	for v in LIT_STATES[part.kind] as Array:
+		var sv := int(v)
+		if sv >= 1 and sv <= 30:
+			mask |= (1 << sv)
+	return mask
+
+
+static func _group_part_flags(group: Group) -> Array:
+	var part := group.part
+	if write_hoist and group._part_known:
+		return [group._p_always, group._p_roller, group._p_scatter, group._p_lit_mask]
+	var always := part != null and (ALWAYS_ON.has(part.kind) or ALWAYS_MOVING.has(part.model) or _always_baked(part))
+	var roller := part != null and _splitter_roller(part)
+	var scatter := part != null and ModelLibrary.CYCLES.has(part.kind) and bool(ModelLibrary.CYCLES[part.kind].get("scatter", false))
+	if part != null and not part.animation.is_empty():
+		# Native motion is shared per entity. Its second clock (splitter rollers) lets an
+		# always-running part coexist with the machine's working parts, even when idle.
+		var usual := always and not roller
+		always = bool(part.animation.get("always", always))
+		roller = always != usual
+		scatter = bool(part.animation.get("scatter", scatter)) and part.animation.get("mode") != "still"
+	var mask := _lit_mask_of(part)
+	if write_hoist:
+		group._part_known = true
+		group._p_always = always
+		group._p_roller = roller
+		group._p_scatter = scatter
+		group._p_lit_mask = mask
+	return [always, roller, scatter, mask]
+
+
+func _place_group_native(group: Group, working: Dictionary) -> void:
+	var nat := _ensure_native()
+	var part := group.part
+	var flags := _group_part_flags(group)
+	var has_part := part != null
+	var part_kind := group.state_key
+	var part_rate := part.rate if has_part else 0.0
+	var part_phase := part.phase if has_part else 0.0
+	var upright := has_part and part.upright
+	var mm_rid: MultiMesh = group.mm
+	var w_ents: Dictionary = world.entities if world != null and world.get("entities") != null else {}
+	var res: Array = nat.anim_place_group(group.kind, group.keys, group.units, group.stateful,
+		group.hint_sg, group.bases, group.customs, working, arm_working, heat_working, w_ents, _wounds,
+		has_part, part_kind, part_rate, part_phase, bool(flags[0]), bool(flags[1]), bool(flags[2]),
+		upright, group.silo_door, int(flags[3]), group.woundable, _time, _epoch, mm_rid,
+		group._buf, group._stride, group._custom_off)
+	writes += int(res[0])
+	group.customs = res[1]
+	if group._stride > 0:
+		group._buf = res[2]
+
+
+func _write_indices_native(group: Group, indices: PackedInt32Array, working: Dictionary) -> void:
+	if indices.is_empty():
+		return
+	var nat := _ensure_native()
+	var part := group.part
+	var flags := _group_part_flags(group)
+	var has_part := part != null
+	var part_kind := group.state_key
+	var part_rate := part.rate if has_part else 0.0
+	var part_phase := part.phase if has_part else 0.0
+	var mm_rid: MultiMesh = group.mm
+	var w_ents: Dictionary = world.entities if world != null and world.get("entities") != null else {}
+	var res: Array = nat.anim_write_indices(indices, group.kind, group.keys, group.units, group.stateful,
+		group.hint_sg, group.customs, working, arm_working, heat_working, w_ents, _wounds,
+		has_part, part_kind, part_rate, part_phase, bool(flags[0]), bool(flags[1]), bool(flags[2]),
+		group.silo_door, int(flags[3]), group.woundable, _time, _epoch, mm_rid,
+		group._buf, group._stride, group._custom_off)
+	writes += int(res[0])
+	group.customs = res[1]
+	if group._stride > 0:
+		group._buf = res[2]
 
 
 func _place(group: Group, working: Dictionary) -> void:
@@ -813,157 +1013,41 @@ func _place(group: Group, working: Dictionary) -> void:
 		for i in group.units.size():
 			if group.stateful[i] == STATE_HEAT:
 				_heat_units[group.units[i]] = true
-	match group.kind:
-		KIND_WORM, KIND_TURRET, KIND_COLLECTOR, KIND_STILL:
-			for i in group.keys.size():
-				var custom := group.customs[i]
-				var st: State = _states.get(group.keys[i])
-				if group.kind == KIND_WORM:
-					custom.a = st.activity if st != null and st.activity >= 0.0 else 1.0
-				elif group.stateful[i] == 1 and st != null and st.started:
-					custom.a = st.glow_at(_time)
-				elif group.stateful[i] == 1:
-					custom.a = 1.0 if int(working.get(group.units[i], 0)) == 1 else 0.0
-				if woundable:
-					custom.b = float(_wounds.get(int(group.units[i]), 0.0))
-				group.customs[i] = custom
-				if group._stride > 0:
-					_write_buf_custom(group, i, custom)
-				else:
-					group.mm.set_instance_custom_data(i, custom)
-		_:
-			for i in group.keys.size():
-				_write(group, i, working)
+	_place_group_native(group, working)
 	write_usec += Time.get_ticks_usec() - t0
 
 
 ## Writes instance i's custom data from its entity's state now (a timed group's).
 func _write(group: Group, i: int, working: Dictionary) -> void:
-	var part := group.part
-	var key = group.keys[i]
-	var unit := int(group.units[i])
-	var start := _epoch * EPOCH
-	var parity := 2 if _epoch % 2 == 1 else 0
-	var custom: Color
-	if group.stateful[i] == STATE_ARM:
-		working = arm_working  # (an inserter: its hand says, L4)
-	elif group.stateful[i] == STATE_HEAT:
-		working = heat_working  # (a heat pipe: its temperature says)
-	match group.kind:
-		KIND_GLOW, KIND_TIMED:
-			var always: bool
-			var roller: bool
-			if write_hoist:
-				if not group._part_known:
-					group._part_known = true
-					group._p_always = part != null and (ALWAYS_ON.has(part.kind) or ALWAYS_MOVING.has(part.model) or _always_baked(part))
-					group._p_roller = part != null and _splitter_roller(part)
-					group._p_scatter = part != null and ModelLibrary.CYCLES.has(part.kind) and bool(ModelLibrary.CYCLES[part.kind].get("scatter", false))
-				always = group._p_always
-				roller = group._p_roller
-			else:
-				always = part != null and (ALWAYS_ON.has(part.kind) or ALWAYS_MOVING.has(part.model) or _always_baked(part))
-				roller = part != null and _splitter_roller(part)
-			var st := _motion(key, unit, always, group.stateful[i] != 0, working, roller)
-			if st.at < start:
-				st.change(start, st.on, st.glowing)  # the same motion, on the current clock
-			var loops := 0.0
-			if part != null and not st.at_rest():
-				var scatter := 0.0
-				if group._p_scatter if write_hoist else (ModelLibrary.CYCLES.has(part.kind) and ModelLibrary.CYCLES[part.kind].get("scatter", false)):
-					scatter = float(hash(key) & 0xff) / 256.0  # starts out of step
-				loops = fposmod(part.rate * st.dist + part.phase + scatter, 1.0)
-			var flags := (1 if st.on else 0) + parity + (4 if st.glowing else 0) + (8 if int(working.get(unit, 0)) == SWITCHED_OFF else 0)
-			custom = Color(st.at - start, loops, -(1.0 + flags + minf(st.speed, 0.999)), st.glow)
-		KIND_LIT:
-			var st := _state(key)
-			var shown: bool
-			var t := 0.0
-			if part.kind == "lit_strike":
-				shown = _time - st.strike_at < STRIKE_GONE
-				t = st.strike_at - start if shown else 0.0
-			else:
-				var sig_val := int(working.get(unit, 0))
-				if sig_val == 0 and not working.has(unit):
-					if i < group.hint_sg.size() and group.hint_sg[i] > 0:
-						sig_val = int(group.hint_sg[i])
-					elif world != null and world.get("entities") != null:
-						var rec = world.entities.get(unit)
-						if rec != null:
-							sig_val = int(rec.extra.get("sg", 0))
-				shown = (LIT_STATES.get(part.kind, []) as Array).has(sig_val)
-			custom = Color(t, 0.0, -(1.0 + (1 if shown else 0) + parity), 1.0)
-		_:  # linear: switches (open while on), hatches, doors, gates, charging lights
-			var st := _state(key)
-			if group.kind == KIND_HATCH and part.kind.begins_with("door_silo") and not st.lin.has(part.kind):
-				var silo_st := int(working.get(unit, 0))
-				if silo_st == SILO_RISING or silo_st == SILO_UP:
-					st.lin[part.kind] = [_time, part.phase, true]
-			var l: Array = _linear(st, part, group.kind == KIND_SWITCH, int(working.get(unit, 0)) == 1)
-			if float(l[0]) < start:
-				l = [start, _amount(l, part, start), l[2]]
-				st.lin[part.kind] = l
-			var glowing := group.stateful[i] == 0 or int(working.get(unit, 0)) == 1
-			custom = Color(float(l[0]) - start, float(l[1]), -(1.0 + (1 if l[2] else 0) + parity + (4 if glowing else 0)),
-				1.0 if glowing else 0.0)
-	if group.woundable:
-		custom.b = float(_wounds.get(unit, 0.0))
-	group.customs[i] = custom
-	if group._stride > 0:
-		_write_buf_custom(group, i, custom)
-	else:
-		group.mm.set_instance_custom_data(i, custom)
-	writes += 1
+	_write_indices_native(group, PackedInt32Array([i]), working)
 
 
 func _state(key) -> State:
+	_ensure_native().anim_ensure_key(key)
 	var st: State = _states.get(key)
 	if st == null:
 		st = State.new()
+		st._key = key
 		_states[key] = st
 		_state_keys.append(key)
 	return st
 
 
-## An entity's motion and glow, aimed at its working state now (eased on from where they were
-## when that changed). Seen for the first time, its parts start from rest and its glow at its goal.
-func _motion(key, unit: int, always: bool, stateful: bool, working: Dictionary, rollers := false) -> State:
-	var st := _state(key)
-	if rollers:
-		if st.rollers == null:
-			st.rollers = State.new()
-		st = st.rollers
-	var state := int(working.get(unit, 0))
-	if not st.started:
-		st.started = true
-		st.always = always
-		st.stateful = stateful
-		st.at = _time
-		st.on = (always or state == 1) and state != SWITCHED_OFF
-		st.glowing = not stateful or state == 1
-		st.glow = 1.0 if st.glowing else 0.0
-		return st
-	st.always = st.always or always
-	var on := (st.always or state == 1) and state != SWITCHED_OFF
-	var glowing := not st.stateful or state == 1
-	if on != st.on or glowing != st.glowing:
-		st.change(_time, on, glowing)
-		if st.always:
-			st.speed = 1.0 if on else 0.0  # a belt stops and starts dead, with no coasting
-	return st
+## Two hatches of the same kind can have different speeds or triggers in one pack.
+## Keep each opening independent. Lit and other named parts retain native semantics.
+static func _state_key(part: ModelLibrary.AnimPart) -> String:
+	if part == null:
+		return ""
+	if not part.animation.is_empty() and not part.node_name.is_empty() and \
+			part.motion in [MOTION_LINEAR, MOTION_FADE, MOTION_BAKED_LINEAR]:
+		return part.node_name
+	return part.kind
 
 
 ## A linear part's [at, amount then, open], opening or closing from where it is now when `open`
 ## differs (with `apply`); new ones start shut.
 func _linear(st: State, part: ModelLibrary.AnimPart, apply: bool, open: bool) -> Array:
-	var l: Array = st.lin.get(part.kind, [])
-	if l.is_empty():
-		l = [_time, 0.0, false]
-		st.lin[part.kind] = l
-	if apply and bool(l[2]) != open:
-		l = [_time, _amount(l, part, _time), open]
-		st.lin[part.kind] = l
-	return l
+	return _ensure_native().anim_get_linear(st._key, _state_key(part), _time, part.rate, part.phase, apply, open)
 
 
 ## How far open a linear part is at time t (AnimPart.rate: amount a second; phase: when open).
@@ -984,14 +1068,15 @@ func state_changed(rec) -> void:
 	var working: Dictionary = world.working
 	for group: Group in cv.anim_groups:
 		if group.kind == KIND_GLOW or group.kind == KIND_TIMED or group.kind == KIND_LIT or group.kind == KIND_SWITCH:
-			for i in group.indices_of(rec.key):
-				_write(group, i, working)
-		elif group.kind == KIND_HATCH and group.part != null and group.part.kind.begins_with("door_silo"):
+			var idxs: Array = group.indices_of(rec.key)
+			if not idxs.is_empty():
+				_write_indices_native(group, PackedInt32Array(idxs), working)
+		elif group.silo_door:
 			for i in group.indices_of(rec.key):
 				var base := group.bases[i]
 				var at := Vector2(base.origin.x, base.origin.z)
-				var near: bool = movers != null and not movers.pick(at, 2.0, ["rocket-silo-rocket"]).is_empty()
-				_set_open(group, i, _state(group.keys[i]), _silo_open(int(group.units[i]), at, near))
+				var near: bool = movers != null and not movers.pick(at, group.reach, group.types).is_empty()
+				_set_open(group, i, group.keys[i], _silo_open(int(group.units[i]), at, near))
 	var spent := Time.get_ticks_usec() - t0
 	write_usec += spent
 	if Probing.on and "prof" in world:
@@ -1002,6 +1087,7 @@ func state_changed(rec) -> void:
 func strike(at: Vector2, caught := true) -> void:
 	if not caught or world == null:
 		return
+	var nat := _ensure_native()
 	var c := Vector2i(floori(at.x / 32.0), floori(at.y / 32.0))
 	for dy in range(-1, 2):
 		for dx in range(-1, 2):
@@ -1011,18 +1097,14 @@ func strike(at: Vector2, caught := true) -> void:
 			for group: Group in cv.anim_groups:
 				if group.kind != KIND_LIT or group.part.kind != "lit_strike":
 					continue
+				var hit_idxs := PackedInt32Array()
 				for i in group.keys.size():
 					var o := group.bases[i].origin
-					if Vector2(o.x, o.z).distance_to(at) > STRIKE_REACH:
-						continue
-					var st := _state(group.keys[i])
-					# Rising again from wherever an earlier strike's glow is.
-					var age := _time - st.strike_at
-					var level := 0.0
-					if age < STRIKE_GONE:
-						level = age / STRIKE_RISE if age < STRIKE_RISE else exp(-(age - STRIKE_RISE) / STRIKE_FADE * 3.0)
-					st.strike_at = _time - minf(level, 1.0) * STRIKE_RISE
-					_write(group, i, world.working)
+					if Vector2(o.x, o.z).distance_to(at) <= STRIKE_REACH:
+						nat.anim_set_strike(group.keys[i], _time)
+						hit_idxs.append(i)
+				if not hit_idxs.is_empty():
+					_write_indices_native(group, hit_idxs, world.working)
 
 
 ## The shader's two clocks now (f3d_anim_time): seconds since the latest even and odd epoch began.
@@ -1062,8 +1144,7 @@ func _migrate_some() -> void:
 			for group: Group in cv.anim_groups:
 				if group.epoch == _epoch or group.kind <= KIND_STILL and group.kind != KIND_GLOW:
 					continue
-				for i in group.keys.size():
-					_write(group, i, world.working)
+				_place_group_native(group, world.working)
 				group.epoch = _epoch
 				if Time.get_ticks_usec() - t0 >= MIGRATE_USEC:
 					done = false
@@ -1073,6 +1154,11 @@ func _migrate_some() -> void:
 	write_usec += Time.get_ticks_usec() - t0
 	if not _migrate.is_empty() or Time.get_ticks_usec() - t0 > 50:
 		preload("res://scripts/world/frame_budget.gd").spent(&"anim_migrate", Time.get_ticks_usec() - t0, _migrate.size())
+
+
+## Whether _process ticks a group of this kind (the filter its loop applies).
+static func is_ticked_kind(kind: int) -> bool:
+	return not (kind < KIND_WORM or kind == KIND_STILL or kind == KIND_TIMED or kind == KIND_LIT or kind == KIND_SWITCH)
 
 
 func _process(delta: float) -> void:
@@ -1098,16 +1184,18 @@ func _process(delta: float) -> void:
 			if check_behind and bc.hidden(c):
 				continue
 			var cv = world.chunks.get(c)
-			if cv == null or cv.anim_groups.is_empty():
+			if cv == null:
+				continue
+			var ticked: Array = cv.anim_tick_groups if tick_groups else cv.anim_groups
+			if ticked.is_empty():
 				continue
 			var rect := Rect2(Vector2(cx, cy) * 32.0, Vector2(32.0, 32.0))
 			var dist := focus.clamp(rect.position, rect.end).distance_to(focus)
 			if dist > TURRET_RADIUS:
 				continue
 			var near := dist <= RADIUS
-			for group: Group in cv.anim_groups:
-				var is_silo_door := group.kind == KIND_HATCH and group.part != null and group.part.kind.begins_with("door_silo")
-				if not near and group.kind != KIND_TURRET and not is_silo_door:
+			for group: Group in ticked:
+				if not near and group.kind != KIND_TURRET and not group.silo_door:
 					continue
 				if group.kind < KIND_WORM or group.kind == KIND_STILL or group.kind == KIND_TIMED or group.kind == KIND_LIT or group.kind == KIND_SWITCH:
 					continue
@@ -1146,20 +1234,13 @@ func _process(delta: float) -> void:
 ## Forgets every state, wound and wound group of an entity no longer in the world, in one go
 ## (`--anim-sweep=old`).
 func _cleanup_all() -> void:
-	for key in _states.keys():
-		if not world.entities.has(key):
-			_states.erase(key)
-			if turrets != null and key is int:
-				turrets.call("forget", key)
-	if _state_keys.size() != _states.size():
-		_state_keys = _states.keys()
-	if world.get("entities") != null:
-		for unit_var in _wounds.keys():
-			if not world.entities.has(unit_var):
-				_wounds.erase(unit_var)
-		for unit_var in _wound_groups.keys():
-			if not world.entities.has(unit_var):
-				_wound_groups.erase(unit_var)
+	if world == null:
+		return
+	var entities: Dictionary = world.entities if world.get("entities") != null else {}
+	var removed: PackedInt64Array = _ensure_native().anim_cleanup_all(entities, _state_keys, _states, _wounds, _wound_groups)
+	if turrets != null:
+		for k in removed:
+			turrets.call("forget", int(k))
 
 
 ## The spread cleanup: walks on for about `usec` microseconds (0: to the end), forgetting the states,
@@ -1169,53 +1250,21 @@ func sweep_some(usec: int) -> bool:
 	if _sweep_at < 0 or world == null:
 		_sweep_at = -1
 		return false
-	var t0 := Time.get_ticks_usec()
-	var entities: Dictionary = world.entities
-	var n := 0
-	if _sweep_stage == 0:
-		var i := _sweep_at
-		while i < _state_keys.size():
-			var key = _state_keys[i]
-			if not entities.has(key):
-				_states.erase(key)
-				if turrets != null and key is int:
-					turrets.call("forget", key)
-				# Swap the last key in: the one at i is checked next (order doesn't matter).
-				_state_keys[i] = _state_keys[-1]
-				_state_keys.pop_back()
-			else:
-				i += 1
-			n += 1
-			if usec > 0 and (n & 15) == 0 and Time.get_ticks_usec() - t0 >= usec:
-				_sweep_at = i
-				return true
-		_sweep_stage = 1
-		_sweep_wounds = _wounds.keys()
-		_sweep_wound_groups = _wound_groups.keys()
-	while not _sweep_wounds.is_empty():
-		var unit_var = _sweep_wounds.pop_back()
-		if not entities.has(unit_var):
-			_wounds.erase(unit_var)
-		n += 1
-		if usec > 0 and (n & 15) == 0 and Time.get_ticks_usec() - t0 >= usec:
-			_sweep_at = 0
-			return true
-	while not _sweep_wound_groups.is_empty():
-		var unit_var = _sweep_wound_groups.pop_back()
-		if not entities.has(unit_var):
-			_wound_groups.erase(unit_var)
-		n += 1
-		if usec > 0 and (n & 15) == 0 and Time.get_ticks_usec() - t0 >= usec:
-			_sweep_at = 0
-			return true
-	_sweep_at = -1
-	_sweep_stage = 0
-	return false
+	var res: Array = _ensure_native().anim_sweep_some(world.entities, _state_keys, _states, _wounds,
+		_wound_groups, _sweep_at, _sweep_stage, _sweep_wounds, _sweep_wound_groups, usec)
+	var going: bool = bool(res[0])
+	_sweep_at = int(res[1])
+	_sweep_stage = int(res[2])
+	var removed: PackedInt64Array = res[3]
+	if turrets != null and not removed.is_empty():
+		for k in removed:
+			turrets.call("forget", int(k))
+	return going
 
 
 ## How many entity states it holds (tests and probes).
 func state_count() -> int:
-	return _states.size()
+	return maxi(_states.size(), _ensure_native().anim_state_count())
 
 
 ## 0..1 factor for whether a mining drill's animated drill bit is currently plunged down in the ore.
@@ -1229,21 +1278,24 @@ func drill_plunge_factor(unit: int, proto_name: String) -> float:
 				var dd: Variant = part.bake.get("drill_down")
 				if dd is PackedFloat32Array and not (dd as PackedFloat32Array).is_empty():
 					var arr := dd as PackedFloat32Array
-					var st: State = _states.get(unit)
-					if st == null:
+					var dist: float = _ensure_native().anim_dist_at(unit, _time)
+					if dist < 0.0:
 						return 1.0
-					var loops := fposmod(part.rate * st.dist_at(_time) + part.phase, 1.0)
+					var loops := fposmod(part.rate * dist + part.phase, 1.0)
 					var idx := int(loops * float(arr.size())) % arr.size()
 					return float(arr[idx])
 	return 1.0
 
+
 ## Opens or shuts instance i of a linear group, writing it only when that changes.
-func _set_open(group: Group, i: int, st: State, open: bool) -> void:
-	var l := _linear(st, group.part, false, false)
+func _set_open(group: Group, i: int, key: Variant, open: bool) -> void:
+	var nat := _ensure_native()
+	var part := group.part
+	var l: Array = nat.anim_get_linear(key, group.state_key, _time, part.rate, part.phase, false, false)
 	if bool(l[2]) == open:
 		return
-	_linear(st, group.part, true, open)
-	_write(group, i, world.working if world != null else {})
+	nat.anim_get_linear(key, group.state_key, _time, part.rate, part.phase, true, open)
+	_write_indices_native(group, PackedInt32Array([i]), world.working if world != null else {})
 
 
 ## Whether a near-checked group looks this frame: every TURRET_LOOK or so, each group on its own beat.
@@ -1260,14 +1312,24 @@ static func _looks(group: Group, delta: float) -> bool:
 func _hatch(group: Group, delta: float) -> void:
 	if not _looks(group, delta):
 		return
-	var h: Dictionary = ModelLibrary.HATCHES[group.part.kind]
-	for i in group.keys.size():
+	var n := group.keys.size()
+	var open_flags := PackedByteArray()
+	open_flags.resize(n)
+	for i in n:
 		var base := group.bases[i]
 		var at := Vector2(base.origin.x, base.origin.z)
-		var near: bool = movers != null and not movers.pick(at, h.get("reach", 2.0), h["types"]).is_empty()
-		if group.part.kind.begins_with("door_silo"):
+		var near: bool = movers != null and not movers.pick(at, group.reach, group.types).is_empty()
+		if group.silo_door:
 			near = _silo_open(int(group.units[i]), at, near)
-		_set_open(group, i, _state(group.keys[i]), near)
+		open_flags[i] = 1 if near else 0
+	var part := group.part
+	var mm_rid: MultiMesh = group.mm
+	var working_dict: Dictionary = world.working if world != null else {}
+	var res: Array = _ensure_native().anim_step_hatches(group.keys, group.units, group.stateful,
+		group.customs, mm_rid, working_dict, group.state_key, part.rate, part.phase, _time, _epoch,
+		open_flags, group.woundable, _wounds)
+	writes += int(res[0])
+	group.customs = res[1]
 
 
 ## A silo's doors go by where its rocket is (`st`, rockets.gd), and stay open for a launch still in
@@ -1295,6 +1357,9 @@ static func _draw_at(group: Group, i: int, xf: Transform3D) -> void:
 func _turrets(group: Group, delta: float) -> void:
 	if turrets == null:
 		return
+	if turrets.has_method(&"step_group"):
+		turrets.step_group(group, delta)
+		return
 	var part := group.part
 	for i in group.keys.size():
 		var base := group.bases[i]
@@ -1305,6 +1370,9 @@ func _turrets(group: Group, delta: float) -> void:
 ## An asteroid collector's arm: its head, fingers and links where collectors.gd has them.
 func _collector(group: Group, delta: float) -> void:
 	if collectors == null:
+		return
+	if collectors.has_method(&"step_group"):
+		collectors.step_group(group, delta)
 		return
 	var part := group.part
 	for i in group.keys.size():
@@ -1319,14 +1387,23 @@ func _collector(group: Group, delta: float) -> void:
 func _roboport(group: Group, delta: float) -> void:
 	if not _looks(group, delta):
 		return
-	var reach := HATCH_NEAR if group.part.kind.begins_with("hatch_") else ROBOT_NEAR
 	var asks := movers != null and movers.has_method("robot_near")
-	for i in group.keys.size():
-		var st := _state(group.keys[i])
-		if _time - st.looked >= TURRET_LOOK * 0.7:
-			st.looked = _time
-			st.target = asks and movers.robot_near(group.bases[i].origin, reach)
-		_set_open(group, i, st, st.target == true)
+	var n := group.keys.size()
+	var near_flags := PackedByteArray()
+	near_flags.resize(n)
+	var looked_now := PackedByteArray()
+	looked_now.resize(n)
+	for i in n:
+		looked_now[i] = 1
+		near_flags[i] = 1 if (asks and movers.robot_near(group.bases[i].origin, group.reach)) else 0
+	var part := group.part
+	var mm_rid: MultiMesh = group.mm
+	var working_dict: Dictionary = world.working if world != null else {}
+	var res: Array = _ensure_native().anim_step_roboports(group.keys, group.units, group.stateful,
+		group.customs, mm_rid, working_dict, group.state_key, part.rate, part.phase, _time, _epoch,
+		TURRET_LOOK * 0.7, near_flags, looked_now, group.woundable, _wounds)
+	writes += int(res[0])
+	group.customs = res[1]
 
 
 ## Gate doors: with a real state from the bridge (world.working, GATE_*), they follow it: open while it opens
@@ -1341,34 +1418,26 @@ func _gates(group: Group, focus: Vector2, delta: float) -> void:
 	var me := focus if gate_old else character_at
 	var real: Dictionary = world.working if world != null and not gate_guess else {}
 	var lead := not gate_guess and not gate_old and movers != null and movers.has_method("friendly_near_moving")
-	for i in group.keys.size():
-		var st := _state(group.keys[i])
-		var unit := int(group.units[i]) if i < group.units.size() else 0
-		if unit > 0 and real.has(unit):
-			_gate_real(group, i, st, int(real[unit]))
-			continue
-		var base := group.bases[i]
-		var at := Vector2(base.origin.x, base.origin.z)
-		if look:
-			var from := Vector3(at.x, 0.0, at.y)
-			if lead:
-				st.target = movers.friendly_near_moving(from, GATE_VEHICLE_REACH, GATE_LEAD, false)
-			else:
-				st.target = movers.friendly_near(from, GATE_VEHICLE_REACH, gate_old)
-		_set_open(group, i, st, at.distance_to(me) <= GATE_REACH or st.target == true)
-
-
-## A gate's doors as the bridge says (GATE_*): opening or opened open them, closing or closed shut them, at the
-## gate's speed; a settled state (opened, closed) the doors aren't moving towards is drawn at once.
-func _gate_real(group: Group, i: int, st: State, state: int) -> void:
-	var open := state == GATE_OPENING or state == GATE_OPENED
-	if state == GATE_OPENED or state == GATE_CLOSED:
-		var l := _linear(st, group.part, false, false)
-		if bool(l[2]) != open:
-			st.lin[group.part.kind] = [_time, group.part.phase if open else 0.0, open]
-			_write(group, i, world.working if world != null else {})
-		return
-	_set_open(group, i, st, open)
+	var n := group.keys.size()
+	var near_flags := PackedByteArray()
+	if look:
+		near_flags.resize(n)
+		for i in n:
+			var unit := int(group.units[i]) if i < group.units.size() else 0
+			if unit > 0 and real.has(unit):
+				continue
+			var base := group.bases[i]
+			var from := Vector3(base.origin.x, 0.0, base.origin.z)
+			var is_near: bool = movers.friendly_near_moving(from, GATE_VEHICLE_REACH, GATE_LEAD, false) if lead \
+				else movers.friendly_near(from, GATE_VEHICLE_REACH, gate_old)
+			near_flags[i] = 1 if is_near else 0
+	var part := group.part
+	var mm_rid: MultiMesh = group.mm
+	var res: Array = _ensure_native().anim_step_gates(group.keys, group.units, group.bases,
+		group.stateful, group.customs, mm_rid, real, group.state_key, part.rate, part.phase,
+		_time, _epoch, me, gate_guess, look, near_flags, group.woundable, _wounds)
+	writes += int(res[0])
+	group.customs = res[1]
 
 
 static func _rig_mode(group: Group) -> int:
@@ -1412,43 +1481,14 @@ func _worms(group: Group, focus: Vector2, delta: float) -> void:
 			break
 	var creatures: Node = movers.get_node_or_null("Creatures") if movers != null else null
 	var reported: bool = creatures != null and creatures.attacks_reported()
-	for i in group.keys.size():
-		var st := _state(group.keys[i])
-		var base := group.bases[i]
-		var at := Vector2(base.origin.x, base.origin.z)
-		var d := at.distance_to(focus)
-		var aim: Variant = null
-		if reported:
-			var t = creatures.attack_target(group.units[i])
+	var targets := {}
+	if reported:
+		for i in group.units.size():
+			var u := int(group.units[i])
+			var t = creatures.attack_target(u)
 			if t != null:
-				aim = Vector2(t.x, t.z)
-				st.idle_timer = WORM_HOLD
-		elif d <= float(ranges[1]):
-			aim = focus
-		st.idle_timer = maxf(st.idle_timer - delta, 0.0)
-		var goal := 0.0
-		if aim != null:
-			goal = 2.0
-		elif d <= float(ranges[2]) or st.idle_timer > 0.0:
-			goal = 1.0
-		if _worm_override >= 0.0:
-			goal = _worm_override
-		if st.activity < 0.0:
-			st.activity = minf(goal, 1.0)
-		var seconds := WORM_RISE
-		if st.activity > 1.0 or goal > 1.0:
-			seconds = WORM_START_ATTACK if goal > st.activity else WORM_END_ATTACK
-		elif goal < st.activity:
-			seconds = WORM_FOLD
-		st.activity = move_toward(st.activity, goal, delta / seconds)
-		if aim != null:
-			var want := atan2(-(aim.x - at.x), -(aim.y - at.y)) - base.basis.get_euler().y
-			st.yaw += clampf(wrapf(want - st.yaw, -PI, PI), -WORM_TURN * delta, WORM_TURN * delta)
-		_draw_at(group, i, base * Transform3D(Basis(Vector3.UP, st.yaw), Vector3.ZERO))
-		var custom := group.customs[i]
-		var wound := float(_wounds.get(int(group.units[i]), 0.0))
-		if custom.a != st.activity or custom.b != wound:
-			custom.a = st.activity
-			custom.b = wound
-			group.customs[i] = custom
-			group.mm.set_instance_custom_data(i, custom)
+				targets[u] = t
+	var mm_rid: MultiMesh = group.mm
+	group.customs = _ensure_native().anim_step_worms(group.keys, group.units, group.bases,
+		group.drawn, group.customs, mm_rid, focus, float(ranges[1]), float(ranges[2]),
+		_worm_override, delta, reported, targets, _wounds)

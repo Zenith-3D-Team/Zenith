@@ -590,9 +590,18 @@ local function tick_shooting(c, s)
   -- shooting_selected fires at the character's `selected` entity, which only a player sets, so
   -- select the enemy under the aim point ourselves (writable on a player-less character, checked
   -- in 2.1.23; in hybrid mode through the player if the character refuses, see /f3d-selftest).
-  -- With nothing there, shoot at the nearest enemies instead.
+  -- With nothing there, shoot at the nearest enemies instead. Stream weapons (flamethrowers) never
+  -- lock onto enemies and always shoot at `{ x = sh.x, y = sh.y }` with `selected` cleared.
+  local _, params = selected_gun_params(c)
   local state = defines.shooting.shooting_enemies
-  if sh.selected then
+  if params and params.type == "stream" and perf.on("stream_no_lock") then
+    pcall(function() c.selected = nil end)
+    local player = puppet.player_of(c)
+    if player then
+      pcall(function() player.selected = nil end)
+    end
+    state = defines.shooting.shooting_selected
+  elseif sh.selected then
     local target = aim_target(c, sh.x, sh.y)
     local player = target and puppet.player_of(c)
     if target and (pcall(function() c.selected = target end) or (player and pcall(function() player.selected = target end))) then

@@ -24,6 +24,14 @@ def verify(cond: bool, what: str) -> None:
 
 
 def main() -> int:
+    # 0. Every Godot test pinned to Geometry detail Full unless its entry sets its own (no PC settings in results).
+    pinned = check.pin_godot_args(["-s", "res://tests/x_test.gd"])
+    verify(pinned[-2:] == ["--", "--geometry-detail=full"], f"a Godot test without user args gets -- --geometry-detail=full ({pinned})")
+    pinned = check.pin_godot_args(["-s", "res://tests/x_test.gd", "--", "--only=a"])
+    verify(pinned == ["-s", "res://tests/x_test.gd", "--", "--only=a", "--geometry-detail=full"], f"after its own user args ({pinned})")
+    pinned = check.pin_godot_args(["-s", "res://tests/x_test.gd", "--", "--geometry-detail=light"])
+    verify(pinned.count("--geometry-detail=light") == 1 and "--geometry-detail=full" not in pinned, f"its own detail kept ({pinned})")
+
     # 1. Registry shape & uniqueness across --all both
     all_both = check.all_checks("both")
     names = [c.name for c in all_both]
@@ -110,8 +118,8 @@ def main() -> int:
 
     # 3. Repaired tests moved out of MANUAL into --all godot, and AREAS plan() mappings.
     verify(
-        manual_keys == {"udp_burst_test.gd", "inserter_events_test.gd", "tools/test_profile.py"},
-        f"MANUAL holds only udp_burst_test.gd, inserter_events_test.gd and the helper tools/test_profile.py (got {sorted(manual_keys)})",
+        manual_keys == {"udp_burst_test.gd", "inserter_events_test.gd", "tools/test_profile.py", "tools/test_telemetry.py"},
+        f"MANUAL holds only udp_burst_test.gd, inserter_events_test.gd and helpers tools/test_profile.py, tools/test_telemetry.py (got {sorted(manual_keys)})",
     )
     verify(
         {"char_lod_zoom_test", "cliff_fit_test", "profiler_overlay_test"} <= godot_targets,
@@ -153,6 +161,67 @@ def main() -> int:
                 continue
             for sec in only.split(","):
                 verify(sec in valid_sections, f"AREAS {label!r} section {sec!r} in ui_test.gd SECTION_ORDER")
+
+    # 4. SYSTEM_AREAS coverage, serial/slow classification, downstream expansion, --fast, --area, --name, --bridge-only
+    valid_areas = set(check.SYSTEM_AREAS)
+    verify(len(valid_areas) == 16, f"SYSTEM_AREAS defines 16 areas (got {len(valid_areas)})")
+    untagged = [e.name for e in check.TESTS if not e.areas]
+    verify(not untagged, f"every TestEntry has >= 1 area tag (missing: {untagged})")
+    bad_areas = [(e.name, [a for a in e.areas if a not in valid_areas]) for e in check.TESTS if any(a not in valid_areas for a in e.areas)]
+    verify(not bad_areas, f"all TestEntry area tags exist in SYSTEM_AREAS (bad: {bad_areas})")
+    empty_areas = [a for a in sorted(valid_areas) if not any(a in e.areas for e in check.TESTS)]
+    verify(not empty_areas, f"every SYSTEM_AREA has >= 1 test (empty: {empty_areas})")
+
+    # All wall-clock / flaky / non-isolated checks must stay serial=True so -j never corrupts timing or user://.
+    by_name = {e.name: e for e in check.TESTS}
+    must_be_serial = [
+        "alt_perf_test", "anim_sweep_perf_test", "bridge_coalesce_scan_test", "bridge_fuzz_test",
+        "chunk_build_native_test", "hover_first_build_test", "inserter_ingest_native_test",
+        "item_scene_reads_test", "job_pool_test", "lod_cache_invalidate_test", "lod_mesher_test",
+        "model_load_test", "model_make_steps_test", "mover_burst_perf_test", "rail_avoid_test",
+        "slots_lag_test", "sound_decode_test", "stutter_probe_reads_test",
+        "mover_skip_still_test", "megabase_prio_test", "fluids_burner_scan_test", "dh_sections_test",
+        "ui_test", "factorio_keys_test", "switches_test", "robot_items_test",
+    ]
+    non_serial = [n for n in must_be_serial if not by_name[n].serial]
+    verify(not non_serial, f"timing/flaky/non-isolated checks are marked serial=True (missing: {non_serial})")
+
+    proto_checks, _ = check.select_by_area("protocol")
+    verify({"test_protocol_sync", "bridge_fuzz_test", "wire_decode_native_test"} <= {c.name for c in proto_checks},
+           "select_by_area('protocol') includes protocol sync, fuzz, and wire decode")
+    belt_fast, belt_notes = check.select_by_area("belts", fast=True)
+    verify("belt_sim_native_test" not in {c.name for c in belt_fast} and any("deferred" in n for n in belt_notes),
+           "select_by_area('belts', fast=True) defers slow belt_sim_native_test")
+    glob_checks, _ = check.select_by_name("test_check,test_protocol_sync")
+    verify({c.name for c in glob_checks} == {"test_check", "test_protocol_sync"},
+           "select_by_name('test_check,test_protocol_sync') matches exact subset")
+
+    world_down, world_notes = check.plan(["client/scripts/world/world.gd"], None, False, downstream=True)
+    world_down_names = {c.name for c in world_down}
+    verify({"chunk_build_native_test", "zoom_lod_test", "inserter_rest_index_test"} <= world_down_names
+           and any("downstream" in n for n in world_notes),
+           f"plan(world.gd, downstream=True) expands downstream consumers: {sorted(world_down_names)}")
+
+    bridge_checks, bridge_notes = check.plan(
+        ["mod/factorio-3d-bridge/scripts/session.lua"], None, False,
+        downstream=True, fast=True, bridge_only="22_eprops_parts",
+    )
+    tb = next((c for c in bridge_checks if c.name == "test_bridge"), None)
+    verify(tb is not None and tb.command[-2:] == ["--only", "22_eprops_parts"] and not tb.slow,
+           f"--bridge-only injects --only and marks test_bridge fast: {tb}")
+    verify("bridge_fuzz_test" in {c.name for c in bridge_checks},
+           "session.lua + --downstream expands to bridge_fuzz_test")
+
+    # 5. Modular test_bridge.py slice resolution
+    sys.path.insert(0, str(ROOT / "tools" / "mod_tests"))
+    import test_bridge  # noqa: E402
+    all_slices = sorted((ROOT / "tools" / "mod_tests" / "bridge_world").glob("[0-9][0-9]_*.py"))
+    s_only, s_sel, s_pre = test_bridge.resolve_slices(all_slices, ["22_eprops_parts"], None)
+    verify([p.stem for p in s_only] == ["22_eprops_parts"] and s_pre == [],
+           f"test_bridge 22_eprops_parts is standalone: {[p.stem for p in s_only]}")
+    s_sched, _, s_sched_pre = test_bridge.resolve_slices(all_slices, ["39_belt_sched_noread"], None)
+    verify([p.stem for p in s_sched] == ["34_belt_sched", "39_belt_sched_noread"] and s_sched_pre == ["34_belt_sched"],
+           f"test_bridge 39_belt_sched_noread pulls helper prereq 34_belt_sched: {[p.stem for p in s_sched]}")
 
     if failures:
         print(f"{len(failures)} check registry test(s) failed")

@@ -203,9 +203,12 @@ func _run() -> void:
 	var tight := ViewPriority.tight_cull
 	ViewPriority.tight_cull = true
 	var times := []
-	for with_events in [true, false]:
-		for tpf in [1, 2, 6]:
-			times.append([with_events, tpf, 300, _scenario(with_events, tpf, 300, 2000 + tpf * 7 + (0 if with_events else 50), true)])
+	for lean in [true, false]:  # (--inserter-loop-lean on and off: the same frames either way)
+		Arms.loop_lean = lean
+		for with_events in [true, false]:
+			for tpf in [1, 2, 6]:
+				times.append([with_events, tpf, 300, _scenario(with_events, tpf, 300, 2000 + tpf * 7 + (0 if with_events else 50), true)])
+	Arms.loop_lean = true
 	if "--big" in OS.get_cmdline_user_args():  # (the timing at 1,500 arms, not compared: a bench, off by default)
 		times.append([true, 6, 1500, _scenario(true, 6, 1500, 4242, false)])
 	ViewPriority.tight_cull = tight
@@ -213,8 +216,58 @@ func _run() -> void:
 		var r: Dictionary = t[3]
 		print("%s, %d tick(s) a frame, %d arms: _process %.3f ms a frame with the GDScript loop, %.3f ms native (%d live on average); %d arm-frames compared" % [
 			"events (hand-off)" if t[0] else "samples only", t[1], t[2], r["old_ms"], r["new_ms"], r["arms"], r["compared"]])
+	_test_pack_held_cases()
 	print("inserter_loop_native_test: %s (%d passed, %d failed)" % ["PASS" if fails == 0 else "FAIL", passes, fails])
 	quit(1 if fails > 0 else 0)
+
+
+func _test_pack_held_cases() -> void:
+	const ItemCards := preload("res://scripts/world/item_cards.gd")
+	var pn: RefCounted = ClassDB.instantiate("InserterPoseNative")
+	var s0: int = pn.add_arm()
+	var s1: int = pn.add_arm()
+	pn.set_draw(s0, 42, Vector2i.ZERO, true, 1, 0, PackedFloat32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]), Color.WHITE, 0.0)
+	pn.set_draw(s1, 99, Vector2i.ZERO, true, 2, 0, PackedFloat32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]), Color.WHITE, 0.0)
+	var hold := PackedFloat64Array([
+		s0, 0.75, 10.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, 3.0,
+		s1, -0.5, 20.0, 1.0, 7.0, 8.0, 9.0, 0.0, 0.0, 0.0, 0.0, 2.0,
+	])
+	var held := {}
+	var held_yaws := {}
+	var misses: Array = pn.pack_held(hold, true, 4, 0.15, 0.3, 0.25, held, held_yaws)
+	var miss_items: PackedInt32Array = misses[0]
+	check(miss_items.size() == 2 and miss_items[0] == 10 and miss_items[1] == 20, "pack_held reports missing item_ids")
+	pn.set_held_variant(10, 3)
+	pn.set_held_variant(20, 1)
+	misses = pn.pack_held(hold, true, 4, 0.15, 0.3, 0.25, held, held_yaws)
+	var miss_keys: PackedInt32Array = misses[1]
+	var want_key0 := 10 + ModelLibrary.ModelPacks.variant_pick(3, hash([42, 2])) * ItemCards.VARIANT_STEP
+	check(miss_keys.size() == 2 and miss_keys.has(want_key0) and miss_keys.has(20), "pack_held computes multi-variant key and reports missing key metadata")
+	pn.set_held_key(want_key0, 0.25, true)
+	pn.set_held_key(20, 0.04, false)
+	misses = pn.pack_held(hold, true, 4, 0.15, 0.3, 0.25, held, held_yaws)
+	check((misses[0] as PackedInt32Array).is_empty() and (misses[1] as PackedInt32Array).is_empty(), "pack_held clears misses once registered")
+	check(held.has(want_key0) and (held[want_key0] as Array).size() == 3, "pack_held packs 3 stacked copies for s0")
+	var p0: Array = held[want_key0]
+	var y0: Array = held_yaws[want_key0]
+	check(Vector3(4.0, 5.0 - 0.125, 6.0).is_equal_approx(p0[0]) and Vector3(4.0, 5.0 - 0.125 + 0.5, 6.0).is_equal_approx(p0[2]),
+		"pack_held gripped stack offsets by pile_step")
+	check(absf(float(y0[0]) + 0.75) < 1e-6 and absf(float(y0[2]) - (-0.75 + 0.6)) < 1e-6, "pack_held gripped turning yaws")
+	check(held.has(20) and (held[20] as Array).size() == 2, "pack_held packs 2 stacked copies for ungripped s1")
+	var p1: Array = held[20]
+	var y1: Array = held_yaws[20]
+	var saved_yaw := ItemCards.max_yaw
+	ItemCards.max_yaw = 0.25
+	var want_yaw1 := ItemCards.turn_for(99)
+	ItemCards.max_yaw = saved_yaw
+	check(Vector3(7.0, 8.0 - 0.15, 9.0).is_equal_approx(p1[0]) and absf(float(y1[0]) - want_yaw1) < 1e-6,
+		"pack_held ungripped base_pos & turn_for yaw match ItemCards")
+	pn.clear_held_variants()
+	pn.clear_held_keys()
+	held.clear()
+	held_yaws.clear()
+	misses = pn.pack_held(hold, false, 4, 0.15, 0.3, 0.25, held, held_yaws)
+	check((misses[0] as PackedInt32Array).size() == 2, "clear_held_variants invalidates slot variant cache")
 
 
 func _scenario(with_events: bool, tpf: int, count: int, seed_v: int, compare: bool) -> Dictionary:

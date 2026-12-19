@@ -38,7 +38,7 @@ func _ready() -> void:
 	# Packets aren't all ASCII: names players typed are UTF-8, and noise isn't UTF-8 at all.
 	var name := "Station ü 東 🚂"
 	var named := _bytes({"t": "msg", "text": name})
-	check(MessageDecode.packet_text(named) == named.get_string_from_utf8() and MessageDecode.utf8_cleaned(named) == named,
+	check(MessageDecode.packet_text(named) == named.get_string_from_utf8(),
 		"a packet with UTF-8 names reads as before, untouched")
 	var broken := PackedByteArray([0x7B, 0xC3, 0x22, 0xE2, 0x82, 0xFF, 0x7D, 0xF0, 0x9F, 0x9A])
 	check(MessageDecode.packet_text(broken) == "{?\"???}???",

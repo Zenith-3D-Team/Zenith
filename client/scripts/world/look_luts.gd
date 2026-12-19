@@ -9,6 +9,7 @@ extends RefCounted
 ## colour, and eased out as the night comes (weight 1 - night). Nauvis by day is Factorio's identity.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 
 ## [daytime, file under the data folder, "" for identity]; a planet not listed uses Nauvis'.
@@ -46,6 +47,13 @@ var _on := false
 
 ## Takes the colour lookup off the environment.
 func clear(env: Environment) -> void:
+	if _task != -1:
+		JobPool.task_finish(_task, "io")
+		_task = -1
+	_lock.lock()
+	_result = []
+	_result_key = ""
+	_lock.unlock()
 	_on = false
 	_key = ""
 	if env != null:
@@ -74,7 +82,7 @@ func update(env: Environment, planet: String, daytime: float, night: float) -> v
 	_result = []
 	_lock.unlock()
 	if not done.is_empty():
-		WorkerThreadPool.wait_for_task_completion(_task)
+		JobPool.task_finish(_task, "io")
 		_task = -1
 		var slices: Array[Image] = []
 		slices.assign(done)
@@ -112,7 +120,7 @@ func update(env: Environment, planet: String, daytime: float, night: float) -> v
 		_result = imgs
 		_result_key = want
 		_lock.unlock()
-	_task = RtMarks.add_task(job, false, "Factorio colour lookup")
+	_task = JobPool.task(job, JobPool.FAR, "Factorio colour lookup", null, "io")
 
 
 ## [file a, file b, how far from a to b] for a daytime between a planet's keys (they wrap round).

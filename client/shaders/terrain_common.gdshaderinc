@@ -77,6 +77,10 @@ uniform float raggedness = 1.0;
 // wet rim between the ground and the water.
 uniform float coast_wander = 0.55;
 uniform float rim = 0.14;
+// --shore-bank=old: old flat shelf with full ground_lift and unclamped top land cut (Q4).
+uniform bool shore_bank_old = false;
+// --shore-corners=old: the shelf over the water cut by the rounded distance, as before (Q4).
+uniform bool shore_corners_old = false;
 
 // How rough the ground is: natural ground fully matte, so the sky and a low sun don't glaze it
 // (owner's I8), a player's floor (concrete, paths) a little smoother, with some sheen.
@@ -109,6 +113,9 @@ uniform bool brick_depth = true;
 // brightness / neighbourhood at or under which it is lowest, z at or over which highest, w the material block's
 // size in tiles (concrete's) or 0 for the variant rows' 4 / 2 / 1.
 uniform vec4 tile_depth[96];
+// Per layer: x encoded height source layer (0: own layer, >0: layer index + 1, <0: skip POM),
+// y crisp seam flag (>0.5: sharp concrete joint sampling without lod+0.6 blur and tighter normal step), z/w unused.
+uniform vec4 tile_depth_src[96];
 uniform float depth_scale = 1.0;
 uniform float brick_normal = 1.0;
 uniform float brick_shadow = 0.6;
@@ -132,8 +139,8 @@ float luma(vec3 c) {
 	return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-float brick_height(int layer, vec2 uvq, float lod, float lo, float hi) {
-	float l = luma(textureLod(tiles, vec3(uvq, float(layer)), lod + 0.6).rgb);
+float brick_height(int layer, vec2 uvq, float lod, float lo, float hi, float lod_bias) {
+	float l = luma(textureLod(tiles, vec3(uvq, float(layer)), max(lod + lod_bias, 0.0)).rgb);
 	float a = luma(textureLod(tiles, vec3(uvq, float(layer)), max(lod + 2.5, 3.2)).rgb);
 	return smoothstep(lo, hi, l / max(a, 0.002));
 }
@@ -153,6 +160,99 @@ global uniform float f3d_cliff_tint;
 // Factorio's cliffs' lower layer (the scree at their foot): its mean colour #61492f, linear.
 const vec3 CLIFF_SCREE = vec3(0.120, 0.0666, 0.0284);
 
+#ifdef TERRAIN_SHORE
+// Where the coast runs, as an offset from the tiles' land/water edge (see the fragment).
+float coast(vec2 w) {
+	return coast_wander * (2.0 * fbm3(w * 0.45 + 11.3) - 1.0) + 0.1 * (vnoise(w * 3.1 + 2.9) - 0.5);
+}
+
+// Polynomial smooth minimum: rounds the corners where two edges' distances meet.
+float smin(float a, float b, float k) {
+	float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+	return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// Like mask_distance, but with rounded corners: for the outline of a shore.
+float smooth_distance(int mask, vec2 f) {
+	float d = 9.0;
+	float k = 0.45;
+	if ((mask & 1) != 0) d = smin(d, 1.0 - f.x, k);
+	if ((mask & 2) != 0) d = smin(d, f.x, k);
+	if ((mask & 4) != 0) d = smin(d, 1.0 - f.y, k);
+	if ((mask & 8) != 0) d = smin(d, f.y, k);
+	// A corner next to a side that is already in counts for nothing more, and would only dent the
+	// outline at every tile corner through smin.
+	if ((mask & 16) != 0 && (mask & 5) == 0) d = smin(d, length(1.0 - f), k);
+	if ((mask & 32) != 0 && (mask & 6) == 0) d = smin(d, length(vec2(f.x, 1.0 - f.y)), k);
+	if ((mask & 64) != 0 && (mask & 9) == 0) d = smin(d, length(vec2(1.0 - f.x, f.y)), k);
+	if ((mask & 128) != 0 && (mask & 10) == 0) d = smin(d, length(f), k);
+	return d;
+}
+
+// Edge-consistent smooth_distance for shore bank vertex displacement: fades smin out near d = 1.0
+// so far-side tile edges never pull shared seams apart.
+float smin_bank(float a, float b, float k) {
+	float ke = k * clamp((0.98 - max(a, b)) / 0.2, 0.0, 1.0);
+	if (ke <= 0.0001) {
+		return min(a, b);
+	}
+	return smin(a, b, ke);
+}
+
+float smooth_distance_bank(int mask, vec2 f) {
+	float d = 9.0;
+	float k = 0.45;
+	if ((mask & 1) != 0) d = smin_bank(d, 1.0 - f.x, k);
+	if ((mask & 2) != 0) d = smin_bank(d, f.x, k);
+	if ((mask & 4) != 0) d = smin_bank(d, 1.0 - f.y, k);
+	if ((mask & 8) != 0) d = smin_bank(d, f.y, k);
+	if ((mask & 16) != 0 && (mask & 5) == 0) d = smin_bank(d, length(1.0 - f), k);
+	if ((mask & 32) != 0 && (mask & 6) == 0) d = smin_bank(d, length(vec2(f.x, 1.0 - f.y)), k);
+	if ((mask & 64) != 0 && (mask & 9) == 0) d = smin_bank(d, length(vec2(1.0 - f.x, f.y)), k);
+	if ((mask & 128) != 0 && (mask & 10) == 0) d = smin_bank(d, length(f), k);
+	return d;
+}
+
+// One land tile's smooth_distance (above) at `g`, a point in that tile's own frame (0-1 inside it, past
+// 0 or 1 outside), with water on the sides named; negative outside the tile on a side with water.
+float shore_land_distance(vec2 g, bool n, bool s, bool w, bool e) {
+	float d = 9.0;
+	float k = 0.45;
+	if (e) d = smin(d, 1.0 - g.x, k);
+	if (w) d = smin(d, g.x, k);
+	if (s) d = smin(d, 1.0 - g.y, k);
+	if (n) d = smin(d, g.y, k);
+	return d;
+}
+
+// How far a point of a water tile is from the land, as the land tiles round it measure it (their
+// smooth_distance carried over their edge, the nearest of them), so the shelf over the water and the
+// land's own cut meet in one line on every edge and rounded corner (Q4). `land`: the water tile's land
+// neighbours (E W S N SE SW NE NW); a land neighbour's water sides are the ones this tile sees.
+float shore_water_distance(int land, vec2 f) {
+	bool le = (land & 1) != 0;
+	bool lw = (land & 2) != 0;
+	bool ls = (land & 4) != 0;
+	bool ln = (land & 8) != 0;
+	bool lse = (land & 16) != 0;
+	bool lsw = (land & 32) != 0;
+	bool lne = (land & 64) != 0;
+	bool lnw = (land & 128) != 0;
+	float t = 9.0;
+	if (ls) t = min(t, -shore_land_distance(f - vec2(0.0, 1.0), true, false, !lsw, !lse));
+	if (ln) t = min(t, -shore_land_distance(f - vec2(0.0, -1.0), false, true, !lnw, !lne));
+	if (le) t = min(t, -shore_land_distance(f - vec2(1.0, 0.0), !lne, !lse, true, false));
+	if (lw) t = min(t, -shore_land_distance(f - vec2(-1.0, 0.0), !lnw, !lsw, false, true));
+	// A diagonal neighbour only by its corner, where both its sides towards this tile are water (a land side
+	// neighbour carries the line of a side they share).
+	if (lse && !le && !ls) t = min(t, -shore_land_distance(f - vec2(1.0, 1.0), !le, false, !ls, false));
+	if (lsw && !lw && !ls) t = min(t, -shore_land_distance(f - vec2(-1.0, 1.0), !lw, false, false, !ls));
+	if (lne && !le && !ln) t = min(t, -shore_land_distance(f - vec2(1.0, -1.0), false, !le, !ln, false));
+	if (lnw && !lw && !ln) t = min(t, -shore_land_distance(f - vec2(-1.0, -1.0), false, !lw, false, !ln));
+	return t;
+}
+#endif
+
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
@@ -162,7 +262,31 @@ void vertex() {
 	// Hills: the vertex lifted by the ground under it. world_pos stays flat, so the tile pictures,
 	// noise and banks are worked out as before.
 	hill_normal = ground_n(world_pos.xz);
+#ifdef TERRAIN_SHORE
+	int vkind = int(round(CUSTOM1.y));
+	int wet_mask = int(round(CUSTOM1.x));
+	if (!shore_bank_old && vkind == 2) {
+		// SHELF_OVER_WATER stays flush at SHELF_Y above flat water.
+	} else if (!shore_bank_old && wet_mask != 0 && (vkind == 0 || vkind == 1)) {
+		// Keep shore land (vkind 0) and wet shelf (vkind 1) geometrically continuous down to
+		// SHELF_Y (-0.19) and mask ground_lift equally on water-touching corners (Q4).
+		vec2 f_v = clamp(world_pos.xz - tile_origin, 0.0, 1.0);
+		float c_v = coast(world_pos.xz);
+		float t_v = -smooth_distance_bank(wet_mask, f_v);
+		float bank_margin = 0.255 + 0.145 * clamp(-c_v / 0.15, 0.0, 1.0);
+		float bank_end = max(min(c_v, 0.0) - bank_margin, -0.94);
+		float bank_start = max(bank_end - 0.125, -0.99);
+		float bank_s = smoothstep(bank_start, bank_end, t_v);
+		float y_shore = mix(0.0, -0.19, bank_s);
+		VERTEX.y = (vkind == 1) ? (y_shore - 0.002 * (1.0 - smoothstep(-0.01, 0.0, t_v))) : y_shore;
+		float lift_w = 1.0 - bank_s;
+		VERTEX = mix(VERTEX, ground_lift(VERTEX, MODEL_MATRIX), lift_w);
+	} else {
+		VERTEX = ground_lift(VERTEX, MODEL_MATRIX);
+	}
+#else
 	VERTEX = ground_lift(VERTEX, MODEL_MATRIX);
+#endif
 	cliff_near = f3d_cliff_tint != 0.0 && f3d_ground_on > 0.5 ? ground_cliff_near(world_pos.xz) * abs(f3d_cliff_tint) : 0.0;
 }
 
@@ -212,36 +336,6 @@ vec4 layer_pbr(int layer, int pbr_idx, vec2 w, vec2 dx, vec2 dy) {
 	vec2 uv = (slot + (w - block * size)) * SLOT;
 	return textureGrad(tiles_pbr, vec3(uv, float(pbr_idx)), dx * SLOT, dy * SLOT);
 }
-
-#ifdef TERRAIN_SHORE
-// Where the coast runs, as an offset from the tiles' land/water edge (see the fragment).
-float coast(vec2 w) {
-	return coast_wander * (2.0 * fbm3(w * 0.45 + 11.3) - 1.0) + 0.1 * (vnoise(w * 3.1 + 2.9) - 0.5);
-}
-
-// Polynomial smooth minimum: rounds the corners where two edges' distances meet.
-float smin(float a, float b, float k) {
-	float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-	return mix(b, a, h) - k * h * (1.0 - h);
-}
-
-// Like mask_distance, but with rounded corners: for the outline of a shore.
-float smooth_distance(int mask, vec2 f) {
-	float d = 9.0;
-	float k = 0.45;
-	if ((mask & 1) != 0) d = smin(d, 1.0 - f.x, k);
-	if ((mask & 2) != 0) d = smin(d, f.x, k);
-	if ((mask & 4) != 0) d = smin(d, 1.0 - f.y, k);
-	if ((mask & 8) != 0) d = smin(d, f.y, k);
-	// A corner next to a side that is already in counts for nothing more, and would only dent the
-	// outline at every tile corner through smin.
-	if ((mask & 16) != 0 && (mask & 5) == 0) d = smin(d, length(1.0 - f), k);
-	if ((mask & 32) != 0 && (mask & 6) == 0) d = smin(d, length(vec2(f.x, 1.0 - f.y)), k);
-	if ((mask & 64) != 0 && (mask & 9) == 0) d = smin(d, length(vec2(1.0 - f.x, f.y)), k);
-	if ((mask & 128) != 0 && (mask & 10) == 0) d = smin(d, length(f), k);
-	return d;
-}
-#endif
 
 void fragment() {
 	// Banks are vertical, so height goes into the noise coordinates or the noise would streak.
@@ -308,9 +402,13 @@ void fragment() {
 				uv = UV + (f_pom - f) * SLOT;
 			}
 			vec4 td = tile_depth[own];
+			vec4 tds = tile_depth_src[own];
+			int hlayer = tds.x < -0.5 ? -1 : (tds.x > 0.5 ? int(round(tds.x - 1.0)) : own);
 			float deep = td.x * depth_scale;
-			bool brick = brick_depth && ground_relief && top > 0.5 && deep > 0.0 && sharp > 0.0;
+			bool brick = brick_depth && ground_relief && top > 0.5 && deep > 0.0 && sharp > 0.0 && hlayer >= 0;
 			if (brick) {
+				bool crisp = tds.y > 0.5;
+				float lod_bias = crisp ? -0.35 : 0.6;
 				vec2 tex_sz = vec2(textureSize(tiles, 0).xy);
 				float lod = max(0.0, log2(max(length(duv_x * tex_sz), length(duv_y * tex_sz))));
 				vec3 vdir = normalize(INV_VIEW_MATRIX[3].xyz - world_pos);
@@ -328,14 +426,14 @@ void fragment() {
 				float dstep = 1.0 / steps;
 				vec2 pb = fb;
 				float depth = 0.0;
-				float surf = 1.0 - brick_height(own, (bo + pb) * SLOT, lod, td.y, td.z);
+				float surf = 1.0 - brick_height(hlayer, (bo + pb) * SLOT, lod, td.y, td.z, lod_bias);
 				float prev_depth = 0.0, prev_surf = surf;
 				for (int i = 0; i < 32; i++) {
 					if (depth >= surf || float(i) >= steps) break;
 					prev_depth = depth; prev_surf = surf;
 					depth += dstep;
 					pb = clamp(fb + per * depth, lo_b, hi_b);
-					surf = 1.0 - brick_height(own, (bo + pb) * SLOT, lod, td.y, td.z);
+					surf = 1.0 - brick_height(hlayer, (bo + pb) * SLOT, lod, td.y, td.z, lod_bias);
 				}
 				// Refine between the last two steps where the ray crossed the surface.
 				float a0 = prev_surf - prev_depth, a1 = surf - depth;
@@ -344,12 +442,12 @@ void fragment() {
 				pb = clamp(fb + per * hit, lo_b, hi_b);
 				uv = (bo + pb) * SLOT;
 				float h = 1.0 - hit;
-				// Normal from the height around the hit (one texel-ish, wider when zoomed out).
-				float e = exp2(lod) / 64.0 * 1.5 + 1.0 / 64.0;
-				float hx = brick_height(own, (bo + clamp(pb + vec2(e, 0.0), lo_b, hi_b)) * SLOT, lod, td.y, td.z);
-				float hx2 = brick_height(own, (bo + clamp(pb - vec2(e, 0.0), lo_b, hi_b)) * SLOT, lod, td.y, td.z);
-				float hy = brick_height(own, (bo + clamp(pb + vec2(0.0, e), lo_b, hi_b)) * SLOT, lod, td.y, td.z);
-				float hy2 = brick_height(own, (bo + clamp(pb - vec2(0.0, e), lo_b, hi_b)) * SLOT, lod, td.y, td.z);
+				// Normal from the height around the hit (one texel-ish, wider when zoomed out; tighter on 1-2px concrete seams).
+				float e = crisp ? (exp2(max(lod - 0.35, 0.0)) / 64.0 * 0.5 + 0.5 / 64.0) : (exp2(lod) / 64.0 * 1.5 + 1.0 / 64.0);
+				float hx = brick_height(hlayer, (bo + clamp(pb + vec2(e, 0.0), lo_b, hi_b)) * SLOT, lod, td.y, td.z, lod_bias);
+				float hx2 = brick_height(hlayer, (bo + clamp(pb - vec2(e, 0.0), lo_b, hi_b)) * SLOT, lod, td.y, td.z, lod_bias);
+				float hy = brick_height(hlayer, (bo + clamp(pb + vec2(0.0, e), lo_b, hi_b)) * SLOT, lod, td.y, td.z, lod_bias);
+				float hy2 = brick_height(hlayer, (bo + clamp(pb - vec2(0.0, e), lo_b, hi_b)) * SLOT, lod, td.y, td.z, lod_bias);
 				brick_grad = vec2(hx - hx2, hy - hy2) / (2.0 * e) * deep * brick_normal * sharp;
 				// The sun's shadow: walk from the hit towards the sun; a stone above the ray shades it.
 				vec3 sd = normalize(f3d_exp_sun_dir);
@@ -360,7 +458,7 @@ void fragment() {
 						float up = hit * float(k) / 8.0;
 						float dd = hit - up;  // the ray's depth there
 						vec2 ps = clamp(pb + sper * up, lo_b, hi_b);
-						float ss = 1.0 - brick_height(own, (bo + ps) * SLOT, lod, td.y, td.z);
+						float ss = 1.0 - brick_height(hlayer, (bo + ps) * SLOT, lod, td.y, td.z, lod_bias);
 						occl = max(occl, smoothstep(0.0, 0.08, dd - ss));
 					}
 					brick_lit = 1.0 - brick_shadow * dk * occl * sharp;
@@ -450,9 +548,17 @@ void fragment() {
 	// the land tiles along the shore) the rest.
 	if (shore) {
 		float c = coast(w);
-		float d = smooth_distance(int(round(masks.x)), f);
+		// The shelf over the water by the land tiles' own rounded distance carried across the edge (Q4,
+		// shore_water_distance), so the coast is one line over the tiles; smooth_distance of the water tile's
+		// own mask left dark wet wedges by every step of a diagonal shore (--shore-corners=old).
+		int smask = int(round(masks.x));
+		float d = kind == 2 && !shore_corners_old ? shore_water_distance(smask, f) : smooth_distance(smask, f);
 		float t = kind == 2 ? d : -d;
 		if (t > c) discard;
+		if (!shore_bank_old && kind == 1) {
+			float top_c = min(c - rim, -0.02);
+			if (t < top_c - 0.01) discard;
+		}
 		float wet = smoothstep(c - rim, c, t);
 		albedo *= mix(vec3(0.68, 0.66, 0.62), vec3(0.45, 0.47, 0.47), wet);
 		roughness = mix(0.75, 0.4, wet);
@@ -467,9 +573,11 @@ void fragment() {
 		if (wet_mask != 0) {
 			float c = coast(w);
 			float t = -smooth_distance(wet_mask, f);
-			if (t > c - rim) discard;
+			// Clamp inland so y = 0 land always finishes over the sloped SHELF_UNDER_LAND (Q4).
+			float top_c = shore_bank_old ? (c - rim) : min(c - rim, -0.02);
+			if (t > top_c) discard;
 			// Damp ground along the edge.
-			albedo *= 1.0 - 0.25 * (1.0 - smoothstep(0.0, 0.3, c - rim - t));
+			albedo *= 1.0 - 0.25 * (1.0 - smoothstep(0.0, 0.3, top_c - t));
 		}
 #endif
 		int packed = int(round(layers.w));

@@ -51,6 +51,11 @@ def join_pos(main_items, N, limit, front, step):
 
 
 SPLIT_IN = 51  # a splitter's input line ends this far into its outputs
+# Which crossings set a side's `last input` while an input priority is set (inprio_measure.py's hypotheses):
+# "always" every crossing; "freeze" none while a priority is set; "normal" none that went in with no room
+# (the priority input's squeeze at the output's back); "prio" a crossing while a priority is set leaves the
+# priority input to go first once the priority is cleared.
+LAST_IN_RULE = ["prio"]  # measured (lt-v2-prio); "always" = before
 
 
 def tail_rem_if_front_waits(s):
@@ -148,12 +153,18 @@ class Splitter:
             at = o.length - SPLIT_IN + new
             if o.items:
                 at = max(at, o.items[-1][0] + GAP)
+            squeezed = False
             if at >= o.length and self.in_prio == half and (not o.items or o.items[-1][0] < o.length - 1):
                 at = o.length - 1  # the priority input's item goes in at the output's very back, however close
+                squeezed = True
             if at < o.length:
                 o.items.append([at, it[1], now, "split"])
                 self.out_turn[side] = 1 - h
-                self.last_in[side] = half
+                rule = LAST_IN_RULE[0]
+                if self.in_prio is None or rule == "always" or (rule == "normal" and not squeezed):
+                    self.last_in[side] = half
+                elif rule == "prio":
+                    self.last_in[side] = 1 - self.in_prio
                 self.log.append((now, side, half, h, it[1]))
                 return True
         return False

@@ -689,6 +689,7 @@ func _test_cache() -> void:
 	# invalidate_region removes file & memory and rejects stale region_rev < new_rev
 	cache.invalidate_region(0, 0, 12)
 	_check(cache.get_chunk(0, 0) == null, "invalidate_region clears memory")
+	cache.wait_write()
 	_check(not FileAccess.file_exists(sdir.path_join("r_0_0.zlod")), "invalidate_region removes stale .zlod")
 	_check(not cache.region_revs().has(Vector2i(0, 0)), "region_revs excludes invalidated region")
 	cache.put_chunk(c0, 11)

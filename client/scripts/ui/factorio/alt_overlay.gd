@@ -99,9 +99,7 @@ static var incremental := Switches.on("--alt-incremental")
 ## Chunks in view built again in one frame stop after this long (at least one); the rest the next frame.
 const ALT_VIEW_BUDGET_USEC := 3000
 ## The card's path sorts, packs and joins the icons' instances in C++ (AltIconsNative,
-## native/belt_sim/src/alt_icons_native.cpp) when the library is there: a turned view sorts every chunk at once
-## with no GDScript per chunk. --alt-native=off: _gpu_fill, _gpu_sort_chunks and _gpu_join in GDScript as before.
-static var native := Switches.on("--alt-native")
+## native/belt_sim/src/alt_icons_native.cpp).
 ## With --alt-incremental: the ground's heights changing (an add-on's hills, each step of a fade) lifts the icons
 ## already worked out onto the new ground (each anchor's flat height plus GroundHeight.at, in C++ with
 ## AltIconsNative.lift when the library has it) where they are looked at, instead of building every chunk's
@@ -174,6 +172,7 @@ class ChunkCache:
 	var ent_cell_start := PackedInt32Array()
 	var ent_cell_count := PackedInt32Array()
 	var ent_hover_rec: Array = []  # WorldMirror.Rec for hover-only types (beacons), else null
+	var ent_skip := PackedByteArray()
 	var cell_offset := PackedVector2Array()
 	var cell_side := PackedFloat32Array()
 	var cell_tex: Array[Texture2D] = []
@@ -201,6 +200,7 @@ class ChunkCache:
 		ent_cell_start.clear()
 		ent_cell_count.clear()
 		ent_hover_rec.clear()
+		ent_skip.clear()
 		cell_offset.clear()
 		cell_side.clear()
 		cell_tex.clear()
@@ -392,6 +392,9 @@ func _exit_tree() -> void:
 	_bridge_connected = false
 	_disconnect_world()
 	_gpu_free()
+	if is_instance_valid(_quad_holder):
+		_quad_holder.queue_free()
+		_quad_holder = null
 
 
 func _connect_bridge() -> void:
@@ -697,13 +700,13 @@ func _process(_delta: float) -> void:
 		_gpu_sync(world, camera, fluids_layer, gh_ver, gfx_gen, icons_ver, eprops_size, [world, _alt_rev, _tex_rev,
 			_gh_key(gh_ver), Bridge.alt_contents, Bridge.loco_fuel_icons, world.chunks.size(), world.entities.size(),
 			world.alt_contents.size(), ac_g, world.alt_machines.size(), am_g, fluids_layer, fl_size, fl_rebuilds,
-			eprops_size, flags])
+			eprops_size, flags], fog_node)
 		Probing.add("alt_sync", t_sync)
 		# The camera into the shader after every script moved it this frame (deferred calls run after
 		# all _process, where the CPU path's _draw ran), on the main thread whatever the thread model.
 		_gpu_pre_draw.call_deferred()
-	# On the card the camera is the shader's: a moved camera redraws only what stays on the CPU.
-	var cpu_moves := (not gpu) or hovered_beacon != null or not _moving_machines.is_empty() or has_rc
+	# On the card the camera is the shader's (movers/robots packed to _gpu_dyn_mm): only hovered_beacon stays on CPU.
+	var cpu_moves := (not gpu) or hovered_beacon != null
 	var dirty := (not _was_on) or (not _idle_valid_world) or switched
 	if not dirty:
 		if fp != _idle_first_person or (cpu_moves and (camera.global_transform != _idle_cam_xform \
@@ -723,7 +726,7 @@ func _process(_delta: float) -> void:
 			dirty = true
 		elif incremental and (_inc_view_left or _inc_has_news(fluids_layer)):
 			dirty = true
-	if not dirty and not _moving_machines.is_empty():
+	if not dirty and not gpu and not _moving_machines.is_empty():
 		var movers = player.get("movers")
 		if movers != null and movers.has_method("proto_id_of"):
 			for ms: MovingSeq in _moving_machines:
@@ -733,7 +736,7 @@ func _process(_delta: float) -> void:
 				if pid != ms.proto_id or pos != ms.last_pos or fogged != ms.last_fogged:
 					dirty = true
 					break
-	if not dirty and has_rc:
+	if not dirty and not gpu and has_rc:
 		var rc_movers = player.get("movers")
 		if rc_movers != null and rc_movers.has_method("position_of"):
 			if rc_dict.size() != _last_robot_pos.size():
@@ -960,7 +963,7 @@ func collect() -> void:
 	_emit_robot_cargo(world, camera, planes, lift, fog_node, cam_pos, cam_right, cam_fwd, min_px, max_px, vp_w, vp_h)
 	if icon_order and not _in_3d:
 		_build_layers(camera)
-	drawn = _e_count + _quads_used - _marks_3d + (gpu_instances if _gpu_live else 0)
+	drawn = _e_count + _quads_used - _marks_3d + (gpu_instances + gpu_dyn_instances if _gpu_live else 0)
 	_hide_quads()
 	# Snapshot idle state after collecting so _process() can skip idle redraws.
 	_was_on = true
@@ -1252,24 +1255,22 @@ func _relift_chunk(c: Vector2i, gh_ver: int) -> bool:
 
 
 ## One cache's anchors set to their flat heights plus the ground under them now: the builders' own sum
-## (flat_y + GroundHeight.at(x, z), flat_y kept in 64 bits), so the anchors equal a build's to the bit. In C++
-## (AltIconsNative.lift) when the library has it. Whether any moved (then the cache is numbered anew).
+## (flat_y + GroundHeight.at(x, z), flat_y kept in 64 bits), so the anchors equal a build's to the bit,
+## via AltIconsNative.lift. Whether any moved (then the cache is numbered anew).
 func _relift_cache(cc: ChunkCache, gh_ver: int) -> bool:
 	cc.gh_ver = gh_ver
 	var n := cc.ent_anchor.size()
-	if n == 0:
+	if n == 0 or cc.ent_flat_d.size() != n:
+		return false
+	var nat := _lift_native()
+	if nat == null:
 		return false
 	relifts += 1
 	Probing.count("alt_relifts")
-	var now: PackedVector3Array
-	var nat := _lift_native()
-	if nat != null and cc.ent_flat_d.size() == n:
-		if _lift_nat_ver != gh_ver:
-			_lift_nat_ver = gh_ver
-			nat.call("set_field", GroundHeight.sample_state())
-		now = nat.call("lift", cc.ent_anchor, cc.ent_flat_d, GroundHeight.mix_now())
-	else:
-		now = relift_anchors(cc.ent_anchor, cc.ent_flat_d)
+	if _lift_nat_ver != gh_ver:
+		_lift_nat_ver = gh_ver
+		nat.call("set_field", GroundHeight.sample_state())
+	var now: PackedVector3Array = nat.call("lift", cc.ent_anchor, cc.ent_flat_d, GroundHeight.mix_now())
 	if now == cc.ent_anchor:
 		return false
 	cc.ent_anchor = now
@@ -1277,20 +1278,8 @@ func _relift_cache(cc: ChunkCache, gh_ver: int) -> bool:
 	return true
 
 
-## The GDScript lift: each anchor's y its flat height plus GroundHeight.at under its x, z (tests compare the C++).
-static func relift_anchors(anchors: PackedVector3Array, flat_d: PackedFloat64Array) -> PackedVector3Array:
-	var now := anchors.duplicate()
-	for i in mini(now.size(), flat_d.size()):
-		var a := now[i]
-		a.y = flat_d[i] + GroundHeight.at(a.x, a.z)
-		now[i] = a
-	return now
-
-
-## The C++ lift (--alt-native and a library with AltIconsNative.lift), or null for the GDScript loop.
+## The C++ lift (AltIconsNative.lift), or null if the library is unavailable.
 func _lift_native() -> Object:
-	if not native:
-		return null
 	if not _lift_nat_tried:
 		_lift_nat_tried = true
 		if NativeLibrary.ensure() and ClassDB.class_exists(&"AltIconsNative") \
@@ -1551,6 +1540,7 @@ func _build_chunk_alt_cache(world, c: Vector2i, cv, gh_ver: int, eprops_size: in
 		cc.ent_cell_start.append(start)
 		cc.ent_cell_count.append(count)
 		cc.ent_hover_rec.append(null)
+		cc.ent_skip.append(0)
 	return cc
 
 
@@ -1641,6 +1631,7 @@ func _contents_entity(world, r: WorldMirror.Rec, items: Array, cc: ChunkCache) -
 		cc.ent_cell_start.append(start)
 		cc.ent_cell_count.append(count)
 		cc.ent_hover_rec.append(null)
+		cc.ent_skip.append(0)
 	return cc
 
 
@@ -1755,6 +1746,7 @@ func _machines_entity(world, r: WorldMirror.Rec, lists: Array, cc: ChunkCache) -
 			cc.ent_cell_start.append(start)
 			cc.ent_cell_count.append(count)
 			cc.ent_hover_rec.append(hover_rec)
+			cc.ent_skip.append(1 if hover_rec != null else 0)
 	return cc
 
 
@@ -1879,6 +1871,7 @@ func _fluids_entity(world, r: WorldMirror.Rec, boxes: Array, cc: ChunkCache) -> 
 	cc.ent_cell_start.append(start)
 	cc.ent_cell_count.append(1)
 	cc.ent_hover_rec.append(null)
+	cc.ent_skip.append(0)
 	return cc
 
 
@@ -1938,6 +1931,8 @@ func _emit_chunk_cache(world, camera: Camera3D, cc: ChunkCache, hovered: Variant
 func _emit_moving_machines(world, camera: Camera3D, planes: Array[Plane], lift: Vector2, fog_node: Node,
 		cam_pos: Vector3, cam_right: Vector3, cam_fwd: Vector3,
 		min_px: float, max_px: float, vp_w: float, vp_h: float, gfx_gen: int, icons_ver: int) -> void:
+	if _gpu_live and not _in_3d:
+		return
 	if _moving_machines.is_empty():
 		return
 	var movers = player.get("movers")
@@ -2005,6 +2000,8 @@ func _robot_cargo_dict() -> Dictionary:
 func _emit_robot_cargo(world, camera: Camera3D, planes: Array[Plane], lift: Vector2, fog_node: Node,
 		cam_pos: Vector3, cam_right: Vector3, cam_fwd: Vector3,
 		min_px: float, max_px: float, vp_w: float, vp_h: float) -> void:
+	if _gpu_live and not _in_3d:
+		return
 	_last_robot_pos.clear()
 	var rc := _robot_cargo_dict()
 	if rc.is_empty() or world == null or world.protos == null:
@@ -2986,12 +2983,13 @@ class GpuChunk:
 	var sig := 0
 	var fwd_rev := -1
 	var src := PackedInt64Array()  # its caches' serials when last sent (--alt-relift)
-	var data := PackedFloat32Array()
 
 
 var _gpu_live := false
 var _gpu_ci := RID()
 var _gpu_mm := RID()
+var _gpu_dyn_ci := RID()
+var _gpu_dyn_mm := RID()
 var _gpu_mesh: ArrayMesh = null
 var _gpu_mat: ShaderMaterial = null
 var _gpu_tex: Texture2DArray = null
@@ -3001,12 +2999,13 @@ var _gpu_images: Array[Image] = []
 var _gpu_tex_from := 0  # the first layer not yet on the card
 var _gpu_blank: Image = null
 var _gpu_chunks := {}  # Vector2i -> GpuChunk
-var _gpu_order: Array[Vector2i] = []
 var _gpu_order_dirty := true
 var _gpu_buffer_dirty := true
 var _gpu_alloc := -1
+var _gpu_dyn_alloc := -1
+var _gpu_dyn_buf := PackedFloat32Array()
+var _gpu_dyn_gh_ver := -1
 var _gpu_fwd := Vector3.ZERO
-var _gpu_fwd_rev := 0
 var _gpu_prev_fwd := Vector3.ZERO
 var _gpu_data_key: Array = []
 var _gpu_global_key: Array = []
@@ -3018,10 +3017,12 @@ var _gpu_uniforms: Array = []
 ## Instances on the card, and how many times the buffer was sent (tests, the debug overlay).
 var gpu_instances := 0
 var gpu_uploads := 0
-## --alt-native: this overlay's AltIconsNative, whether this frame's card path uses it, and the layers' reset
-## count (a chunk's pictures sent again after _gpu_reset_layers).
+var gpu_allocs := 0
+var gpu_dyn_instances := 0
+var gpu_dyn_uploads := 0
+var gpu_dyn_allocs := 0
+## This overlay's AltIconsNative and the layers' reset count (a chunk's pictures sent again after _gpu_reset_layers).
 var _gpu_nat: Object = null
-var _gpu_nat_on := false
 var _gpu_layers_rev := 0
 
 
@@ -3044,14 +3045,17 @@ func _gpu_set_live(v: bool) -> void:
 	_gpu_live = v
 	if v:
 		_gpu_setup()
-		# Whatever the CPU path changed meanwhile: look at everything again.
-		_gpu_data_key = []
-		_gpu_global_key = []
-		_gpu_builds_key = []
-		_gpu_sweep_key = []
 		_gpu_uniforms = []
+		if Switches.has("--alt-toggle-fast=off"):
+			# Whatever the CPU path changed meanwhile: look at everything again.
+			_gpu_data_key = []
+			_gpu_global_key = []
+			_gpu_builds_key = []
+			_gpu_sweep_key = []
 	if _gpu_ci.is_valid():
 		RenderingServer.canvas_item_set_visible(_gpu_ci, v)
+	if _gpu_dyn_ci.is_valid():
+		RenderingServer.canvas_item_set_visible(_gpu_dyn_ci, v)
 
 
 func _gpu_setup() -> void:
@@ -3084,6 +3088,18 @@ func _gpu_setup() -> void:
 	RenderingServer.canvas_item_set_material(_gpu_ci, _gpu_mat.get_rid())
 	RenderingServer.canvas_item_add_multimesh(_gpu_ci, _gpu_mm, RID())
 	RenderingServer.canvas_item_set_visible(_gpu_ci, _gpu_live)
+	_gpu_dyn_mm = RenderingServer.multimesh_create()
+	RenderingServer.multimesh_set_mesh(_gpu_dyn_mm, _gpu_mesh.get_rid())
+	RenderingServer.multimesh_allocate_data(_gpu_dyn_mm, 0, RenderingServer.MULTIMESH_TRANSFORM_2D, true, true)
+	RenderingServer.multimesh_set_custom_aabb(_gpu_dyn_mm, AABB(Vector3(-1e7, -1e7, -1.0), Vector3(2e7, 2e7, 2.0)))
+	_gpu_dyn_alloc = 0
+	_gpu_dyn_ci = RenderingServer.canvas_item_create()
+	RenderingServer.canvas_item_set_parent(_gpu_dyn_ci, get_canvas_item())
+	RenderingServer.canvas_item_set_draw_behind_parent(_gpu_dyn_ci, true)
+	RenderingServer.canvas_item_set_custom_rect(_gpu_dyn_ci, true, Rect2(-1e7, -1e7, 2e7, 2e7))
+	RenderingServer.canvas_item_set_material(_gpu_dyn_ci, _gpu_mat.get_rid())
+	RenderingServer.canvas_item_add_multimesh(_gpu_dyn_ci, _gpu_dyn_mm, RID())
+	RenderingServer.canvas_item_set_visible(_gpu_dyn_ci, _gpu_live)
 	_gpu_buffer_dirty = true
 
 
@@ -3092,25 +3108,32 @@ func _gpu_free() -> void:
 		RenderingServer.free_rid(_gpu_ci)
 	if _gpu_mm.is_valid():
 		RenderingServer.free_rid(_gpu_mm)
+	if _gpu_dyn_ci.is_valid():
+		RenderingServer.free_rid(_gpu_dyn_ci)
+	if _gpu_dyn_mm.is_valid():
+		RenderingServer.free_rid(_gpu_dyn_mm)
 	_gpu_ci = RID()
 	_gpu_mm = RID()
+	_gpu_dyn_ci = RID()
+	_gpu_dyn_mm = RID()
 	_gpu_alloc = -1
+	_gpu_dyn_alloc = -1
+	_gpu_dyn_buf = PackedFloat32Array()
+	gpu_dyn_instances = 0
 	_gpu_live = false
 
 
 ## Brings the card's instances up to date with the caches (a frame where nothing changed costs a few
 ## comparisons). Chunks in view are rebuilt at once, the rest within GPU_BUDGET_USEC a frame.
 func _gpu_sync(world, camera: Camera3D, fluids_layer, gh_ver: int, gfx_gen: int, icons_ver: int, eprops_size: int,
-		data_key: Array) -> void:
+		data_key: Array, fog_node: Node = null) -> void:
 	if not _gpu_ci.is_valid():
 		_gpu_setup()
 		if not _gpu_ci.is_valid():
 			return
+	if not _gpu_ensure_native():
+		return
 	var fwd := (-camera.global_basis.z).normalized()
-	var nat_on := _gpu_native_wanted()
-	if nat_on != _gpu_nat_on:  # --alt-native switched: every chunk sent again the other way
-		_gpu_nat_on = nat_on
-		_gpu_global_key = []
 	var global_key := [world, _gh_key(gh_ver), gfx_gen, icons_ver, eprops_size, use_spec]
 	if global_key != _gpu_global_key:
 		if _gpu_global_key.size() == global_key.size() and (_gpu_global_key[2] != gfx_gen or _gpu_global_key[3] != icons_ver):
@@ -3156,11 +3179,7 @@ func _gpu_sync(world, camera: Camera3D, fluids_layer, gh_ver: int, gfx_gen: int,
 	_gpu_prev_fwd = fwd
 	if turned:
 		_gpu_fwd = fwd
-		_gpu_fwd_rev += 1
 		_gpu_order_dirty = true
-		if not _gpu_nat_on:  # --alt-native: build() sorts every chunk again for the new view
-			for c in _gpu_chunks:
-				_gpu_check[c] = true
 	if not _gpu_check.is_empty():
 		var planes := camera.get_frustum()
 		var lift := GroundHeight.lift_range()
@@ -3183,14 +3202,13 @@ func _gpu_sync(world, camera: Camera3D, fluids_layer, gh_ver: int, gfx_gen: int,
 				_gpu_check.erase(c)
 				_gpu_update_chunk(world, c, fluids_layer, gh_ver, eprops_size, gfx_gen, icons_ver)
 		Probing.add("alt_far", t_far)
+	_gpu_sync_movers(world, fog_node, gfx_gen, icons_ver, gh_ver)
 	var t_layers := Time.get_ticks_usec()
 	_gpu_flush_layers()
 	Probing.add("alt_layers", t_layers)
 	if _gpu_order_dirty:
 		_gpu_order_dirty = false
 		_gpu_buffer_dirty = true
-		if not _gpu_nat_on:
-			_gpu_sort_chunks()
 	if _gpu_buffer_dirty:
 		_gpu_buffer_dirty = false
 		var t_up := Time.get_ticks_usec()
@@ -3300,145 +3318,36 @@ func _gpu_update_chunk(world, c: Vector2i, fluids_layer, gh_ver: int, eprops_siz
 	if rl:
 		for cc: ChunkCache in caches:
 			src.append(cc.serial if cc != null else 0)
-		if gc != null and gc.src == src and gc.fwd_rev == (_gpu_layers_rev if _gpu_nat_on else _gpu_fwd_rev):
+		if gc != null and gc.src == src and gc.fwd_rev == _gpu_layers_rev:
 			return
-	var sig := 0
-	var parts: Array = []
-	for cc: ChunkCache in caches:
-		if cc == null or cc.ent_anchor.is_empty():
-			parts.append(0)
-			continue
-		parts.append([cc.ent_anchor, cc.ent_ref, cc.ent_cell_start, cc.ent_cell_count, cc.ent_hover_rec,
-			cc.cell_offset, cc.cell_side, cc.cell_tex, cc.cell_mark].hash())
-		sig = 1
-	if sig == 0:
+	var res := _gpu_nat_set_status(c, caches, true)
+	if res < 0 or (res == 0 and gc == null):
 		if gc != null:
 			_gpu_chunks.erase(c)
-			if _gpu_nat_on:
-				_gpu_nat.call("erase_chunk", c)
 			_gpu_order_dirty = true
 		return
-	sig = parts.hash()
 	if gc == null:
 		gc = GpuChunk.new()
 		_gpu_chunks[c] = gc
 		_gpu_order_dirty = true
-	if _gpu_nat_on:
-		# --alt-native: the chunk's icons to AltIconsNative when they changed (or their pictures' layers did);
-		# the view's direction is build()'s.
-		gc.src = src
-		if gc.sig == sig and gc.fwd_rev == _gpu_layers_rev:
-			return
-		gc.sig = sig
-		gc.fwd_rev = _gpu_layers_rev
-		if _gpu_nat_set(c, caches):
-			_gpu_buffer_dirty = true
-		return
 	gc.src = src
-	if gc.sig == sig and gc.fwd_rev == _gpu_fwd_rev:
-		return
-	gc.sig = sig
-	gc.fwd_rev = _gpu_fwd_rev
-	gc.data = _gpu_fill(caches)
-	_gpu_buffer_dirty = true
+	gc.fwd_rev = _gpu_layers_rev
+	if res > 0:
+		_gpu_buffer_dirty = true
 
 
-## A chunk's instances, farthest first (the CPU path's sort: depth by _order_key to 1/256 tile, then the
-## order the icons were found in).
-func _gpu_fill(caches: Array) -> PackedFloat32Array:
-	var fwd := _gpu_fwd
-	var keys := PackedInt64Array()
-	var at_of := PackedVector3Array()
-	var ref_of := PackedFloat32Array()
-	var off_of := PackedVector2Array()
-	var side_of := PackedFloat32Array()
-	var pic_of := PackedFloat32Array()
-	var n := 0
-	for cc: ChunkCache in caches:
-		if cc == null:
-			continue
-		for ei in cc.ent_anchor.size():
-			if cc.ent_hover_rec[ei] != null:
-				continue  # a beacon's modules: on the CPU while hovered
-			var at := cc.ent_anchor[ei]
-			var q := clampi(floori(_order_key(fwd, at) * 256.0), -(1 << 30), 1 << 30)
-			var hi := ((1 << 30) - q) << 21
-			var ref := cc.ent_ref[ei]
-			var start := cc.ent_cell_start[ei]
-			for ci in range(start, start + cc.ent_cell_count[ei]):
-				var mark: Variant = cc.cell_mark[ci]
-				var mark_layer := _gpu_layer(mark) if mark is Texture2D else -1
-				keys.append(hi | n)
-				at_of.append(at)
-				ref_of.append(ref)
-				off_of.append(cc.cell_offset[ci])
-				side_of.append(cc.cell_side[ci])
-				pic_of.append(float(_gpu_layer(cc.cell_tex[ci]) + 4096 * (mark_layer + 1)))
-				n += 1
-	keys.sort()
-	var data := PackedFloat32Array()
-	data.resize(n * GPU_FLOATS)
-	var o := 0
-	for k in n:
-		var i := int(keys[k] & ((1 << 21) - 1))
-		var at := at_of[i]
-		var off := off_of[i]
-		data[o] = 1.0
-		data[o + 5] = 1.0
-		data[o + 8] = off.x
-		data[o + 9] = off.y
-		data[o + 10] = side_of[i]
-		data[o + 11] = pic_of[i]
-		data[o + 12] = at.x
-		data[o + 13] = at.y
-		data[o + 14] = at.z
-		data[o + 15] = ref_of[i]
-		o += GPU_FLOATS
-	return data
-
-
-## The chunks farthest first along the view (their centres; ties by position, so the order is fixed).
-func _gpu_sort_chunks() -> void:
-	var fwd := _gpu_fwd
-	var list: Array = []
-	for c: Vector2i in _gpu_chunks:
-		list.append([-_order_key(fwd, Vector3(c.x * 32.0 + 16.0, 0.0, c.y * 32.0 + 16.0)), c.x, c.y])
-	var by_key := func(a: Array, b: Array) -> bool:
-		if a[0] != b[0]:
-			return a[0] < b[0]
-		if a[1] != b[1]:
-			return a[1] < b[1]
-		return a[2] < b[2]
-	list.sort_custom(by_key)
-	_gpu_order.clear()
-	for e: Array in list:
-		_gpu_order.append(Vector2i(int(e[1]), int(e[2])))
-
-
-## Every chunk's instances, farthest chunk first (--alt-native: AltIconsNative's build()).
+## Every chunk's instances, farthest chunk first (AltIconsNative.build()).
 func _gpu_join() -> PackedFloat32Array:
-	if _gpu_nat_on:
-		return _gpu_nat.call("build", _gpu_fwd)
-	var buf := PackedFloat32Array()
-	for c: Vector2i in _gpu_order:
-		var gc: GpuChunk = _gpu_chunks.get(c)
-		if gc != null:
-			buf.append_array(gc.data)
-	return buf
+	return _gpu_nat.call("build", _gpu_fwd) if _gpu_nat != null else PackedFloat32Array()
 
 
 ## One chunk's instances as they go on the card (tests).
 func _gpu_chunk_data(c: Vector2i) -> PackedFloat32Array:
-	if _gpu_nat_on:
-		return _gpu_nat.call("chunk_data", c, _gpu_fwd)
-	var gc: GpuChunk = _gpu_chunks.get(c)
-	return gc.data if gc != null else PackedFloat32Array()
+	return _gpu_nat.call("chunk_data", c, _gpu_fwd) if _gpu_nat != null else PackedFloat32Array()
 
 
-## Whether the card's path uses AltIconsNative (--alt-native and the library loaded); made on first use.
-func _gpu_native_wanted() -> bool:
-	if not native:
-		return false
+## Ensures this overlay's AltIconsNative is created.
+func _gpu_ensure_native() -> bool:
 	if _gpu_nat == null:
 		if not NativeLibrary.ensure() or not ClassDB.class_exists(&"AltIconsNative"):
 			return false
@@ -3446,56 +3355,176 @@ func _gpu_native_wanted() -> bool:
 	return _gpu_nat != null
 
 
-## A chunk's four caches joined in _gpu_fill's order for AltIconsNative.set_chunk: per entity its anchor, ref,
-## cells and whether it stays off the card (a beacon's modules), per cell its offset, side and picture (layers
-## asked for in _gpu_fill's order, so both paths number them alike). Whether the chunk's icons changed.
-func _gpu_nat_set(c: Vector2i, caches: Array) -> bool:
-	var rl := _relift_on()
-	var anchors := PackedVector3Array()
-	var refs := PackedFloat32Array()
-	var starts := PackedInt32Array()
-	var counts := PackedInt32Array()
+func _cache_skip(cc: ChunkCache) -> PackedByteArray:
+	if cc.ent_skip.size() == cc.ent_anchor.size():
+		return cc.ent_skip
 	var skip := PackedByteArray()
-	var offs := PackedVector2Array()
-	var sides := PackedFloat32Array()
-	var pics := PackedFloat32Array()
+	skip.resize(cc.ent_anchor.size())
+	for ei in cc.ent_anchor.size():
+		skip[ei] = 1 if (ei < cc.ent_hover_rec.size() and cc.ent_hover_rec[ei] != null) else 0
+	cc.ent_skip = skip
+	return skip
+
+
+func _cache_pics(cc: ChunkCache, skip: PackedByteArray) -> PackedFloat32Array:
+	if cc.pic_rev == _gpu_layers_rev and cc.cell_pic.size() == cc.cell_offset.size():
+		return cc.cell_pic
+	var pic := PackedFloat32Array()
+	pic.resize(cc.cell_offset.size())
+	for ei in cc.ent_anchor.size():
+		if skip[ei] != 0:
+			continue
+		var start := cc.ent_cell_start[ei]
+		var count := cc.ent_cell_count[ei]
+		for ci in range(start, start + count):
+			var mark: Variant = cc.cell_mark[ci]
+			var mark_layer := _gpu_layer(mark) if mark is Texture2D else -1
+			pic[ci] = float(_gpu_layer(cc.cell_tex[ci]) + 4096 * (mark_layer + 1))
+	cc.cell_pic = pic
+	cc.pic_rev = _gpu_layers_rev
+	return pic
+
+
+func _gpu_nat_set_status(c: Vector2i, caches: Array, erase_empty := true) -> int:
+	var packed: Array = []
 	for cc: ChunkCache in caches:
 		if cc == null or cc.ent_anchor.is_empty():
 			continue
-		var base := offs.size()
-		anchors.append_array(cc.ent_anchor)
-		refs.append_array(cc.ent_ref)
-		offs.append_array(cc.cell_offset)
-		sides.append_array(cc.cell_side)
-		# --alt-relift: the cache's pictures kept from its last send while the layers stand (asked for in the
-		# same order the first time, so the layers are numbered alike).
-		var kept := rl and cc.pic_rev == _gpu_layers_rev and cc.cell_pic.size() == cc.cell_offset.size()
-		var pic := PackedFloat32Array()
-		if not kept:
-			pic.resize(cc.cell_offset.size())
-		for ei in cc.ent_anchor.size():
-			var start := cc.ent_cell_start[ei]
-			var count := cc.ent_cell_count[ei]
-			starts.append(start + base)
-			counts.append(count)
-			if cc.ent_hover_rec[ei] != null:
-				skip.append(1)
+		var skip := _cache_skip(cc)
+		var pics := _cache_pics(cc, skip)
+		packed.append([cc.ent_anchor, cc.ent_ref, cc.ent_cell_start, cc.ent_cell_count,
+			skip, cc.cell_offset, cc.cell_side, pics])
+	return int(_gpu_nat.call("set_chunk_caches", c, packed, erase_empty))
+
+
+## A chunk's four caches joined in _gpu_fill's order for AltIconsNative.set_chunk_caches: per entity its anchor, ref,
+## cells and whether it stays off the card (a beacon's modules), per cell its offset, side and picture (layers
+## asked for in _gpu_fill's order, so both paths number them alike). Whether the chunk's icons changed.
+func _gpu_nat_set(c: Vector2i, caches: Array) -> bool:
+	return _gpu_nat_set_status(c, caches, false) != 0
+
+
+func _gpu_sync_movers(world, fog_node: Node, gfx_gen: int, icons_ver: int, gh_ver: int) -> void:
+	if not _gpu_dyn_mm.is_valid() or _gpu_nat == null:
+		return
+	var rc_dict := _robot_cargo_dict()
+	if _moving_machines.is_empty() and rc_dict.is_empty():
+		if gpu_dyn_instances > 0:
+			if _gpu_dyn_alloc > 0:
+				RenderingServer.multimesh_set_visible_instances(_gpu_dyn_mm, 0)
+			gpu_dyn_instances = 0
+			_gpu_dyn_buf = PackedFloat32Array()
+		return
+	var movers = player.get("movers") if player != null else null
+	if movers == null:
+		return
+	var has_fog := fog_node != null and fog_node.has_method("hiding") and bool(fog_node.hiding())
+	var anc := PackedVector3Array()
+	var rf := PackedFloat32Array()
+	var st := PackedInt32Array()
+	var cn := PackedInt32Array()
+	var off := PackedVector2Array()
+	var sd := PackedFloat32Array()
+	var pc := PackedFloat32Array()
+	if not _moving_machines.is_empty() and movers.has_method("proto_id_of"):
+		for ms: MovingSeq in _moving_machines:
+			var pid: int = movers.proto_id_of(ms.unit)
+			if pid != ms.proto_id or ms.gfx_gen != gfx_gen or ms.icons_ver != icons_ver:
+				_populate_moving_seq(world, movers, ms, gfx_gen, icons_ver)
+			if ms.proto_id <= 0:
+				ms.last_pos = null
+				ms.last_fogged = false
 				continue
-			skip.append(0)
-			if kept:
+			var moving: Variant = movers.position_of(ms.unit)
+			var fogged: bool = movers.is_fogged(ms.unit)
+			ms.last_pos = moving
+			ms.last_fogged = fogged
+			if not (moving is Vector3) or fogged or ms.rows.is_empty():
 				continue
-			for ci in range(start, start + count):
-				var mark: Variant = cc.cell_mark[ci]
-				var mark_layer := _gpu_layer(mark) if mark is Texture2D else -1
-				pic[ci] = float(_gpu_layer(cc.cell_tex[ci]) + 4096 * (mark_layer + 1))
-		if kept:
-			pics.append_array(cc.cell_pic)
-		else:
-			if rl:
-				cc.cell_pic = pic
-				cc.pic_rev = _gpu_layers_rev
-			pics.append_array(pic)
-	return bool(_gpu_nat.call("set_chunk", c, anchors, refs, starts, counts, skip, offs, sides, pics))
+			var pos3: Vector3 = moving
+			if has_fog and not bool(fog_node.seen(Vector2(pos3.x, pos3.z))):
+				continue
+			var base := off.size()
+			var cnt := 0
+			for row_data: Array in ms.rows:
+				var roff: PackedVector2Array = row_data[0]
+				var rsd: PackedFloat32Array = row_data[1]
+				var rtex: Array[Texture2D] = row_data[2]
+				var rmark: Array = row_data[3]
+				for ci in rtex.size():
+					off.append(roff[ci])
+					sd.append(rsd[ci])
+					var ml := _gpu_layer(rmark[ci]) if rmark[ci] is Texture2D else -1
+					pc.append(float(_gpu_layer(rtex[ci]) + 4096 * (ml + 1)))
+					cnt += 1
+			if cnt > 0:
+				anc.append(Vector3(pos3.x, pos3.y + ms.height, pos3.z))
+				rf.append(ms.ref)
+				st.append(base)
+				cn.append(cnt)
+	if not rc_dict.is_empty() and world != null and world.protos != null and movers.has_method("position_of"):
+		_last_robot_pos.clear()
+		var has_fogged_fn: bool = movers.has_method("is_fogged")
+		for u_k in rc_dict:
+			var unit := int(u_k)
+			var entry_v: Variant = rc_dict[u_k]
+			if not (entry_v is Dictionary):
+				continue
+			var entry := entry_v as Dictionary
+			var item_id := int(entry.get("item_id", 0))
+			if item_id <= 0:
+				continue
+			var item_name := str(world.protos.item_name(item_id))
+			if item_name.is_empty():
+				continue
+			var tex := Kit.item_icon(item_name)
+			if tex == null:
+				continue
+			var moving: Variant = movers.position_of(unit)
+			var fogged: bool = movers.is_fogged(unit) if has_fogged_fn else false
+			_last_robot_pos[unit] = moving if not fogged else null
+			if not (moving is Vector3) or fogged:
+				continue
+			var pos3: Vector3 = moving
+			if has_fog and not bool(fog_node.seen(Vector2(pos3.x, pos3.z))):
+				continue
+			var q_name := str(entry.get("quality", "normal"))
+			var mark: Variant = Slot.quality_icon(q_name)
+			var ml := _gpu_layer(mark) if mark is Texture2D else -1
+			var base := off.size()
+			anc.append(Vector3(pos3.x, pos3.y + 0.15, pos3.z))
+			rf.append(ROBOT_ICON_TILES)
+			st.append(base)
+			cn.append(1)
+			off.append(Vector2.ZERO)
+			sd.append(ROBOT_ICON_TILES)
+			pc.append(float(_gpu_layer(tex) + 4096 * (ml + 1)))
+	if _gpu_dyn_gh_ver != gh_ver:
+		_gpu_dyn_gh_ver = gh_ver
+		_gpu_nat.call("set_field", GroundHeight.sample_state())
+	var buf: PackedFloat32Array = _gpu_nat.call("pack_mover_icons", _gpu_fwd, anc, rf, st, cn, off, sd, pc, true, GroundHeight.mix_now())
+	var n := buf.size() / GPU_FLOATS
+	if n > _gpu_dyn_alloc:
+		var cap := maxi(64, _gpu_dyn_alloc)
+		while cap < n:
+			cap *= 2
+		RenderingServer.multimesh_allocate_data(_gpu_dyn_mm, cap, RenderingServer.MULTIMESH_TRANSFORM_2D, true, true)
+		RenderingServer.multimesh_set_custom_aabb(_gpu_dyn_mm, AABB(Vector3(-1e7, -1e7, -1.0), Vector3(2e7, 2e7, 2.0)))
+		_gpu_dyn_alloc = cap
+		_gpu_dyn_buf = PackedFloat32Array()
+		gpu_dyn_allocs += 1
+	if n > 0 and buf != _gpu_dyn_buf:
+		_gpu_dyn_buf = buf
+		var upload_buf := buf
+		if upload_buf.size() < _gpu_dyn_alloc * GPU_FLOATS:
+			upload_buf.resize(_gpu_dyn_alloc * GPU_FLOATS)
+		RenderingServer.multimesh_set_buffer(_gpu_dyn_mm, upload_buf)
+		gpu_dyn_uploads += 1
+	elif n == 0 and not _gpu_dyn_buf.is_empty():
+		_gpu_dyn_buf = PackedFloat32Array()
+	if _gpu_dyn_alloc > 0 and n != gpu_dyn_instances:
+		RenderingServer.multimesh_set_visible_instances(_gpu_dyn_mm, n)
+	gpu_dyn_instances = n
 
 
 func _gpu_upload() -> void:
@@ -3503,12 +3532,20 @@ func _gpu_upload() -> void:
 		return
 	var buf := _gpu_join()
 	var n := buf.size() / GPU_FLOATS
-	if n != _gpu_alloc:
-		RenderingServer.multimesh_allocate_data(_gpu_mm, n, RenderingServer.MULTIMESH_TRANSFORM_2D, true, true)
+	if n > _gpu_alloc:
+		var cap := maxi(64, _gpu_alloc)
+		while cap < n:
+			cap *= 2
+		RenderingServer.multimesh_allocate_data(_gpu_mm, cap, RenderingServer.MULTIMESH_TRANSFORM_2D, true, true)
 		RenderingServer.multimesh_set_custom_aabb(_gpu_mm, AABB(Vector3(-1e7, -1e7, -1.0), Vector3(2e7, 2e7, 2.0)))
-		_gpu_alloc = n
+		_gpu_alloc = cap
+		gpu_allocs += 1
 	if n > 0:
+		if buf.size() < _gpu_alloc * GPU_FLOATS:
+			buf.resize(_gpu_alloc * GPU_FLOATS)
 		RenderingServer.multimesh_set_buffer(_gpu_mm, buf)
+	if _gpu_alloc > 0:
+		RenderingServer.multimesh_set_visible_instances(_gpu_mm, n)
 	gpu_instances = n
 	gpu_uploads += 1
 
@@ -3651,7 +3688,6 @@ func _gpu_reset_layers() -> void:
 	_gpu_tex_from = 0
 	_gpu_tex = null
 	_gpu_tex_cap = 0
-	_gpu_fwd_rev += 1
 	_gpu_layers_rev += 1
 
 

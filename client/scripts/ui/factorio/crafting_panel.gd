@@ -18,10 +18,10 @@ const Switches := preload("res://scripts/switches.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 
-## I4: a letter typed over the crafting tab or the recipe chooser starts its search (factorio_ui.gd
-## _shortcut_input), and Enter leaves a search field (2.1.7); `--type-search=off`: neither, only
-## Ctrl+F or the magnifier opens the search, as before.
-static var type_search := Switches.on("--type-search")
+## I4 / Q21: `--type-search=on` starts the crafting/chooser search when typing a letter over it
+## without Ctrl+F (off by default so Shift/letters over the inventory never hijack focus; Ctrl+F
+## and clicking the search field still open it, and Enter always leaves the field).
+static var type_search := Switches.on("--type-search", false)
 
 ## --recipe-made-in=off: restore category text ("Made in: ...") instead of machine icon rows.
 static var recipe_made_in := not (Switches.has("--recipe-made-in=off"))
@@ -72,6 +72,7 @@ func _ready() -> void:
 	add_theme_constant_override("separation", 0)
 	search = MenuKit.textbox("", "Search recipes (Esc: clear)")
 	search.theme = MenuKit.theme()
+	search.focus_mode = Control.FOCUS_CLICK
 	search.visible = false
 	search.text_changed.connect(func(_t: String) -> void: _fill_grid())
 	search.gui_input.connect(_on_search_key)
@@ -172,11 +173,10 @@ static func start_search(box: LineEdit, typed: String) -> void:
 	box.text_changed.emit(typed)
 
 
-## Enter in a search field leaves it, the text kept (Factorio 2.1.7); `--type-search=off`: as before
-## (Godot's LineEdit kept the focus).
+## Enter in a search field leaves it, the text kept (Factorio 2.1.7).
 static func search_enter(box: LineEdit, event: InputEvent) -> bool:
 	var key := event as InputEventKey
-	if not type_search or key == null or not key.pressed or not (key.keycode in [KEY_ENTER, KEY_KP_ENTER] or key.physical_keycode in [KEY_ENTER, KEY_KP_ENTER]):
+	if key == null or not key.pressed or not (key.keycode in [KEY_ENTER, KEY_KP_ENTER] or key.physical_keycode in [KEY_ENTER, KEY_KP_ENTER]):
 		return false
 	box.release_focus()
 	box.accept_event()

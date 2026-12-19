@@ -517,6 +517,28 @@ check(lines and all(l.startswith("PLAYER ") for l in lines) and any("PASS the pl
 check(F.quickbar[100] is None, "the self-test puts the quickbar slot it borrowed back")
 chest.destroy()
 
+# Mod-side /editor, /screenshot, /whisper (/w) handlers for sessions without RCON.
+F.editor_toggled = 0
+F.in_editor = False
+r = console("/editor", 42)
+check(F.editor_toggled == 1 and F.in_editor and r["l"] == ["Map editor enabled"], f"/editor toggles map editor on: {r}")
+r = console("/editor", 43)
+check(F.editor_toggled == 2 and not F.in_editor and r["l"] == ["Map editor disabled"], f"/editor toggles map editor off: {r}")
+F.screenshots = lua.table_from([])
+r = console("/screenshot 12 -4 1.5", 44)
+check(len(F.screenshots) == 1 and F.screenshots[1].position.x == 12 and F.screenshots[1].position.y == -4
+      and F.screenshots[1].zoom == 1.5 and r["l"] == ["Screenshot requested"], f"/screenshot calls take_screenshot: {r}")
+r = console("/screenshot bad", 45)
+check("/screenshot [x y zoom]" in r["l"][0], f"/screenshot usage guard: {r}")
+F.printed = lua.table_from([])
+r = console("/whisper player hello there", 46)
+check(any("(whisper): hello there" in str(x) for x in F.printed.values()) and r["l"] == ["Whispered to player: hello there"],
+      f"/whisper sends to target player: {r}")
+r = console("/w nobody hello", 47)
+check('Player "nobody" was not found' in r["l"][0], f"/w reports missing target player: {r}")
+r = console("/whisper", 48)
+check("/whisper <player> <message>" in r["l"][0], f"/whisper usage guard: {r}")
+
 # Mods' windows (mod_gui.lua): a mod's window on the real player's screen is sent as a tree, again
 # when it changes, and its id leaves the list when the mod closes it.
 take()

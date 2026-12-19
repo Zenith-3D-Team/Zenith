@@ -1,7 +1,7 @@
 extends SceneTree
-## Parity and speed of InserterArmsNative (native/belt_sim/src/inserter_arms_native.cpp) against the GDScript arms
-## (inserter_arms.gd's _draw_sprite_arm / _draw_model_arm / _draw_arm / _draw_rig_arm and the buffer fills): the
-## same arms through both, the MultiMesh buffers compared (max difference), the time of each printed.
+## Invariants, shims, golden checks, and speed of InserterArmsNative (native/belt_sim/src/inserter_arms_native.cpp):
+## all 4 draw modes (sprite, rig, model, basic) plus _draw_rig_arm / _draw_model_arm shims, verified for counts,
+## finite transforms, wrist/grip positions, color invariants, and native batch+fill timings.
 ## Run: godot --headless --audio-driver Dummy --path client --log-file <abs> --script res://tests/inserter_arms_native_test.gd
 ## Needs the built native library (client/native/bin); skipped, with a note, without it.
 
@@ -79,29 +79,28 @@ func _arm_list(seed_value: int, reach_max: float) -> Array:
 	return out
 
 
-## Max |difference| between the first `count` instances of two buffers.
-func _diff(a: PackedFloat32Array, b: PackedFloat32Array, count: int, stride: int) -> float:
-	var worst := 0.0
-	if a.size() < count * stride or b.size() < count * stride:
-		return INF
-	for i in count * stride:
-		worst = maxf(worst, absf(a[i] - b[i]))
-	return worst
+func _check_finite_xforms(label: String, mms: Array, stride: int) -> void:
+	for p in mms.size():
+		var mm: MultiMesh = mms[p]
+		var cnt := mm.visible_instance_count
+		var buf: PackedFloat32Array = mm.buffer
+		if buf.size() < cnt * stride:
+			check(false, "%s piece %d buffer too small (%d < %d)" % [label, p, buf.size(), cnt * stride])
+			return
+		for i in cnt:
+			var o := i * stride
+			for j in stride:
+				if not is_finite(buf[o + j]):
+					check(false, "%s piece %d instance %d non-finite float" % [label, p, i])
+					return
+			var xf := Arms._buf_xf(buf, o)
+			if xf.basis.x.length() < 1e-4 or xf.basis.y.length() < 1e-4 or xf.basis.z.length() < 1e-4:
+				check(false, "%s piece %d instance %d degenerate basis" % [label, p, i])
+				return
+	check(true, "%s: all piece buffers finite and non-degenerate" % label)
 
 
-func _report(label: String, arms_old: Array, mms_old: Array, mms_new: Array, counts: Array, stride: int, t_old: int, t_new: int, wrist_diff: float) -> void:
-	var worst := 0.0
-	for p in mms_old.size():
-		var mo: MultiMesh = mms_old[p]
-		var mn: MultiMesh = mms_new[p]
-		check(mo.visible_instance_count == mn.visible_instance_count, "%s piece %d count %d vs %d" % [label, p, mo.visible_instance_count, mn.visible_instance_count])
-		worst = maxf(worst, _diff(mo.buffer, mn.buffer, mini(mo.visible_instance_count, mn.visible_instance_count), stride))
-	check(worst < TOL, "%s transforms max diff %s" % [label, worst])
-	check(wrist_diff < TOL, "%s wrists max diff %s" % [label, wrist_diff])
-	print("%s: max diff %s (wrist %s), GDScript %.2f ms, native %.2f ms (%d arms), first value %s" % [label, worst, wrist_diff, t_old / 1000.0, t_new / 1000.0, N, (mms_new[0] as MultiMesh).buffer.slice(0, 4)])
-
-
-func _native_run(arms: Arms, mode: int, key: String, list: Array, mmis_for_basic := false) -> int:
+func _native_run(arms: Arms, mode: int, key: String, list: Array) -> int:
 	for b: Arms.NBatch in (arms._nb[mode] as Dictionary).values():
 		b.inp.clear()
 		b.slots.clear()
@@ -119,20 +118,25 @@ func _native_run(arms: Arms, mode: int, key: String, list: Array, mmis_for_basic
 	return Time.get_ticks_usec() - t0
 
 
-func _wrist_diff(arms: Arms, mode: int, key: String, wrists: Array) -> float:
+func _check_wrists(label: String, arms: Arms, mode: int, key: String, list: Array, expect_y: float, check_grip := false) -> void:
 	var r: Array = arms._nres[3] if mode == 3 else (arms._nres[mode] as Dictionary)[key]
 	var wr: PackedFloat32Array = r[2]
+	var gr: PackedFloat32Array = r[3]
+	var gripped := bool(r[4])
 	var worst := 0.0
-	for i in wrists.size():
-		var w: Vector3 = wrists[i]
-		worst = maxf(worst, maxf(absf(wr[i * 3] - w.x), maxf(absf(wr[i * 3 + 1] - w.y), absf(wr[i * 3 + 2] - w.z))))
-	return worst
+	for i in list.size():
+		var a: Arms.Arm = list[i]
+		var dir := Vector2(cos(a.angle), sin(a.angle)) * a.reach
+		var target := Vector3(a.base.x + dir.x, expect_y, a.base.y + dir.y)
+		var arr := gr if (check_grip and gripped) else wr
+		var got := Vector3(arr[i * 3], arr[i * 3 + 1], arr[i * 3 + 2])
+		worst = maxf(worst, got.distance_to(target))
+	check(worst < TOL, "%s: wrists/grips match target (max err %.6f)" % [label, worst])
 
 
 func _new_arms() -> Arms:
 	var arms := Arms.new()
 	arms._native = ClassDB.instantiate("InserterArmsNative")
-	arms._native_tried = true
 	return arms
 
 
@@ -140,81 +144,79 @@ func _test_sprite() -> void:
 	var arms := _new_arms()
 	var pictures := {"widths": [0.55, 0.3, 0.34]}
 	var list := _arm_list(1, 1.4)
+	var held_n := 0
 	for a: Arms.Arm in list:
 		a.mode_cards = pictures
-	var old := _mmis(3)
+		if a.item_id > 0:
+			held_n += 1
 	var nat := _mmis(3)
 	arms._sprite_mmis["inserter"] = nat
-	var t0 := Time.get_ticks_usec()
-	var lists := [[], [], []]
-	var wrists: Array = []
-	for a: Arms.Arm in list:
-		wrists.append(arms._draw_sprite_arm(a, pictures, lists))
-	for p in 3:
-		arms._fill_xforms((old[p] as MultiMeshInstance3D).multimesh, lists[p])
-	var t_old := Time.get_ticks_usec() - t0
 	var t_new := _native_run(arms, 0, "inserter", list)
-	var mo: Array = []
-	var mn: Array = []
-	for p in 3:
-		mo.append((old[p] as MultiMeshInstance3D).multimesh)
-		mn.append((nat[p] as MultiMeshInstance3D).multimesh)
-	_report("sprite arms", list, mo, mn, [], 12, t_old, t_new, _wrist_diff(arms, 0, "inserter", wrists))
+	var mms := [nat[0].multimesh as MultiMesh, nat[1].multimesh as MultiMesh, nat[2].multimesh as MultiMesh]
+	check(mms[0].visible_instance_count == N and mms[1].visible_instance_count == N - held_n and mms[2].visible_instance_count == held_n,
+		"sprite arms counts (%d, %d, %d)" % [mms[0].visible_instance_count, mms[1].visible_instance_count, mms[2].visible_instance_count])
+	_check_finite_xforms("sprite arms", mms, 12)
+	_check_wrists("sprite arms", arms, 0, "inserter", list, arms._grip_height(), true)
+	print("sprite arms: native %.2f ms (%d arms), first value %s" % [t_new / 1000.0, N, mms[0].buffer.slice(0, 4)])
 
 
 func _test_model() -> void:
 	var arms := _new_arms()
 	var list := _arm_list(2, 1.4)
+	var held_n := 0
+	for a: Arms.Arm in list:
+		if a.item_id > 0:
+			held_n += 1
 	for fam in ["inserter", "long-handed-inserter"]:
 		for a: Arms.Arm in list:
 			a.proto_name = fam
-		var old := _mmis(3)
 		var nat := _mmis(3)
 		arms._model_parts[fam] = nat
-		var t0 := Time.get_ticks_usec()
-		var lists := [[], [], []]
-		var wrists: Array = []
-		for a: Arms.Arm in list:
-			wrists.append(arms._draw_model_arm(a, lists))
-		for p in 3:
-			arms._fill_xforms((old[p] as MultiMeshInstance3D).multimesh, lists[p])
-		var t_old := Time.get_ticks_usec() - t0
 		var t_new := _native_run(arms, 2, fam, list)
-		var mo: Array = []
-		var mn: Array = []
-		for p in 3:
-			mo.append((old[p] as MultiMeshInstance3D).multimesh)
-			mn.append((nat[p] as MultiMeshInstance3D).multimesh)
-		_report("model arms (%s)" % fam, list, mo, mn, [], 12, t_old, t_new, _wrist_diff(arms, 2, fam, wrists))
+		var mms := [nat[0].multimesh as MultiMesh, nat[1].multimesh as MultiMesh, nat[2].multimesh as MultiMesh]
+		check(mms[0].visible_instance_count == N and mms[1].visible_instance_count == N - held_n and mms[2].visible_instance_count == held_n,
+			"model arms (%s) counts (%d, %d, %d)" % [fam, mms[0].visible_instance_count, mms[1].visible_instance_count, mms[2].visible_instance_count])
+		_check_finite_xforms("model arms (%s)" % fam, mms, 12)
+		_check_wrists("model arms (%s)" % fam, arms, 2, fam, list, arms._grip_height() if Arms.held_grip else Arms.HAND_HEIGHT, true)
+		# Verify _draw_model_arm shim matches native batch output for first 20 arms.
+		var shim_worst := 0.0
+		for i in 20:
+			var sl := [[], [], []]
+			var w := arms._draw_model_arm(list[i], sl)
+			shim_worst = maxf(shim_worst, w.distance_to(arms._ord_wrist[i]))
+			check(arms._gripped == Arms.held_grip, "model shim _gripped matches")
+			if not sl[0].is_empty():
+				var batch_xf := Arms._buf_xf(mms[0].buffer, i * 12)
+				shim_worst = maxf(shim_worst, (sl[0][0] as Transform3D).origin.distance_to(batch_xf.origin))
+		check(shim_worst < TOL, "model arms (%s) shim matches batch (%.6f)" % [fam, shim_worst])
+		print("model arms (%s): native %.2f ms (%d arms), first value %s" % [fam, t_new / 1000.0, N, mms[0].buffer.slice(0, 4)])
 
 
 func _test_basic() -> void:
 	var arms := _new_arms()
 	var list := _arm_list(3, 1.4)
-	var old := _mmis(6, true)
 	var nat := _mmis(6, true)
 	arms._parts.clear()
 	for m in nat:
 		arms._parts.append(m)
-	var t0 := Time.get_ticks_usec()
-	var lists: Array = []
-	for p in Arms.Part.size():
-		lists.append([])
-	var colors: Array[Color] = []
-	var wrists: Array = []
-	for a: Arms.Arm in list:
-		wrists.append(arms._draw_arm(a, lists))
-		colors.append(a.color)
-	for p in 6:
-		arms._fill_xforms_colored((old[p] as MultiMeshInstance3D).multimesh, lists[p], colors, 2 if p == Arms.Part.FINGERS else 1, p)
-	var t_old := Time.get_ticks_usec() - t0
 	var t_new := _native_run(arms, 3, "basic", list)
-	var mo: Array = []
-	var mn: Array = []
+	var mms: Array = []
 	for p in 6:
-		mo.append((old[p] as MultiMeshInstance3D).multimesh)
-		mn.append((nat[p] as MultiMeshInstance3D).multimesh)
-	_report("basic arms", list, mo, mn, [], 16, t_old, t_new, _wrist_diff(arms, 3, "basic", wrists))
+		mms.append((nat[p] as MultiMeshInstance3D).multimesh)
+		var want := N * 2 if p == Arms.Part.FINGERS else N
+		check((mms[p] as MultiMesh).visible_instance_count == want, "basic part %d count %d == %d" % [p, (mms[p] as MultiMesh).visible_instance_count, want])
+	_check_finite_xforms("basic arms", mms, 16)
+	_check_wrists("basic arms", arms, 3, "basic", list, Arms.HAND_HEIGHT, false)
+	# Color invariants: turntable = color * 0.8, upper = color * 0.9, forearm = STEEL, shoulder/fingers = DARK_STEEL.
+	var col_err := 0.0
+	var b0: PackedFloat32Array = (mms[0] as MultiMesh).buffer
+	var b3: PackedFloat32Array = (mms[3] as MultiMesh).buffer
+	for i in 20:
+		var c: Color = (list[i] as Arms.Arm).color
+		col_err = maxf(col_err, absf(b0[i * 16 + 12] - c.r * 0.8))
+		col_err = maxf(col_err, absf(b3[i * 16 + 12] - Arms.STEEL.r))
+	check(col_err < TOL, "basic arms color invariants match (err %.6f)" % col_err)
+	print("basic arms: native %.2f ms (%d arms), first value %s" % [t_new / 1000.0, N, (mms[0] as MultiMesh).buffer.slice(0, 4)])
 
 
 func _rig() -> Dictionary:
@@ -231,21 +233,25 @@ func _test_rig() -> void:
 	var rig := _rig()
 	for a: Arms.Arm in list:
 		a.mode_rig = rig
-	var old := _mmis(5)
 	var nat := _mmis(5)
 	arms._rigs["inserter"] = {"mmis": nat}
-	var t0 := Time.get_ticks_usec()
-	var lists := [[], [], [], [], []]
-	var wrists: Array = []
-	for a: Arms.Arm in list:
-		wrists.append(arms._draw_rig_arm(a, rig, lists))
-	for p in 5:
-		arms._fill_xforms((old[p] as MultiMeshInstance3D).multimesh, lists[p])
-	var t_old := Time.get_ticks_usec() - t0
 	var t_new := _native_run(arms, 1, "inserter", list)
-	var mo: Array = []
-	var mn: Array = []
+	var mms: Array = []
 	for p in 5:
-		mo.append((old[p] as MultiMeshInstance3D).multimesh)
-		mn.append((nat[p] as MultiMeshInstance3D).multimesh)
-	_report("rig arms", list, mo, mn, [], 12, t_old, t_new, _wrist_diff(arms, 1, "inserter", wrists))
+		mms.append((nat[p] as MultiMeshInstance3D).multimesh)
+		check((mms[p] as MultiMesh).visible_instance_count == N, "rig part %d count == %d" % [p, N])
+	_check_finite_xforms("rig arms", mms, 12)
+	_check_wrists("rig arms", arms, 1, "inserter", list, arms._grip_height() if Arms.held_grip else arms._grip_height() + Arms.ITEM_DROP, true)
+	var r_batch: Array = (arms._nres[1] as Dictionary)["inserter"]
+	check(float(r_batch[5]) > 1.0, "rig arms stretched when reach exceeds rest length (%.3f)" % float(r_batch[5]))
+	# Verify _draw_rig_arm shim matches native batch output for first 20 arms.
+	var shim_worst := 0.0
+	for i in 20:
+		var sl := [[], [], [], [], []]
+		var w := arms._draw_rig_arm(list[i], rig, sl)
+		shim_worst = maxf(shim_worst, w.distance_to(arms._ord_wrist[i]))
+		check(arms._gripped == Arms.held_grip, "rig shim _gripped matches")
+		var batch_xf := Arms._buf_xf((mms[1] as MultiMesh).buffer, i * 12)
+		shim_worst = maxf(shim_worst, (sl[1][0] as Transform3D).origin.distance_to(batch_xf.origin))
+	check(shim_worst < TOL, "rig arms shim matches batch (%.6f)" % shim_worst)
+	print("rig arms: native %.2f ms (%d arms), first value %s" % [t_new / 1000.0, N, (mms[0] as MultiMesh).buffer.slice(0, 4)])

@@ -17,7 +17,7 @@ PR_COUNTS = ("sched_checks", "sched_arms", "sched_polls_skipped", "sched_mach_po
              "sched_loader_watch_skipped", "sm_checks", "sm_seek_read", "sld_hit", "sched_hit", "sm_hit")
 
 
-def pr_scene(on, extra=None, n=1800, plain_reads=True, put_log=True):
+def pr_scene(on, extra=None, n=1800, plain_reads=True, put_log=True, observe=True):
     """Fresh world, switches `on`, the scene, a client with hello PR_HELLO + extra. Returns a dict: reads [(tick, lane,
     tick field, ids)], pcs [(tick, pc)], blocks {key: count}, first {uid: the read tick of its first sl}, puts by kind ([drill],
     [chain], [loader] of (tick, uid)), counts (deltas), putlog (the put log's report or None)."""
@@ -32,6 +32,9 @@ def pr_scene(on, extra=None, n=1800, plain_reads=True, put_log=True):
     g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 64})
     for o in PR_SW:
         sc_opt(o + (" on" if o in on else " off"))
+    sc_opt("mach_anchor off")
+    sc_opt("sched_noread off")
+    sc_opt("sched_observe " + ("on" if observe else "off"))
     sc_opt("sched_plain_reads " + ("on" if plain_reads else "off"))
     sc_opt("put_log " + ("on" if put_log else "off"))
     # (One sequence of unique ids for the three, as the game's: the put log counts an id above every one seen as new.)
@@ -144,6 +147,14 @@ check(pc_ss["sched_polls_skipped"] == 0 and pc_ss["sched_mach_polls_skipped"] ==
 print(f"  plain reads: observing (hello ss) costs the schedule's own checks: {pc_ss['sched_checks']} checks in "
       f"{len(pr_ss['reads'])} reads' time")
 
+# 2b. Default sched_observe=false: a Belt v1 hello (`ss: 1` without `sp`/`spm`/`spl`) incurs zero ss/sv/sb and zero checks.
+pr_v1 = pr_scene(PR_SW, {"ss": 1}, observe=False)
+check(pr_v1["reads"] == pr_off["reads"], "plain reads: sched_observe=false, hello ss (no sp): reads identical to all off")
+check(pr_v1["counts"]["sched_checks"] == 0 and pr_v1["counts"]["sched_arms"] == 0,
+      f"plain reads: sched_observe=false, hello ss (no sp): zero schedule overhead ({pr_v1['counts']})")
+for k in ("ss", "sv", "sb"):
+    check(pr_v1["blocks"].get(k, 0) == 0, f"plain reads: sched_observe=false, hello ss (no sp): no {k} sent")
+
 # 3. A client that predicts one kind: only that kind taken off the polls / watch.
 pr_sp = pr_scene(PR_SW, {"ss": 1, "sp": 1})
 pr_spm = pr_scene(PR_SW, {"ss": 1, "spm": 1})
@@ -198,3 +209,5 @@ for kind, name, pk in ((0, "drill", "1"), (1, "chain", "4"), (2, "loader", "2"))
 pr_nolog = pr_scene((), put_log=False)
 check(pr_nolog["reads"] == pr_off["reads"] and pr_nolog["blocks"] == pr_off["blocks"],
       "put log: on or off, the same reads and blocks (it only reads the game)")
+for name in ("sched_observe", "mach_anchor", "sched_noread", "sched_plain_reads", "put_log", "sched", "sched_mach", "sched_loader", "sched_send"):
+    sc_opt(name + " default")

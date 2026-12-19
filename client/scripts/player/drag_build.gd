@@ -42,6 +42,7 @@ const UndergroundPairs := preload("res://scripts/world/underground_pairs.gd")
 const RailBlocks := preload("res://scripts/player/rail_blocks.gd")
 const Switches := preload("res://scripts/switches.gd")
 const ActionSounds := preload("res://scripts/player/action_sounds.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const DIRS := {Vector2i(0, -1): 0, Vector2i(1, 0): 4, Vector2i(0, 1): 8, Vector2i(-1, 0): 12}
 const UNDERGROUND_TYPES := ["underground-belt", "pipe-to-ground"]
@@ -53,6 +54,20 @@ const TURN_SLACK := 2
 static var walls_follow := not (Switches.has("--wall-drag=line"))
 ## Pipes follow the cursor's path; `--pipe-drag=line` holds them to one line as before.
 static var pipes_follow := not (Switches.has("--pipe-drag=line"))
+## Q5: Shift+LMB ghost placement sends forced build mode (`bm = 1`) and treats trees/rocks/plants
+## (and cliffs once researched) as clearable; `--shift-ghost-decon=off` restores old ghost behavior.
+static var shift_ghost_decon := Switches.on("--shift-ghost-decon")
+## Q10: real builds carry stroke id `st` and fast-replace upgrades/downgrades defer undo to the
+## bridge's `history.fast_replace`; `--undo-fast-replace=off` restores old client decon undo.
+static var undo_fast_replace := Switches.on("--undo-fast-replace")
+## Q22: exact world-space pole drag tracking and bridge reach checks; `--pole-drag-exact=off` keeps old tile-grid pole drag.
+static var pole_drag_exact := Switches.on("--pole-drag-exact")
+## Quality levels for electric pole wire reach bonus (+2 tiles per level).
+const POLE_QUALITY_LEVEL := {"uncommon": 1, "rare": 2, "epic": 3, "legendary": 5}
+## Fast-replace group fallback when `eprops` `x.fg` is absent (matches player_input.gd REPLACE_GROUPS).
+const REPLACE_GROUPS := {"transport-belt": "belt", "underground-belt": "belt", "splitter": "belt",
+	"pipe": "pipe", "pipe-to-ground": "pipe", "container": "container", "logistic-container": "container",
+	"wall": "wall", "gate": "wall"}
 ## Cap stepped tiles per frame while preserving remaining drag path so fast drags don't spike.
 const MAX_STEPS_PER_FRAME := 4
 
@@ -101,6 +116,13 @@ var _ahead := 0
 var _behind := 0
 ## Poles: the tiles the cursor crossed since the last pole, in order (where the next may go).
 var _path: Array[Vector2i] = []
+## Q22: exact world-space center and wire reach of the last pole anchor during a pole drag.
+var _pole_last_pos := Vector2.ZERO
+var _pole_last_wire := 0.0
+## Q12: original clicked tile so footprint drags anchored on an existing entity lock axis cleanly.
+var _click_tile := Vector2i.ZERO
+## Q10: monotonically increasing stroke id sent on real builds for grouped fast-replace undo.
+var _stroke_id: int = 0
 ## Walls following the cursor: the tiles this drag already built on (going back sends nothing).
 var _walled := {}
 ## Out of items during a real drag: said once.
@@ -115,6 +137,13 @@ var _pending_stop := false
 var _pending_ground := Vector2.ZERO
 var _last_rail_snap: Array = []
 var _rail_start_ground := Vector2.ZERO
+static var _bp_native: Object = null
+
+
+static func _native() -> Object:
+	if _bp_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"BlueprintPreviewNative"):
+		_bp_native = ClassDB.instantiate(&"BlueprintPreviewNative")
+	return _bp_native
 
 
 func _held_dir() -> int:
@@ -132,10 +161,12 @@ func _snap_rail_spot(at: Vector2, fallback_dir: int) -> Dictionary:
 
 func begin(item: String, proto: ProtoDB.EntityProto, ground: Vector2, ghost: bool) -> void:
 	_active = true
+	_stroke_id += 1
 	_item = item
 	_proto = proto
 	_ghost = ghost
 	_start = Vector2i(floori(ground.x), floori(ground.y))
+	_click_tile = _start
 	_cur = _start
 	_axis = Vector2i.ZERO
 	_has_last = false
@@ -183,10 +214,40 @@ func begin(item: String, proto: ProtoDB.EntityProto, ground: Vector2, ghost: boo
 		var size := _size_for(dir)
 		_start = Vector2i(floori(pi._snap(ground.x, size.x)), floori(pi._snap(ground.y, size.y)))
 		_cur = _start
+		_click_tile = _start
+		var start_pos := _aim(_start, size)
+		var p0 := _pole_at(start_pos)
+		if p0 == null:
+			p0 = _pole_at(ground)
+		if p0 != null:
+			_pole_last_pos = p0.pos
+			_pole_last_wire = _wire_of(p0)
+		else:
+			_pole_last_pos = start_pos
+			_pole_last_wire = _held_pole_wire()
+	# Q12: starting a footprint drag on an existing building of the same prototype anchors the line
+	# to that building's exact center so dragged rows tile seamlessly with zero gap.
+	var build_pos := ground
+	var anchored_same := false
+	if not _first_waits and pi != null and pi.world != null and _proto != null \
+			and _proto.type != "transport-belt" and _proto.type != "electric-pole" \
+			and _proto.type != "wall" and _proto.type != "pipe" and _proto.type != "heat-pipe" \
+			and not UNDERGROUND_TYPES.has(_proto.type):
+		var hit: WorldMirror.Rec = pi.world.pick(ground)
+		if hit != null and not hit.extra.has("gh") and not hit.extra.has("hid") and hit.proto_id == _proto.id:
+			build_pos = hit.pos
+			_start = Vector2i(floori(build_pos.x), floori(build_pos.y))
+			var hit_q := str(hit.extra.get("q", "normal"))
+			if hit_q == "":
+				hit_q = "normal"
+			var held_q := str(pi.cursor_quality)
+			if held_q == "":
+				held_q = "normal"
+			anchored_same = (not _ghost and hit_q == held_q and hit.dir == dir)
 	# The first one goes exactly where a click puts it (the mod snaps it to the grid); clicking a belt
 	# with another direction rotates/fast-replaces it to `dir`, while drag-crossing avoids perpendicular belts.
-	if not _first_waits:
-		_send_at(_item, ground, dir)
+	if not _first_waits and not anchored_same:
+		_send_at(_item, build_pos, dir)
 		_last_built = _start
 		_last_dir = dir
 		_has_last = true
@@ -196,7 +257,7 @@ func begin(item: String, proto: ProtoDB.EntityProto, ground: Vector2, ghost: boo
 		_has_last = true
 	_line_last = _start
 	_line_k = 0
-	_line_pos0 = ground
+	_line_pos0 = build_pos
 
 
 func end() -> void:
@@ -257,9 +318,11 @@ func update(ground: Vector2, max_steps := -1) -> void:
 	var tile := Vector2i(floori(ground.x), floori(ground.y))
 	if tile == _cur and not _pending_stop and _queued_targets.is_empty():
 		return
-	if _axis == Vector2i.ZERO and tile != _start:
-		var d := tile - _start
+	if _axis == Vector2i.ZERO and tile != _click_tile:
+		var d := tile - _click_tile
 		_axis = Vector2i(signi(d.x), 0) if absi(d.x) >= absi(d.y) else Vector2i(0, signi(d.y))
+		if _cur != _start:
+			_cur = _start
 	if _proto.type == "wall" and walls_follow:
 		_step_queued_path(tile, ground, budget, max_steps > 0, _follow_walls)
 		return
@@ -373,33 +436,25 @@ func _follow(target: Vector2i, budget := 1 << 20) -> Array:
 	if _heading == Vector2i.ZERO:
 		_heading = _axis
 		_backward = _axis == -_flow
-	var used := 0
-	var guard := 0
-	while _cur != target and used < budget and guard < 64:
-		guard += 1
-		var step := follow_step(target - _cur, _heading)
-		if step == Vector2i.ZERO:
-			return [used, true]
+	var nat := _native()
+	if nat == null:
+		return [0, true]
+	var res: Dictionary = nat.call("drag_belt_follow_steps", _cur, target, _heading, budget)
+	var steps: Array = res.get("steps", [])
+	for s in steps:
+		var step: Vector2i = s
 		_heading = step
 		_step_belt(_cur + step, step, -step if _backward else step)
 		_cur += step
-		used += 1
-	return [used, _cur == target or guard >= 64]
+	_heading = res.get("heading", _heading)
+	return [int(res.get("used", 0)), bool(res.get("done", true))]
 
 
-## The belt drag's next step for the cursor `d` tiles from the last belt, running along `heading`:
-## ahead while the cursor is ahead and less off the line than ahead of it (or under TURN_SLACK off
-## it), sideways once it is TURN_SLACK or more off it, else none (it drifted, or went back: going back
-## over the line changes nothing, as in Factorio).
+## The belt drag's next step for the cursor `d` tiles from the last belt, running along `heading`
+## (backed by BlueprintPreviewNative).
 static func follow_step(d: Vector2i, heading: Vector2i) -> Vector2i:
-	var side := Vector2i(-heading.y, heading.x)
-	var along := d.x * heading.x + d.y * heading.y
-	var off := d.x * side.x + d.y * side.y
-	if along > 0 and (absi(off) < TURN_SLACK or absi(off) <= along):
-		return heading
-	if absi(off) >= TURN_SLACK:
-		return side * signi(off)
-	return Vector2i.ZERO
+	var nat := _native()
+	return nat.call("drag_follow_step", d, heading) if nat != null else Vector2i.ZERO
 
 
 ## R (Shift+R: `reverse`) while a belt drag is on: Factorio's fast belt bending. The line turns at its
@@ -441,103 +496,193 @@ func rotate(reverse: bool, ground: Vector2) -> bool:
 	return true
 
 
+func _build_mode() -> int:
+	if _ghost and pi._lmb_super:
+		return 2
+	if _ghost and pi._lmb_shift and shift_ghost_decon:
+		return 1
+	return 0
+
+
 func _wire() -> float:
 	return float(pi.hud.ui.model.eprops.get(_proto.id, {}).get("wire", 0.0))
+
+
+func _wire_for(proto_id: int, quality: String) -> float:
+	var w := float(pi.hud.ui.model.eprops.get(proto_id, {}).get("wire", 0.0))
+	if w <= 0.0:
+		return 0.0
+	return w + 2.0 * float(POLE_QUALITY_LEVEL.get(quality, 0))
+
+
+func _held_pole_wire() -> float:
+	return _wire_for(_proto.id, str(pi.cursor_quality)) if _proto != null else 0.0
+
+
+func _wire_of(rec: WorldMirror.Rec) -> float:
+	if rec == null:
+		return 0.0
+	return _wire_for(rec.proto_id, str(rec.extra.get("q", "normal")))
+
+
+## Q22: returns the real (non-ghost, non-hidden) electric pole whose selection box contains `at`, or null.
+func _pole_at(at: Vector2) -> WorldMirror.Rec:
+	if pi == null or pi.world == null:
+		return null
+	var probe := Rect2(at - Vector2(0.01, 0.01), Vector2(0.02, 0.02))
+	var best: WorldMirror.Rec = null
+	var best_d := INF
+	for r: WorldMirror.Rec in pi.world.entities_overlapping(probe):
+		if r.extra.has("gh") or r.extra.has("hid"):
+			continue
+		var p: ProtoDB.EntityProto = pi.world.protos.entity(r.proto_id)
+		if p == null or p.type != "electric-pole":
+			continue
+		var box := WorldMirror.selection_rect(p, r.pos, r.dir)
+		if box.has_point(at):
+			var d := r.pos.distance_squared_to(at)
+			if d < best_d:
+				best_d = d
+				best = r
+	return best
+
+
+func _can_place_pole(p: Vector2i, size: Vector2i) -> bool:
+	var pos := _aim(p, size)
+	if absf(pos.x - _pole_last_pos.x) < float(size.x) - 0.01 and absf(pos.y - _pole_last_pos.y) < float(size.y) - 0.01:
+		return false
+	if pi._blocked(_proto, pos, size, false, _build_mode()):
+		return false
+	if pi._on_void(pos, size):
+		return false
+	if not _ghost and not pi._bridge_reach(pos):
+		return false
+	return true
 
 
 ## Poles: the cursor's path is kept tile by tile (a fast mouse fills the tiles between frames), and
 ## whenever its newest tile is out of the wire's reach of the last pole, a pole goes on the furthest
 ## tile of the path that is in reach, free and not on the last pole. A pole the cursor crosses
 ## becomes the last one.
+func _pole_blocked(at: Vector2, size: Vector2i) -> bool:
+	return pi._blocked(_proto, at, size, false, _build_mode())
+
+
 func _follow_poles(ground: Vector2) -> void:
 	var dir := _held_dir()
 	var size := _size_for(dir)
 	var tile := Vector2i(floori(pi._snap(ground.x, size.x)), floori(pi._snap(ground.y, size.y)))
-	if tile == _cur:
+	var nat := _native()
+	if nat == null:
 		return
-	var from := _cur
-	var steps := maxi(absi(tile.x - from.x), absi(tile.y - from.y))
-	for i in range(1, steps + 1):
-		var t := Vector2(from).lerp(Vector2(tile), float(i) / steps)
-		_path.append(Vector2i(roundi(t.x), roundi(t.y)))
-	_cur = tile
-	var reach := floorf(_wire())
+	if not pole_drag_exact:
+		if tile == _cur:
+			return
+		var interp_old: Array = nat.call("drag_pole_interp", _cur, tile)
+		for p in interp_old:
+			_path.append(p)
+		_cur = tile
+		var reach := floorf(_wire())
+		var is_pole_cb := Callable(self, &"_is_pole")
+		var blocked_cb := Callable(self, &"_pole_blocked")
+		var guard := 0
+		while not _path.is_empty() and guard < 32:
+			guard += 1
+			var res_old: Dictionary = nat.call("drag_pole_eval", _path, _line_last, size, reach, is_pole_cb, blocked_cb)
+			var act_old := str(res_old.get("action", "none"))
+			if act_old == "none":
+				return
+			if act_old == "reset":
+				_line_last = res_old["line_last"]
+				_path.clear()
+				return
+			var at_old: Vector2i = res_old["at"]
+			_place(at_old, dir)
+			_line_last = at_old
+			_path = _path.slice(int(res_old["slice_from"]))
+		return
+	if tile == _cur:
+		if _path.is_empty():
+			return
+	else:
+		var interp: Array = nat.call("drag_pole_interp", _cur, tile)
+		for p in interp:
+			_path.append(p)
+		if _path.size() > 512:
+			_path = _path.slice(_path.size() - 512)
+		_cur = tile
+	var held_wire := _held_pole_wire()
+	var pole_at_cb := Callable(self, &"_pole_at")
+	var can_place_cb := Callable(self, &"_can_place_pole")
 	var guard := 0
 	while not _path.is_empty() and guard < 32:
 		guard += 1
-		var newest: Vector2i = _path[_path.size() - 1]
-		if _is_pole(_aim(newest, size)):
-			_line_last = newest
+		var res: Dictionary = nat.call("drag_pole_eval", _path, _line_last, size, held_wire,
+			pole_at_cb, can_place_cb, true, _pole_last_pos, _pole_last_wire)
+		var act := str(res.get("action", "none"))
+		if act == "none":
+			return
+		if act == "relink":
+			var existing: WorldMirror.Rec = res["existing"]
+			_pole_last_pos = existing.pos
+			_pole_last_wire = _wire_of(existing)
+			_line_last = res["line_last"]
 			_path.clear()
 			return
-		if Vector2(newest - _line_last).length() <= reach:
-			return
-		var placed := -1
-		for k in range(_path.size() - 1, -1, -1):
-			var p: Vector2i = _path[k]
-			if Vector2(p - _line_last).length() > reach:
-				continue
-			if _overlaps(p, _line_last, size) or pi._blocked(_proto, _aim(p, size), size):
-				continue
-			placed = k
-			break
-		if placed < 0:
-			# Nowhere free in reach: the wire can't go on from the last pole, so the line starts
-			# again from where the cursor is now, as when a pole is clicked there.
-			_line_last = newest
-			_path.clear()
-			return
-		var at: Vector2i = _path[placed]
+		var at: Vector2i = res["at"]
+		var sent_before := sent.size()
 		_place(at, dir)
+		if sent.size() == sent_before:
+			return
+		_pole_last_pos = _aim(at, size)
+		_pole_last_wire = held_wire
 		_line_last = at
-		_path = _path.slice(placed + 1)
+		_path = _path.slice(int(res["slice_from"]))
 
 
-## Walls: one tile at a time from the last tile to the cursor's, along whichever axis has further to
-## go (a diagonal makes a staircase of tiles sharing sides, as Factorio fills a dragged wall), a wall
-## on each tile not built on yet in this drag. Returns [steps_used, done].
+## Walls: staircase along whichever axis has further to go (backed by BlueprintPreviewNative).
 func _follow_walls(target: Vector2i, budget := 1 << 20) -> Array:
-	var used := 0
-	var guard := 0
-	while _cur != target and used < budget and guard < 256:
-		guard += 1
-		_cur += wall_step(target - _cur)
-		used += 1
-		if _walled.has(_cur):
-			continue
-		_walled[_cur] = true
-		_place(_cur, _held_dir())
-	return [used, _cur == target or guard >= 256]
+	var nat := _native()
+	if nat == null:
+		return [0, true]
+	var res: Dictionary = nat.call("drag_wall_path", _cur, target, budget, _walled)
+	_cur = res["cur"]
+	var dir := _held_dir()
+	for t in (res.get("place_tiles", []) as Array):
+		_place(t, dir)
+	return [int(res.get("used", 0)), bool(res.get("done", true))]
 
 
 ## Pipes and heat-pipes: follow the cursor's path tile by tile without locking to a straight line
 ## (Bug #8), while jumping obstacles with pipes-to-ground when moving along a cardinal run.
 ## Returns [steps_used, done].
 func _follow_pipes(target: Vector2i, budget := 1 << 20) -> Array:
-	var used := 0
-	var guard := 0
-	while _cur != target and used < budget and guard < 256:
-		guard += 1
-		var step := wall_step(target - _cur)
-		_cur += step
-		used += 1
+	var nat := _native()
+	if nat == null:
+		return [0, true]
+	var steps: Array = nat.call("drag_pipe_steps", _cur, target, budget)
+	var used := steps.size()
+	for pair in steps:
+		var pa: Array = pair
+		_cur = pa[0]
+		var step: Vector2i = pa[1]
 		var dir := int(DIRS.get(step, int(pi.build_dir)))
 		if _walled.has(_cur):
 			_gap_dir = -1
 			continue
 		_step_pipe(_cur, dir, step)
-	return [used, _cur == target or guard >= 256]
+	return [used, _cur == target or used >= 256]
 
 
-## A wall drag's next step towards a cursor `d` tiles away: along the longer way, x on a tie.
+## A wall drag's next step towards a cursor `d` tiles away (backed by BlueprintPreviewNative).
 static func wall_step(d: Vector2i) -> Vector2i:
-	if absi(d.x) >= absi(d.y):
-		return Vector2i(signi(d.x), 0)
-	return Vector2i(0, signi(d.y))
+	var nat := _native()
+	return nat.call("drag_wall_step", d) if nat != null else Vector2i.ZERO
 
 
 static func _overlaps(a: Vector2i, b: Vector2i, size: Vector2i) -> bool:
-	return absi(a.x - b.x) < size.x and absi(a.y - b.y) < size.y
+	var nat := _native()
+	return bool(nat.call("drag_overlaps", a, b, size)) if nat != null else false
 
 
 ## Straight-line entities: the cursor projected on the first line.
@@ -547,10 +692,13 @@ func _along_line(tile: Vector2i, budget := 1 << 20) -> Array:
 	var target := _start + _axis * along
 	if along < 0:
 		return [0, true]  # Factorio doesn't build back past where the drag started
+	var nat := _native()
+	if nat == null:
+		return [0, true]
 	var dir := int(DIRS.get(_axis, int(pi.build_dir)))
-	var used := 0
-	while _cur != target and used < budget:
-		var next := _cur + _axis if (target - _cur).x * _axis.x + (target - _cur).y * _axis.y > 0 else _cur - _axis
+	var res: Dictionary = nat.call("drag_line_steps", _cur, target, _axis, budget)
+	for nxt in (res.get("steps", []) as Array):
+		var next: Vector2i = nxt
 		match _proto.type:
 			"pipe", "heat-pipe":
 				_step_pipe(next, dir, next - _cur)
@@ -561,8 +709,7 @@ func _along_line(tile: Vector2i, budget := 1 << 20) -> Array:
 			_:
 				_step_footprint(next, dir)
 		_cur = next
-		used += 1
-	return [used, _cur == target]
+	return [int(res.get("used", 0)), bool(res.get("done", true))]
 
 
 ## One belt of a drag at `next`, the drag going `step` and the belt facing `flow` (the same way going
@@ -655,7 +802,8 @@ func _step_pole(next: Vector2i) -> void:
 		# overlapping it.
 		var span := absi(_axis.x) * size.x + absi(_axis.y) * size.y
 		var back := next - _axis
-		while _along(back - _line_last) >= span and pi._blocked(_proto, _aim(back, size), size):
+		var bm := _build_mode()
+		while _along(back - _line_last) >= span and pi._blocked(_proto, _aim(back, size), size, false, bm):
 			back -= _axis
 		if _along(back - _line_last) >= span:
 			_place(back, dir)
@@ -715,7 +863,7 @@ func _under_reach() -> int:
 ## belt or pipe it would fast-replace.
 func _under_in_way(tile: Vector2i) -> bool:
 	var at := _aim(tile, Vector2i.ONE)
-	if not pi._blocked(_proto, at, Vector2i.ONE):
+	if not pi._blocked(_proto, at, Vector2i.ONE, false, _build_mode()):
 		return false
 	var r: WorldMirror.Rec = pi.world.pick(at)
 	if r == null:
@@ -738,10 +886,8 @@ func _along(v: Vector2i) -> int:
 
 
 func _size_for(dir: int) -> Vector2i:
-	var size: Vector2i = _proto.tile_size
-	if dir == 4 or dir == 12:
-		size = Vector2i(size.y, size.x)
-	return size
+	var nat := _native()
+	return nat.call("drag_size_for", _proto.tile_size, dir) if nat != null else _proto.tile_size
 
 
 func _step_footprint(next: Vector2i, dir: int) -> void:
@@ -786,7 +932,7 @@ func _perpendicular_belt_rec(pos: Vector2, dir: int) -> WorldMirror.Rec:
 ## perpendicular belt crossing the line regardless of smart_belt_building (Bug #17).
 func _obstacle(tile: Vector2i, dir: int) -> bool:
 	var pos := Vector2(tile) + Vector2(0.5, 0.5)
-	if pi._blocked(_proto, pos, Vector2i.ONE):
+	if pi._blocked(_proto, pos, Vector2i.ONE, false, _build_mode()):
 		return true
 	if _perpendicular_belt_rec(pos, dir) != null:
 		return true
@@ -806,14 +952,10 @@ func _send(item: String, tile: Vector2i, dir: int, size := Vector2i.ONE) -> void
 	_send_at(item, _aim(tile, size), dir)
 
 
-## The mod snaps to the grid: aim at the footprint's centre.
+## The mod snaps to the grid: aim at the footprint's centre (backed by BlueprintPreviewNative).
 static func _aim(tile: Vector2i, size: Vector2i) -> Vector2:
-	var at := Vector2(tile) + Vector2(0.5, 0.5)
-	if size.x % 2 == 0:
-		at.x = float(tile.x)
-	if size.y % 2 == 0:
-		at.y = float(tile.y)
-	return at
+	var nat := _native()
+	return nat.call("drag_aim", tile, size) if nat != null else Vector2(tile) + Vector2(0.5, 0.5)
 
 
 func _send_at(item: String, at: Vector2, dir: int) -> void:
@@ -821,6 +963,10 @@ func _send_at(item: String, at: Vector2, dir: int) -> void:
 	var cmd := {"t": "build", "item": item, "x": pi.wire(at.x), "y": pi.wire(at.y), "d": dir}
 	if _ghost:
 		cmd["ghost"] = 1
+		if pi._lmb_super:
+			cmd["bm"] = 2
+		elif pi._lmb_shift and shift_ghost_decon:
+			cmd["bm"] = 1
 	elif (pi.items_left(item) <= 0) if Predicted.spend_fix else (pi.hud.count_of(item) == 0 and item == _item):
 		# A real drag that ran out (I5): it stops, as Factorio's does, instead of going on in ghosts.
 		# L2: out means none left once the builds sent and not yet gone from the inventory shown are
@@ -830,6 +976,8 @@ func _send_at(item: String, at: Vector2, dir: int) -> void:
 			_ran_out = true
 			ActionSounds.refuse(pi.hud, "You have no %s" % item)
 		return
+	if not _ghost and undo_fast_replace:
+		cmd["st"] = _stroke_id
 	if pi._lmb_super:
 		cmd["sf"] = 1  # Ctrl+Shift: super-forced, what's in the way is marked for deconstruction
 	if pi.build_mirror:
@@ -851,7 +999,8 @@ func _send_at(item: String, at: Vector2, dir: int) -> void:
 	var will_place_under := is_under and _can_place_under(proto, under_pos, _ghost, check_cache)
 	var look := _look_turned(item, dir)
 	if not cmd.has("ghost"):
-		pi._remember({"do": "build", "item": item, "x": at.x, "y": at.y, "d": dir})
+		if not (undo_fast_replace and _is_fast_replace(proto, at, dir)):
+			pi._remember({"do": "build", "item": item, "x": at.x, "y": at.y, "d": dir})
 		_spend(item, at, dir, check_cache)
 		_predict_clear(item, at, dir, check_cache)
 		_predict(item, at, dir, look != null, check_cache)
@@ -865,10 +1014,66 @@ func _send_at(item: String, at: Vector2, dir: int) -> void:
 		pi.build_dir = posmod(dir + 8, 16)
 
 
-func _cached_blocked(cache: Dictionary, proto: ProtoDB.EntityProto, pos: Vector2, size: Vector2i, replacing: bool) -> bool:
-	var key := [proto.id, pos, size, replacing]
+func _xprops_of(proto_id: int) -> Dictionary:
+	if pi == null or pi.hud == null or pi.hud.ui == null or pi.hud.ui.model == null:
+		return {}
+	var e = pi.hud.ui.model.eprops.get(proto_id)
+	return e.get("x", {}) if e is Dictionary else {}
+
+
+## Q10: true when a real build of `proto` at `at` will fast-replace an existing real entity of a
+## matching fast_replaceable_group whose prototype id or quality differs from the held build.
+func _is_fast_replace(proto: ProtoDB.EntityProto, at: Vector2, dir: int) -> bool:
+	if proto == null or pi == null or pi.world == null:
+		return false
+	var size := _snapped_size(proto, dir)
+	var pos := Vector2(pi._snap(at.x, size.x), pi._snap(at.y, size.y))
+	var area := Rect2(pos - Vector2(size) * 0.5, Vector2(size)).grow(-0.05)
+	if area.size.x <= 0.0 or area.size.y <= 0.0:
+		return false
+	var held_x := _xprops_of(proto.id)
+	var held_fg := str(held_x.get("fg", ""))
+	var held_group := str(REPLACE_GROUPS.get(proto.type, "")) if held_fg == "" else ""
+	var held_q := str(pi.cursor_quality)
+	if held_q == "":
+		held_q = "normal"
+	for r: WorldMirror.Rec in pi.world.entities_overlapping(area):
+		if r.extra.has("gh") or r.extra.has("hid"):
+			continue
+		var other: ProtoDB.EntityProto = pi.world.protos.entity(r.proto_id)
+		if other == null or other.type in ["entity-ghost", "tile-ghost", "resource"]:
+			continue
+		var type_compat := other.type == proto.type \
+			or ((other.type == "container" or other.type == "logistic-container") \
+				and (proto.type == "container" or proto.type == "logistic-container"))
+		if not type_compat:
+			continue
+		var other_fg := str(_xprops_of(other.id).get("fg", ""))
+		var same_group := held_fg != "" and held_fg == other_fg
+		if not same_group and held_fg == "" and other_fg == "":
+			same_group = (held_group != "" and str(REPLACE_GROUPS.get(other.type, "")) == held_group) \
+				or (other.type == proto.type and (other.tile_size == proto.tile_size \
+					or (other.tile_size.x == proto.tile_size.y and other.tile_size.y == proto.tile_size.x)))
+		if not same_group:
+			continue
+		var belt_group := held_fg == "transport-belt" or held_group == "belt"
+		if not belt_group:
+			var same_size := other.tile_size == proto.tile_size \
+				or (other.tile_size.x == proto.tile_size.y and other.tile_size.y == proto.tile_size.x)
+			if not same_size or r.pos.distance_to(pos) >= 0.75:
+				continue
+		var other_q := str(r.extra.get("q", "normal"))
+		if other_q == "":
+			other_q = "normal"
+		if other.id != proto.id or other_q != held_q:
+			return true
+	return false
+
+
+func _cached_blocked(cache: Dictionary, proto: ProtoDB.EntityProto, pos: Vector2, size: Vector2i, replacing: bool, mode := 0) -> bool:
+	var key := [proto.id, pos, size, replacing, mode]
 	if not cache.has(key):
-		cache[key] = pi._blocked(proto, pos, size, replacing)
+		cache[key] = pi._blocked(proto, pos, size, replacing, mode)
 	return bool(cache[key])
 
 
@@ -911,10 +1116,8 @@ func _spend(item: String, at: Vector2, dir: int, check_cache := {}) -> void:
 
 
 static func _snapped_size(proto: ProtoDB.EntityProto, dir: int) -> Vector2i:
-	var size: Vector2i = proto.tile_size
-	if dir == 4 or dir == 12:
-		size = Vector2i(size.y, size.x)
-	return size
+	var nat := _native()
+	return nat.call("drag_size_for", proto.tile_size, dir) if nat != null else proto.tile_size
 
 
 ## Whether an underground (real or ghost) sent at `pos` will place a piece there, rather than
@@ -928,7 +1131,8 @@ func _can_place_under(proto: ProtoDB.EntityProto, pos: Vector2, ghost: bool, che
 		return false
 	if not ghost and not pi._bridge_reach(pos):
 		return false
-	if not (ghost and pi._lmb_super) and _cached_blocked(check_cache, proto, pos, Vector2i.ONE, true):
+	var bm := 2 if (ghost and pi._lmb_super) else (1 if (ghost and pi._lmb_shift and shift_ghost_decon) else 0)
+	if bm < 2 and _cached_blocked(check_cache, proto, pos, Vector2i.ONE, true, bm):
 		return false
 	var existing: WorldMirror.Rec = pi.world.pick(pos)
 	if existing != null and existing.pos.distance_squared_to(pos) < 0.01:

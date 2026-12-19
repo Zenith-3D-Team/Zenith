@@ -271,12 +271,39 @@ cfg_before = cr_inspect(
 )
 check(int(cfg_before[1]) > 50 and int(cfg_before[2]) > 50,
       f"pre-configure splitter + downstream > 50: {list(cfg_before.values())}")
+CR_SCORES = "return {bs.cert.sub[a1] and bs.cert.sub[a1].score, bs.cert.sub[a2] and bs.cert.sub[a2].score}"
+# circuit_ev_034 (0.3.3 default): pasting a splitter's own unchanged settings is a no-op (settings signature unchanged),
+# so certainty is kept; a paste that changes a setting drops the splitter + downstream to 50.
+cd_noop0 = int(g.package.loaded["scripts.change_detect"].counts.paste_noop_skipped or 0)
 F["raise"]("on_entity_settings_pasted", lua.table_from({"source": sp_drop, "destination": sp_drop}))
-cfg_scores = cr_inspect(
-    "return {bs.cert.sub[a1] and bs.cert.sub[a1].score, bs.cert.sub[a2] and bs.cert.sub[a2].score}",
-    sp_drop_sid, sp_down_sid,
-)
-check(cfg_scores[1] == 50 and cfg_scores[2] == 50, f"configure_listeners drops splitter + downstream to 50: {list(cfg_scores.values())}")
+noop_scores = cr_inspect(CR_SCORES, sp_drop_sid, sp_down_sid)
+cd_noop1 = int(g.package.loaded["scripts.change_detect"].counts.paste_noop_skipped or 0)
+check(int(noop_scores[1]) > 50 and int(noop_scores[2]) > 50 and cd_noop1 > cd_noop0,
+      f"circuit_ev_034: an unchanged settings paste keeps certainty: {list(noop_scores.values())}, noop {cd_noop0}->{cd_noop1}")
+sp_drop.splitter_output_priority = "left"
+F["raise"]("on_entity_settings_pasted", lua.table_from({"source": sp_drop, "destination": sp_drop}))
+cfg_scores = cr_inspect(CR_SCORES, sp_drop_sid, sp_down_sid)
+check(cfg_scores[1] == 50 and cfg_scores[2] == 50,
+      f"configure_listeners (circuit_ev_034): a changed paste drops splitter + downstream to 50: {list(cfg_scores.values())}")
+# Legacy (circuit_ev_034 off, the "Zenith (belt v1)" launch file's setting): any paste drops them, unchanged or not.
+sp_drop_l = spawn("splitter", CR_X - 20, CR_Y + 40, force="player", direction=2, lines=8)
+sp_down_l = spawn("transport-belt", CR_X - 19, CR_Y + 40, force="player", direction=2)
+F.link_belts(sp_drop_l, sp_down_l)
+F["raise"]("on_built_entity", lua.table_from({"entity": sp_drop_l}))
+F["raise"]("on_built_entity", lua.table_from({"entity": sp_down_l}))
+cr_run_ticks(12, hello_a={**CR_HELLO, "sp": 1, "hp": 1, "sq": 1, "spl": 1, "ss": 1, "spm": 1})
+sp_drop_l_sid, sp_down_l_sid = cr_sub_sid(sp_drop_l.unit_number), cr_sub_sid(sp_down_l.unit_number)
+cfg_l_before = cr_inspect(CR_SCORES, sp_drop_l_sid, sp_down_l_sid)
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "circuit_ev_034 off"}))
+F["raise"]("on_entity_settings_pasted", lua.table_from({"source": sp_drop_l, "destination": sp_drop_l}))
+cfg_l = cr_inspect(CR_SCORES, sp_drop_l_sid, sp_down_l_sid)
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "circuit_ev_034 default"}))
+check(int(cfg_l_before[1]) > 50 and int(cfg_l_before[2]) > 50 and cfg_l[1] == 50 and cfg_l[2] == 50,
+      f"configure_listeners drops splitter + downstream to 50: {list(cfg_l_before.values())} -> {list(cfg_l.values())}")
+for e_l in (sp_down_l, sp_drop_l):
+    F["raise"]("script_raised_destroy", lua.table_from({"entity": e_l}))
+    e_l.destroy()
+cr_run_ticks(2, hello_a={**CR_HELLO, "sp": 1, "hp": 1, "sq": 1, "spl": 1, "ss": 1, "spm": 1})
 
 # Test gre u=1 (keepalive ignored) vs gre u=0 (drift += 1, fail_streak=1, gr dispatch!).
 gid_test = chain_gid
@@ -539,9 +566,325 @@ g.next, g.pairs = cr_raw_next, cr_raw_pairs
 F.on_load()
 g.package.loaded["scripts.belt_sim"].reset()
 check(cr_inspect("return storage.f3d.bs == nil"), "M.reset clears bs and cert cleanly")
-for name in ("cert_reads", "cert_ceil", "cert_p", "cert_confirm", "cert_high", "cert_units", "cert_reserve",
+
+# 6. 8-client MP test (`cr=1` mixed with plain clients, per-client `b.cert` isolation).
+fresh_world()
+F.multiplayer = True
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
+for o in ("grp on", "grp_sum on", "grp_read on", "cert_reads on", "cert_confirm 6", "cert_units 60", "cert_high 850"):
+    cr_opt(o)
+
+mp8_ports = [CLIENT_PORT] + [CLIENT_PORT + 200 + i for i in range(1, 8)]
+mp8_cr = {mp8_ports[i]: (i % 2 == 0) for i in range(8)}
+for idx, port in enumerate(mp8_ports):
+    base = CR_HELLO if mp8_cr[port] else CR_PLAIN
+    send({**base, "sid": f"mp8-{idx}", "w": 0}, port=port)
+tick(1)
+for idx, port in enumerate(mp8_ports):
+    base = CR_HELLO if mp8_cr[port] else CR_PLAIN
+    send({**base, "sid": f"mp8-{idx}", "w": 1}, port=port)
+    send({"t": "focus", "x": fixed(CR_X + idx * 0.25), "y": fixed(CR_Y), "r": 48}, port=port)
+    send({"t": "bfar", "r": 0, "n": 48, "m": 0}, port=port)
+tick(6)
+F.take_sent()
+
+mp8_chain = [spawn("transport-belt", CR_X + i, CR_Y, force="player", direction=2) for i in range(4)]
+for i in range(3):
+    F.link_belts(mp8_chain[i], mp8_chain[i + 1])
+for b in mp8_chain:
+    F["raise"]("on_built_entity", lua.table_from({"entity": b}))
+F.put_on_belt(mp8_chain[0], 1, "iron-plate", 0.5, 49801)
+
+mp8_wbs = {p: [] for p in mp8_ports}
+for t_step in range(72):
+    if (t_step + 1) % 40 == 0:
+        for idx, port in enumerate(mp8_ports):
+            base = CR_HELLO if mp8_cr[port] else CR_PLAIN
+            send({**base, "sid": f"mp8-{idx}", "w": 1}, port=port)
+    tick(1)
+    for item in F.take_sent().values():
+        p, data = int(item[1]), sent_data(item)
+        for msg in protocol.split_datagram(data):
+            for prob in protocol.problems(msg):
+                check(False, f"49_cert_reads mp8 protocol problem ({p}): {prob}")
+            if msg.get("t") == "wb" and p in mp8_wbs:
+                mp8_wbs[p].append(msg)
+
+mp8_state_probe = lua.eval("""
+function(ports)
+  local s = package.loaded['scripts.session']
+  local out = {}
+  s.each_client(function()
+    local c = storage.f3d.client
+    local b = storage.f3d.bs
+    if c and c.port then
+      out[c.port] = {
+        has_cert = (b ~= nil and b.cert ~= nil),
+        drift = b and b.cert and b.cert.drift or -1,
+        checks = b and b.cert and b.cert.checks or -1,
+      }
+    end
+  end)
+  return out
+end
+""")
+mp8_states = mp8_state_probe(lua.table_from(mp8_ports))
+check(len(list(mp8_states.keys())) == 8, f"8-client MP: all 8 clients active in session (got {len(list(mp8_states.keys()))})")
+for port in mp8_ports:
+    st = mp8_states[port]
+    if mp8_cr[port]:
+        check(st is not None and bool(st["has_cert"]) is True and int(st["checks"]) > 0,
+              f"8-client MP: cr=1 port {port} has b.cert and checks ({st})")
+        check(len(mp8_wbs[port]) >= 1 and all("cr" in m for m in mp8_wbs[port]),
+              f"8-client MP: cr=1 port {port} receives wb.cr ({len(mp8_wbs[port])})")
+    else:
+        check(st is not None and bool(st["has_cert"]) is False,
+              f"8-client MP: plain port {port} keeps b.cert == nil ({st})")
+        check(len(mp8_wbs[port]) >= 1 and all("cr" not in m for m in mp8_wbs[port]),
+              f"8-client MP: plain port {port} gets NO wb.cr ({len(mp8_wbs[port])})")
+
+# Isolate bre to one cr=1 client (port[2]): only its drift changes; other cr=1 clients stay drift==0.
+target_mp8_port = mp8_ports[2]
+send({"t": "bre", "l": [int(mp8_chain[0].unit_number) * 8 + 1]}, port=target_mp8_port)
+mp8_after_bre = mp8_state_probe(lua.table_from(mp8_ports))
+for port in mp8_ports:
+    if mp8_cr[port]:
+        if port == target_mp8_port:
+            check(int(mp8_after_bre[port]["drift"]) >= 1,
+                  f"8-client MP: bre isolation on target port {port} (expected drift>=1, got {mp8_after_bre[port]['drift']})")
+        else:
+            check(int(mp8_after_bre[port]["drift"]) == 0,
+                  f"8-client MP: bre isolation on peer port {port} (expected drift=0, got {mp8_after_bre[port]['drift']})")
+
+# 7. Belt v2 non-`gs` (`cr=1` only, `pc` -> `bre` -> `on_bre`) round-trip & N-belt group `cert_units` cap.
+fresh_world()
+F.multiplayer = False
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
+for o in ("grp on", "grp_sum off", "grp_read off", "cert_reads on", "cert_confirm 6", "cert_units 40", "cert_high 850"):
+    cr_opt(o)
+
+CR_V2_NOGS = {"t": "hello", "v": 1, "sid": "cert-v2-nogs", "w": 0, "b": 1, "bin": 8,
+              "bl": 1, "bs": 1, "lg": 1, "sp": 1, "ef": 1, "cr": 1}
+send(CR_V2_NOGS)
+tick(1)
+send({**CR_V2_NOGS, "w": 1})
+send({"t": "focus", "x": fixed(CR_X + 8), "y": fixed(CR_Y), "r": 48})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+tick(6)
+F.take_sent()
+
+nogs_chain = [spawn("transport-belt", CR_X + i, CR_Y, force="player", direction=2) for i in range(16)]
+for i in range(15):
+    F.link_belts(nogs_chain[i], nogs_chain[i + 1])
+for i, b in enumerate(nogs_chain):
+    F["raise"]("on_built_entity", lua.table_from({"entity": b}))
+    F.put_on_belt(b, 1, "iron-plate", 0.5, 49900 + i)
+
+# Tick until loaded + cert dispatches `pc` across multiple ticks without bursting all 16 belts in 1 tick.
+nogs_pc_counts_per_tick = []
+nogs_pc_keys = set()
+nogs_gid = None
+for _ in range(40):
+    tick(1)
+    tick_pc_units = set()
+    for item in F.take_sent().values():
+        _, data = int(item[1]), sent_data(item)
+        for msg in protocol.split_datagram(data):
+            for prob in protocol.problems(msg):
+                check(False, f"49_cert_reads nogs protocol problem: {prob}")
+            if msg.get("t") == "bs" and msg.get("pc"):
+                pc = msg["pc"]
+                for j in range(0, len(pc), 7):
+                    k = int(pc[j])
+                    nogs_pc_keys.add(k)
+                    tick_pc_units.add((k - 1) // 8)
+    if tick_pc_units:
+        nogs_pc_counts_per_tick.append(len(tick_pc_units))
+    if nogs_gid is None:
+        nogs_gid = cr_inspect("local k = next(bs.grp and bs.grp.mem or {}); return k")
+
+check(nogs_gid is not None and int(nogs_gid) > 0, f"v2 non-gs: 16-belt chain grouped (gid={nogs_gid})")
+check(len(nogs_pc_counts_per_tick) >= 2 and max(nogs_pc_counts_per_tick) <= 7,
+      f"v2 non-gs: grouped drift_check capped by cert_units across ticks (belts/tick={nogs_pc_counts_per_tick})")
+check(len(nogs_pc_keys) >= 16, f"v2 non-gs: pc emitted across group lanes ({len(nogs_pc_keys)} lanes)")
+
+# Confirm group lifts past initial 150, then send `bre` -> `on_bre` drops score to 50 and re-verifies via `pc`.
+cr_run_ticks(16, hello_a={**CR_V2_NOGS, "w": 1})
+pre_bre_nogs = cr_inspect("local s = bs.cert.sub[a1]; return s and {s.score, bs.cert.drift}", int(nogs_gid))
+check(int(pre_bre_nogs[1]) > 150, f"v2 non-gs: non-gs group confirms above 150 (score={pre_bre_nogs[1]})")
+
+bre_key = int(nogs_chain[0].unit_number) * 8 + 1
+send({"t": "bre", "l": [bre_key]})
+after_bre_nogs = cr_inspect("local s = bs.cert.sub[a1]; return s and {s.score, s.fail_streak, bs.cert.drift}", int(nogs_gid))
+check(int(after_bre_nogs[1]) == 50 and int(after_bre_nogs[2]) == 1 and int(after_bre_nogs[3]) > int(pre_bre_nogs[2]),
+      f"v2 non-gs: bre -> on_bre drops group score to 50, fail_streak=1, drift+=subjects ({list(after_bre_nogs.values())})")
+
+reverify_msgs, _ = cr_run_ticks(24, hello_a={**CR_V2_NOGS, "w": 1})
+reverify_pc = [m for m in reverify_msgs if m.get("t") == "bs" and m.get("pc")]
+after_reverify_nogs = cr_inspect("local s = bs.cert.sub[a1]; return s and {s.score, s.fail_streak}", int(nogs_gid))
+check(len(reverify_pc) >= 1 and int(after_reverify_nogs[1]) > 50 and int(after_reverify_nogs[2]) == 0,
+      f"v2 non-gs: re-verifies via pc and confirms after bre (pc_msgs={len(reverify_pc)}, post={list(after_reverify_nogs.values())})")
+
+# Downstream uncertainty propagation & cert_v2 watch_order gating check.
+fresh_world()
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
+for o in ("grp on", "grp_sum off", "grp_read off", "cert_reads on", "cert_v2 on", "cert_confirm 6", "cert_high 850", "hrun_compress on"):
+    cr_opt(o)
+send({**CR_V2_NOGS, "bin": 10, "w": 0, "gh": 1} if BINARY else {**{k: v for k, v in CR_V2_NOGS.items() if k != "bin"}, "w": 0, "gh": 1})
+tick(1)
+send({**CR_V2_NOGS, "bin": 10, "w": 1, "gh": 1} if BINARY else {**{k: v for k, v in CR_V2_NOGS.items() if k != "bin"}, "w": 1, "gh": 1})
+send({"t": "focus", "x": fixed(CR_X), "y": fixed(CR_Y), "r": 48})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+v2_bus = [spawn("transport-belt", CR_X + i, CR_Y, force="player", direction=4) for i in range(4)]
+for i in range(3):
+    F.link_belts(v2_bus[i], v2_bus[i + 1])
+    for j in range(4):
+        F.put_on_belt(v2_bus[i], 1, "iron-plate", 0.125 + 0.25 * j, 49800 + i * 4 + j)
+for j in range(4):
+    F.put_on_belt(v2_bus[3], 1, "iron-plate", 0.125 + 0.25 * j, 49820 + j)
+v2_dn = spawn("splitter", CR_X + 4, CR_Y, force="player", direction=4, lines=8)
+F.link_belts(v2_bus[3], v2_dn)
+for ent in v2_bus + [v2_dn]:
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+cr_run_ticks(90, hello_a={**(CR_V2_NOGS if not BINARY else {**CR_V2_NOGS, "bin": 10}), "w": 1, "gh": 1} if BINARY else {**{k: v for k, v in CR_V2_NOGS.items() if k != "bin"}, "w": 1, "gh": 1})
+v2_gid = int(cr_inspect("return next(bs.grp and bs.grp.hr or {}) or 0"))
+v2_cov = cr_inspect("local s = bs.cert.sub[a1]; return s and {s.cov, s.score} or {0, 0}", v2_gid)
+v2_dn_pre = cr_inspect("local s = bs.cert.sub[-a1]; return s and {s.score, s.iv or 0} or {0, 0}", int(v2_dn.unit_number))
+check(v2_gid > 0 and int(v2_cov[1]) == 1 and int(v2_cov[2]) >= 850,
+      f"cert_v2 HRUN group reaches cov=1 >= cert_high: gid={v2_gid}, cov_score={list(v2_cov.values())}")
+send({"t": "bre", "l": [int(v2_bus[3].unit_number) * 8 + 1]})
+v2_dn_post = cr_inspect("local s = bs.cert.sub[-a1]; return s and {s.score, s.iv or 0} or {0, 0}", int(v2_dn.unit_number))
+check(int(v2_dn_post[1]) <= int(v2_dn_pre[1]) - 250 and int(v2_dn_post[2]) == 12,
+      f"cert_v2 propagates -250 score and iv=12 downstream on bre: pre={list(v2_dn_pre.values())} post={list(v2_dn_post.values())}")
+
+# Regression (Repair D): non-packed verify_belt_tiered emits pf, recursive force catch_up propagates, and cert_ceil defaults to 48.
+cr_opt("cert_ceil default")
+cr_ceil_def = int(g.package.loaded["scripts.belt_sim_options"].OPTIONS["cert_ceil"])
+check(cr_ceil_def == 48, f"cert_ceil default tightened to 48 ticks (got {cr_ceil_def})")
+np_b = spawn("transport-belt", CR_X + 10, CR_Y + 6, force="player", direction=4)
+np_b2 = spawn("transport-belt", CR_X + 11, CR_Y + 6, force="player", direction=4)
+F.link_belts(np_b, np_b2)
+F.put_on_belt(np_b, 1, "iron-plate", 0.10, 49901)
+F.put_on_belt(np_b, 1, "iron-plate", 0.80, 49902)
+F["raise"]("script_raised_built", lua.table_from({"entity": np_b}))
+F["raise"]("script_raised_built", lua.table_from({"entity": np_b2}))
+cr_opt("cert_ceil 4")
+cr_run_ticks(6, hello_a={**CR_V2_NOGS, "bin": 10, "w": 1, "gh": 1} if BINARY else {**{k: v for k, v in CR_V2_NOGS.items() if k != "bin"}, "w": 1, "gh": 1})
+np_sid = cr_sub_sid(np_b.unit_number)
+cr_inspect(
+    "local s = bs.cert.sub[a1]; if s then s.score = 900; s.fail_streak = 0 end; "
+    "bs.wake[a2] = nil; bs.iset[a2] = nil; bs.oset[a2] = nil",
+    np_sid, int(np_b.unit_number),
+)
+cr_msgs_pf, _ = cr_run_ticks(8, hello_a={**CR_V2_NOGS, "bin": 10, "w": 1, "gh": 1} if BINARY else {**{k: v for k, v in CR_V2_NOGS.items() if k != "bin"}, "w": 1, "gh": 1})
+np_key = int(np_b.unit_number) * 8 + 1
+np_pf = [m.get("pf", []) for m in cr_msgs_pf if m.get("t") == "bs" and m.get("pf")]
+check(any(np_key in pf[0::5] for pf in np_pf), f"verify_belt_tiered emits pf on non-packed occupied lane {np_key}: {np_pf}")
+# Force recursive catch_up through np_b -> np_b2 under cert_reads on.
+F.put_on_belt(np_b2, 1, "iron-plate", 0.50, 49903)
+t0_b2 = int(cr_inspect("return bs.lanes[a1] and bs.lanes[a1][5] or 0", int(np_b2.unit_number) * 8 + 1))
+tick(2)
+cr_inspect("local b = storage.f3d.bs; local lr = b.lanes[a2 * 8 + 1]; if lr then lr[5] = 0 end; "
+           "package.loaded['scripts.belt_sim_read'].catch_up(b, a1, 300, nil, 0, nil, true)",
+           int(np_b.unit_number), int(np_b2.unit_number))
+t1_b2 = int(cr_inspect("return bs.lanes[a1] and bs.lanes[a1][5] or 0", int(np_b2.unit_number) * 8 + 1))
+check(t1_b2 > t0_b2, f"catch_up passes force recursively through chain under cert_reads ({t0_b2} -> {t1_b2})")
+
+# 8. cert_v2 skip_watch exclusions (END_SINK / b.ef.lanes, immediate splitter outputs, recent drift) & <= 12-18t drift recovery.
+fresh_world()
+g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
+g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
+for o in ("grp on", "grp_sum off", "grp_read off", "hrun_compress on", "cert_reads on", "cert_v2 on",
+          "cert_confirm 6", "cert_high 850", "cert_ceil default", "edge_flow on", "edge_flow_dead on"):
+    cr_opt(o)
+h_ex = {**CR_V2_NOGS, "bin": 10, "w": 0, "gh": 1} if BINARY else {**{k: v for k, v in CR_V2_NOGS.items() if k != "bin"}, "w": 0, "gh": 1}
+send(h_ex)
+tick(1)
+send({**h_ex, "w": 1})
+send({"t": "focus", "x": fixed(CR_X), "y": fixed(CR_Y), "r": 48})
+send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+tick(6)
+F.take_sent()
+
+ex_sp = spawn("splitter", CR_X, CR_Y, force="player", direction=4, lines=8)
+ex_out = spawn("transport-belt", CR_X + 1, CR_Y, force="player", direction=4)
+F.link_belts(ex_sp, ex_out)
+ex_sink = spawn("loader", CR_X + 6, CR_Y, force="player", direction=4, type="input")
+for ent in (ex_sp, ex_out, ex_sink):
+    F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+F.put_on_belt(ex_sink, 1, "iron-plate", 0.125, 49951)
+cr_run_ticks(30, hello_a={**h_ex, "w": 1})
+
+# Even if subjects reach cov=1, score=950, quiet lr[7]=4, skip_watch MUST return false for immediate splitter output & END_SINK / b.ef.lanes!
+ex_flags = cr_inspect(
+    "local cert_m = package.loaded['scripts.belt_sim'].cert; "
+    "local function force_ready(u) "
+    "  local sid = (bs.grp and bs.grp.gid and bs.grp.gid[u * 8 + 1]) or -u; "
+    "  local s = bs.cert.sub[sid]; "
+    "  if s then s.cov = 1; s.score = 950; s.fail_streak = 0; s.dirty_t = 0; s.pend_t = nil; s.drift_t = nil end; "
+    "  bs.wake[u] = nil; bs.iset[u] = nil; bs.oset[u] = nil; "
+    "  for i = 1, 8 do local lr = bs.lanes[u * 8 + i]; if lr then lr[7] = 4; lr[8] = nil end end "
+    "end; "
+    "force_ready(a1); force_ready(a2); "
+    "local skip_out = cert_m.skip_watch(bs, a1); "
+    "local skip_sink = cert_m.skip_watch(bs, a2); "
+    "return { skip_out, skip_sink }",
+    int(ex_out.unit_number), int(ex_sink.unit_number),
+)
+check(ex_flags[1] is False and ex_flags[2] is False,
+      f"cert_v2 skip_watch never skips immediate splitter output or END_SINK loader: {list(ex_flags.values())}")
+
+# Plain bus belt with cov=1, score=950 IS skipped until bre (cert_drift) demotes it & keeps skip_watch=false + checks within <= 12-18t!
+ex_solo = spawn("transport-belt", CR_X + 12, CR_Y + 6, force="player", direction=4)
+F.put_on_belt(ex_solo, 1, "iron-plate", 0.125, 49960)
+F["raise"]("script_raised_built", lua.table_from({"entity": ex_solo}))
+cr_run_ticks(30, hello_a={**h_ex, "w": 1})
+u_solo = int(ex_solo.unit_number)
+pre_bus = cr_inspect(
+    "local cert_m = package.loaded['scripts.belt_sim'].cert; "
+    "local g = bs.grp; local seen = {}; local sids = {}; "
+    "for i = 1, 8 do local gid = g and g.gid and g.gid[a1 * 8 + i]; "
+    "  if gid and bs.cert.sub[gid] and not seen[gid] then seen[gid] = true; sids[#sids + 1] = gid end end; "
+    "if bs.cert.sub[-a1] then sids[#sids + 1] = -a1 end; "
+    "for _, sid in ipairs(sids) do "
+    "  local s = bs.cert.sub[sid]; "
+    "  s.cov = 1; s.score = 950; s.iv = 48; s.fail_streak = 0; s.dirty_t = 0; s.pend_t = nil; s.drift_t = nil "
+    "end; "
+    "bs.wake[a1] = nil; bs.iset[a1] = nil; bs.oset[a1] = nil; "
+    "for i = 1, 8 do local lr = bs.lanes[a1 * 8 + i]; if lr then lr[7] = 4; lr[8] = nil end end; "
+    "return { sids[1], cert_m.skip_watch(bs, a1), bs.cert.sub[sids[1]].check_t }",
+    u_solo,
+)
+solo_sid = int(pre_bus[1])
+check(pre_bus[2] is True, f"certified clean plain belt is skipped before drift (skip={pre_bus[2]})")
+
+# Inject gov.p = 8 (blocks Step 3 spare-budget) and set check_t = now so Step 2 cert_ceil (48t) would NOT fire for 48t,
+# then trigger bre -> must demote immediately (score=50, iv=12, cov=0, skip_watch=false) and dispatch check within <= 12-18t!
+cr_inspect("storage.f3d_gov = { p = 8, last_rep = game.tick + 1000, hold_up = 1800, low_for = 0, high_for = 0, raised = 0, lowered = 0, slow_for = 0, pb_s = 0, pb_n = 0 }; "
+           "bs.cert.sub[a1].check_t = game.tick", solo_sid)
+t_bre0 = int(g.game.tick)
+send({"t": "bre", "l": [u_solo * 8 + 1]})
+post_bre = cr_inspect(
+    "local cert_m = package.loaded['scripts.belt_sim'].cert; "
+    "local s = bs.cert.sub[a1]; "
+    "return { s.score, s.iv, s.cov, cert_m.skip_watch(bs, a2), bs.wake[a2] == true, s.check_t }",
+    solo_sid, u_solo,
+)
+check(int(post_bre[1]) == 50 and int(post_bre[2]) == 12 and int(post_bre[3]) == 0
+      and post_bre[4] is False and post_bre[5] is True,
+      f"cert_drift immediately demotes (score=50, iv=12, cov=0), unskips, wakes belt: {list(post_bre.values())}")
+cr_run_ticks(18, hello_a={**h_ex, "w": 1})
+post_chk = int(cr_inspect("return bs.cert.sub[a1].check_t", solo_sid))
+check(post_chk > t_bre0 and post_chk - t_bre0 <= 18,
+      f"cert_drift re-verifies within <= 18 ticks even under gov.p=8 (dt={post_chk - t_bre0})")
+lua.execute("storage.f3d_gov = nil")
+
+for name in ("cert_reads", "cert_v2", "cert_ceil", "cert_p", "cert_confirm", "cert_high", "cert_units", "cert_reserve",
              "grp", "grp_sum", "grp_read", "sched", "sched_send", "sched_noread", "sched_loader",
-             "hand_puts", "split_quiet"):
+             "hand_puts", "split_quiet", "hrun_compress", "edge_flow", "edge_flow_dead"):
     cr_opt(name + " default")
 tick(2)
 F.multiplayer = cr_mp_was

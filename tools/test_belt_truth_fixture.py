@@ -152,7 +152,7 @@ class TestFormats(unittest.TestCase):
         self.assertIn("local DELTA = 1", lua)
         self.assertIn("local FOLLOW = 23.2", lua)
         self.assertIn('"d":1', lua)
-        self.assertIn("row[#row + 1] = -1", lua)
+        self.assertIn("row_out[rn] = -1", lua)
 
 
 @unittest.skipUnless(C.USE_NP, "the compact truth needs numpy")
@@ -500,6 +500,23 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(F.replay_cap(None, 9000), 30)
         self.assertEqual(F.replay_cap(None, 30000), 63)  # (raised to stay under 8 minutes)
         self.assertEqual(F.replay_cap(0, 30000), 0)
+        import belt_truth_run as R
+        # --replay-pace: fast only with the job lockstep, else recorded with a reason
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            ns = R.parse(["--fixture", "x"])
+            self.assertEqual(ns.replay_pace, "fast")
+            self.assertEqual(F.replay_pace(ns, d, [])[0], "recorded")  # (no stream.bin.jobs)
+            pathlib.Path(d, "stream.bin.jobs").write_text("0 0 1")
+            self.assertEqual(F.replay_pace(ns, d, []), ("fast", ""))
+            self.assertEqual(F.replay_pace(ns, d, ["--belt-replay-lockstep=off"])[0], "recorded")
+            self.assertEqual(F.replay_pace(R.parse(["--fixture", "x", "--replay-pace", "recorded"]), d, []), ("recorded", ""))
+        # a replay's KB/s is per recorded game second, whatever its wall clock
+        with tempfile.TemporaryDirectory() as d:
+            u = pathlib.Path(d, "udp.jsonl")
+            u.write_text(json.dumps({"us": 1500000, "b": 61440, "m": {"bs": 1}}))
+            fr = [(0, 0, None, None, 1000), (1, 60, None, None, 2000), (2, 120, None, None, 3000)]
+            self.assertEqual(R.bs_rates(u, fr, [["s0", -1]], 0, 120, per_tick=True), {"s0": 30.0})
 
     def test_presets(self):
         for name in ("bus-stand", "bus-walk", "bus-splitters", "track"):
@@ -548,6 +565,26 @@ class TestOptions(unittest.TestCase):
             self.assertEqual(r_rad.follow_box("save"), (10.0, 10.0))
             self.assertEqual(r_rad.follow("save"), 10.0)
             self.assertEqual(r_rad.rects()["save"], (-120.0, -36.0, -20.0, -16.0))
+        finally:
+            R.set_ports(36900)
+
+    def test_with_spike_log_args_and_cli(self):
+        import belt_truth_run as R
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td)
+            want_path = "--spike-log-path=%s" % (out.resolve() / "spikes.log").as_posix()
+            self.assertEqual(R.with_spike_log_args([], out, "on"), ["--spike-log", want_path])
+            self.assertEqual(R.with_spike_log_args([], out, "off"), [])
+            self.assertEqual(R.with_spike_log_args([], out, "20"), ["--spike-log=20", want_path])
+            # Caller threshold preserved even when spike_opt is off; path still added if omitted
+            self.assertEqual(R.with_spike_log_args(["--spike-log=15"], out, "off"), ["--spike-log=15", want_path])
+            # Caller explicit path preserved
+            custom = ["--spike-log=15", "--spike-log-path=/custom/spikes.log"]
+            self.assertEqual(R.with_spike_log_args(custom, out, "on"), custom)
+        try:
+            self.assertEqual(R.parse([]).spike_log, "on")
+            self.assertEqual(R.parse(["--spike-log", "off"]).spike_log, "off")
+            self.assertEqual(R.parse(["--spike-log", "25"]).spike_log, "25")
         finally:
             R.set_ports(36900)
 

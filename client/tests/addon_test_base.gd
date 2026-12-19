@@ -233,6 +233,7 @@ class FakeChunk extends RefCounted:
 
 class FakeWorld extends Node:
 	signal entities_changed(chunk: Vector2i)
+	signal cliff_changed(chunk: Vector2i)
 	var chunks := {}
 	var protos := FakeProtos.new()
 	var view_cone := false

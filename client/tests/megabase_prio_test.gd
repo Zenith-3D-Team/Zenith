@@ -12,6 +12,7 @@ const FluidsPowerScript := preload("res://scripts/world/fluids_power.gd")
 const AltOverlayScript := preload("res://scripts/ui/factorio/alt_overlay.gd")
 const FxScript := preload("res://scripts/fx/fx.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 
 var passes := 0
 var fails := 0
@@ -25,7 +26,7 @@ func alt_collect(overlay) -> void:
 		if (overlay.get("_icon_wait") as Dictionary).is_empty():
 			return
 		for job: Array in Kit._icon_jobs.values():
-			while not WorkerThreadPool.is_task_completed(job[0]):
+			while not JobPool.task_done(job[0], "tex"):  # (perf S3: the reads are JobPool jobs of kind "tex")
 				OS.delay_usec(200)
 		overlay._poll_icons_later()
 		overlay.collect()
@@ -217,6 +218,10 @@ func _test_inserter_arms_chunked() -> void:
 	add_child(arms)
 
 	arms._process(1.0 / 60.0)
+	if not arms._rest_dirty.is_empty():
+		# (The resting arms' 300 us a frame budget: a slow first chunk, 225-745 us measured, leaves the second for the
+		# next frame; its upload comes at the next refresh. Still one upload a chunk.)
+		arms._process(1.0)
 	check(arms.rest_count == 2 and arms.rest_buffer.size() == 2 * 3 * 16 and arms.rest_chunk_uploads == 2,
 		"inserter_arms: initial chunked upload produces 2 rest arms (%d, buf=%d, uploads=%d)"
 		% [arms.rest_count, arms.rest_buffer.size(), arms.rest_chunk_uploads])

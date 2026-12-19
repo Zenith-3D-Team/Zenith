@@ -5,6 +5,7 @@ extends Node3D
 ## sheets, character-animations.lua), shown only while it shoots; set_gun() puts that gun in the hand
 ## (the Weapon bone) instead of the pack's pistol (`--rig-gun=pistol` = the pistol, holstered, as before).
 
+const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const CharacterAnim := preload("res://scripts/player/character_anim.gd")
 const CHARACTER_SHADER: Shader = preload("res://shaders/character_rig.gdshader")
 
@@ -16,6 +17,10 @@ const PISTOL_HOLSTER_XFORM := Transform3D(Basis(Vector3.RIGHT, -PI / 2.0), Vecto
 const PISTOL_MUZZLE_LOCAL := Vector3(0.0, 0.167, -0.210)
 const DEFAULT_COLOR := Color(0.869, 0.5, 0.13, 1.0)
 const BLEND_TIME := 0.12
+## Only the skinned engineer's visual loops can be replaced. Exact action keys take
+## precedence over shorthand. The state machine still asks for its canonical names.
+const PACK_LOOPS := {"Idle1": "Idle", "Idle2": "Idle2", "Idle3": "Idle3",
+	"Movement_Forwards": "Walk", "Mining": "Mining"}
 
 const BONE_MAP := {
 	"hips": "Pelvis",
@@ -55,6 +60,8 @@ var _skeleton: Skeleton3D = null
 var _anim_player: AnimationPlayer = null
 var _armor_meshes: Array[MeshInstance3D] = []
 var _masked_mats: Array[ShaderMaterial] = []
+# Optional pack overrides. Keep the normal textures for equipment swaps in either direction.
+var _power_variants: Array[Dictionary] = []
 var _light_mats: Array[ShaderMaterial] = []
 
 var _att_weapon: BoneAttachment3D = null
@@ -76,10 +83,19 @@ var _fall := 0.0
 var _speed := 0.0
 var _run_phase := 0.0
 var _current_anim := ""
+var _pack_loops := {}
+var _loop_rates := {}
 var _idle_name := "Idle1"
 var _idle_cycles := 0
 var _last_anim_pos := 0.0
 var _rest_height := 1.746
+static var _tools_nat: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _tools_nat == null and ClassDB.class_exists(&"PlayerToolsNative"):
+		_tools_nat = ClassDB.instantiate(&"PlayerToolsNative")
+	return _tools_nat
 
 
 ## True when `path` is a .glb or .gltf that carries both a skin and at least one animation.
@@ -92,15 +108,23 @@ static func is_gltf_character(path: String) -> bool:
 		var f := FileAccess.open(path, FileAccess.READ)
 		if f == null or f.get_length() < 20:
 			return false
-		var magic := f.get_32()
-		var _version := f.get_32()
-		var _total_len := f.get_32()
-		if magic != 0x46546C67:
-			return false
-		var chunk_len := f.get_32()
-		var chunk_type := f.get_32()
-		if chunk_type != 0x4E4F534A or chunk_len <= 0 or chunk_len > int(f.get_length()) - 20:
-			return false
+		var nat := _nat()
+		var chunk_len := -1
+		if nat != null:
+			var hdr := f.get_buffer(20)
+			chunk_len = int(nat.call(&"gltf_check_glb_header", hdr, int(f.get_length())))
+			if chunk_len <= 0:
+				return false
+		else:
+			var magic := f.get_32()
+			var _version := f.get_32()
+			var _total_len := f.get_32()
+			if magic != 0x46546C67:
+				return false
+			chunk_len = f.get_32()
+			var chunk_type := f.get_32()
+			if chunk_type != 0x4E4F534A or chunk_len <= 0 or chunk_len > int(f.get_length()) - 20:
+				return false
 		var text := f.get_buffer(chunk_len).get_string_from_utf8()
 		parsed = JSON.parse_string(text)
 	elif ext == "gltf":
@@ -133,6 +157,14 @@ func load_character(char_path: String, pickaxe_path: String, pistol_path: String
 	var base_dir := char_path.get_base_dir()
 	var mask0 := _load_companion_texture(base_dir, "char_level_0_Mask.png")
 	var mask1 := _load_companion_texture(base_dir, "level_1_mask.png")
+	var light_mask := _load_companion_texture(base_dir, "light_mask.png")
+	var power_mask := _load_companion_texture(base_dir, "power_mask.png")
+	var power_base := _load_companion_texture(base_dir, "power_base.png")
+	var suit_base := _load_companion_texture(base_dir, "power_suit_base.png")
+	var power_suit := _load_companion_texture(base_dir, "power_suit_mask.png")
+	var shell_mask := _load_companion_texture(base_dir, "Armour_Mask.webp")
+	if shell_mask == null:
+		shell_mask = _load_companion_texture(base_dir, "armour_mask.png")
 
 	var meshes: Array[MeshInstance3D] = []
 	_collect_meshes(_root, meshes)
@@ -140,11 +172,18 @@ func load_character(char_path: String, pickaxe_path: String, pistol_path: String
 		mi.extra_cull_margin = 4.0
 		var lname := mi.name.to_lower()
 		var is_armor := lname.contains("level_1") or lname.contains("armour") or lname.contains("armor")
+		var mask := mask0
 		if is_armor:
+			mask = shell_mask if lname in ["zenith_level_2_armour", "zenith_level_3_armour"] else mask1
+			if lname == "zenith_level_2_armour" and light_mask != null:
+				mask = light_mask
 			_armor_meshes.append(mi)
 			mi.visible = _armor_on
-		_convert_mesh_materials(mi, is_armor, mask0, mask1)
+		var heavy := lname == "zenith_level_3_armour"
+		var alternate := power_mask if heavy else (null if is_armor else power_suit)
+		_convert_mesh_materials(mi, mask, alternate, power_base if heavy else suit_base)
 
+	_pack_loops = _loops_for(char_path)
 	_setup_animations()
 	_setup_attachments(pickaxe_path, pistol_path)
 	_compute_rest_height()
@@ -163,6 +202,7 @@ func _clear_loaded() -> void:
 	_anim_player = null
 	_armor_meshes.clear()
 	_masked_mats.clear()
+	_power_variants.clear()
 	_light_mats.clear()
 	_att_weapon = null
 	_att_pickaxe_back = null
@@ -173,6 +213,11 @@ func _clear_loaded() -> void:
 	_muzzle_marker = null
 	_gun_node = null
 	_current_anim = ""
+	_idle_name = "Idle1"
+	_last_anim_pos = 0.0
+	_idle_cycles = 0
+	_pack_loops.clear()
+	_loop_rates.clear()
 
 
 static func _load_gltf_scene(path: String) -> Node3D:
@@ -234,7 +279,8 @@ static func _load_companion_texture(dir_path: String, filename: String) -> Textu
 	return ImageTexture.create_from_image(img)
 
 
-func _convert_mesh_materials(mi: MeshInstance3D, is_armor: bool, mask0: Texture2D, mask1: Texture2D) -> void:
+func _convert_mesh_materials(mi: MeshInstance3D, mask: Texture2D,
+		alternate: Texture2D = null, alternate_base: Texture2D = null) -> void:
 	if mi.mesh == null:
 		return
 	for s in mi.mesh.get_surface_count():
@@ -265,20 +311,57 @@ func _convert_mesh_materials(mi: MeshInstance3D, is_armor: bool, mask0: Texture2
 			sm.set_shader_parameter("emission_color", ecol)
 			sm.set_shader_parameter("emission_energy", 1.0)
 			_light_mats.append(sm)
-		elif is_armor and mask1 != null:
-			sm.set_shader_parameter("mask_tex", mask1)
+		elif mask != null:
+			sm.set_shader_parameter("mask_tex", mask)
 			sm.set_shader_parameter("use_mask_tex", true)
 			_masked_mats.append(sm)
-		elif not is_armor and mask0 != null:
-			sm.set_shader_parameter("mask_tex", mask0)
-			sm.set_shader_parameter("use_mask_tex", true)
-			_masked_mats.append(sm)
+			if alternate != null:
+				_power_variants.append({"mat": sm, "regular": mask, "powered": alternate,
+					"original": std.albedo_texture, "alternate": alternate_base})
 		mi.set_surface_override_material(s, sm)
+
+
+static func _loops_for(path: String) -> Dictionary:
+	var profile := ModelPacks.animation_profile(path, "character")
+	var actions: Dictionary = profile.get("actions", {})
+	var loops := {}
+	for key: String in PACK_LOOPS:
+		var entry: Dictionary = actions.get(key, actions.get(PACK_LOOPS[key], {}))
+		if not entry.is_empty():
+			loops[key] = entry.duplicate()
+	return loops
+
+
+func actions_changed(path: String) -> bool:
+	return _pack_loops != _loops_for(path)
+
+
+## Resolve all sources before installing aliases, so swapping two clips is order-independent.
+## Copy replacements to keep their loop settings separate from the source clips. A missing
+## requested clip leaves the entire default action (including its speed) unchanged.
+func _bind_loops() -> void:
+	if _pack_loops.is_empty() or not _anim_player.has_animation_library(&""):
+		return
+	var library := _anim_player.get_animation_library(&"")
+	var replacements := {}
+	for key: String in _pack_loops:
+		var spec: Dictionary = _pack_loops[key]
+		var source := str(spec.get("clip", ""))
+		if source.is_empty():
+			source = key
+		if not library.has_animation(source):
+			continue
+		if source != key:
+			replacements[key] = library.get_animation(source).duplicate()
+		_loop_rates[key] = float(spec.get("speed", 1.0))
+	for key: String in replacements:
+		library.add_animation(key, replacements[key])
 
 
 func _setup_animations() -> void:
 	if _anim_player == null:
 		return
+	_bind_loops()
 	var loop_names := ["Idle1", "Idle2", "Idle3", "Movement_Forwards", "Pistol Movement", "Mining"]
 	var once_names := ["Pistol_Aim", "Pistol_Fire"]
 	for anim_name in _anim_player.get_animation_list():
@@ -375,11 +458,24 @@ static func _own_layer(node: Node) -> void:
 		_own_layer(child)
 
 
-func set_armor_visible(on: bool) -> void:
+func set_armor_visible(on: bool, item: String = "") -> void:
 	_armor_on = on
+	var powered := on and item in ["power-armor", "power-armor-mk2"]
+	for entry: Dictionary in _power_variants:
+		var mat: ShaderMaterial = entry.mat
+		mat.set_shader_parameter("mask_tex", entry.powered if powered else entry.regular)
+		if entry.alternate != null:
+			mat.set_shader_parameter("albedo_tex", entry.alternate if powered else entry.original)
 	for mi: MeshInstance3D in _armor_meshes:
 		if is_instance_valid(mi):
-			mi.visible = on
+			# The original backpack and headlamp stay on under either shell.
+			match mi.name.to_lower():
+				"zenith_level_2_armour":
+					mi.visible = on and item == "light-armor"
+				"zenith_level_3_armour":
+					mi.visible = on and item in ["heavy-armor", "modular-armor", "power-armor", "power-armor-mk2"]
+				_:
+					mi.visible = on
 
 
 func set_char_color(col: Color) -> void:
@@ -409,6 +505,61 @@ func kick(_strength := 1.0) -> void:
 
 func step(delta: float, distance: float) -> void:
 	if _anim_player == null or _root == null:
+		return
+	var nat := _nat()
+	if nat != null:
+		var st: Dictionary = nat.call(&"gltf_step_math", delta, distance, running, mining, aiming, firing, dead,
+			_speed, _combat, _fire_timer, _fall, _run_phase, footfalls, right_foot)
+		_speed = float(st["speed"])
+		_combat = float(st["combat"])
+		_fire_timer = float(st["fire_timer"])
+		_fall = float(st["fall"])
+		_root.rotation.x = float(st["root_rot_x"])
+		_root.position = st["root_pos"] as Vector3
+		_run_phase = float(st["run_phase"])
+		footfalls = int(st["footfalls"])
+		right_foot = bool(st["right_foot"])
+		stride = float(st["stride"])
+		if dead:
+			if _anim_player.is_playing():
+				_anim_player.pause()
+			_update_tools(false, false)
+			return
+		var hold_pickaxe: bool = bool(st["hold_pickaxe"])
+		var hold_pistol: bool = bool(st["hold_pistol"])
+		var choice: int = int(st["anim_choice"])
+		var rate: float = float(st["anim_rate"])
+		match choice:
+			1:
+				_play_anim("Mining", rate)
+			2:
+				_play_anim("Pistol Movement", rate)
+			3:
+				_play_anim("Movement_Forwards", rate)
+			4:
+				if _anim_player.has_animation("Pistol_Fire"):
+					_play_anim("Pistol_Fire", 1.0)
+				else:
+					_play_anim("Pistol_Aim", 1.0)
+			5:
+				_play_anim("Pistol_Aim", 1.0)
+			_:
+				if _current_anim == _idle_name and _anim_player.is_playing():
+					var pos := _anim_player.current_animation_position
+					if pos + 0.05 < _last_anim_pos:
+						_idle_cycles += 1
+						if _idle_cycles % 5 == 4 and _anim_player.has_animation("Idle2"):
+							_idle_name = "Idle2"
+						elif _idle_cycles % 9 == 8 and _anim_player.has_animation("Idle3"):
+							_idle_name = "Idle3"
+						else:
+							_idle_name = "Idle1"
+					_last_anim_pos = pos
+				else:
+					_idle_name = "Idle1"
+					_last_anim_pos = 0.0
+				_play_anim(_idle_name, 1.0)
+		_update_tools(hold_pickaxe, hold_pistol)
 		return
 	var dt := maxf(delta, 0.0001)
 	var ks := 1.0 - exp(-dt * 10.0)
@@ -490,7 +641,8 @@ func _play_anim(anim_name: String, speed_scale: float) -> void:
 	if _anim_player == null or not _anim_player.has_animation(anim_name):
 		return
 	if _current_anim != anim_name or not _anim_player.is_playing():
-		_anim_player.play(anim_name, BLEND_TIME)
+		# Playback's per-clip multiplier composes with the existing signed movement rate.
+		_anim_player.play(anim_name, BLEND_TIME, float(_loop_rates.get(anim_name, 1.0)))
 		_current_anim = anim_name
 	_anim_player.speed_scale = speed_scale
 
@@ -566,10 +718,22 @@ func point_frame(point_name: String):
 	if idx < 0:
 		return null
 	var skel_xform := _local_xform_of(_skeleton)
+	var nat := _nat()
+	if nat != null:
+		return nat.call(&"gltf_compose_point_frame", skel_xform, _skeleton.get_bone_global_pose(idx), basis, offset)
 	return skel_xform * _skeleton.get_bone_global_pose(idx) * Transform3D(basis, offset)
 
 
 func _local_xform_of(node: Node3D) -> Transform3D:
+	var nat := _nat()
+	if nat != null:
+		var chain: Array = []
+		var cur: Node = node
+		while cur != null and cur != self:
+			if cur is Node3D:
+				chain.append((cur as Node3D).transform)
+			cur = cur.get_parent()
+		return nat.call(&"gltf_local_xform_chain", chain)
 	var xf := Transform3D.IDENTITY
 	var cur: Node = node
 	while cur != null and cur != self:

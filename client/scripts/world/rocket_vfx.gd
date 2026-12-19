@@ -9,6 +9,10 @@ extends Node3D
 
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const Visuals := preload("res://scripts/world/visuals.gd")
+
+static var _shared_native: Variant = null
 
 const ShaftShader := preload("res://shaders/silo_shaft.gdshader")
 const PlumeShader := preload("res://shaders/rocket_plume.gdshader")
@@ -37,8 +41,37 @@ static var _beacon_mesh: SphereMesh
 static var _beacon_mat: StandardMaterial3D
 
 
+## Resolved once per model pack, shared by every shaft using its geometry.
+class ShaftRig:
+	var depth: float
+	var mesh: ArrayMesh
+	var motion: PackedFloat64Array
+	var count: int
+	var angle: float
+	var radius: float
+	var height: float
+	var elevator_scale: float
+
+	func _init(values: Dictionary, sink: float, rise_depth: float) -> void:
+		depth = sink + rise_depth
+		motion = PackedFloat64Array([sink, values.get("clamp_open_pitch", -1.48),
+			values.get("clamp_closed_pitch", 0.42), values.get("clamp_open_scale", 1.0),
+			values.get("clamp_closed_scale", 1.0)])
+		count = int(values.get("clamp_count", 3))
+		angle = float(values.get("clamp_angle", 0.35))
+		radius = float(values.get("clamp_radius", 0.94))
+		height = float(values.get("clamp_height", -0.28))
+		# Keep the upper guide ring below the deck in shallower shafts.
+		elevator_scale = clampf(sink / Visuals.ROCKET_SINK, 0.001, 1.0)
+
+	func arm_position(index: int, shaft_radius: float) -> Vector3:
+		var a := float(index) * TAU / count + angle
+		return Vector3(cos(a) * shaft_radius * radius, height, sin(a) * shaft_radius * radius)
+
+
 ## One silo's subterranean shaft, elevator cradle, clamp arms, pit light, and rim blast ring.
 class SiloShaft:
+	var rig: ShaftRig
 	var unit := 0
 	var center := Vector2.ZERO
 	var radius := 2.6
@@ -99,6 +132,7 @@ class Spark:
 
 
 var _shafts := {}  # unit -> SiloShaft
+var _stock_rig := ShaftRig.new({}, Visuals.ROCKET_SINK, SHAFT_DEPTH - Visuals.ROCKET_SINK)
 var _beacon_items: Array = []  # [Vector3(x, y, z), Color]
 var _beacon_mmi := MultiMeshInstance3D.new()
 var _beacon_mm := MultiMesh.new()
@@ -122,10 +156,25 @@ var _spark_cursor := 0
 var _spark_shown := 0
 
 var night := 0.0
+var _native: Variant = null
+var _rig_supported := false
+
+
+static func _ensure_shared_native() -> Variant:
+	if _shared_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"EnvironmentNative"):
+		_shared_native = ClassDB.instantiate(&"EnvironmentNative")
+	return _shared_native
+
+
+func _ensure_native() -> Variant:
+	if _native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"EnvironmentNative"):
+		_native = ClassDB.instantiate(&"EnvironmentNative")
+	return _native
 
 
 func _ready() -> void:
 	_init_shared_meshes()
+	_rig_supported = int(_ensure_native().get_method_argument_count("rvfx_silo_kinematics")) >= 6
 	_setup_smoke_pool()
 	_setup_spark_pool()
 	_setup_beacon_pool()
@@ -136,6 +185,8 @@ func reset() -> void:
 		if is_instance_valid(s.root):
 			s.root.queue_free()
 	_shafts.clear()
+	var nat: Variant = _ensure_native()
+	nat.rvfx_reset()
 	_smoke_puffs.clear()
 	_smoke_cursor = 0
 	_smoke_mm.visible_instance_count = 0
@@ -153,49 +204,61 @@ func shaft_count() -> int:
 
 
 func smoke_count() -> int:
-	return _smoke_puffs.size()
+	var nat: Variant = _ensure_native()
+	return int(nat.rvfx_smoke_count())
 
 
 func spark_count() -> int:
-	return _sparks.size()
+	var nat: Variant = _ensure_native()
+	return int(nat.rvfx_spark_count())
 
 
 ## Ensures a 3D subterranean launch shaft exists for silo `unit` at `center` with `radius`.
-func ensure_shaft(unit: int, center: Vector2, radius: float) -> SiloShaft:
+func ensure_shaft(unit: int, center: Vector2, radius: float, rig: ShaftRig = null) -> SiloShaft:
+	if rig == null:
+		rig = _stock_rig
 	var s: SiloShaft = _shafts.get(unit)
+	if s != null and s.rig != rig:
+		s.root.queue_free()
+		s = null
 	if s == null:
 		s = SiloShaft.new()
+		s.rig = rig
+		if rig.mesh == null:
+			rig.mesh = _build_shaft_mesh(rig.depth) if rig.depth != SHAFT_DEPTH else _shaft_mesh
 		s.unit = unit
 		s.center = center
 		s.radius = radius
 		s.root.position = Vector3(center.x, 0.0, center.y)
 
 		s.shaft_mat.shader = ShaftShader
-		s.shaft_mat.set_shader_parameter("shaft_depth", SHAFT_DEPTH)
+		s.shaft_mat.set_shader_parameter("shaft_depth", rig.depth)
 		s.shaft_mat.set_shader_parameter("shaft_radius", radius)
-		s.shaft.mesh = _shaft_mesh
+		s.shaft.mesh = rig.mesh
 		s.shaft.material_override = s.shaft_mat
 		s.shaft.scale = Vector3(radius, 1.0, radius)
 		s.shaft.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		s.shaft.custom_aabb = AABB(Vector3(-1.5, -SHAFT_DEPTH - 2.0, -1.5), Vector3(3.0, SHAFT_DEPTH + 4.0, 3.0))
+		s.shaft.custom_aabb = AABB(Vector3(-1.5, -rig.depth - 2.0, -1.5), Vector3(3.0, rig.depth + 4.0, 3.0))
 		s.root.add_child(s.shaft)
 
 		s.elevator.mesh = _elevator_mesh
 		s.elevator.material_override = _elevator_mat
-		s.elevator.scale = Vector3(radius, 1.0, radius)
-		s.elevator.position = Vector3(0.0, -SHAFT_DEPTH + 0.15, 0.0)
+		s.elevator.scale = Vector3(radius, rig.elevator_scale, radius)
+		s.elevator.visible = rig.motion[0] > 0.0
+		s.elevator.position = Vector3(0.0, -rig.depth + minf(0.15, (rig.depth - rig.motion[0]) * 0.5), 0.0)
 		s.elevator.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		s.elevator.custom_aabb = AABB(Vector3(-1.2, -1.0, -1.2), Vector3(2.4, 16.0, 2.4))
 		s.root.add_child(s.elevator)
 
 		s.clamps_root.name = "Clamps"
-		for k in 3:
-			var ang := float(k) * TAU / 3.0 + 0.35
+		for k in rig.count:
+			var ang := float(k) * TAU / rig.count + rig.angle
 			var arm := MeshInstance3D.new()
 			arm.mesh = _clamp_arm_mesh
 			arm.material_override = _clamp_mat
-			arm.position = Vector3(cos(ang) * radius * 0.94, -0.28, sin(ang) * radius * 0.94)
-			arm.rotation = Vector3(-1.48, PI * 0.5 - ang, 0.0)
+			arm.position = rig.arm_position(k, radius)
+			arm.rotation = Vector3(rig.motion[1], PI * 0.5 - ang, 0.0)
+			arm.scale.z = rig.motion[3]
 			arm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			s.clamps_root.add_child(arm)
 			s.clamp_arms.append(arm)
@@ -225,22 +288,26 @@ func ensure_shaft(unit: int, center: Vector2, radius: float) -> SiloShaft:
 		s.radius = radius
 		s.root.position = Vector3(center.x, 0.0, center.y)
 		s.shaft.scale = Vector3(radius, 1.0, radius)
-		s.elevator.scale = Vector3(radius, 1.0, radius)
+		s.elevator.scale = Vector3(radius, rig.elevator_scale, radius)
 		for k in s.clamp_arms.size():
-			var ang := float(k) * TAU / 3.0 + 0.35
-			s.clamp_arms[k].position = Vector3(cos(ang) * radius * 0.94, -0.28, sin(ang) * radius * 0.94)
+			s.clamp_arms[k].position = rig.arm_position(k, radius)
 		s.shaft_mat.set_shader_parameter("shaft_radius", radius)
 		s.ring.scale = Vector3(radius * 2.5, 1.0, radius * 2.5)
 	return s
 
 
-func sync_shafts(wanted: Dictionary, radius: float) -> void:
+func prune_shafts(wanted: Dictionary) -> void:
 	for unit: int in _shafts.keys():
 		if not wanted.has(unit):
 			var s: SiloShaft = _shafts[unit]
 			if is_instance_valid(s.root):
 				s.root.queue_free()
 			_shafts.erase(unit)
+
+
+## Legacy callers provide a single radius and stock geometry for all shafts.
+func sync_shafts(wanted: Dictionary, radius: float) -> void:
+	prune_shafts(wanted)
 	for unit: int in wanted:
 		ensure_shaft(unit, wanted[unit] as Vector2, radius)
 
@@ -271,22 +338,32 @@ func update_shaft(s: SiloShaft, fire_glow: float, ember_glow: float, alarm_glow:
 		s.ring_mat.set_shader_parameter("shock", shock)
 
 	var gh := GroundHeight.at(s.center.x, s.center.y)
-	s.elevator.position = Vector3(0.0, lerpf(-SHAFT_DEPTH + 0.15, -15.5, s.lift) + gh, 0.0)
+	var nat: Variant = _ensure_native()
+	var kin: PackedFloat64Array
+	if _rig_supported:
+		kin = nat.rvfx_silo_kinematics(s.lift, s.clamps, s.work_glow, gh, s.rig.depth, s.rig.motion)
+	else:
+		# Pre-profile binaries still provide the stock pitch and lift.
+		kin = nat.rvfx_silo_kinematics(s.lift, s.clamps, s.work_glow, gh, s.rig.depth)
+	s.elevator.position = Vector3(0.0, float(kin[0]), 0.0)
 	s.clamps_root.position.y = gh
-	var arm_c := s.clamps * s.clamps * (3.0 - 2.0 * s.clamps)
-	var pitch := lerpf(-1.48, 0.42, arm_c)
+	var pitch := float(kin[1])
 	for arm: MeshInstance3D in s.clamp_arms:
 		arm.rotation.x = pitch
+		if _rig_supported and s.rig.motion[3] != s.rig.motion[4]:
+			arm.scale.z = float(kin[3])
 
-	s.pit_light.position = Vector3(0.0, lerpf(-1.0, -4.5, s.work_glow) + gh, 0.0)
+	s.pit_light.position = Vector3(0.0, float(kin[2]), 0.0)
 	s.pit_light.light_color = pit_color
 	s.pit_light.light_energy = pit_energy
 	s.pit_light.visible = pit_energy > 0.02
 
 
 ## Builds and attaches the 3D volumetric exhaust plume rig (main bell + detected side engines) to a rocket root node.
-func attach_plume(rocket_root: Node3D, side_nozzles: Array = []) -> PlumeRig:
+func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 1.0) -> PlumeRig:
 	var rig := PlumeRig.new()
+	var main_length := 28.0 * maxf(1.0, plume_scale)
+	var side_length := 14.0 * maxf(1.0, plume_scale)
 	rig.root.position = Vector3(0.0, 0.15, 0.0)
 	rig.root.visible = false
 
@@ -296,7 +373,7 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = []) -> PlumeRig:
 	rig.core.mesh = _plume_core_mesh
 	rig.core.material_override = rig.core_mat
 	rig.core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	rig.core.custom_aabb = AABB(Vector3(-4.0, -28.0, -4.0), Vector3(8.0, 30.0, 8.0))
+	rig.core.custom_aabb = AABB(Vector3(-4.0, -main_length, -4.0), Vector3(8.0, main_length + 2.0, 8.0))
 	rig.root.add_child(rig.core)
 
 	rig.mantle_mat.shader = PlumeShader
@@ -305,7 +382,7 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = []) -> PlumeRig:
 	rig.mantle.mesh = _plume_mantle_mesh
 	rig.mantle.material_override = rig.mantle_mat
 	rig.mantle.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	rig.mantle.custom_aabb = AABB(Vector3(-5.0, -28.0, -5.0), Vector3(10.0, 30.0, 10.0))
+	rig.mantle.custom_aabb = AABB(Vector3(-5.0, -main_length, -5.0), Vector3(10.0, main_length + 2.0, 10.0))
 	rig.root.add_child(rig.mantle)
 
 	rig.throat_mat.shader = PlumeShader
@@ -342,7 +419,7 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = []) -> PlumeRig:
 		sc_mesh.material_override = sc_mat
 		sc_mesh.scale = Vector3(rad_s, 1.0, rad_s)
 		sc_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		sc_mesh.custom_aabb = AABB(Vector3(-4.0, -14.0, -4.0), Vector3(8.0, 16.0, 8.0))
+		sc_mesh.custom_aabb = AABB(Vector3(-4.0, -side_length, -4.0), Vector3(8.0, side_length + 2.0, 8.0))
 		sroot.add_child(sc_mesh)
 
 		var sm_mat := ShaderMaterial.new()
@@ -354,7 +431,7 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = []) -> PlumeRig:
 		sm_mesh.material_override = sm_mat
 		sm_mesh.scale = Vector3(rad_s, 1.0, rad_s)
 		sm_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		sm_mesh.custom_aabb = AABB(Vector3(-4.5, -14.0, -4.5), Vector3(9.0, 16.0, 9.0))
+		sm_mesh.custom_aabb = AABB(Vector3(-4.5, -side_length, -4.5), Vector3(9.0, side_length + 2.0, 9.0))
 		sroot.add_child(sm_mesh)
 
 		var st_mat := ShaderMaterial.new()
@@ -376,30 +453,32 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = []) -> PlumeRig:
 	return rig
 
 
-func update_plume(rig: PlumeRig, throttle: float, climbed: float, flicker: float) -> void:
+func update_plume(rig: PlumeRig, throttle: float, climbed: float, flicker: float, plume_scale := 1.0) -> void:
 	if rig == null or not is_instance_valid(rig.root):
 		return
-	var active := throttle > 0.01
+	var nat: Variant = _ensure_native()
+	var pp: PackedFloat64Array = nat.rvfx_plume_params(throttle, climbed, flicker)
+	var active := float(pp[0]) > 0.5 and plume_scale > 0.0
 	rig.root.visible = active
 	if not active:
 		return
-	var length := lerpf(6.5, 22.0, clampf(climbed / 18.0, 0.0, 1.0)) * lerpf(0.6, 1.0, throttle)
-	var eff := throttle * flicker
+	var eff := float(pp[1])
+	var ts := float(pp[4])
+	var s_eff := float(pp[5])
 	rig.core_mat.set_shader_parameter("throttle", eff)
-	rig.core_mat.set_shader_parameter("plume_length", length * 0.9)
+	# Scale the lengths in nozzle space. Scaling the parent would move the
+	# outboard jets away from their mesh-derived attachment points.
+	rig.core_mat.set_shader_parameter("plume_length", float(pp[2]) * plume_scale)
 	rig.mantle_mat.set_shader_parameter("throttle", eff)
-	rig.mantle_mat.set_shader_parameter("plume_length", length)
-	rig.throat_mat.set_shader_parameter("throttle", eff * 1.15)
-	var ts := lerpf(0.75, 1.35, clampf(eff, 0.0, 1.0))
+	rig.mantle_mat.set_shader_parameter("plume_length", float(pp[3]) * plume_scale)
+	rig.throat_mat.set_shader_parameter("throttle", float(pp[8]))
 	rig.throat.scale = Vector3(ts, ts * 0.7, ts)
-	var side_len := lerpf(1.6, 5.2, clampf(climbed / 18.0, 0.0, 1.0)) * lerpf(0.65, 1.0, throttle)
-	var s_eff := eff * 0.92
 	for sp_var: Variant in rig.side_plumes:
 		var sp: Dictionary = sp_var
 		(sp["core_mat"] as ShaderMaterial).set_shader_parameter("throttle", s_eff)
-		(sp["core_mat"] as ShaderMaterial).set_shader_parameter("plume_length", side_len * 0.9)
+		(sp["core_mat"] as ShaderMaterial).set_shader_parameter("plume_length", float(pp[6]) * plume_scale)
 		(sp["mantle_mat"] as ShaderMaterial).set_shader_parameter("throttle", s_eff)
-		(sp["mantle_mat"] as ShaderMaterial).set_shader_parameter("plume_length", side_len)
+		(sp["mantle_mat"] as ShaderMaterial).set_shader_parameter("plume_length", float(pp[7]) * plume_scale)
 		(sp["throat_mat"] as ShaderMaterial).set_shader_parameter("throttle", s_eff * 1.05)
 
 
@@ -411,39 +490,14 @@ func queue_beacon(pos: Vector3, intensity: float) -> void:
 
 func emit_smoke(pos: Vector3, vel: Vector3, size0: float, size1: float, life: float,
 		color: Color, heat := 0.0, drag := 1.0, rise := 0.6, spin_rate := 0.4) -> void:
-	var p := SmokePuff.new()
-	p.pos = pos
-	p.vel = vel
-	p.life = maxf(life, 0.05)
-	p.size0 = size0
-	p.size1 = size1
-	p.color = color
-	p.heat = clampf(heat, 0.0, 1.0)
-	p.seed = randf()
-	p.spin = randf() * TAU
-	p.spin_rate = randf_range(-spin_rate, spin_rate)
-	p.drag = drag
-	p.rise = rise
-	if _smoke_puffs.size() >= SMOKE_CAPACITY:
-		_smoke_puffs[_smoke_cursor] = p
-		_smoke_cursor = (_smoke_cursor + 1) % SMOKE_CAPACITY
-	else:
-		_smoke_puffs.append(p)
+	var nat: Variant = _ensure_native()
+	nat.rvfx_emit_smoke(pos, vel, size0, size1, life, color, heat, drag, rise, spin_rate,
+		randf(), randf() * TAU, randf_range(-spin_rate, spin_rate), SMOKE_CAPACITY)
 
 
 func emit_spark(pos: Vector3, vel: Vector3, life: float, color: Color, width := 0.14, drag := 0.65) -> void:
-	var sp := Spark.new()
-	sp.pos = pos
-	sp.vel = vel
-	sp.life = maxf(life, 0.05)
-	sp.color = color
-	sp.width = width
-	sp.drag = drag
-	if _sparks.size() >= SPARK_CAPACITY:
-		_sparks[_spark_cursor] = sp
-		_spark_cursor = (_spark_cursor + 1) % SPARK_CAPACITY
-	else:
-		_sparks.append(sp)
+	var nat: Variant = _ensure_native()
+	nat.rvfx_emit_spark(pos, vel, life, color, width, drag, SPARK_CAPACITY)
 
 
 func step(delta: float) -> void:
@@ -458,57 +512,10 @@ func step(delta: float) -> void:
 
 
 func _step_smoke(delta: float) -> void:
-	var n := _smoke_puffs.size()
-	if n == 0:
-		if _smoke_shown != 0:
-			_smoke_mm.visible_instance_count = 0
-			_smoke_shown = 0
-		return
-	var move := delta > 0.0
-	var i := 0
-	var o := 0
-	while i < n:
-		var p: SmokePuff = _smoke_puffs[i]
-		p.age += delta
-		if p.age >= p.life:
-			n -= 1
-			if i < n:
-				_smoke_puffs[i] = _smoke_puffs[n]
-			_smoke_puffs.pop_back()
-			continue
-		if move:
-			if p.rise != 0.0:
-				p.vel.y += p.rise * delta
-			if p.drag > 0.0:
-				p.vel *= maxf(0.0, 1.0 - p.drag * delta)
-			p.pos += p.vel * delta
-			if p.pos.y < 0.05:
-				p.pos.y = 0.05
-				p.vel.y = maxf(p.vel.y, 0.25)
-			p.spin += p.spin_rate * delta
-		var t := p.age / p.life
-		var sz := lerpf(p.size0, p.size1, sqrt(t))
-		var fade_in := clampf(t / 0.12, 0.0, 1.0)
-		var fade_out := clampf((1.0 - t) / 0.55, 0.0, 1.0)
-		var alpha := p.color.a * fade_in * fade_out
-		var heat_now := p.heat * pow(maxf(1.0 - t * 1.45, 0.0), 1.6)
-		_smoke_buf[o] = sz
-		_smoke_buf[o + 3] = p.pos.x
-		_smoke_buf[o + 5] = sz
-		_smoke_buf[o + 7] = p.pos.y
-		_smoke_buf[o + 10] = 1.0
-		_smoke_buf[o + 11] = p.pos.z
-		_smoke_buf[o + 12] = p.color.r
-		_smoke_buf[o + 13] = p.color.g
-		_smoke_buf[o + 14] = p.color.b
-		_smoke_buf[o + 15] = alpha
-		_smoke_buf[o + 16] = p.seed
-		_smoke_buf[o + 17] = heat_now
-		_smoke_buf[o + 18] = p.spin
-		_smoke_buf[o + 19] = t
-		i += 1
-		o += 20
+	var nat: Variant = _ensure_native()
+	var n: int = int(nat.rvfx_step_smoke(delta, SMOKE_CAPACITY))
 	if n > 0:
+		_smoke_buf = nat.get_rvfx_smoke_buf()
 		_smoke_mm.buffer = _smoke_buf
 		_smoke_mm.visible_instance_count = n
 		_smoke_shown = n
@@ -518,53 +525,10 @@ func _step_smoke(delta: float) -> void:
 
 
 func _step_sparks(delta: float) -> void:
-	var n := _sparks.size()
-	if n == 0:
-		if _spark_shown != 0:
-			_spark_mm.visible_instance_count = 0
-			_spark_shown = 0
-		return
-	var move := delta > 0.0
-	var i := 0
-	var o := 0
-	while i < n:
-		var sp: Spark = _sparks[i]
-		sp.age += delta
-		if sp.age >= sp.life:
-			n -= 1
-			if i < n:
-				_sparks[i] = _sparks[n]
-			_sparks.pop_back()
-			continue
-		if move:
-			sp.vel.y -= 18.0 * delta
-			if sp.drag > 0.0:
-				sp.vel *= maxf(0.0, 1.0 - sp.drag * delta)
-			sp.pos += sp.vel * delta
-			if sp.pos.y < 0.12 and sp.vel.y < 0.0:
-				sp.pos.y = 0.12
-				sp.vel.y = -sp.vel.y * 0.35
-				sp.vel.x *= 0.72
-				sp.vel.z *= 0.72
-		var t := sp.age / sp.life
-		var fade := 1.0 - t * t
-		_spark_buf[o] = 1.0
-		_spark_buf[o + 3] = sp.pos.x
-		_spark_buf[o + 5] = 1.0
-		_spark_buf[o + 7] = sp.pos.y
-		_spark_buf[o + 10] = 1.0
-		_spark_buf[o + 11] = sp.pos.z
-		_spark_buf[o + 12] = sp.color.r
-		_spark_buf[o + 13] = sp.color.g
-		_spark_buf[o + 14] = sp.color.b
-		_spark_buf[o + 15] = sp.color.a * fade
-		_spark_buf[o + 16] = sp.vel.x
-		_spark_buf[o + 17] = sp.vel.y
-		_spark_buf[o + 18] = sp.vel.z
-		_spark_buf[o + 19] = sp.width * lerpf(1.0, 0.4, t)
-		i += 1
-		o += 20
+	var nat: Variant = _ensure_native()
+	var n: int = int(nat.rvfx_step_sparks(delta, SPARK_CAPACITY))
 	if n > 0:
+		_spark_buf = nat.get_rvfx_spark_buf()
 		_spark_mm.buffer = _spark_buf
 		_spark_mm.visible_instance_count = n
 		_spark_shown = n
@@ -578,23 +542,22 @@ func _flush_beacons() -> void:
 	if n == 0:
 		_beacon_mm.visible_instance_count = 0
 		return
+	var bpos := PackedVector3Array()
+	var bcol := PackedColorArray()
+	var bgh := PackedFloat32Array()
+	bpos.resize(n)
+	bcol.resize(n)
+	bgh.resize(n)
 	for i in n:
 		var item: Array = _beacon_items[i]
 		var pos: Vector3 = item[0]
-		var col: Color = item[1]
-		var o := i * 16
-		var s := 0.75 + 0.55 * col.a
-		_beacon_buf[o] = s
-		_beacon_buf[o + 3] = pos.x
-		_beacon_buf[o + 5] = s
-		_beacon_buf[o + 7] = pos.y + GroundHeight.at(pos.x, pos.z)
-		_beacon_buf[o + 10] = s
-		_beacon_buf[o + 11] = pos.z
-		_beacon_buf[o + 12] = col.r
-		_beacon_buf[o + 13] = col.g
-		_beacon_buf[o + 14] = col.b
-		_beacon_buf[o + 15] = col.a
+		bpos[i] = pos
+		bcol[i] = item[1] as Color
+		bgh[i] = GroundHeight.at(pos.x, pos.z)
 	_beacon_items.clear()
+	var nat: Variant = _ensure_native()
+	nat.rvfx_pack_beacons(bpos, bcol, bgh, BEACON_CAPACITY)
+	_beacon_buf = nat.get_rvfx_beacon_buf()
 	_beacon_mm.buffer = _beacon_buf
 	_beacon_mm.visible_instance_count = n
 
@@ -691,202 +654,38 @@ static func _init_shared_meshes() -> void:
 	_beacon_mat.disable_fog = true
 
 
-static func _add_quad(st: SurfaceTool, p00: Vector3, p10: Vector3, p11: Vector3, p01: Vector3,
-		n0: Vector3, n1: Vector3, desired: Vector3) -> void:
-	if (p11 - p00).cross(p10 - p00).dot(desired) >= 0.0:
-		st.set_normal(n0); st.add_vertex(p00)
-		st.set_normal(n1); st.add_vertex(p10)
-		st.set_normal(n1); st.add_vertex(p11)
-		st.set_normal(n0); st.add_vertex(p00)
-		st.set_normal(n1); st.add_vertex(p11)
-		st.set_normal(n0); st.add_vertex(p01)
-	else:
-		st.set_normal(n0); st.add_vertex(p00)
-		st.set_normal(n1); st.add_vertex(p11)
-		st.set_normal(n1); st.add_vertex(p10)
-		st.set_normal(n0); st.add_vertex(p00)
-		st.set_normal(n0); st.add_vertex(p01)
-		st.set_normal(n1); st.add_vertex(p11)
+static func _mesh_from_parts(parts: Array) -> ArrayMesh:
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = parts[0]
+	arrays[Mesh.ARRAY_NORMAL] = parts[1]
+	if parts.size() > 2:
+		arrays[Mesh.ARRAY_TEX_UV] = parts[2]
+	var out := ArrayMesh.new()
+	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return out
 
 
-static func _add_ring_band(st: SurfaceTool, segs: int, r0: float, y0: float, r1: float, y1: float,
-		desired_radial_sign: float, desired_y_normal := Vector3.UP) -> void:
-	var flat := absf(y1 - y0) < 0.001
-	for k in segs:
-		var a0 := float(k) / float(segs) * TAU
-		var a1 := float(k + 1) / float(segs) * TAU
-		var c0 := cos(a0)
-		var s0 := sin(a0)
-		var c1 := cos(a1)
-		var s1 := sin(a1)
-		var p00 := Vector3(r0 * c0, y0, r0 * s0)
-		var p10 := Vector3(r0 * c1, y0, r0 * s1)
-		var p11 := Vector3(r1 * c1, y1, r1 * s1)
-		var p01 := Vector3(r1 * c0, y1, r1 * s0)
-		var n0 := desired_y_normal if flat else Vector3(c0, 0.0, s0) * desired_radial_sign
-		var n1 := desired_y_normal if flat else Vector3(c1, 0.0, s1) * desired_radial_sign
-		var desired := desired_y_normal if flat else ((n0 + n1) * 0.5)
-		_add_quad(st, p00, p10, p11, p01, n0, n1, desired)
-
-
-static func _build_shaft_mesh() -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var segs := 36
-	# Main cylindrical shaft wall (r=1.0 normalized) from rim (y=0.0) down to blast floor (-26).
-	var ys: Array[float] = [0.0, -1.8, -5.0, -8.5, -12.0, -15.5, -19.0, -22.5, -SHAFT_DEPTH]
-	for i in ys.size() - 1:
-		_add_ring_band(st, segs, 1.0, ys[i], 1.0, ys[i + 1], -1.0)
-	# Top armored rim collar sealing into the silo ring & terrain cutout edge (below closed doors).
-	_add_ring_band(st, segs, 1.0, -0.02, 1.18, -0.02, -1.0, Vector3.UP)
-	_add_ring_band(st, segs, 1.0, 0.0, 1.0, -0.35, -1.0)
-	# 7 recessed steel gantry rings around the interior wall for 3D depth parallax.
-	for ry: float in [-1.8, -5.0, -8.5, -12.0, -15.5, -19.0, -22.5]:
-		_add_ring_band(st, segs, 1.0, ry + 0.14, 0.935, ry + 0.14, -1.0, Vector3.UP)
-		_add_ring_band(st, segs, 0.935, ry + 0.14, 0.935, ry - 0.14, -1.0)
-		_add_ring_band(st, segs, 0.935, ry - 0.14, 1.0, ry - 0.14, -1.0, Vector3.DOWN)
-	# 6 vertical guide / umbilical rails down the shaft wall.
-	for k in 6:
-		var ang := float(k) * TAU / 6.0 + 0.25
-		var half_w := 0.045
-		var a0 := ang - half_w
-		var a1 := ang + half_w
-		var c0 := cos(a0)
-		var s0 := sin(a0)
-		var c1 := cos(a1)
-		var s1 := sin(a1)
-		var r_in := 0.955
-		var r_out := 1.0
-		var y_top := -0.3
-		var y_bot := -SHAFT_DEPTH + 0.4
-		var p_tl := Vector3(r_in * c0, y_top, r_in * s0)
-		var p_tr := Vector3(r_in * c1, y_top, r_in * s1)
-		var p_br := Vector3(r_in * c1, y_bot, r_in * s1)
-		var p_bl := Vector3(r_in * c0, y_bot, r_in * s0)
-		var n_in := Vector3(-cos(ang), 0.0, -sin(ang))
-		_add_quad(st, p_tl, p_tr, p_br, p_bl, n_in, n_in, n_in)
-		var p_otl := Vector3(r_out * c0, y_top, r_out * s0)
-		var p_obl := Vector3(r_out * c0, y_bot, r_out * s0)
-		var nl := Vector3(-s0, 0.0, c0)
-		_add_quad(st, p_otl, p_tl, p_bl, p_obl, nl, nl, nl)
-		var p_otr := Vector3(r_out * c1, y_top, r_out * s1)
-		var p_obr := Vector3(r_out * c1, y_bot, r_out * s1)
-		var nr := Vector3(s1, 0.0, -c1)
-		_add_quad(st, p_tr, p_otr, p_obr, p_br, nr, nr, nr)
-	# Blast deflector pit floor with central exhaust cone (upward-facing).
-	var center := Vector3(0.0, -SHAFT_DEPTH + 0.7, 0.0)
-	for k in segs:
-		var a0 := float(k) / float(segs) * TAU
-		var a1 := float(k + 1) / float(segs) * TAU
-		var p0 := Vector3(1.02 * cos(a0), -SHAFT_DEPTH, 1.02 * sin(a0))
-		var p1 := Vector3(1.02 * cos(a1), -SHAFT_DEPTH, 1.02 * sin(a1))
-		var fn := (p1 - center).cross(p0 - center).normalized()
-		if fn.dot(Vector3.UP) >= 0.0:
-			st.set_normal(fn); st.add_vertex(center)
-			st.set_normal(fn); st.add_vertex(p0)
-			st.set_normal(fn); st.add_vertex(p1)
-		else:
-			fn = -fn
-			st.set_normal(fn); st.add_vertex(center)
-			st.set_normal(fn); st.add_vertex(p1)
-			st.set_normal(fn); st.add_vertex(p0)
-	return st.commit()
-
-
-static func _add_box_seg(st: SurfaceTool, lo: Vector3, hi: Vector3) -> void:
-	# +Y top, -Y bottom, +X, -X, +Z, -Z faces with strictly outward winding.
-	_add_quad(st, Vector3(lo.x, hi.y, hi.z), Vector3(hi.x, hi.y, hi.z), Vector3(hi.x, hi.y, lo.z), Vector3(lo.x, hi.y, lo.z), Vector3.UP, Vector3.UP, Vector3.UP)
-	_add_quad(st, Vector3(lo.x, lo.y, lo.z), Vector3(hi.x, lo.y, lo.z), Vector3(hi.x, lo.y, hi.z), Vector3(lo.x, lo.y, hi.z), Vector3.DOWN, Vector3.DOWN, Vector3.DOWN)
-	_add_quad(st, Vector3(hi.x, hi.y, hi.z), Vector3(hi.x, hi.y, lo.z), Vector3(hi.x, lo.y, lo.z), Vector3(hi.x, lo.y, hi.z), Vector3.RIGHT, Vector3.RIGHT, Vector3.RIGHT)
-	_add_quad(st, Vector3(lo.x, hi.y, lo.z), Vector3(lo.x, hi.y, hi.z), Vector3(lo.x, lo.y, hi.z), Vector3(lo.x, lo.y, lo.z), Vector3.LEFT, Vector3.LEFT, Vector3.LEFT)
-	_add_quad(st, Vector3(lo.x, hi.y, hi.z), Vector3(hi.x, hi.y, hi.z), Vector3(hi.x, lo.y, hi.z), Vector3(lo.x, lo.y, hi.z), Vector3.BACK, Vector3.BACK, Vector3.BACK)
-	_add_quad(st, Vector3(hi.x, hi.y, lo.z), Vector3(lo.x, hi.y, lo.z), Vector3(lo.x, lo.y, lo.z), Vector3(hi.x, lo.y, lo.z), Vector3.FORWARD, Vector3.FORWARD, Vector3.FORWARD)
-
-
-static func _add_annulus_ring(st: SurfaceTool, segs: int, r_in: float, r_out: float, y0: float, y1: float) -> void:
-	_add_ring_band(st, segs, r_in, y1, r_out, y1, 1.0, Vector3.UP)
-	_add_ring_band(st, segs, r_in, y0, r_out, y0, 1.0, Vector3.DOWN)
-	_add_ring_band(st, segs, r_out, y1, r_out, y0, 1.0)
-	_add_ring_band(st, segs, r_in, y1, r_in, y0, -1.0)
+static func _build_shaft_mesh(depth := SHAFT_DEPTH) -> ArrayMesh:
+	var nat: Variant = _ensure_shared_native()
+	return _mesh_from_parts(nat.rvfx_build_shaft_mesh(depth))
 
 
 static func _build_elevator_mesh() -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var segs := 24
-	# Open-center annular steel launch cradle (clears 4.2-tile rocket body cleanly).
-	_add_annulus_ring(st, segs, 0.86, 0.95, 0.0, 0.45)
-	_add_annulus_ring(st, segs, 0.86, 0.95, 13.4, 13.85)
-	# 3 structural guide columns connecting lower base ring to upper collar along shaft rails.
-	for k in 3:
-		var ang := float(k) * TAU / 3.0 + 0.25
-		var c := cos(ang)
-		var s := sin(ang)
-		var w := 0.055
-		_add_box_seg(st, Vector3(c * 0.91 - w, 0.45, s * 0.91 - w), Vector3(c * 0.91 + w, 13.4, s * 0.91 + w))
-	return st.commit()
+	var nat: Variant = _ensure_shared_native()
+	return _mesh_from_parts(nat.rvfx_build_elevator_mesh())
 
 
 static func _build_clamp_arm_mesh() -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# Hinged at local (0,0,0), extending inward along -Z (stays below y=-0.10 when pitched down -1.48 rad).
-	_add_box_seg(st, Vector3(-0.14, -0.09, -0.82), Vector3(0.14, 0.09, 0.02))
-	_add_box_seg(st, Vector3(-0.18, -0.10, -1.06), Vector3(0.18, 0.10, -0.78))
-	return st.commit()
+	var nat: Variant = _ensure_shared_native()
+	return _mesh_from_parts(nat.rvfx_build_clamp_arm_mesh())
 
 
 static func _build_plume_mesh(top_r: float, bottom_r: float) -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var segs := 24
-	var rings := 12
-	for j in rings:
-		var v0 := float(j) / float(rings)
-		var v1 := float(j + 1) / float(rings)
-		var r0 := lerpf(top_r, bottom_r, v0)
-		var r1 := lerpf(top_r, bottom_r, v1)
-		var y0 := -v0
-		var y1 := -v1
-		for k in segs:
-			var u0 := float(k) / float(segs)
-			var u1 := float(k + 1) / float(segs)
-			var a0 := u0 * TAU
-			var a1 := u1 * TAU
-			var c0 := cos(a0)
-			var s0 := sin(a0)
-			var c1 := cos(a1)
-			var s1 := sin(a1)
-			var n0 := Vector3(c0, 0.0, s0)
-			var n1 := Vector3(c1, 0.0, s1)
-			st.set_uv(Vector2(u0, v0)); st.set_normal(n0); st.add_vertex(Vector3(r0 * c0, y0, r0 * s0))
-			st.set_uv(Vector2(u1, v0)); st.set_normal(n1); st.add_vertex(Vector3(r0 * c1, y0, r0 * s1))
-			st.set_uv(Vector2(u1, v1)); st.set_normal(n1); st.add_vertex(Vector3(r1 * c1, y1, r1 * s1))
-			st.set_uv(Vector2(u0, v0)); st.set_normal(n0); st.add_vertex(Vector3(r0 * c0, y0, r0 * s0))
-			st.set_uv(Vector2(u1, v1)); st.set_normal(n1); st.add_vertex(Vector3(r1 * c1, y1, r1 * s1))
-			st.set_uv(Vector2(u0, v1)); st.set_normal(n0); st.add_vertex(Vector3(r1 * c0, y1, r1 * s1))
-	return st.commit()
+	var nat: Variant = _ensure_shared_native()
+	return _mesh_from_parts(nat.rvfx_build_plume_mesh(top_r, bottom_r))
 
 
 static func _build_ring_mesh() -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var segs := 36
-	var rings := 4
-	for j in rings:
-		var r0 := lerpf(0.18, 1.0, float(j) / float(rings))
-		var r1 := lerpf(0.18, 1.0, float(j + 1) / float(rings))
-		for k in segs:
-			var a0 := float(k) / float(segs) * TAU
-			var a1 := float(k + 1) / float(segs) * TAU
-			var p00 := Vector3(r0 * cos(a0), 0.0, r0 * sin(a0))
-			var p10 := Vector3(r0 * cos(a1), 0.0, r0 * sin(a1))
-			var p11 := Vector3(r1 * cos(a1), 0.0, r1 * sin(a1))
-			var p01 := Vector3(r1 * cos(a0), 0.0, r1 * sin(a0))
-			st.set_normal(Vector3.UP); st.add_vertex(p00)
-			st.set_normal(Vector3.UP); st.add_vertex(p10)
-			st.set_normal(Vector3.UP); st.add_vertex(p11)
-			st.set_normal(Vector3.UP); st.add_vertex(p00)
-			st.set_normal(Vector3.UP); st.add_vertex(p11)
-			st.set_normal(Vector3.UP); st.add_vertex(p01)
-	return st.commit()
+	var nat: Variant = _ensure_shared_native()
+	return _mesh_from_parts(nat.rvfx_build_ring_mesh())

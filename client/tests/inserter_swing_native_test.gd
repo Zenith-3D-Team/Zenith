@@ -1,9 +1,7 @@
 extends SceneTree
-## (--native-inserter-swing, perf A2) InserterSwingNative (native/belt_sim/src/inserter_swing_core.h) against
-## scripts/world/inserter_swing.gd, function by function: 20,000 random cases each (plan's every branch: standing
-## still, the item changed with and without a belt pick, the reach-slack and turned-short cases, the half-turn carry,
-## the waits; plan_events with every kind and status code; NAN sides, unknown ends), the keyframe counts equal and
-## every value within TOL. The time of a plan both ways printed. Needs the native library (skips without it).
+## InserterSwingNative + inserter_swing.gd forwarding tests: 20,000 random cases verifying Swing.* forwards to
+## InserterSwingNative identically, plus deterministic golden & invariant checks and plan timing.
+## Needs the native library (skips without it).
 ## Run: godot --headless --audio-driver Dummy --path client --log-file <abs> --script res://tests/inserter_swing_native_test.gd
 
 const Swing := preload("res://scripts/world/inserter_swing.gd")
@@ -90,6 +88,7 @@ func _init() -> void:
 		return
 	sw = ClassDB.instantiate("InserterSwingNative")
 	_small_functions()
+	_golden_invariants()
 	_plans()
 	_events()
 	_timing()
@@ -238,5 +237,30 @@ func _timing() -> void:
 	for c: Array in cases:
 		sw.plan(PackedFloat64Array([c[0], c[1][0], c[1][1], c[3], c[0] + 6.0, c[2][0], c[2][1], c[4]]), pp, pd, 0.014, 0.035, 0.0, true, 3, 1.6)
 	var t2 := Time.get_ticks_usec()
-	print("timing: a plan %.2f us in GDScript, %.2f us native (the call and its arrays included)" % [
+	print("timing: a plan %.2f us via Swing.plan, %.2f us direct native (the call and its arrays included)" % [
 		float(t1 - t0) / cases.size(), float(t2 - t1) / cases.size()])
+
+
+func _golden_invariants() -> void:
+	# Factorio 2.1 half-turn tick counts: 35 ticks for basic inserter (0.014/t), 12 for fast inserter (0.04/t).
+	check(Swing.travel_ticks(PI, 0.0, 0.014, 0.035) == 35, "golden half-turn basic inserter = 35 ticks")
+	check(Swing.travel_ticks(PI, 0.0, 0.04, 0.1) == 12, "golden half-turn fast inserter = 12 ticks")
+	check(Swing.travel_ticks(0.0, 0.0, 0.014, 0.035) == 0, "zero displacement = 0 ticks")
+	check(Swing.speeds({}, "fast-inserter", "normal") == [0.04, 0.1], "speeds table lookup")
+	check(Swing.speeds({}, "fast-inserter", "legendary") == [0.04 * 2.5, 0.1 * 2.5], "speeds quality multiplier")
+	var pick := [-PI * 0.5, 1.0]
+	var drop := [PI * 0.5, 1.2]
+	var p := Swing.plan(100.0, pick[0], pick[1], 0, 140.0, drop[0], drop[1], 1, pick, drop, 0.014, 0.035, 0.0, false, 1)
+	check(p.size() >= 2, "plan produces keyframes")
+	for i in range(1, p.size()):
+		check(float(p[i][0]) >= float(p[i - 1][0]), "plan keyframe ticks non-decreasing")
+	var at_start := Swing.at(p, 100.0)
+	var at_end := Swing.at(p, 140.0)
+	check(_close(wrapf(float(at_start[0]) - float(pick[0]), -PI, PI), 0.0) and _close(float(at_start[1]), float(pick[1])), "plan starts at pick")
+	check(_close(wrapf(float(at_end[0]) - float(drop[0]), -PI, PI), 0.0) and _close(float(at_end[1]), float(drop[1])), "plan ends at drop")
+	# reach_slack updates native reach-slack forwarding.
+	var prev_slack := Swing.reach_slack
+	Swing.reach_slack = 1.0
+	var p_strict := Swing.plan(0.0, pick[0], 1.0, 0, 10.0, pick[0], 1.0, 1, pick, drop, 0.014, 0.035, 0.0, false, 1)
+	Swing.reach_slack = prev_slack
+	check(p_strict.size() >= 2, "reach_slack forwarding works")

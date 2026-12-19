@@ -31,7 +31,7 @@ const REFRESH := 0.5
 const HIDDEN_BY_DEFAULT := ["output_full"]
 ## Entity statuses Factorio draws only as an icon over the entity, never in its alert list (H5: the bar
 ## listed them, so the client showed alerts the game didn't): icons yes, bar no.
-const STATUS_ONLY := ["no_power", "unplugged", "low_power", "no_fuel", "depleted", "no_network"]
+const STATUS_ONLY := ["no_power", "unplugged", "low_power", "no_fuel", "depleted", "no_network", "train_dest_full"]
 ## Types whose damage isn't the player's alert: enemies and nature.
 const NOT_OURS := ["unit-spawner", "turret", "tree", "simple-entity", "resource", "cliff", "fish", "plant"]
 ## kind -> [picture, title, what Factorio's tooltip says (%d: how many; one or several)].
@@ -50,6 +50,7 @@ const KINDS := {
 		["Not enough logistic storage space available.", "%d logistic networks are out of storage space."]],
 	"train_fuel": ["fuel-icon-red.png", "Train out of fuel", ["Train out of fuel.", "%d trains out of fuel."]],
 	"train_path": ["no-path-icon.png", "Train has no path", ["Train cannot find path to destination.", "%d trains cannot find a path to their destination."]],
+	"train_dest_full": ["destination-full-icon.png", "Destination full", ["Train destination is full.", "%d trains have full destinations."]],
 	"platform_path": ["no-path-icon.png", "Platform has no path", ["Space platform cannot find a path.", "%d space platforms cannot find a path."]],
 	"platform_storage": ["no-platform-storage-space-icon.png", "Platform hub full",
 		["Not enough platform hub storage space available.", "%d platform hubs are out of storage space."]],
@@ -445,3 +446,9 @@ func _show(lists: Dictionary, counts: Dictionary) -> void:
 	if sig != _marks_sig:
 		_marks_sig = sig
 		shown_changed.emit()
+
+
+func _exit_tree() -> void:
+	if is_instance_valid(_icons):
+		_icons.queue_free()
+		_icons = null

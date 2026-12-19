@@ -5,13 +5,91 @@
 local registry = require("scripts.registry")
 local transport = require("scripts.transport")
 local budget = require("scripts.budget")
+local rate = require("scripts.rate")
 local alt_mode = require("scripts.alt_mode")
 local photo = require("scripts.photo")
 local perf = require("scripts.perf")
 local corpses = require("scripts.corpses")
 local world_chunk = require("scripts.world_chunk")
+local profile = require("scripts.profile")
 
 local M = {}
+
+M.counts = {
+  revs_bumps = 0,
+  lod_bumps = 0,
+  lod_bump_skips = 0,
+  region_bump_skips = 0,
+  gui_noop_skips = 0,
+  dec_wait_skips = 0,
+  count_checks = 0,
+}
+
+local last_perf_tbl
+local function sync_perf_if_needed()
+  local raw = storage and storage.f3d_perf
+  if raw ~= last_perf_tbl or (perf.F and perf.F.chunk_text == nil) then
+    last_perf_tbl = raw
+    if perf.sync then
+      perf.sync()
+    end
+  end
+end
+
+local function map034()
+  local F = perf.F
+  if not F then
+    return false
+  end
+  if F.chunk_text == nil and perf.sync then
+    perf.sync()
+  end
+  return F.opt_034_master == true and F.map_inval_034 == true
+end
+
+local function note_count(key_name, delta)
+  local fn = profile.note_count
+  if fn then
+    fn(key_name, delta)
+  end
+end
+
+local LOD_EXEMPT_NOT_ON_MAP = {
+  tree = true,
+  plant = true,
+  resource = true,
+  ["simple-entity"] = true,
+  cliff = true,
+}
+local lod_proto_cache = {}
+local function read_proto_flags(proto)
+  return proto.flags
+end
+local function entity_affects_lod(entity)
+  if not (entity and entity.valid) then
+    return true
+  end
+  local name = entity.name
+  local cached = lod_proto_cache[name]
+  if cached ~= nil then
+    return cached
+  end
+  local ptype = entity.type
+  if ptype == "fish" or not registry.is_static(ptype) then
+    lod_proto_cache[name] = false
+    return false
+  end
+  local proto = entity.prototype
+  if proto then
+    local ok, flags = pcall(read_proto_flags, proto)
+    if ok and type(flags) == "table" and flags["not-on-map"] == true and not LOD_EXEMPT_NOT_ON_MAP[ptype] then
+      lod_proto_cache[name] = false
+      return false
+    end
+  end
+  lod_proto_cache[name] = true
+  return true
+end
 
 local CHUNK = 32
 M.REGION = 16
@@ -154,41 +232,113 @@ function M.all_region_revs(si)
   return t or {}
 end
 
+local skip_region_si, skip_region_rx, skip_region_ry, skip_region_tick
+local gui_noop_si, gui_noop_cx, gui_noop_cy, gui_noop_tick
+
+function M.skip_next_region_bump(si, rx, ry)
+  if not map034() then
+    return
+  end
+  skip_region_si, skip_region_rx, skip_region_ry = si, rx, ry
+  skip_region_tick = game and game.tick or 0
+end
+
+function M.clear_skip_region_bump()
+  skip_region_si, skip_region_rx, skip_region_ry, skip_region_tick = nil, nil, nil, nil
+end
+
+function M.set_gui_noop(si, cx, cy)
+  if not map034() then
+    return
+  end
+  gui_noop_si, gui_noop_cx, gui_noop_cy = si, cx, cy
+  gui_noop_tick = game and game.tick or 0
+end
+
+function M.clear_gui_noop()
+  gui_noop_si, gui_noop_cx, gui_noop_cy, gui_noop_tick = nil, nil, nil, nil
+end
+
 function M.bump_region(si, rx, ry)
+  local tick = game and game.tick or 0
+  if map034() and skip_region_si == si and skip_region_rx == rx and skip_region_ry == ry
+      and skip_region_tick == tick then
+    M.clear_skip_region_bump()
+    M.counts.region_bump_skips = M.counts.region_bump_skips + 1
+    note_count("world_region_bump_skip")
+    return false
+  end
+  M.clear_skip_region_bump()
   local rt = lod_rev_table(si)
   local rk = key(rx, ry)
   rt[rk] = next_rev(rt[rk])
+  M.counts.lod_bumps = M.counts.lod_bumps + 1
+  note_count("world_lod_bump")
+  return true
 end
 
 -- Raises the counts of the chunk at `position` and of neighbours within 2 tiles (a belt's or pipe's
 -- look follows the ones next to it, which may be across the edge).
-function M.bump(si, position)
-  local t = rev_table(si)
-  local rt = lod_rev_table(si)
+function M.bump(si, position, entity)
+  local o34 = map034()
   local x, y = position.x or position[1], position.y or position[2]
   local cx, cy = math.floor(x / CHUNK), math.floor(y / CHUNK)
+  if o34 and entity == nil and gui_noop_si == si and gui_noop_cx == cx and gui_noop_cy == cy
+      and gui_noop_tick == (game and game.tick or 0) then
+    M.clear_gui_noop()
+    M.counts.gui_noop_skips = M.counts.gui_noop_skips + 1
+    note_count("world_gui_noop_skip")
+    return
+  end
+  local bump_lod = not (o34 and entity and not entity_affects_lod(entity))
+  local t = rev_table(si)
+  local rt = bump_lod and lod_rev_table(si) or nil
   local lx, ly = x - cx * CHUNK, y - cy * CHUNK
   local x0 = lx < 2 and -1 or 0
   local x1 = lx > CHUNK - 2 and 1 or 0
   local y0 = ly < 2 and -1 or 0
   local y1 = ly > CHUNK - 2 and 1 or 0
   local counted = storage.f3d.counted
-  if counted and si ~= storage.f3d.surface_index then
+  local count_bo = storage.f3d.count_bo
+  local subs = storage.f3d.subs
+  local on_surf = si == storage.f3d.surface_index
+  if counted and not on_surf then
     counted = nil
   end
-  local seen_regions = {}
+  local multi = x0 ~= 0 or x1 ~= 0 or y0 ~= 0 or y1 ~= 0
+  local seen_regions = (bump_lod and (not o34 or multi)) and {} or nil
+  if not bump_lod then
+    M.counts.lod_bump_skips = M.counts.lod_bump_skips + 1
+    note_count("world_lod_bump_skip")
+  end
   for dy = y0, y1 do
     for dx = x0, x1 do
       local ncx, ncy = cx + dx, cy + dy
       local k = key(ncx, ncy)
       t[k] = next_rev(t[k])
-      local rk = key(math.floor(ncx / M.REGION), math.floor(ncy / M.REGION))
-      if not seen_regions[rk] then
-        seen_regions[rk] = true
-        rt[rk] = next_rev(rt[rk])
+      M.counts.revs_bumps = M.counts.revs_bumps + 1
+      note_count("world_revs_bump")
+      if bump_lod then
+        local rk = key(math.floor(ncx / M.REGION), math.floor(ncy / M.REGION))
+        if not seen_regions or not seen_regions[rk] then
+          if seen_regions then
+            seen_regions[rk] = true
+          end
+          rt[rk] = next_rev(rt[rk])
+          M.counts.lod_bumps = M.counts.lod_bumps + 1
+          note_count("world_lod_bump")
+        end
       end
       if counted then
         counted[k] = nil -- an event changed it: the client was told, so count_check starts again from here
+      end
+      if on_surf and count_bo then
+        count_bo[k] = nil
+      end
+      if not o34 and on_surf and subs and subs[k] then
+        storage.f3d.count_qstreak = nil
+        storage.f3d.count_iv = nil
+        storage.f3d.count_next = nil
       end
     end
   end
@@ -376,6 +526,14 @@ local function enqueue(k)
     return
   end
   s.queued[k] = true
+  if s.count_bo then
+    s.count_bo[k] = nil
+  end
+  if s.subs[k] then
+    s.count_qstreak = nil
+    s.count_iv = nil
+    s.count_next = nil
+  end
   local rank = rank_of(s, k)
   local near_first = perf.on("near_first") and s.sub_o ~= nil
   local near = near_first and is_near_chunk(s, k)
@@ -456,6 +614,31 @@ local function drop_sub(s, k)
   -- The client forgets a chunk's far belt lanes with it (belt_items.lua): sent again if it comes back.
   if s.far then
     s.far.sent[k] = nil
+    -- A quick return may happen before the next far round prunes stale static snapshots.
+    if s.far.done then
+      s.far.done[k] = nil
+    end
+    if s.far.dirty then
+      s.far.dirty[k] = nil
+    end
+    if s.far.empty then
+      s.far.empty[k] = nil
+    end
+    if s.far.inside then
+      s.far.inside[k] = nil
+    end
+    if s.far.straddle then
+      s.far.straddle[k] = nil
+    end
+    if s.far.force then
+      s.far.force[k] = nil
+    end
+    if s.far.edge and s.far.edge.partial then
+      s.far.edge.partial[k] = nil
+    end
+    if s.far.cur and s.far.cur.key == k then
+      s.far.cur = nil
+    end
   end
   if s.have then
     s.have[k] = nil
@@ -465,6 +648,9 @@ local function drop_sub(s, k)
   end
   if s.sent then
     s.sent[k] = nil
+  end
+  if s.count_bo then
+    s.count_bo[k] = nil
   end
 end
 
@@ -685,6 +871,17 @@ local function requeue(s)
 end
 M.requeue_step = rq_step  -- (tests)
 
+local function wake_far(s)
+  if s.far then
+    if s.far_st and not perf.on("bfar_rounds") then
+      s.far.wake = true
+    end
+    if s.far.edge then
+      s.far.edge.changed = true
+    end
+  end
+end
+
 -- Replace the subscription set. `list` is ordered nearest first, which is the order chunks
 -- are sent in.
 function M.subscribe(list, have)
@@ -717,6 +914,9 @@ function M.subscribe(list, have)
   local queue = {}
   for _, k in ipairs(order) do
     if s.queued[k] or not s.subs[k] then
+      if not s.subs[k] then
+        wake_far(s)
+      end
       s.subs[k] = want[k]
       queue[#queue + 1] = k
     end
@@ -879,6 +1079,7 @@ function M.subscribe_square(o, r, w, have, f)
     local k = key(cx, cy)
     if not s.subs[k] then
       s.subs[k] = { cx, cy }
+      wake_far(s)
       added[#added + 1] = k
     end
   end
@@ -1016,7 +1217,8 @@ function M.clear()
   s.order, s.counted, s.sent = {}, {}, {}
   s.sub_o, s.sub_r, s.sub_rows, s.sub_n, s.sub_f = nil, nil, nil, nil, nil
   s.refresh_cursor, s.snap, s.count_cursor, s.kept, s.rq = nil, nil, nil, nil, nil
-  s.dec_held, s.dec_sent, s.dec_queue, s.dec_queued = nil, nil, nil, nil
+  s.count_bo, s.count_iv, s.count_next, s.count_qstreak = nil, nil, nil, nil
+  s.dec_held, s.dec_sent, s.dec_queue, s.dec_queued, s.dec_next_tick = nil, nil, nil, nil, nil
   alt_mode.contents_forget() -- the chests' Alt-mode icons are sent again with the new world
 end
 
@@ -1138,8 +1340,15 @@ function M.decoratives_changed(surface, position)
   end
   local k = key(math.floor(position.x / CHUNK), math.floor(position.y / CHUNK))
   if s.subs[k] then
+    local now = game.tick
     s.dec_dirty = s.dec_dirty or {}
-    s.dec_dirty[k] = game.tick
+    s.dec_dirty[k] = now
+    if map034() then
+      local due = now + DECORATIVE_DEBOUNCE
+      if s.dec_next_tick == nil or due < s.dec_next_tick then
+        s.dec_next_tick = due
+      end
+    end
   end
 end
 
@@ -1164,10 +1373,15 @@ function M.dec_in_range()
   if not s.client.dd or not perf.on("dec_distance") then
     -- (No distance any more, or the switch turned off: every chunk held comes.)
     s.dec_dirty = s.dec_dirty or {}
+    local any_added = false
     for k in pairs(held) do
       if s.subs[k] then
         s.dec_dirty[k] = true
+        any_added = true
       end
+    end
+    if any_added and map034() then
+      s.dec_next_tick = game.tick
     end
     s.dec_held = {}
     return
@@ -1183,6 +1397,9 @@ function M.dec_in_range()
         held[k] = nil
         s.dec_dirty = s.dec_dirty or {}
         s.dec_dirty[k] = true
+        if map034() then
+          s.dec_next_tick = game.tick
+        end
       end
     end
   end
@@ -1216,20 +1433,37 @@ local function send_dirty_decoratives(surface)
   local s = storage.f3d
   local dirty = s.dec_dirty
   if not dirty or not next(dirty) then
+    s.dec_next_tick = nil
     return
   end
   local now = game.tick
+  local o34 = map034()
+  if o34 and s.dec_next_tick ~= nil and now < s.dec_next_tick then
+    M.counts.dec_wait_skips = M.counts.dec_wait_skips + 1
+    note_count("world_dec_wait_skip")
+    return
+  end
   local ready, waiting = {}, {}
   local has_ready = false
+  local next_due = nil
   for k, v in pairs(dirty) do
     if type(v) ~= "number" or (now - v) >= DECORATIVE_DEBOUNCE then
       ready[k] = true
       has_ready = true
     else
       waiting[k] = v
+      if o34 then
+        local due = v + DECORATIVE_DEBOUNCE
+        if not next_due or due < next_due then
+          next_due = due
+        end
+      end
     end
   end
   s.dec_dirty = waiting
+  if o34 then
+    s.dec_next_tick = next_due
+  end
   if not has_ready then
     return
   end
@@ -1340,9 +1574,9 @@ local function send_snapshot(job)
       local parts = math.max(1, math.ceil(#records / BIN_ENTITIES_PER_MESSAGE))
       local ok, frames = pcall(snapshot_frames, job, parts, BIN_ENTITIES_PER_MESSAGE)
       if ok then
-        transport.send_reliable_frame(transport.KIND_CHUNK, "chunk", frames[1], 3, ckey)
+        transport.send_reliable_frame(transport.KIND_CHUNK, "chunk", frames[1], 3, ckey, job.si)
         for part = 1, parts do
-          transport.send_reliable_frame(transport.KIND_ENTS, "ents", frames[part + 1], 3, ckey)
+          transport.send_reliable_frame(transport.KIND_ENTS, "ents", frames[part + 1], 3, ckey, job.si)
         end
         return
       end
@@ -1405,6 +1639,7 @@ local function snapshot_step(surface, s)
     job.count = surface.count_entities_filtered({
       area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = registry.excluded_types(), invert = true,
     })
+    note_count("world_snap_count")
     job.si = surface.index
     job.rev = M.rev(surface.index, job.k)
     -- The client still has this chunk as it is now: nothing to read or send.
@@ -1487,7 +1722,7 @@ end
 -- Something was built, mined or changed at the entity: if its chunk is being read, it is read again.
 function M.touched(entity)
   if entity and entity.valid then
-    M.bump(entity.surface.index, entity.position)
+    M.bump(entity.surface.index, entity.position, entity)
   end
   local s = storage.f3d
   local job = s and s.snap
@@ -1540,6 +1775,7 @@ local function next_refresh(surface)
     local count = surface.count_entities_filtered({
       area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = registry.excluded_types(), invert = true,
     })
+    note_count("world_refresh_count")
     budget.spend(2, "chunks")
     if count == sent.n then
       counted(s)[k] = count
@@ -1558,6 +1794,19 @@ end
 -- 8 s), against the count its snapshot had; an event in a chunk (bump) starts its count again from
 -- the next look, since the client was told of it. A count that changed unseen sends the chunk again.
 M.count_interval = 4  -- ticks between two counts (0: none; tools/mod_tests set it, a constant otherwise)
+local COUNT_MAX_INTERVAL = 32
+local COUNT_PER_CHUNK_LIMIT = 8
+
+local function count_wait_for(base, streak)
+  if streak <= 2 then
+    return base
+  elseif streak <= 4 then
+    return math.min(COUNT_MAX_INTERVAL, base * 2)
+  elseif streak == 5 then
+    return math.min(COUNT_MAX_INTERVAL, base * 4)
+  end
+  return COUNT_MAX_INTERVAL
+end
 
 local function count_check(surface, s)
   local order = s.order
@@ -1572,10 +1821,20 @@ local function count_check(surface, s)
   if not c or s.queued[k] or (s.snap and s.snap.k == k) then
     return
   end
+  local bo_on = perf.on("count_backoff")
+  local tick = game.tick
+  if bo_on and n <= COUNT_PER_CHUNK_LIMIT then
+    local bo = s.count_bo and s.count_bo[k]
+    if bo and tick < bo.n then
+      return
+    end
+  end
   local x0, y0 = c[1] * CHUNK, c[2] * CHUNK
   local count = surface.count_entities_filtered({
     area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = registry.excluded_types(), invert = true,
   })
+  M.counts.count_checks = M.counts.count_checks + 1
+  note_count("world_count_check")
   budget.spend(2, "chunks")
   local seen = counted(s)
   local before = seen[k]
@@ -1584,6 +1843,20 @@ local function count_check(surface, s)
   elseif before ~= count then
     M.bump(surface.index, { x = x0 + 16, y = y0 + 16 }) -- the client's kept copy is out of date too
     enqueue(k)
+  elseif bo_on then
+    if n <= COUNT_PER_CHUNK_LIMIT then
+      s.count_bo = s.count_bo or {}
+      local prev = s.count_bo[k]
+      local streak = (prev and prev.s or 0) + 1
+      local wait = count_wait_for(M.count_interval, streak)
+      s.count_bo[k] = { s = streak, n = tick + wait }
+    else
+      local streak = (s.count_qstreak or 0) + 1
+      local wait = count_wait_for(M.count_interval, streak)
+      s.count_qstreak = streak
+      s.count_iv = wait
+      s.count_next = tick + wait
+    end
   end
 end
 
@@ -1610,6 +1883,7 @@ local function kept_step(surface, s)
       local n = surface.count_entities_filtered({
         area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = registry.excluded_types(), invert = true,
       })
+      note_count("world_kept_count")
       budget.spend(2, "chunks")
       -- Counted since its last event, and not as many now: something changed unseen, not told.
       local before = seen[k]
@@ -1627,16 +1901,42 @@ local function kept_step(surface, s)
 end
 
 function M.tick()
+  sync_perf_if_needed()
+  if skip_region_tick and skip_region_tick ~= (game and game.tick or 0) then
+    M.clear_skip_region_bump()
+  end
+  if gui_noop_tick and gui_noop_tick ~= (game and game.tick or 0) then
+    M.clear_gui_noop()
+  end
   local s = storage.f3d
   local surface = M.surface()
   if game.tick % REFRESH_INTERVAL == 0 then
     next_refresh(surface)
   end
-  if M.count_interval > 0 and game.tick % M.count_interval == 0 then
-    count_check(surface, s)
+  local pace = perf.on("call_pace")
+  local rl = pace and math.max(rate.level(), budget.pressure()) or 0
+  local c_int = (pace and rl > 0 and M.count_interval > 0) and (M.count_interval * (rl + 1)) or M.count_interval
+  if c_int > 0 and game.tick % c_int == 0 then
+    local run = true
+    if perf.on("count_backoff") and s.order and #s.order > COUNT_PER_CHUNK_LIMIT then
+      run = game.tick >= (s.count_next or 0)
+    end
+    if run then
+      count_check(surface, s)
+    end
   end
   kept_step(surface, s)
-  if game.tick % DECORATIVE_INTERVAL == 0 or (s.dec_dirty and next(s.dec_dirty)) then
+  local dec_int = (pace and rl > 0) and (DECORATIVE_INTERVAL * rate.factor("mv")) or DECORATIVE_INTERVAL
+  if map034() then
+    if s.dec_dirty and next(s.dec_dirty) then
+      if s.dec_next_tick == nil or game.tick >= s.dec_next_tick then
+        send_dirty_decoratives(surface)
+      else
+        M.counts.dec_wait_skips = M.counts.dec_wait_skips + 1
+        note_count("world_dec_wait_skip")
+      end
+    end
+  elseif game.tick % dec_int == 0 or (s.dec_dirty and next(s.dec_dirty)) then
     send_dirty_decoratives(surface)
   end
   -- At most f3d-chunks-per-tick chunks start a tick, and each is read in slices while the work
@@ -1652,7 +1952,8 @@ function M.tick()
   if s.rq and budget.can(REQUEUE_PER_TICK / REQUEUE_UNITS, "chunks", WORLD_SHARE) then
     budget.spend(rq_step(s, REQUEUE_PER_TICK) / REQUEUE_UNITS, "chunks")
   end
-  local starts = math.max(settings.global["f3d-chunks-per-tick"].value, ROOM_STARTS)
+  local starts = (pace and rl >= 1 and not photo.on()) and 1
+    or math.max(settings.global["f3d-chunks-per-tick"].value, ROOM_STARTS)
   local share, backlog = WORLD_SHARE, MAX_BACKLOG
   if photo.on() then
     starts, share, backlog = math.max(starts, photo.STARTS), photo.SHARE, photo.BACKLOG

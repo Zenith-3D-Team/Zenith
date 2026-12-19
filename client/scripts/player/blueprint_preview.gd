@@ -21,6 +21,7 @@ const ProtoDB := preload("res://scripts/world/protos.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Ghosts := preload("res://scripts/world/ghosts.gd")
+const InserterArms := preload("res://scripts/world/inserter_arms.gd")
 const AltArrows := preload("res://scripts/world/alt_arrows.gd")
 const AltOverlay := preload("res://scripts/ui/factorio/alt_overlay.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
@@ -29,6 +30,7 @@ const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const SpriteStandins := preload("res://scripts/world/sprite_standins.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const GhostShader := preload("res://shaders/ghost.gdshader")
 const GhostDepthShader := preload("res://shaders/ghost_depth.gdshader")
 const IconShader := preload("res://shaders/billboard_icon.gdshader")
@@ -49,8 +51,8 @@ const REACH := 6.0
 const MAX_INDEXED := 400
 ## What never stands in the way (player_input.gd _blocked).
 const PASSABLE := {"resource": true, "entity-ghost": true, "tile-ghost": true}
-## Trees and rocks: Shift's forced build marks them for deconstruction instead.
-const NATURE := {"tree": true, "simple-entity": true}
+## Trees, rocks and plants: Shift's forced build marks them for deconstruction instead.
+const NATURE := {"tree": true, "simple-entity": true, "plant": true}
 ## The machines a flip mirrors (Factorio's `mirror`), and the rails that mirror into other pieces of
 ## the same rail (planners.lua MIRROR_TYPES, RAIL_MIRROR: the mod's mirrored copy).
 const MIRROR_TYPES := {"assembling-machine": true, "furnace": true}
@@ -73,6 +75,8 @@ var replace_groups := {}
 var xprops := Callable()
 ## Callable(proto id) -> bool: the surface forbids it (a planet's pressure, gravity, field).
 var refused := Callable()
+## UiModel (optional): used to check `character_info["cde"]` (cliff deconstruction enabled) for forced mode.
+var ui_model = null
 
 var _material: ShaderMaterial
 ## What is laid out: the caller's key, entries, tiles, turn and flip.
@@ -110,6 +114,8 @@ var _fill_buf := PackedFloat32Array()
 var _filled: Array = []  # [Mesh, PackedFloat32Array, instances]
 var _cards := {}  # picture card Mesh -> Array of Transform3D
 var _tile_xf: Array = []
+var _tile_buf := PackedFloat32Array()
+var _tile_count := 0
 var _items: Array = []  # [proto, local centre, footprint (as turned), Mesh or null, instance]
 ## What is drawn: its entities (as _items), each model's MultiMesh, and which are red.
 var _shown: Array = []
@@ -119,17 +125,20 @@ var _bad := PackedByteArray()
 ## The check round the entities: the next one, how many still to check for the latest state.
 var _centre := Vector2.INF
 var _mode := -1
+var _last_cde := false
 var _check_i := 0
 var _check_left := 0
-var _refused := {}
-var _index := {}  # chunk -> [PackedInt32Array (proto id + 1, MIXED, VOID), PackedByteArray (trees and rocks), its ChunkView's id]
-var _unloaded := {}  # chunks looked at that weren't loaded: checked again when they come
-var _index_chunk := Vector2i(1 << 30, 0)
-var _index_last: Array = []
+var _native_bp: Object = null
 ## Time spent and entities laid out and checked, for tests and probes.
 var usec_spent := 0
 var laid_out := 0
 var checked := 0
+
+
+func _nat() -> Object:
+	if _native_bp == null and NativeLibrary.ensure() and ClassDB.class_exists(&"BlueprintPreviewNative"):
+		_native_bp = ClassDB.instantiate(&"BlueprintPreviewNative")
+	return _native_bp
 
 
 func _ready() -> void:
@@ -165,9 +174,11 @@ func show_blueprint(key: Variant, entries: Array, tiles: Array, centre: Vector2,
 	if _key == null or typeof(key) != typeof(_key) or key != _key or turn != _turn or mirror != _mirror:
 		_begin(key, entries, tiles, turn, mirror)
 	position = Vector3(centre.x, 0.0, centre.y)
-	if centre != _centre or mode != _mode:
+	var cde := _can_decon_cliffs()
+	if centre != _centre or mode != _mode or cde != _last_cde:
 		_centre = centre
 		_mode = mode
+		_last_cde = cde
 		_again()
 	if _stage == 0 and _check_left == 0:
 		var sig := _current_alt_sig()
@@ -186,8 +197,6 @@ func show_blueprint(key: Variant, entries: Array, tiles: Array, centre: Vector2,
 func clear() -> void:
 	visible = false
 	_centre = Vector2.INF
-	if _index.size() > MAX_INDEXED:
-		_forget_index()
 
 
 ## The layout is drawn and every entity checked where it stands now.
@@ -225,7 +234,7 @@ func multimesh_of(mesh: Mesh) -> MultiMesh:
 
 ## The flat ghost squares of its tiles.
 func tile_count() -> int:
-	return _tile_xf.size() if _stage == 0 else 0
+	return _tile_count if _stage == 0 else 0
 
 
 func _begin(key: Variant, entries: Array, tiles: Array, turn: int, mirror: bool) -> void:
@@ -256,7 +265,12 @@ func _begin(key: Variant, entries: Array, tiles: Array, turn: int, mirror: bool)
 	_filled = []
 	_cards.clear()
 	_tile_xf = []
+	_tile_buf = PackedFloat32Array()
+	_tile_count = 0
 	_items = []
+	var nat := _nat()
+	if nat != null:
+		nat.call("bp_begin", entries, tiles, turn, mirror, world.protos)
 	# The old layout faces another way: it goes now, not when the new one is done.
 	for c in get_children():
 		c.visible = false
@@ -264,9 +278,9 @@ func _begin(key: Variant, entries: Array, tiles: Array, turn: int, mirror: bool)
 
 func _again() -> void:
 	_check_left = _shown.size()
-	_refused.clear()
-	_index_chunk = Vector2i(1 << 30, 0)
-	_index_last = []
+	var nat := _nat()
+	if nat != null:
+		nat.call("bp_reset_check")
 
 
 func _work(t0: int, allow: int) -> void:
@@ -296,84 +310,33 @@ func _work(t0: int, allow: int) -> void:
 
 
 func _step_place() -> void:
-	var end := mini(_i + 64, _entries.size())
-	while _i < end:
-		var e: Dictionary = _entries[_i]
-		var proto: ProtoDB.EntityProto = world.protos.entity(int(e.get("p", -1)))
-		if proto == null:
-			_place.append(null)
-			_i += 1
-			continue
-		var at: Vector2 = e.get("at", Vector2.ZERO)
-		var dir := int(e.get("d", 0))
-		var flipped := bool(e.get("f", false))
-		if _mirror:
-			# East-west, as the mod mirrors the blueprint (planners.lua mirrored).
-			at.x = -at.x
-			dir = _mirrored_dir(proto.type, dir)
-			if MIRROR_TYPES.has(proto.type):
-				flipped = not flipped
-		for t in _turn:
-			at = Vector2(-at.y, at.x)  # a quarter turn clockwise (y is south)
-		dir = posmod(dir + _turn * 4, 16)
-		var x = e.get("x")
-		_place.append([proto, at, dir, flipped, x if x is Dictionary else {}])
-		if TURRET_TYPES.has(proto.type):
-			turret_spots.append([proto.id, at, dir])
-		var k := Vector2i(roundi(at.x * 2.0), roundi(at.y * 2.0))
-		if BELTS.has(proto.type):
-			_belt_at[k] = _i
-		elif PIPES.has(proto.type):
-			_pipe_at[k] = _i
-		elif proto.type == "wall" or proto.type == "gate":
-			_wall_at[k] = _i
-		if WorldMirror.BELT_TYPES.has(proto.type):
-			for tk: Vector2i in _belt_doubled_tiles(proto, at, dir):
-				_belt_tile_at[tk] = _i
-		_i += 1
-	if _i >= _entries.size():
+	var nat := _nat()
+	if nat == null:
+		_stage = 2
+		_i = 0
+		return
+	var res: Dictionary = nat.call("bp_step_place", _i, 512)
+	_i = int(res.get("next", _entries.size()))
+	if bool(res.get("done", true)):
+		turret_spots = res.get("turret_spots", [])
 		_stage = 2
 		_i = 0
 
 
-static func _mirrored_dir(type: String, dir: int) -> int:
-	if RAIL_MIRROR_8.has(type):
-		return posmod(int(RAIL_MIRROR_8[type]) - dir, 8)
-	if RAIL_MIRROR_16.has(type):
-		return posmod(int(RAIL_MIRROR_16[type]) - dir, 16)
-	return posmod(16 - dir, 16)
-
-
 func _step_extra() -> void:
-	var end := mini(_i + 64, _place.size())
-	while _i < end:
-		var p = _place[_i]
-		var extra := {}
-		var b_ends := 0
-		if p != null:
-			var proto: ProtoDB.EntityProto = p[0]
-			var at: Vector2 = p[1]
-			var dir := int(p[2])
-			var k := Vector2i(roundi(at.x * 2.0), roundi(at.y * 2.0))
-			match proto.type:
-				"transport-belt":
-					extra = {"s": _belt_shape(k, dir)}
-				"underground-belt", "linked-belt":
-					extra = {"u": "o" if str((p[4] as Dictionary).get("u", "i")) == "o" else "i"}
-				"pipe", "infinity-pipe", "heat-pipe", "pipe-to-ground":
-					extra = {"pc": _pipe_mask(k, proto.type == "heat-pipe")}
-				"wall":
-					extra = {"wc": _wall_mask(k)}
-			b_ends = _compute_belt_ends(proto, at, dir, extra)
-			var gpos := _grid_pos_for(proto, dir)
-			var key := ModelLibrary.model_name(proto.name, proto.type, extra, dir) + "|" + proto.name + "|" + str(b_ends)
-			if not _models.has(key):
-				var fb: Variant = world._fluid_ports.get(proto.id) if world != null else null
-				_models[key] = [proto.name, proto.type, extra, dir, gpos, b_ends, fb]
-		_extra.append(extra)
-		_belt_ends.append(b_ends)
-		_i += 1
-	if _i >= _place.size():
+	var nat := _nat()
+	if nat == null:
+		_stage = 3
+		_wait_from = Time.get_ticks_msec()
+		return
+	var fb_dict: Dictionary = world._fluid_ports if world != null else {}
+	var res: Dictionary = nat.call("bp_step_extra", _i, 512, fb_dict)
+	_i = int(res.get("next", _entries.size()))
+	for m: Array in (res.get("models", []) as Array):
+		var key := ModelLibrary.model_name(str(m[0]), str(m[1]), m[2], int(m[3])) + "|" + str(m[0]) + "|" + str(m[5])
+		if not _models.has(key):
+			_models[key] = m
+	if bool(res.get("done", true)):
 		_stage = 3
 		_wait_from = Time.get_ticks_msec()
 		_models_ready()  # asks for them all now
@@ -496,125 +459,100 @@ func _models_ready() -> bool:
 
 
 func _step_build() -> void:
-	var end := mini(_i + 64, _place.size())
-	while _i < end:
-		var p = _place[_i]
-		var idx := _i
-		_i += 1
-		if p == null:
-			continue
-		var proto: ProtoDB.EntityProto = p[0]
-		var at: Vector2 = p[1]
-		var dir := int(p[2])
-		var extra: Dictionary = _extra[idx]
-		var b_ends := int(_belt_ends[idx]) if idx < _belt_ends.size() else 0
-		var size := proto.tile_size
-		if posmod(roundi(dir / 4.0), 2) == 1:
-			size = Vector2i(size.y, size.x)
-		var flip := Basis.from_scale(Vector3(-1, 1, 1)) if bool(p[3]) else Basis.IDENTITY
-		var gpos := _grid_pos_for(proto, dir)
-		var fb: Variant = world._fluid_ports.get(proto.id) if world != null else null
-		var pieces := Ghosts.ghost_pieces(proto.name, proto.type, extra, dir, gpos, b_ends, flip, 0, fb) \
-			if ModelLibrary.entity_ready(proto.name, proto.type, extra, dir) else []
-		if not pieces.is_empty():
-			var shift := Vector3(at.x - gpos.x, 0.0, at.y - gpos.y)
-			var main_mesh: Mesh = pieces[0][0]
-			var main_xf: Transform3D = pieces[0][1]
-			main_xf.origin += shift
-			if not _xfs.has(main_mesh):
-				_xfs[main_mesh] = []
-			var main_list: Array = _xfs[main_mesh]
-			var main_inst := main_list.size()
-			main_list.append(main_xf)
-			var extra_insts: Array = []
-			for pi in range(1, pieces.size()):
-				var pm: Mesh = pieces[pi][0]
-				var pxf: Transform3D = pieces[pi][1]
-				pxf.origin += shift
-				if not _xfs.has(pm):
-					_xfs[pm] = []
-				var plist: Array = _xfs[pm]
-				extra_insts.append([pm, plist.size()])
-				plist.append(pxf)
-			_items.append([proto, at, size, main_mesh, main_inst, extra_insts])
-		else:
-			var lift := Visuals.flight_lift(proto.type)
-			var card := SpriteStandins.card(proto.name, dir, proto.size(), proto.type) if proto.type != "resource" else null
-			if card != null:
-				if not _cards.has(card):
-					_cards[card] = []
-				(_cards[card] as Array).append(SpriteStandins.transform(at, lift))
-				_items.append([proto, at, size, null, -1])
+	var nat := _nat()
+	if nat == null:
+		_stage = 5
+		return
+	var rows: Array = nat.call("bp_get_build_slice", _i, 64)
+	if rows.is_empty():
+		_i = _entries.size()
+	else:
+		for p in rows:
+			_i += 1
+			if p == null:
 				continue
-			var mesh := Visuals.box_mesh()
-			var xf := Visuals.placeholder_transform(proto, at, dir, Visuals.height_for(proto), lift)
-			xf.basis = xf.basis * flip
-			if not _xfs.has(mesh):
-				_xfs[mesh] = []
-			var list: Array = _xfs[mesh]
-			_items.append([proto, at, size, mesh, list.size()])
-			list.append(xf)
-	if _i >= _place.size():
-		for t in _tiles:
-			var c: Vector2 = (t as Vector2) + Vector2(0.5, 0.5)
-			if _mirror:
-				c.x = -c.x
-			for q in _turn:
-				c = Vector2(-c.y, c.x)
-			_tile_xf.append(Transform3D(Basis.from_scale(Vector3(0.96, 0.02, 0.96)), Vector3(c.x, 0.04, c.y)))
+			var pa: Array = p
+			var proto: ProtoDB.EntityProto = pa[0]
+			var at: Vector2 = pa[1]
+			var dir := int(pa[2])
+			var flipped := bool(pa[3])
+			var extra: Dictionary = pa[4]
+			var b_ends := int(pa[5])
+			var size: Vector2i = pa[6]
+			var gpos: Vector2 = pa[7]
+			var flip := Basis.from_scale(Vector3(-1, 1, 1)) if flipped else Basis.IDENTITY
+			var fb: Variant = world._fluid_ports.get(proto.id) if world != null else null
+			var pieces := Ghosts.ghost_pieces(proto.name, proto.type, extra, dir, gpos, b_ends, flip, 0, fb) \
+				if ModelLibrary.entity_ready(proto.name, proto.type, extra, dir) else []
+			if not pieces.is_empty():
+				var shift := Vector3(at.x - gpos.x, 0.0, at.y - gpos.y)
+				var main_mesh: Mesh = pieces[0][0]
+				var main_xf: Transform3D = pieces[0][1]
+				main_xf.origin += shift
+				if not _xfs.has(main_mesh):
+					_xfs[main_mesh] = []
+				var main_list: Array = _xfs[main_mesh]
+				var main_inst := main_list.size()
+				main_list.append(main_xf)
+				var extra_insts: Array = []
+				for pi in range(1, pieces.size()):
+					var pm: Mesh = pieces[pi][0]
+					var pxf: Transform3D = pieces[pi][1]
+					pxf.origin += shift
+					if not _xfs.has(pm):
+						_xfs[pm] = []
+					var plist: Array = _xfs[pm]
+					extra_insts.append([pm, plist.size()])
+					plist.append(pxf)
+				_items.append([proto, at, size, main_mesh, main_inst, extra_insts])
+			else:
+				var lift := Visuals.flight_lift(proto.type)
+				var card := SpriteStandins.card(proto.name, dir, proto.size(), proto.type) if proto.type != "resource" else null
+				if card != null:
+					if not _cards.has(card):
+						_cards[card] = []
+					(_cards[card] as Array).append(SpriteStandins.transform(at, lift))
+					if InserterArms.bp_inserter_arms and proto.type == "inserter":
+						var x: Dictionary = xprops.call(proto) if xprops.is_valid() else {}
+						var pick: Vector2 = InserterArms.cycle_of(proto.name, x)["pick"]
+						var hand := InserterArms._turn(pick, dir)
+						var arm_pose: Dictionary = InserterArms.sprite_arm_pose(proto.name, hand, false, dir)
+						for piece: Array in arm_pose.get("pieces", []):
+							var arm_card: Mesh = piece[0]
+							var arm_xf: Transform3D = piece[1]
+							arm_xf.origin += Vector3(at.x, lift, at.y)
+							if not _cards.has(arm_card):
+								_cards[arm_card] = []
+							(_cards[arm_card] as Array).append(arm_xf)
+					_items.append([proto, at, size, null, -1])
+					continue
+				var mesh := Visuals.box_mesh()
+				var xf := Visuals.placeholder_transform(proto, at, dir, Visuals.height_for(proto), lift)
+				xf.basis = xf.basis * flip
+				if not _xfs.has(mesh):
+					_xfs[mesh] = []
+				var list: Array = _xfs[mesh]
+				_items.append([proto, at, size, mesh, list.size()])
+				list.append(xf)
+	if _i >= _entries.size():
+		_tile_count = _tiles.size()
+		_tile_buf = nat.call("bp_tile_transforms_packed", _tiles, _turn, _mirror) if _tile_count > 0 else PackedFloat32Array()
 		_fill_meshes = _xfs.keys()
 		_fill_m = 0
 		_fill_i = 0
 		_stage = 5
 
 
-## Up to 256 instances into the buffer being filled; a model done goes to _filled.
+## Packs the MultiMesh buffers in C++ (BlueprintPreviewNative), one model per step.
 func _step_fill() -> void:
 	if _fill_m >= _fill_meshes.size():
 		_stage = 6
 		return
+	var nat := _nat()
 	var list: Array = _xfs[_fill_meshes[_fill_m]]
-	if _fill_i == 0:
-		_fill_buf = PackedFloat32Array()
-		_fill_buf.resize(list.size() * 16)
-	var end := mini(_fill_i + 256, list.size())
-	for i in range(_fill_i, end):
-		_write_row(i, list[i])
-	_fill_i = end
-	if end < list.size():
-		return
-	_filled.append([_fill_meshes[_fill_m], _fill_buf, list.size()])
-	_fill_buf = PackedFloat32Array()
-	_fill_i = 0
+	var buf: PackedFloat32Array = nat.call("bp_pack_transforms", list, 0, -1) if nat != null else PackedFloat32Array()
+	_filled.append([_fill_meshes[_fill_m], buf, list.size()])
 	_fill_m += 1
-
-
-## Instance `i`'s transform into the buffer being filled: a MultiMesh's 16 floats an instance are the
-## transform's rows, then its custom data.
-func _write_row(i: int, t: Transform3D) -> void:
-	var k := i * 16
-	_fill_buf[k] = t.basis.x.x
-	_fill_buf[k + 1] = t.basis.y.x
-	_fill_buf[k + 2] = t.basis.z.x
-	_fill_buf[k + 3] = t.origin.x
-	_fill_buf[k + 4] = t.basis.x.y
-	_fill_buf[k + 5] = t.basis.y.y
-	_fill_buf[k + 6] = t.basis.z.y
-	_fill_buf[k + 7] = t.origin.y
-	_fill_buf[k + 8] = t.basis.x.z
-	_fill_buf[k + 9] = t.basis.y.z
-	_fill_buf[k + 10] = t.basis.z.z
-	_fill_buf[k + 11] = t.origin.z
-	for c in 4:
-		_fill_buf[k + 12 + c] = 0.0  # custom data: not red
-
-
-## An instance's 16 floats in a MultiMesh's buffer: its transform's rows, then its custom data (0:
-## not red).
-static func _row(t: Transform3D) -> PackedFloat32Array:
-	return PackedFloat32Array([t.basis.x.x, t.basis.y.x, t.basis.z.x, t.origin.x,
-		t.basis.x.y, t.basis.y.y, t.basis.z.y, t.origin.y,
-		t.basis.x.z, t.basis.y.z, t.basis.z.z, t.origin.z, 0.0, 0.0, 0.0, 0.0])
 
 
 func _install() -> void:
@@ -624,16 +562,13 @@ func _install() -> void:
 	_mm_of.clear()
 	for f in _filled:
 		_mm_of[f[0]] = _add(f[0], f[1], int(f[2]), _material)
-	if not _tile_xf.is_empty():
-		var buf := PackedFloat32Array()
-		for t in _tile_xf:
-			buf.append_array(_row(t))
-		_add(Visuals.box_mesh(), buf, _tile_xf.size(), _material)
+	if _tile_count > 0:
+		_add(Visuals.box_mesh(), _tile_buf, _tile_count, _material)
+	var nat := _nat()
 	for card in _cards:
-		var buf := PackedFloat32Array()
-		for t in _cards[card]:
-			buf.append_array(_row(t))
-		_add(card, buf, (_cards[card] as Array).size(), SpriteStandins.ghost_material(card, TINT))
+		var card_xfs: Array = _cards[card]
+		var buf: PackedFloat32Array = nat.call("bp_pack_transforms", card_xfs, 0, -1) if nat != null else PackedFloat32Array()
+		_add(card, buf, card_xfs.size(), SpriteStandins.ghost_material(card, TINT))
 	_shown = _items
 	_shown_xfs = _xfs
 	laid_out = _shown.size()
@@ -642,6 +577,8 @@ func _install() -> void:
 	_bad = PackedByteArray()
 	_bad.resize(_shown.size())
 	_check_i = 0
+	if nat != null:
+		nat.call("bp_set_check_items", _shown, world.protos, replace_groups, xprops)
 	_stage = 0
 	_again()
 	_apply_alt_state(_current_alt_sig())
@@ -663,178 +600,45 @@ func _add(mesh: Mesh, buf: PackedFloat32Array, n: int, material: Material) -> Mu
 
 
 func _step_check(t0: int, allow: int) -> void:
-	var n := _shown.size()
-	var steps := 0
-	while _check_left > 0:
-		if (steps & 15) == 15 and Time.get_ticks_usec() - t0 > allow:
-			return
-		var i := _check_i
-		_check_i = (i + 1) % n
-		_check_left -= 1
-		steps += 1
+	var nat := _nat()
+	if nat == null:
+		_check_left = 0
+		return
+	var res: Dictionary = nat.call("bp_check_step", world, _centre, _mode, _check_i, _check_left, t0 + allow, xprops, refused, _can_decon_cliffs())
+	_check_i = int(res.get("check_i", _check_i))
+	_check_left = int(res.get("check_left", 0))
+	checked += int(res.get("checked_delta", 0))
+	var changes: PackedInt32Array = res.get("changes", PackedInt32Array())
+	for k in range(0, changes.size(), 2):
+		var i := changes[k]
+		var b := changes[k + 1]
+		_bad[i] = b
 		var it: Array = _shown[i]
-		var b := 1 if _blocked(it) else 0
-		checked += 1
-		if b != _bad[i]:
-			_bad[i] = b
-			if it[3] != null:
-				(_mm_of[it[3]] as MultiMesh).set_instance_custom_data(int(it[4]), Color(float(b), 0.0, 0.0, 0.0))
-			if it.size() > 5:
-				for pair: Array in (it[5] as Array):
-					(_mm_of[pair[0]] as MultiMesh).set_instance_custom_data(int(pair[1]), Color(float(b), 0.0, 0.0, 0.0))
+		var col := Color(float(b), 0.0, 0.0, 0.0)
+		if it[3] != null:
+			(_mm_of[it[3]] as MultiMesh).set_instance_custom_data(int(it[4]), col)
+		if it.size() > 5:
+			for pair: Array in (it[5] as Array):
+				(_mm_of[pair[0]] as MultiMesh).set_instance_custom_data(int(pair[1]), col)
 
 
-## Something it doesn't replace is on its footprint (player_input.gd _blocked's rule: ore, ghosts, the
-## same type and its fast-replace group don't count; trees and rocks not when forced, nothing when
-## super-forced), or empty space, or the surface forbids it.
-func _blocked(it: Array) -> bool:
-	var proto: ProtoDB.EntityProto = it[0]
-	if refused.is_valid():
-		if not _refused.has(proto.id):
-			_refused[proto.id] = bool(refused.call(proto.id))
-		if _refused[proto.id]:
-			return true
-	var pos: Vector2 = _centre + (it[1] as Vector2)
-	var size: Vector2i = it[2]
-	var x0 := floori(pos.x - size.x * 0.5 + 0.05)
-	var y0 := floori(pos.y - size.y * 0.5 + 0.05)
-	var group := str(replace_groups.get(proto.type, ""))
-	var held_x := _x(proto)
-	var fg := str(held_x.get("fg", ""))
-	var on_water := held_x.has("wb") and not held_x.has("tb")
-	for dy in size.y:
-		for dx in size.x:
-			var tx := x0 + dx
-			var ty := y0 + dy
-			var c := Vector2i(floori(tx / float(WorldMirror.CHUNK)), floori(ty / float(WorldMirror.CHUNK)))
-			var ix := _index_for(c)
-			if ix.is_empty():
-				continue
-			var k := (ty - c.y * WorldMirror.CHUNK) * WorldMirror.CHUNK + (tx - c.x * WorldMirror.CHUNK)
-			var id := (ix[0] as PackedInt32Array)[k]
-			if id == VOID:
-				return true
-			if on_water and (ix[3] as PackedByteArray)[k] != 0:
-				return true
-			if _mode < 2:
-				if id == MIXED:
-					return true
-				if id > 0:
-					var other: ProtoDB.EntityProto = world.protos.entity(id - 1)
-					if other != null and fg != "" and str(_x(other).get("fg", "")) != fg:
-						return true
-					if other != null and fg == "" and other.type != proto.type and (group == "" or str(replace_groups.get(other.type, "")) != group):
-						return true
-				if _mode == 0 and (ix[1] as PackedByteArray)[k] != 0:
-					return true
-	return false
-
-
-## A chunk's index of what stands on each of its tiles, made the first time it is asked for; [] for a
-## chunk not loaded (nothing known there stands in the way, as the build preview has it).
-func _index_for(c: Vector2i) -> Array:
-	if c == _index_chunk:
-		return _index_last
-	var got = _index.get(c)
-	if got != null:
-		# Made for the chunk then loaded there: another surface's (world.gd reset) is made again.
-		var cv = world.chunks.get(c)
-		if cv == null or int(got[2]) != cv.get_instance_id():
-			got = null
-	if got == null:
-		got = _make_index(c)
-		if (got as Array).is_empty():
-			_unloaded[c] = true
-		else:
-			_index[c] = got
-	_index_chunk = c
-	_index_last = got
-	return got
-
-
-func _make_index(c: Vector2i) -> Array:
-	var cv = world.chunks.get(c)
-	if cv == null:
-		return []
-	var n := WorldMirror.CHUNK
-	var solid := PackedInt32Array()
-	solid.resize(n * n)
-	var nature := PackedByteArray()
-	nature.resize(n * n)
-	var water := PackedByteArray()
-	water.resize(n * n)
-	if cv.tile_ids.size() == n * n:
-		for k in n * n:
-			if world.protos.is_void(cv.tile_ids[k]):
-				solid[k] = VOID
-			elif world.protos.is_water(cv.tile_ids[k]):
-				water[k] = 1
-	var area := Rect2(Vector2(c) * n, Vector2(n, n))
-	var near := area.grow(REACH)
-	for dy in range(-1, 2):
-		for dx in range(-1, 2):
-			var other_cv = world.chunks.get(c + Vector2i(dx, dy))
-			if other_cv == null:
-				continue
-			for r: WorldMirror.Rec in other_cv.entities.values():
-				if (dx != 0 or dy != 0) and not near.has_point(r.pos):
-					continue
-				if r.extra.has("hid"):
-					continue  # removed by the player, the game's `del` on its way
-				var other: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
-				if other == null or PASSABLE.has(other.type):
-					continue
-				var rect := _solid_rect(other, r.pos, r.dir).grow(-0.05).intersection(area)
-				if not rect.has_area():
-					continue
-				var is_nature := NATURE.has(other.type)
-				for ty in range(floori(rect.position.y), ceili(rect.end.y)):
-					for tx in range(floori(rect.position.x), ceili(rect.end.x)):
-						var k := (ty - c.y * n) * n + (tx - c.x * n)
-						if is_nature:
-							nature[k] = 1
-							continue
-						var cur := solid[k]
-						if cur == 0:
-							solid[k] = other.id + 1
-						elif cur > 0 and cur != other.id + 1:
-							var was: ProtoDB.EntityProto = world.protos.entity(cur - 1)
-							if was == null or was.type != other.type:
-								solid[k] = MIXED
-	return [solid, nature, cv.get_instance_id(), water]
-
-
-func _x(proto: ProtoDB.EntityProto) -> Dictionary:
-	return xprops.call(proto) if xprops.is_valid() else {}
-
-
-## The box something is solid by: its collision box (`cb`) when the game's differs from its selection box (a tree's crown), else the selection box.
-func _solid_rect(proto: ProtoDB.EntityProto, pos: Vector2, dir: int) -> Rect2:
-	var cb = _x(proto).get("cb")
-	if cb is Array and cb.size() == 4:
-		return WorldMirror.box_rect(Vector2(float(cb[0]), float(cb[1])), Vector2(float(cb[2]), float(cb[3])), pos, dir)
-	return WorldMirror.selection_rect(proto, pos, dir)
+func _can_decon_cliffs() -> bool:
+	return ui_model != null and int(ui_model.character_info.get("cde", 0)) != 0
 
 
 ## A chunk changed (built, mined, its tiles laid): its index and its neighbours' (a building reaches
 ## into them) are made again, and every entity is checked once more.
 func _on_changed(c: Vector2i) -> void:
-	var touched := _unloaded.erase(c)
-	for dy in range(-1, 2):
-		for dx in range(-1, 2):
-			if _index.erase(c + Vector2i(dx, dy)):
-				touched = true
-	_index_chunk = Vector2i(1 << 30, 0)
-	_index_last = []
+	var nat := _nat()
+	var touched := bool(nat.call("bp_on_changed", c)) if nat != null else false
 	if touched and visible:
 		_again()
 
 
 func _forget_index() -> void:
-	_index.clear()
-	_unloaded.clear()
-	_index_chunk = Vector2i(1 << 30, 0)
-	_index_last = []
+	var nat := _nat()
+	if nat != null:
+		nat.call("bp_clear_index")
 
 
 func _alt_context() -> Array:
@@ -876,7 +680,9 @@ func _rebuild_alt() -> void:
 		_alt_root.queue_free()
 		_alt_root = null
 	var ctx := _alt_context()
-	if not bool(ctx[0]) or _place.is_empty():
+	var nat := _nat()
+	var place_rows: Array = nat.call("bp_get_alt_entries") if nat != null else []
+	if not bool(ctx[0]) or place_rows.is_empty():
 		return
 	var ui_model: Variant = ctx[1]
 	var inserters := bool(Settings.get_value("interface", "alt_inserter_arrows"))
@@ -884,7 +690,7 @@ func _rebuild_alt() -> void:
 	var machines := bool(Settings.get_value("interface", "alt_machine_arrows"))
 	var arrow_xfs: Array = [[], [], []]
 	var icon_xfs := {}  # Texture2D -> Array[Transform3D]
-	for p in _place:
+	for p in place_rows:
 		if p == null:
 			continue
 		var proto: ProtoDB.EntityProto = p[0]

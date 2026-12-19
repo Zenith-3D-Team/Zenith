@@ -351,6 +351,9 @@ belts.spawn("splitter", bx + 3, by + 8.5, force="player", direction=4)
 far_belt = belts.spawn("transport-belt", bx + 100.5, by + 0.5, force="player", direction=4)
 belts.F.put_on_belt(far_belt, 1, "copper-plate", 0.5, 9200)
 belts.F.on_init()
+# (settled_packed_noread, default on, skips the routine full reads of these settled packed lanes, the only
+# ones that make `pu` parts here: off so every block, `pu` too, goes through the binary twin check.)
+belts.lua.eval('function(c) return package.loaded["scripts.belt_sim"].option_command(c) end')("settled_packed_noread off")
 belts.lua.execute("""
 local bs = package.loaded["scripts.belt_sim"]
 local function up(fn, name)
@@ -680,6 +683,22 @@ for _ in range(22):
 check(any(m.get("t") == "rb" for d in v4.raw for m in protocol.split_datagram(d))
       and not any(k == protocol.KIND_RB for d in v4.raw if d[:1] == bytes((protocol.WIRE_MAGIC,)) for k, _, _ in frames_of(d)),
       "v4: a bin 3 client gets rb as JSON text inside frames, never kind 23")
+
+# Wire version 10: pf block encode/decode round-trip, downgrade safety (<10 omits pf), and splitter sentinel validation.
+pf_sample = {
+    "t": "bs", "k": 100, "part": 1, "parts": 1, "p": 6, "w": 1, "fx": 0, "fy": 0, "fr": 64,
+    "lm": [801, 5, 256, 8, 0, 0, 0, 0, 0, 0, -5, 0],
+    "pc": [801, 100, 3, 32, 160],
+    "pf": [801, 100, 3, 96, 123456789],
+}
+check(not protocol.problems(pf_sample), f"v10 pf + complex splitter sentinel valid: {protocol.problems(pf_sample)}")
+rt10 = protocol.decode_frames(protocol.encode_datagram([protocol.encode_frame(protocol.KIND_BS, protocol._bs_body(pf_sample, version=10))], version=10))
+check(rt10 and rt10[0].get("pf") == pf_sample["pf"] and rt10[0].get("lm") == pf_sample["lm"],
+      f"v10: bs pf + negative sentinel roundtrip intact: {rt10}")
+rt9 = protocol.decode_frames(protocol.encode_datagram([protocol.encode_frame(protocol.KIND_BS, protocol._bs_body(pf_sample, version=9))], version=9))
+check(rt9 and "pf" not in rt9[0], f"v10->v9 downgrade omits pf block cleanly: {rt9}")
+bad_sentinel = {**pf_sample, "lm": [801, 1, 256, 8, 0, 0, 0, 0, 0, 0, -5, 0]}
+check(bool(protocol.problems(bad_sentinel)), "v10: negative splitter sentinel rejected on non-splitter kind=1")
 
 print(f"{ticks} ticks compared, {mv_parts} binary mv parts")
 if failures:

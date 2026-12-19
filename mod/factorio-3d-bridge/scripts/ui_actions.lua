@@ -26,6 +26,15 @@ local perf = require("scripts.perf")
 
 local M = {}
 
+M.counts = {
+  drop_into_calls = 0,
+  drop_into_belts = 0,
+  drop_into_nonbelts = 0,
+  drop_into_deduped = 0,
+}
+
+local drop_into_seen = setmetatable({}, { __mode = "k" }) -- client state -> { tick = <int>, units = { [unit] = true } }
+
 local ALT_INTERVAL = 60 -- Alt-mode icons once a second while it is on
 local ALT_MAX = 400
 local STATS_MAX = 60 -- items per statistics reply, most produced or consumed first
@@ -78,6 +87,59 @@ end
 
 local LANE_KEYS = 8 -- belt_sim.lua's: unit number * 8 + line index
 
+local function read_max_lines(e)
+  return e.get_max_transport_line_index()
+end
+
+local function belt_lanes_queued(e, now)
+  local bs = storage and storage.f3d and storage.f3d.bs
+  local bre = bs and bs.bre
+  if not (bre and e and e.valid and e.unit_number) then
+    return false
+  end
+  local ok, lines = pcall(read_max_lines, e)
+  if not (ok and lines and lines > 0) then
+    return false
+  end
+  local need_hi = now and perf.on("drop_read_now")
+  local base = e.unit_number * LANE_KEYS
+  for i = 1, lines do
+    local v = bre[base + i]
+    if need_hi then
+      if v ~= "hi" then
+        return false
+      end
+    elseif v == nil then
+      return false
+    end
+  end
+  return true
+end
+
+local function mark_drop_into_seen(unit, tick)
+  local s = storage and storage.f3d
+  if not (s and unit) then
+    return
+  end
+  local entry = drop_into_seen[s]
+  if not entry or entry.tick ~= tick then
+    entry = { tick = tick, units = {} }
+    drop_into_seen[s] = entry
+  end
+  entry.units[unit] = true
+end
+
+-- True when M.on_dropped_into already handled belt `unit` at `tick` (so also_bs avoids double wake).
+function M.was_dropped_into(unit, tick)
+  local s = storage and storage.f3d
+  local entry = s and unit and drop_into_seen[s]
+  if not entry then
+    return false
+  end
+  local now = tick or (game and game.tick or 0)
+  return entry.tick == now and entry.units[unit] == true
+end
+
 local function belt_lanes_changed(belts, now)
   if not perf.on("put_lanes") then
     return
@@ -85,7 +147,7 @@ local function belt_lanes_changed(belts, now)
   local keys = {}
   for _, e in ipairs(belts) do
     if e.valid and e.unit_number then
-      local ok, lines = pcall(function() return e.get_max_transport_line_index() end)
+      local ok, lines = pcall(read_max_lines, e)
       for i = 1, ok and lines or 0 do
         keys[#keys + 1] = e.unit_number * LANE_KEYS + i
       end
@@ -122,9 +184,24 @@ end
 -- first: Factorio's Ctrl+click empties the cursor's stack, not another stack of the item (I1).
 local remove_held = puppet.take_held
 
--- {item, x, y, hs?}: one of the item from the main inventory into the entity at that spot if it takes
--- it (Factorio's Z over a machine or chest), else onto a belt or the ground there. `hs`: the main
--- inventory slot the client's hand holds it from, the stack it comes off (and whose quality goes), L7.
+local HAND_ROLES = { main = true, guns = true, ammo = true, armor = true, trash = true }
+
+local function hand_inventory(c, main, cmd, item, quality)
+  local hr = type(cmd.hr) == "string" and cmd.hr or "main"
+  if hr ~= "main" and HAND_ROLES[hr] then
+    local inv = inventory.character_inventory(c, hr)
+    local query = quality and quality ~= "normal" and { name = item, quality = quality } or item
+    if inv and inv.get_item_count(query) > 0 then
+      return inv
+    end
+  end
+  return main
+end
+
+-- {item, x, y, hs?, hr?}: one of the item from the held character inventory (default main) into the
+-- entity at that spot if it takes it (Factorio's Z over a machine or chest), else onto a belt or the
+-- ground there. `hs`: the slot the client's hand holds it from, the stack it comes off (and whose
+-- quality goes), L7.
 function M.drop(cmd)
   local c = puppet.get()
   local at = c and position_of(cmd)
@@ -133,14 +210,15 @@ function M.drop(cmd)
     return
   end
   local main = c.get_main_inventory()
-  if not main or main.get_item_count(item) == 0 then
+  local src_inv = hand_inventory(c, main, cmd, item)
+  if not src_inv or src_inv.get_item_count(item) == 0 then
     return puppet.refuse_any("You have no " .. item)
   end
   if distance(c.position, at) > c.drop_item_distance + 0.5 then
     return puppet.refuse("Out of reach")
   end
   local hs = math.floor(tonumber(cmd.hs) or 0)
-  local quality = puppet.held_quality(main, hs, item) or "normal"
+  local quality = puppet.held_quality(src_inv, hs, item) or "normal"
   local stack = { name = item, count = 1 }
   if quality ~= "normal" then
     stack.quality = quality
@@ -154,7 +232,8 @@ function M.drop(cmd)
         return 0
       end)
       if ok and inserted > 0 then
-        remove_held(main, hs, item, 1, quality)
+        remove_held(src_inv, hs, item, 1, quality)
+        alt_mode.touch(e) -- (alt_now) a chest's Alt-mode icons on the next tick
         puppet.send_inventory_now()
         if registry.BELT_SET[e.type] then
           dropped_on_belt(e, at)
@@ -164,7 +243,7 @@ function M.drop(cmd)
       end
     end
   end
-  remove_held(main, hs, item, 1, quality)
+  remove_held(src_inv, hs, item, 1, quality)
   c.surface.spill_item_stack({ position = at, stack = stack, allow_belts = true, max_radius = 0, use_start_position_on_failure = true })
   inventory.mark_dirty()
   ground_items.mark_dirty()
@@ -181,11 +260,33 @@ end
 
 -- (`/f3d-perf drop_put`, Factorio's own Z in the game window, hybrid) A player's drop into an entity: on a belt,
 -- its drift checks every turn again and its lanes read in the next update, as Zenith's Z (no id to tell: the game
--- doesn't say where on the belt it went). Whether Factorio raises this for a belt isn't known; harmless if not.
+-- doesn't say where on the belt it went). Deduplicates same-(tick, unit) repeats per client session.
 function M.on_dropped_into(event)
-  local e = event.entity
-  if e and e.valid and registry.BELT_SET[e.type] and perf.on("drop_put") then
-    belt_sim.wake_unit(e.unit_number)
+  M.counts.drop_into_calls = M.counts.drop_into_calls + 1
+  local e = event and event.entity
+  if not (e and e.valid) then
+    return
+  end
+  if not registry.BELT_SET[e.type] then
+    M.counts.drop_into_nonbelts = M.counts.drop_into_nonbelts + 1
+    return
+  end
+  if not perf.on("drop_put") then
+    return
+  end
+  local unit = e.unit_number
+  local now = game and game.tick or 0
+  local dedup_on = perf.on("opt_034_master") ~= false
+  if dedup_on and unit and M.was_dropped_into(unit, now) then
+    M.counts.drop_into_deduped = M.counts.drop_into_deduped + 1
+    return
+  end
+  if unit then
+    mark_drop_into_seen(unit, now)
+  end
+  M.counts.drop_into_belts = M.counts.drop_into_belts + 1
+  belt_sim.wake_unit(unit)
+  if not (dedup_on and unit and belt_lanes_queued(e, true)) then
     belt_lanes_changed({ e }, true)
   end
 end
@@ -258,6 +359,25 @@ local function take_inventories(e)
   return out
 end
 
+local function take_from_inventory(c, inv, half)
+  local moved = 0
+  for _, entry in pairs(inv.get_contents()) do
+    local n = half and math.ceil(entry.count / 2) or entry.count
+    local stack = { name = entry.name, count = n, quality = entry.quality }
+    local removed = inv.remove(stack)
+    if removed > 0 then
+      stack.count = removed
+      local inserted = c.insert(stack)
+      if inserted < removed then
+        stack.count = removed - inserted
+        inv.insert(stack)
+      end
+      moved = moved + inserted
+    end
+  end
+  return moved
+end
+
 local BELTS = { ["transport-belt"] = true, ["underground-belt"] = true, splitter = true }
 
 -- Ctrl+click on a belt: its items into the character (half of each with `half`), or the held
@@ -324,10 +444,11 @@ function M.fast(cmd)
   if item ~= "" and not prototypes.item[item] then
     return
   end
+  local src_inv = item ~= "" and hand_inventory(c, main, cmd, item, quality) or main
   if BELTS[e.type] then
     local n = 0
     if item ~= "" then
-      n = math.min(main.get_item_count({ name = item, quality = quality }), tonumber(cmd.n) or stack_size(item))
+      n = math.min(src_inv.get_item_count({ name = item, quality = quality }), tonumber(cmd.n) or stack_size(item))
       n = half and math.ceil(n / 2) or n
       if n <= 0 then
         return puppet.refuse_any("You have no " .. item)
@@ -335,7 +456,7 @@ function M.fast(cmd)
     else
       n = half and 1 or 0
     end
-    local ok, err = pcall(belt_transfer, c, e, main, item, n, quality, hs)
+    local ok, err = pcall(belt_transfer, c, e, src_inv, item, n, quality, hs)
     if not ok then
       log("[factorio-3d-bridge] belt fast transfer: " .. tostring(err))
     end
@@ -345,7 +466,7 @@ function M.fast(cmd)
     return
   end
   if item ~= "" then
-    local have = main.get_item_count({ name = item, quality = quality })
+    local have = src_inv.get_item_count({ name = item, quality = quality })
     local n = math.min(have, math.max(1, math.floor(tonumber(cmd.n) or stack_size(item))))
     if half then
       n = math.ceil(n / 2)
@@ -357,7 +478,7 @@ function M.fast(cmd)
     if not ok or inserted == 0 then
       return puppet.refuse_any("Can't put " .. item .. " in there")
     end
-    remove_held(main, hs, item, inserted, quality)
+    remove_held(src_inv, hs, item, inserted, quality)
   else
     local moved = 0
     if e.type == "inserter" then
@@ -385,25 +506,19 @@ function M.fast(cmd)
       end
     end
     for _, inv in ipairs(take_inventories(e)) do
-      for _, entry in pairs(inv.get_contents()) do
-        local n = half and math.ceil(entry.count / 2) or entry.count
-        local stack = { name = entry.name, count = n, quality = entry.quality }
-        local removed = inv.remove(stack)
-        if removed > 0 then
-          stack.count = removed
-          local inserted = c.insert(stack)
-          if inserted < removed then
-            stack.count = removed - inserted
-            inv.insert(stack)
-          end
-          moved = moved + inserted
-        end
+      moved = moved + take_from_inventory(c, inv, half)
+    end
+    if moved == 0 and e.type == "inserter" and perf.on("fast_take_fuel") then
+      local okf, fuel = pcall(function() return e.get_fuel_inventory() end)
+      if okf and fuel and #fuel > 0 then
+        moved = moved + take_from_inventory(c, fuel, half)
       end
     end
     if moved == 0 then
       return puppet.refuse_any("Nothing to take")
     end
   end
+  alt_mode.touch(e) -- (alt_now) a chest's Alt-mode icons on the next tick
   puppet.send_inventory_now()
   inventory.send_slots_now()
   screens.refresh()
@@ -1007,7 +1122,7 @@ local function send_clip(bp)
   for _, e in ipairs(l) do
     e[2], e[3] = world.fixed(e[2] - cx), world.fixed(e[3] - cy)
   end
-  transport.send_now({ t = "clip", l = l })
+  transport.send_reliable_priority({ t = "clip", l = l })
 end
 
 -- B3, the clipboard history: Factorio keeps a player's last 20 copies (Ctrl+C / Ctrl+X) with the map
@@ -1080,7 +1195,7 @@ function M.copy(cmd)
     if now and now.valid_for_read and now.is_blueprint_setup() then
       send_clip(now)  -- the clipboard keeps its copy
     else
-      transport.send_now({ t = "clip", l = {} })
+      transport.send_reliable_priority({ t = "clip", l = {} })
     end
     return puppet.refuse_any(why)
   end
@@ -1099,7 +1214,7 @@ function M.copy(cmd)
     if not scratch and restore_clip(stack) then
       send_clip(stack)
     else
-      transport.send_now({ t = "clip", l = {} })
+      transport.send_reliable_priority({ t = "clip", l = {} })
     end
     return puppet.refuse_any("Nothing to copy there")
   end
@@ -1113,9 +1228,35 @@ function M.copy(cmd)
   remember_clip(stack)
   send_clip(stack)
   if cmd.cut == 1 then
-    tracker.deconstructing(puppet.surface(c), area, c.force, function()
-      puppet.surface(c).deconstruct_area({ area = area, force = c.force })
+    local surface = puppet.surface(c)
+    local rich_before = perf.on("undo_planners_rich") and history.decon_snapshot(c, surface, area, false) or nil
+    tracker.deconstructing(surface, area, c.force, function()
+      surface.deconstruct_area({ area = area, force = c.force })
     end)
+    if rich_before then
+      history.decon_finish(c, surface, rich_before, false)
+    end
+  end
+end
+
+-- Q11: sends the saved clipboard entry on join / handshake so Ctrl+V and Shift+wheel cycling work
+-- immediately after reconnecting to a save that already has a clipboard.
+function M.send_initial_clip()
+  local s = storage.f3d
+  local stack = s and s.clipboard and s.clipboard.valid and s.clipboard[1]
+  if stack and stack.valid_for_read and stack.is_blueprint_setup() then
+    send_clip(stack)
+    return
+  end
+  if perf.on("clip_history") and s and s.clip_history and s.clip_history.valid and (s.clip_count or 0) > 0 then
+    local hist_stack = s.clip_history[clip_slot(s.clip_at or 0)]
+    if hist_stack and hist_stack.valid_for_read and hist_stack.is_blueprint_setup() then
+      local dst = clipboard()
+      dst.set_stack(hist_stack)
+      if dst.valid_for_read and dst.is_blueprint_setup() then
+        send_clip(dst)
+      end
+    end
   end
 end
 
@@ -1650,6 +1791,20 @@ local function overlay(proto)
   -- under it stops it (a chest on a lake).
   local okg, fg = pcall(function() return proto.fast_replaceable_group end)
   x.fg = okg and type(fg) == "string" and fg ~= "" and fg or nil
+  -- Q18: items_to_place_this[1].name when different from proto.name and not already mapped straight
+  -- back via `iprotos`'s place_result (curved, half-diagonal and elevated rails -> "rail", and
+  -- modded multi-entity items), for Q pipette.
+  local oki_pb, items_pb = pcall(function() return proto.items_to_place_this end)
+  if oki_pb and type(items_pb) == "table" and items_pb[1] then
+    local pb_name = items_pb[1].name
+    if type(pb_name) == "string" and pb_name ~= "" and pb_name ~= proto.name then
+      local item_proto = prototypes.item[pb_name]
+      local placed = item_proto and registry.place_result(item_proto) or nil
+      if not (placed and placed.name == proto.name) then
+        x.pb = pb_name
+      end
+    end
+  end
   local okb, cbx, sbx = pcall(function() return proto.collision_box, proto.selection_box end)
   if okb and cbx and cbx.left_top and cbx.right_bottom and (cbx.right_bottom.x - cbx.left_top.x) > 0 then
     local sb = sbx and sbx.left_top and sbx.right_bottom and (sbx.right_bottom.x - sbx.left_top.x) > 0 and sbx or nil
@@ -1827,7 +1982,14 @@ function M.send_eprops(warm_only)
 end
 
 function M.reset()
-  storage.f3d.alt = nil
+  if storage and storage.f3d then
+    storage.f3d.alt = nil
+    drop_into_seen[storage.f3d] = nil
+  end
+  M.counts.drop_into_calls = 0
+  M.counts.drop_into_belts = 0
+  M.counts.drop_into_nonbelts = 0
+  M.counts.drop_into_deduped = 0
 end
 
 return M

@@ -31,6 +31,9 @@ const MaterialRows := preload("res://scripts/world/material_rows.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const Switches := preload("res://scripts/switches.gd")
 const RIGS_PATH := "res://data/creature_rigs.json"
+## Stride in tiles per full walk cycle. Keep this on the resolved mesh so pack
+## previews and different tiers never write into the shared limb table.
+const STRIDE_META := &"f3d_creature_stride"
 const POSES_PATH := "res://data/creature_poses.json"
 const SKINS_PATH := "res://data/creature_skins.json"
 ## The poses a walking model blends into, in the shader's slot order (rig_pose, RIG_POSES).
@@ -144,7 +147,7 @@ static func rig(model: String) -> Dictionary:
 
 ## Called by model_library.gd on a freshly flattened model: scales a tier's copy, tints its
 ## carapace, and gives its materials the limb data. Returns the mesh to use.
-static func prepare(mesh: ArrayMesh, name: String) -> ArrayMesh:
+static func prepare(mesh: ArrayMesh, name: String, gait: Dictionary = {}) -> ArrayMesh:
 	if mesh == null:
 		return mesh
 	var found = _alias(name)
@@ -161,6 +164,8 @@ static func prepare(mesh: ArrayMesh, name: String) -> ArrayMesh:
 		return mesh
 	var tint = null if alias.is_empty() else alias[2]
 	var out := _scaled(mesh, scale) if scale != 1.0 else mesh
+	if limbs.get("mode") == "walk" and gait.has("stride"):
+		out.set_meta(STRIDE_META, float(gait["stride"]))
 	# The skin of the family (its tier's tints), else one colour on the carapace.
 	var skin := skin_of(_unposed(model))
 	var tints: Variant = (skin.get("tiers", {}) as Dictionary).get(_unposed(name))
@@ -202,7 +207,7 @@ static func prepare(mesh: ArrayMesh, name: String) -> ArrayMesh:
 				# through the same custom data a machine's glow uses).
 				copy = MaterialRows.edit_all(copy, glowing) as ShaderMaterial
 			if not (pose_mode and textured_gltf):
-				_set_rig(copy, limbs, scale, model)
+				_set_rig(copy, limbs, scale, model, gait)
 			if str(limbs.get("mode", "")) == "worm":
 				copy.set_shader_parameter("rig_mode", 4)
 				copy.shader = Looks.timed_shader(copy.shader)  # swaying by TIME: kept in the motion-vector pass (--static-mv)
@@ -305,7 +310,7 @@ static func _tinted(material_name: String) -> bool:
 	return false
 
 
-static func _set_rig(material: ShaderMaterial, limbs: Dictionary, scale: float, model: String) -> void:
+static func _set_rig(material: ShaderMaterial, limbs: Dictionary, scale: float, model: String, gait: Dictionary = {}) -> void:
 	if str(limbs.get("mode", "")) == "pose":
 		# A skeleton (the character): every bone at rest until someone poses it
 		# (character_pose.gd, on its own copy of the materials).
@@ -319,6 +324,9 @@ static func _set_rig(material: ShaderMaterial, limbs: Dictionary, scale: float, 
 	var swings := PackedVector3Array()
 	var lifts := PackedVector3Array()
 	var gaits: Array[Vector4] = []
+	var walking := str(limbs.get("mode", "walk")) == "walk"
+	var swing := float(gait.get("swing", 1.0)) if walking else 1.0
+	var lift := float(gait.get("lift", 1.0)) if walking else 1.0
 	for limb in limbs.get("limbs", []):
 		var j: Array = limb["joint"]
 		var s: Array = limb["swing"]
@@ -328,7 +336,7 @@ static func _set_rig(material: ShaderMaterial, limbs: Dictionary, scale: float, 
 		joints.append(Vector3(float(j[0]), float(j[1]), float(j[2])) * scale)
 		swings.append(Vector3(float(s[0]), float(s[1]), float(s[2])))
 		lifts.append(Vector3(float(l[0]), float(l[1]), float(l[2])))
-		gaits.append(Vector4(float(g[0]), float(g[1]), float(g[2]), float(g[3])))
+		gaits.append(Vector4(float(g[0]), float(g[1]) * swing, float(g[2]) * lift, float(g[3])))
 	while joints.size() < 12:
 		joints.append(Vector3.ZERO)
 		swings.append(Vector3.UP)
@@ -337,12 +345,15 @@ static func _set_rig(material: ShaderMaterial, limbs: Dictionary, scale: float, 
 	material.set_shader_parameter("rig_mode", 2 if str(limbs.get("mode", "walk")) == "idle" else 1)
 	if str(limbs.get("mode", "walk")) == "idle":
 		material.shader = Looks.timed_shader(material.shader)  # its idle loop runs on TIME (--static-mv)
-	material.set_shader_parameter("rig_rate", float(limbs.get("rate", 1.0)))
+	var rate := float(limbs.get("rate", 1.0))
+	if limbs.get("mode") == "idle":
+		rate = float(gait.get("idle_rate", rate))
+	material.set_shader_parameter("rig_rate", rate)
 	material.set_shader_parameter("rig_joint", joints)
 	material.set_shader_parameter("rig_swing", swings)
 	material.set_shader_parameter("rig_lift", lifts)
 	material.set_shader_parameter("rig_gait", gaits)
-	if str(limbs.get("mode", "walk")) != "walk":
+	if not walking:
 		return
 	# Knees and the walk's bend (creature_gait.py), the body standing on them, and the poses the legs
 	# blend into (creature_pose.py), in the order of the limbs above.
@@ -352,7 +363,8 @@ static func _set_rig(material: ShaderMaterial, limbs: Dictionary, scale: float, 
 		var k: Array = limb.get("knee", [0, 0, 0])
 		var b: Array = limb.get("bend", [0, 0, 0])
 		knees.append(Vector4(float(k[0]) * scale, float(k[1]) * scale, float(k[2]) * scale, float(limb.get("reach", 0.0)) * scale))
-		bends.append(Vector4(float(b[0]), float(b[1]), float(b[2]), 0.0))
+		# Only the moving knee bend scales with lift. Preserve the standing pose.
+		bends.append(Vector4(float(b[0]), float(b[1]) * lift, float(b[2]), 0.0))
 	while knees.size() < 12:
 		knees.append(Vector4.ZERO)
 		bends.append(Vector4.ZERO)

@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zenith · Foundry Orbital</title>
+<style>
+:root{color-scheme:dark;--ink:#f0ede7;--mid:#b5b4ae;--bg:#151615;--card:#20211f;--edge:#3c3d38;--accent:#efb758;--mono:Consolas,monospace}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{background:var(--bg);color:var(--ink);margin:0;font:16px/1.52 "Segoe UI",sans-serif}main,header{width:min(1440px,94%);margin:auto}
+header,.bar,.tabs,nav{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header,.bar{justify-content:space-between}header{padding:22px 0;border-bottom:1px solid var(--edge)}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(34px,4.6vw,72px);font-weight:600;letter-spacing:-.04em;line-height:1.07}
+h2{font-size:clamp(26px,3vw,42px);letter-spacing:-.035em;font-weight:600}h3{margin:10px 0;font-size:19px}p{color:var(--mid);max-width:78ch}
+b,strong{color:var(--ink)}.eyebrow,small,th{font:600 12px/1.45 var(--mono);text-transform:uppercase;letter-spacing:.085em}
+.eyebrow{color:var(--accent)}.logo{font-weight:800;letter-spacing:.19em}.logo i{display:inline-block;margin-right:12px;background:repeating-linear-gradient(115deg,var(--accent) 0 5px,transparent 5px 9px);width:36px;height:16px}
+small{color:var(--mid)}a{color:var(--accent);text-underline-offset:4px;text-decoration-thickness:1px}
+nav a{color:var(--mid);text-decoration:none;padding:5px 9px;font-size:14px;font-weight:600}nav a:hover{color:var(--ink)}
+button,select,textarea,.button{color:var(--ink);background:var(--card);border:1px solid var(--edge);border-radius:4px;padding:10px 14px;font:600 14px/1.2 "Segoe UI",sans-serif;text-decoration:none;cursor:pointer}
+button:hover,select:hover,.button:hover{border-color:#a49882}button[aria-pressed=true],.primary{background:var(--accent);border-color:var(--accent);color:#211c14}
+textarea{font-weight:400;cursor:text;width:100%;min-height:82px;resize:vertical;line-height:1.5}
+section{padding:36px 0;border-bottom:1px solid var(--edge)}.heading{margin-bottom:22px}
+.screen,.wide{display:grid;grid-template-columns:minmax(0,2.65fr) minmax(275px,1fr);gap:24px;align-items:start}
+.panel{background:var(--card);border:1px solid var(--edge);padding:19px;border-radius:6px}.panel p+p{margin-top:14px}
+.media,video,.compare{width:100%;aspect-ratio:16/9;background:#23221f;display:block;border-radius:5px;overflow:hidden}
+video{object-fit:contain}.movie{display:grid;gap:5px}.movie button{display:flex;align-items:center;justify-content:space-between;text-align:left;border-color:transparent}
+.movie button span{font:13px var(--mono);opacity:.78}.movie p{font-size:14px;margin-top:8px}.timeline{display:grid;grid-template-columns:repeat(6,1fr);gap:7px;margin:10px 0 14px}
+.timeline button{padding:0;overflow:hidden;text-align:left}.timeline img{width:100%;display:block;aspect-ratio:16/9;object-fit:cover}.timeline span{display:block;padding:7px 9px;font-size:13px}.timeline em{color:var(--mid);display:block;font:12px var(--mono)}
+.links{display:flex;gap:16px;flex-wrap:wrap;margin:9px 0;font-size:14px}.compare{position:relative;--split:50%;user-select:none}
+.compare img,.compare input,.left,.right{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;margin:0}
+.compare input{opacity:0;cursor:ew-resize;z-index:4}.compare:focus-within{outline:2px solid var(--accent)}
+.left{clip-path:inset(0 calc(100% - var(--split)) 0 0)}.rule{position:absolute;left:var(--split);inset-block:0;border-left:2px solid var(--accent)}
+.rule:after{content:'↔';position:absolute;top:50%;transform:translate(-50%,-50%);display:grid;place-items:center;width:36px;height:36px;background:var(--accent);border-radius:50%;font-weight:bold;color:#201c16}
+.overlay{mix-blend-mode:screen;opacity:.74}.tags{position:absolute;top:12px;left:12px;right:12px;display:flex;justify-content:space-between}
+.tags span{color:#fff;background:#191916dd;border-radius:3px;padding:5px 9px;font:13px var(--mono)}
+.tabs{margin-bottom:13px;gap:6px}.tabs button{padding:8px 12px}.stack{display:grid;gap:14px;min-width:0}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}td,th{text-align:right;padding:9px 6px;border-bottom:1px solid var(--edge)}th{color:var(--mid)}td:first-child,th:first-child{text-align:left}
+.scroll{overflow-x:auto}.scroll td{white-space:nowrap}td:last-child{font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.stats div{padding:12px 16px;background:var(--card);border-left:2px solid #997b49}.stats b{display:block;font:26px var(--mono);color:var(--accent)}
+details{margin-top:15px}summary{cursor:pointer;font-weight:600;padding:10px 0}summary:hover{color:var(--accent)}
+.ref{padding:10px;background:#282926;border-radius:4px;text-align:center}.ref img{max-width:100%;max-height:300px;object-fit:contain}
+.scores{margin-top:14px}.note{color:#ddc298;font-size:14px}.bottom{padding:25px 0 60px}.caption{font-size:14px;margin:8px 0}
+@media(max-width:1000px){.screen,.wide{grid-template-columns:1fr}.movie{grid-template-columns:repeat(2,1fr)}.movie p{grid-column:1/-1}.timeline{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:620px){body{font-size:15px}.stats{grid-template-columns:1fr}.movie{grid-template-columns:1fr}section{padding:24px 0}nav a{padding:3px}header{gap:14px}.screen,.wide{gap:14px}.timeline span{font-size:12px}.panel{padding:13px}td,th{padding:7px 4px}.tabs button{font-size:13px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header><div class="logo"><i></i>ZENITH</div><nav><a href="#launch">Launch</a><a href="#silo">Launch pad</a><a href="#cargo">Rocket</a><a href="#results">Performance</a><a href="#review">Decisions</a></nav><small>Foundry &nbsp; / &nbsp; 002</small></header>
+<main>
+<section id="launch">
+<div class="bar heading"><div><span class="eyebrow">Model review &nbsp; / &nbsp; Orbital cargo</span><h1>From hatch to liftoff</h1></div>
+<div><b>Zenith · Godot 4.8</b><br><small>Vulkan &nbsp; / &nbsp; 1080p · 60 fps</small></div></div>
+<div class="screen">
+<div>
+<video id="player" preload="metadata" controls playsinline muted poster="launch/north-raised.png" src="launch/north.mp4"></video>
+<div class="timeline" id="phases"></div>
+<div class="bar"><p id="caption" class="caption" aria-live="polite"></p><a id="full" href="launch/north.mp4" target="_blank">Open video</a></div>
+</div>
+<div class="movie" id="movies"></div>
+</div>
+<div class="stats" id="evidence"></div>
+<details><summary>Compare the launch frame by frame</summary><div id="stages"></div></details>
+</section>
+<div id="cards"></div>
+<section id="results">
+<span class="eyebrow">04 &nbsp; / &nbsp; Measurement</span><h2>Factory load</h2>
+<p id="device"></p>
+<div class="tabs" id="loadtabs" style="margin-top:18px"></div>
+<div class="scroll" id="numbers"></div><p id="change" class="caption"></p>
+<p class="caption">Each run uses three alternating blocks of 56 sampled frames after 24 warm-up frames. The middle block median is reported. Shadow cost is the difference between separate shadow-on and shadow-off runs. The CPU column measures the animation clock update only. Rockets are held at a fixed ascent pose. The benchmark excludes launch effects, terrain and simulation.</p>
+<div class="links"><a href="bench-before.png" target="_blank">Original scene</a><a href="bench-after.png" target="_blank">Revised scene</a><a href="orbital-metrics.json" target="_blank">Timing data</a><a href="orbit-check.json" target="_blank">Clearance report</a></div>
+<details><summary>Limits of this test</summary>
+<p>These captures use the actual Zenith renderer and staged client events, including a 1.75-second wait. Live saves, ridden launches, quality-dependent timing and consecutive launches with the hatch held open still need a live check. The existing shallow clamps swing from below the rim. The taller service arms visible in the wiki animation remain a difference. Smoke briefly obscures the body at ignition.</p>
+<p class="caption">The clearance calculation covers the visible through-shaft path. The native floor cone rises 0.70 tile above the stowed origin. The concealed floor and the inside of the mechanism are excluded. The launch camera and lighting match across versions. Material close-ups follow the relevant part on each model.</p></details>
+</section>
+<section id="review"><span class="eyebrow">05 &nbsp; / &nbsp; Art direction</span><h2>Review decisions</h2>
+<div id="totals" class="scroll"></div>
+<div class="bar" style="margin-top:20px"><p id="saved">Decisions stay in this browser. Export a copy to share feedback.</p>
+<button class="primary" id="export">Export review notes</button></div></section>
+<div class="bar bottom"><small>Foundry Orbital · Local review</small><a class="button" href="Foundry-Orbital.zip" download>Download model pack</a></div>
+</main>
+<script>
+"use strict";
+const data=__DATA__;
+const el=id=>document.getElementById(id);
+const fmt=n=>n.toLocaleString("en-CA");
+const clips=[
+["launch/north","North-up launch","1×","The fixed 45° camera follows the wiki viewing angle. Select a frame below to see a moment from that phase.","launch/north-raised"],
+["launch/working","Follow the rocket","2×","Tracking camera through ignition, clearance and ascent.","launch/raised"],
+["launch/comparison","Before and after","2×","Original on the left. Foundry on the right. Both use the same staged launch clock.","Waiting"],
+["launch/factory","Factory placement","2×","The launch in a staged production block with nearby machines, belts and power lines.","launch/factory"],
+["launch/mechanism","Split hatch","½×","The two doors slide below the rim on a shared opening signal.","launch/mechanism"],
+["launch/inspection","Clearance inspection","½×","Smoke and sparks are disabled for the inspection. The plume and launch lighting stay active.","launch/inspection"],
+["rocket-silo/service","Fan and lift","0.4×","Slow-motion view of the intake fan and the sliding relief valve.","rocket-silo/mechanism"],
+["rocket-silo/turntable","Launch pad rotation","360°","One complete rotation in ten seconds.","rocket-silo/after"],
+["rocket-silo-rocket/turntable","Rocket rotation","360°","One complete rotation in ten seconds.","rocket-silo-rocket/after"],
+["launch/original","Original launch","2×","Built-in placeholder pack with the same tracking camera.","launch/original-raised"]];
+const movies=el("movies"), player=el("player");
+function choose(parent,button){
+ for(const b of parent.querySelectorAll("button")) b.setAttribute("aria-pressed",String(b===button));
+}
+function pick(i,play=true){
+ const [path,,,caption,poster]=clips[i];
+ choose(movies,movies.children[i]);
+ if(player.getAttribute("src")!==path+".mp4"){
+  player.pause();player.poster=poster+(poster==="Waiting"?".jpg":".png");player.src=path+".mp4";
+ }
+ el("caption").textContent=caption;
+ el("full").href=path+".mp4";
+ if(play)player.play().catch(()=>{});
+}
+clips.forEach((c,i)=>{
+ const b=document.createElement("button");
+ b.innerHTML=c[1]+"<span>"+c[2]+"</span>";
+ b.onclick=()=>pick(i);movies.append(b);
+});
+movies.insertAdjacentHTML("beforeend",'<p>Staged launch in Zenith. The fixed view lets you compare the rise and launch with the <a target="_blank" rel="noreferrer" href="https://wiki.factorio.com/Rocket_silo#Gallery">Factorio wiki gallery ↗</a>. All geometry and material maps in the pack are original.</p>');
+pick(0,false);
+for(const [k,label] of Object.entries({closed:"Idle",opening:"Doors",rising:"Lift",raised:"Ready",ignition:"Ignition",release:"Liftoff"})){
+ const t=data.marks["north-"+k].time;
+ const b=document.createElement("button");
+ b.innerHTML='<img src="launch/north-'+k+'.png" alt=""><span>'+label+'<em>'+t.toFixed(1)+' s</em></span>';
+ b.title="Pause the north-up camera at "+t.toFixed(1)+" seconds";
+ b.onclick=()=>{pick(0,false);player.pause();player.currentTime=t};el("phases").append(b);
+}
+const ev=data.after;
+el("evidence").innerHTML=[
+ [ev.sweep.approach_above_ground.toFixed(2)+" tiles","Height above ground when ready"],
+ [ev.timing.simultaneous_poses+" / "+ev.timing.simultaneous_poses,"Open hatch during overlap"],
+ [ev.arms.poses_per_arm+" poses","Checked on each of three clamps"]
+].map(([val,label])=>"<div><b>"+val+"</b><small>"+label+"</small></div>").join("");
+
+function table(head,rows){
+ const row=(cells,tag)=>"<tr>"+cells.map(x=>"<"+tag+">"+x+"</"+tag+">").join("")+"</tr>";
+ return "<table><thead>"+row(head,"th")+"</thead><tbody>"+rows.map(r=>row(r,"td")).join("")+"</tbody></table>";
+}
+function compare(container,views){
+ const tabs=document.createElement("div");tabs.className="tabs";container.append(tabs);
+ const box=document.createElement("div");box.className="compare";
+ box.innerHTML='<div class="right"></div><div class="left"></div><div class="rule"></div><div class="tags"><span>Original</span><span>Foundry</span></div><input type="range" aria-label="Original image width" min="0" max="100" value="50">';
+ const slider=box.querySelector("input");
+ slider.oninput=()=>box.style.setProperty("--split",slider.value+"%");
+ container.append(box);
+ const links=document.createElement("div");links.className="links";container.append(links);
+ function layer(node,path,overlay){
+   const img=new Image();img.src=path+".png";img.alt=node.className==="left"?"Built-in placeholder":"Revised model";
+   node.replaceChildren(img);
+   if(overlay){const wire=new Image();wire.src=overlay+".png";wire.alt="";wire.className="overlay";node.append(wire)}
+ }
+ for(const [title,before,after,wireA,wireB] of views){
+  const b=document.createElement("button");b.textContent=title;
+  b.onclick=()=>{
+   choose(tabs,b);layer(box.querySelector(".left"),before,wireA);layer(box.querySelector(".right"),after,wireB);
+   links.innerHTML='<a target="_blank" href="'+before+'.png">Full original</a><a target="_blank" href="'+after+'.png">Full revision</a>';
+  };tabs.append(b);
+ }
+ tabs.firstChild.click();
+}
+compare(el("stages"),["raised","closed","opening","ignition","ascent","clear","flight"].map(k=>[k[0].toUpperCase()+k.slice(1),"launch/original-"+k,"launch/"+k]));
+const models={
+ silo:{name:"Launch pad",folder:"rocket-silo",key:"02",old:[18,12,10,11,12,7],now:[21,17,13,12,9,9],
+ intro:"The original shaft was offset by 0.20 tile. The split hatch is centred in the 9 × 9 footprint. Its two leaves travel 2.75 tiles sideways and drop 0.14 tile over 4.25 seconds.",
+ motion:"Three drive housings line up with the existing clamps. The fan sits on its own spindle. At maximum lift, the sliding vent stem still has 0.163 tile inside the guide.",
+ finish:"Worn collar plates, cast housings and oxidized hoses surround a small blue-grey cabinet. Muted ochre marks the moving doors. A single material serves five surfaces.",
+ limit:"The shallow clamps are hard to see from above. The pad retains its highest detail until about 7.4 pixels per tile on zoom-out, versus 48.2 previously."},
+ cargo:{name:"Cargo rocket",folder:"rocket-silo-rocket",key:"03",old:[17,10,9,10,11,6],now:[20,18,13,13,11,9],
+ intro:"The old nose stood 1.44 tiles above ground. The raised rocket now shows 6.78 tiles, so you can see the shoulder panels, service leads and ribbed neck before ignition.",
+ motion:"The elevator, three hold-downs and launch effects share Zenith’s existing timing. Nine contact samples meet the recessed shoes. The side outlets register with all four plume anchors.",
+ finish:"Off-white enamel covers the lobes. A dark braced waist frames olive louvres and worn red cable pairs. The lower skirt uses dark iron, rust and polished lips.",
+ limit:"The fixed 15.5-tile waiting depth makes the full rocket longer and slimmer than the reference. The revision adds 1,008 triangles. The tightest conservative lateral margin is 0.015 tile at the elevator posts."}
+};
+const categories=["Visual identity / 25","Mechanics / 20","PBR / 15","Motion / 15","Efficiency / 15","Readability / 10"];
+const sum=a=>a.reduce((n,m)=>n+m,0);
+const storageKey="foundry.orbital.v1";
+let choices={};
+try{choices=JSON.parse(localStorage.getItem(storageKey)||"{}")||{}}catch{}
+function totals(){
+ el("totals").innerHTML=table(["Model","Before /100","After /100","Original tris","New tris","Reduction","Status"],
+ Object.entries(models).map(([slot,m])=>{
+  const a=data.before[slot].triangles,b=data.after[slot].triangles;
+  return [m.name,sum(m.old),sum(m.now),fmt(a),fmt(b),((1-b/a)*100).toFixed(1)+"%",el(slot+"-status").value];
+ }));
+}
+function save(){
+ totals();
+ try{localStorage.setItem(storageKey,JSON.stringify(choices));el("saved").textContent="Saved locally. Export a copy to share feedback."}
+ catch{el("saved").textContent="Local storage is unavailable. Export before leaving this page."}
+}
+for(const [slot,m] of Object.entries(models)){
+ const old=data.before[slot],now=data.after[slot],folder=m.folder+"/";
+ const sec=document.createElement("section");sec.id=slot;
+ sec.innerHTML='<span class="eyebrow">'+m.key+' &nbsp; / &nbsp; Asset study</span><div class="bar heading"><h2>'+m.name+'</h2><a href="'+folder+'turntable.mp4" target="_blank">Open turntable ↗</a></div>'+
+ '<div class="wide"><div><div class="viewer"></div><div class="panel"><p>'+m.intro+'</p><p>'+m.motion+'</p><p>'+m.finish+'</p><p class="note">'+m.limit+'</p></div></div>'+
+ '<div class="stack"><div class="panel"><div class="bar"><label for="'+slot+'-status"><b>Art decision</b></label><select id="'+slot+'-status"><option>Pending</option><option>Revise</option><option>Approved</option></select></div>'+
+ '<textarea aria-label="Notes on '+m.name+'" placeholder="What should change?" style="margin-top:12px"></textarea></div>'+
+ '<div class="info"></div></div></div>';
+ el("cards").append(sec);
+ const sel=sec.querySelector("select"),notes=sec.querySelector("textarea");
+ sel.value=choices[slot]?.status||"Pending";if(!sel.value)sel.value="Pending";
+ notes.value=choices[slot]?.notes||"";
+ function sync(){choices[slot]={model:m.name,status:sel.value,notes:notes.value}}
+ sync();sel.onchange=notes.oninput=()=>{sync();save()};
+ const v=[["Front",folder+"before",folder+"after"]];
+ for(const [key,label] of Object.entries({rear:"Rear",top:"Top",gameplay:"Gameplay",detail:"Material",mechanism:"Mechanism",wire:"Wireframe"}))
+  v.push([label,folder+"before-"+key,folder+key]);
+ v.push(["Overlay",folder+"before",folder+"after",folder+"before-wire",folder+"wire"]);
+ v.push(["At rest","launch/original-raised","launch/raised"]);
+ compare(sec.querySelector(".viewer"),v);
+ const info=sec.querySelector(".info");
+ const fields={triangles:"GLB triangles",imported:"In Zenith",vertices:"Vertices",surfaces:"Surfaces",materials:"Materials",bytes:"Texture bytes"};
+ info.innerHTML=table(["Geometry","Original","Foundry"],Object.entries(fields).map(([k,title])=>[title,fmt(old[k]),fmt(now[k])]))+
+ '<p class="caption">All new surfaces have colour, ORM, tangent-space normals and tangents. Each atlas is 512 × 512.</p>'+
+ '<details><summary>Score &nbsp; '+sum(m.old)+' → '+sum(m.now)+' / 100</summary>'+
+ table(["Art estimate","Before","After"],categories.map((k,i)=>[k,m.old[i],m.now[i]]))+"</details>"+
+ '<details><summary>Triangles by zoom</summary>'+table(["Pixels per tile","Before","After"],[128,64,32,16,8,4,2,1].map(i=>[i,fmt(old.lod[i]),fmt(now.lod[i])]))+
+ '<p class="caption">Available levels at medium quality. The benchmark also measures which details actually draw.</p></details>';
+ if(data.references[slot])info.insertAdjacentHTML("beforeend",'<details><summary>Local game reference</summary><div class="ref"><a target="_blank" href="'+folder+'local-reference.png"><img loading="lazy" src="'+folder+'local-reference.png" alt="Private local reference"></a><p class="caption">From your installation. Excluded from the model pack.</p></div></details>');
+}
+totals();
+el("export").onclick=()=>{
+ const url=URL.createObjectURL(new Blob([JSON.stringify(choices,null,2)],{type:"application/json"}));
+ const a=document.createElement("a");a.href=url;a.download="foundry-orbital-feedback.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
+};
+el("device").textContent=data.bench.pair.after.gpu+" · 1920 × 1080 · 24 launch sites · Four client chunks for the pads";
+const loadtabs=el("loadtabs");
+for(const [key,label] of Object.entries({pair:"Both models",silo:"Pad only",cargo:"Rocket only"})){
+ const b=document.createElement("button");b.textContent=label;loadtabs.append(b);
+ b.onclick=()=>{
+  choose(loadtabs,b);
+  const a=data.bench[key].before,z=data.bench[key].after;
+  const pair=(x,y,d)=>d===undefined?fmt(x)+" → "+fmt(y):x.toFixed(d)+" → "+y.toFixed(d);
+  const rows=["32","72","128","no_shadow"].map(k=>[k==="no_shadow"?"72 · no shadows":k,
+   pair(a[k].gpu_ms,z[k].gpu_ms,3),pair(a[k].gpu_p95_ms,z[k].gpu_p95_ms,3),pair(a[k].primitives,z[k].primitives),
+   pair(a[k].draws,z[k].draws),pair(a[k].shadow_draws,z[k].shadow_draws),key==="cargo"?"—":pair(a[k].clock_us,z[k].clock_us)]);
+  el("numbers").innerHTML=table(["View · tiles","GPU ms","p95 ms","Primitives","Draws","Shadow draws","Clock µs"],rows);
+  const delta=(z[72].gpu_ms/a[72].gpu_ms-1)*100;
+  el("change").textContent="At 72 tiles, median GPU time "+(delta>=0?"rose ":"fell ")+Math.abs(delta).toFixed(1)+"%. Estimated shadow cost was "+
+   pair(a[72].gpu_ms-a.no_shadow.gpu_ms,z[72].gpu_ms-z.no_shadow.gpu_ms,3)+" ms. "+
+   (key==="pair"?"Total model textures were "+pair(data.textures.before.bytes,data.textures.after.bytes)+" bytes.":"");
+ };
+}
+loadtabs.firstChild.click();
+</script>
+</body>
+</html>

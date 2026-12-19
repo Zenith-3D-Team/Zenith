@@ -454,6 +454,130 @@ func _test_bridge_budget_and_status() -> void:
 	_clear_gv()
 
 
+func _test_call_pace() -> void:
+	var g_on := _new_gov(true)
+	g_on.call_pace = true
+	var g_off := _new_gov(true)
+	g_off.call_pace = false
+	check(UpsGovernor.new().call_pace == true, "call_pace defaults to true")
+	var t_on := [1000.0]
+	var t_off := [1000.0]
+	_govern(g_on, t_on, 20.0, 60.0)
+	_govern(g_off, t_off, 20.0, 60.0)
+	# 57.5 UPS is under LOW_PACE (58.0) but above legacy LOW (57.0).
+	_govern(g_on, t_on, 8.0, 57.5)
+	_govern(g_off, t_off, 8.0, 57.5)
+	check(g_on.level >= 1 and g_off.level == 0,
+		"call_pace LOW_PACE=58.0 steps at 57.5 UPS (on=%d, off=%d)" % [g_on.level, g_off.level])
+	# Fast budget cut at 54.0 UPS (< BUDGET_FAST_UPS_PACE=55.0, >= legacy 50.0).
+	var gf_on := _new_gov(true)
+	gf_on.call_pace = true
+	var gf_off := _new_gov(true)
+	gf_off.call_pace = false
+	var tf_on := [1000.0]
+	var tf_off := [1000.0]
+	_govern(gf_on, tf_on, 20.0, 60.0)
+	_govern(gf_off, tf_off, 20.0, 60.0)
+	for i in 4:
+		tf_on[0] += 5.4
+		tf_off[0] += 5.4
+		gf_on.feed(int(tf_on[0]), 0.1)
+		gf_off.feed(int(tf_off[0]), 0.1)
+	check(gf_on.fast_cuts >= 1 and gf_off.fast_cuts == 0,
+		"call_pace _fast_cut triggers at 54.0 UPS (on=%d, off=%d)" % [gf_on.fast_cuts, gf_off.fast_cuts])
+	# Initial _big_load completes at BIG_LOAD_MAX_RADIUS (96.0) and mid-run dips do not re-freeze Hold 60 UPS.
+	var stub := GDScript.new()
+	stub.source_code = "extends Node\nvar near := 320\nvar bridge_loading := true\nvar covered := Vector3(0.0, 0.0, -1.0)\n"
+	stub.reload()
+	var dummy_lanes := Node.new()
+	dummy_lanes.set_script(stub)
+	var gl_on := _new_gov(true)
+	gl_on.call_pace = true
+	gl_on.lanes = dummy_lanes
+	dummy_lanes.set("covered", Vector3(0.0, 0.0, 32.0))
+	check(gl_on._big_load() == true, "call_pace _big_load active before initial 96-tile square loads")
+	dummy_lanes.set("covered", Vector3(0.0, 0.0, 100.0))
+	check(gl_on._big_load() == false, "call_pace _big_load clears at 100 >= 96 tiles even when near=320")
+	dummy_lanes.set("covered", Vector3(0.0, 0.0, 64.0))
+	check(gl_on._big_load() == false, "call_pace _big_load ignores mid-run walking dip to 64 tiles")
+	dummy_lanes.set("covered", Vector3(0.0, 0.0, -1.0))
+	dummy_lanes.set("covered", Vector3(0.0, 0.0, 32.0))
+	var gl_resync := _new_gov(true)
+	gl_resync.call_pace = true
+	gl_resync.lanes = dummy_lanes
+	dummy_lanes.set("covered", Vector3(0.0, 0.0, -1.0))
+	gl_resync._load_done_once = true
+	check(gl_resync._big_load() == true and not gl_resync._load_done_once, "call_pace _big_load re-arms on covered.z <= 0")
+	dummy_lanes.set("covered", Vector3(0.0, 0.0, 32.0))
+	check(gl_resync._big_load() == true, "call_pace _big_load active again after surface switch")
+	var gl_off := _new_gov(true)
+	gl_off.call_pace = false
+	gl_off.lanes = dummy_lanes
+	dummy_lanes.set("covered", Vector3(0.0, 0.0, 100.0))
+	check(gl_off._big_load() == true, "legacy _big_load stays active at 100 < 320 * 0.75")
+	# call_pace pins low and steps to rate 1 when budget drops to BUDGET_FLOOR and ups < BUDGET_TIGHT_PACE (58.5).
+	var gp_on := _new_gov(true)
+	gp_on.call_pace = true
+	var gp_off := _new_gov(true)
+	gp_off.call_pace = false
+	var tp_on := [1000.0]
+	var tp_off := [1000.0]
+	_govern(gp_on, tp_on, 20.0, 60.0)
+	_govern(gp_off, tp_off, 20.0, 60.0)
+	_govern(gp_on, tp_on, 12.0, 58.5)
+	_govern(gp_off, tp_off, 12.0, 58.5)
+	check(gp_on.level == 1 and gp_off.level == 0,
+		"call_pace steps to rate 1 at budget=FLOOR and ups=58.5 (on=%d, off=%d)" % [gp_on.level, gp_off.level])
+	# call_pace caps non-photo queued budget growth at BUDGET_MAX_PACE (600) vs legacy BUDGET_MAX (1800).
+	var gm_on := _new_gov(true)
+	gm_on.call_pace = true
+	gm_on.queued = 500
+	var gm_off := _new_gov(true)
+	gm_off.call_pace = false
+	gm_off.queued = 500
+	var tm_on := [1000.0]
+	var tm_off := [1000.0]
+	_govern(gm_on, tm_on, 60.0, 60.0)
+	_govern(gm_off, tm_off, 60.0, 60.0)
+	check(gm_on.budget == UpsGovernor.BUDGET_MAX_PACE and gm_off.budget == UpsGovernor.BUDGET_MAX,
+		"call_pace caps queued budget at BUDGET_MAX_PACE=600 (on=%d, off=%d)" % [gm_on.budget, gm_off.budget])
+	# _fast_cut snaps budget from 600 down to <= BUDGET_DEFAULT (300) on first slow cut under call_pace (vs 420 off).
+	var gs_on := _new_gov(true)
+	gs_on.call_pace = true
+	var gs_off := _new_gov(true)
+	gs_off.call_pace = false
+	var ts_on := [1000.0]
+	var ts_off := [1000.0]
+	_govern(gs_on, ts_on, 20.0, 60.0)
+	_govern(gs_off, ts_off, 20.0, 60.0)
+	gs_on.budget = 600
+	gs_off.budget = 600
+	gs_on._budget_for = 0.0
+	gs_off._budget_for = 0.0
+	gs_on._fast_since = 1.0
+	gs_off._fast_since = 1.0
+	ts_on[0] += 40.0 * 0.3
+	ts_off[0] += 40.0 * 0.3
+	gs_on.feed(int(ts_on[0]), 0.3)
+	gs_off.feed(int(ts_off[0]), 0.3)
+	check(gs_on.budget == UpsGovernor.BUDGET_DEFAULT and gs_off.budget == 420,
+		"call_pace _fast_cut snaps 600->300 (on=%d, off=%d)" % [gs_on.budget, gs_off.budget])
+	dummy_lanes.free()
+	g_on.free()
+	g_off.free()
+	gf_on.free()
+	gf_off.free()
+	gl_on.free()
+	gl_resync.free()
+	gl_off.free()
+	gp_on.free()
+	gp_off.free()
+	gm_on.free()
+	gm_off.free()
+	gs_on.free()
+	gs_off.free()
+
+
 func _initialize() -> void:
 	B = root.get_node("Bridge")
 	UpsGovernor = load("res://scripts/world/ups_governor.gd")
@@ -475,6 +599,7 @@ func _initialize() -> void:
 	_test_bridge_stand_down()
 	_test_bridge_give_back()
 	_test_bridge_budget_and_status()
+	_test_call_pace()
 
 	Settings.reset_value("graphics", "hold_ups")
 	Settings.reset_value("graphics", "entity_radius")

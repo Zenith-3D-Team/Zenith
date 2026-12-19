@@ -73,6 +73,10 @@ BELT_MATERIAL = "belt_surface"
 TIER_MATERIAL = "tier_paint"
 FIRE_MATERIALS = ("fire", "flame", "molten")
 PAINT_GLOW_NAMES = {"lava_demolisher", "lava_demolisher_dim"}
+SAMPLER_PRESETS = {
+    "nearest": {"magFilter": 9728, "minFilter": 9984, "wrapS": 10497, "wrapT": 10497},
+    "linear": {"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497},
+}
 PART_RANGE = 4.0
 PART_SHARE = 0.25
 PART_COLOR_SCALE = 0.82
@@ -1362,8 +1366,10 @@ def _is_already_baked(doc):
     return False
 
 
-def bake_entity_glb(path, adaptive_charts=False, atlas_size=0, high_detail=None):
+def bake_entity_glb(path, adaptive_charts=False, atlas_size=0, high_detail=None, filter_mode="nearest"):
     """Bakes procedural PBR atlases into an entity .glb in place. Returns stats dict."""
+    if filter_mode not in SAMPLER_PRESETS:
+        raise ValueError(f"Unsupported filter_mode: {filter_mode!r}")
     doc, bin_chunk = read_glb(path)
     if _is_already_baked(doc):
         return {"skipped": "already_baked", "bytes": os.path.getsize(path)}
@@ -1608,6 +1614,9 @@ def bake_entity_glb(path, adaptive_charts=False, atlas_size=0, high_detail=None)
         orig_pbr = orig_mat.get("pbrMetallicRoughness", {})
         orig_base = orig_pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
         alpha = float(orig_base[3]) if len(orig_base) > 3 else 1.0
+        # Keep alphaMode="BLEND" glass materials translucent so Godot's solid_blend does not flatten them.
+        if orig_mat.get("alphaMode") == "BLEND" and alpha >= 0.999 and "glass" in m_name.lower():
+            alpha = 0.58
         if mode in ("neutral", "glow_keep"):
             base_factor = [float(orig_base[0]), float(orig_base[1]), float(orig_base[2]), alpha]
         else:
@@ -1694,7 +1703,7 @@ def bake_entity_glb(path, adaptive_charts=False, atlas_size=0, high_detail=None)
         "nodes": nodes,
         "meshes": new_meshes,
         "materials": new_mats,
-        "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}],
+        "samplers": [dict(SAMPLER_PRESETS[filter_mode])],
         "images": [
             {"bufferView": bv_alb, "mimeType": "image/jpeg"},
             {"bufferView": bv_orm, "mimeType": "image/png"},
@@ -1721,8 +1730,10 @@ def bake_entity_glb(path, adaptive_charts=False, atlas_size=0, high_detail=None)
     }
 
 
-def bake_item_glb(path):
+def bake_item_glb(path, filter_mode="nearest"):
     """Bakes procedural PBR atlases (128x128) into an item .glb in place, dropping COLOR_0."""
+    if filter_mode not in SAMPLER_PRESETS:
+        raise ValueError(f"Unsupported filter_mode: {filter_mode!r}")
     doc, bin_chunk = read_glb(path)
     if _is_already_baked(doc):
         return {"skipped": "already_baked", "bytes": os.path.getsize(path)}
@@ -1862,7 +1873,7 @@ def bake_item_glb(path):
             "occlusionTexture": {"index": 1},
             "normalTexture": {"index": 2},
         }],
-        "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}],
+        "samplers": [dict(SAMPLER_PRESETS[filter_mode])],
         "images": [
             {"bufferView": bv_alb, "mimeType": "image/jpeg"},
             {"bufferView": bv_orm, "mimeType": "image/png"},
@@ -1881,14 +1892,45 @@ def bake_item_glb(path):
     return {"skipped": False, "atlas": atlas_size, "charts": len(charts_all), "mats": 1, "bytes": os.path.getsize(path)}
 
 
-def _worker_job(job, atlas_size=0, high_detail=None):
-    kind, path = job
-    if kind == "item":
-        res = bake_item_glb(path)
-    elif kind == "wube_entity":
-        res = bake_entity_glb(path, adaptive_charts=True, atlas_size=atlas_size, high_detail=high_detail)
+def retag_glb_samplers(path, filter_mode="nearest"):
+    """Fast-updates glTF sampler filter settings in an existing baked .glb without re-synthesizing textures."""
+    if filter_mode not in SAMPLER_PRESETS:
+        raise ValueError(f"Unsupported filter_mode: {filter_mode!r}")
+    doc, bin_chunk = read_glb(path)
+    if not doc.get("images") and not doc.get("textures"):
+        return {"skipped": "no_textures", "bytes": os.path.getsize(path)}
+    preset = SAMPLER_PRESETS[filter_mode]
+    changed = False
+    samplers = doc.get("samplers")
+    if not samplers:
+        doc["samplers"] = [dict(preset)]
+        changed = True
     else:
-        res = bake_entity_glb(path, atlas_size=atlas_size, high_detail=high_detail)
+        for s in samplers:
+            for k, v in preset.items():
+                if s.get(k) != v:
+                    s[k] = v
+                    changed = True
+    for tex in doc.get("textures", []):
+        if "sampler" not in tex:
+            tex["sampler"] = 0
+            changed = True
+    if not changed:
+        return {"skipped": "already_matching", "filter": filter_mode, "bytes": os.path.getsize(path)}
+    write_glb(path, doc, bin_chunk)
+    return {"retagged": True, "filter": filter_mode, "bytes": os.path.getsize(path)}
+
+
+def _worker_job(job, atlas_size=0, high_detail=None, filter_mode="nearest", retag_samplers=False):
+    kind, path = job
+    if retag_samplers:
+        res = retag_glb_samplers(path, filter_mode=filter_mode)
+    elif kind == "item":
+        res = bake_item_glb(path, filter_mode=filter_mode)
+    elif kind == "wube_entity":
+        res = bake_entity_glb(path, adaptive_charts=True, atlas_size=atlas_size, high_detail=high_detail, filter_mode=filter_mode)
+    else:
+        res = bake_entity_glb(path, atlas_size=atlas_size, high_detail=high_detail, filter_mode=filter_mode)
     return kind, os.path.basename(path), res
 
 
@@ -1916,8 +1958,8 @@ def _write_pack_json(pj_path, data):
     os.replace(tmp_path, pj_path)
 
 
-def update_pack_json(zenith_ents, zenith_items, rig_bases):
-    """Writes placeholders/pack.json with shading='pbr' and shading_models keeping Zenith/rigged as factorio."""
+def update_pack_json(zenith_ents, zenith_items, rig_bases, include_zenith=False):
+    """Writes placeholders/pack.json with shading='pbr' and shading_models keeping rigged (and optionally Zenith) as factorio."""
     pj_path = os.path.join(PLACEHOLDERS_DIR, "pack.json")
     with open(pj_path, encoding="utf-8") as f:
         data = json.load(f)
@@ -1928,17 +1970,23 @@ def update_pack_json(zenith_ents, zenith_items, rig_bases):
     ph_items = {os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(PLACEHOLDERS_ITEMS_DIR, "*.glb"))}
 
     shading_models = {}
-    # Zenith-covered entity models (including directional siblings) and rigged creatures stay factorio.
-    for e in sorted(ph_ents):
-        if is_zenith_covered(e, zenith_ents, z_ent_bases, strip_dir=True) or is_rigged_entity(e, rig_bases):
-            shading_models[e] = "factorio"
-    # Cross-collision items (entity in Zenith, item NOT in Zenith) get explicit pbr.
-    for it in sorted(ph_items):
-        if not is_zenith_covered(it, zenith_items, z_item_bases):
-            if it in shading_models:
-                shading_models["items/" + it] = "pbr"
-        else:
-            shading_models["items/" + it] = "factorio"
+    if include_zenith:
+        # Only rigged_set entries stay factorio; pipes, splitter, burner drill, ores, and items use pbr.
+        for e in sorted(ph_ents):
+            if is_rigged_entity(e, rig_bases):
+                shading_models[e] = "factorio"
+    else:
+        # Zenith-covered entity models (including directional siblings) and rigged creatures stay factorio.
+        for e in sorted(ph_ents):
+            if is_zenith_covered(e, zenith_ents, z_ent_bases, strip_dir=True) or is_rigged_entity(e, rig_bases):
+                shading_models[e] = "factorio"
+        # Cross-collision items (entity in Zenith, item NOT in Zenith) get explicit pbr.
+        for it in sorted(ph_items):
+            if not is_zenith_covered(it, zenith_items, z_item_bases):
+                if it in shading_models:
+                    shading_models["items/" + it] = "pbr"
+            else:
+                shading_models["items/" + it] = "factorio"
 
     data["shading"] = "pbr"
     data["shading_models"] = shading_models
@@ -2028,16 +2076,20 @@ def verify_wube3dp(rig_bases):
     return 1 if errors else 0
 
 
-def verify_placeholders(zenith_zip_path):
+def verify_placeholders(zenith_zip_path, include_zenith=False, expected_filter=None):
     z_ents, z_ent_bases, z_items, z_item_bases, rig_bases = load_exclusions(zenith_zip_path)
     errors = []
     baked_ents = 0
     untouched_ents = 0
+    expected_sampler = SAMPLER_PRESETS[expected_filter] if expected_filter else None
     for p in sorted(glob.glob(os.path.join(PLACEHOLDERS_DIR, "*.glb"))):
         name = os.path.splitext(os.path.basename(p))[0]
         doc, _ = read_glb(p)
         imgs = len(doc.get("images", []))
-        if is_zenith_covered(name, z_ents, z_ent_bases, strip_dir=True) or is_rigged_entity(name, rig_bases):
+        excluded = is_rigged_entity(name, rig_bases) or (
+            not include_zenith and is_zenith_covered(name, z_ents, z_ent_bases, strip_dir=True)
+        )
+        if excluded:
             untouched_ents += 1
             if imgs > 0:
                 errors.append(f"entity {name} should stay untextured, found {imgs} images")
@@ -2049,6 +2101,8 @@ def verify_placeholders(zenith_zip_path):
             mimes = [im.get("mimeType") for im in doc["images"]]
             if not all(m in ("image/jpeg", "image/png") for m in mimes):
                 errors.append(f"entity {name}: bad image mimeTypes {mimes}")
+            if expected_sampler and doc.get("samplers") != [expected_sampler]:
+                errors.append(f"entity {name}: samplers {doc.get('samplers')} != {[expected_sampler]}")
 
     baked_items = 0
     untouched_items = 0
@@ -2056,7 +2110,7 @@ def verify_placeholders(zenith_zip_path):
         name = os.path.splitext(os.path.basename(p))[0]
         doc, _ = read_glb(p)
         imgs = len(doc.get("images", []))
-        if is_zenith_covered(name, z_items, z_item_bases):
+        if not include_zenith and is_zenith_covered(name, z_items, z_item_bases):
             untouched_items += 1
             if imgs > 0:
                 errors.append(f"item {name} should stay untextured, found {imgs} images")
@@ -2064,6 +2118,8 @@ def verify_placeholders(zenith_zip_path):
             baked_items += 1
             if imgs != 3:
                 errors.append(f"item {name}: expected 3 images, found {imgs}")
+            if expected_sampler and doc.get("samplers") != [expected_sampler]:
+                errors.append(f"item {name}: samplers {doc.get('samplers')} != {[expected_sampler]}")
             for m in doc.get("meshes", []):
                 for pr in m.get("primitives", []):
                     if "COLOR_0" in pr.get("attributes", {}):
@@ -2085,7 +2141,7 @@ def collect_targets(args, z_ents, z_ent_bases, z_items, z_item_bases, rig_bases)
                 p = os.path.join(PLACEHOLDERS_ITEMS_DIR, nm + ".glb")
                 if not os.path.exists(p):
                     raise FileNotFoundError(p)
-                if is_zenith_covered(nm, z_items, z_item_bases):
+                if not args.include_zenith and is_zenith_covered(nm, z_items, z_item_bases):
                     print(f"skip Zenith-covered item: {nm}")
                 else:
                     targets.append(("item", p))
@@ -2093,7 +2149,9 @@ def collect_targets(args, z_ents, z_ent_bases, z_items, z_item_bases, rig_bases)
                 p = os.path.join(PLACEHOLDERS_DIR, clean + ".glb")
                 if not os.path.exists(p):
                     raise FileNotFoundError(p)
-                if is_zenith_covered(clean, z_ents, z_ent_bases, strip_dir=True) or is_rigged_entity(clean, rig_bases):
+                if is_rigged_entity(clean, rig_bases) or (
+                    not args.include_zenith and is_zenith_covered(clean, z_ents, z_ent_bases, strip_dir=True)
+                ):
                     print(f"skip excluded entity: {clean}")
                 else:
                     targets.append(("entity", p))
@@ -2102,12 +2160,14 @@ def collect_targets(args, z_ents, z_ent_bases, z_items, z_item_bases, rig_bases)
     if args.entities or (not args.entities and not args.items):
         for p in sorted(glob.glob(os.path.join(PLACEHOLDERS_DIR, "*.glb"))):
             nm = os.path.splitext(os.path.basename(p))[0]
-            if not is_zenith_covered(nm, z_ents, z_ent_bases, strip_dir=True) and not is_rigged_entity(nm, rig_bases):
+            if not is_rigged_entity(nm, rig_bases) and (
+                args.include_zenith or not is_zenith_covered(nm, z_ents, z_ent_bases, strip_dir=True)
+            ):
                 targets.append(("entity", p))
     if args.items or (not args.entities and not args.items):
         for p in sorted(glob.glob(os.path.join(PLACEHOLDERS_ITEMS_DIR, "*.glb"))):
             nm = os.path.splitext(os.path.basename(p))[0]
-            if not is_zenith_covered(nm, z_items, z_item_bases):
+            if args.include_zenith or not is_zenith_covered(nm, z_items, z_item_bases):
                 targets.append(("item", p))
     return targets
 
@@ -2147,14 +2207,18 @@ def main():
     ap.add_argument("--fix-imports", action="store_true")
     ap.add_argument("--atlas-size", type=int, default=0)
     ap.add_argument("--high-detail", action="store_true", default=None)
+    ap.add_argument("--include-zenith", action="store_true")
+    ap.add_argument("--filter", choices=("nearest", "linear"), default=None)
+    ap.add_argument("--retag-samplers", action="store_true")
     args = ap.parse_args()
 
+    filter_mode = args.filter or ("linear" if args.pack == "wube3dp" else "nearest")
     z_ents, z_ent_bases, z_items, z_item_bases, rig_bases = load_exclusions(args.zenith_zip)
 
     if args.verify:
         if args.pack == "wube3dp":
             return verify_wube3dp(rig_bases)
-        return verify_placeholders(args.zenith_zip)
+        return verify_placeholders(args.zenith_zip, include_zenith=args.include_zenith, expected_filter=args.filter)
 
     if args.pack == "wube3dp":
         targets = collect_wube3dp_targets(args, rig_bases)
@@ -2170,7 +2234,10 @@ def main():
     total_bytes = 0
     if args.jobs > 1 and len(targets) > 4:
         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            futs = [pool.submit(_worker_job, job, args.atlas_size, args.high_detail) for job in targets]
+            futs = [
+                pool.submit(_worker_job, job, args.atlas_size, args.high_detail, filter_mode, args.retag_samplers)
+                for job in targets
+            ]
             for i, fut in enumerate(futs, 1):
                 kind, fname, res = fut.result()
                 total_bytes += res.get("bytes", 0)
@@ -2178,7 +2245,7 @@ def main():
                     print(f"[{i}/{len(targets)}] {kind} {fname}: {res}")
     else:
         for i, job in enumerate(targets, 1):
-            kind, fname, res = _worker_job(job, args.atlas_size, args.high_detail)
+            kind, fname, res = _worker_job(job, args.atlas_size, args.high_detail, filter_mode, args.retag_samplers)
             total_bytes += res.get("bytes", 0)
             print(f"[{i}/{len(targets)}] {kind} {fname}: {res}")
 
@@ -2190,7 +2257,7 @@ def main():
             n_sm = update_wube3dp_pack_json(rig_bases)
             print(f"update_wube3dp_pack_json: shading='pbr', shading_models={n_sm} rules")
         else:
-            n_sm = update_pack_json(z_ents, z_items, rig_bases)
+            n_sm = update_pack_json(z_ents, z_items, rig_bases, include_zenith=args.include_zenith)
             print(f"update_pack_json: shading='pbr', shading_models={n_sm} rules")
 
     print(f"done in {time.time() - t0:.1f}s, baked files total {total_bytes / 1e6:.1f} MB")

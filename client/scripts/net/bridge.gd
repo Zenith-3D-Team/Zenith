@@ -18,6 +18,7 @@ const Switches := preload("res://scripts/switches.gd")
 const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
 ## (--belt-verify-summary) Whether the hello asks for the lane groups' summaries (belt_groups.gd's sum_on, live).
 const BeltGroupsSum := preload("res://scripts/world/belt_groups.gd")
+const BeltV2 := preload("res://scripts/world/belt_v2_adapter.gd")
 
 signal welcomed(msg: Dictionary)
 signal message_received(msg: Dictionary)
@@ -87,15 +88,25 @@ var belt_predict_mach := Switches.on("--belt-verify-mach", false)
 ## --belt-verify-loader; the debug menu's "Predicted loaders"): with `sched_noread` the bridge then leaves the scheduled
 ## loaders' lane reads out, each check told by a compact `sv`.
 var belt_predict_loader := Switches.on("--belt-verify-loader", false)
-## (hello hp, G4a) With --belt-verify-hand (belt_items.gd Job.verify_hand, live in the debug menu): receive inserter
-## hand swing forecasts (`hsw`) instead of polling their pickup/drop lanes on every swing.
-var belt_verify_hand := Switches.on("--belt-verify-hand", false):
+var _belt_verify_hand_override: Variant = null
+## Whether the connected bridge peer supports `hp` / `hsw` (false if `welcome` reports `hp=0` or `bi` arrives).
+var peer_hand_supported := true
+## (hello hp, G4a) Effective hand-forecast capability (`BeltV2.effective_verify_hand`): on by default on
+## Belt v2 unless `--belt-verify-hand=off` is passed, or set live via the debug menu.
+var belt_verify_hand := false:
+	get:
+		return effective_verify_hand()
 	set(v):
-		if belt_verify_hand == v:
+		var cur := effective_verify_hand()
+		_belt_verify_hand_override = v
+		if cur == v:
 			return
-		belt_verify_hand = v
 		if connected or world_ready:
 			_send_hello()
+
+
+func effective_verify_hand() -> bool:
+	return BeltV2.effective_verify_hand(Switches.args(), peer_hand_supported, _belt_verify_hand_override)
 ## (hello wlp) With --belt-walk-handover (belt_items.gd Job.walk_handover, live in the debug menu): while this
 ## client's square is still loading as it walks, the bridge's `/f3d-bs walk_load_prio` loads its new lanes first.
 var belt_walk_prio := Switches.on("--belt-walk-handover", false)
@@ -197,7 +208,14 @@ var _replay_dg := 0
 var _replay_fps := 0
 var _replay_virtual_usec := 0.0
 var _replay_wall0 := 0
+## --belt-replay-pace=fast skips the hold to the recorded pace below (tools/belt_truth.py --replay-pace fast); recorded (default) holds.
+var _replay_hold := true
 var _replay_done := false
+var _replay_first := -1  # (the frame line the recording starts on: replay_restart's)
+## (replay_restart) Set for the main scene's next welcome: a whole new world as a fresh client's first, not a same-save reconnect.
+var replay_fresh_welcome := false
+## How many times replay_restart has run (the pass; the truth log's `newlog` and the tool's sessions count them).
+var replay_passes := 0
 var _replay_json := JSON.new()
 var _replay_not_finite: RegEx = null
 ## The bridge's last `wb`: its work budget per tick (`b`, in work units), the units it used per tick
@@ -233,6 +251,8 @@ var _rci_sent := -1
 var loco_fuel_icons := Switches.has("--loco-fuel-icons=on")
 var _alt_turns := 0
 var _alt_sent := 0
+const ALTC_OFF_DEBOUNCE_SEC := 4.0
+var _alt_off_remaining := -1.0
 
 ## The UI test sets this to an array: what would be sent goes there as JSON instead.
 var capture = null
@@ -248,6 +268,7 @@ var _udp := PacketPeerUDP.new()
 ## 2 ms on Windows, so the drain between the burst's datagrams often came too late.
 const NATIVE_SOCKET := "UdpSocketNative"
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const MainCores := preload("res://scripts/main_cores.gd")
 var udp_native := true
 var udp_rcvbuf := 8 * 1024 * 1024
 ## --udp-io-priority=high|normal: the I/O thread's priority. Measured at -62,-26 (before the native
@@ -278,6 +299,9 @@ var replay_kinds := true
 ## (requeue_front: a live `ents` message's slices) and time is left, the slice runs them this frame. off: the
 ## slice stopped at them and they waited for the next frame, as before.
 var drain_head_again := true
+## --budget-fast-drain=off: run _drain_fast, _drain_live and _drain_belts before FrameBudget._roll() /
+## grant(&"messages") and outside FrameBudget.spent(&"messages"), as before.
+var budget_fast_drain := Switches.on("--budget-fast-drain")
 ## --resync-guard=on|off (on): a full resync can't loop. The handshake's stall check (HANDSHAKE_STALL_MSEC)
 ## asked for a full resync whenever `ready` had not been *handled* 3 s after the last reliable message was
 ## *read*; a full resync restarts the bridge's handshake (session.lua: the world cleared, lod.reset), and
@@ -308,6 +332,7 @@ var resync_guard := true
 ## built during a backlog they made an arm with no entity (drawn at the map's origin for half a second, then its
 ## first swings a tile or two off: a fresh map, 4,000 walls built at once, 650 ms hitches).
 var belt_messages_first := true
+var ef_belt_lane := true
 const BELT_MESSAGES := {"bs": true, "hsw": true}
 ## Messages waiting in _waiting that start the belts over, and belt messages waiting there behind one.
 const BELT_BARRIERS := {"welcome": true, "surface": true}
@@ -364,7 +389,7 @@ const PRIORITY_COMMANDS := {
 	"repair": true, "pause": true, "focus": true, "sub": true, "bre": true, "nack": true,
 	"modreq": true, "unghost": true, "respawn": true, "flush": true, "spider_go": true,
 	"set_hub": true, "set_pad": true, "set_silo": true, "silo_launch": true, "set_collector": true,
-	"ride": true, "land": true, "plat_board": true, "plat_pause": true, "plat_go": true, "plat_sched": true,
+	"ride": true, "land": true, "plat_new": true, "plat_board": true, "plat_pause": true, "plat_go": true, "plat_sched": true,
 	"view": true, "research": true, "research_cancel": true, "bp_page": true, "bp_del": true, "bp_set": true,
 	"tag_add": true, "tag_del": true, "mpress": true, "mset": true,
 	"filter_copy": true, "filter_paste": true,
@@ -386,6 +411,13 @@ const NACK_EXPIRED_GRACE_MSEC := 2500
 var _me_waiting: Array = []
 var _prio_waiting: Array = []
 var _live_waiting: Array = []
+## --bridge-lod-cap=on|off (default on): caps unreliable "lod" messages drained per frame to
+## LOD_CAP_PER_FRAME when world_ready (and not replaying), deferring excess "lod" into _lod_waiting
+## so they never block non-"lod" messages or spike br_drain; off = uncapped drain.
+var lod_cap := Switches.on("--bridge-lod-cap")
+const LOD_CAP_PER_FRAME := 4
+var _lod_waiting: Array = []  # Array of [Dictionary, int length, int seq_checked]
+var _lod_at := 0
 var _replay_head: Array = []
 var _replay_at := 0
 var _prio_barriers := 0
@@ -406,6 +438,55 @@ var _seq_connected := false
 var _seq_world_ready := false
 ## The native socket while in use (then _udp is left unbound); null with PacketPeerUDP.
 var _nudp: RefCounted = null
+const NATIVE_QUEUE := "BridgeQueueNative"
+const NATIVE_HOT := &"WorldBridgeHotNative"
+static var _qnat_mutex := Mutex.new()
+static var _qnat: RefCounted = null
+static var _hot_mutex := Mutex.new()
+static var _hot: RefCounted = null
+
+const QN_WK_MASK := 3
+const QN_LANE_SHIFT := 2
+const QN_LANE_MASK := 7 << 2
+const QN_LANE_BULK := 0
+const QN_LANE_ME := 1
+const QN_LANE_PRIO := 2
+const QN_LANE_CHUNK_DELTA := 3
+const QN_LANE_LIVE := 4
+const QN_LANE_LOD := 5
+const QN_LANE_BELT := 6
+const QN_FLAG_IS_DICT := 1 << 5
+const QN_FLAG_HAS_R := 1 << 6
+const QN_FLAG_PRIO_BARRIER := 1 << 7
+const QN_FLAG_BELT_BARRIER := 1 << 8
+const QN_FLAG_CHUNK_OR_ENTS := 1 << 9
+const QN_FLAG_IS_IE := 1 << 10
+const QN_FLAG_IS_DG := 1 << 11
+const QN_FLAG_IS_WELCOME := 1 << 12
+const QN_FLAG_IS_READY := 1 << 13
+const QN_FLAG_IS_DEL := 1 << 14
+
+
+static func _queue_native() -> RefCounted:
+	if _qnat == null:
+		_qnat_mutex.lock()
+		if _qnat == null:
+			NativeLibrary.ensure()
+			if ClassDB.class_exists(NATIVE_QUEUE):
+				_qnat = ClassDB.instantiate(NATIVE_QUEUE)
+		_qnat_mutex.unlock()
+	return _qnat
+
+
+static func _hot_native() -> RefCounted:
+	if _hot == null:
+		_hot_mutex.lock()
+		if _hot == null:
+			NativeLibrary.ensure()
+			if ClassDB.class_exists(NATIVE_HOT):
+				_hot = ClassDB.instantiate(NATIVE_HOT)
+		_hot_mutex.unlock()
+	return _hot
 ## What the socket is, for the status line and probes ("" before connect_to).
 var socket_kind := ""
 ## The socket is read on a thread of its own. Windows keeps only ~64 KB of unread datagrams per
@@ -503,6 +584,7 @@ var _relay_state := ""
 
 func _ready() -> void:
 	NativeLibrary.ensure()  # early, on the main thread, for whatever looks for its classes later
+	MainCores.start()  # --main-cores: this (main) thread and the render thread onto the big cores
 	for arg in Switches.args():
 		if arg.begins_with("--factorio-port="):
 			factorio_port = int(arg.get_slice("=", 1))
@@ -550,6 +632,10 @@ func _ready() -> void:
 			catchup_usec = maxi(0, int(arg.get_slice("=", 1))) * 1000
 		elif arg.begins_with("--belt-messages-first="):
 			belt_messages_first = arg.get_slice("=", 1) != "off"
+		elif arg.begins_with("--bridge-ef-belt-lane="):
+			ef_belt_lane = arg.get_slice("=", 1) != "off"
+		elif arg == "--bridge-ef-belt-lane":
+			ef_belt_lane = true
 		elif arg.begins_with("--priority-queue="):
 			priority_queue = arg.get_slice("=", 1) != "off"
 		elif arg.begins_with("--coalesce-updates="):
@@ -569,6 +655,9 @@ func _ready() -> void:
 		elif arg.begins_with("--robot-sim="):
 			robot_sim = arg.get_slice("=", 1) != "off"
 	randomize()
+	var qnat := _queue_native()
+	if qnat != null and qnat.has_method(&"set_ef_belt_lane"):
+		qnat.call(&"set_ef_belt_lane", ef_belt_lane)
 
 
 ## Binds the socket to 127.0.0.1:port (0: any free one): the native one when asked for and loaded,
@@ -710,6 +799,7 @@ func _set_relay_state(s: String) -> void:
 
 func _start_io() -> void:
 	_io_run = true
+	MessageDecode.warm()  # (made here on the main thread: the parse thread only uses it)
 	_io_thread = Thread.new()
 	_io_thread.start(_io_loop, Thread.PRIORITY_HIGH if udp_io_high else Thread.PRIORITY_NORMAL)
 	_parse_thread = Thread.new()
@@ -723,6 +813,7 @@ func _start_io() -> void:
 
 ## Says goodbye and closes the socket; nothing more arrives until the next connect_to.
 func disconnect_from() -> void:
+	flush_alt_contents()
 	_stop_io()
 	if _sock_bound():
 		send({"t": "bye"})
@@ -745,6 +836,7 @@ func disconnect_from() -> void:
 	stats = {"packets": 0, "bytes": 0, "gaps": 0, "handle_usec": 0, "resyncs": 0, "full_resyncs": 0, "bad_json": 0, "bad_frames": 0, "prio_sent": 0, "me_first": 0, "prio_first": 0, "live_first": 0, "coalesced": 0, "nacks_sent": 0, "nack_hits": 0, "nack_timeouts": 0, "nack_late_drops": 0}
 	loss = {"datagrams": 0, "lost": 0, "unnumbered": 0}
 	_dg_expected = -1
+	peer_hand_supported = true
 	_waiting.clear()
 	_waiting_len.clear()
 	_waiting_usec.clear()
@@ -759,6 +851,8 @@ func disconnect_from() -> void:
 	_me_waiting.clear()
 	_prio_waiting.clear()
 	_live_waiting.clear()
+	_lod_waiting.clear()
+	_lod_at = 0
 	_replay_head.clear()
 	_replay_at = 0
 	_prio_barriers = 0
@@ -779,6 +873,9 @@ func disconnect_from() -> void:
 	_last_read_msec = 0
 	last_reliable_msec = 0
 	_quiet_by.clear()
+	_holding = false
+	_clear_held()
+	_eprops_join = PartsJoin.new()
 
 
 ## The I/O thread: sends what's queued (priority commands first), then reads everything waiting, about once a millisecond.
@@ -978,8 +1075,6 @@ func _relay_close() -> void:
 
 ## The parsing thread: waits for datagrams from the I/O thread and reads their messages.
 func _parse_loop() -> void:
-	var json := JSON.new()
-	var not_finite := RegEx.create_from_string(NOT_FINITE)
 	while true:
 		_parse_sem.wait()
 		_io_mutex.lock()
@@ -996,7 +1091,7 @@ func _parse_loop() -> void:
 		if _replay_routes.size() > 0:
 			continue  # (a replay: the recording's datagrams only, handed over on the main thread)
 		for i in raw.size():
-			var entry := _parse_entry(json, not_finite, raw[i], when[i] if i < when.size() else 0)
+			var entry := _parse_entry(null, null, raw[i], when[i] if i < when.size() else 0)
 			_io_mutex.lock()
 			_parsed.append(entry)
 			_io_mutex.unlock()
@@ -1042,6 +1137,11 @@ func _stop_io() -> void:
 
 func _process(delta: float) -> void:
 	ModGraphics.poll()
+	if _alt_off_remaining > 0.0:
+		_alt_off_remaining -= delta
+		if _alt_off_remaining <= 0.0:
+			_alt_off_remaining = -1.0
+			alt_contents = 0
 	if bind_error != OK or not _sock_bound():
 		return
 	if resync_guard:
@@ -1161,6 +1261,8 @@ func _check_timeout() -> void:
 		_nack_expired.clear()
 		_reorder_clear()
 		_live_waiting.clear()
+		_lod_waiting.clear()
+		_lod_at = 0
 		connection_lost.emit()
 
 
@@ -1178,28 +1280,18 @@ func _check_handshake_stall(now: int) -> void:
 func _check_nack_timeouts() -> void:
 	if not nack_enabled or not connected:
 		return
+	if _reorder.is_empty() and _nack_expired.is_empty() and _nack_pending.is_empty():
+		return
 	var now := Time.get_ticks_msec()
 	if not _reorder.is_empty() and (now - _reorder_since > REORDER_MAX_MSEC or _reorder.size() > REORDER_MAX):
 		_reorder_give_up(now)
-	if not _nack_expired.is_empty():
-		var stale: Array = []
-		for key in _nack_expired:
-			if now - int(_nack_expired[key]) > NACK_EXPIRED_GRACE_MSEC:
-				stale.append(key)
-		for key in stale:
-			_nack_expired.erase(key)
-	if _nack_pending.is_empty():
+	if _nack_expired.is_empty() and _nack_pending.is_empty():
 		return
-	var expired: Array = []
-	for key in _nack_pending:
-		var sent_at := int(_nack_pending[key])
-		if now - sent_at > NACK_TIMEOUT_MSEC:
-			expired.append(key)
-	if expired.is_empty():
+	var res: Array = _hot_native().check_nack_timeouts_step(
+		now, REORDER_MAX_MSEC, REORDER_MAX, NACK_TIMEOUT_MSEC, NACK_EXPIRED_GRACE_MSEC,
+		_reorder, _reorder_since, _nack_pending, _nack_expired)
+	if int(res[1]) <= 0:
 		return
-	for key in expired:
-		_nack_pending.erase(key)
-		_nack_expired[int(key)] = now
 	stats["nack_timeouts"] += 1
 	request_resync(not world_ready)
 	if not _reorder.is_empty():
@@ -1259,7 +1351,7 @@ var slow_counts := {}
 func _queue(packet: PackedByteArray) -> void:
 	stats["packets"] += 1
 	stats["bytes"] += packet.size()
-	var read := _read_datagram(_json, _not_finite, packet)
+	var read := _read_datagram(null, null, packet)
 	_count_bad(read)
 	var lengths: PackedInt32Array = read[1]
 	for i in (read[0] as Array).size():
@@ -1275,40 +1367,44 @@ func _queue(packet: PackedByteArray) -> void:
 ## frame was bad]. Text is one JSON message or several joined by newlines (`b` in the hello); a datagram
 ## starting WireDecode.WIRE_MAGIC is binary frames (`bin`), JSON ones among them read as lines are. The
 ## `dg` line or frame is counted here, not handed on. Anything that isn't a JSON object is dropped.
-func _read_datagram(json: JSON, not_finite: RegEx, packet: PackedByteArray) -> Array:
-	var entries: Variant
-	var sizes := PackedInt32Array()
-	var dg := -1
-	var bad_frames := 0
-	if WireDecode.is_binary(packet):
-		var got := WireDecode.read(packet)
-		entries = got[0]
-		sizes = got[1]
-		dg = int(got[2])
-		bad_frames = int(got[3])
-	else:
-		var text := MessageDecode.packet_text(packet)
-		entries = text.split("\n", false) if text.contains("\n") else PackedStringArray([text])
+func _read_datagram(_json_arg: JSON, _not_finite_arg: RegEx, packet: PackedByteArray) -> Array:
+	if not WireDecode.is_binary(packet):
+		var parsed: Array = WireDecode.parse_json_datagram(packet)
+		var samples: Array = parsed[4]
+		for s: Array in samples:
+			_warn_non_finite_snip(str(s[0]), str(s[1]))
+		return [parsed[0], parsed[1], parsed[2], parsed[3], 0]
+	var got := WireDecode.read(packet)
+	var entries: Array = got[0]
+	var sizes: PackedInt32Array = got[1]
+	var dg := int(got[2])
+	var bad_frames := int(got[3])
 	var msgs: Array = []
 	var lengths := PackedInt32Array()
 	var bad := 0
-	var i := -1
-	for entry: Variant in entries:
-		i += 1
+	for i in entries.size():
+		var entry: Variant = entries[i]
 		if entry is Dictionary:
+			var ed: Dictionary = entry
 			# (A binary `ents` part's extras come as JSON text: parsed here as a line is.)
-			if (entry as Dictionary).has("xi") and not WireDecode.ents_extras(entry, func(text: String) -> Variant: return _parse_with(json, not_finite, text)[0]):
-				bad_frames += 1
-				continue
-			msgs.append(entry)
+			if ed.has("xi"):
+				var xt_raw: Variant = ed.get("xt")
+				var st: int = WireDecode.ents_extras_status(ed)
+				if st == 0:
+					bad_frames += 1
+					continue
+				if st == 2:
+					bad += 1
+					_warn_non_finite(str(ed.get("t", "?")), xt_raw if xt_raw is String else "")
+			msgs.append(ed)
 			lengths.append(sizes[i])
 			continue
 		var line: String = entry
-		var got: Array = _parse_with(json, not_finite, line)
-		if got[1]:
+		var res: Array = _parse_with(null, null, line)
+		if res[1]:
 			bad += 1
-		if got[0] is Dictionary:
-			var msg: Dictionary = got[0]
+		if res[0] is Dictionary:
+			var msg: Dictionary = res[0]
 			var t: Variant = msg.get("t")
 			if t is String and t == "dg":
 				# The datagram's number (the bridge's last line): counted, not handled.
@@ -1326,11 +1422,9 @@ func _count_bad(read: Array) -> void:
 		stats["bad_frames"] = int(stats.get("bad_frames", 0)) + int(read[4])
 
 
-var _json := JSON.new()
 ## A bare inf, -inf or nan where a number goes: Factorio's table_to_json writes a Lua float that
 ## isn't finite as it is, which isn't JSON.
 const NOT_FINITE := "([:,[]) *(-?)(inf|nan|-nan) *(?=[]},])"
-var _not_finite := RegEx.create_from_string(NOT_FINITE)
 var _bad_types := {}
 var _bad_mutex := Mutex.new()
 
@@ -1340,26 +1434,26 @@ var _bad_mutex := Mutex.new()
 ## base, the whole message lost) is read with them as 1e18, -1e18 or 0, counted in stats
 ## ("bad_json") and reported once per message type with where it was.
 func parse(text: String) -> Variant:
-	var got: Array = _parse_with(_json, _not_finite, text)
+	var got: Array = _parse_with(null, null, text)
 	if got[1]:
 		stats["bad_json"] = int(stats.get("bad_json", 0)) + 1
 	return got[0]
 
 
-## [what `text` holds or null, whether it had numbers that aren't finite], with the JSON and RegEx
-## of the thread it runs on.
-func _parse_with(json: JSON, not_finite: RegEx, text: String) -> Array:
-	if json.parse(text) == OK:
-		return [json.data, false]
-	if not (text.contains("inf") or text.contains("nan")):
+## [what `text` holds or null, whether it had numbers that aren't finite], decoded natively in C++.
+func _parse_with(_json_arg: JSON, _not_finite_arg: RegEx, text: String) -> Array:
+	var res: Dictionary = WireDecode.parse_json_packet(text)
+	if not bool(res.get("ok", false)):
 		return [null, false]
-	var fixed := not_finite.sub(text, "$1$2NOT_FINITE_$3", true)
-	fixed = fixed.replace("-NOT_FINITE_inf", "-1e18").replace("NOT_FINITE_inf", "1e18")
-	fixed = fixed.replace("-NOT_FINITE_nan", "0").replace("NOT_FINITE_-nan", "0").replace("NOT_FINITE_nan", "0")
-	if json.parse(fixed) != OK:
-		return [null, false]
-	var data = json.data
-	var kind := str(data.get("t", "?")) if data is Dictionary else "?"
+	var data: Variant = res.get("data")
+	var had_nf := bool(res.get("had_non_finite", false))
+	if had_nf:
+		var kind := str((data as Dictionary).get("t", "?")) if data is Dictionary else "?"
+		_warn_non_finite(kind, text)
+	return [data, had_nf]
+
+
+func _warn_non_finite(kind: String, text: String) -> void:
 	_bad_mutex.lock()
 	var first := not _bad_types.has(kind)
 	_bad_types[kind] = true
@@ -1367,7 +1461,15 @@ func _parse_with(json: JSON, not_finite: RegEx, text: String) -> Array:
 	if first:
 		var at := maxi(text.find("inf"), text.find("nan"))
 		push_warning("bridge: a '%s' message had a number that isn't finite (read as 1e18 or 0): ...%s..." % [kind, text.substr(maxi(0, at - 120), 160)])
-	return [data, true]
+
+
+func _warn_non_finite_snip(kind: String, snip: String) -> void:
+	_bad_mutex.lock()
+	var first := not _bad_types.has(kind)
+	_bad_types[kind] = true
+	_bad_mutex.unlock()
+	if first:
+		push_warning("bridge: a '%s' message had a number that isn't finite (read as 1e18 or 0): ...%s..." % [kind, snip])
 
 
 ## Checks reliable sequence numbering `r` at wire arrival time so priority messages can jump the
@@ -1375,154 +1477,163 @@ func _parse_with(json: JSON, not_finite: RegEx, text: String) -> Array:
 func _check_reliable_seq(msg: Dictionary, t: String) -> bool:
 	if t == "dg":
 		return true
-	var seq_conn := _seq_connected or connected
+	var now := 0
 	if msg.has("r"):
-		var now := Time.get_ticks_msec()
+		now = Time.get_ticks_msec()
 		last_reliable_msec = now
-		var r := _int_or(msg["r"], -1)
-		if r < 1 or (seq_conn and r - _expected_r > 1000000):
-			return false
-		if t == "welcome":
-			if resync_guard:
-				_full_welcome_read = _full_wait
-				# What waits before it is the old session's: dropped, not handled (_drain).
-				_stale_until = _waiting.size()
-			_expected_r = r + 1
-			_seq_connected = true
-			_seq_world_ready = false
-			_nack_pending.clear()
-			_nack_expired.clear()
-			_live_waiting.clear()
-			if resync_guard:
-				_welcome_read = true
-				_send_hello()  # says the welcome came (w 1) now, so the I/O thread's keepalive has it for a long frame
-			return true
-		if not seq_conn:
-			return false
-		if r < _expected_r:
-			if nack_enabled and _nack_pending.has(r):
-				_nack_pending.erase(r)
-				stats["nack_hits"] += 1
+	var res: Variant = _hot_native().check_reliable_seq_step(
+		msg, t, now, _expected_r, _seq_connected or connected, _seq_world_ready, world_ready,
+		_prio_barriers, nack_enabled, resync_guard, NACK_MAX_GAP, NACK_EXPIRED_GRACE_MSEC,
+		_nack_pending, _nack_expired, _reorder_gap_ok)
+	if res is int:
+		match int(res):
+			3:
 				return true
-			if nack_enabled and _nack_expired.has(r):
-				var exp_at := int(_nack_expired[r])
-				_nack_expired.erase(r)
-				if now - exp_at <= NACK_EXPIRED_GRACE_MSEC:
-					stats["nack_late_drops"] += 1
-					return false
-			request_resync(true)
-			return false
-		if r > _expected_r and _reorder_gap_ok.erase(r):
-			pass  # past a gap _reorder gave up on: already counted, its resync asked for
-		elif r > _expected_r:
-			stats["gaps"] += 1
-			var seq_ready := _seq_world_ready or (world_ready and _prio_barriers == 0)
-			if nack_enabled and seq_ready and r - _expected_r <= NACK_MAX_GAP:
-				var missing: Array = []
-				for m: int in range(_expected_r, r):
-					_nack_pending[m] = now
-					missing.append(m)
-				send({"t": "nack", "r": missing})
-				stats["nacks_sent"] += 1
-			else:
-				request_resync(not seq_ready)
-		_expected_r = r + 1
-		if t == "ready":
-			_seq_world_ready = true
+			1:
+				_expected_r = _int_or(msg["r"], -1) + 1
+				return true
+			2:
+				_expected_r = _int_or(msg["r"], -1) + 1
+				_seq_world_ready = true
+				return true
+			-1:
+				request_resync(true)
+				return false
+			_:
+				return false
+	var arr: Array = res as Array
+	if bool(arr[4]):
+		if resync_guard:
+			_full_welcome_read = _full_wait
+			_stale_until = _waiting.size()
+		_expected_r = int(arr[1])
+		_seq_connected = true
+		_seq_world_ready = false
+		_live_waiting.clear()
+		_lod_waiting.clear()
+		_lod_at = 0
+		if resync_guard:
+			_welcome_read = true
+			_send_hello()
 		return true
-	return seq_conn
+	_expected_r = int(arr[1])
+	_seq_connected = bool(arr[2])
+	_seq_world_ready = bool(arr[3])
+	var d_hits := int(arr[7])
+	if d_hits > 0:
+		stats["nack_hits"] += d_hits
+	var d_drops := int(arr[8])
+	if d_drops > 0:
+		stats["nack_late_drops"] += d_drops
+	var d_gaps := int(arr[9])
+	if d_gaps > 0:
+		stats["gaps"] += d_gaps
+	var missing: Array = arr[5]
+	if not missing.is_empty():
+		send({"t": "nack", "r": missing})
+		stats["nacks_sent"] += 1
+	var resync_mode := int(arr[6])
+	if resync_mode >= 0:
+		request_resync(resync_mode > 0)
+	return bool(arr[0])
 
 
 ## The chunk `(cx, cy)` an entity `add`/`upd`/`del` falls in, or null if coordinates are missing.
-static func _delta_chunk(msg: Dictionary, t: String) -> Variant:
-	if t == "del":
-		if msg.has("x") and msg.has("y"):
-			return Vector2i(floori(float(_int_or(msg["x"], 0)) / 256.0 / 32.0), floori(float(_int_or(msg["y"], 0)) / 256.0 / 32.0))
-		return null
-	var e: Variant = msg.get("e")
-	if e is Array:
-		var arr: Array = e
-		if arr.size() >= 4:
-			return Vector2i(floori(float(_int_or(arr[2], 0)) / 256.0 / 32.0), floori(float(_int_or(arr[3], 0)) / 256.0 / 32.0))
-	return null
+static func _delta_chunk(msg: Dictionary, _t: String) -> Variant:
+	return _queue_native().delta_chunk(msg)
 
 
 ## (belt_messages_first + priority_queue) Routes incoming messages into P1 (`me`), P2 (player
 ## interactions & safe chunk deltas), P3 (`bs`), or bulk `_waiting`, keeping sequence order & barriers safe.
 func _route(msgs: Array, lengths: PackedInt32Array, read_at: int) -> void:
+	var qnat := _queue_native()
+	var classes: PackedInt32Array = qnat.classify_batch(msgs)
+	var check_reorder := priority_queue and reliable_reorder and nack_enabled
 	for i in msgs.size():
-		var msg = msgs[i]
+		var msg: Variant = msgs[i]
 		var length := lengths[i] if i < lengths.size() else 0
-		if priority_queue and msg is Dictionary:
+		var cls := classes[i]
+		if check_reorder and (cls & (QN_FLAG_IS_DICT | QN_FLAG_HAS_R)) == (QN_FLAG_IS_DICT | QN_FLAG_HAS_R) and (cls & QN_FLAG_IS_DG) == 0:
 			var dm: Dictionary = msg
-			for e: Array in _reorder_in(dm, str(dm.get("t", "")), length, read_at):
-				_route_one(e[0], int(e[1]), int(e[2]))
+			var dt := str(dm.get("t", ""))
+			if reorder_direct_on and _reorder_direct(dm, dt):
+				_route_one(dm, length, read_at, cls)
+				continue
+			for e: Array in _reorder_in(dm, dt, length, read_at):
+				_route_one(e[0], int(e[1]), int(e[2]), cls if is_same(e[0], dm) else -1)
 		else:
-			_route_one(msg, length, read_at)
+			_route_one(msg, length, read_at, cls)
 
 
 ## One message routed (after _reorder_in): see _route.
-func _route_one(msg: Variant, length: int, read_at: int) -> void:
-	if msg is Dictionary:
+func _route_one(msg: Variant, length: int, read_at: int, cls: int = -1) -> void:
+	var qnat := _queue_native()
+	if cls < 0:
+		cls = int(qnat.classify_message(msg))
+	if (cls & QN_FLAG_IS_DICT) != 0:
 		var d: Dictionary = msg
-		var t := str(d.get("t", ""))
-		if priority_queue and not _check_reliable_seq(d, t):
-			return
-		if PRIO_BARRIERS.has(t):
+		if priority_queue:
+			if (cls & QN_FLAG_IS_DG) == 0:
+				if (cls & QN_FLAG_HAS_R) == 0:
+					if not (_seq_connected or connected):
+						return
+				elif not _check_reliable_seq(d, str(d.get("t", ""))):
+					return
+		if (cls & QN_FLAG_PRIO_BARRIER) != 0:
 			_prio_barriers += 1
-		if t == "chunk" or t == "ents":
+		if (cls & QN_FLAG_CHUNK_OR_ENTS) != 0:
 			var cc := Vector2i(_int_or(d.get("cx"), 0), _int_or(d.get("cy"), 0))
 			_chunk_waiting[cc] = int(_chunk_waiting.get(cc, 0)) + 1
+		var lane := (cls & QN_LANE_MASK) >> QN_LANE_SHIFT
 		if priority_queue and _prio_barriers == 0 and connected and world_ready:
-			if ME_MESSAGES.has(t):
+			if lane == QN_LANE_ME:
 				_me_waiting.append(d)
 				return
-			if PRIO_MESSAGES.has(t):
+			if lane == QN_LANE_PRIO:
 				_prio_waiting.append(d)
 				return
-			if CHUNK_DELTA_MESSAGES.has(t):
-				var dc: Variant = _delta_chunk(d, t)
+			if lane == QN_LANE_CHUNK_DELTA:
+				var dc: Variant = qnat.delta_chunk(d)
 				# Not while the replay head holds anything: an unapplied ents slice there may hold the record this
 				# delta changes (it falls through to _waiting, behind the head, counted by prio_delta_order).
 				if dc is Vector2i and not _chunk_waiting.has(dc) and _replay_at >= _replay_head.size():
 					_prio_waiting.append(d)
 					return
-			if coalesce_updates and LIVE_FAST_MESSAGES.has(t) and not d.has("r") and (t != "ie" or _chunk_waiting.is_empty()):
+			if coalesce_updates and lane == QN_LANE_LIVE and (cls & QN_FLAG_HAS_R) == 0 and ((cls & QN_FLAG_IS_IE) == 0 or _chunk_waiting.is_empty()):
 				_live_waiting.append(d)
 				return
+			if lod_cap and not replay_on and lane == QN_LANE_LOD and (cls & QN_FLAG_HAS_R) == 0:
+				_lod_waiting.append([d, length, 1 if priority_queue else 0])
+				return
 		if belt_messages_first:
-			if BELT_MESSAGES.has(t) and not d.has("r"):
+			if lane == QN_LANE_BELT and (cls & QN_FLAG_HAS_R) == 0:
 				if _belt_barriers == 0 and _belts_behind == 0:
 					_belt_waiting.append(d)
 					return
 				_belts_behind += 1
-			elif BELT_BARRIERS.has(t):
+			elif (cls & QN_FLAG_BELT_BARRIER) != 0:
 				_belt_barriers += 1
-		if prio_delta_order and CHUNK_DELTA_MESSAGES.has(t):
+		if prio_delta_order and lane == QN_LANE_CHUNK_DELTA:
 			# Counted like chunk/ents: a later delta for the chunk waits behind this one.
-			var wc: Variant = _delta_chunk(d, t)
+			var wc: Variant = qnat.delta_chunk(d)
 			if wc is Vector2i:
 				_chunk_waiting[wc] = int(_chunk_waiting.get(wc, 0)) + 1
 	_waiting.append(msg)
 	_waiting_len.append(length)
 	_waiting_usec.append(read_at)
 	_waiting_checked.append(1 if priority_queue else 0)
-	_waiting_kind_append(msg, "")
+	var wk := cls & QN_WK_MASK
+	if wk == WK_SNAPSHOT:
+		_waiting_snaps += 1
+	_waiting_kind.append(wk)
 
 
 ## (--coalesce-scan=kinds) The byte beside a message appended to _waiting: what the coalescing pass needs
 ## to know of it, so it reads only the snapshot messages' Dictionaries (and counts them, `_waiting_snaps`).
-func _waiting_kind_append(msg: Variant, t: String) -> void:
-	var kind := WK_PLAIN
-	if msg is Dictionary:
-		var d: Dictionary = msg
-		if t == "":
-			t = str(d.get("t", ""))
-		if PRIO_BARRIERS.has(t):
-			kind = WK_BARRIER
-		elif not d.has("r") and (SINGLE_SNAPSHOT_MESSAGES.has(t) or MULTI_SNAPSHOT_MESSAGES.has(t)):
-			kind = WK_SNAPSHOT
-			_waiting_snaps += 1
+func _waiting_kind_append(msg: Variant, _t: String) -> void:
+	var kind: int = _queue_native().waiting_kind(msg)
+	if kind == WK_SNAPSHOT:
+		_waiting_snaps += 1
 	_waiting_kind.append(kind)
 
 
@@ -1541,6 +1652,29 @@ func _set_cue(v: int) -> void:
 	cue_changed.emit(v)
 
 
+## `--native-msg-decode=off`: every message through _reorder_in's [[message, length, usec]] arrays as before.
+var reorder_direct_on := Switches.on("--native-msg-decode")
+
+
+## (reliable_reorder) _reorder_in's answer when it is just "this message, now", with its side effects, and
+## no array made (true: hand the message on yourself; false: ask _reorder_in, which holds / releases / resyncs).
+## The cases: the gate off or no `r`; a welcome is not one (it clears what was held); a message the sequence
+## check settles itself (not connected, far ahead, behind); the very next number with nothing held.
+func _reorder_direct(d: Dictionary, t: String) -> bool:
+	if not reliable_reorder or not nack_enabled or t == "dg" or not d.has("r"):
+		return true
+	if t == "welcome":
+		return false
+	var r := _int_or(d["r"], -1)
+	if r < 1 or not (_seq_connected or connected) or r - _expected_r > 1000000 or r < _expected_r:
+		return true
+	if r == _expected_r and _reorder.is_empty():
+		if _nack_pending.erase(r):
+			stats["nack_hits"] += 1
+		return true
+	return false
+
+
 ## (reliable_reorder) The gate in front of the sequence check, as messages arrive: a reliable message
 ## after a gap NACK can fill is held (and the gap NACKed); the message that fills it comes out with
 ## the held ones after it, in order. Returns [message, length, read usec] entries to hand on, oldest
@@ -1548,80 +1682,53 @@ func _set_cue(v: int) -> void:
 func _reorder_in(d: Dictionary, t: String, length: int, usec: int) -> Array:
 	if not reliable_reorder or not nack_enabled or t == "dg" or not d.has("r"):
 		return [[d, length, usec]]
-	if t == "welcome":
-		_reorder_clear()  # a new session: what was held was the old one's
-		return [[d, length, usec]]
-	var r := _int_or(d["r"], -1)
-	if r < 1 or not (_seq_connected or connected) or r - _expected_r > 1000000 or r < _expected_r:
-		return [[d, length, usec]]
-	var now := Time.get_ticks_msec()
-	if r == _expected_r:
-		if _nack_pending.erase(r):
-			stats["nack_hits"] += 1
-		if _reorder.is_empty():
-			return [[d, length, usec]]
-		var out: Array = [[d, length, usec]]
-		var nx := r + 1
-		while _reorder.has(nx):
-			out.append(_reorder[nx])
-			_reorder.erase(nx)
-			nx += 1
-		if _reorder.is_empty():
-			_reorder_high = 0
-		stats["reordered"] = int(stats.get("reordered", 0)) + out.size() - 1
-		return out
-	# r > _expected_r: a gap before it.
-	if _reorder.has(r):
-		return []  # a duplicate of one held
-	var seq_ready := _seq_world_ready or (world_ready and _prio_barriers == 0)
-	if not seq_ready or r - _expected_r > NACK_MAX_GAP or _reorder.size() >= REORDER_MAX:
-		if _reorder.is_empty():
-			return [[d, length, usec]]  # the sequence check resyncs, as before
-		# Give up on the held gap: hand on what was held, then this one; resync.
-		stats["gaps"] += 1
-		var last := maxi(_reorder_high, _expected_r - 1)
-		var given: Array = _reorder_flush(now)
-		if r > last + 1:
-			_reorder_gap_ok[r] = true
-		_expire_pending_below(r, now)
-		request_resync(not seq_ready)
-		given.append([d, length, usec])
-		return given
-	if _nack_pending.erase(r):
-		stats["nack_hits"] += 1
-	var top := maxi(_reorder_high, _expected_r - 1)
-	if r > top + 1:
-		var missing: Array = []
-		for m: int in range(top + 1, r):
-			if not _nack_pending.has(m) and not _reorder.has(m):
-				_nack_pending[m] = now
-				missing.append(m)
-		if not missing.is_empty():
-			stats["gaps"] += 1
-			send({"t": "nack", "r": missing})
-			stats["nacks_sent"] += 1
-	if _reorder.is_empty():
-		_reorder_since = now
-	_reorder[r] = [d, length, usec]
-	_reorder_high = maxi(_reorder_high, r)
-	return []
+	var res: Variant = _hot_native().reorder_step(
+		d, t, length, usec, Time.get_ticks_msec(), _expected_r, _seq_connected or connected,
+		_seq_world_ready, world_ready, _prio_barriers, nack_enabled, reliable_reorder,
+		NACK_MAX_GAP, REORDER_MAX, _reorder, _reorder_high, _reorder_since,
+		_nack_pending, _nack_expired, _reorder_gap_ok)
+	if res is int:
+		match int(res):
+			0:
+				return [[d, length, usec]]
+			1:
+				stats["nack_hits"] += 1
+				return [[d, length, usec]]
+			2:
+				return []
+			3:
+				_reorder_high = 0
+				return [[d, length, usec]]
+	var arr: Array = res as Array
+	_reorder_high = int(arr[3])
+	_reorder_since = int(arr[4])
+	var d_hits := int(arr[5])
+	if d_hits > 0:
+		stats["nack_hits"] += d_hits
+	var d_gaps := int(arr[6])
+	if d_gaps > 0:
+		stats["gaps"] += d_gaps
+	var d_reordered := int(arr[7])
+	if d_reordered > 0:
+		stats["reordered"] = int(stats.get("reordered", 0)) + d_reordered
+	var d_flushes := int(arr[8])
+	if d_flushes > 0:
+		stats["reorder_flushes"] = int(stats.get("reorder_flushes", 0)) + d_flushes
+	var missing: Array = arr[2]
+	if not missing.is_empty():
+		send({"t": "nack", "r": missing})
+		stats["nacks_sent"] += 1
+	var resync_mode := int(arr[9])
+	if resync_mode >= 0:
+		request_resync(resync_mode > 0)
+	return arr[1] as Array if int(arr[0]) == 0 else []
 
 
 ## Everything held, oldest first, each marked to pass the sequence check's gap quietly; and the
 ## NACKs still out for numbers below them expired (a late retransmit is dropped, not applied late).
 func _reorder_flush(now: int) -> Array:
-	var keys := _reorder.keys()
-	keys.sort()
-	var out: Array = []
-	var prev := _expected_r - 1
-	for k: int in keys:
-		if k > prev + 1:
-			_reorder_gap_ok[k] = true  # only where a gap is (a stale mark would hide a later one)
-		prev = k
-		out.append(_reorder[k])
-	if not keys.is_empty():
-		_expire_pending_below(int(keys[keys.size() - 1]), now)
-	_reorder.clear()
+	var out: Array = _hot_native().reorder_flush_step(
+		now, _expected_r, _reorder, _nack_pending, _nack_expired, _reorder_gap_ok)
 	_reorder_high = 0
 	stats["reorder_flushes"] = int(stats.get("reorder_flushes", 0)) + 1
 	return out
@@ -1672,7 +1779,7 @@ func _routed_out(msg: Dictionary) -> void:
 			_chunk_waiting.erase(cc)
 	if BELT_BARRIERS.has(t):
 		_belt_barriers = maxi(0, _belt_barriers - 1)
-	elif _belts_behind > 0 and BELT_MESSAGES.has(t) and not msg.has("r"):
+	elif _belts_behind > 0 and (BELT_MESSAGES.has(t) or (ef_belt_lane and t == "ef")) and not msg.has("r"):
 		_belts_behind -= 1
 
 
@@ -1686,96 +1793,16 @@ func _coalesce_skips(queue: Array, from_idx: int, stop_at_barrier: bool) -> Dict
 
 
 func _coalesce_skips_do(queue: Array, from_idx: int, stop_at_barrier: bool) -> Dictionary:
-	var skips := {}
 	if not coalesce_updates or not world_ready or queue.size() - from_idx <= 1:
-		return skips
+		return {}
 	# (--coalesce-scan=kinds) The bulk queue: nothing to coalesce while no snapshot waits; otherwise the
 	# bytes say which messages to read at all.
 	var by_kind := coalesce_scan_kinds and is_same(queue, _waiting) and _waiting_kind.size() == queue.size()
 	if by_kind and _waiting_snaps <= 0:
 		stats["coalesce_skipped"] = int(stats.get("coalesce_skipped", 0)) + 1
-		return skips
+		return {}
 	stats["coalesce_scans"] = int(stats.get("coalesce_scans", 0)) + 1
-	var single_last := {}  # String type -> int last index
-	var multi_ticks := {}  # String type -> Dictionary(int k -> {"parts": int, "seen": Dictionary})
-	for i in range(from_idx, queue.size()):
-		if by_kind:
-			var kd := _waiting_kind[i]
-			if kd == WK_PLAIN:
-				continue
-			if kd == WK_BARRIER:
-				if stop_at_barrier:
-					break
-				continue
-		var item: Variant = queue[i]
-		if not (item is Dictionary):
-			continue
-		var msg: Dictionary = item
-		var t := str(msg.get("t", ""))
-		if stop_at_barrier and PRIO_BARRIERS.has(t):
-			break
-		if msg.has("r"):
-			continue
-		if SINGLE_SNAPSHOT_MESSAGES.has(t):
-			single_last[t] = i
-		elif MULTI_SNAPSHOT_MESSAGES.has(t):
-			var k := _int_or(msg.get("k"), -1)
-			if k < 0:
-				continue
-			var part := _int_or(msg.get("part"), 1)
-			var parts := maxi(1, _int_or(msg.get("parts"), 1))
-			if not multi_ticks.has(t):
-				multi_ticks[t] = {}
-			var by_tick: Dictionary = multi_ticks[t]
-			if not by_tick.has(k):
-				by_tick[k] = {"parts": parts, "seen": {}}
-			var entry: Dictionary = by_tick[k]
-			entry["parts"] = maxi(int(entry["parts"]), parts)
-			var seen: Dictionary = entry["seen"]
-			seen[part] = true
-	var multi_best := {}  # String type -> int newest complete tick
-	for t_key in multi_ticks:
-		var t_str := str(t_key)
-		var by_tick: Dictionary = multi_ticks[t_str]
-		var best_k := -1
-		for k_val in by_tick:
-			var k_int := int(k_val)
-			var entry: Dictionary = by_tick[k_int]
-			var parts := int(entry["parts"])
-			var seen: Dictionary = entry["seen"]
-			if parts <= 1 or seen.size() >= parts:
-				if k_int > best_k:
-					best_k = k_int
-		if best_k >= 0:
-			multi_best[t_str] = best_k
-	if single_last.is_empty() and multi_best.is_empty():
-		return skips
-	for i in range(from_idx, queue.size()):
-		if by_kind:
-			var kd := _waiting_kind[i]
-			if kd == WK_PLAIN:
-				continue
-			if kd == WK_BARRIER:
-				if stop_at_barrier:
-					break
-				continue
-		var item: Variant = queue[i]
-		if not (item is Dictionary):
-			continue
-		var msg: Dictionary = item
-		var t := str(msg.get("t", ""))
-		if stop_at_barrier and PRIO_BARRIERS.has(t):
-			break
-		if msg.has("r"):
-			continue
-		if single_last.has(t):
-			if i < int(single_last[t]):
-				skips[i] = true
-		elif multi_best.has(t):
-			var k := _int_or(msg.get("k"), -1)
-			if k >= 0 and k < int(multi_best[t]):
-				skips[i] = true
-	return skips
+	return _queue_native().coalesce_skips(queue, from_idx, stop_at_barrier, _waiting_kind if by_kind else PackedByteArray())
 
 
 ## (--stutter-probe, Probing.on) Each fast lane's handled messages are timed one by one: the slowest of the frame is
@@ -1785,22 +1812,23 @@ func _drain_fast(queue: Array, stat_key: String, probe_key := "") -> Array:
 	if queue.is_empty():
 		return queue
 	var t0 := Time.get_ticks_usec()
-	var skips := _coalesce_skips(queue, 0, false)
-	var ran := 0
+	var t_co := Time.get_ticks_usec() if Probing.on else 0
+	var comp: Array = _hot_native().coalesce_compact_fast(queue, world_ready, coalesce_updates)
+	if Probing.on:
+		Probing.add("br_coalesce", t_co)
+	var kept: Array = comp[0]
+	var dropped := int(comp[1])
+	if dropped > 0:
+		stats["coalesced"] += dropped
 	var probe := Probing.on
-	for i in queue.size():
-		if skips.has(i):
-			stats["coalesced"] += 1
-			continue
-		var msg: Dictionary = queue[i]
+	for msg: Dictionary in kept:
 		var tm := Time.get_ticks_usec() if probe else 0
 		_handle(msg, true, false)
 		if probe:
 			Probing.note_message(str(msg.get("t", "")), Time.get_ticks_usec() - tm)
-		ran += 1
 	var spent := Time.get_ticks_usec() - t0
 	stats["handle_usec"] += spent
-	stats[stat_key] = int(stats.get(stat_key, 0)) + ran
+	stats[stat_key] = int(stats.get(stat_key, 0)) + kept.size()
 	if probe and probe_key != "":
 		Probing.add(probe_key, t0)
 	return []
@@ -1812,14 +1840,17 @@ func _drain_live() -> void:
 	var t0 := Time.get_ticks_usec()
 	var msgs := _live_waiting
 	_live_waiting = []
-	var skips := _coalesce_skips(msgs, 0, false)
+	var t_co := Time.get_ticks_usec() if Probing.on else 0
+	var comp: Array = _hot_native().coalesce_compact_fast(msgs, world_ready, coalesce_updates)
+	if Probing.on:
+		Probing.add("br_coalesce", t_co)
+	var kept: Array = comp[0]
+	var dropped := int(comp[1])
+	if dropped > 0:
+		stats["coalesced"] += dropped
 	var ran := 0
 	var probe := Probing.on
-	for i in msgs.size():
-		if skips.has(i):
-			stats["coalesced"] += 1
-			continue
-		var msg: Dictionary = msgs[i]
+	for msg: Dictionary in kept:
 		_last_packet_msec = Time.get_ticks_msec()
 		if not connected:
 			continue
@@ -1864,7 +1895,13 @@ func _drain_belts() -> void:
 
 
 func _drain() -> void:
-	var t_fast := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: br_fast, the unbudgeted drains)
+	var t_fast := Time.get_ticks_usec() if (Probing.on or budget_fast_drain) else 0  # (--stutter-probe: br_fast, --budget-fast-drain: accounted)
+	var pre_grant := 0
+	var pre_catch := false
+	if budget_fast_drain:
+		var pre_rem := (_replay_head.size() - _replay_at) + (_waiting.size() - _waiting_at) + (_lod_waiting.size() - _lod_at)
+		pre_catch = behind(t_fast) or (resync_guard and message_catchup and _seq_world_ready and not world_ready and pre_rem > 0)
+		pre_grant = FrameBudget.grant(&"messages", 2 if pre_rem > BACKLOG_MESSAGES else 1, pre_catch)
 	if not _me_waiting.is_empty():
 		_me_waiting = _drain_fast(_me_waiting, "me_first", "br_me")
 	if not _prio_waiting.is_empty():
@@ -1873,13 +1910,18 @@ func _drain() -> void:
 	_drain_belts()
 	if Probing.on:
 		Probing.add("br_fast", t_fast)
+	var fast_usec := (Time.get_ticks_usec() - t_fast) if budget_fast_drain else 0
 	if _stale_until > _waiting_at:
 		_drop_stale()
 	var start := Time.get_ticks_usec()
-	var remaining := (_replay_head.size() - _replay_at) + (_waiting.size() - _waiting_at)
+	var remaining := (_replay_head.size() - _replay_at) + (_waiting.size() - _waiting_at) + (_lod_waiting.size() - _lod_at)
 	# (resync_guard) `ready` read but not handled: the handshake waits on the drain, so it gets the catch-up slice.
 	var catch_up := behind(start) or (resync_guard and message_catchup and _seq_world_ready and not world_ready and remaining > 0)
-	var limit := FrameBudget.grant(&"messages", 2 if remaining > BACKLOG_MESSAGES else 1, catch_up)
+	var limit: int
+	if budget_fast_drain:
+		limit = pre_grant if ((catch_up or pre_catch) and not world_ready) else maxi(0, pre_grant - fast_usec)
+	else:
+		limit = FrameBudget.grant(&"messages", 2 if remaining > BACKLOG_MESSAGES else 1, catch_up)
 	_draining = true
 	# (FrameBudget.fits: the next message's typical cost by its type counted before it starts, --budget-predict.)
 	var handled := 0
@@ -1927,6 +1969,9 @@ func _drain() -> void:
 					stats["coalesced"] += 1
 					continue
 				var wt := str((msg as Dictionary).get("t", ""))
+				if lod_cap and world_ready and not replay_on and wt == "lod" and not (msg as Dictionary).has("r"):
+					_lod_waiting.append([msg, length, 1 if seq_checked else 0])
+					continue
 				_handle(msg, seq_checked, true)
 				if PRIO_BARRIERS.has(wt):
 					wait_skips = _coalesce_skips(_waiting, _waiting_at, true)
@@ -1949,12 +1994,42 @@ func _drain() -> void:
 				break
 		if not drain_head_again or limit <= 0 or _replay_at >= _replay_head.size() or Time.get_ticks_usec() - start > limit:
 			break
+	var lod_handled := 0
+	var lod_limit := LOD_CAP_PER_FRAME if (lod_cap and world_ready and not replay_on) else 1000000
+	while limit > 0 and _lod_at < _lod_waiting.size() and lod_handled < lod_limit:
+		if handled > 0 and Time.get_ticks_usec() - start > limit:
+			break
+		if handled > 0 and not FrameBudget.fits(start, limit, handled, FrameBudget.item_est(&"messages", "lod")):
+			break
+		var lentry: Array = _lod_waiting[_lod_at]
+		var lmsg: Dictionary = lentry[0]
+		var l_len := int(lentry[1])
+		var l_chk := int(lentry[2]) != 0
+		_lod_at += 1
+		var tl0 := Time.get_ticks_usec()
+		_handle(lmsg, l_chk, true)
+		var lspent := Time.get_ticks_usec() - tl0
+		Probing.note_message("lod", lspent)
+		FrameBudget.note_item(&"messages", lspent, "lod")
+		handled += 1
+		lod_handled += 1
+		if Probing.on and lspent > SLOW_MESSAGE_USEC:
+			slow_counts["lod"] = int(slow_counts.get("lod", 0)) + 1
+			if slow_messages.size() < 200:
+				slow_messages.append([lspent / 1000.0, "lod", l_len])
+	if _lod_at >= _lod_waiting.size():
+		_lod_waiting.clear()
+		_lod_at = 0
+	elif _lod_at > 512:
+		_lod_waiting = _lod_waiting.slice(_lod_at)
+		_lod_at = 0
 	_draining = false
-	frame_handle_usec = Time.get_ticks_usec() - start
+	var loop_usec := Time.get_ticks_usec() - start
+	frame_handle_usec = (fast_usec + loop_usec) if budget_fast_drain else loop_usec
 	if Probing.on:
 		Probing.add("br_drain", start)  # (--stutter-probe: the budgeted loop, handlers included)
-	stats["handle_usec"] += frame_handle_usec
-	FrameBudget.spent(&"messages", frame_handle_usec, (_replay_head.size() - _replay_at) + (_waiting.size() - _waiting_at))
+	stats["handle_usec"] += loop_usec
+	FrameBudget.spent(&"messages", frame_handle_usec, (_replay_head.size() - _replay_at) + (_waiting.size() - _waiting_at) + (_lod_waiting.size() - _lod_at))
 	if _waiting_at >= _waiting.size():
 		_waiting.clear()
 		_waiting_len.clear()
@@ -1980,13 +2055,16 @@ func _drain() -> void:
 func _drop_stale() -> void:
 	var until := mini(_stale_until, _waiting.size())
 	var books := _belt_barriers > 0 or _belts_behind > 0 or _prio_barriers > 0 or not _chunk_waiting.is_empty()
-	for idx in range(_waiting_at, until):
-		var msg: Variant = _waiting[idx]
-		if books and msg is Dictionary:
-			_routed_out(msg as Dictionary)
-		_waiting_kind_out(idx)
-		_waiting[idx] = null
-	stale_dropped += maxi(0, until - _waiting_at)
+	if books:
+		for idx in range(_waiting_at, until):
+			var msg: Variant = _waiting[idx]
+			if msg is Dictionary:
+				_routed_out(msg as Dictionary)
+			_waiting_kind_out(idx)
+	else:
+		for idx in range(_waiting_at, until):
+			_waiting_kind_out(idx)
+	stale_dropped += _hot_native().drop_stale_range(_waiting, _waiting_at, until)
 	_waiting_at = maxi(_waiting_at, until)
 	_stale_until = 0
 
@@ -2052,7 +2130,7 @@ func silent_msec() -> int:
 
 
 func waiting_count() -> int:
-	return (_replay_head.size() - _replay_at) + (_waiting.size() - _waiting_at)
+	return (_replay_head.size() - _replay_at) + (_waiting.size() - _waiting_at) + (_lod_waiting.size() - _lod_at)
 
 
 ## One datagram from the mod, handled at once: a message, or several joined by newlines (`b` in the hello: sending a
@@ -2061,10 +2139,14 @@ func waiting_count() -> int:
 func receive(packet: PackedByteArray) -> void:
 	stats["packets"] += 1
 	stats["bytes"] += packet.size()
-	var read := _read_datagram(_json, _not_finite, packet)
+	var read := _read_datagram(null, null, packet)
 	_count_bad(read)
 	for msg: Dictionary in read[0]:
-		for e: Array in _reorder_in(msg, str(msg.get("t", "")), 0, 0):
+		var mt := str(msg.get("t", ""))
+		if reorder_direct_on and _reorder_direct(msg, mt):
+			_handle(msg)
+			continue
+		for e: Array in _reorder_in(msg, mt, 0, 0):
 			_handle(e[0])
 
 
@@ -2138,15 +2220,99 @@ func _replay_load(path: String) -> void:
 		_replay_routes = PackedInt32Array()
 		return
 	_replay_line = first
+	_replay_first = first
 	# (Godot keeps its own --fixed-fps out of the script's arguments: the tool says it again)
 	for arg in Switches.args():
 		if arg.begins_with("--belt-replay-fps="):
 			_replay_fps = int(arg.get_slice("=", 1))
-	_replay_not_finite = RegEx.create_from_string(NOT_FINITE)
+		elif arg == "--belt-replay-pace=fast":
+			_replay_hold = false
 	route_budget_usec = 0  # (the recorded routing is handed over as it was: nothing deferred by this frame's time)
 	replay_on = true
 	print("[belt-replay] %d datagrams, %d frames from frame line %d, fixed fps %d%s" % [_replay_offs.size() / 2,
 		_replay_routes.size(), first, _replay_fps, "" if _replay_fps > 0 else " (none: deltas are this PC's, not the recording's)"])
+
+
+## The queues and the connection's state of a client that has not joined yet (what a restarted replay, a rejoin and a
+## disconnect share): nothing waiting, no welcome heard, the reliable numbering from 1.
+func _clear_session_state() -> void:
+	_waiting.clear()
+	_waiting_len.clear()
+	_waiting_usec.clear()
+	_waiting_checked.clear()
+	_waiting_kind.clear()
+	_waiting_snaps = 0
+	_waiting_at = 0
+	_route_pending.clear()
+	_belt_waiting.clear()
+	_belt_barriers = 0
+	_belts_behind = 0
+	_me_waiting.clear()
+	_prio_waiting.clear()
+	_live_waiting.clear()
+	_lod_waiting.clear()
+	_lod_at = 0
+	_replay_head.clear()
+	_replay_at = 0
+	_prio_barriers = 0
+	_chunk_waiting.clear()
+	_nack_pending.clear()
+	_nack_expired.clear()
+	_reorder_clear()
+	_clear_held()
+	connected = false
+	world_ready = false
+	_seq_connected = false
+	_seq_world_ready = false
+	_expected_r = 1
+	_pending_resync = 0
+	_full_streak = 0
+	_full_wait = false
+	_full_welcome_read = false
+	_welcome_read = false
+	_stale_until = 0
+	_dg_expected = -1
+	peer_hand_supported = true
+
+
+## (tools/belt_truth.py --session shared, the truth command `rejoin`) Leaves the server and joins it again in this same
+## process: `bye` (the bridge drops the client and parks its character for the same session id), the state of a client
+## that has not joined, and a hello at once; the bridge answers it with a welcome as it does a new client's, which resets
+## the world (the main scene's welcome) and belt_items.gd with it. Used where a switch changes the hello (the bridge arms
+## its per-client schedules from it), so the process, its shaders and its model loads are kept. Not in a replay.
+func rejoin() -> bool:
+	if replay_on or not _sock_bound() or not connected:
+		return false
+	send({"t": "bye"})
+	_clear_session_state()
+	_hello_msec = -100000
+	_hello_timer = HELLO_INTERVAL
+	return true
+
+
+## (--belt-replay, tools/belt_truth.py --fixture --session shared, the truth command `restart`) The recording again from its
+## first frame in this same client: the queues and the connection's state are a fresh client's, the replay's counters at the
+## start, the sends log (if `sends_path` isn't empty) a new file, and the next welcome resets the whole world as a first
+## one does (the main scene's `replay_fresh_welcome`; belt_items.gd's and the truth log's reset). Nothing runs on the I/O
+## threads in a replay (the recording is handed over on the main thread), so there is nothing to stop.
+func replay_restart(sends_path := "") -> bool:
+	if not replay_on or _replay_first < 0:
+		return false
+	_clear_session_state()
+	_replay_line = _replay_first
+	_replay_dg = 0
+	_replay_virtual_usec = 0.0
+	_replay_wall0 = 0
+	_replay_done = false
+	Engine.time_scale = 1.0
+	replay_fresh_welcome = true
+	replay_passes += 1
+	if sends_path != "":
+		if _sends_log != null:
+			_sends_log.flush()
+		_sends_log = FileAccess.open(sends_path, FileAccess.WRITE)
+	_send_hello()  # (a new client's first send; the pass's sends log keeps it whole, as the first pass's)
+	return true
 
 
 ## (--belt-replay) This frame's datagrams, as the recording routed them; the next frame's delta; the recorded pace.
@@ -2172,7 +2338,7 @@ func _replay_step() -> void:
 		var off := _replay_offs[_replay_dg * 2]
 		var packet := _replay_data.slice(off, off + _replay_offs[_replay_dg * 2 + 1])
 		_replay_dg += 1
-		parsed.append(_parse_entry(_replay_json, _replay_not_finite, packet, now))
+		parsed.append(_parse_entry(null, null, packet, now))
 	if not parsed.is_empty():
 		_last_read_msec = Time.get_ticks_msec()
 		_route_parsed(parsed)
@@ -2182,14 +2348,24 @@ func _replay_step() -> void:
 		Engine.time_scale = maxf(0.01, _replay_deltas[_replay_line] * float(_replay_fps))
 	# Held to the recorded pace: the jobs, budgets and timers that read the wall clock see it run as it did.
 	var ahead := _replay_virtual_usec - float(Time.get_ticks_usec() - _replay_wall0)
-	if ahead > 1000.0:
+	if _replay_hold and ahead > 1000.0:
 		OS.delay_usec(int(minf(ahead, 100000.0)))
 
 
 func _exit_tree() -> void:
 	QuitTrace.note_unrecorded()
 	_stop_io()
-	send({"t": "bye"})
+	if _sock_bound():
+		send({"t": "bye"})
+		_sock_close()
+	for f: Variant in [_record, _record_frames, _sends_log, _udp_trace]:
+		if f is FileAccess:
+			(f as FileAccess).flush()
+			(f as FileAccess).close()
+	_record = null
+	_record_frames = null
+	_sends_log = null
+	_udp_trace = null
 
 
 ## Sets the bridge's work budget per tick, in work units (it clamps it to 50-20000).
@@ -2198,16 +2374,47 @@ func set_work_budget(units: int) -> void:
 
 
 ## Alt-mode on or off, for the chests' contents (J6): a new turning on gets a new number.
-func set_alt_contents(on: bool) -> void:
-	if on and alt_contents == 0:
-		_alt_turns += 1
-		alt_contents = _alt_turns
-	elif not on:
+## When `debounce_off` is true, turning it off waits ALTC_OFF_DEBOUNCE_SEC before clearing
+## `alt_contents` so rapid Alt toggling does not force full bridge rescans.
+func set_alt_contents(on: bool, debounce_off := false) -> void:
+	if on:
+		_alt_off_remaining = -1.0
+		if alt_contents == 0:
+			_alt_turns += 1
+			alt_contents = _alt_turns
+	else:
+		if debounce_off and alt_contents > 0:
+			_alt_off_remaining = ALTC_OFF_DEBOUNCE_SEC
+		else:
+			_alt_off_remaining = -1.0
+			alt_contents = 0
+
+
+## Flushes any pending debounced altc off immediately.
+func flush_alt_contents() -> void:
+	if _alt_off_remaining >= 0.0:
+		_alt_off_remaining = -1.0
 		alt_contents = 0
 
 
 func send_priority(cmd: Dictionary) -> void:
 	send(cmd)
+
+
+## Sends batched `bre` (belt resend) requests (up to 512 keys per packet), attaching optional `lv` levels (1..5).
+func send_bre(keys: Variant, levels: Variant = null) -> void:
+	var key_arr: Array = Array(keys) if keys is PackedInt64Array else (keys as Array if keys is Array else [])
+	if key_arr.is_empty():
+		return
+	var lvl_arr: Array = Array(levels) if levels is PackedInt64Array else (levels as Array if levels is Array else [])
+	var has_lv := not lvl_arr.is_empty() and lvl_arr.size() == key_arr.size()
+	for i in range(0, key_arr.size(), 512):
+		var slice_l: Array = key_arr.slice(i, i + 512)
+		if has_lv:
+			var slice_lv: Array = lvl_arr.slice(i, i + 512)
+			send({"t": "bre", "l": slice_l, "lv": slice_lv})
+		else:
+			send({"t": "bre", "l": slice_l})
 
 
 func send(cmd: Dictionary) -> void:
@@ -2226,7 +2433,7 @@ func send(cmd: Dictionary) -> void:
 			_sends_whole.append(cmd.duplicate(true))
 		_sends_mutex.unlock()
 	var data := JSON.stringify(cmd).to_utf8_buffer()
-	var is_prio := priority_queue and PRIORITY_COMMANDS.has(str(cmd.get("t", "")))
+	var is_prio := priority_queue and bool(_queue_native().is_priority_command(str(cmd.get("t", ""))))
 	if _io_thread != null:
 		if is_prio and not via_relay and _nudp != null:
 			_send_mutex.lock()
@@ -2336,17 +2543,29 @@ func _send_hello() -> void:
 	if BeltGroupsSum.exact_on:
 		hello["lg"] = 1
 		hello["gr"] = 1
-	if belt_verify_cert:
-		hello["cr"] = 1
-		hello["lg"] = 1
-		hello["gs"] = 1
+	BeltV2.read_flags_once(Switches.args())
+	var v2 := BeltV2.v2_active_for(Switches.args())
+	if v2:
+		# V2 decodes Wire v10 gh, verifies HRUN O(#blocks), and requests lossless gr via gre on mismatch.
+		hello["gh"] = 1
 		hello["gr"] = 1
+	if belt_verify_cert or (v2 and not Switches.args().has("--belt-verify-cert=off")):
+		hello["cr"] = 1
+		if not v2:
+			hello["lg"] = 1
+			hello["gs"] = 1
+			hello["gr"] = 1
 	# vl: (belt-predict P7) this client verifies its grouped lanes' reads (--belt-verify-lane): the bridge may leave
 	# out the reads that makes pointless (`/f3d-bs grp_nopc`, `grp_norun`).
 	if BeltGroupsSum.lane_on:
 		hello["vl"] = 1
 	# sp: it predicts the drills' puts itself (--belt-verify-predict; the bridge's sched_noread leaves their reads out).
-	if belt_predict:
+	# (--belt-engine=v2: only `sp`, below, unless --belt-v2-drill-puts=reads: v2 predicts the drills, not the rest.)
+	if v2 and not Switches.args().has("--belt-v2-drill-puts=reads"):
+		# (belt v2 takes the drills' puts from the schedule itself: belt_v2_adapter.gd _sched; the machine chains and the
+		# loaders are not predicted, so spm / spl stay off and their lanes are read)
+		hello["sp"] = 1
+	if belt_predict and not v2:
 		hello["sp"] = 1
 		# spm: the machine chains too (--belt-verify-mach).
 		if belt_predict_mach:
@@ -2354,8 +2573,12 @@ func _send_hello() -> void:
 		# spl: the loaders too (--belt-verify-loader).
 		if belt_predict_loader:
 			hello["spl"] = 1
-	# hp: inserters by the hand (--belt-verify-hand, G4a).
-	if belt_verify_hand:
+	# ef: (--belt-v2-edge-flow, belt v2 only) the runs of the lanes leading out of the square (the bridge's
+	# `/f3d-bs edge_flow`, belt_sim_edge.lua; belt_v2_adapter.gd route_ef lets them go by them).
+	if v2 and not Switches.args().has("--belt-v2-edge-flow=off"):  # on by default (owner)
+		hello["ef"] = 1
+	# hp: inserters by the hand (--belt-verify-hand, G4a; on by default for V2 unless --belt-verify-hand=off).
+	if effective_verify_hand():
 		hello["hp"] = 1
 	# wlp: its square's new lanes loaded first while it walks (the bridge's `/f3d-bs walk_load_prio`).
 	if belt_walk_prio:
@@ -2403,6 +2626,7 @@ func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> voi
 				link_version = _int_or(msg.get("ext"), 0)
 				_set_cue(_int_or(msg.get("cue"), -1))
 				lod_supported = _int_or(msg.get("lod"), 0) == 1
+				peer_hand_supported = (not msg.has("hp")) or _int_or(msg.get("hp"), 1) != 0
 				if _int_or(msg.get("v"), 0) != PROTOCOL:
 					push_warning("Bridge mod %s speaks protocol %s, this client %d" % [mod_version, str(msg.get("v")), PROTOCOL])
 				_expected_r = r + 1
@@ -2416,6 +2640,8 @@ func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> voi
 				_nack_pending.clear()
 				_nack_expired.clear()
 				_live_waiting.clear()
+				_lod_waiting.clear()
+				_lod_at = 0
 				_clear_held()  # a new session: what waited was the old one's
 				# The game's mods and its graphics list (mod_graphics.gd), before anything is drawn.
 				ModGraphics.on_welcome(msg, send)
@@ -2471,6 +2697,7 @@ func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> voi
 			link_version = _int_or(msg.get("ext"), 0)
 			_set_cue(_int_or(msg.get("cue"), -1))
 			lod_supported = _int_or(msg.get("lod"), 0) == 1
+			peer_hand_supported = (not msg.has("hp")) or _int_or(msg.get("hp"), 1) != 0
 			if _int_or(msg.get("v"), 0) != PROTOCOL:
 				push_warning("Bridge mod %s speaks protocol %s, this client %d" % [mod_version, str(msg.get("v")), PROTOCOL])
 			connected = true
@@ -2482,6 +2709,8 @@ func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> voi
 			_nack_pending.clear()
 			_nack_expired.clear()
 			_live_waiting.clear()
+			_lod_waiting.clear()
+			_lod_at = 0
 			_clear_held()
 			ModGraphics.on_welcome(msg, send)
 			welcomed.emit(msg)

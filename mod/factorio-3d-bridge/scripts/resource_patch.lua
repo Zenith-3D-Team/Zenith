@@ -14,6 +14,7 @@
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
 local world = require("scripts.world")
+local map = require("scripts.map")
 
 local M = {}
 
@@ -56,7 +57,7 @@ function M.patch(surface, force, px, py)
   end
   local start = found[1]
   local function charted(cx, cy)
-    local ok, v = pcall(function() return force.is_chunk_charted(surface, { cx, cy }) end)
+    local ok, v = pcall(map.chunk_charted, surface, force, cx, cy)
     return ok and v
   end
   if not (start and start.valid and charted(math.floor(start.position.x / 32), math.floor(start.position.y / 32))) then

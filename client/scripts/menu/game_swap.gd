@@ -122,7 +122,14 @@ static func _after_focus(code: int, started: bool, game_port: int, remote_host :
 ## minimised after, unless the player turned that off (Settings → Other).
 static func show_client(minimize_game := true) -> void:
 	if DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED:
-		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+		var tree := Engine.get_main_loop() as SceneTree
+		var root: Window = tree.root if tree != null else null
+		if root != null:
+			var settings_script: GDScript = load("res://scripts/menu/settings.gd")
+			if settings_script != null:
+				settings_script.apply_window(root)
+		if DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED:
+			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 	DisplayServer.window_move_to_foreground()
 	if _focus_pid <= 0:
 		_focus(OS.get_process_id(), "", Callable())  # its answer isn't needed: poll() only tidies up

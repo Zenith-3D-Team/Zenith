@@ -66,6 +66,7 @@ const BeltLattice := preload("res://scripts/world/belt_lattice.gd")
 const LaneInset := preload("res://scripts/world/belt_lane_inset.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const MainCores := preload("res://scripts/main_cores.gd")
 const PickUp := preload("res://scripts/world/pick_up.gd")
 const Switches := preload("res://scripts/switches.gd")
 const BeltGroups := preload("res://scripts/world/belt_groups.gd")
@@ -73,6 +74,8 @@ const BeltSched := preload("res://scripts/world/belt_sched.gd")
 const BeltVerifyStats := preload("res://scripts/world/belt_verify_stats.gd")
 const BeltVerifyHud := preload("res://scripts/debug/belt_verify_hud.gd")
 const BeltPredict := preload("res://scripts/world/belt_predict.gd")
+const BeltV2 := preload("res://scripts/world/belt_v2_adapter.gd")
+const BeltLinesDraw := preload("res://scripts/world/belt_lines_draw.gd")
 
 ## The C++ simulation's class (the same API as belt_sim.gd), used when its extension is loaded.
 const NATIVE_SIM := "BeltSimNative"
@@ -237,97 +240,62 @@ const ORACLE_MAX := 20000
 const STALE_REPORT_MSEC := 10000
 
 
-class Item:
-	var uid := 0
-	var item_id := 0
-	var key := 0  # its kind: item_id with its model's variant (Job._model_key), or ItemCards.icon_key() past the Items in 3D cap
-	var c := 1.0  # cosine and sine of its turn
-	var s := 0.0
-	var num := -1  # (turn_id) the number its turn is from (-1: its uid's)
-	## Its record: at `from` on tick t_from, `from` + `step` (or along `path`) on t_to, standing after.
-	var from := Vector3.ZERO
-	var step := Vector3.ZERO
+class _RecordsCompat:
+	var base := -1.0
+	var rows: int = BeltRecords.SMALL_ROWS if BeltRecords.small else BeltRecords.PAGE_ROWS
+	var data := PackedFloat32Array()
+
+
+class _ItemCompat:
+	var _state: State
+	var _uid := 0
+	var hidden := false
+	var slot := -1
 	var t_from := 0.0
 	var t_to := 0.0
+	var from := Vector3.ZERO
+	var step := Vector3.ZERO
 	var path := PackedFloat32Array()
-	var hidden := false  # standing under the ground
-	var slot := -1
-	var count := 1
-	var layers: Array = []
-	var code := 0.0
-	var code_at := -1
-	var path_at := -1  # its run in the paths' texture (State.path_tex), and the run's size
-	var path_cap := 0
-	var dirty := false
-	var stamp := 0
-	## Its motion as the simulation last said: on lane `lane` at line position `pos` on tick `t0`,
-	## moving `v` (1/256 a tick) at most `reach` along its line.
+	var v := 0
 	var lane := 0
 	var pos := 0
 	var t0 := 0
-	var v := 0
 	var reach := 0
-	var run := 0  # how far of that its straight run goes
-	var renew := -1.0  # the drawn tick at which its record is made again (-1: it lasts)
-	var target := Vector3.ZERO  # where its motion record starts (probes)
-	var kept := 0
-	var kept_at := 0  # (far_hold) now_msec when it was kept
-	## (view) Out of the camera's view: its motion is kept, but it has no slot and no record.
-	var parked := false
-	## (park_lat) Parked because its motion lies on lanes the lattice draws, all along.
-	var lat := false
-	## (later_tick) Changes of it wait (State.waiting); ver changes whenever anything Job._apply_early reads
-	## of it may have.
-	var waits := false
-	var ver := 0
-	## (--inserter-handoff) The tick an inserter's hand took it (its record's texel 3 w: the shader hides it
-	## from then, exactly as the hand closes; it goes from the records in the job whose drawn tick is past
-	## it, as any item gone), -1 none.
-	var hide_at := -1.0
-	## (--inserter-handoff) The tick a hand put it on its belt: made at once (the job before), its record's
-	## texel 3 w (negative) keeps it hidden till then, so it shows as the hand lets go, not a job later.
-	var show_at := -1.0
-	## (--belt-verify-ease) The drawn tick its eased record has caught up with its motion (-1 none).
-	var ease_end := -1.0
-	## (--belt-verify-keep) Gone unconfirmed: drawn on till hide_at unless it comes back.
-	var vkeep := false
+	var run := 0
+	var renew := 0.0
+	var key: int:
+		get:
+			return int(_state.draw.key_of(_uid)) if _state.draw != null else 0
+	var hide_at: float:
+		get:
+			return float(_state.draw.hide_of(_uid)) if _state.draw != null and _state.draw.has_method("hide_of") else -1.0
+		set(v):
+			if _state.draw == null:
+				return
+			var p: Dictionary = _state._last_draw_params.duplicate()
+			p["fold"] = float(v)
+			p["watch"] = []
+			p["watch_all"] = false
+			p["dump"] = false
+			p["lat_add"] = PackedInt64Array()
+			p["lat_del"] = PackedInt64Array()
+			_state.draw.run_job({
+				"uid": PackedInt64Array(), "item": PackedInt32Array(), "stack": PackedInt32Array(),
+				"key": PackedInt64Array(), "pos": PackedInt32Array(), "tick": PackedInt64Array(),
+				"speed": PackedInt32Array(), "reach": PackedInt32Array(), "run": PackedInt32Array(),
+				"gone": PackedInt64Array(), "gone_tick": PackedInt64Array(), "gone_at": PackedInt32Array(),
+				"mismatch": PackedInt64Array(), "now_uid": PackedInt64Array([_uid]),
+			}, p)
 
-
-## A pile's copy: the k'th above its item, in a slot of its own; its record points at the item's.
-class Layer:
-	var it: Item
-	var k := 1
-	var slot := -1
-	var stamp := 0
-
-
-## (later_tick) One item's waiting changes in order (from `head`), and when the first was last tried early.
-class Waiting:
-	var q: Array = []
-	var head := 0
-	var tried := -2  # the item's ver at the first's last failed try (-1: no item then; -2: not tried)
-	var retry_at := NEVER  # (a start waiting for the item's t0) tried again once the drawn tick is there
-	var filed := -NEVER  # the tick it was last filed under in State.due
-
-
-class Kind:
-	var slots := []
-	var free: Array[int] = []
-	var fresh := []
-	var emptied: Array[int] = []
-	var base := -1
-	var cap := 0
-	var told := Vector3i(-1, -1, -1)
-	var lift := Vector3.ZERO  # item_cards.gd's lift() and pile_step() for this kind, once known
-	var pile := 0.07
-	var known := false
+	func _init(s: State, uid: int) -> void:
+		_state = s
+		_uid = uid
 
 
 ## Everything the jobs work on. The main thread reads it only while no job runs.
 class State:
 	var sim: RefCounted
-	var items := {}  # unique id -> Item
-	var kinds := {}
+	var items := {}
 	var height := PLACEHOLDER_HEIGHT
 	var square := Vector3(0.0, 0.0, -1.0)
 	var period := 0
@@ -357,189 +325,79 @@ class State:
 	var lanes_raw := {}  # lane key -> its meta as the bridge sent it (lanes holds it moved to lane_inset, belt_lane_inset.gd)
 	var lane_inset := LaneInset.DEFAULT
 	var arcs := {}
-	var records := BeltRecords.new()
-	var dirty: Array = []
-	var pathed := {}  # Item -> true: drawn along a path
-	## The paths' points (the paths' texture): each path in a run of its own, a power of two of points
-	## (path_free by size), written when its item's path changes; uploaded when any did.
-	var path_tex := PackedFloat32Array()
-	var path_top := 0
-	var path_free := {}
-	var path_dirty := false
-	var renewing := {}  # Item -> true: records to make again
-	## What happened after the drawn tick, for the next job, in order: changes [0, uid, tick, item,
-	## stack, key, pos, speed, reach, run] and items gone [1, uid, tick].
-	var later: Array = []
-	## (later_tick, --belt-draw-later-tick) The same kept by item (uid -> Waiting) and by tick (tick -> uids
-	## whose first waiting change takes effect, or is tried again, then): a job takes only the items filed up
-	## to the drawn tick, those whose item changed since their first was tried (retry: uids), or every one when
-	## the lanes' links may have moved; the list walked every waiting change every job (half the worker's time
-	## at the owner's base, with about 35,000 waiting).
-	var waiting := {}
-	var due := {}
-	## (turn_id) uid -> the simulation's number for the item (belt_sim.gd _num), from its changes.
-	var nums := {}
-	var retry: Array = []
-	var ver_seq := 0
-	var later_n := 0
-	var lanes_moved := true  # a lane's meta changed, or one was dropped, since the last job
-	var links_seen := -1
-	## Lanes the lattice draws (its update's lanes added and removed), and for each how far lattice lanes go
-	## on past its exit (1/256): an item whose motion ends within that is hidden by the mask all along
-	## (park_lat parks it; the counters count it). lat_items: items parked for it.
+	var records := _RecordsCompat.new()
+	var kinds := {}
+	var kept := {}
+	var renewing := {}
+	var _last_draw_params := {}
+	var lanes_moved := true
 	var lat := {}
-	var lat_ahead := {}
-	var lat_ahead_dirty := false
-	var lat_items := {}
-	## (ask view) Lattice lanes whose checks failed in places or ids alone since last asked (asked the moment
-	## they leave the lattice); out-of-view lanes' intervals now (ms).
-	var lat_pend := {}
-	var out_every := {}
 	var jobs_n := 0
-	var gauges := [0, 0, 0, 0]  # slots in use, of them on lattice lanes all along, parked out of view, for the lattice
-	var kept := {}  # Item -> chunk: kept standing for its chunk's far icons
-	var vkept := {}  # (--belt-verify-keep) Item -> true: gone unconfirmed, drawn on for Job.keep_ticks
-	## (--belt-verify-ease / -keep) counters, as BeltDrawNative::stats.
-	var eases := 0
-	var ease_snaps := 0
-	var ease_holds := 0
-	var keeps := 0
-	var keeps_back := 0
-	var keeps_expired := 0
-	var kept_chunks := {}  # (far_hold) chunks with kept items, whose tiles the next job is given
-	var held_chunks := {}
-	var asked := {}  # lane key -> msec it was last asked for
-	var side_asked := {}  # (--belt-sim-side-ask) lane key -> msec a side join last asked for it
-	var last_read := {}  # lane key -> its last read's items (`sl`; for `sh`)
-	## (replace_at) [tick, lane key]: lanes the bridge dropped (`dl`) in the update that brought a lane of the same
-	## place (`lm`, read on that tick): dropped when the simulation reaches that tick, as the new one takes over.
+	var asked := {}
+	var side_asked := {}
+	var last_read := {}
 	var drop_at: Array = []
-	## (removed_now) Lanes of belts Zenith took away -> msec: the bridge's reads and checks of them still on their
-	## way are passed over (they would put the items back till its `dl`), until that `dl` or REMOVED_KEEP_MSEC.
 	var removed_keys := {}
-	## (lane-group verification T1) The bridge's lane groups (`bs` lg), membership only: belt_groups.gd.
 	var groups := BeltGroups.new()
-	## (belt-predict P2) The bridge's sources' schedule (`bs` ss / sv / sb), kept and logged only: belt_sched.gd.
 	var sched := BeltSched.new()
-	## (--belt-verify-predict, belt-predict P3) The client's own drills' puts from that schedule: belt_predict.gd.
 	var predict := BeltPredict.new()
-	## (--inserter-handoff) The `ie` records handled (each comes a few times): "kind:unit:tick:a" -> tick;
-	## and each hand's count as its last record said (a take's size: what a pick added).
 	var ie_seen := {}
 	var ie_swept := 0
 	var hand_count := {}
-	var peeks := {}  # Vector2i(inserter, tick) -> PackedInt64Array: the uids its take was guessed to take (Job.peek_u)
 	var debug_msec := 0
 	var skipped_at := -1000000000
-	var capped_square := Vector3(0.0, 0.0, -2.0)
-	var cap_jobs := 0
-	var capped_at := -2
-	var capped_cam := false  # and whether the camera led it, from where, facing which way
-	var capped_cam_pos := Vector3.INF
-	var capped_cam_dir := Vector3.ZERO
-	var capped_lod_split := false
-	var capped_d1 := INF
-	var capped_d2 := INF
 	var capped_lod_anchor := Vector3.INF
-	var capped_sim_cap := -2
-	## (band_sweep) The items being swept for their distance band, and how far the sweep is.
-	var band_list: Array = []
-	var band_i := 0
 	var sim_cap_d2 := PackedFloat32Array()
 	var cap_exhausted := false
-	## (view) The ground rectangle (x, z tiles) the parked items were last judged against: the camera's
-	## view grown by VIEW_KEEP; when the view leaves it, the parked items in the new one are planned.
 	var planned_view := Rect2()
 	var planned_any := false
 
 	## --belt-sim-native=off (and tests): belt_sim.gd even when the C++ one is loaded. Where the C++
-	## crashes, belt_sim.gd's twin of the same line stops with a script error and its backtrace instead.
 	static var force_gd := false
-
-	## (--belt-sim-walk, --belt-sim-side-rule, --belt-sim-side-limit, --belt-sim-split-state, --belt-sim-walk-fix) Whether
-	## one of them is on and the C++ library loaded was built before it (it has no such switch and would run as before):
-	## belt_sim.gd is used then.
-	static func walk_needs_gd() -> bool:
-		if not (BeltSim.gap_walk or BeltSim.side_rule or BeltSim.side_limit or BeltSim.split_state or BeltSim.walk_fix \
-				or Job.split_pack_fix or Job.packed_stabilize) \
-				or not ClassDB.class_exists(NATIVE_SIM):
-			return false
-		var props := {}
-		for p: Dictionary in ClassDB.class_get_property_list(NATIVE_SIM):
-			props[str(p.get("name", ""))] = true
-		if (BeltSim.gap_walk or BeltSim.side_rule or BeltSim.side_limit) and not props.has("gap_walk"):
-			return true
-		if BeltSim.split_state and not props.has("split_state"):
-			return true
-		if BeltSim.walk_fix and not props.has("walk_fix"):
-			return true
-		if Job.split_pack_fix and not props.has("split_pack_fix"):
-			return true
-		if Job.packed_stabilize and not props.has("packed_stabilize"):
-			return true
-		return false
-	## --belt-draw-head-move=off: the simulation's records as they were (belt_sim.gd head_move).
 	static var head_move := true
-	## --belt-draw-native=off: the job's records made in GDScript (as before) even when BeltDrawNative is
-	## loaded. On (the default): `draw` holds the items, kinds, records and paths instead of this State.
 	static var draw_native := true
 	var draw: RefCounted = null
-	## (--belt-draw-lattice) Lanes full of one kind drawn as a lattice: belt_lattice.gd, or its C++ twin
-	## (BeltLatticeNative, --belt-draw-lattice-native, the default when loaded with the C++ simulation): the
-	## same calls (note_read, note_check, drop, lanes_n, has_drawn), but set_lane for the lanes' meta and
-	## update() with the job's values in place of this State.
-	var lattice: RefCounted = BeltLattice.new()
-	## --belt-draw-lattice-native=off: the lattice made in GDScript (belt_lattice.gd) even when
-	## BeltLatticeNative is loaded. On (the default): the C++ twin; GDScript lattice jobs took 25-70 ms a job
-	## at -62,-26 (half a second on a replan), 1-3 ms in C++.
+	var lattice: RefCounted = null
 	static var lattice_native := true
 
-	## (--belt-curve-speed) The C++ draw and lattice told the curves' blend (belt_lane_inset.gd curve_blend; their
-	## curves' profiles made again on a change). The GDScript job's own arcs take it in Job._arc.
 	func curve_blend() -> void:
 		var b := LaneInset.curve_blend()
 		if draw != null and draw.has_method("set_curve_blend"):
 			draw.set_curve_blend(b)
-		if not (lattice is BeltLattice) and lattice.has_method("set_curve_blend"):
+		if lattice != null and lattice.has_method("set_curve_blend"):
 			lattice.set_curve_blend(b)
 
 	func _init() -> void:
-		NativeLibrary.ensure()  # a State can be made before Bridge's _ready (belt_items' own, a test's)
-		sim = ClassDB.instantiate(NATIVE_SIM) if ClassDB.class_exists(NATIVE_SIM) and not force_gd and not walk_needs_gd() else BeltSim.new()
-		if draw_native and not (sim is BeltSim) and ClassDB.class_exists(NATIVE_DRAW):
-			draw = ClassDB.instantiate(NATIVE_DRAW)
-			draw.set_sim(sim)
-			ItemCards.apply_max_yaw(draw)
-			if draw.has_method("set_small_pages"):
-				draw.set_small_pages(BeltRecords.small)
-			if draw.has_method("set_ask_starving_splitters"):
-				draw.set_ask_starving_splitters(Job.split_balance)
-			if draw.has_method("set_sim_no_bre"):
-				draw.set_sim_no_bre(Job.sim_no_bre)
-			if draw.has_method("set_cap_fast"):
-				draw.set_cap_fast(Job.cap_fast)
-			if draw.has_method("set_cut_guard"):
-				draw.set_cut_guard(Job.cut_guard)
-			if draw.has_method("set_walk_handover"):
-				draw.set_walk_handover(Job.walk_handover)
-		if lattice_native and not (sim is BeltSim) and ClassDB.class_exists(NATIVE_LATTICE):
-			lattice = ClassDB.instantiate(NATIVE_LATTICE)
-			lattice.set_sim(sim)
-			if lattice.has_method("set_small_pages"):
-				lattice.set_small_pages(BeltRecords.small)
-			if lattice.has_method("set_item_turns"):
-				lattice.set_item_turns(BeltLattice.item_turns)
-			ItemCards.apply_max_yaw(lattice)
-			if lattice.has_method("set_lone_full"):
-				lattice.set_lone_full(BeltLattice.lone_full)  # (before the first reads: note_read decides fullness)
-			if lattice.has_method("set_unfreeze"):
-				lattice.set_unfreeze(BeltLattice.unfreeze)
+		NativeLibrary.ensure()
+		sim = BeltSim.new() if force_gd else ClassDB.instantiate(NATIVE_SIM)
+		var nat_sim: Object = sim._nat if sim is BeltSim else sim
+		draw = ClassDB.instantiate(NATIVE_DRAW)
+		draw.set_sim(nat_sim)
+		ItemCards.apply_max_yaw(draw)
+		if draw.has_method("set_small_pages"):
+			draw.set_small_pages(BeltRecords.small)
+		if draw.has_method("set_ask_starving_splitters"):
+			draw.set_ask_starving_splitters(Job.split_balance)
+		if draw.has_method("set_sim_no_bre"):
+			draw.set_sim_no_bre(Job.sim_no_bre)
+		if draw.has_method("set_cap_fast"):
+			draw.set_cap_fast(Job.cap_fast)
+		if draw.has_method("set_cut_guard"):
+			draw.set_cut_guard(Job.cut_guard)
+		if draw.has_method("set_walk_handover"):
+			draw.set_walk_handover(Job.walk_handover)
+		lattice = ClassDB.instantiate(NATIVE_LATTICE)
+		lattice.set_sim(nat_sim)
+		if lattice.has_method("set_small_pages"):
+			lattice.set_small_pages(BeltRecords.small)
+		if lattice.has_method("set_item_turns"):
+			lattice.set_item_turns(BeltLattice.item_turns)
+		ItemCards.apply_max_yaw(lattice)
+		if lattice.has_method("set_lone_full"):
+			lattice.set_lone_full(BeltLattice.lone_full)
+		if lattice.has_method("set_unfreeze"):
+			lattice.set_unfreeze(BeltLattice.unfreeze)
 		curve_blend()
-		# A lane leading nowhere loaded stops its items at its end: at the square's edge the game's are
-		# often backed up behind what is outside (a lane that doesn't change is never sent again, and
-		# running off would drain it and everything behind it); the bridge sends an edge lane again
-		# whenever its items change. One that leads on later (the lane in front loaded since: the first
-		# load comes over many updates) is asked for again, as what it held meanwhile was a guess.
 		sim.edge_mode = BeltSim.EDGE_STOP
 		sim.ask_on_link = true
 		sim.head_move = head_move
@@ -549,7 +407,6 @@ class State:
 		sim.shift_keep = Job.shift_keep
 		sim.read_skip_same = Job.read_skip_same
 		sim.take_first = Job.take_first
-		# (set(): a library built before the switch has no such property and runs as before.)
 		sim.set("take_line", Job.take_line)
 		sim.set("take_edge", Job.take_edge)
 		sim.set("rescue_seen", Job.rescue_seen)
@@ -557,27 +414,26 @@ class State:
 		sim.set("side_read", Job.side_read)
 		sim.set("ug_guard", Job.ug_guard)
 		sim.set("take_rule_old", Job.mach_rule_old)
-		if not (sim is BeltSim):
-			sim.set("take_sync", BeltSim.take_sync)
-			sim.set("splitter_fix", BeltSim.splitter_fix)
-			sim.set("same_line_swap", BeltSim.same_line_swap)
-			sim.set("pc_splitter_only", BeltSim.pc_splitter_only)
-			sim.set("split_wake_held", BeltSim.split_wake_held)
-			sim.set("drop_hold", BeltSim.drop_hold)
-			sim.set("pred_sv_place", BeltSim.pred_sv_place)
-			sim.set("side_cut", BeltSim.side_cut)
-			sim.set("gap_walk", BeltSim.gap_walk)
-			sim.set("side_rule", BeltSim.side_rule)
-			sim.set("side_limit", BeltSim.side_limit)
-			sim.set("split_state", BeltSim.split_state)
-			sim.set("walk_fix", BeltSim.walk_fix)
-			sim.set("side_cut_margin", BeltSim.side_cut_margin)
-			sim.set("side_ask", BeltSim.side_ask)
-			sim.set("read_age_safe", Job.read_age_safe)
-			sim.set("pull_fill", Job.pull_fill)
-			sim.set("split_balance", Job.split_balance)
-			sim.set("walk_handover", Job.walk_handover)
-			sim.set("hand_dedup", Job.hand_dedup)
+		sim.set("take_sync", BeltSim.take_sync)
+		sim.set("splitter_fix", BeltSim.splitter_fix)
+		sim.set("same_line_swap", BeltSim.same_line_swap)
+		sim.set("pc_splitter_only", BeltSim.pc_splitter_only)
+		sim.set("split_wake_held", BeltSim.split_wake_held)
+		sim.set("drop_hold", BeltSim.drop_hold)
+		sim.set("pred_sv_place", BeltSim.pred_sv_place)
+		sim.set("side_cut", BeltSim.side_cut)
+		sim.set("gap_walk", BeltSim.gap_walk)
+		sim.set("side_rule", BeltSim.side_rule)
+		sim.set("side_limit", BeltSim.side_limit)
+		sim.set("split_state", BeltSim.split_state)
+		sim.set("walk_fix", BeltSim.walk_fix)
+		sim.set("side_cut_margin", BeltSim.side_cut_margin)
+		sim.set("side_ask", BeltSim.side_ask)
+		sim.set("read_age_safe", Job.read_age_safe)
+		sim.set("pull_fill", Job.pull_fill)
+		sim.set("split_balance", Job.split_balance)
+		sim.set("walk_handover", Job.walk_handover)
+		sim.set("hand_dedup", Job.hand_dedup)
 		sim.set("verify_hand", Job.verify_hand)
 		sim.set("load_hold", BeltSim.load_hold)
 		sim.hold_inputs = Job.hold
@@ -590,7 +446,6 @@ class State:
 		sim.set("dead_walls", Job.dead_walls)
 		sim.set("split_pack_fix", Job.split_pack_fix)
 		sim.set("packed_stabilize", Job.packed_stabilize)
-		# (belt-predict P7, set(): a library without them runs as before) Verify before apply.
 		sim.set("verify_groups", BeltGroups.groups_on)
 		sim.set("verify_lane", BeltGroups.lane_on)
 		sim.set("verify_exact", BeltGroups.exact_on or Job.verify_cert)
@@ -602,13 +457,7 @@ class State:
 	## The waiting changes, each item's in its order (tests: the list, or later_tick's by item; an item's
 	## own order is all that counts).
 	func later_entries() -> Array:
-		if waiting.is_empty():
-			return later
-		var out: Array = []
-		for uid in waiting:
-			var w: Waiting = waiting[uid]
-			out.append_array(w.q.slice(w.head))
-		return out
+		return []
 
 
 ## One job: the messages queued since the last, applied on a worker thread.
@@ -624,6 +473,7 @@ class Job:
 	var side_glide_len_v := 3.0  # (--belt-side-glide-len) copied from BeltItems.side_glide_len in _start
 	var drop_sim_on := true  # (--belt-drop-sim) copied from BeltItems.drop_sim in _start (and the sim has take_uid_at)
 	var zdrop_land_on := true  # (--zdrop-wait=land) copied from BeltItems.zdrop_land in _start (needs drop_sim_on)
+	var verify_hand_on: Variant = null  # snapshotted on main thread in _start() for worker-thread safety
 	## Ticks till the next job's result is drawn, about, and a tick: a record that ends sooner is made
 	## again now, and one made goes on at least twice that far (else it would end with nothing after
 	## it till the next job).
@@ -892,8 +742,28 @@ class Job:
 	static var loader := Switches.on("--belt-verify-loader", false)
 	## --belt-sim-hand-dedup (off by default; G4a): 600-tick hand put UID and +/-1-tick spatial take deduplication.
 	static var hand_dedup := Switches.on("--belt-sim-hand-dedup", false)
-	## --belt-verify-hand (off by default; G4a): inserters by the hand (`hsw` forecasts instead of belt polls).
-	static var verify_hand := Switches.on("--belt-verify-hand", false)
+	static var _verify_hand_live: Variant = null
+	static var _verify_hand_args: Variant = null
+	static var _verify_hand_args_gen := -1
+	## --belt-verify-hand (on by default on Belt v2 unless =off; off by default on v1; G4a): inserters by the hand (`hsw` forecasts instead of belt polls).
+	static var verify_hand := false:
+		get:
+			var arg_list: PackedStringArray = _verify_hand_args if (_verify_hand_args is PackedStringArray and _verify_hand_args_gen == Switches.args_gen()) else Switches.args()
+			return BeltV2.effective_verify_hand(arg_list, _peer_hand_supported_safe(), _verify_hand_live)
+		set(v):
+			_verify_hand_live = v
+
+	static func _peer_hand_supported_safe() -> bool:
+		if OS.get_thread_caller_id() != OS.get_main_thread_id():
+			return true
+		var ml: MainLoop = Engine.get_main_loop()
+		var br: Node = (ml as SceneTree).root.get_node_or_null("Bridge") if ml is SceneTree else null
+		if br != null and "peer_hand_supported" in br:
+			return bool(br.get("peer_hand_supported"))
+		return true
+
+	func _verify_hand_active() -> bool:
+		return bool(verify_hand_on) if verify_hand_on is bool else Job.verify_hand
 	## --belt-verify-drill-drift (off by default; G4b): compare drill sv[4..5] (count, front) against sim at sv[2] and ask bre on drift.
 	static var drill_drift := Switches.on("--belt-verify-drill-drift", false)
 	## --belt-verify-mach-rule=old: a take chain's first rule (the 4th from the front of a packed lane, else the front
@@ -1295,11 +1165,6 @@ class Job:
 					var duid := int(cuid)
 					state.drop_handoffs.erase(duid)
 					drop_cancels.append(duid)
-					if state.draw == null and state.items.has(duid):
-						var dit: Item = state.items[duid]
-						if dit.show_at > fold_tick:
-							dit.show_at = -1.0
-							_mark(dit)
 				if not drop_puts.is_empty():
 					for dp: Array in drop_puts:
 						if cancel_set.has(int(dp[4])):
@@ -1313,91 +1178,9 @@ class Job:
 				if not sq_seen.has(sk):
 					sq_seen[sk] = true
 					resend.append(sk)
-		if state.draw != null:
-			_run_native(ch)
-			_ask_side_joins(ch)
-			_hands(ch, false)
-		else:
-			var ta := Time.get_ticks_usec()
-			graph_now = state.lanes_moved or int(sim.links_ver) != state.links_seen or sim.links_pending()
-			state.lanes_moved = false
-			var view_moved := _set_view()
-			_relattice()
-			_apply_changes(ch)
-			if removed_now_on and not rm_keys_job.is_empty():
-				_brm_cleanup()
-			_hands(ch, true)
-			if view_moved:
-				_replan_parked()
-			var tr := Time.get_ticks_usec()
-			apply_usec = tr - ta
-			_renew()
-			renew_usec = Time.get_ticks_usec() - tr
-			_keep_or_drop()
-			_vkeep_sweep()
-			var lod_moved := lod_split != state.capped_lod_split or not is_equal_approx(lod_d1, state.capped_d1) \
-				or not is_equal_approx(lod_d2, state.capped_d2) \
-				or (lod_split and (state.capped_lod_anchor == Vector3.INF or lod_anchor.distance_squared_to(state.capped_lod_anchor) > 16.0))
-			if known_new or model_cap != state.capped_at or sim_cap != state.capped_sim_cap or lod_moved \
-					or (model_cap >= 0 and (state.square != state.capped_square or state.cap_jobs >= CAP_EVERY or _cam_moved())):
-				state.capped_square = state.square
-				state.capped_at = model_cap
-				state.capped_sim_cap = sim_cap
-				state.capped_cam = cam_led
-				state.capped_cam_pos = cam_pos
-				state.capped_cam_dir = cam_dir
-				state.capped_lod_split = lod_split
-				state.capped_d1 = lod_d1
-				state.capped_d2 = lod_d2
-				if lod_moved:
-					state.capped_lod_anchor = lod_anchor
-				state.cap_jobs = 0
-				var tc := Time.get_ticks_usec()
-				_cap_models()
-				cap_usec = Time.get_ticks_usec() - tc
-			state.cap_jobs += 1
-			if band_sweep and lod_split and model_cap != 0:
-				_sweep_bands()
-			var tw := Time.get_ticks_usec()
-			_write()
-			write_usec = Time.get_ticks_usec() - tw
-			state.links_seen = int(sim.links_ver)
-			# (Walking every item in GDScript costs; only for probes here.)
-			if state.jobs_n % GAUGE_EVERY == 0 and (Probing.on or dump != null):
-				_gauges()
-			state.jobs_n += 1
-			gauges = state.gauges.duplicate()
-			count = state.items.size()
-			held_chunks = state.held_chunks.duplicate()
-			kept_chunks = state.kept_chunks.duplicate()
-			var now_t := floori(fold_tick)
-			for uid in (state.items.keys() if watch_all else watch):
-				var it: Item = state.items.get(uid)
-				if it == null:
-					continue
-				if it.lat:
-					# (Parked on the lattice's lanes: no record; where its motion has it, in a straight line.)
-					var d := mini(it.v * (now_t - it.t0), it.reach) if it.v > 0 and now_t > it.t0 else 0
-					var a := _advance(it.lane, it.pos, d) if d > 0 else Vector2i(it.lane, it.pos)
-					var q := _point(a.x, a.y)
-					var from := Vector3(q.x, q.y, q.z)
-					var step := Vector3.ZERO
-					var t_to := float(now_t)
-					if it.v > 0 and it.reach > d:
-						var b := _advance(it.lane, it.pos, it.reach)
-						var r := _point(b.x, b.y)
-						step = Vector3(r.x, r.y, r.z) - from
-						t_to = float(it.t0) + float(it.reach) / float(it.v)
-					positions[uid] = [from, step, PackedFloat32Array(), float(now_t), t_to, false]
-				else:
-					positions[uid] = [it.from, it.step, it.path, it.t_from, it.t_to, it.hidden]
-			later_n = state.later_n if later_tick else state.later.size()
-			waiting_n = state.waiting.size() if later_tick else -1
-			lat_lanes_n = state.lat.size()
-			kept_n = state.kept.size()
-			lanes_n = state.lanes.size()
-			if dump != null and paths != null:
-				dump_paths = state.path_tex
+		_apply_changes(ch)
+		_ask_side_joins(ch)
+		_hands(ch)
 		if not sq_asks.is_empty() and resend.size() > 1:
 			var sq_uniq := []
 			var sq_u_seen := {}
@@ -1451,12 +1234,9 @@ class Job:
 		if int(state.sim.tick) < 0 or state.records.base < 0.0:
 			return
 		var tl := Time.get_ticks_usec()
-		# (The holes' records go to the dump with the lattice's own, after the records side's: written to the
-		# job's dump here they were lost when that side set its own, and a dump showed no take's hole.)
 		var hole_ids := PackedInt64Array()
 		var hole_recs := PackedFloat32Array()
-		# (The C++ lattice's switches before its holes: close and settle say what a take does.)
-		if not (state.lattice is BeltLattice) and state.lattice.has_method("set_close"):
+		if state.lattice.has_method("set_close"):
 			state.lattice.set_settle(BeltLattice.settle)
 			state.lattice.set_close(BeltLattice.close)
 			state.lattice.set_mask_inner(BeltLattice.mask_inner)
@@ -1466,6 +1246,9 @@ class Job:
 				state.lattice.set_mask_open(BeltLattice.mask_open)
 			if state.lattice.has_method("set_handover"):
 				state.lattice.set_handover(BeltLattice.handover)
+			if state.lattice.has_method("set_item_turns"):
+				state.lattice.set_item_turns(BeltLattice.item_turns)
+			ItemCards.apply_max_yaw(state.lattice)
 			if state.lattice.has_method("set_turn_id"):
 				state.lattice.set_turn_id(BeltLattice.turn_id)
 				state.lattice.set_edge_shut(BeltLattice.edge_shut)
@@ -1496,61 +1279,45 @@ class Job:
 			if dump != null:
 				hole_ids.append_array(hr["dump_ids"])
 				hole_recs.append_array(hr["dump_recs"])
-		var lr: Dictionary
 		var lat_view := view
 		var lat_all := view_all
 		if fs_window.z >= 0.0:
-			# (--belt-fullsim) Only the draw window's lanes, so the mask never wraps over lanes 512 tiles apart.
 			var lh := minf(fs_window.z + FS_WINDOW_MARGIN, FS_LAT_HALF_MAX)
 			var wr := Rect2(fs_window.x - lh, fs_window.y - lh, 2.0 * lh, 2.0 * lh)
 			lat_view = wr if view_all else view.intersection(wr)
 			if not lat_view.has_area():
 				lat_view = Rect2(wr.get_center(), Vector2(0.01, 0.01))
 			lat_all = false
-		# (When these records are first drawn: a lane's items are matched to the old lattice's as drawn then.)
-		if state.lattice is BeltLattice:
-			state.lattice.shown = fold_tick
-		elif state.lattice.has_method("set_shown"):
+		if state.lattice.has_method("set_shown"):
 			state.lattice.set_shown(fold_tick)
-		if state.lattice is BeltLattice:
+		if state.lattice.has_method("set_tight_cull"):
 			state.lattice.set_tight_cull(tight_cull)
-			state.lattice.drawn_tick = floori(fold_tick)
+		if state.lattice.has_method("set_settle"):
+			state.lattice.set_settle(BeltLattice.settle)
+			state.lattice.set_drawn_tick(floori(fold_tick))
+		if state.lattice.has_method("set_creep"):
+			state.lattice.set_creep(BeltLattice.creep)
+		if state.lattice.has_method("set_creep_flow"):
+			state.lattice.set_creep_flow(BeltLattice.creep_flow)
+		if state.lattice.has_method("set_creep_step"):
+			state.lattice.set_creep_step(BeltLattice.creep_step)
+		if state.lattice.has_method("set_unfreeze"):
+			state.lattice.set_unfreeze(BeltLattice.unfreeze)
+		if state.lattice.has_method("set_mask_tiled"):
+			state.lattice.set_mask_tiled(BeltLattice.mask_tiled)
+		if state.lattice.has_method("set_model_cap_near"):
+			state.lattice.set_model_cap_near(BeltLattice.model_cap_near)
+		if state.lattice.has_method("set_cap_anchor"):
 			state.lattice.set_cap_anchor(Vector2(state.square.x, state.square.y), cam_led, cam_pos, cam_dir, cam_planes, state.sim_cap_d2)
+		if state.lattice.has_method("set_lod_bands"):
 			state.lattice.set_lod_bands(lod_split, lod_anchor, lod_d1, lod_d2, lod_jit)
-			lr = state.lattice.update(state, state.sim, int(state.sim.tick), lat_view, lat_all, known, model_cap, full or not relook.is_empty(), dump != null)
-			lat_3d_slots = state.lattice.cap_3d_slots
-			lat_eligible_slots = state.lattice.cap_eligible_slots
-			lat_limit_d2 = state.lattice.cap_limit_d2
-		else:
-			# (A library built before the switch has no such method and runs as before.)
-			if state.lattice.has_method("set_tight_cull"):
-				state.lattice.set_tight_cull(tight_cull)
-			if state.lattice.has_method("set_settle"):
-				state.lattice.set_settle(BeltLattice.settle)
-				state.lattice.set_drawn_tick(floori(fold_tick))
-			if state.lattice.has_method("set_creep"):
-				state.lattice.set_creep(BeltLattice.creep)
-			if state.lattice.has_method("set_creep_flow"):
-				state.lattice.set_creep_flow(BeltLattice.creep_flow)
-			if state.lattice.has_method("set_creep_step"):
-				state.lattice.set_creep_step(BeltLattice.creep_step)
-			if state.lattice != null and state.lattice.has_method("set_unfreeze"):
-				state.lattice.set_unfreeze(BeltLattice.unfreeze)
-			if state.lattice.has_method("set_mask_tiled"):
-				state.lattice.set_mask_tiled(BeltLattice.mask_tiled)
-			if state.lattice.has_method("set_model_cap_near"):
-				state.lattice.set_model_cap_near(BeltLattice.model_cap_near)
-			if state.lattice.has_method("set_cap_anchor"):
-				state.lattice.set_cap_anchor(Vector2(state.square.x, state.square.y), cam_led, cam_pos, cam_dir, cam_planes, state.sim_cap_d2)
-			if state.lattice.has_method("set_lod_bands"):
-				state.lattice.set_lod_bands(lod_split, lod_anchor, lod_d1, lod_d2, lod_jit)
-			lr = state.lattice.update(int(state.sim.tick), lat_view, lat_all, known, model_cap, full or not relook.is_empty(), dump != null, state.records.base,
-				state.height, BeltLattice.on, BeltLattice.world, BeltLattice.piles, BeltLattice.unison, BeltLattice.world_all,
-				BeltLattice.standing_obs)
-			if state.lattice.has_method("get_cap_3d_slots"):
-				lat_3d_slots = int(state.lattice.get_cap_3d_slots())
-				lat_eligible_slots = int(state.lattice.get_cap_eligible_slots())
-				lat_limit_d2 = float(state.lattice.get_cap_limit_d2())
+		var lr: Dictionary = state.lattice.update(int(state.sim.tick), lat_view, lat_all, known, model_cap, full or not relook.is_empty(), dump != null, state.records.base,
+			state.height, BeltLattice.on, BeltLattice.world, BeltLattice.piles, BeltLattice.unison, BeltLattice.world_all,
+			BeltLattice.standing_obs)
+		if state.lattice.has_method("get_cap_3d_slots"):
+			lat_3d_slots = int(state.lattice.get_cap_3d_slots())
+			lat_eligible_slots = int(state.lattice.get_cap_eligible_slots())
+			lat_limit_d2 = float(state.lattice.get_cap_limit_d2())
 		lat_written = lr["written"]
 		lat_pages = lr["pages"]
 		lat_mask_tiles = lr.get("mask_tiles", [])
@@ -1558,6 +1325,10 @@ class Job:
 		lat_lanes = state.lattice.lanes_n
 		lat_add = lr.get("added", PackedInt64Array())
 		lat_del = lr.get("removed", PackedInt64Array())
+		for k in lat_add:
+			state.lat[int(k)] = true
+		for k in lat_del:
+			state.lat.erase(int(k))
 		lat_unknown = lr["unknown"]
 		if dump != null:
 			# (A lane's slots written again in the update come after its holes: the newer record stands; a
@@ -1586,6 +1357,9 @@ class Job:
 			dump_ids.append_array(lat_dump[0])
 			dump_recs.append_array(lat_dump[1])
 			dump_gone.append_array(lat_dump[2])
+
+	func _apply_changes(ch: Dictionary) -> void:
+		_run_native(ch)
 
 	## (--belt-draw-native) The job from the changes on in BeltDrawNative (belt_draw_native.cpp: the same
 	## as _set_view .. _write below, item for item); its results into this job's fields.
@@ -1629,7 +1403,24 @@ class Job:
 				params["full"] = true  # (a library built before --belt-draw-relook: a full job, as before)
 		if far_new:
 			params["far_built"] = far_built
+		state._last_draw_params = params.duplicate()
+		state._last_draw_params.erase("known")
+		state._last_draw_params.erase("far_built")
+		state._last_draw_params.erase("relook")
+		state._last_draw_params.erase("drop_cancel_uid")
+		state._last_draw_params.erase("loaded_lanes")
 		var res: Dictionary = state.draw.run_job(ch, params)
+		if not State.draw_native:
+			var live_uids := {}
+			for duid in (state.sim.items_state()[0] as PackedInt64Array):
+				live_uids[int(duid)] = true
+				if not state.items.has(duid):
+					state.items[duid] = _ItemCompat.new(state, int(duid))
+			for old_uid in state.items.keys():
+				if not live_uids.has(old_uid):
+					state.items.erase(old_uid)
+		elif not state.items.is_empty():
+			state.items.clear()
 		sim_3d = int(res.get("sim_3d", 0))
 		sim_eligible = int(res.get("sim_eligible", 0))
 		if res.has("sim_d2") and not (cap_fast and not BeltLattice.on):
@@ -1705,261 +1496,6 @@ class Job:
 
 	## (lattice) Whether a motion from line position `pos` of lane `key` over `reach` stays on lanes the
 	## lattice draws: the lanes ahead of its lane's exit that the lattice draws go on that far.
-	func _on_lat(key: int, pos: int, reach: int) -> bool:
-		var ahead = state.lat_ahead.get(key)
-		return ahead != null and maxi(reach, 0) <= pos + int(ahead)
-
-	## Why an item's motion isn't drawn: 0 it is, 1 out of the planned view, 2 (park_lat) on the lattice's lanes
-	## all along, so its mask hides it there anyway.
-	func _hide_why(key: int, pos: int, reach: int, v: int) -> int:
-		if not _in_view(key, pos, reach):
-			return 1
-		if park_lat and not state.lat_ahead.is_empty() and _on_lat(key, pos, reach if v > 0 else 0):
-			return 2
-		return 0
-
-	func _set_lat(it: Item, on: bool) -> void:
-		if it.lat == on:
-			return
-		it.lat = on
-		if on:
-			state.lat_items[it] = true
-		else:
-			state.lat_items.erase(it)
-
-	## (later_tick) Something _apply_early reads of the item may have changed: its waiting changes are tried again.
-	func _touch(it: Item) -> void:
-		state.ver_seq += 1
-		it.ver = state.ver_seq
-		if it.waits:
-			state.retry.append(it.uid)
-
-	func _park(it: Item) -> void:
-		if it.slot >= 0:
-			# (dump_parks) Its record hidden, as the GPU's: the draw dump says so (as gone), so what reads it
-			# (tools/belt_view_check.py's DrawState) doesn't keep drawing the old record until the next one.
-			if dump != null and dump_parks:
-				dump_gone.append(it.uid)
-			_unplace(it)
-		it.parked = true
-		it.renew = -1.0
-		state.renewing.erase(it)
-		it.path = PackedFloat32Array()
-		_mark(it)  # (its path's run is let go)
-		_touch(it)
-
-	func _unpark(it: Item) -> void:
-		it.parked = false
-		_set_lat(it, false)
-		_place(it)
-		var n := it.count
-		it.count = 1
-		_set_count(it, n)
-		_touch(it)
-
-	## (view) The view moved: parked items now in it get their records, from where their motion has them.
-	func _replan_parked() -> void:
-		var now := floori(fold_tick)
-		for it: Item in state.items.values():
-			if not it.parked:
-				if tight_cull and it.slot >= 0 and not state.kept.has(it) and it.hide_at < 0.0 and it.show_at < 0.0:
-					var ad := mini(it.v * (now - it.t0), it.reach) if it.v > 0 and now > it.t0 else 0
-					var aat := _advance(it.lane, it.pos, ad) if ad > 0 else Vector2i(it.lane, it.pos)
-					var awhy := _hide_why(aat.x, aat.y, it.reach - ad, it.v)
-					if awhy != 0:
-						_park(it)
-						_set_lat(it, awhy == 2)
-						parked += 1
-				continue
-			var d := mini(it.v * (now - it.t0), it.reach) if it.v > 0 and now > it.t0 else 0
-			var at := _advance(it.lane, it.pos, d) if d > 0 else Vector2i(it.lane, it.pos)
-			var why := _hide_why(at.x, at.y, it.reach - d, it.v)
-			if why != 0:
-				_set_lat(it, why == 2)
-				continue
-			if d > 0:
-				it.lane = at.x
-				it.pos = at.y
-				it.reach -= d
-				var m: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
-				it.run = it.pos + int(state.sim.run_of(it.lane)) if not m.is_empty() and m[0] == BeltSim.STRAIGHT else 0
-				it.t0 = now
-			if model_cap < 0 and it.key < 0:
-				it.key = it.item_id
-			if lod_split and it.key >= 0:
-				var p_up := _point(it.lane, float(it.pos))
-				it.key = _desired_3d_key(it, Vector3(p_up.x, p_up.y, p_up.z), -1)
-			_unpark(it)
-			_plan(it)
-			unparked += 1
-
-	## The lattice's update (run before this) added and removed lanes (lat_add, lat_del): how far lattice
-	## lanes go on past each worked out again; (ask view) lanes leaving it whose checks failed in places alone
-	## asked for now; (park_lat) items no longer on its lanes all along planned again from their motion as
-	## _replan_parked does (an item on a lane dropped from the square stands where it is, for the far icons'
-	## hand-over), and placed items now on them all along let go of their slots. With graph_now (the lanes'
-	## links may have moved) every lane is looked at.
-	func _relattice() -> void:
-		for key in lat_del:
-			state.lat.erase(key)
-		for key in lat_add:
-			state.lat[key] = true
-		var changed := not lat_add.is_empty() or not lat_del.is_empty()
-		if not changed and not (graph_now and not state.lat.is_empty()):
-			return
-		state.lat_ahead_dirty = true  # (worked out when parking or the counters need it)
-		for key in lat_del:
-			if state.lat_pend.has(key):
-				state.lat_pend.erase(key)
-				if not state.lat.has(key) and state.lanes.has(key) and not dropped.has(key):
-					state.asked[key] = now_msec
-					resend.append(key)
-					ask_lat_n += 1
-		# Standing items at pos < 4 on closed lattice lanes sit on the exit boundary outside _mark()'s
-		# lo = 4.0 mask: mark them dirty when their lane enters or leaves state.lat so their record toggles immediately.
-		var touched := {}
-		for key in lat_add:
-			touched[key] = true
-		for key in lat_del:
-			touched[key] = true
-		if not touched.is_empty():
-			for it_v in state.items.values():
-				var it_t := it_v as Item
-				if it_t != null and not it_t.parked and it_t.v == 0 and it_t.pos < 4 and touched.has(it_t.lane):
-					_mark(it_t)
-		if not park_lat:
-			return
-		_lat_ahead()
-		var now := floori(fold_tick)
-		if not lat_del.is_empty() or graph_now:
-			for it: Item in state.lat_items.keys():
-				if dropped.has(it.lane) or dropped_meta.has(it.lane):
-					_stand_dropped(it, now)
-					continue
-				var d := mini(it.v * (now - it.t0), it.reach) if it.v > 0 and now > it.t0 else 0
-				var at := _advance(it.lane, it.pos, d) if d > 0 else Vector2i(it.lane, it.pos)
-				var why := _hide_why(at.x, at.y, it.reach - d, it.v)
-				if why == 2:
-					continue
-				_set_lat(it, false)
-				if why == 1:
-					continue  # (out of view: parked as anything out of it is)
-				if d > 0:
-					it.lane = at.x
-					it.pos = at.y
-					it.reach -= d
-					var m: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
-					it.run = it.pos + int(state.sim.run_of(it.lane)) if not m.is_empty() and m[0] == BeltSim.STRAIGHT else 0
-					it.t0 = now
-				_unpark(it)
-				_plan(it)
-				lat_unparks += 1
-		if not lat_add.is_empty() or graph_now:
-			var cand: Array[Item] = []
-			for kk in state.kinds:
-				for e in (state.kinds[kk] as Kind).slots:
-					if e is Item and not (e as Item).parked and state.lat.has((e as Item).lane):
-						cand.append(e)
-			for it: Item in cand:
-				var d := mini(it.v * (now - it.t0), it.reach) if it.v > 0 and now > it.t0 else 0
-				var at := _advance(it.lane, it.pos, d) if d > 0 else Vector2i(it.lane, it.pos)
-				if not _on_lat(at.x, at.y, it.reach - d if it.v > 0 else 0):
-					continue
-				_park(it)
-				_set_lat(it, true)
-				lat_parks += 1
-
-	## For each lane the lattice draws, how far (1/256) lattice lanes go on past its exit: its next's length
-	## and that one's own, to the first lane that isn't the lattice's (a ring of them: LAT_FAR).
-	func _lat_ahead() -> void:
-		state.lat_ahead_dirty = false
-		var ahead := {}
-		state.lat_ahead = ahead
-		for start in state.lat:
-			if ahead.has(start):
-				continue
-			var path: Array[int] = []
-			var on_path := {}
-			var k: int = start
-			var tail := 0
-			var last := 0
-			var none := false
-			while true:
-				on_path[k] = path.size()
-				path.append(k)
-				var nx: int = state.sim.next_of(k)
-				if nx == 0 or not state.lanes.has(nx) or not state.lat.has(nx):
-					last = path.size() - 1
-					tail = 0
-					break
-				if ahead.has(nx):
-					last = path.size() - 1
-					tail = mini(LAT_FAR, (state.lanes[nx] as PackedInt32Array)[1] + int(ahead[nx]))
-					break
-				if on_path.has(nx):
-					var s: int = on_path[nx]
-					for j in range(s, path.size()):
-						ahead[path[j]] = LAT_FAR
-					none = s == 0
-					last = 0 if none else s - 1
-					tail = LAT_FAR
-					break
-				k = nx
-			if none:
-				continue
-			ahead[path[last]] = tail
-			for j in range(last - 1, -1, -1):
-				var nxt := path[j + 1]
-				var m: PackedInt32Array = state.lanes.get(nxt, PackedInt32Array())
-				ahead[path[j]] = mini(LAT_FAR, (m[1] if not m.is_empty() else 0) + int(ahead[nxt]))
-
-	## (park_lat) An item parked on the lattice's lanes whose lane was dropped from the square in this job's
-	## messages: placed standing where its motion has it now (the dropped lanes' meta as they were), so its
-	## going keeps it for the far icons (_go) and the belt is never bare; out of view it stays parked (it goes).
-	func _stand_dropped(it: Item, now: int) -> bool:
-		_set_lat(it, false)
-		var d := mini(it.v * (now - it.t0), it.reach) if it.v > 0 and now > it.t0 else 0
-		var k := it.lane
-		var p := it.pos
-		var left := d
-		var stuck := false
-		var guard := 0
-		while left > p and guard < 4096:
-			left -= p
-			var nx: int = state.sim.next_of(k)
-			var nm := _meta_any(nx) if nx != 0 else PackedInt32Array()
-			if nm.is_empty():
-				stuck = true
-				break
-			k = nx
-			p = nm[1]
-			guard += 1
-		var m := _meta_any(k)
-		if m.is_empty():
-			return false
-		var arc: PackedFloat64Array = state.arcs.get(k, PackedFloat64Array())
-		if arc.is_empty() and dropped_meta.has(k):
-			arc = dropped_meta[k][1]
-		var q := _point_m(m, arc, float(0 if stuck else p - left))
-		if view_cull and not view_all and not state.planned_view.grow(VIEW_MARGIN).has_point(Vector2(q.x, q.z)):
-			return false
-		if model_cap < 0 and it.key < 0:
-			it.key = it.item_id
-		if lod_split and it.key >= 0:
-			it.key = _desired_3d_key(it, Vector3(q.x, q.y, q.z), -1)
-		_unpark(it)
-		it.v = 0
-		it.from = Vector3(q.x, q.y, q.z)
-		it.step = Vector3.ZERO
-		it.path = PackedFloat32Array()
-		it.t_from = fold_tick
-		it.t_to = fold_tick
-		it.hidden = q.w < 0.5
-		it.renew = -1.0
-		state.renewing.erase(it)
-		_mark(it)
-		lat_unparks += 1
-		return true
 
 	## A lane's meta, or (a lane dropped in this job's messages) what it was.
 	func _meta_any(key: int) -> PackedInt32Array:
@@ -1970,29 +1506,6 @@ class Job:
 
 	## The counters that walk every slot and item (State.gauges): slots in use and those of items on lattice
 	## lanes all along (which the mask hides), parked items out of view and for the lattice.
-	func _gauges() -> void:
-		if state.lat_ahead_dirty:
-			_lat_ahead()
-		var slots := 0
-		var hidden := 0
-		for kk in state.kinds:
-			for e in (state.kinds[kk] as Kind).slots:
-				if not (e is Item):
-					continue
-				var it: Item = e
-				var n := 1 + it.layers.size()
-				slots += n
-				if not state.lat_ahead.is_empty() and _on_lat(it.lane, it.pos, it.reach if it.v > 0 else 0):
-					hidden += n
-		var pv := 0
-		var pl := 0
-		for it: Item in state.items.values():
-			if it.parked:
-				if it.lat:
-					pl += 1
-				else:
-					pv += 1
-		state.gauges = [slots, hidden, pv, pl]
 
 	## (--belt-draw-dump) This job's line and blobs (Job.dump); on the worker, jobs one after another.
 	func _dump_write() -> void:
@@ -2011,7 +1524,7 @@ class Job:
 			"asks": [ask_view_n, ask_lat_n, ask_out_n, ask_held_n, unknown_asked], "gauges": gauges,
 			"view": [view.position.x, view.position.y, view.size.x, view.size.y] if not view_all else null,
 			"native": state.draw != null, "lat_lanes": lat_lanes, "lat_ms": lat_usec / 1000.0,
-			"lat_native": not (state.lattice is BeltLattice), "lat_slots": state.lattice.slots_n,
+			"lat_native": state.lattice != null and not (state.lattice is BeltLattice),
 			# (The simulation's own counters, cumulative: stepping, relinking, loads and checks (usec), line steps,
 			# why lines were stepped next tick; tools/belt_view_check.py takes their differences.)
 			"sim_us": [state.sim.us_step, state.sim.us_relink, state.sim.us_queue] if "us_step" in state.sim else null,
@@ -2330,7 +1843,7 @@ class Job:
 				var pk := kind == InserterArms.EV_PICKED
 				var pp := kind == InserterArms.EV_PLACED
 				state.predict.note_ie(sim, unit, t, pk, v[5] if pp else 0, v[4] if pp else -1, kind == InserterArms.EV_GONE)
-			if Job.verify_hand and unit > 0 and (kind == InserterArms.EV_GONE or kind == InserterArms.EV_PICKED or kind == InserterArms.EV_PLACED or kind == 2 or kind == 3 or kind == 4):
+			if _verify_hand_active() and unit > 0 and (kind == InserterArms.EV_GONE or kind == InserterArms.EV_PICKED or kind == InserterArms.EV_PLACED or kind == 2 or kind == 3 or kind == 4):
 				var is_gone := kind == InserterArms.EV_GONE
 				var is_placed := kind == InserterArms.EV_PLACED
 				sim.hsw_note_ie(unit, t, is_gone, v[3] if is_placed else 0, v[5] if is_placed else 0, v[6] if is_placed else 0)
@@ -2409,7 +1922,7 @@ class Job:
 
 	## (G4a, --belt-verify-hand) Hand-puts swing/take/blocked/landed/gone records (`hsw`, stride 11).
 	func _handle_hsw(msg: Dictionary) -> void:
-		if not Job.verify_hand:
+		if not _verify_hand_active():
 			return
 		var list = msg.get("l")
 		if not (list is Array or list is PackedInt64Array):
@@ -2493,28 +2006,7 @@ class Job:
 	## (--inserter-handoff) The simulation's takes and puts: a taken item's record hides on the take's tick
 	## (the shader; it goes from the records as any item gone, in the job whose drawn tick passes it), and
 	## each is told to the arms (where the item is then) for the hand to meet it.
-	func _hands(ch: Dictionary, hide: bool) -> void:
-		# (Only a take after the drawn tick hides a record: one at or before it went from the records in this
-		# job already, and an item there now under that uid is one a read put back since: the game kept it.)
-		var now := floori(fold_tick)
-		if hide:
-			# (--pickup-hide-now) F's takes hide from now (before the peeks, which would wait for the take's tick).
-			var nu: PackedInt64Array = ch.get("now_uid", PackedInt64Array())
-			for u in nu:
-				var nit: Item = state.items.get(u)
-				if nit != null and float(now) > state.records.base and (nit.hide_at < 0.0 or nit.hide_at > float(now)):
-					nit.hide_at = float(now)
-					_mark(nit)
-			var pu: PackedInt64Array = ch.get("peek_uid", PackedInt64Array())
-			for j in pu.size():
-				var pit: Item = state.items.get(pu[j])
-				if pit != null and pit.hide_at < 0.0 and int(ch["peek_tick"][j]) > now:
-					pit.hide_at = float(ch["peek_tick"][j])
-					_mark(pit)
-				var pk := Vector2i(int(ch["peek_ins"][j]), int(ch["peek_tick"][j]))
-				var lst: PackedInt64Array = state.peeks.get(pk, PackedInt64Array())
-				lst.append(pu[j])
-				state.peeks[pk] = lst
+	func _hands(ch: Dictionary) -> void:
 		var hu: PackedInt64Array = ch.get("hand_uid", PackedInt64Array())
 		if hu.is_empty():
 			return
@@ -2531,36 +2023,8 @@ class Job:
 				x = p.x
 				z = p.z
 			hands.append([hw[j], hi[j], ht[j], hu[j], x, z])
-			if hide and hw[j] == BeltSim.HAND_TAKEN and ht[j] > now:
-				var it: Item = state.items.get(hu[j])
-				if it != null and it.hide_at < 0.0:
-					it.hide_at = float(ht[j])
-					_mark(it)
-				elif it != null and it.vkeep and float(ht[j]) < it.hide_at:
-					it.hide_at = float(ht[j])  # (--belt-verify-keep: a hand took it: gone as it closes)
-					_mark(it)
-		if hide and not state.peeks.is_empty():
-			# (A guess the take didn't make: shown again.)
-			var taken := {}
-			for j in hu.size():
-				var pk := Vector2i(int(hi[j]), int(ht[j]))
-				if state.peeks.has(pk):
-					var got: PackedInt64Array = taken.get(pk, PackedInt64Array())
-					if hw[j] == BeltSim.HAND_TAKEN:
-						got.append(hu[j])
-					taken[pk] = got
-			for pk: Vector2i in taken:
-				for p in (state.peeks[pk] as PackedInt64Array):
-					if not (taken[pk] as PackedInt64Array).has(p):
-						var wit: Item = state.items.get(p)
-						if wit != null and wit.hide_at == float(pk.y):
-							wit.hide_at = -1.0
-							_mark(wit)
-				state.peeks.erase(pk)
-			if state.peeks.size() > 512:
-				for pk: Vector2i in state.peeks.keys():
-					if pk.y < now - 600:
-						state.peeks.erase(pk)
+
+
 
 	func _filter_sl(sl_v: Variant, k: int) -> Variant:
 		if not (sl_v is Array or sl_v is PackedInt64Array):
@@ -2660,19 +2124,19 @@ class Job:
 			_drop_place(msg)
 			return
 		if msg.get("t") == "_hsw_ins":
-			if Job.verify_hand:
+			if _verify_hand_active():
 				state.sim.set_inserter(int(msg["u"]), int(msg["px"]), int(msg["py"]), int(msg["dx"]), int(msg["dy"]), int(msg["bs"]))
 			return
 		if msg.get("t") == "_hsw_del":
-			if Job.verify_hand:
+			if _verify_hand_active():
 				state.sim.drop_inserter(int(msg["u"]))
 			return
 		if msg.get("t") == "hsw":
-			if Job.verify_hand:
+			if _verify_hand_active():
 				_handle_hsw(msg)
 			return
 		if msg.get("t") == "ie":
-			if InserterArms.handoff or Job.verify_hand:
+			if InserterArms.handoff or _verify_hand_active():
 				_handle_ie(msg)
 			return
 		if msg.get("t") != "bs":
@@ -3155,330 +2619,6 @@ class Job:
 
 	## Lane and position `d` (1/256) on from (key, pos) along the line: [key, pos], or [0, 0] past
 	## its end.
-	func _advance(key: int, pos: int, d: int) -> Vector2i:
-		var k := key
-		var p := pos
-		var left := d
-		var guard := 0
-		while left > p and guard < 4096:
-			left -= p
-			var nx: int = state.sim.next_of(k)
-			if nx == 0 or not state.lanes.has(nx):
-				return Vector2i(k, 0)
-			k = nx
-			p = (state.lanes[k] as PackedInt32Array)[1]
-			guard += 1
-		return Vector2i(k, p - left)
-
-	## The simulation's changes: each item's new motion, one record each; the items gone; the lanes
-	## to ask for again.
-	func _apply_changes(ch: Dictionary) -> void:
-		var uids: PackedInt64Array = ch["uid"]
-		if BeltLattice.turn_id:
-			var nums: PackedInt64Array = ch.get("num", PackedInt64Array())
-			if nums.size() == uids.size():
-				for i in uids.size():
-					if nums[i] >= 0:
-						state.nums[uids[i]] = nums[i]
-		_puts.clear()
-		_put_show.clear()
-		var hw: PackedInt32Array = ch.get("hand_why", PackedInt32Array())
-		if not hw.is_empty():
-			var hu: PackedInt64Array = ch["hand_uid"]
-			var ht: PackedInt64Array = ch["hand_tick"]
-			var hi: PackedInt64Array = ch.get("hand_ins", PackedInt64Array())
-			for j in hw.size():
-				if hw[j] == BeltSim.HAND_PUT:
-					var puid: int = hu[j]
-					var pt: int = ht[j]
-					_puts[puid] = pt
-					if (drop_glide_on or drop_sim_on) and (j >= hi.size() or hi[j] == 0) and state.drop_handoffs.has(puid):
-						_put_show[puid] = int(state.drop_handoffs[puid])
-					else:
-						_put_show[puid] = pt
-		changes = uids.size()
-		var items: PackedInt32Array = ch["item"]
-		var stacks: PackedInt32Array = ch["stack"]
-		var keys: PackedInt64Array = ch["key"]
-		var poss: PackedInt32Array = ch["pos"]
-		var ticks: PackedInt64Array = ch["tick"]
-		var speeds: PackedInt32Array = ch["speed"]
-		var reaches: PackedInt32Array = ch["reach"]
-		var runs: PackedInt32Array = ch["run"]
-		var gone: PackedInt64Array = ch["gone"]
-		var gone_ticks: PackedInt64Array = ch.get("gone_tick", PackedInt64Array())
-		var gone_at: PackedInt32Array = ch.get("gone_at", PackedInt32Array())
-		# (--belt-verify-keep) Why each went: 1 the game said so (a take), 0 the simulation's own.
-		var gone_why: PackedInt32Array = ch.get("gone_why", PackedInt32Array())
-		var has_why := gone_why.size() == gone.size()
-		gone_n = gone.size()
-		# In the simulation's order (an item can go and come back, or come and go, in one job's ticks);
-		# what happened after the drawn tick (the simulation runs AHEAD of it) waits for the next job,
-		# with whatever happens to that item after it: the record it replaces holds till then.
-		var now := floori(fold_tick)
-		var held := {}
-		# (coalesce) Each item's last change at or before the drawn tick is the only one applied; the
-		# changes after the drawn tick wait as before. Only those are walked, in order.
-		var idx := PackedInt32Array()
-		if coalesce:
-			var last_i := {}
-			for i in uids.size():
-				if ticks[i] > now:
-					idx.append(i)
-				else:
-					last_i[uids[i]] = i
-			coalesced = uids.size() - idx.size() - last_i.size()
-			for v in last_i.values():
-				idx.append(v)
-			idx.sort()
-		if later_tick:
-			_drain_due(now)
-		elif not state.later.is_empty():
-			var later := state.later
-			state.later = []
-			for e: Array in later:
-				if int(e[2]) > now or held.has(e[1]):
-					if early and int(e[0]) == 0 and not held.has(e[1]):
-						early_tries += 1
-						if _apply_early(e[1], e[3], e[4], e[5], e[6], e[2], e[7], e[8], e[9], now):
-							continue
-					held[e[1]] = true
-					state.later.append(e)
-				elif int(e[0]) == 0:
-					_apply_one(e[1], e[3], e[4], e[5], e[6], e[2], e[7], e[8], e[9])
-				else:
-					_go(e[1], int(e[3]) if e.size() > 3 else 0)
-		var gi := 0
-		var ng := gone.size()
-		var timed := gone_order and gone_ticks.size() == ng and gone_at.size() == ng
-		var n_walk := idx.size() if coalesce else uids.size()
-		for w in n_walk:
-			var i := idx[w] if coalesce else w
-			while timed and gi < ng and gone_at[gi] <= i:
-				_go_or_hold(gone[gi], gone_ticks[gi], now, held, gone_why[gi] if has_why else 0)
-				gi += 1
-			var uid: int = uids[i]
-			var h := _held(uid, held)
-			if ticks[i] > now or h:
-				var tried := false
-				_early_wait = NEVER
-				if early and not h:
-					early_tries += 1
-					tried = true
-					if _apply_early(uid, items[i], stacks[i], keys[i], poss[i], ticks[i], speeds[i], reaches[i], runs[i], now):
-						continue
-				_hold([0, uid, ticks[i], items[i], stacks[i], keys[i], poss[i], speeds[i], reaches[i], runs[i]], held, tried, _early_wait)
-				continue
-			_apply_one(uid, items[i], stacks[i], keys[i], poss[i], ticks[i], speeds[i], reaches[i], runs[i])
-		while gi < ng:
-			_go_or_hold(gone[gi], gone_ticks[gi] if timed else now, now, held, gone_why[gi] if has_why else 0)
-			gi += 1
-		_ask_mismatches(ch)
-		_ask_side_joins(ch)
-
-	## Whether changes of the item wait (taken after them, in order).
-	func _held(uid: int, held: Dictionary) -> bool:
-		if later_tick:
-			return not state.waiting.is_empty() and state.waiting.has(uid)
-		return not held.is_empty() and held.has(uid)
-
-	## A change (or a going, [1, uid, tick]) to wait for the next jobs: in the list, or (later_tick) behind the
-	## item's others, its first filed by tick (`tried`: it was just tried early and wasn't taken; retry_at: a
-	## start, tried again once the drawn tick reaches the item's t0).
-	func _hold(e: Array, held: Dictionary, tried: bool, retry_at: int) -> void:
-		if not later_tick:
-			held[e[1]] = true
-			state.later.append(e)
-			return
-		state.later_n += 1
-		var uid: int = e[1]
-		var w: Waiting = state.waiting.get(uid)
-		if w == null:
-			w = Waiting.new()
-			state.waiting[uid] = w
-		var first := w.head >= w.q.size()
-		w.q.append(e)
-		if not first:
-			return
-		var it: Item = state.items.get(uid)
-		if it != null:
-			it.waits = true
-		w.tried = (it.ver if it != null else -1) if tried else -2
-		w.retry_at = retry_at if tried else NEVER
-		_file(uid, w)
-
-	## (later_tick) Files the item under the tick its first waiting change takes effect at (or is tried again).
-	func _file(uid: int, w: Waiting) -> void:
-		if w.head >= w.q.size():
-			return
-		var t := mini(int(w.q[w.head][2]), w.retry_at)
-		if t != w.filed:
-			var lst: Array = state.due.get(t, [])
-			lst.append(uid)
-			state.due[t] = lst
-			w.filed = t
-
-	## (later_tick) The waiting changes this job can take: those of the items filed up to the drawn tick and of
-	## the items that changed since their first was tried; of every waiting item when the lanes' links may
-	## have moved (a lane set or dropped, a relink since the last job or one pending: an early take walks the
-	## lanes ahead). Anything else would be tried as it was last time and stay. Same takes as the list's, item
-	## by item.
-	func _drain_due(now: int) -> void:
-		var work: Array = []
-		var ticks_due: Array = []
-		for t in state.due:
-			if int(t) <= now:
-				ticks_due.append(t)
-		for t in ticks_due:
-			for uid in state.due[t]:
-				var wt: Waiting = state.waiting.get(uid)
-				if wt != null and wt.filed == int(t):
-					wt.filed = -NEVER
-			work.append_array(state.due[t])
-			state.due.erase(t)
-		var all := graph_now and early
-		if all:
-			work = state.waiting.keys()
-		else:
-			work.append_array(state.retry)
-			var seen := {}
-			for uid in work:
-				seen[uid] = true
-			work = seen.keys()
-		# (By uid, as the C++ twin: the order hands out slots, so both compact a kind in the same job.)
-		work.sort()
-		state.retry = []
-		var lv := int(state.sim.links_ver)
-		for uid in work:
-			_drain(uid, now, all)
-		drained += work.size()
-		if early and not all and int(state.sim.links_ver) != lv:
-			# (Links worked out again on the way: every first change tried again, with them.)
-			work = state.waiting.keys()
-			work.sort()
-			for uid in work:
-				_drain(uid, now, true)
-			drained += work.size()
-
-	## (later_tick) One item's waiting changes, in order: those due taken, then the first tried early (when
-	## anything it reads may have changed since its last try), until one stays.
-	func _drain(uid: int, now: int, all: bool) -> void:
-		var w: Waiting = state.waiting.get(uid)
-		if w == null:
-			return
-		while w.head < w.q.size():
-			var e: Array = w.q[w.head]
-			if int(e[2]) <= now:
-				w.head += 1
-				state.later_n -= 1
-				w.tried = -2
-				w.retry_at = NEVER
-				if int(e[0]) == 0:
-					_apply_one(e[1], e[3], e[4], e[5], e[6], e[2], e[7], e[8], e[9])
-				else:
-					_go(e[1], int(e[3]) if e.size() > 3 else 0)
-				continue
-			if early and int(e[0]) == 0:
-				var it: Item = state.items.get(uid)
-				if it == null:
-					w.tried = -1
-				elif all or it.ver != w.tried or now >= w.retry_at:
-					early_tries += 1
-					_early_wait = NEVER
-					if _apply_early(e[1], e[3], e[4], e[5], e[6], e[2], e[7], e[8], e[9], now):
-						w.head += 1
-						state.later_n -= 1
-						w.tried = -2
-						w.retry_at = NEVER
-						continue
-					w.tried = it.ver
-					w.retry_at = _early_wait
-			break
-		if w.head >= w.q.size():
-			var it: Item = state.items.get(uid)
-			if it != null:
-				it.waits = false
-			state.waiting.erase(uid)
-			return
-		if w.head >= 32 and w.head * 2 >= w.q.size():
-			w.q = w.q.slice(w.head)
-			w.head = 0
-		if w.retry_at <= now:
-			w.retry_at = NEVER  # (not tried, no item: nothing to try again for)
-		_file(uid, w)
-
-	## The lanes whose drift check failed, asked for again (`bre`), each at most every ASK_AGAIN_MSEC, as
-	## before; (ask_view, --belt-sim-ask=view) a lane the lattice draws only when its count is wrong (every
-	## ASK_LATTICE_MSEC at most; asked the moment it leaves the lattice), one out of the planned view every
-	## ASK_OUT_MSEC, doubling to ASK_OUT_MAX_MSEC while it keeps failing. (ask_near) Nearest the view's middle
-	## first: the bridge reads them in the order asked, bre_cap an update.
-	func _ask_mismatches(ch: Dictionary) -> void:
-		var mism: PackedInt64Array = ch["mismatch"]
-		if mism.is_empty():
-			return
-		var mn: PackedInt32Array = ch.get("mismatch_n", PackedInt32Array())
-		var c := Vector2(state.square.x, state.square.y) if view_all else view.get_center()
-		var out: Array = []  # [distance squared, key]
-		for i in mism.size():
-			var key: int = mism[i]
-			var mval: int = int(mn[i]) if i < mn.size() else 1
-			var count := mval != 0
-			var sim_empty := anti_blink and mval == 2
-			var m: PackedInt32Array = state.lanes.get(key, PackedInt32Array())
-			var cls := 0  # 0 in view, 1 the lattice's, 2 out of view
-			var in_lat: bool = state.lat.has(key)
-			if in_lat:
-				cls = 1
-			elif sim_no_bre and state.sim != null and state.sim.has_method("is_lane_packed_one_kind") and bool(state.sim.call("is_lane_packed_one_kind", key)):
-				cls = 1
-			elif not m.is_empty() and not _in_view(key, m[1] / 2, 0):
-				cls = 2
-			var every := ASK_AGAIN_MSEC
-			if lat_no_bre and cls == 1 and not sim_empty:
-				if in_lat:
-					state.lat_pend[key] = true
-				ask_held_n += 1
-				continue
-			if ask_view:
-				if cls == 1:
-					if not sim_empty:
-						if not count:
-							if in_lat:
-								state.lat_pend[key] = true
-							ask_held_n += 1
-							continue
-						every = ASK_LATTICE_MSEC
-				elif cls == 2:
-					every = int(state.out_every.get(key, ASK_OUT_MSEC))
-				else:
-					state.out_every.erase(key)
-			var last: int = state.asked.get(key, -LAT_FAR)
-			if now_msec - last < every:
-				ask_held_n += 1
-				continue
-			state.asked[key] = now_msec
-			if ask_view and cls == 2:
-				# (Failing again after a quiet spell: from ASK_OUT_MSEC again.)
-				var fresh: bool = not state.out_every.has(key) or now_msec - last > 2 * every
-				state.out_every[key] = ASK_OUT_MSEC if fresh else mini(every * 2, ASK_OUT_MAX_MSEC)
-			if cls == 1:
-				state.lat_pend.erase(key)
-				ask_lat_n += 1
-			elif cls == 2:
-				ask_out_n += 1
-			else:
-				ask_view_n += 1
-			var d2 := 0.0
-			if not m.is_empty():
-				var p := _point(key, m[1] * 0.5)
-				var dx := float(p.x) - float(c.x)
-				var dz := float(p.z) - float(c.y)
-				d2 = dx * dx + dz * dz
-			out.append([d2, key])
-		if ask_near:
-			out.sort_custom(func(x: Array, y: Array) -> bool: return x[0] < y[0] or x[0] == y[0] and x[1] < y[1])
-		for e: Array in out:
-			resend.append(e[1])
 
 	## (--belt-sim-side-ask) The lanes side items just joined in the simulation, and the lanes after them: asked for
 	## (`bre`) at most every SIDE_ASK_MSEC each, within the view. Which of a side-load's two lines Factorio updates first
@@ -3507,734 +2647,6 @@ class Job:
 			resend.append(key)
 			unknown_asked += 1
 
-	func _purge_waiting(uid: int, held: Dictionary = {}) -> void:
-		if later_tick:
-			var w: Waiting = state.waiting.get(uid)
-			if w != null:
-				state.later_n -= (w.q.size() - w.head)
-				state.waiting.erase(uid)
-			var it_w: Item = state.items.get(uid)
-			if it_w != null:
-				it_w.waits = false
-		else:
-			held.erase(uid)
-			if not state.later.is_empty():
-				state.later = state.later.filter(func(e: Array) -> bool: return int(e[1]) != uid)
-				state.later_n = state.later.size()
-
-	## An item gone on tick t: now, or in the next job if that is after the drawn tick (or something
-	## that happened to it before is waiting).
-	func _go_or_hold(uid: int, t: int, now: int, held: Dictionary, why := 0) -> void:
-		var it_brm: Item = state.items.get(uid)
-		if removed_now_on and (brm_gone.has(uid) or (it_brm != null and rm_set.has(it_brm.lane))):
-			_purge_waiting(uid, held)
-			_go(uid, 1)
-			return
-		# (A lane dropped in this job's messages: its items go now, whatever tick the simulation, stepped
-		# ahead of the drawn clock, was at; a run-off at a later tick waits.)
-		if t > now and not dropped.is_empty():
-			if it_brm != null and dropped.has(it_brm.lane):
-				t = now
-		if t > now or _held(uid, held):
-			_hold([1, uid, t, why], held, false, NEVER)
-			return
-		_go(uid, why)
-
-	## An item gone: its lane left the square, it stands where it is until its chunk's far icons exist;
-	## else it goes. `why` (--belt-verify-keep): 1 the game confirmed it (a take, its belt removed), 0 the
-	## simulation's own: then, drawn and inside the square, it is drawn on for keep_ticks (BeltDrawNative::_go).
-	func _go(uid: int, why := 0) -> void:
-		var it: Item = state.items.get(uid)
-		if it == null:
-			return
-		if it.vkeep:
-			# (Kept unconfirmed and gone again: now it goes.)
-			state.vkept.erase(it)
-			it.vkeep = false
-			_remove(uid)
-			return
-		if it.parked:
-			_remove(uid)  # (out of view: nothing to keep standing)
-			return
-		var at := _at(it, fold_tick)
-		var sq := state.square
-		var outside := sq.z >= 0.0 and (absf(at.x - sq.x) > sq.z or absf(at.z - sq.y) > sq.z)
-		if verify_keep and why == 0 and keep_ticks > 0 and not outside and not it.hidden and it.hide_at < 0.0 \
-				and it.show_at <= fold_tick and not state.kept.has(it) and not dropped.has(it.lane) and not state.lat.has(it.lane) \
-				and not (removed_now_on and (brm_gone.has(uid) or rm_set.has(it.lane))):
-			it.vkeep = true
-			it.hide_at = fold_tick + float(keep_ticks)
-			state.vkept[it] = true
-			state.keeps += 1
-			_mark(it)
-			return
-		if drop_square and dropped.has(it.lane) and _in_square(it.lane):
-			# (drop_square) A lane gone inside the loaded square: no far icon covers the spot, the item goes.
-			_remove(uid)
-			return
-		var keep_far := outside if removed_now_on else (dropped.has(it.lane) or outside)
-		if keep_far and not (removed_now_on and (brm_gone.has(uid) or rm_set.has(it.lane))) and far_built != null:
-			var c := Vector2i(floori(at.x / 32.0), floori(at.z / 32.0))
-			if far_hold or not (far_built as Dictionary).has(c):
-				it.kept_at = now_msec
-				it.v = 0
-				it.from = at
-				it.step = Vector3.ZERO
-				it.path = PackedFloat32Array()
-				it.t_from = fold_tick
-				it.t_to = fold_tick
-				it.renew = -1.0
-				state.renewing.erase(it)
-				state.kept[it] = c
-				_mark(it)
-				_touch(it)
-				return
-		_remove(uid)
-
-	## (removed_now) Removes drawn items on broken lanes/tiles at fold_tick and clips upstream records
-	## whose motion enters a broken tile before t_to.
-	func _brm_cleanup() -> void:
-		var rm_tiles := {}
-		for key: int in rm_keys_job:
-			var m: PackedInt32Array = state.lanes.get(key, PackedInt32Array())
-			if m.size() >= 9:
-				var mx := float(m[3] + m[7]) / 512.0
-				var mz := float(m[4] + m[8]) / 512.0
-				rm_tiles[Vector2i(floori(mx), floori(mz))] = true
-				rm_tiles[Vector2i(floori(float(m[5]) / 256.0), floori(float(m[6]) / 256.0))] = true
-		for uid: int in state.items.keys():
-			var it: Item = state.items.get(uid)
-			if it == null:
-				continue
-			if rm_set.has(it.lane):
-				_purge_waiting(uid)
-				_remove(uid)
-				continue
-			if it.parked or state.kept.has(it) or rm_tiles.is_empty():
-				continue
-			var at := _at(it, fold_tick)
-			if _in_rm_tile(at.x, at.z, rm_tiles):
-				_purge_waiting(uid)
-				_remove(uid)
-				continue
-			if it.t_to <= fold_tick:
-				continue
-			if it.path.is_empty():
-				if it.step == Vector3.ZERO:
-					continue
-				var g0 := 0.0 if it.t_to <= it.t_from else clampf((fold_tick - it.t_from) / (it.t_to - it.t_from), 0.0, 1.0)
-				var p0 := it.from + it.step * g0
-				var p1 := it.from + it.step
-				var s := _clip_seg_rm(p0.x, p0.z, p1.x, p1.z, rm_tiles)
-				if s <= 1.0:
-					var g_hit := g0 + s * (1.0 - g0)
-					var t_hit := it.t_from + (it.t_to - it.t_from) * g_hit
-					if g_hit <= 0.0001 or t_hit <= fold_tick:
-						it.from = at
-						it.step = Vector3.ZERO
-						it.t_from = fold_tick
-						it.t_to = fold_tick
-					else:
-						it.step = it.step * g_hit
-						it.t_to = t_hit
-					it.renew = -1.0
-					state.renewing.erase(it)
-					_mark(it)
-					_touch(it)
-			else:
-				var n_pts := it.path.size() / 4
-				if n_pts < 2:
-					continue
-				var g0 := 0.0 if it.t_to <= it.t_from else clampf((fold_tick - it.t_from) / (it.t_to - it.t_from), 0.0, 1.0)
-				for j in n_pts - 1:
-					var sg1 := float(j + 1) / float(n_pts - 1)
-					if sg1 <= g0:
-						continue
-					var sg0 := maxf(g0, float(j) / float(n_pts - 1))
-					var q0 := _at(it, it.t_from + (it.t_to - it.t_from) * sg0)
-					var q1 := _at(it, it.t_from + (it.t_to - it.t_from) * sg1)
-					var s := _clip_seg_rm(q0.x, q0.z, q1.x, q1.z, rm_tiles)
-					if s <= 1.0:
-						var g_hit := sg0 + s * (sg1 - sg0)
-						var p_hit := q0 + (q1 - q0) * s
-						var t_hit := it.t_from + (it.t_to - it.t_from) * g_hit
-						it.from = at
-						if g_hit <= g0 + 0.0001 or t_hit <= fold_tick:
-							it.step = Vector3.ZERO
-							it.t_to = fold_tick
-						else:
-							it.step = p_hit - at
-							it.t_to = t_hit
-						it.t_from = fold_tick
-						it.path = PackedFloat32Array()
-						state.pathed.erase(it)
-						_free_path(it)
-						it.renew = -1.0
-						state.renewing.erase(it)
-						_mark(it)
-						_touch(it)
-						break
-
-	static func _in_rm_tile(x: float, z: float, rm_tiles: Dictionary) -> bool:
-		var tx := floori(x)
-		var tz := floori(z)
-		if not rm_tiles.has(Vector2i(tx, tz)):
-			return false
-		return x > float(tx) + 0.002 and x < float(tx) + 0.998 and z > float(tz) + 0.002 and z < float(tz) + 0.998
-
-	static func _clip_seg_rm(p0x: float, p0z: float, p1x: float, p1z: float, rm_tiles: Dictionary) -> float:
-		var dx := p1x - p0x
-		var dz := p1z - p0z
-		var best := 2.0
-		for t: Vector2i in rm_tiles:
-			var x0 := float(t.x) + 0.002
-			var x1 := float(t.x) + 0.998
-			var z0 := float(t.y) + 0.002
-			var z1 := float(t.y) + 0.998
-			var tmin := 0.0
-			var tmax := 1.0
-			if absf(dx) < 1e-9:
-				if p0x < x0 or p0x > x1:
-					continue
-			else:
-				var a := (x0 - p0x) / dx
-				var b := (x1 - p0x) / dx
-				if a > b:
-					var tmp := a
-					a = b
-					b = tmp
-				tmin = maxf(tmin, a)
-				tmax = minf(tmax, b)
-				if tmin > tmax:
-					continue
-			if absf(dz) < 1e-9:
-				if p0z < z0 or p0z > z1:
-					continue
-			else:
-				var a2 := (z0 - p0z) / dz
-				var b2 := (z1 - p0z) / dz
-				if a2 > b2:
-					var tmp2 := a2
-					a2 = b2
-					b2 = tmp2
-				tmin = maxf(tmin, a2)
-				tmax = minf(tmax, b2)
-				if tmin > tmax:
-					continue
-			if tmin >= 0.0 and tmin <= 1.0:
-				best = minf(best, tmin)
-		return best
-
-	## (early) A change after the drawn tick taken now when nothing shows early: a start of an item whose
-	## record stands where the change starts from (applied as it is: the record stands there till t0), or a
-	## continuation of a moving item's record (it reaches the change's lane and place at the change's tick
-	## at the same speed): the item goes on from where its record has it now, the rest of its reach and the
-	## change's beyond, through the lanes ahead, instead of standing at the cut till the next job. Items of
-	## another look (item, stack) or out of view are left to the next job. Returns true when taken; not
-	## taken only for want of time (a start whose item stands there from a later tick), _early_wait says
-	## that tick.
-	func _apply_early(uid: int, item: int, stack: int, key: int, pos: int, t0: int, v: int, reach: int, _run: int, now: int) -> bool:
-		var it: Item = state.items.get(uid)
-		if it == null and _puts.has(uid) and int(_puts[uid]) == t0:
-			# (--inserter-handoff / --belt-drop-glide) An item a hand or Z-drop puts on its belt:
-			# made now, hidden till the put's (or Z-drop glide handoff's) tick.
-			_apply_one(uid, item, stack, key, pos, t0, v, reach, _run)
-			var nit: Item = state.items.get(uid)
-			if nit != null:
-				nit.show_at = float(_put_show.get(uid, t0))
-				_mark(nit)
-			early_n += 1
-			return true
-		if it == null or it.parked or it.item_id != item or it.count != clampi(stack, 1, MAX_STACK) or state.kept.has(it) or it.vkeep:
-			return false
-		if verify_ease and it.ease_end > fold_tick:
-			return false  # (--belt-verify-ease: easing; taken on its tick, eased again from where it is drawn)
-		if it.v <= 0:
-			if v > 0 and it.lane == key and it.pos == pos:
-				if it.t0 <= now:
-					_apply_one(uid, item, stack, key, pos, t0, v, reach, _run)
-					early_n += 1
-					return true
-				_early_wait = it.t0
-			return false
-		if v != it.v:
-			if v == 0 and early_stop:
-				_cut_at_stop(it, key, pos, t0, now)
-			return false
-		var d := it.v * (t0 - it.t0)
-		if d <= 0:
-			return false
-		# (d past the record's reach: it ends at the line's end a little before t0, the item crossing within
-		# the tick; the change's place is exactly that far on along the lanes.)
-		var at := _advance(it.lane, it.pos, d)
-		if at.x != key or at.y != pos:
-			return false
-		var d0 := clampi(it.v * (now - it.t0), 0, d)
-		var from := _advance(it.lane, it.pos, d0)
-		it.lane = from.x
-		it.pos = from.y
-		it.t0 = maxi(it.t0, now) if d0 > 0 else it.t0
-		it.reach = (d - d0) + reach
-		var m: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
-		it.run = it.pos + int(state.sim.run_of(it.lane)) if not m.is_empty() and m[0] == BeltSim.STRAIGHT else 0
-		var why := _hide_why(it.lane, it.pos, it.reach, it.v)
-		if why != 0:
-			_park(it)
-			_set_lat(it, why == 2)
-			parked += 1
-			return true
-		_plan(it)
-		early_n += 1
-		return true
-
-	## (early_stop) A stop after the drawn tick that a moving item's record runs into (the item stands at
-	## (key, pos) from t0, having got there within the tick before): the record is made again from where the
-	## item is now, ending at the stop, instead of running on past it to its line's end till the next job.
-	## The stop itself stays waiting (applied at its tick, it stands the item where it already is). Made
-	## once: cut already, the record ends there.
-	func _cut_at_stop(it: Item, key: int, pos: int, t0: int, now: int) -> void:
-		var ds := it.v * (t0 - it.t0)
-		if ds <= 0:
-			return
-		# (The stop lies within the last tick's travel before ds: on the same lane a subtraction, across a
-		# lane's end or at a dead end (where _advance stops at 0) found a step at a time.)
-		var at := _advance(it.lane, it.pos, ds)
-		var k := -1
-		if at.y > 0 and at.x == key and pos >= at.y and pos - at.y < it.v:
-			k = pos - at.y
-		else:
-			for j in it.v:
-				var a2 := _advance(it.lane, it.pos, ds - j)
-				if a2.x == key and a2.y == pos:
-					k = j
-					break
-		if k < 0:
-			return
-		ds -= k
-		if ds >= it.reach:
-			return
-		var d0 := clampi(it.v * (now - it.t0), 0, ds)
-		var from := _advance(it.lane, it.pos, d0)
-		it.lane = from.x
-		it.pos = from.y
-		it.t0 = maxi(it.t0, now) if d0 > 0 else it.t0
-		it.reach = ds - d0
-		var m: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
-		it.run = it.pos + int(state.sim.run_of(it.lane)) if not m.is_empty() and m[0] == BeltSim.STRAIGHT else 0
-		early_stop_n += 1
-		var why := _hide_why(it.lane, it.pos, it.reach, it.v)
-		if why != 0:
-			_park(it)
-			_set_lat(it, why == 2)
-			parked += 1
-			return
-		_plan(it)
-
-	## One change: the item's new motion, and its record.
-	func _apply_one(uid: int, item: int, stack: int, key: int, pos: int, t0: int, v: int, reach: int, run: int) -> void:
-		var it: Item = state.items.get(uid)
-		var fresh_item := it == null
-		if fresh_item:
-			it = Item.new()
-			it.uid = uid
-			it.item_id = item
-			it.key = item
-			var a := ItemCards.turn_for(uid)
-			it.c = cos(a)
-			it.s = sin(a)
-			it.parked = true
-			it.waits = later_tick and not state.waiting.is_empty() and state.waiting.has(uid)
-			state.items[uid] = it
-		elif it.item_id != item:
-			it.item_id = item
-			_rekey(it, item)
-		state.kept.erase(it)
-		if it.vkeep:
-			# (--belt-verify-keep) Back within its window: drawn on from where it is (eased below).
-			it.vkeep = false
-			state.vkept.erase(it)
-			it.hide_at = -1.0
-			state.keeps_back += 1
-			_mark(it)
-		if hide_clear and not fresh_item and it.hide_at >= 0.0 and float(t0) > it.hide_at:
-			# (A take that was a guess, or a hand that missed: the item was to be gone by now and a newer change still
-			# places it, so it shows again.)
-			it.hide_at = -1.0
-			_mark(it)
-		if BeltLattice.turn_id and BeltLattice.item_turns:
-			# (turn_id) Turned by its number along its run, as the lattice's slot that has it (belt_lattice.gd _seed).
-			var nm: int = state.nums.get(uid, -1)
-			if nm >= 0 and nm != it.num:
-				it.num = nm
-				var na := ItemCards.lattice_turn(nm, BeltLattice.TURN_RUN)
-				it.c = cos(na)
-				it.s = sin(na)
-		var pos3 := it.from
-		if lod_split or fresh_item or it.parked:
-			var p_est := _point(key, float(pos))
-			pos3 = Vector3(p_est.x, p_est.y, p_est.z)
-		if it.key >= 0:
-			var cur_b := -1 if fresh_item or it.parked else ItemCards.band_of(it.key)
-			var dk := _desired_3d_key(it, pos3, cur_b)
-			if fresh_item and model_cap == 0:
-				var lk_f: Array = known.get(item, [])
-				if lk_f.is_empty() or bool(lk_f[1]):
-					dk = ItemCards.icon_key(item)
-			if dk != it.key:
-				if it.parked:
-					it.key = dk
-				else:
-					_rekey(it, dk)
-		_set_count(it, stack)
-		# (--belt-verify-ease) Where it is drawn now, to ease from (not on the lattice's lanes: they draw no item of
-		# their own). (The C++ draw's side-load slides first: the GDScript draw has none.)
-		var ease_try := verify_ease and not fresh_item and not it.parked and not it.hidden and it.hide_at < 0.0 \
-			and it.show_at <= fold_tick and not state.lat.has(key) and not state.lat.has(it.lane)
-		var ease_was := _at(it, fold_tick) if ease_try else Vector3.ZERO
-		it.lane = key
-		it.pos = pos
-		it.t0 = t0
-		it.v = v
-		it.reach = reach
-		it.run = run
-		_touch(it)
-		if fresh_item:
-			var st: float = float(_put_show.get(uid, -1))
-			if st < 0.0 and (drop_glide_on or drop_sim_on) and state.drop_handoffs.has(uid):
-				st = float(state.drop_handoffs[uid])
-			if st > fold_tick:
-				it.show_at = st
-		var why := _hide_why(key, pos, reach, v)
-		if why != 0:
-			if not it.parked:
-				_park(it)
-			_set_lat(it, why == 2)
-			parked += 1
-			return
-		if it.parked:
-			_unpark(it)
-		_plan(it)
-		if ease_try:
-			_ease(it, ease_was)
-
-	## (side-slide2's _motion_at, BeltDrawNative::_motion_at) Where the item's motion has it at drawn tick t: from
-	## (lane, pos) at t0, at v, at most reach, along its lanes (not clamped to its record's end, as _at is).
-	func _motion_at(it: Item, t: float) -> Vector3:
-		var d := clampf(float(it.v) * (t - float(it.t0)), 0.0, float(maxi(it.reach, 0))) if it.v > 0 else 0.0
-		var di := floori(d)
-		var q := _advance(it.lane, it.pos, di)
-		var a := _point(q.x, float(q.y))
-		if d - float(di) > 1e-6 and q.y > 0:
-			var b := _point(q.x, float(q.y) - 1.0)
-			var u := d - float(di)
-			return Vector3(lerpf(a.x, b.x, u), lerpf(a.y, b.y, u), lerpf(a.z, b.z, u))
-		return Vector3(a.x, a.y, a.z)
-
-	## (--belt-verify-ease, belt-predict P9; BeltDrawNative::_ease) The item, just planned from a correction, starts
-	## from `was` (where it was drawn) and comes onto its new motion with the offset easing out (smoothstep), at
-	## most ease_rate belt steps a tick (EASE_CAP at most) on top of its own motion, in ticks, so any frame rate
-	## draws it alike. Backwards while it moves it eases no faster than it moves (never back over the ground); past
-	## EASE_HOLD_BACK it holds still where it is drawn till its motion comes up to it. Standing, either way. Under
-	## EASE_MIN as it is; over ease_max it snaps. The record runs a lead past the ease, so no renewal cuts it short;
-	## its motion vectors are its record's.
-	func _ease(it: Item, was: Vector3) -> bool:
-		if it.hidden:
-			return false
-		for j in range(3, it.path.size(), 4):
-			if it.path[j] < 0.5:
-				return false
-		var t_start := fold_tick
-		var base0 := _motion_at(it, t_start)
-		var off := was - base0
-		var d := off.length() * 256.0
-		if d < EASE_MIN:
-			return false
-		if d > ease_max:
-			state.ease_snaps += 1
-			return false
-		var m: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
-		var st := float(m[2]) if m.size() > 2 else 0.0
-		if st <= 0.0:
-			st = 8.0
-		var r := maxf(1.0, minf(ease_rate * st, EASE_CAP))
-		var m1 := _motion_at(it, t_start + 1.0) - base0
-		var mg := Vector2(m1.x, m1.z)
-		var vm := mg.length() * 256.0
-		var dir := mg.normalized() if vm > 1e-6 else _dir(it.lane)
-		var along := (off.x * dir.x + off.z * dir.y) * 256.0
-		var back := vm > 0.5 and along > 0.5 * d
-		var hold := -1.0
-		var T: float
-		if back and d > EASE_HOLD_BACK:
-			var t := 0.25
-			while t <= 120.0:
-				var q := _motion_at(it, t_start + t) - was
-				if q.x * dir.x + q.z * dir.y >= 0.0:
-					hold = t
-					break
-				t += 0.25
-		if hold > 0.0:
-			T = hold
-			state.ease_holds += 1
-		elif back:
-			T = 1.5 * d / minf(r, vm)
-		else:
-			T = 1.5 * d / r
-		T = maxf(T, 2.0)
-		var D := T + (lead if lead_on else 0.0) + 1.0
-		var n := int(minf(MAX_POINTS - 1, maxf(2.0, ceilf(D))))
-		var path := PackedFloat32Array()
-		path.resize((n + 1) * 4)
-		for j in n + 1:
-			var sj := D * j / n
-			var q: Vector3
-			if hold > 0.0:
-				q = was if sj < T else _motion_at(it, t_start + sj)
-			else:
-				var g := clampf(sj / T, 0.0, 1.0)
-				var f := 1.0 - g * g * (3.0 - 2.0 * g)
-				q = _motion_at(it, t_start + sj) + off * f
-			path[j * 4] = q.x - was.x
-			path[j * 4 + 1] = q.y - was.y
-			path[j * 4 + 2] = q.z - was.z
-			path[j * 4 + 3] = 1.0
-		it.from = was
-		it.step = Vector3.ZERO
-		it.path = path
-		it.t_from = t_start
-		it.t_to = t_start + D
-		it.renew = it.t_to
-		state.renewing[it] = true
-		it.ease_end = t_start + T
-		state.eases += 1
-		_mark(it)
-		return true
-
-	## (--belt-verify-keep) Items kept after an unconfirmed going go once their window is over (their record hid them
-	## on that tick) or once out of view.
-	func _vkeep_sweep() -> void:
-		if state.vkept.is_empty():
-			return
-		for it: Item in state.vkept.keys():
-			if it.parked or fold_tick >= it.hide_at:
-				state.vkept.erase(it)
-				it.vkeep = false
-				state.keeps_expired += 1
-				_remove(it.uid)
-
-	## An item's record from its motion: standing; in a straight line as far as its straight run
-	## goes; or along its lanes' points.
-	func _plan(it: Item) -> void:
-		it.ease_end = -1.0
-		var p0 := _point(it.lane, it.pos)
-		it.from = Vector3(p0.x, p0.y, p0.z)
-		it.target = it.from
-		it.t_from = float(it.t0)
-		it.renew = -1.0
-		state.renewing.erase(it)
-		it.path = PackedFloat32Array()
-		it.hidden = p0.w < 0.5
-		_mark(it)
-		_touch(it)
-		# Past its lane's back end (a read pushed it back off the line): in the game it is on a lane
-		# behind, outside what is sent; hidden until it gets to the lane's entry, then on along it.
-		var lm: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
-		if not lm.is_empty() and it.pos > lm[1]:
-			it.hidden = true
-			it.step = Vector3.ZERO
-			var behind := it.pos - lm[1]
-			if it.v <= 0 or it.reach <= behind:
-				it.t_to = it.t_from
-				return
-			if not lead_on:
-				# (As before: hidden at the entry till it gets there, then made again.)
-				it.t_to = it.t_from + float(behind) / float(it.v)
-				it.renew = it.t_to
-				state.renewing[it] = true
-				return
-			_plan_path(it, mini(it.reach, behind + ceili(it.v * 2.0 * lead)))
-			return
-		if it.v <= 0 or it.reach <= 0:
-			it.step = Vector3.ZERO
-			it.t_to = it.t_from
-			return
-		# Straight: its straight run (lanes of one speed and direction ahead, the simulation's `run`)
-		# reaches as far as its motion does.
-		if not it.hidden and it.run >= it.reach and _straight_kind(it.lane):
-			var dir := _dir(it.lane)
-			var d := float(it.reach) / 256.0
-			it.step = Vector3(dir.x * d, 0.0, dir.y * d)
-			it.t_to = it.t_from + float(it.reach) / float(it.v)
-			return
-		# Otherwise the record covers what is cheap to draw, and is made again where that ends (Item.renew):
-		# to the end of its straight run, while it is under the ground (hidden), or across the curve it
-		# is on (points SPACING apart along the curve). (Paths through whole lines cost tens of points
-		# a change, most of a job on Zenith Test.)
-		var meta: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
-		var kind := meta[0] if not meta.is_empty() else BeltSim.OTHER
-		var d: int
-		if not it.hidden and it.run > 0 and kind == BeltSim.STRAIGHT:
-			d = mini(it.run, it.reach)
-		else:
-			d = mini(it.pos, it.reach)
-		if lead_on and d > 0 and d < it.reach and float(d) / float(it.v) < lead:
-			# That ends before the next job could make it again: on across where it ends.
-			_plan_path(it, mini(it.reach, maxi(d + ceili(it.v * lead), ceili(it.v * 2.0 * lead))))
-			return
-		if d <= 0:
-			# At its lane's end: on from the next lane's entry.
-			var nx: int = state.sim.next_of(it.lane)
-			if nx == 0 or not state.lanes.has(nx) or _plan_depth > 8:
-				it.step = Vector3.ZERO
-				it.t_to = it.t_from
-				return
-			it.lane = nx
-			it.pos = (state.lanes[nx] as PackedInt32Array)[1]
-			_plan_depth += 1
-			_plan(it)
-			_plan_depth -= 1
-			return
-		it.t_to = it.t_from + float(d) / float(it.v)
-		if kind == BeltSim.CURVE and not it.hidden:
-			var n := clampi(ceili(d / (SPACING * 256.0)), 1, MAX_POINTS - 1)
-			var path := PackedFloat32Array()
-			path.resize((n + 1) * 4)
-			for j in n + 1:
-				var q := _point(it.lane, it.pos - float(d) * j / n)
-				path[j * 4] = q.x - it.from.x
-				path[j * 4 + 1] = 0.0
-				path[j * 4 + 2] = q.z - it.from.z
-				path[j * 4 + 3] = q.w
-			it.path = path
-			it.step = Vector3.ZERO
-		else:
-			var dir := _dir(it.lane)
-			var dd := float(d) / 256.0
-			it.step = Vector3(dir.x * dd, 0.0, dir.y * dd)
-		if d < it.reach:
-			it.renew = it.t_to
-			state.renewing[it] = true
-
-	## A record along the item's line for `dist` (1/256) from where it is, through the lanes ahead:
-	## points SPACING apart (at most MAX_POINTS), each with where it shows (w >= 0.5: on a lane, not
-	## under the ground). Where that changes between two points their w are set so that the shader's
-	## blend of them crosses 0.5 just there: the item shows or hides at the lane's entry or end, not
-	## half a point early or late.
-	func _plan_path(it: Item, dist: int) -> void:
-		var n := clampi(ceili(dist / (SPACING * 256.0)), 1, MAX_POINTS - 1)
-		var piece := float(dist) / n
-		var path := PackedFloat32Array()
-		path.resize((n + 1) * 4)
-		var shows := PackedByteArray()
-		shows.resize(n + 1)
-		var at := PackedInt32Array()  # each point's lane position, and lane
-		at.resize(n + 1)
-		var keys := PackedInt64Array()
-		keys.resize(n + 1)
-		var any := false
-		for j in n + 1:
-			var q := _advance(it.lane, it.pos, roundi(piece * j))
-			var m: PackedInt32Array = state.lanes.get(q.x, PackedInt32Array())
-			var w := _point(q.x, q.y)
-			var on := w.w > 0.5 and not m.is_empty() and q.y <= m[1]
-			if not m.is_empty() and q.y > m[1]:
-				# (Past the lane's back: on the line its entry continues, so that it comes in at the entry.)
-				var inner := _point(q.x, float(maxi(m[1] - 32, 0)))
-				var back := Vector2(w.x - inner.x, w.z - inner.z).normalized() * (float(q.y - m[1]) / 256.0)
-				w.x += back.x
-				w.z += back.y
-			path[j * 4] = w.x - it.from.x
-			path[j * 4 + 1] = 0.0
-			path[j * 4 + 2] = w.z - it.from.z
-			path[j * 4 + 3] = 1.0 if on else 0.0
-			shows[j] = 1 if on else 0
-			at[j] = q.y
-			keys[j] = q.x
-			any = any or on
-		for j in n:
-			if shows[j] == shows[j + 1]:
-				continue
-			# Where between the two it changes: at its lane's entry (from past its back) or end.
-			var m: PackedInt32Array = state.lanes.get(keys[j], PackedInt32Array())
-			var b := float(at[j] - m[1]) if not m.is_empty() and at[j] > m[1] else float(at[j])
-			var f := clampf(b / piece, 0.0, 1.0)
-			if shows[j] == 1:
-				path[j * 4 + 3] = 0.5 + f
-				path[(j + 1) * 4 + 3] = f - 0.5
-			else:
-				path[j * 4 + 3] = 0.5 - f
-				path[(j + 1) * 4 + 3] = 1.5 - f
-		it.t_to = it.t_from + float(dist) / float(it.v)
-		it.step = Vector3.ZERO
-		it.hidden = not any
-		it.path = path if any else PackedFloat32Array()
-		if dist < it.reach:
-			it.renew = it.t_to
-			state.renewing[it] = true
-
-	func _straight_kind(key: int) -> bool:
-		var m: PackedInt32Array = state.lanes.get(key, PackedInt32Array())
-		return not m.is_empty() and m[0] != BeltSim.CURVE and m[0] != BeltSim.UG_HIDDEN
-
-	func _dir(key: int) -> Vector2:
-		var m: PackedInt32Array = state.lanes.get(key, PackedInt32Array())
-		if m.is_empty():
-			return Vector2.ZERO
-		return Vector2(m[3] - m[7], m[4] - m[8]).normalized()
-
-	## Records whose motion goes on past their end are made again from where their item is now.
-	func _renew() -> void:
-		if state.renewing.is_empty():
-			return
-		var now := floori(fold_tick)
-		for it: Item in state.renewing.keys():
-			if it.renew < 0.0 or fold_tick + (lead if lead_on else 0.0) < it.renew:
-				continue
-			var d := it.v * (now - it.t0)
-			if d >= it.reach or it.v <= 0:
-				state.renewing.erase(it)
-				continue
-			if d <= 0:
-				continue
-			var at := _advance(it.lane, it.pos, d)
-			it.lane = at.x
-			it.pos = at.y
-			it.reach -= d
-			var m: PackedInt32Array = state.lanes.get(it.lane, PackedInt32Array())
-			it.run = it.pos + int(state.sim.run_of(it.lane)) if not m.is_empty() and m[0] == BeltSim.STRAIGHT else 0
-			it.t0 = now
-			_plan(it)
-			renewed += 1
-
-	## Items kept for their chunk's far icons go once the icons exist (or after KEEP_UPDATES).
-	## (far_hold) Once a far icon is drawn on their belt's tile, else as hold_drop says.
-	func _keep_or_drop() -> void:
-		state.held_chunks = {}
-		state.kept_chunks = {}
-		if state.kept.is_empty():
-			return
-		for it: Item in state.kept.keys():
-			var c: Vector2i = state.kept[it]
-			it.kept += 1
-			var go: bool
-			if far_hold:
-				var built := far_built != null and (far_built as Dictionary).has(c)
-				var known := far_tiles.has(c)
-				var icon := built and known and has_tile(far_tiles[c], tile_key(floori(it.from.x), floori(it.from.z)))
-				var sq := state.square
-				var inside := sq.z >= 0.0 and absf(it.from.x - sq.x) <= sq.z and absf(it.from.z - sq.y) <= sq.z
-				go = hold_drop(far_built != null, icon, inside, now_msec - it.kept_at)
-				if not go:
-					state.kept_chunks[c] = true
-					if not built:
-						state.held_chunks[c] = true
-			else:
-				go = it.kept > KEEP_UPDATES or far_built == null or (far_built as Dictionary).has(c)
-				if not go:
-					state.held_chunks[c] = true
-			if go:
-				state.kept.erase(it)
-				_remove(it.uid)
 
 	## (far_hold) A kept item goes: far icons off, a far icon drawn on its belt's tile, its spot back in the square
 	## (the simulation draws its lane again) or kept KEEP_HOLD_MSEC. BeltDrawNative::_keep_or_drop does the same.
@@ -4250,452 +2662,17 @@ class Job:
 	static func tile_key(x: int, y: int) -> int:
 		return ((x & 0xffffffff) << 32) ^ (y & 0xffffffff)
 
-	## Where an item's record has it at tick t (straight or along its path).
-	func _at(it: Item, t: float) -> Vector3:
-		var g := 1.0 if it.t_to <= it.t_from else clampf((t - it.t_from) / (it.t_to - it.t_from), 0.0, 1.0)
-		if it.path.is_empty():
-			return it.from + it.step * g
-		var o := BeltPaths.path_at(it.path, g)
-		return it.from + Vector3(o.x, o.y, o.z)
-
-	func _remove(uid: int) -> void:
-		state.nums.erase(uid)
-		var it: Item = state.items.get(uid)
-		if it == null:
-			return
-		if dump != null:
-			dump_gone.append(uid)
-		_unplace(it)
-		state.items.erase(uid)
-		state.pathed.erase(it)
-		_free_path(it)
-		state.renewing.erase(it)
-		state.kept.erase(it)
-		state.vkept.erase(it)
-		state.lat_items.erase(it)
-
-	func _free_path(it: Item) -> void:
-		if it.path_at < 0:
-			return
-		var list: Array = state.path_free.get(it.path_cap, [])
-		list.append(it.path_at)
-		state.path_free[it.path_cap] = list
-		it.path_at = -1
-		it.path_cap = 0
-
-	func _mark(it: Item) -> void:
-		if not it.dirty:
-			it.dirty = true
-			state.dirty.append(it)
-
-	func _set_count(it: Item, n: int) -> void:
-		n = clampi(n, 1, MAX_STACK)
-		it.count = n
-		if it.slot < 0 or it.layers.size() == n - 1:
-			return
-		var kind: Kind = state.kinds[it.key]
-		while it.layers.size() > n - 1:
-			var gone: Layer = it.layers.pop_back()
-			kind.slots[gone.slot] = null
-			kind.free.append(gone.slot)
-			kind.emptied.append(gone.slot)
-			gone.slot = -1
-		while it.layers.size() < n - 1:
-			var layer := Layer.new()
-			layer.it = it
-			layer.k = it.layers.size() + 1
-			_put(kind, layer)
-			it.layers.append(layer)
-
-	func _place(it: Item) -> void:
-		var kind: Kind = state.kinds.get(it.key)
-		if kind == null:
-			kind = Kind.new()
-			state.kinds[it.key] = kind
-		_put(kind, it)
-
-	## The camera leading the cap turned it on or off, moved or turned enough since the cap was worked out.
-	func _cam_moved() -> bool:
-		if cam_led != state.capped_cam:
-			return true
-		return cam_led and (cam_pos.distance_squared_to(state.capped_cam_pos) > VIEW_STEP * VIEW_STEP or cam_dir.dot(state.capped_cam_dir) < VIEW_TURN)
-
-	## Settings → Items in 3D: the model_cap items nearest the square's centre stay models, the others
-	## of items that have a model are drawn as their icons; near the edge within CAP_SLACK they keep
-	## their look, so they don't flip back and forth. With the camera leading (cam_led): only items in
-	## its view count, nearest the camera first, so an add-on's camera away from the character, first
-	## person or the remote view spend the models on what is on screen; items behind it or off to the
-	## side are icons.
-	func _desired_3d_key(it: Item, pos: Vector3, cur_band: int) -> int:
-		var mk := _model_key(it)
-		if not lod_split:
-			return mk
-		var look: Array = known.get(it.item_id, [])
-		if not look.is_empty() and not bool(look[1]):
-			return mk
-		return ItemCards.band_key(mk, BeltLattice.band_for_dist(it.uid, pos.distance_to(lod_anchor), lod_d1, lod_d2, lod_jit, cur_band))
 
 
-	func _cap_models() -> void:
-		sim_3d = 0
-		sim_eligible = 0
-		var lat_cap_coord := BeltLattice.on and BeltLattice.model_cap_near
-		if model_cap == 0:
-			state.sim_cap_d2 = PackedFloat32Array()
-			for uid in state.items:
-				var it: Item = state.items[uid]
-				var look: Array = known.get(it.item_id, [])
-				var icon_only := not look.is_empty() and not bool(look[1])
-				var target := _model_key(it) if icon_only else ItemCards.icon_key(it.item_id)
-				if it.key != target:
-					_rekey(it, target)
-				if not icon_only and not it.parked and (not lat_cap_coord or not state.lat.has(it.lane)):
-					sim_eligible += 1
-			return
-		if model_cap < 0:
-			state.sim_cap_d2 = PackedFloat32Array()
-			for uid in state.items:
-				var it: Item = state.items[uid]
-				var look: Array = known.get(it.item_id, [])
-				var icon_only := not look.is_empty() and not bool(look[1])
-				if icon_only:
-					var mk := _model_key(it)
-					if it.key != mk:
-						_rekey(it, mk)
-					continue
-				if it.parked:
-					if it.key < 0:
-						it.key = it.item_id
-					continue
-				var dk := _desired_3d_key(it, _at(it, fold_tick) if band_sweep else it.from, ItemCards.band_of(it.key) if it.key >= 0 else -1)
-				if it.key != dk:
-					_rekey(it, dk)
-				if not state.lat.has(it.lane):
-					sim_eligible += 1
-					sim_3d += 1
-			return
-		var c := Vector2(state.square.x, state.square.y)
-		var sel: Array = []
-		var dists := PackedFloat32Array()
-		var order := PackedFloat32Array()
-		var models := PackedByteArray()
-		var lat_keep := lat_limit_d2 if (lat_limit_d2 == INF or lat_limit_d2 < 0.0) else pow(sqrt(lat_limit_d2) + CAP_SLACK, 2.0)
-		for uid in state.items:
-			var it: Item = state.items[uid]
-			var look: Array = known.get(it.item_id, [])
-			if not look.is_empty() and not bool(look[1]):
-				var mk := _model_key(it)
-				if it.key != mk:
-					_rekey(it, mk)
-				continue
-			if it.parked:
-				continue
-			var was_3d := it.key >= 0
-			var at := _at(it, fold_tick) if band_sweep else it.from  # (where it is now: a straight run's record starts far back)
-			var d2: float
-			if cam_led:
-				# A model already keeps its look a little further outside the view too.
-				d2 = ViewPriority.view_distance_sq(at, cam_pos, cam_planes, ViewPriority.MARGIN + (CAP_SLACK if was_3d else 0.0))
-			else:
-				d2 = c.distance_squared_to(Vector2(at.x, at.z))
-			if lat_cap_coord and state.lat.has(it.lane):
-				var want_lat := d2 < INF and d2 <= (lat_keep if was_3d else lat_limit_d2)
-				var target_lat := _desired_3d_key(it, at, ItemCards.band_of(it.key) if was_3d else -1) if want_lat else ItemCards.icon_key(it.item_id)
-				if it.key != target_lat:
-					_rekey(it, target_lat)
-				continue
-			sim_eligible += 1
-			sel.append(it)
-			models.append(1 if was_3d else 0)
-			dists.append(d2)
-			if d2 < INF:
-				order.append(d2)
-		order.sort()
-		state.sim_cap_d2 = order
-		if sel.is_empty():
-			return
-		var limit := INF
-		if sim_cap < order.size():
-			limit = order[maxi(sim_cap - 1, 0)] if sim_cap > 0 else -1.0
-		var keep := limit if (limit == INF or limit < 0.0) else pow(sqrt(limit) + CAP_SLACK, 2.0)
-		for i in sel.size():
-			var it: Item = sel[i]
-			var was_3d := models[i] == 1
-			var d2 := dists[i]
-			var want := d2 < INF and d2 <= (keep if was_3d else limit)
-			if want:
-				sim_3d += 1
-			var target := _desired_3d_key(it, _at(it, fold_tick) if band_sweep else it.from, ItemCards.band_of(it.key) if was_3d else -1) if want else ItemCards.icon_key(it.item_id)
-			if it.key != target:
-				_rekey(it, target)
+var _v2_spoil_ver := -1
 
-	## The kind an item is drawn as a model by: its item with the variant of its model (the main thread's look
-	## of it, known's 4th: how many) that who it is picks, as its turn is (its number along its run, else its
-	## unique id; ItemCards.lattice_variant, as a packed lane's slots), so it keeps it while it travels.
-	func _model_key(it: Item) -> int:
-		var look: Array = known.get(it.item_id, [])
-		var n := int(look[3]) if look.size() > 3 else 0
-		if n < 2:
-			return it.item_id
-		var v := ItemCards.lattice_variant(it.num, BeltLattice.TURN_RUN, n) if it.num >= 0 else ItemCards.lattice_variant(it.uid, 0, n)
-		return it.item_id + v * ItemCards.VARIANT_STEP
-
-	## (band_sweep) A slice of the items: a model whose distance band is no longer where it is now takes the
-	## band's kind (hysteresis in band_for_dist). Items past Items in 3D's cap (icons) and parked ones are left
-	## to _cap_models and their planning.
-	func _sweep_bands() -> void:
-		if state.band_i >= state.band_list.size():
-			state.band_list = state.items.values()
-			state.band_i = 0
-		var total := state.band_list.size()
-		var n := mini(total - state.band_i, maxi(BAND_SWEEP_MIN, ceili(float(total) / BAND_SWEEP_JOBS)))
-		for j in n:
-			var it: Item = state.band_list[state.band_i + j]
-			if it.parked or it.key < 0 or state.items.get(it.uid) != it:
-				continue
-			var dk := _desired_3d_key(it, _at(it, fold_tick), ItemCards.band_of(it.key))
-			if dk != it.key:
-				_rekey(it, dk)
-		state.band_i += n
-		if state.band_i >= total:
-			state.band_list = []
-			state.band_i = 0
-
-	func _rekey(it: Item, key: int) -> void:
-		if it.parked:
-			it.key = key
-			return
-		var n := it.count
-		_unplace(it)
-		it.key = key
-		_place(it)
-		it.count = 1
-		_set_count(it, n)
-		_mark(it)
-
-	func _put(kind: Kind, e) -> void:
-		if kind.free.is_empty():
-			e.slot = kind.slots.size()
-			kind.slots.append(e)
-		else:
-			e.slot = kind.free.pop_back()
-			kind.slots[e.slot] = e
-		kind.fresh.append(e)
-
-	func _unplace(it: Item) -> void:
-		var kind: Kind = state.kinds.get(it.key)
-		if kind == null:
-			return
-		for e in [it] + it.layers:
-			if e.slot < 0:
-				continue
-			kind.slots[e.slot] = null
-			kind.free.append(e.slot)
-			kind.emptied.append(e.slot)
-			e.slot = -1
-		it.layers = []
-
-	## Writes the records: new slots whole, emptied ones hidden, items whose motion changed, and every
-	## item along a path (the paths' texture is made again each job).
-	func _write() -> void:
-		var recs := state.records
-		_writes += 1
-		var writing := _writes
-		var batch: Array = []
-		for it: Item in state.dirty:
-			if it.path.is_empty() or state.items.get(it.uid) != it:
-				state.pathed.erase(it)
-				_free_path(it)
-				continue
-			state.pathed[it] = true
-			# Its points into a run of the paths' texture (its own if it fits).
-			var k := it.path.size() / 4
-			if it.path_at < 0 or it.path_cap < k:
-				_free_path(it)
-				var cap := 8
-				while cap < k:
-					cap *= 2
-				var list: Array = state.path_free.get(cap, [])
-				if not list.is_empty():
-					it.path_at = list.pop_back()
-				elif state.path_top + cap <= PATH_WIDTH * MAX_ROWS:
-					it.path_at = state.path_top
-					state.path_top += cap
-					if state.path_tex.size() < state.path_top * 4:
-						var rows := 1
-						while rows * PATH_WIDTH < state.path_top:
-							rows *= 2
-						state.path_tex.resize(rows * PATH_WIDTH * 4)
-				it.path_cap = cap if it.path_at >= 0 else 0
-			it.code = 0.0
-			if it.path_at >= 0:
-				var o := it.path_at * 4
-				for q in it.path.size():
-					state.path_tex[o + q] = it.path[q]
-				it.code = 1.0 + it.path_at * 64 + (k - 2)
-				state.path_dirty = true
-			it.code_at = writing
-		for item_id in state.kinds:
-			var kind: Kind = state.kinds[item_id]
-			var lk := BeltLattice._look_key(int(item_id))
-			var look: Array = known.get(lk, [])
-			var relooked := relook.has(lk)
-			if full or relooked:
-				kind.known = false
-			if not kind.known and not look.is_empty():
-				kind.known = true
-				kind.lift = look[0]
-				kind.pile = float(look[2]) if look.size() > 2 else 0.07
-				kind.fresh = kind.slots.filter(func(e) -> bool: return e != null)
-			_compact(kind)
-			var n := kind.slots.size()
-			if n > kind.cap or kind.base < 0:
-				var cap := BeltRecords.MIN_RUN
-				while cap < maxi(n, kind.cap * 2):
-					cap *= 2
-				var base := recs.alloc(cap)
-				if kind.base >= 0:
-					recs.copy(kind.base, base, kind.cap)
-					recs.release(kind.base, kind.cap)
-				for i in range(kind.cap, cap):
-					recs.hide(base + i)
-				kind.base = base
-				kind.cap = cap
-			if not kind.known:
-				if not unknown.has(lk):
-					unknown.append(lk)
-				continue
-			for i in kind.emptied:
-				if i < kind.cap:
-					recs.hide(kind.base + i)
-			kind.emptied.clear()
-			for e in kind.fresh:
-				if e.slot >= 0:
-					batch.append(e)
-			kind.fresh.clear()
-			var told := Vector3i(kind.base, n, kind.cap)
-			if full or relooked or told != kind.told:
-				kind.told = told
-				written.append([item_id, kind.base, n, kind.cap])
-		for it: Item in state.dirty:
-			it.dirty = false
-			if it.slot < 0:
-				continue
-			var kind: Kind = state.kinds.get(it.key)
-			if kind == null or not kind.known:
-				continue
-			batch.append(it)
-			if not pile_one:
-				batch.append_array(it.layers)
-			# (Else its pile's copies point at its record: nothing to write when it moves.)
-		state.dirty = []
-		_records(batch, writing)
-		if state.path_dirty and not state.path_tex.is_empty():
-			state.path_dirty = false
-			paths = Image.create_from_data(PATH_WIDTH, state.path_tex.size() / 4 / PATH_WIDTH, false, Image.FORMAT_RGBAF,
-				state.path_tex.to_byte_array())
-		pages = recs.take_pages()
-
-	## Slots' records: an item's motion, turn and lift; a pile's copy (Layer) only points at its item's
-	## record (texel 3: the item's slot from its own, its step k in the pile, the kind's pile step) and
-	## holds its own turn (texel 2), written once when it is placed: the shader lifts it by k.
-	func _records(batch: Array, writing: int) -> void:
-		var recs := state.records
-		var d := recs.data
-		recs.data = PackedFloat32Array()
-		var base := recs.base
-		var dirty := recs.dirty
-		var per_page := recs.per_page
-		var n := 0
-		for e in batch:
-			if e.slot < 0 or e.stamp == writing:
-				continue
-			e.stamp = writing
-			n += 1
-			var it: Item = e if e is Item else (e as Layer).it
-			var kind: Kind = state.kinds[it.key]
-			var r: int = kind.base + e.slot
-			var o := r * BeltRecords.FLOATS
-			if e is Layer and pile_one:
-				# (Its own turn in texel 2: ItemCards.turn_for(uid, k), cards and blocks too.)
-				for q in BeltRecords.FLOATS:
-					d[o + q] = 0.0
-				var a := atan2(it.s, it.c) + PILE_TURN * (e as Layer).k
-				d[o + 8] = cos(a)
-				d[o + 9] = sin(a)
-				d[o + 12] = float(it.slot - e.slot)
-				d[o + 13] = float((e as Layer).k)
-				d[o + 14] = kind.pile
-				dirty[r / per_page] = true
-				continue
-			# Every item turns, models, icon cards and blocks alike (ItemCards.turn_for): a lone card
-			# left square stood straight beside turned models and the far icons (owner).
-			var c := it.c
-			var s := it.s
-			var lift := kind.lift.y + LAYER_STEP * (it.uid % LAYERS)
-			if e is Layer:
-				# (--belt-draw-pile=off: the copy's own record, a step higher and turned PILE_TURN more each.)
-				lift += kind.pile * (e as Layer).k
-				var a := atan2(it.s, it.c) + PILE_TURN * (e as Layer).k
-				c = cos(a)
-				s = sin(a)
-			var code := 0.0
-			var lat_stand_edge: bool = it.v == 0 and it.pos < 4 and state.lat.has(it.lane)
-			if it.hidden or lat_stand_edge or (it.hide_at >= 0.0 and it.show_at >= 0.0 and it.hide_at <= it.show_at):
-				code = BeltRecords.HIDDEN
-			elif not it.path.is_empty():
-				code = it.code
-			d[o] = it.from.x
-			d[o + 1] = it.from.y
-			d[o + 2] = it.from.z
-			d[o + 3] = it.t_from - base
-			d[o + 4] = it.step.x
-			d[o + 5] = it.step.y
-			d[o + 6] = it.step.z
-			d[o + 7] = it.t_to - base
-			d[o + 8] = c
-			d[o + 9] = s
-			d[o + 10] = lift
-			d[o + 11] = code
-			d[o + 12] = 0.0
-			d[o + 13] = 0.0
-			d[o + 14] = 0.0
-			d[o + 15] = it.hide_at - base if it.hide_at >= 0.0 else (base - it.show_at if it.show_at >= 0.0 else 0.0)
-			dirty[r / per_page] = true
-			if dump != null and e is Item:
-				dump_ids.append_array(PackedInt64Array([it.uid, it.item_id, it.count, it.lane, it.pos, it.t0, it.v, it.reach]))
-				dump_recs.append_array(d.slice(o, o + BeltRecords.FLOATS))
-		records_written += n
-		recs.data = d
-
-	func _compact(kind: Kind) -> void:
-		while not kind.slots.is_empty() and kind.slots.back() == null:
-			kind.slots.pop_back()
-		var n := kind.slots.size()
-		if n == 0:
-			kind.slots.clear()
-			kind.fresh.clear()
-			kind.free.clear()
-			kind.emptied.clear()
-			return
-		var fn := kind.free.size()
-		if fn > 16 and fn * 2 > n:
-			var packed := []
-			for e in kind.slots:
-				if e != null:
-					e.slot = packed.size()
-					packed.append(e)
-			kind.slots = packed
-			kind.fresh = packed.duplicate()
-			kind.free.clear()
-			kind.emptied.clear()
-			return
-		if kind.free.size() > 0:
-			var kept: Array[int] = []
-			for i in kind.free:
-				if i < n:
-					kept.append(i)
-			kind.free = kept
+func _sync_v2_spoil_protos() -> void:
+	if _v2 == null or protos == null:
+		return
+	if _v2_spoil_ver == protos.items_version:
+		return
+	_v2_spoil_ver = protos.items_version
+	_v2.set_spoil_protos(protos.item_spoil)
 
 
 var protos: ProtoDB:
@@ -4704,13 +2681,20 @@ var protos: ProtoDB:
 		_cards.protos = value
 		_lat_cards.protos = value
 		_drop_cards.protos = value
+		if _v2_draw != null:
+			_v2_draw.set("protos", value)
+		_v2_spoil_ver = -1
+		_sync_v2_spoil_protos()
 
 ## world.gd (main.gd sets it; lanes come from the bridge now, so nothing is read from it).
 var world = null
 ## ui_model.eprops (main.gd sets it): inserter prototype pickup/drop offsets (ip, id) and belt stack size (mbs).
 var eprops := {}
+const HSW_SENT_CAP := 4096
 var _hsw_ins_sent := {}
 var _hsw_del := PackedInt64Array()
+var _hsw_v2_ins_sent := {}
+var _hsw_v2_del := PackedInt64Array()
 
 ## (The debug menu's update overlays, update_overlay.gd) Called with each job once it is applied: no job runs
 ## then, the one moment the main thread may read the simulation's and the lattice's state. Reads only. Unset
@@ -4843,6 +2827,17 @@ var _far_ver := -3
 ## default): only when they changed.
 static var skip_same := true
 var _ho_last: Array = []  # what lanes.hand_over was last given
+## --belt-v2-gpu-mv-uid=on|off (Experimental, owner belt-v2, grad 0.3.4, default on): UID-stable MultiMesh MV indices.
+static var v2_gpu_mv_uid := true
+var _seam_last_draw: Node = null
+var _seam_last_outer := Vector3(0.0, 0.0, -1.0)
+var _seam_last_held: Dictionary = {}
+var _seam_last_chunk_n := -1
+var _seam_last_vis_cnt := -1
+var _seam_last_vis_sum := 0
+var _seam_last_vis_xor := 0
+var _seam_last_ready := PackedInt32Array()
+var _seam_last_active := false
 var _lat_on_set := -1.0
 var _sent_view_rect := Vector4(-1.0e6, -1.0e6, 1.0e6, 1.0e6)
 var _rewrite := false
@@ -4850,7 +2845,22 @@ var _relook := {}  # (--belt-draw-relook) look keys whose look changed: their ki
 ## Items are drawn on the game's clock (the messages' ticks, run on at its measured rate), one gap
 ## between updates and a margin for the jobs behind it.
 var _clock := GameClock.new()
+## (--belt-engine=v2) Belt v2's adapter and router (belt_v2_adapter.gd): one a surface (made again at reset()); null
+## with v1 (the default), and then none of it runs.
+var _v2: BeltV2 = null
+## (--belt-engine=v2) Belt v2's drawing (belt_lines_draw.gd, PROGRESS.md#belt-v2-m1): the items of the lines on v2,
+## placed every frame after the engine is stepped; v1 draws the rest. null with v1.
+var _v2_draw: Node = null
+var _gap_dump := []  # (--belt-v2-gap-dump=<x>,<y>,<tick0>,<tick1>, repeatable: PackedFloat64Array each)
+var _v2_drop_wait: Array = []  # (M2) Z flights landed on a lane on v2, waiting for the bridge's put: [flight id, item, msec, where]
+var _v2_draw_gen := -1  # the adapter's generation the drawing was last attached at (line ids change with it)
+var _v2_draw_inset := -1.0  # the lane offset its pieces were given at
+var _v2_draw_height := -1.0
+var _v2_last_presented_sq := Vector3(0.0, 0.0, -1.0)
+var _v2_capture_eng: Object = null
+var _v2_last_draw: Object = null
 var _drawn := -1.0
+var _surface_tick := -1.0
 var _job_ticks := 1.0
 ## (--belt-clock-margin=smooth) The jobs' slow estimate and the margin's gentle step.
 var _cm := BeltClockMargin.new()
@@ -4928,6 +2938,9 @@ var stats := {"frames": 0, "main_usec": 0, "jobs": 0, "worker_usec": 0, "worst_j
 ## ticks msec; 0 while it hasn't (--stutter-probe's JOIN line).
 var load_done_msec := 0
 var _load_seen := false
+## --belt-truth-ready-strict=on|off (default on): _truth_ready() requires Bridge.world_ready, non-empty
+## world.chunks with no dirty/building/terrain chunk queues, and (for v2) BeltLinesDraw first capture drawn.
+static var truth_ready_strict := Switches.on("--belt-truth-ready-strict")
 
 
 var _prof_detail := false
@@ -4958,6 +2971,15 @@ func _prof_ema_add(k: String, ms: float) -> void:
 ## Main-thread time by part of _apply into world.prof (--stutter-probe shows them as w_bi_<key>; kept
 ## only while it runs).
 func _prof(key: String, t0: int) -> void:
+	if _v2 == null and _truth == null and not Probing.on:
+		return  # (v1 with nothing watching: no string work)
+	if key.begins_with("v2_"):
+		var us := Time.get_ticks_usec() - t0
+		if key in V2_TOP:
+			_v2_acc_us += us
+		_v2_acc[key] = int(_v2_acc.get(key, 0)) + us
+	if _truth != null:
+		_truth.part(key, Time.get_ticks_usec() - t0)  # (the truth log's per-frame parts, `p`)
 	if Probing.on and world != null and "prof" in world:
 		world.prof["bi_" + key] = int(world.prof.get("bi_" + key, 0)) + Time.get_ticks_usec() - t0
 
@@ -4965,6 +2987,9 @@ func _prof(key: String, t0: int) -> void:
 ## The drawing's toggles from the command line (Job.ahead, gone_order, lead_on, State.head_move: all
 ## on by default; docs/RUNNING.md). The replays read the same.
 static func read_flags(args: PackedStringArray) -> void:
+	Job._verify_hand_live = null
+	Job._verify_hand_args = args
+	Job._verify_hand_args_gen = Switches.args_gen()
 	for a in args:
 		if a.begins_with("--belt-sim-ahead="):
 			Job.ahead_auto = a.substr(17) == "auto"
@@ -5024,6 +3049,9 @@ static func read_flags(args: PackedStringArray) -> void:
 			Job.walk_handover = wh_v != "off" and wh_v != "false" and wh_v != "0"
 		elif a.begins_with("--belt-sim-read-skip-same="):
 			Job.read_skip_same = a.substr(26) != "off"
+		elif a.begins_with("--belt-v2-gpu-mv-uid="):
+			var gmu_v := a.substr(21).to_lower()
+			v2_gpu_mv_uid = gmu_v != "off" and gmu_v != "false" and gmu_v != "0"
 		elif a.begins_with("--belt-sim-take-first="):
 			Job.take_first = a.substr(22) != "off"
 		elif a.begins_with("--belt-sim-take-line="):
@@ -5302,11 +3330,6 @@ static func read_flags(args: PackedStringArray) -> void:
 		elif a.begins_with("--belt-sim-hand-dedup="):
 			var hd_v := a.substr(22).to_lower()
 			Job.hand_dedup = hd_v == "on" or hd_v == "true" or hd_v == "1"
-		elif a == "--belt-verify-hand":
-			Job.verify_hand = true
-		elif a.begins_with("--belt-verify-hand="):
-			var vh_v := a.substr(19).to_lower()
-			Job.verify_hand = vh_v == "on" or vh_v == "true" or vh_v == "1"
 		elif a == "--belt-verify-drill-drift":
 			Job.drill_drift = true
 			BeltPredict.drill_drift = true
@@ -5400,7 +3423,7 @@ const LIVE_VERIFY := [
 	["mv_dirty_range", "MV dirty-page range scan", "Evaluate only touched page slot ranges (plus pile copies and moving slots) in BeltMvNative page-dirty passes (--belt-mv-dirty-range, off by default)"],
 	["walk_handover", "Walk handover", "Newly-loaded walking lanes spawn initial items at the drawn tick and keep far icons / kept items until snapshots apply (--belt-walk-handover, off by default)"],
 	["hand_dedup", "Hand put/take dedup", "Deduplicate re-sent hand put UIDs and overlapping spatial takes within 1 tick across a 600-tick window (--belt-sim-hand-dedup, off by default)"],
-	["verify_hand", "Hand puts (hsw)", "Bypass bridge belt reads around inserters using hand swing forecasts (--belt-verify-hand, off by default)"],
+	["verify_hand", "Hand puts (hsw)", "Bypass bridge belt reads around inserters using hand swing forecasts (--belt-verify-hand, on by default on Belt v2, off on v1)"],
 	["drill_drift", "Drill sv drift check", "Compare drill sv (count, front) against the simulation at the check tick and queue rate-limited bre asks on drift (--belt-verify-drill-drift, off by default)"],
 	["split_pack_fix", "Split & pack read fix", "Preserve < GAP spacing and skip phantom aging/flow on packed splitter-fed lanes, sleep held SPLIT_IN inputs, and wait briefly on recent untracked sxp rows (--belt-sim-split-pack-fix, off by default)"],
 	["packed_stabilize", "Stabilize packed reads", "Re-key matching full packed single-kind slices in place and reject whole-gap _shift_packed cascades beyond the lane (--belt-sim-packed-stabilize, off by default)"],
@@ -5416,9 +3439,29 @@ const NATIVE_ONLY := ["verify_exact", "verify_cert", "read_age_safe", "pull_fill
 static var _wb_cr_active := false
 
 
+var _bridge_node_override: Node = null
+
+
 static func _bridge_node() -> Node:
 	var ml: MainLoop = Engine.get_main_loop()
 	return (ml as SceneTree).root.get_node_or_null("Bridge") if ml is SceneTree else null
+
+
+func _instance_bridge_node() -> Node:
+	if _bridge_node_override != null and is_instance_valid(_bridge_node_override):
+		return _bridge_node_override
+	return _bridge_node()
+
+
+## Single shared effective hand-forecast (`hp` / `hsw`) capability check for BeltItems (`Job.verify_hand` / `handle()`).
+func effective_verify_hand() -> bool:
+	var br := _instance_bridge_node()
+	var br_ok := true
+	if br != null and "peer_hand_supported" in br:
+		br_ok = bool(br.get("peer_hand_supported"))
+	var peer_ok := (not old_bridge_seen) and br_ok
+	var arg_list: PackedStringArray = Job._verify_hand_args if (Job._verify_hand_args is PackedStringArray and Job._verify_hand_args_gen == Switches.args_gen()) else Switches.args()
+	return BeltV2.effective_verify_hand(arg_list, peer_ok, Job._verify_hand_live)
 ## (ahead_auto off) The fixed lead: the command line's --belt-sim-ahead=N, else AHEAD.
 static var _ahead_fixed := AHEAD
 ## Changes from the menu waiting for the next job's start (_take_live): a running job (on a worker thread)
@@ -5592,6 +3635,7 @@ func _take_live() -> void:
 				Job.mv_dirty_range = on
 				BeltMv.dirty_range = on
 				if _mv != null and _mv._native != null and _mv._native.has_method(&"set_dirty_range"):
+					_mv.finish_pending()
 					_mv._native.call("set_dirty_range", on)
 			"walk_handover":
 				Job.walk_handover = on
@@ -5619,6 +3663,8 @@ func _take_live() -> void:
 				if not on:
 					_hsw_ins_sent.clear()
 					_hsw_del.clear()
+					_hsw_v2_ins_sent.clear()
+					_hsw_v2_del.clear()
 			"drill_drift":
 				Job.drill_drift = on
 				BeltPredict.drill_drift = on
@@ -5657,7 +3703,7 @@ func _take_live() -> void:
 static func refuse_native_only() -> PackedStringArray:
 	var off := PackedStringArray()
 	NativeLibrary.ensure()
-	if ClassDB.class_exists(NATIVE_SIM) and not State.force_gd and not State.walk_needs_gd():
+	if ClassDB.class_exists(NATIVE_SIM) and not State.force_gd:
 		return off
 	if BeltGroups.exact_on:
 		BeltGroups.exact_on = false
@@ -5745,7 +3791,22 @@ func _ready() -> void:
 	_sync = _sync or Switches.has("--belt-items-sync") or Engine.get_write_movie_path() != ""
 	_lockstep_setup(Switches.args())
 	Job.debug = Switches.has("--belt-sim-debug")
+	BeltV2.read_flags(Switches.args())
 	read_flags(Switches.args())
+	BeltLinesDraw.read_flags(Switches.args())
+	for ga in Switches.args():
+		if ga.begins_with("--belt-v2-gap-dump="):
+			var gp := ga.substr(19).split(",")
+			if gp.size() == 4:
+				_gap_dump.append(PackedFloat64Array([float(gp[0]), float(gp[1]), float(gp[2]), float(gp[3])]))
+			elif gp.size() == 5:
+				# (x, y, tick0, tick1, uid: that one item's record every frame in the window, drawn or not)
+				_gap_dump.append(PackedFloat64Array([float(gp[0]), float(gp[1]), float(gp[2]), float(gp[3]), float(gp[4])]))
+	if BeltV2.wanted():
+		_v2 = BeltV2.new()
+		_v2.meta_sink = Callable(self, "_v2_push_meta")
+		_v2_make_draw()
+		_clock.stall_lead = true
 	var br: Node = _bridge_node()
 	if br != null and br.has_signal("work_budget_updated"):
 		var cb := Callable(push_verify_wb_stats)
@@ -5767,9 +3828,15 @@ func _ready() -> void:
 			Job.dump = FileAccess.open(a.substr(17), FileAccess.WRITE)
 			Job.dump_apply = FileAccess.open(a.substr(17) + ".apply.jsonl", FileAccess.WRITE)
 	_truth = BeltTruthLog.from_args(Switches.args()) as BeltTruthLog
+	if _truth != null and _v2_draw != null:
+		_truth.v2_draw = _v2_draw
+		_truth.v2_adapter = _v2
 	if _truth != null:
+		_truth.coverage_hook = _v2_truth_coverage
 		BeltTruthLog.switch_hook = _truth_switch
 		BeltTruthLog.ready_hook = _truth_ready
+		BeltTruthLog.restart_hook = _truth_restart
+		BeltTruthLog.rejoin_hook = _truth_rejoin
 	if _bench:
 		RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 
@@ -5873,19 +3940,74 @@ func _truth_ready() -> Dictionary:
 	var undrawn := -1
 	if world != null and world.has_method("undrawn"):
 		undrawn = int(world.call("undrawn"))
-	return {"belts": load_done_msec > 0, "undrawn": undrawn, "applied": _has_applied}
+	var belts_ok := load_done_msec > 0
+	var v2_ok := true
+	if _v2 != null:
+		v2_ok = _v2_draw != null and (not bool(_v2_draw.call("available")) \
+				or (_v2.generation == _v2_draw_gen and _v2_draw.has_method("has_first_done") and bool(_v2_draw.call("has_first_done"))))
+	var applied_ok := v2_ok if (_v2 != null and _v2.v1_count() == 0) else (_has_applied and v2_ok)
+	if not truth_ready_strict:
+		return {"belts": belts_ok, "undrawn": undrawn, "applied": applied_ok}
+	var bridge := get_node_or_null("/root/Bridge") if is_inside_tree() else null
+	var world_ready_ok := true if bridge == null else bool(bridge.get("world_ready"))
+	var chunks_ok := false
+	var building := 0
+	if world != null:
+		var chunks_v: Variant = world.get("chunks")
+		chunks_ok = chunks_v is Dictionary and not (chunks_v as Dictionary).is_empty()
+		for qname: String in ["_dirty", "_pending", "_partial", "_prep_jobs"]:
+			var qv: Variant = world.get(qname)
+			if qv is Dictionary:
+				building += (qv as Dictionary).size()
+		if world.has_method("terrain_queue_size"):
+			building += int(world.call("terrain_queue_size"))
+	if not world_ready_ok or not chunks_ok or building > 0:
+		undrawn = maxi(undrawn, 0) + (0 if (world_ready_ok and chunks_ok) else 1) + building
+	return {"belts": belts_ok and world_ready_ok, "undrawn": undrawn, "applied": applied_ok}
+
+
+## (--belt-truth-cmd `restart`, tools/belt_truth.py --fixture --session shared) The recording again from its first frame in this
+## client: Bridge.replay_restart; the welcome it brings back resets this node (reset()) and the whole world as a first one.
+func _truth_restart(sends_path: String) -> bool:
+	var bridge := get_node_or_null("/root/Bridge")
+	return bridge != null and bridge.has_method("replay_restart") and bool(bridge.call("replay_restart", sends_path))
+
+
+## (--belt-truth-cmd `rejoin`) Leaves and joins again in this process (Bridge.rejoin), for a switch that changes the hello.
+func _truth_rejoin() -> bool:
+	var bridge := get_node_or_null("/root/Bridge")
+	return bridge != null and bridge.has_method("rejoin") and bool(bridge.call("rejoin"))
 
 
 func _truth_switch(id: String, value: String) -> String:
+	if id.begins_with("v2_"):
+		# (--belt-engine=v2, tools/belt_truth.py --toggle "<t>:client:v2_<name>=on|off") a v2 switch turned mid-run
+		if _v2 == null:
+			return "v2 switch %s: not running v2" % id
+		var on2 := value in ["on", "1", "true", "yes"]
+		return _v2.set_live(id.substr(3), on2)
 	for l: Array in LIVE + LIVE_VERIFY:
 		if str(l[0]) == id:
-			var on := value in ["on", "1", "true", "yes"]
+			# (`default`, tools/belt_truth.py --session shared: the value the client started with, so a side that sets a
+			# switch can be undone by the next side that doesn't)
+			var on := live_started(id) if value == "default" else value in ["on", "1", "true", "yes"]
 			set_live(id, on)
 			return "%s %s (next job)" % [id, "on" if on else "off"]
 	return "unknown switch %s (belt_items.gd LIVE, LIVE_VERIFY)" % id
 
 
 func _exit_tree() -> void:
+	_mv.finish_pending()
+	if RenderingServer.frame_pre_draw.is_connected(_mv.finish_pending):
+		RenderingServer.frame_pre_draw.disconnect(_mv.finish_pending)
+	_v2_split = false
+	_truth_due = false
+	if RenderingServer.frame_pre_draw.is_connected(_v2_frame_end):
+		RenderingServer.frame_pre_draw.disconnect(_v2_frame_end)
+	if _v2 != null and not BeltV2.log_periodic:
+		_v2.log_summary_once()
+	if _v2_draw != null:
+		_v2_draw.call("_join")  # (a v2 frame still on a pool thread)
 	_wait(false)
 	_worker_close()
 	_capture_close()
@@ -5965,6 +4087,7 @@ func _job_completed() -> bool:
 
 
 func _worker_run() -> void:
+	MainCores.thread_started()  # --main-cores: the belt draw job on the big cores too
 	while true:
 		_worker_sem.wait()
 		_worker_mutex.lock()
@@ -6050,6 +4173,8 @@ func reset() -> void:
 	_inbox.clear()
 	_hsw_ins_sent.clear()
 	_hsw_del.clear()
+	_hsw_v2_ins_sent.clear()
+	_hsw_v2_del.clear()
 	_removed.clear()
 	_built_tiles.clear()
 	_cards.reset()
@@ -6072,7 +4197,11 @@ func reset() -> void:
 	_known_copy = null
 	_far_copy = null
 	_far_ver = -3
+	_kept_chunks.clear()
 	_ho_last = []
+	_v2_last_presented_sq = Vector3(0.0, 0.0, -1.0)
+	_v2_capture_eng = null
+	_v2_last_draw = null
 	_dressing.clear()
 	_relook.clear()
 	_positions.clear()
@@ -6089,12 +4218,34 @@ func reset() -> void:
 	_lod_active_count = -1
 	_lat_slots = 0
 	_has_applied = false
+	if truth_ready_strict:
+		load_done_msec = 0
+		_load_seen = false
 	_clock = GameClock.new()
 	_clock.ease = 0.5
 	_drawn = -1.0
+	_surface_tick = -1.0
 	_records = null
+	_v2_split = false
+	_truth_due = false
+	_v2_drop_wait.clear()
+	if _v2 != null:
+		if not BeltV2.log_periodic:
+			_v2.log_summary_once()
+		_v2 = BeltV2.new()  # (a new surface or connection: a new engine)
+		_v2.meta_sink = Callable(self, "_v2_push_meta")
+		_clock.stall_lead = true
+		if _v2_draw != null:
+			_v2_draw.clear()
+		_v2_draw_gen = -1
 	_record_pages = 0
 	_clock_base = -1.0
+	if _lock_on:
+		# (a lockstep replay, tools/belt_truth.py --session shared: the recording again in this client; the view lead's
+		# state is a new client's, whatever the camera did before the welcome)
+		_lead_pos = Vector2.ZERO
+		_lead_usec = 0
+		_lead_vel = Vector2.ZERO
 	if lanes != null and is_instance_valid(lanes) and lanes.has_method("set_near_3d_exhausted"):
 		lanes.set_near_3d_exhausted(false)
 
@@ -6107,6 +4258,36 @@ func reset() -> void:
 func predict_drop(item_id: int, x: float, y: float, flight := -1) -> void:
 	if not drop_show_now or item_id <= 0 or not InserterArms.wants_handoff() or _drawn < 0.0:
 		return
+	if _v2 != null and BeltV2.ie_mode != "off":
+		# (M2 5.5) a point over a lane on v2: the flight lands there; nothing is put into either engine, the item comes on
+		# when the game's put is heard (_v2_drops_heard)
+		var dp: Array = _v2.drop_point(x * 256.0, y * 256.0)
+		if not dp.is_empty() and BeltV2.drop_now and flight > 0 and drop_flyer != null and is_instance_valid(drop_flyer):
+			# (--belt-v2-drop-now) a stand-in into v2 on the tick v2 draws as the flight lands, so it is on the belt there
+			# and then; the bridge's put names it the game's item (the adapter's route_ie)
+			var d2 := v2_drawn_now()
+			if d2 >= 0.0 and _clock.rate > 0.0:
+				var left := SECONDS_FLY_DEFAULT
+				var f2: Array = drop_flyer.flight(flight)
+				if not f2.is_empty():
+					left = maxf(0.0, float(int(f2[5]) - Time.get_ticks_msec()) / 1000.0)
+				var at_tick := ceili(d2 + left * _clock.rate)
+				if _v2.drop_standin(item_id, int(dp[0]), float(dp[1]), at_tick) != 0:
+					drop_flyer.land(flight, -1, Vector3(float(dp[2]), _state.height, float(dp[3])))
+					return
+		if not dp.is_empty():
+			if flight > 0 and drop_flyer != null and is_instance_valid(drop_flyer):
+				var now_dp := Time.get_ticks_msec()
+				if _v2_drop_wait.size() > 32:
+					var live_w: Array = []
+					for w: Array in _v2_drop_wait:
+						if now_dp - int(w[2]) <= DROP_SHOW_MSEC:
+							live_w.append(w)
+					_v2_drop_wait = live_w
+				var where := Vector3(float(dp[2]), _state.height, float(dp[3]))
+				_v2_drop_wait.append([flight, item_id, now_dp, where, int(dp[0])])
+				drop_flyer.land(flight, -1, where)
+			return
 	var zp := {"t": "zp", "i": item_id, "x": roundi(x * 256.0), "y": roundi(y * 256.0)}
 	if flight > 0:
 		zp["f"] = flight
@@ -6123,32 +4304,64 @@ func predict_drop(item_id: int, x: float, y: float, flight := -1) -> void:
 	_inbox.append(zp)
 
 
+## (M2 5.5) The Z drops the bridge has put on lanes on v2 (the adapter's route_ie): each hands over the flight of its item
+## still waiting (the oldest), which lands where the game put it at the drawn clock's moment of that tick.
+func _v2_drops_heard() -> void:
+	var puts: Array = _v2.take_drop_puts()
+	var now := Time.get_ticks_msec()
+	var kept: Array = []
+	for w: Array in _v2_drop_wait:
+		if now - int(w[2]) <= DROP_SHOW_MSEC:
+			kept.append(w)
+	_v2_drop_wait = kept
+	var lands: Array = []
+	for p: Array in puts:
+		for i in _v2_drop_wait.size():
+			var w: Array = _v2_drop_wait[i]
+			if int(w[1]) == int(p[1]):
+				var q: Vector2 = _v2.lane_point(int(p[2]), float(p[3]))
+				lands.append([int(w[0]), int(p[0]), Vector3(q.x, _state.height, q.y)])
+				_v2_drop_wait.remove_at(i)
+				break
+	if not lands.is_empty():
+		var d2 := v2_drawn_now()
+		_drop_flights_heard([], lands, d2 if d2 >= 0.0 else _drawn)
+
+
 ## (--zdrop-anim) The FlyingItems the Z drops' flights are on (player_input.gd sets it).
 var drop_flyer: Object = null
 
 ## (--zdrop-anim) How long a Z drop made now should fly to land as the game's item is drawn: the drawn clock's
 ## lag behind the game plus DROP_FLY_TICKS for the drop to reach the game; FlyingItems' own time before the first update.
 const DROP_FLY_TICKS := 3.0
-func drop_flight_seconds() -> float:
+## (--belt-v2-drop-now) `at` (tiles) over a lane on v2: sized to v2's drawn tick (its follow clock runs further behind),
+## so the flight lands as v2 draws the item there.
+func drop_flight_seconds(at := Vector2.INF) -> float:
 	if _drawn < 0.0 or _clock.tick < 0.0 or _clock.rate <= 0.0:
 		return 0.0
-	return clampf((_clock.tick - _drawn + DROP_FLY_TICKS) / _clock.rate, 0.0, DROP_FLY_MAX_SEC if zdrop_land else 2.0)
+	var drawn := _drawn
+	if _v2 != null and BeltV2.drop_now and at.is_finite() and not _v2.drop_point(at.x * 256.0, at.y * 256.0).is_empty():
+		var d2 := v2_drawn_now()
+		if d2 >= 0.0:
+			drawn = d2
+	return clampf((_clock.tick - drawn + DROP_FLY_TICKS) / _clock.rate, 0.0, DROP_FLY_MAX_SEC if zdrop_land else 2.0)
 const SECONDS_FLY_DEFAULT := 0.42  # (FlyingItems.SECONDS)
 
 
 ## (--zdrop-anim) A job's flying drops: each lands on its lane spot (`flights`), and, once the bridge's put is heard
 ## (`lands`: tick, where), at the moment the drawn clock reaches that tick, where the game put it: the game's item
 ## comes on there then, so the flight hands over with no step.
-func _drop_flights_heard(flights: Array, lands: Array) -> void:
+func _drop_flights_heard(flights: Array, lands: Array, base_drawn := -1.0) -> void:
 	if drop_flyer == null or not is_instance_valid(drop_flyer):
 		return
 	for f: Array in flights:
 		drop_flyer.land(int(f[0]), -1, f[1])
 	var now := Time.get_ticks_msec()
+	var ref_drawn := base_drawn if base_drawn >= 0.0 else _drawn
 	for l: Array in lands:
 		var ms := now
-		if _drawn >= 0.0 and _clock.rate > 0.0:
-			ms = now + int(maxf(0.0, float(l[1]) - _drawn) / _clock.rate * 1000.0)
+		if ref_drawn >= 0.0 and _clock.rate > 0.0:
+			ms = now + int(maxf(0.0, float(l[1]) - ref_drawn) / _clock.rate * 1000.0)
 		if zdrop_land:
 			# (--zdrop-wait=land) A put after the flight's end: the flight lands on its stand-in, as planned.
 			var f: Array = drop_flyer.flight(int(l[0]))
@@ -6238,9 +4451,13 @@ func _drops_due(changed := false) -> void:
 	_drop_cards.draw(groups, yaws)
 
 
-## The game tick the items are drawn at (the clock less the update gap and the jobs' margin), -1
-## before the first update; inserter_arms.gd draws the arms at the same tick.
+## The game tick the items are actually presented at (v2's presented_tick when v2 is presenting, else v1's
+## drawn clock), -1 before the first update; inserter_arms.gd and quality_marks.gd align to this timeline.
 func drawn_tick() -> float:
+	if _v2 != null and _v2.v2_count() > 0:
+		var d2 := v2_drawn_now()
+		if d2 >= 0.0:
+			return d2
 	return _drawn
 
 
@@ -6251,6 +4468,8 @@ func item_height() -> float:
 
 
 func count() -> int:
+	if _v2 != null and _v2_draw != null and _v2_draw.has_method("item_count"):
+		return _count + int(_v2_draw.call("item_count"))
 	return _count
 
 
@@ -6349,10 +4568,17 @@ func handover_square(square: Vector3) -> Vector3:
 
 func handle(msg: Dictionary) -> void:
 	if msg.get("t") == "hsw":
-		if not Job.verify_hand:
+		if not effective_verify_hand():
 			return
 		if _capture != null:
 			_capture_line(msg)
+		if _v2 != null:
+			var v2_ins := _collect_hsw_inserters([msg], _hsw_v2_ins_sent, true)
+			var v2_del := _hsw_v2_del
+			_hsw_v2_del = PackedInt64Array()
+			_v2.route_hsw(msg, v2_ins, v2_del)
+			if _v2.v1_count() <= 0:
+				return
 		_inbox.append(msg)
 		return
 	if msg.get("t") == "ie":
@@ -6360,12 +4586,17 @@ func handle(msg: Dictionary) -> void:
 		if _capture != null:
 			_capture_line(msg)
 		_inbox.append(msg)
+		if _v2 != null and _v2.route_ie(msg) > 0:
+			_v2_drops_heard()
 		return
 	if msg.get("t") != "bs":
 		# `bi`, from a bridge older than `bs` (main's 0.1.4 mod, which doesn't know our hello's `bs`):
 		# not drawn. Said once a connection (main.gd tells the player), else the belts stand empty in silence.
 		if msg.get("t") == "bi" and not old_bridge_seen:
 			old_bridge_seen = true
+			var br_old := _instance_bridge_node()
+			if br_old != null and "peer_hand_supported" in br_old:
+				br_old.set("peer_hand_supported", false)
 			push_warning("belt-items: the bridge sends `bi` (a mod older than `bs`): no items on belts are drawn near; update the mod")
 			old_bridge.emit()
 		return
@@ -6386,7 +4617,10 @@ func handle(msg: Dictionary) -> void:
 	var parts := int(msg.get("parts", 1))
 	if parts <= 1:
 		_flush_parts()
-		_inbox.append(msg)
+		if _v2 == null:
+			_inbox.append(msg)
+		else:
+			_inbox_bs([msg])
 		return
 	var k := int(msg.get("k", 0))
 	if k != _parts_tick:
@@ -6409,17 +4643,74 @@ func inserter_removed(unit: int) -> void:
 	if unit > 0 and _hsw_ins_sent.has(unit):
 		_hsw_ins_sent.erase(unit)
 		_hsw_del.append(unit)
+	if unit > 0 and _hsw_v2_ins_sent.has(unit):
+		_hsw_v2_ins_sent.erase(unit)
+		_hsw_v2_del.append(unit)
+	if _v2 != null and unit > 0:
+		_v2.drop_inserter(unit)
 
 
-func _hsw_prepend(inbox_msgs: Array) -> Array:
+func _hsw_ins_tuple(unit: int) -> Array:
+	if world == null or unit <= 0:
+		return []
+	var rec: Variant = world.entities.get(unit)
+	if rec == null:
+		return []
+	var proto: Variant = world.protos.entity(int(rec.proto_id)) if world.protos != null else null
+	var pname := str(proto.name) if proto != null else ""
+	var ep_v: Variant = eprops.get(int(rec.proto_id))
+	var x: Dictionary = (ep_v as Dictionary).get("x", {}) if ep_v is Dictionary else {}
+	var ip_v: Variant = x.get("ip")
+	var id_v: Variant = x.get("id")
+	var ip_vec := Vector2(float(ip_v[0]), float(ip_v[1])) if (ip_v is Array and ip_v.size() >= 2) else (Vector2(0.0, -2.0) if pname == "long-handed-inserter" else Vector2(0.0, -1.0))
+	var id_vec := Vector2(float(id_v[0]), float(id_v[1])) if (id_v is Array and id_v.size() >= 2) else (Vector2(0.0, 2.2) if pname == "long-handed-inserter" else Vector2(0.0, 1.2))
+	var yaw := -Wire.direction_yaw(int(rec.dir))
+	var ip_r := ip_vec.rotated(yaw)
+	var id_r := id_vec.rotated(yaw)
+	var fx: int = int(rec.fixed.x)
+	var fy: int = int(rec.fixed.y)
+	var px := fx + roundi(ip_r.x * 256.0)
+	var py := fy + roundi(ip_r.y * 256.0)
+	var dx := fx + roundi(id_r.x * 256.0)
+	var dy := fy + roundi(id_r.y * 256.0)
+	var mbs_default := 4 if pname == "stack-inserter" else 1
+	var bs := maxi(1, int(x.get("mbs", mbs_default)))
+	return [unit, px, py, dx, dy, bs]
+
+
+func _prune_hsw_sent(sent_cache: Dictionary, v2_mode: bool) -> void:
+	if sent_cache.size() <= HSW_SENT_CAP:
+		return
+	var stale: Array = []
+	if world != null:
+		for u_v: Variant in sent_cache:
+			if not world.entities.has(int(u_v)):
+				stale.append(u_v)
+	for u_v: Variant in stale:
+		var u := int(u_v)
+		sent_cache.erase(u_v)
+		if v2_mode:
+			_hsw_v2_del.append(u)
+			if _v2 != null:
+				_v2.drop_inserter(u)
+		else:
+			_hsw_del.append(u)
+	if sent_cache.size() > HSW_SENT_CAP:
+		var drop_n := sent_cache.size() - HSW_SENT_CAP
+		var oldest: Array = []
+		for u_v: Variant in sent_cache:
+			oldest.append(u_v)
+			if oldest.size() >= drop_n:
+				break
+		for u_v: Variant in oldest:
+			sent_cache.erase(u_v)
+
+
+func _collect_hsw_inserters(msgs: Array, sent_cache: Dictionary, v2_mode := false) -> Array:
 	var out: Array = []
-	if not _hsw_del.is_empty():
-		for u: int in _hsw_del:
-			out.append({"t": "_hsw_del", "u": u})
-		_hsw_del.clear()
-	if not Job.verify_hand or world == null:
+	if not effective_verify_hand() or world == null:
 		return out
-	for msg: Dictionary in inbox_msgs:
+	for msg: Dictionary in msgs:
 		if msg.get("t") != "hsw":
 			continue
 		var list: Variant = msg.get("l")
@@ -6434,32 +4725,31 @@ func _hsw_prepend(inbox_msgs: Array) -> Array:
 			idx += 11
 			if unit <= 0:
 				continue
-			var rec: Variant = world.entities.get(unit)
-			if rec == null:
+			var tup := _hsw_ins_tuple(unit)
+			if tup.is_empty():
 				continue
-			var proto: Variant = world.protos.entity(int(rec.proto_id)) if world.protos != null else null
-			var pname := str(proto.name) if proto != null else ""
-			var ep_v: Variant = eprops.get(int(rec.proto_id))
-			var x: Dictionary = (ep_v as Dictionary).get("x", {}) if ep_v is Dictionary else {}
-			var ip_v: Variant = x.get("ip")
-			var id_v: Variant = x.get("id")
-			var ip_vec := Vector2(float(ip_v[0]), float(ip_v[1])) if (ip_v is Array and ip_v.size() >= 2) else (Vector2(0.0, -2.0) if pname == "long-handed-inserter" else Vector2(0.0, -1.0))
-			var id_vec := Vector2(float(id_v[0]), float(id_v[1])) if (id_v is Array and id_v.size() >= 2) else (Vector2(0.0, 2.2) if pname == "long-handed-inserter" else Vector2(0.0, 1.2))
-			var yaw := -Wire.direction_yaw(int(rec.dir))
-			var ip_r := ip_vec.rotated(yaw)
-			var id_r := id_vec.rotated(yaw)
-			var fx: int = int(rec.fixed.x)
-			var fy: int = int(rec.fixed.y)
-			var px := fx + roundi(ip_r.x * 256.0)
-			var py := fy + roundi(ip_r.y * 256.0)
-			var dx := fx + roundi(id_r.x * 256.0)
-			var dy := fy + roundi(id_r.y * 256.0)
-			var mbs_default := 4 if pname == "stack-inserter" else 1
-			var bs := maxi(1, int(x.get("mbs", mbs_default)))
-			var sig := PackedInt64Array([px, py, dx, dy, bs])
-			if not _hsw_ins_sent.has(unit) or _hsw_ins_sent[unit] != sig:
-				_hsw_ins_sent[unit] = sig
-				out.append({"t": "_hsw_ins", "u": unit, "px": px, "py": py, "dx": dx, "dy": dy, "bs": bs})
+			var sig := PackedInt64Array([int(tup[1]), int(tup[2]), int(tup[3]), int(tup[4]), int(tup[5])])
+			var changed: bool = not sent_cache.has(unit) or sent_cache[unit] != sig
+			if sent_cache.has(unit):
+				sent_cache.erase(unit)
+			sent_cache[unit] = sig
+			if changed:
+				out.append(tup)
+	if sent_cache.size() > HSW_SENT_CAP:
+		_prune_hsw_sent(sent_cache, v2_mode)
+	return out
+
+
+func _hsw_prepend(inbox_msgs: Array) -> Array:
+	var out: Array = []
+	var ins_tups := _collect_hsw_inserters(inbox_msgs, _hsw_ins_sent, false)
+	if not _hsw_del.is_empty():
+		for u: int in _hsw_del:
+			out.append({"t": "_hsw_del", "u": u})
+		_hsw_del.clear()
+	for tup: Array in ins_tups:
+		out.append({"t": "_hsw_ins", "u": int(tup[0]), "px": int(tup[1]), "py": int(tup[2]),
+			"dx": int(tup[3]), "dy": int(tup[4]), "bs": int(tup[5])})
 	return out
 
 
@@ -6474,12 +4764,628 @@ func belt_built(x: int, y: int) -> void:
 
 func _flush_parts() -> void:
 	if not _parts.is_empty():
-		_inbox.append_array(_parts)
+		if _v2 == null:
+			_inbox.append_array(_parts)
+		else:
+			_inbox_bs(_parts)
 		_parts = []
 	_parts_tick = -1
 
 
+## (--belt-engine=v2) An update's parts through v2's router first: v1 gets them without the lanes on v2.
+func _inbox_bs(msgs: Array) -> void:
+	_sync_v2_spoil_protos()
+	var tr := Time.get_ticks_usec()
+	# (--belt-v2-hold-busy: a lockstep replay routes at once, as recorded)
+	_inbox.append_array(_v2.route_now(msgs) if _lock_on else _v2.route(msgs))
+	_prof("v2_route", tr)
+	_v2_asks()
+
+
+## (--belt-engine=v2) Held updates routed once the engine's worker is free (--belt-v2-hold-busy), once a frame.
+## (round 13) v2's main-thread time a frame (its routes, pump, attach and drawing): a frame where it alone is over 33 ms
+## is logged (`[belt-v2] main thread`, at most 20 lines; joining the bus is meant to have none) and counted.
+const V2_TOP := ["v2_route", "v2_pump", "v2_frame", "v2_process", "v2_kick"]  # (not nested in each other)
+var _v2_acc_us := 0
+var _v2_acc := {}
+var _v2_over := 0
+var _v2_worst_us := 0
+
+
+func _v2_frame_meter() -> void:
+	if _v2_acc_us > 33000:
+		_v2_over += 1
+		if _v2_over <= 20:
+			var parts := []
+			for k: String in _v2_acc:
+				parts.append("%s %.1f" % [k, float(int(_v2_acc[k])) / 1000.0])
+			print("[belt-v2] main thread %.1f ms in one frame (%s); %d such frames so far" % [
+				float(_v2_acc_us) / 1000.0, ", ".join(parts), _v2_over])
+	_v2_worst_us = maxi(_v2_worst_us, _v2_acc_us)
+	_v2_acc_us = 0
+	_v2_acc.clear()
+
+
+## (round 15, --belt-v2-frame-thread) v2's frame begun this frame (frame_begin), finished by _v2_frame_end.
+var _v2_split := false
+var _v2_split_tick := 0.0
+var _truth_due := false
+var _truth_belt_us := 0
+
+
+## At RenderingServer.frame_pre_draw (the main thread, after every node's _process): v2's native frame waited for and
+## uploaded, then the truth log's line for the frame (its belt time: this script's _process and this, not the rest).
+## The drawing's per-step main-thread times of this frame into the spike line (bi_v2d_<step>, probe on only).
+func _v2_draw_parts() -> void:
+	if not Probing.on or world == null or not ("prof" in world):
+		return
+	var p: Dictionary = _v2_draw.call("take_parts")
+	for k: String in p:
+		world.prof["bi_v2d_" + k] = int(world.prof.get("bi_v2d_" + k, 0)) + int(p[k])
+
+
+## The adapter's process() per-step main-thread times into the spike line (bi_v2p_<step>, probe on only).
+func _v2_proc_parts() -> void:
+	if not Probing.on or world == null or not ("prof" in world):
+		return
+	var p: Dictionary = _v2.take_parts()
+	for k: String in p:
+		world.prof["bi_v2p_" + k] = int(world.prof.get("bi_v2p_" + k, 0)) + int(p[k])
+
+
+## Sample after upload. A late pool frame can finish in frame_begin while the next
+## frame is still pending at frame_end, so frame_end's boolean alone is insufficient.
+func _sync_belt_surface() -> void:
+	var tick := _drawn
+	if _v2_draw != null and bool(_v2_draw.call("available")) and (_v2 == null or _v2.v2_count() > 0):
+		var pt := float(_v2_draw.call("get_presented_tick")) if _v2_draw.has_method("get_presented_tick") else float(_v2_draw.get("presented_tick"))
+		if pt >= 0.0:
+			tick = pt
+		elif _v2 != null and _count <= 0:
+			BeltBlur.set_belt_tick_step(0.0)
+			return
+	if tick < 0.0:
+		return
+	var step := tick - _surface_tick
+	BeltBlur.set_belt_tick_step(step if _surface_tick >= 0.0 and step >= 0.0 and step <= 600.0 else 0.0)
+	_surface_tick = tick
+
+
+func _v2_frame_end() -> void:
+	if not _v2_split:
+		return
+	_v2_split = false
+	if _v2_draw == null:
+		_truth_due = false
+		return
+	var te := Time.get_ticks_usec()
+	var ok := bool(_v2_draw.call("frame_end"))
+	_sync_belt_surface()
+	var pt := v2_drawn_now()
+	if _clock_base >= 0.0:
+		var ctick := pt if pt >= 0.0 else drawn_tick()
+		if ctick >= 0.0:
+			RenderingServer.global_shader_parameter_set(&"f3d_belt_clock", ctick - _clock_base)
+	_v2_sync_handover(pt if pt >= 0.0 else _v2_split_tick)
+	_prof("v2_frame_end", te)
+	_v2_draw_parts()
+	if ok:
+		_v2_frame_done(pt if pt >= 0.0 else _v2_split_tick)
+	if _truth_due:
+		_truth_due = false
+		_truth.process_start_usec = Time.get_ticks_usec() - _truth_belt_us - (Time.get_ticks_usec() - te)
+		BeltTruthLog.live_tick = _clock.tick  # (v2-own-actions) the frame's "g"
+		var log_t := pt if pt >= 0.0 else drawn_tick()
+		_truth.frame(log_t, log_t - _clock_base, _sent_view_rect, _last_aabb, _cards, _lat_cards)
+
+
+func _v2_pump() -> void:
+	var tr := Time.get_ticks_usec()
+	var out: Array = _v2.pump()
+	if not out.is_empty():
+		_inbox.append_array(out)
+		_v2_asks()
+	_prof("v2_pump", tr)
+
+
+func _v2_asks() -> void:
+	var bridge := get_node_or_null("/root/Bridge")
+	if _v2.has_method("take_bre_packets"):
+		var pkts: Array = _v2.take_bre_packets(512)
+		for pkt_v in pkts:
+			if not (pkt_v is Dictionary):
+				continue
+			var pkt: Dictionary = pkt_v
+			var l_arr: Array = pkt.get("l", [])
+			stats["asked"] += l_arr.size()
+			if bridge != null and not l_arr.is_empty():
+				bridge.send(pkt)
+	else:
+		var asks: PackedInt64Array = _v2.take_asks()
+		if not asks.is_empty():
+			stats["asked"] += asks.size()
+			for i in range(0, asks.size(), 512):
+				if bridge != null:
+					bridge.send({"t": "bre", "l": Array(asks.slice(i, i + 512))})
+	if _v2.has_method("take_gre_asks"):
+		var gres: PackedInt64Array = _v2.take_gre_asks()
+		if not gres.is_empty() and bridge != null:
+			for i in range(0, gres.size(), BeltGroups.GRE_MAX):
+				bridge.send({"t": "gre", "l": Array(gres.slice(i, i + BeltGroups.GRE_MAX))})
+
+
+## (M2 5.5) F's `pku`: the takes off lanes on v2 (main.gd), by unique id on the game's tick.
+func v2_pku(msg: Dictionary) -> int:
+	return _v2.route_pku(msg, v2_drawn_now()) if _v2 != null else 0
+
+
+## (v2-own-actions) The tick v2's drawing actually presented/uploaded (belt_lines_draw.gd presented_tick),
+## -1 before the first upload.
+func v2_drawn_now() -> float:
+	if _v2 == null or _v2_draw == null or not bool(_v2_draw.call("available")):
+		return -1.0
+	var d := float(_v2_draw.call("get_presented_tick")) if _v2_draw.has_method("get_presented_tick") else float(_v2_draw.get("presented_tick"))
+	return d if d >= 0.0 else -1.0
+
+
+## (--belt-v2-edge-flow) The bridge's `ef` (runs of the lanes leading out of the square) to belt v2's lanes.
+func v2_ef(msg: Dictionary) -> int:
+	if _v2 == null:
+		return 0
+	if BeltV2.edge_log:
+		_v2.edge_drawn = v2_drawn_tick()
+	return _v2.route_ef(msg)
+
+
+## (--belt-engine=v2) Belt v2's drawing node (belt_lines_draw.gd) made once; the truth log reads it (v2_draw).
+func _v2_make_draw() -> void:
+	if _v2_draw != null:
+		return
+	_v2_draw = BeltLinesDraw.new()
+	if not _v2_draw.call("available"):
+		push_warning("belt-v2: BeltLinesDrawNative missing: the lines on v2 are not drawn")
+	_v2_draw.set("protos", protos)
+	_v2_draw.set("async_skip", BeltV2.async_on)  # (--belt-v2-async: the engine's worker captures for it)
+	_v2_draw.set("lockfree_status", BeltV2.lockfree_status)
+	add_child(_v2_draw)
+	var v2_nat: Variant = _v2_draw.get("native")
+	if v2_nat != null and v2_nat is Object and (v2_nat as Object).has_method("set_gpu_mv_uid"):
+		(v2_nat as Object).call("set_gpu_mv_uid", v2_gpu_mv_uid)
+	if not RenderingServer.frame_pre_draw.is_connected(_v2_frame_end):
+		RenderingServer.frame_pre_draw.connect(_v2_frame_end)  # (round 15, --belt-v2-frame-thread)
+	if _truth != null:
+		_truth.v2_draw = _v2_draw
+		_truth.v2_adapter = _v2
+
+
+## (--belt-engine=v2) Once a frame, after the engine is stepped: the drawing attached again when the engine was made
+## again (its line ids change), its pieces as v1's drawing has the lanes (moved to the pack's lane offset,
+## belt_lane_inset.gd), then the items of the lines in the bridge's square placed at the drawn tick.
+var _v2_attach_held_frames := 0
+
+
+## (--belt-v2-attach-idle) the engine's worker isn't ready for the attach: running (`busy`), or with --belt-v2-attach-strict
+## also holding staged jobs or a schedule (`idle`), for at most BeltV2.attach_hold_max frames in a row.
+func _v2_attach_held() -> bool:
+	var held := bool(_v2.eng.call("busy"))
+	if not held and BeltV2.attach_strict and _v2.eng.has_method("idle"):
+		held = not bool(_v2.eng.call("idle"))
+	if held:
+		_v2_attach_held_frames += 1
+		if BeltV2.attach_strict and _v2_attach_held_frames > BeltV2.attach_hold_max:
+			held = false
+	if not held:
+		_v2_attach_held_frames = 0
+	return held
+
+
+func _v2_handover_square(drawn_t: float) -> Vector3:
+	if _v2 == null:
+		return Vector3(0.0, 0.0, -1.0)
+	var ct := int(_v2_draw.call("captured_tick")) if _v2_draw != null and _v2_draw.has_method("captured_tick") else -1000000000
+	return _v2.drawn_square(drawn_t, ct)
+
+
+func _v2_truth_coverage(rects: Array[Rect2]) -> Dictionary:
+	var sample: Dictionary = {}
+	if is_instance_valid(lanes) and lanes.has_method("truth_coverage"):
+		sample = lanes.call("truth_coverage", rects)
+	if _v2 == null or _v2.v2_count() <= 0:
+		_v2_last_presented_sq = Vector3(0.0, 0.0, -1.0)
+		sample["loaded"] = [0.0, 0.0, -1.0]
+		sample["presented"] = [0.0, 0.0, -1.0]
+		return sample
+	var loaded: Vector3 = _v2.square
+	sample["loaded"] = [loaded.x, loaded.y, loaded.z]
+	if is_instance_valid(_v2_draw):
+		var shown: Vector3 = _v2_draw.call("get_presented_square") if _v2_draw.has_method("get_presented_square") else _v2_draw.get("presented_square")
+		sample["presented"] = [shown.x, shown.y, shown.z]
+	return sample
+
+
+func _v2_display_square(drawn_t: float) -> Vector3:
+	if _v2_draw != _v2_last_draw:
+		_v2_last_draw = _v2_draw
+		_v2_last_presented_sq = Vector3(0.0, 0.0, -1.0)
+	if _v2 == null or _v2.v2_count() <= 0:
+		_v2_last_presented_sq = Vector3(0.0, 0.0, -1.0)
+		return Vector3(0.0, 0.0, -1.0)
+	if _v2_draw != null and (_v2_draw.get("square_at_tick") as Callable).is_valid():
+		var shown: Vector3 = _v2_draw.call("get_presented_square") if _v2_draw.has_method("get_presented_square") else _v2_draw.get("presented_square")
+		if shown.z >= 0.0:
+			_v2_last_presented_sq = shown
+			return shown
+		if v2_drawn_now() < 0.0:
+			_v2_last_presented_sq = Vector3(0.0, 0.0, -1.0)
+		if _v2_last_presented_sq.z >= 0.0:
+			return _v2_last_presented_sq
+		if _count > 0:
+			return Vector3(0.0, 0.0, -1.0)
+		return Vector3(_v2.square.x, _v2.square.y, 0.0) if _v2.square.z >= 0.0 else Vector3(0.0, 0.0, -1.0)
+	if _v2_draw != null and bool(_v2_draw.call("available")) and v2_drawn_now() < 0.0:
+		_v2_last_presented_sq = Vector3(0.0, 0.0, -1.0)
+		return Vector3(_v2.square.x, _v2.square.y, 0.0) if (_count == 0 and _v2.square.z >= 0.0) else Vector3(0.0, 0.0, -1.0)
+	var sq := _v2_handover_square(drawn_t)
+	if sq.z >= 0.0:
+		_v2_last_presented_sq = sq
+		return sq
+	if _v2_last_presented_sq.z >= 0.0:
+		return _v2_last_presented_sq
+	return Vector3(0.0, 0.0, -1.0)
+
+
+func _v2_sync_handover(drawn_t: float) -> void:
+	if not BeltV2.handover_sync or lanes == null or not is_instance_valid(lanes):
+		return
+	if _v2 == null or _v2.v2_count() <= 0:
+		_v2_last_presented_sq = Vector3(0.0, 0.0, -1.0)
+		return
+	var base_sq := _v2_display_square(drawn_t)
+	if base_sq.z < 0.0:
+		return
+	var unk: Array = _ho_last[2] if _ho_last.size() >= 3 else []
+	# A moving draw square changes only the near boundary. Keep the job's mesh
+	# holds. A missing icon on one tile must not hide its entire built chunk.
+	var held: Dictionary = _ho_last[1] if _ho_last.size() >= 2 else {}
+	var ho := [handover_square(base_sq), held, unk]
+	if not skip_same or ho != _ho_last:
+		_ho_last = ho
+		lanes.hand_over(ho[0], held, unk)
+
+
+func _v2_sync_seam_hold(loaded_sq: Vector3) -> void:
+	if _v2_draw == null or not _v2_draw.has_method("set_seam_hold_state"):
+		return
+	if _v2_draw != _seam_last_draw:
+		_seam_last_draw = _v2_draw
+		_seam_last_outer = Vector3(0.0, 0.0, -1.0)
+		_seam_last_held = {}
+		_seam_last_chunk_n = -1
+		_seam_last_vis_cnt = -1
+		_seam_last_vis_sum = 0
+		_seam_last_vis_xor = 0
+		_seam_last_ready = PackedInt32Array()
+		_seam_last_active = false
+	if loaded_sq.z < 0.0 or lanes == null or not is_instance_valid(lanes) or not bool(_v2_draw.get("seam_hold")):
+		if _seam_last_active:
+			_v2_draw.call("clear_seam_hold_state")
+			_seam_last_outer = Vector3(0.0, 0.0, -1.0)
+			_seam_last_held = {}
+			_seam_last_chunk_n = -1
+			_seam_last_vis_cnt = -1
+			_seam_last_vis_sum = 0
+			_seam_last_vis_xor = 0
+			_seam_last_ready = PackedInt32Array()
+			_seam_last_active = false
+		return
+	var held_v: Variant = lanes.get("_held")
+	var held: Dictionary = held_v as Dictionary if held_v is Dictionary else (_ho_last[1] if _ho_last.size() >= 2 else {})
+	var ch_map_v: Variant = lanes.get("_chunks")
+	var ch_map: Dictionary = ch_map_v as Dictionary if ch_map_v is Dictionary else {}
+	var vis_cnt := 0
+	var vis_sum := 0
+	var vis_xor := 0
+	for ck_v: Variant in ch_map:
+		if not (ck_v is Vector2i):
+			continue
+		var ck_i: Vector2i = ck_v as Vector2i
+		var ch_node_v: Variant = ch_map[ck_v]
+		var is_vis := true
+		if ch_node_v is Node3D and is_instance_valid(ch_node_v):
+			is_vis = (ch_node_v as Node3D).visible
+		if is_vis:
+			vis_cnt += 1
+		var h: int = (ck_i.x * 73856093) ^ (ck_i.y * 19349663) ^ (1367130551 if is_vis else 668265263)
+		h = (h ^ (h >> 16)) * 73244475
+		vis_sum += h
+		vis_xor ^= h * 461845907
+	if (_seam_last_active and loaded_sq == _seam_last_outer and held == _seam_last_held
+			and ch_map.size() == _seam_last_chunk_n and vis_cnt == _seam_last_vis_cnt
+			and vis_sum == _seam_last_vis_sum and vis_xor == _seam_last_vis_xor):
+		return
+	var built: Dictionary = lanes.built_chunks() if lanes.has_method("built_chunks") else {}
+	var ready := PackedInt32Array()
+	for ck_v: Variant in built:
+		if not (ck_v is Vector2i):
+			continue
+		var ck: Vector2i = ck_v as Vector2i
+		if held.has(ck):
+			continue
+		if ch_map.has(ck):
+			var node_v: Variant = ch_map[ck]
+			if node_v is Node3D and is_instance_valid(node_v) and not (node_v as Node3D).visible:
+				continue
+		ready.append(ck.x)
+		ready.append(ck.y)
+	var changed := (not _seam_last_active) or loaded_sq != _seam_last_outer or ready != _seam_last_ready
+	_seam_last_outer = loaded_sq
+	_seam_last_held = held.duplicate()
+	_seam_last_chunk_n = ch_map.size()
+	_seam_last_vis_cnt = vis_cnt
+	_seam_last_vis_sum = vis_sum
+	_seam_last_vis_xor = vis_xor
+	_seam_last_ready = ready
+	_seam_last_active = true
+	if changed:
+		_v2_draw.call("set_seam_hold_state", loaded_sq, ready)
+
+
+func _v2_frame() -> void:
+	if _v2_draw == null or not _v2_draw.call("available"):
+		return
+	if _lock_on and BeltV2.replay_sync:
+		_v2.wait_worker()  # (a lockstep replay: the worker's update done before the frame, as every replay has it)
+	var t := v2_drawn_tick()
+	if t < 0.0:
+		return
+	var ta := Time.get_ticks_usec()
+	if _v2.generation != _v2_draw_gen or not is_equal_approx(_state.lane_inset, _v2_draw_inset):
+		_v2_draw_gen = _v2.generation
+		_v2_draw_inset = _state.lane_inset
+		_v2_draw.call("attach", _v2.eng)
+		_prof("v2_att_attach", ta)
+		_v2_draw.call("set_curve_blend", LaneInset.curve_blend())
+		var tam := Time.get_ticks_usec()
+		var meta := v2_pieces_meta(_v2, _state.lane_inset)
+		_prof("v2_att_meta", tam)
+		var tas := Time.get_ticks_usec()
+		_v2_draw.call("set_pieces", meta)
+		_prof("v2_att_pieces", tas)
+		_prof("v2_attach", ta)
+	if BeltV2.async_on and _v2.eng != null and _v2.eng.has_method("set_capture") and _v2_capture_eng != _v2.eng:
+		if not (_v2.eng.has_method("busy") and bool(_v2.eng.call("busy"))):
+			var tac := Time.get_ticks_usec()
+			_v2.eng.call("set_capture", _v2_draw.get("native"))
+			_v2.set("prof_draw", _v2_draw.get("native"))
+			_v2_capture_eng = _v2.eng
+			_prof("v2_att_capture", tac)
+	if not is_equal_approx(_state.height, _v2_draw_height):
+		_v2_draw_height = _state.height
+		_v2_draw.call("set_height", _state.height)
+	var vp_v2: Viewport = get_viewport() if is_inside_tree() else null
+	var cam := vp_v2.get_camera_3d() if vp_v2 != null else null
+	var use_char_v2 := _lod_use_char()
+	var anchor_v2 := _char_anchor() if use_char_v2 else (cam.global_position if cam != null else Vector3.INF)
+	var mv_v2 := _clock_base >= 0.0 and Settings.temporal_aa_active(vp_v2)
+	if _v2_draw.has_method("set_env"):
+		_v2_draw.call("set_env", mv_v2, anchor_v2, use_char_v2, _cards.casts_shadow, anchor_v2, shadows_within)
+	# (the shader view rect as last set, belt_lines_draw.gd culls the lines outside it with a margin)
+	var tld := Time.get_ticks_usec()
+	var lines := PackedInt64Array()
+	var use_square := BeltV2.snap_square and bool(_v2_draw.get("draw_snap")) and _v2.square.z >= 0.0
+	_v2_draw.set("square_at_tick", _v2_handover_square if use_square and BeltV2.handover_sync else Callable())
+	if use_square:
+		_v2_sync_seam_hold(_v2.square)
+		if not BeltV2.handover_sync:
+			_v2_draw.call("set_draw_square", _v2.square)
+	else:
+		_v2_sync_seam_hold(Vector3(0.0, 0.0, -1.0))
+		_v2_draw.call("clear_draw_square")
+		lines = _v2.lines_drawn()
+	_prof("v2_lines", tld)
+	var tfr := Time.get_ticks_usec()
+	if bool(_v2_draw.get("frame_thread")) and not _lock_on:
+		# (round 15, --belt-v2-frame-thread) the native frame on a pool thread while the rest of the frame runs;
+		# _v2_frame_end() waits for it and uploads at RenderingServer.frame_pre_draw (then the truth log's line)
+		_v2_draw.call("frame_begin", lines, t, cam, _sent_view_rect)
+		_prof("v2_draw", tfr)
+		_v2_draw_parts()
+		_v2_split = true
+		_v2_split_tick = t
+		return
+	_v2_draw.call("frame", lines, t, cam, _sent_view_rect)
+	_prof("v2_draw", tfr)
+	_v2_draw_parts()
+	var pt := v2_drawn_now()
+	_v2_sync_handover(pt if pt >= 0.0 else t)
+	_v2_frame_done(pt if pt >= 0.0 else t)
+
+
+## (round 15) After v2's frame: its parts and corrections to the truth log, the adapter told the drawing is done.
+func _v2_frame_done(t: float) -> void:
+	if _truth != null:
+		_truth.v2_adapter = _v2  # (a new surface or connection makes a new adapter)
+		var lu: PackedInt64Array = _v2_draw.get("last_us")
+		for i in mini(4, lu.size()):
+			_truth.part(["v2d_capture", "v2d_native", "v2d_upload", "v2d_lod"][i], lu[i])
+	_v2.draw_frame = Engine.get_process_frames()
+	if not _gap_dump.is_empty():
+		for gd: PackedFloat64Array in _gap_dump:
+			_v2_gap_dump(t, gd)
+	if _truth != null:
+		# (the truth log's `rw`: v2's corrections as the lane changes they made, causes 11-13, as v1's rewrites)
+		var tap := Time.get_ticks_usec()
+		_truth.applied(_v2.eng, t)
+		_prof("v2_truth_applied", tap)  # (the truth log's own cost, kept apart)
+
+
+## (--belt-v2-gap-dump=<x>,<y>,<tick0>,<tick1>, diagnostics) every frame whose drawn tick is in the window: the items the
+## drawing evaluates within 3 tiles of the game position (x, y) and, for each line they are on, what the engine holds
+## around them (uid, place), printed as one `[gap-dump]` block, to tell a drawing fault from an engine one.
+func _v2_gap_dump(t: float, gd: PackedFloat64Array) -> void:
+	if t < gd[2] or t > gd[3] or _v2 == null or _v2.eng == null or _v2_draw == null:
+		return
+	var nat: Object = _v2_draw.get("native")
+	if nat == null:
+		return
+	var a: PackedFloat64Array = nat.call("items_at", t, PackedInt64Array())
+	if gd.size() > 4:
+		var want := int(gd[4])
+		var found := false
+		for i in range(0, a.size(), 7):
+			if (int(a[i]) & 0xFFFFFF) == (want & 0xFFFFFF):
+				found = true
+				print("[gap-uid] t=%.1f DRAWN line %d place %d at %.2f,%.2f" % [t, int(a[i + 1]), int(a[i + 2]), float(a[i + 3]), float(a[i + 5])])
+				if absf(float(a[i + 5]) - float(a[i + 1])) < 0.01:
+					var bl := int(a[i + 1])
+					print("[gap-bogus] line %d of %d: pieces %s info %s next/feeders? %s" % [bl, int(_v2.eng.call("line_count")), str(_v2.eng.call("line_pieces", bl)), str(_v2.eng.call("line_info", bl)), str(_v2.eng.call("line_junction", bl))])
+		if int(t) % 40 == 0:
+			print("[gap-nogeo] t=%.1f %s" % [t, str(nat.call("debug_nogeo"))])
+		var near := []
+		for i in range(0, a.size(), 7):
+			var ddx: float = float(a[i + 3]) - gd[0]
+			var ddz: float = float(a[i + 5]) - gd[1]
+			if ddx * ddx + ddz * ddz < 2.25:
+				near.append("%d@%d:%.2f,%.2f#%d" % [int(a[i + 1]), int(a[i + 2]), float(a[i + 3]), float(a[i + 5]), int(a[i]) & 0xFFFFFF])
+		print("[gap-near] t=%.1f %s" % [t, " ".join(near)])
+		if not found:
+			print("[gap-uid] t=%.1f NOT drawn: %s" % [t, str(nat.call("debug_uid", want, t))])
+		return
+	var lines := {}
+	var rows := []
+	var drawn_uids := {}
+	var drawn_places := {}
+	for i in range(0, a.size(), 7):
+		var dx: float = float(a[i + 3]) - gd[0]
+		var dz: float = float(a[i + 5]) - gd[1]
+		if dx * dx + dz * dz > 9.0:
+			continue
+		var ln := int(a[i + 1])
+		rows.append("%d@%d:%d" % [ln, int(a[i + 2]), int(a[i]) & 0xFFFFFF])
+		drawn_uids[int(a[i])] = true
+		if not drawn_places.has(ln):
+			drawn_places[ln] = []
+		drawn_places[ln].append(int(a[i + 2]))
+		var r: Array = lines.get(ln, [1 << 30, -1])
+		r[0] = mini(int(r[0]), int(a[i + 2]))
+		r[1] = maxi(int(r[1]), int(a[i + 2]))
+		lines[ln] = r
+	var out := ["[gap-dump] t=%.1f drawn(%d): %s" % [t, rows.size(), " ".join(rows)]]
+	for ln: int in lines:
+		var rg: Array = lines[ln]
+		var li: PackedInt64Array = _v2.eng.call("line_items", ln)
+		var eng := []
+		for i in range(0, li.size(), 3):
+			if int(li[i + 1]) >= int(rg[0]) - 160 and int(li[i + 1]) <= int(rg[1]) + 160:
+				eng.append("%d:%d" % [int(li[i + 1]), int(li[i]) & 0xFFFFFF])
+		out.append("  engine line %d (drawn %d..%d): %s" % [ln, rg[0], rg[1], " ".join(eng)])
+		# (v2-bus-frozen) the line and the lines it leads into: [speed, length, end kind, next, pieces, items, awake, sink free,
+		# front place] + [junction, half, unsure until, born], so a standing line's cause is in the dump
+		var chain := []
+		var cl := ln
+		for _hop in 6:
+			if cl < 0:
+				break
+			chain.append("%d%s%s" % [cl, str(_v2.eng.call("line_info", cl)), str(_v2.eng.call("line_junction", cl))])
+			var inf: PackedInt64Array = _v2.eng.call("line_info", cl)
+			cl = int(inf[3]) if inf.size() > 3 and int(inf[2]) == 3 else -1
+		var last_inf: PackedInt64Array = _v2.eng.call("line_info", ln)
+		var lj: PackedInt64Array = _v2.eng.call("line_junction", ln)
+		if last_inf.size() > 2 and int(last_inf[2]) == 4 and lj.size() > 0 and int(lj[0]) >= 0:
+			chain.append("side%d%s" % [int(lj[0]), str(_v2.eng.call("side_info", int(lj[0])))])
+		out.append("    chain (engine tick %d): " % int(_v2.eng.call("tick_done") if _v2.eng.has_method("tick_done") else -1) + " -> ".join(chain))
+		# the engine's items between two drawn neighbours (72/256 tile each side) that are drawn nowhere: what the tables hold
+		for i in range(0, li.size(), 3):
+			var pl := int(li[i + 1])
+			if drawn_uids.has(int(li[i])):
+				continue
+			var before := false
+			var after := false
+			for q: int in drawn_places.get(ln, []):
+				before = before or (q >= pl - 72 and q < pl)
+				after = after or (q > pl and q <= pl + 72)
+			if before and after:
+				print("[gap-dump-pre] t=%.1f line %d place %d uid %d" % [t, ln, pl, int(li[i])])
+				out.append("  MISSING line %d place %d uid %d: %s" % [ln, pl, int(li[i]), str(nat.call("debug_uid", int(li[i]), t))])
+	print("\n".join(out))
+
+
+## (--belt-engine=v2) The lanes on v2 as BeltLinesDrawNative.set_pieces takes them: per lane [key, kind, length, step,
+## x0, y0, xm, ym, x1, y1], the lane moved from Factorio's offset to `inset` as v1 draws it (the engine keeps the
+## bridge's own geometry: no item's place along its lane changes).
+static func v2_pieces_meta(v2: RefCounted, inset: float) -> PackedInt64Array:
+	var keys: PackedInt64Array = v2.call("v2_keys")
+	return v2_pieces_meta_for(v2, inset, Array(keys))
+
+
+## (M2 step 6, --belt-v2-patch) The adapter is about to patch its engine with these lanes' pieces: their meta to the drawing
+## (kept apart from the others'), when it is attached to this engine at this lane offset (else the next attach gives all).
+func _v2_push_meta(keys: Array) -> void:
+	if _v2 == null or _v2_draw == null or _v2.generation != _v2_draw_gen or not is_equal_approx(_state.lane_inset, _v2_draw_inset):
+		return
+	_v2_draw.call("update_pieces", v2_pieces_meta_for(_v2, _state.lane_inset, keys))
+
+
+static func v2_pieces_meta_for(v2: RefCounted, inset: float, keys: Array) -> PackedInt64Array:
+	var out := PackedInt64Array()
+	for kv: Variant in keys:
+		var key := int(kv)
+		var r: PackedInt64Array = v2.call("lane_rec", key)
+		if r.size() < 10:
+			continue
+		var raw := PackedInt32Array([r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]])
+		var meta := LaneInset.shifted(raw, inset)
+		out.append(key)
+		for v: int in meta:
+			out.append(v)
+	return out
+
+
+## (--belt-engine=v2) Belt v2's engine for this surface (a BeltLinesNative), null with v1. Its line ids change when
+## it is made again (v2_generation()).
+func v2_engine() -> RefCounted:
+	return _v2.eng if _v2 != null else null
+
+
+## (--belt-engine=v2) The ids of v2's lines with a piece in the draw window (the bridge's square).
+func v2_lines_drawn() -> PackedInt64Array:
+	return _v2.lines_drawn() if _v2 != null else PackedInt64Array()
+
+
+## (--belt-engine=v2) The tick v2 is drawn at: the drawn clock --belt-v2-margin (12) ticks behind the game's, never
+## past the engine's tick; -1 with v1 or before the first update.
+func v2_drawn_tick() -> float:
+	if _v2 == null or _clock.tick < 0.0:
+		return -1.0
+	if _v2.v2_count() > 0 and _v2.v1_count() == 0 and _v2_draw != null and _v2_draw.has_method("get_clock_align") and bool(_v2_draw.call("get_clock_align")):
+		return float(_v2_draw.call("compute_direct_clock_target", _clock.tick, _clock.gap, BeltV2.margin))
+	if BeltV2.one_clock and _drawn >= 0.0:
+		# (--belt-v2-clock=one, the default) v1's drawn tick: one belt clock for both engines, the truth log's too
+		if BeltV2.async_on and _v2_draw != null and bool(_v2_draw.get("follow_clock")):
+			# (v2-bus-frozen, --belt-v2-draw-clock=follow) not cut to the engine's tick here: the drawing follows this clock
+			# at a delay behind the captured tables (belt_lines_draw.gd follow_tick); cut here it moved in the engine's steps
+			return _drawn
+		return minf(_drawn, float(_v2.tick_nowait()))
+	return minf(_clock.tick - BeltV2.margin, float(_v2.tick_nowait()))
+
+
+## (--belt-engine=v2) Raised whenever v2's engine is made again (its line ids change); -1 with v1.
+func v2_generation() -> int:
+	return _v2.generation if _v2 != null else -1
+
+
+## (--belt-engine=v2) The adapter itself (counters, log line), null with v1.
+func v2_adapter() -> RefCounted:
+	return _v2
+
+
 func _wait(apply := true) -> void:
+	var t_w := Time.get_ticks_usec()
+	_wait_inner(apply)
+	_prof("wait", t_w)
+
+
+func _wait_inner(apply: bool) -> void:
 	if _held_job != null:
 		if apply:
 			_apply(_held_job)
@@ -6538,6 +5444,8 @@ func apply_debug_item_settings(rebuild_kinds := false) -> void:
 	if rebuild_kinds:
 		_cards.reset()
 		_lat_cards.reset()
+	if _v2_draw != null and _v2_draw.has_method("apply_debug_item_settings"):
+		_v2_draw.call("apply_debug_item_settings", rebuild_kinds)
 	_lod_timer = 999.0
 	_update_shadows()
 	_update_item_lods()
@@ -6626,6 +5534,12 @@ func _process(delta: float) -> void:
 	var start := Time.get_ticks_usec()
 	_frame_usec += delta * 1000000.0
 	_clock.advance(delta)
+	if _v2 != null:
+		_v2_frame_meter()  # (the last frame's v2 parts: routes in messages, pump, drawing, kick)
+		var tvp := Time.get_ticks_usec()
+		_v2.process(Time.get_ticks_msec())
+		_prof("v2_process", tvp)
+		_v2_proc_parts()
 	var step := 0.0 if MomentHold.on else delta * _clock.rate  # a screenshot's moment: items stand still
 	_frame_ticks = delta * _clock.rate
 	if not _sync:
@@ -6643,7 +5557,6 @@ func _process(delta: float) -> void:
 			_margin = _cm.margin_next(_margin, want, step, not roomy)
 		else:
 			_margin = BeltClockMargin.margin_next_old(_margin, want, step, clock_smooth)
-	var prev_drawn := _drawn
 	if _clock.tick >= 0.0:
 		var drawn := _clock.tick - _clock.gap - _margin
 		var least := _drawn + MIN_PACE * step
@@ -6652,8 +5565,13 @@ func _process(delta: float) -> void:
 			_margin = _clock.tick - _clock.gap - drawn
 		_drawn = drawn
 		Job.sxp_drawn = drawn
-		var dt_ticks := (_drawn - prev_drawn) if (prev_drawn >= 0.0 and _drawn >= prev_drawn and _drawn - prev_drawn <= 10.0) else 0.0
-		BeltBlur.set_belt_tick_step(dt_ticks)
+	if _v2 != null:
+		_v2_pump()
+		var tvf := Time.get_ticks_usec()
+		_v2_frame()
+		_prof("v2_frame", tvf)
+	if not _v2_split and _clock.tick >= 0.0:
+		_sync_belt_surface()
 	var prof_on := _prof_detail
 	var apply_usec := 0
 	if not _drops.is_empty():
@@ -6664,6 +5582,7 @@ func _process(delta: float) -> void:
 	_cards.begin()
 	_lat_cards.begin()
 	var t_apply := Time.get_ticks_usec() if prof_on else 0
+	var t_ap := Time.get_ticks_usec()
 	if _epoch != _cards.epoch:
 		_epoch = _cards.epoch
 		_wait()
@@ -6703,23 +5622,31 @@ func _process(delta: float) -> void:
 		var held := _held_job
 		_held_job = null
 		_apply(held)
+	_prof("apply", t_ap)
 	if prof_on:
 		apply_usec += Time.get_ticks_usec() - t_apply
 		_prof_ema_add("apply", float(apply_usec) / 1000.0)
+	var t_hd := Time.get_ticks_usec()
 	if not _job_active() and not _height_known:
 		_find_height()
 	if not _dressing.is_empty():
 		_dressed()
+	_prof("height_dress", t_hd)
 	# A job when messages wait, a look was made, or the clock moved on (the simulation steps along).
 	var t_start := Time.get_ticks_usec() if prof_on else 0
 	if not _job_active() and _held_job == null and (not _inbox.is_empty() or _rewrite or not _relook.is_empty() or (_state.data_tick >= 0 and _drawn >= 0.0)):
+		var t_st := Time.get_ticks_usec()
 		_start(delta)
+		_prof("start", t_st)
 	if prof_on:
 		_prof_ema_add("start", float(Time.get_ticks_usec() - t_start) / 1000.0)
 	var vp: Viewport = get_viewport() if is_inside_tree() else null
 	var cam: Camera3D = vp.get_camera_3d() if vp != null else null
 	var t_lods := Time.get_ticks_usec() if prof_on else 0
+	var t_lo := Time.get_ticks_usec()
+	var t_sh := Time.get_ticks_usec()
 	_update_shadows()
+	_prof("shadows", t_sh)
 	_lod_timer += delta
 	if _square.z >= 0.0:
 		if _lod_use_char():
@@ -6739,10 +5666,13 @@ func _process(delta: float) -> void:
 					or int(cam.projection) != _lod_cam_proj or not is_equal_approx(cam.fov, _lod_cam_fov) \
 					or not is_equal_approx(cam.size, _lod_cam_size) or not is_equal_approx(vp_h, _lod_vp_h):
 				_update_item_lods()
+	_prof("lods", t_lo)
 	if prof_on:
 		_prof_ema_add("lods", float(Time.get_ticks_usec() - t_lods) / 1000.0)
-	if _clock_base >= 0.0:
-		RenderingServer.global_shader_parameter_set("f3d_belt_clock", _drawn - _clock_base)
+	if _clock_base >= 0.0 and not _v2_split:
+		var dt_clock := drawn_tick()
+		if dt_clock >= 0.0:
+			RenderingServer.global_shader_parameter_set("f3d_belt_clock", dt_clock - _clock_base)
 	var vrect := Vector4(-1.0e6, -1.0e6, 1.0e6, 1.0e6)
 	if _can_tight_cull() and cam != null:
 		var far_v := VIEW_GROUND_FAR if view_ground else VIEW_FAR
@@ -6768,11 +5698,31 @@ func _process(delta: float) -> void:
 	var t_mv := Time.get_ticks_usec() if prof_on else 0
 	if _clock_base >= 0.0 or _mv._was_active:
 		var t_mvp := Time.get_ticks_usec()
-		_mv.step(_drawn - _clock_base, _sent_view_rect, _cards, _lat_cards, _last_aabb, mv_on)
+		var mv_tick := drawn_tick()
+		if mv_tick < 0.0:
+			mv_tick = _drawn
+		_mv.step(mv_tick - _clock_base, _sent_view_rect, _cards, _lat_cards, _last_aabb, mv_on)
 		_prof("mv", t_mvp)
+		if BeltMv.async_on and not RenderingServer.frame_pre_draw.is_connected(_mv.finish_pending):
+			# (--belt-mv-async) The buffers are put when the frame is done with scripts, before it is drawn.
+			RenderingServer.frame_pre_draw.connect(_mv.finish_pending)
 	if _truth != null and _clock_base >= 0.0:
+		_mv.finish_pending()  # (the truth log reads what the cards hold)
 		_truth.frame_step = step
-		_truth.frame(_drawn, _drawn - _clock_base, _sent_view_rect, _last_aabb, _cards, _lat_cards)
+		if _v2_split:
+			_truth_due = true  # (logged once v2's frame is in: _v2_frame_end)
+			_truth.stamp_msec = Time.get_ticks_msec()
+			_truth_belt_us = Time.get_ticks_usec() - _truth.process_start_usec
+		else:
+			BeltTruthLog.live_tick = _clock.tick  # (v2-own-actions) the frame's "g"
+			var log_t := drawn_tick()
+			if log_t < 0.0:
+				log_t = _drawn
+			_truth.frame(log_t, log_t - _clock_base, _sent_view_rect, _last_aabb, _cards, _lat_cards)
+	if _v2 != null:
+		var tvk := Time.get_ticks_usec()
+		_v2.kick()  # (--belt-v2-async: the updates since the last frame start on the engine's worker now)
+		_prof("v2_kick", tvk)
 	if prof_on:
 		_prof_ema_add("mv", float(Time.get_ticks_usec() - t_mv) / 1000.0)
 	var spent := Time.get_ticks_usec() - start
@@ -6887,7 +5837,9 @@ func _start(delta: float) -> void:
 			if msg.get("t") == "brm":
 				has_brm = true
 				break
-	var hsw_msgs := _hsw_prepend(_inbox) if Job.verify_hand or not _hsw_del.is_empty() else []
+	var vh_on := effective_verify_hand()
+	job.verify_hand_on = vh_on
+	var hsw_msgs := _hsw_prepend(_inbox) if vh_on or not _hsw_del.is_empty() else []
 	if not hsw_msgs.is_empty():
 		hsw_msgs.append_array(_inbox)
 		job.msgs = hsw_msgs
@@ -7146,12 +6098,23 @@ func _apply(job: Job) -> void:
 			lanes.take_snapshots(job.far_snap)
 			_prof("ho_snap", ts)
 		var base_sq := job.handover_sq if Job.walk_handover and job.handover_sq.z >= -0.5 else job.square
-		var ho := [handover_square(base_sq), job.held_chunks, unknown_items.keys()]
-		if not skip_same or ho != _ho_last:
-			_ho_last = ho
-			var th := Time.get_ticks_usec()
-			lanes.hand_over(ho[0], job.held_chunks, ho[2])
-			_prof("ho_hand", th)
+		var skip_v2_wait := false
+		if _v2 != null and BeltV2.handover_sync and _v2.v2_count() > 0:
+			var v2_dt := v2_drawn_now()
+			if v2_dt < 0.0 and _v2_draw != null and bool(_v2_draw.call("available")):
+				_v2_last_presented_sq = Vector3(0.0, 0.0, -1.0)
+			var v2_sq := _v2_display_square(v2_dt) if v2_dt >= 0.0 else _v2_last_presented_sq
+			if v2_sq.z >= 0.0:
+				base_sq = v2_sq
+			elif _v2.v1_count() == 0:
+				skip_v2_wait = true
+		if not skip_v2_wait:
+			var ho := [handover_square(base_sq), job.held_chunks, unknown_items.keys()]
+			if not skip_same or ho != _ho_last:
+				_ho_last = ho
+				var th := Time.get_ticks_usec()
+				lanes.hand_over(ho[0], job.held_chunks, ho[2])
+				_prof("ho_hand", th)
 		if lanes.has_method("set_near_3d_exhausted"):
 			lanes.set_near_3d_exhausted(job.cap_exhausted)
 	_prof("handover", t1)
@@ -7168,7 +6131,7 @@ func _apply(job: Job) -> void:
 			_hands = _hands.slice(_hands.size() - 4096)
 	stats["ie"] = int(stats.get("ie", 0)) + job.ie_n
 	t1 = Time.get_ticks_usec()
-	if job.paths != null:
+	if job.paths != null and not job.paths.is_empty():
 		_paths_image = job.paths
 		if _paths == null or _paths.get_width() != job.paths.get_width() or _paths.get_height() != job.paths.get_height():
 			_paths = ImageTexture.create_from_image(job.paths)
@@ -7353,6 +6316,16 @@ func _upload(p: Dictionary) -> void:
 ## Where an item (by unique id) is drawn now, or null (quality_marks.gd puts its quality there; under
 ## the ground it isn't drawn). Asked for once, it is known from the next job on.
 func position_of(uid: int) -> Variant:
+	if _v2 != null and _v2_draw != null and bool(_v2_draw.call("available")):
+		var vt := v2_drawn_now()
+		if vt < 0.0:
+			vt = v2_drawn_tick()
+		if vt >= 0.0:
+			var p2: Variant = _v2_draw.call("item_position", uid, vt)
+			if p2 != null:
+				return p2
+		if _v2.v1_count() == 0:
+			return null
 	_watch[uid] = true
 	var p: Array = _positions.get(uid, [])
 	if p.is_empty() or (p.size() > 5 and bool(p[5])):
@@ -7372,105 +6345,16 @@ func position_of(uid: int) -> Variant:
 ## What the shaders draw for a kind now, worked out from its records as belt_path.gdshaderinc does:
 ## per slot [where (with its lift), cosine of its turn], or null where nothing is drawn (tests).
 func drawn(key: int) -> Array:
-	var out: Array = []
-	if _job_active():
-		return out
-	if _state.draw != null:
-		return _state.draw.drawn(key, _drawn - _clock_base)
-	var kind: Kind = _state.kinds.get(key)
-	if kind == null or kind.base < 0:
-		return out
-	var recs := _state.records
-	var t := _drawn - _clock_base
-	for slot in kind.slots.size():
-		var o := (kind.base + slot) * BeltRecords.FLOATS
-		var d := recs.data
-		# (A pile's copy points at its item's record: k steps up, its own turn.)
-		var k := d[o + 13]
-		var lift_k := 0.0
-		var own_c := 0.0
-		if k > 0.5:
-			lift_k = d[o + 14] * k
-			own_c = d[o + 8]
-			o += int(d[o + 12]) * BeltRecords.FLOATS
-		var code := d[o + 11]
-		if code < -0.5:
-			out.append(null)
-			continue
-		var g := clampf((t - d[o + 3]) / (d[o + 7] - d[o + 3]), 0.0, 1.0) if d[o + 7] > d[o + 3] else 1.0
-		var at := Vector3(d[o], d[o + 1], d[o + 2])
-		if code < 0.5:
-			at += Vector3(d[o + 4], d[o + 5], d[o + 6]) * g
-		elif _paths_image != null:
-			var c := int(code + 0.5) - 1
-			var first := c / 64
-			var pieces := c - first * 64 + 1
-			var f := clampf(g, 0.0, 1.0) * pieces
-			var i := mini(int(f), pieces - 1)
-			var w := _paths_image.get_width()
-			var p0 := _paths_image.get_pixel((first + i) % w, (first + i) / w)
-			var p1 := _paths_image.get_pixel((first + i + 1) % w, (first + i + 1) / w)
-			var p := p0.lerp(p1, f - i)
-			if p.a < 0.5:
-				out.append(null)
-				continue
-			at += Vector3(p.r, p.g, p.b)
-		out.append([at + Vector3(0.0, d[o + 10] + lift_k, 0.0), own_c if k > 0.5 else d[o + 8]])
-	return out
+	if _job_active() or _state.draw == null:
+		return []
+	return _state.draw.drawn(key, _drawn - _clock_base)
 
 
-## (--belt-draw-lattice) What the shaders draw of a kind's lattice now, as belt_path.gdshaderinc does:
-## per record [where (with its lift), cosine of its turn, who its item is and its run's seed (-1 and 0 for a
-## slot's own turn): ItemCards.lattice_variant of those is the model variant drawn], or null where nothing is
-## drawn (tests).
+## (--belt-draw-lattice) What the shaders draw of a kind's lattice now (tests).
 func drawn_lattice(key: int) -> Array:
-	var out: Array = []
-	if _job_active():
-		return out
-	var lat: RefCounted = _state.lattice
-	if not (lat is BeltLattice):
-		return lat.drawn_lattice(key, _drawn - _clock_base)
-	var kd = lat.kinds.get(key)
-	if kd == null or kd.base < 0:
-		return out
-	var d: PackedFloat32Array = lat.records.data
-	var t := _drawn - _clock_base
-	for slot in kd.top:
-		var o: int = (kd.base + slot) * BeltRecords.FLOATS
-		var k := d[o + 13]
-		var lift_k := 0.0
-		var own_c := 0.0
-		if k > 0.5:
-			lift_k = d[o + 14] * k
-			own_c = d[o + 8]
-			o += roundi(d[o + 12]) * BeltRecords.FLOATS
-		if d[o + 11] < -0.5:
-			out.append(null)
-			continue
-		var g := clampf((t - d[o + 3]) / (d[o + 7] - d[o + 3]), 0.0, 1.0) if d[o + 7] > d[o + 3] else 1.0
-		var slid := 0
-		if d[o + 13] < 0.5 and d[o + 14] > 0.5 and d[o + 15] > 0.0:
-			# (A held clock, belt_lattice.gd close and start: from texel 1 w, texel 1 y periods on, 0 on and on.)
-			var tq := clampf(t, d[o + 7], d[o + 7] + d[o + 5] * d[o + 15] if d[o + 5] > 0.0 else INF) if d[o + 7] > d[o + 3] else t
-			var q := (tq - d[o + 3]) / d[o + 15]
-			g = q - floorf(q)
-			slid = floori(q)
-			# (handover) Hidden where its item is the simulation's to draw (texel 3 y: belt_lattice.gd _hand_code).
-			var hy := -d[o + 13]
-			if hy > 0.5 and (g >= hy - 1.0 if hy < 2.5 else g < hy - 3.0):
-				out.append(null)
-				continue
-		var at := Vector3(d[o], d[o + 1], d[o + 2]) + Vector3(d[o + 4], 0.0 if d[o + 13] < 0.5 and d[o + 14] > 0.5 else d[o + 5], d[o + 6]) * g
-		var c := own_c if k > 0.5 else d[o + 8]
-		var who := -1
-		var run := 0
-		if d[o + 13] < 0.5 and d[o + 14] > 1.5:
-			# (Who the slot's item is now: belt_path.gdshaderinc's belt_lattice_turn.)
-			who = roundi(d[o + 8]) + slid
-			run = roundi(d[o + 9])
-			c = cos(ItemCards.lattice_turn(who, run, roundi(k) if k > 0.5 else 0))
-		out.append([at + Vector3(0.0, d[o + 10] + lift_k, 0.0), c, who, run])
-	return out
+	if _job_active() or _state.lattice == null:
+		return []
+	return _state.lattice.drawn_lattice(key, _drawn - _clock_base)
 
 
 ## (--inserter-handoff) The inserters' takes and puts the jobs found since the last call (Job.hands), oldest
@@ -7486,29 +6370,24 @@ func sim() -> RefCounted:
 	return _state.sim
 
 
-## Whether an item (by unique id) is drawn from here, on either path (tests; only while no job runs).
+## Whether an item (by unique id) is drawn from here (tests; only while no job runs).
 func has_item(uid: int) -> bool:
-	if _state.draw != null:
-		return _state.draw.has_item(uid)
-	return _state.items.has(uid)
+	return _state.draw != null and _state.draw.has_item(uid)
 
 
-## The drawn tick an item's record hides from (texel 3 w: an inserter's or F's take), -1 none (tests; only while
-## no job runs; a library built before it says -1).
+## The drawn tick an item's record hides from (texel 3 w: an inserter's or F's take), -1 none (tests).
 func hide_of(uid: int) -> float:
-	if _state.draw != null:
-		return float(_state.draw.hide_of(uid)) if _state.draw.has_method("hide_of") else -1.0
-	var it: Item = _state.items.get(uid)
-	return -1.0 if it == null else it.hide_at
+	if _state.draw != null and _state.draw.has_method("hide_of"):
+		return float(_state.draw.hide_of(uid))
+	return -1.0
 
 
-## The drawn tick an item's record shows from (texel 3 w: an inserter's or Z-drop's put), -1 none (tests; only while
-## no job runs; a library built before it says -1).
+## The drawn tick an item's record shows from (texel 3 w: an inserter's or Z-drop's put), -1 none (tests).
 func show_of(uid: int) -> float:
-	if _state.draw != null:
-		return float(_state.draw.show_of(uid)) if _state.draw.has_method("show_of") else -1.0
-	var it: Item = _state.items.get(uid)
-	return -1.0 if it == null else it.show_at
+	if _state.draw != null and _state.draw.has_method("show_of"):
+		return float(_state.draw.show_of(uid))
+	return -1.0
+
 
 
 func _bench_report(delta: float) -> void:

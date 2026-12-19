@@ -1839,6 +1839,7 @@ func _menus() -> void:
 	await _graphics_settings_layout()
 	await _settings_tabs_layout()
 	await _view_distance_limits()
+	await _settings_search_tests()
 
 
 func _tip_has(c: Control, word: String) -> bool:
@@ -2142,8 +2143,11 @@ func _graphics_settings_layout() -> void:
 ## section-key name) is on the new one, More drawers included.
 func _settings_tabs_layout() -> void:
 	var prev_layout: int = SettingsWindow.old_settings_layout_override
+	var prev_more: int = SettingsWindow.old_settings_more_override
 	SettingsWindow.old_settings_layout_override = -1
+	SettingsWindow.old_settings_more_override = -1
 	check(not SettingsWindow.use_old_settings_layout(), "settings layout: the card layout by default (no --settings-layout=old)")
+	check(not SettingsWindow.use_old_settings_more(), "Q16/Q17: Sound and Interface unfold all settings by default (no --settings-more=old)")
 	var fake := GDScript.new()
 	fake.source_code = "extends RefCounted\nfunc is_open() -> bool:\n\treturn true\nfunc run(_t, cmd: String) -> String:\n\tif cmd.contains(\"table_to_json\"):\n\t\treturn \"{}\"\n\treturn \"\"\n"
 	fake.reload()
@@ -2173,37 +2177,58 @@ func _settings_tabs_layout() -> void:
 					"settings layout: %s builds in columns of category cards on the wide pane (%d columns, %d cards, pane %.0f)" % [
 						tab, (cols as HBoxContainer).get_child_count() if cols is HBoxContainer else 0, cards, width])
 		if layout == 1:
-			# A card's More drawer opens, keeps open across a rebuild, and closes.
-			w.open_tab("Interface")
+			# Q16/Q17: Sound and Interface show all controls with no visible More buttons by default.
+			for flat_tab: String in ["Sound", "Interface"]:
+				w.open_tab(flat_tab)
+				await get_tree().process_frame
+				var visible_more := 0
+				for btn: Node in w._pane.find_children("graphics-more-*", "Button", true, false):
+					if (btn as Button).visible:
+						visible_more += 1
+				check(visible_more == 0, "Q16/Q17: %s has no visible More buttons by default (%d)" % [flat_tab, visible_more])
+			# A card's More drawer on Other opens, keeps open across a rebuild, and closes.
+			w.open_tab("Other")
 			await get_tree().process_frame
-			var more := w.find_child("graphics-more-interface-interaction", true, false) as Button
-			var wrap := w.find_child("graphics-advanced-interface-interaction", true, false) as Control
-			var shut := more != null and wrap != null and not wrap.visible and more.text.begins_with("More (")
+			var more := w.find_child("graphics-more-other-server", true, false) as Button
+			var wrap := w.find_child("graphics-advanced-other-server", true, false) as Control
+			var shut := more != null and wrap != null and more.visible and not wrap.visible and more.text.begins_with("More (")
 			if more != null:
 				more.button_pressed = true
 			var opened := wrap != null and wrap.visible and more.text == "Less"
-			w.open_tab("Interface")
+			w.open_tab("Other")
 			await get_tree().process_frame
-			more = w.find_child("graphics-more-interface-interaction", true, false) as Button
-			wrap = w.find_child("graphics-advanced-interface-interaction", true, false) as Control
+			more = w.find_child("graphics-more-other-server", true, false) as Button
+			wrap = w.find_child("graphics-advanced-other-server", true, false) as Control
 			var kept := more != null and wrap != null and wrap.visible
 			if more != null:
 				more.button_pressed = false
 			var closed := wrap != null and not wrap.visible
 			# A setting in a More drawer still sets its key.
-			var pipette := w.find_child("interface-quick_pipette", true, false) as CheckBox
-			var was: Variant = Settings.get_value("interface", "quick_pipette")
-			var had: bool = Settings.has_value("interface", "quick_pipette")
+			var verbose := w.find_child("factorio-verbose_logging", true, false) as CheckBox
+			var was: Variant = Settings.get_value("factorio", "verbose_logging")
+			var had: bool = Settings.has_value("factorio", "verbose_logging")
 			var sets := false
-			if pipette != null:
-				pipette.button_pressed = not bool(was)
-				sets = bool(Settings.get_value("interface", "quick_pipette")) != bool(was)
-				pipette.set_pressed_no_signal(bool(was))
-				Settings.set_value("interface", "quick_pipette", was, false)
+			if verbose != null:
+				verbose.button_pressed = not bool(was)
+				sets = bool(Settings.get_value("factorio", "verbose_logging")) != bool(was)
+				verbose.set_pressed_no_signal(bool(was))
+				Settings.set_value("factorio", "verbose_logging", was, false)
 				if not had:
-					Settings.reset_value("interface", "quick_pipette")
+					Settings.reset_value("factorio", "verbose_logging")
 			check(shut and opened and kept and closed and sets,
-				"settings layout: Interaction's More opens, stays open across a rebuild, closes, and its setting saves (%s %s %s %s %s)" % [shut, opened, kept, closed, sets])
+				"settings layout: Other's More opens, stays open across a rebuild, closes, and its setting saves (%s %s %s %s %s)" % [shut, opened, kept, closed, sets])
+			# --settings-more=old restores More drawers on Sound and Interface.
+			SettingsWindow.old_settings_more_override = 1
+			w.open_tab("Sound")
+			await get_tree().process_frame
+			var sound_more := w.find_child("graphics-more-sound-volume", true, false) as Button
+			var sound_old := sound_more != null and sound_more.visible and sound_more.text.begins_with("More (")
+			w.open_tab("Interface")
+			await get_tree().process_frame
+			var iface_more := w.find_child("graphics-more-interface-interaction", true, false) as Button
+			var iface_old := iface_more != null and iface_more.visible and iface_more.text.begins_with("More (")
+			SettingsWindow.old_settings_more_override = -1
+			check(sound_old and iface_old, "Q16/Q17: --settings-more=old restores More buttons on Sound (%s) and Interface (%s)" % [sound_old, iface_old])
 		w.queue_free()
 		await get_tree().process_frame
 	for tab: String in tabs:
@@ -2215,6 +2240,7 @@ func _settings_tabs_layout() -> void:
 	check(((names[1] as Dictionary)["Mod settings"] as Dictionary).keys().filter(func(n: String) -> bool: return n.begins_with("mod-")).size() == SettingsWindow.MOD_SETTINGS.size(),
 		"settings layout: every runtime-global setting of the bridge is in a Mod settings card")
 	SettingsWindow.old_settings_layout_override = prev_layout
+	SettingsWindow.old_settings_more_override = prev_more
 	await get_tree().process_frame
 
 
@@ -2232,11 +2258,15 @@ func _setting_control_names(root: Node) -> Dictionary:
 
 func _view_distance_limits() -> void:
 	var prev_override: int = SettingsWindow.old_graphics_layout_override
+	var prev_mode: String = BeltLanesScript.belt_radius_mode
 	var prev_vr: Variant = Settings.get_value("graphics", "view_radius")
 	var prev_dh: Variant = Settings.get_value("graphics", "distant_horizon")
 	var prev_er: Variant = Settings.get_value("graphics", "entity_radius")
 	var prev_bd: Variant = Settings.get_value("graphics", "belt_distance")
+	var prev_auto: Variant = Settings.get_value("graphics", "belt_camera")
+	Settings.set_value("graphics", "belt_camera", true, false)
 	SettingsWindow.old_graphics_layout_override = 0
+	BeltLanesScript.belt_radius_mode = "view"
 	Settings.set_value("graphics", "view_radius", 4, false)
 	Settings.set_value("graphics", "distant_horizon", 96, false)
 	Settings.set_value("graphics", "entity_radius", 128, false)
@@ -2259,12 +2289,16 @@ func _view_distance_limits() -> void:
 	var belt_slider := w.find_child("graphics-belt_distance", true, false) as HSlider
 	var belt_btn := w.find_child("graphics-belt_distance-value", true, false) as Button
 	var belt_edit := w.find_child("graphics-belt_distance-value-edit", true, false) as LineEdit
+	var belt_title := belt_slider.get_meta(&"row_title", null) as Label if belt_slider != null else null
 
 	check(view_slider != null and int(view_slider.max_value) == 10
 		and dh_slider != null and int(dh_slider.max_value) == 256
 		and ent_slider != null and int(ent_slider.max_value) == 128 and int(ent_slider.value) == 128
 		and belt_slider != null and int(belt_slider.max_value) == 128 and int(belt_slider.value) == 128,
 		"view distance limits: view max 10, distant horizon max 256, entity/belt default to view distance (128) at right end")
+	var auto_box := w.find_child("graphics-belt_camera", true, false) as CheckBox
+	check(belt_slider != null and belt_slider.editable and belt_btn != null and not belt_btn.disabled
+		and belt_title != null and auto_box != null and auto_box.button_pressed, "belt distance editable in auto mode")
 
 	var type_commit := func(btn: Button, edit: LineEdit, text: String) -> void:
 		btn.pressed.emit()
@@ -2306,6 +2340,41 @@ func _view_distance_limits() -> void:
 		and dh_btn.get_theme_color("font_color") == Kit.WHITE,
 		"distant horizon: typing 96 restores normal colour")
 
+	type_commit.call(view_btn, view_edit, "3")
+	check(int(Settings.get_value("graphics", "entity_radius")) == 96
+		and int(Settings.get_value("graphics", "belt_distance")) == 128,
+		"view distance limits: lowering view distance skips overwriting saved belt_distance in view mode")
+	type_commit.call(belt_btn, belt_edit, "64")
+	check(not auto_box.button_pressed and not Settings.get_value("graphics", "belt_camera") and int(Settings.get_value("graphics", "belt_distance")) == 64, "typed distance takes control")
+	auto_box.button_pressed = true
+	check(Settings.get_value("graphics", "belt_camera"), "camera control restored")
+
+	w.queue_free()
+	await get_tree().process_frame
+
+	# Manual mode (--belt-radius=manual): slider enabled and view distance clamps belt_distance as before.
+	BeltLanesScript.belt_radius_mode = "manual"
+	Settings.set_value("graphics", "view_radius", 4, false)
+	Settings.set_value("graphics", "entity_radius", 128, false)
+	Settings.set_value("graphics", "belt_distance", 128, false)
+	var wm: Node = SettingsWindow.new()
+	add_child(wm)
+	await get_tree().process_frame
+	await get_tree().process_frame
+
+	view_btn = wm.find_child("graphics-view_radius-value", true, false) as Button
+	view_edit = wm.find_child("graphics-view_radius-value-edit", true, false) as LineEdit
+	ent_slider = wm.find_child("graphics-entity_radius", true, false) as HSlider
+	ent_btn = wm.find_child("graphics-entity_radius-value", true, false) as Button
+	ent_edit = wm.find_child("graphics-entity_radius-value-edit", true, false) as LineEdit
+	belt_slider = wm.find_child("graphics-belt_distance", true, false) as HSlider
+	belt_btn = wm.find_child("graphics-belt_distance-value", true, false) as Button
+	belt_edit = wm.find_child("graphics-belt_distance-value-edit", true, false) as LineEdit
+
+	check(belt_slider != null and belt_slider.editable and is_equal_approx(belt_slider.modulate.a, 1.0)
+		and belt_btn != null and not belt_btn.disabled,
+		"view distance limits: Belt item distance is editable in manual mode")
+
 	type_commit.call(ent_btn, ent_edit, "256")
 	type_commit.call(belt_btn, belt_edit, "256")
 	check(int(Settings.get_value("graphics", "entity_radius")) == 128
@@ -2320,13 +2389,175 @@ func _view_distance_limits() -> void:
 		and int(ent_slider.value) == 96 and int(belt_slider.value) == 96,
 		"entity and belt distance: lowering view distance to 3 (96 tiles) steps maxes and values down to 96")
 
-	w.queue_free()
+	wm.queue_free()
 	await get_tree().process_frame
 	SettingsWindow.old_graphics_layout_override = prev_override
+	Settings.set_value("graphics", "belt_camera", prev_auto, false)
+	BeltLanesScript.belt_radius_mode = prev_mode
 	Settings.set_value("graphics", "view_radius", prev_vr, false)
 	Settings.set_value("graphics", "distant_horizon", prev_dh, false)
 	Settings.set_value("graphics", "entity_radius", prev_er, false)
 	Settings.set_value("graphics", "belt_distance", prev_bd, false)
+
+
+func _settings_search_tests() -> void:
+	var prev_g := SettingsWindow.old_graphics_layout_override
+	var prev_s := SettingsWindow.old_settings_layout_override
+	var prev_more := SettingsWindow.old_settings_more_override
+	SettingsWindow.old_graphics_layout_override = 0
+	SettingsWindow.old_settings_layout_override = 0
+	SettingsWindow.old_settings_more_override = 0
+
+	var w: Node = SettingsWindow.new()
+	add_child(w)
+	await get_tree().process_frame
+	var search_btn := w.find_child("SearchButton", true, false) as Button
+	var search_box := w.find_child("SearchBox", true, false) as LineEdit
+	check(search_btn != null and search_btn.tooltip_text == "Search (Ctrl+F)" and search_box != null and not search_box.visible,
+		"settings search: top-right magnifier button with Ctrl+F tooltip and collapsed LineEdit")
+	var ctrl_f := InputEventKey.new()
+	ctrl_f.ctrl_pressed = true
+	ctrl_f.keycode = KEY_F
+	ctrl_f.physical_keycode = KEY_F
+	ctrl_f.pressed = true
+	w._unhandled_input(ctrl_f)
+	check(search_box.visible, "settings search: Ctrl+F opens the search box")
+	search_box.text = "ssao"
+	search_box.text_changed.emit("ssao")
+	var c_light := w.find_child("graphics-cat-lighting", true, false) as Control
+	var c_disp := w.find_child("graphics-cat-display", true, false) as Control
+	var empty_lbl := w.find_child("SettingsSearchEmpty", true, false) as Label
+	check(c_light != null and c_light.visible and c_disp != null and not c_disp.visible and empty_lbl != null and not empty_lbl.visible,
+		"settings search: category filter keeps matching cards and hides non-matching cards")
+	var adv_light := w.find_child("graphics-advanced-lighting", true, false) as Control
+	var more_light := w.find_child("graphics-more-lighting", true, false) as Button
+	check(adv_light != null and not adv_light.visible, "settings search: lighting More section starts collapsed")
+	search_box.text = "shadow distance"
+	search_box.text_changed.emit("shadow distance")
+	check(adv_light.visible and more_light != null and more_light.text == "Less",
+		"settings search: matching a row inside More temporarily expands that More section")
+	var esc_ev := InputEventKey.new()
+	esc_ev.keycode = KEY_ESCAPE
+	esc_ev.physical_keycode = KEY_ESCAPE
+	esc_ev.pressed = true
+	var closed_count := [0]
+	var on_closed := func() -> void: closed_count[0] = int(closed_count[0]) + 1
+	w.closed.connect(on_closed)
+	w._unhandled_input(esc_ev)
+	check(search_box.text == "" and not adv_light.visible and c_disp.visible and int(closed_count[0]) == 0,
+		"settings search: first Esc clears query, restores pre-search More state, and does not close window")
+	search_box.text = "xyznonexistent_setting"
+	search_box.text_changed.emit(search_box.text)
+	check(empty_lbl.visible and not c_light.visible, "settings search: 0 matches shows empty-state message")
+	search_box.text = ""
+	search_box.text_changed.emit("")
+	w._unhandled_input(esc_ev)
+	check(not search_box.visible and int(closed_count[0]) == 0,
+		"settings search: Esc on empty open search collapses search box before closing window")
+	w._unhandled_input(esc_ev)
+	check(int(closed_count[0]) == 1, "settings search: Esc after collapsing search closes window")
+
+	# Controls key search + _capturing guard (Ctrl+F & Esc must go to key capture, not search).
+	w.open_tab("Controls")
+	await get_tree().process_frame
+	search_box.visible = true
+	search_box.text = "move up"
+	search_box.text_changed.emit("move up")
+	var move_btn := w.find_child("controls-move_up-0", true, false) as Button
+	var group_move := w.find_child("graphics-cat-controls-group-movement", true, false) as Control
+	var group_combat := w.find_child("graphics-cat-controls-group-combat", true, false) as Control
+	check(move_btn != null and move_btn.is_visible_in_tree() and group_move != null and group_move.visible
+		and (group_combat == null or not group_combat.visible),
+		"settings search: Controls tab filters matching action card and hides others")
+	var orig_keys: Array = Settings.keys_for("move_up")
+	move_btn.pressed.emit()
+	check(w._capturing == "move_up/0", "settings search: clicking binding enters capture mode")
+	w._input(esc_ev)
+	check(w._capturing == "" and search_box.text == "move up",
+		"settings search: Esc during keybind capture cancels capture without clearing active search")
+	move_btn = w.find_child("controls-move_up-0", true, false) as Button
+	check(move_btn != null and move_btn.is_visible_in_tree(),
+		"settings search: search filter survives Controls tab rebuild after capture")
+	move_btn.pressed.emit()
+	w._input(ctrl_f)
+	check(w._capturing == "" and not search_box.has_focus(),
+		"settings search: Ctrl+F during keybind capture is consumed by capture, not search")
+	Settings.bind("move_up", orig_keys)
+	w.queue_free()
+	await get_tree().process_frame
+
+	# Root search in SettingsList (FrontEnd._show_settings) + index + click-to-jump.
+	var idx: Array[Dictionary] = SettingsWindow.collect_search_index()
+	var has_graphics := false
+	var has_mod_setting := false
+	for item in idx:
+		var t := str(item.get("tab", ""))
+		if t == "Graphics":
+			has_graphics = true
+		if t == "Mod settings" and str(item.get("control_name", "")) == "mod-f3d-chunks-per-tick":
+			has_mod_setting = true
+	check(has_graphics and has_mod_setting,
+		"settings search: collect_search_index gathers all categories including static Mod settings without RCON")
+
+	var theme_before: Theme = get_tree().root.theme
+	var quit_before := get_tree().auto_accept_quit
+	var fe: Node = FrontEndScript.new()
+	add_child(fe)
+	await get_tree().process_frame
+	fe._show_main_menu()
+	fe._show_settings("")
+	await get_tree().process_frame
+	var slist := fe._settings as Control
+	var rbtn := slist.find_child("SearchButton", true, false) as Button
+	var rbox := slist.find_child("SearchBox", true, false) as LineEdit
+	var rres := slist.find_child("SettingsRootSearchResults", true, false) as ScrollContainer
+	check(rbtn != null and rbox != null and not rbox.visible and rres != null and not rres.visible,
+		"settings search: SettingsList has magnifier button and hidden root search results")
+	fe._unhandled_input(ctrl_f)
+	check(rbox.visible, "settings search: Ctrl+F opens SettingsList root search")
+	rbox.text = "ambient occlusion"
+	rbox.text_changed.emit("ambient occlusion")
+	var hits := rres.find_children("SearchHit_*", "Button", true, false)
+	check(rres.visible and not hits.is_empty(),
+		"settings search: root search populates grouped results (%d hits)" % hits.size())
+	var jumped_page := false
+	if not hits.is_empty():
+		(hits[0] as Button).pressed.emit()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var spage := fe._root.find_child("SettingsPage", true, false) as Control
+		jumped_page = spage != null and not slist.visible
+		if spage != null:
+			var sp_confirm := spage.find_child("Confirm", true, false) as Button
+			if sp_confirm != null:
+				sp_confirm.pressed.emit()
+			else:
+				spage.queue_free()
+	check(jumped_page, "settings search: clicking root search hit jumps to the target SettingsPage")
+	if fe._settings != null and fe._settings_close.is_valid():
+		fe._settings_close.call()
+	fe.queue_free()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	get_tree().root.theme = theme_before
+	get_tree().auto_accept_quit = quit_before
+
+	# --settings-search=off restores old title bar without magnifier/SearchBox.
+	Switches.set_test_args(PackedStringArray(["--settings-search=off"]))
+	check(not SettingsWindow.search_enabled(), "settings search: --settings-search=off disables search")
+	var w_off: Node = SettingsWindow.new()
+	add_child(w_off)
+	await get_tree().process_frame
+	check(w_off.find_child("SearchButton", true, false) == null and w_off.find_child("SearchBox", true, false) == null,
+		"settings search: --settings-search=off omits search button and box")
+	w_off.queue_free()
+	await get_tree().process_frame
+	Switches.reset_cache()
+
+	SettingsWindow.old_graphics_layout_override = prev_g
+	SettingsWindow.old_settings_layout_override = prev_s
+	SettingsWindow.old_settings_more_override = prev_more
 
 
 ## N7 (owner): add-ons and model packs aren't in Settings: the Settings list has no Add-ons or Model
@@ -2870,6 +3101,172 @@ func _map_train_paths(ui, view, m) -> void:
 ## highlighted; a tag on the found machines merged into their row; the list stays open, a result picked turns
 ## teal), a tag dragged (`tag_move`, the map staying put), the next / previous surface keys (Down / Up) and the
 ## title bar's back / forward (Alt+Left / Alt+Right, mouse buttons 4 / 5) through the places the map jumped to.
+## The owner's ask: wheeling out at the 3D view's farthest zoom does what wheeling in at the map's
+## closest zoom does, mirrored (--zoom-out-map): the same orange bar, then the map.
+func _zoom_out_map(ui) -> void:
+	var args_were := Switches.args()
+	Switches.set_test_args(PackedStringArray())
+	var auto_was = Settings.get_value("camera", "map_auto_swap")
+	Settings.set_value("camera", "map_auto_swap", false)
+	var holder := Node3D.new()
+	add_child(holder)
+	var rig := CameraRig.new()
+	holder.add_child(rig)
+	var walker := Node3D.new()
+	holder.add_child(walker)
+	walker.position = Vector3(30, 0, -20)
+	rig.target = walker
+	var vgs := GDScript.new()
+	vgs.source_code = "extends Node\nvar rig\nvar avatar\nvar cursor_item := \"\"\nvar cursor_slot := 0\nvar cursor_tool := \"\"\n"
+	vgs.reload()
+	var viewer: Node = vgs.new()
+	viewer.rig = rig
+	viewer.avatar = walker
+	var player_was = ui.player
+	ui.player = viewer
+	if ui.map_view.is_open():
+		ui.open_map(false)
+	await get_tree().process_frame  # the UI finds the player's rig
+	rig.global_position = Vector3(30, 0, -20)
+	var bar = ui.get("to_map_bar")
+	var bar_value := func() -> float:
+		return float(bar.bar.value) if bar != null and bar.bar != null else -1.0
+	var bar_shown := func() -> bool:
+		return bar != null and bar.visible
+	# The character's view at its farthest zoom: one scroll out fills a fifth of the bar, the map stays shut.
+	rig._distance_goal = rig.max_distance
+	rig.zoom(1.1)
+	var one_fifth: bool = not ui.map_view.is_open() and bar_shown.call() and is_equal_approx(bar_value.call(), 100.0 / ui.to_map_bar.scrolls)
+	var same_bar: bool = bar != null and bar.get_script() == ui.map_view._enter_3d_panel.get_script() \
+		and bar.offset_top == ui.map_view._enter_3d_panel.offset_top
+	# Zooming in empties it.
+	rig.zoom(0.9)
+	var emptied: bool = not bar_shown.call() and is_zero_approx(bar_value.call())
+	# Left alone it drains, as the map's does.
+	rig._distance_goal = rig.max_distance
+	rig.zoom(1.1)
+	rig.zoom(1.1)
+	if bar != null:
+		bar._process(0.5)
+		var held := is_equal_approx(bar_value.call(), 200.0 / ui.to_map_bar.scrolls)
+		bar._process(1.0)
+		emptied = emptied and held and not bar_shown.call()
+	check(one_fifth and same_bar and emptied,
+		"zoom out at the 3D view's farthest zoom fills the map's orange bar (same bar, place and count), zooming in or waiting empties it: %s %s %s (%.1f)" % [one_fifth, same_bar, emptied, bar_value.call()])
+	# Twice the scrolls of the map's zoom-in (owner: "2x as many scrolls"), which keeps its own count.
+	var twice: bool = ui.to_map_bar.scrolls == 2 * ui.map_view.ENTER_3D_SCROLLS and ui.map_view._enter_3d_panel.scrolls == ui.map_view.ENTER_3D_SCROLLS
+	check(twice, "the zoom-out bar takes %d scrolls, twice the map's %d (the map's zoom-in unchanged)" % [ui.to_map_bar.scrolls, ui.map_view._enter_3d_panel.scrolls])
+	# Full after as many scrolls: the map opens on the view at its closest zoom.
+	for i in ui.to_map_bar.scrolls - 1:
+		rig.zoom(1.1)
+	var not_yet: bool = not ui.map_view.is_open()
+	rig.zoom(1.1)
+	var opened: bool = not_yet and ui.map_view.is_open() and not ui.remote and is_equal_approx(ui.map_view.zoom, ui.map_view.MAX_ZOOM) \
+		and ui.map_view.centre.distance_to(Vector2(30, -20)) < 0.6 and not bar_shown.call()
+	check(opened, "%d scrolls out at the farthest zoom open the map on the view at its closest zoom (centre %s, zoom %.2f)" % [
+		ui.to_map_bar.scrolls, ui.map_view.centre, ui.map_view.zoom])
+	ui.open_map(false)
+	# The map's remote view (auto-swap off: no hand-off distance) goes back to the map where the view is.
+	ui.open_map(true)
+	ui.map_view.centre = Vector2(40, 12)
+	ui._zoom_into_world(Vector2(40, 12))
+	var in_remote: bool = ui.remote and rig.map_handoff_distance == INF
+	rig._distance_goal = rig.max_distance
+	for i in ui.to_map_bar.scrolls - 1:
+		rig.zoom(1.1)
+	var still_3d: bool = ui.remote and not ui.map_view.is_open()
+	rig.zoom(1.1)
+	var back: bool = not ui.remote and ui.map_view.is_open() and ui.map_view.centre.distance_to(Vector2(40, 12)) < 0.01 \
+		and is_equal_approx(ui.map_view.zoom, ui.map_view.MAX_ZOOM)
+	check(in_remote and still_3d and back, "the map's 3D view zoomed out past its farthest zoom fills the bar, then the map comes back where the view was: %s %s %s" % [in_remote, still_3d, back])
+	ui.open_map(false)
+	# Auto-swap on: the map at once, as zooming in on the map goes to 3D at once.
+	Settings.set_value("camera", "map_auto_swap", true)
+	rig._distance_goal = rig.max_distance
+	rig.zoom(1.1)
+	var at_once: bool = ui.map_view.is_open() and not bar_shown.call()
+	ui.open_map(false)
+	Settings.set_value("camera", "map_auto_swap", false)
+	# Short of the farthest zoom the wheel zooms as before.
+	rig._distance_goal = rig.max_distance * 0.5
+	rig.zoom(1.1)
+	var not_far: bool = not ui.map_view.is_open() and not bar_shown.call() and is_equal_approx(rig._distance_goal, rig.max_distance * 0.55)
+	# First person: no bar.
+	Switches.set_test_args(PackedStringArray(["--zoom-in-first-person=off"]))
+	rig.first_person = true
+	rig._distance_goal = rig.max_distance
+	for i in ui.to_map_bar.scrolls:
+		rig.zoom(1.1)
+	var fp_none: bool = not ui.map_view.is_open() and not bar_shown.call()
+	rig.first_person = false
+	Switches.set_test_args(PackedStringArray())
+	# --zoom-out-map=off: the wheel stops at the farthest zoom, as before.
+	Switches.set_test_args(PackedStringArray(["--zoom-out-map=off"]))
+	rig._distance_goal = rig.max_distance
+	for i in ui.to_map_bar.scrolls * 2:
+		rig.zoom(1.1)
+	var off_stays: bool = not ui.map_view.is_open() and not bar_shown.call() and is_equal_approx(rig._distance_goal, rig.max_distance)
+	check(at_once and not_far and fp_none and off_stays,
+		"auto-swap on opens the map at once; short of the farthest zoom, first person and --zoom-out-map=off as before: %s %s %s %s" % [at_once, not_far, fp_none, off_stays])
+	# --zoom-out-map-scrolls=5 = before (the map's own count).
+	var old_bar = ui.to_map_bar.get_script().new()
+	check(old_bar.scrolls == 5 and ui.zoom_out_map_scrolls() == 10, "the bar's own count is 5 by default, the zoom-out's 10")
+	old_bar.free()
+	Switches.set_test_args(PackedStringArray(["--zoom-out-map-scrolls=5"]))
+	check(ui.zoom_out_map_scrolls() == 5, "--zoom-out-map-scrolls=5 gives the old count")
+	Switches.set_test_args(PackedStringArray())
+	# The owner's ask: scrolling in at the closest zoom enters first person the same way, scrolling out leaves it.
+	var fp_bar = ui.get("to_fp_bar")
+	var fp_value := func() -> float:
+		return float(fp_bar.bar.value) if fp_bar != null and fp_bar.bar != null else -1.0
+	rig.first_person = false
+	rig._distance_goal = rig.MIN_DISTANCE
+	rig.zoom(0.9)
+	var fp_fifth: bool = fp_bar != null and fp_bar.visible and is_equal_approx(fp_value.call(), 100.0 / fp_bar.scrolls) and not rig.first_person
+	rig.zoom(1.1)  # zooming out empties it
+	var fp_emptied: bool = not fp_bar.visible and is_zero_approx(fp_value.call())
+	check(fp_fifth and fp_emptied, "zooming in at the closest zoom fills the same bar (%d scrolls), zooming out empties it: %s %s" % [fp_bar.scrolls, fp_fifth, fp_emptied])
+	rig._distance_goal = rig.MIN_DISTANCE
+	for i in fp_bar.scrolls - 1:
+		rig.zoom(0.9)
+	var fp_not_yet: bool = not rig.first_person
+	rig.zoom(0.9)
+	var fp_in: bool = rig.first_person and not fp_bar.visible
+	check(fp_not_yet and fp_in, "%d scrolls in at the closest zoom enter first person: %s %s" % [fp_bar.scrolls, fp_not_yet, fp_in])
+	# In first person the wheel out leaves it the same way, back to the view it came from.
+	var dist_before: float = rig._distance_goal
+	for i in fp_bar.scrolls - 1:
+		rig.zoom(1.1)
+	var still_fp: bool = rig.first_person
+	rig.zoom(1.1)
+	var left: bool = not rig.first_person and is_equal_approx(rig._distance_goal, dist_before)
+	check(still_fp and left, "%d scrolls out in first person go back to the view before: %s %s" % [fp_bar.scrolls, still_fp, left])
+	# Not in the cinematic view, with an add-on's camera, or the map's remote view; the switch off stays as before.
+	rig._distance_goal = rig.MIN_DISTANCE
+	rig.in_remote = true
+	for i in fp_bar.scrolls:
+		rig.zoom(0.9)
+	var none_remote: bool = not rig.first_person and not fp_bar.visible
+	rig.in_remote = false
+	Switches.set_test_args(PackedStringArray(["--zoom-in-first-person=off"]))
+	for i in fp_bar.scrolls:
+		rig.zoom(0.9)
+	var none_off: bool = not rig.first_person and not fp_bar.visible
+	Switches.set_test_args(PackedStringArray())
+	check(none_remote and none_off, "no first-person bar in the map's remote view or with --zoom-in-first-person=off: %s %s" % [none_remote, none_off])
+	Switches.set_test_args(args_were)
+	Settings.set_value("camera", "map_auto_swap", auto_was)
+	if ui.map_view.is_open():
+		ui.open_map(false)
+	if ui.remote:
+		ui.end_remote_view()
+	ui.player = player_was
+	if ui._remote_anchor != null and ui._remote_anchor.get_parent() == holder:
+		ui._remote_anchor = null  # made under this section's rig: freed with it
+	await get_tree().process_frame
+	holder.queue_free()
+
+
 func _map_search_browse(ui) -> void:
 	const MapSearchScript := preload("res://scripts/ui/factorio/map_search.gd")
 	const MapViewScript := preload("res://scripts/ui/factorio/map_view.gd")
@@ -3052,5 +3449,145 @@ func _map_search_browse(ui) -> void:
 	m.map_tags = had_tags
 	m.tags_changed.emit()
 	ui.open_map(false)
+	await get_tree().process_frame
+	sent()
+
+
+func _map_disk_cache_resources(ui) -> void:
+	const MapDiskCacheScript := preload("res://scripts/ui/factorio/map_disk_cache.gd")
+	const SwitchesScript := preload("res://scripts/switches.gd")
+	const SafeDeleteScript := preload("res://scripts/safe_delete.gd")
+	var test_root := "user://map-cache-ui-test"
+	var abs_root := ProjectSettings.globalize_path(test_root)
+	if DirAccess.dir_exists_absolute(abs_root) and not SafeDeleteScript.is_link(abs_root):
+		SafeDeleteScript.remove_tree(abs_root)
+
+	# 1. Zoom non-degradation: receiving 16x16 (`res=2`) preserves crisp pixels when a coarser (`res=8`)
+	# response arrives for the same stamp, and `request_map` sends `h` on zoom-out (`res <= wanted_res`)
+	# while omitting `h` on zoom-in (`res > wanted_res`) so coarse tiles upgrade cleanly.
+	var m1 := UiModel.new()
+	m1.character_si = 1
+	var c1 := MapCache.new(m1)
+	c1.configure_disk("save-alpha", 1, "gf1", test_root)
+	var hi_px: Array = []
+	for py in range(16):
+		for px in range(16):
+			hi_px.append(1 if px == 0 and py == 0 else 0)
+	m1.handle({
+		"t": "chart", "cx": 0, "cy": 0, "si": 1, "n": 16, "st": 4242,
+		"pal": [[20, 40, 60], [240, 200, 40]], "px": hi_px,
+		"rc": [
+			["iron-ore", 0, 0, 120000, 10, 3, 1024, 1024],
+			["iron-ore", 1, 0, 80000, 6, 3, 2560, 1024],
+			["crude-oil", 2, 2, 450000, 2, 12, 4608, 4608, 150],
+		],
+	})
+	m1.handle({"t": "chart", "cx": 1, "cy": 0, "si": 1, "n": 4, "st": 9001,
+		"pal": [[30, 50, 70]], "px": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]})
+	c1.flush()
+	check(int(m1.map_stamp_res.get(1, {}).get(Vector2i(0, 0), 0)) == 2
+		and int(m1.map_stamp_res.get(1, {}).get(Vector2i(1, 0), 0)) == 8,
+		"stamp resolution stored per chunk: res=2 for (0,0), res=8 for (1,0)")
+
+	# Coarse response matching same stamp must NOT overwrite finer 16x16 pixels.
+	m1.handle({"t": "chart", "cx": 0, "cy": 0, "si": 1, "n": 4, "st": 4242,
+		"pal": [[99, 99, 99]], "px": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]})
+	c1.flush()
+	var p0: Array = c1._pages.get(Vector2i(0, 0), [])
+	var page_img: Image = p0[0] if not p0.is_empty() else null
+	check(m1.map_chart_preserved and page_img != null and page_img.get_pixel(0, 0).to_rgba32() == Color8(240, 200, 40).to_rgba32()
+		and page_img.get_pixel(1, 0).to_rgba32() == Color8(20, 40, 60).to_rgba32(),
+		"zoom-out preserves 16x16 cached page pixels without blurring: preserved=%s" % m1.map_chart_preserved)
+
+	# request_map sends `h` at wanted res >= cached res, omits `h` when zooming in past cached res.
+	sent()
+	m1.request_map(Vector2i(0, 0), Vector2i(1, 0), 8)
+	var req_out := sent_one("map")
+	var h_out: Array = req_out.get("h", [])
+	check(h_out.size() == 2, "zoom-out sends stamps for both res=2 and res=8 chunks: %s" % [h_out])
+	sent()
+	m1.request_map(Vector2i(0, 0), Vector2i(1, 0), 2)
+	var req_in := sent_one("map")
+	var h_in: Array = req_in.get("h", [])
+	check(h_in.size() == 1 and int(h_in[0][0]) == 0 and int(h_in[0][1]) == 0,
+		"zoom-in omits res=8 chunk from h so it upgrades to 16x16: %s" % [h_in])
+
+	# 2. Resource clustering from chart.rc & MapDiskCache flush/reload round-trip.
+	var patches1: Array = m1.get_map_resource_patches(1)
+	check(patches1.size() == 2, "clustered two resource patches (adjacent iron-ore cells merged + crude-oil): %s" % [patches1])
+	var oil_p: Dictionary = patches1[0] if str(patches1[0]["n"]) == "crude-oil" else patches1[1]
+	var iron_p: Dictionary = patches1[0] if str(patches1[0]["n"]) == "iron-ore" else patches1[1]
+	check(int(iron_p["a"]) == 200000 and int(iron_p["c"]) == 16 and is_equal_approx(float(iron_p["at"].x), 6.25)
+		and int(oil_p.get("y", 0)) == 150,
+		"clustered patch sums amount/yield and computes weighted centroid: iron=%s oil=%s" % [iron_p, oil_p])
+
+	c1.flush_disk(true)
+	check(FileAccess.file_exists(abs_root.path_join("save-alpha/s1/index.bin"))
+		and FileAccess.file_exists(abs_root.path_join("save-alpha/s1/p_0_0.bin")),
+		"MapDiskCache writes index.bin and page zstd bins to user://map-cache")
+
+	# Simulate fresh join in a brand-new UiModel + MapCache.
+	var m2 := UiModel.new()
+	m2.character_si = 1
+	var c2 := MapCache.new(m2)
+	c2.configure_disk("save-alpha", 1, "gf1", test_root)
+	var p2: Array = c2._pages.get(Vector2i(0, 0), [])
+	var reloaded_img: Image = p2[0] if not p2.is_empty() else null
+	var patches2: Array = m2.get_map_resource_patches(1)
+	check(c2.is_charted(Vector2i(0, 0)) and reloaded_img != null and p2[1] != null
+		and reloaded_img.get_pixel(0, 0).to_rgba32() == Color8(240, 200, 40).to_rgba32()
+		and int(m2.map_stamps.get(1, {}).get(Vector2i(0, 0), 0)) == 4242
+		and patches2.size() == 2,
+		"fresh join immediately loads cached map pixels, texture, stamps, and clustered resource patches from disk")
+
+	# 3. MapView resource labels drawing + hover tooltip + --map-resource-labels=off + --map-disk-cache=off.
+	var view = ui.map_view
+	var orig_model = view.model
+	var orig_cache = view.cache
+	view.model = m2
+	view.cache = c2
+	view.centre = Vector2(10, 10)
+	view.following = false
+	view.zoom = 2.0
+	var was_open: bool = ui.map_open()
+	ui.open_map(true)
+	view._redraw = true
+	view.queue_redraw()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(view.resource_labels_drawn == 2, "MapView draws cached resource ore icon+quantity labels: %d" % view.resource_labels_drawn)
+	var tip_screen: Vector2 = view.tiles_to_screen(Vector2(4, 4))
+	view._hover_name = ""
+	view.update_hover_tip_at(tip_screen)
+	check(view._tip.visible and view._tip_icon.visible and view._tip_label.text.contains("Iron ore")
+		and view._tip_label.text.contains("200k"),
+		"hovering a cached patch shows icon + formatted quantity tooltip near cursor: %s" % view._tip_label.text)
+
+	# Switch gate: --map-resource-labels=off hides overlay labels.
+	SwitchesScript.set_test_args(PackedStringArray(["--map-resource-labels=off", "--map-disk-cache=off"]))
+	check(not MapDiskCacheScript.is_enabled(), "--map-disk-cache=off disables MapDiskCache")
+	view._redraw = true
+	view.queue_redraw()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(view.resource_labels_drawn == 0, "--map-resource-labels=off suppresses map resource labels")
+	SwitchesScript.reset_cache()
+
+	# Clean up test cache and restore view state.
+	var m_off := UiModel.new()
+	m_off.character_si = 1
+	var c_off := MapCache.new(m_off)
+	SwitchesScript.set_test_args(PackedStringArray(["--map-disk-cache=off"]))
+	c_off.configure_disk("save-alpha", 1, "gf1", test_root)
+	check(not c_off.is_charted(Vector2i(0, 0)), "configure_disk loads nothing when --map-disk-cache=off")
+	SwitchesScript.reset_cache()
+	c2._disk_cache.configure("", 0, "", "")
+	c1._disk_cache.configure("", 0, "", "")
+	view._tip.visible = false
+	view.model = orig_model
+	view.cache = orig_cache
+	ui.open_map(was_open)
+	if DirAccess.dir_exists_absolute(abs_root) and not SafeDeleteScript.is_link(abs_root):
+		SafeDeleteScript.remove_tree(abs_root)
 	await get_tree().process_frame
 	sent()

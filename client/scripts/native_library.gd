@@ -2,13 +2,14 @@ extends RefCounted
 ## The native library (client/native/: BeltSimNative, BeltDrawNative, BeltLatticeNative and
 ## UdpSocketNative), loaded here on the platforms that have it, not by Godot at start-up. Godot loads
 ## every .gdextension its editor finds, and a .gdextension can't mark a platform's library optional:
-## where it has none (Linux, macOS, ARM64) every run printed three ERROR lines, though belt_sim.gd and
+## where it has none (a source checkout not built for it; every download carries its platform's: Windows,
+## Linux and macOS, x86_64 and ARM64, tools/release/package.py) every run printed three ERROR lines, though belt_sim.gd and
 ## Godot's own UDP socket do the work there. client/native/.gdignore keeps the editor from finding it;
 ## an exported game has it and the DLL beside its program (tools/release/package.py). A checkout whose
 ## .godot/extension_list.cfg still names it (until its next import) has it loaded by Godot first.
 
 const CONFIG := "res://native/belt_sim.gdextension"
-const PROBE := "BeltSimNative"  # one of its classes: there once it is loaded
+const PROBE := "BeltLinesNative"  # one of its classes: there once it is loaded
 
 static var _tried := false
 

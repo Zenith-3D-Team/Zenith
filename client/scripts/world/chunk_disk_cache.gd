@@ -5,11 +5,13 @@ extends RefCounted
 ## before the server reconciles (`same` or double-buffered refresh).
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const WireDecode := preload("res://scripts/net/wire_decode.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const REGION := 16
 const MAGIC := "ZCHK"
@@ -29,6 +31,20 @@ const DEFAULT_MAX_BYTES := 512 * 1024 * 1024
 
 ## --chunk-disk-cache-async=off: stringify entity extras and encode region bytes on the main thread.
 static var async_encode := Switches.on("--chunk-disk-cache-async")
+static var _disk_native: Object = null
+static var _disk_native_mutex := Mutex.new()
+
+
+static func _ensure_native() -> Object:
+	_disk_native_mutex.lock()
+	if _disk_native == null:
+		if OS.get_thread_caller_id() == OS.get_main_thread_id():
+			NativeLibrary.ensure()
+		if ClassDB.class_exists(&"DiskCacheNative"):
+			_disk_native = ClassDB.instantiate(&"DiskCacheNative")
+	var out: Object = _disk_native
+	_disk_native_mutex.unlock()
+	return out
 
 var enabled := true
 var max_bytes := DEFAULT_MAX_BYTES
@@ -222,7 +238,7 @@ static func far_decode(bytes: PackedByteArray) -> Dictionary:
 
 func _far_wait() -> void:
 	if _far_task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_far_task)
+		JobPool.task_finish(_far_task, "io")
 		_far_task = -1
 
 
@@ -242,7 +258,7 @@ func _far_write(sync: bool) -> void:
 	if sync:
 		write.call()
 	else:
-		_far_task = RtMarks.add_task(write, false, "far icons cache")
+		_far_task = JobPool.task(write, JobPool.FAR, "far icons cache", null, "io")
 
 
 func configure(save_id: String, surface_index: int, proto_hash: int, base_dir := "user://chunk-cache") -> void:
@@ -319,7 +335,7 @@ func request_chunk(cx: int, cy: int) -> void:
 	var task_fn := func() -> void:
 		res.chunks = _read_region_file(res.abs_path, res.rx, res.ry, res.proto_hash)
 		res.ok = true
-	var tid := RtMarks.add_task(task_fn, false, "chunk_disk_read")
+	var tid := JobPool.task(task_fn, JobPool.NEAR, "chunk_disk_read", null, "io")
 	_read_jobs[r] = [tid, res]
 
 
@@ -329,14 +345,14 @@ func poll(delta: float) -> Array[Vector2i]:
 	var ready: Array[Vector2i] = []
 	if _far_dirty:
 		_far_timer += delta
-		if _far_timer >= FAR_FLUSH_SEC and (_far_task < 0 or WorkerThreadPool.is_task_completed(_far_task)):
+		if _far_timer >= FAR_FLUSH_SEC and (_far_task < 0 or JobPool.task_done(_far_task, "io")):
 			_far_write(false)
 	for r: Vector2i in _read_jobs.keys():
 		var entry: Array = _read_jobs[r]
 		var tid := int(entry[0])
-		if not WorkerThreadPool.is_task_completed(tid):
+		if not JobPool.task_done(tid, "io"):
 			continue
-		WorkerThreadPool.wait_for_task_completion(tid)
+		JobPool.task_finish(tid, "io")
 		_read_jobs.erase(r)
 		var res: ReadResult = entry[1]
 		_loaded[r] = true
@@ -348,8 +364,8 @@ func poll(delta: float) -> Array[Vector2i]:
 				if not reg.has(ck):
 					reg[ck] = res.chunks[ck]
 			ready.append(r)
-	if _write_task >= 0 and WorkerThreadPool.is_task_completed(_write_task):
-		WorkerThreadPool.wait_for_task_completion(_write_task)
+	if _write_task >= 0 and JobPool.task_done(_write_task, "io"):
+		JobPool.task_finish(_write_task, "io")
 		_write_task = -1
 		var tf := Time.get_ticks_usec() if Probing.on else 0
 		_write_state = null  # (flush_fine: its snapshots already let go on the worker)
@@ -654,7 +670,7 @@ func flush_async() -> void:
 	st.free_here = flush_fine
 	snapshots = []
 	items = []
-	_write_task = RtMarks.add_task(task_fn, false, "chunk_disk_write")
+	_write_task = JobPool.task(task_fn, JobPool.FAR, "chunk_disk_write", null, "io")
 
 
 func flush_sync() -> int:
@@ -677,14 +693,14 @@ func flush_sync() -> int:
 func wait_reads() -> void:
 	for r: Vector2i in _read_jobs.keys():
 		var entry: Array = _read_jobs[r]
-		WorkerThreadPool.wait_for_task_completion(int(entry[0]))
+		JobPool.task_finish(int(entry[0]), "io")
 		_loaded[r] = true
 	_read_jobs.clear()
 
 
 func wait_writes() -> void:
 	if _write_task >= 0:
-		WorkerThreadPool.wait_for_task_completion(_write_task)
+		JobPool.task_finish(_write_task, "io")
 		_write_task = -1
 		_write_state = null
 
@@ -767,11 +783,17 @@ func _region_path(rx: int, ry: int) -> String:
 
 
 static func _write_region_file(abs_path: String, payload: PackedByteArray) -> bool:
+	var nat := _ensure_native()
+	if nat == null:
+		return false
+	var framed: PackedByteArray = nat.call("compress_gcpf", payload)
+	if framed.is_empty():
+		return false
 	var abs_tmp := abs_path + ".tmp.%d" % OS.get_process_id()
 	var ok := false
-	var f := FileAccess.open_compressed(abs_tmp, FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
+	var f := FileAccess.open(abs_tmp, FileAccess.WRITE)
 	if f != null:
-		f.store_buffer(payload)
+		f.store_buffer(framed)
 		ok = f.get_error() == OK
 		f.close()
 	if ok:
@@ -785,9 +807,9 @@ static func _write_region_file(abs_path: String, payload: PackedByteArray) -> bo
 	if not ok:
 		if FileAccess.file_exists(abs_tmp):
 			DirAccess.remove_absolute(abs_tmp)
-		var fd := FileAccess.open_compressed(abs_path, FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
+		var fd := FileAccess.open(abs_path, FileAccess.WRITE)
 		if fd != null:
-			fd.store_buffer(payload)
+			fd.store_buffer(framed)
 			ok = fd.get_error() == OK
 			fd.close()
 	return ok
@@ -798,114 +820,25 @@ static func _read_region_file(abs_path: String, expected_rx: int, expected_ry: i
 	if raw == null:
 		return {}
 	var rlen := raw.get_length()
-	var hdr := raw.get_buffer(16) if rlen >= 16 else PackedByteArray()
+	if rlen < 20:
+		raw.close()
+		return {}
+	var bytes := raw.get_buffer(rlen)
+	var ferr := raw.get_error()
 	raw.close()
-	if rlen < 16 or hdr.slice(0, 4) != PackedByteArray([0x47, 0x43, 0x50, 0x46]):
+	if (ferr != OK and ferr != ERR_FILE_EOF) or bytes.size() != rlen:
 		return {}
-	var unc_len := hdr.decode_u32(12)
-	if unc_len < HEADER_BYTES or unc_len > MAX_REGION_UNCOMPRESSED:
+	var nat := _ensure_native()
+	if nat == null:
 		return {}
-	var f := FileAccess.open_compressed(abs_path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
-	if f == null:
-		return {}
-	var flen := f.get_length()
-	if flen < HEADER_BYTES or flen > MAX_REGION_UNCOMPRESSED:
-		f.close()
-		return {}
-	var bytes := f.get_buffer(flen)
-	var ferr := f.get_error()
-	f.close()
-	if (ferr != OK and ferr != ERR_FILE_EOF) or bytes.size() != flen:
-		return {}
-	return _decode_region_bytes(bytes, expected_rx, expected_ry, expected_hash)
+	return nat.call("decode_zchk", bytes, expected_rx, expected_ry, expected_hash, true)
 
 
 static func _decode_region_bytes(bytes: PackedByteArray, expected_rx: int, expected_ry: int, expected_hash: int) -> Dictionary:
-	if bytes.size() < HEADER_BYTES:
+	var nat := _ensure_native()
+	if nat == null:
 		return {}
-	var buf := StreamPeerBuffer.new()
-	buf.big_endian = false
-	buf.data_array = bytes
-	var magic_res: Array = buf.get_data(4)
-	if int(magic_res[0]) != OK or magic_res[1] != MAGIC.to_ascii_buffer():
-		return {}
-	var ver := buf.get_u16()
-	var rx := buf.get_32()
-	var ry := buf.get_32()
-	var phash := buf.get_64()
-	var count := buf.get_u16()
-	var _reserved := buf.get_u16()
-	if ver != VERSION or rx != expected_rx or ry != expected_ry or phash != expected_hash or count > REGION * REGION:
-		return {}
-	var out := {}
-	for _i in count:
-		if buf.get_available_bytes() < 27:
-			return {}
-		var cx := buf.get_32()
-		var cy := buf.get_32()
-		var rv := buf.get_u32()
-		var n := buf.get_u32()
-		var saved := buf.get_u32()
-		var tiles_count := buf.get_u16()
-		var width := buf.get_u8()
-		var ent_ints_count := buf.get_u32()
-		var xi_count := buf.get_u32()
-		var xt_len := buf.get_u32()
-		if tiles_count != TILES_COUNT or (width != 4 and width != 8) or region_of(cx, cy) != Vector2i(expected_rx, expected_ry):
-			return {}
-		if ent_ints_count % WireDecode.ENT_STRIDE != 0:
-			return {}
-		var tiles_bytes := tiles_count * 4
-		var ent_bytes := ent_ints_count * width
-		var xi_bytes := xi_count * 4
-		var need := tiles_bytes + ent_bytes + xi_bytes + xt_len
-		if need < 0 or buf.get_available_bytes() < need:
-			return {}
-		var t_res: Array = buf.get_data(tiles_bytes)
-		if int(t_res[0]) != OK:
-			return {}
-		var tiles := (t_res[1] as PackedByteArray).to_int32_array()
-		var e: Variant
-		if ent_bytes == 0:
-			e = PackedInt32Array()
-		else:
-			var e_res: Array = buf.get_data(ent_bytes)
-			if int(e_res[0]) != OK:
-				return {}
-			var e_raw: PackedByteArray = e_res[1]
-			e = e_raw.to_int32_array() if width == 4 else e_raw.to_int64_array()
-		var xi := PackedInt32Array()
-		if xi_bytes > 0:
-			var x_res: Array = buf.get_data(xi_bytes)
-			if int(x_res[0]) != OK:
-				return {}
-			xi = (x_res[1] as PackedByteArray).to_int32_array()
-		var xt := ""
-		var xe: Array = []
-		if xt_len > 0:
-			var s_res: Array = buf.get_data(xt_len)
-			if int(s_res[0]) != OK:
-				return {}
-			xt = (s_res[1] as PackedByteArray).get_string_from_utf8()
-			var parsed: Variant = JSON.parse_string(xt)
-			if not (parsed is Array) or (parsed as Array).size() != xi.size():
-				return {}
-			xe = parsed as Array
-		elif not xi.is_empty():
-			return {}
-		out[Vector2i(cx, cy)] = {
-			"cx": cx,
-			"cy": cy,
-			"rv": rv,
-			"n": n,
-			"saved": saved,
-			"tiles": tiles,
-			"e": e,
-			"xi": xi,
-			"xe": xe,
-			"xt": xt,
-		}
-	return out
+	return nat.call("decode_zchk", bytes, expected_rx, expected_ry, expected_hash, false)
 
 
 static func _encode_region_bytes(rx: int, ry: int, proto_hash: int, reg: Dictionary) -> PackedByteArray:
@@ -913,58 +846,7 @@ static func _encode_region_bytes(rx: int, ry: int, proto_hash: int, reg: Diction
 
 
 static func _encode_region_entries(rx: int, ry: int, proto_hash: int, raw_entries: Array) -> PackedByteArray:
-	var entries: Array = []
-	for d_v: Variant in raw_entries:
-		if not (d_v is Dictionary):
-			continue
-		var d := d_v as Dictionary
-		var cx := int(d.get("cx", 0))
-		var cy := int(d.get("cy", 0))
-		var tiles: Variant = d.get("tiles")
-		if not (tiles is PackedInt32Array) or (tiles as PackedInt32Array).size() != TILES_COUNT:
-			continue
-		if region_of(cx, cy) != Vector2i(rx, ry):
-			continue
-		entries.append(d)
-	if entries.is_empty() or entries.size() > REGION * REGION:
+	var nat := _ensure_native()
+	if nat == null:
 		return PackedByteArray()
-	var buf := StreamPeerBuffer.new()
-	buf.big_endian = false
-	buf.put_data(MAGIC.to_ascii_buffer())
-	buf.put_u16(VERSION)
-	buf.put_32(rx)
-	buf.put_32(ry)
-	buf.put_64(proto_hash)
-	buf.put_u16(entries.size())
-	buf.put_u16(0)
-	for d: Dictionary in entries:
-		var tiles: PackedInt32Array = d["tiles"]
-		var e: Variant = d.get("e", PackedInt32Array())
-		var width := 8 if e is PackedInt64Array else 4
-		var e_bytes := (e as PackedInt64Array).to_byte_array() if width == 8 else (e as PackedInt32Array).to_byte_array()
-		var ent_ints: int = (e as PackedInt64Array).size() if width == 8 else (e as PackedInt32Array).size()
-		var xi: PackedInt32Array = d.get("xi", PackedInt32Array())
-		var xt_str := str(d.get("xt", ""))
-		if xt_str == "":
-			var xe_v: Variant = d.get("xe")
-			if xe_v is Array and not (xe_v as Array).is_empty():
-				xt_str = JSON.stringify(xe_v)
-		var xt_bytes := xt_str.to_utf8_buffer()
-		buf.put_32(int(d["cx"]))
-		buf.put_32(int(d["cy"]))
-		buf.put_u32(int(d["rv"]))
-		buf.put_u32(int(d["n"]))
-		buf.put_u32(int(d.get("saved", 0)))
-		buf.put_u16(tiles.size())
-		buf.put_u8(width)
-		buf.put_u32(ent_ints)
-		buf.put_u32(xi.size())
-		buf.put_u32(xt_bytes.size())
-		buf.put_data(tiles.to_byte_array())
-		if not e_bytes.is_empty():
-			buf.put_data(e_bytes)
-		if not xi.is_empty():
-			buf.put_data(xi.to_byte_array())
-		if not xt_bytes.is_empty():
-			buf.put_data(xt_bytes)
-	return buf.data_array
+	return nat.call("encode_zchk", rx, ry, proto_hash, raw_entries, false)

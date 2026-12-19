@@ -10,6 +10,17 @@ extends RefCounted
 ## the cursor's turn as its own (claim(), world.gd), so it stands as the preview did.
 
 const ProtoDB := preload("res://scripts/world/protos.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _wa_native: Object = null
+
+
+static func _native() -> Object:
+	if _wa_native == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"WorldAssetsNative"):
+			_wa_native = ClassDB.instantiate(&"WorldAssetsNative")
+	return _wa_native
 
 const PATH := "user://visual_turns.cfg"
 ## How long a build sent turned waits for its building (the bridge builds on its next tick and
@@ -41,7 +52,14 @@ static var _revives: Array = []  # deleted ghosts awaiting revive `add`: [inner 
 ## turns (`x`: its `eprops` overlay, whose fluid boxes, result vector or directional turret base
 ## make a machine turnable natively).
 static func eligible(proto: ProtoDB.EntityProto, x: Dictionary) -> bool:
-	if proto == null or not proto.type in TYPES or proto.tile_size.x != proto.tile_size.y:
+	if proto == null:
+		return false
+	var n: Object = _native()
+	if n != null:
+		if proto.type in TURRET_TYPES and DIRECTIONAL_TURRETS.has(proto.name):
+			return false
+		return bool(n.call(&"visual_turn_eligible", proto.type, proto.tile_size, x))
+	if not proto.type in TYPES or proto.tile_size.x != proto.tile_size.y:
 		return false
 	if proto.type == "furnace" or proto.type == "assembling-machine":
 		return not x.has("fb") and not x.has("vp")
@@ -112,7 +130,20 @@ static func expecting() -> bool:
 static func claim(sid: String, unit: int, proto_id: int, pos: Vector2, dir: int) -> bool:
 	if unit <= 0 or _expected.is_empty():
 		return false
-	_drop_stale(Time.get_ticks_msec())
+	var now := Time.get_ticks_msec()
+	_drop_stale(now)
+	var n: Object = _native()
+	if n != null:
+		var hit := int(n.call(&"visual_turn_claim_idx", _expected, proto_id, pos, now, EXPECT_MSEC))
+		if hit < 0:
+			return false
+		var e_hit: Array = _expected[hit]
+		_expected.remove_at(hit)
+		var q_hit := posmod(roundi((int(e_hit[2]) - dir) / 4.0), 4)
+		if q_hit != 0:
+			_use(sid)
+			_keep(unit, q_hit)
+		return q_hit != 0
 	for i in _expected.size():
 		var e: Array = _expected[i]
 		if int(e[0]) != proto_id or (e[1] as Vector2).distance_squared_to(pos) >= 0.04:
@@ -127,6 +158,10 @@ static func claim(sid: String, unit: int, proto_id: int, pos: Vector2, dir: int)
 
 
 static func _drop_stale(now: int) -> void:
+	var n: Object = _native()
+	if n != null:
+		_expected = n.call(&"visual_turn_drop_stale", _expected, now, EXPECT_MSEC)
+		return
 	var i := 0
 	while i < _expected.size():
 		if now - int(_expected[i][3]) > EXPECT_MSEC:
@@ -158,7 +193,20 @@ static func has_revives() -> bool:
 static func claim_revive(sid: String, unit: int, proto_id: int, pos: Vector2) -> int:
 	if unit <= 0 or _revives.is_empty():
 		return 0
-	_drop_stale_revives(Time.get_ticks_msec())
+	var now := Time.get_ticks_msec()
+	_drop_stale_revives(now)
+	var n: Object = _native()
+	if n != null:
+		var hit := int(n.call(&"visual_turn_claim_idx", _revives, proto_id, pos, now, REVIVE_MSEC))
+		if hit < 0:
+			return 0
+		var e_hit: Array = _revives[hit]
+		var q_hit := posmod(int(e_hit[2]), 4)
+		_revives.remove_at(hit)
+		if q_hit != 0:
+			_use(sid)
+			_keep(unit, q_hit)
+		return q_hit
 	for i in _revives.size():
 		var e: Array = _revives[i]
 		if int(e[0]) != proto_id or (e[1] as Vector2).distance_squared_to(pos) >= 0.04:
@@ -173,6 +221,10 @@ static func claim_revive(sid: String, unit: int, proto_id: int, pos: Vector2) ->
 
 
 static func _drop_stale_revives(now: int) -> void:
+	var n: Object = _native()
+	if n != null:
+		_revives = n.call(&"visual_turn_drop_stale", _revives, now, REVIVE_MSEC)
+		return
 	var i := 0
 	while i < _revives.size():
 		if now - int(_revives[i][3]) > REVIVE_MSEC:

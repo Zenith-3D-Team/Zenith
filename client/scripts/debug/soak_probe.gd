@@ -9,6 +9,7 @@ extends Node
 ## them, and quits. Each sample also has the scripts' time a frame (process_p50, process_p99):
 ## with the renderer on its own thread its GPU time can't be read without making frames wait.
 
+const RenderStats := preload("res://scripts/debug/render_stats.gd")
 const SAMPLE := 10.0
 const WALK_REPEAT := 0.15
 ## [Factorio's 16-way direction, seconds]: a square, so it stays round the base it joined at.
@@ -27,8 +28,7 @@ var _leg_left := 0.0
 var _walk_timer := 0.0
 var _paused := 0.0  # seconds left standing still (building)
 var _sample_left := SAMPLE
-var _frames: Array[float] = []
-var _process_ms: Array[float] = []  # every script's _process together, per frame (Godot's TIME_PROCESS)
+var _nat: RefCounted = null
 var _samples: Array = []
 var _last_tick := 0
 var _last_tick_msec := 0
@@ -47,6 +47,12 @@ var _first: Dictionary = {}
 var _done := false
 
 
+func _probes() -> RefCounted:
+	if _nat == null:
+		_nat = RenderStats.new_probes_native()
+	return _nat
+
+
 func _process(delta: float) -> void:
 	if _done or not Bridge.world_ready or main.get("world") == null:
 		return
@@ -56,8 +62,7 @@ func _process(delta: float) -> void:
 		_last_tick_msec = Time.get_ticks_msec()
 		print("SOAK started: %.0f minutes" % minutes)
 	_t += delta
-	_frames.append(delta * 1000.0)
-	_process_ms.append(Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0)
+	_probes().soak_push_frame(delta * 1000.0, Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0)
 	_walk(delta)
 	_windows(delta)
 	_build(delta)
@@ -149,17 +154,8 @@ func _sample() -> void:
 		ups = (Bridge.server_tick - _last_tick) * 1000.0 / (now - _last_tick_msec)
 	_last_tick = Bridge.server_tick
 	_last_tick_msec = now
-	var f := _frames.duplicate()
-	f.sort()
-	var over16 := 0
-	var over33 := 0
-	for ms in f:
-		if ms > 16.7:
-			over16 += 1
-		if ms > 33.3:
-			over33 += 1
 	var mb := 1048576.0
-	var s := {
+	var snapshot := {
 		"t": snappedf(_t, 0.1),
 		"static_mb": snappedf(Performance.get_monitor(Performance.MEMORY_STATIC) / mb, 0.1),
 		"video_mb": snappedf(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / mb, 0.1),
@@ -169,14 +165,6 @@ func _sample() -> void:
 		"resources": int(Performance.get_monitor(Performance.OBJECT_RESOURCE_COUNT)),
 		"nodes": int(Performance.get_monitor(Performance.OBJECT_NODE_COUNT)),
 		"orphans": int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)),
-		"frames": f.size(),
-		"p50": snappedf(f[f.size() / 2], 0.01) if not f.is_empty() else 0.0,
-		"p99": snappedf(f[mini(f.size() - 1, int(f.size() * 0.99))], 0.01) if not f.is_empty() else 0.0,
-		"worst": snappedf(f[f.size() - 1], 0.01) if not f.is_empty() else 0.0,
-		"over16": over16,
-		"process_p50": snappedf(_pct(_process_ms, 0.5), 0.01),
-		"process_p99": snappedf(_pct(_process_ms, 0.99), 0.01),
-		"over33": over33,
 		"gaps": int(Bridge.stats.get("gaps", 0)),
 		"resyncs": int(Bridge.stats.get("resyncs", 0)),
 		"full_resyncs": int(Bridge.stats.get("full_resyncs", 0)),
@@ -191,8 +179,7 @@ func _sample() -> void:
 		"built_seen": _builds_seen,
 		"mined_seen": _mines_seen,
 	}
-	_frames.clear()
-	_process_ms.clear()
+	var s: Dictionary = _probes().soak_build_sample(snapshot)
 	if _first.is_empty():
 		_first = s
 	_samples.append(s)
@@ -200,51 +187,14 @@ func _sample() -> void:
 
 
 static func _pct(values: Array[float], q: float) -> float:
-	if values.is_empty():
-		return 0.0
-	var v := values.duplicate()
-	v.sort()
-	return v[mini(v.size() - 1, int(v.size() * q))]
+	return RenderStats.probes_native().pct_floor(PackedFloat64Array(values), q)
 
 
 func _finish() -> void:
 	_done = true
 	Bridge.send({"t": "walk", "d": -1})
 	_sample()
-	var last: Dictionary = _samples[_samples.size() - 1]
-	var all_frames := 0
-	var over16 := 0
-	var over33 := 0
-	var p99s: Array[float] = []
-	for s: Dictionary in _samples:
-		all_frames += int(s["frames"])
-		over16 += int(s["over16"])
-		over33 += int(s["over33"])
-		p99s.append(float(s["p99"]))
-	p99s.sort()
-	# After the first few minutes (models, chunks and textures loading) memory should stay flat.
-	var settled: Dictionary = _samples[mini(_samples.size() - 1, int(300.0 / SAMPLE))]
-	var summary := {
-		"minutes": snappedf(_t / 60.0, 0.1),
-		"samples": _samples.size(),
-		"frames": all_frames,
-		"over16_pct": snappedf(100.0 * over16 / maxi(all_frames, 1), 0.01),
-		"over33": over33,
-		"p99_median": p99s[p99s.size() / 2],
-		"worst": _samples.map(func(s: Dictionary) -> float: return s["worst"]).max(),
-		"static_mb": [_first["static_mb"], settled["static_mb"], last["static_mb"]],
-		"video_mb": [_first["video_mb"], settled["video_mb"], last["video_mb"]],
-		"objects": [_first["objects"], settled["objects"], last["objects"]],
-		"nodes": [_first["nodes"], settled["nodes"], last["nodes"]],
-		"orphans": last["orphans"],
-		"gaps": last["gaps"],
-		"resyncs": last["resyncs"],
-		"full_resyncs": last["full_resyncs"],
-		"ups_min": _samples.slice(1).map(func(s: Dictionary) -> float: return s["ups"]).min() if _samples.size() > 1 else 0.0,
-		"builds": _builds,
-		"built_seen": _builds_seen,
-		"mined_seen": _mines_seen,
-	}
+	var summary: Dictionary = _probes().soak_summarize(_samples, _t, _builds, _builds_seen, _mines_seen, SAMPLE)
 	print("SOAK SUMMARY ", JSON.stringify(summary))
 	if out_path != "":
 		var file := FileAccess.open(out_path, FileAccess.WRITE)

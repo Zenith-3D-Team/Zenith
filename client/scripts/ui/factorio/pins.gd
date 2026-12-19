@@ -17,6 +17,7 @@ extends RefCounted
 signal changed
 
 const Switches := preload("res://scripts/switches.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 static var on := Switches.on("--pins")
 ## Where the pins are kept (the UI test points it elsewhere).
@@ -41,6 +42,11 @@ var _last_query := -QUERY_MSEC
 
 func _init() -> void:
 	Bridge.message_received.connect(_on_message)
+
+
+func close() -> void:
+	if Bridge.message_received.is_connected(_on_message):
+		Bridge.message_received.disconnect(_on_message)
 
 
 ## Loads the save's pins when the save changed (Bridge.save_id), before anything reads them.
@@ -116,33 +122,17 @@ func edit(i: int, label: String, always: bool, preview: int) -> void:
 
 
 func by_index(i: int) -> Dictionary:
-	for pin: Dictionary in list:
-		if int(pin["i"]) == i:
-			return pin
-	return {}
+	return UiCore.get_instance().pins_by_index(list, i)
 
 
 ## The pin on an entity (by unit number), or {}.
 func of_unit(unit: int) -> Dictionary:
-	if unit <= 0:
-		return {}
-	for pin: Dictionary in list:
-		if int(pin["u"]) == unit:
-			return pin
-	return {}
+	return UiCore.get_instance().pins_of_unit(list, unit)
 
 
 ## The place pin nearest `at` on surface `si` within NEAR tiles, or {}.
 func place_near(at: Vector2, si: int) -> Dictionary:
-	var best := {}
-	var best_d := NEAR * NEAR
-	for pin: Dictionary in list:
-		if int(pin["u"]) == 0 and int(pin["si"]) == si:
-			var d := (pin["at"] as Vector2).distance_squared_to(at)
-			if d <= best_d:
-				best_d = d
-				best = pin
-	return best
+	return UiCore.get_instance().pins_place_near(list, at, si, NEAR)
 
 
 ## Factorio's `pin` (Alt+right click) on an entity (unit > 0) or a place: a new pin, or the one
@@ -182,20 +172,7 @@ func query(now := false) -> void:
 func _on_message(msg: Dictionary) -> void:
 	if str(msg.get("t", "")) != "pinp":
 		return
-	var lost := false
-	if msg.get("l") is Array:
-		for rec in msg["l"]:
-			if rec is Array and rec.size() >= 4:
-				var pin := of_unit(int(rec[0]))
-				if not pin.is_empty():
-					pin["at"] = Vector2(int(rec[1]), int(rec[2])) / 256.0
-					pin["si"] = int(rec[3])
-	var gone: Array = msg["g"] if msg.get("g") is Array else []
-	for u in gone:
-		var pin := of_unit(int(u))
-		if not pin.is_empty() and bool(pin["m"]):
-			list.erase(pin)
-			lost = true
+	var lost: bool = UiCore.get_instance().pins_apply_pinp(list, msg.get("l"), msg.get("g"))
 	# Where a mover is now isn't written down each second (the next query says it again), nor is the
 	# list built again: its distances follow by themselves.
 	if lost:
@@ -204,6 +181,4 @@ func _on_message(msg: Dictionary) -> void:
 
 ## The distance text Factorio writes (core.cfg si-unit-meter, si-unit-kilometer).
 static func distance_text(d: float) -> String:
-	if d >= 1000.0:
-		return "%.1f km" % (d / 1000.0)
-	return "%d m" % roundi(d)
+	return UiCore.get_instance().pins_distance_text(d)

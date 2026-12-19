@@ -15,6 +15,7 @@ extends MeshInstance3D
 ## rings (union_rows). At most MAX_RINGS rings, the nearest kept. Off with --turret-ranges=off.
 
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 
@@ -33,6 +34,7 @@ const CHUNK := 32.0
 static var enabled := Switches.on("--turret-ranges")
 ## `--turret-ranges-alt=on`: Alt-mode (with the setting on) shows every turret's range round the cursor, as before.
 static var alt_all := Switches.on("--turret-ranges-alt", false)
+static var _highlight_native: Object = null
 
 ## The world (world.gd), untyped so the tests can load this without the autoloads world.gd needs.
 var world
@@ -41,9 +43,15 @@ var rings: Array = []
 ## Times the mesh was laid (tests: a still cursor lays it once).
 var builds := 0
 
-var _mesh := ImmediateMesh.new()
+var _mesh := ArrayMesh.new()
 var _sig := 0
 var _chunks := {}  # Vector2i -> [ChunkView's instance id, content_rev, [[proto id, pos, dir], ...]]: its turrets
+
+
+static func _native() -> Object:
+	if _highlight_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"HighlightNative"):
+		_highlight_native = ClassDB.instantiate(&"HighlightNative")
+	return _highlight_native
 
 
 func _init() -> void:
@@ -228,164 +236,17 @@ func _lay() -> void:
 		visible = false
 		return
 	var lift := HILL_LIFT if hills_on else LIFT
-	_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
-	for i in range(0, quads.size(), 4):
-		_quad(quads[i], quads[i + 1], quads[i + 2], quads[i + 3], lift, step)
-	_mesh.surface_end()
+	var arrays: Array = _native().call("build_trapezoid_mesh", quads, lift, step, FILL)
+	if arrays.is_empty():
+		visible = false
+		return
+	_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	visible = true
 
 
-## A trapezoid a (top left), b (top right), c (bottom right), d (bottom left), cut across into pieces
-## no wider than `step` on hills so it rides on them.
-func _quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, lift: float, step: float) -> void:
-	var n := clampi(int(ceilf(maxf(b.x - a.x, c.x - d.x) / step)), 1, 64) if step < FAR else 1
-	for i in n:
-		var t0 := float(i) / n
-		var t1 := float(i + 1) / n
-		var p0 := a.lerp(b, t0)
-		var p1 := a.lerp(b, t1)
-		var q1 := d.lerp(c, t1)
-		var q0 := d.lerp(c, t0)
-		for p in [p0, p1, q1, p0, q1, q0]:
-			_mesh.surface_set_color(FILL)
-			_mesh.surface_add_vertex(Vector3(p.x, lift, p.y))
-
-
-## The union of the rings as trapezoids that don't overlap: rows `band` high at most (finer for small
-## rings), each row's spans of every ring (outer chord less the min range's, cut to the sector) merged.
-## Four corners a trapezoid, as _quad takes them.
+## The union of the rings as trapezoids that don't overlap (HighlightNative).
 static func union_rows(list: Array, band_max := 2.0) -> PackedVector2Array:
-	var out := PackedVector2Array()
-	if list.is_empty():
-		return out
-	var top := FAR
-	var bottom := -FAR
-	var r_max := 0.0
-	for rg: Array in list:
-		var c: Vector2 = rg[0]
-		var r := float(rg[1])
-		top = minf(top, c.y - r)
-		bottom = maxf(bottom, c.y + r)
-		r_max = maxf(r_max, r)
-	var band := clampf(r_max / 96.0, 0.25, maxf(band_max, 0.25))
-	var y0 := top
-	while y0 < bottom - 0.0001:
-		var y1 := minf(y0 + band, bottom)
-		var ym := (y0 + y1) * 0.5
-		var spans: Array = []
-		for rg: Array in list:
-			_ring_spans(rg, y0, ym, y1, spans)
-		if not spans.is_empty():
-			spans.sort_custom(func(a: Array, b: Array) -> bool: return (a[0] as Vector3).y < (b[0] as Vector3).y)
-			var left: Vector3 = spans[0][0]
-			var right: Vector3 = spans[0][1]
-			for i in range(1, spans.size()):
-				var l: Vector3 = spans[i][0]
-				var r: Vector3 = spans[i][1]
-				# Touching on any of the row's three lines (two rings' edges may cross inside the row):
-				# one span, each line's widest.
-				if l.y <= right.y or l.x < right.x - 0.0001 or l.z < right.z - 0.0001:
-					left = left.min(l)
-					right = right.max(r)
-				else:
-					_emit(out, left, right, y0, y1)
-					left = l
-					right = r
-			_emit(out, left, right, y0, y1)
-		y0 = y1
-	return out
-
-
-static func _emit(out: PackedVector2Array, l: Vector3, r: Vector3, y0: float, y1: float) -> void:
-	var lt := l.x
-	var rt := r.x
-	if lt > rt:
-		lt = (lt + rt) * 0.5
-		rt = lt
-	var lb := l.z
-	var rb := r.z
-	if lb > rb:
-		lb = (lb + rb) * 0.5
-		rb = lb
-	out.append(Vector2(lt, y0))
-	out.append(Vector2(rt, y0))
-	out.append(Vector2(rb, y1))
-	out.append(Vector2(lb, y1))
-
-
-## A ring's spans on the row through ym (y0 to y1): [[left, right], ...], each end Vector3(x at y0, at ym,
-## at y1) so the row's trapezoid follows the circle.
-static func _ring_spans(rg: Array, y0: float, ym: float, y1: float, spans: Array) -> void:
-	var c: Vector2 = rg[0]
-	var big := float(rg[1])
-	var small := float(rg[2])
-	var turn := float(rg[3])
-	var dy := ym - c.y
-	if absf(dy) >= big:
-		return
-	var outer := [Vector3(_chord(c, big, y0, -1.0), _chord(c, big, ym, -1.0), _chord(c, big, y1, -1.0)),
-		Vector3(_chord(c, big, y0, 1.0), _chord(c, big, ym, 1.0), _chord(c, big, y1, 1.0))]
-	var parts: Array = []
-	if small > 0.0 and absf(dy) < small:
-		var il := Vector3(_chord(c, small, y0, -1.0), _chord(c, small, ym, -1.0), _chord(c, small, y1, -1.0))
-		var ir := Vector3(_chord(c, small, y0, 1.0), _chord(c, small, ym, 1.0), _chord(c, small, y1, 1.0))
-		parts = [[outer[0], il], [ir, outer[1]]]
-	else:
-		parts = [outer]
-	if turn >= 1.0:
-		spans.append_array(parts)
-		return
-	# The sector: between the rays half the turn range either side of its facing.
-	var face := Vector2(0, -1).rotated(-Wire.direction_yaw(int(rg[4])))
-	var half := turn * PI
-	var d0 := face.rotated(-half)
-	var d1 := face.rotated(half)
-	var h1 := _half_plane(c, d0, 1.0, y0, ym, y1)
-	var h2 := _half_plane(c, d1, -1.0, y0, ym, y1)
-	var wedge: Array = []
-	if turn <= 0.5:
-		var both := _cut(h1, h2)
-		if not both.is_empty():
-			wedge.append(both)
-	else:
-		for h: Array in [h1, h2]:
-			if not h.is_empty():
-				wedge.append(h)
-	for p: Array in parts:
-		for w: Array in wedge:
-			var s := _cut(p, w)
-			if not s.is_empty():
-				spans.append(s)
-
-
-## The x where a circle round c of radius r crosses row y, on the `side` (-1 left, 1 right); its middle
-## past the top or bottom.
-static func _chord(c: Vector2, r: float, y: float, side: float) -> float:
-	var d := y - c.y
-	return c.x + side * sqrt(maxf(r * r - d * d, 0.0))
-
-
-## The x range on rows y0, ym, y1 of the points v (from c) with cross(u, v) * s >= 0: [left, right]
-## (open ends at +-FAR), or [] when none of the middle row is.
-static func _half_plane(c: Vector2, u: Vector2, s: float, y0: float, ym: float, y1: float) -> Array:
-	var dy := ym - c.y
-	var lo := Vector3(-FAR, -FAR, -FAR)
-	var hi := Vector3(FAR, FAR, FAR)
-	if absf(u.y) < 1e-6:
-		return [lo, hi] if u.x * dy * s >= 0.0 else []
-	var edge := Vector3(c.x + u.x * (y0 - c.y) / u.y, c.x + u.x * dy / u.y, c.x + u.x * (y1 - c.y) / u.y)
-	# cross(u, v) = u.x * dy - u.y * (x - c.x): rises with x when -u.y * s > 0.
-	return [edge, hi] if -u.y * s > 0.0 else [lo, edge]
-
-
-## Two spans' overlap on the middle row, [] when none.
-static func _cut(a: Array, b: Array) -> Array:
-	if a.is_empty() or b.is_empty():
-		return []
-	# Row by row (top, middle, bottom): the larger left end and the smaller right one.
-	var l: Vector3 = (a[0] as Vector3).max(b[0] as Vector3)
-	var r: Vector3 = (a[1] as Vector3).min(b[1] as Vector3)
-	return [l, r] if l.y < r.y else []
+	return _native().call("union_rows", list, band_max)
 
 
 ## The area the trapezoids cover (tests).

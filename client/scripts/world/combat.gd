@@ -5,6 +5,7 @@ extends Node3D
 
 const WorldMirror := preload("res://scripts/world/world.gd")
 const MoverLayer := preload("res://scripts/world/movers.gd")
+const MoverRecords := preload("res://scripts/world/mover_records.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const Avatar := preload("res://scripts/player/avatar.gd")
@@ -18,6 +19,10 @@ const MOVER_BAR_HEIGHT := 1.2
 const AVATAR_BAR_HEIGHT := 2.2
 const GUN_RANGE := 18.0
 const MUZZLE_HEIGHT := 1.1
+const STREAM_WEAPONS := {"flamethrower": true, "tank-flamethrower": true}
+
+## P7: `--flame-lock=old` restores enemy target locking on Space (aim_mode == 0) for stream weapons.
+static var flame_lock_old := Switches.value("--flame-lock") == "old"
 
 var world: WorldMirror
 var movers: MoverLayer
@@ -25,6 +30,7 @@ var avatar: Avatar
 ## Set by the input: -1 not shooting, 0 at enemies near the character, 1 at `aim` (tiles).
 var aim_mode := -1
 var aim := Vector2.ZERO
+var gun := ""
 
 ## --health-bars=auto (default): drawn with the interface, gone while it is hidden (F11, an add-on's
 ## hide_interface, --clean-shot: interface_state.gd); always: drawn even then (as before); off: never.
@@ -72,6 +78,7 @@ func reset() -> void:
 	_health.clear()
 	_incoming.clear()
 	_frame_tick = -1
+	gun = ""
 
 
 ## One part of {t: "hp", k, part, parts, l: [unit, health in thousandths, ...]}: the full list of
@@ -114,13 +121,17 @@ func _process(delta: float) -> void:
 	_update_bars()
 
 
+func uses_stream_weapon() -> bool:
+	return STREAM_WEAPONS.has(gun)
+
+
 ## What the character turns and holds its gun towards (character_anim.gd): the aim point, or with
-## Space the nearest enemy, which is a good guess at the one the game picks.
+## Space the nearest enemy (except stream weapons, which always follow the cursor ground point).
 func _update_aim() -> void:
 	if avatar == null:
 		return
 	var target = null
-	if aim_mode == 1:
+	if aim_mode == 1 or (aim_mode == 0 and not flame_lock_old and uses_stream_weapon()):
 		target = Vector3(aim.x, 0.4, aim.y)
 	elif aim_mode == 0:
 		var found = movers.nearest_enemy(avatar.position, GUN_RANGE)
@@ -142,6 +153,30 @@ func _update_bars() -> void:
 	if back.instance_count < _health.size():
 		back.instance_count = _health.size() * 2
 		fill.instance_count = _health.size() * 2
+	var nat := MoverRecords.native()
+	if nat != null:
+		var positions := PackedVector3Array()
+		var ratios := PackedFloat32Array()
+		positions.resize(_health.size())
+		ratios.resize(_health.size())
+		var n := 0
+		for unit in _health:
+			var p: Variant = _bar_position(int(unit))
+			if p == null:
+				continue
+			positions[n] = p as Vector3
+			ratios[n] = float(_health[unit])
+			n += 1
+		if n > 0:
+			if n < positions.size():
+				positions.resize(n)
+				ratios.resize(n)
+			var bufs: Array = nat.pack_health_bars(cam.global_transform.basis, positions, ratios, BAR_SIZE, back.instance_count)
+			RenderingServer.multimesh_set_buffer(back.get_rid(), bufs[0])
+			RenderingServer.multimesh_set_buffer(fill.get_rid(), bufs[1])
+		back.visible_instance_count = n
+		fill.visible_instance_count = n
+		return
 	var face := cam.global_transform.basis
 	var back_shape := face * Basis.from_scale(Vector3(BAR_SIZE.x, BAR_SIZE.y, 1.0))
 	var right := face.x.normalized()

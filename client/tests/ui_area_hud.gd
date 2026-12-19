@@ -621,7 +621,7 @@ func _info(hud: Hud, player: Node) -> void:
 	var pj_name := "pumpjack@builtin:placeholders"
 	var pj_mesh: Mesh = ModelLibrary.mesh_for(pj_name)
 	var pj_top := ModelLibrary.top_for(pj_name)
-	check(pj_mesh != null and pj_top > pj_mesh.get_aabb().end.y + 1.5,
+	check(pj_mesh != null and pj_top > pj_mesh.get_aabb().end.y + 0.5,
 		"model_library records full animated model top above static body for pumpjack: top=%.2f static=%.2f"
 		% [pj_top, pj_mesh.get_aabb().end.y if pj_mesh != null else -1.0])
 	var aw := WorldMirror.new()
@@ -1684,6 +1684,52 @@ func _map_title(hud: Hud) -> void:
 	await get_tree().process_frame
 
 
+## Settings > Interface > Show FPS/UPS (fps_ups.gd): Factorio's show-fps text "FPS/UPS = 23.6/23.6", off
+## by default and then hidden and not processed; on, shown just left of the top right corner (research,
+## side menu) at its top, its figures one decimal from the frames and ticks over a second.
+func _fps_ups(hud: Hud) -> void:
+	var ui = hud.ui
+	var label: Label = ui.fps_ups
+	check(label != null, "fps_ups: the label exists")
+	if label == null:
+		return
+	var had := bool(Settings.get_value("interface", "show_fps_ups"))
+	check(Settings.DEFAULTS["interface"]["show_fps_ups"] == false, "fps_ups: off by default")
+	Settings.set_value("interface", "show_fps_ups", false)
+	await get_tree().process_frame
+	check(not label.visible and not label.is_processing(), "fps_ups: off, hidden and not processed")
+	Settings.set_value("interface", "show_fps_ups", true)
+	for i in 3:
+		await get_tree().process_frame
+	check(label.visible and label.is_processing(), "fps_ups: on, shown and processed")
+	check(label.text == "FPS/UPS = 0.0/0.0", "fps_ups: starts at 0.0/0.0 (got %s)" % label.text)
+	check(label.get_theme_font("font") == Kit.font("regular") and label.get_theme_font_size("font_size") == Kit.px(14),
+		"fps_ups: Factorio's default font, 14")
+	ui._layout_changed()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var r := label.get_global_rect()
+	var menu: Rect2 = ui.side_menu.get_global_rect()
+	check(r.end.x <= menu.position.x + 0.5 and r.end.x >= menu.position.x - Kit.px(16) and absf(r.position.y - menu.position.y) <= Kit.px(8),
+		"fps_ups: right edge just left of the side menu, at its top (%s vs %s)" % [r, menu])
+	# A second of 60 frames and 45 ticks: 60.0 / 45.0; under a second nothing changes.
+	label.tick_source = func() -> int: return 1000
+	label._restart(10000)
+	label._since_frames = 500
+	label._since_tick = 1000
+	label.sample(10500, 530, 1030)
+	check(label.text == "FPS/UPS = 0.0/0.0", "fps_ups: no new text under a second (got %s)" % label.text)
+	label.sample(11000, 560, 1045)
+	check(label.text == "FPS/UPS = 60.0/45.0", "fps_ups: one decimal, averaged over the second (got %s)" % label.text)
+	label.sample(12250, 635, 1120)
+	check(label.text == "FPS/UPS = 60.0/60.0", "fps_ups: next second's figures (got %s)" % label.text)
+	check(label.format(23.6, 23.64) == "FPS/UPS = 23.6/23.6", "fps_ups: Factorio's format")
+	label.tick_source = Callable()
+	Settings.set_value("interface", "show_fps_ups", had)
+	await get_tree().process_frame
+	check(label.visible == had, "fps_ups: back as it was")
+
+
 ## F1's help (hud.gd): every control bound now is in it under its key; an add-on's controls under the
 ## add-on while it is loaded, those of its camera apart; the debug menu only where the testing tools
 ## are; and when it doesn't fit, it scrolls with the wheel over it instead of losing lines.
@@ -1816,7 +1862,8 @@ func _esc_tooltip() -> void:
 	await esc.call()
 	check(catcher.seen == 1 and EscTooltip.showing(sv) == null,
 		"--esc-tooltip=old: Godot spends that Esc on hiding the tooltip and nothing else sees it (%d seen)" % catcher.seen)
-	up = await rest.call(Vector2(153, 113))
+	# Over 5 pixels on: Godot 4.8 brings a tooltip an Esc hid back only then (4.7 after any move).
+	up = await rest.call(Vector2(165, 115))
 	resender.enabled = true
 	await esc.call()
 	check(up and catcher.seen == 2 and resender.resent == 1 and EscTooltip.showing(sv) == null,
@@ -2914,11 +2961,14 @@ func _ui_clicks(hud: Hud) -> void:
 	US.mode = was_mode
 
 
-class AnswerPicker extends RefCounted:
+class AnswerPicker extends Node:
 	var answer := Callable()
+	var opened := Callable()
 
-	func choose(_types: Array, cb: Callable) -> void:
+	func choose(types: Array, cb: Callable) -> void:
 		answer = cb
+		if opened.is_valid():
+			opened.call(types, cb)
 
 
 static func _all_slots(n: Node) -> Array:

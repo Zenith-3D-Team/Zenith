@@ -1,6 +1,8 @@
 extends "res://tests/ui_test_base.gd"
 ## UI test sections: combat_debug.
 
+const MaterialRows := preload("res://scripts/world/material_rows.gd")
+
 func _turrets() -> void:
 	var layer := TurretLayer.new()
 	add_child(layer)
@@ -16,6 +18,38 @@ func _turrets() -> void:
 	if head == null or laser_head == null:
 		layer.queue_free()
 		return
+	# P8: turret base/head body materials stay non-emissive (so ochre paint recolors them), while
+	# lamp/glow sub-materials keep emissive flags/emission (so f3d_emissive excludes them from tint).
+	var gun_base: Mesh = ModelLibrary.mesh_for("gun-turret")
+	var art_base: Mesh = ModelLibrary.mesh_for("artillery-turret")
+	var mat_is_emissive := func(mat: Material) -> bool:
+		var sm := mat as ShaderMaterial
+		if sm == null:
+			return false
+		if sm.get_shader_parameter("activity_glow") == true:
+			return true
+		var em: Variant = sm.get_shader_parameter("emission")
+		var ee: Variant = sm.get_shader_parameter("emission_energy")
+		var energy := float(ee) if (ee is float or ee is int) else 1.0
+		return em is Color and ((em as Color).r + (em as Color).g + (em as Color).b) * energy > 0.01
+	var gun_non_emissive: bool = gun_base != null and gun_base.get_surface_count() > 0 \
+		and not bool(mat_is_emissive.call(gun_base.surface_get_material(0))) \
+		and not bool(mat_is_emissive.call(head.mesh.surface_get_material(0)))
+	var art_lamp_kept := true
+	if art_base != null and art_base.get_surface_count() > 0:
+		var art_mat := art_base.surface_get_material(0)
+		var rows := MaterialRows.rows(art_mat)
+		if not rows.is_empty():
+			var saw_body := false
+			var saw_lamp := false
+			for r in rows:
+				if not bool(mat_is_emissive.call(r)):
+					saw_body = true
+				else:
+					saw_lamp = true
+			art_lamp_kept = saw_body and saw_lamp
+	check(gun_non_emissive and art_lamp_kept,
+		"P8: gun-turret base/head materials are non-emissive for tinting and artillery-turret separates body vs emissive lamp")
 	var base := Transform3D(Basis.IDENTITY, Vector3(10, 0, 10))
 	var dt := 1.0 / 60.0
 	var step := func(seconds: float) -> void:
@@ -130,6 +164,8 @@ func _turrets_far() -> void:
 		AnimScript.place(group, world.animator, world.working)
 		group.kind = kind
 		cv.anim_groups.append(group)
+		if AnimScript.is_ticked_kind(group.kind):  # (what chunk_view's _add_group does)
+			cv.anim_tick_groups.append(group)
 	# The focus is at the origin: chunk 2's nearest edge is 64 tiles off, chunk 4's 128.
 	add_group.call(Vector2i(2, 0), 7101, AnimScript.KIND_TURRET)
 	add_group.call(Vector2i(4, 0), 7102, AnimScript.KIND_TURRET)
@@ -1515,6 +1551,12 @@ func _debug_menu(hud: Hud) -> void:
 	var ui = hud.ui
 	var m = ui.model
 	var dm = ui.debug_menu
+	# Dismiss any hover/tooltip left over from earlier sections so Viewport does not eat the first Esc.
+	var clear_hover := InputEventMouseMotion.new()
+	clear_hover.position = Vector2(-10, -10)
+	clear_hover.global_position = Vector2(-10, -10)
+	get_viewport().push_input(clear_hover)
+	await get_tree().process_frame
 	var was_ready: bool = Bridge.world_ready
 	Bridge.world_ready = true
 	Controls.define()
@@ -1836,6 +1878,70 @@ func _health_bars() -> void:
 	CombatScript.bars_mode = "auto"
 	check(shown.call() == 1, "health bars: back with the interface")
 	holder.queue_free()
+	await _flame_aim_check()
+
+
+## P7: stream weapons (flamethrower, tank-flamethrower) never lock avatar.aim_target or flame
+## stream endpoints onto nearest_enemy when shooting with Space (aim_mode == 0); --flame-lock=old
+## restores the enemy lock.
+func _flame_aim_check() -> void:
+	var CombatScript := preload("res://scripts/world/combat.gd")
+	var FxScript := preload("res://scripts/fx/fx.gd")
+	var AvatarScript := preload("res://scripts/player/avatar.gd")
+	var CameraRigScript := preload("res://scripts/player/camera_rig.gd")
+	var movers_gs := GDScript.new()
+	movers_gs.source_code = "extends 'res://scripts/world/movers.gd'\nfunc nearest_enemy(_pos: Vector3, _range: float) -> Variant:\n\treturn Vector3(3.0, 0.0, 0.0)\n"
+	movers_gs.reload()
+	var holder := Node3D.new()
+	add_child(holder)
+	var cam := Camera3D.new()
+	holder.add_child(cam)
+	cam.current = true
+	var rig = CameraRigScript.new()
+	holder.add_child(rig)
+	var av = AvatarScript.new()
+	holder.add_child(av)
+	var mv = movers_gs.new()
+	holder.add_child(mv)
+	var combat = CombatScript.new()
+	combat.movers = mv
+	combat.avatar = av
+	holder.add_child(combat)
+	var fx = FxScript.new()
+	fx.rig = rig
+	fx.avatar = av
+	fx.movers = mv
+	fx.combat = combat
+	holder.add_child(fx)
+	await get_tree().process_frame
+	combat.aim_mode = 0
+	combat.aim = Vector2(-5.0, 4.0)
+	fx.handle({"t": "guns", "sel": 1, "l": [["pistol", "firearm-magazine", 10]]})
+	combat._update_aim()
+	check(av.aim_target != null and Vector3(av.aim_target).distance_to(Vector3(3.0, 0.4, 0.0)) < 0.01,
+		"P7: Space (aim_mode=0) with pistol still locks avatar.aim_target onto nearest enemy: %s" % [av.aim_target])
+	fx.handle({"t": "guns", "sel": 1, "l": [["flamethrower", "flamethrower-ammo", 10]]})
+	av.firing = true
+	combat._update_aim()
+	fx._process(0.016)
+	check(av.aim_target != null and Vector3(av.aim_target).distance_to(Vector3(-5.0, 0.4, 4.0)) < 0.01
+		and fx.weapons.aim == Vector2(-5.0, 4.0) and fx.weapons.hand_stream,
+		"P7: Space (aim_mode=0) with flamethrower aims avatar and weapons.aim at cursor ground point: %s / %s" % [av.aim_target, fx.weapons.aim])
+	var st := WeaponFx.Stream.new()
+	st.name = "handheld-flamethrower-fire-stream"
+	st.pos = Vector2(0.5, 0.0)
+	fx.weapons._place_flame_ends(st)
+	check(st.to.distance_to(Vector3(-5.0, 0.15, 4.0)) < 0.01,
+		"P7: flamethrower stream endpoints land at cursor ground aim instead of enemy: %s" % [st.to])
+	var was_old: bool = CombatScript.flame_lock_old
+	CombatScript.flame_lock_old = true
+	combat._update_aim()
+	fx._process(0.016)
+	check(av.aim_target != null and Vector3(av.aim_target).distance_to(Vector3(3.0, 0.4, 0.0)) < 0.01
+		and fx.weapons.aim == null,
+		"P7: --flame-lock=old restores enemy lock on aim_mode=0: %s / %s" % [av.aim_target, fx.weapons.aim])
+	CombatScript.flame_lock_old = was_old
+	holder.queue_free()
 
 
 ## The build's channel (Settings.dev_tools()): a public download has no Performance test in the main
@@ -1924,6 +2030,7 @@ func _update_overlays(hud: Hud) -> void:
 	w.protos.add_entities([[1, "assembling-machine-1", "assembling-machine", -1.5, -1.5, 1.5, 1.5, 150, 150, 150, 3, 3],
 		[2, "splitter", "splitter", -0.9, -0.5, 0.9, 0.5, 200, 200, 0, 2, 1],
 		[3, "transport-belt", "transport-belt", -0.5, -0.5, 0.5, 0.5, 200, 200, 0, 1, 1]])
+	var _v1_belts_0: Array = _v1_belt_begin()
 	var belts = BeltItemsScript.new()
 	add_child(belts)
 	belts._sync = true
@@ -1967,6 +2074,7 @@ func _update_overlays(hud: Hud) -> void:
 		dm.main = was_main
 		for n in [w, belts, far_lanes, stand]:
 			n.queue_free()
+		_v1_belt_end(_v1_belts_0)
 		return
 	ov.on_message({"t": "add", "e": [7, 1, 30 * 256 + 128, 12 * 256 + 128, 0]})
 	ov.on_message({"t": "del", "u": 6, "p": 2, "x": 20 * 256 + 128, "y": 5 * 256})  # off: nothing
@@ -2139,6 +2247,7 @@ func _update_overlays(hud: Hud) -> void:
 	dm.main = was_main
 	for n in [w, belts, far_lanes, stand]:
 		n.queue_free()
+	_v1_belt_end(_v1_belts_0)
 	await get_tree().process_frame
 
 
@@ -2214,10 +2323,10 @@ func _console(hud: Hud) -> void:
 	var cmd: String = ConsoleCommands.lua_command("/c __factorio-3d-bridge__ game.player.name")
 	check(cmd.begins_with("/c __factorio-3d-bridge__ local __zr = ") and cmd.contains("pcall(function() __zp.name\n")
 		and cmd.count("\n") == 1, "the prelude goes after a mod's name, on the user's first line")
-	# Not connected over RCON.
+	# Not connected over RCON: /editor, /screenshot, /whisper go to the bridge; /admin still needs Factorio itself.
 	con.has_rcon = func() -> bool: return false
-	var r: String = await con.run("/editor")
-	check(r.contains("Ctrl+F9"), "/editor: press Ctrl+F9 for Factorio itself: %s" % r)
+	var r: String = await con.run("/admin")
+	check(r.contains("Ctrl+F9"), "/admin: press Ctrl+F9 for Factorio itself: %s" % r)
 	r = await con.run("/kick bob")
 	check(r.contains("needs RCON"), "/kick needs RCON: %s" % r)
 	r = await con.run("/c game.player.print(1)")
@@ -2228,6 +2337,15 @@ func _console(hud: Hud) -> void:
 	answer.call(["2.1.23"])
 	r = await con.run("/version")
 	check(r == "2.1.23" and sent_one("cmd").get("text") == "/version", "/version without RCON: the bridge answers (cmd, cmdr): %s" % r)
+	answer.call(["Map editor enabled"])
+	r = await con.run("/editor")
+	check(r == "Map editor enabled" and sent_one("cmd").get("text") == "/editor", "/editor without RCON runs on the bridge: %s" % r)
+	answer.call(["Screenshot requested"])
+	r = await con.run("/screenshot 10 20 1.5")
+	check(r == "Screenshot requested" and sent_one("cmd").get("text") == "/screenshot 10 20 1.5", "/screenshot without RCON runs on the bridge: %s" % r)
+	answer.call(["Whispered to bob: hi"])
+	r = await con.run("/whisper bob hi")
+	check(r == "Whispered to bob: hi" and sent_one("cmd").get("text") == "/whisper bob hi", "/whisper without RCON falls back to the bridge: %s" % r)
 	# Over RCON.
 	var to_rcon: Array = []
 	con.has_rcon = func() -> bool: return true
@@ -2236,15 +2354,18 @@ func _console(hud: Hud) -> void:
 		return "from rcon"
 	r = await con.run("/time")
 	check(r == "from rcon" and to_rcon[-1] == "/time", "/time goes over RCON when there is one")
+	r = await con.run("/whisper bob hello")
+	check(r == "from rcon" and to_rcon[-1] == "/whisper bob hello", "/whisper goes over RCON when there is one")
 	r = await con.run("/sc game.player.surface.name")
 	check(str(to_rcon[-1]).begins_with("/sc local __zr") and str(to_rcon[-1]).contains("__zp.surface.name"), "/sc goes over RCON with the prelude")
 	answer.call(["Researched every technology"])
 	r = await con.run("/cheat")
-	check(r == "Researched every technology" and to_rcon.size() == 2, "/cheat goes to the bridge even with RCON (Factorio's does nothing there)")
+	var rcon_before := to_rcon.size()
+	check(r == "Researched every technology" and rcon_before >= 2, "/cheat goes to the bridge even with RCON (Factorio's does nothing there)")
 	r = await con.run("/my-mods-command x")
 	check(to_rcon[-1] == "/my-mods-command x", "an unknown command goes to the server")
 	r = await con.run("/help")
-	check(r.contains("In Factorio itself (Ctrl+F9): ") and r.contains("/editor"), "/help lists the commands by where they run")
+	check(r.contains("In Factorio itself (Ctrl+F9): ") and r.contains("/admin"), "/help lists the commands by where they run")
 	r = await con.run("/h mc")
 	check(r.contains("how long") and r.contains("over RCON"), "/help <alias> says what it does: %s" % r)
 	sent()
@@ -2285,6 +2406,45 @@ func _console(hud: Hud) -> void:
 	chat._on_input_key(tab)
 	check(chat._input.text == "/cheat ", "Tab on the line completes it")
 	chat.close()
+
+	# P11: Debug menu _bridge_cmd_box routes through chat.console.run() and local RCON resolves CLI + rcon-password.txt.
+	var dm = hud.ui.debug_menu
+	check(dm.chat == chat, "debug menu: wired to chat window for console command routing")
+	var was_ready := Bridge.world_ready
+	Bridge.world_ready = true
+	dm.open(true)
+	await get_tree().process_frame
+	dm._bridge_cmd_box.text = "/time"
+	dm._on_bridge_cmd_submitted("/time")
+	await get_tree().process_frame
+	check(to_rcon[-1] == "/time" and dm._bridge_out.text == "from rcon",
+		"debug menu: _bridge_cmd_box routes through console.run() to RCON (%s)" % dm._bridge_out.text)
+	dm.open(false)
+	Bridge.world_ready = was_ready
+
+	var tmp_rcon_dir := "user://rcon_test_tmp"
+	DirAccess.make_dir_recursive_absolute(tmp_rcon_dir)
+	var pw_path := tmp_rcon_dir.path_join("rcon-password.txt")
+	var f := FileAccess.open(pw_path, FileAccess.WRITE)
+	f.store_string("auto-pass-123\n")
+	f.close()
+	Switches.set_test_args(PackedStringArray([]))
+	var cfg_auto: Dictionary = FrontEndScript.resolve_local_rcon_config("", 0, [tmp_rcon_dir])
+	check(int(cfg_auto.get("port", 0)) == FrontEndScript.DEFAULT_LOCAL_RCON_PORT and str(cfg_auto.get("password", "")) == "auto-pass-123"
+		and not bool(cfg_auto.get("explicit", true)),
+		"local RCON: auto-detects rcon-password.txt on port 34198 cleanly: %s" % [cfg_auto])
+	Switches.set_test_args(PackedStringArray(["--rcon-port=34250", "--rcon-password=cli-pass"]))
+	var cfg_cli: Dictionary = FrontEndScript.resolve_local_rcon_config("", 0, [tmp_rcon_dir])
+	check(int(cfg_cli.get("port", 0)) == 34250 and str(cfg_cli.get("password", "")) == "cli-pass"
+		and bool(cfg_cli.get("explicit", false)),
+		"local RCON: CLI --rcon-port / --rcon-password overrides auto-detected file: %s" % [cfg_cli])
+	Switches.set_test_args(PackedStringArray(["--local-rcon=off"]))
+	check(not FrontEndScript.local_rcon_enabled() and FrontEndScript.resolve_local_rcon_config("pw", 34198, [tmp_rcon_dir]).is_empty(),
+		"local RCON: --local-rcon=off disables local RCON")
+	Switches.reset_cache()
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(pw_path))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_rcon_dir))
+
 	con.rcon = old_rcon
 	con.has_rcon = old_has
 	sent()
@@ -2329,6 +2489,7 @@ func _debug_sim_switches(hud: Hud) -> void:
 	Settings.dev_tools_override = -1
 	check(boxes["early_stop"].button_pressed and BeltItemsScript._live.is_empty() and BeltItemsScript.Job.early_stop,
 		"sim switches: a public build switches nothing (the box goes back)")
+	var _v1_belts_1: Array = _v1_belt_begin()
 	BeltItemsScript.Job.view_cull = false
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var was_dn: bool = BeltItemsScript.State.draw_native
@@ -2379,6 +2540,7 @@ func _debug_sim_switches(hud: Hud) -> void:
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.State.draw_native = was_dn
 	BeltItemsScript.Job.view_cull = true
+	_v1_belt_end(_v1_belts_1)
 	dm._open_tab(0)
 
 

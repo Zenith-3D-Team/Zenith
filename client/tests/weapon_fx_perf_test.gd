@@ -98,7 +98,7 @@ func _test_sprite_fx_api_and_lifecycle() -> void:
 	var held_card := sprites.emit("dust", Vector3(2.0, 1.0, 2.0), 1.0, 2.0)
 	sprites._process(0.1)
 	MomentHold.on = true
-	var age_before := held_card.age
+	var age_before: float = held_card.age
 	sprites._process(0.5)
 	_check(is_equal_approx(held_card.age, age_before), "MomentHold freezes card age")
 	var held_card2 := sprites.emit("dust", Vector3(3.0, 1.0, 3.0), 1.0, 2.0)

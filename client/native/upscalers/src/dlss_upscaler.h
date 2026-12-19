@@ -22,6 +22,9 @@
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/string.hpp>
 
+#include <mutex>
+#include <string>
+
 namespace godot {
 
 class Viewport;
@@ -31,19 +34,25 @@ class ZenithDlssUpscaler : public RefCounted {
 
 	RID upscaler; // RenderingServer's viewport upscaler.
 	RID viewport; // The viewport it is attached to.
+	uint64_t viewport_obj_id = 0;
 
+	mutable std::mutex cfg_mx_;
 	String quality = "quality"; // Upscaling quality (Upscalers.QUALITY's values); "custom" picks a mode by scale.
+	std::string quality_utf8 = "quality";
 	float render_scale = 0.67f;
+	bool has_render_scale = false;
 	int jitter_sign = 0; // --dlss-jitter: 0 as Godot hands it (as FSR), 1 negated, 2 y negated.
 	int barrier_mode = 0; // Enhanced barriers: 0 bridge through COMMON, 1 hand the layouts over as states.
 	// Godot's unwritten (-1, -1) motion vectors derived from depth and the camera first (motion_fill.h), as its own
 	// FSR 2.2 does; false (--upscaler-mv=raw) hands the velocity buffer over as it is (before alt/upscaler-fix).
 	bool fill_motion_vectors = true;
+	bool skip_reactive = false; // DLSS reads no reactive mask: MotionFill skips writing it (`--upscaler-look-fix`).
 	// Streamline makes DLSS's feature at its mode's optimal render size; a render size above DLSS's range may draw
 	// nothing (black). True skips such frames (stats "oversized"), at most SKIP_RUN in a row, while the host fits the
 	// scale (dlss_host.gd); one below DLSS's minimum is only logged; false (--dlss-fit=off) evaluates every frame and
 	// logs nothing about sizes (before alt/upscaler-fix).
 	bool fit_render_size = true;
+	int ortho_depth_mode = 0; // Orthographic depth: 0 = persp (remapped via MotionFill, default since sl.dlss doesn't forward orthographicProjection to NGX), 1 = raw ortho depth with orthographicProjection=eTrue.
 
 	void _render(Object *p_render_data);
 	void _release_state();
@@ -88,16 +97,20 @@ public:
 	void detach();
 	bool is_attached() const { return upscaler.is_valid(); }
 
-	void set_quality(const String &p_quality) { quality = p_quality; }
-	String get_quality() const { return quality; }
-	void set_jitter_sign(int p_sign) { jitter_sign = p_sign; }
-	int get_jitter_sign() const { return jitter_sign; }
-	void set_barrier_mode(int p_mode) { barrier_mode = p_mode; }
-	int get_barrier_mode() const { return barrier_mode; }
-	void set_fill_motion_vectors(bool p_on) { fill_motion_vectors = p_on; }
-	bool get_fill_motion_vectors() const { return fill_motion_vectors; }
-	void set_fit_render_size(bool p_on) { fit_render_size = p_on; }
-	bool get_fit_render_size() const { return fit_render_size; }
+	void set_quality(const String &p_quality);
+	String get_quality() const { std::lock_guard<std::mutex> lock(cfg_mx_); return quality; }
+	void set_jitter_sign(int p_sign) { std::lock_guard<std::mutex> lock(cfg_mx_); jitter_sign = p_sign; }
+	int get_jitter_sign() const { std::lock_guard<std::mutex> lock(cfg_mx_); return jitter_sign; }
+	void set_barrier_mode(int p_mode) { std::lock_guard<std::mutex> lock(cfg_mx_); barrier_mode = p_mode; }
+	int get_barrier_mode() const { std::lock_guard<std::mutex> lock(cfg_mx_); return barrier_mode; }
+	void set_skip_reactive(bool p_on) { std::lock_guard<std::mutex> lock(cfg_mx_); skip_reactive = p_on; }
+	bool get_skip_reactive() const { std::lock_guard<std::mutex> lock(cfg_mx_); return skip_reactive; }
+	void set_fill_motion_vectors(bool p_on) { std::lock_guard<std::mutex> lock(cfg_mx_); fill_motion_vectors = p_on; }
+	bool get_fill_motion_vectors() const { std::lock_guard<std::mutex> lock(cfg_mx_); return fill_motion_vectors; }
+	void set_fit_render_size(bool p_on) { std::lock_guard<std::mutex> lock(cfg_mx_); fit_render_size = p_on; }
+	bool get_fit_render_size() const { std::lock_guard<std::mutex> lock(cfg_mx_); return fit_render_size; }
+	void set_ortho_depth_mode(int p_mode) { std::lock_guard<std::mutex> lock(cfg_mx_); ortho_depth_mode = p_mode; }
+	int get_ortho_depth_mode() const { std::lock_guard<std::mutex> lock(cfg_mx_); return ortho_depth_mode; }
 	// NVIDIA's render-size ratio for a DLSS mode (DLAA 1, Quality 2/3, Balanced 0.58, Performance 0.5, Ultra
 	// Performance 1/3): the host's first guess before DLSS has said its exact optimal size.
 	static float mode_ratio(int p_mode);

@@ -10,6 +10,8 @@ const BeltSim := preload("res://scripts/world/belt_sim.gd")
 const BeltGroups := preload("res://scripts/world/belt_groups.gd")
 const BeltItems := preload("res://scripts/world/belt_items.gd")
 const BridgeScript := preload("res://scripts/net/bridge.gd")
+const Switches := preload("res://scripts/switches.gd")
+const BeltV2 := preload("res://scripts/world/belt_v2_adapter.gd")
 
 var fails := 0
 
@@ -258,32 +260,55 @@ func _test_cert_wb_and_bridge() -> void:
 	var keep_sum := BeltGroups.sum_on
 	var keep_atomic := BeltGroups.atomic_on
 	var keep_claims := BeltGroups.claims_on
-	# 1. Bridge hello cr=1, lg=1, gs=1, gr=1 without vl; live change triggers _send_hello.
+	# 1. Bridge hello: v2 sends gh=1, gr=1, plus cr=1 when belt_verify_cert (without gs/vl); v1 sends cr=1, lg=1, gs=1, gr=1 without vl; live change triggers _send_hello.
 	BeltGroups.exact_on = false
 	BeltGroups.lane_on = false
 	BeltGroups.sum_on = false
+	BeltGroups.atomic_on = false
+	var prev_args: PackedStringArray = Switches.args().duplicate()
+	Switches.set_test_args(PackedStringArray(["--belt-engine=v2"]))
+	BeltV2.read_flags(Switches.args())
 	var br: Node = BridgeScript.new()
 	_check(br.get("belt_verify_cert") == false, "Bridge.belt_verify_cert defaults false")
 	br.set("capture", [])
 	br.call("_send_hello")
+	var cap0_def: Array = br.get("capture")
+	_check(cap0_def.size() == 1, "capture recorded initial hello")
+	var h0_def: Dictionary = JSON.parse_string(str(cap0_def[0]))
+	_check(int(h0_def.get("cr", 0)) == 1 and int(h0_def.get("gh", 0)) == 1 and int(h0_def.get("gr", 0)) == 1,
+		"v2 default hello advertises cr=1 alongside gh=1, gr=1: %s" % h0_def)
+	Switches.set_test_args(PackedStringArray(["--belt-engine=v2", "--belt-verify-cert=off"]))
+	br.set("capture", [])
+	br.call("_send_hello")
 	var cap0: Array = br.get("capture")
-	_check(cap0.size() == 1, "capture recorded initial hello")
 	var h0: Dictionary = JSON.parse_string(str(cap0[0]))
-	_check(not h0.has("cr"), "hello omits cr when belt_verify_cert=false: %s" % h0)
+	_check(not h0.has("cr") and int(h0.get("gh", 0)) == 1 and int(h0.get("gr", 0)) == 1,
+		"v2 hello omits cr when --belt-verify-cert=off and belt_verify_cert=false: %s" % h0)
 	br.set("capture", [])
 	br.set("belt_verify_cert", true)
+	var cap1_v2: Array = br.get("capture")
+	_check(cap1_v2.size() == 1, "live belt_verify_cert toggle triggers _send_hello")
+	var h1_v2: Dictionary = JSON.parse_string(str(cap1_v2[0]))
+	_check(int(h1_v2.get("cr", 0)) == 1 and int(h1_v2.get("gh", 0)) == 1 and int(h1_v2.get("gr", 0)) == 1
+		and not h1_v2.has("gs") and not h1_v2.has("vl"),
+		"v2 belt_verify_cert sets cr=1, gh=1, gr=1 without gs/vl: %s" % h1_v2)
+	Switches.set_test_args(PackedStringArray(["--belt-engine=v1"]))
+	br.set("capture", [])
+	br.call("_send_hello")
 	var cap1: Array = br.get("capture")
-	_check(cap1.size() == 1, "live belt_verify_cert toggle triggers _send_hello")
 	var h1: Dictionary = JSON.parse_string(str(cap1[0]))
 	_check(int(h1.get("cr", 0)) == 1 and int(h1.get("lg", 0)) == 1
 		and int(h1.get("gs", 0)) == 1 and int(h1.get("gr", 0)) == 1 and not h1.has("vl"),
-		"belt_verify_cert sets cr/lg/gs/gr=1 without forcing vl: %s" % h1)
+		"v1 belt_verify_cert sets cr/lg/gs/gr=1 without forcing vl: %s" % h1)
 	br.set("capture", [])
 	br.set("belt_verify_cert", false)
 	var cap2: Array = br.get("capture")
 	var h2: Dictionary = JSON.parse_string(str(cap2[0]))
 	_check(cap2.size() == 1 and not h2.has("cr"), "live revert clears cr from hello: %s" % h2)
 	br.free()
+	Switches.set_test_args(prev_args)
+	Switches.reset_cache()
+	BeltV2.read_flags(Switches.args())
 
 	# 2. wb.cr -> BeltVerifyStats cert.* mapping, cert.drift out of CORRECTIONS, local_ok/local_drift separation.
 	Stats.clear()

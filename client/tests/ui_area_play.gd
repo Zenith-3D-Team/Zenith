@@ -620,9 +620,10 @@ func _quick_pipette_world(hud: Hud) -> void:
 	sent()
 
 
-## I4, type to search: a letter typed over the crafting tab (and the recipe chooser) starts its search
-## with that letter, no Ctrl+F first; Enter leaves the field, its text kept (2.1.7). Not over the world,
-## not E / W (the game's), not while another text field has the keys, not with --type-search=off.
+## I4 / Q21, type to search: off by default so letters and Shift combos over the inventory never
+## steal focus; search is FOCUS_CLICK (no Tab/Shift+Tab focus) while Ctrl+F / focus_search() and
+## Enter leaving the field always work. With `--type-search=on`, typing a plain letter (never Shift)
+## over the crafting tab or recipe chooser starts its search.
 
 
 func _type_search(hud: Hud) -> void:
@@ -630,6 +631,7 @@ func _type_search(hud: Hud) -> void:
 	var crafting = ui.window._crafting
 	var hover_was: Vector2 = ui._hover_at
 	var hovering_was: bool = ui._hovering
+	var type_search_was: bool = CraftingPanel.type_search
 	hud.screen.close()
 	ui.close_all()
 	crafting.search.text = ""
@@ -637,32 +639,54 @@ func _type_search(hud: Hud) -> void:
 	ui.window.open_crafting(true)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	var letter := func(code: Key, ch: String) -> void:
+	var letter := func(code: Key, ch: String, shift := false) -> void:
 		var ev := InputEventKey.new()
 		ev.physical_keycode = code
 		ev.keycode = code
-		ev.unicode = ch.unicode_at(0)
+		ev.unicode = ch.unicode_at(0) if ch != "" else 0
+		ev.shift_pressed = shift
 		ev.pressed = true
 		get_viewport().push_input(ev)
 		await get_tree().process_frame
 	var over: Rect2 = ui.window._crafting_frame.get_global_rect()
 	ui._hovering = true
+	ui._hover_at = over.get_center()
+	# Q21 default: type_search is off, Shift+W / Shift+Tab / letters do not focus search.
+	check(not CraftingPanel.type_search and crafting.search.focus_mode == Control.FOCUS_CLICK,
+		"Q21: type_search defaults off and search uses FOCUS_CLICK")
+	await letter.call(KEY_I, "i")
+	await letter.call(KEY_W, "W", true)
+	await letter.call(KEY_TAB, "", true)
+	check(crafting.search.text == "" and not crafting.search.has_focus(),
+		"Q21: letters, Shift+W and Shift+Tab over crafting do not focus search by default: '%s'" % crafting.search.text)
+	# Explicit focus_search (Ctrl+F) works and Enter still releases focus with type_search off.
+	crafting.focus_search()
+	await get_tree().process_frame
+	await letter.call(KEY_I, "i")
+	var focused_explicit: bool = crafting.search.visible and crafting.search.has_focus() and crafting.search.text == "i"
+	key(KEY_ENTER)
+	await get_tree().process_frame
+	check(focused_explicit and not crafting.search.has_focus() and crafting.search.text == "i",
+		"Q21: focus_search focuses search and Enter releases focus even with type_search off (%s)" % [focused_explicit])
+	crafting.search.text = ""
+	crafting.search.visible = false
+	crafting._fill_grid()
+	# --type-search=on restores type-to-search while still ignoring Shift.
+	CraftingPanel.type_search = true
 	ui._hover_at = Vector2(1, 1) if not over.has_point(Vector2(1, 1)) else get_viewport().get_visible_rect().size - Vector2(1, 1)
 	await letter.call(KEY_I, "i")
 	check(crafting.search.text == "" and not crafting.search.has_focus(), "I4: a letter with the mouse over the world isn't a search")
 	ui._hover_at = over.get_center()
 	await letter.call(KEY_E, "e")
 	await letter.call(KEY_W, "w")
-	check(crafting.search.text == "" and not crafting.search.has_focus(), "I4: E and W over the crafting tab stay the game's: '%s'" % crafting.search.text)
-	CraftingPanel.type_search = false
-	await letter.call(KEY_I, "i")
-	CraftingPanel.type_search = true
-	check(crafting.search.text == "" and not crafting.search.has_focus(), "I4: --type-search=off: no search on typing, as before")
+	await letter.call(KEY_I, "I", true)
+	check(crafting.search.text == "" and not crafting.search.has_focus(),
+		"I4/Q21: E, W and Shift+I over the crafting tab do not start search: '%s'" % crafting.search.text)
 	await letter.call(KEY_I, "i")
 	var started: bool = crafting.search.visible and crafting.search.has_focus() and crafting.search.text == "i"
 	await letter.call(KEY_R, "r")
 	check(started and crafting.search.text == "ir" and crafting.search.has_focus(),
-		"I4: a letter over the crafting tab starts its search with it, the next keys go on in it: '%s'" % crafting.search.text)
+		"I4: --type-search=on: a letter over the crafting tab starts its search, the next keys go on in it: '%s'" % crafting.search.text)
 	key(KEY_ENTER)
 	await get_tree().process_frame
 	check(not crafting.search.has_focus() and crafting.search.text == "ir" and crafting.search.visible, "I4: Enter leaves the search field, its text kept (2.1.7)")
@@ -689,6 +713,7 @@ func _type_search(hud: Hud) -> void:
 	await get_tree().process_frame
 	sent()
 	var box: LineEdit = screen.find_child("ChooserSearch", true, false)
+	check(box != null and box.focus_mode == Control.FOCUS_CLICK, "Q21: ChooserSearch uses FOCUS_CLICK")
 	ui._hover_at = screen.get_global_rect().get_center()
 	await letter.call(KEY_G, "g")
 	var chose: bool = box != null and box.visible and box.has_focus() and box.text == "g" and str(screen.get_meta("chooser_search", "")) == "g"
@@ -699,6 +724,7 @@ func _type_search(hud: Hud) -> void:
 		box.text = ""
 		box.text_changed.emit("")
 	screen.close()
+	CraftingPanel.type_search = type_search_was
 	ui._hover_at = hover_was
 	ui._hovering = hovering_was
 	await get_tree().process_frame
@@ -1694,6 +1720,9 @@ func _play(hud: Hud, player: Node) -> void:
 	check(not screen.shows_inventory() and not ui.window._char_frame.visible and not _texts(screen).has("Fluids"),
 		"a heat exchanger opens compact, without fluid rows")
 
+	var lab_model = screen.model
+	var lab_had := [lab_model.research, lab_model.research_progress, lab_model.research_finished, lab_model.research_finished_level]
+	lab_model.handle({"t": "rs", "cur": "", "pr": 0, "q": []})
 	screen.request(82, {"t": "open", "u": 82, "p": 5, "x": 0, "y": 0})
 	screen.handle({"t": "gui", "u": 82, "p": 5, "kind": "lab", "inv": {"input": [["automation-science-pack", 3]]},
 		"slots": {"input": [["automation-science-pack", 3], 0]}, "li": ["automation-science-pack", "logistic-science-pack"]})
@@ -1705,8 +1734,6 @@ func _play(hud: Hud, player: Node) -> void:
 	# "<name> finished. Press T." with its icon and a full bar (ours said "No research in progress").
 	var lab_gui := {"t": "gui", "u": 82, "p": 5, "kind": "lab", "inv": {"input": [["automation-science-pack", 3]]},
 		"slots": {"input": [["automation-science-pack", 3], 0]}, "li": ["automation-science-pack", "logistic-science-pack"]}
-	var lab_model = screen.model
-	var lab_had := [lab_model.research, lab_model.research_progress, lab_model.research_finished, lab_model.research_finished_level]
 	lab_model.handle({"t": "rs", "cur": "automation", "pr": 500, "q": []})
 	screen.handle(lab_gui)
 	await get_tree().process_frame
@@ -1829,6 +1856,111 @@ func _play(hud: Hud, player: Node) -> void:
 	gin._next_gun()
 	gin.free()
 	check(int(sent_one("gun").get("i", 0)) == 2, "and takes one that has")
+	# P5: weapon_hud slot roles, s.ctrl, Shift/Ctrl clicks, _slot_under, staging into main + Q return,
+	# and role-aware swap fallback when main is full (--weapon-slot-pick=old restores old).
+	var saved_main: Array = m.main_slots.duplicate(true)
+	var saved_other: Dictionary = m.other_slots.duplicate(true)
+	m.handle({"t": "slots", "l": {
+		"main": [["submachine-gun", 1], 0, 0, 0, 0, 0, 0, 0, 0, 0],
+		"guns": [["pistol", 1], ["shotgun", 1], 0],
+		"ammo": [["firearm-magazine", 10], 0, 0],
+		"armor": [["heavy-armor", 1]],
+	}})
+	hud.set_guns(1, [["pistol", "firearm-magazine", 10], ["shotgun", "", 0], ["", "", 0]])
+	await get_tree().process_frame
+	check(w._armor.slot_role == "armor" and w._armor.slot_index == 1
+		and w._guns[0].slot_role == "guns" and w._guns[0].slot_index == 1
+		and w._ammo[0].slot_role == "ammo" and w._ammo[0].slot_index == 1,
+		"P5: weapon_hud sets slot_role and slot_index on armor, guns, and ammo")
+	check(ui._slot_under(w._ammo[0].get_global_rect().get_center()) == w._ammo[0]
+		and ui._slot_under(w._armor.get_global_rect().get_center()) == w._armor,
+		"P5: factorio_ui._slot_under finds slots inside weapons HUD")
+	sent()
+	w._guns[0].clicked.emit(MOUSE_BUTTON_LEFT, true)
+	var xfer_shift := sent_one("xfer")
+	check(xfer_shift.get("from") == "guns" and int(xfer_shift.get("fi", 0)) == 1 and xfer_shift.get("k") == "stack",
+		"P5: Shift+LMB on weapon_hud gun sends xfer stack: %s" % xfer_shift)
+	w._guns[0].ctrl = true
+	w._guns[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	w._guns[0].ctrl = false
+	var xfer_ctrl := sent_one("xfer")
+	check(xfer_ctrl.get("from") == "guns" and int(xfer_ctrl.get("fi", 0)) == 1 and xfer_ctrl.get("k") == "all",
+		"P5: Ctrl+LMB via s.ctrl on weapon_hud gun sends xfer all: %s" % xfer_ctrl)
+	# Normal pickup from ammo stages into free main slot (slot 2) and remembers origin; Q returns it.
+	w._ammo[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var mv_stage := sent_one("move")
+	check(mv_stage.get("from") == "ammo" and int(mv_stage.get("fi", 0)) == 1 and mv_stage.get("to") == "main" and int(mv_stage.get("ti", 0)) == 2
+		and player.cursor_item == "firearm-magazine" and ui.hand.get("origin") == ["ammo", 1],
+		"P5: picking up ammo stages into free main slot with origin remembered: %s %s" % [mv_stage, ui.hand])
+	m.handle({"t": "slots", "l": {
+		"main": [["submachine-gun", 1], ["firearm-magazine", 10], 0, 0, 0, 0, 0, 0, 0, 0],
+		"guns": [["pistol", 1], ["shotgun", 1], 0],
+		"ammo": [0, 0, 0],
+		"armor": [["heavy-armor", 1]],
+	}})
+	await get_tree().process_frame
+	check(not ui.hand.has("await") and ui.hand.get("origin") == ["ammo", 1],
+		"P5: _check_hand clears await and retains origin: %s" % [ui.hand])
+	ui.clear_cursor()
+	var mv_ret := sent_one("move")
+	check(mv_ret.get("from") == "main" and int(mv_ret.get("fi", 0)) == 2 and mv_ret.get("to") == "ammo" and int(mv_ret.get("ti", 0)) == 1
+		and player.cursor_item == "" and ui.hand.is_empty(),
+		"P5: Q/clear_cursor returns staged stack to origin slot: %s" % mv_ret)
+	# Full main inventory: pickup keeps hand in ammo/guns/armor, weapon_hud marks hand, and swap fallback works.
+	var full_main: Array = [["submachine-gun", 1]]
+	for _k in range(9):
+		full_main.append(["iron-plate", 10])
+	m.handle({"t": "slots", "l": {
+		"main": full_main,
+		"guns": [["pistol", 1], ["shotgun", 1], 0],
+		"ammo": [["firearm-magazine", 10], 0, 0],
+		"armor": [["heavy-armor", 1]],
+	}})
+	await get_tree().process_frame
+	sent()
+	w._ammo[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	await get_tree().process_frame
+	check(sent_one("move").is_empty() and ui.hand.get("role") == "ammo" and ui.held_slot() == 1 and ui.held_role() == "ammo"
+		and w._ammo[0].hand,
+		"P5: full main keeps hand in ammo, sets held_slot/held_role, and marks weapon_hud hand: %s" % [ui.hand])
+	ui.toggle_inventory()
+	await get_tree().process_frame
+	click_main(ui, 1)
+	var mv_swap_out := sent_one("move")
+	check(mv_swap_out.get("from") == "ammo" and int(mv_swap_out.get("fi", 0)) == 1 and mv_swap_out.get("to") == "main" and int(mv_swap_out.get("ti", 0)) == 1,
+		"P5: role-aware swap fallback swaps ammo hand onto main slot: %s" % mv_swap_out)
+	ui.clear_cursor()
+	sent()
+	click_main(ui, 1)
+	w._guns[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var mv_swap_in := sent_one("move")
+	check(mv_swap_in.get("from") == "main" and int(mv_swap_in.get("fi", 0)) == 1 and mv_swap_in.get("to") == "guns" and int(mv_swap_in.get("ti", 0)) == 1,
+		"P5: holding main gun and clicking weapon_hud gun swaps into guns slot: %s" % mv_swap_in)
+	ui.clear_cursor()
+	ui.close_all()
+	# --weapon-slot-pick=old keeps picked-up ammo in ammo without staging to free main.
+	m.handle({"t": "slots", "l": {
+		"main": [["submachine-gun", 1], 0, 0, 0, 0, 0, 0, 0, 0, 0],
+		"guns": [["pistol", 1], ["shotgun", 1], 0],
+		"ammo": [["firearm-magazine", 10], 0, 0],
+		"armor": [["heavy-armor", 1]],
+	}})
+	await get_tree().process_frame
+	sent()
+	var UiScript = ui.get_script()
+	var was_wpick: bool = UiScript.weapon_slot_pick
+	UiScript.weapon_slot_pick = false
+	w._ammo[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	check(sent_one("move").is_empty() and ui.hand.get("role") == "ammo",
+		"P5: --weapon-slot-pick=old skips staging into main: %s" % [ui.hand])
+	UiScript.weapon_slot_pick = was_wpick
+	ui.clear_cursor()
+	m.other_slots.clear()
+	m.other_slots.merge(saved_other)
+	m.main_slots = saved_main
+	m.handle({"t": "slots", "l": {"main": saved_main, "guns": m.slots_of("guns"), "ammo": m.slots_of("ammo"), "armor": m.slots_of("armor")}})
+	await get_tree().process_frame
+	sent()
 	hud.set_health(100, 250)
 	check(hud.health_bar.visible and hud.health_bar.value == 100, "the health bar shows while hurt")
 	hud.set_health(250, 250)
@@ -2008,6 +2140,7 @@ func _first_person_aim(hud: Hud) -> void:
 	var hill := Image.create(32, 32, false, Image.FORMAT_RF)
 	hill.fill(Color(3.0, 0.0, 0.0))
 	G.set_field(hill, Vector2(-64, -64), 4.0)
+	G.flush()  # the grid job is waited for (--gh-async-grid applies it a few frames on)
 	look.call(Vector3(10.5, 3.0, 11.0), 0.0, 0.0)
 	check(input.hovered == machine, "K7: on a 3-tile hill, looking level at the machine standing on it picks it")
 	G.clear()
@@ -2618,6 +2751,7 @@ func _pick_up(hud: Hud) -> void:
 	# Five yellow belts in a row along +x at y 10 (belt u from x = u to u + 1), lane 1 each, as _belt_sim's: a gear
 	# 0.25 from the first belt's exit and a plate half a tile behind it, read on tick 2000. On 2005 F took the gear
 	# where the game had it then (40 on: line position 24, x 1.906).
+	var _v1_belts_0: Array = _v1_belt_begin()
 	var was_cull: bool = BeltItemsScript.Job.view_cull
 	BeltItemsScript.Job.view_cull = false
 	var items = BeltItemsScript.new()
@@ -2640,6 +2774,7 @@ func _pick_up(hud: Hud) -> void:
 		"issue #18: the gear F took leaves the simulated belt, the plate behind it stays: %s" % [uids])
 	items.queue_free()
 	BeltItemsScript.Job.view_cull = was_cull
+	_v1_belt_end(_v1_belts_0)
 	# The ground's item hidden at once, as main.gd does with each spot.
 	var protos := ProtoDB.new()
 	protos.add_items([[1, "iron-plate"], [2, "iron-gear-wheel"], [3, "copper-plate"]])
@@ -2733,6 +2868,7 @@ func _pick_up_stop(hud: Hud, msg: Dictionary) -> void:
 	sent()
 	input.free()
 	# The hide: the gear F took (801, the game's id) at 2005 while the drawn clock is behind it.
+	var _v1_belts_1: Array = _v1_belt_begin()
 	var was_cull: bool = BeltItemsScript.Job.view_cull
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var was_now: bool = PickUpScript.hide_now
@@ -2790,6 +2926,7 @@ func _pick_up_stop(hud: Hud, msg: Dictionary) -> void:
 	PickUpScript.hide_now = was_now
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.Job.view_cull = was_cull
+	_v1_belt_end(_v1_belts_1)
 	_pick_up_stop_edges(hud, msg)
 
 
@@ -2839,6 +2976,7 @@ func _pick_up_stop_edges(hud: Hud, msg: Dictionary) -> void:
 	input.free()
 	# The drawn belt: 801 (gear, lane 9) and 806 (gear, lane 33) taken whole, 805 (copper, lane 25) taken in part
 	# (left 1), 804 (plate, lane 9) not named.
+	var _v1_belts_2: Array = _v1_belt_begin()
 	var was_cull: bool = BeltItemsScript.Job.view_cull
 	var was_gd: bool = BeltItemsScript.State.force_gd
 	var was_dn: bool = BeltItemsScript.State.draw_native
@@ -2897,6 +3035,7 @@ func _pick_up_stop_edges(hud: Hud, msg: Dictionary) -> void:
 	BeltItemsScript.State.force_gd = was_gd
 	BeltItemsScript.State.draw_native = was_dn
 	BeltItemsScript.Job.view_cull = was_cull
+	_v1_belt_end(_v1_belts_2)
 
 
 ## v032-snd-w4: the items' own sounds and Factorio's item utility sounds, through a stand-in Sfx that records

@@ -131,6 +131,10 @@ func cancel() -> void:
 
 
 func _exit_tree() -> void:
+	if Bridge.welcomed.is_connected(_on_welcome):
+		Bridge.welcomed.disconnect(_on_welcome)
+	if Bridge.message_received.is_connected(on_message):
+		Bridge.message_received.disconnect(on_message)
 	if _task >= 0:
 		WorkerThreadPool.wait_for_task_completion(_task)
 		_task = -1

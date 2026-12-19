@@ -232,6 +232,12 @@ def addon_folder(add_id: str, repo=None, env: dict | None = None) -> tuple[pathl
     folder, how = outside_addon(add_id, repo_name_for(add_id, repo), main, env, load_config(main))
     if folder is not None:
         return folder, how
+    in_repo, _ = release_addons(repo)
+    spec = in_repo.get(add_id)
+    if isinstance(spec, dict) and env.get(ENV_ADDONS_ONLY, "") != "1":
+        in_repo_dir = repo / str(spec.get("path", f"addons/{add_id}"))
+        if _manifest(in_repo_dir):
+            return in_repo_dir, "checkout"
     own = repo / "addons-src" / add_id
     if _manifest(own) and env.get(ENV_ADDONS_ONLY, "") != "1":
         return own, "checkout"

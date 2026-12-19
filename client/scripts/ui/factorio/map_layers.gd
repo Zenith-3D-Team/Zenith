@@ -14,6 +14,8 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const UiSettings := preload("res://scripts/ui/ui_settings.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const ItemIcons := preload("res://scripts/world/item_icons.gd")
 
 ## Factorio-like map colours.
 const ELECTRIC := Color(0.13, 0.55, 0.85)
@@ -71,6 +73,26 @@ const STOP_TEXT := Color(1, 1, 1)
 const STOP_TEXT_DISABLED := Color(0.9, 0.2, 0.2)
 const STOP_TEXT_FULL := Color(0.5, 0.5, 0.9)
 static var stop_colors := not preload("res://scripts/switches.gd").has("--map-stop-colors=off")
+## Vehicles as Factorio 2.1's chart draws them (`mtr` `lp` / `v`): rolling stock and spidertrons by
+## their prototypes' minimap_representation (read from the install), cars and tanks (no picture) as
+## their box in utility-constants' chart vehicle_inner_color inside vehicle_outer_color.
+## `--map-vehicles=off`: carriages as rectangles in their own colour and no other vehicles, as before.
+static var map_vehicles_on := preload("res://scripts/switches.gd").value("--map-vehicles", "on") != "off"
+const VEHICLE_OUTER := Color(1, 0.1, 0.1)
+const VEHICLE_INNER := Color(0.9, 0.9, 0.9)
+## The base game's minimap_representation (base/prototypes/entity/trains.lua, entities.lua):
+## file under the install's data folder, and its size in tiles (size x scale at 32 px a tile) or
+## zero for rolling stock, which is stretched over the carriage's box as the rectangles were.
+const MINIMAP_PICTURES := {
+	"locomotive": ["base/graphics/entity/locomotive/minimap-representation/locomotive-minimap-representation.png", 0.0],
+	"cargo-wagon": ["base/graphics/entity/cargo-wagon/minimap-representation/cargo-wagon-minimap-representation.png", 0.0],
+	"fluid-wagon": ["base/graphics/entity/fluid-wagon/minimap-representation/fluid-wagon-minimap-representation.png", 0.0],
+	"artillery-wagon": ["base/graphics/entity/artillery-wagon/minimap-representation/artillery-wagon-minimap-representation.png", 0.0],
+	"spidertron": ["base/graphics/entity/spidertron/spidertron-map.png", 2.0],
+}
+## A spidertron's picture is never drawn smaller than this (px), so one far out still shows.
+const SPIDER_MIN_PX := 8.0
+static var _minimap_textures := {}  # file -> Texture2D or null (no install)
 
 var model
 var settings = UiSettings.shared()
@@ -116,6 +138,14 @@ var mesh_builds := 0
 var unseen_runs := 0
 var wires := Control.new()
 var trains := Control.new()
+## map_vehicles_on: the rows drawn (x, y, orientation, length, width, row index; batch_trains's
+## colour slot carries the index), what each row is ([kind, texture, colour, square]: 0 a rectangle
+## in its colour, 1 a picture, 2 a car's box; square: a picture of its own size, the spidertron's) and the model's lists they were made from.
+var _veh_rows := PackedInt32Array()
+var _veh_info: Array = []
+var _veh_from: Array = [null, null, null]
+## How many rows of each kind the last draw showed (tests): [rectangles, pictures, boxes].
+var vehicles_drawn := [0, 0, 0]
 ## Robots, signals, stops and recipe icons, over the coverage areas.
 var marks := Control.new()
 ## Every layer is drawn into this SubViewport, which renders only when a layer was drawn again or
@@ -149,6 +179,9 @@ var _forced := false  # a setting or the surface changed: drawn at once, not aft
 var _drawn_msec := 0
 var _drawn_size := Vector2.ZERO
 var _shift_now := Vector2.ZERO
+var _nat: Object = null
+var _nat_needs_sync := true
+var _nat_cov_synced := false
 
 
 func _ready() -> void:
@@ -222,17 +255,66 @@ func dirty_all(forced := false) -> void:
 	_forced = _forced or forced
 
 
+func _ensure_nat() -> bool:
+	if _nat == null:
+		if NativeLibrary.ensure() and ClassDB.class_exists(&"MapLayersNative"):
+			_nat = ClassDB.instantiate(&"MapLayersNative")
+	return _nat != null
+
+
+func _sync_nat_all() -> void:
+	if model == null or not _ensure_nat():
+		return
+	if _nat_needs_sync:
+		_nat_needs_sync = false
+		_nat.call("clear_overlays")
+		var keys := {}
+		for c in model.map_charts:
+			keys[c] = true
+		for c in model.map_pollution:
+			keys[c] = true
+		for c in model.map_overlays:
+			keys[c] = true
+		for c: Vector2i in keys:
+			_nat.call("set_chunk_chart", c, model.map_charts.get(c) != null, int(model.map_pollution.get(c, 0)), model.map_overlays.get(c))
+	if not _nat_cov_synced:
+		_nat_cov_synced = true
+		_nat.call("set_coverage", model.map_coverage, model.map_coverage_known, model.map_coverage_all, model.roboports_of(model.shown_surface()))
+
+
 ## A chart came: the layers whose rows in it changed are drawn again, if it is near the view.
 func _on_chart(chunk: Vector2i) -> void:
 	_split.erase(chunk)
+	var half := size / 2.0 / maxf(scale_px, 0.001) + Vector2(160, 160) + _slack()
+	var near_view := Rect2(centre - half, half * 2.0).intersects(Rect2(Vector2(chunk) * 32.0, Vector2(32, 32)))
+	if _ensure_nat():
+		if _nat_needs_sync:
+			_sync_nat_all()
+		var mask := int(_nat.call("set_chunk_chart", chunk, model.map_charts.get(chunk) != null,
+			int(model.map_pollution.get(chunk, 0)), model.map_overlays.get(chunk)))
+		if not near_view:
+			return
+		if (mask & 1) != 0:
+			_dirty["shade"] = true
+		if (mask & 2) != 0:
+			_dirty["electric"] = true
+		if (mask & 4) != 0:
+			_dirty["turret"] = true
+		if (mask & 8) != 0:
+			_dirty["logistic"] = true
+			_dirty["construction"] = true
+		if (mask & 16) != 0:
+			_dirty["wires"] = true
+		if (mask & 32) != 0:
+			_dirty["marks"] = true
+		return
 	var rows := _parts(chunk)
 	var sig := [model.map_charts.get(chunk) != null, int(model.map_pollution.get(chunk, 0)), hash(rows["e"]), hash(rows["t"]),
 		hash(rows["l"]), hash(rows["w"]), hash(rows["p"])]
 	var old: Array = _sig.get(chunk, [false, 0, _empty_hash, _empty_hash, _empty_hash, _empty_hash, _empty_hash])
 	_sig[chunk] = sig
 	# Rows reach at most a construction area (120 tiles here) past their chunk.
-	var half := size / 2.0 / maxf(scale_px, 0.001) + Vector2(160, 160) + _slack()
-	if not Rect2(centre - half, half * 2.0).intersects(Rect2(Vector2(chunk) * 32.0, Vector2(32, 32))):
+	if not near_view:
 		return
 	for i in sig.size():
 		if sig[i] != old[i]:
@@ -253,12 +335,17 @@ func _on_territories() -> void:
 func _on_surface() -> void:
 	_split.clear()
 	_sig.clear()
+	if _nat != null:
+		_nat.call("clear_overlays")
+	_nat_needs_sync = true
+	_nat_cov_synced = false
 	dirty_all(true)
 
 
 ## map_cache.gd's reset() empties the charts without a chart for each: start again then too.
 func _check_reset() -> void:
-	if model != null and not _sig.is_empty() and model.map_overlays.is_empty() and model.map_charts.is_empty():
+	if model != null and (not _sig.is_empty() or (_nat != null and int(_nat.call("overlay_chunk_count")) > 0)) \
+			and model.map_overlays.is_empty() and model.map_charts.is_empty():
 		_on_surface()
 
 
@@ -266,13 +353,16 @@ func _check_reset() -> void:
 ## (it comes with them, `cov`).
 func _on_trains() -> void:
 	_dirty["trains"] = true
-	var cov := hash([model.map_coverage, model.map_coverage_known, model.map_si])
+	var cov := int(_nat.call("coverage_sig", model.map_coverage, model.map_coverage_known, model.map_si)) if _ensure_nat() \
+		else hash([model.map_coverage, model.map_coverage_known, model.map_si])
 	if cov != _coverage_sig:
 		_coverage_sig = cov
+		_nat_cov_synced = false
 		_dirty["shade"] = true
 
 
 func _on_roboports() -> void:
+	_nat_cov_synced = false
 	for layer in ["logistic", "construction", "shade"]:
 		_dirty[layer] = true
 
@@ -285,15 +375,18 @@ func _check_near() -> void:
 	var sig := 0
 	if model.map_si == 0 and model.map_coverage_known:
 		var r := UiModel.COVERED_RADIUS + 16.0
-		var lo := Vector2i(((character_at - Vector2(r, r)) / 32.0).floor()) - Vector2i.ONE
-		var hi := Vector2i(((character_at + Vector2(r, r)) / 32.0).floor()) + Vector2i.ONE
-		var near := PackedInt32Array()
-		for cy in range(lo.y, hi.y + 1):
-			for cx in range(lo.x, hi.x + 1):
-				if (Vector2(cx, cy) * 32.0 + Vector2(16, 16)).distance_to(character_at) <= r:
-					near.append(cx)
-					near.append(cy)
-		sig = hash(near)
+		if _ensure_nat():
+			sig = int(_nat.call("near_coverage_sig", character_at, r))
+		else:
+			var lo := Vector2i(((character_at - Vector2(r, r)) / 32.0).floor()) - Vector2i.ONE
+			var hi := Vector2i(((character_at + Vector2(r, r)) / 32.0).floor()) + Vector2i.ONE
+			var near := PackedInt32Array()
+			for cy in range(lo.y, hi.y + 1):
+				for cx in range(lo.x, hi.x + 1):
+					if (Vector2(cx, cy) * 32.0 + Vector2(16, 16)).distance_to(character_at) <= r:
+						near.append(cx)
+						near.append(cy)
+			sig = hash(near)
 	if sig != _near_sig:
 		_near_sig = sig
 		_dirty["shade"] = true
@@ -494,8 +587,20 @@ func _draw_areas(canvas: Control, kind: String) -> void:
 		for square: Rect2 in roboport_squares(kind):
 			canvas.draw_rect(square, colour)
 		return
-	var want := "e" if kind == "electric" else "t"
 	var color := ELECTRIC if kind == "electric" else TURRET
+	if model != null and _ensure_nat():
+		_sync_nat_all()
+		var half_v := size / 2.0 / scale_px + Vector2(60.0, 60.0) + _slack()
+		if kind == "electric":
+			var rects: PackedFloat32Array = _nat.call("query_electric_rects", centre, half_v, scale_px, size)
+			for i in range(0, rects.size() - 3, 4):
+				canvas.draw_rect(Rect2(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]), color)
+		else:
+			var circles: PackedFloat32Array = _nat.call("query_turret_circles", centre, half_v, scale_px, size)
+			for i in range(0, circles.size() - 2, 3):
+				canvas.draw_circle(Vector2(circles[i], circles[i + 1]), circles[i + 2], color)
+		return
+	var want := "e" if kind == "electric" else "t"
 	for r in _entries_of(want, 60.0):
 		var p := to_screen(Vector2(r[1], r[2]))
 		if kind == "electric":
@@ -515,9 +620,16 @@ func roboport_squares(kind: String) -> Array[Rect2]:
 		return out
 	var k := 2 if kind == "logistic" else 3
 	var half_view := size / 2.0 / scale_px + _slack()
-	var view := Rect2(centre - half_view, half_view * 2.0)
 	var si: int = model.shown_surface()
 	var ports: PackedInt32Array = model.roboports_of(si)
+	if _ensure_nat():
+		_sync_nat_all()
+		var rects: PackedFloat32Array = _nat.call("query_roboport_rects", ports, k, centre, half_view,
+			scale_px, size, 60.0 if kind == "logistic" else 120.0)
+		for i in range(0, rects.size() - 3, 4):
+			out.append(Rect2(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]))
+		return out
+	var view := Rect2(centre - half_view, half_view * 2.0)
 	for i in range(0, ports.size() - 3, 4):
 		var r := ports[i + k] / 256.0
 		var square := Rect2(Vector2(ports[i], ports[i + 1]) / 256.0 - Vector2(r, r), Vector2(r, r) * 2.0)
@@ -540,6 +652,14 @@ func _draw_unseen(c: Control) -> void:
 	var last := Vector2i((centre + half) / 32.0) + Vector2i.ONE
 	if (last - first).x * (last - first).y > 40000:
 		return  # zoomed out over a huge area: not worth the draw calls
+	if _ensure_nat():
+		_sync_nat_all()
+		var runs: PackedInt32Array = _nat.call("compute_unseen_runs", first, last, character_at,
+			model.map_si == 0, UiModel.COVERED_RADIUS + 16.0, territory_shader)
+		unseen_runs = runs.size() / 3
+		for i in range(0, runs.size() - 2, 3):
+			c.draw_rect(Rect2(to_screen(Vector2(runs[i], runs[i + 1]) * 32.0), Vector2(32 * runs[i + 2], 32) * scale_px), UNSEEN)
+		return
 	if territory_shader:
 		_draw_unseen_runs(c, first, last)
 		return
@@ -598,6 +718,14 @@ func _draw_territory() -> void:
 	var half := size / 2.0 / scale_px + _slack()
 	var view := Rect2(centre - half, half * 2.0)
 	var chunks: Dictionary = model.territory_chunks
+	var chunks_xy := PackedInt32Array()
+	if _ensure_nat():
+		chunks_xy.resize(chunks.size() * 2)
+		var ci := 0
+		for chunk: Vector2i in chunks:
+			chunks_xy[ci] = chunk.x
+			chunks_xy[ci + 1] = chunk.y
+			ci += 2
 	var striped_ground := chunks.size() <= STRIPED_CHUNKS
 	if not striped_ground:
 		# The view's chunks bound those in it; count them only when that doesn't settle it.
@@ -605,26 +733,32 @@ func _draw_territory() -> void:
 		var hi := Vector2i((view.end / 32.0).floor())
 		striped_ground = (hi.x - lo.x + 1) * (hi.y - lo.y + 1) <= STRIPED_CHUNKS
 		if not striped_ground:
-			var shown := 0
-			for chunk: Vector2i in chunks:
-				if view.intersects(Rect2(Vector2(chunk) * 32.0, Vector2(32, 32))):
-					shown += 1
-			striped_ground = shown <= STRIPED_CHUNKS
+			if _nat != null:
+				striped_ground = int(_nat.call("count_territory_chunks_in_view", chunks_xy, view)) <= STRIPED_CHUNKS
+			else:
+				var shown := 0
+				for chunk: Vector2i in chunks:
+					if view.intersects(Rect2(Vector2(chunk) * 32.0, Vector2(32, 32))):
+						shown += 1
+				striped_ground = shown <= STRIPED_CHUNKS
 	var width := clampf(BORDER_PX * scale_px, BORDER_MIN_PX, BORDER_MAX_PX)
 	var edges: PackedVector2Array = model.territory_edges
 	var striped_border := 32.0 * scale_px >= width * 4.0
 	if striped_border and edges.size() / 2 > STRIPED_EDGES:
 		var half2 := size / 2.0 / scale_px + Vector2(32, 32) + _slack()
 		var view2 := Rect2(centre - half2, half2 * 2.0)
-		var shown := 0
-		for i in range(0, edges.size() - 1, 2):
-			if view2.has_point(edges[i]) or view2.has_point(edges[i + 1]):
-				shown += 1
-		striped_border = shown <= STRIPED_EDGES
+		if _nat != null:
+			striped_border = int(_nat.call("count_territory_edges_in_view", edges, view2)) <= STRIPED_EDGES
+		else:
+			var shown := 0
+			for i in range(0, edges.size() - 1, 2):
+				if view2.has_point(edges[i]) or view2.has_point(edges[i + 1]):
+					shown += 1
+			striped_border = shown <= STRIPED_EDGES
 	# The border's band (striped: half its width each side, half past each end to close corners) or
 	# line (half the line's width each side), in tiles.
 	var band := width / 2.0 / scale_px if striped_border else maxf(1.5, 0.15 * scale_px) / 2.0 / scale_px
-	_territory_mesh(band, striped_border)
+	_territory_mesh(band, striped_border, chunks_xy)
 	territory_striped = [striped_ground, striped_border]
 	var mat := territory.material as ShaderMaterial
 	mat.set_shader_parameter("ground_period", stripe_period(scale_px))
@@ -637,12 +771,30 @@ func _draw_territory() -> void:
 ## The territories' mesh for a border band `band` tiles wide each side (striped: also past each
 ## end), built again only when that or the territories changed. One quad a chunk, then one an edge
 ## in the edges' order (overlapping bands blend in the old order). UV: x + y, kind.
-func _territory_mesh(band: float, striped: bool) -> void:
+func _territory_mesh(band: float, striped: bool, chunks_xy := PackedInt32Array()) -> void:
 	var key := [band, striped, model.territory_chunks.size(), model.territory_edges.size()]
 	if key == _terr_key:
 		return
 	_terr_key = key
 	var chunks: Dictionary = model.territory_chunks
+	var edges: PackedVector2Array = model.territory_edges
+	if _ensure_nat():
+		if chunks_xy.size() != chunks.size() * 2:
+			chunks_xy.resize(chunks.size() * 2)
+			var ci := 0
+			for chunk: Vector2i in chunks:
+				chunks_xy[ci] = chunk.x
+				chunks_xy[ci + 1] = chunk.y
+				ci += 2
+		var arrays: Array = _nat.call("build_territory_mesh", chunks_xy, edges, band, striped)
+		var ground := chunks.size()
+		var quads := ground + edges.size() / 2
+		_terr_mesh.clear_surfaces()
+		if quads > 0:
+			_terr_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		mesh_builds += 1
+		territory_quads_built = Vector2i(ground, quads - ground)
+		return
 	if _terr_ground.is_empty():
 		var gv := PackedVector2Array()
 		var gu := PackedVector2Array()
@@ -660,7 +812,6 @@ func _territory_mesh(band: float, striped: bool) -> void:
 	var verts: PackedVector2Array = (_terr_ground[0] as PackedVector2Array).duplicate()
 	var uvs: PackedVector2Array = (_terr_ground[1] as PackedVector2Array).duplicate()
 	var ground := verts.size() / 4
-	var edges: PackedVector2Array = model.territory_edges
 	var kind := 1.0 if striped else 2.0
 	var h := Vector2(band, band)
 	for e in range(0, edges.size() - 1, 2):
@@ -799,14 +950,130 @@ static func _clip(poly: PackedVector2Array, limit: float, side: float) -> Packed
 	return out
 
 
+## The base game's minimap picture for an entity name, or null (none, or no install).
+static func minimap_texture(name: String) -> Texture2D:
+	var spec: Array = MINIMAP_PICTURES.get(name, [])
+	if spec.is_empty():
+		return null
+	var file := str(spec[0])
+	if not _minimap_textures.has(file):
+		var texture: Texture2D = null
+		var dir := ItemIcons.factorio_data_dir()
+		if dir != "" and FileAccess.file_exists(dir.path_join(file)):
+			var image := Image.load_from_file(dir.path_join(file))
+			if image != null and not image.is_empty():
+				image.convert(Image.FORMAT_RGBA8)
+				texture = ImageTexture.create_from_image(image)
+		_minimap_textures[file] = texture
+	return _minimap_textures[file]
+
+
+## map_vehicles_on: the rows to draw, made again only when the model's lists change.
+func _vehicle_rows() -> void:
+	if _veh_from[0] == model.map_trains and _veh_from[1] == model.map_train_protos and _veh_from[2] == model.map_vehicles:
+		return
+	_veh_from = [model.map_trains, model.map_train_protos, model.map_vehicles]
+	_veh_rows = PackedInt32Array()
+	_veh_info = []
+	var names := {}
+	var name_of := func(id: int) -> String:
+		if not names.has(id):
+			names[id] = str(model.entity_name.call(id)) if model.entity_name.is_valid() else ""
+		return names[id]
+	var cars: PackedInt32Array = model.map_trains
+	var protos: PackedInt32Array = model.map_train_protos
+	var with_protos := protos.size() * 6 == cars.size()
+	var k := 0
+	for i in range(0, cars.size() - 5, 6):
+		var c := cars[i + 5]
+		var texture: Texture2D = minimap_texture(name_of.call(protos[k])) if with_protos else null
+		k += 1
+		_veh_info.append([1 if texture != null else 0, texture, Color8((c >> 16) & 255, (c >> 8) & 255, c & 255), false])
+		_veh_rows.append_array([cars[i], cars[i + 1], cars[i + 2], cars[i + 3], cars[i + 4], _veh_info.size() - 1])
+	var vs: PackedInt32Array = model.map_vehicles
+	for i in range(0, vs.size() - 5, 6):
+		var name: String = name_of.call(vs[i + 5])
+		var texture := minimap_texture(name)
+		var length := vs[i + 3]
+		var width := vs[i + 4]
+		var tiles := float((MINIMAP_PICTURES.get(name, [null, 0.0]) as Array)[1])
+		if texture != null and tiles > 0.0:
+			length = roundi(tiles * 256.0)
+			width = length
+		_veh_info.append([1 if texture != null else 2, texture, VEHICLE_INNER, texture != null and tiles > 0.0])
+		_veh_rows.append_array([vs[i], vs[i + 1], vs[i + 2], length, width, _veh_info.size() - 1])
+
+
+## One vehicle row at screen `at`, turned `angle` (clockwise from up), `w` x `l` px.
+func _draw_vehicle(info: Array, at: Vector2, angle: float, w: float, l: float) -> void:
+	var kind := int(info[0])
+	if bool(info[3]):
+		w = maxf(w, SPIDER_MIN_PX)
+		l = w
+	trains.draw_set_transform(at, angle, Vector2.ONE)
+	var r := Rect2(-w / 2.0, -l / 2.0, w, l)
+	match kind:
+		1:
+			trains.draw_texture_rect(info[1], r, false)
+		2:
+			trains.draw_rect(r, VEHICLE_INNER)
+			trains.draw_rect(r, VEHICLE_OUTER, false, 1.0)
+		_:
+			trains.draw_rect(r, info[2])
+			trains.draw_rect(r, Color(0, 0, 0, 0.6), false, 1.0)
+	vehicles_drawn[kind] += 1
+
+
+## map_vehicles_on: every carriage and other vehicle the map sees, as Factorio 2.1's chart draws them.
+func _draw_vehicles() -> void:
+	_vehicle_rows()
+	vehicles_drawn = [0, 0, 0]
+	if _veh_rows.is_empty():
+		return
+	var half_view := size / 2.0 / scale_px + Vector2(8, 8) + _slack()
+	if _ensure_nat():
+		var batch: PackedFloat32Array = _nat.call("batch_trains", _veh_rows, centre, half_view, scale_px, size)
+		for i in range(0, batch.size() - 7, 8):
+			var index := (roundi(batch[i + 5] * 255.0) << 16) | (roundi(batch[i + 6] * 255.0) << 8) | roundi(batch[i + 7] * 255.0)
+			if index < _veh_info.size():
+				_draw_vehicle(_veh_info[index], Vector2(batch[i], batch[i + 1]), batch[i + 2], batch[i + 3], batch[i + 4])
+	else:
+		var view := Rect2(centre - half_view, half_view * 2.0)
+		for i in range(0, _veh_rows.size() - 5, 6):
+			var at := Vector2(_veh_rows[i], _veh_rows[i + 1]) / 256.0
+			if not view.has_point(at):
+				continue
+			var length := maxf(_veh_rows[i + 3] / 256.0 * scale_px, 4.0)
+			var width := maxf(_veh_rows[i + 4] / 256.0 * scale_px, 2.0)
+			_draw_vehicle(_veh_info[_veh_rows[i + 5]], to_screen(at), _veh_rows[i + 2] / 1000.0 * TAU, width, length)
+	trains.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
 ## Every carriage on charted ground as a rectangle in its map colour, turned the way it faces, as
 ## Factorio's map shows trains. At least a few pixels long, so a train far out still shows.
+## (map_vehicles_on: _draw_vehicles.)
 func _draw_trains() -> void:
 	_counted("trains")
-	if model == null or model.map_trains.is_empty():
+	if model == null:
+		return
+	if map_vehicles_on:
+		_draw_vehicles()
+		return
+	if model.map_trains.is_empty():
 		return
 	var cars: PackedInt32Array = model.map_trains
 	var half_view := size / 2.0 / scale_px + Vector2(8, 8) + _slack()
+	if _ensure_nat():
+		var batch: PackedFloat32Array = _nat.call("batch_trains", cars, centre, half_view, scale_px, size)
+		for i in range(0, batch.size() - 7, 8):
+			var w := batch[i + 3]
+			var l := batch[i + 4]
+			var colour := Color(batch[i + 5], batch[i + 6], batch[i + 7])
+			trains.draw_set_transform(Vector2(batch[i], batch[i + 1]), batch[i + 2], Vector2.ONE)
+			trains.draw_rect(Rect2(-w / 2.0, -l / 2.0, w, l), colour)
+			trains.draw_rect(Rect2(-w / 2.0, -l / 2.0, w, l), Color(0, 0, 0, 0.6), false, 1.0)
+		trains.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		return
 	var view := Rect2(centre - half_view, half_view * 2.0)
 	for i in range(0, cars.size() - 5, 6):
 		var at := Vector2(cars[i], cars[i + 1]) / 256.0
@@ -829,12 +1096,18 @@ func _draw_shade() -> void:
 	_draw_unseen(shade)
 	if model != null and not minimap and bool(settings.get_value("map/show_pollution")) and not model.map_pollution.is_empty():
 		var half := size / 2.0 / scale_px + Vector2(32, 32) + _slack()
-		var view := Rect2(centre - half, half * 2.0)
-		for chunk: Vector2i in model.map_pollution:
-			var area := Rect2(Vector2(chunk) * 32.0, Vector2(32, 32))
-			if view.intersects(area):
-				var a := pollution_alpha(float(model.map_pollution[chunk]))
-				shade.draw_rect(Rect2(to_screen(area.position), area.size * scale_px), Color(POLLUTION, a))
+		if _ensure_nat():
+			_sync_nat_all()
+			var prects: PackedFloat32Array = _nat.call("query_pollution_rects", centre, half, scale_px, size, POLLUTION_FULL)
+			for i in range(0, prects.size() - 4, 5):
+				shade.draw_rect(Rect2(prects[i], prects[i + 1], prects[i + 2], prects[i + 3]), Color(POLLUTION, prects[i + 4]))
+		else:
+			var view := Rect2(centre - half, half * 2.0)
+			for chunk: Vector2i in model.map_pollution:
+				var area := Rect2(Vector2(chunk) * 32.0, Vector2(32, 32))
+				if view.intersects(area):
+					var a := pollution_alpha(float(model.map_pollution[chunk]))
+					shade.draw_rect(Rect2(to_screen(area.position), area.size * scale_px), Color(POLLUTION, a))
 	if not territory_shader and model != null and not model.territory_edges.is_empty() and model.territories_shown():
 		_draw_territories(shade)
 		var half := size / 2.0 / scale_px + Vector2(32, 32) + _slack()
@@ -846,21 +1119,26 @@ func _draw_shade() -> void:
 func _draw_wires() -> void:
 	_counted("wires")
 	if not minimap and bool(settings.get_value("map/show_electric")) and scale_px >= 0.5:
+		if model != null and _ensure_nat():
+			_sync_nat_all()
+			var half_w := size / 2.0 / scale_px + Vector2(64.0, 64.0) + _slack()
+			var pts: PackedVector2Array = _nat.call("query_wire_lines", centre, half_w, scale_px, size)
+			var w := maxf(1.0, 0.12 * scale_px)
+			for i in range(0, pts.size() - 1, 2):
+				wires.draw_line(pts[i], pts[i + 1], WIRE, w, true)
+			return
 		# A wire's start can be far outside the view while it crosses it: a wide margin.
 		for r in _entries_of("w", 64.0):
 			wires.draw_line(to_screen(Vector2(r[1], r[2])), to_screen(Vector2(r[3], r[4])), WIRE, maxf(1.0, 0.12 * scale_px), true)
 
 
-## A "g" entry's colour: ["g", x, y, signal_state, chain_signal_state?].
-static func signal_color(r: Array) -> Color:
-	var state := int(r[3]) if r.size() > 3 else 0
+static func _signal_color_vals(state: int, chain: int) -> Color:
 	if not signal_colors:
 		return SIGNAL_COLORS[clampi(state, 0, 3)]
 	if state == 2:
 		return MAP_SIGNAL_YELLOW
 	if state == 3:
 		return MAP_SIGNAL_RED
-	var chain := int(r[4]) if r.size() > 4 else 0
 	if chain == 2:
 		return MAP_SIGNAL_BLUE
 	if chain == 3:
@@ -870,14 +1148,27 @@ static func signal_color(r: Array) -> Color:
 	return MAP_SIGNAL_GREEN if state == 0 else MAP_SIGNAL_RED
 
 
-## An "s" entry's name colour: ["s", x, y, name, state?].
-static func stop_text_color(r: Array) -> Color:
-	var state := int(r[4]) if stop_colors and r.size() > 4 else 0
+## A "g" entry's colour: ["g", x, y, signal_state, chain_signal_state?].
+static func signal_color(r: Array) -> Color:
+	var state := int(r[3]) if r.size() > 3 else 0
+	var chain := int(r[4]) if r.size() > 4 else 0
+	return _signal_color_vals(state, chain)
+
+
+static func _stop_color_val(state: int) -> Color:
+	if not stop_colors:
+		return STOP_TEXT
 	if state == 1:
 		return STOP_TEXT_DISABLED
 	if state == 2:
 		return STOP_TEXT_FULL
 	return STOP_TEXT
+
+
+## An "s" entry's name colour: ["s", x, y, name, state?].
+static func stop_text_color(r: Array) -> Color:
+	var state := int(r[4]) if stop_colors and r.size() > 4 else 0
+	return _stop_color_val(state)
 
 
 ## Robots, signals, stops and recipe icons.
@@ -891,6 +1182,43 @@ func _draw_marks() -> void:
 		return
 	var font := Kit.font("semibold")
 	var font_size := Kit.px(14)
+	if model != null and _ensure_nat():
+		_sync_nat_all()
+		var mask := (1 if robots else 0) | (2 if signals else 0) | (4 if (recipes and scale_px >= 1.0) else 0) | (8 if stops else 0)
+		var half_m := size / 2.0 / scale_px + Vector2(8.0, 8.0) + _slack()
+		var mres: Array = _nat.call("query_marks", centre, half_m, scale_px, size, mask)
+		var r_xy: PackedVector2Array = mres[0]
+		if not r_xy.is_empty():
+			var rr := maxf(1.5, 0.35 * scale_px)
+			for p: Vector2 in r_xy:
+				marks.draw_circle(p, rr, ROBOT)
+		var g_xy: PackedVector2Array = mres[1]
+		var g_st: PackedInt32Array = mres[2]
+		if not g_xy.is_empty():
+			var gr := maxf(2.0, 0.45 * scale_px)
+			for i in g_xy.size():
+				marks.draw_circle(g_xy[i], gr, _signal_color_vals(g_st[i * 2], g_st[i * 2 + 1]))
+		var c_xy: PackedVector2Array = mres[3]
+		var c_nm: PackedStringArray = mres[4]
+		if not c_xy.is_empty():
+			var side := clampf(2.2 * scale_px, 10.0, 48.0)
+			var half_side := Vector2(side, side) / 2.0
+			var sz_side := Vector2(side, side)
+			for i in c_xy.size():
+				marks.draw_texture_rect(Kit.item_icon(c_nm[i]), Rect2(c_xy[i] - half_side, sz_side), false)
+		var s_xy: PackedVector2Array = mres[5]
+		var s_nm: PackedStringArray = mres[6]
+		var s_st: PackedInt32Array = mres[7]
+		if not s_xy.is_empty():
+			var outline := maxi(2, font_size / 5)
+			for i in s_xy.size():
+				var p: Vector2 = s_xy[i]
+				marks.draw_rect(Rect2(p - Vector2(3, 3), Vector2(6, 6)), Color(0.95, 0.3, 0.25))
+				var sname: String = s_nm[i]
+				if show_text and font != null and sname != "":
+					var at := p + Vector2(6, font_size * 0.35)
+					RichText.draw(marks, font, at, sname, font_size, _stop_color_val(s_st[i]), outline)
+		return
 	for r in _entries_of("p", 8.0):
 		var p := to_screen(Vector2(r[1], r[2]))
 		match str(r[0]):
@@ -911,3 +1239,18 @@ func _draw_marks() -> void:
 						var at := p + Vector2(6, font_size * 0.35)
 						# Names with icons ([item=...]) draw them, as Factorio's map does (G8).
 						RichText.draw(marks, font, at, str(r[3]), font_size, stop_text_color(r), maxi(2, font_size / 5))
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		for n in [shade, territory, wires, trains, marks, _root, _vp, cached]:
+			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+				(n as Node).free()
+		for pair in _groups.values():
+			if pair is Array:
+				for n in pair:
+					if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+						(n as Node).free()
+		for n in _canvas.values():
+			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+				(n as Node).free()

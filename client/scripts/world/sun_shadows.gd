@@ -21,6 +21,15 @@ extends Node
 ## full), and so did 8192 (+1.4 ms for sharper shadows than before).
 
 const Switches := preload("res://scripts/switches.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _shared_native: Variant = null
+
+
+static func _ensure_native() -> Variant:
+	if _shared_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"LightCullNative"):
+		_shared_native = ClassDB.instantiate(&"LightCullNative")
+	return _shared_native
 
 ## Ultra's filter: Soft High's 16 PCF taps on the 8192 map; PCSS caps at Soft Medium (12 + 12 taps
 ## instead of 24 + 24) to keep contact-hardening shadows affordable.
@@ -99,6 +108,10 @@ const STEP := 1.15
 const HYSTERESIS := 0.9
 const BeltItems := preload("res://scripts/world/belt_items.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const Visuals := preload("res://scripts/world/visuals.gd")
+const ContactShade := preload("res://scripts/world/contact_shade.gd")
+## Screen-space contact shadow blur per shadow quality (Godot 4.8).
+const SSCS_BLUR := {"low": 0.25, "medium": 0.35, "high": 0.5, "ultra": 0.5}
 const MODES := {1: DirectionalLight3D.SHADOW_ORTHOGONAL, 2: DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS, 4: DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS}
 ## --legacy-render: the shadows as they were before (a fixed 150 tiles, four splits, two on Low;
 ## and model_lods.gd's levels of detail), for comparisons.
@@ -165,6 +178,9 @@ var texels := 0.0
 ## spec's, the blur fitted to its radius (-1: the spec's).
 var filter_override := -1
 var _applied_filter := -1
+static var _rs_atlas := -1
+static var _rs_filter := -1
+static var atlas_calls := 0
 
 
 func _ready() -> void:
@@ -195,8 +211,15 @@ func apply_legacy() -> void:
 	set_process(false)
 	if sun == null:
 		return
-	RenderingServer.directional_shadow_atlas_set_size(int(LEGACY_ATLAS[quality]), true)
-	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_LOW)
+	var legacy_atlas := int(LEGACY_ATLAS[quality])
+	atlas = legacy_atlas
+	if legacy_atlas != _rs_atlas:
+		_rs_atlas = legacy_atlas
+		atlas_calls += 1
+		RenderingServer.directional_shadow_atlas_set_size(legacy_atlas, true)
+	if RenderingServer.SHADOW_QUALITY_SOFT_LOW != _rs_filter:
+		_rs_filter = RenderingServer.SHADOW_QUALITY_SOFT_LOW
+		RenderingServer.directional_soft_shadow_filter_set_quality(_rs_filter)
 	sun.directional_shadow_max_distance = 150.0
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if quality == "low" else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	sun.directional_shadow_split_1 = 0.1
@@ -207,6 +230,7 @@ func apply_legacy() -> void:
 	sun.shadow_blur = 1.0
 	sun.light_angular_distance = sun_size
 	sun.directional_shadow_pancake_size = PANCAKE
+	Visuals.configure_sun_contact_shadows(sun, Visuals.sscs_active() and ContactShade.enabled, float(SSCS_BLUR.get(quality, 0.5)))
 
 
 ## Sets the shadows from a QUALITY entry (or one like it: --probe-variants' "fit ...").
@@ -219,9 +243,12 @@ func apply_spec(s: Dictionary) -> void:
 	sun.directional_shadow_blend_splits = bool(spec["blend"])
 	sun.directional_shadow_fade_start = float(spec["fade"])
 	_applied_filter = filter_now()
-	RenderingServer.directional_soft_shadow_filter_set_quality(_applied_filter)
+	if _applied_filter != _rs_filter:
+		_rs_filter = _applied_filter
+		RenderingServer.directional_soft_shadow_filter_set_quality(_applied_filter)
 	_fit(true)
 	apply_soft(true)
+	Visuals.configure_sun_contact_shadows(sun, Visuals.sscs_active() and ContactShade.enabled, float(SSCS_BLUR.get(quality, 0.5)))
 
 
 ## The soft filter in effect: the probe's override, else the spec's (capped at PCSS_MAX_FILTER under PCSS).
@@ -241,7 +268,9 @@ func set_filter_override(q: int) -> void:
 	if sun == null or legacy:
 		return
 	_applied_filter = filter_now()
-	RenderingServer.directional_soft_shadow_filter_set_quality(_applied_filter)
+	if _applied_filter != _rs_filter:
+		_rs_filter = _applied_filter
+		RenderingServer.directional_soft_shadow_filter_set_quality(_applied_filter)
 	apply_soft(true)
 
 
@@ -265,8 +294,9 @@ func apply_soft(force := false) -> void:
 	if sun == null or legacy:
 		return
 	var f := filter_now()
-	if force or f != _applied_filter:
+	if f != _applied_filter or f != _rs_filter:
 		_applied_filter = f
+		_rs_filter = f
 		RenderingServer.directional_soft_shadow_filter_set_quality(f)
 	var pcss := sun_size > 0.0
 	if not is_equal_approx(sun.light_angular_distance, sun_size):
@@ -296,21 +326,57 @@ static func blur_now(s: Dictionary, pcss: bool, edge_tiles: float, texels_a_tile
 ## its radius in texels, at least MIN_TEXELS and at most the filter's own radius, as a fraction of
 ## that radius (shadow_blur scales it).
 static func blur_for(edge_tiles: float, texels_a_tile: float, filter: int) -> float:
-	var radius := float(QUALITY_RADIUS.get(filter, 2.0))
-	return clampf(edge_tiles * texels_a_tile, MIN_TEXELS, radius) / radius
+	var nat: Variant = _ensure_native()
+	return float(nat.shadow_blur_for(edge_tiles, texels_a_tile, filter))
 
 
 func _process(_delta: float) -> void:
+	_apply_sun_step()
 	_fit(false)
 
 
-## The atlas for the spec and the sun now, set when it changed (or `force`).
-func apply_atlas(force: bool) -> void:
+## Quantizes `want` (Euler degrees) against `held` by `step_deg` degrees to avoid shadow swim.
+static func quantize_sun(held: Variant, want: Vector3, step_deg: float) -> Vector3:
+	if step_deg <= 0.0 or held == null:
+		return want
+	var was: Vector3 = held
+	var a := Basis.from_euler(was * (PI / 180.0)).z
+	var b := Basis.from_euler(want * (PI / 180.0)).z
+	return want if rad_to_deg(a.angle_to(b)) > step_deg else was
+
+
+func _apply_sun_step() -> void:
+	if sun == null or not sun_step_quant:
+		_held_sun = null
+		return
+	var tw := twilight
+	if tw <= 0.0 and is_inside_tree() and get_parent() != null:
+		if _sky_node == null or not is_instance_valid(_sky_node):
+			_sky_node = get_parent().get_node_or_null("Sky")
+		if _sky_node != null:
+			var sky_step: Variant = _sky_node.get("sun_step")
+			if sky_step != null and float(sky_step) > 0.0:
+				_held_sun = null
+				return
+			var sky_tw: Variant = _sky_node.get("twilight")
+			if sky_tw != null:
+				tw = float(sky_tw)
+	if tw <= 0.0:
+		_held_sun = null
+		return
+	_held_sun = quantize_sun(_held_sun, sun.rotation_degrees, TWILIGHT_SUN_STEP)
+	sun.rotation_degrees = _held_sun
+
+
+## The atlas for the spec and the sun now, set when it changed.
+func apply_atlas(_force: bool) -> void:
 	if sun == null:
 		return
 	var want := atlas_for(spec, sun_size)
-	if force or want != atlas:
-		atlas = want
+	atlas = want
+	if want != _rs_atlas:
+		_rs_atlas = want
+		atlas_calls += 1
 		RenderingServer.directional_shadow_atlas_set_size(want, true)
 
 
@@ -326,7 +392,10 @@ static func atlas_for(s: Dictionary, angular_distance: float) -> int:
 func _fit(force: bool) -> void:
 	if sun == null or not sun.shadow_enabled:
 		return
-	var cam := get_viewport().get_camera_3d()
+	var vp := get_viewport()
+	if vp == null:
+		return
+	var cam := vp.get_camera_3d()
 	if cam == null:
 		return
 	_fit_view(cam, force)
@@ -346,6 +415,13 @@ func _fit_view(cam: Camera3D, force: bool) -> void:
 		else:
 			_fit_ortho(cam, force)
 		return
+	_ortho_set = []
+	var want_blend := bool(spec["blend"])
+	if sun.directional_shadow_blend_splits != want_blend:
+		sun.directional_shadow_blend_splits = want_blend
+	var want_fade := float(spec["fade"])
+	if not is_equal_approx(sun.directional_shadow_fade_start, want_fade):
+		sun.directional_shadow_fade_start = want_fade
 	if old_fit:
 		view_depths = ground_depths(cam)
 	else:
@@ -392,27 +468,57 @@ func _fit_view(cam: Camera3D, force: bool) -> void:
 ## reads it). An orthographic view has one scale over the whole screen, so the splits only narrow the
 ## depth each covers. `--ortho-shadows=old`: the fixed cascades as before (_fit_ortho_old).
 static var old_ortho := Switches.has("--ortho-shadows=old")
+## --ortho-shadow-cascades=on: restore 4-split cascades and spec split blending in orthographic views
+## (default off: 1 useful split in SHADOW_PARALLEL_2_SPLITS without split blending, preventing cascade
+## seams and blend bands from bisecting F7 orthographic views).
+static var ortho_cascades := Switches.on("--ortho-shadow-cascades", false)
+## --ortho-stand-ins=off: disable shadow stand-ins under orthographic cameras (world.gd reads SunShadows.ortho_stand_ins).
+static var ortho_stand_ins := Switches.on("--ortho-stand-ins")
+## --sun-step-quant=off: disable angular quantization of the sun light during twilight (> 0).
+static var sun_step_quant := Switches.on("--sun-step-quant")
+const TWILIGHT_SUN_STEP := 0.5
 ## The split ends set under an orthographic camera (tiles of depth from the camera) and the camera's
 ## near and far they were set for: set again only when one of them changes.
 var _ortho_set: Array = []
+var twilight := 0.0
+var _held_sun: Variant = null
+var _sky_node: Node = null
 
 
 func _fit_ortho(cam: Camera3D, force: bool) -> void:
-	view_depths = ground_depths(cam, centre_ground(cam), VALLEY if GroundHeight.is_on() else 0.0)
+	var ground_y := centre_ground(cam)
+	view_depths = ground_depths(cam, ground_y, VALLEY if GroundHeight.is_on() else 0.0)
 	# The cap counts from the nearest ground in view: the camera stands back along its axis by any amount
-	# (camera_rig.gd), and the air in front of the ground costs the map nothing.
-	var cap := minf(cap_for(spec, distance_cap) + (maxf(view_depths.x, 0.0) if is_finite(view_depths.x) else 0.0), cam.far)
+	# (camera_rig.gd), and the air in front of the ground costs the map nothing. Quantised to 8-tile steps
+	# so low-tilt / wide-zoom views capped by distance_cap don't thrash the split fractions every frame.
+	var base_cap := cap_for(spec, distance_cap)
+	var near_ground := maxf(view_depths.x, 0.0) if is_finite(view_depths.x) else 0.0
+	if near_ground <= cam.near + 0.01:
+		# At very low tilt in F7 ortho the bottom screen ray can start below ground_y, clamping
+		# view_depths.x to cam.near even when the backed-off camera's focus is far ahead: keep
+		# the shadow range centred around the screen's ground hit so the character stays shadowed.
+		var fwd := -cam.global_basis.z
+		if fwd.y < -0.02 and cam.global_position.y > ground_y:
+			var centre_depth := (cam.global_position.y - ground_y) / -fwd.y
+			near_ground = maxf(near_ground, maxf(centre_depth - base_cap * 0.5, 0.0))
+	var near_base := floorf(near_ground / 8.0) * 8.0
+	var cap := minf(base_cap + near_base, cam.far)
 	var want := distance_for(view_depths.y, cap, -1.0 if force else sun.directional_shadow_max_distance, float(spec["fade"]))
 	far_view = false
-	var low := quality == "low"
-	var mode := DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if low else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-	var ends := ortho_split_ends(view_depths, want, cam.near, 2 if low else 4)
-	var key: Array = [mode, want, cam.near, cam.far, ends]
+	var use_cascades := ortho_cascades and quality != "low"
+	var mode := DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS if use_cascades else DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+	var split_depths := Vector2(maxf(view_depths.x, near_base) if is_finite(view_depths.x) else near_base, view_depths.y)
+	var ends := ortho_split_ends(split_depths, want, cam.near, 4 if use_cascades else 2)
+	var blend := bool(spec["blend"]) if use_cascades else false
+	var fade := float(spec["fade"]) if use_cascades else maxf(float(spec["fade"]), 0.95)
+	var key: Array = [mode, want, cam.near, cam.far, ends, blend, fade]
 	if not force and key == _ortho_set:
 		return
 	_ortho_set = key
 	sun.directional_shadow_max_distance = want
 	sun.directional_shadow_mode = mode
+	sun.directional_shadow_blend_splits = blend
+	sun.directional_shadow_fade_start = fade
 	var f := ortho_fractions(ends, cam.near, cam.far)
 	sun.directional_shadow_split_1 = f.x
 	sun.directional_shadow_split_2 = f.y
@@ -424,22 +530,15 @@ func _fit_ortho(cam: Camera3D, force: bool) -> void:
 ## (`depths`.x, snapped to an eighth of the reach so zooming doesn't move them every frame) to `reach`.
 ## Unused ends are `reach`.
 static func ortho_split_ends(depths: Vector2, reach: float, near: float, splits: int) -> Vector3:
-	if splits <= 2:
-		return Vector3(reach, reach, reach)
-	var start := near
-	if is_finite(depths.x) and reach > 0.0:
-		start = clampf(floorf(depths.x / reach * 8.0) / 8.0 * reach, near, reach)
-	return Vector3(lerpf(start, reach, 1.0 / 3.0), lerpf(start, reach, 2.0 / 3.0), reach)
+	var nat: Variant = _ensure_native()
+	return nat.shadow_ortho_split_ends(depths, reach, near, splits)
 
 
 ## Godot's split fractions under an orthographic camera for split ends at `ends` (tiles of depth): each
 ## a fraction of the camera's range from `near` to `far` (Godot: distance = near + fraction * (far - near)).
 static func ortho_fractions(ends: Vector3, near: float, far: float) -> Vector3:
-	var span := maxf(far - near, 0.001)
-	var a := clampf((ends.x - near) / span, 0.0, 1.0)
-	var b := clampf((ends.y - near) / span, a, 1.0)
-	var c := clampf((ends.z - near) / span, b, 1.0)
-	return Vector3(a, b, c)
+	var nat: Variant = _ensure_native()
+	return nat.shadow_ortho_fractions(ends, near, far)
 
 
 ## --ortho-shadows=old: the fixed cascades from before the fitting (fractions 0.1 / 0.2 / 0.5 of the camera's
@@ -452,6 +551,8 @@ func _fit_ortho_old(force: bool) -> void:
 	if force or sun.directional_shadow_max_distance != want or sun.directional_shadow_mode != mode:
 		sun.directional_shadow_max_distance = want
 		sun.directional_shadow_mode = mode
+		sun.directional_shadow_blend_splits = bool(spec["blend"])
+		sun.directional_shadow_fade_start = float(spec["fade"])
 		sun.directional_shadow_split_1 = 0.1
 		sun.directional_shadow_split_2 = 0.2
 		sun.directional_shadow_split_3 = 0.5
@@ -461,38 +562,14 @@ func _fit_ortho_old(force: bool) -> void:
 ## near plane to the split's end, over the atlas (half of it on one axis in split modes). `last`: the
 ## furthest split's instead (a split mode's coarsest, over the far part of the view).
 static func texels_per_tile(cam: Camera3D, light: DirectionalLight3D, atlas_size: int, last := false) -> float:
-	var d := light.directional_shadow_max_distance
-	var one := light.directional_shadow_mode == DirectionalLight3D.SHADOW_ORTHOGONAL
-	var start := cam.near
-	var end := d if one else d * light.directional_shadow_split_1
-	if last and not one:
-		start = d * (light.directional_shadow_split_1 if light.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS else light.directional_shadow_split_3)
-		end = d
-	if cam.projection == Camera3D.PROJECTION_ORTHOGONAL:
-		# Godot's own under an orthographic camera: fractions of the camera's near-to-far range (_fit_ortho).
-		var span := cam.far - cam.near
-		end = cam.far if one else cam.near + span * light.directional_shadow_split_1
-		if last and not one:
-			start = cam.near + span * (light.directional_shadow_split_1 if light.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS else light.directional_shadow_split_3)
-			end = cam.far
 	var size := cam.get_viewport().get_visible_rect().size
 	var aspect := size.x / maxf(size.y, 1.0)
-	var basis := cam.global_basis
-	var ortho := cam.projection == Camera3D.PROJECTION_ORTHOGONAL
-	var t := tan(deg_to_rad(cam.fov * 0.5))
-	var pts: Array[Vector3] = []
-	for z: float in [start, end]:
-		var h := cam.size * 0.5 if ortho else z * t
-		for sx: float in [-1.0, 1.0]:
-			for sy: float in [-1.0, 1.0]:
-				pts.append(cam.global_position + basis * Vector3(sx * h * aspect, sy * h, -z))
-	var centre := Vector3.ZERO
-	for p in pts:
-		centre += p / pts.size()
-	var r := 0.0
-	for p in pts:
-		r = maxf(r, centre.distance_to(p))
-	return float(atlas_size) * (1.0 if one else 0.5) / (2.0 * maxf(r, 0.001))
+	var nat: Variant = _ensure_native()
+	return float(nat.shadow_texels_per_tile(
+		cam.global_position, cam.global_basis, cam.projection == Camera3D.PROJECTION_ORTHOGONAL,
+		cam.fov, cam.size, cam.near, cam.far, aspect,
+		light.directional_shadow_max_distance, int(light.directional_shadow_mode),
+		light.directional_shadow_split_1, light.directional_shadow_split_3, atlas_size, last))
 
 
 ## The nearest and furthest ground the camera sees, as depths along its view: from the rays through
@@ -501,22 +578,20 @@ static func texels_per_tile(cam: Camera3D, light: DirectionalLight3D, atlas_size
 ## horizon is in view).
 static func ground_depths(cam: Camera3D, ground_y := 0.0, below := 0.0) -> Vector2:
 	var size := cam.get_viewport().get_visible_rect().size
-	var forward := -cam.global_basis.z
-	var nearest := INF
-	var furthest := 0.0
-	var low := ground_y - below
-	for p: Vector2 in [Vector2.ZERO, Vector2(size.x * 0.5, 0.0), Vector2(size.x, 0.0), Vector2(0.0, size.y), Vector2(size.x * 0.5, size.y), size]:
-		var origin := cam.project_ray_origin(p)
-		var ray := cam.project_ray_normal(p)
-		if origin.y <= ground_y or ray.y > -0.02:
-			furthest = INF
-			nearest = minf(nearest, maxf(cam.near, 0.0))
-			continue
-		var hit := origin + ray * ((ground_y - origin.y) / ray.y)
-		nearest = minf(nearest, (hit - cam.global_position).dot(forward))
-		var far_hit := origin + ray * ((low - origin.y) / ray.y)
-		furthest = maxf(furthest, (far_hit - cam.global_position).dot(forward))
-	return Vector2(nearest, furthest)
+	var origins := PackedVector3Array()
+	var rays := PackedVector3Array()
+	origins.resize(6)
+	rays.resize(6)
+	var pts: Array[Vector2] = [
+		Vector2.ZERO, Vector2(size.x * 0.5, 0.0), Vector2(size.x, 0.0),
+		Vector2(0.0, size.y), Vector2(size.x * 0.5, size.y), size,
+	]
+	for i in 6:
+		var p: Vector2 = pts[i]
+		origins[i] = cam.project_ray_origin(p)
+		rays[i] = cam.project_ray_normal(p)
+	var nat: Variant = _ensure_native()
+	return nat.shadow_ground_depths(origins, rays, cam.global_position, -cam.global_basis.z, cam.near, ground_y, below)
 
 
 ## The ground's height where the ray through the screen's centre meets the hills (Terrain
@@ -542,32 +617,20 @@ static func cap_for(s: Dictionary, chosen: float) -> float:
 ## ladder (MIN_DISTANCE x STEP^n), at most `cap`. `current` (-1: none) is kept while the view needs
 ## a little less than it.
 static func distance_for(furthest: float, cap: float, current: float, fade := 0.8) -> float:
-	var need := minf(furthest / fade, cap)
-	var step := OLD_MIN_DISTANCE if old_fit else MIN_DISTANCE
-	while step < need and step < cap:
-		step *= STEP
-	step = minf(snappedf(step, 0.1), cap)
-	if current > 0.0 and step < current and need > current / STEP * HYSTERESIS and current <= cap:
-		return current
-	return step
+	var nat: Variant = _ensure_native()
+	return float(nat.shadow_distance_for(furthest, cap, current, fade, old_fit))
 
 
 ## Whether shadows out to `distance` reach far beyond the nearest ground in view (`depths`, from
 ## ground_depths), so cascades beat one map; `now` is the answer so far (hysteresis).
 static func reaches_far(depths: Vector2, distance: float, now: bool) -> bool:
-	if depths.y == INF:
-		return true
-	return distance > depths.x * (NEAR_RATIO if now else FAR_RATIO)
+	var nat: Variant = _ensure_native()
+	return bool(nat.shadow_reaches_far(depths, distance, now))
 
 
 ## Where the splits end, as fractions of the distance (DirectionalLight3D.directional_shadow_split_*):
 ## the ground in view shared out between them (two splits meet `at` of the way from its nearest to
 ## its furthest). With the horizon in view, Godot's defaults.
 static func split_fractions(depths: Vector2, distance: float, splits: int, at := 0.5) -> Vector3:
-	if depths.y == INF or distance <= 0.0:
-		return Vector3(0.1, 0.2, 0.5)
-	var start := clampf(depths.x / distance, 0.0, 0.9)
-	var end := clampf(depths.y / distance, start + 0.05, 1.0)
-	if splits == 2:
-		return Vector3(lerpf(start, end, at), 0.2, 0.5)
-	return Vector3(lerpf(start, end, 0.25), lerpf(start, end, 0.5), lerpf(start, end, 0.75))
+	var nat: Variant = _ensure_native()
+	return nat.shadow_split_fractions(depths, distance, splits, at)

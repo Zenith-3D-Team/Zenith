@@ -128,6 +128,11 @@ F = {
   train_setters = setmetatable({}, { __mode = "k" }), -- carriage -> function(train)
   next_train = 0,
   network = nil, -- the logistic network every entity and position is in (F.make_network), or nil
+  signals_changed = setmetatable({}, { __mode = "k" }), -- entity -> {connector id -> last changed tick}
+  insert_specs = setmetatable({}, { __mode = "k" }), -- belt entity -> function(pos, mirrored) -> (line, lp)
+  craft_events = {}, -- recipe name -> generated event id for LuaRecipePrototype.on_crafted_event
+  auto_craft_events = false, -- set true to auto-assign distinct on_crafted_event IDs per recipe
+  next_craft_event_id = 200000,
   charted = {}, -- "cx,cy" -> true for chunks the player force has charted
   chart_requests = {}, -- areas passed to force.chart
   tags = {}, -- the player force's chart tags
@@ -163,12 +168,12 @@ local event_names = {
   "on_tick", "on_udp_packet_received", "on_built_entity", "on_robot_built_entity", "on_pre_build",
   "on_pre_player_mined_item", "on_pre_entity_settings_pasted", "on_gui_opened",
   "on_space_platform_built_entity", "script_raised_built", "script_raised_revive",
-  "on_entity_cloned", "on_player_mined_entity", "on_robot_mined_entity",
+  "on_entity_cloned", "on_player_mined_entity", "on_robot_mined_entity", "on_pre_robot_exploded_cliff",
   "on_space_platform_mined_entity", "on_entity_died", "on_post_entity_died", "script_raised_destroy",
-  "on_resource_depleted", "on_player_rotated_entity", "on_player_flipped_entity", "on_entity_settings_pasted", "on_entity_color_changed", "on_gui_closed", "on_gui_click", "on_player_dropped_item_into_entity", "on_player_created",
+  "on_resource_depleted", "on_player_rotated_entity", "on_player_flipped_entity", "on_entity_settings_pasted", "on_entity_color_changed", "on_player_changed_color", "on_gui_closed", "on_gui_click", "on_player_dropped_item_into_entity", "on_player_created",
   "on_player_built_tile", "on_robot_built_tile", "on_space_platform_built_tile",
   "on_player_mined_tile", "on_robot_mined_tile", "on_space_platform_mined_tile",
-  "script_raised_set_tiles", "on_chunk_generated", "on_chunk_charted", "on_chunk_deleted", "on_entity_damaged", "on_research_finished",
+  "script_raised_set_tiles", "on_chunk_generated", "on_chunk_charted", "on_chunk_deleted", "on_entity_damaged", "on_research_started", "on_research_finished",
   "on_research_reversed", "on_marked_for_deconstruction", "on_cancelled_deconstruction",
   "on_marked_for_upgrade", "on_cancelled_upgrade", "on_chart_tag_added", "on_chart_tag_modified",
   "on_chart_tag_removed", "on_entity_renamed", "on_console_chat", "on_rocket_launch_ordered",
@@ -179,6 +184,11 @@ local event_names = {
   "on_train_changed_state", "on_player_main_inventory_changed", "on_player_ammo_inventory_changed",
   "on_player_armor_inventory_changed", "on_player_gun_inventory_changed", "on_player_trash_inventory_changed",
   "on_entity_logistic_slot_changed", "on_player_dropped_item", "on_picked_up_item",
+  "on_player_fast_transferred", "on_player_cursor_stack_changed", "on_player_used_capsule",
+  "on_blueprint_settings_pasted", "script_raised_teleported",
+  "on_research_cancelled", "on_research_queued", "on_research_moved",
+  "on_force_reset", "on_technology_effects_reset",
+  "on_player_changed_surface", "on_surface_cleared", "on_surface_deleted",
 }
 local events = {}
 for i, n in ipairs(event_names) do
@@ -199,7 +209,8 @@ defines = strict("defines", {
     no_fuel = 8, full_output = 9, no_ammo = 10, charging = 11, discharging = 12, fully_charged = 13,
     disabled_by_control_behavior = 14, no_minable_resources = 15, turned_off_during_daytime = 16, pipeline_overextended = 17,
     out_of_logistic_network = 18, waiting_for_space_in_destination = 19, waiting_for_source_items = 20, waiting_for_more_items = 21,
-    item_ingredient_shortage = 22, fluid_ingredient_shortage = 23 }),
+    item_ingredient_shortage = 22, fluid_ingredient_shortage = 23,
+    no_recipe = 24, disabled_by_script = 25, marked_for_deconstruction = 26, frozen = 27 }),
   signal_state = strict("defines.signal_state", { open = 0, closed = 1, reserved = 2, reserved_by_circuit_network = 3 }),
   chain_signal_state = strict("defines.chain_signal_state", { none = 0, all_open = 1, partially_open = 2, none_open = 3 }),
   rail_layer = strict("defines.rail_layer", { ground = 0, elevated = 1 }),
@@ -364,6 +375,10 @@ commands = strict("LuaCommandProcessor", {
 })
 
 settings = strict("LuaSettings", {
+  startup = {
+    ["f3d-craft-events"] = { value = false },
+    ["f3d-craft-events-allowlist"] = { value = "" },
+  },
   global = {
     ["f3d-surface"] = { value = "nauvis" },
     ["f3d-chunks-per-tick"] = { value = 1 },
@@ -451,7 +466,7 @@ local function entity_proto(name, type, w, h, extra)
     unit_numbered = true, rotatable = false, build_grid_size = 1,
     items_to_place_this = { { name = name, count = 1 } },
     max_health = 100, selection_priority = 50, selectable_in_game = true,
-    hide_resistances = true,
+    hide_resistances = true, max_belt_stack_size = 1,
   }
   for k, v in pairs(extra or {}) do
     p[k] = v
@@ -470,20 +485,31 @@ local entity_protos = {
   ["assembling-machine-1"] = entity_proto("assembling-machine-1", "assembling-machine", 3, 3, {
     crafting_categories = { crafting = true, ["basic-crafting"] = true, ["advanced-crafting"] = true },
   }),
-  ["stone-furnace"] = entity_proto("stone-furnace", "furnace", 2, 2, { crafting_categories = { smelting = true } }),
+  ["stone-furnace"] = entity_proto("stone-furnace", "furnace", 2, 2, { crafting_categories = { smelting = true },
+    energy_usage = 1500, get_max_energy_usage = function() return 1500 end }),
   ["wooden-chest"] = entity_proto("wooden-chest", "container", 1, 1),
-  lab = entity_proto("lab", "lab", 3, 3, { lab_inputs = { "automation-science-pack", "logistic-science-pack" } }),
+  lab = entity_proto("lab", "lab", 3, 3, { lab_inputs = { "automation-science-pack", "logistic-science-pack" },
+    researching_speed = 1, energy_usage = 1000, get_max_energy_usage = function() return 1000 end }),
   -- (A drill: belt_sim.lua's actors; its drop spot and mining progress set by the harness.)
   ["burner-mining-drill"] = entity_proto("burner-mining-drill", "mining-drill", 2, 2, { rotatable = true, mining_speed = 0.25,
-    resource_categories = { ["basic-solid"] = true }, require_resources_to_place = true }),
+    resource_categories = { ["basic-solid"] = true }, require_resources_to_place = true,
+    energy_usage = 2500, get_max_energy_usage = function() return 2500 end }),
   inserter = entity_proto("inserter", "inserter", 1, 1, { rotatable = true,
     inserter_pickup_position = { x = 0, y = -1 }, inserter_drop_position = { x = 0, y = 1.2 },
     get_inserter_rotation_speed = function() return 0.014 end, get_inserter_extension_speed = function() return 0.035 end }),
   ["fast-inserter"] = entity_proto("fast-inserter", "inserter", 1, 1, { rotatable = true, bulk = false, filter_count = 5,
     inserter_pickup_position = { 0, -1 }, inserter_drop_position = { 0, 1.2 },
     get_inserter_rotation_speed = function() return 0.04 end, get_inserter_extension_speed = function() return 0.1 end }),
+  ["bulk-inserter"] = entity_proto("bulk-inserter", "inserter", 1, 1, { rotatable = true, bulk = true, filter_count = 5,
+    inserter_pickup_position = { 0, -1 }, inserter_drop_position = { 0, 1.2 },
+    get_inserter_rotation_speed = function() return 0.04 end, get_inserter_extension_speed = function() return 0.1 end }),
+  ["stack-inserter"] = entity_proto("stack-inserter", "inserter", 1, 1, { rotatable = true, bulk = true, filter_count = 5,
+    max_belt_stack_size = 4,
+    inserter_pickup_position = { 0, -1 }, inserter_drop_position = { 0, 1.2 },
+    get_inserter_rotation_speed = function() return 0.04 end, get_inserter_extension_speed = function() return 0.1 end }),
   -- 2.x lists each pipe connection's position for all four directions (north first).
   ["offshore-pump"] = entity_proto("offshore-pump", "offshore-pump", 1, 2, { rotatable = true,
+    pumping_speed = 20, get_pumping_speed = function() return 20 end,
     fluidbox_prototypes = { { pipe_connections = { { connection_type = "normal", flow_direction = "output", direction = 0,
       positions = { { x = 0, y = -0.5 }, { x = 0.5, y = 0 }, { x = 0, y = 0.5 }, { x = -0.5, y = 0 } } } } } } }),
   -- A boiler with fluid boxes and no fuel inventory (heat source): it opens with no inventory.
@@ -498,6 +524,13 @@ local entity_protos = {
   ["gun-turret"] = entity_proto("gun-turret", "ammo-turret", 2, 2),
   ["small-lamp"] = entity_proto("small-lamp", "lamp", 1, 1),
   pipe = entity_proto("pipe", "pipe", 1, 1, { fast_replaceable_group = "pipe" }),
+  ["infinity-pipe"] = entity_proto("infinity-pipe", "infinity-pipe", 1, 1, { fast_replaceable_group = "pipe" }),
+  pump = entity_proto("pump", "pump", 1, 2, { rotatable = true, pumping_speed = 20, get_pumping_speed = function() return 20 end }),
+  ["steam-engine"] = entity_proto("steam-engine", "generator", 3, 5, { rotatable = true,
+    max_power_output = 15000, get_max_power_output = function() return 15000 end,
+    fluidbox_prototypes = { { pipe_connections = {} } } }),
+  ["solar-panel"] = entity_proto("solar-panel", "solar-panel", 3, 3, {
+    max_power_output = 1000, get_max_power_output = function() return 1000 end }),
   -- (M2) Its direction is its pipe connection; the underground one is behind it, up to 10 tiles, to one facing back.
   ["pipe-to-ground"] = entity_proto("pipe-to-ground", "pipe-to-ground", 1, 1, { rotatable = true, fast_replaceable_group = "pipe",
     fluidbox_prototypes = { { pipe_connections = { { connection_type = "normal", flow_direction = "input-output", direction = 0 },
@@ -515,7 +548,8 @@ local entity_protos = {
   ["small-electric-pole"] = entity_proto("small-electric-pole", "electric-pole", 1, 1, {
     get_max_wire_distance = function() return 7.5 end, get_supply_area_distance = function() return 2.5 end,
   }),
-  ["gun-turret"] = entity_proto("gun-turret", "ammo-turret", 2, 2, { attack_parameters = { range = 18 } }),
+  ["gun-turret"] = entity_proto("gun-turret", "ammo-turret", 2, 2, { attack_parameters = { range = 18, cooldown = 6,
+    min_range = 0, damage_modifier = 1, ammo_categories = { "bullet" } } }),
   roboport = entity_proto("roboport", "roboport", 4, 4, { logistic_radius = 25, construction_radius = 55 }),
   ["rail-signal"] = entity_proto("rail-signal", "rail-signal", 1, 1, { rotatable = true }),
   ["rail-chain-signal"] = entity_proto("rail-chain-signal", "rail-chain-signal", 1, 1, { rotatable = true }),
@@ -550,6 +584,7 @@ local entity_protos = {
   -- 2.1's electric drill: its mining area 2.49 tiles about its centre (the wet drill over uranium ore).
   ["electric-mining-drill"] = entity_proto("electric-mining-drill", "mining-drill", 3, 3, { rotatable = true, mining_speed = 0.5,
     mining_drill_radius = 2.49, resource_categories = { ["basic-solid"] = true }, require_resources_to_place = true,
+    energy_usage = 1500, get_max_energy_usage = function() return 1500 end,
     -- Its fluid input (2.1.24 reads its production_type "none"; no pipe connections here, so no `fb` is sent).
     fluidbox_prototypes = { { production_type = "none", pipe_connections = {} } } }),
   -- An infinite resource giving fluid (L6, L8): 2.1's crude oil, its well three by three.
@@ -572,7 +607,9 @@ local entity_protos = {
   -- What weapons fire: none of these has a unit_number.
   ["shotgun-pellet"] = entity_proto("shotgun-pellet", "projectile", 0.2, 0.5, { unit_numbered = false }),
   grenade = entity_proto("grenade", "projectile", 0.2, 0.5, { unit_numbered = false }),
-  ["rocket"] = entity_proto("rocket", "projectile", 0.2, 0.5, { unit_numbered = false }),
+  ["rocket"] = entity_proto("rocket", "projectile", 0.2, 0.5, { unit_numbered = false,
+    attack_result = { { type = "direct", action_delivery = { { type = "instant", target_effects = {
+      { type = "create-entity", entity_name = "explosion" }, { type = "damage", damage = { amount = 200, type = "explosion" } } } } } } } }),
   ["artillery-projectile"] = entity_proto("artillery-projectile", "artillery-projectile", 0, 0, { unit_numbered = false }),
   ["handheld-flamethrower-fire-stream"] = entity_proto("handheld-flamethrower-fire-stream", "stream", 0, 0, { unit_numbered = false }),
   ["chain-tesla-gun-beam-start"] = entity_proto("chain-tesla-gun-beam-start", "beam", 0, 0, { unit_numbered = false }),
@@ -593,7 +630,13 @@ local entity_protos = {
   -- B2: an artillery turret's range is its gun's; a flamethrower turret has a hole in its range and a cone it aims over.
   ["artillery-turret"] = entity_proto("artillery-turret", "artillery-turret", 3, 3, {
     guns = { ["artillery-wagon-cannon"] = { name = "artillery-wagon-cannon", attack_parameters = { range = 224, min_range = 32 } } } }),
-  ["laser-turret"] = entity_proto("laser-turret", "electric-turret", 2, 2),
+  -- Q3x: the laser turret's own shot is a beam whose damage is the beam entity's attack result (base data).
+  ["laser-turret"] = entity_proto("laser-turret", "electric-turret", 2, 2, { attack_parameters = { range = 24, cooldown = 40,
+    damage_modifier = 2, ammo_categories = { "laser" }, ammo_type = { action = { { type = "direct", action_delivery = {
+      { type = "beam", beam = "laser-beam", duration = 40, max_length = 24 } } } } } } }),
+  ["laser-beam"] = entity_proto("laser-beam", "beam", 0, 0, { unit_numbered = false, damage_interval = 20,
+    attack_result = { { type = "direct", action_delivery = { { type = "instant", target_effects = {
+      { type = "damage", damage = { amount = 10, type = "laser" }, show_in_tooltip = true } } } } } } }),
   ["flamethrower-turret"] = entity_proto("flamethrower-turret", "fluid-turret", 2, 3, { turret_base_has_direction = true,
     attack_parameters = { range = 30, min_range = 6, turn_range = 1 / 3 } }),
   tank = entity_proto("tank", "car", 3, 4),
@@ -634,8 +677,8 @@ local entity_protos = {
   ["biter-spawner"] = entity_proto("biter-spawner", "unit-spawner", 5, 5),
   ["gleba-spawner"] = entity_proto("gleba-spawner", "unit-spawner", 5, 5),
   fish = entity_proto("fish", "fish", 1, 1, { unit_numbered = false }),
-  ["heating-tower"] = entity_proto("heating-tower", "reactor", 3, 3, { heating_radius = 12 }),
-  ["nuclear-reactor"] = entity_proto("nuclear-reactor", "reactor", 5, 5),
+  ["heating-tower"] = entity_proto("heating-tower", "reactor", 3, 3, { heating_radius = 12, heat_buffer_prototype = { max_temperature = 1000 } }),
+  ["nuclear-reactor"] = entity_proto("nuclear-reactor", "reactor", 5, 5, { heat_buffer_prototype = { max_temperature = 1000 } }),
   ["cargo-pod"] = entity_proto("cargo-pod", "cargo-pod", 2, 2),
   ["train-stop"] = entity_proto("train-stop", "train-stop", 2, 2, { rotatable = true }),
   cliff = entity_proto("cliff", "cliff", 3, 3, { unit_numbered = false }),
@@ -644,7 +687,9 @@ local entity_protos = {
   ["asteroid-collector"] = entity_proto("asteroid-collector", "asteroid-collector", 3, 3, { rotatable = true,
     arm_count_base = 1, arm_count_quality_scaling = 1, arm_speed_base = 0.2, arm_speed_quality_scaling = 0.05,
     collection_box_offset = 5, unpowered_arm_speed_scale = 0.3 }),
-  ["rocket-silo"] = entity_proto("rocket-silo", "rocket-silo", 9, 9, { rocket_parts_required = 50 }),
+  ["rocket-silo"] = entity_proto("rocket-silo", "rocket-silo", 9, 9, { rocket_parts_required = 50,
+    crafting_categories = { ["rocket-building"] = true }, crafting_speed = 1,
+    energy_usage = 4166.67, get_max_energy_usage = function() return 4166.67 end }),
   -- The rocket waiting in a silo has no unit number (2.1.23).
   ["rocket-silo-rocket"] = entity_proto("rocket-silo-rocket", "rocket-silo-rocket", 3, 9, { unit_numbered = false }),
   ["cargo-landing-pad"] = entity_proto("cargo-landing-pad", "cargo-landing-pad", 8, 8),
@@ -700,7 +745,8 @@ entity_protos["assembling-machine-1"].get_max_energy_usage = function(quality)
   return 1250
 end
 entity_protos["assembling-machine-1"].electric_energy_source_prototype = { usage_priority = "secondary-input", drain = 2500 / 60,
-  buffer_capacity = 1000, render_no_power_icon = true, render_no_network_icon = true }
+  buffer_capacity = 1000, render_no_power_icon = true, render_no_network_icon = true,
+  emissions_per_joule = { pollution = 4 / (1250 * 3600) } }
 -- What stands on tiles (tiles the entity's layers hit are where it can't be built, e.g. empty space).
 -- The character's, as 2.1's: its player layer is what water tiles stop.
 entity_protos.character.collision_mask = { layers = { player = true, train = true, consider_tile_transitions = true } }
@@ -739,7 +785,7 @@ end
 
 local item_protos = {}
 for _, n in pairs({ "transport-belt", "fast-transport-belt", "underground-belt", "assembling-machine-1", "stone-furnace", "locomotive", "splitter",
-    "pipe", "pipe-to-ground", "rail-signal" }) do
+    "pipe", "pipe-to-ground", "rail-signal", "gun-turret", "laser-turret", "flamethrower-turret", "artillery-turret" }) do
   item_protos[n] = { name = n, place_result = entity_protos[n] }
 end
 -- 2.x: the rail item is a rail planner; its place_result is empty and `rails` lists what it builds.
@@ -750,6 +796,10 @@ item_protos["wooden-chest"] = { name = "wooden-chest", place_result = entity_pro
 -- Modules (LuaItemPrototype.type, category, module_effects as 2.x's plain numbers).
 item_protos["speed-module"] = { name = "speed-module", type = "module", category = "speed", place_result = nil,
   module_effects = { speed = 0.2, consumption = 0.5, quality = -0.1 } }
+item_protos["speed-module"].get_module_effects = function(quality)
+  assert(type(quality) == "string", "get_module_effects expects a quality name")
+  return item_protos["speed-module"].module_effects
+end
 item_protos["productivity-module"] = { name = "productivity-module", type = "module", category = "productivity",
   place_result = nil, module_effects = { productivity = 0.04, speed = -0.05, consumption = 0.4, pollution = 0.05 } }
 item_protos.rail = { name = "rail", place_result = nil, rails = { entity_protos["straight-rail"], entity_protos["half-diagonal-rail"],
@@ -778,7 +828,11 @@ item_protos["artillery-targeting-remote"] = { name = "artillery-targeting-remote
   type = "artillery-remote", flare = "artillery-flare" }) }
 item_protos["burner-inserter"] = { name = "burner-inserter", place_result = entity_protos["burner-inserter"] }
 -- Ammo named like the projectile it fires, which it doesn't build (issue #2).
-item_protos.rocket = { name = "rocket", type = "ammo", place_result = nil }
+item_protos.rocket = { name = "rocket", type = "ammo", place_result = nil, ammo_category = { name = "rocket" },
+  -- Q3x: its damage lives in the projectile it names (pedia_dmg_follow).
+  get_ammo_type = function()
+    return { action = { { type = "direct", action_delivery = { { type = "projectile", projectile = "rocket", starting_speed = 0.1 } } } } }
+  end }
 item_protos["artillery-shell"] = { name = "artillery-shell", type = "ammo", place_result = nil }
 entity_protos["burner-inserter"].items_to_place_this = { { name = "burner-inserter", count = 1 } }
 -- The electric drill's item builds it (placing one over uranium ore: the "Uranium mining" research's rule).
@@ -787,13 +841,17 @@ item_protos["electric-mining-drill"] = { name = "electric-mining-drill", place_r
 for _, n in pairs({ "cargo-wagon", "fluid-wagon" }) do
   item_protos[n] = { name = n, place_result = entity_protos[n] }
 end
-for _, n in pairs({ "iron-plate", "copper-plate", "wood", "pistol", "firearm-magazine", "burner-mining-drill", "iron-ore", "iron-gear-wheel",
-  "space-platform-starter-pack" }) do
+for _, n in pairs({ "iron-plate", "copper-plate", "wood", "coal", "pistol", "firearm-magazine", "flamethrower", "flamethrower-ammo", "burner-mining-drill", "iron-ore", "iron-gear-wheel", "advanced-circuit",
+  "automation-science-pack", "uranium-fuel-cell", "depleted-uranium-fuel-cell", "space-platform-starter-pack" }) do
   item_protos[n] = { name = n, place_result = nil }
 end
+item_protos.coal.fuel_value = 4000000
+item_protos["uranium-fuel-cell"].fuel_value = 8000000000
 item_protos["space-platform-starter-pack"].type = "space-platform-starter-pack"
 item_protos["pistol"].type = "gun"
 item_protos["pistol"].attack_parameters = { type = "projectile", range = 15, cooldown = 15 }
+item_protos["flamethrower"].type = "gun"
+item_protos["flamethrower"].attack_parameters = { type = "stream", range = 15, cooldown = 1 }
 item_protos["firearm-magazine"].type = "ammo"
 item_protos["firearm-magazine"].ammo_category = { name = "bullet" }
 item_protos["firearm-magazine"].magazine_size = 10
@@ -801,6 +859,9 @@ item_protos["firearm-magazine"].get_ammo_type = function()
   return { action = { { type = "direct", action_delivery = { { type = "instant", target_effects = {
     { type = "create-entity", entity_name = "explosion-hit" }, { type = "damage", damage = { amount = 5, type = "physical" } } } } } } } }
 end
+item_protos["flamethrower-ammo"].type = "ammo"
+item_protos["flamethrower-ammo"].ammo_category = { name = "flamethrower" }
+item_protos["flamethrower-ammo"].magazine_size = 100
 item_protos["heavy-armor"] = { name = "heavy-armor", type = "armor", place_result = nil, inventory_size_bonus = 0,
   resistances = { fire = { type = "fire", decrease = 0, percent = 0.3 }, physical = { type = "physical", decrease = 6, percent = 0.3 },
     explosion = { type = "explosion", decrease = 20, percent = 0.3 } } }
@@ -809,6 +870,7 @@ for _, n in pairs({ "vehicle-machine-gun", "tank-machine-gun", "tank-cannon", "t
   "spidertron-rocket-launcher-2", "spidertron-rocket-launcher-3", "spidertron-rocket-launcher-4" }) do
   item_protos[n] = { name = n, type = "gun", place_result = nil }
 end
+item_protos["tank-flamethrower"].attack_parameters = { type = "stream", range = 13, cooldown = 1 }
 entity_protos.car.indexed_guns = { item_protos["vehicle-machine-gun"] }
 -- 2.1.24 (read live): the cannon first, then the machine gun and the flamethrower.
 entity_protos.tank.indexed_guns = { item_protos["tank-cannon"], item_protos["tank-machine-gun"], item_protos["tank-flamethrower"] }
@@ -914,7 +976,16 @@ entity_protos["small-biter"].corpses = { ["small-biter-corpse"] = entity_protos[
 
 -- Machines freeze on Aquilo without heat: inserters do (heating_energy > 0).
 entity_protos.inserter.heating_energy = 50000
-item_protos.yumako = { name = "yumako", place_result = nil, get_spoil_ticks = function() return 3600 end }
+entity_protos["transport-belt"].heating_energy = 50000
+entity_protos.splitter.heating_energy = 50000
+entity_protos["linked-belt"].heating_energy = 50000
+entity_protos["lane-splitter"].heating_energy = 50000
+item_protos.spoilage = { name = "spoilage", place_result = nil, get_spoil_ticks = function() return 0 end,
+  spoil_result = nil, spoil_to_trigger_result = nil }
+item_protos.yumako = { name = "yumako", place_result = nil, get_spoil_ticks = function() return 3600 end,
+  spoil_result = item_protos.spoilage, spoil_to_trigger_result = nil }
+item_protos["pentapod-egg"] = { name = "pentapod-egg", place_result = nil, get_spoil_ticks = function() return 900 end,
+  spoil_result = nil, spoil_to_trigger_result = true }
 -- Items that build an entity of their name (ghosts read it to say what they need).
 for name, proto in pairs(entity_protos) do
   if rawget(proto, "items_to_place_this") == nil then
@@ -1070,8 +1141,30 @@ local function make_recipe(name, enabled, category, extra)
   for k, v in pairs(extra or {}) do
     r[k] = v
   end
-  r.prototype = strict("LuaRecipePrototype", r.prototype)
-  return strict("LuaRecipe", r)
+  r.prototype = setmetatable(r.prototype, {
+    __index = function(t, k)
+      if k == "on_crafted_event" then
+        local id = F.craft_events[name]
+        if id == nil and F.auto_craft_events then
+          F.next_craft_event_id = F.next_craft_event_id + 1
+          id = F.next_craft_event_id
+          F.craft_events[name] = id
+        end
+        return id
+      end
+      error("LuaRecipePrototype doesn't contain key " .. tostring(k), 2)
+    end,
+  })
+  return setmetatable(r, {
+    __index = function(t, k)
+      if k == "on_crafted_event" then
+        return t.prototype.on_crafted_event
+      elseif k == "parameter" then
+        return t.prototype.parameter
+      end
+      error("LuaRecipe doesn't contain key " .. tostring(k), 2)
+    end,
+  })
 end
 
 local function make_tech(name, prerequisites, extra)
@@ -1190,7 +1283,9 @@ forces.player = setmetatable({
   manual_mining_speed_modifier = 0,
   worker_robots_speed_modifier = 0,
   worker_robots_battery_modifier = 0,
+  belt_stack_size_bonus = 0,
   mining_with_fluid = false, -- the "Uranium mining" research's effect (false on a new map)
+  cliff_deconstruction_enabled = false, -- the "Cliff explosives" research's effect (Q5)
   character_logistic_requests = false,
   recipes = {
     ["iron-gear-wheel"] = make_recipe("iron-gear-wheel", true, "crafting", {
@@ -1211,9 +1306,14 @@ forces.player = setmetatable({
       products = { { type = "item", name = "uranium-235", amount = 1, probability = 0.007 },
         { type = "item", name = "uranium-238", amount = 1, probability = 0.993 } } }),
     ["iron-plate"] = make_recipe("iron-plate", true, "smelting"),
+    ["copper-cable"] = make_recipe("copper-cable", false, "crafting"),
+    ["rocket-part"] = make_recipe("rocket-part", true, "rocket-building", { energy = 3, hidden = true }),
     -- Factorio's parameter recipes (blueprint parameters): crafting category, not hidden, never made.
     ["parameter-0"] = make_recipe("parameter-0", true, "crafting", { prototype = { parameter = true } }),
   },
+  laboratory_speed_modifier = 0,
+  laboratory_productivity_bonus = 0,
+  research_progress = 0,
   get_spawn_position = function(surface) return { x = 0, y = 0 } end,
   find_logistic_network_by_position = function(position, surface)
     assert(position and surface and surface.index, "find_logistic_network_by_position(position, surface)")
@@ -1314,7 +1414,7 @@ forces.player = setmetatable({
   end,
 }, {
   __index = function(_, k)
-    if k == "current_research" then
+    if k == "current_research" or k == "color" then
       return nil
     elseif k == "research_queue" then
       return queue_list() -- the current research first, as Factorio's
@@ -1351,13 +1451,49 @@ for name, t in pairs(techs) do
   prototypes.technology[name] = t.prototype
   rawset(t, "force", forces.player)
 end
-forces.neutral = strict("LuaForce", { name = "neutral", index = 3 })
+local function make_other_force(t)
+  return setmetatable(t, {
+    __index = function(_, k)
+      if k == "color" then
+        return nil
+      end
+      error("LuaForce doesn't contain key " .. tostring(k), 2)
+    end,
+    __newindex = function(f, k, v)
+      rawset(f, k, v)
+    end,
+  })
+end
+forces.neutral = make_other_force({ name = "neutral", index = 3 })
 for name, r in pairs(forces.player.recipes) do
   -- The force's LuaRecipe stands in for the prototype: Factoriopedia (pedia.lua) reads its
   -- ingredients and products too.
   recipe_protos[name] = r
 end
-forces.enemy = strict("LuaForce", { name = "enemy", index = 2,
+-- Assigns distinct deterministic `on_crafted_event` IDs for `names` (or every recipe).
+function F.enable_craft_events(names, base_id)
+  local list = {}
+  if type(names) == "table" then
+    for _, name in ipairs(names) do
+      list[#list + 1] = name
+    end
+  else
+    for name in pairs(recipe_protos) do
+      list[#list + 1] = name
+    end
+    table.sort(list)
+  end
+  local next_id = tonumber(base_id) or F.next_craft_event_id
+  for i = 1, #list do
+    next_id = next_id + 1
+    F.craft_events[list[i]] = next_id
+  end
+  if next_id > F.next_craft_event_id then
+    F.next_craft_event_id = next_id
+  end
+  return F.craft_events
+end
+forces.enemy = make_other_force({ name = "enemy", index = 2,
   -- /evolution (console.lua): the factor and its parts, per surface.
   get_evolution_factor = function(surface) assert(surface and surface.index, "get_evolution_factor(surface)") return 0.25 end,
   get_evolution_factor_by_time = function(surface) return 0.15 end,
@@ -1366,7 +1502,7 @@ forces.enemy = strict("LuaForce", { name = "enemy", index = 2,
 })
 -- LuaForce::is_enemy (combat.lua's aim point): the player force is at war with "enemy" only; "ally" is a
 -- second player-side force (a friend, cease fire on), and neutral is nobody's enemy.
-forces.ally = strict("LuaForce", { name = "ally", index = 4 })
+forces.ally = make_other_force({ name = "ally", index = 4 })
 rawset(forces.player, "is_enemy", function(other)
   assert(other and other.name, "is_enemy(force)")
   return other.name == "enemy"
@@ -1390,14 +1526,32 @@ end)
 local surfaces = {}
 
 local function raise(name, data)
-  local f = F.handlers[defines.events[name]]
+  local id = type(name) == "number" and name or defines.events[name]
+  local f = id and F.handlers[id]
   if f then
-    data.name = defines.events[name]
+    data = data or {}
+    if id == defines.events.on_player_fast_transferred then
+      if data.from_player == nil then
+        data.from_player = true
+      end
+      if data.is_split == nil then
+        data.is_split = false
+      end
+    end
+    data.name = id
     data.tick = game.tick
     f(data)
   end
 end
 F.raise = raise
+function F.fast_transfer(entity, from_player, is_split, player_index)
+  raise("on_player_fast_transferred", {
+    entity = entity,
+    player_index = player_index or 1,
+    from_player = from_player == nil and true or from_player,
+    is_split = is_split == true,
+  })
+end
 F.player_events = {} -- player events the fake raised for as_player.lua's checks
 
 local STACK_SIZE = { ["iron-plate"] = 100, ["copper-plate"] = 100, wood = 100, coal = 50, ["iron-ore"] = 50,
@@ -1864,16 +2018,44 @@ local function make_slots(size)
       if not slot.name then
         return strict("LuaItemStack", { valid_for_read = false })
       end
-      local stack = { valid_for_read = true, name = slot.name, count = slot.count }
-      if slot.ammo then
-        stack.ammo = slot.ammo
-      end
       local ip = item_protos[slot.name]
-      stack.prototype = strict("LuaItemPrototype", { name = slot.name, magazine_size = ip and ip.magazine_size or nil })
-      return strict("LuaItemStack", stack)
+      local proto = strict("LuaItemPrototype", { name = slot.name, magazine_size = ip and ip.magazine_size or nil })
+      local clear_fn = function()
+        slot.name, slot.count, slot.ammo = nil, nil, nil
+      end
+      return setmetatable({}, {
+        __index = function(_, sk)
+          if sk == "valid_for_read" then return slot.name ~= nil end
+          if sk == "name" then return slot.name end
+          if sk == "count" then return slot.count end
+          if sk == "ammo" then return slot.ammo end
+          if sk == "prototype" then return proto end
+          if sk == "clear" then return clear_fn end
+          if sk == "quality" then return nil end
+          error("LuaItemStack doesn't contain key " .. tostring(sk), 2)
+        end,
+        __newindex = function(_, sk, sv)
+          assert(sk == "count" and slot.name and type(sv) == "number" and sv >= 1, "LuaItemStack: can't write " .. tostring(sk))
+          slot.count = sv
+        end,
+      })
     end,
     __len = function() return size end,
   })
+  rawset(inv, "remove", function(stack)
+    local left = stack.count or 1
+    for k = size, 1, -1 do
+      local slot = slots[k]
+      if left > 0 and slot.name == stack.name then
+        local n = math.min(left, slot.count or 0)
+        slot.count, left = (slot.count or 0) - n, left - n
+        if slot.count <= 0 then
+          slot.name, slot.count, slot.ammo = nil, nil, nil
+        end
+      end
+    end
+    return (stack.count or 1) - left
+  end)
   -- Shift+click with nothing open sends guns and ammo here (inventory.lua's xfer).
   rawset(inv, "insert", function(stack)
     local left = stack.count or 1
@@ -1887,6 +2069,12 @@ local function make_slots(size)
     return (stack.count or 1) - left
   end)
   rawset(inv, "get_item_count", function(name)
+    if type(name) == "table" then
+      if name.quality and name.quality ~= "normal" then
+        return 0
+      end
+      name = name.name
+    end
     local n = 0
     for k = 1, size do
       if slots[k].name and (name == nil or slots[k].name == name) then
@@ -1917,6 +2105,12 @@ end
 -- line 2 the right. An underground belt's lines 3 and 4 stand for the tunnel: they start at the
 -- front edge of the entity and run away from it, so their items are outside it.
 local belt_lines = setmetatable({}, { __mode = "k" }) -- entity -> {line index -> items}
+local belt_line_lengths = setmetatable({}, { __mode = "k" }) -- entity -> {line index -> length}
+
+function F.set_line_length(entity, index, len)
+  belt_line_lengths[entity] = belt_line_lengths[entity] or {}
+  belt_line_lengths[entity][index] = len
+end
 
 -- An item on a line as get_detailed_contents' LuaItemStack: it reads the item; `count` writes its stack size
 -- and clear() takes it off the line (F's pick-up, puppet.lua). Reading an emptied one throws, as the game's.
@@ -1952,6 +2146,8 @@ local function belt_stack(items, it)
         return it.count or 1
       elseif k == "spoil_percent" then
         return it.spoil or 0
+      elseif k == "spoil_tick" then
+        return it.spoil_tick or 0
       elseif k == "quality" then
         return strict("LuaQualityPrototype", { name = it.quality or "normal" })
       end
@@ -1989,7 +2185,8 @@ local function make_transport_line(e, index)
   end
   local line
   line = strict("LuaTransportLine", {
-    line_length = split8 and (index <= 4 and 179 / 256 or 0.5) or (F.datas[e] and F.datas[e].type == "loader" and 0.5) or 1,
+    line_length = (belt_line_lengths[e] and belt_line_lengths[e][index])
+      or (split8 and (index <= 4 and 179 / 256 or 0.5) or (F.datas[e] and F.datas[e].type == "loader" and 0.5) or 1),
     -- As in 2.1.23: item 1 is the front one (the lowest position), and the map position comes second.
     get_item_position = function(k)
       local sorted = {}
@@ -2002,8 +2199,21 @@ local function make_transport_line(e, index)
     end,
     get_detailed_contents = function()
       F.detailed_reads = (F.detailed_reads or 0) + 1
+      -- Front first (the lowest position), as the game returns them and as get_item_position counts;
+      -- items put at the same position keep the order they were put in.
+      local order = {}
+      for k, it in ipairs(items) do
+        order[k] = { it = it, k = k }
+      end
+      table.sort(order, function(a, b)
+        if a.it.position ~= b.it.position then
+          return a.it.position < b.it.position
+        end
+        return a.k < b.k
+      end)
       local out = {}
-      for _, it in ipairs(items) do
+      for _, o in ipairs(order) do
+        local it = o.it
         out[#out + 1] = strict("DetailedItemOnLine", {
           stack = belt_stack(items, it),
           position = it.position,
@@ -2047,6 +2257,22 @@ local function make_transport_line(e, index)
     can_insert_at_back = function()
       return #items < 4
     end,
+    can_insert_at = function(pos)
+      assert(type(pos) == "number", "can_insert_at(position)")
+      if #items >= 4 then
+        return false
+      end
+      for _, it in ipairs(items) do
+        if math.abs((it.position or 0) - pos) < 0.24 then
+          return false
+        end
+      end
+      return true
+    end,
+    total_segment_length = (belt_line_lengths[e] and belt_line_lengths[e][index])
+      or (split8 and (index <= 4 and 179 / 256 or 0.5) or (F.datas[e] and F.datas[e].type == "loader" and 0.5) or 1),
+    input_lines = {},
+    output_lines = {},
     insert_at_back = function(stack)
       assert(type(stack) == "table" and stack.name and (stack.count or 1) == 1, "insert_at_back(items)")
       if #items >= 4 then
@@ -2081,7 +2307,8 @@ local function make_transport_line(e, index)
       table.sort(sorted, function(a, b) return a.position < b.position end)
       local it = assert(sorted[k], "line[k]: no item " .. tostring(k))
       F.stack_reads = (F.stack_reads or 0) + 1
-      return strict("LuaItemStack", { valid_for_read = true, name = it.name, count = it.count or 1 })
+      return strict("LuaItemStack", { valid_for_read = true, name = it.name, count = it.count or 1,
+        quality = strict("LuaQualityPrototype", { name = it.quality or "normal" }) })
     end
     return strict_index(t, k)
   end
@@ -2140,7 +2367,7 @@ end
 -- A LuaTrain of these carriages. Its schedule is a 2.x LuaSchedule: get_records (nil when
 -- empty), set_records, go_to_station, current and group. The harness changes the rest through
 -- F.train_data[train].
-local function make_train(carriages)
+local function make_train(carriages, single_type)
   F.next_train = F.next_train + 1
   -- (ticks_in_station and tick_of_last_activity for the wait progress, S5: the harness sets them
   -- through F.train_schedules[train].)
@@ -2260,9 +2487,10 @@ local function make_train(carriages)
   td.front_stock = carriages[1]
   td.cargo_wagons, td.fluid_wagons = {}, {}
   for _, c in ipairs(carriages) do
-    if c.type == "cargo-wagon" then
+    local ct = c.type or single_type
+    if ct == "cargo-wagon" then
       td.cargo_wagons[#td.cargo_wagons + 1] = c
-    elseif c.type == "fluid-wagon" then
+    elseif ct == "fluid-wagon" then
       td.fluid_wagons[#td.fluid_wagons + 1] = c
     end
   end
@@ -2514,6 +2742,7 @@ local function make_entity(surface, params)
     force = params.force and (type(params.force) == "string" and forces[params.force] or params.force) or forces.neutral,
     prototype = proto, health = 100, max_health = 100, minable = true, rotatable = proto.rotatable, destructible = true,
     object_name = "LuaEntity",
+    last_user = params.last_user,
     quality = qualities[params.quality or "normal"] or strict("LuaQualityPrototype", { name = params.quality }),
   }
   data.get_health_ratio = function() return data.health / data.max_health end
@@ -2629,6 +2858,10 @@ local function make_entity(surface, params)
           end
         end
       end
+    elseif data.ghost_type == "inserter" then
+      data.use_filters = params.use_filters == true
+      data.inserter_filter_mode = params.inserter_filter_mode or "whitelist"
+      data.inserter_stack_size_override = params.inserter_stack_size_override or 0
     end
     -- A rolling stock ghost faces its way by orientation; its direction reads north (issue #13: the
     -- client drew every train ghost facing one way). Reviving it builds the carriage turned so.
@@ -2714,9 +2947,10 @@ local function make_entity(surface, params)
     unit_number = true, status = true, vehicle = true, crafting_queue = true, player = true, trains_limit = true, grid = true,
     selected = true, electric_network_id = true, logistic_network = true, signal_state = true, splitter_filter = true,
     shooting_target = true, commandable = true, chain_signal_state = true, item_request_proxy = true, max_health = true,
+    last_user = true, electric_emissions_per_joule = true,
     -- A character's hub and cargo pod (LuaControl), nil when it sits in neither.
     hub = true, cargo_pod = true, cargo_pod_origin = true,
-    connected_rail = true,
+    connected_rail = true, burner = true, electric_buffer_size = true, energy = true, consumption_bonus = true,
   }
   local writable = {
     amount = true, walking_state = true, direction = true, health = true, riding_state = true,
@@ -2726,17 +2960,19 @@ local function make_entity(surface, params)
     player = "harness", frozen = "harness", tick_grown = true, units = "harness", owned_plants = "harness", max_health = "harness",
     cargo_pod_destination = true, cargo_pod_state = "harness",
     held_stack = "harness", held_stack_position = "harness", position = "harness", crafting_progress = "harness",
+    bonus_progress = "harness", crafting_speed = "harness", speed_bonus = "harness", researching_speed = "harness",
     speed = "harness", shooting_target = "harness", orientation = "harness",
     relative_turret_orientation = true, torso_orientation = "harness", driver_is_gunner = true,
-    crafting_queue_progress = "harness", status = "harness", energy = "harness",
+    crafting_queue_progress = "harness", status = "harness", energy = "harness", electric_buffer_size = "harness", consumption_bonus = "harness",
     signal_state = "harness", chain_signal_state = "harness", rail_layer = "harness", trains_count = "harness", connected_rail = "harness",
     electric_network_id = "harness", is_flying = "harness", flight_height = "harness", productivity_bonus = "harness",
-    color = true, character_inventory_slots_bonus = true, grid = "harness", allow_dispatching_robots = true,
+    color = true, last_user = true, character_inventory_slots_bonus = true, grid = "harness", allow_dispatching_robots = true,
     ignore_unprioritised_targets = true,
-    mirroring = true, use_filters = true, inserter_filter_mode = true, inserter_stack_size_override = true,
+    mirroring = true, use_filters = true, inserter_filter_mode = true, inserter_stack_size_override = true, belt_stack_size_override = true, inserter_target_pickup_count = "harness",
     request_from_buffers = true,
     splitter_input_priority = true, splitter_output_priority = true, splitter_filter = true, power_switch_state = true,
-    rocket_silo_status = "harness", send_to_orbit_automatically = true, providing_to_other_platforms = true,
+    rocket_silo_status = "harness", send_to_orbit_automatically = true, use_transitional_requests = true,
+    providing_to_other_platforms = true, request_missing_construction_materials = true,
     ignore_unprioritised_targets = true, belt_shape = "harness", destructible = "harness",
   }
   -- What an inserter takes from and puts on, and where a drill drops its ore (nil: nothing there);
@@ -2771,15 +3007,22 @@ local function make_entity(surface, params)
     writable.robot_order_queue = "harness"
     writable.logistic_network = "harness"
   elseif proto.type == "mining-drill" then
-    optional.drop_position = true
+    optional.drop_position, optional.mining_target = true, true
+    data.status = defines.entity_status.working
     data.mining_progress, data.bonus_mining_progress = 0, 0
-    writable.drop_position, writable.mining_progress, writable.bonus_mining_progress = "harness", "harness", "harness"
+    data.speed_bonus, data.productivity_bonus = 0, 0
+    if proto.name ~= "burner-mining-drill" then
+      data.electric_network_id = 1
+      data.electric_buffer_size, data.energy, data.consumption_bonus = 1000, 1000, 0
+    end
+    writable.drop_position, writable.mining_progress, writable.bonus_mining_progress, writable.mining_target = "harness", "harness", "harness", "harness"
   end
   -- Fluid storages (pipes one, machines as the harness sets) and wire connectors, empty until the
   -- harness fills them (F.set_fluid, F.connect). 2.1 has no LuaEntity.fluidbox: storages are read
   -- by index with get_fluid / get_fluid_capacity up to fluids_count, and written with set_fluid.
   local boxes, capacities = {}, {}
-  local box_count = (proto.type == "pipe" or proto.type == "pipe-to-ground" or proto.type == "storage-tank") and 1 or 0
+  local is_pipe_type = proto.type == "pipe" or proto.type == "pipe-to-ground" or proto.type == "storage-tank" or proto.type == "infinity-pipe"
+  local box_count = is_pipe_type and 1 or 0
   local function storage_index(i)
     assert(type(i) == "number" and i >= 1 and i <= box_count, "fluid storage index out of range: " .. tostring(i))
   end
@@ -2794,21 +3037,21 @@ local function make_entity(surface, params)
   end
   -- 2.x fluid segments: the harness's F.segments[entity] = {fluid, capacity} stands for the
   -- pipeline the first storage is in (or the entity alone).
-  if box_count > 0 then
-    data.has_fluid_segment = function(i)
-      storage_index(i)
-      return true
-    end
-    data.get_fluid_segment_fluid = function(i)
-      storage_index(i)
-      local seg = F.segments[data.self]
-      return seg and seg.fluid or boxes[i]
-    end
-    data.get_fluid_segment_capacity = function(i)
-      storage_index(i)
-      local seg = F.segments[data.self]
-      return seg and seg.capacity or capacities[i] or 100
-    end
+  data.has_fluid_segment = function(i)
+    storage_index(i)
+    return is_pipe_type or F.segments[data.self] ~= nil
+  end
+  data.get_fluid_segment_fluid = function(i)
+    storage_index(i)
+    local seg = F.segments[data.self]
+    return seg and seg.fluid or boxes[i]
+  end
+  data.get_fluid_segment_capacity = function(i)
+    storage_index(i)
+    local seg = F.segments[data.self]
+    return seg and seg.capacity or capacities[i] or 100
+  end
+  if is_pipe_type then
     -- (L11) The segment's id and extent box: the harness's, or the entity alone.
     data.get_fluid_segment_id = function(i)
       storage_index(i)
@@ -2843,8 +3086,10 @@ local function make_entity(surface, params)
       end
     end
   end
-  -- (L10) A crafting machine's storages' filters and connections, from the harness (F.fluid_conns).
-  if proto.type == "assembling-machine" or proto.type == "furnace" then
+  -- (L10) A machine's fluid storages' filters and connections, from the harness (F.fluid_conns).
+  if proto.type == "assembling-machine" or proto.type == "furnace" or proto.type == "rocket-silo"
+      or proto.type == "mining-drill" or proto.type == "offshore-pump" or proto.type == "pump"
+      or proto.type == "boiler" or proto.type == "generator" or proto.type == "reactor" or proto.type == "fluid-turret" then
     data.get_fluid_filter = function(i)
       local c = (F.fluid_conns[data.self] or {})[i]
       return c and c.filter and strict("LuaFluidPrototype", { name = c.filter }) or nil
@@ -2887,7 +3132,9 @@ local function make_entity(surface, params)
       local cid = defines.wire_connector_id
       local id = wire_type == defines.wire_type.red and cid.circuit_red or wire_type == defines.wire_type.green and cid.circuit_green
         or cid.pole_copper
-      local c = { wire_type = wire_type, wire_connector_id = id, connections = {}, owner = false }
+      local c = { wire_type = wire_type, wire_connector_id = id, connections = {}, real_connections = {},
+        connection_count = 0, real_connection_count = 0, network_id = 1, owner = false }
+      c.real_connections = c.connections
       local function index_of(target)
         for i, conn in ipairs(c.connections) do
           if conn.target == target then
@@ -2910,6 +3157,10 @@ local function make_entity(surface, params)
         end
         table.insert(c.connections, { target = target })
         table.insert(target.connections, { target = c })
+        c.connection_count = #c.connections
+        c.real_connection_count = #c.connections
+        target.connection_count = #target.connections
+        target.real_connection_count = #target.connections
         return true
       end
       c.disconnect_from = function(target, ...)
@@ -2926,6 +3177,10 @@ local function make_entity(surface, params)
         if j then
           table.remove(target.connections, j)
         end
+        c.connection_count = #c.connections
+        c.real_connection_count = #c.connections
+        target.connection_count = #target.connections
+        target.real_connection_count = #target.connections
         return i ~= nil
       end
       c.disconnect_all = function(...)
@@ -2937,8 +3192,13 @@ local function make_entity(surface, params)
               table.remove(other, k)
             end
           end
+          conn.target.connection_count = #other
+          conn.target.real_connection_count = #other
         end
         c.connections = {}
+        c.real_connections = c.connections
+        c.connection_count = 0
+        c.real_connection_count = 0
         return true
       end
       connectors[wire_type] = strict("LuaWireConnector", c)
@@ -2964,7 +3224,15 @@ local function make_entity(surface, params)
     data.status = defines.entity_status.working
     data.get_or_create_control_behavior = function()
       F.belt_behaviors[e] = F.belt_behaviors[e]
-        or strict("LuaTransportBeltControlBehavior", { connect_to_logistic_network = false })
+        or strict("LuaTransportBeltControlBehavior", {
+          valid = true,
+          circuit_enable_disable = false,
+          connect_to_logistic_network = false,
+          read_contents = false,
+          read_contents_mode = 0,
+          circuit_condition = { comparator = "<", constant = 0 },
+          logistic_condition = { comparator = "<", constant = 0 },
+        })
       return F.belt_behaviors[e]
     end
   end
@@ -2991,6 +3259,17 @@ local function make_entity(surface, params)
     -- A belt's control behaviour exists once it has a circuit connection (F.belt_behaviors[e],
     -- set by the harness); nil otherwise.
     data.get_control_behavior = function() return F.belt_behaviors[e] end
+    data.get_item_insert_specification = function(pos, mirrored)
+      local custom = F.insert_specs[e]
+      if custom then
+        return custom(pos, mirrored)
+      end
+      local li = (mirrored == true) and 1 or 2
+      if t == "splitter" and count >= 8 then
+        li = (mirrored == true) and 1 or 3
+      end
+      return li, 0.5
+    end
   end
   if t == "transport-belt" then
     data.belt_shape = "straight"
@@ -3002,6 +3281,8 @@ local function make_entity(surface, params)
     writable.underground_belt_neighbour = "harness"
   elseif t == "linked-belt" then
     data.linked_belt_type = params.linked_belt_type or "input"
+    optional.linked_belt_neighbour = true
+    writable.linked_belt_neighbour = "harness"
   elseif t == "loader" then
     -- (sched_loader) output fills its belt from its container, input drains into it; the container and the filter set
     -- by the harness (loader_container, F.loader_filters).
@@ -3043,7 +3324,7 @@ local function make_entity(surface, params)
       data.get_passenger = function() return seats.passenger end
       data.set_passenger = function(who) seat("passenger", who) end
     else
-      data.train = make_train({ e })
+      data.train = make_train({ e }, t)
       F.train_setters[e] = function(train) data.train = train end
       -- Coupling (connect-train / disconnect-train): connecting joins the nearest other rolling stock
       -- within 8 tiles that isn't in this train yet; disconnecting leaves every carriage on its own.
@@ -3370,6 +3651,7 @@ local function make_entity(surface, params)
     local sections = make_sections(false)
     data.get_logistic_sections = function() return sections end
     data.providing_to_other_platforms = false
+    data.request_missing_construction_materials = true
     data.status = defines.entity_status.working
   elseif t == "cargo-landing-pad" then
     local sections = make_sections(false)
@@ -3386,7 +3668,13 @@ local function make_entity(surface, params)
     data.rocket_parts = 0
     data.rocket_silo_status = defines.rocket_silo_status.building_rocket
     data.send_to_orbit_automatically = false
+    data.use_transitional_requests = false
     data.status = defines.entity_status.working
+    data.electric_network_id = 1
+    data.electric_buffer_size, data.energy = 1000, 1000
+    data.electric_drain, data.consumption_bonus = 0, 0
+    data.products_finished = 0
+    writable.products_finished = "harness"
     -- false while no rocket stands ready, as in the game; the harness sets rocket_silo_status.
     -- launch_rocket(destination?, character?): positional in 2.1.23.
     data.launch_rocket = function(dest, character)
@@ -3510,13 +3798,40 @@ local function make_entity(surface, params)
   elseif t == "lab" then
     data.status = defines.entity_status.missing_science_packs
     data.electric_network_id = 1
+    data.researching_speed = proto.researching_speed or 1
+    data.productivity_bonus = 0
+    data.speed_bonus = 0
+    data.electric_buffer_size, data.energy, data.consumption_bonus = 1000, 1000, 0
+    local lab_cb = nil
+    data.get_control_behavior = function() return lab_cb end
+    data.get_or_create_control_behavior = function()
+      lab_cb = lab_cb or strict("LuaControlBehavior", { valid = true })
+      return lab_cb
+    end
   elseif t == "assembling-machine" or t == "furnace" or t == "lamp" then
     data.status = defines.entity_status.working
     -- Within reach of a pole; nil (2.1) when out of reach of every pole.
-    data.electric_network_id = 1
+    if proto.name ~= "stone-furnace" then
+      data.electric_network_id = 1
+    end
     if t == "assembling-machine" or t == "furnace" then
       data.products_finished = 0
       writable.products_finished = "harness"
+      local mach_cb = nil
+      data.get_control_behavior = function() return mach_cb end
+      data.get_or_create_control_behavior = function()
+        mach_cb = mach_cb or strict("LuaControlBehavior", {
+          valid = true,
+          circuit_enable_disable = false,
+          connect_to_logistic_network = false,
+          circuit_set_recipe = false,
+          circuit_read_contents = false,
+          circuit_read_ingredients = false,
+          circuit_read_recipe_finished = false,
+          circuit_read_working = false,
+        })
+        return mach_cb
+      end
     end
     if t == "assembling-machine" then
       data.electric_buffer_size, data.energy = 1000, 1000
@@ -3583,8 +3898,47 @@ local function make_entity(surface, params)
         return out
       end
     end })
-  elseif t == "splitter" then
+  end
+  if t == "ammo-turret" or t == "electric-turret" or t == "fluid-turret" or t == "artillery-turret" then
+    data.status = defines.entity_status.working
+    data.kills = 0
+    writable.kills = "harness"
+  elseif t == "generator" or t == "solar-panel" then
+    data.status = defines.entity_status.working
+    data.power_production = 0
+    writable.power_production = "harness"
+  elseif t == "accumulator" then
+    data.status = defines.entity_status.charging
+    data.power_production = 0
+    writable.power_production = "harness"
+    data.electric_buffer_size, data.energy = 5000000, 2500000
+  elseif t == "reactor" then
+    data.status = defines.entity_status.working
+    data.temperature = 500
+    writable.temperature = "harness"
+  elseif t == "boiler" or t == "offshore-pump" or t == "pump" or t == "beacon" or t == "roboport" then
+    data.status = defines.entity_status.working
+  end
+  if t == "splitter" then
     data.splitter_input_priority, data.splitter_output_priority = "none", "none"
+    local sp_cb = nil
+    data.get_control_behavior = function() return sp_cb or F.belt_behaviors[e] end
+    data.get_or_create_control_behavior = function()
+      sp_cb = sp_cb or F.belt_behaviors[e] or strict("LuaSplitterControlBehavior", {
+        valid = true,
+        set_filter = false,
+        set_input_side = false,
+        set_output_side = false,
+        input_side_condition = { comparator = "<", constant = 0 },
+        output_side_condition = { comparator = "<", constant = 0 },
+        filter_condition = { comparator = "<", constant = 0 },
+        input_left_condition = { comparator = "<", constant = 0 },
+        input_right_condition = { comparator = "<", constant = 0 },
+        output_left_condition = { comparator = "<", constant = 0 },
+        output_right_condition = { comparator = "<", constant = 0 },
+      })
+      return sp_cb
+    end
   elseif t == "inserter" then
     -- Filters by slot (fast and bulk inserters have five); the rest have none.
     local filters = {}
@@ -3592,7 +3946,12 @@ local function make_entity(surface, params)
     data.use_filters = false
     data.inserter_filter_mode = "whitelist"
     data.inserter_stack_size_override = 0
+    data.belt_stack_size_override = 0
     data.inserter_target_pickup_count = 1
+    if proto.name ~= "burner-inserter" then
+      data.electric_network_id = 1
+      data.electric_buffer_size, data.energy = 1000, 1000
+    end
     data.get_filter = function(i)
       assert(i >= 1 and i <= data.filter_slot_count, "get_filter: slot out of range")
       return filters[i] and { name = filters[i], quality = "normal", comparator = "=" } or nil
@@ -3721,6 +4080,12 @@ local function make_entity(surface, params)
   local invs = {}
   if t == "container" or t == "logistic-container" then
     invs.chest = make_inventory()
+    local c_cb = nil
+    data.get_control_behavior = function() return c_cb end
+    data.get_or_create_control_behavior = function()
+      c_cb = c_cb or strict("LuaControlBehavior", { valid = true })
+      return c_cb
+    end
     if proto.logistic_mode == "requester" then
       invs.trash = make_inventory(10)
     end
@@ -3738,7 +4103,7 @@ local function make_entity(surface, params)
   elseif t == "cargo-landing-pad" then
     invs.chest, invs.trash = make_inventory(40), make_inventory(10)
   elseif t == "rocket-silo" then
-    invs.input, invs.rocket, invs.trash = make_inventory(3), make_inventory(10), make_inventory(2)
+    invs.input, invs.output, invs.rocket, invs.trash = make_inventory(3), make_inventory(1), make_inventory(10), make_inventory(2)
   elseif t == "furnace" then
     invs.input, invs.output, invs.fuel = make_inventory(1), make_inventory(1), make_inventory(1)
   elseif t == "lab" then
@@ -3764,8 +4129,31 @@ local function make_entity(surface, params)
   if (t == "car" or t == "locomotive") and data.burner then
     invs.fuel = data.burner.inventory
   end
-  if proto.name == "boiler" then
-    invs.fuel, invs.burnt = make_inventory(1), make_inventory(0)
+  if proto.name == "boiler" or t == "reactor" then
+    invs.fuel, invs.burnt = make_inventory(1), make_inventory(t == "reactor" and 1 or 0)
+  elseif proto.name == "burner-mining-drill" or proto.name == "burner-inserter" then
+    invs.fuel = make_inventory(1)
+  end
+  if proto.name == "stone-furnace" or proto.name == "burner-mining-drill" or proto.name == "burner-inserter"
+      or proto.name == "boiler" or t == "reactor" then
+    local bvals = { remaining_burning_fuel = 0, inventory = invs.fuel, currently_burning = false }
+    data.burner = setmetatable({}, {
+      __index = function(_, k)
+        if k == "currently_burning" then
+          return bvals.currently_burning or nil
+        end
+        if bvals[k] == nil then
+          error("LuaBurner doesn't contain key " .. tostring(k), 2)
+        end
+        return bvals[k]
+      end,
+      __newindex = function(_, k, v)
+        if k ~= "remaining_burning_fuel" and k ~= "currently_burning" then
+          error("LuaBurner: can't write " .. tostring(k), 2)
+        end
+        bvals[k] = v == nil and false or v
+      end,
+    })
   end
   -- Each inventory's index, as get_inventory finds it (2.1.24's numbers): get_inventory(i).index == i.
   for i, role in pairs(INVENTORY_ROLES[t] or INVENTORY_ROLES.default) do
@@ -3812,33 +4200,65 @@ local function make_entity(surface, params)
     data.direction = p.horizontal and (16 - data.direction) % 16 or (24 - data.direction) % 16
     return true
   end
-  -- Copies what the fake knows of settings: an assembler's recipe (the old ingredients come back).
+  -- Copies what the fake knows of settings: assembler recipe, inserter filters/stack override,
+  -- splitter priorities/filter, and assembler-onto-inserter logistic condition.
   data.copy_settings = function(source, by_player)
     assert(source and source.valid, "copy_settings: a valid entity")
     if by_player ~= nil then
       raise("on_pre_entity_settings_pasted", { source = source, destination = e, player_index = by_player.index })
       F.player_events[#F.player_events + 1] = "on_entity_settings_pasted"
     end
+    local result = {}
     if t == "assembling-machine" and source.type == "assembling-machine" then
       local r = source.get_recipe()
-      return data.set_recipe(r and r.name or nil)
-    end
-    -- One of Factorio's special pastes, as the engine does it: an assembler's recipe onto an inserter
-    -- enables it while the product is under a number in the logistic network. Other pairs: nothing.
-    if t == "inserter" and source.type == "assembling-machine" then
+      result = data.set_recipe(r and r.name or nil)
+    elseif t == "inserter" and source.type == "assembling-machine" then
+      -- One of Factorio's special pastes, as the engine does it: an assembler's recipe onto an inserter
+      -- enables it while the product is under a number in the logistic network.
       local r = source.get_recipe()
       if r then
         local cb = e.get_or_create_control_behavior()
         cb.connect_to_logistic_network = true
         cb.logistic_condition = { first_signal = { type = "item", name = r.name }, comparator = "<", constant = 10 }
       end
+    elseif t == "inserter" and source.type == "inserter" then
+      data.use_filters = source.use_filters
+      data.inserter_filter_mode = source.inserter_filter_mode
+      data.inserter_stack_size_override = source.inserter_stack_size_override
+      data.belt_stack_size_override = source.belt_stack_size_override
+      local n = math.min(data.filter_slot_count or 0, source.filter_slot_count or 0)
+      for i = 1, n do
+        local f = source.get_filter(i)
+        data.set_filter(i, f and f.name or nil)
+      end
+    elseif t == "splitter" and source.type == "splitter" then
+      data.splitter_input_priority = source.splitter_input_priority
+      data.splitter_output_priority = source.splitter_output_priority
+      data.splitter_filter = source.splitter_filter
     end
-    return {}
+    if by_player ~= nil then
+      raise("on_entity_settings_pasted", { source = source, destination = e, player_index = by_player.index })
+    end
+    return result
   end
   -- Circuit signals the harness puts on the entity's networks (F.signals[e][connector id]).
   data.get_signals = function(connector)
     local by = F.signals[e]
     return by and by[connector] or nil
+  end
+  data.get_signals_changed = function(connector, tick_of_last_check)
+    if connector ~= defines.wire_connector_id.circuit_red and connector ~= defines.wire_connector_id.circuit_green then
+      return nil
+    end
+    if not F.networks[e] or not F.networks[e][connector] then
+      return nil
+    end
+    if tick_of_last_check == nil then
+      return true
+    end
+    local sc = F.signals_changed[e]
+    local changed_at = sc and sc[connector] or 0
+    return changed_at > tick_of_last_check
   end
   -- One signal's value on these connectors' networks, summed (a train's circuit wait reads its stop's).
   data.get_signal = function(sig, connector, extra)
@@ -3925,10 +4345,10 @@ local function make_entity(surface, params)
     end
     return role and invs[role] or nil
   end
-  -- As 2.1.24 answers (read live): a locomotive's output inventory is its fuel slot, a boiler's its burnt
-  -- result inventory of no slots, a car's its trunk.
+  -- As 2.1.24 answers (read live): a locomotive's or burner mining drill's output inventory is its
+  -- fuel slot, a boiler's its burnt result inventory of no slots, a car's its trunk.
   data.get_output_inventory = function()
-    if t == "locomotive" then
+    if t == "locomotive" or proto.name == "burner-mining-drill" then
       return invs.fuel
     elseif t == "car" then
       return invs.trunk
@@ -3979,10 +4399,11 @@ local function make_entity(surface, params)
     data.can_insert = function(stack) return true end
   end
   local recipe_quality = qualities.normal
-  if t == "assembling-machine" or t == "furnace" then
+  if t == "assembling-machine" or t == "furnace" or t == "rocket-silo" then
     data.crafting_progress = 0
+    data.bonus_progress = 0
     -- With modules and beacons in the game; the prototype's here (assembler 1 and stone furnace).
-    data.crafting_speed = t == "furnace" and 1 or 0.5
+    data.crafting_speed = t == "furnace" and 1 or (t == "rocket-silo" and 1 or 0.5)
     -- Modules', beacons' and research's productivity together (the harness sets it).
     data.productivity_bonus = 0
     -- 2.x returns the recipe and its quality.
@@ -4007,9 +4428,9 @@ local function make_entity(surface, params)
     data.get_beacons = function() return near("beacon") end
   elseif t == "beacon" then
     data.effects = F.effects or {}
-    data.get_beacon_effect_receivers = function() return near({ "assembling-machine", "furnace", "lab", "mining-drill" }) end
+    data.get_beacon_effect_receivers = function() return near({ "assembling-machine", "furnace", "lab", "mining-drill", "rocket-silo" }) end
   end
-  if t == "assembling-machine" then
+  if t == "assembling-machine" or t == "rocket-silo" then
     -- Changing the recipe empties the machine and returns what was in it (2.x shape).
     data.set_recipe = function(name, quality)
       assert(quality == nil or (name ~= nil and qualities[quality]), "set_recipe(name, quality?)")
@@ -4054,11 +4475,12 @@ local function make_entity(surface, params)
       return false
     end
     data.hub = nil
-    if to ~= data.surface then
+    local from_surface = data.surface
+    if to ~= from_surface then
       assert(t == "character" or t == "car", "teleport: only characters and cars cross surfaces")
-      for i, other in ipairs(data.surface.entities) do
+      for i, other in ipairs(from_surface.entities) do
         if other == e then
-          table.remove(data.surface.entities, i)
+          table.remove(from_surface.entities, i)
           break
         end
       end
@@ -4066,6 +4488,9 @@ local function make_entity(surface, params)
       data.surface = to
     end
     data.position = { x = position.x or position[1], y = position.y or position[2] }
+    if to ~= from_surface and t == "character" and data.player and data.player.valid then
+      raise("on_player_changed_surface", { player_index = data.player.index, surface_index = from_surface.index })
+    end
     return true
   end
   data.rotate = function(p)
@@ -4940,6 +5365,25 @@ local function make_surface(index, name, default_tile)
   end
   surface.upgrade_area = function(p) upgrade(upgrade_spec(p), true) end
   surface.cancel_upgrade_area = function(p) upgrade(upgrade_spec(p), false) end
+  surface.clear = function(opts)
+    local ignore_chars = opts == nil or opts.ignore_characters ~= false
+    local keep = {}
+    for _, ent in ipairs(surface.entities) do
+      if ignore_chars and ent.valid and ent.type == "character" then
+        keep[#keep + 1] = ent
+      else
+        local ed = F.datas[ent]
+        if ed then
+          ed.valid = false
+        end
+      end
+    end
+    surface.entities = keep
+    surface.tiles = {}
+    surface.hidden_tiles = {}
+    surface.segmented = {}
+    raise("on_surface_cleared", { surface_index = surface.index })
+  end
   surfaces[index] = surface
   surfaces[name] = surface
   F.game_surfaces[index] = surface
@@ -5362,7 +5806,7 @@ game = strict("LuaGameScript", {
   -- Permission groups (the Permissions window): Default with the harness's player.
   permissions = strict("LuaPermissionGroups", { groups = { strict("LuaPermissionGroup", { name = "Default", players = { F.player } }),
     strict("LuaPermissionGroup", { name = "Admin", players = {} }) } }),
-  get_player = function(i) return F.players_by[i] or F.player end,
+  get_player = function(i) return F.players_by[i] or ((i == 1 or i == "player") and F.player or nil) end,
   -- Only prototypes flagged get-by-unit-number (vehicles) are found, as in the game.
   get_entity_by_unit_number = function(u)
     assert(type(u) == "number", "get_entity_by_unit_number(uint32)")
@@ -5446,6 +5890,25 @@ game = strict("LuaGameScript", {
     end,
   }),
   get_surface = function(id) return surfaces[id] end,
+  delete_surface = function(target)
+    local surf = type(target) == "table" and target or surfaces[target]
+    if not (surf and surf.valid) then
+      return
+    end
+    local si = surf.index
+    for _, ent in ipairs(surf.entities) do
+      local ed = F.datas[ent]
+      if ed then
+        ed.valid = false
+      end
+    end
+    surf.entities = {}
+    surf.valid = false
+    surfaces[si] = nil
+    surfaces[surf.name] = nil
+    F.game_surfaces[si] = nil
+    raise("on_surface_deleted", { surface_index = si })
+  end,
   -- pollution.lua reads whether pollution is on and when trees start to take damage.
   map_settings = { pollution = { enabled = true, min_pollution_to_damage_trees = 60 } },
   get_pollution_statistics = function(surface)
@@ -5464,6 +5927,10 @@ game = strict("LuaGameScript", {
     F.printed[#F.printed + 1] = tostring(msg)
   end,
   blueprints = F.game_blueprints,
+  take_screenshot = function(opts)
+    F.screenshots = F.screenshots or {}
+    F.screenshots[#F.screenshots + 1] = opts or {}
+  end,
   create_inventory = function(size)
     assert(type(size) == "number" and size >= 1, "create_inventory: a size")
     return make_inventory(size)
@@ -5585,9 +6052,10 @@ function F.add_decorative(surface, name, x, y, amount)
   surface.decoratives[#surface.decoratives + 1] = { name = name, x = x, y = y, amount = amount or 1 }
 end
 
-function F.put_on_belt(entity, line, name, position, unique_id, spoil, quality, count)
+function F.put_on_belt(entity, line, name, position, unique_id, spoil, quality, count, spoil_tick)
   local items = belt_lines[entity][line]
-  items[#items + 1] = { name = name, position = position, unique_id = unique_id, spoil = spoil, quality = quality, count = count }
+  items[#items + 1] = { name = name, position = position, unique_id = unique_id, spoil = spoil, quality = quality,
+    count = count, spoil_tick = spoil_tick }
 end
 
 -- Sets the size of a stack on a belt (an inserter took part of it: nothing moves).
@@ -5708,12 +6176,16 @@ function F.connect(a, b, wire_type)
   local ca, cb = F.connectors[a](wire_type), F.connectors[b](wire_type)
   table.insert(ca.connections, { target = cb })
   table.insert(cb.connections, { target = ca })
+  ca.connection_count = #ca.connections
+  ca.real_connection_count = #ca.connections
+  cb.connection_count = #cb.connections
+  cb.real_connection_count = #cb.connections
 end
 
 -- Moves an inserter's hand and puts an item in it (`name` nil for an empty hand).
-function F.set_hand(entity, x, y, name)
+function F.set_hand(entity, x, y, name, count)
   entity.held_stack_position = { x = x, y = y }
-  entity.held_stack = name and strict("LuaItemStack", { valid_for_read = true, name = name, count = 1, quality = qualities.normal })
+  entity.held_stack = name and strict("LuaItemStack", { valid_for_read = true, name = name, count = count or 1, quality = qualities.normal })
     or strict("LuaItemStack", { valid_for_read = false })
 end
 
@@ -5773,6 +6245,8 @@ function F.make_player(character)
   local cursor_slots = {}
   local cursor = item_stack(cursor_slots, 1)
   local opened = nil
+  local player_color = { r = 1, g = 0.5, b = 0, a = 1 }
+  local chat_color = { r = 1, g = 0.5, b = 0, a = 1 }
   local this
   local function main_inventory()
     return character.get_main_inventory()
@@ -5812,7 +6286,7 @@ function F.make_player(character)
         direction = p.direction or 0, force = character.force })
       local built = character.surface.create_entity({ name = place.name, position = p.position,
         direction = p.direction or 0, force = character.force, fast_replace = fast or nil,
-        character = fast and character or nil })
+        character = fast and character or nil, last_user = this })
       if built then
         if cursor.count <= 1 then
           cursor.clear()
@@ -5843,6 +6317,10 @@ function F.make_player(character)
       end
       return character.mine_entity(target)
     end,
+    toggle_map_editor = function()
+      F.editor_toggled = (F.editor_toggled or 0) + 1
+      F.in_editor = not F.in_editor
+    end,
   }
   local player = setmetatable({}, {
     __index = function(_, k)
@@ -5850,6 +6328,8 @@ function F.make_player(character)
         return methods[k]
       elseif k == "valid" then
         return true
+      elseif k == "controller_type" then
+        return F.in_editor and defines.controllers.editor or defines.controllers.character
       elseif k == "surface" then
         return character.surface
       elseif k == "cursor_stack" then
@@ -5872,8 +6352,12 @@ function F.make_player(character)
         return F.player_admin ~= false  -- the single-player or hosting player is an admin
       elseif k == "name" then
         return "player"
+      elseif k == "force" then
+        return character.force
+      elseif k == "color" then
+        return player_color
       elseif k == "chat_color" then
-        return { r = 1, g = 0.5, b = 0, a = 1 }
+        return chat_color
       elseif k == "selected" then
         return selected
       elseif k == "print" then
@@ -5911,6 +6395,14 @@ function F.make_player(character)
     __newindex = function(_, k, v)
       if k == "cheat_mode" then -- /cheat (console.lua)
         F.cheat_mode = v
+        return
+      end
+      if k == "color" then
+        player_color = v
+        return
+      end
+      if k == "chat_color" then
+        chat_color = v
         return
       end
       if k == "opened" then
@@ -6003,6 +6495,9 @@ function F.make_offline_player(index, name, x, y)
   local optional = { character = true, crafting_queue = true }
   player = setmetatable({}, {
     __index = function(_, k)
+      if k == "surface" then
+        return (d.character and d.character.valid and d.character.surface) or d.physical_surface
+      end
       local v = d[k]
       if v == nil and not optional[k] then
         error("LuaPlayer doesn't contain key " .. tostring(k), 2)

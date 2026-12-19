@@ -24,6 +24,17 @@ const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+
+static var _nat_inst: RefCounted = null
+
+
+static func _nat() -> RefCounted:
+	if _nat_inst == null:
+		NativeLibrary.ensure()
+		if ClassDB.class_exists(&"FactorioUiNative"):
+			_nat_inst = ClassDB.instantiate(&"FactorioUiNative")
+	return _nat_inst
 
 signal close_requested
 
@@ -55,67 +66,58 @@ const PRODUCTION := ["item", "fluid", "build", "pollution", "kill"]
 ## time (in the scale's unit, oldest left) along the bottom, as Factorio's.
 class Graph extends Control:
 	const K := preload("res://scripts/ui/factorio/kit.gd")
+	const NatLib := preload("res://scripts/native_library.gd")
+	static var _g_nat: RefCounted = null
 	var lines: Array = []  # [name, [values...]]
 	var colors := {}  # name -> Color
 	var unit := ""  # "W", "J" or "" (counts)
 	var seconds := 5
 
+	static func _nat() -> RefCounted:
+		if _g_nat == null:
+			NatLib.ensure()
+			if ClassDB.class_exists(&"FactorioUiNative"):
+				_g_nat = ClassDB.instantiate(&"FactorioUiNative")
+		return _g_nat
+
 	func _draw() -> void:
 		draw_rect(Rect2(Vector2.ZERO, size), Color8(14, 14, 14))
 		var font := K.font("regular")
-		var fs := K.px(11)
-		var left := K.px(52 if unit != "" else 36)
-		var plot := Rect2(left, K.px(8), size.x - left - K.px(8), size.y - K.px(26))
-		var top := 0.0
-		for l in lines:
-			for v in l[1]:
-				top = maxf(top, float(v))
-		var steps := 7
-		for i in steps + 1:
-			var y := plot.end.y - plot.size.y * i / float(steps)
+		var layout: Dictionary = _nat().stats_graph_layout(Rect2(Vector2.ZERO, size), lines, colors, unit, seconds, K.scale)
+		var plot: Rect2 = layout["plot"] as Rect2
+		var left: float = float(layout["left"])
+		var fs: int = int(layout["fs"])
+		var pad4: float = float(layout["pad4"])
+		var pad20: float = float(layout["pad20"])
+		var pad40: float = float(layout["pad40"])
+		var h_lines: Array = layout["h_lines"] as Array
+		for row in h_lines:
+			var r: Array = row
+			var y: float = float(r[0])
 			draw_line(Vector2(plot.position.x, y), Vector2(plot.end.x, y), Color(1, 1, 1, 0.07), 1.0)
-			if font != null and (top > 0.0 or i == 0):
-				draw_string(font, Vector2(0, y + fs * 0.35), short(top * i / float(steps)), HORIZONTAL_ALIGNMENT_RIGHT, left - K.px(4), fs, Color(0.75, 0.75, 0.75))
-		var ticks := 18
-		var span := axis_span()
-		for i in ticks + 1:
-			var x := plot.position.x + plot.size.x * i / float(ticks)
+			if font != null and bool(r[2]):
+				draw_string(font, Vector2(0, y + fs * 0.35), str(r[1]), HORIZONTAL_ALIGNMENT_RIGHT, left - pad4, fs, Color(0.75, 0.75, 0.75))
+		var v_lines: Array = layout["v_lines"] as Array
+		for row in v_lines:
+			var r: Array = row
+			var x: float = float(r[0])
 			draw_line(Vector2(x, plot.position.y), Vector2(x, plot.end.y), Color(1, 1, 1, 0.07), 1.0)
-			if font != null and i % 2 == 0:
-				var t := float(span[0]) * (1.0 - i / float(ticks))
-				draw_string(font, Vector2(x - K.px(20), plot.end.y + fs + K.px(4)), _num(t), HORIZONTAL_ALIGNMENT_CENTER, K.px(40), fs, Color(0.75, 0.75, 0.75))
-		if top <= 0.0:
-			return
-		for l in lines:
-			var vals: Array = l[1]
-			if vals.size() < 2:
-				continue
-			var pts := PackedVector2Array()
-			for i in vals.size():
-				pts.append(Vector2(plot.position.x + plot.size.x * i / float(vals.size() - 1), plot.end.y - plot.size.y * float(vals[i]) / top))
-			draw_polyline(pts, colors.get(str(l[0]), Color.WHITE), 1.0, true)
+			var lbl := str(r[1])
+			if font != null and lbl != "":
+				draw_string(font, Vector2(x - pad20, plot.end.y + fs + pad4), lbl, HORIZONTAL_ALIGNMENT_CENTER, pad40, fs, Color(0.75, 0.75, 0.75))
+		for pl in layout["polylines"] as Array:
+			var pair: Array = pl
+			draw_polyline(pair[0] as PackedVector2Array, pair[1] as Color, 1.0, true)
 
 	## [how many of the unit the graph spans, the unit's name]: 5 (s), 60 (s), 10 (m), 60 (m)...
 	func axis_span() -> Array:
-		if seconds <= 60:
-			return [float(seconds), "s"]
-		if seconds <= 3600:
-			return [seconds / 60.0, "m"]
-		return [seconds / 3600.0, "h"]
+		return _nat().stats_axis_span(seconds)
 
 	static func _num(v: float) -> String:
-		if v >= 10.0 or is_equal_approx(v, roundf(v)):
-			return str(roundi(v))
-		return str(snappedf(v, 0.1))
+		return _nat().stats_axis_num(v)
 
 	func short(v: float) -> String:
-		if unit != "":
-			return Info.joules(v) if unit == "J" else Info.watts(v / 60.0)  # joules per minute
-		if v >= 1e6:
-			return "%.1fM" % (v / 1e6)
-		if v >= 1e3:
-			return "%.1fk" % (v / 1e3)
-		return str(roundi(v))
+		return _nat().stats_short_value(v, unit)
 
 
 var model
@@ -470,14 +472,7 @@ func _request() -> void:
 ## The rows the graphs show by default: the busiest few of each side ([] before the first answer,
 ## which the mod reads as its five busiest).
 func _busiest() -> Array:
-	var out: Array = []
-	var per := GRAPH_LINES / 2
-	for side in 2:
-		var sorted := _sorted(side)
-		for i in mini(per, sorted.size()):
-			if not out.has(sorted[i][0]):
-				out.append(sorted[i][0])
-	return out
+	return Array(_nat().stats_busiest(_rows, prec == ALL, GRAPH_LINES))
 
 
 func _process(delta: float) -> void:
@@ -491,16 +486,7 @@ func _process(delta: float) -> void:
 
 ## The rows of one side, busiest first (totals for All), without the ones with nothing.
 func _sorted(side: int) -> Array:
-	var col := 1 + side if prec != ALL else 3 + side
-	var out: Array = []
-	for r in _rows:
-		if r is Array and r.size() >= 5 and float(r[col]) > 0.0:
-			out.append(r)
-	out.sort_custom(func(a: Array, b: Array) -> bool:
-		if float(a[col]) != float(b[col]):
-			return float(a[col]) > float(b[col])
-		return str(a[0]) < str(b[0]))
-	return out
+	return _nat().stats_sorted_rows(_rows, side, prec == ALL)
 
 
 func _on_stats(got_kind: String, got_prec: int, rows: Array) -> void:
@@ -535,33 +521,10 @@ func _on_stats(got_kind: String, got_prec: int, rows: Array) -> void:
 ## Satisfaction, production and accumulator charge: the network's last update when the mod sends
 ## it (LuaElectricNetwork.flow_last_tick), else worked out from the statistics.
 func _update_summary() -> void:
-	var f: Array = model.stats_flow
-	if f.size() >= 6:
-		var tick := func(i: int) -> float: return float(f[i]) * 60.0
-		var demand: float = tick.call(1)
-		var avail: float = tick.call(3)
-		_set_bar("Satisfaction", float(f[0]) / float(f[1]) if float(f[1]) > 0.0 else 0.0,
-			"%s / %s" % [Info.watts(tick.call(0)), Info.watts(demand)])
-		_set_bar("Production", float(f[2]) / float(f[3]) if float(f[3]) > 0.0 else 0.0,
-			"%s / %s" % [Info.watts(tick.call(2)), Info.watts(avail)])
-		_set_bar("Accumulator charge", float(f[4]) / float(f[5]) if float(f[5]) > 0.0 else 0.0,
-			"%s / %s" % [Info.joules(float(f[4])), Info.joules(float(f[5]))])
-		return
-	var used := 0.0
-	var made := 0.0
-	for r in _rows:
-		if r is Array and r.size() >= 5:
-			used += float(r[1]) / 60.0
-			made += float(r[2]) / 60.0
-	var met := minf(used, made) if used > 0.0 else 0.0
-	_set_bar("Satisfaction", met / used if used > 0.0 else 0.0, "%s / %s" % [Info.watts(met), Info.watts(used)])
-	_set_bar("Production", 1.0 if made > 0.0 else 0.0, "%s / %s" % [Info.watts(made), Info.watts(made)])
-	# The statistics hold what is stored, not the accumulators' capacity: the bar stays empty.
-	var stored := 0.0
-	for r in _storage:
-		if r is Array and r.size() >= 3:
-			stored += float(r[2])
-	_set_bar("Accumulator charge", 0.0, Info.joules(stored))
+	var sum: Dictionary = _nat().stats_electric_summary(model.stats_flow, _rows, _storage)
+	_set_bar("Satisfaction", float(sum["sat_val"]), str(sum["sat_text"]))
+	_set_bar("Production", float(sum["prod_val"]), str(sum["prod_text"]))
+	_set_bar("Accumulator charge", float(sum["acc_val"]), str(sum["acc_text"]))
 
 
 func _set_bar(title: String, value: float, text: String) -> void:
@@ -598,12 +561,7 @@ func _fill() -> void:
 
 
 func _storage_rows() -> Array:
-	var out: Array = []
-	for r in _storage:
-		if r is Array and r.size() >= 3:
-			out.append(r)
-	out.sort_custom(func(a: Array, b: Array) -> bool: return float(a[2]) > float(b[2]))
-	return out
+	return _nat().stats_storage_rows(_storage)
 
 
 func _row_style() -> StyleBox:
@@ -701,13 +659,7 @@ func _display(name: String) -> String:
 ## Rates as Factorio writes them: "2.4k/m" (per minute averaged over the time scale), totals for
 ## All, watts for electricity (joules per minute / 60), joules stored for accumulators.
 func _value_text(v: float, side: int) -> String:
-	if kind == "electric":
-		return Info.joules(v) if side == 2 else Info.watts(v / 60.0)
-	if prec == ALL:
-		return Kit.count_text(roundi(v))
-	if v >= 1000.0:
-		return Kit.count_text(roundi(v)) + "/m"
-	return ("%.1f" % v).trim_suffix(".0") + "/m"
+	return _nat().stats_value_text(v, side, kind, prec == ALL)
 
 
 ## Ctrl+F while open: the search.

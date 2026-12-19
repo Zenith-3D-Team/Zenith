@@ -270,73 +270,9 @@ def check_link(c, hello, welcome):
     c.pump(0.5, every=hello)
 
 
-SPRINT_CH = "zenith-sprint"
-
-
-def check_sprint(c, hello):
-    """The sprint pair's Factorio side (mod/zenith-sprint in the Zenith-Sprint clone, which must be in the server's mods),
-    played as its add-on would: {on: true} on "zenith-sprint" adds the map setting's bonus (0.5) to this client's
-    character's running speed once, however often it is said; {on: false} takes it off; 90 ticks without a word
-    take it off too (a client dropping mid-sprint); what another mod adds to the modifier meanwhile survives;
-    messages the mod doesn't expect change nothing. Then the link's own robustness: garbage `ext`, a stranger's
-    port, an `ext` sent right after a new client's hello."""
-    unit = c.me.get("u") if c.me else None
-    has = rcon.run('/c rcon.print(script.active_mods["zenith-sprint"] and "yes" or "no")').strip()
-    if has != "yes" or not unit:
-        live_lib.report(False, "sprint: the zenith-sprint mod is in the game and this client has a character", f"{has}, unit {unit}")
-        return
-    char = f"game.get_entity_by_unit_number({unit})"
-
-    def mod():
-        out = rcon.run(f"/c local e = {char} rcon.print(e and e.valid and e.character_running_speed_modifier or 'gone')").strip()
-        try:
-            return round(float(out), 4)
-        except ValueError:
-            return out
-
-    def say(d, seconds=0.3):
-        c.send({"t": "ext", "ch": SPRINT_CH, "d": d})
-        c.pump(seconds, every=hello)
-
-    rcon.run(f"/c {char}.character_running_speed_modifier = 0.25")  # another mod's change, made before
-    base = mod()
-    say({"on": True})
-    on = mod()
-    for _ in range(6):  # the add-on says it again every half second while the key is held
-        say({"on": True}, 0.5)
-    held = mod()
-    live_lib.report(base == 0.25 and on == 0.75 and held == 0.75, "sprint: on adds the bonus once, held for 3 s it stays",
-           f"before {base}, on {on}, held {held}")
-    rcon.run(f"/c local e = {char} e.character_running_speed_modifier = e.character_running_speed_modifier + 0.1")
-    say({"on": False})
-    off = mod()
-    live_lib.report(off == 0.35, "sprint: off takes only its own bonus back (another mod's +0.25 and +0.1 made meanwhile survive)", str(off))
-    for bad in ({"on": "yes"}, {"on": 1}, [True], "on", {"off": True}, {"on": None}):
-        say(bad, 0.1)
-    c.send({"t": "ext", "ch": SPRINT_CH + "/x", "d": {"on": True}})
-    c.pump(0.4, every=hello)
-    live_lib.report(mod() == 0.35, "sprint: messages it doesn't expect (and another topic) change nothing", str(mod()))
-    say({"on": True})
-    started = time.time()
-    c.pump(0.9, every=hello)
-    mid = mod()
-    c.pump(1.2, every=hello)  # 90 ticks and the 15-tick check after the last word
-    after = mod()
-    live_lib.report(mid == 0.85 and after == 0.35, "sprint: 90 ticks without a word end the sprint by itself",
-           f"{mid} after 0.9 s, {after} after {time.time() - started:.1f} s")
-    # A client dropping mid-sprint: a goodbye, then nothing more from it.
-    say({"on": True})
-    dropped_on = mod()
-    c.send({"t": "bye"})
-    c.pump(2.2)
-    gone = mod()
-    live_lib.report(dropped_on == 0.85 and gone == 0.35, "sprint: a client dropping mid-sprint: the bonus off within 90 ticks",
-           f"{dropped_on} then {gone}")
-    rcon.run(f"/c local e = {char} if e then e.character_running_speed_modifier = 0 end")
-    # Back again, for the link's robustness.
-    msgs = c.pump(6, until=lambda m: m.get("t") == "ready", every=(1.0, {"t": "hello", "v": 1, "sid": c.sid, "w": 0}))
-    live_lib.report(live_lib.of_type(msgs, "welcome"), "sprint: the client comes back after its goodbye")
-    c.pump(0.5, every=hello)
+def check_link_extra(c, hello):
+    """The link's own robustness (fixture mod zenith-link-test in the server's mods): garbage `ext`, a stranger's
+    port, an `ext` sent right after a new client's hello, a companion's failing handler and the ten-errors close."""
     rcon.run('/c remote.call("linktest", "reset")')
     garbage = [
         {"t": "ext"}, {"t": "ext", "ch": None, "d": 1}, {"t": "ext", "ch": [], "d": 1}, {"t": "ext", "ch": {"a": 1}, "d": 1},
@@ -969,6 +905,9 @@ def check_console(c, hello, cheat=False):
     r = ask("/f3d-status", 906)
     live_lib.report(r.get("l") and any("client on port" in l for l in r["l"]), "cmd /f3d-status: the mod's command answers the client", str(r.get("l"))[:200])
     r = ask("/editor", 907)
+    live_lib.report(r.get("l") and any("map editor" in l.lower() for l in r["l"]),
+           "cmd /editor: reports map editor requires a connected player", str(r))
+    r = ask("/zenith_no_such_cmd", 915)
     live_lib.report(r.get("ok") == 0, "cmd: a command the bridge doesn't run answers ok = 0", str(r))
     # The debug menu's /f3d-debug: each change read back from the game over RCON, then put back.
     r = ask("/f3d-debug", 908)

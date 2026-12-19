@@ -7,6 +7,7 @@ extends SceneTree
 
 const ModelTextures := preload("res://scripts/world/model_textures.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const ModelSkin := preload("res://scripts/world/model_skin.gd")
 ## A skinned box with a one-second action (tools/models/make_baked_fixture.py).
@@ -347,7 +348,7 @@ func _pbr_untextured() -> void:
 	ModelLibrary.Load.pbr_all = true
 	check(not bool(on_path.call(false, false)[0]), "pbr untextured: a modeller's pack without \"shading\": \"pbr\" stays off it")
 	var non_pbr_on := false
-	for f in ["res://assets/models/packs/wube3dp/transport-belt.glb", "res://assets/models/packs/placeholders/burner-mining-drill.glb"]:
+	for f in ["res://assets/models/packs/wube3dp/transport-belt.glb", "res://assets/models/packs/placeholders/character-mech-armor.glb"]:
 		var ld := ModelLibrary.Load.new()
 		ld.path = f
 		ld.pbr = ModelLibrary.ModelPacks.pbr(f)
@@ -502,7 +503,7 @@ func _pbr_reference() -> void:
 	check(clip_code.contains("if (clip_one_side && modeller_tex && f3d_pack_shading > 0.5 && !FRONT_FACING) {"),
 		"pbr reference: the clip shader drops a pbr single-sided cut-out's back faces only while packs' own shading is on")
 	check(blend != null and blend.shader == ModelLibrary.FactorioAlphaShader, "pbr reference: BLEND see-through")
-	check(tube != null and tube.shader == ModelLibrary.FactorioShader,
+	check(tube != null and OpaqueFade.base_of(tube.shader) == ModelLibrary.FactorioShader,
 		"pbr reference: doubleSided ignored on an opaque material (expected difference: back faces culled)")
 	check(p.call(_pbr_ref_material("nearest_checker")[0], "albedo_nearest") == true, "pbr reference: NEAREST honoured on the base colour")
 	# Texture transform: Godot reads it into uv1_scale for the base colour only; Zenith's shader has no uv1_scale.
@@ -592,7 +593,7 @@ func _alpha_modes() -> void:
 		check(doc.append_from_file(path, state) == OK, "read the %s .glb" % c[2])
 		var base := state.get_materials()[0] as BaseMaterial3D
 		var out := ModelLibrary._factorio(base, false, false, false) as ShaderMaterial
-		check(out != null and out.shader == c[1], "%s: drawn with %s" % [c[2], (c[1] as Shader).resource_path])
+		check(out != null and OpaqueFade.base_of(out.shader) == c[1], "%s: drawn with %s" % [c[2], (c[1] as Shader).resource_path])
 		if c[2] == "MASK":
 			check(absf(float(out.get_shader_parameter("alpha_clip")) - 0.3) < 0.001,
 				"MASK: the cutoff 0.3 reaches the shader (%s)" % out.get_shader_parameter("alpha_clip"))
@@ -620,7 +621,7 @@ func _opaque_blend() -> void:
 		check(base.albedo_texture != null and bool(base.albedo_texture.get_meta(ModelTextures.OPAQUE_META, false)),
 			"%s: the picture is known to be opaque" % c[3])
 		var out := ModelLibrary._factorio(base, false, false, false) as ShaderMaterial
-		check(out != null and out.shader == c[2], "%s: drawn with %s" % [c[3], (c[2] as Shader).resource_path])
+		check(out != null and OpaqueFade.base_of(out.shader) == c[2], "%s: drawn with %s" % [c[3], (c[2] as Shader).resource_path])
 	ModelTextures.opaque_blend = was
 	# A picture with see-through pixels keeps the material see-through.
 	var glass := StandardMaterial3D.new()
@@ -877,7 +878,7 @@ func _emission_strict() -> void:
 		var m := _mat_material({"alphaMode": "BLEND"}, opaque, black)
 		var p := _params(m)
 		if strict:
-			check(p["shader"] == ModelLibrary.FactorioShader and not p["glow"],
+			check(OpaqueFade.base_of(p["shader"]) == ModelLibrary.FactorioShader and not p["glow"],
 				"emission 1: BLEND, black emission picture, no factor, opaque picture: the solid shader, no activity_glow (%s, %s)" % [p["file"], p["glow"]])
 		else:
 			check(p["shader"] == ModelLibrary.FactorioAlphaShader and p["glow"] and p["fades"],
@@ -1064,7 +1065,7 @@ func _mat_material(material: Dictionary, base_pic: Image, emission_pic: Image, m
 ## its emission colour, strength and picture, its cutoff.
 func _params(base: BaseMaterial3D) -> Dictionary:
 	var m := ModelLibrary._factorio(base, false, false, false) as ShaderMaterial
-	return {"shader": m.shader, "file": m.shader.resource_path.get_file(), "glow": m.get_shader_parameter("activity_glow") == true,
+	return {"shader": m.shader, "file": OpaqueFade.base_of(m.shader).resource_path.get_file(), "glow": m.get_shader_parameter("activity_glow") == true,
 		"fades": m.get_shader_parameter("glow_fades") == true, "emission": m.get_shader_parameter("emission"),
 		"energy": m.get_shader_parameter("emission_energy"), "tex": m.get_shader_parameter("use_emission_tex") == true,
 		"clip": m.get_shader_parameter("alpha_clip")}
@@ -1880,6 +1881,16 @@ func _wube_claw() -> void:
 	arms.free()
 
 
+## ModelLods._make_levels and, with --lods-make-slice (perf S2, on by default: the levels made a slice a frame from
+## ModelLods.poll), the pumps that finish them, as the frames would.
+func _make_levels_now(mesh: ArrayMesh, made: Array) -> void:
+	ModelLods._make_levels(mesh, made)
+	var pumps := 0
+	while not ModelLods._make_pending.is_empty() and pumps < 10000:
+		ModelLods._pump_levels()
+		pumps += 1
+
+
 ## A textured model's levels (model_lods.gd textured_lods): simplified with its UVs, so every face of
 ## a level lies on one UV island of the model (welding positions alone had joined islands across
 ## seams and smeared the texture), with its materials, above TEXTURED_FLOORS, switched only once small
@@ -1898,7 +1909,7 @@ func _textured_levels() -> void:
 		return
 	job.run()
 	job.run_levels()
-	ModelLods._make_levels(mesh, job.levels)
+	_make_levels_now(mesh, job.levels)
 	var levels := ModelLods.levels(mesh)
 	var full := _triangles(mesh)
 	var dense: bool = bool(job.density_lod) and full >= ModelLods.TEXTURED_DENSE_TRIS
@@ -1953,7 +1964,7 @@ func _textured_levels() -> void:
 			continue
 		w_job.run()
 		w_job.run_levels()
-		ModelLods._make_levels(w_mesh, w_job.levels)
+		_make_levels_now(w_mesh, w_job.levels)
 		var w_levels := ModelLods.levels(w_mesh)
 		check(not w_levels.is_empty(), "%s produces at least one textured view LOD (%d)" % [w_name, w_levels.size()])
 		for k in w_levels.size():

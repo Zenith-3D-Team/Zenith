@@ -44,6 +44,10 @@ func _decode_kp(packed: float) -> Dictionary:
 
 
 func _init() -> void:
+	call_deferred("_run")
+
+
+func _run() -> void:
 	# 1. Verify item & robot shaders compile cleanly after mover_records/item_body edits.
 	for path in [
 		"res://shaders/item.gdshader",
@@ -188,10 +192,15 @@ func _init() -> void:
 	_check(ri.count() == 2, "RobotItems batches 2 valid carried items and skips unknown item_id (got %d)" % ri.count())
 	var cards: ItemCards = ri._cards
 	_check(cards != null, "RobotItems created ItemCards child")
+	for _f in 120:
+		if cards._loading.is_empty():
+			break
+		await process_frame
+	_check(cards._loading.is_empty(), "RobotItems ItemCards finishes async item model dress")
 	_check(cards._record_counts.get(10, 0) == 2, "ItemCards holds 2 instances for iron-plate (item 10)")
 	var mmi10: MultiMeshInstance3D = cards._kinds.get(10)
-	_check(mmi10 != null and mmi10.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF,
-		"RobotItems MultiMesh disables shadow casting")
+	_check(mmi10 != null and mmi10.visible and mmi10.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF,
+		"RobotItems MultiMesh is visible and disables shadow casting")
 
 	# Inspect packed buffer slots (slot, 1.0, pack_yz > 0, pack_kp > 0).
 	var batch10: RobotItems.Batch = ri._batches[10]
@@ -255,8 +264,10 @@ func _init() -> void:
 		"Drop instance uses slot=-2 and stays visible while shrinking")
 	var sc_t0 := Vector2(drop_buf[0], drop_buf[2]).length()
 	ri.draw(0.14, movers_dict)
-	var sc_mid := Vector2(drop_buf[0], drop_buf[2]).length()
-	_check(sc_mid < sc_t0 and ri.drop_count() == 2,
+	var drop_buf_mid: PackedFloat32Array = (ri._batches[10] as RobotItems.Batch).buf
+	var sc_mid := Vector2(drop_buf_mid[0], drop_buf_mid[2]).length()
+	var xf_mid := mmi10.multimesh.get_instance_transform(0)
+	_check(sc_mid < sc_t0 and Vector2(xf_mid.basis.x.x, xf_mid.basis.x.z).length() < sc_t0 and ri.drop_count() == 2,
 		"Drop animation shrinks item scale over time (%.3f -> %.3f)" % [sc_t0, sc_mid])
 	ri.draw(0.20, movers_dict)
 	_check(ri.drop_count() == 0 and not mmi10.visible,

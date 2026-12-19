@@ -23,6 +23,7 @@ signal research_done(done: Array, more: int, tick: int)
 signal guns_changed
 ## A chunk's map chart arrived (chunk coordinates).
 signal map_changed(chunk: Vector2i)
+signal map_resources_changed
 signal tags_changed
 ## The surfaces the map can show (`surfs`) or the one it shows changed.
 signal map_surfaces_changed
@@ -107,6 +108,8 @@ const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const NativeLibrary := preload("res://scripts/native_library.gd")
+const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 const QUICKBAR_SLOTS := 10
 ## The character's main inventory in 2.x, used until the mod sends the real size.
@@ -118,12 +121,20 @@ static var save_path := "user://quickbar.cfg"
 ## end, however many arrived (F held on a belt sends one every 6 ticks; behind, a frame handled many);
 ## `--slots-coalesce=off` = all of it inside every message, inventory_changed twice, as before.
 static var slots_coalesce := not Switches.has("--slots-coalesce=off")
+## --slots-refresh-lean=off: restore O(N) main_slots scans in icons_of(), unconditional quickbar/weapon_hud
+## slot tip/extra rebuilds, and 20-item pedia prefetch scans on every inventory_changed.
+static var slots_refresh_lean := Switches.on("--slots-refresh-lean")
+## Q3x: an upgrade planner with no icons of its own is drawn with what it upgrades to (`slots` `ic`
+## entries marked 1), in the inventory, quickbar and cursor; the cursor draws a held blueprint's,
+## book's or planner's icons over it too. `--upgrade-icons=old`: neither, as before.
+static var upgrade_icons_old := Switches.value("--upgrade-icons") == "old"
 ## A flush_inventory() is queued for the frame's end.
 var _inventory_flush_queued := false
 const NO_LIMIT := 1 << 30
 
 ## Main inventory, slot by slot: {"item": String, "count": int}, or {} for an empty slot.
 var main_slots: Array = []
+var _item_icons := {}  # item name -> first-stack icons Array from latest slots `ic` (O(1) icons_of)
 ## Time.get_ticks_msec() expiry for new-item orange slot highlights, indexed 0-based like main_slots.
 var main_highlights: Array[int] = []
 ## True once the mod sends real slots; until then main_slots are `inv`'s totals in order.
@@ -156,6 +167,8 @@ var _shown: Array = []
 ##   ingredients and products ([[item, amount], ...], empty when unknown),
 ##   craftable (how many can be made now, -1 unknown).
 var recipes: Array = []
+## Bumped whenever the recipe list or details change (not on craftable-only inventory updates).
+var recipes_rev := 0
 ## Item groups for the crafting tabs, in order (names). Empty without group data: no tabs.
 var groups: Array = []
 var _group_order: Array = []
@@ -223,11 +236,32 @@ var map_overlays := {}
 ## The stamps of the pictures the map holds (a chart's `st`), by surface: si -> {Vector2i -> stamp}. A request
 ## names them (`map` h), and the bridge answers an unchanged chunk with `same` instead of its picture.
 var map_stamps := {}
+## Resolution (tiles per pixel: 2, 4, 8, 16, 32) at which each stamped chunk is currently cached:
+## si -> {Vector2i -> int}. Prevents zoom-out from downgrading sharper cached tiles.
+var map_stamp_res := {}
 ## The last chart was `same` (the picture held is still the chunk's: map_cache.gd keeps it).
 var map_chart_same := false
+## The last chart matched our stamp at a coarser resolution than we already hold, so existing pixels stay.
+var map_chart_preserved := false
+## Per-chunk resource cell summaries from `chart.rc`: si -> {Vector2i -> Array}.
+var map_resource_cells := {}
+## Clustered resource patches per surface: si -> Array[{n, at, a, c, cells, y?}].
+var map_resource_patches := {}
+var _map_resources_dirty := {}
 ## The trains on the map's surface (`mtr`), six numbers per carriage: x, y (1/256 tile),
 ## orientation (1/1000 turn), length, width (1/256 tile), colour 0xRRGGBB.
 var map_trains := PackedInt32Array()
+## Carriages of the train hit by the latest `pick` reply ([x, y, o, len, w, ...]), empty if not a train.
+var last_pick_cars := PackedInt32Array()
+## Each carriage's entity prototype id (`mtr` `lp`, one per six numbers of map_trains; empty from an
+## older bridge), for its minimap_representation.
+var map_train_protos := PackedInt32Array()
+## The other vehicles the map sees (`mtr` `v`: cars, tanks, spidertrons), six numbers each: x, y
+## (1/256 tile), orientation (1/1000 turn), length, width (1/256 tile), entity prototype id.
+var map_vehicles := PackedInt32Array()
+## Entity prototype id -> name (set by factorio_ui.gd from the world's prototypes), for the map's
+## vehicle pictures; unset: "".
+var entity_name: Callable = Callable()
 ## What radars cover on the map's surface (`mtr` `cov`): a square of chunks per working radar.
 ## With the ground round the character (COVERED_RADIUS) the rest of the map is dimmed, as Factorio's.
 var map_coverage: Array[Rect2i] = []
@@ -236,6 +270,7 @@ var map_coverage_known := false
 var map_coverage_all := false
 const COVERED_RADIUS := 96.0
 var _map_train_parts := PackedInt32Array()
+var _map_train_proto_parts := PackedInt32Array()
 var _map_trains_asked := -1000000
 ## Every roboport of the force on a surface (`mrp`, H13), for the map's logistic layer and what
 ## counts as seen (a chunk whose centre lies in a construction area, as the mod counts it):
@@ -289,6 +324,8 @@ var map_si := 0
 ## carriage's train id.
 var trains := {}
 var train_of_unit := {}
+## Rolling stock unit -> player-set Color from `tr` optional 8th element `cols` (Q20).
+var stock_colors: Dictionary = {}
 
 ## The `guns` message: [[gun, ammo, magazines], ...] per gun slot ("" when empty), and the selected
 ## slot (1-based).
@@ -316,7 +353,9 @@ var _territory_parts: Array = []
 ## (its electricity, H20: {"e" joules in its buffer, "b" the buffer's size, "mx" / "mn" its max. and
 ## min. consumption in watts}), "rn" (a roboport's linked roboports, H14: [Vector2 tiles, ...]),
 ## "inv" (what is inside, I2: [[role, [[item, count, quality], ...]], ...]), "pr", "ps", "bn" (a
-## craft's progress, its rate a second and the fuel left, I26, thousandths), "at" (msec read)}.
+## craft's progress, its rate a second and the fuel left, I26, thousandths), "fseg" ([fluid, amount,
+## capacity, temp] of its connected fluid segment), "fl" (local boxes for crafters), "cs" (effective
+## speed in thousandths), "ms" (duration per craft), "st" (crafter state), "at" (msec read)}.
 var hover_info := {}
 var _hinfo_q := 0
 ## L6: the resource patch under the mouse on the map (`rpatch`): {"n" name, "a" amount summed, "c" how many, "y"?
@@ -329,9 +368,29 @@ var _patch_tile := Vector2i(1 << 30, 1 << 30)
 ## entity (prevents flooding the server when sweeping across machines while staying instant when
 ## the previous answer has arrived).
 const HINFO_PENDING_MSEC := 120
+const HINFO_RETRY_MSEC := 350
+## Per-unit client `hinfo` cache & sweep/running pacing (`--hover-cache=off` restores uncached requests).
+static var hover_cache := Switches.on("--hover-cache")
+const HINFO_CACHE_MAX := 512
+const HINFO_FRESH_MSEC := 1000
+const HINFO_RUN_FRESH_MSEC := 5000
+const HINFO_CACHE_MAX_AGE_MSEC := 30000
+const HINFO_RUN_MIN_MSEC := 150
+const HINFO_SWEEP_WINDOW_MSEC := 250
+const HINFO_SWEEP_BURST := 3
+const HINFO_SWEEP_PACE_MSEC := 100
 var _hinfo_unit := 0
 var _hinfo_msec := -100000
 var _hinfo_pending := false
+var _hinfo_sent_q := 0
+var _hinfo_sent_msec := -100000
+var _hinfo_cache: Dictionary = {}
+var _hinfo_cache_q: Dictionary = {}
+var _hinfo_cache_sig: Dictionary = {}
+var _hinfo_cache_order: Array[int] = []
+var _hinfo_burst_times: Array[int] = []
+var hinfo_cache_hits := 0
+var hinfo_requests_sent := 0
 ## The clipboard while pasting (`clip`): [{"p" (proto id), "at" (Vector2 tiles from its centre), "d"}].
 var clipboard: Array = []
 ## Blueprints and planners: exchange strings, the libraries, undo entries, qualities (planner_model.gd).
@@ -470,6 +529,23 @@ var pings: Array = []
 const PING_SECONDS := 6.0
 
 var _craftable := {}  # recipe -> count, from `craftable`
+var _nat: Object = null
+var _recipes_nat_dirty := true
+static var _static_nat_obj: Object = null
+
+
+func _ensure_nat() -> bool:
+	if _nat == null:
+		if NativeLibrary.ensure() and ClassDB.class_exists(&"MapLayersNative"):
+			_nat = ClassDB.instantiate(&"MapLayersNative")
+	return _nat != null
+
+
+static func _static_nat() -> Object:
+	if _static_nat_obj == null:
+		if NativeLibrary.ensure() and ClassDB.class_exists(&"MapLayersNative"):
+			_static_nat_obj = ClassDB.instantiate(&"MapLayersNative")
+	return _static_nat_obj
 var _raw_cache := {}  # recipe -> total_raw()'s answer
 var _raw_by_product := {}  # item -> the hand recipe that makes it
 const RAW_DEPTH := 32
@@ -532,8 +608,15 @@ func handle(msg: Dictionary) -> bool:
 				# The icons of blueprints, books and planners, drawn over the item (slot.gd).
 				for e in Wire.array(msg.get("ic")):
 					var at := int(e[0]) - 1 if e is Array and e.size() >= 2 else -1
+					# (a third 1: an upgrade planner's targets, Q3x; `--upgrade-icons=old` leaves them off)
+					if at >= 0 and upgrade_icons_old and e.size() >= 3:
+						continue
 					if at >= 0 and at < main_slots.size() and not (main_slots[at] as Dictionary).is_empty():
-						main_slots[at]["icons"] = Wire.array(e[1])
+						var icons := Wire.array(e[1])
+						main_slots[at]["icons"] = icons
+						var it := str((main_slots[at] as Dictionary).get("item", ""))
+						if it != "" and not _item_icons.has(it):
+							_item_icons[it] = icons
 				inventory_arrived.emit()
 				if later:
 					_inventory_later()
@@ -563,6 +646,7 @@ func handle(msg: Dictionary) -> bool:
 			var list = _gather(msg)
 			if list != null:
 				_rdet = list
+				recipes_rev += 1
 				_apply_recipe_details()
 		"craftable":
 			_craftable.clear()
@@ -570,7 +654,16 @@ func handle(msg: Dictionary) -> bool:
 				if entry is Array and entry.size() >= 2:
 					_craftable[str(entry[0])] = int(entry[1])
 			if not _rdet.is_empty():
-				_apply_recipe_details()
+				if recipes.is_empty():
+					_apply_recipe_details()
+				else:
+					for r: Dictionary in recipes:
+						var cr := int(_craftable.get(r["name"], 0))
+						r["server_craftable"] = cr
+						r["craftable"] = cr
+					_recipes_nat_dirty = true
+					_update_craftable()
+					recipes_changed.emit()
 		"cq":
 			var progress := int(msg.get("pr", 0)) / 1000.0
 			var entries: Array = []
@@ -582,50 +675,59 @@ func handle(msg: Dictionary) -> bool:
 		"techs":
 			var list = _gather(msg)
 			if list != null:
-				techs.clear()
-				for r in list:
-					if r is Array and r.size() >= 8:
-						techs[str(r[0])] = {
-							"order": str(r[1]), "prerequisites": Wire.array(r[2]), "ingredients": Wire.array(r[3]),
-							"count": int(r[4]), "seconds": float(r[5]), "state": int(r[6]), "trigger": str(r[7]),
-							"effects": [], "level": 1, "max_level": 1, "trigger_detail": [], "saved": 0.0, "formula": "",
-						}
-						if r.size() >= 14:
-							var t: Dictionary = techs[str(r[0])]
-							t["effects"] = Wire.array(r[8])
-							t["level"] = int(r[9])
-							t["max_level"] = int(r[10])
-							t["trigger_detail"] = Wire.array(r[11])
-							t["saved"] = int(r[12]) / 1000.0
-							t["formula"] = str(r[13])
-						techs[str(r[0])]["essential"] = int(r[14]) == 1 if r.size() >= 15 else true
-						# Effects the bridge left out to keep a giant record sendable (a recycling
-						# technology with thousands of modded recipes).
-						techs[str(r[0])]["effects_more"] = int(r[15]) if r.size() >= 16 else 0
+				techs = UiCore.get_instance().ui_parse_techs(list)
 				techs_rev += 1
 				research_changed.emit()
 		"chart":
 			if not _shown_surface(msg):
 				return true
+			var si := int(msg.get("si", shown_surface()))
 			var chunk := Vector2i(int(msg.get("cx", 0)), int(msg.get("cy", 0)))
 			var n := int(msg.get("n", 0))
 			# `same`: the picture held (its stamp named in the request) is still the chunk's; pollution and
 			# the overlay come as they are now.
 			map_chart_same = msg.has("same")
+			map_chart_preserved = false
 			if not map_chart_same:
-				var pal := Wire.array(msg.get("pal"))
-				var px := Wire.array(msg.get("px"))
-				# Made on the bridge's parsing thread when the message was read (message_decode.gd).
-				var image: Image = msg.get("_img") if msg.get("_img") is Image else null
-				if image == null and n > 0 and px.size() == n * n:
-					image = chart_image(n, pal, px)
-				map_charts[chunk] = image
-				var stamps: Dictionary = map_stamps.get(int(msg.get("si", shown_surface())), {})
-				if image != null and msg.has("st"):
-					stamps[chunk] = int(msg["st"])
-					map_stamps[int(msg.get("si", shown_surface()))] = stamps
+				var inc_res := 32 / n if n > 0 else 0
+				var inc_st := int(msg["st"]) if msg.has("st") else -1
+				var stamps: Dictionary = map_stamps.get(si, {})
+				var res_map: Dictionary = map_stamp_res.get(si, {})
+				var prev_res := int(res_map.get(chunk, 0))
+				var prev_st := int(stamps.get(chunk, -1))
+				if n > 0 and prev_res > 0 and inc_res > prev_res and inc_st >= 0 and prev_st == inc_st:
+					map_chart_preserved = true
 				else:
-					stamps.erase(chunk)
+					var pal := Wire.array(msg.get("pal"))
+					var px := Wire.array(msg.get("px"))
+					# Made on the bridge's parsing thread when the message was read (message_decode.gd).
+					var image: Image = msg.get("_img") if msg.get("_img") is Image else null
+					if image == null and n > 0 and px.size() == n * n:
+						image = chart_image(n, pal, px)
+					map_charts[chunk] = image
+					if image != null and inc_st >= 0:
+						stamps[chunk] = inc_st
+						res_map[chunk] = inc_res
+						map_stamps[si] = stamps
+						map_stamp_res[si] = res_map
+					else:
+						stamps.erase(chunk)
+						res_map.erase(chunk)
+				if n > 0 and not map_chart_preserved:
+					var rc_list := Wire.array(msg.get("rc"))
+					var si_rc: Dictionary = map_resource_cells.get(si, {})
+					var rc_changed := false
+					if rc_list.is_empty():
+						if si_rc.erase(chunk):
+							rc_changed = true
+					else:
+						var copied: Array = rc_list.duplicate(true)
+						if si_rc.get(chunk) != copied:
+							si_rc[chunk] = copied
+							map_resource_cells[si] = si_rc
+							rc_changed = true
+					if rc_changed:
+						mark_resources_dirty(si)
 			if msg.has("pol"):
 				map_pollution[chunk] = int(msg["pol"])
 			else:
@@ -798,30 +900,15 @@ func handle(msg: Dictionary) -> bool:
 				qi += 2
 			robot_cargo_rev += 1
 		"tr":
-			trains.clear()
-			train_of_unit.clear()
-			for r in Wire.array(msg.get("l")):
-				if r is Array and r.size() >= 7:
-					var id := int(r[0])
-					var units: Array = []
-					for u in Wire.array(r[6]):
-						units.append(int(u))
-						train_of_unit[int(u)] = id
-					trains[id] = {"state": str(r[1]), "manual": int(r[2]) == 1, "speed": int(r[3]) / 1000.0,
-						"station": int(r[4]), "dest": str(r[5]), "carriages": units}
+			var tr_res: Dictionary = UiCore.get_instance().ui_parse_tr(Wire.array(msg.get("l")))
+			trains = tr_res["trains"]
+			train_of_unit = tr_res["train_of_unit"]
+			stock_colors = tr_res["stock_colors"]
 			trains_changed.emit()
 		"trl":
 			var list = _gather(msg)
 			if list != null:
-				trains_overview.clear()
-				for r in list:
-					if r is Array and r.size() >= 13:
-						trains_overview.append({"id": int(r[0]), "state": str(r[1]), "manual": int(r[2]) == 1, "stop": str(r[3]),
-							"group": str(r[4]), "carriages": int(r[5]), "unit": int(r[6]),
-							"position": Vector2(int(r[7]), int(r[8])) / 256.0, "si": int(r[9]), "speed": int(r[10]) / 1000.0,
-							"cargo": Wire.array(r[11]), "fluid": Wire.array(r[12]), "dist": int(r[13]) if r.size() >= 14 else -1,
-							"route": Wire.array(r[14]).map(func(n) -> String: return str(n)) if r.size() >= 16 else [],
-							"route_n": int(r[15]) if r.size() >= 16 else -1})
+				trains_overview = UiCore.get_instance().ui_parse_trl(list)
 				trains_overview_changed.emit()
 		"tra":
 			var by_name := {}
@@ -833,11 +920,7 @@ func handle(msg: Dictionary) -> bool:
 		"tsl":
 			var stations = _gather(msg)
 			if stations != null:
-				stations_overview.clear()
-				for r in stations:
-					if r is Array and r.size() >= 8:
-						stations_overview.append({"si": int(r[0]), "name": str(r[1]), "stops": int(r[2]), "trains": int(r[3]),
-							"limit": int(r[4]), "unlimited": int(r[5]), "circuit_limit": int(r[6]), "disabled": int(r[7])})
+				stations_overview = UiCore.get_instance().ui_parse_tsl(stations)
 				stations_known = true
 				stations_overview_changed.emit()
 		"tpath":
@@ -876,6 +959,9 @@ func handle(msg: Dictionary) -> bool:
 		"unghost":
 			unghost_answered.emit(int(msg.get("q", 0)), int(msg.get("n", 0)))
 		"pick":
+			last_pick_cars.clear()
+			for v in Wire.array(msg.get("cars")):
+				last_pick_cars.append(int(v))
 			picked.emit(int(msg.get("q", 0)), int(msg.get("u", 0)), int(msg.get("p", 0)),
 				Vector2i(int(msg.get("x", 0)), int(msg.get("y", 0))))
 		"mrp":
@@ -898,84 +984,18 @@ func handle(msg: Dictionary) -> bool:
 		"msearch":
 			map_search_answered.emit(msg)
 		"hinfo":
-			if int(msg.get("q", 0)) == _hinfo_q:
+			var msg_q := int(msg.get("q", 0))
+			var msg_u := int(msg.get("u", 0))
+			if msg_q == _hinfo_sent_q or msg_q == _hinfo_q:
 				_hinfo_pending = false
-				var info := {"u": int(msg.get("u", 0)), "m": []}
-				# L11: a pipe's pipeline extent and limit, and whether it is overextended; L6: a resource's amount.
-				if msg.get("pl") is Array and (msg["pl"] as Array).size() >= 2:
-					info["pl"] = [int(msg["pl"][0]), int(msg["pl"][1])]
-				if msg.has("ox"):
-					info["ox"] = 1
-				if msg.has("ra"):
-					info["ra"] = int(msg["ra"])
-				if msg.get("eff") is Dictionary:
-					var eff := {}
-					for k in msg["eff"]:
-						eff[str(k)] = int(msg["eff"][k])
-					info["eff"] = eff
-				for r in Wire.array(msg.get("m")):
-					if r is Array and r.size() >= 2:
-						info["m"].append([str(r[0]), int(r[1]), str(r[2]) if r.size() >= 3 else "normal"])
-				for k in ["b", "n", "de"]:
-					if msg.has(k):
-						info[k] = int(msg[k])
-				if msg.has("rn"):
-					var links: Array = []
-					var flat := Wire.array(msg["rn"])
-					for i in range(0, flat.size() - 1, 2):
-						links.append(Vector2(int(flat[i]), int(flat[i + 1])) / 256.0)
-					info["rn"] = links
-				if msg.get("el") is Dictionary:
-					var el := {}
-					for k in ["e", "b", "mx", "mn"]:
-						el[k] = float(msg["el"].get(k, 0.0))
-					info["el"] = el
-				# I2: what is inside, [[role, [[item, count, quality], ...]], ...]
-				var inv: Array = []
-				for rec in Wire.array(msg.get("inv")):
-					if rec is Array and rec.size() >= 2:
-						var items: Array = []
-						for it in Wire.array(rec[1]):
-							if it is Array and it.size() >= 2:
-								items.append([str(it[0]), int(it[1]), str(it[2]) if it.size() >= 3 else "normal"])
-						if not items.is_empty():
-							inv.append([str(rec[0]), items])
-				if not inv.is_empty():
-					info["inv"] = inv
-				# I26: progress and fuel for the panel's bars, and when they were read
-				for k in ["pr", "ps", "bn"]:
-					if msg.has(k):
-						info[k] = int(msg[k])
-				# J15: a crafter's ingredients and products a second, {i, o}: [[type, name, thousandths], ...]
-				if msg.get("io") is Dictionary:
-					var io := {}
-					for k in ["i", "o"]:
-						var rows: Array = []
-						for r in Wire.array(msg["io"].get(k)):
-							if r is Array and r.size() >= 3:
-								rows.append([str(r[0]), str(r[1]), int(r[2])])
-						io[k] = rows
-					info["io"] = io
-				if msg.has("fl"):
-					var fl: Array = []
-					for box in Wire.array(msg["fl"]):
-						if box is Dictionary:
-							var bd: Dictionary = box
-							var fname := str(bd.get("fluid", ""))
-							if fname != "":
-								fl.append({
-									"fluid": fname,
-									"amount": int(bd.get("amount", 0)),
-									"capacity": int(bd.get("capacity", 0)),
-									"temperature": int(bd.get("temperature", 15)),
-								})
-					if not fl.is_empty():
-						info["fl"] = fl
-				if msg.get("ln") is Dictionary:
-					info["ln"] = (msg["ln"] as Dictionary).duplicate(true)
-				info["at"] = Time.get_ticks_msec()
+			var want_now: bool = msg_q == _hinfo_q or (msg_u != 0 and msg_u == _hinfo_unit and int(hover_info.get("u", 0)) != msg_u)
+			if want_now:
+				var info := _parse_hinfo_msg(msg)
+				_store_hinfo_cache(msg_u, msg_q, info)
 				hover_info = info
 				hover_info_changed.emit()
+			elif hover_cache and msg_u != 0 and msg_q > 0 and msg_q == _hinfo_sent_q:
+				_store_hinfo_cache(msg_u, msg_q, _parse_hinfo_msg(msg))
 		"cmdr":
 			if _answered_early.erase(int(msg.get("id", 0))):
 				return true  # answered when it was read
@@ -1001,6 +1021,7 @@ func handle(msg: Dictionary) -> bool:
 			if int(msg.get("si", 0)) == shown_surface():
 				if int(msg.get("part", 1)) == 1:
 					_map_train_parts.clear()
+					_map_train_proto_parts.clear()
 					if msg.has("cov"):
 						var cov := Wire.array(msg.get("cov"))
 						map_coverage.clear()
@@ -1011,8 +1032,15 @@ func handle(msg: Dictionary) -> bool:
 						map_coverage_all = int(msg.get("all", 0)) == 1
 				for v in Wire.array(msg.get("l")):
 					_map_train_parts.append(int(v))
+				for v in Wire.array(msg.get("lp")):
+					_map_train_proto_parts.append(int(v))
 				if int(msg.get("part", 1)) >= int(msg.get("parts", 1)):
 					map_trains = _map_train_parts.duplicate()
+					# (An older bridge sends no `lp`: then none, not a list out of step with the carriages.)
+					map_train_protos = _map_train_proto_parts.duplicate() if _map_train_proto_parts.size() * 6 == map_trains.size() else PackedInt32Array()
+					map_vehicles.clear()
+					for v in Wire.array(msg.get("v")):
+						map_vehicles.append(int(v))
 					map_trains_changed.emit()
 		"bp", "bp_ok", "bpl", "hist", "quals":
 			planners.handle(msg)
@@ -1086,17 +1114,7 @@ func handle(msg: Dictionary) -> bool:
 			stats_received.emit(str(msg.get("kind", "item")), int(msg.get("prec", 2)), Wire.array(msg.get("l")))
 		"eq":
 			var kind := str(msg.get("kind", "char"))
-			var g := {"unit": int(msg.get("u", 0)), "w": int(msg.get("w", 0)), "h": int(msg.get("h", 0)), "equipment": [],
-				"shield": int(msg.get("sh", 0)), "max_shield": int(msg.get("msh", 0)), "battery": float(msg.get("bat", 0)),
-				"max_battery": float(msg.get("mbat", 0)), "power": float(msg.get("gen", 0)), "movement": int(msg.get("mv", 0)) / 1000.0,
-				"inventory": int(msg.get("inv", 0)), "movement_on": int(msg.get("mvon", 1)) == 1, "night_vision": int(msg.get("nv", 0)) == 1,
-				"roboport_on": int(msg.get("rb", -1))}
-			for r in Wire.array(msg.get("l")):
-				if r is Array and r.size() >= 11:
-					g["equipment"].append({"name": str(r[0]), "x": int(r[1]), "y": int(r[2]), "w": int(r[3]), "h": int(r[4]),
-						"quality": str(r[5]), "energy": float(r[6]), "max_energy": float(r[7]), "shield": float(r[8]),
-						"max_shield": float(r[9]), "ghost": int(r[10]) == 1})
-			grids[kind] = g
+			grids[kind] = UiCore.get_instance().ui_parse_eq(msg)
 			equipment_changed.emit(kind)
 		"dead":
 			var at = Vector2(int(msg["x"]), int(msg["y"])) / 256.0 if msg.has("x") else null
@@ -1267,9 +1285,11 @@ func set_inventory_totals(list: Array) -> void:
 func set_inventory_slots(slots: Array, size: int, later := false) -> void:
 	var had_slots := has_slots
 	has_slots = true
-	var out := _slot_dicts(slots)
-	while out.size() < size:
-		out.append({})
+	var out: Array
+	if _ensure_nat():
+		out = _nat.call("slot_dicts_from_protocol", slots, size)
+	else:
+		out = UiCore.get_instance().ui_slot_dicts(slots, size)
 	_set_slots(out, had_slots, later)
 
 
@@ -1303,20 +1323,10 @@ func flush_inventory() -> void:
 
 ## [{"item", "count", "quality"?} or {}, ...] from the protocol's slot list.
 static func _slot_dicts(slots: Array) -> Array:
-	var out: Array = []
-	for entry in slots:
-		if entry is Array and entry.size() >= 2 and str(entry[0]) != "" and int(entry[1]) > 0:
-			var d := {"item": str(entry[0]), "count": int(entry[1])}
-			if entry.size() >= 3:
-				d["quality"] = str(entry[2])
-			if entry.size() >= 4 and int(entry[3]) >= 0:
-				d["freshness"] = int(entry[3]) / 1000.0  # spoiling items (Gleba): 1 fresh, 0 about to spoil
-			if entry.size() >= 5:
-				d["durability"] = int(entry[4]) / 1000.0  # K13: a worn tool (a repair pack): what is left of its top one
-			out.append(d)
-		else:
-			out.append({})
-	return out
+	var snat := _static_nat()
+	if snat != null:
+		return snat.call("slot_dicts_from_protocol", slots, 0)
+	return UiCore.get_instance().ui_slot_dicts(slots)
 
 
 ## Moves the stack in slot `from_slot` (1-based) of `from_role` to `to_slot` of `to_role`, like a
@@ -1383,6 +1393,9 @@ var hover_owner: Control = null
 
 
 func set_hover_items(owner: Control, key: String, items: Array) -> void:
+	if not Slot.hover_highlight:
+		clear_hover_items()
+		return
 	var d := {}
 	for it in items:
 		if str(it) != "":
@@ -1423,67 +1436,27 @@ func main_highlight_until(index: int) -> int:
 	return until if until > Time.get_ticks_msec() else 0
 
 
-static func _slot_item_key(s: Dictionary) -> String:
-	var q := str(s.get("quality", ""))
-	if q == "":
-		q = "normal"
-	return "%s\t%s" % [str(s.get("item", "")), q]
-
-
 func _set_slots(slots: Array, track_highlights := false, later := false) -> void:
-	if track_highlights:
-		var now := Time.get_ticks_msec()
-		var before_totals := {}
-		var old_active := {}
-		for i in main_slots.size():
-			var os: Variant = main_slots[i]
-			if os is Dictionary and not (os as Dictionary).is_empty():
-				var old_d: Dictionary = os
-				var key := _slot_item_key(old_d)
-				before_totals[key] = int(before_totals.get(key, 0)) + int(old_d.get("count", 0))
-				if i < main_highlights.size() and main_highlights[i] > now:
-					old_active[key] = maxi(int(old_active.get(key, 0)), main_highlights[i])
-		var after_totals := {}
-		for s in slots:
-			if s is Dictionary and not (s as Dictionary).is_empty():
-				var d: Dictionary = s
-				var key := _slot_item_key(d)
-				after_totals[key] = int(after_totals.get(key, 0)) + int(d.get("count", 0))
-		var increased := {}
-		for key in after_totals:
-			if int(after_totals[key]) > int(before_totals.get(key, 0)):
-				increased[key] = true
-		var next_highlights: Array[int] = []
-		next_highlights.resize(slots.size())
-		var expire := now + 1000
-		for i in slots.size():
-			var s: Variant = slots[i]
-			if not (s is Dictionary) or (s as Dictionary).is_empty():
-				next_highlights[i] = 0
-				continue
-			var d: Dictionary = s
-			var key := _slot_item_key(d)
-			var same_pos := i < main_slots.size() and main_slots[i] is Dictionary and not (main_slots[i] as Dictionary).is_empty() and _slot_item_key(main_slots[i] as Dictionary) == key
-			var old_c := int((main_slots[i] as Dictionary).get("count", 0)) if same_pos else 0
-			var new_c := int(d.get("count", 0))
-			var old_exp := main_highlights[i] if same_pos and i < main_highlights.size() and main_highlights[i] > now else 0
-			if increased.has(key):
-				next_highlights[i] = expire if (not same_pos or new_c > old_c) else old_exp
-			elif same_pos and new_c == old_c:
-				next_highlights[i] = old_exp
-			else:
-				next_highlights[i] = int(old_active.get(key, 0))
-		main_highlights = next_highlights
-	else:
-		main_highlights = []
-		main_highlights.resize(slots.size())
-		main_highlights.fill(0)
+	_item_icons.clear()
+	if _ensure_nat():
+		var now_ms := Time.get_ticks_msec() if track_highlights else 0
+		var res_nat: Array = _nat.call("diff_inventory_slots", main_slots, main_highlights, slots, track_highlights, now_ms)
+		counts = res_nat[0]
+		main_highlights.assign(res_nat[1])
+		main_slots = slots
+		_shown = []
+		if later:
+			return
+		_update_craftable()
+		inventory_arrived.emit()
+		inventory_changed.emit()
+		return
+	var res: Dictionary = UiCore.get_instance().ui_diff_slots(main_slots, PackedInt32Array(main_highlights),
+		slots, track_highlights, Time.get_ticks_msec())
+	main_highlights.assign(res["highlights"])
 	main_slots = slots
 	_shown = []
-	counts.clear()
-	for s in slots:
-		if not s.is_empty():
-			counts[s["item"]] = int(counts.get(s["item"], 0)) + int(s["count"])
+	counts = res["counts"]
 	if later:
 		return  # the caller says inventory_arrived and queues the rest (slots_coalesce)
 	_update_craftable()
@@ -1494,6 +1467,8 @@ func _set_slots(slots: Array, track_highlights := false, later := false) -> void
 ## The icons of the first stack of a blueprint, book or planner in the main inventory ([] for
 ## none): what the quickbar shows over it.
 func icons_of(item: String) -> Array:
+	if slots_refresh_lean:
+		return _item_icons.get(item, [])
 	for s in main_slots:
 		if s is Dictionary and str(s.get("item", "")) == item and s.has("icons"):
 			return s["icons"]
@@ -1547,32 +1522,13 @@ func shown_stack_at(index: int) -> Dictionary:
 ## The stack Factorio's cursor refills from when the held stack runs out (J3, L7): the first of the
 ## item in the held quality, else the first of it, in `slots`; 1-based, 0 for none.
 static func refill_slot(slots: Array, item: String, quality := "normal") -> int:
-	var other := 0
-	for i in slots.size():
-		var s = slots[i]
-		if not (s is Dictionary) or str(s.get("item", "")) != item or int(s.get("count", 0)) <= 0:
-			continue
-		if str(s.get("quality", "normal")) == quality:
-			return i + 1
-		if other == 0:
-			other = i + 1
-	return other
+	return UiCore.get_instance().ui_refill_slot(slots, item, quality)
 
 
 ## The quality the bridge builds when `wanted` is asked for (building.lua pick_quality): that one
 ## while the slots hold the item in it, else normal, else the first by name.
 static func built_quality(slots: Array, item: String, wanted: String) -> String:
-	var have := {}
-	for s in slots:
-		if s is Dictionary and str(s.get("item", "")) == item and int(s.get("count", 0)) > 0:
-			have[str(s.get("quality", "normal"))] = true
-	if have.has(wanted) or have.is_empty():
-		return wanted
-	if have.has("normal"):
-		return "normal"
-	var names := have.keys()
-	names.sort()
-	return str(names[0])
+	return UiCore.get_instance().ui_built_quality(slots, item, wanted)
 
 
 ## [main_slots with `_spent` taken off, the hand's slot after it, ...]: each build comes off the
@@ -1582,32 +1538,7 @@ static func built_quality(slots: Array, item: String, wanted: String) -> String:
 func _spend_from_slots() -> Array:
 	if not _shown.is_empty() and int(_shown[2]) == _spent_hand and str(_shown[3]) == _spent_held and str(_shown[4]) == _spent_quality:
 		return _shown
-	var out := main_slots.duplicate()
-	var hand := _spent_hand
-	if hand > out.size() or (hand > 0 and str((out[hand - 1] as Dictionary).get("item", "")) != _spent_held):
-		# The inventory heard has that stack gone already: the hand is on the next one (_check_hand).
-		hand = refill_slot(out, _spent_held, _spent_quality) if _spent_hand > 0 else 0
-	for item in _spent:
-		var name := str(item)
-		var mine := name == _spent_held and _spent_hand > 0
-		var left := int(_spent[item])
-		while left > 0:
-			var q := built_quality(out, name, _spent_quality if mine else "normal")
-			var at := refill_slot(out, name, q)
-			if mine and hand > 0 and str((out[hand - 1] as Dictionary).get("quality", "normal")) == q:
-				at = hand
-			if at == 0:
-				break
-			var st: Dictionary = (out[at - 1] as Dictionary).duplicate()
-			var k := mini(left, int(st.get("count", 0)))
-			if k <= 0:
-				break
-			st["count"] = int(st["count"]) - k
-			left -= k
-			out[at - 1] = st if int(st["count"]) > 0 else {}
-			if mine and at == hand and int(st["count"]) <= 0:
-				hand = refill_slot(out, name, _spent_quality)
-	_shown = [out, hand, _spent_hand, _spent_held, _spent_quality]
+	_shown = UiCore.get_instance().ui_spend_from_slots(main_slots, _spent, _spent_hand, _spent_held, _spent_quality)
 	return _shown
 
 
@@ -1699,11 +1630,13 @@ func set_recipe_list(names: Array) -> void:
 		var name := str(n)
 		out.append(_details[name] if _details.has(name) else _recipe({"name": name}))
 	recipes = out
+	recipes_rev += 1
 	_raw_cache.clear()
 	_raw_by_product.clear()
 	_update_groups(_group_order)
 	if not groups.is_empty():  # without details, keep the mod's order
 		recipes.sort_custom(_recipe_before)
+	_recipes_nat_dirty = true
 	_update_craftable()
 	recipes_changed.emit()
 
@@ -1719,12 +1652,14 @@ func set_recipe_details(list: Array, group_order: Array = []) -> void:
 		_details[r["name"]] = r
 		out.append(r)
 	recipes = out
+	recipes_rev += 1
 	_raw_cache.clear()
 	_raw_by_product.clear()
 	_group_order = group_order.duplicate()
 	_update_groups(_group_order)
 	if not groups.is_empty():  # without details, keep the mod's order
 		recipes.sort_custom(_recipe_before)
+	_recipes_nat_dirty = true
 	_update_craftable()
 	recipes_changed.emit()
 
@@ -1751,33 +1686,12 @@ func recipe(name: String) -> Dictionary:
 func total_raw(name: String, given: Dictionary = {}) -> Dictionary:
 	if _raw_cache.has(name):
 		return _raw_cache[name]
-	var out := {"time": 0.0, "items": {}, "expanded": false, "too_complex": false}
-	_makers()
-	# A recipe the character can't craft (an assembler's, J14) from its details given.
-	var r := recipe(name)
-	if r.is_empty() or (r["ingredients"] as Array).is_empty():
-		r = given
-	# Only once its ingredients are known: a tooltip opened before the recipe's Factoriopedia page came
-	# (recipe_info's {"name"} alone) kept an empty answer, and no Total raw, until the recipes changed.
-	if not r.is_empty() and not (r.get("ingredients", []) as Array).is_empty():
-		_add_raw(r, 1.0, out, [name])
+	var out: Dictionary = UiCore.get_instance().ui_total_raw(name, recipes, given, RAW_DEPTH)
+	var valid := bool(out.get("_valid", false))
+	out.erase("_valid")
+	if valid:
 		_raw_cache[name] = out
 	return out
-
-
-## The hand recipe that makes each item (one product), an item's own recipe first.
-func _makers() -> Dictionary:
-	if _raw_by_product.is_empty():
-		for r in recipes:
-			if not bool(r.get("hand", true)):
-				continue
-			var products: Array = r["products"]
-			if products.size() == 1 and products[0] is Array and float(products[0][1]) > 0.0 and not r["ingredients"].is_empty():
-				var made := str(products[0][0])
-				# An item's own recipe wins over another that makes it.
-				if not _raw_by_product.has(made) or r["name"] == made:
-					_raw_by_product[made] = r
-	return _raw_by_product
 
 
 ## J16: the ingredients of one craft the character can't get: neither held nor hand-craftable from
@@ -1785,38 +1699,7 @@ func _makers() -> Dictionary:
 ## from plates in the inventory isn't short). Taken in order from one pool, so ingredients made of
 ## the same plates share them. {item: how many are left for it}.
 func short_ingredients(r: Dictionary) -> Dictionary:
-	var pool := counts.duplicate()
-	var out := {}
-	for ing in r.get("ingredients", []):
-		if not (ing is Array and ing.size() >= 2):
-			continue
-		var item := str(ing[0])
-		var left := int(pool.get(item, 0))
-		if not _supply(item, float(ing[1]), pool, [str(r.get("name", ""))]):
-			out[item] = left
-	return out
-
-
-## Takes `amount` of an item from `pool`, hand-crafting what is missing from the rest of it; false
-## (the pool untouched) when it can't.
-func _supply(item: String, amount: float, pool: Dictionary, path: Array) -> bool:
-	var have := float(pool.get(item, 0))
-	if have >= amount:
-		pool[item] = have - amount
-		return true
-	var maker: Dictionary = _makers().get(item, {})
-	if maker.is_empty() or path.has(maker["name"]) or path.size() >= RAW_DEPTH:
-		return false
-	var made := float(maker["products"][0][1])
-	var crafts := ceilf((amount - have) / made)
-	var trial := pool.duplicate()
-	trial[item] = 0.0
-	for ing in maker["ingredients"]:
-		if ing is Array and ing.size() >= 2 and not _supply(str(ing[0]), float(ing[1]) * crafts, trial, path + [maker["name"]]):
-			return false
-	trial[item] = crafts * made - (amount - have)  # what the crafts make over the need
-	pool.merge(trial, true)
-	return true
+	return UiCore.get_instance().ui_short_ingredients(r, recipes, counts, RAW_DEPTH)
 
 
 ## A recipe's details for its tooltip: the hand recipe's, else (an assembler's recipe, J14) from its
@@ -1831,23 +1714,6 @@ func recipe_info(name: String) -> Dictionary:
 		return r if not r.is_empty() else {"name": name}
 	return {"name": name, "energy": float(d.get("time", -1.0)), "ingredients": _pairs(Wire.array(d.get("ing"))),
 		"products": _pairs(Wire.array(d.get("prod")))}
-
-
-func _add_raw(r: Dictionary, crafts: float, out: Dictionary, path: Array) -> void:
-	out["time"] = float(out["time"]) + maxf(0.0, float(r.get("energy", 0.0))) * crafts
-	for ing in r.get("ingredients", []):
-		if not (ing is Array and ing.size() >= 2):
-			continue
-		var item := str(ing[0])
-		var amount := float(ing[1]) * crafts
-		var maker: Dictionary = _raw_by_product.get(item, {})
-		if maker.is_empty():
-			out["items"][item] = float(out["items"].get(item, 0.0)) + amount
-		elif path.has(maker["name"]) or path.size() >= RAW_DEPTH:
-			out["too_complex"] = true
-		else:
-			out["expanded"] = true
-			_add_raw(maker, amount / float(maker["products"][0][1]), out, path + [maker["name"]])
 
 
 func _recipe(d: Dictionary) -> Dictionary:
@@ -1896,62 +1762,42 @@ func _update_groups(order: Array) -> void:
 ## How many of each recipe the inventory has ingredients for (when the mod didn't say), counting
 ## direct ingredients only.
 func _update_craftable() -> void:
-	for r in recipes:
-		if not bool(r.get("hand", true)):
-			r["craftable"] = 0
-			continue
-		if r["server_craftable"] >= 0 or r["ingredients"].is_empty():
-			r["craftable"] = r["server_craftable"]
-			continue
-		var n := NO_LIMIT
-		for ing in r["ingredients"]:
-			if ing is Array and ing.size() >= 2 and int(ing[1]) > 0:
-				n = mini(n, count_of(str(ing[0])) / int(ing[1]))
-		r["craftable"] = n if n != NO_LIMIT else -1
+	if _ensure_nat():
+		if _recipes_nat_dirty:
+			_recipes_nat_dirty = false
+			_nat.call("set_recipes_table", recipes)
+		_nat.call("recount_craftable", recipes, counts, NO_LIMIT)
+		return
+	UiCore.get_instance().ui_update_craftable(recipes, counts)
 
 
 ## `rdet` records -> set_recipe_details, with the `craftable` counts. Subgroups sort by their
 ## own order string first, as in Factorio's crafting grid; groups by theirs.
 func _apply_recipe_details() -> void:
-	var list: Array = []
-	var group_orders := {}
-	for r in _rdet:
-		if not (r is Array and r.size() >= 10):
-			continue
-		group_orders[str(r[3])] = str(r[4])
-		list.append({
-			"name": str(r[0]), "energy": float(r[1]), "categories": Wire.array(r[2]), "group": str(r[3]),
-			"subgroup": "%s %s" % [str(r[6]), str(r[5])], "order": str(r[7]),
-			"ingredients": _pairs(Wire.array(r[8])), "products": _pairs(Wire.array(r[9])),
-			"craftable": int(_craftable.get(str(r[0]), 0)),
-		})
-	var order: Array = group_orders.keys()
-	order.sort_custom(func(a, b) -> bool: return group_orders[a] < group_orders[b])
-	set_recipe_details(list, order)
+	var res: Dictionary = UiCore.get_instance().ui_apply_recipe_details(_rdet, _craftable, hand_categories, _group_order)
+	_details.merge(res["details"], true)
+	recipes = res["recipes"]
+	groups = res["groups"]
+	_group_order = res["group_order"]
+	_raw_cache.clear()
+	_raw_by_product.clear()
+	_recipes_nat_dirty = true
+	_update_craftable()
+	recipes_changed.emit()
 
 
 ## Machine prototype names that can craft recipe `r` (deduplicated in category order), from
 ## `rdet.cm`, falling back to already-cached Factoriopedia recipe data if `cm` is empty.
 func made_in(r: Dictionary) -> Array[String]:
+	var pedia_made_in: Array = []
+	if category_machines.is_empty():
+		var rname := str(r.get("name", ""))
+		var pkey := "recipe/%s" % rname
+		if rname != "" and pedia_pages.has(pkey):
+			pedia_made_in = Wire.array(pedia_data("recipe", rname).get("made_in"))
+	var res: PackedStringArray = UiCore.get_instance().ui_made_in(Wire.array(r.get("categories")), category_machines, pedia_made_in)
 	var out: Array[String] = []
-	var seen := {}
-	for cat in Wire.array(r.get("categories")):
-		for m in Wire.array(category_machines.get(str(cat), [])):
-			var ms := str(m)
-			if ms != "" and not seen.has(ms):
-				seen[ms] = true
-				out.append(ms)
-	if not category_machines.is_empty():
-		return out
-	var rname := str(r.get("name", ""))
-	var pkey := "recipe/%s" % rname
-	if rname != "" and pedia_pages.has(pkey):
-		var pd := pedia_data("recipe", rname)
-		for m in Wire.array(pd.get("made_in")):
-			var ms := str(m)
-			if ms != "" and not seen.has(ms):
-				seen[ms] = true
-				out.append(ms)
+	out.assign(res)
 	return out
 
 
@@ -1982,15 +1828,7 @@ func craft(name: String, n: int) -> void:
 ## shown but not yet seen by the game will take. A craft needing intermediates waits for the game:
 ## only the game knows what it queues in front of it.
 func _craftable_now(r: Dictionary, n: int) -> int:
-	var taken := {}
-	for p in _pending_crafts:
-		for ing in recipe(str(p["recipe"]))["ingredients"]:
-			taken[str(ing[0])] = float(taken.get(str(ing[0]), 0.0)) + float(ing[1]) * int(p["count"])
-	var can := n
-	for ing in r["ingredients"]:
-		if ing is Array and ing.size() >= 2 and float(ing[1]) > 0.0:
-			can = mini(can, floori((count_of(str(ing[0])) - float(taken.get(str(ing[0]), 0.0))) / float(ing[1])))
-	return can
+	return UiCore.get_instance().ui_craftable_now(r, n, _pending_crafts, recipes, counts)
 
 
 func _predict_craft(name: String, n: int) -> void:
@@ -2019,33 +1857,17 @@ func _server_craft_count(name: String) -> int:
 func expire_predicted_crafts() -> void:
 	if _pending_crafts.is_empty():
 		return
-	var now := Time.get_ticks_msec()
-	var kept: Array = []
-	for p in _pending_crafts:
-		if now - int(p["at"]) < PREDICTED_CRAFT_MS and _last_cq_tick <= int(p["tick"]) + PREDICTED_CRAFT_TICKS \
-				and _server_craft_count(str(p["recipe"])) <= int(p["base"]):
-			kept.append(p)
+	var kept: Array = UiCore.get_instance().ui_expire_predicted_crafts(_pending_crafts, _server_queue,
+		Time.get_ticks_msec(), _last_cq_tick, PREDICTED_CRAFT_TICKS, PREDICTED_CRAFT_MS)
 	if kept.size() != _pending_crafts.size():
 		_pending_crafts = kept
 		_show_craft_queue()
 
 
 func _show_craft_queue() -> void:
-	var entries := _server_queue.duplicate()
-	for p in _pending_crafts:
-		var last: Dictionary = entries[-1] if not entries.is_empty() and entries[-1] is Dictionary else {}
-		if str(last.get("recipe", "")) == str(p["recipe"]):
-			# Factorio adds to the last entry when it is the same recipe.
-			last = last.duplicate()
-			last["count"] = int(last.get("count", 0)) + int(p["count"])
-			entries[-1] = last
-		else:
-			entries.append({"recipe": str(p["recipe"]), "count": int(p["count"]), "progress": 0.0, "predicted": true})
-	craft_queue = entries
-	craft_queue_size = 0
-	for e in entries:
-		if e is Dictionary:
-			craft_queue_size += int(e.get("count", 1))
+	var res: Array = UiCore.get_instance().ui_build_craft_queue(_server_queue, _pending_crafts)
+	craft_queue = res[0]
+	craft_queue_size = int(res[1])
 	queue_changed.emit()
 
 
@@ -2147,27 +1969,12 @@ func pin_record(p: int, index: int, rec: Dictionary) -> void:
 
 ## Whether two record pins name the same record (where it is: its library and place).
 static func same_record(a: Dictionary, b: Dictionary) -> bool:
-	if str(a.get("src", "")) != str(b.get("src", "")) or a.is_empty():
-		return false
-	if str(a.get("src", "")) == "mine":
-		return Wire.array(a.get("path")).map(func(v: Variant) -> int: return int(v)) == Wire.array(b.get("path")).map(func(v: Variant) -> int: return int(v))
-	return int(a.get("ix", 0)) == int(b.get("ix", 0))
+	return UiCore.get_instance().ui_same_record(a, b)
 
 
 ## `qb`'s `rec` list as quickbar_recs.
 static func _recs_of(list: Variant) -> Dictionary:
-	var out := {}
-	for r in Wire.array(list):
-		if not (r is Dictionary) or int((r as Dictionary).get("i", 0)) < 1:
-			continue
-		var d := {"src": str(r.get("src", "")), "item": str(r.get("item", "")), "label": str(r.get("label", "")),
-			"ic": Wire.array(r.get("ic"))}
-		if d["src"] == "mine":
-			d["path"] = Wire.array(r.get("path")).map(func(v: Variant) -> int: return int(v))
-		else:
-			d["ix"] = int(r.get("ix", 0))
-		out[int(r["i"])] = d
-	return out
+	return UiCore.get_instance().ui_recs_of(list)
 
 
 ## Shows quickbar page p (1-10; Shift+1-0, page chooser) in the top row, the page in use. Only the mod keeps
@@ -2236,10 +2043,7 @@ func grid(kind: String) -> Dictionary:
 
 ## The equipment covering a cell of a grid, or {}.
 func equipment_at(kind: String, cell: Vector2i) -> Dictionary:
-	for e in grid(kind).get("equipment", []):
-		if cell.x >= e["x"] and cell.x < e["x"] + e["w"] and cell.y >= e["y"] and cell.y < e["y"] + e["h"]:
-			return e
-	return {}
+	return UiCore.get_instance().ui_equipment_at(grid(kind).get("equipment", []), cell)
 
 
 func _grid_command(t: String, kind: String, fields: Dictionary) -> void:
@@ -2286,21 +2090,9 @@ func respawn() -> void:
 ## The other players to draw on the map of surface `si`: [[position (tiles), heading, colour,
 ## name], ...], in the colour and with the name the players list (`pl`) gives them.
 func others_on(si: int) -> Array:
-	var out: Array = []
 	if not map_players or si == 0 or si != other_players_si:
-		return out
-	for index in other_players:
-		if int(index) == me_player:
-			continue
-		var at: Array = other_players[index]
-		var color := Color(0.869, 0.5, 0.130)
-		var name := ""
-		for p in players:
-			if int(p["index"]) == int(index):
-				color = p["color"]
-				name = str(p["name"])
-		out.append([at[0], at[1], color, name])
-	return out
+		return []
+	return UiCore.get_instance().ui_others_on(other_players, players, me_player)
 
 
 ## A player by their character's unit, or {}.
@@ -2330,7 +2122,7 @@ func set_craft_queue(entries: Array) -> void:
 ## whether it is on or not, so they show at once (0.1.1's client sent `alt`); the chests' contents,
 ## which no record carries, the bridge reads only while it is on (`altc`, J6).
 func set_alt_mode(on: bool) -> void:
-	Bridge.set_alt_contents(on)
+	Bridge.set_alt_contents(on, not Switches.has("--alt-toggle-fast=off"))
 
 
 ## A line in the game's chat.
@@ -2510,6 +2302,7 @@ func set_inserter(unit: int, filters = null, mode := "", use := -1, stack := -1,
 		cmd["use"] = use
 	if stack >= 0:
 		cmd["st"] = stack
+	invalidate_hover_info(unit)
 	Bridge.send(cmd)
 
 
@@ -2523,15 +2316,18 @@ func set_splitter(unit: int, input := "", output := "", filter = null) -> void:
 		cmd["o"] = output
 	if filter is String:
 		cmd["f"] = filter
+	invalidate_hover_info(unit)
 	Bridge.send(cmd)
 
 
 ## A chest's limit bar: how many slots machines may use.
 func set_bar(unit: int, n: int) -> void:
+	invalidate_hover_info(unit)
 	Bridge.send({"t": "set_bar", "u": unit, "n": n})
 
 
 func set_switch(unit: int, on: bool) -> void:
+	invalidate_hover_info(unit)
 	Bridge.send({"t": "set_switch", "u": unit, "on": 1 if on else 0})
 
 
@@ -2558,6 +2354,7 @@ func set_speaker(unit: int, settings: Dictionary) -> void:
 
 ## A pump's fluid filter ("" none).
 func set_pump(unit: int, fluid: String) -> void:
+	invalidate_hover_info(unit)
 	Bridge.send({"t": "set_pump", "u": unit, "f": fluid})
 
 
@@ -2569,11 +2366,13 @@ func set_targets(unit: int, targets = null, ignore := -1) -> void:
 		cmd["l"] = targets
 	if ignore >= 0:
 		cmd["ign"] = ignore
+	invalidate_hover_info(unit)
 	Bridge.send(cmd)
 
 
 ## The open entity's circuit or logistic connection settings ({field: value}, gui.cc's fields).
 func set_circuit(unit: int, fields: Dictionary) -> void:
+	invalidate_hover_info(unit)
 	Bridge.send({"t": "set_cc", "u": unit, "f": fields})
 
 
@@ -2649,22 +2448,11 @@ func set_character_switches(on: bool, trash_unrequested: bool) -> void:
 
 ## [[item, min, max, quality?], ...] from the wire into dictionaries.
 static func _requests(v) -> Array:
-	var out: Array = []
-	for r in Wire.array(v):
-		if r is Array and r.size() >= 3:
-			out.append({"item": str(r[0]), "min": int(r[1]), "max": int(r[2]), "quality": str(r[3]) if r.size() >= 4 else "normal"})
-	return out
+	return UiCore.get_instance().ui_parse_requests(v)
 
 
 static func _request_list(requests: Array) -> Array:
-	var out: Array = []
-	for r in requests:
-		if r is Dictionary:
-			var rec: Array = [str(r.get("item", "")), int(r.get("min", 0)), int(r.get("max", -1))]
-			if str(r.get("quality", "normal")) != "normal":
-				rec.append(str(r["quality"]))
-			out.append(rec)
-	return out
+	return UiCore.get_instance().ui_pack_request_list(requests)
 
 
 # --- trains ----------------------------------------------------------------------------------
@@ -2821,18 +2609,133 @@ func request_map(from_chunk: Vector2i, to_chunk: Vector2i, tiles_per_pixel := 4)
 		"res": tiles_per_pixel}
 	if map_si > 0:
 		cmd["si"] = map_si
-	# h: the stamps of the pictures held in the area (a bridge before them ignores it and sends pictures).
+	# h: the stamps of the pictures held in the area at equal or finer resolution than requested.
 	var stamps: Dictionary = map_stamps.get(shown_surface(), {})
+	var res_map: Dictionary = map_stamp_res.get(shown_surface(), {})
 	if not stamps.is_empty():
 		var h: Array = []
 		for y in range(from_chunk.y, to_chunk.y + 1):
 			for x in range(from_chunk.x, to_chunk.x + 1):
-				var st = stamps.get(Vector2i(x, y))
-				if st != null:
+				var c := Vector2i(x, y)
+				var st = stamps.get(c)
+				var cached_res := int(res_map.get(c, 0))
+				if st != null and (cached_res <= 0 or cached_res <= tiles_per_pixel):
 					h.append([x, y, st])
 		if not h.is_empty():
 			cmd["h"] = h
 	Bridge.send(cmd)
+
+
+func mark_resources_dirty(si: int) -> void:
+	_map_resources_dirty[si] = true
+	map_resources_changed.emit()
+
+
+func get_map_resource_patches(si := -1) -> Array:
+	if si < 0:
+		si = shown_surface()
+	if bool(_map_resources_dirty.get(si, false)):
+		_rebuild_resource_patches(si)
+	return map_resource_patches.get(si, [])
+
+
+func _rebuild_resource_patches(si: int) -> void:
+	_map_resources_dirty.erase(si)
+	var by_chunk: Dictionary = map_resource_cells.get(si, {})
+	if by_chunk.is_empty():
+		map_resource_patches.erase(si)
+		return
+	var by_name: Dictionary = {}
+	for chunk_v in by_chunk:
+		var list_v: Variant = by_chunk[chunk_v]
+		if not (list_v is Array):
+			continue
+		var list: Array = list_v
+		for row_v in list:
+			if not (row_v is Array):
+				continue
+			var row: Array = row_v
+			if row.size() < 8:
+				continue
+			var rname := str(row[0])
+			var cell := Vector2i(int(row[1]), int(row[2]))
+			var a := int(row[3])
+			var c := int(row[4])
+			var sr := maxi(1, int(row[5]))
+			var fx := float(row[6])
+			var fy := float(row[7])
+			var has_y := row.size() >= 9
+			var yv := int(row[8]) if has_y else 0
+			var name_cells: Dictionary = by_name.get(rname, {})
+			if name_cells.has(cell):
+				var prev: Array = name_cells[cell]
+				prev[0] = int(prev[0]) + a
+				prev[1] = int(prev[1]) + c
+				prev[2] = maxi(int(prev[2]), sr)
+				prev[3] = float(prev[3]) + fx * c
+				prev[4] = float(prev[4]) + fy * c
+				if has_y:
+					prev[5] = true
+					prev[6] = int(prev[6]) + yv
+			else:
+				name_cells[cell] = [a, c, sr, fx * c, fy * c, has_y, yv]
+			by_name[rname] = name_cells
+	var out: Array = []
+	for rname_v in by_name:
+		var rname := str(rname_v)
+		var cells: Dictionary = by_name[rname]
+		var seen: Dictionary = {}
+		for start_v in cells:
+			var start: Vector2i = start_v
+			if seen.has(start):
+				continue
+			seen[start] = true
+			var stack: Array = [start]
+			var total_a := 0
+			var total_c := 0
+			var total_wx := 0.0
+			var total_wy := 0.0
+			var has_y := false
+			var total_y := 0
+			var p_cells: Array = []
+			while not stack.is_empty():
+				var cur: Vector2i = stack.pop_back()
+				p_cells.append(cur)
+				var entry: Array = cells[cur]
+				total_a += int(entry[0])
+				total_c += int(entry[1])
+				total_wx += float(entry[3])
+				total_wy += float(entry[4])
+				if bool(entry[5]):
+					has_y = true
+					total_y += int(entry[6])
+				var span := maxi(1, ceili(float(entry[2]) / 8.0))
+				for dy in range(-span, span + 1):
+					for dx in range(-span, span + 1):
+						var nxt := Vector2i(cur.x + dx, cur.y + dy)
+						if cells.has(nxt) and not seen.has(nxt):
+							seen[nxt] = true
+							stack.append(nxt)
+			if total_c > 0:
+				var at := Vector2(total_wx / (256.0 * total_c), total_wy / (256.0 * total_c))
+				var patch: Dictionary = {
+					"n": rname,
+					"at": at,
+					"a": total_a,
+					"c": total_c,
+					"cells": p_cells,
+				}
+				if has_y:
+					patch["y"] = total_y
+				out.append(patch)
+	var by_amount := func(p1: Dictionary, p2: Dictionary) -> bool:
+		var w1 := int(p1.get("y", p1.get("a", 0)))
+		var w2 := int(p2.get("y", p2.get("a", 0)))
+		if w1 != w2:
+			return w1 > w2
+		return str(p1["n"]) < str(p2["n"])
+	out.sort_custom(by_amount)
+	map_resource_patches[si] = out
 
 
 ## The surface the map shows: `si` from map_surfaces, or 0 for the character's.
@@ -2847,6 +2750,8 @@ func set_map_surface(si: int) -> void:
 	map_overlays.clear()
 	map_tags.clear()
 	map_trains.clear()
+	map_train_protos.clear()
+	map_vehicles.clear()
 	map_coverage.clear()
 	map_coverage_known = false
 	map_coverage_all = false
@@ -2868,6 +2773,8 @@ func set_character_surface(si: int) -> void:
 		map_overlays.clear()
 		map_tags.clear()
 		map_trains.clear()
+		map_train_protos.clear()
+		map_vehicles.clear()
 		map_coverage.clear()
 		map_coverage_known = false
 		map_coverage_all = false
@@ -2875,6 +2782,7 @@ func set_character_surface(si: int) -> void:
 		map_trains_changed.emit()
 	# Joined (perhaps another game) or moved: the roboports are listed again when next needed.
 	if not same:
+		invalidate_hover_info(0)
 		_roboports.clear()
 		_roboport_parts.clear()
 		_roboports_asked.clear()
@@ -2921,18 +2829,8 @@ func set_roboports(si: int, l: PackedInt32Array) -> void:
 	var old: Dictionary = _roboports.get(si, {})
 	if not old.is_empty() and old["l"] == l:
 		return
-	var at := {}
-	var chunks := {}
-	for i in range(0, l.size() - 3, 4):
-		at[Vector2i(l[i], l[i + 1])] = true
-		var x := l[i] / 256.0
-		var y := l[i + 1] / 256.0
-		var r := l[i + 3] / 256.0
-		# Chunks whose centre (32 c + 16) lies within r of the roboport on both axes.
-		for cx in range(ceili((x - r - 16.0) / 32.0), floori((x + r - 16.0) / 32.0) + 1):
-			for cy in range(ceili((y - r - 16.0) / 32.0), floori((y + r - 16.0) / 32.0) + 1):
-				chunks[Vector2i(cx, cy)] = true
-	_roboports[si] = {"l": l, "at": at, "chunks": chunks}
+	var cov: Dictionary = UiCore.get_instance().ui_roboport_chunks(l)
+	_roboports[si] = {"l": l, "at": cov["at"], "chunks": cov["chunks"]}
 	roboports_version += 1
 	roboports_changed.emit()
 
@@ -2979,16 +2877,9 @@ func ask_map_trains() -> void:
 ## character's surface) see this chunk. Until the mod has said where its radars are, everything
 ## counts as seen.
 func chunk_covered(chunk: Vector2i, character_at: Vector2) -> bool:
-	if not map_coverage_known or map_coverage_all:
-		return true
-	if map_si == 0 and (Vector2(chunk) * 32.0 + Vector2(16, 16)).distance_to(character_at) <= COVERED_RADIUS + 16.0:
-		return true
-	if roboport_covers(shown_surface(), chunk):
-		return true
-	for r in map_coverage:
-		if r.has_point(chunk):
-			return true
-	return false
+	var robo_chunks: Dictionary = _roboports.get(shown_surface(), {}).get("chunks", {})
+	return UiCore.get_instance().ui_chunk_covered(chunk, character_at, map_si, map_coverage_known,
+		map_coverage_all, map_coverage, robo_chunks)
 
 
 ## Whether the territories (`terr`) are on the surface the map shows: they are the world's surface's,
@@ -3022,38 +2913,232 @@ func _shown_surface(msg: Dictionary) -> bool:
 ## The borders of territories given as flat chunk lists ([x1, y1, x2, y2, ...] each): every side of
 ## a territory's chunk whose neighbour isn't in the same territory, as a segment in tiles.
 static func territory_borders(territories: Array) -> PackedVector2Array:
-	var out := PackedVector2Array()
-	var sides := [[Vector2i(0, -1), Vector2(0, 0), Vector2(1, 0)], [Vector2i(1, 0), Vector2(1, 0), Vector2(1, 1)],
-		[Vector2i(0, 1), Vector2(0, 1), Vector2(1, 1)], [Vector2i(-1, 0), Vector2(0, 0), Vector2(0, 1)]]
-	for t in territories:
-		var flat := Wire.array(t)
-		var mine := {}
+	return UiCore.get_instance().ui_territory_borders(territories)
+
+
+func _parse_hinfo_msg(msg: Dictionary) -> Dictionary:
+	var info := {"u": int(msg.get("u", 0)), "m": []}
+	# L11: a pipe's pipeline extent and limit, and whether it is overextended; L6: a resource's amount.
+	if msg.get("pl") is Array and (msg["pl"] as Array).size() >= 2:
+		info["pl"] = [int(msg["pl"][0]), int(msg["pl"][1])]
+	if msg.has("ox"):
+		info["ox"] = 1
+	if msg.get("fseg") is Array and (msg["fseg"] as Array).size() >= 3:
+		var raw_fseg: Array = msg["fseg"]
+		info["fseg"] = [str(raw_fseg[0]), int(raw_fseg[1]), int(raw_fseg[2]),
+			int(raw_fseg[3]) if raw_fseg.size() >= 4 else 15]
+	if msg.has("ra"):
+		info["ra"] = int(msg["ra"])
+	if msg.get("eff") is Dictionary:
+		var eff := {}
+		for k in msg["eff"]:
+			eff[str(k)] = int(msg["eff"][k])
+		info["eff"] = eff
+	for r in Wire.array(msg.get("m")):
+		if r is Array and r.size() >= 2:
+			info["m"].append([str(r[0]), int(r[1]), str(r[2]) if r.size() >= 3 else "normal"])
+	for k in ["b", "n", "de"]:
+		if msg.has(k):
+			info[k] = int(msg[k])
+	if msg.has("rn"):
+		var links: Array = []
+		var flat := Wire.array(msg["rn"])
 		for i in range(0, flat.size() - 1, 2):
-			mine[Vector2i(int(flat[i]), int(flat[i + 1]))] = true
-		for c: Vector2i in mine:
-			for side in sides:
-				if not mine.has(c + (side[0] as Vector2i)):
-					out.append((Vector2(c) + (side[1] as Vector2)) * 32.0)
-					out.append((Vector2(c) + (side[2] as Vector2)) * 32.0)
-	return out
+			links.append(Vector2(int(flat[i]), int(flat[i + 1])) / 256.0)
+		info["rn"] = links
+	if msg.get("el") is Dictionary:
+		var el := {}
+		for k in ["e", "b", "mx", "mn"]:
+			el[k] = float(msg["el"].get(k, 0.0))
+		info["el"] = el
+	# I2: what is inside, [[role, [[item, count, quality], ...]], ...]
+	var inv: Array = []
+	for rec in Wire.array(msg.get("inv")):
+		if rec is Array and rec.size() >= 2:
+			var items: Array = []
+			for it in Wire.array(rec[1]):
+				if it is Array and it.size() >= 2:
+					items.append([str(it[0]), int(it[1]), str(it[2]) if it.size() >= 3 else "normal"])
+			if not items.is_empty():
+				inv.append([str(rec[0]), items])
+	if not inv.is_empty():
+		info["inv"] = inv
+	# I26: progress and fuel for the panel's bars, and when they were read
+	for k in ["pr", "ps", "bn", "cs", "ms", "finished", "hp", "maxhp", "rawq", "pollution", "kills", "dr", "nb", "pflow", "lc_id"]:
+		if msg.has(k):
+			info[k] = int(msg[k])
+	if msg.get("pw") is Dictionary:
+		var pw := {}
+		var raw_pw: Dictionary = msg["pw"]
+		for k in ["out", "max", "e", "b", "in", "sol"]:
+			if raw_pw.has(k):
+				pw[k] = float(raw_pw[k])
+		if not pw.is_empty():
+			info["pw"] = pw
+	if msg.get("temp") is Array and (msg["temp"] as Array).size() >= 2:
+		var raw_temp: Array = msg["temp"]
+		if raw_temp.size() >= 3:
+			info["temp"] = [int(raw_temp[0]), int(raw_temp[1]), int(raw_temp[2])]
+		else:
+			info["temp"] = [int(raw_temp[0]), int(raw_temp[1])]
+	if msg.get("held") is Array and (msg["held"] as Array).size() >= 2:
+		var raw_held: Array = msg["held"]
+		if str(raw_held[0]) != "" and int(raw_held[1]) > 0:
+			info["held"] = [str(raw_held[0]), int(raw_held[1]), str(raw_held[2]) if raw_held.size() >= 3 else "normal"]
+	for k in ["reason", "last"]:
+		if msg.get(k) is String and msg[k] != "":
+			info[k] = str(msg[k])
+	if msg.get("st") in ["working", "idle", "power", "full"]:
+		info["st"] = str(msg["st"])
+	# J15: a crafter's ingredients and products a second, {i, o}: [[type, name, thousandths], ...]
+	if msg.get("io") is Dictionary:
+		var io := {}
+		for k in ["i", "o"]:
+			var rows: Array = []
+			for r in Wire.array(msg["io"].get(k)):
+				if r is Array and r.size() >= 3:
+					rows.append([str(r[0]), str(r[1]), int(r[2])])
+			io[k] = rows
+		info["io"] = io
+	if msg.has("fl"):
+		var fl: Array = []
+		for box in Wire.array(msg["fl"]):
+			if box is Dictionary:
+				var bd: Dictionary = box
+				var fname := str(bd.get("fluid", ""))
+				if fname != "":
+					fl.append({
+						"fluid": fname,
+						"amount": int(bd.get("amount", 0)),
+						"capacity": int(bd.get("capacity", 0)),
+						"temperature": int(bd.get("temperature", 15)),
+					})
+					if bd.get("role") in ["input", "output"]:
+						fl.back()["role"] = str(bd["role"])
+		if not fl.is_empty():
+			info["fl"] = fl
+	if msg.get("ln") is Dictionary:
+		info["ln"] = (msg["ln"] as Dictionary).duplicate(true)
+	for k in ["recq", "pf", "hi", "bay", "lt", "sig", "lbl"]:
+		if msg.get(k) is String and (msg[k] != "" or k == "bay"):
+			info[k] = str(msg[k])
+	for k in ["rk", "md", "ag", "ac", "en", "ins", "ts", "plat", "rad", "tur", "mine", "cb", "lp", "sw", "dp", "spk"]:
+		if msg.get(k) is Dictionary:
+			info[k] = (msg[k] as Dictionary).duplicate(true)
+	for k in ["ip", "la", "slots", "ug"]:
+		if msg.get(k) is Array:
+			info[k] = (msg[k] as Array).duplicate(true)
+	info["at"] = Time.get_ticks_msec()
+	return info
 
 
-## Asks the mod about the machine or beacon under the mouse (G12): at once when it is a new one
-## (capped at one in-flight request until answered or HINFO_PENDING_MSEC elapses), then about once
-## a second while it stays, as beacons and modules come and go.
+func invalidate_hover_info(unit := 0) -> void:
+	if unit == 0:
+		_hinfo_cache.clear()
+		_hinfo_cache_q.clear()
+		_hinfo_cache_sig.clear()
+		_hinfo_cache_order.clear()
+		_hinfo_burst_times.clear()
+		return
+	_hinfo_cache.erase(unit)
+	_hinfo_cache_q.erase(unit)
+	_hinfo_cache_sig.erase(unit)
+	if _hinfo_unit == unit:
+		_hinfo_unit = 0
+
+
+func _store_hinfo_cache(unit: int, q: int, info: Dictionary) -> void:
+	if not hover_cache or unit == 0:
+		return
+	if _hinfo_cache_q.has(unit) and q > 0 and q < int(_hinfo_cache_q[unit]):
+		return
+	if not _hinfo_cache.has(unit):
+		_hinfo_cache_order.append(unit)
+	_hinfo_cache[unit] = info
+	_hinfo_cache_q[unit] = maxi(q, int(_hinfo_cache_q.get(unit, 0)))
+	while _hinfo_cache.size() > HINFO_CACHE_MAX and not _hinfo_cache_order.is_empty():
+		var oldest: int = _hinfo_cache_order.pop_front()
+		if not _hinfo_cache.has(oldest):
+			continue
+		_hinfo_cache.erase(oldest)
+		_hinfo_cache_q.erase(oldest)
+		_hinfo_cache_sig.erase(oldest)
+
+
+func _hinfo_ups_mult() -> int:
+	if not hover_cache:
+		return 1
+	var mult: int = clampi(1 + maxi(0, int(Bridge.update_rate)), 1, 4)
+	if Bridge.work_budget is Dictionary and (int(Bridge.work_budget.get("over", 0)) >= 5
+			or (Bridge.work_budget.has("b") and int(Bridge.work_budget.get("b", 300)) <= 120)):
+		mult = maxi(mult, 2)
+	return mult
+
+
+## Asks the mod about the machine or beacon under the mouse (G12): serves a cached entry instantly
+## when available, refreshes in the background when stale (stale-while-revalidate), paces sweeps
+## and running hovers, and widens TTLs when bridge UPS pressure rises.
 func ask_hover_info(unit: int, proto_id: int, fixed: Vector2i) -> void:
+	ask_hover_info_ex(unit, proto_id, fixed, false, 0)
+
+
+func ask_hover_info_ex(unit: int, proto_id: int, fixed: Vector2i, running := false, extra_sig := 0) -> void:
 	var now := Time.get_ticks_msec()
-	if unit == _hinfo_unit and now - _hinfo_msec < 1000:
+	var ups_mult := _hinfo_ups_mult()
+	var fresh_ms: int = (HINFO_RUN_FRESH_MSEC if running else HINFO_FRESH_MSEC) * ups_mult
+	if hover_cache and unit != 0 and _hinfo_cache.has(unit):
+		if extra_sig != 0 and _hinfo_cache_sig.has(unit) and int(_hinfo_cache_sig[unit]) != extra_sig:
+			_hinfo_cache.erase(unit)
+			_hinfo_cache_q.erase(unit)
+			_hinfo_cache_sig.erase(unit)
+			if _hinfo_unit == unit:
+				_hinfo_unit = 0
+		else:
+			var cached: Dictionary = _hinfo_cache[unit]
+			var age: int = now - int(cached.get("at", -1000000))
+			if age <= HINFO_CACHE_MAX_AGE_MSEC:
+				if extra_sig != 0 and not _hinfo_cache_sig.has(unit):
+					_hinfo_cache_sig[unit] = extra_sig
+				var bumped_q := false
+				if int(hover_info.get("u", 0)) != unit:
+					hover_info = cached
+					hinfo_cache_hits += 1
+					if unit != _hinfo_unit and _hinfo_pending:
+						_hinfo_q += 1
+						bumped_q = true
+				if age < fresh_ms:
+					if unit != _hinfo_unit:
+						_hinfo_unit = unit
+						if not bumped_q:
+							_hinfo_q += 1
+					return
+	var have_answer := int(hover_info.get("u", 0)) == unit
+	if unit == _hinfo_unit and now - _hinfo_msec < (fresh_ms if have_answer else HINFO_RETRY_MSEC):
 		return
 	if unit != _hinfo_unit:
 		if int(hover_info.get("u", 0)) != unit:
 			hover_info = {}
-		if _hinfo_pending and now - _hinfo_msec < HINFO_PENDING_MSEC:
+		if _hinfo_pending and now - _hinfo_sent_msec < HINFO_PENDING_MSEC:
 			return
+		if hover_cache:
+			if running and now - _hinfo_sent_msec < HINFO_RUN_MIN_MSEC * ups_mult:
+				return
+			if ups_mult > 1:
+				var keep_from := now - HINFO_SWEEP_WINDOW_MSEC
+				while not _hinfo_burst_times.is_empty() and _hinfo_burst_times[0] < keep_from:
+					_hinfo_burst_times.pop_front()
+				if _hinfo_burst_times.size() >= HINFO_SWEEP_BURST and now - _hinfo_sent_msec < HINFO_SWEEP_PACE_MSEC * ups_mult:
+					return
+				_hinfo_burst_times.append(now)
+	if extra_sig != 0 and hover_cache:
+		_hinfo_cache_sig[unit] = extra_sig
 	_hinfo_unit = unit
 	_hinfo_msec = now
+	_hinfo_sent_msec = now
 	_hinfo_pending = true
 	_hinfo_q += 1
+	_hinfo_sent_q = _hinfo_q
+	hinfo_requests_sent += 1
 	Bridge.send({"t": "hinfo", "q": _hinfo_q, "u": unit, "p": proto_id, "x": fixed.x, "y": fixed.y})
 
 
@@ -3103,13 +3188,7 @@ func clear_patch() -> void:
 
 ## Whether a tile is one of the shown patch's (its outline rows).
 static func patch_has(patch: Dictionary, tile: Vector2i) -> bool:
-	for row in patch.get("o", []):
-		if not (row is Array) or row.size() < 3 or int(row[0]) != tile.y:
-			continue
-		for i in range(1, row.size() - 1, 2):
-			if tile.x >= int(row[i]) and tile.x < int(row[i]) + int(row[i + 1]):
-				return true
-	return false
+	return UiCore.get_instance().ui_patch_has(patch, tile)
 
 
 func unghost(position: Vector2) -> int:
@@ -3123,10 +3202,12 @@ func unghost(position: Vector2) -> int:
 
 ## A click or hover on the map: asks the mod which building, train or vehicle is under `position` (tiles) on the
 ## map's surface, within `radius` tiles; `picked` carries the answer. Returns the request's id.
-func pick(position: Vector2, radius: float) -> int:
+func pick(position: Vector2, radius: float, map_only := false) -> int:
 	_pick_q += 1
 	var cmd := {"t": "pick", "q": _pick_q, "x": roundi(position.x * 256), "y": roundi(position.y * 256),
 		"r": roundi(radius * 256)}
+	if map_only:
+		cmd["map"] = 1
 	if map_si > 0:
 		cmd["si"] = map_si
 	Bridge.send(cmd)

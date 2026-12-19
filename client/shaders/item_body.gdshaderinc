@@ -36,6 +36,9 @@ void vertex() {
 	if (belt_base == -2) {
 		bool hide = (f3d_belt_clock < INSTANCE_CUSTOM.w);
 		vec3 o = MODEL_MATRIX[3].xyz;
+		if (!hide && v2_far_owns(o.xz)) {
+			hide = true;
+		}
 		if (!hide && !belt_lod_all_variants && belt_variants > 1
 				&& int(floor(mod(INSTANCE_CUSTOM.x, 128.0) + 0.5)) != belt_variant) {
 			hide = true;

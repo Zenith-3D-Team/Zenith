@@ -3,7 +3,7 @@ shader_type spatial;
 // atlas of its variants side by side. INSTANCE_CUSTOM is (u start, u width, v height, unused).
 // Plants on the "object" layer (Gleba's) are cards standing up and turned to the camera around the
 // vertical, cut out here; the ones lying flat are blended (decorative_flat.gdshader).
-render_mode cull_disabled, shadows_disabled;
+render_mode cull_disabled;
 
 #include "res://shaders/ground_height.gdshaderinc"
 #include "res://shaders/decorative_grass.gdshaderinc"

@@ -157,8 +157,13 @@ func _run() -> void:
 			var s := FarChunks.State.new()
 			t0 = Time.get_ticks_usec()
 			var recs: Array = cv.entities.values()
-			if FarChunks.collect_cache and far.fill_from_lists(cv, s):
-				recs = cv.draw_lists.far_slow
+			if FarChunks.collect_cache:
+				var job: Array = far._lists_job(cv, s)
+				if not job.is_empty():
+					var nat: RefCounted = job[0]
+					nat.call("run")
+					FarChunks._put_lists(s, nat, job[1])
+					recs = cv.draw_lists.far_slow
 			for rec in recs:
 				far._gather(cv, s, rec)
 			tf += Time.get_ticks_usec() - t0
@@ -182,8 +187,13 @@ func _run() -> void:
 			var s := FarChunks.State.new()
 			t0 = Time.get_ticks_usec()
 			var recs: Array = cv.entities.values()
-			if FarChunks.collect_cache and far.fill_from_lists(cv, s):
-				recs = cv.draw_lists.far_slow
+			if FarChunks.collect_cache:
+				var job: Array = far._lists_job(cv, s)
+				if not job.is_empty():
+					var nat: RefCounted = job[0]
+					nat.call("run")
+					FarChunks._put_lists(s, nat, job[1])
+					recs = cv.draw_lists.far_slow
 			for rec in recs:
 				far._gather(cv, s, rec)
 			t_fg += Time.get_ticks_usec() - t0

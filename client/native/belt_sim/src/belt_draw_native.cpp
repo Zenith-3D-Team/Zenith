@@ -3468,6 +3468,8 @@ void BeltDrawNative::_gauges() {
 void BeltDrawNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_sim", "sim"), &BeltDrawNative::set_sim);
 	ClassDB::bind_method(D_METHOD("set_item_max_yaw", "yaw"), &BeltDrawNative::set_item_max_yaw);
+	ClassDB::bind_method(D_METHOD("set_band_hyst", "hyst"), &BeltDrawNative::set_band_hyst);
+	ClassDB::bind_method(D_METHOD("get_band_hyst"), &BeltDrawNative::get_band_hyst);
 	ClassDB::bind_method(D_METHOD("set_small_pages", "on"), &BeltDrawNative::set_small_pages);
 	ClassDB::bind_method(D_METHOD("set_curve_blend", "blend"), &BeltDrawNative::set_curve_blend);
 	ClassDB::bind_method(D_METHOD("get_curve_blend"), &BeltDrawNative::get_curve_blend);

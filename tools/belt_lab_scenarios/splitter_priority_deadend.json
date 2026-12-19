@@ -1,0 +1,73 @@
+{
+  "name": "splitter_priority_deadend",
+  "description": "Backed-up splitter with mined output at t=24 and verified motionless afterwards (uses --belt-v2-patch=off baseline; pass --switches \"--belt-v2-patch=on\" to reproduce post-mine stale drawn items or --set \"splitters.sp1.in_prio=left\" for the input priority's squeeze into the full outputs' back (127), which Factorio 2.1 does too: measured by tools/belt_live/v2/inprio_measure.py; its 4 drawn backward steps are the game's own 0.19-tile jump from the input's end to the output's back)",
+  "engine": "v2",
+  "switches": ["--belt-v2-patch=off"],
+  "ticks": 180,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "belts": [
+    {
+      "id": "in_top",
+      "from": [0, 0],
+      "to": [4, 0],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": [
+        { "item": "copper", "pos0": 13 },
+        { "item": "copper", "pos0": 13 }
+      ]
+    },
+    {
+      "id": "in_bot",
+      "from": [0, 1],
+      "to": [4, 1],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": [
+        { "item": "copper", "pos0": 13 },
+        { "item": "copper", "pos0": 13 }
+      ]
+    },
+    {
+      "id": "out_top",
+      "from": [6, 0],
+      "to": [6, 0],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": ["packed", "packed"]
+    }
+  ],
+  "splitters": [
+    {
+      "id": "sp1",
+      "at": [5, 0],
+      "dir": "E",
+      "tier": "yellow",
+      "in_prio": "none",
+      "out_prio": "none",
+      "fill_in": ["packed", "packed", "packed", "packed"],
+      "fill_out": ["packed", "packed", "packed", "packed"]
+    }
+  ],
+  "events": [
+    { "type": "mine", "target": "out_top", "at": 24 }
+  ],
+  "watch_static": [
+    { "target": "in_top", "after_tick": 32 },
+    { "target": "in_bot", "after_tick": 32 },
+    { "target": "sp1", "after_tick": 32 }
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "min_v2_lanes": 28,
+    "max_phantom_moves": 0,
+    "max_rewinds": 0,
+    "max_holes": 0,
+    "max_y_pop_mm": 2.0
+  }
+}

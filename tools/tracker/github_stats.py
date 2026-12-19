@@ -36,6 +36,9 @@ HISTORY = os.path.join(REPO_DIR, "art-src", "tracker", "github_history.json")
 # A sentence or two per issue on the problem and its fix, written by hand (the dashboard's GitHub tab shows them).
 NOTES = os.path.join(REPO_DIR, "docs", "tracker", "issue_notes.json")
 PORTAL = "https://mods.factorio.com/api/mods/factorio-3d-bridge"
+# The scheduled task runs this with pythonw (no console): without this flag every gh and git call opens a console
+# window of its own, which takes the focus from whatever the owner is doing.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def gh(path, accept=None, paginate=False):
@@ -44,7 +47,8 @@ def gh(path, accept=None, paginate=False):
         cmd += ["-H", "Accept: " + accept]
     if paginate:
         cmd += ["--paginate", "--slurp"]
-    out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=True,
+                         stdin=subprocess.DEVNULL, creationflags=NO_WINDOW).stdout
     data = json.loads(out)
     if paginate:  # --slurp gives a list of pages
         return [x for page in data for x in page]
@@ -68,7 +72,8 @@ def platform_of(asset):
 
 def commits_per_day():
     out = subprocess.run(["git", "-C", REPO_DIR, "log", "main", "--format=%cI"],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL,
+                         creationflags=NO_WINDOW).stdout
     counts = {}
     for line in out.split():
         d = dt.datetime.fromisoformat(line).astimezone(dt.timezone.utc).date().isoformat()

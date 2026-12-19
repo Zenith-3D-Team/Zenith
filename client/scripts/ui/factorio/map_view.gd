@@ -43,6 +43,7 @@ const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
 const MapSearch := preload("res://scripts/ui/factorio/map_search.gd")
 const MapHistory := preload("res://scripts/ui/factorio/map_history.gd")
+const ZoomChargeBar := preload("res://scripts/ui/factorio/zoom_charge_bar.gd")
 
 ## M5: a tag dragged with the left button moves it (Factorio's move-tag; `tag_move`). --move-tag=off: a drag
 ## that starts on a tag moves the map, as before.
@@ -61,15 +62,15 @@ const MAX_ZOOM := 8.0
 const DEFAULT_ZOOM := 2.0
 const ZOOM_STEP := 1.4142135
 ## Scrolling in past MAX_ZOOM fills an orange bar before entering 3D view.
-const ENTER_3D_SCROLLS := 5
-const ENTER_3D_HOLD_SEC := 0.75
-const ENTER_3D_DECAY_PER_SEC := 1.5
+## (zoom_charge_bar.gd, shared with the 3D view's bar to the map, --zoom-out-map)
+const ENTER_3D_SCROLLS := ZoomChargeBar.SCROLLS
 ## Seconds between asking again for the same area.
 const REFRESH := 6.0
 ## L6: how long the mouse rests on a tile before its resource patch is asked for, and the outline's colour and width.
 const PATCH_REST := 0.12
 const PATCH_OUTLINE := Color(1, 1, 1, 0.95)
 static var patch_info := Switches.on("--map-resource-info")
+static var resource_labels := Switches.on("--map-resource-labels")
 ## The most chunks asked for at once around the middle of the view (the mod sends 240 a second).
 const MAX_CHUNKS := 96
 ## Screen pixels a second WASD moves the map.
@@ -90,6 +91,8 @@ signal gps_placed(at: Vector2, in_chat: bool)
 
 var cache: MapCache
 var model
+## PlayerInput (optional; falls back to parent.player): used for Shift+wheel clipboard/book cycling.
+var player: Node = null
 ## Returns [position (tiles), heading (radians clockwise from north)] of the character.
 var character: Callable
 ## Returns whether the chat's line is open (factorio_ui.gd), for place-in-chat's Shift+click.
@@ -147,6 +150,8 @@ var _tag_editing := -1  # id of the tag being edited
 ## A left click on a building, train or vehicle opens its window, as in Factorio's remote view: factorio_ui.gd opens
 ## it (the mod's open checks the radar and roboport coverage). `proto_name` names a prototype id for the hover tooltip.
 signal entity_picked(unit: int, proto_id: int, fixed: Vector2i)
+## A left click on empty map space (no train or train stop hit).
+signal empty_clicked
 var proto_name: Callable = Callable()
 var _click_q := -1
 var _hover_q := -1
@@ -161,12 +166,16 @@ static var train_paths_on := Switches.value("--train-paths", "on") != "off"
 var open_train: Callable = Callable()
 var hover_stop := 0
 var _hover_stop_at := Vector2i.ZERO
+var _hover_train_cars := PackedInt32Array()
+var _hover_train_at := Vector2i.ZERO
 var _path_train := 0
 var _path_stop := 0
 ## How many train paths the last draw showed (tests).
 var paths_drawn := 0
 var _tip: PanelContainer = null
+var _tip_icon: TextureRect = null
 var _tip_label: Label = null
+var resource_labels_drawn := 0
 var _unghost := {}  # unghost request id -> the screen point right-clicked
 var _me := [Vector2.ZERO, 0.0]
 ## How many other players the last draw showed (tests).
@@ -188,9 +197,7 @@ var alerts = null:
 ## The alerts drawn last, [[kind, screen point], ...] (tests).
 var alerts_placed: Array = []
 var _blink_was := false
-var _enter_3d_charge := 0.0
-var _enter_3d_idle := 0.0
-var _enter_3d_panel: PanelContainer = null
+var _enter_3d_panel: ZoomChargeBar = null
 var _enter_3d_bar: ProgressBar = null
 
 
@@ -227,6 +234,7 @@ func _ready() -> void:
 	dialog.confirmed.connect(_on_tag_confirmed)
 	dialog.deleted.connect(_on_tag_deleted)
 	cache.updated.connect(func() -> void: _redraw = true)
+	model.map_resources_changed.connect(func() -> void: _redraw = true)
 	model.tags_changed.connect(func() -> void:
 		_redraw = true
 		_tags_changed_for_search())
@@ -240,10 +248,20 @@ func _ready() -> void:
 	model.picked.connect(_on_picked)
 	_tip = PanelContainer.new()
 	_tip.name = "EntityTip"
+	_tip.theme_type_variation = "FTooltip"
 	_tip.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_tip.visible = false
+	var tip_row := HBoxContainer.new()
+	tip_row.add_theme_constant_override("separation", Kit.px(6))
+	_tip_icon = TextureRect.new()
+	_tip_icon.custom_minimum_size = Kit.pxv(20, 20)
+	_tip_icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_tip_icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_tip_icon.visible = false
 	_tip_label = Kit.label("")
-	_tip.add_child(_tip_label)
+	tip_row.add_child(_tip_icon)
+	tip_row.add_child(_tip_label)
+	_tip.add_child(tip_row)
 	add_child(_tip)
 	_build_enter_3d_bar()
 	model.map_patch_changed.connect(func() -> void:
@@ -295,47 +313,15 @@ func open(on: bool, keep_surface := false) -> void:
 
 
 func _build_enter_3d_bar() -> void:
-	_enter_3d_panel = PanelContainer.new()
-	_enter_3d_panel.name = "Enter3DBarPanel"
-	_enter_3d_panel.theme_type_variation = "FFrame"
-	_enter_3d_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_enter_3d_panel.visible = false
-	_enter_3d_panel.anchor_left = 0.5
-	_enter_3d_panel.anchor_right = 0.5
-	_enter_3d_panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
-	_enter_3d_panel.offset_top = Kit.px(52)
-	var box := VBoxContainer.new()
-	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	box.add_theme_constant_override("separation", Kit.px(4))
-	var lbl := Kit.label("Scroll to enter 3D view", "FSmallLabel")
-	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	box.add_child(lbl)
-	_enter_3d_bar = Kit.progress_bar(Kit.BAR_ORANGE)
-	_enter_3d_bar.name = "Enter3DBar"
-	_enter_3d_bar.custom_minimum_size = Vector2(Kit.px(160), Kit.px(10))
-	_enter_3d_bar.max_value = 100.0
-	_enter_3d_bar.value = 0.0
-	box.add_child(_enter_3d_bar)
-	_enter_3d_panel.add_child(box)
+	_enter_3d_panel = ZoomChargeBar.new()
+	_enter_3d_panel.build("Scroll to enter 3D view", "Enter3DBarPanel", "Enter3DBar")
+	_enter_3d_bar = _enter_3d_panel.bar
 	add_child(_enter_3d_panel)
 
 
 func _reset_enter_3d() -> void:
-	_enter_3d_charge = 0.0
-	_enter_3d_idle = 0.0
-	if _enter_3d_bar != null:
-		_enter_3d_bar.value = 0.0
 	if _enter_3d_panel != null:
-		_enter_3d_panel.visible = false
-
-
-func _sync_enter_3d_bar() -> void:
-	if _enter_3d_bar != null:
-		_enter_3d_bar.value = _enter_3d_charge * 100.0
-	if _enter_3d_panel != null:
-		_enter_3d_panel.visible = _enter_3d_charge > 0.0
-		_enter_3d_panel.reset_size()
+		_enter_3d_panel.reset()
 
 
 static func map_auto_swap_enabled() -> bool:
@@ -359,6 +345,13 @@ func tiles_to_screen(t: Vector2) -> Vector2:
 	return size / 2.0 + (t - centre) * scale_now()
 
 
+func can_enter_3d_at(tile: Vector2) -> bool:
+	if model == null:
+		return true
+	var chunk := Vector2i(floori(tile.x / 32.0), floori(tile.y / 32.0))
+	return model.chunk_covered(chunk, _me[0])
+
+
 ## Zooms by `factor`, keeping the point under `at` (screen) where it is. M8: with Settings → Interface →
 ## "Zoom towards the cursor where possible" off, about the middle instead, as Factorio 2.1.13's setting
 ## does (`--zoom-to-cursor=off` leaves the map about the mouse, as before).
@@ -367,20 +360,19 @@ func zoom_by(factor: float, at: Vector2) -> void:
 		at = size / 2.0
 	var before := screen_to_tiles(at)
 	if factor > 1.0 and zoom >= MAX_ZOOM - 0.001:
+		if not can_enter_3d_at(before):
+			_reset_enter_3d()
+			return
 		# On another surface the mod streams that surface's world for the remote view (`view`).
 		if map_auto_swap_enabled():
 			_reset_enter_3d()
 			zoom_to_world.emit(before)
 			return
-		_enter_3d_charge = minf(1.0, _enter_3d_charge + 1.0 / float(ENTER_3D_SCROLLS))
-		_enter_3d_idle = 0.0
-		if _enter_3d_charge >= 1.0 - 0.001:
+		if _enter_3d_panel == null or _enter_3d_panel.add_scroll():
 			_reset_enter_3d()
 			zoom_to_world.emit(before)
-		else:
-			_sync_enter_3d_bar()
 		return
-	if factor < 1.0 and _enter_3d_charge > 0.0:
+	if factor < 1.0 and _enter_3d_panel != null and _enter_3d_panel.charge > 0.0:
 		_reset_enter_3d()
 	zoom = clampf(zoom * factor, MIN_ZOOM, MAX_ZOOM)
 	if absf(zoom - 1.0) < 0.01:
@@ -397,14 +389,6 @@ func _character() -> Array:
 func _process(delta: float) -> void:
 	if not visible:
 		return
-	if _enter_3d_charge > 0.0:
-		_enter_3d_idle += delta
-		if _enter_3d_idle > ENTER_3D_HOLD_SEC:
-			_enter_3d_charge = maxf(0.0, _enter_3d_charge - delta * ENTER_3D_DECAY_PER_SEC)
-			if _enter_3d_charge <= 0.0:
-				_reset_enter_3d()
-			else:
-				_sync_enter_3d_bar()
 	var me := _character()
 	if me[0] != _me[0] or me[1] != _me[1]:
 		_me = me
@@ -433,6 +417,7 @@ func _process(delta: float) -> void:
 	cache.flush()
 	_hover_patch()
 	_hover_entity()
+	_update_hover_tip()
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if scale >= 0.5 else CanvasItem.TEXTURE_FILTER_LINEAR
 	if _alerts_blinked():
 		_redraw = true
@@ -469,7 +454,7 @@ func _ask_train_paths() -> void:
 ## L6: the resource patch under the mouse, asked for once it rests on a tile outside the one shown.
 ## The pick radius, in tiles: a few screen pixels, so a building is easy to hit when zoomed out.
 func pick_radius() -> float:
-	return maxf(0.1, Kit.px(4) / scale_now())
+	return maxf(0.1, Kit.px(10) / scale_now())
 
 
 ## The building under the mouse once it rests on a new tile: its name in a tooltip (Factorio's hover on the map).
@@ -485,6 +470,9 @@ func _hover_entity() -> void:
 	# The hovered stop stays while the mouse is over its 2x2 (moving tile to tile asks again).
 	if hover_stop > 0 and t.distance_to(Vector2(_hover_stop_at) / 256.0) > 1.5:
 		hover_stop = 0
+	if _hover_train_cars.size() >= 5 and t.distance_to(Vector2(_hover_train_at) / 256.0) > maxf(4.0, pick_radius() * 1.5):
+		_hover_train_cars.clear()
+		_redraw = true
 	var tile := Vector2i(floori(t.x), floori(t.y))
 	var now := Time.get_ticks_msec()
 	if tile != _pick_tile:
@@ -493,23 +481,156 @@ func _hover_entity() -> void:
 		_clear_hover()
 		return
 	if _hover_q < 0 and _hover_name == "" and now - _pick_since >= int(PATCH_REST * 1000.0):
-		_hover_q = model.pick(t, pick_radius())
+		_hover_q = model.pick(t, pick_radius(), true)
 	if _tip.visible:
-		_tip.position = mouse + Kit.pxv(14, 18)
+		_position_tip(mouse)
 
 
 func _clear_hover() -> void:
 	_hover_q = -1
 	_hover_name = ""
-	if _tip != null:
+	if not _hover_train_cars.is_empty():
+		_hover_train_cars.clear()
+		_redraw = true
+
+
+func _position_tip(mouse: Vector2) -> void:
+	if _tip == null:
+		return
+	var target := mouse + Kit.pxv(14, 18)
+	var tip_sz := _tip.get_combined_minimum_size()
+	if size.x > 0.0 and size.y > 0.0:
+		target.x = minf(target.x, maxf(0.0, size.x - tip_sz.x - Kit.px(4)))
+		target.y = minf(target.y, maxf(0.0, size.y - tip_sz.y - Kit.px(4)))
+	_tip.position = target
+
+
+func _hovered_resource_patch(tile: Vector2i) -> Dictionary:
+	if model == null:
+		return {}
+	if model.patch_has(model.map_patch, tile):
+		return model.map_patch
+	var cell := Vector2i(floori(float(tile.x) / 8.0), floori(float(tile.y) / 8.0))
+	var patches: Array = model.get_map_resource_patches()
+	for patch_v in patches:
+		var patch: Dictionary = patch_v
+		var pcells_v: Variant = patch.get("cells")
+		if pcells_v is Array:
+			var pcells: Array = pcells_v
+			for pc_v in pcells:
+				if pc_v is Vector2i and (pc_v as Vector2i) == cell:
+					return patch
+		else:
+			var at: Vector2 = patch.get("at", Vector2.ZERO)
+			if at.distance_to(Vector2(tile) + Vector2(0.5, 0.5)) <= 6.0:
+				return patch
+	return {}
+
+
+func _update_hover_tip() -> void:
+	if _tip == null:
+		return
+	var mouse := get_local_mouse_position()
+	if _dragging or dialog.is_open() or not Rect2(Vector2.ZERO, size).has_point(mouse) or get_viewport().gui_get_hovered_control() != self:
 		_tip.visible = false
+		return
+	update_hover_tip_at(mouse)
+
+
+func update_hover_tip_at(mouse: Vector2) -> void:
+	if _tip == null:
+		return
+	if _hover_name != "" and _hover_name != "-":
+		_tip_icon.visible = false
+		_tip_label.text = _hover_name
+		_tip.visible = true
+		_position_tip(mouse)
+		return
+	if patch_info:
+		var t := screen_to_tiles(mouse)
+		var tile := Vector2i(floori(t.x), floori(t.y))
+		var rp := _hovered_resource_patch(tile)
+		if not rp.is_empty():
+			var rname := str(rp.get("n", ""))
+			var disp := Kit.entity_name(rname)
+			_tip_icon.texture = Kit.item_icon(rname)
+			_tip_icon.visible = _tip_icon.texture != null
+			if rp.has("y"):
+				_tip_label.text = "%s\nCombined yield: %d%%" % [disp, int(rp["y"])]
+			else:
+				var amt := int(rp.get("a", 0))
+				var exact := _format_thousands(amt)
+				var short_txt := Kit.count_text(amt)
+				if amt >= 1000:
+					_tip_label.text = "%s\n%s (%s)" % [disp, short_txt, exact]
+				else:
+					_tip_label.text = "%s\n%s" % [disp, exact]
+			_tip.visible = true
+			_position_tip(mouse)
+			return
+	_tip.visible = false
+
+
+func _draw_resource_labels(area: Rect2, scale: float, font: Font) -> int:
+	var patches: Array = model.get_map_resource_patches()
+	if patches.is_empty():
+		return 0
+	var icon_sz := clampf(scale * 2.5, float(Kit.px(14)), float(Kit.px(24)))
+	var fsz := clampi(int(roundf(icon_sz * 0.68)), Kit.px(11), Kit.px(16))
+	var pad := float(Kit.px(4))
+	var gap := float(Kit.px(3))
+	var drawn := 0
+	var grown := area.grow(float(Kit.px(140)))
+	for patch_v in patches:
+		var patch: Dictionary = patch_v
+		var at: Vector2 = patch.get("at", Vector2.ZERO)
+		var p := tiles_to_screen(at)
+		if not grown.has_point(p):
+			continue
+		var rname := str(patch.get("n", ""))
+		var txt := format_resource_amount(patch)
+		var tex := Kit.item_icon(rname)
+		var text_sz := font.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fsz) if font != null else Vector2.ZERO
+		var total_w := icon_sz + (gap + text_sz.x if text_sz.x > 0.0 else 0.0)
+		var total_h := maxf(icon_sz, text_sz.y)
+		var box := Rect2(p - Vector2(total_w / 2.0 + pad, total_h / 2.0 + pad * 0.5),
+			Vector2(total_w + pad * 2.0, total_h + pad))
+		draw_rect(box, Color(0.06, 0.06, 0.06, 0.65), true)
+		var ix := box.position.x + pad
+		var iy := p.y - icon_sz / 2.0
+		if tex != null:
+			draw_texture_rect(tex, Rect2(Vector2(ix, iy), Vector2(icon_sz, icon_sz)), false)
+		if font != null and txt != "":
+			var tpos := Vector2(ix + icon_sz + gap, p.y + fsz * 0.35)
+			draw_string_outline(font, tpos, txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fsz, maxi(2, fsz / 5), Color(0, 0, 0, 0.95))
+			draw_string(font, tpos, txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fsz, Color(0.98, 0.96, 0.90))
+		drawn += 1
+	return drawn
+
+
+static func _format_thousands(n: int) -> String:
+	var digits := str(absi(n))
+	var out := ""
+	while digits.length() > 3:
+		out = "," + digits.substr(digits.length() - 3) + out
+		digits = digits.substr(0, digits.length() - 3)
+	return ("-" if n < 0 else "") + digits + out
+
+
+static func format_resource_amount(patch: Dictionary) -> String:
+	if patch.has("y"):
+		return "%d%%" % int(patch["y"])
+	return Kit.count_text(int(patch.get("a", 0)))
 
 
 func _on_picked(q: int, unit: int, proto_id: int, _fixed: Vector2i) -> void:
 	if q == _click_q:
 		_click_q = -1
-		if unit > 0 and is_open():
-			entity_picked.emit(unit, proto_id, _fixed)
+		if is_open():
+			if unit > 0:
+				entity_picked.emit(unit, proto_id, _fixed)
+			else:
+				empty_clicked.emit()
 	elif q == _hover_q:
 		_hover_q = -1
 		if unit > 0 and proto_name.is_valid() and is_open():
@@ -517,10 +638,20 @@ func _on_picked(q: int, unit: int, proto_id: int, _fixed: Vector2i) -> void:
 			_hover_name = Kit.entity_name(proto)
 			hover_stop = unit if proto == "train-stop" else 0
 			_hover_stop_at = _fixed
+			if model != null and not model.last_pick_cars.is_empty():
+				_hover_train_cars = model.last_pick_cars.duplicate()
+				_hover_train_at = _fixed
+			else:
+				_hover_train_cars.clear()
+			_redraw = true
 			_tip_label.text = _hover_name
 			_tip.visible = _hover_name != ""
 			_tip.position = get_local_mouse_position() + Kit.pxv(14, 18)
 		else:
+			hover_stop = 0
+			if not _hover_train_cars.is_empty():
+				_hover_train_cars.clear()
+				_redraw = true
 			_hover_name = "-"  # nothing there: not asked again on this tile
 
 
@@ -641,6 +772,36 @@ func _draw() -> void:
 	paths_drawn = 0
 	if _path_train > 0 or _path_stop > 0:
 		paths_drawn = MapCache.draw_train_paths(self, model.shown_train_paths(_path_train, _path_stop), tiles_to_screen, scale, area)
+	if _hover_train_cars.size() >= 5:
+		var ow := maxf(2.0, float(Kit.px(2)))
+		for i in range(0, _hover_train_cars.size() - 4, 5):
+			var cx := float(_hover_train_cars[i]) / 256.0
+			var cy := float(_hover_train_cars[i + 1]) / 256.0
+			var ang := float(_hover_train_cars[i + 2]) / 1000.0 * TAU
+			var hl := maxf(float(_hover_train_cars[i + 3]) / 512.0 * scale, float(Kit.px(4)))
+			var hw := maxf(float(_hover_train_cars[i + 4]) / 512.0 * scale, float(Kit.px(2)))
+			var fwd := Vector2(sin(ang), -cos(ang))
+			var right := Vector2(cos(ang), sin(ang))
+			var p := tiles_to_screen(Vector2(cx, cy))
+			var pts := PackedVector2Array([
+				p + fwd * hl + right * hw,
+				p + fwd * hl - right * hw,
+				p - fwd * hl - right * hw,
+				p - fwd * hl + right * hw,
+				p + fwd * hl + right * hw,
+			])
+			draw_polyline(pts, Color.WHITE, ow, true)
+	if hover_stop > 0:
+		var sp := tiles_to_screen(Vector2(_hover_stop_at) / 256.0)
+		var r := maxf(float(Kit.px(10)), scale * 1.2)
+		var arm := maxf(float(Kit.px(4)), r * 0.42)
+		var w := maxf(2.0, float(Kit.px(2)))
+		var yc := Color(1.0, 0.85, 0.1)
+		for sx in [-1.0, 1.0]:
+			for sy in [-1.0, 1.0]:
+				var corner := sp + Vector2(sx * r, sy * r)
+				draw_line(corner, corner - Vector2(sx * arm, 0.0), yc, w)
+				draw_line(corner, corner - Vector2(0.0, sy * arm), yc, w)
 	var font := Kit.font("semibold")
 	var font_size := Kit.px(14)
 	var icon := float(Kit.px(24))
@@ -649,6 +810,9 @@ func _draw() -> void:
 			var p := tiles_to_screen(tag["position"])
 			if area.grow(icon + Kit.px(200)).has_point(p):
 				MapCache.draw_tag(self, p, tag, icon, true, font, font_size)
+	resource_labels_drawn = 0
+	if resource_labels and Switches.on("--map-resource-labels") and bool(settings.get_value("map/show_resources")):
+		resource_labels_drawn = _draw_resource_labels(area, scale, font)
 	search_drawn = search.draw(self, tiles_to_screen, scale, area) if search_panel.visible else 0
 	alerts_placed = MapCache.draw_alerts(self, alerts.map_marks(), tiles_to_screen, icon, area, model.shown_surface()) if alerts != null else []
 	MapCache.draw_pings(self, model.live_pings(), tiles_to_screen, float(Kit.px(24)))
@@ -752,9 +916,9 @@ func _on_surfaces_changed() -> void:
 	add.name = "AddPlatform"
 	add.text = "+ Add space platform"
 	add.focus_mode = Control.FOCUS_NONE
-	add.disabled = true
-	add.tooltip_text = "Build a space platform starter pack from a rocket silo"
+	add.tooltip_text = "Create a new space platform over the current planet (needs a starter pack)"
 	add.custom_minimum_size.y = Kit.px(30)
+	add.pressed.connect(func() -> void: Bridge.send({"t": "plat_new"}))
 	_surface_box.add_child(add)
 	if not others.is_empty():
 		_surface_box.add_child(_subheader("Other"))
@@ -869,6 +1033,8 @@ func show_surface(si: int, find_pad := true) -> void:
 		history.update(place())  # where the view was, for back
 	_open_pending = false
 	model.set_map_surface(si)
+	_clear_hover()
+	hover_stop = 0
 	_on_surfaces_changed()
 	dialog.close()
 	_pad_q = -1
@@ -987,7 +1153,7 @@ func look_at_on(si: int, at: Vector2) -> void:
 ## names and pipelines switches aren't here: the map doesn't draw those yet.
 const LAYER_BUTTONS := [["map/show_logistic", 0], ["map/show_electric", 1], ["map/show_turrets", 2],
 	["map/show_pollution", 3], ["map/show_stops", 4], ["map/show_tags", 6], ["map/show_robots", 7],
-	["map/show_signals", 8], ["map/show_recipes", 9]]
+	["map/show_signals", 8], ["map/show_recipes", 9], ["map/show_resources", -1]]
 const LAYER_COLUMNS := 6
 
 
@@ -1017,7 +1183,10 @@ func _build_panel() -> void:
 		b.toggle_mode = true
 		b.focus_mode = Control.FOCUS_NONE
 		b.custom_minimum_size = Kit.pxv(Kit.SLOT, Kit.SLOT)
-		b.icon = GuiAssets.core_region("icons/mip/side-map-menu-buttons.png", Rect2i(0, int(spec[1]) * 64, 64, 64))
+		if int(spec[1]) >= 0:
+			b.icon = GuiAssets.core_region("icons/mip/side-map-menu-buttons.png", Rect2i(0, int(spec[1]) * 64, 64, 64))
+		else:
+			b.icon = Kit.item_icon("iron-ore")
 		b.expand_icon = true
 		b.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		b.add_theme_constant_override("icon_max_width", Kit.px(32))
@@ -1069,12 +1238,29 @@ func _gui_input(event: InputEvent) -> void:
 			accept_event()
 			return
 		match mb.button_index:
-			MOUSE_BUTTON_WHEEL_UP:
+			MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_WHEEL_LEFT, MOUSE_BUTTON_WHEEL_RIGHT:
 				if mb.pressed:
-					zoom_by(ZOOM_STEP, mb.position)
-			MOUSE_BUTTON_WHEEL_DOWN:
-				if mb.pressed:
-					zoom_by(1.0 / ZOOM_STEP, mb.position)
+					var horiz := mb.button_index == MOUSE_BUTTON_WHEEL_LEFT or mb.button_index == MOUSE_BUTTON_WHEEL_RIGHT
+					var up := mb.button_index == MOUSE_BUTTON_WHEEL_UP or mb.button_index == MOUSE_BUTTON_WHEEL_LEFT
+					var p: Node = player if player != null else (get_parent().get("player") as Node if get_parent() != null else null)
+					if mb.shift_pressed and p != null:
+						if p.has_method("handle_shift_wheel"):
+							if bool(p.call("handle_shift_wheel", up)):
+								accept_event()
+								return
+						else:
+							if str(p.get("cursor_tool")) == "paste" and p.has_method("cycle_clipboard"):
+								var ch: Variant = p.get("clipboard_history")
+								if ch == null or bool(ch):
+									p.call("cycle_clipboard", 1 if up else -1)
+									accept_event()
+									return
+							if str(p.get("cursor_item")) == "blueprint-book" and p.has_method("_cycle_book"):
+								p.call("_cycle_book", -1 if up else 1)
+								accept_event()
+								return
+					if not horiz:
+						zoom_by(ZOOM_STEP if up else 1.0 / ZOOM_STEP, mb.position)
 			MOUSE_BUTTON_XBUTTON1, MOUSE_BUTTON_XBUTTON2:
 				# M6: the mouse's back and forward buttons (Factorio's alternative keys for back / forward).
 				if mb.pressed and browse_on:
@@ -1143,7 +1329,7 @@ func gps_click(mb: InputEventMouseButton) -> bool:
 ## A click on the map: asks the mod for the building, train or vehicle there; entity_picked says which.
 func click_entity(p: Vector2) -> void:
 	_clear_hover()
-	_click_q = model.pick(screen_to_tiles(p), pick_radius())
+	_click_q = model.pick(screen_to_tiles(p), pick_radius(), true)
 
 
 ## Opens the tag dialog for the tag under a screen point, or to create one there.
@@ -1406,3 +1592,10 @@ func escape() -> bool:
 		open(false)
 		return true
 	return false
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		for n in [dialog, layers, panel, surfaces_panel, _surface_box, _space_box, _hint, search_panel, search_field, _search_list]:
+			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
+				(n as Node).free()

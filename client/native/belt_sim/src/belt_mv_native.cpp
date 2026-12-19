@@ -121,6 +121,7 @@ void BeltMvNative::set_lat_variants(int64_t item_id, int variants) {
 	if (it != lat_kinds.end() && it->second.variants != variants) {
 		it->second.variants = variants;
 		it->second.dirty = true;
+		it->second.put_known = false;
 	}
 }
 
@@ -1144,7 +1145,7 @@ void step_group_task(void *p_userdata, uint32_t p_index) {
 
 } // namespace
 
-Array BeltMvNative::step(float clock, const Vector4 &vrect) {
+void BeltMvNative::step_eval(float clock, const Vector4 &vrect) {
 	if (clock < last_clock) {
 		invalidate_all();
 	}
@@ -1258,6 +1259,11 @@ Array BeltMvNative::step(float clock, const Vector4 &vrect) {
 		}
 	}
 
+}
+
+Array BeltMvNative::step_finish() {
+	std::vector<StepJob> &jobs = step_jobs;
+	std::vector<int> &due = step_due;
 	// Phase 3 (this thread): the result in today's kind order.
 	Array out;
 	BeltItemsNative *fast[2] = { nullptr, nullptr };
@@ -1302,8 +1308,8 @@ Array BeltMvNative::step(float clock, const Vector4 &vrect) {
 					put_usec += Time::get_singleton()->get_ticks_usec() - t0;
 					if (r != 0) {
 						put_done++;
-						if (r == 2) {
-							put_uploads[side]++;
+						if (r >= 2) {
+							put_uploads[side] += r - 1;
 						}
 						ks.changed = false;
 						break;
@@ -1335,6 +1341,11 @@ Array BeltMvNative::step(float clock, const Vector4 &vrect) {
 		lat_touched.clear();
 	}
 	return out;
+}
+
+Array BeltMvNative::step(float clock, const Vector4 &vrect) {
+	step_eval(clock, vrect);
+	return step_finish();
 }
 
 void BeltMvNative::set_threads(bool on) {
@@ -1520,5 +1531,7 @@ void BeltMvNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_put_targets", "rec_fast", "rec_mask", "rec_epoch", "lat_fast", "lat_mask", "lat_epoch", "bounds"), &BeltMvNative::set_put_targets);
 	ClassDB::bind_method(D_METHOD("mark_put", "is_lattice", "item_id", "vis", "cap"), &BeltMvNative::mark_put);
 	ClassDB::bind_method(D_METHOD("forget_puts"), &BeltMvNative::forget_puts);
+	ClassDB::bind_method(D_METHOD("step_eval", "clock", "vrect"), &BeltMvNative::step_eval);
+	ClassDB::bind_method(D_METHOD("step_finish"), &BeltMvNative::step_finish);
 	ClassDB::bind_method(D_METHOD("take_put_counts"), &BeltMvNative::take_put_counts);
 }

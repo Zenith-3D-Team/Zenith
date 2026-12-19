@@ -1,0 +1,61 @@
+{
+  "engine": "v2",
+  "sample": "live",
+  "ticks": 180,
+  "draw_lag": 6,
+  "update_every": 6,
+  "bridge": {
+    "pc_every": 24,
+    "auto_bre": true
+  },
+  "name": "remove_standing",
+  "description": "(v2-underground-relay) Station R's underground toggle without the underground: a packed, standing yellow line (dead end, nothing drains it) whose three middle belts are taken away on one tick (t=60), as the toggle destroys three belts for the pair; the engine 6 ticks ahead of the reads as the client's, so the patch is captured while the drawn clock is still before t=60 and the 24 items on those belts must stay drawn until then; drawn by the GPU path at half a tick past each tick",
+  "belts": [
+    {
+      "id": "a",
+      "from": [
+        0,
+        0
+      ],
+      "to": [
+        11,
+        0
+      ],
+      "dir": "E",
+      "tier": "yellow",
+      "fill": [
+        "packed",
+        "packed"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "type": "mine",
+      "target": [
+        "a[4]",
+        "a[5]",
+        "a[6]"
+      ],
+      "at": 60
+    }
+  ],
+  "switches": [
+    "--belt-lab-draw=gpu",
+    "--belt-lab-frac=0.5"
+  ],
+  "expect": {
+    "ledger_ok": true,
+    "max_phantom_moves": 0,
+    "max_rewinds": 0,
+    "max_holes": 0,
+    "max_missing_item_ticks": 0,
+    "max_extra_item_ticks": 0,
+    "max_change_missing": 0,
+    "max_change_extra": 0,
+    "min_sim_exact_pct": 100.0,
+    "min_drawn_near_pct": 100.0,
+    "min_drawn_uid_exact_pct": 100.0
+  },
+  "engine_ahead": 6
+}

@@ -71,7 +71,7 @@ public:
 	static constexpr double CAM_STEP = 2.0;
 	static constexpr double CAM_TURN = 0.996;
 	static constexpr double CAM_MARGIN = 3.0;
-	static constexpr double BAND_HYST = 1.5;
+	static constexpr double BAND_HYST = beltn::BAND_HYST;
 	static constexpr int FULL_MISS_K = 2;
 	static constexpr int SPLIT_MISS_K = 3;
 	static constexpr i64 SPLIT_GAP_SLACK = 10;
@@ -418,61 +418,19 @@ public:
 	static int band_of(i64 kk) { return kk >= 0 ? (int)(kk / BAND_STEP) : 0; }
 	static i64 band_key(i64 kk, int band) { return (kk >= 0 && band > 0) ? (kk + (i64)band * BAND_STEP) : kk; }
 	static double hash_u32(i64 x) {
-		uint32_t h = (uint32_t)(((uint64_t)x ^ (uint64_t)(x >> 16)) & 0xFFFFFFFFull);
-		h = (uint32_t)((uint64_t)h * 0x45d9f3bu);
-		h = (h ^ (h >> 16)) & 0xFFFFFFFFu;
-		return (double)(h & 0xFFFFu) / 65536.0;
+		return beltn::band_hash_u32(x);
 	}
 	static int band_for_dist(i64 id, double d, double d1, double d2, const Vector2 &jit, int cur_band) {
-		if (d2 <= 0.0) {
-			return 2;
-		}
-		if (!std::isfinite(d1)) {
-			return 0;
-		}
-		double j = hash_u32(id) - 0.5;
-		double t2 = std::isfinite(d2) ? (d2 + j * (double)jit.y) : INFINITY;
-		if (d1 <= 0.0) {
-			if (cur_band < 1) {
-				return d < t2 ? 1 : 2;
-			}
-			if (cur_band == 1) {
-				return (std::isfinite(t2) && d >= t2 + BAND_HYST) ? 2 : 1;
-			}
-			return (std::isfinite(t2) && d < t2 - BAND_HYST) ? 1 : 2;
-		}
-		double t1 = d1 + j * (double)jit.x;
-		if (cur_band < 0) {
-			return d < t1 ? 0 : (d < t2 ? 1 : 2);
-		}
-		if (cur_band == 0) {
-			if (d < t1 + BAND_HYST) {
-				return 0;
-			}
-			return d < t2 ? 1 : 2;
-		}
-		if (cur_band == 1) {
-			if (d < t1 - BAND_HYST) {
-				return 0;
-			}
-			if (std::isfinite(t2) && d >= t2 + BAND_HYST) {
-				return 2;
-			}
-			return 1;
-		}
-		if (d < t1 - BAND_HYST) {
-			return 0;
-		}
-		if (std::isfinite(t2) && d < t2 - BAND_HYST) {
-			return 1;
-		}
-		return 2;
+		return beltn::band_for_dist(id, d, d1, d2, jit, cur_band);
 	}
 	void set_sim(Object *p_sim);
 	void set_small_pages(bool on) { records.set_small(on); }
 	void set_item_turns(bool on) { item_turns = on; }
 	// (--belt-item-yaw) the library-wide beltn::item_max_yaw: 0 every item faces one way, 0.35 = old.
 	void set_item_max_yaw(double y) { beltn::item_max_yaw = y; }
+	// (--item-lod-band-hyst) the library-wide beltn::band_hyst: 4.0 default, 1.5 = old.
+	void set_band_hyst(double h) { beltn::band_hyst = h < 0.0 ? 0.0 : h; }
+	double get_band_hyst() const { return beltn::band_hyst; }
 	void set_turn_id(bool on) { turn_id = on; }
 	void set_edge_shut(bool on) { edge_shut = on; }
 	void set_mask_tiled(bool on) { mask_tiled = on; }

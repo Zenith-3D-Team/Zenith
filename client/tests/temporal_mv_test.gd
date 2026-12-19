@@ -11,6 +11,7 @@ const MoverRecords := preload("res://scripts/world/mover_records.gd")
 const RobotSwarm := preload("res://scripts/world/robot_swarm.gd")
 const Creatures := preload("res://scripts/world/creatures.gd")
 const BeltMv := preload("res://scripts/world/belt_mv.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const BeltItems := preload("res://scripts/world/belt_items.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
@@ -114,16 +115,11 @@ func _assert_write_xform_matches(rec: MoverRecords, slot: int, label: String) ->
 	var c_even := MoverRecords._f32(cl.x)
 	var c_odd := MoverRecords._f32(cl.y)
 	var inv_rate := 1.0 / maxf(rec.rate, 1.0)
-	var buf := PackedFloat32Array()
-	buf.resize(16)
-	rec.write_xform(slot, buf, 0, c_even, c_odd, inv_rate)
 	var nat := MoverRecords.native()
-	if nat != null:
-		var nx: PackedFloat32Array = nat.xform_of(rec.data, slot, c_even, c_odd, inv_rate)
-		var worst := 0.0
-		for i in 12:
-			worst = maxf(worst, absf(nx[i] - buf[i]))
-		check(worst < 1e-6, "%s native xform matches write_xform (max diff %g)" % [label, worst])
+	if nat == null:
+		check(false, "%s MoverRecords.native() missing" % label)
+		return
+	var buf: PackedFloat32Array = nat.xform_of(rec.data, slot, c_even, c_odd, inv_rate)
 	var st := rec.state(slot)
 	var st_pos: Vector3 = st["pos"]
 	var xf_pos := Vector3(buf[3], buf[7], buf[11])
@@ -315,21 +311,20 @@ func _test_belt_mv_and_item_cards() -> void:
 	var orig_band := BeltMv.max_band
 	check(orig_band == 0, "BeltMv.max_band defaults to 0 (got %d)" % orig_band)
 	BeltMv.max_band = 1
-	_run_belt_mv_suite(true, "native")
-	_run_belt_mv_suite(false, "gd")
-	_test_belt_mv_parity_and_pan()
+	_run_belt_mv_suite("native")
+	_test_belt_mv_pan()
 	_test_belt_mv_bounds()
 	_test_hidden_mv_defer_and_prof()
 	_test_belt_mv_change_flag()
 	_test_belt_mv_threads()
+	_test_belt_mv_async()
 	_test_belt_mv_wave3()
 	BeltMv.max_band = orig_band
 
 
-func _run_belt_mv_suite(use_nat: bool, tag: String) -> void:
-	var mv := BeltMv.new(use_nat)
-	if use_nat:
-		check(mv.has_native(), "%s: BeltMvNative instantiates cleanly" % tag)
+func _run_belt_mv_suite(tag: String) -> void:
+	var mv := BeltMv.new()
+	check(mv.has_native(), "%s: BeltMvNative instantiates cleanly" % tag)
 	var cards := ItemCards.new()
 	var lat_cards := ItemCards.new()
 	cards.mv_mode = true
@@ -482,20 +477,14 @@ func _run_belt_mv_suite(use_nat: bool, tag: String) -> void:
 	lat_cards.queue_free()
 
 
-func _test_belt_mv_parity_and_pan() -> void:
-	var mv_nat := BeltMv.new(true)
-	var mv_gd := BeltMv.new(false)
+func _test_belt_mv_pan() -> void:
+	var mv_nat := BeltMv.new()
 	var bounds := AABB(Vector3(-500.0, -4.0, -500.0), Vector3(1000.0, 32.0, 1000.0))
 	var cards_n := ItemCards.new()
 	var lat_n := ItemCards.new()
 	lat_n.record_tex = 1
-	var cards_g := ItemCards.new()
-	var lat_g := ItemCards.new()
-	lat_g.record_tex = 1
 	root.add_child(cards_n)
 	root.add_child(lat_n)
-	root.add_child(cards_g)
-	root.add_child(lat_g)
 
 	# Standing record + far moving record at x=500 (outside vrect[-50,50], inside pan[490,520])
 	var sim_img := _make_rgba_page(1024, 1, {
@@ -505,53 +494,36 @@ func _test_belt_mv_parity_and_pan() -> void:
 	var lat_img := _make_rgba_page(1024, 1, {
 		0: [5.0, 0.2, 6.0, 0.0,  1.0, 0.0, 0.0, 0.0,  42.0, 99.0, 0.0, 0.0,  0.0, 0.0, 2.0, 2.0],
 	})
-	for mv_v in [mv_nat, mv_gd]:
-		var mv := mv_v as BeltMv
-		mv.update_rec_pages({"pages": [[0, sim_img]], "all": true})
-		mv.update_lat_pages({"pages": [[0, lat_img]], "all": true})
-		mv.set_rec_kind(3, 0, 2, 4)
-		mv.set_lat_kind(5, 0, 1, 2)
+	mv_nat.update_rec_pages({"pages": [[0, sim_img]], "all": true})
+	mv_nat.update_lat_pages({"pages": [[0, lat_img]], "all": true})
+	mv_nat.set_rec_kind(3, 0, 2, 4)
+	mv_nat.set_lat_kind(5, 0, 1, 2)
 	cards_n.put_records(3, 0, 2, 4, bounds)
 	lat_n.put_records(5, 0, 1, 2, bounds)
-	cards_g.put_records(3, 0, 2, 4, bounds)
-	lat_g.put_records(5, 0, 1, 2, bounds)
 
 	# Step 1: initial eval inside [-50..50]
 	var vr1 := Vector4(-50.0, -50.0, 50.0, 50.0)
 	mv_nat.step(1.0, vr1, cards_n, lat_n, bounds, true)
-	mv_gd.step(1.0, vr1, cards_g, lat_g, bounds, true)
 
 	# Step 2: camera pan [-40..60] does not touch far slot at x=500, and moving slot stays skipped on steady pass
 	var vr2 := Vector4(-40.0, -50.0, 60.0, 50.0)
 	mv_nat.step(2.0, vr2, cards_n, lat_n, bounds, true)
-	mv_gd.step(2.0, vr2, cards_g, lat_g, bounds, true)
 	var bn2 := RenderingServer.multimesh_get_buffer((cards_n._kinds[3] as MultiMeshInstance3D).multimesh.get_rid())
-	var bg2 := RenderingServer.multimesh_get_buffer((cards_g._kinds[3] as MultiMeshInstance3D).multimesh.get_rid())
-	check(absf(bn2[3] - 500.2) < 1e-3 and absf(bg2[3] - 500.2) < 1e-3,
-		"outside-vrect moving slot skipped on steady pan frame (%f vs %f)" % [bn2[3], bg2[3]])
-	check(mv_nat.get_moving_count(false, 3) == 1 and mv_gd.get_moving_count(false, 3) == 1,
+	check(absf(bn2[3] - 500.2) < 1e-3,
+		"outside-vrect moving slot skipped on steady pan frame (%f)" % bn2[3])
+	check(mv_nat.get_moving_count(false, 3) == 1,
 		"outside-vrect skipped slot stays tracked in moving list")
 
-	# Step 3: camera pans to [490..520] -> far moving slot is now evaluated and native matches GDScript bit-for-bit
+	# Step 3: camera pans to [490..520] -> far moving slot is now evaluated accurately
 	var vr3 := Vector4(490.0, -50.0, 520.0, 50.0)
 	mv_nat.step(3.0, vr3, cards_n, lat_n, bounds, true)
-	mv_gd.step(3.0, vr3, cards_g, lat_g, bounds, true)
 	var bn3 := RenderingServer.multimesh_get_buffer((cards_n._kinds[3] as MultiMeshInstance3D).multimesh.get_rid())
-	var bg3 := RenderingServer.multimesh_get_buffer((cards_g._kinds[3] as MultiMeshInstance3D).multimesh.get_rid())
 	var ln3 := RenderingServer.multimesh_get_buffer((lat_n._kinds[5] as MultiMeshInstance3D).multimesh.get_rid())
-	var lg3 := RenderingServer.multimesh_get_buffer((lat_g._kinds[5] as MultiMeshInstance3D).multimesh.get_rid())
-	var max_diff := 0.0
-	for i in mini(bn3.size(), bg3.size()):
-		max_diff = maxf(max_diff, absf(bn3[i] - bg3[i]))
-	for i in mini(ln3.size(), lg3.size()):
-		max_diff = maxf(max_diff, absf(ln3[i] - lg3[i]))
-	check(absf(bn3[3] - 500.6) < 1e-3 and max_diff < 1e-4,
-		"BeltMvNative vs GDScript buffer parity on sim + lattice (max_diff=%f, x=%f)" % [max_diff, bn3[3]])
+	check(absf(bn3[3] - 500.6) < 1e-3 and ln3.size() >= 32,
+		"BeltMvNative pan updates far moving slot and lattice buffer (x=%f)" % bn3[3])
 
 	cards_n.queue_free()
 	lat_n.queue_free()
-	cards_g.queue_free()
-	lat_g.queue_free()
 
 
 func _test_hidden_mv_defer_and_prof() -> void:
@@ -597,7 +569,7 @@ func _test_hidden_mv_defer_and_prof() -> void:
 ## --belt-mv-change-flag: the native change flag replaces both hash(buf) passes (belt_mv.gd, item_cards.gd
 ## put_mv) with the same uploads, sync calls/skips and bit-identical buffers as hashing (=off).
 func _test_belt_mv_change_flag() -> void:
-	if not BeltMv.new(true).has_native():
+	if not BeltMv.new().has_native():
 		print("SKIP: change flag needs BeltMvNative")
 		return
 	var orig_flag := BeltMv.change_flag
@@ -637,8 +609,10 @@ func _test_belt_mv_change_flag() -> void:
 ## One scripted run: a moving and a standing simulated item (kind 7), a far moving item that is out
 ## of the view rect, then in it (kind 9), a moving lattice lane (kind 12). Returns per step
 ## [name, uploads, sync_calls, sync_skips, buffers...].
-func _run_change_flag_sequence() -> Array:
-	var mv := BeltMv.new(true)
+func _run_change_flag_sequence(async := false) -> Array:
+	var orig_async := BeltMv.async_on
+	BeltMv.async_on = async
+	var mv := BeltMv.new()
 	var cards := ItemCards.new()
 	var lat_cards := ItemCards.new()
 	cards.mv_mode = true
@@ -669,6 +643,7 @@ func _run_change_flag_sequence() -> Array:
 	mv.set_lat_kind(12, 0, 1, 2)
 	var rows: Array = []
 	var take := func(name: String) -> void:
+		mv.finish_pending()
 		var row: Array = [name, cards.mv_uploads + lat_cards.mv_uploads, mv.sync_calls, mv.sync_skips]
 		for k in [7, 9]:
 			row.append(RenderingServer.multimesh_get_buffer((cards._kinds[k] as MultiMeshInstance3D).multimesh.get_rid()))
@@ -707,7 +682,99 @@ func _run_change_flag_sequence() -> Array:
 	take.call("lattice moves again")
 	cards.queue_free()
 	lat_cards.queue_free()
+	BeltMv.async_on = orig_async
+	if async:
+		rows.append([mv.async_steps])
 	return rows
+
+
+## --belt-mv-async: BeltMvNative's step_eval on the job pool + step_finish later gives the same buffers, uploads and
+## sync counts as step() inline (the change-flag sequence both ways, then 200 steps of 32 kinds natively), and the
+## main thread's share of a step is the submit and the finish only.
+func _test_belt_mv_async() -> void:
+	if not BeltMv.new().has_native() or not ClassDB.class_has_method(&"BeltMvNative", &"step_eval"):
+		print("SKIP: --belt-mv-async needs BeltMvNative with step_eval")
+		return
+	check(not BeltMv.async_on, "--belt-mv-async is off by default")
+	var orig_partial := BeltMv.partial_sync
+	var orig_clean := ItemCards.mv_skip_clean
+	BeltMv.partial_sync = true
+	ItemCards.mv_skip_clean = true
+	var inline := _run_change_flag_sequence(false)
+	var asynced := _run_change_flag_sequence(true)
+	var n_async: int = int((asynced.pop_back() as Array)[0])
+	check(n_async > 0, "--belt-mv-async: the sequence ran %d steps on the job pool" % n_async)
+	check(inline.size() == asynced.size(), "--belt-mv-async: same number of steps logged")
+	for i in mini(inline.size(), asynced.size()):
+		var a: Array = inline[i]
+		var b: Array = asynced[i]
+		check(a.slice(1, 4) == b.slice(1, 4), "--belt-mv-async step '%s': uploads/sync_calls/sync_skips %s match inline %s" % [a[0], str(b.slice(1, 4)), str(a.slice(1, 4))])
+		var same := a.size() == b.size()
+		for j in range(4, mini(a.size(), b.size())):
+			same = same and (a[j] as PackedFloat32Array).to_byte_array() == (b[j] as PackedFloat32Array).to_byte_array()
+		check(same, "--belt-mv-async step '%s': MultiMesh buffers byte-identical to inline" % a[0])
+	BeltMv.partial_sync = orig_partial
+	ItemCards.mv_skip_clean = orig_clean
+
+	if not JobPool.native():
+		print("SKIP: --belt-mv-async bench needs the job pool")
+		return
+	const PER := 2000
+	const SIM_KINDS := 24
+	const LAT_KINDS := 8
+	var per_page := 1024 * 16 / 4
+	var rec_pages := _threads_pages(SIM_KINDS * PER, per_page, false, 0)
+	var lat_pages := _threads_pages(LAT_KINDS * PER, per_page, true, 0)
+	var objs: Array = []
+	for i in 2:
+		var o: Object = ClassDB.instantiate(&"BeltMvNative")
+		o.call("set_max_band", 1)
+		o.call("update_rec_pages", {"pages": rec_pages, "all": true})
+		o.call("update_lat_pages", {"pages": lat_pages, "all": true})
+		for k in SIM_KINDS:
+			o.call("set_rec_kind", 100 + k, k * PER, PER, PER + 64)
+		for k in LAT_KINDS:
+			o.call("set_lat_kind", 500 + k, k * PER, PER, PER * 2 + 64)
+		objs.append(o)
+	var inl: Object = objs[0]
+	var spl: Object = objs[1]
+	var same_steps := 0
+	var first_bad := ""
+	var t_inline := 0
+	var t_main := 0
+	for step in 200:
+		var clock := 1.0 + float(step) * 0.25
+		var pan := float(step % 40) * 4.0
+		var vrect := Vector4(-20.0 + pan, -20.0, 120.0 + pan, 220.0)
+		if step == 60 or step == 140:
+			var touched := _threads_pages(SIM_KINDS * PER, per_page, false, step)
+			for o in objs:
+				(o as Object).call("update_rec_pages", {"pages": [touched[1]], "all": false})
+		var t0 := Time.get_ticks_usec()
+		var ra: Array = inl.call("step", clock, vrect)
+		var t1 := Time.get_ticks_usec()
+		var id := JobPool.submit(Callable(spl, "step_eval").bind(clock, vrect), JobPool.NEAR, "belt mv test", spl)
+		var t2 := Time.get_ticks_usec()
+		JobPool.wait(id)  # (the rest of the frame's scripts would run here)
+		var t3 := Time.get_ticks_usec()
+		var rb: Array = spl.call("step_finish")
+		JobPool.release(id)
+		var t4 := Time.get_ticks_usec()
+		t_inline += t1 - t0
+		t_main += (t2 - t1) + (t4 - t3)
+		var why := _threads_diff(ra, rb)
+		if why == "":
+			same_steps += 1
+		elif first_bad == "":
+			first_bad = "step %d: %s" % [step, why]
+	check(same_steps == 200, "--belt-mv-async: 200 steps of 32 kinds x 2,000 slots, step_eval + step_finish match step (%d/200 %s)" % [same_steps, first_bad])
+	var bufs_same := true
+	for k in SIM_KINDS:
+		bufs_same = bufs_same and (inl.call("get_buf", false, 100 + k) as PackedFloat32Array).to_byte_array() == (spl.call("get_buf", false, 100 + k) as PackedFloat32Array).to_byte_array()
+	for k in LAT_KINDS:
+		bufs_same = bufs_same and (inl.call("get_buf", true, 500 + k) as PackedFloat32Array).to_byte_array() == (spl.call("get_buf", true, 500 + k) as PackedFloat32Array).to_byte_array()
+	check(bufs_same, "--belt-mv-async: final buffers of all 32 kinds byte-identical")
+	print("belt-mv-async: 200 steps, inline %.2f ms/step on the main thread, async submit+finish %.2f ms/step (headless)" % [t_inline / 200000.0, t_main / 200000.0])
 
 
 ## --belt-mv-threads: BeltMvNative.step evaluates its due kinds on the engine's worker pool. 32 kinds x
@@ -715,7 +782,7 @@ func _run_change_flag_sequence() -> Array:
 ## results in the same order and bit-identical buffers; pans, partial page updates, a kind growing,
 ## emptying and leaving the band keep every path of the step in play.
 func _test_belt_mv_threads() -> void:
-	if not BeltMv.new(true).has_native() or not ClassDB.class_has_method(&"BeltMvNative", &"set_threads"):
+	if not BeltMv.new().has_native() or not ClassDB.class_has_method(&"BeltMvNative", &"set_threads"):
 		print("SKIP: --belt-mv-threads needs BeltMvNative with set_threads")
 		return
 	var on: Object = ClassDB.instantiate(&"BeltMvNative")
@@ -814,9 +881,9 @@ func _test_belt_mv_threads() -> void:
 	# The switch reaches the native object through BeltMv.
 	var orig := BeltMv.mv_threads
 	BeltMv.mv_threads = false
-	var mv_off := BeltMv.new(true)
+	var mv_off := BeltMv.new()
 	BeltMv.mv_threads = true
-	var mv_on := BeltMv.new(true)
+	var mv_on := BeltMv.new()
 	check(not bool(mv_off._native.call("get_threads")) and bool(mv_on._native.call("get_threads")),
 		"--belt-mv-threads=off reaches BeltMvNative.set_threads")
 	# A pool under 3 threads (Settings.worker_threads_cap on <= 3 cores, --worker-threads=1|2) steps inline:
@@ -866,7 +933,7 @@ func _threads_pages(count: int, per_page: int, lattice: bool, salt: int) -> Arra
 
 ## perf-w3-belts: --belt-mv-page-dirty, --belt-mv-tight-cap, --belt-mv-native-put.
 func _test_belt_mv_wave3() -> void:
-	if not BeltMv.new(true).has_native() or not ClassDB.class_has_method(&"BeltMvNative", &"set_page_dirty"):
+	if not BeltMv.new().has_native() or not ClassDB.class_has_method(&"BeltMvNative", &"set_page_dirty"):
 		print("SKIP: perf-w3-belts switches need BeltMvNative with set_page_dirty")
 		return
 	_test_belt_mv_page_dirty()
@@ -992,7 +1059,7 @@ func _test_belt_mv_page_dirty() -> void:
 	# The switch reaches the native object through BeltMv.
 	var orig := BeltMv.page_dirty
 	BeltMv.page_dirty = false
-	var mv_off := BeltMv.new(true)
+	var mv_off := BeltMv.new()
 	BeltMv.page_dirty = orig
 	check(not bool(mv_off._native.call("get_page_dirty")), "--belt-mv-page-dirty=off reaches BeltMvNative")
 
@@ -1065,7 +1132,7 @@ func _test_belt_mv_tight_cap() -> void:
 	check(int(on.call("get_inst_cap", false, 100)) == 4096, "--belt-mv-tight-cap: turned off, back to the capacity")
 	var orig := BeltMv.tight_cap
 	BeltMv.tight_cap = false
-	var mv_off := BeltMv.new(true)
+	var mv_off := BeltMv.new()
 	BeltMv.tight_cap = orig
 	check(not bool(mv_off._native.call("get_tight_cap")), "--belt-mv-tight-cap=off reaches BeltMvNative")
 
@@ -1103,7 +1170,7 @@ func _test_belt_mv_native_put() -> void:
 
 
 func _run_native_put_sequence() -> Array:
-	var mv := BeltMv.new(true)
+	var mv := BeltMv.new()
 	var cards := ItemCards.new()
 	var lat_cards := ItemCards.new()
 	for c in [cards, lat_cards]:
@@ -1262,32 +1329,20 @@ func _test_belt_mv_bounds() -> void:
 		0: [3.0, 0.2, 2.0, 0.0,  4.0, 0.0, 0.0, 10.0,  1.0, 0.0, 0.0, 0.0,  0.0, 0.0, 0.0, 0.0],
 		1: [4.0, 0.2, 2.0, 0.0,  4.0, 0.0, 0.0, 10.0,  1.0, 0.0, 0.0, 0.0,  0.0, 0.0, 0.0, 0.0],
 	})
-	var bufs: Array = []
-	for use_nat: bool in [true, false]:
-		var mv := BeltMv.new(use_nat)
-		# Page 1 holds 2 rows, page 0 sets per_page to 16: rows 18, 19 of kind 4 are past page 1's end.
-		mv.update_rec_pages({"pages": [[1, short], [0, big]], "all": true})
-		mv.update_lat_pages({"pages": [[1, short], [0, big]], "all": true})
-		mv.set_rec_kind(3, 0, 9, 4)  # n 9 into a cap of 4
-		mv.set_rec_kind(4, 16, 4, 4)
-		mv.set_lat_kind(5, 0, 7, 2)  # n 7 lattice slots into 2 (4 instances)
-		mv.set_lat_kind(6, 16, 4, 4)
-		mv.step(1.0, Vector4(-100.0, -100.0, 100.0, 100.0), null, null, AABB(), true)
-		mv.step(2.0, Vector4(-100.0, -100.0, 100.0, 100.0), null, null, AABB(), true)
-		bufs.append([mv.get_buf(false, 3), mv.get_buf(false, 4), mv.get_buf(true, 5), mv.get_buf(true, 6)])
-		var tag := "native" if use_nat else "gd"
-		check(mv.get_buf(false, 3).size() == 4 * 16 and mv.get_buf(true, 5).size() == 4 * 16,
-			"%s: n past cap keeps the buffers at cap (%d, %d floats)" % [tag, mv.get_buf(false, 3).size(), mv.get_buf(true, 5).size()])
-		check(mv.get_moving_count(false, 3) <= 4 and mv.get_moving_count(false, 4) == 2,
-			"%s: rows past a short page aren't read (moving %d of 4)" % [tag, mv.get_moving_count(false, 4)])
-	var same := true
-	for k in 4:
-		var a1: PackedFloat32Array = bufs[0][k]
-		var a2: PackedFloat32Array = bufs[1][k]
-		same = same and a1.size() == a2.size()
-		for i in mini(a1.size(), a2.size()):
-			same = same and absf(a1[i] - a2[i]) < 1e-4
-	check(same, "bounds: native and GDScript buffers alike")
+	var mv := BeltMv.new()
+	# Page 1 holds 2 rows, page 0 sets per_page to 16: rows 18, 19 of kind 4 are past page 1's end.
+	mv.update_rec_pages({"pages": [[1, short], [0, big]], "all": true})
+	mv.update_lat_pages({"pages": [[1, short], [0, big]], "all": true})
+	mv.set_rec_kind(3, 0, 9, 4)  # n 9 into a cap of 4
+	mv.set_rec_kind(4, 16, 4, 4)
+	mv.set_lat_kind(5, 0, 7, 2)  # n 7 lattice slots into 2 (4 instances)
+	mv.set_lat_kind(6, 16, 4, 4)
+	mv.step(1.0, Vector4(-100.0, -100.0, 100.0, 100.0), null, null, AABB(), true)
+	mv.step(2.0, Vector4(-100.0, -100.0, 100.0, 100.0), null, null, AABB(), true)
+	check(mv.get_buf(false, 3).size() == 4 * 16 and mv.get_buf(true, 5).size() == 4 * 16,
+		"native: n past cap keeps the buffers at cap (%d, %d floats)" % [mv.get_buf(false, 3).size(), mv.get_buf(true, 5).size()])
+	check(mv.get_moving_count(false, 3) <= 4 and mv.get_moving_count(false, 4) == 2,
+		"native: rows past a short page aren't read (moving %d of 4)" % mv.get_moving_count(false, 4))
 
 
 func _initialize() -> void:

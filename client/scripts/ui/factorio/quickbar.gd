@@ -282,7 +282,8 @@ func refresh() -> void:
 
 
 func _show(s: Slot, item: String, key: String, rec := {}) -> void:
-	s.remove_meta("pin_rec")
+	if s.has_meta("pin_rec"):
+		s.remove_meta("pin_rec")
 	if not rec.is_empty():
 		_show_record(s, rec)
 		return
@@ -290,11 +291,19 @@ func _show(s: Slot, item: String, key: String, rec := {}) -> void:
 	# first ("Middle-click to clear shortcut.") and none of the other clicks.
 	if item == "":
 		s.set_stack("", -1)
+		if UiModel.slots_refresh_lean:
+			if not s.record_icons.is_empty() or s.quality != "" or s.freshness >= 0.0 or s.durability >= 0.0:
+				s.set_extra({})
 		s.set_tip("", [])
 	else:
 		var n := model.shown_count_of(item)  # less the builds sent (L2)
 		s.set_stack(item, n, n == 0)
-		s.set_extra({"icons": model.icons_of(item)})
+		if UiModel.slots_refresh_lean:
+			var ic := model.icons_of(item)
+			if not ic.is_empty() or not s.record_icons.is_empty() or s.quality != "" or s.freshness >= 0.0 or s.durability >= 0.0:
+				s.set_extra({"icons": ic})
+		else:
+			s.set_extra({"icons": model.icons_of(item)})
 		s.set_tip(Kit.pretty(item), [["Middle-click| to clear shortcut.", "", null, "keys"]])
 	s.set_pressed_no_signal(item != "" and item == held_item and held_record.is_empty())
 
